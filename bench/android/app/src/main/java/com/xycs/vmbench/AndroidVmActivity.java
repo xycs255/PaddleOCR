@@ -85,7 +85,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 24");
+    title.setText("虚拟安卓（Android 14）· 版本 25");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -354,7 +354,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 24，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 25，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -607,7 +607,7 @@ public class AndroidVmActivity extends Activity {
         + "echo 网卡收发包：rx=$(cat /sys/class/net/eth0/statistics/rx_packets) tx=$(cat /sys/class/net/eth0/statistics/tx_packets); "
         + "logcat -d | grep -iE \"EthernetTracker|EthernetNetworkFactory|DhcpClient|NetworkMonitor|IpClient\" | cut -c1-200 | tail -12; "
         // IpClient（DHCP）的过程日志大多不进 logcat，在 network_stack 服务自己的日志里
-        + "echo IpClient：; dumpsys network_stack 2>&1 | grep -iE \"eth0|dhcp|provision\" | cut -c1-220 | tail -30; "
+        + "echo IpClient：; dumpsys network_stack 2>&1 | grep -iE \"eth0|dhcp|provision|can.t find|denial|exception\" | cut -c1-220 | tail -30; "
         + "echo ==网络诊断结束==");
   }
 

@@ -15,7 +15,8 @@ if [ "$(git -C "$SRC" rev-parse HEAD 2>/dev/null)" != "$COMMIT" ]; then
   git -C "$SRC" checkout -q --detach FETCH_HEAD
 fi
 mkdir -p "$SRC/cmd/vmnet"
-cp "$HERE/main.go" "$SRC/cmd/vmnet/main.go"
+cp "$HERE/main.go" "$HERE/framelog.go" "$SRC/cmd/vmnet/"
+cp "$HERE/stats_patch.go" "$SRC/pkg/virtualnetwork/vmnet_stats.go"
 cd "$SRC"
 # go.mod 要求较新的 Go，GOTOOLCHAIN=auto 时会自动下载
 GOTOOLCHAIN=auto GOOS=android GOARCH=arm64 CGO_ENABLED=1 \

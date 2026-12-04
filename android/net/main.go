@@ -67,8 +67,9 @@ func run(path string) error {
 		cancel()
 		_ = ln.Close()
 	}()
+	var stats statWatcher
 	go func() {
-		// 报流量（有变化才报）：前 3 分钟每 10 秒一次，方便看开机时网卡有没有在收发，之后每分钟一次
+		// 报流量和网络栈丢包计数（有变化才报）：前 3 分钟每 10 秒一次，方便看开机时网卡有没有在收发，之后每分钟一次
 		var lastIn, lastOut uint64
 		start := time.Now()
 		for {
@@ -82,6 +83,7 @@ func run(path string) error {
 				log.Infof("流量：虚拟机发出 %d 字节，收到 %d 字节", in, out)
 				lastIn, lastOut = in, out
 			}
+			stats.report(vn)
 		}
 	}()
 	log.Infof("在 %s 等虚拟机网卡连接", path)
@@ -96,7 +98,7 @@ func run(path string) error {
 		}
 		log.Infof("虚拟机网卡已连接")
 		go func() {
-			if err := vn.AcceptBess(ctx, conn); err != nil && ctx.Err() == nil {
+			if err := vn.AcceptBess(ctx, &loggedConn{Conn: conn}); err != nil && ctx.Err() == nil {
 				log.Infof("虚拟机网卡断开：%v", err)
 			}
 		}()
