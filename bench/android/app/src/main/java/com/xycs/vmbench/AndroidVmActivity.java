@@ -85,7 +85,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 22");
+    title.setText("虚拟安卓（Android 14）· 版本 23");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -354,7 +354,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 22，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 23，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -597,7 +597,8 @@ public class AndroidVmActivity extends Activity {
   private void netDiagnose() {
     // 网卡和地址 → 安卓有没有把以太网当成默认网络（VALIDATED 表示联网检测通过）→ 域名解析和 TCP 实际试一次。
     // ping 只用来看域名解析（vmnet 不转发 ICMP，ping 本身不会通）
-    send("echo ==网络诊断==; ip -4 addr show eth0 | grep -E \"eth0|inet\"; ip route show table all | grep -m3 default; "
+    send("echo ==网络诊断==; ip -o link | cut -d: -f2 | tr -d ' ' | tr '\\n' ' '; echo; "
+        + "dmesg | grep -iE \"bess|eth0|vector\" | tail -5; ip -4 addr show eth0 | grep -E \"eth0|inet\"; ip route show table all | grep -m3 default; "
         + "dumpsys connectivity | grep -E \"Active default network|NetworkAgentInfo\\{\" | cut -c1-260 | head -3; "
         + "ping -c1 -W2 www.baidu.com 2>&1 | head -1; "
         + "printf \"HEAD / HTTP/1.0\\r\\nHost: www.baidu.com\\r\\n\\r\\n\" | nc -w 8 www.baidu.com 80 | head -1; "

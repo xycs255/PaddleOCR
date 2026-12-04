@@ -1,0 +1,17 @@
+diff --git a/arch/um/drivers/vector_kern.c b/arch/um/drivers/vector_kern.c
+index 2cc900554..053d091de 100644
+--- a/arch/um/drivers/vector_kern.c
++++ b/arch/um/drivers/vector_kern.c
+@@ -1601,7 +1601,11 @@ static void vector_eth_configure(
+ 	 * netdevice, that is OK, register_netdev{,ice}() will notice this
+ 	 * and fail.
+ 	 */
+-	snprintf(dev->name, sizeof(dev->name), "vec%d", n);
++	/* Named ethN rather than vecN: Android's EthernetService only manages
++	 * interfaces matching its config_ethernet_iface_regex, "eth\\d" by
++	 * default, so a vecN device is never brought up or given an address.
++	 */
++	snprintf(dev->name, sizeof(dev->name), "eth%d", n);
+ 	vector_setup_etheraddr(dev, uml_vector_fetch_arg(def, "mac"));
+ 	vp = netdev_priv(dev);
+ 
