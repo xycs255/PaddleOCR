@@ -1,0 +1,26 @@
+diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
+index 8d6945eda..fab3ed332 100644
+--- a/security/selinux/hooks.c
++++ b/security/selinux/hooks.c
+@@ -2980,8 +2980,19 @@ static int selinux_inode_init_security(struct inode *inode, struct inode *dir,
+ 	if (rc)
+ 		return rc;
+ 
+-	/* Possibly defer initialization to selinux_complete_init. */
+-	if (sbsec->flags & SE_SBINITIALIZED) {
++	/*
++	 * Possibly defer initialization to selinux_complete_init.
++	 *
++	 * On a genfs-labeled filesystem (bpffs calls us from mkdir and when
++	 * pinning) leave the inode unlabeled, so d_instantiate labels it from
++	 * the genfscon entry for its path, as it did before bpffs called this
++	 * hook. Otherwise everything inherits the parent's label, and Android
++	 * finds /sys/fs/bpf/net_shared labeled fs_bpf instead of
++	 * fs_bpf_net_shared; system_server aborts on that at boot.
++	 */
++	if ((sbsec->flags & SE_SBINITIALIZED) &&
++	    !((sbsec->flags & SE_SBGENFS) &&
++	      sbsec->behavior == SECURITY_FS_USE_GENFS)) {
+ 		struct inode_security_struct *isec = selinux_inode(inode);
+ 		isec->sclass = newsclass;
+ 		isec->sid = newsid;

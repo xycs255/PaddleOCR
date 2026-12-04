@@ -57,7 +57,7 @@ public class MainActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟机机制测试（版本 15）");
+    title.setText("虚拟机机制测试（版本 16）");
     title.setTextSize(22);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -164,7 +164,7 @@ public class MainActivity extends Activity {
       String e = end;
       ui.post(() -> {
         if (e != null) append(e);
-        append("App 版本 15，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 16，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         start.setEnabled(true);
         boot.setEnabled(true);
