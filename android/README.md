@@ -74,7 +74,7 @@ App 里 `libvmgfx.so` 在 App 进程内起渲染器，监听 `cacheDir/vmgfx.soc
   安卓永远不会把它设成默认网络，也就不会去要地址）。vinit 声明 `android.hardware.ethernet` 功能，
   EthernetService 才会接管 eth1（DHCP、设成默认网络）。
 - 联网检测：安卓默认连 `www.google.com` 检测（国内不通，网络会显示「部分连接」）。App 在开机时用
-  `settings put global captive_portal_*_url` 换成 `connectivitycheck.gstatic.cn` / `www.google.cn`。
+  `settings put global captive_portal_*_url`（用 setsid 放进新会话，否则控制台的后台任务会被终端停住）换成 `connectivitycheck.gstatic.cn` / `www.google.cn`。
 - vmnet 会记录前 12 个收发帧和 gVisor 网络栈的丢包计数（`net/framelog.go`），排查网络问题时看 `vmnet:` 开头的日志。
 - **主机端 `vmnet`**（`net/main.go`）：gvisor-tap-vsock 的 gVisor 网络栈，网关 `192.168.127.1` 同时是 DHCP 和
   DNS 服务器；客户机的 TCP/UDP 连接换成 App 自己的 socket 发出去，域名用手机系统的解析器（cgo）。
@@ -84,7 +84,8 @@ App 里 `libvmgfx.so` 在 App 进程内起渲染器，监听 `cacheDir/vmgfx.soc
 ## 流畅度
 
 画面下面的「测流畅度」：清零前台应用的帧统计（`dumpsys gfxinfo <包名> reset`）和 SurfaceFlinger 的 timestats，
-10 秒后把慢帧比例、帧耗时分位数、合成统计、各进程 CPU 占用打到日志的 `==流畅度==` 一段。
+10 秒后把慢帧比例、帧耗时分位数、合成统计、各进程 CPU 占用，以及 framestats 按阶段拆开的平均耗时
+（主线程布局绘制、同步上传、发绘制指令、交换缓冲）打到日志的 `==流畅度==` 一段。
 应用自己的帧耗时就超标，说明是虚拟机 CPU 慢；帧耗时正常但看着卡，问题在显示通道。
 
 ## 进度

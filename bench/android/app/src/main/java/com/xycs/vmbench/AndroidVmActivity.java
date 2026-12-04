@@ -85,7 +85,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 29");
+    title.setText("虚拟安卓（Android 14）· 版本 30");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -357,7 +357,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 29，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 30，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -611,13 +611,14 @@ public class AndroidVmActivity extends Activity {
    * 安卓默认的联网检测要连 www.google.com（HTTPS），国内连不上，网络会被标成「部分连接」（状态栏带叹号）。
    * 换成国内能访问的地址。安卓每个网络建立时读一次这些设置，设置存在 /data 里：
    * 开机动画阶段就在后台等设置服务起来后写入（网卡要再过二十秒左右才连上），开机完成再写一遍兜底。
-   * 标准输入要接 /dev/null：settings（cmd）会碰终端，后台任务碰终端会被 SIGTTOU 停住，永远写不进去。
+   * 后台任务碰终端会被 SIGTTOU 停住（光把输入输出接 /dev/null 还不够，v28 实测仍然 Stopped (tty output)），
+   * 所以用 setsid 放进新会话：没有控制终端，就不会被终端停住。
    */
   private static final String PROBE_URLS_CMD =
-      "(until settings put global captive_portal_http_url http://connectivitycheck.gstatic.cn/generate_204; do sleep 1; done; "
+      "setsid sh -c 'until settings put global captive_portal_http_url http://connectivitycheck.gstatic.cn/generate_204; do sleep 1; done; "
           + "settings put global captive_portal_https_url https://www.google.cn/generate_204; "
           + "settings put global captive_portal_fallback_url http://www.google.cn/generate_204; "
-          + "settings put global captive_portal_other_fallback_urls http://connectivitycheck.gstatic.cn/generate_204) </dev/null >/dev/null 2>&1 &";
+          + "settings put global captive_portal_other_fallback_urls http://connectivitycheck.gstatic.cn/generate_204' </dev/null >/dev/null 2>&1 &";
 
   private void netDiagnose() {
     // 网卡地址 → 默认网络和它的能力（VALIDATED 表示联网检测通过，PARTIAL_CONNECTIVITY 表示只通了一部分）→ 检测记录。
@@ -633,6 +634,21 @@ public class AndroidVmActivity extends Activity {
   private static final String FOCUS_PKG =
       "P=$(dumpsys window 2>/dev/null | grep -m1 mCurrentFocus | sed -E 's/.* u[0-9]+ ([^/} ]+).*/\\1/'); ";
   private static final int MEASURE_SEC = 10;
+  /**
+   * 把 gfxinfo framestats（每帧各阶段的时间戳，纳秒）按阶段求平均，看一帧的时间花在哪：
+   * 起步（输入、等主线程开始）→ 动画 → 布局和录制绘制（主线程）→ 等 RenderThread → 同步和上传纹理
+   * → 发绘制指令（GL 指令经 goldfish pipe 送到主机渲染器）→ 交换缓冲（取/送图形缓冲）。
+   */
+  private static final String FRAMESTATS_AWK =
+      "awk -F, '/^Flags,/{for(i=1;i<=NF;i++)c[$i]=i;h=1;next} "
+          + "h&&$1==0&&$c[\"IntendedVsync\"]>0&&$c[\"FrameCompleted\"]>0{n++;v=$c[\"IntendedVsync\"];"
+          + "a+=$c[\"AnimationStart\"]-v;b+=$c[\"PerformTraversalsStart\"]-$c[\"AnimationStart\"];"
+          + "d+=$c[\"SyncQueued\"]-$c[\"PerformTraversalsStart\"];w+=$c[\"SyncStart\"]-$c[\"SyncQueued\"];"
+          + "y+=$c[\"IssueDrawCommandsStart\"]-$c[\"SyncStart\"];x+=$c[\"SwapBuffers\"]-$c[\"IssueDrawCommandsStart\"];"
+          + "z+=$c[\"FrameCompleted\"]-$c[\"SwapBuffers\"];q+=$c[\"DequeueBufferDuration\"];r+=$c[\"QueueBufferDuration\"];"
+          + "t+=$c[\"FrameCompleted\"]-v} "
+          + "END{if(n){m=n*1e6;printf \"逐帧拆分（%d 帧，平均毫秒）：总 %.1f = 起步 %.1f + 动画 %.1f + 布局绘制 %.1f + 等渲染线程 %.1f "
+          + "+ 同步上传 %.1f + 发绘制指令 %.1f + 交换缓冲 %.1f（其中取缓冲 %.1f 送缓冲 %.1f）\\n\",n,t/m,a/m,b/m,d/m,w/m,y/m,x/m,z/m,q/m,r/m}}'";
 
   /**
    * 测流畅度：清零前台应用的帧统计，等你在虚拟机里滑 10 秒，再把帧统计、各进程 CPU 占用打到日志里。
@@ -654,13 +670,14 @@ public class AndroidVmActivity extends Activity {
     ui.postDelayed(() -> {
       b.setText("测流畅度");
       b.setEnabled(true);
-      send("echo ==流畅度==; " + FOCUS_PKG + "echo 前台应用：$P; cat /proc/loadavg; "
+      send("echo ==流畅度==; " + FOCUS_PKG + "echo 前台应用：$P，核数 $(nproc)，负载 $(cat /proc/loadavg); "
+          + "top -b -n 2 -d 1 -m 10 -o PID,%CPU,RES,NAME | tail -11; "
+          + "dumpsys gfxinfo $P framestats | " + FRAMESTATS_AWK + "; "
           + "dumpsys gfxinfo $P | grep -E \"Total frames|Janky frames|percentile|Number (Missed|Slow|Frozen)|HISTOGRAM\" | grep -v GPU | head -12; "
           + "dumpsys SurfaceFlinger --timestats -dump 2>/dev/null | grep -E \"^(totalFrames|missedFrames|clientCompositionFrames|averageFrameDuration|averageRenderEngineTiming|displayOnTime)\" | head -8; "
-          + "top -b -n 2 -d 2 -m 8 -o PID,%CPU,RES,NAME | tail -9; "
           + "echo ==流畅度结束==");
       showScreen(false);
-      Toast.makeText(this, "测完了，结果在日志的「==流畅度==」一段，可以分享日志", Toast.LENGTH_LONG).show();
+      Toast.makeText(this, "正在整理结果，看到「==流畅度结束==」再分享日志", Toast.LENGTH_LONG).show();
     }, MEASURE_SEC * 1000L);
   }
 
