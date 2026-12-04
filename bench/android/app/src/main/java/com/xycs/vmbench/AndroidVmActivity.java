@@ -79,7 +79,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14，无界面）· 版本 12");
+    title.setText("虚拟安卓（Android 14，无界面）· 版本 13");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -200,11 +200,18 @@ public class AndroidVmActivity extends Activity {
     return Math.round(v * getResources().getDisplayMetrics().density);
   }
 
+  /**
+   * 滚到最底下。不用 fullScroll：它会把焦点挪到日志上，正在输入框里打的字就没了（键盘的输入跟着焦点走）。
+   */
+  private void scrollToBottom() {
+    scroll.post(() -> scroll.scrollTo(0, Math.max(0, scroll.getChildAt(0).getHeight() - scroll.getHeight())));
+  }
+
   private void append(String line) {
     log.append(line).append('\n');
     if (log.length() > MAX_LOG_CHARS * 2) log.delete(0, log.length() - MAX_LOG_CHARS);
     out.setText(tail(log, MAX_LOG_CHARS / 3));
-    scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN));
+    scrollToBottom();
   }
 
   /** 后台线程来的输出攒一下，最多每 0.3 秒刷新一次界面（启动时一秒上百行）。 */
@@ -223,7 +230,7 @@ public class AndroidVmActivity extends Activity {
       log.append(s);
       if (log.length() > MAX_LOG_CHARS * 2) log.delete(0, log.length() - MAX_LOG_CHARS);
       out.setText(tail(log, MAX_LOG_CHARS / 3));
-      scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN));
+      scrollToBottom();
     }, 300);
   }
 
@@ -305,7 +312,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 12，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 13，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -475,7 +482,9 @@ public class AndroidVmActivity extends Activity {
    * 这样分享的日志里直接带着 Java 层的崩溃堆栈，不用再让人手动输命令。
    */
   private void autoDiagnose() {
-    send("echo ==自动诊断==; logcat -d -b crash -v brief | tail -80; "
+    send("echo ==自动诊断==; getprop | grep -E \"use_memfd|vndk.version|hw_timeout\"; "
+        + "logcat -d -v brief | grep -iE \"memfd|ashmem|fmq|MessageQueue|EventFlag\" | tail -30; "
+        + "logcat -d -b crash -v brief | tail -80; "
         + "logcat -d -b system,main -v brief | grep -E \"Watchdog|WATCHDOG|FATAL|AndroidRuntime|ANR in|"
         + "E/SystemServer|E/ActivityManager|E/WindowManager|E/SurfaceFlinger|E/RanchuHwc|E/HostConnection|E/EGL|E/gralloc\" "
         + "| tail -80; echo ==自动诊断结束==");

@@ -83,6 +83,26 @@ static int cmdline_get(const char *key, char *out, size_t sz) {
     return 0;
 }
 
+// 把 build.prop 拷到 tmpfs，末尾追加属性，再绑定回原位置（镜像不改）
+static void append_props(const char *file, const char *copy, const char *extra, size_t used) {
+    char src[128], dst[128];
+    snprintf(src, sizeof src, NEWROOT "%s", file);
+    snprintf(dst, sizeof dst, NEWROOT "/debug_ramdisk/%s", copy);
+    int in = open(src, O_RDONLY | O_CLOEXEC);
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (in < 0 || out < 0) die("复制 %s", src);
+    char buf[8192];
+    ssize_t n;
+    while ((n = read(in, buf, sizeof buf)) > 0)
+        if (write(out, buf, n) != n) die("写 %s", dst);
+    static const char hdr[] = "\n# vinit 追加\n";
+    if (write(out, hdr, sizeof hdr - 1) < 0 || write(out, extra, used) != (ssize_t)used) die("写 %s", dst);
+    close(in);
+    close(out);
+    if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
+    say("属性追加到 %s", file);
+}
+
 // 内核命令行里的 vm.prop.<名字>=<值>：追加到 vendor 的 build.prop（拷到 tmpfs 再绑定，镜像不改）。
 // 用来按运行环境调参数，例如云端软件模拟太慢时放宽 apexd 等 dm 设备的超时。
 static void prop_overrides(void) {
@@ -111,18 +131,10 @@ static void prop_overrides(void) {
         say("属性 %s", p + 8);
     }
 
-    const char *src = NEWROOT "/vendor/build.prop", *dst = NEWROOT "/debug_ramdisk/vendor_build.prop";
-    int in = open(src, O_RDONLY | O_CLOEXEC);
-    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (in < 0 || out < 0) die("复制 %s", src);
-    char buf[8192];
-    while ((n = read(in, buf, sizeof buf)) > 0)
-        if (write(out, buf, n) != n) die("写 %s", dst);
-    static const char hdr[] = "\n# vinit：内核命令行 vm.prop.*\n";
-    if (write(out, hdr, sizeof hdr - 1) < 0 || write(out, extra, used) != (ssize_t)used) die("写 %s", dst);
-    close(in);
-    close(out);
-    if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
+    // 写进 system 和 vendor 两份 build.prop：vendor 里的属性 init 按 vendor_init 的权限检查，
+    // 万一哪个属性不让 vendor 设，system 那份（按 init 的权限）也能生效
+    append_props("/system/build.prop", "system_build.prop", extra, used);
+    append_props("/vendor/build.prop", "vendor_build.prop", extra, used);
 }
 
 // 把 vendor 里某个 .rc 文件中的服务标成 disabled（拷到 tmpfs 改好再绑定，镜像不改）。
