@@ -94,8 +94,15 @@ static void prop_overrides(void) {
     if (n <= 0) return;
     cmd[n] = 0;
 
-    char extra[2048] = "";
-    size_t used = 0;
+    // 固定要加的：
+    //   sys.use_memfd=true：安卓 14 的共享内存（ashmem_create_region）默认走内核的 /dev/ashmem，
+    //     主线内核 5.18 起就没有这个驱动了，FMQ 之类全失败（system_server 启动传感器服务时断言崩溃）。
+    //     设了这个属性就改用 memfd，主线内核支持。安卓 15 起默认就是 memfd。
+    //   ro.hw_timeout_multiplier=5：虚拟机比真机慢，系统里按它放宽各种超时（官方模拟器也设）
+    static const char DEFAULTS[] = "sys.use_memfd=true\nro.hw_timeout_multiplier=5\n";
+    char extra[2048];
+    size_t used = strlen(DEFAULTS);
+    memcpy(extra, DEFAULTS, used + 1);
     for (char *p = strtok(cmd, " \n"); p; p = strtok(NULL, " \n")) {
         if (strncmp(p, "vm.prop.", 8) || !strchr(p, '=')) continue;
         int w = snprintf(extra + used, sizeof extra - used, "%s\n", p + 8);
@@ -103,7 +110,6 @@ static void prop_overrides(void) {
         used += w;
         say("属性 %s", p + 8);
     }
-    if (!used) return;
 
     const char *src = NEWROOT "/vendor/build.prop", *dst = NEWROOT "/debug_ramdisk/vendor_build.prop";
     int in = open(src, O_RDONLY | O_CLOEXEC);
@@ -117,6 +123,33 @@ static void prop_overrides(void) {
     close(in);
     close(out);
     if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
+}
+
+// 把 vendor 里某个 .rc 文件中的服务标成 disabled（拷到 tmpfs 改好再绑定，镜像不改）。
+// goldfish-logcat 往官方模拟器的第二个控制台 /dev/hvc1 写日志，我们没有那个口，它每 5 秒退出重启一次，
+// 每次还连带跑一遍 flags_health_check，白白占 CPU。
+static void disable_service(const char *rc, const char *service) {
+    char src[256], dst[256], key[128];
+    snprintf(src, sizeof src, NEWROOT "%s", rc);
+    snprintf(dst, sizeof dst, NEWROOT "/debug_ramdisk/%s.rc", service);
+    snprintf(key, sizeof key, "service %s ", service);
+    static char buf[256 * 1024];
+    int fd = open(src, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { say("没有 %s，跳过禁用 %s", rc, service); return; }
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0 || n >= (ssize_t)sizeof buf - 1) { say("读不了 %s", rc); return; }
+    buf[n] = 0;
+    char *at = strstr(buf, key);
+    char *eol = at ? strchr(at, '\n') : NULL;
+    if (!eol) { say("%s 里没有服务 %s", rc, service); return; }
+    static const char add[] = "\n    disabled  # vinit";
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (out < 0 || write(out, buf, eol - buf) < 0 || write(out, add, sizeof add - 1) < 0 ||
+        write(out, eol, buf + n - eol) < 0) die("写 %s", dst);
+    close(out);
+    if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
+    say("禁用服务 %s", service);
 }
 
 // 我们的 fstab：只有 /data（不加密）；system 等已经由 vinit 挂好。
@@ -217,6 +250,7 @@ int main(void) {
     if (mount(ours, theirs, NULL, MS_BIND, NULL) < 0) die("替换 fstab（%s）", theirs);
     say("已替换 /vendor/etc/fstab.%s", hw);
     prop_overrides();
+    disable_service("/vendor/etc/init/hw/init.ranchu.rc", "goldfish-logcat");
 
     // 4. 切换根目录（initramfs 不能 pivot_root，用 MS_MOVE + chroot，和 switch_root 一样）
     umount2("/proc", MNT_DETACH);

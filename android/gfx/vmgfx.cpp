@@ -321,11 +321,8 @@ class QemudPipe : public Pipe {
         } else if (mService == "boot-properties") {
             // qemu-props 开机时要主机给的属性（屏幕密度等），一条一条回，单独一个 '\0' 表示结束
             // qemu-props 把每条 "名字=值" 设成系统属性，单独一个 NUL 表示结束。
-            // ro.hw_timeout_multiplier：虚拟机比真机慢得多，系统里按它放宽各种超时（官方模拟器也设）
-            if (msg == "list") {
-                reply("ro.hw_timeout_multiplier=5");
-                reply(std::string(1, '\0'));
-            }
+            // 需要的属性由 vinit 写进 vendor 的 build.prop（更早生效），这里不下发
+            if (msg == "list") reply(std::string(1, '\0'));
         }
         // hw-control（亮度、电源）：只收不回
     }
