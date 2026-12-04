@@ -85,7 +85,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 23");
+    title.setText("虚拟安卓（Android 14）· 版本 24");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -354,7 +354,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 23，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 24，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -537,7 +537,9 @@ public class AndroidVmActivity extends Activity {
             showScreen(true);
           });
           ui.postDelayed(this::autoDiagnose, 5000);  // 开机完成也跑一遍，结果在日志里
-          ui.postDelayed(this::netDiagnose, 30000);  // 以太网拿到地址、联网检测要一会儿
+          // 以太网服务在开机完成后才接管 eth0，拿地址、联网检测要一会儿：40 秒和 2 分钟各看一次
+          ui.postDelayed(this::netDiagnose, 40000);
+          ui.postDelayed(this::netDiagnose, 120000);
         } else {
           showStatus(String.format(Locale.ROOT, "启动中（%d/%d）：%s，已用 %.0f 秒", i, STAGES.length - 1, STAGES[i][1], sec),
               0xFFFFF3CD);
@@ -602,7 +604,10 @@ public class AndroidVmActivity extends Activity {
         + "dumpsys connectivity | grep -E \"Active default network|NetworkAgentInfo\\{\" | cut -c1-260 | head -3; "
         + "ping -c1 -W2 www.baidu.com 2>&1 | head -1; "
         + "printf \"HEAD / HTTP/1.0\\r\\nHost: www.baidu.com\\r\\n\\r\\n\" | nc -w 8 www.baidu.com 80 | head -1; "
-        + "logcat -d | grep -iE \"EthernetTracker|EthernetNetworkFactory|DhcpClient|NetworkMonitor\" | cut -c1-200 | tail -15; "
+        + "echo 网卡收发包：rx=$(cat /sys/class/net/eth0/statistics/rx_packets) tx=$(cat /sys/class/net/eth0/statistics/tx_packets); "
+        + "logcat -d | grep -iE \"EthernetTracker|EthernetNetworkFactory|DhcpClient|NetworkMonitor|IpClient\" | cut -c1-200 | tail -12; "
+        // IpClient（DHCP）的过程日志大多不进 logcat，在 network_stack 服务自己的日志里
+        + "echo IpClient：; dumpsys network_stack 2>&1 | grep -iE \"eth0|dhcp|provision\" | cut -c1-220 | tail -30; "
         + "echo ==网络诊断结束==");
   }
 

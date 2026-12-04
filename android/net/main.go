@@ -68,12 +68,18 @@ func run(path string) error {
 		_ = ln.Close()
 	}()
 	go func() {
-		// 每分钟报一次流量，方便从 App 日志里看网络有没有在用
+		// 报流量（有变化才报）：前 3 分钟每 10 秒一次，方便看开机时网卡有没有在收发，之后每分钟一次
 		var lastIn, lastOut uint64
-		for range time.Tick(time.Minute) {
+		start := time.Now()
+		for {
+			if time.Since(start) < 3*time.Minute {
+				time.Sleep(10 * time.Second)
+			} else {
+				time.Sleep(time.Minute)
+			}
 			in, out := vn.BytesReceived(), vn.BytesSent()
 			if in != lastIn || out != lastOut {
-				log.Infof("流量：虚拟机发出 %.1f MB，收到 %.1f MB", float64(in)/1e6, float64(out)/1e6)
+				log.Infof("流量：虚拟机发出 %d 字节，收到 %d 字节", in, out)
 				lastIn, lastOut = in, out
 			}
 		}
