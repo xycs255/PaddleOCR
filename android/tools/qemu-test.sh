@@ -35,7 +35,10 @@ cd /w
 probe() {
   sleep \${PROBE_START:-900}
   while :; do
-    echo 'echo ==探针==; getprop | grep -E "init.svc.(zygote|system_server|servicemanager|surfaceflinger|netd|bpfloader|vold)|boot_completed"; logcat -d -b crash -t 40; logcat -d -t 30 "*:E"; echo ==探针结束=='
+    # 完整 logcat 存进 /data（跑完后从 userdata 镜像里取出来），控制台只打关键信息
+    # 卡住的 iptables-restore：在等什么（wchan、内核栈），以及一次 iptables 要多久
+    echo 'echo ==诊断==; for p in $(pidof iptables-restore ip6tables-restore); do echo pid $p $(su 0 cat /proc/$p/wchan) $(su 0 cut -d" " -f3 /proc/$p/stat); su 0 cat /proc/$p/stack; done; time su 0 true; time su 0 iptables -w -t filter -S OUTPUT; echo ==诊断结束=='
+    echo 'echo ==探针==; getprop | grep -E "init.svc.(zygote|system_server|servicemanager|surfaceflinger|netd|bpfloader|vold)|boot_completed"; logcat -d -b all -v threadtime > /data/local/tmp/vm-logcat.txt; sync; grep -E " [EF] (netd|Netd|zygote|Zygote|AndroidRuntime|SystemServer|system_server|art|linker)" /data/local/tmp/vm-logcat.txt | tail -40; echo ==探针结束=='
     sleep \${PROBE_EVERY:-300}
   done
 }
