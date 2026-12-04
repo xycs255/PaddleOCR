@@ -300,6 +300,18 @@ int main(void) {
     say("已替换 /vendor/etc/fstab.%s", hw);
     prop_overrides();
     disable_service("/vendor/etc/init/hw/init.ranchu.rc", "goldfish-logcat");
+    // 下面几个模拟器服务要连主机上的摄像头、基带（modem）、指纹模拟，我们的主机端没有这些服务，
+    // 它们连不上后不睡眠地重试，在手机上实测（v31，6 核，按线程的 top）：
+    //   摄像头 HAL camera.provider.ranchu 86%、指纹 HAL 的 binder 线程 96%、libgoldfish-rild 52%，
+    // 加起来白白占掉两个多核（4 核时更是占了一大半，桌面每帧要多等 20 多 ms 才轮到主线程）。
+    // 摄像头和基带直接禁用（cameraserver、电话服务找不到 HAL 只是没有摄像头和信号）；
+    // 指纹 HAL 是按需启动的（servicemanager 收到请求就拉起，disabled 拦不住），
+    // 所以把指纹功能声明成不可用，system_server 就不启动指纹服务，也就没人去要这个 HAL
+    disable_service("/vendor/etc/init/android.hardware.camera.provider.ranchu.rc", "vendor.camera-provider-ranchu");
+    disable_service("/vendor/etc/init/rild_goldfish.rc", "vendor.ril-daemon");
+    static const char NO_FP[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
+        "    <unavailable-feature name=\"android.hardware.fingerprint\" />\n</permissions>\n";
+    cover_file("/vendor/etc/permissions/android.hardware.fingerprint.xml", "no-fingerprint.xml", NO_FP);
     // 安卓 14 的 init.rc 在 post-fs-data 阶段写死 setprop sys.use_memfd false，会盖掉 build.prop 里的 true。
     // 不用 memfd 就得有 /dev/ashmem，主线内核没有，system_server 起传感器服务时 FMQ 建不出来直接崩
     replace_in_rc("/system/etc/init/hw/init.rc", "init.rc", "setprop sys.use_memfd false",

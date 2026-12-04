@@ -94,6 +94,11 @@ v29/v30 实测（4 核，桌面滑动）：每帧约 45～48 ms（50% 分位）�
 等渲染线程 15.2、发绘制指令 14.7，而布局绘制只有 3.5、SurfaceFlinger 合成 9～12 ms——
 Java 代码本身不慢，慢在线程调度延迟和 GL 指令经 pipe 的往返。
 
+v31 实测（6 核，滑动期间按线程的 top）找到调度延迟的主因：三个模拟器服务连不上主机端（摄像头、基带、指纹模拟），
+不睡眠地重试——摄像头 HAL 86%、指纹 HAL 的 binder 线程 96%、libgoldfish-rild 52%，白占两个多核。
+vinit 禁用 `vendor.camera-provider-ranchu`、`vendor.ril-daemon`，把 `android.hardware.fingerprint` 声明成不可用
+（指纹 HAL 按需启动，disabled 拦不住，只能让 system_server 不去要它）。
+
 ## 进度
 
 | 阶段 | 状态 |

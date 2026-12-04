@@ -155,6 +155,8 @@ uint64_t nowNs() {
 struct GlStats {
     std::atomic<uint64_t> inMsgs{0}, inBytes{0}, outMsgs{0}, outBytes{0};
     std::atomic<uint64_t> guestTurns{0}, guestNs{0}, guestSlow{0};
+    // 客户机耗时分布：<0.1 / <0.3 / <1 / <3 / <10 / ≥10 ms。≥10ms 的多半是两帧之间闲着，不算往返延迟
+    std::atomic<uint64_t> guestHist[6]{};
     std::atomic<uint64_t> hostTurns{0}, hostNs{0}, hostSlow{0};
     std::atomic<uint64_t> syncWaits{0};
     std::atomic<uint64_t> since{0};
@@ -269,9 +271,16 @@ class OpenglesPipe : public Pipe {
         gStats.inMsgs++;
         gStats.inBytes += len;
         if (uint64_t out = mLastOut.exchange(0)) {
-            gStats.guestTurns++;
-            gStats.guestNs += now - out;
-            if (now - out > 1000000) gStats.guestSlow++;
+            uint64_t d = now - out;
+            static const uint64_t edges[5] = {100000, 300000, 1000000, 3000000, 10000000};
+            int b = 0;
+            while (b < 5 && d >= edges[b]) b++;
+            gStats.guestHist[b]++;
+            if (b < 5) {  // 只把 10ms 以内的算进平均（更长的是闲着等下一帧）
+                gStats.guestTurns++;
+                gStats.guestNs += d;
+                if (d > 1000000) gStats.guestSlow++;
+            }
         }
         mLastIn = now;
         gfxstream::RenderChannel::Buffer buf;
@@ -876,11 +885,16 @@ extern "C" int vmgfx_stats(char* out, int size) {
     uint64_t gT = gStats.guestTurns.exchange(0), gN = gStats.guestNs.exchange(0), gS = gStats.guestSlow.exchange(0);
     uint64_t hT = gStats.hostTurns.exchange(0), hN = gStats.hostNs.exchange(0), hS = gStats.hostSlow.exchange(0);
     uint64_t sw = gStats.syncWaits.exchange(0);
+    uint64_t h[6];
+    for (int i = 0; i < 6; i++) h[i] = gStats.guestHist[i].exchange(0);
     return snprintf(out, size,
                     "%.1f 秒：客户机→主机 %llu 条 %.1f MB，主机→客户机 %llu 条 %.1f MB；"
                     "往返 %llu 次，每次主机耗时 %.2f ms（超 1ms 的 %llu 次），客户机耗时 %.2f ms（超 1ms 的 %llu 次）；"
-                    "栅栏等待 %llu 次",
+                    "栅栏等待 %llu 次；客户机耗时分布 <0.1ms %llu、<0.3ms %llu、<1ms %llu、<3ms %llu、<10ms %llu、"
+                    "≥10ms %llu（≥10ms 的多半是两帧之间闲着，不算进平均）",
                     sec, (unsigned long long)inM, inB / 1048576.0, (unsigned long long)outM, outB / 1048576.0,
                     (unsigned long long)hT, hT ? hN / 1e6 / hT : 0.0, (unsigned long long)hS,
-                    gT ? gN / 1e6 / gT : 0.0, (unsigned long long)gS, (unsigned long long)sw);
+                    gT ? gN / 1e6 / gT : 0.0, (unsigned long long)gS, (unsigned long long)sw,
+                    (unsigned long long)h[0], (unsigned long long)h[1], (unsigned long long)h[2],
+                    (unsigned long long)h[3], (unsigned long long)h[4], (unsigned long long)h[5]);
 }
