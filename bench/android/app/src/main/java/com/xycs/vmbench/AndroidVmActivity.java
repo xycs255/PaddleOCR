@@ -17,6 +17,7 @@ import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -46,6 +47,8 @@ import java.util.Locale;
 public class AndroidVmActivity extends Activity {
   private static final int MAX_LOG_CHARS = 300_000;
   private static final long USERDATA_BYTES = 8L << 30;
+  // 客户机屏幕（渲染器报给 SurfaceFlinger 的尺寸）
+  private static final int GUEST_W = 720, GUEST_H = 1280;
 
   private final Handler ui = new Handler(Looper.getMainLooper());
   private final StringBuilder log = new StringBuilder();
@@ -57,6 +60,8 @@ public class AndroidVmActivity extends Activity {
   private volatile int sfDeaths;
   private volatile double stageAt;
   private ScrollView scroll;
+  private FrameLayout screenBox;
+  private Button view;
   private Button download, boot, stop, cpus, share;
   private EditText input;
   private AndroidImage image;
@@ -79,7 +84,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14，无界面）· 版本 17");
+    title.setText("虚拟安卓（Android 14）· 版本 18");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -105,7 +110,9 @@ public class AndroidVmActivity extends Activity {
     cpus = button("");
     share = button("分享日志");
     Button copy = button("复制日志");
+    view = button("看画面");
     row2.addView(cpus);
+    row2.addView(view);
     row2.addView(copy);
     row2.addView(share);
     root.addView(row2);
@@ -130,7 +137,16 @@ public class AndroidVmActivity extends Activity {
     hs.addView(out);
     scroll = new ScrollView(this);
     scroll.addView(hs);
-    root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+    // 日志和屏幕叠在同一块区域，「看画面 / 看日志」切换
+    FrameLayout area = new FrameLayout(this);
+    area.addView(scroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    screenBox = new FrameLayout(this);
+    screenBox.setBackgroundColor(0xFF000000);
+    screenBox.addView(new VmScreen(this, GUEST_W, GUEST_H),
+        new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+    screenBox.setVisibility(android.view.View.GONE);
+    area.addView(screenBox, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    root.addView(area, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
     LinearLayout row3 = new LinearLayout(this);
     input = new EditText(this);
@@ -153,17 +169,20 @@ public class AndroidVmActivity extends Activity {
       ncpus = ncpus == 1 ? 2 : ncpus == 2 ? 4 : ncpus == 4 ? 6 : 1;
       refresh();
     });
+    view.setOnClickListener(v -> showScreen(screenBox.getVisibility() != android.view.View.VISIBLE));
     send.setOnClickListener(v -> sendCommand());
     input.setOnEditorActionListener((v, id, ev) -> {
       sendCommand();
       return true;
     });
     copy.setOnClickListener(v -> {
+      if (vm != null) appendGfxLog();  // 运行中也带上渲染器日志（窗口接没接上等）
       ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
       cm.setPrimaryClip(ClipData.newPlainText("android-vm", tail(log, 100_000)));
       Toast.makeText(this, "已复制最后 10 万字", Toast.LENGTH_SHORT).show();
     });
     share.setOnClickListener(v -> {
+      if (vm != null) appendGfxLog();  // 运行中也带上渲染器日志（窗口接没接上等）
       Intent i = new Intent(Intent.ACTION_SEND);
       i.setType("text/plain");
       i.putExtra(Intent.EXTRA_TEXT, tail(log, 100_000));
@@ -171,6 +190,12 @@ public class AndroidVmActivity extends Activity {
     });
     refresh();
     append(image.ready() ? "系统已下载，可以启动。" : "还没下载系统。");
+  }
+
+  private void showScreen(boolean on) {
+    screenBox.setVisibility(on ? android.view.View.VISIBLE : android.view.View.GONE);
+    scroll.setVisibility(on ? android.view.View.GONE : android.view.View.VISIBLE);
+    view.setText(on ? "看日志" : "看画面");
   }
 
   private static String tail(CharSequence s, int n) {
@@ -312,7 +337,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 17，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 18，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -341,7 +366,7 @@ public class AndroidVmActivity extends Activity {
     // 图形：虚拟机里的显示服务（surfaceflinger）通过 goldfish pipe 用 App 里的渲染器（手机 GPU）
     File gfxLog = new File(getFilesDir(), "vmgfx.log");
     gfxLog.delete();
-    String gfxSock = VmGfx.ensureStarted(getCacheDir(), gfxLog, 720, 1280);
+    String gfxSock = VmGfx.ensureStarted(getCacheDir(), gfxLog, GUEST_W, GUEST_H);
     post(gfxSock != null ? "图形渲染器已就绪" : "注意：" + VmGfx.error() + "，图形服务会起不来");
     long memMb = Math.min(4096, Math.max(2048, totalRamMb() / 4));
     List<String> cmd = new ArrayList<>(Arrays.asList(
@@ -437,7 +462,10 @@ public class AndroidVmActivity extends Activity {
         stageAt = sec;
         if (i == STAGES.length - 1) {
           showStatus(String.format(Locale.ROOT, "✅ 安卓启动完成！用时 %.0f 秒。可以在下面输入命令试试", sec), 0xFFD4EDDA);
-          ui.post(() -> Toast.makeText(this, "虚拟安卓启动完成", Toast.LENGTH_LONG).show());
+          ui.post(() -> {
+            Toast.makeText(this, "虚拟安卓启动完成", Toast.LENGTH_LONG).show();
+            showScreen(true);
+          });
         } else {
           showStatus(String.format(Locale.ROOT, "启动中（%d/%d）：%s，已用 %.0f 秒", i, STAGES.length - 1, STAGES[i][1], sec),
               0xFFFFF3CD);
@@ -489,10 +517,11 @@ public class AndroidVmActivity extends Activity {
         + "echo 蓝牙功能：$(pm has-feature android.hardware.bluetooth); "
         + "echo 崩溃次数：$(logcat -d -b crash | grep -c \"Process: \"); "
         + "logcat -d -b crash -v brief | grep -E \"Abort message|>>> |#0[0-9] \" | tail -24; "
-        + "logcat -d -b main,system -v brief | grep -iE \"clat|mode is|context of|lgetxattr|lstat \" | tail -20; "
+        + "echo 开机动画结束：$(getprop service.bootanim.exit); "
+        + "logcat -d -b main,system -v brief | grep -E \"RanchuHwc|SurfaceFlinger|BootAnimation|HostComposer|DisplayFinder\" | tail -30; "
         + "ls -lnZd /sys/fs/bpf /sys/fs/bpf/net_shared /sys/fs/bpf/net_shared/*clat* " + clat + " " + clat + "/clatd; "
         + "logcat -d -b main,system -v brief | grep -E \"^[EF]/\" "
-        + "| grep -vE \"RanchuHwc|E/ashmem|GenerationRegistry|lcd_density|RenderEngineType\" | tail -60; "
+        + "| grep -vE \"E/ashmem|GenerationRegistry|lcd_density|RenderEngineType\" | tail -60; "
         + "echo ==自动诊断结束==");
   }
 

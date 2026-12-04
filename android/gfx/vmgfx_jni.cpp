@@ -1,4 +1,5 @@
 // App 里调 vmgfx 的 JNI 接口（com.xycs.vmbench.VmGfx）。
+#include <android/native_window_jni.h>
 #include <jni.h>
 
 #include "vmgfx.h"
@@ -17,4 +18,11 @@ extern "C" JNIEXPORT void JNICALL Java_com_xycs_vmbench_VmGfx_logFile(JNIEnv* en
     const char* p = env->GetStringUTFChars(path, nullptr);
     vmgfx_log_file(p);
     env->ReleaseStringUTFChars(path, p);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_xycs_vmbench_VmGfx_setSurfaceNative(JNIEnv* env, jclass, jobject surface,
+                                                                        jint width, jint height) {
+    ANativeWindow* win = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
+    vmgfx_set_window(win, width, height);
+    if (win) ANativeWindow_release(win);  // vmgfx_set_window 自己 acquire 了一份
 }

@@ -1,5 +1,6 @@
 package com.xycs.vmbench;
 
+import android.view.Surface;
 import java.io.File;
 
 /**
@@ -15,8 +16,14 @@ final class VmGfx {
 
   private static native void logFile(String path);
 
+  private static native void setSurfaceNative(Surface surface, int width, int height);
+
   private static Thread thread;
   private static String error;
+  private static boolean loaded;
+  // 当前的显示窗口：渲染器库可能还没加载，先记下，加载后再交过去
+  private static Surface surface;
+  private static int surfaceWidth, surfaceHeight;
 
   private VmGfx() {}
 
@@ -29,6 +36,8 @@ final class VmGfx {
     if (thread != null && thread.isAlive()) return sock.getPath();
     try {
       System.loadLibrary("vmgfx");
+      loaded = true;
+      if (surface != null) setSurfaceNative(surface, surfaceWidth, surfaceHeight);
     } catch (Throwable t) {
       error = "没有图形渲染器（" + t.getMessage() + "）";
       return null;
@@ -54,6 +63,14 @@ final class VmGfx {
     }
     error = null;
     return sock.getPath();
+  }
+
+  /** 设置显示窗口（null 表示断开；返回时渲染器已不再用旧窗口）。UI 线程调用。 */
+  static synchronized void setSurface(Surface s, int width, int height) {
+    surface = s;
+    surfaceWidth = width;
+    surfaceHeight = height;
+    if (loaded) setSurfaceNative(s, width, height);
   }
 
   static String error() {

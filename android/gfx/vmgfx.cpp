@@ -48,6 +48,7 @@
 
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <android/native_window.h>
 #endif
 
 #include "vmgfx.h"
@@ -137,8 +138,30 @@ struct Global {
     gfxstream::OnLastColorBufferRef onLastColorBufferRef;
     std::atomic<uint64_t> nextPuid{1};
     std::atomic<gfxstream_sync_trigger_wait_t> triggerWait{nullptr};
+    int fbWidth = 0, fbHeight = 0;
 };
 Global* g = nullptr;
+
+// 显示窗口（App 的 SurfaceView）：渲染器可能还没初始化，先记下来，初始化完再接上。
+// 渲染器在 PostWorker 线程里把客户机 post 的帧直接画到这个窗口的 EGL surface 上（不读回 CPU）。
+std::mutex gWinLock;
+void* gWin = nullptr;  // ANativeWindow*（已 acquire）
+int gWinW = 0, gWinH = 0;
+
+void applyWindowLocked() {
+    if (!g || !g->renderer) return;
+#ifdef __ANDROID__
+    if (gWin) {
+        bool ok = g->renderer->showOpenGLSubwindow(static_cast<ANativeWindow*>(gWin), 0, 0, gWinW, gWinH,
+                                                   g->fbWidth, g->fbHeight, 1.0f, 0.0f, true, false);
+        logf("显示窗口 %dx%d（画面 %dx%d）：%s", gWinW, gWinH, g->fbWidth, g->fbHeight, ok ? "已接上" : "失败");
+        if (ok) g->renderer->repaintOpenGLDisplay();
+    } else {
+        g->renderer->destroyOpenGLSubwindow();
+        logf("显示窗口已断开");
+    }
+#endif
+}
 
 // 一个虚拟机连接：所有 pipe 共用，发送要加锁（每条消息头 + 数据必须连续写）
 class Conn {
@@ -671,7 +694,14 @@ bool initRenderer(int width, int height) {
     g->lib->setGuestAndroidApiLevel(34);
     g->lib->setSyncDevice(syncCreateTimeline, syncCreateFence, syncTimelineInc, syncDestroyTimeline,
                           syncRegisterTriggerWait, syncDeviceExists);
-    g->renderer = g->lib->initRenderer(width, height, features, false);
+#ifdef __ANDROID__
+    const bool useSubWindow = true;  // 画到 App 的 SurfaceView 上
+#else
+    const bool useSubWindow = false;  // 云端测试（Mesa 无窗口）
+#endif
+    g->fbWidth = width;
+    g->fbHeight = height;
+    g->renderer = g->lib->initRenderer(width, height, features, useSubWindow);
     if (!g->renderer) {
         logf("渲染器初始化失败");
         delete g;
@@ -682,6 +712,10 @@ bool initRenderer(int width, int height) {
     auto hw = g->renderer->getHardwareStrings();
     logf("渲染器就绪 %dx%d：%s / %s / %s", width, height, hw.vendor.c_str(), hw.renderer.c_str(),
          hw.version.c_str());
+    {
+        std::lock_guard<std::mutex> lock(gWinLock);
+        if (gWin) applyWindowLocked();
+    }
     return true;
 }
 
@@ -741,6 +775,22 @@ extern "C" int vmgfx_run(const char* addr, int width, int height) {
         close(fd);
     }
     return 0;
+}
+
+extern "C" void vmgfx_set_window(void* window, int width, int height) {
+#ifdef __ANDROID__
+    std::lock_guard<std::mutex> lock(gWinLock);
+    if (window == gWin && width == gWinW && height == gWinH) return;
+    if (window) ANativeWindow_acquire(static_cast<ANativeWindow*>(window));
+    void* old = gWin;
+    gWin = window;
+    gWinW = width;
+    gWinH = height;
+    applyWindowLocked();  // 先让渲染器放开旧窗口，再释放它
+    if (old) ANativeWindow_release(static_cast<ANativeWindow*>(old));
+#else
+    (void)window, (void)width, (void)height;
+#endif
 }
 
 extern "C" void vmgfx_log_file(const char* path) {
