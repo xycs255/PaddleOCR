@@ -85,7 +85,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 25");
+    title.setText("虚拟安卓（Android 14）· 版本 26");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -354,7 +354,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 25，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 26，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -385,7 +385,7 @@ public class AndroidVmActivity extends Activity {
     gfxLog.delete();
     String gfxSock = VmGfx.ensureStarted(getCacheDir(), gfxLog, GUEST_W, GUEST_H);
     post(gfxSock != null ? "图形渲染器已就绪" : "注意：" + VmGfx.error() + "，图形服务会起不来");
-    // 网络：vmnet（用户态 NAT）作为子进程跑，虚拟机的 eth0 经 unix socket 连它
+    // 网络：vmnet（用户态 NAT）作为子进程跑，虚拟机的 eth1 经 unix socket 连它
     File netSock = new File(getCacheDir(), "vmnet.sock");
     Process net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock);
     try {
@@ -537,7 +537,7 @@ public class AndroidVmActivity extends Activity {
             showScreen(true);
           });
           ui.postDelayed(this::autoDiagnose, 5000);  // 开机完成也跑一遍，结果在日志里
-          // 以太网服务在开机完成后才接管 eth0，拿地址、联网检测要一会儿：40 秒和 2 分钟各看一次
+          // 以太网服务在开机完成后才接管 eth1，拿地址、联网检测要一会儿：40 秒和 2 分钟各看一次
           ui.postDelayed(this::netDiagnose, 40000);
           ui.postDelayed(this::netDiagnose, 120000);
         } else {
@@ -600,14 +600,14 @@ public class AndroidVmActivity extends Activity {
     // 网卡和地址 → 安卓有没有把以太网当成默认网络（VALIDATED 表示联网检测通过）→ 域名解析和 TCP 实际试一次。
     // ping 只用来看域名解析（vmnet 不转发 ICMP，ping 本身不会通）
     send("echo ==网络诊断==; ip -o link | cut -d: -f2 | tr -d ' ' | tr '\\n' ' '; echo; "
-        + "dmesg | grep -iE \"bess|eth0|vector\" | tail -5; ip -4 addr show eth0 | grep -E \"eth0|inet\"; ip route show table all | grep -m3 default; "
+        + "dmesg | grep -iE \"bess|eth1|vector\" | tail -5; ip -4 addr show eth1 | grep -E \"eth1|inet\"; ip route show table all | grep -m3 default; "
         + "dumpsys connectivity | grep -E \"Active default network|NetworkAgentInfo\\{\" | cut -c1-260 | head -3; "
         + "ping -c1 -W2 www.baidu.com 2>&1 | head -1; "
         + "printf \"HEAD / HTTP/1.0\\r\\nHost: www.baidu.com\\r\\n\\r\\n\" | nc -w 8 www.baidu.com 80 | head -1; "
-        + "echo 网卡收发包：rx=$(cat /sys/class/net/eth0/statistics/rx_packets) tx=$(cat /sys/class/net/eth0/statistics/tx_packets); "
+        + "echo 网卡收发包：rx=$(cat /sys/class/net/eth1/statistics/rx_packets) tx=$(cat /sys/class/net/eth1/statistics/tx_packets); "
         + "logcat -d | grep -iE \"EthernetTracker|EthernetNetworkFactory|DhcpClient|NetworkMonitor|IpClient\" | cut -c1-200 | tail -12; "
         // IpClient（DHCP）的过程日志大多不进 logcat，在 network_stack 服务自己的日志里
-        + "echo IpClient：; dumpsys network_stack 2>&1 | grep -iE \"eth0|dhcp|provision|can.t find|denial|exception\" | cut -c1-220 | tail -30; "
+        + "echo 以太网服务：; dumpsys ethernet 2>&1 | grep -iE \"eth1\" | cut -c1-220 | head -6; echo IpClient：; dumpsys network_stack 2>&1 | grep -iE \"eth1|dhcp|provision|can.t find|denial|exception\" | cut -c1-220 | tail -30; "
         + "echo ==网络诊断结束==");
   }
 

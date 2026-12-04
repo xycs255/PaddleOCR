@@ -1,8 +1,8 @@
 diff --git a/arch/um/drivers/vector_kern.c b/arch/um/drivers/vector_kern.c
-index 2cc900554..053d091de 100644
+index 2cc900554..d92451f33 100644
 --- a/arch/um/drivers/vector_kern.c
 +++ b/arch/um/drivers/vector_kern.c
-@@ -1601,7 +1601,11 @@ static void vector_eth_configure(
+@@ -1601,7 +1601,15 @@ static void vector_eth_configure(
  	 * netdevice, that is OK, register_netdev{,ice}() will notice this
  	 * and fail.
  	 */
@@ -10,8 +10,12 @@ index 2cc900554..053d091de 100644
 +	/* Named ethN rather than vecN: Android's EthernetService only manages
 +	 * interfaces matching its config_ethernet_iface_regex, "eth\\d" by
 +	 * default, so a vecN device is never brought up or given an address.
++	 * Numbering starts at eth1: the emulator image's connectivity overlay
++	 * lists eth0 in config_ethernet_interfaces without NOT_RESTRICTED
++	 * ("eth0;11,12,14;;"), which keeps it from ever becoming the default
++	 * network, so DHCP is never started on it.
 +	 */
-+	snprintf(dev->name, sizeof(dev->name), "eth%d", n);
++	snprintf(dev->name, sizeof(dev->name), "eth%d", n + 1);
  	vector_setup_etheraddr(dev, uml_vector_fetch_arg(def, "mac"));
  	vp = netdev_priv(dev);
  

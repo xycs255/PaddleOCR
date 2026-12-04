@@ -67,7 +67,11 @@ App 里 `libvmgfx.so` 在 App 进程内起渲染器，监听 `cacheDir/vmgfx.soc
 
 - **客户机**：UML 的 vector 网卡驱动（`CONFIG_UML_NET_VECTOR`），bess 传输——每个以太网帧是 unix
   `SOCK_SEQPACKET` socket 上的一个包。内核参数 `vec0:transport=bess,dst=<socket>,mac=5a:94:ef:e4:0c:ee`，
-  安卓里是 `eth0`（UML 原本叫 `vecN`，补丁 0007 改成 `ethN`，EthernetService 只认 `eth\d`）。vinit 声明 `android.hardware.ethernet` 功能，EthernetService 才会接管 eth0（DHCP、设成默认网络）。
+  安卓里是 `eth1`（UML 原本叫 `vecN`，补丁 0007 改成从 `eth1` 起编号：EthernetService 只认 `eth\d`，
+  而模拟器镜像的 connectivity overlay 把 `eth0` 配成受限网络 `eth0;11,12,14;;`——没有 NOT_RESTRICTED，
+  安卓永远不会把它设成默认网络，也就不会去要地址）。vinit 声明 `android.hardware.ethernet` 功能，
+  EthernetService 才会接管 eth1（DHCP、设成默认网络）。
+- vmnet 会记录前 40 个收发帧和 gVisor 网络栈的丢包计数（`net/framelog.go`），排查网络问题时看 `vmnet:` 开头的日志。
 - **主机端 `vmnet`**（`net/main.go`）：gvisor-tap-vsock 的 gVisor 网络栈，网关 `192.168.127.1` 同时是 DHCP 和
   DNS 服务器；客户机的 TCP/UDP 连接换成 App 自己的 socket 发出去，域名用手机系统的解析器（cgo）。
   App 把它当子进程跑（`libvmnet.so`），标准输入关闭时自己退出。
