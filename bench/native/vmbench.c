@@ -108,7 +108,7 @@ struct shared {
     uint32_t resp __attribute__((aligned(128)));
     uint32_t resp_waiters;
     uint32_t value __attribute__((aligned(128)));  // 「内核」算出的返回值
-    int spin;                                      // 等待时先忙等多少次再睡
+    uint64_t spin_ns;                              // 等待时先忙等多久（纳秒）再睡
     double ns __attribute__((aligned(128)));       // 结果：每次多少纳秒
     int err;                                       // 失败时的 errno
     char why[120];                                 // 失败原因
@@ -177,17 +177,23 @@ static void spin_for_ms(int ms) {
 }
 
 // ---------- 交接：一个进程把请求交给另一个进程，等它回话 ----------
-// 等的一方先忙等 spin 次，还没等到就 futex 睡下；叫醒的一方只在对方真的睡了时才做 futex 唤醒
-// （「有人在睡」的标记，省掉大多数唤醒系统调用）。spin=0 是纯睡眠唤醒，spin 很大是纯忙等。
+// 等的一方先忙等 spin_ns 纳秒，还没等到就 futex 睡下；叫醒的一方只在对方真的睡了时才做 futex 唤醒
+// （「有人在睡」的标记，省掉大多数唤醒系统调用）。0 是纯睡眠唤醒，很大是纯忙等。
+// 忙等预算按时间算，不按次数：不同 CPU 上一次 yield 的耗时差好几倍（骁龙 8 至尊版上 4000 次只要约 1 µs）。
 
 static inline long futex(uint32_t *a, int op, uint32_t v) {
     return syscall(__NR_futex, a, op, v, NULL, NULL, 0);
 }
 
-static inline void wait_ne(uint32_t *word, uint32_t *waiters, uint32_t old, int spin) {
-    for (int i = 0; i < spin; i++) {
-        if (__atomic_load_n(word, __ATOMIC_ACQUIRE) != old) return;
-        cpu_relax();
+static inline void wait_ne(uint32_t *word, uint32_t *waiters, uint32_t old, uint64_t spin_ns) {
+    if (spin_ns) {
+        uint64_t end = now_ns() + spin_ns;
+        do {
+            for (int i = 0; i < 64; i++) {
+                if (__atomic_load_n(word, __ATOMIC_ACQUIRE) != old) return;
+                cpu_relax();
+            }
+        } while (now_ns() < end);
     }
     while (__atomic_load_n(word, __ATOMIC_SEQ_CST) == old) {
         __atomic_add_fetch(waiters, 1, __ATOMIC_SEQ_CST);
@@ -207,7 +213,7 @@ static inline void post(uint32_t *word, uint32_t *waiters, uint32_t v) {
 static void server_loop(void) {
     uint32_t last = 0;
     for (;;) {
-        wait_ne(&sh->req, &sh->req_waiters, last, sh->spin);
+        wait_ne(&sh->req, &sh->req_waiters, last, sh->spin_ns);
         last = __atomic_load_n(&sh->req, __ATOMIC_ACQUIRE);
         if (last == STOP) return;
         sh->value = EMULATED_RET;
@@ -221,12 +227,12 @@ static inline uint32_t client_call(void) {
     if (s == STOP) s = ++client_seq;
     uint32_t old = __atomic_load_n(&sh->resp, __ATOMIC_ACQUIRE);
     post(&sh->req, &sh->req_waiters, s);
-    wait_ne(&sh->resp, &sh->resp_waiters, old, sh->spin);
+    wait_ne(&sh->resp, &sh->resp_waiters, old, sh->spin_ns);
     return sh->value;
 }
 
-static pid_t start_server(int spin) {
-    sh->spin = spin;
+static pid_t start_server(uint64_t spin_ns) {
+    sh->spin_ns = spin_ns;
     client_seq = 0;
     pid_t p = fork();
     if (p == 0) {
@@ -323,15 +329,18 @@ static void c_trap(long n) {
     loop_getppid(n, MAGIC, EMULATED_RET);
 }
 
-static void c_trap_handoff(long n, int spin) {
-    pid_t srv = start_server(spin);  // 「内核」进程，在装过滤器之前分出去
+#define SPIN_HYBRID_NS 50000ull      // 先忙等 50 µs
+#define SPIN_FOREVER_NS (1ull << 62)
+
+static void c_trap_handoff(long n, uint64_t spin_ns) {
+    pid_t srv = start_server(spin_ns);  // 「内核」进程，在装过滤器之前分出去
     if (set_sigsys(on_sigsys_handoff) < 0) { fail("sigaction 失败", errno); stop_server(srv); return; }
     if (install_filter(SECCOMP_RET_TRAP, 0) < 0) { fail("装不上 seccomp 过滤器", errno); stop_server(srv); return; }
     loop_getppid(n, MAGIC, EMULATED_RET);
     stop_server(srv);
 }
 static void c_trap_handoff_futex(long n) { c_trap_handoff(n, 0); }
-static void c_trap_handoff_hybrid(long n) { c_trap_handoff(n, 4000); }
+static void c_trap_handoff_hybrid(long n) { c_trap_handoff(n, SPIN_HYBRID_NS); }
 
 // seccomp 通知：被拦的进程睡下，监管进程从 fd 里收请求、回结果（内核替我们做交接）
 static int send_fd(int sock, int fd) {
@@ -502,9 +511,9 @@ out:
 
 // ---------- 两个进程之间来回交接（不经过拦截），看交接本身多快 ----------
 
-static double t_pingpong(long n, int spin) {
+static double t_pingpong(long n, uint64_t spin_ns) {
     reset_shared();
-    pid_t srv = start_server(spin);
+    pid_t srv = start_server(spin_ns);
     pin(cpu_a);
     for (int i = 0; i < 100; i++) client_call();
     uint64_t t0 = now_ns();
@@ -691,8 +700,8 @@ static double w_notif_sync(long n) { return t_user_notif(n, 1); }
 static double w_sysemu(long n) { return t_ptrace(n, 0); }
 static double w_ptrace_syscall(long n) { return t_ptrace(n, 1); }
 static double w_pp_futex(long n) { return t_pingpong(n, 0); }
-static double w_pp_hybrid(long n) { return t_pingpong(n, 4000); }
-static double w_pp_spin(long n) { return t_pingpong(n, 1 << 30); }
+static double w_pp_hybrid(long n) { return t_pingpong(n, SPIN_HYBRID_NS); }
+static double w_pp_spin(long n) { return t_pingpong(n, SPIN_FOREVER_NS); }
 static double w_fault_native(long n) { reset_shared(); return t_fault_native(n); }
 static double w_fault_memfd(long n) { reset_shared(); return t_fault_memfd(n); }
 static double w_fault_sigsegv(long n) { reset_shared(); return t_fault_sigsegv(n); }
@@ -719,13 +728,13 @@ static struct test tests[] = {
     {0, "filter_allow", "系统调用·过滤器放行", w_filter_allow, 200000, "装了 seccomp 过滤器但这个调用不拦"},
     {0, "seccomp_trap", "seccomp 陷入", w_trap, 50000, "拦下 → 本进程信号处理 → 返回"},
     {0, "trap_futex", "陷入+交给内核进程·睡眠唤醒", w_trap_handoff_futex, 20000, "完整路径：拦下→交给另一个进程→等回话"},
-    {1, "trap_hybrid", "陷入+交给内核进程·先忙等", w_trap_handoff_hybrid, 20000, "同上，等的时候先忙等一会儿再睡"},
+    {1, "trap_hybrid", "陷入+交给内核进程·先忙等", w_trap_handoff_hybrid, 20000, "同上，等的时候先忙等 50 µs 再睡"},
     {0, "user_notif", "seccomp 通知", w_notif, 20000, "内核把调用转给监管进程（5.0+）"},
     {0, "user_notif_sync", "seccomp 通知·同步唤醒", w_notif_sync, 20000, "同上，加同步唤醒标志（6.6+）"},
     {0, "ptrace_sysemu", "ptrace 拦截", w_sysemu, 10000, "PTRACE_SYSEMU，UML 的老办法（5.3+）"},
     {0, "ptrace_syscall", "ptrace 进出各停一次", w_ptrace_syscall, 10000, "旧内核没有 SYSEMU 时的退路"},
     {0, "pp_futex", "进程交接·睡眠唤醒", w_pp_futex, 20000, "两个进程来回一次，futex"},
-    {1, "pp_hybrid", "进程交接·先忙等", w_pp_hybrid, 50000, "先忙等再睡"},
+    {1, "pp_hybrid", "进程交接·先忙等", w_pp_hybrid, 50000, "先忙等 50 µs 再睡"},
     {1, "pp_spin", "进程交接·纯忙等", w_pp_spin, 100000, "两个核都一直转，最快但费电"},
     {0, "fault_native", "缺页·原生", w_fault_native, 4096, "新内存第一次写，每页"},
     {0, "fault_memfd", "缺页·共享内存", w_fault_memfd, 4096, "memfd 共享映射第一次写，每页"},
@@ -895,7 +904,7 @@ int main(int argc, char **argv) {
     pick_cpus();
     pin(cpu_a);
 
-    printf("== vmbench 1：用户态内核方案的机制测试（%s） ==\n", ARCH_NAME);
+    printf("== vmbench 2：用户态内核方案的机制测试（%s） ==\n", ARCH_NAME);
     print_env();
     printf("\n预热中……\n");
     spin_for_ms(400);
