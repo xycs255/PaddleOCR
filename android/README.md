@@ -11,6 +11,9 @@
 | `tools/lpunpack.py` | 从模拟器镜像的 super 分区里拆出 system、vendor、product、system_ext、system_dlkm |
 | `vinit/vinit.c` | 第一阶段启动程序：挂载各个分区（每个分区一个 ubd 磁盘），准备 /dev、/proc、/sys，换掉 vendor 的 fstab，交给 `/system/bin/init selinux_setup` |
 | `tools/qemu-test.sh` | 云端测试：arm64 QEMU 模拟机里跑 UML 内核，启动安卓，记录日志 |
+| `tools/pull-logcat.sh` | 从云端测试的工作盘里取出探针存的完整 logcat |
+| `kernel/cloud-test.config` | 云端测试备选：单核 + UML 时间旅行（inf-cpu）。实测太慢，没用上 |
+| `build-app.sh` | 把手机版内核（`libumlandroid.so`）和 `vinit.cpio` 放进测试 App（`bench/android`） |
 
 内核补丁在 `../bench/uml/patches/`（两边共用）。
 
@@ -21,6 +24,23 @@
 
 用 Android SDK 的 `system-images;android-34;default;arm64-v8a`（userdebug、只有 64 位）。
 原版 `fstab.ranchu` 要求 /data 做元数据加密（需要主线内核没有的 dm-default-key），所以 vinit 换成不加密的 fstab。
+
+## 手机上
+
+测试 App 的第二个桌面图标「虚拟安卓」（`bench/android/.../AndroidVmActivity.java`）：
+1. 「下载系统」：从 Google 官方地址下载上面那个镜像的 zip（705 MB，断点续传，校验 SHA-1），
+   边解压边拆 super 分区（`AndroidImage.java`，和 `lpunpack.py` 逐字节一致），zip 拆完删掉，约占 1.5 GB。
+2. 「启动安卓」：/data 是一个 8 GB 的稀疏空文件，第一次启动时安卓自己格式化（fstab 里的 `formattable`）；
+   没有 metadata 盘，vinit 给 /metadata 一个 tmpfs。核数可选 1/2/4/6。
+3. 控制台：内核和 init 的日志；启动后控制台上有 shell，输入框可以敲命令。
+
+需要在开发者选项里打开「停用子进程限制」：虚拟机里每个进程在手机上都是 App 的一个子进程，安卓默认超过 32 个就杀。
+
+## 云端测试的限制
+
+QEMU 纯软件模拟比真机慢几十倍。安卓一次拉起几十个服务时，一个空的 `su 0 true` 要 38 秒，
+netd 等 `iptables-restore` 回应写死 5 秒，必然超时退出，并连带重启 zygote。这是模拟环境太慢造成的，
+在真机上验证。（试过 UML 时间旅行 inf-cpu 让超时不按真实时间走，但单核太慢，二十多分钟没有进展。）
 
 ## 进度
 
@@ -34,5 +54,8 @@
 | servicemanager、logd、vold、keystore2，/data 挂载 | ✅ |
 | bpfloader：UML 没有 BPF JIT，缺 `bpf_jit_enable`，init 直接重启 | 已修（补丁 0003；程序走解释器） |
 | apexd：/data 里的 APEX（含 ART）要 dm-verity | 已加 `BLK_DEV_DM`、`DM_VERITY`；云端模拟太慢，用 `vm.prop.apexd.config.dm_create.timeout` 放宽 |
-| zygote 启动（之前因 ART 没激活退出） | 验证中 |
-| system_server | 未到 |
+| 32 个 APEX 全部激活（云端模拟要放宽 dm 超时） | ✅ |
+| netd（按 android-base 补齐 netfilter） | ✅ 能起来；云端因模拟太慢超时 |
+| zygote 进入 ART（`Using CollectorTypeCC GC`） | ✅ |
+| /data 空文件由安卓自己格式化 | ✅ |
+| system_server | 在手机上验证 |

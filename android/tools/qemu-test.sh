@@ -3,6 +3,7 @@
 # QEMU 是纯软件模拟（没有硬件加速），比真机慢几十倍，只用来验证「能不能启动、卡在哪」。
 #
 # 用法：qemu-test.sh <UML 内核（glibc 版）> <镜像目录> <日志> [超时秒数] [额外内核参数…]
+# 推荐用 kernel/build.sh test 编的测试版内核，加参数 time-travel=inf-cpu（见 kernel/cloud-test.config）
 # 镜像目录里要有：system.img vendor.img product.img system_ext.img system_dlkm.img（lpunpack 拆出来的）
 set -euo pipefail
 KERNEL=$1 IMG=$2 LOG=$3 TIMEOUT=${4:-3000}; shift 4 || true
@@ -26,8 +27,8 @@ $CC -Wall -o "$W/vinitroot/init" "$HERE/../vinit/vinit.c"
 D="$W/disk"; rm -rf "$D" && mkdir -p "$D"
 cp "$KERNEL" "$D/linux" && cp "$W/vinit.cpio" "$D/"
 for p in system vendor product system_ext system_dlkm; do ln "$IMG/$p.img" "$D/$p.img" 2>/dev/null || cp "$IMG/$p.img" "$D/"; done
-truncate -s 4G "$D/userdata.img" && mkfs.ext4 -q -O quota,casefold -E encoding=utf8 "$D/userdata.img"
-truncate -s 16M "$D/metadata.img" && mkfs.ext4 -q "$D/metadata.img"
+# userdata 和手机上一样是全零的空文件，由安卓的 fs_mgr 第一次启动时格式化（fstab 里的 formattable）；没有 metadata 盘
+truncate -s 4G "$D/userdata.img"
 cat > "$D/run.sh" <<RUN
 #!/bin/sh
 cd /w
@@ -37,7 +38,7 @@ probe() {
   while :; do
     # 完整 logcat 存进 /data（跑完后从 userdata 镜像里取出来），控制台只打关键信息
     # 卡住的 iptables-restore：在等什么（wchan、内核栈），以及一次 iptables 要多久
-    echo 'echo ==诊断==; for p in $(pidof iptables-restore ip6tables-restore); do echo pid $p $(su 0 cat /proc/$p/wchan) $(su 0 cut -d" " -f3 /proc/$p/stat); su 0 cat /proc/$p/stack; done; time su 0 true; time su 0 iptables -w -t filter -S OUTPUT; echo ==诊断结束=='
+    echo 'echo ==诊断==; for p in \$(pidof iptables-restore ip6tables-restore); do echo pid \$p \$(su 0 cat /proc/\$p/wchan) \$(su 0 cut -d" " -f3 /proc/\$p/stat); su 0 cat /proc/\$p/stack; done; time su 0 true; time su 0 iptables -w -t filter -S OUTPUT; echo ==诊断结束=='
     echo 'echo ==探针==; getprop | grep -E "init.svc.(zygote|system_server|servicemanager|surfaceflinger|netd|bpfloader|vold)|boot_completed"; logcat -d -b all -v threadtime > /data/local/tmp/vm-logcat.txt; sync; grep -E " [EF] (netd|Netd|zygote|Zygote|AndroidRuntime|SystemServer|system_server|art|linker)" /data/local/tmp/vm-logcat.txt | tail -40; echo ==探针结束=='
     sleep \${PROBE_EVERY:-300}
   done
@@ -45,8 +46,8 @@ probe() {
 echo "HOST: 启动 UML"
 probe | ./linux mem=\${UML_MEM:-2048M} initrd=/w/vinit.cpio \\
   ubd0r=system.img ubd1r=vendor.img ubd2r=product.img ubd3r=system_ext.img ubd4r=system_dlkm.img \\
-  ubd5=userdata.img ubd6=metadata.img \\
-  vm.disks=system,vendor,product,system_ext,system_dlkm,userdata,metadata \\
+  ubd5=userdata.img \\
+  vm.disks=system,vendor,product,system_ext,system_dlkm,userdata \\
   androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.serialno=VM0001 \\
   printk.devkmsg=on vm.prop.apexd.config.dm_create.timeout=60000 \\
   con=null con0=fd:0,fd:1 seccomp=on $EXTRA

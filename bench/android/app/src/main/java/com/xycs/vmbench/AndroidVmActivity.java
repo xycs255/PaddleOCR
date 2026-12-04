@@ -1,0 +1,421 @@
+package com.xycs.vmbench;
+
+import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.graphics.Typeface;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.StatFs;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.HorizontalScrollView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.io.Writer;
+import java.io.OutputStreamWriter;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * 虚拟安卓：在用户态内核（libumlandroid.so）里启动 Android 14，暂时没有图形界面。
+ *
+ * <p>输出是虚拟机的控制台：内核日志 + Android init 的日志；启动后控制台上有一个 shell（userdebug 镜像的
+ * console 服务），下面的输入框可以往里敲命令，比如 getprop sys.boot_completed。
+ */
+public class AndroidVmActivity extends Activity {
+  private static final int MAX_LOG_CHARS = 300_000;
+  private static final long USERDATA_BYTES = 8L << 30;
+
+  private final Handler ui = new Handler(Looper.getMainLooper());
+  private final StringBuilder log = new StringBuilder();
+  private final StringBuilder pending = new StringBuilder();
+  private TextView out;
+  private ScrollView scroll;
+  private Button download, boot, stop, cpus, share;
+  private EditText input;
+  private AndroidImage image;
+  private volatile Process vm;
+  private volatile Writer console;
+  private volatile boolean busy;
+  private int ncpus = 4;
+  private Writer logFile;
+
+  @Override
+  protected void onCreate(Bundle state) {
+    super.onCreate(state);
+    image = new AndroidImage(new File(getFilesDir(), "android14"));
+    int pad = dp(12);
+
+    LinearLayout root = new LinearLayout(this);
+    root.setOrientation(LinearLayout.VERTICAL);
+    root.setPadding(pad, pad, pad, pad);
+    if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
+
+    TextView title = new TextView(this);
+    title.setText("虚拟安卓（Android 14，无界面）");
+    title.setTextSize(20);
+    title.setTypeface(Typeface.DEFAULT_BOLD);
+    root.addView(title);
+
+    TextView hint = new TextView(this);
+    hint.setText("第一次先点「下载系统」：从 Google 官方下载 Android 14 模拟器镜像（705 MB），手机上拆包后约占 1.5 GB。\n"
+        + "启动前请在 开发者选项 里打开「停用子进程限制」（Disable child process restrictions）："
+        + "虚拟机里每个进程在手机上都是这个 App 的一个子进程，安卓默认超过 32 个就会被系统杀掉。\n"
+        + "启动时请插电、别锁屏、别切走。启动后可在下面输入框敲命令（例如 getprop sys.boot_completed），结束后点「分享日志」发过来。");
+    hint.setTextSize(13);
+    hint.setPadding(0, dp(4), 0, dp(8));
+    root.addView(hint);
+
+    LinearLayout row1 = new LinearLayout(this);
+    download = button("下载系统");
+    boot = button("启动安卓");
+    stop = button("停止");
+    row1.addView(download);
+    row1.addView(boot);
+    row1.addView(stop);
+    root.addView(row1);
+    LinearLayout row2 = new LinearLayout(this);
+    cpus = button("");
+    share = button("分享日志");
+    Button copy = button("复制日志");
+    row2.addView(cpus);
+    row2.addView(copy);
+    row2.addView(share);
+    root.addView(row2);
+
+    out = new TextView(this);
+    out.setTypeface(Typeface.MONOSPACE);
+    out.setTextSize(10);
+    out.setTextIsSelectable(true);
+    out.setGravity(Gravity.START);
+    HorizontalScrollView hs = new HorizontalScrollView(this);
+    hs.addView(out);
+    scroll = new ScrollView(this);
+    scroll.addView(hs);
+    root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+    LinearLayout row3 = new LinearLayout(this);
+    input = new EditText(this);
+    input.setHint("控制台命令");
+    input.setSingleLine(true);
+    input.setTypeface(Typeface.MONOSPACE);
+    input.setImeOptions(EditorInfo.IME_ACTION_SEND);
+    row3.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+    Button send = new Button(this);
+    send.setText("发送");
+    send.setAllCaps(false);
+    row3.addView(send);
+    root.addView(row3);
+    setContentView(root);
+
+    download.setOnClickListener(v -> install());
+    boot.setOnClickListener(v -> startVm());
+    stop.setOnClickListener(v -> stopVm());
+    cpus.setOnClickListener(v -> {
+      ncpus = ncpus == 1 ? 2 : ncpus == 2 ? 4 : ncpus == 4 ? 6 : 1;
+      refresh();
+    });
+    send.setOnClickListener(v -> sendCommand());
+    input.setOnEditorActionListener((v, id, ev) -> {
+      sendCommand();
+      return true;
+    });
+    copy.setOnClickListener(v -> {
+      ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+      cm.setPrimaryClip(ClipData.newPlainText("android-vm", tail(log, 100_000)));
+      Toast.makeText(this, "已复制最后 10 万字", Toast.LENGTH_SHORT).show();
+    });
+    share.setOnClickListener(v -> {
+      Intent i = new Intent(Intent.ACTION_SEND);
+      i.setType("text/plain");
+      i.putExtra(Intent.EXTRA_TEXT, tail(log, 100_000));
+      startActivity(Intent.createChooser(i, "分享日志"));
+    });
+    refresh();
+    append(image.ready() ? "系统已下载，可以启动。" : "还没下载系统。");
+  }
+
+  private static String tail(CharSequence s, int n) {
+    return s.length() <= n ? s.toString() : s.subSequence(s.length() - n, s.length()).toString();
+  }
+
+  private void refresh() {
+    boolean running = vm != null;
+    download.setEnabled(!busy && !running && !image.ready());
+    boot.setEnabled(!busy && !running && image.ready());
+    stop.setEnabled(running);
+    cpus.setEnabled(!running);
+    cpus.setText(ncpus + " 核");
+  }
+
+  private Button button(String text) {
+    Button b = new Button(this);
+    b.setText(text);
+    b.setAllCaps(false);
+    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+    lp.setMargins(0, 0, dp(4), 0);
+    b.setLayoutParams(lp);
+    return b;
+  }
+
+  private int dp(int v) {
+    return Math.round(v * getResources().getDisplayMetrics().density);
+  }
+
+  private void append(String line) {
+    log.append(line).append('\n');
+    if (log.length() > MAX_LOG_CHARS * 2) log.delete(0, log.length() - MAX_LOG_CHARS);
+    out.setText(tail(log, MAX_LOG_CHARS / 3));
+    scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN));
+  }
+
+  /** 后台线程来的输出攒一下，最多每 0.3 秒刷新一次界面（启动时一秒上百行）。 */
+  private void post(String line) {
+    synchronized (pending) {
+      boolean first = pending.length() == 0;
+      pending.append(line).append('\n');
+      if (!first) return;
+    }
+    ui.postDelayed(() -> {
+      String s;
+      synchronized (pending) {
+        s = pending.toString();
+        pending.setLength(0);
+      }
+      log.append(s);
+      if (log.length() > MAX_LOG_CHARS * 2) log.delete(0, log.length() - MAX_LOG_CHARS);
+      out.setText(tail(log, MAX_LOG_CHARS / 3));
+      scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN));
+    }, 300);
+  }
+
+  // ---- 下载 ----
+
+  private void install() {
+    long free = new StatFs(getFilesDir().getPath()).getAvailableBytes();
+    if (free < (3L << 30)) {
+      append(String.format(Locale.ROOT, "手机剩余空间 %.1f GB，下载和拆包需要约 3 GB。", free / 1e9));
+      return;
+    }
+    busy = true;
+    refresh();
+    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    append("开始下载：" + AndroidImage.URL);
+    new Thread(() -> {
+      String end;
+      long t0 = System.nanoTime();
+      try {
+        final String[] lastStep = {""};
+        final long[] lastPct = {-1};
+        image.install((what, done, total) -> {
+          long pct = total > 0 ? done * 100 / total : 0;
+          if (!what.equals(lastStep[0]) || pct / 5 != lastPct[0] / 5) {
+            lastStep[0] = what;
+            lastPct[0] = pct;
+            post(String.format(Locale.ROOT, "%s %d%%（%.0f / %.0f MB）", what, pct, done / 1048576.0, total / 1048576.0));
+          }
+        });
+        StringBuilder sb = new StringBuilder("完成，用时 ");
+        sb.append(String.format(Locale.ROOT, "%.0f 秒：", (System.nanoTime() - t0) / 1e9));
+        for (String p : AndroidImage.PARTS)
+          sb.append(String.format(Locale.ROOT, " %s %.0f MB", p, image.part(p).length() / 1048576.0));
+        end = sb.toString();
+      } catch (Exception e) {
+        end = "失败：" + e.getMessage();
+      }
+      String e = end;
+      ui.post(() -> {
+        busy = false;
+        append(e);
+        refresh();
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+      });
+    }).start();
+  }
+
+  // ---- 启动 ----
+
+  private void startVm() {
+    String libDir = getApplicationInfo().nativeLibraryDir;
+    File kernel = new File(libDir, "libumlandroid.so");
+    if (!kernel.exists()) {
+      append("这个 APK 里没有安卓版内核（编译时没运行 android/build-app.sh）");
+      return;
+    }
+    busy = true;
+    refresh();
+    log.setLength(0);
+    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    new Thread(() -> {
+      String end;
+      try {
+        end = runVm(kernel);
+      } catch (Exception e) {
+        end = "（运行失败：" + e + "）";
+      }
+      String e = end;
+      ui.post(() -> {
+        vm = null;
+        console = null;
+        busy = false;
+        append(e);
+        append("App 版本 6，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+            + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
+        refresh();
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        closeLogFile();
+      });
+    }).start();
+  }
+
+  private String runVm(File kernel) throws Exception {
+    File dir = image.dir;
+    // 第一阶段启动程序（vinit），每次从 APK 里重新拷，App 升级后就是新的
+    File cpio = new File(getFilesDir(), "vinit.cpio");
+    try (InputStream in = getAssets().open("vinit.cpio"); OutputStream os = new FileOutputStream(cpio)) {
+      byte[] buf = new byte[1 << 16];
+      int n;
+      while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+    }
+    // /data：一个稀疏的空文件，第一次启动时由安卓自己格式化（fstab 里的 formattable）
+    File userdata = new File(dir, "userdata.img");
+    if (!userdata.exists()) {
+      try (RandomAccessFile f = new RandomAccessFile(userdata, "rw")) {
+        f.setLength(USERDATA_BYTES);
+      }
+      post("新建 /data（" + (USERDATA_BYTES >> 30) + " GB 稀疏文件），第一次启动会格式化");
+    }
+    long memMb = Math.min(4096, Math.max(2048, totalRamMb() / 4));
+    List<String> cmd = new ArrayList<>(Arrays.asList(
+        kernel.getPath(),
+        "mem=" + memMb + "M",
+        "ncpus=" + ncpus,
+        "initrd=" + cpio.getPath(),
+        "ubd0r=" + image.part("system").getPath(),
+        "ubd1r=" + image.part("vendor").getPath(),
+        "ubd2r=" + image.part("product").getPath(),
+        "ubd3r=" + image.part("system_ext").getPath(),
+        "ubd4r=" + image.part("system_dlkm").getPath(),
+        "ubd5=" + userdata.getPath(),
+        "vm.disks=system,vendor,product,system_ext,system_dlkm,userdata",
+        "androidboot.hardware=ranchu",
+        "androidboot.selinux=permissive",
+        "androidboot.serialno=VM0001",
+        "printk.devkmsg=on",
+        "con=null",
+        "con0=fd:0,fd:1",
+        "seccomp=on"));
+    post("启动：" + TextUtils.join(" ", cmd.subList(1, cmd.size())).replace(dir.getPath() + "/", ""));
+    openLogFile();
+
+    ProcessBuilder pb = new ProcessBuilder(cmd);
+    pb.redirectErrorStream(true);
+    pb.environment().put("TMPDIR", getCacheDir().getPath());
+    long t0 = System.nanoTime();
+    Process p = pb.start();
+    vm = p;
+    console = new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8);
+    ui.post(() -> {
+      busy = false;
+      refresh();
+    });
+    try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+      String line;
+      while ((line = r.readLine()) != null) {
+        double s = (System.nanoTime() - t0) / 1e9;
+        String l = String.format(Locale.ROOT, "[%6.1f] %s", s, line);
+        writeLog(l);
+        // SELinux 的 avc 拒绝（permissive 下只是记录）刷屏太多，界面上不显示，日志文件里有
+        if (line.contains("avc:  denied")) continue;
+        post(l);
+      }
+    }
+    int code = p.waitFor();
+    String took = String.format(Locale.ROOT, "（虚拟机结束，运行 %.1f 秒，退出码 %d", (System.nanoTime() - t0) / 1e9, code);
+    if (code == 137 || code == 9) took += "：被系统杀掉了，可能是子进程限制没关";
+    return took + "）";
+  }
+
+  private long totalRamMb() {
+    android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+    android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+    am.getMemoryInfo(mi);
+    return mi.totalMem >> 20;
+  }
+
+  private void sendCommand() {
+    Writer w = console;
+    String cmd = input.getText().toString();
+    if (w == null) {
+      Toast.makeText(this, "虚拟机没在运行", Toast.LENGTH_SHORT).show();
+      return;
+    }
+    input.setText("");
+    new Thread(() -> {
+      try {
+        w.write(cmd + "\n");
+        w.flush();
+      } catch (Exception e) {
+        post("（发送失败：" + e.getMessage() + "）");
+      }
+    }).start();
+  }
+
+  private void stopVm() {
+    Process p = vm;
+    if (p != null) p.destroy();
+  }
+
+  // 完整控制台日志（含 avc）存一份文件，界面只显示最近的
+  private synchronized void openLogFile() {
+    try {
+      logFile = new OutputStreamWriter(new FileOutputStream(new File(getFilesDir(), "android-vm.log")), StandardCharsets.UTF_8);
+    } catch (Exception ignored) {
+      logFile = null;
+    }
+  }
+
+  private synchronized void writeLog(String l) {
+    if (logFile == null) return;
+    try {
+      logFile.write(l);
+      logFile.write('\n');
+    } catch (Exception ignored) {
+    }
+  }
+
+  private synchronized void closeLogFile() {
+    try {
+      if (logFile != null) logFile.close();
+    } catch (Exception ignored) {
+    }
+    logFile = null;
+  }
+
+  @Override
+  protected void onDestroy() {
+    stopVm();
+    super.onDestroy();
+  }
+}

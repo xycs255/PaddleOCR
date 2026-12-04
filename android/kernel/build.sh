@@ -3,6 +3,7 @@
 #
 #   build.sh glibc    普通 arm64 Linux 版（云端 QEMU 模拟机里测）→ ../.work/linux-android-glibc
 #   build.sh bionic   手机版（NDK + bionic 静态链接）            → ../.work/linux-android-bionic
+#   build.sh test     云端测试版：glibc + cloud-test.config（单核、时间旅行）→ ../.work/linux-android-test
 #
 # 源码和补丁与 bench/uml/build.sh 共用（同一个钉住的提交、同一组 patches/*.patch）。
 set -euo pipefail
@@ -31,16 +32,18 @@ test "$(git -C "$SRC" rev-parse --short=12 HEAD)" = "$COMMIT" || { echo "分支�
 git -C "$SRC" checkout -q -- .
 for p in "$UML"/patches/*.patch; do git -C "$SRC" apply "$p"; done
 
+frags="$HERE/android.config"
 case "$flavor" in
   glibc)  triple=aarch64-linux-gnu; llvm=1; strip=llvm-strip ;;
+  test)   triple=aarch64-linux-gnu; llvm=1; strip=llvm-strip; frags="$frags $HERE/cloud-test.config" ;;
   bionic) triple=aarch64-linux-android30; llvm="$NB/"; strip="$NB/llvm-strip" ;;
-  *) echo "用法：$0 glibc|bionic"; exit 1 ;;
+  *) echo "用法：$0 glibc|bionic|test"; exit 1 ;;
 esac
 B="${UML_WORK:-$UML/.work}/android-$flavor"
 kmake() { make -C "$SRC" O="$B" ARCH=um SUBARCH=arm64 LLVM="$llvm" CLANG_TARGET_FLAGS_arm64="$triple" "$STUB" "$@"; }
 
 kmake defconfig >/dev/null
-"$SRC/scripts/kconfig/merge_config.sh" -m -O "$B" "$B/.config" "$HERE/android.config" >/dev/null
+"$SRC/scripts/kconfig/merge_config.sh" -m -O "$B" "$B/.config" $frags >/dev/null
 [ "$flavor" = bionic ] && "$SRC/scripts/config" --file "$B/.config" -e STATIC_LINK
 kmake olddefconfig >/dev/null
 
@@ -49,7 +52,7 @@ missing=0
 while IFS= read -r line; do
   case "$line" in CONFIG_*=*) ;; *) continue ;; esac
   grep -qxF "$line" "$B/.config" || { echo "未生效：$line"; missing=1; }
-done < "$HERE/android.config"
+done < <(cat $frags)
 [ $missing = 0 ] || echo "（以上选项在 UML 上不可用或依赖不满足，见 android.config 注释）"
 
 kmake -j"$(nproc)"

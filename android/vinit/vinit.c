@@ -119,10 +119,11 @@ static void prop_overrides(void) {
     if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
 }
 
-// 我们的 fstab：只有 /data（不加密）；system 等已经由 vinit 挂好
+// 我们的 fstab：只有 /data（不加密）；system 等已经由 vinit 挂好。
+// formattable：userdata 是全零的空文件时（手机上 App 没法 mkfs），由安卓自己的 fs_mgr 调 /system/bin/mke2fs 格式化
 static const char FSTAB[] =
     "# 虚拟机用的 fstab（vinit 生成），system/vendor/product/system_ext/system_dlkm/metadata 已在第一阶段挂好\n"
-    "/dev/block/by-name/userdata /data ext4 noatime,nosuid,nodev,errors=panic wait,quota,latemount\n";
+    "/dev/block/by-name/userdata /data ext4 noatime,nosuid,nodev,errors=panic wait,quota,latemount,formattable\n";
 
 int main(void) {
     // initramfs 里的 /dev 是空的：先挂 devtmpfs 拿到 ubd 设备和 kmsg
@@ -132,7 +133,7 @@ int main(void) {
     must_mount("proc", "/proc", "proc", 0, NULL);
     say("第一阶段开始");
 
-    char disks[512] = "system,vendor,product,system_ext,system_dlkm,userdata,metadata";
+    char disks[512] = "system,vendor,product,system_ext,system_dlkm,userdata";
     cmdline_get("vm.disks", disks, sizeof disks);
 
     // 1. 挂分区：第一个是根
@@ -154,6 +155,14 @@ int main(void) {
         if (!strcmp(name, "metadata")) flags = MS_NOATIME | MS_NOSUID | MS_NODEV;
         if (mount(dev, dst, type, flags, NULL) < 0) die("挂载 %s（%s）到 %s", name, dev, dst);
         say("已挂载 %s -> %s", name, dst + strlen(NEWROOT));
+    }
+
+    // 没有 metadata 盘（手机上省掉了）：给 /metadata 一个 tmpfs，init.rc 往里建目录不会失败
+    int has_metadata = 0;
+    for (int i = 0; i < nnames; i++) has_metadata |= !strcmp(names[i], "metadata");
+    if (!has_metadata) {
+        must_mount("tmpfs", NEWROOT "/metadata", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755");
+        say("没有 metadata 盘，/metadata 用 tmpfs");
     }
 
     // 2. 新根里的 /dev、/proc、/sys……（照 AOSP first_stage_init.cpp）
