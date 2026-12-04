@@ -1,0 +1,179 @@
+// vinit：虚拟机的「第一阶段启动程序」，代替安卓镜像自带的第一阶段 init。
+//
+// 真手机上，第一阶段 init 从 super 分区（device-mapper）里找到 system、vendor……挂载好，再交给
+// /system/bin/init 做第二阶段。虚拟机的磁盘是几个独立的 ubd 设备，没有 super 分区，所以这一步自己做：
+//
+//   1. 按内核命令行的 vm.disks=名字,名字,… 依次把 /dev/ubda、ubdb… 挂到新根的对应位置（第一个是根，system-as-root）
+//   2. 在新根里准备 /dev（tmpfs + 必需的设备节点）、/proc、/sys、selinuxfs、/mnt 等——和 AOSP 的 FirstStageMain 一致
+//   3. 用我们的 fstab 替换 vendor 里的（原版 /data 要「元数据加密」，需要主线内核没有的 dm-default-key）
+//   4. 切换根目录，清空环境变量，exec /system/bin/init selinux_setup
+//
+// 编译：静态链接（它运行在虚拟机里，用什么 C 库都行）。
+// 出错时打印原因并停住，不让内核 panic 刷掉日志。
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#define NEWROOT "/newroot"
+#define UBD_MAJOR 98
+
+static void say(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    // 第二阶段之前没有 logd，直接写内核日志（会出现在控制台），失败就写标准输出
+    int fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        dprintf(fd, "<6>vinit: %s\n", buf);
+        close(fd);
+    } else {
+        printf("vinit: %s\n", buf);
+        fflush(stdout);
+    }
+}
+
+static void die(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    say("失败：%s（errno %d %s）", buf, errno, strerror(errno));
+    for (;;) pause();
+}
+
+static void must_mount(const char *src, const char *dst, const char *type, unsigned long flags, const char *data) {
+    mkdir(dst, 0755);
+    if (mount(src, dst, type, flags, data) < 0) die("mount %s -> %s (%s)", src, dst, type);
+}
+
+static void node(const char *path, mode_t mode, int maj, int min) {
+    if (mknod(path, mode, makedev(maj, min)) < 0 && errno != EEXIST) die("mknod %s", path);
+}
+
+// 读内核命令行里 key= 的值
+static int cmdline_get(const char *key, char *out, size_t sz) {
+    char buf[4096];
+    int fd = open("/proc/cmdline", O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    size_t kl = strlen(key);
+    for (char *p = strtok(buf, " \n"); p; p = strtok(NULL, " \n")) {
+        if (!strncmp(p, key, kl) && p[kl] == '=') {
+            snprintf(out, sz, "%s", p + kl + 1);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// 我们的 fstab：只有 /data（不加密）；system 等已经由 vinit 挂好
+static const char FSTAB[] =
+    "# 虚拟机用的 fstab（vinit 生成），system/vendor/product/system_ext/system_dlkm/metadata 已在第一阶段挂好\n"
+    "/dev/block/by-name/userdata /data ext4 noatime,nosuid,nodev,errors=panic wait,quota,latemount\n";
+
+int main(void) {
+    // initramfs 里的 /dev 是空的：先挂 devtmpfs 拿到 ubd 设备和 kmsg
+    mkdir("/dev", 0755);
+    mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+    mkdir("/proc", 0555);
+    must_mount("proc", "/proc", "proc", 0, NULL);
+    say("第一阶段开始");
+
+    char disks[512] = "system,vendor,product,system_ext,system_dlkm,userdata,metadata";
+    cmdline_get("vm.disks", disks, sizeof disks);
+
+    // 1. 挂分区：第一个是根
+    mkdir(NEWROOT, 0755);
+    char list[512];
+    snprintf(list, sizeof list, "%s", disks);
+    int idx = 0;
+    char *names[16];
+    int nnames = 0;
+    for (char *name = strtok(list, ","); name && nnames < 16; name = strtok(NULL, ","), idx++) {
+        names[nnames++] = name;
+        char dev[32], dst[128];
+        snprintf(dev, sizeof dev, "/dev/ubd%c", 'a' + idx);
+        if (!strcmp(name, "userdata")) continue;  // /data 由第二阶段按 fstab 挂
+        if (idx == 0) snprintf(dst, sizeof dst, "%s", NEWROOT);
+        else snprintf(dst, sizeof dst, NEWROOT "/%s", name);
+        const char *type = !strcmp(name, "system_dlkm") ? "erofs" : "ext4";
+        unsigned long flags = MS_RDONLY;
+        if (!strcmp(name, "metadata")) flags = MS_NOATIME | MS_NOSUID | MS_NODEV;
+        if (mount(dev, dst, type, flags, NULL) < 0) die("挂载 %s（%s）到 %s", name, dev, dst);
+        say("已挂载 %s -> %s", name, dst + strlen(NEWROOT));
+    }
+
+    // 2. 新根里的 /dev、/proc、/sys……（照 AOSP first_stage_init.cpp）
+    must_mount("tmpfs", NEWROOT "/dev", "tmpfs", MS_NOSUID, "mode=0755");
+    mkdir(NEWROOT "/dev/pts", 0755);
+    mkdir(NEWROOT "/dev/socket", 0755);
+    mkdir(NEWROOT "/dev/dm-user", 0755);
+    must_mount("devpts", NEWROOT "/dev/pts", "devpts", 0, NULL);
+    node(NEWROOT "/dev/kmsg", S_IFCHR | 0600, 1, 11);
+    node(NEWROOT "/dev/random", S_IFCHR | 0666, 1, 8);
+    node(NEWROOT "/dev/urandom", S_IFCHR | 0666, 1, 9);
+    node(NEWROOT "/dev/ptmx", S_IFCHR | 0666, 5, 2);
+    node(NEWROOT "/dev/null", S_IFCHR | 0666, 1, 3);
+    // 块设备节点和「按名字」的链接（vold、fstab 用）
+    mkdir(NEWROOT "/dev/block", 0755);
+    mkdir(NEWROOT "/dev/block/by-name", 0755);
+    for (int i = 0; i < nnames; i++) {
+        char p[64], l[128];
+        snprintf(p, sizeof p, NEWROOT "/dev/block/ubd%c", 'a' + i);
+        node(p, S_IFBLK | 0600, UBD_MAJOR, i * 16);
+        snprintf(p, sizeof p, "/dev/block/ubd%c", 'a' + i);
+        snprintf(l, sizeof l, NEWROOT "/dev/block/by-name/%s", names[i]);
+        if (symlink(p, l) < 0 && errno != EEXIST) die("symlink %s", l);
+    }
+    must_mount("proc", NEWROOT "/proc", "proc", 0, "hidepid=2,gid=3009");
+    must_mount("sysfs", NEWROOT "/sys", "sysfs", 0, NULL);
+    if (mount("selinuxfs", NEWROOT "/sys/fs/selinux", "selinuxfs", 0, NULL) < 0) say("挂不上 selinuxfs（%s）", strerror(errno));
+    must_mount("tmpfs", NEWROOT "/mnt", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=0755,uid=0,gid=1000");
+    mkdir(NEWROOT "/mnt/vendor", 0755);
+    mkdir(NEWROOT "/mnt/product", 0755);
+    must_mount("tmpfs", NEWROOT "/debug_ramdisk", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=0755,uid=0,gid=0");
+    must_mount("tmpfs", NEWROOT "/second_stage_resources", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=0755,uid=0,gid=0");
+
+    // 3. 替换 fstab：写到 /debug_ramdisk（tmpfs）再绑定到 vendor 的 fstab 上
+    char hw[64] = "ranchu";
+    cmdline_get("androidboot.hardware", hw, sizeof hw);
+    char ours[128], theirs[160];
+    snprintf(ours, sizeof ours, NEWROOT "/debug_ramdisk/fstab.%s", hw);
+    snprintf(theirs, sizeof theirs, NEWROOT "/vendor/etc/fstab.%s", hw);
+    int fd = open(ours, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0 || write(fd, FSTAB, sizeof FSTAB - 1) != (ssize_t)(sizeof FSTAB - 1)) die("写 fstab");
+    close(fd);
+    if (mount(ours, theirs, NULL, MS_BIND, NULL) < 0) die("替换 fstab（%s）", theirs);
+    say("已替换 /vendor/etc/fstab.%s", hw);
+
+    // 4. 切换根目录（initramfs 不能 pivot_root，用 MS_MOVE + chroot，和 switch_root 一样）
+    umount2("/proc", MNT_DETACH);
+    umount2("/dev", MNT_DETACH);
+    if (chdir(NEWROOT) < 0) die("chdir");
+    if (mount(".", "/", NULL, MS_MOVE, NULL) < 0) die("MS_MOVE 新根");
+    if (chroot(".") < 0) die("chroot");
+    if (chdir("/") < 0) die("chdir /");
+
+    say("交给 /system/bin/init selinux_setup");
+    clearenv();
+    setenv("PATH", "/system/bin:/system/xbin", 1);
+    char *argv[] = {"/system/bin/init", "selinux_setup", NULL};
+    execv(argv[0], argv);
+    die("exec /system/bin/init");
+}

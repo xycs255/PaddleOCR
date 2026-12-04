@@ -1,0 +1,57 @@
+#!/bin/bash
+# 编译「能跑安卓」的用户态内核：UML arm64 默认配置 + android.config（binder、SELinux、4K 页……）。
+#
+#   build.sh glibc    普通 arm64 Linux 版（云端 QEMU 模拟机里测）→ ../.work/linux-android-glibc
+#   build.sh bionic   手机版（NDK + bionic 静态链接）            → ../.work/linux-android-bionic
+#
+# 源码和补丁与 bench/uml/build.sh 共用（同一个钉住的提交、同一组 patches/*.patch）。
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+UML="$HERE/../../bench/uml"
+SRC="${UML_WORK:-$UML/.work}/src"
+OUT="$HERE/../.work"
+REPO=https://github.com/zalexdev/linux-um-arm64.git
+COMMIT=32e5e10b81d8
+NDK="${NDK:-${ANDROID_HOME:-/opt/android-sdk}/ndk/30.0.16248370}"
+NB="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+STUB="STUB_EXE_LDFLAGS=-fuse-ld=lld -Wl,-n -Wl,--no-rosegment -static"
+flavor="${1:-glibc}"
+mkdir -p "$OUT"
+
+if [ ! -d "$SRC/.git" ]; then
+  git init -q "$SRC"
+  git -C "$SRC" remote add origin "$REPO"
+fi
+if [ "$(git -C "$SRC" rev-parse --short=12 HEAD 2>/dev/null)" != "$COMMIT" ]; then
+  git -C "$SRC" fetch -q --depth 1 origin um-arm64
+  git -C "$SRC" checkout -q --detach FETCH_HEAD
+fi
+test "$(git -C "$SRC" rev-parse --short=12 HEAD)" = "$COMMIT" || { echo "分支已更新，和钉住的提交不同"; exit 1; }
+git -C "$SRC" checkout -q -- .
+for p in "$UML"/patches/*.patch; do git -C "$SRC" apply "$p"; done
+
+case "$flavor" in
+  glibc)  triple=aarch64-linux-gnu; llvm=1; strip=llvm-strip ;;
+  bionic) triple=aarch64-linux-android30; llvm="$NB/"; strip="$NB/llvm-strip" ;;
+  *) echo "用法：$0 glibc|bionic"; exit 1 ;;
+esac
+B="${UML_WORK:-$UML/.work}/android-$flavor"
+kmake() { make -C "$SRC" O="$B" ARCH=um SUBARCH=arm64 LLVM="$llvm" CLANG_TARGET_FLAGS_arm64="$triple" "$STUB" "$@"; }
+
+kmake defconfig >/dev/null
+"$SRC/scripts/kconfig/merge_config.sh" -m -O "$B" "$B/.config" "$HERE/android.config" >/dev/null
+[ "$flavor" = bionic ] && "$SRC/scripts/config" --file "$B/.config" -e STATIC_LINK
+kmake olddefconfig >/dev/null
+
+# 片段里要的选项，olddefconfig 之后还在不在（依赖不满足会被悄悄丢掉）
+missing=0
+while IFS= read -r line; do
+  case "$line" in CONFIG_*=*) ;; *) continue ;; esac
+  grep -qxF "$line" "$B/.config" || { echo "未生效：$line"; missing=1; }
+done < "$HERE/android.config"
+[ $missing = 0 ] || echo "（以上选项在 UML 上不可用或依赖不满足，见 android.config 注释）"
+
+kmake -j"$(nproc)"
+"$strip" -o "$OUT/linux-android-$flavor" "$B/linux"
+ls -l "$OUT/linux-android-$flavor"

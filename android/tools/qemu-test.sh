@@ -1,0 +1,68 @@
+#!/bin/bash
+# 云端测试：在 QEMU 模拟的 arm64 Linux 里运行 UML 内核，启动安卓镜像，控制台输出写到日志。
+# QEMU 是纯软件模拟（没有硬件加速），比真机慢几十倍，只用来验证「能不能启动、卡在哪」。
+#
+# 用法：qemu-test.sh <UML 内核（glibc 版）> <镜像目录> <日志> [超时秒数] [额外内核参数…]
+# 镜像目录里要有：system.img vendor.img product.img system_ext.img system_dlkm.img（lpunpack 拆出来的）
+set -euo pipefail
+KERNEL=$1 IMG=$2 LOG=$3 TIMEOUT=${4:-3000}; shift 4 || true
+EXTRA="$*"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+W="${WORK:-$HERE/../.work}/qemu"
+HOSTK="${HOST_KERNEL:-$W/vmlinuz}"
+BB="${BUSYBOX:-$HERE/../../bench/uml/.work/busybox}"
+mkdir -p "$W"
+
+# 外层 Linux 的内核（Ubuntu 的 arm64 通用内核）
+[ -f "$HOSTK" ] || curl -fsSL -o "$HOSTK" https://cloud-images.ubuntu.com/noble/current/unpacked/noble-server-cloudimg-arm64-vmlinuz-generic
+
+# vinit → initramfs（UML 用 initrd= 从宿主文件读）
+CC="clang --target=aarch64-linux-gnu --sysroot=/usr/aarch64-linux-gnu -fuse-ld=lld -static -O2 -L/usr/lib/gcc-cross/aarch64-linux-gnu/13 -B/usr/lib/gcc-cross/aarch64-linux-gnu/13"
+rm -rf "$W/vinitroot" && mkdir -p "$W/vinitroot"
+$CC -Wall -o "$W/vinitroot/init" "$HERE/../vinit/vinit.c"
+(cd "$W/vinitroot" && find . | cpio -o -H newc 2>/dev/null) > "$W/vinit.cpio"
+
+# 工作盘：内核、vinit、各分区镜像、空的 userdata 和 metadata
+D="$W/disk"; rm -rf "$D" && mkdir -p "$D"
+cp "$KERNEL" "$D/linux" && cp "$W/vinit.cpio" "$D/"
+for p in system vendor product system_ext system_dlkm; do ln "$IMG/$p.img" "$D/$p.img" 2>/dev/null || cp "$IMG/$p.img" "$D/"; done
+truncate -s 4G "$D/userdata.img" && mkfs.ext4 -q -O quota "$D/userdata.img"
+truncate -s 16M "$D/metadata.img" && mkfs.ext4 -q "$D/metadata.img"
+cat > "$D/run.sh" <<RUN
+#!/bin/sh
+cd /w
+echo "HOST: 启动 UML"
+./linux mem=\${UML_MEM:-2048M} initrd=/w/vinit.cpio \\
+  ubd0r=system.img ubd1r=vendor.img ubd2r=product.img ubd3r=system_ext.img ubd4r=system_dlkm.img \\
+  ubd5=userdata.img ubd6=metadata.img \\
+  vm.disks=system,vendor,product,system_ext,system_dlkm,userdata,metadata \\
+  androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.serialno=VM0001 \\
+  con=null con0=null,fd:1 seccomp=on $EXTRA
+echo "HOST: UML 退出 \$?"
+RUN
+chmod +x "$D/run.sh"
+rm -f "$W/work.img" && mkfs.ext4 -q -d "$D" "$W/work.img" 6G
+
+# 外层 Linux 的 initramfs：busybox + 启动脚本
+R="$W/hostroot"; rm -rf "$R" && mkdir -p "$R/bin" "$R/lib"
+cp "$BB" "$R/bin/busybox"
+cp /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 /usr/aarch64-linux-gnu/lib/libc.so.6 /usr/aarch64-linux-gnu/lib/libgcc_s.so.1 "$R/lib/"  # UML glibc 版是动态链接
+for a in sh mount mkdir sleep cat echo poweroff sync; do ln -sf busybox "$R/bin/$a"; done
+cat > "$R/init" <<'INIT'
+#!/bin/sh
+mkdir -p /proc /sys /dev /w /tmp
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+mkdir -p /dev/shm; mount -t tmpfs -o size=7g tmpfs /dev/shm; mount -t tmpfs tmpfs /tmp
+export TMPDIR=/dev/shm
+mount -t ext4 /dev/vda /w || echo "HOST: 挂不上工作盘"
+/w/run.sh
+sync; poweroff -f
+INIT
+chmod +x "$R/init"
+(cd "$R" && find . | cpio -o -H newc 2>/dev/null | gzip -1) > "$W/hostinitrd.gz"
+
+echo "开始 QEMU（超时 ${TIMEOUT}s），日志：$LOG"
+timeout "$TIMEOUT" qemu-system-aarch64 -M virt -cpu max,pauth-impdef=on -smp 4 -m 8192 -nographic \
+  -kernel "$HOSTK" -initrd "$W/hostinitrd.gz" -append "console=ttyAMA0 rdinit=/init quiet" \
+  -drive file="$W/work.img",if=virtio,format=raw,cache=unsafe > "$LOG" 2>&1 || true
+echo "QEMU 结束"
