@@ -84,7 +84,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 20");
+    title.setText("虚拟安卓（Android 14）· 版本 21");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -353,7 +353,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 20，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 21，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -482,6 +482,7 @@ public class AndroidVmActivity extends Activity {
             Toast.makeText(this, "虚拟安卓启动完成", Toast.LENGTH_LONG).show();
             showScreen(true);
           });
+          ui.postDelayed(this::autoDiagnose, 5000);  // 开机完成也跑一遍，结果在日志里
         } else {
           showStatus(String.format(Locale.ROOT, "启动中（%d/%d）：%s，已用 %.0f 秒", i, STAGES.length - 1, STAGES[i][1], sec),
               0xFFFFF3CD);
@@ -527,18 +528,17 @@ public class AndroidVmActivity extends Activity {
    */
   private void autoDiagnose() {
     // 崩溃缓冲区看崩在哪；main/system 里的 E/F 级日志看崩之前报了什么错（各模块的报错大多只打到这里）。
-    // ClatCoordinator 那几行：它开机时自检 clatd 和 /sys/fs/bpf 下文件的权限、属主、SELinux 标签，不对就让 system_server 退出
-    String clat = "/apex/com.android.tethering/bin/for-system";
-    send("echo ==自动诊断==; uname -r; getprop sys.use_memfd; getprop sys.boot_completed; "
-        + "echo 蓝牙功能：$(pm has-feature android.hardware.bluetooth); "
+    // 启动镜像：zygote 没加载上 boot image 就会退回 imageless（整个框架解释执行，很慢）；
+    // 内存布局：自上而下时 shell 自己的库映射在高地址（几百 GB 处），自下而上时从 0x40000000 开始
+    send("echo ==自动诊断==; uname -r; getprop sys.boot_completed; "
         + "echo 崩溃次数：$(logcat -d -b crash | grep -c \"Process: \"); "
         + "logcat -d -b crash -v brief | grep -E \"Abort message|>>> |#0[0-9] \" | tail -24; "
-        + "echo 开机动画结束：$(getprop service.bootanim.exit); ls -l /dev/input; "
-        + "dumpsys input | grep -A6 \"vmgfx-touch\" | head -14; "
-        + "logcat -d -b main,system -v brief | grep -E \"RanchuHwc|SurfaceFlinger|BootAnimation|HostComposer|DisplayFinder\" | tail -30; "
-        + "ls -lnZd /sys/fs/bpf /sys/fs/bpf/net_shared /sys/fs/bpf/net_shared/*clat* " + clat + " " + clat + "/clatd; "
+        + "echo 内存布局：legacy_va_layout=$(cat /proc/sys/vm/legacy_va_layout) mmap_rnd_bits=$(cat /proc/sys/vm/mmap_rnd_bits); "
+        + "grep -m3 -E \"libc.so|linker64\" /proc/self/maps; "
+        + "echo 启动镜像：; logcat -d | grep -E \"Could not create image space|imageless|Failed to mmap at expected\" | cut -c1-200 | head -4; "
+        + "echo 开机动画结束：$(getprop service.bootanim.exit); ls /dev/input; "
         + "logcat -d -b main,system -v brief | grep -E \"^[EF]/\" "
-        + "| grep -vE \"E/ashmem|GenerationRegistry|lcd_density|RenderEngineType\" | tail -60; "
+        + "| grep -vE \"E/ashmem|GenerationRegistry|lcd_density|RenderEngineType\" | tail -40; "
         + "echo ==自动诊断结束==");
   }
 

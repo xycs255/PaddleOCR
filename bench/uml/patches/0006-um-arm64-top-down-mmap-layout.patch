@@ -1,0 +1,47 @@
+diff --git a/arch/arm64/um/Kconfig b/arch/arm64/um/Kconfig
+--- a/arch/arm64/um/Kconfig
++++ b/arch/arm64/um/Kconfig
+@@ -86,13 +86,20 @@
+ 	# vm.mmap_rnd_bits, for Android's init. Its SetMmapRndBits step writes
+ 	# this sysctl at boot and treats a missing file as fatal: init aborts
+ 	# and reboots to the bootloader before any service has started.
+-	#
+-	# The knob is honest only as a knob. UML does not select
+-	# ARCH_WANT_DEFAULT_TOPDOWN_MMAP_LAYOUT, so arch_mmap_rnd() is never
+-	# called and the value does not move a guest mmap base -- same as on a
+-	# kernel booted with norandmaps. The range is arm64's, so what init
+-	# reads back is what it would read on hardware with 48-bit VAs.
+ 	select HAVE_ARCH_MMAP_RND_BITS
++	#
++	# The arm64 mmap layout: top-down from just below the stack, randomized
++	# by vm.mmap_rnd_bits. Without it UML falls back to the legacy layout,
++	# bottom-up from TASK_UNMAPPED_BASE (1 GiB), and that breaks ART: zygote
++	# maps its libraries and scudo's large PROT_NONE reservations first, the
++	# bottom-up allocator walks them straight through 0x70000000, and the
++	# boot image -- which must be mapped at its fixed address just below
++	# 0x70000000 -- no longer fits ("Failed to mmap at expected address").
++	# zygote then falls back to running imageless: every class of the
++	# framework is loaded and interpreted from the dex files, in every app.
++	# Native arm64 kernels keep the low 4 GiB free exactly because their
++	# layout is top-down; so does this one now.
++	select ARCH_WANT_DEFAULT_TOPDOWN_MMAP_LAYOUT
+ 
+ config 64BIT
+ 	def_bool y
+@@ -101,9 +108,14 @@
+ 	default 16 if PAGE_SIZE_16KB
+ 	default 18
+ 
++# The randomization now really moves the mmap base, so it has to fit under
++# TASK_SIZE. That is bounded by the host's user address space, and Android
++# phones overwhelmingly run 39-bit VA kernels (512 GiB): use arm64's maximum
++# for VA_BITS_39 (39 - PAGE_SHIFT - 3), not the 48-bit one. Android's init
++# accepts anything from 24 up for arm64.
+ config ARCH_MMAP_RND_BITS_MAX
+-	default 31 if PAGE_SIZE_16KB
+-	default 33
++	default 22 if PAGE_SIZE_16KB
++	default 24
+ 
+ # Defined, not selected: these are per-architecture symbols with no central
+ # definition, exactly as arch/x86/um/Kconfig defines GENERIC_HWEIGHT.
