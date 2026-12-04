@@ -26,6 +26,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -142,6 +143,24 @@ struct Global {
 };
 Global* g = nullptr;
 
+// 统计（App 的「测流畅度」用）：opengles pipe 的收发量和往返时间。
+// 客户机的 GL 调用要返回值时（glGet*、eglSwapBuffers 等）会停下来等主机回话，每等一次就是一个往返：
+//   主机耗时 = 客户机最后一条数据到 → 主机回话（渲染器解码、在手机 GPU 上执行）
+//   客户机耗时 = 主机回话发出 → 客户机下一条数据到（虚拟机内核送达、唤醒线程、编码下一批指令、送回来）
+uint64_t nowNs() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+struct GlStats {
+    std::atomic<uint64_t> inMsgs{0}, inBytes{0}, outMsgs{0}, outBytes{0};
+    std::atomic<uint64_t> guestTurns{0}, guestNs{0}, guestSlow{0};
+    std::atomic<uint64_t> hostTurns{0}, hostNs{0}, hostSlow{0};
+    std::atomic<uint64_t> syncWaits{0};
+    std::atomic<uint64_t> since{0};
+};
+GlStats gStats;
+
 // 显示窗口（App 的 SurfaceView）：渲染器可能还没初始化，先记下来，初始化完再接上。
 // 渲染器在 PostWorker 线程里把客户机 post 的帧直接画到这个窗口的 EGL surface 上（不读回 CPU）。
 std::mutex gWinLock;
@@ -246,6 +265,15 @@ class OpenglesPipe : public Pipe {
     }
     void onData(const char* data, size_t len) override {
         if (!mChannel) return;
+        uint64_t now = nowNs();
+        gStats.inMsgs++;
+        gStats.inBytes += len;
+        if (uint64_t out = mLastOut.exchange(0)) {
+            gStats.guestTurns++;
+            gStats.guestNs += now - out;
+            if (now - out > 1000000) gStats.guestSlow++;
+        }
+        mLastIn = now;
         gfxstream::RenderChannel::Buffer buf;
         buf.resize_noinit(len);
         memcpy(buf.data(), data, len);
@@ -268,10 +296,20 @@ class OpenglesPipe : public Pipe {
                 continue;
             }
             if (r != gfxstream::RenderChannel::IoResult::Ok) break;
+            uint64_t now = nowNs();
+            if (uint64_t in = mLastIn.exchange(0)) {
+                gStats.hostTurns++;
+                gStats.hostNs += now - in;
+                if (now - in > 1000000) gStats.hostSlow++;
+            }
             if (!mOut->send(buf.data(), buf.size())) break;
+            gStats.outMsgs++;
+            gStats.outBytes += buf.size();
+            mLastOut = nowNs();
         }
     }
 
+    std::atomic<uint64_t> mLastIn{0}, mLastOut{0};
     gfxstream::RenderChannelPtr mChannel;
     std::thread mReader;
 };
@@ -605,6 +643,7 @@ void serve(int fd) {
 
         if (type == kSyncWait) {
             if (len != sizeof(SyncWait)) continue;
+            gStats.syncWaits++;
             SyncWait w;
             memcpy(&w, buf.data(), sizeof(w));
             auto fn = g->triggerWait.load();
@@ -827,3 +866,21 @@ int main(int argc, char** argv) {
     return vmgfx_run(argv[1], w, h) == 0 ? 0 : 1;
 }
 #endif
+
+// 统计取一次清零一次：返回上次调用以来的 opengles 收发量和往返时间
+extern "C" int vmgfx_stats(char* out, int size) {
+    uint64_t now = nowNs(), since = gStats.since.exchange(now);
+    double sec = since ? (now - since) / 1e9 : 0;
+    uint64_t inM = gStats.inMsgs.exchange(0), inB = gStats.inBytes.exchange(0);
+    uint64_t outM = gStats.outMsgs.exchange(0), outB = gStats.outBytes.exchange(0);
+    uint64_t gT = gStats.guestTurns.exchange(0), gN = gStats.guestNs.exchange(0), gS = gStats.guestSlow.exchange(0);
+    uint64_t hT = gStats.hostTurns.exchange(0), hN = gStats.hostNs.exchange(0), hS = gStats.hostSlow.exchange(0);
+    uint64_t sw = gStats.syncWaits.exchange(0);
+    return snprintf(out, size,
+                    "%.1f 秒：客户机→主机 %llu 条 %.1f MB，主机→客户机 %llu 条 %.1f MB；"
+                    "往返 %llu 次，每次主机耗时 %.2f ms（超 1ms 的 %llu 次），客户机耗时 %.2f ms（超 1ms 的 %llu 次）；"
+                    "栅栏等待 %llu 次",
+                    sec, (unsigned long long)inM, inB / 1048576.0, (unsigned long long)outM, outB / 1048576.0,
+                    (unsigned long long)hT, hT ? hN / 1e6 / hT : 0.0, (unsigned long long)hS,
+                    gT ? gN / 1e6 / gT : 0.0, (unsigned long long)gS, (unsigned long long)sw);
+}

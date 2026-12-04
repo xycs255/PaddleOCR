@@ -85,7 +85,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 30");
+    title.setText("虚拟安卓（Android 14）· 版本 31");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -357,7 +357,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 30，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 31，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -641,14 +641,15 @@ public class AndroidVmActivity extends Activity {
    */
   private static final String FRAMESTATS_AWK =
       "awk -F, '/^Flags,/{for(i=1;i<=NF;i++)c[$i]=i;h=1;next} "
-          + "h&&$1==0&&$c[\"IntendedVsync\"]>0&&$c[\"FrameCompleted\"]>0{n++;v=$c[\"IntendedVsync\"];"
-          + "a+=$c[\"AnimationStart\"]-v;b+=$c[\"PerformTraversalsStart\"]-$c[\"AnimationStart\"];"
-          + "d+=$c[\"SyncQueued\"]-$c[\"PerformTraversalsStart\"];w+=$c[\"SyncStart\"]-$c[\"SyncQueued\"];"
-          + "y+=$c[\"IssueDrawCommandsStart\"]-$c[\"SyncStart\"];x+=$c[\"SwapBuffers\"]-$c[\"IssueDrawCommandsStart\"];"
-          + "z+=$c[\"FrameCompleted\"]-$c[\"SwapBuffers\"];q+=$c[\"DequeueBufferDuration\"];r+=$c[\"QueueBufferDuration\"];"
-          + "t+=$c[\"FrameCompleted\"]-v} "
-          + "END{if(n){m=n*1e6;printf \"逐帧拆分（%d 帧，平均毫秒）：总 %.1f = 起步 %.1f + 动画 %.1f + 布局绘制 %.1f + 等渲染线程 %.1f "
-          + "+ 同步上传 %.1f + 发绘制指令 %.1f + 交换缓冲 %.1f（其中取缓冲 %.1f 送缓冲 %.1f）\\n\",n,t/m,a/m,b/m,d/m,w/m,y/m,x/m,z/m,q/m,r/m}}'";
+          + "h&&$1==0{v=$c[\"IntendedVsync\"];A=$c[\"AnimationStart\"];P=$c[\"PerformTraversalsStart\"];Q=$c[\"SyncQueued\"];"
+          + "S=$c[\"SyncStart\"];I=$c[\"IssueDrawCommandsStart\"];W=$c[\"SwapBuffers\"];F=$c[\"FrameCompleted\"];"
+          // 有的帧某些时间戳是 0 或对不上（没走完整流程），各段都要在 0～1 秒之间才算
+          + "if(v<=0||A<v||P<A||Q<P||S<Q||I<S||W<I||F<W||F-v>1e9){bad++;next}"
+          + "n++;a+=A-v;b+=P-A;d+=Q-P;w+=S-Q;y+=I-S;x+=W-I;z+=F-W;"
+          + "q+=$c[\"DequeueBufferDuration\"];r+=$c[\"QueueBufferDuration\"];t+=F-v} "
+          + "END{if(n){m=n*1e6;printf \"逐帧拆分（%d 帧，另有 %d 帧数据不全没算，平均毫秒）：总 %.1f = 起步 %.1f + 动画 %.1f + 布局绘制 %.1f "
+          + "+ 等渲染线程 %.1f + 同步上传 %.1f + 发绘制指令 %.1f + 交换缓冲 %.1f（其中取缓冲 %.1f 送缓冲 %.1f）\\n\","
+          + "n,bad,t/m,a/m,b/m,d/m,w/m,y/m,x/m,z/m,q/m,r/m}}'";
 
   /**
    * 测流畅度：清零前台应用的帧统计，等你在虚拟机里滑 10 秒，再把帧统计、各进程 CPU 占用打到日志里。
@@ -660,7 +661,11 @@ public class AndroidVmActivity extends Activity {
       Toast.makeText(this, "等安卓启动完成再测", Toast.LENGTH_SHORT).show();
       return;
     }
-    send(FOCUS_PKG + "dumpsys gfxinfo $P reset >/dev/null 2>&1; dumpsys SurfaceFlinger --timestats -clear -enable >/dev/null 2>&1");
+    // 滑动期间：记下 /proc/stat 起点，后台跑 top（按线程，8 秒采样一次）看谁在占 CPU
+    send(FOCUS_PKG + "dumpsys gfxinfo $P reset >/dev/null 2>&1; dumpsys SurfaceFlinger --timestats -clear -enable >/dev/null 2>&1; "
+        + "head -1 /proc/stat > /data/local/tmp/vmcpu0; "
+        + "setsid top -H -b -d 8 -n 2 -m 12 </dev/null >/data/local/tmp/vmtop 2>&1 &");
+    VmGfx.stats();  // 清零渲染器统计
     b.setEnabled(false);
     Toast.makeText(this, "开始测：接下来 " + MEASURE_SEC + " 秒请在虚拟机里来回滑动", Toast.LENGTH_LONG).show();
     for (int i = MEASURE_SEC; i > 0; i--) {
@@ -671,11 +676,17 @@ public class AndroidVmActivity extends Activity {
       b.setText("测流畅度");
       b.setEnabled(true);
       send("echo ==流畅度==; " + FOCUS_PKG + "echo 前台应用：$P，核数 $(nproc)，负载 $(cat /proc/loadavg); "
-          + "top -b -n 2 -d 1 -m 10 -o PID,%CPU,RES,NAME | tail -11; "
+          // 整机 CPU：滑动这 10 秒里 4 个核忙/闲/等 IO 的比例（/proc/stat 两次之差）
+          + "head -1 /proc/stat | cat /data/local/tmp/vmcpu0 - | awk '{u[NR]=$2+$3;s[NR]=$4+$7+$8;i[NR]=$5;o[NR]=$6} "
+          + "END{U=u[2]-u[1];S=s[2]-s[1];I=i[2]-i[1];O=o[2]-o[1];T=U+S+I+O;if(T>0)printf \"滑动期间 CPU：用户态 %d%% 内核态 %d%% 空闲 %d%% 等IO %d%%\\n\",U*100/T,S*100/T,I*100/T,O*100/T}'; "
+          + "echo 占 CPU 最多的线程：; tail -13 /data/local/tmp/vmtop; "
           + "dumpsys gfxinfo $P framestats | " + FRAMESTATS_AWK + "; "
           + "dumpsys gfxinfo $P | grep -E \"Total frames|Janky frames|percentile|Number (Missed|Slow|Frozen)|HISTOGRAM\" | grep -v GPU | head -12; "
           + "dumpsys SurfaceFlinger --timestats -dump 2>/dev/null | grep -E \"^(totalFrames|missedFrames|clientCompositionFrames|averageFrameDuration|averageRenderEngineTiming|displayOnTime)\" | head -8; "
           + "echo ==流畅度结束==");
+      String gfx = VmGfx.stats();
+      post("渲染器统计（滑动期间）：" + gfx);
+      writeLog("渲染器统计（滑动期间）：" + gfx);
       showScreen(false);
       Toast.makeText(this, "正在整理结果，看到「==流畅度结束==」再分享日志", Toast.LENGTH_LONG).show();
     }, MEASURE_SEC * 1000L);

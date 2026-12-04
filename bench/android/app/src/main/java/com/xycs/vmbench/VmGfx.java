@@ -20,6 +20,8 @@ final class VmGfx {
 
   private static native int inputNative(int[] events, int count);
 
+  private static native String statsNative();
+
   private static Thread thread;
   private static String error;
   private static boolean loaded;
@@ -78,6 +80,11 @@ final class VmGfx {
   /** 往虚拟机触摸屏送 count 个 evdev 事件（每个 3 个 int：type, code, value）。没连上时返回 false。 */
   static boolean input(int[] events, int count) {
     return loaded && count > 0 && inputNative(events, count) == 0;
+  }
+
+  /** 渲染器统计（opengles 收发量、往返时间），取一次清零一次。 */
+  static String stats() {
+    return loaded ? statsNative() : "（渲染器没加载）";
   }
 
   static String error() {
