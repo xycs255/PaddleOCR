@@ -55,7 +55,7 @@
 
 namespace {
 
-enum : uint32_t { kOpen = 1, kData = 2, kClose = 3, kSyncWait = 4, kSyncInc = 5, kVsock = 6 };
+enum : uint32_t { kOpen = 1, kData = 2, kClose = 3, kSyncWait = 4, kSyncInc = 5, kVsock = 6, kInput = 7 };
 
 // 和内核 goldfish_pipe.h 里的 struct gfsync_wait / gfsync_inc 一致
 struct SyncWait {
@@ -778,6 +778,13 @@ extern "C" int vmgfx_run(const char* addr, int width, int height) {
         close(fd);
     }
     return 0;
+}
+
+extern "C" int vmgfx_input(const void* events, int count) {
+    if (count <= 0 || count > 512) return -1;
+    std::lock_guard<std::mutex> lock(gConnLock);
+    if (!gConn) return -1;  // 虚拟机还没连上
+    return gConn->send(0, kInput, events, (size_t)count * 8) ? 0 : -1;
 }
 
 extern "C" void vmgfx_set_window(void* window, int width, int height) {

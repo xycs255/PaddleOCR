@@ -38,10 +38,10 @@ index 36dc57840..5ef8ff6d6 100644
  CFLAGS_xterm.o += '-DCONFIG_XTERM_CHAN_DEFAULT_EMULATOR="$(CONFIG_XTERM_CHAN_DEFAULT_EMULATOR)"'
 diff --git a/arch/um/drivers/goldfish_pipe.h b/arch/um/drivers/goldfish_pipe.h
 new file mode 100644
-index 000000000..ff6dcd98c
+index 000000000..53aa4b389
 --- /dev/null
 +++ b/arch/um/drivers/goldfish_pipe.h
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,80 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef __UM_GOLDFISH_PIPE_H
 +#define __UM_GOLDFISH_PIPE_H
@@ -77,6 +77,24 @@ index 000000000..ff6dcd98c
 + *                            packet format, guest CID 3, host CID 2)
 + */
 +#define GFPIPE_VSOCK		6
++/*
++ * Touch screen and buttons (the App's SurfaceView showing the guest display):
++ *
++ *   GFPIPE_INPUT  host -> guest  id 0; payload is an array of struct
++ *                                gfinput_event, fed as is to the "vmgfx-touch"
++ *                                input device: multi-touch protocol B,
++ *                                ABS_MT_POSITION_X/Y scaled to 0..GFINPUT_MAX,
++ *                                plus KEY_BACK/KEY_HOMEPAGE/KEY_APPSELECT/...,
++ *                                each frame ending with SYN_REPORT
++ */
++#define GFPIPE_INPUT		7
++#define GFINPUT_MAX		32767
++
++struct gfinput_event {
++	unsigned short type;
++	unsigned short code;
++	int value;
++};
 +
 +struct gfsync_wait {
 +	unsigned long long glsync;
@@ -106,10 +124,10 @@ index 000000000..ff6dcd98c
 +#endif
 diff --git a/arch/um/drivers/goldfish_pipe_kern.c b/arch/um/drivers/goldfish_pipe_kern.c
 new file mode 100644
-index 000000000..381583dd6
+index 000000000..0eaf5be4c
 --- /dev/null
 +++ b/arch/um/drivers/goldfish_pipe_kern.c
-@@ -0,0 +1,1143 @@
+@@ -0,0 +1,1209 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * goldfish pipe for UML.
@@ -144,6 +162,11 @@ index 000000000..381583dd6
 +#include <linux/virtio_vsock.h>
 +#include <net/af_vsock.h>
 +#define GF_VSOCK 1
++#endif
++#if IS_BUILTIN(CONFIG_INPUT)
++#include <linux/input.h>
++#include <linux/input/mt.h>
++#define GF_INPUT 1
 +#endif
 +#include <irq_kern.h>
 +#include <os.h>
@@ -185,6 +208,9 @@ index 000000000..381583dd6
 +static void gfsync_signal_all(void);
 +#ifdef GF_VSOCK
 +static void gfvsock_host_pkt(const void *buf, u32 len);
++#ifdef GF_INPUT
++static struct input_dev *gf_input;
++#endif
 +#endif
 +
 +static int __init gf_setup(char *str)
@@ -291,6 +317,23 @@ index 000000000..381583dd6
 +			}
 +			gfvsock_host_pkt(buf, h.len);
 +			kvfree(buf);
++			continue;
++#endif
++#ifdef GF_INPUT
++		} else if (h.type == GFPIPE_INPUT && h.len &&
++			   h.len % sizeof(struct gfinput_event) == 0) {
++			struct gfinput_event ev[64];
++			u32 left = h.len;
++
++			while (left) {
++				u32 n = min_t(u32, left, sizeof(ev)), i;
++
++				if (gf_rx_full(ev, n))
++					goto out;
++				for (i = 0; gf_input && i < n / sizeof(ev[0]); i++)
++					input_event(gf_input, ev[i].type, ev[i].code, ev[i].value);
++				left -= n;
++			}
 +			continue;
 +#endif
 +		} else if (h.len) {
@@ -1220,6 +1263,43 @@ index 000000000..381583dd6
 +late_initcall(gfvsock_init);
 +#endif
 +
++#ifdef GF_INPUT
++/*
++ * The touch screen: a direct multi-touch device (Android classifies it as a
++ * touch screen on the default display) plus the navigation/power keys.
++ * The host sends complete evdev frames, so no slot tracking happens here.
++ */
++static int __init gf_input_init(void)
++{
++	static const unsigned int keys[] = {
++		KEY_BACK, KEY_HOMEPAGE, KEY_APPSELECT, KEY_MENU,
++		KEY_POWER, KEY_VOLUMEUP, KEY_VOLUMEDOWN,
++	};
++	struct input_dev *d = input_allocate_device();
++	int i, err;
++
++	if (!d)
++		return -ENOMEM;
++	d->name = "vmgfx-touch";
++	d->phys = "goldfish_pipe/input0";
++	d->id.bustype = BUS_VIRTUAL;
++	input_set_capability(d, EV_KEY, BTN_TOUCH);
++	for (i = 0; i < ARRAY_SIZE(keys); i++)
++		input_set_capability(d, EV_KEY, keys[i]);
++	input_set_abs_params(d, ABS_MT_POSITION_X, 0, GFINPUT_MAX, 0, 0);
++	input_set_abs_params(d, ABS_MT_POSITION_Y, 0, GFINPUT_MAX, 0, 0);
++	err = input_mt_init_slots(d, 10, INPUT_MT_DIRECT);
++	if (!err)
++		err = input_register_device(d);
++	if (err) {
++		input_free_device(d);
++		return err;
++	}
++	gf_input = d;
++	return 0;
++}
++#endif
++
 +static int __init gf_init(void)
 +{
 +	int err;
@@ -1241,6 +1321,10 @@ index 000000000..381583dd6
 +	err = misc_register(&gfas_dev);
 +	if (err)
 +		goto out_sync;
++#ifdef GF_INPUT
++	if (gf_input_init())
++		pr_err("goldfish_pipe: no touch screen\n");
++#endif
 +	return 0;
 +out_sync:
 +	misc_deregister(&gfsync_dev);

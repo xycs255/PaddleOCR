@@ -84,7 +84,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 19");
+    title.setText("虚拟安卓（Android 14）· 版本 20");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -142,8 +142,24 @@ public class AndroidVmActivity extends Activity {
     area.addView(scroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     screenBox = new FrameLayout(this);
     screenBox.setBackgroundColor(0xFF000000);
-    screenBox.addView(new VmScreen(this, GUEST_W, GUEST_H),
+    // 屏幕 + 下面一排虚拟机的按键（镜像里的桌面没有导航栏时也能返回、回主页）
+    LinearLayout screenCol = new LinearLayout(this);
+    screenCol.setOrientation(LinearLayout.VERTICAL);
+    FrameLayout screenHolder = new FrameLayout(this);
+    screenHolder.addView(new VmScreen(this, GUEST_W, GUEST_H),
         new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+    screenCol.addView(screenHolder, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+    LinearLayout keys = new LinearLayout(this);
+    String[] keyNames = {"返回", "主页", "最近", "电源"};
+    int[] keyCodes = {VmScreen.KEY_BACK, VmScreen.KEY_HOMEPAGE, VmScreen.KEY_APPSELECT, VmScreen.KEY_POWER};
+    for (int i = 0; i < keyNames.length; i++) {
+      Button k = button(keyNames[i]);
+      int code = keyCodes[i];
+      k.setOnClickListener(v -> VmScreen.pressKey(code));
+      keys.addView(k);
+    }
+    screenCol.addView(keys);
+    screenBox.addView(screenCol, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     screenBox.setVisibility(android.view.View.GONE);
     area.addView(screenBox, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     root.addView(area, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -337,7 +353,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 19，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 20，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -517,7 +533,8 @@ public class AndroidVmActivity extends Activity {
         + "echo 蓝牙功能：$(pm has-feature android.hardware.bluetooth); "
         + "echo 崩溃次数：$(logcat -d -b crash | grep -c \"Process: \"); "
         + "logcat -d -b crash -v brief | grep -E \"Abort message|>>> |#0[0-9] \" | tail -24; "
-        + "echo 开机动画结束：$(getprop service.bootanim.exit); "
+        + "echo 开机动画结束：$(getprop service.bootanim.exit); ls -l /dev/input; "
+        + "dumpsys input | grep -A6 \"vmgfx-touch\" | head -14; "
         + "logcat -d -b main,system -v brief | grep -E \"RanchuHwc|SurfaceFlinger|BootAnimation|HostComposer|DisplayFinder\" | tail -30; "
         + "ls -lnZd /sys/fs/bpf /sys/fs/bpf/net_shared /sys/fs/bpf/net_shared/*clat* " + clat + " " + clat + "/clatd; "
         + "logcat -d -b main,system -v brief | grep -E \"^[EF]/\" "

@@ -18,6 +18,8 @@ final class VmGfx {
 
   private static native void setSurfaceNative(Surface surface, int width, int height);
 
+  private static native int inputNative(int[] events, int count);
+
   private static Thread thread;
   private static String error;
   private static boolean loaded;
@@ -71,6 +73,11 @@ final class VmGfx {
     surfaceWidth = width;
     surfaceHeight = height;
     if (loaded) setSurfaceNative(s, width, height);
+  }
+
+  /** 往虚拟机触摸屏送 count 个 evdev 事件（每个 3 个 int：type, code, value）。没连上时返回 false。 */
+  static boolean input(int[] events, int count) {
+    return loaded && count > 0 && inputNative(events, count) == 0;
   }
 
   static String error() {
