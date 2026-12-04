@@ -157,7 +157,7 @@ public class MainActivity extends Activity {
       String e = end;
       ui.post(() -> {
         if (e != null) append(e);
-        append("App 版本 4，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 5，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         start.setEnabled(true);
         boot.setEnabled(true);
@@ -186,10 +186,11 @@ public class MainActivity extends Activity {
       int n;
       while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
     }
+    // 经 vmbench --run-pinned 启动：先绑到最快的两个核，再 exec 内核（子进程继承）
     List<String> cmd = new ArrayList<>(Arrays.asList(
-        kernel.getPath(), "mem=256M", "ubd0=" + disk.getPath(), "root=/dev/ubda", "rw",
+        new File(libDir, "libvmbench.so").getPath(), "--run-pinned", kernel.getPath(), "mem=256M", "ubd0=" + disk.getPath(), "root=/dev/ubda", "rw",
         "init=/sbin/ginit", "VMB_ROUNDS=3", "con=null", "con0=null,fd:1", "seccomp=on"));
-    post("启动：" + TextUtils.join(" ", cmd.subList(1, cmd.size())));
+    post("启动：" + TextUtils.join(" ", cmd.subList(3, cmd.size())));
     return exec(cmd, 600, getCacheDir().getPath());
   }
 

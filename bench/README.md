@@ -119,3 +119,9 @@ memfd、userfaultfd（仅用户态模式）都能用。数据很稳（纯计算�
 补丁 [`uml/patches/0001-um-guest-memory-in-memfd.patch`](uml/patches/0001-um-guest-memory-in-memfd.patch) 改为用 memfd（纯内存）。
 
 **第 2 步的重点**因此定为：降低虚拟机里 mmap/mprotect/缺页的成本（批量同步到宿主、减少 stub 往返），其次是系统调用本身。
+
+**App 版本 4**（[原始数据](results/sm8750-android16-guest-v4.tsv)）：memfd 补丁生效，启动到用户态 0.3 秒。
+但虚拟机里的纯计算从 1.5 ns 变成 6.5 ns——虚拟机进程没绑核，被放在低频状态，所有数字跟着慢了约 4 倍，这次不能和上次比。
+虚拟机进程频繁睡眠唤醒，调度器和调频器不会主动把它放到大核、升频。
+App 版本 5 改为经 `vmbench --run-pinned` 启动内核：先绑到频率最高的两个核，再 exec（子进程继承）。
+正式产品同样需要（绑核，或用安卓的 PerformanceHintManager 告诉系统这是要性能的工作）。

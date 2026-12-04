@@ -923,6 +923,23 @@ static int verbose, quick;
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--noop")) return 0;  // fork+exec 测试里被执行的「新程序」
+    // --run-pinned 程序 参数…：绑定到频率最高的两个核后运行别的程序（App 用它启动虚拟机内核；
+    // 不绑的话虚拟机进程会被调度到低频核上、频率也升不上去，测出来忽快忽慢）
+    if (argc > 2 && !strcmp(argv[1], "--run-pinned")) {
+        pick_cpus();
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(cpu_a, &set);
+        CPU_SET(cpu_b, &set);
+        if (sched_setaffinity(0, sizeof set, &set) == 0)
+            printf("虚拟机绑定到核 %d（%ld MHz）和 %d（%ld MHz）\n", cpu_a, cpu_a_khz / 1000, cpu_b, cpu_b_khz / 1000);
+        else
+            printf("绑核失败：%s（继续，不绑核）\n", strerror(errno));
+        fflush(stdout);
+        execv(argv[2], argv + 2);
+        printf("启动失败：%s\n", strerror(errno));
+        return 127;
+    }
     ssize_t len = readlink("/proc/self/exe", self_exe, sizeof self_exe - 1);
     if (len > 0) self_exe[len] = 0;
     int rounds = 7;
