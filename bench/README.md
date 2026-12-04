@@ -25,10 +25,15 @@
 
 ## 用法
 
-- **手机上**：安装 `vmbench-*.apk`，打开点「开始测试」，约一分钟，测完点「分享」把结果发回来。
+- **手机上**：安装 `vmbench-*.apk`。「机制测试」约一分钟；「启动虚拟机内核」把 Linux 内核当普通程序启动、
+  进入最小系统并在虚拟机里再跑一遍 vmbench，约两三分钟。测完点「分享」把结果发回来。
 - **命令行**（adb 或 Termux）：`vmbench [轮数] [-v]`，`-v` 会在出错时显示卡在哪一项。
 
 ## 编译
+
+```sh
+bench/uml/build.sh      # 先编用户态内核（安卓版 + 普通 Linux 版）和虚拟机磁盘，放进 App（约 10 分钟）
+```
 
 ```sh
 # 电脑上（Linux/macOS，需要 Android SDK + NDK 30.0.16248370）
@@ -47,3 +52,21 @@ $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android23-clang -O2
   （SIGSYS 里改 x0、ptrace 读写 x8/x0）。模拟器里的时间没有参考价值，只证明程序对。
 - arm64 下 `-q` 快速模式 20 项全部跑通（seccomp 通知在模拟器里太慢，正常次数会被看门狗判超时，所以看门狗改成「5 秒没进展才算卡住」）。
 - 真机：等测试结果。
+
+## 第 1 步第二部分：用户态内核
+
+`uml/build.sh` 编译第三方的 arm64 UML 移植（[zalexdev/linux-um-arm64](https://github.com/zalexdev/linux-um-arm64)，
+Linux 7.2-rc4，钉在提交 `32e5e10b81d8`），出两个版本：
+
+- **安卓版** `libuml.so`：NDK clang + bionic，静态链接，8 MB，放进 App 的 native 库目录执行
+- **普通 Linux 版** `linux-glibc`：在云端的 arm64 模拟机里测
+
+虚拟机磁盘（32 MB ext4，压缩后 1.4 MB）：busybox + vmbench + 启动脚本 `uml/ginit`。
+
+编译时改了两处参数（没改源码）：stub 的链接显式用 lld（否则 clang 会去找 GNU ld，不认 `--no-rosegment`）；
+安卓版用 API 30 的头文件（`memfd_create` 从 API 30 才声明；静态链接，不影响在旧系统上运行）。
+
+**已验证**：在云端 arm64 模拟机（QEMU，Linux 6.8 宿主）里，两个版本都能启动到用户态：
+内核 7.2.0-rc4 当普通进程运行，挂载磁盘，busybox 执行启动脚本，vmbench 在虚拟机里运行（虚拟机页大小 16 KB、单 CPU）。
+
+vmbench 在单 CPU 时会跳过忙等类项目（只有一个 CPU 时忙等只会空转到时钟中断，没有意义）。

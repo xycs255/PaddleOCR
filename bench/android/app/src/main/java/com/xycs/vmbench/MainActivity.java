@@ -9,6 +9,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -20,8 +21,15 @@ import android.widget.TextView;
 import android.widget.Toast;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.zip.GZIPInputStream;
 
 /**
  * 一个按钮：运行 vmbench（编在 APK 的 native 库目录里），把输出显示出来，可以复制、分享。
@@ -33,6 +41,7 @@ public class MainActivity extends Activity {
   private TextView out;
   private ScrollView scroll;
   private Button start;
+  private Button boot;
   private Button copy;
   private Button share;
   private volatile Process running;
@@ -54,21 +63,27 @@ public class MainActivity extends Activity {
     root.addView(title);
 
     TextView hint = new TextView(this);
-    hint.setText("测这台手机上，普通 App 拦截系统调用、进程间交接、处理缺页各要多少时间。"
-        + "大约一分钟。测试时请插上电源、别切到别的 App、别锁屏。测完点「分享」把结果发过来。");
+    hint.setText("「机制测试」：测这台手机上，普通 App 拦截系统调用、进程间交接、处理缺页各要多少时间，约一分钟。\n"
+        + "「启动虚拟机内核」：把 Linux 内核当普通程序启动，进入一个最小系统，并在虚拟机里再测一遍，约两三分钟。\n"
+        + "测试时请插上电源、别切到别的 App、别锁屏。测完点「分享」把结果发过来。");
     hint.setTextSize(14);
     hint.setPadding(0, dp(6), 0, dp(10));
     root.addView(hint);
 
     LinearLayout buttons = new LinearLayout(this);
     buttons.setOrientation(LinearLayout.HORIZONTAL);
-    start = button("开始测试");
+    start = button("机制测试");
+    boot = button("启动虚拟机内核");
+    buttons.addView(start);
+    buttons.addView(boot);
+    root.addView(buttons);
+    LinearLayout buttons2 = new LinearLayout(this);
+    buttons2.setOrientation(LinearLayout.HORIZONTAL);
     copy = button("复制结果");
     share = button("分享");
-    buttons.addView(start);
-    buttons.addView(copy);
-    buttons.addView(share);
-    root.addView(buttons);
+    buttons2.addView(copy);
+    buttons2.addView(share);
+    root.addView(buttons2);
 
     out = new TextView(this);
     out.setTypeface(Typeface.MONOSPACE);
@@ -85,7 +100,8 @@ public class MainActivity extends Activity {
 
     setContentView(root);
 
-    start.setOnClickListener(v -> run());
+    start.setOnClickListener(v -> run(false));
+    boot.setOnClickListener(v -> run(true));
     copy.setOnClickListener(v -> {
       ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
       cm.setPrimaryClip(ClipData.newPlainText("vmbench", log.toString()));
@@ -121,30 +137,19 @@ public class MainActivity extends Activity {
     scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN));
   }
 
-  private void run() {
+  private void run(boolean uml) {
     start.setEnabled(false);
+    boot.setEnabled(false);
     copy.setEnabled(false);
     share.setEnabled(false);
     log.setLength(0);
     out.setText("");
     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-    String exe = new File(getApplicationInfo().nativeLibraryDir, "libvmbench.so").getPath();
+    String libDir = getApplicationInfo().nativeLibraryDir;
     new Thread(() -> {
       String end;
       try {
-        ProcessBuilder pb = new ProcessBuilder(exe, "7");
-        pb.redirectErrorStream(true);
-        Process p = pb.start();
-        running = p;
-        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-          String line;
-          while ((line = r.readLine()) != null) {
-            String l = line;
-            ui.post(() -> append(l));
-          }
-        }
-        int code = p.waitFor();
-        end = code == 0 ? null : "（测试程序退出码 " + code + "）";
+        end = uml ? bootKernel(libDir) : exec(Arrays.asList(new File(libDir, "libvmbench.so").getPath(), "7"), 300, null);
       } catch (Exception e) {
         end = "（运行失败：" + e + "）";
       }
@@ -152,14 +157,84 @@ public class MainActivity extends Activity {
       String e = end;
       ui.post(() -> {
         if (e != null) append(e);
-        append("App 版本 1，Android " + Build.VERSION.RELEASE + "，" + Build.MANUFACTURER + " " + Build.MODEL);
+        append("App 版本 2，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+            + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         start.setEnabled(true);
-        start.setText("再测一次");
+        boot.setEnabled(true);
         copy.setEnabled(true);
         share.setEnabled(true);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
       });
     }).start();
+  }
+
+  /** 解压虚拟机磁盘，启动用户态内核（libuml.so），输出就是虚拟机的控制台。 */
+  private String bootKernel(String libDir) throws Exception {
+    File kernel = new File(libDir, "libuml.so");
+    if (!kernel.exists()) return "（这个 APK 里没有虚拟机内核：编译时没运行 bench/uml/build.sh）";
+    File disk = new File(getFilesDir(), "guest.ext4");
+    post("准备虚拟机磁盘……");
+    // 打包时 AGP 会把 .gz 资源解开存（APK 本身仍压缩），所以两个名字都试
+    InputStream src;
+    try {
+      src = getAssets().open("guest.ext4");
+    } catch (java.io.IOException notPlain) {
+      src = new GZIPInputStream(getAssets().open("guest.ext4.gz"));
+    }
+    try (InputStream in = src; OutputStream os = new FileOutputStream(disk)) {
+      byte[] buf = new byte[1 << 16];
+      int n;
+      while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+    }
+    List<String> cmd = new ArrayList<>(Arrays.asList(
+        kernel.getPath(), "mem=256M", "ubd0=" + disk.getPath(), "root=/dev/ubda", "rw",
+        "init=/sbin/ginit", "VMB_ROUNDS=3", "con=null", "con0=null,fd:1", "seccomp=on"));
+    post("启动：" + TextUtils.join(" ", cmd.subList(1, cmd.size())));
+    return exec(cmd, 600, getCacheDir().getPath());
+  }
+
+  private void post(String line) {
+    ui.post(() -> append(line));
+  }
+
+  /** 运行一个程序，逐行显示输出；超时就结束它。返回结束说明（正常结束为 null）。 */
+  private String exec(List<String> cmd, int timeoutSec, String tmpDir) throws Exception {
+    ProcessBuilder pb = new ProcessBuilder(cmd);
+    pb.redirectErrorStream(true);
+    if (tmpDir != null) pb.environment().put("TMPDIR", tmpDir);
+    long t0 = System.nanoTime();
+    Process p = pb.start();
+    running = p;
+    Thread reader = new Thread(() -> {
+      try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+        String line;
+        while ((line = r.readLine()) != null) {
+          String l = line;
+          double s = (System.nanoTime() - t0) / 1e9;
+          post(l.startsWith("GUEST_") ? String.format("[%.1f 秒] %s", s, l) : l);
+        }
+      } catch (Exception ignored) {
+      }
+    });
+    reader.start();
+    // Process.waitFor(超时) 要 API 26，这里自己轮询
+    long deadline = t0 + timeoutSec * 1_000_000_000L;
+    Integer code = null;
+    while (code == null) {
+      try {
+        code = p.exitValue();
+      } catch (IllegalThreadStateException stillRunning) {
+        if (System.nanoTime() > deadline) {
+          p.destroy();
+          reader.join(2000);
+          return "（超过 " + timeoutSec + " 秒没结束，已强制停止）";
+        }
+        Thread.sleep(200);
+      }
+    }
+    reader.join(2000);
+    String took = String.format("（用时 %.1f 秒", (System.nanoTime() - t0) / 1e9);
+    return code == 0 ? took + "）" : took + "，退出码 " + code + "）";
   }
 
   @Override

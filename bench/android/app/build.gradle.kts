@@ -35,12 +35,19 @@ android {
     applicationId = "com.xycs.vmbench"
     minSdk = 23
     targetSdk = 36
-    versionCode = 1
-    versionName = "1"
+    versionCode = 2
+    versionName = "2"
     ndk { abiFilters += "arm64-v8a" }
   }
 
-  sourceSets { getByName("main") { jniLibs.directories.add(jniOut.get().asFile.path) } }
+  // src/uml/ 由 ../uml/build.sh 生成（用户态内核 libuml.so 和虚拟机磁盘），没生成时 App 里「启动虚拟机内核」会提示缺文件
+  sourceSets {
+    getByName("main") {
+      jniLibs.directories.add(jniOut.get().asFile.path)
+      jniLibs.directories.add("src/uml/jniLibs")
+      assets.directories.add("src/uml/assets")
+    }
+  }
 
   // 解压到 nativeLibraryDir，才能当程序执行
   packaging { jniLibs { useLegacyPackaging = true } }

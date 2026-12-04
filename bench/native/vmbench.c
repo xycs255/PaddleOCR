@@ -702,6 +702,7 @@ static double w_mprotect(long n) { reset_shared(); return t_mprotect(n); }
 static double w_mmap_fixed(long n) { reset_shared(); return t_mmap_fixed(n); }
 
 struct test {
+    int needs_2cpu;  // 忙等类：只有一个 CPU 时（比如在 UML 虚拟机里）没有意义，跳过
     const char *key;
     const char *name;
     double (*fn)(long);
@@ -713,26 +714,26 @@ struct test {
 };
 
 static struct test tests[] = {
-    {"compute", "纯计算（校验）", w_compute, 5000000, "每次一步乘加；各轮应几乎一样"},
-    {"syscall", "系统调用·原生", w_native, 200000, "getppid，手机本身的速度，作为基准"},
-    {"filter_allow", "系统调用·过滤器放行", w_filter_allow, 200000, "装了 seccomp 过滤器但这个调用不拦"},
-    {"seccomp_trap", "seccomp 陷入", w_trap, 50000, "拦下 → 本进程信号处理 → 返回"},
-    {"trap_futex", "陷入+交给内核进程·睡眠唤醒", w_trap_handoff_futex, 20000, "完整路径：拦下→交给另一个进程→等回话"},
-    {"trap_hybrid", "陷入+交给内核进程·先忙等", w_trap_handoff_hybrid, 20000, "同上，等的时候先忙等一会儿再睡"},
-    {"user_notif", "seccomp 通知", w_notif, 20000, "内核把调用转给监管进程（5.0+）"},
-    {"user_notif_sync", "seccomp 通知·同步唤醒", w_notif_sync, 20000, "同上，加同步唤醒标志（6.6+）"},
-    {"ptrace_sysemu", "ptrace 拦截", w_sysemu, 10000, "PTRACE_SYSEMU，UML 的老办法（5.3+）"},
-    {"ptrace_syscall", "ptrace 进出各停一次", w_ptrace_syscall, 10000, "旧内核没有 SYSEMU 时的退路"},
-    {"pp_futex", "进程交接·睡眠唤醒", w_pp_futex, 20000, "两个进程来回一次，futex"},
-    {"pp_hybrid", "进程交接·先忙等", w_pp_hybrid, 50000, "先忙等再睡"},
-    {"pp_spin", "进程交接·纯忙等", w_pp_spin, 100000, "两个核都一直转，最快但费电"},
-    {"fault_native", "缺页·原生", w_fault_native, 4096, "新内存第一次写，每页"},
-    {"fault_memfd", "缺页·共享内存", w_fault_memfd, 4096, "memfd 共享映射第一次写，每页"},
-    {"fault_sigsegv", "缺页·信号处理", w_fault_sigsegv, 4096, "无权限页 → SIGSEGV → mprotect，每页"},
-    {"fault_uffd", "缺页·userfaultfd", w_fault_uffd, 4096, "另一个线程填页，每页"},
-    {"mmap", "mmap+munmap", w_mmap, 20000, "4 页"},
-    {"mprotect", "mprotect", w_mprotect, 50000, "4 页，改一次权限"},
-    {"mmap_fixed", "固定地址映射共享页", w_mmap_fixed, 50000, "虚拟机内存换页的基本动作"},
+    {0, "compute", "纯计算（校验）", w_compute, 5000000, "每次一步乘加；各轮应几乎一样"},
+    {0, "syscall", "系统调用·原生", w_native, 200000, "getppid，手机本身的速度，作为基准"},
+    {0, "filter_allow", "系统调用·过滤器放行", w_filter_allow, 200000, "装了 seccomp 过滤器但这个调用不拦"},
+    {0, "seccomp_trap", "seccomp 陷入", w_trap, 50000, "拦下 → 本进程信号处理 → 返回"},
+    {0, "trap_futex", "陷入+交给内核进程·睡眠唤醒", w_trap_handoff_futex, 20000, "完整路径：拦下→交给另一个进程→等回话"},
+    {1, "trap_hybrid", "陷入+交给内核进程·先忙等", w_trap_handoff_hybrid, 20000, "同上，等的时候先忙等一会儿再睡"},
+    {0, "user_notif", "seccomp 通知", w_notif, 20000, "内核把调用转给监管进程（5.0+）"},
+    {0, "user_notif_sync", "seccomp 通知·同步唤醒", w_notif_sync, 20000, "同上，加同步唤醒标志（6.6+）"},
+    {0, "ptrace_sysemu", "ptrace 拦截", w_sysemu, 10000, "PTRACE_SYSEMU，UML 的老办法（5.3+）"},
+    {0, "ptrace_syscall", "ptrace 进出各停一次", w_ptrace_syscall, 10000, "旧内核没有 SYSEMU 时的退路"},
+    {0, "pp_futex", "进程交接·睡眠唤醒", w_pp_futex, 20000, "两个进程来回一次，futex"},
+    {1, "pp_hybrid", "进程交接·先忙等", w_pp_hybrid, 50000, "先忙等再睡"},
+    {1, "pp_spin", "进程交接·纯忙等", w_pp_spin, 100000, "两个核都一直转，最快但费电"},
+    {0, "fault_native", "缺页·原生", w_fault_native, 4096, "新内存第一次写，每页"},
+    {0, "fault_memfd", "缺页·共享内存", w_fault_memfd, 4096, "memfd 共享映射第一次写，每页"},
+    {0, "fault_sigsegv", "缺页·信号处理", w_fault_sigsegv, 4096, "无权限页 → SIGSEGV → mprotect，每页"},
+    {0, "fault_uffd", "缺页·userfaultfd", w_fault_uffd, 4096, "另一个线程填页，每页"},
+    {0, "mmap", "mmap+munmap", w_mmap, 20000, "4 页"},
+    {0, "mprotect", "mprotect", w_mprotect, 50000, "4 页，改一次权限"},
+    {0, "mmap_fixed", "固定地址映射共享页", w_mmap_fixed, 50000, "虚拟机内存换页的基本动作"},
 };
 #define NTESTS (int)(sizeof tests / sizeof tests[0])
 
@@ -904,6 +905,10 @@ int main(int argc, char **argv) {
         for (int i = 0; i < NTESTS; i++) {
             struct test *t = &tests[i];
             if (verbose) fprintf(stderr, "  %s…\n", t->key);
+            if (t->needs_2cpu && sysconf(_SC_NPROCESSORS_ONLN) < 2) {
+                snprintf(t->why, sizeof t->why, "只有 1 个 CPU，忙等没有意义，跳过");
+                continue;
+            }
             long n = quick ? (t->n / 20 > 50 ? t->n / 20 : 50) : t->n;
             double v = t->fn(n);
             if (v >= 0) {

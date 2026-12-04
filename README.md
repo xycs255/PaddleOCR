@@ -14,8 +14,9 @@ bootloader / fastboot / recovery 由 App 自己模拟；显示、输入、声音
 
 ## 进度
 
-1. **机制测试**（[bench/](bench/)）：在普通 App 里测拦截系统调用、进程交接、缺页处理各要多少时间。← 现在在这一步
-2. 用户态内核在 ARM64 安卓上启动，跑最小系统（busybox）
+1. **机制测试 + 用户态内核启动**（[bench/](bench/)）：在普通 App 里测拦截系统调用、进程交接、缺页处理各要多少时间；
+   把 Linux 内核当普通进程启动，跑最小系统（busybox）。云端 arm64 模拟机里已跑通，等真机结果 ← 现在在这一步
+2. 用户态内核的性能优化（按真机数据决定拦截和交接方式）
 3. 跑起 Android 的 init、binder、SurfaceFlinger
 4. 显示、输入、GPU 转发
 5. bootloader / fastboot / recovery
