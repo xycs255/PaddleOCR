@@ -5,7 +5,8 @@
 //
 //   1. 按内核命令行的 vm.disks=名字,名字,… 依次把 /dev/ubda、ubdb… 挂到新根的对应位置（第一个是根，system-as-root）
 //   2. 在新根里准备 /dev（tmpfs + 必需的设备节点）、/proc、/sys、selinuxfs、/mnt 等——和 AOSP 的 FirstStageMain 一致
-//   3. 用我们的 fstab 替换 vendor 里的（原版 /data 要「元数据加密」，需要主线内核没有的 dm-default-key）
+//   3. 用我们的 fstab 替换 vendor 里的（原版 /data 要「元数据加密」，需要主线内核没有的 dm-default-key）；
+//      命令行里的 vm.prop.<名字>=<值> 追加到 vendor 的 build.prop
 //   4. 切换根目录，清空环境变量，exec /system/bin/init selinux_setup
 //
 // 编译：静态链接（它运行在虚拟机里，用什么 C 库都行）。
@@ -80,6 +81,42 @@ static int cmdline_get(const char *key, char *out, size_t sz) {
         }
     }
     return 0;
+}
+
+// 内核命令行里的 vm.prop.<名字>=<值>：追加到 vendor 的 build.prop（拷到 tmpfs 再绑定，镜像不改）。
+// 用来按运行环境调参数，例如云端软件模拟太慢时放宽 apexd 等 dm 设备的超时。
+static void prop_overrides(void) {
+    char cmd[4096];
+    int fd = open("/proc/cmdline", O_RDONLY);
+    if (fd < 0) return;
+    ssize_t n = read(fd, cmd, sizeof cmd - 1);
+    close(fd);
+    if (n <= 0) return;
+    cmd[n] = 0;
+
+    char extra[2048] = "";
+    size_t used = 0;
+    for (char *p = strtok(cmd, " \n"); p; p = strtok(NULL, " \n")) {
+        if (strncmp(p, "vm.prop.", 8) || !strchr(p, '=')) continue;
+        int w = snprintf(extra + used, sizeof extra - used, "%s\n", p + 8);
+        if (w < 0 || (size_t)w >= sizeof extra - used) die("vm.prop 太多");
+        used += w;
+        say("属性 %s", p + 8);
+    }
+    if (!used) return;
+
+    const char *src = NEWROOT "/vendor/build.prop", *dst = NEWROOT "/debug_ramdisk/vendor_build.prop";
+    int in = open(src, O_RDONLY | O_CLOEXEC);
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (in < 0 || out < 0) die("复制 %s", src);
+    char buf[8192];
+    while ((n = read(in, buf, sizeof buf)) > 0)
+        if (write(out, buf, n) != n) die("写 %s", dst);
+    static const char hdr[] = "\n# vinit：内核命令行 vm.prop.*\n";
+    if (write(out, hdr, sizeof hdr - 1) < 0 || write(out, extra, used) != (ssize_t)used) die("写 %s", dst);
+    close(in);
+    close(out);
+    if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
 }
 
 // 我们的 fstab：只有 /data（不加密）；system 等已经由 vinit 挂好
@@ -161,6 +198,7 @@ int main(void) {
     close(fd);
     if (mount(ours, theirs, NULL, MS_BIND, NULL) < 0) die("替换 fstab（%s）", theirs);
     say("已替换 /vendor/etc/fstab.%s", hw);
+    prop_overrides();
 
     // 4. 切换根目录（initramfs 不能 pivot_root，用 MS_MOVE + chroot，和 switch_root 一样）
     umount2("/proc", MNT_DETACH);

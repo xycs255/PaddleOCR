@@ -26,18 +26,27 @@ $CC -Wall -o "$W/vinitroot/init" "$HERE/../vinit/vinit.c"
 D="$W/disk"; rm -rf "$D" && mkdir -p "$D"
 cp "$KERNEL" "$D/linux" && cp "$W/vinit.cpio" "$D/"
 for p in system vendor product system_ext system_dlkm; do ln "$IMG/$p.img" "$D/$p.img" 2>/dev/null || cp "$IMG/$p.img" "$D/"; done
-truncate -s 4G "$D/userdata.img" && mkfs.ext4 -q -O quota "$D/userdata.img"
+truncate -s 4G "$D/userdata.img" && mkfs.ext4 -q -O quota,casefold -E encoding=utf8 "$D/userdata.img"
 truncate -s 16M "$D/metadata.img" && mkfs.ext4 -q "$D/metadata.img"
 cat > "$D/run.sh" <<RUN
 #!/bin/sh
 cd /w
+# 调试探针：userdebug 镜像在控制台上开了 shell（console 服务），定时往里敲命令看服务状态和崩溃日志
+probe() {
+  sleep \${PROBE_START:-900}
+  while :; do
+    echo 'echo ==探针==; getprop | grep -E "init.svc.(zygote|system_server|servicemanager|surfaceflinger|netd|bpfloader|vold)|boot_completed"; logcat -d -b crash -t 40; logcat -d -t 30 "*:E"; echo ==探针结束=='
+    sleep \${PROBE_EVERY:-300}
+  done
+}
 echo "HOST: 启动 UML"
-./linux mem=\${UML_MEM:-2048M} initrd=/w/vinit.cpio \\
+probe | ./linux mem=\${UML_MEM:-2048M} initrd=/w/vinit.cpio \\
   ubd0r=system.img ubd1r=vendor.img ubd2r=product.img ubd3r=system_ext.img ubd4r=system_dlkm.img \\
   ubd5=userdata.img ubd6=metadata.img \\
   vm.disks=system,vendor,product,system_ext,system_dlkm,userdata,metadata \\
   androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.serialno=VM0001 \\
-  con=null con0=null,fd:1 seccomp=on $EXTRA
+  printk.devkmsg=on vm.prop.apexd.config.dm_create.timeout=60000 \\
+  con=null con0=fd:0,fd:1 seccomp=on $EXTRA
 echo "HOST: UML 退出 \$?"
 RUN
 chmod +x "$D/run.sh"

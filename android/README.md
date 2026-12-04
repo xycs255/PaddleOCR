@@ -14,6 +14,9 @@
 
 内核补丁在 `../bench/uml/patches/`（两边共用）。
 
+内核命令行里的 `vm.prop.<名字>=<值>` 由 vinit 追加到 vendor 的 build.prop（不改镜像），用于按运行环境调属性。
+云端测试脚本会定时通过控制台 shell 打印服务状态和崩溃日志（`==探针==`）。
+
 ## 镜像
 
 用 Android SDK 的 `system-images;android-34;default;arm64-v8a`（userdebug、只有 64 位）。
@@ -28,4 +31,8 @@
 | init 第二阶段、ueventd、apexd 引导、linkerconfig | ✅ |
 | `SetMmapRndBits`：UML 缺 `vm.mmap_rnd_bits`，init 直接重启 | 已修（补丁 0002） |
 | cgroup v1 的 memory、cpuset 控制器 | 已修（`MEMCG_V1`、`SMP` + `CPUSETS`） |
-| servicemanager / zygote / system_server | 进行中 |
+| servicemanager、logd、vold、keystore2，/data 挂载 | ✅ |
+| bpfloader：UML 没有 BPF JIT，缺 `bpf_jit_enable`，init 直接重启 | 已修（补丁 0003；程序走解释器） |
+| apexd：/data 里的 APEX（含 ART）要 dm-verity | 已加 `BLK_DEV_DM`、`DM_VERITY`；云端模拟太慢，用 `vm.prop.apexd.config.dm_create.timeout` 放宽 |
+| zygote 启动（之前因 ART 没激活退出） | 验证中 |
+| system_server | 未到 |
