@@ -31,6 +31,10 @@ if [ "$(git -C "$WORK/src" rev-parse --short=12 HEAD 2>/dev/null)" != "$COMMIT" 
 fi
 test "$(git -C "$WORK/src" rev-parse --short=12 HEAD)" = "$COMMIT" || { echo "分支已更新，和钉住的提交不同，请核对后改 COMMIT"; exit 1; }
 
+# 我们自己的补丁（patches/*.patch），每次从干净的源码重新打
+git -C "$WORK/src" checkout -q -- .
+for p in "$HERE"/patches/*.patch; do git -C "$WORK/src" apply "$p"; done
+
 kmake() {  # kmake <输出目录> <目标三元组> <LLVM 前缀> 参数…
   local out=$1 triple=$2 llvm=$3; shift 3
   make -C "$WORK/src" O="$out" ARCH=um SUBARCH=arm64 LLVM="$llvm" CLANG_TARGET_FLAGS_arm64="$triple" "$STUB" "$@"

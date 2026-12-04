@@ -675,6 +675,36 @@ static double t_mmap_fixed(long n) {
     return ns;
 }
 
+// ---------- 进程：fork、fork+exec（安卓启动时 zygote 要分出大量进程） ----------
+
+static char self_exe[512];
+
+static double t_fork(long n) {
+    uint64_t t0 = now_ns();
+    for (long i = 0; i < n; i++) {
+        pid_t p = fork();
+        if (p < 0) { fail("fork 失败", errno); return -1; }
+        if (p == 0) _exit(0);
+        waitpid(p, NULL, 0);
+    }
+    return (double)(now_ns() - t0) / (double)n;
+}
+
+static double t_forkexec(long n) {
+    if (!self_exe[0]) { fail("找不到自己的路径", 0); return -1; }
+    char *argv[] = {self_exe, "--noop", NULL};
+    uint64_t t0 = now_ns();
+    for (long i = 0; i < n; i++) {
+        pid_t p = fork();
+        if (p < 0) { fail("fork 失败", errno); return -1; }
+        if (p == 0) { execv(self_exe, argv); _exit(127); }
+        int st;
+        waitpid(p, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { fail("exec 失败", 0); return -1; }
+    }
+    return (double)(now_ns() - t0) / (double)n;
+}
+
 // ---------- 纯计算（校验用：各轮应几乎一样，差得多说明手机在降频，这次数据不可信） ----------
 
 static double t_compute(long n) {
@@ -709,6 +739,8 @@ static double w_fault_uffd(long n) { reset_shared(); return t_fault_uffd(n); }
 static double w_mmap(long n) { reset_shared(); return t_mmap_munmap(n); }
 static double w_mprotect(long n) { reset_shared(); return t_mprotect(n); }
 static double w_mmap_fixed(long n) { reset_shared(); return t_mmap_fixed(n); }
+static double w_fork(long n) { reset_shared(); return t_fork(n); }
+static double w_forkexec(long n) { reset_shared(); return t_forkexec(n); }
 
 struct test {
     int needs_2cpu;  // 忙等类：只有一个 CPU 时（比如在 UML 虚拟机里）没有意义，跳过
@@ -743,6 +775,8 @@ static struct test tests[] = {
     {0, "mmap", "mmap+munmap", w_mmap, 20000, "4 页"},
     {0, "mprotect", "mprotect", w_mprotect, 50000, "4 页，改一次权限"},
     {0, "mmap_fixed", "固定地址映射共享页", w_mmap_fixed, 50000, "虚拟机内存换页的基本动作"},
+    {0, "fork", "fork+退出", w_fork, 1000, "分出一个进程，等它退出"},
+    {0, "forkexec", "fork+exec+退出", w_forkexec, 400, "分出进程并运行一个新程序"},
 };
 #define NTESTS (int)(sizeof tests / sizeof tests[0])
 
@@ -888,6 +922,9 @@ static void print_env(void) {
 static int verbose, quick;
 
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--noop")) return 0;  // fork+exec 测试里被执行的「新程序」
+    ssize_t len = readlink("/proc/self/exe", self_exe, sizeof self_exe - 1);
+    if (len > 0) self_exe[len] = 0;
     int rounds = 7;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-v")) verbose = 1;
@@ -904,7 +941,7 @@ int main(int argc, char **argv) {
     pick_cpus();
     pin(cpu_a);
 
-    printf("== vmbench 2：用户态内核方案的机制测试（%s） ==\n", ARCH_NAME);
+    printf("== vmbench 3：用户态内核方案的机制测试（%s） ==\n", ARCH_NAME);
     print_env();
     printf("\n预热中……\n");
     spin_for_ms(400);

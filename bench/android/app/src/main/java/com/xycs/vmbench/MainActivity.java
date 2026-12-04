@@ -157,7 +157,7 @@ public class MainActivity extends Activity {
       String e = end;
       ui.post(() -> {
         if (e != null) append(e);
-        append("App 版本 3，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 4，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         start.setEnabled(true);
         boot.setEnabled(true);

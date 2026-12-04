@@ -1,0 +1,25 @@
+diff --git a/arch/um/os-Linux/mem.c b/arch/um/os-Linux/mem.c
+index 72f302f4d..aab9a8a47 100644
+--- a/arch/um/os-Linux/mem.c
++++ b/arch/um/os-Linux/mem.c
+@@ -133,6 +133,20 @@ static int __init make_tempfile(const char *template)
+ 	char *tempname;
+ 	int fd;
+ 
++	/*
++	 * Prefer an anonymous memfd: it is shmem-backed, so guest memory never
++	 * reaches a disk filesystem. On Android an app has no writable tmpfs at
++	 * all, and the fallback below would put guest RAM in a file on f2fs --
++	 * dirty pages written back to flash, and timing that depends on it.
++	 * Exec mappings of a memfd are what ART's JIT uses, so they are allowed.
++	 */
++	fd = memfd_create("uml-physmem", MFD_CLOEXEC);
++	if (fd >= 0) {
++		if (tempdir == NULL)
++			tempdir = "memfd";
++		return fd;
++	}
++
+ 	if (tempdir == NULL) {
+ 		tempdir = choose_tempdir();
+ 		if (tempdir == NULL) {
