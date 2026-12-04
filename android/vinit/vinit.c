@@ -118,6 +118,7 @@ static void prop_overrides(void) {
     //   sys.use_memfd=true：安卓 14 的共享内存（ashmem_create_region）默认走内核的 /dev/ashmem，
     //     主线内核 5.18 起就没有这个驱动了，FMQ 之类全失败（system_server 启动传感器服务时断言崩溃）。
     //     设了这个属性就改用 memfd，主线内核支持。安卓 15 起默认就是 memfd。
+    //     （init.rc 后面还会 setprop 成 false，那一行另外由 replace_in_rc 改掉）
     //   ro.hw_timeout_multiplier=5：虚拟机比真机慢，系统里按它放宽各种超时（官方模拟器也设）
     static const char DEFAULTS[] = "sys.use_memfd=true\nro.hw_timeout_multiplier=5\n";
     char extra[2048];
@@ -162,6 +163,29 @@ static void disable_service(const char *rc, const char *service) {
     close(out);
     if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
     say("禁用服务 %s", service);
+}
+
+// 把某个 .rc 文件里的一段文字换掉（拷到 tmpfs 改好再绑定，镜像不改）
+static void replace_in_rc(const char *rc, const char *copy, const char *from, const char *to) {
+    char src[256], dst[256];
+    snprintf(src, sizeof src, NEWROOT "%s", rc);
+    snprintf(dst, sizeof dst, NEWROOT "/debug_ramdisk/%s", copy);
+    static char buf[256 * 1024];
+    int fd = open(src, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { say("没有 %s，跳过修改", rc); return; }
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0 || n >= (ssize_t)sizeof buf - 1) { say("读不了 %s", rc); return; }
+    buf[n] = 0;
+    char *at = strstr(buf, from);
+    if (!at) { say("%s 里没有「%s」", rc, from); return; }
+    char *rest = at + strlen(from);
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (out < 0 || write(out, buf, at - buf) < 0 || write(out, to, strlen(to)) < 0 ||
+        write(out, rest, buf + n - rest) < 0) die("写 %s", dst);
+    close(out);
+    if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
+    say("%s：「%s」→「%s」", rc, from, to);
 }
 
 // 我们的 fstab：只有 /data（不加密）；system 等已经由 vinit 挂好。
@@ -263,6 +287,10 @@ int main(void) {
     say("已替换 /vendor/etc/fstab.%s", hw);
     prop_overrides();
     disable_service("/vendor/etc/init/hw/init.ranchu.rc", "goldfish-logcat");
+    // 安卓 14 的 init.rc 在 post-fs-data 阶段写死 setprop sys.use_memfd false，会盖掉 build.prop 里的 true。
+    // 不用 memfd 就得有 /dev/ashmem，主线内核没有，system_server 起传感器服务时 FMQ 建不出来直接崩
+    replace_in_rc("/system/etc/init/hw/init.rc", "init.rc", "setprop sys.use_memfd false",
+                  "setprop sys.use_memfd true");
 
     // 4. 切换根目录（initramfs 不能 pivot_root，用 MS_MOVE + chroot，和 switch_root 一样）
     umount2("/proc", MNT_DETACH);
