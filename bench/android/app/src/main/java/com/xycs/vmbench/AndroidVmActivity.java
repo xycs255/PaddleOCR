@@ -78,7 +78,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14，无界面）· 版本 9");
+    title.setText("虚拟安卓（Android 14，无界面）· 版本 10");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -303,7 +303,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 9，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 10，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -399,6 +399,7 @@ public class AndroidVmActivity extends Activity {
     {"Userdata mounted", "/data 已挂载"},
     {"apexd: Activated", "系统模块（APEX）已激活"},
     {"started service 'zygote'", "zygote（Java 层）启动中"},
+    {"starting service 'surfaceflinger'", "图形服务启动（用手机 GPU 渲染）"},
     {"starting service 'bootanim'", "图形正常，开机动画（system_server 启动中）"},
     {"sys.boot_completed=1", "安卓启动完成"},
   };

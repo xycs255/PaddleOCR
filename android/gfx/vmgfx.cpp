@@ -6,7 +6,8 @@
 //   pipe:opengles       → gfxstream 的 RenderChannel（客户机的 GLES 指令在主机 GPU 上执行）
 //   pipe:GLProcessPipe  → 给客户机进程分配 puid，进程退出时清理它的 GL 对象
 //   pipe:refcount       → 颜色缓冲引用计数（关掉时释放）
-//   pipe:qemud:sensors  → 传感器（目前报告没有）
+//   pipe:qemud:sensors  → 传感器（目前报告没有）；qemud:boot-properties、qemud:hw-control
+//   pipe:QemuMiscPipe   → 开机完成等通知
 //   其他                → 直接关闭（客户机会当作「没有这个服务」）
 // 另外 /dev/goldfish_sync（GPU 栅栏）也走这条 socket，pipe 编号 0：客户机发 SYNC_WAIT 让主机等一个
 // GL 同步对象，主机等到后回 SYNC_INC，客户机那边的栅栏就发出信号。
@@ -329,6 +330,31 @@ class QemudPipe : public Pipe {
 };
 
 // 还没收到服务名的 pipe：攒到 '\0' 为止，再换成具体的实现
+// QemuMiscPipe：qemu-props 报告 heartbeat / bootcomplete。每条消息 = u32 长度 + 内容，回同样格式
+class MiscPipe : public Pipe {
+  public:
+    using Pipe::Pipe;
+    void onData(const char* data, size_t len) override {
+        mIn.append(data, len);
+        while (mIn.size() >= 4) {
+            uint32_t n;
+            memcpy(&n, mIn.data(), 4);
+            if (mIn.size() < 4 + (size_t)n) break;
+            std::string msg(mIn.data() + 4, strnlen(mIn.data() + 4, n));
+            mIn.erase(0, 4 + n);
+            if (msg != "heartbeat") logf("客户机：%s", msg.c_str());
+            uint32_t one = 1;
+            char reply[5];
+            memcpy(reply, &one, 4);
+            reply[4] = '\0';
+            mOut->send(reply, sizeof(reply));
+        }
+    }
+
+  private:
+    std::string mIn;
+};
+
 bool isQemudService(const std::string& s) {
     return s == "sensors" || s == "boot-properties" || s == "hw-control";
 }
@@ -337,6 +363,7 @@ std::unique_ptr<Pipe> createPipe(const std::string& name, Sink* out) {
     if (name == "pipe:opengles") return std::make_unique<OpenglesPipe>(out);
     if (name == "pipe:GLProcessPipe") return std::make_unique<ProcessPipe>(out);
     if (name == "pipe:refcount") return std::make_unique<RefcountPipe>(out);
+    if (name == "pipe:QemuMiscPipe") return std::make_unique<MiscPipe>(out);
     const std::string qemud = "pipe:qemud:";
     if (name.compare(0, qemud.size(), qemud) == 0 && isQemudService(name.substr(qemud.size())))
         return std::make_unique<QemudPipe>(out, name.substr(qemud.size()));
