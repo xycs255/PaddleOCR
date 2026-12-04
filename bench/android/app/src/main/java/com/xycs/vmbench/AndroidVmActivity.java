@@ -85,7 +85,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 27");
+    title.setText("虚拟安卓（Android 14）· 版本 28");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -354,7 +354,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 27，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 28，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -603,19 +603,20 @@ public class AndroidVmActivity extends Activity {
    * 安卓默认的联网检测要连 www.google.com（HTTPS），国内连不上，网络会被标成「部分连接」（状态栏带叹号）。
    * 换成国内能访问的地址。安卓每个网络建立时读一次这些设置，设置存在 /data 里：
    * 开机动画阶段就在后台等设置服务起来后写入（网卡要再过二十秒左右才连上），开机完成再写一遍兜底。
+   * 标准输入要接 /dev/null：settings（cmd）会碰终端，后台任务碰终端会被 SIGTTOU 停住，永远写不进去。
    */
   private static final String PROBE_URLS_CMD =
       "(until settings put global captive_portal_http_url http://connectivitycheck.gstatic.cn/generate_204; do sleep 1; done; "
           + "settings put global captive_portal_https_url https://www.google.cn/generate_204; "
           + "settings put global captive_portal_fallback_url http://www.google.cn/generate_204; "
-          + "settings put global captive_portal_other_fallback_urls http://connectivitycheck.gstatic.cn/generate_204) >/dev/null 2>&1 &";
+          + "settings put global captive_portal_other_fallback_urls http://connectivitycheck.gstatic.cn/generate_204) </dev/null >/dev/null 2>&1 &";
 
   private void netDiagnose() {
     // 网卡地址 → 默认网络和它的能力（VALIDATED 表示联网检测通过，PARTIAL_CONNECTIVITY 表示只通了一部分）→ 检测记录。
     // 控制台的 shell 不在 inet 组，不能自己建 socket，所以这里不用 ping/nc 试（会报 unknown host）
     send("echo ==网络诊断==; ip -4 addr show eth1 | grep inet; "
         + "dumpsys connectivity | grep -E \"Active default network\"; "
-        + "dumpsys connectivity | grep -m1 \"NetworkAgentInfo{\" | grep -oE \"Capabilities: [A-Z_&]*\"; "
+        + "dumpsys connectivity 2>/dev/null | grep -m1 \"NetworkAgentInfo{\" | grep -oE \"Capabilities: [A-Z_&]*\"; "
         + "logcat -d | grep -E \"NetworkMonitor/\" | grep -E \"PROBE|isCaptivePortal\" | cut -c1-200 | tail -6; "
         + "echo ==网络诊断结束==");
   }
