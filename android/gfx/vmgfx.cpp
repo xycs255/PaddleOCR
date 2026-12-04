@@ -6,7 +6,10 @@
 //   pipe:opengles       → gfxstream 的 RenderChannel（客户机的 GLES 指令在主机 GPU 上执行）
 //   pipe:GLProcessPipe  → 给客户机进程分配 puid，进程退出时清理它的 GL 对象
 //   pipe:refcount       → 颜色缓冲引用计数（关掉时释放）
+//   pipe:qemud:sensors  → 传感器（目前报告没有）
 //   其他                → 直接关闭（客户机会当作「没有这个服务」）
+// 另外 /dev/goldfish_sync（GPU 栅栏）也走这条 socket，pipe 编号 0：客户机发 SYNC_WAIT 让主机等一个
+// GL 同步对象，主机等到后回 SYNC_INC，客户机那边的栅栏就发出信号。
 //
 // 手机上这段代码在 App 进程里跑（JNI 调 vmgfx_run），云端测试时编成独立程序。
 #include <arpa/inet.h>
@@ -37,6 +40,7 @@
 #include "render-utils/RenderLib.h"
 #include "render-utils/Renderer.h"
 #include "render-utils/render_api.h"
+#include "render-utils/sync_device.h"
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -46,7 +50,16 @@
 
 namespace {
 
-enum : uint32_t { kOpen = 1, kData = 2, kClose = 3 };
+enum : uint32_t { kOpen = 1, kData = 2, kClose = 3, kSyncWait = 4, kSyncInc = 5 };
+
+// 和内核 goldfish_pipe.h 里的 struct gfsync_wait / gfsync_inc 一致
+struct SyncWait {
+    uint64_t glsync, thread, timeline;
+};
+struct SyncInc {
+    uint64_t timeline;
+    uint32_t count, pad;
+};
 constexpr uint32_t kMaxPayload = 1 << 20;
 
 // 日志另外写一份文件（App 把它附在虚拟机日志后面，用户分享日志时能看到）
@@ -119,6 +132,7 @@ struct Global {
     gfxstream::RendererPtr renderer;
     gfxstream::OnLastColorBufferRef onLastColorBufferRef;
     std::atomic<uint64_t> nextPuid{1};
+    std::atomic<gfxstream_sync_trigger_wait_t> triggerWait{nullptr};
 };
 Global* g = nullptr;
 
@@ -144,6 +158,22 @@ class Conn {
     int mFd;
     std::mutex mTxLock;
 };
+
+// 当前连着的虚拟机（栅栏信号从渲染器的线程发回来，要找到连接）
+std::mutex gConnLock;
+Conn* gConn = nullptr;
+
+void syncTimelineInc(uint64_t timeline, uint32_t count) {
+    SyncInc inc{timeline, count, 0};
+    std::lock_guard<std::mutex> lock(gConnLock);
+    if (gConn) gConn->send(0, kSyncInc, &inc, sizeof(inc));
+}
+// 下面三个只在 virtio-gpu 路径用到，goldfish pipe 用不上
+uint64_t syncCreateTimeline() { return 0; }
+int syncCreateFence(uint64_t, uint32_t) { return -1; }
+void syncDestroyTimeline(uint64_t) {}
+void syncRegisterTriggerWait(gfxstream_sync_trigger_wait_t fn) { g->triggerWait = fn; }
+bool syncDeviceExists() { return !getenv("VMGFX_NO_SYNC"); }
 
 class Pipe {
   public:
@@ -294,6 +324,10 @@ std::unique_ptr<Pipe> createPipe(const std::string& name, Conn* conn, uint32_t i
 
 void serve(int fd) {
     Conn conn(fd);
+    {
+        std::lock_guard<std::mutex> lock(gConnLock);
+        gConn = &conn;
+    }
     std::map<uint32_t, PendingPipe> pipes;
     std::vector<char> buf;
     logf("虚拟机已连接");
@@ -308,7 +342,16 @@ void serve(int fd) {
         buf.resize(len);
         if (len && !readAll(fd, buf.data(), len)) break;
 
-        if (type == kOpen) {
+        if (type == kSyncWait) {
+            if (len != sizeof(SyncWait)) continue;
+            SyncWait w;
+            memcpy(&w, buf.data(), sizeof(w));
+            auto fn = g->triggerWait.load();
+            if (fn)
+                fn(w.glsync, w.thread, w.timeline);
+            else
+                syncTimelineInc(w.timeline, 1);  // 渲染器还没就绪：直接放行，别让客户机卡住
+        } else if (type == kOpen) {
             pipes[id] = PendingPipe();
         } else if (type == kClose) {
             auto it = pipes.find(id);
@@ -340,6 +383,10 @@ void serve(int fd) {
             }
             if (n) p.impl->onData(data, n);
         }
+    }
+    {
+        std::lock_guard<std::mutex> lock(gConnLock);
+        gConn = nullptr;
     }
     logf("虚拟机断开，清理 %zu 个 pipe", pipes.size());
     for (auto& [id, p] : pipes)
@@ -379,6 +426,8 @@ bool initRenderer(int width, int height) {
     g->lib->setLogger(gfxLog);
     g->lib->setRenderer(SELECTED_RENDERER_HOST);
     g->lib->setGuestAndroidApiLevel(34);
+    g->lib->setSyncDevice(syncCreateTimeline, syncCreateFence, syncTimelineInc, syncDestroyTimeline,
+                          syncRegisterTriggerWait, syncDeviceExists);
     g->renderer = g->lib->initRenderer(width, height, features, false);
     if (!g->renderer) {
         logf("渲染器初始化失败");

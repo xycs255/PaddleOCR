@@ -7,7 +7,7 @@ index 79a6dfd43..54b7dffb7 100644
  	  drivers over vhost-user sockets.
  
 +config UML_GOLDFISH_PIPE
-+	bool "goldfish pipe to a host renderer"
++	bool "goldfish pipe and sync to a host renderer"
 +	help
 +	  /dev/goldfish_pipe (also goldfish_pipe_dprctd and qemu_pipe) as used
 +	  by the Android emulator images, forwarded to a host process over one
@@ -35,10 +35,10 @@ index 36dc57840..5ef8ff6d6 100644
  CFLAGS_xterm.o += '-DCONFIG_XTERM_CHAN_DEFAULT_EMULATOR="$(CONFIG_XTERM_CHAN_DEFAULT_EMULATOR)"'
 diff --git a/arch/um/drivers/goldfish_pipe.h b/arch/um/drivers/goldfish_pipe.h
 new file mode 100644
-index 000000000..af60a3de7
+index 000000000..7b173f8af
 --- /dev/null
 +++ b/arch/um/drivers/goldfish_pipe.h
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,53 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef __UM_GOLDFISH_PIPE_H
 +#define __UM_GOLDFISH_PIPE_H
@@ -52,10 +52,31 @@ index 000000000..af60a3de7
 + *   GFPIPE_DATA   both ways      payload is pipe data; the first guest data of
 + *                                a pipe is the service name ("pipe:opengles\0")
 + *   GFPIPE_CLOSE  both ways      the pipe is closed (host: end of stream)
++ *
++ * /dev/goldfish_sync (GPU fences) uses the same socket, with id 0:
++ *
++ *   GFPIPE_SYNC_WAIT  guest -> host  struct gfsync_wait: wait for a host GL
++ *                                    sync object, then increment |timeline|
++ *   GFPIPE_SYNC_INC   host -> guest  struct gfsync_inc: advance a timeline,
++ *                                    signalling its fences
 + */
 +#define GFPIPE_OPEN	1
 +#define GFPIPE_DATA	2
 +#define GFPIPE_CLOSE	3
++#define GFPIPE_SYNC_WAIT	4
++#define GFPIPE_SYNC_INC		5
++
++struct gfsync_wait {
++	unsigned long long glsync;
++	unsigned long long thread;
++	unsigned long long timeline;
++};
++
++struct gfsync_inc {
++	unsigned long long timeline;
++	unsigned int count;
++	unsigned int pad;
++};
 +
 +struct gfpipe_hdr {
 +	unsigned int id;
@@ -73,10 +94,10 @@ index 000000000..af60a3de7
 +#endif
 diff --git a/arch/um/drivers/goldfish_pipe_kern.c b/arch/um/drivers/goldfish_pipe_kern.c
 new file mode 100644
-index 000000000..ef8324b69
+index 000000000..a7659d643
 --- /dev/null
 +++ b/arch/um/drivers/goldfish_pipe_kern.c
-@@ -0,0 +1,494 @@
+@@ -0,0 +1,772 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * goldfish pipe for UML.
@@ -90,6 +111,8 @@ index 000000000..ef8324b69
 + *
 + * Boot parameter: goldfish_pipe=<unix socket path | @abstract | tcp:host:port>
 + */
++#include <linux/dma-fence.h>
++#include <linux/file.h>
 +#include <linux/fs.h>
 +#include <linux/idr.h>
 +#include <linux/init.h>
@@ -100,6 +123,7 @@ index 000000000..ef8324b69
 +#include <linux/poll.h>
 +#include <linux/sched/signal.h>
 +#include <linux/slab.h>
++#include <linux/sync_file.h>
 +#include <linux/uaccess.h>
 +#include <linux/wait.h>
 +#include <irq_kern.h>
@@ -138,6 +162,9 @@ index 000000000..ef8324b69
 +	struct mutex rlock;
 +};
 +
++static void gfsync_host_inc(u64 timeline, u32 count);
++static void gfsync_signal_all(void);
++
 +static int __init gf_setup(char *str)
 +{
 +	gf_addr = str;
@@ -170,6 +197,8 @@ index 000000000..ef8324b69
 +		wake_up_interruptible(&p->wq);
 +	spin_unlock(&pipes_lock);
 +	wake_up(&tx_wq);
++	/* nobody will signal the pending GPU fences any more */
++	gfsync_signal_all();
 +}
 +
 +/* Read exactly |len| bytes from the host socket. 0, or -EIO when it is gone. */
@@ -221,6 +250,13 @@ index 000000000..ef8324b69
 +				kfree(c);
 +				continue;
 +			}
++		} else if (h.type == GFPIPE_SYNC_INC && h.len == sizeof(struct gfsync_inc)) {
++			struct gfsync_inc inc;
++
++			if (gf_rx_full(&inc, sizeof(inc)))
++				break;
++			gfsync_host_inc(inc.timeline, inc.count);
++			continue;
 +		} else if (h.len) {
 +			/* no other message carries a payload; skip it */
 +			char skip[64];
@@ -548,6 +584,264 @@ index 000000000..ef8324b69
 +	.mode = 0666,
 +};
 +
++/*
++ * /dev/goldfish_sync: GPU fences for the emulator's EGL and hwcomposer.
++ *
++ * Every open file is a timeline. GOLDFISH_SYNC_IOC_QUEUE_WORK hands out a
++ * sync_file fence for the next point on it and asks the host to wait for the
++ * given host GL sync object; when that completes the host sends
++ * GFPIPE_SYNC_INC and the fence signals. (Same ioctl as the goldfish_sync
++ * driver of the emulator kernels; the fence bookkeeping follows sw_sync.)
++ */
++struct goldfish_sync_ioctl_info {
++	__u64 host_glsync_handle_in;
++	__u64 host_syncthread_handle_in;
++	__s32 fence_fd_out;
++};
++
++#define GOLDFISH_SYNC_IOC_MAGIC		'@'
++#define GOLDFISH_SYNC_IOC_QUEUE_WORK	_IOWR(GOLDFISH_SYNC_IOC_MAGIC, 0, struct goldfish_sync_ioctl_info)
++
++struct gf_timeline {
++	struct kref kref;
++	u32 id;
++	u64 context;
++	spinlock_t lock;		/* fence lock; protects value, next, active */
++	u64 value;			/* signalled up to this point */
++	u64 next;			/* last point handed out */
++	struct list_head active;	/* gf_syncpt, ascending; each holds a fence ref */
++	char name[24];
++};
++
++struct gf_syncpt {
++	struct dma_fence base;
++	struct gf_timeline *tl;
++	struct list_head link;
++};
++
++static DEFINE_SPINLOCK(timelines_lock);
++static DEFINE_IDR(timelines);
++
++static void gf_timeline_free(struct kref *kref)
++{
++	kfree(container_of(kref, struct gf_timeline, kref));
++}
++
++static struct gf_timeline *fence_timeline(struct dma_fence *f)
++{
++	return container_of(f, struct gf_syncpt, base)->tl;
++}
++
++static const char *gf_fence_driver_name(struct dma_fence *f)
++{
++	return "goldfish_sync";
++}
++
++static const char *gf_fence_timeline_name(struct dma_fence *f)
++{
++	return fence_timeline(f)->name;
++}
++
++static bool gf_fence_signaled(struct dma_fence *f)
++{
++	return f->seqno <= fence_timeline(f)->value;
++}
++
++static void gf_fence_release(struct dma_fence *f)
++{
++	struct gf_timeline *tl = fence_timeline(f);
++
++	dma_fence_free(f);
++	kref_put(&tl->kref, gf_timeline_free);
++}
++
++static const struct dma_fence_ops gf_fence_ops = {
++	.get_driver_name = gf_fence_driver_name,
++	.get_timeline_name = gf_fence_timeline_name,
++	.signaled = gf_fence_signaled,
++	.release = gf_fence_release,
++};
++
++/* Advance |tl| by |count| (U32_MAX: everything) and signal what became due. */
++static void gf_timeline_inc(struct gf_timeline *tl, u32 count)
++{
++	struct gf_syncpt *pt, *n;
++	unsigned long flags;
++	LIST_HEAD(done);
++
++	spin_lock_irqsave(&tl->lock, flags);
++	tl->value = count == U32_MAX ? tl->next : tl->value + count;
++	list_for_each_entry_safe(pt, n, &tl->active, link) {
++		if (pt->base.seqno > tl->value)
++			break;
++		list_move_tail(&pt->link, &done);
++		dma_fence_signal_locked(&pt->base);
++	}
++	spin_unlock_irqrestore(&tl->lock, flags);
++	list_for_each_entry_safe(pt, n, &done, link) {
++		list_del_init(&pt->link);
++		dma_fence_put(&pt->base);
++	}
++}
++
++static void gfsync_host_inc(u64 timeline, u32 count)
++{
++	struct gf_timeline *tl;
++
++	if (timeline > INT_MAX)
++		return;
++	spin_lock(&timelines_lock);
++	tl = idr_find(&timelines, (int)timeline);
++	if (tl)
++		kref_get(&tl->kref);
++	spin_unlock(&timelines_lock);
++	if (!tl)
++		return;		/* the guest closed it meanwhile */
++	gf_timeline_inc(tl, count);
++	kref_put(&tl->kref, gf_timeline_free);
++}
++
++static void gfsync_signal_all(void)
++{
++	struct gf_timeline *tl;
++	int id = 0;
++
++	for (;;) {
++		spin_lock(&timelines_lock);
++		tl = idr_get_next(&timelines, &id);
++		if (tl)
++			kref_get(&tl->kref);
++		spin_unlock(&timelines_lock);
++		if (!tl)
++			break;
++		gf_timeline_inc(tl, U32_MAX);
++		kref_put(&tl->kref, gf_timeline_free);
++		id++;
++	}
++}
++
++static int gfsync_open(struct inode *inode, struct file *file)
++{
++	struct gf_timeline *tl;
++	int id, err;
++
++	err = gf_connect();
++	if (err)
++		return err;
++	tl = kzalloc(sizeof(*tl), GFP_KERNEL);
++	if (!tl)
++		return -ENOMEM;
++	kref_init(&tl->kref);
++	spin_lock_init(&tl->lock);
++	INIT_LIST_HEAD(&tl->active);
++	tl->context = dma_fence_context_alloc(1);
++
++	idr_preload(GFP_KERNEL);
++	spin_lock(&timelines_lock);
++	id = idr_alloc_cyclic(&timelines, tl, 1, INT_MAX, GFP_NOWAIT);
++	spin_unlock(&timelines_lock);
++	idr_preload_end();
++	if (id < 0) {
++		kfree(tl);
++		return id;
++	}
++	tl->id = id;
++	snprintf(tl->name, sizeof(tl->name), "goldfish_sync:%d", id);
++	file->private_data = tl;
++	return 0;
++}
++
++static int gfsync_release(struct inode *inode, struct file *file)
++{
++	struct gf_timeline *tl = file->private_data;
++
++	spin_lock(&timelines_lock);
++	idr_remove(&timelines, tl->id);
++	spin_unlock(&timelines_lock);
++	/* like sw_sync: fences outliving their timeline would never signal */
++	gf_timeline_inc(tl, U32_MAX);
++	kref_put(&tl->kref, gf_timeline_free);
++	return 0;
++}
++
++static long gfsync_queue_work(struct gf_timeline *tl, struct goldfish_sync_ioctl_info __user *uinfo)
++{
++	struct goldfish_sync_ioctl_info info;
++	struct gfsync_wait wait;
++	struct sync_file *sf;
++	struct gf_syncpt *pt;
++	int fd;
++
++	if (copy_from_user(&info, uinfo, sizeof(info)))
++		return -EFAULT;
++	pt = kzalloc(sizeof(*pt), GFP_KERNEL);
++	if (!pt)
++		return -ENOMEM;
++	fd = get_unused_fd_flags(O_CLOEXEC);
++	if (fd < 0) {
++		kfree(pt);
++		return fd;
++	}
++
++	pt->tl = tl;
++	spin_lock_irq(&tl->lock);
++	dma_fence_init(&pt->base, &gf_fence_ops, &tl->lock, tl->context, ++tl->next);
++	kref_get(&tl->kref);			/* dropped by gf_fence_release */
++	dma_fence_get(&pt->base);		/* the active list's reference */
++	list_add_tail(&pt->link, &tl->active);
++	spin_unlock_irq(&tl->lock);
++
++	sf = sync_file_create(&pt->base);
++	dma_fence_put(&pt->base);		/* sync_file holds its own */
++	if (!sf) {
++		put_unused_fd(fd);
++		/* still on the active list; signalled with the timeline */
++		return -ENOMEM;
++	}
++	info.fence_fd_out = fd;
++	if (copy_to_user(uinfo, &info, sizeof(info))) {
++		fput(sf->file);
++		put_unused_fd(fd);
++		return -EFAULT;
++	}
++	fd_install(fd, sf->file);
++
++	wait.glsync = info.host_glsync_handle_in;
++	wait.thread = info.host_syncthread_handle_in;
++	wait.timeline = tl->id;
++	if (gf_tx(0, GFPIPE_SYNC_WAIT, &wait, sizeof(wait)))
++		gf_timeline_inc(tl, U32_MAX);	/* no host: don't leave it pending */
++	return 0;
++}
++
++static long gfsync_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct gf_timeline *tl = file->private_data;
++
++	switch (cmd) {
++	case GOLDFISH_SYNC_IOC_QUEUE_WORK:
++		return gfsync_queue_work(tl, (void __user *)arg);
++	default:
++		return -ENOTTY;
++	}
++}
++
++static const struct file_operations gfsync_fops = {
++	.owner = THIS_MODULE,
++	.open = gfsync_open,
++	.release = gfsync_release,
++	.unlocked_ioctl = gfsync_ioctl,
++	.compat_ioctl = compat_ptr_ioctl,
++	.llseek = noop_llseek,
++};
++
++static struct miscdevice gfsync_dev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "goldfish_sync",
++	.fops = &gfsync_fops,
++	.mode = 0666,
++};
++
 +static int __init gf_init(void)
 +{
 +	int err;
@@ -563,7 +857,12 @@ index 000000000..ef8324b69
 +	err = misc_register(&gf_dev_old);
 +	if (err)
 +		goto out_new;
++	err = misc_register(&gfsync_dev);
++	if (err)
++		goto out_old;
 +	return 0;
++out_old:
++	misc_deregister(&gf_dev_old);
 +out_new:
 +	misc_deregister(&gf_dev_new);
 +out_dev:

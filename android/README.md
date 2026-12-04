@@ -13,7 +13,8 @@
 | `tools/qemu-test.sh` | 云端测试：arm64 QEMU 模拟机里跑 UML 内核，启动安卓，记录日志 |
 | `tools/pull-logcat.sh` | 从云端测试的工作盘里取出探针存的完整 logcat |
 | `kernel/cloud-test.config` | 云端测试备选：单核 + UML 时间旅行（inf-cpu）。实测太慢，没用上 |
-| `build-app.sh` | 把手机版内核（`libumlandroid.so`）和 `vinit.cpio` 放进测试 App（`bench/android`） |
+| `gfx/` | 图形通道的主机端：`vmgfx` 把官方渲染器 gfxstream 包起来，提供客户机 pipe 服务（见下面「图形」） |
+| `build-app.sh` | 把手机版内核（`libumlandroid.so`）、渲染器（`libvmgfx.so`）和 `vinit.cpio` 放进测试 App（`bench/android`） |
 
 内核补丁在 `../bench/uml/patches/`（两边共用）。
 
@@ -42,6 +43,23 @@ QEMU 纯软件模拟比真机慢几十倍。安卓一次拉起几十个服务时
 netd 等 `iptables-restore` 回应写死 5 秒，必然超时退出，并连带重启 zygote。这是模拟环境太慢造成的，
 在真机上验证。（试过 UML 时间旅行 inf-cpu 让超时不按真实时间走，但单核太慢，二十多分钟没有进展。）
 
+## 图形
+
+模拟器镜像的 gralloc、EGL、hwcomposer 全部通过 **goldfish pipe** 和主机上的渲染器说话，
+没有渲染器 surfaceflinger 会 abort，并连带重启 zygote。所以照模拟器的结构做了两半：
+
+- **客户机内核**（补丁 `0004-um-goldfish-pipe.patch`）：`/dev/goldfish_pipe_dprctd` 等杂项设备，
+  每次 open 是一条 pipe，客户机写入 `pipe:<服务名>\0` 后就是数据流。所有 pipe 复用一条到主机的 socket，
+  帧头 `{id, type(OPEN/DATA/CLOSE), len}`。内核命令行 `goldfish_pipe=<地址>` 打开（unix 路径、`@抽象名`、`tcp:主机:端口`）。
+- **主机端 `vmgfx`**（`gfx/vmgfx.cpp`）：收帧、按服务名分发——`opengles` 交给 gfxstream 的 RenderChannel，
+  `GLProcessPipe` 分配进程 id，`refcount`，`qemud:sensors` 回答没有传感器。
+  渲染器用 EGL-on-EGL：手机上就是手机自己的 GPU 驱动，云端用 Mesa llvmpipe。
+
+App 里 `libvmgfx.so` 在 App 进程内起渲染器，监听 `cacheDir/vmgfx.sock`，UML 子进程连过去。
+云端测试用 QEMU 的 `guestfwd` 把客户机 `10.0.2.100:7000` 接到主机渲染器（`GFX_SOCK=… tools/qemu-test.sh`）。
+
+`gfx/build.sh host|android` 拉取固定版本的 gfxstream、打上 `gfxstream-android.patch`（让 CMake 支持以 Android 为主机），编译。
+
 ## 进度
 
 | 阶段 | 状态 |
@@ -58,4 +76,6 @@ netd 等 `iptables-restore` 回应写死 5 秒，必然超时退出，并连带�
 | netd（按 android-base 补齐 netfilter） | ✅ 能起来；云端因模拟太慢超时 |
 | zygote 进入 ART（`Using CollectorTypeCC GC`） | ✅ |
 | /data 空文件由安卓自己格式化 | ✅ |
+| 慢机器上 ueventd 冷启动超过 20 秒，apexd 等不到 loop-control | 已修（vinit 先建 loop-control、device-mapper） |
+| 图形通道：客户机连上渲染器，surfaceflinger 起来 | ✅（云端 llvmpipe） |
 | system_server | 在手机上验证 |
