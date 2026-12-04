@@ -71,7 +71,9 @@ App 里 `libvmgfx.so` 在 App 进程内起渲染器，监听 `cacheDir/vmgfx.soc
   而模拟器镜像的 connectivity overlay 把 `eth0` 配成受限网络 `eth0;11,12,14;;`——没有 NOT_RESTRICTED，
   安卓永远不会把它设成默认网络，也就不会去要地址）。vinit 声明 `android.hardware.ethernet` 功能，
   EthernetService 才会接管 eth1（DHCP、设成默认网络）。
-- vmnet 会记录前 40 个收发帧和 gVisor 网络栈的丢包计数（`net/framelog.go`），排查网络问题时看 `vmnet:` 开头的日志。
+- 联网检测：安卓默认连 `www.google.com` 检测（国内不通，网络会显示「部分连接」）。App 在开机时用
+  `settings put global captive_portal_*_url` 换成 `connectivitycheck.gstatic.cn` / `www.google.cn`。
+- vmnet 会记录前 12 个收发帧和 gVisor 网络栈的丢包计数（`net/framelog.go`），排查网络问题时看 `vmnet:` 开头的日志。
 - **主机端 `vmnet`**（`net/main.go`）：gvisor-tap-vsock 的 gVisor 网络栈，网关 `192.168.127.1` 同时是 DHCP 和
   DNS 服务器；客户机的 TCP/UDP 连接换成 App 自己的 socket 发出去，域名用手机系统的解析器（cgo）。
   App 把它当子进程跑（`libvmnet.so`），标准输入关闭时自己退出。

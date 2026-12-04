@@ -85,7 +85,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 26");
+    title.setText("虚拟安卓（Android 14）· 版本 27");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -354,7 +354,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 26，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 27，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -413,6 +413,8 @@ public class AndroidVmActivity extends Activity {
         try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
           String line;
           while ((line = r.readLine()) != null) {
+            // 一加/OPPO 的系统 libc 解析域名时往 stderr 打调试行（DNS_CACHE: ...），不是 vmnet 的日志
+            if (line.isEmpty() || line.startsWith("DNS_CACHE:")) continue;
             String l = "vmnet: " + line;
             writeLog(l);
             post(l);
@@ -530,16 +532,17 @@ public class AndroidVmActivity extends Activity {
       if (line.contains(STAGES[i][0])) {
         stage = i;
         stageAt = sec;
+        if (STAGES[i][0].contains("bootanim")) send(PROBE_URLS_CMD);
         if (i == STAGES.length - 1) {
+          send(PROBE_URLS_CMD);
           showStatus(String.format(Locale.ROOT, "✅ 安卓启动完成！用时 %.0f 秒。可以在下面输入命令试试", sec), 0xFFD4EDDA);
           ui.post(() -> {
             Toast.makeText(this, "虚拟安卓启动完成", Toast.LENGTH_LONG).show();
             showScreen(true);
           });
           ui.postDelayed(this::autoDiagnose, 5000);  // 开机完成也跑一遍，结果在日志里
-          // 以太网服务在开机完成后才接管 eth1，拿地址、联网检测要一会儿：40 秒和 2 分钟各看一次
-          ui.postDelayed(this::netDiagnose, 40000);
-          ui.postDelayed(this::netDiagnose, 120000);
+          // 联网检测（NetworkMonitor）每次要十几秒，开机完成后 30 秒看一次结果
+          ui.postDelayed(this::netDiagnose, 30000);
         } else {
           showStatus(String.format(Locale.ROOT, "启动中（%d/%d）：%s，已用 %.0f 秒", i, STAGES.length - 1, STAGES[i][1], sec),
               0xFFFFF3CD);
@@ -596,18 +599,24 @@ public class AndroidVmActivity extends Activity {
         + "echo ==自动诊断结束==");
   }
 
+  /**
+   * 安卓默认的联网检测要连 www.google.com（HTTPS），国内连不上，网络会被标成「部分连接」（状态栏带叹号）。
+   * 换成国内能访问的地址。安卓每个网络建立时读一次这些设置，设置存在 /data 里：
+   * 开机动画阶段就在后台等设置服务起来后写入（网卡要再过二十秒左右才连上），开机完成再写一遍兜底。
+   */
+  private static final String PROBE_URLS_CMD =
+      "(until settings put global captive_portal_http_url http://connectivitycheck.gstatic.cn/generate_204; do sleep 1; done; "
+          + "settings put global captive_portal_https_url https://www.google.cn/generate_204; "
+          + "settings put global captive_portal_fallback_url http://www.google.cn/generate_204; "
+          + "settings put global captive_portal_other_fallback_urls http://connectivitycheck.gstatic.cn/generate_204) >/dev/null 2>&1 &";
+
   private void netDiagnose() {
-    // 网卡和地址 → 安卓有没有把以太网当成默认网络（VALIDATED 表示联网检测通过）→ 域名解析和 TCP 实际试一次。
-    // ping 只用来看域名解析（vmnet 不转发 ICMP，ping 本身不会通）
-    send("echo ==网络诊断==; ip -o link | cut -d: -f2 | tr -d ' ' | tr '\\n' ' '; echo; "
-        + "dmesg | grep -iE \"bess|eth1|vector\" | tail -5; ip -4 addr show eth1 | grep -E \"eth1|inet\"; ip route show table all | grep -m3 default; "
-        + "dumpsys connectivity | grep -E \"Active default network|NetworkAgentInfo\\{\" | cut -c1-260 | head -3; "
-        + "ping -c1 -W2 www.baidu.com 2>&1 | head -1; "
-        + "printf \"HEAD / HTTP/1.0\\r\\nHost: www.baidu.com\\r\\n\\r\\n\" | nc -w 8 www.baidu.com 80 | head -1; "
-        + "echo 网卡收发包：rx=$(cat /sys/class/net/eth1/statistics/rx_packets) tx=$(cat /sys/class/net/eth1/statistics/tx_packets); "
-        + "logcat -d | grep -iE \"EthernetTracker|EthernetNetworkFactory|DhcpClient|NetworkMonitor|IpClient\" | cut -c1-200 | tail -12; "
-        // IpClient（DHCP）的过程日志大多不进 logcat，在 network_stack 服务自己的日志里
-        + "echo 以太网服务：; dumpsys ethernet 2>&1 | grep -iE \"eth1\" | cut -c1-220 | head -6; echo IpClient：; dumpsys network_stack 2>&1 | grep -iE \"eth1|dhcp|provision|can.t find|denial|exception\" | cut -c1-220 | tail -30; "
+    // 网卡地址 → 默认网络和它的能力（VALIDATED 表示联网检测通过，PARTIAL_CONNECTIVITY 表示只通了一部分）→ 检测记录。
+    // 控制台的 shell 不在 inet 组，不能自己建 socket，所以这里不用 ping/nc 试（会报 unknown host）
+    send("echo ==网络诊断==; ip -4 addr show eth1 | grep inet; "
+        + "dumpsys connectivity | grep -E \"Active default network\"; "
+        + "dumpsys connectivity | grep -m1 \"NetworkAgentInfo{\" | grep -oE \"Capabilities: [A-Z_&]*\"; "
+        + "logcat -d | grep -E \"NetworkMonitor/\" | grep -E \"PROBE|isCaptivePortal\" | cut -c1-200 | tail -6; "
         + "echo ==网络诊断结束==");
   }
 

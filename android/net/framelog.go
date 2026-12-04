@@ -23,8 +23,8 @@ import (
 )
 
 const (
-	frameLogEach = 40 // 每个方向逐个记录的帧数
-	frameHexMax  = 3  // 虚拟机发出的 IPv4 帧，前几个附带十六进制原文（方便在云端重放）
+	frameLogEach = 12 // 每个方向逐个记录的帧数
+	frameHexMax  = 1  // 虚拟机发出的 IPv4 帧，前几个附带十六进制原文（方便在云端重放）
 )
 
 // loggedConn 包住虚拟机网卡的连接，Read 是虚拟机发出的帧，Write 是发给虚拟机的帧。
