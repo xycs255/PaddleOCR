@@ -51,6 +51,10 @@ public class AndroidVmActivity extends Activity {
   private final StringBuilder log = new StringBuilder();
   private final StringBuilder pending = new StringBuilder();
   private TextView out;
+  private TextView status;
+  private volatile int stage;
+  private volatile int zygoteDeaths;
+  private volatile double stageAt;
   private ScrollView scroll;
   private Button download, boot, stop, cpus, share;
   private EditText input;
@@ -73,7 +77,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14，无界面）· 版本 7");
+    title.setText("虚拟安卓（Android 14，无界面）· 版本 8");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -103,6 +107,17 @@ public class AndroidVmActivity extends Activity {
     row2.addView(copy);
     row2.addView(share);
     root.addView(row2);
+
+    status = new TextView(this);
+    status.setTextSize(15);
+    status.setTypeface(Typeface.DEFAULT_BOLD);
+    status.setPadding(dp(8), dp(6), dp(8), dp(6));
+    status.setBackgroundColor(0xFFEEEEEE);
+    status.setTextColor(0xFF222222);
+    status.setText("状态：未启动");
+    LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+    slp.setMargins(0, dp(6), 0, dp(4));
+    root.addView(status, slp);
 
     out = new TextView(this);
     out.setTypeface(Typeface.MONOSPACE);
@@ -266,6 +281,9 @@ public class AndroidVmActivity extends Activity {
     busy = true;
     refresh();
     log.setLength(0);
+    stage = 0;
+    zygoteDeaths = 0;
+    showStatus("启动中：内核", 0xFFFFF3CD);
     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     new Thread(() -> {
       String end;
@@ -278,9 +296,11 @@ public class AndroidVmActivity extends Activity {
       ui.post(() -> {
         vm = null;
         console = null;
+        if (stage < STAGES.length - 1)
+          showStatus("虚拟机已结束，停在：" + STAGES[stage][1] + "（把日志分享过来）", 0xFFF8D7DA);
         busy = false;
         append(e);
-        append("App 版本 7，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 8，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -347,6 +367,7 @@ public class AndroidVmActivity extends Activity {
         String l = String.format(Locale.ROOT, "[%6.1f] %s", s, line);
         writeLog(l);
         // SELinux 的 avc 拒绝（permissive 下只是记录）刷屏太多，界面上不显示，日志文件里有
+        checkStage(line, s);
         if (line.contains("avc:  denied")) continue;
         post(l);
       }
@@ -355,6 +376,51 @@ public class AndroidVmActivity extends Activity {
     String took = String.format(Locale.ROOT, "（虚拟机结束，运行 %.1f 秒，退出码 %d", (System.nanoTime() - t0) / 1e9, code);
     if (code == 137 || code == 9) took += "：被系统杀掉了，可能是子进程限制没关";
     return took + "）";
+  }
+
+  // 启动进度：控制台里出现这些字样，说明走到了对应阶段（init 会把每个动作写进内核日志）
+  private static final String[][] STAGES = {
+    {"", "内核"},
+    {"vinit: 第一阶段开始", "第一阶段：挂载分区"},
+    {"init second stage started", "安卓 init 启动"},
+    {"started service 'servicemanager'", "servicemanager（进程间通信）"},
+    {"Userdata mounted", "/data 已挂载"},
+    {"apexd: Activated", "系统模块（APEX）已激活"},
+    {"started service 'zygote'", "zygote（Java 层）启动中"},
+    {"sys.boot_completed=1", "安卓启动完成"},
+  };
+
+  private void checkStage(String line, double sec) {
+    if (line.contains("Service 'zygote'") && (line.contains("exited") || line.contains("received signal"))) {
+      zygoteDeaths++;
+      showStatus("zygote 退出了 " + zygoteDeaths + " 次，正在重启（停在：" + STAGES[stage][1] + "）", 0xFFF8D7DA);
+      return;
+    }
+    if (line.contains("InitFatalReboot") || line.startsWith("reboot: ")) {
+      showStatus("安卓 init 出错要求重启（停在：" + STAGES[stage][1] + "），请分享日志", 0xFFF8D7DA);
+      return;
+    }
+    for (int i = STAGES.length - 1; i > stage; i--) {
+      if (line.contains(STAGES[i][0])) {
+        stage = i;
+        stageAt = sec;
+        if (i == STAGES.length - 1) {
+          showStatus(String.format(Locale.ROOT, "✅ 安卓启动完成！用时 %.0f 秒。可以在下面输入命令试试", sec), 0xFFD4EDDA);
+          ui.post(() -> Toast.makeText(this, "虚拟安卓启动完成", Toast.LENGTH_LONG).show());
+        } else {
+          showStatus(String.format(Locale.ROOT, "启动中（%d/%d）：%s，已用 %.0f 秒", i, STAGES.length - 1, STAGES[i][1], sec),
+              0xFFFFF3CD);
+        }
+        return;
+      }
+    }
+  }
+
+  private void showStatus(String text, int color) {
+    ui.post(() -> {
+      status.setText(text);
+      status.setBackgroundColor(color);
+    });
   }
 
   private long totalRamMb() {
