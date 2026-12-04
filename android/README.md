@@ -14,7 +14,8 @@
 | `tools/pull-logcat.sh` | 从云端测试的工作盘里取出探针存的完整 logcat |
 | `kernel/cloud-test.config` | 云端测试备选：单核 + UML 时间旅行（inf-cpu）。实测太慢，没用上 |
 | `gfx/` | 图形通道的主机端：`vmgfx` 把官方渲染器 gfxstream 包起来，提供客户机 pipe 服务（见下面「图形」） |
-| `build-app.sh` | 把手机版内核（`libumlandroid.so`）、渲染器（`libvmgfx.so`）和 `vinit.cpio` 放进测试 App（`bench/android`） |
+| `net/` | 网络：`vmnet`（gvisor-tap-vsock 的用户态网络栈）当带 NAT 的路由器，见下面「网络」 |
+| `build-app.sh` | 把手机版内核（`libumlandroid.so`）、渲染器（`libvmgfx.so`）、网络（`libvmnet.so`）和 `vinit.cpio` 放进测试 App（`bench/android`） |
 
 内核补丁在 `../bench/uml/patches/`（两边共用）。
 
@@ -59,6 +60,18 @@ App 里 `libvmgfx.so` 在 App 进程内起渲染器，监听 `cacheDir/vmgfx.soc
 云端测试用 QEMU 的 `guestfwd` 把客户机 `10.0.2.100:7000` 接到主机渲染器（`GFX_SOCK=… tools/qemu-test.sh`）。
 
 `gfx/build.sh host|android` 拉取固定版本的 gfxstream、打上 `gfxstream-android.patch`（让 CMake 支持以 Android 为主机），编译。
+
+## 网络
+
+手机上没有 root，建不了 tap 网卡，所以和模拟器的 slirp 一样在用户态做 NAT：
+
+- **客户机**：UML 的 vector 网卡驱动（`CONFIG_UML_NET_VECTOR`），bess 传输——每个以太网帧是 unix
+  `SOCK_SEQPACKET` socket 上的一个包。内核参数 `vec0:transport=bess,dst=<socket>,mac=5a:94:ef:e4:0c:ee`，
+  安卓里是 `eth0`。vinit 声明 `android.hardware.ethernet` 功能，EthernetService 才会接管 eth0（DHCP、设成默认网络）。
+- **主机端 `vmnet`**（`net/main.go`）：gvisor-tap-vsock 的 gVisor 网络栈，网关 `192.168.127.1` 同时是 DHCP 和
+  DNS 服务器；客户机的 TCP/UDP 连接换成 App 自己的 socket 发出去，域名用手机系统的解析器（cgo）。
+  App 把它当子进程跑（`libvmnet.so`），标准输入关闭时自己退出。
+- `net/build.sh` 拉取固定提交，用 NDK 编成安卓 arm64 程序。ICMP 不转发，所以虚拟机里 `ping` 不通，但不影响上网。
 
 ## 进度
 

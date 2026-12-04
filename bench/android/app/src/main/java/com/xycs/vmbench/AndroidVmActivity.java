@@ -26,6 +26,7 @@ import android.widget.Toast;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -84,7 +85,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 21");
+    title.setText("虚拟安卓（Android 14）· 版本 22");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -353,7 +354,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 21，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 22，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -384,6 +385,58 @@ public class AndroidVmActivity extends Activity {
     gfxLog.delete();
     String gfxSock = VmGfx.ensureStarted(getCacheDir(), gfxLog, GUEST_W, GUEST_H);
     post(gfxSock != null ? "图形渲染器已就绪" : "注意：" + VmGfx.error() + "，图形服务会起不来");
+    // 网络：vmnet（用户态 NAT）作为子进程跑，虚拟机的 eth0 经 unix socket 连它
+    File netSock = new File(getCacheDir(), "vmnet.sock");
+    Process net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock);
+    try {
+      return bootKernel(kernel, dir, cpio, userdata, gfxSock, net != null ? netSock : null);
+    } finally {
+      if (net != null) net.destroy();
+    }
+  }
+
+  // 虚拟机网卡的 MAC：vmnet 的 DHCP 按它固定分配 192.168.127.2
+  private static final String GUEST_MAC = "5a:94:ef:e4:0c:ee";
+
+  /** 启动网络程序，等它建好 socket；没有或失败时返回 null（虚拟机照样启动，只是没网）。 */
+  private Process startNet(File exe, File sock) {
+    if (!exe.exists()) {
+      post("注意：这个 APK 里没有网络程序（libvmnet.so），虚拟机没有网");
+      return null;
+    }
+    sock.delete();
+    try {
+      ProcessBuilder pb = new ProcessBuilder(exe.getPath(), sock.getPath());
+      pb.redirectErrorStream(true);
+      Process p = pb.start();
+      Thread t = new Thread(() -> {
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+          String line;
+          while ((line = r.readLine()) != null) {
+            String l = "vmnet: " + line;
+            writeLog(l);
+            post(l);
+          }
+        } catch (IOException ignored) {
+        }
+      }, "vmnet-log");
+      t.setDaemon(true);
+      t.start();
+      for (int i = 0; i < 150 && !sock.exists() && p.isAlive(); i++) Thread.sleep(20);
+      if (!sock.exists()) {
+        post("注意：网络程序没起来" + (p.isAlive() ? "" : "（退出码 " + p.exitValue() + "）") + "，虚拟机没有网");
+        p.destroy();
+        return null;
+      }
+      return p;
+    } catch (Exception e) {
+      post("注意：网络程序启动失败（" + e.getMessage() + "），虚拟机没有网");
+      return null;
+    }
+  }
+
+  private String bootKernel(File kernel, File dir, File cpio, File userdata, String gfxSock, File netSock)
+      throws Exception {
     long memMb = Math.min(4096, Math.max(2048, totalRamMb() / 4));
     List<String> cmd = new ArrayList<>(Arrays.asList(
         kernel.getPath(),
@@ -409,6 +462,7 @@ public class AndroidVmActivity extends Activity {
       cmd.add("goldfish_pipe=" + gfxSock);
       cmd.add("androidboot.opengles.version=196608");
     }
+    if (netSock != null) cmd.add("vec0:transport=bess,dst=" + netSock.getPath() + ",mac=" + GUEST_MAC);
     post("启动：" + TextUtils.join(" ", cmd.subList(1, cmd.size())).replace(dir.getPath() + "/", ""));
     openLogFile();
 
@@ -483,6 +537,7 @@ public class AndroidVmActivity extends Activity {
             showScreen(true);
           });
           ui.postDelayed(this::autoDiagnose, 5000);  // 开机完成也跑一遍，结果在日志里
+          ui.postDelayed(this::netDiagnose, 30000);  // 以太网拿到地址、联网检测要一会儿
         } else {
           showStatus(String.format(Locale.ROOT, "启动中（%d/%d）：%s，已用 %.0f 秒", i, STAGES.length - 1, STAGES[i][1], sec),
               0xFFFFF3CD);
@@ -529,17 +584,25 @@ public class AndroidVmActivity extends Activity {
   private void autoDiagnose() {
     // 崩溃缓冲区看崩在哪；main/system 里的 E/F 级日志看崩之前报了什么错（各模块的报错大多只打到这里）。
     // 启动镜像：zygote 没加载上 boot image 就会退回 imageless（整个框架解释执行，很慢）；
-    // 内存布局：自上而下时 shell 自己的库映射在高地址（几百 GB 处），自下而上时从 0x40000000 开始
     send("echo ==自动诊断==; uname -r; getprop sys.boot_completed; "
         + "echo 崩溃次数：$(logcat -d -b crash | grep -c \"Process: \"); "
         + "logcat -d -b crash -v brief | grep -E \"Abort message|>>> |#0[0-9] \" | tail -24; "
-        + "echo 内存布局：legacy_va_layout=$(cat /proc/sys/vm/legacy_va_layout) mmap_rnd_bits=$(cat /proc/sys/vm/mmap_rnd_bits); "
-        + "grep -m3 -E \"libc.so|linker64\" /proc/self/maps; "
         + "echo 启动镜像：; logcat -d | grep -E \"Could not create image space|imageless|Failed to mmap at expected\" | cut -c1-200 | head -4; "
         + "echo 开机动画结束：$(getprop service.bootanim.exit); ls /dev/input; "
         + "logcat -d -b main,system -v brief | grep -E \"^[EF]/\" "
         + "| grep -vE \"E/ashmem|GenerationRegistry|lcd_density|RenderEngineType\" | tail -40; "
         + "echo ==自动诊断结束==");
+  }
+
+  private void netDiagnose() {
+    // 网卡和地址 → 安卓有没有把以太网当成默认网络（VALIDATED 表示联网检测通过）→ 域名解析和 TCP 实际试一次。
+    // ping 只用来看域名解析（vmnet 不转发 ICMP，ping 本身不会通）
+    send("echo ==网络诊断==; ip -4 addr show eth0 | grep -E \"eth0|inet\"; ip route show table all | grep -m3 default; "
+        + "dumpsys connectivity | grep -E \"Active default network|NetworkAgentInfo\\{\" | cut -c1-260 | head -3; "
+        + "ping -c1 -W2 www.baidu.com 2>&1 | head -1; "
+        + "printf \"HEAD / HTTP/1.0\\r\\nHost: www.baidu.com\\r\\n\\r\\n\" | nc -w 8 www.baidu.com 80 | head -1; "
+        + "logcat -d | grep -iE \"EthernetTracker|EthernetNetworkFactory|DhcpClient|NetworkMonitor\" | cut -c1-200 | tail -15; "
+        + "echo ==网络诊断结束==");
   }
 
   private void send(String cmd) {

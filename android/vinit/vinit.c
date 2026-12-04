@@ -311,7 +311,13 @@ int main(void) {
         "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n"
         "    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n</permissions>\n";
     cover_file("/vendor/etc/permissions/android.hardware.bluetooth.xml", "no-bluetooth.xml", NO_BT);
-    cover_file("/vendor/etc/permissions/android.hardware.bluetooth_le.xml", "no-bluetooth-le.xml", NO_BT);
+    // 网络：内核的 vector 网卡（eth0）经 App 里的 vmnet 出去。安卓的 EthernetService 只在声明了
+    // android.hardware.ethernet（或 usb.host）功能时才启动，模拟器镜像两个都没有，顺带在这里声明
+    static const char NO_BT_ETH[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
+        "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n"
+        "    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n"
+        "    <feature name=\"android.hardware.ethernet\" />\n</permissions>\n";
+    cover_file("/vendor/etc/permissions/android.hardware.bluetooth_le.xml", "no-bluetooth-le.xml", NO_BT_ETH);
 
     // 4. 切换根目录（initramfs 不能 pivot_root，用 MS_MOVE + chroot，和 switch_root 一样）
     umount2("/proc", MNT_DETACH);

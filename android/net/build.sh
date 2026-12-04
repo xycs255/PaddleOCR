@@ -1,0 +1,24 @@
+#!/bin/bash
+# 编译虚拟机网络程序 vmnet（main.go）：gvisor-tap-vsock 钉住的提交 + 它自带的 vendor 依赖，
+# 用 NDK 编成安卓 arm64 可执行文件（cgo：域名解析走手机系统的解析器）→ ../.work/vmnet
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SRC="$HERE/../.work/net/gvisor-tap-vsock"
+REPO=https://github.com/containers/gvisor-tap-vsock.git
+COMMIT=3711fba6d1383bfb3be5d600ae17ea9cd3ffd31b
+NDK="${NDK:-${ANDROID_HOME:-/opt/android-sdk}/ndk/30.0.16248370}"
+
+if [ "$(git -C "$SRC" rev-parse HEAD 2>/dev/null)" != "$COMMIT" ]; then
+  rm -rf "$SRC" && mkdir -p "$SRC"
+  git -C "$SRC" init -q
+  git -C "$SRC" fetch -q --depth 1 "$REPO" "$COMMIT"
+  git -C "$SRC" checkout -q --detach FETCH_HEAD
+fi
+mkdir -p "$SRC/cmd/vmnet"
+cp "$HERE/main.go" "$SRC/cmd/vmnet/main.go"
+cd "$SRC"
+# go.mod 要求较新的 Go，GOTOOLCHAIN=auto 时会自动下载
+GOTOOLCHAIN=auto GOOS=android GOARCH=arm64 CGO_ENABLED=1 \
+  CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" \
+  go build -mod=vendor -trimpath -ldflags "-s -w" -o "$HERE/../.work/vmnet" ./cmd/vmnet
+ls -l "$HERE/../.work/vmnet"
