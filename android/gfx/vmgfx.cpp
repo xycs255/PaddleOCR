@@ -10,6 +10,8 @@
 //   其他                → 直接关闭（客户机会当作「没有这个服务」）
 // 另外 /dev/goldfish_sync（GPU 栅栏）也走这条 socket，pipe 编号 0：客户机发 SYNC_WAIT 让主机等一个
 // GL 同步对象，主机等到后回 SYNC_INC，客户机那边的栅栏就发出信号。
+// vsock（Android 14 起 qemud 服务不走 pipe，改连主机 vsock 5000 端口，连上后同样先写服务名）也走这条
+// socket：消息里是 virtio-vsock 包，这里做主机那一端（应答连接、流量额度），数据交给同样的服务。
 //
 // 手机上这段代码在 App 进程里跑（JNI 调 vmgfx_run），云端测试时编成独立程序。
 #include <arpa/inet.h>
@@ -25,6 +27,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdarg>
@@ -50,7 +53,7 @@
 
 namespace {
 
-enum : uint32_t { kOpen = 1, kData = 2, kClose = 3, kSyncWait = 4, kSyncInc = 5 };
+enum : uint32_t { kOpen = 1, kData = 2, kClose = 3, kSyncWait = 4, kSyncInc = 5, kVsock = 6 };
 
 // 和内核 goldfish_pipe.h 里的 struct gfsync_wait / gfsync_inc 一致
 struct SyncWait {
@@ -175,22 +178,38 @@ void syncDestroyTimeline(uint64_t) {}
 void syncRegisterTriggerWait(gfxstream_sync_trigger_wait_t fn) { g->triggerWait = fn; }
 bool syncDeviceExists() { return !getenv("VMGFX_NO_SYNC"); }
 
+// 服务往客户机回数据的出口：goldfish pipe 或 vsock 连接
+class Sink {
+  public:
+    virtual ~Sink() = default;
+    virtual bool send(const void* data, size_t len) = 0;
+};
+
+class PipeSink : public Sink {
+  public:
+    PipeSink(Conn* conn, uint32_t id) : mConn(conn), mId(id) {}
+    bool send(const void* data, size_t len) override { return mConn->send(mId, kData, data, len); }
+
+  private:
+    Conn* mConn;
+    uint32_t mId;
+};
+
 class Pipe {
   public:
-    Pipe(Conn* conn, uint32_t id) : mConn(conn), mId(id) {}
+    explicit Pipe(Sink* out) : mOut(out) {}
     virtual ~Pipe() = default;
     virtual void onData(const char* data, size_t len) = 0;
     // 客户机关闭了 pipe（或虚拟机断开）
     virtual void onGuestClose() {}
 
   protected:
-    Conn* mConn;
-    uint32_t mId;
+    Sink* mOut;
 };
 
 class OpenglesPipe : public Pipe {
   public:
-    OpenglesPipe(Conn* conn, uint32_t id) : Pipe(conn, id) {
+    explicit OpenglesPipe(Sink* out) : Pipe(out) {
         mChannel = g->renderer->createRenderChannel(nullptr, -1);
         if (mChannel) mReader = std::thread([this] { readLoop(); });
     }
@@ -222,7 +241,7 @@ class OpenglesPipe : public Pipe {
                 continue;
             }
             if (r != gfxstream::RenderChannel::IoResult::Ok) break;
-            if (!mConn->send(mId, kData, buf.data(), buf.size())) break;
+            if (!mOut->send(buf.data(), buf.size())) break;
         }
     }
 
@@ -244,7 +263,7 @@ class ProcessPipe : public Pipe {
         }
         mPuid = g->nextPuid++;
         g->renderer->onGuestGraphicsProcessCreate(mPuid);
-        mConn->send(mId, kData, &mPuid, sizeof(mPuid));
+        mOut->send(&mPuid, sizeof(mPuid));
     }
     void onGuestClose() override {
         if (mPuid) g->renderer->cleanupProcGLObjects(mPuid);
@@ -274,8 +293,7 @@ class RefcountPipe : public Pipe {
 // qemud 服务：每条消息前面是 4 位十六进制长度（客户机和主机两个方向都是）
 class QemudPipe : public Pipe {
   public:
-    QemudPipe(Conn* conn, uint32_t id, std::string service)
-        : Pipe(conn, id), mService(std::move(service)) {}
+    QemudPipe(Sink* out, std::string service) : Pipe(out), mService(std::move(service)) {}
     void onData(const char* data, size_t len) override {
         mIn.append(data, len);
         while (mIn.size() >= 4) {
@@ -292,14 +310,18 @@ class QemudPipe : public Pipe {
         char hdr[5];
         snprintf(hdr, sizeof(hdr), "%04zx", msg.size());
         std::string out = std::string(hdr, 4) + msg;
-        mConn->send(mId, kData, out.data(), out.size());
+        mOut->send(out.data(), out.size());
     }
     void onMessage(const std::string& msg) {
         if (mService == "sensors") {
             // 传感器：先报告「一个都没有」（位掩码 0），传感器 HAL 就能正常起来；以后再接手机的真实传感器
             if (msg == "list-sensors") reply("0");
             return;  // set:… / set-delay:… / time:… 不用回
+        } else if (mService == "boot-properties") {
+            // qemu-props 开机时要主机给的属性（屏幕密度等），一条一条回，单独一个 '\0' 表示结束
+            if (msg == "list") reply(std::string(1, '\0'));
         }
+        // hw-control（亮度、电源）：只收不回
     }
 
     std::string mService;
@@ -307,19 +329,202 @@ class QemudPipe : public Pipe {
 };
 
 // 还没收到服务名的 pipe：攒到 '\0' 为止，再换成具体的实现
+bool isQemudService(const std::string& s) {
+    return s == "sensors" || s == "boot-properties" || s == "hw-control";
+}
+
+std::unique_ptr<Pipe> createPipe(const std::string& name, Sink* out) {
+    if (name == "pipe:opengles") return std::make_unique<OpenglesPipe>(out);
+    if (name == "pipe:GLProcessPipe") return std::make_unique<ProcessPipe>(out);
+    if (name == "pipe:refcount") return std::make_unique<RefcountPipe>(out);
+    const std::string qemud = "pipe:qemud:";
+    if (name.compare(0, qemud.size(), qemud) == 0 && isQemudService(name.substr(qemud.size())))
+        return std::make_unique<QemudPipe>(out, name.substr(qemud.size()));
+    return nullptr;
+}
+
+// 还没收到服务名的 pipe：攒到 '\0' 为止，再换成具体的实现
 class PendingPipe {
   public:
+    PendingPipe(Conn* conn, uint32_t id) : sink(conn, id) {}
+    PipeSink sink;
     std::string name;
     std::unique_ptr<Pipe> impl;
     bool refused = false;
 };
 
-std::unique_ptr<Pipe> createPipe(const std::string& name, Conn* conn, uint32_t id) {
-    if (name == "pipe:opengles") return std::make_unique<OpenglesPipe>(conn, id);
-    if (name == "pipe:GLProcessPipe") return std::make_unique<ProcessPipe>(conn, id);
-    if (name == "pipe:refcount") return std::make_unique<RefcountPipe>(conn, id);
-    if (name == "pipe:qemud:sensors") return std::make_unique<QemudPipe>(conn, id, "sensors");
-    return nullptr;
+// ---- vsock ----
+#pragma pack(push, 1)
+struct VsockHdr {
+    uint64_t srcCid, dstCid;
+    uint32_t srcPort, dstPort, len;
+    uint16_t type, op;
+    uint32_t flags, bufAlloc, fwdCnt;
+};
+#pragma pack(pop)
+static_assert(sizeof(VsockHdr) == 44, "virtio_vsock_hdr");
+enum : uint16_t { kOpRequest = 1, kOpResponse = 2, kOpRst = 3, kOpShutdown = 4, kOpRw = 5,
+                  kOpCreditUpdate = 6, kOpCreditRequest = 7 };
+constexpr uint16_t kVsockStream = 1;
+constexpr uint64_t kHostCid = 2;
+constexpr uint32_t kQemudVsockPort = 5000;
+constexpr uint32_t kVsockBufAlloc = 256 * 1024;  // 主机这边的接收额度（数据收到就交给服务，不会真的攒）
+constexpr uint32_t kVsockChunk = 32 * 1024;
+
+class Vsock;
+
+// 客户机连过来的一条 vsock 连接
+class VsockStream : public Sink {
+  public:
+    VsockStream(Vsock* v, uint64_t guestCid, uint32_t guestPort, uint32_t hostPort)
+        : mV(v), guestCid(guestCid), guestPort(guestPort), hostPort(hostPort) {}
+    bool send(const void* data, size_t len) override;
+    void flush();  // 在额度内把攒着的数据发出去
+
+    Vsock* mV;
+    uint64_t guestCid;
+    uint32_t guestPort, hostPort;
+    uint32_t peerBufAlloc = 0, peerFwdCnt = 0;  // 客户机报告的接收额度
+    uint32_t txCnt = 0;                         // 发给客户机的字节数
+    uint32_t fwdCnt = 0, reportedFwdCnt = 0;    // 从客户机收下的字节数
+    std::string pending;                        // 额度不够时攒着
+    std::string name;
+    std::unique_ptr<Pipe> impl;
+};
+
+class Vsock {
+  public:
+    explicit Vsock(Conn* conn) : mConn(conn) {}
+    ~Vsock() { closeAll(); }
+
+    void onPacket(const char* p, size_t n) {
+        if (n < sizeof(VsockHdr)) return;
+        VsockHdr h;
+        memcpy(&h, p, sizeof(h));
+        if (h.len != n - sizeof(h) || h.type != kVsockStream) return;
+        const char* data = p + sizeof(h);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
+        uint64_t key = ((uint64_t)h.srcPort << 32) | h.dstPort;
+        auto it = mStreams.find(key);
+        VsockStream* st = it == mStreams.end() ? nullptr : it->second.get();
+        if (h.op == kOpRequest) {
+            if (st || h.dstPort != kQemudVsockPort) {
+                ctrl(h.srcCid, h.srcPort, h.dstPort, kOpRst, 0, 0);
+                return;
+            }
+            auto ns = std::make_unique<VsockStream>(this, h.srcCid, h.srcPort, h.dstPort);
+            st = ns.get();
+            mStreams[key] = std::move(ns);
+            credit(st, h);
+            packet(st, kOpResponse, 0, nullptr, 0);
+            return;
+        }
+        if (!st) {
+            if (h.op != kOpRst) ctrl(h.srcCid, h.srcPort, h.dstPort, kOpRst, 0, 0);
+            return;
+        }
+        credit(st, h);
+        switch (h.op) {
+            case kOpRw:
+                st->fwdCnt += h.len;
+                deliver(st, key, data, h.len);
+                if (mStreams.count(key) && st->fwdCnt - st->reportedFwdCnt >= kVsockBufAlloc / 4)
+                    packet(st, kOpCreditUpdate, 0, nullptr, 0);
+                break;
+            case kOpCreditRequest:
+                packet(st, kOpCreditUpdate, 0, nullptr, 0);
+                break;
+            case kOpShutdown:  // 客户机 close()：回 RST 结束连接
+                packet(st, kOpRst, 0, nullptr, 0);
+                drop(key);
+                break;
+            case kOpRst:
+                drop(key);
+                break;
+            default:
+                break;
+        }
+    }
+
+    void closeAll() {
+        std::lock_guard<std::recursive_mutex> lock(mLock);
+        for (auto& [k, st] : mStreams)
+            if (st->impl) st->impl->onGuestClose();
+        mStreams.clear();
+    }
+
+    // 发一个包给客户机（带上主机这边的接收额度）
+    bool packet(VsockStream* st, uint16_t op, uint32_t flags, const void* data, uint32_t len) {
+        st->reportedFwdCnt = st->fwdCnt;
+        return raw(st->guestCid, st->guestPort, st->hostPort, op, flags, st->fwdCnt, data, len);
+    }
+    std::recursive_mutex mLock;
+
+  private:
+    bool raw(uint64_t guestCid, uint32_t guestPort, uint32_t hostPort, uint16_t op, uint32_t flags,
+             uint32_t fwdCnt, const void* data, uint32_t len) {
+        std::string buf(sizeof(VsockHdr) + len, '\0');
+        VsockHdr h{kHostCid, guestCid, hostPort, guestPort, len, kVsockStream, op, flags,
+                   kVsockBufAlloc, fwdCnt};
+        memcpy(&buf[0], &h, sizeof(h));
+        if (len) memcpy(&buf[sizeof(h)], data, len);
+        return mConn->send(0, kVsock, buf.data(), buf.size());
+    }
+    void ctrl(uint64_t guestCid, uint32_t guestPort, uint32_t hostPort, uint16_t op, uint32_t flags,
+              uint32_t fwdCnt) {
+        raw(guestCid, guestPort, hostPort, op, flags, fwdCnt, nullptr, 0);
+    }
+    void credit(VsockStream* st, const VsockHdr& h) {
+        st->peerBufAlloc = h.bufAlloc;
+        st->peerFwdCnt = h.fwdCnt;
+        st->flush();
+    }
+    void deliver(VsockStream* st, uint64_t key, const char* data, size_t n) {
+        if (!st->impl) {
+            const char* nul = static_cast<const char*>(memchr(data, 0, n));
+            size_t take = nul ? (size_t)(nul - data) : n;
+            st->name.append(data, take);
+            if (!nul) return;
+            data += take + 1;
+            n -= take + 1;
+            st->impl = createPipe(st->name, st);
+            if (!st->impl) {
+                logf("没有这个服务（vsock）：%s", st->name.c_str());
+                packet(st, kOpRst, 0, nullptr, 0);
+                drop(key);
+                return;
+            }
+        }
+        if (n) st->impl->onData(data, n);
+    }
+    void drop(uint64_t key) {
+        auto it = mStreams.find(key);
+        if (it == mStreams.end()) return;
+        if (it->second->impl) it->second->impl->onGuestClose();
+        mStreams.erase(it);
+    }
+
+    Conn* mConn;
+    std::map<uint64_t, std::unique_ptr<VsockStream>> mStreams;
+};
+
+bool VsockStream::send(const void* data, size_t len) {
+    std::lock_guard<std::recursive_mutex> lock(mV->mLock);
+    pending.append(static_cast<const char*>(data), len);
+    flush();
+    return true;
+}
+
+void VsockStream::flush() {
+    while (!pending.empty()) {
+        uint32_t used = txCnt - peerFwdCnt;
+        uint32_t credit = peerBufAlloc > used ? peerBufAlloc - used : 0;
+        if (!credit) return;  // 等客户机的 CREDIT_UPDATE
+        uint32_t n = (uint32_t)std::min<size_t>({pending.size(), (size_t)credit, (size_t)kVsockChunk});
+        if (!mV->packet(this, kOpRw, 0, pending.data(), n)) return;
+        txCnt += n;
+        pending.erase(0, n);
+    }
 }
 
 void serve(int fd) {
@@ -329,6 +534,7 @@ void serve(int fd) {
         gConn = &conn;
     }
     std::map<uint32_t, PendingPipe> pipes;
+    Vsock vsock(&conn);
     std::vector<char> buf;
     logf("虚拟机已连接");
     while (true) {
@@ -351,8 +557,12 @@ void serve(int fd) {
                 fn(w.glsync, w.thread, w.timeline);
             else
                 syncTimelineInc(w.timeline, 1);  // 渲染器还没就绪：直接放行，别让客户机卡住
+        } else if (type == kVsock) {
+            vsock.onPacket(buf.data(), len);
         } else if (type == kOpen) {
-            pipes[id] = PendingPipe();
+            pipes.erase(id);
+            pipes.emplace(std::piecewise_construct, std::forward_as_tuple(id),
+                          std::forward_as_tuple(&conn, id));
         } else if (type == kClose) {
             auto it = pipes.find(id);
             if (it != pipes.end()) {
@@ -373,7 +583,7 @@ void serve(int fd) {
                 if (!nul) continue;
                 data += take + 1;
                 n -= take + 1;
-                p.impl = createPipe(p.name, &conn, id);
+                p.impl = createPipe(p.name, &p.sink);
                 if (!p.impl) {
                     logf("没有这个服务：%s", p.name.c_str());
                     p.refused = true;
@@ -389,6 +599,7 @@ void serve(int fd) {
         gConn = nullptr;
     }
     logf("虚拟机断开，清理 %zu 个 pipe", pipes.size());
+    vsock.closeAll();
     for (auto& [id, p] : pipes)
         if (p.impl) p.impl->onGuestClose();
     pipes.clear();

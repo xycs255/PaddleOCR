@@ -1,18 +1,21 @@
 diff --git a/arch/um/drivers/Kconfig b/arch/um/drivers/Kconfig
-index 79a6dfd43..54b7dffb7 100644
+index 79a6dfd43..d74477b40 100644
 --- a/arch/um/drivers/Kconfig
 +++ b/arch/um/drivers/Kconfig
-@@ -165,6 +165,14 @@ config VIRTIO_UML
+@@ -165,6 +165,17 @@ config VIRTIO_UML
  	  This driver provides support for virtio based paravirtual device
  	  drivers over vhost-user sockets.
  
 +config UML_GOLDFISH_PIPE
 +	bool "goldfish pipe and sync to a host renderer"
++	select VIRTIO_VSOCKETS_COMMON if VSOCKETS
 +	help
 +	  /dev/goldfish_pipe (also goldfish_pipe_dprctd and qemu_pipe) as used
 +	  by the Android emulator images, forwarded to a host process over one
 +	  socket (boot parameter goldfish_pipe=). Lets the guest graphics stack
-+	  use a host GPU renderer such as gfxstream.
++	  use a host GPU renderer such as gfxstream. Also provides
++	  /dev/goldfish_sync, /dev/goldfish_address_space and (with VSOCKETS)
++	  an AF_VSOCK transport to the same host process.
 +
  config UML_RTC
  	bool "UML RTC driver"
@@ -35,10 +38,10 @@ index 36dc57840..5ef8ff6d6 100644
  CFLAGS_xterm.o += '-DCONFIG_XTERM_CHAN_DEFAULT_EMULATOR="$(CONFIG_XTERM_CHAN_DEFAULT_EMULATOR)"'
 diff --git a/arch/um/drivers/goldfish_pipe.h b/arch/um/drivers/goldfish_pipe.h
 new file mode 100644
-index 000000000..7b173f8af
+index 000000000..ff6dcd98c
 --- /dev/null
 +++ b/arch/um/drivers/goldfish_pipe.h
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,62 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef __UM_GOLDFISH_PIPE_H
 +#define __UM_GOLDFISH_PIPE_H
@@ -65,6 +68,15 @@ index 000000000..7b173f8af
 +#define GFPIPE_CLOSE	3
 +#define GFPIPE_SYNC_WAIT	4
 +#define GFPIPE_SYNC_INC		5
++/*
++ * AF_VSOCK to the host (Android 14+ images reach the emulator's qemud
++ * services, e.g. sensors, over vsock port 5000 instead of the pipe):
++ *
++ *   GFPIPE_VSOCK  both ways  id 0; payload is a struct virtio_vsock_hdr
++ *                            followed by hdr.len data bytes (virtio-vsock
++ *                            packet format, guest CID 3, host CID 2)
++ */
++#define GFPIPE_VSOCK		6
 +
 +struct gfsync_wait {
 +	unsigned long long glsync;
@@ -94,10 +106,10 @@ index 000000000..7b173f8af
 +#endif
 diff --git a/arch/um/drivers/goldfish_pipe_kern.c b/arch/um/drivers/goldfish_pipe_kern.c
 new file mode 100644
-index 000000000..a7659d643
+index 000000000..381583dd6
 --- /dev/null
 +++ b/arch/um/drivers/goldfish_pipe_kern.c
-@@ -0,0 +1,772 @@
+@@ -0,0 +1,1143 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * goldfish pipe for UML.
@@ -125,7 +137,14 @@ index 000000000..a7659d643
 +#include <linux/slab.h>
 +#include <linux/sync_file.h>
 +#include <linux/uaccess.h>
++#include <linux/vmalloc.h>
 +#include <linux/wait.h>
++#include <linux/workqueue.h>
++#if IS_BUILTIN(CONFIG_VIRTIO_VSOCKETS_COMMON)
++#include <linux/virtio_vsock.h>
++#include <net/af_vsock.h>
++#define GF_VSOCK 1
++#endif
 +#include <irq_kern.h>
 +#include <os.h>
 +#include "goldfish_pipe.h"
@@ -164,6 +183,9 @@ index 000000000..a7659d643
 +
 +static void gfsync_host_inc(u64 timeline, u32 count);
 +static void gfsync_signal_all(void);
++#ifdef GF_VSOCK
++static void gfvsock_host_pkt(const void *buf, u32 len);
++#endif
 +
 +static int __init gf_setup(char *str)
 +{
@@ -257,6 +279,20 @@ index 000000000..a7659d643
 +				break;
 +			gfsync_host_inc(inc.timeline, inc.count);
 +			continue;
++#ifdef GF_VSOCK
++		} else if (h.type == GFPIPE_VSOCK && h.len >= sizeof(struct virtio_vsock_hdr)) {
++			void *buf = kvmalloc(h.len, GFP_KERNEL);
++
++			if (!buf)
++				break;
++			if (gf_rx_full(buf, h.len)) {
++				kvfree(buf);
++				break;
++			}
++			gfvsock_host_pkt(buf, h.len);
++			kvfree(buf);
++			continue;
++#endif
 +		} else if (h.len) {
 +			/* no other message carries a payload; skip it */
 +			char skip[64];
@@ -842,6 +878,348 @@ index 000000000..a7659d643
 +	.mode = 0666,
 +};
 +
++/*
++ * /dev/goldfish_address_space: memory blocks shared with the host (gralloc
++ * keeps CPU-visible buffers there). The emulator maps host memory into a
++ * PCI BAR; here a block is guest memory (vmalloc) that the guest mmaps at
++ * the block's offset, so far without a host-side view of it. Pings (the
++ * host memory allocator protocol) are answered locally with success.
++ */
++struct goldfish_address_space_allocate_block {
++	__u64 size;
++	__u64 offset;
++	__u64 phys_addr;
++};
++
++struct goldfish_address_space_ping {
++	__u64 offset;
++	__u64 size;
++	__u64 metadata;
++	__u32 version;
++	__u32 wait_fd;
++	__u32 wait_flags;
++	__u32 direction;
++};
++
++#define GOLDFISH_ADDRESS_SPACE_IOCTL_MAGIC	'G'
++#define GOLDFISH_ADDRESS_SPACE_IOCTL_ALLOCATE_BLOCK \
++	_IOWR(GOLDFISH_ADDRESS_SPACE_IOCTL_MAGIC, 10, struct goldfish_address_space_allocate_block)
++#define GOLDFISH_ADDRESS_SPACE_IOCTL_DEALLOCATE_BLOCK \
++	_IOWR(GOLDFISH_ADDRESS_SPACE_IOCTL_MAGIC, 11, __u64)
++#define GOLDFISH_ADDRESS_SPACE_IOCTL_PING \
++	_IOWR(GOLDFISH_ADDRESS_SPACE_IOCTL_MAGIC, 12, struct goldfish_address_space_ping)
++
++/* where the blocks pretend to live in guest physical memory (a fake BAR) */
++#define GF_AS_PHYS_BASE		(1ULL << 40)
++
++struct gf_as_block {
++	struct list_head link;
++	u64 offset;
++	u64 size;
++	void *vaddr;
++};
++
++struct gf_as_file {
++	struct mutex lock;
++	struct list_head blocks;
++};
++
++static atomic64_t gf_as_next = ATOMIC64_INIT(0);
++
++static int gfas_open(struct inode *inode, struct file *file)
++{
++	struct gf_as_file *f = kzalloc(sizeof(*f), GFP_KERNEL);
++
++	if (!f)
++		return -ENOMEM;
++	mutex_init(&f->lock);
++	INIT_LIST_HEAD(&f->blocks);
++	file->private_data = f;
++	return 0;
++}
++
++static int gfas_release(struct inode *inode, struct file *file)
++{
++	struct gf_as_file *f = file->private_data;
++	struct gf_as_block *b, *n;
++
++	/* pages still mapped somewhere stay alive until unmapped */
++	list_for_each_entry_safe(b, n, &f->blocks, link) {
++		vfree(b->vaddr);
++		kfree(b);
++	}
++	kfree(f);
++	return 0;
++}
++
++static long gfas_allocate(struct gf_as_file *f, void __user *arg)
++{
++	struct goldfish_address_space_allocate_block req;
++	struct gf_as_block *b;
++
++	if (copy_from_user(&req, arg, sizeof(req)))
++		return -EFAULT;
++	if (!req.size || req.size > SZ_1G)
++		return -EINVAL;
++	b = kzalloc(sizeof(*b), GFP_KERNEL);
++	if (!b)
++		return -ENOMEM;
++	b->size = PAGE_ALIGN(req.size);
++	b->vaddr = vmalloc_user(b->size);
++	if (!b->vaddr) {
++		kfree(b);
++		return -ENOMEM;
++	}
++	b->offset = atomic64_fetch_add(b->size, &gf_as_next);
++	req.offset = b->offset;
++	req.phys_addr = GF_AS_PHYS_BASE + b->offset;
++	if (copy_to_user(arg, &req, sizeof(req))) {
++		vfree(b->vaddr);
++		kfree(b);
++		return -EFAULT;
++	}
++	mutex_lock(&f->lock);
++	list_add(&b->link, &f->blocks);
++	mutex_unlock(&f->lock);
++	return 0;
++}
++
++static long gfas_deallocate(struct gf_as_file *f, void __user *arg)
++{
++	struct gf_as_block *b;
++	u64 offset;
++
++	if (copy_from_user(&offset, arg, sizeof(offset)))
++		return -EFAULT;
++	mutex_lock(&f->lock);
++	list_for_each_entry(b, &f->blocks, link) {
++		if (b->offset == offset) {
++			list_del(&b->link);
++			mutex_unlock(&f->lock);
++			vfree(b->vaddr);
++			kfree(b);
++			return 0;
++		}
++	}
++	mutex_unlock(&f->lock);
++	return -ENXIO;
++}
++
++static long gfas_ping(void __user *arg)
++{
++	struct goldfish_address_space_ping req;
++
++	if (copy_from_user(&req, arg, sizeof(req)))
++		return -EFAULT;
++	/*
++	 * Selecting a subdevice (offset 0) and the host memory allocator's
++	 * allocate/free commands all just succeed: the memory is the block.
++	 */
++	req.metadata = 0;
++	return copy_to_user(arg, &req, sizeof(req)) ? -EFAULT : 0;
++}
++
++static long gfas_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct gf_as_file *f = file->private_data;
++
++	switch (cmd) {
++	case GOLDFISH_ADDRESS_SPACE_IOCTL_ALLOCATE_BLOCK:
++		return gfas_allocate(f, (void __user *)arg);
++	case GOLDFISH_ADDRESS_SPACE_IOCTL_DEALLOCATE_BLOCK:
++		return gfas_deallocate(f, (void __user *)arg);
++	case GOLDFISH_ADDRESS_SPACE_IOCTL_PING:
++		return gfas_ping((void __user *)arg);
++	default:
++		return -ENOTTY;	/* shared slots are not offered */
++	}
++}
++
++static int gfas_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	struct gf_as_file *f = file->private_data;
++	u64 offset = (u64)vma->vm_pgoff << PAGE_SHIFT;
++	u64 len = vma->vm_end - vma->vm_start;
++	struct gf_as_block *b;
++	int err = -ENXIO;
++
++	mutex_lock(&f->lock);
++	list_for_each_entry(b, &f->blocks, link) {
++		if (offset >= b->offset && offset + len <= b->offset + b->size) {
++			err = remap_vmalloc_range(vma, b->vaddr,
++						  (offset - b->offset) >> PAGE_SHIFT);
++			break;
++		}
++	}
++	mutex_unlock(&f->lock);
++	return err;
++}
++
++static const struct file_operations gfas_fops = {
++	.owner = THIS_MODULE,
++	.open = gfas_open,
++	.release = gfas_release,
++	.unlocked_ioctl = gfas_ioctl,
++	.compat_ioctl = compat_ptr_ioctl,
++	.mmap = gfas_mmap,
++	.llseek = noop_llseek,
++};
++
++static struct miscdevice gfas_dev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "goldfish_address_space",
++	.fops = &gfas_fops,
++	.mode = 0666,
++};
++
++#ifdef GF_VSOCK
++/*
++ * AF_VSOCK transport to the host: virtio-vsock packets, carried in
++ * GFPIPE_VSOCK messages on the renderer socket. The socket logic (credit,
++ * connection states) is the generic virtio_transport_common; this only
++ * moves packets, like vsock_loopback.
++ */
++#define GF_VSOCK_GUEST_CID	3
++#define GF_VSOCK_MAX_PKT	(64 * 1024)
++
++static struct sk_buff_head gfvsock_txq;
++static struct work_struct gfvsock_tx_work;
++static struct virtio_transport gfvsock_transport;
++
++static u32 gfvsock_get_local_cid(void)
++{
++	return GF_VSOCK_GUEST_CID;
++}
++
++static int gfvsock_send_pkt(struct sk_buff *skb, struct net *net)
++{
++	int len = skb->len;
++
++	virtio_vsock_skb_queue_tail(&gfvsock_txq, skb);
++	schedule_work(&gfvsock_tx_work);
++	return len;
++}
++
++static int gfvsock_cancel_pkt(struct vsock_sock *vsk)
++{
++	virtio_transport_purge_skbs(vsk, &gfvsock_txq);
++	return 0;
++}
++
++static void gfvsock_tx(struct work_struct *work)
++{
++	struct sk_buff *skb;
++	void *buf = NULL;
++
++	while ((skb = virtio_vsock_skb_dequeue(&gfvsock_txq))) {
++		size_t hlen = sizeof(struct virtio_vsock_hdr);
++
++		if (!buf)
++			buf = kvmalloc(hlen + GF_VSOCK_MAX_PKT, GFP_KERNEL);
++		/* packets are at most VIRTIO_VSOCK_MAX_PKT_BUF_SIZE (64K) */
++		if (buf && skb->len <= GF_VSOCK_MAX_PKT && !gf_connect() &&
++		    !skb_copy_bits(skb, 0, buf + hlen, skb->len)) {
++			memcpy(buf, virtio_vsock_hdr(skb), hlen);
++			gf_tx(0, GFPIPE_VSOCK, buf, hlen + skb->len);
++		}
++		/* else dropped: the connection attempt times out */
++		virtio_transport_consume_skb_sent(skb, true);
++	}
++	kvfree(buf);
++}
++
++static void gfvsock_host_pkt(const void *buf, u32 len)
++{
++	const struct virtio_vsock_hdr *hdr = buf;
++	u32 plen = len - sizeof(*hdr);
++	struct sk_buff *skb;
++
++	if (le32_to_cpu(hdr->len) != plen || plen > GF_VSOCK_MAX_PKT)
++		return;
++	skb = virtio_vsock_alloc_linear_skb(VIRTIO_VSOCK_SKB_HEADROOM + plen, GFP_KERNEL);
++	if (!skb)
++		return;
++	memcpy(virtio_vsock_hdr(skb), hdr, sizeof(*hdr));
++	if (plen) {
++		virtio_vsock_skb_put(skb, plen);
++		memcpy(skb->data, buf + sizeof(*hdr), plen);
++	}
++	virtio_transport_deliver_tap_pkt(skb);
++	virtio_transport_recv_pkt(&gfvsock_transport, skb, &init_net);
++}
++
++static bool gfvsock_stream_allow(struct vsock_sock *vsk, u32 cid, u32 port)
++{
++	return true;
++}
++
++static bool gfvsock_seqpacket_allow(struct vsock_sock *vsk, u32 remote_cid)
++{
++	return false;
++}
++
++static struct virtio_transport gfvsock_transport = {
++	.transport = {
++		.module                   = THIS_MODULE,
++		.get_local_cid            = gfvsock_get_local_cid,
++
++		.init                     = virtio_transport_do_socket_init,
++		.destruct                 = virtio_transport_destruct,
++		.release                  = virtio_transport_release,
++		.connect                  = virtio_transport_connect,
++		.shutdown                 = virtio_transport_shutdown,
++		.cancel_pkt               = gfvsock_cancel_pkt,
++
++		.dgram_bind               = virtio_transport_dgram_bind,
++		.dgram_dequeue            = virtio_transport_dgram_dequeue,
++		.dgram_enqueue            = virtio_transport_dgram_enqueue,
++		.dgram_allow              = virtio_transport_dgram_allow,
++
++		.stream_dequeue           = virtio_transport_stream_dequeue,
++		.stream_enqueue           = virtio_transport_stream_enqueue,
++		.stream_has_data          = virtio_transport_stream_has_data,
++		.stream_has_space         = virtio_transport_stream_has_space,
++		.stream_rcvhiwat          = virtio_transport_stream_rcvhiwat,
++		.stream_is_active         = virtio_transport_stream_is_active,
++		.stream_allow             = gfvsock_stream_allow,
++
++		.seqpacket_dequeue        = virtio_transport_seqpacket_dequeue,
++		.seqpacket_enqueue        = virtio_transport_seqpacket_enqueue,
++		.seqpacket_allow          = gfvsock_seqpacket_allow,
++		.seqpacket_has_data       = virtio_transport_seqpacket_has_data,
++
++		.notify_poll_in           = virtio_transport_notify_poll_in,
++		.notify_poll_out          = virtio_transport_notify_poll_out,
++		.notify_recv_init         = virtio_transport_notify_recv_init,
++		.notify_recv_pre_block    = virtio_transport_notify_recv_pre_block,
++		.notify_recv_pre_dequeue  = virtio_transport_notify_recv_pre_dequeue,
++		.notify_recv_post_dequeue = virtio_transport_notify_recv_post_dequeue,
++		.notify_send_init         = virtio_transport_notify_send_init,
++		.notify_send_pre_block    = virtio_transport_notify_send_pre_block,
++		.notify_send_pre_enqueue  = virtio_transport_notify_send_pre_enqueue,
++		.notify_send_post_enqueue = virtio_transport_notify_send_post_enqueue,
++		.notify_buffer_size       = virtio_transport_notify_buffer_size,
++		.notify_set_rcvlowat      = virtio_transport_notify_set_rcvlowat,
++
++		.unsent_bytes             = virtio_transport_unsent_bytes,
++
++		.read_skb = virtio_transport_read_skb,
++	},
++	.send_pkt = gfvsock_send_pkt,
++};
++
++/* after af_vsock itself (device_initcall) */
++static int __init gfvsock_init(void)
++{
++	if (!gf_addr)
++		return 0;
++	skb_queue_head_init(&gfvsock_txq);
++	INIT_WORK(&gfvsock_tx_work, gfvsock_tx);
++	return vsock_core_register(&gfvsock_transport.transport, VSOCK_TRANSPORT_F_G2H);
++}
++late_initcall(gfvsock_init);
++#endif
++
 +static int __init gf_init(void)
 +{
 +	int err;
@@ -860,7 +1238,12 @@ index 000000000..a7659d643
 +	err = misc_register(&gfsync_dev);
 +	if (err)
 +		goto out_old;
++	err = misc_register(&gfas_dev);
++	if (err)
++		goto out_sync;
 +	return 0;
++out_sync:
++	misc_deregister(&gfsync_dev);
 +out_old:
 +	misc_deregister(&gf_dev_old);
 +out_new:
