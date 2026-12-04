@@ -57,7 +57,7 @@ probe | ./linux mem=\${UML_MEM:-2048M} initrd=/w/vinit.cpio \\
   ubd0r=system.img ubd1r=vendor.img ubd2r=product.img ubd3r=system_ext.img ubd4r=system_dlkm.img \\
   ubd5=userdata.img \\
   vm.disks=system,vendor,product,system_ext,system_dlkm,userdata \\
-  androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.serialno=VM0001 \\
+  androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.serialno=VM0001 'androidboot.logcat=*:S' \\
   printk.devkmsg=on vm.prop.apexd.config.dm_create.timeout=60000 \\
   con=null con0=fd:0,fd:1 seccomp=on $EXTRA
 echo "HOST: UML 退出 \$?"

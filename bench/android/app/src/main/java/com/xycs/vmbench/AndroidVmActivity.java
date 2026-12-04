@@ -63,6 +63,7 @@ public class AndroidVmActivity extends Activity {
   private volatile Process vm;
   private volatile Writer console;
   private volatile boolean busy;
+  private volatile boolean stopping;
   private int ncpus = 4;
   private Writer logFile;
 
@@ -78,7 +79,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14，无界面）· 版本 10");
+    title.setText("虚拟安卓（Android 14，无界面）· 版本 11");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -284,6 +285,7 @@ public class AndroidVmActivity extends Activity {
     log.setLength(0);
     stage = 0;
     zygoteDeaths = 0;
+    stopping = false;
     sfDeaths = 0;
     showStatus("启动中：内核", 0xFFFFF3CD);
     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -292,7 +294,7 @@ public class AndroidVmActivity extends Activity {
       try {
         end = runVm(kernel);
       } catch (Exception e) {
-        end = "（运行失败：" + e + "）";
+        end = stopping ? "（已手动停止虚拟机）" : "（运行失败：" + e + "）";
       }
       String e = end;
       ui.post(() -> {
@@ -303,7 +305,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 10，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 11，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -349,6 +351,7 @@ public class AndroidVmActivity extends Activity {
         "vm.disks=system,vendor,product,system_ext,system_dlkm,userdata",
         "androidboot.hardware=ranchu",
         "androidboot.selinux=permissive",
+        "androidboot.logcat=*:S",
         "androidboot.serialno=VM0001",
         "printk.devkmsg=on",
         "con=null",
@@ -412,6 +415,7 @@ public class AndroidVmActivity extends Activity {
     }
     if (line.contains("Service 'zygote'") && (line.contains("exited") || line.contains("received signal"))) {
       zygoteDeaths++;
+      if (zygoteDeaths <= 3) autoDiagnose();
       if (sfDeaths > 0) return;  // surfaceflinger 崩溃连带的，状态栏已经说了
       showStatus("zygote 退出了 " + zygoteDeaths + " 次，正在重启（停在：" + STAGES[stage][1] + "）", 0xFFF8D7DA);
       return;
@@ -466,6 +470,30 @@ public class AndroidVmActivity extends Activity {
     return mi.totalMem >> 20;
   }
 
+  /**
+   * zygote 被杀（多半是 system_server 崩溃或看门狗超时）时，自动往控制台敲命令把原因打出来，
+   * 这样分享的日志里直接带着 Java 层的崩溃堆栈，不用再让人手动输命令。
+   */
+  private void autoDiagnose() {
+    send("echo ==自动诊断==; logcat -d -b crash -v brief | tail -80; "
+        + "logcat -d -b system,main -v brief | grep -E \"Watchdog|WATCHDOG|FATAL|AndroidRuntime|ANR in|"
+        + "E/SystemServer|E/ActivityManager|E/WindowManager|E/SurfaceFlinger|E/RanchuHwc|E/HostConnection|E/EGL|E/gralloc\" "
+        + "| tail -80; echo ==自动诊断结束==");
+  }
+
+  private void send(String cmd) {
+    Writer w = console;
+    if (w == null) return;
+    new Thread(() -> {
+      try {
+        w.write(cmd + "\n");
+        w.flush();
+      } catch (Exception e) {
+        post("（发送失败：" + e.getMessage() + "）");
+      }
+    }).start();
+  }
+
   private void sendCommand() {
     Writer w = console;
     String cmd = input.getText().toString();
@@ -485,6 +513,7 @@ public class AndroidVmActivity extends Activity {
   }
 
   private void stopVm() {
+    stopping = true;
     Process p = vm;
     if (p != null) p.destroy();
   }

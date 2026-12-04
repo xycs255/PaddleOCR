@@ -320,7 +320,12 @@ class QemudPipe : public Pipe {
             return;  // set:… / set-delay:… / time:… 不用回
         } else if (mService == "boot-properties") {
             // qemu-props 开机时要主机给的属性（屏幕密度等），一条一条回，单独一个 '\0' 表示结束
-            if (msg == "list") reply(std::string(1, '\0'));
+            // qemu-props 把每条 "名字=值" 设成系统属性，单独一个 NUL 表示结束。
+            // ro.hw_timeout_multiplier：虚拟机比真机慢得多，系统里按它放宽各种超时（官方模拟器也设）
+            if (msg == "list") {
+                reply("ro.hw_timeout_multiplier=5");
+                reply(std::string(1, '\0'));
+            }
         }
         // hw-control（亮度、电源）：只收不回
     }
@@ -643,7 +648,10 @@ bool initRenderer(int width, int height) {
     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, HostComposition, true);
     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, NoDelayCloseColorBuffer, true);
     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, GlPipeChecksum, false);
-    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, RefCountPipe, false);
+    // 颜色缓冲的生命周期跟客户机里 refcount pipe 的文件走（所有进程都关了才释放）。
+    // 关掉的话 gfxstream 按「哪个进程 open/close」计数，分配器进程一 close 别的进程还在用的缓冲就没了
+    // （手机上 surfaceflinger 刷屏 bad color buffer handle）。官方模拟器 API 26 以上都开着。
+    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, RefCountPipe, true);
     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, Vulkan, false);
     const char* extra = getenv("VMGFX_FEATURES");  // 调试用，例如 "GlAsyncSwap:enabled"
     if (extra && *extra) {

@@ -176,6 +176,10 @@ int main(void) {
     node(NEWROOT "/dev/urandom", S_IFCHR | 0666, 1, 9);
     node(NEWROOT "/dev/ptmx", S_IFCHR | 0666, 5, 2);
     node(NEWROOT "/dev/null", S_IFCHR | 0666, 1, 3);
+    // goldfish-logcat 服务把 logcat 写到 /dev/hvc1（官方模拟器的第二个控制台）。我们没有这个口，
+    // 服务每 5 秒退出重启一次、每次还连带跑一遍 flags_health_check。给它一个空设备（等于 /dev/null），
+    // 配合命令行 androidboot.logcat=*:S（什么都不输出）让它安静地常驻。
+    node(NEWROOT "/dev/hvc1", S_IFCHR | 0666, 1, 3);
     // apexd 一启动就要 loop-control 和 device-mapper，它只等 20 秒。慢机器上 ueventd 冷启动要更久
     // （云端模拟机实测 47 秒），APEX 挂不上 zygote 就起不来。先建好，ueventd 之后会再改权限和标签。
     node(NEWROOT "/dev/loop-control", S_IFCHR | 0660, 10, 237);
