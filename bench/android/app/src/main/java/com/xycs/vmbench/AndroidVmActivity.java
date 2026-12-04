@@ -79,7 +79,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14，无界面）· 版本 14");
+    title.setText("虚拟安卓（Android 14，无界面）· 版本 15");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -312,7 +312,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 14，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 15，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -482,12 +482,16 @@ public class AndroidVmActivity extends Activity {
    * 这样分享的日志里直接带着 Java 层的崩溃堆栈，不用再让人手动输命令。
    */
   private void autoDiagnose() {
-    send("echo ==自动诊断==; getprop | grep -E \"use_memfd|vndk.version|hw_timeout\"; "
-        + "logcat -d -v brief | grep -iE \"memfd|ashmem|fmq|MessageQueue|EventFlag\" | tail -30; "
-        + "logcat -d -b crash -v brief | tail -80; "
-        + "logcat -d -b system,main -v brief | grep -E \"Watchdog|WATCHDOG|FATAL|AndroidRuntime|ANR in|"
-        + "E/SystemServer|E/ActivityManager|E/WindowManager|E/SurfaceFlinger|E/RanchuHwc|E/HostConnection|E/EGL|E/gralloc\" "
-        + "| tail -80; echo ==自动诊断结束==");
+    // 崩溃缓冲区看崩在哪；main/system 里的 E/F 级日志看崩之前报了什么错（各模块的报错大多只打到这里）。
+    // ClatCoordinator 那几行：它开机时自检 clatd 和 /sys/fs/bpf 下文件的权限、属主、SELinux 标签，不对就让 system_server 退出
+    String clat = "/apex/com.android.tethering/bin/for-system";
+    send("echo ==自动诊断==; uname -r; getprop sys.use_memfd; "
+        + "logcat -d -b crash -v brief | grep -E \"Abort message|>>> |#0[0-9] \" | tail -24; "
+        + "logcat -d -b main,system -v brief | grep -iE \"clat|mode is|context of|lgetxattr|lstat \" | tail -20; "
+        + "ls -lnZd /sys/fs/bpf /sys/fs/bpf/net_shared /sys/fs/bpf/net_shared/*clat* " + clat + " " + clat + "/clatd; "
+        + "logcat -d -b main,system -v brief | grep -E \"^[EF]/\" "
+        + "| grep -vE \"RanchuHwc|E/ashmem|GenerationRegistry|lcd_density|RenderEngineType\" | tail -60; "
+        + "echo ==自动诊断结束==");
   }
 
   private void send(String cmd) {
