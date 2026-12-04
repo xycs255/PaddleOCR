@@ -20,6 +20,8 @@
 内核补丁在 `../bench/uml/patches/`（两边共用）。
 
 内核命令行里的 `vm.prop.<名字>=<值>` 由 vinit 追加到 vendor 的 build.prop（不改镜像），用于按运行环境调属性。
+手机 App 用它设屏幕密度 `ro.sf.lcd_density=320`（镜像没设时安卓按 160 算，720 像素宽成了平板布局）
+和 `qemu.hw.mainkeys=0`（WindowManager 给模拟器留的开关，打开系统导航栏）。
 云端测试脚本会定时通过控制台 shell 打印服务状态和崩溃日志（`==探针==`）。
 
 ## 镜像
@@ -78,6 +80,12 @@ App 里 `libvmgfx.so` 在 App 进程内起渲染器，监听 `cacheDir/vmgfx.soc
   DNS 服务器；客户机的 TCP/UDP 连接换成 App 自己的 socket 发出去，域名用手机系统的解析器（cgo）。
   App 把它当子进程跑（`libvmnet.so`），标准输入关闭时自己退出。
 - `net/build.sh` 拉取固定提交，用 NDK 编成安卓 arm64 程序。ICMP 不转发，所以虚拟机里 `ping` 不通，但不影响上网。
+
+## 流畅度
+
+画面下面的「测流畅度」：清零前台应用的帧统计（`dumpsys gfxinfo <包名> reset`）和 SurfaceFlinger 的 timestats，
+10 秒后把慢帧比例、帧耗时分位数、合成统计、各进程 CPU 占用打到日志的 `==流畅度==` 一段。
+应用自己的帧耗时就超标，说明是虚拟机 CPU 慢；帧耗时正常但看着卡，问题在显示通道。
 
 ## 进度
 

@@ -49,7 +49,7 @@ public class AndroidVmActivity extends Activity {
   private static final int MAX_LOG_CHARS = 300_000;
   private static final long USERDATA_BYTES = 8L << 30;
   // 客户机屏幕（渲染器报给 SurfaceFlinger 的尺寸）
-  private static final int GUEST_W = 720, GUEST_H = 1280;
+  private static final int GUEST_W = 720, GUEST_H = 1280, GUEST_DPI = 320;
 
   private final Handler ui = new Handler(Looper.getMainLooper());
   private final StringBuilder log = new StringBuilder();
@@ -85,7 +85,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 28");
+    title.setText("虚拟安卓（Android 14）· 版本 29");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -151,12 +151,15 @@ public class AndroidVmActivity extends Activity {
         new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
     screenCol.addView(screenHolder, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
     LinearLayout keys = new LinearLayout(this);
-    String[] keyNames = {"返回", "主页", "最近", "电源"};
-    int[] keyCodes = {VmScreen.KEY_BACK, VmScreen.KEY_HOMEPAGE, VmScreen.KEY_APPSELECT, VmScreen.KEY_POWER};
+    String[] keyNames = {"返回", "主页", "最近", "电源", "测流畅度"};
+    int[] keyCodes = {VmScreen.KEY_BACK, VmScreen.KEY_HOMEPAGE, VmScreen.KEY_APPSELECT, VmScreen.KEY_POWER, -1};
     for (int i = 0; i < keyNames.length; i++) {
       Button k = button(keyNames[i]);
       int code = keyCodes[i];
-      k.setOnClickListener(v -> VmScreen.pressKey(code));
+      k.setOnClickListener(v -> {
+        if (code < 0) measureSmoothness((Button) v);
+        else VmScreen.pressKey(code);
+      });
       keys.addView(k);
     }
     screenCol.addView(keys);
@@ -354,7 +357,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 28，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 29，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -459,7 +462,12 @@ public class AndroidVmActivity extends Activity {
         "printk.devkmsg=on",
         "con=null",
         "con0=fd:0,fd:1",
-        "seccomp=on"));
+        "seccomp=on",
+        // 屏幕密度：模拟器镜像里没设，安卓按 160 算，720 像素宽就成了 720dp 的「平板」，
+        // 桌面显示任务栏、没有导航栏，界面也小。720×1280 用 320（xhdpi，360dp 宽，和模拟器同尺寸的配置一样）
+        "vm.prop.ro.sf.lcd_density=" + GUEST_DPI,
+        // 导航栏：模拟器靠这个属性打开（WindowManager 专门给模拟器留的开关，0 = 没有实体键、显示导航栏）
+        "vm.prop.qemu.hw.mainkeys=0"));
     if (gfxSock != null) {
       cmd.add("goldfish_pipe=" + gfxSock);
       cmd.add("androidboot.opengles.version=196608");
@@ -619,6 +627,41 @@ public class AndroidVmActivity extends Activity {
         + "dumpsys connectivity 2>/dev/null | grep -m1 \"NetworkAgentInfo{\" | grep -oE \"Capabilities: [A-Z_&]*\"; "
         + "logcat -d | grep -E \"NetworkMonitor/\" | grep -E \"PROBE|isCaptivePortal\" | cut -c1-200 | tail -6; "
         + "echo ==网络诊断结束==");
+  }
+
+  // 当前在前台的应用包名（取有焦点的窗口）
+  private static final String FOCUS_PKG =
+      "P=$(dumpsys window 2>/dev/null | grep -m1 mCurrentFocus | sed -E 's/.* u[0-9]+ ([^/} ]+).*/\\1/'); ";
+  private static final int MEASURE_SEC = 10;
+
+  /**
+   * 测流畅度：清零前台应用的帧统计，等你在虚拟机里滑 10 秒，再把帧统计、各进程 CPU 占用打到日志里。
+   * gfxinfo 是应用自己画每一帧的耗时（主线程 + RenderThread），慢帧多说明虚拟机里 CPU 不够快；
+   * 帧耗时正常但看着卡，问题就在显示通道（渲染器、合成、送到手机屏幕）。
+   */
+  private void measureSmoothness(Button b) {
+    if (console == null || stage < STAGES.length - 1) {
+      Toast.makeText(this, "等安卓启动完成再测", Toast.LENGTH_SHORT).show();
+      return;
+    }
+    send(FOCUS_PKG + "dumpsys gfxinfo $P reset >/dev/null 2>&1; dumpsys SurfaceFlinger --timestats -clear -enable >/dev/null 2>&1");
+    b.setEnabled(false);
+    Toast.makeText(this, "开始测：接下来 " + MEASURE_SEC + " 秒请在虚拟机里来回滑动", Toast.LENGTH_LONG).show();
+    for (int i = MEASURE_SEC; i > 0; i--) {
+      int left = i;
+      ui.postDelayed(() -> b.setText("滑动 " + left), (MEASURE_SEC - i) * 1000L);
+    }
+    ui.postDelayed(() -> {
+      b.setText("测流畅度");
+      b.setEnabled(true);
+      send("echo ==流畅度==; " + FOCUS_PKG + "echo 前台应用：$P; cat /proc/loadavg; "
+          + "dumpsys gfxinfo $P | grep -E \"Total frames|Janky frames|percentile|Number (Missed|Slow|Frozen)|HISTOGRAM\" | grep -v GPU | head -12; "
+          + "dumpsys SurfaceFlinger --timestats -dump 2>/dev/null | grep -E \"^(totalFrames|missedFrames|clientCompositionFrames|averageFrameDuration|averageRenderEngineTiming|displayOnTime)\" | head -8; "
+          + "top -b -n 2 -d 2 -m 8 -o PID,%CPU,RES,NAME | tail -9; "
+          + "echo ==流畅度结束==");
+      showScreen(false);
+      Toast.makeText(this, "测完了，结果在日志的「==流畅度==」一段，可以分享日志", Toast.LENGTH_LONG).show();
+    }, MEASURE_SEC * 1000L);
   }
 
   private void send(String cmd) {
