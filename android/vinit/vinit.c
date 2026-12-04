@@ -176,6 +176,11 @@ int main(void) {
     node(NEWROOT "/dev/urandom", S_IFCHR | 0666, 1, 9);
     node(NEWROOT "/dev/ptmx", S_IFCHR | 0666, 5, 2);
     node(NEWROOT "/dev/null", S_IFCHR | 0666, 1, 3);
+    // apexd 一启动就要 loop-control 和 device-mapper，它只等 20 秒。慢机器上 ueventd 冷启动要更久
+    // （云端模拟机实测 47 秒），APEX 挂不上 zygote 就起不来。先建好，ueventd 之后会再改权限和标签。
+    node(NEWROOT "/dev/loop-control", S_IFCHR | 0660, 10, 237);
+    node(NEWROOT "/dev/device-mapper", S_IFCHR | 0600, 10, 236);
+    if (chown(NEWROOT "/dev/loop-control", 0, 6 /* disk */) < 0) say("chown loop-control: %s", strerror(errno));
     // 块设备节点和「按名字」的链接（vold、fstab 用）
     mkdir(NEWROOT "/dev/block", 0755);
     mkdir(NEWROOT "/dev/block/by-name", 0755);

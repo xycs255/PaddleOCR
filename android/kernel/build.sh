@@ -29,7 +29,7 @@ if [ "$(git -C "$SRC" rev-parse --short=12 HEAD 2>/dev/null)" != "$COMMIT" ]; th
   git -C "$SRC" checkout -q --detach FETCH_HEAD
 fi
 test "$(git -C "$SRC" rev-parse --short=12 HEAD)" = "$COMMIT" || { echo "分支已更新，和钉住的提交不同"; exit 1; }
-git -C "$SRC" checkout -q -- .
+git -C "$SRC" checkout -q -- . && git -C "$SRC" clean -fdq  # 补丁会新建文件，先清掉上次的
 for p in "$UML"/patches/*.patch; do git -C "$SRC" apply "$p"; done
 
 frags="$HERE/android.config"

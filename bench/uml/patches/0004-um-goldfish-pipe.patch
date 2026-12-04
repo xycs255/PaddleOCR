@@ -1,0 +1,676 @@
+diff --git a/arch/um/drivers/Kconfig b/arch/um/drivers/Kconfig
+index 79a6dfd43..54b7dffb7 100644
+--- a/arch/um/drivers/Kconfig
++++ b/arch/um/drivers/Kconfig
+@@ -165,6 +165,14 @@ config VIRTIO_UML
+ 	  This driver provides support for virtio based paravirtual device
+ 	  drivers over vhost-user sockets.
+ 
++config UML_GOLDFISH_PIPE
++	bool "goldfish pipe to a host renderer"
++	help
++	  /dev/goldfish_pipe (also goldfish_pipe_dprctd and qemu_pipe) as used
++	  by the Android emulator images, forwarded to a host process over one
++	  socket (boot parameter goldfish_pipe=). Lets the guest graphics stack
++	  use a host GPU renderer such as gfxstream.
++
+ config UML_RTC
+ 	bool "UML RTC driver"
+ 	depends on RTC_CLASS
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+index 36dc57840..5ef8ff6d6 100644
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -45,9 +45,10 @@ obj-$(CONFIG_UML_RTC) += rtc.o
+ obj-$(CONFIG_UML_PCI) += virt-pci.o
+ obj-$(CONFIG_UML_PCI_OVER_VIRTIO) += virtio_pcidev.o
+ obj-$(CONFIG_UML_PCI_OVER_VFIO) += vfio_uml.o
++obj-$(CONFIG_UML_GOLDFISH_PIPE) += goldfish_pipe_kern.o goldfish_pipe_user.o
+ 
+ # pcap_user.o must be added explicitly.
+-USER_OBJS := fd.o null.o pty.o tty.o xterm.o vector_user.o
++USER_OBJS := fd.o null.o pty.o tty.o xterm.o vector_user.o goldfish_pipe_user.o
+ CFLAGS_null.o = -DDEV_NULL=$(DEV_NULL_PATH)
+ 
+ CFLAGS_xterm.o += '-DCONFIG_XTERM_CHAN_DEFAULT_EMULATOR="$(CONFIG_XTERM_CHAN_DEFAULT_EMULATOR)"'
+diff --git a/arch/um/drivers/goldfish_pipe.h b/arch/um/drivers/goldfish_pipe.h
+new file mode 100644
+index 000000000..af60a3de7
+--- /dev/null
++++ b/arch/um/drivers/goldfish_pipe.h
+@@ -0,0 +1,32 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __UM_GOLDFISH_PIPE_H
++#define __UM_GOLDFISH_PIPE_H
++
++/*
++ * Wire format between the UML goldfish pipe driver and the renderer process.
++ * All pipes share one stream socket; every message starts with this header
++ * (little endian), followed by |len| payload bytes.
++ *
++ *   GFPIPE_OPEN   guest -> host  a guest process opened /dev/goldfish_pipe
++ *   GFPIPE_DATA   both ways      payload is pipe data; the first guest data of
++ *                                a pipe is the service name ("pipe:opengles\0")
++ *   GFPIPE_CLOSE  both ways      the pipe is closed (host: end of stream)
++ */
++#define GFPIPE_OPEN	1
++#define GFPIPE_DATA	2
++#define GFPIPE_CLOSE	3
++
++struct gfpipe_hdr {
++	unsigned int id;
++	unsigned int type;
++	unsigned int len;
++};
++
++#define GFPIPE_MAX_PAYLOAD	(1 << 20)
++
++int gfpipe_user_connect(const char *addr);
++int gfpipe_user_read(int fd, void *buf, int len);
++int gfpipe_user_write(int fd, const void *buf, int len);
++void gfpipe_user_close(int fd);
++
++#endif
+diff --git a/arch/um/drivers/goldfish_pipe_kern.c b/arch/um/drivers/goldfish_pipe_kern.c
+new file mode 100644
+index 000000000..ef8324b69
+--- /dev/null
++++ b/arch/um/drivers/goldfish_pipe_kern.c
+@@ -0,0 +1,494 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * goldfish pipe for UML.
++ *
++ * The Android emulator images talk to the host through /dev/goldfish_pipe:
++ * a guest process opens it, writes a service name ("pipe:opengles\0") and
++ * then exchanges a byte stream with that host service (the GPU renderer,
++ * sensors, ...). Here every pipe is forwarded to a renderer process on the
++ * host. All pipes share one socket (UML has few interrupt lines and the
++ * guest opens hundreds of pipes), see goldfish_pipe.h for the framing.
++ *
++ * Boot parameter: goldfish_pipe=<unix socket path | @abstract | tcp:host:port>
++ */
++#include <linux/fs.h>
++#include <linux/idr.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/kthread.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/poll.h>
++#include <linux/sched/signal.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++#include <irq_kern.h>
++#include <os.h>
++#include "goldfish_pipe.h"
++
++#define TX_CHUNK	(256 * 1024)
++
++static char *gf_addr;
++
++static DEFINE_MUTEX(conn_lock);
++static int gf_fd = -1;
++static bool gf_dead;
++
++static DEFINE_MUTEX(tx_lock);
++static atomic_t tx_gen = ATOMIC_INIT(0);
++static DECLARE_WAIT_QUEUE_HEAD(tx_wq);
++static atomic_t rx_gen = ATOMIC_INIT(0);
++static DECLARE_WAIT_QUEUE_HEAD(rx_wq);
++
++static DEFINE_SPINLOCK(pipes_lock);
++static DEFINE_IDR(pipes);
++
++struct gf_chunk {
++	struct list_head list;
++	u32 len;
++	char data[];
++};
++
++struct gf_pipe {
++	u32 id;
++	struct list_head rxq;	/* gf_chunk, appended by gfpiped, consumed by read() */
++	u32 rx_off;		/* bytes of the first chunk already read */
++	bool host_closed;
++	wait_queue_head_t wq;
++	struct mutex rlock;
++};
++
++static int __init gf_setup(char *str)
++{
++	gf_addr = str;
++	return 1;
++}
++__setup("goldfish_pipe=", gf_setup);
++
++static irqreturn_t gf_rx_irq(int irq, void *dev)
++{
++	atomic_inc(&rx_gen);
++	wake_up(&rx_wq);
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t gf_tx_irq(int irq, void *dev)
++{
++	atomic_inc(&tx_gen);
++	wake_up(&tx_wq);
++	return IRQ_HANDLED;
++}
++
++static void gf_mark_dead(void)
++{
++	struct gf_pipe *p;
++	int id;
++
++	spin_lock(&pipes_lock);
++	gf_dead = true;
++	idr_for_each_entry(&pipes, p, id)
++		wake_up_interruptible(&p->wq);
++	spin_unlock(&pipes_lock);
++	wake_up(&tx_wq);
++}
++
++/* Read exactly |len| bytes from the host socket. 0, or -EIO when it is gone. */
++static int gf_rx_full(void *buf, size_t len)
++{
++	size_t done = 0;
++
++	while (done < len) {
++		int gen = atomic_read(&rx_gen);
++		int n = gfpipe_user_read(gf_fd, buf + done, len - done);
++
++		if (n > 0) {
++			done += n;
++		} else if (n == -EAGAIN || n == -EINTR) {
++			wait_event_interruptible(rx_wq, atomic_read(&rx_gen) != gen ||
++						 kthread_should_stop());
++			if (kthread_should_stop())
++				return -EIO;
++		} else {
++			return -EIO;
++		}
++	}
++	return 0;
++}
++
++static int gf_rx_thread(void *unused)
++{
++	while (!kthread_should_stop()) {
++		struct gfpipe_hdr h;
++		struct gf_chunk *c = NULL;
++		struct gf_pipe *p;
++
++		if (gf_rx_full(&h, sizeof(h)))
++			break;
++		if (h.len > GFPIPE_MAX_PAYLOAD) {
++			pr_err("goldfish_pipe: bad message from host (len %u)\n", h.len);
++			break;
++		}
++		if (h.type == GFPIPE_DATA) {
++			c = kmalloc(sizeof(*c) + h.len, GFP_KERNEL);
++			if (!c)
++				break;
++			c->len = h.len;
++			if (gf_rx_full(c->data, h.len)) {
++				kfree(c);
++				break;
++			}
++			if (h.len == 0) {
++				kfree(c);
++				continue;
++			}
++		} else if (h.len) {
++			/* no other message carries a payload; skip it */
++			char skip[64];
++			u32 left = h.len;
++
++			while (left) {
++				u32 n = min_t(u32, left, sizeof(skip));
++
++				if (gf_rx_full(skip, n))
++					goto out;
++				left -= n;
++			}
++		}
++
++		spin_lock(&pipes_lock);
++		p = idr_find(&pipes, h.id);
++		if (p && h.type == GFPIPE_DATA) {
++			list_add_tail(&c->list, &p->rxq);
++			c = NULL;
++			wake_up_interruptible(&p->wq);
++		} else if (p && h.type == GFPIPE_CLOSE) {
++			p->host_closed = true;
++			wake_up_interruptible(&p->wq);
++		}
++		spin_unlock(&pipes_lock);
++		kfree(c);	/* data for a pipe the guest already closed */
++	}
++out:
++	pr_err("goldfish_pipe: connection to host renderer lost\n");
++	gf_mark_dead();
++	return 0;
++}
++
++/* Write all of |buf| to the host socket; tx_lock held. */
++static int gf_tx_full(const void *buf, size_t len)
++{
++	size_t done = 0;
++
++	while (done < len) {
++		int gen = atomic_read(&tx_gen);
++		int n;
++
++		if (gf_dead)
++			return -EIO;
++		n = gfpipe_user_write(gf_fd, buf + done, len - done);
++		if (n > 0) {
++			done += n;
++		} else if (n == -EAGAIN || n == -EINTR) {
++			/*
++			 * Not interruptible: giving up half way through a
++			 * message would desynchronize the shared stream.
++			 */
++			wait_event(tx_wq, atomic_read(&tx_gen) != gen || gf_dead);
++		} else {
++			gf_mark_dead();
++			return -EIO;
++		}
++	}
++	return 0;
++}
++
++static int gf_tx(u32 id, u32 type, const void *data, u32 len)
++{
++	struct gfpipe_hdr h = { .id = id, .type = type, .len = len };
++	int err;
++
++	mutex_lock(&tx_lock);
++	err = gf_tx_full(&h, sizeof(h));
++	if (!err && len)
++		err = gf_tx_full(data, len);
++	mutex_unlock(&tx_lock);
++	return err;
++}
++
++static int gf_connect(void)
++{
++	struct task_struct *t;
++	int fd, err;
++
++	mutex_lock(&conn_lock);
++	if (gf_fd >= 0) {
++		err = gf_dead ? -EIO : 0;
++		goto out;
++	}
++	if (!gf_addr) {
++		err = -ENODEV;
++		goto out;
++	}
++	fd = gfpipe_user_connect(gf_addr);
++	if (fd < 0) {
++		pr_warn("goldfish_pipe: cannot connect to %s: %d\n", gf_addr, fd);
++		err = -ENODEV;
++		goto out;
++	}
++	gf_fd = fd;
++	err = um_request_irq(UM_IRQ_ALLOC, fd, IRQ_READ, gf_rx_irq, 0, "goldfish_pipe_rx", &gf_fd);
++	if (err >= 0)
++		err = um_request_irq(UM_IRQ_ALLOC, fd, IRQ_WRITE, gf_tx_irq, 0, "goldfish_pipe_tx", &gf_fd);
++	if (err < 0) {
++		pr_err("goldfish_pipe: no interrupt: %d\n", err);
++		gf_dead = true;
++		goto out;
++	}
++	t = kthread_run(gf_rx_thread, NULL, "gfpiped");
++	if (IS_ERR(t)) {
++		err = PTR_ERR(t);
++		gf_dead = true;
++		goto out;
++	}
++	pr_info("goldfish_pipe: connected to %s\n", gf_addr);
++	err = 0;
++out:
++	mutex_unlock(&conn_lock);
++	return err;
++}
++
++static int gf_open(struct inode *inode, struct file *file)
++{
++	struct gf_pipe *p;
++	int id, err;
++
++	err = gf_connect();
++	if (err)
++		return err;
++	p = kzalloc(sizeof(*p), GFP_KERNEL);
++	if (!p)
++		return -ENOMEM;
++	INIT_LIST_HEAD(&p->rxq);
++	init_waitqueue_head(&p->wq);
++	mutex_init(&p->rlock);
++
++	idr_preload(GFP_KERNEL);
++	spin_lock(&pipes_lock);
++	id = idr_alloc_cyclic(&pipes, p, 1, INT_MAX, GFP_NOWAIT);
++	spin_unlock(&pipes_lock);
++	idr_preload_end();
++	if (id < 0) {
++		kfree(p);
++		return id;
++	}
++	p->id = id;
++	file->private_data = p;
++
++	err = gf_tx(id, GFPIPE_OPEN, NULL, 0);
++	if (err) {
++		spin_lock(&pipes_lock);
++		idr_remove(&pipes, id);
++		spin_unlock(&pipes_lock);
++		kfree(p);
++		return err;
++	}
++	return 0;
++}
++
++static int gf_release(struct inode *inode, struct file *file)
++{
++	struct gf_pipe *p = file->private_data;
++	struct gf_chunk *c, *n;
++
++	spin_lock(&pipes_lock);
++	idr_remove(&pipes, p->id);
++	spin_unlock(&pipes_lock);
++	if (!gf_dead)
++		gf_tx(p->id, GFPIPE_CLOSE, NULL, 0);
++	list_for_each_entry_safe(c, n, &p->rxq, list)
++		kfree(c);
++	kfree(p);
++	return 0;
++}
++
++static bool gf_readable(struct gf_pipe *p)
++{
++	bool r;
++
++	spin_lock(&pipes_lock);
++	r = !list_empty(&p->rxq) || p->host_closed || gf_dead;
++	spin_unlock(&pipes_lock);
++	return r;
++}
++
++static ssize_t gf_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
++{
++	struct gf_pipe *p = file->private_data;
++	ssize_t done = 0;
++
++	if (!count)
++		return 0;
++	if (mutex_lock_interruptible(&p->rlock))
++		return -ERESTARTSYS;
++
++	while (done < count) {
++		struct gf_chunk *c;
++		size_t n;
++
++		spin_lock(&pipes_lock);
++		c = list_first_entry_or_null(&p->rxq, struct gf_chunk, list);
++		spin_unlock(&pipes_lock);
++
++		if (!c) {
++			int err;
++
++			if (done)
++				break;
++			if (p->host_closed)
++				break;			/* end of stream */
++			if (gf_dead) {
++				done = -EIO;
++				break;
++			}
++			if (file->f_flags & O_NONBLOCK) {
++				done = -EAGAIN;
++				break;
++			}
++			err = wait_event_interruptible(p->wq, gf_readable(p));
++			if (err) {
++				done = -ERESTARTSYS;
++				break;
++			}
++			continue;
++		}
++
++		/* only this reader removes chunks, so |c| stays valid */
++		n = min_t(size_t, count - done, c->len - p->rx_off);
++		if (copy_to_user(buf + done, c->data + p->rx_off, n)) {
++			if (!done)
++				done = -EFAULT;
++			break;
++		}
++		done += n;
++		p->rx_off += n;
++		if (p->rx_off == c->len) {
++			spin_lock(&pipes_lock);
++			list_del(&c->list);
++			spin_unlock(&pipes_lock);
++			kfree(c);
++			p->rx_off = 0;
++		}
++	}
++	mutex_unlock(&p->rlock);
++	return done;
++}
++
++static ssize_t gf_write(struct file *file, const char __user *buf, size_t count, loff_t *ppos)
++{
++	struct gf_pipe *p = file->private_data;
++	size_t done = 0;
++	char *tmp;
++
++	if (p->host_closed)
++		return -EPIPE;
++	if (gf_dead)
++		return -EIO;
++	if (!count)
++		return 0;
++	tmp = kvmalloc(min_t(size_t, count, TX_CHUNK), GFP_KERNEL);
++	if (!tmp)
++		return -ENOMEM;
++	while (done < count) {
++		size_t n = min_t(size_t, count - done, TX_CHUNK);
++		int err;
++
++		if (copy_from_user(tmp, buf + done, n)) {
++			if (!done)
++				done = -EFAULT;
++			break;
++		}
++		err = gf_tx(p->id, GFPIPE_DATA, tmp, n);
++		if (err) {
++			if (!done)
++				done = err;
++			break;
++		}
++		done += n;
++	}
++	kvfree(tmp);
++	return done;
++}
++
++static __poll_t gf_poll(struct file *file, poll_table *wait)
++{
++	struct gf_pipe *p = file->private_data;
++	__poll_t mask = 0;
++
++	poll_wait(file, &p->wq, wait);
++	spin_lock(&pipes_lock);
++	if (!list_empty(&p->rxq))
++		mask |= EPOLLIN | EPOLLRDNORM;
++	if (p->host_closed || gf_dead)
++		mask |= EPOLLIN | EPOLLRDNORM | EPOLLHUP;
++	else
++		mask |= EPOLLOUT | EPOLLWRNORM;
++	spin_unlock(&pipes_lock);
++	return mask;
++}
++
++static const struct file_operations gf_fops = {
++	.owner = THIS_MODULE,
++	.open = gf_open,
++	.release = gf_release,
++	.read = gf_read,
++	.write = gf_write,
++	.poll = gf_poll,
++	.llseek = noop_llseek,
++};
++
++static struct miscdevice gf_dev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "goldfish_pipe",
++	.fops = &gf_fops,
++	.mode = 0666,
++};
++
++/* Android 12+ images open /dev/goldfish_pipe_dprctd, older ones /dev/qemu_pipe */
++static struct miscdevice gf_dev_new = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "goldfish_pipe_dprctd",
++	.fops = &gf_fops,
++	.mode = 0666,
++};
++
++static struct miscdevice gf_dev_old = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "qemu_pipe",
++	.fops = &gf_fops,
++	.mode = 0666,
++};
++
++static int __init gf_init(void)
++{
++	int err;
++
++	if (!gf_addr)
++		return 0;
++	err = misc_register(&gf_dev);
++	if (err)
++		return err;
++	err = misc_register(&gf_dev_new);
++	if (err)
++		goto out_dev;
++	err = misc_register(&gf_dev_old);
++	if (err)
++		goto out_new;
++	return 0;
++out_new:
++	misc_deregister(&gf_dev_new);
++out_dev:
++	misc_deregister(&gf_dev);
++	return err;
++}
++device_initcall(gf_init);
+diff --git a/arch/um/drivers/goldfish_pipe_user.c b/arch/um/drivers/goldfish_pipe_user.c
+new file mode 100644
+index 000000000..c610410e2
+--- /dev/null
++++ b/arch/um/drivers/goldfish_pipe_user.c
+@@ -0,0 +1,97 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Host side of the UML goldfish pipe: connect to the renderer process.
++ *
++ * The address is "tcp:HOST:PORT" or a unix socket path ("@name" for the
++ * abstract namespace).
++ */
++#include <errno.h>
++#include <netdb.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <poll.h>
++#include <stddef.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++#include "goldfish_pipe.h"
++
++int gfpipe_user_connect(const char *addr)
++{
++	int fd, one = 1;
++
++	if (strncmp(addr, "tcp:", 4) == 0) {
++		char host[128];
++		const char *port = strrchr(addr + 4, ':');
++		struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM };
++		struct addrinfo *res;
++		size_t n;
++
++		if (!port)
++			return -EINVAL;
++		n = port - (addr + 4);
++		if (n >= sizeof(host))
++			return -EINVAL;
++		memcpy(host, addr + 4, n);
++		host[n] = '\0';
++		if (getaddrinfo(host, port + 1, &hints, &res) != 0)
++			return -EHOSTUNREACH;
++		fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
++		if (fd < 0) {
++			freeaddrinfo(res);
++			return -errno;
++		}
++		if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
++			int err = -errno;
++
++			freeaddrinfo(res);
++			close(fd);
++			return err;
++		}
++		freeaddrinfo(res);
++		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
++	} else {
++		struct sockaddr_un sun = { .sun_family = AF_UNIX };
++		size_t n = strlen(addr);
++		socklen_t len;
++
++		if (n == 0 || n >= sizeof(sun.sun_path))
++			return -EINVAL;
++		memcpy(sun.sun_path, addr, n);
++		if (addr[0] == '@')
++			sun.sun_path[0] = '\0';
++		len = offsetof(struct sockaddr_un, sun_path) + n;
++		fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++		if (fd < 0)
++			return -errno;
++		if (connect(fd, (struct sockaddr *)&sun, len) < 0) {
++			int err = -errno;
++
++			close(fd);
++			return err;
++		}
++	}
++	return fd;
++}
++
++/* Non-blocking I/O on the (O_NONBLOCK) socket: bytes done, or -errno. */
++int gfpipe_user_read(int fd, void *buf, int len)
++{
++	int n = read(fd, buf, len);
++
++	return n < 0 ? -errno : n;
++}
++
++int gfpipe_user_write(int fd, const void *buf, int len)
++{
++	int n = send(fd, buf, len, MSG_NOSIGNAL);
++
++	return n < 0 ? -errno : n;
++}
++
++void gfpipe_user_close(int fd)
++{
++	close(fd);
++}

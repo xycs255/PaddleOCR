@@ -8,6 +8,13 @@
 set -euo pipefail
 KERNEL=$1 IMG=$2 LOG=$3 TIMEOUT=${4:-3000}; shift 4 || true
 EXTRA="$*"
+# GFX_SOCK=<vmgfx 的 unix socket>：虚拟机的 goldfish pipe 经 QEMU 网络转发到云端主机上的 vmgfx（gfxstream 渲染器）
+GFX_SOCK="${GFX_SOCK:-}"
+NET=()
+if [ -n "$GFX_SOCK" ]; then
+  NET=(-netdev "user,id=n0,restrict=on,guestfwd=tcp:10.0.2.100:7000-cmd:socat - UNIX-CONNECT:$GFX_SOCK" -device virtio-net-pci,netdev=n0)
+  EXTRA="goldfish_pipe=tcp:10.0.2.100:7000 androidboot.opengles.version=196608 $EXTRA"
+fi
 HERE="$(cd "$(dirname "$0")" && pwd)"
 W="${WORK:-$HERE/../.work}/qemu"
 HOSTK="${HOST_KERNEL:-$W/vmlinuz}"
@@ -39,7 +46,7 @@ probe() {
     # 完整 logcat 存进 /data（跑完后从 userdata 镜像里取出来），控制台只打关键信息
     # 卡住的 iptables-restore：在等什么（wchan、内核栈），以及一次 iptables 要多久
     echo 'echo ==诊断==; for p in \$(pidof iptables-restore ip6tables-restore); do echo pid \$p \$(su 0 cat /proc/\$p/wchan) \$(su 0 cut -d" " -f3 /proc/\$p/stat); su 0 cat /proc/\$p/stack; done; time su 0 true; time su 0 iptables -w -t filter -S OUTPUT; echo ==诊断结束=='
-    echo 'echo ==探针==; getprop | grep -E "init.svc.(zygote|system_server|servicemanager|surfaceflinger|netd|bpfloader|vold)|boot_completed"; logcat -d -b all -v threadtime > /data/local/tmp/vm-logcat.txt; sync; grep -E " [EF] (netd|Netd|zygote|Zygote|AndroidRuntime|SystemServer|system_server|art|linker)" /data/local/tmp/vm-logcat.txt | tail -40; echo ==探针结束=='
+    echo 'echo ==探针==; getprop | grep -E "init.svc.(zygote|system_server|servicemanager|surfaceflinger|netd|bpfloader|vold)|boot_completed"; logcat -d -b all -v threadtime > /data/local/tmp/vm-logcat.txt; sync; grep -E " [EF] (netd|Netd|zygote|Zygote|AndroidRuntime|SystemServer|system_server|art|linker|SurfaceFlinger|surfaceflinger|EGL|egl|gralloc|HostConnection|RanchuHwc|DEBUG|libc)" /data/local/tmp/vm-logcat.txt | tail -60; echo ==探针结束=='
     sleep \${PROBE_EVERY:-300}
   done
 }
@@ -60,13 +67,14 @@ rm -f "$W/work.img" && mkfs.ext4 -q -d "$D" "$W/work.img" 6G
 R="$W/hostroot"; rm -rf "$R" && mkdir -p "$R/bin" "$R/lib"
 cp "$BB" "$R/bin/busybox"
 cp /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 /usr/aarch64-linux-gnu/lib/libc.so.6 /usr/aarch64-linux-gnu/lib/libgcc_s.so.1 "$R/lib/"  # UML glibc 版是动态链接
-for a in sh mount mkdir sleep cat echo poweroff sync; do ln -sf busybox "$R/bin/$a"; done
+for a in sh mount mkdir sleep cat echo poweroff sync ifconfig; do ln -sf busybox "$R/bin/$a"; done
 cat > "$R/init" <<'INIT'
 #!/bin/sh
 mkdir -p /proc /sys /dev /w /tmp
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
 mkdir -p /dev/shm; mount -t tmpfs -o size=7g tmpfs /dev/shm; mount -t tmpfs tmpfs /tmp
 export TMPDIR=/dev/shm
+ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up 2>/dev/null
 mount -t ext4 /dev/vda /w || echo "HOST: 挂不上工作盘"
 /w/run.sh
 sync; poweroff -f
@@ -77,5 +85,7 @@ chmod +x "$R/init"
 echo "开始 QEMU（超时 ${TIMEOUT}s），日志：$LOG"
 timeout "$TIMEOUT" qemu-system-aarch64 -M virt -cpu max,pauth-impdef=on -smp 4 -m 8192 -nographic \
   -kernel "$HOSTK" -initrd "$W/hostinitrd.gz" -append "console=ttyAMA0 rdinit=/init quiet" \
-  -drive file="$W/work.img",if=virtio,format=raw,cache=unsafe > "$LOG" 2>&1 || true
+  -drive file="$W/work.img",if=virtio,format=raw,cache=unsafe \
+  "${NET[@]}" \
+  > "$LOG" 2>&1 || true
 echo "QEMU 结束"

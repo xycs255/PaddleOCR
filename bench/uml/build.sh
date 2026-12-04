@@ -32,7 +32,7 @@ fi
 test "$(git -C "$WORK/src" rev-parse --short=12 HEAD)" = "$COMMIT" || { echo "分支已更新，和钉住的提交不同，请核对后改 COMMIT"; exit 1; }
 
 # 我们自己的补丁（patches/*.patch），每次从干净的源码重新打
-git -C "$WORK/src" checkout -q -- .
+git -C "$WORK/src" checkout -q -- . && git -C "$WORK/src" clean -fdq  # 补丁会新建文件，先清掉上次的
 for p in "$HERE"/patches/*.patch; do git -C "$WORK/src" apply "$p"; done
 
 kmake() {  # kmake <输出目录> <目标三元组> <LLVM 前缀> 参数…

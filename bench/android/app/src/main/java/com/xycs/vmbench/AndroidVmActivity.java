@@ -54,6 +54,7 @@ public class AndroidVmActivity extends Activity {
   private TextView status;
   private volatile int stage;
   private volatile int zygoteDeaths;
+  private volatile int sfDeaths;
   private volatile double stageAt;
   private ScrollView scroll;
   private Button download, boot, stop, cpus, share;
@@ -77,7 +78,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14，无界面）· 版本 8");
+    title.setText("虚拟安卓（Android 14，无界面）· 版本 9");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -283,6 +284,7 @@ public class AndroidVmActivity extends Activity {
     log.setLength(0);
     stage = 0;
     zygoteDeaths = 0;
+    sfDeaths = 0;
     showStatus("启动中：内核", 0xFFFFF3CD);
     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     new Thread(() -> {
@@ -300,7 +302,8 @@ public class AndroidVmActivity extends Activity {
           showStatus("虚拟机已结束，停在：" + STAGES[stage][1] + "（把日志分享过来）", 0xFFF8D7DA);
         busy = false;
         append(e);
-        append("App 版本 8，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        appendGfxLog();
+        append("App 版本 9，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -326,6 +329,11 @@ public class AndroidVmActivity extends Activity {
       }
       post("新建 /data（" + (USERDATA_BYTES >> 30) + " GB 稀疏文件），第一次启动会格式化");
     }
+    // 图形：虚拟机里的显示服务（surfaceflinger）通过 goldfish pipe 用 App 里的渲染器（手机 GPU）
+    File gfxLog = new File(getFilesDir(), "vmgfx.log");
+    gfxLog.delete();
+    String gfxSock = VmGfx.ensureStarted(getCacheDir(), gfxLog, 720, 1280);
+    post(gfxSock != null ? "图形渲染器已就绪" : "注意：" + VmGfx.error() + "，图形服务会起不来");
     long memMb = Math.min(4096, Math.max(2048, totalRamMb() / 4));
     List<String> cmd = new ArrayList<>(Arrays.asList(
         kernel.getPath(),
@@ -346,6 +354,10 @@ public class AndroidVmActivity extends Activity {
         "con=null",
         "con0=fd:0,fd:1",
         "seccomp=on"));
+    if (gfxSock != null) {
+      cmd.add("goldfish_pipe=" + gfxSock);
+      cmd.add("androidboot.opengles.version=196608");
+    }
     post("启动：" + TextUtils.join(" ", cmd.subList(1, cmd.size())).replace(dir.getPath() + "/", ""));
     openLogFile();
 
@@ -387,12 +399,19 @@ public class AndroidVmActivity extends Activity {
     {"Userdata mounted", "/data 已挂载"},
     {"apexd: Activated", "系统模块（APEX）已激活"},
     {"started service 'zygote'", "zygote（Java 层）启动中"},
+    {"starting service 'bootanim'", "图形正常，开机动画（system_server 启动中）"},
     {"sys.boot_completed=1", "安卓启动完成"},
   };
 
   private void checkStage(String line, double sec) {
+    if (line.contains("Service 'surfaceflinger'") && (line.contains("exited") || line.contains("received signal"))) {
+      sfDeaths++;
+      showStatus("图形服务 surfaceflinger 崩溃了 " + sfDeaths + " 次（每次都会连带重启 zygote），请分享日志", 0xFFF8D7DA);
+      return;
+    }
     if (line.contains("Service 'zygote'") && (line.contains("exited") || line.contains("received signal"))) {
       zygoteDeaths++;
+      if (sfDeaths > 0) return;  // surfaceflinger 崩溃连带的，状态栏已经说了
       showStatus("zygote 退出了 " + zygoteDeaths + " 次，正在重启（停在：" + STAGES[stage][1] + "）", 0xFFF8D7DA);
       return;
     }
@@ -413,6 +432,22 @@ public class AndroidVmActivity extends Activity {
         }
         return;
       }
+    }
+  }
+
+  /** 渲染器自己的日志（文件）附在控制台日志后面，分享日志时一起带上。 */
+  private void appendGfxLog() {
+    File f = new File(getFilesDir(), "vmgfx.log");
+    if (!f.exists() || f.length() == 0) return;
+    try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
+      long len = r.length(), from = Math.max(0, len - 20_000);
+      byte[] b = new byte[(int) (len - from)];
+      r.seek(from);
+      r.readFully(b);
+      append("—— 图形渲染器日志 ——");
+      append(new String(b, StandardCharsets.UTF_8));
+    } catch (Exception e) {
+      append("（读图形渲染器日志失败：" + e.getMessage() + "）");
     }
   }
 
