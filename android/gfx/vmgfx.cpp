@@ -152,9 +152,12 @@ void applyWindowLocked() {
     if (!g || !g->renderer) return;
 #ifdef __ANDROID__
     if (gWin) {
+        // fbw/fbh 不是客户机画面尺寸，而是画面在窗口里显示的大小（PostWorker 的 GL 视口），
+        // 客户机的帧会拉伸到这个大小。SurfaceView 已经按客户机宽高比摆好，直接铺满整个窗口
         bool ok = g->renderer->showOpenGLSubwindow(static_cast<ANativeWindow*>(gWin), 0, 0, gWinW, gWinH,
-                                                   g->fbWidth, g->fbHeight, 1.0f, 0.0f, true, false);
-        logf("显示窗口 %dx%d（画面 %dx%d）：%s", gWinW, gWinH, g->fbWidth, g->fbHeight, ok ? "已接上" : "失败");
+                                                   gWinW, gWinH, 1.0f, 0.0f, true, false);
+        logf("显示窗口 %dx%d（客户机画面 %dx%d 拉伸铺满）：%s", gWinW, gWinH, g->fbWidth, g->fbHeight,
+             ok ? "已接上" : "失败");
         if (ok) g->renderer->repaintOpenGLDisplay();
     } else {
         g->renderer->destroyOpenGLSubwindow();
