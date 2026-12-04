@@ -57,7 +57,7 @@ public class MainActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟机机制测试");
+    title.setText("虚拟机机制测试（版本 7）");
     title.setTextSize(22);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -69,6 +69,13 @@ public class MainActivity extends Activity {
     hint.setTextSize(14);
     hint.setPadding(0, dp(6), 0, dp(10));
     root.addView(hint);
+
+    // 「虚拟安卓」页面：下载系统、启动安卓（有的桌面不显示第二个图标，所以这里也放一个入口）
+    Button android = new Button(this);
+    android.setText("打开「虚拟安卓」：下载系统 / 启动安卓");
+    android.setAllCaps(false);
+    android.setOnClickListener(v -> startActivity(new Intent(this, AndroidVmActivity.class)));
+    root.addView(android, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
     LinearLayout buttons = new LinearLayout(this);
     buttons.setOrientation(LinearLayout.HORIZONTAL);
@@ -157,7 +164,7 @@ public class MainActivity extends Activity {
       String e = end;
       ui.post(() -> {
         if (e != null) append(e);
-        append("App 版本 5，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 7，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         start.setEnabled(true);
         boot.setEnabled(true);
