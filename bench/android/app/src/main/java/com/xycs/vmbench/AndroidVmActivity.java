@@ -79,7 +79,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14，无界面）· 版本 16");
+    title.setText("虚拟安卓（Android 14，无界面）· 版本 17");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -312,7 +312,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 16，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 17，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -485,7 +485,9 @@ public class AndroidVmActivity extends Activity {
     // 崩溃缓冲区看崩在哪；main/system 里的 E/F 级日志看崩之前报了什么错（各模块的报错大多只打到这里）。
     // ClatCoordinator 那几行：它开机时自检 clatd 和 /sys/fs/bpf 下文件的权限、属主、SELinux 标签，不对就让 system_server 退出
     String clat = "/apex/com.android.tethering/bin/for-system";
-    send("echo ==自动诊断==; uname -r; getprop sys.use_memfd; "
+    send("echo ==自动诊断==; uname -r; getprop sys.use_memfd; getprop sys.boot_completed; "
+        + "echo 蓝牙功能：$(pm has-feature android.hardware.bluetooth); "
+        + "echo 崩溃次数：$(logcat -d -b crash | grep -c \"Process: \"); "
         + "logcat -d -b crash -v brief | grep -E \"Abort message|>>> |#0[0-9] \" | tail -24; "
         + "logcat -d -b main,system -v brief | grep -iE \"clat|mode is|context of|lgetxattr|lstat \" | tail -20; "
         + "ls -lnZd /sys/fs/bpf /sys/fs/bpf/net_shared /sys/fs/bpf/net_shared/*clat* " + clat + " " + clat + "/clatd; "

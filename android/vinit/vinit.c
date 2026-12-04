@@ -188,6 +188,19 @@ static void replace_in_rc(const char *rc, const char *copy, const char *from, co
     say("%s：「%s」→「%s」", rc, from, to);
 }
 
+// 用一个新文件盖住镜像里的某个文件（写到 tmpfs 再绑定，镜像不改）
+static void cover_file(const char *path, const char *copy, const char *content) {
+    char src[256], dst[256];
+    snprintf(src, sizeof src, NEWROOT "%s", path);
+    snprintf(dst, sizeof dst, NEWROOT "/debug_ramdisk/%s", copy);
+    if (access(src, F_OK) < 0) { say("没有 %s，不用盖", path); return; }
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (out < 0 || write(out, content, strlen(content)) < 0) die("写 %s", dst);
+    close(out);
+    if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
+    say("盖住 %s", path);
+}
+
 // 我们的 fstab：只有 /data（不加密）；system 等已经由 vinit 挂好。
 // formattable：userdata 是全零的空文件时（手机上 App 没法 mkfs），由安卓自己的 fs_mgr 调 /system/bin/mke2fs 格式化
 static const char FSTAB[] =
@@ -291,6 +304,14 @@ int main(void) {
     // 不用 memfd 就得有 /dev/ashmem，主线内核没有，system_server 起传感器服务时 FMQ 建不出来直接崩
     replace_in_rc("/system/etc/init/hw/init.rc", "init.rc", "setprop sys.use_memfd false",
                   "setprop sys.use_memfd true");
+    // 虚拟机里没有蓝牙（官方模拟器靠宿主的 rootcanal），蓝牙 HAL 起不来，com.android.bluetooth
+    // 断言失败后每 40 秒左右崩一次再重启。把蓝牙功能声明成不可用（handheld_core_hardware.xml 里也声明了，
+    // unavailable-feature 在 SystemConfig 读完所有文件后才删，和顺序无关），system_server 就不启动蓝牙
+    static const char NO_BT[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
+        "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n"
+        "    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n</permissions>\n";
+    cover_file("/vendor/etc/permissions/android.hardware.bluetooth.xml", "no-bluetooth.xml", NO_BT);
+    cover_file("/vendor/etc/permissions/android.hardware.bluetooth_le.xml", "no-bluetooth-le.xml", NO_BT);
 
     // 4. 切换根目录（initramfs 不能 pivot_root，用 MS_MOVE + chroot，和 switch_root 一样）
     umount2("/proc", MNT_DETACH);
