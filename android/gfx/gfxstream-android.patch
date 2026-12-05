@@ -50,6 +50,21 @@ index c31cab6..d92eec1 100644
  else()
      set(gfxstream_host_native_window_platform_sources
          native_sub_window_x11.cpp)
+diff --git a/host/render_control.cpp b/host/render_control.cpp
+index aca4512..b48830e 100644
+--- a/host/render_control.cpp
++++ b/host/render_control.cpp
+@@ -471,7 +471,9 @@ static EGLint rcGetGLString(EGLenum name, void* buffer, EGLint bufferSize) {
+     bool vulkanAsyncQueueSubmitEnabled = shouldEnableAsyncQueueSubmit(features);
+     bool vulkanQueueSubmitWithCommands = shouldEnableQueueSubmitWithCommands(features);
+     bool vulkanBatchedDescriptorSetUpdate = shouldEnableBatchedDescriptorSetUpdate(features);
+-    bool syncBufferDataEnabled = true;
++    // vmgfx：VMGFX_NO_SYNC_BUFFER_DATA 设了就不报 ANDROID_EMU_sync_buffer_data，
++    // 客户机 glBufferData 走老的单向路径，不再每次等主机回话。
++    bool syncBufferDataEnabled = getenv("VMGFX_NO_SYNC_BUFFER_DATA") == nullptr;
+     bool vulkanAsyncQsri = shouldEnableVulkanAsyncQsri(features);
+     bool readColorBufferDma = directMemEnabled && hasSharedSlotsHostMemoryAllocatorEnabled;
+     bool hwcMultiConfigs = features.HwcMultiConfigs.enabled();
 diff --git a/host/vulkan/CMakeLists.txt b/host/vulkan/CMakeLists.txt
 index 575f568..20c5155 100644
 --- a/host/vulkan/CMakeLists.txt

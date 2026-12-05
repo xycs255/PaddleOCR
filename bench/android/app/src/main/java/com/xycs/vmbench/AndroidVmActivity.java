@@ -76,7 +76,10 @@ public class AndroidVmActivity extends Activity {
   /** 测流畅度时顺便用 atrace 记录调度、定时器和各进程的跟踪段（会拖慢一些，默认关） */
   private boolean trace = false;
   /** 渲染器异步交换/异步合成（v44）。渲染器每个 App 进程只初始化一次，改了要把 App 划掉重开才生效 */
-  private boolean asyncGfx = true;
+  // 图形模式（v46）：0 = 异步 + 省掉 glBufferData 回话，1 = 异步，2 = 同步
+  private int gfxMode = 0;
+  private static final String[] GFX_MODE_BTN = {"图形：省往返", "图形：异步", "图形：同步"};
+  private static final String[] GFX_MODE_DESC = {"异步交换、异步合成、glBufferData 不等回话", "异步交换、异步合成", "同步交换、同步合成"};
   private Button asyncBtn;
   // 测流畅度：准备命令跑完（控制台出现开始标记）才开始 10 秒计时
   private volatile Runnable swipeStart;
@@ -95,7 +98,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 45");
+    title.setText("虚拟安卓（Android 14）· 版本 46");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -204,7 +207,7 @@ public class AndroidVmActivity extends Activity {
       refresh();
     });
     asyncBtn.setOnClickListener(v -> {
-      asyncGfx = !asyncGfx;
+      gfxMode = (gfxMode + 1) % 3;
       String applied = VmGfx.appliedFeatures();
       if (applied != null && !applied.equals(gfxFeatures()))
         Toast.makeText(this, "渲染器已按另一种方式启动过，要从最近任务里把 App 划掉重开才生效", Toast.LENGTH_LONG).show();
@@ -256,11 +259,16 @@ public class AndroidVmActivity extends Activity {
     cpus.setText(ncpus + " 核");
     cgBtn.setText(trace ? "跟踪开" : "跟踪关");
     asyncBtn.setEnabled(!running);
-    asyncBtn.setText(asyncGfx ? "异步开" : "异步关");
+    asyncBtn.setText(GFX_MODE_BTN[gfxMode]);
   }
 
   private String gfxFeatures() {
-    return asyncGfx ? "GlAsyncSwap:enabled,AsyncComposeSupport:enabled" : "";
+    return gfxFeatures(gfxMode);
+  }
+
+  private static String gfxFeatures(int mode) {
+    return mode == 0 ? "GlAsyncSwap:enabled,AsyncComposeSupport:enabled,SyncBufferData:disabled"
+        : mode == 1 ? "GlAsyncSwap:enabled,AsyncComposeSupport:enabled" : "";
   }
 
   private Button button(String text) {
@@ -389,7 +397,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 45，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 46，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -420,7 +428,9 @@ public class AndroidVmActivity extends Activity {
     gfxLog.delete();
     String gfxSock = VmGfx.ensureStarted(getCacheDir(), gfxLog, GUEST_W, GUEST_H, gfxFeatures());
     String applied = VmGfx.appliedFeatures();
-    post("渲染器：" + (applied == null || applied.isEmpty() ? "同步交换、同步合成" : "异步交换、异步合成")
+    int am = 2;
+    for (int m = 0; m < 3; m++) if (gfxFeatures(m).equals(applied)) am = m;
+    post("渲染器：" + GFX_MODE_DESC[am]
         + (applied != null && !applied.equals(gfxFeatures()) ? "（和按钮不一致：要把 App 划掉重开）" : ""));
     post(gfxSock != null ? "图形渲染器已就绪" : "注意：" + VmGfx.error() + "，图形服务会起不来");
     // 网络：vmnet（用户态 NAT）作为子进程跑，虚拟机的 eth1 经 unix socket 连它

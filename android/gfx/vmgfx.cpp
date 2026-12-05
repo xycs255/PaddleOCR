@@ -830,6 +830,7 @@ bool initRenderer(int width, int height) {
     //   GlAsyncSwap：客户机 eglSwapBuffers 用 GPU 栅栏（goldfish_sync）代替 eglWaitClient，
     //     不用每帧等主机 GPU 画完才把缓冲交给合成服务；
     //   AsyncComposeSupport：合成器（hwc3）用 rcComposeAsync，surfaceflinger 送显不用等主机合成并贴到手机窗口。
+    //   SyncBufferData:disabled（v46，vmgfx 自己的）：glBufferData 不再走要回话的 glBufferDataSyncAEMU。
     const char* extra = getenv("VMGFX_FEATURES");
     logf("渲染器附加特性：%s", extra && *extra ? extra : "无（同步交换、同步合成）");
     if (extra && *extra) {
@@ -838,7 +839,10 @@ bool initRenderer(int width, int height) {
         while (start <= s.size()) {
             size_t end = s.find_first_of(",;", start);
             std::string f = s.substr(start, end == std::string::npos ? std::string::npos : end - start);
-            if (!f.empty()) features.processFeatureString(f, "VMGFX_FEATURES");
+            // SyncBufferData:disabled 不是 gfxstream 的特性名，是 vmgfx 自己的开关（v46）：
+            // 主机不报 ANDROID_EMU_sync_buffer_data，客户机 glBufferData 就不再每次等回话。
+            if (f == "SyncBufferData:disabled") setenv("VMGFX_NO_SYNC_BUFFER_DATA", "1", 1);
+            else if (!f.empty()) features.processFeatureString(f, "VMGFX_FEATURES");
             if (end == std::string::npos) break;
             start = end + 1;
         }

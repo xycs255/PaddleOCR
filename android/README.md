@@ -271,3 +271,31 @@ v42 是 326 帧，50% 21、90% 28、95% 32、99% 61。
 客户机停下等回话前发的最后一条指令，就记成这次往返的原因。
 「渲染器统计」末尾列出往返最多的 14 种调用（次数/主机平均耗时），名字表 `android/gfx/vmgfx_opnames.h` 由 gfxstream 的 *_opcodes.h 生成。
 另外，「排队最久的线程」过滤掉 tid 复用造成的离谱值（v44 出现过 TaskSnapshotPer 427156 ms）。
+
+### v45 结果：异步开 vs 异步关（同一版本，各测一次）
+
+| | 异步开 | 异步关 |
+|---|---|---|
+| 10 秒帧数 | 416 | 375 |
+| 50/90/95/99 分位 ms | 20/29/36/65 | 20/27/32/53 |
+| 卡顿帧 | 6.0% | 4.3% |
+| 逐帧平均 ms | 23.6 | 24.4 |
+| 往返次数 | 3183 | 3609 |
+| 主机耗时合计 | ≈0.83 s | ≈1.34 s |
+
+- 异步开时帧数多约 11%，但慢帧尾巴略差。两边都只测了一次，差距在手势和噪声范围内，异步算是小幅占优。
+- 往返排行（异步开）：rcCreateSyncKHR 1316（每帧换缓冲的栅栏，要拿句柄，省不掉）、
+  **glBufferDataSyncAEMU 1189**、着色器编译相关（glGetProgramiv/glGetUniformLocation/…，每次滑动约 14 个程序）。
+- 异步关时 glFinishRoundTrip 652 次（每次 1.18 ms）+ rcCompose 332 次（1.05 ms）被异步模式换成了 rcCreateSyncKHR。
+- 每次往返客户机侧约 0.9 ms，主机只占 0.3 ms，其余是 UML 里的唤醒和切换。所以减少往返次数比让主机更快更有用。
+
+### v46：glBufferData 不再等回话
+
+- gfxstream 主机原本写死了要报 `ANDROID_EMU_sync_buffer_data`。这样客户机每次 glBufferData 都走 glBufferDataSyncAEMU，要等主机回话。
+  补丁改成：设了环境变量 `VMGFX_NO_SYNC_BUFFER_DATA` 就不报这个扩展。客户机于是退回老的单向 glBufferData，不用等。
+- vmgfx 在 `VMGFX_FEATURES` 里认 `SyncBufferData:disabled`，见到就设上面的环境变量。
+- App 的图形按钮改成三档，点一下换一档：
+  - 「图形：省往返」：异步，加上 glBufferData 不等回话。这是默认档。
+  - 「图形：异步」：等于 v44/v45 的异步开。
+  - 「图形：同步」
+- 预计每 10 秒少约 1100 次往返。
