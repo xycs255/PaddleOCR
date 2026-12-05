@@ -103,6 +103,13 @@ public class AndroidVmActivity extends Activity {
   private static final String KSU_FLASHED = "==刷入成功==";
   private volatile boolean ksuBusy;
   private volatile boolean ksuRebootAfter;
+  // 测速（M0 基准）：同一个程序 libvmperf.so 先在手机上跑，再放进虚拟机跑，对比每项的倍数
+  private static final String PERF_MARK = "==测速结束==";
+  private Button perfBtn;
+  private volatile boolean perfBusy;
+  private volatile int perfSeq;
+  private final java.util.Map<String, String[]> perfVm = new java.util.LinkedHashMap<>();
+  private java.util.Map<String, String[]> perfHost = new java.util.LinkedHashMap<>();
   // 全屏：只留虚拟机画面，藏掉标题、按钮、日志和手机自己的状态栏、导航栏
   private boolean fullscreen;
   private LinearLayout rootView, keysRow;
@@ -128,7 +135,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 53");
+    title.setText("虚拟安卓（Android 14）· 版本 54");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -253,6 +260,10 @@ public class AndroidVmActivity extends Activity {
     ksuBtn.setText("KSU");
     ksuBtn.setAllCaps(false);
     row3.addView(ksuBtn);
+    perfBtn = new Button(this);
+    perfBtn.setText("测速");
+    perfBtn.setAllCaps(false);
+    row3.addView(perfBtn);
     root.addView(row3);
     setContentView(root);
     chrome = new android.view.View[] {title, hint, row1, row2, status, row3};
@@ -283,6 +294,7 @@ public class AndroidVmActivity extends Activity {
     send.setOnClickListener(v -> sendCommand());
     importBtn.setOnClickListener(v -> pickApk());
     ksuBtn.setOnClickListener(v -> ksuMenu());
+    perfBtn.setOnClickListener(v -> perfRun());
     input.setOnEditorActionListener((v, id, ev) -> {
       sendCommand();
       return true;
@@ -527,12 +539,13 @@ public class AndroidVmActivity extends Activity {
         console = null;
         if (importing) importDone("导入 APK：虚拟机已停止，没装完");
         if (ksuBusy) ksuDone("KSU：虚拟机已停止");
+        perfBusy = false;
         if (stage < STAGES.length - 1)
           showStatus("虚拟机已结束，停在：" + STAGES[stage][1] + "（把日志分享过来）", 0xFFF8D7DA);
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 53，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 54，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -737,6 +750,7 @@ public class AndroidVmActivity extends Activity {
         }
         if (importing) checkImport(line);
         if (ksuBusy) checkKsu(line);
+        if (perfBusy) checkPerf(line);
         if (line.contains("avc:  denied")) continue;
         post(l);
       }
@@ -1304,6 +1318,139 @@ public class AndroidVmActivity extends Activity {
     post(msg);
     writeLog(msg);
     ui.post(() -> Toast.makeText(this, msg, Toast.LENGTH_LONG).show());
+  }
+
+  // ---- 测速 ----
+
+  private static final String[][] PERF_NAMES = {
+    {"cpu_loop", "纯计算"},
+    {"memcpy", "内存拷贝"},
+    {"syscall", "系统调用"},
+    {"clock_gettime", "读时钟"},
+    {"page_fault", "缺页（每页）"},
+    {"mmap_munmap", "映射+解除映射"},
+    {"pipe_pingpong", "进程间往返"},
+    {"fork_exit_wait", "创建进程"},
+    {"fork_exec_wait", "启动程序"},
+    {"file_write_fsync", "写文件+落盘"},
+    {"file_read_cached", "读文件（缓存）"},
+  };
+
+  private void perfRun() {
+    if (console == null || stage < STAGES.length - 1) {
+      Toast.makeText(this, "等安卓启动完成再测", Toast.LENGTH_SHORT).show();
+      return;
+    }
+    if (perfBusy || ksuBusy || importing) {
+      Toast.makeText(this, "有别的操作在进行，等它结束", Toast.LENGTH_SHORT).show();
+      return;
+    }
+    perfBusy = true;
+    perfVm.clear();
+    String msg = "测速：先在手机上跑，再在虚拟机里跑同一个程序（各约 15 秒），这期间别操作";
+    post(msg);
+    writeLog(msg);
+    new Thread(() -> {
+      File bin = new File(getApplicationInfo().nativeLibraryDir, "libvmperf.so");
+      java.util.Map<String, String[]> host = new java.util.LinkedHashMap<>();
+      try {
+        Process p = new ProcessBuilder(bin.getPath(), getCacheDir().getPath()).redirectErrorStream(true).start();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+          String line;
+          while ((line = r.readLine()) != null) {
+            writeLog("手机：" + line);
+            parsePerf(line, host);
+          }
+        }
+        p.waitFor();
+        File dst = new File(shareDir(), "vmperf");
+        try (InputStream in = new java.io.FileInputStream(bin); OutputStream os = new FileOutputStream(dst)) {
+          byte[] buf = new byte[1 << 16];
+          int n;
+          while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+        }
+        dst.setReadable(true, false);
+        dst.setExecutable(true, false);
+      } catch (Exception e) {
+        perfBusy = false;
+        post("测速：手机上跑不起来（" + e.getMessage() + "）");
+        return;
+      }
+      perfHost = host;
+      post("测速：手机上跑完，开始在虚拟机里跑");
+      send("su 0 sh -c '" + MOUNT_SHARE + "cp /mnt/vmshare/vmperf /data/local/tmp/vmperf && chmod 755 /data/local/tmp/vmperf"
+          + " && /data/local/tmp/vmperf /data/local/tmp; rm -f /data/local/tmp/vmperf'; echo ==测速$(echo 结束)==");
+      int seq = ++perfSeq;
+      ui.postDelayed(() -> {
+        if (perfBusy && perfSeq == seq) {
+          perfBusy = false;
+          post("测速：3 分钟没等到虚拟机的结果，看日志");
+        }
+      }, 180000);
+    }, "perf").start();
+  }
+
+  private static void parsePerf(String line, java.util.Map<String, String[]> into) {
+    String l = line.trim();
+    int i = l.indexOf("PERF ");
+    if (i < 0) return;
+    String[] f = l.substring(i + 5).trim().split("\\s+");
+    if (f.length >= 3) into.put(f[0], new String[] {f[1], f[2]});
+  }
+
+  private void checkPerf(String line) {
+    if (line.contains("$(echo")) return;  // 回显的命令行
+    parsePerf(line, perfVm);
+    if (!line.contains(PERF_MARK)) return;
+    perfBusy = false;
+    StringBuilder sb = new StringBuilder();
+    sb.append(String.format(Locale.ROOT, "%-14s %12s %12s  %s\n", "项目", "手机", "虚拟机", "虚拟机相对手机"));
+    for (String[] n : PERF_NAMES) {
+      String[] h = perfHost.get(n[0]), v = perfVm.get(n[0]);
+      String hs = h == null ? "-" : h[0] + " " + h[1];
+      String vs = v == null ? "-" : v[0] + " " + v[1];
+      String ratio = "";
+      try {
+        if (h != null && v != null) {
+          double hv = Double.parseDouble(h[0]), vv = Double.parseDouble(v[0]);
+          // ns 越小越好，MB/s 越大越好；统一成「慢几倍」
+          double r = "ns".equals(h[1]) ? vv / hv : hv / vv;
+          ratio = r >= 1 ? String.format(Locale.ROOT, "慢 %.1f 倍", r) : String.format(Locale.ROOT, "快 %.1f 倍", 1 / r);
+        }
+      } catch (NumberFormatException ignored) {
+      }
+      sb.append(String.format(Locale.ROOT, "%-14s %12s %12s  %s\n", n[1], hs, vs, ratio));
+    }
+    String table = sb.toString();
+    writeLog("测速结果（App 版本 " + BuildConfigVersion() + "，" + ncpus + " 核）：\n" + table);
+    post("测速结果：\n" + table);
+    ui.post(() -> {
+      TextView tv = new TextView(this);
+      tv.setText(table);
+      tv.setTypeface(Typeface.MONOSPACE);
+      tv.setTextSize(11);
+      tv.setPadding(dp(12), dp(8), dp(12), dp(8));
+      HorizontalScrollView hs = new HorizontalScrollView(this);
+      hs.addView(tv);
+      new AlertDialog.Builder(this)
+          .setTitle("测速结果（" + ncpus + " 核）")
+          .setView(hs)
+          .setPositiveButton("复制", (d, w) -> {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(ClipData.newPlainText("测速结果", table));
+            Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show();
+          })
+          .setNegativeButton("关闭", null)
+          .show();
+    });
+  }
+
+  private String BuildConfigVersion() {
+    try {
+      return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+    } catch (Exception e) {
+      return "?";
+    }
   }
 
   private File shareDir() {
