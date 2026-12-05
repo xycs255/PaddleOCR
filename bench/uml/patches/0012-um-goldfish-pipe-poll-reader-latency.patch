@@ -1,0 +1,110 @@
+diff --git a/arch/um/drivers/goldfish_pipe_kern.c b/arch/um/drivers/goldfish_pipe_kern.c
+--- a/arch/um/drivers/goldfish_pipe_kern.c
++++ b/arch/um/drivers/goldfish_pipe_kern.c
+@@ -74,15 +74,19 @@
+ 	bool host_closed;
+ 	wait_queue_head_t wq;
+ 	struct mutex rlock;
+-	u64 wake_ns;		/* when gfpiped last queued data for this pipe */
++	u64 wake_ns;		/* when gfpiped queued the oldest unread data, 0 = none */
++	u64 want_ns;		/* when the reader first found nothing to read, 0 = not waiting */
+ };
+ 
+ /*
+  * Latency statistics in /proc/gfpipe_stats (write anything to reset), to find
+  * where a guest thread waiting for the host renderer loses its time:
+  *   rx    host message arrived (SIGIO interrupt) -> gfpiped running again
+- *   wake  gfpiped queued a reply -> the blocked read() running again
+- *   read  how long a blocking read() slept in total (includes the host's work)
++ *   wake  gfpiped queued a reply -> the reader took it out with read()
++ *   read  reader found nothing (poll() or a blocking read()) -> it got data,
++ *         i.e. how long it waited for the host (includes the host's work)
++ * The gfxstream guest libraries read with O_NONBLOCK and poll(), so both
++ * "wake" and "read" are taken where the data is actually consumed.
+  *   tx    a write waiting for room in the host socket
+  */
+ struct gf_hist {
+@@ -225,8 +229,12 @@
+ 	size_t done = 0;
+ 
+ 	while (done < len) {
+-		int gen = atomic_read(&rx_gen);
+-		int n = gfpipe_user_read(gf_fd, buf + done, len - done);
++		int gen, n;
++
++		/* a SIGIO from before this read is not one we will sleep for */
++		atomic64_set(&gf_irq_ns, 0);
++		gen = atomic_read(&rx_gen);
++		n = gfpipe_user_read(gf_fd, buf + done, len - done);
+ 
+ 		if (n > 0) {
+ 			done += n;
+@@ -330,7 +338,8 @@
+ 		if (p && h.type == GFPIPE_DATA) {
+ 			list_add_tail(&c->list, &p->rxq);
+ 			c = NULL;
+-			p->wake_ns = ktime_get_ns();
++			if (!p->wake_ns)
++				p->wake_ns = ktime_get_ns();
+ 			wake_up_interruptible(&p->wq);
+ 		} else if (p && h.type == GFPIPE_CLOSE) {
+ 			p->host_closed = true;
+@@ -521,7 +530,6 @@
+ 		spin_unlock(&pipes_lock);
+ 
+ 		if (!c) {
+-			u64 t0, now;
+ 			int err;
+ 
+ 			if (done)
+@@ -536,16 +544,13 @@
+ 				done = -EAGAIN;
+ 				break;
+ 			}
+-			t0 = ktime_get_ns();
++			if (!p->want_ns)
++				p->want_ns = ktime_get_ns();
+ 			err = wait_event_interruptible(p->wq, gf_readable(p));
+ 			if (err) {
+ 				done = -ERESTARTSYS;
+ 				break;
+ 			}
+-			now = ktime_get_ns();
+-			gf_hist_add(&gf_h_read, gf_coarse, now - t0);
+-			if (p->wake_ns > t0)
+-				gf_hist_add(&gf_h_wake, gf_fine, now - p->wake_ns);
+ 			continue;
+ 		}
+ 
+@@ -556,6 +561,22 @@
+ 				done = -EFAULT;
+ 			break;
+ 		}
++		if (!done) {
++			u64 now = ktime_get_ns(), t;
++
++			t = p->wake_ns;
++			if (t) {
++				p->wake_ns = 0;
++				if (now > t)
++					gf_hist_add(&gf_h_wake, gf_fine, now - t);
++			}
++			t = p->want_ns;
++			if (t) {
++				p->want_ns = 0;
++				if (now > t)
++					gf_hist_add(&gf_h_read, gf_coarse, now - t);
++			}
++		}
+ 		done += n;
+ 		p->rx_off += n;
+ 		if (p->rx_off == c->len) {
+@@ -615,6 +636,8 @@
+ 	spin_lock(&pipes_lock);
+ 	if (!list_empty(&p->rxq))
+ 		mask |= EPOLLIN | EPOLLRDNORM;
++	else if (!p->want_ns)
++		p->want_ns = ktime_get_ns();	/* the reader starts waiting */
+ 	if (p->host_closed || gf_dead)
+ 		mask |= EPOLLIN | EPOLLRDNORM | EPOLLHUP;
+ 	else

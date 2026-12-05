@@ -73,6 +73,8 @@ public class AndroidVmActivity extends Activity {
   private int ncpus = 4;
   /** 内核补丁 0009（system_server 能把应用线程挪进 top-app 等分组）开关，用来对比流畅度 */
   private boolean cgFix = true;
+  // 测流畅度：准备命令跑完（控制台出现开始标记）才开始 10 秒计时
+  private volatile Runnable swipeStart;
   private Button cgBtn;
   private Writer logFile;
 
@@ -88,7 +90,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 40");
+    title.setText("虚拟安卓（Android 14）· 版本 41");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -368,7 +370,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 40，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 41，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -542,6 +544,11 @@ public class AndroidVmActivity extends Activity {
         writeLog(l);
         // SELinux 的 avc 拒绝（permissive 下只是记录）刷屏太多，界面上不显示，日志文件里有
         checkStage(line, s);
+        Runnable go = swipeStart;
+        if (go != null && line.contains(SWIPE_MARK)) {
+          swipeStart = null;
+          ui.post(go);
+        }
         if (line.contains("avc:  denied")) continue;
         post(l);
       }
@@ -729,7 +736,9 @@ public class AndroidVmActivity extends Activity {
    */
   private static final String SCHED_DETAIL_START =
       "su 0 rm -f /data/local/tmp/vmall0 /data/local/tmp/vmall1 /data/local/tmp/vmcomm; "
-          + "su 0 sh -c 'echo 1 > /proc/sys/kernel/sched_schedstats; for t in $(cut -d\" \" -f1 /data/local/tmp/vmsched0); do echo 0 > /proc/$t/sched; done; grep -H \"\" /proc/[0-9]*/task/*/schedstat' > /data/local/tmp/vmall0; echo 0 > /proc/gfpipe_stats";
+          + "su 0 sh -c 'echo 1 > /proc/sys/kernel/sched_schedstats; for t in $(cut -d\" \" -f1 /data/local/tmp/vmsched0); do echo 0 > /proc/$t/sched; done; grep -H \"\" /proc/[0-9]*/task/*/schedstat' > /data/local/tmp/vmall0; ";
+  /** 控制台出现这一行，说明准备命令跑完了。命令里写成 $(echo …) 拼出来，回显的命令行本身不会匹配到 */
+  private static final String SWIPE_MARK = "==开始滑动==";
   private static final String SCHED_DETAIL_END =
       "su 0 sh -c 'for t in $(cut -d\" \" -f1 /data/local/tmp/vmsched0); do echo \"== $(cat /proc/$t/comm)\"; cat /proc/$t/sched; done' > /data/local/tmp/vmsd 2>/dev/null; echo 单次最长（滑动期间，ms）：; awk '/^== /{if(n)print o;n=$2;o=\" \"n\"：\";next} /sum_block_runtime/{o=o\"阻塞共 \"int($NF)\"，\"} /sleep_max/{o=o\"睡最长 \"int($NF)\"，\"} /block_max/{o=o\"阻塞(D)最长 \"int($NF)\"，\"} /exec_max/{o=o\"一口气运行最长 \"int($NF)\"，\"} /wait_max/{o=o\"排队最长 \"int($NF)\"，\"} /iowait_sum/{o=o\"等IO共 \"int($NF)} END{if(n)print o}' /data/local/tmp/vmsd; "
           + "su 0 sh -c 'grep -H \"\" /proc/[0-9]*/task/*/schedstat' > /data/local/tmp/vmall1; su 0 sh -c 'grep -H \"\" /proc/[0-9]*/task/*/comm' > /data/local/tmp/vmcomm; su 0 sh -c 'echo 0 > /proc/sys/kernel/sched_schedstats'; "
@@ -746,12 +755,30 @@ public class AndroidVmActivity extends Activity {
       return;
     }
     // 滑动期间只记下 /proc/stat 起点。v32 实测滑动时后台跑 top 自己就占了 0.8 个核
-    // （虚拟机里每读一个 /proc 文件都是好几次很贵的系统调用），会拖慢被测的桌面，所以 top 改到测完以后
-    send(FOCUS_PKG + "dumpsys gfxinfo $P reset >/dev/null 2>&1; dumpsys SurfaceFlinger --timestats -clear -enable >/dev/null 2>&1; "
-        + "head -1 /proc/stat > /data/local/tmp/vmcpu0; " + SCHED_SNAP + " > /data/local/tmp/vmsched0; " + SCHED_DETAIL_START);
-    VmGfx.stats();  // 清零渲染器统计
+    // （虚拟机里每读一个 /proc 文件都是好几次很贵的系统调用），会拖慢被测的桌面，所以 top 改到测完以后。
+    // v40 实测开头扫全部线程的 schedstat 要 3 秒多、占一个核（日志里 sh 跑了 908 ms），
+    // 所以 v41 先做完这些准备，再清零帧统计、打出开始标记，App 看到标记才开始 10 秒计时。
+    send(FOCUS_PKG + SCHED_SNAP + " > /data/local/tmp/vmsched0; " + SCHED_DETAIL_START
+        + SCHED_SNAP + " > /data/local/tmp/vmsched0; head -1 /proc/stat > /data/local/tmp/vmcpu0; echo 0 > /proc/gfpipe_stats; "
+        + "dumpsys gfxinfo $P reset >/dev/null 2>&1; dumpsys SurfaceFlinger --timestats -clear -enable >/dev/null 2>&1; "
+        + "echo ==开始$(echo 滑动)==");
     b.setEnabled(false);
-    Toast.makeText(this, "开始测：接下来 " + MEASURE_SEC + " 秒请在虚拟机里来回滑动", Toast.LENGTH_LONG).show();
+    b.setText("准备中");
+    Toast.makeText(this, "准备中（约 5 秒），按钮变成「滑动 10」再开始来回滑", Toast.LENGTH_LONG).show();
+    Runnable go = () -> startSwipe(b);
+    swipeStart = go;
+    // 万一没等到标记（比如控制台被别的输出卡住），20 秒后照样开始
+    ui.postDelayed(() -> {
+      if (swipeStart == go) {
+        swipeStart = null;
+        go.run();
+      }
+    }, 20000);
+  }
+
+  private void startSwipe(Button b) {
+    VmGfx.stats();  // 清零渲染器统计
+    Toast.makeText(this, "开始测：接下来 " + MEASURE_SEC + " 秒请在虚拟机里来回滑动", Toast.LENGTH_SHORT).show();
     for (int i = MEASURE_SEC; i > 0; i--) {
       int left = i;
       ui.postDelayed(() -> b.setText("滑动 " + left), (MEASURE_SEC - i) * 1000L);
