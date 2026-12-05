@@ -71,6 +71,9 @@ public class AndroidVmActivity extends Activity {
   private volatile boolean busy;
   private volatile boolean stopping;
   private int ncpus = 4;
+  /** 内核补丁 0009（system_server 能把应用线程挪进 top-app 等分组）开关，用来对比流畅度 */
+  private boolean cgFix = true;
+  private Button cgBtn;
   private Writer logFile;
 
   @Override
@@ -85,7 +88,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 38");
+    title.setText("虚拟安卓（Android 14）· 版本 39");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -106,6 +109,8 @@ public class AndroidVmActivity extends Activity {
     row1.addView(download);
     row1.addView(boot);
     row1.addView(stop);
+    cgBtn = button("");
+    row1.addView(cgBtn);
     root.addView(row1);
     LinearLayout row2 = new LinearLayout(this);
     cpus = button("");
@@ -189,6 +194,10 @@ public class AndroidVmActivity extends Activity {
       ncpus = ncpus == 1 ? 2 : ncpus == 2 ? 4 : ncpus == 4 ? 6 : 1;
       refresh();
     });
+    cgBtn.setOnClickListener(v -> {
+      cgFix = !cgFix;
+      refresh();
+    });
     view.setOnClickListener(v -> showScreen(screenBox.getVisibility() != android.view.View.VISIBLE));
     send.setOnClickListener(v -> sendCommand());
     input.setOnEditorActionListener((v, id, ev) -> {
@@ -229,6 +238,8 @@ public class AndroidVmActivity extends Activity {
     stop.setEnabled(running);
     cpus.setEnabled(!running);
     cpus.setText(ncpus + " 核");
+    cgBtn.setEnabled(!running);
+    cgBtn.setText(cgFix ? "分组修复开" : "分组修复关");
   }
 
   private Button button(String text) {
@@ -357,7 +368,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 38，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 39，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -484,6 +495,7 @@ public class AndroidVmActivity extends Activity {
         "vm.prop.ro.sf.lcd_density=" + GUEST_DPI,
         // 导航栏：模拟器靠这个属性打开（WindowManager 专门给模拟器留的开关，0 = 没有实体键、显示导航栏）
         "vm.prop.qemu.hw.mainkeys=0"));
+    if (!cgFix) cmd.add("cgroup1_cap_nice_migrate=0");
     if (gfxSock != null) {
       cmd.add("goldfish_pipe=" + gfxSock);
       cmd.add("androidboot.opengles.version=196608");
@@ -711,6 +723,17 @@ public class AndroidVmActivity extends Activity {
           + "/data/local/tmp/vmsched0 /data/local/tmp/vmsched1; ";
 
   /**
+   * 详细调度统计（v39）：用 su 打开 schedstats，把被测的三个线程的 /proc/TID/sched 清零，
+   * 并记下所有线程的 schedstat。测完打印三个线程单次最长的排队、阻塞、连续运行，
+   * 以及滑动期间全系统跑得最多、排队最久的线程，找 100 ms 以上的卡顿是谁造成的。
+   */
+  private static final String SCHED_DETAIL_START =
+      "su 0 sh -c 'echo 1 > /proc/sys/kernel/sched_schedstats; for t in $(cut -d\" \" -f1 /data/local/tmp/vmsched0); do echo 0 > /proc/$t/sched; done; grep -H \"\" /proc/[0-9]*/task/*/schedstat > /data/local/tmp/vmall0' 2>/dev/null";
+  private static final String SCHED_DETAIL_END =
+      "su 0 sh -c 'for t in $(cut -d\" \" -f1 /data/local/tmp/vmsched0); do echo \"== $(cat /proc/$t/comm)\"; cat /proc/$t/sched; done' > /data/local/tmp/vmsd 2>/dev/null; echo 单次最长（滑动期间，ms）：; awk '/^== /{if(n)print o;n=$2;o=\" \"n\"：\";next} /sum_block_runtime/{o=o\"阻塞共 \"int($NF)\"，\"} /sleep_max/{o=o\"睡最长 \"int($NF)\"，\"} /block_max/{o=o\"阻塞(D)最长 \"int($NF)\"，\"} /exec_max/{o=o\"一口气运行最长 \"int($NF)\"，\"} /wait_max/{o=o\"排队最长 \"int($NF)\"，\"} /iowait_sum/{o=o\"等IO共 \"int($NF)} END{if(n)print o}' /data/local/tmp/vmsd; "
+          + "su 0 sh -c 'grep -H \"\" /proc/[0-9]*/task/*/schedstat > /data/local/tmp/vmall1; grep -H \"\" /proc/[0-9]*/task/*/comm > /data/local/tmp/vmcomm; echo 0 > /proc/sys/kernel/sched_schedstats' 2>/dev/null; awk 'function k(){split($0,x,\"/\");t=x[5];p=x[3];r=substr($0,index($0,\":\")+1)} FILENAME~/vmcomm/{k();c[t]=r;next} FILENAME~/vmall0/{k();split(r,v,\" \");a[t]=v[1];w[t]=v[2];next} {k();split(r,v,\" \");if(t in a)printf \"%.0f %.0f %s（%s）\\n\",(v[1]-a[t])/1e6,(v[2]-w[t])/1e6,c[t],c[p]}' /data/local/tmp/vmcomm /data/local/tmp/vmall0 /data/local/tmp/vmall1 > /data/local/tmp/vmtop; echo 滑动期间跑得最多的线程（运行 ms、排队 ms、线程（进程））：; sort -rn /data/local/tmp/vmtop | head -12; echo 排队最久的线程：; sort -k2,2 -rn /data/local/tmp/vmtop | head -6; ";
+
+  /**
    * 测流畅度：清零前台应用的帧统计，等你在虚拟机里滑 10 秒，再把帧统计、各进程 CPU 占用打到日志里。
    * gfxinfo 是应用自己画每一帧的耗时（主线程 + RenderThread），慢帧多说明虚拟机里 CPU 不够快；
    * 帧耗时正常但看着卡，问题就在显示通道（渲染器、合成、送到手机屏幕）。
@@ -723,7 +746,7 @@ public class AndroidVmActivity extends Activity {
     // 滑动期间只记下 /proc/stat 起点。v32 实测滑动时后台跑 top 自己就占了 0.8 个核
     // （虚拟机里每读一个 /proc 文件都是好几次很贵的系统调用），会拖慢被测的桌面，所以 top 改到测完以后
     send(FOCUS_PKG + "dumpsys gfxinfo $P reset >/dev/null 2>&1; dumpsys SurfaceFlinger --timestats -clear -enable >/dev/null 2>&1; "
-        + "head -1 /proc/stat > /data/local/tmp/vmcpu0; " + SCHED_SNAP + " > /data/local/tmp/vmsched0");
+        + "head -1 /proc/stat > /data/local/tmp/vmcpu0; " + SCHED_SNAP + " > /data/local/tmp/vmsched0; " + SCHED_DETAIL_START);
     VmGfx.stats();  // 清零渲染器统计
     b.setEnabled(false);
     Toast.makeText(this, "开始测：接下来 " + MEASURE_SEC + " 秒请在虚拟机里来回滑动", Toast.LENGTH_LONG).show();
@@ -740,6 +763,8 @@ public class AndroidVmActivity extends Activity {
           + "END{U=u[2]-u[1];S=s[2]-s[1];I=i[2]-i[1];O=o[2]-o[1];T=U+S+I+O;if(T>0)printf \"滑动期间 CPU：用户态 %d%% 内核态 %d%% 空闲 %d%% 等IO %d%%\\n\",U*100/T,S*100/T,I*100/T,O*100/T}'; "
           + "dumpsys gfxinfo $P framestats | " + FRAMESTATS_AWK + "; "
           + SCHED_DIFF
+          + SCHED_DETAIL_END
+          + "echo 分组修复（内核补丁 0009）：$(cat /sys/module/kernel/parameters/cgroup1_cap_nice_migrate); "
           + "echo 桌面所在的 cgroup：$(grep -E \"cpu,|cpuset|:cpu:\" /proc/$(pidof $P)/cgroup | tr \"\\n\" \" \"); "
           + "echo 调度域（应为 MC，即唤醒时会找空闲的核）：$(grep -m1 ^domain /proc/schedstat | cut -d\" \" -f1-3); "
           + "dumpsys gfxinfo $P | grep -E \"Total frames|Janky frames|percentile|Number (Missed|Slow|Frozen)|HISTOGRAM\" | grep -v GPU | head -12; "
