@@ -169,6 +169,11 @@ v40：主机回复和 GPU 栅栏都经过 goldfish pipe 驱动里唯一的接收
 并加 /proc/gfpipe_stats：中断到 gfpiped 开始运行、gfpiped 交出数据到读的线程醒来、一次阻塞读睡了多久、
 写满 socket 等了多久，各自的次数、平均、最长和分布。测流畅度时清零并打印；临时文件改由 shell 创建。
 
+v39 对照（分组修复关）：275 帧，50%/90%/95%/99% 为 24/69/129/300 ms，不比开着好（开着是 308 帧、24/61/105/200）；
+关掉后 system_server 又报 AddTidToCgroup Permission denied，桌面落在 foreground 而不是 top-app。所以 v37 起变差
+不是补丁 0009 造成的，默认保持开。滑动时整机空闲只剩 28%（v34～v36 约 48%），帧却更少：比 v36 多花的 CPU
+还没找到去处，v37 剩下的另一处改动是打开 CONFIG_SCHEDSTATS，v39 起测量期间还会打开 sched_schedstats。
+
 ## 进度
 
 | 阶段 | 状态 |
