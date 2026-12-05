@@ -1178,7 +1178,9 @@ public class AndroidVmActivity extends Activity {
             + "也可以用管理器自己的「直接安装」：安装 → 「选择 LKM」选对应的 .ko → 「直接安装」，装完在管理器里重启。"
             + "不选 .ko 的话管理器会用它自带的 GKI 版 .ko，在这个内核上加载不了（开机正常，只是 KernelSU 不工作）。"
             + "换另一家的管理器时，按同样的步骤刷对应的 .ko。\n"
-            + "装坏了开不了机：「KSU」→「恢复原厂 init_boot」。")
+            + "装坏了开不了机：「KSU」→「恢复原厂 init_boot」。\n\n"
+            + "SukiSU 的 KPM（内核模块补丁）：虚拟机内核里自带 KernelPatch，刷 nova 的 .ko 后在 SukiSU 管理器的 KPM 页面直接加载 .kpm。\n"
+            + "安全模式：开机过程中按三下手机的音量下键（虚拟机开着时音量键是给虚拟机的），这次开机不加载模块。")
         .setPositiveButton("知道了", null)
         .show();
   }
