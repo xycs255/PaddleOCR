@@ -1,0 +1,13 @@
+diff --git a/arch/um/Kconfig b/arch/um/Kconfig
+index 23be046b9..c2c10af65 100644
+--- a/arch/um/Kconfig
++++ b/arch/um/Kconfig
+@@ -118,7 +118,7 @@ config GENERIC_CALIBRATE_DELAY
+ 
+ config HZ
+ 	int
+-	default 100
++	default 250
+ 
+ config UML_SUBARCH_SUPPORTS_SMP
+ 	bool

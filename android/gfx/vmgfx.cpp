@@ -32,12 +32,14 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <cstdarg>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "gfxstream/host/features.h"
@@ -157,11 +159,27 @@ struct GlStats {
     std::atomic<uint64_t> guestTurns{0}, guestNs{0}, guestSlow{0};
     // 客户机耗时分布：<0.1 / <0.3 / <1 / <3 / <10 / ≥10 ms。≥10ms 的多半是两帧之间闲着，不算往返延迟
     std::atomic<uint64_t> guestHist[6]{};
-    std::atomic<uint64_t> hostTurns{0}, hostNs{0}, hostSlow{0};
+    std::atomic<uint64_t> hostTurns{0}, hostNs{0}, hostSlow{0}, hostMax{0};
+    // 主机耗时分布，分档同上
+    std::atomic<uint64_t> hostHist[6]{};
     std::atomic<uint64_t> syncWaits{0};
+    // 栅栏：客户机要求等 GPU 完成 → 主机放行（timeline +1）的耗时，分档 <1 / <3 / <10 / ≥10 ms
+    std::atomic<uint64_t> fenceN{0}, fenceNs{0}, fenceMax{0};
+    std::atomic<uint64_t> fenceHist[4]{};
     std::atomic<uint64_t> since{0};
 };
 GlStats gStats;
+
+int histBucket(uint64_t d) {
+    static const uint64_t edges[5] = {100000, 300000, 1000000, 3000000, 10000000};
+    int b = 0;
+    while (b < 5 && d >= edges[b]) b++;
+    return b;
+}
+void atomicMax(std::atomic<uint64_t>& m, uint64_t v) {
+    uint64_t cur = m.load();
+    while (v > cur && !m.compare_exchange_weak(cur, v)) {}
+}
 
 // 显示窗口（App 的 SurfaceView）：渲染器可能还没初始化，先记下来，初始化完再接上。
 // 渲染器在 PostWorker 线程里把客户机 post 的帧直接画到这个窗口的 EGL surface 上（不读回 CPU）。
@@ -214,7 +232,31 @@ class Conn {
 std::mutex gConnLock;
 Conn* gConn = nullptr;
 
+// 每条 timeline 上还没放行的栅栏等待（收到的时间），按先后顺序放行
+std::mutex gFenceLock;
+std::unordered_map<uint64_t, std::deque<uint64_t>> gFencePending;
+
+void fenceWaitStarted(uint64_t timeline) {
+    std::lock_guard<std::mutex> lock(gFenceLock);
+    auto& q = gFencePending[timeline];
+    if (q.size() < 256) q.push_back(nowNs());
+}
+
 void syncTimelineInc(uint64_t timeline, uint32_t count) {
+    {
+        uint64_t now = nowNs();
+        std::lock_guard<std::mutex> lock(gFenceLock);
+        auto it = gFencePending.find(timeline);
+        for (uint32_t i = 0; it != gFencePending.end() && i < count && !it->second.empty(); i++) {
+            uint64_t d = now - it->second.front();
+            it->second.pop_front();
+            gStats.fenceN++;
+            gStats.fenceNs += d;
+            atomicMax(gStats.fenceMax, d);
+            gStats.fenceHist[d < 1000000 ? 0 : d < 3000000 ? 1 : d < 10000000 ? 2 : 3]++;
+        }
+        if (it != gFencePending.end() && it->second.empty()) gFencePending.erase(it);
+    }
     SyncInc inc{timeline, count, 0};
     std::lock_guard<std::mutex> lock(gConnLock);
     if (gConn) gConn->send(0, kSyncInc, &inc, sizeof(inc));
@@ -272,9 +314,7 @@ class OpenglesPipe : public Pipe {
         gStats.inBytes += len;
         if (uint64_t out = mLastOut.exchange(0)) {
             uint64_t d = now - out;
-            static const uint64_t edges[5] = {100000, 300000, 1000000, 3000000, 10000000};
-            int b = 0;
-            while (b < 5 && d >= edges[b]) b++;
+            int b = histBucket(d);
             gStats.guestHist[b]++;
             if (b < 5) {  // 只把 10ms 以内的算进平均（更长的是闲着等下一帧）
                 gStats.guestTurns++;
@@ -310,6 +350,8 @@ class OpenglesPipe : public Pipe {
                 gStats.hostTurns++;
                 gStats.hostNs += now - in;
                 if (now - in > 1000000) gStats.hostSlow++;
+                gStats.hostHist[histBucket(now - in)]++;
+                atomicMax(gStats.hostMax, now - in);
             }
             if (!mOut->send(buf.data(), buf.size())) break;
             gStats.outMsgs++;
@@ -655,6 +697,7 @@ void serve(int fd) {
             gStats.syncWaits++;
             SyncWait w;
             memcpy(&w, buf.data(), sizeof(w));
+            fenceWaitStarted(w.timeline);
             auto fn = g->triggerWait.load();
             if (fn)
                 fn(w.glsync, w.thread, w.timeline);
@@ -885,9 +928,13 @@ extern "C" int vmgfx_stats(char* out, int size) {
     uint64_t gT = gStats.guestTurns.exchange(0), gN = gStats.guestNs.exchange(0), gS = gStats.guestSlow.exchange(0);
     uint64_t hT = gStats.hostTurns.exchange(0), hN = gStats.hostNs.exchange(0), hS = gStats.hostSlow.exchange(0);
     uint64_t sw = gStats.syncWaits.exchange(0);
-    uint64_t h[6];
+    uint64_t h[6], hh[6], fh[4];
     for (int i = 0; i < 6; i++) h[i] = gStats.guestHist[i].exchange(0);
-    return snprintf(out, size,
+    for (int i = 0; i < 6; i++) hh[i] = gStats.hostHist[i].exchange(0);
+    for (int i = 0; i < 4; i++) fh[i] = gStats.fenceHist[i].exchange(0);
+    uint64_t hMax = gStats.hostMax.exchange(0);
+    uint64_t fN = gStats.fenceN.exchange(0), fNs = gStats.fenceNs.exchange(0), fMax = gStats.fenceMax.exchange(0);
+    int n = snprintf(out, size,
                     "%.1f 秒：客户机→主机 %llu 条 %.1f MB，主机→客户机 %llu 条 %.1f MB；"
                     "往返 %llu 次，每次主机耗时 %.2f ms（超 1ms 的 %llu 次），客户机耗时 %.2f ms（超 1ms 的 %llu 次）；"
                     "栅栏等待 %llu 次；客户机耗时分布 <0.1ms %llu、<0.3ms %llu、<1ms %llu、<3ms %llu、<10ms %llu、"
@@ -897,4 +944,13 @@ extern "C" int vmgfx_stats(char* out, int size) {
                     gT ? gN / 1e6 / gT : 0.0, (unsigned long long)gS, (unsigned long long)sw,
                     (unsigned long long)h[0], (unsigned long long)h[1], (unsigned long long)h[2],
                     (unsigned long long)h[3], (unsigned long long)h[4], (unsigned long long)h[5]);
+    if (n < 0 || n >= size) return n;
+    return n + snprintf(out + n, size - n,
+                    "；主机耗时分布 <0.1ms %llu、<0.3ms %llu、<1ms %llu、<3ms %llu、<10ms %llu、≥10ms %llu，最长 %.1f ms"
+                    "；栅栏放行 %llu 次，平均 %.2f ms，最长 %.1f ms，分布 <1ms %llu、<3ms %llu、<10ms %llu、≥10ms %llu",
+                    (unsigned long long)hh[0], (unsigned long long)hh[1], (unsigned long long)hh[2],
+                    (unsigned long long)hh[3], (unsigned long long)hh[4], (unsigned long long)hh[5], hMax / 1e6,
+                    (unsigned long long)fN, fN ? fNs / 1e6 / fN : 0.0, fMax / 1e6,
+                    (unsigned long long)fh[0], (unsigned long long)fh[1], (unsigned long long)fh[2],
+                    (unsigned long long)fh[3]);
 }

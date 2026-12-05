@@ -43,7 +43,7 @@ extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_inputNative(JNIEnv
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_xycs_vmbench_VmGfx_statsNative(JNIEnv* env, jclass) {
-    char buf[1024];
+    char buf[2048];
     vmgfx_stats(buf, sizeof(buf));
     return env->NewStringUTF(buf);
 }
