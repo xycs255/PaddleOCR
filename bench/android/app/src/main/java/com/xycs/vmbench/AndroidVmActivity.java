@@ -1,6 +1,7 @@
 package com.xycs.vmbench;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
@@ -96,6 +97,12 @@ public class AndroidVmActivity extends Activity {
   private static final String IMPORT_NAME = "import.apk";
   private static final String IMPORT_MARK = "==导入结束==";
   private Button importBtn;
+  private Button ksuBtn;
+  // KernelSU（LKM）：控制台里跑的安装命令，结果靠这两个标记认（$(echo …) 拆开写，回显的命令行本身不含标记）
+  private static final String KSU_MARK = "==KSU结束==";
+  private static final String KSU_FLASHED = "==刷入成功==";
+  private volatile boolean ksuBusy;
+  private volatile boolean ksuRebootAfter;
   // 全屏：只留虚拟机画面，藏掉标题、按钮、日志和手机自己的状态栏、导航栏
   private boolean fullscreen;
   private LinearLayout rootView, keysRow;
@@ -121,7 +128,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 50");
+    title.setText("虚拟安卓（Android 14）· 版本 51");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -131,7 +138,8 @@ public class AndroidVmActivity extends Activity {
         + "启动前请在 开发者选项 里打开「停用子进程限制」（Disable child process restrictions）："
         + "虚拟机里每个进程在手机上都是这个 App 的一个子进程，安卓默认超过 32 个就会被系统杀掉。\n"
         + "启动时请插电、别锁屏、别切走。启动后可在下面输入框敲命令（例如 getprop sys.boot_completed），结束后点「分享日志」发过来。\n"
-        + "开机完成后点「导入 APK」可以把手机上的 APK 装进虚拟机（单个 APK；.xapk/.apks 这类拆分包装不了）。");
+        + "开机完成后点「导入 APK」可以把手机上的 APK 装进虚拟机（单个 APK；.xapk/.apks 这类拆分包装不了）。\n"
+        + "KernelSU 用 LKM 方式装（支持官方 KernelSU 和 SukiSU Nova 的管理器），点「KSU」→「怎么装？」。");
     hint.setTextSize(13);
     hint.setPadding(0, dp(4), 0, dp(8));
     root.addView(hint);
@@ -241,6 +249,10 @@ public class AndroidVmActivity extends Activity {
     importBtn.setText("导入 APK");
     importBtn.setAllCaps(false);
     row3.addView(importBtn);
+    ksuBtn = new Button(this);
+    ksuBtn.setText("KSU");
+    ksuBtn.setAllCaps(false);
+    row3.addView(ksuBtn);
     root.addView(row3);
     setContentView(root);
     chrome = new android.view.View[] {title, hint, row1, row2, status, row3};
@@ -270,6 +282,7 @@ public class AndroidVmActivity extends Activity {
     view.setOnClickListener(v -> showScreen(screenBox.getVisibility() != android.view.View.VISIBLE));
     send.setOnClickListener(v -> sendCommand());
     importBtn.setOnClickListener(v -> pickApk());
+    ksuBtn.setOnClickListener(v -> ksuMenu());
     input.setOnEditorActionListener((v, id, ev) -> {
       sendCommand();
       return true;
@@ -513,12 +526,13 @@ public class AndroidVmActivity extends Activity {
         vm = null;
         console = null;
         if (importing) importDone("导入 APK：虚拟机已停止，没装完");
+        if (ksuBusy) ksuDone("KSU：虚拟机已停止");
         if (stage < STAGES.length - 1)
           showStatus("虚拟机已结束，停在：" + STAGES[stage][1] + "（把日志分享过来）", 0xFFF8D7DA);
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 50，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 51，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -529,13 +543,8 @@ public class AndroidVmActivity extends Activity {
 
   private String runVm(File kernel) throws Exception {
     File dir = image.dir;
-    // 第一阶段启动程序（vinit），每次从 APK 里重新拷，App 升级后就是新的
-    File cpio = new File(getFilesDir(), "vinit.cpio");
-    try (InputStream in = getAssets().open("vinit.cpio"); OutputStream os = new FileOutputStream(cpio)) {
-      byte[] buf = new byte[1 << 16];
-      int n;
-      while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-    }
+    // init_boot 分区：第一次用 APK 里的原厂镜像建（KernelSU 修补的就是它，见 BootLoader）
+    if (BootLoader.ensureInitBoot(this, dir)) post("新建 init_boot 分区（原厂）");
     // /data：一个稀疏的空文件，第一次启动时由安卓自己格式化（fstab 里的 formattable）
     File userdata = new File(dir, "userdata.img");
     if (!userdata.exists()) {
@@ -558,7 +567,25 @@ public class AndroidVmActivity extends Activity {
     File netSock = new File(getCacheDir(), "vmnet.sock");
     Process net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock);
     try {
-      return bootKernel(kernel, dir, cpio, userdata, gfxSock, net != null ? netSock : null);
+      // 「bootloader」：每次开机从 init_boot 取 ramdisk，拼上 APK 里的 vinit 交给内核。
+      // 安卓里重启（比如 KernelSU 刷完要重启）时内核退出码 99（内核参数 reboot_exit），重新取一遍再开机
+      File initrd = new File(getFilesDir(), "boot-ramdisk.img");
+      int quickReboots = 0;
+      while (true) {
+        post(BootLoader.prepareInitrd(this, dir, initrd));
+        long t0 = System.nanoTime();
+        String end = bootKernel(kernel, dir, initrd, userdata, gfxSock, net != null ? netSock : null);
+        if (lastExit != REBOOT_EXIT || stopping) return end;
+        post(end);
+        // 开机没多久又重启（比如刷坏了、init 出错），连续 3 次就不再自动开，免得一直循环
+        if ((System.nanoTime() - t0) / 1e9 < 120 && ++quickReboots >= 3)
+          return "（连续 3 次开机不到 2 分钟就重启，停下了。可以在「KSU」里恢复原厂 init_boot 再启动）";
+        post("—— 虚拟机里要求重启：重新读 init_boot，再开机 ——");
+        stage = 0;
+        zygoteDeaths = 0;
+        sfDeaths = 0;
+        showStatus("重启中：内核", 0xFFFFF3CD);
+      }
     } finally {
       if (net != null) net.destroy();
     }
@@ -622,21 +649,27 @@ public class AndroidVmActivity extends Activity {
     }
   }
 
-  private String bootKernel(File kernel, File dir, File cpio, File userdata, String gfxSock, File netSock)
+  /** 内核参数 reboot_exit：虚拟机里重启时内核以这个退出码结束，App 重新读 init_boot 再开机（内核补丁 0015） */
+  private static final int REBOOT_EXIT = 99;
+  private volatile int lastExit;
+
+  private String bootKernel(File kernel, File dir, File initrd, File userdata, String gfxSock, File netSock)
       throws Exception {
     long memMb = Math.min(4096, Math.max(2048, totalRamMb() / 4));
     List<String> cmd = new ArrayList<>(Arrays.asList(
         kernel.getPath(),
         "mem=" + memMb + "M",
         "ncpus=" + ncpus,
-        "initrd=" + cpio.getPath(),
+        "initrd=" + initrd.getPath(),
+        "reboot_exit",
         "ubd0r=" + image.part("system").getPath(),
         "ubd1r=" + image.part("vendor").getPath(),
         "ubd2r=" + image.part("product").getPath(),
         "ubd3r=" + image.part("system_ext").getPath(),
         "ubd4r=" + image.part("system_dlkm").getPath(),
         "ubd5=" + userdata.getPath(),
-        "vm.disks=system,vendor,product,system_ext,system_dlkm,userdata",
+        "ubd6=" + BootLoader.initBoot(dir).getPath(),
+        "vm.disks=system,vendor,product,system_ext,system_dlkm,userdata,init_boot",
         "androidboot.hardware=ranchu",
         "androidboot.selinux=permissive",
         "androidboot.logcat=*:S",
@@ -703,11 +736,14 @@ public class AndroidVmActivity extends Activity {
           ui.post(go);
         }
         if (importing) checkImport(line);
+        if (ksuBusy) checkKsu(line);
         if (line.contains("avc:  denied")) continue;
         post(l);
       }
     }
     int code = p.waitFor();
+    lastExit = code;
+    if (code == REBOOT_EXIT) return String.format(Locale.ROOT, "（虚拟机重启，这次运行了 %.1f 秒）", (System.nanoTime() - t0) / 1e9);
     String took = String.format(Locale.ROOT, "（虚拟机结束，运行 %.1f 秒，退出码 %d", (System.nanoTime() - t0) / 1e9, code);
     if (code == 137 || code == 9) took += "：被系统杀掉了，可能是子进程限制没关";
     return took + "）";
@@ -738,6 +774,10 @@ public class AndroidVmActivity extends Activity {
       if (zygoteDeaths <= 3) autoDiagnose();
       if (sfDeaths > 0) return;  // surfaceflinger 崩溃连带的，状态栏已经说了
       showStatus("zygote 退出了 " + zygoteDeaths + " 次，正在重启（停在：" + STAGES[stage][1] + "）", 0xFFF8D7DA);
+      return;
+    }
+    if (line.startsWith("reboot: Restarting system")) {
+      showStatus("虚拟机重启中……", 0xFFFFF3CD);
       return;
     }
     if (line.contains("InitFatalReboot") || line.startsWith("reboot: ")) {
@@ -1059,6 +1099,202 @@ public class AndroidVmActivity extends Activity {
       showScreen(false);
       Toast.makeText(this, "可以停手了，正在整理结果（约 10 秒，开了跟踪要再多等半分钟到一分钟），看到「==流畅度结束==」再分享日志", Toast.LENGTH_LONG).show();
     }, MEASURE_SEC * 1000L);
+  }
+
+  // ---- KernelSU（LKM 模式）----
+  //
+  // 内核本身不带 KernelSU，开了模块支持。各家的 kernelsu.ko（官方 KernelSU、SukiSU Nova）按这个内核编好放在 APK 里，
+  // 安装方法和真手机一样：管理器修补 init_boot（把 kernelsu.ko 和 ksuinit 放进 ramdisk），刷回 init_boot 分区，重启。
+  // App 当 bootloader，开机时读 init_boot（见 BootLoader）。每家模块只认自己家的管理器（包名 + 签名写在模块里）。
+  private static final String[][] KSU_FAMILIES = {
+    {"official", "官方 KernelSU", "me.weishu.kernelsu"},
+    {"nova", "SukiSU Nova", "com.sukisu.nova"},
+  };
+  private static final String MOUNT_SHARE =
+      "mkdir -p /mnt/vmshare; grep -q \" /mnt/vmshare hostfs \" /proc/mounts || mount -t hostfs none /mnt/vmshare; ";
+
+  private void ksuMenu() {
+    String[] items = {
+      "① 准备安装文件：各家 kernelsu.ko 和原厂 init_boot.img 放进虚拟机的 Download/KernelSU",
+      "② 刷入 Download 里最新的 kernelsu_patched_*.img，然后重启",
+      "一键安装：用虚拟机里已装的管理器自带的 ksud 修补并刷入，然后重启",
+      "恢复原厂 init_boot（卸载 KernelSU）",
+      "怎么装？",
+    };
+    new AlertDialog.Builder(this)
+        .setTitle("KernelSU（LKM 模式）")
+        .setItems(items, (d, which) -> {
+          if (which == 0) ksuPrepare();
+          else if (which == 1) ksuFlashPatched();
+          else if (which == 2) ksuOneClick();
+          else if (which == 3) ksuRestore();
+          else ksuHelp();
+        })
+        .show();
+  }
+
+  private void ksuHelp() {
+    new AlertDialog.Builder(this)
+        .setTitle("在虚拟机里装 KernelSU")
+        .setMessage("虚拟机的内核是 7.2（不是 GKI 的 KMI），管理器自带的 kernelsu.ko 用不了，要用 App 里按这个内核编好的：\n\n"
+            + "1. 用「导入 APK」把管理器装进虚拟机：官方 KernelSU（v3.3.1 前后的版本）或 SukiSU Nova（v3.0.0）。\n"
+            + "2. 「KSU」→①：把 kernelsu-official.ko、kernelsu-nova.ko 和原厂 init_boot.img 放进虚拟机的 Download/KernelSU。\n"
+            + "3. 打开管理器 → 安装 → 「选择 LKM」选对应的 .ko（官方管理器选 official，Nova 选 nova）→ 「选择一个文件」选 "
+            + "Download/KernelSU/init_boot.img → 修补，生成 Download/kernelsu_patched_….img。\n"
+            + "4. 「KSU」→②：刷入并重启。开机后管理器里显示「工作中 · LKM」。\n\n"
+            + "省事的做法：装好管理器后直接「KSU」→「一键安装」，用管理器自己的 ksud 修补并刷入（和上面效果一样）。\n\n"
+            + "注意：管理器里的「直接安装」在这个内核上会报 only support GKI kernel（ksud 按内核版本号第三位判断，7.2.0 过不了），"
+            + "所以更新 KernelSU 也用上面的办法。换另一家的管理器时，按同样的步骤刷对应的 .ko。\n"
+            + "装坏了开不了机：「KSU」→「恢复原厂 init_boot」。")
+        .setPositiveButton("知道了", null)
+        .show();
+  }
+
+  private boolean ksuReady(boolean needBoot) {
+    if (console == null) {
+      Toast.makeText(this, "先启动虚拟机", Toast.LENGTH_SHORT).show();
+      return false;
+    }
+    if (needBoot && stage < STAGES.length - 1) {
+      Toast.makeText(this, "等安卓启动完成", Toast.LENGTH_SHORT).show();
+      return false;
+    }
+    if (ksuBusy) {
+      Toast.makeText(this, "上一个 KSU 操作还没完", Toast.LENGTH_SHORT).show();
+      return false;
+    }
+    return true;
+  }
+
+  /** 把 APK 里的 kernelsu-*.ko 和原厂 init_boot.img 拷进共享目录 ksu/（虚拟机里是 /mnt/vmshare/ksu） */
+  private void stageKsuFiles() throws IOException {
+    File d = new File(shareDir(), "ksu");
+    d.mkdirs();
+    d.setReadable(true, false);
+    d.setExecutable(true, false);
+    for (String[] f : KSU_FAMILIES) {
+      File ko = new File(d, "kernelsu-" + f[0] + ".ko");
+      BootLoader.copyAsset(this, "ksu/kernelsu-" + f[0] + ".ko", ko);
+      ko.setReadable(true, false);
+    }
+    File img = new File(d, "init_boot.img");
+    BootLoader.copyAsset(this, "init_boot.img", img);
+    img.setReadable(true, false);
+  }
+
+  private void ksuRun(String what, boolean rebootAfter, String cmd) {
+    ksuBusy = true;
+    ksuRebootAfter = rebootAfter;
+    post("KSU：" + what);
+    writeLog("KSU：" + what);
+    new Thread(() -> {
+      try {
+        stageKsuFiles();
+      } catch (IOException e) {
+        ksuDone("KSU：准备文件失败（" + e.getMessage() + "）");
+        return;
+      }
+      send("su 0 sh -c '" + MOUNT_SHARE + cmd + "'; echo ==KSU$(echo 结束)==");
+      int seq = ++ksuSeq;
+      ui.postDelayed(() -> {
+        if (ksuBusy && ksuSeq == seq) ksuDone("KSU：3 分钟没等到结果，看日志");
+      }, 180000);
+    }, "ksu").start();
+  }
+
+  private void ksuPrepare() {
+    if (!ksuReady(true)) return;
+    ksuRun("把 kernelsu.ko 和原厂 init_boot.img 放进虚拟机 Download/KernelSU", false,
+        "d=/sdcard/Download/KernelSU; mkdir -p $d && cp /mnt/vmshare/ksu/* $d/ && ls -l $d");
+  }
+
+  private static final String FLASH_CHECK =
+      "if [ -z \"$f\" ]; then echo 没找到要刷的镜像; elif [ \"$(head -c 8 \"$f\")\" != ANDROID! ]; then echo 不是安卓 boot 镜像：$f; "
+      + "else echo 刷入 $f; dd if=\"$f\" of=/dev/block/by-name/init_boot bs=1048576 conv=fsync && sync && echo ==刷入$(echo 成功)==; fi";
+
+  private void ksuFlashPatched() {
+    if (!ksuReady(true)) return;
+    new AlertDialog.Builder(this)
+        .setTitle("刷入 init_boot")
+        .setMessage("把虚拟机 Download 里最新的 kernelsu_patched_*.img（管理器「选择一个文件」修补出来的）刷进 init_boot，然后重启虚拟机。")
+        .setPositiveButton("刷入并重启", (d, w) -> ksuRun("刷入修补好的 init_boot", true,
+            "f=$(ls -t /sdcard/Download/kernelsu_patched_*.img 2>/dev/null | head -n 1); " + FLASH_CHECK))
+        .setNegativeButton("取消", null)
+        .show();
+  }
+
+  private void ksuOneClick() {
+    if (!ksuReady(true)) return;
+    String[] names = new String[KSU_FAMILIES.length];
+    for (int i = 0; i < names.length; i++) names[i] = KSU_FAMILIES[i][1] + "（" + KSU_FAMILIES[i][2] + "）";
+    new AlertDialog.Builder(this)
+        .setTitle("用哪家的管理器装？（要先装好对应的管理器）")
+        .setItems(names, (d, which) -> {
+          String[] f = KSU_FAMILIES[which];
+          ksuRun("一键安装 " + f[1] + "：用管理器自带的 ksud 修补 init_boot 并刷入", true,
+              "p=$(pm path " + f[2] + " | head -n 1 | sed s/^package://); k=${p%/*}/lib/arm64/libksud.so; "
+              + "if [ -z \"$p\" ]; then echo 虚拟机里没装 " + f[1] + " 管理器（" + f[2] + "），先用「导入 APK」装上; "
+              + "elif [ ! -x \"$k\" ]; then echo 找不到管理器里的 ksud：$k; "
+              + "else cd /data/local/tmp && \"$k\" boot-patch -b /dev/block/by-name/init_boot --flash -m /mnt/vmshare/ksu/kernelsu-" + f[0]
+              + ".ko && echo ==刷入$(echo 成功)==; fi");
+        })
+        .show();
+  }
+
+  private void ksuRestore() {
+    if (console == null) {
+      new AlertDialog.Builder(this)
+          .setTitle("恢复原厂 init_boot")
+          .setMessage("init_boot 换回 APK 里的原厂镜像，下次开机不加载 KernelSU（管理器、模块和授权记录都还在 /data 里）。")
+          .setPositiveButton("恢复", (d, w) -> {
+            try {
+              BootLoader.writeStock(this, BootLoader.initBoot(image.dir));
+              append("init_boot 已恢复原厂");
+            } catch (IOException e) {
+              append("恢复失败：" + e.getMessage());
+            }
+          })
+          .setNegativeButton("取消", null)
+          .show();
+      return;
+    }
+    if (!ksuReady(false)) return;
+    new AlertDialog.Builder(this)
+        .setTitle("恢复原厂 init_boot")
+        .setMessage("把原厂 init_boot 刷回去，然后重启虚拟机。下次开机不加载 KernelSU。")
+        .setPositiveButton("恢复并重启", (d, w) -> ksuRun("恢复原厂 init_boot", true,
+            "f=/mnt/vmshare/ksu/init_boot.img; " + FLASH_CHECK))
+        .setNegativeButton("取消", null)
+        .show();
+  }
+
+  private volatile boolean ksuFlashed;
+  private volatile int ksuSeq;
+
+  /** 控制台输出里找 KSU 操作的结果 */
+  private void checkKsu(String line) {
+    String l = line.trim();
+    if (l.contains("$(echo")) return;  // 回显的命令行
+    if (l.contains(KSU_FLASHED)) {
+      ksuFlashed = true;
+    } else if (l.contains(KSU_MARK)) {
+      if (ksuFlashed && ksuRebootAfter) {
+        ksuDone("KSU：init_boot 已刷入，正在重启虚拟机");
+        send("su 0 reboot");
+      } else if (ksuRebootAfter) {
+        ksuDone("KSU：没刷成，看上面日志里的输出");
+      } else {
+        ksuDone("KSU：完成，看上面日志里的输出");
+      }
+    }
+  }
+
+  private void ksuDone(String msg) {
+    ksuBusy = false;
+    ksuFlashed = false;
+    post(msg);
+    writeLog(msg);
+    ui.post(() -> Toast.makeText(this, msg, Toast.LENGTH_LONG).show());
   }
 
   private File shareDir() {

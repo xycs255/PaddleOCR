@@ -4,6 +4,8 @@
 #
 # 用法：qemu-test.sh <UML 内核（glibc 版）> <镜像目录> <日志> [超时秒数] [额外内核参数…]
 # 推荐用 kernel/build.sh test 编的测试版内核，加参数 time-travel=inf-cpu（见 kernel/cloud-test.config）
+# 环境变量：INIT_BOOT=<init_boot 镜像>（默认用原厂的，见 vinit/mkstock.sh）、BOOTS=<最多开机次数>（安卓里 reboot 后再开）、
+#           PROBE_EXTRA / PROBE_EXTRA_<n>（往控制台敲的命令）、SHARE=<目录>（hostfs 共享）
 # 镜像目录里要有：system.img vendor.img product.img system_ext.img system_dlkm.img（lpunpack 拆出来的）
 set -euo pipefail
 KERNEL=$1 IMG=$2 LOG=$3 TIMEOUT=${4:-3000}; shift 4 || true
@@ -24,15 +26,20 @@ mkdir -p "$W"
 # 外层 Linux 的内核（Ubuntu 的 arm64 通用内核）
 [ -f "$HOSTK" ] || curl -fsSL -o "$HOSTK" https://cloud-images.ubuntu.com/noble/current/unpacked/noble-server-cloudimg-arm64-vmlinuz-generic
 
-# vinit → initramfs（UML 用 initrd= 从宿主文件读）
+# initramfs = vinit.cpio（vinit 本体，App 里来自 APK）+ init_boot 分区里的 ramdisk（只有 /init → vinit 的链接；
+# KernelSU 修补后变成 /init = ksuinit、/init.real → vinit、/kernelsu.ko）。内核按顺序解开拼在一起的两段。
 CC="clang --target=aarch64-linux-gnu --sysroot=/usr/aarch64-linux-gnu -fuse-ld=lld -static -O2 -L/usr/lib/gcc-cross/aarch64-linux-gnu/13 -B/usr/lib/gcc-cross/aarch64-linux-gnu/13"
 rm -rf "$W/vinitroot" && mkdir -p "$W/vinitroot"
-$CC -Wall -o "$W/vinitroot/init" "$HERE/../vinit/vinit.c"
-(cd "$W/vinitroot" && find . | cpio -o -H newc 2>/dev/null) > "$W/vinit.cpio"
+$CC -Wall -o "$W/vinitroot/vinit" "$HERE/../vinit/vinit.c"
+(cd "$W/vinitroot" && find . -mindepth 1 | cpio -o -H newc 2>/dev/null) > "$W/vinit.cpio"
+"$HERE/../vinit/mkstock.sh" "$W/init_boot-stock.img"
 
-# 工作盘：内核、vinit、各分区镜像、空的 userdata 和 metadata
+# 工作盘：内核、init_boot、各分区镜像、空的 userdata 和 metadata
 D="$W/disk"; rm -rf "$D" && mkdir -p "$D"
 cp "$KERNEL" "$D/linux" && cp "$W/vinit.cpio" "$D/"
+# init_boot 分区（和手机 App 一样）：boot 镜像 v4。INIT_BOOT=<镜像> 用现成的（比如修补过的）
+cp "${INIT_BOOT:-$W/init_boot-stock.img}" "$D/init_boot.img"
+truncate -s 32M "$D/init_boot.img"
 for p in system vendor product system_ext system_dlkm; do ln "$IMG/$p.img" "$D/$p.img" 2>/dev/null || cp "$IMG/$p.img" "$D/"; done
 # userdata 和手机上一样是全零的空文件，由安卓的 fs_mgr 第一次启动时格式化（fstab 里的 formattable）；没有 metadata 盘
 truncate -s 4G "$D/userdata.img"
@@ -53,28 +60,46 @@ probe() {
     echo 'echo ==探针==; getprop | grep -E "init.svc.(zygote|system_server|servicemanager|surfaceflinger|netd|bpfloader|vold)|boot_completed"; logcat -d -b all -v threadtime > /data/local/tmp/vm-logcat.txt; sync; grep -E " [EF] (netd|Netd|zygote|Zygote|AndroidRuntime|SystemServer|system_server|art|linker|SurfaceFlinger|surfaceflinger|EGL|egl|gralloc|HostConnection|RanchuHwc|DEBUG|libc)" /data/local/tmp/vm-logcat.txt | tail -60; echo ==探针结束=='
     # 额外探针：工作盘上有 probe-extra.txt 就原样敲进控制台（PROBE_EXTRA=<文件> 时拷进来）
     [ -f /w/probe-extra.txt ] && cat /w/probe-extra.txt
+    [ -f /w/probe-extra-\$BOOTN.txt ] && cat /w/probe-extra-\$BOOTN.txt
     sleep \${PROBE_EVERY:-300}
   done
 }
-echo "HOST: 启动 UML"
-probe | ./linux mem=\${UML_MEM:-2048M} initrd=/w/vinit.cpio \\
+# 「bootloader」：每次开机从 init_boot 分区取出 ramdisk 交给内核（内核自己解 lz4/gzip）
+load_ramdisk() {
+  ks=\$(od -An -tu4 -j8 -N4 init_boot.img | tr -d ' ')
+  rs=\$(od -An -tu4 -j12 -N4 init_boot.img | tr -d ' ')
+  { cat vinit.cpio; dd if=init_boot.img bs=4096 skip=\$(( 1 + (ks + 4095) / 4096 )) 2>/dev/null | head -c "\$rs"; } > /w/ramdisk.img
+  echo "HOST: init_boot 里的 ramdisk \$rs 字节"
+}
+# 安卓里重启：内核带 reboot_exit 时退出码 99，重新取 ramdisk 再开机（最多 BOOTS 次）
+export BOOTN=1
+while :; do
+load_ramdisk
+echo "HOST: 启动 UML（第 \$BOOTN 次开机）"
+probe | ./linux mem=\${UML_MEM:-2048M} initrd=/w/ramdisk.img reboot_exit \\
   ubd0r=system.img ubd1r=vendor.img ubd2r=product.img ubd3r=system_ext.img ubd4r=system_dlkm.img \\
-  ubd5=userdata.img \\
-  vm.disks=system,vendor,product,system_ext,system_dlkm,userdata \\
+  ubd5=userdata.img ubd6=init_boot.img \\
+  vm.disks=system,vendor,product,system_ext,system_dlkm,userdata,init_boot \\
   androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.serialno=VM0001 'androidboot.logcat=*:S' \\
   printk.devkmsg=on vm.prop.apexd.config.dm_create.timeout=60000 \\
   con=null con0=fd:0,fd:1 seccomp=on $EXTRA
-echo "HOST: UML 退出 \$?"
+rc=\$?
+echo "HOST: UML 退出 \$rc"
+[ \$rc = 99 ] && [ \$BOOTN -lt \${BOOTS:-1} ] || break
+BOOTN=\$((BOOTN + 1))
+done
 RUN
 chmod +x "$D/run.sh"
 [ -n "${PROBE_EXTRA:-}" ] && cp "$PROBE_EXTRA" "$D/probe-extra.txt"
+# PROBE_EXTRA_<n>=<文件>：只在第 n 次开机时敲（配合 BOOTS=<次数> 测「刷入 → 重启」）
+for n in 1 2 3; do v="PROBE_EXTRA_$n"; [ -n "${!v:-}" ] && cp "${!v}" "$D/probe-extra-$n.txt"; done
 rm -f "$W/work.img" && mkfs.ext4 -q -d "$D" "$W/work.img" 6G
 
 # 外层 Linux 的 initramfs：busybox + 启动脚本
 R="$W/hostroot"; rm -rf "$R" && mkdir -p "$R/bin" "$R/lib"
 cp "$BB" "$R/bin/busybox"
 cp /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 /usr/aarch64-linux-gnu/lib/libc.so.6 /usr/aarch64-linux-gnu/lib/libgcc_s.so.1 "$R/lib/"  # UML glibc 版是动态链接
-for a in sh mount mkdir sleep cat echo poweroff sync ifconfig; do ln -sf busybox "$R/bin/$a"; done
+for a in sh mount mkdir sleep cat echo poweroff sync ifconfig od dd head tr; do ln -sf busybox "$R/bin/$a"; done
 cat > "$R/init" <<'INIT'
 #!/bin/sh
 mkdir -p /proc /sys /dev /w /tmp

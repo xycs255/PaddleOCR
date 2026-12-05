@@ -275,6 +275,9 @@ int main(void) {
         char dev[32], dst[128];
         snprintf(dev, sizeof dev, "/dev/ubd%c", 'a' + idx);
         if (!strcmp(name, "userdata")) continue;  // /data 由第二阶段按 fstab 挂
+        // init_boot：裸分区，不挂载，只给 /dev/block/by-name/init_boot 链接。里面是安卓 boot 镜像，
+        // App 开机时从里面取 ramdisk 当 initrd（App 就是 bootloader）；KernelSU 的 ksud 直接往里刷修补后的镜像。
+        if (!strcmp(name, "init_boot") || !strcmp(name, "boot") || !strcmp(name, "misc")) continue;
         if (idx == 0) snprintf(dst, sizeof dst, "%s", NEWROOT);
         else snprintf(dst, sizeof dst, NEWROOT "/%s", name);
         const char *type = !strcmp(name, "system_dlkm") ? "erofs" : "ext4";

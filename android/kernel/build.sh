@@ -3,6 +3,8 @@
 #
 #   build.sh glibc    普通 arm64 Linux 版（云端 QEMU 模拟机里测）→ ../.work/linux-android-glibc
 #   build.sh bionic   手机版（NDK + bionic 静态链接）            → ../.work/linux-android-bionic
+#   KSU=lkm build.sh …  内核开模块支持（linux-android-<flavor>-lkm），各家 KernelSU 编成 kernelsu.ko（ksu-<flavor>/）；
+#                       KSU=0 不要 KernelSU；默认 KSU=1 是编进内核
 #   build.sh test     云端测试版：glibc + cloud-test.config（单核、时间旅行）→ ../.work/linux-android-test
 #
 # 源码和补丁与 bench/uml/build.sh 共用（同一个钉住的提交、同一组 patches/*.patch）。
@@ -44,8 +46,12 @@ case "$flavor" in
   bionic) triple=aarch64-linux-android30; llvm="$NB/"; strip="$NB/llvm-strip" ;;
   *) echo "用法：$0 glibc|bionic|test"; exit 1 ;;
 esac
-[ "${KSU:-1}" = 1 ] && frags="$frags $HERE/ksu/ksu.config"
-B="${UML_WORK:-$UML/.work}/android-$flavor"
+case "${KSU:-1}" in
+  1)   frags="$frags $HERE/ksu/ksu.config" ;;   # 编进内核
+  lkm) frags="$frags $HERE/ksu/lkm.config" ;;   # 编成 kernelsu.ko
+esac
+sfx=""; [ "${KSU:-1}" = lkm ] && sfx=-lkm
+B="${UML_WORK:-$UML/.work}/android-$flavor$sfx"
 kmake() { make -C "$SRC" O="$B" ARCH=um SUBARCH=arm64 LLVM="$llvm" CLANG_TARGET_FLAGS_arm64="$triple" "$STUB" "${KSUVER[@]}" "$@"; }
 
 kmake defconfig >/dev/null
@@ -62,5 +68,15 @@ done < <(cat $frags)
 [ $missing = 0 ] || echo "（以上选项在 UML 上不可用或依赖不满足，见 android.config 注释）"
 
 kmake -j"$(nproc)"
-"$strip" -o "$OUT/linux-android-$flavor" "$B/linux"
-ls -l "$OUT/linux-android-$flavor"
+"$strip" -o "$OUT/linux-android-$flavor$sfx" "$B/linux"
+ls -l "$OUT/linux-android-$flavor$sfx"
+# LKM：各家 KernelSU 的 kernelsu.ko（树外模块，见 ksu/family.sh）→ ../.work/ksu-<flavor>/kernelsu-<家族>.ko
+if [ "${KSU:-1}" = lkm ]; then
+  mkdir -p "$OUT/ksu-$flavor"
+  for fam in ${KSU_FAMILIES:-official nova}; do
+    "$HERE/ksu/family.sh" "$fam" "$SRC" "$B" "${UML_WORK:-$UML/.work}" "$OUT/ksu-$flavor/kernelsu-$fam.ko" \
+      ARCH=um SUBARCH=arm64 LLVM="$llvm" CLANG_TARGET_FLAGS_arm64="$triple" "$STUB" -j"$(nproc)"
+    "$strip" --strip-debug "$OUT/ksu-$flavor/kernelsu-$fam.ko"
+  done
+  ls -l "$OUT/ksu-$flavor"
+fi

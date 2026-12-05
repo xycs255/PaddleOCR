@@ -15,8 +15,9 @@
 | `kernel/cloud-test.config` | 云端测试备选：单核 + UML 时间旅行（inf-cpu）。实测太慢，没用上 |
 | `gfx/` | 图形通道的主机端：`vmgfx` 把官方渲染器 gfxstream 包起来，提供客户机 pipe 服务（见下面「图形」） |
 | `net/` | 网络：`vmnet`（gvisor-tap-vsock 的用户态网络栈）当带 NAT 的路由器，见下面「网络」 |
-| `kernel/ksu/` | KernelSU（v3.3.1）的 UML 移植：`setup.sh` 拷进内核树并打 `uml.patch`，`ksu.config` 打开它；`KSU=0 build.sh …` 不要 |
-| `build-app.sh` | 把手机版内核（`libumlandroid.so`）、渲染器（`libvmgfx.so`）、网络（`libvmnet.so`）和 `vinit.cpio` 放进测试 App（`bench/android`） |
+| `kernel/ksu/` | KernelSU 的 UML 移植：`setup.sh` 编进内核（`ksu.config`，默认）；`KSU=lkm build.sh …` 编成各家的 `kernelsu.ko`（`family.sh`、`lkm.config`）；`KSU=0` 不要 |
+| `vinit/mkstock.sh`、`tools/mkinitboot.py` | 原厂 init_boot 镜像（boot 镜像头 v4，ramdisk 里只有 `/init → vinit`） |
+| `build-app.sh` | 把手机版内核（`libumlandroid.so`，LKM 版）、渲染器（`libvmgfx.so`）、网络（`libvmnet.so`）、`vinit.cpio`、原厂 `init_boot.img` 和各家 `kernelsu.ko` 放进测试 App（`bench/android`） |
 
 内核补丁在 `../bench/uml/patches/`（两边共用）。
 
@@ -221,6 +222,38 @@ KSU 官方只支持真机内核，要 kprobes，钩子也按真机 arm64 的寄�
 
 `kernel/ksu/ksutest.c` 是自检程序：走管理器的同一条路拿驱动句柄、读版本号。云端测试时用
 `PROBE_EXTRA=<文件> tools/qemu-test.sh …` 经控制台传进虚拟机运行。
+
+### LKM 模式（v51 起手机版用这个）
+
+`KSU=lkm kernel/build.sh <flavor>`：内核只开模块支持（`kernel/ksu/lkm.config`），KernelSU 编成可加载模块 `kernelsu.ko`，
+每家一个（`kernel/ksu/family.sh`，树外编译，对着同一个内核编译目录）：
+
+| 家族 | 源码 | 认的管理器 | 补丁 |
+|---|---|---|---|
+| `official` | tiann/KernelSU v3.3.1 | `me.weishu.kernelsu` | `uml.patch` |
+| `nova` | SukiSU-Nova/SukiSU-Nova v3.0.0 | `com.sukisu.nova` | `uml-nova.patch`（同一套移植；cpu_spoof 的 arm64 寄存器部分在 UML 上跳过；版本号钉死，编译时不联网） |
+
+模块用到很多没导出的内核符号，编的时候 modpost 只警告（`KBUILD_MODPOST_WARN=1`），加载时 ksuinit 按 `/proc/kallsyms` 补上，
+这和官方 GKI 的 LKM 一样。Nova 的 KPM（KernelPatch 模块，要真 arm64 内核）和 preinit（要导出内核头文件）没编。
+
+安装流程和真手机一样，App 当 bootloader：
+
+- **init_boot 分区**：App 数据目录里的 `init_boot.img`（32 MB，虚拟机里 `/dev/block/by-name/init_boot`，可写），
+  标准安卓 boot 镜像（头 v4，只有 ramdisk，lz4 legacy）。原厂的 ramdisk 里只有 `/init → vinit` 一个链接（`vinit/mkstock.sh`）。
+  vinit 不挂它，只建 by-name 链接。
+- **开机**：App 读 init_boot 的头，取出 ramdisk，前面拼上 APK 里的 `vinit.cpio`（vinit 本体），作为 `initrd=` 交给内核；
+  内核按顺序解开两段。vinit 跟着 App 升级，不管 init_boot 修补过没有。
+- **修补**：管理器（或 ksud）把 `/init` 改名 `/init.real`、放进 ksuinit 和 `kernelsu.ko`。开机时 ksuinit 先加载模块，
+  再执行 `/init.real`（→ vinit）。已用宿主编译的 ksud 验证它认这个镜像、输出格式不变。
+- **重启**（`bench/uml/patches/0015`）：UML 重启时原本原地重新执行自己（用同一个 initrd 文件），刷完 init_boot 不生效。
+  内核参数 `reboot_exit` 让它改成退出码 99，App 重新读 init_boot 再开机（连续 3 次开机不到 2 分钟就重启则停下）。
+
+管理器的「直接安装」在这个内核上过不了：ksud 判断 GKI 用的是版本号第三位（`version.2 > 5`），7.2.0 是 0。
+所以首次安装和更新用「选择一个文件」修补 + App 刷入，或 App 的「一键安装」（在虚拟机里用管理器自带的 ksud
+`boot-patch -b /dev/block/by-name/init_boot --flash -m <对应的 kernelsu.ko>`，给了 `-b` 就不做这个检查）。
+
+云端测试：`tools/qemu-test.sh` 也按这个结构跑（init_boot 分区、每次开机取 ramdisk、`BOOTS=<次数>` 允许虚拟机里重启），
+`INIT_BOOT=<镜像>` 直接用修补好的镜像开机。
 
 ## 进度
 
