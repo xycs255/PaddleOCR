@@ -85,7 +85,7 @@ probe | ./linux mem=\${UML_MEM:-2048M} initrd=/w/ramdisk.img reboot_exit \\
   con=null con0=fd:0,fd:1 seccomp=on $EXTRA
 rc=\$?
 echo "HOST: UML 退出 \$rc"
-[ \$rc = 99 ] && [ \$BOOTN -lt \${BOOTS:-1} ] || break
+[ \$rc = 99 ] && [ \$BOOTN -lt ${BOOTS:-1} ] || break
 BOOTN=\$((BOOTN + 1))
 done
 RUN
