@@ -13,6 +13,8 @@
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/kallsyms.h>
+#include <linux/random.h>
+#include <linux/panic.h>
 #include <linux/execmem.h>
 #include <linux/sched.h>
 #include <linux/sched/task.h>
@@ -237,11 +239,29 @@ static const char *const kpuml_name_pairs[] = {
 	"add_sysfs_param", "attr_group", "param_lock", "read_file", "sock_shutdown", "thread",
 };
 
+/*
+ * 栈保护：真机 arm64 内核（GKI 开 CONFIG_STACKPROTECTOR_STRONG）有全局的 __stack_chk_guard 和 __stack_chk_fail，
+ * 默认参数（比如 Ubuntu 的 gcc）编的 KPM 会引用它们。UML 内核没开栈保护，这两个名字在内核里没有
+ * （链 bionic 时查到的是 libc 自己的），这里给 KPM 一份和真机一样语义的。
+ */
+static unsigned long kpuml_stack_chk_guard;
+
+static void __noreturn kpuml_stack_chk_fail(void)
+{
+	panic("stack-protector: KPM stack is corrupted in: %pB\n", __builtin_return_address(0));
+}
+
 static unsigned long kpuml_lookup_name(const char *name)
 {
 	char alt[KSYM_NAME_LEN];
-	unsigned long addr = kallsyms_lookup_name(name), k;
+	unsigned long addr, k;
 	int i;
+
+	if (name && !strcmp(name, "__stack_chk_guard"))
+		return (unsigned long)&kpuml_stack_chk_guard;
+	if (name && !strcmp(name, "__stack_chk_fail"))
+		return (unsigned long)kpuml_stack_chk_fail;
+	addr = kallsyms_lookup_name(name);
 
 	if (!addr || !name || strlen(name) + sizeof("kernel_") > sizeof(alt))
 		return addr;
@@ -274,6 +294,7 @@ static int __init kpuml_init(void)
 
 	o->abi_version = KPUML_ABI_VERSION;
 	o->kver = LINUX_VERSION_CODE;
+	kpuml_stack_chk_guard = get_random_long();
 	o->kallsyms_lookup_name = kpuml_lookup_name;
 	o->kallsyms_on_each_symbol = kallsyms_on_each_symbol;
 	o->printk = (void (*)(const char *, ...))(void *)_printk; /* _printk 返回 int，KP 那边当 void 用 */

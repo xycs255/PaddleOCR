@@ -15,7 +15,7 @@ trap 'rm -rf "$T"' EXIT
 mkdir -p "$OUT"
 for d in hello syscallhook inlinehook kconfig; do
   cp -r "$K/kpms/demo-$d" "$T/"
-  make -s -C "$T/demo-$d" TARGET_COMPILE="$CROSS" KP_DIR="$K" >/dev/null
+  make -s -C "$T/demo-$d" TARGET_COMPILE="$CROSS" KP_DIR="$K" CFLAGS="-fno-pic -fno-pie" >/dev/null
   cp "$T/demo-$d/"*.kpm "$OUT/demo-$d.kpm"
 done
 ls -l "$OUT"/demo-*.kpm

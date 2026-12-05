@@ -258,6 +258,11 @@ KernelPatch 原本是贴在真 arm64 内核镜像上的。这里把它不依赖 
 - 手机版内核链的是 bionic，和 libc 重名的内核函数被改名成 `kernel_<名>`（`arch/arm64/um/bionic-syms.redef`），
   不带前缀的是 bionic 的。KP 和 KPM 按名字找内核函数（比如 `snprintf`）时先找 `kernel_<名>`，
   否则会调到 libc 的版本（v55 在手机上就是这样崩的，见下面 v56）。
+- 真内核开了栈保护（`CONFIG_STACKPROTECTOR_STRONG`），有 `__stack_chk_guard` / `__stack_chk_fail`，用默认编译选项编的 KPM 会用到；
+  UML 内核没有，`kpuml.c` 查符号时直接给出这两个（守卫值开机随机）。
+- KP 的 `setup_header`（版本、编译时间）原来是贴镜像时写进去的，UML 上在 `uml_start.c` 里开机填好，`ksud kpm version` 才有日期。
+- KP 的模块加载器不支持 GOT 重定位（上游也一样），KPM 要用 `-fno-pic -fno-pie` 编（`kernel/kp/build-demos.sh` 已加）。
+  自己编 KPM 时如果加载报 `unsupported RELA relocation: 311`，就是少了这两个选项。
 
 安装流程和真手机一样，App 当 bootloader：
 
@@ -433,4 +438,12 @@ Nova 的 preinit runner 在 `selinux_setup` 接管后正常交回 init；安全�
 ksud 开机时问 KPM 版本，KernelPatch 用 `snprintf` 拼版本号，而它按名字找到的是 bionic 的 `snprintf`（内核自己的那个改名成了
 `kernel_snprintf`）。云端用的是 glibc 版内核（不改名）、也没有 ksud，所以没测出来。
 改成按名字找内核函数时先找 `kernel_<名>`（见「KernelPatch」）。另外：日志开头的 App 版本号改成读安装包的，不再写死。
+
+### v57：KPM 能加载
+
+v56 手机上 KPM 页加载示例模块失败，日志里三个问题：
+
+- `KP E unknown symbol: __stack_chk_guard / __stack_chk_fail`：UML 内核没有栈保护符号，现在由 `kpuml.c` 提供。
+- `unsupported RELA relocation: 311`：示例 KPM 按默认的 PIE 编译，带 GOT 重定位，KP 加载器不支持；改成 `-fno-pic -fno-pie`。
+- `ksud kpm version` 显示 `3584 ((efault))`：`setup_header` 是空的，现在开机填好版本和编译时间。
 

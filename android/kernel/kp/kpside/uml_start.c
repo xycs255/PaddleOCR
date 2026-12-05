@@ -40,7 +40,10 @@ const struct kpuml_ops *kpuml_ops;
 /* ---------- base/start.c 里其他文件要用的全局量 ---------- */
 
 start_preset_t start_preset;
-setup_header_t *setup_header = 0;
+/* 真机上这是 kpimg 的文件头（魔数、版本、编译时间），patch 工具和 get_build_time() 读它。
+ * UML 上没有镜像，入口里按同样的格式填一份；原来留着 0，KPM VERSION 拿编译时间时读到地址 0x18。 */
+static setup_header_t uml_setup_header;
+setup_header_t *setup_header = &uml_setup_header;
 KP_EXPORT_SYMBOL(setup_header);
 
 int (*kallsyms_on_each_symbol)(int (*fn)(void *data, const char *name, struct module *module, unsigned long addr),
@@ -257,4 +260,10 @@ void kpuml_start_globals(const struct kpuml_ops *o)
     vsnprintf = (typeof(vsnprintf))o->vsnprintf;
     kver = o->kver;
     kpver = VERSION(KP_MAJOR, KP_MINOR, KP_PATCH);
+
+    lib_strlcpy(uml_setup_header.magic, KP_MAGIC, sizeof(uml_setup_header.magic));
+    uml_setup_header.kp_version.major = KP_MAJOR;
+    uml_setup_header.kp_version.minor = KP_MINOR;
+    uml_setup_header.kp_version.patch = KP_PATCH;
+    lib_strlcpy(uml_setup_header.compile_time, __DATE__ " " __TIME__, sizeof(uml_setup_header.compile_time));
 }
