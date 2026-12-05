@@ -72,7 +72,8 @@ public class AndroidVmActivity extends Activity {
   private volatile boolean stopping;
   private int ncpus = 4;
   /** 内核补丁 0009（system_server 能把应用线程挪进 top-app 等分组）开关，用来对比流畅度 */
-  private boolean cgFix = true;
+  // 显卡通道非阻塞读也睡着等数据（内核补丁 0013，开机参数 gfpipe_nonblock_wait），关掉可对比旧的空转行为
+  private boolean nbWait = true;
   // 测流畅度：准备命令跑完（控制台出现开始标记）才开始 10 秒计时
   private volatile Runnable swipeStart;
   private Button cgBtn;
@@ -90,7 +91,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 41");
+    title.setText("虚拟安卓（Android 14）· 版本 42");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -197,7 +198,7 @@ public class AndroidVmActivity extends Activity {
       refresh();
     });
     cgBtn.setOnClickListener(v -> {
-      cgFix = !cgFix;
+      nbWait = !nbWait;
       refresh();
     });
     view.setOnClickListener(v -> showScreen(screenBox.getVisibility() != android.view.View.VISIBLE));
@@ -241,7 +242,7 @@ public class AndroidVmActivity extends Activity {
     cpus.setEnabled(!running);
     cpus.setText(ncpus + " 核");
     cgBtn.setEnabled(!running);
-    cgBtn.setText(cgFix ? "分组修复开" : "分组修复关");
+    cgBtn.setText(nbWait ? "读等待开" : "读等待关");
   }
 
   private Button button(String text) {
@@ -370,7 +371,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 41，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 42，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -497,7 +498,7 @@ public class AndroidVmActivity extends Activity {
         "vm.prop.ro.sf.lcd_density=" + GUEST_DPI,
         // 导航栏：模拟器靠这个属性打开（WindowManager 专门给模拟器留的开关，0 = 没有实体键、显示导航栏）
         "vm.prop.qemu.hw.mainkeys=0"));
-    if (!cgFix) cmd.add("cgroup1_cap_nice_migrate=0");
+    if (!nbWait) cmd.add("gfpipe_nonblock_wait=0");
     if (gfxSock != null) {
       cmd.add("goldfish_pipe=" + gfxSock);
       cmd.add("androidboot.opengles.version=196608");
