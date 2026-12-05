@@ -1,0 +1,23 @@
+diff --git a/kernel/cgroup/cgroup-v1.c b/kernel/cgroup/cgroup-v1.c
+index a4337c9b5..24376cddf 100644
+--- a/kernel/cgroup/cgroup-v1.c
++++ b/kernel/cgroup/cgroup-v1.c
+@@ -521,9 +521,17 @@ static ssize_t __cgroup1_procs_write(struct kernfs_open_file *of,
+ 	 */
+ 	cred = of->file->f_cred;
+ 	tcred = get_task_cred(task);
++	/*
++	 * As in the Android common kernel: a task with CAP_SYS_NICE may move
++	 * other users' tasks. system_server (uid 1000, CAP_SYS_NICE) moves
++	 * every app thread between the cpu/cpuset/blkio groups (top-app,
++	 * foreground, background); without this each move fails with EACCES
++	 * and apps stay in whatever group they were forked into.
++	 */
+ 	if (!uid_eq(cred->euid, GLOBAL_ROOT_UID) &&
+ 	    !uid_eq(cred->euid, tcred->uid) &&
+-	    !uid_eq(cred->euid, tcred->suid))
++	    !uid_eq(cred->euid, tcred->suid) &&
++	    !ns_capable(tcred->user_ns, CAP_SYS_NICE))
+ 		ret = -EACCES;
+ 	put_cred(tcred);
+ 	if (ret)

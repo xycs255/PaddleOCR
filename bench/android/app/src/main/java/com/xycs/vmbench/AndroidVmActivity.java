@@ -85,7 +85,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 36");
+    title.setText("虚拟安卓（Android 14）· 版本 37");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -357,7 +357,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 36，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 37，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -696,6 +696,21 @@ public class AndroidVmActivity extends Activity {
           + "print \"最慢的 3 帧：\";print \" \"s1;print \" \"s2;print \" \"s3}}'";
 
   /**
+   * 调度等待：前台应用主线程、它的 RenderThread、surfaceflinger 主线程在滑动期间的
+   * /proc/TID/schedstat（运行时间、在运行队列里等 CPU 的时间、上 CPU 次数，纳秒）。
+   * 「平均每次等」大，说明线程被唤醒后要排很久才轮到（虚拟 CPU 被别的线程占着，或者空闲的虚拟 CPU 醒得慢）。
+   */
+  private static final String SCHED_SNAP =
+      "L=$(pidof $P); for t in $L $(grep -lx RenderThread /proc/$L/task/*/comm 2>/dev/null | cut -d/ -f5) $(pidof surfaceflinger); "
+          + "do echo $t $(cat /proc/$t/comm) $(cat /proc/$t/schedstat); done";
+  private static final String SCHED_DIFF =
+      "echo 调度等待（滑动期间）：; while read t c a w n; do echo $t $c $(cat /proc/$t/schedstat 2>/dev/null); done "
+          + "< /data/local/tmp/vmsched0 > /data/local/tmp/vmsched1; "
+          + "awk 'NR==FNR{a[$1]=$3;w[$1]=$4;n[$1]=$5;next} ($1 in a)&&NF>=5{da=($3-a[$1])/1e6;dw=($4-w[$1])/1e6;dn=$5-n[$1];"
+          + "printf \" %s：运行 %.0f ms，排队等 CPU %.0f ms，上 CPU %d 次，平均每次等 %.2f ms\\n\",$2,da,dw,dn,dn?dw/dn:0}' "
+          + "/data/local/tmp/vmsched0 /data/local/tmp/vmsched1; ";
+
+  /**
    * 测流畅度：清零前台应用的帧统计，等你在虚拟机里滑 10 秒，再把帧统计、各进程 CPU 占用打到日志里。
    * gfxinfo 是应用自己画每一帧的耗时（主线程 + RenderThread），慢帧多说明虚拟机里 CPU 不够快；
    * 帧耗时正常但看着卡，问题就在显示通道（渲染器、合成、送到手机屏幕）。
@@ -708,7 +723,7 @@ public class AndroidVmActivity extends Activity {
     // 滑动期间只记下 /proc/stat 起点。v32 实测滑动时后台跑 top 自己就占了 0.8 个核
     // （虚拟机里每读一个 /proc 文件都是好几次很贵的系统调用），会拖慢被测的桌面，所以 top 改到测完以后
     send(FOCUS_PKG + "dumpsys gfxinfo $P reset >/dev/null 2>&1; dumpsys SurfaceFlinger --timestats -clear -enable >/dev/null 2>&1; "
-        + "head -1 /proc/stat > /data/local/tmp/vmcpu0");
+        + "head -1 /proc/stat > /data/local/tmp/vmcpu0; " + SCHED_SNAP + " > /data/local/tmp/vmsched0");
     VmGfx.stats();  // 清零渲染器统计
     b.setEnabled(false);
     Toast.makeText(this, "开始测：接下来 " + MEASURE_SEC + " 秒请在虚拟机里来回滑动", Toast.LENGTH_LONG).show();
@@ -724,6 +739,8 @@ public class AndroidVmActivity extends Activity {
           + "head -1 /proc/stat | cat /data/local/tmp/vmcpu0 - | awk '{u[NR]=$2+$3;s[NR]=$4+$7+$8;i[NR]=$5;o[NR]=$6} "
           + "END{U=u[2]-u[1];S=s[2]-s[1];I=i[2]-i[1];O=o[2]-o[1];T=U+S+I+O;if(T>0)printf \"滑动期间 CPU：用户态 %d%% 内核态 %d%% 空闲 %d%% 等IO %d%%\\n\",U*100/T,S*100/T,I*100/T,O*100/T}'; "
           + "dumpsys gfxinfo $P framestats | " + FRAMESTATS_AWK + "; "
+          + SCHED_DIFF
+          + "echo 桌面所在的 cgroup：$(grep -E \"cpu,|cpuset|:cpu:\" /proc/$(pidof $P)/cgroup | tr \"\\n\" \" \"); "
           + "dumpsys gfxinfo $P | grep -E \"Total frames|Janky frames|percentile|Number (Missed|Slow|Frozen)|HISTOGRAM\" | grep -v GPU | head -12; "
           + "dumpsys SurfaceFlinger --timestats -dump 2>/dev/null | grep -E \"^(totalFrames|missedFrames|clientCompositionFrames|averageFrameDuration|averageRenderEngineTiming|displayOnTime)\" | head -8; "
           // 测完不再滑动时看 4 秒：这时还占着 CPU 的线程就是在空转的服务（top 自己那一行不用管）

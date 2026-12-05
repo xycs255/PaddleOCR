@@ -126,6 +126,15 @@ v36：时钟退回 250 Hz；虚拟机进程（含各 CPU 线程和客户机进�
 调到 nice -8（启动时临时调高 fork 它的线程，子进程继承）；流畅度结果里「起步」再拆成 vsync 晚到、
 主线程醒来、处理触摸三段，并列出最慢 3 帧各段耗时。
 
+v36 实测 4 核：每帧平均总耗时 26.1 ms（v35 是 31.8），起步 5.9 ms，其中 vsync 晚到 0.8、主线程醒来 4.9、
+处理触摸 0.2；但 50%/90%/95% 帧 23/40/61 ms、10 秒 371 帧，和之前持平。最慢 3 帧（53～55 ms）
+起步都在 20 ms 左右。
+
+v37：内核补丁 0009，cgroup v1 允许有 CAP_SYS_NICE 的进程移动别的用户的线程（和安卓通用内核一样），
+修掉 system_server 一直报的 AddTidToCgroup Permission denied：之前前台应用进不了 top-app 等分组。
+打开 CONFIG_SCHEDSTATS，测流畅度时报桌面主线程、RenderThread、surfaceflinger 被唤醒后排队等 CPU 的时间，
+并打印桌面所在的 cgroup。
+
 ## 进度
 
 | 阶段 | 状态 |
