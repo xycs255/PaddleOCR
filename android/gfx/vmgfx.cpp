@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
@@ -852,6 +853,13 @@ extern "C" int vmgfx_run(const char* addr, int width, int height) {
     }
     gListenFd = lfd;
     logf("在 %s 等虚拟机连接", addr);
+    // 这个线程之后建的线程（渲染器初始化、每条 pipe 的读线程、gfxstream 的 PostWorker 和
+    // 各客户机 GL 线程）都继承它的 nice。调到 -8（和安卓系统的显示合成线程同级），
+    // 手机忙的时候渲染器少排队，客户机等 GL 回包的时间就短
+    if (setpriority(PRIO_PROCESS, 0, -8) == 0)
+        logf("渲染线程优先级：nice %d", getpriority(PRIO_PROCESS, 0));
+    else
+        logf("渲染线程优先级调不了：%s", strerror(errno));
     // 渲染器在第一次有虚拟机连上时才初始化（初始化要几百毫秒，用不上就不做）
     while (true) {
         int fd = accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);

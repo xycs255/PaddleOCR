@@ -85,7 +85,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 35");
+    title.setText("虚拟安卓（Android 14）· 版本 36");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -357,7 +357,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 35，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 36，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -395,6 +395,22 @@ public class AndroidVmActivity extends Activity {
       return bootKernel(kernel, dir, cpio, userdata, gfxSock, net != null ? netSock : null);
     } finally {
       if (net != null) net.destroy();
+    }
+  }
+
+  /** 虚拟机进程和渲染器线程在手机上的 nice 值（安卓的 THREAD_PRIORITY_URGENT_DISPLAY，和系统合成线程一样） */
+  private static final int VM_HOST_NICE = -8;
+
+  /** 读子进程的 nice（/proc/PID/stat 第 19 项）；java.lang.Process 在安卓上的 toString 带 pid */
+  private static String hostNice(Process p) {
+    java.util.regex.Matcher m = java.util.regex.Pattern.compile("pid=(\\d+)").matcher(p.toString());
+    if (!m.find()) return "?";
+    try (BufferedReader r = new BufferedReader(new java.io.FileReader("/proc/" + m.group(1) + "/stat"))) {
+      String st = r.readLine();
+      String[] f = st.substring(st.lastIndexOf(')') + 2).split(" ");
+      return f[16];
+    } catch (Exception e) {
+      return "?";
     }
   }
 
@@ -480,7 +496,26 @@ public class AndroidVmActivity extends Activity {
     pb.redirectErrorStream(true);
     pb.environment().put("TMPDIR", getCacheDir().getPath());
     long t0 = System.nanoTime();
-    Process p = pb.start();
+    // 宿主调度优先级：子进程（虚拟机内核的各 CPU 线程、每个客户机进程对应的宿主进程）都继承
+    // fork 它的线程的 nice 值，所以只在 start() 前后临时把当前线程调高。手机上虚拟机和渲染器
+    // 跟手机自己的后台任务抢 CPU 时，nice 越小分到的时间越多、被唤醒后越早轮到
+    int tid = android.os.Process.myTid();
+    int oldPrio = android.os.Process.getThreadPriority(tid);
+    try {
+      android.os.Process.setThreadPriority(VM_HOST_NICE);
+    } catch (Exception e) {
+      post("注意：调不了虚拟机进程优先级（" + e.getMessage() + "）");
+    }
+    Process p;
+    try {
+      p = pb.start();
+    } finally {
+      try {
+        android.os.Process.setThreadPriority(oldPrio);
+      } catch (Exception ignored) {
+      }
+    }
+    post("宿主调度优先级：虚拟机进程 nice " + hostNice(p) + "（目标 " + VM_HOST_NICE + "）");
     vm = p;
     console = new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8);
     ui.post(() -> {
@@ -643,13 +678,22 @@ public class AndroidVmActivity extends Activity {
       "awk -F, '/^Flags,/{for(i=1;i<=NF;i++)c[$i]=i;h=1;next} "
           + "h&&$1==0{v=$c[\"IntendedVsync\"];A=$c[\"AnimationStart\"];P=$c[\"PerformTraversalsStart\"];Q=$c[\"SyncQueued\"];"
           + "S=$c[\"SyncStart\"];I=$c[\"IssueDrawCommandsStart\"];W=$c[\"SwapBuffers\"];F=$c[\"FrameCompleted\"];"
+          + "V=$c[\"Vsync\"];H=$c[\"HandleInputStart\"];D=$c[\"DequeueBufferDuration\"];"
           // 有的帧某些时间戳是 0 或对不上（没走完整流程），各段都要在 0～1 秒之间才算
           + "if(v<=0||A<v||P<A||Q<P||S<Q||I<S||W<I||F<W||F-v>1e9){bad++;next}"
           + "n++;a+=A-v;b+=P-A;d+=Q-P;w+=S-Q;y+=I-S;x+=W-I;z+=F-W;"
-          + "q+=$c[\"DequeueBufferDuration\"];r+=$c[\"QueueBufferDuration\"];t+=F-v} "
+          + "q+=D;r+=$c[\"QueueBufferDuration\"];t+=F-v;"
+          // 起步再拆三段：vsync 信号晚到（主线程收到的帧时间比计划晚）、主线程醒来、处理触摸事件
+          + "if(V>=v&&H>=V&&A>=H){k++;g1+=V-v;g2+=H-V;g3+=A-H}"
+          // 记下最慢的 3 帧各段耗时，看慢帧卡在哪一段
+          + "T=F-v;o=sprintf(\"%.0f ms（起步 %.1f 动画 %.1f 布局绘制 %.1f 等渲染线程 %.1f 同步上传 %.1f 发绘制指令 %.1f 交换缓冲 %.1f 其中取缓冲 %.1f）\","
+          + "T/1e6,(A-v)/1e6,(P-A)/1e6,(Q-P)/1e6,(S-Q)/1e6,(I-S)/1e6,(W-I)/1e6,(F-W)/1e6,D/1e6);"
+          + "if(T>t1){t3=t2;s3=s2;t2=t1;s2=s1;t1=T;s1=o}else if(T>t2){t3=t2;s3=s2;t2=T;s2=o}else if(T>t3){t3=T;s3=o}} "
           + "END{if(n){m=n*1e6;printf \"逐帧拆分（%d 帧，另有 %d 帧数据不全没算，平均毫秒）：总 %.1f = 起步 %.1f + 动画 %.1f + 布局绘制 %.1f "
           + "+ 等渲染线程 %.1f + 同步上传 %.1f + 发绘制指令 %.1f + 交换缓冲 %.1f（其中取缓冲 %.1f 送缓冲 %.1f）\\n\","
-          + "n,bad,t/m,a/m,b/m,d/m,w/m,y/m,x/m,z/m,q/m,r/m}}'";
+          + "n,bad,t/m,a/m,b/m,d/m,w/m,y/m,x/m,z/m,q/m,r/m;"
+          + "if(k)printf \"起步拆分（%d 帧）：vsync 晚到 %.1f + 主线程醒来 %.1f + 处理触摸 %.1f\\n\",k,g1/k/1e6,g2/k/1e6,g3/k/1e6;"
+          + "print \"最慢的 3 帧：\";print \" \"s1;print \" \"s2;print \" \"s3}}'";
 
   /**
    * 测流畅度：清零前台应用的帧统计，等你在虚拟机里滑 10 秒，再把帧统计、各进程 CPU 占用打到日志里。
