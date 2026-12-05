@@ -49,6 +49,8 @@ probe() {
     # 崩溃缓冲区很小，直接打出来（abort 原因、tombstone 摘要）；完整 logcat 在模拟环境里导出要好几分钟
     echo 'echo ==崩溃==; logcat -d -b crash -v brief | grep -E "Abort message|F libc|F DEBUG.*(pid|Cmdline|signal)" | tail -40; logcat -d -v brief | grep -iE "^[EFW]/.*(hwc|compos|sensor|HostConnection|goldfish|gralloc|EGL)" | tail -40; echo ==崩溃结束=='
     echo 'echo ==探针==; getprop | grep -E "init.svc.(zygote|system_server|servicemanager|surfaceflinger|netd|bpfloader|vold)|boot_completed"; logcat -d -b all -v threadtime > /data/local/tmp/vm-logcat.txt; sync; grep -E " [EF] (netd|Netd|zygote|Zygote|AndroidRuntime|SystemServer|system_server|art|linker|SurfaceFlinger|surfaceflinger|EGL|egl|gralloc|HostConnection|RanchuHwc|DEBUG|libc)" /data/local/tmp/vm-logcat.txt | tail -60; echo ==探针结束=='
+    # 额外探针：工作盘上有 probe-extra.txt 就原样敲进控制台（PROBE_EXTRA=<文件> 时拷进来）
+    [ -f /w/probe-extra.txt ] && cat /w/probe-extra.txt
     sleep \${PROBE_EVERY:-300}
   done
 }
@@ -63,6 +65,7 @@ probe | ./linux mem=\${UML_MEM:-2048M} initrd=/w/vinit.cpio \\
 echo "HOST: UML 退出 \$?"
 RUN
 chmod +x "$D/run.sh"
+[ -n "${PROBE_EXTRA:-}" ] && cp "$PROBE_EXTRA" "$D/probe-extra.txt"
 rm -f "$W/work.img" && mkfs.ext4 -q -d "$D" "$W/work.img" 6G
 
 # 外层 Linux 的 initramfs：busybox + 启动脚本

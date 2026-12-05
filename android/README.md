@@ -15,6 +15,7 @@
 | `kernel/cloud-test.config` | 云端测试备选：单核 + UML 时间旅行（inf-cpu）。实测太慢，没用上 |
 | `gfx/` | 图形通道的主机端：`vmgfx` 把官方渲染器 gfxstream 包起来，提供客户机 pipe 服务（见下面「图形」） |
 | `net/` | 网络：`vmnet`（gvisor-tap-vsock 的用户态网络栈）当带 NAT 的路由器，见下面「网络」 |
+| `kernel/ksu/` | KernelSU（v3.3.1）的 UML 移植：`setup.sh` 拷进内核树并打 `uml.patch`，`ksu.config` 打开它；`KSU=0 build.sh …` 不要 |
 | `build-app.sh` | 把手机版内核（`libumlandroid.so`）、渲染器（`libvmgfx.so`）、网络（`libvmnet.so`）和 `vinit.cpio` 放进测试 App（`bench/android`） |
 
 内核补丁在 `../bench/uml/patches/`（两边共用）。
@@ -201,6 +202,25 @@ v42 结果（读等待开，4 核，开机约 5 分钟后测）：EAGAIN 0 次�
 跑 3316 → 2232 ms，桌面主线程排队 920 → 568 ms，整机空闲 52% → 62%。帧耗时和 v41 持平：326 帧，
 50%/90%/95%/99% 为 21/28/32/61 ms，卡顿帧 6.8%，最慢 3 帧 41～66 ms（帧数少一些主要看滑得多快）。
 每帧平均 24.3 ms 里最大的两块是交换缓冲 10.1（取缓冲 5.4）和起步 6.1（主线程醒来 4.9）。
+
+## KernelSU
+
+内核里编进了 KernelSU v3.3.1（`kernel/ksu/`，和 GitHub Releases 上的管理器 App 同一版，内核报的版本号 32680）。
+
+KSU 官方只支持真机内核，要 kprobes，钩子也按真机 arm64 的寄存器结构写。UML 两样都不一样，移植做了这些：
+
+- **系统调用钩子**（`hook/um/syscall_hook.c`）：真机的系统调用表每项收一个 `pt_regs`，UML 的表是直接收六个参数的 `sys_*`。
+  这里做一层转接：KSU 看到的表照旧按 `pt_regs` 调，挂钩的那一项在 UML 表里换成转接函数。
+  「特定进程的特定系统调用转给 KSU」照搬官方做法：`sys_enter` 跟踪点改调用号，转到表里一个空位上的分发函数。
+- **seccomp 顺序**（`bench/uml/patches/0014`）：UML 原来先跑跟踪点、后查 seccomp，跟踪点改过的调用号会被 seccomp 当成未知调用，
+  装了 seccomp 白名单的 App（所有普通 App）会被杀掉。改成和真机一样：ptrace → seccomp → 跟踪点。
+- **kprobes**：UML 没有。KSU 用它挂 `reboot`（管理器拿驱动句柄的入口），改成直接挂 reboot 系统调用；
+  开机按音量键进安全模式那个先不要。
+- **改只读内存**（`hook/um/patch_memory.c`）：系统调用表和 LSM 表在只读段，临时 mprotect 成可写再改回去。
+- 打开 `CONFIG_KALLSYMS_ALL`：KSU 运行时按名字查几个数据符号。
+
+`kernel/ksu/ksutest.c` 是自检程序：走管理器的同一条路拿驱动句柄、读版本号。云端测试时用
+`PROBE_EXTRA=<文件> tools/qemu-test.sh …` 经控制台传进虚拟机运行。
 
 ## 进度
 

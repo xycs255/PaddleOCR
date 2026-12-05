@@ -31,6 +31,11 @@ fi
 test "$(git -C "$SRC" rev-parse --short=12 HEAD)" = "$COMMIT" || { echo "分支已更新，和钉住的提交不同"; exit 1; }
 git -C "$SRC" checkout -q -- . && git -C "$SRC" clean -fdq  # 补丁会新建文件，先清掉上次的
 for p in "$UML"/patches/*.patch; do git -C "$SRC" apply "$p"; done
+# KernelSU（KSU=0 不要）：拷进 drivers/kernelsu 并打 UML 移植补丁，见 ksu/setup.sh
+KSUVER=()
+if [ "${KSU:-1}" = 1 ]; then
+  KSUVER=("$("$HERE/ksu/setup.sh" "$SRC" "${UML_WORK:-$UML/.work}")")
+fi
 
 frags="$HERE/android.config"
 case "$flavor" in
@@ -39,8 +44,9 @@ case "$flavor" in
   bionic) triple=aarch64-linux-android30; llvm="$NB/"; strip="$NB/llvm-strip" ;;
   *) echo "用法：$0 glibc|bionic|test"; exit 1 ;;
 esac
+[ "${KSU:-1}" = 1 ] && frags="$frags $HERE/ksu/ksu.config"
 B="${UML_WORK:-$UML/.work}/android-$flavor"
-kmake() { make -C "$SRC" O="$B" ARCH=um SUBARCH=arm64 LLVM="$llvm" CLANG_TARGET_FLAGS_arm64="$triple" "$STUB" "$@"; }
+kmake() { make -C "$SRC" O="$B" ARCH=um SUBARCH=arm64 LLVM="$llvm" CLANG_TARGET_FLAGS_arm64="$triple" "$STUB" "${KSUVER[@]}" "$@"; }
 
 kmake defconfig >/dev/null
 "$SRC/scripts/kconfig/merge_config.sh" -m -O "$B" "$B/.config" $frags >/dev/null
