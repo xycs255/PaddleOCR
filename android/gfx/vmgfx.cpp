@@ -44,6 +44,7 @@
 #include <vector>
 
 #include "gfxstream/host/features.h"
+#include "vmgfx_opnames.h"
 #include "render-utils/RenderChannel.h"
 #include "render-utils/RenderLib.h"
 #include "render-utils/Renderer.h"
@@ -170,6 +171,13 @@ struct GlStats {
     std::atomic<uint64_t> since{0};
 };
 GlStats gStats;
+
+// 每种 GL 调用引起的往返（v45）：客户机停下来等主机回话之前发的最后一条指令，就是要回话的那个调用。
+// 按指令号记次数和主机耗时，看每帧的往返都花在哪些调用上（glGet*、rcCreateSyncKHR……）
+constexpr uint32_t kMaxOp = 10100;
+std::atomic<uint32_t> gOpTurns[kMaxOp];
+std::atomic<uint64_t> gOpHostNs[kMaxOp];
+std::atomic<uint64_t> gOpBadStreams{0};
 
 int histBucket(uint64_t d) {
     static const uint64_t edges[5] = {100000, 300000, 1000000, 3000000, 10000000};
@@ -324,6 +332,7 @@ class OpenglesPipe : public Pipe {
             }
         }
         mLastIn = now;
+        parseOps(reinterpret_cast<const uint8_t*>(data), len);
         gfxstream::RenderChannel::Buffer buf;
         buf.resize_noinit(len);
         memcpy(buf.data(), data, len);
@@ -336,6 +345,44 @@ class OpenglesPipe : public Pipe {
     }
 
   private:
+    // 指令流：开头 4 字节标志，之后每条指令是「指令号 u32 + 总长 u32（含这 8 字节）+ 参数」
+    void parseOps(const uint8_t* p, size_t len) {
+        while (len > 0 && !mBad) {
+            if (mFlagsLeft) {
+                size_t k = std::min(len, (size_t)mFlagsLeft);
+                mFlagsLeft -= k;
+                p += k;
+                len -= k;
+                continue;
+            }
+            if (mSkip) {
+                size_t k = std::min<uint64_t>(len, mSkip);
+                mSkip -= k;
+                p += k;
+                len -= k;
+                continue;
+            }
+            size_t k = std::min(len, (size_t)(8 - mHdrLen));
+            memcpy(mHdr + mHdrLen, p, k);
+            mHdrLen += k;
+            p += k;
+            len -= k;
+            if (mHdrLen < 8) break;
+            uint32_t op, size;
+            memcpy(&op, mHdr, 4);
+            memcpy(&size, mHdr + 4, 4);
+            mHdrLen = 0;
+            if (size < 8 || size > (256u << 20) || op >= kMaxOp) {
+                mBad = true;  // 对不上就不再解析这条 pipe（只影响统计）
+                gOpBadStreams++;
+                mLastOp = 0;
+                break;
+            }
+            mLastOp = op;
+            mSkip = size - 8;
+        }
+    }
+
     void readLoop() {
         while (true) {
             gfxstream::RenderChannel::Buffer buf;
@@ -353,6 +400,11 @@ class OpenglesPipe : public Pipe {
                 if (now - in > 1000000) gStats.hostSlow++;
                 gStats.hostHist[histBucket(now - in)]++;
                 atomicMax(gStats.hostMax, now - in);
+                uint32_t op = mLastOp.load();
+                if (op && op < kMaxOp) {
+                    gOpTurns[op]++;
+                    gOpHostNs[op] += now - in;
+                }
             }
             if (!mOut->send(buf.data(), buf.size())) break;
             gStats.outMsgs++;
@@ -362,6 +414,12 @@ class OpenglesPipe : public Pipe {
     }
 
     std::atomic<uint64_t> mLastIn{0}, mLastOut{0};
+    std::atomic<uint32_t> mLastOp{0};
+    uint32_t mFlagsLeft = 4;
+    uint64_t mSkip = 0;
+    uint8_t mHdr[8];
+    uint32_t mHdrLen = 0;
+    bool mBad = false;
     gfxstream::RenderChannelPtr mChannel;
     std::thread mReader;
 };
@@ -958,7 +1016,7 @@ extern "C" int vmgfx_stats(char* out, int size) {
                     (unsigned long long)h[0], (unsigned long long)h[1], (unsigned long long)h[2],
                     (unsigned long long)h[3], (unsigned long long)h[4], (unsigned long long)h[5]);
     if (n < 0 || n >= size) return n;
-    return n + snprintf(out + n, size - n,
+    n += snprintf(out + n, size - n,
                     "；主机耗时分布 <0.1ms %llu、<0.3ms %llu、<1ms %llu、<3ms %llu、<10ms %llu、≥10ms %llu，最长 %.1f ms"
                     "；栅栏放行 %llu 次，平均 %.2f ms，最长 %.1f ms，分布 <1ms %llu、<3ms %llu、<10ms %llu、≥10ms %llu",
                     (unsigned long long)hh[0], (unsigned long long)hh[1], (unsigned long long)hh[2],
@@ -966,4 +1024,31 @@ extern "C" int vmgfx_stats(char* out, int size) {
                     (unsigned long long)fN, fN ? fNs / 1e6 / fN : 0.0, fMax / 1e6,
                     (unsigned long long)fh[0], (unsigned long long)fh[1], (unsigned long long)fh[2],
                     (unsigned long long)fh[3]);
+    if (n < 0 || n >= size) return n;
+    // 引起往返最多的调用
+    std::vector<std::pair<uint32_t, uint32_t>> ops;
+    uint64_t opNs[kMaxOp];
+    for (uint32_t i = 0; i < kMaxOp; i++) {
+        uint32_t c = gOpTurns[i].exchange(0);
+        opNs[i] = gOpHostNs[i].exchange(0);
+        if (c) ops.push_back({c, i});
+    }
+    std::sort(ops.begin(), ops.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    n += snprintf(out + n, size - n, "；往返最多的调用（次数/主机平均 ms）：");
+    for (size_t i = 0; i < ops.size() && i < 14 && n < size; i++) {
+        uint32_t op = ops[i].second;
+        const char* name = nullptr;
+        for (const auto& e : kVmgfxOpNames)
+            if (e.op == op) name = e.name;
+        char tmp[16];
+        if (!name) {
+            snprintf(tmp, sizeof(tmp), "#%u", op);
+            name = tmp;
+        }
+        n += snprintf(out + n, size - n, "%s%s %u/%.2f", i ? "、" : "", name, ops[i].first,
+                      opNs[op] / 1e6 / ops[i].first);
+    }
+    uint64_t bad = gOpBadStreams.exchange(0);
+    if (bad && n < size) n += snprintf(out + n, size - n, "（%llu 条 pipe 指令流解析不了没算）", (unsigned long long)bad);
+    return n;
 }
