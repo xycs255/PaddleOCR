@@ -1,8 +1,8 @@
 diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
-index 826cf9fff..4a356047f 100644
+index 826cf9fff..35c14e733 100644
 --- a/arch/um/include/shared/os.h
 +++ b/arch/um/include/shared/os.h
-@@ -211,6 +211,25 @@ extern int os_protect_memory(void *addr, unsigned long len,
+@@ -211,6 +211,29 @@ extern int os_protect_memory(void *addr, unsigned long len,
  extern int os_unmap_memory(void *addr, int len);
  extern int os_share_image(unsigned long start, unsigned long len, int fd);
  extern int os_share_image_check(volatile unsigned long *word);
@@ -18,6 +18,10 @@ index 826cf9fff..4a356047f 100644
 +extern int os_cohost_pool_start(struct os_cohost_pool *pool, void *stack_top);
 +extern int os_cohost_pool_lend(struct os_cohost_pool *pool, int cpu, int (*fn)(void *), void *arg);
 +extern int os_cohost_init(void);
++extern int os_cohost_sigsys_test(unsigned long guest_top, unsigned long guest_code,
++			  long (*kernel)(long, long, long, long, long, long, long),
++			  int rounds, long *guest_result, long *host_result,
++			  unsigned long long *ns_trap, unsigned long long *ns_host);
 +extern void os_set_curr_cpu(int cpu);
 +extern void os_cohost_pool_stop(struct os_cohost_pool *pool);
 +extern unsigned long long os_cohost_now_ns(void);
@@ -43,10 +47,10 @@ index de2b71d35..4d7c80212 100644
  obj-$(CONFIG_GPROF)	+= gprof_syms.o
 diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
 new file mode 100644
-index 000000000..8716477b6
+index 000000000..b4ff7892e
 --- /dev/null
 +++ b/arch/um/kernel/cohost_test.c
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,252 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * cohost_test=<n>: boot-time test of co-hosted step C1.3 (see
@@ -70,6 +74,8 @@ index 000000000..8716477b6
 +#include <linux/string.h>
 +#include <linux/smp.h>
 +#include <asm/sections.h>
++#include <asm/syscall.h>
++#include <asm/unistd.h>
 +#include <as-layout.h>
 +#include <os.h>
 +
@@ -167,6 +173,62 @@ index 000000000..8716477b6
 +	kfree(pool);
 +}
 +
++/*
++ * C1.5a: guest-style code in the borrower does svc; an in-process seccomp
++ * filter turns it into SIGSYS and the handler calls the kernel's syscall
++ * table as the borrowed task. Only id-type syscalls here: the borrowed task
++ * (kernel_init) has no user address space to copy arguments through.
++ */
++struct sigsys_res {
++	long guest, host;
++	unsigned long long ns_trap, ns_host;
++	int err;
++};
++
++static long cohost_kernel_sys(long nr, long a0, long a1, long a2, long a3,
++			      long a4, long a5)
++{
++	if (nr != __NR_getpid && nr != __NR_gettid)
++		return -ENOSYS;
++	return sys_call_table[nr](a0, a1, a2, a3, a4, a5);
++}
++
++static int borrowed_sigsys(void *p)
++{
++	struct sigsys_res *r = p;
++
++	/* Guest code below the kernel image: trap; image, libc, vDSO: pass. */
++	r->err = os_cohost_sigsys_test((unsigned long) __binary_start,
++				       0x10000000, cohost_kernel_sys, 2000,
++				       &r->guest, &r->host,
++				       &r->ns_trap, &r->ns_host);
++	return 0;
++}
++
++static void __init cohost_sigsys_test(struct page *stack)
++{
++	unsigned long long t0, t1, t2;
++	struct sigsys_res *r;
++	unsigned long flags, errno_at;
++	int host_pid, err;
++	volatile int *done;
++
++	r = kzalloc(sizeof(*r) + sizeof(int), GFP_KERNEL);
++	if (!r)
++		return;
++	done = (volatile int *) (r + 1);
++	local_irq_save(flags);
++	err = os_cohost_lend(smp_processor_id(), page_address(stack) +
++			     (PAGE_SIZE << BORROW_STACK_ORDER), borrowed_sigsys, r,
++			     done, &host_pid, &t0, &t1, &t2, &errno_at);
++	local_irq_restore(flags);
++	pr_info("cohost_test: guest svc -> SIGSYS -> kernel: getpid %ld (task %d, borrower host pid %ld), "
++		"%llu ns per call; plain host getpid %llu ns; err %d/%d\n",
++		r->guest, task_tgid_nr(current), r->host, r->ns_trap, r->ns_host,
++		err, r->err);
++	kfree(r);
++}
++
 +static int __init cohost_test(void)
 +{
 +	unsigned long long spawn = 0, total = 0, spawn_min = ~0ULL;
@@ -233,6 +295,7 @@ index 000000000..8716477b6
 +			"lend round trip avg %llu us\n",
 +			spawn / i / 1000, spawn_min / 1000, total / i / 1000);
 +	cohost_pool_test();
++	cohost_sigsys_test(stack);
 +out:
 +	if (stack)
 +		__free_pages(stack, BORROW_STACK_ORDER);
@@ -264,10 +327,10 @@ index f8d672d57..4d2b4146a 100644
  
 diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 new file mode 100644
-index 000000000..0f1921464
+index 000000000..baefb1d33
 --- /dev/null
 +++ b/arch/um/os-Linux/cohost.c
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,423 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Co-hosted mode, step C1.3 (android/docs/cohost.md): lend a CPU to another
@@ -307,6 +370,15 @@ index 000000000..0f1921464
 +#include <sys/syscall.h>
 +#include <sys/wait.h>
 +#include <linux/futex.h>
++#include <sys/mman.h>
++#include <sys/prctl.h>
++#include <sys/ucontext.h>
++#include <linux/filter.h>
++#include <linux/seccomp.h>
++
++#ifndef MAP_FIXED_NOREPLACE
++#define MAP_FIXED_NOREPLACE 0x100000
++#endif
 +#include <os.h>
 +
 +#ifdef __aarch64__
@@ -587,6 +659,100 @@ index 000000000..0f1921464
 +unsigned long long os_cohost_now_ns(void)
 +{
 +	return mono_ns();
++}
++
++/*
++ * C1.5a: the fallback way into the kernel, inside a borrower. A few
++ * instructions of guest-style code at a guest address do `svc #0`; a
++ * seccomp filter in this process turns every syscall whose instruction
++ * pointer is below `guest_top` into SIGSYS, and the handler -- in this same
++ * process -- calls into the kernel's syscall table as the borrowed task.
++ * Syscalls from anywhere else (the kernel image, libc, the host vDSO) pass.
++ *
++ * Runs inside a borrower only: the filter and the handler die with it.
++ */
++
++static long (*sigsys_kernel)(long nr, long a0, long a1, long a2, long a3,
++			     long a4, long a5);
++static volatile unsigned long sigsys_count;
++
++static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
++{
++	ucontext_t *uc = ucv;
++	unsigned long long *r = (unsigned long long *) uc->uc_mcontext.regs;
++
++	/* pc already points past the svc */
++	r[0] = sigsys_kernel(r[8], r[0], r[1], r[2], r[3], r[4], r[5]);
++	sigsys_count++;
++}
++
++int os_cohost_sigsys_test(unsigned long guest_top, unsigned long guest_code,
++			  long (*kernel)(long, long, long, long, long, long, long),
++			  int rounds, long *guest_result, long *host_result,
++			  unsigned long long *ns_trap, unsigned long long *ns_host)
++{
++#ifdef __aarch64__
++	static const unsigned int code[] = {
++		0xd2801588,	/* mov x8, #172 (getpid) */
++		0xd4000001,	/* svc #0 */
++		0xd65f03c0,	/* ret */
++	};
++	/* trap if instruction_pointer < guest_top; seccomp_data's ip is at
++	 * offset 8, little-endian: high word at 12, low word at 8. */
++	struct sock_filter f[] = {
++		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 12),
++		BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, guest_top >> 32, 4, 0),
++		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, guest_top >> 32, 0, 2),
++		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 8),
++		BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, (unsigned int) guest_top, 1, 0),
++		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
++		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
++	};
++	struct sock_fprog prog = { sizeof(f) / sizeof(f[0]), f };
++	struct sigaction sa = { 0 };
++	sigset_t sys;
++	long (*guest_getpid)(void);
++	unsigned long long t0;
++	void *p;
++	int i;
++
++	sigsys_kernel = kernel;
++	sa.sa_sigaction = sigsys_handler;
++	sa.sa_flags = SA_SIGINFO;
++	sigfillset(&sa.sa_mask);
++	if (sigaction(SIGSYS, &sa, NULL) < 0)
++		return -errno;
++	sigemptyset(&sys);
++	sigaddset(&sys, SIGSYS);
++	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &sys, NULL, _NSIG / 8);
++
++	p = mmap((void *) guest_code, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
++		 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++	if (p == MAP_FAILED)
++		return -errno;
++	__builtin_memcpy(p, code, sizeof(code));
++	__builtin___clear_cache((char *) p, (char *) p + sizeof(code));
++	guest_getpid = (long (*)(void)) p;
++
++	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
++	    syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) < 0)
++		return -errno;
++
++	*guest_result = guest_getpid();
++	*host_result = syscall(__NR_getpid);
++
++	t0 = mono_ns();
++	for (i = 0; i < rounds; i++)
++		guest_getpid();
++	*ns_trap = (mono_ns() - t0) / rounds;
++	t0 = mono_ns();
++	for (i = 0; i < rounds; i++)
++		syscall(__NR_getpid);
++	*ns_host = (mono_ns() - t0) / rounds;
++	return sigsys_count == (unsigned long) rounds + 1 ? 0 : -EIO;
++#else
++	return -ENOSYS;
++#endif
 +}
 diff --git a/arch/um/os-Linux/smp.c b/arch/um/os-Linux/smp.c
 index 18d3858a7..f7f233e9f 100644
