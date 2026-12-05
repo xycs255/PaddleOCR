@@ -84,6 +84,13 @@ public class AndroidVmActivity extends Activity {
   // 测流畅度：准备命令跑完（控制台出现开始标记）才开始 10 秒计时
   private volatile Runnable swipeStart;
   private Button cgBtn;
+  /**
+   * 测流畅度时由 App 自己滑（v47）：每次手势一样（横向翻页 300 ms、停 450 ms、反方向再来），
+   * 结果才能直接比较。v46 两次手动测里桌面有 2.2 秒和 4.6 秒没在滑，帧数差一大截却不是因为变慢。
+   */
+  private boolean autoSwipe = true;
+  private Button autoBtn;
+  private volatile boolean swiping;
   private Writer logFile;
 
   @Override
@@ -98,7 +105,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 46");
+    title.setText("虚拟安卓（Android 14）· 版本 47");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -121,6 +128,8 @@ public class AndroidVmActivity extends Activity {
     row1.addView(stop);
     cgBtn = button("");
     row1.addView(cgBtn);
+    autoBtn = button("");
+    row1.addView(autoBtn);
     root.addView(row1);
     LinearLayout row2 = new LinearLayout(this);
     cpus = button("");
@@ -217,6 +226,10 @@ public class AndroidVmActivity extends Activity {
       trace = !trace;
       refresh();
     });
+    autoBtn.setOnClickListener(v -> {
+      autoSwipe = !autoSwipe;
+      refresh();
+    });
     view.setOnClickListener(v -> showScreen(screenBox.getVisibility() != android.view.View.VISIBLE));
     send.setOnClickListener(v -> sendCommand());
     input.setOnEditorActionListener((v, id, ev) -> {
@@ -258,6 +271,7 @@ public class AndroidVmActivity extends Activity {
     cpus.setEnabled(!running);
     cpus.setText(ncpus + " 核");
     cgBtn.setText(trace ? "跟踪开" : "跟踪关");
+    autoBtn.setText(autoSwipe ? "自动滑" : "手动滑");
     asyncBtn.setEnabled(!running);
     asyncBtn.setText(GFX_MODE_BTN[gfxMode]);
   }
@@ -397,7 +411,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 46，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 47，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -851,7 +865,8 @@ public class AndroidVmActivity extends Activity {
         + "echo ==开始$(echo 滑动)==");
     b.setEnabled(false);
     b.setText("准备中");
-    Toast.makeText(this, "准备中（约 5 秒），按钮变成「滑动 10」再开始来回滑", Toast.LENGTH_LONG).show();
+    Toast.makeText(this, autoSwipe ? "准备中（约 5 秒），之后 App 自己滑 10 秒，别碰虚拟机屏幕"
+        : "准备中（约 5 秒），按钮变成「滑动 10」再开始来回滑", Toast.LENGTH_LONG).show();
     Runnable go = () -> startSwipe(b);
     swipeStart = go;
     // 万一没等到标记（比如控制台被别的输出卡住），20 秒后照样开始
@@ -863,9 +878,48 @@ public class AndroidVmActivity extends Activity {
     }, 20000);
   }
 
+  /** 自动滑动：横向拖 300 ms（每 8 ms 一个点），停 450 ms，换方向再来，直到时间用完。 */
+  private void runAutoSwipe(long durationMs) {
+    swiping = true;
+    Thread t = new Thread(() -> {
+      long t0 = android.os.SystemClock.uptimeMillis();
+      boolean left = true;
+      int gestures = 0;
+      try {
+        while (swiping && android.os.SystemClock.uptimeMillis() - t0 < durationMs - 400) {
+          float from = left ? 0.8f : 0.2f, to = left ? 0.2f : 0.8f, y = 0.45f;
+          VmScreen.synthTouch(0, from, y);
+          long g0 = android.os.SystemClock.uptimeMillis();
+          while (true) {
+            Thread.sleep(8);
+            long e = android.os.SystemClock.uptimeMillis() - g0;
+            if (e >= 300) break;
+            VmScreen.synthTouch(1, from + (to - from) * e / 300f, y);
+          }
+          VmScreen.synthTouch(1, to, y);
+          VmScreen.synthTouch(2, to, y);
+          gestures++;
+          left = !left;
+          Thread.sleep(450);
+        }
+      } catch (InterruptedException ignored) {
+        VmScreen.synthTouch(2, 0.5f, 0.45f);
+      }
+      swiping = false;
+      post("自动滑动：" + gestures + " 次翻页手势");
+      writeLog("自动滑动：" + gestures + " 次翻页手势");
+    }, "auto-swipe");
+    t.start();
+  }
+
   private void startSwipe(Button b) {
     VmGfx.stats();  // 清零渲染器统计
-    Toast.makeText(this, "开始测：接下来 " + MEASURE_SEC + " 秒请在虚拟机里来回滑动", Toast.LENGTH_SHORT).show();
+    if (autoSwipe) {
+      runAutoSwipe(MEASURE_SEC * 1000L);
+      Toast.makeText(this, "开始测：App 自动来回翻页 " + MEASURE_SEC + " 秒，别碰屏幕", Toast.LENGTH_SHORT).show();
+    } else {
+      Toast.makeText(this, "开始测：接下来 " + MEASURE_SEC + " 秒请在虚拟机里来回滑动", Toast.LENGTH_SHORT).show();
+    }
     for (int i = MEASURE_SEC; i > 0; i--) {
       int left = i;
       ui.postDelayed(() -> b.setText("滑动 " + left), (MEASURE_SEC - i) * 1000L);

@@ -108,6 +108,32 @@ final class VmScreen extends SurfaceView implements SurfaceHolder.Callback {
     return true;
   }
 
+  private static int synthTrackingId = 0x8000;
+
+  /**
+   * App 自己合成一个手指（测流畅度的自动滑动，v47）：phase 0 按下、1 移动、2 抬起；x、y 是 0..1 的屏幕比例。
+   * 用最后一个槽位，和真手指（从槽位 0 开始）分开。
+   */
+  static void synthTouch(int phase, float x, float y) {
+    int slot = SLOTS - 1;
+    int[] k = new int[3 * 8];
+    int n = 0;
+    k[n * 3] = EV_ABS; k[n * 3 + 1] = ABS_MT_SLOT; k[n * 3 + 2] = slot; n++;
+    if (phase == 0) {
+      k[n * 3] = EV_ABS; k[n * 3 + 1] = ABS_MT_TRACKING_ID; k[n * 3 + 2] = synthTrackingId++ & 0xffff; n++;
+    }
+    if (phase == 2) {
+      k[n * 3] = EV_ABS; k[n * 3 + 1] = ABS_MT_TRACKING_ID; k[n * 3 + 2] = -1; n++;
+      k[n * 3] = EV_KEY; k[n * 3 + 1] = BTN_TOUCH; k[n * 3 + 2] = 0; n++;
+    } else {
+      k[n * 3] = EV_ABS; k[n * 3 + 1] = ABS_MT_POSITION_X; k[n * 3 + 2] = Math.round(Math.max(0f, Math.min(1f, x)) * MAX); n++;
+      k[n * 3] = EV_ABS; k[n * 3 + 1] = ABS_MT_POSITION_Y; k[n * 3 + 2] = Math.round(Math.max(0f, Math.min(1f, y)) * MAX); n++;
+      if (phase == 0) { k[n * 3] = EV_KEY; k[n * 3 + 1] = BTN_TOUCH; k[n * 3 + 2] = 1; n++; }
+    }
+    k[n * 3] = EV_SYN; k[n * 3 + 1] = SYN_REPORT; k[n * 3 + 2] = 0; n++;
+    VmGfx.input(k, n);
+  }
+
   /** 按一下虚拟机的按键（返回、主页、最近任务、电源）。 */
   static void pressKey(int code) {
     int[] k = {EV_KEY, code, 1, EV_SYN, SYN_REPORT, 0, EV_KEY, code, 0, EV_SYN, SYN_REPORT, 0};
