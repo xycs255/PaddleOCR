@@ -561,7 +561,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 54，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 " + BuildConfigVersion() + "，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);

@@ -216,7 +216,8 @@ KSU 官方只支持真机内核，要 kprobes，钩子也按真机 arm64 的寄�
 - **seccomp 顺序**（`bench/uml/patches/0014`）：UML 原来先跑跟踪点、后查 seccomp，跟踪点改过的调用号会被 seccomp 当成未知调用，
   装了 seccomp 白名单的 App（所有普通 App）会被杀掉。改成和真机一样：ptrace → seccomp → 跟踪点。
 - **kprobes**：UML 没有。KSU 用它挂 `reboot`（管理器拿驱动句柄的入口），改成直接挂 reboot 系统调用；
-  开机按音量键进安全模式那个先不要。
+  开机按音量下键进安全模式改用 `input_handler`（只认 KEY_VOLUMEDOWN，开机阶段结束就注销），
+  App 把手机的音量键转给虚拟机（v55 起）。
 - **改只读内存**（`hook/um/patch_memory.c`）：系统调用表和 LSM 表在只读段，临时 mprotect 成可写再改回去。
 - 打开 `CONFIG_KALLSYMS_ALL`：KSU 运行时按名字查几个数据符号。
 
@@ -234,7 +235,29 @@ KSU 官方只支持真机内核，要 kprobes，钩子也按真机 arm64 的寄�
 | `nova` | SukiSU-Nova/SukiSU-Nova v3.0.0 | `com.sukisu.nova` | `uml-nova.patch`（同一套移植；cpu_spoof 的 arm64 寄存器部分在 UML 上跳过；版本号钉死，编译时不联网） |
 
 模块用到很多没导出的内核符号，编的时候 modpost 只警告（`KBUILD_MODPOST_WARN=1`），加载时 ksuinit 按 `/proc/kallsyms` 补上，
-这和官方 GKI 的 LKM 一样。Nova 的 KPM（KernelPatch 模块，要真 arm64 内核）和 preinit（要导出内核头文件）没编。
+这和官方 GKI 的 LKM 一样。
+
+Nova 的另外几样（v55 起）：
+
+- **KPM**：内核里编进 KernelPatch（SukiSU 的分支，`kernel/kp/`，见下面「KernelPatch」），
+  `uml-nova-kpm.patch` 让 Nova 的 KPM 桥在 UML 上调内核导出的 `kpuml_sukisu_call`。
+  App 里带了 KernelPatch 自带的 4 个示例 KPM（`demo-*.kpm`），管理器的 KPM 页可以直接加载。
+  `kernel/kp/test/kpmtest.c` 是自检程序（和管理器走同一个 ioctl）。
+- **preinit**：模块要内核的 UAPI 头文件（`usr/include`），UML 没法 `headers_install`，`build.sh` 用 arm64 的
+  `make headers` 拷过来；runner 在 `/system/bin/init selinux_setup` 那一步接管，跑完再交回真 init。
+- **CPU 伪装**：`/proc/cpuinfo` 按真机 arm64 的格式输出（MIDR、BogoMIPS 抄宿主的，`bench/uml/patches/0017`），
+  Nova 的 CPU_SPOOF 扩展调内核导出的 `um_arm64_spoof_cpu` 改它。
+
+#### KernelPatch
+
+KernelPatch 原本是贴在真 arm64 内核镜像上的。这里把它不依赖 libc 地编成一个目标文件（`kernel/kp/build-blob.sh`，
+符号统一加 `kpumlkp_` 前缀），链进 UML 内核，内核里的 `kpuml.c` 在 `late_initcall` 时把它需要的东西（查符号、printk、
+改代码段、当前任务等）一次交给它（`kpuml_ops`）。KPM 里的特权指令在加载时改写。改动在 `kernel/kp/patches/kp-uml.patch`：
+
+- 判断「坏地址」原来要求最高位是 1（真内核地址），UML 的内核地址在 0x60000000 附近，改成只拒绝低地址和错误码。
+- 手机版内核链的是 bionic，和 libc 重名的内核函数被改名成 `kernel_<名>`（`arch/arm64/um/bionic-syms.redef`），
+  不带前缀的是 bionic 的。KP 和 KPM 按名字找内核函数（比如 `snprintf`）时先找 `kernel_<名>`，
+  否则会调到 libc 的版本（v55 在手机上就是这样崩的，见下面 v56）。
 
 安装流程和真手机一样，App 当 bootloader：
 
@@ -248,9 +271,9 @@ KSU 官方只支持真机内核，要 kprobes，钩子也按真机 arm64 的寄�
 - **重启**（`bench/uml/patches/0015`）：UML 重启时原本原地重新执行自己（用同一个 initrd 文件），刷完 init_boot 不生效。
   内核参数 `reboot_exit` 让它改成退出码 99，App 重新读 init_boot 再开机（连续 3 次开机不到 2 分钟就重启则停下）。
 
-管理器的「直接安装」在这个内核上过不了：ksud 判断 GKI 用的是版本号第三位（`version.2 > 5`），7.2.0 是 0。
-所以首次安装和更新用「选择一个文件」修补 + App 刷入，或 App 的「一键安装」（在虚拟机里用管理器自带的 ksud
-`boot-patch -b /dev/block/by-name/init_boot --flash -m <对应的 kernelsu.ko>`，给了 `-b` 就不做这个检查）。
+管理器的「直接安装」：ksud 判断 GKI 用的是版本号（第三位要大于 5，还要带 `-androidNN`），
+所以内核版本写成 GKI 的格式 `7.2.99-rc4-android14-vm`，直接安装就能用（云端验证过官方和 Nova 两家）。
+App 的「一键安装」（在虚拟机里用管理器自带的 ksud `boot-patch -b /dev/block/by-name/init_boot --flash -m <kernelsu.ko>`）也还在。
 
 云端测试：`tools/qemu-test.sh` 也按这个结构跑（init_boot 分区、每次开机取 ramdisk、`BOOTS=<次数>` 允许虚拟机里重启），
 `INIT_BOOT=<镜像>` 直接用修补好的镜像开机。
@@ -398,3 +421,16 @@ App 把文件拷进自己的 `files/vmshare/`，虚拟机里用 hostfs 挂到 `/
 
 手机上 KernelSU 管理器 v3.3.1（用「导入 APK」装的）显示 Working、版本 32680-5、GKI（内置）模式。
 v50：全屏时把主题自带的标题栏也藏掉（v49 漏了，盖住虚拟机状态栏）。
+
+### v55：KPM、preinit、安全模式、CPU 伪装
+
+见上面「KernelSU」。云端验证：直接安装两家都刷入成功、重启后加载；KernelPatch 的两个钩子装好（`rc: 0`）；
+Nova 的 preinit runner 在 `selinux_setup` 接管后正常交回 init；安全模式的按键处理器注册成功；`/proc/cpuinfo` 是 arm64 格式。
+
+### v56：修 v55 装了 Nova 后开机崩溃
+
+手机上：装 Nova 的模块后，开机到 `ksud post-fs-data` 时内核崩溃（`__strlen_chk`，地址 0x18）。
+ksud 开机时问 KPM 版本，KernelPatch 用 `snprintf` 拼版本号，而它按名字找到的是 bionic 的 `snprintf`（内核自己的那个改名成了
+`kernel_snprintf`）。云端用的是 glibc 版内核（不改名）、也没有 ksud，所以没测出来。
+改成按名字找内核函数时先找 `kernel_<名>`（见「KernelPatch」）。另外：日志开头的 App 版本号改成读安装包的，不再写死。
+

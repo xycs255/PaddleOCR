@@ -225,6 +225,35 @@ static void kpuml_fill_offsets(struct kpuml_offsets *o)
 	o->stack_end_offset = 0; /* 栈向下长，end_of_stack(task) = task->stack */
 }
 
+/*
+ * 链 bionic 的内核里，和 libc 重名的内核函数在目标文件上被改名成 kernel_<名>
+ * （arch/arm64/um/bionic-syms.redef + link-vmlinux.sh），不带前缀的名字是 bionic 自己的：
+ * kallsyms_lookup_name("snprintf") 拿到的是 libc 的 snprintf，KP 拿它格式化
+ * （KPM VERSION 的 "%u (%s)"）会在 __strlen_chk 里崩。KP 和 KPM 按名字找内核函数时，
+ * 先看有没有 kernel_<名>。glibc 版不改名，这些名字本来就只有一份。
+ * 例外：下面这些是内核里本来就同时有 X 和 kernel_X 的两个不同函数（glibc 版里也成对），不能跳。
+ */
+static const char *const kpuml_name_pairs[] = {
+	"add_sysfs_param", "attr_group", "param_lock", "read_file", "sock_shutdown", "thread",
+};
+
+static unsigned long kpuml_lookup_name(const char *name)
+{
+	char alt[KSYM_NAME_LEN];
+	unsigned long addr = kallsyms_lookup_name(name), k;
+	int i;
+
+	if (!addr || !name || strlen(name) + sizeof("kernel_") > sizeof(alt))
+		return addr;
+	for (i = 0; i < ARRAY_SIZE(kpuml_name_pairs); i++)
+		if (!strcmp(name, kpuml_name_pairs[i]))
+			return addr;
+	strcpy(alt, "kernel_");
+	strcat(alt, name);
+	k = kallsyms_lookup_name(alt);
+	return k ? k : addr;
+}
+
 static struct kpuml_ops kpuml_ops;
 static bool kpuml_ready;
 
@@ -245,7 +274,7 @@ static int __init kpuml_init(void)
 
 	o->abi_version = KPUML_ABI_VERSION;
 	o->kver = LINUX_VERSION_CODE;
-	o->kallsyms_lookup_name = kallsyms_lookup_name;
+	o->kallsyms_lookup_name = kpuml_lookup_name;
 	o->kallsyms_on_each_symbol = kallsyms_on_each_symbol;
 	o->printk = (void (*)(const char *, ...))(void *)_printk; /* _printk 返回 int，KP 那边当 void 用 */
 	o->vsnprintf = kpuml_vsnprintf;
