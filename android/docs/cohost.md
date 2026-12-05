@@ -242,7 +242,7 @@ C1 拆成下面几步，每步一个补丁，做完安全模式都要照常开�
 | C1.5b | 正式入口：切 TLS + 完整寄存器 + UML 的 `handle_syscall` | 原型云端通过（0024 `cohost_test` 第 7 段，39 位和 48 位宿主）。客户代码能用一条非特权 `msr` 改 TPIDR_EL0（libc 起线程就这么做），所以从客户代码进来的处理函数跑在客户的 TLS 上，内核里任何宿主 `__thread`（`smp_processor_id()` 背后的 `__curr_cpu`、`signals_enabled`、errno）都会读到客户内存。入口第一件事：从每个进程固定地址的私有页（内核区里、不在共享镜像里，0x5f_0000_0000）取本进程的宿主 TLS 换上；再把 ucontext 拷进任务的 pt_regs（客户 TPIDR_EL0 存进 `HOST_TLS`），调 `handle_syscall()`（跟踪、seccomp、系统调用、返回值），拷回，换回客户 TLS。测试：客户把 TLS 指向没映射的地址后调 getpid，内核以宿主 TLS 运行、看到客户的 TLS 值、getpid 正确、客户 TLS 原样保留。模拟器里每次比 C1.5a 的最简路径多约 10%。**C1.6、C1.7 的 SIGSEGV、SIGALRM 处理函数正式版也要同样先切 TLS** |
 | C1.6 | 缺页：本进程 SIGSEGV 处理 | 原型云端通过（0024 `cohost_test` 第 5 段）：客户代码先读、再写一个从没碰过的页。读：SIGSEGV → 本进程里按借来的任务走 UML 正常的 `handle_page_fault` → 映射共享零页（只读）；写：再一次 SIGSEGV → 写时复制出新页 → 用 MAP_FIXED 覆盖旧映射。两次都是处理函数返回后重试指令成功，没有 stub、没有 ptrace。写错地址：ESR 里的 WnR 位。借用方开着中断（它就是这个 CPU），缺页里可以拿 mmap 锁 |
 | C1.7 | 中断：计时线程 tgkill 令牌持有者 | 原型云端通过（0024 `cohost_test` 第 6 段，39 位和 48 位宿主）：客户代码 `b .` 死循环；借出方本来就停着，这期间充当这个 CPU 的计时器，每 1 ms 给借用方发 SIGALRM。借用方的处理函数里内核以借来的 CPU 和任务运行（5 次全对），第 5 次改写客户的 pc 跳出循环，客户返回 42。改 pc 就是投递信号、切换任务要用的那一步 |
-| C1.8 | fork / exec / exit、信号投递 | |
+| C1.8 | fork / exec / exit、信号投递 | 信号投递原型云端通过（0024 `cohost_test` 第 8 段，39 位和 48 位宿主）：客户切到自己的栈，rt_sigaction 装 SIGUSR1 处理函数（自带 restorer），kill 自己。入口在系统调用返回前跑 `do_signal()`，在客户栈上搭信号帧（4704 字节）、把客户寄存器指向处理函数；处理函数返回到 restorer，rt_sigreturn 再从同一个入口进来，从帧里恢复被打断的上下文（sp、pc 都对）。**调试中的发现**：宿主把 SIGSYS 自己的信号帧压在当前栈上，也就是客户栈，正好压在内核刚给客户搭的帧上，处理函数写回寄存器时把客户帧里保存的上下文盖掉了（表现为 rt_sigreturn 回到处理函数、无限循环）。所以所有入口处理函数都要 `SA_ONSTACK`，跑在每个进程自己的 sigaltstack 上（正式版就是任务的内核栈）。fork / exec / exit 还没做 |
 | C1.9 | busybox 命令行 + 正确性测试集 | |
 
 C0 到 C3 主要在云端做，只有 C0 和 C4 需要你在手机上测。这期间安全模式照常发版本、修问题、推进 KSU。

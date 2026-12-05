@@ -62,10 +62,10 @@ index de2b71d35..4d7c80212 100644
  obj-$(CONFIG_GPROF)	+= gprof_syms.o
 diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
 new file mode 100644
-index 000000000..85f1a8872
+index 000000000..270b558e2
 --- /dev/null
 +++ b/arch/um/kernel/cohost_test.c
-@@ -0,0 +1,721 @@
+@@ -0,0 +1,880 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * cohost_test=<n>: boot-time test of co-hosted step C1.3 (see
@@ -641,6 +641,164 @@ index 000000000..85f1a8872
 +		err, t.map_err, t.setup_err);
 +}
 +
++/*
++ * C1.8 (signals): the guest installs a SIGUSR1 handler with its own
++ * restorer and kill()s itself. On the way out of that syscall the entry
++ * runs the return-to-user work -- here do_signal() -- which builds the
++ * signal frame on the guest stack (copy_to_user through the page tables,
++ * seen by the guest through its own mapping) and points the guest
++ * registers at the handler. The handler records the signal and returns
++ * to the restorer, whose rt_sigreturn comes back through the same entry
++ * and restores the interrupted context from the frame.
++ */
++#define C18_CODE	0x20400000UL
++#define C18_DATA	(C18_CODE + 0x800)
++#define C18_STACK_TOP	(C18_CODE + 5 * PAGE_SIZE)	/* 4 pages of guest stack */
++
++struct c18 {
++	struct mm_struct *mm;
++	int map_err, setup_err, mapped;
++	unsigned long entries;
++	long d[6];	/* stack top, sigaction, kill, signo seen, sp after, handler sp */
++	int stage, nsys, last_nr;
++	long last_ret;
++	unsigned long last_pc;
++	struct { int nr, stage; unsigned long pc_in, pc_out, sp_in, sp_out; } h[12];
++};
++
++static struct c18 *c18_cur;
++
++static void cohost_entry_syscall_sig(struct uml_pt_regs *r)
++{
++	struct c18 *t = c18_cur;
++
++	int k = t->nsys < 12 ? t->nsys : 11;
++
++	t->h[k].nr = r->gp[HOST_SYSCALL_NR];
++	t->h[k].pc_in = r->gp[HOST_PC];
++	t->h[k].sp_in = r->gp[HOST_SP];
++	t->nsys++;
++	t->last_nr = r->gp[HOST_SYSCALL_NR];
++	t->stage = 10;
++	handle_syscall(r);
++	t->stage = 11;
++	t->last_ret = r->gp[HOST_X0];
++	if (test_thread_flag(TIF_SIGPENDING) || test_thread_flag(TIF_NOTIFY_SIGNAL)) {
++		t->stage = 12;
++		do_signal(container_of(r, struct pt_regs, regs));
++		t->stage = 13;
++	}
++	t->last_pc = r->gp[HOST_PC];
++	t->h[k].pc_out = r->gp[HOST_PC];
++	t->h[k].sp_out = r->gp[HOST_SP];
++	t->h[k].stage = t->stage;
++}
++
++static int borrowed_sig(void *p)
++{
++	struct c18 *t = p;
++
++	t->stage = 1;
++	t->map_err = cohost_map_range(t->mm, C18_CODE, C18_STACK_TOP, 0, &t->mapped);
++	if (t->map_err)
++		return 0;
++	t->setup_err = os_cohost_entry_setup((unsigned long) __binary_start,
++					     cohost_entry_regs, cohost_entry_syscall_sig);
++	if (t->setup_err)
++		return 0;
++	t->stage = 2;
++	os_cohost_guest_call(C18_CODE, C18_DATA);
++	t->stage = 3;
++	memcpy(t->d, (void *) C18_DATA, sizeof(t->d));
++	t->entries = os_cohost_entries();
++	return 0;
++}
++
++static void cohost_signal_test(struct c14 *t14)
++{
++	static const u32 code[] = {
++		/* entry: */
++		0x910003e9,	/* 00 mov x9, sp            host sp */
++		0xaa1e03ea,	/* 04 mov x10, x30          host lr */
++		0xaa0003ec,	/* 08 mov x12, x0           data */
++		0xf940018b,	/* 0c ldr x11, [x12] */
++		0x9100017f,	/* 10 mov sp, x11           guest stack */
++		0x91010181,	/* 14 add x1, x12, #0x40    act */
++		0xd2800140,	/* 18 mov x0, #10           SIGUSR1 */
++		0xd2800002,	/* 1c mov x2, #0 */
++		0xd2800103,	/* 20 mov x3, #8 */
++		0xd28010c8,	/* 24 mov x8, #134          rt_sigaction */
++		0xd4000001,	/* 28 svc #0 */
++		0xf9000580,	/* 2c str x0, [x12, #8] */
++		0xd2801588,	/* 30 mov x8, #172          getpid */
++		0xd4000001,	/* 34 svc #0 */
++		0xd2800141,	/* 38 mov x1, #10 */
++		0xd2801028,	/* 3c mov x8, #129          kill */
++		0xd4000001,	/* 40 svc #0 */
++		0xf9000980,	/* 44 str x0, [x12, #16] */
++		0x910003ed,	/* 48 mov x13, sp */
++		0xf900118d,	/* 4c str x13, [x12, #32] */
++		0x9100013f,	/* 50 mov sp, x9 */
++		0xaa0a03fe,	/* 54 mov x30, x10 */
++		0xf9400d80,	/* 58 ldr x0, [x12, #24] */
++		0xd65f03c0,	/* 5c ret */
++		/* handler (0x60): */
++		0xf9000d80,	/* 60 str x0, [x12, #24]    signo */
++		0x910003ee,	/* 64 mov x14, sp */
++		0xf900158e,	/* 68 str x14, [x12, #40] */
++		0xd65f03c0,	/* 6c ret                   to the restorer */
++		/* restorer (0x70): */
++		0xd2801168,	/* 70 mov x8, #139          rt_sigreturn */
++		0xd4000001,	/* 74 svc #0 */
++	};
++	struct {
++		unsigned long handler, flags, restorer, mask;
++	} act = { C18_CODE + 0x60, 0x04000000 /* SA_RESTORER */, C18_CODE + 0x70, 0 };
++	unsigned long top = C18_STACK_TOP;
++	struct c18 t = { .mm = t14->mm };
++	unsigned long flags, errno_at, a;
++	unsigned long long t0, t1, t2;
++	int host_pid, err, ok;
++	volatile int lent = 0;
++	static char zero[4 * PAGE_SIZE];
++
++	a = vm_mmap(NULL, C18_CODE, 5 * PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
++		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
++	if (a != C18_CODE ||
++	    copy_to_user((void __user *) C18_CODE, code, sizeof(code)) ||
++	    copy_to_user((void __user *) C18_DATA, &top, sizeof(top)) ||
++	    copy_to_user((void __user *) (C18_DATA + 0x40), &act, sizeof(act)) ||
++	    /* populate the stack so the borrower maps it up front */
++	    copy_to_user((void __user *) (C18_CODE + PAGE_SIZE), zero, sizeof(zero))) {
++		pr_err("cohost_test: guest signal test setup failed (%#lx)\n", a);
++		return;
++	}
++	c18_cur = &t;
++	local_irq_save(flags);
++	err = os_cohost_lend(smp_processor_id(), page_address(t14->stack) +
++			     (PAGE_SIZE << BORROW_STACK_ORDER), borrowed_sig, &t,
++			     &lent, &host_pid, &t0, &t1, &t2, &errno_at);
++	local_irq_restore(flags);
++	ok = t.d[1] == 0 && t.d[2] == 0 && t.d[3] == 10 && t.d[4] == (long) C18_STACK_TOP &&
++	     t.d[5] < (long) C18_STACK_TOP && t.d[5] >= (long) (C18_CODE + PAGE_SIZE);
++	pr_info("cohost_test: signal in borrower (host pid %d): %lu entries, sigaction %ld, kill %ld, "
++		"handler got signal %ld on the guest stack (frame at top-%ld), sigreturn restored sp %s "
++		"-> %s, %d pages mapped, err %d/%d/%d\n", host_pid, t.entries, t.d[1], t.d[2], t.d[3],
++		(long) C18_STACK_TOP - t.d[5], t.d[4] == (long) C18_STACK_TOP ? "ok" : "WRONG",
++		ok ? "ok" : "WRONG", t.mapped, err, t.map_err, t.setup_err);
++	if (!ok)
++		pr_info("cohost_test: signal test trace: stage %d, %d syscalls, last nr %d ret %ld pc %#lx\n",
++			t.stage, t.nsys, t.last_nr, t.last_ret, t.last_pc);
++	if (!ok) {
++		int k;
++
++		for (k = 0; k < 8 && k < t.nsys; k++)
++			pr_info("cohost_test:   sys %d: nr %d stage %d pc %#lx -> %#lx sp %#lx -> %#lx\n",
++				k, t.h[k].nr, t.h[k].stage, t.h[k].pc_in, t.h[k].pc_out,
++				t.h[k].sp_in, t.h[k].sp_out);
++	}
++}
++
 +static int cohost_mm_thread(void *p)
 +{
 +	static const u32 code[] = {
@@ -683,6 +841,7 @@ index 000000000..85f1a8872
 +	cohost_fault_test(t);
 +	cohost_irq_test(t);
 +	cohost_entry_test(t);
++	cohost_signal_test(t);
 +	err = 0;
 +unuse:
 +	kthread_unuse_mm(t->mm);
@@ -811,10 +970,10 @@ index f8d672d57..4d2b4146a 100644
  
 diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 new file mode 100644
-index 000000000..39476be41
+index 000000000..e51021cd8
 --- /dev/null
 +++ b/arch/um/os-Linux/cohost.c
-@@ -0,0 +1,641 @@
+@@ -0,0 +1,661 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Co-hosted mode, step C1.3 (android/docs/cohost.md): lend a CPU to another
@@ -1344,6 +1503,15 @@ index 000000000..39476be41
 + * back, the guest's TPIDR_EL0 included.
 + */
 +#define COHOST_PERPROC	0x5f00000000UL
++/*
++ * The entry handlers' own stack. The host pushes a signal frame onto the
++ * current stack, and that is the guest's: a guest stack is guest memory,
++ * where the kernel builds the guest's own signal frames -- the host frame
++ * would land right on top of them. So every entry runs on sigaltstack
++ * (in the real thing, the task's kernel stack).
++ */
++#define COHOST_ALTSTACK		(COHOST_PERPROC + 0x10000)
++#define COHOST_ALTSTACK_SIZE	0x10000
 +
 +struct cohost_perproc {
 +	unsigned long host_tp;
@@ -1377,8 +1545,19 @@ index 000000000..39476be41
 +{
 +	struct cohost_perproc *pp;
 +	struct sigaction sa = { };
++	stack_t ss = { };
++	void *alt;
 +	int err;
 +
++	alt = mmap((void *) COHOST_ALTSTACK, COHOST_ALTSTACK_SIZE,
++		   PROT_READ | PROT_WRITE,
++		   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++	if (alt != (void *) COHOST_ALTSTACK)
++		return alt == MAP_FAILED ? -errno : -EEXIST;
++	ss.ss_sp = alt;
++	ss.ss_size = COHOST_ALTSTACK_SIZE;
++	if (sigaltstack(&ss, NULL) < 0)
++		return -errno;
 +	pp = mmap((void *) COHOST_PERPROC, UM_KERN_PAGE_SIZE,
 +		  PROT_READ | PROT_WRITE,
 +		  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
@@ -1392,7 +1571,7 @@ index 000000000..39476be41
 +
 +	/* The same filter as the C1.5a path; only the handler differs. */
 +	sa.sa_sigaction = cohost_entry_handler;
-+	sa.sa_flags = SA_SIGINFO;
++	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
 +	sigfillset(&sa.sa_mask);
 +	err = os_cohost_trap_setup(guest_top, NULL);
 +	if (err)

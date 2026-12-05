@@ -641,5 +641,11 @@ v65、v66 不用测了，装 v67，测法一样：附加内核参数 `kimage=sha
 入口处理函数先换回本进程的宿主 TLS（不换的话，内核读 CPU 编号就会读到客户的地址），把全部寄存器交给 UML 正式的 `handle_syscall`，
 返回时把寄存器和客户的 TLS 原样还回去。云端 39 位、48 位宿主都通过；模拟器里比最简路径只多约 10%。
 
-v65–v70 不用测了，装 v71，测法一样：附加内核参数 `kimage=shared cohost_test=20`，开机后复制日志，看 `cohost_test` 那几行
-（新的是最后四行：`guest mm in borrower`、`guest faults in borrower`、`timer in borrower`、`full entry in borrower`）。
+### v72：借用方里投递信号（C1.8 原型的一部分）
+
+再多一项：客户代码切到自己的栈，装一个 SIGUSR1 处理函数，然后给自己发信号。内核在系统调用返回前把信号帧搭在客户栈上，
+客户的处理函数运行完，用 rt_sigreturn 回到原来的位置。调试时发现宿主的信号帧会压在客户栈上、盖掉客户的信号帧，
+所以入口处理函数改成跑在每个进程自己的备用信号栈上。云端 39 位、48 位宿主都通过。
+
+v65–v71 不用测了，装 v72，测法一样：附加内核参数 `kimage=shared cohost_test=20`，开机后复制日志，看 `cohost_test` 开头的所有行
+（新的是最后五行：`guest mm in borrower`、`guest faults in borrower`、`timer in borrower`、`full entry in borrower`、`signal in borrower`）。
