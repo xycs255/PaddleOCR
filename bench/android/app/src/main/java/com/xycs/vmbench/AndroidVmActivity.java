@@ -128,7 +128,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 52");
+    title.setText("虚拟安卓（Android 14）· 版本 53");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -532,7 +532,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 52，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 53，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -1239,8 +1239,11 @@ public class AndroidVmActivity extends Activity {
               + "[ -n \"$p\" ] && { echo 找到管理器 $c; break; }; done; "
               + "if [ -z \"$p\" ]; then echo 虚拟机里没装 " + f[1] + " 管理器（找的包名：" + f[2] + "），先用「导入 APK」装上。"
               + "虚拟机里像 KernelSU 管理器的应用：; pm list packages | grep -iE \"ksu|kernelsu|sukisu|weishu\" || echo （没有）; "
+              // 有的版本（比如 SukiSU Nova 的发布包）把库名随机化了，libksud.so 变成 libxxxx.so：按内容认（带 boot-patch 子命令的那个）
               + "else k=$(ls ${p%/*}/lib/*/libksud.so 2>/dev/null | head -n 1); "
-              + "if [ -z \"$k\" ]; then echo 找不到管理器里的 ksud（${p%/*}/lib 下没有 libksud.so）; ls -R ${p%/*}/lib; "
+              + "if [ -z \"$k\" ]; then for f in ${p%/*}/lib/*/lib*.so; do case ${f##*/} in libkptools.so|libadbroot.so) continue;; esac; "
+              + "grep -q boot-patch \"$f\" 2>/dev/null && { k=$f; echo ksud 是 ${f##*/}; break; }; done; fi; "
+              + "if [ -z \"$k\" ]; then echo 找不到管理器里的 ksud（${p%/*}/lib 下没有 libksud.so，也没有带 boot-patch 的库）; ls -lR ${p%/*}/lib; "
               + "else cd /data/local/tmp && \"$k\" boot-patch -b /dev/block/by-name/init_boot --flash -m /mnt/vmshare/ksu/kernelsu-" + f[0]
               + ".ko && echo ==刷入$(echo 成功)==; fi; fi");
         })

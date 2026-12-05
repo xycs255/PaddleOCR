@@ -35,8 +35,8 @@ android {
     applicationId = "com.xycs.vmbench"
     minSdk = 23
     targetSdk = 36
-    versionCode = 52
-    versionName = "52"
+    versionCode = 53
+    versionName = "53"
     ndk { abiFilters += "arm64-v8a" }
   }
 
