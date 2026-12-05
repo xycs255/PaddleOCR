@@ -1136,6 +1136,8 @@ public class AndroidVmActivity extends Activity {
     String l = line.trim();
     if (l.startsWith("Success")) {
       importDone("导入 APK：安装成功");
+    } else if (l.contains("Can't find service: package")) {
+      importDone("导入 APK：虚拟机里的系统服务还没起来，等开机完成再试");
     } else if (l.startsWith("Failure") || l.startsWith("Error:") || l.contains("Exception occurred")) {
       importDone("导入 APK：安装失败（" + l + "）");
     } else if (l.contains(IMPORT_MARK) && !l.contains("$(echo")) {
