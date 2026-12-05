@@ -73,7 +73,8 @@ public class AndroidVmActivity extends Activity {
   private int ncpus = 4;
   /** 内核补丁 0009（system_server 能把应用线程挪进 top-app 等分组）开关，用来对比流畅度 */
   // 显卡通道非阻塞读也睡着等数据（内核补丁 0013，开机参数 gfpipe_nonblock_wait），关掉可对比旧的空转行为
-  private boolean nbWait = true;
+  /** 测流畅度时顺便用 atrace 记录调度、定时器和各进程的跟踪段（会拖慢一些，默认关） */
+  private boolean trace = false;
   // 测流畅度：准备命令跑完（控制台出现开始标记）才开始 10 秒计时
   private volatile Runnable swipeStart;
   private Button cgBtn;
@@ -91,7 +92,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 42");
+    title.setText("虚拟安卓（Android 14）· 版本 43");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -198,7 +199,7 @@ public class AndroidVmActivity extends Activity {
       refresh();
     });
     cgBtn.setOnClickListener(v -> {
-      nbWait = !nbWait;
+      trace = !trace;
       refresh();
     });
     view.setOnClickListener(v -> showScreen(screenBox.getVisibility() != android.view.View.VISIBLE));
@@ -241,8 +242,7 @@ public class AndroidVmActivity extends Activity {
     stop.setEnabled(running);
     cpus.setEnabled(!running);
     cpus.setText(ncpus + " 核");
-    cgBtn.setEnabled(!running);
-    cgBtn.setText(nbWait ? "读等待开" : "读等待关");
+    cgBtn.setText(trace ? "跟踪开" : "跟踪关");
   }
 
   private Button button(String text) {
@@ -371,7 +371,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 42，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 43，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -498,7 +498,6 @@ public class AndroidVmActivity extends Activity {
         "vm.prop.ro.sf.lcd_density=" + GUEST_DPI,
         // 导航栏：模拟器靠这个属性打开（WindowManager 专门给模拟器留的开关，0 = 没有实体键、显示导航栏）
         "vm.prop.qemu.hw.mainkeys=0"));
-    if (!nbWait) cmd.add("gfpipe_nonblock_wait=0");
     if (gfxSock != null) {
       cmd.add("goldfish_pipe=" + gfxSock);
       cmd.add("androidboot.opengles.version=196608");
@@ -746,6 +745,61 @@ public class AndroidVmActivity extends Activity {
           + "echo 显卡通道（gfpiped，微秒）：; cat /proc/gfpipe_stats; awk 'function k(){split($0,x,\"/\");t=x[5];p=x[3];r=substr($0,index($0,\":\")+1)} FILENAME~/vmcomm/{k();c[t]=r;next} FILENAME~/vmall0/{k();split(r,v,\" \");a[t]=v[1];w[t]=v[2];next} {k();split(r,v,\" \");if(t in a)printf \"%.0f %.0f %s（%s）\\n\",(v[1]-a[t])/1e6,(v[2]-w[t])/1e6,c[t],c[p]}' /data/local/tmp/vmcomm /data/local/tmp/vmall0 /data/local/tmp/vmall1 > /data/local/tmp/vmtop; echo 滑动期间跑得最多的线程（运行 ms、排队 ms、线程（进程））：; sort -rn /data/local/tmp/vmtop | head -12; echo 排队最久的线程：; sort -k2,2 -rn /data/local/tmp/vmtop | head -6; ";
 
   /**
+   * 跟踪（v43，可选）：滑动期间用 atrace 记下调度（sched）、图形/界面/输入的跟踪段，再加上内核高精度定时器事件。
+   * 测完在虚拟机里用 awk 统计：定时器到点后多久才进中断（UML 的定时器靠主机信号），线程被唤醒到真正上 CPU 要多久
+   * （分目标核空闲/在忙，看空闲的虚拟 CPU 醒得慢不慢），合成服务发出 app 刷新信号到应用开始画帧的延迟，
+   * 以及各进程耗时最多的跟踪段（比如 dequeueBuffer 等在哪、合成服务每帧忙什么）。
+   */
+  private static final String TRACE_START =
+      "su 0 rm -f /data/local/tmp/vmtrace; su 0 atrace --async_start -b 8192 gfx view input sched 2>&1 | tail -2; "
+          + "su 0 sh -c 'cd /sys/kernel/tracing/events/timer && echo 1 > hrtimer_start/enable && echo 1 > hrtimer_expire_entry/enable'; ";
+  /** 一停手先关掉记录，后面的统计命令不混进跟踪里 */
+  private static final String TRACE_STOP = "su 0 sh -c 'echo 0 > /sys/kernel/tracing/tracing_on'; ";
+  private static final String TRACE_AWK =
+      "awk '"
+          + "function bk(x){return x<50?0:x<100?1:x<200?2:x<500?3:x<1000?4:x<2000?5:x<5000?6:x<10000?7:8} function pn(t,  f,x){if(!(t in PN)){f=\"/proc/\" t \"/comm\";"
+          + "if((getline x < f)>0)PN[t]=x;else PN[t]=(t in cm)?cm[t]:t;"
+          + "close(f)}return PN[t]} function fv(k,  r){if(!match($0,k \"=[^ ]+\"))return \"\";"
+          + "r=substr($0,RSTART+length(k)+1,RLENGTH-length(k)-1);return r} function hist(a,n,  i,o){o=\"\";for(i=0;i<9;"
+          + "i++)o=o sprintf(\" %s %d\",BL[i],a[n,i]+0);"
+          + "return o} BEGIN{split(\"<50us <0.1ms <0.2ms <0.5ms <1ms <2ms <5ms <10ms ≥10ms\",z,\" \");for(i=1;i<=9;"
+          + "i++)BL[i-1]=z[i]} { for(i=2;i<=NF&&$i!~/^\\[[0-9]+\\]$/;i++);if(i>NF)next;for(j=i+1;"
+          + "j<=NF&&$j!~/^[0-9]+\\.[0-9]+:$/;j++);if(j>NF)next;c=substr($i,2)+0;ts=substr($j,1,length($j)-1)*1e6;ev=$(j+1);"
+          + "if(!t0)t0=ts;t1=ts;ne++;for(k=i-1;k>0&&$k!~/-[0-9]+$/;k--);if(k<1)next;tid=$k;sub(/.*-/,\"\",tid);tid+=0;"
+          + "if(ev==\"sched_switch:\"){p=fv(\"prev_pid\")+0;q=fv(\"next_pid\")+0;delete run[p];"
+          + "if(match($0,/next_comm=.* next_pid=/))cm[q]=substr($0,RSTART+10,RLENGTH-20);cur[c]=q;if(q){run[q]=1;"
+          + "if(q in w){l=ts-w[q];W=(q in idl)?idl[q]:2;wn[q]++;ws[q]+=l;if(l>wm[q])wm[q]=l;gn[W]++;gs[W]+=l;G[W,bk(l)]++;"
+          + "delete w[q];delete idl[q]}} next} if(ev==\"sched_waking:\"){q=fv(\"pid\")+0;if(!(q in run)&&!(q in w))w[q]=ts;"
+          + "next} if(ev==\"sched_wakeup:\"){q=fv(\"pid\")+0;if(!(q in run)){if(!(q in w))w[q]=ts;x=fv(\"target_cpu\")+0;"
+          + "idl[q]=(cur[x]==0)?1:0};next} if(ev==\"hrtimer_start:\"){h=fv(\"hrtimer\");se[h]=fv(\"softexpires\");"
+          + "hf[h]=fv(\"function\");next} if(ev==\"hrtimer_expire_entry:\"){h=fv(\"hrtimer\");if(h in se){f=hf[h];"
+          + "K=f==\"tick_sched_timer\"?\"时钟节拍\":f==\"hrtimer_wakeup\"?\"线程定时睡眠\":f==\"timerfd_tmrproc\"?\"timerfd（合成服务的刷新信号定时器）\":\"其它\";"
+          + "l=(fv(\"now\")-se[h])/1000;tn[K]++;tsum[K]+=l;if(l>tm[K])tm[K]=l;T[K,bk(l)]++;delete se[h]};"
+          + "next} if(ev==\"tracing_mark_write:\"){s=substr($0,index($0,\"tracing_mark_write: \")+20);y=substr(s,1,1);"
+          + "if(y==\"B\"){n=split(s,v,\"|\");g=v[2]+0;nm=substr(s,length(v[1])+length(v[2])+3);d=++sp[tid];sn[tid,d]=nm;"
+          + "sg[tid,d]=g;st[tid,d]=ts;if(nm~/^Choreographer#doFrame/&&lv>0){l=ts-lv;dn[g]++;dsum[g]+=l;if(l>dm[g])dm[g]=l;"
+          + "D[g,bk(l)]++}} else if(y==\"E\"){if(sp[tid]>0){d=sp[tid]--;nm=sn[tid,d];gsub(/[0-9]+/,\"N\",nm);"
+          + "nm=substr(nm,1,60);K=sg[tid,d]\"|\"nm;l=ts-st[tid,d];an[K]++;as[K]+=l;"
+          + "if(l>am[K])am[K]=l}} else if(y==\"C\"&&index(s,\"|VSYNC-app|\"))lv=ts} } END{printf \"跟踪：%d 条事件，覆盖 %.1f 秒\\n\",ne,(t1-t0)/1e6;"
+          + "print \"定时器迟到（到点后多久才进中断，微秒）：\";"
+          + "for(K in tn)printf \" %s：%d 次，平均 %.0f，最长 %.0f；%s\\n\",K,tn[K],tsum[K]/tn[K],tm[K],hist(T,K);"
+          + "print \"线程被唤醒到真正上 CPU（微秒）：\";split(\"目标核在忙,目标核空闲,不明\",gl,\",\");for(W=0;W<3;"
+          + "W++)if(gn[W])printf \" %s：%d 次，平均 %.0f；%s\\n\",gl[W+1],gn[W],gs[W]/gn[W],hist(G,W);"
+          + "print \"唤醒等待合计最多的线程（线程(tid) 次数 平均us 最长us 合计ms）：\";"
+          + "for(q in wn)printf \"%.1f %s(%d) %d %.0f %.0f %.1f\\n\",ws[q]/1e3,cm[q],q,wn[q],ws[q]/wn[q],wm[q],ws[q]/1e3 | \"sort -rn | head -15 | cut -d\\\" \\\" -f2-\";"
+          + "close(\"sort -rn | head -15 | cut -d\\\" \\\" -f2-\");"
+          + "print \"合成服务发出 app 刷新信号 → 应用开始画这一帧（Choreographer#doFrame，微秒）：\";"
+          + "for(g in dn)printf \" %s：%d 帧，平均 %.0f，最长 %.0f；%s\\n\",pn(g),dn[g],dsum[g]/dn[g],dm[g],hist(D,g);"
+          + "print \"各进程耗时最多的跟踪段（进程｜段名：次数 平均ms 最长ms 合计ms）：\";for(K in an){split(K,v,\"|\");"
+          + "printf \"%.1f %s｜%s：%d %.2f %.1f %.0f\\n\",as[K]/1e3,pn(v[1]),substr(K,length(v[1])+2),an[K],as[K]/an[K]/1e3,am[K]/1e3,as[K]/1e3 | \"sort -rn | head -40 | cut -d\\\" \\\" -f2-\"} close(\"sort -rn | head -40 | cut -d\\\" \\\" -f2-\");"
+          + "}"
+          + "'";
+  private static final String TRACE_END =
+      "echo 跟踪分析（滑动期间）：; su 0 sh -c 'atrace --async_stop -o /data/local/tmp/vmtrace >/dev/null 2>&1; "
+          + "echo 0 > /sys/kernel/tracing/events/timer/enable; chmod 644 /data/local/tmp/vmtrace'; ls -l /data/local/tmp/vmtrace; "
+          + TRACE_AWK + " /data/local/tmp/vmtrace; ";
+
+  /**
    * 测流畅度：清零前台应用的帧统计，等你在虚拟机里滑 10 秒，再把帧统计、各进程 CPU 占用打到日志里。
    * gfxinfo 是应用自己画每一帧的耗时（主线程 + RenderThread），慢帧多说明虚拟机里 CPU 不够快；
    * 帧耗时正常但看着卡，问题就在显示通道（渲染器、合成、送到手机屏幕）。
@@ -762,6 +816,7 @@ public class AndroidVmActivity extends Activity {
     send(FOCUS_PKG + SCHED_SNAP + " > /data/local/tmp/vmsched0; " + SCHED_DETAIL_START
         + SCHED_SNAP + " > /data/local/tmp/vmsched0; head -1 /proc/stat > /data/local/tmp/vmcpu0; echo 0 > /proc/gfpipe_stats; "
         + "dumpsys gfxinfo $P reset >/dev/null 2>&1; dumpsys SurfaceFlinger --timestats -clear -enable >/dev/null 2>&1; "
+        + (trace ? TRACE_START : "")
         + "echo ==开始$(echo 滑动)==");
     b.setEnabled(false);
     b.setText("准备中");
@@ -787,7 +842,8 @@ public class AndroidVmActivity extends Activity {
     ui.postDelayed(() -> {
       b.setText("测流畅度");
       b.setEnabled(true);
-      send("echo ==流畅度==; " + FOCUS_PKG + "echo 前台应用：$P，核数 $(nproc)，负载 $(cat /proc/loadavg); "
+      boolean tr = trace;
+      send((tr ? TRACE_STOP : "") + "echo ==流畅度==; " + FOCUS_PKG + "echo 前台应用：$P，核数 $(nproc)，负载 $(cat /proc/loadavg); "
           // 整机 CPU：滑动这 10 秒里 4 个核忙/闲/等 IO 的比例（/proc/stat 两次之差）
           + "head -1 /proc/stat | cat /data/local/tmp/vmcpu0 - | awk '{u[NR]=$2+$3;s[NR]=$4+$7+$8;i[NR]=$5;o[NR]=$6} "
           + "END{U=u[2]-u[1];S=s[2]-s[1];I=i[2]-i[1];O=o[2]-o[1];T=U+S+I+O;if(T>0)printf \"滑动期间 CPU：用户态 %d%% 内核态 %d%% 空闲 %d%% 等IO %d%%\\n\",U*100/T,S*100/T,I*100/T,O*100/T}'; "
@@ -801,12 +857,13 @@ public class AndroidVmActivity extends Activity {
           + "dumpsys SurfaceFlinger --timestats -dump 2>/dev/null | grep -E \"^(totalFrames|missedFrames|clientCompositionFrames|averageFrameDuration|averageRenderEngineTiming|displayOnTime)\" | head -8; "
           // 测完不再滑动时看 4 秒：这时还占着 CPU 的线程就是在空转的服务（top 自己那一行不用管）
           + "echo 停手后 4 秒里占 CPU 最多的线程（找空转的服务）：; top -H -b -d 4 -n 2 -m 10 2>/dev/null | tail -11; "
+          + (tr ? TRACE_END : "")
           + "echo ==流畅度结束==");
       String gfx = VmGfx.stats();
       post("渲染器统计（滑动期间）：" + gfx);
       writeLog("渲染器统计（滑动期间）：" + gfx);
       showScreen(false);
-      Toast.makeText(this, "可以停手了，正在整理结果（约 10 秒），看到「==流畅度结束==」再分享日志", Toast.LENGTH_LONG).show();
+      Toast.makeText(this, "可以停手了，正在整理结果（约 10 秒，开了跟踪要再多等半分钟到一分钟），看到「==流畅度结束==」再分享日志", Toast.LENGTH_LONG).show();
     }, MEASURE_SEC * 1000L);
   }
 

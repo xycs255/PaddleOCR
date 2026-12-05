@@ -221,3 +221,17 @@ v42 结果（读等待开，4 核，开机约 5 分钟后测）：EAGAIN 0 次�
 | 慢机器上 ueventd 冷启动超过 20 秒，apexd 等不到 loop-control | 已修（vinit 先建 loop-control、device-mapper） |
 | 图形通道：客户机连上渲染器，surfaceflinger 起来 | ✅（云端 llvmpipe） |
 | system_server | 在手机上验证 |
+
+### v43：可选跟踪（找「主线程醒来」和「取缓冲」慢在哪）
+
+v42 拆帧后剩两段最大：取缓冲平均 5.4 ms（RenderThread 等合成服务还回空闲缓冲），主线程醒来 4.9 ms（刷新信号时间戳到主线程开始处理这一帧）。
+v43 把第一排第 4 个按钮改成「跟踪开/关」（读等待固定开着，v42 已确认它没问题）。打开后测流畅度时：
+
+- 准备阶段用 `atrace --async_start -b 8192 gfx view input sched` 开始记录，再打开内核 `hrtimer_start` / `hrtimer_expire_entry` 事件；
+- 停手先关 `tracing_on`，其它统计跑完后 `atrace --async_stop` 导出文本，在虚拟机里用 awk 统计：
+  - 定时器迟到：`hrtimer_expire_entry` 的 now 减 `hrtimer_start` 的 softexpires，分时钟节拍、线程定时睡眠、timerfd（合成服务的刷新信号定时器）；
+  - 唤醒到上 CPU：`sched_waking`/`sched_wakeup` 到 `sched_switch` 切进来，分目标核空闲/在忙，以及合计等得最多的线程；
+  - 合成服务 `VSYNC-app` 计数变化到应用 `Choreographer#doFrame` 开始；
+  - 各进程耗时最多的跟踪段（`tracing_mark_write` 的 B/E 配对，段名里的数字归一）。
+
+跟踪本身有开销（应用每个跟踪段都是一次写 trace_marker 的系统调用），开跟踪时的帧数只用来看比例，不和不开跟踪的轮次比。
