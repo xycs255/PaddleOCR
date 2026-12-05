@@ -481,3 +481,13 @@ App 把它变成 `files/gsi/system.img`，之后可以在「原版」和「导�
   - init.rc 只在 debuggable 时启动控制台，也没有 `/system/xbin/su`。vinit 让控制台总是启动；没有 su 时控制台以 root 运行，
     并用 `ENV=/debug_ramdisk/vmconsole.sh` 定义一个 `su` 函数，App 的「su 0 …」命令照常可用。
 - 内核打开 EROFS 压缩（lz4/lzma/deflate/zstd），有的 GSI 的 erofs 是压缩的。
+
+### v61：界面重做
+
+「虚拟安卓」原来是三排一样宽的调试按钮加一大段说明文字，改成：
+- 标题栏（当前系统、核数、版本）+ 右上角「⋮」：复制日志、分享日志、使用说明、开发者选项（跟踪、自动滑、图形模式这些调试开关收在这里）。
+- 没下载系统时一张「第一次使用」卡片（下载 + 停用子进程限制提示）。
+- 状态卡片：状态灯（灰 未启动 / 琥珀 进行中 / 绿 完成 / 红 出错）、系统（点「更换」进导入菜单）、处理器分段选择、一个大按钮（启动安卓 ↔ 停止）。运行中系统和核数改不了，收起来给画面腾地方。
+- 工具条：导入 APK、KernelSU、测速；「画面 / 日志」分段切换；日志是深色终端样式；虚拟机按键用代码画的图标。
+- 跟随手机深浅色。配色和控件在 `Ui.java`。
+- 云端截图：`bench/android` 下 `./gradlew testDebugUnitTest`（Robolectric 原生绘图），图在 `app/build/ui-shots/`。

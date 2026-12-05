@@ -6,6 +6,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -63,8 +64,16 @@ public class AndroidVmActivity extends Activity {
   private volatile double stageAt;
   private ScrollView scroll;
   private FrameLayout screenBox;
-  private Button view;
-  private Button download, boot, stop, cpus, share, sysBtn;
+  private Button download, boot;
+  // 界面（v61 重做）：配色和控件样式在 Ui 里
+  private Ui u;
+  private TextView subtitle, sysValue, tabScreen, tabLog;
+  private TextView[] cpuSeg;
+  private static final int[] CPU_CHOICES = {1, 2, 4, 6};
+  private LinearLayout setupCard, statusRow, sysRow, cpuRow;
+  private android.view.View statusDot;
+  private FrameLayout area;
+  private int baseUiFlags;
   private EditText input;
   private AndroidImage image;
   // 导入的系统（GSI）：只换 system 分区，vendor 等仍用原版的。useGsi 记在 SharedPreferences 里
@@ -87,16 +96,13 @@ public class AndroidVmActivity extends Activity {
   private int gfxMode = 0;
   private static final String[] GFX_MODE_BTN = {"图形：省往返", "图形：异步", "图形：同步"};
   private static final String[] GFX_MODE_DESC = {"异步交换、异步合成、glBufferData 不等回话", "异步交换、异步合成", "同步交换、同步合成"};
-  private Button asyncBtn;
   // 测流畅度：准备命令跑完（控制台出现开始标记）才开始 10 秒计时
   private volatile Runnable swipeStart;
-  private Button cgBtn;
   /**
    * 测流畅度时由 App 自己滑（v47）：每次手势一样（横向翻页 300 ms、停 450 ms、反方向再来），
    * 结果才能直接比较。v46 两次手动测里桌面有 2.2 秒和 4.6 秒没在滑，帧数差一大截却不是因为变慢。
    */
   private boolean autoSwipe = true;
-  private Button autoBtn;
   // 导入 APK：手机上选的 APK 拷进这个目录，虚拟机里用 hostfs 挂到 /mnt/vmshare 再 pm install。
   // 内核参数 hostfs=<这个目录> 把虚拟机能挂的主机路径限定在这里，看不到 App 的其他文件
   private static final int REQ_IMPORT_APK = 42;
@@ -130,85 +136,149 @@ public class AndroidVmActivity extends Activity {
 
   @Override
   protected void onCreate(Bundle state) {
+    u = new Ui(this);
+    setTheme(u.dark ? android.R.style.Theme_Material_NoActionBar : android.R.style.Theme_Material_Light_NoActionBar);
     super.onCreate(state);
     image = new AndroidImage(new File(getFilesDir(), "android14"));
     gsi = new SystemImport(new File(getFilesDir(), "gsi"));
     useGsi = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("useGsi", false) && gsi.ready();
-    int pad = dp(12);
+    android.view.Window win = getWindow();
+    win.setStatusBarColor(u.bg);
+    win.setNavigationBarColor(u.bg);
+    if (!u.dark) {
+      baseUiFlags = android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+          | (Build.VERSION.SDK_INT >= 26 ? android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR : 0);
+      win.getDecorView().setSystemUiVisibility(baseUiFlags);
+    }
 
     LinearLayout root = new LinearLayout(this);
     rootView = root;
     root.setOrientation(LinearLayout.VERTICAL);
-    root.setPadding(pad, pad, pad, pad);
-    if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
+    root.setBackgroundColor(u.bg);
+    // 边距 = 自己的留白 + 系统栏（不用 fitsSystemWindows：它会把 setPadding 整个换成系统栏的大小）；全屏时都不要
+    root.setOnApplyWindowInsetsListener((v, ins) -> {
+      if (fullscreen) v.setPadding(0, 0, 0, 0);
+      else v.setPadding(dp(16) + ins.getSystemWindowInsetLeft(), dp(8) + ins.getSystemWindowInsetTop(),
+          dp(16) + ins.getSystemWindowInsetRight(), dp(12) + ins.getSystemWindowInsetBottom());
+      return ins.consumeSystemWindowInsets();
+    });
 
-    title = new TextView(this);
-    title.setTextSize(20);
-    title.setTypeface(Typeface.DEFAULT_BOLD);
-    root.addView(title);
+    // ---- 标题栏：名字、当前系统和核数、右上角「更多」 ----
+    LinearLayout header = new LinearLayout(this);
+    header.setGravity(Gravity.CENTER_VERTICAL);
+    LinearLayout titles = new LinearLayout(this);
+    titles.setOrientation(LinearLayout.VERTICAL);
+    title = u.text("虚拟安卓", 24, u.text, true);
+    subtitle = u.text("", 13, u.text2, false);
+    titles.addView(title);
+    titles.addView(subtitle);
+    header.addView(titles, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+    Ui.Icon more = new Ui.Icon(this, Ui.Icon.MORE, u.text);
+    more.setBackground(u.ripple(u.round(0, 100), 100));
+    more.setContentDescription("更多");
+    more.setOnClickListener(this::moreMenu);
+    header.addView(more, new LinearLayout.LayoutParams(dp(44), dp(44)));
+    root.addView(header, margins(0, 0, 0, 10));
 
-    TextView hint = new TextView(this);
-    hint.setText("第一次先点「下载系统」：从 Google 官方下载 Android 14 模拟器镜像（705 MB），手机上拆包后约占 1.5 GB。\n"
-        + "启动前请在 开发者选项 里打开「停用子进程限制」（Disable child process restrictions）："
-        + "虚拟机里每个进程在手机上都是这个 App 的一个子进程，安卓默认超过 32 个就会被系统杀掉。\n"
-        + "启动时请插电、别锁屏、别切走。启动后可在下面输入框敲命令（例如 getprop sys.boot_completed），结束后点「分享日志」发过来。\n"
-        + "开机完成后点「导入 APK」可以把手机上的 APK 装进虚拟机（单个 APK；.xapk/.apks 这类拆分包装不了）。\n"
-        + "KernelSU 用 LKM 方式装（支持官方 KernelSU 和 SukiSU Nova 的管理器），点「KSU」→「怎么装？」。\n"
-        + "「系统」可以导入别的系统镜像（GSI 的 system.img，支持 .zip / .xz / .gz / 稀疏镜像）换着用，"
-        + "vendor 和内核仍用原版的，两个系统的 /data 分开。");
-    hint.setTextSize(13);
-    hint.setPadding(0, dp(4), 0, dp(8));
-    root.addView(hint);
+    // ---- 第一次使用：还没下载系统时显示 ----
+    setupCard = u.card();
+    setupCard.addView(u.text("第一次使用", 17, u.text, true));
+    TextView steps = u.text("① 下载 Google 官方的 Android 14 模拟器镜像（705 MB，拆包后约占 1.5 GB）\n"
+        + "② 开发者选项里打开「停用子进程限制」——虚拟机里每个进程都是这个 App 的子进程，系统默认超过 32 个就杀\n"
+        + "③ 启动时插电、别锁屏、别切走", 14, u.text2, false);
+    steps.setLineSpacing(dp(3), 1f);
+    setupCard.addView(steps, margins(0, 8, 0, 0));
+    download = u.button("下载系统", Ui.FILLED);
+    setupCard.addView(download, margins(0, 14, 0, 0));
+    root.addView(setupCard, margins(0, 0, 0, 12));
 
-    LinearLayout row1 = new LinearLayout(this);
-    download = button("下载系统");
-    sysBtn = button("系统");
-    boot = button("启动安卓");
-    stop = button("停止");
-    row1.addView(download);
-    row1.addView(sysBtn);
-    row1.addView(boot);
-    row1.addView(stop);
-    cgBtn = button("");
-    row1.addView(cgBtn);
-    autoBtn = button("");
-    row1.addView(autoBtn);
-    root.addView(row1);
-    LinearLayout row2 = new LinearLayout(this);
-    cpus = button("");
-    share = button("分享日志");
-    Button copy = button("复制日志");
-    view = button("看画面");
-    asyncBtn = button("");
-    row2.addView(cpus);
-    row2.addView(asyncBtn);
-    row2.addView(view);
-    row2.addView(copy);
-    row2.addView(share);
-    root.addView(row2);
+    // ---- 状态卡片：状态灯、系统、处理器、启动/停止 ----
+    LinearLayout card = u.card();
+    statusRow = new LinearLayout(this);
+    statusRow.setGravity(Gravity.CENTER_VERTICAL);
+    statusRow.setPadding(dp(12), dp(10), dp(12), dp(10));
+    statusDot = new android.view.View(this);
+    statusRow.addView(statusDot, new LinearLayout.LayoutParams(dp(10), dp(10)));
+    status = u.text("未启动", 15, u.text, true);
+    LinearLayout.LayoutParams stl = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+    stl.setMarginStart(dp(10));
+    statusRow.addView(status, stl);
+    card.addView(statusRow);
 
-    status = new TextView(this);
-    status.setTextSize(15);
-    status.setTypeface(Typeface.DEFAULT_BOLD);
-    status.setPadding(dp(8), dp(6), dp(8), dp(6));
-    status.setBackgroundColor(0xFFEEEEEE);
-    status.setTextColor(0xFF222222);
-    status.setText("状态：未启动");
-    LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-    slp.setMargins(0, dp(6), 0, dp(4));
-    root.addView(status, slp);
+    sysRow = new LinearLayout(this);
+    sysRow.setGravity(Gravity.CENTER_VERTICAL);
+    sysRow.setPadding(dp(4), dp(12), 0, dp(12));
+    sysRow.setBackground(u.ripple(u.round(0, 12), 12));
+    sysRow.addView(u.text("系统", 14, u.text2, false), new LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT));
+    sysValue = u.text("", 15, u.text, true);
+    sysValue.setSingleLine(true);
+    sysValue.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+    sysRow.addView(sysValue, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+    sysRow.addView(u.text("更换", 14, u.primary, true));
+    sysRow.addView(new Ui.Icon(this, Ui.Icon.CHEVRON, u.primary), new LinearLayout.LayoutParams(dp(20), dp(20)));
+    card.addView(sysRow, margins(0, 6, 0, 0));
+
+    cpuRow = new LinearLayout(this);
+    cpuRow.setGravity(Gravity.CENTER_VERTICAL);
+    cpuRow.setPadding(dp(4), 0, 0, 0);
+    cpuRow.addView(u.text("处理器", 14, u.text2, false), new LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT));
+    LinearLayout cpuTrack = segTrack();
+    cpuSeg = new TextView[CPU_CHOICES.length];
+    for (int i = 0; i < CPU_CHOICES.length; i++) {
+      int n = CPU_CHOICES[i];
+      cpuSeg[i] = seg(n + " 核");
+      cpuSeg[i].setOnClickListener(v -> {
+        ncpus = n;
+        refresh();
+      });
+      cpuTrack.addView(cpuSeg[i], new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+    }
+    cpuRow.addView(cpuTrack, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+    card.addView(cpuRow, margins(0, 2, 0, 0));
+
+    boot = u.button("启动安卓", Ui.FILLED);
+    card.addView(boot, margins(0, 14, 0, 0));
+    root.addView(card, margins(0, 0, 0, 12));
+
+    // ---- 工具：导入 APK、KernelSU、测速 ----
+    LinearLayout tools = new LinearLayout(this);
+    importBtn = u.button("导入 APK", Ui.TONAL);
+    ksuBtn = u.button("KernelSU", Ui.TONAL);
+    perfBtn = u.button("测速", Ui.TONAL);
+    Button[] tb = {importBtn, ksuBtn, perfBtn};
+    for (int i = 0; i < tb.length; i++) {
+      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+      if (i > 0) lp.setMarginStart(dp(8));
+      tools.addView(tb[i], lp);
+    }
+    root.addView(tools, margins(0, 0, 0, 12));
+
+    // ---- 画面 / 日志 ----
+    LinearLayout tabs = segTrack();
+    tabScreen = seg("画面");
+    tabLog = seg("日志");
+    tabs.addView(tabScreen, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+    tabs.addView(tabLog, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+    tabScreen.setOnClickListener(v -> showScreen(true));
+    tabLog.setOnClickListener(v -> showScreen(false));
+    root.addView(tabs, margins(0, 0, 0, 8));
 
     out = new TextView(this);
     out.setTypeface(Typeface.MONOSPACE);
     out.setTextSize(10);
+    out.setTextColor(u.termText);
     out.setTextIsSelectable(true);
     out.setGravity(Gravity.START);
+    out.setPadding(dp(12), dp(10), dp(12), dp(10));
     HorizontalScrollView hs = new HorizontalScrollView(this);
+    hs.setHorizontalScrollBarEnabled(false);
     hs.addView(out);
     scroll = new ScrollView(this);
     scroll.addView(hs);
-    // 日志和屏幕叠在同一块区域，「看画面 / 看日志」切换
-    FrameLayout area = new FrameLayout(this);
+    // 日志和屏幕叠在同一块区域，上面的「画面 / 日志」切换
+    area = new FrameLayout(this);
+    area.setBackground(termBox());
+    area.setClipToOutline(true);
     area.addView(scroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     screenBox = new FrameLayout(this);
     screenBox.setBackgroundColor(0xFF000000);
@@ -221,88 +291,86 @@ public class AndroidVmActivity extends Activity {
     screenCol.addView(screenHolder, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
     LinearLayout keys = new LinearLayout(this);
     keysRow = keys;
-    String[] keyNames = {"返回", "主页", "最近", "电源", "测流畅度", "全屏"};
-    int[] keyCodes = {VmScreen.KEY_BACK, VmScreen.KEY_HOMEPAGE, VmScreen.KEY_APPSELECT, VmScreen.KEY_POWER, -1, -2};
-    for (int i = 0; i < keyNames.length; i++) {
-      Button k = button(keyNames[i]);
+    keys.setGravity(Gravity.CENTER_VERTICAL);
+    keys.setBackgroundColor(u.keyBar);
+    keys.setPadding(dp(4), dp(2), dp(4), dp(2));
+    int[] icons = {Ui.Icon.BACK, Ui.Icon.HOME, Ui.Icon.RECENT, Ui.Icon.POWER};
+    int[] keyCodes = {VmScreen.KEY_BACK, VmScreen.KEY_HOMEPAGE, VmScreen.KEY_APPSELECT, VmScreen.KEY_POWER};
+    String[] keyNames = {"返回", "主页", "最近任务", "电源"};
+    for (int i = 0; i < icons.length; i++) {
+      Ui.Icon k = new Ui.Icon(this, icons[i], u.keyFg);
+      k.setContentDescription(keyNames[i]);
+      k.setBackground(u.ripple(u.round(0, 100), 100));
       int code = keyCodes[i];
-      k.setOnClickListener(v -> {
-        if (code == -2) setFullscreen(true);
-        else if (code < 0) measureSmoothness((Button) v);
-        else VmScreen.pressKey(code);
-      });
-      keys.addView(k);
+      k.setOnClickListener(v -> VmScreen.pressKey(code));
+      keys.addView(k, new LinearLayout.LayoutParams(0, dp(44), 1f));
     }
+    Button smooth = u.button("测流畅度", Ui.PLAIN);
+    smooth.setTextColor(u.keyFg);
+    smooth.setTextSize(13);
+    smooth.setOnClickListener(v -> measureSmoothness((Button) v));
+    keys.addView(smooth, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
+    Ui.Icon full = new Ui.Icon(this, Ui.Icon.FULL, u.keyFg);
+    full.setContentDescription("全屏");
+    full.setBackground(u.ripple(u.round(0, 100), 100));
+    full.setOnClickListener(v -> setFullscreen(true));
+    keys.addView(full, new LinearLayout.LayoutParams(dp(48), dp(44)));
     screenCol.addView(keys);
     screenBox.addView(screenCol, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     // 全屏时右上角一个半透明的小按钮退出（手机的返回手势也能退出）
     exitFull = new Button(this);
     exitFull.setText("退出全屏");
     exitFull.setAllCaps(false);
-    exitFull.setTextSize(11);
-    exitFull.setAlpha(0.45f);
+    exitFull.setTextSize(12);
+    exitFull.setTextColor(0xFFFFFFFF);
+    exitFull.setStateListAnimator(null);
+    exitFull.setBackground(u.round(0x66000000, 100));
     exitFull.setMinHeight(0);
     exitFull.setMinimumHeight(0);
-    exitFull.setPadding(dp(8), dp(2), dp(8), dp(2));
+    exitFull.setPadding(dp(12), dp(6), dp(12), dp(6));
     exitFull.setVisibility(android.view.View.GONE);
     exitFull.setOnClickListener(v -> setFullscreen(false));
-    screenBox.addView(exitFull, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        Gravity.TOP | Gravity.END));
+    FrameLayout.LayoutParams efl = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        Gravity.TOP | Gravity.END);
+    efl.setMargins(0, dp(8), dp(8), 0);
+    screenBox.addView(exitFull, efl);
     screenBox.setVisibility(android.view.View.GONE);
     area.addView(screenBox, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     root.addView(area, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
+    // ---- 控制台命令 ----
     LinearLayout row3 = new LinearLayout(this);
+    row3.setGravity(Gravity.CENTER_VERTICAL);
+    row3.setBackground(u.dark ? u.round(u.surface, 100) : u.outlined(u.surface, u.outline, 100));
+    row3.setPadding(dp(16), dp(4), dp(4), dp(4));
+    TextView prompt = u.text("$", 15, u.primary, true);
+    prompt.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+    row3.addView(prompt);
     input = new EditText(this);
     input.setHint("控制台命令");
+    input.setHintTextColor(u.text2);
+    input.setTextColor(u.text);
+    input.setTextSize(14);
+    input.setBackground(null);
+    input.setPadding(dp(10), dp(8), dp(8), dp(8));
     input.setSingleLine(true);
     input.setTypeface(Typeface.MONOSPACE);
     input.setImeOptions(EditorInfo.IME_ACTION_SEND);
     row3.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-    Button send = new Button(this);
-    send.setText("发送");
-    send.setAllCaps(false);
-    row3.addView(send);
-    importBtn = new Button(this);
-    importBtn.setText("导入 APK");
-    importBtn.setAllCaps(false);
-    row3.addView(importBtn);
-    ksuBtn = new Button(this);
-    ksuBtn.setText("KSU");
-    ksuBtn.setAllCaps(false);
-    row3.addView(ksuBtn);
-    perfBtn = new Button(this);
-    perfBtn.setText("测速");
-    perfBtn.setAllCaps(false);
-    row3.addView(perfBtn);
-    root.addView(row3);
+    Ui.Icon send = new Ui.Icon(this, Ui.Icon.SEND, u.onPrimary);
+    send.setContentDescription("发送");
+    send.setBackground(u.ripple(u.round(u.primary, 100), 100));
+    row3.addView(send, new LinearLayout.LayoutParams(dp(40), dp(40)));
+    root.addView(row3, margins(0, 10, 0, 0));
     setContentView(root);
-    chrome = new android.view.View[] {title, hint, row1, row2, status, row3};
+    chrome = new android.view.View[] {header, setupCard, card, tools, tabs, row3};
 
     download.setOnClickListener(v -> install());
-    sysBtn.setOnClickListener(v -> systemMenu());
-    boot.setOnClickListener(v -> startVm());
-    stop.setOnClickListener(v -> stopVm());
-    cpus.setOnClickListener(v -> {
-      ncpus = ncpus == 1 ? 2 : ncpus == 2 ? 4 : ncpus == 4 ? 6 : 1;
-      refresh();
+    sysRow.setOnClickListener(v -> systemMenu());
+    boot.setOnClickListener(v -> {
+      if (vm != null) stopVm();
+      else startVm();
     });
-    asyncBtn.setOnClickListener(v -> {
-      gfxMode = (gfxMode + 1) % 3;
-      String applied = VmGfx.appliedFeatures();
-      if (applied != null && !applied.equals(gfxFeatures()))
-        Toast.makeText(this, "渲染器已按另一种方式启动过，要从最近任务里把 App 划掉重开才生效", Toast.LENGTH_LONG).show();
-      refresh();
-    });
-    cgBtn.setOnClickListener(v -> {
-      trace = !trace;
-      refresh();
-    });
-    autoBtn.setOnClickListener(v -> {
-      autoSwipe = !autoSwipe;
-      refresh();
-    });
-    view.setOnClickListener(v -> showScreen(screenBox.getVisibility() != android.view.View.VISIBLE));
     send.setOnClickListener(v -> sendCommand());
     importBtn.setOnClickListener(v -> pickApk());
     ksuBtn.setOnClickListener(v -> ksuMenu());
@@ -311,21 +379,112 @@ public class AndroidVmActivity extends Activity {
       sendCommand();
       return true;
     });
-    copy.setOnClickListener(v -> {
-      if (vm != null) appendGfxLog();  // 运行中也带上渲染器日志（窗口接没接上等）
-      ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-      cm.setPrimaryClip(ClipData.newPlainText("android-vm", tail(log, 100_000)));
-      Toast.makeText(this, "已复制最后 10 万字", Toast.LENGTH_SHORT).show();
-    });
-    share.setOnClickListener(v -> {
-      if (vm != null) appendGfxLog();  // 运行中也带上渲染器日志（窗口接没接上等）
-      Intent i = new Intent(Intent.ACTION_SEND);
-      i.setType("text/plain");
-      i.putExtra(Intent.EXTRA_TEXT, tail(log, 100_000));
-      startActivity(Intent.createChooser(i, "分享日志"));
-    });
+    showStatus("未启动", Ui.IDLE);
+    showScreen(false);
     refresh();
     append(image.ready() ? "系统已下载，可以启动。" : "还没下载系统。");
+  }
+
+  /** 日志框：深色终端；深色模式下加一圈描边，不然和背景分不开 */
+  private android.graphics.drawable.Drawable termBox() {
+    return u.dark ? u.outlined(u.termBg, u.outline, 16) : u.round(u.termBg, 16);
+  }
+
+  private LinearLayout.LayoutParams margins(int l, int t, int r, int b) {
+    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+    lp.setMargins(dp(l), dp(t), dp(r), dp(b));
+    return lp;
+  }
+
+  /** 分段选择器的底槽 */
+  private LinearLayout segTrack() {
+    LinearLayout l = new LinearLayout(this);
+    l.setBackground(u.round(u.dark ? u.surfaceHi : 0xFFE6EAF0, 100));
+    l.setPadding(dp(3), dp(3), dp(3), dp(3));
+    return l;
+  }
+
+  private TextView seg(String s) {
+    TextView t = u.text(s, 14, u.text2, true);
+    t.setGravity(Gravity.CENTER);
+    t.setPadding(0, dp(7), 0, dp(7));
+    return t;
+  }
+
+  private void segSelect(TextView t, boolean on, boolean enabled) {
+    t.setBackground(on ? u.round(u.dark ? u.primaryContainer : u.surface, 100) : null);
+    t.setTextColor(on ? (u.dark ? u.onPrimaryContainer : u.text) : u.text2);
+    t.setEnabled(enabled);
+    t.setAlpha(enabled || on ? 1f : 0.5f);
+  }
+
+  private void moreMenu(android.view.View anchor) {
+    android.widget.PopupMenu m = new android.widget.PopupMenu(this, anchor);
+    m.getMenu().add(0, 1, 0, "复制日志");
+    m.getMenu().add(0, 2, 0, "分享日志");
+    m.getMenu().add(0, 3, 0, "使用说明");
+    m.getMenu().add(0, 4, 0, "开发者选项");
+    m.setOnMenuItemClickListener(it -> {
+      switch (it.getItemId()) {
+        case 1: copyLog(); break;
+        case 2: shareLog(); break;
+        case 3: help(); break;
+        default: devMenu(); break;
+      }
+      return true;
+    });
+    m.show();
+  }
+
+  private void copyLog() {
+    if (vm != null) appendGfxLog();  // 运行中也带上渲染器日志（窗口接没接上等）
+    ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+    cm.setPrimaryClip(ClipData.newPlainText("android-vm", tail(log, 100_000)));
+    Toast.makeText(this, "已复制最后 10 万字", Toast.LENGTH_SHORT).show();
+  }
+
+  private void shareLog() {
+    if (vm != null) appendGfxLog();
+    Intent i = new Intent(Intent.ACTION_SEND);
+    i.setType("text/plain");
+    i.putExtra(Intent.EXTRA_TEXT, tail(log, 100_000));
+    startActivity(Intent.createChooser(i, "分享日志"));
+  }
+
+  private void help() {
+    new AlertDialog.Builder(this).setTitle("使用说明").setMessage(
+        "· 第一次先「下载系统」：从 Google 官方下载 Android 14 模拟器镜像（705 MB），手机上拆包后约占 1.5 GB。\n\n"
+        + "· 启动前在 开发者选项 里打开「停用子进程限制」（Disable child process restrictions）："
+        + "虚拟机里每个进程在手机上都是这个 App 的一个子进程，安卓默认超过 32 个就会被系统杀掉。\n\n"
+        + "· 启动时请插电、别锁屏、别切走。出问题时点右上角「⋮ → 分享日志」发过来。\n\n"
+        + "· 「日志」页下面的输入框可以敲控制台命令，例如 getprop sys.boot_completed。\n\n"
+        + "· 开机完成后「导入 APK」可以把手机上的 APK 装进虚拟机（单个 APK；.xapk/.apks 这类拆分包装不了）。\n\n"
+        + "· KernelSU 用 LKM 方式装（支持官方 KernelSU 和 SukiSU Nova 的管理器），点「KernelSU」→「怎么装？」。"
+        + "开机过程中连按三下音量下进入安全模式（不加载模块）。\n\n"
+        + "· 「系统 → 更换」可以导入别的系统镜像（GSI 的 system.img，支持 .zip / .xz / .gz / 稀疏镜像）换着用，"
+        + "vendor 和内核仍用原版的，两个系统的 /data 分开。")
+        .setPositiveButton("知道了", null).show();
+  }
+
+  /** 调试用的开关：跟踪、测流畅度时自动滑、图形渲染模式 */
+  private void devMenu() {
+    String[] items = {
+      "跟踪（atrace）：" + (trace ? "开" : "关"),
+      "测流畅度：" + (autoSwipe ? "自动滑" : "手动滑"),
+      GFX_MODE_BTN[gfxMode] + "（" + GFX_MODE_DESC[gfxMode] + "）",
+    };
+    new AlertDialog.Builder(this).setTitle("开发者选项（点一下切换）").setItems(items, (d, w) -> {
+      if (w == 0) trace = !trace;
+      else if (w == 1) autoSwipe = !autoSwipe;
+      else if (vm != null) Toast.makeText(this, "虚拟机运行中不能改图形模式", Toast.LENGTH_SHORT).show();
+      else {
+        gfxMode = (gfxMode + 1) % 3;
+        String applied = VmGfx.appliedFeatures();
+        if (applied != null && !applied.equals(gfxFeatures()))
+          Toast.makeText(this, "渲染器已按另一种方式启动过，要从最近任务里把 App 划掉重开才生效", Toast.LENGTH_LONG).show();
+      }
+      devMenu();
+    }).setNegativeButton("关闭", null).show();
   }
 
   /**
@@ -337,6 +496,8 @@ public class AndroidVmActivity extends Activity {
     fullscreen = on;
     if (on) showScreen(true);
     for (android.view.View v : chrome) v.setVisibility(on ? android.view.View.GONE : android.view.View.VISIBLE);
+    area.setBackground(on ? null : termBox());
+    area.setClipToOutline(!on);
     keysRow.setVisibility(on ? android.view.View.GONE : android.view.View.VISIBLE);
     exitFull.setVisibility(on ? android.view.View.VISIBLE : android.view.View.GONE);
     // 主题自带的标题栏（「虚拟安卓」）也要藏，不然盖住虚拟机的状态栏
@@ -345,9 +506,6 @@ public class AndroidVmActivity extends Activity {
       if (on) ab.hide();
       else ab.show();
     }
-    int pad = on ? 0 : dp(12);
-    rootView.setPadding(pad, pad, pad, pad);
-    if (Build.VERSION.SDK_INT >= 20) rootView.setFitsSystemWindows(!on);
     android.view.Window w = getWindow();
     if (Build.VERSION.SDK_INT >= 28) {
       WindowManager.LayoutParams lp = w.getAttributes();
@@ -370,9 +528,10 @@ public class AndroidVmActivity extends Activity {
       w.getDecorView().setSystemUiVisibility(on ? (android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
           | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
           | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-          | android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE) : 0);
+          | android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE) : baseUiFlags);
     }
     rootView.requestApplyInsets();
+    if (!on) refresh();  // 「第一次使用」卡片等按状态显示
     if (Build.VERSION.SDK_INT >= 33) {
       android.window.OnBackInvokedDispatcher d = getOnBackInvokedDispatcher();
       if (on) {
@@ -415,7 +574,8 @@ public class AndroidVmActivity extends Activity {
     if (!on && fullscreen) setFullscreen(false);
     screenBox.setVisibility(on ? android.view.View.VISIBLE : android.view.View.GONE);
     scroll.setVisibility(on ? android.view.View.GONE : android.view.View.VISIBLE);
-    view.setText(on ? "看日志" : "看画面");
+    segSelect(tabScreen, on, true);
+    segSelect(tabLog, !on, true);
   }
 
   private static String tail(CharSequence s, int n) {
@@ -424,17 +584,22 @@ public class AndroidVmActivity extends Activity {
 
   private void refresh() {
     boolean running = vm != null;
-    download.setEnabled(!busy && !running && !image.ready());
-    boot.setEnabled(!busy && !running && image.ready() && (!useGsi || gsi.ready()));
-    sysBtn.setEnabled(!busy && !running);
-    title.setText("虚拟安卓 · " + (useGsi ? "导入的系统" : "原版 Android 14") + " · 版本 " + BuildConfigVersion());
-    stop.setEnabled(running);
-    cpus.setEnabled(!running);
-    cpus.setText(ncpus + " 核");
-    cgBtn.setText(trace ? "跟踪开" : "跟踪关");
-    autoBtn.setText(autoSwipe ? "自动滑" : "手动滑");
-    asyncBtn.setEnabled(!running);
-    asyncBtn.setText(GFX_MODE_BTN[gfxMode]);
+    int vis = android.view.View.VISIBLE, gone = android.view.View.GONE;
+    if (!fullscreen) setupCard.setVisibility(image.ready() ? gone : vis);
+    Ui.enable(download, !busy && !running && !image.ready());
+    download.setText(busy && !running && !image.ready() ? "下载中…" : "下载系统");
+    // 一个按钮：没运行时「启动安卓」，运行中变成「停止」
+    boot.setText(running ? "停止" : "启动安卓");
+    u.style(boot, running ? Ui.DANGER : Ui.FILLED);
+    Ui.enable(boot, running || (!busy && image.ready() && (!useGsi || gsi.ready())));
+    // 运行中系统和核数改不了，收起来省地方，只在标题下面显示
+    sysRow.setVisibility(running ? gone : vis);
+    cpuRow.setVisibility(running ? gone : vis);
+    sysRow.setEnabled(!busy && !running);
+    sysRow.setAlpha(busy ? 0.5f : 1f);
+    sysValue.setText(useGsi ? gsi.info() : "原版 Android 14");
+    subtitle.setText((useGsi ? "导入的系统" : "原版 Android 14") + " · " + ncpus + " 核 · 版本 " + BuildConfigVersion());
+    for (int i = 0; i < cpuSeg.length; i++) segSelect(cpuSeg[i], CPU_CHOICES[i] == ncpus, !running);
   }
 
   private String gfxFeatures() {
@@ -444,16 +609,6 @@ public class AndroidVmActivity extends Activity {
   private static String gfxFeatures(int mode) {
     return mode == 0 ? "GlAsyncSwap:enabled,AsyncComposeSupport:enabled,SyncBufferData:disabled"
         : mode == 1 ? "GlAsyncSwap:enabled,AsyncComposeSupport:enabled" : "";
-  }
-
-  private Button button(String text) {
-    Button b = new Button(this);
-    b.setText(text);
-    b.setAllCaps(false);
-    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-    lp.setMargins(0, 0, dp(4), 0);
-    b.setLayoutParams(lp);
-    return b;
   }
 
   private int dp(int v) {
@@ -554,7 +709,7 @@ public class AndroidVmActivity extends Activity {
     zygoteDeaths = 0;
     stopping = false;
     sfDeaths = 0;
-    showStatus("启动中：内核", 0xFFFFF3CD);
+    showStatus("启动中：内核", Ui.WORK);
     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     new Thread(() -> {
       String end;
@@ -570,8 +725,10 @@ public class AndroidVmActivity extends Activity {
         if (importing) importDone("导入 APK：虚拟机已停止，没装完");
         if (ksuBusy) ksuDone("KSU：虚拟机已停止");
         perfBusy = false;
-        if (stage < STAGES.length - 1)
-          showStatus("虚拟机已结束，停在：" + STAGES[stage][1] + "（把日志分享过来）", 0xFFF8D7DA);
+        if (stopping) showStatus("已停止", Ui.IDLE);
+        else if (stage < STAGES.length - 1)
+          showStatus("虚拟机已结束，停在：" + STAGES[stage][1] + "（把日志分享过来）", Ui.ERR);
+        else showStatus("虚拟机已结束", Ui.IDLE);
         busy = false;
         append(e);
         appendGfxLog();
@@ -629,7 +786,7 @@ public class AndroidVmActivity extends Activity {
         stage = 0;
         zygoteDeaths = 0;
         sfDeaths = 0;
-        showStatus("重启中：内核", 0xFFFFF3CD);
+        showStatus("重启中：内核", Ui.WORK);
       }
     } finally {
       if (net != null) net.destroy();
@@ -828,22 +985,22 @@ public class AndroidVmActivity extends Activity {
   private void checkStage(String line, double sec) {
     if (line.contains("Service 'surfaceflinger'") && (line.contains("exited") || line.contains("received signal"))) {
       sfDeaths++;
-      showStatus("图形服务 surfaceflinger 崩溃了 " + sfDeaths + " 次（每次都会连带重启 zygote），请分享日志", 0xFFF8D7DA);
+      showStatus("图形服务 surfaceflinger 崩溃了 " + sfDeaths + " 次（每次都会连带重启 zygote），请分享日志", Ui.ERR);
       return;
     }
     if (line.contains("Service 'zygote'") && (line.contains("exited") || line.contains("received signal"))) {
       zygoteDeaths++;
       if (zygoteDeaths <= 3) autoDiagnose();
       if (sfDeaths > 0) return;  // surfaceflinger 崩溃连带的，状态栏已经说了
-      showStatus("zygote 退出了 " + zygoteDeaths + " 次，正在重启（停在：" + STAGES[stage][1] + "）", 0xFFF8D7DA);
+      showStatus("zygote 退出了 " + zygoteDeaths + " 次，正在重启（停在：" + STAGES[stage][1] + "）", Ui.ERR);
       return;
     }
     if (line.startsWith("reboot: Restarting system")) {
-      showStatus("虚拟机重启中……", 0xFFFFF3CD);
+      showStatus("虚拟机重启中……", Ui.WORK);
       return;
     }
     if (line.contains("InitFatalReboot") || line.startsWith("reboot: ")) {
-      showStatus("安卓 init 出错要求重启（停在：" + STAGES[stage][1] + "），请分享日志", 0xFFF8D7DA);
+      showStatus("安卓 init 出错要求重启（停在：" + STAGES[stage][1] + "），请分享日志", Ui.ERR);
       return;
     }
     for (int i = STAGES.length - 1; i > stage; i--) {
@@ -853,7 +1010,7 @@ public class AndroidVmActivity extends Activity {
         if (STAGES[i][0].contains("bootanim")) send(PROBE_URLS_CMD);
         if (i == STAGES.length - 1) {
           send(PROBE_URLS_CMD);
-          showStatus(String.format(Locale.ROOT, "✅ 安卓启动完成！用时 %.0f 秒。可以在下面输入命令试试", sec), 0xFFD4EDDA);
+          showStatus(String.format(Locale.ROOT, "安卓启动完成，用时 %.0f 秒", sec), Ui.OK);
           ui.post(() -> {
             Toast.makeText(this, "虚拟安卓启动完成", Toast.LENGTH_LONG).show();
             showScreen(true);
@@ -863,7 +1020,7 @@ public class AndroidVmActivity extends Activity {
           ui.postDelayed(this::netDiagnose, 30000);
         } else {
           showStatus(String.format(Locale.ROOT, "启动中（%d/%d）：%s，已用 %.0f 秒", i, STAGES.length - 1, STAGES[i][1], sec),
-              0xFFFFF3CD);
+              Ui.WORK);
         }
         return;
       }
@@ -886,10 +1043,15 @@ public class AndroidVmActivity extends Activity {
     }
   }
 
-  private void showStatus(String text, int color) {
+  /** 状态行：文字 + 状态灯（level 是 Ui.IDLE / WORK / OK / ERR，灯和底色跟着变） */
+  private void showStatus(String text, int level) {
     ui.post(() -> {
       status.setText(text);
-      status.setBackgroundColor(color);
+      GradientDrawable dot = new GradientDrawable();
+      dot.setShape(GradientDrawable.OVAL);
+      dot.setColor(u.stateColor(level));
+      statusDot.setBackground(dot);
+      statusRow.setBackground(u.round(u.stateTint(level), 12));
     });
   }
 
@@ -1592,7 +1754,7 @@ public class AndroidVmActivity extends Activity {
     }
     busy = true;
     refresh();
-    showStatus("导入系统镜像：" + name, 0xFFFFF3CD);
+    showStatus("导入系统镜像：" + name, Ui.WORK);
     append("导入系统镜像：" + name + (size > 0 ? String.format(Locale.ROOT, "（%.0f MB）", size / 1048576.0) : ""));
     long total = size;
     new Thread(() -> {
@@ -1602,7 +1764,7 @@ public class AndroidVmActivity extends Activity {
         if (in == null) throw new IOException("读不到文件");
         String line = gsi.importFrom(in, name, total, (what, done, all) -> ui.post(() -> showStatus(
             all > 0 ? String.format(Locale.ROOT, "%s：%d%%（%.0f / %.0f MB）", what, done * 100 / all, done / 1048576.0, all / 1048576.0)
-                : String.format(Locale.ROOT, "%s：%.0f MB", what, done / 1048576.0), 0xFFFFF3CD)));
+                : String.format(Locale.ROOT, "%s：%.0f MB", what, done / 1048576.0), Ui.WORK)));
         msg = "导入完成：" + line + "。下次启动用它（第一次开机要初始化 /data，比较慢）";
         ok = true;
       } catch (Exception e) {
@@ -1613,7 +1775,7 @@ public class AndroidVmActivity extends Activity {
       ui.post(() -> {
         busy = false;
         append(m);
-        showStatus(done ? "导入完成" : "导入失败", done ? 0xFFD4EDDA : 0xFFF8D7DA);
+        showStatus(done ? "导入完成" : "导入失败", done ? Ui.OK : Ui.ERR);
         if (done) setUseGsi(true);
         else refresh();
       });
