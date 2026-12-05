@@ -635,5 +635,11 @@ v65、v66 不用测了，装 v67，测法一样：附加内核参数 `kimage=sha
 再多一项：客户代码死循环，借出方每 1 ms 给借用方发一次时钟信号。每次内核都在借用方里以借来的 CPU 和任务运行，
 第 5 次改写客户的程序计数器让它跳出循环（返回 42）。投递信号、切换任务靠的就是这一步。云端 39 位、48 位宿主都通过。
 
-v65–v69 不用测了，装 v70，测法一样：附加内核参数 `kimage=shared cohost_test=20`，开机后复制日志，看 `cohost_test` 那几行
-（最后三行是新的：`guest mm in borrower`、`guest faults in borrower`、`timer in borrower`）。
+### v71：正式的系统调用入口（C1.5b 原型）
+
+再多一项：客户代码先把自己的 TLS 寄存器（TPIDR_EL0）指向一个没映射的地址，再调 getpid。
+入口处理函数先换回本进程的宿主 TLS（不换的话，内核读 CPU 编号就会读到客户的地址），把全部寄存器交给 UML 正式的 `handle_syscall`，
+返回时把寄存器和客户的 TLS 原样还回去。云端 39 位、48 位宿主都通过；模拟器里比最简路径只多约 10%。
+
+v65–v70 不用测了，装 v71，测法一样：附加内核参数 `kimage=shared cohost_test=20`，开机后复制日志，看 `cohost_test` 那几行
+（新的是最后四行：`guest mm in borrower`、`guest faults in borrower`、`timer in borrower`、`full entry in borrower`）。

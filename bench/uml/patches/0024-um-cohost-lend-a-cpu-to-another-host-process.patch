@@ -1,8 +1,8 @@
 diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
-index 826cf9fff..cec104f73 100644
+index 826cf9fff..0e6522281 100644
 --- a/arch/um/include/shared/os.h
 +++ b/arch/um/include/shared/os.h
-@@ -211,6 +211,39 @@ extern int os_protect_memory(void *addr, unsigned long len,
+@@ -211,6 +211,44 @@ extern int os_protect_memory(void *addr, unsigned long len,
  extern int os_unmap_memory(void *addr, int len);
  extern int os_share_image(unsigned long start, unsigned long len, int fd);
  extern int os_share_image_check(volatile unsigned long *word);
@@ -26,6 +26,11 @@ index 826cf9fff..cec104f73 100644
 +					     int is_write));
 +extern unsigned long os_cohost_fault_count(void);
 +extern void os_cohost_set_tick(unsigned long ns);
++struct uml_pt_regs;
++extern int os_cohost_entry_setup(unsigned long guest_top,
++				 struct uml_pt_regs *(*regs)(void),
++				 void (*syscall_fn)(struct uml_pt_regs *r));
++extern unsigned long os_cohost_entries(void);
 +extern int os_cohost_irq_setup(unsigned long (*kernel)(unsigned long pc));
 +extern long os_cohost_guest_call(unsigned long entry, unsigned long arg);
 +extern int os_cohost_sigsys_test(unsigned long guest_top, unsigned long guest_code,
@@ -57,10 +62,10 @@ index de2b71d35..4d7c80212 100644
  obj-$(CONFIG_GPROF)	+= gprof_syms.o
 diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
 new file mode 100644
-index 000000000..9506a1647
+index 000000000..85f1a8872
 --- /dev/null
 +++ b/arch/um/kernel/cohost_test.c
-@@ -0,0 +1,612 @@
+@@ -0,0 +1,721 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * cohost_test=<n>: boot-time test of co-hosted step C1.3 (see
@@ -92,6 +97,7 @@ index 000000000..9506a1647
 +#include <linux/utsname.h>
 +#include <mem.h>
 +#include <kern_util.h>
++#include <skas.h>
 +#include <asm/sections.h>
 +#include <asm/syscall.h>
 +#include <asm/unistd.h>
@@ -528,6 +534,113 @@ index 000000000..9506a1647
 +		t.ret == 42 ? "ok" : "WRONG", (t2 - t0) / 1000, err, t.map_err, t.setup_err);
 +}
 +
++/*
++ * C1.5b: the real syscall entry, TLS switch included. The guest points
++ * TPIDR_EL0 at an unmapped address and calls getpid. The entry handler
++ * must switch to the host TLS before any kernel code runs (else
++ * smp_processor_id() reads the guest's address and faults), hand the full
++ * register set to UML's handle_syscall(), and restore the guest's
++ * TPIDR_EL0 and registers on the way out.
++ */
++#define C15B_CODE	0x20300000UL
++#define C15B_DATA	(C15B_CODE + 0x800)
++#define C15B_GUEST_TP	0x1234000UL	/* nothing mapped there */
++
++struct c15b {
++	struct mm_struct *mm;
++	int map_err, setup_err, cpu, kernel_cpu;
++	unsigned long kernel_saw_tp, entries;
++	unsigned long out[3];		/* guest tp, tp after svc, getpid */
++	unsigned long long ns;		/* per guest getpid, full path */
++};
++
++#define C15B_ROUNDS	2000
++
++static struct c15b *c15b_cur;
++
++static struct uml_pt_regs *cohost_entry_regs(void)
++{
++	return &current->thread.regs.regs;
++}
++
++static void cohost_entry_syscall(struct uml_pt_regs *r)
++{
++	c15b_cur->kernel_saw_tp = REGS_TLS(r->gp);
++	c15b_cur->kernel_cpu = smp_processor_id();
++	handle_syscall(r);
++}
++
++static int borrowed_entry(void *p)
++{
++	struct c15b *t = p;
++	unsigned long long t0;
++	int i;
++
++	t->map_err = cohost_map_range(t->mm, C15B_CODE, C15B_CODE + PAGE_SIZE, 0,
++				      NULL);
++	if (t->map_err)
++		return 0;
++	t->setup_err = os_cohost_entry_setup((unsigned long) __binary_start,
++					     cohost_entry_regs, cohost_entry_syscall);
++	if (t->setup_err)
++		return 0;
++	os_cohost_guest_call(C15B_CODE, C15B_DATA);
++	memcpy(t->out, (void *) C15B_DATA, sizeof(t->out));
++	t0 = os_cohost_now_ns();
++	for (i = 0; i < C15B_ROUNDS; i++)
++		os_cohost_guest_call(C15B_CODE, C15B_DATA);
++	t->ns = (os_cohost_now_ns() - t0) / C15B_ROUNDS;
++	t->entries = os_cohost_entries();
++	return 0;
++}
++
++static void cohost_entry_test(struct c14 *t14)
++{
++	static const u32 code[] = {
++		0xaa0003e9,	/* mov x9, x0 */
++		0xf940012a,	/* ldr x10, [x9] */
++		0xd53bd04b,	/* mrs x11, tpidr_el0  (host tp) */
++		0xd51bd04a,	/* msr tpidr_el0, x10  (guest tp) */
++		0xd2801588,	/* mov x8, #172 (getpid) */
++		0xd4000001,	/* svc #0 */
++		0xd53bd04c,	/* mrs x12, tpidr_el0 */
++		0xd51bd04b,	/* msr tpidr_el0, x11 */
++		0xf900052c,	/* str x12, [x9, #8] */
++		0xf9000920,	/* str x0, [x9, #16] */
++		0xd65f03c0,	/* ret */
++	};
++	unsigned long tp = C15B_GUEST_TP;
++	struct c15b t = { .mm = t14->mm };
++	unsigned long flags, errno_at, a;
++	unsigned long long t0, t1, t2;
++	int host_pid, err;
++	volatile int lent = 0;
++
++	a = vm_mmap(NULL, C15B_CODE, PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
++		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
++	if (a != C15B_CODE ||
++	    copy_to_user((void __user *) C15B_CODE, code, sizeof(code)) ||
++	    copy_to_user((void __user *) C15B_DATA, &tp, sizeof(tp))) {
++		pr_err("cohost_test: guest entry test setup failed (%#lx)\n", a);
++		return;
++	}
++	c15b_cur = &t;
++	local_irq_save(flags);
++	t.cpu = smp_processor_id();
++	err = os_cohost_lend(t.cpu, page_address(t14->stack) +
++			     (PAGE_SIZE << BORROW_STACK_ORDER), borrowed_entry, &t,
++			     &lent, &host_pid, &t0, &t1, &t2, &errno_at);
++	local_irq_restore(flags);
++	pr_info("cohost_test: full entry in borrower (host pid %d): %lu entries, guest tp %#lx, "
++		"kernel saw %#lx on host TLS as cpu %d, handle_syscall getpid -> %ld (task %d, %s), "
++		"guest tp after %#lx (%s), %llu ns per guest getpid, err %d/%d/%d\n", host_pid, t.entries,
++		t.out[0], t.kernel_saw_tp, t.kernel_cpu, (long) t.out[2], task_tgid_nr(current),
++		(long) t.out[2] == task_tgid_nr(current) && t.kernel_cpu == t.cpu &&
++		t.kernel_saw_tp == C15B_GUEST_TP ? "ok" : "WRONG",
++		t.out[1], t.out[1] == C15B_GUEST_TP ? "kept" : "LOST", t.ns,
++		err, t.map_err, t.setup_err);
++}
++
 +static int cohost_mm_thread(void *p)
 +{
 +	static const u32 code[] = {
@@ -569,6 +682,7 @@ index 000000000..9506a1647
 +		mark == C14_MAGIC ? "ok" : "NOT shared", err, t->map_err, t->trap_err);
 +	cohost_fault_test(t);
 +	cohost_irq_test(t);
++	cohost_entry_test(t);
 +	err = 0;
 +unuse:
 +	kthread_unuse_mm(t->mm);
@@ -697,10 +811,10 @@ index f8d672d57..4d2b4146a 100644
  
 diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 new file mode 100644
-index 000000000..592126dd6
+index 000000000..39476be41
 --- /dev/null
 +++ b/arch/um/os-Linux/cohost.c
-@@ -0,0 +1,566 @@
+@@ -0,0 +1,641 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Co-hosted mode, step C1.3 (android/docs/cohost.md): lend a CPU to another
@@ -752,6 +866,7 @@ index 000000000..592126dd6
 +#include <os.h>
 +#include <sysdep/mcontext.h>
 +#include <sysdep/faultinfo.h>
++#include <sysdep/ptrace.h>
 +
 +#ifdef __aarch64__
 +/* x0 flags, x1 stack top, x2 tls (unused without CLONE_SETTLS), x3 fn, x4 arg.
@@ -1214,6 +1329,80 @@ index 000000000..592126dd6
 +	sigaddset(&alrm, SIGALRM);
 +	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &alrm, NULL, _NSIG / 8);
 +	return 0;
++}
++
++/*
++ * C1.5b: the real syscall entry. Guest code owns TPIDR_EL0 -- libc sets
++ * it with an unprivileged msr -- so a handler entered from guest code
++ * runs on the guest's TLS, and any kernel code touching a host __thread
++ * (__curr_cpu behind smp_processor_id(), signals_enabled, errno) would
++ * read guest memory. Entry therefore first switches to this process's own
++ * host TLS, found at a fixed per-process address (a private page in the
++ * kernel region, not in the shared image), then copies the guest
++ * registers into the task's pt_regs, runs UML's handle_syscall() --
++ * tracing, seccomp, the syscall, the return value -- and copies them
++ * back, the guest's TPIDR_EL0 included.
++ */
++#define COHOST_PERPROC	0x5f00000000UL
++
++struct cohost_perproc {
++	unsigned long host_tp;
++	struct uml_pt_regs *(*regs)(void);
++	void (*syscall)(struct uml_pt_regs *r);
++	unsigned long entries;
++};
++
++static __attribute__((no_stack_protector)) void
++cohost_entry_handler(int sig, siginfo_t *si, void *ctx)
++{
++	struct cohost_perproc *pp = (struct cohost_perproc *) COHOST_PERPROC;
++	ucontext_t *uc = ctx;
++	struct uml_pt_regs *r;
++	unsigned long guest_tp;
++
++	asm volatile("mrs %0, tpidr_el0" : "=r" (guest_tp));
++	asm volatile("msr tpidr_el0, %0" : : "r" (pp->host_tp) : "memory");
++	pp->entries++;
++	r = pp->regs();
++	get_regs_from_mc(r, &uc->uc_mcontext);
++	REGS_TLS(r->gp) = guest_tp;
++	pp->syscall(r);
++	get_mc_from_regs(r, &uc->uc_mcontext, 0);
++	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
++}
++
++int os_cohost_entry_setup(unsigned long guest_top,
++			  struct uml_pt_regs *(*regs)(void),
++			  void (*syscall_fn)(struct uml_pt_regs *r))
++{
++	struct cohost_perproc *pp;
++	struct sigaction sa = { };
++	int err;
++
++	pp = mmap((void *) COHOST_PERPROC, UM_KERN_PAGE_SIZE,
++		  PROT_READ | PROT_WRITE,
++		  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++	if (pp == MAP_FAILED)
++		return -errno;
++	if (pp != (void *) COHOST_PERPROC)
++		return -EEXIST;
++	asm volatile("mrs %0, tpidr_el0" : "=r" (pp->host_tp));
++	pp->regs = regs;
++	pp->syscall = syscall_fn;
++
++	/* The same filter as the C1.5a path; only the handler differs. */
++	sa.sa_sigaction = cohost_entry_handler;
++	sa.sa_flags = SA_SIGINFO;
++	sigfillset(&sa.sa_mask);
++	err = os_cohost_trap_setup(guest_top, NULL);
++	if (err)
++		return err;
++	return sigaction(SIGSYS, &sa, NULL) < 0 ? -errno : 0;
++}
++
++unsigned long os_cohost_entries(void)
++{
++	return ((struct cohost_perproc *) COHOST_PERPROC)->entries;
 +}
 +
 +/* Call guest code: entry(arg) with the guest's calling convention. */
