@@ -451,10 +451,10 @@ index 0000000..4493fc3
 +core_initcall(um_cntvct_init);
 diff --git a/new/arch/arm64/um/vdso/vgettimeofday.c b/arch/arm64/um/vdso/vgettimeofday.c
 new file mode 100644
-index 0000000..e7a92bc
+index 0000000..8ae145c
 --- /dev/null
 +++ b/arch/arm64/um/vdso/vgettimeofday.c
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,170 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * clock_gettime() and gettimeofday() for UML/arm64 guests, without entering
@@ -482,6 +482,17 @@ index 0000000..e7a92bc
 +/* Placed by vdso.lds.S at the page below the vDSO; hidden, so adrp+add. */
 +extern const struct um_vvar _um_vvar __attribute__((visibility("hidden")));
 +
++/*
++ * The kernel rewrites this page under the readers' feet, so every field is
++ * read through a volatile pointer, with compiler barriers around the seq
++ * checks. Plain loads are not enough: the compiler is entitled to assume a
++ * const object does not change, and v64's first build hoisted cycle_last and
++ * friends out of the retry loop altogether -- a reader then combined a new
++ * base with an old cycle_last and saw time jump a tick ahead.
++ */
++typedef const volatile struct um_vvar vvar_t;
++#define barrier() __asm__ volatile("" : : : "memory")
++
 +static inline long sys2(long nr, long a, long b)
 +{
 +	register long x8 __asm__("x8") = nr;
@@ -501,7 +512,7 @@ index 0000000..e7a92bc
 +}
 +
 +/* 0 on success; -1 if the caller must make the system call. */
-+static inline int do_hres(const struct um_vvar *v, int idx, struct ts *t)
++static inline int do_hres(vvar_t *v, int idx, struct ts *t)
 +{
 +	unsigned int seq;
 +	u64 sec, ns;
@@ -511,12 +522,14 @@ index 0000000..e7a92bc
 +		unsigned int mult, shift;
 +
 +		seq = __atomic_load_n(&v->seq, __ATOMIC_ACQUIRE);
++		barrier();
 +		if (seq & 1)
 +			continue;
 +		if (!v->enabled)
 +			return -1;
 +
 +		chk = __atomic_load_n(&v->check_cnt, __ATOMIC_ACQUIRE);
++		barrier();
 +		c = cntvct();
 +		if (c - chk > v->check_gap)
 +			return -1;
@@ -540,6 +553,7 @@ index 0000000..e7a92bc
 +		sec = v->base[idx].sec;
 +		ns = (v->base[idx].nsec + delta * mult) >> shift;
 +
++		barrier();
 +		__atomic_thread_fence(__ATOMIC_ACQUIRE);
 +	} while ((seq & 1) || __atomic_load_n(&v->seq, __ATOMIC_RELAXED) != seq);
 +
@@ -552,18 +566,20 @@ index 0000000..e7a92bc
 +	return 0;
 +}
 +
-+static inline int do_coarse(const struct um_vvar *v, int idx, struct ts *t)
++static inline int do_coarse(vvar_t *v, int idx, struct ts *t)
 +{
 +	unsigned int seq;
 +
 +	do {
 +		seq = __atomic_load_n(&v->seq, __ATOMIC_ACQUIRE);
++		barrier();
 +		if (seq & 1)
 +			continue;
 +		if (!v->enabled)
 +			return -1;
 +		t->tv_sec = v->coarse[idx].sec;
 +		t->tv_nsec = v->coarse[idx].nsec;
++		barrier();
 +		__atomic_thread_fence(__ATOMIC_ACQUIRE);
 +	} while ((seq & 1) || __atomic_load_n(&v->seq, __ATOMIC_RELAXED) != seq);
 +	return 0;
@@ -574,7 +590,7 @@ index 0000000..e7a92bc
 +
 +int __kernel_clock_gettime(int clk, struct ts *t)
 +{
-+	const struct um_vvar *v = &_um_vvar;
++	vvar_t *v = &_um_vvar;
 +	int r = -1;
 +
 +	switch (clk) {
@@ -592,7 +608,7 @@ index 0000000..e7a92bc
 +
 +int __kernel_gettimeofday(struct tv *tv, struct tz *tz)
 +{
-+	const struct um_vvar *v = &_um_vvar;
++	vvar_t *v = &_um_vvar;
 +	struct ts t;
 +
 +	if (tv) {
