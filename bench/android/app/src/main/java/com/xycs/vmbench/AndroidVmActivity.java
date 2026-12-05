@@ -96,6 +96,13 @@ public class AndroidVmActivity extends Activity {
   private static final String IMPORT_NAME = "import.apk";
   private static final String IMPORT_MARK = "==导入结束==";
   private Button importBtn;
+  // 全屏：只留虚拟机画面，藏掉标题、按钮、日志和手机自己的状态栏、导航栏
+  private boolean fullscreen;
+  private LinearLayout rootView, keysRow;
+  private android.view.View[] chrome;
+  private Button exitFull;
+  // 安卓 13 起返回手势走 OnBackInvokedCallback（目标 SDK 36 的 App 在安卓 16 上不再调用 onBackPressed）
+  private Object backCallback;
   private volatile boolean importing;
   private volatile int importSeq;
   private volatile boolean swiping;
@@ -108,6 +115,7 @@ public class AndroidVmActivity extends Activity {
     int pad = dp(12);
 
     LinearLayout root = new LinearLayout(this);
+    rootView = root;
     root.setOrientation(LinearLayout.VERTICAL);
     root.setPadding(pad, pad, pad, pad);
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
@@ -186,19 +194,34 @@ public class AndroidVmActivity extends Activity {
         new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
     screenCol.addView(screenHolder, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
     LinearLayout keys = new LinearLayout(this);
-    String[] keyNames = {"返回", "主页", "最近", "电源", "测流畅度"};
-    int[] keyCodes = {VmScreen.KEY_BACK, VmScreen.KEY_HOMEPAGE, VmScreen.KEY_APPSELECT, VmScreen.KEY_POWER, -1};
+    keysRow = keys;
+    String[] keyNames = {"返回", "主页", "最近", "电源", "测流畅度", "全屏"};
+    int[] keyCodes = {VmScreen.KEY_BACK, VmScreen.KEY_HOMEPAGE, VmScreen.KEY_APPSELECT, VmScreen.KEY_POWER, -1, -2};
     for (int i = 0; i < keyNames.length; i++) {
       Button k = button(keyNames[i]);
       int code = keyCodes[i];
       k.setOnClickListener(v -> {
-        if (code < 0) measureSmoothness((Button) v);
+        if (code == -2) setFullscreen(true);
+        else if (code < 0) measureSmoothness((Button) v);
         else VmScreen.pressKey(code);
       });
       keys.addView(k);
     }
     screenCol.addView(keys);
     screenBox.addView(screenCol, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    // 全屏时右上角一个半透明的小按钮退出（手机的返回手势也能退出）
+    exitFull = new Button(this);
+    exitFull.setText("退出全屏");
+    exitFull.setAllCaps(false);
+    exitFull.setTextSize(11);
+    exitFull.setAlpha(0.45f);
+    exitFull.setMinHeight(0);
+    exitFull.setMinimumHeight(0);
+    exitFull.setPadding(dp(8), dp(2), dp(8), dp(2));
+    exitFull.setVisibility(android.view.View.GONE);
+    exitFull.setOnClickListener(v -> setFullscreen(false));
+    screenBox.addView(exitFull, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        Gravity.TOP | Gravity.END));
     screenBox.setVisibility(android.view.View.GONE);
     area.addView(screenBox, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     root.addView(area, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -220,6 +243,7 @@ public class AndroidVmActivity extends Activity {
     row3.addView(importBtn);
     root.addView(row3);
     setContentView(root);
+    chrome = new android.view.View[] {title, hint, row1, row2, status, row3};
 
     download.setOnClickListener(v -> install());
     boot.setOnClickListener(v -> startVm());
@@ -267,7 +291,69 @@ public class AndroidVmActivity extends Activity {
     append(image.ready() ? "系统已下载，可以启动。" : "还没下载系统。");
   }
 
+  /**
+   * 全屏：藏掉 App 自己的界面和手机的状态栏、导航栏，画面按客户机的宽高比放到最大（VmScreen.onMeasure），
+   * 用上刘海区域。画面尺寸一变，surfaceChanged 会把新尺寸交给渲染器；触摸坐标按画面大小换算，不用改。
+   */
+  private void setFullscreen(boolean on) {
+    if (fullscreen == on) return;
+    fullscreen = on;
+    if (on) showScreen(true);
+    for (android.view.View v : chrome) v.setVisibility(on ? android.view.View.GONE : android.view.View.VISIBLE);
+    keysRow.setVisibility(on ? android.view.View.GONE : android.view.View.VISIBLE);
+    exitFull.setVisibility(on ? android.view.View.VISIBLE : android.view.View.GONE);
+    int pad = on ? 0 : dp(12);
+    rootView.setPadding(pad, pad, pad, pad);
+    if (Build.VERSION.SDK_INT >= 20) rootView.setFitsSystemWindows(!on);
+    android.view.Window w = getWindow();
+    if (Build.VERSION.SDK_INT >= 28) {
+      WindowManager.LayoutParams lp = w.getAttributes();
+      lp.layoutInDisplayCutoutMode = on ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+          : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+      w.setAttributes(lp);
+    }
+    if (Build.VERSION.SDK_INT >= 30) {
+      w.setDecorFitsSystemWindows(!on);
+      android.view.WindowInsetsController c = w.getInsetsController();
+      if (c != null) {
+        if (on) {
+          c.hide(android.view.WindowInsets.Type.systemBars());
+          c.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        } else {
+          c.show(android.view.WindowInsets.Type.systemBars());
+        }
+      }
+    } else {
+      w.getDecorView().setSystemUiVisibility(on ? (android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+          | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+          | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+          | android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE) : 0);
+    }
+    rootView.requestApplyInsets();
+    if (Build.VERSION.SDK_INT >= 33) {
+      android.window.OnBackInvokedDispatcher d = getOnBackInvokedDispatcher();
+      if (on) {
+        android.window.OnBackInvokedCallback cb = () -> setFullscreen(false);
+        backCallback = cb;
+        d.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb);
+      } else if (backCallback != null) {
+        d.unregisterOnBackInvokedCallback((android.window.OnBackInvokedCallback) backCallback);
+        backCallback = null;
+      }
+    }
+  }
+
+  @Override
+  public void onBackPressed() {
+    if (fullscreen) {
+      setFullscreen(false);
+      return;
+    }
+    super.onBackPressed();
+  }
+
   private void showScreen(boolean on) {
+    if (!on && fullscreen) setFullscreen(false);
     screenBox.setVisibility(on ? android.view.View.VISIBLE : android.view.View.GONE);
     scroll.setVisibility(on ? android.view.View.GONE : android.view.View.VISIBLE);
     view.setText(on ? "看日志" : "看画面");

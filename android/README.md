@@ -357,3 +357,6 @@ init 每次 exec、setresuid 都被 KSU 截到；自检程序 `ksutest` 普通�
 App 把文件拷进自己的 `files/vmshare/`，虚拟机里用 hostfs 挂到 `/mnt/vmshare`，再 `pm install`，装完删掉副本。
 内核参数 `hostfs=<files/vmshare>` 把虚拟机能挂的主机路径限定在这个目录里。只支持单个 APK（.xapk/.apks 拆分包不行）。
 云端测试：`SHARE=<目录> tools/qemu-test.sh …` 用同一个机制。
+
+全屏：画面下面那排键里点「全屏」，只留虚拟机画面（按 9:16 放到最大，用上刘海区域），手机的状态栏、导航栏也藏起来；
+右上角「退出全屏」或手机的返回手势退出。
