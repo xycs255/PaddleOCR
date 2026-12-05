@@ -1,4 +1,4 @@
-diff -ruN a3/kernel/Kbuild c/kernel/Kbuild
+diff -ruN a/Kbuild b/Kbuild
 --- a/Kbuild
 +++ b/Kbuild
 @@ -10,7 +10,10 @@
@@ -29,7 +29,7 @@ diff -ruN a3/kernel/Kbuild c/kernel/Kbuild
  
  KSU_NEW_DCACHE_FLUSH := $(shell grep -q __flush_dcache_area $(srctree)/arch/arm64/include/asm/cacheflush.h ; echo $$?)
  $(info -- KSU_NEW_DCACHE_FLUSH: $(KSU_NEW_DCACHE_FLUSH))
-diff -ruN a3/kernel/Kconfig c/kernel/Kconfig
+diff -ruN a/Kconfig b/Kconfig
 --- a/Kconfig
 +++ b/Kconfig
 @@ -2,7 +2,7 @@
@@ -41,7 +41,7 @@ diff -ruN a3/kernel/Kconfig c/kernel/Kconfig
  	default y
  	help
  	  Enable kernel-level root privileges on Android System.
-diff -ruN a3/kernel/hook/patch_memory.h c/kernel/hook/patch_memory.h
+diff -ruN a/hook/patch_memory.h b/hook/patch_memory.h
 --- a/hook/patch_memory.h
 +++ b/hook/patch_memory.h
 @@ -9,7 +9,9 @@
@@ -55,7 +55,7 @@ diff -ruN a3/kernel/hook/patch_memory.h c/kernel/hook/patch_memory.h
  #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
  #include "asm/text-patching.h" // IWYU pragma: keep
  #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
-diff -ruN a3/kernel/hook/syscall_hook.h c/kernel/hook/syscall_hook.h
+diff -ruN a/hook/syscall_hook.h b/hook/syscall_hook.h
 --- a/hook/syscall_hook.h
 +++ b/hook/syscall_hook.h
 @@ -2,7 +2,10 @@
@@ -70,7 +70,7 @@ diff -ruN a3/kernel/hook/syscall_hook.h c/kernel/hook/syscall_hook.h
  typedef sys_call_ptr_t syscall_fn_t;
  #elif defined(__riscv)
  typedef long (*syscall_fn_t)(const struct pt_regs *);
-diff -ruN a3/kernel/hook/syscall_hook_manager.c c/kernel/hook/syscall_hook_manager.c
+diff -ruN a/hook/syscall_hook_manager.c b/hook/syscall_hook_manager.c
 --- a/hook/syscall_hook_manager.c
 +++ b/hook/syscall_hook_manager.c
 @@ -96,12 +96,15 @@
@@ -104,7 +104,7 @@ diff -ruN a3/kernel/hook/syscall_hook_manager.c c/kernel/hook/syscall_hook_manag
          // Stash the original syscall number in ax.
          // We use ax because it currently just holds -ENOSYS and is safe to overwrite.
          current_regs->ax = id;
-diff -ruN a3/kernel/hook/um/patch_memory.c c/kernel/hook/um/patch_memory.c
+diff -ruN a/hook/um/patch_memory.c b/hook/um/patch_memory.c
 --- a/hook/um/patch_memory.c
 +++ b/hook/um/patch_memory.c
 @@ -0,0 +1,56 @@
@@ -164,7 +164,7 @@ diff -ruN a3/kernel/hook/um/patch_memory.c c/kernel/hook/um/patch_memory.c
 +	raw_spin_unlock_irqrestore(&ksu_um_patch_lock, irq);
 +	return ret;
 +}
-diff -ruN a3/kernel/hook/um/syscall_hook.c c/kernel/hook/um/syscall_hook.c
+diff -ruN a/hook/um/syscall_hook.c b/hook/um/syscall_hook.c
 --- a/hook/um/syscall_hook.c
 +++ b/hook/um/syscall_hook.c
 @@ -0,0 +1,258 @@
@@ -426,7 +426,7 @@ diff -ruN a3/kernel/hook/um/syscall_hook.c c/kernel/hook/um/syscall_hook.c
 +	memset(syscall_hooks, 0, sizeof(syscall_hooks));
 +	ksu_dispatcher_nr = -1;
 +}
-diff -ruN a3/kernel/include/ksu_arch.h c/kernel/include/ksu_arch.h
+diff -ruN a/include/ksu_arch.h b/include/ksu_arch.h
 --- a/include/ksu_arch.h
 +++ b/include/ksu_arch.h
 @@ -3,7 +3,38 @@
@@ -469,7 +469,7 @@ diff -ruN a3/kernel/include/ksu_arch.h c/kernel/include/ksu_arch.h
  
  #define __PT_PARM1_REG regs[0]
  #define __PT_PARM2_REG regs[1]
-diff -ruN a3/kernel/include/util.h c/kernel/include/util.h
+diff -ruN a/include/util.h b/include/util.h
 --- a/include/util.h
 +++ b/include/util.h
 @@ -12,7 +12,10 @@
@@ -505,7 +505,7 @@ diff -ruN a3/kernel/include/util.h c/kernel/include/util.h
  
  // https://elixir.bootlin.com/musl/v1.2.6/source/src/internal/syscall.h#L45
  #define ksyscall_0(name) __ksyscall(name, 0, 0, 0, 0, 0, 0)
-diff -ruN a3/kernel/runtime/ksud_integration.c c/kernel/runtime/ksud_integration.c
+diff -ruN a/runtime/ksud_integration.c b/runtime/ksud_integration.c
 --- a/runtime/ksud_integration.c
 +++ b/runtime/ksud_integration.c
 @@ -613,6 +613,7 @@
@@ -516,42 +516,119 @@ diff -ruN a3/kernel/runtime/ksud_integration.c c/kernel/runtime/ksud_integration
  static int input_handle_event_handler_pre(struct kprobe *p, struct pt_regs *regs)
  {
      unsigned int *type = (unsigned int *)&PT_REGS_PARM2(regs);
-@@ -626,9 +627,13 @@
+@@ -626,9 +627,84 @@
      .pre_handler = input_handle_event_handler_pre,
  };
  
++#else
++/*
++ * UML 没有 kprobes：注册一个普通的输入处理器，旁观所有带「音量下」键的输入设备（虚拟机的
++ * vmgfx-touch；手机 App 把真机的音量键转进来）。和 kprobe 挂 input_event 的效果一样：
++ * 只数按键、不改事件，开机阶段结束后注销。
++ */
++#include <linux/input.h>
++
++static void ksu_input_event(struct input_handle *handle, unsigned int type, unsigned int code, int value)
++{
++    ksu_handle_input_handle_event(&type, &code, &value);
++}
++
++static int ksu_input_connect(struct input_handler *handler, struct input_dev *dev,
++                             const struct input_device_id *id)
++{
++    struct input_handle *handle = kzalloc(sizeof(*handle), GFP_KERNEL);
++    int err;
++
++    if (!handle)
++        return -ENOMEM;
++    handle->dev = dev;
++    handle->handler = handler;
++    handle->name = "ksu_safe_mode";
++    err = input_register_handle(handle);
++    if (err)
++        goto free;
++    err = input_open_device(handle);
++    if (err)
++        goto unregister;
++    return 0;
++unregister:
++    input_unregister_handle(handle);
++free:
++    kfree(handle);
++    return err;
++}
++
++static void ksu_input_disconnect(struct input_handle *handle)
++{
++    input_close_device(handle);
++    input_unregister_handle(handle);
++    kfree(handle);
++}
++
++static const struct input_device_id ksu_input_ids[] = {
++    {
++        .flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_KEYBIT,
++        .evbit = { BIT_MASK(EV_KEY) },
++        .keybit = { [BIT_WORD(KEY_VOLUMEDOWN)] = BIT_MASK(KEY_VOLUMEDOWN) },
++    },
++    {},
++};
++
++static struct input_handler ksu_input_handler = {
++    .event = ksu_input_event,
++    .connect = ksu_input_connect,
++    .disconnect = ksu_input_disconnect,
++    .name = "ksu_safe_mode",
++    .id_table = ksu_input_ids,
++};
++
++static atomic_t ksu_input_registered = ATOMIC_INIT(0);
++
++static void ksu_input_stop(void)
++{
++    if (atomic_xchg(&ksu_input_registered, 0))
++        input_unregister_handler(&ksu_input_handler);
++}
 +#endif
 +
  static void do_stop_input_hook(struct work_struct *work)
  {
 +#ifndef CONFIG_UML
      unregister_kprobe(&input_event_kp);
++#else
++    ksu_input_stop();
 +#endif
  }
  
  static void stop_init_rc_hook()
-@@ -657,8 +662,10 @@
+@@ -657,8 +733,14 @@
      ksu_syscall_table_hook(__NR_read, ksu_sys_read, &orig_sys_read);
      ksu_syscall_table_hook(__NR_fstat, ksu_sys_fstat, &orig_sys_fstat);
  
 +#ifndef CONFIG_UML
      ret = register_kprobe(&input_event_kp);
      pr_info("ksud: input_event_kp: %d\n", ret);
++#else
++    ret = input_register_handler(&ksu_input_handler);
++    atomic_set(&ksu_input_registered, !ret);
++    pr_info("ksud: input handler: %d\n", ret);
 +#endif
  
      INIT_WORK(&stop_input_hook_work, do_stop_input_hook);
  }
-@@ -668,7 +675,9 @@
+@@ -668,7 +750,11 @@
      // TODO:
      // this should be done before unregister vfs_read_kp
      // stop_init_rc_hook();
 +#ifndef CONFIG_UML
      unregister_kprobe(&input_event_kp);
++#else
++    ksu_input_stop();
 +#endif
  
      if (module_rc_buf) {
          free_module_rc();
-diff -ruN a3/kernel/supercall/supercall.c c/kernel/supercall/supercall.c
+diff -ruN a/supercall/supercall.c b/supercall/supercall.c
 --- a/supercall/supercall.c
 +++ b/supercall/supercall.c
 @@ -113,6 +113,7 @@

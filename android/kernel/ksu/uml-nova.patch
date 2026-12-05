@@ -541,37 +541,114 @@ diff -ruN a/runtime/ksud_integration.c b/runtime/ksud_integration.c
  static int input_handle_event_handler_pre(struct kprobe *p, struct pt_regs *regs)
  {
      unsigned int *type = (unsigned int *)&PT_REGS_PARM2(regs);
-@@ -634,9 +635,13 @@
+@@ -634,9 +635,84 @@
      .pre_handler = input_handle_event_handler_pre,
  };
  
++#else
++/*
++ * UML 没有 kprobes：注册一个普通的输入处理器，旁观所有带「音量下」键的输入设备（虚拟机的
++ * vmgfx-touch；手机 App 把真机的音量键转进来）。和 kprobe 挂 input_event 的效果一样：
++ * 只数按键、不改事件，开机阶段结束后注销。
++ */
++#include <linux/input.h>
++
++static void ksu_input_event(struct input_handle *handle, unsigned int type, unsigned int code, int value)
++{
++    ksu_handle_input_handle_event(&type, &code, &value);
++}
++
++static int ksu_input_connect(struct input_handler *handler, struct input_dev *dev,
++                             const struct input_device_id *id)
++{
++    struct input_handle *handle = kzalloc(sizeof(*handle), GFP_KERNEL);
++    int err;
++
++    if (!handle)
++        return -ENOMEM;
++    handle->dev = dev;
++    handle->handler = handler;
++    handle->name = "ksu_safe_mode";
++    err = input_register_handle(handle);
++    if (err)
++        goto free;
++    err = input_open_device(handle);
++    if (err)
++        goto unregister;
++    return 0;
++unregister:
++    input_unregister_handle(handle);
++free:
++    kfree(handle);
++    return err;
++}
++
++static void ksu_input_disconnect(struct input_handle *handle)
++{
++    input_close_device(handle);
++    input_unregister_handle(handle);
++    kfree(handle);
++}
++
++static const struct input_device_id ksu_input_ids[] = {
++    {
++        .flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_KEYBIT,
++        .evbit = { BIT_MASK(EV_KEY) },
++        .keybit = { [BIT_WORD(KEY_VOLUMEDOWN)] = BIT_MASK(KEY_VOLUMEDOWN) },
++    },
++    {},
++};
++
++static struct input_handler ksu_input_handler = {
++    .event = ksu_input_event,
++    .connect = ksu_input_connect,
++    .disconnect = ksu_input_disconnect,
++    .name = "ksu_safe_mode",
++    .id_table = ksu_input_ids,
++};
++
++static atomic_t ksu_input_registered = ATOMIC_INIT(0);
++
++static void ksu_input_stop(void)
++{
++    if (atomic_xchg(&ksu_input_registered, 0))
++        input_unregister_handler(&ksu_input_handler);
++}
 +#endif
 +
  static void do_stop_input_hook(struct work_struct *work)
  {
 +#ifndef CONFIG_UML
      unregister_kprobe(&input_event_kp);
++#else
++    ksu_input_stop();
 +#endif
  }
  
  static void stop_init_rc_hook()
-@@ -664,8 +669,10 @@
+@@ -664,8 +740,14 @@
      ksu_syscall_table_hook(__NR_read, ksu_sys_read, &orig_sys_read);
      ksu_syscall_table_hook(__NR_fstat, ksu_sys_fstat, &orig_sys_fstat);
  
 +#ifndef CONFIG_UML
      ret = register_kprobe(&input_event_kp);
      pr_info("ksud: input_event_kp: %d\n", ret);
++#else
++    ret = input_register_handler(&ksu_input_handler);
++    atomic_set(&ksu_input_registered, !ret);
++    pr_info("ksud: input handler: %d\n", ret);
 +#endif
  
      INIT_WORK(&stop_input_hook_work, do_stop_input_hook);
  }
-@@ -675,7 +682,9 @@
+@@ -675,7 +757,11 @@
      // TODO:
      // this should be done before unregister vfs_read_kp
      // stop_init_rc_hook();
 +#ifndef CONFIG_UML
      unregister_kprobe(&input_event_kp);
++#else
++    ksu_input_stop();
 +#endif
  
      if (module_rc_buf) {

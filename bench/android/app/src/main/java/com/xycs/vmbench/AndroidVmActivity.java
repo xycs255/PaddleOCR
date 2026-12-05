@@ -374,6 +374,22 @@ public class AndroidVmActivity extends Activity {
     }
   }
 
+  /**
+   * 虚拟机开着时，手机的音量键转给虚拟机（不调手机音量）：调虚拟机里的音量，
+   * 也用于 KernelSU 的安全模式——开机过程中连按三下音量下，这次开机不加载模块。
+   */
+  @Override
+  public boolean dispatchKeyEvent(android.view.KeyEvent e) {
+    int code = e.getKeyCode();
+    if (vm != null && (code == android.view.KeyEvent.KEYCODE_VOLUME_DOWN || code == android.view.KeyEvent.KEYCODE_VOLUME_UP)) {
+      int k = code == android.view.KeyEvent.KEYCODE_VOLUME_DOWN ? VmScreen.KEY_VOLUMEDOWN : VmScreen.KEY_VOLUMEUP;
+      if (e.getAction() == android.view.KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) VmScreen.key(k, true);
+      else if (e.getAction() == android.view.KeyEvent.ACTION_UP) VmScreen.key(k, false);
+      return true;
+    }
+    return super.dispatchKeyEvent(e);
+  }
+
   @Override
   public void onBackPressed() {
     if (fullscreen) {
