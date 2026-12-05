@@ -121,7 +121,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 49");
+    title.setText("虚拟安卓（Android 14）· 版本 50");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -302,6 +302,12 @@ public class AndroidVmActivity extends Activity {
     for (android.view.View v : chrome) v.setVisibility(on ? android.view.View.GONE : android.view.View.VISIBLE);
     keysRow.setVisibility(on ? android.view.View.GONE : android.view.View.VISIBLE);
     exitFull.setVisibility(on ? android.view.View.VISIBLE : android.view.View.GONE);
+    // 主题自带的标题栏（「虚拟安卓」）也要藏，不然盖住虚拟机的状态栏
+    android.app.ActionBar ab = getActionBar();
+    if (ab != null) {
+      if (on) ab.hide();
+      else ab.show();
+    }
     int pad = on ? 0 : dp(12);
     rootView.setPadding(pad, pad, pad, pad);
     if (Build.VERSION.SDK_INT >= 20) rootView.setFitsSystemWindows(!on);
@@ -512,7 +518,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 49，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 50，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
