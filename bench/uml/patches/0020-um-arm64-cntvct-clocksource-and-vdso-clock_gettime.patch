@@ -1,0 +1,611 @@
+diff --git a/arch/arm64/um/Makefile b/arch/arm64/um/Makefile
+index 751ffdb..64dff13 100644
+--- a/arch/arm64/um/Makefile
++++ b/arch/arm64/um/Makefile
+@@ -3,7 +3,7 @@
+ # arch/arm64/um -- subarch support for ARCH=um SUBARCH=arm64
+ #
+ 
+-obj-y = bugs.o cpuinfo.o delay.o fault.o mem.o ptrace.o \
++obj-y = bugs.o cntvct.o cpuinfo.o delay.o fault.o mem.o ptrace.o \
+ 	setjmp_aarch64.o signal.o stub_segv.o syscalls.o \
+ 	sys_call_table.o sysrq.o tls.o \
+ 	subarch.o os-Linux/ vdso/
+diff --git a/arch/arm64/um/vdso/Makefile b/arch/arm64/um/vdso/Makefile
+index 390ce4d..ea9e039 100644
+--- a/arch/arm64/um/vdso/Makefile
++++ b/arch/arm64/um/vdso/Makefile
+@@ -3,7 +3,7 @@
+ # Building the vDSO image for UML/arm64.
+ 
+ # Objects that go into the vDSO itself
+-vobjs-y := vdso-note.o sigreturn.o
++vobjs-y := vdso-note.o sigreturn.o vgettimeofday.o
+ 
+ # Objects linked into the UML kernel
+ obj-y += vdso.o vma.o
+@@ -39,6 +39,7 @@ quiet_cmd_vdso = VDSO    $@
+ 
+ $(obj)/vdso.so.dbg: $(obj)/vdso.lds $(vobjs) FORCE
+ 	$(call if_changed,vdso)
++	$(call cmd,vdso_check)
+ 
+ $(obj)/%.so: OBJCOPYFLAGS := -S
+ $(obj)/%.so: $(obj)/%.so.dbg FORCE
+@@ -67,6 +68,18 @@ $(vobjs): KBUILD_CFLAGS += $(CFL)
+ 
+ CFLAGS_REMOVE_vdso-note.o = -pg -fprofile-arcs -ftest-coverage
+ CFLAGS_REMOVE_sigreturn.o = -pg -fprofile-arcs -ftest-coverage
++# The time functions are C running in guest userspace: none of the kernel's
++# instrumentation, call-site patching or shadow stacks may reach them.
++CFLAGS_REMOVE_vgettimeofday.o = -pg -fprofile-arcs -ftest-coverage \
++	$(CC_FLAGS_FTRACE) $(CC_FLAGS_SCS) $(CC_FLAGS_LTO) $(CC_FLAGS_CFI) \
++	$(GCC_PLUGINS_CFLAGS) $(RANDSTRUCT_CFLAGS) -Os
++CFLAGS_vgettimeofday.o = -ffreestanding -fno-builtin -fno-jump-tables
++
++# A relocation in the vDSO would need a dynamic linker to apply it, and there
++# is none: fail the build rather than the guest.
++quiet_cmd_vdso_check = VDSOCHK $@
++      cmd_vdso_check = if $(OBJDUMP) -R $@ 2>/dev/null | grep -q 'R_AARCH64'; then \
++			   echo >&2 "$@: dynamic relocations in the vDSO"; exit 1; fi
+ 
+ KCOV_INSTRUMENT := n
+ KASAN_SANITIZE  := n
+diff --git a/arch/arm64/um/vdso/vdso.lds.S b/arch/arm64/um/vdso/vdso.lds.S
+index 9b06042..98e7240 100644
+--- a/arch/arm64/um/vdso/vdso.lds.S
++++ b/arch/arm64/um/vdso/vdso.lds.S
+@@ -2,11 +2,10 @@
+ /*
+  * Linker script for the UML/arm64 vDSO.
+  *
+- * Deliberately minimal. The only thing UML's guest actually needs from a vDSO
+- * is __kernel_rt_sigreturn (see arch/arm64/um/signal.c); it exports no time
+- * functions, because a UML guest's clock_gettime is a syscall into the UML
+- * kernel, which is a function call, not a trap -- a vDSO fast path would save
+- * nothing and would have to be kept in sync with UML's timekeeping.
++ * __kernel_rt_sigreturn is load-bearing (see arch/arm64/um/signal.c). The time
++ * functions are an optimisation: a UML guest's system call is a handoff to
++ * another host thread, tens of microseconds on a phone, so clock_gettime reads
++ * the time page that arch/arm64/um/cntvct.c keeps one page below this one.
+  */
+ 
+ #include <asm/page.h>
+@@ -21,6 +20,8 @@ SECTIONS
+ 	 * so everything must fit below PAGE_SIZE. PAGE_SIZE, not 4096: on a
+ 	 * 16K-page host the guest's page size is 16K too.
+ 	 */
++	PROVIDE(_um_vvar = - PAGE_SIZE);
++
+ 	. = SIZEOF_HEADERS;
+ 
+ 	.hash		: { *(.hash) }			:text
+@@ -63,6 +64,8 @@ VERSION
+ 	LINUX_2.6.39 {
+ 	global:
+ 		__kernel_rt_sigreturn;
++		__kernel_gettimeofday;
++		__kernel_clock_gettime;
+ 	local: *;
+ 	};
+ }
+diff --git a/arch/arm64/um/vdso/vma.c b/arch/arm64/um/vdso/vma.c
+index 4d7f961..b2f9af5 100644
+--- a/arch/arm64/um/vdso/vma.c
++++ b/arch/arm64/um/vdso/vma.c
+@@ -19,6 +19,8 @@
+ 
+ unsigned long um_vdso_addr;
+ static struct page *um_vdso;
++/* The time page, arch/arm64/um/cntvct.c. */
++extern struct page *um_vvar_page;
+ 
+ extern unsigned long task_size;
+ extern char vdso_start[], vdso_end[];
+@@ -61,14 +63,26 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
+ 		.name = "[vdso]",
+ 		.pages = &um_vdso,
+ 	};
++	static struct vm_special_mapping vvar_mapping = {
++		.name = "[vvar]",
++		.pages = &um_vvar_page,
++	};
+ 
+ 	if (mmap_write_lock_killable(mm))
+ 		return -EINTR;
+ 
+-	vma = _install_special_mapping(mm, um_vdso_addr, PAGE_SIZE,
+-				       VM_READ | VM_EXEC |
+-				       VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC,
+-				       &vdso_mapping);
++	/*
++	 * The time page first, directly below the vDSO, where its linker script
++	 * expects it. STACK_TOP is task_size - 2 * PAGE_SIZE, so the slot is
++	 * free. Read-only, and it stays so: no VM_MAYWRITE, no mprotect upgrade.
++	 */
++	vma = _install_special_mapping(mm, um_vdso_addr - PAGE_SIZE, PAGE_SIZE,
++				       VM_READ | VM_MAYREAD, &vvar_mapping);
++	if (!IS_ERR(vma))
++		vma = _install_special_mapping(mm, um_vdso_addr, PAGE_SIZE,
++					       VM_READ | VM_EXEC |
++					       VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC,
++					       &vdso_mapping);
+ 
+ 	mmap_write_unlock(mm);
+ 
+diff --git a/new/arch/arm64/um/shared/sysdep/vvar.h b/arch/arm64/um/shared/sysdep/vvar.h
+new file mode 100644
+index 0000000..c9f8e4f
+--- /dev/null
++++ b/arch/arm64/um/shared/sysdep/vvar.h
+@@ -0,0 +1,74 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * The page the UML/arm64 vDSO reads the time from.
++ *
++ * Shared by the UML kernel, which writes it on every timekeeping update
++ * (arch/arm64/um/cntvct.c), and by the vDSO, which reads it in guest userspace
++ * (arch/arm64/um/vdso/vgettimeofday.c). Plain C types only: the vDSO is built
++ * without kernel headers.
++ *
++ * The page is mapped read-only into every guest process one page below the
++ * vDSO, at task_size - 2 * PAGE_SIZE, which STACK_TOP already leaves free.
++ *
++ * Two independent update protocols live here:
++ *
++ *  - seq guards the timekeeping snapshot (everything from enabled down). The
++ *    kernel makes it odd, writes, then makes it even again; a reader retries
++ *    if it saw it odd or saw it change.
++ *
++ *  - check_cnt/cs_off are the suspend correction of the clocksource itself
++ *    (see cntvct.c). The kernel writes cs_off first and publishes check_cnt
++ *    with release semantics, so a reader that acquires a fresh check_cnt also
++ *    sees the cs_off that goes with it. A reader that finds check_cnt stale
++ *    (more than check_gap cycles ago) takes the syscall instead, and the
++ *    kernel refreshes both on the way.
++ */
++#ifndef __UM_ARM64_VVAR_H
++#define __UM_ARM64_VVAR_H
++
++struct um_vvar_ts {
++	unsigned long long sec;
++	unsigned long long nsec;	/* shifted left by the clock's shift */
++};
++
++/* Indices into um_vvar.base */
++#define UM_VV_REALTIME		0
++#define UM_VV_MONOTONIC		1
++#define UM_VV_BOOTTIME		2
++#define UM_VV_RAW		3
++#define UM_VV_NR		4
++
++/* Indices into um_vvar.coarse */
++#define UM_VV_REALTIME_COARSE	0
++#define UM_VV_MONOTONIC_COARSE	1
++
++struct um_vvar {
++	unsigned int seq;
++	/* 0: the active clocksource is not CNTVCT, every call goes to the kernel */
++	unsigned int enabled;
++
++	/* Clocksource suspend correction, outside seq (see above). */
++	unsigned long long check_cnt;
++	unsigned long long cs_off;
++	unsigned long long check_gap;
++
++	/* tkr_mono */
++	unsigned long long cycle_last;
++	unsigned long long mask;
++	unsigned long long max_cycles;
++	unsigned int mult;
++	unsigned int shift;
++
++	/* tkr_raw */
++	unsigned long long raw_cycle_last;
++	unsigned int raw_mult;
++	unsigned int raw_shift;
++
++	struct um_vvar_ts base[UM_VV_NR];
++	struct um_vvar_ts coarse[2];	/* nsec not shifted */
++
++	int tz_minuteswest;
++	int tz_dsttime;
++};
++
++#endif
+diff --git a/new/arch/arm64/um/cntvct.c b/arch/arm64/um/cntvct.c
+new file mode 100644
+index 0000000..4493fc3
+--- /dev/null
++++ b/arch/arm64/um/cntvct.c
+@@ -0,0 +1,230 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * The arm64 generic timer as UML's clocksource, and the vDSO time page.
++ *
++ * UML's own clocksource ("timer", arch/um/kernel/time.c) asks the host for
++ * CLOCK_MONOTONIC. That is fine inside the UML kernel, but a guest process
++ * cannot do it: its address space holds nothing of the host's, so the only
++ * way for guest clock_gettime() to reach the time was a system call, which in
++ * UML is a full handoff to the kernel thread -- about 30 us on a phone against
++ * 57 ns natively.
++ *
++ * CNTVCT_EL0, on the other hand, is readable from any EL0 code, the guest's
++ * included (the host's vDSO reads it the same way). If the UML kernel keeps
++ * time in CNTVCT cycles, the guest can extrapolate from a published snapshot
++ * entirely in userspace, exactly as the arm64 vDSO does on real hardware.
++ *
++ * The catch is host suspend. The system counter keeps running while the phone
++ * sleeps; the host's CLOCK_MONOTONIC does not, because the host kernel skips
++ * the sleep on resume. UML used to inherit that for free. Reading CNTVCT raw
++ * would make guest CLOCK_MONOTONIC leap forward by every host sleep, which
++ * fires every guest watchdog that measures in uptime. So the clocksource is
++ * CNTVCT minus an offset that accumulates the sleeps: whenever a reader finds
++ * the last check more than a second old, it compares how far CNTVCT and the
++ * host's CLOCK_MONOTONIC moved since then and adds any excess to the offset
++ * before anything uses the new reading. The vDSO never applies a correction
++ * itself; past the same one-second window it takes the system call, so the
++ * first read after a resume always goes through this code.
++ *
++ * Only used when the stub's cycle counter probe succeeded (CNTVCT readable,
++ * CNTFRQ programmed) and time travel is off: time travel replaces the clock
++ * altogether, and the vDSO then stays disabled so every call reaches it.
++ */
++#include <linux/clocksource.h>
++#include <linux/gfp.h>
++#include <linux/init.h>
++#include <linux/math64.h>
++#include <linux/mm.h>
++#include <linux/notifier.h>
++#include <linux/pvclock_gtod.h>
++#include <linux/spinlock.h>
++#include <linux/time.h>
++#include <linux/timekeeper_internal.h>
++#include <os.h>
++#include <skas.h>
++#include <timetravel.h>
++#include <sysdep/vvar.h>
++
++struct page *um_vvar_page;
++static struct um_vvar *vv;
++
++static u64 cntvct_hz;
++static u64 check_gap;			/* cycles: one second */
++static u64 check_cnt;			/* raw CNTVCT at the last host comparison */
++static u64 check_host;			/* host CLOCK_MONOTONIC (ns) at the same time */
++static u64 cs_off;			/* accumulated host sleep, in cycles */
++static DEFINE_RAW_SPINLOCK(check_lock);
++
++static __always_inline u64 cntvct(void)
++{
++	u64 v;
++
++	/* The ISB keeps the read from being hoisted above earlier loads. */
++	asm volatile("isb\n\tmrs %0, cntvct_el0" : "=r" (v) : : "memory");
++	return v;
++}
++
++static __always_inline u32 cntfrq(void)
++{
++	u64 v;
++
++	asm volatile("mrs %0, cntfrq_el0" : "=r" (v));
++	return v;
++}
++
++static void publish_check(void)
++{
++	if (!vv)
++		return;
++	WRITE_ONCE(vv->cs_off, cs_off);
++	smp_store_release(&vv->check_cnt, check_cnt);
++}
++
++static noinline u64 cntvct_read_slow(void)
++{
++	unsigned long flags;
++	u64 c, h, ret;
++
++	raw_spin_lock_irqsave(&check_lock, flags);
++	c = cntvct();
++	h = os_nsecs();
++	if (c - check_cnt > check_gap) {
++		u64 moved = c - check_cnt;
++		u64 host = mul_u64_u64_div_u64(h - check_host, cntvct_hz, NSEC_PER_SEC);
++		/*
++		 * The host clock is NTP-slewed by at most 500 ppm; anything past
++		 * 2 ms plus 0.4% is a sleep the host's monotonic clock skipped.
++		 */
++		u64 slack = cntvct_hz / 500 + (moved >> 8);
++
++		if (moved > host + slack)
++			WRITE_ONCE(cs_off, cs_off + moved - host);
++		check_host = h;
++		/* Pairs with the acquire in cntvct_read(): new check_cnt, new cs_off. */
++		smp_store_release(&check_cnt, c);
++		publish_check();
++	}
++	ret = c - cs_off;
++	raw_spin_unlock_irqrestore(&check_lock, flags);
++	return ret;
++}
++
++static u64 cntvct_read(struct clocksource *cs)
++{
++	u64 last = smp_load_acquire(&check_cnt);
++	u64 c = cntvct();
++
++	if (unlikely(c - last > check_gap))
++		return cntvct_read_slow();
++	return c - READ_ONCE(cs_off);
++}
++
++static struct clocksource cntvct_cs = {
++	.name	= "cntvct",
++	/* above UML's own "timer" (300) */
++	.rating	= 350,
++	.read	= cntvct_read,
++	.mask	= CLOCKSOURCE_MASK(64),
++	.flags	= CLOCK_SOURCE_IS_CONTINUOUS,
++};
++
++static inline void vv_barrier(void)
++{
++	/* Real barriers: the readers run in other host processes on other CPUs. */
++	asm volatile("dmb ishst" : : : "memory");
++}
++
++static void norm(struct um_vvar_ts *ts, u64 sec, u64 nsec, u32 shift)
++{
++	while (nsec >= ((u64)NSEC_PER_SEC << shift)) {
++		nsec -= (u64)NSEC_PER_SEC << shift;
++		sec++;
++	}
++	ts->sec = sec;
++	ts->nsec = nsec;
++}
++
++static int vvar_update(struct notifier_block *nb, unsigned long was_set, void *priv)
++{
++	struct timekeeper *tk = priv;
++	const struct tk_read_base *m = &tk->tkr_mono, *r = &tk->tkr_raw;
++	u32 sh = m->shift;
++	u64 sec, nsec, cn;
++
++	WRITE_ONCE(vv->seq, vv->seq + 1);
++	vv_barrier();
++
++	vv->enabled = m->clock == &cntvct_cs;
++	vv->cycle_last = m->cycle_last;
++	vv->mask = m->mask;
++	vv->max_cycles = m->clock->max_cycles;
++	vv->mult = m->mult;
++	vv->shift = sh;
++	vv->raw_cycle_last = r->cycle_last;
++	vv->raw_mult = r->mult;
++	vv->raw_shift = r->shift;
++
++	norm(&vv->base[UM_VV_REALTIME], tk->xtime_sec, m->xtime_nsec, sh);
++
++	sec = tk->xtime_sec + tk->wall_to_monotonic.tv_sec;
++	nsec = m->xtime_nsec + ((u64)tk->wall_to_monotonic.tv_nsec << sh);
++	norm(&vv->base[UM_VV_MONOTONIC], sec, nsec, sh);
++
++	sec = vv->base[UM_VV_MONOTONIC].sec + tk->monotonic_to_boot.tv_sec;
++	nsec = vv->base[UM_VV_MONOTONIC].nsec + ((u64)tk->monotonic_to_boot.tv_nsec << sh);
++	norm(&vv->base[UM_VV_BOOTTIME], sec, nsec, sh);
++
++	norm(&vv->base[UM_VV_RAW], tk->raw_sec, r->xtime_nsec, r->shift);
++
++	cn = tk->coarse_nsec;
++	norm(&vv->coarse[UM_VV_REALTIME_COARSE], tk->xtime_sec, cn, 0);
++	norm(&vv->coarse[UM_VV_MONOTONIC_COARSE],
++	     tk->xtime_sec + tk->wall_to_monotonic.tv_sec,
++	     cn + tk->wall_to_monotonic.tv_nsec, 0);
++
++	vv->tz_minuteswest = sys_tz.tz_minuteswest;
++	vv->tz_dsttime = sys_tz.tz_dsttime;
++
++	vv_barrier();
++	WRITE_ONCE(vv->seq, vv->seq + 1);
++	return NOTIFY_OK;
++}
++
++static struct notifier_block vvar_nb = {
++	.notifier_call = vvar_update,
++};
++
++static int __init um_cntvct_init(void)
++{
++	unsigned long flags;
++
++	/*
++	 * The page is mapped into every guest process whether or not the clock
++	 * is usable; with enabled == 0 the vDSO just makes the system call.
++	 */
++	um_vvar_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
++	if (!um_vvar_page)
++		panic("Cannot allocate the vDSO time page\n");
++	vv = page_address(um_vvar_page);
++
++	if (!have_stub_cycles || time_travel_mode != TT_MODE_OFF)
++		return 0;
++	cntvct_hz = cntfrq();
++	if (cntvct_hz < 1000000)
++		return 0;
++
++	raw_spin_lock_irqsave(&check_lock, flags);
++	check_gap = cntvct_hz;
++	vv->check_gap = check_gap;
++	check_cnt = cntvct();
++	check_host = os_nsecs();
++	publish_check();
++	raw_spin_unlock_irqrestore(&check_lock, flags);
++
++	/* The notifier first, so the switch-over itself is published. */
++	pvclock_gtod_register_notifier(&vvar_nb);
++	clocksource_register_hz(&cntvct_cs, cntvct_hz);
++	pr_info("UML: CNTVCT clocksource at %llu Hz, vDSO clock_gettime on\n", cntvct_hz);
++	return 0;
++}
++core_initcall(um_cntvct_init);
+diff --git a/new/arch/arm64/um/vdso/vgettimeofday.c b/arch/arm64/um/vdso/vgettimeofday.c
+new file mode 100644
+index 0000000..e7a92bc
+--- /dev/null
++++ b/arch/arm64/um/vdso/vgettimeofday.c
+@@ -0,0 +1,154 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * clock_gettime() and gettimeofday() for UML/arm64 guests, without entering
++ * the UML kernel.
++ *
++ * The UML kernel keeps time in CNTVCT cycles (arch/arm64/um/cntvct.c) and
++ * publishes a snapshot in the page just below this vDSO; this is the same
++ * extrapolation the arm64 vDSO does from its vvar page. Anything it cannot
++ * answer -- another clock, a disabled page, a stale suspend check, a delta too
++ * large for the fast multiply -- is the ordinary system call, so the result is
++ * never worse than before, only slower.
++ *
++ * Freestanding: no kernel headers, no libc, no stack protector, no relocations.
++ */
++#include <sysdep/vvar.h>
++
++typedef unsigned long long u64;
++
++struct ts { long tv_sec; long tv_nsec; };
++struct tv { long tv_sec; long tv_usec; };
++struct tz { int tz_minuteswest; int tz_dsttime; };
++
++#define NSEC_PER_SEC	1000000000ULL
++
++/* Placed by vdso.lds.S at the page below the vDSO; hidden, so adrp+add. */
++extern const struct um_vvar _um_vvar __attribute__((visibility("hidden")));
++
++static inline long sys2(long nr, long a, long b)
++{
++	register long x8 __asm__("x8") = nr;
++	register long x0 __asm__("x0") = a;
++	register long x1 __asm__("x1") = b;
++
++	__asm__ volatile("svc #0" : "+r" (x0) : "r" (x8), "r" (x1) : "memory");
++	return x0;
++}
++
++static inline u64 cntvct(void)
++{
++	u64 v;
++
++	__asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r" (v) : : "memory");
++	return v;
++}
++
++/* 0 on success; -1 if the caller must make the system call. */
++static inline int do_hres(const struct um_vvar *v, int idx, struct ts *t)
++{
++	unsigned int seq;
++	u64 sec, ns;
++
++	do {
++		u64 chk, c, last, delta;
++		unsigned int mult, shift;
++
++		seq = __atomic_load_n(&v->seq, __ATOMIC_ACQUIRE);
++		if (seq & 1)
++			continue;
++		if (!v->enabled)
++			return -1;
++
++		chk = __atomic_load_n(&v->check_cnt, __ATOMIC_ACQUIRE);
++		c = cntvct();
++		if (c - chk > v->check_gap)
++			return -1;
++		c -= v->cs_off;
++
++		if (idx == UM_VV_RAW) {
++			last = v->raw_cycle_last;
++			mult = v->raw_mult;
++			shift = v->raw_shift;
++		} else {
++			last = v->cycle_last;
++			mult = v->mult;
++			shift = v->shift;
++		}
++		delta = (c - last) & v->mask;
++		/* Behind cycle_last (another CPU's read): clamp, like the kernel. */
++		if ((long long)delta < 0)
++			delta = 0;
++		if (delta > v->max_cycles)
++			return -1;
++		sec = v->base[idx].sec;
++		ns = (v->base[idx].nsec + delta * mult) >> shift;
++
++		__atomic_thread_fence(__ATOMIC_ACQUIRE);
++	} while ((seq & 1) || __atomic_load_n(&v->seq, __ATOMIC_RELAXED) != seq);
++
++	while (ns >= NSEC_PER_SEC) {
++		ns -= NSEC_PER_SEC;
++		sec++;
++	}
++	t->tv_sec = sec;
++	t->tv_nsec = ns;
++	return 0;
++}
++
++static inline int do_coarse(const struct um_vvar *v, int idx, struct ts *t)
++{
++	unsigned int seq;
++
++	do {
++		seq = __atomic_load_n(&v->seq, __ATOMIC_ACQUIRE);
++		if (seq & 1)
++			continue;
++		if (!v->enabled)
++			return -1;
++		t->tv_sec = v->coarse[idx].sec;
++		t->tv_nsec = v->coarse[idx].nsec;
++		__atomic_thread_fence(__ATOMIC_ACQUIRE);
++	} while ((seq & 1) || __atomic_load_n(&v->seq, __ATOMIC_RELAXED) != seq);
++	return 0;
++}
++
++int __kernel_clock_gettime(int clk, struct ts *t);
++int __kernel_gettimeofday(struct tv *tv, struct tz *tz);
++
++int __kernel_clock_gettime(int clk, struct ts *t)
++{
++	const struct um_vvar *v = &_um_vvar;
++	int r = -1;
++
++	switch (clk) {
++	case 0:	r = do_hres(v, UM_VV_REALTIME, t); break;		/* REALTIME */
++	case 1:	r = do_hres(v, UM_VV_MONOTONIC, t); break;		/* MONOTONIC */
++	case 4:	r = do_hres(v, UM_VV_RAW, t); break;			/* MONOTONIC_RAW */
++	case 5:	r = do_coarse(v, UM_VV_REALTIME_COARSE, t); break;	/* REALTIME_COARSE */
++	case 6:	r = do_coarse(v, UM_VV_MONOTONIC_COARSE, t); break;	/* MONOTONIC_COARSE */
++	case 7:	r = do_hres(v, UM_VV_BOOTTIME, t); break;		/* BOOTTIME */
++	}
++	if (r)
++		return sys2(113 /* __NR_clock_gettime */, clk, (long)t);
++	return 0;
++}
++
++int __kernel_gettimeofday(struct tv *tv, struct tz *tz)
++{
++	const struct um_vvar *v = &_um_vvar;
++	struct ts t;
++
++	if (tv) {
++		if (do_hres(v, UM_VV_REALTIME, &t))
++			return sys2(169 /* __NR_gettimeofday */, (long)tv, (long)tz);
++		tv->tv_sec = t.tv_sec;
++		tv->tv_usec = t.tv_nsec / 1000;
++	}
++	if (tz) {
++		if (!v->enabled)
++			return sys2(169, 0, (long)tz);
++		tz->tz_minuteswest = v->tz_minuteswest;
++		tz->tz_dsttime = v->tz_dsttime;
++	}
++	return 0;
++}
