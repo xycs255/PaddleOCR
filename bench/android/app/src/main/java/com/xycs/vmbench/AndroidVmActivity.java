@@ -121,6 +121,7 @@ public class AndroidVmActivity extends Activity {
   private volatile boolean perfBusy;
   private volatile int perfSeq;
   private final java.util.Map<String, String[]> perfVm = new java.util.LinkedHashMap<>();
+  private final StringBuilder perfStats = new StringBuilder();
   private java.util.Map<String, String[]> perfHost = new java.util.LinkedHashMap<>();
   // 全屏：只留虚拟机画面，藏掉标题、按钮、日志和手机自己的状态栏、导航栏
   private boolean fullscreen;
@@ -1640,10 +1641,14 @@ public class AndroidVmActivity extends Activity {
     {"cpu_loop", "纯计算"},
     {"memcpy", "内存拷贝"},
     {"syscall", "系统调用"},
+    {"syscall_p1", "  新自旋策略"},
     {"clock_gettime", "读时钟"},
+    {"clock_gettime_p1", "  新自旋策略"},
     {"page_fault", "缺页（每页）"},
     {"mmap_munmap", "映射+解除映射"},
+    {"mmap_munmap_p1", "  新自旋策略"},
     {"pipe_pingpong", "进程间往返"},
+    {"pipe_pingpong_p1", "  新自旋策略"},
     {"fork_exit_wait", "创建进程"},
     {"fork_exec_wait", "启动程序"},
     {"file_write_fsync", "写文件+落盘"},
@@ -1661,6 +1666,7 @@ public class AndroidVmActivity extends Activity {
     }
     perfBusy = true;
     perfVm.clear();
+    perfStats.setLength(0);
     String msg = "测速：先在手机上跑，再在虚拟机里跑同一个程序（各约 15 秒），这期间别操作";
     post(msg);
     writeLog(msg);
@@ -1715,12 +1721,16 @@ public class AndroidVmActivity extends Activity {
   private void checkPerf(String line) {
     if (line.contains("$(echo")) return;  // 回显的命令行
     parsePerf(line, perfVm);
+    int si = line.indexOf("STAT ");
+    if (si >= 0) perfStats.append(line.substring(si + 5).trim()).append('\n');
     if (!line.contains(PERF_MARK)) return;
     perfBusy = false;
     StringBuilder sb = new StringBuilder();
     sb.append(String.format(Locale.ROOT, "%-14s %12s %12s  %s\n", "项目", "手机", "虚拟机", "虚拟机相对手机"));
     for (String[] n : PERF_NAMES) {
-      String[] h = perfHost.get(n[0]), v = perfVm.get(n[0]);
+      // 「_p1」是虚拟机里换了自旋策略再测的同一项，和手机上的同一项比
+      String[] h = perfHost.get(n[0].replace("_p1", "")), v = perfVm.get(n[0]);
+      if (v == null && n[0].endsWith("_p1")) continue;
       String hs = h == null ? "-" : h[0] + " " + h[1];
       String vs = v == null ? "-" : v[0] + " " + v[1];
       String ratio = "";
@@ -1735,6 +1745,7 @@ public class AndroidVmActivity extends Activity {
       }
       sb.append(String.format(Locale.ROOT, "%-14s %12s %12s  %s\n", n[1], hs, vs, ratio));
     }
+    if (perfStats.length() > 0) sb.append("\n交接计数（/proc/umlstat）：\n").append(perfStats);
     String table = sb.toString();
     writeLog("测速结果（App 版本 " + BuildConfigVersion() + "，" + ncpus + " 核）：\n" + table);
     post("测速结果：\n" + table);

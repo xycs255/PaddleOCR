@@ -187,17 +187,67 @@ static double bench_cpu(void) {
   return (double)t / (double)n;
 }
 
+// 虚拟机里有 /proc/umlstat（内核补丁 0019）时：几项和系统调用交接有关的测试在两种自旋策略下各跑一遍，
+// 每遍之后把交接计数打印成 STAT 行（自旋命中、睡下、叫醒、各段平均耗时），找出慢在哪
+static int ustat_cmd(const char *c) {
+  int fd = open("/proc/umlstat", O_WRONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  ssize_t n = write(fd, c, strlen(c));
+  close(fd);
+  return n == (ssize_t)strlen(c) ? 0 : -1;
+}
+
+static void ustat_dump(const char *tag) {
+  FILE *f = fopen("/proc/umlstat", "re");
+  if (!f) return;
+  char line[256];
+  while (fgets(line, sizeof line, f)) printf("STAT %s %s", tag, line);
+  fclose(f);
+  fflush(stdout);
+}
+
+static void with_policies(const char *name, double (*run)(void)) {
+  char tag[64], cmd[32];
+  for (int pol = 0; pol <= 1; pol++) {
+    snprintf(cmd, sizeof cmd, "policy %d", pol);
+    ustat_cmd(cmd);
+    ustat_cmd("reset");
+    double v = run();
+    snprintf(tag, sizeof tag, "%s_p%d", name, pol);
+    ustat_dump(tag);
+    report(pol ? tag : name, v, "ns");
+  }
+  ustat_cmd("policy 0");
+}
+
+static double run_syscall(void) { return per_op(op_syscall, 1000, 500); }
+static double run_clock(void) { return per_op(op_clock, 1000, 300); }
+static double run_mmap(void) { return per_op(op_mmap, 100, 500); }
+static double bench_pingpong(void);
+static double run_pingpong(void) { return bench_pingpong(); }
+
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "--noop")) return 0;
   const char *dir = argc > 1 ? argv[1] : ".";
   self_path = argv[0];
   report("cpu_loop", bench_cpu(), "ns");
   report("memcpy", bench_memcpy(), "MB/s");
-  report("syscall", per_op(op_syscall, 1000, 500), "ns");
-  report("clock_gettime", per_op(op_clock, 1000, 300), "ns");
+  int ustat = access("/proc/umlstat", W_OK) == 0 && ustat_cmd("reset") == 0;
+  if (ustat) {
+    with_policies("syscall", run_syscall);
+    with_policies("clock_gettime", run_clock);
+  } else {
+    report("syscall", run_syscall(), "ns");
+    report("clock_gettime", run_clock(), "ns");
+  }
   report("page_fault", bench_fault(), "ns");
-  report("mmap_munmap", per_op(op_mmap, 100, 500), "ns");
-  report("pipe_pingpong", bench_pingpong(), "ns");
+  if (ustat) {
+    with_policies("mmap_munmap", run_mmap);
+    with_policies("pipe_pingpong", run_pingpong);
+  } else {
+    report("mmap_munmap", run_mmap(), "ns");
+    report("pipe_pingpong", bench_pingpong(), "ns");
+  }
   report("fork_exit_wait", per_op(op_fork, 10, 1500), "ns");
   report("fork_exec_wait", per_op(op_exec, 5, 1500), "ns");
   bench_file(dir);
