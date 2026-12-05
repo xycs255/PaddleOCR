@@ -625,4 +625,9 @@ v65、v66 不用测了，装 v67，测法一样：附加内核参数 `kimage=sha
 客户的 `svc` 通过 SIGSYS 进内核，`sys_newuname` 写的结果客户从自己的映射读得到；借用方写进客户映射的标记，内核也读得到。
 这证明「每个宿主进程直接映射自己的客户页」两边看到的是同一份内存。云端 39 位宿主通过。
 
-v65–v67 不用测了，装 v68，测法一样：附加内核参数 `kimage=shared cohost_test=20`，开机后复制日志，看 `cohost_test` 那几行（最后一行是新的 `guest mm in borrower`）。
+### v69：借用方里处理客户缺页（C1.6 原型）
+
+再多一项：客户代码先读、再写一个从没碰过的页。两次都在借用方进程里收到 SIGSEGV，处理函数按借来的任务走 UML 正常的缺页处理，
+再把新页映射进来（第二次是写时复制，覆盖旧映射），返回后客户指令重试成功。云端 39 位宿主通过。
+
+v65–v68 不用测了，装 v69，测法一样：附加内核参数 `kimage=shared cohost_test=20`，开机后复制日志，看 `cohost_test` 那几行（最后两行是新的 `guest mm in borrower` 和 `guest faults in borrower`）。

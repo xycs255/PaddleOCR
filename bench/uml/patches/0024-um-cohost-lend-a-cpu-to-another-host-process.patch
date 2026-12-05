@@ -1,8 +1,8 @@
 diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
-index 826cf9fff..bb537acbf 100644
+index 826cf9fff..76b579585 100644
 --- a/arch/um/include/shared/os.h
 +++ b/arch/um/include/shared/os.h
-@@ -211,6 +211,34 @@ extern int os_protect_memory(void *addr, unsigned long len,
+@@ -211,6 +211,37 @@ extern int os_protect_memory(void *addr, unsigned long len,
  extern int os_unmap_memory(void *addr, int len);
  extern int os_share_image(unsigned long start, unsigned long len, int fd);
  extern int os_share_image_check(volatile unsigned long *word);
@@ -21,7 +21,10 @@ index 826cf9fff..bb537acbf 100644
 +extern int os_cohost_trap_setup(unsigned long guest_top,
 +			 long (*kernel)(long, long, long, long, long, long, long));
 +extern int os_cohost_map(unsigned long addr, int fd, unsigned long long off,
-+			 int r, int w, int x);
++			 int r, int w, int x, int replace);
++extern int os_cohost_fault_setup(int (*kernel)(unsigned long addr, unsigned long ip,
++					     int is_write));
++extern unsigned long os_cohost_fault_count(void);
 +extern long os_cohost_guest_call(unsigned long entry, unsigned long arg);
 +extern int os_cohost_sigsys_test(unsigned long guest_top, unsigned long guest_code,
 +			  long (*kernel)(long, long, long, long, long, long, long),
@@ -52,10 +55,10 @@ index de2b71d35..4d7c80212 100644
  obj-$(CONFIG_GPROF)	+= gprof_syms.o
 diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
 new file mode 100644
-index 000000000..b155b7949
+index 000000000..c2118ab15
 --- /dev/null
 +++ b/arch/um/kernel/cohost_test.c
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,515 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * cohost_test=<n>: boot-time test of co-hosted step C1.3 (see
@@ -86,6 +89,7 @@ index 000000000..b155b7949
 +#include <linux/pgtable.h>
 +#include <linux/utsname.h>
 +#include <mem.h>
++#include <kern_util.h>
 +#include <asm/sections.h>
 +#include <asm/syscall.h>
 +#include <asm/unistd.h>
@@ -267,18 +271,23 @@ index 000000000..b155b7949
 +	struct page *stack;
 +};
 +
-+static int borrowed_mm(void *p)
++/*
++ * Realize [start, end) of mm in this host process: every present pte
++ * becomes a mmap of its physmem page. In the real thing this is the
++ * co-hosted um_tlb_sync() ops; here a plain walk is enough.
++ */
++static int cohost_map_range(struct mm_struct *mm, unsigned long start,
++			    unsigned long end, int replace, int *mapped)
 +{
-+	struct c14 *t = p;
 +	unsigned long addr;
 +	int err;
 +
-+	for (addr = C14_ADDR; addr < C14_ADDR + PAGE_SIZE; addr += PAGE_SIZE) {
-+		pgd_t *pgd = pgd_offset(t->mm, addr);
++	for (addr = start; addr < end; addr += PAGE_SIZE) {
++		pgd_t *pgd = pgd_offset(mm, addr);
 +		p4d_t *p4d;
 +		pud_t *pud;
 +		pmd_t *pmd;
-+		pte_t *ptep, pte;
++		pte_t pte;
 +		unsigned long long off;
 +		int fd;
 +
@@ -293,20 +302,27 @@ index 000000000..b155b7949
 +		pmd = pmd_offset(pud, addr);
 +		if (!pmd_present(*pmd))
 +			continue;
-+		ptep = pte_offset_kernel(pmd, addr);
-+		pte = *ptep;
++		pte = *pte_offset_kernel(pmd, addr);
 +		if (!pte_present(pte))
 +			continue;
 +		fd = phys_mapping(pte_pfn(pte) << PAGE_SHIFT, &off);
 +		err = os_cohost_map(addr, fd, off, pte_read(pte),
-+				    pte_write(pte), pte_exec(pte));
-+		if (err) {
-+			t->map_err = err;
-+			return 0;
-+		}
-+		t->mapped++;
++				    pte_write(pte), pte_exec(pte), replace);
++		if (err)
++			return err;
++		if (mapped)
++			(*mapped)++;
 +	}
-+	if (!t->mapped)
++	return 0;
++}
++
++static int borrowed_mm(void *p)
++{
++	struct c14 *t = p;
++
++	t->map_err = cohost_map_range(t->mm, C14_ADDR, C14_ADDR + PAGE_SIZE, 0,
++				      &t->mapped);
++	if (t->map_err || !t->mapped)
 +		return 0;
 +	t->trap_err = os_cohost_trap_setup((unsigned long) __binary_start,
 +					   cohost_kernel_sys);
@@ -316,6 +332,102 @@ index 000000000..b155b7949
 +	memcpy(t->seen, (void *) C14_BUF, sizeof(t->seen) - 1);
 +	*(volatile unsigned long *) C14_MARK = C14_MAGIC;
 +	return 0;
++}
++
++/*
++ * C1.6: guest page faults in the borrower. The guest reads, then writes,
++ * a page nobody has touched: the read maps the shared zero page
++ * read-only, the write copies it -- two SIGSEGVs, each resolved by the
++ * normal UML fault path for the borrowed task and then mapped (the second
++ * time over the old mapping). Then uname() into that page.
++ */
++#define C16_CODE	0x20100000UL
++#define C16_DATA	(C16_CODE + PAGE_SIZE)
++#define C16_MAGIC	0xc16
++
++static int cohost_fault_kernel(unsigned long addr, unsigned long ip, int is_write)
++{
++	unsigned long page = addr & PAGE_MASK;
++	int code, err;
++
++	err = handle_page_fault(addr, ip, is_write, 1, &code);
++	if (err)
++		return err;
++	return cohost_map_range(current->mm, page, page + PAGE_SIZE, 1, NULL);
++}
++
++struct c16 {
++	struct mm_struct *mm;
++	int map_err, setup_err;
++	long ret;
++	unsigned long faults;
++	char seen[16];
++};
++
++static int borrowed_fault(void *p)
++{
++	struct c16 *t = p;
++	unsigned long f0;
++
++	/* This borrower is the CPU now: faults may sleep (take mmap_lock). */
++	local_irq_enable();
++	t->map_err = cohost_map_range(t->mm, C16_CODE, C16_DATA + PAGE_SIZE, 0,
++				      NULL);
++	if (t->map_err)
++		goto out;
++	t->setup_err = os_cohost_trap_setup((unsigned long) __binary_start,
++					    cohost_kernel_sys);
++	if (!t->setup_err)
++		t->setup_err = os_cohost_fault_setup(cohost_fault_kernel);
++	if (t->setup_err)
++		goto out;
++	f0 = os_cohost_fault_count();
++	t->ret = os_cohost_guest_call(C16_CODE, C16_DATA);
++	t->faults = os_cohost_fault_count() - f0;
++	memcpy(t->seen, (void *) C16_DATA, sizeof(t->seen) - 1);
++out:
++	local_irq_disable();
++	return 0;
++}
++
++static void cohost_fault_test(struct c14 *t14)
++{
++	static const u32 code[] = {
++		0xaa0003e1,	/* mov x1, x0 */
++		0xb9460023,	/* ldr w3, [x1, #0x600]  read fault */
++		0x528182c2,	/* mov w2, #0xc16 */
++		0xb9040022,	/* str w2, [x1, #0x400]  write fault (COW) */
++		0xd2801408,	/* mov x8, #160 (uname) */
++		0xd4000001,	/* svc #0 */
++		0xd65f03c0,	/* ret */
++	};
++	struct c16 t = { .mm = t14->mm };
++	unsigned long flags, errno_at, a;
++	unsigned long long t0, t1, t2;
++	unsigned int mark = 0;
++	int host_pid, err;
++	volatile int lent = 0;
++
++	a = vm_mmap(NULL, C16_CODE, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
++		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
++	if (a != C16_CODE ||
++	    copy_to_user((void __user *) C16_CODE, code, sizeof(code))) {
++		pr_err("cohost_test: guest fault test setup failed (%#lx)\n", a);
++		return;
++	}
++	local_irq_save(flags);
++	err = os_cohost_lend(smp_processor_id(), page_address(t14->stack) +
++			     (PAGE_SIZE << BORROW_STACK_ORDER), borrowed_fault, &t,
++			     &lent, &host_pid, &t0, &t1, &t2, &errno_at);
++	local_irq_restore(flags);
++	if (copy_from_user(&mark, (void __user *) (C16_DATA + 0x400), sizeof(mark)))
++		mark = 0;
++	pr_info("cohost_test: guest faults in borrower (host pid %d): %lu SIGSEGV resolved "
++		"(read + COW write), guest write %s, uname -> %ld \"%s\" (%s), err %d/%d/%d\n",
++		host_pid, t.faults, mark == C16_MAGIC ? "seen by kernel" : "LOST",
++		t.ret, t.seen,
++		strncmp(t.seen, init_utsname()->sysname, sizeof(t.seen) - 1) ? "WRONG" : "ok",
++		err, t.map_err, t.setup_err);
 +}
 +
 +static int cohost_mm_thread(void *p)
@@ -357,6 +469,7 @@ index 000000000..b155b7949
 +		"err %d/%d/%d\n", host_pid, t->mapped, t->ret, t->seen,
 +		strncmp(t->seen, init_utsname()->sysname, sizeof(t->seen) - 1) ? "WRONG" : "ok",
 +		mark == C14_MAGIC ? "ok" : "NOT shared", err, t->map_err, t->trap_err);
++	cohost_fault_test(t);
 +	err = 0;
 +unuse:
 +	kthread_unuse_mm(t->mm);
@@ -485,10 +598,10 @@ index f8d672d57..4d2b4146a 100644
  
 diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 new file mode 100644
-index 000000000..c5991207f
+index 000000000..550a8b176
 --- /dev/null
 +++ b/arch/um/os-Linux/cohost.c
-@@ -0,0 +1,461 @@
+@@ -0,0 +1,512 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Co-hosted mode, step C1.3 (android/docs/cohost.md): lend a CPU to another
@@ -538,6 +651,8 @@ index 000000000..c5991207f
 +#define MAP_FIXED_NOREPLACE 0x100000
 +#endif
 +#include <os.h>
++#include <sysdep/mcontext.h>
++#include <sysdep/faultinfo.h>
 +
 +#ifdef __aarch64__
 +/* x0 flags, x1 stack top, x2 tls (unused without CLONE_SETTLS), x3 fn, x4 arg.
@@ -885,18 +1000,67 @@ index 000000000..c5991207f
 +/*
 + * C1.4: map one page of the physmem file at a guest address in this
 + * process -- what syncing a guest page table entry becomes in the
-+ * co-hosted mode: a plain mmap in the process itself, no stub.
++ * co-hosted mode: a plain mmap in the process itself, no stub. replace:
++ * the page may already be mapped (a fault that changed the pte, e.g.
++ * copy-on-write or a permission upgrade).
 + */
 +int os_cohost_map(unsigned long addr, int fd, unsigned long long off,
-+		  int r, int w, int x)
++		  int r, int w, int x, int replace)
 +{
 +	int prot = (r ? PROT_READ : 0) | (w ? PROT_WRITE : 0) | (x ? PROT_EXEC : 0);
 +	void *p = mmap((void *) addr, UM_KERN_PAGE_SIZE, prot,
-+		       MAP_SHARED | MAP_FIXED_NOREPLACE, fd, off);
++		       MAP_SHARED | (replace ? MAP_FIXED : MAP_FIXED_NOREPLACE),
++		       fd, off);
 +
 +	if (p == MAP_FAILED)
 +		return -errno;
 +	return p == (void *) addr ? 0 : -EEXIST;
++}
++
++/*
++ * C1.6: guest page faults. A guest access to a page this process has not
++ * mapped (or mapped read-only) raises SIGSEGV here; the handler asks the
++ * kernel to resolve it for the borrowed task -- the kernel side runs the
++ * normal fault path and maps the result with os_cohost_map() -- and
++ * returning from the handler retries the instruction. No stub, no ptrace.
++ */
++static int (*fault_kernel)(unsigned long addr, unsigned long ip, int is_write);
++static unsigned long fault_count;
++
++static void cohost_segv_handler(int sig, siginfo_t *si, void *ctx)
++{
++	ucontext_t *uc = ctx;
++	unsigned long esr = um_mc_find_esr(&uc->uc_mcontext);
++	int is_write = !!(esr & UM_ESR_WNR) &&
++		(UM_ESR_EC(esr) == UM_ESR_EC_DABT_LOW ||
++		 UM_ESR_EC(esr) == UM_ESR_EC_DABT_CUR);
++
++	__atomic_add_fetch(&fault_count, 1, __ATOMIC_RELAXED);
++	if (fault_kernel((unsigned long) si->si_addr, uc->uc_mcontext.pc, is_write))
++		syscall(__NR_exit_group, 1);	/* the lender sees no "done" */
++}
++
++int os_cohost_fault_setup(int (*kernel)(unsigned long addr, unsigned long ip,
++					int is_write))
++{
++	struct sigaction sa = { };
++	sigset_t segv;
++
++	fault_kernel = kernel;
++	sa.sa_sigaction = cohost_segv_handler;
++	sa.sa_flags = SA_SIGINFO;
++	sigfillset(&sa.sa_mask);
++	if (sigaction(SIGSEGV, &sa, NULL) < 0)
++		return -errno;
++	sigemptyset(&segv);
++	sigaddset(&segv, SIGSEGV);
++	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &segv, NULL, _NSIG / 8);
++	return 0;
++}
++
++unsigned long os_cohost_fault_count(void)
++{
++	return __atomic_load_n(&fault_count, __ATOMIC_RELAXED);
 +}
 +
 +/* Call guest code: entry(arg) with the guest's calling convention. */

@@ -239,7 +239,7 @@ C1 拆成下面几步，每步一个补丁，做完安全模式都要照常开�
 | C1.4 | 客户地址空间：`task_size` 取内核区起点；页表变化直接在本进程 mmap / munmap（不经 stub）。现成的切入点：`arch/um/kernel/tlb.c` 的 `um_tlb_sync()` 已经按「内核自己的 mm 用 `kern_map`，客户 mm 用 stub 的 `map`」分开，同址模式给「本宿主进程自己的 mm」再加一组直接调用的 ops。UML 本来就是回用户态前才同步（`sync_tlb_range`），别的进程改了这个 mm（munmap、ptrace 写内存）也是等它自己下次回用户态时同步，正好对上「每个宿主进程只改自己」 | 原型云端通过（0024 `cohost_test` 第 4 段）：内核线程建新 mm、`vm_mmap` 一页、`copy_to_user` 写三条客户指令；借用方遍历这个 mm 的页表，把在场的页按物理地址从 physmem memfd 直接 mmap 到同一客户地址（不经 stub），再调客户代码。客户 `svc` 发 uname → SIGSYS → `sys_newuname` 的 `copy_to_user` 写内核视角的页，客户从自己的映射读到 "Linux"；借用方从客户映射写的标记，内核 `copy_from_user` 读得到。正式版还差：接到 `um_tlb_sync`、munmap / 改权限、缺页 |
 | C1.5 | 进内核：先打通 SIGSYS（指令地址 seccomp）这条路，改写和跳板之后再接 | |
 | C1.5a | 原型（0024 的 `cohost_test`）：借用方里放一段客户代码（客户地址上的 `mov x8,#172; svc #0; ret`），本进程装过滤器：发起地址在内核镜像以下（客户区）就 SIGSYS，其余放行；SIGSYS 处理函数在本进程里按借来的任务调内核的系统调用表 | 云端通过：客户代码的 getpid 得到 1（客户任务的 pid），不是宿主 pid；模拟器里每次 18 µs、宿主直接 getpid 2.9 µs，等手机数字 |
-| C1.6 | 缺页：本进程 SIGSEGV 处理 | |
+| C1.6 | 缺页：本进程 SIGSEGV 处理 | 原型云端通过（0024 `cohost_test` 第 5 段）：客户代码先读、再写一个从没碰过的页。读：SIGSEGV → 本进程里按借来的任务走 UML 正常的 `handle_page_fault` → 映射共享零页（只读）；写：再一次 SIGSEGV → 写时复制出新页 → 用 MAP_FIXED 覆盖旧映射。两次都是处理函数返回后重试指令成功，没有 stub、没有 ptrace。写错地址：ESR 里的 WnR 位。借用方开着中断（它就是这个 CPU），缺页里可以拿 mmap 锁 |
 | C1.7 | 中断：计时线程 tgkill 令牌持有者 | |
 | C1.8 | fork / exec / exit、信号投递 | |
 | C1.9 | busybox 命令行 + 正确性测试集 | |
