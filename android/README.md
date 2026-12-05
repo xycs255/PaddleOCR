@@ -265,6 +265,7 @@ KernelPatch 原本是贴在真 arm64 内核镜像上的。这里把它不依赖 
   离内核代码好几 GB，会报 `overflow in relocation type 283`。所以 KP 的 8MB 内存池在 `setup_arch` 里物理内存刚建好时
   从紧挨内核的低端物理内存预留（`kpuml_reserve_pool`，`kp/setup.sh` 往 `um_arch.c` 挂一行）。UML 的物理内存整段可执行。
 - KP 的 `setup_header`（版本、编译时间）原来是贴镜像时写进去的，UML 上在 `uml_start.c` 里开机填好，`ksud kpm version` 才有日期。
+- KP 的 `reloc_data` 检查 16/32 位溢出时用 `(1 << len) - 1`，len=32 是未定义行为，gcc 编出来会把负偏移都当溢出，补丁里改成 `1ULL`。
 - KP 的模块加载器不支持 GOT 重定位（上游也一样），KPM 要用 `-fno-pic -fno-pie` 编（`kernel/kp/build-demos.sh` 已加）。
   自己编 KPM 时如果加载报 `unsupported RELA relocation: 311`，就是少了这两个选项。
 
@@ -455,4 +456,11 @@ v56 手机上 KPM 页加载示例模块失败，日志里三个问题：
 
 - 栈保护符号还是 `unknown symbol`：v57 加在了内核符号查找里，但 KP 加载 KPM 只查 KP 自己的导出表。改成 KP 自己定义并导出。
 - kconfig 示例报 `overflow in relocation type 283`：KP 内存池离内核太远，BL 够不着。改成开机从紧挨内核的物理内存预留。
+
+### v59：KPM 重定位误报溢出
+
+v58 手机上栈保护符号找到了、模块也放进了新内存池，但三个示例都报 `overflow in relocation type 261`（PREL32）。
+KP 的 `reloc_data` 里 `(1 << len) - 1` 在 len=32 时是 int 左移 32 位（未定义行为），gcc 编出来是全 1，
+于是所有负的 32 位偏移（`.eh_frame` 指回前面的 `.text`）都被当成溢出。改成 `1ULL`（`kp-uml.patch`）。
+另外核对了四个示例用到的重定位类型 KP 都支持、引用的符号 KP 都导出了。
 
