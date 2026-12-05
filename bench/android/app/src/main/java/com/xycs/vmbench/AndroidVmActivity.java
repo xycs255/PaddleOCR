@@ -85,7 +85,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 37");
+    title.setText("虚拟安卓（Android 14）· 版本 38");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -357,7 +357,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 37，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 38，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -741,6 +741,7 @@ public class AndroidVmActivity extends Activity {
           + "dumpsys gfxinfo $P framestats | " + FRAMESTATS_AWK + "; "
           + SCHED_DIFF
           + "echo 桌面所在的 cgroup：$(grep -E \"cpu,|cpuset|:cpu:\" /proc/$(pidof $P)/cgroup | tr \"\\n\" \" \"); "
+          + "echo 调度域（应为 MC，即唤醒时会找空闲的核）：$(grep -m1 ^domain /proc/schedstat | cut -d\" \" -f1-3); "
           + "dumpsys gfxinfo $P | grep -E \"Total frames|Janky frames|percentile|Number (Missed|Slow|Frozen)|HISTOGRAM\" | grep -v GPU | head -12; "
           + "dumpsys SurfaceFlinger --timestats -dump 2>/dev/null | grep -E \"^(totalFrames|missedFrames|clientCompositionFrames|averageFrameDuration|averageRenderEngineTiming|displayOnTime)\" | head -8; "
           // 测完不再滑动时看 4 秒：这时还占着 CPU 的线程就是在空转的服务（top 自己那一行不用管）

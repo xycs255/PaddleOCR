@@ -135,6 +135,20 @@ v37：内核补丁 0009，cgroup v1 允许有 CAP_SYS_NICE 的进程移动别的
 打开 CONFIG_SCHEDSTATS，测流畅度时报桌面主线程、RenderThread、surfaceflinger 被唤醒后排队等 CPU 的时间，
 并打印桌面所在的 cgroup。
 
+v37 结果（4 核，开机后约 75 秒就测，后台可能还在忙）：cgroup 修好了，桌面在 top-app，自动诊断里没有
+AddTidToCgroup 报错；但这次 50%/90%/95% 是 25/53/105 ms，只画了 233 帧，比前几次差。调度等待：滑 10 秒里
+桌面主线程排队等 CPU 共 1364 ms（平均每次 0.97 ms），RenderThread 988 ms（0.65 ms），而 surfaceflinger
+只有 4 ms（它是实时调度，会被直接推到空闲核上）。滑动时 CPU 还有 39% 空闲，普通线程却在排队：说明唤醒时没去找空闲的核。
+
+原因：UML 没有 SCHED_MC，默认调度拓扑只有一层 PKG，不带 SD_SHARE_LLC，于是 sd_llc 是空的，
+select_idle_sibling() 直接返回唤醒者或上次所在的核，即使那个核正忙、别的核闲着，线程也只能排在后面，
+等时钟中断或负载均衡才挪走。
+
+v38：内核补丁 0010，UML 启动多核前用 set_sched_topology() 把所有虚拟核声明成共享缓存的一层（MC，带
+SD_SHARE_LLC），唤醒时就会找空闲的核。测流畅度多打印一行调度域，应为 `domain0 MC`（以前是 `PKG`）。
+云端 QEMU 里多核内核开机正常、调度域为 MC；软件模拟下唤醒延迟本身很大，看不出快慢差别，要看手机实测。
+（云端安卓启动测试用的是单核内核，cpuset 挂载失败是因为单核没有 cpuset，和手机无关。）
+
 ## 进度
 
 | 阶段 | 状态 |
