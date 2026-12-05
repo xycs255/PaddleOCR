@@ -1,13 +1,23 @@
 diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
-index 826cf9fff..57f76e904 100644
+index 826cf9fff..d235b560f 100644
 --- a/arch/um/include/shared/os.h
 +++ b/arch/um/include/shared/os.h
-@@ -211,6 +211,12 @@ extern int os_protect_memory(void *addr, unsigned long len,
+@@ -211,6 +211,22 @@ extern int os_protect_memory(void *addr, unsigned long len,
  extern int os_unmap_memory(void *addr, int len);
  extern int os_share_image(unsigned long start, unsigned long len, int fd);
  extern int os_share_image_check(volatile unsigned long *word);
 +
 +/* cohost.c */
++struct os_cohost_pool {
++	volatile int go, done, quit;
++	int (*fn)(void *);
++	void *arg;
++	long pid;
++};
++extern int os_cohost_pool_start(struct os_cohost_pool *pool, void *stack_top);
++extern int os_cohost_pool_lend(struct os_cohost_pool *pool, int (*fn)(void *), void *arg);
++extern void os_cohost_pool_stop(struct os_cohost_pool *pool);
++extern unsigned long long os_cohost_now_ns(void);
 +extern int os_cohost_lend(void *stack_top, int (*fn)(void *), void *arg,
 +			  volatile int *done, int *host_pid,
 +			  unsigned long long *t_start, unsigned long long *t_entry,
@@ -30,10 +40,10 @@ index de2b71d35..4d7c80212 100644
  obj-$(CONFIG_GPROF)	+= gprof_syms.o
 diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
 new file mode 100644
-index 000000000..67475fdf1
+index 000000000..5a7d40aaf
 --- /dev/null
 +++ b/arch/um/kernel/cohost_test.c
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,178 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * cohost_test=<n>: boot-time test of co-hosted step C1.3 (see
@@ -42,6 +52,10 @@ index 000000000..67475fdf1
 + * CPU c and hands back. Needs kimage=shared: with a private image the
 + * borrower's writes to kernel data would land on its own copy-on-write
 + * pages, which is exactly what the test checks for.
++ *
++ * Then the pooled variant (C1.3c): one borrower, forked once, takes the
++ * CPU POOL_ROUNDS times; the round trip is what handing a CPU between two
++ * co-hosted processes costs.
 + */
 +#include <linux/init.h>
 +#include <linux/kernel.h>
@@ -88,6 +102,63 @@ index 000000000..67475fdf1
 +	}
 +	cohost_test_word++;
 +	return 0;
++}
++
++/* The lightest possible borrowed work, so the pool test times the handoff. */
++static int borrowed_light(void *p)
++{
++	struct borrow *b = p;
++
++	b->cpu = smp_processor_id();
++	b->pid = current->pid;
++	return 0;
++}
++
++#define POOL_ROUNDS 2000
++
++static void __init cohost_pool_test(void)
++{
++	unsigned long long t0, dt, sum = 0, min = ~0ULL;
++	struct os_cohost_pool *pool;
++	struct page *stack;
++	struct borrow *b;
++	unsigned long flags;
++	int i = 0, cpu, bad = 0, err;
++
++	pool = kzalloc(sizeof(*pool), GFP_KERNEL);
++	b = kzalloc(sizeof(*b), GFP_KERNEL);
++	stack = alloc_pages(GFP_KERNEL, BORROW_STACK_ORDER);
++	if (!pool || !b || !stack)
++		goto out;
++
++	migrate_disable();
++	cpu = smp_processor_id();
++	err = os_cohost_pool_start(pool, page_address(stack) +
++				   (PAGE_SIZE << BORROW_STACK_ORDER));
++	for (; !err && i < POOL_ROUNDS; i++) {
++		b->cpu = -1;
++		local_irq_save(flags);
++		t0 = os_cohost_now_ns();
++		err = os_cohost_pool_lend(pool, borrowed_light, b);
++		dt = os_cohost_now_ns() - t0;
++		local_irq_restore(flags);
++		if (b->cpu != cpu || b->pid != current->pid)
++			bad++;
++		sum += dt;
++		if (dt < min)
++			min = dt;
++	}
++	if (pool->pid > 0)
++		os_cohost_pool_stop(pool);
++	migrate_enable();
++	pr_info("cohost_test: pooled borrower (host pid %ld): %d lends, round trip avg %llu ns, "
++		"min %llu ns, wrong cpu/task %d, err %d\n", pool->pid, i,
++		i ? sum / i : 0, min, bad, err);
++out:
++	if (stack)
++		__free_pages(stack, BORROW_STACK_ORDER);
++	kfree(b);
++	kfree(pool);
 +}
 +
 +static int __init cohost_test(void)
@@ -143,6 +214,7 @@ index 000000000..67475fdf1
 +		pr_info("cohost_test: fork->borrower entry avg %llu us (min %llu), "
 +			"lend round trip avg %llu us\n",
 +			spawn / i / 1000, spawn_min / 1000, total / i / 1000);
++	cohost_pool_test();
 +out:
 +	if (stack)
 +		__free_pages(stack, BORROW_STACK_ORDER);
@@ -174,10 +246,10 @@ index f8d672d57..4d2b4146a 100644
  
 diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 new file mode 100644
-index 000000000..125b07739
+index 000000000..69294a584
 --- /dev/null
 +++ b/arch/um/os-Linux/cohost.c
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,234 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Co-hosted mode, step C1.3 (android/docs/cohost.md): lend a CPU to another
@@ -322,4 +394,93 @@ index 000000000..125b07739
 +#else
 +	return -ENOSYS;
 +#endif
++}
++
++/*
++ * C1.3c: a pooled borrower. Forked once, it parks on a futex in kernel
++ * memory and runs pool->fn(pool->arg) each time the lender bumps pool->go,
++ * then publishes pool->done = go. A lend is then two futex operations
++ * across processes instead of a fork -- what a context switch between two
++ * co-hosted processes will cost.
++ */
++static void pool_borrower(void *p)
++{
++	struct os_cohost_pool *pool = p;
++	int seen = 0;
++
++	for (;;) {
++		while (__atomic_load_n(&pool->go, __ATOMIC_ACQUIRE) == seen)
++			syscall(__NR_futex, &pool->go, FUTEX_WAIT, seen, NULL, NULL, 0);
++		seen = pool->go;
++		if (pool->quit)
++			break;
++		pool->fn(pool->arg);
++		__atomic_store_n(&pool->done, seen, __ATOMIC_RELEASE);
++		syscall(__NR_futex, &pool->done, FUTEX_WAKE, 1, NULL, NULL, 0);
++	}
++}
++
++/* pool must be in kernel memory. Host signals stay blocked in the
++ * borrower for its whole life (it inherits the mask set here). */
++int os_cohost_pool_start(struct os_cohost_pool *pool, void *stack_top)
++{
++#ifdef __aarch64__
++	sigset_t all, old;
++
++	pool->go = pool->done = pool->quit = 0;
++	sigfillset(&all);
++	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, &old, _NSIG / 8);
++	pool->pid = cohost_raw_clone(0, stack_top, NULL, pool_borrower, pool);
++	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &old, NULL, _NSIG / 8);
++	return pool->pid < 0 ? (int) pool->pid : 0;
++#else
++	return -ENOSYS;
++#endif
++}
++
++/* Lend this CPU to the pooled borrower for one call of fn(arg). */
++int os_cohost_pool_lend(struct os_cohost_pool *pool, int (*fn)(void *), void *arg)
++{
++	struct timespec ts = { .tv_sec = 5 };
++	sigset_t all, old;
++	int go, err = 0;
++
++	sigfillset(&all);
++	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, &old, _NSIG / 8);
++	pool->fn = fn;
++	pool->arg = arg;
++	go = pool->go + 1;
++	__atomic_store_n(&pool->go, go, __ATOMIC_RELEASE);
++	syscall(__NR_futex, &pool->go, FUTEX_WAKE, 1, NULL, NULL, 0);
++	while (__atomic_load_n(&pool->done, __ATOMIC_ACQUIRE) != go) {
++		if (syscall(__NR_futex, &pool->done, FUTEX_WAIT, go - 1, &ts, NULL, 0) < 0 &&
++		    errno == ETIMEDOUT) {
++			err = -ETIMEDOUT;
++			break;
++		}
++	}
++	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &old, NULL, _NSIG / 8);
++	return err;
++}
++
++void os_cohost_pool_stop(struct os_cohost_pool *pool)
++{
++	int status;
++
++	pool->quit = 1;
++	__atomic_store_n(&pool->go, pool->go + 1, __ATOMIC_RELEASE);
++	syscall(__NR_futex, &pool->go, FUTEX_WAKE, 1, NULL, NULL, 0);
++	if (syscall(__NR_wait4, pool->pid, &status, __WALL | WNOHANG, NULL) == 0) {
++		struct timespec d = { 0, 50 * 1000 * 1000 };
++
++		syscall(__NR_nanosleep, &d, NULL);
++		if (syscall(__NR_wait4, pool->pid, &status, __WALL | WNOHANG, NULL) == 0)
++			syscall(__NR_kill, pool->pid, SIGKILL);
++		syscall(__NR_wait4, pool->pid, &status, __WALL, NULL);
++	}
++}
++
++unsigned long long os_cohost_now_ns(void)
++{
++	return mono_ns();
 +}
