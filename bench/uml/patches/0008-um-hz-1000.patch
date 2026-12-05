@@ -7,7 +7,7 @@ index 23be046b9..c2c10af65 100644
  config HZ
  	int
 -	default 100
-+	default 250
++	default 1000
  
  config UML_SUBARCH_SUPPORTS_SMP
  	bool
