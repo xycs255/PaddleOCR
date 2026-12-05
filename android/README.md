@@ -235,3 +235,26 @@ v43 把第一排第 4 个按钮改成「跟踪开/关」（读等待固定开着
   - 各进程耗时最多的跟踪段（`tracing_mark_write` 的 B/E 配对，段名里的数字归一）。
 
 跟踪本身有开销（应用每个跟踪段都是一次写 trace_marker 的系统调用），开跟踪时的帧数只用来看比例，不和不开跟踪的轮次比。
+
+v43 实测（开跟踪，跟踪本身让内核态升到 56%、帧数掉到 198，只看比例）：
+
+- 定时器准时：合成服务的刷新信号定时器（timerfd）平均迟到 40 µs、最长 0.26 ms；线程定时睡眠平均 65 µs。
+- 空闲的虚拟 CPU 醒得快：唤醒到空闲核平均 44 µs 就上 CPU。唤醒到忙核的平均等 0.63 ms，其中 117 次超过 10 ms，这是抢 CPU。
+  所以「UML 时钟/空闲核唤醒慢」这个猜想排除了。
+- 刷新信号按时发出，但桌面 206 次 doFrame 里 139 次是 "resynced"（开始时已经晚了一帧以上）：主线程还在等上一帧
+  （postAndWait 平均 20 ms，等 RenderThread）。
+- 取缓冲（dequeueBuffer）开跟踪后仍是 5.6 ms，和不开时（5.4）几乎一样，说明它不随 CPU 变慢，是在等合成服务还缓冲。
+  合成服务每帧 composite 15 ms，其中送显（HwcPresentDisplay）4.5 ms、合成器进程里的 present 2.9 ms。
+- 原因：渲染器一直没开 gfxstream 的两个异步特性。
+  - 没开 GlAsyncSwap，客户机没有原生栅栏，每次 eglSwapBuffers 都走 eglWaitClient，等主机 GPU 把这一帧画完。
+  - 没开 AsyncComposeSupport，合成器用同步的 rcCompose：要等主机合成完、再贴到手机窗口（postImplSync）才返回。
+    合成服务要等这一步做完，才把上一块缓冲还给应用。
+
+### v44：渲染器异步交换 + 异步合成
+
+第二排加「异步开/关」按钮，默认开。App 在启动渲染器前设 `VMGFX_FEATURES=GlAsyncSwap:enabled,AsyncComposeSupport:enabled`。
+
+- 客户机看到 `ANDROID_EMU_native_sync_v2/v3/v4`，交换缓冲改用 goldfish_sync 栅栏（内核补丁 0004）。
+- 客户机看到 `ANDROID_EMU_async_frame_commands`，合成器改用 rcComposeAsync，rcMakeCurrent、rcDestroySyncKHR 也不再等回话。
+
+渲染器每个 App 进程只初始化一次，切换开关后要从最近任务里把 App 划掉重开才生效。日志开头会写「渲染器：异步/同步…」，vmgfx 日志也会写实际用的特性。

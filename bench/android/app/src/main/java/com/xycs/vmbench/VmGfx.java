@@ -29,15 +29,29 @@ final class VmGfx {
   private static Surface surface;
   private static int surfaceWidth, surfaceHeight;
 
+  private static volatile String applied;
+
   private VmGfx() {}
+
+  /** 渲染器启动时用的附加特性；还没启动过返回 null */
+  static String appliedFeatures() {
+    return applied;
+  }
 
   /**
    * 确保渲染器在 socket 上等连接，返回 socket 路径；这个 APK 里没有渲染器或启动失败时返回 null，
    * 原因见 {@link #error()}。
    */
-  static synchronized String ensureStarted(File dir, File log, int width, int height) {
+  static synchronized String ensureStarted(File dir, File log, int width, int height, String features) {
     File sock = new File(dir, "vmgfx.sock");
     if (thread != null && thread.isAlive()) return sock.getPath();
+    // 渲染器在第一次有虚拟机连上时读这个环境变量初始化，之后整个进程都不变
+    try {
+      android.system.Os.setenv("VMGFX_FEATURES", features, true);
+      applied = features;
+    } catch (Exception e) {
+      applied = "";
+    }
     try {
       System.loadLibrary("vmgfx");
       loaded = true;

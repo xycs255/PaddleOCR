@@ -768,7 +768,12 @@ bool initRenderer(int width, int height) {
     // （手机上 surfaceflinger 刷屏 bad color buffer handle）。官方模拟器 API 26 以上都开着。
     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, RefCountPipe, true);
     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, Vulkan, false);
-    const char* extra = getenv("VMGFX_FEATURES");  // 调试用，例如 "GlAsyncSwap:enabled"
+    // App 的「异步」开关经这个环境变量传进来（v44）：
+    //   GlAsyncSwap：客户机 eglSwapBuffers 用 GPU 栅栏（goldfish_sync）代替 eglWaitClient，
+    //     不用每帧等主机 GPU 画完才把缓冲交给合成服务；
+    //   AsyncComposeSupport：合成器（hwc3）用 rcComposeAsync，surfaceflinger 送显不用等主机合成并贴到手机窗口。
+    const char* extra = getenv("VMGFX_FEATURES");
+    logf("渲染器附加特性：%s", extra && *extra ? extra : "无（同步交换、同步合成）");
     if (extra && *extra) {
         std::string s(extra);
         size_t start = 0;
