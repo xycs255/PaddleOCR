@@ -426,12 +426,14 @@ public class AndroidVmActivity extends Activity {
     m.getMenu().add(0, 3, 0, "使用说明");
     m.getMenu().add(0, 4, 0, "开发者选项");
     m.getMenu().add(0, 5, 0, "同址内核测试（M1）");
+    m.getMenu().add(0, 6, 0, "同址模式探路（C0）");
     m.setOnMenuItemClickListener(it -> {
       switch (it.getItemId()) {
         case 1: copyLog(); break;
         case 2: shareLog(); break;
         case 3: help(); break;
         case 5: m1Run(); break;
+        case 6: c0Run(); break;
         default: devMenu(); break;
       }
       return true;
@@ -555,6 +557,115 @@ public class AndroidVmActivity extends Activity {
           Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show();
         })
         .setNegativeButton("关闭", null).show();
+  }
+
+  // 同址模式 C0 探路（docs/cohost.md 第 11 节）：libcohostc0.so 逐项输出 PASS / FAIL / 耗时 / 记录值
+  private static final String[][] C0_TESTS = {
+    {"layout", "地址空间放得下内核区"},
+    {"shared", "内核数据跨进程共享、共用句柄、改代码立即生效"},
+    {"seccomp", "按地址放行的 seccomp（兜底）"},
+    {"thread", "裸线程能用 libc（errno、时钟、信号栈）"},
+    {"fault", "本进程内处理缺页"},
+    {"spawn", "新建宿主进程"},
+    {"tramp", "改写跳板（±127 MB）"},
+  };
+  private static final String[][] C0_TIMES = {
+    {"seccomp_trap", "兜底一次往返（SIGSYS）"},
+    {"seccomp_allowed", "放行区系统调用（对照）"},
+    {"fault_native", "原生缺页（对照）"},
+    {"fault_1page", "本进程缺页，每次 1 页（首次分配）"},
+    {"fault_1page_warm", "本进程缺页，每次 1 页（页已在内存）"},
+    {"fault_16page", "本进程缺页，每次 16 页（平均每页）"},
+    {"spawn_clone_files", "新建宿主进程（共用句柄）"},
+    {"spawn_fork", "fork（对照）"},
+  };
+
+  private void c0Run() {
+    File bin = new File(getApplicationInfo().nativeLibraryDir, "libcohostc0.so");
+    if (!bin.exists()) {
+      Toast.makeText(this, "这个 APK 里没有 C0 探路程序", Toast.LENGTH_SHORT).show();
+      return;
+    }
+    if (m1Busy) return;
+    m1Busy = true;
+    showScreen(false);
+    post("同址模式 C0 探路：约 10 秒，这期间别操作");
+    new Thread(() -> {
+      java.util.Map<String, String> res = new java.util.LinkedHashMap<>();
+      java.util.Map<String, Double> ns = new java.util.HashMap<>();
+      StringBuilder info = new StringBuilder();
+      String err = null;
+      boolean done = false;
+      try {
+        Process p = new ProcessBuilder(bin.getPath()).redirectErrorStream(true).start();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+          String line;
+          while ((line = r.readLine()) != null) {
+            post(line);
+            if (!line.startsWith("C0 ")) continue;
+            String[] f = line.split(" ", 4);
+            if (f.length >= 3 && (f[1].equals("PASS") || f[1].equals("FAIL"))) {
+              String why = f.length == 4 ? f[3] : "";
+              // 同一项可能先 FAIL 后面又有说明，第一次 FAIL 为准
+              if (!res.containsKey(f[2]) || f[1].equals("FAIL") && res.get(f[2]).startsWith("✓"))
+                res.put(f[2], (f[1].equals("PASS") ? "✓ " : "✗ ") + why);
+            } else if (f.length >= 4 && f[3].equals("ns")) {
+              try {
+                ns.put(f[1], Double.parseDouble(f[2]));
+              } catch (NumberFormatException ignored) {
+              }
+            } else if (f[1].equals("info") && f.length >= 3) {
+              info.append("  ").append(line.substring(8)).append("\n");
+            } else if (f[1].equals("done")) done = true;
+          }
+        }
+        int rc = p.waitFor();
+        if (rc != 0) err = "探路程序退出码 " + rc;
+      } catch (Exception e) {
+        err = e.toString();
+      }
+      String errF = err;
+      boolean doneF = done;
+      ui.post(() -> {
+        m1Busy = false;
+        c0Result(res, ns, info.toString(), doneF, errF);
+      });
+    }).start();
+  }
+
+  private void c0Result(java.util.Map<String, String> res, java.util.Map<String, Double> ns, String info, boolean done, String err) {
+    StringBuilder sb = new StringBuilder();
+    if (err != null || !done) sb.append("⚠ 没跑完").append(err != null ? "：" + err : "").append("\n\n");
+    int pass = 0;
+    for (String[] t : C0_TESTS) {
+      String v = res.get(t[0]);
+      if (v != null && v.startsWith("✓")) pass++;
+      sb.append(v == null ? "？" : v.substring(0, 1)).append(" ").append(t[1]).append("\n");
+      if (v != null && v.startsWith("✗")) sb.append("    ").append(v.substring(2)).append("\n");
+    }
+    sb.append("\n耗时（每次）\n");
+    for (String[] t : C0_TIMES) {
+      Double v = ns.get(t[0]);
+      sb.append("  ").append(t[1]).append("：").append(v == null || v < 0 ? "没测到" : fmtNs(v)).append("\n");
+    }
+    if (info.length() > 0) sb.append("\n记录\n").append(info);
+    sb.append("\nC0 门槛：").append(pass).append("/").append(C0_TESTS.length).append(pass == C0_TESTS.length ? " 全部通过" : " 项通过");
+    String text = sb.toString();
+    post("C0 结果\n" + text);
+    new AlertDialog.Builder(this).setTitle("同址模式 C0 探路").setMessage(text)
+        .setPositiveButton("复制", (d, w) -> {
+          ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+          cm.setPrimaryClip(ClipData.newPlainText("c0", "App 版本 " + BuildConfigVersion() + "，" + Build.MANUFACTURER + " "
+              + Build.MODEL + "\n" + text));
+          Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show();
+        })
+        .setNegativeButton("关闭", null).show();
+  }
+
+  private static String fmtNs(double v) {
+    if (v >= 1e6) return String.format(Locale.ROOT, "%.2f ms", v / 1e6);
+    if (v >= 1e4) return String.format(Locale.ROOT, "%.1f µs", v / 1e3);
+    return String.format(Locale.ROOT, "%.0f ns", v);
   }
 
   /** 调试用的开关：跟踪、测流畅度时自动滑、图形渲染模式 */
