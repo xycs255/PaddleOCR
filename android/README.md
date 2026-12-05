@@ -596,3 +596,6 @@ M0 里虚拟机的系统调用要 52 µs，读时钟 30 µs，而交接的下限
 
 **请在手机上测**：⋮ → 开发者选项 → 附加内核参数，填 `kimage=shared cohost_test=20` 保存 → 开虚拟机 → 开机后 ⋮ → 复制日志，
 发我里面 `Kernel image shared` 和 `cohost_test` 开头的几行（复制整份日志也行）。测完把参数清空，恢复平常的开机方式。
+
+云端回归（带 `kimage=shared`，48 位宿主）：安卓开到和 v64 相同的探针点，zygote、surfaceflinger、servicemanager、vold、netd 都在运行
+（云端模拟太慢，两个版本都到不了 boot_completed，30 分钟后被停掉）。
