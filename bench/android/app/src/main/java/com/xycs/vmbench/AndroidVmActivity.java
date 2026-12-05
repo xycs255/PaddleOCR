@@ -527,7 +527,8 @@ public class AndroidVmActivity extends Activity {
       {"cohost", "同址入口（不进宿主内核）"},
       {"cohost_sigmask", "同址入口 + 真的屏蔽信号"},
       {"seccomp_local", "兜底：本进程 SIGSYS"},
-      {"seccomp_remote", "现在 UML 的方式（跨进程）"},
+      {"seccomp_remote", "跨进程，不自旋"},
+      {"seccomp_remote_spin", "跨进程，先自旋再睡（现在 UML 的方式）"},
     };
     for (String[] row : rows) {
       Double v = ns.get(row[0]);

@@ -14,6 +14,7 @@
 //   cohost_sigmask  同一个入口，但用真的 rt_sigprocmask 屏蔽信号（对照）
 //   seccomp_local   seccomp 兜底：本进程内 SIGSYS 处理
 //   seccomp_remote  现在 UML 的方式：SIGSYS → futex 叫醒另一个进程里的「内核」→ 等回复
+//   seccomp_remote_spin  同上，但两边先自旋一会儿再睡（看跨进程往返里有多少是睡下再叫醒的代价）
 // 还会扫描手机上的 libc.so，数一数要改写的 svc 指令有多少处。
 //
 // 用 NDK 静态编译（bionic）。云端可以用 qemu-aarch64 跑正确性（时间没有参考价值）。
@@ -241,13 +242,46 @@ static void sigsys_local(int sig, siginfo_t *si, void *ctx) {
 }
 
 // 跨进程（现在 UML 的方式）：共享页里一问一答，futex 等和叫醒
+// spin_ns > 0 时是「自适应自旋」：等回复（或等请求）先忙等 spin_ns 纳秒再睡；对方没睡就不发叫醒的系统调用。
+// 跨进程往返的大头是睡下再被叫醒（调度、核降频/深度休眠），自旋能省掉它，代价是等待时占着一个核。
 struct mailbox {
   volatile uint32_t req, resp;
+  volatile uint32_t req_sleeping, resp_sleeping;  // 对方正睡在这个字上（要 FUTEX_WAKE）
   volatile uint64_t nr, ret;
 };
 static struct mailbox *mb;
+static uint64_t spin_ns;
 static long futex(volatile uint32_t *a, int op, uint32_t v) {
   return syscall(SYS_futex, a, op, v, NULL, NULL, 0);
+}
+static inline uint64_t ticks(void) {
+  uint64_t v;
+  __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+  return v;
+}
+static uint64_t spin_ticks(void) {
+  uint64_t f;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return spin_ns * f / 1000000000ull;
+}
+// 等 *w 不再等于 old：先自旋，超时再睡（睡之前置 sleeping，让对方知道要叫醒）
+static void wait_change(volatile uint32_t *w, uint32_t old, volatile uint32_t *sleeping) {
+  if (spin_ns) {
+    uint64_t end = ticks() + spin_ticks();
+    do {
+      if (__atomic_load_n(w, __ATOMIC_ACQUIRE) != old) return;
+      __asm__ volatile("yield");
+    } while (ticks() < end);
+  }
+  while (__atomic_load_n(w, __ATOMIC_SEQ_CST) == old) {
+    __atomic_store_n(sleeping, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(w, __ATOMIC_SEQ_CST) == old) futex(w, FUTEX_WAIT, old);
+    __atomic_store_n(sleeping, 0, __ATOMIC_SEQ_CST);
+  }
+}
+static void bump_and_wake(volatile uint32_t *w, volatile uint32_t *sleeping) {
+  __atomic_store_n(w, *w + 1, __ATOMIC_SEQ_CST);
+  if (!spin_ns || __atomic_load_n(sleeping, __ATOMIC_SEQ_CST)) futex(w, FUTEX_WAKE, 1);
 }
 static void sigsys_remote(int sig, siginfo_t *si, void *ctx) {
   (void)sig;
@@ -255,9 +289,8 @@ static void sigsys_remote(int sig, siginfo_t *si, void *ctx) {
   ucontext_t *uc = ctx;
   uint32_t seq = mb->resp;
   mb->nr = uc->uc_mcontext.regs[8];
-  __atomic_store_n(&mb->req, mb->req + 1, __ATOMIC_RELEASE);
-  futex(&mb->req, FUTEX_WAKE, 1);
-  while (__atomic_load_n(&mb->resp, __ATOMIC_ACQUIRE) == seq) futex(&mb->resp, FUTEX_WAIT, seq);
+  bump_and_wake(&mb->req, &mb->req_sleeping);
+  wait_change(&mb->resp, seq, &mb->resp_sleeping);
   uc->uc_mcontext.regs[0] = mb->ret;
 }
 
@@ -299,6 +332,12 @@ static double in_child(double (*fn)(stub_fn), stub_fn native) {
   return r;
 }
 
+static double run_seccomp_remote(stub_fn native);
+static double run_seccomp_remote_spin(stub_fn native) {
+  spin_ns = 50000;
+  return run_seccomp_remote(native);
+}
+
 static double run_seccomp_remote(stub_fn native) {
   mb = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (mb == MAP_FAILED) return -1;
@@ -307,7 +346,7 @@ static double run_seccomp_remote(stub_fn native) {
   if (kern == 0) {  // 「内核」进程：等请求、处理、回复
     uint32_t seen = 0;
     for (;;) {
-      while (__atomic_load_n(&mb->req, __ATOMIC_ACQUIRE) == seen) futex(&mb->req, FUTEX_WAIT, seen);
+      wait_change(&mb->req, seen, &mb->req_sleeping);
       seen = mb->req;
       if (mb->nr == (uint64_t)-1) _exit(0);
       struct kregs r;
@@ -315,8 +354,7 @@ static double run_seccomp_remote(stub_fn native) {
       r.x[8] = mb->nr;
       cohost_syscall(&r);
       mb->ret = r.x[0];
-      __atomic_store_n(&mb->resp, mb->resp + 1, __ATOMIC_RELEASE);
-      futex(&mb->resp, FUTEX_WAKE, 1);
+      bump_and_wake(&mb->resp, &mb->resp_sleeping);
     }
   }
   struct sigaction sa;
@@ -333,7 +371,7 @@ static double run_seccomp_remote(stub_fn native) {
     r = measure(native, 300);
   }
   mb->nr = (uint64_t)-1;
-  __atomic_store_n(&mb->req, mb->req + 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&mb->req, mb->req + 1, __ATOMIC_SEQ_CST);
   futex(&mb->req, FUTEX_WAKE, 1);
   waitpid(kern, NULL, 0);
   return r;
@@ -431,6 +469,7 @@ int main(int argc, char **argv) {
   report("cohost_sigmask", measure(co_mask, 300), "同址入口 + 真的屏蔽信号（多两次系统调用）");
   report("seccomp_local", in_child(run_seccomp_local, native), "兜底：本进程 SIGSYS");
   report("seccomp_remote", in_child(run_seccomp_remote, native), "现在 UML 的方式：SIGSYS + 跨进程 futex 往返");
+  report("seccomp_remote_spin", in_child(run_seccomp_remote_spin, native), "同上，两边先自旋 50 µs 再睡");
   scan_libc(argc > 1 ? argv[1] : NULL);
   printf("M1 结论 %s：同址入口 %.1f ns，门槛 1000 ns\n", t_co < 1000 ? "通过" : "未通过", t_co);
   printf("M1 结束\n");
