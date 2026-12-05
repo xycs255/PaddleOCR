@@ -1,0 +1,27 @@
+diff --git a/scripts/link-vmlinux.sh b/scripts/link-vmlinux.sh
+index a890aa83d..957adaefd 100755
+--- a/scripts/link-vmlinux.sh
++++ b/scripts/link-vmlinux.sh
+@@ -139,6 +139,22 @@ vmlinux_link()
+ 				rm -f .tmp_um_kdef .tmp_um_libc
+ 			fi
+ 
++			# objcopy rewrites its input in place, and vmlinux.a is
++			# a thin archive: renaming through it renames the
++			# member .o files in the build tree. The next
++			# incremental build then links those already-renamed
++			# objects into vmlinux.o, and modpost fails on every
++			# EXPORT_SYMBOL that now points at kernel_<name>
++			# ("does not seem to be an export symbol"). Rename a
++			# private copy of vmlinux.o instead -- it is vmlinux.a
++			# plus whatever KBUILD_VMLINUX_LIBS members it needs,
++			# the same thing the LTO path above links from.
++			if [ -s "${um_redef}" ] && [ "${objs%% *}" = vmlinux.a ]; then
++				cp vmlinux.o .tmp_um_vmlinux.o
++				objs=".tmp_um_vmlinux.o ${objs#vmlinux.a }"
++				libs=
++			fi
++
+ 			if [ -s "${um_redef}" ]; then
+ 				for a in ${objs} ${libs}; do
+ 					case "${a}" in

@@ -128,7 +128,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 51");
+    title.setText("虚拟安卓（Android 14）· 版本 52");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -532,7 +532,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 51，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 52，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -1107,8 +1107,10 @@ public class AndroidVmActivity extends Activity {
   // 安装方法和真手机一样：管理器修补 init_boot（把 kernelsu.ko 和 ksuinit 放进 ramdisk），刷回 init_boot 分区，重启。
   // App 当 bootloader，开机时读 init_boot（见 BootLoader）。每家模块只认自己家的管理器（包名 + 签名写在模块里）。
   private static final String[][] KSU_FAMILIES = {
+    // {模块, 名字, 管理器包名（空格分隔，按顺序找）}。Nova 的模块除了包名，还认所有 SukiSU 官方签名的管理器，
+    // 所以老的 SukiSU Ultra（com.sukisu.ultra）和 CI 版（.pr）也用 nova 模块。
     {"official", "官方 KernelSU", "me.weishu.kernelsu"},
-    {"nova", "SukiSU Nova", "com.sukisu.nova"},
+    {"nova", "SukiSU（Nova / Ultra）", "com.sukisu.nova com.sukisu.ultra com.sukisu.nova.pr"},
   };
   private static final String MOUNT_SHARE =
       "mkdir -p /mnt/vmshare; grep -q \" /mnt/vmshare hostfs \" /proc/mounts || mount -t hostfs none /mnt/vmshare; ";
@@ -1137,9 +1139,9 @@ public class AndroidVmActivity extends Activity {
     new AlertDialog.Builder(this)
         .setTitle("在虚拟机里装 KernelSU")
         .setMessage("虚拟机的内核是 7.2（不是 GKI 的 KMI），管理器自带的 kernelsu.ko 用不了，要用 App 里按这个内核编好的：\n\n"
-            + "1. 用「导入 APK」把管理器装进虚拟机：官方 KernelSU（v3.3.1 前后的版本）或 SukiSU Nova（v3.0.0）。\n"
+            + "1. 用「导入 APK」把管理器装进虚拟机：官方 KernelSU（v3.3.1 前后的版本）或 SukiSU（Nova v3.0.0，老的 Ultra 也行）。\n"
             + "2. 「KSU」→①：把 kernelsu-official.ko、kernelsu-nova.ko 和原厂 init_boot.img 放进虚拟机的 Download/KernelSU。\n"
-            + "3. 打开管理器 → 安装 → 「选择 LKM」选对应的 .ko（官方管理器选 official，Nova 选 nova）→ 「选择一个文件」选 "
+            + "3. 打开管理器 → 安装 → 「选择 LKM」选对应的 .ko（官方管理器选 official，SukiSU 选 nova）→ 「选择一个文件」选 "
             + "Download/KernelSU/init_boot.img → 修补，生成 Download/kernelsu_patched_….img。\n"
             + "4. 「KSU」→②：刷入并重启。开机后管理器里显示「工作中 · LKM」。\n\n"
             + "省事的做法：装好管理器后直接「KSU」→「一键安装」，用管理器自己的 ksud 修补并刷入（和上面效果一样）。\n\n"
@@ -1226,17 +1228,21 @@ public class AndroidVmActivity extends Activity {
   private void ksuOneClick() {
     if (!ksuReady(true)) return;
     String[] names = new String[KSU_FAMILIES.length];
-    for (int i = 0; i < names.length; i++) names[i] = KSU_FAMILIES[i][1] + "（" + KSU_FAMILIES[i][2] + "）";
+    for (int i = 0; i < names.length; i++) names[i] = KSU_FAMILIES[i][1];
     new AlertDialog.Builder(this)
         .setTitle("用哪家的管理器装？（要先装好对应的管理器）")
         .setItems(names, (d, which) -> {
           String[] f = KSU_FAMILIES[which];
           ksuRun("一键安装 " + f[1] + "：用管理器自带的 ksud 修补 init_boot 并刷入", true,
-              "p=$(pm path " + f[2] + " | head -n 1 | sed s/^package://); k=${p%/*}/lib/arm64/libksud.so; "
-              + "if [ -z \"$p\" ]; then echo 虚拟机里没装 " + f[1] + " 管理器（" + f[2] + "），先用「导入 APK」装上; "
-              + "elif [ ! -x \"$k\" ]; then echo 找不到管理器里的 ksud：$k; "
+              // 按包名找管理器；ksud 在 APK 的 lib 目录里（没解压出来就到 APK 里找不到，报出来）
+              "p=; for c in " + f[2] + "; do p=$(pm path $c 2>/dev/null | head -n 1 | sed s/^package://); "
+              + "[ -n \"$p\" ] && { echo 找到管理器 $c; break; }; done; "
+              + "if [ -z \"$p\" ]; then echo 虚拟机里没装 " + f[1] + " 管理器（找的包名：" + f[2] + "），先用「导入 APK」装上。"
+              + "虚拟机里像 KernelSU 管理器的应用：; pm list packages | grep -iE \"ksu|kernelsu|sukisu|weishu\" || echo （没有）; "
+              + "else k=$(ls ${p%/*}/lib/*/libksud.so 2>/dev/null | head -n 1); "
+              + "if [ -z \"$k\" ]; then echo 找不到管理器里的 ksud（${p%/*}/lib 下没有 libksud.so）; ls -R ${p%/*}/lib; "
               + "else cd /data/local/tmp && \"$k\" boot-patch -b /dev/block/by-name/init_boot --flash -m /mnt/vmshare/ksu/kernelsu-" + f[0]
-              + ".ko && echo ==刷入$(echo 成功)==; fi");
+              + ".ko && echo ==刷入$(echo 成功)==; fi; fi");
         })
         .show();
   }

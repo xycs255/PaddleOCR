@@ -13,7 +13,8 @@ FAM=$1 SRC=$2 B=$3 WORK=$4 OUT=$5; shift 5
 HERE="$(cd "$(dirname "$0")" && pwd)"
 case "$FAM" in
   official) REPO=https://github.com/tiann/KernelSU.git TAG=v3.3.1 COMMIT=0c0fdb9 PATCH=uml.patch
-            MK=(KSU_VERSION_PINNED=32680) ;;                     # 30000 + git rev-list --count v3.3.1
+            # GIT= 关掉 Kbuild 的 git 探测：工作目录在本项目仓库里，不关的话会拿本仓库的提交数当版本号
+            MK=(KSU_VERSION_PINNED=32680 GIT=) ;;                # 30000 + git rev-list --count v3.3.1
   nova)     REPO=https://github.com/SukiSU-Nova/SukiSU-Nova.git TAG=v3.0.0 COMMIT=c60f21b PATCH=uml-nova.patch
             MK=(KSU_VERSION_PINNED=30000 KSU_VERSION_FULL_PINNED=v3.0.0-c60f21b9@main) ;;  # Kbuild：30000 + 提交数 - 4001
   *) echo "不认识的家族：$FAM（official / nova）"; exit 1 ;;
