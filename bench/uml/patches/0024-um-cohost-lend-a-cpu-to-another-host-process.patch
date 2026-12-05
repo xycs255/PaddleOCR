@@ -1,8 +1,8 @@
 diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
-index 826cf9fff..35c14e733 100644
+index 826cf9fff..bb537acbf 100644
 --- a/arch/um/include/shared/os.h
 +++ b/arch/um/include/shared/os.h
-@@ -211,6 +211,29 @@ extern int os_protect_memory(void *addr, unsigned long len,
+@@ -211,6 +211,34 @@ extern int os_protect_memory(void *addr, unsigned long len,
  extern int os_unmap_memory(void *addr, int len);
  extern int os_share_image(unsigned long start, unsigned long len, int fd);
  extern int os_share_image_check(volatile unsigned long *word);
@@ -18,6 +18,11 @@ index 826cf9fff..35c14e733 100644
 +extern int os_cohost_pool_start(struct os_cohost_pool *pool, void *stack_top);
 +extern int os_cohost_pool_lend(struct os_cohost_pool *pool, int cpu, int (*fn)(void *), void *arg);
 +extern int os_cohost_init(void);
++extern int os_cohost_trap_setup(unsigned long guest_top,
++			 long (*kernel)(long, long, long, long, long, long, long));
++extern int os_cohost_map(unsigned long addr, int fd, unsigned long long off,
++			 int r, int w, int x);
++extern long os_cohost_guest_call(unsigned long entry, unsigned long arg);
 +extern int os_cohost_sigsys_test(unsigned long guest_top, unsigned long guest_code,
 +			  long (*kernel)(long, long, long, long, long, long, long),
 +			  int rounds, long *guest_result, long *host_result,
@@ -47,10 +52,10 @@ index de2b71d35..4d7c80212 100644
  obj-$(CONFIG_GPROF)	+= gprof_syms.o
 diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
 new file mode 100644
-index 000000000..b4ff7892e
+index 000000000..b155b7949
 --- /dev/null
 +++ b/arch/um/kernel/cohost_test.c
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,405 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * cohost_test=<n>: boot-time test of co-hosted step C1.3 (see
@@ -73,6 +78,14 @@ index 000000000..b4ff7892e
 +#include <linux/mm.h>
 +#include <linux/string.h>
 +#include <linux/smp.h>
++#include <linux/kthread.h>
++#include <linux/completion.h>
++#include <linux/mman.h>
++#include <linux/sched/mm.h>
++#include <linux/uaccess.h>
++#include <linux/pgtable.h>
++#include <linux/utsname.h>
++#include <mem.h>
 +#include <asm/sections.h>
 +#include <asm/syscall.h>
 +#include <asm/unistd.h>
@@ -188,7 +201,7 @@ index 000000000..b4ff7892e
 +static long cohost_kernel_sys(long nr, long a0, long a1, long a2, long a3,
 +			      long a4, long a5)
 +{
-+	if (nr != __NR_getpid && nr != __NR_gettid)
++	if (nr != __NR_getpid && nr != __NR_gettid && nr != __NR_uname)
 +		return -ENOSYS;
 +	return sys_call_table[nr](a0, a1, a2, a3, a4, a5);
 +}
@@ -227,6 +240,150 @@ index 000000000..b4ff7892e
 +		r->guest, task_tgid_nr(current), r->host, r->ns_trap, r->ns_host,
 +		err, r->err);
 +	kfree(r);
++}
++
++/*
++ * C1.4: a borrower realizes a guest address space in its own host process.
++ * A kthread gets a fresh mm, maps one page there and copies a few guest
++ * instructions into it through the page tables. The borrower then walks
++ * those page tables and maps each present page of the physmem file at
++ * the same guest address -- no stub process, a plain mmap() -- and calls
++ * the guest code. The guest's svc traps (SIGSYS) into sys_newuname(),
++ * whose copy_to_user() writes through the kernel's view of the page; the
++ * guest must read the result through its own mapping. A marker written by
++ * the borrower through the guest mapping must be visible to the kernel.
++ */
++#define C14_ADDR	0x20000000UL
++#define C14_BUF		(C14_ADDR + 0x800)
++#define C14_MARK	(C14_ADDR + 0xc00)
++#define C14_MAGIC	0x5ead0c14UL
++
++struct c14 {
++	struct mm_struct *mm;
++	int mapped, map_err, trap_err;
++	long ret;
++	char seen[16];			/* what the guest read back */
++	struct completion done;
++	struct page *stack;
++};
++
++static int borrowed_mm(void *p)
++{
++	struct c14 *t = p;
++	unsigned long addr;
++	int err;
++
++	for (addr = C14_ADDR; addr < C14_ADDR + PAGE_SIZE; addr += PAGE_SIZE) {
++		pgd_t *pgd = pgd_offset(t->mm, addr);
++		p4d_t *p4d;
++		pud_t *pud;
++		pmd_t *pmd;
++		pte_t *ptep, pte;
++		unsigned long long off;
++		int fd;
++
++		if (!pgd_present(*pgd))
++			continue;
++		p4d = p4d_offset(pgd, addr);
++		if (!p4d_present(*p4d))
++			continue;
++		pud = pud_offset(p4d, addr);
++		if (!pud_present(*pud))
++			continue;
++		pmd = pmd_offset(pud, addr);
++		if (!pmd_present(*pmd))
++			continue;
++		ptep = pte_offset_kernel(pmd, addr);
++		pte = *ptep;
++		if (!pte_present(pte))
++			continue;
++		fd = phys_mapping(pte_pfn(pte) << PAGE_SHIFT, &off);
++		err = os_cohost_map(addr, fd, off, pte_read(pte),
++				    pte_write(pte), pte_exec(pte));
++		if (err) {
++			t->map_err = err;
++			return 0;
++		}
++		t->mapped++;
++	}
++	if (!t->mapped)
++		return 0;
++	t->trap_err = os_cohost_trap_setup((unsigned long) __binary_start,
++					   cohost_kernel_sys);
++	if (t->trap_err)
++		return 0;
++	t->ret = os_cohost_guest_call(C14_ADDR, C14_BUF);
++	memcpy(t->seen, (void *) C14_BUF, sizeof(t->seen) - 1);
++	*(volatile unsigned long *) C14_MARK = C14_MAGIC;
++	return 0;
++}
++
++static int cohost_mm_thread(void *p)
++{
++	static const u32 code[] = {
++		0xd2801408,	/* mov x8, #160 (uname) */
++		0xd4000001,	/* svc #0 */
++		0xd65f03c0,	/* ret */
++	};
++	struct c14 *t = p;
++	unsigned long flags, errno_at, mark = 0, a;
++	unsigned long long t0, t1, t2;
++	int host_pid, err = -ENOMEM;
++	volatile int lent = 0;
++
++	t->mm = mm_alloc();
++	if (!t->mm)
++		goto out;
++	kthread_use_mm(t->mm);
++	a = vm_mmap(NULL, C14_ADDR, PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
++		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
++	if (a != C14_ADDR) {
++		err = IS_ERR_VALUE(a) ? (int) a : -EFAULT;
++		goto unuse;
++	}
++	if (copy_to_user((void __user *) C14_ADDR, code, sizeof(code))) {
++		err = -EFAULT;
++		goto unuse;
++	}
++	local_irq_save(flags);
++	err = os_cohost_lend(smp_processor_id(), page_address(t->stack) +
++			     (PAGE_SIZE << BORROW_STACK_ORDER), borrowed_mm, t,
++			     &lent, &host_pid, &t0, &t1, &t2, &errno_at);
++	local_irq_restore(flags);
++	if (copy_from_user(&mark, (void __user *) C14_MARK, sizeof(mark)))
++		mark = 0;
++	pr_info("cohost_test: guest mm in borrower (host pid %d): mapped %d page(s), "
++		"guest uname via SIGSYS -> %ld, guest sees \"%s\" (%s), kernel sees guest write %s, "
++		"err %d/%d/%d\n", host_pid, t->mapped, t->ret, t->seen,
++		strncmp(t->seen, init_utsname()->sysname, sizeof(t->seen) - 1) ? "WRONG" : "ok",
++		mark == C14_MAGIC ? "ok" : "NOT shared", err, t->map_err, t->trap_err);
++	err = 0;
++unuse:
++	kthread_unuse_mm(t->mm);
++	mmput(t->mm);
++out:
++	if (err)
++		pr_err("cohost_test: guest mm test setup failed, err %d\n", err);
++	complete(&t->done);
++	return 0;
++}
++
++static void __init cohost_mm_test(struct page *stack)
++{
++	struct c14 *t = kzalloc(sizeof(*t), GFP_KERNEL);
++	struct task_struct *k;
++
++	if (!t)
++		return;
++	init_completion(&t->done);
++	t->stack = stack;
++	k = kthread_run(cohost_mm_thread, t, "cohost_mm");
++	if (IS_ERR(k)) {
++		kfree(t);
++		return;
++	}
++	wait_for_completion(&t->done);
++	kfree(t);
 +}
 +
 +static int __init cohost_test(void)
@@ -296,6 +453,7 @@ index 000000000..b4ff7892e
 +			spawn / i / 1000, spawn_min / 1000, total / i / 1000);
 +	cohost_pool_test();
 +	cohost_sigsys_test(stack);
++	cohost_mm_test(stack);
 +out:
 +	if (stack)
 +		__free_pages(stack, BORROW_STACK_ORDER);
@@ -327,10 +485,10 @@ index f8d672d57..4d2b4146a 100644
  
 diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 new file mode 100644
-index 000000000..baefb1d33
+index 000000000..c5991207f
 --- /dev/null
 +++ b/arch/um/os-Linux/cohost.c
-@@ -0,0 +1,423 @@
+@@ -0,0 +1,461 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Co-hosted mode, step C1.3 (android/docs/cohost.md): lend a CPU to another
@@ -686,17 +844,14 @@ index 000000000..baefb1d33
 +	sigsys_count++;
 +}
 +
-+int os_cohost_sigsys_test(unsigned long guest_top, unsigned long guest_code,
-+			  long (*kernel)(long, long, long, long, long, long, long),
-+			  int rounds, long *guest_result, long *host_result,
-+			  unsigned long long *ns_trap, unsigned long long *ns_host)
++/*
++ * Install, in this (borrower) process, the SIGSYS handler and a seccomp
++ * filter that traps every syscall issued below guest_top. Once per process:
++ * filters only stack up.
++ */
++int os_cohost_trap_setup(unsigned long guest_top,
++			 long (*kernel)(long, long, long, long, long, long, long))
 +{
-+#ifdef __aarch64__
-+	static const unsigned int code[] = {
-+		0xd2801588,	/* mov x8, #172 (getpid) */
-+		0xd4000001,	/* svc #0 */
-+		0xd65f03c0,	/* ret */
-+	};
 +	/* trap if instruction_pointer < guest_top; seccomp_data's ip is at
 +	 * offset 8, little-endian: high word at 12, low word at 8. */
 +	struct sock_filter f[] = {
@@ -711,10 +866,6 @@ index 000000000..baefb1d33
 +	struct sock_fprog prog = { sizeof(f) / sizeof(f[0]), f };
 +	struct sigaction sa = { 0 };
 +	sigset_t sys;
-+	long (*guest_getpid)(void);
-+	unsigned long long t0;
-+	void *p;
-+	int i;
 +
 +	sigsys_kernel = kernel;
 +	sa.sa_sigaction = sigsys_handler;
@@ -725,7 +876,56 @@ index 000000000..baefb1d33
 +	sigemptyset(&sys);
 +	sigaddset(&sys, SIGSYS);
 +	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &sys, NULL, _NSIG / 8);
++	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
++	    syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) < 0)
++		return -errno;
++	return 0;
++}
 +
++/*
++ * C1.4: map one page of the physmem file at a guest address in this
++ * process -- what syncing a guest page table entry becomes in the
++ * co-hosted mode: a plain mmap in the process itself, no stub.
++ */
++int os_cohost_map(unsigned long addr, int fd, unsigned long long off,
++		  int r, int w, int x)
++{
++	int prot = (r ? PROT_READ : 0) | (w ? PROT_WRITE : 0) | (x ? PROT_EXEC : 0);
++	void *p = mmap((void *) addr, UM_KERN_PAGE_SIZE, prot,
++		       MAP_SHARED | MAP_FIXED_NOREPLACE, fd, off);
++
++	if (p == MAP_FAILED)
++		return -errno;
++	return p == (void *) addr ? 0 : -EEXIST;
++}
++
++/* Call guest code: entry(arg) with the guest's calling convention. */
++long os_cohost_guest_call(unsigned long entry, unsigned long arg)
++{
++	/* Written through the physmem alias: make the I-side see it. */
++	__builtin___clear_cache((char *) entry, (char *) entry + 64);
++	return ((long (*)(unsigned long)) entry)(arg);
++}
++
++int os_cohost_sigsys_test(unsigned long guest_top, unsigned long guest_code,
++			  long (*kernel)(long, long, long, long, long, long, long),
++			  int rounds, long *guest_result, long *host_result,
++			  unsigned long long *ns_trap, unsigned long long *ns_host)
++{
++#ifdef __aarch64__
++	static const unsigned int code[] = {
++		0xd2801588,	/* mov x8, #172 (getpid) */
++		0xd4000001,	/* svc #0 */
++		0xd65f03c0,	/* ret */
++	};
++	long (*guest_getpid)(void);
++	unsigned long long t0;
++	void *p;
++	int i, err;
++
++	err = os_cohost_trap_setup(guest_top, kernel);
++	if (err)
++		return err;
 +	p = mmap((void *) guest_code, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
 +		 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
 +	if (p == MAP_FAILED)
@@ -733,10 +933,6 @@ index 000000000..baefb1d33
 +	__builtin_memcpy(p, code, sizeof(code));
 +	__builtin___clear_cache((char *) p, (char *) p + sizeof(code));
 +	guest_getpid = (long (*)(void)) p;
-+
-+	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
-+	    syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) < 0)
-+		return -errno;
 +
 +	*guest_result = guest_getpid();
 +	*host_result = syscall(__NR_getpid);
