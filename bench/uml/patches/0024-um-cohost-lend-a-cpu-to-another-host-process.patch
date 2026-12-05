@@ -1,0 +1,322 @@
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 826cf9fff..57f76e904 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -211,6 +211,12 @@ extern int os_protect_memory(void *addr, unsigned long len,
+ extern int os_unmap_memory(void *addr, int len);
+ extern int os_share_image(unsigned long start, unsigned long len, int fd);
+ extern int os_share_image_check(volatile unsigned long *word);
++
++/* cohost.c */
++extern int os_cohost_lend(void *stack_top, int (*fn)(void *), void *arg,
++			  volatile int *done, int *host_pid,
++			  unsigned long long *t_start, unsigned long long *t_entry,
++			  unsigned long long *t_back);
+ extern int os_drop_memory(void *addr, int length);
+ extern int can_drop_memory(void);
+ 
+diff --git a/arch/um/kernel/Makefile b/arch/um/kernel/Makefile
+index de2b71d35..4d7c80212 100644
+--- a/arch/um/kernel/Makefile
++++ b/arch/um/kernel/Makefile
+@@ -18,7 +18,7 @@ obj-y = config.o exec.o exitcode.o irq.o ksyms.o mem.o \
+ 	physmem.o process.o ptrace.o reboot.o sigio.o \
+ 	signal.o sysrq.o time.o tlb.o trap.o \
+ 	um_arch.o umid.o kmsg_dump.o skas/
+-obj-y += load_file.o umlstat.o
++obj-y += cohost_test.o load_file.o umlstat.o
+ 
+ obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
+ obj-$(CONFIG_GPROF)	+= gprof_syms.o
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+new file mode 100644
+index 000000000..67475fdf1
+--- /dev/null
++++ b/arch/um/kernel/cohost_test.c
+@@ -0,0 +1,116 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * cohost_test=<n>: boot-time test of co-hosted step C1.3 (see
++ * arch/um/os-Linux/cohost.c and android/docs/cohost.md). n times, CPU c
++ * lends itself to a freshly forked host process, which runs kernel code as
++ * CPU c and hands back. Needs kimage=shared: with a private image the
++ * borrower's writes to kernel data would land on its own copy-on-write
++ * pages, which is exactly what the test checks for.
++ */
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/moduleparam.h>
++#include <linux/sched.h>
++#include <linux/slab.h>
++#include <linux/gfp.h>
++#include <linux/mm.h>
++#include <linux/string.h>
++#include <linux/smp.h>
++#include <os.h>
++
++static int cohost_test_runs;
++core_param(cohost_test, cohost_test_runs, int, 0444);
++
++#define BORROW_STACK_ORDER 2		/* 16 KiB */
++
++struct borrow {
++	volatile int done;
++	int host_pid;
++	int cpu;			/* smp_processor_id() seen by the borrower */
++	pid_t pid;			/* current->pid seen by the borrower */
++	char comm[TASK_COMM_LEN];
++	int kmalloc_ok;
++	unsigned long long t_start, t_entry, t_back;
++};
++
++static unsigned long cohost_test_word;	/* kernel .bss */
++
++/* Kernel code, run inside the borrowing host process. */
++static int borrowed(void *p)
++{
++	struct borrow *b = p;
++	void *m;
++
++	b->cpu = smp_processor_id();
++	b->pid = current->pid;
++	strscpy(b->comm, current->comm, sizeof(b->comm));
++	m = kmalloc(256, GFP_ATOMIC);
++	if (m) {
++		memset(m, 0x5a, 256);
++		b->kmalloc_ok = ((unsigned char *) m)[255] == 0x5a;
++		kfree(m);
++	}
++	cohost_test_word++;
++	return 0;
++}
++
++static int __init cohost_test(void)
++{
++	unsigned long long spawn = 0, total = 0, spawn_min = ~0ULL;
++	struct page *stack;
++	struct borrow *b;
++	unsigned long flags, word0;
++	int i, err = 0, good = 0, host_pid0 = 0;
++
++	if (cohost_test_runs <= 0)
++		return 0;
++
++	b = kzalloc(sizeof(*b), GFP_KERNEL);
++	stack = alloc_pages(GFP_KERNEL, BORROW_STACK_ORDER);
++	if (!b || !stack) {
++		pr_err("cohost_test: out of memory\n");
++		goto out;
++	}
++
++	word0 = cohost_test_word;
++	for (i = 0; i < cohost_test_runs; i++) {
++		int cpu;
++
++		memset(b, 0, sizeof(*b));
++		local_irq_save(flags);
++		cpu = smp_processor_id();
++		err = os_cohost_lend(page_address(stack) +
++				     (PAGE_SIZE << BORROW_STACK_ORDER),
++				     borrowed, b, &b->done, &b->host_pid,
++				     &b->t_start, &b->t_entry, &b->t_back);
++		local_irq_restore(flags);
++		if (err)
++			break;
++		if (b->cpu == cpu && b->pid == current->pid &&
++		    !strcmp(b->comm, current->comm) && b->kmalloc_ok &&
++		    b->host_pid != os_getpid())
++			good++;
++		if (!host_pid0)
++			host_pid0 = b->host_pid;
++		spawn += b->t_entry - b->t_start;
++		total += b->t_back - b->t_start;
++		if (b->t_entry - b->t_start < spawn_min)
++			spawn_min = b->t_entry - b->t_start;
++	}
++
++	pr_info("cohost_test: %d/%d borrowers ran kernel code as cpu/pid/comm of the lender "
++		"(first in host pid %d, lender %d), shared bss %s (%lu -> %lu), err %d\n",
++		good, cohost_test_runs, host_pid0, os_getpid(),
++		cohost_test_word - word0 == i ? "ok" : "NOT shared",
++		word0, cohost_test_word, err);
++	if (i)
++		pr_info("cohost_test: fork->borrower entry avg %llu us (min %llu), "
++			"lend round trip avg %llu us\n",
++			spawn / i / 1000, spawn_min / 1000, total / i / 1000);
++out:
++	if (stack)
++		__free_pages(stack, BORROW_STACK_ORDER);
++	kfree(b);
++	return 0;
++}
++late_initcall(cohost_test);
+diff --git a/arch/um/os-Linux/Makefile b/arch/um/os-Linux/Makefile
+index f8d672d57..4d2b4146a 100644
+--- a/arch/um/os-Linux/Makefile
++++ b/arch/um/os-Linux/Makefile
+@@ -6,7 +6,7 @@
+ # Don't instrument UML-specific code
+ KCOV_INSTRUMENT                := n
+ 
+-obj-y = elf_aux.o execvp.o file.o helper.o irq.o main.o mem.o process.o \
++obj-y = cohost.o elf_aux.o execvp.o file.o helper.o irq.o main.o mem.o process.o \
+ 	registers.o sigio.o signal.o start_up.o time.o tty.o \
+ 	umid.o user_syms.o util.o skas/
+ 
+@@ -16,7 +16,7 @@ CFLAGS_main.o += -Wno-frame-larger-than
+ 
+ obj-$(CONFIG_SMP) += smp.o
+ 
+-USER_OBJS := $(user-objs-y) elf_aux.o execvp.o file.o helper.o irq.o \
++USER_OBJS := $(user-objs-y) cohost.o elf_aux.o execvp.o file.o helper.o irq.o \
+ 	main.o mem.o process.o registers.o sigio.o signal.o start_up.o time.o \
+ 	tty.o umid.o util.o smp.o
+ 
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+new file mode 100644
+index 000000000..53deef6c0
+--- /dev/null
++++ b/arch/um/os-Linux/cohost.c
+@@ -0,0 +1,142 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Co-hosted mode, step C1.3 (android/docs/cohost.md): lend a CPU to another
++ * host process.
++ *
++ * In the co-hosted mode every guest process is a host process of its own
++ * that runs kernel code itself. The kernel knows which CPU it is on from a
++ * host thread-local (__curr_cpu, os-Linux/smp.c), and `current` is
++ * cpu_tasks[that CPU] -- so a host process that inherits a CPU thread's
++ * thread-local storage *is* that CPU, as long as the thread it was forked
++ * from does not run at the same time. That is the "CPU token": the lender
++ * stops, the borrower runs, the borrower hands back.
++ *
++ * Here the borrower is an ordinary fork (no CLONE_VM) of the kernel process.
++ * With kimage=shared (patch 0023) it shares the whole kernel with the lender
++ * -- image and physmem -- and keeps private copies of the host-side things:
++ * thread-local storage, host stacks, libc's heap. It runs on a stack the
++ * kernel allocated for it.
++ *
++ * The clone is raw, not libc's clone(): bionic's wrapper updates the
++ * caller's cached pid in its pthread structure, which for the main thread
++ * of a static binary sits in the image's bss -- shared memory now.
++ */
++#include <errno.h>
++#include <signal.h>
++#include <stddef.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/syscall.h>
++#include <sys/wait.h>
++#include <linux/futex.h>
++#include <os.h>
++
++#ifdef __aarch64__
++/* x0 flags, x1 stack top, x2 tls (unused without CLONE_SETTLS), x3 fn, x4 arg.
++ * The child calls fn(arg) on the new stack, then exits. */
++long cohost_raw_clone(unsigned long flags, void *stack, void *tls,
++		      void (*fn)(void *), void *arg);
++__asm__(
++	".text\n.global cohost_raw_clone\n.type cohost_raw_clone,%function\n"
++	"cohost_raw_clone:\n"
++	"	sub	x1, x1, #16\n"
++	"	stp	x3, x4, [x1]\n"
++	"	mov	x3, x2\n"
++	"	mov	x2, xzr\n"
++	"	mov	x4, xzr\n"
++	"	mov	x8, #220\n"		/* clone */
++	"	svc	#0\n"
++	"	cbz	x0, 1f\n"
++	"	ret\n"
++	"1:	ldp	x3, x0, [sp]\n"
++	"	add	sp, sp, #16\n"
++	"	blr	x3\n"
++	"	mov	x0, #0\n"
++	"	mov	x8, #94\n"		/* exit_group */
++	"	svc	#0\n"
++	".size cohost_raw_clone, .-cohost_raw_clone\n");
++#endif
++
++static unsigned long long mono_ns(void)
++{
++	struct timespec ts;
++
++	syscall(__NR_clock_gettime, CLOCK_MONOTONIC, &ts);
++	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
++}
++
++struct lend {
++	int (*fn)(void *);
++	void *arg;
++	volatile int *done;
++	int *host_pid;
++	unsigned long long *t_entry;
++};
++
++/* Runs in the borrower, on the kernel-allocated stack. */
++static void borrower(void *p)
++{
++	struct lend *l = p;
++
++	*l->t_entry = mono_ns();
++	*l->host_pid = syscall(__NR_getpid);
++	l->fn(l->arg);
++	/* done lives in kernel memory, shared with the lender: a plain
++	 * (not FUTEX_PRIVATE) futex works across the two processes. */
++	__atomic_store_n(l->done, 1, __ATOMIC_RELEASE);
++	syscall(__NR_futex, l->done, FUTEX_WAKE, 1, NULL, NULL, 0);
++}
++
++/*
++ * Lend this CPU to a new host process that runs fn(arg) on stack_top, and
++ * wait until it has handed back and exited. The caller keeps interrupts
++ * (UML's soft flag) disabled; host signals are blocked here, so neither
++ * side takes one while both "are" this CPU -- the borrower inherits the
++ * mask. Pending ones are delivered to the lender afterwards.
++ *
++ * *done, *host_pid and the times must be in kernel (shared) memory.
++ * Returns 0, or -errno.
++ */
++int os_cohost_lend(void *stack_top, int (*fn)(void *), void *arg,
++		   volatile int *done, int *host_pid,
++		   unsigned long long *t_start, unsigned long long *t_entry,
++		   unsigned long long *t_back)
++{
++#ifdef __aarch64__
++	struct lend l = { fn, arg, done, host_pid, t_entry };
++	struct timespec ts = { .tv_sec = 5 };
++	sigset_t all, old;
++	long pid;
++	int status, err = 0;
++
++	*done = 0;
++	sigfillset(&all);
++	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, &old, _NSIG / 8);
++
++	*t_start = mono_ns();
++	/* exit_signal 0: no SIGCHLD; reaped below with __WALL. The struct
++	 * lend is on the caller's kernel stack, which is in physmem and so
++	 * shared; the lender keeps this frame alive until the borrower is
++	 * done, and the borrower only reads it. */
++	pid = cohost_raw_clone(0, stack_top, NULL, borrower, &l);
++	if (pid < 0) {
++		err = (int) pid;
++		goto out;
++	}
++	while (!__atomic_load_n(done, __ATOMIC_ACQUIRE)) {
++		if (syscall(__NR_futex, done, FUTEX_WAIT, 0, &ts, NULL, 0) < 0 &&
++		    errno == ETIMEDOUT) {
++			err = -ETIMEDOUT;
++			break;
++		}
++	}
++	*t_back = mono_ns();
++	if (syscall(__NR_wait4, pid, &status, __WALL, NULL) < 0 && !err)
++		err = -errno;
++out:
++	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &old, NULL, _NSIG / 8);
++	return err;
++#else
++	return -ENOSYS;
++#endif
++}
