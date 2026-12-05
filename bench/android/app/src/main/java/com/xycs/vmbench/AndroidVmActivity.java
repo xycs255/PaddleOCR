@@ -88,7 +88,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 39");
+    title.setText("虚拟安卓（Android 14）· 版本 40");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -368,7 +368,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 39，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 40，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -713,7 +713,7 @@ public class AndroidVmActivity extends Activity {
    * 「平均每次等」大，说明线程被唤醒后要排很久才轮到（虚拟 CPU 被别的线程占着，或者空闲的虚拟 CPU 醒得慢）。
    */
   private static final String SCHED_SNAP =
-      "L=$(pidof $P); for t in $L $(grep -lx RenderThread /proc/$L/task/*/comm 2>/dev/null | cut -d/ -f5) $(pidof surfaceflinger); "
+      "L=$(pidof $P); for t in $L $(grep -lx RenderThread /proc/$L/task/*/comm 2>/dev/null | cut -d/ -f5) $(pidof surfaceflinger) $(grep -lx gfpiped /proc/[0-9]*/comm 2>/dev/null | cut -d/ -f3); "
           + "do echo $t $(cat /proc/$t/comm) $(cat /proc/$t/schedstat); done";
   private static final String SCHED_DIFF =
       "echo 调度等待（滑动期间）：; while read t c a w n; do echo $t $c $(cat /proc/$t/schedstat 2>/dev/null); done "
@@ -728,10 +728,12 @@ public class AndroidVmActivity extends Activity {
    * 以及滑动期间全系统跑得最多、排队最久的线程，找 100 ms 以上的卡顿是谁造成的。
    */
   private static final String SCHED_DETAIL_START =
-      "su 0 sh -c 'echo 1 > /proc/sys/kernel/sched_schedstats; for t in $(cut -d\" \" -f1 /data/local/tmp/vmsched0); do echo 0 > /proc/$t/sched; done; grep -H \"\" /proc/[0-9]*/task/*/schedstat > /data/local/tmp/vmall0' 2>/dev/null";
+      "su 0 rm -f /data/local/tmp/vmall0 /data/local/tmp/vmall1 /data/local/tmp/vmcomm; "
+          + "su 0 sh -c 'echo 1 > /proc/sys/kernel/sched_schedstats; for t in $(cut -d\" \" -f1 /data/local/tmp/vmsched0); do echo 0 > /proc/$t/sched; done; grep -H \"\" /proc/[0-9]*/task/*/schedstat' > /data/local/tmp/vmall0; echo 0 > /proc/gfpipe_stats";
   private static final String SCHED_DETAIL_END =
       "su 0 sh -c 'for t in $(cut -d\" \" -f1 /data/local/tmp/vmsched0); do echo \"== $(cat /proc/$t/comm)\"; cat /proc/$t/sched; done' > /data/local/tmp/vmsd 2>/dev/null; echo 单次最长（滑动期间，ms）：; awk '/^== /{if(n)print o;n=$2;o=\" \"n\"：\";next} /sum_block_runtime/{o=o\"阻塞共 \"int($NF)\"，\"} /sleep_max/{o=o\"睡最长 \"int($NF)\"，\"} /block_max/{o=o\"阻塞(D)最长 \"int($NF)\"，\"} /exec_max/{o=o\"一口气运行最长 \"int($NF)\"，\"} /wait_max/{o=o\"排队最长 \"int($NF)\"，\"} /iowait_sum/{o=o\"等IO共 \"int($NF)} END{if(n)print o}' /data/local/tmp/vmsd; "
-          + "su 0 sh -c 'grep -H \"\" /proc/[0-9]*/task/*/schedstat > /data/local/tmp/vmall1; grep -H \"\" /proc/[0-9]*/task/*/comm > /data/local/tmp/vmcomm; echo 0 > /proc/sys/kernel/sched_schedstats' 2>/dev/null; awk 'function k(){split($0,x,\"/\");t=x[5];p=x[3];r=substr($0,index($0,\":\")+1)} FILENAME~/vmcomm/{k();c[t]=r;next} FILENAME~/vmall0/{k();split(r,v,\" \");a[t]=v[1];w[t]=v[2];next} {k();split(r,v,\" \");if(t in a)printf \"%.0f %.0f %s（%s）\\n\",(v[1]-a[t])/1e6,(v[2]-w[t])/1e6,c[t],c[p]}' /data/local/tmp/vmcomm /data/local/tmp/vmall0 /data/local/tmp/vmall1 > /data/local/tmp/vmtop; echo 滑动期间跑得最多的线程（运行 ms、排队 ms、线程（进程））：; sort -rn /data/local/tmp/vmtop | head -12; echo 排队最久的线程：; sort -k2,2 -rn /data/local/tmp/vmtop | head -6; ";
+          + "su 0 sh -c 'grep -H \"\" /proc/[0-9]*/task/*/schedstat' > /data/local/tmp/vmall1; su 0 sh -c 'grep -H \"\" /proc/[0-9]*/task/*/comm' > /data/local/tmp/vmcomm; su 0 sh -c 'echo 0 > /proc/sys/kernel/sched_schedstats'; "
+          + "echo 显卡通道（gfpiped，微秒）：; cat /proc/gfpipe_stats; awk 'function k(){split($0,x,\"/\");t=x[5];p=x[3];r=substr($0,index($0,\":\")+1)} FILENAME~/vmcomm/{k();c[t]=r;next} FILENAME~/vmall0/{k();split(r,v,\" \");a[t]=v[1];w[t]=v[2];next} {k();split(r,v,\" \");if(t in a)printf \"%.0f %.0f %s（%s）\\n\",(v[1]-a[t])/1e6,(v[2]-w[t])/1e6,c[t],c[p]}' /data/local/tmp/vmcomm /data/local/tmp/vmall0 /data/local/tmp/vmall1 > /data/local/tmp/vmtop; echo 滑动期间跑得最多的线程（运行 ms、排队 ms、线程（进程））：; sort -rn /data/local/tmp/vmtop | head -12; echo 排队最久的线程：; sort -k2,2 -rn /data/local/tmp/vmtop | head -6; ";
 
   /**
    * 测流畅度：清零前台应用的帧统计，等你在虚拟机里滑 10 秒，再把帧统计、各进程 CPU 占用打到日志里。

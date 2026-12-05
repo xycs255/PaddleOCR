@@ -1,0 +1,210 @@
+diff --git a/arch/um/drivers/goldfish_pipe_kern.c b/arch/um/drivers/goldfish_pipe_kern.c
+--- a/arch/um/drivers/goldfish_pipe_kern.c
++++ b/arch/um/drivers/goldfish_pipe_kern.c
+@@ -21,6 +21,8 @@
+ #include <linux/miscdevice.h>
+ #include <linux/module.h>
+ #include <linux/poll.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
+ #include <linux/sched/signal.h>
+ #include <linux/slab.h>
+ #include <linux/sync_file.h>
+@@ -72,8 +74,46 @@
+ 	bool host_closed;
+ 	wait_queue_head_t wq;
+ 	struct mutex rlock;
++	u64 wake_ns;		/* when gfpiped last queued data for this pipe */
+ };
+ 
++/*
++ * Latency statistics in /proc/gfpipe_stats (write anything to reset), to find
++ * where a guest thread waiting for the host renderer loses its time:
++ *   rx    host message arrived (SIGIO interrupt) -> gfpiped running again
++ *   wake  gfpiped queued a reply -> the blocked read() running again
++ *   read  how long a blocking read() slept in total (includes the host's work)
++ *   tx    a write waiting for room in the host socket
++ */
++struct gf_hist {
++	atomic64_t n, sum, max, b[6];
++};
++static const u64 gf_fine[5] = { 100 * NSEC_PER_USEC, 300 * NSEC_PER_USEC, NSEC_PER_MSEC,
++				3 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC };
++static const u64 gf_coarse[5] = { NSEC_PER_MSEC, 3 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC,
++				  30 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC };
++static struct gf_hist gf_h_rx, gf_h_wake, gf_h_read, gf_h_tx;
++static atomic64_t gf_irq_ns;	/* first SIGIO since gfpiped went to sleep, 0 = none */
++
++static void gf_hist_add(struct gf_hist *h, const u64 *edges, u64 ns)
++{
++	s64 m = atomic64_read(&h->max);
++	int i;
++
++	atomic64_inc(&h->n);
++	atomic64_add(ns, &h->sum);
++	while ((s64)ns > m) {
++		s64 old = atomic64_cmpxchg(&h->max, m, ns);
++
++		if (old == m)
++			break;
++		m = old;
++	}
++	for (i = 0; i < 5 && ns >= edges[i]; i++)
++		;
++	atomic64_inc(&h->b[i]);
++}
++
+ static void gfsync_host_inc(u64 timeline, u32 count);
+ static void gfsync_signal_all(void);
+ #ifdef GF_VSOCK
+@@ -90,8 +130,68 @@
+ }
+ __setup("goldfish_pipe=", gf_setup);
+ 
++/* gfpipe_rt=0: leave gfpiped a normal task (for comparison) */
++static bool gf_rt = true;
++core_param(gfpipe_rt, gf_rt, bool, 0444);
++
++static const char *const gf_fine_names[6] = { "<0.1ms", "<0.3ms", "<1ms", "<3ms", "<10ms", ">=10ms" };
++static const char *const gf_coarse_names[6] = { "<1ms", "<3ms", "<10ms", "<30ms", "<100ms", ">=100ms" };
++static struct gf_hist *const gf_hists[4] = { &gf_h_rx, &gf_h_wake, &gf_h_read, &gf_h_tx };
++
++static void gf_hist_show(struct seq_file *m, const char *name, struct gf_hist *h,
++			 const char *const *names)
++{
++	u64 n = atomic64_read(&h->n);
++	int i;
++
++	seq_printf(m, "%s: %llu, avg %llu us, max %llu us,", name, n,
++		   n ? (u64)atomic64_read(&h->sum) / n / NSEC_PER_USEC : 0,
++		   (u64)atomic64_read(&h->max) / NSEC_PER_USEC);
++	for (i = 0; i < 6; i++)
++		seq_printf(m, " %s %lld", names[i], atomic64_read(&h->b[i]));
++	seq_putc(m, '\n');
++}
++
++static int gf_stats_show(struct seq_file *m, void *v)
++{
++	seq_printf(m, "gfpiped realtime: %s\n", gf_rt ? "yes" : "no");
++	gf_hist_show(m, "rx", &gf_h_rx, gf_fine_names);
++	gf_hist_show(m, "wake", &gf_h_wake, gf_fine_names);
++	gf_hist_show(m, "read", &gf_h_read, gf_coarse_names);
++	gf_hist_show(m, "tx", &gf_h_tx, gf_fine_names);
++	return 0;
++}
++
++static int gf_stats_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, gf_stats_show, NULL);
++}
++
++static ssize_t gf_stats_write(struct file *file, const char __user *buf, size_t len, loff_t *pos)
++{
++	int i, j;
++
++	for (i = 0; i < 4; i++) {
++		atomic64_set(&gf_hists[i]->n, 0);
++		atomic64_set(&gf_hists[i]->sum, 0);
++		atomic64_set(&gf_hists[i]->max, 0);
++		for (j = 0; j < 6; j++)
++			atomic64_set(&gf_hists[i]->b[j], 0);
++	}
++	return len;
++}
++
++static const struct proc_ops gf_stats_ops = {
++	.proc_open = gf_stats_open,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++	.proc_write = gf_stats_write,
++};
++
+ static irqreturn_t gf_rx_irq(int irq, void *dev)
+ {
++	atomic64_cmpxchg(&gf_irq_ns, 0, ktime_get_ns());
+ 	atomic_inc(&rx_gen);
+ 	wake_up(&rx_wq);
+ 	return IRQ_HANDLED;
+@@ -131,10 +231,15 @@
+ 		if (n > 0) {
+ 			done += n;
+ 		} else if (n == -EAGAIN || n == -EINTR) {
++			u64 t;
++
+ 			wait_event_interruptible(rx_wq, atomic_read(&rx_gen) != gen ||
+ 						 kthread_should_stop());
+ 			if (kthread_should_stop())
+ 				return -EIO;
++			t = atomic64_xchg(&gf_irq_ns, 0);
++			if (t)
++				gf_hist_add(&gf_h_rx, gf_fine, ktime_get_ns() - t);
+ 		} else {
+ 			return -EIO;
+ 		}
+@@ -225,6 +330,7 @@
+ 		if (p && h.type == GFPIPE_DATA) {
+ 			list_add_tail(&c->list, &p->rxq);
+ 			c = NULL;
++			p->wake_ns = ktime_get_ns();
+ 			wake_up_interruptible(&p->wq);
+ 		} else if (p && h.type == GFPIPE_CLOSE) {
+ 			p->host_closed = true;
+@@ -258,7 +364,10 @@
+ 			 * Not interruptible: giving up half way through a
+ 			 * message would desynchronize the shared stream.
+ 			 */
++			u64 t0 = ktime_get_ns();
++
+ 			wait_event(tx_wq, atomic_read(&tx_gen) != gen || gf_dead);
++			gf_hist_add(&gf_h_tx, gf_fine, ktime_get_ns() - t0);
+ 		} else {
+ 			gf_mark_dead();
+ 			return -EIO;
+@@ -315,6 +424,13 @@
+ 		gf_dead = true;
+ 		goto out;
+ 	}
++	/*
++	 * Every host reply and GPU fence signal goes through this one thread.
++	 * As a normal task it queued behind busy app threads after each
++	 * interrupt; real-time priority lets it run as soon as data arrives.
++	 */
++	if (gf_rt)
++		sched_set_fifo(t);
+ 	pr_info("goldfish_pipe: connected to %s\n", gf_addr);
+ 	err = 0;
+ out:
+@@ -405,6 +521,7 @@
+ 		spin_unlock(&pipes_lock);
+ 
+ 		if (!c) {
++			u64 t0, now;
+ 			int err;
+ 
+ 			if (done)
+@@ -419,11 +536,16 @@
+ 				done = -EAGAIN;
+ 				break;
+ 			}
++			t0 = ktime_get_ns();
+ 			err = wait_event_interruptible(p->wq, gf_readable(p));
+ 			if (err) {
+ 				done = -ERESTARTSYS;
+ 				break;
+ 			}
++			now = ktime_get_ns();
++			gf_hist_add(&gf_h_read, gf_coarse, now - t0);
++			if (p->wake_ns > t0)
++				gf_hist_add(&gf_h_wake, gf_fine, now - p->wake_ns);
+ 			continue;
+ 		}
+ 
+@@ -1195,6 +1317,7 @@
+ 	if (gf_input_init())
+ 		pr_err("goldfish_pipe: no touch screen\n");
+ #endif
++	proc_create("gfpipe_stats", 0666, NULL, &gf_stats_ops);
+ 	return 0;
+ out_sync:
+ 	misc_deregister(&gfsync_dev);
