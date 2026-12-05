@@ -167,7 +167,7 @@ diff -ruN a3/kernel/hook/um/patch_memory.c c/kernel/hook/um/patch_memory.c
 diff -ruN a3/kernel/hook/um/syscall_hook.c c/kernel/hook/um/syscall_hook.c
 --- a/hook/um/syscall_hook.c
 +++ b/hook/um/syscall_hook.c
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,258 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ARCH=um SUBARCH=arm64 的系统调用钩子。
@@ -198,6 +198,7 @@ diff -ruN a3/kernel/hook/um/syscall_hook.c c/kernel/hook/um/syscall_hook.c
 +#include <linux/mutex.h>
 +#include <linux/ptrace.h>
 +#include <linux/sched.h>
++#include <linux/syscalls.h>
 +#include <asm/syscall.h>
 +#include <asm/unistd.h>
 +
@@ -380,28 +381,25 @@ diff -ruN a3/kernel/hook/um/syscall_hook.c c/kernel/hook/um/syscall_hook.c
 +
 +void __init ksu_syscall_hook_init(void)
 +{
-+	um_sys_fn ni = (um_sys_fn)sys_call_table[__NR_syscalls - 1];
++	void *ni = (void *)sys_ni_syscall;
 +	int i;
 +
 +	memset(syscall_hooks, 0, sizeof(syscall_hooks));
 +
-+	/* 找一个空位给分发器：原表里还是 sys_ni_syscall、且 syscall_table_64.h 里没有的号 */
 +	for (i = 0; i < __NR_syscalls; i++) {
 +		um_orig[i] = (um_sys_fn)sys_call_table[i];
 +		ksu_um_table[i] = ksu_um_orig_fns[i] ?: ksu_um_enosys;
 +	}
 +	ksu_syscall_table = ksu_um_table;
 +
-+	for (i = 0; i < __NR_syscalls; i++) {
-+		if (!ksu_um_entry_fns[i] && i > 0) {
-+			ni = um_orig[i];
++	/*
++	 * 分发器放在第一个还是 sys_ni_syscall 的号上（和真机 arm64 版一样）。
++	 * syscall_table_64.h 把没用的号也列出来了（__SYSCALL(18, sys_ni_syscall)），
++	 * 所以按函数地址找，不能按「表里没列」找。
++	 */
++	for (i = 0; i < __NR_syscalls; i++)
++		if ((void *)um_orig[i] == ni)
 +			break;
-+		}
-+	}
-+	for (i = 0; i < __NR_syscalls; i++) {
-+		if (!ksu_um_entry_fns[i] && um_orig[i] == ni)
-+			break;
-+	}
 +	if (i == __NR_syscalls) {
 +		pr_err("failed to find ni_syscall slot for dispatcher\n");
 +		return;
