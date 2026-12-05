@@ -166,6 +166,51 @@ static void disable_service(const char *rc, const char *service) {
 }
 
 // 把某个 .rc 文件里的一段文字换掉（拷到 tmpfs 改好再绑定，镜像不改）
+// 从 VINTF 清单里删掉名字含 |needle| 的整段 <hal>…</hal>，删完绑定盖住原文件
+static void strip_hals(const char *path, const char *copy, const char *needle) {
+    char src[256], dst[256];
+    snprintf(src, sizeof src, NEWROOT "%s", path);
+    snprintf(dst, sizeof dst, NEWROOT "/debug_ramdisk/%s", copy);
+    static char buf[256 * 1024], out[256 * 1024];
+    int fd = open(src, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { say("没有 %s，跳过修改", path); return; }
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0 || n >= (ssize_t)sizeof buf - 1) { say("读不了 %s", path); return; }
+    buf[n] = 0;
+    char *p = buf, *o = out;
+    int removed = 0;
+    for (;;) {
+        char *h = strstr(p, "<hal");
+        char *e = h ? strstr(h, "</hal>") : NULL;
+        if (!h || !e) break;
+        e += strlen("</hal>");
+        char save = *e;
+        *e = 0;
+        int drop = strstr(h, needle) != NULL;
+        *e = save;
+        if (drop) {
+            // 连同这段前面的缩进一起去掉
+            char *ls = h;
+            while (ls > p && (ls[-1] == ' ' || ls[-1] == '\t')) ls--;
+            memcpy(o, p, ls - p); o += ls - p;
+            if (*e == '\n') e++;
+            removed++;
+        } else {
+            memcpy(o, p, e - p); o += e - p;
+        }
+        p = e;
+    }
+    size_t tail = strlen(p);
+    memcpy(o, p, tail); o += tail;
+    if (!removed) { say("%s 里没有 %s", path, needle); return; }
+    int w = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (w < 0 || write(w, out, o - out) < 0) die("写 %s", dst);
+    close(w);
+    if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
+    say("%s：去掉 %d 个 %s", path, removed, needle);
+}
+
 static void replace_in_rc(const char *rc, const char *copy, const char *from, const char *to) {
     char src[256], dst[256];
     snprintf(src, sizeof src, NEWROOT "%s", rc);
@@ -312,6 +357,10 @@ int main(void) {
     static const char NO_FP[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
         "    <unavailable-feature name=\"android.hardware.fingerprint\" />\n</permissions>\n";
     cover_file("/vendor/etc/permissions/android.hardware.fingerprint.xml", "no-fingerprint.xml", NO_FP);
+    // 基带 HAL 停掉以后，vendor 的 VINTF 清单里还声明着 IRadioModem/slot1 等 9 个基带接口。
+    // 电话服务等声明过的服务会一直等（libbinder 每秒重问一次，servicemanager 每次都去拉起，init 每次都找不到），
+    // v32 实测日志每秒刷 3 行、两个进程各被唤醒一次。删掉这些声明，电话服务一问就知道没有基带，不再等
+    strip_hals("/vendor/etc/vintf/manifest.xml", "vendor-manifest.xml", "android.hardware.radio");
     // 安卓 14 的 init.rc 在 post-fs-data 阶段写死 setprop sys.use_memfd false，会盖掉 build.prop 里的 true。
     // 不用 memfd 就得有 /dev/ashmem，主线内核没有，system_server 起传感器服务时 FMQ 建不出来直接崩
     replace_in_rc("/system/etc/init/hw/init.rc", "init.rc", "setprop sys.use_memfd false",

@@ -85,7 +85,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 32");
+    title.setText("虚拟安卓（Android 14）· 版本 33");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -357,7 +357,7 @@ public class AndroidVmActivity extends Activity {
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 32，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 33，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -661,10 +661,10 @@ public class AndroidVmActivity extends Activity {
       Toast.makeText(this, "等安卓启动完成再测", Toast.LENGTH_SHORT).show();
       return;
     }
-    // 滑动期间：记下 /proc/stat 起点，后台跑 top（按线程，8 秒采样一次）看谁在占 CPU
+    // 滑动期间只记下 /proc/stat 起点。v32 实测滑动时后台跑 top 自己就占了 0.8 个核
+    // （虚拟机里每读一个 /proc 文件都是好几次很贵的系统调用），会拖慢被测的桌面，所以 top 改到测完以后
     send(FOCUS_PKG + "dumpsys gfxinfo $P reset >/dev/null 2>&1; dumpsys SurfaceFlinger --timestats -clear -enable >/dev/null 2>&1; "
-        + "head -1 /proc/stat > /data/local/tmp/vmcpu0; "
-        + "setsid top -H -b -d 8 -n 2 -m 12 </dev/null >/data/local/tmp/vmtop 2>&1 &");
+        + "head -1 /proc/stat > /data/local/tmp/vmcpu0");
     VmGfx.stats();  // 清零渲染器统计
     b.setEnabled(false);
     Toast.makeText(this, "开始测：接下来 " + MEASURE_SEC + " 秒请在虚拟机里来回滑动", Toast.LENGTH_LONG).show();
@@ -679,16 +679,17 @@ public class AndroidVmActivity extends Activity {
           // 整机 CPU：滑动这 10 秒里 4 个核忙/闲/等 IO 的比例（/proc/stat 两次之差）
           + "head -1 /proc/stat | cat /data/local/tmp/vmcpu0 - | awk '{u[NR]=$2+$3;s[NR]=$4+$7+$8;i[NR]=$5;o[NR]=$6} "
           + "END{U=u[2]-u[1];S=s[2]-s[1];I=i[2]-i[1];O=o[2]-o[1];T=U+S+I+O;if(T>0)printf \"滑动期间 CPU：用户态 %d%% 内核态 %d%% 空闲 %d%% 等IO %d%%\\n\",U*100/T,S*100/T,I*100/T,O*100/T}'; "
-          + "echo 占 CPU 最多的线程：; tail -13 /data/local/tmp/vmtop; "
           + "dumpsys gfxinfo $P framestats | " + FRAMESTATS_AWK + "; "
           + "dumpsys gfxinfo $P | grep -E \"Total frames|Janky frames|percentile|Number (Missed|Slow|Frozen)|HISTOGRAM\" | grep -v GPU | head -12; "
           + "dumpsys SurfaceFlinger --timestats -dump 2>/dev/null | grep -E \"^(totalFrames|missedFrames|clientCompositionFrames|averageFrameDuration|averageRenderEngineTiming|displayOnTime)\" | head -8; "
+          // 测完不再滑动时看 4 秒：这时还占着 CPU 的线程就是在空转的服务（top 自己那一行不用管）
+          + "echo 停手后 4 秒里占 CPU 最多的线程（找空转的服务）：; top -H -b -d 4 -n 2 -m 10 2>/dev/null | tail -11; "
           + "echo ==流畅度结束==");
       String gfx = VmGfx.stats();
       post("渲染器统计（滑动期间）：" + gfx);
       writeLog("渲染器统计（滑动期间）：" + gfx);
       showScreen(false);
-      Toast.makeText(this, "正在整理结果，看到「==流畅度结束==」再分享日志", Toast.LENGTH_LONG).show();
+      Toast.makeText(this, "可以停手了，正在整理结果（约 10 秒），看到「==流畅度结束==」再分享日志", Toast.LENGTH_LONG).show();
     }, MEASURE_SEC * 1000L);
   }
 

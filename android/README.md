@@ -99,6 +99,14 @@ v31 实测（6 核，滑动期间按线程的 top）找到调度延迟的主因�
 vinit 禁用 `vendor.camera-provider-ranchu`、`vendor.ril-daemon`，把 `android.hardware.fingerprint` 声明成不可用
 （指纹 HAL 按需启动，disabled 拦不住，只能让 system_server 不去要它）。
 
+v32 实测（4 核）：帧耗时中位数 48 ms → 24 ms，90% 帧 89 ms → 57 ms，「起步」27 ms → 9.8 ms，
+滑动期间整机空闲 41%。剩下最大的一段是「交换缓冲」12 ms（其中取缓冲 7.2 ms）。
+
+v33：基带 HAL 停了以后，vendor VINTF 清单里还声明着 9 个基带接口，电话服务一直等 `IRadioModem/slot1`，
+servicemanager 每秒去拉起一次、init 每次找不到，日志每秒刷 3 行。vinit 的 `strip_hals` 把这些 `<hal>` 段
+从 `/vendor/etc/vintf/manifest.xml` 删掉再盖回去。测流畅度时不再在滑动期间跑 top（v32 里它自己占了 0.8 个核），
+改成测完后看 4 秒空闲时的线程，专门找空转的服务。
+
 ## 进度
 
 | 阶段 | 状态 |
