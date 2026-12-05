@@ -1,0 +1,62 @@
+diff --git a/arch/arm64/Makefile.um b/arch/arm64/Makefile.um
+index 9f128e5bd..8fdd29069 100644
+--- a/arch/arm64/Makefile.um
++++ b/arch/arm64/Makefile.um
+@@ -6,11 +6,27 @@
+ # describes the *host* ABI the UML binary is built against, because for UML the
+ # "architecture" is an ordinary aarch64 userspace process.
+ 
+-# Link address of the UML kernel binary. Guest processes live in separate host
+-# address spaces under SKAS, so this only has to stay clear of the UML kernel's
+-# own mappings of guest physical memory, which are placed above the binary.
+-# 0x60000000 matches x86_64 UML and leaves the whole 48-bit VA space above it.
+-START := 0x60000000
++# Link address of the UML kernel binary. Guest physical memory and vmalloc are
++# placed right above it, so this is the base of the whole kernel region.
++#
++# Under SKAS (seccomp mode) guest processes live in separate host address
++# spaces and any address clear of the host's own mappings would do; x86_64
++# UML uses 0x60000000. The co-hosted mode (android/docs/cohost.md) maps the
++# kernel into every guest process instead, so the kernel region has to sit
++# *above* the guest's TASK_SIZE, and the guest must keep the low addresses:
++# ART maps its boot image just below 0x70000000.
++#
++# 0x5000000000 (320 GiB) works on the hosts we run on:
++#  - 39-bit VA (Android GKI, 512 GiB): the host stack is at the top, and the
++#    host mmap base is at most 1 GiB (stack randomization) + 128 MiB (gap) +
++#    64 GiB (mmap_rnd_bits = 24) below it, i.e. no lower than ~0x6fb8000000.
++#    Host mappings grow down from there, so a kernel region ending at
++#    0x6000000000 leaves ~60 GiB between them, and physmem + vmalloc may use
++#    up to 64 GiB above START;
++#  - 48-bit VA: everything of the host's is near 0xffff00000000 and up.
++# The guest then gets 320 GiB of user address space in co-hosted mode, and the
++# full host address space in seccomp mode, as before.
++START := 0x5000000000
+ 
+ ELF_ARCH	:= aarch64
+ ELF_FORMAT	:= elf64-littleaarch64
+diff --git a/scripts/kallsyms.c b/scripts/kallsyms.c
+index 37d5c095a..e173e5219 100644
+--- a/scripts/kallsyms.c
++++ b/scripts/kallsyms.c
+@@ -196,6 +196,20 @@ static bool string_starts_with(const char *s, const char *prefix)
+ static int symbol_valid(const struct sym_entry *s)
+ {
+ 	const char *name = sym_name(s);
++	long long offset = s->addr - _text;
++
++	/*
++	 * UML: the host-side code of the kernel uses __thread variables
++	 * (signals_pending and friends in arch/um/os-Linux). nm lists them
++	 * with their TLS offsets -- 0x0, 0x8, ... -- as if they were
++	 * addresses. They are not kernel addresses and cannot be looked up
++	 * by name anyway. While the kernel was linked at 0x60000000 their
++	 * distance from _text still fit in the 32-bit offset table; with the
++	 * kernel linked high (arch/arm64/Makefile.um) it does not, and the
++	 * link fails. Drop every symbol the offset table cannot encode.
++	 */
++	if (_text && (offset < INT_MIN || offset > INT_MAX))
++		return 0;
+ 
+ 	/* if --all-symbols is not specified, then symbols outside the text
+ 	 * and inittext sections are discarded */
