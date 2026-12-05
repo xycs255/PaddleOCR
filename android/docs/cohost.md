@@ -235,7 +235,7 @@ C1 拆成下面几步，每步一个补丁，做完安全模式都要照常开�
 | C1.3 | 借 CPU：从内核进程 fork 出的宿主进程拿到 CPU 令牌，在里面执行内核代码再交回（0024，启动参数 `cohost_test=N`） | 完成（云端 glibc 版）：20/20 次在子进程里以借出方的 CPU、`current` 运行，kmalloc 正常，写内核 bss 父进程看得到；不加 `kimage=shared` 时写不过去（对照组） |
 | C1.3b | 手机版（bionic 静态链接）的 TLS：主线程的 pthread 结构和 errno 在镜像 bss 里，镜像共享后父子会共用，借用方要换上自己的 TLS 块（C0 第 3 项的做法） | |
 | C1.3c | 进程池：预先 fork 好的借用方，借 CPU 不再每次 fork；量令牌来回的耗时（同址进程间切换的代价） | 云端通过（2000 次全对；模拟器里的耗时不作数），等手机数字 |
-| C1.4 | 客户地址空间：`task_size` 取内核区起点；页表变化直接在本进程 mmap / munmap（不经 stub） | |
+| C1.4 | 客户地址空间：`task_size` 取内核区起点；页表变化直接在本进程 mmap / munmap（不经 stub）。现成的切入点：`arch/um/kernel/tlb.c` 的 `um_tlb_sync()` 已经按「内核自己的 mm 用 `kern_map`，客户 mm 用 stub 的 `map`」分开，同址模式给「本宿主进程自己的 mm」再加一组直接调用的 ops。UML 本来就是回用户态前才同步（`sync_tlb_range`），别的进程改了这个 mm（munmap、ptrace 写内存）也是等它自己下次回用户态时同步，正好对上「每个宿主进程只改自己」 | |
 | C1.5 | 进内核：先打通 SIGSYS（指令地址 seccomp）这条路，改写和跳板之后再接 | |
 | C1.6 | 缺页：本进程 SIGSEGV 处理 | |
 | C1.7 | 中断：计时线程 tgkill 令牌持有者 | |
