@@ -20,6 +20,30 @@ index a3316df..9ad7bba 100644
  #else /* ARM64 */
  
  static inline void local_flush_icache_all(void)
+diff --git a/kernel/include/hook.h b/kernel/include/hook.h
+index 283bda1..5c65ded 100644
+--- a/kernel/include/hook.h
++++ b/kernel/include/hook.h
+@@ -235,10 +235,19 @@ typedef struct _fphook_chain
+     uint32_t transit[TRANSIT_INST_NUM];
+ } fp_hook_chain_t __attribute__((aligned(8)));
+ 
++#ifdef KPUML
++/* UML：内核是宿主进程里的普通映射（代码在 0x60000000 一带），没有「内核地址最高位是 1」这回事；
++ * 只挡空指针附近和 ERR_PTR */
++static inline int is_bad_address(void *addr)
++{
++    return (uint64_t)addr < 0x10000 || (uint64_t)addr >= (uint64_t)-4095;
++}
++#else
+ static inline int is_bad_address(void *addr)
+ {
+     return ((uint64_t)addr & 0x8000000000000000) != 0x8000000000000000;
+ }
++#endif
+ 
+ int32_t branch_from_to(uint32_t *tramp_buf, uint64_t src_addr, uint64_t dst_addr);
+ int32_t branch_relative(uint32_t *buf, uint64_t src_addr, uint64_t dst_addr);
 diff --git a/kernel/linux/arch/arm64/include/asm/current.h b/kernel/linux/arch/arm64/include/asm/current.h
 index 5fb63fa..6e8396a 100644
 --- a/kernel/linux/arch/arm64/include/asm/current.h
