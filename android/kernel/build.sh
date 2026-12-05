@@ -1,0 +1,103 @@
+#!/bin/bash
+# 编译「能跑安卓」的用户态内核：UML arm64 默认配置 + android.config（binder、SELinux、4K 页……）。
+#
+#   build.sh glibc    普通 arm64 Linux 版（云端 QEMU 模拟机里测）→ ../.work/linux-android-glibc
+#   build.sh bionic   手机版（NDK + bionic 静态链接）            → ../.work/linux-android-bionic
+#   KSU=lkm build.sh …  内核开模块支持（linux-android-<flavor>-lkm），各家 KernelSU 编成 kernelsu.ko（ksu-<flavor>/）；
+#                       KSU=0 不要 KernelSU；默认 KSU=1 是编进内核
+#   build.sh test     云端测试版：glibc + cloud-test.config（单核、时间旅行）→ ../.work/linux-android-test
+#
+# 源码和补丁与 bench/uml/build.sh 共用（同一个钉住的提交、同一组 patches/*.patch）。
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+UML="$HERE/../../bench/uml"
+SRC="${UML_WORK:-$UML/.work}/src"
+OUT="$HERE/../.work"
+REPO=https://github.com/zalexdev/linux-um-arm64.git
+COMMIT=32e5e10b81d8
+NDK="${NDK:-${ANDROID_HOME:-/opt/android-sdk}/ndk/30.0.16248370}"
+NB="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+STUB="STUB_EXE_LDFLAGS=-fuse-ld=lld -Wl,-n -Wl,--no-rosegment -static"
+flavor="${1:-glibc}"
+mkdir -p "$OUT"
+
+if [ ! -d "$SRC/.git" ]; then
+  git init -q "$SRC"
+  git -C "$SRC" remote add origin "$REPO"
+fi
+if [ "$(git -C "$SRC" rev-parse --short=12 HEAD 2>/dev/null)" != "$COMMIT" ]; then
+  git -C "$SRC" fetch -q --depth 1 origin um-arm64
+  git -C "$SRC" checkout -q --detach FETCH_HEAD
+fi
+test "$(git -C "$SRC" rev-parse --short=12 HEAD)" = "$COMMIT" || { echo "分支已更新，和钉住的提交不同"; exit 1; }
+git -C "$SRC" checkout -q -- . && git -C "$SRC" clean -fdq  # 补丁会新建文件，先清掉上次的
+for p in "$UML"/patches/*.patch; do git -C "$SRC" apply "$p"; done
+# KernelSU（KSU=0 不要）：拷进 drivers/kernelsu 并打 UML 移植补丁，见 ksu/setup.sh
+KSUVER=()
+if [ "${KSU:-1}" = 1 ]; then
+  KSUVER=("$("$HERE/ksu/setup.sh" "$SRC" "${UML_WORK:-$UML/.work}")")
+fi
+
+# KernelPatch（SukiSU 的 KPM 要它）：LKM 模式下编进内核，见 kp/setup.sh
+if [ "${KSU:-1}" = lkm ]; then
+  "$HERE/kp/setup.sh" "$SRC" "${UML_WORK:-$UML/.work}"
+fi
+
+frags="$HERE/android.config"
+case "$flavor" in
+  glibc)  triple=aarch64-linux-gnu; llvm=1; strip=llvm-strip ;;
+  test)   triple=aarch64-linux-gnu; llvm=1; strip=llvm-strip; frags="$frags $HERE/cloud-test.config" ;;
+  bionic) triple=aarch64-linux-android30; llvm="$NB/"; strip="$NB/llvm-strip" ;;
+  *) echo "用法：$0 glibc|bionic|test"; exit 1 ;;
+esac
+case "${KSU:-1}" in
+  1)   frags="$frags $HERE/ksu/ksu.config" ;;   # 编进内核
+  lkm) frags="$frags $HERE/ksu/lkm.config $HERE/kp/kp.config" ;;   # 编成 kernelsu.ko；内核带 KernelPatch
+esac
+sfx=""; [ "${KSU:-1}" = lkm ] && sfx=-lkm
+B="${UML_WORK:-$UML/.work}/android-$flavor$sfx"
+# 内核版本号：7.2.99-rc4-android14-vm。
+#   SUBLEVEL 99：KernelSU 的 ksud「直接安装」先查内核是不是 GKI（版本号第三段 > 5，或 5.10+），
+#     7.2.0 过不了；第三段只影响版本号字符串和 LINUX_VERSION_CODE 的最低一档，内核代码不看它。
+#   -android14：管理器按 androidNN-主.次 解析 KMI（得到 android14-7.2），和虚拟机里的安卓版本对应。
+#   LOCALVERSION= 并关掉 LOCALVERSION_AUTO：不带 -gXXXX-dirty（源码树打了补丁总是 dirty）。
+VER=(SUBLEVEL=99 LOCALVERSION=)
+kmake() { make -C "$SRC" O="$B" ARCH=um SUBARCH=arm64 LLVM="$llvm" CLANG_TARGET_FLAGS_arm64="$triple" "$STUB" "${VER[@]}" "${KSUVER[@]}" "$@"; }
+
+kmake defconfig >/dev/null
+"$SRC/scripts/kconfig/merge_config.sh" -m -O "$B" "$B/.config" $frags >/dev/null
+"$SRC/scripts/config" --file "$B/.config" -d LOCALVERSION_AUTO --set-str LOCALVERSION "-android14-vm"
+[ "$flavor" = bionic ] && "$SRC/scripts/config" --file "$B/.config" -e STATIC_LINK
+kmake olddefconfig >/dev/null
+
+# 片段里要的选项，olddefconfig 之后还在不在（依赖不满足会被悄悄丢掉）
+missing=0
+while IFS= read -r line; do
+  case "$line" in CONFIG_*=*) ;; *) continue ;; esac
+  grep -qxF "$line" "$B/.config" || { echo "未生效：$line"; missing=1; }
+done < <(cat $frags)
+[ $missing = 0 ] || echo "（以上选项在 UML 上不可用或依赖不满足，见 android.config 注释）"
+
+kmake -j"$(nproc)"
+"$strip" -o "$OUT/linux-android-$flavor$sfx" "$B/linux"
+ls -l "$OUT/linux-android-$flavor$sfx"
+# LKM：各家 KernelSU 的 kernelsu.ko（树外模块，见 ksu/family.sh）→ ../.work/ksu-<flavor>/kernelsu-<家族>.ko
+if [ "${KSU:-1}" = lkm ]; then
+  mkdir -p "$OUT/ksu-$flavor"
+  # Nova 的 preinit（init 第二阶段之前跑模块的 preinit 动作）要编一个客户机用户态小程序，
+  # 它按 $B/usr/include 的内核头文件编；UML 不能 headers_install，客户机是 arm64，就按 arm64 导出同一份源码的头文件
+  if [ ! -f "$B/usr/include/linux/unistd.h" ]; then
+    make -C "$SRC" O="$B-uapi" ARCH=arm64 LLVM="$llvm" headers -s   # headers_install 要 rsync，这里自己拷
+    mkdir -p "$B/usr"
+    rm -rf "$B/usr/include"
+    cp -r "$B-uapi/usr/include" "$B/usr/include"
+    find "$B/usr/include" -name '.*' -type f -delete
+  fi
+  for fam in ${KSU_FAMILIES:-official nova}; do
+    "$HERE/ksu/family.sh" "$fam" "$SRC" "$B" "${UML_WORK:-$UML/.work}" "$OUT/ksu-$flavor/kernelsu-$fam.ko" \
+      ARCH=um SUBARCH=arm64 LLVM="$llvm" CLANG_TARGET_FLAGS_arm64="$triple" "$STUB" "${VER[@]}" -j"$(nproc)"
+    "$strip" --strip-debug "$OUT/ksu-$flavor/kernelsu-$fam.ko"
+  done
+  ls -l "$OUT/ksu-$flavor"
+fi

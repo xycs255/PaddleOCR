@@ -1,0 +1,24 @@
+diff -ruN a/extension/kpm/kpm.c b/extension/kpm/kpm.c
+--- a/extension/kpm/kpm.c	2026-12-05 16:47:18.219178722 +0000
++++ b/extension/kpm/kpm.c	2026-12-05 16:47:25.670198447 +0000
+@@ -52,6 +52,20 @@
+     regs.regs[4] = a3;
+     regs.regs[5] = a4;
+     return fn(&regs);
++#elif defined(CONFIG_UML)
++    /* UML：KernelPatch 编在内核里（drivers/kpuml），不经过 truncate supercall，直接调它导出的分发函数。
++     * 运行时按名字找，内核没带 KP 时和真机没刷 KP 一样返回 EOPNOTSUPP。 */
++    typedef long (*kpuml_call_t)(unsigned long, unsigned long, unsigned long, unsigned long, unsigned long);
++    static kpuml_call_t call;
++    kpuml_call_t fn = READ_ONCE(call);
++
++    if (!fn) {
++        fn = (kpuml_call_t)find_kernel_symbol_exact("kpuml_sukisu_call");
++        if (!fn) return -EOPNOTSUPP;
++        WRITE_ONCE(call, fn);
++    }
++    if (fn(SUKISU_KPM_PROBE, 0, 0, 0, 0) != SUKISU_KPM_ABI_VERSION) return -EOPNOTSUPP;
++    return fn(op, a1, a2, a3, a4);
+ #else
+     return -EOPNOTSUPP;
+ #endif

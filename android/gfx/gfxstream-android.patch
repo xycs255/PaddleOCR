@@ -1,0 +1,93 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 639baeb..ac582a5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -104,6 +104,9 @@ if (APPLE)
+ elseif(QNX)
+     # TODO(jsimonot): fix build error
+     # add_compile_definitions(VK_USE_PLATFORM_SCREEN_QNX)
++elseif(ANDROID)
++    # 安卓做主机（手机上跑渲染器）：没有 X11，用安卓窗口
++    add_compile_definitions(VK_USE_PLATFORM_ANDROID_KHR)
+ elseif(UNIX)
+     # Use X11 version of EGL platform specific definitions.
+     add_compile_definitions(USE_X11)
+diff --git a/host/gl/glestranslator/egl/CMakeLists.txt b/host/gl/glestranslator/egl/CMakeLists.txt
+index 103b18e..6466fa6 100644
+--- a/host/gl/glestranslator/egl/CMakeLists.txt
++++ b/host/gl/glestranslator/egl/CMakeLists.txt
+@@ -15,6 +15,7 @@
+ # Use EGL platform specific definitions.
+ if (APPLE)
+     add_compile_definitions(__APPLE__)
++elseif(ANDROID)
+ elseif(UNIX)
+     add_compile_definitions(USE_X11)
+ endif()
+@@ -47,6 +48,11 @@ set(egl-translator-linux-sources
+     egl_os_api_egl.cpp
+     egl_os_api_glx.cpp
+     x11_error_handler.cpp)
++if (ANDROID)
++    set(egl-translator-linux-sources
++        core_profile_configs_linux.cpp
++        egl_os_api_egl.cpp)
++endif()
+ set(egl-translator-qnx-sources
+     egl_os_api_egl.cpp)
+ if (WIN32)
+diff --git a/host/native_window/CMakeLists.txt b/host/native_window/CMakeLists.txt
+index c31cab6..d92eec1 100644
+--- a/host/native_window/CMakeLists.txt
++++ b/host/native_window/CMakeLists.txt
+@@ -9,6 +9,9 @@ elseif (WIN32)
+ elseif (QNX)
+     set(gfxstream_host_native_window_platform_sources
+         native_sub_window_qnx.cpp)
++elseif (ANDROID)
++    set(gfxstream_host_native_window_platform_sources
++        native_sub_window_android.cpp)
+ else()
+     set(gfxstream_host_native_window_platform_sources
+         native_sub_window_x11.cpp)
+diff --git a/host/render_control.cpp b/host/render_control.cpp
+index aca4512..b48830e 100644
+--- a/host/render_control.cpp
++++ b/host/render_control.cpp
+@@ -471,7 +471,9 @@ static EGLint rcGetGLString(EGLenum name, void* buffer, EGLint bufferSize) {
+     bool vulkanAsyncQueueSubmitEnabled = shouldEnableAsyncQueueSubmit(features);
+     bool vulkanQueueSubmitWithCommands = shouldEnableQueueSubmitWithCommands(features);
+     bool vulkanBatchedDescriptorSetUpdate = shouldEnableBatchedDescriptorSetUpdate(features);
+-    bool syncBufferDataEnabled = true;
++    // vmgfx：VMGFX_NO_SYNC_BUFFER_DATA 设了就不报 ANDROID_EMU_sync_buffer_data，
++    // 客户机 glBufferData 走老的单向路径，不再每次等主机回话。
++    bool syncBufferDataEnabled = getenv("VMGFX_NO_SYNC_BUFFER_DATA") == nullptr;
+     bool vulkanAsyncQsri = shouldEnableVulkanAsyncQsri(features);
+     bool readColorBufferDma = directMemEnabled && hasSharedSlotsHostMemoryAllocatorEnabled;
+     bool hwcMultiConfigs = features.HwcMultiConfigs.enabled();
+diff --git a/host/vulkan/CMakeLists.txt b/host/vulkan/CMakeLists.txt
+index 575f568..20c5155 100644
+--- a/host/vulkan/CMakeLists.txt
++++ b/host/vulkan/CMakeLists.txt
+@@ -84,6 +84,8 @@ elseif (APPLE)
+ target_compile_definitions(gfxstream-vulkan-server PRIVATE -DVK_USE_PLATFORM_METAL_EXT -DVK_USE_PLATFORM_MACOS_MVK)
+ elseif (QNX)
+ target_compile_definitions(gfxstream-vulkan-server PRIVATE -DVK_USE_PLATFORM_SCREEN_QNX)
++elseif (ANDROID)
++target_compile_definitions(gfxstream-vulkan-server PRIVATE -DVK_USE_PLATFORM_ANDROID_KHR)
+ elseif (UNIX)
+ target_compile_definitions(gfxstream-vulkan-server PRIVATE -DVK_USE_PLATFORM_XCB_KHR)
+ endif()
+diff --git a/host/vulkan/cereal/CMakeLists.txt b/host/vulkan/cereal/CMakeLists.txt
+index 136076a..24d0fd7 100644
+--- a/host/vulkan/cereal/CMakeLists.txt
++++ b/host/vulkan/cereal/CMakeLists.txt
+@@ -25,6 +25,8 @@ if (WIN32)
+     target_compile_definitions(OpenglRender_vulkan_cereal PRIVATE -DVK_USE_PLATFORM_WIN32_KHR)
+ elseif (APPLE)
+     target_compile_definitions(OpenglRender_vulkan_cereal PRIVATE -DVK_USE_PLATFORM_MACOS_MVK -DVK_USE_PLATFORM_METAL_EXT)
++elseif(ANDROID)
++    target_compile_definitions(OpenglRender_vulkan_cereal PRIVATE -DVK_USE_PLATFORM_ANDROID_KHR)
+ elseif(UNIX)
+     target_compile_definitions(OpenglRender_vulkan_cereal PRIVATE -DVK_USE_PLATFORM_XCB_KHR)
+ endif()

@@ -1,0 +1,400 @@
+// vinit：虚拟机的「第一阶段启动程序」，代替安卓镜像自带的第一阶段 init。
+//
+// 真手机上，第一阶段 init 从 super 分区（device-mapper）里找到 system、vendor……挂载好，再交给
+// /system/bin/init 做第二阶段。虚拟机的磁盘是几个独立的 ubd 设备，没有 super 分区，所以这一步自己做：
+//
+//   1. 按内核命令行的 vm.disks=名字,名字,… 依次把 /dev/ubda、ubdb… 挂到新根的对应位置（第一个是根，system-as-root）
+//   2. 在新根里准备 /dev（tmpfs + 必需的设备节点）、/proc、/sys、selinuxfs、/mnt 等——和 AOSP 的 FirstStageMain 一致
+//   3. 用我们的 fstab 替换 vendor 里的（原版 /data 要「元数据加密」，需要主线内核没有的 dm-default-key）；
+//      命令行里的 vm.prop.<名字>=<值> 追加到 vendor 的 build.prop
+//   4. 切换根目录，清空环境变量，exec /system/bin/init selinux_setup
+//
+// 编译：静态链接（它运行在虚拟机里，用什么 C 库都行）。
+// 出错时打印原因并停住，不让内核 panic 刷掉日志。
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#define NEWROOT "/newroot"
+#define UBD_MAJOR 98
+
+static void say(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    // 第二阶段之前没有 logd，直接写内核日志（会出现在控制台），失败就写标准输出
+    int fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        dprintf(fd, "<6>vinit: %s\n", buf);
+        close(fd);
+    } else {
+        printf("vinit: %s\n", buf);
+        fflush(stdout);
+    }
+}
+
+static void die(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    say("失败：%s（errno %d %s）", buf, errno, strerror(errno));
+    for (;;) pause();
+}
+
+static void must_mount(const char *src, const char *dst, const char *type, unsigned long flags, const char *data) {
+    mkdir(dst, 0755);
+    if (mount(src, dst, type, flags, data) < 0) die("mount %s -> %s (%s)", src, dst, type);
+}
+
+static void node(const char *path, mode_t mode, int maj, int min) {
+    if (mknod(path, mode, makedev(maj, min)) < 0 && errno != EEXIST) die("mknod %s", path);
+}
+
+// 读内核命令行里 key= 的值
+static int cmdline_get(const char *key, char *out, size_t sz) {
+    char buf[4096];
+    int fd = open("/proc/cmdline", O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    size_t kl = strlen(key);
+    for (char *p = strtok(buf, " \n"); p; p = strtok(NULL, " \n")) {
+        if (!strncmp(p, key, kl) && p[kl] == '=') {
+            snprintf(out, sz, "%s", p + kl + 1);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// 把 build.prop 拷到 tmpfs，末尾追加属性，再绑定回原位置（镜像不改）
+static void append_props(const char *file, const char *copy, const char *extra, size_t used) {
+    char src[128], dst[128];
+    snprintf(src, sizeof src, NEWROOT "%s", file);
+    snprintf(dst, sizeof dst, NEWROOT "/debug_ramdisk/%s", copy);
+    int in = open(src, O_RDONLY | O_CLOEXEC);
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (in < 0 || out < 0) die("复制 %s", src);
+    char buf[8192];
+    ssize_t n;
+    while ((n = read(in, buf, sizeof buf)) > 0)
+        if (write(out, buf, n) != n) die("写 %s", dst);
+    static const char hdr[] = "\n# vinit 追加\n";
+    if (write(out, hdr, sizeof hdr - 1) < 0 || write(out, extra, used) != (ssize_t)used) die("写 %s", dst);
+    close(in);
+    close(out);
+    if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
+    say("属性追加到 %s", file);
+}
+
+// 内核命令行里的 vm.prop.<名字>=<值>：追加到 vendor 的 build.prop（拷到 tmpfs 再绑定，镜像不改）。
+// 用来按运行环境调参数，例如云端软件模拟太慢时放宽 apexd 等 dm 设备的超时。
+static void prop_overrides(void) {
+    char cmd[4096];
+    int fd = open("/proc/cmdline", O_RDONLY);
+    if (fd < 0) return;
+    ssize_t n = read(fd, cmd, sizeof cmd - 1);
+    close(fd);
+    if (n <= 0) return;
+    cmd[n] = 0;
+
+    // 固定要加的：
+    //   sys.use_memfd=true：安卓 14 的共享内存（ashmem_create_region）默认走内核的 /dev/ashmem，
+    //     主线内核 5.18 起就没有这个驱动了，FMQ 之类全失败（system_server 启动传感器服务时断言崩溃）。
+    //     设了这个属性就改用 memfd，主线内核支持。安卓 15 起默认就是 memfd。
+    //     （init.rc 后面还会 setprop 成 false，那一行另外由 replace_in_rc 改掉）
+    //   ro.hw_timeout_multiplier=5：虚拟机比真机慢，系统里按它放宽各种超时（官方模拟器也设）
+    static const char DEFAULTS[] = "sys.use_memfd=true\nro.hw_timeout_multiplier=5\n";
+    char extra[2048];
+    size_t used = strlen(DEFAULTS);
+    memcpy(extra, DEFAULTS, used + 1);
+    for (char *p = strtok(cmd, " \n"); p; p = strtok(NULL, " \n")) {
+        if (strncmp(p, "vm.prop.", 8) || !strchr(p, '=')) continue;
+        int w = snprintf(extra + used, sizeof extra - used, "%s\n", p + 8);
+        if (w < 0 || (size_t)w >= sizeof extra - used) die("vm.prop 太多");
+        used += w;
+        say("属性 %s", p + 8);
+    }
+
+    // 写进 system 和 vendor 两份 build.prop：vendor 里的属性 init 按 vendor_init 的权限检查，
+    // 万一哪个属性不让 vendor 设，system 那份（按 init 的权限）也能生效
+    append_props("/system/build.prop", "system_build.prop", extra, used);
+    append_props("/vendor/build.prop", "vendor_build.prop", extra, used);
+}
+
+// 把 vendor 里某个 .rc 文件中的服务标成 disabled（拷到 tmpfs 改好再绑定，镜像不改）。
+// goldfish-logcat 往官方模拟器的第二个控制台 /dev/hvc1 写日志，我们没有那个口，它每 5 秒退出重启一次，
+// 每次还连带跑一遍 flags_health_check，白白占 CPU。
+static void disable_service(const char *rc, const char *service) {
+    char src[256], dst[256], key[128];
+    snprintf(src, sizeof src, NEWROOT "%s", rc);
+    snprintf(dst, sizeof dst, NEWROOT "/debug_ramdisk/%s.rc", service);
+    snprintf(key, sizeof key, "service %s ", service);
+    static char buf[256 * 1024];
+    int fd = open(src, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { say("没有 %s，跳过禁用 %s", rc, service); return; }
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0 || n >= (ssize_t)sizeof buf - 1) { say("读不了 %s", rc); return; }
+    buf[n] = 0;
+    char *at = strstr(buf, key);
+    char *eol = at ? strchr(at, '\n') : NULL;
+    if (!eol) { say("%s 里没有服务 %s", rc, service); return; }
+    static const char add[] = "\n    disabled  # vinit";
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (out < 0 || write(out, buf, eol - buf) < 0 || write(out, add, sizeof add - 1) < 0 ||
+        write(out, eol, buf + n - eol) < 0) die("写 %s", dst);
+    close(out);
+    if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
+    say("禁用服务 %s", service);
+}
+
+// 把某个 .rc 文件里的一段文字换掉（拷到 tmpfs 改好再绑定，镜像不改）
+// 从 VINTF 清单里删掉名字含 |needle| 的整段 <hal>…</hal>，删完绑定盖住原文件
+static void strip_hals(const char *path, const char *copy, const char *needle) {
+    char src[256], dst[256];
+    snprintf(src, sizeof src, NEWROOT "%s", path);
+    snprintf(dst, sizeof dst, NEWROOT "/debug_ramdisk/%s", copy);
+    static char buf[256 * 1024], out[256 * 1024];
+    int fd = open(src, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { say("没有 %s，跳过修改", path); return; }
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0 || n >= (ssize_t)sizeof buf - 1) { say("读不了 %s", path); return; }
+    buf[n] = 0;
+    char *p = buf, *o = out;
+    int removed = 0;
+    for (;;) {
+        char *h = strstr(p, "<hal");
+        char *e = h ? strstr(h, "</hal>") : NULL;
+        if (!h || !e) break;
+        e += strlen("</hal>");
+        char save = *e;
+        *e = 0;
+        int drop = strstr(h, needle) != NULL;
+        *e = save;
+        if (drop) {
+            // 连同这段前面的缩进一起去掉
+            char *ls = h;
+            while (ls > p && (ls[-1] == ' ' || ls[-1] == '\t')) ls--;
+            memcpy(o, p, ls - p); o += ls - p;
+            if (*e == '\n') e++;
+            removed++;
+        } else {
+            memcpy(o, p, e - p); o += e - p;
+        }
+        p = e;
+    }
+    size_t tail = strlen(p);
+    memcpy(o, p, tail); o += tail;
+    if (!removed) { say("%s 里没有 %s", path, needle); return; }
+    int w = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (w < 0 || write(w, out, o - out) < 0) die("写 %s", dst);
+    close(w);
+    if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
+    say("%s：去掉 %d 个 %s", path, removed, needle);
+}
+
+static void replace_in_rc(const char *rc, const char *copy, const char *from, const char *to) {
+    char src[256], dst[256];
+    snprintf(src, sizeof src, NEWROOT "%s", rc);
+    snprintf(dst, sizeof dst, NEWROOT "/debug_ramdisk/%s", copy);
+    static char buf[256 * 1024];
+    int fd = open(src, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { say("没有 %s，跳过修改", rc); return; }
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0 || n >= (ssize_t)sizeof buf - 1) { say("读不了 %s", rc); return; }
+    buf[n] = 0;
+    char *at = strstr(buf, from);
+    if (!at) { say("%s 里没有「%s」", rc, from); return; }
+    char *rest = at + strlen(from);
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (out < 0 || write(out, buf, at - buf) < 0 || write(out, to, strlen(to)) < 0 ||
+        write(out, rest, buf + n - rest) < 0) die("写 %s", dst);
+    close(out);
+    if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
+    say("%s：「%s」→「%s」", rc, from, to);
+}
+
+// 用一个新文件盖住镜像里的某个文件（写到 tmpfs 再绑定，镜像不改）
+static void cover_file(const char *path, const char *copy, const char *content) {
+    char src[256], dst[256];
+    snprintf(src, sizeof src, NEWROOT "%s", path);
+    snprintf(dst, sizeof dst, NEWROOT "/debug_ramdisk/%s", copy);
+    if (access(src, F_OK) < 0) { say("没有 %s，不用盖", path); return; }
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (out < 0 || write(out, content, strlen(content)) < 0) die("写 %s", dst);
+    close(out);
+    if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
+    say("盖住 %s", path);
+}
+
+// 我们的 fstab：只有 /data（不加密）；system 等已经由 vinit 挂好。
+// formattable：userdata 是全零的空文件时（手机上 App 没法 mkfs），由安卓自己的 fs_mgr 调 /system/bin/mke2fs 格式化
+static const char FSTAB[] =
+    "# 虚拟机用的 fstab（vinit 生成），system/vendor/product/system_ext/system_dlkm/metadata 已在第一阶段挂好\n"
+    "/dev/block/by-name/userdata /data ext4 noatime,nosuid,nodev,errors=panic wait,quota,latemount,formattable\n";
+
+int main(void) {
+    // initramfs 里的 /dev 是空的：先挂 devtmpfs 拿到 ubd 设备和 kmsg
+    mkdir("/dev", 0755);
+    mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+    mkdir("/proc", 0555);
+    must_mount("proc", "/proc", "proc", 0, NULL);
+    say("第一阶段开始");
+
+    char disks[512] = "system,vendor,product,system_ext,system_dlkm,userdata";
+    cmdline_get("vm.disks", disks, sizeof disks);
+
+    // 1. 挂分区：第一个是根
+    mkdir(NEWROOT, 0755);
+    char list[512];
+    snprintf(list, sizeof list, "%s", disks);
+    int idx = 0;
+    char *names[16];
+    int nnames = 0;
+    for (char *name = strtok(list, ","); name && nnames < 16; name = strtok(NULL, ","), idx++) {
+        names[nnames++] = name;
+        char dev[32], dst[128];
+        snprintf(dev, sizeof dev, "/dev/ubd%c", 'a' + idx);
+        if (!strcmp(name, "userdata")) continue;  // /data 由第二阶段按 fstab 挂
+        // init_boot：裸分区，不挂载，只给 /dev/block/by-name/init_boot 链接。里面是安卓 boot 镜像，
+        // App 开机时从里面取 ramdisk 当 initrd（App 就是 bootloader）；KernelSU 的 ksud 直接往里刷修补后的镜像。
+        if (!strcmp(name, "init_boot") || !strcmp(name, "boot") || !strcmp(name, "misc")) continue;
+        if (idx == 0) snprintf(dst, sizeof dst, "%s", NEWROOT);
+        else snprintf(dst, sizeof dst, NEWROOT "/%s", name);
+        const char *type = !strcmp(name, "system_dlkm") ? "erofs" : "ext4";
+        unsigned long flags = MS_RDONLY;
+        if (!strcmp(name, "metadata")) flags = MS_NOATIME | MS_NOSUID | MS_NODEV;
+        if (mount(dev, dst, type, flags, NULL) < 0) die("挂载 %s（%s）到 %s", name, dev, dst);
+        say("已挂载 %s -> %s", name, dst + strlen(NEWROOT));
+    }
+
+    // 没有 metadata 盘（手机上省掉了）：给 /metadata 一个 tmpfs，init.rc 往里建目录不会失败
+    int has_metadata = 0;
+    for (int i = 0; i < nnames; i++) has_metadata |= !strcmp(names[i], "metadata");
+    if (!has_metadata) {
+        must_mount("tmpfs", NEWROOT "/metadata", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755");
+        say("没有 metadata 盘，/metadata 用 tmpfs");
+    }
+
+    // 2. 新根里的 /dev、/proc、/sys……（照 AOSP first_stage_init.cpp）
+    must_mount("tmpfs", NEWROOT "/dev", "tmpfs", MS_NOSUID, "mode=0755");
+    mkdir(NEWROOT "/dev/pts", 0755);
+    mkdir(NEWROOT "/dev/socket", 0755);
+    mkdir(NEWROOT "/dev/dm-user", 0755);
+    must_mount("devpts", NEWROOT "/dev/pts", "devpts", 0, NULL);
+    node(NEWROOT "/dev/kmsg", S_IFCHR | 0600, 1, 11);
+    node(NEWROOT "/dev/random", S_IFCHR | 0666, 1, 8);
+    node(NEWROOT "/dev/urandom", S_IFCHR | 0666, 1, 9);
+    node(NEWROOT "/dev/ptmx", S_IFCHR | 0666, 5, 2);
+    node(NEWROOT "/dev/null", S_IFCHR | 0666, 1, 3);
+    // goldfish-logcat 服务把 logcat 写到 /dev/hvc1（官方模拟器的第二个控制台）。我们没有这个口，
+    // 服务每 5 秒退出重启一次、每次还连带跑一遍 flags_health_check。给它一个空设备（等于 /dev/null），
+    // 配合命令行 androidboot.logcat=*:S（什么都不输出）让它安静地常驻。
+    node(NEWROOT "/dev/hvc1", S_IFCHR | 0666, 1, 3);
+    // apexd 一启动就要 loop-control 和 device-mapper，它只等 20 秒。慢机器上 ueventd 冷启动要更久
+    // （云端模拟机实测 47 秒），APEX 挂不上 zygote 就起不来。先建好，ueventd 之后会再改权限和标签。
+    node(NEWROOT "/dev/loop-control", S_IFCHR | 0660, 10, 237);
+    node(NEWROOT "/dev/device-mapper", S_IFCHR | 0600, 10, 236);
+    if (chown(NEWROOT "/dev/loop-control", 0, 6 /* disk */) < 0) say("chown loop-control: %s", strerror(errno));
+    // 块设备节点和「按名字」的链接（vold、fstab 用）
+    mkdir(NEWROOT "/dev/block", 0755);
+    mkdir(NEWROOT "/dev/block/by-name", 0755);
+    for (int i = 0; i < nnames; i++) {
+        char p[64], l[128];
+        snprintf(p, sizeof p, NEWROOT "/dev/block/ubd%c", 'a' + i);
+        node(p, S_IFBLK | 0600, UBD_MAJOR, i * 16);
+        snprintf(p, sizeof p, "/dev/block/ubd%c", 'a' + i);
+        snprintf(l, sizeof l, NEWROOT "/dev/block/by-name/%s", names[i]);
+        if (symlink(p, l) < 0 && errno != EEXIST) die("symlink %s", l);
+    }
+    must_mount("proc", NEWROOT "/proc", "proc", 0, "hidepid=2,gid=3009");
+    must_mount("sysfs", NEWROOT "/sys", "sysfs", 0, NULL);
+    if (mount("selinuxfs", NEWROOT "/sys/fs/selinux", "selinuxfs", 0, NULL) < 0) say("挂不上 selinuxfs（%s）", strerror(errno));
+    must_mount("tmpfs", NEWROOT "/mnt", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=0755,uid=0,gid=1000");
+    mkdir(NEWROOT "/mnt/vendor", 0755);
+    mkdir(NEWROOT "/mnt/product", 0755);
+    must_mount("tmpfs", NEWROOT "/debug_ramdisk", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=0755,uid=0,gid=0");
+    must_mount("tmpfs", NEWROOT "/second_stage_resources", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=0755,uid=0,gid=0");
+
+    // 3. 替换 fstab：写到 /debug_ramdisk（tmpfs）再绑定到 vendor 的 fstab 上
+    char hw[64] = "ranchu";
+    cmdline_get("androidboot.hardware", hw, sizeof hw);
+    char ours[128], theirs[160];
+    snprintf(ours, sizeof ours, NEWROOT "/debug_ramdisk/fstab.%s", hw);
+    snprintf(theirs, sizeof theirs, NEWROOT "/vendor/etc/fstab.%s", hw);
+    int fd = open(ours, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0 || write(fd, FSTAB, sizeof FSTAB - 1) != (ssize_t)(sizeof FSTAB - 1)) die("写 fstab");
+    close(fd);
+    if (mount(ours, theirs, NULL, MS_BIND, NULL) < 0) die("替换 fstab（%s）", theirs);
+    say("已替换 /vendor/etc/fstab.%s", hw);
+    prop_overrides();
+    disable_service("/vendor/etc/init/hw/init.ranchu.rc", "goldfish-logcat");
+    // 下面几个模拟器服务要连主机上的摄像头、基带（modem）、指纹模拟，我们的主机端没有这些服务，
+    // 它们连不上后不睡眠地重试，在手机上实测（v31，6 核，按线程的 top）：
+    //   摄像头 HAL camera.provider.ranchu 86%、指纹 HAL 的 binder 线程 96%、libgoldfish-rild 52%，
+    // 加起来白白占掉两个多核（4 核时更是占了一大半，桌面每帧要多等 20 多 ms 才轮到主线程）。
+    // 摄像头和基带直接禁用（cameraserver、电话服务找不到 HAL 只是没有摄像头和信号）；
+    // 指纹 HAL 是按需启动的（servicemanager 收到请求就拉起，disabled 拦不住），
+    // 所以把指纹功能声明成不可用，system_server 就不启动指纹服务，也就没人去要这个 HAL
+    disable_service("/vendor/etc/init/android.hardware.camera.provider.ranchu.rc", "vendor.camera-provider-ranchu");
+    disable_service("/vendor/etc/init/rild_goldfish.rc", "vendor.ril-daemon");
+    static const char NO_FP[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
+        "    <unavailable-feature name=\"android.hardware.fingerprint\" />\n</permissions>\n";
+    cover_file("/vendor/etc/permissions/android.hardware.fingerprint.xml", "no-fingerprint.xml", NO_FP);
+    // 基带 HAL 停掉以后，vendor 的 VINTF 清单里还声明着 IRadioModem/slot1 等 9 个基带接口。
+    // 电话服务等声明过的服务会一直等（libbinder 每秒重问一次，servicemanager 每次都去拉起，init 每次都找不到），
+    // v32 实测日志每秒刷 3 行、两个进程各被唤醒一次。删掉这些声明，电话服务一问就知道没有基带，不再等
+    strip_hals("/vendor/etc/vintf/manifest.xml", "vendor-manifest.xml", "android.hardware.radio");
+    // 安卓 14 的 init.rc 在 post-fs-data 阶段写死 setprop sys.use_memfd false，会盖掉 build.prop 里的 true。
+    // 不用 memfd 就得有 /dev/ashmem，主线内核没有，system_server 起传感器服务时 FMQ 建不出来直接崩
+    replace_in_rc("/system/etc/init/hw/init.rc", "init.rc", "setprop sys.use_memfd false",
+                  "setprop sys.use_memfd true");
+    // 虚拟机里没有蓝牙（官方模拟器靠宿主的 rootcanal），蓝牙 HAL 起不来，com.android.bluetooth
+    // 断言失败后每 40 秒左右崩一次再重启。把蓝牙功能声明成不可用（handheld_core_hardware.xml 里也声明了，
+    // unavailable-feature 在 SystemConfig 读完所有文件后才删，和顺序无关），system_server 就不启动蓝牙
+    static const char NO_BT[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
+        "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n"
+        "    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n</permissions>\n";
+    cover_file("/vendor/etc/permissions/android.hardware.bluetooth.xml", "no-bluetooth.xml", NO_BT);
+    // 网络：内核的 vector 网卡（eth0）经 App 里的 vmnet 出去。安卓的 EthernetService 只在声明了
+    // android.hardware.ethernet（或 usb.host）功能时才启动，模拟器镜像两个都没有，顺带在这里声明
+    static const char NO_BT_ETH[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
+        "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n"
+        "    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n"
+        "    <feature name=\"android.hardware.ethernet\" />\n</permissions>\n";
+    cover_file("/vendor/etc/permissions/android.hardware.bluetooth_le.xml", "no-bluetooth-le.xml", NO_BT_ETH);
+
+    // 4. 切换根目录（initramfs 不能 pivot_root，用 MS_MOVE + chroot，和 switch_root 一样）
+    umount2("/proc", MNT_DETACH);
+    umount2("/dev", MNT_DETACH);
+    if (chdir(NEWROOT) < 0) die("chdir");
+    if (mount(".", "/", NULL, MS_MOVE, NULL) < 0) die("MS_MOVE 新根");
+    if (chroot(".") < 0) die("chroot");
+    if (chdir("/") < 0) die("chdir /");
+
+    say("交给 /system/bin/init selinux_setup");
+    clearenv();
+    setenv("PATH", "/system/bin:/system/xbin", 1);
+    char *argv[] = {"/system/bin/init", "selinux_setup", NULL};
+    execv(argv[0], argv);
+    die("exec /system/bin/init");
+}

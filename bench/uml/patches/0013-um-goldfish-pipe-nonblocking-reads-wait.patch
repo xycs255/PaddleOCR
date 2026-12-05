@@ -1,0 +1,61 @@
+diff --git a/arch/um/drivers/goldfish_pipe_kern.c b/arch/um/drivers/goldfish_pipe_kern.c
+--- a/arch/um/drivers/goldfish_pipe_kern.c
++++ b/arch/um/drivers/goldfish_pipe_kern.c
+@@ -85,7 +85,6 @@
+  *   wake  gfpiped queued a reply -> the reader took it out with read()
+  *   read  reader found nothing (poll() or a blocking read()) -> it got data,
+  *         i.e. how long it waited for the host (includes the host's work)
+- * The gfxstream guest libraries read with O_NONBLOCK and poll(), so both
+  * "wake" and "read" are taken where the data is actually consumed.
+  *   tx    a write waiting for room in the host socket
+  */
+@@ -136,6 +135,22 @@
+ 
+ /* gfpipe_rt=0: leave gfpiped a normal task (for comparison) */
+ static bool gf_rt = true;
++
++/*
++ * The gfxstream guest library opens the graphics pipes O_NONBLOCK and, when a
++ * read returns EAGAIN, simply calls read() again (QemuPipeStream: "if
++ * (qemu_pipe_try_again(...)) continue"). With a real goldfish pipe the host
++ * usually answers before the guest asks; here the reply comes from another
++ * process over a socket, so RenderThread spins on read() system calls -- very
++ * expensive under UML -- for the whole round trip, stealing a virtual CPU from
++ * the threads that should run meanwhile. So by default a read with nothing to
++ * read sleeps until data arrives, exactly like a blocking read. Every guest
++ * user retries until it gets data anyway. Boot with gfpipe_nonblock_wait=0
++ * for the old EAGAIN behaviour; /proc/gfpipe_stats counts the EAGAINs.
++ */
++static bool gf_nb_wait = true;
++core_param(gfpipe_nonblock_wait, gf_nb_wait, bool, 0444);
++static atomic64_t gf_eagain;
+ core_param(gfpipe_rt, gf_rt, bool, 0444);
+ 
+ static const char *const gf_fine_names[6] = { "<0.1ms", "<0.3ms", "<1ms", "<3ms", "<10ms", ">=10ms" };
+@@ -159,6 +174,8 @@
+ static int gf_stats_show(struct seq_file *m, void *v)
+ {
+ 	seq_printf(m, "gfpiped realtime: %s\n", gf_rt ? "yes" : "no");
++	seq_printf(m, "nonblocking reads wait: %s, EAGAIN returned: %lld\n",
++		   gf_nb_wait ? "yes" : "no", atomic64_read(&gf_eagain));
+ 	gf_hist_show(m, "rx", &gf_h_rx, gf_fine_names);
+ 	gf_hist_show(m, "wake", &gf_h_wake, gf_fine_names);
+ 	gf_hist_show(m, "read", &gf_h_read, gf_coarse_names);
+@@ -175,6 +192,7 @@
+ {
+ 	int i, j;
+ 
++	atomic64_set(&gf_eagain, 0);
+ 	for (i = 0; i < 4; i++) {
+ 		atomic64_set(&gf_hists[i]->n, 0);
+ 		atomic64_set(&gf_hists[i]->sum, 0);
+@@ -540,7 +558,8 @@
+ 				done = -EIO;
+ 				break;
+ 			}
+-			if (file->f_flags & O_NONBLOCK) {
++			if ((file->f_flags & O_NONBLOCK) && !gf_nb_wait) {
++				atomic64_inc(&gf_eagain);
+ 				done = -EAGAIN;
+ 				break;
+ 			}
