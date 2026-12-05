@@ -85,6 +85,15 @@ ls -l "$OUT/linux-android-$flavor$sfx"
 # LKM：各家 KernelSU 的 kernelsu.ko（树外模块，见 ksu/family.sh）→ ../.work/ksu-<flavor>/kernelsu-<家族>.ko
 if [ "${KSU:-1}" = lkm ]; then
   mkdir -p "$OUT/ksu-$flavor"
+  # Nova 的 preinit（init 第二阶段之前跑模块的 preinit 动作）要编一个客户机用户态小程序，
+  # 它按 $B/usr/include 的内核头文件编；UML 不能 headers_install，客户机是 arm64，就按 arm64 导出同一份源码的头文件
+  if [ ! -f "$B/usr/include/linux/unistd.h" ]; then
+    make -C "$SRC" O="$B-uapi" ARCH=arm64 LLVM="$llvm" headers -s   # headers_install 要 rsync，这里自己拷
+    mkdir -p "$B/usr"
+    rm -rf "$B/usr/include"
+    cp -r "$B-uapi/usr/include" "$B/usr/include"
+    find "$B/usr/include" -name '.*' -type f -delete
+  fi
   for fam in ${KSU_FAMILIES:-official nova}; do
     "$HERE/ksu/family.sh" "$fam" "$SRC" "$B" "${UML_WORK:-$UML/.work}" "$OUT/ksu-$flavor/kernelsu-$fam.ko" \
       ARCH=um SUBARCH=arm64 LLVM="$llvm" CLANG_TARGET_FLAGS_arm64="$triple" "$STUB" "${VER[@]}" -j"$(nproc)"

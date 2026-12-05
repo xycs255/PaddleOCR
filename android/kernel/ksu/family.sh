@@ -35,7 +35,7 @@ cp -r "$K/kernel" "$M"
 rm -rf "$M/tools" "$M/include/uapi"
 cp -r "$K/uapi" "$M/include/uapi"          # 原来是指向 ../../uapi 的软链接
 mv "$M/include/arch.h" "$M/include/ksu_arch.h"
-grep -rl '"arch.h"' "$M" | xargs sed -i 's/"arch.h"/"ksu_arch.h"/'
+grep -rl --exclude-dir=nolibc '"arch.h"' "$M" | xargs sed -i 's/"arch.h"/"ksu_arch.h"/'
 patch -s -p1 -d "$M" < "$HERE/$PATCH"
 if [ -n "${EXTRA:-}" ]; then patch -s -p1 -d "$M" < "$HERE/$EXTRA"; fi
 
