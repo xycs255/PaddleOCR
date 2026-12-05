@@ -14,7 +14,7 @@
 #include <linux/module.h>
 #include <linux/kallsyms.h>
 #include <linux/random.h>
-#include <linux/panic.h>
+#include <linux/memblock.h>
 #include <linux/execmem.h>
 #include <linux/sched.h>
 #include <linux/sched/task.h>
@@ -240,15 +240,29 @@ static const char *const kpuml_name_pairs[] = {
 };
 
 /*
- * 栈保护：真机 arm64 内核（GKI 开 CONFIG_STACKPROTECTOR_STRONG）有全局的 __stack_chk_guard 和 __stack_chk_fail，
- * 默认参数（比如 Ubuntu 的 gcc）编的 KPM 会引用它们。UML 内核没开栈保护，这两个名字在内核里没有
- * （链 bionic 时查到的是 libc 自己的），这里给 KPM 一份和真机一样语义的。
+ * 栈保护：真机 arm64 内核（GKI 开 CONFIG_STACKPROTECTOR_STRONG）有 __stack_chk_guard 和 __stack_chk_fail，
+ * 默认参数（比如 Ubuntu 的 gcc）编的 KPM 会引用它们。KP 加载 KPM 时只在 KP 自己导出的符号里找，
+ * 所以这两个放在 KP 里（kpside/uml_start.c 定义并导出），守卫值在这里开机随机。
  */
-static unsigned long kpuml_stack_chk_guard;
+extern unsigned long kpumlkp___stack_chk_guard;
 
-static void __noreturn kpuml_stack_chk_fail(void)
+/*
+ * KP 的内存池（KPM 代码、钩子跳板都在里面）。KPM 用 BL（±128MB）直接调 KP 导出的函数，
+ * 真机上 KP 的内存紧挨着内核；UML 的模块区（vmalloc）在物理内存后面，离内核代码好几 GB，
+ * 会报 "overflow in relocation type 283"。所以开机时（setup_arch 里，物理内存刚建好）
+ * 从紧挨内核的低端物理内存里预留一块。UML 的物理内存整段按可读写可执行映射，能直接放代码。
+ */
+#define KPUML_POOL_REACH (96UL << 20)
+static void *kpuml_early_pool;
+
+void __init kpuml_reserve_pool(void);
+void __init kpuml_reserve_pool(void)
 {
-	panic("stack-protector: KPM stack is corrupted in: %pB\n", __builtin_return_address(0));
+	phys_addr_t p = memblock_phys_alloc_range(KPUML_POOL_SIZE, PAGE_SIZE, 0,
+						 __pa(_text) + KPUML_POOL_REACH);
+
+	if (p)
+		kpuml_early_pool = __va(p);
 }
 
 static unsigned long kpuml_lookup_name(const char *name)
@@ -257,10 +271,6 @@ static unsigned long kpuml_lookup_name(const char *name)
 	unsigned long addr, k;
 	int i;
 
-	if (name && !strcmp(name, "__stack_chk_guard"))
-		return (unsigned long)&kpuml_stack_chk_guard;
-	if (name && !strcmp(name, "__stack_chk_fail"))
-		return (unsigned long)kpuml_stack_chk_fail;
 	addr = kallsyms_lookup_name(name);
 
 	if (!addr || !name || strlen(name) + sizeof("kernel_") > sizeof(alt))
@@ -294,7 +304,7 @@ static int __init kpuml_init(void)
 
 	o->abi_version = KPUML_ABI_VERSION;
 	o->kver = LINUX_VERSION_CODE;
-	kpuml_stack_chk_guard = get_random_long();
+	kpumlkp___stack_chk_guard = get_random_long();
 	o->kallsyms_lookup_name = kpuml_lookup_name;
 	o->kallsyms_on_each_symbol = kallsyms_on_each_symbol;
 	o->printk = (void (*)(const char *, ...))(void *)_printk; /* _printk 返回 int，KP 那边当 void 用 */
@@ -306,7 +316,11 @@ static int __init kpuml_init(void)
 	o->patch_text = kpuml_patch_text;
 	o->flush_icache = kpuml_flush_icache;
 
-	o->pool = execmem_alloc_rw(EXECMEM_MODULE_TEXT, KPUML_POOL_SIZE);
+	o->pool = kpuml_early_pool;
+	if (!o->pool) {
+		pr_warn("kpuml: no low memory near the kernel, KPM calls into KP may not reach\n");
+		o->pool = execmem_alloc_rw(EXECMEM_MODULE_TEXT, KPUML_POOL_SIZE);
+	}
 	if (!o->pool) {
 		pr_err("kpuml: no memory for KernelPatch\n");
 		return -ENOMEM;

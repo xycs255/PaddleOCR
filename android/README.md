@@ -258,8 +258,12 @@ KernelPatch 原本是贴在真 arm64 内核镜像上的。这里把它不依赖 
 - 手机版内核链的是 bionic，和 libc 重名的内核函数被改名成 `kernel_<名>`（`arch/arm64/um/bionic-syms.redef`），
   不带前缀的是 bionic 的。KP 和 KPM 按名字找内核函数（比如 `snprintf`）时先找 `kernel_<名>`，
   否则会调到 libc 的版本（v55 在手机上就是这样崩的，见下面 v56）。
-- 真内核开了栈保护（`CONFIG_STACKPROTECTOR_STRONG`），有 `__stack_chk_guard` / `__stack_chk_fail`，用默认编译选项编的 KPM 会用到；
-  UML 内核没有，`kpuml.c` 查符号时直接给出这两个（守卫值开机随机）。
+- KP 加载 KPM 时只在 KP 自己导出的符号里找（不查内核 kallsyms）。真内核开了栈保护（`CONFIG_STACKPROTECTOR_STRONG`），
+  用默认编译选项编的 KPM 会引用 `__stack_chk_guard` / `__stack_chk_fail`，这里由 KP 定义并导出（`kpside/uml_start.c`），
+  守卫值由 `kpuml.c` 开机随机填。
+- KPM 用 BL（只能跳 ±128MB）直接调 KP 导出的函数，真机上 KP 的内存紧挨内核。UML 的模块区（vmalloc）在物理内存后面，
+  离内核代码好几 GB，会报 `overflow in relocation type 283`。所以 KP 的 8MB 内存池在 `setup_arch` 里物理内存刚建好时
+  从紧挨内核的低端物理内存预留（`kpuml_reserve_pool`，`kp/setup.sh` 往 `um_arch.c` 挂一行）。UML 的物理内存整段可执行。
 - KP 的 `setup_header`（版本、编译时间）原来是贴镜像时写进去的，UML 上在 `uml_start.c` 里开机填好，`ksud kpm version` 才有日期。
 - KP 的模块加载器不支持 GOT 重定位（上游也一样），KPM 要用 `-fno-pic -fno-pie` 编（`kernel/kp/build-demos.sh` 已加）。
   自己编 KPM 时如果加载报 `unsupported RELA relocation: 311`，就是少了这两个选项。
@@ -446,4 +450,9 @@ v56 手机上 KPM 页加载示例模块失败，日志里三个问题：
 - `KP E unknown symbol: __stack_chk_guard / __stack_chk_fail`：UML 内核没有栈保护符号，现在由 `kpuml.c` 提供。
 - `unsupported RELA relocation: 311`：示例 KPM 按默认的 PIE 编译，带 GOT 重定位，KP 加载器不支持；改成 `-fno-pic -fno-pie`。
 - `ksud kpm version` 显示 `3584 ((efault))`：`setup_header` 是空的，现在开机填好版本和编译时间。
+
+### v58：v57 的 KPM 还是加载不了
+
+- 栈保护符号还是 `unknown symbol`：v57 加在了内核符号查找里，但 KP 加载 KPM 只查 KP 自己的导出表。改成 KP 自己定义并导出。
+- kconfig 示例报 `overflow in relocation type 283`：KP 内存池离内核太远，BL 够不着。改成开机从紧挨内核的物理内存预留。
 

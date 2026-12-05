@@ -46,6 +46,24 @@ static setup_header_t uml_setup_header;
 setup_header_t *setup_header = &uml_setup_header;
 KP_EXPORT_SYMBOL(setup_header);
 
+/*
+ * 栈保护符号，给默认开了栈保护编译的 KPM 用（真机内核有，UML 内核没有）。
+ * KP 加载 KPM 时只查 KP 自己导出的符号，所以定义在这里；守卫值由内核侧 kpuml.c 开机随机填。
+ */
+unsigned long __stack_chk_guard;
+KP_EXPORT_SYMBOL(__stack_chk_guard);
+
+void __stack_chk_fail(void);
+void __stack_chk_fail(void)
+{
+    void (*kpanic)(const char *, ...) = (void (*)(const char *, ...))kallsyms_lookup_name("panic");
+    logke("stack-protector: KPM stack is corrupted in: %llx\n", (unsigned long long)__builtin_return_address(0));
+    if (kpanic) kpanic("stack-protector: KPM stack is corrupted in: %pB\n", __builtin_return_address(0));
+    for (;;)
+        ;
+}
+KP_EXPORT_SYMBOL(__stack_chk_fail);
+
 int (*kallsyms_on_each_symbol)(int (*fn)(void *data, const char *name, struct module *module, unsigned long addr),
                                void *data) = 0;
 KP_EXPORT_SYMBOL(kallsyms_on_each_symbol);
