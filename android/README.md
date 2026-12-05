@@ -350,3 +350,10 @@ init 每次 exec、setresuid 都被 KSU 截到；自检程序 `ksutest` 普通�
 
 手机上试：开机后在虚拟机里用浏览器从 KernelSU 的 GitHub Releases 下载管理器 v3.3.1 安装，打开应显示「工作中」、
 版本 32680（内置模式，不是 LKM）。管理器必须是官方发布的那个（内核按签名认管理器）。
+
+### v49：导入 APK
+
+开机完成后点「导入 APK」，用系统的文件选择器选手机上的 APK，就装进虚拟机：
+App 把文件拷进自己的 `files/vmshare/`，虚拟机里用 hostfs 挂到 `/mnt/vmshare`，再 `pm install`，装完删掉副本。
+内核参数 `hostfs=<files/vmshare>` 把虚拟机能挂的主机路径限定在这个目录里。只支持单个 APK（.xapk/.apks 拆分包不行）。
+云端测试：`SHARE=<目录> tools/qemu-test.sh …` 用同一个机制。

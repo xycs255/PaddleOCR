@@ -36,6 +36,8 @@ cp "$KERNEL" "$D/linux" && cp "$W/vinit.cpio" "$D/"
 for p in system vendor product system_ext system_dlkm; do ln "$IMG/$p.img" "$D/$p.img" 2>/dev/null || cp "$IMG/$p.img" "$D/"; done
 # userdata 和手机上一样是全零的空文件，由安卓的 fs_mgr 第一次启动时格式化（fstab 里的 formattable）；没有 metadata 盘
 truncate -s 4G "$D/userdata.img"
+# SHARE=<目录>：拷到工作盘的 /w/share，内核参数加 hostfs=/w/share（和手机 App 的「导入 APK」同一个机制）
+if [ -n "${SHARE:-}" ]; then cp -r "$SHARE" "$D/share"; EXTRA="hostfs=/w/share $EXTRA"; fi
 cat > "$D/run.sh" <<RUN
 #!/bin/sh
 cd /w

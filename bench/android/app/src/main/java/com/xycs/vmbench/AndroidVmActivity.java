@@ -90,6 +90,14 @@ public class AndroidVmActivity extends Activity {
    */
   private boolean autoSwipe = true;
   private Button autoBtn;
+  // 导入 APK：手机上选的 APK 拷进这个目录，虚拟机里用 hostfs 挂到 /mnt/vmshare 再 pm install。
+  // 内核参数 hostfs=<这个目录> 把虚拟机能挂的主机路径限定在这里，看不到 App 的其他文件
+  private static final int REQ_IMPORT_APK = 42;
+  private static final String IMPORT_NAME = "import.apk";
+  private static final String IMPORT_MARK = "==导入结束==";
+  private Button importBtn;
+  private volatile boolean importing;
+  private volatile int importSeq;
   private volatile boolean swiping;
   private Writer logFile;
 
@@ -105,7 +113,7 @@ public class AndroidVmActivity extends Activity {
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
     TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 48");
+    title.setText("虚拟安卓（Android 14）· 版本 49");
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -114,7 +122,8 @@ public class AndroidVmActivity extends Activity {
     hint.setText("第一次先点「下载系统」：从 Google 官方下载 Android 14 模拟器镜像（705 MB），手机上拆包后约占 1.5 GB。\n"
         + "启动前请在 开发者选项 里打开「停用子进程限制」（Disable child process restrictions）："
         + "虚拟机里每个进程在手机上都是这个 App 的一个子进程，安卓默认超过 32 个就会被系统杀掉。\n"
-        + "启动时请插电、别锁屏、别切走。启动后可在下面输入框敲命令（例如 getprop sys.boot_completed），结束后点「分享日志」发过来。");
+        + "启动时请插电、别锁屏、别切走。启动后可在下面输入框敲命令（例如 getprop sys.boot_completed），结束后点「分享日志」发过来。\n"
+        + "开机完成后点「导入 APK」可以把手机上的 APK 装进虚拟机（单个 APK；.xapk/.apks 这类拆分包装不了）。");
     hint.setTextSize(13);
     hint.setPadding(0, dp(4), 0, dp(8));
     root.addView(hint);
@@ -205,6 +214,10 @@ public class AndroidVmActivity extends Activity {
     send.setText("发送");
     send.setAllCaps(false);
     row3.addView(send);
+    importBtn = new Button(this);
+    importBtn.setText("导入 APK");
+    importBtn.setAllCaps(false);
+    row3.addView(importBtn);
     root.addView(row3);
     setContentView(root);
 
@@ -232,6 +245,7 @@ public class AndroidVmActivity extends Activity {
     });
     view.setOnClickListener(v -> showScreen(screenBox.getVisibility() != android.view.View.VISIBLE));
     send.setOnClickListener(v -> sendCommand());
+    importBtn.setOnClickListener(v -> pickApk());
     input.setOnEditorActionListener((v, id, ev) -> {
       sendCommand();
       return true;
@@ -406,12 +420,13 @@ public class AndroidVmActivity extends Activity {
       ui.post(() -> {
         vm = null;
         console = null;
+        if (importing) importDone("导入 APK：虚拟机已停止，没装完");
         if (stage < STAGES.length - 1)
           showStatus("虚拟机已结束，停在：" + STAGES[stage][1] + "（把日志分享过来）", 0xFFF8D7DA);
         busy = false;
         append(e);
         appendGfxLog();
-        append("App 版本 48，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        append("App 版本 49，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
             + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE);
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -537,6 +552,7 @@ public class AndroidVmActivity extends Activity {
         "printk.devkmsg=on",
         "con=null",
         "con0=fd:0,fd:1",
+        "hostfs=" + shareDir().getPath(),
         "seccomp=on",
         // 屏幕密度：模拟器镜像里没设，安卓按 160 算，720 像素宽就成了 720dp 的「平板」，
         // 桌面显示任务栏、没有导航栏，界面也小。720×1280 用 320（xhdpi，360dp 宽，和模拟器同尺寸的配置一样）
@@ -594,6 +610,7 @@ public class AndroidVmActivity extends Activity {
           swipeStart = null;
           ui.post(go);
         }
+        if (importing) checkImport(line);
         if (line.contains("avc:  denied")) continue;
         post(l);
       }
@@ -950,6 +967,117 @@ public class AndroidVmActivity extends Activity {
       showScreen(false);
       Toast.makeText(this, "可以停手了，正在整理结果（约 10 秒，开了跟踪要再多等半分钟到一分钟），看到「==流畅度结束==」再分享日志", Toast.LENGTH_LONG).show();
     }, MEASURE_SEC * 1000L);
+  }
+
+  private File shareDir() {
+    File d = new File(getFilesDir(), "vmshare");
+    d.mkdirs();
+    return d;
+  }
+
+  /** 「导入 APK」：先在手机上选文件（系统的文件选择器），选好后在 onActivityResult 里拷进共享目录再安装 */
+  private void pickApk() {
+    if (console == null || stage < STAGES.length - 1) {
+      Toast.makeText(this, "等安卓启动完成再导入", Toast.LENGTH_SHORT).show();
+      return;
+    }
+    if (importing) {
+      Toast.makeText(this, "上一个还在安装", Toast.LENGTH_SHORT).show();
+      return;
+    }
+    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+    i.addCategory(Intent.CATEGORY_OPENABLE);
+    // 有的文件管理器把 APK 标成 octet-stream，所以不按类型过滤，选完再看文件头
+    i.setType("*/*");
+    i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"application/vnd.android.package-archive", "application/octet-stream", "*/*"});
+    try {
+      startActivityForResult(i, REQ_IMPORT_APK);
+    } catch (Exception e) {
+      Toast.makeText(this, "打不开文件选择器：" + e.getMessage(), Toast.LENGTH_LONG).show();
+    }
+  }
+
+  @Override
+  protected void onActivityResult(int req, int res, Intent data) {
+    super.onActivityResult(req, res, data);
+    if (req != REQ_IMPORT_APK || res != RESULT_OK || data == null || data.getData() == null) return;
+    android.net.Uri uri = data.getData();
+    String name = displayName(uri);
+    importing = true;
+    importBtn.setEnabled(false);
+    importBtn.setText("安装中");
+    new Thread(() -> {
+      File dst = new File(shareDir(), IMPORT_NAME);
+      long n = 0;
+      byte[] head = new byte[4];
+      try (java.io.InputStream in = getContentResolver().openInputStream(uri);
+           java.io.OutputStream o = new java.io.FileOutputStream(dst)) {
+        if (in == null) throw new IOException("读不到文件");
+        byte[] buf = new byte[1 << 16];
+        int r;
+        while ((r = in.read(buf)) > 0) {
+          if (n < 4) System.arraycopy(buf, 0, head, (int) n, (int) Math.min(4 - n, r));
+          o.write(buf, 0, r);
+          n += r;
+        }
+      } catch (Exception e) {
+        dst.delete();
+        importDone("导入失败：拷贝文件出错（" + e.getMessage() + "）");
+        return;
+      }
+      // APK 就是 zip，文件头是 PK\3\4；.xapk/.apks 这类拆分包也是 zip，但 pm install 装不了
+      if (head[0] != 'P' || head[1] != 'K') {
+        dst.delete();
+        importDone("导入失败：「" + name + "」不是 APK");
+        return;
+      }
+      dst.setReadable(true, false);
+      post(String.format(Locale.ROOT, "导入 APK：%s（%.1f MB），在虚拟机里安装……", name, n / 1048576.0));
+      writeLog("导入 APK：" + name + "（" + n + " 字节）");
+      // 虚拟机里：挂共享目录（只挂一次），装，装完删掉主机上的副本。$(echo 结束) 让控制台回显的命令行本身不含结束标记
+      send("su 0 sh -c 'mkdir -p /mnt/vmshare; grep -q \" /mnt/vmshare hostfs \" /proc/mounts || mount -t hostfs none /mnt/vmshare; "
+          + "pm install -r /mnt/vmshare/" + IMPORT_NAME + "; rm -f /mnt/vmshare/" + IMPORT_NAME + "'; echo ==导入$(echo 结束)==");
+      // 万一没看到结束标记（比如控制台卡住），3 分钟后按钮恢复
+      int seq = importSeq;
+      ui.postDelayed(() -> {
+        if (importing && importSeq == seq) importDone("导入：3 分钟没等到结果，看日志里 pm install 的输出");
+      }, 180000);
+    }, "import-apk").start();
+  }
+
+  /** 控制台输出里找 pm install 的结果 */
+  private void checkImport(String line) {
+    String l = line.trim();
+    if (l.startsWith("Success")) {
+      importDone("导入 APK：安装成功");
+    } else if (l.startsWith("Failure") || l.startsWith("Error:") || l.contains("Exception occurred")) {
+      importDone("导入 APK：安装失败（" + l + "）");
+    } else if (l.contains(IMPORT_MARK) && !l.contains("$(echo")) {
+      importDone("导入 APK：结束，没看到 pm install 的结果，看日志");
+    }
+  }
+
+  private void importDone(String msg) {
+    if (!importing) return;
+    importing = false;
+    importSeq++;
+    post(msg);
+    writeLog(msg);
+    ui.post(() -> {
+      importBtn.setEnabled(true);
+      importBtn.setText("导入 APK");
+      Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+    });
+  }
+
+  private String displayName(android.net.Uri uri) {
+    try (android.database.Cursor c = getContentResolver().query(uri,
+        new String[] {android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+      if (c != null && c.moveToFirst() && !c.isNull(0)) return c.getString(0);
+    } catch (Exception ignored) {
+    }
+    String s = uri.getLastPathSegment();
+    return s != null ? s : "APK";
   }
 
   private void send(String cmd) {
