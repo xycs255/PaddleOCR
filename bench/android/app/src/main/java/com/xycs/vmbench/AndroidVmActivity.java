@@ -1159,8 +1159,9 @@ public class AndroidVmActivity extends Activity {
             + "Download/KernelSU/init_boot.img → 修补，生成 Download/kernelsu_patched_….img。\n"
             + "4. 「KSU」→②：刷入并重启。开机后管理器里显示「工作中 · LKM」。\n\n"
             + "省事的做法：装好管理器后直接「KSU」→「一键安装」，用管理器自己的 ksud 修补并刷入（和上面效果一样）。\n\n"
-            + "注意：管理器里的「直接安装」在这个内核上会报 only support GKI kernel（ksud 按内核版本号第三位判断，7.2.0 过不了），"
-            + "所以更新 KernelSU 也用上面的办法。换另一家的管理器时，按同样的步骤刷对应的 .ko。\n"
+            + "也可以用管理器自己的「直接安装」：安装 → 「选择 LKM」选对应的 .ko → 「直接安装」，装完在管理器里重启。"
+            + "不选 .ko 的话管理器会用它自带的 GKI 版 .ko，在这个内核上加载不了（开机正常，只是 KernelSU 不工作）。"
+            + "换另一家的管理器时，按同样的步骤刷对应的 .ko。\n"
             + "装坏了开不了机：「KSU」→「恢复原厂 init_boot」。")
         .setPositiveButton("知道了", null)
         .show();

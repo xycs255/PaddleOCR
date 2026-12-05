@@ -39,6 +39,11 @@ if [ "${KSU:-1}" = 1 ]; then
   KSUVER=("$("$HERE/ksu/setup.sh" "$SRC" "${UML_WORK:-$UML/.work}")")
 fi
 
+# KernelPatch（SukiSU 的 KPM 要它）：LKM 模式下编进内核，见 kp/setup.sh
+if [ "${KSU:-1}" = lkm ]; then
+  "$HERE/kp/setup.sh" "$SRC" "${UML_WORK:-$UML/.work}"
+fi
+
 frags="$HERE/android.config"
 case "$flavor" in
   glibc)  triple=aarch64-linux-gnu; llvm=1; strip=llvm-strip ;;
@@ -48,14 +53,21 @@ case "$flavor" in
 esac
 case "${KSU:-1}" in
   1)   frags="$frags $HERE/ksu/ksu.config" ;;   # 编进内核
-  lkm) frags="$frags $HERE/ksu/lkm.config" ;;   # 编成 kernelsu.ko
+  lkm) frags="$frags $HERE/ksu/lkm.config $HERE/kp/kp.config" ;;   # 编成 kernelsu.ko；内核带 KernelPatch
 esac
 sfx=""; [ "${KSU:-1}" = lkm ] && sfx=-lkm
 B="${UML_WORK:-$UML/.work}/android-$flavor$sfx"
-kmake() { make -C "$SRC" O="$B" ARCH=um SUBARCH=arm64 LLVM="$llvm" CLANG_TARGET_FLAGS_arm64="$triple" "$STUB" "${KSUVER[@]}" "$@"; }
+# 内核版本号：7.2.99-rc4-android14-vm。
+#   SUBLEVEL 99：KernelSU 的 ksud「直接安装」先查内核是不是 GKI（版本号第三段 > 5，或 5.10+），
+#     7.2.0 过不了；第三段只影响版本号字符串和 LINUX_VERSION_CODE 的最低一档，内核代码不看它。
+#   -android14：管理器按 androidNN-主.次 解析 KMI（得到 android14-7.2），和虚拟机里的安卓版本对应。
+#   LOCALVERSION= 并关掉 LOCALVERSION_AUTO：不带 -gXXXX-dirty（源码树打了补丁总是 dirty）。
+VER=(SUBLEVEL=99 LOCALVERSION=)
+kmake() { make -C "$SRC" O="$B" ARCH=um SUBARCH=arm64 LLVM="$llvm" CLANG_TARGET_FLAGS_arm64="$triple" "$STUB" "${VER[@]}" "${KSUVER[@]}" "$@"; }
 
 kmake defconfig >/dev/null
 "$SRC/scripts/kconfig/merge_config.sh" -m -O "$B" "$B/.config" $frags >/dev/null
+"$SRC/scripts/config" --file "$B/.config" -d LOCALVERSION_AUTO --set-str LOCALVERSION "-android14-vm"
 [ "$flavor" = bionic ] && "$SRC/scripts/config" --file "$B/.config" -e STATIC_LINK
 kmake olddefconfig >/dev/null
 
@@ -75,7 +87,7 @@ if [ "${KSU:-1}" = lkm ]; then
   mkdir -p "$OUT/ksu-$flavor"
   for fam in ${KSU_FAMILIES:-official nova}; do
     "$HERE/ksu/family.sh" "$fam" "$SRC" "$B" "${UML_WORK:-$UML/.work}" "$OUT/ksu-$flavor/kernelsu-$fam.ko" \
-      ARCH=um SUBARCH=arm64 LLVM="$llvm" CLANG_TARGET_FLAGS_arm64="$triple" "$STUB" -j"$(nproc)"
+      ARCH=um SUBARCH=arm64 LLVM="$llvm" CLANG_TARGET_FLAGS_arm64="$triple" "$STUB" "${VER[@]}" -j"$(nproc)"
     "$strip" --strip-debug "$OUT/ksu-$flavor/kernelsu-$fam.ko"
   done
   ls -l "$OUT/ksu-$flavor"

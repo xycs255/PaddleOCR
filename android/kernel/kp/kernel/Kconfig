@@ -1,0 +1,8 @@
+config KPUML
+	bool "KernelPatch KPM support (UML arm64)"
+	depends on UML && UML_ARM64 && KALLSYMS_ALL && MODULES
+	default n
+	help
+	  Build SukiSU's KernelPatch fork into the UML kernel so SukiSU managers can load KPM
+	  modules. KP itself is compiled separately with its own headers (android/kernel/kp/build-blob.sh)
+	  and linked in as kp_blob.o.

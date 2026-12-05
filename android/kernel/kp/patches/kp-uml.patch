@@ -1,0 +1,121 @@
+diff --git a/kernel/include/cache.h b/kernel/include/cache.h
+index a3316df..9ad7bba 100644
+--- a/kernel/include/cache.h
++++ b/kernel/include/cache.h
+@@ -23,6 +23,17 @@ static inline void __flush_dcache_area(void *addr, size_t len)
+ 
+ void flush_icache_range(unsigned long start, unsigned long end);
+ 
++#elif defined(KPUML) /* UML：ic iallu 是特权指令，按地址范围刷（见 kpside/uml_start.c） */
++void kpuml_flush_icache_all(void);
++static inline void local_flush_icache_all(void)
++{
++    kpuml_flush_icache_all();
++}
++static inline void flush_icache_all(void)
++{
++    kpuml_flush_icache_all();
++}
++void flush_icache_range(unsigned long start, unsigned long end);
+ #else /* ARM64 */
+ 
+ static inline void local_flush_icache_all(void)
+diff --git a/kernel/linux/arch/arm64/include/asm/current.h b/kernel/linux/arch/arm64/include/asm/current.h
+index 5fb63fa..6e8396a 100644
+--- a/kernel/linux/arch/arm64/include/asm/current.h
++++ b/kernel/linux/arch/arm64/include/asm/current.h
+@@ -37,14 +37,26 @@ static inline struct thread_info *current_thread_info_sp_el0()
+     return (struct thread_info *)current_sp_el0;
+ }
+ 
++#ifdef KPUML
++/* UML：内核跑在宿主用户态，读不了 sp_el0；current 由内核那边给（见 kpside/uml_start.c） */
++struct task_struct *kpuml_get_current(void);
++void kpuml_set_current(struct task_struct *task);
++#endif
++
+ static inline struct thread_info *current_thread_info()
+ {
++#ifdef KPUML
++    return (struct thread_info *)kpuml_get_current(); /* THREAD_INFO_IN_TASK：thread_info 在 task 开头 */
++#endif
+     if (thread_info_in_task || sp_el0_is_thread_info) return (struct thread_info *)current_sp_el0();
+     return current_thread_info_sp();
+ }
+ 
+ static inline struct task_struct *get_current()
+ {
++#ifdef KPUML
++    return kpuml_get_current();
++#endif
+     if (likely(sp_el0_is_current)) {
+         uint64_t sp_el0;
+         asm volatile("mrs %0, sp_el0" : "=r"(sp_el0));
+@@ -101,6 +113,11 @@ static inline struct thread_info *get_task_thread_info(const struct task_struct
+ 
+ static inline const struct task_struct *override_current(struct task_struct *task)
+ {
++#ifdef KPUML
++    struct task_struct *prev = kpuml_get_current();
++    kpuml_set_current(task);
++    return prev;
++#endif
+     if (sp_el0_is_current) {
+         uint64_t sp_el0;
+         asm volatile("mrs %0, sp_el0" : "=r"(sp_el0));
+@@ -115,6 +132,10 @@ static inline const struct task_struct *override_current(struct task_struct *tas
+ 
+ static inline void revert_current(const struct task_struct *old)
+ {
++#ifdef KPUML
++    kpuml_set_current((struct task_struct *)old);
++    return;
++#endif
+     if (sp_el0_is_current) {
+         asm volatile("msr sp_el0, %0" ::"r"(old));
+         return;
+diff --git a/kernel/patch/common/kp_spinlock.c b/kernel/patch/common/kp_spinlock.c
+index 6602daa..b8678bb 100644
+--- a/kernel/patch/common/kp_spinlock.c
++++ b/kernel/patch/common/kp_spinlock.c
+@@ -9,6 +9,13 @@ static inline bool kp_native_spin_irq_pair_available(void)
+     return kfunc(_raw_spin_lock_irqsave) && kfunc(_raw_spin_unlock_irqrestore);
+ }
+ 
++#ifdef KPUML
++/* UML：DAIF 是特权寄存器，关「中断」= 挡住宿主信号，由内核那边做 */
++unsigned long kpuml_irq_save(void);
++void kpuml_irq_restore(unsigned long flags);
++#define kp_local_irq_save kpuml_irq_save
++#define kp_local_irq_restore kpuml_irq_restore
++#else
+ static inline unsigned long kp_local_irq_save(void)
+ {
+     unsigned long flags;
+@@ -25,6 +32,7 @@ static inline void kp_local_irq_restore(unsigned long flags)
+ {
+     asm volatile("msr daif, %0" : : "r"(flags) : "memory");
+ }
++#endif
+ 
+ static inline void kp_local_raw_spin_lock(raw_spinlock_t *lock)
+ {
+diff --git a/kernel/patch/module/module.c b/kernel/patch/module/module.c
+index 88ee768..123a210 100644
+--- a/kernel/patch/module/module.c
++++ b/kernel/patch/module/module.c
+@@ -500,6 +500,14 @@ long load_module_ex(const void *data, int len, const char *args, const char *eve
+         goto free;
+     }
+ 
++#ifdef KPUML
++    /* UML：模块代码里内联的特权指令（读 sp_el0 取 current、DAIF、ic iallu……）改成等价的跳板 */
++    extern int kpuml_fixup_module_text(struct module *mod);
++    if ((rc = kpuml_fixup_module_text(mod))) {
++        set_load_error(info, "module uses privileged instructions that cannot run on UML");
++        goto free;
++    }
++#endif
+     flush_icache_all();
+ 
+     rc = (*mod->init)(mod->args, event, reserved);
