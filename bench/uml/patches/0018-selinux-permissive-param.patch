@@ -1,0 +1,41 @@
+diff --git a/security/selinux/selinuxfs.c b/security/selinux/selinuxfs.c
+index 5aaaf6941..0f7c2aa12 100644
+--- a/security/selinux/selinuxfs.c
++++ b/security/selinux/selinuxfs.c
+@@ -128,6 +128,25 @@ static ssize_t sel_read_enforce(struct file *filp, char __user *buf,
+ 	return simple_read_from_buffer(buf, count, ppos, tmpbuf, length);
+ }
+ 
++/*
++ * selinux_permissive=1 on the kernel command line keeps SELinux permissive
++ * for the whole boot: a write asking for enforcing mode is accepted and
++ * ignored.
++ *
++ * Android's init decides the mode itself. On a "user" build it ignores
++ * androidboot.selinux=permissive and writes 1 to /sys/fs/selinux/enforce,
++ * so a virtual machine booting someone's user-build system image cannot
++ * choose permissive the way it can on userdebug. Booting with
++ * enforcing=0 does not help either, because init's write comes later.
++ */
++static bool selinux_force_permissive __ro_after_init;
++
++static int __init selinux_force_permissive_setup(char *str)
++{
++	return kstrtobool(str, &selinux_force_permissive) == 0;
++}
++__setup("selinux_permissive=", selinux_force_permissive_setup);
++
+ #ifdef CONFIG_SECURITY_SELINUX_DEVELOP
+ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
+ 				 size_t count, loff_t *ppos)
+@@ -154,6 +173,10 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
+ 		goto out;
+ 
+ 	new_value = !!scan_value;
++	if (new_value && selinux_force_permissive) {
++		pr_notice_once("SELinux: staying permissive (selinux_permissive=1)\n");
++		new_value = false;
++	}
+ 
+ 	old_value = enforcing_enabled();
+ 	if (new_value != old_value) {

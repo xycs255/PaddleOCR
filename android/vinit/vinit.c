@@ -4,10 +4,13 @@
 // /system/bin/init 做第二阶段。虚拟机的磁盘是几个独立的 ubd 设备，没有 super 分区，所以这一步自己做：
 //
 //   1. 按内核命令行的 vm.disks=名字,名字,… 依次把 /dev/ubda、ubdb… 挂到新根的对应位置（第一个是根，system-as-root）
+//      文件系统类型看超级块自动认（ext4 / erofs / f2fs），所以导入的 GSI（多为 ext4）和原版 erofs 都能挂
 //   2. 在新根里准备 /dev（tmpfs + 必需的设备节点）、/proc、/sys、selinuxfs、/mnt 等——和 AOSP 的 FirstStageMain 一致
 //   3. 用我们的 fstab 替换 vendor 里的（原版 /data 要「元数据加密」，需要主线内核没有的 dm-default-key）；
 //      命令行里的 vm.prop.<名字>=<值> 追加到 vendor 的 build.prop
-//   4. 切换根目录，清空环境变量，exec /system/bin/init selinux_setup
+//   4. 控制台总是启动（user 版 GSI 的 init.rc 只在 debuggable 时启动）；没有 /system/xbin/su 时
+//      控制台以 root 运行，并用 ENV 脚本提供一个 su 函数，让 App 发的「su 0 …」照常工作
+//   5. 切换根目录，清空环境变量，exec /system/bin/init selinux_setup
 //
 // 编译：静态链接（它运行在虚拟机里，用什么 C 库都行）。
 // 出错时打印原因并停住，不让内核 panic 刷掉日志。
@@ -246,6 +249,23 @@ static void cover_file(const char *path, const char *copy, const char *content) 
     say("盖住 %s", path);
 }
 
+// 看超级块认文件系统：GSI 和各家 ROM 的 system 可能是 ext4，也可能是 erofs（安卓 13 起越来越多）
+static const char *detect_fs(const char *dev) {
+    unsigned char sb[2048];
+    int fd = open(dev, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) die("打开 %s", dev);
+    ssize_t n = pread(fd, sb, sizeof sb, 0);
+    close(fd);
+    if (n != (ssize_t)sizeof sb) die("读 %s 的超级块", dev);
+    if (sb[1080] == 0x53 && sb[1081] == 0xef) return "ext4";
+    if (sb[1024] == 0xe2 && sb[1025] == 0xe1 && sb[1026] == 0xf5 && sb[1027] == 0xe0) return "erofs";
+    if (sb[1024] == 0x10 && sb[1025] == 0x20 && sb[1026] == 0xf5 && sb[1027] == 0xf2) return "f2fs";
+    errno = 0;
+    die("%s 不是 ext4、erofs 或 f2fs（开头 %02x%02x%02x%02x，偏移 1024 处 %02x%02x%02x%02x）", dev,
+        sb[0], sb[1], sb[2], sb[3], sb[1024], sb[1025], sb[1026], sb[1027]);
+    return NULL;
+}
+
 // 我们的 fstab：只有 /data（不加密）；system 等已经由 vinit 挂好。
 // formattable：userdata 是全零的空文件时（手机上 App 没法 mkfs），由安卓自己的 fs_mgr 调 /system/bin/mke2fs 格式化
 static const char FSTAB[] =
@@ -280,11 +300,11 @@ int main(void) {
         if (!strcmp(name, "init_boot") || !strcmp(name, "boot") || !strcmp(name, "misc")) continue;
         if (idx == 0) snprintf(dst, sizeof dst, "%s", NEWROOT);
         else snprintf(dst, sizeof dst, NEWROOT "/%s", name);
-        const char *type = !strcmp(name, "system_dlkm") ? "erofs" : "ext4";
+        const char *type = detect_fs(dev);
         unsigned long flags = MS_RDONLY;
         if (!strcmp(name, "metadata")) flags = MS_NOATIME | MS_NOSUID | MS_NODEV;
-        if (mount(dev, dst, type, flags, NULL) < 0) die("挂载 %s（%s）到 %s", name, dev, dst);
-        say("已挂载 %s -> %s", name, dst + strlen(NEWROOT));
+        if (mount(dev, dst, type, flags, NULL) < 0) die("挂载 %s（%s，%s）到 %s", name, dev, type, dst);
+        say("已挂载 %s -> %s（%s）", name, dst + strlen(NEWROOT), type);
     }
 
     // 没有 metadata 盘（手机上省掉了）：给 /metadata 一个 tmpfs，init.rc 往里建目录不会失败
@@ -368,6 +388,25 @@ int main(void) {
     // 不用 memfd 就得有 /dev/ashmem，主线内核没有，system_server 起传感器服务时 FMQ 建不出来直接崩
     replace_in_rc("/system/etc/init/hw/init.rc", "init.rc", "setprop sys.use_memfd false",
                   "setprop sys.use_memfd true");
+    // 控制台 shell（App 里的输入框、自动诊断都靠它）：init.rc 只在 ro.debuggable=1 时启动。
+    // 谷歌官方 GSI 等 user 版系统是 0，这里改成总是启动。不动 ro.debuggable 本身：
+    // 很多 App 拿它判断是不是调试环境
+    replace_in_rc("/system/etc/init/hw/init.rc", "init-console.rc",
+                  "on init && property:ro.debuggable=1\n    start console", "on init\n    start console");
+    // user 版系统没有调试用的 /system/xbin/su，App 往控制台敲的「su 0 …」（装 APK、KSU、测速）就用不了。
+    // 这时控制台改用 root 身份，并通过 mksh 的 $ENV 定义一个同名函数：su 0 命令… 直接执行后面的命令。
+    // 只影响这个控制台（虚拟机的串口，只有 App 能用），系统里的 App 看不到
+    if (access(NEWROOT "/system/xbin/su", F_OK) < 0) {
+        static const char RC[] =
+            "su() { [ \"$1\" = 0 ] && shift; [ \"$1\" = -c ] && { shift; set -- sh -c \"$1\"; }; [ $# = 0 ] && set -- sh; \"$@\"; }\n";
+        int fd = open(NEWROOT "/debug_ramdisk/vmconsole.sh", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd < 0 || write(fd, RC, sizeof RC - 1) != (ssize_t)(sizeof RC - 1)) die("写 vmconsole.sh");
+        close(fd);
+        replace_in_rc("/system/etc/init/hw/init.rc", "init-console-root.rc",
+                      "service console /system/bin/sh\n    class core\n    console\n    disabled\n    user shell\n",
+                      "service console /system/bin/sh\n    class core\n    console\n    disabled\n    user root\n"
+                      "    setenv ENV /debug_ramdisk/vmconsole.sh\n");
+    }
     // 虚拟机里没有蓝牙（官方模拟器靠宿主的 rootcanal），蓝牙 HAL 起不来，com.android.bluetooth
     // 断言失败后每 40 秒左右崩一次再重启。把蓝牙功能声明成不可用（handheld_core_hardware.xml 里也声明了，
     // unavailable-feature 在 SystemConfig 读完所有文件后才删，和顺序无关），system_server 就不启动蓝牙

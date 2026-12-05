@@ -464,3 +464,20 @@ KP 的 `reloc_data` 里 `(1 << len) - 1` 在 len=32 时是 int 左移 32 位（�
 于是所有负的 32 位偏移（`.eh_frame` 指回前面的 `.text`）都被当成溢出。改成 `1ULL`（`kp-uml.patch`）。
 另外核对了四个示例用到的重定位类型 KP 都支持、引用的符号 KP 都导出了。
 
+
+### v60：导入系统（GSI）
+
+「系统」按钮 → 导入系统镜像：选一个 GSI（通用系统镜像，例如 Google 官方 Android 14 `aosp_arm64` 的 zip），
+App 把它变成 `files/gsi/system.img`，之后可以在「原版」和「导入的系统」之间切换。不分发任何镜像，只导入用户自己的文件。
+
+- 格式（`SystemImport.java`）：zip（里面找 `system.img`、`system_a.img` 等）、`.gz`、`.xz`、Android 稀疏镜像，可以套娃；
+  全零的 4 KB 块不写，结果是稀疏文件。super 镜像、lz4、7z、rar 给出明确的提示。只认 ext4 / erofs / f2fs。
+- GSI 只换 system 分区：vendor、system_dlkm、内核、init_boot 还用原版的；GSI 自带 `/product`、`/system_ext`（在 system 里），
+  所以只挂 5 个盘。导入的系统用单独的 /data（`files/gsi/userdata.img`），和原版互不影响；菜单里可以清空它。
+- vinit 按超级块认文件系统类型（GSI 多是 ext4，原版是 erofs）。
+- user 版 GSI（Google 的就是）：
+  - init 会强制 SELinux enforcing，不管 `androidboot.selinux`。新内核参数 `selinux_permissive=1`（补丁 0018）
+    让写 1 到 `/sys/fs/selinux/enforce` 不生效，导入的系统启动时 App 带上它。
+  - init.rc 只在 debuggable 时启动控制台，也没有 `/system/xbin/su`。vinit 让控制台总是启动；没有 su 时控制台以 root 运行，
+    并用 `ENV=/debug_ramdisk/vmconsole.sh` 定义一个 `su` 函数，App 的「su 0 …」命令照常可用。
+- 内核打开 EROFS 压缩（lz4/lzma/deflate/zstd），有的 GSI 的 erofs 是压缩的。

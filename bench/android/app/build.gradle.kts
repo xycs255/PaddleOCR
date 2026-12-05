@@ -35,8 +35,8 @@ android {
     applicationId = "com.xycs.vmbench"
     minSdk = 23
     targetSdk = 36
-    versionCode = 59
-    versionName = "59"
+    versionCode = 60
+    versionName = "60"
     ndk { abiFilters += "arm64-v8a" }
   }
 
@@ -56,5 +56,8 @@ android {
 
   buildTypes { release { isMinifyEnabled = false; signingConfig = signingConfigs.getByName("debug") } }
 }
+
+// 导入系统镜像时解 .xz（GSI 常见的压缩格式；安卓自带 zip 和 gzip，没有 xz）
+dependencies { implementation("org.tukaani:xz:1.10") }
 
 tasks.named("preBuild") { dependsOn(buildVmbench) }

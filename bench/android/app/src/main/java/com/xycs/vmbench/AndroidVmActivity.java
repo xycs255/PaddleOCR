@@ -64,9 +64,15 @@ public class AndroidVmActivity extends Activity {
   private ScrollView scroll;
   private FrameLayout screenBox;
   private Button view;
-  private Button download, boot, stop, cpus, share;
+  private Button download, boot, stop, cpus, share, sysBtn;
   private EditText input;
   private AndroidImage image;
+  // 导入的系统（GSI）：只换 system 分区，vendor 等仍用原版的。useGsi 记在 SharedPreferences 里
+  private SystemImport gsi;
+  private boolean useGsi;
+  private static final int REQ_IMPORT_SYS = 43;
+  private static final String PREFS = "vm";
+  private TextView title;
   private volatile Process vm;
   private volatile Writer console;
   private volatile boolean busy;
@@ -126,6 +132,8 @@ public class AndroidVmActivity extends Activity {
   protected void onCreate(Bundle state) {
     super.onCreate(state);
     image = new AndroidImage(new File(getFilesDir(), "android14"));
+    gsi = new SystemImport(new File(getFilesDir(), "gsi"));
+    useGsi = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("useGsi", false) && gsi.ready();
     int pad = dp(12);
 
     LinearLayout root = new LinearLayout(this);
@@ -134,8 +142,7 @@ public class AndroidVmActivity extends Activity {
     root.setPadding(pad, pad, pad, pad);
     if (Build.VERSION.SDK_INT >= 20) root.setFitsSystemWindows(true);
 
-    TextView title = new TextView(this);
-    title.setText("虚拟安卓（Android 14）· 版本 " + BuildConfigVersion());
+    title = new TextView(this);
     title.setTextSize(20);
     title.setTypeface(Typeface.DEFAULT_BOLD);
     root.addView(title);
@@ -146,16 +153,20 @@ public class AndroidVmActivity extends Activity {
         + "虚拟机里每个进程在手机上都是这个 App 的一个子进程，安卓默认超过 32 个就会被系统杀掉。\n"
         + "启动时请插电、别锁屏、别切走。启动后可在下面输入框敲命令（例如 getprop sys.boot_completed），结束后点「分享日志」发过来。\n"
         + "开机完成后点「导入 APK」可以把手机上的 APK 装进虚拟机（单个 APK；.xapk/.apks 这类拆分包装不了）。\n"
-        + "KernelSU 用 LKM 方式装（支持官方 KernelSU 和 SukiSU Nova 的管理器），点「KSU」→「怎么装？」。");
+        + "KernelSU 用 LKM 方式装（支持官方 KernelSU 和 SukiSU Nova 的管理器），点「KSU」→「怎么装？」。\n"
+        + "「系统」可以导入别的系统镜像（GSI 的 system.img，支持 .zip / .xz / .gz / 稀疏镜像）换着用，"
+        + "vendor 和内核仍用原版的，两个系统的 /data 分开。");
     hint.setTextSize(13);
     hint.setPadding(0, dp(4), 0, dp(8));
     root.addView(hint);
 
     LinearLayout row1 = new LinearLayout(this);
     download = button("下载系统");
+    sysBtn = button("系统");
     boot = button("启动安卓");
     stop = button("停止");
     row1.addView(download);
+    row1.addView(sysBtn);
     row1.addView(boot);
     row1.addView(stop);
     cgBtn = button("");
@@ -269,6 +280,7 @@ public class AndroidVmActivity extends Activity {
     chrome = new android.view.View[] {title, hint, row1, row2, status, row3};
 
     download.setOnClickListener(v -> install());
+    sysBtn.setOnClickListener(v -> systemMenu());
     boot.setOnClickListener(v -> startVm());
     stop.setOnClickListener(v -> stopVm());
     cpus.setOnClickListener(v -> {
@@ -413,7 +425,9 @@ public class AndroidVmActivity extends Activity {
   private void refresh() {
     boolean running = vm != null;
     download.setEnabled(!busy && !running && !image.ready());
-    boot.setEnabled(!busy && !running && image.ready());
+    boot.setEnabled(!busy && !running && image.ready() && (!useGsi || gsi.ready()));
+    sysBtn.setEnabled(!busy && !running);
+    title.setText("虚拟安卓 · " + (useGsi ? "导入的系统" : "原版 Android 14") + " · 版本 " + BuildConfigVersion());
     stop.setEnabled(running);
     cpus.setEnabled(!running);
     cpus.setText(ncpus + " 核");
@@ -575,7 +589,9 @@ public class AndroidVmActivity extends Activity {
     // init_boot 分区：第一次用 APK 里的原厂镜像建（KernelSU 修补的就是它，见 BootLoader）
     if (BootLoader.ensureInitBoot(this, dir)) post("新建 init_boot 分区（原厂）");
     // /data：一个稀疏的空文件，第一次启动时由安卓自己格式化（fstab 里的 formattable）
-    File userdata = new File(dir, "userdata.img");
+    boolean gsiBoot = useGsi && gsi.ready();
+    File userdata = gsiBoot ? gsi.userdata() : new File(dir, "userdata.img");
+    if (gsiBoot) post("系统：导入的 " + gsi.info() + "（vendor、内核用原版的）");
     if (!userdata.exists()) {
       try (RandomAccessFile f = new RandomAccessFile(userdata, "rw")) {
         f.setLength(USERDATA_BYTES);
@@ -603,7 +619,7 @@ public class AndroidVmActivity extends Activity {
       while (true) {
         post(BootLoader.prepareInitrd(this, dir, initrd));
         long t0 = System.nanoTime();
-        String end = bootKernel(kernel, dir, initrd, userdata, gfxSock, net != null ? netSock : null);
+        String end = bootKernel(kernel, dir, initrd, userdata, gfxSock, net != null ? netSock : null, gsiBoot);
         if (lastExit != REBOOT_EXIT || stopping) return end;
         post(end);
         // 开机没多久又重启（比如刷坏了、init 出错），连续 3 次就不再自动开，免得一直循环
@@ -682,23 +698,39 @@ public class AndroidVmActivity extends Activity {
   private static final int REBOOT_EXIT = 99;
   private volatile int lastExit;
 
-  private String bootKernel(File kernel, File dir, File initrd, File userdata, String gfxSock, File netSock)
-      throws Exception {
+  private String bootKernel(File kernel, File dir, File initrd, File userdata, String gfxSock, File netSock,
+      boolean gsiBoot) throws Exception {
     long memMb = Math.min(4096, Math.max(2048, totalRamMb() / 4));
     List<String> cmd = new ArrayList<>(Arrays.asList(
         kernel.getPath(),
         "mem=" + memMb + "M",
         "ncpus=" + ncpus,
         "initrd=" + initrd.getPath(),
-        "reboot_exit",
-        "ubd0r=" + image.part("system").getPath(),
-        "ubd1r=" + image.part("vendor").getPath(),
-        "ubd2r=" + image.part("product").getPath(),
-        "ubd3r=" + image.part("system_ext").getPath(),
-        "ubd4r=" + image.part("system_dlkm").getPath(),
-        "ubd5=" + userdata.getPath(),
-        "ubd6=" + BootLoader.initBoot(dir).getPath(),
-        "vm.disks=system,vendor,product,system_ext,system_dlkm,userdata,init_boot",
+        "reboot_exit"));
+    if (gsiBoot) {
+      // GSI 的 system 里自带 product 和 system_ext（/product → /system/product），不挂这两个盘。
+      // 谷歌官方 GSI 这类 user 版系统，init 不理 androidboot.selinux=permissive、会强制打开 SELinux，
+      // 内核参数 selinux_permissive=1 让它保持宽容模式（内核补丁 0018），和原版一样
+      cmd.addAll(Arrays.asList(
+          "ubd0r=" + gsi.system().getPath(),
+          "ubd1r=" + image.part("vendor").getPath(),
+          "ubd2r=" + image.part("system_dlkm").getPath(),
+          "ubd3=" + userdata.getPath(),
+          "ubd4=" + BootLoader.initBoot(dir).getPath(),
+          "vm.disks=system,vendor,system_dlkm,userdata,init_boot",
+          "selinux_permissive=1"));
+    } else {
+      cmd.addAll(Arrays.asList(
+          "ubd0r=" + image.part("system").getPath(),
+          "ubd1r=" + image.part("vendor").getPath(),
+          "ubd2r=" + image.part("product").getPath(),
+          "ubd3r=" + image.part("system_ext").getPath(),
+          "ubd4r=" + image.part("system_dlkm").getPath(),
+          "ubd5=" + userdata.getPath(),
+          "ubd6=" + BootLoader.initBoot(dir).getPath(),
+          "vm.disks=system,vendor,product,system_ext,system_dlkm,userdata,init_boot"));
+    }
+    cmd.addAll(Arrays.asList(
         "androidboot.hardware=ranchu",
         "androidboot.selinux=permissive",
         "androidboot.logcat=*:S",
@@ -1489,6 +1521,105 @@ public class AndroidVmActivity extends Activity {
     return d;
   }
 
+  /** 「系统」：选用原版还是导入的系统，导入新的，清数据，删除 */
+  private void systemMenu() {
+    List<String> items = new ArrayList<>();
+    List<Runnable> acts = new ArrayList<>();
+    items.add((useGsi ? "　" : "✓ ") + "用原版 Android 14（Google 模拟器镜像）");
+    acts.add(() -> setUseGsi(false));
+    if (gsi.ready()) {
+      items.add((useGsi ? "✓ " : "　") + "用导入的系统：" + gsi.info());
+      acts.add(() -> setUseGsi(true));
+    }
+    items.add("导入系统镜像…（GSI 的 system.img，或它的 .zip / .xz / .gz）");
+    acts.add(this::pickSystem);
+    if (gsi.ready()) {
+      items.add("清空导入系统的数据（/data，下次启动重新初始化）");
+      acts.add(() -> confirm("清空导入系统的 /data？装的应用和设置都会没有。", () -> {
+        append(gsi.wipeData() ? "已清空导入系统的 /data" : "删不掉导入系统的 /data");
+      }));
+      items.add("删除导入的系统");
+      acts.add(() -> confirm("删除导入的系统和它的 /data？", () -> {
+        gsi.delete();
+        setUseGsi(false);
+        append("已删除导入的系统");
+      }));
+    }
+    new AlertDialog.Builder(this)
+        .setTitle("系统")
+        .setItems(items.toArray(new String[0]), (d, which) -> acts.get(which).run())
+        .show();
+  }
+
+  private void confirm(String msg, Runnable yes) {
+    new AlertDialog.Builder(this).setMessage(msg).setPositiveButton("确定", (d, w) -> yes.run())
+        .setNegativeButton("取消", null).show();
+  }
+
+  private void setUseGsi(boolean on) {
+    useGsi = on && gsi.ready();
+    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("useGsi", useGsi).apply();
+    append(useGsi ? "下次启动用导入的系统：" + gsi.info() : "下次启动用原版 Android 14");
+    refresh();
+  }
+
+  private void pickSystem() {
+    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+    i.addCategory(Intent.CATEGORY_OPENABLE);
+    i.setType("*/*");
+    try {
+      startActivityForResult(i, REQ_IMPORT_SYS);
+    } catch (Exception e) {
+      Toast.makeText(this, "打不开文件选择器：" + e.getMessage(), Toast.LENGTH_LONG).show();
+    }
+  }
+
+  /** 拷贝并拆包选中的系统镜像（可能好几 GB，后台线程做，状态栏显示进度） */
+  private void importSystem(android.net.Uri uri) {
+    String name = displayName(uri);
+    long size = -1;
+    try (android.database.Cursor c = getContentResolver().query(uri,
+        new String[] {android.provider.OpenableColumns.SIZE}, null, null, null)) {
+      if (c != null && c.moveToFirst() && !c.isNull(0)) size = c.getLong(0);
+    } catch (Exception ignored) {
+    }
+    // 要的空间：解开后的镜像（GSI 一般 2–4 GB，零块不占）+ 新的 /data 会慢慢长。剩不到 4 GB 先拦一下
+    File base = getFilesDir();
+    long free = base.getUsableSpace();
+    if (free < (4L << 30)) {
+      append(String.format(Locale.ROOT, "导入系统：手机剩余空间只有 %.1f GB，至少要 4 GB", free / 1073741824.0));
+      return;
+    }
+    busy = true;
+    refresh();
+    showStatus("导入系统镜像：" + name, 0xFFFFF3CD);
+    append("导入系统镜像：" + name + (size > 0 ? String.format(Locale.ROOT, "（%.0f MB）", size / 1048576.0) : ""));
+    long total = size;
+    new Thread(() -> {
+      String msg;
+      boolean ok = false;
+      try (InputStream in = getContentResolver().openInputStream(uri)) {
+        if (in == null) throw new IOException("读不到文件");
+        String line = gsi.importFrom(in, name, total, (what, done, all) -> ui.post(() -> showStatus(
+            all > 0 ? String.format(Locale.ROOT, "%s：%d%%（%.0f / %.0f MB）", what, done * 100 / all, done / 1048576.0, all / 1048576.0)
+                : String.format(Locale.ROOT, "%s：%.0f MB", what, done / 1048576.0), 0xFFFFF3CD)));
+        msg = "导入完成：" + line + "。下次启动用它（第一次开机要初始化 /data，比较慢）";
+        ok = true;
+      } catch (Exception e) {
+        msg = "导入失败：" + e.getMessage();
+      }
+      String m = msg;
+      boolean done = ok;
+      ui.post(() -> {
+        busy = false;
+        append(m);
+        showStatus(done ? "导入完成" : "导入失败", done ? 0xFFD4EDDA : 0xFFF8D7DA);
+        if (done) setUseGsi(true);
+        else refresh();
+      });
+    }, "import-system").start();
+  }
+
   /** 「导入 APK」：先在手机上选文件（系统的文件选择器），选好后在 onActivityResult 里拷进共享目录再安装 */
   private void pickApk() {
     if (console == null || stage < STAGES.length - 1) {
@@ -1514,6 +1645,10 @@ public class AndroidVmActivity extends Activity {
   @Override
   protected void onActivityResult(int req, int res, Intent data) {
     super.onActivityResult(req, res, data);
+    if (req == REQ_IMPORT_SYS && res == RESULT_OK && data != null && data.getData() != null) {
+      importSystem(data.getData());
+      return;
+    }
     if (req != REQ_IMPORT_APK || res != RESULT_OK || data == null || data.getData() == null) return;
     android.net.Uri uri = data.getData();
     String name = displayName(uri);
