@@ -4,6 +4,7 @@
 #   app/src/uml/jniLibs/arm64-v8a/libvmgfx.so        图形渲染器（gfxstream，用手机 GPU，见 gfx/）
 #   app/src/uml/jniLibs/arm64-v8a/libvmnet.so        网络（用户态 NAT，子进程运行，见 net/）
 #   app/src/uml/jniLibs/arm64-v8a/libvmperf.so       测速程序（手机和虚拟机里各跑一遍，见 perf/）
+#   app/src/uml/jniLibs/arm64-v8a/libcohostm1.so     同址内核 M1 原型（见 cohost/）
 #   app/src/uml/assets/vinit.cpio                    第一阶段启动程序 vinit（initramfs 的第一段）
 #   app/src/uml/assets/init_boot.img                 原厂 init_boot（ramdisk 里只有 /init → vinit，见 vinit/mkstock.sh）
 #   app/src/uml/assets/ksu/kernelsu-<家族>.ko         各家 KernelSU 的 LKM（官方、SukiSU Nova），按这个内核编的
@@ -32,6 +33,8 @@ cp "$HERE/.work/vmnet" "$APP/jniLibs/arm64-v8a/libvmnet.so"
 
 # 测速程序（M0 基准，见 perf/vmperf.c）：App 在手机上直接跑，也拷进虚拟机跑
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -s -o "$APP/jniLibs/arm64-v8a/libvmperf.so" "$HERE/perf/vmperf.c"
+# 同址内核 M1 原型（见 cohost/m1.c）：App「⋮ → 同址内核测试」在手机上直接跑
+"$NB/aarch64-linux-android30-clang" -static -O2 -Wall -s -o "$APP/jniLibs/arm64-v8a/libcohostm1.so" "$HERE/cohost/m1.c" "$HERE/cohost/m1_entry.S"
 
 R="$HERE/.work/vinitroot-bionic"; rm -rf "$R" && mkdir -p "$R"
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -s -o "$R/vinit" "$HERE/vinit/vinit.c"

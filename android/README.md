@@ -491,3 +491,19 @@ App 把它变成 `files/gsi/system.img`，之后可以在「原版」和「导�
 - 工具条：导入 APK、KernelSU、测速；「画面 / 日志」分段切换；日志是深色终端样式；虚拟机按键用代码画的图标。
 - 跟随手机深浅色。配色和控件在 `Ui.java`。
 - 云端截图：`bench/android` 下 `./gradlew testDebugUnitTest`（Robolectric 原生绘图），图在 `app/build/ui-shots/`。
+
+### v62：同址内核 M1 原型
+
+路线图阶段 2 的第一个门槛：客户程序的系统调用不经过宿主内核，直接进同一个进程里的内核，往返 < 1 µs。
+原型在 `cohost/`（`m1.c` + `m1_entry.S`），App「⋮ → 同址内核测试（M1）」在手机上直接跑，不用开虚拟机：
+
+- 改写：bionic 系统调用桩里的 `svc #0` 改成 `b 跳板`；跳板挨着改写点，存 x29/x30、`blr` 绝对地址进入口、回到 svc 的下一条。
+- 入口和真内核一样：全部寄存器存进 pt_regs、切内核栈、切 TLS（tpidr_el0）、置「在内核里」软标志（代替真的屏蔽信号）、
+  查系统调用表、出口检查待处理工作、全部恢复（内核改过的 x29/x30 写回跳板的存档）。
+- 对照：原生系统调用；同一入口改用 rt_sigprocmask；seccomp 兜底（本进程 SIGSYS，给改写不到的静态程序、JIT）；
+  现在 UML 的方式（SIGSYS + futex 叫醒另一个进程里的内核再等回复）。
+- 正确性检查：返回值、sp、callee-saved 寄存器、参数寄存器、TLS 都原样回来。
+- 还扫描手机的 libc.so：Google Android 14 GSI 的 bionic libc 可执行段里 224 处 `svc #0`，217 处是标准桩（`mov x8,#号; svc`）。
+
+云端（QEMU 软件模拟的 arm64，只看相对大小）：原生 2481 ns，同址 219 ns，同址 + 真屏蔽信号 6969 ns，
+本进程 SIGSYS 26609 ns，跨进程 243529 ns。手机上的真实数字等跑出来再补。

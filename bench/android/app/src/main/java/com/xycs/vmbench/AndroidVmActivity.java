@@ -424,11 +424,13 @@ public class AndroidVmActivity extends Activity {
     m.getMenu().add(0, 2, 0, "分享日志");
     m.getMenu().add(0, 3, 0, "使用说明");
     m.getMenu().add(0, 4, 0, "开发者选项");
+    m.getMenu().add(0, 5, 0, "同址内核测试（M1）");
     m.setOnMenuItemClickListener(it -> {
       switch (it.getItemId()) {
         case 1: copyLog(); break;
         case 2: shareLog(); break;
         case 3: help(); break;
+        case 5: m1Run(); break;
         default: devMenu(); break;
       }
       return true;
@@ -464,6 +466,93 @@ public class AndroidVmActivity extends Activity {
         + "· 「系统 → 更换」可以导入别的系统镜像（GSI 的 system.img，支持 .zip / .xz / .gz / 稀疏镜像）换着用，"
         + "vendor 和内核仍用原版的，两个系统的 /data 分开。")
         .setPositiveButton("知道了", null).show();
+  }
+
+  /**
+   * 同址内核 M1 原型（android/cohost/m1.c）：在手机上直接跑，不用开虚拟机。
+   * 比较原生系统调用、同址入口（改写 svc 直接进同进程里的内核）、seccomp 兜底、现在 UML 的跨进程方式各要多久。
+   */
+  private volatile boolean m1Busy;
+
+  private void m1Run() {
+    File bin = new File(getApplicationInfo().nativeLibraryDir, "libcohostm1.so");
+    if (!bin.exists()) {
+      Toast.makeText(this, "这个 APK 里没有 M1 测试程序", Toast.LENGTH_SHORT).show();
+      return;
+    }
+    if (m1Busy) return;
+    m1Busy = true;
+    showScreen(false);
+    post("同址内核 M1 测试：约 10 秒，这期间别操作");
+    new Thread(() -> {
+      java.util.Map<String, Double> ns = new java.util.HashMap<>();
+      String libc = null, err = null;
+      boolean ok = false;
+      try {
+        Process p = new ProcessBuilder(bin.getPath()).redirectErrorStream(true).start();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+          String line;
+          while ((line = r.readLine()) != null) {
+            post(line);
+            String[] f = line.split(" ");
+            if (f.length >= 4 && f[0].equals("M1") && f[3].equals("ns")) {
+              try {
+                ns.put(f[1], Double.parseDouble(f[2]));
+              } catch (NumberFormatException ignored) {
+              }
+            } else if (line.startsWith("M1 libc ")) libc = line.substring(8);
+            else if (line.startsWith("M1 check ok")) ok = true;
+          }
+        }
+        int rc = p.waitFor();
+        if (rc != 0) err = "测试程序退出码 " + rc;
+      } catch (Exception e) {
+        err = e.toString();
+      }
+      String libcF = libc, errF = err;
+      boolean okF = ok;
+      ui.post(() -> {
+        m1Busy = false;
+        m1Result(ns, libcF, okF, errF);
+      });
+    }).start();
+  }
+
+  private void m1Result(java.util.Map<String, Double> ns, String libc, boolean ok, String err) {
+    StringBuilder sb = new StringBuilder();
+    if (err != null || !ok) sb.append("⚠ 没跑完").append(err != null ? "：" + err : "（正确性检查没过）").append("\n\n");
+    Double nat = ns.get("native"), co = ns.get("cohost");
+    String[][] rows = {
+      {"native", "原生系统调用（手机本身）"},
+      {"cohost", "同址入口（不进宿主内核）"},
+      {"cohost_sigmask", "同址入口 + 真的屏蔽信号"},
+      {"seccomp_local", "兜底：本进程 SIGSYS"},
+      {"seccomp_remote", "现在 UML 的方式（跨进程）"},
+    };
+    for (String[] row : rows) {
+      Double v = ns.get(row[0]);
+      sb.append(row[1]).append("\n    ");
+      if (v == null || v < 0) sb.append("没测到");
+      else {
+        sb.append(String.format(Locale.ROOT, "%.0f ns", v));
+        if (co != null && co > 0 && !row[0].equals("cohost")) sb.append(String.format(Locale.ROOT, "（同址的 %.1f 倍）", v / co));
+      }
+      sb.append("\n");
+    }
+    if (libc != null) sb.append("\n").append(libc).append("\n");
+    if (co != null && co > 0)
+      sb.append("\nM1 门槛 1000 ns：").append(co < 1000 ? "通过" : "未通过")
+          .append(nat != null && nat > 0 ? String.format(Locale.ROOT, "（原生的 %.2f 倍）", co / nat) : "");
+    String text = sb.toString();
+    post("M1 结果\n" + text);
+    new AlertDialog.Builder(this).setTitle("同址内核 M1").setMessage(text)
+        .setPositiveButton("复制", (d, w) -> {
+          ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+          cm.setPrimaryClip(ClipData.newPlainText("m1", "App 版本 " + BuildConfigVersion() + "，" + Build.MANUFACTURER + " "
+              + Build.MODEL + "\n" + text));
+          Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show();
+        })
+        .setNegativeButton("关闭", null).show();
   }
 
   /** 调试用的开关：跟踪、测流畅度时自动滑、图形渲染模式 */
