@@ -5,7 +5,8 @@
 # 用法：qemu-test.sh <UML 内核（glibc 版）> <镜像目录> <日志> [超时秒数] [额外内核参数…]
 # 推荐用 kernel/build.sh test 编的测试版内核，加参数 time-travel=inf-cpu（见 kernel/cloud-test.config）
 # 环境变量：INIT_BOOT=<init_boot 镜像>（默认用原厂的，见 vinit/mkstock.sh）、BOOTS=<最多开机次数>（安卓里 reboot 后再开）、
-#           PROBE_EXTRA / PROBE_EXTRA_<n>（往控制台敲的命令）、SHARE=<目录>（hostfs 共享）
+#           PROBE_EXTRA / PROBE_EXTRA_<n>（往控制台敲的命令）、SHARE=<目录>（hostfs 共享）、
+#           GSI=<system.img>（用导入的系统：只换 system，vendor/system_dlkm 用镜像目录里的，和手机 App 一样挂 5 个盘）
 # 镜像目录里要有：system.img vendor.img product.img system_ext.img system_dlkm.img（lpunpack 拆出来的）
 set -euo pipefail
 KERNEL=$1 IMG=$2 LOG=$3 TIMEOUT=${4:-3000}; shift 4 || true
@@ -40,7 +41,14 @@ cp "$KERNEL" "$D/linux" && cp "$W/vinit.cpio" "$D/"
 # init_boot 分区（和手机 App 一样）：boot 镜像 v4。INIT_BOOT=<镜像> 用现成的（比如修补过的）
 cp "${INIT_BOOT:-$W/init_boot-stock.img}" "$D/init_boot.img"
 truncate -s 32M "$D/init_boot.img"
-for p in system vendor product system_ext system_dlkm; do ln "$IMG/$p.img" "$D/$p.img" 2>/dev/null || cp "$IMG/$p.img" "$D/"; done
+if [ -n "${GSI:-}" ]; then
+  ln "$GSI" "$D/system.img" 2>/dev/null || cp "$GSI" "$D/system.img"
+  for p in vendor system_dlkm; do ln "$IMG/$p.img" "$D/$p.img" 2>/dev/null || cp "$IMG/$p.img" "$D/"; done
+  DISKS="ubd0r=system.img ubd1r=vendor.img ubd2r=system_dlkm.img ubd3=userdata.img ubd4=init_boot.img vm.disks=system,vendor,system_dlkm,userdata,init_boot selinux_permissive=1"
+else
+  for p in system vendor product system_ext system_dlkm; do ln "$IMG/$p.img" "$D/$p.img" 2>/dev/null || cp "$IMG/$p.img" "$D/"; done
+  DISKS="ubd0r=system.img ubd1r=vendor.img ubd2r=product.img ubd3r=system_ext.img ubd4r=system_dlkm.img ubd5=userdata.img ubd6=init_boot.img vm.disks=system,vendor,product,system_ext,system_dlkm,userdata,init_boot"
+fi
 # userdata 和手机上一样是全零的空文件，由安卓的 fs_mgr 第一次启动时格式化（fstab 里的 formattable）；没有 metadata 盘
 truncate -s 4G "$D/userdata.img"
 # SHARE=<目录>：拷到工作盘的 /w/share，内核参数加 hostfs=/w/share（和手机 App 的「导入 APK」同一个机制）
@@ -77,9 +85,7 @@ while :; do
 load_ramdisk
 echo "HOST: 启动 UML（第 \$BOOTN 次开机）"
 probe | ./linux mem=\${UML_MEM:-2048M} initrd=/w/ramdisk.img reboot_exit \\
-  ubd0r=system.img ubd1r=vendor.img ubd2r=product.img ubd3r=system_ext.img ubd4r=system_dlkm.img \\
-  ubd5=userdata.img ubd6=init_boot.img \\
-  vm.disks=system,vendor,product,system_ext,system_dlkm,userdata,init_boot \\
+  $DISKS \\
   androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.serialno=VM0001 'androidboot.logcat=*:S' \\
   printk.devkmsg=on vm.prop.apexd.config.dm_create.timeout=60000 \\
   con=null con0=fd:0,fd:1 seccomp=on $EXTRA
