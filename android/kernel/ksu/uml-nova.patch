@@ -66,6 +66,30 @@ diff -ruN a/extension/cpu_spoof.c b/extension/cpu_spoof.c
      {
          unsigned long cpu_data_base = find_kernel_symbol_exact("cpu_data");
          if (cpu_data_base) {
+@@ -209,6 +209,23 @@
+             }
+         }
+     }
++#elif defined(CONFIG_UML) && defined(__aarch64__)
++    {
++        /* UML：/proc/cpuinfo 的 MIDR、BogoMIPS 和新进程的 AT_HWCAP 由内核的 um_arm64_spoof_cpu 管
++         * （arch/arm64/um/cpuinfo.c，bench/uml/patches/0017）；UML 没有 vDSO 架构计时器，那几项不用改 */
++        typedef int (*um_spoof_t)(unsigned int, u32, u32, u64, u64);
++        um_spoof_t fn = (um_spoof_t)find_kernel_symbol_exact("um_arm64_spoof_cpu");
++        int rc;
++
++        if (!fn) {
++            pr_warn("ksu: set_spoof_cpu failed to resolve 'um_arm64_spoof_cpu'\n");
++            ++missing;
++        } else {
++            rc = fn(cmd->cpu_index, cmd->midr, cmd->bogomips, cmd->hwcap, cmd->hwcap2);
++            if (rc)
++                return rc;
++        }
++    }
+ #endif
+ 
+     /*
 diff -ruN a/hook/patch_memory.h b/hook/patch_memory.h
 --- a/hook/patch_memory.h
 +++ b/hook/patch_memory.h

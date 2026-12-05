@@ -1,0 +1,274 @@
+um: arm64: /proc/cpuinfo in arm64's own layout, with the host CPU's MIDR
+
+Android apps and tools read /proc/cpuinfo to find out which CPU they run
+on ("CPU implementer", "CPU part", ...). UML printed its generic block
+("vendor_id: User Mode Linux", "model name: UML") instead, which no real
+arm64 device does. Each guest CPU now reports the host CPU with the same
+index, copied from the host's /proc/cpuinfo at boot, in the layout of
+arch/arm64/kernel/cpuinfo.c, plus the host's "Hardware" line if it has one.
+
+um_arm64_spoof_cpu() lets a root tool replace the MIDR, BogoMIPS and the
+hwcaps of new processes (KernelSU's CPU spoof extension does that on real
+arm64 kernels by writing cpu_data/elf_hwcap); hwcaps stay limited to the
+bits UML can honour.
+
+diff --git a/arch/arm64/um/cpuinfo.c b/arch/arm64/um/cpuinfo.c
+--- a/arch/arm64/um/cpuinfo.c
++++ b/arch/arm64/um/cpuinfo.c
+@@ -16,11 +16,16 @@
+  * a copy of it would go stale against whatever host the binary is run on.
+  */
+ #include <linux/array_size.h>
++#include <linux/cpumask.h>
++#include <linux/delay.h>
++#include <linux/export.h>
+ #include <linux/init.h>
+ #include <linux/kernel.h>
++#include <linux/printk.h>
+ #include <linux/seq_file.h>
+ #include <linux/string.h>
+ 
++#include <asm/cpuinfo.h>
+ #include <asm/processor.h>
+ #include <arch.h>
+ #include <linux/init.h>
+@@ -91,8 +96,76 @@
+ unsigned long um_arm64_elf_hwcap;
+ unsigned long um_arm64_elf_hwcap2;
+ 
++/*
++ * CPU identity, as the guest sees it in /proc/cpuinfo.
++ *
++ * A real arm64 /proc/cpuinfo has one block per CPU with the MIDR_EL1 fields
++ * ("CPU implementer", "CPU part", ...) and a timer-derived BogoMIPS; apps and
++ * Android's own tooling read those to tell which SoC they run on. UML has no
++ * MIDR of its own, so each guest CPU reports the host CPU with the same index
++ * (copied from the host's /proc/cpuinfo at boot; wrapping around if the guest
++ * has more CPUs than the host). um_arm64_spoof_cpu() lets a root tool (e.g.
++ * KernelSU's CPU spoof extension) replace them, as it does on a real kernel.
++ */
++#define UM_HOST_CPUS_MAX 64
++
++static u32 um_host_midr[UM_HOST_CPUS_MAX] __initdata;
++static u32 um_host_bogo[UM_HOST_CPUS_MAX] __initdata; /* BogoMIPS x 100 */
++static int um_host_ncpu __initdata;
++static char um_host_hardware[64];
++
++static u32 um_arm64_midr[NR_CPUS];
++static u32 um_arm64_bogo[NR_CPUS];
++
++/* MIDR_EL1 layout: implementer[31:24] variant[23:20] architecture[19:16] part[15:4] revision[3:0] */
++#define UM_MIDR(impl, var, part, rev) \
++	(((u32)(impl) << 24) | ((u32)(var) << 20) | (0xfu << 16) | ((u32)(part) << 4) | (u32)(rev))
++
++static void __init um_arm64_init_identity(void)
++{
++	int i;
++
++	for (i = 0; i < NR_CPUS; i++) {
++		int h = um_host_ncpu ? i % um_host_ncpu : 0;
++
++		um_arm64_midr[i] = um_host_ncpu ? um_host_midr[h] : 0;
++		um_arm64_bogo[i] = um_host_ncpu ? um_host_bogo[h] : 0;
++	}
++	if (um_host_ncpu)
++		pr_info("arm64: %d host CPUs, guest CPU 0 reports MIDR 0x%08x\n", um_host_ncpu, um_arm64_midr[0]);
++}
++
++/*
++ * Replace what CPU @cpu reports: its MIDR, and for CPU 0 also the system-wide
++ * BogoMIPS (x 100, as on real arm64 it comes from one global loops_per_jiffy)
++ * and AT_HWCAP/AT_HWCAP2 for processes started from now on.
++ *
++ * The hwcaps are still limited to the bits UML can honour (see the allowlist
++ * above): advertising SVE or PAC that UML then fails to save would corrupt
++ * guest processes, which a real kernel with that hardware would not do.
++ */
++int um_arm64_spoof_cpu(unsigned int cpu, u32 midr, u32 bogomips, u64 hwcap, u64 hwcap2)
++{
++	int i;
++
++	if (cpu >= nr_cpu_ids)
++		return -EINVAL;
++	WRITE_ONCE(um_arm64_midr[cpu], midr);
++	if (cpu == 0) {
++		for (i = 0; i < NR_CPUS; i++)
++			WRITE_ONCE(um_arm64_bogo[i], bogomips);
++		WRITE_ONCE(um_arm64_elf_hwcap, hwcap & UM_ARM64_HWCAP_ALLOWED);
++		WRITE_ONCE(um_arm64_elf_hwcap2, hwcap2 & UM_ARM64_HWCAP2_ALLOWED);
++	}
++	pr_info("arm64: cpu %u now reports MIDR 0x%08x\n", cpu, midr);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(um_arm64_spoof_cpu);
++
+ static int __init um_arm64_init_hwcap(void)
+ {
++	um_arm64_init_identity();
++
+ 	unsigned long host = (unsigned long)elf_aux_hwcap;
+ 	unsigned long host2 = (unsigned long)elf_aux_hwcap2;
+ 
+@@ -178,8 +251,32 @@
+ 		   (unsigned long)boot_cpu_data.arch.hwcap2);
+ }
+ 
+-int arch_parse_host_cpu_flags(char *line)
++/* Value after the ':' of a host /proc/cpuinfo line ("CPU part\t: 0xd44") */
++static const char *__init um_cpuinfo_value(const char *line)
++{
++	const char *p = strchr(line, ':');
++
++	if (!p)
++		return NULL;
++	p++;
++	while (*p == ' ' || *p == '\t')
++		p++;
++	return p;
++}
++
++static bool __init um_cpuinfo_key(const char *line, const char *key)
+ {
++	size_t n = strlen(key);
++
++	return !strncmp(line, key, n) && (line[n] == ' ' || line[n] == '\t' || line[n] == ':');
++}
++
++int __init arch_parse_host_cpu_flags(char *line)
++{
++	static int cur = -1;
++	const char *v = um_cpuinfo_value(line);
++	unsigned long x;
++
+ 	/*
+ 	 * Record the auxv values on the first call; they come from the host
+ 	 * kernel directly and are the authoritative answer, independent of how
+@@ -191,8 +288,69 @@
+ 	/*
+ 	 * The host's Features line is deliberately not parsed. What the guest is
+ 	 * told comes from the sanitised mask above, not from the host's own list;
+-	 * see arch_show_cpuinfo(). auxv is the authoritative source and it has
+-	 * already been captured, so there is nothing left to read.
++	 * see arch_show_cpuinfo(). The identity lines are kept (see
++	 * um_arm64_midr): they describe the CPU, not what UML can run.
+ 	 */
++	if (!v)
++		return 0;
++	if (um_cpuinfo_key(line, "processor")) {
++		cur = um_host_ncpu < UM_HOST_CPUS_MAX ? um_host_ncpu++ : -1;
++		return 0;
++	}
++	if (um_cpuinfo_key(line, "Hardware")) {
++		strscpy(um_host_hardware, v, sizeof(um_host_hardware));
++		strim(um_host_hardware);
++		return 0;
++	}
++	if (cur < 0)
++		return 0;
++	if (um_cpuinfo_key(line, "BogoMIPS")) {
++		char *end;
++
++		x = simple_strtoul(v, &end, 10) * 100;
++		if (*end == '.' && end[1] >= '0' && end[1] <= '9') {
++			x += (end[1] - '0') * 10;
++			if (end[2] >= '0' && end[2] <= '9')
++				x += end[2] - '0';
++		}
++		um_host_bogo[cur] = x;
++		return 0;
++	}
++	x = simple_strtoul(v, NULL, 0);
++	if (um_cpuinfo_key(line, "CPU implementer"))
++		um_host_midr[cur] |= UM_MIDR(x & 0xff, 0, 0, 0);
++	else if (um_cpuinfo_key(line, "CPU variant"))
++		um_host_midr[cur] |= UM_MIDR(0, x & 0xf, 0, 0);
++	else if (um_cpuinfo_key(line, "CPU part"))
++		um_host_midr[cur] |= UM_MIDR(0, 0, x & 0xfff, 0);
++	else if (um_cpuinfo_key(line, "CPU revision"))
++		um_host_midr[cur] |= UM_MIDR(0, 0, 0, x & 0xf);
++	return 0;
++}
++
++/* One CPU's block, in the layout of arch/arm64/kernel/cpuinfo.c:c_show() */
++int arch_show_cpuinfo_cpu(struct seq_file *m, int cpu)
++{
++	u32 midr = READ_ONCE(um_arm64_midr[cpu]);
++	u32 bogo = READ_ONCE(um_arm64_bogo[cpu]);
++	unsigned long hwcap = READ_ONCE(um_arm64_elf_hwcap);
++	unsigned int i;
++
++	if (!bogo) /* host had no BogoMIPS line */
++		bogo = loops_per_jiffy / (5000 / HZ);
++	seq_printf(m, "processor\t: %d\n", cpu);
++	seq_printf(m, "BogoMIPS\t: %u.%02u\n", bogo / 100, bogo % 100);
++	seq_puts(m, "Features\t:");
++	for (i = 0; i < ARRAY_SIZE(um_arm64_hwcap_names); i++)
++		if (hwcap & um_arm64_hwcap_names[i].bit)
++			seq_printf(m, " %s", um_arm64_hwcap_names[i].name);
++	seq_puts(m, "\n");
++	seq_printf(m, "CPU implementer\t: 0x%02x\n", midr >> 24);
++	seq_puts(m, "CPU architecture: 8\n");
++	seq_printf(m, "CPU variant\t: 0x%x\n", (midr >> 20) & 0xf);
++	seq_printf(m, "CPU part\t: 0x%03x\n", (midr >> 4) & 0xfff);
++	seq_printf(m, "CPU revision\t: %d\n\n", midr & 0xf);
++	if (um_host_hardware[0] && cpu == (int)cpumask_last(cpu_online_mask))
++		seq_printf(m, "Hardware\t: %s\n", um_host_hardware);
+ 	return 1;
+ }
+diff --git a/arch/arm64/um/asm/cpuinfo.h b/arch/arm64/um/asm/cpuinfo.h
+--- a/arch/arm64/um/asm/cpuinfo.h
++++ b/arch/arm64/um/asm/cpuinfo.h
+@@ -19,4 +19,11 @@
+ 	unsigned long hwcap2;
+ };
+ 
++/*
++ * Change what CPU @cpu reports in /proc/cpuinfo (MIDR) and, for CPU 0, the
++ * BogoMIPS (x 100) and AT_HWCAP/AT_HWCAP2 of new processes. For root tools
++ * such as KernelSU's CPU spoof extension; see arch/arm64/um/cpuinfo.c.
++ */
++int um_arm64_spoof_cpu(unsigned int cpu, u32 midr, u32 bogomips, u64 hwcap, u64 hwcap2);
++
+ #endif /* __UM_ARM64_CPUINFO_H */
+diff --git a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
+--- a/arch/um/kernel/um_arch.c
++++ b/arch/um/kernel/um_arch.c
+@@ -67,6 +67,11 @@
+ /* Changed in setup_arch, which is called in early boot */
+ static char host_info[(__NEW_UTS_LEN + 1) * 5];
+ 
++int __weak arch_show_cpuinfo_cpu(struct seq_file *m, int cpu)
++{
++	return 0;
++}
++
+ static int show_cpuinfo(struct seq_file *m, void *v)
+ {
+ 	int i = 0;
+@@ -77,6 +82,9 @@
+ 		return 0;
+ #endif
+ 
++	if (arch_show_cpuinfo_cpu(m, i))
++		return 0;
++
+ 	seq_printf(m, "processor\t: %d\n", i);
+ 	seq_printf(m, "vendor_id\t: User Mode Linux\n");
+ 	seq_printf(m, "model name\t: UML\n");
+diff --git a/arch/um/include/shared/arch.h b/arch/um/include/shared/arch.h
+--- a/arch/um/include/shared/arch.h
++++ b/arch/um/include/shared/arch.h
+@@ -16,6 +16,13 @@
+  * architecture-specific portion of the guest's.
+  */
+ extern void arch_show_cpuinfo(struct seq_file *m);
++/*
++ * A subarch that wants /proc/cpuinfo in its native layout (arm64: per-CPU
++ * "CPU implementer/part/..." blocks, no "vendor_id: User Mode Linux") prints a
++ * CPU's whole entry here and returns 1. The default returns 0 and the generic
++ * UML layout is used.
++ */
++extern int arch_show_cpuinfo_cpu(struct seq_file *m, int cpu);
+ extern int arch_parse_host_cpu_flags(char *line);
+ 
+ extern void arch_check_bugs(void);
