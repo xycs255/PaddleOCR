@@ -630,4 +630,10 @@ v65、v66 不用测了，装 v67，测法一样：附加内核参数 `kimage=sha
 再多一项：客户代码先读、再写一个从没碰过的页。两次都在借用方进程里收到 SIGSEGV，处理函数按借来的任务走 UML 正常的缺页处理，
 再把新页映射进来（第二次是写时复制，覆盖旧映射），返回后客户指令重试成功。云端 39 位宿主通过。
 
-v65–v68 不用测了，装 v69，测法一样：附加内核参数 `kimage=shared cohost_test=20`，开机后复制日志，看 `cohost_test` 那几行（最后两行是新的 `guest mm in borrower` 和 `guest faults in borrower`）。
+### v70：借用方里收时钟中断（C1.7 原型）
+
+再多一项：客户代码死循环，借出方每 1 ms 给借用方发一次时钟信号。每次内核都在借用方里以借来的 CPU 和任务运行，
+第 5 次改写客户的程序计数器让它跳出循环（返回 42）。投递信号、切换任务靠的就是这一步。云端 39 位、48 位宿主都通过。
+
+v65–v69 不用测了，装 v70，测法一样：附加内核参数 `kimage=shared cohost_test=20`，开机后复制日志，看 `cohost_test` 那几行
+（最后三行是新的：`guest mm in borrower`、`guest faults in borrower`、`timer in borrower`）。

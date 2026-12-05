@@ -1,8 +1,8 @@
 diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
-index 826cf9fff..76b579585 100644
+index 826cf9fff..cec104f73 100644
 --- a/arch/um/include/shared/os.h
 +++ b/arch/um/include/shared/os.h
-@@ -211,6 +211,37 @@ extern int os_protect_memory(void *addr, unsigned long len,
+@@ -211,6 +211,39 @@ extern int os_protect_memory(void *addr, unsigned long len,
  extern int os_unmap_memory(void *addr, int len);
  extern int os_share_image(unsigned long start, unsigned long len, int fd);
  extern int os_share_image_check(volatile unsigned long *word);
@@ -25,6 +25,8 @@ index 826cf9fff..76b579585 100644
 +extern int os_cohost_fault_setup(int (*kernel)(unsigned long addr, unsigned long ip,
 +					     int is_write));
 +extern unsigned long os_cohost_fault_count(void);
++extern void os_cohost_set_tick(unsigned long ns);
++extern int os_cohost_irq_setup(unsigned long (*kernel)(unsigned long pc));
 +extern long os_cohost_guest_call(unsigned long entry, unsigned long arg);
 +extern int os_cohost_sigsys_test(unsigned long guest_top, unsigned long guest_code,
 +			  long (*kernel)(long, long, long, long, long, long, long),
@@ -55,10 +57,10 @@ index de2b71d35..4d7c80212 100644
  obj-$(CONFIG_GPROF)	+= gprof_syms.o
 diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
 new file mode 100644
-index 000000000..c2118ab15
+index 000000000..9506a1647
 --- /dev/null
 +++ b/arch/um/kernel/cohost_test.c
-@@ -0,0 +1,515 @@
+@@ -0,0 +1,612 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * cohost_test=<n>: boot-time test of co-hosted step C1.3 (see
@@ -430,6 +432,102 @@ index 000000000..c2118ab15
 +		err, t.map_err, t.setup_err);
 +}
 +
++/*
++ * C1.7: a timer interrupt while the borrower runs guest code. The guest
++ * spins forever (b .); the lender, parked, acts as the CPU's timer and
++ * signals the borrower every millisecond. Each tick runs kernel code
++ * there, as the borrowed CPU and task; the fifth moves the guest's pc
++ * past the loop -- the same register access signal delivery needs.
++ */
++#define C17_CODE	0x20200000UL
++#define C17_TICKS	5
++
++struct c17 {
++	struct mm_struct *mm;
++	int map_err, setup_err, cpu, bad;
++	pid_t pid;
++	long ret;
++	unsigned long ticks;
++};
++
++static struct c17 *c17_cur;
++
++static unsigned long cohost_irq_kernel(unsigned long pc)
++{
++	struct c17 *t = c17_cur;
++
++	if (smp_processor_id() != t->cpu || current->pid != t->pid)
++		t->bad++;
++	if (++t->ticks >= C17_TICKS && pc == C17_CODE)
++		return C17_CODE + 4;
++	return pc;
++}
++
++static int borrowed_irq(void *p)
++{
++	struct c17 *t = p;
++
++	t->map_err = cohost_map_range(t->mm, C17_CODE, C17_CODE + PAGE_SIZE, 0,
++				      NULL);
++	if (t->map_err)
++		return 0;
++	t->setup_err = os_cohost_irq_setup(cohost_irq_kernel);
++	if (t->setup_err)
++		return 0;
++	t->ret = os_cohost_guest_call(C17_CODE, 0);
++	return 0;
++}
++
++static void cohost_irq_test(struct c14 *t14)
++{
++	static const u32 code[] = {
++		0x14000000,	/* b .  (spin until the kernel moves us) */
++		0xd2800540,	/* mov x0, #42 */
++		0xd65f03c0,	/* ret */
++	};
++	struct c17 t = { .mm = t14->mm, .pid = current->pid };
++	unsigned long flags, errno_at, a;
++	unsigned long long t0, t1, t2;
++	int host_pid, err;
++	volatile int lent = 0;
++
++	a = vm_mmap(NULL, C17_CODE, PAGE_SIZE, PROT_READ | PROT_EXEC,
++		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
++	if (a == C17_CODE) {
++		/* Read-only for the guest: fill it the way exec would. */
++		struct page *pg;
++		long n;
++
++		mmap_read_lock(t14->mm);
++		n = get_user_pages_remote(t14->mm, C17_CODE, 1, FOLL_FORCE | FOLL_WRITE,
++					  &pg, NULL);
++		mmap_read_unlock(t14->mm);
++		if (n == 1) {
++			memcpy(page_address(pg), code, sizeof(code));
++			put_page(pg);
++		} else {
++			a = 0;
++		}
++	}
++	if (a != C17_CODE) {
++		pr_err("cohost_test: guest irq test setup failed (%#lx)\n", a);
++		return;
++	}
++	c17_cur = &t;
++	os_cohost_set_tick(NSEC_PER_MSEC);
++	local_irq_save(flags);
++	t.cpu = smp_processor_id();
++	err = os_cohost_lend(t.cpu, page_address(t14->stack) +
++			     (PAGE_SIZE << BORROW_STACK_ORDER), borrowed_irq, &t,
++			     &lent, &host_pid, &t0, &t1, &t2, &errno_at);
++	local_irq_restore(flags);
++	os_cohost_set_tick(0);
++	pr_info("cohost_test: timer in borrower (host pid %d): guest spun through %lu ticks, "
++		"kernel ran each as cpu %d task %d (%d wrong), moved the guest pc -> returned %ld "
++		"(%s), %llu us, err %d/%d/%d\n", host_pid, t.ticks, t.cpu, t.pid, t.bad, t.ret,
++		t.ret == 42 ? "ok" : "WRONG", (t2 - t0) / 1000, err, t.map_err, t.setup_err);
++}
++
 +static int cohost_mm_thread(void *p)
 +{
 +	static const u32 code[] = {
@@ -470,6 +568,7 @@ index 000000000..c2118ab15
 +		strncmp(t->seen, init_utsname()->sysname, sizeof(t->seen) - 1) ? "WRONG" : "ok",
 +		mark == C14_MAGIC ? "ok" : "NOT shared", err, t->map_err, t->trap_err);
 +	cohost_fault_test(t);
++	cohost_irq_test(t);
 +	err = 0;
 +unuse:
 +	kthread_unuse_mm(t->mm);
@@ -598,10 +697,10 @@ index f8d672d57..4d2b4146a 100644
  
 diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 new file mode 100644
-index 000000000..550a8b176
+index 000000000..592126dd6
 --- /dev/null
 +++ b/arch/um/os-Linux/cohost.c
-@@ -0,0 +1,512 @@
+@@ -0,0 +1,566 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Co-hosted mode, step C1.3 (android/docs/cohost.md): lend a CPU to another
@@ -801,6 +900,19 @@ index 000000000..550a8b176
 + * *done, *host_pid and the times must be in kernel (shared) memory.
 + * Returns 0, or -errno.
 + */
++/*
++ * C1.7: while a CPU is lent, its timer must reach whoever holds it. With
++ * a tick set, the lender -- parked anyway -- turns into that CPU's timer
++ * and signals the borrower every tick_ns (in the real thing, the per-CPU
++ * timer thread tgkills the current holder).
++ */
++static unsigned long lend_tick_ns;
++
++void os_cohost_set_tick(unsigned long ns)
++{
++	lend_tick_ns = ns;
++}
++
 +int os_cohost_lend(int cpu, void *stack_top, int (*fn)(void *), void *arg,
 +		   volatile int *done, int *host_pid,
 +		   unsigned long long *t_start, unsigned long long *t_entry,
@@ -827,9 +939,18 @@ index 000000000..550a8b176
 +		err = (int) pid;
 +		goto out;
 +	}
++	if (lend_tick_ns) {
++		ts.tv_sec = lend_tick_ns / 1000000000UL;
++		ts.tv_nsec = lend_tick_ns % 1000000000UL;
++	}
 +	while (!__atomic_load_n(done, __ATOMIC_ACQUIRE)) {
 +		if (syscall(__NR_futex, done, FUTEX_WAIT, 0, &ts, NULL, 0) < 0 &&
 +		    errno == ETIMEDOUT) {
++			if (lend_tick_ns &&
++			    mono_ns() - *t_start < 5000000000ULL) {
++				syscall(__NR_kill, pid, SIGALRM);
++				continue;
++			}
 +			/* The borrower died or hangs: don't let wait4()
 +			 * hang the boot with it. */
 +			err = -ETIMEDOUT;
@@ -1061,6 +1182,38 @@ index 000000000..550a8b176
 +unsigned long os_cohost_fault_count(void)
 +{
 +	return __atomic_load_n(&fault_count, __ATOMIC_RELAXED);
++}
++
++/*
++ * C1.7: the timer interrupt arrives as SIGALRM in the process holding the
++ * CPU, wherever it is -- here, in the middle of guest code. The kernel
++ * runs its tick and may redirect the guest (signal delivery, a switch to
++ * another task): it returns the pc to resume at.
++ */
++static unsigned long (*irq_kernel)(unsigned long pc);
++
++static void cohost_alrm_handler(int sig, siginfo_t *si, void *ctx)
++{
++	ucontext_t *uc = ctx;
++
++	uc->uc_mcontext.pc = irq_kernel(uc->uc_mcontext.pc);
++}
++
++int os_cohost_irq_setup(unsigned long (*kernel)(unsigned long pc))
++{
++	struct sigaction sa = { };
++	sigset_t alrm;
++
++	irq_kernel = kernel;
++	sa.sa_sigaction = cohost_alrm_handler;
++	sa.sa_flags = SA_SIGINFO;
++	sigfillset(&sa.sa_mask);
++	if (sigaction(SIGALRM, &sa, NULL) < 0)
++		return -errno;
++	sigemptyset(&alrm);
++	sigaddset(&alrm, SIGALRM);
++	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &alrm, NULL, _NSIG / 8);
++	return 0;
 +}
 +
 +/* Call guest code: entry(arg) with the guest's calling convention. */
