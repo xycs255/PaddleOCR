@@ -599,3 +599,13 @@ M0 里虚拟机的系统调用要 52 µs，读时钟 30 µs，而交接的下限
 
 云端回归（带 `kimage=shared`，48 位宿主）：安卓开到和 v64 相同的探针点，zygote、surfaceflinger、servicemanager、vold、netd 都在运行
 （云端模拟太慢，两个版本都到不了 boot_completed，30 分钟后被停掉）。
+
+### v66：v65 的借 CPU 测试改用专门的宿主线程 fork
+
+v65 发出后，用一个 bionic 静态小程序在云端 39 位宿主上查了：主线程的 errno 在 libc 的 `main_thread` 结构里，就在镜像 bss 中。
+镜像共享以后，从主线程 fork 出来的进程会共用一个 errno。别的线程没有这个问题。
+
+所以借用方改成由一个专门的宿主线程（spawner）fork，每次借 CPU 时借用方自己设置 CPU 编号。
+测试多报一行：借用方的 errno 在不在内核镜像里（应该是 outside）。云端结果不变，errno 在镜像外。
+
+v65 不用测了，直接装 v66，测法和 v65 一样。

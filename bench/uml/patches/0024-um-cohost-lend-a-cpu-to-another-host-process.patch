@@ -1,8 +1,8 @@
 diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
-index 826cf9fff..d235b560f 100644
+index 826cf9fff..4a356047f 100644
 --- a/arch/um/include/shared/os.h
 +++ b/arch/um/include/shared/os.h
-@@ -211,6 +211,22 @@ extern int os_protect_memory(void *addr, unsigned long len,
+@@ -211,6 +211,25 @@ extern int os_protect_memory(void *addr, unsigned long len,
  extern int os_unmap_memory(void *addr, int len);
  extern int os_share_image(unsigned long start, unsigned long len, int fd);
  extern int os_share_image_check(volatile unsigned long *word);
@@ -10,18 +10,21 @@ index 826cf9fff..d235b560f 100644
 +/* cohost.c */
 +struct os_cohost_pool {
 +	volatile int go, done, quit;
++	int cpu;
 +	int (*fn)(void *);
 +	void *arg;
 +	long pid;
 +};
 +extern int os_cohost_pool_start(struct os_cohost_pool *pool, void *stack_top);
-+extern int os_cohost_pool_lend(struct os_cohost_pool *pool, int (*fn)(void *), void *arg);
++extern int os_cohost_pool_lend(struct os_cohost_pool *pool, int cpu, int (*fn)(void *), void *arg);
++extern int os_cohost_init(void);
++extern void os_set_curr_cpu(int cpu);
 +extern void os_cohost_pool_stop(struct os_cohost_pool *pool);
 +extern unsigned long long os_cohost_now_ns(void);
-+extern int os_cohost_lend(void *stack_top, int (*fn)(void *), void *arg,
++extern int os_cohost_lend(int cpu, void *stack_top, int (*fn)(void *), void *arg,
 +			  volatile int *done, int *host_pid,
 +			  unsigned long long *t_start, unsigned long long *t_entry,
-+			  unsigned long long *t_back);
++			  unsigned long long *t_back, unsigned long *errno_at);
  extern int os_drop_memory(void *addr, int length);
  extern int can_drop_memory(void);
  
@@ -40,10 +43,10 @@ index de2b71d35..4d7c80212 100644
  obj-$(CONFIG_GPROF)	+= gprof_syms.o
 diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
 new file mode 100644
-index 000000000..5a7d40aaf
+index 000000000..8716477b6
 --- /dev/null
 +++ b/arch/um/kernel/cohost_test.c
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,193 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * cohost_test=<n>: boot-time test of co-hosted step C1.3 (see
@@ -66,6 +69,8 @@ index 000000000..5a7d40aaf
 +#include <linux/mm.h>
 +#include <linux/string.h>
 +#include <linux/smp.h>
++#include <asm/sections.h>
++#include <as-layout.h>
 +#include <os.h>
 +
 +static int cohost_test_runs;
@@ -81,6 +86,7 @@ index 000000000..5a7d40aaf
 +	char comm[TASK_COMM_LEN];
 +	int kmalloc_ok;
 +	unsigned long long t_start, t_entry, t_back;
++	unsigned long errno_at;		/* where the borrower's errno lives */
 +};
 +
 +static unsigned long cohost_test_word;	/* kernel .bss */
@@ -139,7 +145,7 @@ index 000000000..5a7d40aaf
 +		b->cpu = -1;
 +		local_irq_save(flags);
 +		t0 = os_cohost_now_ns();
-+		err = os_cohost_pool_lend(pool, borrowed_light, b);
++		err = os_cohost_pool_lend(pool, cpu, borrowed_light, b);
 +		dt = os_cohost_now_ns() - t0;
 +		local_irq_restore(flags);
 +		if (b->cpu != cpu || b->pid != current->pid)
@@ -166,11 +172,16 @@ index 000000000..5a7d40aaf
 +	unsigned long long spawn = 0, total = 0, spawn_min = ~0ULL;
 +	struct page *stack;
 +	struct borrow *b;
-+	unsigned long flags, word0;
++	unsigned long flags, word0, errno_at = 0;
 +	int i, err = 0, good = 0, host_pid0 = 0;
 +
 +	if (cohost_test_runs <= 0)
 +		return 0;
++	err = os_cohost_init();
++	if (err) {
++		pr_err("cohost_test: no spawner thread, err %d\n", err);
++		return 0;
++	}
 +
 +	b = kzalloc(sizeof(*b), GFP_KERNEL);
 +	stack = alloc_pages(GFP_KERNEL, BORROW_STACK_ORDER);
@@ -186,10 +197,11 @@ index 000000000..5a7d40aaf
 +		memset(b, 0, sizeof(*b));
 +		local_irq_save(flags);
 +		cpu = smp_processor_id();
-+		err = os_cohost_lend(page_address(stack) +
++		err = os_cohost_lend(cpu, page_address(stack) +
 +				     (PAGE_SIZE << BORROW_STACK_ORDER),
 +				     borrowed, b, &b->done, &b->host_pid,
-+				     &b->t_start, &b->t_entry, &b->t_back);
++				     &b->t_start, &b->t_entry, &b->t_back,
++				     &b->errno_at);
 +		local_irq_restore(flags);
 +		if (err)
 +			break;
@@ -197,8 +209,10 @@ index 000000000..5a7d40aaf
 +		    !strcmp(b->comm, current->comm) && b->kmalloc_ok &&
 +		    b->host_pid != os_getpid())
 +			good++;
-+		if (!host_pid0)
++		if (!host_pid0) {
 +			host_pid0 = b->host_pid;
++			errno_at = b->errno_at;
++		}
 +		spawn += b->t_entry - b->t_start;
 +		total += b->t_back - b->t_start;
 +		if (b->t_entry - b->t_start < spawn_min)
@@ -210,6 +224,10 @@ index 000000000..5a7d40aaf
 +		good, cohost_test_runs, host_pid0, os_getpid(),
 +		cohost_test_word - word0 == i ? "ok" : "NOT shared",
 +		word0, cohost_test_word, err);
++	/* Must be private: in the image it would be shared (kimage=shared). */
++	pr_info("cohost_test: borrower errno at %#lx, %s the kernel image\n", errno_at,
++		errno_at >= (unsigned long) __binary_start &&
++		errno_at < (unsigned long) _end ? "INSIDE" : "outside");
 +	if (i)
 +		pr_info("cohost_test: fork->borrower entry avg %llu us (min %llu), "
 +			"lend round trip avg %llu us\n",
@@ -246,10 +264,10 @@ index f8d672d57..4d2b4146a 100644
  
 diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 new file mode 100644
-index 000000000..69294a584
+index 000000000..0f1921464
 --- /dev/null
 +++ b/arch/um/os-Linux/cohost.c
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,320 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Co-hosted mode, step C1.3 (android/docs/cohost.md): lend a CPU to another
@@ -269,11 +287,19 @@ index 000000000..69294a584
 + * thread-local storage, host stacks, libc's heap. It runs on a stack the
 + * kernel allocated for it.
 + *
-+ * The clone is raw, not libc's clone(): bionic's wrapper updates the
-+ * caller's cached pid in its pthread structure, which for the main thread
-+ * of a static binary sits in the image's bss -- shared memory now.
++ * Borrowers are forked by a dedicated host thread, the spawner, never by a
++ * CPU thread. A static bionic binary keeps the *main* thread's errno in
++ * libc's main_thread structure in the image's bss -- shared memory once
++ * kimage=shared -- so everything forked from the main thread would share
++ * one errno. Every other pthread has its errno and TLS in private mappings,
++ * and so does everything forked from it. The borrower therefore does not
++ * inherit the right CPU number either: each lend sets it (os_set_curr_cpu).
++ *
++ * The clone is raw, not libc's clone(): bionic's wrapper also updates the
++ * caller's cached pid in its pthread structure.
 + */
 +#include <errno.h>
++#include <pthread.h>
 +#include <signal.h>
 +#include <stddef.h>
 +#include <time.h>
@@ -309,6 +335,11 @@ index 000000000..69294a584
 +	".size cohost_raw_clone, .-cohost_raw_clone\n");
 +#endif
 +
++/* os-Linux/smp.c; without SMP there is only CPU 0 */
++void __attribute__((weak)) os_set_curr_cpu(int cpu)
++{
++}
++
 +static unsigned long long mono_ns(void)
 +{
 +	struct timespec ts;
@@ -317,12 +348,86 @@ index 000000000..69294a584
 +	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 +}
 +
++/* ---- the spawner thread ---- */
++static struct {
++	volatile int req, ack;
++	void *stack;
++	void (*fn)(void *);
++	void *arg;
++	long pid;
++} sp;
++static pthread_t spawner;
++static int spawner_up;
++
++static void *spawner_main(void *unused)
++{
++	sigset_t all;
++	int seen = 0;
++
++	/* Borrowers inherit this mask: no host signal reaches them. */
++	sigfillset(&all);
++	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, NULL, _NSIG / 8);
++	for (;;) {
++		while (__atomic_load_n(&sp.req, __ATOMIC_ACQUIRE) == seen)
++			syscall(__NR_futex, &sp.req, FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0);
++		seen = sp.req;
++#ifdef __aarch64__
++		sp.pid = cohost_raw_clone(0, sp.stack, NULL, sp.fn, sp.arg);
++#else
++		sp.pid = -ENOSYS;
++#endif
++		__atomic_store_n(&sp.ack, seen, __ATOMIC_RELEASE);
++		syscall(__NR_futex, &sp.ack, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
++	}
++	return NULL;
++}
++
++/* Process context, interrupts enabled: pthread_create allocates. */
++int os_cohost_init(void)
++{
++	sigset_t all, old;
++	int err;
++
++	if (spawner_up)
++		return 0;
++	/* Block everything while creating it, so the new thread never runs
++	 * a kernel signal handler before it has set its own mask. */
++	sigfillset(&all);
++	pthread_sigmask(SIG_SETMASK, &all, &old);
++	err = pthread_create(&spawner, NULL, spawner_main, NULL);
++	pthread_sigmask(SIG_SETMASK, &old, NULL);
++	if (err)
++		return -err;
++	spawner_up = 1;
++	return 0;
++}
++
++/* Fork a borrower (through the spawner) that runs fn(arg) on stack_top. */
++static long cohost_spawn(void *stack_top, void (*fn)(void *), void *arg)
++{
++	int req;
++
++	if (!spawner_up)
++		return -EAGAIN;
++	sp.stack = stack_top;
++	sp.fn = fn;
++	sp.arg = arg;
++	req = sp.req + 1;
++	__atomic_store_n(&sp.req, req, __ATOMIC_RELEASE);
++	syscall(__NR_futex, &sp.req, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
++	while (__atomic_load_n(&sp.ack, __ATOMIC_ACQUIRE) != req)
++		syscall(__NR_futex, &sp.ack, FUTEX_WAIT_PRIVATE, req - 1, NULL, NULL, 0);
++	return sp.pid;
++}
++
 +struct lend {
++	int cpu;
 +	int (*fn)(void *);
 +	void *arg;
 +	volatile int *done;
 +	int *host_pid;
 +	unsigned long long *t_entry;
++	unsigned long *errno_at;
 +};
 +
 +/* Runs in the borrower, on the kernel-allocated stack. */
@@ -332,6 +437,8 @@ index 000000000..69294a584
 +
 +	*l->t_entry = mono_ns();
 +	*l->host_pid = syscall(__NR_getpid);
++	*l->errno_at = (unsigned long) &errno;
++	os_set_curr_cpu(l->cpu);
 +	l->fn(l->arg);
 +	/* done lives in kernel memory, shared with the lender: a plain
 +	 * (not FUTEX_PRIVATE) futex works across the two processes. */
@@ -349,13 +456,13 @@ index 000000000..69294a584
 + * *done, *host_pid and the times must be in kernel (shared) memory.
 + * Returns 0, or -errno.
 + */
-+int os_cohost_lend(void *stack_top, int (*fn)(void *), void *arg,
++int os_cohost_lend(int cpu, void *stack_top, int (*fn)(void *), void *arg,
 +		   volatile int *done, int *host_pid,
 +		   unsigned long long *t_start, unsigned long long *t_entry,
-+		   unsigned long long *t_back)
++		   unsigned long long *t_back, unsigned long *errno_at)
 +{
 +#ifdef __aarch64__
-+	struct lend l = { fn, arg, done, host_pid, t_entry };
++	struct lend l = { cpu, fn, arg, done, host_pid, t_entry, errno_at };
 +	struct timespec ts = { .tv_sec = 5 };
 +	sigset_t all, old;
 +	long pid;
@@ -370,7 +477,7 @@ index 000000000..69294a584
 +	 * lend is on the caller's kernel stack, which is in physmem and so
 +	 * shared; the lender keeps this frame alive until the borrower is
 +	 * done, and the borrower only reads it. */
-+	pid = cohost_raw_clone(0, stack_top, NULL, borrower, &l);
++	pid = cohost_spawn(stack_top, borrower, &l);
 +	if (pid < 0) {
 +		err = (int) pid;
 +		goto out;
@@ -414,6 +521,7 @@ index 000000000..69294a584
 +		seen = pool->go;
 +		if (pool->quit)
 +			break;
++		os_set_curr_cpu(pool->cpu);
 +		pool->fn(pool->arg);
 +		__atomic_store_n(&pool->done, seen, __ATOMIC_RELEASE);
 +		syscall(__NR_futex, &pool->done, FUTEX_WAKE, 1, NULL, NULL, 0);
@@ -425,13 +533,8 @@ index 000000000..69294a584
 +int os_cohost_pool_start(struct os_cohost_pool *pool, void *stack_top)
 +{
 +#ifdef __aarch64__
-+	sigset_t all, old;
-+
 +	pool->go = pool->done = pool->quit = 0;
-+	sigfillset(&all);
-+	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, &old, _NSIG / 8);
-+	pool->pid = cohost_raw_clone(0, stack_top, NULL, pool_borrower, pool);
-+	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &old, NULL, _NSIG / 8);
++	pool->pid = cohost_spawn(stack_top, pool_borrower, pool);
 +	return pool->pid < 0 ? (int) pool->pid : 0;
 +#else
 +	return -ENOSYS;
@@ -439,7 +542,7 @@ index 000000000..69294a584
 +}
 +
 +/* Lend this CPU to the pooled borrower for one call of fn(arg). */
-+int os_cohost_pool_lend(struct os_cohost_pool *pool, int (*fn)(void *), void *arg)
++int os_cohost_pool_lend(struct os_cohost_pool *pool, int cpu, int (*fn)(void *), void *arg)
 +{
 +	struct timespec ts = { .tv_sec = 5 };
 +	sigset_t all, old;
@@ -447,6 +550,7 @@ index 000000000..69294a584
 +
 +	sigfillset(&all);
 +	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, &old, _NSIG / 8);
++	pool->cpu = cpu;
 +	pool->fn = fn;
 +	pool->arg = arg;
 +	go = pool->go + 1;
@@ -484,3 +588,20 @@ index 000000000..69294a584
 +{
 +	return mono_ns();
 +}
+diff --git a/arch/um/os-Linux/smp.c b/arch/um/os-Linux/smp.c
+index 18d3858a7..f7f233e9f 100644
+--- a/arch/um/os-Linux/smp.c
++++ b/arch/um/os-Linux/smp.c
+@@ -26,6 +26,12 @@ int uml_curr_cpu(void)
+ 	return __curr_cpu;
+ }
+ 
++/* Co-hosted mode: a host process that borrows CPU n (os-Linux/cohost.c). */
++void os_set_curr_cpu(int cpu)
++{
++	__curr_cpu = cpu;
++}
++
+ static pthread_t cpu_threads[CONFIG_NR_CPUS];
+ 
+ static void *cpu_thread(void *arg)
