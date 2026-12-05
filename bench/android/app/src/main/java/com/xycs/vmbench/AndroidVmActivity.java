@@ -674,10 +674,12 @@ public class AndroidVmActivity extends Activity {
       "跟踪（atrace）：" + (trace ? "开" : "关"),
       "测流畅度：" + (autoSwipe ? "自动滑" : "手动滑"),
       GFX_MODE_BTN[gfxMode] + "（" + GFX_MODE_DESC[gfxMode] + "）",
+      "附加内核参数：" + (extraArgs().isEmpty() ? "无" : extraArgs()),
     };
     new AlertDialog.Builder(this).setTitle("开发者选项（点一下切换）").setItems(items, (d, w) -> {
       if (w == 0) trace = !trace;
       else if (w == 1) autoSwipe = !autoSwipe;
+      else if (w == 3) { editExtraArgs(); return; }
       else if (vm != null) Toast.makeText(this, "虚拟机运行中不能改图形模式", Toast.LENGTH_SHORT).show();
       else {
         gfxMode = (gfxMode + 1) % 3;
@@ -687,6 +689,31 @@ public class AndroidVmActivity extends Activity {
       }
       devMenu();
     }).setNegativeButton("关闭", null).show();
+  }
+
+  /** 附加内核参数：下次开机时加在内核参数最后（空格分开），比如同址模式测试 kimage=shared cohost_test=20 */
+  private String extraArgs() {
+    return getSharedPreferences(PREFS, MODE_PRIVATE).getString("extraArgs", "").trim();
+  }
+
+  private void editExtraArgs() {
+    EditText e = new EditText(this);
+    e.setText(extraArgs());
+    e.setHint("kimage=shared cohost_test=20");
+    e.setSingleLine(false);
+    new AlertDialog.Builder(this).setTitle("附加内核参数")
+        .setMessage("下次开机生效，加在内核参数最后，空格分开。不懂的话留空。")
+        .setView(e)
+        .setPositiveButton("保存", (d, w) -> {
+          getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+              .putString("extraArgs", e.getText().toString().trim().replaceAll("\\s+", " ")).apply();
+          devMenu();
+        })
+        .setNeutralButton("清空", (d, w) -> {
+          getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove("extraArgs").apply();
+          devMenu();
+        })
+        .setNegativeButton("取消", (d, w) -> devMenu()).show();
   }
 
   /**
@@ -1109,6 +1136,8 @@ public class AndroidVmActivity extends Activity {
       cmd.add("androidboot.opengles.version=196608");
     }
     if (netSock != null) cmd.add("vec0:transport=bess,dst=" + netSock.getPath() + ",mac=" + GUEST_MAC);
+    String extra = extraArgs();
+    if (!extra.isEmpty()) cmd.addAll(Arrays.asList(extra.split(" ")));
     post("启动：" + TextUtils.join(" ", cmd.subList(1, cmd.size())).replace(dir.getPath() + "/", ""));
     openLogFile();
 

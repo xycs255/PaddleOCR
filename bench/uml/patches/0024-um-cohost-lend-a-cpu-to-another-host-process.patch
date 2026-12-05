@@ -174,10 +174,10 @@ index f8d672d57..4d2b4146a 100644
  
 diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 new file mode 100644
-index 000000000..53deef6c0
+index 000000000..125b07739
 --- /dev/null
 +++ b/arch/um/os-Linux/cohost.c
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,145 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Co-hosted mode, step C1.3 (android/docs/cohost.md): lend a CPU to another
@@ -306,7 +306,10 @@ index 000000000..53deef6c0
 +	while (!__atomic_load_n(done, __ATOMIC_ACQUIRE)) {
 +		if (syscall(__NR_futex, done, FUTEX_WAIT, 0, &ts, NULL, 0) < 0 &&
 +		    errno == ETIMEDOUT) {
++			/* The borrower died or hangs: don't let wait4()
++			 * hang the boot with it. */
 +			err = -ETIMEDOUT;
++			syscall(__NR_kill, pid, SIGKILL);
 +			break;
 +		}
 +	}
