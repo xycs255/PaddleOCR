@@ -363,13 +363,35 @@ static void *sd_loop(void *arg)
 	return NULL;
 }
 
+static unsigned long cnt_now(void)
+{
+	unsigned long c;
+
+	asm volatile("isb; mrs %0, cntvct_el0" : "=r" (c));
+	return c;
+}
+
+/* spin (no syscalls) for up to ms milliseconds or until the loop has done n more accesses */
+static int sd_watch(long n, int ms)
+{
+	unsigned long f, c0 = cnt_now();
+	long h0 = sd_hits;
+
+	asm volatile("mrs %0, cntfrq_el0" : "=r" (f));
+	while (cnt_now() - c0 < f / 1000 * ms)
+		if (n && sd_hits - h0 >= n)
+			return 1;
+	return 0;
+}
+
+/* -1: the two never ran at the same time (one CPU), so nothing was tested */
 static int shootdown_one(int unmap, long *stale)
 {
 	struct sigaction sa = { .sa_handler = sd_segv }, old;
 	struct timespec d = { 0, 1000000 };
 	pthread_t th;
 	long h0;
-	int k, ok;
+	int k, ok, together = 0;
 
 	sigaction(SIGSEGV, &sa, &old);
 	sd_page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -377,17 +399,22 @@ static int shootdown_one(int unmap, long *stale)
 	sd_hits = 0;
 	sd_faulted = sd_stop = 0;
 	pthread_create(&th, NULL, sd_loop, unmap ? (void *) 1 : NULL);
-	for (k = 0; k < 3000 && sd_hits < 200000; k++)	/* it is running */
+	for (k = 0; k < 3000 && sd_hits < 1000; k++)		/* it has started */
 		nanosleep(&d, NULL);
+	/* both running right now: it counts on while this thread spins */
+	for (k = 0; k < 200 && !together; k++) {
+		together = sd_watch(1000, 20);
+		if (!together)
+			nanosleep(&d, NULL);
+	}
 	if (unmap)
 		munmap(sd_page, 4096);
 	else
 		mprotect(sd_page, 4096, PROT_READ);
 	h0 = sd_hits;
-	d.tv_nsec = 20000000;
-	nanosleep(&d, NULL);
+	sd_watch(0, 20);				/* spin, so it keeps its CPU too */
 	*stale = sd_hits - h0;
-	ok = sd_faulted && *stale <= 1;
+	ok = together ? sd_faulted && *stale <= 1 : -1;
 	sd_stop = 1;
 	pthread_join(th, NULL);
 	sigaction(SIGSEGV, &old, NULL);
@@ -401,10 +428,12 @@ static int shootdown_tests(void)
 	long s1 = -1, s2 = -1;
 	int ok1 = shootdown_one(0, &s1), ok2 = shootdown_one(1, &s2);
 
-	printf("cohost-hello: threads: a running sibling saw mprotect after %ld stale writes, "
-	       "munmap after %ld stale reads (%s)\n", s1, s2, ok1 && ok2 ? "ok" : "WRONG");
+	printf("cohost-hello: threads: a sibling running at the same time saw mprotect after %ld "
+	       "stale writes, munmap after %ld stale reads (%s)\n", s1, s2,
+	       ok1 < 0 || ok2 < 0 ? "not run at the same time, one CPU?" :
+	       ok1 && ok2 ? "ok" : "WRONG");
 	fflush(stdout);
-	return !(ok1 && ok2);
+	return !ok1 || !ok2;
 }
 
 /*
