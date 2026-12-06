@@ -460,11 +460,16 @@ public final class VmEngine {
         importingSys = false;
         changed();
         if (done != null) ui.post(() -> done.done(slot.id()));
-      } catch (Exception e) {
+      } catch (Exception | OutOfMemoryError e) {
+        // OutOfMemoryError：7z / xz 极限压缩的字典可以上百 MB 到 1.5 GB，解压要一样大的内存。
+        // 不接住的话整个 App 闪退
+        String why = e instanceof OutOfMemoryError
+            ? "压缩包用的字典太大，手机给 App 的内存不够解（7z 极限压缩常见），请在电脑上解压成 .img 或重新压成 .img.xz 再导入"
+            : e.getMessage();
         slot.delete();
         importingSys = false;
-        post("导入系统失败：" + e.getMessage());
-        toast("导入失败：" + e.getMessage());
+        post("导入系统失败：" + why);
+        toast("导入失败：" + why);
         changed();
       }
     }, "import-system").start();
