@@ -17,11 +17,17 @@ chk() {	# 名字 期望 实际
 "$BB" rm -rf "$T"
 "$BB" mkdir -p "$T/bin" || { echo "busybox sh: cannot make $T"; exit 99; }
 for a in awk cat cmp cp cut echo env expr false grep gunzip gzip head kill ls md5sum mkdir \
-	mount mv rm sed seq sh sleep sort tail tee tr true umount uniq wc xargs yes; do
+	mknod mount mv rm sed seq sh sleep sort tail tee tr true umount uniq wc xargs yes; do
 	"$BB" ln -s "$BB" "$T/bin/$a"
 done
 PATH="$T/bin"
 cd "$T" || exit 98
+# 这么早还没有 /dev（vinit 之后才挂 devtmpfs），sh 的后台任务要从 /dev/null 读：先建一个，最后删掉
+made_null=
+if [ ! -e /dev/null ]; then
+	mkdir -p /dev && mknod -m 666 /dev/null c 1 3 && made_null=1
+fi
+chk dev-null "" "$(echo x > /dev/null; cat /dev/null)"
 
 # 管道、命令替换、子 shell
 chk pipe4 3 "$(seq 1 3 | sort -r | cat | wc -l)"
@@ -96,6 +102,7 @@ else
 fi
 
 cd /
+[ -n "$made_null" ] && "$BB" rm -f /dev/null
 "$BB" rm -rf "$T"
 echo "busybox sh: $n checks, $bad failed"
 exit $bad
