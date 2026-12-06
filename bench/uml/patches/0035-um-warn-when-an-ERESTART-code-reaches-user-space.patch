@@ -1,0 +1,29 @@
+diff --git a/arch/um/kernel/process.c b/arch/um/kernel/process.c
+--- a/arch/um/kernel/process.c
++++ b/arch/um/kernel/process.c
+@@ -102,6 +102,25 @@
+ 			resume_user_mode_work(regs);
+ 		thread_flags = read_thread_flags();
+ 	}
++
++	/*
++	 * The -ERESTART* codes (512..516) are kernel-internal: do_signal()
++	 * turns every one of them into -EINTR or a restart before the task
++	 * goes back to user space. One reaching user space means a path that
++	 * returned it without a signal being seen, or a restart that was
++	 * skipped. Seen once on a phone (v59): zygote's poll() came back -1
++	 * with an errno that was not EINTR and zygote aborted. Say so when it
++	 * happens, so the next one comes with a name: a compare per return
++	 * to user space, ratelimited.
++	 */
++	if (PT_REGS_SYSCALL_NR(regs) >= 0) {
++		long ret = PT_REGS_SYSCALL_RET(regs);
++
++		if (ret <= -ERESTARTSYS && ret >= -ERESTART_RESTARTBLOCK)
++			pr_warn_ratelimited("um: syscall %ld returned %ld to user space (%s, pid %d)\n",
++					    PT_REGS_SYSCALL_NR(regs), ret,
++					    current->comm, task_pid_nr(current));
++	}
+ }
+ 
+ int get_current_pid(void)
