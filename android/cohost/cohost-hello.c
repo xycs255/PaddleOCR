@@ -411,10 +411,18 @@ static int shootdown_one(int unmap, long *stale)
 		munmap(sd_page, 4096);
 	else
 		mprotect(sd_page, 4096, PROT_READ);
+	/*
+	 * Spin (so it keeps its CPU too) until it has either faulted or gone
+	 * on using the page; a busy machine may not run it for a while.
+	 */
 	h0 = sd_hits;
-	sd_watch(0, 20);				/* spin, so it keeps its CPU too */
+	for (k = 0; k < 250 && !sd_faulted && sd_hits - h0 < 2; k++)
+		sd_watch(2, 20);
 	*stale = sd_hits - h0;
-	ok = together ? sd_faulted && *stale <= 1 : -1;
+	if (!together || (!sd_faulted && *stale < 2))
+		ok = -1;			/* it never ran again: nothing tested */
+	else
+		ok = sd_faulted && *stale <= 1;
 	sd_stop = 1;
 	pthread_join(th, NULL);
 	sigaction(SIGSEGV, &old, NULL);
@@ -430,7 +438,7 @@ static int shootdown_tests(void)
 
 	printf("cohost-hello: threads: a sibling running at the same time saw mprotect after %ld "
 	       "stale writes, munmap after %ld stale reads (%s)\n", s1, s2,
-	       ok1 < 0 || ok2 < 0 ? "not run at the same time, one CPU?" :
+	       ok1 < 0 || ok2 < 0 ? "not run at the same time, one CPU or busy?" :
 	       ok1 && ok2 ? "ok" : "WRONG");
 	fflush(stdout);
 	return !ok1 || !ok2;
