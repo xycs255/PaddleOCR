@@ -30,6 +30,8 @@ final class VmGfx {
   private static int surfaceWidth, surfaceHeight;
 
   private static volatile String applied;
+  /** 渲染器按这个尺寸起的（整个进程只起一次）；0 = 还没起 */
+  static volatile int startedWidth, startedHeight;
 
   private VmGfx() {}
 
@@ -62,6 +64,8 @@ final class VmGfx {
     }
     logFile(log.getPath());
     sock.delete();
+    startedWidth = width;
+    startedHeight = height;
     thread = new Thread(() -> {
       int r = run(sock.getPath(), width, height);
       if (r != 0) error = "图形渲染器启动失败（" + r + "）";

@@ -50,8 +50,14 @@ import java.util.Locale;
 public class AndroidVmActivity extends Activity {
   private static final int MAX_LOG_CHARS = 300_000;
   private static final long USERDATA_BYTES = 8L << 30;
-  // 客户机屏幕（渲染器报给 SurfaceFlinger 的尺寸）
-  private static final int GUEST_W = 720, GUEST_H = 1280, GUEST_DPI = 320;
+  // 客户机屏幕（渲染器报给 SurfaceFlinger 的尺寸）：「设置」里选。渲染器每个 App 进程只按第一次的尺寸起，
+  // 改了分辨率要重开 App；DPI 是开机参数，下次开机就生效
+  private static final int[][] RES_CHOICES = {{720, 1280}, {1080, 1920}, {1080, 2340}};
+  private static final int[] DPI_CHOICES = {0, 240, 320, 400, 480};  // 0 = 按分辨率（宽 360dp）
+  private static final int[] MEM_CHOICES = {0, 2048, 3072, 4096, 6144};  // 0 = 自动（手机内存的 1/4，2–4 GB）
+  private int guestW = 720, guestH = 1280;
+  // 开发者选项里「同址模式测试」打开时加的开机参数
+  private static final String COHOST_TEST_ARGS = "kimage=shared cohost_layout=1 cohost_test=20 cohost_exec=2";
 
   private final Handler ui = new Handler(Looper.getMainLooper());
   private final StringBuilder log = new StringBuilder();
@@ -75,9 +81,8 @@ public class AndroidVmActivity extends Activity {
   // 界面（v61 重做）：配色和控件样式在 Ui 里
   private Ui u;
   private TextView subtitle, sysValue, tabScreen, tabLog;
-  private TextView[] cpuSeg;
   private static final int[] CPU_CHOICES = {1, 2, 4, 6};
-  private LinearLayout setupCard, statusRow, sysRow, cpuRow;
+  private LinearLayout setupCard, statusRow, sysRow;
   private android.view.View statusDot;
   private FrameLayout area;
   private int baseUiFlags;
@@ -94,6 +99,13 @@ public class AndroidVmActivity extends Activity {
   private volatile boolean busy;
   private volatile boolean stopping;
   private int ncpus = 4;
+  private TextView statusDetail, cfgValue;
+  private LinearLayout cfgRow, ctlRow;
+  private Button restartBtn, settingsBtn, smoothBtn;
+  /** 按了「关机」：等安卓自己关；再按一次（按钮变成「强制停止」）直接结束进程 */
+  private volatile boolean shuttingDown;
+  private volatile long vmStartedAt;
+  private volatile int vmPid;
   /** 内核补丁 0009（system_server 能把应用线程挪进 top-app 等分组）开关，用来对比流畅度 */
   // 显卡通道非阻塞读也睡着等数据（内核补丁 0013，开机参数 gfpipe_nonblock_wait），关掉可对比旧的空转行为
   /** 测流畅度时顺便用 atrace 记录调度、定时器和各进程的跟踪段（会拖慢一些，默认关） */
@@ -124,7 +136,6 @@ public class AndroidVmActivity extends Activity {
   private volatile boolean ksuRebootAfter;
   // 测速（M0 基准）：同一个程序 libvmperf.so 先在手机上跑，再放进虚拟机跑，对比每项的倍数
   private static final String PERF_MARK = "==测速结束==";
-  private Button perfBtn;
   private volatile boolean perfBusy;
   private volatile int perfSeq;
   private final java.util.Map<String, String[]> perfVm = new java.util.LinkedHashMap<>();
@@ -150,6 +161,11 @@ public class AndroidVmActivity extends Activity {
     image = new AndroidImage(new File(getFilesDir(), "android14"));
     gsi = new SystemImport(new File(getFilesDir(), "gsi"));
     useGsi = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("useGsi", false) && gsi.ready();
+    ncpus = prefs().getInt("ncpus", 4);
+    int[] res = RES_CHOICES[Math.min(prefs().getInt("res", 0), RES_CHOICES.length - 1)];
+    // 渲染器已经按别的尺寸起了（这个进程里开过机）：画面得跟渲染器一致，新尺寸等重开 App
+    guestW = VmGfx.startedWidth != 0 ? VmGfx.startedWidth : res[0];
+    guestH = VmGfx.startedWidth != 0 ? VmGfx.startedHeight : res[1];
     android.view.Window win = getWindow();
     win.setStatusBarColor(u.bg);
     win.setNavigationBarColor(u.bg);
@@ -212,6 +228,10 @@ public class AndroidVmActivity extends Activity {
     stl.setMarginStart(dp(10));
     statusRow.addView(status, stl);
     card.addView(statusRow);
+    statusDetail = u.text("", 13, u.text2, false);
+    statusDetail.setPadding(dp(12), dp(6), dp(12), 0);
+    statusDetail.setVisibility(android.view.View.GONE);
+    card.addView(statusDetail);
 
     sysRow = new LinearLayout(this);
     sysRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -226,34 +246,39 @@ public class AndroidVmActivity extends Activity {
     sysRow.addView(new Ui.Icon(this, Ui.Icon.CHEVRON, u.primary), new LinearLayout.LayoutParams(dp(20), dp(20)));
     card.addView(sysRow, margins(0, 6, 0, 0));
 
-    cpuRow = new LinearLayout(this);
-    cpuRow.setGravity(Gravity.CENTER_VERTICAL);
-    cpuRow.setPadding(dp(4), 0, 0, 0);
-    cpuRow.addView(u.text("处理器", 14, u.text2, false), new LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT));
-    LinearLayout cpuTrack = segTrack();
-    cpuSeg = new TextView[CPU_CHOICES.length];
-    for (int i = 0; i < CPU_CHOICES.length; i++) {
-      int n = CPU_CHOICES[i];
-      cpuSeg[i] = seg(n + " 核");
-      cpuSeg[i].setOnClickListener(v -> {
-        ncpus = n;
-        refresh();
-      });
-      cpuTrack.addView(cpuSeg[i], new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-    }
-    cpuRow.addView(cpuTrack, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-    card.addView(cpuRow, margins(0, 2, 0, 0));
+    // 配置（核数、内存、屏幕）：一行摘要，点了进「设置」
+    cfgRow = new LinearLayout(this);
+    cfgRow.setGravity(Gravity.CENTER_VERTICAL);
+    cfgRow.setPadding(dp(4), dp(12), 0, dp(12));
+    cfgRow.setBackground(u.ripple(u.round(0, 12), 12));
+    cfgRow.addView(u.text("配置", 14, u.text2, false), new LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT));
+    cfgValue = u.text("", 15, u.text, true);
+    cfgValue.setSingleLine(true);
+    cfgValue.setEllipsize(TextUtils.TruncateAt.END);
+    cfgRow.addView(cfgValue, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+    cfgRow.addView(u.text("设置", 14, u.primary, true));
+    cfgRow.addView(new Ui.Icon(this, Ui.Icon.CHEVRON, u.primary), new LinearLayout.LayoutParams(dp(20), dp(20)));
+    card.addView(cfgRow);
 
+    // 没运行：「启动安卓」；运行中：「重启」「关机」，按过关机后变成「强制停止」
+    ctlRow = new LinearLayout(this);
+    restartBtn = u.button("重启", Ui.TONAL);
+    restartBtn.setTextSize(16);
+    restartBtn.setPadding(dp(14), dp(13), dp(14), dp(13));
     boot = u.button("启动安卓", Ui.FILLED);
-    card.addView(boot, margins(0, 14, 0, 0));
+    LinearLayout.LayoutParams rl = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+    rl.setMarginEnd(dp(8));
+    ctlRow.addView(restartBtn, rl);
+    ctlRow.addView(boot, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+    card.addView(ctlRow, margins(0, 14, 0, 0));
     root.addView(card, margins(0, 0, 0, 12));
 
     // ---- 工具：导入 APK、KernelSU、测速 ----
     LinearLayout tools = new LinearLayout(this);
     importBtn = u.button("导入 APK", Ui.TONAL);
     ksuBtn = u.button("KernelSU", Ui.TONAL);
-    perfBtn = u.button("测速", Ui.TONAL);
-    Button[] tb = {importBtn, ksuBtn, perfBtn};
+    settingsBtn = u.button("设置", Ui.TONAL);
+    Button[] tb = {importBtn, ksuBtn, settingsBtn};
     for (int i = 0; i < tb.length; i++) {
       LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
       if (i > 0) lp.setMarginStart(dp(8));
@@ -294,7 +319,7 @@ public class AndroidVmActivity extends Activity {
     LinearLayout screenCol = new LinearLayout(this);
     screenCol.setOrientation(LinearLayout.VERTICAL);
     FrameLayout screenHolder = new FrameLayout(this);
-    screenHolder.addView(new VmScreen(this, GUEST_W, GUEST_H),
+    screenHolder.addView(new VmScreen(this, guestW, guestH),
         new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
     screenCol.addView(screenHolder, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
     LinearLayout keys = new LinearLayout(this);
@@ -313,10 +338,13 @@ public class AndroidVmActivity extends Activity {
       k.setOnClickListener(v -> VmScreen.pressKey(code));
       keys.addView(k, new LinearLayout.LayoutParams(0, dp(44), 1f));
     }
+    // 测流畅度：开发者选项里打开才显示
     Button smooth = u.button("测流畅度", Ui.PLAIN);
+    smoothBtn = smooth;
     smooth.setTextColor(u.keyFg);
     smooth.setTextSize(13);
     smooth.setOnClickListener(v -> measureSmoothness((Button) v));
+    smooth.setVisibility(prefs().getBoolean("smoothBtn", false) ? android.view.View.VISIBLE : android.view.View.GONE);
     keys.addView(smooth, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
     Ui.Icon full = new Ui.Icon(this, Ui.Icon.FULL, u.keyFg);
     full.setContentDescription("全屏");
@@ -375,14 +403,17 @@ public class AndroidVmActivity extends Activity {
 
     download.setOnClickListener(v -> install());
     sysRow.setOnClickListener(v -> systemMenu());
+    cfgRow.setOnClickListener(v -> settingsPage());
     boot.setOnClickListener(v -> {
-      if (vm != null) stopVm();
-      else startVm();
+      if (vm == null) startVm();
+      else if (shuttingDown) stopVm();
+      else shutdownVm();
     });
+    restartBtn.setOnClickListener(v -> restartVm());
     send.setOnClickListener(v -> sendCommand());
     importBtn.setOnClickListener(v -> pickApk());
     ksuBtn.setOnClickListener(v -> ksuMenu());
-    perfBtn.setOnClickListener(v -> perfRun());
+    settingsBtn.setOnClickListener(v -> settingsPage());
     input.setOnEditorActionListener((v, id, ev) -> {
       sendCommand();
       return true;
@@ -430,18 +461,16 @@ public class AndroidVmActivity extends Activity {
     android.widget.PopupMenu m = new android.widget.PopupMenu(this, anchor);
     m.getMenu().add(0, 1, 0, "复制日志");
     m.getMenu().add(0, 2, 0, "分享日志");
-    m.getMenu().add(0, 3, 0, "使用说明");
+    m.getMenu().add(0, 3, 0, "设置");
     m.getMenu().add(0, 4, 0, "开发者选项");
-    m.getMenu().add(0, 5, 0, "同址内核测试（M1）");
-    m.getMenu().add(0, 6, 0, "同址模式探路（C0）");
+    m.getMenu().add(0, 5, 0, "使用说明");
     m.setOnMenuItemClickListener(it -> {
       switch (it.getItemId()) {
         case 1: copyLog(); break;
         case 2: shareLog(); break;
-        case 3: help(); break;
-        case 5: m1Run(); break;
-        case 6: c0Run(); break;
-        default: devMenu(); break;
+        case 3: settingsPage(); break;
+        case 4: devPage(); break;
+        default: help(); break;
       }
       return true;
     });
@@ -676,51 +705,170 @@ public class AndroidVmActivity extends Activity {
   }
 
   /** 调试用的开关：跟踪、测流畅度时自动滑、图形渲染模式 */
-  private void devMenu() {
-    String[] items = {
-      "跟踪（atrace）：" + (trace ? "开" : "关"),
-      "测流畅度：" + (autoSwipe ? "自动滑" : "手动滑"),
-      GFX_MODE_BTN[gfxMode] + "（" + GFX_MODE_DESC[gfxMode] + "）",
-      "附加内核参数：" + (extraArgs().isEmpty() ? "无" : extraArgs()),
-    };
-    new AlertDialog.Builder(this).setTitle("开发者选项（点一下切换）").setItems(items, (d, w) -> {
-      if (w == 0) trace = !trace;
-      else if (w == 1) autoSwipe = !autoSwipe;
-      else if (w == 3) { editExtraArgs(); return; }
-      else if (vm != null) Toast.makeText(this, "虚拟机运行中不能改图形模式", Toast.LENGTH_SHORT).show();
-      else {
-        gfxMode = (gfxMode + 1) % 3;
-        String applied = VmGfx.appliedFeatures();
-        if (applied != null && !applied.equals(gfxFeatures()))
-          Toast.makeText(this, "渲染器已按另一种方式启动过，要从最近任务里把 App 划掉重开才生效", Toast.LENGTH_LONG).show();
-      }
-      devMenu();
-    }).setNegativeButton("关闭", null).show();
-  }
-
   /** 附加内核参数：下次开机时加在内核参数最后（空格分开），比如同址模式测试 kimage=shared cohost_test=20 */
   private String extraArgs() {
     return getSharedPreferences(PREFS, MODE_PRIVATE).getString("extraArgs", "").trim();
   }
 
-  private void editExtraArgs() {
-    EditText e = new EditText(this);
-    e.setText(extraArgs());
-    e.setHint("kimage=shared cohost_test=20");
-    e.setSingleLine(false);
-    new AlertDialog.Builder(this).setTitle("附加内核参数")
-        .setMessage("下次开机生效，加在内核参数最后，空格分开。不懂的话留空。")
-        .setView(e)
-        .setPositiveButton("保存", (d, w) -> {
-          getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-              .putString("extraArgs", e.getText().toString().trim().replaceAll("\\s+", " ")).apply();
-          devMenu();
-        })
-        .setNeutralButton("清空", (d, w) -> {
-          getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove("extraArgs").apply();
-          devMenu();
-        })
-        .setNegativeButton("取消", (d, w) -> devMenu()).show();
+  private android.content.SharedPreferences prefs() {
+    return getSharedPreferences(PREFS, MODE_PRIVATE);
+  }
+
+  /** 这次开机的内存（MB）：设置里选的，或者自动 = 手机内存的 1/4，限在 2–4 GB */
+  private long memMb() {
+    int m = prefs().getInt("memMb", 0);
+    return m > 0 ? m : Math.min(4096, Math.max(2048, totalRamMb() / 4));
+  }
+
+  /** 开机用的 DPI：设置里选的，或者按分辨率（宽 360dp，和手机一样的布局） */
+  private int guestDpi(int width) {
+    int d = prefs().getInt("dpi", 0);
+    return d > 0 ? d : width * 320 / 720;
+  }
+
+  private static String memText(long mb) {
+    return mb % 1024 == 0 ? (mb / 1024) + " GB" : String.format(Locale.ROOT, "%.1f GB", mb / 1024.0);
+  }
+
+  // ---- 设置 ----
+
+  private void settingsPage() {
+    boolean running = vm != null;
+    Page pg = new Page(this, u, "设置");
+    pg.dialog.setOnDismissListener(d -> refresh());
+
+    pg.section("虚拟机");
+    String[] cpus = new String[CPU_CHOICES.length];
+    int ci = 0;
+    for (int i = 0; i < CPU_CHOICES.length; i++) {
+      cpus[i] = CPU_CHOICES[i] + " 核";
+      if (CPU_CHOICES[i] == ncpus) ci = i;
+    }
+    pg.choice("处理器", "虚拟机能同时用几个手机核心", cpus, ci, !running, w -> {
+      ncpus = CPU_CHOICES[w];
+      prefs().edit().putInt("ncpus", ncpus).apply();
+    });
+    long total = totalRamMb();
+    List<String> memItems = new ArrayList<>();
+    List<Integer> memVals = new ArrayList<>();
+    int mi = 0, curMem = prefs().getInt("memMb", 0);
+    for (int m : MEM_CHOICES) {
+      if (m > 0 && m > total / 2) continue;  // 最多给手机内存的一半
+      if (m == curMem) mi = memVals.size();
+      memVals.add(m);
+      memItems.add(m == 0 ? "自动（" + memText(Math.min(4096, Math.max(2048, total / 4))) + "）" : memText(m));
+    }
+    pg.choice("内存", String.format(Locale.ROOT, "手机共 %.1f GB；给多了手机自己会卡", total / 1024.0),
+        memItems.toArray(new String[0]), mi, !running, w -> prefs().edit().putInt("memMb", memVals.get(w)).apply());
+
+    pg.section("屏幕");
+    String[] res = new String[RES_CHOICES.length];
+    for (int i = 0; i < res.length; i++) res[i] = RES_CHOICES[i][0] + " × " + RES_CHOICES[i][1] + (i == 0 ? "（默认，最流畅）" : "");
+    int ri = Math.min(prefs().getInt("res", 0), RES_CHOICES.length - 1);
+    pg.choice("分辨率", "越高越清楚，也越吃手机 GPU", res, ri, !running, w -> {
+      prefs().edit().putInt("res", w).apply();
+      int[] want = RES_CHOICES[w];
+      if (want[0] != guestW || want[1] != guestH) {
+        new AlertDialog.Builder(this).setMessage("分辨率要重开 App 才生效（图形渲染器每次打开 App 只按一种尺寸启动）。现在重开？")
+            .setPositiveButton("重开", (d, x) -> relaunch()).setNegativeButton("以后", null).show();
+      }
+    });
+    String[] dpis = new String[DPI_CHOICES.length];
+    int di = 0, curDpi = prefs().getInt("dpi", 0);
+    for (int i = 0; i < dpis.length; i++) {
+      dpis[i] = DPI_CHOICES[i] == 0 ? "自动（" + guestDpi(RES_CHOICES[ri][0]) + "）" : String.valueOf(DPI_CHOICES[i]);
+      if (DPI_CHOICES[i] == curDpi) di = i;
+    }
+    pg.choice("DPI", "越大字和图标越大、一屏放的越少；下次开机生效", dpis, di, !running,
+        w -> prefs().edit().putInt("dpi", DPI_CHOICES[w]).apply());
+
+    pg.section("其他");
+    pg.toggle("运行时屏幕常亮", "关掉的话锁屏后虚拟机可能被系统限速或杀掉", prefs().getBoolean("keepOn", true), true, c -> {
+      prefs().edit().putBoolean("keepOn", c).apply();
+      if (vm != null) {
+        if (c) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+      }
+    });
+    pg.toggle("网络", "虚拟机通过手机上网（用户态 NAT）；下次开机生效", prefs().getBoolean("net", true), !running,
+        c -> prefs().edit().putBoolean("net", c).apply());
+    if (running) pg.note("虚拟机运行中，处理器、内存、屏幕和网络要停下来才能改。");
+    pg.show();
+  }
+
+  /** 重开 App（换分辨率用）：先停虚拟机，再拉起新的进程 */
+  private void relaunch() {
+    stopVm();
+    Intent i = getPackageManager().getLaunchIntentForPackage(getPackageName());
+    if (i == null) i = new Intent(this, AndroidVmActivity.class);
+    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+    android.app.PendingIntent pi = android.app.PendingIntent.getActivity(this, 0, i,
+        android.app.PendingIntent.FLAG_IMMUTABLE | android.app.PendingIntent.FLAG_CANCEL_CURRENT);
+    android.app.AlarmManager am = (android.app.AlarmManager) getSystemService(ALARM_SERVICE);
+    am.set(android.app.AlarmManager.RTC, System.currentTimeMillis() + 500, pi);
+    finishAffinity();
+    System.exit(0);
+  }
+
+  // ---- 开发者选项 ----
+
+  private void devPage() {
+    boolean running = vm != null;
+    Page pg = new Page(this, u, "开发者选项");
+    pg.dialog.setOnDismissListener(d -> refresh());
+
+    pg.section("开机参数");
+    pg.toggle("同址模式测试", "开机时内核先跑一遍同址模式的自测（" + COHOST_TEST_ARGS + "），结果在日志开头；下次开机生效",
+        prefs().getBoolean("cohostTest", false), true, c -> prefs().edit().putBoolean("cohostTest", c).apply());
+    TextView[] extraV = new TextView[1];
+    extraV[0] = pg.row("附加内核参数", "加在开机参数最后，空格分开；下次开机生效", extraArgs().isEmpty() ? "无" : extraArgs(), v -> {
+      EditText e = new EditText(this);
+      e.setText(extraArgs());
+      e.setHint("例如 loglevel=7");
+      e.setSingleLine(false);
+      new AlertDialog.Builder(this).setTitle("附加内核参数").setView(e)
+          .setPositiveButton("保存", (d, w) -> {
+            prefs().edit().putString("extraArgs", e.getText().toString().trim().replaceAll("\\s+", " ")).apply();
+            extraV[0].setText(extraArgs().isEmpty() ? "无" : extraArgs());
+          })
+          .setNeutralButton("清空", (d, w) -> {
+            prefs().edit().remove("extraArgs").apply();
+            extraV[0].setText("无");
+          })
+          .setNegativeButton("取消", null).show();
+    });
+
+    pg.section("图形");
+    String[] modes = new String[GFX_MODE_DESC.length];
+    for (int i = 0; i < modes.length; i++) modes[i] = GFX_MODE_BTN[i].replace("图形：", "") + "（" + GFX_MODE_DESC[i] + "）";
+    pg.choice("渲染方式", "改了要把 App 从最近任务里划掉重开", modes, gfxMode, !running, w -> {
+      gfxMode = w;
+      String applied = VmGfx.appliedFeatures();
+      if (applied != null && !applied.equals(gfxFeatures()))
+        Toast.makeText(this, "渲染器已按另一种方式启动过，要从最近任务里把 App 划掉重开才生效", Toast.LENGTH_LONG).show();
+    });
+
+    pg.section("测试");
+    pg.row("测速", "同一个程序在手机上和虚拟机里各跑一遍，比倍数（要开机完成）", null, v -> {
+      pg.dialog.dismiss();
+      perfRun();
+    });
+    pg.toggle("显示「测流畅度」按钮", "在画面下方的按键栏里", prefs().getBoolean("smoothBtn", false), true, c -> {
+      prefs().edit().putBoolean("smoothBtn", c).apply();
+      smoothBtn.setVisibility(c ? android.view.View.VISIBLE : android.view.View.GONE);
+    });
+    pg.choice("测流畅度时", null, new String[] {"App 自己滑（每次一样，好比较）", "我自己滑"}, autoSwipe ? 0 : 1, true,
+        w -> autoSwipe = w == 0);
+    pg.toggle("测流畅度时记录 atrace", "记调度、定时器和各进程的跟踪段，会拖慢一些", trace, true, c -> trace = c);
+    pg.row("同址内核测试（M1）", "约 10 秒，这期间别操作", null, v -> {
+      pg.dialog.dismiss();
+      m1Run();
+    });
+    pg.row("同址模式探路（C0）", null, null, v -> {
+      pg.dialog.dismiss();
+      c0Run();
+    });
+    pg.show();
   }
 
   /**
@@ -824,18 +972,69 @@ public class AndroidVmActivity extends Activity {
     if (!fullscreen) setupCard.setVisibility(image.ready() ? gone : vis);
     Ui.enable(download, !busy && !running && !image.ready());
     download.setText(busy && !running && !image.ready() ? "下载中…" : "下载系统");
-    // 一个按钮：没运行时「启动安卓」，运行中变成「停止」
-    boot.setText(running ? "停止" : "启动安卓");
+    // 没运行：一个「启动安卓」；运行中：「重启」「关机」，按过关机变成「强制停止」
+    boot.setText(!running ? "启动安卓" : shuttingDown ? "强制停止" : "关机");
     u.style(boot, running ? Ui.DANGER : Ui.FILLED);
     Ui.enable(boot, running || (!busy && image.ready() && (!useGsi || gsi.ready())));
-    // 运行中系统和核数改不了，收起来省地方，只在标题下面显示
+    restartBtn.setVisibility(running ? vis : gone);
+    Ui.enable(restartBtn, running && !shuttingDown);
+    // 运行中系统和配置改不了，收起来省地方，只在标题下面显示
     sysRow.setVisibility(running ? gone : vis);
-    cpuRow.setVisibility(running ? gone : vis);
+    cfgRow.setVisibility(running ? gone : vis);
+    cfgValue.setText(cfgSummary());
     sysRow.setEnabled(!busy && !running);
     sysRow.setAlpha(busy ? 0.5f : 1f);
     sysValue.setText(useGsi ? gsi.info() : "原版 Android 14");
-    subtitle.setText((useGsi ? "导入的系统" : "原版 Android 14") + " · " + ncpus + " 核 · 版本 " + BuildConfigVersion());
-    for (int i = 0; i < cpuSeg.length; i++) segSelect(cpuSeg[i], CPU_CHOICES[i] == ncpus, !running);
+    subtitle.setText((useGsi ? "导入的系统" : "原版 Android 14") + " · " + cfgSummary() + " · 版本 " + BuildConfigVersion());
+    statusDetail.setVisibility(running ? vis : gone);
+    if (running) updateDetail();
+  }
+
+  /** 「4 核 · 3.7 GB · 720×1280」 */
+  private String cfgSummary() {
+    int[] r = RES_CHOICES[Math.min(prefs().getInt("res", 0), RES_CHOICES.length - 1)];
+    return ncpus + " 核 · " + memText(memMb()) + " · " + r[0] + "×" + r[1];
+  }
+
+  /** 状态卡第二行：第几步、运行了多久、占手机多少内存。运行中每秒刷新 */
+  private final Runnable detailTick = new Runnable() {
+    @Override
+    public void run() {
+      if (vm == null) return;
+      updateDetail();
+      ui.postDelayed(this, 1000);
+    }
+  };
+
+  private void updateDetail() {
+    long sec = vmStartedAt == 0 ? 0 : (android.os.SystemClock.elapsedRealtime() - vmStartedAt) / 1000;
+    StringBuilder b = new StringBuilder();
+    b.append(stage >= STAGES.length - 1 ? "已开机" : "第 " + stage + "/" + (STAGES.length - 1) + " 步");
+    b.append(String.format(Locale.ROOT, " · 运行 %d:%02d", sec / 60, sec % 60));
+    if (sec >= 3600) b.setLength(0);
+    if (sec >= 3600) b.append(stage >= STAGES.length - 1 ? "已开机" : "第 " + stage + "/" + (STAGES.length - 1) + " 步")
+        .append(String.format(Locale.ROOT, " · 运行 %d:%02d:%02d", sec / 3600, sec / 60 % 60, sec % 60));
+    long rss = vmRssMb();
+    if (rss > 0) b.append(" · 占手机内存 ").append(String.format(Locale.ROOT, "%.1f / %s", rss / 1024.0, memText(memMb())));
+    statusDetail.setText(b);
+  }
+
+  /** 虚拟机内核进程的常驻内存（含共享的客户机内存，就是手机实际给出去的） */
+  private long vmRssMb() {
+    int pid = vmPid;
+    if (pid <= 0) return 0;
+    try (BufferedReader r = new BufferedReader(new java.io.FileReader("/proc/" + pid + "/status"))) {
+      String l;
+      while ((l = r.readLine()) != null)
+        if (l.startsWith("VmRSS:")) return Long.parseLong(l.replaceAll("[^0-9]", "")) / 1024;
+    } catch (Exception ignored) {
+    }
+    return 0;
+  }
+
+  private static int pidOf(Process p) {
+    java.util.regex.Matcher m = java.util.regex.Pattern.compile("pid=(\\d+)").matcher(p.toString());
+    return m.find() ? Integer.parseInt(m.group(1)) : 0;
   }
 
   private String gfxFeatures() {
@@ -967,8 +1166,10 @@ public class AndroidVmActivity extends Activity {
     zygoteDeaths = 0;
     stopping = false;
     sfDeaths = 0;
+    shuttingDown = false;
+    vmStartedAt = 0;
     showStatus("启动中：内核", Ui.WORK);
-    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    if (prefs().getBoolean("keepOn", true)) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     new Thread(() -> {
       String end;
       try {
@@ -979,7 +1180,11 @@ public class AndroidVmActivity extends Activity {
       String e = end;
       ui.post(() -> {
         vm = null;
+        vmPid = 0;
         console = null;
+        boolean again = restartPending;
+        restartPending = false;
+        shuttingDown = false;
         if (importing) importDone("导入 APK：虚拟机已停止，没装完");
         if (ksuBusy) ksuDone("KSU：虚拟机已停止");
         perfBusy = false;
@@ -995,6 +1200,7 @@ public class AndroidVmActivity extends Activity {
         refresh();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         closeLogFile();
+        if (again) startVm();
       });
     }).start();
   }
@@ -1016,7 +1222,10 @@ public class AndroidVmActivity extends Activity {
     // 图形：虚拟机里的显示服务（surfaceflinger）通过 goldfish pipe 用 App 里的渲染器（手机 GPU）
     File gfxLog = new File(getFilesDir(), "vmgfx.log");
     gfxLog.delete();
-    String gfxSock = VmGfx.ensureStarted(getCacheDir(), gfxLog, GUEST_W, GUEST_H, gfxFeatures());
+    String gfxSock = VmGfx.ensureStarted(getCacheDir(), gfxLog, guestW, guestH, gfxFeatures());
+    int[] wantRes = RES_CHOICES[Math.min(prefs().getInt("res", 0), RES_CHOICES.length - 1)];
+    if (wantRes[0] != guestW || wantRes[1] != guestH)
+      post("注意：设置里选的分辨率 " + wantRes[0] + "×" + wantRes[1] + " 要重开 App 才生效，这次还是 " + guestW + "×" + guestH);
     String applied = VmGfx.appliedFeatures();
     int am = 2;
     for (int m = 0; m < 3; m++) if (gfxFeatures(m).equals(applied)) am = m;
@@ -1025,7 +1234,9 @@ public class AndroidVmActivity extends Activity {
     post(gfxSock != null ? "图形渲染器已就绪" : "注意：" + VmGfx.error() + "，图形服务会起不来");
     // 网络：vmnet（用户态 NAT）作为子进程跑，虚拟机的 eth1 经 unix socket 连它
     File netSock = new File(getCacheDir(), "vmnet.sock");
-    Process net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock);
+    Process net = null;
+    if (prefs().getBoolean("net", true)) net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock);
+    else post("网络：设置里关了，虚拟机这次没有网");
     try {
       // 「bootloader」：每次开机从 init_boot 取 ramdisk，拼上 APK 里的 vinit 交给内核。
       // 安卓里重启（比如 KernelSU 刷完要重启）时内核退出码 99（内核参数 reboot_exit），重新取一遍再开机
@@ -1115,7 +1326,7 @@ public class AndroidVmActivity extends Activity {
 
   private String bootKernel(File kernel, File dir, File initrd, File userdata, String gfxSock, File netSock,
       boolean gsiBoot) throws Exception {
-    long memMb = Math.min(4096, Math.max(2048, totalRamMb() / 4));
+    long memMb = memMb();
     List<String> cmd = new ArrayList<>(Arrays.asList(
         kernel.getPath(),
         "mem=" + memMb + "M",
@@ -1157,7 +1368,7 @@ public class AndroidVmActivity extends Activity {
         "seccomp=on",
         // 屏幕密度：模拟器镜像里没设，安卓按 160 算，720 像素宽就成了 720dp 的「平板」，
         // 桌面显示任务栏、没有导航栏，界面也小。720×1280 用 320（xhdpi，360dp 宽，和模拟器同尺寸的配置一样）
-        "vm.prop.ro.sf.lcd_density=" + GUEST_DPI,
+        "vm.prop.ro.sf.lcd_density=" + guestDpi(guestW),
         // 导航栏：模拟器靠这个属性打开（WindowManager 专门给模拟器留的开关，0 = 没有实体键、显示导航栏）
         "vm.prop.qemu.hw.mainkeys=0"));
     if (gfxSock != null) {
@@ -1165,6 +1376,7 @@ public class AndroidVmActivity extends Activity {
       cmd.add("androidboot.opengles.version=196608");
     }
     if (netSock != null) cmd.add("vec0:transport=bess,dst=" + netSock.getPath() + ",mac=" + GUEST_MAC);
+    if (prefs().getBoolean("cohostTest", false)) cmd.addAll(Arrays.asList(COHOST_TEST_ARGS.split(" ")));
     String extra = extraArgs();
     if (!extra.isEmpty()) cmd.addAll(Arrays.asList(extra.split(" ")));
     post("启动：" + TextUtils.join(" ", cmd.subList(1, cmd.size())).replace(dir.getPath() + "/", ""));
@@ -1195,10 +1407,14 @@ public class AndroidVmActivity extends Activity {
     }
     post("宿主调度优先级：虚拟机进程 nice " + hostNice(p) + "（目标 " + VM_HOST_NICE + "）");
     vm = p;
+    vmPid = pidOf(p);
     console = new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8);
     ui.post(() -> {
       busy = false;
+      if (vmStartedAt == 0) vmStartedAt = android.os.SystemClock.elapsedRealtime();
       refresh();
+      ui.removeCallbacks(detailTick);
+      ui.post(detailTick);
     });
     try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
       String line;
@@ -2194,10 +2410,52 @@ public class AndroidVmActivity extends Activity {
     }).start();
   }
 
+  /** 强制停止：直接结束虚拟机进程（相当于拔电源） */
   private void stopVm() {
     stopping = true;
     Process p = vm;
     if (p != null) p.destroy();
+  }
+
+  /** 到这一步安卓 init 第二阶段已经在跑，控制台 shell（vinit 让它 on init 就起）能收 reboot 命令；/data 在这之后才挂 */
+  private static final int SHELL_STAGE = 3;
+
+  /** 冷启动（重启按钮在安卓还没起来时）：停掉，结束后再开 */
+  private volatile boolean restartPending;
+
+  /**
+   * 关机：安卓的控制台 shell 起来以后让它自己关（reboot -p，和手机长按电源关机一样，/data 不会坏）；
+   * 还没到那一步或者 30 秒没关掉，就直接停。按钮变成「强制停止」，随时可以再按。
+   */
+  private void shutdownVm() {
+    shuttingDown = true;
+    refresh();
+    if (console == null || stage < SHELL_STAGE) {
+      stopVm();
+      return;
+    }
+    stopping = true;
+    showStatus("正在关机……", Ui.WORK);
+    send("su 0 reboot -p");
+    Process p = vm;
+    ui.postDelayed(() -> {
+      if (vm != null && vm == p) {
+        post("（30 秒没关掉，强制停止）");
+        stopVm();
+      }
+    }, 30000);
+  }
+
+  /** 重启：安卓起来了就让它自己重启（内核以退出码 99 结束，App 重新读 init_boot 再开机）；否则停掉再开 */
+  private void restartVm() {
+    if (vm == null) return;
+    if (console != null && stage >= SHELL_STAGE) {
+      showStatus("重启中……", Ui.WORK);
+      send("su 0 reboot");
+      return;
+    }
+    restartPending = true;
+    stopVm();
   }
 
   // 完整控制台日志（含 avc）存一份文件，界面只显示最近的
