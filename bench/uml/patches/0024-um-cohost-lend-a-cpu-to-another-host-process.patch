@@ -1,0 +1,2107 @@
+diff --git a/arch/um/include/asm/mmu.h b/arch/um/include/asm/mmu.h
+index e88b8155b..be80aa3b0 100644
+--- a/arch/um/include/asm/mmu.h
++++ b/arch/um/include/asm/mmu.h
+@@ -22,6 +22,13 @@ typedef struct mm_context {
+ 	unsigned long sync_tlb_range_from;
+ 	unsigned long sync_tlb_range_to;
+ 
++	/*
++	 * Co-hosted (android/docs/cohost.md): this mm is run by a host process
++	 * of its own, not by a stub, and only that process maps it -- with
++	 * plain mmap/munmap, from um_tlb_sync().
++	 */
++	int cohost;
++
+ 	/*
+ 	 * Anonymous fault-around state (arch/um/kernel/trap.c). A fault costs a
+ 	 * full stub handoff (~51us measured on-device in seccomp mode), so
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 826cf9fff..e4b4bc6c4 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -211,6 +211,54 @@ extern int os_protect_memory(void *addr, unsigned long len,
+ extern int os_unmap_memory(void *addr, int len);
+ extern int os_share_image(unsigned long start, unsigned long len, int fd);
+ extern int os_share_image_check(volatile unsigned long *word);
++
++/* cohost.c */
++struct os_cohost_pool {
++	volatile int go, done, quit;
++	int cpu;
++	int (*fn)(void *);
++	void *arg;
++	long pid;
++};
++extern int os_cohost_pool_start(struct os_cohost_pool *pool, void *stack_top);
++extern int os_cohost_pool_lend(struct os_cohost_pool *pool, int cpu, int (*fn)(void *), void *arg);
++extern int os_cohost_init(void);
++extern int os_cohost_trap_setup(unsigned long guest_top,
++			 long (*kernel)(long, long, long, long, long, long, long));
++extern int os_cohost_map(unsigned long addr, int fd, unsigned long long off,
++			 int r, int w, int x, int replace);
++extern int os_cohost_fault_setup(int (*kernel)(unsigned long addr, unsigned long ip,
++					     int is_write));
++extern unsigned long os_cohost_fault_count(void);
++extern void os_cohost_set_tick(unsigned long ns);
++struct uml_pt_regs;
++extern int os_cohost_entry_setup(unsigned long guest_top,
++				 struct uml_pt_regs *(*regs)(void),
++				 void (*syscall_fn)(struct uml_pt_regs *r));
++extern unsigned long os_cohost_entries(void);
++extern int os_cohost_is_borrower(void);
++extern int os_cohost_exec_setup(unsigned long guest_top,
++				struct uml_pt_regs *(*regs)(void),
++				void (*syscall_fn)(struct uml_pt_regs *r),
++				int (*fault)(unsigned long addr, unsigned long ip, int is_write),
++				int (*kfault)(unsigned long addr, unsigned long ip));
++extern long os_cohost_run_guest(void);
++extern void os_cohost_leave(long code) __attribute__((noreturn));
++extern unsigned long os_cohost_faults(void);
++extern void os_cohost_trace(const char *what, unsigned long a, unsigned long b);
++extern int os_cohost_irq_setup(unsigned long (*kernel)(unsigned long pc));
++extern long os_cohost_guest_call(unsigned long entry, unsigned long arg);
++extern int os_cohost_sigsys_test(unsigned long guest_top, unsigned long guest_code,
++			  long (*kernel)(long, long, long, long, long, long, long),
++			  int rounds, long *guest_result, long *host_result,
++			  unsigned long long *ns_trap, unsigned long long *ns_host);
++extern void os_set_curr_cpu(int cpu);
++extern void os_cohost_pool_stop(struct os_cohost_pool *pool);
++extern unsigned long long os_cohost_now_ns(void);
++extern int os_cohost_lend(int cpu, void *stack_top, int (*fn)(void *), void *arg,
++			  volatile int *done, int *host_pid,
++			  unsigned long long *t_start, unsigned long long *t_entry,
++			  unsigned long long *t_back, unsigned long *errno_at);
+ extern int os_drop_memory(void *addr, int length);
+ extern int can_drop_memory(void);
+ 
+diff --git a/arch/um/kernel/Makefile b/arch/um/kernel/Makefile
+index de2b71d35..4d7c80212 100644
+--- a/arch/um/kernel/Makefile
++++ b/arch/um/kernel/Makefile
+@@ -18,7 +18,7 @@ obj-y = config.o exec.o exitcode.o irq.o ksyms.o mem.o \
+ 	physmem.o process.o ptrace.o reboot.o sigio.o \
+ 	signal.o sysrq.o time.o tlb.o trap.o \
+ 	um_arch.o umid.o kmsg_dump.o skas/
+-obj-y += load_file.o umlstat.o
++obj-y += cohost_test.o load_file.o umlstat.o
+ 
+ obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
+ obj-$(CONFIG_GPROF)	+= gprof_syms.o
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+new file mode 100644
+index 000000000..b5c08364e
+--- /dev/null
++++ b/arch/um/kernel/cohost_test.c
+@@ -0,0 +1,1121 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * cohost_test=<n>: boot-time test of co-hosted step C1.3 (see
++ * arch/um/os-Linux/cohost.c and android/docs/cohost.md). n times, CPU c
++ * lends itself to a freshly forked host process, which runs kernel code as
++ * CPU c and hands back. Needs kimage=shared: with a private image the
++ * borrower's writes to kernel data would land on its own copy-on-write
++ * pages, which is exactly what the test checks for.
++ *
++ * Then the pooled variant (C1.3c): one borrower, forked once, takes the
++ * CPU POOL_ROUNDS times; the round trip is what handing a CPU between two
++ * co-hosted processes costs.
++ */
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/moduleparam.h>
++#include <linux/sched.h>
++#include <linux/slab.h>
++#include <linux/gfp.h>
++#include <linux/mm.h>
++#include <linux/string.h>
++#include <linux/smp.h>
++#include <linux/kthread.h>
++#include <linux/completion.h>
++#include <linux/mman.h>
++#include <linux/sched/mm.h>
++#include <linux/uaccess.h>
++#include <linux/pgtable.h>
++#include <linux/utsname.h>
++#include <mem.h>
++#include <kern_util.h>
++#include <skas.h>
++#include <linux/binfmts.h>
++#include <linux/initrd.h>
++#include <linux/sched/task.h>
++#include <linux/namei.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <asm/tlbflush.h>
++#include <asm/sections.h>
++#include <asm/syscall.h>
++#include <asm/unistd.h>
++#include <as-layout.h>
++#include <os.h>
++
++static int cohost_test_runs;
++core_param(cohost_test, cohost_test_runs, int, 0444);
++static int cohost_exec_on;	/* cohost_exec=1: also run /cohost-hello (C1.9a) */
++core_param(cohost_exec, cohost_exec_on, int, 0444);
++static int cohost_trace_on;	/* cohost_trace=1: trace C1.9a to host stderr */
++core_param(cohost_trace, cohost_trace_on, int, 0444);
++#define CXT(what, a, b) do { if (cohost_trace_on) os_cohost_trace(what, a, b); } while (0)
++
++#define BORROW_STACK_ORDER 2		/* 16 KiB */
++
++struct borrow {
++	volatile int done;
++	int host_pid;
++	int cpu;			/* smp_processor_id() seen by the borrower */
++	pid_t pid;			/* current->pid seen by the borrower */
++	char comm[TASK_COMM_LEN];
++	int kmalloc_ok;
++	unsigned long long t_start, t_entry, t_back;
++	unsigned long errno_at;		/* where the borrower's errno lives */
++};
++
++static unsigned long cohost_test_word;	/* kernel .bss */
++
++/* Kernel code, run inside the borrowing host process. */
++static int borrowed(void *p)
++{
++	struct borrow *b = p;
++	void *m;
++
++	b->cpu = smp_processor_id();
++	b->pid = current->pid;
++	strscpy(b->comm, current->comm, sizeof(b->comm));
++	m = kmalloc(256, GFP_ATOMIC);
++	if (m) {
++		memset(m, 0x5a, 256);
++		b->kmalloc_ok = ((unsigned char *) m)[255] == 0x5a;
++		kfree(m);
++	}
++	cohost_test_word++;
++	return 0;
++}
++
++/* The lightest possible borrowed work, so the pool test times the handoff. */
++static int borrowed_light(void *p)
++{
++	struct borrow *b = p;
++
++	b->cpu = smp_processor_id();
++	b->pid = current->pid;
++	return 0;
++}
++
++#define POOL_ROUNDS 2000
++
++static void __init cohost_pool_test(void)
++{
++	unsigned long long t0, dt, sum = 0, min = ~0ULL;
++	struct os_cohost_pool *pool;
++	struct page *stack;
++	struct borrow *b;
++	unsigned long flags;
++	int i = 0, cpu, bad = 0, err;
++
++	pool = kzalloc(sizeof(*pool), GFP_KERNEL);
++	b = kzalloc(sizeof(*b), GFP_KERNEL);
++	stack = alloc_pages(GFP_KERNEL, BORROW_STACK_ORDER);
++	if (!pool || !b || !stack)
++		goto out;
++
++	migrate_disable();
++	cpu = smp_processor_id();
++	err = os_cohost_pool_start(pool, page_address(stack) +
++				   (PAGE_SIZE << BORROW_STACK_ORDER));
++	for (; !err && i < POOL_ROUNDS; i++) {
++		b->cpu = -1;
++		local_irq_save(flags);
++		t0 = os_cohost_now_ns();
++		err = os_cohost_pool_lend(pool, cpu, borrowed_light, b);
++		dt = os_cohost_now_ns() - t0;
++		local_irq_restore(flags);
++		if (b->cpu != cpu || b->pid != current->pid)
++			bad++;
++		sum += dt;
++		if (dt < min)
++			min = dt;
++	}
++	if (pool->pid > 0)
++		os_cohost_pool_stop(pool);
++	migrate_enable();
++	pr_info("cohost_test: pooled borrower (host pid %ld): %d lends, round trip avg %llu ns, "
++		"min %llu ns, wrong cpu/task %d, err %d\n", pool->pid, i,
++		i ? sum / i : 0, min, bad, err);
++out:
++	if (stack)
++		__free_pages(stack, BORROW_STACK_ORDER);
++	kfree(b);
++	kfree(pool);
++}
++
++/*
++ * C1.5a: guest-style code in the borrower does svc; an in-process seccomp
++ * filter turns it into SIGSYS and the handler calls the kernel's syscall
++ * table as the borrowed task. Only id-type syscalls here: the borrowed task
++ * (kernel_init) has no user address space to copy arguments through.
++ */
++struct sigsys_res {
++	long guest, host;
++	unsigned long long ns_trap, ns_host;
++	int err;
++};
++
++static long cohost_kernel_sys(long nr, long a0, long a1, long a2, long a3,
++			      long a4, long a5)
++{
++	if (nr != __NR_getpid && nr != __NR_gettid && nr != __NR_uname)
++		return -ENOSYS;
++	return sys_call_table[nr](a0, a1, a2, a3, a4, a5);
++}
++
++static int borrowed_sigsys(void *p)
++{
++	struct sigsys_res *r = p;
++
++	/* Guest code below the kernel image: trap; image, libc, vDSO: pass. */
++	r->err = os_cohost_sigsys_test((unsigned long) __binary_start,
++				       0x10000000, cohost_kernel_sys, 2000,
++				       &r->guest, &r->host,
++				       &r->ns_trap, &r->ns_host);
++	return 0;
++}
++
++static void __init cohost_sigsys_test(struct page *stack)
++{
++	unsigned long long t0, t1, t2;
++	struct sigsys_res *r;
++	unsigned long flags, errno_at;
++	int host_pid, err;
++	volatile int *done;
++
++	r = kzalloc(sizeof(*r) + sizeof(int), GFP_KERNEL);
++	if (!r)
++		return;
++	done = (volatile int *) (r + 1);
++	local_irq_save(flags);
++	err = os_cohost_lend(smp_processor_id(), page_address(stack) +
++			     (PAGE_SIZE << BORROW_STACK_ORDER), borrowed_sigsys, r,
++			     done, &host_pid, &t0, &t1, &t2, &errno_at);
++	local_irq_restore(flags);
++	pr_info("cohost_test: guest svc -> SIGSYS -> kernel: getpid %ld (task %d, borrower host pid %ld), "
++		"%llu ns per call; plain host getpid %llu ns; err %d/%d\n",
++		r->guest, task_tgid_nr(current), r->host, r->ns_trap, r->ns_host,
++		err, r->err);
++	kfree(r);
++}
++
++/*
++ * C1.4: a borrower realizes a guest address space in its own host process.
++ * A kthread gets a fresh mm, maps one page there and copies a few guest
++ * instructions into it through the page tables. The borrower then walks
++ * those page tables and maps each present page of the physmem file at
++ * the same guest address -- no stub process, a plain mmap() -- and calls
++ * the guest code. The guest's svc traps (SIGSYS) into sys_newuname(),
++ * whose copy_to_user() writes through the kernel's view of the page; the
++ * guest must read the result through its own mapping. A marker written by
++ * the borrower through the guest mapping must be visible to the kernel.
++ */
++#define C14_ADDR	0x20000000UL
++#define C14_BUF		(C14_ADDR + 0x800)
++#define C14_MARK	(C14_ADDR + 0xc00)
++#define C14_MAGIC	0x5ead0c14UL
++
++struct c14 {
++	struct mm_struct *mm;
++	int mapped, map_err, trap_err;
++	long ret;
++	char seen[16];			/* what the guest read back */
++	struct completion done;
++	struct page *stack;
++};
++
++/*
++ * Realize [start, end) of mm in this host process: every present pte
++ * becomes a mmap of its physmem page. In the real thing this is the
++ * co-hosted um_tlb_sync() ops; here a plain walk is enough.
++ */
++static int cohost_map_range(struct mm_struct *mm, unsigned long start,
++			    unsigned long end, int replace, int *mapped)
++{
++	unsigned long addr;
++	int err;
++
++	for (addr = start; addr < end; addr += PAGE_SIZE) {
++		pgd_t *pgd = pgd_offset(mm, addr);
++		p4d_t *p4d;
++		pud_t *pud;
++		pmd_t *pmd;
++		pte_t pte;
++		unsigned long long off;
++		int fd;
++
++		if (!pgd_present(*pgd))
++			continue;
++		p4d = p4d_offset(pgd, addr);
++		if (!p4d_present(*p4d))
++			continue;
++		pud = pud_offset(p4d, addr);
++		if (!pud_present(*pud))
++			continue;
++		pmd = pmd_offset(pud, addr);
++		if (!pmd_present(*pmd))
++			continue;
++		pte = *pte_offset_kernel(pmd, addr);
++		if (!pte_present(pte))
++			continue;
++		fd = phys_mapping(pte_pfn(pte) << PAGE_SHIFT, &off);
++		err = os_cohost_map(addr, fd, off, pte_read(pte),
++				    pte_write(pte), pte_exec(pte), replace);
++		if (err)
++			return err;
++		if (mapped)
++			(*mapped)++;
++	}
++	return 0;
++}
++
++static int borrowed_mm(void *p)
++{
++	struct c14 *t = p;
++
++	t->map_err = cohost_map_range(t->mm, C14_ADDR, C14_ADDR + PAGE_SIZE, 0,
++				      &t->mapped);
++	if (t->map_err || !t->mapped)
++		return 0;
++	t->trap_err = os_cohost_trap_setup((unsigned long) __binary_start,
++					   cohost_kernel_sys);
++	if (t->trap_err)
++		return 0;
++	t->ret = os_cohost_guest_call(C14_ADDR, C14_BUF);
++	memcpy(t->seen, (void *) C14_BUF, sizeof(t->seen) - 1);
++	*(volatile unsigned long *) C14_MARK = C14_MAGIC;
++	return 0;
++}
++
++/*
++ * C1.6: guest page faults in the borrower. The guest reads, then writes,
++ * a page nobody has touched: the read maps the shared zero page
++ * read-only, the write copies it -- two SIGSEGVs, each resolved by the
++ * normal UML fault path for the borrowed task and then mapped (the second
++ * time over the old mapping). Then uname() into that page.
++ */
++#define C16_CODE	0x20100000UL
++#define C16_DATA	(C16_CODE + PAGE_SIZE)
++#define C16_MAGIC	0xc16
++
++static int cohost_fault_kernel(unsigned long addr, unsigned long ip, int is_write)
++{
++	unsigned long page = addr & PAGE_MASK;
++	int code, err;
++
++	err = handle_page_fault(addr, ip, is_write, 1, &code);
++	if (err)
++		return err;
++	return cohost_map_range(current->mm, page, page + PAGE_SIZE, 1, NULL);
++}
++
++struct c16 {
++	struct mm_struct *mm;
++	int map_err, setup_err;
++	long ret;
++	unsigned long faults;
++	char seen[16];
++};
++
++static int borrowed_fault(void *p)
++{
++	struct c16 *t = p;
++	unsigned long f0;
++
++	/* This borrower is the CPU now: faults may sleep (take mmap_lock). */
++	local_irq_enable();
++	t->map_err = cohost_map_range(t->mm, C16_CODE, C16_DATA + PAGE_SIZE, 0,
++				      NULL);
++	if (t->map_err)
++		goto out;
++	t->setup_err = os_cohost_trap_setup((unsigned long) __binary_start,
++					    cohost_kernel_sys);
++	if (!t->setup_err)
++		t->setup_err = os_cohost_fault_setup(cohost_fault_kernel);
++	if (t->setup_err)
++		goto out;
++	f0 = os_cohost_fault_count();
++	t->ret = os_cohost_guest_call(C16_CODE, C16_DATA);
++	t->faults = os_cohost_fault_count() - f0;
++	memcpy(t->seen, (void *) C16_DATA, sizeof(t->seen) - 1);
++out:
++	local_irq_disable();
++	return 0;
++}
++
++static void cohost_fault_test(struct c14 *t14)
++{
++	static const u32 code[] = {
++		0xaa0003e1,	/* mov x1, x0 */
++		0xb9460023,	/* ldr w3, [x1, #0x600]  read fault */
++		0x528182c2,	/* mov w2, #0xc16 */
++		0xb9040022,	/* str w2, [x1, #0x400]  write fault (COW) */
++		0xd2801408,	/* mov x8, #160 (uname) */
++		0xd4000001,	/* svc #0 */
++		0xd65f03c0,	/* ret */
++	};
++	struct c16 t = { .mm = t14->mm };
++	unsigned long flags, errno_at, a;
++	unsigned long long t0, t1, t2;
++	unsigned int mark = 0;
++	int host_pid, err;
++	volatile int lent = 0;
++
++	a = vm_mmap(NULL, C16_CODE, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
++		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
++	if (a != C16_CODE ||
++	    copy_to_user((void __user *) C16_CODE, code, sizeof(code))) {
++		pr_err("cohost_test: guest fault test setup failed (%#lx)\n", a);
++		return;
++	}
++	local_irq_save(flags);
++	err = os_cohost_lend(smp_processor_id(), page_address(t14->stack) +
++			     (PAGE_SIZE << BORROW_STACK_ORDER), borrowed_fault, &t,
++			     &lent, &host_pid, &t0, &t1, &t2, &errno_at);
++	local_irq_restore(flags);
++	if (copy_from_user(&mark, (void __user *) (C16_DATA + 0x400), sizeof(mark)))
++		mark = 0;
++	pr_info("cohost_test: guest faults in borrower (host pid %d): %lu SIGSEGV resolved "
++		"(read + COW write), guest write %s, uname -> %ld \"%s\" (%s), err %d/%d/%d\n",
++		host_pid, t.faults, mark == C16_MAGIC ? "seen by kernel" : "LOST",
++		t.ret, t.seen,
++		strncmp(t.seen, init_utsname()->sysname, sizeof(t.seen) - 1) ? "WRONG" : "ok",
++		err, t.map_err, t.setup_err);
++}
++
++/*
++ * C1.7: a timer interrupt while the borrower runs guest code. The guest
++ * spins forever (b .); the lender, parked, acts as the CPU's timer and
++ * signals the borrower every millisecond. Each tick runs kernel code
++ * there, as the borrowed CPU and task; the fifth moves the guest's pc
++ * past the loop -- the same register access signal delivery needs.
++ */
++#define C17_CODE	0x20200000UL
++#define C17_TICKS	5
++
++struct c17 {
++	struct mm_struct *mm;
++	int map_err, setup_err, cpu, bad;
++	pid_t pid;
++	long ret;
++	unsigned long ticks;
++};
++
++static struct c17 *c17_cur;
++
++static unsigned long cohost_irq_kernel(unsigned long pc)
++{
++	struct c17 *t = c17_cur;
++
++	if (smp_processor_id() != t->cpu || current->pid != t->pid)
++		t->bad++;
++	if (++t->ticks >= C17_TICKS && pc == C17_CODE)
++		return C17_CODE + 4;
++	return pc;
++}
++
++static int borrowed_irq(void *p)
++{
++	struct c17 *t = p;
++
++	t->map_err = cohost_map_range(t->mm, C17_CODE, C17_CODE + PAGE_SIZE, 0,
++				      NULL);
++	if (t->map_err)
++		return 0;
++	t->setup_err = os_cohost_irq_setup(cohost_irq_kernel);
++	if (t->setup_err)
++		return 0;
++	t->ret = os_cohost_guest_call(C17_CODE, 0);
++	return 0;
++}
++
++static void cohost_irq_test(struct c14 *t14)
++{
++	static const u32 code[] = {
++		0x14000000,	/* b .  (spin until the kernel moves us) */
++		0xd2800540,	/* mov x0, #42 */
++		0xd65f03c0,	/* ret */
++	};
++	struct c17 t = { .mm = t14->mm, .pid = current->pid };
++	unsigned long flags, errno_at, a;
++	unsigned long long t0, t1, t2;
++	int host_pid, err;
++	volatile int lent = 0;
++
++	a = vm_mmap(NULL, C17_CODE, PAGE_SIZE, PROT_READ | PROT_EXEC,
++		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
++	if (a == C17_CODE) {
++		/* Read-only for the guest: fill it the way exec would. */
++		struct page *pg;
++		long n;
++
++		mmap_read_lock(t14->mm);
++		n = get_user_pages_remote(t14->mm, C17_CODE, 1, FOLL_FORCE | FOLL_WRITE,
++					  &pg, NULL);
++		mmap_read_unlock(t14->mm);
++		if (n == 1) {
++			memcpy(page_address(pg), code, sizeof(code));
++			put_page(pg);
++		} else {
++			a = 0;
++		}
++	}
++	if (a != C17_CODE) {
++		pr_err("cohost_test: guest irq test setup failed (%#lx)\n", a);
++		return;
++	}
++	c17_cur = &t;
++	os_cohost_set_tick(NSEC_PER_MSEC);
++	local_irq_save(flags);
++	t.cpu = smp_processor_id();
++	err = os_cohost_lend(t.cpu, page_address(t14->stack) +
++			     (PAGE_SIZE << BORROW_STACK_ORDER), borrowed_irq, &t,
++			     &lent, &host_pid, &t0, &t1, &t2, &errno_at);
++	local_irq_restore(flags);
++	os_cohost_set_tick(0);
++	pr_info("cohost_test: timer in borrower (host pid %d): guest spun through %lu ticks, "
++		"kernel ran each as cpu %d task %d (%d wrong), moved the guest pc -> returned %ld "
++		"(%s), %llu us, err %d/%d/%d\n", host_pid, t.ticks, t.cpu, t.pid, t.bad, t.ret,
++		t.ret == 42 ? "ok" : "WRONG", (t2 - t0) / 1000, err, t.map_err, t.setup_err);
++}
++
++/*
++ * C1.5b: the real syscall entry, TLS switch included. The guest points
++ * TPIDR_EL0 at an unmapped address and calls getpid. The entry handler
++ * must switch to the host TLS before any kernel code runs (else
++ * smp_processor_id() reads the guest's address and faults), hand the full
++ * register set to UML's handle_syscall(), and restore the guest's
++ * TPIDR_EL0 and registers on the way out.
++ */
++#define C15B_CODE	0x20300000UL
++#define C15B_DATA	(C15B_CODE + 0x800)
++#define C15B_GUEST_TP	0x1234000UL	/* nothing mapped there */
++
++struct c15b {
++	struct mm_struct *mm;
++	int map_err, setup_err, cpu, kernel_cpu;
++	unsigned long kernel_saw_tp, entries;
++	unsigned long out[3];		/* guest tp, tp after svc, getpid */
++	unsigned long long ns;		/* per guest getpid, full path */
++};
++
++#define C15B_ROUNDS	2000
++
++static struct c15b *c15b_cur;
++
++static struct uml_pt_regs *cohost_entry_regs(void)
++{
++	return &current->thread.regs.regs;
++}
++
++static void cohost_entry_syscall(struct uml_pt_regs *r)
++{
++	c15b_cur->kernel_saw_tp = REGS_TLS(r->gp);
++	c15b_cur->kernel_cpu = smp_processor_id();
++	handle_syscall(r);
++}
++
++static int borrowed_entry(void *p)
++{
++	struct c15b *t = p;
++	unsigned long long t0;
++	int i;
++
++	t->map_err = cohost_map_range(t->mm, C15B_CODE, C15B_CODE + PAGE_SIZE, 0,
++				      NULL);
++	if (t->map_err)
++		return 0;
++	t->setup_err = os_cohost_entry_setup((unsigned long) __binary_start,
++					     cohost_entry_regs, cohost_entry_syscall);
++	if (t->setup_err)
++		return 0;
++	os_cohost_guest_call(C15B_CODE, C15B_DATA);
++	memcpy(t->out, (void *) C15B_DATA, sizeof(t->out));
++	t0 = os_cohost_now_ns();
++	for (i = 0; i < C15B_ROUNDS; i++)
++		os_cohost_guest_call(C15B_CODE, C15B_DATA);
++	t->ns = (os_cohost_now_ns() - t0) / C15B_ROUNDS;
++	t->entries = os_cohost_entries();
++	return 0;
++}
++
++static void cohost_entry_test(struct c14 *t14)
++{
++	static const u32 code[] = {
++		0xaa0003e9,	/* mov x9, x0 */
++		0xf940012a,	/* ldr x10, [x9] */
++		0xd53bd04b,	/* mrs x11, tpidr_el0  (host tp) */
++		0xd51bd04a,	/* msr tpidr_el0, x10  (guest tp) */
++		0xd2801588,	/* mov x8, #172 (getpid) */
++		0xd4000001,	/* svc #0 */
++		0xd53bd04c,	/* mrs x12, tpidr_el0 */
++		0xd51bd04b,	/* msr tpidr_el0, x11 */
++		0xf900052c,	/* str x12, [x9, #8] */
++		0xf9000920,	/* str x0, [x9, #16] */
++		0xd65f03c0,	/* ret */
++	};
++	unsigned long tp = C15B_GUEST_TP;
++	struct c15b t = { .mm = t14->mm };
++	unsigned long flags, errno_at, a;
++	unsigned long long t0, t1, t2;
++	int host_pid, err;
++	volatile int lent = 0;
++
++	a = vm_mmap(NULL, C15B_CODE, PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
++		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
++	if (a != C15B_CODE ||
++	    copy_to_user((void __user *) C15B_CODE, code, sizeof(code)) ||
++	    copy_to_user((void __user *) C15B_DATA, &tp, sizeof(tp))) {
++		pr_err("cohost_test: guest entry test setup failed (%#lx)\n", a);
++		return;
++	}
++	c15b_cur = &t;
++	local_irq_save(flags);
++	t.cpu = smp_processor_id();
++	err = os_cohost_lend(t.cpu, page_address(t14->stack) +
++			     (PAGE_SIZE << BORROW_STACK_ORDER), borrowed_entry, &t,
++			     &lent, &host_pid, &t0, &t1, &t2, &errno_at);
++	local_irq_restore(flags);
++	pr_info("cohost_test: full entry in borrower (host pid %d): %lu entries, guest tp %#lx, "
++		"kernel saw %#lx on host TLS as cpu %d, handle_syscall getpid -> %ld (task %d, %s), "
++		"guest tp after %#lx (%s), %llu ns per guest getpid, err %d/%d/%d\n", host_pid, t.entries,
++		t.out[0], t.kernel_saw_tp, t.kernel_cpu, (long) t.out[2], task_tgid_nr(current),
++		(long) t.out[2] == task_tgid_nr(current) && t.kernel_cpu == t.cpu &&
++		t.kernel_saw_tp == C15B_GUEST_TP ? "ok" : "WRONG",
++		t.out[1], t.out[1] == C15B_GUEST_TP ? "kept" : "LOST", t.ns,
++		err, t.map_err, t.setup_err);
++}
++
++/*
++ * C1.8 (signals): the guest installs a SIGUSR1 handler with its own
++ * restorer and kill()s itself. On the way out of that syscall the entry
++ * runs the return-to-user work -- here do_signal() -- which builds the
++ * signal frame on the guest stack (copy_to_user through the page tables,
++ * seen by the guest through its own mapping) and points the guest
++ * registers at the handler. The handler records the signal and returns
++ * to the restorer, whose rt_sigreturn comes back through the same entry
++ * and restores the interrupted context from the frame.
++ */
++#define C18_CODE	0x20400000UL
++#define C18_DATA	(C18_CODE + 0x800)
++#define C18_STACK_TOP	(C18_CODE + 5 * PAGE_SIZE)	/* 4 pages of guest stack */
++
++struct c18 {
++	struct mm_struct *mm;
++	int map_err, setup_err, mapped;
++	unsigned long entries;
++	long d[6];	/* stack top, sigaction, kill, signo seen, sp after, handler sp */
++	int stage, nsys, last_nr;
++	long last_ret;
++	unsigned long last_pc;
++	struct { int nr, stage; unsigned long pc_in, pc_out, sp_in, sp_out; } h[12];
++};
++
++static struct c18 *c18_cur;
++
++static void cohost_entry_syscall_sig(struct uml_pt_regs *r)
++{
++	struct c18 *t = c18_cur;
++
++	int k = t->nsys < 12 ? t->nsys : 11;
++
++	t->h[k].nr = r->gp[HOST_SYSCALL_NR];
++	t->h[k].pc_in = r->gp[HOST_PC];
++	t->h[k].sp_in = r->gp[HOST_SP];
++	t->nsys++;
++	t->last_nr = r->gp[HOST_SYSCALL_NR];
++	t->stage = 10;
++	handle_syscall(r);
++	t->stage = 11;
++	t->last_ret = r->gp[HOST_X0];
++	if (test_thread_flag(TIF_SIGPENDING) || test_thread_flag(TIF_NOTIFY_SIGNAL)) {
++		t->stage = 12;
++		do_signal(container_of(r, struct pt_regs, regs));
++		t->stage = 13;
++	}
++	t->last_pc = r->gp[HOST_PC];
++	t->h[k].pc_out = r->gp[HOST_PC];
++	t->h[k].sp_out = r->gp[HOST_SP];
++	t->h[k].stage = t->stage;
++}
++
++static int borrowed_sig(void *p)
++{
++	struct c18 *t = p;
++
++	t->stage = 1;
++	t->map_err = cohost_map_range(t->mm, C18_CODE, C18_STACK_TOP, 0, &t->mapped);
++	if (t->map_err)
++		return 0;
++	t->setup_err = os_cohost_entry_setup((unsigned long) __binary_start,
++					     cohost_entry_regs, cohost_entry_syscall_sig);
++	if (t->setup_err)
++		return 0;
++	t->stage = 2;
++	os_cohost_guest_call(C18_CODE, C18_DATA);
++	t->stage = 3;
++	memcpy(t->d, (void *) C18_DATA, sizeof(t->d));
++	t->entries = os_cohost_entries();
++	return 0;
++}
++
++static void cohost_signal_test(struct c14 *t14)
++{
++	static const u32 code[] = {
++		/* entry: */
++		0x910003e9,	/* 00 mov x9, sp            host sp */
++		0xaa1e03ea,	/* 04 mov x10, x30          host lr */
++		0xaa0003ec,	/* 08 mov x12, x0           data */
++		0xf940018b,	/* 0c ldr x11, [x12] */
++		0x9100017f,	/* 10 mov sp, x11           guest stack */
++		0x91010181,	/* 14 add x1, x12, #0x40    act */
++		0xd2800140,	/* 18 mov x0, #10           SIGUSR1 */
++		0xd2800002,	/* 1c mov x2, #0 */
++		0xd2800103,	/* 20 mov x3, #8 */
++		0xd28010c8,	/* 24 mov x8, #134          rt_sigaction */
++		0xd4000001,	/* 28 svc #0 */
++		0xf9000580,	/* 2c str x0, [x12, #8] */
++		0xd2801588,	/* 30 mov x8, #172          getpid */
++		0xd4000001,	/* 34 svc #0 */
++		0xd2800141,	/* 38 mov x1, #10 */
++		0xd2801028,	/* 3c mov x8, #129          kill */
++		0xd4000001,	/* 40 svc #0 */
++		0xf9000980,	/* 44 str x0, [x12, #16] */
++		0x910003ed,	/* 48 mov x13, sp */
++		0xf900118d,	/* 4c str x13, [x12, #32] */
++		0x9100013f,	/* 50 mov sp, x9 */
++		0xaa0a03fe,	/* 54 mov x30, x10 */
++		0xf9400d80,	/* 58 ldr x0, [x12, #24] */
++		0xd65f03c0,	/* 5c ret */
++		/* handler (0x60): */
++		0xf9000d80,	/* 60 str x0, [x12, #24]    signo */
++		0x910003ee,	/* 64 mov x14, sp */
++		0xf900158e,	/* 68 str x14, [x12, #40] */
++		0xd65f03c0,	/* 6c ret                   to the restorer */
++		/* restorer (0x70): */
++		0xd2801168,	/* 70 mov x8, #139          rt_sigreturn */
++		0xd4000001,	/* 74 svc #0 */
++	};
++	struct {
++		unsigned long handler, flags, restorer, mask;
++	} act = { C18_CODE + 0x60, 0x04000000 /* SA_RESTORER */, C18_CODE + 0x70, 0 };
++	unsigned long top = C18_STACK_TOP;
++	struct c18 t = { .mm = t14->mm };
++	unsigned long flags, errno_at, a;
++	unsigned long long t0, t1, t2;
++	int host_pid, err, ok;
++	volatile int lent = 0;
++	static char zero[4 * PAGE_SIZE];
++
++	a = vm_mmap(NULL, C18_CODE, 5 * PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
++		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
++	if (a != C18_CODE ||
++	    copy_to_user((void __user *) C18_CODE, code, sizeof(code)) ||
++	    copy_to_user((void __user *) C18_DATA, &top, sizeof(top)) ||
++	    copy_to_user((void __user *) (C18_DATA + 0x40), &act, sizeof(act)) ||
++	    /* populate the stack so the borrower maps it up front */
++	    copy_to_user((void __user *) (C18_CODE + PAGE_SIZE), zero, sizeof(zero))) {
++		pr_err("cohost_test: guest signal test setup failed (%#lx)\n", a);
++		return;
++	}
++	c18_cur = &t;
++	local_irq_save(flags);
++	err = os_cohost_lend(smp_processor_id(), page_address(t14->stack) +
++			     (PAGE_SIZE << BORROW_STACK_ORDER), borrowed_sig, &t,
++			     &lent, &host_pid, &t0, &t1, &t2, &errno_at);
++	local_irq_restore(flags);
++	ok = t.d[1] == 0 && t.d[2] == 0 && t.d[3] == 10 && t.d[4] == (long) C18_STACK_TOP &&
++	     t.d[5] < (long) C18_STACK_TOP && t.d[5] >= (long) (C18_CODE + PAGE_SIZE);
++	pr_info("cohost_test: signal in borrower (host pid %d): %lu entries, sigaction %ld, kill %ld, "
++		"handler got signal %ld on the guest stack (frame at top-%ld), sigreturn restored sp %s "
++		"-> %s, %d pages mapped, err %d/%d/%d\n", host_pid, t.entries, t.d[1], t.d[2], t.d[3],
++		(long) C18_STACK_TOP - t.d[5], t.d[4] == (long) C18_STACK_TOP ? "ok" : "WRONG",
++		ok ? "ok" : "WRONG", t.mapped, err, t.map_err, t.setup_err);
++	if (!ok)
++		pr_info("cohost_test: signal test trace: stage %d, %d syscalls, last nr %d ret %ld pc %#lx\n",
++			t.stage, t.nsys, t.last_nr, t.last_ret, t.last_pc);
++	if (!ok) {
++		int k;
++
++		for (k = 0; k < 8 && k < t.nsys; k++)
++			pr_info("cohost_test:   sys %d: nr %d stage %d pc %#lx -> %#lx sp %#lx -> %#lx\n",
++				k, t.h[k].nr, t.h[k].stage, t.h[k].pc_in, t.h[k].pc_out,
++				t.h[k].sp_in, t.h[k].sp_out);
++	}
++}
++
++static int cohost_mm_thread(void *p)
++{
++	static const u32 code[] = {
++		0xd2801408,	/* mov x8, #160 (uname) */
++		0xd4000001,	/* svc #0 */
++		0xd65f03c0,	/* ret */
++	};
++	struct c14 *t = p;
++	unsigned long flags, errno_at, mark = 0, a;
++	unsigned long long t0, t1, t2;
++	int host_pid, err = -ENOMEM;
++	volatile int lent = 0;
++
++	t->mm = mm_alloc();
++	if (!t->mm)
++		goto out;
++	kthread_use_mm(t->mm);
++	a = vm_mmap(NULL, C14_ADDR, PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
++		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
++	if (a != C14_ADDR) {
++		err = IS_ERR_VALUE(a) ? (int) a : -EFAULT;
++		goto unuse;
++	}
++	if (copy_to_user((void __user *) C14_ADDR, code, sizeof(code))) {
++		err = -EFAULT;
++		goto unuse;
++	}
++	local_irq_save(flags);
++	err = os_cohost_lend(smp_processor_id(), page_address(t->stack) +
++			     (PAGE_SIZE << BORROW_STACK_ORDER), borrowed_mm, t,
++			     &lent, &host_pid, &t0, &t1, &t2, &errno_at);
++	local_irq_restore(flags);
++	if (copy_from_user(&mark, (void __user *) C14_MARK, sizeof(mark)))
++		mark = 0;
++	pr_info("cohost_test: guest mm in borrower (host pid %d): mapped %d page(s), "
++		"guest uname via SIGSYS -> %ld, guest sees \"%s\" (%s), kernel sees guest write %s, "
++		"err %d/%d/%d\n", host_pid, t->mapped, t->ret, t->seen,
++		strncmp(t->seen, init_utsname()->sysname, sizeof(t->seen) - 1) ? "WRONG" : "ok",
++		mark == C14_MAGIC ? "ok" : "NOT shared", err, t->map_err, t->trap_err);
++	cohost_fault_test(t);
++	cohost_irq_test(t);
++	cohost_entry_test(t);
++	cohost_signal_test(t);
++	err = 0;
++unuse:
++	kthread_unuse_mm(t->mm);
++	mmput(t->mm);
++out:
++	if (err)
++		pr_err("cohost_test: guest mm test setup failed, err %d\n", err);
++	complete(&t->done);
++	return 0;
++}
++
++static void __init cohost_mm_test(struct page *stack)
++{
++	struct c14 *t = kzalloc(sizeof(*t), GFP_KERNEL);
++	struct task_struct *k;
++
++	if (!t)
++		return;
++	init_completion(&t->done);
++	t->stack = stack;
++	k = kthread_run(cohost_mm_thread, t, "cohost_mm");
++	if (IS_ERR(k)) {
++		kfree(t);
++		return;
++	}
++	wait_for_completion(&t->done);
++	kfree(t);
++}
++
++/*
++ * C1.9a: a whole static program, co-hosted. A user-mode thread execs it
++ * (the kernel's ELF loader, as always), marks the new mm co-hosted and
++ * lends its CPU. The borrower syncs the entire mm into itself through
++ * um_tlb_sync() -- direct mmaps, no stub -- loads the registers execve
++ * left in pt_regs and enters the guest. From then on everything the
++ * program does comes back through the borrower's entries: syscalls
++ * (handle_syscall, then um_tlb_sync and pending signals), page faults
++ * (handle_page_fault, then um_tlb_sync). exit_group ends the run.
++ */
++#define CX_PATH	"/cohost-hello"
++#define CX_OUT	"/cohost-hello.out"	/* cohost_exec=2: stdout is a real file */
++
++struct cx {
++	struct completion done;
++	struct page *stack;
++	struct mm_struct *mm;
++	int exec_err, setup_err, sync_err, cpu;
++	long leave;			/* exit status, or why it stopped */
++	unsigned long nsys, faults, entries;
++	unsigned long long ns;
++	int bad_fault_nr;
++	unsigned long bad_addr, bad_ip;
++	unsigned long resched;		/* need_resched seen on the way out */
++	char out[256];			/* what it wrote to fd 1/2 */
++	int out_len;
++};
++
++static struct cx *cx_cur;
++
++static void cohost_exec_syscall(struct uml_pt_regs *r)
++{
++	struct pt_regs *regs = container_of(r, struct pt_regs, regs);
++	long nr = r->gp[HOST_SYSCALL_NR];
++
++	cx_cur->nsys++;
++	CXT("cx sys", nr, r->gp[HOST_PC]);
++	if (nr == __NR_exit_group || nr == __NR_exit)
++		os_cohost_leave(r->gp[HOST_X0] & 0xff);
++	/*
++	 * cohost_exec=1: no fds exist this early in boot, so fd 1 and 2 are
++	 * copied out here. cohost_exec=2 gives the program a real file
++	 * instead and lets the write go through the VFS in this process.
++	 */
++	if (cohost_exec_on == 1 &&
++	    nr == __NR_write && (r->gp[HOST_X0] == 1 || r->gp[HOST_X0] == 2)) {
++		struct cx *t = cx_cur;
++		size_t len = min_t(size_t, r->gp[HOST_X0 + 2],
++				   sizeof(t->out) - 1 - t->out_len);
++
++		if (copy_from_user(t->out + t->out_len,
++				   (void __user *) r->gp[HOST_X0 + 1], len))
++			len = 0;
++		t->out_len += len;
++		r->gp[HOST_X0] = r->gp[HOST_X0 + 2];
++		return;
++	}
++	handle_syscall(r);
++	if (test_thread_flag(TIF_NEED_RESCHED))
++		cx_cur->resched++;
++	um_tlb_sync(current->mm);
++	if (test_thread_flag(TIF_SIGPENDING) || test_thread_flag(TIF_NOTIFY_SIGNAL)) {
++		do_signal(regs);
++		um_tlb_sync(current->mm);
++	}
++}
++
++static int cohost_exec_fault(unsigned long addr, unsigned long ip, int is_write)
++{
++	int code, err;
++
++	CXT("cx fault", addr, ip);
++	err = handle_page_fault(addr, ip, is_write, 1, &code);
++	if (err) {
++		cx_cur->bad_addr = addr;
++		cx_cur->bad_ip = ip;
++		return err;
++	}
++	CXT("cx fault resolved", current->mm->context.sync_tlb_range_from,
++	    current->mm->context.sync_tlb_range_to);
++	err = um_tlb_sync(current->mm);
++	CXT("cx fault synced", err, 0);
++	return err;
++}
++
++/*
++ * Kernel code in the borrower touched kernel memory this process never
++ * mapped: what the kernel process gets from um_tlb_sync(&init_mm) on a
++ * kernel-mode fault. Here: map that one page from init_mm's tables.
++ */
++static int cohost_exec_kfault(unsigned long addr, unsigned long ip)
++{
++	unsigned long page = addr & PAGE_MASK;
++	int mapped = 0, err;
++
++	CXT("cx kfault page", addr, ip);
++	err = cohost_map_range(&init_mm, page, page + PAGE_SIZE, 1, &mapped);
++	return err ? err : (mapped ? 0 : -EFAULT);
++}
++
++static int borrowed_exec(void *p)
++{
++	struct cx *t = p;
++	unsigned long long t0;
++
++	local_irq_enable();
++	CXT("cx borrower", 0, 0);
++	t->setup_err = os_cohost_exec_setup((unsigned long) __binary_start,
++					    cohost_entry_regs, cohost_exec_syscall,
++					    cohost_exec_fault, cohost_exec_kfault);
++	if (t->setup_err)
++		goto out;
++	mmap_read_lock(t->mm);
++	flush_tlb_mm(t->mm);		/* mark every VMA for sync */
++	mmap_read_unlock(t->mm);
++	CXT("cx marked", t->mm->context.sync_tlb_range_from, t->mm->context.sync_tlb_range_to);
++	t->sync_err = um_tlb_sync(t->mm);
++	CXT("cx synced", t->sync_err, 0);
++	if (t->sync_err)
++		goto out;
++	t0 = os_cohost_now_ns();
++	t->leave = os_cohost_run_guest();
++	CXT("cx left", t->leave, 0);
++	t->ns = os_cohost_now_ns() - t0;
++	t->faults = os_cohost_faults();
++	t->entries = os_cohost_entries();
++out:
++	local_irq_disable();
++	return 0;
++}
++
++static int cohost_exec_thread(void *p)
++{
++	static const char *const argv[] = { CX_PATH, "co-hosted", NULL };
++	static const char *const envp[] = { "HOME=/", "COHOST=1", NULL };
++	struct cx *t = p;
++	unsigned long flags, errno_at;
++	unsigned long long t0, t1, t2;
++	int host_pid, err;
++	volatile int lent = 0;
++
++	CXT("cx thread", 0, 0);
++	if (cohost_exec_on == 2) {
++		/* No console fds this early: give it a file as fd 0-2. */
++		struct file *out = filp_open(CX_OUT, O_CREAT | O_WRONLY | O_TRUNC, 0644);
++		int i;
++
++		if (!IS_ERR(out)) {
++			for (i = 0; i < 3; i++) {
++				int fd = get_unused_fd_flags(0);
++
++				if (fd >= 0)
++					fd_install(fd, get_file(out));
++			}
++			fput(out);
++		}
++	}
++	t->exec_err = kernel_execve(CX_PATH, argv, envp);
++	CXT("cx execve", t->exec_err, current->thread.regs.regs.gp[HOST_PC]);
++	if (t->exec_err) {
++		complete(&t->done);
++		do_exit(0);
++	}
++	t->mm = current->mm;
++	t->mm->context.cohost = 1;
++	cx_cur = t;
++	local_irq_save(flags);
++	t->cpu = smp_processor_id();
++	err = os_cohost_lend(t->cpu, page_address(t->stack) +
++			     (PAGE_SIZE << BORROW_STACK_ORDER), borrowed_exec, t,
++			     &lent, &host_pid, &t0, &t1, &t2, &errno_at);
++	local_irq_restore(flags);
++	CXT("cx lend back", err, t->leave);
++	pr_info("cohost_test: %s ran co-hosted in host pid %d: exit %ld (%s), %lu syscalls, "
++		"%lu page faults (need_resched pending at %lu exits), %llu us, err %d/%d/%d\n",
++		CX_PATH, host_pid, t->leave, t->leave == 42 ? "ok" : "WRONG", t->nsys, t->faults,
++		t->resched, t->ns / 1000, err, t->setup_err, t->sync_err);
++	pr_info("cohost_test:   guest stack at %#lx, mmap base %#lx, kernel image from %#lx\n",
++		t->mm->start_stack, t->mm->mmap_base, (unsigned long) __binary_start);
++	if (t->leave < 0)
++		pr_info("cohost_test:   stopped at addr %#lx ip %#lx\n", t->bad_addr, t->bad_ip);
++	complete(&t->done);
++	CXT("cx exiting", 0, 0);
++	do_group_exit(((t->leave >= 0 ? t->leave : 1) & 0xff) << 8);
++}
++
++static void __init cohost_exec_test(struct page *stack)
++{
++	struct cx *t;
++	struct path path;
++
++	CXT("cx test", 0, 0);
++	wait_for_initramfs();
++	CXT("cx initramfs", 0, 0);
++	if (kern_path(CX_PATH, LOOKUP_FOLLOW, &path))
++		return;
++	path_put(&path);
++	t = kzalloc(sizeof(*t), GFP_KERNEL);
++	if (!t)
++		return;
++	init_completion(&t->done);
++	t->stack = stack;
++	if (user_mode_thread(cohost_exec_thread, t, SIGCHLD) < 0) {
++		kfree(t);
++		return;
++	}
++	wait_for_completion(&t->done);
++	CXT("cx done", t->exec_err, 0);
++	if (t->exec_err) {
++		pr_info("cohost_test: exec %s failed: %d\n", CX_PATH, t->exec_err);
++	} else if (cohost_exec_on == 2) {
++		struct file *f = filp_open(CX_OUT, O_RDONLY, 0);
++		loff_t pos = 0;
++		ssize_t n = -ENOENT;
++
++		if (!IS_ERR(f)) {
++			n = kernel_read(f, t->out, sizeof(t->out) - 1, &pos);
++			fput(f);
++		}
++		pr_info("cohost_test:   its stdout, written to %s for real: %s", CX_OUT,
++			n > 0 ? t->out : "(nothing)\n");
++	} else {
++		pr_info("cohost_test:   its stdout: %s", t->out[0] ? t->out : "(nothing)\n");
++	}
++	/* t stays: the thread still reads it on its way out */
++}
++
++static int __init cohost_test(void)
++{
++	unsigned long long spawn = 0, total = 0, spawn_min = ~0ULL;
++	struct page *stack;
++	struct borrow *b;
++	unsigned long flags, word0, errno_at = 0;
++	int i, err = 0, good = 0, host_pid0 = 0;
++
++	if (cohost_test_runs <= 0)
++		return 0;
++	err = os_cohost_init();
++	if (err) {
++		pr_err("cohost_test: no spawner thread, err %d\n", err);
++		return 0;
++	}
++
++	b = kzalloc(sizeof(*b), GFP_KERNEL);
++	stack = alloc_pages(GFP_KERNEL, BORROW_STACK_ORDER);
++	if (!b || !stack) {
++		pr_err("cohost_test: out of memory\n");
++		goto out;
++	}
++
++	word0 = cohost_test_word;
++	for (i = 0; i < cohost_test_runs; i++) {
++		int cpu;
++
++		memset(b, 0, sizeof(*b));
++		local_irq_save(flags);
++		cpu = smp_processor_id();
++		err = os_cohost_lend(cpu, page_address(stack) +
++				     (PAGE_SIZE << BORROW_STACK_ORDER),
++				     borrowed, b, &b->done, &b->host_pid,
++				     &b->t_start, &b->t_entry, &b->t_back,
++				     &b->errno_at);
++		local_irq_restore(flags);
++		if (err)
++			break;
++		if (b->cpu == cpu && b->pid == current->pid &&
++		    !strcmp(b->comm, current->comm) && b->kmalloc_ok &&
++		    b->host_pid != os_getpid())
++			good++;
++		if (!host_pid0) {
++			host_pid0 = b->host_pid;
++			errno_at = b->errno_at;
++		}
++		spawn += b->t_entry - b->t_start;
++		total += b->t_back - b->t_start;
++		if (b->t_entry - b->t_start < spawn_min)
++			spawn_min = b->t_entry - b->t_start;
++	}
++
++	pr_info("cohost_test: %d/%d borrowers ran kernel code as cpu/pid/comm of the lender "
++		"(first in host pid %d, lender %d), shared bss %s (%lu -> %lu), err %d\n",
++		good, cohost_test_runs, host_pid0, os_getpid(),
++		cohost_test_word - word0 == i ? "ok" : "NOT shared",
++		word0, cohost_test_word, err);
++	/* Must be private: in the image it would be shared (kimage=shared). */
++	pr_info("cohost_test: borrower errno at %#lx, %s the kernel image\n", errno_at,
++		errno_at >= (unsigned long) __binary_start &&
++		errno_at < (unsigned long) _end ? "INSIDE" : "outside");
++	if (i)
++		pr_info("cohost_test: fork->borrower entry avg %llu us (min %llu), "
++			"lend round trip avg %llu us\n",
++			spawn / i / 1000, spawn_min / 1000, total / i / 1000);
++	cohost_pool_test();
++	cohost_sigsys_test(stack);
++	cohost_mm_test(stack);
++	if (cohost_exec_on)
++		cohost_exec_test(stack);
++out:
++	if (stack)
++		__free_pages(stack, BORROW_STACK_ORDER);
++	kfree(b);
++	return 0;
++}
++late_initcall(cohost_test);
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 1f175716b..bd4990677 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -171,7 +171,13 @@ int um_tlb_sync(struct mm_struct *mm)
+ 		return 0;
+ 
+ 	ops.mm_idp = &mm->context.id;
+-	if (mm == &init_mm) {
++	if (mm->context.cohost) {
++		/* Leave the range marked until its own process syncs it. */
++		if (!os_cohost_is_borrower())
++			return 0;
++		ops.mmap = kern_map;
++		ops.unmap = kern_unmap;
++	} else if (mm == &init_mm) {
+ 		ops.mmap = kern_map;
+ 		ops.unmap = kern_unmap;
+ 	} else {
+diff --git a/arch/um/os-Linux/Makefile b/arch/um/os-Linux/Makefile
+index f8d672d57..4d2b4146a 100644
+--- a/arch/um/os-Linux/Makefile
++++ b/arch/um/os-Linux/Makefile
+@@ -6,7 +6,7 @@
+ # Don't instrument UML-specific code
+ KCOV_INSTRUMENT                := n
+ 
+-obj-y = elf_aux.o execvp.o file.o helper.o irq.o main.o mem.o process.o \
++obj-y = cohost.o elf_aux.o execvp.o file.o helper.o irq.o main.o mem.o process.o \
+ 	registers.o sigio.o signal.o start_up.o time.o tty.o \
+ 	umid.o user_syms.o util.o skas/
+ 
+@@ -16,7 +16,7 @@ CFLAGS_main.o += -Wno-frame-larger-than
+ 
+ obj-$(CONFIG_SMP) += smp.o
+ 
+-USER_OBJS := $(user-objs-y) elf_aux.o execvp.o file.o helper.o irq.o \
++USER_OBJS := $(user-objs-y) cohost.o elf_aux.o execvp.o file.o helper.o irq.o \
+ 	main.o mem.o process.o registers.o sigio.o signal.o start_up.o time.o \
+ 	tty.o umid.o util.o smp.o
+ 
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+new file mode 100644
+index 000000000..87e0d37ed
+--- /dev/null
++++ b/arch/um/os-Linux/cohost.c
+@@ -0,0 +1,826 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Co-hosted mode, step C1.3 (android/docs/cohost.md): lend a CPU to another
++ * host process.
++ *
++ * In the co-hosted mode every guest process is a host process of its own
++ * that runs kernel code itself. The kernel knows which CPU it is on from a
++ * host thread-local (__curr_cpu, os-Linux/smp.c), and `current` is
++ * cpu_tasks[that CPU] -- so a host process that inherits a CPU thread's
++ * thread-local storage *is* that CPU, as long as the thread it was forked
++ * from does not run at the same time. That is the "CPU token": the lender
++ * stops, the borrower runs, the borrower hands back.
++ *
++ * Here the borrower is an ordinary fork (no CLONE_VM) of the kernel process.
++ * With kimage=shared (patch 0023) it shares the whole kernel with the lender
++ * -- image and physmem -- and keeps private copies of the host-side things:
++ * thread-local storage, host stacks, libc's heap. It runs on a stack the
++ * kernel allocated for it.
++ *
++ * Borrowers are forked by a dedicated host thread, the spawner, never by a
++ * CPU thread. A static bionic binary keeps the *main* thread's errno in
++ * libc's main_thread structure in the image's bss -- shared memory once
++ * kimage=shared -- so everything forked from the main thread would share
++ * one errno. Every other pthread has its errno and TLS in private mappings,
++ * and so does everything forked from it. The borrower therefore does not
++ * inherit the right CPU number either: each lend sets it (os_set_curr_cpu).
++ *
++ * The clone is raw, not libc's clone(): bionic's wrapper also updates the
++ * caller's cached pid in its pthread structure.
++ */
++#include <errno.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stddef.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/syscall.h>
++#include <sys/wait.h>
++#include <linux/futex.h>
++#include <sys/mman.h>
++#include <sys/prctl.h>
++#include <sys/ucontext.h>
++#include <linux/filter.h>
++#include <linux/seccomp.h>
++
++#ifndef MAP_FIXED_NOREPLACE
++#define MAP_FIXED_NOREPLACE 0x100000
++#endif
++#include <os.h>
++#include <sysdep/mcontext.h>
++#include <sysdep/faultinfo.h>
++#include <sysdep/ptrace.h>
++#include <longjmp.h>
++
++#ifdef __aarch64__
++/* x0 flags, x1 stack top, x2 tls (unused without CLONE_SETTLS), x3 fn, x4 arg.
++ * The child calls fn(arg) on the new stack, then exits. */
++long cohost_raw_clone(unsigned long flags, void *stack, void *tls,
++		      void (*fn)(void *), void *arg);
++__asm__(
++	".text\n.global cohost_raw_clone\n.type cohost_raw_clone,%function\n"
++	"cohost_raw_clone:\n"
++	"	sub	x1, x1, #16\n"
++	"	stp	x3, x4, [x1]\n"
++	"	mov	x3, x2\n"
++	"	mov	x2, xzr\n"
++	"	mov	x4, xzr\n"
++	"	mov	x8, #220\n"		/* clone */
++	"	svc	#0\n"
++	"	cbz	x0, 1f\n"
++	"	ret\n"
++	"1:	ldp	x3, x0, [sp]\n"
++	"	add	sp, sp, #16\n"
++	"	blr	x3\n"
++	"	mov	x0, #0\n"
++	"	mov	x8, #94\n"		/* exit_group */
++	"	svc	#0\n"
++	".size cohost_raw_clone, .-cohost_raw_clone\n");
++#endif
++
++/* os-Linux/smp.c; without SMP there is only CPU 0 */
++void __attribute__((weak)) os_set_curr_cpu(int cpu)
++{
++}
++
++static unsigned long long mono_ns(void)
++{
++	struct timespec ts;
++
++	syscall(__NR_clock_gettime, CLOCK_MONOTONIC, &ts);
++	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
++}
++
++/* ---- the spawner thread ---- */
++static struct {
++	volatile int req, ack;
++	void *stack;
++	void (*fn)(void *);
++	void *arg;
++	long pid;
++} sp;
++static pthread_t spawner;
++static int spawner_up;
++
++static void *spawner_main(void *unused)
++{
++	sigset_t all;
++	int seen = 0;
++
++	/* Borrowers inherit this mask: no host signal reaches them. */
++	sigfillset(&all);
++	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, NULL, _NSIG / 8);
++	for (;;) {
++		while (__atomic_load_n(&sp.req, __ATOMIC_ACQUIRE) == seen)
++			syscall(__NR_futex, &sp.req, FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0);
++		seen = sp.req;
++#ifdef __aarch64__
++		sp.pid = cohost_raw_clone(0, sp.stack, NULL, sp.fn, sp.arg);
++#else
++		sp.pid = -ENOSYS;
++#endif
++		__atomic_store_n(&sp.ack, seen, __ATOMIC_RELEASE);
++		syscall(__NR_futex, &sp.ack, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
++	}
++	return NULL;
++}
++
++/* Process context, interrupts enabled: pthread_create allocates. */
++int os_cohost_init(void)
++{
++	sigset_t all, old;
++	int err;
++
++	if (spawner_up)
++		return 0;
++	/* Block everything while creating it, so the new thread never runs
++	 * a kernel signal handler before it has set its own mask. */
++	sigfillset(&all);
++	pthread_sigmask(SIG_SETMASK, &all, &old);
++	err = pthread_create(&spawner, NULL, spawner_main, NULL);
++	pthread_sigmask(SIG_SETMASK, &old, NULL);
++	if (err)
++		return -err;
++	spawner_up = 1;
++	return 0;
++}
++
++/* Fork a borrower (through the spawner) that runs fn(arg) on stack_top. */
++static long cohost_spawn(void *stack_top, void (*fn)(void *), void *arg)
++{
++	int req;
++
++	if (!spawner_up)
++		return -EAGAIN;
++	sp.stack = stack_top;
++	sp.fn = fn;
++	sp.arg = arg;
++	req = sp.req + 1;
++	__atomic_store_n(&sp.req, req, __ATOMIC_RELEASE);
++	syscall(__NR_futex, &sp.req, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
++	while (__atomic_load_n(&sp.ack, __ATOMIC_ACQUIRE) != req)
++		syscall(__NR_futex, &sp.ack, FUTEX_WAIT_PRIVATE, req - 1, NULL, NULL, 0);
++	return sp.pid;
++}
++
++struct lend {
++	int cpu;
++	int (*fn)(void *);
++	void *arg;
++	volatile int *done;
++	int *host_pid;
++	unsigned long long *t_entry;
++	unsigned long *errno_at;
++};
++
++/* Runs in the borrower, on the kernel-allocated stack. */
++/*
++ * Handlers run kernel code, and kernel code in a borrower can fault on
++ * kernel memory this process has not mapped yet (vmalloc, mapped in the
++ * kernel process after the fork). Keep SIGSEGV and SIGBUS deliverable
++ * inside every handler, or such a nested fault kills the process.
++ */
++static void cohost_handler_mask(sigset_t *set)
++{
++	sigfillset(set);
++	sigdelset(set, SIGSEGV);
++	sigdelset(set, SIGBUS);
++}
++
++/* Set in a borrower process: only it may sync a co-hosted mm. */
++static __thread int is_borrower;
++
++int os_cohost_is_borrower(void)
++{
++	return is_borrower;
++}
++
++static void borrower(void *p)
++{
++	struct lend *l = p;
++
++	*l->t_entry = mono_ns();
++	*l->host_pid = syscall(__NR_getpid);
++	*l->errno_at = (unsigned long) &errno;
++	os_set_curr_cpu(l->cpu);
++	is_borrower = 1;
++	l->fn(l->arg);
++	/* done lives in kernel memory, shared with the lender: a plain
++	 * (not FUTEX_PRIVATE) futex works across the two processes. */
++	__atomic_store_n(l->done, 1, __ATOMIC_RELEASE);
++	syscall(__NR_futex, l->done, FUTEX_WAKE, 1, NULL, NULL, 0);
++}
++
++/*
++ * Lend this CPU to a new host process that runs fn(arg) on stack_top, and
++ * wait until it has handed back and exited. The caller keeps interrupts
++ * (UML's soft flag) disabled; host signals are blocked here, so neither
++ * side takes one while both "are" this CPU -- the borrower inherits the
++ * mask. Pending ones are delivered to the lender afterwards.
++ *
++ * *done, *host_pid and the times must be in kernel (shared) memory.
++ * Returns 0, or -errno.
++ */
++/*
++ * C1.7: while a CPU is lent, its timer must reach whoever holds it. With
++ * a tick set, the lender -- parked anyway -- turns into that CPU's timer
++ * and signals the borrower every tick_ns (in the real thing, the per-CPU
++ * timer thread tgkills the current holder).
++ */
++static unsigned long lend_tick_ns;
++
++void os_cohost_set_tick(unsigned long ns)
++{
++	lend_tick_ns = ns;
++}
++
++int os_cohost_lend(int cpu, void *stack_top, int (*fn)(void *), void *arg,
++		   volatile int *done, int *host_pid,
++		   unsigned long long *t_start, unsigned long long *t_entry,
++		   unsigned long long *t_back, unsigned long *errno_at)
++{
++#ifdef __aarch64__
++	struct lend l = { cpu, fn, arg, done, host_pid, t_entry, errno_at };
++	struct timespec ts = { .tv_sec = 5 };
++	sigset_t all, old;
++	long pid;
++	int status, err = 0;
++
++	*done = 0;
++	sigfillset(&all);
++	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, &old, _NSIG / 8);
++
++	*t_start = mono_ns();
++	/* exit_signal 0: no SIGCHLD; reaped below with __WALL. The struct
++	 * lend is on the caller's kernel stack, which is in physmem and so
++	 * shared; the lender keeps this frame alive until the borrower is
++	 * done, and the borrower only reads it. */
++	pid = cohost_spawn(stack_top, borrower, &l);
++	if (pid < 0) {
++		err = (int) pid;
++		goto out;
++	}
++	if (lend_tick_ns) {
++		ts.tv_sec = lend_tick_ns / 1000000000UL;
++		ts.tv_nsec = lend_tick_ns % 1000000000UL;
++	}
++	while (!__atomic_load_n(done, __ATOMIC_ACQUIRE)) {
++		if (syscall(__NR_futex, done, FUTEX_WAIT, 0, &ts, NULL, 0) < 0 &&
++		    errno == ETIMEDOUT) {
++			if (lend_tick_ns &&
++			    mono_ns() - *t_start < 5000000000ULL) {
++				syscall(__NR_kill, pid, SIGALRM);
++				continue;
++			}
++			/* The borrower died or hangs: don't let wait4()
++			 * hang the boot with it. */
++			err = -ETIMEDOUT;
++			syscall(__NR_kill, pid, SIGKILL);
++			break;
++		}
++	}
++	*t_back = mono_ns();
++	if (syscall(__NR_wait4, pid, &status, __WALL, NULL) < 0 && !err)
++		err = -errno;
++out:
++	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &old, NULL, _NSIG / 8);
++	return err;
++#else
++	return -ENOSYS;
++#endif
++}
++
++/*
++ * C1.3c: a pooled borrower. Forked once, it parks on a futex in kernel
++ * memory and runs pool->fn(pool->arg) each time the lender bumps pool->go,
++ * then publishes pool->done = go. A lend is then two futex operations
++ * across processes instead of a fork -- what a context switch between two
++ * co-hosted processes will cost.
++ */
++static void pool_borrower(void *p)
++{
++	struct os_cohost_pool *pool = p;
++	int seen = 0;
++
++	for (;;) {
++		while (__atomic_load_n(&pool->go, __ATOMIC_ACQUIRE) == seen)
++			syscall(__NR_futex, &pool->go, FUTEX_WAIT, seen, NULL, NULL, 0);
++		seen = pool->go;
++		if (pool->quit)
++			break;
++		os_set_curr_cpu(pool->cpu);
++		pool->fn(pool->arg);
++		__atomic_store_n(&pool->done, seen, __ATOMIC_RELEASE);
++		syscall(__NR_futex, &pool->done, FUTEX_WAKE, 1, NULL, NULL, 0);
++	}
++}
++
++/* pool must be in kernel memory. Host signals stay blocked in the
++ * borrower for its whole life (it inherits the mask set here). */
++int os_cohost_pool_start(struct os_cohost_pool *pool, void *stack_top)
++{
++#ifdef __aarch64__
++	pool->go = pool->done = pool->quit = 0;
++	pool->pid = cohost_spawn(stack_top, pool_borrower, pool);
++	return pool->pid < 0 ? (int) pool->pid : 0;
++#else
++	return -ENOSYS;
++#endif
++}
++
++/* Lend this CPU to the pooled borrower for one call of fn(arg). */
++int os_cohost_pool_lend(struct os_cohost_pool *pool, int cpu, int (*fn)(void *), void *arg)
++{
++	struct timespec ts = { .tv_sec = 5 };
++	sigset_t all, old;
++	int go, err = 0;
++
++	sigfillset(&all);
++	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, &old, _NSIG / 8);
++	pool->cpu = cpu;
++	pool->fn = fn;
++	pool->arg = arg;
++	go = pool->go + 1;
++	__atomic_store_n(&pool->go, go, __ATOMIC_RELEASE);
++	syscall(__NR_futex, &pool->go, FUTEX_WAKE, 1, NULL, NULL, 0);
++	while (__atomic_load_n(&pool->done, __ATOMIC_ACQUIRE) != go) {
++		if (syscall(__NR_futex, &pool->done, FUTEX_WAIT, go - 1, &ts, NULL, 0) < 0 &&
++		    errno == ETIMEDOUT) {
++			err = -ETIMEDOUT;
++			break;
++		}
++	}
++	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &old, NULL, _NSIG / 8);
++	return err;
++}
++
++void os_cohost_pool_stop(struct os_cohost_pool *pool)
++{
++	int status;
++
++	pool->quit = 1;
++	__atomic_store_n(&pool->go, pool->go + 1, __ATOMIC_RELEASE);
++	syscall(__NR_futex, &pool->go, FUTEX_WAKE, 1, NULL, NULL, 0);
++	if (syscall(__NR_wait4, pool->pid, &status, __WALL | WNOHANG, NULL) == 0) {
++		struct timespec d = { 0, 50 * 1000 * 1000 };
++
++		syscall(__NR_nanosleep, &d, NULL);
++		if (syscall(__NR_wait4, pool->pid, &status, __WALL | WNOHANG, NULL) == 0)
++			syscall(__NR_kill, pool->pid, SIGKILL);
++		syscall(__NR_wait4, pool->pid, &status, __WALL, NULL);
++	}
++}
++
++unsigned long long os_cohost_now_ns(void)
++{
++	return mono_ns();
++}
++
++/*
++ * C1.5a: the fallback way into the kernel, inside a borrower. A few
++ * instructions of guest-style code at a guest address do `svc #0`; a
++ * seccomp filter in this process turns every syscall whose instruction
++ * pointer is below `guest_top` into SIGSYS, and the handler -- in this same
++ * process -- calls into the kernel's syscall table as the borrowed task.
++ * Syscalls from anywhere else (the kernel image, libc, the host vDSO) pass.
++ *
++ * Runs inside a borrower only: the filter and the handler die with it.
++ */
++
++static long (*sigsys_kernel)(long nr, long a0, long a1, long a2, long a3,
++			     long a4, long a5);
++static volatile unsigned long sigsys_count;
++
++static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
++{
++	ucontext_t *uc = ucv;
++	unsigned long long *r = (unsigned long long *) uc->uc_mcontext.regs;
++
++	/* pc already points past the svc */
++	r[0] = sigsys_kernel(r[8], r[0], r[1], r[2], r[3], r[4], r[5]);
++	sigsys_count++;
++}
++
++/*
++ * Install, in this (borrower) process, the SIGSYS handler and a seccomp
++ * filter that traps every syscall issued below guest_top. Once per process:
++ * filters only stack up.
++ */
++int os_cohost_trap_setup(unsigned long guest_top,
++			 long (*kernel)(long, long, long, long, long, long, long))
++{
++	/* trap if instruction_pointer < guest_top; seccomp_data's ip is at
++	 * offset 8, little-endian: high word at 12, low word at 8. */
++	struct sock_filter f[] = {
++		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 12),
++		BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, guest_top >> 32, 4, 0),
++		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, guest_top >> 32, 0, 2),
++		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 8),
++		BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, (unsigned int) guest_top, 1, 0),
++		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
++		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
++	};
++	struct sock_fprog prog = { sizeof(f) / sizeof(f[0]), f };
++	struct sigaction sa = { 0 };
++	sigset_t sys;
++
++	sigsys_kernel = kernel;
++	sa.sa_sigaction = sigsys_handler;
++	sa.sa_flags = SA_SIGINFO;
++	cohost_handler_mask(&sa.sa_mask);
++	if (sigaction(SIGSYS, &sa, NULL) < 0)
++		return -errno;
++	sigemptyset(&sys);
++	sigaddset(&sys, SIGSYS);
++	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &sys, NULL, _NSIG / 8);
++	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
++	    syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) < 0)
++		return -errno;
++	return 0;
++}
++
++/*
++ * C1.4: map one page of the physmem file at a guest address in this
++ * process -- what syncing a guest page table entry becomes in the
++ * co-hosted mode: a plain mmap in the process itself, no stub. replace:
++ * the page may already be mapped (a fault that changed the pte, e.g.
++ * copy-on-write or a permission upgrade).
++ */
++int os_cohost_map(unsigned long addr, int fd, unsigned long long off,
++		  int r, int w, int x, int replace)
++{
++	int prot = (r ? PROT_READ : 0) | (w ? PROT_WRITE : 0) | (x ? PROT_EXEC : 0);
++	void *p = mmap((void *) addr, UM_KERN_PAGE_SIZE, prot,
++		       MAP_SHARED | (replace ? MAP_FIXED : MAP_FIXED_NOREPLACE),
++		       fd, off);
++
++	if (p == MAP_FAILED)
++		return -errno;
++	return p == (void *) addr ? 0 : -EEXIST;
++}
++
++/*
++ * C1.6: guest page faults. A guest access to a page this process has not
++ * mapped (or mapped read-only) raises SIGSEGV here; the handler asks the
++ * kernel to resolve it for the borrowed task -- the kernel side runs the
++ * normal fault path and maps the result with os_cohost_map() -- and
++ * returning from the handler retries the instruction. No stub, no ptrace.
++ */
++static int (*fault_kernel)(unsigned long addr, unsigned long ip, int is_write);
++static unsigned long fault_count;
++
++static void cohost_segv_handler(int sig, siginfo_t *si, void *ctx)
++{
++	ucontext_t *uc = ctx;
++	unsigned long esr = um_mc_find_esr(&uc->uc_mcontext);
++	int is_write = !!(esr & UM_ESR_WNR) &&
++		(UM_ESR_EC(esr) == UM_ESR_EC_DABT_LOW ||
++		 UM_ESR_EC(esr) == UM_ESR_EC_DABT_CUR);
++
++	__atomic_add_fetch(&fault_count, 1, __ATOMIC_RELAXED);
++	if (fault_kernel((unsigned long) si->si_addr, uc->uc_mcontext.pc, is_write))
++		syscall(__NR_exit_group, 1);	/* the lender sees no "done" */
++}
++
++int os_cohost_fault_setup(int (*kernel)(unsigned long addr, unsigned long ip,
++					int is_write))
++{
++	struct sigaction sa = { };
++	sigset_t segv;
++
++	fault_kernel = kernel;
++	sa.sa_sigaction = cohost_segv_handler;
++	sa.sa_flags = SA_SIGINFO;
++	cohost_handler_mask(&sa.sa_mask);
++	if (sigaction(SIGSEGV, &sa, NULL) < 0)
++		return -errno;
++	sigemptyset(&segv);
++	sigaddset(&segv, SIGSEGV);
++	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &segv, NULL, _NSIG / 8);
++	return 0;
++}
++
++unsigned long os_cohost_fault_count(void)
++{
++	return __atomic_load_n(&fault_count, __ATOMIC_RELAXED);
++}
++
++/*
++ * C1.7: the timer interrupt arrives as SIGALRM in the process holding the
++ * CPU, wherever it is -- here, in the middle of guest code. The kernel
++ * runs its tick and may redirect the guest (signal delivery, a switch to
++ * another task): it returns the pc to resume at.
++ */
++static unsigned long (*irq_kernel)(unsigned long pc);
++
++static void cohost_alrm_handler(int sig, siginfo_t *si, void *ctx)
++{
++	ucontext_t *uc = ctx;
++
++	uc->uc_mcontext.pc = irq_kernel(uc->uc_mcontext.pc);
++}
++
++int os_cohost_irq_setup(unsigned long (*kernel)(unsigned long pc))
++{
++	struct sigaction sa = { };
++	sigset_t alrm;
++
++	irq_kernel = kernel;
++	sa.sa_sigaction = cohost_alrm_handler;
++	sa.sa_flags = SA_SIGINFO;
++	cohost_handler_mask(&sa.sa_mask);
++	if (sigaction(SIGALRM, &sa, NULL) < 0)
++		return -errno;
++	sigemptyset(&alrm);
++	sigaddset(&alrm, SIGALRM);
++	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &alrm, NULL, _NSIG / 8);
++	return 0;
++}
++
++/*
++ * C1.5b: the real syscall entry. Guest code owns TPIDR_EL0 -- libc sets
++ * it with an unprivileged msr -- so a handler entered from guest code
++ * runs on the guest's TLS, and any kernel code touching a host __thread
++ * (__curr_cpu behind smp_processor_id(), signals_enabled, errno) would
++ * read guest memory. Entry therefore first switches to this process's own
++ * host TLS, found at a fixed per-process address (a private page in the
++ * kernel region, not in the shared image), then copies the guest
++ * registers into the task's pt_regs, runs UML's handle_syscall() --
++ * tracing, seccomp, the syscall, the return value -- and copies them
++ * back, the guest's TPIDR_EL0 included.
++ */
++#define COHOST_PERPROC	0x5f00000000UL
++/*
++ * The entry handlers' own stack. The host pushes a signal frame onto the
++ * current stack, and that is the guest's: a guest stack is guest memory,
++ * where the kernel builds the guest's own signal frames -- the host frame
++ * would land right on top of them. So every entry runs on sigaltstack
++ * (in the real thing, the task's kernel stack).
++ */
++#define COHOST_ALTSTACK		(COHOST_PERPROC + 0x10000)
++#define COHOST_ALTSTACK_SIZE	0x10000
++
++struct cohost_perproc {
++	unsigned long host_tp;
++	struct uml_pt_regs *(*regs)(void);
++	void (*syscall)(struct uml_pt_regs *r);
++	unsigned long entries;
++	/* C1.9a: running a whole guest program */
++	unsigned long guest_top, faults;
++	int (*fault)(unsigned long addr, unsigned long ip, int is_write);
++	int (*kfault)(unsigned long addr, unsigned long ip);
++	long leave_code;
++	jmp_buf leave;		/* UML's own setjmp: libc's is renamed away */
++	sigset_t leave_mask;
++};
++
++static __attribute__((no_stack_protector)) void
++cohost_entry_handler(int sig, siginfo_t *si, void *ctx)
++{
++	struct cohost_perproc *pp = (struct cohost_perproc *) COHOST_PERPROC;
++	ucontext_t *uc = ctx;
++	struct uml_pt_regs *r;
++	unsigned long guest_tp;
++
++	asm volatile("mrs %0, tpidr_el0" : "=r" (guest_tp));
++	asm volatile("msr tpidr_el0, %0" : : "r" (pp->host_tp) : "memory");
++	pp->entries++;
++	r = pp->regs();
++	get_regs_from_mc(r, &uc->uc_mcontext);
++	REGS_TLS(r->gp) = guest_tp;
++	pp->syscall(r);
++	get_mc_from_regs(r, &uc->uc_mcontext, 0);
++	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
++}
++
++int os_cohost_entry_setup(unsigned long guest_top,
++			  struct uml_pt_regs *(*regs)(void),
++			  void (*syscall_fn)(struct uml_pt_regs *r))
++{
++	struct cohost_perproc *pp;
++	struct sigaction sa = { };
++	stack_t ss = { };
++	void *alt;
++	int err;
++
++	alt = mmap((void *) COHOST_ALTSTACK, COHOST_ALTSTACK_SIZE,
++		   PROT_READ | PROT_WRITE,
++		   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++	if (alt != (void *) COHOST_ALTSTACK)
++		return alt == MAP_FAILED ? -errno : -EEXIST;
++	ss.ss_sp = alt;
++	ss.ss_size = COHOST_ALTSTACK_SIZE;
++	if (sigaltstack(&ss, NULL) < 0)
++		return -errno;
++	pp = mmap((void *) COHOST_PERPROC, UM_KERN_PAGE_SIZE,
++		  PROT_READ | PROT_WRITE,
++		  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++	if (pp == MAP_FAILED)
++		return -errno;
++	if (pp != (void *) COHOST_PERPROC)
++		return -EEXIST;
++	asm volatile("mrs %0, tpidr_el0" : "=r" (pp->host_tp));
++	pp->regs = regs;
++	pp->syscall = syscall_fn;
++
++	/* The same filter as the C1.5a path; only the handler differs. */
++	sa.sa_sigaction = cohost_entry_handler;
++	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
++	cohost_handler_mask(&sa.sa_mask);
++	err = os_cohost_trap_setup(guest_top, NULL);
++	if (err)
++		return err;
++	return sigaction(SIGSYS, &sa, NULL) < 0 ? -errno : 0;
++}
++
++/*
++ * C1.9a: run a whole guest program in this process. Three more entries,
++ * all on the sigaltstack and all switching TLS first:
++ *  - SIGSEGV from guest code: a guest page fault, handed to the kernel,
++ *    which resolves it and syncs the mm (um_tlb_sync, direct ops);
++ *  - SIGUSR2, raised once by os_cohost_run_guest(): its handler loads the
++ *    task's pt_regs into the signal frame, so the host's sigreturn
++ *    "returns" into the guest with every register in place;
++ *  - leaving (exit_group, or a fault the kernel cannot resolve):
++ *    siglongjmp back into os_cohost_run_guest().
++ */
++static __attribute__((no_stack_protector)) void
++cohost_fault_entry(int sig, siginfo_t *si, void *ctx)
++{
++	struct cohost_perproc *pp = (struct cohost_perproc *) COHOST_PERPROC;
++	ucontext_t *uc = ctx;
++	unsigned long guest_tp, esr;
++	int is_write, err;
++
++	asm volatile("mrs %0, tpidr_el0" : "=r" (guest_tp));
++	asm volatile("msr tpidr_el0, %0" : : "r" (pp->host_tp) : "memory");
++	if (uc->uc_mcontext.pc >= pp->guest_top) {
++		/* Kernel code: kernel memory not mapped here yet. */
++		if (!pp->kfault ||
++		    pp->kfault((unsigned long) si->si_addr, uc->uc_mcontext.pc))
++			os_cohost_leave(-1000 - sig);
++		return;		/* TLS was the host's already */
++	}
++	esr = um_mc_find_esr(&uc->uc_mcontext);
++	is_write = !!(esr & UM_ESR_WNR) &&
++		(UM_ESR_EC(esr) == UM_ESR_EC_DABT_LOW ||
++		 UM_ESR_EC(esr) == UM_ESR_EC_DABT_CUR);
++	pp->faults++;
++	err = pp->fault((unsigned long) si->si_addr, uc->uc_mcontext.pc, is_write);
++	if (err)
++		os_cohost_leave(-2000 + err);	/* SIGSEGV for the guest: not yet */
++	asm volatile("msr tpidr_el0, %0" : : "r" (guest_tp) : "memory");
++}
++
++static __attribute__((no_stack_protector)) void
++cohost_enter_handler(int sig, siginfo_t *si, void *ctx)
++{
++	struct cohost_perproc *pp = (struct cohost_perproc *) COHOST_PERPROC;
++	ucontext_t *uc = ctx;
++	struct uml_pt_regs *r = pp->regs();
++
++	get_mc_from_regs(r, &uc->uc_mcontext, 0);
++	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
++}
++
++int os_cohost_exec_setup(unsigned long guest_top,
++			 struct uml_pt_regs *(*regs)(void),
++			 void (*syscall_fn)(struct uml_pt_regs *r),
++			 int (*fault)(unsigned long addr, unsigned long ip, int is_write),
++			 int (*kfault)(unsigned long addr, unsigned long ip))
++{
++	struct cohost_perproc *pp = (struct cohost_perproc *) COHOST_PERPROC;
++	struct sigaction sa = { };
++	sigset_t set;
++	int err;
++
++	err = os_cohost_entry_setup(guest_top, regs, syscall_fn);
++	if (err)
++		return err;
++	pp->guest_top = guest_top;
++	pp->fault = fault;
++	pp->kfault = kfault;
++	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
++	cohost_handler_mask(&sa.sa_mask);
++	sa.sa_sigaction = cohost_fault_entry;
++	sa.sa_flags |= SA_NODEFER;	/* a fault inside the fault path nests */
++	if (sigaction(SIGSEGV, &sa, NULL) < 0 || sigaction(SIGBUS, &sa, NULL) < 0)
++		return -errno;
++	sa.sa_flags &= ~SA_NODEFER;
++	sa.sa_sigaction = cohost_enter_handler;
++	if (sigaction(SIGUSR2, &sa, NULL) < 0)
++		return -errno;
++	sigemptyset(&set);
++	sigaddset(&set, SIGSEGV);
++	sigaddset(&set, SIGBUS);
++	sigaddset(&set, SIGUSR2);
++	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &set, NULL, _NSIG / 8);
++	return 0;
++}
++
++long os_cohost_run_guest(void)
++{
++	struct cohost_perproc *pp = (struct cohost_perproc *) COHOST_PERPROC;
++
++	syscall(__NR_rt_sigprocmask, SIG_SETMASK, NULL, &pp->leave_mask, _NSIG / 8);
++	if (setjmp(pp->leave)) {
++		/* Left from inside a handler: its mask is still in force. */
++		syscall(__NR_rt_sigprocmask, SIG_SETMASK, &pp->leave_mask, NULL,
++			_NSIG / 8);
++		return pp->leave_code;
++	}
++	syscall(__NR_tgkill, syscall(__NR_getpid), syscall(__NR_gettid), SIGUSR2);
++	return -EIO;	/* not reached: the handler returned into the guest */
++}
++
++void os_cohost_leave(long code)
++{
++	struct cohost_perproc *pp = (struct cohost_perproc *) COHOST_PERPROC;
++
++	pp->leave_code = code;
++	longjmp(pp->leave, 1);
++	__builtin_unreachable();
++}
++
++/* Debug trace straight to the host's stderr: no printk buffering. */
++void os_cohost_trace(const char *what, unsigned long a, unsigned long b)
++{
++	static const char hex[] = "0123456789abcdef";
++	char buf[160];
++	int n = 0, i;
++
++	while (*what && n < 100)
++		buf[n++] = *what++;
++	for (i = 0; i < 2; i++) {
++		unsigned long v = i ? b : a;
++		int k;
++
++		buf[n++] = ' ';
++		for (k = 60; k >= 0; k -= 4)
++			buf[n++] = hex[(v >> k) & 15];
++	}
++	buf[n++] = '\n';
++	syscall(__NR_write, 2, buf, n);
++}
++
++unsigned long os_cohost_faults(void)
++{
++	return ((struct cohost_perproc *) COHOST_PERPROC)->faults;
++}
++
++unsigned long os_cohost_entries(void)
++{
++	return ((struct cohost_perproc *) COHOST_PERPROC)->entries;
++}
++
++/* Call guest code: entry(arg) with the guest's calling convention. */
++long os_cohost_guest_call(unsigned long entry, unsigned long arg)
++{
++	/* Written through the physmem alias: make the I-side see it. */
++	__builtin___clear_cache((char *) entry, (char *) entry + 64);
++	return ((long (*)(unsigned long)) entry)(arg);
++}
++
++int os_cohost_sigsys_test(unsigned long guest_top, unsigned long guest_code,
++			  long (*kernel)(long, long, long, long, long, long, long),
++			  int rounds, long *guest_result, long *host_result,
++			  unsigned long long *ns_trap, unsigned long long *ns_host)
++{
++#ifdef __aarch64__
++	static const unsigned int code[] = {
++		0xd2801588,	/* mov x8, #172 (getpid) */
++		0xd4000001,	/* svc #0 */
++		0xd65f03c0,	/* ret */
++	};
++	long (*guest_getpid)(void);
++	unsigned long long t0;
++	void *p;
++	int i, err;
++
++	err = os_cohost_trap_setup(guest_top, kernel);
++	if (err)
++		return err;
++	p = mmap((void *) guest_code, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
++		 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++	if (p == MAP_FAILED)
++		return -errno;
++	__builtin_memcpy(p, code, sizeof(code));
++	__builtin___clear_cache((char *) p, (char *) p + sizeof(code));
++	guest_getpid = (long (*)(void)) p;
++
++	*guest_result = guest_getpid();
++	*host_result = syscall(__NR_getpid);
++
++	t0 = mono_ns();
++	for (i = 0; i < rounds; i++)
++		guest_getpid();
++	*ns_trap = (mono_ns() - t0) / rounds;
++	t0 = mono_ns();
++	for (i = 0; i < rounds; i++)
++		syscall(__NR_getpid);
++	*ns_host = (mono_ns() - t0) / rounds;
++	return sigsys_count == (unsigned long) rounds + 1 ? 0 : -EIO;
++#else
++	return -ENOSYS;
++#endif
++}
+diff --git a/arch/um/os-Linux/smp.c b/arch/um/os-Linux/smp.c
+index 18d3858a7..f7f233e9f 100644
+--- a/arch/um/os-Linux/smp.c
++++ b/arch/um/os-Linux/smp.c
+@@ -26,6 +26,12 @@ int uml_curr_cpu(void)
+ 	return __curr_cpu;
+ }
+ 
++/* Co-hosted mode: a host process that borrows CPU n (os-Linux/cohost.c). */
++void os_set_curr_cpu(int cpu)
++{
++	__curr_cpu = cpu;
++}
++
+ static pthread_t cpu_threads[CONFIG_NR_CPUS];
+ 
+ static void *cpu_thread(void *arg)

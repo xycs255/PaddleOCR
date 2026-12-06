@@ -1,0 +1,398 @@
+package com.xycs.vmbench;
+
+import java.io.BufferedInputStream;
+import java.io.DataInputStream;
+import java.io.EOFException;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+
+/**
+ * 导入的系统镜像（GSI 等）：用户在手机上选一个 system 镜像，App 拆成虚拟机能直接挂的原始镜像。
+ *
+ * <p>只换 system 分区：vendor、system_dlkm 和内核仍用原版模拟器镜像的（GSI 本来就是这样用的——
+ * 一个通用的 system 配各家设备自己的 vendor）。GSI 的 system 里已经包含 product 和 system_ext
+ * （根目录下 /product → /system/product 的链接），所以不再挂这两个盘。
+ *
+ * <p>认得的格式（可以套着来，比如 zip 里的 system.img.xz）：zip（取 system.img）、gzip、xz、
+ * 安卓稀疏镜像（img2simg 的格式），最里面要是 ext4 / erofs / f2fs 文件系统。全零的 4 KB 块不写，
+ * 输出是稀疏文件，实际占用接近镜像里的数据量。
+ *
+ * <p>导入的系统用自己的 /data（userdata.img），和原版的分开：同一份 /data 换着系统用，
+ * 应用和设置会对不上。
+ */
+final class SystemImport {
+  interface Progress {
+    void step(String what, long done, long total);
+  }
+
+  final File dir;
+
+  SystemImport(File dir) {
+    this.dir = dir;
+  }
+
+  File system() {
+    return new File(dir, "system.img");
+  }
+
+  File userdata() {
+    return new File(dir, "userdata.img");
+  }
+
+  boolean ready() {
+    return system().exists() && new File(dir, "INFO").exists();
+  }
+
+  /** 导入时记下的说明：原文件名、文件系统、大小 */
+  String info() {
+    try (FileInputStream in = new FileInputStream(new File(dir, "INFO"))) {
+      byte[] b = new byte[4096];
+      int n = in.read(b);
+      return n > 0 ? new String(b, 0, n, StandardCharsets.UTF_8).trim() : "";
+    } catch (IOException e) {
+      return "";
+    }
+  }
+
+  void delete() {
+    File[] fs = dir.listFiles();
+    if (fs != null) for (File f : fs) f.delete();
+  }
+
+  /** 只清掉导入系统的 /data（下次启动重新格式化） */
+  boolean wipeData() {
+    return !userdata().exists() || userdata().delete();
+  }
+
+  /**
+   * 从 in 读镜像（文件名 name 只用来提示），写成 dir/system.img。原来导入的会被替换，
+   * /data 也一起清掉（换了系统，旧数据对不上）。返回一行说明。
+   */
+  String importFrom(InputStream in, String name, long size, Progress pr) throws IOException {
+    if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("建不了目录 " + dir);
+    File tmp = new File(dir, "system.img.part");
+    tmp.delete();
+    Counting counting = new Counting(in, size, pr);
+    String fs;
+    try {
+      fs = unpack(new BufferedInputStream(counting, 1 << 16), tmp, name, 0);
+    } catch (IOException | RuntimeException e) {
+      tmp.delete();
+      throw e;
+    }
+    // 旧的镜像、INFO、/data 一起删（刚解好的 .part 留着）
+    File[] old = dir.listFiles();
+    if (old != null) for (File f : old) if (!f.equals(tmp)) f.delete();
+    if (!tmp.renameTo(system())) throw new IOException("改不了名 " + tmp);
+    String line = String.format(Locale.ROOT, "%s（%s，%.0f MB）", name, fs, system().length() / 1048576.0);
+    try (FileOutputStream o = new FileOutputStream(new File(dir, "INFO"))) {
+      o.write(line.getBytes(StandardCharsets.UTF_8));
+    }
+    return line;
+  }
+
+  // ---- 按文件头一层层拆 ----
+
+  private static final int PEEK = 4096;
+
+  private String unpack(BufferedInputStream in, File out, String name, int depth) throws IOException {
+    if (depth > 4) throw new IOException("压缩套了太多层");
+    in.mark(PEEK);
+    byte[] h = new byte[PEEK];
+    int n = readFully(in, h);
+    in.reset();
+    if (n >= 4 && h[0] == 'P' && h[1] == 'K' && h[2] == 3 && h[3] == 4) return fromZip(in, out, depth);
+    if (n >= 2 && (h[0] & 0xff) == 0x1f && (h[1] & 0xff) == 0x8b)
+      return unpack(new BufferedInputStream(new GZIPInputStream(in, 1 << 16), 1 << 16), out, name, depth + 1);
+    if (n >= 6 && (h[0] & 0xff) == 0xfd && h[1] == '7' && h[2] == 'z' && h[3] == 'X' && h[4] == 'Z' && h[5] == 0)
+      return unpack(new BufferedInputStream(new org.tukaani.xz.XZInputStream(in), 1 << 16), out, name, depth + 1);
+    if (n >= 4 && le32(h, 0) == SPARSE_MAGIC) {
+      writeSparse(in, out);
+      return checkFs(out);
+    }
+    if (n >= 4 && (h[0] & 0xff) == 0x04 && (h[1] & 0xff) == 0x22 && (h[2] & 0xff) == 0x4d && (h[3] & 0xff) == 0x18)
+      throw new IOException("是 lz4 压缩的，App 还不会解，请先在电脑上解压成 .img");
+    if (n >= 6 && h[0] == '7' && h[1] == 'z' && (h[2] & 0xff) == 0xbc && (h[3] & 0xff) == 0xaf)
+      throw new IOException("是 7z 压缩包，App 不会解，请先解压出 system.img");
+    if (n >= 4 && h[0] == 'R' && h[1] == 'a' && h[2] == 'r' && h[3] == '!')
+      throw new IOException("是 rar 压缩包，App 不会解，请先解压出 system.img");
+    String fs = fsType(h, n);
+    if (fs != null) {
+      writeRaw(in, out);
+      return fs;
+    }
+    if (isSuper(in))
+      throw new IOException("这是 super（动态分区）镜像，不是单独的 system 镜像。现在只支持导入 system.img（GSI）");
+    throw new IOException("认不出「" + name + "」的格式（开头 " + hex(h, 0, Math.min(n, 8)) + "）。"
+        + "支持：system.img（ext4 / erofs）、安卓稀疏镜像、以及它们的 .zip / .gz / .xz");
+  }
+
+  /** super 镜像：偏移 4096 处是动态分区的几何信息（liblp 的 LP_METADATA_GEOMETRY_MAGIC） */
+  private static boolean isSuper(BufferedInputStream in) throws IOException {
+    in.mark(PEEK + 8);
+    byte[] h = new byte[PEEK + 4];
+    int n = readFully(in, h);
+    in.reset();
+    return n == h.length && le32(h, PEEK) == LP_GEOMETRY_MAGIC;
+  }
+
+  /** zip：取名字是 system.img（或 system.img.xz / .gz、system_a.img 之类）的那一项，没有就取最大的 .img */
+  private String fromZip(InputStream raw, File out, int depth) throws IOException {
+    ZipInputStream z = new ZipInputStream(raw);
+    List<String> names = new ArrayList<>();
+    ZipEntry e;
+    while ((e = z.getNextEntry()) != null) {
+      String full = e.getName();
+      String base = full.substring(full.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
+      names.add(full);
+      if (e.isDirectory()) continue;
+      if (base.matches("system(_a)?\\.img(\\.(xz|gz|sparse))?") || base.matches("system(_a)?(\\.sparse)?\\.img")) {
+        return unpack(new BufferedInputStream(z, 1 << 16), out, full, depth + 1);
+      }
+    }
+    throw new IOException("zip 里没有 system.img（里面有：" + String.join("、", names.subList(0, Math.min(names.size(), 12)))
+        + (names.size() > 12 ? " 等 " + names.size() + " 个" : "") + "）");
+  }
+
+  // ---- 原始镜像：全零块跳过（稀疏文件） ----
+
+  private static void writeRaw(InputStream in, File out) throws IOException {
+    byte[] blk = new byte[1 << 20];
+    long pos = 0;
+    try (RandomAccessFile f = new RandomAccessFile(out, "rw")) {
+      int n;
+      while ((n = readFully(in, blk)) > 0) {
+        writeSkippingZeros(f, pos, blk, n);
+        pos += n;
+        if (n < blk.length) break;
+      }
+      f.setLength(pos);
+    }
+  }
+
+  /** 按 4 KB 写，全零的块不写（文件里留洞） */
+  private static void writeSkippingZeros(RandomAccessFile f, long pos, byte[] b, int n) throws IOException {
+    int i = 0;
+    while (i < n) {
+      int len = Math.min(4096, n - i);
+      boolean zero = true;
+      for (int k = i; k < i + len; k++) {
+        if (b[k] != 0) {
+          zero = false;
+          break;
+        }
+      }
+      if (!zero) {
+        // 把相邻的非零块一起写
+        int j = i + len;
+        while (j < n) {
+          int l2 = Math.min(4096, n - j);
+          boolean z2 = true;
+          for (int k = j; k < j + l2; k++) {
+            if (b[k] != 0) {
+              z2 = false;
+              break;
+            }
+          }
+          if (z2) break;
+          j += l2;
+        }
+        f.seek(pos + i);
+        f.write(b, i, j - i);
+        i = j;
+      } else {
+        i += len;
+      }
+    }
+  }
+
+  // ---- 安卓稀疏镜像（system/core/libsparse/sparse_format.h） ----
+
+  private static final int SPARSE_MAGIC = 0xed26ff3a;
+  private static final int CHUNK_RAW = 0xcac1, CHUNK_FILL = 0xcac2, CHUNK_DONT_CARE = 0xcac3, CHUNK_CRC32 = 0xcac4;
+  private static final int LP_GEOMETRY_MAGIC = 0x616c4467;
+
+  private static void writeSparse(InputStream in0, File out) throws IOException {
+    DataInputStream in = new DataInputStream(in0);
+    byte[] hb = new byte[28];
+    in.readFully(hb);
+    ByteBuffer hdr = ByteBuffer.wrap(hb).order(ByteOrder.LITTLE_ENDIAN);
+    hdr.getInt();  // magic
+    int major = hdr.getShort() & 0xffff;
+    hdr.getShort();  // minor
+    int fileHdr = hdr.getShort() & 0xffff;
+    int chunkHdr = hdr.getShort() & 0xffff;
+    long blkSz = hdr.getInt() & 0xffffffffL;
+    long totalBlks = hdr.getInt() & 0xffffffffL;
+    long totalChunks = hdr.getInt() & 0xffffffffL;
+    if (major != 1 || fileHdr < 28 || chunkHdr < 12 || blkSz == 0 || blkSz % 4 != 0 || blkSz > (1 << 20))
+      throw new IOException("稀疏镜像的文件头不对");
+    skipFully(in, fileHdr - 28);
+    byte[] ch = new byte[chunkHdr];
+    byte[] buf = new byte[1 << 20];
+    long blk = 0;
+    try (RandomAccessFile f = new RandomAccessFile(out, "rw")) {
+      for (long c = 0; c < totalChunks; c++) {
+        in.readFully(ch);
+        ByteBuffer cb = ByteBuffer.wrap(ch).order(ByteOrder.LITTLE_ENDIAN);
+        int type = cb.getShort() & 0xffff;
+        cb.getShort();
+        long blocks = cb.getInt() & 0xffffffffL;
+        long total = cb.getInt() & 0xffffffffL;
+        long data = total - chunkHdr;
+        long pos = blk * blkSz;
+        switch (type) {
+          case CHUNK_RAW: {
+            if (data != blocks * blkSz) throw new IOException("稀疏镜像第 " + c + " 段长度不对");
+            long left = data;
+            long p = pos;
+            while (left > 0) {
+              int n = (int) Math.min(buf.length, left);
+              in.readFully(buf, 0, n);
+              writeSkippingZeros(f, p, buf, n);
+              p += n;
+              left -= n;
+            }
+            break;
+          }
+          case CHUNK_FILL: {
+            if (data != 4) throw new IOException("稀疏镜像第 " + c + " 段填充长度不对");
+            byte[] v = new byte[4];
+            in.readFully(v);
+            if (v[0] != 0 || v[1] != 0 || v[2] != 0 || v[3] != 0) {
+              int fillLen = (int) Math.min(buf.length, blocks * blkSz);
+              for (int i = 0; i < fillLen; i++) buf[i] = v[i & 3];
+              long left = blocks * blkSz;
+              long p = pos;
+              while (left > 0) {
+                int n = (int) Math.min(fillLen, left);
+                f.seek(p);
+                f.write(buf, 0, n);
+                p += n;
+                left -= n;
+              }
+            }
+            break;
+          }
+          case CHUNK_DONT_CARE:
+            if (data != 0) skipFully(in, data);
+            break;
+          case CHUNK_CRC32:
+            skipFully(in, data);
+            break;
+          default:
+            throw new IOException(String.format(Locale.ROOT, "稀疏镜像里有不认识的段类型 0x%x", type));
+        }
+        if (type != CHUNK_CRC32) blk += blocks;
+      }
+      if (blk != totalBlks) throw new IOException("稀疏镜像的块数对不上（" + blk + " / " + totalBlks + "）");
+      f.setLength(totalBlks * blkSz);
+    }
+  }
+
+  // ---- 文件系统 ----
+
+  private static String fsType(byte[] h, int n) {
+    if (n >= 1082 && (h[1080] & 0xff) == 0x53 && (h[1081] & 0xff) == 0xef) return "ext4";
+    if (n >= 1028 && le32(h, 1024) == 0xe0f5e1e2) return "erofs";
+    if (n >= 1028 && le32(h, 1024) == 0xf2f52010) return "f2fs";
+    return null;
+  }
+
+  private static String checkFs(File f) throws IOException {
+    byte[] h = new byte[PEEK];
+    try (FileInputStream in = new FileInputStream(f)) {
+      int n = readFully(in, h);
+      String fs = fsType(h, n);
+      if (fs == null) throw new IOException("解出来的镜像不是 ext4 / erofs / f2fs（开头 " + hex(h, 1024, 4) + "）");
+      return fs;
+    }
+  }
+
+  // ---- 小工具 ----
+
+  private static int le32(byte[] b, int o) {
+    return (b[o] & 0xff) | (b[o + 1] & 0xff) << 8 | (b[o + 2] & 0xff) << 16 | (b[o + 3] & 0xff) << 24;
+  }
+
+  private static String hex(byte[] b, int o, int n) {
+    StringBuilder sb = new StringBuilder();
+    for (int i = o; i < o + n && i < b.length; i++) sb.append(String.format(Locale.ROOT, "%02x", b[i] & 0xff));
+    return sb.toString();
+  }
+
+  private static int readFully(InputStream in, byte[] b) throws IOException {
+    int n = 0;
+    while (n < b.length) {
+      int r = in.read(b, n, b.length - n);
+      if (r < 0) break;
+      n += r;
+    }
+    return n;
+  }
+
+  private static void skipFully(InputStream in, long n) throws IOException {
+    byte[] tmp = new byte[8192];
+    while (n > 0) {
+      int r = in.read(tmp, 0, (int) Math.min(tmp.length, n));
+      if (r < 0) throw new EOFException();
+      n -= r;
+    }
+  }
+
+  /** 数读了多少字节（原始文件，压缩前），报进度 */
+  private static final class Counting extends java.io.FilterInputStream {
+    private final long total;
+    private final Progress pr;
+    private long done, lastReport;
+
+    Counting(InputStream in, long total, Progress pr) {
+      super(in);
+      this.total = total;
+      this.pr = pr;
+    }
+
+    private void count(long n) {
+      if (n <= 0) return;
+      done += n;
+      if (done - lastReport >= (8 << 20)) {
+        lastReport = done;
+        pr.step("导入系统镜像", done, total);
+      }
+    }
+
+    @Override
+    public int read() throws IOException {
+      int r = super.read();
+      if (r >= 0) count(1);
+      return r;
+    }
+
+    @Override
+    public int read(byte[] b, int off, int len) throws IOException {
+      int r = super.read(b, off, len);
+      count(r);
+      return r;
+    }
+
+    @Override
+    public long skip(long n) throws IOException {
+      long r = super.skip(n);
+      count(r);
+      return r;
+    }
+  }
+}

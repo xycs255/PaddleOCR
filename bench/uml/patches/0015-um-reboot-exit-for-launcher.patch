@@ -1,0 +1,60 @@
+um: optionally exit on reboot instead of re-executing the kernel
+
+The Android launcher app acts as the bootloader: it reads the init_boot
+partition and hands its ramdisk to UML as initrd=. When the guest reboots
+(e.g. after KernelSU's ksud flashed a patched init_boot), UML normally
+execvp()s itself with the same arguments, so the old ramdisk file would be
+reused. With "reboot_exit" on the command line UML exits with status 99
+instead and the launcher reloads the boot image and starts it again.
+
+diff -ruN a/arch/um/include/shared/kern_util.h b/arch/um/include/shared/kern_util.h
+--- a/arch/um/include/shared/kern_util.h	2026-12-05 14:17:36.418636785 +0000
++++ b/arch/um/include/shared/kern_util.h	2026-12-05 14:17:39.547249626 +0000
+@@ -12,6 +12,8 @@
+ struct siginfo;
+ 
+ extern int uml_exitcode;
++extern int uml_reboot_exit;
++#define UML_REBOOT_EXITCODE 99
+ 
+ extern int kmalloc_ok;
+ 
+diff -ruN a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
+--- a/arch/um/kernel/um_arch.c	2026-12-05 14:17:36.406636784 +0000
++++ b/arch/um/kernel/um_arch.c	2026-12-05 14:17:36.441557394 +0000
+@@ -171,6 +171,21 @@
+ "        root=/dev/ubd5\n\n"
+ );
+ 
++int uml_reboot_exit;
++
++static int __init uml_reboot_exit_setup(char *line, int *add)
++{
++	uml_reboot_exit = 1;
++	return 0;
++}
++
++__uml_setup("reboot_exit", uml_reboot_exit_setup,
++"reboot_exit\n"
++"    On reboot, exit with status 99 instead of re-executing the kernel\n"
++"    binary, so that a launcher acting as bootloader can reload the boot\n"
++"    image (for example a ramdisk patched by KernelSU) before restarting.\n\n"
++);
++
+ static int __init uml_console_setup(char *line, int *add)
+ {
+ 	have_console = 1;
+diff -ruN a/arch/um/os-Linux/main.c b/arch/um/os-Linux/main.c
+--- a/arch/um/os-Linux/main.c	2026-12-05 14:17:36.402636784 +0000
++++ b/arch/um/os-Linux/main.c	2026-12-05 14:17:36.441501838 +0000
+@@ -183,6 +183,10 @@
+ 
+ 	os_info("\n");
+ 	/* Reboot */
++	if (ret && uml_reboot_exit) {
++		/* the launcher reloads the boot partition and starts us again */
++		return UML_REBOOT_EXITCODE;
++	}
+ 	if (ret) {
+ 		execvp(new_argv[0], new_argv);
+ 		perror("Failed to exec kernel");

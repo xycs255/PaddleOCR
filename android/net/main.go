@@ -1,0 +1,106 @@
+// vmnet：虚拟机的网络。在 App 里作为子进程运行，用 gVisor 的用户态网络栈（gvisor-tap-vsock）
+// 当一台带 NAT 的路由器：虚拟机网卡（UML 内核 vector 驱动的 bess 传输）的以太网帧从 unix
+// SOCK_SEQPACKET socket 进来，TCP/UDP 连接换成 App 自己的普通 socket 发出去，所以不需要 root。
+//
+// 虚拟网段（和 gvproxy 的默认一样）：
+//
+//	192.168.127.1    网关，也是 DHCP 和 DNS 服务器（DNS 查询交给手机的系统解析器）
+//	192.168.127.2    虚拟机（DHCP 按 MAC 5a:94:ef:e4:0c:ee 固定分配）
+//	192.168.127.254  转到手机本机的 127.0.0.1
+//
+// 用法：libvmnet.so <socket 路径>。标准输入关闭（App 退出或停止虚拟机）时自己退出。
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"time"
+
+	"github.com/containers/gvisor-tap-vsock/pkg/types"
+	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
+	log "github.com/sirupsen/logrus"
+)
+
+const guestMAC = "5a:94:ef:e4:0c:ee"
+
+func main() {
+	log.SetOutput(os.Stdout)
+	log.SetFormatter(&log.TextFormatter{DisableTimestamp: true, DisableQuote: true})
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "用法：vmnet <socket 路径>")
+		os.Exit(2)
+	}
+	if err := run(os.Args[1]); err != nil {
+		log.Errorf("vmnet 退出：%v", err)
+		os.Exit(1)
+	}
+}
+
+func run(path string) error {
+	config := &types.Configuration{
+		MTU:               1500,
+		Subnet:            "192.168.127.0/24",
+		GatewayIP:         "192.168.127.1",
+		GatewayMacAddress: "5a:94:ef:e4:0c:dd",
+		DHCPStaticLeases:  map[string]string{"192.168.127.2": guestMAC},
+		NAT:               map[string]string{"192.168.127.254": "127.0.0.1"},
+		GatewayVirtualIPs: []string{"192.168.127.254"},
+		Forwards:          map[string]string{},
+		Protocol:          types.BessProtocol,
+	}
+	vn, err := virtualnetwork.New(config)
+	if err != nil {
+		return err
+	}
+
+	_ = os.Remove(path)
+	ln, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: path, Net: "unixpacket"})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		cancel()
+		_ = ln.Close()
+	}()
+	var stats statWatcher
+	go func() {
+		// 报流量和网络栈丢包计数（有变化才报）：前 3 分钟每 10 秒一次，方便看开机时网卡有没有在收发，之后每分钟一次
+		var lastIn, lastOut uint64
+		start := time.Now()
+		for {
+			if time.Since(start) < 3*time.Minute {
+				time.Sleep(10 * time.Second)
+			} else {
+				time.Sleep(time.Minute)
+			}
+			in, out := vn.BytesReceived(), vn.BytesSent()
+			if in != lastIn || out != lastOut {
+				log.Infof("流量：虚拟机发出 %d 字节，收到 %d 字节", in, out)
+				lastIn, lastOut = in, out
+			}
+			stats.report(vn)
+		}
+	}()
+	log.Infof("在 %s 等虚拟机网卡连接", path)
+	// 虚拟机里网卡每 up 一次连一次（down 时断开），所以一直 accept
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		log.Infof("虚拟机网卡已连接")
+		go func() {
+			if err := vn.AcceptBess(ctx, &loggedConn{Conn: conn}); err != nil && ctx.Err() == nil {
+				log.Infof("虚拟机网卡断开：%v", err)
+			}
+		}()
+	}
+}

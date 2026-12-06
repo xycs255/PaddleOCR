@@ -1,0 +1,43 @@
+diff --git a/arch/um/kernel/smp.c b/arch/um/kernel/smp.c
+index 6890b3bc1..f0d726f7a 100644
+--- a/arch/um/kernel/smp.c
++++ b/arch/um/kernel/smp.c
+@@ -17,6 +17,7 @@
+ #include <linux/hardirq.h>
+ #include <linux/smp.h>
+ #include <linux/smp-internal.h>
++#include <linux/sched/topology.h>
+ #include <init.h>
+ #include <kern.h>
+ #include <os.h>
+@@ -162,11 +163,30 @@ void uml_start_secondary(void *opaque)
+ 	os_start_secondary(opaque, &idle->thread.switch_buf);
+ }
+ 
++/*
++ * UML has no SCHED_MC, so the default topology is a single PKG level without
++ * SD_SHARE_LLC. Then sd_llc is NULL and select_idle_sibling() never looks for
++ * an idle CPU: a woken task is queued on the waker's (or its previous) CPU
++ * even when that CPU is busy and others idle, and waits there until the next
++ * tick or load balance. All vCPUs are host threads sharing the host's caches,
++ * so describe them as one LLC domain and let wakeups pick an idle vCPU.
++ */
++static int um_llc_flags(void)
++{
++	return SD_SHARE_LLC;
++}
++
++static struct sched_domain_topology_level um_topology[] = {
++	SDTL_INIT(tl_pkg_mask, um_llc_flags, MC),
++	{ NULL, },
++};
++
+ void __init smp_prepare_cpus(unsigned int max_cpus)
+ {
+ 	int err, cpu, me = smp_processor_id();
+ 	unsigned long deadline;
+ 
++	set_sched_topology(um_topology);
+ 	os_init_smp();
+ 
+ 	for_each_possible_cpu(cpu) {

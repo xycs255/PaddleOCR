@@ -1,0 +1,12 @@
+#!/bin/sh
+# 虚拟机里的第一个程序：报告启动成功，然后在虚拟机里跑一遍 vmbench，最后关机
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs dev /dev 2>/dev/null
+echo "GUEST_USERSPACE_OK（虚拟机里的系统已启动）"
+uname -a
+free
+echo "--- 在虚拟机里运行 vmbench：这里的「系统调用·原生」就是虚拟机里一次系统调用的真实成本 ---"
+/bin/vmbench -q ${VMB_ROUNDS:-3}
+echo "GUEST_DONE"
+poweroff -f

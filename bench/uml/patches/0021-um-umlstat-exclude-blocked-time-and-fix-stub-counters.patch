@@ -1,0 +1,148 @@
+diff --git a/arch/um/include/shared/skas/sc-stats.h b/arch/um/include/shared/skas/sc-stats.h
+index 4b7b63f..b29bbb7 100644
+--- a/arch/um/include/shared/skas/sc-stats.h
++++ b/arch/um/include/shared/skas/sc-stats.h
+@@ -7,7 +7,10 @@
+  * cross-process SIGSYS + futex handoff with spinning costs ~2.5 us (both
+  * measured). These split the rest into spin hits/misses and sleeps on each
+  * side, time the guest ran plus handoff (wait), time spent in the UML kernel
+- * between handoffs (kern), and the per-iteration bookkeeping in userspace()
++ * between handoffs (kern -- only for handoffs during which the task was not
++ * switched out, so a guest blocked in poll() does not count as kernel work;
++ * the others are only counted, as kern_blocked), and the per-iteration
++ * bookkeeping in userspace()
+  * (turnstile, mm sync). All times are in ticks of stub_cycles(); updates are
+  * relaxed atomics -- these are statistics, a lost race costs one count.
+  */
+@@ -20,6 +23,7 @@ struct uml_sc_stats {
+ 	unsigned long kern_tries, kern_hits, kern_sleeps, kern_wakes;
+ 	unsigned long stub_tries, stub_hits, stub_sleeps, stub_wakes;
+ 	unsigned long t_wait, t_kern, t_turnstile, t_sync;
++	unsigned long kern_n, kern_blocked;
+ };
+ 
+ extern struct uml_sc_stats uml_sc_stats;
+@@ -29,6 +33,8 @@ extern unsigned long uml_sc_ticks_per_us;	/* 0: no usable counter */
+ 
+ void uml_sc_stats_reset(void);
+ void uml_seccomp_spin_set(unsigned long us);
++/* current's voluntary + involuntary context switches (kernel side) */
++unsigned long uml_task_switches(void);
+ 
+ #define UML_SC_ADD(field, v) \
+ 	__atomic_fetch_add(&uml_sc_stats.field, (unsigned long)(v), __ATOMIC_RELAXED)
+diff --git a/arch/um/os-Linux/skas/process.c b/arch/um/os-Linux/skas/process.c
+index 874910c..4a42858 100644
+--- a/arch/um/os-Linux/skas/process.c
++++ b/arch/um/os-Linux/skas/process.c
+@@ -194,19 +194,17 @@ void uml_sc_stats_reset(void)
+ }
+ 
+ /*
+- * Fold this handoff's counters into uml_sc_stats. The kernel side's own are
+- * written only by the kernel, so they are simply taken and zeroed. The stub's
+- * are written only by the stub -- possibly right now, as its next wait
+- * starts -- so they are never reset from here: they are read as free-running
+- * 16-bit counters and the change since the last look is what gets added.
++ * Fold this handoff's counters into uml_sc_stats and zero them. The kernel
++ * side's are written only by the kernel. The stub's are written only by the
++ * stub, which may be starting its next wait right now; they are swapped out
++ * atomically, so a race loses or repeats at most that one count. (They used
++ * to be read as free-running counters against a per-mm snapshot, but a new
++ * stub's snapshot started out as whatever the mm_id held -- v64's cloud run
++ * reported more spin hits than tries.)
+  */
+ static void sc_stats_harvest(struct mm_id *mm_idp, struct stub_data *data)
+ {
+-	struct stub_spin_state *k = &data->kern_spin;
+-	unsigned short now[4] = {
+-		__READ_ONCE(data->stub_spin.tries), __READ_ONCE(data->stub_spin.hits),
+-		__READ_ONCE(data->stub_spin.sleeps), __READ_ONCE(data->stub_spin.wakes),
+-	};
++	struct stub_spin_state *k = &data->kern_spin, *s = &data->stub_spin;
+ 
+ 	UML_SC_ADD(kern_tries, k->tries);
+ 	UML_SC_ADD(kern_hits, k->hits);
+@@ -214,11 +212,10 @@ static void sc_stats_harvest(struct mm_id *mm_idp, struct stub_data *data)
+ 	UML_SC_ADD(kern_wakes, k->wakes);
+ 	k->tries = k->hits = k->sleeps = k->wakes = 0;
+ 
+-	UML_SC_ADD(stub_tries, (unsigned short)(now[0] - mm_idp->stub_seen[0]));
+-	UML_SC_ADD(stub_hits, (unsigned short)(now[1] - mm_idp->stub_seen[1]));
+-	UML_SC_ADD(stub_sleeps, (unsigned short)(now[2] - mm_idp->stub_seen[2]));
+-	UML_SC_ADD(stub_wakes, (unsigned short)(now[3] - mm_idp->stub_seen[3]));
+-	memcpy(mm_idp->stub_seen, now, sizeof(now));
++	UML_SC_ADD(stub_tries, __atomic_exchange_n(&s->tries, 0, __ATOMIC_RELAXED));
++	UML_SC_ADD(stub_hits, __atomic_exchange_n(&s->hits, 0, __ATOMIC_RELAXED));
++	UML_SC_ADD(stub_sleeps, __atomic_exchange_n(&s->sleeps, 0, __ATOMIC_RELAXED));
++	UML_SC_ADD(stub_wakes, __atomic_exchange_n(&s->wakes, 0, __ATOMIC_RELAXED));
+ }
+ 
+ void wait_stub_done_seccomp(struct mm_id *mm_idp, int running, int wait_sigsys)
+@@ -879,7 +876,7 @@ void userspace(struct uml_pt_regs *regs)
+ 	int sig;
+ 
+ 	/* stub_cycles() when the last handoff came back, for t_kern */
+-	unsigned long t_back = 0, t0 = 0, t1 = 0, t2 = 0;
++	unsigned long t_back = 0, t0 = 0, t1 = 0, t2 = 0, sw_back = 0;
+ 
+ 	/* Handle any immediate reschedules or signals */
+ 	interrupt_end();
+@@ -889,8 +886,12 @@ void userspace(struct uml_pt_regs *regs)
+ 
+ 		if (using_seccomp && uml_sc_ticks_per_us) {
+ 			t0 = stub_cycles();
+-			if (t_back)
++			if (t_back && uml_task_switches() == sw_back) {
+ 				UML_SC_ADD(t_kern, t0 - t_back);
++				UML_SC_ADD(kern_n, 1);
++			} else if (t_back) {
++				UML_SC_ADD(kern_blocked, 1);
++			}
+ 		}
+ 
+ 		/*
+@@ -970,6 +971,7 @@ void userspace(struct uml_pt_regs *regs)
+ 				UML_SC_ADD(sig_other, 1);
+ 			if (uml_sc_ticks_per_us) {
+ 				t_back = stub_cycles();
++				sw_back = uml_task_switches();
+ 				UML_SC_ADD(t_wait, t_back - t2);
+ 			}
+ 
+diff --git a/arch/um/kernel/umlstat.c b/arch/um/kernel/umlstat.c
+index 653f5c4..6a1ff2f 100644
+--- a/arch/um/kernel/umlstat.c
++++ b/arch/um/kernel/umlstat.c
+@@ -11,6 +11,7 @@
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/proc_fs.h>
++#include <linux/sched.h>
+ #include <linux/seq_file.h>
+ #include <linux/string.h>
+ #include <linux/uaccess.h>
+@@ -23,6 +24,11 @@ static unsigned long per_ns(unsigned long ticks, unsigned long n)
+ 	return ticks * 1000 / uml_sc_ticks_per_us / n;
+ }
+ 
++unsigned long uml_task_switches(void)
++{
++	return current->nvcsw + current->nivcsw;
++}
++
+ static int umlstat_show(struct seq_file *m, void *v)
+ {
+ 	struct uml_sc_stats s = uml_sc_stats;
+@@ -36,8 +42,10 @@ static int umlstat_show(struct seq_file *m, void *v)
+ 	seq_printf(m, "stub_spin tries %lu hits %lu sleeps %lu wakes %lu\n",
+ 		   s.stub_tries, s.stub_hits, s.stub_sleeps, s.stub_wakes);
+ 	seq_printf(m, "avg_ns wait %lu kern %lu turnstile %lu sync %lu\n",
+-		   per_ns(s.t_wait, s.waits), per_ns(s.t_kern, s.waits),
++		   per_ns(s.t_wait, s.waits), per_ns(s.t_kern, s.kern_n),
+ 		   per_ns(s.t_turnstile, s.waits), per_ns(s.t_sync, s.waits));
++	seq_printf(m, "kern_blocked %lu of %lu\n", s.kern_blocked,
++		   s.kern_blocked + s.kern_n);
+ 	return 0;
+ }
+ 

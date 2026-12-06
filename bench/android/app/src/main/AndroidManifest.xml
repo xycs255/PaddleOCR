@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- 下载官方系统镜像；虚拟机通过手机上网 -->
+  <uses-permission android:name="android.permission.INTERNET" />
+  <!-- 「后台常驻通知」：虚拟手机开着时的前台服务；「开机完成时通知我」 -->
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <application
+    android:label="虚拟安卓"
+    android:extractNativeLibs="true"
+    android:theme="@android:style/Theme.Material.Light.NoActionBar">
+    <!-- 虚拟机管理器（v83 起只有这一个入口；以前的「虚拟机机制测试」在 开发者选项 → 机制测试） -->
+    <activity android:name=".VmActivity" android:exported="true" android:launchMode="singleTask"
+      android:windowSoftInputMode="adjustResize"
+      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboardHidden|keyboard|density">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+    <service android:name=".VmService" android:exported="false" android:foregroundServiceType="specialUse">
+      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+        android:value="在 App 里运行一台虚拟安卓手机（用户态内核是这个 App 的子进程），切到后台时保持运行" />
+    </service>
+  </application>
+</manifest>

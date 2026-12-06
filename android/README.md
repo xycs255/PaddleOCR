@@ -1,0 +1,788 @@
+# 第 2 步：在用户态内核里启动 Android
+
+目标：Android 14（arm64）不带图形界面，启动到 init → servicemanager → zygote → system_server。
+
+## 组成
+
+| 文件 | 作用 |
+|---|---|
+| `kernel/android.config` | 在 UML arm64 默认配置上加的选项：4K 页、binder、SELinux、cgroup v1、命名空间、userfaultfd、eBPF、netfilter…… |
+| `kernel/build.sh` | 编译内核：`glibc`（云端 QEMU 测试）或 `bionic`（手机） |
+| `tools/lpunpack.py` | 从模拟器镜像的 super 分区里拆出 system、vendor、product、system_ext、system_dlkm |
+| `vinit/vinit.c` | 第一阶段启动程序：挂载各个分区（每个分区一个 ubd 磁盘），准备 /dev、/proc、/sys，换掉 vendor 的 fstab，交给 `/system/bin/init selinux_setup` |
+| `tools/qemu-test.sh` | 云端测试：arm64 QEMU 模拟机里跑 UML 内核，启动安卓，记录日志 |
+| `tools/pull-logcat.sh` | 从云端测试的工作盘里取出探针存的完整 logcat |
+| `kernel/cloud-test.config` | 云端测试备选：单核 + UML 时间旅行（inf-cpu）。实测太慢，没用上 |
+| `gfx/` | 图形通道的主机端：`vmgfx` 把官方渲染器 gfxstream 包起来，提供客户机 pipe 服务（见下面「图形」） |
+| `net/` | 网络：`vmnet`（gvisor-tap-vsock 的用户态网络栈）当带 NAT 的路由器，见下面「网络」 |
+| `kernel/ksu/` | KernelSU 的 UML 移植：`setup.sh` 编进内核（`ksu.config`，默认）；`KSU=lkm build.sh …` 编成各家的 `kernelsu.ko`（`family.sh`、`lkm.config`）；`KSU=0` 不要 |
+| `vinit/mkstock.sh`、`tools/mkinitboot.py` | 原厂 init_boot 镜像（boot 镜像头 v4，ramdisk 里只有 `/init → vinit`） |
+| `build-app.sh` | 把手机版内核（`libumlandroid.so`，LKM 版）、渲染器（`libvmgfx.so`）、网络（`libvmnet.so`）、`vinit.cpio`、原厂 `init_boot.img` 和各家 `kernelsu.ko` 放进测试 App（`bench/android`） |
+
+内核补丁在 `../bench/uml/patches/`（两边共用）。
+
+内核命令行里的 `vm.prop.<名字>=<值>` 由 vinit 追加到 vendor 的 build.prop（不改镜像），用于按运行环境调属性。
+手机 App 用它设屏幕密度 `ro.sf.lcd_density=320`（镜像没设时安卓按 160 算，720 像素宽成了平板布局）
+和 `qemu.hw.mainkeys=0`（WindowManager 给模拟器留的开关，打开系统导航栏）。
+云端测试脚本会定时通过控制台 shell 打印服务状态和崩溃日志（`==探针==`）。
+
+## 镜像
+
+用 Android SDK 的 `system-images;android-34;default;arm64-v8a`（userdebug、只有 64 位）。
+原版 `fstab.ranchu` 要求 /data 做元数据加密（需要主线内核没有的 dm-default-key），所以 vinit 换成不加密的 fstab。
+
+## 手机上
+
+测试 App 的第二个桌面图标「虚拟安卓」（`bench/android/.../AndroidVmActivity.java`）：
+1. 「下载系统」：从 Google 官方地址下载上面那个镜像的 zip（705 MB，断点续传，校验 SHA-1），
+   边解压边拆 super 分区（`AndroidImage.java`，和 `lpunpack.py` 逐字节一致），zip 拆完删掉，约占 1.5 GB。
+2. 「启动安卓」：/data 是一个 8 GB 的稀疏空文件，第一次启动时安卓自己格式化（fstab 里的 `formattable`）；
+   没有 metadata 盘，vinit 给 /metadata 一个 tmpfs。
+3. 运行中：状态卡第二行是「第几步 · 运行多久 · 占手机内存」。「关机」让安卓自己 `reboot -p`
+   （30 秒没关掉再强制停止），按过以后变成「强制停止」；「重启」让安卓自己 reboot，内核以退出码 99 结束，
+   App 重新读 init_boot 再开机（安卓还没起来时就是停掉再开）。
+4. 「设置」：处理器（1/2/4/6 核）、内存（自动或 2–6 GB，最多手机内存一半）、分辨率（720×1280 /
+   1080×1920 / 1080×2340，渲染器在进程里只起一次，所以改了要重开 App）、DPI、运行时屏幕常亮、网络。
+   都存在 SharedPreferences「vm」里，虚拟机运行中改不了。
+5. 「开发者选项」：同址模式测试参数、附加内核参数、渲染方式、测速 / 测流畅度 / atrace / M1 / C0 这些测试入口。
+6. 控制台：内核和 init 的日志；启动后控制台上有 shell，输入框可以敲命令。
+
+需要在开发者选项里打开「停用子进程限制」：虚拟机里每个进程在手机上都是 App 的一个子进程，安卓默认超过 32 个就杀。
+
+## 云端测试的限制
+
+QEMU 纯软件模拟比真机慢几十倍。安卓一次拉起几十个服务时，一个空的 `su 0 true` 要 38 秒，
+netd 等 `iptables-restore` 回应写死 5 秒，必然超时退出，并连带重启 zygote。这是模拟环境太慢造成的，
+在真机上验证。（试过 UML 时间旅行 inf-cpu 让超时不按真实时间走，但单核太慢，二十多分钟没有进展。）
+
+## 图形
+
+模拟器镜像的 gralloc、EGL、hwcomposer 全部通过 **goldfish pipe** 和主机上的渲染器说话，
+没有渲染器 surfaceflinger 会 abort，并连带重启 zygote。所以照模拟器的结构做了两半：
+
+- **客户机内核**（补丁 `0004-um-goldfish-pipe.patch`）：`/dev/goldfish_pipe_dprctd` 等杂项设备，
+  每次 open 是一条 pipe，客户机写入 `pipe:<服务名>\0` 后就是数据流。所有 pipe 复用一条到主机的 socket，
+  帧头 `{id, type(OPEN/DATA/CLOSE), len}`。内核命令行 `goldfish_pipe=<地址>` 打开（unix 路径、`@抽象名`、`tcp:主机:端口`）。
+- **主机端 `vmgfx`**（`gfx/vmgfx.cpp`）：收帧、按服务名分发——`opengles` 交给 gfxstream 的 RenderChannel，
+  `GLProcessPipe` 分配进程 id，`refcount`，`qemud:sensors` 回答没有传感器。
+  渲染器用 EGL-on-EGL：手机上就是手机自己的 GPU 驱动，云端用 Mesa llvmpipe。
+
+App 里 `libvmgfx.so` 在 App 进程内起渲染器，监听 `cacheDir/vmgfx.sock`，UML 子进程连过去。
+云端测试用 QEMU 的 `guestfwd` 把客户机 `10.0.2.100:7000` 接到主机渲染器（`GFX_SOCK=… tools/qemu-test.sh`）。
+
+`gfx/build.sh host|android` 拉取固定版本的 gfxstream、打上 `gfxstream-android.patch`（让 CMake 支持以 Android 为主机），编译。
+
+## 网络
+
+手机上没有 root，建不了 tap 网卡，所以和模拟器的 slirp 一样在用户态做 NAT：
+
+- **客户机**：UML 的 vector 网卡驱动（`CONFIG_UML_NET_VECTOR`），bess 传输——每个以太网帧是 unix
+  `SOCK_SEQPACKET` socket 上的一个包。内核参数 `vec0:transport=bess,dst=<socket>,mac=5a:94:ef:e4:0c:ee`，
+  安卓里是 `eth1`（UML 原本叫 `vecN`，补丁 0007 改成从 `eth1` 起编号：EthernetService 只认 `eth\d`，
+  而模拟器镜像的 connectivity overlay 把 `eth0` 配成受限网络 `eth0;11,12,14;;`——没有 NOT_RESTRICTED，
+  安卓永远不会把它设成默认网络，也就不会去要地址）。vinit 声明 `android.hardware.ethernet` 功能，
+  EthernetService 才会接管 eth1（DHCP、设成默认网络）。
+- 联网检测：安卓默认连 `www.google.com` 检测（国内不通，网络会显示「部分连接」）。App 在开机时用
+  `settings put global captive_portal_*_url`（用 setsid 放进新会话，否则控制台的后台任务会被终端停住）换成 `connectivitycheck.gstatic.cn` / `www.google.cn`。
+- vmnet 会记录前 12 个收发帧和 gVisor 网络栈的丢包计数（`net/framelog.go`），排查网络问题时看 `vmnet:` 开头的日志。
+- **主机端 `vmnet`**（`net/main.go`）：gvisor-tap-vsock 的 gVisor 网络栈，网关 `192.168.127.1` 同时是 DHCP 和
+  DNS 服务器；客户机的 TCP/UDP 连接换成 App 自己的 socket 发出去，域名用手机系统的解析器（cgo）。
+  App 把它当子进程跑（`libvmnet.so`），标准输入关闭时自己退出。
+- `net/build.sh` 拉取固定提交，用 NDK 编成安卓 arm64 程序。ICMP 不转发，所以虚拟机里 `ping` 不通，但不影响上网。
+
+## 流畅度
+
+画面下面的「测流畅度」：清零前台应用的帧统计（`dumpsys gfxinfo <包名> reset`）和 SurfaceFlinger 的 timestats，
+10 秒后把慢帧比例、帧耗时分位数、合成统计、各进程 CPU 占用，以及 framestats 按阶段拆开的平均耗时
+（主线程布局绘制、同步上传、发绘制指令、交换缓冲）打到日志的 `==流畅度==` 一段。
+滑动期间还记下整机 CPU 忙闲（`/proc/stat` 之差）、按线程的 top，以及渲染器这边 opengles pipe 的统计
+（`vmgfx_stats`：收发条数和字节、往返次数，每次往返主机耗时和客户机耗时）。
+应用自己的帧耗时就超标，说明是虚拟机 CPU 慢；帧耗时正常但看着卡，问题在显示通道。
+
+v29/v30 实测（4 核，桌面滑动）：每帧约 45～48 ms（50% 分位），按阶段：起步 28.6（主线程迟迟没开始画）、
+等渲染线程 15.2、发绘制指令 14.7，而布局绘制只有 3.5、SurfaceFlinger 合成 9～12 ms——
+Java 代码本身不慢，慢在线程调度延迟和 GL 指令经 pipe 的往返。
+
+v31 实测（6 核，滑动期间按线程的 top）找到调度延迟的主因：三个模拟器服务连不上主机端（摄像头、基带、指纹模拟），
+不睡眠地重试——摄像头 HAL 86%、指纹 HAL 的 binder 线程 96%、libgoldfish-rild 52%，白占两个多核。
+vinit 禁用 `vendor.camera-provider-ranchu`、`vendor.ril-daemon`，把 `android.hardware.fingerprint` 声明成不可用
+（指纹 HAL 按需启动，disabled 拦不住，只能让 system_server 不去要它）。
+
+v32 实测（4 核）：帧耗时中位数 48 ms → 24 ms，90% 帧 89 ms → 57 ms，「起步」27 ms → 9.8 ms，
+滑动期间整机空闲 41%。剩下最大的一段是「交换缓冲」12 ms（其中取缓冲 7.2 ms）。
+
+v33：基带 HAL 停了以后，vendor VINTF 清单里还声明着 9 个基带接口，电话服务一直等 `IRadioModem/slot1`，
+servicemanager 每秒去拉起一次、init 每次找不到，日志每秒刷 3 行。vinit 的 `strip_hals` 把这些 `<hal>` 段
+从 `/vendor/etc/vintf/manifest.xml` 删掉再盖回去。测流畅度时不再在滑动期间跑 top（v32 里它自己占了 0.8 个核），
+改成测完后看 4 秒空闲时的线程，专门找空转的服务。
+
+v33 实测（4 核）：基带刷屏没了，停手后没有空转的服务（除 top 自己外都在 0.4% 以下）。帧耗时和 v32 一样
+（中位数 25 ms、90% 帧 57 ms），滑动期间整机空闲 50%——现在不缺 CPU，是一条串行链路上在等：
+起步 10.8 + 等渲染线程 6.3 + 发绘制指令 6.5 + 交换缓冲 11.3（取缓冲 5.8）。
+
+v34：UML 在 `arch/um/Kconfig` 里把 HZ 写死成 100（补丁 0008 改成 250，和 GKI 一样），起步 10.8 ms 正好一个节拍；
+渲染器统计加主机耗时分布、最长一次，以及栅栏（客户机等 GPU 完成）从发起到放行的耗时，看取缓冲是不是在等栅栏。
+
+v34 实测（4 核，250 Hz）：中位数 25 → 22 ms，90% 帧 57 → 38 ms，95% 帧 81 → 53 ms，10 秒画了 372 帧（v33 是 283），
+卡顿帧 18% → 11%，起步 10.8 → 7.4 ms。栅栏放行平均 0.06 ms、最长 0.3 ms，取缓冲不是在等栅栏；
+主机每次处理平均 0.37 ms、最长 7 ms，不是瓶颈。
+
+v35：时钟再提到 1000 Hz（补丁 0008）。实测 4 核：50% 帧 22 ms、90% 40 ms、95% 57 ms，10 秒 381 帧，
+起步 8.5 ms，和 250 Hz 一样，滑动时 CPU 空闲却从 48% 降到 37%（6 核那次更差：90% 53 ms、329 帧，
+手机上的渲染器和虚拟机抢 CPU）。
+
+v36：时钟退回 250 Hz；虚拟机进程（含各 CPU 线程和客户机进程对应的宿主进程）和渲染器线程在手机上
+调到 nice -8（启动时临时调高 fork 它的线程，子进程继承）；流畅度结果里「起步」再拆成 vsync 晚到、
+主线程醒来、处理触摸三段，并列出最慢 3 帧各段耗时。
+
+v36 实测 4 核：每帧平均总耗时 26.1 ms（v35 是 31.8），起步 5.9 ms，其中 vsync 晚到 0.8、主线程醒来 4.9、
+处理触摸 0.2；但 50%/90%/95% 帧 23/40/61 ms、10 秒 371 帧，和之前持平。最慢 3 帧（53～55 ms）
+起步都在 20 ms 左右。
+
+v37：内核补丁 0009，cgroup v1 允许有 CAP_SYS_NICE 的进程移动别的用户的线程（和安卓通用内核一样），
+修掉 system_server 一直报的 AddTidToCgroup Permission denied：之前前台应用进不了 top-app 等分组。
+打开 CONFIG_SCHEDSTATS，测流畅度时报桌面主线程、RenderThread、surfaceflinger 被唤醒后排队等 CPU 的时间，
+并打印桌面所在的 cgroup。
+
+v37 结果（4 核，开机后约 75 秒就测，后台可能还在忙）：cgroup 修好了，桌面在 top-app，自动诊断里没有
+AddTidToCgroup 报错；但这次 50%/90%/95% 是 25/53/105 ms，只画了 233 帧，比前几次差。调度等待：滑 10 秒里
+桌面主线程排队等 CPU 共 1364 ms（平均每次 0.97 ms），RenderThread 988 ms（0.65 ms），而 surfaceflinger
+只有 4 ms（它是实时调度，会被直接推到空闲核上）。滑动时 CPU 还有 39% 空闲，普通线程却在排队：说明唤醒时没去找空闲的核。
+
+原因：UML 没有 SCHED_MC，默认调度拓扑只有一层 PKG，不带 SD_SHARE_LLC，于是 sd_llc 是空的，
+select_idle_sibling() 直接返回唤醒者或上次所在的核，即使那个核正忙、别的核闲着，线程也只能排在后面，
+等时钟中断或负载均衡才挪走。
+
+v38：内核补丁 0010，UML 启动多核前用 set_sched_topology() 把所有虚拟核声明成共享缓存的一层（MC，带
+SD_SHARE_LLC），唤醒时就会找空闲的核。测流畅度多打印一行调度域，应为 `domain0 MC`（以前是 `PKG`）。
+云端 QEMU 里多核内核开机正常、调度域为 MC；软件模拟下唤醒延迟本身很大，看不出快慢差别，要看手机实测。
+（云端安卓启动测试用的是单核内核，cpuset 挂载失败是因为单核没有 cpuset，和手机无关。）
+
+v38 结果（4 核，开机后约 3 分钟测）：调度域确为 MC。排队等 CPU 明显少了：桌面主线程 1364→908 ms（平均每次
+0.97→0.58 ms），RenderThread 988→684 ms（0.65→0.49 ms）。帧数 233→298，50%/90%/95%/99% 为 23/53/85/150 ms，
+比 v37 好，但仍不如 v34～v36（约 370 帧、95% 53～61 ms）。最慢的几帧 160～270 ms，都卡在 RenderThread
+（「等渲染线程」「发绘制指令」各 100 ms 以上）；渲染器主机端最长 8 ms、栅栏最长 0.3 ms，所以不是手机这边慢。
+
+v39：查这些 100 ms 以上的卡顿，并确认 v37 起变差是不是 cgroup 补丁造成的。
+- 补丁 0009 加开机参数 `cgroup1_cap_nice_migrate`（默认 1），App 上新增「分组修复开/关」按钮，关掉就恢复主线内核的行为，可以前后对比。
+- 测流畅度时用 su 打开 `kernel.sched_schedstats`，把三个被测线程的 /proc/TID/sched 清零，测完打印每个线程
+  单次最长的排队、阻塞（D 状态）、睡眠、连续运行时间；并对比所有线程的 schedstat，列出滑动期间跑得最多、排队最久的线程。
+
+v39 结果（分组修复开）：308 帧，50%/90%/95%/99% 为 24/61/105/200 ms。su 能用。滑动期间桌面主线程和 RenderThread
+单次排队最长 20～24 ms、D 状态阻塞最长 4 ms、一口气运行最长 8 ms，所以 100 ms 以上的卡顿既不是排队等 CPU，
+也不是在算，而是在睡着等别人（等主机渲染器的回复或 GPU 栅栏）。全系统线程排行没出来：v39 的临时文件由 root
+创建，shell 读不了。
+
+v40：主机回复和 GPU 栅栏都经过 goldfish pipe 驱动里唯一的接收线程 gfpiped，它以前是普通优先级，
+中断来了也要排在忙碌的应用线程后面。补丁 0011 把它设成实时优先级（开机参数 `gfpipe_rt=0` 可关），
+并加 /proc/gfpipe_stats：中断到 gfpiped 开始运行、gfpiped 交出数据到读的线程醒来、一次阻塞读睡了多久、
+写满 socket 等了多久，各自的次数、平均、最长和分布。测流畅度时清零并打印；临时文件改由 shell 创建。
+
+v39 对照（分组修复关）：275 帧，50%/90%/95%/99% 为 24/69/129/300 ms，不比开着好（开着是 308 帧、24/61/105/200）；
+关掉后 system_server 又报 AddTidToCgroup Permission denied，桌面落在 foreground 而不是 top-app。所以 v37 起变差
+不是补丁 0009 造成的，默认保持开。滑动时整机空闲只剩 28%（v34～v36 约 48%），帧却更少：比 v36 多花的 CPU
+还没找到去处，v37 剩下的另一处改动是打开 CONFIG_SCHEDSTATS，v39 起测量期间还会打开 sched_schedstats。
+
+v40 结果（4 核，开机约 4 分钟后测，负载 0.95）：至今最好——344 帧，50%/90%/95%/99% 为 22/32/46/113 ms
+（v34～v36 是 23/40/61、约 370 帧；v39 是 24/61/105/200），整机空闲 43%，最慢 3 帧 72～80 ms（以前 300 ms 以上）。
+gfpiped 已是实时优先级，中断到它开始处理：2234 次里 2137 次不到 0.1 ms（唯一一次 1 秒是统计起点的残留，v41 修了）。
+「wake」「read」两项是 0：gfxstream 的客户机库用非阻塞读加 poll()，从不走阻塞读，统计没打到点上。
+另外测量本身在滑动开头扫全部线程的 schedstat 花了 3 秒多（sh 跑了 908 ms）。这次比 v39 好，
+有 gfpiped 实时优先级的功劳，也可能有开机后等得更久、后台已经安静的原因。
+
+v41：补丁 0012 把「数据到了→被读走」和「读的线程开始等→拿到数据」改在真正读走数据的地方统计，
+poll() 发现没数据就算开始等；SIGIO 时间戳每次读之前清掉，不再留下旧值。App 先做完测量准备、
+再清零帧统计并打出开始标记，按钮变成「滑动 10」才开始计时，准备工作不再算进滑动的 10 秒。
+
+v41 结果（4 核，开机约 6 分钟后测，负载 0.43）：再创新高——395 帧，50%/90%/95%/99% 为 20/26/30/57 ms，
+卡顿帧 4.8%，整机空闲 52%，最慢 3 帧 32～38 ms。显卡通道：中断到 gfpiped 平均 39 µs、最长 3 ms；
+数据到了到被读走平均 109 µs、最长 8 ms。但「读的线程开始等」仍是 0 次：查 gfxstream 客户机源码
+（QemuPipeStream.cpp、qemu_pipe_guest.cpp），图形管道用 `O_RDWR | O_NONBLOCK` 打开，read() 返回 EAGAIN
+就立刻再 read()，既不阻塞也不 poll()——等主机回复的整段时间 RenderThread 都在空转系统调用，
+UML 里每次系统调用都很贵，这就是它 10 秒里跑了 3.3 秒 CPU、还和主线程抢核的原因。
+
+v42：补丁 0013，显卡管道的非阻塞读在没数据时也睡着等到数据来（客户机库反正会一直重试），
+开机参数 `gfpipe_nonblock_wait=0` 恢复旧行为，/proc/gfpipe_stats 多一行返回 EAGAIN 的次数。
+App 上「分组修复」按钮换成「读等待开/关」（cgroup 补丁已确认没有坏处，固定开着）。
+
+v42 结果（读等待开，4 核，开机约 5 分钟后测）：EAGAIN 0 次，读的线程等主机回复 2963 次、平均 0.54 ms、
+最长 10.5 ms（超过 10 ms 的只有 1 次），主机回复不是卡顿来源。省下的 CPU 很明显：RenderThread 10 秒里
+跑 3316 → 2232 ms，桌面主线程排队 920 → 568 ms，整机空闲 52% → 62%。帧耗时和 v41 持平：326 帧，
+50%/90%/95%/99% 为 21/28/32/61 ms，卡顿帧 6.8%，最慢 3 帧 41～66 ms（帧数少一些主要看滑得多快）。
+每帧平均 24.3 ms 里最大的两块是交换缓冲 10.1（取缓冲 5.4）和起步 6.1（主线程醒来 4.9）。
+
+## KernelSU
+
+内核里编进了 KernelSU v3.3.1（`kernel/ksu/`，和 GitHub Releases 上的管理器 App 同一版，内核报的版本号 32680）。
+
+KSU 官方只支持真机内核，要 kprobes，钩子也按真机 arm64 的寄存器结构写。UML 两样都不一样，移植做了这些：
+
+- **系统调用钩子**（`hook/um/syscall_hook.c`）：真机的系统调用表每项收一个 `pt_regs`，UML 的表是直接收六个参数的 `sys_*`。
+  这里做一层转接：KSU 看到的表照旧按 `pt_regs` 调，挂钩的那一项在 UML 表里换成转接函数。
+  「特定进程的特定系统调用转给 KSU」照搬官方做法：`sys_enter` 跟踪点改调用号，转到表里一个空位上的分发函数。
+- **seccomp 顺序**（`bench/uml/patches/0014`）：UML 原来先跑跟踪点、后查 seccomp，跟踪点改过的调用号会被 seccomp 当成未知调用，
+  装了 seccomp 白名单的 App（所有普通 App）会被杀掉。改成和真机一样：ptrace → seccomp → 跟踪点。
+- **kprobes**：UML 没有。KSU 用它挂 `reboot`（管理器拿驱动句柄的入口），改成直接挂 reboot 系统调用；
+  开机按音量下键进安全模式改用 `input_handler`（只认 KEY_VOLUMEDOWN，开机阶段结束就注销），
+  App 把手机的音量键转给虚拟机（v55 起）。
+- **改只读内存**（`hook/um/patch_memory.c`）：系统调用表和 LSM 表在只读段，临时 mprotect 成可写再改回去。
+- 打开 `CONFIG_KALLSYMS_ALL`：KSU 运行时按名字查几个数据符号。
+
+`kernel/ksu/ksutest.c` 是自检程序：走管理器的同一条路拿驱动句柄、读版本号。云端测试时用
+`PROBE_EXTRA=<文件> tools/qemu-test.sh …` 经控制台传进虚拟机运行。
+
+### LKM 模式（v51 起手机版用这个）
+
+`KSU=lkm kernel/build.sh <flavor>`：内核只开模块支持（`kernel/ksu/lkm.config`），KernelSU 编成可加载模块 `kernelsu.ko`，
+每家一个（`kernel/ksu/family.sh`，树外编译，对着同一个内核编译目录）：
+
+| 家族 | 源码 | 认的管理器 | 补丁 |
+|---|---|---|---|
+| `official` | tiann/KernelSU v3.3.1 | `me.weishu.kernelsu` | `uml.patch` |
+| `nova` | SukiSU-Nova/SukiSU-Nova v3.0.0 | `com.sukisu.nova` | `uml-nova.patch`（同一套移植；cpu_spoof 的 arm64 寄存器部分在 UML 上跳过；版本号钉死，编译时不联网） |
+
+模块用到很多没导出的内核符号，编的时候 modpost 只警告（`KBUILD_MODPOST_WARN=1`），加载时 ksuinit 按 `/proc/kallsyms` 补上，
+这和官方 GKI 的 LKM 一样。
+
+Nova 的另外几样（v55 起）：
+
+- **KPM**：内核里编进 KernelPatch（SukiSU 的分支，`kernel/kp/`，见下面「KernelPatch」），
+  `uml-nova-kpm.patch` 让 Nova 的 KPM 桥在 UML 上调内核导出的 `kpuml_sukisu_call`。
+  App 里带了 KernelPatch 自带的 4 个示例 KPM（`demo-*.kpm`），管理器的 KPM 页可以直接加载。
+  `kernel/kp/test/kpmtest.c` 是自检程序（和管理器走同一个 ioctl）。
+- **preinit**：模块要内核的 UAPI 头文件（`usr/include`），UML 没法 `headers_install`，`build.sh` 用 arm64 的
+  `make headers` 拷过来；runner 在 `/system/bin/init selinux_setup` 那一步接管，跑完再交回真 init。
+- **CPU 伪装**：`/proc/cpuinfo` 按真机 arm64 的格式输出（MIDR、BogoMIPS 抄宿主的，`bench/uml/patches/0017`），
+  Nova 的 CPU_SPOOF 扩展调内核导出的 `um_arm64_spoof_cpu` 改它。
+
+#### KernelPatch
+
+KernelPatch 原本是贴在真 arm64 内核镜像上的。这里把它不依赖 libc 地编成一个目标文件（`kernel/kp/build-blob.sh`，
+符号统一加 `kpumlkp_` 前缀），链进 UML 内核，内核里的 `kpuml.c` 在 `late_initcall` 时把它需要的东西（查符号、printk、
+改代码段、当前任务等）一次交给它（`kpuml_ops`）。KPM 里的特权指令在加载时改写。改动在 `kernel/kp/patches/kp-uml.patch`：
+
+- 判断「坏地址」原来要求最高位是 1（真内核地址），UML 的内核地址在 0x60000000 附近，改成只拒绝低地址和错误码。
+- 手机版内核链的是 bionic，和 libc 重名的内核函数被改名成 `kernel_<名>`（`arch/arm64/um/bionic-syms.redef`），
+  不带前缀的是 bionic 的。KP 和 KPM 按名字找内核函数（比如 `snprintf`）时先找 `kernel_<名>`，
+  否则会调到 libc 的版本（v55 在手机上就是这样崩的，见下面 v56）。
+- KP 加载 KPM 时只在 KP 自己导出的符号里找（不查内核 kallsyms）。真内核开了栈保护（`CONFIG_STACKPROTECTOR_STRONG`），
+  用默认编译选项编的 KPM 会引用 `__stack_chk_guard` / `__stack_chk_fail`，这里由 KP 定义并导出（`kpside/uml_start.c`），
+  守卫值由 `kpuml.c` 开机随机填。
+- KPM 用 BL（只能跳 ±128MB）直接调 KP 导出的函数，真机上 KP 的内存紧挨内核。UML 的模块区（vmalloc）在物理内存后面，
+  离内核代码好几 GB，会报 `overflow in relocation type 283`。所以 KP 的 8MB 内存池在 `setup_arch` 里物理内存刚建好时
+  从紧挨内核的低端物理内存预留（`kpuml_reserve_pool`，`kp/setup.sh` 往 `um_arch.c` 挂一行）。UML 的物理内存整段可执行。
+- KP 的 `setup_header`（版本、编译时间）原来是贴镜像时写进去的，UML 上在 `uml_start.c` 里开机填好，`ksud kpm version` 才有日期。
+- KP 的 `reloc_data` 检查 16/32 位溢出时用 `(1 << len) - 1`，len=32 是未定义行为，gcc 编出来会把负偏移都当溢出，补丁里改成 `1ULL`。
+- KP 的模块加载器不支持 GOT 重定位（上游也一样），KPM 要用 `-fno-pic -fno-pie` 编（`kernel/kp/build-demos.sh` 已加）。
+  自己编 KPM 时如果加载报 `unsupported RELA relocation: 311`，就是少了这两个选项。
+
+安装流程和真手机一样，App 当 bootloader：
+
+- **init_boot 分区**：App 数据目录里的 `init_boot.img`（32 MB，虚拟机里 `/dev/block/by-name/init_boot`，可写），
+  标准安卓 boot 镜像（头 v4，只有 ramdisk，lz4 legacy）。原厂的 ramdisk 里只有 `/init → vinit` 一个链接（`vinit/mkstock.sh`）。
+  vinit 不挂它，只建 by-name 链接。
+- **开机**：App 读 init_boot 的头，取出 ramdisk，前面拼上 APK 里的 `vinit.cpio`（vinit 本体），作为 `initrd=` 交给内核；
+  内核按顺序解开两段。vinit 跟着 App 升级，不管 init_boot 修补过没有。
+- **修补**：管理器（或 ksud）把 `/init` 改名 `/init.real`、放进 ksuinit 和 `kernelsu.ko`。开机时 ksuinit 先加载模块，
+  再执行 `/init.real`（→ vinit）。已用宿主编译的 ksud 验证它认这个镜像、输出格式不变。
+- **重启**（`bench/uml/patches/0015`）：UML 重启时原本原地重新执行自己（用同一个 initrd 文件），刷完 init_boot 不生效。
+  内核参数 `reboot_exit` 让它改成退出码 99，App 重新读 init_boot 再开机（连续 3 次开机不到 2 分钟就重启则停下）。
+
+- **App 自己修补**（v83 起）：新建虚拟手机时选了 KernelSU，App 在关机状态下直接改 init_boot，和 ksud 的 LKM 修补结果一样：
+  `/init` → `/init.real`，放进 `/init`（ksuinit，0755）和 `/kernelsu.ko`（0644）。ramdisk 写成不压缩的 newc cpio，
+  头页从原厂镜像拷、只改 ramdisk 大小（`BootLoader.patchKsu`）。ksuinit 是 KernelSU 仓库 `userspace/ksuinit` 的 Rust 程序，
+  `kernel/ksu/build-ksuinit.sh` 编成 aarch64 musl 静态（NDK 30 的 libc.a 自带一份 Rust std，链接会重复，所以不用 android 目标），
+  每家一个放进 APK。单元测试 `BootLoaderPatchTest` 检查结构；云端用 `INIT_BOOT=.work/init_boot-apppatch.img tools/qemu-test.sh ...`
+  开机：`ksuinit: Hello, KernelSU!` → `KernelSU: welcome ... me.weishu.kernelsu` → `init is init.real` → `vinit: 第一阶段开始`。
+  管理器 App 还是要自己用「导入 APK」装。
+
+管理器的「直接安装」：ksud 判断 GKI 用的是版本号（第三位要大于 5，还要带 `-androidNN`），
+所以内核版本写成 GKI 的格式 `7.2.99-rc4-android14-vm`，直接安装就能用（云端验证过官方和 Nova 两家）。
+App 的「一键安装」（在虚拟机里用管理器自带的 ksud `boot-patch -b /dev/block/by-name/init_boot --flash -m <kernelsu.ko>`）也还在。
+
+云端测试：`tools/qemu-test.sh` 也按这个结构跑（init_boot 分区、每次开机取 ramdisk、`BOOTS=<次数>` 允许虚拟机里重启），
+`INIT_BOOT=<镜像>` 直接用修补好的镜像开机。
+
+## 进度
+
+| 阶段 | 状态 |
+|---|---|
+| 第一阶段（vinit）挂载分区、换 fstab | ✅ |
+| SELinux 策略加载（permissive） | ✅ |
+| init 第二阶段、ueventd、apexd 引导、linkerconfig | ✅ |
+| `SetMmapRndBits`：UML 缺 `vm.mmap_rnd_bits`，init 直接重启 | 已修（补丁 0002） |
+| cgroup v1 的 memory、cpuset 控制器 | 已修（`MEMCG_V1`、`SMP` + `CPUSETS`） |
+| servicemanager、logd、vold、keystore2，/data 挂载 | ✅ |
+| bpfloader：UML 没有 BPF JIT，缺 `bpf_jit_enable`，init 直接重启 | 已修（补丁 0003；程序走解释器） |
+| apexd：/data 里的 APEX（含 ART）要 dm-verity | 已加 `BLK_DEV_DM`、`DM_VERITY`；云端模拟太慢，用 `vm.prop.apexd.config.dm_create.timeout` 放宽 |
+| 32 个 APEX 全部激活（云端模拟要放宽 dm 超时） | ✅ |
+| netd（按 android-base 补齐 netfilter） | ✅ 能起来；云端因模拟太慢超时 |
+| zygote 进入 ART（`Using CollectorTypeCC GC`） | ✅ |
+| /data 空文件由安卓自己格式化 | ✅ |
+| 慢机器上 ueventd 冷启动超过 20 秒，apexd 等不到 loop-control | 已修（vinit 先建 loop-control、device-mapper） |
+| 图形通道：客户机连上渲染器，surfaceflinger 起来 | ✅（云端 llvmpipe） |
+| system_server | 在手机上验证 |
+
+### v43：可选跟踪（找「主线程醒来」和「取缓冲」慢在哪）
+
+v42 拆帧后剩两段最大：取缓冲平均 5.4 ms（RenderThread 等合成服务还回空闲缓冲），主线程醒来 4.9 ms（刷新信号时间戳到主线程开始处理这一帧）。
+v43 把第一排第 4 个按钮改成「跟踪开/关」（读等待固定开着，v42 已确认它没问题）。打开后测流畅度时：
+
+- 准备阶段用 `atrace --async_start -b 8192 gfx view input sched` 开始记录，再打开内核 `hrtimer_start` / `hrtimer_expire_entry` 事件；
+- 停手先关 `tracing_on`，其它统计跑完后 `atrace --async_stop` 导出文本，在虚拟机里用 awk 统计：
+  - 定时器迟到：`hrtimer_expire_entry` 的 now 减 `hrtimer_start` 的 softexpires，分时钟节拍、线程定时睡眠、timerfd（合成服务的刷新信号定时器）；
+  - 唤醒到上 CPU：`sched_waking`/`sched_wakeup` 到 `sched_switch` 切进来，分目标核空闲/在忙，以及合计等得最多的线程；
+  - 合成服务 `VSYNC-app` 计数变化到应用 `Choreographer#doFrame` 开始；
+  - 各进程耗时最多的跟踪段（`tracing_mark_write` 的 B/E 配对，段名里的数字归一）。
+
+跟踪本身有开销（应用每个跟踪段都是一次写 trace_marker 的系统调用），开跟踪时的帧数只用来看比例，不和不开跟踪的轮次比。
+
+v43 实测（开跟踪，跟踪本身让内核态升到 56%、帧数掉到 198，只看比例）：
+
+- 定时器准时：合成服务的刷新信号定时器（timerfd）平均迟到 40 µs、最长 0.26 ms；线程定时睡眠平均 65 µs。
+- 空闲的虚拟 CPU 醒得快：唤醒到空闲核平均 44 µs 就上 CPU。唤醒到忙核的平均等 0.63 ms，其中 117 次超过 10 ms，这是抢 CPU。
+  所以「UML 时钟/空闲核唤醒慢」这个猜想排除了。
+- 刷新信号按时发出，但桌面 206 次 doFrame 里 139 次是 "resynced"（开始时已经晚了一帧以上）：主线程还在等上一帧
+  （postAndWait 平均 20 ms，等 RenderThread）。
+- 取缓冲（dequeueBuffer）开跟踪后仍是 5.6 ms，和不开时（5.4）几乎一样，说明它不随 CPU 变慢，是在等合成服务还缓冲。
+  合成服务每帧 composite 15 ms，其中送显（HwcPresentDisplay）4.5 ms、合成器进程里的 present 2.9 ms。
+- 原因：渲染器一直没开 gfxstream 的两个异步特性。
+  - 没开 GlAsyncSwap，客户机没有原生栅栏，每次 eglSwapBuffers 都走 eglWaitClient，等主机 GPU 把这一帧画完。
+  - 没开 AsyncComposeSupport，合成器用同步的 rcCompose：要等主机合成完、再贴到手机窗口（postImplSync）才返回。
+    合成服务要等这一步做完，才把上一块缓冲还给应用。
+
+### v44：渲染器异步交换 + 异步合成
+
+第二排加「异步开/关」按钮，默认开。App 在启动渲染器前设 `VMGFX_FEATURES=GlAsyncSwap:enabled,AsyncComposeSupport:enabled`。
+
+- 客户机看到 `ANDROID_EMU_native_sync_v2/v3/v4`，交换缓冲改用 goldfish_sync 栅栏（内核补丁 0004）。
+- 客户机看到 `ANDROID_EMU_async_frame_commands`，合成器改用 rcComposeAsync，rcMakeCurrent、rcDestroySyncKHR 也不再等回话。
+
+渲染器每个 App 进程只初始化一次，切换开关后要从最近任务里把 App 划掉重开才生效。日志开头会写「渲染器：异步/同步…」，vmgfx 日志也会写实际用的特性。
+
+v44 实测（异步开，不开跟踪）：411 帧，50% 21 ms、90% 30、95% 38、99% 69，卡顿帧 6.3%。
+v42 是 326 帧，50% 21、90% 28、95% 32、99% 61。
+- 逐帧平均 22.1 ms（v42 24.3）：起步 5.0（主线程醒来 3.6，原来 4.9），交换缓冲 9.0（原来 10.1），其中取缓冲 4.5（原来 5.4）。
+- 合成服务：averageFrameDuration 6.8 ms，missedFrames 0；栅栏改由原生同步走，滑动期间 1047 次，平均 0.31 ms。
+- 往返从 2250 次增到 3025 次（帧多了），客户机每次耗时 1.29 → 0.99 ms。画面正常。
+
+### v45：按调用统计往返
+
+渲染器解析 opengles pipe 的指令流：开头 4 字节标志，之后每条是「指令号 + 总长」。
+客户机停下等回话前发的最后一条指令，就记成这次往返的原因。
+「渲染器统计」末尾列出往返最多的 14 种调用（次数/主机平均耗时），名字表 `android/gfx/vmgfx_opnames.h` 由 gfxstream 的 *_opcodes.h 生成。
+另外，「排队最久的线程」过滤掉 tid 复用造成的离谱值（v44 出现过 TaskSnapshotPer 427156 ms）。
+
+### v45 结果：异步开 vs 异步关（同一版本，各测一次）
+
+| | 异步开 | 异步关 |
+|---|---|---|
+| 10 秒帧数 | 416 | 375 |
+| 50/90/95/99 分位 ms | 20/29/36/65 | 20/27/32/53 |
+| 卡顿帧 | 6.0% | 4.3% |
+| 逐帧平均 ms | 23.6 | 24.4 |
+| 往返次数 | 3183 | 3609 |
+| 主机耗时合计 | ≈0.83 s | ≈1.34 s |
+
+- 异步开时帧数多约 11%，但慢帧尾巴略差。两边都只测了一次，差距在手势和噪声范围内，异步算是小幅占优。
+- 往返排行（异步开）：rcCreateSyncKHR 1316（每帧换缓冲的栅栏，要拿句柄，省不掉）、
+  **glBufferDataSyncAEMU 1189**、着色器编译相关（glGetProgramiv/glGetUniformLocation/…，每次滑动约 14 个程序）。
+- 异步关时 glFinishRoundTrip 652 次（每次 1.18 ms）+ rcCompose 332 次（1.05 ms）被异步模式换成了 rcCreateSyncKHR。
+- 每次往返客户机侧约 0.9 ms，主机只占 0.3 ms，其余是 UML 里的唤醒和切换。所以减少往返次数比让主机更快更有用。
+
+### v46：glBufferData 不再等回话
+
+- gfxstream 主机原本写死了要报 `ANDROID_EMU_sync_buffer_data`。这样客户机每次 glBufferData 都走 glBufferDataSyncAEMU，要等主机回话。
+  补丁改成：设了环境变量 `VMGFX_NO_SYNC_BUFFER_DATA` 就不报这个扩展。客户机于是退回老的单向 glBufferData，不用等。
+- vmgfx 在 `VMGFX_FEATURES` 里认 `SyncBufferData:disabled`，见到就设上面的环境变量。
+- App 的图形按钮改成三档，点一下换一档：
+  - 「图形：省往返」：异步，加上 glBufferData 不等回话。这是默认档。
+  - 「图形：异步」：等于 v44/v45 的异步开。
+  - 「图形：同步」
+- 预计每 10 秒少约 1100 次往返。
+
+### v46 结果：省往返 vs 异步（各测一次，手动滑）
+
+| | 省往返 | 异步 |
+|---|---|---|
+| 往返次数 / 10 秒 | 1947 | 2370 |
+| 每个合成帧的往返 | 5.9 | 8.9 |
+| glBufferDataSyncAEMU | 0（已消失） | 674 |
+| 逐帧平均 ms | 21.2 | 26.3 |
+| 其中取缓冲 / 等渲染线程 | 3.6 / 3.1 | 6.7 / 5.0 |
+| 50/90/95/99 分位 ms | 20/28/32/73 | 21/31/40/101 |
+| 滑动期间内核态 CPU | 40% | 35% |
+
+- glBufferData 不等回话这条路能用，画面正常，往返按帧算少了约三分之一。逐帧耗时和各分位都更好。
+- 帧数（261 / 186）不能拿来比：桌面主线程「睡最长」2.2 s / 4.6 s，说明 10 秒里有几秒没在滑。
+- 慢帧尾巴（70–100 ms）几乎都是「发绘制指令」40–50 ms。同一时段每次滑动都有约 20 个着色器程序被重新编译、
+  链接、查询（glCreateProgram 20、glGetProgramBinary 20、glGetProgramiv/glGetUniformLocation 等约 640 次往返）。
+
+### v47：自动滑动
+
+- 测流畅度改成由 App 自己往虚拟机触摸屏发手势，用槽位 9，不和真手指冲突：
+  横向拖 300 ms（每 8 ms 一个点），停 450 ms，反方向再来，10 秒约 13 次。每次测的手势一样，结果可以直接比较。
+- 按钮「自动滑 / 手动滑」可切回手动；日志里记「自动滑动：N 次翻页手势」。
+
+### v48：内核带 KernelSU
+
+内核编进 KernelSU v3.3.1（见上面「KernelSU」）。云端测试：开机正常（zygote、surfaceflinger 起来，没有 App 因 seccomp 被杀），
+init 每次 exec、setresuid 都被 KSU 截到；自检程序 `ksutest` 普通用户和 root 都拿到驱动句柄，读出版本 32680。
+
+手机上试：开机后在虚拟机里用浏览器从 KernelSU 的 GitHub Releases 下载管理器 v3.3.1 安装，打开应显示「工作中」、
+版本 32680（内置模式，不是 LKM）。管理器必须是官方发布的那个（内核按签名认管理器）。
+
+### v49：导入 APK
+
+开机完成后点「导入 APK」，用系统的文件选择器选手机上的 APK，就装进虚拟机：
+App 把文件拷进自己的 `files/vmshare/`，虚拟机里用 hostfs 挂到 `/mnt/vmshare`，再 `pm install`，装完删掉副本。
+内核参数 `hostfs=<files/vmshare>` 把虚拟机能挂的主机路径限定在这个目录里。只支持单个 APK（.xapk/.apks 拆分包不行）。
+云端测试：`SHARE=<目录> tools/qemu-test.sh …` 用同一个机制。
+
+全屏：画面下面那排键里点「全屏」，只留虚拟机画面（按 9:16 放到最大，用上刘海区域），手机的状态栏、导航栏也藏起来；
+右上角「退出全屏」或手机的返回手势退出。
+
+### v49 结果 / v50
+
+手机上 KernelSU 管理器 v3.3.1（用「导入 APK」装的）显示 Working、版本 32680-5、GKI（内置）模式。
+v50：全屏时把主题自带的标题栏也藏掉（v49 漏了，盖住虚拟机状态栏）。
+
+### v55：KPM、preinit、安全模式、CPU 伪装
+
+见上面「KernelSU」。云端验证：直接安装两家都刷入成功、重启后加载；KernelPatch 的两个钩子装好（`rc: 0`）；
+Nova 的 preinit runner 在 `selinux_setup` 接管后正常交回 init；安全模式的按键处理器注册成功；`/proc/cpuinfo` 是 arm64 格式。
+
+### v56：修 v55 装了 Nova 后开机崩溃
+
+手机上：装 Nova 的模块后，开机到 `ksud post-fs-data` 时内核崩溃（`__strlen_chk`，地址 0x18）。
+ksud 开机时问 KPM 版本，KernelPatch 用 `snprintf` 拼版本号，而它按名字找到的是 bionic 的 `snprintf`（内核自己的那个改名成了
+`kernel_snprintf`）。云端用的是 glibc 版内核（不改名）、也没有 ksud，所以没测出来。
+改成按名字找内核函数时先找 `kernel_<名>`（见「KernelPatch」）。另外：日志开头的 App 版本号改成读安装包的，不再写死。
+
+### v57：KPM 能加载
+
+v56 手机上 KPM 页加载示例模块失败，日志里三个问题：
+
+- `KP E unknown symbol: __stack_chk_guard / __stack_chk_fail`：UML 内核没有栈保护符号，现在由 `kpuml.c` 提供。
+- `unsupported RELA relocation: 311`：示例 KPM 按默认的 PIE 编译，带 GOT 重定位，KP 加载器不支持；改成 `-fno-pic -fno-pie`。
+- `ksud kpm version` 显示 `3584 ((efault))`：`setup_header` 是空的，现在开机填好版本和编译时间。
+
+### v58：v57 的 KPM 还是加载不了
+
+- 栈保护符号还是 `unknown symbol`：v57 加在了内核符号查找里，但 KP 加载 KPM 只查 KP 自己的导出表。改成 KP 自己定义并导出。
+- kconfig 示例报 `overflow in relocation type 283`：KP 内存池离内核太远，BL 够不着。改成开机从紧挨内核的物理内存预留。
+
+### v59：KPM 重定位误报溢出
+
+v58 手机上栈保护符号找到了、模块也放进了新内存池，但三个示例都报 `overflow in relocation type 261`（PREL32）。
+KP 的 `reloc_data` 里 `(1 << len) - 1` 在 len=32 时是 int 左移 32 位（未定义行为），gcc 编出来是全 1，
+于是所有负的 32 位偏移（`.eh_frame` 指回前面的 `.text`）都被当成溢出。改成 `1ULL`（`kp-uml.patch`）。
+另外核对了四个示例用到的重定位类型 KP 都支持、引用的符号 KP 都导出了。
+
+
+### v60：导入系统（GSI）
+
+「系统」按钮 → 导入系统镜像：选一个 GSI（通用系统镜像，例如 Google 官方 Android 14 `aosp_arm64` 的 zip），
+App 把它变成 `files/gsi/system.img`，之后可以在「原版」和「导入的系统」之间切换。不分发任何镜像，只导入用户自己的文件。
+
+- 格式（`SystemImport.java`）：zip（里面找 `system.img`、`system_a.img` 等）、`.gz`、`.xz`、Android 稀疏镜像，可以套娃；
+  全零的 4 KB 块不写，结果是稀疏文件。super 镜像、lz4、7z、rar 给出明确的提示。只认 ext4 / erofs / f2fs。
+- GSI 只换 system 分区：vendor、system_dlkm、内核、init_boot 还用原版的；GSI 自带 `/product`、`/system_ext`（在 system 里），
+  所以只挂 5 个盘。导入的系统用单独的 /data（`files/gsi/userdata.img`），和原版互不影响；菜单里可以清空它。
+- vinit 按超级块认文件系统类型（GSI 多是 ext4，原版是 erofs）。
+- user 版 GSI（Google 的就是）：
+  - init 会强制 SELinux enforcing，不管 `androidboot.selinux`。新内核参数 `selinux_permissive=1`（补丁 0018）
+    让写 1 到 `/sys/fs/selinux/enforce` 不生效，导入的系统启动时 App 带上它。
+  - init.rc 只在 debuggable 时启动控制台，也没有 `/system/xbin/su`。vinit 让控制台总是启动；没有 su 时控制台以 root 运行，
+    并用 `ENV=/debug_ramdisk/vmconsole.sh` 定义一个 `su` 函数，App 的「su 0 …」命令照常可用。
+- 内核打开 EROFS 压缩（lz4/lzma/deflate/zstd），有的 GSI 的 erofs 是压缩的。
+
+### v61：界面重做
+
+「虚拟安卓」原来是三排一样宽的调试按钮加一大段说明文字，改成：
+- 标题栏（当前系统、核数、版本）+ 右上角「⋮」：复制日志、分享日志、使用说明、开发者选项（跟踪、自动滑、图形模式这些调试开关收在这里）。
+- 没下载系统时一张「第一次使用」卡片（下载 + 停用子进程限制提示）。
+- 状态卡片：状态灯（灰 未启动 / 琥珀 进行中 / 绿 完成 / 红 出错）、系统（点「更换」进导入菜单）、处理器分段选择、一个大按钮（启动安卓 ↔ 停止）。运行中系统和核数改不了，收起来给画面腾地方。
+- 工具条：导入 APK、KernelSU、测速；「画面 / 日志」分段切换；日志是深色终端样式；虚拟机按键用代码画的图标。
+- 跟随手机深浅色。配色和控件在 `Ui.java`。
+- 云端截图：`bench/android` 下 `./gradlew testDebugUnitTest`（Robolectric 原生绘图），图在 `app/build/ui-shots/`。
+
+### v62：同址内核 M1 原型
+
+路线图阶段 2 的第一个门槛：客户程序的系统调用不经过宿主内核，直接进同一个进程里的内核，往返 < 1 µs。
+原型在 `cohost/`（`m1.c` + `m1_entry.S`），App「⋮ → 同址内核测试（M1）」在手机上直接跑，不用开虚拟机：
+
+- 改写：bionic 系统调用桩里的 `svc #0` 改成 `b 跳板`；跳板挨着改写点，存 x29/x30、`blr` 绝对地址进入口、回到 svc 的下一条。
+- 入口和真内核一样：全部寄存器存进 pt_regs、切内核栈、切 TLS（tpidr_el0）、置「在内核里」软标志（代替真的屏蔽信号）、
+  查系统调用表、出口检查待处理工作、全部恢复（内核改过的 x29/x30 写回跳板的存档）。
+- 对照：原生系统调用；同一入口改用 rt_sigprocmask；seccomp 兜底（本进程 SIGSYS，给改写不到的静态程序、JIT）；
+  现在 UML 的方式（SIGSYS + futex 叫醒另一个进程里的内核再等回复）。
+- 正确性检查：返回值、sp、callee-saved 寄存器、参数寄存器、TLS 都原样回来。
+- 还扫描手机的 libc.so：Google Android 14 GSI 的 bionic libc 可执行段里 224 处 `svc #0`，217 处是标准桩（`mov x8,#号; svc`）。
+
+手机（OnePlus PJZ110，v62）：
+
+| 路径 | 每次 |
+|---|---|
+| 原生系统调用 | 184 ns |
+| **同址入口** | **27 ns**（M1 通过，比原生还快 6.8 倍：不进宿主内核） |
+| 同址 + 真屏蔽信号 | 593 ns（所以用软标志） |
+| 本进程 SIGSYS 兜底 | 2.0 µs |
+| 跨进程 futex 一问一答，不自旋 | 76 µs（大头是睡下再被叫醒） |
+
+手机 libc 可执行段 227 处 `svc #0`，221 处是标准桩。
+v63 加一项「跨进程，先自旋再睡」（UML 现在就这么做，默认 `seccomp_spin=10`），量跨进程方式的下限。
+v63 结果：先自旋再睡 2.45 µs，不自旋 79 µs。所以跨进程交接本身不贵，贵的是睡下再被叫醒。
+
+### v64：交接计时和时钟 vDSO
+
+M0 里虚拟机的系统调用要 52 µs，读时钟 30 µs，而交接的下限只有 2.45 µs。这一版先查清时间花在哪，再把读时钟改成不进内核。
+
+**交接计时**（补丁 0019，`/proc/umlstat`）
+
+- 内核这一侧和客户进程（stub）这一侧各记一份计数：自旋了几次、自旋中等到几次、睡下几次、发了几次叫醒。
+- 各段平均耗时：
+  - 等客户程序（客户程序运行加交接）；
+  - UML 内核处理；
+  - turnstile 锁；
+  - 内存同步。
+- 读这个文件得到上面的统计。往里写命令可以改设置：
+  - `reset` 清零计数；
+  - `policy N` 换自旋策略；
+  - `spin N` 设自旋上限（微秒）。
+- 自旋策略：
+  - 0 是原来的：一次没等到就连续 16 次不自旋。
+  - 1 是新的：按最近的命中率算，命中率在 1/8 以上就一直自旋；低于 1/8 时每 8 次试一次。
+- 测速里，系统调用、读时钟、映射和解除映射、进程间往返这四项在两种策略下各跑一遍（「新自旋策略」行）。结果后面附上计数。
+
+**时钟 vDSO**（补丁 0020）
+
+- UML 的时钟源原来读宿主的 CLOCK_MONOTONIC。客户进程里没有宿主的东西，读时钟只能走系统调用。
+- 新的时钟源读 CNTVCT_EL0（用户态可读）。内核每次更新时间都把快照写进 vDSO 下面的一页，这页只读映射进每个客户进程。
+- vDSO 的 `__kernel_clock_gettime` 和 `__kernel_gettimeofday` 按快照外推，和真 arm64 的做法一样。支持这些时钟：
+  - REALTIME、MONOTONIC、BOOTTIME、MONOTONIC_RAW；
+  - 两个 COARSE。
+  其他时钟照旧走系统调用。
+- 宿主休眠：计数器在手机深睡时照走，宿主的 CLOCK_MONOTONIC 不走。时钟源减去累计的休眠时间：
+  - 内核读时钟时，如果离上次核对超过 1 秒，就和宿主时钟比一次，多出来的算休眠，加到偏移里。
+  - vDSO 遇到超过 1 秒没核对，就走系统调用，让内核先核对。所以休眠后第一次读时钟一定经过修正。
+- time-travel 模式或计数器不可读时不启用：这页标成「关」，vDSO 全走系统调用。
+
+云端核对时查出并修好两个问题，都已经并进 v64：
+- **vDSO 的读者**：时间页原来是普通读取，编译器把字段读取挪出了序号校验的循环。读者和内核的时钟节拍撞上时，会把新的基准时间和旧的周期起点混在一起，单调时钟每个节拍往回跳 4 ms。现在改成 volatile 读取，并加编译器屏障，连读 20 万次不再倒退。
+- **`/proc/umlstat`**（补丁 0021）：
+  - 内核处理时间只统计中途没被切走的交接，多出一行 `kern_blocked`，记被切走（比如 poll 睡着）的次数；
+  - stub 一侧的计数改成每次交接取走后清零。原来按每个地址空间的快照算差值，快照初始值不对。
+
+**同址模式 C0 探路**（菜单「⋮ → 同址模式探路（C0）」，不用开虚拟机；设计见 `docs/cohost.md`）
+
+在手机 App 的进程环境里，逐项验证同址模式要依赖的东西：
+
+| 项 | 内容 |
+|---|---|
+| layout | 宿主地址宽度、空闲区，能不能留出 64 GB 的内核区 |
+| shared | 数据段换成 memfd 共享映射后 clone(CLONE_FILES)：全局变量双向可见、文件句柄共用、memfd 里的代码经可写别名改了立即生效 |
+| seccomp | 按发起地址放行：本程序代码段和宿主 vDSO 放行，别处变成 SIGSYS，在本进程处理；量一次往返 |
+| thread | 不经过 pthread 的裸线程，换上自己的 TLS 块：系统调用包装、errno、时钟、信号栈都正常 |
+| fault | 本进程处理缺页（SIGSEGV 里直接 mmap memfd），每次 1 页和 16 页；和原生缺页对比 |
+| spawn | 映射了 1 GB 共享内存的进程新建宿主进程：clone(CLONE_FILES) 和 fork 各要多久 |
+| tramp | 跳板放在 ±127 MB 处，经共享 memfd 页执行 |
+
+云端 arm64 虚拟机里 7 项全部通过。
+
+### v65：同址模式第一关（C1）的前三步
+
+设计和步骤表见 `docs/cohost.md` 第 12 节。这三步都不改默认行为，你平常开机和 v64 一样。
+
+- **内核搬到高地址**（补丁 0022）：内核从 0x6000_0000 搬到 0x50_0000_0000（320 GB）。同址模式要求客户进程的地址空间在内核下面，
+  ART 要用的低 4 GB 也得留给客户。39 位地址的手机上，宿主自己的映射最低在 0x6f_b800_0000 左右，中间还隔着约 60 GB。
+  - 链接时 kallsyms 报错：UML 宿主侧的 `__thread` 变量被 nm 当成地址 0～0x28 列出来，离内核太远，32 位偏移表放不下。现在跳过这种符号（它们本来就不是内核地址）。
+- **内核镜像放进共享内存**（补丁 0023，启动参数 `kimage=shared`，默认关）：开机最早把内核的代码、数据、bss 拷进 physmem 的 memfd，再原地换成共享映射。
+  以后 fork 出来的宿主进程看到的是同一份内核。开机自检：fork 出一个子进程写内核 bss，父进程必须看到。
+  - 要在 `linux_main` 里、用宿主自己的栈做：`setup_physmem` 那时已经跑在 init_task 的栈上，那个栈在镜像里，拷完再换会把栈上后写的东西弄丢。
+  - 默认关是因为换掉以后，宿主的 debuggerd 崩溃时找不到可执行文件、符号化不了。
+- **借 CPU 给另一个宿主进程**（补丁 0024，启动参数 `cohost_test=N`）：同址模式的核心动作。CPU c 停下，fork 出的宿主进程（不共享地址空间）以 CPU c 和同一个任务的身份执行内核代码，再交回。
+  - 逐次 fork：N 次，每次新 fork 一个。
+  - 进程池：fork 一次，同一个借用方借 2000 次。来回一次的耗时就是同址模式里两个进程切换的代价。
+  - 云端（glibc 版，39 位和 48 位宿主都测了）：全部以借出方的 CPU、`current` 运行，kmalloc 正常，写内核数据父进程看得到；不加 `kimage=shared` 时写不过去（对照组）。
+  - 手机版（bionic 静态链接）主线程的 errno 等在镜像 bss 里，共享以后父子共用。这个测试里父进程一直等着，应该不受影响，但要手机实测。
+- 云端回归：安卓带 `kimage=shared` 开机（结果见下）。
+- **App**：开发者选项里加了「附加内核参数」，下次开机加在内核参数最后。
+
+**请在手机上测**：⋮ → 开发者选项 → 附加内核参数，填 `kimage=shared cohost_test=20` 保存 → 开虚拟机 → 开机后 ⋮ → 复制日志，
+发我里面 `Kernel image shared` 和 `cohost_test` 开头的几行（复制整份日志也行）。测完把参数清空，恢复平常的开机方式。
+
+云端回归（带 `kimage=shared`，48 位宿主）：安卓开到和 v64 相同的探针点，zygote、surfaceflinger、servicemanager、vold、netd 都在运行
+（云端模拟太慢，两个版本都到不了 boot_completed，30 分钟后被停掉）。
+
+### v66：v65 的借 CPU 测试改用专门的宿主线程 fork
+
+v65 发出后，用一个 bionic 静态小程序在云端 39 位宿主上查了：主线程的 errno 在 libc 的 `main_thread` 结构里，就在镜像 bss 中。
+镜像共享以后，从主线程 fork 出来的进程会共用一个 errno。别的线程没有这个问题。
+
+所以借用方改成由一个专门的宿主线程（spawner）fork，每次借 CPU 时借用方自己设置 CPU 编号。
+测试多报一行：借用方的 errno 在不在内核镜像里（应该是 outside）。云端结果不变，errno 在镜像外。
+
+v65 不用测了，直接装 v66，测法和 v65 一样。
+
+### v67：在借用方里跑客户代码（C1.5a 原型）
+
+`cohost_test` 多了一项：借用方进程里放三条客户指令（在客户地址上调 getpid），本进程的 seccomp 过滤器把「客户区发出的系统调用」变成 SIGSYS，
+处理函数就在本进程里，按借来的任务调 UML 内核的系统调用表。这就是同址模式里系统调用的兜底路径。
+云端：客户代码拿到的是客户任务的 pid（1），不是宿主 pid。手机上会量出这条路径每次多少微秒（对比现在 seccomp 模式的 52 µs）。
+
+v65、v66 不用测了，装 v67，测法一样：附加内核参数 `kimage=shared cohost_test=20`，开机后复制日志，看 `cohost_test` 那几行。
+
+### v68：借用方里实现客户地址空间（C1.4 原型）
+
+`cohost_test` 再多一项：内核线程建一个新 mm，映射一页并写入客户指令（调 uname）。
+借用方遍历这个 mm 的页表，把在场的页从 physmem memfd 直接 mmap 到同一客户地址（不经 stub），然后执行客户代码。
+客户的 `svc` 通过 SIGSYS 进内核，`sys_newuname` 写的结果客户从自己的映射读得到；借用方写进客户映射的标记，内核也读得到。
+这证明「每个宿主进程直接映射自己的客户页」两边看到的是同一份内存。云端 39 位宿主通过。
+
+### v69：借用方里处理客户缺页（C1.6 原型）
+
+再多一项：客户代码先读、再写一个从没碰过的页。两次都在借用方进程里收到 SIGSEGV，处理函数按借来的任务走 UML 正常的缺页处理，
+再把新页映射进来（第二次是写时复制，覆盖旧映射），返回后客户指令重试成功。云端 39 位宿主通过。
+
+### v70：借用方里收时钟中断（C1.7 原型）
+
+再多一项：客户代码死循环，借出方每 1 ms 给借用方发一次时钟信号。每次内核都在借用方里以借来的 CPU 和任务运行，
+第 5 次改写客户的程序计数器让它跳出循环（返回 42）。投递信号、切换任务靠的就是这一步。云端 39 位、48 位宿主都通过。
+
+### v71：正式的系统调用入口（C1.5b 原型）
+
+再多一项：客户代码先把自己的 TLS 寄存器（TPIDR_EL0）指向一个没映射的地址，再调 getpid。
+入口处理函数先换回本进程的宿主 TLS（不换的话，内核读 CPU 编号就会读到客户的地址），把全部寄存器交给 UML 正式的 `handle_syscall`，
+返回时把寄存器和客户的 TLS 原样还回去。云端 39 位、48 位宿主都通过；模拟器里比最简路径只多约 10%。
+
+### v72：借用方里投递信号（C1.8 原型的一部分）
+
+再多一项：客户代码切到自己的栈，装一个 SIGUSR1 处理函数，然后给自己发信号。内核在系统调用返回前把信号帧搭在客户栈上，
+客户的处理函数运行完，用 rt_sigreturn 回到原来的位置。调试时发现宿主的信号帧会压在客户栈上、盖掉客户的信号帧，
+所以入口处理函数改成跑在每个进程自己的备用信号栈上。云端 39 位、48 位宿主都通过。
+
+### v73：一个完整的程序在同址模式下跑通（C1.9a，云端）
+
+内核照常 execve 一个静态 glibc 小程序，然后整个程序在借用进程里运行：地址空间由 UML 原有的页表同步直接映射进来，
+系统调用、缺页都在本进程里进内核，退出时把 CPU 交回。云端 39 位、48 位宿主都通过（20 次系统调用、35 次缺页，输出和退出码都对）。
+调试中找到并修了两个问题（借用进程里内核代码碰到没映射的内核内存时的嵌套缺页；被杀的借用进程拿着锁导致整机卡死），
+还确认了下一步必须改的布局问题（客户地址空间和内核 vmalloc 区重叠）。细节见 `docs/cohost.md` 的 C1 表。
+
+这一项要用到测试程序，只在云端跑（参数 `cohost_exec=1`），手机上不用加。
+
+### v74：同址布局（C1.4b）
+
+新加启动参数 `cohost_layout=1`：客户程序的地址空间整个放在内核区以下（0x50_0000_0000 以下），内核的 vmalloc 区挪进内核区，
+两者不再重叠——这是同址模式的前提。不加参数时布局和以前完全一样。云端安卓在这个布局下开机正常（各服务都起来了）。
+
+手机上请测两项（测完把附加内核参数清空）：
+
+1. 附加内核参数 `kimage=shared cohost_test=20`，开机后复制日志里 `cohost_test` 开头的所有行；
+2. 附加内核参数 `kimage=shared cohost_layout=1`，看安卓能不能照常开机到桌面，复制日志里 `Co-hosted layout` 和 `Address space` 两行。
+
+v65–v73 不用测了，装 v74。
+
+### v75：复制日志带上开机前段
+
+日志很长时「复制日志 / 分享日志」以前只给最后 10 万字，内核启动那一段（同址测试的输出就在里面）被裁掉了。
+现在复制出来的内容最前面是「关键行」（`cohost_test`、`Co-hosted layout`、`Address space`、`Kernel image shared`、panic 等，不管在日志哪里出现），
+然后是这次开机最前面的 4 万字，最后才是日志的最后部分。
+
+v74 手机结果：`kimage=shared cohost_layout=1` 开机到桌面正常（39.3 秒 boot_completed，崩溃 0，网络和画面都正常）。
+
+请装 v75，重测 `kimage=shared cohost_test=20`，复制日志发过来（最前面「==关键行==」那段就是要看的）。
+
+### v76：同址模式下切换任务（C1.10）
+
+同址模式下，一个程序在系统调用里睡着时，CPU 会交回内核进程去跑别的任务（这次是空闲任务和定时器），
+定时器到点后再把 CPU 交回程序所在的宿主进程，程序接着跑。交接用共享内存里的「唤醒字」：先自旋一小会儿，等不到再睡。
+云端 1 个、2 个虚拟 CPU 都通过（410 次跨进程切换，结果都对）；安卓在 3 个虚拟 CPU 下照常开机。
+调试中找到并修了四个问题（任务的「家」设晚了、各进程的内核 vmalloc 映射不同步、入口用的栈别的进程看不到、
+借用进程发 IPI 发不到内核进程），细节见 `docs/cohost.md` 的 C1.10 行。
+
+**这一版也能在手机上测**：测试程序 cohost-hello 已经放进 App 的 initramfs。启动参数加
+`kimage=shared cohost_layout=1 cohost_test=20 cohost_exec=2`，开机后「复制日志」，最前面的「关键行」里
+会有 `cohost_test` 和 `cohost-hello` 开头的几行：退出码、跨进程切换次数，以及「200 次 50 µs 的睡眠每次实际多久」——
+多出 50 µs 的部分就是两次跨进程切换加定时器误差。不加 `cohost_exec` 时和以前完全一样。
+
+### v77：修 v76 同址测试后开机变慢
+
+v76 手机实测：同址模式切换全部正确（410 次跨进程切换，结果都对），一次 50 µs 的睡眠实际 260 µs，
+多出来的主要是两次宿主「叫醒睡着的进程」。但那次开机 48.6 秒，比平时 35–40 秒慢：测试程序跑完后，
+内核 vmalloc 映射的同步日志还一直开着，而且内核进程的 4 个 CPU 线程各记各的进度，落后了就整段解除映射、再一页页补回。
+v77 改成按进程记进度、不重放自己做的解除、只在有借用进程活着时记日志。
+
+**测法和 v76 一样**：启动参数 `kimage=shared cohost_layout=1 cohost_test=20 cohost_exec=2`，主要看开机到桌面是不是回到 35–40 秒，
+以及关键行里的结果是否照旧正确。
+
+v77 手机结果：开机 48.0 秒，和 v76 一样，所以上面的猜测不是原因（改动本身没错，留着）。
+内核最早打印的「Calibrating delay loop」只测宿主 CPU 快慢，在任何同址代码之前：v75 3887、v76 3297、v77 2906 BogoMIPS。
+也就是说这两次手机本身慢了 15–25%（发热降频或调度到别的核），开机各阶段一起变慢，比例和 48/40 对得上。
+定论还要一次对照：手机凉下来后，同一个 v77 先用 `kimage=shared cohost_layout=1 cohost_test=20` 开一次，再加上 `cohost_exec=2` 开一次，比两次的 BogoMIPS 和开机时间。
+
+### v78：同址模式能抢占了（C1.10b）
+
+以前借用进程只要一直算、不进内核，别人就拿不回这个 CPU：同一个 CPU 上的其他任务、到点的定时器都得等它自己停下。
+发给这个 CPU 的核间中断（IPI）也会发到停着的内核线程那里，发送方可能一直等下去。v78 改了三处：
+
+- 时钟跟着 CPU 走：谁在跑这个 CPU，谁的定时器就开着，所以借用进程跑程序时也会被时钟打断、该让就让；
+- IPI 发给当前占着这个 CPU 的进程，换手时不会丢；
+- 内核内存解除映射时，通知所有 CPU 同步（相当于 TLB shootdown），不会有进程拿着旧映射读到别人的新数据。
+
+云端 1 个和 2 个虚拟 CPU 都通过：测试程序连续算 30 毫秒，同一个 CPU 上的内核线程照样能跑（以前是 0 次）。
+
+**请你这样测**：启动参数还是 `kimage=shared cohost_layout=1 cohost_test=20 cohost_exec=2`，把「==关键行==」那段发过来，主要看三行：
+
+- `C1.10b: guest spun 30 ms ...` 末尾是不是 `preempted, ok`；
+- `C1.10b: ... 0 stale (ok)`；
+- 开机到桌面正常，关键行里的 CPU 速度（BogoMIPS）和 boot_completed 时间也会显示。
+
+### v80：KernelSU LKM 在手机内核上的符号绑定修好；第一阶段卡住时自己报位置
+
+v79 用 KernelSU 修补过的 init_boot 开机，手机上卡在「vinit: 第一阶段开始」。云端（glibc 内核和手机同款 bionic 内核都试了，
+带同样的 cohost_test 参数和 SukiSU-Nova 的 kernelsu.ko）都复现不了，能一路开到 init 第二阶段。查到一个只在手机版内核上才有的问题：
+
+- 手机版内核链接 bionic，内核自己的 snprintf / sprintf / sscanf / strstr / strsep / strncasecmp / bsearch 为了不和 libc 撞名，
+  改名成 kernel_<名字>。/proc/kallsyms 里于是用原名列出的是 **libc 的那份**。ksuinit 按 kallsyms 给 kernelsu.ko 绑未定义符号，
+  结果模块里的 snprintf 等被绑到 bionic libc 上（libc 代码当内核代码跑），bsearch 干脆找不到（手机日志里的「Cannot find symbol: bsearch」）。
+- 补丁 0029：只在 bionic 版里，kallsyms 看到的名字对调——kernel_<名字> 叫回 <名字>，libc 的叫 libc_<名字>。System.map 不变。
+  云端用 v80 的手机内核 + Nova：不再有「Cannot find symbol」，第一阶段挂完全部分区、交给 init。
+
+这不一定就是卡住的原因，所以 v80 还加了：内核的挂起任务检测和软锁死检测（20 秒，只打日志），vinit 在第一阶段多报两行
+（分区列表、每个分区识别文件系统之前）。再卡的话，等 40 秒左右再复制日志，就能看到卡在哪一步、内核栈在哪。
+
+### v79：同址模式能 fork / exec / exit 了（C1.8b）
+
+v78 的手机结果：抢占、IPI、内核内存同步全部通过（30 毫秒里客户代码被打断 43 次，同 CPU 的内核线程照样跑了 24 次，
+读缓冲区 272 次没有一次读到旧数据）。开机 42.8 秒、BogoMIPS 3526：四次开机放在一起看，开机时间跟着手机当时的快慢走，
+v76/v77 变慢不是同址代码的问题。
+
+v79 让同址进程能生子进程：
+
+- fork 出的子进程有自己的宿主进程，写时复制、管道都对；
+- 子进程里 exec 换程序，旧映射整个清掉、新程序同步进来；
+- 进程退出、被信号杀死（段错误、非法指令、kill -9）都在自己的宿主进程里完成，宿主进程随后被回收；
+- 客户程序自己的段错误、非法指令会变成发给它的信号，装了处理函数就进处理函数。
+
+云端 1 个和 2 个虚拟 CPU 都通过：测试程序 fork 出 16 个子进程，16 个宿主进程全部回收，各项检查都对。
+
+**请你这样测**：启动参数还是 `kimage=shared cohost_layout=1 cohost_test=20 cohost_exec=2`，把「==关键行==」那段发过来，主要看：
+
+- `C1.8b: 16 forked children ...` 末尾是不是 `0 lost (ok)`；
+- 下面以 `cohost_test:   | cohost-hello:` 开头的几行（程序自己的输出），每行末尾是不是 `(ok)`，最后一行是 fork + exit + wait 一轮多少微秒；
+- `exit 42 (ok)`，开机到桌面正常。
+
+### v83：界面整个重写（miuix）+ 多台虚拟手机 + 一键创建
+
+- 界面换成 Compose + miuix（`bench/android/app/src/main/java/com/xycs/vmbench/ui/`），按设计稿的 18 张图：首页列表、新建两步、
+  详情（开机中 / 运行中 / 已关机）、画面、设置、KernelSU、日志、App 设置、存储、开发者选项、机制测试、使用说明。
+  运行虚拟机的部分从界面里拆出来成 `VmEngine`；每台的配置和文件在 `VmStore` / `VmConfig`。
+- **多台**：`files/vms/vm<N>/` 各一台（`config.json`、`userdata.img`、`init_boot.img`、`logs/`），系统镜像共用。同一时间只开一台。
+  「复制一台」按稀疏文件拷 /data。开机没完成就停的日志存进 `logs/fail-*.log`（留 10 份），日志页「历史」里看。
+- **老数据**：第一次打开 v83 时，原来的 /data 和 init_boot 变成一台「主力机」，导入过 GSI 的再加一台「GSI 测试机」，原来的设置跟过去。
+- **第一次打开**：欢迎页「一键创建」= 下载系统 → 建一台（原版 Android 14、官方 KernelSU）→ 开机，开机完成发通知、自动进画面。
+- **画面**：竖屏且下面有黑边时，工具条（收起 / ◁ ○ □ / 更多）放在黑边里；没有黑边时右边缘一个小把手，点开竖着的工具条（4 秒自己收起）；
+  横屏时左右两条。手机的返回 = 虚拟机的返回。「横屏」只转手机，虚拟机里的系统现在不跟着转（渲染器的大小开机时定了）。
+- 前台服务（「后台常驻通知」）让切到后台时虚拟机不容易被杀；音量键给虚拟机；截图存相册 `Pictures/虚拟安卓`；「发文件」放进虚拟机的 Download。
+- 截图测试 `UiShotTest`（Robolectric）：`./gradlew testDebugUnitTest`，图在 `app/build/ui-shots`。
