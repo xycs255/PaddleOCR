@@ -82,17 +82,45 @@ final class BootLoader {
 
   /**
    * 准备这次开机的 initrd：vinit.cpio + init_boot 的 ramdisk。init_boot 坏了（比如刷了不对的镜像）就用原厂的
-   * ramdisk 开机，分区本身不动，在日志里说明。返回给日志看的一行说明。
+   * ramdisk 开机，分区本身不动，在日志里说明。返回给日志看的说明（可能多行）。
+   *
+   * <p>修补过的 init_boot 里带着修补那时的 kernelsu.ko。App 升级换了内核以后它就和内核对不上（结构体布局变了），
+   * ksuinit 还会把版本号改成内核的硬加载，旧模块在新内核里按旧偏移读写——卡死或 panic。所以和真机上 bootloader
+   * 不一样，这里多做一步：init_boot 里的 kernelsu.ko 和 APK 里同一家的不一样，这次开机就在 initrd 里换成 APK 里的
+   * （按这个内核编的）。分区本身不改。
    */
   static String prepareInitrd(Context c, File dir, File out) throws IOException {
     byte[] rd;
     String desc;
+    byte[] tail = null;  // 不为空：init_boot 的 ramdisk 解压后的样子，加上换 kernelsu.ko 的那一段
     try {
       rd = ramdisk(initBoot(dir));
       // 原厂 ramdisk 只有一个链接，压缩后几十字节；修补过的带 ksuinit + kernelsu.ko，几百 KB 以上
       desc = rd.length > 65536
           ? String.format(java.util.Locale.ROOT, "init_boot：已修补（KernelSU LKM，ramdisk %.0f KB）", rd.length / 1024.0)
           : "init_boot：原厂";
+      if (rd.length > 65536) {
+        try {
+          byte[] cpio = unpackRamdisk(rd);
+          byte[] ko = cpioFile(cpio, "kernelsu.ko");
+          if (ko != null) {
+            String fam = indexOf(ko, "com.sukisu.nova".getBytes(StandardCharsets.US_ASCII)) >= 0 ? "nova" : "official";
+            byte[] mine = readAsset(c, "ksu/kernelsu-" + fam + ".ko");
+            if (!java.util.Arrays.equals(ko, mine)) {
+              java.io.ByteArrayOutputStream t = new java.io.ByteArrayOutputStream(cpio.length + mine.length + 1024);
+              t.write(cpio);
+              for (int i = cpio.length; i % 4 != 0; i++) t.write(0);
+              cpioEntry(t, "kernelsu.ko", 0100644, mine);
+              cpioEntry(t, "TRAILER!!!", 0, new byte[0]);
+              tail = t.toByteArray();
+              desc += "\ninit_boot 里的 kernelsu.ko 不是给这个内核编的（多半是 App 升级前修补的），"
+                  + "这次开机换成 APK 里的 kernelsu-" + fam + ".ko（分区不改）";
+            }
+          }
+        } catch (IOException e) {
+          desc += "\n没能检查 init_boot 里的 kernelsu.ko（" + e.getMessage() + "），照原样开机";
+        }
+      }
     } catch (IOException e) {
       File stock = new File(out.getPath() + ".stock");
       copyAsset(c, "init_boot.img", stock);
@@ -113,8 +141,134 @@ final class BootLoader {
         // 下一段 cpio 要从 4 字节对齐的位置开始；压缩的那段前面多几个 0 也没关系（内核跳过）
         for (long i = total; i % 4 != 0; i++) os.write(0);
       }
-      os.write(rd);
+      // 压缩的那段必须是最后一段（内核的 lz4 legacy 解压一直读到输入结束），所以换了 ko 就整段给解压后的
+      os.write(tail != null ? tail : rd);
     }
     return desc;
+  }
+
+  static byte[] readAsset(Context c, String name) throws IOException {
+    try (InputStream in = c.getAssets().open(name)) {
+      java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+      byte[] buf = new byte[1 << 16];
+      int n;
+      while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
+      return b.toByteArray();
+    }
+  }
+
+  /** init_boot 的 ramdisk 解压成 cpio：lz4 legacy（真机和 ksud 用的）、gzip，或者本来就没压缩 */
+  static byte[] unpackRamdisk(byte[] rd) throws IOException {
+    if (rd.length >= 6 && rd[0] == '0' && rd[1] == '7' && rd[2] == '0' && rd[3] == '7') return rd;
+    if (rd.length >= 2 && (rd[0] & 0xff) == 0x1f && (rd[1] & 0xff) == 0x8b) {
+      try (InputStream in = new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(rd))) {
+        java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[1 << 16];
+        int n;
+        while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
+        return b.toByteArray();
+      }
+    }
+    if (rd.length >= 4 && le32(rd, 0) == LZ4_LEGACY) return lz4Legacy(rd);
+    throw new IOException("ramdisk 的压缩格式不认识");
+  }
+
+  private static final int LZ4_LEGACY = 0x184C2102;
+
+  private static int le32(byte[] b, int o) {
+    return (b[o] & 0xff) | (b[o + 1] & 0xff) << 8 | (b[o + 2] & 0xff) << 16 | (b[o + 3] & 0xff) << 24;
+  }
+
+  /** lz4 legacy：魔数，然后一块块「4 字节压缩长度 + lz4 块」，每块解出来最多 8 MB；中间可以再出现魔数 */
+  static byte[] lz4Legacy(byte[] in) throws IOException {
+    byte[] out = new byte[in.length * 4];
+    int op = 0, ip = 4;
+    while (ip + 4 <= in.length) {
+      int n = le32(in, ip);
+      ip += 4;
+      if (n == LZ4_LEGACY) continue;
+      if (n <= 0 || ip + n > in.length) break;  // 后面是对齐用的填充
+      int end = ip + n;
+      while (ip < end) {
+        int token = in[ip++] & 0xff;
+        int lit = token >>> 4;
+        if (lit == 15) {
+          int b;
+          do { b = in[ip++] & 0xff; lit += b; } while (b == 255);
+        }
+        if (op + lit + 8 > out.length) out = java.util.Arrays.copyOf(out, Math.max(out.length * 2, op + lit + 8));
+        System.arraycopy(in, ip, out, op, lit);
+        ip += lit;
+        op += lit;
+        if (ip >= end) break;  // 最后一个序列只有字面量
+        int off = (in[ip] & 0xff) | (in[ip + 1] & 0xff) << 8;
+        ip += 2;
+        if (off == 0 || off > op) throw new IOException("lz4 数据坏了");
+        int len = token & 15;
+        if (len == 15) {
+          int b;
+          do { b = in[ip++] & 0xff; len += b; } while (b == 255);
+        }
+        len += 4;
+        if (op + len + 8 > out.length) out = java.util.Arrays.copyOf(out, Math.max(out.length * 2, op + len + 8));
+        for (int i = 0; i < len; i++, op++) out[op] = out[op - off];
+      }
+    }
+    return java.util.Arrays.copyOf(out, op);
+  }
+
+  /** newc cpio 里找一个普通文件（名字可带 ./），返回内容；没有返回 null。同名的以最后一个为准 */
+  static byte[] cpioFile(byte[] cpio, String want) throws IOException {
+    byte[] found = null;
+    int p = 0;
+    while (p + 110 <= cpio.length) {
+      if (cpio[p] != '0' || cpio[p + 1] != '7' || cpio[p + 2] != '0' || cpio[p + 3] != '7')
+        throw new IOException("cpio 格式不对");
+      int mode = hex(cpio, p + 14), size = hex(cpio, p + 54), nameSize = hex(cpio, p + 94);
+      String name = new String(cpio, p + 110, Math.max(0, nameSize - 1), StandardCharsets.UTF_8);
+      int data = (p + 110 + nameSize + 3) & ~3;
+      if (name.equals("TRAILER!!!")) {
+        // 后面可能还有一段（多段拼接）：跳过填充的 0 接着找
+        p = data;
+        while (p < cpio.length && cpio[p] == 0) p++;
+        continue;
+      }
+      if (data + size > cpio.length) throw new IOException("cpio 截断了");
+      if ((mode & 0170000) == 0100000 && (name.equals(want) || name.equals("./" + want)))
+        found = java.util.Arrays.copyOfRange(cpio, data, data + size);
+      p = (data + size + 3) & ~3;
+    }
+    return found;
+  }
+
+  private static int hex(byte[] b, int o) throws IOException {
+    int v = 0;
+    for (int i = 0; i < 8; i++) {
+      int d = Character.digit(b[o + i], 16);
+      if (d < 0) throw new IOException("cpio 头不对");
+      v = v << 4 | d;
+    }
+    return v;
+  }
+
+  static void cpioEntry(OutputStream os, String name, int mode, byte[] data) throws IOException {
+    byte[] n = (name + "\0").getBytes(StandardCharsets.UTF_8);
+    String h = String.format(java.util.Locale.ROOT, "070701%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X",
+        0, mode, 0, 0, 1, 0, data.length, 0, 0, 0, 0, n.length, 0);
+    byte[] hb = h.getBytes(StandardCharsets.US_ASCII);
+    os.write(hb);
+    os.write(n);
+    for (int i = hb.length + n.length; i % 4 != 0; i++) os.write(0);
+    os.write(data);
+    for (int i = data.length; i % 4 != 0; i++) os.write(0);
+  }
+
+  static int indexOf(byte[] hay, byte[] needle) {
+    outer:
+    for (int i = 0; i + needle.length <= hay.length; i++) {
+      for (int j = 0; j < needle.length; j++) if (hay[i + j] != needle[j]) continue outer;
+      return i;
+    }
+    return -1;
   }
 }
