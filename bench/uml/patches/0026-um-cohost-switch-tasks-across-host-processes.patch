@@ -261,7 +261,7 @@ index bb764525e..589ccc82f 100644
  	}
  	else if (current->pagefault_disabled) {
 diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
-index 87e0d37ed..06c0d9372 100644
+index 87e0d37ed..1604dde5f 100644
 --- a/arch/um/os-Linux/cohost.c
 +++ b/arch/um/os-Linux/cohost.c
 @@ -593,6 +593,22 @@ cohost_entry_handler(int sig, siginfo_t *si, void *ctx)
@@ -312,7 +312,7 @@ index 87e0d37ed..06c0d9372 100644
  	if (sigaltstack(&ss, NULL) < 0)
  		return -errno;
  	pp = mmap((void *) COHOST_PERPROC, UM_KERN_PAGE_SIZE,
-@@ -824,3 +845,259 @@ int os_cohost_sigsys_test(unsigned long guest_top, unsigned long guest_code,
+@@ -824,3 +845,287 @@ int os_cohost_sigsys_test(unsigned long guest_top, unsigned long guest_code,
  	return -ENOSYS;
  #endif
  }
@@ -465,33 +465,42 @@ index 87e0d37ed..06c0d9372 100644
 + * are not, and the "needs sync" marks are cleared by whichever process
 + * syncs first. So a process maps a kernel page it lacks on demand, when it
 + * faults on it (segv(), um_tlb_map_kernel_page()), and drops the pages
-+ * other processes unmapped before it can see the range reused: every
-+ * unmap goes into a log, and a process replays what it has not seen when
-+ * it takes a CPU and on a kernel fault. Too far behind, it drops all of
++ * other processes unmapped before it can see the range reused: while
++ * borrowers exist, every unmap goes into a log, and a process replays the
++ * other processes' entries when it takes a CPU and on a kernel fault.
++ * Where it is in the log is kept per host process, in a private page
++ * (fork copies it): the kernel process's CPU threads share one address
++ * space, and so one position. Too far behind, a process drops all of
 + * vmalloc space and maps back on demand. (Processes that hold a CPU all
 + * along, on SMP, need a shootdown here as well: still to come.)
 + */
-+#define KVM_LOG		1024
++#define KVM_LOG		4096
 +
 +extern unsigned long start_vm, end_vm;
-+static struct { unsigned long start, end; } kvm_log[KVM_LOG];
++static struct { unsigned long start, end; int pid; } kvm_log[KVM_LOG];
 +static unsigned long kvm_head;		/* unmaps ever logged */
-+static int kvm_lock, kvm_track;
-+static __thread unsigned long kvm_seen;
++static int kvm_lock;
++static int kvm_homes;			/* borrowers alive: log unmaps */
++static int kvm_ever;			/* a borrower existed: map on demand */
++static unsigned long *kvm_seen;		/* private page: per host process */
 +
 +int os_cohost_kvm_tracking(void)
 +{
-+	return kvm_track;
++	return kvm_ever;
 +}
 +
 +void os_cohost_kvm_unmapped(unsigned long start, unsigned long len)
 +{
-+	if (!kvm_track)
++	int pid;
++
++	if (!__atomic_load_n(&kvm_homes, __ATOMIC_ACQUIRE))
 +		return;
++	pid = syscall(__NR_getpid);
 +	while (__atomic_exchange_n(&kvm_lock, 1, __ATOMIC_ACQUIRE))
 +		__asm__ volatile("yield" ::: "memory");
 +	kvm_log[kvm_head % KVM_LOG].start = start;
 +	kvm_log[kvm_head % KVM_LOG].end = start + len;
++	kvm_log[kvm_head % KVM_LOG].pid = pid;
 +	__atomic_store_n(&kvm_head, kvm_head + 1, __ATOMIC_RELEASE);
 +	__atomic_store_n(&kvm_lock, 0, __ATOMIC_RELEASE);
 +}
@@ -499,24 +508,28 @@ index 87e0d37ed..06c0d9372 100644
 +static void kvm_catch_up(void)
 +{
 +	unsigned long head = __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE);
-+	unsigned long s = kvm_seen;
++	unsigned long s;
++	int me;
 +
-+	if (s == head)
++	if (!kvm_seen || *kvm_seen == head)
 +		return;
++	s = *kvm_seen;
 +	/* first, so that a fault while unmapping does not start over */
-+	kvm_seen = head;
++	*kvm_seen = head;
 +	if (head - s > KVM_LOG / 2) {
 +		syscall(__NR_munmap, start_vm, end_vm - start_vm);
 +		return;
 +	}
++	me = syscall(__NR_getpid);
 +	for (; s != head; s++)
-+		syscall(__NR_munmap, kvm_log[s % KVM_LOG].start,
-+			kvm_log[s % KVM_LOG].end - kvm_log[s % KVM_LOG].start);
++		if (kvm_log[s % KVM_LOG].pid != me)
++			syscall(__NR_munmap, kvm_log[s % KVM_LOG].start,
++				kvm_log[s % KVM_LOG].end - kvm_log[s % KVM_LOG].start);
 +}
 +
 +void os_cohost_kvm_catch_up(void)
 +{
-+	if (kvm_track)
++	if (kvm_ever)
 +		kvm_catch_up();
 +}
 +
@@ -560,16 +573,31 @@ index 87e0d37ed..06c0d9372 100644
 +	volatile long pid = -1;
 +	int status;
 +
-+	kvm_track = 1;
++	if (!kvm_seen) {
++		/* before any borrower is forked: they all get their own copy */
++		void *p = mmap(NULL, UM_KERN_PAGE_SIZE, PROT_READ | PROT_WRITE,
++			       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++
++		if (p == MAP_FAILED)
++			return -errno;
++		kvm_seen = p;
++		*kvm_seen = __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE);
++	}
++	kvm_ever = 1;
++	__atomic_add_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
 +	if (UML_SETJMP(&back) == 0) {
 +		home->wake = 0;
 +		cpu_home[cpu].wake = 0;
 +		pid = cohost_spawn(stack_top, home_borrower, &l);
-+		if (pid < 0)
++		if (pid < 0) {
++			__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
 +			return (int) pid;
++		}
 +		cohost_park(&cpu_home[cpu]);
 +	}
 +	syscall(__NR_wait4, pid, &status, __WALL, NULL);
++	__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
++	kvm_catch_up();		/* what the borrower unmapped */
 +	return 0;
 +}
 diff --git a/arch/um/os-Linux/smp.c b/arch/um/os-Linux/smp.c
