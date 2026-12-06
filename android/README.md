@@ -723,6 +723,20 @@ v77 手机结果：开机 48.0 秒，和 v76 一样，所以上面的猜测不�
 - `C1.10b: ... 0 stale (ok)`；
 - 开机到桌面正常，关键行里的 CPU 速度（BogoMIPS）和 boot_completed 时间也会显示。
 
+### v80：KernelSU LKM 在手机内核上的符号绑定修好；第一阶段卡住时自己报位置
+
+v79 用 KernelSU 修补过的 init_boot 开机，手机上卡在「vinit: 第一阶段开始」。云端（glibc 内核和手机同款 bionic 内核都试了，
+带同样的 cohost_test 参数和 SukiSU-Nova 的 kernelsu.ko）都复现不了，能一路开到 init 第二阶段。查到一个只在手机版内核上才有的问题：
+
+- 手机版内核链接 bionic，内核自己的 snprintf / sprintf / sscanf / strstr / strsep / strncasecmp / bsearch 为了不和 libc 撞名，
+  改名成 kernel_<名字>。/proc/kallsyms 里于是用原名列出的是 **libc 的那份**。ksuinit 按 kallsyms 给 kernelsu.ko 绑未定义符号，
+  结果模块里的 snprintf 等被绑到 bionic libc 上（libc 代码当内核代码跑），bsearch 干脆找不到（手机日志里的「Cannot find symbol: bsearch」）。
+- 补丁 0029：只在 bionic 版里，kallsyms 看到的名字对调——kernel_<名字> 叫回 <名字>，libc 的叫 libc_<名字>。System.map 不变。
+  云端用 v80 的手机内核 + Nova：不再有「Cannot find symbol」，第一阶段挂完全部分区、交给 init。
+
+这不一定就是卡住的原因，所以 v80 还加了：内核的挂起任务检测和软锁死检测（20 秒，只打日志），vinit 在第一阶段多报两行
+（分区列表、每个分区识别文件系统之前）。再卡的话，等 40 秒左右再复制日志，就能看到卡在哪一步、内核栈在哪。
+
 ### v79：同址模式能 fork / exec / exit 了（C1.8b）
 
 v78 的手机结果：抢占、IPI、内核内存同步全部通过（30 毫秒里客户代码被打断 43 次，同 CPU 的内核线程照样跑了 24 次，
