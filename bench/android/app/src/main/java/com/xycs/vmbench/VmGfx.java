@@ -95,6 +95,11 @@ final class VmGfx {
     if (loaded) setSurfaceNative(s, width, height);
   }
 
+  /** 只在当前用的还是这个 surface 时断开（换页时新画面可能已经先接上了） */
+  static synchronized void releaseSurface(Surface s) {
+    if (surface == s) setSurface(null, 0, 0);
+  }
+
   /** 往虚拟机触摸屏送 count 个 evdev 事件（每个 3 个 int：type, code, value）。没连上时返回 false。 */
   static boolean input(int[] events, int count) {
     return loaded && count > 0 && inputNative(events, count) == 0;

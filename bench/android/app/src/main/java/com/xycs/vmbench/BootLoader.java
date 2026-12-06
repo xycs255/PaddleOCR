@@ -80,6 +80,21 @@ final class BootLoader {
     }
   }
 
+  /** boot 镜像实际有内容的长度（头 + kernel + ramdisk + v4 签名，各按页对齐）；认不出就是整个文件 */
+  static long usedLength(File img) throws IOException {
+    try (RandomAccessFile r = new RandomAccessFile(img, "r")) {
+      byte[] h = new byte[PAGE];
+      r.readFully(h);
+      ByteBuffer b = ByteBuffer.wrap(h).order(ByteOrder.LITTLE_ENDIAN);
+      if (!new String(h, 0, 8, StandardCharsets.US_ASCII).equals("ANDROID!") || b.getInt(40) < 3) return r.length();
+      long n = PAGE;
+      n += ((b.getInt(8) & 0xFFFFFFFFL) + PAGE - 1) / PAGE * PAGE;
+      n += ((b.getInt(12) & 0xFFFFFFFFL) + PAGE - 1) / PAGE * PAGE;
+      if (b.getInt(40) >= 4) n += ((b.getInt(1580) & 0xFFFFFFFFL) + PAGE - 1) / PAGE * PAGE;
+      return Math.min(n, r.length());
+    }
+  }
+
   /**
    * 准备这次开机的 initrd：vinit.cpio + init_boot 的 ramdisk。init_boot 坏了（比如刷了不对的镜像）就用原厂的
    * ramdisk 开机，分区本身不动，在日志里说明。返回给日志看的说明（可能多行）。
@@ -261,6 +276,88 @@ final class BootLoader {
     for (int i = hb.length + n.length; i % 4 != 0; i++) os.write(0);
     os.write(data);
     for (int i = data.length; i % 4 != 0; i++) os.write(0);
+  }
+
+  /**
+   * App 自己修补 init_boot（和 ksud boot-patch 的 LKM 修补一样，不用进管理器）：/init 改名 /init.real，
+   * 放进 ksuinit 和 kernelsu.ko。总是从原厂镜像改，不会叠着修补。ksuinit 是 KernelSU 源码里的 userspace/ksuinit
+   * 静态编译的（android/kernel/ksu/build-ksuinit.sh），每家一个。
+   */
+  static void patchKsu(Context c, File dir, String family) throws IOException {
+    byte[] img = patchedImage(readAsset(c, "init_boot.img"), readAsset(c, "ksu/ksuinit-" + family),
+        readAsset(c, "ksu/kernelsu-" + family + ".ko"));
+    File f = initBoot(dir);
+    File tmp = new File(f.getPath() + ".tmp");
+    try (RandomAccessFile r = new RandomAccessFile(tmp, "rw")) {
+      r.setLength(0);
+      r.write(img);
+      r.setLength(INIT_BOOT_BYTES);
+    }
+    if (!tmp.renameTo(f)) throw new IOException("写不了 " + f);
+  }
+
+  static boolean canPatch(Context c, String family) {
+    try {
+      String[] a = c.getAssets().list("ksu");
+      return a != null && java.util.Arrays.asList(a).contains("ksuinit-" + family);
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
+  /** 修补后的 boot 镜像：头沿用原来的（只改 ramdisk 大小），ramdisk 用不压缩的 cpio */
+  static byte[] patchedImage(byte[] base, byte[] ksuinit, byte[] ko) throws IOException {
+    if (base.length < PAGE || !new String(base, 0, 8, StandardCharsets.US_ASCII).equals("ANDROID!"))
+      throw new IOException("原厂 init_boot 不是安卓 boot 镜像");
+    ByteBuffer h = ByteBuffer.wrap(base).order(ByteOrder.LITTLE_ENDIAN);
+    long kernelSize = h.getInt(8) & 0xFFFFFFFFL, ramdiskSize = h.getInt(12) & 0xFFFFFFFFL;
+    if (h.getInt(40) < 3 || kernelSize != 0) throw new IOException("原厂 init_boot 的格式不对");
+    byte[] cpio = unpackRamdisk(java.util.Arrays.copyOfRange(base, PAGE, (int) (PAGE + ramdiskSize)));
+    java.io.ByteArrayOutputStream rd = new java.io.ByteArrayOutputStream(cpio.length + ksuinit.length + ko.length + 4096);
+    for (Object[] e : cpioEntries(cpio)) {
+      String name = (String) e[0];
+      String bare = name.startsWith("./") ? name.substring(2) : name;
+      if (bare.equals("init.real") || bare.equals("kernelsu.ko")) continue;
+      cpioEntry(rd, bare.equals("init") ? "init.real" : name, (Integer) e[1], (byte[]) e[2]);
+    }
+    cpioEntry(rd, "init", 0100755, ksuinit);
+    cpioEntry(rd, "kernelsu.ko", 0100644, ko);
+    cpioEntry(rd, "TRAILER!!!", 0, new byte[0]);
+    byte[] r = rd.toByteArray();
+    byte[] out = new byte[PAGE + (r.length + PAGE - 1) / PAGE * PAGE];
+    System.arraycopy(base, 0, out, 0, PAGE);
+    ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).putInt(12, r.length);
+    System.arraycopy(r, 0, out, PAGE, r.length);
+    return out;
+  }
+
+  /** init_boot 里是不是修补过（ramdisk 里有 kernelsu.ko），是哪一家：official / nova；原厂返回 null */
+  static String patchedFamily(File dir) {
+    try {
+      byte[] ko = cpioFile(unpackRamdisk(ramdisk(initBoot(dir))), "kernelsu.ko");
+      if (ko == null) return null;
+      return indexOf(ko, "com.sukisu.nova".getBytes(StandardCharsets.US_ASCII)) >= 0 ? "nova" : "official";
+    } catch (IOException e) {
+      return null;
+    }
+  }
+
+  /** newc cpio 的全部条目：{名字, mode, 内容}（链接的内容是目标路径） */
+  static java.util.List<Object[]> cpioEntries(byte[] cpio) throws IOException {
+    java.util.List<Object[]> out = new java.util.ArrayList<>();
+    int p = 0;
+    while (p + 110 <= cpio.length) {
+      if (cpio[p] != '0' || cpio[p + 1] != '7' || cpio[p + 2] != '0' || cpio[p + 3] != '7')
+        throw new IOException("cpio 格式不对");
+      int mode = hex(cpio, p + 14), size = hex(cpio, p + 54), nameSize = hex(cpio, p + 94);
+      String name = new String(cpio, p + 110, Math.max(0, nameSize - 1), StandardCharsets.UTF_8);
+      int data = (p + 110 + nameSize + 3) & ~3;
+      if (name.equals("TRAILER!!!")) break;
+      if (data + size > cpio.length) throw new IOException("cpio 截断了");
+      out.add(new Object[] {name, mode, java.util.Arrays.copyOfRange(cpio, data, data + size)});
+      p = (data + size + 3) & ~3;
+    }
+    return out;
   }
 
   static int indexOf(byte[] hay, byte[] needle) {

@@ -12,13 +12,13 @@ import android.view.SurfaceView;
  * <p>手指触摸换成 Linux 多点触控 B 协议的 evdev 事件（坐标缩放到 0..32767），经渲染器的连接送到
  * 虚拟机内核的 vmgfx-touch 触摸屏设备（bench/uml/patches/0004）。
  */
-final class VmScreen extends SurfaceView implements SurfaceHolder.Callback {
+public final class VmScreen extends SurfaceView implements SurfaceHolder.Callback {
   private final int guestWidth, guestHeight;
 
   // linux/input-event-codes.h
   static final int EV_SYN = 0, EV_KEY = 1, EV_ABS = 3, SYN_REPORT = 0, BTN_TOUCH = 0x14a;
-  static final int KEY_BACK = 158, KEY_HOMEPAGE = 172, KEY_APPSELECT = 580, KEY_POWER = 116;
-  static final int KEY_VOLUMEDOWN = 114, KEY_VOLUMEUP = 115;
+  public static final int KEY_BACK = 158, KEY_HOMEPAGE = 172, KEY_APPSELECT = 580, KEY_POWER = 116;
+  public static final int KEY_VOLUMEDOWN = 114, KEY_VOLUMEUP = 115;
   private static final int ABS_MT_SLOT = 0x2f, ABS_MT_POSITION_X = 0x35, ABS_MT_POSITION_Y = 0x36,
       ABS_MT_TRACKING_ID = 0x39;
   private static final int SLOTS = 10, MAX = 32767;
@@ -27,7 +27,7 @@ final class VmScreen extends SurfaceView implements SurfaceHolder.Callback {
   private int nextTrackingId;
   private int down;  // 正按着的手指数
 
-  VmScreen(Context context, int guestWidth, int guestHeight) {
+  public VmScreen(Context context, int guestWidth, int guestHeight) {
     super(context);
     this.guestWidth = guestWidth;
     this.guestHeight = guestHeight;
@@ -136,13 +136,13 @@ final class VmScreen extends SurfaceView implements SurfaceHolder.Callback {
   }
 
   /** 按一下虚拟机的按键（返回、主页、最近任务、电源）。 */
-  static void pressKey(int code) {
+  public static void pressKey(int code) {
     int[] k = {EV_KEY, code, 1, EV_SYN, SYN_REPORT, 0, EV_KEY, code, 0, EV_SYN, SYN_REPORT, 0};
     VmGfx.input(k, 4);
   }
 
   /** 按下或松开一个键（手机的音量键直接转给虚拟机，见 AndroidVmActivity.dispatchKeyEvent）。 */
-  static void key(int code, boolean down) {
+  public static void key(int code, boolean down) {
     int[] k = {EV_KEY, code, down ? 1 : 0, EV_SYN, SYN_REPORT, 0};
     VmGfx.input(k, 2);
   }
@@ -158,6 +158,6 @@ final class VmScreen extends SurfaceView implements SurfaceHolder.Callback {
   @Override
   public void surfaceDestroyed(SurfaceHolder holder) {
     // 返回之前渲染器必须已经放开这个 surface
-    VmGfx.setSurface(null, 0, 0);
+    VmGfx.releaseSurface(holder.getSurface());
   }
 }

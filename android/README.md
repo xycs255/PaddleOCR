@@ -288,6 +288,14 @@ KernelPatch 原本是贴在真 arm64 内核镜像上的。这里把它不依赖 
 - **重启**（`bench/uml/patches/0015`）：UML 重启时原本原地重新执行自己（用同一个 initrd 文件），刷完 init_boot 不生效。
   内核参数 `reboot_exit` 让它改成退出码 99，App 重新读 init_boot 再开机（连续 3 次开机不到 2 分钟就重启则停下）。
 
+- **App 自己修补**（v83 起）：新建虚拟手机时选了 KernelSU，App 在关机状态下直接改 init_boot，和 ksud 的 LKM 修补结果一样：
+  `/init` → `/init.real`，放进 `/init`（ksuinit，0755）和 `/kernelsu.ko`（0644）。ramdisk 写成不压缩的 newc cpio，
+  头页从原厂镜像拷、只改 ramdisk 大小（`BootLoader.patchKsu`）。ksuinit 是 KernelSU 仓库 `userspace/ksuinit` 的 Rust 程序，
+  `kernel/ksu/build-ksuinit.sh` 编成 aarch64 musl 静态（NDK 30 的 libc.a 自带一份 Rust std，链接会重复，所以不用 android 目标），
+  每家一个放进 APK。单元测试 `BootLoaderPatchTest` 检查结构；云端用 `INIT_BOOT=.work/init_boot-apppatch.img tools/qemu-test.sh ...`
+  开机：`ksuinit: Hello, KernelSU!` → `KernelSU: welcome ... me.weishu.kernelsu` → `init is init.real` → `vinit: 第一阶段开始`。
+  管理器 App 还是要自己用「导入 APK」装。
+
 管理器的「直接安装」：ksud 判断 GKI 用的是版本号（第三位要大于 5，还要带 `-androidNN`），
 所以内核版本写成 GKI 的格式 `7.2.99-rc4-android14-vm`，直接安装就能用（云端验证过官方和 Nova 两家）。
 App 的「一键安装」（在虚拟机里用管理器自带的 ksud `boot-patch -b /dev/block/by-name/init_boot --flash -m <kernelsu.ko>`）也还在。
@@ -765,3 +773,16 @@ v79 让同址进程能生子进程：
 - 下面以 `cohost_test:   | cohost-hello:` 开头的几行（程序自己的输出），每行末尾是不是 `(ok)`，最后一行是 fork + exit + wait 一轮多少微秒；
 - `exit 42 (ok)`，开机到桌面正常。
 
+### v83：界面整个重写（miuix）+ 多台虚拟手机 + 一键创建
+
+- 界面换成 Compose + miuix（`bench/android/app/src/main/java/com/xycs/vmbench/ui/`），按设计稿的 18 张图：首页列表、新建两步、
+  详情（开机中 / 运行中 / 已关机）、画面、设置、KernelSU、日志、App 设置、存储、开发者选项、机制测试、使用说明。
+  运行虚拟机的部分从界面里拆出来成 `VmEngine`；每台的配置和文件在 `VmStore` / `VmConfig`。
+- **多台**：`files/vms/vm<N>/` 各一台（`config.json`、`userdata.img`、`init_boot.img`、`logs/`），系统镜像共用。同一时间只开一台。
+  「复制一台」按稀疏文件拷 /data。开机没完成就停的日志存进 `logs/fail-*.log`（留 10 份），日志页「历史」里看。
+- **老数据**：第一次打开 v83 时，原来的 /data 和 init_boot 变成一台「主力机」，导入过 GSI 的再加一台「GSI 测试机」，原来的设置跟过去。
+- **第一次打开**：欢迎页「一键创建」= 下载系统 → 建一台（原版 Android 14、官方 KernelSU）→ 开机，开机完成发通知、自动进画面。
+- **画面**：竖屏且下面有黑边时，工具条（收起 / ◁ ○ □ / 更多）放在黑边里；没有黑边时右边缘一个小把手，点开竖着的工具条（4 秒自己收起）；
+  横屏时左右两条。手机的返回 = 虚拟机的返回。「横屏」只转手机，虚拟机里的系统现在不跟着转（渲染器的大小开机时定了）。
+- 前台服务（「后台常驻通知」）让切到后台时虚拟机不容易被杀；音量键给虚拟机；截图存相册 `Pictures/虚拟安卓`；「发文件」放进虚拟机的 Download。
+- 截图测试 `UiShotTest`（Robolectric）：`./gradlew testDebugUnitTest`，图在 `app/build/ui-shots`。

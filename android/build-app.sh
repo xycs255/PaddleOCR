@@ -10,6 +10,7 @@
 #   app/src/uml/assets/init_boot.img                 原厂 init_boot（ramdisk 里只有 /init → vinit，见 vinit/mkstock.sh）
 #   app/src/uml/assets/ksu/kernelsu-<家族>.ko         各家 KernelSU 的 LKM（官方、SukiSU Nova），按这个内核编的
 #   app/src/uml/assets/ksu/demo-*.kpm                 KernelPatch 的示例 KPM
+#   app/src/uml/assets/ksu/ksuinit-<家族>             各家的 ksuinit（App 自己修补 init_boot 用）
 # 系统镜像不打包：App 里从 Google 官方地址下载后在手机上拆。
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -23,6 +24,7 @@ KSU=lkm "$HERE/kernel/build.sh" bionic
 cp "$HERE/.work/linux-android-bionic-lkm" "$APP/jniLibs/arm64-v8a/libumlandroid.so"
 rm -rf "$APP/assets/ksu" && mkdir -p "$APP/assets/ksu"
 cp "$HERE/.work/ksu-bionic/"kernelsu-*.ko "$APP/assets/ksu/"
+"$HERE/kernel/ksu/build-ksuinit.sh" "$APP/assets/ksu"
 # KernelPatch 自带的示例 KPM（和内核里的 KP 同一个提交，见 kernel/kp/build-blob.sh），给 SukiSU 管理器试加载
 "$HERE/kernel/kp/build-demos.sh" "$APP/assets/ksu"
 

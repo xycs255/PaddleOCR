@@ -30,7 +30,7 @@ import java.util.zip.ZipInputStream;
  * 按元数据把每个分区的数据段写成单独的镜像文件，system.img 本身（1.6 GB）不落盘。
  * 格式见 AOSP system/core/fs_mgr/liblp/include/liblp/metadata_format.h，和 android/tools/lpunpack.py 一致。
  */
-final class AndroidImage {
+public final class AndroidImage {
   static final String URL = "https://dl.google.com/android/repository/sys-img/android/arm64-v8a-34_r04.zip";
   static final long ZIP_SIZE = 705115396L;
   static final String ZIP_SHA1 = "d9f2011131919abe952814e041f16f317242c3fa";
@@ -76,6 +76,20 @@ final class AndroidImage {
     if (!zip.delete()) zip.deleteOnExit();
   }
 
+  /** 「暂停」：下载循环看到就停（已下的部分留着，下次接着下） */
+  static volatile boolean pause;
+
+  /** 已经下了多少（暂停后显示用） */
+  long downloaded() {
+    File zip = new File(dir, "image.zip");
+    return zip.exists() ? zip.length() : 0;
+  }
+
+  /** 取消：删掉下了一半的 zip */
+  void discardPartial() {
+    new File(dir, "image.zip").delete();
+  }
+
   private static void download(File zip, Progress pr) throws IOException {
     long have = zip.length();
     if (have == ZIP_SIZE) return;
@@ -97,6 +111,7 @@ final class AndroidImage {
       int n;
       long last = 0;
       while ((n = in.read(buf)) > 0) {
+        if (pause) throw new IOException("已暂停");
         out.write(buf, 0, n);
         have += n;
         if (have - last > (4 << 20)) {

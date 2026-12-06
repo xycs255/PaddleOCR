@@ -3,7 +3,10 @@
 
 import java.util.Properties
 
-plugins { id("com.android.application") }
+plugins {
+  id("com.android.application")
+  id("org.jetbrains.kotlin.plugin.compose")
+}
 
 val sdkDir: String =
   System.getenv("ANDROID_HOME")
@@ -35,8 +38,8 @@ android {
     applicationId = "com.xycs.vmbench"
     minSdk = 23
     targetSdk = 36
-    versionCode = 82
-    versionName = "82"
+    versionCode = 83
+    versionName = "83"
     ndk { abiFilters += "arm64-v8a" }
   }
 
@@ -52,6 +55,8 @@ android {
   // 解压到 nativeLibraryDir，才能当程序执行
   packaging { jniLibs { useLegacyPackaging = true } }
 
+  buildFeatures { compose = true }
+
   lint { checkReleaseBuilds = false }
 
   testOptions { unitTests { isIncludeAndroidResources = true } }
@@ -62,6 +67,9 @@ android {
 // 导入系统镜像时解 .xz（GSI 常见的压缩格式；安卓自带 zip 和 gzip，没有 xz）
 dependencies {
   implementation("org.tukaani:xz:1.10")
+  // 界面（v83 起）：Compose + miuix（HyperOS 风格的组件库）
+  implementation("top.yukonga.miuix.kmp:miuix-android:0.8.8")
+  implementation("androidx.activity:activity-compose:1.12.2")
   // 界面截图测试（Robolectric 原生绘图，云端没有能跑 arm64 安卓的模拟器）：./gradlew testDebugUnitTest，图在 app/build/ui-shots
   testImplementation("junit:junit:4.13.2")
   testImplementation("org.robolectric:robolectric:4.16.1")
