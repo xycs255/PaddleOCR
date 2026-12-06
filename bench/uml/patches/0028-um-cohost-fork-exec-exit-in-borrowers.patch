@@ -275,7 +275,7 @@ index 8418548e1..dd54854e1 100644
 +		atomic_inc(&cx_reaped);
 +	}
 +	if (again)
-+		schedule_delayed_work(&cx_reap_work, 1);
++		queue_delayed_work(system_dfl_wq, &cx_reap_work, 1);
 +}
 +
 +void arch_release_task_struct(struct task_struct *tsk)
@@ -286,7 +286,7 @@ index 8418548e1..dd54854e1 100644
 +		return;
 +	tsk->thread.cohost_child = NULL;
 +	llist_add(&c->dead, &cx_dead);
-+	mod_delayed_work(system_wq, &cx_reap_work, 0);
++	mod_delayed_work(system_dfl_wq, &cx_reap_work, 0);
 +}
 +
  static int cohost_exec_thread(void *p)
