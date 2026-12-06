@@ -1,0 +1,33 @@
+diff --git a/scripts/link-vmlinux.sh b/scripts/link-vmlinux.sh
+index 957adaefd..bb6c029f3 100755
+--- a/scripts/link-vmlinux.sh
++++ b/scripts/link-vmlinux.sh
+@@ -222,8 +222,27 @@ kallsyms()
+ 		kallsymopt="${kallsymopt} --pc-relative"
+ 	fi
+ 
++	# UML linked against bionic (UM_REDEF_SYMS, see vmlinux_link): the
++	# kernel's own snprintf, strstr, bsearch, ... are kernel_<name> in
++	# the symbol table, and the plain names belong to libc's copies.
++	# /proc/kallsyms has to answer with the kernel's. Module loaders
++	# that bind a module's undefined symbols through kallsyms before
++	# init_module (KernelSU's ksuinit and ksud) otherwise point the
++	# module's snprintf at libc's -- libc code running as kernel code --
++	# and find no bsearch at all. So swap the names in what kallsyms
++	# sees: kernel_<name> -> <name>, libc's <name> -> libc_<name>.
++	# System.map keeps the names the linker used.
++	local syms="${1}"
++	if [ -n "${UM_REDEF_SYMS}" ] && [ -s .tmp_um_redef_syms ]; then
++		syms="${1}.um"
++		awk 'NR == FNR { k[$2] = $1; l[$1] = 1; next }
++		     $3 in k { $3 = k[$3]; print; next }
++		     $3 in l { $3 = "libc_" $3 }
++		     { print }' .tmp_um_redef_syms "${1}" > "${syms}"
++	fi
++
+ 	info KSYMS "${2}.S"
+-	scripts/kallsyms ${kallsymopt} "${1}" > "${2}.S"
++	scripts/kallsyms ${kallsymopt} "${syms}" > "${2}.S"
+ 
+ 	info AS "${2}.o"
+ 	${CC} ${NOSTDINC_FLAGS} ${LINUXINCLUDE} ${KBUILD_CPPFLAGS} \

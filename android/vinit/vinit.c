@@ -282,6 +282,7 @@ int main(void) {
 
     char disks[512] = "system,vendor,product,system_ext,system_dlkm,userdata";
     cmdline_get("vm.disks", disks, sizeof disks);
+    say("分区：%s", disks);
 
     // 1. 挂分区：第一个是根
     mkdir(NEWROOT, 0755);
@@ -300,6 +301,7 @@ int main(void) {
         if (!strcmp(name, "init_boot") || !strcmp(name, "boot") || !strcmp(name, "misc")) continue;
         if (idx == 0) snprintf(dst, sizeof dst, "%s", NEWROOT);
         else snprintf(dst, sizeof dst, NEWROOT "/%s", name);
+        say("识别 %s（%s）的文件系统", name, dev);
         const char *type = detect_fs(dev);
         unsigned long flags = MS_RDONLY;
         if (!strcmp(name, "metadata")) flags = MS_NOATIME | MS_NOSUID | MS_NODEV;
