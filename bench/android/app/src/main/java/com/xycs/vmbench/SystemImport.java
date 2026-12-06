@@ -26,8 +26,8 @@ import java.util.zip.ZipInputStream;
  * 一个通用的 system 配各家设备自己的 vendor）。GSI 的 system 里已经包含 product 和 system_ext
  * （根目录下 /product → /system/product 的链接），所以不再挂这两个盘。
  *
- * <p>认得的格式（可以套着来，比如 zip 里的 system.img.xz）：zip（取 system.img）、gzip、xz、
- * 安卓稀疏镜像（img2simg 的格式），最里面要是 ext4 / erofs / f2fs 文件系统。全零的 4 KB 块不写，
+ * <p>认得的格式（可以套着来，比如 zip 里的 system.img.xz）：zip / tar / 7z（取 system.img）、gzip、xz、
+ * lz4、bzip2、安卓稀疏镜像（img2simg 的格式），最里面要是 ext4 / erofs / f2fs 文件系统。全零的 4 KB 块不写，
  * 输出是稀疏文件，实际占用接近镜像里的数据量。
  *
  * <p>导入的系统用自己的 /data（userdata.img），和原版的分开：同一份 /data 换着系统用，
@@ -62,7 +62,7 @@ final class SystemImport {
     String s = info();
     int i = s.indexOf('（');
     if (i > 0) s = s.substring(0, i);
-    s = s.replaceAll("(?i)(\\.(img|zip|xz|gz|sparse))+$", "");
+    s = s.replaceAll("(?i)(\\.(img|zip|7z|tar|xz|gz|lz4|bz2|sparse))+$", "");
     return s.isEmpty() ? "导入的系统 " + id() : s;
   }
 
@@ -97,6 +97,14 @@ final class SystemImport {
    * /data 也一起清掉（换了系统，旧数据对不上）。返回一行说明。
    */
   String importFrom(InputStream in, String name, long size, Progress pr) throws IOException {
+    return importFrom(in, name, size, pr, null);
+  }
+
+  /** 7z 只能随机读：seek 是同一个文件的通道（读不到就是 null，碰到 7z 报错） */
+  String importFrom(InputStream in, String name, long size, Progress pr, java.nio.channels.FileChannel seek)
+      throws IOException {
+    this.seek = seek;
+    this.pr = pr;
     if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("建不了目录 " + dir);
     File tmp = new File(dir, "system.img.part");
     tmp.delete();
@@ -121,6 +129,9 @@ final class SystemImport {
 
   // ---- 按文件头一层层拆 ----
 
+  private java.nio.channels.FileChannel seek;
+  private Progress pr;
+
   private static final int PEEK = 4096;
 
   private String unpack(BufferedInputStream in, File out, String name, int depth) throws IOException {
@@ -139,9 +150,23 @@ final class SystemImport {
       return checkFs(out);
     }
     if (n >= 4 && (h[0] & 0xff) == 0x04 && (h[1] & 0xff) == 0x22 && (h[2] & 0xff) == 0x4d && (h[3] & 0xff) == 0x18)
-      throw new IOException("是 lz4 压缩的，App 还不会解，请先在电脑上解压成 .img");
-    if (n >= 6 && h[0] == '7' && h[1] == 'z' && (h[2] & 0xff) == 0xbc && (h[3] & 0xff) == 0xaf)
-      throw new IOException("是 7z 压缩包，App 不会解，请先解压出 system.img");
+      return unpack(new BufferedInputStream(
+          new org.apache.commons.compress.compressors.lz4.FramedLZ4CompressorInputStream(in, true), 1 << 16),
+          out, name, depth + 1);
+    if (n >= 4 && le32(h, 0) == 0x184c2102)
+      throw new IOException("是老格式的 lz4（lz4 -l），App 不会解，请先在电脑上解压成 .img");
+    if (n >= 4 && h[0] == 'B' && h[1] == 'Z' && h[2] == 'h' && h[3] >= '1' && h[3] <= '9')
+      return unpack(new BufferedInputStream(
+          new org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream(in, true), 1 << 16),
+          out, name, depth + 1);
+    if (n >= 4 && (h[0] & 0xff) == 0x28 && (h[1] & 0xff) == 0xb5 && (h[2] & 0xff) == 0x2f && (h[3] & 0xff) == 0xfd)
+      throw new IOException("是 zstd 压缩的，App 还不会解，请先在电脑上解压成 .img");
+    if (n >= 6 && h[0] == '7' && h[1] == 'z' && (h[2] & 0xff) == 0xbc && (h[3] & 0xff) == 0xaf) {
+      if (depth == 0 && seek != null) return from7z(seek, out, depth);
+      throw new IOException("是套在别的压缩包里的 7z，App 不会解，请先解压出 system.img 或 7z 本身再导入");
+    }
+    if (n >= 262 && h[257] == 'u' && h[258] == 's' && h[259] == 't' && h[260] == 'a' && h[261] == 'r')
+      return fromTar(in, out, depth);
     if (n >= 4 && h[0] == 'R' && h[1] == 'a' && h[2] == 'r' && h[3] == '!')
       throw new IOException("是 rar 压缩包，App 不会解，请先解压出 system.img");
     String fs = fsType(h, n);
@@ -152,7 +177,7 @@ final class SystemImport {
     if (isSuper(in))
       throw new IOException("这是 super（动态分区）镜像，不是单独的 system 镜像。现在只支持导入 system.img（GSI）");
     throw new IOException("认不出「" + name + "」的格式（开头 " + hex(h, 0, Math.min(n, 8)) + "）。"
-        + "支持：system.img（ext4 / erofs）、安卓稀疏镜像、以及它们的 .zip / .gz / .xz");
+        + "支持：system.img（ext4 / erofs）、安卓稀疏镜像、以及它们的 .zip / .7z / .tar / .gz / .xz / .lz4 / .bz2");
   }
 
   /** super 镜像：偏移 4096 处是动态分区的几何信息（liblp 的 LP_METADATA_GEOMETRY_MAGIC） */
@@ -178,16 +203,74 @@ final class SystemImport {
     ZipEntry e;
     while ((e = z.getNextEntry()) != null) {
       String full = e.getName();
-      String base = full.substring(full.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
       names.add(full);
-      if (e.isDirectory()) continue;
-      boolean sys = base.matches("system(_a)?\\.img(\\.(xz|gz|sparse))?") || base.matches("system(_a)?(\\.sparse)?\\.img");
-      String stem = base.replaceAll("\\.(xz|gz)$", "").replaceAll("(\\.sparse)?\\.img$", "");
-      boolean anyImg = base.matches(".*\\.img(\\.(xz|gz))?") && !stem.matches(NOT_SYSTEM) && e.getSize() != 0
-          && (e.getSize() < 0 || e.getSize() > (64L << 20));
-      if (sys || anyImg) return unpack(new BufferedInputStream(z, 1 << 16), out, full, depth + 1);
+      if (!e.isDirectory() && looksLikeSystem(full, e.getSize()))
+        return unpack(new BufferedInputStream(z, 1 << 16), out, full, depth + 1);
     }
-    throw new IOException("zip 里没有 system.img（里面有：" + String.join("、", names.subList(0, Math.min(names.size(), 12)))
+    throw noSystem("zip", names);
+  }
+
+  /** tar（有的 GSI 打成 .tar / .tar.xz）：和 zip 一样顺着读、碰到就取 */
+  private String fromTar(InputStream raw, File out, int depth) throws IOException {
+    org.apache.commons.compress.archivers.tar.TarArchiveInputStream t =
+        new org.apache.commons.compress.archivers.tar.TarArchiveInputStream(raw);
+    List<String> names = new ArrayList<>();
+    org.apache.commons.compress.archivers.tar.TarArchiveEntry e;
+    while ((e = t.getNextEntry()) != null) {
+      names.add(e.getName());
+      if (e.isFile() && looksLikeSystem(e.getName(), e.getSize()))
+        return unpack(new BufferedInputStream(t, 1 << 16), out, e.getName(), depth + 1);
+    }
+    throw noSystem("tar", names);
+  }
+
+  /**
+   * 7z：目录在文件末尾，要随机读，所以只认最外层的 7z（手机上选的那个文件本身）。先找名字是 system 的，
+   * 没有再取别的像镜像的。进度按解出来的字节报。
+   */
+  private String from7z(java.nio.channels.FileChannel ch, File out, int depth) throws IOException {
+    ch.position(0);
+    org.apache.commons.compress.archivers.sevenz.SevenZFile z =
+        org.apache.commons.compress.archivers.sevenz.SevenZFile.builder().setSeekableByteChannel(ch).get();
+    List<String> names = new ArrayList<>();
+    org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry pick = null;
+    for (org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry e : z.getEntries()) {
+      names.add(e.getName());
+      if (e.isDirectory() || !e.hasStream() || !looksLikeSystem(e.getName(), e.getSize())) continue;
+      if (pick == null || isSystemName(e.getName()) && !isSystemName(pick.getName())) pick = e;
+    }
+    if (pick == null) throw noSystem("7z", names);
+    InputStream in = z.getInputStream(pick);
+    return unpack(new BufferedInputStream(new Counting(in, pick.getSize(), pr), 1 << 16), out, pick.getName(),
+        depth + 1);
+  }
+
+  private static String baseName(String full) {
+    return full.substring(full.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
+  }
+
+  private static final String PACKED = "(xz|gz|lz4|bz2)";
+
+  /** 名字就是 system.img（或 system_a.img、system.img.xz、system.sparse.img 之类） */
+  static boolean isSystemName(String full) {
+    String base = baseName(full);
+    return base.matches("system(_a)?(\\.sparse)?\\.img(\\.(sparse|xz|gz|lz4|bz2))?");
+  }
+
+  /**
+   * 压缩包里的这一项像不像 system 镜像：名字是 system.img，或者是个不像别的分区的大 .img（GSI 的包里常常
+   * 只有一个「lineage-21.0-…-arm64_bvN.img」之类的文件）。size 不知道时是 -1。
+   */
+  static boolean looksLikeSystem(String full, long size) {
+    if (isSystemName(full)) return true;
+    String base = baseName(full);
+    String stem = base.replaceAll("\\." + PACKED + "$", "").replaceAll("(\\.sparse)?\\.img$", "");
+    return base.matches(".*\\.img(\\." + PACKED + ")?") && !stem.matches(NOT_SYSTEM) && size != 0
+        && (size < 0 || size > (64L << 20));
+  }
+
+  private static IOException noSystem(String kind, List<String> names) {
+    return new IOException(kind + " 里没有 system.img（里面有：" + String.join("、", names.subList(0, Math.min(names.size(), 12)))
         + (names.size() > 12 ? " 等 " + names.size() + " 个" : "") + "）");
   }
 

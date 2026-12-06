@@ -38,8 +38,8 @@ android {
     applicationId = "com.xycs.vmbench"
     minSdk = 23
     targetSdk = 36
-    versionCode = 86
-    versionName = "86"
+    versionCode = 87
+    versionName = "87"
     ndk { abiFilters += "arm64-v8a" }
   }
 
@@ -67,6 +67,8 @@ android {
 // 导入系统镜像时解 .xz（GSI 常见的压缩格式；安卓自带 zip 和 gzip，没有 xz）
 dependencies {
   implementation("org.tukaani:xz:1.10")
+  // 导入 .7z / .tar / .lz4 / .bz2 的 GSI（7z 里的 LZMA2 也靠上面的 xz 解）
+  implementation("org.apache.commons:commons-compress:1.27.1")
   // 界面（v83 起）：Compose + miuix（HyperOS 风格的组件库）
   implementation("top.yukonga.miuix.kmp:miuix-android:0.8.8")
   implementation("androidx.activity:activity-compose:1.12.2")

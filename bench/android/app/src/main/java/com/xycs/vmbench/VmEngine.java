@@ -416,6 +416,15 @@ public final class VmEngine {
     void done(String id);
   }
 
+  private java.io.FileInputStream openForSeek(Uri uri) {
+    try {
+      android.os.ParcelFileDescriptor pfd = ctx.getContentResolver().openFileDescriptor(uri, "r");
+      return pfd == null ? null : new android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd);
+    } catch (Exception e) {
+      return null;
+    }
+  }
+
   public void importSystem(Uri uri, Imported done) {
     String name = displayName(uri);
     long size = -1;
@@ -436,14 +445,17 @@ public final class VmEngine {
     long total = size;
     SystemImport slot = store.newGsiSlot();
     new Thread(() -> {
-      try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
+      // 7z 要随机读：能拿到文件描述符就顺便给一个通道（拿不到也照样能导别的格式）
+      // （AutoCloseInputStream 管着描述符，只关一次：两边各关一次会被 fdsan 当成错误直接杀掉）
+      try (java.io.FileInputStream seekIn = openForSeek(uri);
+          InputStream in = ctx.getContentResolver().openInputStream(uri)) {
         if (in == null) throw new IOException("读不到文件");
         String line = slot.importFrom(in, name, total, (what, d, all) -> {
           sysWhat = what;
           sysDone = d;
           sysAll = all;
           changed();
-        });
+        }, seekIn == null ? null : seekIn.getChannel());
         post("导入系统完成：" + line);
         importingSys = false;
         changed();
