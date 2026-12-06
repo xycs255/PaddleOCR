@@ -1,0 +1,158 @@
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+index eef62d486..c9fcd3068 100644
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -32,6 +32,7 @@
+ 
+ extern int um_tlb_sync(struct mm_struct *mm);
+ extern int um_tlb_map_kernel_page(unsigned long addr);
++extern int um_tlb_kernel_syncing(void);
+ 
+ extern void flush_tlb_all(void);
+ extern void flush_tlb_mm(struct mm_struct *mm);
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index d2a06c016..011ec01c4 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -290,6 +290,7 @@ extern unsigned long os_cohost_switches(void);
+ extern int os_cohost_kvm_tracking(void);
+ extern void os_cohost_kvm_unmapped(unsigned long start, unsigned long len);
+ extern void os_cohost_kvm_catch_up(void);
++extern int os_kern_sync_depth(int delta);
+ extern void os_cohost_set_entry_stack(void *base, unsigned long size);
+ /* C1.8b: fork / exec / exit */
+ extern int os_cohost_move_home(int cpu, void *stack_top, int (*fn)(void *), void *arg,
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 235a2fa99..0b339bae9 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -229,7 +229,7 @@ void um_flush_tlb_kernel_range(unsigned long start, unsigned long end)
+ 	}
+ }
+ 
+-int um_tlb_sync(struct mm_struct *mm)
++static int __um_tlb_sync(struct mm_struct *mm)
+ {
+ 	pgd_t *pgd;
+ 	struct vm_ops ops;
+@@ -281,6 +281,30 @@ int um_tlb_sync(struct mm_struct *mm)
+ 	return ret;
+ }
+ 
++/*
++ * Co-hosted mode maps kernel vmalloc pages on first touch, so syncing
++ * init_mm can itself fault -- on a page of this task's own stack not
++ * mapped here yet, say -- with init_mm's page_table_lock held. segv()
++ * then maps just that page (um_tlb_kernel_syncing()) instead of syncing
++ * again, which would wait for that lock forever.
++ */
++int um_tlb_sync(struct mm_struct *mm)
++{
++	int ret;
++
++	if (mm != &init_mm)
++		return __um_tlb_sync(mm);
++	os_kern_sync_depth(1);
++	ret = __um_tlb_sync(mm);
++	os_kern_sync_depth(-1);
++	return ret;
++}
++
++int um_tlb_kernel_syncing(void)
++{
++	return os_kern_sync_depth(0) > 0;
++}
++
+ void flush_tlb_all(void)
+ {
+ 	/*
+diff --git a/arch/um/kernel/trap.c b/arch/um/kernel/trap.c
+index 589ccc82f..a41160b99 100644
+--- a/arch/um/kernel/trap.c
++++ b/arch/um/kernel/trap.c
+@@ -588,6 +588,15 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
+ 	if (!is_user && regs)
+ 		current->thread.segv_regs = container_of(regs, struct pt_regs, regs);
+ 
++	if (!is_user && address >= start_vm && address < end_vm &&
++	    um_tlb_kernel_syncing()) {
++		/* faulted while syncing init_mm: map the page, see um_tlb_sync() */
++		err = um_tlb_map_kernel_page(address);
++		if (err)
++			panic("Kernel fault at 0x%lx while syncing kernel TLBs: %d",
++			      address, err);
++		goto out;
++	}
+ 	if (!is_user && address >= start_vm && address < end_vm) {
+ 		/*
+ 		 * Kernel has pending updates from set_ptes that were not
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index f5355072d..4ede8ebd8 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -1408,6 +1408,14 @@ static void kvm_catch_up(void)
+ 	um_set_signals_trace(on);
+ }
+ 
++/* tlb.c: how deep this host thread is in syncing init_mm */
++static __thread int kern_sync_depth;
++
++int os_kern_sync_depth(int delta)
++{
++	return kern_sync_depth += delta;
++}
++
+ void os_cohost_kvm_catch_up(void)
+ {
+ 	if (kvm_ever)
+diff --git a/arch/um/os-Linux/signal.c b/arch/um/os-Linux/signal.c
+index 92d8002ae..19de16d6c 100644
+--- a/arch/um/os-Linux/signal.c
++++ b/arch/um/os-Linux/signal.c
+@@ -36,7 +36,8 @@ void (*sig_info[NSIG])(int, struct siginfo *, struct uml_pt_regs *, void *mc) =
+ 	[SIGCHLD]	= sigchld_handler,
+ };
+ 
+-static void sig_handler_common(int sig, struct siginfo *si, mcontext_t *mc)
++static void sig_handler_common(int sig, struct siginfo *si, mcontext_t *mc,
++			       int was_enabled)
+ {
+ 	struct uml_pt_regs r;
+ 
+@@ -47,8 +48,16 @@ static void sig_handler_common(int sig, struct siginfo *si, mcontext_t *mc)
+ 		GET_FAULTINFO_FROM_MC(r.faultinfo, mc);
+ 	}
+ 
+-	/* enable signals if sig isn't IRQ signal */
+-	if ((sig != SIGIO) && (sig != SIGWINCH) && (sig != SIGCHLD))
++	/*
++	 * enable signals if sig isn't IRQ signal -- and, for a fault, only if
++	 * the code it hit had them on. Co-hosted mode maps kernel vmalloc
++	 * pages (task stacks too) into each host process on first touch, so a
++	 * kernel fault can hit code that holds a spinlock with interrupts
++	 * off (a fresh task's schedule_tail() under the runqueue lock, say):
++	 * an interrupt let in there takes the same lock again, for good.
++	 */
++	if ((sig != SIGIO) && (sig != SIGWINCH) && (sig != SIGCHLD) &&
++	    (sig != SIGSEGV || was_enabled))
+ 		unblock_signals_trace();
+ 
+ 	(*sig_info[sig])(sig, si, &r, mc);
+@@ -114,7 +123,7 @@ static void sig_handler(int sig, struct siginfo *si, mcontext_t *mc)
+ 
+ 	block_signals_trace();
+ 
+-	sig_handler_common(sig, si, mc);
++	sig_handler_common(sig, si, mc, enabled);
+ 
+ 	um_set_signals_trace(enabled);
+ }
+@@ -370,7 +379,7 @@ void unblock_signals(void)
+ 		 * so they can be NULL.
+ 		 */
+ 		if (save_pending & SIGIO_MASK)
+-			sig_handler_common(SIGIO, NULL, NULL);
++			sig_handler_common(SIGIO, NULL, NULL, 0);
+ 
+ 		if (save_pending & SIGCHLD_MASK) {
+ 			struct uml_pt_regs regs = {};

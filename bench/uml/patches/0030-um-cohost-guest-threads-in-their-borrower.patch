@@ -262,7 +262,7 @@ index c65ddd1b7..dd260c12b 100644
  
  	return ret;
 diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
-index d3ea69bc4..ae2ec8f74 100644
+index d3ea69bc4..f5355072d 100644
 --- a/arch/um/os-Linux/cohost.c
 +++ b/arch/um/os-Linux/cohost.c
 @@ -29,11 +29,15 @@
@@ -507,16 +507,26 @@ index d3ea69bc4..ae2ec8f74 100644
  	}
  	if (UML_SETJMP((jmp_buf *) me) == 0) {
  		if (!self_home)
-@@ -1339,18 +1367,37 @@ static void kvm_catch_up(void)
+@@ -1335,22 +1363,49 @@ static void kvm_catch_up(void)
+ {
+ 	unsigned long head = __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE);
+ 	unsigned long s;
+-	int me;
++	int me, on;
  
  	if (!kvm_seen || *kvm_seen == head)
  		return;
 +	/*
-+	 * C2: the host threads of a borrower share its address space and
-+	 * this page. One replays at a time; the others wait until it is done,
-+	 * so none goes on while a stale page is still mapped. A nested call
-+	 * (a kernel fault while replaying) returns: the outer one goes on.
++	 * C2: the host threads of a borrower (and the CPU threads of the
++	 * kernel process) share its address space and this page. One replays
++	 * at a time; the others wait until it is done, so none goes on while
++	 * a stale page is still mapped. A nested call (a kernel fault while
++	 * replaying) returns: the outer one goes on. Interrupts stay off from
++	 * taking the lock to dropping it: a tick that schedules would park
++	 * this host thread with the lock held, and every other one would spin
++	 * on it for good.
 +	 */
++	on = um_set_signals_trace(0);
 +	me = syscall(__NR_gettid);
 +	for (;;) {
 +		unsigned long owner = 0;
@@ -524,8 +534,10 @@ index d3ea69bc4..ae2ec8f74 100644
 +		if (__atomic_compare_exchange_n(&kvm_seen[1], &owner, me, 0,
 +						__ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
 +			break;
-+		if (owner == (unsigned long) me)
++		if (owner == (unsigned long) me) {
++			um_set_signals_trace(on);
 +			return;
++		}
 +		__asm__ volatile("yield" ::: "memory");
 +	}
 +	head = __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE);
@@ -548,10 +560,11 @@ index d3ea69bc4..ae2ec8f74 100644
 -			syscall(__NR_munmap, kvm_log[s % KVM_LOG].start,
 -				kvm_log[s % KVM_LOG].end - kvm_log[s % KVM_LOG].start);
 +	__atomic_store_n(&kvm_seen[1], 0, __ATOMIC_RELEASE);
++	um_set_signals_trace(on);
  }
  
  void os_cohost_kvm_catch_up(void)
-@@ -1382,6 +1429,8 @@ static void home_borrower(void *p)
+@@ -1382,6 +1437,8 @@ static void home_borrower(void *p)
  	struct lend_home l = *(struct lend_home *) p;
  
  	*l.host_pid = syscall(__NR_getpid);
@@ -560,7 +573,7 @@ index d3ea69bc4..ae2ec8f74 100644
  	l.home->pid = *l.host_pid;
  	l.home->tid = syscall(__NR_gettid);
  	os_set_curr_cpu(l.cpu);
-@@ -1493,3 +1542,238 @@ int os_cohost_reap(int pid)
+@@ -1493,3 +1550,238 @@ int os_cohost_reap(int pid)
  	__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
  	return 1;
  }
