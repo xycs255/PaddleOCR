@@ -246,6 +246,7 @@ C1 拆成下面几步，每步一个补丁，做完安全模式都要照常开�
 | C1.8 | fork / exec / exit、信号投递 | 信号投递原型云端通过（0024 `cohost_test` 第 8 段，39 位和 48 位宿主）：客户切到自己的栈，rt_sigaction 装 SIGUSR1 处理函数（自带 restorer），kill 自己。入口在系统调用返回前跑 `do_signal()`，在客户栈上搭信号帧（4704 字节）、把客户寄存器指向处理函数；处理函数返回到 restorer，rt_sigreturn 再从同一个入口进来，从帧里恢复被打断的上下文（sp、pc 都对）。**调试中的发现**：宿主把 SIGSYS 自己的信号帧压在当前栈上，也就是客户栈，正好压在内核刚给客户搭的帧上，处理函数写回寄存器时把客户帧里保存的上下文盖掉了（表现为 rt_sigreturn 回到处理函数、无限循环）。所以所有入口处理函数都要 `SA_ONSTACK`，跑在每个进程自己的 sigaltstack 上（正式版就是任务的内核栈）。fork / exec / exit 还没做 |
 | C1.9 | busybox 命令行 + 正确性测试集 | |
 | C1.9a | 整个静态程序同址运行（启动参数 `cohost_exec=1`，云端用） | 云端通过（39 位和 48 位宿主）：`user_mode_thread` + `kernel_execve` 照常加载一个静态 glibc 程序（`android/cohost/cohost-hello.c`），把新 mm 标成同址，借出 CPU。借用进程用 `flush_tlb_mm` + `um_tlb_sync` 把整个 mm 同步进自己，再用一个 SIGUSR2 处理函数把 pt_regs 填进信号帧，宿主 sigreturn 一步「返回」进客户程序。之后：系统调用走 C1.5b 入口，`handle_syscall` 后 `um_tlb_sync` 再处理待投递信号；缺页走 SIGSEGV 入口（同样切 TLS、备用栈），`handle_page_fault` 后 `um_tlb_sync`；exit_group 时 longjmp 回借用方主流程，CPU 交回，借出方 `do_group_exit`。结果：20 次系统调用、35 次缺页，1 MB 堆读写正确，uname / argv / 环境变量 / TLS 都对，退出码 42；`cohost_exec=2` 时 stdout 是真文件，write 走完整的 VFS 也对。**三个发现**：① 借用进程里的内核代码会碰到 fork 之后内核进程才映射的内核内存（这次是 vmalloc 出来的 per-cpu 区，`percpu_counter_add_batch`），要按 init_mm 的页表补映射，而且所有入口处理函数都不能屏蔽 SIGSEGV/SIGBUS、缺页入口要 `SA_NODEFER`，否则嵌套缺页直接杀进程；② 借用进程在内核里被杀（超时）时手里可能拿着锁（这次是 mmap 锁），借出方随后 exit 要拿写锁，整机卡死——正式版不能靠「超时就杀」；③ UML 的 vmalloc 区是 [physmem 末尾, TASK_SIZE)，和客户地址空间 [0, TASK_SIZE) 重叠（48 位宿主上 per-cpu 区在 0xff7f_fffe_9940，客户栈在 0xff7f_fffd_fe30），原版 UML 两者在不同进程没事，同址模式必须把客户 TASK_SIZE 降到内核区起点、vmalloc 区挪到内核区里（下一步 C1.4b） |
+| C1.10 | 借用方里调度（0026）：每个任务有个「家」——跑它的宿主进程。内核线程和普通任务的家是内核进程（当前 CPU 的线程），同址任务的家是它的借用进程（`thread.cohost_home`）。`__switch_to` 发现下一个任务的家不是自己：setjmp 存好上一个任务，把「要恢复的上下文 + CPU 号」交给目标进程（共享内存里的唤醒字，非私有 futex），自己先自旋 2000 次 `yield` 再睡；被叫醒的一方设好 CPU 号、longjmp 进下一个任务。一个任务的上下文只由存它的那个进程恢复。宿主 POSIX 定时器 fork 后不继承，借用方要改定时器就先记下，CPU 回到内核进程时补上 | 云端通过（1 个和 2 个虚拟 CPU 都过）：程序在系统调用里睡 5 次 2 ms、再睡 200 次 50 µs，每次 CPU 回内核进程、定时器到点唤醒任务、CPU 再交回借用方，共 410 次跨进程切换，退出码 42；前面 9 段照常通过（QEMU 模拟 CPU 上每次 50 µs 的睡眠实际 0.8 ms，要看手机数字）。安卓回归：`kimage=shared cohost_layout=1`、3 个虚拟 CPU（IPI 全走新的发送方式）开到探针，servicemanager、surfaceflinger、vold、netd、zygote 都在运行，没有 panic。**调试中找到并修了四个问题**：① 任务的家要在借用进程出现之前设好，否则借用方刚起来就被抢占时，内核进程会把借用方存的上下文拿来自己跑；② vmalloc 区（含 VMAP 内核栈）的宿主映射是每个进程各一份，「待同步」标记却是共享的、谁先同步谁清掉——内核进程碰到借用方同步过的页就无限缺页。改成：内核态 vmalloc 缺页时按 init_mm 页表给本进程补映射；每次 unmap 记进共享日志，各进程拿到 CPU 时和内核缺页时回放（落后太多就整段 vmalloc 区 unmap，再按需补）；③ 入口处理函数的备用栈原来是借用进程私有映射，任务在系统调用里睡着时，栈上的 hrtimer 内核进程看不到——改成内核内存（physmem 直映区，每个进程同一地址），正式版换成任务自己的内核栈；④ IPI 用的 `pthread_sigqueue` 只能发给本进程的线程，借用进程发不到内核进程的 CPU 线程——改成记下每个 CPU 线程的 tid 和内核进程 pid，用 `rt_tgsigqueueinfo` 发。**还差（C1.10b）**：借用方一直算不睡时没人抢占它（时钟信号发给停着的内核线程，只记下不处理），同一个 CPU 上别的任务和定时器也要等它睡下才动；一直占着 CPU 的进程（多核）在别的进程 unmap 内核内存时还要像 TLB shootdown 一样被通知 |
 
 **C1 手机实测（v75，一加 PJZ110，39 位宿主地址空间，`kimage=shared cohost_test=20`）**：10 段全部通过，err 全是 0。
 
@@ -261,7 +262,7 @@ C1 拆成下面几步，每步一个补丁，做完安全模式都要照常开�
 
 C1 剩下的部分按这个顺序做（v74 时的计划）：
 
-1. **借用方里调度（C1.10）**：现在借用方只跑一个程序，程序退出才交回 CPU。下一步让借用方在系统调用或中断返回前检查 `need_resched`，需要切换时：
+1. **借用方里调度（C1.10）**——v76 做完了跨进程切换，见上表 C1.10 行；抢占（C1.10b）接着做。原计划：现在借用方只跑一个程序，程序退出才交回 CPU。下一步让借用方在系统调用或中断返回前检查 `need_resched`，需要切换时：
    - 下一个任务也在本进程（同一个 mm）：直接用 UML 的 setjmp 切换；
    - 下一个任务在内核进程或别的同址进程：把 CPU 令牌（共享内存里的 futex）交过去，自己在令牌上睡，醒来后从 setjmp 点继续。
    这一步也顺带解决 C1.9a 的发现②：不再「超时就杀」，借用方只在不拿锁的边界（返回用户态前）交出 CPU。

@@ -1,0 +1,672 @@
+diff --git a/arch/um/include/asm/processor-generic.h b/arch/um/include/asm/processor-generic.h
+index ee8e398f7..2481ca649 100644
+--- a/arch/um/include/asm/processor-generic.h
++++ b/arch/um/include/asm/processor-generic.h
+@@ -33,6 +33,9 @@ struct thread_struct {
+ 
+ 	void *segv_continue;
+ 
++	/* co-hosted mode: the host process this task runs in; NULL: the kernel's */
++	struct os_cohost_home *cohost_home;
++
+ 	/* Contains variable sized FP registers */
+ 	struct pt_regs regs;
+ };
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+index 13a300994..d8e3ebaff 100644
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -31,6 +31,7 @@
+  */
+ 
+ extern int um_tlb_sync(struct mm_struct *mm);
++extern int um_tlb_map_kernel_page(unsigned long addr);
+ 
+ extern void flush_tlb_all(void);
+ extern void flush_tlb_mm(struct mm_struct *mm);
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index e4b4bc6c4..4dfeae486 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -259,6 +259,24 @@ extern int os_cohost_lend(int cpu, void *stack_top, int (*fn)(void *), void *arg
+ 			  volatile int *done, int *host_pid,
+ 			  unsigned long long *t_start, unsigned long long *t_entry,
+ 			  unsigned long long *t_back, unsigned long *errno_at);
++/* C1.10: a host process that runs tasks ("home"); lives in kernel memory */
++struct os_cohost_home {
++	volatile int wake;
++	int cpu;
++	void *resume;		/* jmp_buf * to continue at */
++};
++extern struct os_cohost_home *os_cohost_self(void);
++extern void os_cohost_switch(void *me, struct os_cohost_home *to, void *you,
++			     int cpu, int dead);
++extern int os_cohost_lend_home(int cpu, void *stack_top, int (*fn)(void *), void *arg,
++			       struct os_cohost_home *home, int *host_pid);
++extern void os_cohost_defer_timer(int cpu, int kind, unsigned long long nsecs);
++extern unsigned long os_cohost_switches(void);
++/* kernel vmalloc space is mapped per host process */
++extern int os_cohost_kvm_tracking(void);
++extern void os_cohost_kvm_unmapped(unsigned long start, unsigned long len);
++extern void os_cohost_kvm_catch_up(void);
++extern void os_cohost_set_entry_stack(void *base, unsigned long size);
+ extern int os_drop_memory(void *addr, int length);
+ extern int can_drop_memory(void);
+ 
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+index b5c08364e..f5f91d7eb 100644
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -828,9 +828,12 @@ static void __init cohost_mm_test(struct page *stack)
+ #define CX_PATH	"/cohost-hello"
+ #define CX_OUT	"/cohost-hello.out"	/* cohost_exec=2: stdout is a real file */
+ 
++#define CX_ENTRY_ORDER 4
++
+ struct cx {
+ 	struct completion done;
+ 	struct page *stack;
++	struct page *entry;		/* C1.10: the entries' stack, in kernel memory */
+ 	struct mm_struct *mm;
+ 	int exec_err, setup_err, sync_err, cpu;
+ 	long leave;			/* exit status, or why it stopped */
+@@ -839,7 +842,9 @@ struct cx {
+ 	int bad_fault_nr;
+ 	unsigned long bad_addr, bad_ip;
+ 	unsigned long resched;		/* need_resched seen on the way out */
+-	char out[256];			/* what it wrote to fd 1/2 */
++	struct os_cohost_home home;	/* C1.10: the borrower, as the task's home */
++	unsigned long switches;
++	char out[512];			/* what it wrote to fd 1/2 */
+ 	int out_len;
+ };
+ 
+@@ -911,6 +916,7 @@ static int cohost_exec_kfault(unsigned long addr, unsigned long ip)
+ 	int mapped = 0, err;
+ 
+ 	CXT("cx kfault page", addr, ip);
++	os_cohost_kvm_catch_up();
+ 	err = cohost_map_range(&init_mm, page, page + PAGE_SIZE, 1, &mapped);
+ 	return err ? err : (mapped ? 0 : -EFAULT);
+ }
+@@ -922,6 +928,7 @@ static int borrowed_exec(void *p)
+ 
+ 	local_irq_enable();
+ 	CXT("cx borrower", 0, 0);
++	os_cohost_set_entry_stack(page_address(t->entry), PAGE_SIZE << CX_ENTRY_ORDER);
+ 	t->setup_err = os_cohost_exec_setup((unsigned long) __binary_start,
+ 					    cohost_entry_regs, cohost_exec_syscall,
+ 					    cohost_exec_fault, cohost_exec_kfault);
+@@ -936,7 +943,9 @@ static int borrowed_exec(void *p)
+ 	if (t->sync_err)
+ 		goto out;
+ 	t0 = os_cohost_now_ns();
++	t->switches = os_cohost_switches();
+ 	t->leave = os_cohost_run_guest();
++	t->switches = os_cohost_switches() - t->switches;
+ 	CXT("cx left", t->leave, 0);
+ 	t->ns = os_cohost_now_ns() - t0;
+ 	t->faults = os_cohost_faults();
+@@ -951,10 +960,8 @@ static int cohost_exec_thread(void *p)
+ 	static const char *const argv[] = { CX_PATH, "co-hosted", NULL };
+ 	static const char *const envp[] = { "HOME=/", "COHOST=1", NULL };
+ 	struct cx *t = p;
+-	unsigned long flags, errno_at;
+-	unsigned long long t0, t1, t2;
++	unsigned long flags;
+ 	int host_pid, err;
+-	volatile int lent = 0;
+ 
+ 	CXT("cx thread", 0, 0);
+ 	if (cohost_exec_on == 2) {
+@@ -983,15 +990,24 @@ static int cohost_exec_thread(void *p)
+ 	cx_cur = t;
+ 	local_irq_save(flags);
+ 	t->cpu = smp_processor_id();
+-	err = os_cohost_lend(t->cpu, page_address(t->stack) +
+-			     (PAGE_SIZE << BORROW_STACK_ORDER), borrowed_exec, t,
+-			     &lent, &host_pid, &t0, &t1, &t2, &errno_at);
++	/*
++	 * C1.10: from here on the task lives in the borrower. Its home is set
++	 * before the borrower exists: once that runs, the task can be
++	 * scheduled away at any point and must only ever come back there.
++	 */
++	current->thread.cohost_home = &t->home;
++	err = os_cohost_lend_home(t->cpu, page_address(t->stack) +
++				  (PAGE_SIZE << BORROW_STACK_ORDER), borrowed_exec, t,
++				  &t->home, &host_pid);
++	current->thread.cohost_home = NULL;
+ 	local_irq_restore(flags);
+ 	CXT("cx lend back", err, t->leave);
+ 	pr_info("cohost_test: %s ran co-hosted in host pid %d: exit %ld (%s), %lu syscalls, "
+ 		"%lu page faults (need_resched pending at %lu exits), %llu us, err %d/%d/%d\n",
+ 		CX_PATH, host_pid, t->leave, t->leave == 42 ? "ok" : "WRONG", t->nsys, t->faults,
+ 		t->resched, t->ns / 1000, err, t->setup_err, t->sync_err);
++	pr_info("cohost_test:   C1.10: %lu cross-process switches while it ran (blocking syscalls "
++		"hand the CPU to the kernel process and back)\n", t->switches);
+ 	pr_info("cohost_test:   guest stack at %#lx, mmap base %#lx, kernel image from %#lx\n",
+ 		t->mm->start_stack, t->mm->mmap_base, (unsigned long) __binary_start);
+ 	if (t->leave < 0)
+@@ -1017,6 +1033,12 @@ static void __init cohost_exec_test(struct page *stack)
+ 		return;
+ 	init_completion(&t->done);
+ 	t->stack = stack;
++	/* host signal frames are big where SVE/SME are: 64 KiB, as before */
++	t->entry = alloc_pages(GFP_KERNEL, CX_ENTRY_ORDER);
++	if (!t->entry) {
++		kfree(t);
++		return;
++	}
+ 	if (user_mode_thread(cohost_exec_thread, t, SIGCHLD) < 0) {
+ 		kfree(t);
+ 		return;
+diff --git a/arch/um/kernel/process.c b/arch/um/kernel/process.c
+index 63b38a3f7..01a3b0852 100644
+--- a/arch/um/kernel/process.c
++++ b/arch/um/kernel/process.c
+@@ -75,7 +75,13 @@ struct task_struct *__switch_to(struct task_struct *from, struct task_struct *to
+ 	to->thread.prev_sched = from;
+ 	set_current(to);
+ 
+-	switch_threads(&from->thread.switch_buf, &to->thread.switch_buf);
++	/* co-hosted mode: the next task may live in another host process */
++	if (unlikely(to->thread.cohost_home != os_cohost_self()))
++		os_cohost_switch(&from->thread.switch_buf, to->thread.cohost_home,
++				 &to->thread.switch_buf, task_thread_info(to)->cpu,
++				 READ_ONCE(from->__state) == TASK_DEAD);
++	else
++		switch_threads(&from->thread.switch_buf, &to->thread.switch_buf);
+ 	arch_switch_to(current);
+ 
+ 	return current->thread.prev_sched;
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index bd4990677..7bb1db89e 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -40,6 +40,48 @@ static int kern_unmap(struct mm_id *mm_idp,
+ 	return os_unmap_memory((void *)virt, len);
+ }
+ 
++/* init_mm: other host processes may still map it (co-hosted mode) */
++static int kern_unmap_logged(struct mm_id *mm_idp,
++			     unsigned long virt, unsigned long len)
++{
++	os_cohost_kvm_unmapped(virt, len);
++	return os_unmap_memory((void *)virt, len);
++}
++
++/*
++ * Co-hosted mode: map one kernel page into this host process, as init_mm's
++ * page tables have it. Another host process may have synced (and cleared
++ * the marks of) a page this one never mapped.
++ */
++int um_tlb_map_kernel_page(unsigned long addr)
++{
++	pgd_t *pgd = pgd_offset_k(addr);
++	p4d_t *p4d;
++	pud_t *pud;
++	pmd_t *pmd;
++	pte_t pte;
++	__u64 offset;
++	int fd;
++
++	if (!pgd_present(*pgd))
++		return -EFAULT;
++	p4d = p4d_offset(pgd, addr);
++	if (!p4d_present(*p4d))
++		return -EFAULT;
++	pud = pud_offset(p4d, addr);
++	if (!pud_present(*pud))
++		return -EFAULT;
++	pmd = pmd_offset(pud, addr);
++	if (!pmd_present(*pmd))
++		return -EFAULT;
++	pte = *pte_offset_kernel(pmd, addr);
++	if (!pte_present(pte))
++		return -EFAULT;
++	fd = phys_mapping(pte_val(pte) & PAGE_MASK, &offset);
++	return os_map_memory((void *) (addr & PAGE_MASK), fd, offset, PAGE_SIZE,
++			     pte_read(pte), pte_write(pte), pte_exec(pte));
++}
++
+ void report_enomem(void)
+ {
+ 	printk(KERN_ERR "UML ran out of memory on the host side! "
+@@ -179,7 +221,7 @@ int um_tlb_sync(struct mm_struct *mm)
+ 		ops.unmap = kern_unmap;
+ 	} else if (mm == &init_mm) {
+ 		ops.mmap = kern_map;
+-		ops.unmap = kern_unmap;
++		ops.unmap = kern_unmap_logged;
+ 	} else {
+ 		ops.mmap = map;
+ 		ops.unmap = unmap;
+diff --git a/arch/um/kernel/trap.c b/arch/um/kernel/trap.c
+index bb764525e..589ccc82f 100644
+--- a/arch/um/kernel/trap.c
++++ b/arch/um/kernel/trap.c
+@@ -599,6 +599,14 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
+ 			report_enomem();
+ 		if (err)
+ 			panic("Failed to sync kernel TLBs: %d", err);
++		/*
++		 * Co-hosted mode: the page may be one another host process
++		 * synced for itself, or this process may hold a stale copy.
++		 */
++		if (os_cohost_kvm_tracking()) {
++			os_cohost_kvm_catch_up();
++			um_tlb_map_kernel_page(address);
++		}
+ 		goto out;
+ 	}
+ 	else if (current->pagefault_disabled) {
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index 87e0d37ed..06c0d9372 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -593,6 +593,22 @@ cohost_entry_handler(int sig, siginfo_t *si, void *ctx)
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
+ }
+ 
++/*
++ * C1.10: a task that blocks inside an entry leaves kernel state on this
++ * stack -- an hrtimer, wait queue entries -- that the kernel process and
++ * other borrowers must reach. So the kernel can give it a stack in kernel
++ * memory, which every host process maps at the same address; without one
++ * it is a private mapping, as before.
++ */
++static __thread void *entry_stack;
++static __thread unsigned long entry_stack_size;
++
++void os_cohost_set_entry_stack(void *base, unsigned long size)
++{
++	entry_stack = base;
++	entry_stack_size = size;
++}
++
+ int os_cohost_entry_setup(unsigned long guest_top,
+ 			  struct uml_pt_regs *(*regs)(void),
+ 			  void (*syscall_fn)(struct uml_pt_regs *r))
+@@ -603,13 +619,18 @@ int os_cohost_entry_setup(unsigned long guest_top,
+ 	void *alt;
+ 	int err;
+ 
+-	alt = mmap((void *) COHOST_ALTSTACK, COHOST_ALTSTACK_SIZE,
+-		   PROT_READ | PROT_WRITE,
+-		   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+-	if (alt != (void *) COHOST_ALTSTACK)
+-		return alt == MAP_FAILED ? -errno : -EEXIST;
++	if (entry_stack) {
++		alt = entry_stack;
++		ss.ss_size = entry_stack_size;
++	} else {
++		alt = mmap((void *) COHOST_ALTSTACK, COHOST_ALTSTACK_SIZE,
++			   PROT_READ | PROT_WRITE,
++			   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++		if (alt != (void *) COHOST_ALTSTACK)
++			return alt == MAP_FAILED ? -errno : -EEXIST;
++		ss.ss_size = COHOST_ALTSTACK_SIZE;
++	}
+ 	ss.ss_sp = alt;
+-	ss.ss_size = COHOST_ALTSTACK_SIZE;
+ 	if (sigaltstack(&ss, NULL) < 0)
+ 		return -errno;
+ 	pp = mmap((void *) COHOST_PERPROC, UM_KERN_PAGE_SIZE,
+@@ -824,3 +845,259 @@ int os_cohost_sigsys_test(unsigned long guest_top, unsigned long guest_code,
+ 	return -ENOSYS;
+ #endif
+ }
++
++/*
++ * C1.10: switching tasks across host processes.
++ *
++ * Every task has a home: the host process that runs it. Kernel threads and
++ * ordinary (stub) tasks live in the kernel process, on the thread of the
++ * CPU they run on; a co-hosted task lives in its borrower, the process its
++ * mm is mapped in. When schedule() picks a task whose home is another
++ * process, __switch_to() saves the outgoing context as always (setjmp into
++ * its switch_buf -- kernel memory, so every process can see it), hands the
++ * CPU and the context to resume to the target home, and parks. A switch_buf
++ * is only ever resumed by the process that saved it: homes do not change.
++ *
++ * A home parks on its wake word: spin a little (the hand-back is often
++ * quick), then sleep on the futex. The word is in kernel memory and the
++ * futex is not FUTEX_PRIVATE, so it works across the processes.
++ *   0 = no CPU, spinning;  2 = no CPU, asleep on the futex;  1 = take it.
++ */
++#define COHOST_MAX_CPUS	64
++#define COHOST_SPINS	2000
++
++static struct os_cohost_home cpu_home[COHOST_MAX_CPUS];
++static __thread struct os_cohost_home *self_home;	/* NULL: kernel process */
++static __thread int self_cpu;
++static unsigned long cohost_switch_count;
++
++struct os_cohost_home *os_cohost_self(void)
++{
++	return self_home;
++}
++
++unsigned long os_cohost_switches(void)
++{
++	return cohost_switch_count;
++}
++
++static void cohost_hand(struct os_cohost_home *to, void *resume, int cpu)
++{
++	to->resume = resume;
++	to->cpu = cpu;
++	if (__atomic_exchange_n(&to->wake, 1, __ATOMIC_ACQ_REL) == 2)
++		syscall(__NR_futex, &to->wake, FUTEX_WAKE, 1, NULL, NULL, 0);
++}
++
++static void os_cohost_apply_timer(int cpu);
++static void kvm_catch_up(void);
++
++static void __attribute__((noreturn)) cohost_park(struct os_cohost_home *self)
++{
++	int spins = 0, w;
++
++	for (;;) {
++		w = __atomic_load_n(&self->wake, __ATOMIC_ACQUIRE);
++		if (w == 1)
++			break;
++		if (++spins < COHOST_SPINS) {
++			__asm__ volatile("yield" ::: "memory");
++			continue;
++		}
++		if (w == 0 && !__atomic_compare_exchange_n(&self->wake, &w, 2, 0,
++				__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++			continue;
++		/* EINTR: a host signal for this (parked) CPU thread; UML only
++		 * records it while interrupts are off, as they are here. */
++		syscall(__NR_futex, &self->wake, FUTEX_WAIT, 2, NULL, NULL, 0);
++	}
++	self->wake = 0;
++	self_cpu = self->cpu;
++	os_set_curr_cpu(self->cpu);
++	kvm_catch_up();
++	if (!self_home)
++		os_cohost_apply_timer(self->cpu);
++	UML_LONGJMP((jmp_buf *) self->resume, 1);
++	__builtin_unreachable();
++}
++
++/*
++ * From __switch_to(): me is the outgoing task's switch_buf, you the incoming
++ * one's, to its home (NULL: the kernel process). dead: the outgoing task is
++ * gone; a borrower whose task died has nothing left to run and exits.
++ */
++void os_cohost_switch(void *me, struct os_cohost_home *to, void *you, int cpu, int dead)
++{
++	struct os_cohost_home *self = self_home ? self_home : &cpu_home[cpu];
++	struct os_cohost_home *target = to ? to : &cpu_home[cpu];
++
++	cohost_switch_count++;
++	if (dead && self_home) {
++		cohost_hand(target, you, cpu);
++		syscall(__NR_exit, 0);
++	}
++	if (UML_SETJMP((jmp_buf *) me) == 0) {
++		cohost_hand(target, you, cpu);
++		cohost_park(self);
++	}
++}
++
++/*
++ * The CPU's host timer belongs to the kernel process (POSIX timers are not
++ * inherited across fork). A borrower holding the CPU records what it wants;
++ * the kernel process applies it when the CPU comes back. (C1.10b: while the
++ * CPU is away, the parked kernel thread will also be the timer that
++ * interrupts the borrower.)
++ */
++static struct {
++	int kind;	/* 0 nothing pending, 1 one-shot, 2 interval, 3 disable */
++	unsigned long long at, interval;
++} cpu_timer[COHOST_MAX_CPUS];
++
++static unsigned long long now_ns(void)
++{
++	struct timespec ts;
++
++	syscall(__NR_clock_gettime, CLOCK_MONOTONIC, &ts);
++	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
++}
++
++void os_cohost_defer_timer(int cpu, int kind, unsigned long long nsecs)
++{
++	cpu_timer[cpu].at = now_ns() + nsecs;
++	cpu_timer[cpu].interval = nsecs;
++	cpu_timer[cpu].kind = kind;
++}
++
++static void os_cohost_apply_timer(int cpu)
++{
++	unsigned long long now;
++	int kind = cpu_timer[cpu].kind;
++
++	if (!kind)
++		return;
++	cpu_timer[cpu].kind = 0;
++	if (kind == 3) {
++		os_timer_disable(cpu);
++		return;
++	}
++	now = now_ns();
++	if (kind == 2)
++		os_timer_set_interval(cpu, cpu_timer[cpu].interval);
++	else
++		os_timer_one_shot(cpu, cpu_timer[cpu].at > now ? cpu_timer[cpu].at - now : 1);
++}
++
++/*
++ * Kernel vmalloc space (task stacks among it) is mapped into each host
++ * process on its own: init_mm's page tables are shared, the host mappings
++ * are not, and the "needs sync" marks are cleared by whichever process
++ * syncs first. So a process maps a kernel page it lacks on demand, when it
++ * faults on it (segv(), um_tlb_map_kernel_page()), and drops the pages
++ * other processes unmapped before it can see the range reused: every
++ * unmap goes into a log, and a process replays what it has not seen when
++ * it takes a CPU and on a kernel fault. Too far behind, it drops all of
++ * vmalloc space and maps back on demand. (Processes that hold a CPU all
++ * along, on SMP, need a shootdown here as well: still to come.)
++ */
++#define KVM_LOG		1024
++
++extern unsigned long start_vm, end_vm;
++static struct { unsigned long start, end; } kvm_log[KVM_LOG];
++static unsigned long kvm_head;		/* unmaps ever logged */
++static int kvm_lock, kvm_track;
++static __thread unsigned long kvm_seen;
++
++int os_cohost_kvm_tracking(void)
++{
++	return kvm_track;
++}
++
++void os_cohost_kvm_unmapped(unsigned long start, unsigned long len)
++{
++	if (!kvm_track)
++		return;
++	while (__atomic_exchange_n(&kvm_lock, 1, __ATOMIC_ACQUIRE))
++		__asm__ volatile("yield" ::: "memory");
++	kvm_log[kvm_head % KVM_LOG].start = start;
++	kvm_log[kvm_head % KVM_LOG].end = start + len;
++	__atomic_store_n(&kvm_head, kvm_head + 1, __ATOMIC_RELEASE);
++	__atomic_store_n(&kvm_lock, 0, __ATOMIC_RELEASE);
++}
++
++static void kvm_catch_up(void)
++{
++	unsigned long head = __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE);
++	unsigned long s = kvm_seen;
++
++	if (s == head)
++		return;
++	/* first, so that a fault while unmapping does not start over */
++	kvm_seen = head;
++	if (head - s > KVM_LOG / 2) {
++		syscall(__NR_munmap, start_vm, end_vm - start_vm);
++		return;
++	}
++	for (; s != head; s++)
++		syscall(__NR_munmap, kvm_log[s % KVM_LOG].start,
++			kvm_log[s % KVM_LOG].end - kvm_log[s % KVM_LOG].start);
++}
++
++void os_cohost_kvm_catch_up(void)
++{
++	if (kvm_track)
++		kvm_catch_up();
++}
++
++/*
++ * Start a co-hosted task: lend this CPU to a new borrower that becomes the
++ * home of the current task and runs fn(arg) there. While it runs, this
++ * thread is the CPU's home in the kernel process: whenever the borrower
++ * schedules a kernel-side task, the CPU comes back here and this thread
++ * runs it -- this frame is left behind until the borrower is done, then
++ * the CPU returns to it and the function returns. Interrupts (UML's soft
++ * flag) must be off, as for a context switch.
++ */
++struct lend_home {
++	int cpu;
++	int (*fn)(void *);
++	void *arg;
++	struct os_cohost_home *home;
++	int *host_pid;
++	jmp_buf *back;
++};
++
++static void home_borrower(void *p)
++{
++	struct lend_home l = *(struct lend_home *) p;
++
++	*l.host_pid = syscall(__NR_getpid);
++	os_set_curr_cpu(l.cpu);
++	self_cpu = l.cpu;
++	is_borrower = 1;
++	self_home = l.home;
++	l.fn(l.arg);
++	/* Done: the CPU goes back to the frame in os_cohost_lend_home(). */
++	cohost_hand(&cpu_home[self_cpu], l.back, self_cpu);
++}
++
++int os_cohost_lend_home(int cpu, void *stack_top, int (*fn)(void *), void *arg,
++			struct os_cohost_home *home, int *host_pid)
++{
++	jmp_buf back;
++	struct lend_home l = { cpu, fn, arg, home, host_pid, &back };
++	volatile long pid = -1;
++	int status;
++
++	kvm_track = 1;
++	if (UML_SETJMP(&back) == 0) {
++		home->wake = 0;
++		cpu_home[cpu].wake = 0;
++		pid = cohost_spawn(stack_top, home_borrower, &l);
++		if (pid < 0)
++			return (int) pid;
++		cohost_park(&cpu_home[cpu]);
++	}
++	syscall(__NR_wait4, pid, &status, __WALL, NULL);
++	return 0;
++}
+diff --git a/arch/um/os-Linux/smp.c b/arch/um/os-Linux/smp.c
+index f7f233e9f..e1a0ae5e9 100644
+--- a/arch/um/os-Linux/smp.c
++++ b/arch/um/os-Linux/smp.c
+@@ -7,6 +7,9 @@
+ #include <errno.h>
+ #include <pthread.h>
+ #include <signal.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/syscall.h>
+ #include <kern_util.h>
+ #include <um_malloc.h>
+ #include <init.h>
+@@ -33,12 +36,15 @@ void os_set_curr_cpu(int cpu)
+ }
+ 
+ static pthread_t cpu_threads[CONFIG_NR_CPUS];
++/* co-hosted mode: an IPI can come from another host process */
++static int cpu_tids[CONFIG_NR_CPUS], kernel_tgid;
+ 
+ static void *cpu_thread(void *arg)
+ {
+ 	struct cpu_thread_data *data = arg;
+ 
+ 	__curr_cpu = data->cpu;
++	cpu_tids[data->cpu] = gettid();
+ 
+ 	uml_start_secondary(data);
+ 
+@@ -98,8 +104,19 @@ void os_start_secondary(void *arg, jmp_buf *switch_buf)
+ int os_send_ipi(int cpu, int vector)
+ {
+ 	union sigval value = { .sival_int = vector };
+-
+-	return pthread_sigqueue(cpu_threads[cpu], IPI_SIGNAL, value);
++	siginfo_t si;
++
++	if (!cpu_tids[cpu])
++		return pthread_sigqueue(cpu_threads[cpu], IPI_SIGNAL, value);
++	memset(&si, 0, sizeof(si));
++	si.si_signo = IPI_SIGNAL;
++	si.si_code = SI_QUEUE;
++	si.si_pid = kernel_tgid;
++	si.si_uid = getuid();
++	si.si_value = value;
++	if (syscall(__NR_rt_tgsigqueueinfo, kernel_tgid, cpu_tids[cpu], IPI_SIGNAL, &si))
++		return errno;
++	return 0;
+ }
+ 
+ static void __local_ipi_set(int enable)
+@@ -151,4 +168,6 @@ void __init os_init_smp(void)
+ 		panic("%s: sigaction failed, errno = %d", __func__, errno);
+ 
+ 	cpu_threads[0] = pthread_self();
++	cpu_tids[0] = gettid();
++	kernel_tgid = getpid();
+ }
+diff --git a/arch/um/os-Linux/time.c b/arch/um/os-Linux/time.c
+index 13ebc8691..d4fb4c794 100644
+--- a/arch/um/os-Linux/time.c
++++ b/arch/um/os-Linux/time.c
+@@ -62,6 +62,11 @@ int os_timer_set_interval(int cpu, unsigned long long nsecs)
+ {
+ 	struct itimerspec its;
+ 
++	if (os_cohost_self()) {
++		os_cohost_defer_timer(cpu, 2, nsecs);
++		return 0;
++	}
++
+ 	its.it_value.tv_sec = nsecs / UM_NSEC_PER_SEC;
+ 	its.it_value.tv_nsec = nsecs % UM_NSEC_PER_SEC;
+ 
+@@ -84,6 +89,11 @@ int os_timer_one_shot(int cpu, unsigned long long nsecs)
+ 		.it_interval.tv_nsec = 0, // we cheat here
+ 	};
+ 
++	if (os_cohost_self()) {
++		os_cohost_defer_timer(cpu, 1, nsecs);
++		return 0;
++	}
++
+ 	timer_settime(event_high_res_timer[cpu], 0, &its, NULL);
+ 	return 0;
+ }
+@@ -96,6 +106,10 @@ void os_timer_disable(int cpu)
+ {
+ 	struct itimerspec its;
+ 
++	if (os_cohost_self()) {
++		os_cohost_defer_timer(cpu, 3, 0);
++		return;
++	}
+ 	memset(&its, 0, sizeof(struct itimerspec));
+ 	timer_settime(event_high_res_timer[cpu], 0, &its, NULL);
+ }
