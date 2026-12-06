@@ -7,6 +7,7 @@
 # 环境变量：INIT_BOOT=<init_boot 镜像>（默认用原厂的，见 vinit/mkstock.sh）、BOOTS=<最多开机次数>（安卓里 reboot 后再开）、
 #           PROBE_EXTRA / PROBE_EXTRA_<n>（往控制台敲的命令）、SHARE=<目录>（hostfs 共享）、
 #           GSI=<system.img>（用导入的系统：只换 system，vendor/system_dlkm 用镜像目录里的，和手机 App 一样挂 5 个盘）
+#           STOP_AT=<正则>（日志里一出现就关掉 QEMU，比如同址测试用 STOP_AT="Run /init as init process|Kernel panic"）
 # 镜像目录里要有：system.img vendor.img product.img system_ext.img system_dlkm.img（lpunpack 拆出来的）
 set -euo pipefail
 KERNEL=$1 IMG=$2 LOG=$3 TIMEOUT=${4:-3000}; shift 4 || true
@@ -129,5 +130,14 @@ timeout "$TIMEOUT" qemu-system-aarch64 -M virt -cpu max,pauth-impdef=on -smp 4 -
   -kernel "$HOSTK" -initrd "$W/hostinitrd.gz" -append "console=ttyAMA0 rdinit=/init quiet" \
   -drive file="$W/work.img",if=virtio,format=raw,cache=unsafe \
   "${NET[@]}" \
-  > "$LOG" 2>&1 || true
+  > "$LOG" 2>&1 &
+q=$!
+# STOP_AT=<正则>：日志里一出现就关掉 QEMU（比如同址测试只看到 "Run /init" 为止，不用等安卓开完）
+if [ -n "${STOP_AT:-}" ]; then
+  while kill -0 $q 2>/dev/null; do
+    if grep -aqE "$STOP_AT" "$LOG" 2>/dev/null; then sleep 2; kill $q 2>/dev/null; break; fi
+    sleep 2
+  done
+fi
+wait $q || true
 echo "QEMU 结束"
