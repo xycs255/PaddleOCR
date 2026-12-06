@@ -32,6 +32,8 @@ mkdir -p "$W"
 CC="clang --target=aarch64-linux-gnu --sysroot=/usr/aarch64-linux-gnu -fuse-ld=lld -static -O2 -L/usr/lib/gcc-cross/aarch64-linux-gnu/13 -B/usr/lib/gcc-cross/aarch64-linux-gnu/13"
 rm -rf "$W/vinitroot" && mkdir -p "$W/vinitroot"
 $CC -Wall -o "$W/vinitroot/vinit" "$HERE/../vinit/vinit.c"
+# 同址模式整程序测试用的小程序（和 App 一样放进 vinit.cpio；启动参数 cohost_exec=2 时 cohost_test 才运行它）
+$CC -Wall -s -o "$W/vinitroot/cohost-hello" "$HERE/../cohost/cohost-hello.c"
 (cd "$W/vinitroot" && find . -mindepth 1 | cpio -o -H newc 2>/dev/null) > "$W/vinit.cpio"
 "$HERE/../vinit/mkstock.sh" "$W/init_boot-stock.img"
 
