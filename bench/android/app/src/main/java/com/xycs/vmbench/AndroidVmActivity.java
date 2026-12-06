@@ -62,7 +62,7 @@ public class AndroidVmActivity extends Activity {
   /** 关键行：不管在日志哪里出现都留下来，复制时放在最前面。 */
   private final StringBuilder keyLines = new StringBuilder();
   private static final java.util.regex.Pattern KEY_LINE = java.util.regex.Pattern.compile(
-      "cohost_test|cohost-hello|Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/system/etc/init/hw|Co-hosted layout|Address space|Kernel image shared|Kernel command line|Kernel panic|BUG:|Oops");
+      "cohost_test|cohost-hello|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/system/etc/init/hw|Co-hosted layout|Address space|Kernel image shared|Kernel command line|Kernel panic|BUG:|Oops");
   private TextView out;
   private TextView status;
   private volatile int stage;
