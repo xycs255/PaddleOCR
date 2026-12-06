@@ -54,7 +54,6 @@ public class AndroidVmActivity extends Activity {
   // 改了分辨率要重开 App；DPI 是开机参数，下次开机就生效
   private static final int[][] RES_CHOICES = {{720, 1280}, {1080, 1920}, {1080, 2340}};
   private static final int[] DPI_CHOICES = {0, 240, 320, 400, 480};  // 0 = 按分辨率（宽 360dp）
-  private static final int[] MEM_CHOICES = {0, 2048, 3072, 4096, 6144};  // 0 = 自动（手机内存的 1/4，2–4 GB）
   private int guestW = 720, guestH = 1280;
   // 开发者选项里「同址模式测试」打开时加的开机参数
   private static final String COHOST_TEST_ARGS = "kimage=shared cohost_layout=1 cohost_test=20 cohost_exec=2";
@@ -81,7 +80,8 @@ public class AndroidVmActivity extends Activity {
   // 界面（v61 重做）：配色和控件样式在 Ui 里
   private Ui u;
   private TextView subtitle, sysValue, tabScreen, tabLog;
-  private static final int[] CPU_CHOICES = {1, 2, 4, 6};
+  /** 内核编译时的 CONFIG_NR_CPUS */
+  private static final int KERNEL_MAX_CPUS = 8;
   private LinearLayout setupCard, statusRow, sysRow;
   private android.view.View statusDot;
   private FrameLayout area;
@@ -717,7 +717,24 @@ public class AndroidVmActivity extends Activity {
   /** 这次开机的内存（MB）：设置里选的，或者自动 = 手机内存的 1/4，限在 2–4 GB */
   private long memMb() {
     int m = prefs().getInt("memMb", 0);
-    return m > 0 ? m : Math.min(4096, Math.max(2048, totalRamMb() / 4));
+    return m > 0 ? m : autoMemMb(totalRamMb());
+  }
+
+  /** 自动档：手机内存的 1/3，2–8 GB，按 512 MB 取整 */
+  private static long autoMemMb(long total) {
+    return Math.min(8192, Math.max(2048, total / 3)) / 512 * 512;
+  }
+
+  /** 手机的核心数（含暂时下线的小核），读 /sys/devices/system/cpu/possible，比如「0-7」 */
+  private static int hostCores() {
+    int n = Runtime.getRuntime().availableProcessors();
+    try (BufferedReader r = new BufferedReader(new java.io.FileReader("/sys/devices/system/cpu/possible"))) {
+      String l = r.readLine().trim();
+      int dash = l.lastIndexOf('-');
+      n = Math.max(n, Integer.parseInt(dash >= 0 ? l.substring(dash + 1) : l) + 1);
+    } catch (Exception ignored) {
+    }
+    return n;
   }
 
   /** 开机用的 DPI：设置里选的，或者按分辨率（宽 360dp，和手机一样的布局） */
@@ -738,27 +755,41 @@ public class AndroidVmActivity extends Activity {
     pg.dialog.setOnDismissListener(d -> refresh());
 
     pg.section("虚拟机");
-    String[] cpus = new String[CPU_CHOICES.length];
+    // 1 核到手机全部核心（内核最多 KERNEL_MAX_CPUS 个）。全给出去时虚拟机和手机自己的渲染、界面抢核，只提醒不拦
+    int host = hostCores(), maxCpu = Math.min(host, KERNEL_MAX_CPUS);
+    List<Integer> cpuVals = new ArrayList<>();
+    for (int c : new int[] {1, 2, 4, 6, 8, 10, 12, 16}) if (c < maxCpu) cpuVals.add(c);
+    cpuVals.add(maxCpu);
+    String[] cpus = new String[cpuVals.size()];
     int ci = 0;
-    for (int i = 0; i < CPU_CHOICES.length; i++) {
-      cpus[i] = CPU_CHOICES[i] + " 核";
-      if (CPU_CHOICES[i] == ncpus) ci = i;
+    for (int i = 0; i < cpus.length; i++) {
+      int c = cpuVals.get(i);
+      cpus[i] = c + " 核" + (c >= host ? "（全部，手机自己会变卡）" : "");
+      if (c <= ncpus) ci = i;
     }
-    pg.choice("处理器", "虚拟机能同时用几个手机核心", cpus, ci, !running, w -> {
-      ncpus = CPU_CHOICES[w];
+    pg.choice("处理器", "手机有 " + host + " 核；虚拟机能同时用几个", cpus, ci, !running, w -> {
+      ncpus = cpuVals.get(w);
       prefs().edit().putInt("ncpus", ncpus).apply();
     });
-    long total = totalRamMb();
+    // 2 GB 到「手机内存减 3 GB」。虚拟机内存用到才真正占，但安卓会慢慢拿来当缓存，
+    // 超过手机内存一半后手机紧张时系统可能直接杀掉 App——标出来，不拦
+    long total = totalRamMb(), maxMem = Math.max(2048, (total - 3072) / 1024 * 1024);
     List<String> memItems = new ArrayList<>();
     List<Integer> memVals = new ArrayList<>();
     int mi = 0, curMem = prefs().getInt("memMb", 0);
-    for (int m : MEM_CHOICES) {
-      if (m > 0 && m > total / 2) continue;  // 最多给手机内存的一半
+    memVals.add(0);
+    memItems.add("自动（" + memText(autoMemMb(total)) + "）");
+    for (int m = 2048; m <= maxMem; m += 1024) {
       if (m == curMem) mi = memVals.size();
       memVals.add(m);
-      memItems.add(m == 0 ? "自动（" + memText(Math.min(4096, Math.max(2048, total / 4))) + "）" : memText(m));
+      memItems.add(memText(m) + (m > total / 2 ? "（手机内存紧时可能被杀）" : ""));
     }
-    pg.choice("内存", String.format(Locale.ROOT, "手机共 %.1f GB；给多了手机自己会卡", total / 1024.0),
+    if (curMem > 0 && mi == 0) {  // 以前存的值不在新档位里，照样显示出来
+      mi = memVals.size();
+      memVals.add(curMem);
+      memItems.add(memText(curMem));
+    }
+    pg.choice("内存", String.format(Locale.ROOT, "手机共 %.1f GB；用到才真正占用", total / 1024.0),
         memItems.toArray(new String[0]), mi, !running, w -> prefs().edit().putInt("memMb", memVals.get(w)).apply());
 
     pg.section("屏幕");
