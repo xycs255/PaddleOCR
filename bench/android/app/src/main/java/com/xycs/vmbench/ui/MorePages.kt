@@ -240,7 +240,7 @@ fun StoragePage() {
   val sizes = remember(t) {
     val items = mutableListOf<Triple<String, Long, String?>>()
     items += Triple("系统镜像（Android 14）", VmStore.usedBytes(store.image.dir), null)
-    if (store.gsi.ready()) items += Triple("导入的 GSI", VmStore.usedBytes(store.gsi.dir), null)
+    for (g in store.gsis()) items += Triple("导入的 GSI：" + g.title(), VmStore.usedBytes(g.dir), "gsi:" + g.id())
     for (c in store.list()) items += Triple(c.name, VmStore.usedBytes(c.dir), c.id)
     items += Triple("共享文件和缓存", VmStore.usedBytes(engine.shareDir()) + VmStore.usedBytes(store.ctx.cacheDir), null)
     items
@@ -269,6 +269,17 @@ fun StoragePage() {
     card("items") {
       for ((name, size, id) in sizes) {
         when {
+          id != null && id.startsWith("gsi:") -> {
+            val g = store.gsis().firstOrNull { "gsi:" + it.id() == id }
+            ArrowRow(name, g?.info() ?: "", VmStore.sizeText(size), icon = Ic.Layers, enabled = !engine.running()) {
+              val n = if (g != null) store.usersOf(g) else 0
+              AppState.confirm("删除「${g?.title()}」？", if (n > 0) "有 $n 台虚拟手机在用它，删了它们就开不了机（可以在设置里换一个系统）。" else "没有虚拟手机在用它。",
+                "删除", danger = true) {
+                g?.delete()
+                AppState.refresh()
+              }
+            }
+          }
           id != null -> ArrowRow(name, value = VmStore.sizeText(size), icon = Ic.Phone) { AppState.go(Route.VmSettings(id)) }
           name.startsWith("系统镜像") -> ArrowRow(name, if (store.image.ready()) "已下载" else "没下载完", VmStore.sizeText(size),
             icon = Ic.Download, enabled = !engine.running() && !engine.downloading) {
@@ -278,13 +289,6 @@ fun StoragePage() {
               store.image.dir.mkdirs()
               Setup.welcome = true
               AppState.go(Route.Preparing)
-            }
-          }
-          name.startsWith("导入的 GSI") -> ArrowRow(name, store.gsi.info(), VmStore.sizeText(size), icon = Ic.Layers,
-            enabled = !engine.running()) {
-            AppState.confirm("删除导入的 GSI？", "用它的虚拟手机就开不了机了（可以在设置里换回原版）。", "删除", danger = true) {
-              store.gsi.delete()
-              AppState.refresh()
             }
           }
           else -> ArrowRow(name, "清理", VmStore.sizeText(size), icon = Ic.Folder, enabled = !engine.running()) {

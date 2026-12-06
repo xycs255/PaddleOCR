@@ -129,6 +129,13 @@ class UiShotTest {
     go(a, "${prefix}10-detail-stopped", Route.Detail(gsi.id))
     go(a, "${prefix}11-vm-settings", Route.Detail(main.id), Route.VmSettings(main.id))
     AppState.draft.reset(store)
+    for ((n, info) in listOf("lineage-21.0-arm64_bvN.img.xz" to "ext4，2410 MB", "system-td-arm64-ab-vanilla.img.xz" to "erofs，1630 MB")) {
+      val g = store.newGsiSlot()
+      File(g.dir, "system.img").writeText("x")
+      File(g.dir, "INFO").writeText("$n（$info）")
+    }
+    gsi.system = VmConfig.gsi(store.gsis().first().id())
+    gsi.save()
     go(a, "${prefix}12-new-system", Route.NewSystem)
     go(a, "${prefix}13-new-hardware", Route.NewSystem, Route.NewHardware)
     go(a, "${prefix}14-app-settings", Route.AppSettings)

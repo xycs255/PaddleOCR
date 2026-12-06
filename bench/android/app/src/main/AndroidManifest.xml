@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
   <!-- 下载官方系统镜像；虚拟机通过手机上网 -->
   <uses-permission android:name="android.permission.INTERNET" />
+  <!-- 欢迎页看连没连 Wi-Fi（ConnectivityManager.getActiveNetwork 要它，没声明会抛 SecurityException：v83–v85 全新安装一打开就闪退） -->
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
   <!-- 「后台常驻通知」：虚拟手机开着时的前台服务；「开机完成时通知我」 -->
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />

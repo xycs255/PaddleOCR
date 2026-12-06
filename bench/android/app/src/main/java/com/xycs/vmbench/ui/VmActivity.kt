@@ -41,6 +41,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
   private val notifPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
   override fun onCreate(state: Bundle?) {
+    CrashLog.install(this)
     enableEdgeToEdge()
     super.onCreate(state)
     engine = VmEngine.get(this)
@@ -48,6 +49,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     engine.addListener(this)
     if (state == null) startRoute(intent)
     setContent { Root() }
+    if (state == null) CrashLog.showIfAny(this)
   }
 
   /** 第一次打开（没有虚拟手机）→ 欢迎页；重开 App 带着要开机的那台；设了「打开时自动开机」的那台 */

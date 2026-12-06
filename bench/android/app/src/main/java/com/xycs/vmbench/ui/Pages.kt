@@ -336,10 +336,11 @@ fun phantomLimitOff(): Boolean? {
   }
 }
 
-fun onWifi(): Boolean {
-  val cm = store.ctx.getSystemService(android.net.ConnectivityManager::class.java) ?: return false
-  val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
-  return caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+fun onWifi(): Boolean = try {
+  val cm = store.ctx.getSystemService(android.net.ConnectivityManager::class.java)
+  cm?.getNetworkCapabilities(cm.activeNetwork)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
+} catch (e: Exception) {  // 只是个提示，查不到就当没连
+  false
 }
 
 @Composable
@@ -356,8 +357,11 @@ fun WelcomePage() {
       Text("我有自己的系统镜像（GSI）", fontSize = 14.sp, color = pal.primaryText,
         modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 12.dp).clickable {
           AppState.draft.reset(store)
-          AppState.draft.system = VmConfig.GSI
           AppState.go(Route.NewSystem)
+          // 已经导入过的直接选；没有就马上去选文件
+          val have = store.gsis()
+          if (have.isNotEmpty()) AppState.draft.system = VmConfig.gsi(have.last().id())
+          else importGsi { AppState.draft.system = VmConfig.gsi(it) }
         })
     }
   }) {
@@ -559,7 +563,7 @@ fun NewSystemPage() {
   val pal = LocalPal.current
   AppState.tick
   val d = AppState.draft
-  val gsiReady = store.gsi.ready()
+  val gsis = store.gsis()
   val others = store.list()
   Page("新建虚拟手机", bottom = {
     Column(Modifier.background(pal.bg).padding(16.dp)) {
@@ -570,7 +574,8 @@ fun NewSystemPage() {
       Btn(if (src != null) "复制" else "下一步", {
         if (d.name.isBlank()) d.name = store.freeName("虚拟手机")
         if (src != null) Setup.begin(false) else AppState.go(Route.NewHardware)
-      }, Modifier.fillMaxWidth(), enabled = !busySrc && engine.job == null && (d.system != VmConfig.GSI || gsiReady || d.cloneFrom != null))
+      }, Modifier.fillMaxWidth(), enabled = !busySrc && engine.job == null && !engine.importingSys
+          && (d.cloneFrom != null || !d.system.startsWith("gsi") || gsis.any { VmConfig.gsi(it.id()) == d.system }))
     }
   }) {
     item("step") { Note("1/2 · 选一个系统", Modifier.padding(bottom = 4.dp)) }
@@ -581,20 +586,22 @@ fun NewSystemPage() {
         d.cloneFrom = null
       }
     }
-    live("gsi") {
-      val summary = when {
-        engine.importingSys -> engine.sysWhat + if (engine.sysAll > 0) " ${engine.sysDone * 100 / engine.sysAll}%" else ""
-        gsiReady -> "已导入：" + store.gsi.info()
-        else -> "选手机上的 system.img（.zip / .xz / .gz 也行）。vendor 和内核用原版的"
-      }
-      OptionCard("导入 GSI", summary, d.system == VmConfig.GSI && d.cloneFrom == null, icon = Ic.Upload, enabled = !engine.importingSys) {
+    for (g in gsis) item("gsi-" + g.id()) {
+      val n = store.usersOf(g)
+      OptionCard(g.title(), "导入的系统：" + g.info() + if (n > 0) "。$n 台在用" else "",
+        d.system == VmConfig.gsi(g.id()) && d.cloneFrom == null, icon = Ic.Layers) {
         d.cloneFrom = null
-        d.system = VmConfig.GSI
-        if (!gsiReady) importGsi { d.system = VmConfig.GSI }
+        d.system = VmConfig.gsi(g.id())
       }
-      if (gsiReady && d.system == VmConfig.GSI && d.cloneFrom == null) {
-        Text("换一个 GSI", fontSize = 14.sp, color = pal.primaryText,
-          modifier = Modifier.padding(start = 28.dp, bottom = 10.dp).clickable { importGsi { } })
+    }
+    live("gsi-new") {
+      val summary = if (engine.importingSys) engine.sysWhat + if (engine.sysAll > 0) " ${engine.sysDone * 100 / engine.sysAll}%" else ""
+        else "选手机上的 system.img（.zip / .xz / .gz 也行）。vendor 和内核用原版的；以前导入的都留着"
+      OptionCard(if (gsis.isEmpty()) "导入 GSI" else "再导入一个 GSI", summary, false, icon = Ic.Upload, enabled = !engine.importingSys) {
+        importGsi {
+          d.cloneFrom = null
+          d.system = VmConfig.gsi(it)
+        }
       }
     }
     if (others.isNotEmpty()) live("clone") {
@@ -621,8 +628,9 @@ fun NewSystemPage() {
   }
 }
 
-fun importGsi(done: () -> Unit) {
-  AppState.host.pick(arrayOf("*/*")) { uri -> engine.importSystem(uri) { done() } }
+/** 选一个文件导入成新的系统，成功后回调它的编号 */
+fun importGsi(done: (String) -> Unit) {
+  AppState.host.pick(arrayOf("*/*")) { uri -> engine.importSystem(uri) { id -> done(id) } }
 }
 
 // ---------------- 新建：② 硬件 ----------------

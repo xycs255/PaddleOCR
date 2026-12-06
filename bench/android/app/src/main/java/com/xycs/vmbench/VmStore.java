@@ -13,7 +13,8 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * 所有虚拟手机（files/vms/ 下每台一个目录）和共用的系统镜像（files/android14/ 原版、files/gsi/ 导入的）。
+ * 所有虚拟手机（files/vms/ 下每台一个目录）和共用的系统镜像（files/android14/ 原版、files/gsis/&lt;编号&gt;/ 导入的，
+ * 可以导入好几个，每台自己选用哪个）。
  * 同时只开一台（渲染器、网络、共享目录每个 App 进程只有一份）。
  */
 public final class VmStore {
@@ -30,7 +31,8 @@ public final class VmStore {
   public final Context ctx;
   public final File root;
   public final AndroidImage image;
-  public final SystemImport gsi;
+  /** 导入的系统都在这下面，每个一个目录 */
+  public final File gsiRoot;
   private final List<VmConfig> vms = new ArrayList<>();
 
   public static synchronized VmStore get(Context c) {
@@ -42,9 +44,70 @@ public final class VmStore {
     ctx = c;
     root = new File(c.getFilesDir(), "vms");
     image = new AndroidImage(new File(c.getFilesDir(), "android14"));
-    gsi = new SystemImport(new File(c.getFilesDir(), "gsi"));
+    gsiRoot = new File(c.getFilesDir(), "gsis");
     migrate();
     reload();
+    migrate86();
+  }
+
+  // ---- 导入的系统（GSI） ----
+
+  /** 导入好的，按导入的先后 */
+  public List<SystemImport> gsis() {
+    List<SystemImport> l = new ArrayList<>();
+    File[] ds = gsiRoot.listFiles();
+    if (ds != null)
+      for (File d : ds) {
+        SystemImport s = new SystemImport(d);
+        if (d.isDirectory() && s.ready()) l.add(s);
+      }
+    Collections.sort(l, (a, b) -> Long.compare(new File(a.dir, "INFO").lastModified(), new File(b.dir, "INFO").lastModified()));
+    return l;
+  }
+
+  /** 这台用的导入系统；不是 GSI 或者已经删了是 null */
+  public SystemImport gsiOf(VmConfig c) {
+    String id = c.gsiId();
+    if (id == null || id.isEmpty() || id.contains("/")) return null;
+    SystemImport s = new SystemImport(new File(gsiRoot, id));
+    return s.ready() ? s : null;
+  }
+
+  /** 新导入一个用的空位置（g1、g2……，删过的编号不再用，免得还指着它的虚拟手机认错系统） */
+  public synchronized SystemImport newGsiSlot() {
+    gsiRoot.mkdirs();
+    SharedPreferences p = prefs();
+    int n = Math.max(1, p.getInt("gsiNext", 1));
+    while (new File(gsiRoot, "g" + n).exists()) n++;
+    p.edit().putInt("gsiNext", n + 1).apply();
+    File d = new File(gsiRoot, "g" + n);
+    d.mkdirs();
+    return new SystemImport(d);
+  }
+
+  /** 有几台在用这个导入的系统 */
+  public synchronized int usersOf(SystemImport s) {
+    int n = 0;
+    for (VmConfig c : vms) if (VmConfig.gsi(s.id()).equals(c.system)) n++;
+    return n;
+  }
+
+  /** v85 及以前只有一个导入的系统（files/gsi/）：搬成 files/gsis/g1，用它的虚拟手机改成 gsi:g1 */
+  private void migrate86() {
+    File old = new File(ctx.getFilesDir(), "gsi");
+    boolean moved = false;
+    if (old.isDirectory()) {
+      gsiRoot.mkdirs();
+      File to = new File(gsiRoot, "g1");
+      moved = !to.exists() && new SystemImport(old).ready() && old.renameTo(to);
+      if (!moved && !new SystemImport(old).ready()) deleteTree(old);
+      if (moved && prefs().getInt("gsiNext", 1) < 2) prefs().edit().putInt("gsiNext", 2).apply();
+    }
+    for (VmConfig c : list())
+      if ("gsi".equals(c.system)) {
+        c.system = VmConfig.gsi("g1");
+        c.save();
+      }
   }
 
   public SharedPreferences prefs() {
@@ -226,7 +289,7 @@ public final class VmStore {
   public synchronized void deleteAll() {
     deleteTree(root);
     deleteTree(image.dir);
-    deleteTree(gsi.dir);
+    deleteTree(gsiRoot);
     vms.clear();
   }
 
@@ -245,9 +308,10 @@ public final class VmStore {
       c.root = rootOf(c.dir);
       c.save();
     }
+    SystemImport gsi = new SystemImport(new File(ctx.getFilesDir(), "gsi"));
     if (gsi.ready()) {
       VmConfig c = newFromPrefs("GSI 测试机", p);
-      c.system = VmConfig.GSI;
+      c.system = "gsi";  // migrate86() 再改成 gsi:g1
       gsi.userdata().renameTo(c.userdata());
       // 以前两个系统共用一个 init_boot：GSI 这台从原厂开始
       try {
@@ -348,7 +412,9 @@ public final class VmStore {
   }
 
   public String systemName(VmConfig c) {
-    return c.isGsi() ? (gsi.ready() ? "导入的 GSI" : "导入的 GSI（已删除）") : "Android 14 原版";
+    if (!c.isGsi()) return "Android 14 原版";
+    SystemImport s = gsiOf(c);
+    return s != null ? s.title() : "导入的系统（已删除）";
   }
 
   public static String rootName(String root) {
@@ -361,6 +427,6 @@ public final class VmStore {
 
   /** 系统镜像能不能开机 */
   public boolean systemReady(VmConfig c) {
-    return image.ready() && (!c.isGsi() || gsi.ready());
+    return image.ready() && (!c.isGsi() || gsiOf(c) != null);
   }
 }

@@ -52,6 +52,20 @@ final class SystemImport {
     return new File(dir, "userdata.img");
   }
 
+  /** 导入的编号（目录名，g1、g2……） */
+  String id() {
+    return dir.getName();
+  }
+
+  /** 短名字：导入时的文件名（不带扩展名） */
+  String title() {
+    String s = info();
+    int i = s.indexOf('（');
+    if (i > 0) s = s.substring(0, i);
+    s = s.replaceAll("(?i)(\\.(img|zip|xz|gz|sparse))+$", "");
+    return s.isEmpty() ? "导入的系统 " + id() : s;
+  }
+
   boolean ready() {
     return system().exists() && new File(dir, "INFO").exists();
   }
@@ -70,6 +84,7 @@ final class SystemImport {
   void delete() {
     File[] fs = dir.listFiles();
     if (fs != null) for (File f : fs) f.delete();
+    dir.delete();
   }
 
   /** 只清掉导入系统的 /data（下次启动重新格式化） */
@@ -149,7 +164,14 @@ final class SystemImport {
     return n == h.length && le32(h, PEEK) == LP_GEOMETRY_MAGIC;
   }
 
-  /** zip：取名字是 system.img（或 system.img.xz / .gz、system_a.img 之类）的那一项，没有就取最大的 .img */
+  /** 不是 system 的分区镜像：zip 里碰到这些不取 */
+  private static final String NOT_SYSTEM =
+      "(boot|init_boot|vendor_boot|recovery|dtbo|vbmeta.*|vendor.*|odm.*|product.*|system_ext.*|system_dlkm.*|super.*|userdata.*|cache|persist|modem.*|.*logo.*)";
+
+  /**
+   * zip：取名字是 system.img（或 system.img.xz / .gz、system_a.img 之类）的那一项；没有就取唯一一个不像别的分区的
+   * 镜像（GSI 的 zip 里常常只有一个「lineage-21.0-…-arm64_bvN.img」之类的文件）。zip 只能顺着读，所以是碰到就取。
+   */
   private String fromZip(InputStream raw, File out, int depth) throws IOException {
     ZipInputStream z = new ZipInputStream(raw);
     List<String> names = new ArrayList<>();
@@ -159,9 +181,11 @@ final class SystemImport {
       String base = full.substring(full.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
       names.add(full);
       if (e.isDirectory()) continue;
-      if (base.matches("system(_a)?\\.img(\\.(xz|gz|sparse))?") || base.matches("system(_a)?(\\.sparse)?\\.img")) {
-        return unpack(new BufferedInputStream(z, 1 << 16), out, full, depth + 1);
-      }
+      boolean sys = base.matches("system(_a)?\\.img(\\.(xz|gz|sparse))?") || base.matches("system(_a)?(\\.sparse)?\\.img");
+      String stem = base.replaceAll("\\.(xz|gz)$", "").replaceAll("(\\.sparse)?\\.img$", "");
+      boolean anyImg = base.matches(".*\\.img(\\.(xz|gz))?") && !stem.matches(NOT_SYSTEM) && e.getSize() != 0
+          && (e.getSize() < 0 || e.getSize() > (64L << 20));
+      if (sys || anyImg) return unpack(new BufferedInputStream(z, 1 << 16), out, full, depth + 1);
     }
     throw new IOException("zip 里没有 system.img（里面有：" + String.join("、", names.subList(0, Math.min(names.size(), 12)))
         + (names.size() > 12 ? " 等 " + names.size() + " 个" : "") + "）");

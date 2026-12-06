@@ -13,13 +13,15 @@ import org.json.JSONObject;
  * /data（userdata.img）、init_boot 分区（init_boot.img）和开机记录（logs/）。系统镜像多台共用。
  */
 public final class VmConfig {
-  public static final String STOCK = "stock", GSI = "gsi";
+  public static final String STOCK = "stock";
+  /** 导入的系统：「gsi:<导入的编号>」，对应 files/gsis/<编号>/（v85 及以前只有一个，叫「gsi」，v86 搬成 gsi:g1） */
+  public static final String GSI_PREFIX = "gsi:";
   public static final String ROOT_OFFICIAL = "official", ROOT_NOVA = "nova", ROOT_NONE = "none";
 
   public final String id;
   public final File dir;
   public String name = "虚拟手机";
-  /** stock = 原版 Android 14；gsi = 导入的系统（只换 system，vendor 用原版的） */
+  /** stock = 原版 Android 14；gsi:<编号> = 导入的系统（只换 system，vendor 用原版的） */
   public String system = STOCK;
   public int cpus = 4;
   /** 0 = 自动（手机内存的 1/3，2–8 GB） */
@@ -55,7 +57,16 @@ public final class VmConfig {
   }
 
   public boolean isGsi() {
-    return GSI.equals(system);
+    return system.startsWith("gsi");
+  }
+
+  /** 用的是哪个导入的系统（不是 GSI 就是 null） */
+  public String gsiId() {
+    return system.startsWith(GSI_PREFIX) ? system.substring(GSI_PREFIX.length()) : null;
+  }
+
+  public static String gsi(String id) {
+    return GSI_PREFIX + id;
   }
 
   public boolean hasRoot() {

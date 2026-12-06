@@ -482,15 +482,12 @@ fun VmSettingsPage(c: VmConfig) {
     }
     section("系统")
     card("sys") {
-      val gsi = store.gsi.ready()
-      ChoiceRow("系统", if (c.isGsi() && !gsi) "导入的 GSI 已经删了" else "换系统会清空这台的 /data",
-        listOf("Android 14 原版", if (gsi) "导入的 GSI" else "导入的 GSI（先导入）"), if (c.isGsi()) 1 else 0, !running) { i ->
-        val want = if (i == 1) VmConfig.GSI else VmConfig.STOCK
-        if (want == c.system) return@ChoiceRow
-        if (want == VmConfig.GSI && !gsi) {
-          importGsi { }
-          return@ChoiceRow
-        }
+      val gsis = store.gsis()
+      val keys = listOf(VmConfig.STOCK) + gsis.map { VmConfig.gsi(it.id()) }
+      val names = listOf("Android 14 原版") + gsis.map { it.title() } + (if (engine.importingSys) "正在导入……" else "导入新的 GSI…")
+      val gone = c.isGsi() && store.gsiOf(c) == null
+      fun switchTo(want: String) {
+        if (want == c.system) return
         AppState.confirm("换系统？", "要清空这台的 /data（装的 App 和数据都没了）。", "清空并换", danger = true) {
           engine.runJob("换系统", {
             c.system = want
@@ -498,6 +495,11 @@ fun VmSettingsPage(c: VmConfig) {
             store.factoryReset(c)
           }) { rev++ }
         }
+      }
+      ChoiceRow("系统", if (gone) "它用的导入系统已经删了，换一个" else "换系统会清空这台的 /data",
+        names, if (gone) -1 else keys.indexOf(c.system), !running) { i ->
+        if (i < keys.size) switchTo(keys[i])
+        else if (!engine.importingSys) importGsi { switchTo(VmConfig.gsi(it)) }
       }
     }
     section("运行")

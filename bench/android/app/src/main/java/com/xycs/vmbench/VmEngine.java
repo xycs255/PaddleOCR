@@ -411,7 +411,12 @@ public final class VmEngine {
 
   // ---- 导入系统镜像（GSI） ----
 
-  public void importSystem(Uri uri, Runnable done) {
+  /** 导入成另一个系统（以前导入的都留着）；成功后在界面线程回调新系统的编号 */
+  public interface Imported {
+    void done(String id);
+  }
+
+  public void importSystem(Uri uri, Imported done) {
     String name = displayName(uri);
     long size = -1;
     try (android.database.Cursor c = ctx.getContentResolver().query(uri,
@@ -429,10 +434,11 @@ public final class VmEngine {
     sysAll = size;
     changed();
     long total = size;
+    SystemImport slot = store.newGsiSlot();
     new Thread(() -> {
       try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
         if (in == null) throw new IOException("读不到文件");
-        String line = store.gsi.importFrom(in, name, total, (what, d, all) -> {
+        String line = slot.importFrom(in, name, total, (what, d, all) -> {
           sysWhat = what;
           sysDone = d;
           sysAll = all;
@@ -441,8 +447,9 @@ public final class VmEngine {
         post("导入系统完成：" + line);
         importingSys = false;
         changed();
-        if (done != null) ui.post(done);
+        if (done != null) ui.post(() -> done.done(slot.id()));
       } catch (Exception e) {
+        slot.delete();
         importingSys = false;
         post("导入系统失败：" + e.getMessage());
         toast("导入失败：" + e.getMessage());
@@ -493,7 +500,7 @@ public final class VmEngine {
     if (!new File(ctx.getApplicationInfo().nativeLibraryDir, "libumlandroid.so").exists())
       return "这个 APK 里没有安卓版内核（编译时没运行 android/build-app.sh）";
     if (!store.image.ready()) return "还没下载系统";
-    if (c.isGsi() && !store.gsi.ready()) return "导入的 GSI 已经删了，在设置里换成原版或重新导入";
+    if (c.isGsi() && store.gsiOf(c) == null) return "它用的导入系统已经删了，在设置里换一个系统或重新导入";
     if (job != null) return job + "，等它做完";
     return null;
   }
@@ -596,10 +603,11 @@ public final class VmEngine {
       store.prepareInitBoot(c);
       post("新建 init_boot 分区（" + (BootLoader.patchedFamily(dir) != null ? "已装 " + VmStore.rootName(c.root) : "原厂") + "）");
     }
-    boolean gsiBoot = c.isGsi();
+    SystemImport gsi = store.gsiOf(c);
+    boolean gsiBoot = gsi != null;
     File userdata = c.userdata();
     post("「" + c.name + "」：" + store.systemName(c) + " · " + store.summary(c));
-    if (gsiBoot) post("系统：导入的 " + store.gsi.info() + "（vendor、内核用原版的）");
+    if (gsiBoot) post("系统：导入的 " + gsi.info() + "（vendor、内核用原版的）");
     if (!userdata.exists()) {
       try (RandomAccessFile f = new RandomAccessFile(userdata, "rw")) {
         f.setLength(VmStore.USERDATA_BYTES);
@@ -726,7 +734,7 @@ public final class VmEngine {
       // GSI 的 system 里自带 product 和 system_ext，不挂这两个盘。user 版 GSI 的 init 会强制打开 SELinux，
       // 内核参数 selinux_permissive=1 让它保持宽容模式（内核补丁 0018），和原版一样
       cmd.addAll(Arrays.asList(
-          "ubd0r=" + store.gsi.system().getPath(),
+          "ubd0r=" + store.gsiOf(c).system().getPath(),
           "ubd1r=" + image.part("vendor").getPath(),
           "ubd2r=" + image.part("system_dlkm").getPath(),
           "ubd3=" + userdata.getPath(),
