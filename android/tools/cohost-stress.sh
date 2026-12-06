@@ -1,6 +1,6 @@
 #!/bin/bash
 # 同址模式压力测试：反复开机跑 cohost-hello 全套（fork、线程、ptrace、busybox 测试集同时跑几份），
-# 虚拟 CPU 个数轮换，每次开机记一行结果；失败或卡住（超时）的那次日志留下，通过的删掉。
+# 虚拟 CPU 个数轮换，每次开机记一行结果；失败、卡住（超时）或有检查项 WRONG 的那次日志留下，通过的删掉。
 # 用法：tools/cohost-stress.sh <UML 内核> <镜像目录> <结果目录> [次数，默认 1000] [CPU 个数轮换，默认 "1 2 3 4"]
 # 环境变量：STRESS=<n>（同时跑几份测试集，默认 2）、TIMEOUT=<秒>（每次开机，默认 1200）、
 #   ARGS="<内核参数>"（加在每次开机的命令行后面，比如调试内核的 cohost_trace=2）、STOP_ON_FAIL=1（第一次不过就停）
@@ -28,7 +28,9 @@ while [ $i -lt "$N" ] && [ ! -e "$OUT/stop" ]; do
     c2=$(grep -a "cohost_test:   C2:" "$f" | grep -o "(ok)\|(CHECK)")
     cb=$(grep -a "cohost_test:   C1.8b:" "$f" | grep -o "[0-9]* lost (ok)\|lost (CHECK)\|[0-9]* lost")
     fl=$(grep -a "| FAIL\|ptrace: FAIL\|(WRONG)\|Kernel panic\|BUG:\|Oops" "$f" | sed 's/.*| //' | head -5 | tr '\n' ';')
-    if [ "$ex" = "exit 42 (ok)" ] && grep -aq "Run /init as init process" "$f"; then
+    if [ "$ex" = "exit 42 (ok)" ] && grep -aq "Run /init as init process" "$f" && [ -n "$fl" ]; then
+      r=WRONG			# 跑完了，但有一项检查不对（比如 C1.10b 读到旧内容）：日志留着
+    elif [ "$ex" = "exit 42 (ok)" ] && grep -aq "Run /init as init process" "$f"; then
       r=ok; rm -f "$f"
     elif [ -z "$ex" ]; then
       r="HANG/no-result"
