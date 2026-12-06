@@ -262,7 +262,7 @@ index c65ddd1b7..dd260c12b 100644
  
  	return ret;
 diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
-index d3ea69bc4..4deb76cca 100644
+index d3ea69bc4..ae2ec8f74 100644
 --- a/arch/um/os-Linux/cohost.c
 +++ b/arch/um/os-Linux/cohost.c
 @@ -29,11 +29,15 @@
@@ -560,7 +560,7 @@ index d3ea69bc4..4deb76cca 100644
  	l.home->pid = *l.host_pid;
  	l.home->tid = syscall(__NR_gettid);
  	os_set_curr_cpu(l.cpu);
-@@ -1493,3 +1542,232 @@ int os_cohost_reap(int pid)
+@@ -1493,3 +1542,238 @@ int os_cohost_reap(int pid)
  	__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
  	return 1;
  }
@@ -689,6 +689,12 @@ index d3ea69bc4..4deb76cca 100644
 +	sigaddset(&set, SIGILL);
 +	sigaddset(&set, SIGTRAP);
 +	sigaddset(&set, SIGFPE);
++	/*
++	 * and the syscall entry (os_cohost_trap_setup() unblocks it in a
++	 * borrower's first thread): a seccomp trap while SIGSYS is blocked
++	 * resets it to the default -- the whole process is killed.
++	 */
++	sigaddset(&set, SIGSYS);
 +	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &set, NULL, _NSIG / 8);
 +}
 +
