@@ -1,10 +1,12 @@
-/* Test program for the co-hosted run (cohost_test, steps C1.9a, C1.10, C1.8b, C2, C1.9). */
+/* Test program for the co-hosted run (cohost_test, steps C1.9a, C1.10, C1.8b, C2, C1.9, C2.2). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <signal.h>
@@ -12,6 +14,10 @@
 #include <pthread.h>
 #include <spawn.h>
 #include <sys/syscall.h>
+#include <sys/ptrace.h>
+#include <sys/user.h>
+#include <sys/uio.h>
+#include <elf.h>
 
 /*
  * C1.8b: fork, exec, exit. Every child is a task the kernel moves into a
@@ -325,6 +331,248 @@ static int thread_tests(void)
 }
 
 /*
+ * C2.2: ptrace between co-hosted processes. Tracer and tracee each run in
+ * a borrower of their own; everything the tracer asks for goes through the
+ * kernel, which has to see (and change) what the tracee's borrower has in
+ * its registers and its own mappings of the tracee's memory.
+ */
+asm(".text\n.balign 16\n.globl cx_ret5\n.type cx_ret5, %function\n"
+    "cx_ret5:\n\tmov w0, #5\n\tret\n.size cx_ret5, 8\n");
+int cx_ret5(void);
+extern char __executable_start[], etext[];
+static volatile long cx_var = 0x1111;
+static volatile unsigned long cx_spins;
+
+static int in_text(unsigned long pc)
+{
+	return pc >= (unsigned long) __executable_start && pc < (unsigned long) etext;
+}
+
+static int get_regs(pid_t pid, struct user_regs_struct *r)
+{
+	struct iovec iov = { r, sizeof(*r) };
+
+	return ptrace(PTRACE_GETREGSET, pid, (void *) NT_PRSTATUS, &iov) || iov.iov_len != sizeof(*r);
+}
+
+static void ms_sleep(int ms)
+{
+	struct timespec d = { 0, ms * 1000000L };
+
+	nanosleep(&d, NULL);
+}
+
+#define PFAIL(what) do { if (nf < 8) fails[nf] = (what); nf++; } while (0)
+
+static int ptrace_tests(void)
+{
+	const char *fails[8];
+	int nf = 0, st, k, nr, stops = 0, found = 0;
+	struct user_regs_struct r;
+	struct __ptrace_syscall_info si;
+	struct iovec iov;
+	unsigned long c1 = 0, c2 = 0, c3 = 0, gpid = 0;
+	long v, old;
+	pid_t pid, w, g = -1;
+	int saw_fork = 0, saw_gstop = 0, gexit = -1, saw_exec = 0, cexit = -1;
+	struct timespec t0, t1;
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	/* A: TRACEME, peek/poke data and text, registers, syscall stops, redirect */
+	pid = fork();
+	if (pid == 0) {
+		long ret;
+		int f;
+
+		ptrace(PTRACE_TRACEME, 0, 0, 0);
+		raise(SIGSTOP);
+		ret = syscall(__NR_getpgid, 0x4242L);	/* the tracer makes it getpid */
+		f = cx_ret5();				/* the tracer patched it to 9 */
+		_exit((cx_var == 0x1234) + 2 * (ret == getpid()) + 4 * (f == 9));
+	}
+	if (waitpid(pid, &st, 0) != pid || !WIFSTOPPED(st) || WSTOPSIG(st) != SIGSTOP) {
+		PFAIL("traceme-stop");
+		kill(pid, SIGKILL);
+		waitpid(pid, &st, 0);
+		goto attach;
+	}
+	ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL);
+	errno = 0;
+	v = ptrace(PTRACE_PEEKDATA, pid, (void *) &cx_var, 0);
+	if (errno || v != 0x1111)
+		PFAIL("peekdata");
+	if (ptrace(PTRACE_POKEDATA, pid, (void *) &cx_var, (void *) 0x1234L))
+		PFAIL("pokedata");
+	if (get_regs(pid, &r) || !in_text(r.pc) || !r.sp)
+		PFAIL("getregset");
+	errno = 0;
+	old = ptrace(PTRACE_PEEKTEXT, pid, (void *) cx_ret5, 0);
+	if (errno || (old & 0xffffffffUL) != 0x528000a0UL ||		/* mov w0, #5 */
+	    ptrace(PTRACE_POKETEXT, pid, (void *) cx_ret5,
+		   (void *) 0xd65f03c052800120UL))			/* mov w0, #9; ret */
+		PFAIL("poketext");
+	for (k = 0; k < 24 && !found; k++) {
+		if (ptrace(PTRACE_SYSCALL, pid, 0, 0) || waitpid(pid, &st, 0) != pid ||
+		    !WIFSTOPPED(st) || WSTOPSIG(st) != (SIGTRAP | 0x80))
+			break;
+		stops++;
+		if (ptrace(PTRACE_GET_SYSCALL_INFO, pid, (void *) sizeof(si), &si) <= 0)
+			break;
+		if (si.op != PTRACE_SYSCALL_INFO_ENTRY || si.entry.nr != __NR_getpgid)
+			continue;
+		found = 1;
+		nr = -1;
+		iov.iov_base = &nr;
+		iov.iov_len = sizeof(nr);
+		if (ptrace(PTRACE_GETREGSET, pid, (void *) NT_ARM_SYSTEM_CALL, &iov) ||
+		    nr != __NR_getpgid || si.entry.args[0] != 0x4242 ||
+		    get_regs(pid, &r) || r.regs[0] != 0x4242)
+			PFAIL("syscall-entry");
+		nr = __NR_getpid;
+		if (ptrace(PTRACE_SETREGSET, pid, (void *) NT_ARM_SYSTEM_CALL, &iov))
+			PFAIL("set-syscall");
+	}
+	if (!found) {
+		PFAIL("syscall-stops");
+	} else if (ptrace(PTRACE_SYSCALL, pid, 0, 0) || waitpid(pid, &st, 0) != pid ||
+		   !WIFSTOPPED(st) ||
+		   ptrace(PTRACE_GET_SYSCALL_INFO, pid, (void *) sizeof(si), &si) <= 0 ||
+		   si.op != PTRACE_SYSCALL_INFO_EXIT || si.exit.rval != pid ||
+		   get_regs(pid, &r) || r.regs[0] != (unsigned long) pid) {
+		PFAIL("syscall-exit");
+	}
+	ptrace(PTRACE_CONT, pid, 0, 0);
+	st = child_status(pid);
+	if (!WIFEXITED(st) || WEXITSTATUS(st) != 7)
+		PFAIL(!WIFEXITED(st) ? "tracee-died" : WEXITSTATUS(st) & 1 ? WEXITSTATUS(st) & 2 ?
+		      "tracee-saw-old-text" : "tracee-redirect" : "tracee-saw-old-data");
+	if (cx_ret5() != 5)
+		PFAIL("tracer-text-changed");
+
+attach:
+	/* B: SEIZE + INTERRUPT a child that only spins in its own code */
+	pid = fork();
+	if (pid == 0)
+		for (;;)
+			cx_spins++;
+	ms_sleep(5);
+	if (ptrace(PTRACE_SEIZE, pid, 0, (void *) PTRACE_O_EXITKILL) ||
+	    ptrace(PTRACE_INTERRUPT, pid, 0, 0) || waitpid(pid, &st, 0) != pid ||
+	    !WIFSTOPPED(st) || st >> 16 != PTRACE_EVENT_STOP) {
+		PFAIL("seize-interrupt");
+	} else {
+		c1 = ptrace(PTRACE_PEEKDATA, pid, (void *) &cx_spins, 0);
+		if (get_regs(pid, &r) || !in_text(r.pc))
+			PFAIL("spinner-regs");
+		ms_sleep(10);
+		c2 = ptrace(PTRACE_PEEKDATA, pid, (void *) &cx_spins, 0);
+		ptrace(PTRACE_CONT, pid, 0, 0);
+		ms_sleep(20);
+		if (ptrace(PTRACE_INTERRUPT, pid, 0, 0) || waitpid(pid, &st, 0) != pid ||
+		    !WIFSTOPPED(st))
+			PFAIL("interrupt-again");
+		c3 = ptrace(PTRACE_PEEKDATA, pid, (void *) &cx_spins, 0);
+		if (c1 != c2)
+			PFAIL("ran-while-stopped");
+		if (c3 <= c2)
+			PFAIL("did-not-run-after-cont");
+	}
+	kill(pid, SIGKILL);
+	st = child_status(pid);
+	if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGKILL)
+		PFAIL("kill-traced");
+
+	/* C: fork and exec events, the new child traced from its first instruction */
+	pid = fork();
+	if (pid == 0) {
+		ptrace(PTRACE_TRACEME, 0, 0, 0);
+		raise(SIGSTOP);
+		g = fork();
+		if (g == 0)
+			_exit(3);
+		if (child_status(g) != (3 << 8))
+			_exit(50);
+		execl("/cohost/busybox", "true", (char *) NULL);
+		_exit(access("/cohost/busybox", X_OK) ? 0 : 51);	/* no busybox: no exec event */
+	}
+	if (waitpid(pid, &st, 0) != pid || !WIFSTOPPED(st)) {
+		PFAIL("event-stop");
+	} else {
+		ptrace(PTRACE_SETOPTIONS, pid, 0,
+		       PTRACE_O_TRACEFORK | PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL);
+		ptrace(PTRACE_CONT, pid, 0, 0);
+		for (k = 0; k < 40 && cexit < 0; k++) {
+			w = waitpid(-1, &st, __WALL);
+			if (w < 0)
+				break;
+			if (w == pid) {
+				if (WIFEXITED(st) || WIFSIGNALED(st)) {
+					cexit = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+					continue;
+				}
+				if (st >> 16 == PTRACE_EVENT_FORK) {
+					saw_fork++;
+					ptrace(PTRACE_GETEVENTMSG, pid, 0, &gpid);
+				} else if (st >> 16 == PTRACE_EVENT_EXEC) {
+					saw_exec++;
+				}
+				ptrace(PTRACE_CONT, pid, 0, (void *) (long)
+				       (st >> 16 || WSTOPSIG(st) == SIGTRAP ? 0 : WSTOPSIG(st)));
+			} else {
+				g = w;
+				if (WIFEXITED(st)) {
+					gexit = WEXITSTATUS(st);
+				} else if (WIFSTOPPED(st)) {
+					saw_gstop += WSTOPSIG(st) == SIGSTOP;
+					ptrace(PTRACE_CONT, w, 0, 0);
+				}
+			}
+		}
+		if (saw_fork != 1 || (unsigned long) g != gpid || saw_gstop != 1 || gexit != 3)
+			PFAIL("fork-event");
+		if (cexit != 0 || saw_exec != (access("/cohost/busybox", X_OK) ? 0 : 1))
+			PFAIL("exec-event");
+	}
+	if (cexit < 0) {
+		kill(pid, SIGKILL);
+		waitpid(pid, &st, __WALL);
+	}
+
+	/* D: a fault in the tracee is a signal stop first; passing it on kills it */
+	pid = fork();
+	if (pid == 0) {
+		ptrace(PTRACE_TRACEME, 0, 0, 0);
+		raise(SIGSTOP);
+		*(volatile int *) 8 = 1;
+		_exit(1);
+	}
+	{
+		siginfo_t inf = { 0 };
+
+		if (waitpid(pid, &st, 0) != pid || !WIFSTOPPED(st) ||
+		    ptrace(PTRACE_CONT, pid, 0, 0) || waitpid(pid, &st, 0) != pid ||
+		    !WIFSTOPPED(st) || WSTOPSIG(st) != SIGSEGV ||
+		    ptrace(PTRACE_GETSIGINFO, pid, 0, &inf) || inf.si_addr != (void *) 8)
+			PFAIL("fault-stop");
+		ptrace(PTRACE_CONT, pid, 0, (void *) SIGSEGV);
+		st = child_status(pid);
+		if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGSEGV)
+			PFAIL("fault-kill");
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+
+	printf("cohost-hello: ptrace: traceme, peek/poke data+text, regs, %d syscall stops, "
+	       "redirect; seize/interrupt a spinner (%lu -> %lu -> %lu); fork/exec events; "
+	       "fault stop; %ld ms (%s)\n", stops, c1, c2, c3,
+	       (long) ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000),
+	       nf ? "WRONG" : "ok");
+	for (k = 0; k < nf && k < 8; k++)
+		printf("cohost-hello: ptrace: FAIL %s\n", fails[k]);
+	fflush(stdout);
+	return nf;
+}
+
+/*
  * C1.9: busybox sh, co-hosted, runs the test suite (cohost-sh.sh): pipes,
  * subshells, jobs, signals, files, exec -- every command a co-hosted
  * process of its own. Its output goes to the same stdout.
@@ -332,29 +580,57 @@ static int thread_tests(void)
 static int busybox_tests(void)
 {
 	struct timespec t0, t1;
-	pid_t pid;
-	int st;
+	pid_t pid[8];
+	int st, i, n = 1, bad = 0, made_null = 0;
+	char codes[64] = "", t[32];
+	FILE *f;
 
 	if (access("/cohost/busybox", X_OK) || access("/cohost/cohost-sh.sh", R_OK)) {
 		printf("cohost-hello: busybox sh: no /cohost/busybox or /cohost/cohost-sh.sh, skipped\n");
 		fflush(stdout);
 		return 0;
 	}
+	/* stress runs (tools/qemu-test.sh STRESS=<n>): n suites at once, each in a directory of its own */
+	f = fopen("/cohost/stress", "r");
+	if (f) {
+		if (fscanf(f, "%d", &n) != 1 || n < 1 || n > 8)
+			n = 1;
+		fclose(f);
+	}
+	/* the suites would race to make and remove /dev/null: make it once here */
+	if (n > 1 && access("/dev/null", F_OK)) {
+		mkdir("/dev", 0755);
+		made_null = !mknod("/dev/null", S_IFCHR | 0666, makedev(1, 3));
+	}
 	fflush(stdout);
 	clock_gettime(CLOCK_MONOTONIC, &t0);
-	pid = fork();
-	if (pid == 0) {
-		execl("/cohost/busybox", "sh", "/cohost/cohost-sh.sh", (char *) NULL);
-		_exit(127);
+	for (i = 0; i < n; i++) {
+		pid[i] = fork();
+		if (pid[i] == 0) {
+			if (n > 1) {
+				snprintf(t, sizeof(t), "/cohost-t%d", i);
+				setenv("COHOST_T", t, 1);
+			}
+			execl("/cohost/busybox", "sh", "/cohost/cohost-sh.sh", (char *) NULL);
+			_exit(127);
+		}
 	}
-	st = pid > 0 ? child_status(pid) : -1;
+	for (i = 0; i < n; i++) {
+		st = pid[i] > 0 ? child_status(pid[i]) : -1;
+		bad += !WIFEXITED(st) || WEXITSTATUS(st);
+		snprintf(codes + strlen(codes), sizeof(codes) - strlen(codes), "%s%d", i ? "," : "",
+			 WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+	}
 	clock_gettime(CLOCK_MONOTONIC, &t1);
-	printf("cohost-hello: busybox sh: test suite exited %d after %ld ms (%s)\n",
-	       WIFEXITED(st) ? WEXITSTATUS(st) : -1,
-	       (long) ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000),
-	       WIFEXITED(st) && !WEXITSTATUS(st) ? "ok" : "WRONG");
+	if (made_null)
+		unlink("/dev/null");
+	if (n > 1)
+		snprintf(t, sizeof(t), "%d test suites at once", n);
+	printf("cohost-hello: busybox sh: %s exited %s after %ld ms (%s)\n",
+	       n > 1 ? t : "test suite", codes, (long) ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000),
+	       bad ? "WRONG" : "ok");
 	fflush(stdout);
-	return !WIFEXITED(st) || WEXITSTATUS(st);
+	return bad;
 }
 
 int main(int argc, char **argv)
@@ -433,8 +709,8 @@ int main(int argc, char **argv)
 		fflush(stdout);
 	}
 	{
-		int f = fork_tests(), t = thread_tests(), b = busybox_tests();
+		int f = fork_tests(), t = thread_tests(), p = ptrace_tests(), b = busybox_tests();
 
-		return f || t || b ? 43 : 42;
+		return f || t || p || b ? 43 : 42;
 	}
 }

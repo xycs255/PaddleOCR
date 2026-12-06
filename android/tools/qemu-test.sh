@@ -7,6 +7,7 @@
 # 环境变量：INIT_BOOT=<init_boot 镜像>（默认用原厂的，见 vinit/mkstock.sh）、BOOTS=<最多开机次数>（安卓里 reboot 后再开）、
 #           PROBE_EXTRA / PROBE_EXTRA_<n>（往控制台敲的命令）、SHARE=<目录>（hostfs 共享）、
 #           GSI=<system.img>（用导入的系统：只换 system，vendor/system_dlkm 用镜像目录里的，和手机 App 一样挂 5 个盘）
+#           STRESS=<n>（同址测试时 busybox 测试集同时跑 n 份）
 #           STOP_AT=<正则>（日志里一出现就关掉 QEMU，比如同址测试用 STOP_AT="Run /init as init process|Kernel panic"）
 # 镜像目录里要有：system.img vendor.img product.img system_ext.img system_dlkm.img（lpunpack 拆出来的）
 set -euo pipefail
@@ -37,6 +38,8 @@ $CC -Wall -o "$W/vinitroot/vinit" "$HERE/../vinit/vinit.c"
 $CC -Wall -s -o "$W/vinitroot/cohost-hello" "$HERE/../cohost/cohost-hello.c"
 # C1.9：cohost-hello 最后用 busybox sh 跑测试集（busybox 是 Debian 的 busybox-static，和外层 initramfs 同一个）
 mkdir -p "$W/vinitroot/cohost" && cp "$BB" "$W/vinitroot/cohost/busybox" && cp "$HERE/../cohost/cohost-sh.sh" "$W/vinitroot/cohost/"
+# STRESS=<n>：同时跑 n 份测试集（压力测试，见 tools/cohost-stress.sh）
+[ -n "${STRESS:-}" ] && echo "$STRESS" > "$W/vinitroot/cohost/stress"
 (cd "$W/vinitroot" && find . -mindepth 1 | cpio -o -H newc 2>/dev/null) > "$W/vinit.cpio"
 "$HERE/../vinit/mkstock.sh" "$W/init_boot-stock.img"
 
