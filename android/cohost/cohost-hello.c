@@ -51,5 +51,23 @@ int main(int argc, char **argv)
 		       (long) (((t1.tv_sec - t0.tv_sec) * 1000000000L + (t1.tv_nsec - t0.tv_nsec)) / 200000));
 		fflush(stdout);
 	}
+
+	/* C1.10b: 30 ms on the CPU without a syscall -- only the timer can
+	 * take it away. The two getppid() calls mark the stretch for the
+	 * kernel side, which counts what else ran on this CPU meanwhile. */
+	{
+		unsigned long f, c0, c, loops = 0;
+
+		asm volatile("mrs %0, cntfrq_el0" : "=r" (f));
+		getppid();
+		asm volatile("isb; mrs %0, cntvct_el0" : "=r" (c0));
+		do {
+			asm volatile("isb; mrs %0, cntvct_el0" : "=r" (c));
+			loops++;
+		} while (c - c0 < f * 3 / 100);
+		getppid();
+		printf("cohost-hello: spun 30 ms without a syscall (%lu loops)\n", loops);
+		fflush(stdout);
+	}
 	return 42;
 }
