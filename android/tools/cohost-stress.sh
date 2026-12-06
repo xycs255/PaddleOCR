@@ -17,7 +17,7 @@ while [ $i -lt "$N" ] && [ ! -e "$OUT/stop" ]; do
     i=$((i + 1))
     f="$OUT/boot-$i-n$c.log"
     t0=$(date +%s)
-    HOST_KERNEL="${HOST_KERNEL:-$HERE/../.work/qemu/vmlinuz}" WORK="$OUT/work" STRESS="${STRESS:-2}" STOP_AT="Run /init as init process|Kernel panic" \
+    STRESS="${STRESS:-2}" STOP_AT="Run /init as init process|Kernel panic" \
       "$HERE/qemu-test.sh" "$OUT/linux" "$IMG" "$f" "${TIMEOUT:-1200}" \
       kimage=shared cohost_layout=1 cohost_test=20 cohost_exec=2 ncpus=$c > "$OUT/qemu-test.out" 2>&1
     t=$(( $(date +%s) - t0 ))

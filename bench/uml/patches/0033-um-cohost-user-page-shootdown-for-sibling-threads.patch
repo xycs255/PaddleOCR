@@ -1,0 +1,269 @@
+diff --git a/arch/um/include/asm/mmu.h b/arch/um/include/asm/mmu.h
+--- a/arch/um/include/asm/mmu.h
++++ b/arch/um/include/asm/mmu.h
+@@ -28,6 +28,13 @@
+ 	 * plain mmap/munmap, from um_tlb_sync().
+ 	 */
+ 	int cohost;
++	/*
++	 * C2.3: host pid of the process that maps it (its threads all live
++	 * there), set when that process syncs it; 0 until then. A flush
++	 * drops the range from that process's host mappings at once, as a
++	 * TLB shootdown would, see um_cohost_flush_user().
++	 */
++	int cohost_home;
+ 
+ 	/*
+ 	 * Anonymous fault-around state (arch/um/kernel/trap.c). A fault costs a
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -271,6 +271,9 @@
+ 	volatile int dead;	/* C2: a thread home whose task is gone */
+ };
+ extern struct os_cohost_home *os_cohost_self(void);
++/* C2.3: this host process's pid if it is a borrower with a home, else 0; drop guest mappings */
++extern int os_cohost_host_pid(void);
++extern int os_cohost_drop(unsigned long addr, unsigned long len);
+ extern void os_cohost_switch(void *me, struct os_cohost_home *to, void *you,
+ 			     int cpu, int dead);
+ extern int os_cohost_lend_home(int cpu, void *stack_top, int (*fn)(void *), void *arg,
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -1056,6 +1056,17 @@
+ 	return self_home;
+ }
+ 
++int os_cohost_host_pid(void)
++{
++	return self_home ? self_home->pid : 0;
++}
++
++/* like a TLB invalidate: the next access faults and maps it again from the page tables */
++int os_cohost_drop(unsigned long addr, unsigned long len)
++{
++	return munmap((void *) addr, len) ? -errno : 0;
++}
++
+ unsigned long os_cohost_switches(void)
+ {
+ 	return cohost_switch_count;
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -31,6 +31,10 @@
+  */
+ 
+ extern int um_tlb_sync(struct mm_struct *mm);
++extern void um_cohost_flush_user(struct mm_struct *mm, unsigned long start,
++				 unsigned long end);
++extern unsigned long um_user_drops, um_user_shootdowns, um_user_shot,
++		     um_user_shoot_irqoff;
+ extern int um_tlb_map_kernel_page(unsigned long addr);
+ extern int um_tlb_kernel_syncing(void);
+ 
+@@ -41,12 +45,16 @@
+ 				  unsigned long address)
+ {
+ 	um_tlb_mark_sync(vma->vm_mm, address, address + PAGE_SIZE);
++	if (vma->vm_mm->context.cohost)
++		um_cohost_flush_user(vma->vm_mm, address, address + PAGE_SIZE);
+ }
+ 
+ static inline void flush_tlb_range(struct vm_area_struct *vma,
+ 				   unsigned long start, unsigned long end)
+ {
+ 	um_tlb_mark_sync(vma->vm_mm, start, end);
++	if (vma->vm_mm->context.cohost)
++		um_cohost_flush_user(vma->vm_mm, start, end);
+ }
+ 
+ extern void um_flush_tlb_kernel_range(unsigned long start, unsigned long end);
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -239,6 +239,14 @@
+ 	guard(spinlock_irqsave)(&mm->page_table_lock);
+ 	guard(spinlock_irqsave)(&mm->context.sync_tlb_lock);
+ 
++	/* C2.3: only its own process syncs a co-hosted mm: that is its home */
++	if (mm->context.cohost && os_cohost_is_borrower()) {
++		int me = os_cohost_host_pid();
++
++		if (me && mm->context.cohost_home != me)
++			WRITE_ONCE(mm->context.cohost_home, me);
++	}
++
+ 	if (mm->context.sync_tlb_range_to == 0)
+ 		return 0;
+ 
+@@ -320,8 +328,82 @@
+ void flush_tlb_mm(struct mm_struct *mm)
+ {
+ 	struct vm_area_struct *vma;
++	unsigned long lo = ULONG_MAX, hi = 0;
+ 	VMA_ITERATOR(vmi, mm, 0);
+ 
+-	for_each_vma(vmi, vma)
++	for_each_vma(vmi, vma) {
+ 		um_tlb_mark_sync(mm, vma->vm_start, vma->vm_end);
++		lo = min(lo, vma->vm_start);
++		hi = max(hi, vma->vm_end);
++	}
++	if (mm->context.cohost && lo < hi)
++		um_cohost_flush_user(mm, lo, hi);
++}
++
++/*
++ * C2.3: user-page shootdown for co-hosted mms.
++ *
++ * Every thread of a co-hosted process runs in the same host process, so
++ * they share one set of host mappings of the guest's memory, and each
++ * thread syncs them only on its way back to guest code. A thread that
++ * munmaps or mprotects is fine -- it syncs before it returns -- but a
++ * sibling running guest code on another CPU meanwhile keeps the old
++ * mapping: it could write a page that is read-only now, or one the kernel
++ * already freed and gave to someone else. Real hardware has the same
++ * problem with TLBs and solves it with a shootdown before the pages go.
++ *
++ * Here the flush drops the flushed range from the home process's host
++ * mappings right away: munmap, no page-table walk, so no locks (UML has
++ * no split page-table locks, the caller usually holds page_table_lock).
++ * The marks stay; the next sync maps the changed pages, and a page whose
++ * PTE did not change faults once and is mapped again (cohost_exec_fault).
++ *  - From the home process itself (a thread's own munmap): munmap here;
++ *    the host kernel takes it from the sibling host threads at once. With
++ *    no other user of the mm there is no sibling, nothing to do.
++ *  - From elsewhere (a tracer's write breaking COW, reclaim, migration):
++ *    an IPI to every CPU; the one running in the home process drops it.
++ *    A home process holding no CPU runs no guest code, and syncs before it
++ *    does. With interrupts off an IPI cannot be sent: counted, see below.
++ */
++unsigned long um_user_drops, um_user_shootdowns, um_user_shot, um_user_shoot_irqoff;
++
++struct user_shoot {
++	struct mm_struct *mm;
++	unsigned long start, end;
++};
++
++static void user_shoot(void *p)
++{
++	struct user_shoot *s = p;
++	int me = os_cohost_host_pid();
++
++	if (me && READ_ONCE(s->mm->context.cohost_home) == me) {
++		os_cohost_drop(s->start, s->end - s->start);
++		um_user_shot++;
++	}
++}
++
++void um_cohost_flush_user(struct mm_struct *mm, unsigned long start,
++			  unsigned long end)
++{
++	struct user_shoot s = { mm, start & PAGE_MASK, PAGE_ALIGN(end) };
++	int home = READ_ONCE(mm->context.cohost_home);
++
++	if (s.end > TASK_SIZE)
++		s.end = TASK_SIZE;
++	if (!home || s.start >= s.end || atomic_read(&mm->mm_users) == 0)
++		return;
++	if (home == os_cohost_host_pid()) {
++		if (atomic_read(&mm->mm_users) > 1) {
++			um_user_drops++;
++			os_cohost_drop(s.start, s.end - s.start);
++		}
++		return;
++	}
++	if (irqs_disabled()) {
++		um_user_shoot_irqoff++;
++		return;
++	}
++	um_user_shootdowns++;
++	smp_call_function(user_shoot, &s, 1);
+ }
+diff --git a/arch/um/kernel/skas/mmu.c b/arch/um/kernel/skas/mmu.c
+--- a/arch/um/kernel/skas/mmu.c
++++ b/arch/um/kernel/skas/mmu.c
+@@ -80,6 +80,7 @@
+ 	 * wholesale, so its stub's socket must not be taken along either.
+ 	 */
+ 	mm->context.cohost = current->mm && current->mm->context.cohost;
++	mm->context.cohost_home = 0;	/* not the parent's: set by its own first sync */
+ 	if (mm->context.cohost) {
+ 		new_id->pid = -1;
+ 		new_id->sock = 0;
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -1058,6 +1058,50 @@
+ 	cohost_exec_user_exit(r);
+ }
+ 
++/*
++ * C2.3: a shootdown (um_cohost_flush_user) may have dropped the host mapping
++ * of a page whose PTE did not change. The fault then changes nothing, and
++ * the sync after it -- which only maps PTEs marked as changed -- would
++ * leave it unmapped: mark it, so it is mapped again.
++ */
++static atomic_t cx_refaults;
++
++static void cohost_resync_page(struct mm_struct *mm, unsigned long addr)
++{
++	unsigned long page = addr & PAGE_MASK;
++	spinlock_t *ptl;
++	pgd_t *pgd;
++	p4d_t *p4d;
++	pud_t *pud;
++	pmd_t *pmd;
++	pte_t *pte;
++
++	mmap_read_lock(mm);
++	pgd = pgd_offset(mm, page);
++	if (!pgd_present(*pgd))
++		goto out;
++	p4d = p4d_offset(pgd, page);
++	if (!p4d_present(*p4d))
++		goto out;
++	pud = pud_offset(p4d, page);
++	if (!pud_present(*pud))
++		goto out;
++	pmd = pmd_offset(pud, page);
++	if (!pmd_present(*pmd))
++		goto out;
++	pte = pte_offset_map_lock(mm, pmd, page, &ptl);
++	if (!pte)
++		goto out;
++	if (pte_present(*pte) && !pte_needsync(*pte)) {
++		set_pte(pte, *pte);		/* sets _PAGE_NEEDSYNC */
++		um_tlb_mark_sync(mm, page, page + PAGE_SIZE);
++		atomic_inc(&cx_refaults);
++	}
++	pte_unmap_unlock(pte, ptl);
++out:
++	mmap_read_unlock(mm);
++}
++
+ static int cohost_exec_fault(unsigned long addr, unsigned long ip, int is_write)
+ {
+ 	int code, err;
+@@ -1079,6 +1123,7 @@
+ 	}
+ 	CXT("cx fault resolved", current->mm->context.sync_tlb_range_from,
+ 	    current->mm->context.sync_tlb_range_to);
++	cohost_resync_page(current->mm, addr);
+ 	err = um_tlb_sync(current->mm);
+ 	CXT("cx fault synced", err, 0);
+ 	return err;
+@@ -1446,6 +1491,11 @@
+ 			atomic_read(&cx_threads_reaped), atomic_read(&cx_vforks),
+ 			atomic_read(&cx_threads) && !atomic_read(&cx_lost) &&
+ 			atomic_read(&cx_threads_reaped) == atomic_read(&cx_threads) ? "ok" : "CHECK");
++		pr_info("cohost_test:   C2.3: user-page shootdowns: %lu dropped in the home process "
++			"itself, %lu sent from elsewhere (%lu reached the home, %lu skipped with irqs "
++			"off), %d pages mapped again after a fault\n",
++			um_user_drops, um_user_shootdowns, um_user_shot, um_user_shoot_irqoff,
++			atomic_read(&cx_refaults));
+ 		pr_info("cohost_test:   C1.8b: %d forked children ran in borrowers of their own, "
+ 			"%d of those host processes reaped after their task died (%d more killed "
+ 			"before they first ran), %d execs in a borrower, %d guest faults/traps "

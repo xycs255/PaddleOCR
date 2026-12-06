@@ -1,4 +1,4 @@
-/* Test program for the co-hosted run (cohost_test, steps C1.9a, C1.10, C1.8b, C2, C1.9, C2.2). */
+/* Test program for the co-hosted run (cohost_test, steps C1.9a, C1.10, C1.8b, C2, C1.9, C2.2, C2.3). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +10,7 @@
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <setjmp.h>
 #include <time.h>
 #include <pthread.h>
 #include <spawn.h>
@@ -331,6 +332,82 @@ static int thread_tests(void)
 }
 
 /*
+ * C2.3: a sibling thread running on another CPU must see mprotect and
+ * munmap at once, as a TLB shootdown makes it on real hardware -- not on
+ * its next way into the kernel. One thread writes (or reads) a page in a
+ * loop without syscalls; the main thread takes the page away; after the
+ * call returns, at most the one access already under way may succeed.
+ */
+static char *volatile sd_page;
+static volatile long sd_hits;
+static volatile int sd_faulted, sd_stop;
+static __thread sigjmp_buf sd_jb;
+
+static void sd_segv(int sig)
+{
+	sd_faulted = 1;
+	siglongjmp(sd_jb, 1);
+}
+
+static void *sd_loop(void *arg)
+{
+	if (sigsetjmp(sd_jb, 1))
+		return NULL;
+	while (!sd_stop) {
+		if (arg)
+			(void) *(volatile char *) sd_page;
+		else
+			*(volatile char *) sd_page = 1;
+		sd_hits++;
+	}
+	return NULL;
+}
+
+static int shootdown_one(int unmap, long *stale)
+{
+	struct sigaction sa = { .sa_handler = sd_segv }, old;
+	struct timespec d = { 0, 1000000 };
+	pthread_t th;
+	long h0;
+	int k, ok;
+
+	sigaction(SIGSEGV, &sa, &old);
+	sd_page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	sd_page[0] = 0;
+	sd_hits = 0;
+	sd_faulted = sd_stop = 0;
+	pthread_create(&th, NULL, sd_loop, unmap ? (void *) 1 : NULL);
+	for (k = 0; k < 3000 && sd_hits < 200000; k++)	/* it is running */
+		nanosleep(&d, NULL);
+	if (unmap)
+		munmap(sd_page, 4096);
+	else
+		mprotect(sd_page, 4096, PROT_READ);
+	h0 = sd_hits;
+	d.tv_nsec = 20000000;
+	nanosleep(&d, NULL);
+	*stale = sd_hits - h0;
+	ok = sd_faulted && *stale <= 1;
+	sd_stop = 1;
+	pthread_join(th, NULL);
+	sigaction(SIGSEGV, &old, NULL);
+	if (!unmap)
+		munmap(sd_page, 4096);
+	return ok;
+}
+
+static int shootdown_tests(void)
+{
+	long s1 = -1, s2 = -1;
+	int ok1 = shootdown_one(0, &s1), ok2 = shootdown_one(1, &s2);
+
+	printf("cohost-hello: threads: a running sibling saw mprotect after %ld stale writes, "
+	       "munmap after %ld stale reads (%s)\n", s1, s2, ok1 && ok2 ? "ok" : "WRONG");
+	fflush(stdout);
+	return !(ok1 && ok2);
+}
+
+/*
  * C2.2: ptrace between co-hosted processes. Tracer and tracee each run in
  * a borrower of their own; everything the tracer asks for goes through the
  * kernel, which has to see (and change) what the tracee's borrower has in
@@ -451,10 +528,25 @@ static int ptrace_tests(void)
 
 attach:
 	/* B: SEIZE + INTERRUPT a child that only spins in its own code */
-	pid = fork();
-	if (pid == 0)
-		for (;;)
-			cx_spins++;
+	{
+		int rd[2];
+		char c;
+
+		if (pipe(rd))
+			rd[0] = rd[1] = -1;
+		pid = fork();
+		if (pid == 0) {
+			cx_spins = 1;
+			if (write(rd[1], "r", 1) != 1)
+				_exit(1);
+			for (;;)		/* from here on, no syscalls */
+				cx_spins++;
+		}
+		close(rd[1]);
+		if (read(rd[0], &c, 1) != 1)	/* it runs: a fresh borrower can take a while on QEMU */
+			PFAIL("spinner-start");
+		close(rd[0]);
+	}
 	ms_sleep(5);
 	if (ptrace(PTRACE_SEIZE, pid, 0, (void *) PTRACE_O_EXITKILL) ||
 	    ptrace(PTRACE_INTERRUPT, pid, 0, 0) || waitpid(pid, &st, 0) != pid ||
@@ -466,12 +558,17 @@ attach:
 			PFAIL("spinner-regs");
 		ms_sleep(10);
 		c2 = ptrace(PTRACE_PEEKDATA, pid, (void *) &cx_spins, 0);
-		ptrace(PTRACE_CONT, pid, 0, 0);
-		ms_sleep(20);
-		if (ptrace(PTRACE_INTERRUPT, pid, 0, 0) || waitpid(pid, &st, 0) != pid ||
-		    !WIFSTOPPED(st))
-			PFAIL("interrupt-again");
-		c3 = ptrace(PTRACE_PEEKDATA, pid, (void *) &cx_spins, 0);
+		/* let it run again until it has counted on (up to ~1 s on a slow emulator) */
+		for (k = 0, c3 = c2; k < 50 && c3 == c2; k++) {
+			ptrace(PTRACE_CONT, pid, 0, 0);
+			ms_sleep(20);
+			if (ptrace(PTRACE_INTERRUPT, pid, 0, 0) || waitpid(pid, &st, 0) != pid ||
+			    !WIFSTOPPED(st)) {
+				PFAIL("interrupt-again");
+				break;
+			}
+			c3 = ptrace(PTRACE_PEEKDATA, pid, (void *) &cx_spins, 0);
+		}
 		if (c1 != c2)
 			PFAIL("ran-while-stopped");
 		if (c3 <= c2)
@@ -709,8 +806,9 @@ int main(int argc, char **argv)
 		fflush(stdout);
 	}
 	{
-		int f = fork_tests(), t = thread_tests(), p = ptrace_tests(), b = busybox_tests();
+		int f = fork_tests(), t = thread_tests(), sd = shootdown_tests(), p = ptrace_tests(),
+		    b = busybox_tests();
 
-		return f || t || p || b ? 43 : 42;
+		return f || t || sd || p || b ? 43 : 42;
 	}
 }
