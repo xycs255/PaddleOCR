@@ -247,6 +247,16 @@ C1 拆成下面几步，每步一个补丁，做完安全模式都要照常开�
 | C1.9 | busybox 命令行 + 正确性测试集 | |
 | C1.9a | 整个静态程序同址运行（启动参数 `cohost_exec=1`，云端用） | 云端通过（39 位和 48 位宿主）：`user_mode_thread` + `kernel_execve` 照常加载一个静态 glibc 程序（`android/cohost/cohost-hello.c`），把新 mm 标成同址，借出 CPU。借用进程用 `flush_tlb_mm` + `um_tlb_sync` 把整个 mm 同步进自己，再用一个 SIGUSR2 处理函数把 pt_regs 填进信号帧，宿主 sigreturn 一步「返回」进客户程序。之后：系统调用走 C1.5b 入口，`handle_syscall` 后 `um_tlb_sync` 再处理待投递信号；缺页走 SIGSEGV 入口（同样切 TLS、备用栈），`handle_page_fault` 后 `um_tlb_sync`；exit_group 时 longjmp 回借用方主流程，CPU 交回，借出方 `do_group_exit`。结果：20 次系统调用、35 次缺页，1 MB 堆读写正确，uname / argv / 环境变量 / TLS 都对，退出码 42；`cohost_exec=2` 时 stdout 是真文件，write 走完整的 VFS 也对。**三个发现**：① 借用进程里的内核代码会碰到 fork 之后内核进程才映射的内核内存（这次是 vmalloc 出来的 per-cpu 区，`percpu_counter_add_batch`），要按 init_mm 的页表补映射，而且所有入口处理函数都不能屏蔽 SIGSEGV/SIGBUS、缺页入口要 `SA_NODEFER`，否则嵌套缺页直接杀进程；② 借用进程在内核里被杀（超时）时手里可能拿着锁（这次是 mmap 锁），借出方随后 exit 要拿写锁，整机卡死——正式版不能靠「超时就杀」；③ UML 的 vmalloc 区是 [physmem 末尾, TASK_SIZE)，和客户地址空间 [0, TASK_SIZE) 重叠（48 位宿主上 per-cpu 区在 0xff7f_fffe_9940，客户栈在 0xff7f_fffd_fe30），原版 UML 两者在不同进程没事，同址模式必须把客户 TASK_SIZE 降到内核区起点、vmalloc 区挪到内核区里（下一步 C1.4b） |
 
+C1 剩下的部分按这个顺序做（v74 时的计划）：
+
+1. **借用方里调度（C1.10）**：现在借用方只跑一个程序，程序退出才交回 CPU。下一步让借用方在系统调用或中断返回前检查 `need_resched`，需要切换时：
+   - 下一个任务也在本进程（同一个 mm）：直接用 UML 的 setjmp 切换；
+   - 下一个任务在内核进程或别的同址进程：把 CPU 令牌（共享内存里的 futex）交过去，自己在令牌上睡，醒来后从 setjmp 点继续。
+   这一步也顺带解决 C1.9a 的发现②：不再「超时就杀」，借用方只在不拿锁的边界（返回用户态前）交出 CPU。
+2. **fork / exec / exit（C1.8 剩下的部分）**：fork 出的子任务第一次被调度时，由借出方 fork 一个新的宿主进程（或从进程池拿一个），按子任务的 mm 做 `um_tlb_sync`；exec 换 mm 时，在本进程里把旧映射整段 munmap、新 mm 同步进来；exit 时交回令牌，宿主进程回池子。
+3. **多线程（C2 的一部分）**：clone(CLONE_VM) 在本进程里裸 clone 一个宿主线程，每个线程自己一块 TLS 私有页和备用栈（现在固定在 0x5f_0000_0000 / 0x5f_0001_0000，要改成按线程分配）。
+4. **busybox 命令行（C1.9）**：上面三步做完，用 `cohost_exec` 的方式起 busybox sh，跑自写的测试集（fork、exec、管道、信号、缺页）。
+
 C0 到 C3 主要在云端做，只有 C0 和 C4 需要你在手机上测。这期间安全模式照常发版本、修问题、推进 KSU。
 
 ## 13. 测试方法
