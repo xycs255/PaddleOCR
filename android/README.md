@@ -667,3 +667,13 @@ v65、v66 不用测了，装 v67，测法一样：附加内核参数 `kimage=sha
 2. 附加内核参数 `kimage=shared cohost_layout=1`，看安卓能不能照常开机到桌面，复制日志里 `Co-hosted layout` 和 `Address space` 两行。
 
 v65–v73 不用测了，装 v74。
+
+### v75：复制日志带上开机前段
+
+日志很长时「复制日志 / 分享日志」以前只给最后 10 万字，内核启动那一段（同址测试的输出就在里面）被裁掉了。
+现在复制出来的内容最前面是「关键行」（`cohost_test`、`Co-hosted layout`、`Address space`、`Kernel image shared`、panic 等，不管在日志哪里出现），
+然后是这次开机最前面的 4 万字，最后才是日志的最后部分。
+
+v74 手机结果：`kimage=shared cohost_layout=1` 开机到桌面正常（39.3 秒 boot_completed，崩溃 0，网络和画面都正常）。
+
+请装 v75，重测 `kimage=shared cohost_test=20`，复制日志发过来（最前面「==关键行==」那段就是要看的）。

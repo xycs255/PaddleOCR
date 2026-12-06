@@ -56,6 +56,13 @@ public class AndroidVmActivity extends Activity {
   private final Handler ui = new Handler(Looper.getMainLooper());
   private final StringBuilder log = new StringBuilder();
   private final StringBuilder pending = new StringBuilder();
+  /** 这次开机最前面一段（内核启动、同址测试的输出都在这里），日志太长被裁掉时复制 / 分享仍带上。 */
+  private final StringBuilder bootHead = new StringBuilder();
+  private static final int BOOT_HEAD_CHARS = 40_000;
+  /** 关键行：不管在日志哪里出现都留下来，复制时放在最前面。 */
+  private final StringBuilder keyLines = new StringBuilder();
+  private static final java.util.regex.Pattern KEY_LINE = java.util.regex.Pattern.compile(
+      "cohost_test|Co-hosted layout|Address space|Kernel image shared|Kernel command line|Kernel panic|BUG:|Oops");
   private TextView out;
   private TextView status;
   private volatile int stage;
@@ -444,15 +451,15 @@ public class AndroidVmActivity extends Activity {
   private void copyLog() {
     if (vm != null) appendGfxLog();  // 运行中也带上渲染器日志（窗口接没接上等）
     ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-    cm.setPrimaryClip(ClipData.newPlainText("android-vm", tail(log, 100_000)));
-    Toast.makeText(this, "已复制最后 10 万字", Toast.LENGTH_SHORT).show();
+    cm.setPrimaryClip(ClipData.newPlainText("android-vm", exportLog()));
+    Toast.makeText(this, "已复制（关键行 + 开机前段 + 最后部分）", Toast.LENGTH_SHORT).show();
   }
 
   private void shareLog() {
     if (vm != null) appendGfxLog();
     Intent i = new Intent(Intent.ACTION_SEND);
     i.setType("text/plain");
-    i.putExtra(Intent.EXTRA_TEXT, tail(log, 100_000));
+    i.putExtra(Intent.EXTRA_TEXT, exportLog());
     startActivity(Intent.createChooser(i, "分享日志"));
   }
 
@@ -853,6 +860,7 @@ public class AndroidVmActivity extends Activity {
 
   private void append(String line) {
     log.append(line).append('\n');
+    keep(line + "\n");
     if (log.length() > MAX_LOG_CHARS * 2) log.delete(0, log.length() - MAX_LOG_CHARS);
     out.setText(tail(log, MAX_LOG_CHARS / 3));
     scrollToBottom();
@@ -872,10 +880,27 @@ public class AndroidVmActivity extends Activity {
         pending.setLength(0);
       }
       log.append(s);
+      keep(s);
       if (log.length() > MAX_LOG_CHARS * 2) log.delete(0, log.length() - MAX_LOG_CHARS);
       out.setText(tail(log, MAX_LOG_CHARS / 3));
       scrollToBottom();
     }, 300);
+  }
+
+  /** 记下开机前段和关键行。 */
+  private synchronized void keep(String s) {
+    if (bootHead.length() < BOOT_HEAD_CHARS)
+      bootHead.append(s, 0, Math.min(s.length(), BOOT_HEAD_CHARS - bootHead.length()));
+    if (keyLines.length() > 20_000) return;
+    for (String l : s.split("\n")) if (KEY_LINE.matcher(l).find()) keyLines.append(l).append('\n');
+  }
+
+  /** 复制 / 分享用的日志：日志太长时，前面先放关键行和开机前段，再放最后的部分。 */
+  private synchronized String exportLog() {
+    // 日志没被裁过（开头还是开机前段）而且不长：原样给
+    String head = bootHead.substring(0, Math.min(200, bootHead.length()));
+    if (bootHead.length() == 0 || (log.length() <= 100_000 && log.indexOf(head) == 0)) return tail(log, 100_000);
+    return "==关键行==\n" + keyLines + "==开机前段==\n" + bootHead + "\n==最后部分==\n" + tail(log, 80_000);
   }
 
   // ---- 下载 ----
@@ -934,6 +959,10 @@ public class AndroidVmActivity extends Activity {
     busy = true;
     refresh();
     log.setLength(0);
+    synchronized (this) {
+      bootHead.setLength(0);
+      keyLines.setLength(0);
+    }
     stage = 0;
     zygoteDeaths = 0;
     stopping = false;
