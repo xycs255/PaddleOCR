@@ -1,4 +1,4 @@
-/* Test program for the co-hosted run (cohost_test, steps C1.9a, C1.10, C1.8b, C2). */
+/* Test program for the co-hosted run (cohost_test, steps C1.9a, C1.10, C1.8b, C2, C1.9). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -324,6 +324,39 @@ static int thread_tests(void)
 	return bad;
 }
 
+/*
+ * C1.9: busybox sh, co-hosted, runs the test suite (cohost-sh.sh): pipes,
+ * subshells, jobs, signals, files, exec -- every command a co-hosted
+ * process of its own. Its output goes to the same stdout.
+ */
+static int busybox_tests(void)
+{
+	struct timespec t0, t1;
+	pid_t pid;
+	int st;
+
+	if (access("/cohost-bb", X_OK) || access("/cohost-sh.sh", R_OK)) {
+		printf("cohost-hello: busybox sh: no /cohost-bb or /cohost-sh.sh, skipped\n");
+		fflush(stdout);
+		return 0;
+	}
+	fflush(stdout);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	pid = fork();
+	if (pid == 0) {
+		execl("/cohost-bb", "sh", "/cohost-sh.sh", (char *) NULL);
+		_exit(127);
+	}
+	st = pid > 0 ? child_status(pid) : -1;
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	printf("cohost-hello: busybox sh: test suite exited %d after %ld ms (%s)\n",
+	       WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+	       (long) ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000),
+	       WIFEXITED(st) && !WEXITSTATUS(st) ? "ok" : "WRONG");
+	fflush(stdout);
+	return !WIFEXITED(st) || WEXITSTATUS(st);
+}
+
 int main(int argc, char **argv)
 {
 	struct utsname u;
@@ -339,6 +372,11 @@ int main(int argc, char **argv)
 		       getppid(), heap[(256 << 10) - 1] == 1 ? "ok" : "WRONG");
 		fflush(stdout);
 		return 7;
+	}
+	if (argc > 1 && !strcmp(argv[1], "segv")) {
+		/* C1.9: exec'd by busybox sh, which should see 128 + SIGSEGV */
+		*(volatile int *) 0 = 1;
+		return 1;
 	}
 	uname(&u);
 	heap = malloc(n);		/* a few hundred page faults */
@@ -395,8 +433,8 @@ int main(int argc, char **argv)
 		fflush(stdout);
 	}
 	{
-		int f = fork_tests(), t = thread_tests();
+		int f = fork_tests(), t = thread_tests(), b = busybox_tests();
 
-		return f || t ? 43 : 42;
+		return f || t || b ? 43 : 42;
 	}
 }
