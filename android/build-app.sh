@@ -46,7 +46,7 @@ R="$HERE/.work/vinitroot-bionic"; rm -rf "$R" && mkdir -p "$R"
 # 和云端测试同一个编法：静态 glibc。
 clang --target=aarch64-linux-gnu -static -O2 -fuse-ld=lld -s -o "$R/cohost-hello" "$HERE/cohost/cohost-hello.c"
 # C1.9：它最后用 busybox sh 跑 cohost/cohost-sh.sh（busybox 是 Debian 的 busybox-static，bench/uml/build.sh 下载的那个）
-cp "${BUSYBOX:-$HERE/../bench/uml/.work/busybox}" "$R/cohost-bb" && cp "$HERE/cohost/cohost-sh.sh" "$R/"
+mkdir -p "$R/cohost" && cp "${BUSYBOX:-$HERE/../bench/uml/.work/busybox}" "$R/cohost/busybox" && cp "$HERE/cohost/cohost-sh.sh" "$R/cohost/"
 (cd "$R" && find . -mindepth 1 | cpio -o -H newc --owner=0:0 2>/dev/null) > "$APP/assets/vinit.cpio"
 "$HERE/vinit/mkstock.sh" "$APP/assets/init_boot.img"
 ls -l "$APP/jniLibs/arm64-v8a/libumlandroid.so" "$APP/jniLibs/arm64-v8a/libvmgfx.so" "$APP/jniLibs/arm64-v8a/libvmnet.so" \

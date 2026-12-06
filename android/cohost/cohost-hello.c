@@ -335,8 +335,8 @@ static int busybox_tests(void)
 	pid_t pid;
 	int st;
 
-	if (access("/cohost-bb", X_OK) || access("/cohost-sh.sh", R_OK)) {
-		printf("cohost-hello: busybox sh: no /cohost-bb or /cohost-sh.sh, skipped\n");
+	if (access("/cohost/busybox", X_OK) || access("/cohost/cohost-sh.sh", R_OK)) {
+		printf("cohost-hello: busybox sh: no /cohost/busybox or /cohost/cohost-sh.sh, skipped\n");
 		fflush(stdout);
 		return 0;
 	}
@@ -344,7 +344,7 @@ static int busybox_tests(void)
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	pid = fork();
 	if (pid == 0) {
-		execl("/cohost-bb", "sh", "/cohost-sh.sh", (char *) NULL);
+		execl("/cohost/busybox", "sh", "/cohost/cohost-sh.sh", (char *) NULL);
 		_exit(127);
 	}
 	st = pid > 0 ? child_status(pid) : -1;

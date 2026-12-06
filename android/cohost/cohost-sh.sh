@@ -1,9 +1,9 @@
 # C1.9：同址模式的 busybox sh 正确性测试集。cohost-hello 跑完自己的测试后 fork + exec
-#   /cohost-bb sh /cohost-sh.sh
+#   /cohost/busybox sh /cohost/cohost-sh.sh
 # busybox sh 和它起的每个命令都是同址进程（各自的借用进程），见 docs/cohost.md。
 # 只打印没过的项和最后一行汇总（内核只收 4 KiB 输出）；退出码 = 没过的项数。
 # 云端测试和手机 App 一样放进 vinit.cpio；也能在任何 Linux 上直接跑：BB=<busybox> sh cohost-sh.sh
-BB="${BB:-/cohost-bb}"
+BB="${BB:-/cohost/busybox}"
 T="${COHOST_T:-/cohost-t}"
 HELLO="${HELLO:-/cohost-hello}"
 n=0

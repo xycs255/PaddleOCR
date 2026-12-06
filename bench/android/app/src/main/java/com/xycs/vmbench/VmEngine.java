@@ -764,8 +764,8 @@ public final class VmEngine {
     }
     if (netSock != null) cmd.add("vec0:transport=bess,dst=" + netSock.getPath() + ",mac=" + GUEST_MAC);
     if (store.prefs().getBoolean("cohostTest", false)) cmd.addAll(Arrays.asList(COHOST_TEST_ARGS.split(" ")));
-    String extra = extraArgs();
-    if (!extra.isEmpty()) cmd.addAll(Arrays.asList(extra.split(" ")));
+    // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
+    for (String a : extraArgs().split("\\s+")) if (!a.isEmpty() && !cmd.contains(a)) cmd.add(a);
     post("启动：" + TextUtils.join(" ", cmd.subList(1, cmd.size())).replace(dir.getPath() + "/", "")
         .replace(image.dir.getPath() + "/", ""));
 

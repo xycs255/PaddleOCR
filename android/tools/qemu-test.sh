@@ -35,7 +35,7 @@ $CC -Wall -o "$W/vinitroot/vinit" "$HERE/../vinit/vinit.c"
 # 同址模式整程序测试用的小程序（和 App 一样放进 vinit.cpio；启动参数 cohost_exec=2 时 cohost_test 才运行它）
 $CC -Wall -s -o "$W/vinitroot/cohost-hello" "$HERE/../cohost/cohost-hello.c"
 # C1.9：cohost-hello 最后用 busybox sh 跑测试集（busybox 是 Debian 的 busybox-static，和外层 initramfs 同一个）
-cp "$BB" "$W/vinitroot/cohost-bb" && cp "$HERE/../cohost/cohost-sh.sh" "$W/vinitroot/"
+mkdir -p "$W/vinitroot/cohost" && cp "$BB" "$W/vinitroot/cohost/busybox" && cp "$HERE/../cohost/cohost-sh.sh" "$W/vinitroot/cohost/"
 (cd "$W/vinitroot" && find . -mindepth 1 | cpio -o -H newc 2>/dev/null) > "$W/vinit.cpio"
 "$HERE/../vinit/mkstock.sh" "$W/init_boot-stock.img"
 
