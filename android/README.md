@@ -656,4 +656,14 @@ v65、v66 不用测了，装 v67，测法一样：附加内核参数 `kimage=sha
 
 这一项要用到测试程序，只在云端跑（参数 `cohost_exec=1`），手机上不用加。
 
-v65–v72 不用测了，装 v73，测法不变：附加内核参数 `kimage=shared cohost_test=20`，开机后复制日志里 `cohost_test` 开头的所有行。
+### v74：同址布局（C1.4b）
+
+新加启动参数 `cohost_layout=1`：客户程序的地址空间整个放在内核区以下（0x50_0000_0000 以下），内核的 vmalloc 区挪进内核区，
+两者不再重叠——这是同址模式的前提。不加参数时布局和以前完全一样。云端安卓在这个布局下开机正常（各服务都起来了）。
+
+手机上请测两项（测完把附加内核参数清空）：
+
+1. 附加内核参数 `kimage=shared cohost_test=20`，开机后复制日志里 `cohost_test` 开头的所有行；
+2. 附加内核参数 `kimage=shared cohost_layout=1`，看安卓能不能照常开机到桌面，复制日志里 `Co-hosted layout` 和 `Address space` 两行。
+
+v65–v73 不用测了，装 v74。
