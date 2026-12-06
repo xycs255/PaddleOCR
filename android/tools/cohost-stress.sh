@@ -2,7 +2,8 @@
 # 同址模式压力测试：反复开机跑 cohost-hello 全套（fork、线程、ptrace、busybox 测试集同时跑几份），
 # 虚拟 CPU 个数轮换，每次开机记一行结果；失败或卡住（超时）的那次日志留下，通过的删掉。
 # 用法：tools/cohost-stress.sh <UML 内核> <镜像目录> <结果目录> [次数，默认 1000] [CPU 个数轮换，默认 "1 2 3 4"]
-# 环境变量：STRESS=<n>（同时跑几份测试集，默认 2）、TIMEOUT=<秒>（每次开机，默认 1200）
+# 环境变量：STRESS=<n>（同时跑几份测试集，默认 2）、TIMEOUT=<秒>（每次开机，默认 1200）、
+#   ARGS="<内核参数>"（加在每次开机的命令行后面，比如调试内核的 cohost_trace=2）、STOP_ON_FAIL=1（第一次不过就停）
 # 结果目录里放一个 stop 文件就在当前这次跑完后停。汇总：grep -c ' ok$' <结果目录>/runs.log
 set -u
 KERNEL=$1 IMG=$2 OUT=$3 N=${4:-1000} CPUS=${5:-"1 2 3 4"}
@@ -19,7 +20,7 @@ while [ $i -lt "$N" ] && [ ! -e "$OUT/stop" ]; do
     t0=$(date +%s)
     STRESS="${STRESS:-2}" STOP_AT="Run /init as init process|Kernel panic" \
       "$HERE/qemu-test.sh" "$OUT/linux" "$IMG" "$f" "${TIMEOUT:-1200}" \
-      kimage=shared cohost_layout=1 cohost_test=20 cohost_exec=2 ncpus=$c > "$OUT/qemu-test.out" 2>&1
+      kimage=shared cohost_layout=1 cohost_test=20 cohost_exec=2 ncpus=$c ${ARGS:-} > "$OUT/qemu-test.out" 2>&1
     t=$(( $(date +%s) - t0 ))
     ex=$(grep -ao "co-hosted in host pid [0-9]*: exit [0-9]* ([a-zA-Z]*)" "$f" | sed 's/.*: //')
     bb=$(grep -ao "busybox sh: [0-9a-z ]* exited [-0-9,]* after [0-9]* ms" "$f" | sed 's/.*exited //')
@@ -34,6 +35,7 @@ while [ $i -lt "$N" ] && [ ! -e "$OUT/stop" ]; do
     else
       r=FAIL
     fi
+    [ "$r" != ok ] && [ -n "${STOP_ON_FAIL:-}" ] && touch "$OUT/stop"
     echo "$(date '+%m-%d %H:%M') run $i ncpus=$c ${t}s | ${ex:-none} | bb ${bb:-none} | ptrace ${pt:-none} | C2 ${c2:-none} | C1.8b ${cb:-none} | ${fl:+$fl | }$r" >> "$L"
   done
 done
