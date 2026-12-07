@@ -1,0 +1,432 @@
+Subject: [PATCH] um/arm64: cohost: carry FP/SIMD state across every entry
+
+No co-hosted entry or exit copied the FP/SIMD registers between the host
+signal frame and the task's regs->fp (C3 syscalls#0, the verified claim
+'fpsimd'). Normal syscalls, faults, interrupts and switches were not hurt
+by it: while an entry runs, the guest's V0-V31, FPSR and FPCR are in the
+host's frame, and the host's rt_sigreturn puts them back. But everything
+the kernel does with the task's FP state was wrong:
+- a guest signal frame was built from a stale regs->fp;
+- the guest's rt_sigreturn restored nothing: the interrupted code went on
+  with the handler's V registers and FPCR;
+- ptrace NT_PRFPREG read stale data and writes were dropped;
+- a fork child, a new thread, or a program moved to a borrower at exec
+  entered the guest through the SIGUSR2 frame (cohost_enter_handler),
+  which holds whatever host and kernel C code last left in the registers:
+  a fork child lost the parent's d8-d15;
+- an exec in a borrower returned through the syscall frame with the old
+  image's FP registers, where Linux starts a program with them zero.
+
+get_fp_from_mc() and put_fp_to_mc() are factored out of get_stub_state()
+and set_stub_state() (mcontext.c). Every co-hosted entry (syscall, async,
+fault, relay) now calls get_fp_from_mc() right after get_regs_from_mc()
+and put_fp_to_mc() right before get_mc_from_regs(); cohost_enter_handler
+calls put_fp_to_mc(). put_fp_to_mc() writes nothing when the frame
+already holds regs->fp, the common case, so an entry whose kernel work
+did not touch the FP state leaves the frame as the host wrote it, an SVE
+payload included.
+
+SVE: the guest is never told of SVE (cpuinfo.c), but host code in a
+borrower may use it, so a frame can carry an sve_context with register
+data. The host restores Z from it and merges only the low 128 bits from
+fpsimd_context. When the state changed, put_fp_to_mc() also rewrites the
+payload as the host would leave a thread restored from FPSIMD state: V<n>
+in the low bits of Z<n>, the rest of Z, P0-P15 and FFR zero; the record
+keeps its size and VL. The plan's BUG() on SVE_SIG_FLAG_SM was not kept:
+a streaming payload has the same layout and is handled the same way.
+The classic seccomp path (set_stub_state) gets the same SVE handling.
+
+exec_fp_regs, the FP state of a new kernel thread and of every exec
+(flush_thread), was the seccomp probe helper's registers: a clone of
+UML, so whatever its C code had in V0-V31 at boot. On arm64 it is now
+zero (start_up.c), as Linux starts a program.
+
+Also corrects the comment in arch/arm64/Makefile.um, which said the
+kernel never touches the FP/SIMD registers: clang emits q/v code in
+kernel C (signal.o, cohost.o).
+
+Test: cohost-hello's 'fp' line (android/cohost/cohost-hello.c), under
+cohost_test=20 and under R1 (classic vinit execs a co-hosted
+/cohost-hello):
+(a) V0-V31, FPSR, FPCR loaded, kill(getpid(), SIGUSR1): the handler's
+    frame has them; it clobbers all; they are back after its return
+(b) the same across a SIGSEGV the handler fixes with mprotect
+(c) a raw fork: child and parent see all of them; a new thread sees its
+    creator's FPCR
+(d) an exec'd minimal ELF finds V, FPSR and FPCR zero at its entry
+(e) PTRACE_GETREGSET/SETREGSET NT_PRFPREG on a tracee stopped with them
+    loaded: the tracer reads them, and the tracee sees what it wrote
+control: three processes looping on getpid() with live V registers under
+preemption, which passes with or without this patch
+Without this patch every item is bad but the parent's half of (c) and
+the thread's FPCR (a new host thread is cloned from its creator's, which
+runs the entry with the guest's FPCR); with it the line is ok, also in a
+classic (cohost-less) run.
+
+diff --git a/arch/arm64/Makefile.um b/arch/arm64/Makefile.um
+--- a/arch/arm64/Makefile.um
++++ b/arch/arm64/Makefile.um
+@@ -33,10 +33,14 @@
+ 
+ CHECKFLAGS	+= -D__aarch64__
+ 
+-# Unlike x86 there is nothing to disable here: the aarch64 psABI has no
+-# equivalent of x86's "compile the kernel without SSE" problem, because the
+-# kernel side never touches the FP/SIMD registers that the guest owns, and
+-# -mgeneral-regs-only would break the host-side code that legitimately does.
++# Unlike x86 nothing is disabled here, and the kernel does use the FP/SIMD
++# registers: clang emits q/v code in kernel C (kernel/signal.o and cohost.o,
++# among others), and -mgeneral-regs-only would break the host-side code that
++# legitimately does. That is safe only because the guest's registers are
++# never live while kernel code runs: they are in a host signal frame (the
++# seccomp stub's, or a co-hosted entry's), which goes back through the
++# host's rt_sigreturn, with regs->fp written into it first wherever the
++# kernel may have changed them (set_stub_state(), put_fp_to_mc()).
+ 
+ LINK-$(CONFIG_LD_SCRIPT_DYN_RPATH) += -Wl,-rpath,/lib
+ 
+diff --git a/arch/arm64/um/os-Linux/mcontext.c b/arch/arm64/um/os-Linux/mcontext.c
+--- a/arch/arm64/um/os-Linux/mcontext.c
++++ b/arch/arm64/um/os-Linux/mcontext.c
+@@ -116,12 +116,138 @@
+ 	__uint128_t vregs[32];
+ };
+ 
+-int get_stub_state(struct uml_pt_regs *regs, struct stub_data *data,
+-		   unsigned long *fp_size_out)
++/*
++ * SVE record layout, as struct sve_context in the arm64 uapi. With register
++ * data (head.size beyond the header) it is followed, from offset 16, by
++ * Z0-Z31 (vl bytes each), P0-P15 and FFR (vl / 8 bytes each), each laid out
++ * as an SVE STR would store it: the low 128 bits of Z<n> -- V<n> -- first.
++ */
++struct um_sve_context {
++	struct um_aarch64_ctx head;
++	unsigned short vl;
++	unsigned short flags;
++	unsigned short reserved[2];
++};
++
++#define UM_SVE_REGS_OFFSET	16
++
++/* What regs->fp holds: V0-V31, fpsr, fpcr, see get_fp_from_mc() */
++#define UM_FP_REGS_SIZE	(32 * sizeof(__uint128_t) + 2 * sizeof(unsigned int))
++
++static struct um_fpsimd_context *find_fp(mcontext_t *mc)
+ {
+ 	struct um_fpsimd_context *fp;
+ 	unsigned int size = 0;
++
++	fp = find_ctx(mc, UM_FPSIMD_MAGIC, &size);
++	return fp && size >= sizeof(*fp) ? fp : NULL;
++}
++
++/*
++ * The FP/SIMD state of a host signal frame, into regs->fp.
++ *
++ * regs->fp mirrors the host's NT_PRFPREG layout, which begins with the 32 V
++ * registers followed by fpsr and fpcr -- the same order as struct
++ * user_fpsimd_state, and the reverse of the order inside fpsimd_context,
++ * hence the separate copies rather than one.
++ *
++ * The frame's fpsimd_context always holds V0-V31, even when the interrupted
++ * thread had live SVE state: the host copies the low 128 bits of Z into it
++ * before it writes the frame.
++ *
++ * Used by the seccomp stub path (get_stub_state) and, 0048, by every
++ * co-hosted entry, which takes the guest's registers from its own frame.
++ */
++int get_fp_from_mc(struct uml_pt_regs *regs, mcontext_t *mc)
++{
++	struct um_fpsimd_context *fp = find_fp(mc);
++
++	if (!fp)
++		return -EINVAL;
++	if (UM_FP_REGS_SIZE > host_fp_size)
++		return -ENOSPC;
++	memcpy(regs->fp, fp->vregs, sizeof(fp->vregs));
++	memcpy((unsigned char *)regs->fp + sizeof(fp->vregs), &fp->fpsr,
++	       sizeof(fp->fpsr));
++	memcpy((unsigned char *)regs->fp + sizeof(fp->vregs) + sizeof(fp->fpsr),
++	       &fp->fpcr, sizeof(fp->fpcr));
++	return 0;
++}
++
++static int fp_same(struct um_fpsimd_context *fp, struct uml_pt_regs *regs)
++{
++	unsigned char *st = (unsigned char *)regs->fp;
++
++	return !memcmp(fp->vregs, st, sizeof(fp->vregs)) &&
++	       !memcmp(&fp->fpsr, st + sizeof(fp->vregs), sizeof(fp->fpsr)) &&
++	       !memcmp(&fp->fpcr, st + sizeof(fp->vregs) + sizeof(fp->fpsr),
++		       sizeof(fp->fpcr));
++}
++
++/*
++ * regs->fp, into a host signal frame, so that the host's rt_sigreturn loads
++ * it: the inverse of get_fp_from_mc().
++ *
++ * Nothing is written when the frame already holds that state -- the
++ * common case, an entry whose kernel work did not touch the task's FP
++ * registers. That leaves an SVE payload alone, so a frame that interrupted
++ * live SVE state returns with all of it.
++ *
++ * When the state did change (a signal handler's entry or rt_sigreturn,
++ * ptrace, exec, a new task's first entry), an SVE payload in the frame
++ * would be restored instead of the fpsimd_context, except for the low 128
++ * bits of each Z, which the host merges in from fpsimd_context. The rest
++ * of the payload is what the host thread had, not the task's. It is
++ * rewritten as the host itself would leave a thread restored from FPSIMD
++ * state: V<n> in the low bits of Z<n>, everything above, P0-P15 and FFR
++ * zero. The record keeps its size and VL: the records after it stay where
++ * the host put them, and the host checks the VL against the thread's. A
++ * streaming-mode payload (SVE_SIG_FLAG_SM) is treated the same way; the
++ * guest is never told of SVE or SME (cpuinfo.c), so only host code can
++ * have left one.
++ */
++int put_fp_to_mc(struct uml_pt_regs *regs, mcontext_t *mc)
++{
++	struct um_fpsimd_context *fp = find_fp(mc);
++	struct um_sve_context *sve;
++	unsigned int size = 0, vq, n;
++	unsigned char *z;
++
++	if (!fp)
++		return -EINVAL;
++	if (UM_FP_REGS_SIZE > host_fp_size)
++		return -ENOSPC;
++	if (fp_same(fp, regs))
++		return 0;
++
++	memcpy(fp->vregs, regs->fp, sizeof(fp->vregs));
++	memcpy(&fp->fpsr, (unsigned char *)regs->fp + sizeof(fp->vregs),
++	       sizeof(fp->fpsr));
++	memcpy(&fp->fpcr,
++	       (unsigned char *)regs->fp + sizeof(fp->vregs) + sizeof(fp->fpsr),
++	       sizeof(fp->fpcr));
++
++	sve = find_ctx(mc, UM_SVE_MAGIC, &size);
++	if (!sve || size < sizeof(*sve) || !sve->vl || sve->vl % 16)
++		return 0;
++	vq = sve->vl / 16;
++	/* Z0-Z31, then P0-P15 and FFR; a header-only record has no data */
++	if (size < UM_SVE_REGS_OFFSET + 32 * vq * 16 + 17 * vq * 2)
++		return 0;
++	z = (unsigned char *)sve + UM_SVE_REGS_OFFSET;
++	for (n = 0; n < 32; n++) {
++		memcpy(z + n * vq * 16, &fp->vregs[n], 16);
++		memset(z + n * vq * 16 + 16, 0, vq * 16 - 16);
++	}
++	memset(z + 32 * vq * 16, 0, 17 * vq * 2);
++	return 0;
++}
++
++int get_stub_state(struct uml_pt_regs *regs, struct stub_data *data,
++		   unsigned long *fp_size_out)
++{
+ 	mcontext_t *mcontext;
++	int err;
+ 
+ 	/* mctx_offset is verified by wait_stub_done_seccomp */
+ 	mcontext = (void *)&data->sigstack[data->mctx_offset];
+@@ -142,38 +268,19 @@
+ 	 */
+ 	regs->gp[HOST_TLS] = data->arch_data.tls;
+ 
+-	fp = find_ctx(mcontext, UM_FPSIMD_MAGIC, &size);
+-	if (!fp || size < sizeof(*fp))
+-		return -EINVAL;
+-
+-	if (fp_size_out)
+-		*fp_size_out = sizeof(fp->vregs) + sizeof(fp->fpsr) +
+-			       sizeof(fp->fpcr);
+-
+-	if (sizeof(fp->vregs) + sizeof(fp->fpsr) + sizeof(fp->fpcr) >
+-	    host_fp_size)
+-		return -ENOSPC;
+-
++	err = get_fp_from_mc(regs, mcontext);
+ 	/*
+-	 * regs->fp mirrors the host's NT_PRFPREG / NT_ARM_SVE layout, which
+-	 * begins with the 32 V registers followed by fpsr and fpcr -- the same
+-	 * order as struct user_fpsimd_state, and the reverse of the order inside
+-	 * fpsimd_context, hence the two copies rather than one.
++	 * The size is known as soon as the record is found: the first call,
++	 * at boot with host_fp_size still 0, is how start_up.c learns it.
+ 	 */
+-	memcpy(regs->fp, fp->vregs, sizeof(fp->vregs));
+-	memcpy((unsigned char *)regs->fp + sizeof(fp->vregs), &fp->fpsr,
+-	       sizeof(fp->fpsr));
+-	memcpy((unsigned char *)regs->fp + sizeof(fp->vregs) + sizeof(fp->fpsr),
+-	       &fp->fpcr, sizeof(fp->fpcr));
+-
+-	return 0;
++	if (fp_size_out && err != -EINVAL)
++		*fp_size_out = UM_FP_REGS_SIZE;
++	return err;
+ }
+ 
+ int set_stub_state(struct uml_pt_regs *regs, struct stub_data *data,
+ 		   int single_stepping)
+ {
+-	struct um_fpsimd_context *fp;
+-	unsigned int size = 0;
+ 	mcontext_t *mcontext;
+ 
+ 	/* mctx_offset is verified by wait_stub_done_seccomp */
+@@ -187,17 +294,9 @@
+ 
+ 	get_mc_from_regs(regs, mcontext, single_stepping);
+ 
+-	fp = find_ctx(mcontext, UM_FPSIMD_MAGIC, &size);
+-	if (!fp || size < sizeof(*fp))
++	if (put_fp_to_mc(regs, mcontext))
+ 		return -EINVAL;
+ 
+-	memcpy(fp->vregs, regs->fp, sizeof(fp->vregs));
+-	memcpy(&fp->fpsr, (unsigned char *)regs->fp + sizeof(fp->vregs),
+-	       sizeof(fp->fpsr));
+-	memcpy(&fp->fpcr,
+-	       (unsigned char *)regs->fp + sizeof(fp->vregs) + sizeof(fp->fpsr),
+-	       sizeof(fp->fpcr));
+-
+ 	/*
+ 	 * Guest TLS. x86-64 has to hand FS_BASE/GS_BASE to the stub because they
+ 	 * are only settable via arch_prctl; arm64's TPIDR_EL0 is writable at
+diff --git a/arch/arm64/um/shared/sysdep/mcontext.h b/arch/arm64/um/shared/sysdep/mcontext.h
+--- a/arch/arm64/um/shared/sysdep/mcontext.h
++++ b/arch/arm64/um/shared/sysdep/mcontext.h
+@@ -8,6 +8,14 @@
+ extern void get_mc_from_regs(struct uml_pt_regs *regs, mcontext_t *mc,
+ 			     int single_stepping);
+ 
++/*
++ * The FP/SIMD state between a host signal frame and regs->fp (0048: every
++ * co-hosted entry and exit too). Both return -EINVAL if the frame has no
++ * fpsimd_context, which an arm64 host always writes.
++ */
++extern int get_fp_from_mc(struct uml_pt_regs *regs, mcontext_t *mc);
++extern int put_fp_to_mc(struct uml_pt_regs *regs, mcontext_t *mc);
++
+ extern int get_stub_state(struct uml_pt_regs *regs, struct stub_data *data,
+ 			  unsigned long *fp_size_out);
+ extern int set_stub_state(struct uml_pt_regs *regs, struct stub_data *data,
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -645,6 +645,15 @@
+  * registers into the task's pt_regs, runs UML's handle_syscall() --
+  * tracing, seccomp, the syscall, the return value -- and copies them
+  * back, the guest's TPIDR_EL0 included.
++ *
++ * 0048: the FP/SIMD registers too, in every entry. While an entry runs,
++ * the guest's live V0-V31, FPSR and FPCR are in the host's signal frame
++ * (kernel code here uses the registers themselves: clang emits q/v code),
++ * and the host's sigreturn loads them from there. The kernel's copy is
++ * regs->fp: a signal frame for the guest is built from it, rt_sigreturn
++ * and ptrace write it, exec resets it. So each entry copies the frame's
++ * state into regs->fp first and copies it back last (put_fp_to_mc()
++ * writes only what changed).
+  */
+ /*
+  * C2: per host thread, not per process. A borrower may run several guest
+@@ -727,12 +736,14 @@
+ 	pp->entries++;
+ 	r = pp->regs();
+ 	get_regs_from_mc(r, &uc->uc_mcontext);
++	get_fp_from_mc(r, &uc->uc_mcontext);
+ 	REGS_TLS(r->gp) = guest_tp;
+ 	if (pp->async)
+ 		cohost_async(SIG_UNBLOCK);
+ 	pp->syscall(r);
+ 	if (pp->async)
+ 		cohost_async(SIG_BLOCK);
++	put_fp_to_mc(r, &uc->uc_mcontext);
+ 	get_mc_from_regs(r, &uc->uc_mcontext, 0);
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
+ }
+@@ -764,11 +775,13 @@
+ 	pp->irqs++;
+ 	r = pp->regs();
+ 	get_regs_from_mc(r, &uc->uc_mcontext);
++	get_fp_from_mc(r, &uc->uc_mcontext);
+ 	REGS_TLS(r->gp) = tp;
+ 	cohost_chain[sig].sa_sigaction(sig, si, ctx);
+ 	cohost_async(SIG_UNBLOCK);
+ 	pp->user_exit(r);
+ 	cohost_async(SIG_BLOCK);
++	put_fp_to_mc(r, &uc->uc_mcontext);
+ 	get_mc_from_regs(r, &uc->uc_mcontext, 0);
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
+ }
+@@ -886,6 +899,7 @@
+ 	 */
+ 	r = pp->regs();
+ 	get_regs_from_mc(r, &uc->uc_mcontext);
++	get_fp_from_mc(r, &uc->uc_mcontext);
+ 	REGS_TLS(r->gp) = guest_tp;
+ 	cohost_async(SIG_UNBLOCK);
+ 	err = pp->fault((unsigned long) si->si_addr, uc->uc_mcontext.pc, is_write);
+@@ -893,6 +907,7 @@
+ 		os_cohost_leave(-2000 + err);
+ 	pp->user_exit(r);
+ 	cohost_async(SIG_BLOCK);
++	put_fp_to_mc(r, &uc->uc_mcontext);
+ 	get_mc_from_regs(r, &uc->uc_mcontext, 0);
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
+ }
+@@ -916,15 +931,24 @@
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (pp->host_tp) : "memory");
+ 	r = pp->regs();
+ 	get_regs_from_mc(r, &uc->uc_mcontext);
++	get_fp_from_mc(r, &uc->uc_mcontext);
+ 	REGS_TLS(r->gp) = guest_tp;
+ 	cohost_async(SIG_UNBLOCK);
+ 	pp->relay(sig, si->si_code, (unsigned long) si->si_addr, r);
+ 	pp->user_exit(r);
+ 	cohost_async(SIG_BLOCK);
++	put_fp_to_mc(r, &uc->uc_mcontext);
+ 	get_mc_from_regs(r, &uc->uc_mcontext, 0);
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
+ }
+ 
++/*
++ * The first entry into guest code of a task in this host thread: a fork
++ * child, a new thread, a program moved here at exec. This frame holds
++ * whatever host and kernel code last left in the FP/SIMD registers, so the
++ * task's own state (copy_thread's copy of its parent's, or flush_thread's
++ * zeroes) goes in with the rest of its registers.
++ */
+ static __attribute__((no_stack_protector)) void
+ cohost_enter_handler(int sig, siginfo_t *si, void *ctx)
+ {
+@@ -932,6 +956,7 @@
+ 	ucontext_t *uc = ctx;
+ 	struct uml_pt_regs *r = pp->regs();
+ 
++	put_fp_to_mc(r, &uc->uc_mcontext);
+ 	get_mc_from_regs(r, &uc->uc_mcontext, 0);
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
+ }
+diff --git a/arch/um/os-Linux/start_up.c b/arch/um/os-Linux/start_up.c
+--- a/arch/um/os-Linux/start_up.c
++++ b/arch/um/os-Linux/start_up.c
+@@ -767,7 +767,18 @@
+ 		/* Store as the default startup registers */
+ 		exec_fp_regs = malloc(host_fp_size);
+ 		memcpy(exec_regs, regs->gp, sizeof(exec_regs));
++#ifdef __aarch64__
++		/*
++		 * Not the probe's own FP registers: the helper is a clone of
++		 * this process, so they are whatever UML's C code had in
++		 * V0-V31 at the time. An arm64 program starts with all of its
++		 * FP/SIMD state zero (FPCR 0 is round to nearest, nothing
++		 * trapped), and so do a new kernel thread and every exec here.
++		 */
++		memset(exec_fp_regs, 0, host_fp_size);
++#else
+ 		memcpy(exec_fp_regs, regs->fp, host_fp_size);
++#endif
+ 
+ 		munmap(seccomp_test_stub_data, sizeof(*seccomp_test_stub_data));
+ 

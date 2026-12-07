@@ -452,6 +452,7 @@ Also corrects the false comment at arch/arm64/Makefile.um:36-39: clang 18 emits 
 (e) A PTRACE_GETREGSET/SETREGSET NT_PRFPREG round trip.
 Control: a getpid() loop with live V registers across forced preemption passes before and after the fix.
 Expected: WRONG on 0047 and ok on 0048. Run under cohost_test=20 and under R1 (a).
+- Done: the 'fp' line is WRONG on 0047 under cohost_test=20 and under R1 (a): signal frame, sigreturn, segv frame and return, fork child, exec (V, FPSR and FPCR all nonzero), ptrace get and set bad; the parent's half of fork, the thread's FPCR (its host thread is cloned from its creator's, which runs the entry with the guest's FPCR) and the control pass. With 0048 it is ok under cohost_test=20 (ncpus 2 and 4, stress ok), R1 (a) at ncpus 1 and 2 (exit 42, 33/33, ptrace ok, 0 physmem mappers) and a classic run. Deviations: put_fp_to_mc() writes only when regs->fp differs from the frame, so an untouched entry costs a 520-byte compare, not a copy, and leaves an SVE payload as the host wrote it; no BUG() on SVE_SIG_FLAG_SM (same layout, handled the same way); exec_fp_regs is zeroed on arm64 (start_up.c), since flush_thread's "clean" state was the seccomp probe helper's leftover registers; the items run in a forked child, because under cohost_test a fault the first task cannot resolve ends the test (item b). The SVE payload rewrite is not shown to have run.
 
 ### 0049-um-cohost-entry-hygiene (~90 lines)
 

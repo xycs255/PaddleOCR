@@ -1,4 +1,4 @@
-/* Test program for the co-hosted run (cohost_test, steps C1.9a, C1.10, C1.8b, C2, C1.9, C2.2, C2.3). */
+/* Test program for the co-hosted run (cohost_test, steps C1.9a, C1.10, C1.8b, C2, C1.9, C2.2, C2.3; 0048). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +18,8 @@
 #include <sys/ptrace.h>
 #include <sys/user.h>
 #include <sys/uio.h>
+#include <sys/ucontext.h>
+#include <fcntl.h>
 #include <elf.h>
 
 /*
@@ -738,6 +740,344 @@ attach:
 }
 
 /*
+ * 0048: the FP/SIMD registers across every way into and out of the kernel.
+ * While a co-hosted entry runs, the guest's V0-V31, FPSR and FPCR are in the
+ * host's signal frame; the kernel's copy is what it builds a guest signal
+ * frame from and what rt_sigreturn, ptrace, fork and exec change. Each item
+ * loads known values in assembly, does one thing there (a syscall, a load
+ * that faults) and stores what it finds, so no compiled code runs between
+ * the load and the check.
+ */
+struct fpr {
+	__uint128_t v[32];
+	unsigned long fpsr, fpcr;
+};
+
+/*
+ * long fp_do(const struct fpr *in, struct fpr *out, long nr, long a0, long a1, long a2)
+ * Loads *in, then: nr >= 0, syscall nr(a0, a1, a2); nr == -1, a load from
+ * a0; nr == -2, a0 rounds of getpid() each followed by a1 spins. Stores the
+ * registers in *out and returns x0, with d8-d15, FPSR and FPCR as they were.
+ * fp_set(in) only loads *in, for a signal handler to clobber everything.
+ */
+asm(".text\n.balign 16\n.globl fp_do\n.type fp_do, %function\nfp_do:\n"
+    "\tstp x29, x30, [sp, #-96]!\n\tmov x29, sp\n"
+    "\tstp d8, d9, [sp, #16]\n\tstp d10, d11, [sp, #32]\n"
+    "\tstp d12, d13, [sp, #48]\n\tstp d14, d15, [sp, #64]\n"
+    "\tmrs x9, fpsr\n\tmrs x10, fpcr\n\tstp x9, x10, [sp, #80]\n"
+    "\tmov x9, x0\n\tmov x10, x1\n"
+    "\t.irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, "
+    "21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31\n"
+    "\tldr q\\n, [x9, #(\\n * 16)]\n\t.endr\n"
+    "\tadd x15, x9, #512\n\tldp x11, x12, [x15]\n\tmsr fpsr, x11\n\tmsr fpcr, x12\n"
+    "\tcmn x2, #1\n\tb.eq 2f\n\tcmn x2, #2\n\tb.eq 3f\n"
+    "\tmov x8, x2\n\tmov x0, x3\n\tmov x1, x4\n\tmov x2, x5\n"
+    "\tmov x3, xzr\n\tmov x4, xzr\n\tmov x5, xzr\n\tsvc #0\n\tb 5f\n"
+    "2:\tldr x11, [x3]\n\tb 5f\n"
+    "3:\tmov x13, x3\n"
+    "4:\tmov x8, #172\n\tsvc #0\n\tmov x14, x4\n"
+    "6:\tsubs x14, x14, #1\n\tb.hi 6b\n\tsubs x13, x13, #1\n\tb.hi 4b\n"
+    "5:\n"
+    "\t.irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, "
+    "21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31\n"
+    "\tstr q\\n, [x10, #(\\n * 16)]\n\t.endr\n"
+    "\tmrs x11, fpsr\n\tmrs x12, fpcr\n\tadd x15, x10, #512\n\tstp x11, x12, [x15]\n"
+    "\tldp x9, x10, [sp, #80]\n\tmsr fpsr, x9\n\tmsr fpcr, x10\n"
+    "\tldp d8, d9, [sp, #16]\n\tldp d10, d11, [sp, #32]\n"
+    "\tldp d12, d13, [sp, #48]\n\tldp d14, d15, [sp, #64]\n"
+    "\tldp x29, x30, [sp], #96\n\tret\n.size fp_do, .-fp_do\n"
+    ".globl fp_set\n.type fp_set, %function\nfp_set:\n"
+    "\t.irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, "
+    "21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31\n"
+    "\tldr q\\n, [x0, #(\\n * 16)]\n\t.endr\n"
+    "\tadd x15, x0, #512\n\tldp x11, x12, [x15]\n\tmsr fpsr, x11\n\tmsr fpcr, x12\n\tret\n"
+    ".size fp_set, .-fp_set\n");
+long fp_do(const struct fpr *in, struct fpr *out, long nr, long a0, long a1, long a2);
+void fp_set(const struct fpr *in);
+
+/*
+ * The whole of a program exec'd by item (d): ORs V0-V31 together and exits
+ * with bit 0 if that is not zero, bit 1 for FPSR, bit 2 for FPCR. Position
+ * independent, so fp_exec_test() copies it into a minimal ELF file.
+ */
+asm(".pushsection .rodata\n.balign 4\n.globl fpz_code\nfpz_code:\n"
+    "\t.irp n, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, "
+    "21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31\n"
+    "\torr v0.16b, v0.16b, v\\n\\().16b\n\t.endr\n"
+    "\tmov x1, v0.d[0]\n\tmov x2, v0.d[1]\n\torr x1, x1, x2\n\tcmp x1, #0\n\tcset x0, ne\n"
+    "\tmrs x1, fpsr\n\tcmp x1, #0\n\tcset x2, ne\n\torr x0, x0, x2, lsl #1\n"
+    "\tmrs x1, fpcr\n\tcmp x1, #0\n\tcset x2, ne\n\torr x0, x0, x2, lsl #2\n"
+    "\tmov x8, #94\n\tsvc #0\n"		/* exit_group */
+    ".globl fpz_end\nfpz_end:\n.popsection\n");
+extern const unsigned char fpz_code[], fpz_end[];
+
+#define FPCR_RZ_FZ	0x01c00000UL	/* round toward zero, flush to zero */
+#define FPCR_RP_DN	0x02400000UL	/* round toward +inf, default NaN */
+#define FPCR_RM		0x00800000UL	/* round toward -inf */
+
+static void fp_fill(struct fpr *f, unsigned int tag, unsigned long fpsr, unsigned long fpcr)
+{
+	int i;
+
+	for (i = 0; i < 32; i++)
+		f->v[i] = ((__uint128_t) (0x5a00000000000000UL | (unsigned long) tag << 40 | i) << 64) |
+			  (0xa5000000UL | (unsigned long) tag << 8 | i);
+	f->fpsr = fpsr;
+	f->fpcr = fpcr;
+}
+
+static int fp_eq(const struct fpr *a, const struct fpr *b)
+{
+	return !memcmp(a->v, b->v, sizeof(a->v)) && a->fpsr == b->fpsr && a->fpcr == b->fpcr;
+}
+
+/* the fpsimd_context record in a guest signal frame (asm/sigcontext.h) */
+struct fp_rec {
+	unsigned int magic, size, fpsr, fpcr;
+	__uint128_t v[32];
+};
+
+static const struct fp_rec *fp_find(const mcontext_t *mc)
+{
+	const unsigned char *p = (const unsigned char *) mc->__reserved;
+	unsigned long off = 0;
+
+	while (off + 8 <= sizeof(mc->__reserved)) {
+		const struct fp_rec *r = (const void *) (p + off);
+
+		if (!r->magic || r->size < 8 || r->size > sizeof(mc->__reserved) - off)
+			return NULL;
+		if (r->magic == 0x46508001 && r->size >= sizeof(*r))	/* FPSIMD_MAGIC */
+			return r;
+		off += r->size;
+	}
+	return NULL;
+}
+
+static const struct fpr *fph_want, *fph_clobber;
+static char *fph_page;
+static volatile int fph_ran, fph_frame;
+
+/*
+ * Checks the frame against what the interrupted code had, then loads other
+ * values into every register: rt_sigreturn has to put the old ones back.
+ */
+static void fp_handler(int sig, siginfo_t *si, void *ucv)
+{
+	const struct fp_rec *r = fp_find(&((ucontext_t *) ucv)->uc_mcontext);
+
+	if (sig == SIGSEGV && si->si_addr != fph_page) {
+		signal(SIGSEGV, SIG_DFL);	/* not ours: dies on the way back */
+		return;
+	}
+	fph_ran++;
+	fph_frame = r && !memcmp(r->v, fph_want->v, sizeof(r->v)) &&
+		    r->fpsr == fph_want->fpsr && r->fpcr == fph_want->fpcr;
+	if (sig == SIGSEGV)
+		mprotect(fph_page, 4096, PROT_READ | PROT_WRITE);
+	fp_set(fph_clobber);
+}
+
+static void *fp_thread(void *arg)
+{
+	unsigned long v;
+
+	asm volatile("mrs %0, fpcr" : "=r" (v));
+	*(unsigned long *) arg = v;
+	return NULL;
+}
+
+/* (d): a minimal static ELF around fpz_code, exec'd with V and FPCR loaded */
+static int fp_exec_test(const struct fpr *a)
+{
+	static const char path[] = "/cohost-fpz";
+	unsigned long base = 0x400000, hdr = sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr);
+	unsigned long len = fpz_end - fpz_code;
+	unsigned char buf[1024] = { 0 };
+	Elf64_Ehdr *eh = (void *) buf;
+	Elf64_Phdr *ph = (void *) (buf + sizeof(*eh));
+	char *argv[] = { (char *) path, NULL }, *envp[] = { NULL };
+	struct fpr got;
+	int fd, st;
+	pid_t pid;
+
+	if (hdr + len > sizeof(buf))
+		return -1;
+	memcpy(eh->e_ident, ELFMAG, SELFMAG);
+	eh->e_ident[EI_CLASS] = ELFCLASS64;
+	eh->e_ident[EI_DATA] = ELFDATA2LSB;
+	eh->e_ident[EI_VERSION] = EV_CURRENT;
+	eh->e_type = ET_EXEC;
+	eh->e_machine = EM_AARCH64;
+	eh->e_version = EV_CURRENT;
+	eh->e_entry = base + hdr;
+	eh->e_phoff = sizeof(*eh);
+	eh->e_ehsize = sizeof(*eh);
+	eh->e_phentsize = sizeof(*ph);
+	eh->e_phnum = 1;
+	ph->p_type = PT_LOAD;
+	ph->p_flags = PF_R | PF_X;
+	ph->p_vaddr = ph->p_paddr = base;
+	ph->p_filesz = ph->p_memsz = hdr + len;
+	ph->p_align = 0x10000;
+	memcpy(buf + hdr, fpz_code, len);
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+	if (fd < 0)
+		return -1;
+	if (write(fd, buf, hdr + len) != (ssize_t) (hdr + len)) {
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	fflush(stdout);
+	pid = fork();
+	if (pid == 0) {
+		fp_do(a, &got, __NR_execve, (long) path, (long) argv, (long) envp);
+		_exit(100);
+	}
+	st = child_status(pid);
+	unlink(path);
+	return WIFEXITED(st) ? WEXITSTATUS(st) : 200;
+}
+
+static int fp_items(void)
+{
+	struct fpr a, b, c, got;
+	struct sigaction sa = { 0 }, old_usr1, old_segv;
+	struct { __uint128_t v[32]; unsigned int fpsr, fpcr; } u;
+	struct iovec iov = { &u, sizeof(u) };
+	int frame1, ret1, frame2, ret2, kid = -1, par, thr, ex, pget = 0, pset = -1, ctl = 0;
+	unsigned long tfpcr = 0, saved;
+	pthread_t th;
+	pid_t pid, kids[3];
+	int st, k;
+
+	fp_fill(&a, 0xa1, 0x08000001UL, FPCR_RZ_FZ);
+	fp_fill(&b, 0xb2, 0x00000008UL, FPCR_RM);
+	fp_fill(&c, 0xc3, 0x00000016UL, FPCR_RP_DN);
+
+	/* (a) a signal: the handler's frame has them; after its return they are back */
+	sa.sa_sigaction = fp_handler;
+	sa.sa_flags = SA_SIGINFO;
+	sigaction(SIGUSR1, &sa, &old_usr1);
+	sigaction(SIGSEGV, &sa, &old_segv);
+	fph_want = &a;
+	fph_clobber = &c;
+	fph_ran = fph_frame = 0;
+	fp_do(&a, &got, __NR_kill, getpid(), SIGUSR1, 0);
+	frame1 = fph_ran == 1 && fph_frame;
+	ret1 = fp_eq(&got, &a);
+
+	/* (b) the same across a fault the handler fixes */
+	fph_page = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	fph_ran = fph_frame = 0;
+	if (fph_page != MAP_FAILED)
+		fp_do(&a, &got, -1, (long) fph_page, 0, 0);
+	frame2 = fph_ran == 1 && fph_frame;
+	ret2 = fph_ran == 1 && fp_eq(&got, &a);
+	if (fph_page != MAP_FAILED)
+		munmap(fph_page, 4096);
+	sigaction(SIGSEGV, &old_segv, NULL);
+	sigaction(SIGUSR1, &old_usr1, NULL);
+
+	/* (c) fork: the child starts with the parent's registers, all of them */
+	fflush(stdout);
+	pid = fp_do(&a, &got, __NR_clone, SIGCHLD, 0, 0);
+	if (pid == 0)
+		_exit(fp_eq(&got, &a) ? 0 : 1);
+	par = fp_eq(&got, &a);
+	if (pid > 0) {
+		st = child_status(pid);
+		kid = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+	}
+	/* ... and a new thread its creator's FPCR */
+	asm volatile("mrs %0, fpcr" : "=r" (saved));
+	asm volatile("msr fpcr, %0" : : "r" (FPCR_RZ_FZ));
+	if (!pthread_create(&th, NULL, fp_thread, &tfpcr))
+		pthread_join(th, NULL);
+	asm volatile("msr fpcr, %0" : : "r" (saved));
+	thr = tfpcr == FPCR_RZ_FZ;
+
+	/* (d) exec: the new program starts with all of it zero */
+	ex = fp_exec_test(&a);
+
+	/* (e) ptrace: NT_PRFPREG reads what the stopped tracee has, and writes it */
+	fflush(stdout);
+	pid = fork();
+	if (pid == 0) {
+		if (ptrace(PTRACE_TRACEME, 0, 0, 0))
+			_exit(3);
+		fp_do(&a, &got, __NR_kill, getpid(), SIGSTOP, 0);
+		_exit(fp_eq(&got, &b) ? 0 : fp_eq(&got, &a) ? 1 : 2);
+	}
+	if (pid > 0 && waitpid(pid, &st, 0) == pid && WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP) {
+		if (!ptrace(PTRACE_GETREGSET, pid, (void *) NT_PRFPREG, &iov) && iov.iov_len >= 520)
+			pget = !memcmp(u.v, a.v, sizeof(u.v)) && u.fpsr == a.fpsr && u.fpcr == a.fpcr;
+		memcpy(u.v, b.v, sizeof(u.v));
+		u.fpsr = b.fpsr;
+		u.fpcr = b.fpcr;
+		iov.iov_len = 520;
+		ptrace(PTRACE_SETREGSET, pid, (void *) NT_PRFPREG, &iov);
+		ptrace(PTRACE_CONT, pid, 0, 0);
+		st = child_status(pid);
+		pset = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+	} else if (pid > 0) {
+		kill(pid, SIGKILL);
+		waitpid(pid, &st, 0);
+	}
+
+	/* control: syscalls and preemption, three processes at once, nothing else */
+	fflush(stdout);
+	for (k = 0; k < 3; k++) {
+		kids[k] = fork();
+		if (kids[k] == 0) {
+			struct fpr mine;
+
+			fp_fill(&mine, 0xd0 + k, 0x00000010UL, FPCR_RP_DN);
+			fp_do(&mine, &got, -2, 3000, 2000, 0);
+			_exit(fp_eq(&got, &mine) ? 0 : 1);
+		}
+	}
+	for (k = 0; k < 3; k++) {
+		st = kids[k] > 0 ? child_status(kids[k]) : -1;
+		ctl += WIFEXITED(st) && WEXITSTATUS(st) == 0;
+	}
+
+	k = frame1 && ret1 && frame2 && ret2 && kid == 0 && par && thr && ex == 0 &&
+	    pget && pset == 0 && ctl == 3;
+	printf("cohost-hello: fp: signal frame %s, sigreturn %s; segv frame %s, return %s; "
+	       "fork child %s, parent %s, thread fpcr %s; exec %s (%d); ptrace get %s, set %s (%d); "
+	       "control %d/3 (%s)\n",
+	       frame1 ? "ok" : "bad", ret1 ? "ok" : "bad", frame2 ? "ok" : "bad",
+	       ret2 ? "ok" : "bad", kid == 0 ? "ok" : "bad", par ? "ok" : "bad",
+	       thr ? "ok" : "bad", ex == 0 ? "ok" : "bad", ex, pget ? "ok" : "bad",
+	       pset == 0 ? "ok" : "bad", pset, ctl, k ? "ok" : "WRONG");
+	fflush(stdout);
+	return !k;
+}
+
+/*
+ * In a child: under cohost_test, a fault the first task cannot resolve
+ * ends the test (cx_fault), and item (b) needs the SIGSEGV delivered.
+ */
+static int fp_tests(void)
+{
+	int st;
+	pid_t pid;
+
+	fflush(stdout);
+	pid = fork();
+	if (pid == 0)
+		_exit(fp_items());
+	st = child_status(pid);
+	if (WIFEXITED(st) && WEXITSTATUS(st) <= 1)
+		return WEXITSTATUS(st);
+	printf("cohost-hello: fp: the test process ended with status %#x (WRONG)\n", st);
+	fflush(stdout);
+	return 1;
+}
+
+/*
  * C1.9: busybox sh, co-hosted, runs the test suite (cohost-sh.sh): pipes,
  * subshells, jobs, signals, files, exec -- every command a co-hosted
  * process of its own. Its output goes to the same stdout.
@@ -861,6 +1201,8 @@ int main(int argc, char **argv)
 		fflush(stdout);
 		return 7;
 	}
+	if (argc > 1 && !strcmp(argv[1], "fp"))
+		return fp_tests() ? 43 : 42;	/* 0048's items alone */
 	if (argc > 2 && !strcmp(argv[1], "vdso"))
 		return vdso_test(argv[2]);
 	if (argc > 1 && !strcmp(argv[1], "segv")) {
@@ -924,8 +1266,8 @@ int main(int argc, char **argv)
 	}
 	{
 		int f = fork_tests(), t = thread_tests(), sd = shootdown_tests(), p = ptrace_tests(),
-		    b = busybox_tests();
+		    fp = fp_tests(), b = busybox_tests();
 
-		return f || t || sd || p || b ? 43 : 42;
+		return f || t || sd || p || fp || b ? 43 : 42;
 	}
 }
