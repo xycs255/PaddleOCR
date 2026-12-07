@@ -45,8 +45,8 @@ diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
   */
  #ifndef __UM_COHOST_H
  #define __UM_COHOST_H
-@@ -10,6 +10,10 @@
- #include <linux/atomic.h>
+@@ -11,6 +11,10 @@
+ #include <linux/percpu.h>
  #include <linux/types.h>
  
 +/* a borrower's kernel stack; the entries' stack, as COHOST_ENTRY_SIZE on the host side */
@@ -56,8 +56,8 @@ diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
  struct uml_pt_regs;
  struct mm_struct;
  struct task_struct;
-@@ -40,6 +44,10 @@
- extern atomic_long_t cohost_stat_nsys, cohost_stat_resched;
+@@ -61,6 +65,10 @@
+ })
  extern atomic_t cohost_stat_execs, cohost_stat_sigs, cohost_stat_vforks,
  		cohost_stat_refaults;
 +extern atomic_t cohost_stat_children, cohost_stat_reaped, cohost_stat_lost,
@@ -67,7 +67,7 @@ diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
  
  extern int cohost_map_range(struct mm_struct *mm, unsigned long start,
  			    unsigned long end, int replace, int *mapped);
-@@ -52,5 +60,15 @@
+@@ -73,5 +81,15 @@
  extern void cohost_exec_user_exit(struct uml_pt_regs *r);
  extern void cohost_exec_relay(int sig, int code, unsigned long addr,
  			      struct uml_pt_regs *r);
@@ -110,7 +110,7 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
  #include <asm/tlbflush.h>
  #include <asm/unistd.h>
  #include <asm/cohost.h>
-@@ -41,6 +51,13 @@
+@@ -44,6 +54,13 @@
   * again after a fault that changed no PTE.
   */
  atomic_t cohost_stat_execs, cohost_stat_sigs, cohost_stat_vforks, cohost_stat_refaults;
@@ -124,7 +124,7 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
  
  /*
   * Realize [start, end) of mm in this host process: every present pte
-@@ -263,3 +280,220 @@
+@@ -266,3 +283,220 @@
  	atomic_inc(&cohost_stat_sigs);
  	force_sig_fault(sig, code, (void __user *) addr);
  }

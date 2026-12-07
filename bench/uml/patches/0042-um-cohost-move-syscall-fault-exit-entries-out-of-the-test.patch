@@ -19,13 +19,17 @@ and each hook call sits exactly where the cx_cur check was:
   co-hosted task as before (the children's exits are most of the checks)
 
 Without the test, the way back is interrupt_end() and um_tlb_sync(). The
-counters the entries keep become global atomics (cohost_stat_*), which
-the test reads. No behaviour change: the cohost_test lines are the same.
+counters the entries bump on every syscall (syscalls, need_resched) become
+per-CPU atomics (struct cohost_hot, each CPU's set on lines of its own,
+summed on read), the others global atomics (cohost_stat_*); the test reads
+them. cohost_test_ops, read on every entry, is cacheline aligned: off
+the lines that counters write. No behaviour change: the cohost_test lines are
+the same.
 diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/um/include/asm/cohost.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,77 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * Co-hosted mode (android/docs/cohost.md): the kernel side of a co-hosted
@@ -36,6 +40,7 @@ new file mode 100644
 +#define __UM_COHOST_H
 +
 +#include <linux/atomic.h>
++#include <linux/percpu.h>
 +#include <linux/types.h>
 +
 +struct uml_pt_regs;
@@ -65,7 +70,27 @@ new file mode 100644
 +};
 +extern const struct cohost_test_ops *cohost_test_ops;
 +
-+extern atomic_long_t cohost_stat_nsys, cohost_stat_resched;
++/*
++ * The counters the entries bump on every syscall (and fault): one set
++ * per CPU, each on cache lines of its own, summed on read. A global
++ * atomic would bounce between the CPUs on every syscall. Atomic all the
++ * same: an entry can be preempted and go on on another CPU, and then it
++ * just counts in that CPU's set.
++ */
++struct cohost_hot {
++	/* syscalls through the entry; need_resched seen on the way out of one */
++	atomic_long_t nsys, resched;
++};
++DECLARE_PER_CPU_ALIGNED(struct cohost_hot, cohost_hot);
++#define cohost_hot_inc(f)	atomic_long_inc(&raw_cpu_ptr(&cohost_hot)->f)
++/* the sum over all CPUs: only reads, from any context */
++#define cohost_hot_read(f) ({						\
++	long __sum = 0;							\
++	int __cpu;							\
++	for_each_possible_cpu(__cpu)					\
++		__sum += atomic_long_read(&per_cpu_ptr(&cohost_hot, __cpu)->f); \
++	__sum;								\
++})
 +extern atomic_t cohost_stat_execs, cohost_stat_sigs, cohost_stat_vforks,
 +		cohost_stat_refaults;
 +
@@ -98,7 +123,7 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/um/kernel/cohost.c
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,268 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Co-hosted mode (android/docs/cohost.md): the entries of a co-hosted
@@ -132,10 +157,13 @@ new file mode 100644
 +int cohost_trace_on;	/* cohost_trace=1: trace the entries to host stderr */
 +core_param(cohost_trace, cohost_trace_on, int, 0444);
 +
-+const struct cohost_test_ops *cohost_test_ops;
++/*
++ * Read on every entry: a cache line of its own, not one that counters
++ * write (UML has no __read_mostly section of its own).
++ */
++const struct cohost_test_ops *cohost_test_ops __cacheline_aligned_in_smp;
 +
-+/* syscalls through the entry; need_resched seen on the way out of one */
-+atomic_long_t cohost_stat_nsys, cohost_stat_resched;
++DEFINE_PER_CPU_ALIGNED(struct cohost_hot, cohost_hot);
 +/*
 + * C1.8b: execs that replaced a co-hosted mm, signals the guest got for
 + * its own faults and traps. C2: vforks made forks. C2.3: pages mapped
@@ -230,7 +258,7 @@ new file mode 100644
 +	long nr = r->gp[HOST_SYSCALL_NR];
 +	struct mm_struct *mm = current->mm;
 +
-+	atomic_long_inc(&cohost_stat_nsys);
++	cohost_hot_inc(nsys);
 +	CXT("cx sys", nr, r->gp[HOST_PC]);
 +	/*
 +	 * The test's first task exits back to cohost_exec_thread(), which
@@ -269,7 +297,7 @@ new file mode 100644
 +	if (current->mm != mm)
 +		cohost_exec_flush(r);
 +	if (test_thread_flag(TIF_NEED_RESCHED))
-+		atomic_long_inc(&cohost_stat_resched);
++		cohost_hot_inc(resched);
 +	(void) regs;
 +	cohost_exec_user_exit(r);
 +}
@@ -691,8 +719,8 @@ diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
  	t->mm->context.cohost = 1;
  	t->task = current;
  	cx_cur = t;
-+	t->nsys = atomic_long_read(&cohost_stat_nsys);
-+	t->resched = atomic_long_read(&cohost_stat_resched);
++	t->nsys = cohost_hot_read(nsys);
++	t->resched = cohost_hot_read(resched);
 +	/*
 +	 * From here on the entries call the test (cx_ops). Release: a
 +	 * borrower that sees the ops sees their task and cx_cur too.
@@ -706,8 +734,8 @@ diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
  	current->thread.cohost_home = NULL;
  	local_irq_restore(flags);
  	CXT("cx lend back", err, t->leave);
-+	t->nsys = atomic_long_read(&cohost_stat_nsys) - t->nsys;
-+	t->resched = atomic_long_read(&cohost_stat_resched) - t->resched;
++	t->nsys = cohost_hot_read(nsys) - t->nsys;
++	t->resched = cohost_hot_read(resched) - t->resched;
  	t->shoot0 = um_kvm_shootdowns - t->shoot0;
  	t->shot0 = um_kvm_shot_borrower - t->shot0;
  	if (stress)

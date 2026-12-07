@@ -289,7 +289,7 @@ In production, user_exit is just interrupt_end() followed by um_tlb_sync(). nsys
 - Fixes: entry#0 (blocker), syscalls#13 (major), and the handler half of validation#0
 - Risk: The move covers the hot paths that C2 stabilised: the 0034 spawn hang and the 0037/0038/0041 stale reads. Move the code verbatim, and put the hook calls exactly where the cx_cur tests were, so the diff can be reviewed by eye. The hook check costs one load per syscall.
 - Test: cohost_test=20 cohost_exec=2 STRESS=2 with STOP_AT 'Run /init', at ncpus 1, 2, 3 and 4 (4 boots). Pass:
-- every cohost_test line is ok, with exit 42, ptrace ok and the sh suite at 31/31
+- every cohost_test line is ok, with exit 42, ptrace ok and the sh suite at 31/31 (33/33 from 0044 on, which adds the proc-cohost and vdso checks)
 - syscall and fault counts are within about 10% of the stress41 logs
 - `nm cohost.o` shows no reference to cx_cur
 
@@ -341,7 +341,7 @@ Loud failures:
 
 ### 0045-um-cohost-host-watchdog-and-heartbeat (~260 lines)
 
-Turns the scratchpad 9999-debug-watchdog.patch, which found the 0034 hang, into permanent code behind cohost_watchdog=<s>. It is off by default.
+Turns the scratchpad 9999-debug-watchdog.patch, which found the 0034 hang, into permanent code behind cohost_watchdog=<s>. It is off by default; <s> is at least 10 (the test lenders block host signals for up to 5 s), and it is arm64 only (elsewhere -ENOSYS: no dump handler).
 - A host thread in the kernel process prints a heartbeat every 60 s: switches, syscalls, live borrowers and cpu_holder[] for each CPU.
 - If the per-CPU switch and tick counters stall for <s> seconds, it signals every kernel-process thread and every borrower thread once (from 0053 on, through the borrower registry; before that, the tids that cpu_holder knows).
 - Each signalled thread writes PC, LR, a frame-pointer backtrace and its last irq-off site to host stderr, using write(2) and no kernel locks.
@@ -411,7 +411,7 @@ The switch is one-way: fork children inherit the mode, and a co-hosted exec stay
 - Fixes: entry#1 (blocker): the kthread-exec and new_thread_handler hooks; entry#2 (major): classic to co-hosted; entry#8 (major): pid 1 goes through move_home; critic#3 (minor): stub pages and mm_list for co-hosted mms
 - Risk: Medium. This is the first time classic userspace() tasks, stub creation and teardown, the stub SIGCHLD reaper, turnstiles and borrowers holding CPU 0 coexist. Before writing the patch, grep for every user of context.id.stack and id.sock. A hang here is diagnosed with the 0045 watchdog.
 - Test: R1 boots (no Android, 3-5 min each), at ncpus 1, 2 and 4:
-(a) cohost=/cohost-hello with vm.cohost_selftest=/cohost-hello: classic vinit forks and execs it. Pass: the 'runs co-hosted' line, the classic parent's waitpid reports 42, the sh suite is 31/31, ptrace is ok, and /proc/cohost lists the task.
+(a) cohost=/cohost-hello with vm.cohost_selftest=/cohost-hello: classic vinit forks and execs it. Pass: the 'runs co-hosted' line, the classic parent's waitpid reports 42, the sh suite is 33/33, ptrace is ok, and /proc/cohost lists the task.
 (b) cohost=init: vinit itself is co-hosted pid 1 (getpid()==1 in /proc/cohost) up to its handoff line, and the same selftest passes.
 (c) cohost=off: unchanged.
 Do not power off from co-hosted pid 1 until 0054 is in; until then, STOP_AT ends the run from the host.
@@ -744,14 +744,14 @@ Sizes the bionic per-thread TLS copy from the real sizeof(bionic_tls) of the NDK
 ## Rollout milestones
 
 - R0 (cloud): 0042-0045 plus T1. No behaviour change. Exit criteria:
-- 4 cohost_test=20 cohost_exec=2 STRESS=2 boots at ncpus 1-4 are all ok (exit 42, suite 31/31, counters within 10% of stress41).
+- 4 cohost_test=20 cohost_exec=2 STRESS=2 boots at ncpus 1-4 are all ok (exit 42, suite 33/33, counters within 10% of stress41).
 - /proc/cohost and /proc/umlstat show the counters moving.
 - The injected spawn stall produces a watchdog dump.
 - cohost_fail_spawn=3 gives one loud FAIL.
 - The T1 classic control prints 'selftest exit 42'.
 About 30 min of QEMU.
 - R1 (cloud, no Android, 3-5 min per boot): 0046-0047. This is the first mixed-mode run. Exit criteria:
-- cohost=/cohost-hello with classic vinit as pid 1: 'runs co-hosted' line, the classic parent sees exit 42, suite 31/31 with ptrace ok, at ncpus 1, 2 and 4.
+- cohost=/cohost-hello with classic vinit as pid 1: 'runs co-hosted' line, the classic parent sees exit 42, suite 33/33 with ptrace ok, at ncpus 1, 2 and 4.
 - cohost=init: vinit is co-hosted pid 1 up to its handoff line.
 - cohost=off: unchanged.
 - The nomatch classic Android boot is within ±15% of baseline. That run is the T2 reference.

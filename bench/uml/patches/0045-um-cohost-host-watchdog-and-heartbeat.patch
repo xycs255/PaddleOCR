@@ -36,9 +36,24 @@ named too. The dump signal is left unblocked in the cohost handlers,
 the IPI handler and the test lenders (os_cohost_lend(), the pool),
 which block everything else while a borrower has their CPU, and in a
 borrower's threads while the watchdog is on, so a thread waiting or
-spinning there still answers. "irqs off at" is the last site
+spinning there still answers. But only one level deep on the kernel
+process's 16 KiB sigaltstacks, where a host frame takes some 4.5 KiB
+(more with SVE): its handlers (signal.c, the IPI's) block the dump
+signal, and only the outermost one -- interrupted off the sigaltstack --
+lets it in again, so a SIGALRM, an IPI nested in it and the dump never
+stack up. The lenders keep it as it was. A borrower's entries run on a
+60 KiB stack and keep it unblocked. "irqs off at" is the last site
 that turned interrupts off on that CPU, noted by block_signals() and
 um_set_signals() only while the watchdog is on (one load otherwise).
+
+Each CPU is dumped once per stall, again only after it moved on; a
+second CPU that stalls on its own gets a dump of its own. A watchdog
+second that took more than two means the whole host stopped (the app
+frozen, an overloaded VM): every CPU's clock starts again instead of all
+of them looking stalled. cohost_watchdog is at least 10 s: the test
+lenders keep host signals blocked for up to 5 s by design. Off arm64
+there is no dump handler, so the watchdog does not start (-ENOSYS):
+its signal would kill the kernel process.
 
 Once a minute it prints
 
@@ -63,7 +78,6 @@ and 20 s later:
                     pc 0xfffff7ed92e4 lr cohost_spawn+0xfc/0x19c bt
                     os_cohost_lend+0xf4/0x278 ...
   cohost: watchdog: thread 117/127 spawner no answer, host syscall: 98 ...
-
 diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
 --- a/arch/um/include/shared/os.h
 +++ b/arch/um/include/shared/os.h
@@ -90,7 +104,7 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
  #include <asm/sections.h>
  #include <asm/tlbflush.h>
  #include <asm/unistd.h>
-@@ -661,3 +663,66 @@
+@@ -676,3 +678,76 @@
  	return 0;
  }
  late_initcall(cohost_proc_init);
@@ -99,9 +113,12 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
 + * cohost_watchdog=<s>: a host thread that prints a heartbeat once a
 + * minute and, when a CPU stops for s seconds, where every thread of the
 + * kernel process and every CPU's holder is (os-Linux/cohost.c). Off by
-+ * default. cohost_watchdog_test=N leaves the Nth borrower spawn
-+ * unanswered, a stall it must catch.
++ * default. At least COHOST_WD_MIN seconds: the test lenders keep host
++ * signals blocked for up to 5 s by design, which is no stall.
++ * cohost_watchdog_test=N leaves the Nth borrower spawn unanswered, a
++ * stall it must catch.
 + */
++#define COHOST_WD_MIN	10
 +static int cohost_watchdog;
 +core_param(cohost_watchdog, cohost_watchdog, int, 0444);
 +static int cohost_watchdog_test;
@@ -117,14 +134,16 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
 + */
 +static int cohost_wd_counters(char *buf, int len)
 +{
++	/* gone before made, as cohost_stat_show() */
++	int reaped = atomic_read(&cohost_stat_reaped);
++	int threads_reaped = atomic_read(&cohost_stat_threads_reaped);
 +	int children = atomic_read(&cohost_stat_children);
 +	int threads = atomic_read(&cohost_stat_threads);
 +
 +	return scnprintf(buf, len, "syscalls %ld faults %ld borrowers %d threads %d lost %d",
-+			 atomic_long_read(&cohost_stat_nsys),
-+			 atomic_long_read(&cohost_stat_faults),
-+			 children - atomic_read(&cohost_stat_reaped),
-+			 threads - atomic_read(&cohost_stat_threads_reaped),
++			 cohost_hot_read(nsys), cohost_hot_read(faults),
++			 children > reaped ? children - reaped : 0,
++			 threads > threads_reaped ? threads - threads_reaped : 0,
 +			 atomic_read(&cohost_stat_lost));
 +}
 +
@@ -146,6 +165,11 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
 +
 +	if (cohost_watchdog <= 0)
 +		return 0;
++	if (cohost_watchdog < COHOST_WD_MIN) {
++		pr_warn("cohost: cohost_watchdog=%d is below the minimum, %ds it is\n",
++			cohost_watchdog, COHOST_WD_MIN);
++		cohost_watchdog = COHOST_WD_MIN;
++	}
 +	err = os_cohost_watchdog_start(cohost_watchdog, cohost_watchdog_test,
 +				       num_online_cpus(), cohost_wd_counters,
 +				       cohost_wd_symbol);
@@ -231,25 +255,33 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  }
  
  /* Set in a borrower process: only it may sync a co-hosted mm. */
-@@ -295,7 +311,9 @@
+@@ -295,8 +311,14 @@
  	int status, err = 0;
  
  	*done = 0;
-+	/* no kernel code here while the borrower has the CPU: the dump runs none */
++	/*
++	 * No kernel code here while the borrower has the CPU: the dump runs
++	 * none, so its signal stays as it was (let in, unless this runs
++	 * nested in a handler, cohost_wd_let_in()).
++	 */
  	sigfillset(&all);
+-	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, &old, _NSIG / 8);
 +	sigdelset(&all, COHOST_WD_SIGNAL);
- 	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, &old, _NSIG / 8);
++	syscall(__NR_rt_sigprocmask, SIG_BLOCK, &all, &old, _NSIG / 8);
  
  	*t_start = mono_ns();
-@@ -384,6 +402,7 @@
+ 	/* exit_signal 0: no SIGCHLD; reaped below with __WALL. The struct
+@@ -384,7 +406,8 @@
  	int go, err = 0;
  
  	sigfillset(&all);
-+	sigdelset(&all, COHOST_WD_SIGNAL);
- 	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, &old, _NSIG / 8);
+-	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, &old, _NSIG / 8);
++	sigdelset(&all, COHOST_WD_SIGNAL);	/* as os_cohost_lend() */
++	syscall(__NR_rt_sigprocmask, SIG_BLOCK, &all, &old, _NSIG / 8);
  	pool->cpu = cpu;
  	pool->fn = fn;
-@@ -946,6 +965,8 @@
+ 	pool->arg = arg;
+@@ -946,6 +969,8 @@
  	sigaddset(&set, SIGILL);
  	sigaddset(&set, SIGTRAP);
  	sigaddset(&set, SIGFPE);
@@ -258,7 +290,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &set, NULL, _NSIG / 8);
  	return 0;
  }
-@@ -1116,6 +1137,16 @@
+@@ -1116,6 +1141,16 @@
  /* Who runs each CPU: a borrower's home, or NULL for the kernel process. */
  static struct os_cohost_home *cpu_holder[COHOST_MAX_CPUS];
  
@@ -275,7 +307,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  void os_cohost_holder(int cpu, int *pid, int *tid)
  {
  	struct os_cohost_home *h = __atomic_load_n(&cpu_holder[cpu], __ATOMIC_SEQ_CST);
-@@ -1242,6 +1273,7 @@
+@@ -1242,6 +1277,7 @@
  	struct os_cohost_home *target = to ? to : &cpu_home[cpu];
  
  	cohost_switch_count++;
@@ -283,7 +315,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	timer_give(cpu);
  	if (dead && self_home) {
  		cohost_hand(target, you, cpu);
-@@ -1787,6 +1819,8 @@
+@@ -1797,6 +1833,8 @@
  	 * resets it to the default -- the whole process is killed.
  	 */
  	sigaddset(&set, SIGSYS);
@@ -292,7 +324,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &set, NULL, _NSIG / 8);
  }
  
-@@ -1891,3 +1925,360 @@
+@@ -1901,3 +1939,409 @@
  	/* the last thread of a process does not clear it: the process is gone */
  	return syscall(__NR_tgkill, home->pid, home->tid, 0) < 0 && errno == ESRCH;
  }
@@ -356,6 +388,34 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +void cohost_wd_irqoff(unsigned long site)
 +{
 +	wd_this_cpu()->irqoff = site;
++}
++
++/*
++ * The dump signal in the handlers of the kernel process (signal.c, the
++ * IPI's in smp.c), from the start of one with ctx its ucontext. They run
++ * on the CPU's sigaltstack, 16 KiB, where one host signal frame takes
++ * some 4.5 KiB on arm64, more with SVE: a SIGALRM handler, an IPI nested
++ * in it (once kernel code there turns interrupts on) and the dump on top
++ * of both could run off its end. So the handlers block the dump signal
++ * (their sa_mask), and only the outermost one -- entered from a stack
++ * that is not the sigaltstack -- lets it in again: a CPU spinning in a
++ * handler still answers, and the dump is at most the second frame. A
++ * borrower's entries have it unblocked (cohost_handler_mask()): they run
++ * on its 60 KiB entry stack.
++ */
++void cohost_wd_let_in(void *ctx)
++{
++#ifdef __aarch64__
++	ucontext_t *uc = ctx;
++	unsigned long base = (unsigned long) uc->uc_stack.ss_sp;
++	sigset_t set;
++
++	if (uc->uc_stack.ss_size && uc->uc_mcontext.sp - base <= uc->uc_stack.ss_size)
++		return;		/* nested: interrupted on the sigaltstack */
++	sigemptyset(&set);
++	sigaddset(&set, COHOST_WD_SIGNAL);
++	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &set, NULL, _NSIG / 8);
++#endif
 +}
 +
 +#ifdef __aarch64__
@@ -584,14 +644,28 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +static void *wd_main(void *unused)
 +{
 +	static unsigned long last[COHOST_MAX_CPUS], since[COHOST_MAX_CPUS];
-+	unsigned long long t0 = mono_ns();
++	static char fired[COHOST_MAX_CPUS];
++	unsigned long long t0 = mono_ns(), prev = t0, t;
 +	unsigned long now, beat = 0;
 +	struct timespec second = { 1, 0 };
-+	int cpu, stalled, fired = 0;
++	int cpu, stalled;
 +
 +	for (;;) {
 +		nanosleep(&second, NULL);
-+		now = (mono_ns() - t0) / 1000000000ULL;
++		t = mono_ns();
++		now = (t - t0) / 1000000000ULL;
++		/*
++		 * A second that took more than two: the whole host stopped
++		 * (the app frozen, an overloaded VM), this thread with the
++		 * CPUs. They did not stall; their clocks start again.
++		 */
++		if (t - prev > 2000000000ULL) {
++			for (cpu = 0; cpu < wd_ncpus; cpu++)
++				since[cpu] = now;
++			prev = t;
++			continue;
++		}
++		prev = t;
 +		stalled = -1;
 +		for (cpu = 0; cpu < wd_ncpus; cpu++) {
 +			struct wd_cpu *c = &wd_cpu[cpu];
@@ -602,14 +676,17 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +			if (p != last[cpu] || __atomic_load_n(&c->idle, __ATOMIC_ACQUIRE)) {
 +				last[cpu] = p;
 +				since[cpu] = now;
-+			} else if (now - since[cpu] >= wd_secs && stalled < 0) {
-+				stalled = cpu;
++				fired[cpu] = 0;
++			} else if (now - since[cpu] >= wd_secs && !fired[cpu]) {
++				/* once per stall of each CPU: again once it moved on */
++				fired[cpu] = 1;
++				if (stalled < 0)
++					stalled = cpu;
 +			}
 +		}
-+		/* once per stall: again only after every CPU moved on */
-+		if (stalled >= 0 && !fired)
++		/* one dump shows every CPU: those that stalled with it too */
++		if (stalled >= 0)
 +			wd_dump(stalled, now - since[stalled]);
-+		fired = stalled >= 0;
 +		if (now - beat >= WD_HEARTBEAT) {
 +			beat = now;
 +			wd_heartbeat(now);
@@ -632,6 +709,10 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +	pthread_t t;
 +	int err;
 +
++#ifndef __aarch64__
++	/* no dump handler here: the signal would kill the kernel process */
++	return -ENOSYS;
++#endif
 +	wd_secs = secs;
 +	wd_skip = skip;
 +	wd_ncpus = ncpus < COHOST_MAX_CPUS ? ncpus : COHOST_MAX_CPUS;
@@ -656,7 +737,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 diff --git a/arch/um/os-Linux/internal.h b/arch/um/os-Linux/internal.h
 --- a/arch/um/os-Linux/internal.h
 +++ b/arch/um/os-Linux/internal.h
-@@ -32,5 +32,18 @@
+@@ -32,5 +32,21 @@
   * smp.c
   */
  #define IPI_SIGNAL	SIGRTMIN
@@ -665,14 +746,17 @@ diff --git a/arch/um/os-Linux/internal.h b/arch/um/os-Linux/internal.h
 +/*
 + * cohost.c: the host watchdog (cohost_watchdog=<s>). While it is off its
 + * hooks cost one load of cohost_wd_on. The dump signal stays unblocked
-+ * in every handler that may spin: a thread that never takes it shows
-+ * nothing in the dump.
++ * wherever a thread may spin -- a thread that never takes it shows
++ * nothing in the dump -- but only one level deep on a sigaltstack: the
++ * kernel process's handlers block it, and the outermost one lets it in
++ * again (cohost_wd_let_in()).
 + */
 +#define COHOST_WD_SIGNAL	(SIGRTMIN + 1)
 +extern int cohost_wd_on;
 +void cohost_wd_tick(void);
 +void cohost_wd_idle(int idle);
 +void cohost_wd_irqoff(unsigned long site);
++void cohost_wd_let_in(void *ucontext);
  
  #endif /* __UM_OS_LINUX_INTERNAL_H */
 diff --git a/arch/um/os-Linux/signal.c b/arch/um/os-Linux/signal.c
@@ -687,7 +771,25 @@ diff --git a/arch/um/os-Linux/signal.c b/arch/um/os-Linux/signal.c
  	timer_handler(SIGALRM, NULL, &regs);
  }
  
-@@ -313,8 +315,20 @@
+@@ -238,6 +240,8 @@
+ 	mcontext_t *mc = &uc->uc_mcontext;
+ 	int save_errno = errno;
+ 
++	if (cohost_wd_on)
++		cohost_wd_let_in(uc);
+ 	(*handlers[sig])(sig, (struct siginfo *)si, mc);
+ 
+ 	errno = save_errno;
+@@ -258,6 +262,8 @@
+ 	sigaddset(&action.sa_mask, SIGALRM);
+ 	if (using_seccomp)
+ 		sigaddset(&action.sa_mask, SIGCHLD);
++	/* and the watchdog's dump, let in again only at the outermost level */
++	sigaddset(&action.sa_mask, COHOST_WD_SIGNAL);
+ 
+ 	if (sig == SIGSEGV)
+ 		flags |= SA_NODEFER;
+@@ -313,8 +319,20 @@
  	os_local_ipi_enable();
  }
  
@@ -708,7 +810,7 @@ diff --git a/arch/um/os-Linux/signal.c b/arch/um/os-Linux/signal.c
  	__block_signals();
  	/*
  	 * This must return with signals disabled, so this barrier
-@@ -423,9 +437,13 @@
+@@ -423,9 +441,13 @@
  		return enable;
  
  	ret = signals_enabled;
@@ -740,15 +842,16 @@ diff --git a/arch/um/os-Linux/smp.c b/arch/um/os-Linux/smp.c
  /* Taking a CPU: an IPI may have gone to the thread that had it. */
  void os_ipi_recheck(int cpu)
  {
-@@ -204,6 +210,8 @@
- 	};
+@@ -175,6 +181,9 @@
+ {
+ 	int save_errno = errno;
  
- 	sigfillset(&action.sa_mask);
 +	/* a CPU spinning in an IPI handler still answers the watchdog */
-+	sigdelset(&action.sa_mask, COHOST_WD_SIGNAL);
++	if (cohost_wd_on)
++		cohost_wd_let_in(uc);
+ 	signals_enabled = 0;
+ 	um_trace_signals_off();
  
- 	if (sigaction(IPI_SIGNAL, &action, NULL) < 0)
- 		panic("%s: sigaction failed, errno = %d", __func__, errno);
 diff --git a/arch/um/os-Linux/time.c b/arch/um/os-Linux/time.c
 --- a/arch/um/os-Linux/time.c
 +++ b/arch/um/os-Linux/time.c
