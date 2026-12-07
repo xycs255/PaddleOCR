@@ -9,7 +9,7 @@
 //   3. 用我们的 fstab 替换 vendor 里的（原版 /data 要「元数据加密」，需要主线内核没有的 dm-default-key）；
 //      命令行里的 vm.prop.<名字>=<值> 追加到 vendor 的 build.prop
 //   4. 控制台总是启动（user 版 GSI 的 init.rc 只在 debuggable 时启动）；没有 /system/xbin/su 时
-//      控制台以 root 运行，并用 ENV 脚本提供一个 su 函数，让 App 发的「su 0 …」照常工作
+//      控制台以 root 运行，并在 mkshrc 末尾加一个 su 函数（只在这个控制台里定义），让 App 发的「su 0 …」照常工作
 //   5. 切换根目录，清空环境变量，exec /system/bin/init selinux_setup
 //
 // 编译：静态链接（它运行在虚拟机里，用什么 C 库都行）。
@@ -86,8 +86,8 @@ static int cmdline_get(const char *key, char *out, size_t sz) {
     return 0;
 }
 
-// 把 build.prop 拷到 tmpfs，末尾追加属性，再绑定回原位置（镜像不改）
-static void append_props(const char *file, const char *copy, const char *extra, size_t used) {
+// 把镜像里的文件拷到 tmpfs，末尾追加一段，再绑定回原位置（镜像不改）
+static void append_file(const char *file, const char *copy, const char *extra, size_t used) {
     char src[128], dst[128];
     snprintf(src, sizeof src, NEWROOT "%s", file);
     snprintf(dst, sizeof dst, NEWROOT "/debug_ramdisk/%s", copy);
@@ -103,6 +103,10 @@ static void append_props(const char *file, const char *copy, const char *extra, 
     close(in);
     close(out);
     if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
+}
+
+static void append_props(const char *file, const char *copy, const char *extra, size_t used) {
+    append_file(file, copy, extra, used);
     say("属性追加到 %s", file);
 }
 
@@ -396,18 +400,26 @@ int main(void) {
     replace_in_rc("/system/etc/init/hw/init.rc", "init-console.rc",
                   "on init && property:ro.debuggable=1\n    start console", "on init\n    start console");
     // user 版系统没有调试用的 /system/xbin/su，App 往控制台敲的「su 0 …」（装 APK、KSU、测速）就用不了。
-    // 这时控制台改用 root 身份，并通过 mksh 的 $ENV 定义一个同名函数：su 0 命令… 直接执行后面的命令。
-    // 只影响这个控制台（虚拟机的串口，只有 App 能用），系统里的 App 看不到
+    // 这时控制台改用 root 身份，并在 mksh 启动时读的 /system/etc/mkshrc 末尾加一个同名函数：
+    // su 0 命令… 直接执行后面的命令。只在带 VM_CONSOLE=1 的这个控制台（虚拟机的串口，只有 App 能用）里定义，
+    // adb shell 等别的 shell 看不到。
+    // 不能像以前那样放在 /debug_ramdisk 再用 $ENV 指过去：第二阶段 init 会把 /debug_ramdisk 卸掉
+    // （UmountDebugRamdisk），控制台启动时那个文件已经没了；绑定到 mkshrc 上的副本不受影响
     if (access(NEWROOT "/system/xbin/su", F_OK) < 0) {
         static const char RC[] =
-            "su() { [ \"$1\" = 0 ] && shift; [ \"$1\" = -c ] && { shift; set -- sh -c \"$1\"; }; [ $# = 0 ] && set -- sh; \"$@\"; }\n";
-        int fd = open(NEWROOT "/debug_ramdisk/vmconsole.sh", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (fd < 0 || write(fd, RC, sizeof RC - 1) != (ssize_t)(sizeof RC - 1)) die("写 vmconsole.sh");
-        close(fd);
-        replace_in_rc("/system/etc/init/hw/init.rc", "init-console-root.rc",
-                      "service console /system/bin/sh\n    class core\n    console\n    disabled\n    user shell\n",
-                      "service console /system/bin/sh\n    class core\n    console\n    disabled\n    user root\n"
-                      "    setenv ENV /debug_ramdisk/vmconsole.sh\n");
+            "if [ \"$VM_CONSOLE\" = 1 ] && ! command -v su >/dev/null; then\n"
+            "su() { [ \"$1\" = 0 ] && shift; [ \"$1\" = -c ] && { shift; set -- sh -c \"$1\"; }; [ $# = 0 ] && set -- sh; \"$@\"; }\n"
+            "fi\n";
+        if (access(NEWROOT "/system/etc/mkshrc", F_OK) < 0) {
+            say("没有 /system/etc/mkshrc，控制台里的 su 0 … 用不了");
+        } else {
+            append_file("/system/etc/mkshrc", "mkshrc", RC, sizeof RC - 1);
+            replace_in_rc("/system/etc/init/hw/init.rc", "init-console-root.rc",
+                          "service console /system/bin/sh\n    class core\n    console\n    disabled\n    user shell\n",
+                          "service console /system/bin/sh\n    class core\n    console\n    disabled\n    user root\n"
+                          "    setenv VM_CONSOLE 1\n");
+            say("系统没有 su：控制台用 root，su 0 … 直接执行");
+        }
     }
     // 虚拟机里没有蓝牙（官方模拟器靠宿主的 rootcanal），蓝牙 HAL 起不来，com.android.bluetooth
     // 断言失败后每 40 秒左右崩一次再重启。把蓝牙功能声明成不可用（handheld_core_hardware.xml 里也声明了，
