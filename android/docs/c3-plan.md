@@ -390,7 +390,7 @@ os_cohost_init (cohost.c:134) becomes idempotent. When the policy is not off, an
 
 ### 0047-um-cohost-switch-to-co-hosted-at-exec (~230 lines)
 
-init_new_context (skas/mmu.c:59-88) decides co-hosting first: the mm inherits it (as at :82), or !current->mm && in_execve && policy==all. A co-hosted mm skips STUB_DATA_PAGES and mm_list, and gets id.pid=-1, id.stack=0, id.sock=0.
+init_new_context (skas/mmu.c:59-88) decides co-hosting first: the mm inherits it (as at :82). A co-hosted mm skips STUB_DATA_PAGES and mm_list, and gets id.pid=-1, id.stack=0, id.sock=0. (As built: the planned `!current->mm && in_execve && policy==all` case was dropped, because in_execve is set only after bprm_mm_init() has made the mm. A kernel thread's exec under cohost=all goes the cohost=init way: its stub is started and dropped at arch_setup_new_exec().)
 
 A new UML arch_setup_new_exec() (asm/thread_info.h) runs after de_thread, so the task is single-threaded and exe_file is set. If the policy matches and the new mm is classic, it:
 - abandons the stub using a helper factored out of destroy_context's dying_stub path (mmu.c:180-195)
@@ -415,6 +415,7 @@ The switch is one-way: fork children inherit the mode, and a co-hosted exec stay
 (b) cohost=init: vinit itself is co-hosted pid 1 (getpid()==1 in /proc/cohost) up to its handoff line, and the same selftest passes.
 (c) cohost=off: unchanged.
 Do not power off from co-hosted pid 1 until 0054 is in; until then, STOP_AT ends the run from the host.
+- Done (R1 a-c pass at ncpus 1, 2 and 4, with cohost_watchdog=30 and no dump). The banner for a switched task is printed in the new borrower. A failed move is 'cohost: lost pid N (comm): step=exec' (cohost_fail_spawn=1 shows it), or the pid 1 panic.
 
 ### 0048-um-arm64-cohost-carry-fpsimd-across-every-entry (~200 lines)
 
