@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/utsname.h>
@@ -1738,6 +1739,36 @@ static int linger_tests(void)
 }
 
 /*
+ * 0054: reboot(2) from a co-hosted process, "reboot restart|poweroff|halt"
+ * (vm.cohost_selftest=/cohost-hello,reboot,restart with cohost=/cohost-hello).
+ * The linger children first, so that the reboot also has their borrowers
+ * to take down; then the call, which does not return. The host must see
+ * UML exit 99 (restart: qemu-test.sh passes reboot_exit) or 0, the next
+ * boot with BOOTS=2, and nothing left mapping UML's memory (the leftovers
+ * line). Before 0054 the borrower ran the kernel's exit path itself, and
+ * the kernel booted on.
+ */
+static int reboot_test(const char *how)
+{
+	int cmd = !strcmp(how, "restart") ? RB_AUTOBOOT :
+		  !strcmp(how, "poweroff") ? RB_POWER_OFF :
+		  !strcmp(how, "halt") ? RB_HALT_SYSTEM : 0;
+
+	if (!cmd) {
+		printf("cohost-hello: reboot: restart, poweroff or halt, not %s (WRONG)\n", how);
+		return 1;
+	}
+	if (linger_tests())
+		return 1;
+	printf("cohost-hello: reboot: %s from pid %d\n", how, getpid());
+	fflush(stdout);
+	sync();
+	reboot(cmd);
+	printf("cohost-hello: reboot: %s returned: %s (WRONG)\n", how, strerror(errno));
+	return 1;
+}
+
+/*
  * C1.9: busybox sh, co-hosted, runs the test suite (cohost-sh.sh): pipes,
  * subshells, jobs, signals, files, exec -- every command a co-hosted
  * process of its own. Its output goes to the same stdout.
@@ -1873,6 +1904,8 @@ int main(int argc, char **argv)
 		return fd_tests() ? 43 : 42;	/* 0052's item alone */
 	if (argc > 1 && !strcmp(argv[1], "linger"))
 		return linger_tests() ? 43 : 42;	/* 0053's, for a power-off */
+	if (argc > 2 && !strcmp(argv[1], "reboot"))
+		return reboot_test(argv[2]) ? 43 : 42;	/* 0054's; returns only if wrong */
 	if (argc > 2 && !strcmp(argv[1], "vdso"))
 		return vdso_test(argv[2]);
 	if (argc > 1 && !strcmp(argv[1], "segv")) {
