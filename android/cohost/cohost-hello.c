@@ -1,4 +1,4 @@
-/* Test program for the co-hosted run (cohost_test, steps C1.9a, C1.10, C1.8b, C2, C1.9, C2.2, C2.3; 0048-0053). */
+/* Test program for the co-hosted run (cohost_test, steps C1.9a, C1.10, C1.8b, C2, C1.9, C2.2, C2.3; 0048-0053; T3). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1773,6 +1773,35 @@ static int reboot_test(const char *how)
  * subshells, jobs, signals, files, exec -- every command a co-hosted
  * process of its own. Its output goes to the same stdout.
  */
+/*
+ * T3: /cohost-android (the Android primitives, static then dynamic) as one
+ * more item, so the R1-gate rotation runs it under cohost_test and R1 (a)
+ * too. Its own lines say what failed; a missing binary is a skip.
+ */
+static int android_tests(void)
+{
+	pid_t pid;
+	int st;
+
+	if (access("/cohost-android", X_OK)) {
+		printf("cohost-hello: T3: no /cohost-android, skipped (ok)\n");
+		fflush(stdout);
+		return 0;
+	}
+	fflush(stdout);
+	pid = fork();
+	if (pid == 0) {
+		execl("/cohost-android", "/cohost-android", (char *) NULL);
+		_exit(127);
+	}
+	st = child_status(pid);
+	printf("cohost-hello: T3: cohost-android %s %d (%s)\n",
+	       WIFEXITED(st) ? "exit" : "signal", WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st),
+	       WIFEXITED(st) && WEXITSTATUS(st) == 42 ? "ok" : "WRONG");
+	fflush(stdout);
+	return !(WIFEXITED(st) && WEXITSTATUS(st) == 42);
+}
+
 static int busybox_tests(void)
 {
 	struct timespec t0, t1;
@@ -1902,6 +1931,8 @@ int main(int argc, char **argv)
 		return kv_tests() ? 43 : 42;	/* 0051's items alone */
 	if (argc > 1 && !strcmp(argv[1], "fd"))
 		return fd_tests() ? 43 : 42;	/* 0052's item alone */
+	if (argc > 1 && !strcmp(argv[1], "android"))
+		return android_tests() ? 43 : 42;	/* T3's suite */
 	if (argc > 1 && !strcmp(argv[1], "linger"))
 		return linger_tests() ? 43 : 42;	/* 0053's, for a power-off */
 	if (argc > 2 && !strcmp(argv[1], "reboot"))
@@ -1970,8 +2001,8 @@ int main(int argc, char **argv)
 	{
 		int f = fork_tests(), t = thread_tests(), sd = shootdown_tests(), p = ptrace_tests(),
 		    fp = fp_tests(), hy = hyg_tests(), po = po_tests(), kv = kv_tests(),
-		    fd = fd_tests(), b = busybox_tests();
+		    fd = fd_tests(), an = android_tests(), b = busybox_tests();
 
-		return f || t || sd || p || fp || hy || po || kv || fd || b ? 43 : 42;
+		return f || t || sd || p || fp || hy || po || kv || fd || an || b ? 43 : 42;
 	}
 }

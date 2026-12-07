@@ -4,7 +4,7 @@
 # 用法：tools/cohost-stress.sh <UML 内核> <镜像目录> <结果目录> [次数，默认 1000] [CPU 个数轮换，默认 "1 2 3 4"]
 # 环境变量：STRESS=<n>（同时跑几份测试集，默认 2）、TIMEOUT=<秒>（每次开机，默认 1200）、
 #   ARGS="<内核参数>"（加在每次开机的命令行后面，比如 cohost_watchdog=30：某个 CPU 停住 30 秒就把各线程停在哪打出来，
-#   这行算失败；0045）、STOP_ON_FAIL=1（第一次不过就停）
+#   这行算失败；0045）、STOP_ON_FAIL=1（第一次不过就停）、KEEP_LOGS=1（通过的日志也留着，比如事后要从里面查 kvm、C3.fd、T3 行）
 # 结果目录里放一个 stop 文件就在当前这次跑完后停。汇总：grep -c ' ok$' <结果目录>/runs.log
 set -u
 KERNEL=$1 IMG=$2 OUT=$3 N=${4:-1000} CPUS=${5:-"1 2 3 4"}
@@ -42,7 +42,7 @@ while [ $i -lt "$N" ] && [ ! -e "$OUT/stop" ]; do
     elif [ "$ex" = "exit 42 (ok)" ] && grep -aq "Run /init as init process" "$f" && [ -n "$fl" ]; then
       r=WRONG			# 跑完了，但有一项检查不对（比如 C1.10b 读到旧内容）：日志留着
     elif [ "$ex" = "exit 42 (ok)" ] && grep -aq "Run /init as init process" "$f"; then
-      r=ok; rm -f "$f"
+      r=ok; [ -n "${KEEP_LOGS:-}" ] || rm -f "$f"
     elif [ -z "$ex" ]; then
       r="HANG/no-result"
     else

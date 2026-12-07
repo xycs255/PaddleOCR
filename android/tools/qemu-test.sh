@@ -12,6 +12,8 @@
 #           PROBE_START=<秒>（开机后多久第一次敲探针，默认 900）、PROBE_EVERY=<秒>（之后每隔多久，默认 300）
 #           KILL_UML_AT=<秒>（UML 启动这么多秒后从外层 kill -9 它的内核进程：借用进程该跟着死，leftovers 是 0；0053）
 #           PROBE_ONLY_EXTRA=1（探针只敲 PROBE_EXTRA，不敲下面默认的诊断/崩溃/logcat 三段；c3-run.sh 用）
+#           HOST_SELFTEST="[参数…]"（UML 启动之前先在外层系统里跑一遍 /w/cohost-android [参数…]，打印「HOST: host selftest exit N」：
+#             T3 的宿主对照组；只要这个就配 STOP_AT='host selftest exit'）
 #           HOST_PROBE=<秒>（每隔这么多秒在外层系统里数一次借用进程（子进程）的 VmPTE、RssShmem、线程、maps 行、fd，
 #             打一行「HOST: t2-host …」；c3-run.sh 用，见 T2）
 # 不开安卓、只跑一个测试程序：额外内核参数加 vm.cohost_selftest=/cohost-hello[,参数,…] vm.cohost_selftest_poweroff
@@ -44,6 +46,13 @@ rm -rf "$W/vinitroot" && mkdir -p "$W/vinitroot"
 $CC -Wall -o "$W/vinitroot/vinit" "$HERE/../vinit/vinit.c"
 # 同址模式整程序测试用的小程序（和 App 一样放进 vinit.cpio；启动参数 cohost_exec=2 时 cohost_test 才运行它）
 $CC -Wall -s -o "$W/vinitroot/cohost-hello" "$HERE/../cohost/cohost-hello.c"
+# T3：Android 用到的原语（共享内存、binder、seccomp、userfaultfd……），静态一份、动态链接一份；动态的那份用
+# vinitroot 里的 /lib（和下面外层系统一样拷 ld-linux、libc，pthread_exit 要 libgcc_s）。静态的跑完自己再跑动态的
+CCD="clang --target=aarch64-linux-gnu -fuse-ld=lld -O2"
+$CC -Wall -s -o "$W/vinitroot/cohost-android" "$HERE/../cohost/cohost-android.c"
+$CCD -Wall -s -o "$W/vinitroot/cohost-android-dyn" "$HERE/../cohost/cohost-android.c"
+mkdir -p "$W/vinitroot/lib"
+cp /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 /usr/aarch64-linux-gnu/lib/libc.so.6 /usr/aarch64-linux-gnu/lib/libgcc_s.so.1 "$W/vinitroot/lib/"
 # C1.9：cohost-hello 最后用 busybox sh 跑测试集（busybox 是 Debian 的 busybox-static，和外层 initramfs 同一个）
 mkdir -p "$W/vinitroot/cohost" && cp "$BB" "$W/vinitroot/cohost/busybox" && cp "$HERE/../cohost/cohost-sh.sh" "$W/vinitroot/cohost/"
 # STRESS=<n>：同时跑 n 份测试集（压力测试，见 tools/cohost-stress.sh）
@@ -158,6 +167,12 @@ load_ramdisk() {
   { cat vinit.cpio; dd if=init_boot.img bs=4096 skip=\$(( 1 + (ks + 4095) / 4096 )) 2>/dev/null | head -c "\$rs"; } > /w/ramdisk.img
   echo "HOST: init_boot 里的 ramdisk \$rs 字节"
 }
+# HOST_SELFTEST：T3 的宿主对照组，同一个程序直接跑在外层 Linux 上
+if [ -n "${HOST_SELFTEST+x}" ]; then
+  echo "HOST: host selftest"
+  /w/cohost-android ${HOST_SELFTEST:-}
+  echo "HOST: host selftest exit \$?"
+fi
 # 安卓里重启：内核带 reboot_exit 时退出码 99，重新取 ramdisk 再开机（最多 BOOTS 次）
 export BOOTN=1
 while :; do
@@ -180,6 +195,7 @@ done
 RUN
 chmod +x "$D/run.sh"
 [ -n "${PROBE_EXTRA:-}" ] && cp "$PROBE_EXTRA" "$D/probe-extra.txt"
+[ -n "${HOST_SELFTEST+x}" ] && cp "$W/vinitroot/cohost-android" "$W/vinitroot/cohost-android-dyn" "$D/"
 # PROBE_EXTRA_<n>=<文件>：只在第 n 次开机时敲（配合 BOOTS=<次数> 测「刷入 → 重启」）
 for n in 1 2 3; do v="PROBE_EXTRA_$n"; [ -n "${!v:-}" ] && cp "${!v}" "$D/probe-extra-$n.txt"; done
 rm -f "$W/work.img" && mkfs.ext4 -q -d "$D" "$W/work.img" 6G
