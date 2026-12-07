@@ -1634,6 +1634,64 @@ static int kv_tests(void)
 }
 
 /*
+ * 0052: one host fd table for the kernel process and every borrower, and
+ * SIGIO to the kernel process, driven through /proc/cohost-fd-test
+ * (kernel/cohost_test.c, there with cohost_test or cohost_fd_test=1).
+ * This process's borrower opens a file and a pipe with an IRQ on it; a
+ * kworker in the kernel process must find both under the same numbers,
+ * see itself as the SIGIO owner, get the IRQ when it writes the pipe, and
+ * close the file for both. In a child of its own. Not co-hosted (or no
+ * such file): skipped.
+ */
+static int fd_tests(void)
+{
+	const char *dir = "/cohost-fd-proc";
+	char *res = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	char path[64];
+	int mounted = 0, bad = 0, st, e;
+	pid_t p;
+
+	if (res == MAP_FAILED)
+		return 1;
+	snprintf(path, sizeof(path), "/proc/cohost-fd-test");
+	if (access("/proc/self", F_OK)) {
+		mkdir(dir, 0755);
+		if (mount("proc", dir, "proc", 0, NULL) == 0)
+			mounted = 1;
+		snprintf(path, sizeof(path), "%s/cohost-fd-test", dir);
+	}
+	fflush(stdout);
+	p = fork();
+	if (p == 0) {
+		alarm(60);
+		e = kv_one(path, "fd", res + 4, 1020);
+		memcpy(res, &e, sizeof(e));
+		_exit(0);
+	}
+	st = p > 0 ? child_status(p) : -1;
+	memcpy(&e, res, sizeof(e));
+	if (!WIFEXITED(st) || WEXITSTATUS(st)) {
+		printf("cohost-hello: C3.fd: child %#x (WRONG)\n", st);
+		bad = 1;
+	} else if (e == -ENOENT || e == -ENXIO) {
+		printf("cohost-hello: C3.fd: %s, skipped (ok)\n", e == -ENOENT ? "no /proc/cohost-fd-test" :
+		       "not co-hosted");
+	} else {
+		bad = e != 0;
+		printf("cohost-hello: %s", res[4] ? res + 4 : "C3.fd: no result");
+		if (e && !strstr(res + 4, "(WRONG)"))
+			printf(" %s (WRONG)", strerror(-e));	/* the test could not run */
+		printf("\n");
+	}
+	fflush(stdout);
+	if (mounted)
+		umount(dir);
+	rmdir(dir);
+	munmap(res, 4096);
+	return bad;
+}
+
+/*
  * C1.9: busybox sh, co-hosted, runs the test suite (cohost-sh.sh): pipes,
  * subshells, jobs, signals, files, exec -- every command a co-hosted
  * process of its own. Its output goes to the same stdout.
@@ -1765,6 +1823,8 @@ int main(int argc, char **argv)
 		return po_tests() ? 43 : 42;	/* 0050's items alone */
 	if (argc > 1 && !strcmp(argv[1], "kvm"))
 		return kv_tests() ? 43 : 42;	/* 0051's items alone */
+	if (argc > 1 && !strcmp(argv[1], "fd"))
+		return fd_tests() ? 43 : 42;	/* 0052's item alone */
 	if (argc > 2 && !strcmp(argv[1], "vdso"))
 		return vdso_test(argv[2]);
 	if (argc > 1 && !strcmp(argv[1], "segv")) {
@@ -1829,8 +1889,8 @@ int main(int argc, char **argv)
 	{
 		int f = fork_tests(), t = thread_tests(), sd = shootdown_tests(), p = ptrace_tests(),
 		    fp = fp_tests(), hy = hyg_tests(), po = po_tests(), kv = kv_tests(),
-		    b = busybox_tests();
+		    fd = fd_tests(), b = busybox_tests();
 
-		return f || t || sd || p || fp || hy || po || kv || b ? 43 : 42;
+		return f || t || sd || p || fp || hy || po || kv || fd || b ? 43 : 42;
 	}
 }

@@ -1,0 +1,520 @@
+Subject: [PATCH] um/cohost: borrowers share the fd table, SIGIO to the kernel
+
+A borrower was a plain fork of the kernel process's spawner thread, so
+it had a private copy of the host fd table as it was when the borrower
+was forked (C3 entry#3, memory#0, the verified claim 'fds'). A host fd
+is kernel state like any other, though. Drivers open them lazily in
+whatever context comes first, often a borrower: goldfish_pipe's gf_fd,
+vector net's sockets and IRQs, hostfs inode fds, ssl pts. They keep the
+number and use it from the kernel process (a kthread, a kworker, the
+IRQ handler) and from other borrowers. Outside the process that opened
+it, the number was another file or none. The kernel's next open in the
+kernel process often got the same number, because a borrower's copy
+hands out the same lowest free number. So a close or dup2 in the wrong
+process could hit an unrelated file. An IRQ fd registered from a
+borrower also had its SIGIO owner set to the borrower (F_SETOWN
+getpid()). A borrower blocks every host signal but its own, so that
+SIGIO stayed pending and was lost when the borrower exited.
+
+- The spawner clones borrowers with CLONE_FILES. There is still no
+  CLONE_VM, and the exit signal stays 0, so the stub reaper never
+  takes a borrower.
+- os_kernel_pid() is the kernel process's pid. main() records it
+  before anything is forked (os-Linux/process.c, so it exists without
+  CONFIG_SMP too). os_set_fd_async() makes it the SIGIO owner, and
+  send_sigio_to_self() signals it. smp.c's own kernel_tgid is gone; the
+  IPI code uses os_kernel_pid(). sigio.c's F_SETOWN is boot-only, in
+  the kernel process, and stays as it was.
+
+The same copy also covered the classic stubs' sockets (mm_id.sock) in
+mixed mode (0047). Every borrower kept open every stub socket the
+kernel process had when the borrower was forked, for as long as the
+borrower lived. A stub started later had no socket in the borrower at
+all, or the number was another file there. Kernel code in a borrower
+that touches a classic mm through its stub (the syscall_stub_* calls,
+the SCM_RIGHTS fds of syscall_fd_map) or drops it (release_stub()'s
+close) used that wrong number. With one table, the socket is the same
+file in every process, and the kernel process's close ends it. The
+fork-time copies are gone.
+
+RLIMIT_NOFILE is now one budget for the kernel and all borrowers, as
+in classic mode, where every fd is the kernel process's.
+
+Not verified here, only on the phone: whether the untrusted_app seccomp
+filter allows clone(CLONE_FILES) without CLONE_VM, and whether static
+bionic's fdsan stays consistent when another process closes an fd. The
+A1 probe checks the first.
+
+Test: /proc/cohost-fd-test (kernel/cohost_test.c), made by
+cohost_fd_test=1 or by cohost_test. A write of "fd" from a co-hosted
+process runs in its borrower, which does the following:
+- Opens N, a memfd, so the inode is its own, and a socketpair
+  (os_pipe()).
+- Requests an IRQ on the socketpair's read end, as a driver would.
+- Checks with kcmp(KCMP_FILES) that it shares one fd table with the
+  kernel process.
+- Queues a work item and waits for it.
+
+The kworker runs in the kernel process. Each step checks first that
+the number is the borrower's file, so a missing shared table cannot
+make it write to or close an unrelated fd. It must:
+- find N and both socket ends under the same numbers (fstat dev/ino);
+- see the kernel process as F_GETOWN of the read end;
+- write a byte, and the IRQ must fire in the kernel process within
+  100 ms;
+- close N, and N must then be gone in the borrower.
+cohost-hello's 'C3.fd' item drives it from a forked child.
+
+Before this patch (with the hooks): "two fd tables". The kworker finds
+neither N nor the socketpair under the borrower's numbers. The SIGIO
+owner is the borrower. The IRQ never fires (nothing was written), and
+N is still open in the borrower (cohost_test=20 at 2 CPUs: exit 43;
+R1 at 2 CPUs: exit 43). After: "one fd table", the same files, the
+kernel process as owner, the IRQ in the kernel process 0.7-3 ms after
+the write, and N gone (cohost_test=20 at 2, 3 and 4 CPUs; R1 at 1 and
+2; cohost=init to vinit's handoff). A classic run skips the item.
+
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -201,6 +201,8 @@
+ extern void os_kill_ptraced_process(int pid, int reap_child);
+ 
+ extern int os_getpid(void);
++extern void os_record_kernel_pid(void);
++extern int os_kernel_pid(void);
+ 
+ extern void init_new_thread_signals(void);
+ 
+@@ -315,6 +317,10 @@
+ extern void os_cohost_kvm_test_disarm(void);
+ extern void os_cohost_kvm_test_info(unsigned long info[5]);
+ extern int os_cohost_kvm_test_mapped(unsigned long addr);
++/* cohost_fd_test: one host fd table for the kernel and borrowers (0052) */
++extern int os_cohost_fd_test_open(void);
++extern int os_cohost_fd_owner(int fd);
++extern int os_cohost_files_shared(int pid);
+ extern void os_cohost_unmap_guest(void);
+ /* the host watchdog, cohost_watchdog=<s>; symbol and counters only read and format */
+ extern int os_cohost_watchdog_start(int secs, int skip, int ncpus,
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -44,6 +44,10 @@
+ #include <linux/llist.h>
+ #include <linux/workqueue.h>
+ #include <linux/proc_fs.h>
++#include <linux/interrupt.h>
++#include <linux/wait.h>
++#include <linux/ktime.h>
++#include <irq_kern.h>
+ #include <linux/mutex.h>
+ #include <linux/sched/signal.h>
+ #include <asm/sections.h>
+@@ -1567,3 +1571,214 @@
+ 	return 0;
+ }
+ device_initcall(cohost_kvm_test_init);
++
++/*
++ * cohost_fd_test=1 (or cohost_test): /proc/cohost-fd-test, for 0052.
++ * Writing "fd" to it from a co-hosted process checks that the kernel
++ * process and that process's borrower use one host fd table, and that
++ * SIGIO goes to the kernel process. A driver opens host fds lazily in
++ * whatever context comes first (goldfish_pipe, vector net, hostfs, ssl
++ * pts), often a borrower, and then uses the number from the kernel
++ * process (a kthread, a kworker, the IRQ) and from other borrowers.
++ *
++ * In the borrower: open a file N (a memfd: an inode of its own) and a
++ * pipe (os_pipe(): a socketpair), and request an IRQ on its read end as a
++ * driver would. A
++ * work item, in the kernel process, must find the same files under the
++ * same numbers and the kernel process as the read end's SIGIO owner, then
++ * writes a byte into the pipe: the IRQ must come within 100 ms, with the
++ * borrower blocked waiting for the work. Then it closes N, and N must be
++ * gone in the borrower too.
++ *
++ * Every use of a number in the kernel process is guarded by a check that
++ * it is the borrower's file: without a shared table the same number there
++ * is another file, or none, and the test must not write to or close it.
++ *
++ * The write returns the length if all of that held, -EBADF if not,
++ * -ENXIO if the writer is not co-hosted. The last result is in a read.
++ */
++static int cohost_fd_test_on;
++core_param(cohost_fd_test, cohost_fd_test_on, int, 0444);
++
++#define FT_IRQ_NS	(100 * NSEC_PER_MSEC)
++
++struct ft {
++	int n, p[2];			/* the borrower's numbers: N, a socketpair */
++	struct uml_stat sn, sp[2];	/* and what they are there */
++	struct work_struct work;
++	struct completion done;
++	wait_queue_head_t wq;
++	int w_pid, w_borrower, w_n, w_p, w_owner, w_wrote, w_closed;
++	int irq_hits, irq_pid;
++	u64 t_write, t_irq;
++};
++
++static DEFINE_MUTEX(ft_lock);
++static char ft_last[400];
++
++/* fd is the file the borrower saw as s, in this host process */
++static int ft_same(int fd, struct uml_stat *s)
++{
++	struct uml_stat now;
++
++	return !os_stat_fd(fd, &now) && now.ust_dev == s->ust_dev &&
++		now.ust_ino == s->ust_ino;
++}
++
++static irqreturn_t ft_irq(int irq, void *dev)
++{
++	struct ft *f = dev;
++	char c;
++
++	if (ft_same(f->p[0], &f->sp[0]) && os_read_file(f->p[0], &c, 1) == 1 &&
++	    !f->irq_hits) {
++		f->t_irq = ktime_get_ns();
++		f->irq_pid = os_getpid();
++		WRITE_ONCE(f->irq_hits, 1);
++		wake_up(&f->wq);
++	}
++	return IRQ_HANDLED;
++}
++
++/* a kworker: in the kernel process */
++static void ft_work(struct work_struct *w)
++{
++	struct ft *f = container_of(w, struct ft, work);
++
++	f->w_pid = os_getpid();
++	f->w_borrower = os_cohost_is_borrower();
++	f->w_n = ft_same(f->n, &f->sn);
++	f->w_p = ft_same(f->p[0], &f->sp[0]) && ft_same(f->p[1], &f->sp[1]);
++	f->w_owner = f->w_p ? os_cohost_fd_owner(f->p[0]) : -EBADF;
++	if (f->w_p) {
++		f->t_write = ktime_get_ns();
++		f->w_wrote = os_write_file(f->p[1], "x", 1) == 1;
++		wait_event_timeout(f->wq, READ_ONCE(f->irq_hits), HZ);
++	}
++	if (f->w_n) {
++		os_close_file(f->n);
++		f->w_closed = 1;
++	}
++	complete(&f->done);
++}
++
++static int ft_run(char *out, size_t len)
++{
++	struct os_cohost_home *home = current->thread.cohost_home;
++	int kpid = os_kernel_pid(), bpid = os_getpid(), irq, shared, owner, gone, ret, n;
++	struct ft *f;
++	u64 lat = 0;
++
++	if (!home || !os_cohost_is_borrower())
++		return -ENXIO;
++	f = kzalloc(sizeof(*f), GFP_KERNEL);
++	if (!f)
++		return -ENOMEM;
++	init_completion(&f->done);
++	init_waitqueue_head(&f->wq);
++	INIT_WORK(&f->work, ft_work);
++	f->p[0] = f->p[1] = -1;
++	f->n = os_cohost_fd_test_open();
++	ret = f->n;
++	if (ret < 0)
++		goto out_free;
++	ret = os_stat_fd(f->n, &f->sn);
++	if (!ret)
++		ret = os_pipe(f->p, 1, 1);
++	if (!ret)
++		ret = os_stat_fd(f->p[0], &f->sp[0]);
++	if (!ret)
++		ret = os_stat_fd(f->p[1], &f->sp[1]);
++	if (ret)
++		goto out_close;
++	irq = um_request_irq(UM_IRQ_ALLOC, f->p[0], IRQ_READ, ft_irq, 0, "cohost-fd-test", f);
++	ret = irq;
++	if (ret < 0)
++		goto out_close;
++	shared = os_cohost_files_shared(kpid);
++	owner = os_cohost_fd_owner(f->p[0]);
++
++	queue_work(system_unbound_wq, &f->work);
++	wait_for_completion(&f->done);
++
++	/* N, closed in the kernel process: gone here, or another file now */
++	gone = !ft_same(f->n, &f->sn);
++	if (f->irq_hits)
++		lat = f->t_irq - f->t_write;
++	ret = !f->w_borrower && f->w_pid == kpid && f->w_n && f->w_p && owner == kpid &&
++		f->w_owner == kpid &&
++		f->w_wrote && f->irq_hits && f->irq_pid == kpid && lat <= FT_IRQ_NS &&
++		f->w_closed && gone ? 0 : -EBADF;
++	n = scnprintf(out, len, "C3.fd: borrower %d, kernel process %d, %s; the kworker (pid %d%s) "
++		      "found N %s, the pipe %s; SIGIO owner %d (%s) here, %d there; ",
++		      bpid, kpid, shared == 1 ? "one fd table" : shared == 0 ? "two fd tables" :
++		      "kcmp failed", f->w_pid, f->w_borrower ? ", a borrower" : "",
++		      f->w_n ? "the same" : "NOT the same", f->w_p ? "the same" : "NOT the same",
++		      owner, owner == kpid ? "kernel" : owner == bpid ? "BORROWER" : "other",
++		      f->w_owner);
++	if (f->irq_hits)
++		n += scnprintf(out + n, len - n, "irq in pid %d %llu us after the write%s; ",
++			       f->irq_pid, lat / NSEC_PER_USEC, lat > FT_IRQ_NS ? " (SLOW)" : "");
++	else
++		n += scnprintf(out + n, len - n, "irq NEVER fired (%s); ",
++			       f->w_wrote ? "written" : "not written");
++	scnprintf(out + n, len - n, "N closed there is %s here (%s)",
++		  gone ? "gone" : "STILL OPEN", ret ? "WRONG" : "ok");
++	um_free_irq(irq, f);
++out_close:
++	/* without a shared table, N is still the borrower's to close */
++	if (f->n >= 0 && ft_same(f->n, &f->sn))
++		os_close_file(f->n);
++	if (f->p[0] >= 0) {
++		os_close_file(f->p[0]);
++		os_close_file(f->p[1]);
++	}
++out_free:
++	kfree(f);
++	return ret;
++}
++
++static ssize_t ft_write(struct file *file, const char __user *ubuf, size_t n, loff_t *pos)
++{
++	char cmd[8] = { };
++	int ret;
++
++	if (copy_from_user(cmd, ubuf, min(n, sizeof(cmd) - 1)))
++		return -EFAULT;
++	if (strncmp(cmd, "fd", 2))
++		return -EINVAL;
++	if (!mutex_trylock(&ft_lock))
++		return -EBUSY;
++	ft_last[0] = 0;
++	ret = ft_run(ft_last, sizeof(ft_last));
++	if (ft_last[0])
++		pr_info("cohost_fd_test: %s\n", ft_last);
++	mutex_unlock(&ft_lock);
++	return ret ? ret : n;
++}
++
++static ssize_t ft_read(struct file *file, char __user *ubuf, size_t n, loff_t *pos)
++{
++	char line[sizeof(ft_last) + 1];
++	ssize_t ret;
++
++	mutex_lock(&ft_lock);
++	ret = scnprintf(line, sizeof(line), "%s\n", ft_last);
++	mutex_unlock(&ft_lock);
++	return simple_read_from_buffer(ubuf, n, pos, line, ret);
++}
++
++static const struct proc_ops ft_ops = {
++	.proc_write	= ft_write,
++	.proc_read	= ft_read,
++	.proc_lseek	= default_llseek,
++};
++
++/* before cohost_test (late_initcall), whose /cohost-hello uses it */
++static int __init cohost_fd_test_init(void)
++{
++	if (cohost_fd_test_on || cohost_test_runs > 0)
++		proc_create("cohost-fd-test", 0600, NULL, &ft_ops);
++	return 0;
++}
++device_initcall(cohost_fd_test_init);
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -11,11 +11,24 @@
+  * from does not run at the same time. That is the "CPU token": the lender
+  * stops, the borrower runs, the borrower hands back.
+  *
+- * Here the borrower is an ordinary fork (no CLONE_VM) of the kernel process.
+- * With kimage=shared (patch 0023) it shares the whole kernel with the lender
+- * -- image and physmem -- and keeps private copies of the host-side things:
+- * thread-local storage, host stacks, libc's heap. It runs on a stack the
+- * kernel allocated for it.
++ * Here the borrower is a fork (no CLONE_VM) of the kernel process that
++ * shares its fd table (CLONE_FILES). With kimage=shared (patch 0023) it
++ * shares the whole kernel with the lender -- image and physmem -- and keeps
++ * private copies of the host-side things: thread-local storage, host
++ * stacks, libc's heap. It runs on a stack the kernel allocated for it.
++ *
++ * The fd table is shared because a host fd is kernel state like any other:
++ * a driver opens one in whatever context comes first, often a borrower
++ * (goldfish_pipe, vector net, hostfs, ssl pts), keeps the number and uses
++ * it from the kernel process and from every other borrower; the classic
++ * stubs' sockets (mm_id.sock) and the fds passed to them by number are
++ * used wherever kernel code touches their mm. With a copy of the table,
++ * as forked, the number is another file or none outside the process that
++ * opened it, a close in one process leaves the file open in the others,
++ * and every borrower kept every fd open that the kernel process had when
++ * it was forked (the classic stubs' sockets among them) for as long as it
++ * lived. SIGIO goes to the kernel process for the same reason
++ * (os_set_fd_async()).
+  *
+  * Borrowers are forked by a dedicated host thread, the spawner, never by a
+  * CPU thread. A static bionic binary keeps the *main* thread's errno in
+@@ -139,7 +152,12 @@
+ 		if (wd_skip && ++n == wd_skip)
+ 			continue;
+ #ifdef __aarch64__
+-		sp.pid = cohost_raw_clone(0, sp.stack, NULL, sp.fn, sp.arg);
++		/*
++		 * One fd table with the kernel process (see the top of the
++		 * file). No CLONE_VM, and exit signal 0: no SIGCHLD, so the
++		 * stub reaper never takes a borrower.
++		 */
++		sp.pid = cohost_raw_clone(CLONE_FILES, sp.stack, NULL, sp.fn, sp.arg);
+ #else
+ 		sp.pid = -ENOSYS;
+ #endif
+@@ -1689,6 +1707,34 @@
+ 	return !syscall(__NR_mincore, addr & ~4095UL, 4096, &vec) ? 1 : -errno;
+ }
+ 
++/*
++ * cohost_fd_test (0052, kernel/cohost_test.c): a file of its own inode,
++ * so that whoever finds the same number later can tell whether it is
++ * still this file.
++ */
++int os_cohost_fd_test_open(void)
++{
++	int fd = syscall(__NR_memfd_create, "cohost-fd-test", 1 /* MFD_CLOEXEC */);
++
++	return fd >= 0 ? fd : -errno;
++}
++
++/* the pid F_SETOWN gave fd's SIGIO to, in this host process's fd table */
++int os_cohost_fd_owner(int fd)
++{
++	int pid = fcntl(fd, F_GETOWN);
++
++	return pid != -1 ? pid : -errno;
++}
++
++/* 1: this host process and pid use one fd table; 0: two; -errno: no kcmp */
++int os_cohost_files_shared(int pid)
++{
++	long r = syscall(__NR_kcmp, syscall(__NR_getpid), pid, 2 /* KCMP_FILES */, 0, 0);
++
++	return r < 0 ? -errno : r == 0;
++}
++
+ static void kvm_test_lap(void)
+ {
+ 	unsigned long n = 0;
+diff --git a/arch/um/os-Linux/file.c b/arch/um/os-Linux/file.c
+--- a/arch/um/os-Linux/file.c
++++ b/arch/um/os-Linux/file.c
+@@ -407,8 +407,13 @@
+ 		return err;
+ 	}
+ 
++	/*
++	 * SIGIO goes to the kernel process, whichever host process registers
++	 * the fd: a borrower blocks every host signal but its own and would
++	 * keep it pending until it exits.
++	 */
+ 	if ((fcntl(fd, F_SETSIG, SIGIO) < 0) ||
+-	    (fcntl(fd, F_SETOWN, os_getpid()) < 0)) {
++	    (fcntl(fd, F_SETOWN, os_kernel_pid()) < 0)) {
+ 		err = -errno;
+ 		printk(UM_KERN_ERR "os_set_fd_async : Failed to fcntl F_SETOWN "
+ 		       "(or F_SETSIG) fd %d, errno = %d\n", fd, errno);
+diff --git a/arch/um/os-Linux/main.c b/arch/um/os-Linux/main.c
+--- a/arch/um/os-Linux/main.c
++++ b/arch/um/os-Linux/main.c
+@@ -122,6 +122,9 @@
+ 
+ 	set_stklim();
+ 
++	/* after the re-exec above, before anything is forked */
++	os_record_kernel_pid();
++
+ 	setup_env_path();
+ 
+ 	setsid();
+diff --git a/arch/um/os-Linux/process.c b/arch/um/os-Linux/process.c
+--- a/arch/um/os-Linux/process.c
++++ b/arch/um/os-Linux/process.c
+@@ -84,6 +84,24 @@
+ 	return syscall(__NR_getpid);
+ }
+ 
++/*
++ * The kernel process's pid, recorded by main() before anything is forked.
++ * In co-hosted mode kernel code also runs in borrowers, other host
++ * processes, where os_getpid() is the borrower: whatever must name the
++ * kernel process (the owner of SIGIO, the sender of an IPI) uses this.
++ */
++static int kernel_pid;
++
++void os_record_kernel_pid(void)
++{
++	kernel_pid = os_getpid();
++}
++
++int os_kernel_pid(void)
++{
++	return kernel_pid;
++}
++
+ int os_map_memory(void *virt, int fd, unsigned long long off, unsigned long len,
+ 		  int r, int w, int x)
+ {
+diff --git a/arch/um/os-Linux/signal.c b/arch/um/os-Linux/signal.c
+--- a/arch/um/os-Linux/signal.c
++++ b/arch/um/os-Linux/signal.c
+@@ -282,9 +282,10 @@
+ 		panic("sigprocmask failed - errno = %d\n", errno);
+ }
+ 
++/* to the kernel process, which handles SIGIO, also when called in a borrower */
+ void send_sigio_to_self(void)
+ {
+-	kill(os_getpid(), SIGIO);
++	kill(os_kernel_pid(), SIGIO);
+ }
+ 
+ int change_sig(int signal, int on)
+diff --git a/arch/um/os-Linux/smp.c b/arch/um/os-Linux/smp.c
+--- a/arch/um/os-Linux/smp.c
++++ b/arch/um/os-Linux/smp.c
+@@ -37,7 +37,7 @@
+ 
+ static pthread_t cpu_threads[CONFIG_NR_CPUS];
+ /* co-hosted mode: an IPI can come from another host process */
+-static int cpu_tids[CONFIG_NR_CPUS], kernel_tgid;
++static int cpu_tids[CONFIG_NR_CPUS];
+ /*
+  * Co-hosted mode: the host thread that runs a CPU changes (a borrower can
+  * hold it), and a signal can reach the one that just let go of it. So an
+@@ -116,7 +116,7 @@
+ 	memset(&si, 0, sizeof(si));
+ 	si.si_signo = IPI_SIGNAL;
+ 	si.si_code = SI_QUEUE;
+-	si.si_pid = kernel_tgid;
++	si.si_pid = os_kernel_pid();
+ 	si.si_uid = getuid();
+ 	si.si_value.sival_int = vector;
+ 	if (syscall(__NR_rt_tgsigqueueinfo, pid, tid, IPI_SIGNAL, &si))
+@@ -128,7 +128,7 @@
+ {
+ 	union sigval value = { .sival_int = vector };
+ 	unsigned int bit = 1U << vector;
+-	int pid = kernel_tgid, tid = cpu_tids[cpu], err;
++	int pid = os_kernel_pid(), tid = cpu_tids[cpu], err;
+ 
+ 	if (__atomic_fetch_or(&ipi_pending[cpu], bit, __ATOMIC_SEQ_CST) & bit)
+ 		return 0;	/* not drained yet: a signal is on its way */
+@@ -219,5 +219,4 @@
+ 
+ 	cpu_threads[0] = pthread_self();
+ 	cpu_tids[0] = gettid();
+-	kernel_tgid = getpid();
+ }
