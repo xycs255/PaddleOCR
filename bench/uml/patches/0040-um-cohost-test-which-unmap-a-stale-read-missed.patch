@@ -1,0 +1,61 @@
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -287,6 +287,7 @@
+ extern void os_ipi_recheck(int cpu);
+ extern int os_alarm_take_pending(void);
+ extern unsigned long os_cohost_kvm_logged(void);
++extern long os_cohost_kvm_find(unsigned long addr, int *pid, unsigned long *seen);
+ extern unsigned long os_cohost_irqs(void);
+ extern unsigned long os_cohost_switches(void);
+ /* kernel vmalloc space is mapped per host process */
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -1387,6 +1387,28 @@
+ 	__atomic_store_n(&kvm_lock, 0, __ATOMIC_RELEASE);
+ }
+ 
++/*
++ * Test diagnostics (cohost_test C1.10b): the newest log entry that covers
++ * addr -- its number, or -1 if none is left in the log -- and who logged
++ * it; *seen is how far this process has replayed.
++ */
++long os_cohost_kvm_find(unsigned long addr, int *pid, unsigned long *seen)
++{
++	unsigned long head = __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE), i;
++
++	*seen = kvm_seen ? *kvm_seen : 0;
++	*pid = 0;
++	for (i = head; i > 0 && head - i < KVM_LOG; i--) {
++		unsigned long s = (i - 1) % KVM_LOG;
++
++		if (kvm_log[s].start <= addr && addr < kvm_log[s].end) {
++			*pid = kvm_log[s].pid;
++			return (long) (i - 1);
++		}
++	}
++	return -1;
++}
++
+ static void kvm_catch_up(void)
+ {
+ 	unsigned long head = __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE);
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -933,7 +933,14 @@
+ 	struct page *pg = vmalloc_to_page(p);
+ 	u32 lin = pg ? READ_ONCE(*(u32 *)(page_address(pg) + offset_in_page(a))) : 0;
+ 	u32 after_log, after_map;
++	unsigned long seen;
++	long entry;
++	int by;
+ 
++	entry = os_cohost_kvm_find(a, &by, &seen);
++	pr_info("cohost_test:   C1.10b stale: newest unmap logged for it: %ld of %lu, by host pid %d "
++		"(this is %d, getpid %d); replayed here up to %lu\n", entry, os_cohost_kvm_logged(),
++		by, os_cohost_host_pid(), os_getpid(), seen);
+ 	os_cohost_kvm_catch_up();
+ 	after_log = READ_ONCE(*p);
+ 	um_tlb_map_kernel_page(a);
