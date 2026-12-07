@@ -1,4 +1,4 @@
-/* Test program for the co-hosted run (cohost_test, steps C1.9a, C1.10, C1.8b, C2, C1.9, C2.2, C2.3; 0048). */
+/* Test program for the co-hosted run (cohost_test, steps C1.9a, C1.10, C1.8b, C2, C1.9, C2.2, C2.3; 0048, 0049). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1078,6 +1078,196 @@ static int fp_tests(void)
 }
 
 /*
+ * 0049: entry hygiene. An interrupt, a fault or a relayed signal is not a
+ * syscall: the kernel's restart handling (do_signal) must not look at the
+ * number of the task's last real one. Thread A spins in assembly with
+ * x0 = -ERESTARTSYS right after a getpid(), while signals keep reaching
+ * it: x0 must stay, and no instruction may run twice (a restart steps the
+ * pc back by one). Every instruction of the loop but the load and the
+ * branch moves a counter of its own, and the one before the loop runs once.
+ */
+struct rs {
+	volatile int stop, ready, tid, pad;
+	long x0, x1, x2, x3, x7;
+	volatile long hits, sent, stops;
+};
+
+asm(".text\n.balign 16\n.globl rs_spin\n.type rs_spin, %function\nrs_spin:\n"
+    "\tmov x9, x0\n\tmov x8, #172\n\tsvc #0\n"		/* getpid: a syscall nr >= 0 */
+    "\tmov x0, #-512\n"					/* -ERESTARTSYS */
+    "\tmov x1, xzr\n\tmov x2, xzr\n\tmov x3, xzr\n\tmov x7, xzr\n"
+    "\tmov w10, #1\n\tstr w10, [x9, #4]\n"
+    "\tadd x7, x7, #1\n"				/* once: again only if pc - 4 */
+    "1:\tadd x1, x1, #1\n\tadd x2, x2, #1\n\tldr w10, [x9]\n\tadd x3, x3, #1\n"
+    "\tcbz w10, 1b\n"
+    "\tstp x0, x1, [x9, #16]\n\tstp x2, x3, [x9, #32]\n\tstr x7, [x9, #48]\n\tret\n"
+    ".size rs_spin, .-rs_spin\n");
+void rs_spin(struct rs *s);
+
+static struct rs *rs_s;
+
+static void rs_on_usr1(int sig)
+{
+	rs_s->hits++;
+}
+
+static void *rs_thread(void *arg)
+{
+	struct rs *s = arg;
+
+	s->tid = syscall(SYS_gettid);
+	rs_spin(s);
+	return NULL;
+}
+
+/* variant 0: a handler without SA_RESTART, 1: with it, 2: SIG_IGN (the parent stops and continues us) */
+static void rs_child(struct rs *s, int variant)
+{
+	struct sigaction sa = { 0 };
+	long t0 = now_us(), h;
+	pthread_t th;
+	int k;
+
+	alarm(60);
+	rs_s = s;
+	sa.sa_handler = variant == 2 ? SIG_IGN : rs_on_usr1;
+	sa.sa_flags = variant == 1 ? SA_RESTART : 0;
+	sigaction(SIGUSR1, &sa, NULL);
+	if (pthread_create(&th, NULL, rs_thread, s))
+		_exit(2);
+	while (!s->ready && now_us() - t0 < 10000000)
+		sched_yield();
+	for (k = 0; k < 2000 && now_us() - t0 < 10000000; k++) {
+		long t1 = now_us();
+
+		h = s->hits;
+		syscall(SYS_tgkill, getpid(), s->tid, SIGUSR1);
+		s->sent++;
+		do
+			sched_yield();
+		while (variant != 2 && s->hits == h && now_us() - t1 < 50000);
+	}
+	if (variant != 2)
+		s->stop = 1;
+	pthread_join(th, NULL);
+	_exit(0);
+}
+
+static const char *rs_run(struct rs *s, int variant, long *n)
+{
+	long t0;
+	pid_t pid;
+	int st;
+
+	memset(s, 0, sizeof(*s));
+	fflush(stdout);
+	pid = fork();
+	if (pid == 0)
+		rs_child(s, variant);
+	if (pid < 0)
+		return "no fork";
+	if (variant == 2) {
+		t0 = now_us();
+		while (!s->ready && now_us() - t0 < 10000000)
+			sched_yield();
+		while (s->stops < 100 && now_us() - t0 < 10000000) {
+			if (kill(pid, SIGSTOP) || waitpid(pid, &st, WUNTRACED) != pid || !WIFSTOPPED(st))
+				break;
+			if (kill(pid, SIGCONT) || waitpid(pid, &st, WCONTINUED) != pid)
+				break;
+			s->stops++;
+		}
+		s->stop = 1;
+	}
+	st = child_status(pid);
+	*n = variant == 2 ? s->stops : s->hits;
+	if (!WIFEXITED(st) || WEXITSTATUS(st))
+		return "died";
+	if (s->x0 != -512)
+		return "x0 changed";
+	if (s->x7 != 1 || s->x1 != s->x2 || s->x2 != s->x3)
+		return "repeated";
+	return *n > 0 ? "ok" : "none";
+}
+
+static volatile char *fa_want;
+
+/* the frame's fault_address is the faulting address, as si_addr */
+static void fa_handler(int sig, siginfo_t *si, void *ucv)
+{
+	ucontext_t *uc = ucv;
+	int code = sig == SIGBUS ? BUS_ADRALN : SEGV_ACCERR;
+
+	_exit((si->si_addr == (void *) fa_want ? 0 : 1) |
+	      (uc->uc_mcontext.fault_address == (unsigned long) fa_want ? 0 : 2) |
+	      (si->si_code == code ? 0 : 4));
+}
+
+/* a forked child: under cohost_test the first task's unresolved fault ends the test */
+static int fa_run(int sig, long *ms)
+{
+	long t0 = now_us();
+	pid_t pid;
+	int st;
+
+	fflush(stdout);
+	pid = fork();
+	if (pid == 0) {
+		struct sigaction sa = { 0 };
+		char *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		unsigned long v;
+
+		if (p == MAP_FAILED)
+			_exit(8);
+		sa.sa_sigaction = fa_handler;
+		sa.sa_flags = SA_SIGINFO;
+		sigaction(sig, &sa, NULL);
+		alarm(2);
+		if (sig == SIGBUS) {
+			/*
+			 * An exclusive load must be aligned: the host says SIGBUS,
+			 * BUS_ADRALN. Off by 4 and across a 16-byte boundary, which
+			 * FEAT_LSE2 does not excuse either.
+			 */
+			p[12] = 1;
+			fa_want = p + 12;
+			asm volatile("ldxr %0, [%1]" : "=r" (v) : "r" (fa_want) : "memory");
+		} else {
+			mprotect(p + 4096, 4096, PROT_READ);
+			fa_want = p + 4096 + 0x124;
+			*fa_want = 1;
+		}
+		_exit(9);
+	}
+	st = child_status(pid);
+	*ms = (now_us() - t0) / 1000;
+	return WIFEXITED(st) ? WEXITSTATUS(st) : 100 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+}
+
+static int hyg_tests(void)
+{
+	struct rs *s = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	const char *r[3];
+	long n[3], segv_ms, bus_ms;
+	int segv, bus, k, ok;
+
+	if (s == MAP_FAILED)
+		return 1;
+	for (k = 0; k < 3; k++)
+		r[k] = rs_run(s, k, &n[k]);
+	munmap(s, 4096);
+	segv = fa_run(SIGSEGV, &segv_ms);
+	bus = fa_run(SIGBUS, &bus_ms);
+	ok = !strcmp(r[0], "ok") && !strcmp(r[1], "ok") && !strcmp(r[2], "ok") && !segv && !bus;
+	printf("cohost-hello: restart: x0=-512 spin, %ld signals to a handler %s, %ld with SA_RESTART %s, "
+	       "%ld stops with SIG_IGN %s; segv fault_address %s (%d); misaligned ldxr %s (%d) in %ld ms (%s)\n",
+	       n[0], r[0], n[1], r[1], n[2], r[2], segv ? "bad" : "ok", segv,
+	       bus ? "bad" : "ok", bus, bus_ms, ok ? "ok" : "WRONG");
+	fflush(stdout);
+	return !ok;
+}
+
+/*
  * C1.9: busybox sh, co-hosted, runs the test suite (cohost-sh.sh): pipes,
  * subshells, jobs, signals, files, exec -- every command a co-hosted
  * process of its own. Its output goes to the same stdout.
@@ -1203,6 +1393,8 @@ int main(int argc, char **argv)
 	}
 	if (argc > 1 && !strcmp(argv[1], "fp"))
 		return fp_tests() ? 43 : 42;	/* 0048's items alone */
+	if (argc > 1 && !strcmp(argv[1], "hyg"))
+		return hyg_tests() ? 43 : 42;	/* 0049's items alone */
 	if (argc > 2 && !strcmp(argv[1], "vdso"))
 		return vdso_test(argv[2]);
 	if (argc > 1 && !strcmp(argv[1], "segv")) {
@@ -1266,8 +1458,8 @@ int main(int argc, char **argv)
 	}
 	{
 		int f = fork_tests(), t = thread_tests(), sd = shootdown_tests(), p = ptrace_tests(),
-		    fp = fp_tests(), b = busybox_tests();
+		    fp = fp_tests(), hy = hyg_tests(), b = busybox_tests();
 
-		return f || t || sd || p || fp || b ? 43 : 42;
+		return f || t || sd || p || fp || hy || b ? 43 : 42;
 	}
 }

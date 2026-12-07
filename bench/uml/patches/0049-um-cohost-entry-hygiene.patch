@@ -1,0 +1,268 @@
+Subject: [PATCH] um/cohost: entry hygiene
+
+Four small holes in the co-hosted entries (C3 syscalls#1, #3, #6 and
+the SIGBUS part of #4), and the classic half of the SIGBUS one:
+
+- The async (SIGALRM, IPI), fault and relay entries left the task's
+  syscall number at that of its last real syscall. On the way back,
+  do_signal() and handle_signal() take a number >= 0 with an -ERESTART*
+  code in x0 for an interrupted syscall: guest code that merely had -512
+  in x0 got -EINTR there, or had its pc stepped back so that the
+  instruction before ran twice (SA_RESTART, or a stop and continue with
+  no handler), and 0035's "returned -512 to user space" warning fired on
+  every tick. These entries now set UPT_SYSCALL_NR(r) = -1, as classic
+  userspace() does for every stop that is not a syscall.
+- A guest SIGSEGV or SIGBUS from a fault carried a stale
+  sigcontext.fault_address: setup_signal_stack_si() takes it from
+  thread.arch.faultinfo, which only UML's segv() filled. The fault entry
+  now takes the faultinfo (address, ESR, WnR) from the host's frame into
+  the task's regs, and cohost_exec_fault() and cohost_exec_relay() copy
+  it to thread.arch.faultinfo before they queue the signal.
+- A host SIGBUS that no page table change can cure (BUS_ADRALN: a
+  misaligned exclusive or SP access; BUS_MCEERR_*: a host memory error)
+  went to handle_page_fault(), which found the page present, and the
+  instruction faulted again forever. It is now relayed to the guest as
+  a signal, like SIGILL, SIGTRAP and SIGFPE (BUS_MCEERR_* through
+  force_sig_mceerr()). BUS_ADRERR, a memfd page past EOF, is still a
+  page fault.
+- cohost_entry_handler() ran any host SIGSYS as a guest syscall. One that
+  is not this process's filter trapping a guest svc (si_code
+  SYS_SECCOMP, si_arch AUDIT_ARCH_AARCH64, pc below guest_top) is a bug
+  elsewhere, and dispatching kernel registers as a syscall would hide it:
+  it now panics, "cohost: host SIGSYS at kernel pc ... nr ...".
+  os_cohost_entry_setup() records guest_top for the check (it was set
+  only by os_cohost_exec_setup()).
+- Classic (seccomp) mode had the same SIGBUS hole, worse: the stub has
+  no SIGBUS handler, so a misaligned LDXR killed the stub process and the
+  task died of SIGSEGV. The stub now catches SIGBUS like SIGFPE, and
+  userspace() takes its faultinfo from the frame as for SIGSEGV, so
+  relay_signal() hands the guest SIGBUS with the right address. (The new
+  test would otherwise fail the classic control run, T1.)
+
+Test: cohost-hello's 'restart' line (android/cohost/cohost-hello.c), in
+forked children, under cohost_test=20 and under R1 (classic vinit execs a
+co-hosted /cohost-hello):
+- thread A spins in assembly with x0 = -512 right after a getpid(), every
+  instruction of the loop but a load and the branch counting on its own
+  register; the main thread sends it up to 2000 SIGUSR1, once to a
+  handler without SA_RESTART and once with SA_RESTART; once with SIG_IGN
+  while the parent stops and continues the process 100 times. x0 must
+  stay -512 and no counter may run ahead.
+- a SIGSEGV handler sees uc_mcontext.fault_address == si_addr.
+- an LDXR misaligned by 4 (across a 16-byte boundary) dies of
+  SIGBUS/BUS_ADRALN, with fault_address == si_addr, within its 2 s alarm.
+- the boot log has no 0035 "to user space (" line (cohost-stress.sh).
+Without this patch: "x0 changed", "repeated", "repeated", fault_address
+bad, the LDXR killed by its alarm, and a 0035 warning per tick of the
+spin; with it the line is ok. In a classic run (no cohost=) the LDXR
+child died of SIGSEGV without the stub change; with it the line is ok
+there too. The SIGSYS check has no test: nothing in these boots sends a
+borrower a SIGSYS of its own.
+
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -313,7 +313,12 @@
+ 	if (err) {
+ 		if (ops && ops->fault(addr, ip))
+ 			return err;		/* the test's first task reports it */
+-		/* as UML's segv(): a signal for the guest, delivered on the way out */
++		/*
++		 * as UML's segv(): a signal for the guest, delivered on the way
++		 * out, its sigcontext.fault_address from the faultinfo the entry
++		 * took from the host's frame
++		 */
++		current->thread.arch.faultinfo = *UPT_FAULTINFO(cohost_entry_regs());
+ 		if (err == -EACCES)
+ 			cohost_guest_signal(SIGBUS, BUS_ADRERR, addr, ip);
+ 		else
+@@ -345,10 +350,22 @@
+ 	return err ? err : (mapped ? 0 : -EFAULT);
+ }
+ 
+-/* SIGILL, SIGTRAP, SIGFPE from guest code: the guest's, as relay_signal() */
++/*
++ * SIGILL, SIGTRAP, SIGFPE from guest code, and a SIGBUS no page fault can
++ * cure (cohost_fault_entry): the guest's, as relay_signal()
++ */
+ void cohost_exec_relay(int sig, int code, unsigned long addr, struct uml_pt_regs *r)
+ {
+ 	cohost_hot_inc(relays);
++	if (sig == SIGBUS) {
++		/* a fault: the entry filled the faultinfo, as for SIGSEGV */
++		current->thread.arch.faultinfo = *UPT_FAULTINFO(r);
++		if (code == BUS_MCEERR_AR || code == BUS_MCEERR_AO) {
++			atomic_inc(&cohost_stat_sigs);
++			force_sig_mceerr(code, (void __user *) addr, PAGE_SHIFT);
++			return;
++		}
++	}
+ 	cohost_guest_signal(sig, code, addr, r->gp[HOST_PC]);
+ }
+ 
+diff --git a/arch/um/kernel/skas/stub_exe.c b/arch/um/kernel/skas/stub_exe.c
+--- a/arch/um/kernel/skas/stub_exe.c
++++ b/arch/um/kernel/skas/stub_exe.c
+@@ -140,6 +140,16 @@
+ 				    (unsigned long)&sa, 0, sizeof(sa.sa_mask));
+ 		if (res != 0)
+ 			stub_syscall1(__NR_exit, 20);
++
++		/*
++		 * A host SIGBUS (a misaligned exclusive or SP access, a host
++		 * memory error) is the guest's signal too: without a handler
++		 * it killed this process, and the task with it, by SIGSEGV.
++		 */
++		res = stub_syscall4(__NR_rt_sigaction, SIGBUS,
++				    (unsigned long)&sa, 0, sizeof(sa.sa_mask));
++		if (res != 0)
++			stub_syscall1(__NR_exit, 22);
+ 	}
+ 
+ 	/*
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -49,12 +49,16 @@
+ #include <sys/mman.h>
+ #include <sys/prctl.h>
+ #include <sys/ucontext.h>
++#include <linux/audit.h>
+ #include <linux/filter.h>
+ #include <linux/seccomp.h>
+ 
+ #ifndef MAP_FIXED_NOREPLACE
+ #define MAP_FIXED_NOREPLACE 0x100000
+ #endif
++#ifndef SYS_SECCOMP
++#define SYS_SECCOMP 1		/* si_code of a seccomp SIGSYS, asm-generic/siginfo.h */
++#endif
+ #include <os.h>
+ #include <sysdep/mcontext.h>
+ #include <sysdep/faultinfo.h>
+@@ -723,6 +727,21 @@
+ 	syscall(__NR_rt_sigprocmask, how, &set, NULL, _NSIG / 8);
+ }
+ 
++/*
++ * 0049: a SIGSYS that is not this process's own filter trapping a guest
++ * svc -- sent by another host process, or raised in kernel code -- would
++ * otherwise run as a guest syscall with whatever the frame holds: kernel
++ * registers, a kernel pc. That is a bug somewhere else; stop here, naming
++ * it, rather than let it become a wrong syscall far from the cause.
++ */
++static void cohost_bad_sigsys(siginfo_t *si, ucontext_t *uc, unsigned long guest_top)
++{
++	panic("cohost: host SIGSYS at %s pc %llx nr %d (code %d, arch %#x)",
++	      uc->uc_mcontext.pc < guest_top ? "guest" : "kernel",
++	      (unsigned long long) uc->uc_mcontext.pc, si->si_syscall,
++	      si->si_code, si->si_arch);
++}
++
+ static __attribute__((no_stack_protector)) void
+ cohost_entry_handler(int sig, siginfo_t *si, void *ctx)
+ {
+@@ -733,6 +752,9 @@
+ 
+ 	asm volatile("mrs %0, tpidr_el0" : "=r" (guest_tp));
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (pp->host_tp) : "memory");
++	if (si->si_code != SYS_SECCOMP || si->si_arch != AUDIT_ARCH_AARCH64 ||
++	    uc->uc_mcontext.pc >= pp->guest_top)
++		cohost_bad_sigsys(si, uc, pp->guest_top);
+ 	pp->entries++;
+ 	r = pp->regs();
+ 	get_regs_from_mc(r, &uc->uc_mcontext);
+@@ -755,6 +777,14 @@
+  * registers in the task's pt_regs, then do what UML does on the way back
+  * to user mode (reschedule -- possibly to another host process --,
+  * signals, mm sync) and return into the guest, wherever it now continues.
++ *
++ * 0049: an interrupt is not a syscall (nor is a fault or a relayed
++ * signal), but the task's pt_regs still hold the number of its last one.
++ * do_signal() and handle_signal() restart a syscall when that number is
++ * >= 0 and x0 holds an -ERESTART* code: guest code that merely had -512
++ * in x0 would get -EINTR there, or its pc stepped back over an instruction
++ * that then runs twice. So these entries say "no syscall", as userspace()
++ * does for every stop that is not one (skas/process.c).
+  */
+ static struct sigaction cohost_chain[_NSIG];
+ 
+@@ -777,6 +807,7 @@
+ 	get_regs_from_mc(r, &uc->uc_mcontext);
+ 	get_fp_from_mc(r, &uc->uc_mcontext);
+ 	REGS_TLS(r->gp) = tp;
++	UPT_SYSCALL_NR(r) = -1;		/* not a syscall */
+ 	cohost_chain[sig].sa_sigaction(sig, si, ctx);
+ 	cohost_async(SIG_UNBLOCK);
+ 	pp->user_exit(r);
+@@ -837,6 +868,7 @@
+ 		return -errno;
+ 	self_pp = pp;
+ 	asm volatile("mrs %0, tpidr_el0" : "=r" (pp->host_tp));
++	pp->guest_top = guest_top;	/* for cohost_entry_handler()'s check */
+ 	pp->regs = regs;
+ 	pp->syscall = syscall_fn;
+ 
+@@ -851,6 +883,19 @@
+ }
+ 
+ /*
++ * 0049: a SIGBUS that no page table change can cure -- a misaligned
++ * exclusive or SP access (BUS_ADRALN), a memory error the host found
++ * (BUS_MCEERR_*) -- is the guest's, as the other synchronous signals are
++ * (cohost_relay_entry). Resolving it as a page fault changes nothing, and
++ * the instruction faults again, forever. A guest page past the end of its
++ * file (BUS_ADRERR) is a page fault: the kernel decides what it is.
++ */
++static int cohost_bus_is_guests(int code)
++{
++	return code == BUS_ADRALN || code == BUS_MCEERR_AR || code == BUS_MCEERR_AO;
++}
++
++/*
+  * C1.9a: run a whole guest program in this process. Three more entries,
+  * all on the sigaltstack and all switching TLS first:
+  *  - SIGSEGV from guest code: a guest page fault, handed to the kernel,
+@@ -900,11 +945,18 @@
+ 	r = pp->regs();
+ 	get_regs_from_mc(r, &uc->uc_mcontext);
+ 	get_fp_from_mc(r, &uc->uc_mcontext);
++	/* the guest's sigcontext.fault_address, if this ends in a signal */
++	GET_FAULTINFO_FROM_MC(r->faultinfo, &uc->uc_mcontext);
+ 	REGS_TLS(r->gp) = guest_tp;
++	UPT_SYSCALL_NR(r) = -1;		/* as cohost_async_handler() */
+ 	cohost_async(SIG_UNBLOCK);
+-	err = pp->fault((unsigned long) si->si_addr, uc->uc_mcontext.pc, is_write);
+-	if (err)
+-		os_cohost_leave(-2000 + err);
++	if (sig == SIGBUS && pp->relay && cohost_bus_is_guests(si->si_code)) {
++		pp->relay(sig, si->si_code, (unsigned long) si->si_addr, r);
++	} else {
++		err = pp->fault((unsigned long) si->si_addr, uc->uc_mcontext.pc, is_write);
++		if (err)
++			os_cohost_leave(-2000 + err);
++	}
+ 	pp->user_exit(r);
+ 	cohost_async(SIG_BLOCK);
+ 	put_fp_to_mc(r, &uc->uc_mcontext);
+@@ -933,6 +985,7 @@
+ 	get_regs_from_mc(r, &uc->uc_mcontext);
+ 	get_fp_from_mc(r, &uc->uc_mcontext);
+ 	REGS_TLS(r->gp) = guest_tp;
++	UPT_SYSCALL_NR(r) = -1;		/* as cohost_async_handler() */
+ 	cohost_async(SIG_UNBLOCK);
+ 	pp->relay(sig, si->si_code, (unsigned long) si->si_addr, r);
+ 	pp->user_exit(r);
+diff --git a/arch/um/os-Linux/skas/process.c b/arch/um/os-Linux/skas/process.c
+--- a/arch/um/os-Linux/skas/process.c
++++ b/arch/um/os-Linux/skas/process.c
+@@ -1011,7 +1011,8 @@
+ 
+ 			/* Fill in ORIG_RAX and extract fault information */
+ 			PT_SYSCALL_NR(regs->gp) = si->si_syscall;
+-			if (sig == SIGSEGV) {
++			/* relay_signal() takes a SIGBUS's address from here */
++			if (sig == SIGSEGV || sig == SIGBUS) {
+ 				mcontext_t *mcontext = (void *)&proc_data->sigstack[proc_data->mctx_offset];
+ 
+ 				GET_FAULTINFO_FROM_MC(regs->faultinfo, mcontext);
