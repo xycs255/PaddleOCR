@@ -11,6 +11,9 @@
 #           STOP_AT=<正则>（日志里一出现就关掉 QEMU，比如同址测试用 STOP_AT="Run /init as init process|Kernel panic"）
 #           PROBE_START=<秒>（开机后多久第一次敲探针，默认 900）、PROBE_EVERY=<秒>（之后每隔多久，默认 300）
 #           KILL_UML_AT=<秒>（UML 启动这么多秒后从外层 kill -9 它的内核进程：借用进程该跟着死，leftovers 是 0；0053）
+#           PROBE_ONLY_EXTRA=1（探针只敲 PROBE_EXTRA，不敲下面默认的诊断/崩溃/logcat 三段；c3-run.sh 用）
+#           HOST_PROBE=<秒>（每隔这么多秒在外层系统里数一次借用进程（子进程）的 VmPTE、RssShmem、线程、maps 行、fd，
+#             打一行「HOST: t2-host …」；c3-run.sh 用，见 T2）
 # 不开安卓、只跑一个测试程序：额外内核参数加 vm.cohost_selftest=/cohost-hello[,参数,…] vm.cohost_selftest_poweroff
 #   （vinit 在挂分区之前 fork + exec 它，打印「vinit: selftest exit N」后关机，见 vinit.c 的 selftest()）。
 # UML 退出后打印外层系统里还剩哪些进程、几个还映射着 UML 的物理内存（memfd uml-physmem）：应该是 0
@@ -86,12 +89,14 @@ probe() {
     # 额外探针（放最前面，后面导 logcat 很慢）：工作盘上有 probe-extra.txt 就原样敲进控制台（PROBE_EXTRA=<文件> 时拷进来）
     [ -f /w/probe-extra.txt ] && cat /w/probe-extra.txt
     [ -f /w/probe-extra-\$BOOTN.txt ] && cat /w/probe-extra-\$BOOTN.txt
+    if [ -z "${PROBE_ONLY_EXTRA:-}" ]; then
     # 完整 logcat 存进 /data（跑完后从 userdata 镜像里取出来），控制台只打关键信息
     # 卡住的 iptables-restore：在等什么（wchan、内核栈），以及一次 iptables 要多久
     echo 'echo ==诊断==; for p in \$(pidof iptables-restore ip6tables-restore); do echo pid \$p \$(su 0 cat /proc/\$p/wchan) \$(su 0 cut -d" " -f3 /proc/\$p/stat); su 0 cat /proc/\$p/stack; done; time su 0 true; time su 0 iptables -w -t filter -S OUTPUT; echo ==诊断结束=='
     # 崩溃缓冲区很小，直接打出来（abort 原因、tombstone 摘要）；完整 logcat 在模拟环境里导出要好几分钟
     echo 'echo ==崩溃==; logcat -d -b crash -v brief | grep -E "Abort message|F libc|F DEBUG.*(pid|Cmdline|signal)" | tail -40; logcat -d -v brief | grep -iE "^[EFW]/.*(hwc|compos|sensor|HostConnection|goldfish|gralloc|EGL)" | tail -40; echo ==崩溃结束=='
     echo 'echo ==探针==; getprop | grep -E "init.svc.(zygote|system_server|servicemanager|surfaceflinger|netd|bpfloader|vold)|boot_completed"; logcat -d -b all -v threadtime > /data/local/tmp/vm-logcat.txt; sync; grep -E " [EF] (netd|Netd|zygote|Zygote|AndroidRuntime|SystemServer|system_server|art|linker|SurfaceFlinger|surfaceflinger|EGL|egl|gralloc|HostConnection|RanchuHwc|DEBUG|libc)" /data/local/tmp/vm-logcat.txt | tail -60; echo ==探针结束=='
+    fi
     nap ${PROBE_EVERY:-300} || return 0
   done
 }
@@ -107,6 +112,31 @@ leftovers() {
   done
   echo "HOST: 还映射着 uml-physmem 的进程：\$m（\${t} 秒后）"
   [ "\$m" = 0 ] || grep -l uml-physmem /proc/[0-9]*/maps 2>/dev/null | sed 's,^,HOST:   ,'
+}
+# HOST_PROBE：内核进程的子进程里名字也叫 linux 的（借用进程，加上 UML 自己 clone 出来不 exec 的辅助进程：
+# 经典开机也有 1 个）加起来的宿主开销（T2；memory#4/#5、syscalls#12 要量的）。借用进程的那份是
+# 减去同一个内核经典开机的数。0052 之后借用进程和内核进程共用一张 fd 表，fd 数是同一张表数了几遍。
+# 最后一列是内核进程自己的同样几项
+host_probe() {
+  iv=\$1
+  while nap \$iv; do
+    read up rest < /proc/uptime
+    n=0 pte=0 shm=0 thr=0 maps=0 fds=0 kl=-
+    for d in /proc/[0-9]*; do
+      [ "\$(cat \$d/comm 2>/dev/null)" = linux ] || continue
+      pp=\$(sed -n 's/^PPid:[^0-9]*//p' \$d/status 2>/dev/null)
+      v=\$(awk '/^VmPTE:/{a=\$2} /^RssShmem:/{b=\$2} /^Threads:/{c=\$2} END{print a+0, b+0, c+0}' \$d/status 2>/dev/null)
+      m=\$(wc -l < \$d/maps 2>/dev/null) f=\$(ls \$d/fd 2>/dev/null | wc -l)
+      if [ "\$(cat /proc/\$pp/comm 2>/dev/null)" = linux ]; then
+        set -- \$v
+        n=\$((n + 1)) pte=\$((pte + \$1)) shm=\$((shm + \$2)) thr=\$((thr + \$3)) maps=\$((maps + m)) fds=\$((fds + f))
+      else
+        set -- \$v
+        kl="vmpte_kb \$1 rssshmem_kb \$2 threads \$3 maps \$m fds \$f"
+      fi
+    done
+    echo "HOST: t2-host up \${up%.*} children \$n vmpte_kb \$pte rssshmem_kb \$shm threads \$thr maps \$maps fds \$fds | kernel \$kl"
+  done
 }
 # KILL_UML_AT：内核进程是名字叫 linux、父进程不叫 linux 的那个（借用进程是它 fork 出来的，也叫 linux）
 kill_uml() {
@@ -135,6 +165,7 @@ load_ramdisk
 echo "HOST: 启动 UML（第 \$BOOTN 次开机）"
 rm -f /tmp/uml.rc
 ${KILL_UML_AT:+kill_uml $KILL_UML_AT &}
+${HOST_PROBE:+host_probe $HOST_PROBE &}
 probe | { ./linux mem=\${UML_MEM:-2048M} initrd=/w/ramdisk.img reboot_exit \\
   $DISKS \\
   androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.serialno=VM0001 'androidboot.logcat=*:S' \\
@@ -157,7 +188,7 @@ rm -f "$W/work.img" && mkfs.ext4 -q -d "$D" "$W/work.img" 6G
 R="$W/hostroot"; rm -rf "$R" && mkdir -p "$R/bin" "$R/lib"
 cp "$BB" "$R/bin/busybox"
 cp /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 /usr/aarch64-linux-gnu/lib/libc.so.6 /usr/aarch64-linux-gnu/lib/libgcc_s.so.1 "$R/lib/"  # UML glibc 版是动态链接
-for a in sh mount mkdir sleep cat echo poweroff sync ifconfig od dd head tr ps grep wc sed; do ln -sf busybox "$R/bin/$a"; done
+for a in sh mount mkdir sleep cat echo poweroff sync ifconfig od dd head tr ps grep wc sed awk ls; do ln -sf busybox "$R/bin/$a"; done
 cat > "$R/init" <<'INIT'
 #!/bin/sh
 mkdir -p /proc /sys /dev /w /tmp

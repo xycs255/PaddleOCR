@@ -12,6 +12,10 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$OUT"
 cp "$KERNEL" "$OUT/linux"		# 跑的过程中重新编内核不影响这一轮
 L="$OUT/runs.log"
+# 失败模式和 c3-run.sh 共用（c3-patterns.txt，T2）：IGNORE 类的行先去掉；FAIL 类的行（不算 HANG 类的，
+# 比如 "BUG: soft lockup"）是失败；其余各类的行跑完了也算 WRONG
+pat() { grep -E "^($1)	" "$HERE/c3-patterns.txt" | cut -f2 | paste -sd'|'; }
+IGNP=$(pat IGNORE) FAILP=$(pat FAIL) HANGP=$(pat HANG) ALLP=$(pat 'HANG|FAIL|WARN')
 # log_buf_len：cohost_test 在控制台注册之前跑完，这期间的输出全在 printk 缓冲区里（默认 16 KiB，
 # 早的会被挤掉，0044 的「cohost: lost pid」行也在其中）：放大到 1 MiB，日志才完整
 i=0
@@ -30,11 +34,11 @@ while [ $i -lt "$N" ] && [ ! -e "$OUT/stop" ]; do
     pt=$(grep -ao "cohost-hello: ptrace: .*(\(ok\|WRONG\))" "$f" | grep -o "(ok)\|(WRONG)")
     c2=$(grep -a "cohost_test:   C2:" "$f" | grep -o "(ok)\|(CHECK)")
     cb=$(grep -a "cohost_test:   C1.8b:" "$f" | grep -o "[0-9]* lost (ok)\|lost (CHECK)\|[0-9]* lost")
-    fl=$(grep -a "| FAIL\|ptrace: FAIL\|(WRONG)\|Kernel panic\|BUG:\|Oops\|to user space (\|cohost: lost pid\|cohost: watchdog: cpu[0-9]* stalled\|cohost: borrower [0-9]* (.*) died:" "$f" | sed 's/.*| //' | head -5 | tr '\n' ';')
+    fl=$(grep -aE "\| FAIL|ptrace: FAIL|\(WRONG\)|$ALLP" "$f" | grep -avE "$IGNP" | sed 's/.*| //' | head -5 | tr '\n' ';')
     if grep -aq "cohost: lost pid" "$f"; then
       r=FAIL			# 内核自己的失败杀掉了一个同址进程（0044 的 pr_err），跑没跑完都算失败
-    elif grep -aq "Kernel panic\|cohost: borrower [0-9]* (.*) died:" "$f"; then
-      r=FAIL			# 内核 panic，或借用进程带着活的任务死了（0053 的 reaper 先说一行再 panic）：不是卡住
+    elif grep -aE "$FAILP" "$f" | grep -avqE "$HANGP"; then
+      r=FAIL			# 内核 panic、Oops、BUG，或借用进程带着活的任务死了（0053 的 reaper 先说一行再 panic）：不是卡住
     elif [ "$ex" = "exit 42 (ok)" ] && grep -aq "Run /init as init process" "$f" && [ -n "$fl" ]; then
       r=WRONG			# 跑完了，但有一项检查不对（比如 C1.10b 读到旧内容）：日志留着
     elif [ "$ex" = "exit 42 (ok)" ] && grep -aq "Run /init as init process" "$f"; then

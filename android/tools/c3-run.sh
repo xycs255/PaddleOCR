@@ -1,0 +1,123 @@
+#!/bin/bash
+# C3 的一步（T2）：开一次安卓（cohost= 给的程序同址运行），到某个服务起来后敲一次探针，
+# 和同一个内核（按 md5）、同样 ncpus 的经典开机（cohost=off）参照比，结论是 ok / WRONG / FAIL / HANG。
+#
+# 用法：tools/c3-run.sh <UML 内核（glibc 版）> <镜像目录> <结果目录> [额外内核参数…]
+# 环境变量：
+#   COHOST=<列表>         cohost= 的值，默认 off（经典开机：没有参照就记成参照，见 REF_MAX）
+#   NCPUS=<n>             默认 3（不给 ncpus= 时内核也是 3：外层 4 个 CPU 减 1）
+#   PROBE_START=<秒>      UML 启动后多久往控制台敲探针，默认 240（控制台 shell 起来以前敲的先在缓冲区里等着）
+#   WAIT_PROP=<属性=值>   探针先等这个属性，默认 init.svc.zygote=running；等到后再等 SETTLE 秒（默认 60）才采样，
+#                         最多等 WAIT_MAX 秒（默认 900）。R2 那种只看 servicemanager 的，用 init.svc.servicemanager=running
+#   TIMEOUT=<秒>          QEMU 超时，默认 2400
+#   STOP_AT=<正则>        另外加的提前结束条件（qemu-test.sh 的 STOP_AT）
+#   FAIL_FAST=0           出了 FAIL/HANG 类的行也不提前关 QEMU（默认关：结论已经定了，省下 QEMU 时间）
+#   REFDIR=<目录>         参照放哪，默认 android/.work/c3-ref/<内核 md5 前 12 位>-n<ncpus>/
+#   REF_MAX=<n>           COHOST=off 的开机判为 ok（或还没有参照）时，参照不到 n 份就把它加进去，默认 2（「经典的一对」）；
+#                         0 = 不加
+#   KEEP=1                通过的开机也留整份日志（默认只留摘要 .json 和报告 .txt）
+#   WATCHDOG=<秒>         cohost_watchdog=，默认 60，0 = 不开。参照和这次用同一个值
+#   HOST_PROBE=<秒>       外层系统里每隔多久数一次借用进程的开销，默认 60（qemu-test.sh）
+# 每次开机都加 kimage=shared cohost_layout=1 printk.time=1 log_buf_len=4M，参照也是：比的只有 cohost= 不一样。
+# 结果目录里：runs.log（一次一行）、run-<i>.txt（报告）、run-<i>.json（摘要），不通过的留 run-<i>.log。
+# 跑完删掉工作盘 .work/qemu/work.img（1.4 GB 以上，盘只剩几 GB）。
+# 失败模式在 c3-patterns.txt，和 cohost-stress.sh 共用；判定规则见 c3-judge.py 开头。
+# 耗时（云端、3 个 CPU、经典开机）：zygote 在 490-710 秒起来，采样那会儿系统很忙，一次采样要 6-11 分钟，
+# 一次开机一共 20-27 分钟。跑的时候别改这个脚本和 qemu-test.sh（bash 边跑边读脚本文件）。
+set -u
+KERNEL=$1 IMG=$2 OUT=$3; shift 3
+HERE="$(cd "$(dirname "$0")" && pwd)"
+W="${WORK:-$HERE/../.work}"
+COHOST="${COHOST:-off}" NCPUS="${NCPUS:-3}"
+WAIT_PROP="${WAIT_PROP:-init.svc.zygote=running}" WAIT_MAX="${WAIT_MAX:-900}" SETTLE="${SETTLE:-60}"
+PAT="$HERE/c3-patterns.txt"
+mkdir -p "$OUT"
+md5=$(md5sum "$KERNEL" | cut -c1-12)
+REFDIR="${REFDIR:-$W/c3-ref/$md5-n$NCPUS}"
+EXTRA="$* cohost_watchdog=${WATCHDOG:-60}"
+[ "${WATCHDOG:-60}" = 0 ] && EXTRA="$*"
+EXTRA="$(echo $EXTRA)"
+i=1; while [ -e "$OUT/run-$i.json" ]; do i=$((i + 1)); done
+name="run-$i"
+
+# 探针：在控制台 shell（shell 用户）里定义两个函数再调用。先等 WAIT_PROP，再等 SETTLE 秒，然后一次 su 0 sh 采样
+# （su 在这个模拟环境里一次要 20 秒上下，只用一次；采样函数用 typeset -f 传过去，不用 here-doc：
+# mksh 的 here-doc 要在 /data/local 建临时文件，shell 用户建不了）。输出行都带「T2| 」前缀，采样的最后一行「T2| end N」
+# （N = 采样打出的行数）。前缀由 printf 在安卓里拼出来，敲进去的命令回显里没有，日志里认得出哪些是输出。
+# 采样时把控制台的 printk 级别临时调到 1，免得内核消息插进输出行；这期间的内核消息从 dmesg 的最后几千行里补（kmsg 行）。
+# dmesg 里找的东西（失败模式、里程碑）每个开头一个字母写成 [x]，回显的命令本身就不会被当成失败行或触发 STOP_AT。
+bracket() { sed -E 's/^([A-Za-z])/[\1]/'; }
+KPAT=$( { grep -v '^#' "$PAT" | grep . | cut -f2
+  echo 'Run /init as init process'; echo 'init: init second stage started'
+  echo 'starting service .(ueventd|servicemanager|vold|apexd|zygote|surfaceflinger).\.\.\.'
+  echo "init: Service .* received signal"; } | bracket | paste -sd'|')
+prop=${WAIT_PROP%%=*} val=${WAIT_PROP#*=}
+P="$OUT/$name.probe"
+cat > "$P" <<EOF
+t2c() {
+P=\$(printf 'T%s|' 2)
+t0=\$SECONDS
+k=\$(cut -f1 /proc/sys/kernel/printk)
+echo 1 > /proc/sys/kernel/printk
+r=\$( {
+echo "uptime \$(cut -d' ' -f1 /proc/uptime)"
+getprop | sed -n 's/^\[init\.svc\.\(.*\)\]: \[\(.*\)\]\$/svc \1 \2/p'
+echo "procs \$(ls -d /proc/[0-9]* | wc -l) threads \$(ls -d /proc/[0-9]*/task/[0-9]* | wc -l)"
+cat /proc/cohost | sed 's/^/cohost /'
+cat /proc/umlstat | sed 's/^/umlstat /'
+grep -E '^pg(scan|steal)' /proc/vmstat | sed 's/^/vmstat /'
+echo "step proc \$((SECONDS - t0))"
+dmesg | tail -n 3000 | grep -E '$KPAT' | sed 's/^/kmsg /'
+echo "step dmesg \$((SECONDS - t0))"
+timeout 120 logcat -d -b crash | sed -n 's/.*pid: \([0-9]*\),.*>>> \([^ ]*\) <<<.*/crash \2 \1/p; s/.*Process: \([^ ,]*\), PID: \([0-9]*\).*/crash \1 \2/p' | sort -u
+echo "step crash \$((SECONDS - t0))"
+z=\$(pidof zygote64)
+[ -n "\$z" ] && timeout 60 logcat -d -b main --pid=\$z | grep -m1 -i collector | sed 's/^/gc /'
+echo "collect \$((SECONDS - t0)) s"
+} 2>&1 )
+printf '%s\n' "\$r" | sed "s/^/\$P /"
+echo "\$P end \$(printf '%s\n' "\$r" | wc -l)"
+echo \$k > /proc/sys/kernel/printk
+}
+t2() {
+s=\$SECONDS
+while [ "\$(getprop $prop)" != "$val" ] && [ \$((SECONDS - s)) -lt $WAIT_MAX ]; do sleep 5; done
+echo "\$(printf 'T%s|' 2) wait \$(getprop $prop) \$((SECONDS - s))"
+sleep $SETTLE
+su 0 sh -c "\$(typeset -f t2c); t2c"
+}
+t2
+EOF
+
+# 什么时候关 QEMU：探针打完 end 行；FAIL_FAST 时出现 FAIL/HANG 类的行也关
+SA='T2[|] end [0-9]'
+[ "${FAIL_FAST:-1}" = 1 ] && SA="$SA|$(grep -E '^(FAIL|HANG)	' "$PAT" | cut -f2 | paste -sd'|')"
+[ -n "${STOP_AT:-}" ] && SA="$SA|$STOP_AT"
+
+LOG="$OUT/$name.log"
+t0=$(date +%s)
+echo "$(date '+%m-%d %H:%M') $name: cohost=$COHOST ncpus=$NCPUS kernel $md5 args '$EXTRA', probe after ${PROBE_START:-240} s waits for $WAIT_PROP"
+PROBE_EXTRA="$P" PROBE_START="${PROBE_START:-240}" PROBE_EVERY=99999 PROBE_ONLY_EXTRA=1 HOST_PROBE="${HOST_PROBE:-60}" \
+  STOP_AT="$SA" "$HERE/qemu-test.sh" "$KERNEL" "$IMG" "$LOG" "${TIMEOUT:-2400}" \
+  kimage=shared cohost_layout=1 cohost=$COHOST ncpus=$NCPUS printk.time=1 log_buf_len=4M $EXTRA > "$OUT/$name.qemu.out" 2>&1
+t=$(( $(date +%s) - t0 ))
+rm -f "$W/qemu/work.img"		# 1.4 GB 以上，下一次开机 qemu-test.sh 会重新做
+
+python3 -I "$HERE/c3-judge.py" parse "$LOG" "$OUT/$name.json" "$PAT" \
+  kernel="$md5" ncpus="$NCPUS" cohost="$COHOST" args="$EXTRA" wait_prop="$prop" wait_val="$val" wall="$t"
+refs=()
+[ -d "$REFDIR" ] && for r in "$REFDIR"/*.json; do [ -e "$r" ] && refs+=("$r"); done
+python3 -I "$HERE/c3-judge.py" compare "$OUT/$name.json" "${refs[@]}" > "$OUT/$name.txt"
+res=$(sed -n 's/^RESULT //p' "$OUT/$name.txt")
+verdict=${res##*| }
+# 经典开机：判为 ok（或还没有参照，自己的类别是 ok）就收进参照，凑够 REF_MAX 份
+if [ "$COHOST" = off ] && [ ${#refs[@]} -lt "${REF_MAX:-2}" ] && { [ "$verdict" = ok ] || [ "$verdict" = "ok (no reference)" ]; }; then
+  mkdir -p "$REFDIR" && cp "$OUT/$name.json" "$REFDIR/$(date +%m%d-%H%M)-$name.json"
+  res="$res | added to reference ($(( ${#refs[@]} + 1 )) of ${REF_MAX:-2})"
+fi
+grep -v '^RESULT ' "$OUT/$name.txt"
+[ "$verdict" = ok ] || [ "$verdict" = "ok (no reference)" ] && [ -z "${KEEP:-}" ] && rm -f "$LOG"
+rm -f "$OUT/$name.qemu.out"
+line="$(date '+%m-%d %H:%M') $name cohost=$COHOST ncpus=$NCPUS ${t}s refs ${#refs[@]} | $res"
+echo "$line" >> "$OUT/runs.log"
+echo "$line"
