@@ -1,0 +1,770 @@
+Subject: [PATCH] um/cohost: host watchdog and heartbeat
+
+A hang in the co-hosted mode is a CPU that stops: whoever holds it -- a
+CPU thread of the kernel process or a borrower's host thread -- waits or
+spins with interrupts off, and the rest of the kernel soon waits for
+that CPU. Nothing inside the kernel sees it in time, and the boot just
+goes silent (C3 validation#3). The 0034 spawn hang was found with a
+throwaway debug watchdog; this makes it permanent, behind
+cohost_watchdog=<s>, off by default.
+
+A host thread of the kernel process looks at each CPU once a second:
+its switches, the ticks it took and its idle sleeps, all counted by
+whoever holds the CPU, in the image's bss (shared with the borrowers).
+A CPU that is not in its idle sleep and has not moved for <s> seconds
+is stalled. Then, once per stall:
+
+  cohost: watchdog: cpuN stalled Ss, threads follow
+  cohost: watchdog: cpuN held by pid/tid idle ticks switches idles
+                    irqs off at <symbol>              (one per CPU)
+  cohost: watchdog: thread pid/tid [cpuN-thread] [holds-cpuN]
+                    sp pc <symbol> lr <symbol> bt <symbol>...
+  cohost: watchdog: K of M threads answered
+
+for every thread of the kernel process and every CPU's holder: each is
+sent COHOST_WD_SIGNAL (SIGRTMIN + 1), and its handler stores its
+registers and a frame-pointer backtrace. The handler can land anywhere,
+guest code on the guest's TLS included, so it uses no TLS, no libc and
+no kernel code (raw svc), and reads the frames with process_vm_readv()
+so a bad frame pointer is an error, not a fault. The watchdog prints
+them with kernel symbols; a thread that did not answer (the signal
+blocked, asleep in the host) gets its /proc/.../syscall line instead.
+Kernel text is named with kallsyms; init text (below _stext on UML,
+where kallsyms would fall through to the module lookup and its RCU)
+and libc stay numbers, marked "(init)" for the former. The spawner is
+named too. The dump signal is left unblocked in the cohost handlers,
+the IPI handler and the test lenders (os_cohost_lend(), the pool),
+which block everything else while a borrower has their CPU, and in a
+borrower's threads while the watchdog is on, so a thread waiting or
+spinning there still answers. "irqs off at" is the last site
+that turned interrupts off on that CPU, noted by block_signals() and
+um_set_signals() only while the watchdog is on (one load otherwise).
+
+Once a minute it prints
+
+  cohost: heartbeat Ts switches N syscalls N faults N borrowers L
+          threads L lost N | cpuN holder ticks N ...
+
+All output goes to host stderr with write(2): the watchdog thread is no
+task and no CPU, so it takes no kernel lock; the two kernel callbacks it
+uses (counters, kallsyms of kernel text) only read and format.
+
+cohost_watchdog_test=N leaves the Nth borrower spawn unanswered: its
+CPU waits in cohost_spawn() with interrupts off for good, the 0034 hang,
+which the watchdog must name.
+
+With cohost_test=20 and ncpus=2 the first lend's spawn stalls CPU 1,
+and 20 s later:
+
+  cohost: watchdog: cpu1 stalled 20s, threads follow
+  cohost: watchdog: cpu1 held by 117/123 idle 0 ticks 150 switches 0
+                    idles 90 irqs off at 0x5000005480(init)
+  cohost: watchdog: thread 117/123 cpu1-thread holds-cpu1 sp 5080803bd0
+                    pc 0xfffff7ed92e4 lr cohost_spawn+0xfc/0x19c bt
+                    os_cohost_lend+0xf4/0x278 ...
+  cohost: watchdog: thread 117/127 spawner no answer, host syscall: 98 ...
+
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -306,6 +306,10 @@
+ 				  unsigned long long *max_ns);
+ extern void os_cohost_kvm_stats(unsigned long *replays, unsigned long *full_drops);
+ extern void os_cohost_unmap_guest(void);
++/* the host watchdog, cohost_watchdog=<s>; symbol and counters only read and format */
++extern int os_cohost_watchdog_start(int secs, int skip, int ncpus,
++				    int (*counters)(char *buf, int len),
++				    int (*symbol)(char *buf, int len, unsigned long addr));
+ /* C2: guest threads, each a host thread of its borrower */
+ extern unsigned long os_cohost_thread_tls_size(void);
+ extern int os_cohost_thread_create(struct os_cohost_home *home, void *entry, void *tls,
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -40,6 +40,8 @@
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
+ #include <linux/ratelimit.h>
++#include <linux/kallsyms.h>
++#include <linux/cpumask.h>
+ #include <asm/sections.h>
+ #include <asm/tlbflush.h>
+ #include <asm/unistd.h>
+@@ -661,3 +663,66 @@
+ 	return 0;
+ }
+ late_initcall(cohost_proc_init);
++
++/*
++ * cohost_watchdog=<s>: a host thread that prints a heartbeat once a
++ * minute and, when a CPU stops for s seconds, where every thread of the
++ * kernel process and every CPU's holder is (os-Linux/cohost.c). Off by
++ * default. cohost_watchdog_test=N leaves the Nth borrower spawn
++ * unanswered, a stall it must catch.
++ */
++static int cohost_watchdog;
++core_param(cohost_watchdog, cohost_watchdog, int, 0444);
++static int cohost_watchdog_test;
++core_param(cohost_watchdog_test, cohost_watchdog_test, int, 0444);
++
++/*
++ * These two run on the watchdog's host thread: no task, no CPU of the
++ * kernel's (current there is whatever CPU 0 runs). So they only read and
++ * format -- no locks, no preempt count, nothing that sleeps. Only kernel
++ * text goes to kallsyms, the one range its lookup takes no lock or RCU
++ * for: anything else would fall through to the module lookup. Init text
++ * is below _stext on UML, outside that range: it stays a number.
++ */
++static int cohost_wd_counters(char *buf, int len)
++{
++	int children = atomic_read(&cohost_stat_children);
++	int threads = atomic_read(&cohost_stat_threads);
++
++	return scnprintf(buf, len, "syscalls %ld faults %ld borrowers %d threads %d lost %d",
++			 atomic_long_read(&cohost_stat_nsys),
++			 atomic_long_read(&cohost_stat_faults),
++			 children - atomic_read(&cohost_stat_reaped),
++			 threads - atomic_read(&cohost_stat_threads_reaped),
++			 atomic_read(&cohost_stat_lost));
++}
++
++static int cohost_wd_symbol(char *buf, int len, unsigned long addr)
++{
++	char sym[KSYM_SYMBOL_LEN];
++
++	if (!is_kernel_text(addr))
++		return scnprintf(buf, len, is_kernel_inittext(addr) ? "%#lx(init)" : "%#lx",
++				 addr);
++	sprint_symbol(sym, addr);
++	return scnprintf(buf, len, "%s", sym);
++}
++
++/* before cohost_test and anything else that forks a borrower (late) */
++static int __init cohost_watchdog_init(void)
++{
++	int err;
++
++	if (cohost_watchdog <= 0)
++		return 0;
++	err = os_cohost_watchdog_start(cohost_watchdog, cohost_watchdog_test,
++				       num_online_cpus(), cohost_wd_counters,
++				       cohost_wd_symbol);
++	if (err)
++		pr_err("cohost: no watchdog, err %d\n", err);
++	else
++		pr_info("cohost: watchdog on, a CPU stalled for %ds is dumped\n",
++			cohost_watchdog);
++	return 0;
++}
++device_initcall(cohost_watchdog_init);
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -29,17 +29,22 @@
+  * caller's cached pid in its pthread structure.
+  */
+ #include <errno.h>
++#include <fcntl.h>
+ #include <link.h>
+ #include <pthread.h>
+ #include <sched.h>
+ #include <signal.h>
++#include <stdarg.h>
+ #include <stddef.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
+ #include <unistd.h>
+ #include <sys/auxv.h>
+ #include <sys/syscall.h>
+ #include <sys/wait.h>
++#include <sys/uio.h>
+ #include <linux/futex.h>
+ #include <sys/mman.h>
+ #include <sys/prctl.h>
+@@ -55,6 +60,7 @@
+ #include <sysdep/faultinfo.h>
+ #include <sysdep/ptrace.h>
+ #include <longjmp.h>
++#include <smp.h>
+ #include "internal.h"
+ 
+ #ifdef __aarch64__
+@@ -105,20 +111,29 @@
+ 	long pid;
+ } sp;
+ static pthread_t spawner;
+-static int spawner_up;
++static int spawner_up, spawner_tid;
++static int wd_skip;		/* cohost_watchdog_test=N */
+ 
+ static void *spawner_main(void *unused)
+ {
+ 	sigset_t all;
+-	int seen = 0;
++	int seen = 0, n = 0;
+ 
+ 	/* Borrowers inherit this mask: no host signal reaches them. */
+ 	sigfillset(&all);
+ 	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, NULL, _NSIG / 8);
++	spawner_tid = syscall(__NR_gettid);	/* for the watchdog */
+ 	for (;;) {
+ 		while (__atomic_load_n(&sp.req, __ATOMIC_ACQUIRE) == seen)
+ 			syscall(__NR_futex, &sp.req, FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0);
+ 		seen = sp.req;
++		/*
++		 * cohost_watchdog_test=N: the Nth request is never answered.
++		 * Its CPU waits in cohost_spawn() with interrupts off for good
++		 * -- the 0034 hang, for the watchdog to catch.
++		 */
++		if (wd_skip && ++n == wd_skip)
++			continue;
+ #ifdef __aarch64__
+ 		sp.pid = cohost_raw_clone(0, sp.stack, NULL, sp.fn, sp.arg);
+ #else
+@@ -233,6 +248,7 @@
+ 	sigfillset(set);
+ 	sigdelset(set, SIGSEGV);
+ 	sigdelset(set, SIGBUS);
++	sigdelset(set, COHOST_WD_SIGNAL);	/* kernel code here may be what hangs */
+ }
+ 
+ /* Set in a borrower process: only it may sync a co-hosted mm. */
+@@ -295,7 +311,9 @@
+ 	int status, err = 0;
+ 
+ 	*done = 0;
++	/* no kernel code here while the borrower has the CPU: the dump runs none */
+ 	sigfillset(&all);
++	sigdelset(&all, COHOST_WD_SIGNAL);
+ 	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, &old, _NSIG / 8);
+ 
+ 	*t_start = mono_ns();
+@@ -384,6 +402,7 @@
+ 	int go, err = 0;
+ 
+ 	sigfillset(&all);
++	sigdelset(&all, COHOST_WD_SIGNAL);
+ 	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, &old, _NSIG / 8);
+ 	pool->cpu = cpu;
+ 	pool->fn = fn;
+@@ -946,6 +965,8 @@
+ 	sigaddset(&set, SIGILL);
+ 	sigaddset(&set, SIGTRAP);
+ 	sigaddset(&set, SIGFPE);
++	if (cohost_wd_on)
++		sigaddset(&set, COHOST_WD_SIGNAL);
+ 	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &set, NULL, _NSIG / 8);
+ 	return 0;
+ }
+@@ -1116,6 +1137,16 @@
+ /* Who runs each CPU: a borrower's home, or NULL for the kernel process. */
+ static struct os_cohost_home *cpu_holder[COHOST_MAX_CPUS];
+ 
++/*
++ * The watchdog's view of each CPU, written only by whoever holds the CPU:
++ * switches, ticks taken, idle sleeps, and where interrupts last went off.
++ * In the image's bss, so the borrowers' counts land here too.
++ */
++static struct wd_cpu {
++	unsigned long switches, ticks, idles, irqoff;
++	int idle;
++} __attribute__((aligned(64))) wd_cpu[COHOST_MAX_CPUS];
++
+ void os_cohost_holder(int cpu, int *pid, int *tid)
+ {
+ 	struct os_cohost_home *h = __atomic_load_n(&cpu_holder[cpu], __ATOMIC_SEQ_CST);
+@@ -1242,6 +1273,7 @@
+ 	struct os_cohost_home *target = to ? to : &cpu_home[cpu];
+ 
+ 	cohost_switch_count++;
++	wd_cpu[cpu].switches++;
+ 	timer_give(cpu);
+ 	if (dead && self_home) {
+ 		cohost_hand(target, you, cpu);
+@@ -1787,6 +1819,8 @@
+ 	 * resets it to the default -- the whole process is killed.
+ 	 */
+ 	sigaddset(&set, SIGSYS);
++	if (cohost_wd_on)
++		sigaddset(&set, COHOST_WD_SIGNAL);
+ 	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &set, NULL, _NSIG / 8);
+ }
+ 
+@@ -1891,3 +1925,360 @@
+ 	/* the last thread of a process does not clear it: the process is gone */
+ 	return syscall(__NR_tgkill, home->pid, home->tid, 0) < 0 && errno == ESRCH;
+ }
++
++/*
++ * The watchdog (cohost_watchdog=<s>, off by default). A hang here is a CPU
++ * that stops: whoever holds it -- a CPU thread of the kernel process or a
++ * borrower's host thread -- waits or spins with interrupts off, and the
++ * rest of the kernel soon waits for that CPU. Nothing inside the kernel
++ * sees it in time, so a host thread of the kernel process looks at each
++ * CPU once a second. A CPU that is not in its idle sleep and has taken no
++ * tick, made no switch and not gone idle for <s> seconds is stalled: the
++ * watchdog then signals every thread of the kernel process and every
++ * CPU's holder, once per stall; each notes where it is (its handler only
++ * stores, it runs on whatever TLS the thread had), and the watchdog prints
++ * that with kernel symbols on host stderr. Once a minute it also prints a
++ * heartbeat. This is what found the 0034 spawn hang.
++ */
++#define WD_HEARTBEAT	60	/* seconds */
++#define WD_SLOTS	64
++#define WD_FRAMES	12
++
++int cohost_wd_on;
++static int wd_secs, wd_ncpus;
++static int (*wd_counters)(char *buf, int len);
++static int (*wd_symbol)(char *buf, int len, unsigned long addr);
++
++/* what a signalled thread noted; shared with the borrowers like wd_cpu */
++static struct wd_slot {
++	int pid, tid, nbt;
++	volatile int done;
++	unsigned long pc, lr, sp, bt[WD_FRAMES];
++} wd_slot[WD_SLOTS];
++static int wd_nslots;
++
++/* os-Linux/smp.c; without SMP there are no CPU threads to name */
++int __attribute__((weak)) os_cpu_tid(int cpu)
++{
++	return 0;
++}
++
++static struct wd_cpu *wd_this_cpu(void)
++{
++	return &wd_cpu[uml_curr_cpu() & (COHOST_MAX_CPUS - 1)];
++}
++
++void cohost_wd_tick(void)
++{
++	wd_this_cpu()->ticks++;
++}
++
++void cohost_wd_idle(int idle)
++{
++	struct wd_cpu *c = wd_this_cpu();
++
++	if (idle)
++		c->idles++;
++	__atomic_store_n(&c->idle, idle, __ATOMIC_RELEASE);
++}
++
++void cohost_wd_irqoff(unsigned long site)
++{
++	wd_this_cpu()->irqoff = site;
++}
++
++#ifdef __aarch64__
++/* A raw syscall: libc's wrapper writes errno, and errno is on TLS. */
++static inline __attribute__((always_inline)) long wd_sys(long nr, long a0, long a1,
++							 long a2, long a3, long a4)
++{
++	register long x8 asm("x8") = nr;
++	register long x0 asm("x0") = a0;
++	register long x1 asm("x1") = a1;
++	register long x2 asm("x2") = a2;
++	register long x3 asm("x3") = a3;
++	register long x4 asm("x4") = a4;
++	register long x5 asm("x5") = 0;
++
++	asm volatile("svc #0" : "+r" (x0) : "r" (x8), "r" (x1), "r" (x2), "r" (x3),
++		     "r" (x4), "r" (x5) : "memory");
++	return x0;
++}
++
++/*
++ * The dump signal. It can land anywhere -- guest code on the guest's TLS
++ * included -- so it uses no TLS, no libc and no kernel code: it stores the
++ * registers and a frame-pointer backtrace, read with process_vm_readv()
++ * so that a bad frame pointer is an error, not a fault.
++ */
++static __attribute__((no_stack_protector)) void
++wd_dump_handler(int sig, siginfo_t *si, void *ctx)
++{
++	ucontext_t *uc = ctx;
++	unsigned long fp = uc->uc_mcontext.regs[29], f[2];
++	struct iovec here = { f, sizeof(f) }, there;
++	struct wd_slot *s;
++	int i = __atomic_fetch_add(&wd_nslots, 1, __ATOMIC_RELAXED);
++
++	if (i >= WD_SLOTS)
++		return;
++	s = &wd_slot[i];
++	s->pid = wd_sys(__NR_getpid, 0, 0, 0, 0, 0);
++	s->tid = wd_sys(__NR_gettid, 0, 0, 0, 0, 0);
++	s->pc = uc->uc_mcontext.pc;
++	s->lr = uc->uc_mcontext.regs[30];
++	s->sp = uc->uc_mcontext.sp;
++	for (i = 0; i < WD_FRAMES && fp && !(fp & 7); i++) {
++		there.iov_base = (void *) fp;
++		there.iov_len = sizeof(f);
++		if (wd_sys(__NR_process_vm_readv, s->pid, (long) &here, 1,
++			   (long) &there, 1) != sizeof(f))
++			break;
++		s->bt[i] = f[1];
++		if (f[0] <= fp)
++			break;
++		fp = f[0];
++	}
++	s->nbt = i;
++	__atomic_store_n(&s->done, 1, __ATOMIC_RELEASE);
++}
++#endif
++
++/* The watchdog's own output: its own TLS and stack, plain libc is fine. */
++static int wd_fmt(char *b, int n, int len, const char *fmt, ...)
++{
++	va_list ap;
++	int k;
++
++	va_start(ap, fmt);
++	k = vsnprintf(b + n, len - n, fmt, ap);
++	va_end(ap);
++	return k < 0 ? n : (n + k < len ? n + k : len - 1);
++}
++
++static int wd_sym(char *b, int n, int len, unsigned long addr)
++{
++	n = wd_fmt(b, n, len, " ");
++	return n + wd_symbol(b + n, len - n, addr);
++}
++
++static void wd_say(char *b, int n)
++{
++	b[n++] = '\n';
++	syscall(__NR_write, 2, b, n);
++}
++
++/* "cpuN" for each CPU whose thread this is, or that it holds now */
++static int wd_names(char *b, int n, int len, int kpid, int pid, int tid)
++{
++	int cpu;
++
++	if (pid == kpid && tid == spawner_tid)
++		n = wd_fmt(b, n, len, " spawner");
++	for (cpu = 0; cpu < wd_ncpus; cpu++) {
++		struct os_cohost_home *h = __atomic_load_n(&cpu_holder[cpu], __ATOMIC_SEQ_CST);
++		int ktid = os_cpu_tid(cpu);
++
++		if (pid == kpid && tid == ktid)
++			n = wd_fmt(b, n, len, " cpu%d-thread", cpu);
++		if (h ? h->pid == pid && h->tid == tid : pid == kpid && tid == ktid)
++			n = wd_fmt(b, n, len, " holds-cpu%d", cpu);
++	}
++	return n;
++}
++
++static void wd_signal(int pid, int tid, int *sent, int *n)
++{
++	if (*n < WD_SLOTS && !syscall(__NR_tgkill, pid, tid, COHOST_WD_SIGNAL)) {
++		sent[2 * *n] = pid;
++		sent[2 * *n + 1] = tid;
++		(*n)++;
++	}
++}
++
++static void wd_dump(int stalled, unsigned long secs)
++{
++	/* only the watchdog thread runs this: static keeps its stack small */
++	static int sent[2 * WD_SLOTS];
++	static char b[2048];
++	int kpid = syscall(__NR_getpid), me = syscall(__NR_gettid);
++	int cpu, fd, n, i, k, nsent = 0, got = 0;
++	struct timespec tenth = { 0, 100000000 };
++
++	n = wd_fmt(b, 0, sizeof(b), "cohost: watchdog: cpu%d stalled %lus, threads follow",
++		   stalled, secs);
++	wd_say(b, n);
++	for (cpu = 0; cpu < wd_ncpus; cpu++) {
++		struct os_cohost_home *h = __atomic_load_n(&cpu_holder[cpu], __ATOMIC_SEQ_CST);
++		struct wd_cpu *c = &wd_cpu[cpu];
++
++		if (h)
++			n = wd_fmt(b, 0, sizeof(b), "cohost: watchdog: cpu%d held by %d/%d",
++				   cpu, h->pid, h->tid);
++		else
++			n = wd_fmt(b, 0, sizeof(b), "cohost: watchdog: cpu%d held by %d/%d",
++				   cpu, kpid, os_cpu_tid(cpu));
++		n = wd_fmt(b, n, sizeof(b), " idle %d ticks %lu switches %lu idles %lu irqs off at",
++			   c->idle, c->ticks, c->switches, c->idles);
++		wd_say(b, wd_sym(b, n, sizeof(b), c->irqoff));
++	}
++
++	memset(wd_slot, 0, sizeof(wd_slot));
++	__atomic_store_n(&wd_nslots, 0, __ATOMIC_RELEASE);
++	/* every thread of the kernel process, read raw: opendir() allocates */
++	fd = open("/proc/self/task", O_RDONLY | O_DIRECTORY);
++	while (fd >= 0 && (k = syscall(__NR_getdents64, fd, b, sizeof(b))) > 0) {
++		for (i = 0; i < k; ) {
++			/* struct linux_dirent64: ino, off, reclen, type, name */
++			unsigned short reclen = *(unsigned short *) (b + i + 16);
++			int tid = atoi(b + i + 19);
++
++			if (tid > 0 && tid != me)
++				wd_signal(kpid, tid, sent, &nsent);
++			i += reclen;
++		}
++	}
++	if (fd >= 0)
++		close(fd);
++	for (cpu = 0; cpu < wd_ncpus; cpu++) {
++		struct os_cohost_home *h = __atomic_load_n(&cpu_holder[cpu], __ATOMIC_SEQ_CST);
++
++		if (h && h->tid)
++			wd_signal(h->pid, h->tid, sent, &nsent);
++	}
++	/* a thread blocked in the host with the signal blocked never answers */
++	for (i = 0; i < 20 && __atomic_load_n(&wd_nslots, __ATOMIC_ACQUIRE) < nsent; i++)
++		nanosleep(&tenth, NULL);
++	nanosleep(&tenth, NULL);
++
++	for (i = 0; i < nsent; i++) {
++		struct wd_slot *s = NULL;
++
++		for (k = 0; k < WD_SLOTS; k++)
++			if (__atomic_load_n(&wd_slot[k].done, __ATOMIC_ACQUIRE) &&
++			    wd_slot[k].pid == sent[2 * i] && wd_slot[k].tid == sent[2 * i + 1])
++				s = &wd_slot[k];
++		n = wd_fmt(b, 0, sizeof(b), "cohost: watchdog: thread %d/%d",
++			   sent[2 * i], sent[2 * i + 1]);
++		n = wd_names(b, n, sizeof(b), kpid, sent[2 * i], sent[2 * i + 1]);
++		if (!s) {
++			/* where the host has it: syscall number, sp, pc */
++			char path[64];
++
++			snprintf(path, sizeof(path), "/proc/%d/task/%d/syscall",
++				 sent[2 * i], sent[2 * i + 1]);
++			n = wd_fmt(b, n, sizeof(b), " no answer, host syscall: ");
++			fd = open(path, O_RDONLY);
++			k = fd >= 0 ? read(fd, b + n, sizeof(b) - n - 2) : -1;
++			if (fd >= 0)
++				close(fd);
++			n += k > 0 ? k - (b[n + k - 1] == '\n') : 0;
++			wd_say(b, n);
++			continue;
++		}
++		got++;
++		n = wd_fmt(b, n, sizeof(b), " sp %lx pc", s->sp);
++		n = wd_sym(b, n, sizeof(b), s->pc);
++		n = wd_fmt(b, n, sizeof(b), " lr");
++		n = wd_sym(b, n, sizeof(b), s->lr);
++		n = wd_fmt(b, n, sizeof(b), " bt");
++		for (k = 0; k < s->nbt; k++)
++			n = wd_sym(b, n, sizeof(b), s->bt[k]);
++		wd_say(b, n);
++	}
++	n = wd_fmt(b, 0, sizeof(b), "cohost: watchdog: %d of %d threads answered", got, nsent);
++	wd_say(b, n);
++}
++
++static void wd_heartbeat(unsigned long t)
++{
++	static char b[1024];
++	int cpu, n;
++
++	n = wd_fmt(b, 0, sizeof(b), "cohost: heartbeat %lus switches %lu ", t,
++		   cohost_switch_count);
++	n += wd_counters(b + n, sizeof(b) - n);
++	for (cpu = 0; cpu < wd_ncpus; cpu++) {
++		struct os_cohost_home *h = __atomic_load_n(&cpu_holder[cpu], __ATOMIC_SEQ_CST);
++
++		if (h)
++			n = wd_fmt(b, n, sizeof(b), " | cpu%d %d/%d", cpu, h->pid, h->tid);
++		else
++			n = wd_fmt(b, n, sizeof(b), " | cpu%d kernel", cpu);
++		n = wd_fmt(b, n, sizeof(b), " ticks %lu", wd_cpu[cpu].ticks);
++	}
++	wd_say(b, n);
++}
++
++static void *wd_main(void *unused)
++{
++	static unsigned long last[COHOST_MAX_CPUS], since[COHOST_MAX_CPUS];
++	unsigned long long t0 = mono_ns();
++	unsigned long now, beat = 0;
++	struct timespec second = { 1, 0 };
++	int cpu, stalled, fired = 0;
++
++	for (;;) {
++		nanosleep(&second, NULL);
++		now = (mono_ns() - t0) / 1000000000ULL;
++		stalled = -1;
++		for (cpu = 0; cpu < wd_ncpus; cpu++) {
++			struct wd_cpu *c = &wd_cpu[cpu];
++			unsigned long p = __atomic_load_n(&c->ticks, __ATOMIC_RELAXED) +
++					  __atomic_load_n(&c->switches, __ATOMIC_RELAXED) +
++					  __atomic_load_n(&c->idles, __ATOMIC_RELAXED);
++
++			if (p != last[cpu] || __atomic_load_n(&c->idle, __ATOMIC_ACQUIRE)) {
++				last[cpu] = p;
++				since[cpu] = now;
++			} else if (now - since[cpu] >= wd_secs && stalled < 0) {
++				stalled = cpu;
++			}
++		}
++		/* once per stall: again only after every CPU moved on */
++		if (stalled >= 0 && !fired)
++			wd_dump(stalled, now - since[stalled]);
++		fired = stalled >= 0;
++		if (now - beat >= WD_HEARTBEAT) {
++			beat = now;
++			wd_heartbeat(now);
++		}
++	}
++	return NULL;
++}
++
++/*
++ * From an initcall, before the first borrower is forked: they inherit the
++ * dump handler. counters and symbol are kernel code that the watchdog
++ * thread calls: they must only read and format, it is no task and no CPU.
++ */
++int os_cohost_watchdog_start(int secs, int skip, int ncpus,
++			     int (*counters)(char *buf, int len),
++			     int (*symbol)(char *buf, int len, unsigned long addr))
++{
++	struct sigaction sa = { };
++	sigset_t all, old;
++	pthread_t t;
++	int err;
++
++	wd_secs = secs;
++	wd_skip = skip;
++	wd_ncpus = ncpus < COHOST_MAX_CPUS ? ncpus : COHOST_MAX_CPUS;
++	wd_counters = counters;
++	wd_symbol = symbol;
++#ifdef __aarch64__
++	sa.sa_sigaction = wd_dump_handler;
++	sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
++	sigfillset(&sa.sa_mask);
++	if (sigaction(COHOST_WD_SIGNAL, &sa, NULL) < 0)
++		return -errno;
++#endif
++	sigfillset(&all);
++	pthread_sigmask(SIG_SETMASK, &all, &old);
++	err = pthread_create(&t, NULL, wd_main, NULL);
++	pthread_sigmask(SIG_SETMASK, &old, NULL);
++	if (err)
++		return -err;
++	__atomic_store_n(&cohost_wd_on, 1, __ATOMIC_RELEASE);
++	return 0;
++}
+diff --git a/arch/um/os-Linux/internal.h b/arch/um/os-Linux/internal.h
+--- a/arch/um/os-Linux/internal.h
++++ b/arch/um/os-Linux/internal.h
+@@ -32,5 +32,18 @@
+  * smp.c
+  */
+ #define IPI_SIGNAL	SIGRTMIN
++int os_cpu_tid(int cpu);
++
++/*
++ * cohost.c: the host watchdog (cohost_watchdog=<s>). While it is off its
++ * hooks cost one load of cohost_wd_on. The dump signal stays unblocked
++ * in every handler that may spin: a thread that never takes it shows
++ * nothing in the dump.
++ */
++#define COHOST_WD_SIGNAL	(SIGRTMIN + 1)
++extern int cohost_wd_on;
++void cohost_wd_tick(void);
++void cohost_wd_idle(int idle);
++void cohost_wd_irqoff(unsigned long site);
+ 
+ #endif /* __UM_OS_LINUX_INTERNAL_H */
+diff --git a/arch/um/os-Linux/signal.c b/arch/um/os-Linux/signal.c
+--- a/arch/um/os-Linux/signal.c
++++ b/arch/um/os-Linux/signal.c
+@@ -136,6 +136,8 @@
+ 		get_regs_from_mc(&regs, mc);
+ 	else
+ 		memset(&regs, 0, sizeof(regs));
++	if (cohost_wd_on)
++		cohost_wd_tick();
+ 	timer_handler(SIGALRM, NULL, &regs);
+ }
+ 
+@@ -313,8 +315,20 @@
+ 	os_local_ipi_enable();
+ }
+ 
++/*
++ * The watchdog's "interrupts went off here", per CPU: a CPU that stops
++ * taking its ticks is most often stuck with them off. Called directly
++ * from the inlined arch_local_irq_*(), so the return address is the site.
++ */
++static inline void note_irqoff(unsigned long site)
++{
++	if (__builtin_expect(cohost_wd_on, 0) && signals_enabled)
++		cohost_wd_irqoff(site);
++}
++
+ void block_signals(void)
+ {
++	note_irqoff((unsigned long) __builtin_return_address(0));
+ 	__block_signals();
+ 	/*
+ 	 * This must return with signals disabled, so this barrier
+@@ -423,9 +437,13 @@
+ 		return enable;
+ 
+ 	ret = signals_enabled;
+-	if (enable)
++	if (enable) {
+ 		unblock_signals();
+-	else block_signals();
++	} else {
++		note_irqoff((unsigned long) __builtin_return_address(0));
++		__block_signals();
++		barrier();
++	}
+ 
+ 	return ret;
+ }
+diff --git a/arch/um/os-Linux/smp.c b/arch/um/os-Linux/smp.c
+--- a/arch/um/os-Linux/smp.c
++++ b/arch/um/os-Linux/smp.c
+@@ -143,6 +143,12 @@
+ 	return err;
+ }
+ 
++/* The kernel process's host thread of a CPU (0: not started), for the watchdog */
++int os_cpu_tid(int cpu)
++{
++	return cpu_tids[cpu];
++}
++
+ /* Taking a CPU: an IPI may have gone to the thread that had it. */
+ void os_ipi_recheck(int cpu)
+ {
+@@ -204,6 +210,8 @@
+ 	};
+ 
+ 	sigfillset(&action.sa_mask);
++	/* a CPU spinning in an IPI handler still answers the watchdog */
++	sigdelset(&action.sa_mask, COHOST_WD_SIGNAL);
+ 
+ 	if (sigaction(IPI_SIGNAL, &action, NULL) < 0)
+ 		panic("%s: sigaction failed, errno = %d", __func__, errno);
+diff --git a/arch/um/os-Linux/time.c b/arch/um/os-Linux/time.c
+--- a/arch/um/os-Linux/time.c
++++ b/arch/um/os-Linux/time.c
+@@ -206,8 +206,14 @@
+ 	 * Because disabling IRQs does not block SIGALRM, it is also
+ 	 * necessary to check for any pending timer alarms.
+ 	 */
+-	if (!uml_need_resched() && !timer_alarm_pending())
++	if (!uml_need_resched() && !timer_alarm_pending()) {
++		/* no ticks while it sleeps here: the watchdog must not call it stuck */
++		if (cohost_wd_on)
++			cohost_wd_idle(1);
+ 		os_poll(1, &wake_signals);
++		if (cohost_wd_on)
++			cohost_wd_idle(0);
++	}
+ 
+ 	/* Restore the signal mask. */
+ 	sigprocmask(SIG_UNBLOCK, &set, NULL);

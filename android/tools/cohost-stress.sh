@@ -3,7 +3,8 @@
 # 虚拟 CPU 个数轮换，每次开机记一行结果；失败、卡住（超时）或有检查项 WRONG 的那次日志留下，通过的删掉。
 # 用法：tools/cohost-stress.sh <UML 内核> <镜像目录> <结果目录> [次数，默认 1000] [CPU 个数轮换，默认 "1 2 3 4"]
 # 环境变量：STRESS=<n>（同时跑几份测试集，默认 2）、TIMEOUT=<秒>（每次开机，默认 1200）、
-#   ARGS="<内核参数>"（加在每次开机的命令行后面，比如调试内核的 cohost_trace=2）、STOP_ON_FAIL=1（第一次不过就停）
+#   ARGS="<内核参数>"（加在每次开机的命令行后面，比如 cohost_watchdog=30：某个 CPU 停住 30 秒就把各线程停在哪打出来，
+#   这行算失败；0045）、STOP_ON_FAIL=1（第一次不过就停）
 # 结果目录里放一个 stop 文件就在当前这次跑完后停。汇总：grep -c ' ok$' <结果目录>/runs.log
 set -u
 KERNEL=$1 IMG=$2 OUT=$3 N=${4:-1000} CPUS=${5:-"1 2 3 4"}
@@ -29,7 +30,7 @@ while [ $i -lt "$N" ] && [ ! -e "$OUT/stop" ]; do
     pt=$(grep -ao "cohost-hello: ptrace: .*(\(ok\|WRONG\))" "$f" | grep -o "(ok)\|(WRONG)")
     c2=$(grep -a "cohost_test:   C2:" "$f" | grep -o "(ok)\|(CHECK)")
     cb=$(grep -a "cohost_test:   C1.8b:" "$f" | grep -o "[0-9]* lost (ok)\|lost (CHECK)\|[0-9]* lost")
-    fl=$(grep -a "| FAIL\|ptrace: FAIL\|(WRONG)\|Kernel panic\|BUG:\|Oops\|to user space (\|cohost: lost pid" "$f" | sed 's/.*| //' | head -5 | tr '\n' ';')
+    fl=$(grep -a "| FAIL\|ptrace: FAIL\|(WRONG)\|Kernel panic\|BUG:\|Oops\|to user space (\|cohost: lost pid\|cohost: watchdog: cpu[0-9]* stalled" "$f" | sed 's/.*| //' | head -5 | tr '\n' ';')
     if grep -aq "cohost: lost pid" "$f"; then
       r=FAIL			# 内核自己的失败杀掉了一个同址进程（0044 的 pr_err），跑没跑完都算失败
     elif [ "$ex" = "exit 42 (ok)" ] && grep -aq "Run /init as init process" "$f" && [ -n "$fl" ]; then
