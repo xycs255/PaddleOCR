@@ -39,21 +39,26 @@ borrower's threads while the watchdog is on, so a thread waiting or
 spinning there still answers. But only one level deep on the kernel
 process's 16 KiB sigaltstacks, where a host frame takes some 4.5 KiB
 (more with SVE): its handlers (signal.c, the IPI's) block the dump
-signal, and only the outermost one -- interrupted off the sigaltstack --
-lets it in again, so a SIGALRM, an IPI nested in it and the dump never
-stack up. The lenders keep it as it was. A borrower's entries run on a
-60 KiB stack and keep it unblocked. "irqs off at" is the last site
-that turned interrupts off on that CPU, noted by block_signals() and
-um_set_signals() only while the watchdog is on (one load otherwise).
+signal, and only the outermost one -- interrupted off the sigaltstack,
+SS_ONSTACK clear in its uc_stack -- lets it in again, so a SIGALRM, an
+IPI nested in it and the dump never stack up. The lenders keep it as it
+was. A borrower's entries run on a 60 KiB stack and keep it unblocked.
+"irqs off at" is the last site that turned interrupts off on that CPU,
+noted by block_signals() and um_set_signals() only while the watchdog
+is on (one load otherwise).
 
 Each CPU is dumped once per stall, again only after it moved on; a
-second CPU that stalls on its own gets a dump of its own. A watchdog
-second that took more than two means the whole host stopped (the app
-frozen, an overloaded VM): every CPU's clock starts again instead of all
-of them looking stalled. cohost_watchdog is at least 10 s: the test
-lenders keep host signals blocked for up to 5 s by design. Off arm64
-there is no dump handler, so the watchdog does not start (-ENOSYS):
-its signal would kill the kernel process.
+second CPU that stalls on its own gets a dump of its own. A one-second
+sleep of the watchdog that took more than two means the whole host
+stopped (the app frozen, an overloaded VM): every CPU's clock moves on
+by the pause instead of all of them looking stalled, that round is
+skipped, and "cohost: watchdog: host paused Ns" is printed (at most once
+a minute). Only the sleep is timed, since a dump itself waits 2 s for
+answers, and at most 3 rounds in a row are skipped, so a host that
+oversleeps every second still finds stalls, late. cohost_watchdog is at
+least 10 s: the test lenders keep host signals blocked for up to 5 s by
+design. Off arm64 there is no dump handler, so the watchdog does not
+start (-ENOSYS): its signal would kill the kernel process.
 
 Once a minute it prints
 
@@ -324,7 +329,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &set, NULL, _NSIG / 8);
  }
  
-@@ -1901,3 +1939,409 @@
+@@ -1901,3 +1939,426 @@
  	/* the last thread of a process does not clear it: the process is gone */
  	return syscall(__NR_tgkill, home->pid, home->tid, 0) < 0 && errno == ESRCH;
  }
@@ -344,6 +349,8 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 + * heartbeat. This is what found the 0034 spawn hang.
 + */
 +#define WD_HEARTBEAT	60	/* seconds */
++#define WD_PAUSE_SKIPS	3	/* host pauses discounted in a row */
++#define WD_PAUSE_SAY	60	/* seconds between "host paused" lines */
 +#define WD_SLOTS	64
 +#define WD_FRAMES	12
 +
@@ -407,10 +414,10 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +{
 +#ifdef __aarch64__
 +	ucontext_t *uc = ctx;
-+	unsigned long base = (unsigned long) uc->uc_stack.ss_sp;
 +	sigset_t set;
 +
-+	if (uc->uc_stack.ss_size && uc->uc_mcontext.sp - base <= uc->uc_stack.ss_size)
++	/* the host's own verdict on the interrupted sp (sas_ss_flags()) */
++	if (uc->uc_stack.ss_flags & SS_ONSTACK)
 +		return;		/* nested: interrupted on the sigaltstack */
 +	sigemptyset(&set);
 +	sigaddset(&set, COHOST_WD_SIGNAL);
@@ -645,27 +652,42 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +{
 +	static unsigned long last[COHOST_MAX_CPUS], since[COHOST_MAX_CPUS];
 +	static char fired[COHOST_MAX_CPUS];
-+	unsigned long long t0 = mono_ns(), prev = t0, t;
-+	unsigned long now, beat = 0;
++	static char b[128];
++	unsigned long long t0 = mono_ns(), s0, t;
++	unsigned long now, beat = 0, said = 0, pause;
 +	struct timespec second = { 1, 0 };
-+	int cpu, stalled;
++	int cpu, stalled, n, skips = 0;
 +
 +	for (;;) {
++		s0 = mono_ns();
 +		nanosleep(&second, NULL);
 +		t = mono_ns();
 +		now = (t - t0) / 1000000000ULL;
 +		/*
-+		 * A second that took more than two: the whole host stopped
-+		 * (the app frozen, an overloaded VM), this thread with the
-+		 * CPUs. They did not stall; their clocks start again.
++		 * A one-second sleep that took more than two: the whole host
++		 * stopped (the app frozen, an overloaded VM), this thread
++		 * with the CPUs. They did not stall for that long: move each
++		 * CPU's clock on by the pause and skip the round, the CPUs
++		 * have had no time to run since. Only the sleep is timed, not
++		 * the round: wd_dump() itself waits 2 s for its answers. And
++		 * only WD_PAUSE_SKIPS rounds in a row: a host so loaded that
++		 * every sleep oversleeps still gets its stalls found, late.
 +		 */
-+		if (t - prev > 2000000000ULL) {
++		if (t - s0 > 2000000000ULL && skips < WD_PAUSE_SKIPS) {
++			pause = (t - s0) / 1000000000ULL - 1;
 +			for (cpu = 0; cpu < wd_ncpus; cpu++)
-+				since[cpu] = now;
-+			prev = t;
++				since[cpu] = since[cpu] + pause < now ? since[cpu] + pause : now;
++			skips++;
++			if (!said || now - said >= WD_PAUSE_SAY) {
++				said = now;
++				n = wd_fmt(b, 0, sizeof(b), "cohost: watchdog: host paused %lus",
++					   pause);
++				wd_say(b, n);
++			}
 +			continue;
 +		}
-+		prev = t;
++		if (t - s0 <= 2000000000ULL)
++			skips = 0;
 +		stalled = -1;
 +		for (cpu = 0; cpu < wd_ncpus; cpu++) {
 +			struct wd_cpu *c = &wd_cpu[cpu];
