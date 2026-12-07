@@ -1,10 +1,11 @@
-/* Test program for the co-hosted run (cohost_test, steps C1.9a, C1.10, C1.8b, C2, C1.9, C2.2, C2.3; 0048, 0049). */
+/* Test program for the co-hosted run (cohost_test, steps C1.9a, C1.10, C1.8b, C2, C1.9, C2.2, C2.3; 0048, 0049, 0050). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/utsname.h>
@@ -1268,6 +1269,286 @@ static int hyg_tests(void)
 }
 
 /*
+ * 0050: a shootdown sent with the page-table lock held. Q, another
+ * process, pages out (A) or breaks copy-on-write in (B) P's memory: the
+ * kernel clears P's PTE under P's page_table_lock and sends an IPI to
+ * every CPU, the one running P's host process drops the page. P meanwhile
+ * keeps going through the way back to user mode (getppid(), faults),
+ * which syncs P's mm under that same lock. Before 0050 P's CPU waited for
+ * the lock with IPIs blocked and Q's CPU for P's: both stopped for good.
+ * The kernel's cohost_shoot_delay_us=200 holds the lock longer before
+ * each IPI, which makes that a certainty rather than a matter of time.
+ */
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+#ifndef SYS_process_madvise
+#define SYS_process_madvise 440
+#endif
+#ifndef MADV_PAGEOUT
+#define MADV_PAGEOUT 21
+#endif
+#define PO_PAGES	64
+#define PO_WORDS	(4096 / sizeof(unsigned long))
+
+struct po {
+	volatile int ready, stop, round, done;
+	volatile unsigned long base;
+	volatile long iters, touches, bad, err;
+};
+
+/* A, P's thread: every page holds its index and how often it was written */
+static void *po_touch(void *arg)
+{
+	struct po *c = arg;
+	long k = 0;
+
+	while (!c->stop) {
+		volatile unsigned long *w = (unsigned long *) (c->base + (k % PO_PAGES) * 4096);
+
+		getppid();
+		if (w[0] != (unsigned long) (k % PO_PAGES))
+			c->bad++;
+		w[1]++;
+		k++;
+	}
+	c->touches = k;
+	return NULL;
+}
+
+/* A, P: a file of its own, MAP_SHARED (no swap here: anonymous memory is not paged out) */
+static int po_a_p(struct po *c)
+{
+	struct timespec d = { 0, 10000000 };
+	unsigned long sum = 0;
+	pthread_t th;
+	char *p;
+	int fd = syscall(SYS_memfd_create, "po", 0), i;
+
+	if (fd < 0 || ftruncate(fd, PO_PAGES * 4096))
+		return 2;
+	p = mmap(NULL, PO_PAGES * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED)
+		return 3;
+	for (i = 0; i < PO_PAGES; i++)
+		((unsigned long *) (p + i * 4096))[0] = i;
+	c->base = (unsigned long) p;
+	if (pthread_create(&th, NULL, po_touch, c))
+		return 4;
+	c->ready = 1;
+	while (!c->stop)
+		nanosleep(&d, NULL);
+	pthread_join(th, NULL);
+	for (i = 0; i < PO_PAGES; i++)
+		sum += ((unsigned long *) (p + i * 4096))[1];
+	return c->bad || sum != (unsigned long) c->touches ? 1 : 0;
+}
+
+/* A, Q: process_madvise(MADV_PAGEOUT) over all of P's file, again and again */
+static int po_a_q(struct po *c, pid_t p)
+{
+	long t0 = now_us();
+	struct iovec iov;
+	int fd;
+
+	while (!c->ready && now_us() - t0 < 10000000)
+		sched_yield();
+	iov.iov_base = (void *) c->base;
+	iov.iov_len = PO_PAGES * 4096;
+	t0 = now_us();
+	while (c->ready && c->iters < 10000 && now_us() - t0 < 20000000) {
+		fd = syscall(SYS_pidfd_open, p, 0);
+		if (fd < 0 || syscall(SYS_process_madvise, fd, &iov, 1, MADV_PAGEOUT, 0) < 0) {
+			c->err = errno;
+			break;
+		}
+		close(fd);
+		c->iters++;
+	}
+	c->stop = 1;
+	return 0;
+}
+
+/*
+ * B, P (one thread): forks C each round, so its pages are copy-on-write,
+ * and spins on getppid() and reads while Q writes them all: each write
+ * copies the page for P. After it P must read Q's values -- not C's,
+ * still in the host mapping if the shootdown had missed -- and C its own.
+ */
+static int po_b_p(struct po *c)
+{
+	unsigned long *p = mmap(NULL, PO_PAGES * 4096, PROT_READ | PROT_WRITE,
+				MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	volatile unsigned long *v;
+	unsigned long s = 0;
+	int r, i, st;
+	pid_t ch;
+
+	if (p == MAP_FAILED)
+		return 3;
+	memset(p, 0, PO_PAGES * 4096);
+	v = p;
+	c->base = (unsigned long) p;
+	c->ready = 1;
+	for (r = 0; !c->stop; r++) {
+		fflush(stdout);
+		ch = fork();
+		if (ch == 0) {
+			struct timespec d = { 0, 1000000 };
+
+			while (c->done != r && !c->stop)
+				nanosleep(&d, NULL);
+			for (i = 0; i < PO_PAGES; i++)
+				if (v[i * PO_WORDS] != (unsigned long) r ||
+				    v[i * PO_WORDS + PO_WORDS - 1] != (unsigned long) r)
+					_exit(1);
+			_exit(0);
+		}
+		if (ch < 0)
+			return 5;
+		__atomic_store_n(&c->round, r, __ATOMIC_RELEASE);
+		while (__atomic_load_n(&c->done, __ATOMIC_ACQUIRE) != r && !c->stop) {
+			getppid();
+			for (i = 0; i < PO_PAGES; i++)
+				s += v[i * PO_WORDS];
+		}
+		if (__atomic_load_n(&c->done, __ATOMIC_ACQUIRE) == r)
+			for (i = 0; i < PO_PAGES; i++)
+				if (v[i * PO_WORDS] != (unsigned long) r + 1 ||
+				    v[i * PO_WORDS + PO_WORDS - 1] != (unsigned long) r + 1)
+					c->bad++;
+		st = child_status(ch);
+		if (!WIFEXITED(st) || WEXITSTATUS(st))
+			c->bad++;
+	}
+	c->touches = s;		/* keep the reads */
+	return c->bad ? 1 : 0;
+}
+
+/* B, Q: process_vm_writev() of round r + 1 over all of P's pages */
+static int po_b_q(struct po *c, pid_t p)
+{
+	static unsigned long buf[PO_PAGES * PO_WORDS];
+	long t0 = now_us();
+	struct iovec l = { buf, sizeof(buf) }, rv;
+	int r;
+	size_t i;
+
+	while (!c->ready && now_us() - t0 < 10000000)
+		sched_yield();
+	rv.iov_base = (void *) c->base;
+	rv.iov_len = sizeof(buf);
+	t0 = now_us();
+	for (r = 0; c->ready && r < 300 && now_us() - t0 < 15000000; r++) {
+		while (__atomic_load_n(&c->round, __ATOMIC_ACQUIRE) != r && now_us() - t0 < 15000000)
+			sched_yield();
+		if (c->round != r)
+			break;
+		for (i = 0; i < PO_PAGES * PO_WORDS; i++)
+			buf[i] = r + 1;
+		if (syscall(SYS_process_vm_writev, p, &l, 1, &rv, 1, 0) != (long) sizeof(buf)) {
+			c->err = errno ? errno : -1;
+			break;
+		}
+		c->iters++;
+		__atomic_store_n(&c->done, r, __ATOMIC_RELEASE);
+	}
+	c->stop = 1;
+	return 0;
+}
+
+/*
+ * "shootdowns S shot H irqoff I" from /proc/cohost, mounting proc if need
+ * be; 1 if found, 3 if this process is listed there too (co-hosted)
+ */
+static int po_stat(long v[3])
+{
+	const char *dir = "/cohost-po-proc";
+	char path[64], line[160];
+	int mounted = 0, found = 0;
+	FILE *f;
+
+	f = fopen("/proc/cohost", "r");
+	if (!f) {
+		mkdir(dir, 0755);
+		if (mount("proc", dir, "proc", 0, NULL) == 0)
+			mounted = 1;
+		snprintf(path, sizeof(path), "%s/cohost", dir);
+		f = fopen(path, "r");
+	}
+	while (f && fgets(line, sizeof(line), f)) {
+		int pid;
+
+		if (sscanf(line, "user_drops %*d shootdowns %ld shot %ld irqoff %ld",
+			   &v[0], &v[1], &v[2]) == 3)
+			found |= 1;
+		if (sscanf(line, "task %d ", &pid) == 1 && pid == getpid())
+			found |= 2;
+	}
+	if (f)
+		fclose(f);
+	if (mounted)
+		umount(dir);
+	rmdir(dir);
+	return found;
+}
+
+/* P, then Q; Q stops P. The status of each: 0 ok, 1 data wrong, more: no test */
+static void po_pair(int variant, struct po *c, int *sp, int *sq)
+{
+	pid_t p, q;
+
+	memset(c, 0, sizeof(*c));
+	c->round = c->done = -1;
+	fflush(stdout);
+	p = fork();
+	if (p == 0) {
+		alarm(120);
+		_exit(variant ? po_b_p(c) : po_a_p(c));
+	}
+	q = p > 0 ? fork() : -1;
+	if (q == 0) {
+		alarm(120);
+		_exit(variant ? po_b_q(c, p) : po_a_q(c, p));
+	}
+	if (q < 0)
+		c->stop = 1;
+	*sp = p > 0 ? child_status(p) : -1;
+	*sq = q > 0 ? child_status(q) : -1;
+}
+
+static int po_tests(void)
+{
+	struct po *c = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	long v0[3] = { 0 }, v1[3] = { 0 }, a_it, a_err, a_bad, b_it, b_err, b_bad;
+	int pa, qa, pb, qb, st0, st1, ncpu = sysconf(_SC_NPROCESSORS_ONLN), ok;
+
+	if (c == MAP_FAILED)
+		return 1;
+	st0 = po_stat(v0);
+	po_pair(0, c, &pa, &qa);
+	a_it = c->iters, a_err = c->err, a_bad = c->bad;
+	po_pair(1, c, &pb, &qb);
+	b_it = c->iters, b_err = c->err, b_bad = c->bad;
+	st1 = po_stat(v1);
+	munmap(c, 4096);
+	ok = WIFEXITED(pa) && !WEXITSTATUS(pa) && WIFEXITED(qa) && !WEXITSTATUS(qa) &&
+	     WIFEXITED(pb) && !WEXITSTATUS(pb) && WIFEXITED(qb) && !WEXITSTATUS(qb) &&
+	     !a_err && !b_err && a_it > 0 && b_it > 0;
+	/* co-hosted on more than one CPU: P's CPU must have been shot at least once */
+	if (ok && (st0 & st1 & 3) == 3 && ncpu > 1 && v1[1] == v0[1])
+		ok = 0;
+	printf("cohost-hello: pageout: A %ld pageouts by another process, P %s (%#x/%#x, err %ld, bad %ld); "
+	       "B %ld copy-on-write rounds, P %s (%#x/%#x, err %ld, bad %ld); %d cpus, "
+	       "shootdowns +%ld shot +%ld irqoff +%ld (%s)\n",
+	       a_it, WIFEXITED(pa) && !WEXITSTATUS(pa) ? "ok" : "bad", pa, qa, a_err, a_bad,
+	       b_it, WIFEXITED(pb) && !WEXITSTATUS(pb) ? "ok" : "bad", pb, qb, b_err, b_bad, ncpu,
+	       v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2], ok ? "ok" : "WRONG");
+	fflush(stdout);
+	return !ok;
+}
+
+/*
  * C1.9: busybox sh, co-hosted, runs the test suite (cohost-sh.sh): pipes,
  * subshells, jobs, signals, files, exec -- every command a co-hosted
  * process of its own. Its output goes to the same stdout.
@@ -1395,6 +1676,8 @@ int main(int argc, char **argv)
 		return fp_tests() ? 43 : 42;	/* 0048's items alone */
 	if (argc > 1 && !strcmp(argv[1], "hyg"))
 		return hyg_tests() ? 43 : 42;	/* 0049's items alone */
+	if (argc > 1 && !strcmp(argv[1], "pageout"))
+		return po_tests() ? 43 : 42;	/* 0050's items alone */
 	if (argc > 2 && !strcmp(argv[1], "vdso"))
 		return vdso_test(argv[2]);
 	if (argc > 1 && !strcmp(argv[1], "segv")) {
@@ -1458,8 +1741,8 @@ int main(int argc, char **argv)
 	}
 	{
 		int f = fork_tests(), t = thread_tests(), sd = shootdown_tests(), p = ptrace_tests(),
-		    fp = fp_tests(), hy = hyg_tests(), b = busybox_tests();
+		    fp = fp_tests(), hy = hyg_tests(), po = po_tests(), b = busybox_tests();
 
-		return f || t || sd || p || fp || hy || b ? 43 : 42;
+		return f || t || sd || p || fp || hy || po || b ? 43 : 42;
 	}
 }
