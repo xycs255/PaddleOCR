@@ -798,6 +798,53 @@ static int busybox_tests(void)
 	return bad;
 }
 
+/*
+ * C3 (0044): this task's syscalls so far, from its line in /proc/cohost
+ * (proc mounted at the given place: nothing mounts /proc this early);
+ * -1 if it is not listed.
+ */
+static long cohost_syscalls(const char *path)
+{
+	char line[256];
+	long n = -1, v;
+	int pid;
+	FILE *f = fopen(path, "r");
+
+	if (!f)
+		return -1;
+	while (n < 0 && fgets(line, sizeof(line), f))
+		if (sscanf(line, "task %d %*d %*d %*d %*d %ld", &pid, &v) == 2 && pid == getpid())
+			n = v;
+	fclose(f);
+	return n;
+}
+
+/*
+ * C3 (0044), run by cohost-sh.sh: clock_gettime() comes from the vDSO and
+ * does not enter the kernel, co-hosted as in classic -- 10,000 calls are
+ * fewer than 100 syscalls (reading the file is a few).
+ */
+static int vdso_test(const char *path)
+{
+	struct timespec ts;
+	long n0 = cohost_syscalls(path), n1;
+	int i;
+
+	for (i = 0; i < 10000; i++)
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+	n1 = cohost_syscalls(path);
+	if (n0 < 0 || n1 < 0) {
+		printf("not listed in %s\n", path);
+		return 1;
+	}
+	if (n1 - n0 >= 100) {
+		printf("%ld syscalls for 10000 clock_gettime\n", n1 - n0);
+		return 1;
+	}
+	printf("ok\n");
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	struct utsname u;
@@ -814,6 +861,8 @@ int main(int argc, char **argv)
 		fflush(stdout);
 		return 7;
 	}
+	if (argc > 2 && !strcmp(argv[1], "vdso"))
+		return vdso_test(argv[2]);
 	if (argc > 1 && !strcmp(argv[1], "segv")) {
 		/* C1.9: exec'd by busybox sh, which should see 128 + SIGSEGV */
 		*(volatile int *) 0 = 1;

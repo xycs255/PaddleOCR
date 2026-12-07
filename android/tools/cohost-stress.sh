@@ -11,6 +11,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$OUT"
 cp "$KERNEL" "$OUT/linux"		# 跑的过程中重新编内核不影响这一轮
 L="$OUT/runs.log"
+# log_buf_len：cohost_test 在控制台注册之前跑完，这期间的输出全在 printk 缓冲区里（默认 16 KiB，
+# 早的会被挤掉，0044 的「cohost: lost pid」行也在其中）：放大到 1 MiB，日志才完整
 i=0
 while [ $i -lt "$N" ] && [ ! -e "$OUT/stop" ]; do
   for c in $CPUS; do
@@ -20,15 +22,17 @@ while [ $i -lt "$N" ] && [ ! -e "$OUT/stop" ]; do
     t0=$(date +%s)
     STRESS="${STRESS:-2}" STOP_AT="Run /init as init process|Kernel panic" \
       "$HERE/qemu-test.sh" "$OUT/linux" "$IMG" "$f" "${TIMEOUT:-1200}" \
-      kimage=shared cohost_layout=1 cohost_test=20 cohost_exec=2 ncpus=$c ${ARGS:-} > "$OUT/qemu-test.out" 2>&1
+      kimage=shared cohost_layout=1 cohost_test=20 cohost_exec=2 ncpus=$c log_buf_len=1M ${ARGS:-} > "$OUT/qemu-test.out" 2>&1
     t=$(( $(date +%s) - t0 ))
     ex=$(grep -ao "co-hosted in host pid [0-9]*: exit [0-9]* ([a-zA-Z]*)" "$f" | sed 's/.*: //')
     bb=$(grep -ao "busybox sh: [0-9a-z ]* exited [-0-9,]* after [0-9]* ms" "$f" | sed 's/.*exited //')
     pt=$(grep -ao "cohost-hello: ptrace: .*(\(ok\|WRONG\))" "$f" | grep -o "(ok)\|(WRONG)")
     c2=$(grep -a "cohost_test:   C2:" "$f" | grep -o "(ok)\|(CHECK)")
     cb=$(grep -a "cohost_test:   C1.8b:" "$f" | grep -o "[0-9]* lost (ok)\|lost (CHECK)\|[0-9]* lost")
-    fl=$(grep -a "| FAIL\|ptrace: FAIL\|(WRONG)\|Kernel panic\|BUG:\|Oops\|to user space (" "$f" | sed 's/.*| //' | head -5 | tr '\n' ';')
-    if [ "$ex" = "exit 42 (ok)" ] && grep -aq "Run /init as init process" "$f" && [ -n "$fl" ]; then
+    fl=$(grep -a "| FAIL\|ptrace: FAIL\|(WRONG)\|Kernel panic\|BUG:\|Oops\|to user space (\|cohost: lost pid" "$f" | sed 's/.*| //' | head -5 | tr '\n' ';')
+    if grep -aq "cohost: lost pid" "$f"; then
+      r=FAIL			# 内核自己的失败杀掉了一个同址进程（0044 的 pr_err），跑没跑完都算失败
+    elif [ "$ex" = "exit 42 (ok)" ] && grep -aq "Run /init as init process" "$f" && [ -n "$fl" ]; then
       r=WRONG			# 跑完了，但有一项检查不对（比如 C1.10b 读到旧内容）：日志留着
     elif [ "$ex" = "exit 42 (ok)" ] && grep -aq "Run /init as init process" "$f"; then
       r=ok; rm -f "$f"
