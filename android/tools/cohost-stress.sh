@@ -27,7 +27,7 @@ while [ $i -lt "$N" ] && [ ! -e "$OUT/stop" ]; do
     pt=$(grep -ao "cohost-hello: ptrace: .*(\(ok\|WRONG\))" "$f" | grep -o "(ok)\|(WRONG)")
     c2=$(grep -a "cohost_test:   C2:" "$f" | grep -o "(ok)\|(CHECK)")
     cb=$(grep -a "cohost_test:   C1.8b:" "$f" | grep -o "[0-9]* lost (ok)\|lost (CHECK)\|[0-9]* lost")
-    fl=$(grep -a "| FAIL\|ptrace: FAIL\|(WRONG)\|Kernel panic\|BUG:\|Oops" "$f" | sed 's/.*| //' | head -5 | tr '\n' ';')
+    fl=$(grep -a "| FAIL\|ptrace: FAIL\|(WRONG)\|Kernel panic\|BUG:\|Oops\|to user space (" "$f" | sed 's/.*| //' | head -5 | tr '\n' ';')
     if [ "$ex" = "exit 42 (ok)" ] && grep -aq "Run /init as init process" "$f" && [ -n "$fl" ]; then
       r=WRONG			# 跑完了，但有一项检查不对（比如 C1.10b 读到旧内容）：日志留着
     elif [ "$ex" = "exit 42 (ok)" ] && grep -aq "Run /init as init process" "$f"; then
