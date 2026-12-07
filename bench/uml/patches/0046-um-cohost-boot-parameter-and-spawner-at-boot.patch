@@ -1,0 +1,373 @@
+Subject: [PATCH] um/cohost: cohost= boot parameter and the spawner at boot
+
+Until now only the boot test (cohost_test) ran anything co-hosted, and
+it was what started the spawner, the host thread that forks borrowers.
+A real boot needs to say which programs run co-hosted, and the kernel
+needs the spawner up before the first of them execs (C3 entry#1 and
+validation#0). This adds the first half: the parameter, its checks and
+the spawner. No task switches mode yet; 0047 does that at exec.
+
+  cohost=off|all|init|<path-or-basename>[,...]
+
+"off" (the default) is the classic kernel. "all" is every program.
+"init" is pid 1's first exec only (vinit, or ksuinit before it). Up to
+16 other entries name executables: one with a '/' is the full d_path()
+of the new mm's exe_file, one without its basename. The 15-character
+comm is never used: many HALs share "android.hardwar". The list widens
+one program at a time on the same kernel binary.
+cohost_policy_match() answers for the program current has just exec'd;
+0047 calls it from arch_setup_new_exec().
+
+The parameter is read in linux_main() and checked in an early initcall,
+long before the first exec. Unless the kernel was built with SMP and
+runs with kimage=shared, cohost_layout=1 (with a layout that fits) and
+seccomp userspace -- what every borrower stands on -- it warns and the
+kernel stays classic:
+
+  cohost: cohost=all needs kimage=shared, policy off
+
+A malformed list (empty entries, more than 16, off or all mixed with
+others) is refused the same way. Otherwise the initcall starts the
+spawner and says so:
+
+  cohost: policy /system/bin/servicemanager, spawner tid N
+
+and /proc/cohost gains a "policy" line. Small getters let cohost.c see
+kimage=shared (physmem.c) and cohost_layout (um_arch.c).
+os_cohost_init() was already a no-op when the spawner is up, so
+cohost_test, which calls it from a late initcall, coexists with
+cohost=. It now waits for the spawner's tid, for the banner and so that
+the watchdog can tell the spawner from the start.
+
+With cohost=off nothing changes; with a policy that matches nothing the
+only difference is one idle spawner thread in the kernel process.
+
+Test (cloud):
+- classic Android boot up to "starting service 'zygote'" with
+  kimage=shared cohost_layout=1 and cohost=/system/bin/nomatch, against
+  two with cohost=off (same binary, the T2 reference): the banner, and
+  from ueventd on every milestone within 9% of the classic mean (zygote
+  at 537 s against 569 and 599 s). The first 20 s of init vary by up to
+  27% between the two classic runs alone; nomatch lies inside them.
+- cohost=all without kimage=shared: the warning, policy off;
+- cohost_test=20 cohost_exec=2 stress boots at ncpus 2 and 4: ok; one
+  more at ncpus 3 with cohost=/system/bin/nomatch beside cohost_test:
+  exit 42, 33/33 twice, ptrace, C2 and C1.8b ok;
+- classic vinit selftest of /cohost-hello with cohost=off and with
+  cohost=/system/bin/nomatch: selftest exit 42 both times, 0 host
+  processes left mapping the physmem file.
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -102,4 +102,15 @@
+ extern int cohost_thread_create(struct task_struct *p);
+ extern void __noreturn cohost_thread_start(void);
+ 
++/*
++ * cohost=off|all|init|<path-or-basename>[,...]: which programs run
++ * co-hosted. True if the program current has just exec'd is one of them.
++ * Called once per exec, after the point of no return (exe_file is the
++ * new program): "init" matches pid 1's first exec only.
++ */
++extern bool cohost_policy_match(void);
++/* what cohost= needs: physmem.c (kimage=shared), um_arch.c (cohost_layout=1) */
++extern bool kimage_is_shared(void);
++extern bool cohost_layout_is_on(void);
++
+ #endif
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -223,6 +223,7 @@
+ extern int os_cohost_pool_start(struct os_cohost_pool *pool, void *stack_top);
+ extern int os_cohost_pool_lend(struct os_cohost_pool *pool, int cpu, int (*fn)(void *), void *arg);
+ extern int os_cohost_init(void);
++extern int os_cohost_spawner_tid(void);
+ extern int os_cohost_trap_setup(unsigned long guest_top,
+ 			 long (*kernel)(long, long, long, long, long, long, long));
+ extern int os_cohost_map(unsigned long addr, int fd, unsigned long long off,
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -42,10 +42,15 @@
+ #include <linux/ratelimit.h>
+ #include <linux/kallsyms.h>
+ #include <linux/cpumask.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/dcache.h>
++#include <linux/string.h>
+ #include <asm/sections.h>
+ #include <asm/tlbflush.h>
+ #include <asm/unistd.h>
+ #include <asm/cohost.h>
++#include <init.h>
+ #include <mem.h>
+ #include <kern_util.h>
+ #include <skas.h>
+@@ -647,6 +652,158 @@
+ }
+ 
+ /*
++ * cohost=off|all|init|<path-or-basename>[,...]: which programs run
++ * co-hosted (android/docs/c3-plan.md, 0046-0047). Widening the set is a
++ * command-line change on the same kernel binary, one program at a time.
++ *
++ * A program is named by its executable: an entry with a '/' is the full
++ * path of exe_file as d_path() gives it (the task's own root, so after
++ * init's switch_root it is /system/bin/...), one without is its basename.
++ * Never the comm: it is cut to 15 characters, and many HALs share
++ * "android.hardwar". "init" is pid 1's first exec (vinit, or ksuinit
++ * before it), "all" everything, "off" nothing: the classic kernel.
++ *
++ * Read from the host's argv in linux_main(), before there is a console;
++ * checked and acted on in an early initcall, long before the first exec.
++ */
++#define COHOST_POLICY_MAX	16
++static char cohost_policy_arg[256];
++static char cohost_policy_buf[256];
++static const char *cohost_policy_list[COHOST_POLICY_MAX];
++static int cohost_policy_n;
++static bool cohost_policy_all, cohost_policy_init, cohost_policy_long;
++static bool cohost_policy_on;	/* checked and the spawner is up */
++static bool cohost_init_execed;	/* pid 1's first exec is behind it */
++
++static int __init cohost_policy_setup(char *line, int *add)
++{
++	*add = 0;
++	/* too long: refused in the initcall, where the warning can be seen */
++	cohost_policy_long = strscpy(cohost_policy_arg, line, sizeof(cohost_policy_arg)) < 0;
++	return 0;
++}
++__uml_setup("cohost=", cohost_policy_setup,
++"cohost=off|all|init|<path-or-basename>[,...]\n"
++"    Run these programs co-hosted, each in a host process of its own that\n"
++"    also maps the kernel: \"all\", pid 1's first exec (\"init\"), or up to\n"
++"    16 executables by full path or by basename. Needs kimage=shared,\n"
++"    cohost_layout=1, SMP and seccomp userspace; without them a warning,\n"
++"    and the kernel stays classic. Default: off.\n\n");
++
++/* Split the list; NULL if it is fine, else what is wrong with it. */
++static const char * __init cohost_policy_parse(void)
++{
++	char *rest = cohost_policy_buf, *e;
++
++	if (cohost_policy_long)
++		return "is too long";
++	strscpy(cohost_policy_buf, cohost_policy_arg, sizeof(cohost_policy_buf));
++	while ((e = strsep(&rest, ","))) {
++		if (!*e)
++			return "has an empty entry";
++		if (!strcmp(e, "off") || !strcmp(e, "all")) {
++			/* alone or not at all: a list with "off" in it means what? */
++			if (cohost_policy_n || cohost_policy_init || rest)
++				return "mixes off or all with other entries";
++			cohost_policy_all = e[1] == 'l';
++			return NULL;
++		}
++		if (!strcmp(e, "init")) {
++			cohost_policy_init = true;
++			continue;
++		}
++		if (cohost_policy_n == COHOST_POLICY_MAX)
++			return "has more than 16 entries";
++		cohost_policy_list[cohost_policy_n++] = e;
++	}
++	return NULL;
++}
++
++/*
++ * Before the first exec, and before smp_init() starts the other CPUs:
++ * the spawner is the first thread the kernel process gets for co-hosting,
++ * an idle one until a task asks it for a borrower (0047). cohost_test
++ * starts it too if it is not up yet, so the two coexist.
++ */
++static int __init cohost_policy_start(void)
++{
++	const char *why;
++	int err;
++
++	if (!cohost_policy_arg[0] || !strcmp(cohost_policy_arg, "off"))
++		return 0;
++	why = cohost_policy_parse();
++	if (!why && !cohost_policy_all && !cohost_policy_init && !cohost_policy_n)
++		why = "names nothing";
++	if (why) {
++		pr_warn("cohost: cohost=%s %s, policy off\n", cohost_policy_arg, why);
++		return 0;
++	}
++	/* What a borrower stands on. Each missing one would fail later, in a borrower. */
++	if (!IS_ENABLED(CONFIG_SMP))
++		why = "a kernel built with CONFIG_SMP";
++	else if (!kimage_is_shared())
++		why = "kimage=shared";
++	else if (!cohost_layout_is_on())
++		why = "cohost_layout=1 (and a layout that fits)";
++	else if (!using_seccomp)
++		why = "seccomp userspace";
++	if (why) {
++		pr_warn("cohost: cohost=%s needs %s, policy off\n", cohost_policy_arg, why);
++		return 0;
++	}
++	err = os_cohost_init();
++	if (err) {
++		pr_err("cohost: no spawner thread, err %d, policy off\n", err);
++		return 0;
++	}
++	cohost_policy_on = true;
++	pr_info("cohost: policy %s, spawner tid %d\n", cohost_policy_arg,
++		os_cohost_spawner_tid());
++	return 0;
++}
++early_initcall(cohost_policy_start);
++
++/*
++ * The program current has just exec'd (exe_file is set): one of cohost=?
++ * Once per exec, after the point of no return, in process context.
++ */
++bool cohost_policy_match(void)
++{
++	bool first_init = false, hit = false;
++	struct file *exe;
++	char *buf, *path;
++	const char *base;
++	int i;
++
++	if (!cohost_policy_on)
++		return false;
++	if (is_global_init(current) && !cohost_init_execed) {
++		cohost_init_execed = true;
++		first_init = true;
++	}
++	if (cohost_policy_all || (first_init && cohost_policy_init))
++		return true;
++	if (!cohost_policy_n || !current->mm)
++		return false;
++	exe = get_mm_exe_file(current->mm);
++	if (!exe)
++		return false;
++	buf = kmalloc(PATH_MAX, GFP_KERNEL);
++	path = buf ? d_path(&exe->f_path, buf, PATH_MAX) : ERR_PTR(-ENOMEM);
++	if (!IS_ERR(path)) {
++		base = strrchr(path, '/');
++		base = base ? base + 1 : path;
++		for (i = 0; i < cohost_policy_n && !hit; i++)
++			hit = !strcmp(cohost_policy_list[i],
++				      strchr(cohost_policy_list[i], '/') ? path : base);
++	}
++	kfree(buf);
++	fput(exe);
++	return hit;
++}
++
++/*
+  * /proc/cohost: the counters, then each co-hosted task -- every task with
+  * a home -- with the host thread it runs in. A task's home lives until
+  * the task is freed (arch_release_task_struct(), after a grace period), so
+@@ -656,6 +813,7 @@
+ {
+ 	struct task_struct *p, *t;
+ 
++	seq_printf(m, "policy %s\n", cohost_policy_on ? cohost_policy_arg : "off");
+ 	cohost_stat_show(m, "");
+ 	seq_puts(m, "tasks: pid tgid host_pid host_tid cpu syscalls comm\n");
+ 	rcu_read_lock();
+diff --git a/arch/um/kernel/physmem.c b/arch/um/kernel/physmem.c
+--- a/arch/um/kernel/physmem.c
++++ b/arch/um/kernel/physmem.c
+@@ -7,6 +7,7 @@
+ #include <linux/memblock.h>
+ #include <linux/mm.h>
+ #include <linux/pfn.h>
++#include <asm/cohost.h>
+ #include <asm/page.h>
+ #include <asm/sections.h>
+ #include <as-layout.h>
+@@ -44,6 +45,12 @@
+ "    MAP_SHARED at the same address, so other host processes can map the\n"
+ "    same kernel (co-hosted mode groundwork). Default: private.\n\n");
+ 
++/* cohost=: a borrower maps the kernel from the physmem file, so it needs this */
++bool kimage_is_shared(void)
++{
++	return kimage_shared;
++}
++
+ /*
+  * Called from linux_main() on the host stack, before anything runs on
+  * init_task's stack inside the image; see os_share_image() for why that
+diff --git a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
+--- a/arch/um/kernel/um_arch.c
++++ b/arch/um/kernel/um_arch.c
+@@ -21,6 +21,7 @@
+ #include <linux/random.h>
+ #include <linux/smp-internal.h>
+ 
++#include <asm/cohost.h>
+ #include <asm/processor.h>
+ #include <asm/sections.h>
+ #include <asm/setup.h>
+@@ -310,6 +311,15 @@
+ "    area inside the kernel region, so that a host process can map the\n"
+ "    kernel and a guest at the same time (co-hosted mode). Default: 0.\n\n");
+ 
++/*
++ * cohost=: a co-hosted guest and the kernel share one address space. Read
++ * after linux_main(), which turns the layout off again if it does not fit.
++ */
++bool cohost_layout_is_on(void)
++{
++	return cohost_layout_on;
++}
++
+ unsigned long brk_start;
+ 
+ #define MIN_VMALLOC (32 * 1024 * 1024)
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -122,7 +122,7 @@
+ 	/* Borrowers inherit this mask: no host signal reaches them. */
+ 	sigfillset(&all);
+ 	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, NULL, _NSIG / 8);
+-	spawner_tid = syscall(__NR_gettid);	/* for the watchdog */
++	__atomic_store_n(&spawner_tid, syscall(__NR_gettid), __ATOMIC_RELEASE);
+ 	for (;;) {
+ 		while (__atomic_load_n(&sp.req, __ATOMIC_ACQUIRE) == seen)
+ 			syscall(__NR_futex, &sp.req, FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0);
+@@ -145,7 +145,11 @@
+ 	return NULL;
+ }
+ 
+-/* Process context, interrupts enabled: pthread_create allocates. */
++/*
++ * Process context, interrupts enabled: pthread_create allocates. Called
++ * by cohost= at boot and by cohost_test, either or both, one after the
++ * other (initcalls): only the first starts the spawner.
++ */
+ int os_cohost_init(void)
+ {
+ 	sigset_t all, old;
+@@ -163,10 +167,22 @@
+ 	pthread_sigmask(SIG_SETMASK, &old, NULL);
+ 	if (err)
+ 		return -err;
++	/*
++	 * Wait for its tid: the boot banner names it, and the watchdog
++	 * tells it from the CPU threads by it. A few host scheduling
++	 * rounds, once.
++	 */
++	while (!__atomic_load_n(&spawner_tid, __ATOMIC_ACQUIRE))
++		syscall(__NR_sched_yield);
+ 	spawner_up = 1;
+ 	return 0;
+ }
+ 
++int os_cohost_spawner_tid(void)
++{
++	return __atomic_load_n(&spawner_tid, __ATOMIC_ACQUIRE);
++}
++
+ /*
+  * One request at a time: sp has a single slot. Callers are the kernel
+  * process's CPU threads, with interrupts off, and two of them can ask at
