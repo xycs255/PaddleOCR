@@ -45,6 +45,9 @@ R="$HERE/.work/vinitroot-bionic"; rm -rf "$R" && mkdir -p "$R"
 # 同址模式整程序测试用的小程序（cohost_test 的 C1.9a / C1.10 段，启动参数 cohost_exec=2 时才运行）。
 # 和云端测试同一个编法：静态 glibc。
 clang --target=aarch64-linux-gnu -static -O2 -fuse-ld=lld -s -o "$R/cohost-hello" "$HERE/cohost/cohost-hello.c"
+# T3（cohost-hello 的 android 项会 exec 它）：Android 用到的原语。只放静态的一份，动态的那份要 /lib 里的 glibc，
+# 没有它时打印「no cohost-android-dyn, dynamic skipped」
+clang --target=aarch64-linux-gnu -static -O2 -fuse-ld=lld -s -o "$R/cohost-android" "$HERE/cohost/cohost-android.c"
 # C1.9：它最后用 busybox sh 跑 cohost/cohost-sh.sh（busybox 是 Debian 的 busybox-static，bench/uml/build.sh 下载的那个）
 mkdir -p "$R/cohost" && cp "${BUSYBOX:-$HERE/../bench/uml/.work/busybox}" "$R/cohost/busybox" && cp "$HERE/cohost/cohost-sh.sh" "$R/cohost/"
 (cd "$R" && find . -mindepth 1 | cpio -o -H newc --owner=0:0 2>/dev/null) > "$APP/assets/vinit.cpio"

@@ -289,6 +289,13 @@ C1 剩下的部分按这个顺序做（v77 调整：**先把功能做全、做�
    另外：同址代码全在测试文件里、依赖测试的全局变量，没有正式开关；混合模式（普通进程 exec 成同址进程）从没跑过。
    实施顺序（补丁从 0042 起）：R0 把同址代码搬出测试文件 + 计数和看门狗（行为不变）→ R1 启动参数 `cohost=`，exec 时切成同址，先让 cohost-hello 在普通 vinit 下同址跑 → 修上面 5 个问题，每个先写能复现的测试 → R2 servicemanager、logd 等小服务 → R3 surfaceflinger、netd 等 → R4 zygote（带出所有 App）→ R5 `cohost=all`（init 也同址）→ R6 手机连续 5 次开到 boot_completed。云端模拟器开不到 boot_completed，R4 往后要在手机上验证。
 
+   **手机上试混合模式（v90 起）**：App 没有「测试序列」，开机参数只有开发者选项里的两处：「同址模式测试」开关（加 `kimage=shared cohost_layout=1 cohost_test=20 cohost_exec=2`）和「附加内核参数」（原样加在命令行后面，和前面重复的只留一份）。v90 的 vinit.cpio 里多了 `/cohost-android`（T3，静态的一份），所以开关打开的那次开机，cohost_test 起的 cohost-hello 也会跑 fp、restart、pageout、kvm、C3.fd 和 T3 几项（T3 的动态那份没打包，打印「no cohost-android-dyn, dynamic skipped」）。混合模式（普通 vinit 起程序，exec 时才切成同址，C3 计划的 R1 (a)）要关掉开关，在「附加内核参数」里填：
+
+   `kimage=shared cohost_layout=1 cohost=/cohost-hello vm.cohost_selftest=/cohost-hello vm.cohost_selftest_poweroff cohost_fd_test=1 cohost_kvm_test=1 cohost_watchdog=30`
+
+   然后开机。vinit 在挂分区之前起 /cohost-hello，它一 exec 就切成同址；测完 vinit 关机（虚拟机自己停，不开安卓，几分钟）。日志「复制」出来的「关键行」里看：`cohost: policy /cohost-hello`、`cohost: pid N (cohost-hello) runs co-hosted in host pid M`、各 `cohost-hello: …` 行都是 `(ok)`（没有 WRONG）、`busybox sh: 33 checks, 0 failed`、`cohost-android: static, co-hosted, N cpus: 25 ok, 0 failed, 1 expected-fail …`（xfail 只有 uffd-signal）、`cohost-hello: T3: cohost-android exit 42 (ok)`，最后 `vinit: selftest exit 42`。云端（bionic 内核，2 个 CPU）这样一次约 2 分钟。手机上 T3 若有一项 FAILED，先和「同址模式测试」开关那次开机（cohost_test 起的、不经 exec 切换）比：两边都失败多半是手机宿主（应用 seccomp、userfaultfd 权限）不让，不是混合模式的问题。exit 43 表示有一项不对，看带 WRONG / FAILED 的那行；没有 `selftest exit` 行、出现 `Kernel panic`、`cohost: watchdog` 或 `died` 都算失败。测完把「附加内核参数」清空，否则每次开机都只跑测试就关机。
+   计划里可选的手机冒烟（R2 的第一步）：同样关掉开关，「附加内核参数」填 `kimage=shared cohost_layout=1 cohost=/system/bin/servicemanager cohost_watchdog=30`，正常开机。看 `cohost: pid N (servicemanager) runs co-hosted in host pid M`，以及安卓照常开到桌面（boot_completed）；servicemanager 一挂，后面的服务都起不来，表现为卡在开机动画。
+
 7. **优化（放到最后）**：功能都通过后再统一做，先测再改。已记下的：
    - 短睡眠多出约 210 µs（手机 v76/v77 一次 50 µs 实际 260 µs）：两次宿主唤醒，可让借用进程自己接时钟、或交接时先自旋；
    - 交接时自旋 2000 次 `yield` 的次数要按手机实测调；

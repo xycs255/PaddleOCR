@@ -98,7 +98,7 @@ static int cmdline_get(const char *key, char *out, size_t sz) {
 // 不开同址时就是对照组，证明测试程序本身没问题（cohost-hello 退出 42）。
 // 参数用逗号隔开：参数经 qemu-test.sh 的 run.sh 和 UML 拼接 argv 到命令行，引号保不住，空格会把它拆成别的启动参数。
 // 环境和内核里 cohost_test 起 /cohost-hello 时一样（cohost-sh.sh 检查 COHOST 能一路传下去），值标出是 vinit 起的。
-// App 不传这两个参数；不认识的参数 vinit 本来就不管。
+// App 自己不传这两个参数（手机上要试就写进开发者选项的「附加内核参数」，见 docs/cohost.md）；不认识的参数 vinit 本来就不管。
 static void selftest(void) {
     char val[512];
     if (!cmdline_get("vm.cohost_selftest", val, sizeof val) || !val[0]) return;
