@@ -73,7 +73,6 @@ R1 at 2 CPUs: exit 43). After: "one fd table", the same files, the
 kernel process as owner, the IRQ in the kernel process 0.7-3 ms after
 the write, and N gone (cohost_test=20 at 2, 3 and 4 CPUs; R1 at 1 and
 2; cohost=init to vinit's handoff). A classic run skips the item.
-
 diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
 --- a/arch/um/include/shared/os.h
 +++ b/arch/um/include/shared/os.h
@@ -86,10 +85,10 @@ diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
  
  extern void init_new_thread_signals(void);
  
-@@ -315,6 +317,10 @@
- extern void os_cohost_kvm_test_disarm(void);
- extern void os_cohost_kvm_test_info(unsigned long info[5]);
- extern int os_cohost_kvm_test_mapped(unsigned long addr);
+@@ -319,6 +321,10 @@
+ /* kernel/tlb.c: the kernel process's drop of all of vmalloc space (0051) */
+ extern unsigned long um_kvm_resync(unsigned long start, unsigned long end);
+ extern unsigned long um_kvm_resyncs, um_kvm_resync_pages;
 +/* cohost_fd_test: one host fd table for the kernel and borrowers (0052) */
 +extern int os_cohost_fd_test_open(void);
 +extern int os_cohost_fd_owner(int fd);
@@ -111,7 +110,7 @@ diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
  #include <linux/mutex.h>
  #include <linux/sched/signal.h>
  #include <asm/sections.h>
-@@ -1567,3 +1571,214 @@
+@@ -1716,3 +1720,214 @@
  	return 0;
  }
  device_initcall(cohost_kvm_test_init);
@@ -373,7 +372,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  #else
  		sp.pid = -ENOSYS;
  #endif
-@@ -1689,6 +1707,34 @@
+@@ -1733,6 +1751,34 @@
  	return !syscall(__NR_mincore, addr & ~4095UL, 4096, &vec) ? 1 : -errno;
  }
  

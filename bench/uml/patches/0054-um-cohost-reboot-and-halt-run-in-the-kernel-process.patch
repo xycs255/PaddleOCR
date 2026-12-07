@@ -77,7 +77,7 @@ diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
 diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
 --- a/arch/um/include/shared/os.h
 +++ b/arch/um/include/shared/os.h
-@@ -315,6 +315,8 @@
+@@ -321,6 +321,8 @@
  				   unsigned long *foreign, int *live);
  extern void os_cohost_kill_borrowers(void);
  extern int os_cohost_kill_test(int pid);
@@ -98,7 +98,7 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
  #include <asm/sections.h>
  #include <asm/tlbflush.h>
  #include <asm/unistd.h>
-@@ -1065,3 +1067,98 @@
+@@ -1070,3 +1072,98 @@
  	return 0;
  }
  device_initcall(cohost_watchdog_init);
@@ -238,7 +238,7 @@ diff --git a/arch/um/kernel/reboot.c b/arch/um/kernel/reboot.c
 diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 --- a/arch/um/os-Linux/cohost.c
 +++ b/arch/um/os-Linux/cohost.c
-@@ -3169,6 +3169,18 @@
+@@ -3352,6 +3352,18 @@
  	}
  }
  

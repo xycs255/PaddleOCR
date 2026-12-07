@@ -18,7 +18,10 @@
 #   KEEP=1                通过的开机也留整份日志（默认只留摘要 .json 和报告 .txt）
 #   WATCHDOG=<秒>         cohost_watchdog=，默认 60，0 = 不开。参照和这次用同一个值
 #   HOST_PROBE=<秒>       外层系统里每隔多久数一次借用进程的开销，默认 60（qemu-test.sh）
-# 每次开机都加 kimage=shared cohost_layout=1 printk.time=1 log_buf_len=4M，参照也是：比的只有 cohost= 不一样。
+#   HUNG=<秒>             hung task 检查的超时（sysctl.kernel.hung_task_timeout_secs=），默认 120，0 = 用内核自己的（20 秒）。
+#                         采样那 6-11 分钟里系统忙到经典开机也会有任务 D 状态等 20 秒以上，「blocked for more than」
+#                         按 HANG 算就把经典开机也判成卡住（R1-gate 审查第 11 条）。没有把这类行降成 WARN：真卡住 120 秒以上的还要报
+# 每次开机都加 kimage=shared cohost_layout=1 printk.time=1 log_buf_len=4M（和 HUNG 那一项），参照也是：比的只有 cohost= 不一样。
 # 结果目录里：runs.log（一次一行）、run-<i>.txt（报告）、run-<i>.json（摘要），不通过的留 run-<i>.log。
 # 跑完删掉工作盘 .work/qemu/work.img（1.4 GB 以上，盘只剩几 GB）。
 # 失败模式在 c3-patterns.txt，和 cohost-stress.sh 共用；判定规则见 c3-judge.py 开头。
@@ -36,6 +39,7 @@ md5=$(md5sum "$KERNEL" | cut -c1-12)
 REFDIR="${REFDIR:-$W/c3-ref/$md5-n$NCPUS}"
 EXTRA="$* cohost_watchdog=${WATCHDOG:-60}"
 [ "${WATCHDOG:-60}" = 0 ] && EXTRA="$*"
+[ "${HUNG:-120}" = 0 ] || EXTRA="$EXTRA sysctl.kernel.hung_task_timeout_secs=${HUNG:-120}"
 EXTRA="$(echo $EXTRA)"
 i=1; while [ -e "$OUT/run-$i.json" ]; do i=$((i + 1)); done
 name="run-$i"

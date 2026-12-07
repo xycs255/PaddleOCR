@@ -22,17 +22,23 @@ never is.
   with it.
 - A registry of borrowers in the image's bss: a slot per spawn, taken
   in cohost_spawn(), with the pid from the spawner, the first task's
-  home and its wait status. tasks counts the borrower's host threads
-  that have a task or are parked for one; the last to exit
-  (cohost_thread_exit()) marks the borrower expected. The test
-  lenders mark theirs before they let go.
+  home, pid and comm, and its wait status. The pid and comm are copies,
+  renamed at each exec of a co-hosted task (cohost_new_exec(), after
+  de_thread()): the reaper never reads a task_struct, which a thread's
+  exec can free (the old leader) while its borrower lives on. tasks
+  counts the borrower's host threads that have a task or are parked for
+  one; the last to exit (cohost_thread_exit()) marks the borrower
+  expected. The test lenders mark theirs before they let go.
 - A host thread of the kernel process, the reaper, waits for every
   borrower: waitid(P_ALL, WEXITED|__WCLONE|WNOWAIT), then reaps only
   what the registry names. __WCLONE never sees the classic stubs
   (SIGCHLD), and run_helper()'s children, clone children as well, are
   left to their owners. os_cohost_reap() and the test lenders take the
   status from the registry instead of their own wait4(), so the two
-  never race. It takes no kernel locks.
+  never race. It takes no kernel locks. While a foreign zombie stands
+  in the way of the peek, it looks for borrowers' exits slot by slot,
+  20 ms after the zombie is seen and then less and less often, down to
+  once a second, until its owner has reaped it.
 - A borrower reaped while not expected writes 'cohost: borrower H (pid
   P comm C cpu N) died: signal S' to host stderr, and the kernel
   panics. If it held a CPU, the reaper hands that CPU back to its CPU
@@ -42,7 +48,9 @@ never is.
   kernel process is still there after 30 s (every CPU waits for the
   dead one with interrupts off), the reaper aborts it.
 - uml_cleanup() (so last_ditch_exit() too), last, SIGKILLs every
-  borrower still there and waits up to 2 s for each to be gone.
+  borrower still there and waits up to 2 s for each to be gone -- a
+  spawn in flight too: the spawner forks no more from then on, and a
+  slot it has forked but not yet marked live is killed like any.
 - The watchdog's dump also signals each live borrower by its first
   thread, and names the reaper.
 - /proc/cohost: 'reaper registered N reaped N died N foreign N'.
@@ -70,7 +78,6 @@ Test:
   a 'died' line a FAIL, not a HANG.
 - cohost_test=20 stress (1, 2 and 4 CPUs), R1 at 2 CPUs, cohost=init
   to vinit's handoff and a classic run: as before, no 'died' line.
-
 diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
 --- a/arch/um/include/shared/os.h
 +++ b/arch/um/include/shared/os.h
@@ -82,24 +89,30 @@ diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
  };
  extern int os_cohost_pool_start(struct os_cohost_pool *pool, void *stack_top);
  extern int os_cohost_pool_lend(struct os_cohost_pool *pool, int cpu, int (*fn)(void *), void *arg);
-@@ -273,6 +274,8 @@
+@@ -273,6 +274,14 @@
  	int pid, tid;		/* borrowers: its host thread, for IPIs */
  	volatile int dead;	/* C2: a thread home whose task is gone */
  	unsigned long nsys;	/* its task's syscalls, for /proc/cohost */
-+	void *task;		/* 0053: whose home, named if its borrower dies */
-+	int reg;		/* 0053: a borrower's first home: its registry slot */
++	/*
++	 * 0053: a borrower's first home: its registry slot, and whom to name
++	 * if the borrower dies (copies: the task can be freed before its
++	 * borrower is gone, and the reaper never reads kernel structures)
++	 */
++	int reg;
++	int task_pid;
++	char task_comm[16];
  };
  extern struct os_cohost_home *os_cohost_self(void);
  /* C2.3: this host process's pid if it is a borrower with a home, else 0; drop guest mappings */
-@@ -304,7 +307,14 @@
+@@ -304,7 +313,14 @@
  /* C1.8b: fork / exec / exit */
  extern int os_cohost_move_home(int cpu, void *stack_top, int (*fn)(void *), void *arg,
  			       struct os_cohost_home *home, int *host_pid);
 -extern int os_cohost_reap(int pid, int *status);
 +extern int os_cohost_reap(struct os_cohost_home *home, int *status);
 +/* 0053: the borrower reaper; borrowers go with the kernel process */
-+extern void os_cohost_reaper_setup(int (*describe)(void *task, char *buf, int len),
-+				   int ncpus);
++extern void os_cohost_reaper_setup(int ncpus);
++extern void os_cohost_reg_exec(int pid, const char *comm);
 +extern void os_cohost_reaper_stats(unsigned long *reaped, unsigned long *died,
 +				   unsigned long *foreign, int *live);
 +extern void os_cohost_kill_borrowers(void);
@@ -165,7 +178,7 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
  DEFINE_PER_CPU_ALIGNED(struct cohost_hot, cohost_hot);
  /*
   * C1.8b: execs that replaced a co-hosted mm (0047: and those that made
-@@ -407,6 +446,7 @@
+@@ -418,6 +457,7 @@
  	long err;
  
  	local_irq_enable();
@@ -173,23 +186,16 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
  	os_cohost_set_entry_stack(page_address(c->entry), PAGE_SIZE << COHOST_ENTRY_ORDER);
  	err = cohost_setup_entries();
  	if (err) {
-@@ -475,6 +515,7 @@
+@@ -486,6 +526,8 @@
  		goto fail;
  	}
  	c->task_pid = task_pid_nr(current);
-+	c->home.task = current;
++	c->home.task_pid = task_tgid_nr(current);
++	get_task_comm(c->home.task_comm, current);
  	c->held = (PAGE_SIZE << BORROW_STACK_ORDER) + (PAGE_SIZE << COHOST_ENTRY_ORDER);
  	atomic_long_add(c->held, &cohost_stat_held);
  	/*
-@@ -554,6 +595,7 @@
- 	if (err)
- 		goto fail;
- 	c->pid = c->home.pid;
-+	c->home.task = p;
- 	c->held = (PAGE_SIZE << COHOST_ENTRY_ORDER) + (PAGE_SIZE << c->tls_order);
- 	atomic_long_add(c->held, &cohost_stat_held);
- 	/* released (arch_release_task_struct) even if the clone fails later */
-@@ -602,7 +644,7 @@
+@@ -613,7 +655,7 @@
  
  	llist_for_each_entry_safe(c, tmp, n, dead) {
  		if (c->thread ? !os_cohost_thread_gone(&c->home, &c->ctid) :
@@ -198,7 +204,7 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
  			llist_add(&c->dead, &cohost_dead);
  			again = 1;
  			continue;
-@@ -662,8 +704,9 @@
+@@ -673,8 +715,9 @@
  	int threads_reaped = atomic_read_acquire(&cohost_stat_threads_reaped);
  	int children = atomic_read(&cohost_stat_children);
  	int threads = atomic_read(&cohost_stat_threads);
@@ -209,7 +215,7 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
  
  	seq_printf(m, "%sborrowers live %d total %d\n", prefix,
  		   children > reaped ? children - reaped : 0, children);
-@@ -679,6 +722,9 @@
+@@ -690,6 +733,9 @@
  	seq_printf(m, "%sspawns %lu wait_ns %llu max_ns %llu\n", prefix, n, wait, max);
  	seq_printf(m, "%suser_drops %lu shootdowns %lu shot %lu irqoff %lu\n", prefix,
  		   um_user_drops, um_user_shootdowns, um_user_shot, um_user_shoot_irqoff);
@@ -217,40 +223,33 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
 +	seq_printf(m, "%sreaper registered %d reaped %lu died %lu foreign %lu\n", prefix,
 +		   live, n, dead, foreign);
  	os_cohost_kvm_stats(&replays, &full, &laps);
- 	seq_printf(m, "%skvm_head %lu replays %lu full_drops %lu laps %lu shootdowns %lu shot %lu\n",
- 		   prefix, os_cohost_kvm_logged(), replays, full, laps, um_kvm_shootdowns,
-@@ -761,6 +807,21 @@
- }
- 
- /*
-+ * 0053: the reaper's name for the task of a borrower that died: on the
-+ * reaper's host thread, so it only reads -- the task is still there, it
-+ * could not die without its borrower -- and formats.
-+ */
-+static int cohost_describe(void *task, char *buf, int len)
-+{
-+	struct task_struct *t = task;
-+	char comm[TASK_COMM_LEN];
-+
-+	memcpy(comm, t->comm, sizeof(comm));
-+	comm[sizeof(comm) - 1] = 0;
-+	return scnprintf(buf, len, "pid %d comm %s", t->pid, comm);
-+}
-+
-+/*
-  * Before the first exec, and before smp_init() starts the other CPUs:
-  * the spawner is the first thread the kernel process gets for co-hosting,
-  * an idle one until a task asks it for a borrower (0047). cohost_test
-@@ -771,6 +832,9 @@
+ 	seq_printf(m, "%skvm_head %lu replays %lu full_drops %lu laps %lu shootdowns %lu shot %lu "
+ 		   "resyncs %lu (%lu pages)\n",
+@@ -783,6 +829,9 @@
  	const char *why;
  	int err;
  
 +	/* before either this or cohost_test starts the reaper */
-+	os_cohost_reaper_setup(cohost_describe, num_possible_cpus());
++	os_cohost_reaper_setup(num_possible_cpus());
 +
  	if (!cohost_policy_arg[0] || !strcmp(cohost_policy_arg, "off"))
  		return 0;
  	why = cohost_policy_parse();
+@@ -870,6 +919,14 @@
+ void cohost_new_exec(void)
+ {
+ 	/*
++	 * 0053: a co-hosted task's exec renames what its borrower is
++	 * reported by, should it die. After de_thread(), so a thread that
++	 * execs is the process now, under its pid; the leader it replaced
++	 * may be freed already.
++	 */
++	if (current->thread.cohost_home && os_cohost_is_borrower())
++		os_cohost_reg_exec(task_tgid_nr(current), current->comm);
++	/*
+ 	 * Asked once per exec, whatever the task: it counts pid 1's first.
+ 	 * cohost_test's exec thread lends itself a borrower of the test's
+ 	 * own (lend_home): marked here as well, it would move again on its
 diff --git a/arch/um/kernel/reboot.c b/arch/um/kernel/reboot.c
 --- a/arch/um/kernel/reboot.c
 +++ b/arch/um/kernel/reboot.c
@@ -291,7 +290,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  #include <link.h>
  #include <pthread.h>
  #include <sched.h>
-@@ -125,12 +136,42 @@
+@@ -125,12 +136,49 @@
  	void *stack;
  	void (*fn)(void *);
  	void *arg;
@@ -322,6 +321,13 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +	volatile int expected;
 +	int status;		/* wait status, once REG_GONE */
 +	struct os_cohost_home *home;	/* its first task's; NULL for a test lend */
++	/*
++	 * whom it runs, for the death report: its first task's pid and comm,
++	 * renamed at each exec (os_cohost_reg_exec()). Copies, never the
++	 * task: one that execs from a thread frees the leader it replaces.
++	 */
++	int task_pid;
++	char comm[16];
 +} reg[REG_SLOTS];
 +static int reg_top;		/* slots ever used: scans stop here */
 +static int reg_spawned;		/* bumped per spawn: the reaper's futex word */
@@ -334,7 +340,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  static void *spawner_main(void *unused)
  {
  	sigset_t all;
-@@ -152,15 +193,28 @@
+@@ -152,15 +200,31 @@
  		if (wd_skip && ++n == wd_skip)
  			continue;
  #ifdef __aarch64__
@@ -347,7 +353,11 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +		 * stub reaper never takes a borrower; the cohost reaper waits
 +		 * for clone children only (__WCLONE).
  		 */
- 		sp.pid = cohost_raw_clone(CLONE_FILES, sp.stack, NULL, sp.fn, sp.arg);
+-		sp.pid = cohost_raw_clone(CLONE_FILES, sp.stack, NULL, sp.fn, sp.arg);
++		if (__atomic_load_n(&reg_shutdown, __ATOMIC_SEQ_CST))
++			sp.pid = -ESHUTDOWN;	/* none after os_cohost_kill_borrowers() */
++		else
++			sp.pid = cohost_raw_clone(CLONE_FILES, sp.stack, NULL, sp.fn, sp.arg);
  #else
  		sp.pid = -ENOSYS;
  #endif
@@ -364,7 +374,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  		__atomic_store_n(&sp.ack, seen, __ATOMIC_RELEASE);
  		syscall(__NR_futex, &sp.ack, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
  	}
-@@ -170,6 +224,7 @@
+@@ -170,6 +234,7 @@
  #ifdef __aarch64__
  static int wd_handler_install(void);
  #endif
@@ -372,7 +382,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  
  /*
   * Process context, interrupts enabled: pthread_create allocates. Called
-@@ -191,6 +246,10 @@
+@@ -191,6 +256,10 @@
  #endif
  	/* C2: the static TLS layout, once, here in the kernel process */
  	os_cohost_thread_tls_size();
@@ -383,7 +393,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	/* Block everything while creating it, so the new thread never runs
  	 * a kernel signal handler before it has set its own mask. */
  	sigfillset(&all);
-@@ -244,18 +303,81 @@
+@@ -244,18 +313,85 @@
  	*max_ns = __atomic_load_n(&sp_max_ns, __ATOMIC_RELAXED);
  }
  
@@ -410,8 +420,12 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +		reg[i].expected = 0;
 +		reg[i].status = 0;
 +		reg[i].home = home;
-+		if (home)
++		reg[i].task_pid = home ? home->task_pid : 0;
++		memset(reg[i].comm, 0, sizeof(reg[i].comm));
++		if (home) {
 +			home->reg = i;
++			memcpy(reg[i].comm, home->task_comm, sizeof(reg[i].comm) - 1);
++		}
 +		if (i >= reg_top)
 +			__atomic_store_n(&reg_top, i + 1, __ATOMIC_RELEASE);
 +		__atomic_store_n(&reg[i].state, REG_SPAWNING, __ATOMIC_RELEASE);
@@ -468,7 +482,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	sp.stack = stack_top;
  	sp.fn = fn;
  	sp.arg = arg;
-@@ -265,6 +387,8 @@
+@@ -265,6 +401,8 @@
  	while (__atomic_load_n(&sp.ack, __ATOMIC_ACQUIRE) != req)
  		syscall(__NR_futex, &sp.ack, FUTEX_WAIT_PRIVATE, req - 1, NULL, NULL, 0);
  	pid = sp.pid;
@@ -477,7 +491,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	t = mono_ns() - t0;
  	__atomic_store_n(&sp_count, sp_count + 1, __ATOMIC_RELAXED);
  	__atomic_store_n(&sp_wait_ns, sp_wait_ns + t, __ATOMIC_RELAXED);
-@@ -319,17 +443,41 @@
+@@ -319,17 +457,41 @@
  	return is_borrower;
  }
  
@@ -520,7 +534,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	/* done lives in kernel memory, shared with the lender: a plain
  	 * (not FUTEX_PRIVATE) futex works across the two processes. */
  	__atomic_store_n(l->done, 1, __ATOMIC_RELEASE);
-@@ -369,7 +517,7 @@
+@@ -369,7 +531,7 @@
  	struct timespec ts = { .tv_sec = 5 };
  	sigset_t all, old;
  	long pid;
@@ -529,7 +543,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  
  	*done = 0;
  	/*
-@@ -386,7 +534,7 @@
+@@ -386,7 +548,7 @@
  	 * lend is on the caller's kernel stack, which is in physmem and so
  	 * shared; the lender keeps this frame alive until the borrower is
  	 * done, and the borrower only reads it. */
@@ -538,7 +552,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	if (pid < 0) {
  		err = (int) pid;
  		goto out;
-@@ -403,16 +551,16 @@
+@@ -403,16 +565,16 @@
  				syscall(__NR_kill, pid, SIGALRM);
  				continue;
  			}
@@ -559,7 +573,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  out:
  	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &old, NULL, _NSIG / 8);
  	return err;
-@@ -433,13 +581,15 @@
+@@ -433,13 +595,15 @@
  	struct os_cohost_pool *pool = p;
  	int seen = 0;
  
@@ -577,7 +591,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  		os_set_curr_cpu(pool->cpu);
  		pool->fn(pool->arg);
  		__atomic_store_n(&pool->done, seen, __ATOMIC_RELEASE);
-@@ -453,7 +603,7 @@
+@@ -453,7 +617,7 @@
  {
  #ifdef __aarch64__
  	pool->go = pool->done = pool->quit = 0;
@@ -586,7 +600,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	return pool->pid < 0 ? (int) pool->pid : 0;
  #else
  	return -ENOSYS;
-@@ -491,16 +641,14 @@
+@@ -491,16 +655,14 @@
  {
  	int status;
  
@@ -608,7 +622,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	}
  }
  
-@@ -1311,6 +1459,7 @@
+@@ -1319,6 +1481,7 @@
  static void timer_take(int cpu);
  static void kvm_catch_up(void);
  static void __attribute__((noreturn)) cohost_thread_exit(void);
@@ -616,7 +630,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  
  static void __attribute__((noreturn)) cohost_park(struct os_cohost_home *self)
  {
-@@ -1337,6 +1486,9 @@
+@@ -1345,6 +1508,9 @@
  	self->wake = 0;
  	self_cpu = self->cpu;
  	os_set_curr_cpu(self->cpu);
@@ -626,7 +640,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	kvm_catch_up();
  	timer_take(self->cpu);
  	os_ipi_recheck(self->cpu);
-@@ -1922,7 +2074,7 @@
+@@ -2013,7 +2179,7 @@
  {
  	struct lend_home l = *(struct lend_home *) p;
  
@@ -635,7 +649,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	*l.host_pid = syscall(__NR_getpid);
  	if (kvm_seen)
  		kvm_seen[1] = 0;	/* a replay lock held across the fork */
-@@ -1937,9 +2089,11 @@
+@@ -2028,9 +2194,11 @@
  	timer_take(l.cpu);
  	os_ipi_recheck(l.cpu);
  	l.fn(l.arg);
@@ -648,7 +662,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	timer_give(self_cpu);
  	cohost_hand(&cpu_home[self_cpu], l.back, self_cpu);
  }
-@@ -1976,7 +2130,7 @@
+@@ -2067,7 +2235,7 @@
  		home->wake = 0;
  		cpu_home[cpu].wake = 0;
  		timer_give(cpu);
@@ -657,7 +671,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  		if (pid < 0) {
  			__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
  			timer_take(cpu);
-@@ -1984,7 +2138,7 @@
+@@ -2075,7 +2243,7 @@
  		}
  		park_kernel_thread(NULL, NULL, cpu);
  	}
@@ -666,7 +680,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
  	kvm_catch_up();		/* what the borrower unmapped */
  	return 0;
-@@ -2012,7 +2166,7 @@
+@@ -2103,7 +2271,7 @@
  	home->wake = 0;
  	cpu_home[cpu].wake = 0;
  	timer_give(cpu);
@@ -675,7 +689,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	if (pid < 0) {
  		__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
  		timer_take(cpu);
-@@ -2027,18 +2181,15 @@
+@@ -2118,18 +2286,15 @@
  }
  
  /*
@@ -700,7 +714,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
  	return 1;
  }
-@@ -2152,6 +2303,9 @@
+@@ -2243,6 +2408,9 @@
  	if (own_timer >= 0)
  		syscall(__NR_timer_delete, own_timer);
  	own_timer = -1;
@@ -710,7 +724,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	syscall(__NR_exit, 0);
  	__builtin_unreachable();
  }
-@@ -2255,12 +2409,19 @@
+@@ -2346,12 +2514,19 @@
  	home->dead = 0;
  	home->pid = syscall(__NR_getpid);
  	home->tid = 0;
@@ -731,7 +745,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	home->tid = tid;
  	return 0;
  }
-@@ -2459,6 +2620,8 @@
+@@ -2550,6 +2725,8 @@
  
  	if (pid == kpid && tid == spawner_tid)
  		n = wd_fmt(b, n, len, " spawner");
@@ -740,7 +754,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	for (cpu = 0; cpu < wd_ncpus; cpu++) {
  		struct os_cohost_home *h = __atomic_load_n(&cpu_holder[cpu], __ATOMIC_SEQ_CST);
  		int ktid = os_cpu_tid(cpu);
-@@ -2530,6 +2693,21 @@
+@@ -2621,6 +2798,21 @@
  		if (h && h->tid)
  			wd_signal(h->pid, h->tid, sent, &nsent);
  	}
@@ -762,7 +776,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	/* a thread blocked in the host with the signal blocked never answers */
  	for (i = 0; i < 20 && __atomic_load_n(&wd_nslots, __ATOMIC_ACQUIRE) < nsent; i++)
  		nanosleep(&tenth, NULL);
-@@ -2726,3 +2904,277 @@
+@@ -2817,3 +3009,355 @@
  	return -ENOSYS;
  #endif
  }
@@ -778,13 +792,27 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 + * kernel code but the describe hook: it stores, signals and writes to
 + * host stderr.
 + */
-+static int (*reg_describe)(void *task, char *buf, int len);
-+
-+/* The kernel side: how to name a home's task, and how many CPUs to look at. */
-+void os_cohost_reaper_setup(int (*describe)(void *task, char *buf, int len), int ncpus)
++/* The kernel side: how many CPUs to look at. */
++void os_cohost_reaper_setup(int ncpus)
 +{
-+	reg_describe = describe;
 +	reaper_ncpus = ncpus < COHOST_MAX_CPUS ? ncpus : COHOST_MAX_CPUS;
++}
++
++/*
++ * A co-hosted task's exec, in its borrower (cohost_new_exec()): the name
++ * the borrower is reported by from now on. The reaper may read it at the
++ * same moment; a torn name in a death report is all that can come of it.
++ */
++void os_cohost_reg_exec(int pid, const char *comm)
++{
++	struct reg *r;
++
++	if (self_reg < 0)
++		return;
++	r = &reg[self_reg];
++	r->task_pid = pid;
++	memset(r->comm, 0, sizeof(r->comm));
++	strncpy(r->comm, comm, sizeof(r->comm) - 1);
 +}
 +
 +void os_cohost_reaper_stats(unsigned long *reaped, unsigned long *died,
@@ -864,7 +892,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +{
 +	static char b[256];
 +	struct timespec tenth = { 0, 100000000 };
-+	struct os_cohost_home *home = r->home;
++	char comm[sizeof(r->comm)];
 +	int cpu, held = -1, n, i;
 +
 +	__atomic_add_fetch(&reg_died, 1, __ATOMIC_RELAXED);
@@ -875,8 +903,10 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +			held = cpu;
 +	}
 +	n = wd_fmt(b, 0, sizeof(b), "cohost: borrower %d (", r->pid);
-+	if (home && home->task && reg_describe)
-+		n += reg_describe(home->task, b + n, sizeof(b) - n);
++	memcpy(comm, r->comm, sizeof(comm));
++	comm[sizeof(comm) - 1] = 0;
++	if (r->task_pid)
++		n = wd_fmt(b, n, sizeof(b), "pid %d comm %s", r->task_pid, comm);
 +	else
 +		n = wd_fmt(b, n, sizeof(b), "a test lend");
 +	if (held >= 0)
@@ -935,9 +965,54 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +	return 1;
 +}
 +
++/*
++ * Not a borrower, but a clone child all the same (run_helper()'s), that
++ * has exited and that its owner has not reaped yet -- or a borrower whose
++ * pid the spawner has not stored yet. The peek keeps finding the first
++ * such zombie as long as it is there, so it is no use until the zombie
++ * goes: meanwhile borrowers' exits are looked for slot by slot, one
++ * waitid() per live borrower, at 20 ms and then less and less often, up
++ * to once a second (a death is reported that much later). One owner that
++ * never reaps would otherwise have this thread polling every borrower at
++ * 50 Hz for good. Counted once per pid.
++ */
++#define REAPER_FOREIGN	8
++
++static int reaper_foreign[REAPER_FOREIGN], reaper_nforeign;
++
++static void reaper_foreign_add(int pid)
++{
++	int k;
++
++	for (k = 0; k < reaper_nforeign; k++)
++		if (reaper_foreign[k] == pid)
++			return;
++	__atomic_add_fetch(&reg_foreign, 1, __ATOMIC_RELAXED);
++	if (reaper_nforeign < REAPER_FOREIGN)
++		reaper_foreign[reaper_nforeign++] = pid;
++}
++
++/* forget the foreign zombies that their owners have reaped */
++static void reaper_foreign_prune(void)
++{
++	siginfo_t si;
++	int k;
++
++	for (k = 0; k < reaper_nforeign; ) {
++		memset(&si, 0, sizeof(si));
++		if (syscall(__NR_waitid, P_PID, reaper_foreign[k], &si,
++			    WEXITED | __WCLONE | WNOWAIT | WNOHANG, NULL) < 0 ||
++		    si.si_pid != reaper_foreign[k])
++			reaper_foreign[k] = reaper_foreign[--reaper_nforeign];
++		else
++			k++;
++	}
++}
++
 +static void *reaper_main(void *unused)
 +{
-+	struct timespec nap = { 0, 20000000 };
++	struct timespec nap;
++	long nap_ms = 20;
 +	sigset_t all;
 +	siginfo_t si;
 +	int seen, i, top;
@@ -947,31 +1022,37 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, NULL, _NSIG / 8);
 +	__atomic_store_n(&reaper_tid, syscall(__NR_gettid), __ATOMIC_RELEASE);
 +	for (;;) {
-+		seen = __atomic_load_n(&reg_spawned, __ATOMIC_ACQUIRE);
-+		memset(&si, 0, sizeof(si));
-+		if (syscall(__NR_waitid, P_ALL, 0, &si, WEXITED | __WCLONE | WNOWAIT, NULL) < 0) {
-+			/* none at all: wait for the next spawn */
-+			if (errno == ECHILD)
-+				syscall(__NR_futex, &reg_spawned, FUTEX_WAIT_PRIVATE, seen,
-+					NULL, NULL, 0);
-+			continue;
++		if (!reaper_nforeign) {
++			seen = __atomic_load_n(&reg_spawned, __ATOMIC_ACQUIRE);
++			memset(&si, 0, sizeof(si));
++			if (syscall(__NR_waitid, P_ALL, 0, &si,
++				    WEXITED | __WCLONE | WNOWAIT, NULL) < 0) {
++				/* none at all: wait for the next spawn */
++				if (errno == ECHILD)
++					syscall(__NR_futex, &reg_spawned, FUTEX_WAIT_PRIVATE,
++						seen, NULL, NULL, 0);
++				continue;
++			}
++			i = reg_find(si.si_pid);
++			if (i >= 0) {
++				reaper_take(i, 0);
++				continue;
++			}
++			reaper_foreign_add(si.si_pid);
++			nap_ms = 20;
 +		}
-+		i = reg_find(si.si_pid);
-+		if (i >= 0) {
-+			reaper_take(i, 0);
-+			continue;
-+		}
-+		/*
-+		 * Not a borrower -- or one whose pid the spawner has not
-+		 * stored yet. Its owner reaps it; meanwhile the peek keeps
-+		 * finding it, so look for borrowers' exits slot by slot.
-+		 */
-+		__atomic_add_fetch(&reg_foreign, 1, __ATOMIC_RELAXED);
 +		top = __atomic_load_n(&reg_top, __ATOMIC_ACQUIRE);
 +		for (i = 0; i < top; i++)
 +			if (__atomic_load_n(&reg[i].state, __ATOMIC_ACQUIRE) == REG_LIVE)
 +				reaper_take(i, 1);
++		reaper_foreign_prune();
++		if (!reaper_nforeign)
++			continue;
++		nap.tv_sec = nap_ms / 1000;
++		nap.tv_nsec = (nap_ms % 1000) * 1000000;
 +		nanosleep(&nap, NULL);
++		if (nap_ms < 1000)
++			nap_ms = nap_ms * 2 < 1000 ? nap_ms * 2 : 1000;
 +	}
 +	return NULL;
 +}
@@ -1009,20 +1090,31 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +
 +	if (is_borrower)
 +		return;
++	/* from here on the spawner forks none (spawner_main()) */
 +	__atomic_store_n(&reg_shutdown, 1, __ATOMIC_SEQ_CST);
 +	top = __atomic_load_n(&reg_top, __ATOMIC_ACQUIRE);
-+	for (i = 0; i < top; i++)
-+		if (__atomic_load_n(&reg[i].state, __ATOMIC_ACQUIRE) == REG_LIVE)
-+			syscall(__NR_kill, reg[i].pid, SIGKILL);
 +	for (k = 0; k < 200; k++) {
 +		left = 0;
 +		for (i = 0; i < top; i++) {
-+			if (__atomic_load_n(&reg[i].state, __ATOMIC_ACQUIRE) != REG_LIVE)
++			int st = __atomic_load_n(&reg[i].state, __ATOMIC_ACQUIRE);
++			int pid = __atomic_load_n(&reg[i].pid, __ATOMIC_ACQUIRE);
++
++			if (st != REG_LIVE && st != REG_SPAWNING)
 +				continue;
++			/*
++			 * A spawn in flight: forked (the spawner stores the pid
++			 * before it marks the slot live) or about to be, or
++			 * refused. Wait for which; a fork is killed like any.
++			 */
++			if (pid <= 0) {
++				left++;
++				continue;
++			}
++			syscall(__NR_kill, pid, SIGKILL);
 +			/* the reaper may get it first: then this finds it gone */
 +			if (!reaper_take(i, 1) &&
-+			    __atomic_load_n(&reg[i].state, __ATOMIC_ACQUIRE) == REG_LIVE &&
-+			    syscall(__NR_kill, reg[i].pid, 0) == 0)
++			    __atomic_load_n(&reg[i].state, __ATOMIC_ACQUIRE) == st &&
++			    syscall(__NR_kill, pid, 0) == 0)
 +				left++;
 +		}
 +		if (!left)

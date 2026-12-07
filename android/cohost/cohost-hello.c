@@ -1556,8 +1556,10 @@ static int po_tests(void)
  * page, sleeps while the kernel unmaps it and maps a new generation
  * there, and must read the new one once it runs again. "lap": the log
  * goes round inside its replay, before the slot is read. "tag": the
- * unmap was logged by a gone borrower that had this host pid. Each in a
- * child of its own. Not co-hosted (or no such file): skipped.
+ * unmap was logged by a gone borrower that had this host pid. "kproc":
+ * the kernel process drops all of vmalloc space, a log behind or lapped,
+ * and must keep what init_mm maps mapped (its CPU threads' stacks). Each
+ * in a child of its own. Not co-hosted (or no such file): skipped.
  */
 static int kv_one(const char *path, const char *cmd, char *line, int len)
 {
@@ -1579,7 +1581,7 @@ static int kv_one(const char *path, const char *cmd, char *line, int len)
 
 static int kv_tests(void)
 {
-	static const char *const cmd[2] = { "lap", "tag" };
+	static const char *const cmd[3] = { "lap", "tag", "kproc" };
 	const char *dir = "/cohost-kv-proc";
 	char *res = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	char path[64];
@@ -1595,7 +1597,7 @@ static int kv_tests(void)
 		snprintf(path, sizeof(path), "%s/cohost-kvm-test", dir);
 	}
 	printf("cohost-hello: kvm:");
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < 3; i++) {
 		char *line = res + i * 1024;
 		int st, e;
 		pid_t p;

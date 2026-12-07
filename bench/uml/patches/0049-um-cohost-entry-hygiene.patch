@@ -22,9 +22,13 @@ the SIGBUS part of #4), and the classic half of the SIGBUS one:
   misaligned exclusive or SP access; BUS_MCEERR_*: a host memory error)
   went to handle_page_fault(), which found the page present, and the
   instruction faulted again forever. It is now relayed to the guest as
-  a signal, like SIGILL, SIGTRAP and SIGFPE (BUS_MCEERR_* through
+  a signal, like SIGILL, SIGTRAP and SIGFPE (BUS_MCEERR_AR through
   force_sig_mceerr()). BUS_ADRERR, a memfd page past EOF, is still a
-  page fault.
+  page fault. BUS_MCEERR_AO is the host's early warning of a bad page,
+  not a fault: from guest code it is queued with send_sig_mceerr(), as
+  Linux's memory_failure() does, so a guest may block or ignore it; from
+  kernel code it is dropped (no kfault, nothing to map; a later touch
+  comes back as _AR).
 - cohost_entry_handler() ran any host SIGSYS as a guest syscall. One that
   is not this process's filter trapping a guest svc (si_code
   SYS_SECCOMP, si_arch AUDIT_ARCH_AARCH64, pc below guest_top) is a bug
@@ -58,7 +62,6 @@ spin; with it the line is ok. In a classic run (no cohost=) the LDXR
 child died of SIGSEGV without the stub change; with it the line is ok
 there too. The SIGSYS check has no test: nothing in these boots sends a
 borrower a SIGSYS of its own.
-
 diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
 --- a/arch/um/kernel/cohost.c
 +++ b/arch/um/kernel/cohost.c
@@ -76,7 +79,7 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
  		if (err == -EACCES)
  			cohost_guest_signal(SIGBUS, BUS_ADRERR, addr, ip);
  		else
-@@ -345,10 +350,22 @@
+@@ -345,10 +350,33 @@
  	return err ? err : (mapped ? 0 : -EFAULT);
  }
  
@@ -88,10 +91,21 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
  void cohost_exec_relay(int sig, int code, unsigned long addr, struct uml_pt_regs *r)
  {
  	cohost_hot_inc(relays);
++	if (sig == SIGBUS && code == BUS_MCEERR_AO) {
++		/*
++		 * Not a fault of this instruction: the host's early warning
++		 * of a bad page. As Linux does it (memory_failure()), queued
++		 * like any other signal, which the guest may block or ignore;
++		 * forcing it would unblock it and kill a guest that ignores it.
++		 */
++		atomic_inc(&cohost_stat_sigs);
++		send_sig_mceerr(code, (void __user *) addr, PAGE_SHIFT, current);
++		return;
++	}
 +	if (sig == SIGBUS) {
 +		/* a fault: the entry filled the faultinfo, as for SIGSEGV */
 +		current->thread.arch.faultinfo = *UPT_FAULTINFO(r);
-+		if (code == BUS_MCEERR_AR || code == BUS_MCEERR_AO) {
++		if (code == BUS_MCEERR_AR) {
 +			atomic_inc(&cohost_stat_sigs);
 +			force_sig_mceerr(code, (void __user *) addr, PAGE_SHIFT);
 +			return;
@@ -203,7 +217,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	pp->regs = regs;
  	pp->syscall = syscall_fn;
  
-@@ -851,6 +883,19 @@
+@@ -851,6 +883,25 @@
  }
  
  /*
@@ -213,6 +227,12 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 + * (cohost_relay_entry). Resolving it as a page fault changes nothing, and
 + * the instruction faults again, forever. A guest page past the end of its
 + * file (BUS_ADRERR) is a page fault: the kernel decides what it is.
++ *
++ * BUS_MCEERR_AO is no fault at all: the host found a bad page this
++ * process maps and says so ahead of time, whatever the thread was doing.
++ * In guest code it is relayed too, but as an ordinary signal the guest may
++ * block (cohost_exec_relay()); in kernel code it is dropped -- there is
++ * nothing to map, and a touch of the page later comes back as _AR.
 + */
 +static int cohost_bus_is_guests(int code)
 +{
@@ -223,7 +243,16 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
   * C1.9a: run a whole guest program in this process. Three more entries,
   * all on the sigaltstack and all switching TLS first:
   *  - SIGSEGV from guest code: a guest page fault, handed to the kernel,
-@@ -900,11 +945,18 @@
+@@ -873,6 +924,8 @@
+ 	asm volatile("mrs %0, tpidr_el0" : "=r" (guest_tp));
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (pp->host_tp) : "memory");
+ 	if (uc->uc_mcontext.pc >= pp->guest_top) {
++		if (sig == SIGBUS && si->si_code == BUS_MCEERR_AO)
++			return;		/* see cohost_bus_is_guests() */
+ 		/* Kernel code: kernel memory not mapped here yet. */
+ 		if (!pp->kfault ||
+ 		    pp->kfault((unsigned long) si->si_addr, uc->uc_mcontext.pc))
+@@ -900,11 +953,18 @@
  	r = pp->regs();
  	get_regs_from_mc(r, &uc->uc_mcontext);
  	get_fp_from_mc(r, &uc->uc_mcontext);
@@ -245,7 +274,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	pp->user_exit(r);
  	cohost_async(SIG_BLOCK);
  	put_fp_to_mc(r, &uc->uc_mcontext);
-@@ -933,6 +985,7 @@
+@@ -933,6 +993,7 @@
  	get_regs_from_mc(r, &uc->uc_mcontext);
  	get_fp_from_mc(r, &uc->uc_mcontext);
  	REGS_TLS(r->gp) = guest_tp;

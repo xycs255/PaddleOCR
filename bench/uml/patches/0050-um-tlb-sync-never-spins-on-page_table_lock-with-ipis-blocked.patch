@@ -18,7 +18,9 @@ smp_call_function() under try_to_unmap_one().
   while it waits. Once taken, the lock is still held with interrupts off
   as before. init_mm keeps the plain wait: it is synced from kernel
   faults with interrupts off, and no shootdown waits under its lock.
-  sync_tlb_lock is unchanged.
+  sync_tlb_lock is unchanged. A caller that syncs a user mm with
+  interrupts already off would still spin as before: none does, and
+  WARN_ON_ONCE(irqs_disabled()) names the first that would.
 - The irqs-off path of um_cohost_flush_user(), which drops the shootdown
   (counted in /proc/cohost as irqoff), now says so once with a stack
   (WARN_ONCE), so the first boot that reaches it names the caller. The
@@ -35,7 +37,6 @@ round, so its pages are copy-on-write, and spins on getppid() and reads
 while Q process_vm_writev()s all of them; P must then read Q's values
 and the child its own. Before this patch: hung at once (cohost_test=20
 and R1, 2 CPUs). After: no hang, data right, P's CPU shot.
-
 diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
 --- a/arch/um/kernel/tlb.c
 +++ b/arch/um/kernel/tlb.c
@@ -55,7 +56,7 @@ diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
  	guard(spinlock_irqsave)(&mm->context.sync_tlb_lock);
  
  	/* C2.3: only its own process syncs a co-hosted mm: that is its home */
-@@ -346,6 +345,45 @@
+@@ -346,6 +345,48 @@
  }
  
  /*
@@ -74,8 +75,10 @@ diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
 + * runs in between. Once taken, the lock is held with interrupts off, as
 + * before (a tick must not park this host thread holding it). The callers
 + * sync user mms with interrupts on; one that had them off would spin as
-+ * it always did. init_mm keeps the plain wait: it is synced from kernel
-+ * faults with interrupts off, and no shootdown waits under its lock.
++ * it always did, so it is named the first time (the restore in the loop
++ * only puts back what it had). init_mm keeps the plain wait: it is synced
++ * from kernel faults with interrupts off, and no shootdown waits under
++ * its lock.
 + */
 +static int __um_tlb_sync(struct mm_struct *mm)
 +{
@@ -86,6 +89,7 @@ diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
 +		guard(spinlock_irqsave)(&mm->page_table_lock);
 +		return __um_tlb_sync_locked(mm);
 +	}
++	WARN_ON_ONCE(irqs_disabled());
 +	local_irq_save(flags);
 +	while (!spin_trylock(&mm->page_table_lock)) {
 +		local_irq_restore(flags);
@@ -101,7 +105,7 @@ diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
   * Co-hosted mode maps kernel vmalloc pages on first touch, so syncing
   * init_mm can itself fault -- on a page of this task's own stack not
   * mapped here yet, say -- with init_mm's page_table_lock held. segv()
-@@ -423,6 +461,15 @@
+@@ -423,6 +464,15 @@
   */
  unsigned long um_user_drops, um_user_shootdowns, um_user_shot, um_user_shoot_irqoff;
  
@@ -117,7 +121,7 @@ diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
  struct user_shoot {
  	struct mm_struct *mm;
  	unsigned long start, end;
-@@ -458,8 +505,21 @@
+@@ -458,8 +508,21 @@
  	}
  	if (irqs_disabled()) {
  		um_user_shoot_irqoff++;
