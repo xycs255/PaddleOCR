@@ -10,6 +10,7 @@
 #           STRESS=<n>（同址测试时 busybox 测试集同时跑 n 份）
 #           STOP_AT=<正则>（日志里一出现就关掉 QEMU，比如同址测试用 STOP_AT="Run /init as init process|Kernel panic"）
 #           PROBE_START=<秒>（开机后多久第一次敲探针，默认 900）、PROBE_EVERY=<秒>（之后每隔多久，默认 300）
+#           KILL_UML_AT=<秒>（UML 启动这么多秒后从外层 kill -9 它的内核进程：借用进程该跟着死，leftovers 是 0；0053）
 # 不开安卓、只跑一个测试程序：额外内核参数加 vm.cohost_selftest=/cohost-hello[,参数,…] vm.cohost_selftest_poweroff
 #   （vinit 在挂分区之前 fork + exec 它，打印「vinit: selftest exit N」后关机，见 vinit.c 的 selftest()）。
 # UML 退出后打印外层系统里还剩哪些进程、几个还映射着 UML 的物理内存（memfd uml-physmem）：应该是 0
@@ -107,6 +108,19 @@ leftovers() {
   echo "HOST: 还映射着 uml-physmem 的进程：\$m（\${t} 秒后）"
   [ "\$m" = 0 ] || grep -l uml-physmem /proc/[0-9]*/maps 2>/dev/null | sed 's,^,HOST:   ,'
 }
+# KILL_UML_AT：内核进程是名字叫 linux、父进程不叫 linux 的那个（借用进程是它 fork 出来的，也叫 linux）
+kill_uml() {
+  nap \$1 || return 0
+  k=
+  for d in /proc/[0-9]*; do
+    [ "\$(cat \$d/comm 2>/dev/null)" = linux ] || continue
+    pp=\$(grep '^PPid:' \$d/status | tr -dc 0-9)
+    [ "\$(cat /proc/\$pp/comm 2>/dev/null)" = linux ] || k=\${d#/proc/}
+  done
+  m=\$(grep -l uml-physmem /proc/[0-9]*/maps 2>/dev/null | wc -l)
+  echo "HOST: kill -9 内核进程 \${k:-没找到}（这时映射着 uml-physmem 的进程 \$m 个）"
+  [ -n "\$k" ] && kill -9 \$k
+}
 # 「bootloader」：每次开机从 init_boot 分区取出 ramdisk 交给内核（内核自己解 lz4/gzip）
 load_ramdisk() {
   ks=\$(od -An -tu4 -j8 -N4 init_boot.img | tr -d ' ')
@@ -120,6 +134,7 @@ while :; do
 load_ramdisk
 echo "HOST: 启动 UML（第 \$BOOTN 次开机）"
 rm -f /tmp/uml.rc
+${KILL_UML_AT:+kill_uml $KILL_UML_AT &}
 probe | { ./linux mem=\${UML_MEM:-2048M} initrd=/w/ramdisk.img reboot_exit \\
   $DISKS \\
   androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.serialno=VM0001 'androidboot.logcat=*:S' \\

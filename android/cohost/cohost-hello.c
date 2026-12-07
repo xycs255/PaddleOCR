@@ -1,4 +1,4 @@
-/* Test program for the co-hosted run (cohost_test, steps C1.9a, C1.10, C1.8b, C2, C1.9, C2.2, C2.3; 0048, 0049, 0050). */
+/* Test program for the co-hosted run (cohost_test, steps C1.9a, C1.10, C1.8b, C2, C1.9, C2.2, C2.3; 0048-0053). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1692,6 +1692,52 @@ static int fd_tests(void)
 }
 
 /*
+ * 0053: leave co-hosted processes behind and exit -- one asleep, one asleep
+ * in two threads. For vinit (vm.cohost_selftest=/cohost-hello,linger with
+ * vm.cohost_selftest_poweroff): the power-off that follows must take their
+ * borrowers down with the kernel, so that the host has nothing left that
+ * maps UML's memory (qemu-test.sh's leftovers line: 0). The kernel used to
+ * leave every such borrower running, for good.
+ */
+static void *linger_thread(void *p)
+{
+	sleep(1000);
+	return NULL;
+}
+
+static int linger_tests(void)
+{
+	pid_t p[2];
+	int fd[2], k, n = 0;
+	char c;
+
+	if (pipe(fd))
+		return 1;
+	for (k = 0; k < 2; k++) {
+		fflush(stdout);
+		p[k] = fork();
+		if (p[k] == 0) {
+			pthread_t t;
+
+			close(fd[0]);
+			if (k == 1 && pthread_create(&t, NULL, linger_thread, NULL))
+				_exit(1);
+			if (write(fd[1], "x", 1) != 1)
+				_exit(1);
+			sleep(1000);
+			_exit(0);
+		}
+	}
+	close(fd[1]);
+	while (n < 2 && read(fd[0], &c, 1) == 1)
+		n++;
+	printf("cohost-hello: linger: pids %d and %d (two threads) left asleep, %d of 2 started (%s)\n",
+	       p[0], p[1], n, n == 2 ? "ok" : "WRONG");
+	fflush(stdout);
+	return n != 2;
+}
+
+/*
  * C1.9: busybox sh, co-hosted, runs the test suite (cohost-sh.sh): pipes,
  * subshells, jobs, signals, files, exec -- every command a co-hosted
  * process of its own. Its output goes to the same stdout.
@@ -1825,6 +1871,8 @@ int main(int argc, char **argv)
 		return kv_tests() ? 43 : 42;	/* 0051's items alone */
 	if (argc > 1 && !strcmp(argv[1], "fd"))
 		return fd_tests() ? 43 : 42;	/* 0052's item alone */
+	if (argc > 1 && !strcmp(argv[1], "linger"))
+		return linger_tests() ? 43 : 42;	/* 0053's, for a power-off */
 	if (argc > 2 && !strcmp(argv[1], "vdso"))
 		return vdso_test(argv[2]);
 	if (argc > 1 && !strcmp(argv[1], "segv")) {
