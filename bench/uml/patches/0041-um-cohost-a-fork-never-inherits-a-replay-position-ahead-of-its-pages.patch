@@ -1,0 +1,57 @@
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -1443,8 +1443,15 @@
+ 	}
+ 	head = __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE);
+ 	s = *kvm_seen;
+-	/* first, so that a fault while unmapping does not start over */
+-	*kvm_seen = head;
++	/*
++	 * The position moves only once the pages are gone. A borrower can be
++	 * forked off this process at any moment (cohost_spawn(), from another
++	 * CPU thread): it copies the position and the mappings together, and
++	 * with the position already at head it would hold the pages still to
++	 * be dropped here and never replay them -- a stale kernel page in the
++	 * child for good. (A fault while unmapping does not start over: the
++	 * nested call sees the replay lock is its own and returns.)
++	 */
+ 	if (head - s > KVM_LOG / 2) {
+ 		syscall(__NR_munmap, start_vm, end_vm - start_vm);
+ 	} else {
+@@ -1454,6 +1461,7 @@
+ 				syscall(__NR_munmap, kvm_log[s % KVM_LOG].start,
+ 					kvm_log[s % KVM_LOG].end - kvm_log[s % KVM_LOG].start);
+ 	}
++	__atomic_store_n(kvm_seen, head, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&kvm_seen[1], 0, __ATOMIC_RELEASE);
+ 	um_set_signals_trace(on);
+ }
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -40,12 +40,22 @@
+ 	return os_unmap_memory((void *)virt, len);
+ }
+ 
+-/* init_mm: other host processes may still map it (co-hosted mode) */
++/*
++ * init_mm: other host processes may still map it (co-hosted mode).
++ *
++ * Unmap here first, then log. The log says "the logging process has
++ * dropped this"; the other way round, another CPU thread of this process
++ * replaying the log in between skips the entry as its own and moves the
++ * position past it while the page is still mapped -- and a borrower
++ * forked at that moment inherits both and keeps the page for good.
++ */
+ static int kern_unmap_logged(struct mm_id *mm_idp,
+ 			     unsigned long virt, unsigned long len)
+ {
++	int err = os_unmap_memory((void *)virt, len);
++
+ 	os_cohost_kvm_unmapped(virt, len);
+-	return os_unmap_memory((void *)virt, len);
++	return err;
+ }
+ 
+ /*
