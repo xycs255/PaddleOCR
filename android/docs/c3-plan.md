@@ -417,6 +417,15 @@ The switch is one-way: fork children inherit the mode, and a co-hosted exec stay
 Do not power off from co-hosted pid 1 until 0054 is in; until then, STOP_AT ends the run from the host.
 - Done (R1 a-c pass at ncpus 1, 2 and 4, with cohost_watchdog=30 and no dump). The banner for a switched task is printed in the new borrower. A failed move is 'cohost: lost pid N (comm): step=exec' (cohost_fail_spawn=1 shows it), or the pid 1 panic.
 
+### R1fix-r1-review-fixes (folded into 0044-0047; not a patch of its own)
+
+The R1 review's findings, each fixed in the patch that owns the code; the later patches are regenerated on top.
+- 0045: os_cohost_init() installs the dump handler (arm64), before the spawner can make a borrower: a borrower is a clone without CLONE_SIGHAND and lets the dump signal in once cohost_wd_on is set, so one made before the device_initcall watchdog would die of the default action. os_cohost_watchdog_start() only starts the thread (it installs the handler itself only on a kernel with no spawner yet, whose CPU threads are signalled too); its body is #ifdef __aarch64__, else -ENOSYS.
+- 0044/0045: the reaped counts are read with acquire, and the reaper counts after smp_mb__before_atomic().
+- 0046: __getname()/__putname(); an executable already gone from its path (d_path's " (deleted)") does not match, documented; "all," is reported as an empty entry.
+- 0047: cohost_test's exec thread sets thread.cohost_test_exec before its kernel_execve, and cohost_new_exec() never marks it; the classic-to-co-hosted banner is a plain pr_info, once per switch. init_new_context() takes the mm off mm_list again when start_userspace() fails (an upstream hole: the caller frees the mm without destroy_context(), and the SIGCHLD reaper read it); fixed in 0047, which reworked that function's mm_list handling.
+- Done: build clean (28 warnings, as before); cohost_test=20 stress at ncpus 2 and 4 ok; R1 (a) at ncpus 2 ok (exit 42, 33 checks 0 failed, ptrace ok, 0 physmem mappers); cohost=init to the handoff line, `task 1 1 ... init` in /proc/cohost; cohost=all cohost_watchdog=20 with cohost_watchdog_test=1 and =3 dumps (naming cohost_spawn) with no lost or died line; `cohost=all,` gives "has an empty entry". Deviation: none of the fixes has a boot that fails without it (the cohost_test exec thread ends in do_group_exit and never consumes a stale mark; no borrower is made before device_initcall on these boots; the banner never hit the ratelimit; start_userspace() does not fail here), so there is no RED run; cohost_test=20 with cohost=/cohost-hello is ok on both levels.
+
 ### 0048-um-arm64-cohost-carry-fpsimd-across-every-entry (~200 lines)
 
 Factors get_fp_from_mc and put_fp_to_mc out of get_stub_state and set_stub_state (arch/arm64/um/os-Linux/mcontext.c:145-167 and :190-199), using find_ctx(UM_FPSIMD_MAGIC).

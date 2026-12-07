@@ -24,8 +24,9 @@ entries' new counters (faults, kernel faults, relays) join the per-CPU
 set of 0042, the others are global atomics. /proc/cohost is 0400: it
 lists host pids. A borrower is counted when the kernel forks it, not in
 the borrower when it first runs, and "live" reads the reaped count
-first, so it never goes below 0 (the reaper could count one gone before
-its own count landed). Replays count only catch-ups that unmapped
+first, with acquire against a full barrier before the reaper's count,
+so it never goes below 0 (the reaper could count one gone before its
+own count landed). Replays count only catch-ups that unmapped
 something. The /proc/cohost walk reads the tasks' homes under RCU, so a
 move that published its home and then failed waits a grace period
 before it frees it.
@@ -384,7 +385,7 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
  	do_group_exit(SIGKILL);
  }
  
-@@ -469,15 +565,24 @@
+@@ -469,20 +565,35 @@
  {
  	struct llist_node *n = llist_del_all(&cohost_dead);
  	struct cohost_child *c, *tmp;
@@ -411,7 +412,18 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
  		if (c->stack)
  			__free_pages(c->stack, BORROW_STACK_ORDER);
  		__free_pages(c->entry, COHOST_ENTRY_ORDER);
-@@ -500,3 +605,74 @@
+ 		if (c->tls)
+ 			__free_pages(c->tls, c->tls_order);
++		/*
++		 * Ordered after the count of its fork, for the readers that
++		 * take the reaped count first (cohost_stat_show()): whoever
++		 * sees this one gone also sees it made.
++		 */
++		smp_mb__before_atomic();
+ 		atomic_inc(c->thread ? &cohost_stat_threads_reaped : &cohost_stat_reaped);
+ 		kfree(c);
+ 	}
+@@ -500,3 +611,78 @@
  	llist_add(&c->dead, &cohost_dead);
  	mod_delayed_work(system_dfl_wq, &cohost_reap_work, 0);
  }
@@ -424,9 +436,13 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
 + */
 +void cohost_stat_show(struct seq_file *m, const char *prefix)
 +{
-+	/* gone before made: one counted gone between the two reads is not live */
-+	int reaped = atomic_read(&cohost_stat_reaped);
-+	int threads_reaped = atomic_read(&cohost_stat_threads_reaped);
++	/*
++	 * Gone before made, and acquire, against cohost_reap(): one counted
++	 * gone between the two reads is not live, and none counted gone is
++	 * missing from the made count, so live never goes below the truth.
++	 */
++	int reaped = atomic_read_acquire(&cohost_stat_reaped);
++	int threads_reaped = atomic_read_acquire(&cohost_stat_threads_reaped);
 +	int children = atomic_read(&cohost_stat_children);
 +	int threads = atomic_read(&cohost_stat_threads);
 +	unsigned long n, replays, full;

@@ -26,8 +26,10 @@ kernel stays classic:
 
   cohost: cohost=all needs kimage=shared, policy off
 
-A malformed list (empty entries, more than 16, off or all mixed with
-others) is refused the same way. Otherwise the initcall starts the
+A malformed list (empty entries, a trailing comma too, more than 16,
+off or all mixed with others) is refused the same way. An executable
+that is already gone from its path when it runs (unlinked, renamed
+over, a memfd) does not match: d_path() gives it a " (deleted)" suffix. Otherwise the initcall starts the
 spawner and says so:
 
   cohost: policy /system/bin/servicemanager, spawner tid N
@@ -105,7 +107,7 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
  #include <mem.h>
  #include <kern_util.h>
  #include <skas.h>
-@@ -647,6 +652,158 @@
+@@ -657,6 +662,164 @@
  }
  
  /*
@@ -117,7 +119,11 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
 + * path of exe_file as d_path() gives it (the task's own root, so after
 + * init's switch_root it is /system/bin/...), one without is its basename.
 + * Never the comm: it is cut to 15 characters, and many HALs share
-+ * "android.hardwar". "init" is pid 1's first exec (vinit, or ksuinit
++ * "android.hardwar". An executable that is gone from its path by the
++ * time it runs does not match -- one unlinked or renamed over while it
++ * was being exec'd, /proc/self/exe after an update replaced the file, a
++ * memfd: d_path() ends its path with " (deleted)", and the match takes
++ * the path as it is. "init" is pid 1's first exec (vinit, or ksuinit
 + * before it), "all" everything, "off" nothing: the classic kernel.
 + *
 + * Read from the host's argv in linux_main(), before there is a console;
@@ -156,7 +162,8 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
 +		return "is too long";
 +	strscpy(cohost_policy_buf, cohost_policy_arg, sizeof(cohost_policy_buf));
 +	while ((e = strsep(&rest, ","))) {
-+		if (!*e)
++		/* a trailing ',' too: "all," is not all mixed with something */
++		if (!*e || (rest && !*rest))
 +			return "has an empty entry";
 +		if (!strcmp(e, "off") || !strcmp(e, "all")) {
 +			/* alone or not at all: a list with "off" in it means what? */
@@ -246,7 +253,7 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
 +	exe = get_mm_exe_file(current->mm);
 +	if (!exe)
 +		return false;
-+	buf = kmalloc(PATH_MAX, GFP_KERNEL);
++	buf = __getname();
 +	path = buf ? d_path(&exe->f_path, buf, PATH_MAX) : ERR_PTR(-ENOMEM);
 +	if (!IS_ERR(path)) {
 +		base = strrchr(path, '/');
@@ -255,7 +262,8 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
 +			hit = !strcmp(cohost_policy_list[i],
 +				      strchr(cohost_policy_list[i], '/') ? path : base);
 +	}
-+	kfree(buf);
++	if (buf)
++		__putname(buf);
 +	fput(exe);
 +	return hit;
 +}
@@ -264,7 +272,7 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
   * /proc/cohost: the counters, then each co-hosted task -- every task with
   * a home -- with the host thread it runs in. A task's home lives until
   * the task is freed (arch_release_task_struct(), after a grace period), so
-@@ -656,6 +813,7 @@
+@@ -666,6 +829,7 @@
  {
  	struct task_struct *p, *t;
  
@@ -335,9 +343,9 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	for (;;) {
  		while (__atomic_load_n(&sp.req, __ATOMIC_ACQUIRE) == seen)
  			syscall(__NR_futex, &sp.req, FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0);
-@@ -145,7 +145,11 @@
- 	return NULL;
- }
+@@ -149,7 +149,11 @@
+ static int wd_handler_install(void);
+ #endif
  
 -/* Process context, interrupts enabled: pthread_create allocates. */
 +/*
@@ -348,7 +356,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  int os_cohost_init(void)
  {
  	sigset_t all, old;
-@@ -163,10 +167,22 @@
+@@ -173,10 +177,22 @@
  	pthread_sigmask(SIG_SETMASK, &old, NULL);
  	if (err)
  		return -err;

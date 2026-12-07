@@ -60,6 +60,13 @@ least 10 s: the test lenders keep host signals blocked for up to 5 s by
 design. Off arm64 there is no dump handler, so the watchdog does not
 start (-ENOSYS): its signal would kill the kernel process.
 
+The dump handler is installed by os_cohost_init(), before the spawner
+exists, and by the watchdog itself only on a kernel that has no spawner
+yet. A borrower is a clone of the spawner without CLONE_SIGHAND, and
+keeps the handlers it was made with, while it lets the dump signal in
+as soon as cohost_wd_on (in the shared image) is set: one made before
+the handler would die of the first dump.
+
 Once a minute it prints
 
   cohost: heartbeat Ts switches N syscalls N faults N borrowers L
@@ -109,7 +116,7 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
  #include <asm/sections.h>
  #include <asm/tlbflush.h>
  #include <asm/unistd.h>
-@@ -676,3 +678,76 @@
+@@ -686,3 +688,76 @@
  	return 0;
  }
  late_initcall(cohost_proc_init);
@@ -139,9 +146,9 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
 + */
 +static int cohost_wd_counters(char *buf, int len)
 +{
-+	/* gone before made, as cohost_stat_show() */
-+	int reaped = atomic_read(&cohost_stat_reaped);
-+	int threads_reaped = atomic_read(&cohost_stat_threads_reaped);
++	/* gone before made, and acquire, as cohost_stat_show() */
++	int reaped = atomic_read_acquire(&cohost_stat_reaped);
++	int threads_reaped = atomic_read_acquire(&cohost_stat_threads_reaped);
 +	int children = atomic_read(&cohost_stat_children);
 +	int threads = atomic_read(&cohost_stat_threads);
 +
@@ -252,7 +259,31 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  #ifdef __aarch64__
  		sp.pid = cohost_raw_clone(0, sp.stack, NULL, sp.fn, sp.arg);
  #else
-@@ -233,6 +248,7 @@
+@@ -130,6 +145,10 @@
+ 	return NULL;
+ }
+ 
++#ifdef __aarch64__
++static int wd_handler_install(void);
++#endif
++
+ /* Process context, interrupts enabled: pthread_create allocates. */
+ int os_cohost_init(void)
+ {
+@@ -138,6 +157,12 @@
+ 
+ 	if (spawner_up)
+ 		return 0;
++#ifdef __aarch64__
++	/* before the spawner makes any borrower: see wd_handler_install() */
++	err = wd_handler_install();
++	if (err)
++		return err;
++#endif
+ 	/* C2: the static TLS layout, once, here in the kernel process */
+ 	os_cohost_thread_tls_size();
+ 	/* Block everything while creating it, so the new thread never runs
+@@ -233,6 +258,7 @@
  	sigfillset(set);
  	sigdelset(set, SIGSEGV);
  	sigdelset(set, SIGBUS);
@@ -260,7 +291,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  }
  
  /* Set in a borrower process: only it may sync a co-hosted mm. */
-@@ -295,8 +311,14 @@
+@@ -295,8 +321,14 @@
  	int status, err = 0;
  
  	*done = 0;
@@ -276,7 +307,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  
  	*t_start = mono_ns();
  	/* exit_signal 0: no SIGCHLD; reaped below with __WALL. The struct
-@@ -384,7 +406,8 @@
+@@ -384,7 +416,8 @@
  	int go, err = 0;
  
  	sigfillset(&all);
@@ -286,7 +317,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	pool->cpu = cpu;
  	pool->fn = fn;
  	pool->arg = arg;
-@@ -946,6 +969,8 @@
+@@ -946,6 +979,8 @@
  	sigaddset(&set, SIGILL);
  	sigaddset(&set, SIGTRAP);
  	sigaddset(&set, SIGFPE);
@@ -295,7 +326,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &set, NULL, _NSIG / 8);
  	return 0;
  }
-@@ -1116,6 +1141,16 @@
+@@ -1116,6 +1151,16 @@
  /* Who runs each CPU: a borrower's home, or NULL for the kernel process. */
  static struct os_cohost_home *cpu_holder[COHOST_MAX_CPUS];
  
@@ -312,7 +343,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  void os_cohost_holder(int cpu, int *pid, int *tid)
  {
  	struct os_cohost_home *h = __atomic_load_n(&cpu_holder[cpu], __ATOMIC_SEQ_CST);
-@@ -1242,6 +1277,7 @@
+@@ -1242,6 +1287,7 @@
  	struct os_cohost_home *target = to ? to : &cpu_home[cpu];
  
  	cohost_switch_count++;
@@ -320,7 +351,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	timer_give(cpu);
  	if (dead && self_home) {
  		cohost_hand(target, you, cpu);
-@@ -1797,6 +1833,8 @@
+@@ -1797,6 +1843,8 @@
  	 * resets it to the default -- the whole process is killed.
  	 */
  	sigaddset(&set, SIGSYS);
@@ -329,7 +360,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &set, NULL, _NSIG / 8);
  }
  
-@@ -1901,3 +1939,426 @@
+@@ -1901,3 +1949,450 @@
  	/* the last thread of a process does not clear it: the process is gone */
  	return syscall(__NR_tgkill, home->pid, home->tid, 0) < 0 && errno == ESRCH;
  }
@@ -717,36 +748,56 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +	return NULL;
 +}
 +
++#ifdef __aarch64__
 +/*
-+ * From an initcall, before the first borrower is forked: they inherit the
-+ * dump handler. counters and symbol are kernel code that the watchdog
++ * The dump handler, for good and whether a watchdog runs or not. A
++ * borrower is a clone of the spawner without CLONE_SIGHAND: it keeps the
++ * handlers the kernel process had when it was made. But it lets the dump
++ * signal in as soon as cohost_wd_on says so, and that is in the shared
++ * image: one made before the watchdog started would die of the default
++ * action at the first dump. So os_cohost_init() installs it before the
++ * spawner exists; the watchdog only on a kernel that has no spawner
++ * (yet), whose CPU threads are signalled too, and no borrower.
++ */
++static int wd_handler_up;
++
++static int wd_handler_install(void)
++{
++	struct sigaction sa = { };
++
++	if (wd_handler_up)
++		return 0;
++	sa.sa_sigaction = wd_dump_handler;
++	sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
++	sigfillset(&sa.sa_mask);
++	if (sigaction(COHOST_WD_SIGNAL, &sa, NULL) < 0)
++		return -errno;
++	wd_handler_up = 1;
++	return 0;
++}
++#endif
++
++/*
++ * From an initcall. counters and symbol are kernel code that the watchdog
 + * thread calls: they must only read and format, it is no task and no CPU.
 + */
 +int os_cohost_watchdog_start(int secs, int skip, int ncpus,
 +			     int (*counters)(char *buf, int len),
 +			     int (*symbol)(char *buf, int len, unsigned long addr))
 +{
-+	struct sigaction sa = { };
++#ifdef __aarch64__
 +	sigset_t all, old;
 +	pthread_t t;
 +	int err;
 +
-+#ifndef __aarch64__
-+	/* no dump handler here: the signal would kill the kernel process */
-+	return -ENOSYS;
-+#endif
++	err = wd_handler_install();	/* a no-op once os_cohost_init() ran */
++	if (err)
++		return err;
 +	wd_secs = secs;
 +	wd_skip = skip;
 +	wd_ncpus = ncpus < COHOST_MAX_CPUS ? ncpus : COHOST_MAX_CPUS;
 +	wd_counters = counters;
 +	wd_symbol = symbol;
-+#ifdef __aarch64__
-+	sa.sa_sigaction = wd_dump_handler;
-+	sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
-+	sigfillset(&sa.sa_mask);
-+	if (sigaction(COHOST_WD_SIGNAL, &sa, NULL) < 0)
-+		return -errno;
-+#endif
 +	sigfillset(&all);
 +	pthread_sigmask(SIG_SETMASK, &all, &old);
 +	err = pthread_create(&t, NULL, wd_main, NULL);
@@ -755,6 +806,10 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +		return -err;
 +	__atomic_store_n(&cohost_wd_on, 1, __ATOMIC_RELEASE);
 +	return 0;
++#else
++	/* no dump handler here: the signal would kill the kernel process */
++	return -ENOSYS;
++#endif
 +}
 diff --git a/arch/um/os-Linux/internal.h b/arch/um/os-Linux/internal.h
 --- a/arch/um/os-Linux/internal.h

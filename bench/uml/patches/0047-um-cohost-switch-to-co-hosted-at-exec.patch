@@ -24,9 +24,14 @@ not co-hosted yet:
 The rest of the exec only builds page tables. On its way out of the
 kernel the marked task moves to a borrower of its own,
 cohost_exec_start() -> cohost_move_current() (0043), which maps the mm
-whole and starts the new program there, and prints the banner:
+whole and starts the new program there, and prints the banner, once
+per switch and never ratelimited (it is how a boot shows what switched):
 
   cohost: pid 65 (cohost-hello) runs co-hosted in host pid 135
+
+cohost_test's own exec thread is never marked: it lends itself a
+borrower of the test's, and a mark would move it again on its way out
+of the kernel thread (thread.cohost_test_exec, set before its exec).
 
 The mark is checked at two places, both in the kernel process with no
 locks held: the top of userspace()'s loop, for a classic task's execve
@@ -45,6 +50,11 @@ Before, every such mm allocated stub pages it never used.
 destroy_context() already treated pid -1, sock 0 and stack 0 as no
 stub. The classic syscall_stub_* paths are reached only for classic
 mms: every user of id.stack, id.sock, id.pid and mm_list was checked.
+That check found an older hole, fixed here: when start_userspace()
+fails, init_new_context() freed the stub pages but left the mm on
+mm_list, and the caller frees the mm without destroy_context(), so the
+SIGCHLD reaper's next walk of mm_list read a freed mm. It now takes
+the mm off the list first.
 
 Not as in the plan: the plan let init_new_context() make a kernel
 thread's exec mm co-hosted directly when cohost=all, keyed on
@@ -99,7 +109,7 @@ diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
 diff --git a/arch/um/include/asm/processor-generic.h b/arch/um/include/asm/processor-generic.h
 --- a/arch/um/include/asm/processor-generic.h
 +++ b/arch/um/include/asm/processor-generic.h
-@@ -37,6 +37,12 @@
+@@ -37,6 +37,17 @@
  	struct os_cohost_home *cohost_home;
  	/* C1.8b: a forked co-hosted task: its borrower, freed with the task */
  	void *cohost_child;
@@ -109,6 +119,11 @@ diff --git a/arch/um/include/asm/processor-generic.h b/arch/um/include/asm/proce
 +	 * (cohost_exec_start()). Set and cleared by the task itself.
 +	 */
 +	int cohost_pending;
++	/*
++	 * cohost_test's exec thread: it makes its own exec co-hosted, so
++	 * cohost= must not mark it too. Set by the test before its exec.
++	 */
++	int cohost_test_exec;
  
  	/* Contains variable sized FP registers */
  	struct pt_regs regs;
@@ -155,7 +170,7 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
   */
  atomic_t cohost_stat_execs, cohost_stat_sigs, cohost_stat_vforks, cohost_stat_refaults;
  /*
-@@ -395,6 +396,13 @@
+@@ -395,6 +396,14 @@
  		cohost_lost("start", err);
  		do_group_exit(SIGKILL);
  	}
@@ -163,13 +178,14 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
 +	if (current->thread.cohost_pending) {
 +		current->thread.cohost_pending = 0;
 +		atomic_inc(&cohost_stat_execs);
-+		pr_info_ratelimited("cohost: pid %d (%s) runs co-hosted in host pid %d\n",
-+				    task_pid_nr(current), current->comm, os_cohost_host_pid());
++		/* once per program cohost= switched: never dropped */
++		pr_info("cohost: pid %d (%s) runs co-hosted in host pid %d\n",
++			task_pid_nr(current), current->comm, os_cohost_host_pid());
 +	}
  	mmap_read_lock(mm);
  	flush_tlb_mm(mm);
  	mmap_read_unlock(mm);
-@@ -804,6 +812,50 @@
+@@ -820,6 +829,56 @@
  }
  
  /*
@@ -184,8 +200,14 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
 + */
 +void cohost_new_exec(void)
 +{
-+	/* asked once per exec, whatever the task: it counts pid 1's first */
-+	if (!cohost_policy_match() || current->thread.cohost_home)
++	/*
++	 * Asked once per exec, whatever the task: it counts pid 1's first.
++	 * cohost_test's exec thread lends itself a borrower of the test's
++	 * own (lend_home): marked here as well, it would move again on its
++	 * way out of the kernel thread, into the program it already runs.
++	 */
++	if (!cohost_policy_match() || current->thread.cohost_home ||
++	    current->thread.cohost_test_exec)
 +		return;
 +	if (!current->mm->context.cohost)
 +		cohost_mm_drop_stub(current->mm);
@@ -257,11 +279,12 @@ diff --git a/arch/um/kernel/process.c b/arch/um/kernel/process.c
  	userspace(&current->thread.regs.regs);
  }
  
-@@ -260,6 +262,7 @@
+@@ -260,6 +262,8 @@
  	/* where src runs is not where dst will, and dst owns no borrower */
  	dst->thread.cohost_home = NULL;
  	dst->thread.cohost_child = NULL;
 +	dst->thread.cohost_pending = 0;
++	dst->thread.cohost_test_exec = 0;
  
  	return 0;
  }
@@ -327,7 +350,21 @@ diff --git a/arch/um/kernel/skas/mmu.c b/arch/um/kernel/skas/mmu.c
  	ret = start_userspace(new_id);
  	if (ret < 0) {
  		printk(KERN_ERR "%s: start_userspace failed: %d\n",
-@@ -137,27 +145,12 @@
+@@ -100,6 +108,13 @@
+ 	return 0;
+ 
+  out_free:
++	/*
++	 * Off mm_list again: the caller frees the mm without
++	 * destroy_context(), and the SIGCHLD reaper would walk into it.
++	 * start_userspace() has killed and reaped its stub, if there was one.
++	 */
++	scoped_guard(spinlock_irqsave, &mm_list_lock)
++		list_del(&mm->context.list);
+ 	free_pages(new_id->stack, ilog2(STUB_DATA_PAGES));
+  out:
+ 	return ret;
+@@ -137,27 +152,12 @@
  	}
  }
  
@@ -360,7 +397,7 @@ diff --git a/arch/um/kernel/skas/mmu.c b/arch/um/kernel/skas/mmu.c
  	/*
  	 * Killing a stub is cheap; waiting for it to die is not, and this path
  	 * runs twice for every guest execve. os_kill_ptraced_process() with
-@@ -188,21 +181,71 @@
+@@ -188,21 +188,71 @@
  			scoped_guard(spinlock_irqsave, &mm_list_lock)
  				list_add(&d->list, &dying_stubs);
  			os_kill_ptraced_process(mmu->id.pid, 0);
@@ -457,3 +494,15 @@ diff --git a/arch/um/os-Linux/skas/process.c b/arch/um/os-Linux/skas/process.c
  
  		if (using_seccomp && uml_sc_ticks_per_us) {
  			t0 = stub_cycles();
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -1048,6 +1048,8 @@
+ 			fput(out);
+ 		}
+ 	}
++	/* the test makes this exec co-hosted itself, whatever cohost= says */
++	current->thread.cohost_test_exec = 1;
+ 	t->exec_err = kernel_execve(CX_PATH, argv, envp);
+ 	CXT("cx execve", t->exec_err, current->thread.regs.regs.gp[HOST_PC]);
+ 	if (t->exec_err) {
