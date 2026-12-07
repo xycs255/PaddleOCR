@@ -12,6 +12,9 @@
 //      控制台以 root 运行，并在 mkshrc 末尾加一个 su 函数（只在这个控制台里定义），让 App 发的「su 0 …」照常工作
 //   5. 切换根目录，清空环境变量，exec /system/bin/init selinux_setup
 //
+// 调试用（C3 同址模式测试，App 不传）：vm.cohost_selftest=<程序>[,参数…] 在第 1 步之前先跑一个测试程序，
+// 见 selftest()。
+//
 // 编译：静态链接（它运行在虚拟机里，用什么 C 库都行）。
 // 出错时打印原因并停住，不让内核 panic 刷掉日志。
 
@@ -23,9 +26,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define NEWROOT "/newroot"
@@ -67,7 +72,7 @@ static void node(const char *path, mode_t mode, int maj, int min) {
     if (mknod(path, mode, makedev(maj, min)) < 0 && errno != EEXIST) die("mknod %s", path);
 }
 
-// 读内核命令行里 key= 的值
+// 读内核命令行里 key= 的值；out 为 NULL 时只看有没有这个参数（只写 key 的开关也算）
 static int cmdline_get(const char *key, char *out, size_t sz) {
     char buf[4096];
     int fd = open("/proc/cmdline", O_RDONLY);
@@ -78,12 +83,57 @@ static int cmdline_get(const char *key, char *out, size_t sz) {
     buf[n] = 0;
     size_t kl = strlen(key);
     for (char *p = strtok(buf, " \n"); p; p = strtok(NULL, " \n")) {
+        if (!out && !strcmp(p, key)) return 1;
         if (!strncmp(p, key, kl) && p[kl] == '=') {
-            snprintf(out, sz, "%s", p + kl + 1);
+            if (out) snprintf(out, sz, "%s", p + kl + 1);
             return 1;
         }
     }
     return 0;
+}
+
+// vm.cohost_selftest=<程序>[,参数,…]：挂分区之前 fork + exec 这个程序（比如 vinit.cpio 里的 /cohost-hello），
+// 等它退出，打印「vinit: selftest exit N」，然后照常往下开机；再加 vm.cohost_selftest_poweroff 就测完关机（UML 退出）。
+// 不用安卓镜像、几分钟一次：vinit 自己是普通进程，同址测试可以由启动参数决定它起的程序怎么跑（C3 计划 T1/R1）；
+// 不开同址时就是对照组，证明测试程序本身没问题（cohost-hello 退出 42）。
+// 参数用逗号隔开：参数经 qemu-test.sh 的 run.sh 和 UML 拼接 argv 到命令行，引号保不住，空格会把它拆成别的启动参数。
+// 环境和内核里 cohost_test 起 /cohost-hello 时一样（cohost-sh.sh 检查 COHOST 能一路传下去），值标出是 vinit 起的。
+// App 不传这两个参数；不认识的参数 vinit 本来就不管。
+static void selftest(void) {
+    char val[512];
+    if (!cmdline_get("vm.cohost_selftest", val, sizeof val) || !val[0]) return;
+    char *argv[16];
+    int argc = 0;
+    char *save;
+    for (char *a = strtok_r(val, ",", &save); a && argc < 15; a = strtok_r(NULL, ",", &save)) argv[argc++] = a;
+    argv[argc] = NULL;
+    char *envp[] = {"HOME=/", "COHOST=vinit", NULL};
+    say("selftest %s（%d 个参数）", argv[0], argc - 1);
+    pid_t pid = fork();
+    if (pid == 0) {
+        // 标准输入输出是 pid 1 的 /dev/console（内核自带的 initramfs 里有这个节点），子进程照用
+        execve(argv[0], argv, envp);
+        say("selftest exec %s 失败（%s）", argv[0], strerror(errno));
+        _exit(127);
+    }
+    if (pid < 0) {
+        say("selftest fork 失败（%s）", strerror(errno));
+    } else {
+        int st;
+        pid_t r;
+        // 测试程序留下的孤儿进程也归 pid 1，这里只等它本身
+        while ((r = waitpid(pid, &st, 0)) < 0 && errno == EINTR)
+            ;
+        if (r != pid) say("selftest waitpid 失败（%s）", strerror(errno));
+        else if (WIFEXITED(st)) say("selftest exit %d", WEXITSTATUS(st));
+        else say("selftest signal %d", WTERMSIG(st));
+    }
+    if (cmdline_get("vm.cohost_selftest_poweroff", NULL, 0)) {
+        say("selftest 完，关机");
+        sync();
+        reboot(RB_POWER_OFF);
+        die("关机");
+    }
 }
 
 // 把镜像里的文件拷到 tmpfs，末尾追加一段，再绑定回原位置（镜像不改）
@@ -283,6 +333,7 @@ int main(void) {
     mkdir("/proc", 0555);
     must_mount("proc", "/proc", "proc", 0, NULL);
     say("第一阶段开始");
+    selftest();
 
     char disks[512] = "system,vendor,product,system_ext,system_dlkm,userdata";
     cmdline_get("vm.disks", disks, sizeof disks);

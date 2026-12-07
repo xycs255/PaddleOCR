@@ -96,8 +96,10 @@ mkdir -p "$T/proc"
 if mount -t proc proc "$T/proc" 2>err; then
 	chk proc-maps yes "$(grep -q "$BB" "$T/proc/self/maps" && echo yes)"
 	chk proc-status yes "$(grep -q '^Threads:' "$T/proc/self/status" && echo yes)"
-	# C3：/proc/cohost 列出每个同址进程（这个 sh 自己也在）；clock_gettime 走 vDSO，不进内核
-	if [ -e "$T/proc/cohost" ]; then
+	# C3：/proc/cohost 列出每个同址进程（这个 sh 自己也在）；clock_gettime 走 vDSO，不进内核。
+	# 一个同址进程都没有就是普通方式跑（vinit 的 vm.cohost_selftest 对照组），不查；
+	# cohost_test 起的（COHOST=1）一定是同址，照查
+	if [ -e "$T/proc/cohost" ] && { [ "$COHOST" = 1 ] || grep -q '^task ' "$T/proc/cohost"; }; then
 		chk proc-cohost yes "$(grep -q "^task $$ " "$T/proc/cohost" && echo yes)"
 		[ -x "$HELLO" ] && chk vdso ok "$("$HELLO" vdso "$T/proc/cohost" 2>&1)"
 	fi

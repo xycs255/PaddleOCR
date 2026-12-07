@@ -9,6 +9,10 @@
 #           GSI=<system.img>（用导入的系统：只换 system，vendor/system_dlkm 用镜像目录里的，和手机 App 一样挂 5 个盘）
 #           STRESS=<n>（同址测试时 busybox 测试集同时跑 n 份）
 #           STOP_AT=<正则>（日志里一出现就关掉 QEMU，比如同址测试用 STOP_AT="Run /init as init process|Kernel panic"）
+#           PROBE_START=<秒>（开机后多久第一次敲探针，默认 900）、PROBE_EVERY=<秒>（之后每隔多久，默认 300）
+# 不开安卓、只跑一个测试程序：额外内核参数加 vm.cohost_selftest=/cohost-hello[,参数,…] vm.cohost_selftest_poweroff
+#   （vinit 在挂分区之前 fork + exec 它，打印「vinit: selftest exit N」后关机，见 vinit.c 的 selftest()）。
+# UML 退出后打印外层系统里还剩哪些进程、几个还映射着 UML 的物理内存（memfd uml-physmem）：应该是 0
 # 镜像目录里要有：system.img vendor.img product.img system_ext.img system_dlkm.img（lpunpack 拆出来的）
 set -euo pipefail
 KERNEL=$1 IMG=$2 LOG=$3 TIMEOUT=${4:-3000}; shift 4 || true
@@ -65,9 +69,19 @@ cat > "$D/run.sh" <<RUN
 #!/bin/sh
 cd /w
 # 调试探针：userdebug 镜像在控制台上开了 shell（console 服务），定时往里敲命令看服务状态和崩溃日志
+# 开始时间和间隔在主机上代进来（PROBE_START / PROBE_EVERY），这个外层系统里没有这两个环境变量。
+# 分段睡，UML 退出（/tmp/uml.rc 出现）后两秒内结束：「probe | linux」这条管道要等两边都退出，
+# 不然 UML 关机或重启后还要白等到下一次敲探针
+nap() {
+  t=0
+  while [ \$t -lt \$1 ]; do [ -e /tmp/uml.rc ] && return 1; sleep 2; t=\$((t + 2)); done
+  [ ! -e /tmp/uml.rc ]
+}
 probe() {
-  sleep \${PROBE_START:-900}
+  nap ${PROBE_START:-900} || return 0
   while :; do
+    read up rest < /proc/uptime
+    echo "HOST: 敲探针（第 \$BOOTN 次开机，外层系统已运行 \${up%.*} 秒）" >&2
     # 额外探针（放最前面，后面导 logcat 很慢）：工作盘上有 probe-extra.txt 就原样敲进控制台（PROBE_EXTRA=<文件> 时拷进来）
     [ -f /w/probe-extra.txt ] && cat /w/probe-extra.txt
     [ -f /w/probe-extra-\$BOOTN.txt ] && cat /w/probe-extra-\$BOOTN.txt
@@ -77,8 +91,21 @@ probe() {
     # 崩溃缓冲区很小，直接打出来（abort 原因、tombstone 摘要）；完整 logcat 在模拟环境里导出要好几分钟
     echo 'echo ==崩溃==; logcat -d -b crash -v brief | grep -E "Abort message|F libc|F DEBUG.*(pid|Cmdline|signal)" | tail -40; logcat -d -v brief | grep -iE "^[EFW]/.*(hwc|compos|sensor|HostConnection|goldfish|gralloc|EGL)" | tail -40; echo ==崩溃结束=='
     echo 'echo ==探针==; getprop | grep -E "init.svc.(zygote|system_server|servicemanager|surfaceflinger|netd|bpfloader|vold)|boot_completed"; logcat -d -b all -v threadtime > /data/local/tmp/vm-logcat.txt; sync; grep -E " [EF] (netd|Netd|zygote|Zygote|AndroidRuntime|SystemServer|system_server|art|linker|SurfaceFlinger|surfaceflinger|EGL|egl|gralloc|HostConnection|RanchuHwc|DEBUG|libc)" /data/local/tmp/vm-logcat.txt | tail -60; echo ==探针结束=='
-    sleep \${PROBE_EVERY:-300}
+    nap ${PROBE_EVERY:-300} || return 0
   done
+}
+# UML 退出后外层系统里还剩什么：UML 的进程（内核进程、借用进程）都该跟着退出。
+# 内核线程（父进程是 2）不列；映射着 memfd uml-physmem 的进程数应该是 0，不是 0 时等几秒再看是不是在退出途中
+leftovers() {
+  echo "HOST: UML 退出后的进程："
+  ps -eo pid,ppid,stat,comm | while read pid ppid rest; do [ "\$ppid" = 2 ] || [ "\$pid" = 2 ] || echo "HOST:   \$pid \$ppid \$rest"; done
+  for t in 0 1 2 3 4 5; do
+    m=\$(grep -l uml-physmem /proc/[0-9]*/maps 2>/dev/null | wc -l)
+    [ "\$m" = 0 ] && break
+    sleep 1
+  done
+  echo "HOST: 还映射着 uml-physmem 的进程：\$m（\${t} 秒后）"
+  [ "\$m" = 0 ] || grep -l uml-physmem /proc/[0-9]*/maps 2>/dev/null | sed 's,^,HOST:   ,'
 }
 # 「bootloader」：每次开机从 init_boot 分区取出 ramdisk 交给内核（内核自己解 lz4/gzip）
 load_ramdisk() {
@@ -92,13 +119,15 @@ export BOOTN=1
 while :; do
 load_ramdisk
 echo "HOST: 启动 UML（第 \$BOOTN 次开机）"
-probe | ./linux mem=\${UML_MEM:-2048M} initrd=/w/ramdisk.img reboot_exit \\
+rm -f /tmp/uml.rc
+probe | { ./linux mem=\${UML_MEM:-2048M} initrd=/w/ramdisk.img reboot_exit \\
   $DISKS \\
   androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.serialno=VM0001 'androidboot.logcat=*:S' \\
   printk.devkmsg=on vm.prop.apexd.config.dm_create.timeout=60000 \\
-  con=null con0=fd:0,fd:1 seccomp=on $EXTRA
-rc=\$?
+  con=null con0=fd:0,fd:1 seccomp=on $EXTRA; echo \$? > /tmp/uml.rc; }
+rc=\$(cat /tmp/uml.rc)
 echo "HOST: UML 退出 \$rc"
+leftovers
 [ \$rc = 99 ] && [ \$BOOTN -lt ${BOOTS:-1} ] || break
 BOOTN=\$((BOOTN + 1))
 done
@@ -113,7 +142,7 @@ rm -f "$W/work.img" && mkfs.ext4 -q -d "$D" "$W/work.img" 6G
 R="$W/hostroot"; rm -rf "$R" && mkdir -p "$R/bin" "$R/lib"
 cp "$BB" "$R/bin/busybox"
 cp /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 /usr/aarch64-linux-gnu/lib/libc.so.6 /usr/aarch64-linux-gnu/lib/libgcc_s.so.1 "$R/lib/"  # UML glibc 版是动态链接
-for a in sh mount mkdir sleep cat echo poweroff sync ifconfig od dd head tr; do ln -sf busybox "$R/bin/$a"; done
+for a in sh mount mkdir sleep cat echo poweroff sync ifconfig od dd head tr ps grep wc sed; do ln -sf busybox "$R/bin/$a"; done
 cat > "$R/init" <<'INIT'
 #!/bin/sh
 mkdir -p /proc /sys /dev /w /tmp
