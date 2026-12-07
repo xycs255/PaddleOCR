@@ -1549,6 +1549,91 @@ static int po_tests(void)
 }
 
 /*
+ * 0051: the kernel's vmalloc unmap log, driven from here through
+ * /proc/cohost-kvm-test (kernel/cohost_test.c, there with cohost_test or
+ * cohost_kvm_test=1). This process's host process maps a kernel test
+ * page, sleeps while the kernel unmaps it and maps a new generation
+ * there, and must read the new one once it runs again. "lap": the log
+ * goes round inside its replay, before the slot is read. "tag": the
+ * unmap was logged by a gone borrower that had this host pid. Each in a
+ * child of its own. Not co-hosted (or no such file): skipped.
+ */
+static int kv_one(const char *path, const char *cmd, char *line, int len)
+{
+	int fd, r, e;
+
+	fd = open(path, O_RDWR);
+	if (fd < 0)
+		return -errno;
+	r = write(fd, cmd, strlen(cmd));
+	e = r < 0 ? errno : 0;
+	lseek(fd, 0, SEEK_SET);
+	r = read(fd, line, len - 1);
+	line[r > 0 ? r : 0] = 0;
+	if (r > 0 && line[r - 1] == '\n')
+		line[r - 1] = 0;
+	close(fd);
+	return -e;
+}
+
+static int kv_tests(void)
+{
+	static const char *const cmd[2] = { "lap", "tag" };
+	const char *dir = "/cohost-kv-proc";
+	char *res = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	char path[64];
+	int i, mounted = 0, bad = 0, ran = 0;
+
+	if (res == MAP_FAILED)
+		return 1;
+	snprintf(path, sizeof(path), "/proc/cohost-kvm-test");
+	if (access("/proc/self", F_OK)) {
+		mkdir(dir, 0755);
+		if (mount("proc", dir, "proc", 0, NULL) == 0)
+			mounted = 1;
+		snprintf(path, sizeof(path), "%s/cohost-kvm-test", dir);
+	}
+	printf("cohost-hello: kvm:");
+	for (i = 0; i < 2; i++) {
+		char *line = res + i * 1024;
+		int st, e;
+		pid_t p;
+
+		fflush(stdout);
+		memset(line, 0, 1024);
+		p = fork();
+		if (p == 0) {
+			alarm(60);
+			e = kv_one(path, cmd[i], line + 4, 1020);
+			memcpy(line, &e, sizeof(e));
+			_exit(0);
+		}
+		st = p > 0 ? child_status(p) : -1;
+		memcpy(&e, line, sizeof(e));
+		if (!WIFEXITED(st) || WEXITSTATUS(st)) {
+			printf(" %s: child %#x (WRONG);", cmd[i], st);
+			bad = 1;
+		} else if (e == -ENOENT || e == -ENXIO) {
+			printf(" %s: %s, skipped;", cmd[i], e == -ENOENT ? "no /proc/cohost-kvm-test" :
+			       "not co-hosted");
+		} else {
+			ran++;
+			if (e)
+				bad = 1;
+			printf(" %s%s%s;", line + 4, e ? " " : "",
+			       e == -ESTALE ? "(WRONG)" : e ? strerror(-e) : "");
+		}
+	}
+	printf(" %d run (%s)\n", ran, bad ? "WRONG" : "ok");
+	fflush(stdout);
+	if (mounted)
+		umount(dir);
+	rmdir(dir);
+	munmap(res, 4096);
+	return bad;
+}
+
+/*
  * C1.9: busybox sh, co-hosted, runs the test suite (cohost-sh.sh): pipes,
  * subshells, jobs, signals, files, exec -- every command a co-hosted
  * process of its own. Its output goes to the same stdout.
@@ -1678,6 +1763,8 @@ int main(int argc, char **argv)
 		return hyg_tests() ? 43 : 42;	/* 0049's items alone */
 	if (argc > 1 && !strcmp(argv[1], "pageout"))
 		return po_tests() ? 43 : 42;	/* 0050's items alone */
+	if (argc > 1 && !strcmp(argv[1], "kvm"))
+		return kv_tests() ? 43 : 42;	/* 0051's items alone */
 	if (argc > 2 && !strcmp(argv[1], "vdso"))
 		return vdso_test(argv[2]);
 	if (argc > 1 && !strcmp(argv[1], "segv")) {
@@ -1741,8 +1828,9 @@ int main(int argc, char **argv)
 	}
 	{
 		int f = fork_tests(), t = thread_tests(), sd = shootdown_tests(), p = ptrace_tests(),
-		    fp = fp_tests(), hy = hyg_tests(), po = po_tests(), b = busybox_tests();
+		    fp = fp_tests(), hy = hyg_tests(), po = po_tests(), kv = kv_tests(),
+		    b = busybox_tests();
 
-		return f || t || sd || p || fp || hy || po || b ? 43 : 42;
+		return f || t || sd || p || fp || hy || po || kv || b ? 43 : 42;
 	}
 }

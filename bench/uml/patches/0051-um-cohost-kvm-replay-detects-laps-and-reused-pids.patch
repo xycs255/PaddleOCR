@@ -1,0 +1,743 @@
+Subject: [PATCH] um/cohost: kvm replay detects laps and reused pids
+
+Two holes in the replay of the kernel vmalloc unmap log (C3 memory#7,
+the verified claim 'kvm-lap', and critic#2):
+
+- Laps. kvm_catch_up() checked once, against where it started, whether
+  the process was too far behind, then read the slots with no lock.
+  Writers never wait for readers: a writer that went round the log
+  meanwhile overwrote a slot before it was read, the old unmap was never
+  seen, and the position still moved past it. The process kept a kernel
+  page at an address that may already be reused -- a freed physical page
+  it can read and write -- until its next replay, which drops everything
+  for being too far behind. Now the replay reloads the head after the
+  loop; if it is a whole log (or more) past where the replay started
+  (>=: a writer may be storing into the first slot), it drops all of
+  vmalloc space before the position moves (0041's order) and counts a
+  lap. /proc/cohost's kvm line gains "laps".
+- The kernel process now replays up to a whole log behind, not half:
+  dropping all of vmalloc space there pulls the stacks from under its
+  other CPU threads, and one that has just touched a page of its stack
+  and passes it to a host syscall gets EFAULT. The first version of the
+  lap test put the kernel process 4112 entries behind and so made it
+  drop everything: __local_ipi_set()'s sigprocmask() panicked with
+  errno 14, or UML died of SIGSEGV, in 3 of 5 boots at 4 CPUs. With laps
+  caught, the half-log margin is not needed to be correct. Borrowers
+  keep it (a drop is cheap there), and the kernel process still drops
+  everything when it has to (a whole log behind, or lapped).
+- Reused pids. Entries were tagged with the logger's host pid, and a
+  replay skipped entries with its own. A borrower that exited with
+  entries still unreplayed in the kernel process can have its pid reused
+  by a borrower forked from it, which inherits the old pages and skips
+  their unmaps as its own: stale for good. Entries now carry a 64-bit
+  generation per host process: 0 in the kernel process, a new one taken
+  first thing in every borrower (home_borrower, pool_borrower and the
+  test's borrower), copied to its later host threads with the TLS. The
+  tag is in TLS, so there is no getpid() per logged entry either.
+  C1.10b's stale report names the generation.
+
+Test hooks, for the new cohost-hello "kvm" item: cohost_kvm_test=1 (on
+with cohost_test too) makes /proc/cohost-kvm-test. A co-hosted process
+writes "lap" or "tag"; in its own host process B the kernel maps a test
+page A with generation 1, reads it, and sleeps; a kernel thread X, once
+B is off its CPU, unmaps A, maps generation 2 there and wakes B. lap: X
+unmaps with a real flush (logged; B, off its CPU, is not shot), and B's
+next replay, between its snapshot of the head and its first slot, logs
+dummy entries until the log has gone round past A's entry. Arming first
+logs a quarter of a log of them and has the kernel process replay that
+far, so the lap leaves the kernel process less than a whole log behind
+(it replays, skipping its own entries) while B starts less than half a
+log behind (it replays rather than dropping). (Done in the replay itself:
+a writer on another CPU can be stuck in smp_call_function() waiting for
+the very CPU the replay holds with interrupts off.) tag: X logs the
+unmap as an exited borrower that had B's host pid. B reads A inside
+that first replay, still with interrupts off, before a waiting shootdown
+could replay again. The write fails with ESTALE if B read generation 1,
+ETIME if the setup did not come about (retried up to 3 times).
+
+Before this patch (with the hooks): lap and tag both read generation 1
+(cohost_test=20 at 4 CPUs, R1 at 2). After: generation 2, laps +1, and
+the kernel process replays the lap (3099 entries behind) instead of
+dropping everything.
+
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -289,7 +289,8 @@
+ extern void os_ipi_recheck(int cpu);
+ extern int os_alarm_take_pending(void);
+ extern unsigned long os_cohost_kvm_logged(void);
+-extern long os_cohost_kvm_find(unsigned long addr, int *pid, unsigned long *seen);
++extern long os_cohost_kvm_find(unsigned long addr, unsigned long *tag, unsigned long *seen);
++extern unsigned long os_cohost_kvm_tag(void);
+ extern unsigned long os_cohost_irqs(void);
+ extern unsigned long os_cohost_switches(void);
+ /* kernel vmalloc space is mapped per host process */
+@@ -305,7 +306,15 @@
+ /* /proc/cohost: borrowers forked and the wait for each; vmalloc replays */
+ extern void os_cohost_spawn_stats(unsigned long *n, unsigned long long *wait_ns,
+ 				  unsigned long long *max_ns);
+-extern void os_cohost_kvm_stats(unsigned long *replays, unsigned long *full_drops);
++extern void os_cohost_kvm_stats(unsigned long *replays, unsigned long *full_drops,
++				unsigned long *laps);
++/* cohost_kvm_test: laps and reused pids in the vmalloc unmap log (0051) */
++extern void os_cohost_kvm_test_log_reused(unsigned long start, unsigned long len, int pid);
++extern void os_cohost_kvm_test_arm(int tid, unsigned long addr, unsigned long lap_at);
++extern int os_cohost_kvm_test_state(unsigned int *val);
++extern void os_cohost_kvm_test_disarm(void);
++extern void os_cohost_kvm_test_info(unsigned long info[5]);
++extern int os_cohost_kvm_test_mapped(unsigned long addr);
+ extern void os_cohost_unmap_guest(void);
+ /* the host watchdog, cohost_watchdog=<s>; symbol and counters only read and format */
+ extern int os_cohost_watchdog_start(int secs, int skip, int ncpus,
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -662,7 +662,7 @@
+ 	int threads_reaped = atomic_read_acquire(&cohost_stat_threads_reaped);
+ 	int children = atomic_read(&cohost_stat_children);
+ 	int threads = atomic_read(&cohost_stat_threads);
+-	unsigned long n, replays, full;
++	unsigned long n, replays, full, laps;
+ 	unsigned long long wait, max;
+ 
+ 	seq_printf(m, "%sborrowers live %d total %d\n", prefix,
+@@ -679,9 +679,9 @@
+ 	seq_printf(m, "%sspawns %lu wait_ns %llu max_ns %llu\n", prefix, n, wait, max);
+ 	seq_printf(m, "%suser_drops %lu shootdowns %lu shot %lu irqoff %lu\n", prefix,
+ 		   um_user_drops, um_user_shootdowns, um_user_shot, um_user_shoot_irqoff);
+-	os_cohost_kvm_stats(&replays, &full);
+-	seq_printf(m, "%skvm_head %lu replays %lu full_drops %lu shootdowns %lu shot %lu\n",
+-		   prefix, os_cohost_kvm_logged(), replays, full, um_kvm_shootdowns,
++	os_cohost_kvm_stats(&replays, &full, &laps);
++	seq_printf(m, "%skvm_head %lu replays %lu full_drops %lu laps %lu shootdowns %lu shot %lu\n",
++		   prefix, os_cohost_kvm_logged(), replays, full, laps, um_kvm_shootdowns,
+ 		   um_kvm_shot_borrower);
+ 	seq_printf(m, "%slost %d early %d\n", prefix, atomic_read(&cohost_stat_lost),
+ 		   atomic_read(&cohost_stat_early));
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -43,6 +43,8 @@
+ #include <linux/cpumask.h>
+ #include <linux/llist.h>
+ #include <linux/workqueue.h>
++#include <linux/proc_fs.h>
++#include <linux/mutex.h>
+ #include <linux/sched/signal.h>
+ #include <asm/sections.h>
+ #include <asm/syscall.h>
+@@ -877,14 +879,14 @@
+ 	struct page *pg = vmalloc_to_page(p);
+ 	u32 lin = pg ? READ_ONCE(*(u32 *)(page_address(pg) + offset_in_page(a))) : 0;
+ 	u32 after_log, after_map;
+-	unsigned long seen;
++	unsigned long seen, by;
+ 	long entry;
+-	int by;
+ 
+ 	entry = os_cohost_kvm_find(a, &by, &seen);
+-	pr_info("cohost_test:   C1.10b stale: newest unmap logged for it: %ld of %lu, by host pid %d "
+-		"(this is %d, getpid %d); replayed here up to %lu\n", entry, os_cohost_kvm_logged(),
+-		by, os_cohost_host_pid(), os_getpid(), seen);
++	pr_info("cohost_test:   C1.10b stale: newest unmap logged for it: %ld of %lu, by borrower "
++		"generation %lu (this is %lu, host pid %d, getpid %d); replayed here up to %lu\n",
++		entry, os_cohost_kvm_logged(), by, os_cohost_kvm_tag(), os_cohost_host_pid(),
++		os_getpid(), seen);
+ 	os_cohost_kvm_catch_up();
+ 	after_log = READ_ONCE(*p);
+ 	um_tlb_map_kernel_page(a);
+@@ -1327,3 +1329,241 @@
+ 	return 0;
+ }
+ late_initcall(cohost_test);
++
++/*
++ * cohost_kvm_test=1 (on with cohost_test too): /proc/cohost-kvm-test, the
++ * 0051 tests of the kernel vmalloc unmap log, run by a co-hosted process
++ * (android/cohost/cohost-hello.c, "kvm") writing "lap" or "tag" to it; it
++ * reads back what happened. That process's host process is B. A test page
++ * A in vmalloc space, private to the test, holds generation 1; B reads it
++ * (and so maps it) and sleeps. Meanwhile a kernel thread X, once B is
++ * off its CPU, unmaps A, maps generation 2 there and wakes B. B's first
++ * replay of the log, on taking its CPU, must drop A, and B then reads
++ * generation 2. It reads A inside the replay (os_cohost_kvm_test_arm()),
++ * before any shootdown can replay again.
++ *
++ * lap: X unmaps A with a flush, which logs it (B, off its CPU, is not
++ * shot); B's replay, between its snapshot of the head and its first slot,
++ * logs dummy entries until the log has gone round past that entry. (X
++ * puts a quarter of a log of them first and has the kernel process replay
++ * them, so that the lap leaves it less than a whole log behind: it then
++ * replays rather than dropping all of vmalloc space under its other CPU
++ * threads.) tag: X logs the
++ * unmap as a borrower that had B's host pid and is gone (no flush: the
++ * kernel process logs nothing itself). Both are what B could meet in a
++ * real boot, only sooner: a writer lapping a slow replay, and a host pid
++ * reused.
++ *
++ * The write returns the length if B read generation 2, -ESTALE if it read
++ * 1, -ETIME if the test could not be set up as described (B did not map
++ * A, X never saw B asleep, B's replay dropped everything at once, being
++ * too far behind already), -ENXIO if the writer is not co-hosted.
++ */
++static int cohost_kvm_test_on;
++core_param(cohost_kvm_test, cohost_kvm_test_on, int, 0444);
++
++#define KT_GEN(g)	(0x6b760000u | (g))	/* "kv" and the generation */
++
++struct kt {
++	struct task_struct *b;
++	unsigned long a, dummy;		/* the test page; the dummy entries' page */
++	struct page *pg[2];
++	int lap, host_pid, host_tid;
++	int asleep;			/* X saw B off its CPU */
++	struct completion go;
++};
++
++static DEFINE_MUTEX(kt_lock);
++static char kt_last[400];
++
++static int kt_set(pte_t *pte, unsigned long addr, void *page)
++{
++	set_pte_at(&init_mm, addr, pte, mk_pte(page, PAGE_KERNEL));
++	return 0;
++}
++
++static int kt_clear(pte_t *pte, unsigned long addr, void *unused)
++{
++	pte_clear(&init_mm, addr, pte);
++	return 0;
++}
++
++/* X, in the kernel process */
++static int kt_x(void *p)
++{
++	struct kt *k = p;
++	int i;
++
++	/* B asleep and off its CPU: out of reach of any shootdown */
++	for (i = 0; i < 4000; i++) {
++		if ((READ_ONCE(k->b->__state) & TASK_UNINTERRUPTIBLE) &&
++		    wait_task_inactive(k->b, TASK_UNINTERRUPTIBLE)) {
++			k->asleep = 1;
++			break;
++		}
++		usleep_range(200, 400);
++	}
++	apply_to_existing_page_range(&init_mm, k->a, PAGE_SIZE, kt_clear, NULL);
++	if (k->lap)
++		flush_tlb_kernel_range(k->a, k->a + PAGE_SIZE);
++	apply_to_page_range(&init_mm, k->a, PAGE_SIZE, kt_set, k->pg[1]);
++	if (!k->lap)
++		os_cohost_kvm_test_log_reused(k->a, PAGE_SIZE, k->host_pid);
++	os_cohost_kvm_test_arm(k->host_tid, k->a, k->lap ? k->dummy : 0);
++	kthread_complete_and_exit(&k->go, 0);
++}
++
++static int kt_run(int lap, char *out, size_t len)
++{
++	struct os_cohost_home *home = current->thread.cohost_home;
++	unsigned long replays0, full0, laps0, replays, full, laps, info[5];
++	struct vm_struct *area;
++	struct task_struct *x;
++	struct kt *k;
++	unsigned int v0, v1, v2, val;
++	int state, i, ret, mapped0;
++
++	if (!home || !os_cohost_is_borrower())
++		return -ENXIO;
++	k = kzalloc(sizeof(*k), GFP_KERNEL);
++	area = get_vm_area(2 * PAGE_SIZE, VM_MAP);
++	ret = -ENOMEM;
++	if (!k || !area)
++		goto out_free;
++	for (i = 0; i < 2; i++) {
++		k->pg[i] = alloc_page(GFP_KERNEL);
++		if (!k->pg[i])
++			goto out_pages;
++		memset32(page_address(k->pg[i]), KT_GEN(i + 1), PAGE_SIZE / 4);
++	}
++	k->b = current;
++	k->lap = lap;
++	k->a = (unsigned long) area->addr;
++	k->dummy = k->a + PAGE_SIZE;
++	k->host_pid = home->pid;
++	k->host_tid = home->tid;
++	init_completion(&k->go);
++	x = kthread_create(kt_x, k, "cohost-kvmtest");
++	if (IS_ERR(x)) {
++		ret = PTR_ERR(x);
++		goto out_pages;
++	}
++	/*
++	 * Only now, with nothing left that sleeps before B waits for X: a
++	 * replay at B's next CPU take could drop A for some other reason.
++	 */
++	ret = apply_to_page_range(&init_mm, k->a, PAGE_SIZE, kt_set, k->pg[0]);
++	if (ret) {
++		kthread_stop(x);
++		goto out_unmap;
++	}
++	os_cohost_kvm_stats(&replays0, &full0, &laps0);
++	v0 = READ_ONCE(*(u32 *) k->a);		/* mapped here now */
++	mapped0 = os_cohost_kvm_test_mapped(k->a);
++	wake_up_process(x);
++	/* and the first replay after B woke up has read A */
++	wait_for_completion(&k->go);
++	state = os_cohost_kvm_test_state(&v1);
++	if (state != 4 && state != 5)
++		os_cohost_kvm_test_disarm();
++	os_cohost_kvm_test_info(info);
++	os_cohost_kvm_stats(&replays, &full, &laps);
++	/*
++	 * The bound on the damage: a replay that missed a lapped slot left
++	 * its position more than half a log behind, so the next one drops
++	 * everything (and with 0051 there is nothing left to do).
++	 */
++	os_cohost_kvm_catch_up();
++	v2 = READ_ONCE(*(u32 *) k->a);
++
++	if (state != 4 && state != 5)
++		v1 = 0;
++	if (v0 != KT_GEN(1) || mapped0 != 1 || !k->asleep || state != 4)
++		ret = -ETIME;
++	else if (lap && !info[3])
++		ret = -ETIME;
++	else if (v1 == KT_GEN(2))
++		ret = 0;
++	else
++		ret = -ESTALE;
++	val = v1 == KT_GEN(1) ? 1 : v1 == KT_GEN(2) ? 2 : 0;
++	snprintf(out, len, "%s: B (host pid %d) read gen %u (%s, page %smapped) in its first "
++		 "replay (log %lu-%lu, %lu at the read%s%s), %s; gen %u after the next; "
++		 "replays +%lu full_drops +%lu laps +%lu (%s)",
++		 lap ? "lap" : "tag", k->host_pid, val,
++		 val == 2 ? "ok" : val == 1 ? "stale" : "none", info[4] ? "" : "un",
++		 info[0], info[1], info[2], lap && info[3] ? ", lapped inside" : "",
++		 state == 5 ? ", dropped all" : state != 4 ? ", never came" : "",
++		 v0 != KT_GEN(1) || mapped0 != 1 ? "gen 1 NOT mapped before" :
++		 k->asleep ? "gen 1 mapped before" : "B NOT seen asleep",
++		 v2 == KT_GEN(1) ? 1 : v2 == KT_GEN(2) ? 2 : 0,
++		 replays - replays0, full - full0, laps - laps0,
++		 ret == 0 ? "ok" : ret == -ESTALE ? "STALE" : "no test");
++out_unmap:
++	/* everyone drops A before its pages go */
++	apply_to_existing_page_range(&init_mm, k->a, PAGE_SIZE, kt_clear, NULL);
++	flush_tlb_kernel_range(k->a, k->a + 2 * PAGE_SIZE);
++out_pages:
++	for (i = 0; i < 2; i++)
++		if (k->pg[i])
++			__free_page(k->pg[i]);
++out_free:
++	if (area)
++		free_vm_area(area);
++	kfree(k);
++	return ret;
++}
++
++static ssize_t kt_write(struct file *file, const char __user *ubuf, size_t n, loff_t *pos)
++{
++	char cmd[8] = { };
++	int ret, lap, i;
++
++	if (copy_from_user(cmd, ubuf, min(n, sizeof(cmd) - 1)))
++		return -EFAULT;
++	if (!strncmp(cmd, "lap", 3))
++		lap = 1;
++	else if (!strncmp(cmd, "tag", 3))
++		lap = 0;
++	else
++		return -EINVAL;
++	if (!mutex_trylock(&kt_lock))
++		return -EBUSY;
++	/* no test (-ETIME): what it waits for can be slow on a busy boot */
++	for (i = 1; i <= 3; i++) {
++		kt_last[0] = 0;
++		ret = kt_run(lap, kt_last, sizeof(kt_last));
++		if (kt_last[0])
++			pr_info("cohost_kvm_test: %s, try %d\n", kt_last, i);
++		if (ret != -ETIME)
++			break;
++	}
++	mutex_unlock(&kt_lock);
++	return ret ? ret : n;
++}
++
++static ssize_t kt_read(struct file *file, char __user *ubuf, size_t n, loff_t *pos)
++{
++	char line[sizeof(kt_last) + 1];
++	ssize_t ret;
++
++	mutex_lock(&kt_lock);
++	ret = scnprintf(line, sizeof(line), "%s\n", kt_last);
++	mutex_unlock(&kt_lock);
++	return simple_read_from_buffer(ubuf, n, pos, line, ret);
++}
++
++static const struct proc_ops kt_ops = {
++	.proc_write	= kt_write,
++	.proc_read	= kt_read,
++	.proc_lseek	= default_llseek,
++};
++
++/* before cohost_test (late_initcall), whose /cohost-hello uses it */
++static int __init cohost_kvm_test_init(void)
++{
++	if (cohost_kvm_test_on || cohost_test_runs > 0)
++		proc_create("cohost-kvm-test", 0600, NULL, &kt_ops);
++	return 0;
++}
++device_initcall(cohost_kvm_test_init);
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -284,6 +284,18 @@
+ /* Set in a borrower process: only it may sync a co-hosted mm. */
+ static __thread int is_borrower;
+ 
++/*
++ * Who logged an unmap of kernel vmalloc space (kvm_catch_up()): 0 in the
++ * kernel process, a generation of its own in each borrower, taken at its
++ * start (kvm_new_tag()) and copied along to its later host threads with
++ * the rest of the TLS. Never the host pid: one that exited with entries
++ * still unreplayed elsewhere can have its pid reused by a borrower forked
++ * from such a process, which would then skip those entries as its own
++ * and keep the pages for good. And no getpid() per entry.
++ */
++static __thread unsigned long kvm_tag;
++static void kvm_new_tag(void);
++
+ int os_cohost_is_borrower(void)
+ {
+ 	return is_borrower;
+@@ -293,6 +305,7 @@
+ {
+ 	struct lend *l = p;
+ 
++	kvm_new_tag();
+ 	*l->t_entry = mono_ns();
+ 	*l->host_pid = syscall(__NR_getpid);
+ 	*l->errno_at = (unsigned long) &errno;
+@@ -402,6 +415,7 @@
+ 	struct os_cohost_pool *pool = p;
+ 	int seen = 0;
+ 
++	kvm_new_tag();
+ 	for (;;) {
+ 		while (__atomic_load_n(&pool->go, __ATOMIC_ACQUIRE) == seen)
+ 			syscall(__NR_futex, &pool->go, FUTEX_WAIT, seen, NULL, NULL, 0);
+@@ -1511,25 +1525,46 @@
+  * Where it is in the log is kept per host process, in a private page
+  * (fork copies it): the kernel process's CPU threads share one address
+  * space, and so one position. Too far behind, a process drops all of
+- * vmalloc space and maps back on demand. (Processes that hold a CPU all
+- * along, on SMP, need a shootdown here as well: still to come.)
++ * vmalloc space and maps back on demand -- also when the log went round
++ * while it was replaying (0051): the slots are read without a lock. (The
++ * kernel process only when it has to: see kvm_catch_up().) Each
++ * entry names who logged it by a generation per host process, not a pid
++ * (kvm_tag). (Processes that hold a CPU all along, on SMP, need a
++ * shootdown here as well: still to come.)
+  */
+ #define KVM_LOG		4096
+ 
+ extern unsigned long start_vm, end_vm;
+-static struct { unsigned long start, end; int pid; } kvm_log[KVM_LOG];
++static struct { unsigned long start, end, tag; } kvm_log[KVM_LOG];
+ static unsigned long kvm_head;		/* unmaps ever logged */
++static unsigned long kvm_tags;		/* borrower generations handed out */
+ static int kvm_lock;
+ static int kvm_homes;			/* borrowers alive: log unmaps */
+ static int kvm_ever;			/* a borrower existed: map on demand */
+ static unsigned long *kvm_seen;		/* private page: per host process */
+-/* /proc/cohost: catch-ups that unmapped something, and of those, whole drops */
+-static unsigned long kvm_replays, kvm_full_drops;
++/*
++ * /proc/cohost: catch-ups that unmapped something, and of those, whole
++ * drops for being too far behind, and whole drops for being lapped
++ */
++static unsigned long kvm_replays, kvm_full_drops, kvm_laps;
+ 
+-void os_cohost_kvm_stats(unsigned long *replays, unsigned long *full_drops)
++void os_cohost_kvm_stats(unsigned long *replays, unsigned long *full_drops,
++			 unsigned long *laps)
+ {
+ 	*replays = __atomic_load_n(&kvm_replays, __ATOMIC_RELAXED);
+ 	*full_drops = __atomic_load_n(&kvm_full_drops, __ATOMIC_RELAXED);
++	*laps = __atomic_load_n(&kvm_laps, __ATOMIC_RELAXED);
++}
++
++/* first thing in every new borrower: entries it logs are no longer the lender's */
++static void kvm_new_tag(void)
++{
++	kvm_tag = __atomic_add_fetch(&kvm_tags, 1, __ATOMIC_RELAXED);
++}
++
++unsigned long os_cohost_kvm_tag(void)
++{
++	return kvm_tag;
+ }
+ 
+ int os_cohost_kvm_tracking(void)
+@@ -1543,38 +1578,156 @@
+ 	return __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE);
+ }
+ 
+-void os_cohost_kvm_unmapped(unsigned long start, unsigned long len)
++static void kvm_log_as(unsigned long start, unsigned long len, unsigned long tag)
+ {
+-	int pid;
+-
+ 	if (!__atomic_load_n(&kvm_homes, __ATOMIC_ACQUIRE))
+ 		return;
+-	pid = syscall(__NR_getpid);
+ 	while (__atomic_exchange_n(&kvm_lock, 1, __ATOMIC_ACQUIRE))
+ 		__asm__ volatile("yield" ::: "memory");
+ 	kvm_log[kvm_head % KVM_LOG].start = start;
+ 	kvm_log[kvm_head % KVM_LOG].end = start + len;
+-	kvm_log[kvm_head % KVM_LOG].pid = pid;
++	kvm_log[kvm_head % KVM_LOG].tag = tag;
+ 	__atomic_store_n(&kvm_head, kvm_head + 1, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&kvm_lock, 0, __ATOMIC_RELEASE);
+ }
+ 
++void os_cohost_kvm_unmapped(unsigned long start, unsigned long len)
++{
++	kvm_log_as(start, len, kvm_tag);
++}
++
++/*
++ * cohost_kvm_test (kernel/cohost_test.c). "tag": an unmap logged by an
++ * exited borrower that had host pid pid, which a live borrower has now.
++ * It logged with a generation of its own, which nobody alive has: a fresh
++ * one stands for it (pid is what told the two apart before 0051).
++ */
++void os_cohost_kvm_test_log_reused(unsigned long start, unsigned long len, int pid)
++{
++	kvm_log_as(start, len, __atomic_add_fetch(&kvm_tags, 1, __ATOMIC_RELAXED));
++}
++
++/*
++ * And one host thread's next replay (os_cohost_kvm_test_arm()): "lap"
++ * makes it log dummy entries (lap_at, tagged as the kernel process's)
++ * between taking its snapshot of the head and reading the first slot,
++ * until the log has gone round past the test page's entry -- a writer
++ * lapping it at the worst moment. Arming first logs a quarter of a log
++ * of them and has the kernel process replay that far: so it ends up
++ * less than a whole log behind and replays the lap instead of dropping
++ * all of vmalloc space (kvm_catch_up()), while the replay under test
++ * starts less than half a log behind. A writer on another CPU would do, but
++ * a replay holds its CPU with interrupts off, and the CPU that writer is
++ * on may be waiting for this one (smp_call_function()): no lap, only a
++ * stall. Either way, the replay reads the test's page as soon as it is
++ * done, still with the replay lock and interrupts off, before a shootdown
++ * waiting for this CPU can replay again and hide what this one left
++ * mapped. state: 1 armed, 4 done, 5 done by dropping all of vmalloc
++ * space (too far behind to start with: no lap).
++ */
++static int kvm_test_tid, kvm_test_state;
++static unsigned long kvm_test_addr, kvm_test_lap_at, kvm_test_lap_to;
++static unsigned int kvm_test_val;
++/*
++ * what the test reports: where the replay started and stopped, the log's
++ * head when it read the page, the dummy entries it logged, whether the
++ * page was still mapped then
++ */
++static unsigned long kvm_test_info[5];
++
++void os_cohost_kvm_test_info(unsigned long info[5])
++{
++	int i;
++
++	for (i = 0; i < 5; i++)
++		info[i] = kvm_test_info[i];
++}
++
++/* from the kernel process (cohost_test.c's X), after it logged the unmap of addr */
++void os_cohost_kvm_test_arm(int tid, unsigned long addr, unsigned long lap_at)
++{
++	unsigned long tag, seen;
++	long e;
++	int i;
++
++	kvm_test_addr = addr;
++	kvm_test_lap_at = lap_at;
++	kvm_test_lap_to = 0;
++	kvm_test_info[3] = 0;
++	if (lap_at) {
++		e = os_cohost_kvm_find(addr, &tag, &seen);
++		for (i = 0; i < KVM_LOG / 4; i++)
++			kvm_log_as(lap_at, 4096, 0);
++		kvm_catch_up();
++		if (e >= 0)
++			kvm_test_lap_to = e + KVM_LOG + 16;
++	}
++	__atomic_store_n(&kvm_test_state, 1, __ATOMIC_RELAXED);
++	__atomic_store_n(&kvm_test_tid, tid, __ATOMIC_RELEASE);
++}
++
++/* the state, and what the replay read */
++int os_cohost_kvm_test_state(unsigned int *val)
++{
++	int state = __atomic_load_n(&kvm_test_state, __ATOMIC_ACQUIRE);
++
++	*val = kvm_test_val;
++	return state;
++}
++
++/* the replay never came: disarm */
++void os_cohost_kvm_test_disarm(void)
++{
++	__atomic_store_n(&kvm_test_tid, 0, __ATOMIC_RELEASE);
++}
++
++/* 1: addr is mapped in this host process; -ENOMEM: it is not */
++int os_cohost_kvm_test_mapped(unsigned long addr)
++{
++	unsigned char vec;
++
++	return !syscall(__NR_mincore, addr & ~4095UL, 4096, &vec) ? 1 : -errno;
++}
++
++static void kvm_test_lap(void)
++{
++	unsigned long n = 0;
++
++	while ((long) (kvm_test_lap_to -
++		       __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE)) > 0) {
++		kvm_log_as(kvm_test_lap_at, 4096, 0);
++		n++;
++	}
++	kvm_test_info[3] = n;
++}
++
++static void kvm_test_probe(unsigned long s0, unsigned long head, int dropped)
++{
++	kvm_test_info[0] = s0;
++	kvm_test_info[1] = head;
++	kvm_test_info[2] = __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE);
++	kvm_test_info[4] = os_cohost_kvm_test_mapped(kvm_test_addr) == 1;
++	kvm_test_val = *(volatile unsigned int *) kvm_test_addr;
++	__atomic_store_n(&kvm_test_tid, 0, __ATOMIC_RELAXED);
++	__atomic_store_n(&kvm_test_state, dropped ? 5 : 4, __ATOMIC_RELEASE);
++}
++
+ /*
+  * Test diagnostics (cohost_test C1.10b): the newest log entry that covers
+  * addr -- its number, or -1 if none is left in the log -- and who logged
+  * it; *seen is how far this process has replayed.
+  */
+-long os_cohost_kvm_find(unsigned long addr, int *pid, unsigned long *seen)
++long os_cohost_kvm_find(unsigned long addr, unsigned long *tag, unsigned long *seen)
+ {
+ 	unsigned long head = __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE), i;
+ 
+ 	*seen = kvm_seen ? *kvm_seen : 0;
+-	*pid = 0;
++	*tag = 0;
+ 	for (i = head; i > 0 && head - i < KVM_LOG; i--) {
+ 		unsigned long s = (i - 1) % KVM_LOG;
+ 
+ 		if (kvm_log[s].start <= addr && addr < kvm_log[s].end) {
+-			*pid = kvm_log[s].pid;
++			*tag = kvm_log[s].tag;
+ 			return (long) (i - 1);
+ 		}
+ 	}
+@@ -1584,8 +1737,8 @@
+ static void kvm_catch_up(void)
+ {
+ 	unsigned long head = __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE);
+-	unsigned long s;
+-	int me, on;
++	unsigned long s, s0;
++	int me, on, test, dropped = 1;
+ 
+ 	if (!kvm_seen || *kvm_seen == head)
+ 		return;
+@@ -1614,7 +1767,8 @@
+ 		__asm__ volatile("yield" ::: "memory");
+ 	}
+ 	head = __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE);
+-	s = *kvm_seen;
++	s0 = s = *kvm_seen;
++	test = __atomic_load_n(&kvm_test_tid, __ATOMIC_ACQUIRE) == me;
+ 	/*
+ 	 * The position moves only once the pages are gone. A borrower can be
+ 	 * forked off this process at any moment (cohost_spawn(), from another
+@@ -1628,25 +1782,60 @@
+ 	 * Counted only if something was unmapped: entries this process
+ 	 * logged itself are skipped. The replay lock is per address space,
+ 	 * so the borrowers count at once.
++	 *
++	 * The kernel process replays as long as the oldest entry it needs is
++	 * still in the log, not just up to half of it: dropping all of
++	 * vmalloc space there pulls the stacks from under its other CPU
++	 * threads, and one that has just touched a page of its stack and
++	 * hands it to a host syscall gets EFAULT (__local_ipi_set() panicked
++	 * at 4 CPUs, once the 0051 lap test had put the kernel process more
++	 * than half a log behind). Since 0051 a replay that the log lapped is
++	 * caught, so the margin is not needed to be correct. A borrower
++	 * keeps it: there the drop is cheap, a long replay is not.
+ 	 */
+-	if (head - s > KVM_LOG / 2) {
++	if (head - s > (is_borrower ? KVM_LOG / 2 : KVM_LOG - 1)) {
+ 		__atomic_add_fetch(&kvm_replays, 1, __ATOMIC_RELAXED);
+ 		__atomic_add_fetch(&kvm_full_drops, 1, __ATOMIC_RELAXED);
+ 		syscall(__NR_munmap, start_vm, end_vm - start_vm);
+ 	} else {
+-		int dropped = 0;
++		unsigned long h2;
++		int unmapped = 0;
+ 
+-		me = syscall(__NR_getpid);
++		dropped = 0;
++		if (test && kvm_test_lap_at)
++			kvm_test_lap();
+ 		for (; s != head; s++)
+-			if (kvm_log[s % KVM_LOG].pid != me) {
++			if (kvm_log[s % KVM_LOG].tag != kvm_tag) {
+ 				syscall(__NR_munmap, kvm_log[s % KVM_LOG].start,
+ 					kvm_log[s % KVM_LOG].end - kvm_log[s % KVM_LOG].start);
+-				dropped = 1;
++				unmapped = 1;
+ 			}
+-		if (dropped)
++		/*
++		 * 0051: the slots are read without kvm_lock, and writers never
++		 * wait for readers. The check above only looked at how far
++		 * behind this replay started; a writer may have gone round
++		 * the log since, past where it started, and overwritten a slot
++		 * before it was read: that unmap -- of a page this process may
++		 * still map -- was never seen. With head exactly KVM_LOG
++		 * ahead, a writer may be storing into the first slot (>=).
++		 * Drop everything then, before the position moves, as for a
++		 * process too far behind -- in the kernel process too, with
++		 * the EFAULT risk above: what it would keep mapped otherwise
++		 * is a page that may already hold something else.
++		 */
++		h2 = __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE);
++		if (h2 - s0 >= KVM_LOG) {
++			__atomic_add_fetch(&kvm_laps, 1, __ATOMIC_RELAXED);
++			syscall(__NR_munmap, start_vm, end_vm - start_vm);
++			head = h2;
++			unmapped = 1;
++		}
++		if (unmapped)
+ 			__atomic_add_fetch(&kvm_replays, 1, __ATOMIC_RELAXED);
+ 	}
+ 	__atomic_store_n(kvm_seen, head, __ATOMIC_RELEASE);
++	if (test)
++		kvm_test_probe(s0, head, dropped);
+ 	__atomic_store_n(&kvm_seen[1], 0, __ATOMIC_RELEASE);
+ 	um_set_signals_trace(on);
+ }
+@@ -1687,6 +1876,7 @@
+ {
+ 	struct lend_home l = *(struct lend_home *) p;
+ 
++	kvm_new_tag();
+ 	*l.host_pid = syscall(__NR_getpid);
+ 	if (kvm_seen)
+ 		kvm_seen[1] = 0;	/* a replay lock held across the fork */
