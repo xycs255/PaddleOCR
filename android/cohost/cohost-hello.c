@@ -236,6 +236,15 @@ static void *forker(void *arg)
 	return (void *) (long) (WIFEXITED(st) && WEXITSTATUS(st) == 9 ? 0 : 2);
 }
 
+/* exec from a thread that is not the main one: the other threads go */
+static void *execer(void *arg)
+{
+	char *argv[] = { "/cohost-hello", "exec-child", NULL };
+
+	execv(argv[0], argv);
+	return (void *) 1L;
+}
+
 static int thread_tests(void)
 {
 	pthread_t t[NTHREADS];
@@ -327,6 +336,28 @@ static int thread_tests(void)
 	printf("cohost-hello: threads: fork in a thread %s, posix_spawn exited %d (%s)\n",
 	       bad & 16 ? "WRONG" : "ok", WIFEXITED(st) ? WEXITSTATUS(st) : -1,
 	       bad & 48 ? "WRONG" : "ok");
+	fflush(stdout);
+
+	/*
+	 * 6. execve in a second thread of a forked child: the main thread is
+	 * killed, the new program takes over the process and its pid, and
+	 * the parent waits for that pid as usual (no ECHILD). The kernel
+	 * side counts the child's borrower reaped once (C1.8b line).
+	 */
+	pid = fork();
+	if (pid == 0) {
+		if (pthread_create(&t[0], NULL, execer, NULL) == 0)
+			pthread_join(t[0], &ret);	/* the exec kills this thread */
+		_exit(6);
+	}
+	st = -1;
+	i = pid > 0 ? waitpid(pid, &st, 0) : -1;
+	n = i < 0 ? errno : 0;
+	if (i != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 7)
+		bad |= 64;
+	printf("cohost-hello: threads: exec in a second thread: child %d exited %d, wait %s (%s)\n",
+	       pid, WIFEXITED(st) ? WEXITSTATUS(st) : -1, n ? strerror(n) : "ok",
+	       bad & 64 ? "WRONG" : "ok");
 	fflush(stdout);
 	return bad;
 }
