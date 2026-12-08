@@ -23,7 +23,7 @@
   - 参照都有的服务这次采样开头没有：采样结束时（svcend，R2b）有了只提一句（起得晚），还没有才算差别
   - 所有参照都到了的里程碑这次也得到
   - 退出和重启（R2）：参照里都没「exited with status」过的服务这次不能退出（参照也起了、又不是参照里常驻的，
-    算参照的日志停得早，只提一句）；起的次数不能比每份参照都多
+    算参照的日志停得早，只提一句；参照采样时在跑、采样结束时停了的算一次性服务，Rfix）；起的次数不能比每份参照都多
     （崩过的、参照里就重启过的服务只提一句；init 的 exec 一次性命令参照也跑过的，多跑几次只提一句）
   - service list（R2）：参照带名字时（R2b 以后的探针），每份带名字的参照都有、这次没有的名字算差别，不给余量
     （Rfix），经典开机自己也会缺的名字（c3-late-names.txt）只提一句；没有名字的参照（R2a 那一对）还是比个数：
@@ -409,8 +409,13 @@ def compare(run, refs):
                 continue
             # 参照也起了它、没有一份参照里它是常驻的（running）：一次性的命令，参照的日志在它跑完以前就停了
             # （采样完就关 QEMU；比如 surfaceflinger 崩溃引出的 flags_health_check UPDATABLE_CRASHING）
-            started = any(r.get("starts", {}).get(svc) for r in refs)
-            daemon = any(r["svc"].get(svc) == "running" for r in refs)
+            # 起过：数到了 starting service 行，或者 init.svc 里有它（dmesg 那一步只捞最后几千行，早起的服务可能没数到）
+            started = any(r.get("starts", {}).get(svc) or svc in r["svc"] or svc in r.get("svc_end", {})
+                          for r in refs)
+            # 参照采样时在跑、采样结束时（svcend）停了的也是一次性服务（R2b 的 usbd；Rfix：等 boot_completed 的
+            # 那次经典开机采样晚，usbd 的 exited with status 0 就在日志里）
+            daemon = any(r["svc"].get(svc) == "running" for r in refs) and \
+                not any(r.get("svc_end", {}).get(svc) == "stopped" for r in refs)
             if started and not daemon:
                 rep.append(f"  exits: {svc} (status {st}); refs started it and stopped before it ended")
             else:
