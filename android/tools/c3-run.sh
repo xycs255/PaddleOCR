@@ -9,8 +9,9 @@
 #   PROBE_START=<秒>      UML 启动后多久往控制台敲探针，默认 240（控制台 shell 起来以前敲的先在缓冲区里等着）
 #   WAIT_PROP=<属性=值>   探针先等这个属性，默认 init.svc.zygote=running；等到后再等 SETTLE 秒（默认 60）才采样，
 #                         最多等 WAIT_MAX 秒（默认 900）。R2 那种只看 servicemanager 的，用 init.svc.servicemanager=running
-#   TIMEOUT=<秒>          QEMU 超时，默认 6600（R2b：采样加了 lshal，一次开机到 2000-2300 秒；R2c：主机慢的时段、
-#                         加了 logcat 那几步以后，经典开机也要 4800 秒，同址 5300-6200 秒）
+#   TIMEOUT=<秒>          QEMU 超时，默认 9000（R2b：采样加了 lshal，一次开机到 2000-2300 秒；R2c：主机慢的时段、
+#                         加了 logcat 那几步以后，经典开机也要 4800 秒，同址 5300-6200 秒；Rfix：主机慢一倍的时段
+#                         经典开机 6431 秒，采样就 4929 秒，6600 差点不够）
 #   STOP_AT=<正则>        另外加的提前结束条件（qemu-test.sh 的 STOP_AT）
 #   FAIL_FAST=0           出了 FAIL/HANG 类的行也不提前关 QEMU（默认关：结论已经定了，省下 QEMU 时间）
 #   REFDIR=<目录>         参照放哪，默认 android/.work/c3-ref/<内核 md5 前 12 位>-n<ncpus>/
@@ -68,15 +69,17 @@ name="run-$i"
 # R2c 加的：logcat 走不走得通（logd 同址时它是读写日志的那一端），放在采样最前面（后面的步骤在慢主机上要几十分钟）。
 # 先记 logd 每个线程的状态和 wchan（logdtask start …），和 main 缓冲区最新一行（loglast start <logcat 用了多少毫秒>
 # ms now <当前时间> | <那一行>：时间差得远就是 logd 不收新日志了）。然后 log 写一行带唯一标记的日志（经 logdw socket），
-# 每 5 秒用 logcat -d 读一次（经 logdr，dump 模式；一次最多 2 分钟），最多 5 分钟，打「logmark <找到几行> <写后多少毫秒>
+# 每 5 秒用 logcat -d 读一次（经 logdr，dump 模式；一次最多 4 分钟），最多 15 分钟，打「logmark <找到几行> <写后多少毫秒>
 # ms tries <n> rc <log 的退出码> log <log 本身用了多少毫秒> ms」；再起一个不带 -d 的 logcat 跟着读，3 秒后另写一行，
-# 每秒看一次，最多 5 分钟，打「logwatch <找到几行> <毫秒> ms rc <n>」（logd 得在有新日志时叫醒等着的读者）。logdrop 是 events 缓冲区里 liblog 记的
+# 每秒看一次，最多 10 分钟，打「logwatch <找到几行> <毫秒> ms rc <n>」（logd 得在有新日志时叫醒等着的读者）。logdrop 是 events 缓冲区里 liblog 记的
 # 「丢了几条」的行数（logdw 的 socket 满了 liblog 就丢）。最后数各个缓冲区的行数（logbuf <缓冲区> <行数>），
 # events 缓冲区里最多的 8 个 tag（logev <行数> <tag>：同址和经典的 events 行数差了一倍多，R2c run-5/6，看是哪类日志）。
 # 再记一遍 logdtask / loglast（end）。
 # 最早一版只等 1 秒、跟读 10 秒：主机慢一倍的那次同址开机（R2c run-3）两样都是 0，分不清是丢了还是晚了，所以改成等；
 # 第二版每次 logcat -d 只给 30 秒、一共等 2 分钟，可 R2c run-5 里一次 logcat -d -t 1 就要 53-65 秒，跟读的那个
-# 写后 113 秒才看到，所以放到一次 2 分钟、一共 5 分钟。
+# 写后 113 秒才看到，所以放到一次 2 分钟、一共 5 分钟。Rfix：主机慢一倍的时段（zygote 1053 秒）经典开机 log 本身
+# 40 秒、logcat -d 一次超过 2 分钟，5 分钟里只试了 2 次、没读到（跟读的 177 秒看到），所以再放到一次 4 分钟、
+# 一共 15 分钟，跟读的最多 10 分钟：只在读不到时才多花时间。
 # lshal 的超时也从 60 秒放到 120 秒，超时（124）也重试：同一次开机里一次 lshal 要 67-83 秒，60 秒超时把它当成没答。
 # hwping 的循环变量原来也叫 k，把采样前存下的 printk 级别冲掉了（采样完写回去的是 3），R2c 改成 j。
 bracket() { sed -E 's/^([A-Za-z])/[\1]/'; }
@@ -111,8 +114,8 @@ lw=\$(( (\$(up) - a) * 10 ))
 i=0; f=0
 while :; do
 sleep 5; i=\$((i + 1))
-f=\$(timeout 120 logcat -d -s T2LOGD:I 2>&1 | grep -c -F "\$m") && [ "\$f" -gt 0 ] && break
-[ \$(( \$(up) - a )) -ge 30000 ] && break
+f=\$(timeout 240 logcat -d -s T2LOGD:I 2>&1 | grep -c -F "\$m") && [ "\$f" -gt 0 ] && break
+[ \$(( \$(up) - a )) -ge 90000 ] && break
 done
 echo "logmark \$f \$(( (\$(up) - a) * 10 )) ms tries \$i rc \$le log \$lw ms"
 w=/data/local/tmp/t2-logwatch
@@ -123,7 +126,7 @@ sleep 3
 a=\$(up)
 log -p i -t T2LOGW "\$m"; le=\$?
 i=0
-while [ \$i -lt 300 ] && ! grep -q -F "\$m" \$w; do sleep 1; i=\$((i + 1)); done
+while [ \$i -lt 600 ] && ! grep -q -F "\$m" \$w; do sleep 1; i=\$((i + 1)); done
 echo "logwatch \$(grep -c -F "\$m" \$w) \$(( (\$(up) - a) * 10 )) ms rc \$le"
 kill \$lp 2>/dev/null; wait; rm -f \$w
 echo "logdrop \$(timeout 30 logcat -d -b events 2>/dev/null | grep -c ' liblog')"
@@ -186,7 +189,7 @@ LOG="$OUT/$name.log"
 t0=$(date +%s)
 echo "$(date '+%m-%d %H:%M') $name: cohost=$COHOST ncpus=$NCPUS kernel $md5 args '$EXTRA', probe after ${PROBE_START:-240} s waits for $WAIT_PROP"
 PROBE_EXTRA="$P" PROBE_START="${PROBE_START:-240}" PROBE_EVERY=99999 PROBE_ONLY_EXTRA=1 HOST_PROBE="${HOST_PROBE:-60}" \
-  STOP_AT="$SA" "$HERE/qemu-test.sh" "$KERNEL" "$IMG" "$LOG" "${TIMEOUT:-6600}" \
+  STOP_AT="$SA" "$HERE/qemu-test.sh" "$KERNEL" "$IMG" "$LOG" "${TIMEOUT:-9000}" \
   kimage=shared cohost_layout=1 cohost=$COHOST ncpus=$NCPUS printk.time=1 log_buf_len=4M $EXTRA > "$OUT/$name.qemu.out" 2>&1
 t=$(( $(date +%s) - t0 ))
 rm -f "$W/qemu/work.img"		# 1.4 GB 以上，下一次开机 qemu-test.sh 会重新做
