@@ -1,4 +1,4 @@
-/* Test program for the co-hosted run (cohost_test, steps C1.9a, C1.10, C1.8b, C2, C1.9, C2.2, C2.3; 0048-0053; T3). */
+/* Test program for the co-hosted run (cohost_test, steps C1.9a, C1.10, C1.8b, C2, C1.9, C2.2, C2.3; 0048-0055; T3). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +22,7 @@
 #include <sys/uio.h>
 #include <sys/ucontext.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <elf.h>
 
 /*
@@ -1695,6 +1696,264 @@ static int fd_tests(void)
 }
 
 /*
+ * 0055: device interrupts while a co-hosted task spins on CPU 0 in guest
+ * code. SIGIO reaches only the kernel process's CPU 0 thread; while a
+ * borrower holds CPU 0 that thread is parked, and the interrupt waited
+ * until CPU 0 came back to it -- which the spinner never gives up on its
+ * own, since the reader the interrupt would wake is not runnable to take
+ * it. 0055 forwards the signal to CPU 0's holder by an IPI.
+ *
+ * Both this process and a spinner child are pinned to CPU 0. This one
+ * reads the first disk (ubda) with O_DIRECT: single 4 KiB reads, then a
+ * sequential 1 MiB "dd", each without and with the spinner. Co-hosted
+ * with the forward on, it must take IPIs (/proc/cohost "sigio ...
+ * forwarded"), the forwarded interrupts must have waited less than about
+ * a tick on average, and the spinner must not slow the dd by more than
+ * half (run alone: "irq"; in the full suite other tests' tasks can share
+ * CPU 0). No single read may take a second, in either mode. With "echo" it also writes
+ * "cohost-echo-mark <n>" lines to the console and waits for the host side
+ * (qemu-test.sh CONSOLE_ECHO=1) to type "cohost-echo-back <n>" back:
+ * each must come back in under a second while the spinner runs. Classic
+ * (not listed in /proc/cohost): the same numbers, for comparison.
+ */
+#ifndef O_DIRECT
+#define O_DIRECT	0200000		/* arm64 */
+#endif
+#define IRQ_TEST_DEV	"/cohost-irq-ubda"
+
+struct irqt {
+	volatile int stop, spinning;
+	volatile unsigned long loops;
+};
+
+/* "sigio lent L forwarded F max_us M total_us T off O max_us X forward D" */
+static int sio_stat(long v[7])
+{
+	const char *dir = "/cohost-irq-proc";
+	char path[64], line[200];
+	int mounted = 0, found = 0;
+	FILE *f;
+
+	f = fopen("/proc/cohost", "r");
+	if (!f) {
+		mkdir(dir, 0755);
+		if (mount("proc", dir, "proc", 0, NULL) == 0)
+			mounted = 1;
+		snprintf(path, sizeof(path), "%s/cohost", dir);
+		f = fopen(path, "r");
+	}
+	while (f && fgets(line, sizeof(line), f)) {
+		int pid;
+
+		if (sscanf(line, "sigio lent %ld forwarded %ld max_us %ld total_us %ld off %ld "
+			   "max_us %ld forward %ld", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5],
+			   &v[6]) == 7)
+			found |= 1;
+		if (sscanf(line, "task %d ", &pid) == 1 && pid == getpid())
+			found |= 2;
+	}
+	if (f)
+		fclose(f);
+	if (mounted)
+		umount(dir);
+	rmdir(dir);
+	return found;
+}
+
+static long irq_us(const struct timespec *a, const struct timespec *b)
+{
+	return (b->tv_sec - a->tv_sec) * 1000000L + (b->tv_nsec - a->tv_nsec) / 1000;
+}
+
+static void pin_cpu0(void)
+{
+	unsigned long mask = 1;
+
+	syscall(__NR_sched_setaffinity, 0, sizeof(mask), &mask);
+}
+
+/* the spinner: no syscalls until told to stop (or 5 minutes went by) */
+static void irq_spin(struct irqt *c)
+{
+	unsigned long f, c0, t;
+
+	asm volatile("mrs %0, cntfrq_el0" : "=r" (f));
+	asm volatile("isb; mrs %0, cntvct_el0" : "=r" (c0));
+	c->spinning = 1;
+	while (!c->stop) {
+		asm volatile("isb; mrs %0, cntvct_el0" : "=r" (t));
+		if (t - c0 > f * 300)
+			break;
+		c->loops++;
+	}
+	_exit(0);
+}
+
+/* n single 4 KiB reads spread over the disk: max and mean latency (us) */
+static int irq_reads(int fd, char *buf, long size, int n, long *max, long *mean)
+{
+	struct timespec a, b;
+	long total = 0, d;
+	int k;
+
+	*max = 0;
+	for (k = 0; k < n; k++) {
+		off_t off = ((size / 4096) * k / n) * 4096;
+
+		clock_gettime(CLOCK_MONOTONIC, &a);
+		if (pread(fd, buf, 4096, off) != 4096)
+			return -1;
+		clock_gettime(CLOCK_MONOTONIC, &b);
+		d = irq_us(&a, &b);
+		total += d;
+		if (d > *max)
+			*max = d;
+	}
+	*mean = total / n;
+	return 0;
+}
+
+/* "dd bs=1M count=mib" from offset 0: elapsed us */
+static long irq_dd(int fd, char *buf, int mib)
+{
+	struct timespec a, b;
+	int k;
+
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	for (k = 0; k < mib; k++)
+		if (pread(fd, buf, 1 << 20, (off_t) k << 20) != 1 << 20)
+			return -1;
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	return irq_us(&a, &b);
+}
+
+/* marks out on the console, echoes back from the host: the slowest (us) */
+static long irq_echo(int n, int *got)
+{
+	char line[128];
+	long worst = 0;
+	int k;
+
+	*got = 0;
+	for (k = 1; k <= n; k++) {
+		struct timespec a, b;
+		struct pollfd p = { .fd = 0, .events = POLLIN };
+		int m = -1;
+
+		clock_gettime(CLOCK_MONOTONIC, &a);
+		printf("cohost-echo-mark %d\n", k);
+		fflush(stdout);
+		for (;;) {
+			ssize_t r;
+
+			if (poll(&p, 1, 5000) <= 0)
+				break;
+			r = read(0, line, sizeof(line) - 1);
+			if (r <= 0)
+				break;
+			line[r] = 0;
+			if (sscanf(line, "cohost-echo-back %d", &m) == 1 && m == k)
+				break;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &b);
+		if (m != k)
+			return -1;
+		(*got)++;
+		if (irq_us(&a, &b) > worst)
+			worst = irq_us(&a, &b);
+	}
+	return worst;
+}
+
+static int irq_tests(int echo, int mib, int alone)
+{
+	struct irqt *c = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	char *buf = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	long v0[7] = { 0 }, v1[7] = { 0 }, size, m0, a0, m1, a1, dd0, dd1, ew = 0, lent, avg = 0;
+	int fd, st, found, cohosted, ok = 1, got = 0;
+	pid_t sp;
+
+	if (c == MAP_FAILED || buf == MAP_FAILED)
+		return 1;
+	unlink(IRQ_TEST_DEV);
+	if (mknod(IRQ_TEST_DEV, S_IFBLK | 0600, makedev(98, 0)) ||
+	    (fd = open(IRQ_TEST_DEV, O_RDONLY | O_DIRECT)) < 0) {
+		printf("cohost-hello: irq: no ubda (%s), skipped (ok)\n", strerror(errno));
+		unlink(IRQ_TEST_DEV);
+		fflush(stdout);
+		return 0;
+	}
+	unlink(IRQ_TEST_DEV);
+	size = lseek(fd, 0, SEEK_END);
+	if (size > (long) mib << 20 && mib > 0)
+		size = (long) mib << 20;
+	mib = size >> 20;
+	pin_cpu0();
+	/* alone on CPU 0 */
+	if (irq_reads(fd, buf, size, 40, &m0, &a0) || (dd0 = irq_dd(fd, buf, mib)) < 0) {
+		printf("cohost-hello: irq: reading ubda: %s (WRONG)\n", strerror(errno));
+		close(fd);
+		return 1;
+	}
+	/* with the spinner */
+	fflush(stdout);
+	sp = fork();
+	if (sp == 0) {
+		pin_cpu0();
+		irq_spin(c);
+	}
+	while (sp > 0 && !c->spinning)
+		sched_yield();
+	found = sio_stat(v0);
+	if (irq_reads(fd, buf, size, 40, &m1, &a1) || (dd1 = irq_dd(fd, buf, mib)) < 0) {
+		ok = 0;
+		m1 = a1 = dd1 = -1;
+	}
+	if (echo && ok && (ew = irq_echo(5, &got)) < 0)
+		ok = 0;
+	found &= sio_stat(v1);
+	c->stop = 1;
+	st = sp > 0 ? child_status(sp) : -1;
+	close(fd);
+	cohosted = (found & 3) == 3;
+	lent = v1[0] - v0[0];
+	if (lent > 0)
+		avg = (v1[3] - v0[3]) / lent;
+	if (!WIFEXITED(st) || WEXITSTATUS(st) || !c->loops)
+		ok = 0;
+	/* no read waits a second, in either mode */
+	if (m1 > 1000000)
+		ok = 0;
+	if (cohosted) {
+		/* the forward (on unless cohost_irq_forward=0) took them to the spinner */
+		if (!v1[6] || v1[1] == v0[1] || avg > 8000)
+			ok = 0;
+		/* run alone: in the full suite other tests' tasks share CPU 0 */
+		if (alone && dd1 > dd0 * 3 / 2)
+			ok = 0;
+	}
+	if (echo && got != 5)
+		ok = 0;
+	if (echo && ew > 1000000)
+		ok = 0;
+	printf("cohost-hello: irq: %s, ubda %ld MiB; alone: 4k read max %ld us mean %ld us, dd %d MiB %ld ms; "
+	       "spinner on cpu 0 (%lu loops): 4k read max %ld us mean %ld us, dd %ld ms (x%ld.%02ld)",
+	       cohosted ? "co-hosted" : "classic", size >> 20, m0, a0, mib, dd0 / 1000,
+	       c->loops, m1, a1, dd1 / 1000, dd0 > 0 ? dd1 / dd0 : 0,
+	       dd0 > 0 ? (dd1 * 100 / dd0) % 100 : 0);
+	if (echo)
+		printf("; echo %d of 5, slowest %ld ms", got, ew / 1000);
+	if (found & 1)
+		printf("; sigio lent +%ld forwarded +%ld wait mean %ld us (max %ld us all boot), forward %ld",
+		       lent, v1[1] - v0[1], avg, v1[2], v1[6]);
+	printf(" (%s)\n", ok ? "ok" : "WRONG");
+	fflush(stdout);
+	munmap(c, 4096);
+	munmap(buf, 1 << 20);
+	return !ok;
+}
+
+/*
  * 0053: leave co-hosted processes behind and exit -- one asleep, one asleep
  * in two threads. For vinit (vm.cohost_selftest=/cohost-hello,linger with
  * vm.cohost_selftest_poweroff): the power-off that follows must take their
@@ -1933,6 +2192,9 @@ int main(int argc, char **argv)
 		return kv_tests() ? 43 : 42;	/* 0051's items alone */
 	if (argc > 1 && !strcmp(argv[1], "fd"))
 		return fd_tests() ? 43 : 42;	/* 0052's item alone */
+	if (argc > 1 && !strcmp(argv[1], "irq"))	/* 0055's item alone; "irq echo [MiB]" */
+		return irq_tests(argc > 2 && !strcmp(argv[2], "echo"),
+				 argc > 3 ? atoi(argv[3]) : 200, 1) ? 43 : 42;
 	if (argc > 1 && !strcmp(argv[1], "android"))
 		return android_tests() ? 43 : 42;	/* T3's suite */
 	if (argc > 1 && !strcmp(argv[1], "linger"))
@@ -2003,8 +2265,8 @@ int main(int argc, char **argv)
 	{
 		int f = fork_tests(), t = thread_tests(), sd = shootdown_tests(), p = ptrace_tests(),
 		    fp = fp_tests(), hy = hyg_tests(), po = po_tests(), kv = kv_tests(),
-		    fd = fd_tests(), an = android_tests(), b = busybox_tests();
+		    fd = fd_tests(), iq = irq_tests(0, 32, 0), an = android_tests(), b = busybox_tests();
 
-		return f || t || sd || p || fp || hy || po || kv || fd || an || b ? 43 : 42;
+		return f || t || sd || p || fp || hy || po || kv || fd || iq || an || b ? 43 : 42;
 	}
 }

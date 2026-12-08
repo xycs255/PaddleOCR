@@ -14,6 +14,8 @@
 #           PROBE_ONLY_EXTRA=1（探针只敲 PROBE_EXTRA，不敲下面默认的诊断/崩溃/logcat 三段；c3-run.sh 用）
 #           HOST_SELFTEST="[参数…]"（UML 启动之前先在外层系统里跑一遍 /w/cohost-android [参数…]，打印「HOST: host selftest exit N」：
 #             T3 的宿主对照组；只要这个就配 STOP_AT='host selftest exit'）
+#           CONSOLE_ECHO=1（UML 控制台输出经 /w/console-echo 转出来，它看到「cohost-echo-mark <n>」就往控制台输入敲
+#             「cohost-echo-back <n>」：cohost-hello 的 irq 项量控制台中断的来回，0055）
 #           HOST_PROBE=<秒>（每隔这么多秒在外层系统里数一次借用进程（子进程）的 VmPTE、RssShmem、线程、maps 行、fd，
 #             打一行「HOST: t2-host …」；c3-run.sh 用，见 T2）
 # 不开安卓、只跑一个测试程序：额外内核参数加 vm.cohost_selftest=/cohost-hello[,参数,…] vm.cohost_selftest_poweroff
@@ -50,6 +52,8 @@ $CC -Wall -s -o "$W/vinitroot/cohost-hello" "$HERE/../cohost/cohost-hello.c"
 # vinitroot 里的 /lib（和下面外层系统一样拷 ld-linux、libc，pthread_exit 要 libgcc_s）。静态的跑完自己再跑动态的
 CCD="clang --target=aarch64-linux-gnu -fuse-ld=lld -O2"
 $CC -Wall -s -o "$W/vinitroot/cohost-android" "$HERE/../cohost/cohost-android.c"
+# CONSOLE_ECHO：外层系统里的控制台应答程序（0055）
+$CC -Wall -s -o "$W/console-echo" "$HERE/../cohost/console-echo.c"
 $CCD -Wall -s -o "$W/vinitroot/cohost-android-dyn" "$HERE/../cohost/cohost-android.c"
 mkdir -p "$W/vinitroot/lib"
 cp /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 /usr/aarch64-linux-gnu/lib/libc.so.6 /usr/aarch64-linux-gnu/lib/libgcc_s.so.1 "$W/vinitroot/lib/"
@@ -181,11 +185,20 @@ echo "HOST: 启动 UML（第 \$BOOTN 次开机）"
 rm -f /tmp/uml.rc
 ${KILL_UML_AT:+kill_uml $KILL_UML_AT &}
 ${HOST_PROBE:+host_probe $HOST_PROBE &}
-probe | { ./linux mem=\${UML_MEM:-2048M} initrd=/w/ramdisk.img reboot_exit \\
+uml() {
+  ./linux mem=\${UML_MEM:-2048M} initrd=/w/ramdisk.img reboot_exit \\
   $DISKS \\
   androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.serialno=VM0001 'androidboot.logcat=*:S' \\
   printk.devkmsg=on vm.prop.apexd.config.dm_create.timeout=60000 \\
-  con=null con0=fd:0,fd:1 seccomp=on $EXTRA; echo \$? > /tmp/uml.rc; }
+  con=null con0=fd:0,fd:1 seccomp=on $EXTRA; echo \$? > /tmp/uml.rc
+}
+# CONSOLE_ECHO：控制台输出经应答程序转出，它的回答经 FIFO 和探针一起进控制台输入
+if [ -x /w/console-echo ]; then
+  rm -f /tmp/echo.fifo; mkfifo /tmp/echo.fifo
+  { probe & cat /tmp/echo.fifo; } | uml | /w/console-echo /tmp/echo.fifo
+else
+  probe | uml
+fi
 rc=\$(cat /tmp/uml.rc)
 echo "HOST: UML 退出 \$rc"
 leftovers
@@ -196,6 +209,7 @@ RUN
 chmod +x "$D/run.sh"
 [ -n "${PROBE_EXTRA:-}" ] && cp "$PROBE_EXTRA" "$D/probe-extra.txt"
 [ -n "${HOST_SELFTEST+x}" ] && cp "$W/vinitroot/cohost-android" "$W/vinitroot/cohost-android-dyn" "$D/"
+[ -n "${CONSOLE_ECHO:-}" ] && cp "$W/console-echo" "$D/"
 # PROBE_EXTRA_<n>=<文件>：只在第 n 次开机时敲（配合 BOOTS=<次数> 测「刷入 → 重启」）
 for n in 1 2 3; do v="PROBE_EXTRA_$n"; [ -n "${!v:-}" ] && cp "${!v}" "$D/probe-extra-$n.txt"; done
 rm -f "$W/work.img" && mkfs.ext4 -q -d "$D" "$W/work.img" 6G
@@ -204,7 +218,7 @@ rm -f "$W/work.img" && mkfs.ext4 -q -d "$D" "$W/work.img" 6G
 R="$W/hostroot"; rm -rf "$R" && mkdir -p "$R/bin" "$R/lib"
 cp "$BB" "$R/bin/busybox"
 cp /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 /usr/aarch64-linux-gnu/lib/libc.so.6 /usr/aarch64-linux-gnu/lib/libgcc_s.so.1 "$R/lib/"  # UML glibc 版是动态链接
-for a in sh mount mkdir sleep cat echo poweroff sync ifconfig od dd head tr ps grep wc sed awk ls; do ln -sf busybox "$R/bin/$a"; done
+for a in sh mount mkdir sleep cat echo poweroff sync ifconfig od dd head tr ps grep wc sed awk ls mkfifo rm; do ln -sf busybox "$R/bin/$a"; done
 cat > "$R/init" <<'INIT'
 #!/bin/sh
 mkdir -p /proc /sys /dev /w /tmp

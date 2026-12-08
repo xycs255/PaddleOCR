@@ -877,6 +877,31 @@ The latency from SIGIO arrival to the handler (max and total) is recorded in /pr
 In R3, surfaceflinger with GFX_SOCK and netd stay up as they do in classic.
 - Note (R1-gate review, finding 2): SIGIO only reaches CPU 0's main thread, so device IRQs wait whenever CPU 0 is lent to a borrower. The forward must also cover the case where CPU 0 is held by a borrower that is busy in guest code for a long time: add a test where CPU 0 runs a spinning co-hosted task (no syscalls) and a co-hosted reader waits on a device (console echo or ubd read), and require the IRQ to be handled within the tick rather than when the spinner is preempted.
 
+- Done (patch and cloud tests; the Android runs are below): 0055 as planned, with these changes. kernel/irq.c is unchanged: the holder's IPI case (kernel/smp.c, new vector UML_IPI_IRQ = 4 in include/shared/smp.h) calls os_irq_forwarded() in os-Linux/signal.c, which takes the lent bits and runs sigio_handler() or sigchld_handler(). os-Linux/smp.c is unchanged too: os_send_ipi() already resolves CPU 0's holder, and os_ipi_recheck() already covers a holder that hands CPU 0 on before it takes the IPI. The "without the patch" measurement uses the patch's own knob, cohost_irq_forward=0, which keeps the old wait while the counters run; the counters are the new /proc/cohost line 'sigio lent L forwarded F max_us M total_us T off O max_us X forward D' (lent: the signals that found CPU 0 lent; off: those that only waited for CPU 0's own thread to turn interrupts on). They are timed only once the spawner is up. The test reads ubda (system.img, the largest disk), not ubdb. The console echo needs the host side: qemu-test.sh CONSOLE_ECHO=1 runs the new android/cohost/console-echo.c on UML's console output, and it types 'cohost-echo-back <n>' back for every 'cohost-echo-mark <n>'.
+  - New cohost-hello item 'irq' ("irq echo [MiB]" alone; in the full suite with 32 MiB, no echo and no dd-ratio check, because other tests' tasks can share CPU 0 there). This process and a spinner child (no syscalls) are pinned to CPU 0. It does 40 single 4 KiB O_DIRECT reads and a sequential 1 MiB O_DIRECT dd, without and then with the spinner. Pass when co-hosted:
+    - the forward is on and took IPIs
+    - the forwarded signals waited under 8 ms on average
+    - the dd with the spinner is within 1.5x of the dd alone (standalone item only)
+    - no read took a second
+    - with echo, five round trips each under 1 s
+  - Measured (cohost=/cohost-hello selftest, kernel built from this tree; the host was fast, a whole selftest boot took 26 s):
+    - ncpus 1, cohost_irq_forward=0 (the old wait): WRONG.
+      - 238 lent signals, mean wait 313 ms, the longest 974 ms.
+      - 4 KiB read max 961 ms, mean 188 ms.
+      - dd 200 MiB 70.2 s against 4.0 s alone (x17).
+      - echo slowest 928 ms.
+      - critic#4 holds: the stall is bounded, at about 1 s, by the next kernel thread that needs CPU 0. But it is far beyond a tick.
+    - ncpus 1 with the forward: ok.
+      - 287 lent, 287 forwarded, mean wait 324 us, the longest of the boot 2.4 ms (a tick is 4 ms).
+      - read max 12.8 ms, mean 5.2 ms.
+      - dd 4.7 s: x1.35 against co-hosted alone, x1.27 against the classic run's 3.7 s with its spinner.
+      - echo slowest 36 ms.
+    - ncpus 2 and 4 with the forward: ok. Mean wait 316 and 440 us, dd x1.05 and x1.08, echo 27 and 35 ms.
+    - Classic control (cohost=off), ncpus 1: dd 3.5 s alone and 3.7 s with the spinner, echo 31 ms, 0 lent.
+  - Final kernel 9c3e42397eed (build.sh glibc reapplies every patch, 28 warnings, none in the changed files). check-host-syscalls.sh on the bionic-lkm build: 113 numbers, 0 not allowed or unknown, 0 waived.
+  - R1 (a) (cohost_watchdog=30 cohost_fd_test=1 cohost_kvm_test=1 cohost=/cohost-hello, every item including the new irq item) at ncpus 2 (141 s) and 4 (135 s): ok. irq: lent +78 and +77, all forwarded, mean wait 473 and 336 us. kvm lap 'read gen 2 (ok, page unmapped)'; C3.fd ok; T3 static and dynamic 25 ok with xfail {uffd-signal}; 33 checks 0 failed; ptrace ok; selftest exit 42; 0 physmem mappers.
+  - Regression stress (cohost_test=20, ncpus 2 and 4, the irq item in the suite): 2 ok of 2 (310 s, 245 s), exit 42.
+
 ### 0056-um-trap-fault-retry-returns-to-user-on-a-pending-signal (~40 lines)
 
 handle_page_fault (trap.c ~440-461) gets the generic fault_signal_pending(fault, regs) handling. A user fault that returns VM_FAULT_RETRY while a signal is pending goes back to user so interrupt_end can deliver the signal, and the access faults again afterwards. Today it loops in the kernel. This applies to both modes, and the co-hosted fault path returns 0 in this case.
