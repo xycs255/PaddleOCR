@@ -16,7 +16,8 @@
   - init.svc 状态：每个服务的状态得和某一份参照一样（running 和 restarting 对参照或这次崩过的服务算同一种；
     这次 running、参照里 stopped 算采样时间点不同，只提一句：一次性服务跑完就是 stopped；这次 stopped、
     参照采样时都 running 的，只有参照里它也停过（采样结束时 stopped，或 dmesg 里以状态 0 退出）或者是
-    init 的 exec 命令才只提一句，否则算差别（Rfix）；所有参照都有的服务这次也得有
+    init 的 exec 命令才只提一句，否则算差别（Rfix）；崩溃循环里跟着重启的服务（参照里起过不止一次）采样那一刻
+    是 restarting 或 stopping、另一边 running，只提一句（Rfix）；所有参照都有的服务这次也得有
   - 崩溃集合（init 看到的非 9/15 信号的服务、logcat -b crash 里的程序，pid 对得上的算同一个）不能有参照里都没有的
   - 警告不能有参照里没有的（数字、地址抹掉后比）
   - 参照都有的服务这次采样开头没有：采样结束时（svcend，R2b）有了只提一句（起得晚），还没有才算差别
@@ -337,13 +338,21 @@ def compare(run, refs):
                 continue
             end = run.get("svc_end", {}).get(svc)
             most = max((r.get("starts", {}).get(svc, 0) for r in refs), default=0)
-            if st == "restarting" and end == "running" and most > 1 and \
+            loop = {"restarting", "stopping"}
+            if st in loop and end in ("running", "restarting") and most > 1 and \
                     run.get("starts", {}).get(svc, 0) <= most:
                 # 采样那一刻正好在 init 重启它（surfaceflinger 崩了，onrestart 连带重启 zygote、audioserver 这些），
                 # 采样结束时又在跑，参照里也重启过、次数不比参照多：只是时间点不同（R2c run-3，主机慢一倍，
                 # 重启的窗口跟着变长）
-                notes.append(f"{svc}=restarting at sample, running at probe end, started "
+                # stopping（Rfix）：init 按 onrestart 先停掉跟着重启的服务，停下来以前是 stopping，同一回事
+                notes.append(f"{svc}={st} at sample, {end} at probe end, started "
                              f"{run['starts'].get(svc, 0)} times, refs at most {most} (crash-loop restart)")
+                continue
+            if st == "running" and set(have) <= {"running"} | loop and most > 1:
+                # 反过来：这次在跑，参照采样那一刻正赶上崩溃循环里的重启（Rfix：经典参照 run-1 里 zygote 和
+                # vendor.audio-hal 是 stopping，经典 run-2 里 running），参照里它也重启过
+                notes.append(f"{svc}=running, refs {'/'.join(sorted(set(have)))}, refs started it up to {most} "
+                             f"times (a ref sampled it in a crash-loop restart)")
                 continue
             # 参照里停过它：采样时或采样结束时（svcend）是 stopped，或者 init 记了它以状态 0 退出（探针先读
             # getprop、后读 dmesg，R2a 的 run-1 里 usbd 采样时 running、dmesg 里已经 exited with status 0）。
