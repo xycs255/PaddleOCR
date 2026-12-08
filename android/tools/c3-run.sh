@@ -9,7 +9,8 @@
 #   PROBE_START=<秒>      UML 启动后多久往控制台敲探针，默认 240（控制台 shell 起来以前敲的先在缓冲区里等着）
 #   WAIT_PROP=<属性=值>   探针先等这个属性，默认 init.svc.zygote=running；等到后再等 SETTLE 秒（默认 60）才采样，
 #                         最多等 WAIT_MAX 秒（默认 900）。R2 那种只看 servicemanager 的，用 init.svc.servicemanager=running
-#   TIMEOUT=<秒>          QEMU 超时，默认 3000（R2b 起：采样加了 lshal，一次开机到 2000-2300 秒，2400 太紧）
+#   TIMEOUT=<秒>          QEMU 超时，默认 6600（R2b：采样加了 lshal，一次开机到 2000-2300 秒；R2c：主机慢的时段、
+#                         加了 logcat 那几步以后，经典开机也要 4800 秒，同址 5300-6200 秒）
 #   STOP_AT=<正则>        另外加的提前结束条件（qemu-test.sh 的 STOP_AT）
 #   FAIL_FAST=0           出了 FAIL/HANG 类的行也不提前关 QEMU（默认关：结论已经定了，省下 QEMU 时间）
 #   REFDIR=<目录>         参照放哪，默认 android/.work/c3-ref/<内核 md5 前 12 位>-n<ncpus>/
@@ -26,7 +27,8 @@
 # 跑完删掉工作盘 .work/qemu/work.img（1.4 GB 以上，盘只剩几 GB）。
 # 失败模式在 c3-patterns.txt，和 cohost-stress.sh 共用；判定规则见 c3-judge.py 开头。
 # 耗时（云端、3 个 CPU、经典开机）：zygote 在 490-710 秒起来，采样那会儿系统很忙，一次采样要 6-11 分钟，
-# 一次开机一共 20-27 分钟（R2b 的探针加了 lshal 以后 29-34 分钟）。跑的时候别改这个脚本和 qemu-test.sh（bash 边跑边读脚本文件）。
+# 一次开机一共 20-27 分钟（R2b 的探针加了 lshal 以后 29-34 分钟；R2c 加了 logcat 那几步、主机又慢的时段，80-100 分钟：
+# 采样里一次 logcat -d 就要 50-80 秒，dmesg 那一步 15-30 分钟，经典和同址一样）。跑的时候别改这个脚本和 qemu-test.sh（bash 边跑边读脚本文件）。
 set -u
 KERNEL=$1 IMG=$2 OUT=$3; shift 3
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -47,7 +49,7 @@ name="run-$i"
 # 探针：在控制台 shell（shell 用户）里定义两个函数再调用。先等 WAIT_PROP，再等 SETTLE 秒，然后一次 su 0 sh 采样
 # （su 在这个模拟环境里一次要 20 秒上下，只用一次；采样函数用 typeset -f 传过去，不用 here-doc：
 # mksh 的 here-doc 要在 /data/local 建临时文件，shell 用户建不了）。输出行都带「T2| 」前缀，采样的最后一行「T2| end N」
-# （N = 采样打出的行数）。前缀由 printf 在安卓里拼出来，敲进去的命令回显里没有，日志里认得出哪些是输出。
+# （N = 采样打出的行数；R2c 起每行一出来就打，不攒到最后：采样超时的那次也看得到做到哪一步）。前缀由 printf 在安卓里拼出来，敲进去的命令回显里没有，日志里认得出哪些是输出。
 # 采样时把控制台的 printk 级别临时调到 1，免得内核消息插进输出行；这期间的内核消息从 dmesg 的最后几千行里补（kmsg 行）。
 # dmesg 里找的东西（失败模式、里程碑）每个开头一个字母写成 [x]，回显的命令本身就不会被当成失败行或触发 STOP_AT。
 # R2 加的：service list 的个数和名字（svclist / svcname 行）；dmesg 里还捞 init 的每条 starting service 和
@@ -63,6 +65,20 @@ name="run-$i"
 # 之后再跑 3 次同样的 lshal，各打一行「hwping <毫秒> <list 失败了没有：0/1>」（毫秒按 /proc/uptime 算，精度 10 ms；
 # mksh 的算术是 32 位，不能用 date +%s%N）：同址的 hwservicemanager 答得慢不慢，和经典开机比，只报不判。
 # 采样时一次 lshal 要 1 分钟上下（经典开机：55-78 秒，5 次里 list 失败 2 次），这 3 次让探针长 3 分钟左右。
+# R2c 加的：logcat 走不走得通（logd 同址时它是读写日志的那一端），放在采样最前面（后面的步骤在慢主机上要几十分钟）。
+# 先记 logd 每个线程的状态和 wchan（logdtask start …），和 main 缓冲区最新一行（loglast start <logcat 用了多少毫秒>
+# ms now <当前时间> | <那一行>：时间差得远就是 logd 不收新日志了）。然后 log 写一行带唯一标记的日志（经 logdw socket），
+# 每 5 秒用 logcat -d 读一次（经 logdr，dump 模式；一次最多 2 分钟），最多 5 分钟，打「logmark <找到几行> <写后多少毫秒>
+# ms tries <n> rc <log 的退出码> log <log 本身用了多少毫秒> ms」；再起一个不带 -d 的 logcat 跟着读，3 秒后另写一行，
+# 每秒看一次，最多 5 分钟，打「logwatch <找到几行> <毫秒> ms rc <n>」（logd 得在有新日志时叫醒等着的读者）。logdrop 是 events 缓冲区里 liblog 记的
+# 「丢了几条」的行数（logdw 的 socket 满了 liblog 就丢）。最后数各个缓冲区的行数（logbuf <缓冲区> <行数>），
+# events 缓冲区里最多的 8 个 tag（logev <行数> <tag>：同址和经典的 events 行数差了一倍多，R2c run-5/6，看是哪类日志）。
+# 再记一遍 logdtask / loglast（end）。
+# 最早一版只等 1 秒、跟读 10 秒：主机慢一倍的那次同址开机（R2c run-3）两样都是 0，分不清是丢了还是晚了，所以改成等；
+# 第二版每次 logcat -d 只给 30 秒、一共等 2 分钟，可 R2c run-5 里一次 logcat -d -t 1 就要 53-65 秒，跟读的那个
+# 写后 113 秒才看到，所以放到一次 2 分钟、一共 5 分钟。
+# lshal 的超时也从 60 秒放到 120 秒，超时（124）也重试：同一次开机里一次 lshal 要 67-83 秒，60 秒超时把它当成没答。
+# hwping 的循环变量原来也叫 k，把采样前存下的 printk 级别冲掉了（采样完写回去的是 3），R2c 改成 j。
 bracket() { sed -E 's/^([A-Za-z])/[\1]/'; }
 KPAT=$( { grep -v '^#' "$PAT" | grep . | cut -f2
   echo 'Run /init as init process'; echo 'init: init second stage started'
@@ -76,18 +92,52 @@ P=\$(printf 'T%s|' 2)
 t0=\$SECONDS
 k=\$(cut -f1 /proc/sys/kernel/printk)
 echo 1 > /proc/sys/kernel/printk
-r=\$( {
+{
 echo "uptime \$(cut -d' ' -f1 /proc/uptime)"
 getprop | sed -n 's/^\[init\.svc\.\(.*\)\]: \[\(.*\)\]\$/svc \1 \2/p'
 echo "procs \$(ls -d /proc/[0-9]* | wc -l) threads \$(ls -d /proc/[0-9]*/task/[0-9]* | wc -l)"
+up() { cut -d' ' -f1 /proc/uptime | tr -d .; }
+logd_state() {
+for t in /proc/\$(pidof logd)/task/*; do echo "logdtask \$1 \$(cat \$t/comm) \$(cut -d' ' -f3 \$t/stat) \$(cat \$t/wchan 2>/dev/null)"; done
+a=\$(up)
+l=\$(timeout 30 logcat -d -b main -t 1 2>&1 | tail -n 1)
+echo "loglast \$1 \$(( (\$(up) - a) * 10 )) ms now \$(date +'%m-%d %H:%M:%S') | \$l"
+}
+logd_state start
+m="t2logd-\$\$-\$(cut -d' ' -f1 /proc/uptime)"
+a=\$(up)
+log -p i -t T2LOGD "\$m"; le=\$?
+lw=\$(( (\$(up) - a) * 10 ))
+i=0; f=0
+while :; do
+sleep 5; i=\$((i + 1))
+f=\$(timeout 120 logcat -d -s T2LOGD:I 2>&1 | grep -c -F "\$m") && [ "\$f" -gt 0 ] && break
+[ \$(( \$(up) - a )) -ge 30000 ] && break
+done
+echo "logmark \$f \$(( (\$(up) - a) * 10 )) ms tries \$i rc \$le log \$lw ms"
+w=/data/local/tmp/t2-logwatch
+rm -f \$w
+logcat -s T2LOGW:I > \$w 2>&1 &
+lp=\$!
+sleep 3
+a=\$(up)
+log -p i -t T2LOGW "\$m"; le=\$?
+i=0
+while [ \$i -lt 300 ] && ! grep -q -F "\$m" \$w; do sleep 1; i=\$((i + 1)); done
+echo "logwatch \$(grep -c -F "\$m" \$w) \$(( (\$(up) - a) * 10 )) ms rc \$le"
+kill \$lp 2>/dev/null; wait; rm -f \$w
+echo "logdrop \$(timeout 30 logcat -d -b events 2>/dev/null | grep -c ' liblog')"
 l=\$(timeout 60 service list 2>/dev/null)
 echo "svclist \$(printf '%s\n' "\$l" | sed -n 's/^Found \([0-9]*\) services.*/\1/p')"
 printf '%s\n' "\$l" | sed -n 's/^[0-9][0-9]*[[:space:]][[:space:]]*\([^:]*\):.*/svcname \1/p'
+for b in main system events crash kernel; do echo "logbuf \$b \$(timeout 30 logcat -d -b \$b 2>/dev/null | wc -l)"; done
+timeout 120 logcat -d -b events -v tag 2>/dev/null | sed -n 's/^.\/\([^ (]*\).*/\1/p' | sort | uniq -c | sort -rn | head -n 8 | sed 's/^ */logev /'
+logd_state end
 ht=0
 while :; do
 ht=\$((ht + 1))
-h=\$(timeout 60 lshal list --types=b -i --neat 2>&1); e=\$?
-case "\$h" in *"Failed to list services"*) [ \$ht -lt 5 ] && { sleep 10; continue; } ;; esac
+h=\$(timeout 120 lshal list --types=b -i --neat 2>&1); e=\$?
+case "\$e \$h" in "124 "*|*"Failed to list services"*) [ \$ht -lt 5 ] && { sleep 10; continue; } ;; esac
 break
 done
 n=\$(printf '%s\n' "\$h" | sed -n 's/^[[:space:]]*\([a-z][^[:space:]]*::[^[:space:]]*\).*/\1/p')
@@ -96,9 +146,9 @@ case "\$h" in *"Failed to list services"*) echo "hwerr \$(printf '%s\n' "\$h" | 
 *) [ \$e != 124 ] && [ \$((e & 3)) = 0 ] && echo "hwlist \$(printf '%s\n' "\$n" | grep -c .)" ;; esac
 printf '%s\n' "\$n" | sed -n 's/^./hwname &/p'
 printf '%s\n' "\$h" | grep -v '^[[:space:]]*[a-z][^[:space:]]*::' | grep . | head -n 5 | sed 's/^/hwmsg /'
-for k in 1 2 3; do
+for j in 1 2 3; do
 a=\$(cut -d' ' -f1 /proc/uptime | tr -d .)
-f=\$(timeout 60 lshal list --types=b -i --neat 2>&1 | grep -c 'Failed to list services')
+f=\$(timeout 120 lshal list --types=b -i --neat 2>&1 | grep -c 'Failed to list services')
 echo "hwping \$(( (\$(cut -d' ' -f1 /proc/uptime | tr -d .) - a) * 10 )) \$f"
 done
 cat /proc/cohost | sed 's/^/cohost /'
@@ -114,9 +164,7 @@ z=\$(pidof zygote64)
 getprop | sed -n 's/^\[init\.svc\.\(.*\)\]: \[\(.*\)\]\$/svcend \1 \2/p'
 echo "uptimeend \$(cut -d' ' -f1 /proc/uptime)"
 echo "collect \$((SECONDS - t0)) s"
-} 2>&1 )
-printf '%s\n' "\$r" | sed "s/^/\$P /"
-echo "\$P end \$(printf '%s\n' "\$r" | wc -l)"
+} 2>&1 | { n=0; while IFS= read -r x; do echo "\$P \$x"; n=\$((n + 1)); done; echo "\$P end \$n"; }
 echo \$k > /proc/sys/kernel/printk
 }
 t2() {
@@ -138,7 +186,7 @@ LOG="$OUT/$name.log"
 t0=$(date +%s)
 echo "$(date '+%m-%d %H:%M') $name: cohost=$COHOST ncpus=$NCPUS kernel $md5 args '$EXTRA', probe after ${PROBE_START:-240} s waits for $WAIT_PROP"
 PROBE_EXTRA="$P" PROBE_START="${PROBE_START:-240}" PROBE_EVERY=99999 PROBE_ONLY_EXTRA=1 HOST_PROBE="${HOST_PROBE:-60}" \
-  STOP_AT="$SA" "$HERE/qemu-test.sh" "$KERNEL" "$IMG" "$LOG" "${TIMEOUT:-3000}" \
+  STOP_AT="$SA" "$HERE/qemu-test.sh" "$KERNEL" "$IMG" "$LOG" "${TIMEOUT:-6600}" \
   kimage=shared cohost_layout=1 cohost=$COHOST ncpus=$NCPUS printk.time=1 log_buf_len=4M $EXTRA > "$OUT/$name.qemu.out" 2>&1
 t=$(( $(date +%s) - t0 ))
 rm -f "$W/qemu/work.img"		# 1.4 GB 以上，下一次开机 qemu-test.sh 会重新做

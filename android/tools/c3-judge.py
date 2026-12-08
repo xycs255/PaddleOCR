@@ -28,6 +28,11 @@
     lshal 对 hwservicemanager 的 list 调用只等 500 ms，探针隔 10 秒重试，最多 5 次：重试过才成的只提一句
     （次数照报），5 次都失败的算差别（hwservicemanager 一直答不上来），除非哪份参照也这样失败过
   - cohost= 里按路径给的程序得出现在 /proc/cohost 的任务里
+  - logcat（R2c）：探针用 log 写的标记行，logcat -d 得读回来（logmark，最多等 5 分钟），跟着读的 logcat 得看到
+    后写的那行（logwatch，同样最多 5 分钟），哪份都不能是 0；参照里有这两项、这次探针跑完了却没有，也算差别。
+    等了多久（毫秒）、liblog 记的丢失行数（logdrop）、各缓冲区的行数（logbuf）、events 里最多的 tag（logev）、
+    logd 各线程的状态（logdtask）和 main 最新一行（loglast）只报不判：同一时段的经典和同址开机，events 的行数
+    就差一倍多（R2c run-5/6），行数比不出 logd 坏没坏
 探针等的属性和参照不一样（比如等 servicemanager、参照等 zygote）时是「早采样」：参照有、这次还没起来的
 服务和里程碑、service list 只提一句，不算差别。
 里程碑的耗时比（这次 / 参照平均）只报告，不判；前 20 秒的经典开机之间就能差 27%（0046），所以比值的中位数从 ueventd 起算。
@@ -159,6 +164,28 @@ def parse(log, out, patfile, meta):
             s[k] = int(v) if v.isdigit() else None
         elif k in ("svcname", "hwname"):
             s[k + "s"].append(v)
+        elif k in ("logmark", "logwatch"):
+            # 「logmark <找到几行> <写后多少毫秒> ms …」；R2c 最早那版只有个数
+            a = v.split()
+            s[k] = int(a[0]) if a and a[0].isdigit() else None
+            if len(a) > 1 and a[1].isdigit():
+                s[k + "_ms"] = int(a[1])
+            m = re.search(r" log ([0-9]+) ms", v)
+            if m:
+                s[k + "_log_ms"] = int(m.group(1))
+        elif k == "logev":
+            a = v.split()
+            if len(a) == 2 and a[0].isdigit():
+                s.setdefault("logev", {})[a[1]] = int(a[0])
+        elif k in ("logdtask", "loglast"):
+            # logd 各线程的状态和 wchan、main 缓冲区最新一行（采样开头和 logcat 那几步之后各一次）：只报
+            s.setdefault(k, []).append(v[:240])
+        elif k == "logdrop":
+            s[k] = int(v) if v.isdigit() else None
+        elif k == "logbuf":
+            a = v.split()
+            if len(a) == 2 and a[1].isdigit():
+                s.setdefault("logbuf", {})[a[0]] = int(a[1])
         elif k == "hwerr":
             s["hwerr"] = v[:200]
         elif k == "hwping":
@@ -291,6 +318,16 @@ def compare(run, refs):
                 continue
             if norm(svc, st) in {norm(svc, h) for h in have}:
                 continue
+            end = run.get("svc_end", {}).get(svc)
+            most = max((r.get("starts", {}).get(svc, 0) for r in refs), default=0)
+            if st == "restarting" and end == "running" and most > 1 and \
+                    run.get("starts", {}).get(svc, 0) <= most:
+                # 采样那一刻正好在 init 重启它（surfaceflinger 崩了，onrestart 连带重启 zygote、audioserver 这些），
+                # 采样结束时又在跑，参照里也重启过、次数不比参照多：只是时间点不同（R2c run-3，主机慢一倍，
+                # 重启的窗口跟着变长）
+                notes.append(f"{svc}=restarting at sample, running at probe end, started "
+                             f"{run['starts'].get(svc, 0)} times, refs at most {most} (crash-loop restart)")
+                continue
             if st in ("running", "stopped") and set(have) <= {"running", "stopped"}:
                 # 一次性服务（oneshot）采样早一点还在跑、晚一点已经停了：只是时间点不同。
                 # 常驻服务退出了 init 会重启它（restarting），不会停在 stopped
@@ -391,6 +428,37 @@ def compare(run, refs):
                 if lack:
                     rep.append(f"  {what}: {'not yet ' if early else 'lacks '}{len(lack)} of the refs' names: "
                                + ", ".join(lack[:12]))
+    if run["probe_complete"]:
+        # logcat 走得通吗（R2c：logd 同址时，log 经 logdw 写进去、logcat 经 logdr 读出来）
+        for key, what in (("logmark", "logcat -d"), ("logwatch", "logcat (following)")):
+            if run.get(key) is not None:
+                ms = run.get(key + "_ms")
+                rms = sorted(r[key + "_ms"] for r in refs if r.get(key + "_ms") is not None)
+                when = (f" after {ms} ms" if ms is not None else "") + \
+                    (f" (log itself {run[key + '_log_ms']} ms)" if run.get(key + "_log_ms") is not None else "") + \
+                    (f" (refs {'/'.join(map(str, rms))} ms)" if rms else "")
+                (rep.append if run[key] >= 1 else diffs.append)(
+                    f"{'  ' if run[key] >= 1 else ''}{what} read the probe's marker {run[key]} time(s){when}"
+                    + ("" if run[key] >= 1 else ": logd lost it or logcat cannot read"))
+            elif any(r.get(key) is not None for r in refs):
+                diffs.append(f"no {key} line ({what} did not finish)")
+        for k in ("loglast", "logdtask"):
+            for v in run.get(k, []):
+                rep.append(f"  {k} {v}")
+        if run.get("logdrop") is not None:
+            rd = [r["logdrop"] for r in refs if r.get("logdrop") is not None]
+            rep.append(f"  liblog drop lines in events: {run['logdrop']}"
+                       + (f", refs {'/'.join(map(str, rd))}" if rd else ""))
+        if run.get("logbuf"):
+            rb = [r["logbuf"] for r in refs if r.get("logbuf")]
+            line = "  logcat lines: " + " ".join(f"{b} {n}" for b, n in run["logbuf"].items())
+            if rb:
+                line += "; refs " + " | ".join(" ".join(f"{b} {n}" for b, n in x.items()) for x in rb)
+            rep.append(line)
+        if run.get("logev"):
+            rep.append("  events tags: " + ", ".join(f"{t} {n}" for t, n in run["logev"].items())
+                       + "".join("; ref: " + ", ".join(f"{t} {n}" for t, n in r["logev"].items())
+                                 for r in refs if r.get("logev")))
     if refs:
         known = set()
         for r in refs:

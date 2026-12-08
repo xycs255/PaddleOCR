@@ -14,6 +14,8 @@
  *
  *   cohost-android [dyn] [item...]   (no item: all; the static one then
  *                                     runs the dynamic one too)
+ *   cohost-android fdbench           not an item: host fd-table timing, see
+ *                                     fdbench() (R1-gate finding 9)
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -35,6 +37,8 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/ioctl.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/prctl.h>
@@ -1532,6 +1536,165 @@ static void add(char *list, const char *name)
 		sprintf(list + strlen(list), "%s%s", list[0] ? "," : "", name);
 }
 
+
+/*
+ * fdbench (R1-gate review finding 9, measured in R2c): what a shared host
+ * fd table costs a syscall on an fd. Since 0052 the kernel process and
+ * every borrower share one table (CLONE_FILES). The host's fdget() skips the
+ * file refcount only while the table has one user (files->count == 1);
+ * otherwise each call takes and drops a reference on the struct file, an
+ * atomic that host CPUs using the same file contend on. The UML kernel
+ * process never had the single-user case: its CPU threads, I/O thread and
+ * the winch helper (CLONE_FILES) share its table in classic UML too. What
+ * co-hosting can add is borrowers calling into the same files from more
+ * host CPUs at once. Meant for the host (HOST_SELFTEST=fdbench in
+ * qemu-test.sh, or natively): per-call time of a one-byte pread() and of a
+ * zero-timeout epoll_wait(), with this process's table
+ *   own          used by this process alone (the fast path)
+ *   idle         shared with one CLONE_FILES child that sleeps: classic UML
+ *   same xK      shared with K children doing the same call on the same fd
+ *   same-apart   the same, but the children are forked, tables of their own:
+ *                the file (and its page, or the epoll lock) is contended
+ *                all the same, only the refcount is not taken
+ *   other xK     shared with K children doing it on fds of their own
+ *   apart xK     K forked children with tables of their own, on their own
+ *                fds: what K busy CPUs cost by themselves
+ * So same - same-apart is what the shared table costs a file used from K+1
+ * CPUs at once, and other - apart what it costs when they use other files.
+ */
+#define FDB_MAX 8
+static struct fdb {
+	int file[FDB_MAX + 1], ep[FDB_MAX + 1];
+	volatile int stop, op;
+} *fdb;
+
+static void fdb_call(int op, int i)
+{
+	struct epoll_event ev;
+	char c;
+
+	if (op == 0) {
+		if (pread(fdb->file[i], &c, 1, 0) != 1)
+			_exit(3);
+	} else if (epoll_wait(fdb->ep[i], &ev, 1, 0) < 0) {
+		_exit(3);
+	}
+}
+
+static int fdb_busy(void *arg)
+{
+	while (!fdb->stop)
+		fdb_call(fdb->op, (int) (long) arg);
+	_exit(0);
+}
+
+static int fdb_idle(void *arg)
+{
+	(void) arg;
+	while (!fdb->stop)
+		usleep(20000);
+	_exit(0);
+}
+
+static long now_ns(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1000000000L + t.tv_nsec;
+}
+
+/* ns per call on fd 0, the median of 5 runs of 200 ms */
+static long fdb_time(int op)
+{
+	long r[5], t0, t, n, x;
+	int i, j, k;
+
+	for (i = 0; i < 5; i++) {
+		t0 = now_ns();
+		n = 0;
+		do {
+			for (k = 0; k < 64; k++)
+				fdb_call(op, 0);
+			n += 64;
+			t = now_ns();
+		} while (t - t0 < 200000000L);
+		r[i] = (t - t0) / n;
+	}
+	for (i = 0; i < 5; i++)
+		for (j = i + 1; j < 5; j++)
+			if (r[j] < r[i])
+				x = r[i], r[i] = r[j], r[j] = x;
+	return r[2];
+}
+
+/* start k helpers (fn, CLONE_FILES or not, fd index first + i), time op, stop them */
+static long fdb_with(int op, int k, int (*fn)(void *), int files, int same)
+{
+	static char stacks[FDB_MAX][16384] __attribute__((aligned(16)));
+	pid_t pid[FDB_MAX];
+	long t;
+	int i;
+
+	fdb->stop = 0;
+	fdb->op = op;
+	for (i = 0; i < k; i++)
+		pid[i] = clone(fn, stacks[i] + sizeof(stacks[i]), (files ? CLONE_FILES : 0) | SIGCHLD,
+			       (void *) (long) (same ? 0 : i + 1));
+	usleep(50000);		/* let them get going */
+	t = fdb_time(op);
+	fdb->stop = 1;
+	for (i = 0; i < k; i++)
+		if (pid[i] > 0)
+			waitpid(pid[i], NULL, 0);
+	return t;
+}
+
+static int fdbench(void)
+{
+	static const char *opname[] = { "pread", "epoll_wait" };
+	int ncpu = sysconf(_SC_NPROCESSORS_ONLN), ks[2], nk, op, i, j;
+	char line[800];
+
+	fdb = mmap(NULL, sizeof(*fdb), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (fdb == MAP_FAILED)
+		return printf("cohost-android: fdbench: mmap: %s\n", strerror(errno)), 43;
+	for (i = 0; i <= FDB_MAX; i++) {
+		struct epoll_event ev = { .events = EPOLLIN };
+		int e = eventfd(0, 0);
+
+		fdb->file[i] = memfd_create("fdbench", 0);
+		fdb->ep[i] = epoll_create1(0);
+		if (fdb->file[i] < 0 || write(fdb->file[i], "x", 1) != 1 || e < 0 || fdb->ep[i] < 0 ||
+		    epoll_ctl(fdb->ep[i], EPOLL_CTL_ADD, e, &ev))
+			return printf("cohost-android: fdbench: setup: %s\n", strerror(errno)), 43;
+	}
+	/* one helper, and one per other CPU (the busy case: every CPU in use) */
+	nk = 0;
+	ks[nk++] = 1;
+	if (ncpu - 1 > 1)
+		ks[nk++] = ncpu - 1 < FDB_MAX ? ncpu - 1 : FDB_MAX;
+	for (op = 0; op < 2; op++) {
+		long own = fdb_time(op), t;
+		int n;
+
+		n = snprintf(line, sizeof(line), "cohost-android: fdbench %s, %d cpus, %s ns/call: own %ld",
+			     where(&i, &j), ncpu, opname[op], own);
+#define FDB_ADD(label, k, val) (t = (val), n += snprintf(line + n, sizeof(line) - n, \
+		", %s x%d %ld (%+ld%%)", label, k, t, own ? (t - own) * 100 / own : 0))
+		FDB_ADD("idle", 1, fdb_with(op, 1, fdb_idle, 1, 1));
+		for (i = 0; i < nk; i++) {
+			FDB_ADD("same", ks[i], fdb_with(op, ks[i], fdb_busy, 1, 1));
+			FDB_ADD("same-apart", ks[i], fdb_with(op, ks[i], fdb_busy, 0, 1));
+			FDB_ADD("other", ks[i], fdb_with(op, ks[i], fdb_busy, 1, 0));
+			FDB_ADD("apart", ks[i], fdb_with(op, ks[i], fdb_busy, 0, 0));
+		}
+#undef FDB_ADD
+		printf("%s\n", line);
+	}
+	return 42;
+}
+
 int main(int argc, char **argv)
 {
 	int dyn = argc > 1 && !strcmp(argv[1], "dyn"), first = dyn ? 2 : 1, uml, classic, i, j;
@@ -1542,6 +1705,8 @@ int main(int argc, char **argv)
 	ssize_t n;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	if (argc > 1 && !strcmp(argv[1], "fdbench"))
+		return fdbench();
 	prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
 	setup();
 	env = where(&uml, &classic);

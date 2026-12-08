@@ -296,6 +296,19 @@ C1 剩下的部分按这个顺序做（v77 调整：**先把功能做全、做�
    然后开机。vinit 在挂分区之前起 /cohost-hello，它一 exec 就切成同址；测完 vinit 关机（虚拟机自己停，不开安卓，几分钟）。日志「复制」出来的「关键行」里看：`cohost: policy /cohost-hello`、`cohost: pid N (cohost-hello) runs co-hosted in host pid M`、各 `cohost-hello: …` 行都是 `(ok)`（没有 WRONG）、`busybox sh: 33 checks, 0 failed`、`cohost-android: static, co-hosted, N cpus: 25 ok, 0 failed, 1 expected-fail …`（xfail 只有 uffd-signal）、`cohost-hello: T3: cohost-android exit 42 (ok)`，最后 `vinit: selftest exit 42`。云端（bionic 内核，2 个 CPU）这样一次约 2 分钟。手机上 T3 若有一项 FAILED，先和「同址模式测试」开关那次开机（cohost_test 起的、不经 exec 切换）比：两边都失败多半是手机宿主（应用 seccomp、userfaultfd 权限）不让，不是混合模式的问题。exit 43 表示有一项不对，看带 WRONG / FAILED 的那行；没有 `selftest exit` 行、出现 `Kernel panic`、`cohost: watchdog` 或 `died` 都算失败。测完把「附加内核参数」清空，否则每次开机都只跑测试就关机。
    计划里可选的手机冒烟（R2 的第一步）：同样关掉开关，「附加内核参数」填 `kimage=shared cohost_layout=1 cohost=/system/bin/servicemanager cohost_watchdog=30`，正常开机。看 `cohost: pid N (servicemanager) runs co-hosted in host pid M`，以及安卓照常开到桌面（boot_completed）；servicemanager 一挂，后面的服务都起不来，表现为卡在开机动画。
 
+   **R2 做完了（12 月 8 日，云端）**：servicemanager、hwservicemanager、logd 三个一起同址（vndservicemanager 这个镜像里没有），开到 zygote 以后采样，和同一个内核的经典开机比（T2）：
+   - 各服务状态、崩溃集合都和经典一样；三个程序都只起了一次，没有退出或重启；没有新警告；/proc/cohost 列出了这三个（logd 连同它的 5 个线程）。
+   - service list 49 个（经典 47-53），lshal 列出 18 个 HIDL 服务（经典 16/18）。
+   - logcat 经同址的 logd 照常工作：写一行带标记的日志，logcat -d 129 秒后读到（经典 195 秒），跟着读的 logcat 121 秒后看到（经典 125 秒）。采样那会儿系统很忙，经典开机里一次 logcat -d 也要五六十秒以上。
+   - **继续在云端做 R4、R5**：开到 zygote 的耗时比，和同一时段的经典开机比是 0.97 倍，和以前的经典参照比是 1.10-1.43 倍，都远低于 3 倍。
+     - 这几天云端主机本身的快慢差到 2 倍（同址程序还没起的 ueventd 就有 0.92-2.1 倍），所以比值要和同一时段的经典开机比。
+   - 审查第 9 条（借用进程和内核进程共用一张宿主文件句柄表，宿主的 fdget 走不了快路径）不成立：
+     - 经典 UML 的内核进程本来就是多线程的（各 CPU 线程、I/O 线程、SIGIO 线程，加上 CLONE_FILES 的 winch 辅助进程），这张表从来不是独占的，fdget 一直都要拿引用。
+     - 实测（cohost-android fdbench）：共用一张表每次调用多约 10 ns（模拟器里 5-12%），经典也一样付。
+     - 只有几个宿主 CPU 同时用同一个文件时才贵（epoll_wait 多 170-500 ns）。借用进程只有占着一个 UML CPU 时才跑内核代码，同时发这类调用的线程数和经典一样不超过 CPU 数。
+     - 所以不改。
+   - 下一步 R3：ueventd、vold、netd、surfaceflinger 等。
+
 7. **优化（放到最后）**：功能都通过后再统一做，先测再改。已记下的：
    - 短睡眠多出约 210 µs（手机 v76/v77 一次 50 µs 实际 260 µs）：两次宿主唤醒，可让借用进程自己接时钟、或交接时先自旋；
    - 交接时自旋 2000 次 `yield` 的次数要按手机实测调；

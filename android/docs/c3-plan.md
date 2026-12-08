@@ -732,6 +732,90 @@ R2 step 2: hwservicemanager joins servicemanager, judged by T2 against the class
   - The hwservice list rule is 'not more than 20% below', the same as the service list. Classic boots already differ: 16 vs 18 (the audio HALs register late).
   - Retries hide a hwservicemanager that is merely slow. A hwservicemanager that never answers within 500 ms still gives a difference.
 
+### R2c-logd-co-hosted-and-the-r2-exit-check (android/tools c3-run.sh and c3-judge.py, android/cohost/cohost-android.c; no kernel change)
+
+R2 step 3: logd joins servicemanager and hwservicemanager (COHOST=/system/bin/servicemanager,/system/bin/hwservicemanager,/system/bin/logd), which is also the full R2 exit check, since vndservicemanager is not in this image. Kernel d0f07ef68f5f, ncpus 3, judged by T2. logd runs co-hosted with all its threads (logd.reader, .writer, .control, .klogd, .auditd), and so does the logd-reinit one-shot, which execs the same binary.
+- The runner learned to check logcat through logd. The check comes first in the sample, because the later steps take tens of minutes on a slow host:
+  - logdtask: each logd thread's state and wchan.
+  - loglast: the newest line of the main buffer, the time now, and how long that logcat took.
+  - logmark: log writes a line with a unique marker (through the logdw socket). logcat -d reads it back (through logdr), every 5 s, each call at most 2 min, at most 5 min in all. The line gives the count found, the time since the write, the tries, log's exit code and log's own time.
+  - logwatch: a following logcat (no -d) must see a second marker written 3 s after it starts (logd has to wake a waiting reader). It is checked every second, at most 5 min.
+  - logdrop: the liblog "dropped" lines in the events buffer.
+  - logbuf: the line count of each buffer. logev: the 8 most frequent events tags.
+  - logdtask and loglast again after these steps.
+  - c3-judge: logmark or logwatch at 0 is a difference, and so is a missing line when a reference has it. Times, drops, counts, tags and thread states are only reported.
+- Other runner changes:
+  - The sample's lines are printed as they come, not collected to the end. Two boots that ran out of time showed nothing of how far they got.
+  - lshal gets 120 s instead of 60 s, and a timeout (124) is retried like a list failure. In run 3 one lshal took 67-83 s, so a 60 s timeout read as "no answer".
+  - The printk level is restored to its value from before the sample. The hwping loop variable used to overwrite it.
+  - c3-judge: a service that is 'restarting' at the start of the sample and 'running' at its end, that also restarted in a reference and did not start more often than there, is a note (crash-loop restart). After a surfaceflinger crash init restarts zygote, audioserver, cameraserver, media, netd, wificond and vendor.audio-hal through onrestart. On a host twice as slow the restart window is long enough for the sample to land in it (run 3: all seven).
+- Classic run 2 (first probe version, host about 1.6x slow): HANG. The probe had not finished when TIMEOUT 3000 s ran out (zygote at 782 s, x1.52). It was not used.
+- References: classic run 6 (same period as co-hosted run 5, new probe) is ok against the 5 references and was added by hand as the sixth (.work/c3-ref/d0f07ef68f5f-n3/1208-1118-r2c-run-6.json). It is the only reference with the logcat lines.
+- Done: early probe (run 1, PROBE_START=250 WAIT_PROP=init.svc.logd=running): ok in 1690 s, median x1.04.
+  - 'cohost: pid 142 (logd) runs co-hosted in host pid 265'; logd.auditd and logd.klogd start; 8 co-hosted tasks.
+  - logcat -d and the following logcat each read the marker once (first probe version: 1 s and 10 s windows).
+  - service list 17, hwservice list 6 (not yet, early). The known crash vendor.dlkm_loader only.
+  - The cloud host was slow for most of this step. Speed varied between boots: ueventd, which starts before any co-hosted program, ran at x1.0-2.1 of the references. So read the ratios against a classic boot from the same period (run 5 against run 6), not against the references.
+- Done: zygote probe, the R2 exit check.
+  - Run 7 (final runner): ok in 6148 s against the 6 references.
+    - Milestones: zygote 625 s (x1.10), surfaceflinger 772 s (x1.10); median x1.10. ueventd ran at x0.92, so the host was about as fast as for the references.
+    - Every service state matches, with no notes except mediadrm (absent, as in 2 of the 6 references). The crash set is classic's (surfaceflinger, vendor.dlkm_loader, vendor.sensors-hal-multihal).
+    - service list 49 (refs 47-53). hwservice list 18 (refs 16/18), on try 3 (the references needed 1-2). hwping median 105 s, list failed 1/3.
+    - logcat -d read the marker after 129 s, on the first try; log itself took 28 s. Classic run 6: 195 s, log 28 s.
+    - The following logcat saw its marker after 121 s; classic run 6: 125 s.
+    - loglast: the newest main line was 67 s and 56 s old, with logcat -t 1 taking 77 s and 76 s. Ingestion keeps up.
+    - liblog drops 1 (classic 1).
+    - Events buffer: 3449 of its 3455 lines are auditd's (the SELinux denials of the permissive boot). The events line count follows the audit flood, not logd's health.
+    - servicemanager, hwservicemanager and logd were each started once, with no exit, signal or restart line. logd-reinit exited with status 0, as in classic.
+    - No WARNING line, no watchdog dump.
+    - /proc/cohost: 8 co-hosted tasks (logd and its 5 threads, servicemanager, hwservicemanager); syscalls 110308, faults 14984, kfaults 547, relays 0, signals 0, died 0, lost 0; kvm replays 0, full_drops 0, resyncs 0.
+    - Host cost (host - refs): 3 children, VmPTE +3.1 MB, RssShmem +278 MB, about 4000 maps, about 280 fds.
+  - Run 5 (second probe version), paired with classic run 6 (same period, same host speed: ueventd 38 s in both):
+    - Milestones: zygote 815 s vs classic 844 s (x0.97), surfaceflinger 990 vs 1024 s (x0.97), apexd 255 vs 268 s. Against the references: x1.21 median, x1.43 at zygote. Co-hosting the three daemons adds no measurable time up to zygote.
+    - Every service state matches. The crash set is classic's. service list 49 (refs 47-53), hwservice list 16 (refs 16/18, on try 3).
+    - logcat (following) saw the marker 113 s after the write; classic run 6 took 125 s.
+    - The dump read found nothing within that version's 30 s per call. log itself took some of the time, and the first logcat -d was cut at 30 s. Classic run 6 needed 195 s (log 28 s, then one logcat -d of about 160 s). Run 5 stays WRONG in runs.log; this led to the 2 min per call and 5 min window.
+    - loglast: one logcat -d -t 1 took 65 s and 53 s (classic run 6: 79 s and 62 s). The newest main line was current at the end of the sample in both: ingestion keeps up.
+    - The probe took 4087 s (classic run 6: 3675 s). proc steps 2482 vs 2544 s.
+    - liblog drops 1 (classic 1).
+    - Buffer lines: main 2506, system 191, events 1221, kernel 2068. Classic: 1420, 215, 2956, 2448. The events count differs by 2.4x. The tag breakdown (logev) was added for run 7, which shows that buffer is almost all auditd.
+    - logd threads all S. wchan is 0 for co-hosted threads: they wait in the host, not in a guest kernel function. Classic shows __skb_wait_for_more_packets, poll_schedule_timeout and so on.
+    - /proc/cohost: 8 co-hosted tasks, syscalls 91075, faults 13144, kfaults 489, died 0, lost 0; kvm replays 0, full_drops 0.
+    - No WARNING line, no watchdog dump.
+    - Host cost (host - refs): 3 children, VmPTE +3.0 MB, RssShmem +276 MB, about 3300 maps, about 270 fds. The kernel process has 2 more threads (spawner and reaper).
+  - Run 3 (first probe version, host about 2x slow: ueventd x2.1, servicemanager x2.2): zygote 932 s (x1.81), median x1.94.
+    - It was WRONG on three things, each traced to the probe or the judge, not to logd:
+      - The seven crash-loop services were 'restarting' at the sample and running at its end (now a note).
+      - lshal hit the 60 s timeout on try 2 ('hwservice list: no count').
+      - logmark and logwatch were 0 with 1 s and 10 s windows, which run 5/6 show are far too short.
+    - Otherwise the service list was 47, every daemon was started once, there were no exits and no warnings, and lost was 0.
+  - Run 4 (second probe version): HANG. The probe had not printed its collected output when TIMEOUT 4800 s ran out, so nothing of the sample is known. ueventd was at x1.9. zygote 700 s, heartbeat lost 0, borrowers 3 to the end. This led to printing lines as they come.
+- Done: finding 9 (shared host fd table).
+  - It holds only partly. fdget() takes the file reference only when files->count is above 1. The kernel process's table was never single-owner, in classic UML either:
+    - Its CPU threads, the ubd I/O thread and the SIGIO thread are pthreads.
+    - The winch helper is a CLONE_FILES clone (chan_user.c).
+    - The T2 host probe shows it: classic references have kernel_threads 6, and a child named linux with the same fd count as the kernel process (97).
+    - So 0052 does not take away a fast path.
+  - What grows with more users of a table is the refcount on a file used from several host CPUs at once. Measured with the new 'cohost-android fdbench' mode: per-call time of a 1-byte pread() and of a 0-timeout epoll_wait(), with the table used alone ('own'), shared with an idle CLONE_FILES child ('idle', the classic UML case), shared with K children busy on the same fd ('same') or on their own fds ('other'), or with K forked children that have their own tables ('same-apart', 'apart'). same minus same-apart is the shared table's price for a hot file.
+    - Native (this x86 sandbox, kernel 6.18, 4 CPUs, two runs):
+      - epoll_wait: own 73 ns, idle 83-87; same x1 243-280 vs same-apart 73-80; same x3 529-585 vs same-apart 72-84; other x1/x3 82-92 vs apart 73-76.
+      - pread: own 143-152 ns, idle 152-166. same vs same-apart are equal (469-720 at x1, 3834-4423 at x3): the page's refcount dominates. other 152-203 vs apart 144-190.
+    - QEMU host (arm64 TCG, Ubuntu noble kernel, 4 vCPUs, HOST_SELFTEST=fdbench): pread own 5448 ns, idle 5719 (+5%); epoll_wait own 3087, idle 3447 (+12%). With busy helpers TCG's own CPU contention dominates (apart x1 +125%/+204%).
+  - Verdict: no change. The idle-share price (about 10 ns natively, 5-12% under TCG) is paid by classic UML too. The hot-file price needs several host CPUs in the same file at once. Co-hosting does not add such users: a borrower runs kernel code (and so makes host fd calls such as the ubd thread pipe write) only while it holds one of the ncpus UML CPUs, so at most ncpus host threads make kernel-side fd calls at a time, as in classic.
+  - A table per borrower would not restore the fast path either: the kernel process stays multithreaded. That would need per-thread tables in classic UML as well, so it goes to optimisation (cohost.md item 7) if a profile ever shows fdget.
+- Judge self-checks:
+  - Run 7 with logmark 0, or without its logwatch line: a DIFF each.
+  - Run 7 with zygote 'restarting' at the sample and 'running' at the end: a note, ok. With 'restarting' at both points: a DIFF.
+  - Run 3 judged again under the final judge: the seven crash-loop services become notes. It stays WRONG on 'hwservice list: no count' and on logmark/logwatch 0, both from its first-version probe.
+  - Classic run 6 against the other 5 references: ok.
+  - The probe text was syntax-checked with mksh, including the typeset -f round trip, and run once against stub commands.
+- Not done:
+  - No second same-period classic boot, so the classic-vs-co-hosted ratio rests on one pair (run 5/6). The references from faster periods give x1.21-1.43.
+  - The fdbench numbers are host-side only. No guest-level dd or goldfish-pipe loop was timed: the guest's own I/O path does not change with co-hosting, and the host cost is the part finding 9 is about.
+- Deviations:
+  - The 50% buffer-line rule from the first judge draft was dropped (lines are reported only): the same-period classic and co-hosted events counts differ by 2.4x with every other check equal.
+  - The R2 exit check's milestone ratio is taken against a same-period classic boot, because the host's speed varied by up to 2x during this step.
+
 ### 0055-um-cohost-sigio-follows-cpu0 (~110 lines)
 
 When SIGIO, or the stub SIGCHLD IRQ, reaches the kernel process while cpu_holder[0] is a borrower, it sets an io-pending bit and calls os_send_ipi with a new vector, IPI_SIGIO, to CPU 0's holder (smp.c:126-151). CPU 0's thread is parked with soft IRQs off at that point (signal.c:103-116).
@@ -891,8 +975,27 @@ T2 must judge two classic runs as equal. T3 runs at ncpus 1-4 and matches the ho
 - No new warnings, and the 0050 WARN_ONCE has not fired (if it fires, 0057 moves forward).
 - The milestone ratio up to zygote is recorded. It is the go/no-go for cloud R4 and R5: above about 3x, R4 and R5 move to the phone.
 - Measure (R1-gate review, finding 9): since 0052 the kernel process and every borrower share one host fd table (CLONE_FILES), so the host's files_struct is no longer single-owner and every host syscall on an fd (epoll_wait, ubd and goldfish pipe reads and writes, the stub sockets) loses fdget()'s fast path: an atomic get and put on the file, contended across the borrowers' host CPUs. Record it in R2: the classic-vs-co-hosted cost of an fd-heavy guest loop (dd from ubd, a goldfish pipe ping) and of a getppid loop as the no-fd control; if the fd case is measurably worse, consider giving borrowers their own table with only the fds they need.
+  - Measured in R2c (see that section): the premise holds only partly. The kernel process's table was never single-owner: its CPU, I/O and SIGIO threads are pthreads and the winch helper is a CLONE_FILES clone. So fdget() takes the file reference in classic UML too, and 0052 loses no fast path. The idle-share price is about 10 ns per call natively and 5-12% under TCG ('cohost-android fdbench'). The contended price, +170-500 ns for an epoll_wait on a file that 2-4 host CPUs use at once, needs concurrent kernel-side callers. Co-hosting does not add those: a borrower makes kernel-side host fd calls only while it holds one of the ncpus UML CPUs. No change; per-thread tables would be an optimisation for classic as much as for co-hosting.
 - R2 step 1 result (R2a, kernel d0f07ef68f5f, ncpus 3): cohost=/system/bin/servicemanager is ok against the new classic pair with the early probe (x0.92) and the zygote probe (median x0.82 from ueventd, x0.89 at zygote). All 84 service states match, the crash set is classic's, the service list has 49 entries (the pair has 47/53), servicemanager never exited or restarted, and there are no warnings. The ratio is well under 3x.
 - R2 step 2 result (R2b, same kernel and ncpus): cohost=/system/bin/servicemanager,/system/bin/hwservicemanager is ok with the early probe (x0.89) and the zygote probe (run 9: median x0.98, zygote x0.98). All 83 states match, the crash set is classic's, service list 47 (refs 47-53), hwservice list 16 (refs 16/18), neither daemon exited or restarted, no warnings. vndservicemanager does not exist in this image. Classic lshal also fails hwservicemanager's 500 ms list() call now and then while the sample runs, so the probe retries.
+- R2 step 3 result and R2 exit check (R2c, same kernel and ncpus): cohost=/system/bin/servicemanager,/system/bin/hwservicemanager,/system/bin/logd. vndservicemanager does not exist here, so this is the full list.
+  - Early probe (run 1): ok, x1.04.
+  - Zygote probe, final runner (run 7): ok against 6 classic references.
+    - Milestones: median x1.10, zygote x1.10, surfaceflinger x1.10.
+    - All 83 states match and the crash set is classic's.
+    - service list 49 (refs 47-53), hwservice list 18 (refs 16/18).
+    - No daemon exited or restarted, and there are no warnings.
+    - /proc/cohost lists all three, and lost is 0.
+    - logcat works through the co-hosted logd: the dump read gets the marker in 129 s (classic 195 s) and the follower in 121 s (classic 125 s), with 1 liblog drop as in classic.
+  - Same-period pair (co-hosted run 5 against classic run 6, the host about 1.2-1.6x slower than for the references): zygote 815 s against 844 s (x0.97).
+  - Every R2 exit criterion is met:
+    - /proc/cohost lists each target.
+    - init.svc states match, with no exited/restart lines for the targets.
+    - service list within the classic spread (the rule is 'not 20% below', see R2a).
+    - logcat works.
+    - No new warnings, and the 0050 WARN_ONCE never fired.
+  - Go/no-go: the milestone ratio up to zygote is x0.97 against a same-period classic boot and x1.10-1.43 against the references. That is well under 3x, so R4 and R5 stay in the cloud. R2 is closed; R3 is next.
+  - Not part of the ratio: the cloud host's own speed varied by up to 2x between boots during R2c (ueventd, before any co-hosted program, at x0.92-2.10). So a single boot's ratio against references from another period says little; pair it with a same-period classic boot.
 Optional: a phone smoke run of cohost=servicemanager through extraArgs.
 - R3 (cloud): 0055 (after measuring SIGIO latency without it), 0056, and fixes for anything T3 or R2 surfaced. The list widens to ueventd, vold, apexd, lmkd, statsd, bpfloader, netd, surfaceflinger (GFX_SOCK plus the vec0 transport) and the HAL binaries by path. Two boots per list change. Exit criteria at the first probe, judged by T2:
 - the same service states and crash set as classic
