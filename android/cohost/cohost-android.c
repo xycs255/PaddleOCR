@@ -689,6 +689,7 @@ static int it_seccomp_errno(void)
 }
 
 static volatile int sys_nr, sys_arch, sys_code;
+static void *volatile sys_addr, *volatile sys_pc;
 
 static void on_sigsys(int sig, siginfo_t *si, void *ucv)
 {
@@ -697,6 +698,8 @@ static void on_sigsys(int sig, siginfo_t *si, void *ucv)
 	sys_nr = si->si_syscall;
 	sys_arch = si->si_arch;
 	sys_code = si->si_code;
+	sys_addr = si->si_call_addr;
+	sys_pc = (void *)uc->uc_mcontext.pc;
 	uc->uc_mcontext.regs[0] = 1234;	/* what the trapped call returns */
 }
 
@@ -714,6 +717,15 @@ static int it_seccomp_trap(void)
 		return fail("SIGSYS si_syscall %d arch %#x code %d", sys_nr, sys_arch, sys_code);
 	if (r != 1234)
 		return fail("trapped call returned %ld, the handler set 1234", r);
+	/*
+	 * si_call_addr is the pc after the trapped svc, the same pc the frame
+	 * returns to (Linux: KSTK_EIP, task_pt_regs()->pc). The UML kernel
+	 * once gave the pc where the task last switched in the kernel image
+	 * (0049); seccomp_data.instruction_pointer and the audit ip are the
+	 * same value.
+	 */
+	if (sys_addr != sys_pc)
+		return fail("SIGSYS si_call_addr %p, the frame's pc %p", sys_addr, sys_pc);
 	return 0;
 }
 
@@ -1476,6 +1488,18 @@ static void teardown(void)
 	}
 }
 
+/*
+ * An item's time: 20 s plus 2 s a round. The 20-round items (a fork and
+ * up to 5 s of waits each round) ran past a flat 20 s under cohost_test's
+ * STRESS load on a cloud host about 1.5x slower than usual, on the kernel
+ * with and without the change under test (Kfix): the timeout measured the
+ * host, not the item. An item that takes over half its time says so.
+ */
+static int budget_s(const struct item *it)
+{
+	return 20 + 2 * it->rounds;
+}
+
 /* one item in a child of its own: 0 ok, 1 failed, 2 skipped; the text in msg */
 static int run_one(const struct item *it, char *msg, long *ms)
 {
@@ -1495,7 +1519,7 @@ static int run_one(const struct item *it, char *msg, long *ms)
 		setpgid(0, 0);		/* its helpers go with it */
 		M = m;
 		dup2(p[1], 1);		/* '@' lines from the item come back too */
-		alarm(20);
+		alarm(budget_s(it));
 		for (k = 0; k < it->rounds && !r; k++)
 			r = it->fn();
 		if (r == 1 && it->rounds > 1)
@@ -1507,7 +1531,7 @@ static int run_one(const struct item *it, char *msg, long *ms)
 		_exit(r);
 	}
 	close(p[1]);
-	st = wait_child(pid, 30000);
+	st = wait_child(pid, (budget_s(it) + 10) * 1000L);
 	*ms = now_ms() - t0;
 	kill(-pid, SIGKILL);
 	while (waitpid(-1, NULL, WNOHANG) > 0)
@@ -1523,8 +1547,10 @@ static int run_one(const struct item *it, char *msg, long *ms)
 		return 1;
 	}
 	if (WIFSIGNALED(st)) {
-		snprintf(msg, 240, WTERMSIG(st) == SIGALRM ? "timed out (20 s)" : "killed by signal %d",
-			 WTERMSIG(st));
+		if (WTERMSIG(st) == SIGALRM)
+			snprintf(msg, 240, "timed out (%d s)", budget_s(it));
+		else
+			snprintf(msg, 240, "killed by signal %d", WTERMSIG(st));
 		return 1;
 	}
 	return WEXITSTATUS(st) == 2 ? 2 : WEXITSTATUS(st) ? 1 : 0;
@@ -1723,6 +1749,9 @@ int main(int argc, char **argv)
 		if (!want)
 			continue;
 		r = run_one(it, msg, &ms);
+		if (ms > budget_s(it) * 500L)
+			printf("cohost-android: %s: %s took %ld ms of its %d s\n",
+			       dyn ? "dynamic" : "static", it->name, ms, budget_s(it));
 		{
 			char *at = strstr(msg, "@mp ");
 

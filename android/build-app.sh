@@ -21,6 +21,9 @@ mkdir -p "$APP/jniLibs/arm64-v8a" "$APP/assets" "$HERE/.work"
 
 # 内核开模块支持，KernelSU 用 LKM（管理器修补 init_boot，App 当 bootloader）
 KSU=lkm "$HERE/kernel/build.sh" bionic
+# 手机上内核是 App 的子进程，带着 App 的 seccomp 过滤器：白名单外的宿主系统调用一发就是 SIGSYS（v90 的 kcmp）。
+# 编完先查一遍，不过就不打包（Kfix，见 tools/check-host-syscalls.sh）
+"$HERE/tools/check-host-syscalls.sh" "$HERE/../bench/uml/.work/android-bionic-lkm"
 cp "$HERE/.work/linux-android-bionic-lkm" "$APP/jniLibs/arm64-v8a/libumlandroid.so"
 rm -rf "$APP/assets/ksu" && mkdir -p "$APP/assets/ksu"
 cp "$HERE/.work/ksu-bionic/"kernelsu-*.ko "$APP/assets/ksu/"

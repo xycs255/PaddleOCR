@@ -1,7 +1,8 @@
 Subject: [PATCH] um/cohost: entry hygiene
 
 Four small holes in the co-hosted entries (C3 syscalls#1, #3, #6 and
-the SIGBUS part of #4), and the classic half of the SIGBUS one:
+the SIGBUS part of #4), the classic half of the SIGBUS one, and the
+guest pc that seccomp and audit see:
 
 - The async (SIGALRM, IPI), fault and relay entries left the task's
   syscall number at that of its last real syscall. On the way back,
@@ -36,6 +37,14 @@ the SIGBUS part of #4), and the classic half of the SIGBUS one:
   it now panics, "cohost: host SIGSYS at kernel pc ... nr ...".
   os_cohost_entry_setup() records guest_top for the check (it was set
   only by os_cohost_exec_setup()).
+- KSTK_EIP(task) was the pc in the task's switch_buf, where it last
+  switched inside the kernel image, in classic and co-hosted mode alike.
+  Generic code means the user pc by it (arm64: task_pt_regs()->pc):
+  seccomp_data.instruction_pointer for the guest's own filters, the
+  audit record's ip= (a KILL_PROCESS showed ip=0x5000047114 on the
+  phone), SIGSYS si_call_addr and /proc/<pid>/stat's kstkeip. It is now
+  the pc in the task's regs; KSTK_ESP stays the switch_buf sp, which
+  stacktrace.h walks.
 - Classic (seccomp) mode had the same SIGBUS hole, worse: the stub has
   no SIGBUS handler, so a misaligned LDXR killed the stub process and the
   task died of SIGSEGV. The stub now catches SIGBUS like SIGFPE, and
@@ -62,6 +71,10 @@ spin; with it the line is ok. In a classic run (no cohost=) the LDXR
 child died of SIGSEGV without the stub change; with it the line is ok
 there too. The SIGSYS check has no test: nothing in these boots sends a
 borrower a SIGSYS of its own.
+The KSTK_EIP change is checked by T3's seccomp-trap item
+(android/cohost/cohost-android.c): the guest's SIGSYS handler must see
+si_call_addr equal to the pc in its own frame. Before it: a kernel
+image address, co-hosted and classic; after it: equal.
 diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
 --- a/arch/um/kernel/cohost.c
 +++ b/arch/um/kernel/cohost.c
@@ -295,3 +308,23 @@ diff --git a/arch/um/os-Linux/skas/process.c b/arch/um/os-Linux/skas/process.c
  				mcontext_t *mcontext = (void *)&proc_data->sigstack[proc_data->mctx_offset];
  
  				GET_FAULTINFO_FROM_MC(regs->faultinfo, mcontext);
+diff --git a/arch/arm64/um/asm/processor.h b/arch/arm64/um/asm/processor.h
+--- a/arch/arm64/um/asm/processor.h
++++ b/arch/arm64/um/asm/processor.h
+@@ -40,7 +40,15 @@
+ #define current_bp()						\
+ 	({ unsigned long bp; __asm__("mov %0, x29" : "=r" (bp)); bp; })
+ 
+-#define KSTK_EIP(tsk) KSTK_REG(tsk, HOST_PC)
++/*
++ * The task's user pc, as on arm64 (task_pt_regs(tsk)->pc): seccomp_data's
++ * instruction_pointer, the audit record's ip, SIGSYS si_call_addr and
++ * /proc/<pid>/stat's kstkeip all mean the pc of the guest's syscall. The
++ * switch_buf pc (KSTK_REG) is where the task last switched in the kernel
++ * image. KSTK_ESP stays the switch_buf sp: stacktrace.h walks the
++ * sleeping task's kernel stack with it.
++ */
++#define KSTK_EIP(tsk) PT_REGS_IP(task_pt_regs(tsk))
+ #define KSTK_ESP(tsk) KSTK_REG(tsk, HOST_SP)
+ #define KSTK_EBP(tsk) KSTK_REG(tsk, HOST_X29)
+ 

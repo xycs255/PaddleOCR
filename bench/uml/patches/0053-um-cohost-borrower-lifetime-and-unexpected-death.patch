@@ -640,7 +640,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	kvm_catch_up();
  	timer_take(self->cpu);
  	os_ipi_recheck(self->cpu);
-@@ -2013,7 +2179,7 @@
+@@ -2005,7 +2171,7 @@
  {
  	struct lend_home l = *(struct lend_home *) p;
  
@@ -649,7 +649,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	*l.host_pid = syscall(__NR_getpid);
  	if (kvm_seen)
  		kvm_seen[1] = 0;	/* a replay lock held across the fork */
-@@ -2028,9 +2194,11 @@
+@@ -2020,9 +2186,11 @@
  	timer_take(l.cpu);
  	os_ipi_recheck(l.cpu);
  	l.fn(l.arg);
@@ -662,7 +662,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	timer_give(self_cpu);
  	cohost_hand(&cpu_home[self_cpu], l.back, self_cpu);
  }
-@@ -2067,7 +2235,7 @@
+@@ -2059,7 +2227,7 @@
  		home->wake = 0;
  		cpu_home[cpu].wake = 0;
  		timer_give(cpu);
@@ -671,7 +671,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  		if (pid < 0) {
  			__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
  			timer_take(cpu);
-@@ -2075,7 +2243,7 @@
+@@ -2067,7 +2235,7 @@
  		}
  		park_kernel_thread(NULL, NULL, cpu);
  	}
@@ -680,7 +680,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
  	kvm_catch_up();		/* what the borrower unmapped */
  	return 0;
-@@ -2103,7 +2271,7 @@
+@@ -2095,7 +2263,7 @@
  	home->wake = 0;
  	cpu_home[cpu].wake = 0;
  	timer_give(cpu);
@@ -689,7 +689,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	if (pid < 0) {
  		__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
  		timer_take(cpu);
-@@ -2118,18 +2286,15 @@
+@@ -2110,18 +2278,15 @@
  }
  
  /*
@@ -714,7 +714,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
  	return 1;
  }
-@@ -2243,6 +2408,9 @@
+@@ -2235,6 +2400,9 @@
  	if (own_timer >= 0)
  		syscall(__NR_timer_delete, own_timer);
  	own_timer = -1;
@@ -724,7 +724,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	syscall(__NR_exit, 0);
  	__builtin_unreachable();
  }
-@@ -2346,12 +2514,19 @@
+@@ -2338,12 +2506,19 @@
  	home->dead = 0;
  	home->pid = syscall(__NR_getpid);
  	home->tid = 0;
@@ -745,7 +745,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	home->tid = tid;
  	return 0;
  }
-@@ -2550,6 +2725,8 @@
+@@ -2542,6 +2717,8 @@
  
  	if (pid == kpid && tid == spawner_tid)
  		n = wd_fmt(b, n, len, " spawner");
@@ -754,7 +754,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	for (cpu = 0; cpu < wd_ncpus; cpu++) {
  		struct os_cohost_home *h = __atomic_load_n(&cpu_holder[cpu], __ATOMIC_SEQ_CST);
  		int ktid = os_cpu_tid(cpu);
-@@ -2621,6 +2798,21 @@
+@@ -2613,6 +2790,21 @@
  		if (h && h->tid)
  			wd_signal(h->pid, h->tid, sent, &nsent);
  	}
@@ -776,7 +776,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	/* a thread blocked in the host with the signal blocked never answers */
  	for (i = 0; i < 20 && __atomic_load_n(&wd_nslots, __ATOMIC_ACQUIRE) < nsent; i++)
  		nanosleep(&tenth, NULL);
-@@ -2817,3 +3009,355 @@
+@@ -2809,3 +3001,355 @@
  	return -ENOSYS;
  #endif
  }

@@ -238,7 +238,7 @@ diff --git a/arch/um/kernel/reboot.c b/arch/um/kernel/reboot.c
 diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 --- a/arch/um/os-Linux/cohost.c
 +++ b/arch/um/os-Linux/cohost.c
-@@ -3352,6 +3352,18 @@
+@@ -3344,6 +3344,18 @@
  	}
  }
  

@@ -51,8 +51,6 @@ process runs in its borrower, which does the following:
 - Opens N, a memfd, so the inode is its own, and a socketpair
   (os_pipe()).
 - Requests an IRQ on the socketpair's read end, as a driver would.
-- Checks with kcmp(KCMP_FILES) that it shares one fd table with the
-  kernel process.
 - Queues a work item and waits for it.
 
 The kworker runs in the kernel process. Each step checks first that
@@ -63,6 +61,9 @@ make it write to or close an unrelated fd. It must:
 - write a byte, and the IRQ must fire in the kernel process within
   100 ms;
 - close N, and N must then be gone in the borrower.
+"One fd table" is the first and last of these together: each side sees
+the other's change. The test does not ask kcmp(KCMP_FILES): Android's
+app seccomp filter traps kcmp, and the SIGSYS kills the borrower.
 cohost-hello's 'C3.fd' item drives it from a forked child.
 
 Before this patch (with the hooks): "two fd tables". The kworker finds
@@ -85,14 +86,13 @@ diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
  
  extern void init_new_thread_signals(void);
  
-@@ -319,6 +321,10 @@
+@@ -319,6 +321,9 @@
  /* kernel/tlb.c: the kernel process's drop of all of vmalloc space (0051) */
  extern unsigned long um_kvm_resync(unsigned long start, unsigned long end);
  extern unsigned long um_kvm_resyncs, um_kvm_resync_pages;
 +/* cohost_fd_test: one host fd table for the kernel and borrowers (0052) */
 +extern int os_cohost_fd_test_open(void);
 +extern int os_cohost_fd_owner(int fd);
-+extern int os_cohost_files_shared(int pid);
  extern void os_cohost_unmap_guest(void);
  /* the host watchdog, cohost_watchdog=<s>; symbol and counters only read and format */
  extern int os_cohost_watchdog_start(int secs, int skip, int ncpus,
@@ -110,7 +110,7 @@ diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
  #include <linux/mutex.h>
  #include <linux/sched/signal.h>
  #include <asm/sections.h>
-@@ -1716,3 +1720,214 @@
+@@ -1716,3 +1720,221 @@
  	return 0;
  }
  device_initcall(cohost_kvm_test_init);
@@ -238,7 +238,6 @@ diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
 +	ret = irq;
 +	if (ret < 0)
 +		goto out_close;
-+	shared = os_cohost_files_shared(kpid);
 +	owner = os_cohost_fd_owner(f->p[0]);
 +
 +	queue_work(system_unbound_wq, &f->work);
@@ -246,6 +245,14 @@ diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
 +
 +	/* N, closed in the kernel process: gone here, or another file now */
 +	gone = !ft_same(f->n, &f->sn);
++	/*
++	 * One table, seen from both sides: the kernel process found the
++	 * borrower's new files under its numbers, and its close took N away
++	 * here. No kcmp(KCMP_FILES): Android's app seccomp filter traps it
++	 * (SIGSYS, which kills a borrower), and these two checks already
++	 * prove what it would.
++	 */
++	shared = f->w_n && f->w_p && f->w_closed && gone;
 +	if (f->irq_hits)
 +		lat = f->t_irq - f->t_write;
 +	ret = !f->w_borrower && f->w_pid == kpid && f->w_n && f->w_p && owner == kpid &&
@@ -254,8 +261,8 @@ diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
 +		f->w_closed && gone ? 0 : -EBADF;
 +	n = scnprintf(out, len, "C3.fd: borrower %d, kernel process %d, %s; the kworker (pid %d%s) "
 +		      "found N %s, the pipe %s; SIGIO owner %d (%s) here, %d there; ",
-+		      bpid, kpid, shared == 1 ? "one fd table" : shared == 0 ? "two fd tables" :
-+		      "kcmp failed", f->w_pid, f->w_borrower ? ", a borrower" : "",
++		      bpid, kpid, shared ? "one fd table" : "two fd tables",
++		      f->w_pid, f->w_borrower ? ", a borrower" : "",
 +		      f->w_n ? "the same" : "NOT the same", f->w_p ? "the same" : "NOT the same",
 +		      owner, owner == kpid ? "kernel" : owner == bpid ? "BORROWER" : "other",
 +		      f->w_owner);
@@ -372,7 +379,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  #else
  		sp.pid = -ENOSYS;
  #endif
-@@ -1733,6 +1751,34 @@
+@@ -1733,6 +1751,26 @@
  	return !syscall(__NR_mincore, addr & ~4095UL, 4096, &vec) ? 1 : -errno;
  }
  
@@ -394,14 +401,6 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +	int pid = fcntl(fd, F_GETOWN);
 +
 +	return pid != -1 ? pid : -errno;
-+}
-+
-+/* 1: this host process and pid use one fd table; 0: two; -errno: no kcmp */
-+int os_cohost_files_shared(int pid)
-+{
-+	long r = syscall(__NR_kcmp, syscall(__NR_getpid), pid, 2 /* KCMP_FILES */, 0, 0);
-+
-+	return r < 0 ? -errno : r == 0;
 +}
 +
  static void kvm_test_lap(void)
