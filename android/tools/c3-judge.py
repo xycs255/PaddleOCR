@@ -19,6 +19,14 @@
   - 崩溃集合（init 看到的非 9/15 信号的服务、logcat -b crash 里的程序，pid 对得上的算同一个）不能有参照里都没有的
   - 警告不能有参照里没有的（数字、地址抹掉后比）
   - 所有参照都到了的里程碑这次也得到
+  - 退出和重启（R2）：参照里都没「exited with status」过的服务这次不能退出（参照也起了、又不是参照里常驻的，
+    算参照的日志停得早，只提一句）；起的次数不能比每份参照都多
+    （崩过的、参照里就重启过的服务只提一句）
+  - service list（R2）：个数不能比每份参照都少 20% 以上（经典开机之间就差 12%，不比相等）；
+    参照都有、这次没有的名字只列出来
+  - cohost= 里按路径给的程序得出现在 /proc/cohost 的任务里
+探针等的属性和参照不一样（比如等 servicemanager、参照等 zygote）时是「早采样」：参照有、这次还没起来的
+服务和里程碑、service list 只提一句，不算差别。
 里程碑的耗时比（这次 / 参照平均）只报告，不判；前 20 秒的经典开机之间就能差 27%（0046），所以比值的中位数从 ueventd 起算。
 """
 import json
@@ -41,6 +49,8 @@ MILESTONES = [
 ]
 RATIO_FROM = "ueventd"
 SVC_CRASH = re.compile(r"init: Service '([^']+)' \(pid [0-9]+\) received signal ([0-9]+)")
+SVC_EXIT = re.compile(r"init: Service '([^']+)' \(pid [0-9]+\) exited with status ([0-9]+)")
+SVC_START = re.compile(r"init: starting service '([^']+)'\.\.\.")
 HOSTLINE = re.compile(r"HOST: t2-host (.*)")
 WORST = {"ok": 0, "WRONG": 1, "HANG": 2, "FAIL": 3}
 
@@ -87,10 +97,26 @@ def parse(log, out, patfile, meta):
          "lines": {"FAIL": {}, "HANG": {}, "WARN": {}}, "probe_complete": complete,
          "probe_garbled": garbled, "wait": None, "uptime": None, "procs": None,
          "cohost": [], "umlstat": [], "vmstat": {}, "gc": None, "host_last": None,
-         "host_max": {}}
+         "host_max": {}, "starts": {}, "exits": {}, "svclist": None,
+         "svcnames": []}
     crash_svc, svc_pid = set(), {}
+    seen = set()
     for line in console + kmsg:
         m = TS.search(line)
+        # 探针里 dmesg 补的那段和控制台重叠：同一行（同一个时间戳）只数一次
+        key = line[m.start():].strip() if m else None
+        dup = key in seen
+        if key:
+            seen.add(key)
+        if not dup:
+            # 每个服务 init 起了几次（「exec N (…)」的编号每次开机不一样，抹掉）、哪些正常退出过（状态码）
+            ms = SVC_START.search(line)
+            if ms:
+                n = exec_name(ms.group(1))
+                s["starts"][n] = s["starts"].get(n, 0) + 1
+            me = SVC_EXIT.search(line)
+            if me:
+                s["exits"].setdefault(exec_name(me.group(1)), me.group(2))
         if m:
             t = float(m.group(1))
             for name, rx in MILESTONES:
@@ -121,6 +147,10 @@ def parse(log, out, patfile, meta):
             s["svc"][name] = st
         elif k == "procs":
             s["procs"] = v
+        elif k == "svclist":
+            s["svclist"] = int(v) if v.isdigit() else None
+        elif k == "svcname":
+            s["svcnames"].append(v)
         elif k in ("cohost", "umlstat"):
             s[k].append(v)
         elif k == "vmstat":
@@ -168,6 +198,10 @@ def parse(log, out, patfile, meta):
     json.dump(s, open(out, "w"), ensure_ascii=False, indent=1)
 
 
+def exec_name(name):
+    return re.sub(r"^exec [0-9]+ ", "exec # ", name)
+
+
 def first(d):
     return next(iter(d.values())) if d else ""
 
@@ -185,6 +219,14 @@ def compare(run, refs):
         rep.append("  no probe result (timeout, or stopped early by a FAIL/HANG line)")
     elif run["wait"]:
         rep.append(f"  waited {run['wait']['secs']} s for {m.get('wait_prop')}={m.get('wait_val')}: {run['wait']['state']}")
+    # 探针等的属性和参照不一样（R2 等 servicemanager，参照等 zygote）：采样早，参照有、这次还没起来的服务和里程碑
+    # 只是还没到，提一句，不算差别；service list 的个数也不比
+    early = bool(refs) and any((r["meta"].get("wait_prop"), r["meta"].get("wait_val")) !=
+                               (m.get("wait_prop"), m.get("wait_val")) for r in refs)
+    if early:
+        rep.append(f"  early probe: waited for {m.get('wait_prop')}={m.get('wait_val')}, refs for "
+                   + ", ".join(sorted({f"{r['meta'].get('wait_prop')}={r['meta'].get('wait_val')}" for r in refs}))
+                   + "; services and milestones the refs have and this run not yet are not differences")
     # 里程碑和耗时比
     names = [n for n, _ in MILESTONES]
     ratios = []
@@ -192,7 +234,7 @@ def compare(run, refs):
     for n in names:
         t = run["milestones"].get(n)
         rt = [r["milestones"][n] for r in refs if n in r["milestones"]]
-        if t is None and rt and len(rt) == len(refs) and run["probe_complete"]:
+        if t is None and rt and len(rt) == len(refs) and run["probe_complete"] and not early:
             diffs.append(f"milestone {n} missing (refs at {', '.join('%.0f' % x for x in rt)} s)")
         if t is None:
             continue
@@ -237,7 +279,10 @@ def compare(run, refs):
             else:
                 diffs.append(f"svc {svc} {st}, refs {'/'.join(sorted(set(have)))}")
         for svc in sorted(set.intersection(*[set(r["svc"]) for r in refs]) - set(run["svc"])):
-            diffs.append(f"svc {svc} missing, refs {'/'.join(sorted({r['svc'][svc] for r in refs}))}")
+            if early:
+                notes.append(f"{svc} not yet")
+            else:
+                diffs.append(f"svc {svc} missing, refs {'/'.join(sorted({r['svc'][svc] for r in refs}))}")
         some = set.union(*[set(r["svc"]) for r in refs]) - set.intersection(*[set(r["svc"]) for r in refs])
         for svc in sorted(some - set(run["svc"])):
             notes.append(f"{svc} absent (only in some refs)")
@@ -256,6 +301,47 @@ def compare(run, refs):
             rep.append(f"  crashes only in refs: {', '.join(gone)}")
         if mine:
             rep.append(f"  crashes: {', '.join(sorted(mine))}")
+        # 退出和重启：参照里都没退出过的服务这次退出了（看 init 的「exited with status」行），
+        # 或者起的次数比每份参照都多（重启了）。崩过的服务、在参照里就重启过的服务（surfaceflinger 崩了 init 连带
+        # 重启 zygote、audioserver 这些）重启几次看采样时间点，只提一句
+        rex = set()
+        for r in refs:
+            rex |= set(r.get("exits", {}))
+        for svc, st in sorted(run.get("exits", {}).items()):
+            if svc in rex:
+                continue
+            # 参照也起了它、没有一份参照里它是常驻的（running）：一次性的命令，参照的日志在它跑完以前就停了
+            # （采样完就关 QEMU；比如 surfaceflinger 崩溃引出的 flags_health_check UPDATABLE_CRASHING）
+            started = any(r.get("starts", {}).get(svc) for r in refs)
+            daemon = any(r["svc"].get(svc) == "running" for r in refs)
+            if started and not daemon:
+                rep.append(f"  exits: {svc} (status {st}); refs started it and stopped before it ended")
+            else:
+                diffs.append(f"exited: {svc} (status {st})")
+        for svc, n in sorted(run.get("starts", {}).items()):
+            most = max((r.get("starts", {}).get(svc, 0) for r in refs), default=0)
+            if n > max(most, 1):
+                if svc in flaky or most > 1:
+                    rep.append(f"  restarts: {svc} started {n} times, refs at most {most} (restarts in classic too)")
+                else:
+                    diffs.append(f"restarted: {svc} started {n} times, refs at most {most}")
+        # service list（servicemanager 里注册了的服务）：采样那会儿 system_server 正在一个个注册，经典开机之间
+        # 个数就差 6 个左右（47 和 53，约 12%），所以不比相等：比每份参照都少 20% 以上才算差别（servicemanager
+        # 坏了的话注册会成片失败）；所有参照都有、这次没有的名字（参照有名字时）列出来，只提一句
+        rl = sorted({r.get("svclist") for r in refs if r.get("svclist") is not None})
+        if run.get("svclist") is not None and rl:
+            if early or run["svclist"] >= 0.8 * rl[0]:
+                rep.append(f"  service list: {run['svclist']}, refs {'/'.join(map(str, rl))}")
+            else:
+                diffs.append(f"service list {run['svclist']}, refs {'/'.join(map(str, rl))}")
+        elif rl and not early:
+            diffs.append(f"service list: no count, refs {'/'.join(map(str, rl))}")
+        rn = [set(r["svcnames"]) for r in refs if r.get("svcnames")]
+        if rn and run.get("svclist") is not None:
+            lack = sorted(set.intersection(*rn) - set(run.get("svcnames", [])))
+            if lack:
+                rep.append(f"  service list: {'not yet ' if early else 'lacks '}{len(lack)} of the refs' names: "
+                           + ", ".join(lack[:12]))
     if refs:
         known = set()
         for r in refs:
@@ -288,6 +374,12 @@ def compare(run, refs):
     tasks = [line for line in run["cohost"] if line.startswith("task ")]
     if tasks:
         rep.append(f"  /proc/cohost: {len(tasks)} co-hosted tasks: " + ", ".join(t.split()[-1] for t in tasks[:20]))
+    # cohost= 里按路径给的程序，/proc/cohost 的任务里得有它（comm 是文件名的前 15 个字符）
+    if run["probe_complete"]:
+        comms = {t.split()[-1] for t in tasks}
+        for want in (m.get("cohost") or "").split(","):
+            if want.startswith("/") and want.rsplit("/", 1)[-1][:15] not in comms:
+                diffs.append(f"/proc/cohost does not list {want}")
     if run["host_last"]:
         h = run["host_last"]
         rep.append("  host (last): " + " ".join(f"{k} {v}" for k, v in h.items()))

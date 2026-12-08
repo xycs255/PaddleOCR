@@ -657,6 +657,46 @@ A phone test APK with the R1-gate kernel (0042-0054 after Gfix), so mixed mode c
 - versionCode/versionName 90.
 - Done: build-app.sh (bionic kernel with KSU=lkm, md5 3d6e90308e67) and assembleRelease built v90; the APK's libumlandroid.so is that kernel and its vinit.cpio holds vinit, cohost-hello, cohost-android and cohost/. The same bionic kernel under qemu-test.sh (its glibc vinit.cpio), R1 (a) at ncpus 2 (cohost_watchdog=30 cohost_fd_test=1 cohost_kvm_test=1 cohost=/cohost-hello vm.cohost_selftest=/cohost-hello vm.cohost_selftest_poweroff): 119 s, fp, restart, pageout (shot +22073, irqoff +0), kvm lap and tag ok, kproc 8/8 kept, new page and unmapped (resyncs +8, 362 pages), C3.fd ok, T3 static and dynamic 25 ok, 0 failed, xfail {uffd-signal}, 33 checks 0 failed, ptrace ok, selftest exit 42, UML exit 0, 0 physmem mappers, no WARNING/WRONG/panic. build.sh glibc afterwards reapplies every patch, 28 warnings. Note: the kernel binary carries the build number and time, so every build.sh run gives a new md5 (the glibc kernel is now d0f07ef68f5f, same sources as Gfix's 74eb28ff3ca8); c3-run.sh keys its classic references by md5, so take the R2 references after the last rebuild.
 
+### R2a-servicemanager-co-hosted (android/tools c3-run.sh and c3-judge.py; no kernel change)
+
+R2 step 1: the classic pair for the current kernel, then cohost=/system/bin/servicemanager with an early probe (WAIT_PROP=init.svc.servicemanager=running) and with the default zygote probe, judged against the pair.
+- The runner learned the R2 exit criteria it did not check yet:
+  - The probe prints 'svclist N' (the 'Found N services' line of `service list`, timeout 60) and one 'svcname' line per registered name.
+  - The dmesg part of the probe also keeps every 'init: starting service' line and init's 'exited with status' lines.
+  - c3-judge parse counts the starts of each service (console and dmesg lines with the same timestamp are counted once; init's 'exec N (...)' numbering is masked) and records the services that exited with a status.
+  - compare adds these differences:
+    - A service exited that exited in no reference. A one-shot command the references also started, and that is running in none of them, is only a note: their log stopped before it ended.
+    - A service started more often than in every reference. Services that crashed, or that restarted in a reference too, are only notes: surfaceflinger's crash loop makes init restart zygote, audioserver, cameraserver and wificond, and the count depends on when the sample was taken.
+    - The service list count is more than 20% below every reference. Names that every reference has and this run lacks are only listed.
+    - A cohost= entry given by path is missing from /proc/cohost's tasks; the comm is the first 15 characters of the file name.
+  - An early probe (a WAIT_PROP different from the references') does not count services or milestones the references have and this run does not have yet, and does not compare the service list.
+- Done: the classic pair, kernel d0f07ef68f5f, ncpus 3, in .work/c3-ref/d0f07ef68f5f-n3:
+  - Run 1: zygote 515 s, 83 services, service list 47, crashes surfaceflinger, vendor.dlkm_loader and vendor.sensors-hal-multihal.
+  - Run 2: zygote 502 s, median x0.98, 84 services, service list 53.
+  - Run 2 was first judged WRONG by an exact service-list rule ('service list 53, refs 47'). After the rule became 'not more than 20% below', run 2 was judged again against run 1 (ok) and copied into the reference by hand.
+  - Neither reference carries the names, because the svcname lines came after both boots.
+- Done: cohost=/system/bin/servicemanager PROBE_START=250 WAIT_PROP=init.svc.servicemanager=running: ok in 513 s, median x0.92 from ueventd, x0.90 at apexd.
+  - The probe sampled at 349 s; 28 services, the rest 'not yet'.
+  - 'cohost: pid 143 (servicemanager) runs co-hosted in host pid 272'; /proc/cohost lists servicemanager.
+  - borrowers live 1 total 1, syscalls 2321, faults 449, kfaults 21, lost 0, kvm full_drops 0.
+  - service list 17 (keystore2, vold, apexd, suspend and the keymint HALs registered).
+  - Only the known crash vendor.dlkm_loader; no restarts and no WARNING line.
+- Done: cohost=/system/bin/servicemanager PROBE_START=250 with the default zygote probe: ok in 1183 s.
+  - Milestones: zygote 453 s (x0.89), surfaceflinger 560 s (x0.89); median x0.82 from ueventd.
+  - Service states: all 84 match the pair, with no notes.
+  - Crashes: the same three as classic (surfaceflinger, vendor.dlkm_loader, vendor.sensors-hal-multihal).
+  - service list 49, against 47/53 in the pair.
+  - Exits: servicemanager has no exited, signal or restart line and was started once. Its one 'requested start, but it is already running' line is also in classic.
+  - The only exit the references lack is flags_health_check UPDATABLE_CRASHING (status 0), a one-shot that classic run 2 started at 1021 s, after its sample. It is now a note, not a difference.
+  - Restart counts above the pair are all crash-loop followers: audioserver 6, zygote 4, cameraserver 4, wificond 4. The pair has the same loop, at most 4/3/3/3.
+  - /proc/cohost: 1 co-hosted task (servicemanager), syscalls 3724, faults 476, kfaults 90, relays 0, signals 0, reaper died 0, lost 0.
+  - The kvm line shows 0 replays, 0 full_drops and 0 resyncs. servicemanager allocates no vmalloc space its borrower must see.
+  - No WARNING line (the 0050 WARN_ONCE did not fire), no watchdog dump, heartbeat lost 0.
+  - Host cost of the one borrower (host - refs): 1 child, VmPTE +756 KB, RssShmem +64 MB, 781 maps, about 80 fds on the shared table.
+  - The milestone ratio is x0.82-0.89, inside classic's own spread (up to 30%), well under the 3x go/no-go for R4 and R5.
+- Not done in this step: the rest of the R2 list (hwservicemanager, vndservicemanager, logd); the logcat-through-co-hosted-logd check; the finding-9 fd-table measurement. vndservicemanager does not exist in this image ('service vndservicemanager not found' from init), so that step is a no-op here.
+- Deviations: the second reference was added by hand after judging it again (above). The service list rule is 'not more than 20% below the references', not 'equal', because two classic boots already differ by 6 of about 50 (system_server is still registering at sample time).
+
 ### 0055-um-cohost-sigio-follows-cpu0 (~110 lines)
 
 When SIGIO, or the stub SIGCHLD IRQ, reaches the kernel process while cpu_holder[0] is a borrower, it sets an io-pending bit and calls os_send_ipi with a new vector, IPI_SIGIO, to CPU 0's holder (smp.c:126-151). CPU 0's thread is parked with soft IRQs off at that point (signal.c:103-116).
@@ -816,6 +856,7 @@ T2 must judge two classic runs as equal. T3 runs at ncpus 1-4 and matches the ho
 - No new warnings, and the 0050 WARN_ONCE has not fired (if it fires, 0057 moves forward).
 - The milestone ratio up to zygote is recorded. It is the go/no-go for cloud R4 and R5: above about 3x, R4 and R5 move to the phone.
 - Measure (R1-gate review, finding 9): since 0052 the kernel process and every borrower share one host fd table (CLONE_FILES), so the host's files_struct is no longer single-owner and every host syscall on an fd (epoll_wait, ubd and goldfish pipe reads and writes, the stub sockets) loses fdget()'s fast path: an atomic get and put on the file, contended across the borrowers' host CPUs. Record it in R2: the classic-vs-co-hosted cost of an fd-heavy guest loop (dd from ubd, a goldfish pipe ping) and of a getppid loop as the no-fd control; if the fd case is measurably worse, consider giving borrowers their own table with only the fds they need.
+- R2 step 1 result (R2a, kernel d0f07ef68f5f, ncpus 3): cohost=/system/bin/servicemanager is ok against the new classic pair with the early probe (x0.92) and the zygote probe (median x0.82 from ueventd, x0.89 at zygote). All 84 service states match, the crash set is classic's, the service list has 49 entries (the pair has 47/53), servicemanager never exited or restarted, and there are no warnings. The ratio is well under 3x.
 Optional: a phone smoke run of cohost=servicemanager through extraArgs.
 - R3 (cloud): 0055 (after measuring SIGIO latency without it), 0056, and fixes for anything T3 or R2 surfaced. The list widens to ueventd, vold, apexd, lmkd, statsd, bpfloader, netd, surfaceflinger (GFX_SOCK plus the vec0 transport) and the HAL binaries by path. Two boots per list change. Exit criteria at the first probe, judged by T2:
 - the same service states and crash set as classic

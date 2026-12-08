@@ -50,11 +50,13 @@ name="run-$i"
 # （N = 采样打出的行数）。前缀由 printf 在安卓里拼出来，敲进去的命令回显里没有，日志里认得出哪些是输出。
 # 采样时把控制台的 printk 级别临时调到 1，免得内核消息插进输出行；这期间的内核消息从 dmesg 的最后几千行里补（kmsg 行）。
 # dmesg 里找的东西（失败模式、里程碑）每个开头一个字母写成 [x]，回显的命令本身就不会被当成失败行或触发 STOP_AT。
+# R2 加的：service list 的个数和名字（svclist / svcname 行）；dmesg 里还捞 init 的每条 starting service 和
+# exited with status（数重启和退出，见 c3-judge.py 开头）。
 bracket() { sed -E 's/^([A-Za-z])/[\1]/'; }
 KPAT=$( { grep -v '^#' "$PAT" | grep . | cut -f2
   echo 'Run /init as init process'; echo 'init: init second stage started'
-  echo 'starting service .(ueventd|servicemanager|vold|apexd|zygote|surfaceflinger).\.\.\.'
-  echo "init: Service .* received signal"; } | bracket | paste -sd'|')
+  echo 'init: starting service .'
+  echo "init: Service .* (received signal|exited with status)"; } | bracket | paste -sd'|')
 prop=${WAIT_PROP%%=*} val=${WAIT_PROP#*=}
 P="$OUT/$name.probe"
 cat > "$P" <<EOF
@@ -67,6 +69,9 @@ r=\$( {
 echo "uptime \$(cut -d' ' -f1 /proc/uptime)"
 getprop | sed -n 's/^\[init\.svc\.\(.*\)\]: \[\(.*\)\]\$/svc \1 \2/p'
 echo "procs \$(ls -d /proc/[0-9]* | wc -l) threads \$(ls -d /proc/[0-9]*/task/[0-9]* | wc -l)"
+l=\$(timeout 60 service list 2>/dev/null)
+echo "svclist \$(printf '%s\n' "\$l" | sed -n 's/^Found \([0-9]*\) services.*/\1/p')"
+printf '%s\n' "\$l" | sed -n 's/^[0-9][0-9]*[[:space:]][[:space:]]*\([^:]*\):.*/svcname \1/p'
 cat /proc/cohost | sed 's/^/cohost /'
 cat /proc/umlstat | sed 's/^/umlstat /'
 grep -E '^pg(scan|steal)' /proc/vmstat | sed 's/^/vmstat /'
