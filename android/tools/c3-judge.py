@@ -18,12 +18,15 @@
     所有参照都有的服务这次也得有
   - 崩溃集合（init 看到的非 9/15 信号的服务、logcat -b crash 里的程序，pid 对得上的算同一个）不能有参照里都没有的
   - 警告不能有参照里没有的（数字、地址抹掉后比）
+  - 参照都有的服务这次采样开头没有：采样结束时（svcend，R2b）有了只提一句（起得晚），还没有才算差别
   - 所有参照都到了的里程碑这次也得到
   - 退出和重启（R2）：参照里都没「exited with status」过的服务这次不能退出（参照也起了、又不是参照里常驻的，
     算参照的日志停得早，只提一句）；起的次数不能比每份参照都多
-    （崩过的、参照里就重启过的服务只提一句）
+    （崩过的、参照里就重启过的服务只提一句；init 的 exec 一次性命令参照也跑过的，多跑几次只提一句）
   - service list（R2）：个数不能比每份参照都少 20% 以上（经典开机之间就差 12%，不比相等）；
-    参照都有、这次没有的名字只列出来
+    参照都有、这次没有的名字只列出来；hwservice list（R2b，lshal 数的 HIDL 服务）同样，只和有这一项的参照比。
+    lshal 对 hwservicemanager 的 list 调用只等 500 ms，探针隔 10 秒重试，最多 5 次：重试过才成的只提一句
+    （次数照报），5 次都失败的算差别（hwservicemanager 一直答不上来），除非哪份参照也这样失败过
   - cohost= 里按路径给的程序得出现在 /proc/cohost 的任务里
 探针等的属性和参照不一样（比如等 servicemanager、参照等 zygote）时是「早采样」：参照有、这次还没起来的
 服务和里程碑、service list 只提一句，不算差别。
@@ -98,7 +101,7 @@ def parse(log, out, patfile, meta):
          "probe_garbled": garbled, "wait": None, "uptime": None, "procs": None,
          "cohost": [], "umlstat": [], "vmstat": {}, "gc": None, "host_last": None,
          "host_max": {}, "starts": {}, "exits": {}, "svclist": None,
-         "svcnames": []}
+         "svcnames": [], "hwlist": None, "hwnames": []}
     crash_svc, svc_pid = set(), {}
     seen = set()
     for line in console + kmsg:
@@ -142,15 +145,31 @@ def parse(log, out, patfile, meta):
             s["wait"] = {"state": w[0] if w else "", "secs": int(w[-1]) if w and w[-1].isdigit() else None}
         elif k == "uptime":
             s["uptime"] = float(v) if re.fullmatch(r"[0-9.]+", v) else None
+        elif k == "svcend":
+            name, _, st = v.partition(" ")
+            s.setdefault("svc_end", {})[name] = st
+        elif k == "uptimeend":
+            s["uptime_end"] = float(v) if re.fullmatch(r"[0-9.]+", v) else None
         elif k == "svc":
             name, _, st = v.partition(" ")
             s["svc"][name] = st
         elif k == "procs":
             s["procs"] = v
-        elif k == "svclist":
-            s["svclist"] = int(v) if v.isdigit() else None
-        elif k == "svcname":
-            s["svcnames"].append(v)
+        elif k in ("svclist", "hwlist"):
+            s[k] = int(v) if v.isdigit() else None
+        elif k in ("svcname", "hwname"):
+            s[k + "s"].append(v)
+        elif k == "hwerr":
+            s["hwerr"] = v[:200]
+        elif k == "hwping":
+            a = v.split()
+            if len(a) == 2 and a[0].isdigit() and a[1].isdigit():
+                s.setdefault("hwping", []).append([int(a[0]), int(a[1])])
+        elif k == "hwrc":
+            # 「hwrc <lshal 退出码> tries <第几次才没碰上 list 失败>」
+            m = re.fullmatch(r"([0-9]+)(?: tries ([0-9]+))?", v)
+            if m:
+                s["hwrc"], s["hwtries"] = int(m.group(1)), int(m.group(2) or 1)
         elif k in ("cohost", "umlstat"):
             s[k].append(v)
         elif k == "vmstat":
@@ -281,6 +300,10 @@ def compare(run, refs):
         for svc in sorted(set.intersection(*[set(r["svc"]) for r in refs]) - set(run["svc"])):
             if early:
                 notes.append(f"{svc} not yet")
+            elif svc in run.get("svc_end", {}):
+                # 采样开头还没起、采样结束时起来了：init 起它比参照晚，只是时间点不同（R2b：usbd，late_start 那批的最后一个）
+                later = (run.get("uptime_end") or 0) - (run.get("uptime") or 0)
+                notes.append(f"{svc} not yet at sample, {run['svc_end'][svc]} {later:.0f} s later at probe end")
             else:
                 diffs.append(f"svc {svc} missing, refs {'/'.join(sorted({r['svc'][svc] for r in refs}))}")
         some = set.union(*[set(r["svc"]) for r in refs]) - set.intersection(*[set(r["svc"]) for r in refs])
@@ -321,27 +344,53 @@ def compare(run, refs):
         for svc, n in sorted(run.get("starts", {}).items()):
             most = max((r.get("starts", {}).get(svc, 0) for r in refs), default=0)
             if n > max(most, 1):
-                if svc in flaky or most > 1:
+                # init 的 exec 命令（「exec # (…)」）每触发一次跑一次，参照也跑过的话多跑几次是触发条件多来了几次
+                # （flags_health_check UPDATABLE_CRASHING 跟着 surfaceflinger 的崩溃循环，经典开机之间就 1 次和 2 次），
+                # 只提一句；参照里一次都没跑过的照样算差别
+                if svc.startswith("exec # ") and most >= 1:
+                    rep.append(f"  restarts: {svc} ran {n} times, refs at most {most} (one-shot, once per trigger)")
+                elif svc in flaky or most > 1:
                     rep.append(f"  restarts: {svc} started {n} times, refs at most {most} (restarts in classic too)")
                 else:
                     diffs.append(f"restarted: {svc} started {n} times, refs at most {most}")
         # service list（servicemanager 里注册了的服务）：采样那会儿 system_server 正在一个个注册，经典开机之间
         # 个数就差 6 个左右（47 和 53，约 12%），所以不比相等：比每份参照都少 20% 以上才算差别（servicemanager
         # 坏了的话注册会成片失败）；所有参照都有、这次没有的名字（参照有名字时）列出来，只提一句
-        rl = sorted({r.get("svclist") for r in refs if r.get("svclist") is not None})
-        if run.get("svclist") is not None and rl:
-            if early or run["svclist"] >= 0.8 * rl[0]:
-                rep.append(f"  service list: {run['svclist']}, refs {'/'.join(map(str, rl))}")
-            else:
-                diffs.append(f"service list {run['svclist']}, refs {'/'.join(map(str, rl))}")
-        elif rl and not early:
-            diffs.append(f"service list: no count, refs {'/'.join(map(str, rl))}")
-        rn = [set(r["svcnames"]) for r in refs if r.get("svcnames")]
-        if rn and run.get("svclist") is not None:
-            lack = sorted(set.intersection(*rn) - set(run.get("svcnames", [])))
-            if lack:
-                rep.append(f"  service list: {'not yet ' if early else 'lacks '}{len(lack)} of the refs' names: "
-                           + ", ".join(lack[:12]))
+        # hwservice list（R2b，hwservicemanager 里注册了的 HIDL 服务，lshal 数的）同一条规则。参照里没这项
+        # （R2b 以前采的）的不比；HIDL 的 HAL 开机早就注册完了，个数在参照之间该是一样的
+        for key, names, what in (("svclist", "svcnames", "service list"), ("hwlist", "hwnames", "hwservice list")):
+            rl = sorted({r.get(key) for r in refs if r.get(key) is not None})
+            if run.get(key) is not None and rl:
+                if early or run[key] >= 0.8 * rl[0]:
+                    rep.append(f"  {what}: {run[key]}, refs {'/'.join(map(str, rl))}")
+                else:
+                    diffs.append(f"{what} {run[key]}, refs {'/'.join(map(str, rl))}")
+            elif rl and not early and key == "hwlist" and run.get("hwerr") and any(r.get("hwerr") for r in refs):
+                # 每次重试都失败，但经典参照里也这样过：系统忙，只提一句
+                rep.append(f"  {what}: no count, lshal failed every try ({run['hwerr']}), a ref did too")
+            elif rl and not early and key == "hwlist" and run.get("hwerr"):
+                diffs.append(f"{what}: no count, lshal failed every try ({run['hwerr']}), refs {'/'.join(map(str, rl))}")
+            elif rl and not early:
+                diffs.append(f"{what}: no count, refs {'/'.join(map(str, rl))}")
+            elif run.get(key) is not None:
+                rep.append(f"  {what}: {run[key]} (no reference has a count)")
+            if key == "hwlist" and run.get("hwtries", 1) > 1 and not run.get("hwerr"):
+                rt = sorted({r.get("hwtries", 1) for r in refs if r.get("hwrc") is not None})
+                rep.append(f"  {what}: lshal listed on try {run['hwtries']} of 5"
+                           + (f", refs {'/'.join(map(str, rt))}" if rt else ", no ref recorded tries"))
+            if key == "hwlist" and run.get("hwping"):
+                # 探针末尾那几次 lshal 各用多久、list 失败几次：只报不判（同址的 hwservicemanager 慢不慢）
+                def ping(x):
+                    t = sorted(p[0] for p in x["hwping"])
+                    return f"median {t[len(t) // 2]} ms max {t[-1]} ms, list failed {sum(p[1] > 0 for p in x['hwping'])}/{len(t)}"
+                rp = [ping(r) for r in refs if r.get("hwping")]
+                rep.append(f"  hwping: {ping(run)}" + (f"; refs {' | '.join(rp)}" if rp else ""))
+            rn = [set(r[names]) for r in refs if r.get(names)]
+            if rn and run.get(key) is not None:
+                lack = sorted(set.intersection(*rn) - set(run.get(names, [])))
+                if lack:
+                    rep.append(f"  {what}: {'not yet ' if early else 'lacks '}{len(lack)} of the refs' names: "
+                               + ", ".join(lack[:12]))
     if refs:
         known = set()
         for r in refs:

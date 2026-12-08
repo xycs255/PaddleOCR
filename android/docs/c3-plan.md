@@ -697,6 +697,41 @@ R2 step 1: the classic pair for the current kernel, then cohost=/system/bin/serv
 - Not done in this step: the rest of the R2 list (hwservicemanager, vndservicemanager, logd); the logcat-through-co-hosted-logd check; the finding-9 fd-table measurement. vndservicemanager does not exist in this image ('service vndservicemanager not found' from init), so that step is a no-op here.
 - Deviations: the second reference was added by hand after judging it again (above). The service list rule is 'not more than 20% below the references', not 'equal', because two classic boots already differ by 6 of about 50 (system_server is still registering at sample time).
 
+### R2b-hwservicemanager-co-hosted (android/tools c3-run.sh and c3-judge.py; no kernel change)
+
+R2 step 2: hwservicemanager joins servicemanager, judged by T2 against the classic references of the same kernel (d0f07ef68f5f, ncpus 3). vndservicemanager is not in this image: neither /vendor/bin/vndservicemanager nor an .rc for it exists (vendor.img and system.img checked with debugfs; R2a saw init's 'service vndservicemanager not found'), so the list is COHOST=/system/bin/servicemanager,/system/bin/hwservicemanager and that part of the step is a no-op here.
+- The runner learned the HIDL side of the R2 exit criteria:
+  - The probe runs `lshal list --types=b -i --neat` and prints 'hwrc <exit code> tries <n>', 'hwlist N' and one 'hwname' line per binderized instance. lshal's exit code is a bit mask: 124 (timeout), the low two bits (usage, no hwservicemanager) and the signal codes 134/137/139 give no count; 8 (DUMP_BINDERIZED_ERROR) and 128 (NO_INTERFACE: a HAL in a crash loop is listed but cannot be fetched) still count. The first draft read 136 (128 + 8) as a signal and printed no count (run 4 below).
+  - lshal waits only 500 ms for each hwbinder call. While the sample runs the guest is so busy that hwservicemanager's list() call times out now and then ('Failed to list services for hwbinder: Status(EX_TRANSACTION_FAILED): 'TIMED_OUT: ''). This happens in classic boots too: the classic run 7 needed 2 tries and 2 of its 5 later lshal runs failed the same way. So the probe retries every 10 s, at most 5 times; if every try fails it prints 'hwerr' and no count.
+  - Then 3 more lshal runs print 'hwping <ms> <list failed 0/1>' (from /proc/uptime: mksh arithmetic is 32 bit). This is reported only, not judged. One lshal run takes about a minute during the sample, so it says little about hwbinder latency; it does show a co-hosted hwservicemanager answering as often as a classic one.
+  - At the end of the sample the probe reads init.svc.* again ('svcend' lines, 'uptimeend').
+  - c3-judge compare: the hwservice list uses the service-list rule (a difference if it is more than 20% below every reference that has a count; names that every reference has and this run lacks are listed). Every try failing is a difference unless a reference also failed every try. A count reached only after a retry is a note that gives the try number.
+  - A service that every reference has but this run lacks at the start of the sample is only a note if it is there at the end of the sample; otherwise it is still a difference.
+  - init's 'exec N (...)' one-shot commands that the references also ran are a note when they run more often, because they run once per trigger. flags_health_check UPDATABLE_CRASHING follows the surfaceflinger crash loop: 1 and 2 runs in two classic boots.
+  - c3-run's default TIMEOUT is now 3000 s (one boot takes 1770-2050 s with the lshal steps, so 2400 s was too tight).
+- Done: references. .work/c3-ref/d0f07ef68f5f-n3 now holds 5 classic boots: the R2a pair, R2b classic runs 2 and 3 (added by the first R2b agent; run 2 was judged again after the exec rule), and run 7, which has the lshal lines (zygote 553 s, median x1.03, 84 services, service list 49, hwservice list 18 on try 2, hwping median 59 s, list failed 2/5).
+- Done: early probe (run 1, PROBE_START=250 WAIT_PROP=init.svc.hwservicemanager=running): ok in 514 s, x0.89 (apexd x0.91). Both daemons are on /proc/cohost's task list; service list 17; only the known crash vendor.dlkm_loader.
+- Done: zygote probe, run 9 (final runner): ok in 1774 s.
+  - Milestones: zygote 503 s (x0.98), surfaceflinger 632 s (x0.99); median x0.98 from ueventd.
+  - 'cohost: pid 142 (servicemanager) ... host pid 275' and 'cohost: pid 143 (hwservicemanage) ... host pid 278'.
+  - Service states: all 83 match; mediadrm is absent, as in two of the five references.
+  - Crash set: the same three as classic.
+  - service list 47 (refs 47/49/53), hwservice list 16 (refs 16/18), listed on try 2 (classic run 7: also try 2). hwping median 64 s, list failed 0/3 (classic run 7: 59 s, 2/5).
+  - Neither daemon exited, got a signal or restarted; each was started once. The 'servicemanager requested start, but it is already running' line is in classic too.
+  - No WARNING line (the 0050 WARN_ONCE did not fire), no watchdog dump, lost 0.
+  - /proc/cohost: borrowers live 2, syscalls 7536, faults 1006, kfaults 239, relays 0, signals 0, died 0, kvm replays 0, full_drops 0, resyncs 0.
+  - Host cost of the two borrowers (host - refs): 2 children, VmPTE +1.5 MB, RssShmem +130 MB, about 2400 maps, about 180 fds.
+- Other co-hosted boots with the same list:
+  - Run 4 (no retry yet): every state matched, x1.00. It was WRONG only through the exit-code bug above: lshal exited 136 with 20 names listed.
+  - Run 5 (debug copy of the runner, no retry): x1.02. The single lshal try hit TIMED_OUT, giving 'hwservice list 0'. This led to the retry.
+  - Run 6 (retry, no hwping): ok, hwservice list 18 on try 3. Ratio x1.65, but the host was slow that boot: run_init x1.38, second_stage x1.58 and ueventd x1.61 are all before servicemanager starts, and the next boot of the same list ran at x0.95.
+  - Run 8: x0.95, every other check matched, but WRONG on 'svc usbd missing'. usbd is a late_start one-shot, the last of the batch init starts after zygote (run 6 shows gatekeeperd and then usbd 3 s later). Run 8 sampled 222 s after zygote and caught init between the two; the references sampled 215-266 s after zygote. Its log has no end-of-sample states (the svcend lines came after it), so it stays WRONG in runs.log. Run 9, with the same list, has usbd. This led to the svcend rule.
+- Not done: logd (R2 step 3) and the logcat-through-co-hosted-logd check; the finding-9 fd-table measurement.
+- Deviations:
+  - The judge compares against 5 classic boots, not just the pair. Restart counts take the maximum over the references, so more references make that check more lenient. Each milestone ratio is against the mean of the references.
+  - The hwservice list rule is 'not more than 20% below', the same as the service list. Classic boots already differ: 16 vs 18 (the audio HALs register late).
+  - Retries hide a hwservicemanager that is merely slow. A hwservicemanager that never answers within 500 ms still gives a difference.
+
 ### 0055-um-cohost-sigio-follows-cpu0 (~110 lines)
 
 When SIGIO, or the stub SIGCHLD IRQ, reaches the kernel process while cpu_holder[0] is a borrower, it sets an io-pending bit and calls os_send_ipi with a new vector, IPI_SIGIO, to CPU 0's holder (smp.c:126-151). CPU 0's thread is parked with soft IRQs off at that point (signal.c:103-116).
@@ -857,6 +892,7 @@ T2 must judge two classic runs as equal. T3 runs at ncpus 1-4 and matches the ho
 - The milestone ratio up to zygote is recorded. It is the go/no-go for cloud R4 and R5: above about 3x, R4 and R5 move to the phone.
 - Measure (R1-gate review, finding 9): since 0052 the kernel process and every borrower share one host fd table (CLONE_FILES), so the host's files_struct is no longer single-owner and every host syscall on an fd (epoll_wait, ubd and goldfish pipe reads and writes, the stub sockets) loses fdget()'s fast path: an atomic get and put on the file, contended across the borrowers' host CPUs. Record it in R2: the classic-vs-co-hosted cost of an fd-heavy guest loop (dd from ubd, a goldfish pipe ping) and of a getppid loop as the no-fd control; if the fd case is measurably worse, consider giving borrowers their own table with only the fds they need.
 - R2 step 1 result (R2a, kernel d0f07ef68f5f, ncpus 3): cohost=/system/bin/servicemanager is ok against the new classic pair with the early probe (x0.92) and the zygote probe (median x0.82 from ueventd, x0.89 at zygote). All 84 service states match, the crash set is classic's, the service list has 49 entries (the pair has 47/53), servicemanager never exited or restarted, and there are no warnings. The ratio is well under 3x.
+- R2 step 2 result (R2b, same kernel and ncpus): cohost=/system/bin/servicemanager,/system/bin/hwservicemanager is ok with the early probe (x0.89) and the zygote probe (run 9: median x0.98, zygote x0.98). All 83 states match, the crash set is classic's, service list 47 (refs 47-53), hwservice list 16 (refs 16/18), neither daemon exited or restarted, no warnings. vndservicemanager does not exist in this image. Classic lshal also fails hwservicemanager's 500 ms list() call now and then while the sample runs, so the probe retries.
 Optional: a phone smoke run of cohost=servicemanager through extraArgs.
 - R3 (cloud): 0055 (after measuring SIGIO latency without it), 0056, and fixes for anything T3 or R2 surfaced. The list widens to ueventd, vold, apexd, lmkd, statsd, bpfloader, netd, surfaceflinger (GFX_SOCK plus the vec0 transport) and the HAL binaries by path. Two boots per list change. Exit criteria at the first probe, judged by T2:
 - the same service states and crash set as classic

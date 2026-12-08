@@ -9,7 +9,7 @@
 #   PROBE_START=<秒>      UML 启动后多久往控制台敲探针，默认 240（控制台 shell 起来以前敲的先在缓冲区里等着）
 #   WAIT_PROP=<属性=值>   探针先等这个属性，默认 init.svc.zygote=running；等到后再等 SETTLE 秒（默认 60）才采样，
 #                         最多等 WAIT_MAX 秒（默认 900）。R2 那种只看 servicemanager 的，用 init.svc.servicemanager=running
-#   TIMEOUT=<秒>          QEMU 超时，默认 2400
+#   TIMEOUT=<秒>          QEMU 超时，默认 3000（R2b 起：采样加了 lshal，一次开机到 2000-2300 秒，2400 太紧）
 #   STOP_AT=<正则>        另外加的提前结束条件（qemu-test.sh 的 STOP_AT）
 #   FAIL_FAST=0           出了 FAIL/HANG 类的行也不提前关 QEMU（默认关：结论已经定了，省下 QEMU 时间）
 #   REFDIR=<目录>         参照放哪，默认 android/.work/c3-ref/<内核 md5 前 12 位>-n<ncpus>/
@@ -26,7 +26,7 @@
 # 跑完删掉工作盘 .work/qemu/work.img（1.4 GB 以上，盘只剩几 GB）。
 # 失败模式在 c3-patterns.txt，和 cohost-stress.sh 共用；判定规则见 c3-judge.py 开头。
 # 耗时（云端、3 个 CPU、经典开机）：zygote 在 490-710 秒起来，采样那会儿系统很忙，一次采样要 6-11 分钟，
-# 一次开机一共 20-27 分钟。跑的时候别改这个脚本和 qemu-test.sh（bash 边跑边读脚本文件）。
+# 一次开机一共 20-27 分钟（R2b 的探针加了 lshal 以后 29-34 分钟）。跑的时候别改这个脚本和 qemu-test.sh（bash 边跑边读脚本文件）。
 set -u
 KERNEL=$1 IMG=$2 OUT=$3; shift 3
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -52,6 +52,17 @@ name="run-$i"
 # dmesg 里找的东西（失败模式、里程碑）每个开头一个字母写成 [x]，回显的命令本身就不会被当成失败行或触发 STOP_AT。
 # R2 加的：service list 的个数和名字（svclist / svcname 行）；dmesg 里还捞 init 的每条 starting service 和
 # exited with status（数重启和退出，见 c3-judge.py 开头）。
+# R2b 加的：hwservicemanager 里注册的 HIDL 服务（lshal 的 binderized 表：hwrc 是 lshal 的退出码，hwlist / hwname
+# 是个数和名字，hwmsg 是它别的输出的前 5 行）。lshal 的退出码是位掩码：超时（124）、用法错或连不上 hwservicemanager
+# （低 2 位；被信号杀掉的 134/137/139 也落在这里）不打 hwlist；8（DUMP_BINDERIZED_ERROR）、128（NO_INTERFACE，
+# 某个服务列出来了却拿不到，崩溃循环里的 HAL 会这样）照样数。lshal 每个 hwbinder 调用只等 500 ms，采样时系统
+# 忙到 hwservicemanager 的 list 也会超时（「Failed to list services for hwbinder: ... TIMED_OUT」，R2b 同址开机里
+# 见过一次），所以这种失败隔 10 秒重试，最多 5 次（hwrc 行带 tries）；都失败就打一行 hwerr，不打 hwlist。
+# 采样最后再记一遍 init.svc.*（svcend 行，uptimeend 是那时的 uptime）：采样开头还没起的服务（late_start 那批
+# 最后几个一次性服务，像 usbd，比参照晚几秒就赶不上采样开头），到采样结束（十几分钟后）起来了就只是时间点不同。
+# 之后再跑 3 次同样的 lshal，各打一行「hwping <毫秒> <list 失败了没有：0/1>」（毫秒按 /proc/uptime 算，精度 10 ms；
+# mksh 的算术是 32 位，不能用 date +%s%N）：同址的 hwservicemanager 答得慢不慢，和经典开机比，只报不判。
+# 采样时一次 lshal 要 1 分钟上下（经典开机：55-78 秒，5 次里 list 失败 2 次），这 3 次让探针长 3 分钟左右。
 bracket() { sed -E 's/^([A-Za-z])/[\1]/'; }
 KPAT=$( { grep -v '^#' "$PAT" | grep . | cut -f2
   echo 'Run /init as init process'; echo 'init: init second stage started'
@@ -72,6 +83,24 @@ echo "procs \$(ls -d /proc/[0-9]* | wc -l) threads \$(ls -d /proc/[0-9]*/task/[0
 l=\$(timeout 60 service list 2>/dev/null)
 echo "svclist \$(printf '%s\n' "\$l" | sed -n 's/^Found \([0-9]*\) services.*/\1/p')"
 printf '%s\n' "\$l" | sed -n 's/^[0-9][0-9]*[[:space:]][[:space:]]*\([^:]*\):.*/svcname \1/p'
+ht=0
+while :; do
+ht=\$((ht + 1))
+h=\$(timeout 60 lshal list --types=b -i --neat 2>&1); e=\$?
+case "\$h" in *"Failed to list services"*) [ \$ht -lt 5 ] && { sleep 10; continue; } ;; esac
+break
+done
+n=\$(printf '%s\n' "\$h" | sed -n 's/^[[:space:]]*\([a-z][^[:space:]]*::[^[:space:]]*\).*/\1/p')
+echo "hwrc \$e tries \$ht"
+case "\$h" in *"Failed to list services"*) echo "hwerr \$(printf '%s\n' "\$h" | grep -m1 'Failed to list services')" ;;
+*) [ \$e != 124 ] && [ \$((e & 3)) = 0 ] && echo "hwlist \$(printf '%s\n' "\$n" | grep -c .)" ;; esac
+printf '%s\n' "\$n" | sed -n 's/^./hwname &/p'
+printf '%s\n' "\$h" | grep -v '^[[:space:]]*[a-z][^[:space:]]*::' | grep . | head -n 5 | sed 's/^/hwmsg /'
+for k in 1 2 3; do
+a=\$(cut -d' ' -f1 /proc/uptime | tr -d .)
+f=\$(timeout 60 lshal list --types=b -i --neat 2>&1 | grep -c 'Failed to list services')
+echo "hwping \$(( (\$(cut -d' ' -f1 /proc/uptime | tr -d .) - a) * 10 )) \$f"
+done
 cat /proc/cohost | sed 's/^/cohost /'
 cat /proc/umlstat | sed 's/^/umlstat /'
 grep -E '^pg(scan|steal)' /proc/vmstat | sed 's/^/vmstat /'
@@ -82,6 +111,8 @@ timeout 120 logcat -d -b crash | sed -n 's/.*pid: \([0-9]*\),.*>>> \([^ ]*\) <<<
 echo "step crash \$((SECONDS - t0))"
 z=\$(pidof zygote64)
 [ -n "\$z" ] && timeout 60 logcat -d -b main --pid=\$z | grep -m1 -i collector | sed 's/^/gc /'
+getprop | sed -n 's/^\[init\.svc\.\(.*\)\]: \[\(.*\)\]\$/svcend \1 \2/p'
+echo "uptimeend \$(cut -d' ' -f1 /proc/uptime)"
 echo "collect \$((SECONDS - t0)) s"
 } 2>&1 )
 printf '%s\n' "\$r" | sed "s/^/\$P /"
@@ -107,7 +138,7 @@ LOG="$OUT/$name.log"
 t0=$(date +%s)
 echo "$(date '+%m-%d %H:%M') $name: cohost=$COHOST ncpus=$NCPUS kernel $md5 args '$EXTRA', probe after ${PROBE_START:-240} s waits for $WAIT_PROP"
 PROBE_EXTRA="$P" PROBE_START="${PROBE_START:-240}" PROBE_EVERY=99999 PROBE_ONLY_EXTRA=1 HOST_PROBE="${HOST_PROBE:-60}" \
-  STOP_AT="$SA" "$HERE/qemu-test.sh" "$KERNEL" "$IMG" "$LOG" "${TIMEOUT:-2400}" \
+  STOP_AT="$SA" "$HERE/qemu-test.sh" "$KERNEL" "$IMG" "$LOG" "${TIMEOUT:-3000}" \
   kimage=shared cohost_layout=1 cohost=$COHOST ncpus=$NCPUS printk.time=1 log_buf_len=4M $EXTRA > "$OUT/$name.qemu.out" 2>&1
 t=$(( $(date +%s) - t0 ))
 rm -f "$W/qemu/work.img"		# 1.4 GB 以上，下一次开机 qemu-test.sh 会重新做
