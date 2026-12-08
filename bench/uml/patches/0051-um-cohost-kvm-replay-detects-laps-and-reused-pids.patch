@@ -116,7 +116,7 @@ diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
 +extern int os_cohost_kvm_test_kproc(unsigned long dummy, unsigned long probe, int lap);
 +/* kernel/tlb.c: the kernel process's drop of all of vmalloc space (0051) */
 +extern unsigned long um_kvm_resync(unsigned long start, unsigned long end);
-+extern unsigned long um_kvm_resyncs, um_kvm_resync_pages;
++extern unsigned long um_kvm_resyncs, um_kvm_resync_pages, um_kvm_resync_races;
  extern void os_cohost_unmap_guest(void);
  /* the host watchdog, cohost_watchdog=<s>; symbol and counters only read and format */
  extern int os_cohost_watchdog_start(int secs, int skip, int ncpus,
@@ -132,7 +132,7 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
  	unsigned long long wait, max;
  
  	seq_printf(m, "%sborrowers live %d total %d\n", prefix,
-@@ -690,10 +690,11 @@
+@@ -690,10 +690,12 @@
  	seq_printf(m, "%sspawns %lu wait_ns %llu max_ns %llu\n", prefix, n, wait, max);
  	seq_printf(m, "%suser_drops %lu shootdowns %lu shot %lu irqoff %lu\n", prefix,
  		   um_user_drops, um_user_shootdowns, um_user_shot, um_user_shoot_irqoff);
@@ -142,9 +142,10 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
 -		   um_kvm_shot_borrower);
 +	os_cohost_kvm_stats(&replays, &full, &laps);
 +	seq_printf(m, "%skvm_head %lu replays %lu full_drops %lu laps %lu shootdowns %lu shot %lu "
-+		   "resyncs %lu (%lu pages)\n",
++		   "resyncs %lu (%lu pages, %lu raced)\n",
 +		   prefix, os_cohost_kvm_logged(), replays, full, laps, um_kvm_shootdowns,
-+		   um_kvm_shot_borrower, READ_ONCE(um_kvm_resyncs), READ_ONCE(um_kvm_resync_pages));
++		   um_kvm_shot_borrower, READ_ONCE(um_kvm_resyncs), READ_ONCE(um_kvm_resync_pages),
++		   READ_ONCE(um_kvm_resync_races));
  	seq_printf(m, "%slost %d early %d\n", prefix, atomic_read(&cohost_stat_lost),
  		   atomic_read(&cohost_stat_early));
  }
@@ -1012,7 +1013,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
 --- a/arch/um/kernel/tlb.c
 +++ b/arch/um/kernel/tlb.c
-@@ -92,6 +92,89 @@
+@@ -92,6 +92,115 @@
  			     pte_read(pte), pte_write(pte), pte_exec(pte));
  }
  
@@ -1037,7 +1038,7 @@ diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
 + * logged before that has cleared its PTE already, one logged after is
 + * replayed later. Returns the pages mapped.
 + */
-+unsigned long um_kvm_resyncs, um_kvm_resync_pages;
++unsigned long um_kvm_resyncs, um_kvm_resync_pages, um_kvm_resync_races;
 +
 +static void kvm_resync_unmap(unsigned long from, unsigned long to)
 +{
@@ -1059,7 +1060,7 @@ diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
 +		p4d_t *p4d;
 +		pud_t *pud;
 +		pmd_t *pmd;
-+		pte_t pte;
++		pte_t *ptep, pte;
 +		__u64 offset;
 +		int fd;
 +
@@ -1082,13 +1083,39 @@ diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
 +			addr = pmd_addr_end(addr, end);
 +			continue;
 +		}
-+		pte = READ_ONCE(*pte_offset_kernel(pmd, addr));
++		ptep = pte_offset_kernel(pmd, addr);
++		pte = READ_ONCE(*ptep);
 +		if (pte_present(pte)) {
 +			kvm_resync_unmap(hole, addr);
-+			fd = phys_mapping(pte_val(pte) & PAGE_MASK, &offset);
-+			os_map_memory((void *) addr, fd, offset, PAGE_SIZE,
-+				      pte_read(pte), pte_write(pte), pte_exec(pte));
-+			pages++;
++			/*
++			 * Another CPU thread may clear this PTE (vfree) between
++			 * the read above and the map, and its host munmap may
++			 * then come before the map: the map would bring the old
++			 * page back for good. So read the PTE again after the
++			 * map and follow it until it stays put. The clear always
++			 * comes before that CPU's munmap: a clear this second
++			 * read misses is followed by a munmap after our map.
++			 */
++			for (;;) {
++				pte_t now;
++
++				fd = phys_mapping(pte_val(pte) & PAGE_MASK, &offset);
++				os_map_memory((void *) addr, fd, offset, PAGE_SIZE,
++					      pte_read(pte), pte_write(pte),
++					      pte_exec(pte));
++				now = READ_ONCE(*ptep);
++				if (pte_val(now) == pte_val(pte))
++					break;
++				WRITE_ONCE(um_kvm_resync_races,
++					   um_kvm_resync_races + 1);
++				pte = now;
++				if (!pte_present(pte)) {
++					os_unmap_memory((void *) addr, PAGE_SIZE);
++					break;
++				}
++			}
++			if (pte_present(pte))
++				pages++;
 +			hole = addr + PAGE_SIZE;
 +		}
 +		addr += PAGE_SIZE;

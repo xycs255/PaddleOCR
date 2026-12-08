@@ -224,8 +224,8 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
 +		   live, n, dead, foreign);
  	os_cohost_kvm_stats(&replays, &full, &laps);
  	seq_printf(m, "%skvm_head %lu replays %lu full_drops %lu laps %lu shootdowns %lu shot %lu "
- 		   "resyncs %lu (%lu pages)\n",
-@@ -783,6 +829,9 @@
+ 		   "resyncs %lu (%lu pages, %lu raced)\n",
+@@ -784,6 +830,9 @@
  	const char *why;
  	int err;
  
@@ -235,7 +235,7 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
  	if (!cohost_policy_arg[0] || !strcmp(cohost_policy_arg, "off"))
  		return 0;
  	why = cohost_policy_parse();
-@@ -870,6 +919,14 @@
+@@ -871,6 +920,14 @@
  void cohost_new_exec(void)
  {
  	/*
@@ -543,7 +543,13 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  
  	*done = 0;
  	/*
-@@ -386,7 +548,7 @@
+@@ -382,11 +544,12 @@
+ 	syscall(__NR_rt_sigprocmask, SIG_BLOCK, &all, &old, _NSIG / 8);
+ 
+ 	*t_start = mono_ns();
+-	/* exit_signal 0: no SIGCHLD; reaped below with __WALL. The struct
++	/* exit_signal 0: no SIGCHLD; the reaper takes it (__WCLONE) and
++	 * reg_wait() below waits for that. The struct
  	 * lend is on the caller's kernel stack, which is in physmem and so
  	 * shared; the lender keeps this frame alive until the borrower is
  	 * done, and the borrower only reads it. */
@@ -552,7 +558,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	if (pid < 0) {
  		err = (int) pid;
  		goto out;
-@@ -403,16 +565,16 @@
+@@ -403,16 +566,16 @@
  				syscall(__NR_kill, pid, SIGALRM);
  				continue;
  			}
@@ -573,7 +579,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  out:
  	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &old, NULL, _NSIG / 8);
  	return err;
-@@ -433,13 +595,15 @@
+@@ -433,13 +596,15 @@
  	struct os_cohost_pool *pool = p;
  	int seen = 0;
  
@@ -591,7 +597,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  		os_set_curr_cpu(pool->cpu);
  		pool->fn(pool->arg);
  		__atomic_store_n(&pool->done, seen, __ATOMIC_RELEASE);
-@@ -453,7 +617,7 @@
+@@ -453,7 +618,7 @@
  {
  #ifdef __aarch64__
  	pool->go = pool->done = pool->quit = 0;
@@ -600,7 +606,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	return pool->pid < 0 ? (int) pool->pid : 0;
  #else
  	return -ENOSYS;
-@@ -491,16 +655,14 @@
+@@ -491,16 +656,14 @@
  {
  	int status;
  
@@ -622,7 +628,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	}
  }
  
-@@ -1319,6 +1481,7 @@
+@@ -1319,6 +1482,7 @@
  static void timer_take(int cpu);
  static void kvm_catch_up(void);
  static void __attribute__((noreturn)) cohost_thread_exit(void);
@@ -630,7 +636,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  
  static void __attribute__((noreturn)) cohost_park(struct os_cohost_home *self)
  {
-@@ -1345,6 +1508,9 @@
+@@ -1345,6 +1509,9 @@
  	self->wake = 0;
  	self_cpu = self->cpu;
  	os_set_curr_cpu(self->cpu);
@@ -640,7 +646,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	kvm_catch_up();
  	timer_take(self->cpu);
  	os_ipi_recheck(self->cpu);
-@@ -2005,7 +2171,7 @@
+@@ -2005,7 +2172,7 @@
  {
  	struct lend_home l = *(struct lend_home *) p;
  
@@ -649,7 +655,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	*l.host_pid = syscall(__NR_getpid);
  	if (kvm_seen)
  		kvm_seen[1] = 0;	/* a replay lock held across the fork */
-@@ -2020,9 +2186,11 @@
+@@ -2020,9 +2187,11 @@
  	timer_take(l.cpu);
  	os_ipi_recheck(l.cpu);
  	l.fn(l.arg);
@@ -662,7 +668,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	timer_give(self_cpu);
  	cohost_hand(&cpu_home[self_cpu], l.back, self_cpu);
  }
-@@ -2059,7 +2227,7 @@
+@@ -2059,7 +2228,7 @@
  		home->wake = 0;
  		cpu_home[cpu].wake = 0;
  		timer_give(cpu);
@@ -671,7 +677,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  		if (pid < 0) {
  			__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
  			timer_take(cpu);
-@@ -2067,7 +2235,7 @@
+@@ -2067,7 +2236,7 @@
  		}
  		park_kernel_thread(NULL, NULL, cpu);
  	}
@@ -680,7 +686,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
  	kvm_catch_up();		/* what the borrower unmapped */
  	return 0;
-@@ -2095,7 +2263,7 @@
+@@ -2095,7 +2264,7 @@
  	home->wake = 0;
  	cpu_home[cpu].wake = 0;
  	timer_give(cpu);
@@ -689,7 +695,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	if (pid < 0) {
  		__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
  		timer_take(cpu);
-@@ -2110,18 +2278,15 @@
+@@ -2110,18 +2279,15 @@
  }
  
  /*
@@ -714,7 +720,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
  	return 1;
  }
-@@ -2235,6 +2400,9 @@
+@@ -2235,6 +2401,9 @@
  	if (own_timer >= 0)
  		syscall(__NR_timer_delete, own_timer);
  	own_timer = -1;
@@ -724,7 +730,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	syscall(__NR_exit, 0);
  	__builtin_unreachable();
  }
-@@ -2338,12 +2506,19 @@
+@@ -2338,12 +2507,19 @@
  	home->dead = 0;
  	home->pid = syscall(__NR_getpid);
  	home->tid = 0;
@@ -745,7 +751,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	home->tid = tid;
  	return 0;
  }
-@@ -2542,6 +2717,8 @@
+@@ -2542,6 +2718,8 @@
  
  	if (pid == kpid && tid == spawner_tid)
  		n = wd_fmt(b, n, len, " spawner");
@@ -754,7 +760,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	for (cpu = 0; cpu < wd_ncpus; cpu++) {
  		struct os_cohost_home *h = __atomic_load_n(&cpu_holder[cpu], __ATOMIC_SEQ_CST);
  		int ktid = os_cpu_tid(cpu);
-@@ -2613,6 +2790,21 @@
+@@ -2613,6 +2791,21 @@
  		if (h && h->tid)
  			wd_signal(h->pid, h->tid, sent, &nsent);
  	}
@@ -776,7 +782,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
  	/* a thread blocked in the host with the signal blocked never answers */
  	for (i = 0; i < 20 && __atomic_load_n(&wd_nslots, __ATOMIC_ACQUIRE) < nsent; i++)
  		nanosleep(&tenth, NULL);
-@@ -2809,3 +3001,355 @@
+@@ -2809,3 +3002,361 @@
  	return -ENOSYS;
  #endif
  }
@@ -943,16 +949,22 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +	return (si->si_status & 0x7f) | (si->si_code == CLD_DUMPED ? 0x80 : 0);
 +}
 +
-+/* Reap borrower i, whose exit the host reports; 0 if someone else did. */
-+static int reaper_take(int i, int wnohang)
++/*
++ * Reap borrower i if it has exited; 0 if it has not or someone else did.
++ * Never blocks, not even after the reaper's peek found it a zombie: at
++ * shutdown os_cohost_kill_borrowers() may take it between the peek and
++ * this, and its pid may then be a new clone child's (run_helper()) that
++ * a blocking wait would sit on.
++ */
++static int reaper_take(int i)
 +{
 +	struct reg *r = &reg[i];
 +	siginfo_t si;
 +	int status;
 +
 +	memset(&si, 0, sizeof(si));
-+	if (syscall(__NR_waitid, P_PID, r->pid, &si, WEXITED | __WCLONE |
-+		    (wnohang ? WNOHANG : 0), NULL) < 0 || si.si_pid != r->pid)
++	if (syscall(__NR_waitid, P_PID, r->pid, &si, WEXITED | __WCLONE | WNOHANG,
++		    NULL) < 0 || si.si_pid != r->pid)
 +		return 0;
 +	status = reaper_status(&si);
 +	__atomic_add_fetch(&reg_reaped, 1, __ATOMIC_RELAXED);
@@ -1035,7 +1047,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +			}
 +			i = reg_find(si.si_pid);
 +			if (i >= 0) {
-+				reaper_take(i, 0);
++				reaper_take(i);
 +				continue;
 +			}
 +			reaper_foreign_add(si.si_pid);
@@ -1044,7 +1056,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +		top = __atomic_load_n(&reg_top, __ATOMIC_ACQUIRE);
 +		for (i = 0; i < top; i++)
 +			if (__atomic_load_n(&reg[i].state, __ATOMIC_ACQUIRE) == REG_LIVE)
-+				reaper_take(i, 1);
++				reaper_take(i);
 +		reaper_foreign_prune();
 +		if (!reaper_nforeign)
 +			continue;
@@ -1112,7 +1124,7 @@ diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 +			}
 +			syscall(__NR_kill, pid, SIGKILL);
 +			/* the reaper may get it first: then this finds it gone */
-+			if (!reaper_take(i, 1) &&
++			if (!reaper_take(i) &&
 +			    __atomic_load_n(&reg[i].state, __ATOMIC_ACQUIRE) == st &&
 +			    syscall(__NR_kill, pid, 0) == 0)
 +				left++;

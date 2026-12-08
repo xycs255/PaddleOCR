@@ -89,7 +89,7 @@ diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
 @@ -319,6 +321,9 @@
  /* kernel/tlb.c: the kernel process's drop of all of vmalloc space (0051) */
  extern unsigned long um_kvm_resync(unsigned long start, unsigned long end);
- extern unsigned long um_kvm_resyncs, um_kvm_resync_pages;
+ extern unsigned long um_kvm_resyncs, um_kvm_resync_pages, um_kvm_resync_races;
 +/* cohost_fd_test: one host fd table for the kernel and borrowers (0052) */
 +extern int os_cohost_fd_test_open(void);
 +extern int os_cohost_fd_owner(int fd);

@@ -14,8 +14,9 @@
   ok    都没有
 和参照比，下面任何一条不满足就是 WRONG：
   - init.svc 状态：每个服务的状态得和某一份参照一样（running 和 restarting 对参照或这次崩过的服务算同一种；
-    running 和 stopped 之间的差别算采样时间点不同，只提一句：一次性服务跑完就是 stopped）；
-    所有参照都有的服务这次也得有
+    这次 running、参照里 stopped 算采样时间点不同，只提一句：一次性服务跑完就是 stopped；这次 stopped、
+    参照采样时都 running 的，只有参照里它也停过（采样结束时 stopped，或 dmesg 里以状态 0 退出）或者是
+    init 的 exec 命令才只提一句，否则算差别（Rfix）；所有参照都有的服务这次也得有
   - 崩溃集合（init 看到的非 9/15 信号的服务、logcat -b crash 里的程序，pid 对得上的算同一个）不能有参照里都没有的
   - 警告不能有参照里没有的（数字、地址抹掉后比）
   - 参照都有的服务这次采样开头没有：采样结束时（svcend，R2b）有了只提一句（起得晚），还没有才算差别
@@ -23,8 +24,10 @@
   - 退出和重启（R2）：参照里都没「exited with status」过的服务这次不能退出（参照也起了、又不是参照里常驻的，
     算参照的日志停得早，只提一句）；起的次数不能比每份参照都多
     （崩过的、参照里就重启过的服务只提一句；init 的 exec 一次性命令参照也跑过的，多跑几次只提一句）
-  - service list（R2）：个数不能比每份参照都少 20% 以上（经典开机之间就差 12%，不比相等）；
-    参照都有、这次没有的名字只列出来；hwservice list（R2b，lshal 数的 HIDL 服务）同样，只和有这一项的参照比。
+  - service list（R2）：参照带名字时（R2b 以后的探针），每份带名字的参照都有、这次没有的名字算差别，不给余量
+    （Rfix），经典开机自己也会缺的名字（c3-late-names.txt）只提一句；没有名字的参照（R2a 那一对）还是比个数：
+    不能比每份都少 20% 以上（经典开机之间就差 12%）；hwservice list（R2b，lshal 数的 HIDL 服务）同样，
+    只和有这一项的参照比。
     lshal 对 hwservicemanager 的 list 调用只等 500 ms，探针隔 10 秒重试，最多 5 次：重试过才成的只提一句
     （次数照报），5 次都失败的算差别（hwservicemanager 一直答不上来），除非哪份参照也这样失败过
   - cohost= 里按路径给的程序得出现在 /proc/cohost 的任务里
@@ -38,6 +41,7 @@
 里程碑的耗时比（这次 / 参照平均）只报告，不判；前 20 秒的经典开机之间就能差 27%（0046），所以比值的中位数从 ueventd 起算。
 """
 import json
+import os
 import re
 import statistics
 import sys
@@ -61,6 +65,19 @@ SVC_EXIT = re.compile(r"init: Service '([^']+)' \(pid [0-9]+\) exited with statu
 SVC_START = re.compile(r"init: starting service '([^']+)'\.\.\.")
 HOSTLINE = re.compile(r"HOST: t2-host (.*)")
 WORST = {"ok": 0, "WRONG": 1, "HANG": 2, "FAIL": 3}
+
+
+def load_late_names():
+    """c3-late-names.txt (Rfix): 经典开机采样时也会缺的 service / hwservice 名字，缺了只提一句"""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c3-late-names.txt")
+    names = set()
+    try:
+        for line in open(path, encoding="utf-8"):
+            if line.strip() and not line.startswith("#"):
+                names.add(line.split("\t", 1)[0].strip())
+    except OSError:
+        pass
+    return names
 
 
 def load_patterns(path):
@@ -328,10 +345,21 @@ def compare(run, refs):
                 notes.append(f"{svc}=restarting at sample, running at probe end, started "
                              f"{run['starts'].get(svc, 0)} times, refs at most {most} (crash-loop restart)")
                 continue
-            if st in ("running", "stopped") and set(have) <= {"running", "stopped"}:
-                # 一次性服务（oneshot）采样早一点还在跑、晚一点已经停了：只是时间点不同。
-                # 常驻服务退出了 init 会重启它（restarting），不会停在 stopped
+            # 参照里停过它：采样时或采样结束时（svcend）是 stopped，或者 init 记了它以状态 0 退出（探针先读
+            # getprop、后读 dmesg，R2a 的 run-1 里 usbd 采样时 running、dmesg 里已经 exited with status 0）。
+            # 那就是一次性服务（oneshot）跑完了，只是时间点不同
+            ref_stopped = any(r["svc"].get(svc) == "stopped" or r.get("svc_end", {}).get(svc) == "stopped"
+                              or r.get("exits", {}).get(svc) == "0" for r in refs)
+            if st == "running" and set(have) <= {"running", "stopped"}:
+                # 参照里已经停了、这次还在跑：一次性服务这次晚一点跑完，只是时间点不同
                 notes.append(f"{svc}={st}, refs {'/'.join(sorted(set(have)))} (timing)")
+            elif st == "stopped" and set(have) <= {"running", "stopped"} and \
+                    (ref_stopped or svc.startswith("exec ")):
+                # 这次已经停了、参照采样时都还在跑：参照里它也停过（采样结束时，比如 R2b 的 usbd），
+                # 或者是 init 的 exec 一次性命令，才只是时间点不同。参照里一直在跑、从没停过的服务这次停了
+                # （常驻服务退出了 init 会重启它，停在 stopped 是被 stop 了或一次性服务提前结束），算差别（Rfix）
+                notes.append(f"{svc}={st}, refs {'/'.join(sorted(set(have)))}"
+                             f"{', stopped by the end of a ref probe' if ref_stopped else ''} (timing)")
             else:
                 diffs.append(f"svc {svc} {st}, refs {'/'.join(sorted(set(have)))}")
         for svc in sorted(set.intersection(*[set(r["svc"]) for r in refs]) - set(run["svc"])):
@@ -396,9 +424,13 @@ def compare(run, refs):
         # hwservice list（R2b，hwservicemanager 里注册了的 HIDL 服务，lshal 数的）同一条规则。参照里没这项
         # （R2b 以前采的）的不比；HIDL 的 HAL 开机早就注册完了，个数在参照之间该是一样的
         for key, names, what in (("svclist", "svcnames", "service list"), ("hwlist", "hwnames", "hwservice list")):
+            # 带名字的参照比名字（下面），个数的 20% 规则只对没有名字的参照（R2a 那一对）；
+            # 这次没有名字（旧探针）时还是比所有参照的个数
+            named = bool(run.get(names)) and any(r.get(names) for r in refs)
             rl = sorted({r.get(key) for r in refs if r.get(key) is not None})
+            rlc = sorted({r.get(key) for r in refs if r.get(key) is not None and not (named and r.get(names))})
             if run.get(key) is not None and rl:
-                if early or run[key] >= 0.8 * rl[0]:
+                if early or not rlc or run[key] >= 0.8 * rlc[0]:
                     rep.append(f"  {what}: {run[key]}, refs {'/'.join(map(str, rl))}")
                 else:
                     diffs.append(f"{what} {run[key]}, refs {'/'.join(map(str, rl))}")
@@ -425,9 +457,22 @@ def compare(run, refs):
             rn = [set(r[names]) for r in refs if r.get(names)]
             if rn and run.get(key) is not None:
                 lack = sorted(set.intersection(*rn) - set(run.get(names, [])))
-                if lack:
+                if lack and (early or not run.get(names)):
                     rep.append(f"  {what}: {'not yet ' if early else 'lacks '}{len(lack)} of the refs' names: "
                                + ", ".join(lack[:12]))
+                elif lack:
+                    # Rfix：每份带名字的参照都注册了、这次没有的名字算差别，不给 20% 的余量：
+                    # 少的正是坏了的那个服务（个数规则下少几个看不出来）。经典开机自己也会少的名字
+                    # （c3-late-names.txt：注册得晚的、跟着 surfaceflinger 崩溃循环重启的）只提一句
+                    late = load_late_names()
+                    slow = [n for n in lack if n in late]
+                    lack = [n for n in lack if n not in late]
+                    if slow:
+                        rep.append(f"  {what}: lacks {len(slow)} name(s) classic boots also miss at times "
+                                   f"(c3-late-names.txt): " + ", ".join(slow))
+                    if lack:
+                        diffs.append(f"{what} lacks {len(lack)} name(s) every ref has: " + ", ".join(lack[:12])
+                                     + (" ..." if len(lack) > 12 else ""))
     if run["probe_complete"]:
         # logcat 走得通吗（R2c：logd 同址时，log 经 logdw 写进去、logcat 经 logdr 读出来）
         for key, what in (("logmark", "logcat -d"), ("logwatch", "logcat (following)")):

@@ -98,7 +98,7 @@ diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
  #include <asm/sections.h>
  #include <asm/tlbflush.h>
  #include <asm/unistd.h>
-@@ -1070,3 +1072,98 @@
+@@ -1071,3 +1073,98 @@
  	return 0;
  }
  device_initcall(cohost_watchdog_init);
@@ -238,7 +238,7 @@ diff --git a/arch/um/kernel/reboot.c b/arch/um/kernel/reboot.c
 diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
 --- a/arch/um/os-Linux/cohost.c
 +++ b/arch/um/os-Linux/cohost.c
-@@ -3344,6 +3344,18 @@
+@@ -3351,6 +3351,18 @@
  	}
  }
  
