@@ -101,6 +101,8 @@ name="run-$i"
 # 40 秒、logcat -d 一次超过 2 分钟，5 分钟里只试了 2 次、没读到（跟读的 177 秒看到），所以再放到一次 4 分钟、
 # 一共 15 分钟，跟读的最多 10 分钟：只在读不到时才多花时间。
 # lshal 的超时也从 60 秒放到 120 秒，超时（124）也重试：同一次开机里一次 lshal 要 67-83 秒，60 秒超时把它当成没答。
+# 等属性和各步的秒数按 /proc/uptime 算，不用 mksh 的 SECONDS：SECONDS 跟着墙上时间走，system_server 起来后把时钟
+# 拨到编译时间（2023 年），SECONDS 一下子跳了 17 亿，等 sys.boot_completed 的循环当场以为超时了（CloudBC）。
 # hwping 的循环变量原来也叫 k，把采样前存下的 printk 级别冲掉了（采样完写回去的是 3），R2c 改成 j。
 bracket() { sed -E 's/^([A-Za-z])/[\1]/'; }
 KPAT=$( { grep -v '^#' "$PAT" | grep . | cut -f2
@@ -112,7 +114,7 @@ P="$OUT/$name.probe"
 cat > "$P" <<EOF
 t2c() {
 P=\$(printf 'T%s|' 2)
-t0=\$SECONDS
+t0=\$(cut -d. -f1 /proc/uptime)
 k=\$(cut -f1 /proc/sys/kernel/printk)
 echo 1 > /proc/sys/kernel/printk
 {
@@ -177,23 +179,23 @@ done
 cat /proc/cohost | sed 's/^/cohost /'
 cat /proc/umlstat | sed 's/^/umlstat /'
 grep -E '^pg(scan|steal)' /proc/vmstat | sed 's/^/vmstat /'
-echo "step proc \$((SECONDS - t0))"
+echo "step proc \$((\$(cut -d. -f1 /proc/uptime) - t0))"
 dmesg | tail -n 3000 | grep -E '$KPAT' | sed 's/^/kmsg /'
-echo "step dmesg \$((SECONDS - t0))"
+echo "step dmesg \$((\$(cut -d. -f1 /proc/uptime) - t0))"
 timeout 120 logcat -d -b crash | sed -n 's/.*pid: \([0-9]*\),.*>>> \([^ ]*\) <<<.*/crash \2 \1/p; s/.*Process: \([^ ,]*\), PID: \([0-9]*\).*/crash \1 \2/p' | sort -u
-echo "step crash \$((SECONDS - t0))"
+echo "step crash \$((\$(cut -d. -f1 /proc/uptime) - t0))"
 z=\$(pidof zygote64)
 [ -n "\$z" ] && timeout 60 logcat -d -b main --pid=\$z | grep -m1 -i collector | sed 's/^/gc /'
 getprop | sed -n 's/^\[init\.svc\.\(.*\)\]: \[\(.*\)\]\$/svcend \1 \2/p'
 echo "uptimeend \$(cut -d' ' -f1 /proc/uptime)"
-echo "collect \$((SECONDS - t0)) s"
+echo "collect \$((\$(cut -d. -f1 /proc/uptime) - t0)) s"
 } 2>&1 | { n=0; while IFS= read -r x; do echo "\$P \$x"; n=\$((n + 1)); done; echo "\$P end \$n"; }
 echo \$k > /proc/sys/kernel/printk
 }
 t2() {
-s=\$SECONDS
-while [ "\$(getprop $prop)" != "$val" ] && [ \$((SECONDS - s)) -lt $WAIT_MAX ]; do sleep 5; done
-echo "\$(printf 'T%s|' 2) wait \$(getprop $prop) \$((SECONDS - s))"
+s=\$(cut -d. -f1 /proc/uptime)
+while [ "\$(getprop $prop)" != "$val" ] && [ \$((\$(cut -d. -f1 /proc/uptime) - s)) -lt $WAIT_MAX ]; do sleep 5; done
+echo "\$(printf 'T%s|' 2) wait \$(getprop $prop) \$((\$(cut -d. -f1 /proc/uptime) - s))"
 sleep $SETTLE
 su 0 sh -c "\$(typeset -f t2c); t2c"
 }
