@@ -55,6 +55,11 @@ QEMU 纯软件模拟比真机慢几十倍。安卓一次拉起几十个服务时
 netd 等 `iptables-restore` 回应写死 5 秒，必然超时退出，并连带重启 zygote。这是模拟环境太慢造成的，
 在真机上验证。（试过 UML 时间旅行 inf-cpu 让超时不按真实时间走，但单核太慢，二十多分钟没有进展。）
 
+现在的办法（CloudBC）：内核参数 `time_dilate=10`（补丁 0056a，只给云端测试用）让客户机里的时钟和定时器比主机慢 10 倍，
+模拟机在安卓看来就快了 10 倍，netd 的 5 秒成了主机上的 50 秒；再加 `GFX=1`（qemu-test.sh / c3-run.sh 在云端主机上
+起渲染器 vmgfx，见下面「图形」），surfaceflinger 不再崩。两样都开，经典开机在云端约 50 分钟到 `sys.boot_completed=1`，
+zygote 只起一次、没有崩溃循环。日志里的秒数是客户机的时间，乘 10 才是主机上的时间。
+
 ## 图形
 
 模拟器镜像的 gralloc、EGL、hwcomposer 全部通过 **goldfish pipe** 和主机上的渲染器说话，
@@ -68,7 +73,9 @@ netd 等 `iptables-restore` 回应写死 5 秒，必然超时退出，并连带�
   渲染器用 EGL-on-EGL：手机上就是手机自己的 GPU 驱动，云端用 Mesa llvmpipe。
 
 App 里 `libvmgfx.so` 在 App 进程内起渲染器，监听 `cacheDir/vmgfx.sock`，UML 子进程连过去。
-云端测试用 QEMU 的 `guestfwd` 把客户机 `10.0.2.100:7000` 接到主机渲染器（`GFX_SOCK=… tools/qemu-test.sh`）。
+云端测试用 QEMU 的 `guestfwd` 把客户机 `10.0.2.100:7000` 接到主机渲染器（`GFX_SOCK=… tools/qemu-test.sh`，
+或者 `GFX=1` 让脚本自己起 `gfx/build.sh host` 编的 vmgfx）。云端容器里没有显示和 /dev/dri，Mesa 的 EGL 要
+`EGL_PLATFORM=surfaceless`，否则渲染器找不到 GLES2 配置、起不来（`GFX=1` 已经带上）。
 
 `gfx/build.sh host|android` 拉取固定版本的 gfxstream、打上 `gfxstream-android.patch`（让 CMake 支持以 Android 为主机），编译。
 

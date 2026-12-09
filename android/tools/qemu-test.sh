@@ -22,7 +22,10 @@
 #             工作盘改成 qcow2 叠加层，放在 CKPT_DIR（默认 .work/qemu/ckpt）；QEMU 被 kill -9 时存档留着，脚本退出码 75。
 #             超时按客户机跑的时间算：存档停着的时间不算，接着跑时扣掉已经用掉的。和 GFX_SOCK 不能一起用（渲染器的状态存不下来）。
 #             CKPT_DISCARD=1：跑完不把工作盘还原成 .work/qemu/work.img，直接删（c3-run.sh 用）
+#           GFX=1（在云端主机上起渲染器 vmgfx，surfaceflinger 有了 GPU 才不崩，见下面 GFX_SOCK 那段；经典开机要进系统就得开）
 #           RESUME=<存档目录>（不带其他参数：从这个目录里最新的完整存档接着跑，日志接着写、超时扣掉用掉的时间）
+# 云端经典开机要进系统（sys.boot_completed=1）：GFX=1，再加内核参数 time_dilate=10（0056a：客户机的时间比主机慢 10 倍，
+#   netd 等 iptables-restore 的 5 秒才不会在模拟机上超时；见 c3-plan.md 的 CloudBC 一节）
 # 不开安卓、只跑一个测试程序：额外内核参数加 vm.cohost_selftest=/cohost-hello[,参数,…] vm.cohost_selftest_poweroff
 #   （vinit 在挂分区之前 fork + exec 它，打印「vinit: selftest exit N」后关机，见 vinit.c 的 selftest()）。
 # UML 退出后打印外层系统里还剩哪些进程、几个还映射着 UML 的物理内存（memfd uml-physmem）：应该是 0
@@ -101,6 +104,22 @@ KERNEL=$1 IMG=$2 LOG=$3 TIMEOUT=${4:-3000}; shift 4 || true
 EXTRA="$*"
 # GFX_SOCK=<vmgfx 的 unix socket>：虚拟机的 goldfish pipe 经 QEMU 网络转发到云端主机上的 vmgfx（gfxstream 渲染器）
 GFX_SOCK="${GFX_SOCK:-}"
+# GFX=1：自己在云端主机上起渲染器（gfx/build.sh host 编的 vmgfx：gfxstream + Mesa llvmpipe 软件渲染），QEMU 结束时关掉，
+# 输出在 <日志>.vmgfx。EGL 要走 surfaceless 平台：容器里没有显示、没有 /dev/dri，默认平台下 eglInitialize 失败，
+# 渲染器「Failed to find exactly 1 GLES 2.x config: found 0」起不来（CloudBC）。没有渲染器时 surfaceflinger 每次
+# abort 都让 init 重启 zygote，经典开机进不了系统；有了它 surfaceflinger 一直在跑。不能和 CKPT 一起用（同 GFX_SOCK）
+if [ -n "${GFX:-}" ] && [ -z "$GFX_SOCK" ]; then
+  VMGFX="${VMGFX:-$HERE/../.work/gfx/build-host/vmgfx}"
+  [ -x "$VMGFX" ] || { echo "没有 $VMGFX：先编 gfx/build.sh host"; exit 1; }
+  [ -z "${CKPT:-}" ] || { echo "CKPT 和 GFX 不能一起用：主机上渲染器的状态存不进存档"; exit 1; }
+  GFX_SOCK="$W/vmgfx-$$.sock"
+  mkdir -p "$W" && rm -f "$GFX_SOCK"
+  EGL_PLATFORM=surfaceless "$VMGFX" "$GFX_SOCK" > "$LOG.vmgfx" 2>&1 &
+  GFX_PID=$!
+  trap 'kill $GFX_PID 2>/dev/null; rm -f "$GFX_SOCK"' EXIT
+  for t in $(seq 50); do [ -S "$GFX_SOCK" ] && break; sleep 0.2; done
+  [ -S "$GFX_SOCK" ] || { echo "渲染器没起来，见 $LOG.vmgfx"; exit 1; }
+fi
 NET=()
 if [ -n "$GFX_SOCK" ]; then
   NET=(-netdev "user,id=n0,restrict=on,guestfwd=tcp:10.0.2.100:7000-cmd:socat - UNIX-CONNECT:$GFX_SOCK" -device virtio-net-pci,netdev=n0)

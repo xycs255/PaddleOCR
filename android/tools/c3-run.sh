@@ -20,6 +20,10 @@
 #   KEEP=1                通过的开机也留整份日志（默认只留摘要 .json 和报告 .txt）
 #   WATCHDOG=<秒>         cohost_watchdog=，默认 60，0 = 不开。参照和这次用同一个值
 #   HOST_PROBE=<秒>       外层系统里每隔多久数一次借用进程的开销，默认 60（qemu-test.sh）
+#   GFX=1                 在云端主机上起渲染器（qemu-test.sh 的 GFX）；不能和 CKPT 一起用
+#   要等 sys.boot_completed=1 的经典开机（CloudBC）：GFX=1 WAIT_PROP=sys.boot_completed=1，额外内核参数 time_dilate=10。
+#                         探针里的等待和超时（WAIT_MAX、SETTLE、logcat/lshal 的 timeout）都按客户机的时间算，
+#                         time_dilate=10 时在主机上是 10 倍长
 #   CKPT=<分钟>           每隔这么多分钟存一次档（qemu-test.sh 的 CKPT，存档在 CKPT_DIR，默认 .work/qemu/ckpt）：
 #                         容器重启后用 RESUME=<存档目录> tools/c3-run.sh（不带参数）接着跑，跑完照常判定。QEMU 被 kill -9
 #                         时退出码 75、存档留着。runs.log 的那一行多一段「ckpt <存了几次> resumed <接着跑了几次>」，秒数是
@@ -51,7 +55,11 @@ WAIT_PROP="${WAIT_PROP:-init.svc.zygote=running}" WAIT_MAX="${WAIT_MAX:-900}" SE
 PAT="$HERE/c3-patterns.txt"
 mkdir -p "$OUT"
 md5=$(md5sum "$KERNEL" | cut -c1-12)
-REFDIR="${REFDIR:-$W/c3-ref/$md5-n$NCPUS}"
+# 带渲染器（GFX / GFX_SOCK）或 time_dilate= 的开机和不带的不是一回事，参照分开放：<md5>-n<ncpus>[-gfx][-d<n>]（CloudBC）
+rs=; { [ -n "${GFX:-}" ] || [ -n "${GFX_SOCK:-}" ]; } && rs=-gfx
+td=$(printf '%s\n' "$@" | sed -n 's/^time_dilate=\([0-9]*\)$/\1/p' | tail -n 1)
+[ -n "$td" ] && [ "$td" != 1 ] && rs="$rs-d$td"
+REFDIR="${REFDIR:-$W/c3-ref/$md5-n$NCPUS$rs}"
 EXTRA="$* cohost_watchdog=${WATCHDOG:-60}"
 [ "${WATCHDOG:-60}" = 0 ] && EXTRA="$*"
 [ "${HUNG:-120}" = 0 ] || EXTRA="$EXTRA sysctl.kernel.hung_task_timeout_secs=${HUNG:-120}"

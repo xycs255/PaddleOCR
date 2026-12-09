@@ -60,6 +60,9 @@ MILESTONES = [
     ("apexd", re.compile(r"starting service 'apexd'\.\.\.")),
     ("zygote", re.compile(r"starting service 'zygote'\.\.\.")),
     ("surfaceflinger", re.compile(r"starting service 'surfaceflinger'\.\.\.")),
+    # sys.boot_completed=1：bootstat.rc 里 on property:sys.boot_completed=1 起的第一个命令（CloudBC：GFX=1 加
+    # time_dilate=10 的经典开机才到得了；没到的参照里没有这一项，不影响和它们比）
+    ("boot_completed", re.compile(r"starting service 'exec [0-9]+ \(/system/bin/bootstat --record_boot_complete")),
 ]
 RATIO_FROM = "ueventd"
 SVC_CRASH = re.compile(r"init: Service '([^']+)' \(pid [0-9]+\) received signal ([0-9]+)")

@@ -243,7 +243,7 @@ The skeleton and ordering are plan B's. Plan A's correctness gate goes in front 
 - A's simple entry-stack retry, guard and accounting is kept instead of B's boot-reserved pool.
 - B's kvm_log ranges and bionic TLS patches are kept, as conditional and phone-only patches.
 
-Judging runs: every cloud step is judged against a classic run of the same kernel binary, with 'kimage=shared cohost_layout=1 cohost=off' and the same ncpus (T2). sys.boot_completed is judged only on the phone, because the classic cloud baseline never reaches it (validation#6).
+Judging runs: every cloud step is judged against a classic run of the same kernel binary, with 'kimage=shared cohost_layout=1 cohost=off' and the same ncpus (T2). sys.boot_completed was judged only on the phone, because the classic cloud baseline never reached it (validation#6); since CloudBC a classic cloud boot with GFX=1 and time_dilate=10 reaches it, so cloud runs can be judged at boot_completed too.
 
 Stress: 2-3 cohost_test=20 boots per patch, rotating ncpus 1-4. After 0050, 0051 and 0061, which touch the code areas of the C1.10b stale reads and the 0034 hang, run an extra 5-boot rotation. Each phase ends with a 10-boot rotation. The 300-run stress stays after C3 (cohost.md:281).
 
@@ -983,6 +983,36 @@ The cloud container is restarted without warning every 35 min to 3 h (4 times in
   - So a checkpointed boot that was killed twice and resumed cannot be told apart from an uninterrupted boot of the same period. On this slow host both differ from the faster-period pair in the same slow-host ways.
   - The control is not kept as a reference (its lshal never answered). The next kernel rebuild takes a new pair anyway.
 
+### CloudBC-cloud-boot-completed-for-classic (0056a-um-time-dilation-for-slow-emulated-hosts, test-only; android/tools GFX=1)
+
+Rfix measured that a classic cloud boot never reaches sys.boot_completed=1: surfaceflinger aborts without a renderer and netd exits when iptables-restore misses its fixed 5 s reply timeout, and each of them makes init restart zygote. So the cloud could only judge parity at the probe. This step makes the classic cloud boot reach boot_completed with the stock image, so that R4/R5 can be judged against boot_completed in the cloud too.
+
+- Cloud boot_completed recipe: `GFX=1` (qemu-test.sh and c3-run.sh) plus the kernel argument `time_dilate=10`. For c3-run add `WAIT_PROP=sys.boot_completed=1`. Both pieces are test-only and are never used on the phone.
+- surfaceflinger (route (b), a host renderer like the phone's App): the renderer already existed. gfx/build.sh host builds vmgfx, the App's goldfish-pipe service around gfxstream (open source, Apache 2.0), as a Linux program, and Mesa llvmpipe renders on the CPU. qemu-test.sh GFX_SOCK already forwarded the guest's goldfish pipe to it through QEMU's guestfwd. Nothing new is built or committed apart from scripts; the binary stays in .work/gfx.
+  - In this container the renderer did not start: Mesa's default EGL platform finds no display and no /dev/dri, eglInitialize fails, and gfxstream reports 'Failed to find exactly 1 GLES 2.x config: found 0' and 'Could not initialize emulated framebuffer'. With EGL_PLATFORM=surfaceless, Mesa offers 40 pbuffer GLES2 RGB888 configs and the renderer comes up ('llvmpipe (LLVM 20.1.2, 256 bits)', OpenGL ES 3.0).
+  - New qemu-test.sh GFX=1: it starts vmgfx itself with EGL_PLATFORM=surfaceless on .work/qemu/vmgfx-<pid>.sock, writes its output to <log>.vmgfx, waits for the socket, and kills it on exit. It is refused with CKPT, for the same reason as GFX_SOCK.
+  - With the renderer, surfaceflinger keeps running and bootanim starts. The crash set drops to vendor.dlkm_loader: vendor.sensors-hal-multihal, which crashes in every reference, did not crash either (vmgfx answers the qemud sensors service, which is the likely reason).
+- netd (route (a)): with the renderer but without dilation (D1, kernel 0d45f052ae3d, ncpus 3, same period), netd still exits with status 1, at 1368 s and 1930 s, about 360-520 s after each start, and init restarts zygote each time (netd.rc: onrestart restart zygote).
+  - It is not the kernel config: in the dilated boot below, netd installs all its chains ('Creating child chains: 1336001us', 'Setting up BandwidthController hooks', 'Enabling bandwidth control', 'Initializing RouteController') and logs 'Netd started in 3429400us'. Its only error is 'Unable to create netlink socket for family 5' (xt_quota2's alert socket; mainline has no quota2), which is not fatal. Neither is it the xtables lock or nf_tables against legacy: the commands complete; they are just slow.
+  - It is the host's speed: every iptables-restore command has to answer within 5 s of the guest's clock, while TCG emulates arm64 30-80 times slower than a phone, and zygote's preload and system_server load the 3 CPUs at the same time (load average 10-16 in D1).
+  - So no change to the GSI and no per-daemon knob: patch 0056a adds the boot argument `time_dilate=<n>`. Guest time runs n times slower than the host's. Every clockevent (one-shot and periodic host timer) waits n times longer. The UML 'timer' clocksource divides by n. The CNTVCT clocksource registers n times its frequency, so the kernel's clocks, and the guest's vDSO clock_gettime that extrapolates with the same mult and shift, read n times less elapsed time. sched_clock and jiffies follow from the tick. The host-sleep check in cntvct.c compares raw cycles with host time and is unchanged. The realtime clock still starts from the host's. Default 1, so nothing changes unless it is given; the kernel prints 'UML: time dilated 10x'.
+  - With n = 10 the emulated machine looks 10 times faster to every fixed Android timeout (netd's 5 s becomes 50 s on the host, system_server's 60 s watchdog 600 s). CPU-bound work takes as long as before on the host. Guest uptime, printk times and logcat times are guest seconds: multiply by 10 for host time.
+  - Not done: the exact iptables-restore command that times out. D1 was stopped after its second netd exit to free the QEMU slot for the dilated boot, before its probe dumped the log it had collected.
+- Done: GFX=1 in qemu-test.sh, patch 0056a, c3-run.sh REFDIR suffixes and a boot_completed milestone in c3-judge.py. The classic cloud boot reaches sys.boot_completed=1. Deviations:
+  - 0056a is a kernel patch: the task allowed a kernel config change or a test-only knob, and no config option exists for this. It is numbered 0056a so that the planned 0057-0062 keep their numbers. It touches only arch/um/kernel/time.c, arch/arm64/um/cntvct.c and time-internal.h, which none of the planned patches change.
+  - c3-run.sh keeps references for GFX and dilated boots apart from the others: the default REFDIR becomes <md5>-n<ncpus>[-gfx][-d<n>].
+  - c3-judge.py has a new milestone, boot_completed: the first command that bootstat.rc starts on property:sys.boot_completed=1 ('exec N (/system/bin/bootstat --record_boot_complete ...)'). References that never reached it lack the milestone, which changes nothing when a run is compared with them.
+- Results (kernel d1850d52e0dd = 0056 plus 0056a, ncpus 3, classic, qemu-test.sh direct with GFX and a probe that polls getprop and follows logcat; D2):
+  - sys.boot_completed=1 at guest uptime 290 s, 2900 s of host time, in a single boot with no crash loop. zygote, netd and surfaceflinger each started once. The only crash is vendor.dlkm_loader (signal 6, as in every classic reference), and idmap2d was stopped by system_server (signal 9) as on a phone.
+  - Stage times (guest seconds; host seconds are 10 times these): Run /init 0.3, init second stage 1.8, ueventd 3.2 (coldboot 2.0), servicemanager 8.7, vold 10.0, apexd 19.0, netd and zygote 52.0, surfaceflinger 60.8, boot_progress_start 69.3, preload 79.9-89.0, bootanim 79.5, boot_progress_system_run 95.0, pms_start 103.3, pms_ready 120.4, artd 130.3 (first-boot dexopt until 239.6), bootanim exited 286.8, sys.boot_completed 290.0.
+  - Same-period comparison without dilation (D1, renderer on): zygote at 1008 s and surfaceflinger at 1193 s of host time, against 520 s and 608 s for D2. So dilation did not slow the CPU-bound part; it made it faster on the host, as UML's 250 Hz tick becomes 25 Hz of host timer signals, which TCG handles slowly. ueventd's coldboot took 54.7 s on the host in D1 and 20 s in D2.
+  - The probe's logcat follower has few lines after 127 s, when system_server set the clock to the build time (from then on logcat -v monotonic printed realtime stamps), so boot_progress_ams_ready and the later events are not in it; the cause was not looked into. The stage times after 127 s come from init's console lines.
+- Regression (kernel d1850d52e0dd, without time_dilate):
+  - build.sh glibc reapplied every patch, 28 warnings, none in the changed files.
+  - R1 (a) at ncpus 2 (cohost_watchdog=30 cohost_fd_test=1 cohost_kvm_test=1 cohost=/cohost-hello, selftest poweroff): 233 s, exit 42, 33 checks 0 failed, ptrace ok, C3.fd ok, kvm lap 'read gen 2 (ok, page unmapped)', kproc 8/8, T3 static and dynamic 26 ok with xfail {}, 0 physmem mappers.
+  - cohost-stress (cohost_test=20, ncpus 2 and 4): 2 ok of 2 (596 s, 501 s), exit 42, C1.8b 0 lost, C2 and ptrace ok.
+  - check-host-syscalls.sh was not run: 0056a changes no host-side code (arch/um/os-Linux is untouched) and adds no host system call.
+
 ### 0057-um-cohost-user-shootdown-by-host-signal-to-the-home (~160 lines)
 
 The smp_call_function in um_cohost_flush_user (tlb.c:442-465), and its silent drop when IRQs are off (:459-462), are replaced by a direct host shootdown:
@@ -1095,7 +1125,7 @@ How a workflow step runs a long cloud boot (a classic reference, a c3-run Androi
 - Another QEMU without CKPT may run while a checkpoint waits; a new CKPT run with the same CKPT_DIR deletes it. One checkpointed run per CKPT_DIR.
 - Cost: a pause of 2-9 s per checkpoint, which counts neither as run time nor in the guest's clocks. A container restart loses the run since the last checkpoint (up to CKPT minutes) plus the resume (a few seconds).
 - Disk: the dir holds the base (about 1.4 GB), the overlay chain and one lz4 mem file (up to about 0.8 GB for a classic Android boot), plus a second mem file while a checkpoint is written. qemu-ckpt.py skips a checkpoint when fewer than 3 GB plus the last mem file are free. Delete an abandoned dir with `rm -rf .work/qemu/ckpt`.
-- Not with GFX_SOCK (qemu-test.sh refuses).
+- Not with GFX_SOCK or GFX=1 (qemu-test.sh refuses). So the boot_completed runs (CloudBC: GFX=1, time_dilate=10, about 50-60 min for a classic boot) get no checkpoints: start them detached as above and, after a restart, start them again.
 
 ## Rollout milestones
 
