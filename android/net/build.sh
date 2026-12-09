@@ -1,6 +1,8 @@
 #!/bin/bash
 # 编译虚拟机网络程序 vmnet（main.go）：gvisor-tap-vsock 钉住的提交 + 它自带的 vendor 依赖，
 # 用 NDK 编成安卓 arm64 可执行文件（cgo：域名解析走手机系统的解析器）→ ../.work/vmnet
+# build.sh linux：编成 Linux arm64 静态程序（不用 cgo，Go 自己的解析器）→ ../.work/vmnet-linux，
+# 云端测试的外层系统里用（qemu-test.sh NIC=1，R3）
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$HERE/../.work/net/gvisor-tap-vsock"
@@ -19,6 +21,12 @@ cp "$HERE/main.go" "$HERE/framelog.go" "$SRC/cmd/vmnet/"
 cp "$HERE/stats_patch.go" "$SRC/pkg/virtualnetwork/vmnet_stats.go"
 cd "$SRC"
 # go.mod 要求较新的 Go，GOTOOLCHAIN=auto 时会自动下载
+if [ "${1:-}" = linux ]; then
+  GOTOOLCHAIN=auto GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
+    go build -mod=vendor -trimpath -ldflags "-s -w" -o "$HERE/../.work/vmnet-linux" ./cmd/vmnet
+  ls -l "$HERE/../.work/vmnet-linux"
+  exit 0
+fi
 GOTOOLCHAIN=auto GOOS=android GOARCH=arm64 CGO_ENABLED=1 \
   CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" \
   go build -mod=vendor -trimpath -ldflags "-s -w" -o "$HERE/../.work/vmnet" ./cmd/vmnet

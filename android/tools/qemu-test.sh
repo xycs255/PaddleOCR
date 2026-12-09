@@ -24,6 +24,9 @@
 #             CKPT_DISCARD=1：跑完不把工作盘还原成 .work/qemu/work.img，直接删（c3-run.sh 用）
 #           GFX=1（在云端主机上起渲染器 vmgfx，surfaceflinger 有了 GPU 才不崩，见下面 GFX_SOCK 那段；经典开机要进系统就得开）
 #           RESUME=<存档目录>（不带其他参数：从这个目录里最新的完整存档接着跑，日志接着写、超时扣掉用掉的时间）
+#           NIC=1（虚拟机网卡，和手机 App 一样：外层系统里跑 vmnet（net/build.sh linux 编的 Linux 版，gVisor 网络栈，
+#             网关 192.168.127.1 兼 DHCP），UML 加 vec0:transport=bess 连它的 unix socket，安卓里是 eth1。
+#             vmnet 在外层系统里，存档能存下来，所以可以和 CKPT 一起用；它的输出在 UML 退出后以「HOST: vmnet」打出来。R3）
 # 云端经典开机要进系统（sys.boot_completed=1）：GFX=1，再加内核参数 time_dilate=10（0056a：客户机的时间比主机慢 10 倍，
 #   netd 等 iptables-restore 的 5 秒才不会在模拟机上超时；见 c3-plan.md 的 CloudBC 一节）
 # 不开安卓、只跑一个测试程序：额外内核参数加 vm.cohost_selftest=/cohost-hello[,参数,…] vm.cohost_selftest_poweroff
@@ -124,6 +127,13 @@ NET=()
 if [ -n "$GFX_SOCK" ]; then
   NET=(-netdev "user,id=n0,restrict=on,guestfwd=tcp:10.0.2.100:7000-cmd:socat - UNIX-CONNECT:$GFX_SOCK" -device virtio-net-pci,netdev=n0)
   EXTRA="goldfish_pipe=tcp:10.0.2.100:7000 androidboot.opengles.version=196608 $EXTRA"
+fi
+# NIC=1：网卡（R3）。MAC 和手机 App 的一样（vmnet 按它固定分配 192.168.127.2）
+VMNET=
+if [ -n "${NIC:-}" ]; then
+  VMNET="${VMNET_BIN:-$HERE/../.work/vmnet-linux}"
+  [ -x "$VMNET" ] || { echo "没有 $VMNET：先编 net/build.sh linux"; exit 1; }
+  EXTRA="vec0:transport=bess,dst=/tmp/vmnet.sock,mac=5a:94:ef:e4:0c:ee $EXTRA"
 fi
 HOSTK="${HOST_KERNEL:-$W/vmlinuz}"
 BB="${BUSYBOX:-$HERE/../../bench/uml/.work/busybox}"
@@ -268,6 +278,13 @@ if [ -n "${HOST_SELFTEST+x}" ]; then
   /w/cohost-android ${HOST_SELFTEST:-}
   echo "HOST: host selftest exit \$?"
 fi
+# NIC：vmnet 在整个运行期间只起一次（UML 的网卡每 up 一次连一次，重启后再连）；标准输入关了它就退出，
+# 所以给它一个不会结束的 tail -f。输出留在 /tmp/vmnet.log，UML 退出后打出来
+if [ -x /w/vmnet ]; then
+  tail -f /dev/null | /w/vmnet /tmp/vmnet.sock > /tmp/vmnet.log 2>&1 &
+  for t in 1 2 3 4 5 6 7 8 9 10; do [ -S /tmp/vmnet.sock ] && break; sleep 1; done
+  echo "HOST: vmnet socket \$(ls /tmp/vmnet.sock 2>&1)"
+fi
 # 安卓里重启：内核带 reboot_exit 时退出码 99，重新取 ramdisk 再开机（最多 BOOTS 次）
 export BOOTN=1
 while :; do
@@ -292,6 +309,7 @@ else
 fi
 rc=\$(cat /tmp/uml.rc)
 echo "HOST: UML 退出 \$rc"
+[ -f /tmp/vmnet.log ] && sed 's/^/HOST: vmnet /' /tmp/vmnet.log | tail -n 40
 leftovers
 [ \$rc = 99 ] && [ \$BOOTN -lt ${BOOTS:-1} ] || break
 BOOTN=\$((BOOTN + 1))
@@ -301,6 +319,7 @@ chmod +x "$D/run.sh"
 [ -n "${PROBE_EXTRA:-}" ] && cp "$PROBE_EXTRA" "$D/probe-extra.txt"
 [ -n "${HOST_SELFTEST+x}" ] && cp "$W/vinitroot/cohost-android" "$W/vinitroot/cohost-android-dyn" "$D/"
 [ -n "${CONSOLE_ECHO:-}" ] && cp "$W/console-echo" "$D/"
+[ -n "$VMNET" ] && cp "$VMNET" "$D/vmnet"
 # PROBE_EXTRA_<n>=<文件>：只在第 n 次开机时敲（配合 BOOTS=<次数> 测「刷入 → 重启」）
 for n in 1 2 3; do v="PROBE_EXTRA_$n"; [ -n "${!v:-}" ] && cp "${!v}" "$D/probe-extra-$n.txt"; done
 rm -f "$W/work.img" && mkfs.ext4 -q -d "$D" "$W/work.img" 6G
@@ -309,7 +328,7 @@ rm -f "$W/work.img" && mkfs.ext4 -q -d "$D" "$W/work.img" 6G
 R="$W/hostroot"; rm -rf "$R" && mkdir -p "$R/bin" "$R/lib"
 cp "$BB" "$R/bin/busybox"
 cp /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 /usr/aarch64-linux-gnu/lib/libc.so.6 /usr/aarch64-linux-gnu/lib/libgcc_s.so.1 "$R/lib/"  # UML glibc 版是动态链接
-for a in sh mount mkdir sleep cat echo poweroff sync ifconfig od dd head tr ps grep wc sed awk ls mkfifo rm; do ln -sf busybox "$R/bin/$a"; done
+for a in sh mount mkdir sleep cat echo poweroff sync ifconfig od dd head tail tr ps grep wc sed awk ls mkfifo rm; do ln -sf busybox "$R/bin/$a"; done
 cat > "$R/init" <<'INIT'
 #!/bin/sh
 mkdir -p /proc /sys /dev /w /tmp
