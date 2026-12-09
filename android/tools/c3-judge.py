@@ -38,6 +38,9 @@
     等了多久（毫秒）、liblog 记的丢失行数（logdrop）、各缓冲区的行数（logbuf）、events 里最多的 tag（logev）、
     logd 各线程的状态（logdtask）和 main 最新一行（loglast）只报不判：同一时段的经典和同址开机，events 的行数
     就差一倍多（R2c run-5/6），行数比不出 logd 坏没坏
+  - R3：cohost= 的每一项（目录除外）都得换过去过（控制台的「runs co-hosted」行，或 /proc/cohost 的任务）；
+    NIC=1 时 ping 网关一个都没回来、参照里回来过的算差别；GFX=1 时 goldfish pipe 的收消息数（rx）在采样里
+    （中间截一次屏）没往前走、参照里走了的算差别。早采样时前两条只提一句
 探针等的属性和参照不一样（比如等 servicemanager、参照等 zygote）时是「早采样」：参照有、这次还没起来的
 服务和里程碑、service list 只提一句，不算差别。
 里程碑的耗时比（这次 / 参照平均）只报告，不判；前 20 秒的经典开机之间就能差 27%（0046），所以比值的中位数从 ueventd 起算。
@@ -69,6 +72,7 @@ SVC_CRASH = re.compile(r"init: Service '([^']+)' \(pid [0-9]+\) received signal 
 SVC_EXIT = re.compile(r"init: Service '([^']+)' \(pid [0-9]+\) exited with status ([0-9]+)")
 SVC_START = re.compile(r"init: starting service '([^']+)'\.\.\.")
 HOSTLINE = re.compile(r"HOST: t2-host (.*)")
+COHOSTED = re.compile(r"cohost: pid [0-9]+ \((.+?)\) runs co-hosted in host pid")
 WORST = {"ok": 0, "WRONG": 1, "HANG": 2, "FAIL": 3}
 
 
@@ -182,6 +186,11 @@ def parse(log, out, patfile, meta):
                 sig = signature(line)
                 s["lines"][cls].setdefault(sig, line.strip()[:300])
                 break
+        # 「cohost: pid N (comm) runs co-hosted in host pid M」：cohost= 换过去的程序（R3：按名字、目录给的也认得出）
+        mc = COHOSTED.search(line)
+        if mc and not dup:
+            s.setdefault("cohosted", {})
+            s["cohosted"][mc.group(1)] = s["cohosted"].get(mc.group(1), 0) + 1
         m = SVC_CRASH.search(line)
         if m and m.group(2) not in ("9", "15"):
             crash_svc.add(m.group(1))
@@ -260,6 +269,24 @@ def parse(log, out, patfile, meta):
             s.setdefault("steps", []).append(v)
         elif k == "gc":
             s["gc"] = v[:200]
+        elif k == "gfpipe":
+            # 「gfpipe start|end rx N wake N read N tx N」：goldfish pipe 各方向处理过的消息数（/proc/gfpipe_stats，R3）
+            a = v.split()
+            if a and a[0] in ("start", "end"):
+                s.setdefault("gfpipe", {})[a[0]] = {a[i]: int(a[i + 1]) for i in range(1, len(a) - 1, 2)
+                                                    if a[i + 1].isdigit()}
+        elif k == "netping":
+            # ping 网关的结果（NIC=1，R3）：「3 packets transmitted, 3 received, 0% packet loss, time … rtt …」
+            mp = re.search(r"([0-9]+) packets transmitted, ([0-9]+) (?:packets )?received", v)
+            s["netping"] = [int(mp.group(1)), int(mp.group(2))] if mp else [0, 0]
+            s["netping_line"] = v[:200]
+        elif k in ("netaddr", "screencap"):
+            s[k] = v[:200]
+        elif k == "netdev":
+            # /proc/net/dev 的 eth1 行：收包数是第 2 列、发包数第 10 列
+            a = v.replace(":", " ").split()
+            if len(a) >= 12 and a[0] in ("start", "end") and a[1] == "eth1":
+                s.setdefault("netdev", {})[a[0]] = [int(a[3]), int(a[11])]
     s["crash_exe"] = sorted(crash_exe)
     # 同一次崩溃 init 记服务名、logcat -b crash 记程序路径：pid 对得上的，程序换成服务名，比的时候算一个
     s["crashes"] = sorted(crash_svc | {crash_map.get(e, e) for e in crash_exe})
@@ -600,8 +627,47 @@ def compare(run, refs):
     if run["probe_complete"]:
         comms = {t.split()[-1] for t in tasks}
         for want in (m.get("cohost") or "").split(","):
-            if want.startswith("/") and want.rsplit("/", 1)[-1][:15] not in comms:
+            if want.startswith("/") and not want.endswith("/") and want.rsplit("/", 1)[-1][:15] not in comms:
                 diffs.append(f"/proc/cohost does not list {want}")
+    # R3：cohost= 的每一项（目录除外）都得换过去过：有它的「runs co-hosted」行，或在 /proc/cohost 的任务里
+    # （一次性的程序采样时已经退了，像 bpfloader，只有那一行）。早采样时还没起的只提一句
+    ch = run.get("cohosted") or {}
+    if ch:
+        rep.append(f"  switched to co-hosted: {sum(ch.values())} execs, " +
+                   ", ".join(f"{c} {n}" if n > 1 else c for c, n in sorted(ch.items())))
+    if run["probe_complete"]:
+        comms = {t.split()[-1] for t in tasks}
+        for want in (m.get("cohost") or "").split(","):
+            if not want or want in ("off", "all", "init") or want.endswith("/"):
+                continue
+            c = want.rsplit("/", 1)[-1][:15]
+            if c not in ch and c not in comms:
+                (rep.append if early else diffs.append)(
+                    f"{'  ' if early else ''}cohost= names {want}, but it never ran co-hosted"
+                    + (" (early probe)" if early else ""))
+    # R3：网卡和 goldfish pipe（NIC=1 / GFX=1 的开机才有这几行）。ping 网关：参照里通过、这次一个都没回来是差别
+    # （早采样时 system_server 还没给 eth1 地址，只提一句）。pipe 的收消息数在采样里得往前走（中间截了一次屏）
+    if run.get("netping") is not None:
+        rp = [r["netping"][1] for r in refs if r.get("netping") is not None]
+        rep.append(f"  ping gateway: {run['netping'][1]}/{run['netping'][0]} back"
+                   + (f" (refs {'/'.join(map(str, rp))})" if rp else "") + f"; eth1 {run.get('netaddr') or '-'}")
+        if run["netping"][1] == 0 and any(x > 0 for x in rp):
+            (rep.append if early else diffs.append)(
+                f"{'  ' if early else ''}ping to the gateway got no reply, refs did ({run.get('netping_line') or ''})")
+    if run.get("netdev"):
+        rep.append("  eth1 packets rx/tx: " + ", ".join(f"{k} {v[0]}/{v[1]}" for k, v in run["netdev"].items()))
+    if run.get("screencap"):
+        rep.append(f"  screencap {run['screencap']}")
+    gp = run.get("gfpipe") or {}
+    if gp.get("start") is not None and gp.get("end") is not None:
+        adv = {k: gp["end"].get(k, 0) - gp["start"].get(k, 0) for k in gp["end"]}
+        rep.append("  goldfish pipe msgs at end (+during probe): " +
+                   " ".join(f"{k} {gp['end'][k]} (+{adv[k]})" for k in gp["end"]))
+        radv = [r["gfpipe"]["end"].get("rx", 0) - r["gfpipe"]["start"].get("rx", 0)
+                for r in refs if (r.get("gfpipe") or {}).get("start") is not None
+                and (r.get("gfpipe") or {}).get("end") is not None]
+        if adv.get("rx", 0) <= 0 and any(x > 0 for x in radv):
+            diffs.append(f"goldfish pipe rx did not advance during the probe, refs +{'/+'.join(map(str, radv))}")
     if run["host_last"]:
         h = run["host_last"]
         rep.append("  host (last): " + " ".join(f"{k} {v}" for k, v in h.items()))

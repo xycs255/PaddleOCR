@@ -21,6 +21,8 @@
 #   WATCHDOG=<秒>         cohost_watchdog=，默认 60，0 = 不开。参照和这次用同一个值
 #   HOST_PROBE=<秒>       外层系统里每隔多久数一次借用进程的开销，默认 60（qemu-test.sh）
 #   GFX=1                 在云端主机上起渲染器（qemu-test.sh 的 GFX）；不能和 CKPT 一起用
+#   NIC=1                 虚拟机网卡（qemu-test.sh 的 NIC：外层系统里的 vmnet，网关 NETGW，默认 192.168.127.1）。
+#                         探针 ping 网关（netping）、记 eth1 的地址和收发计数（netaddr、netdev）；参照目录多一段 -nic（R3）
 #   要等 sys.boot_completed=1 的经典开机（CloudBC）：GFX=1 WAIT_PROP=sys.boot_completed=1，额外内核参数 time_dilate=10。
 #                         探针里的等待和超时（WAIT_MAX、SETTLE、logcat/lshal 的 timeout）都按客户机的时间算，
 #                         time_dilate=10 时在主机上是 10 倍长
@@ -57,6 +59,8 @@ mkdir -p "$OUT"
 md5=$(md5sum "$KERNEL" | cut -c1-12)
 # 带渲染器（GFX / GFX_SOCK）或 time_dilate= 的开机和不带的不是一回事，参照分开放：<md5>-n<ncpus>[-gfx][-d<n>]（CloudBC）
 rs=; { [ -n "${GFX:-}" ] || [ -n "${GFX_SOCK:-}" ]; } && rs=-gfx
+# NIC=1（网卡，R3）的开机也和不带的分开放：安卓多了 eth1 和以太网那套服务
+[ -n "${NIC:-}" ] && rs="$rs-nic"
 td=$(printf '%s\n' "$@" | sed -n 's/^time_dilate=\([0-9]*\)$/\1/p' | tail -n 1)
 [ -n "$td" ] && [ "$td" != 1 ] && rs="$rs-d$td"
 REFDIR="${REFDIR:-$W/c3-ref/$md5-n$NCPUS$rs}"
@@ -110,6 +114,7 @@ KPAT=$( { grep -v '^#' "$PAT" | grep . | cut -f2
   echo 'init: starting service .'
   echo "init: Service .* (received signal|exited with status)"; } | bracket | paste -sd'|')
 prop=${WAIT_PROP%%=*} val=${WAIT_PROP#*=}
+NETGW="${NETGW:-192.168.127.1}"
 P="$OUT/$name.probe"
 cat > "$P" <<EOF
 t2c() {
@@ -122,6 +127,15 @@ echo "uptime \$(cut -d' ' -f1 /proc/uptime)"
 getprop | sed -n 's/^\[init\.svc\.\(.*\)\]: \[\(.*\)\]\$/svc \1 \2/p'
 echo "procs \$(ls -d /proc/[0-9]* | wc -l) threads \$(ls -d /proc/[0-9]*/task/[0-9]* | wc -l)"
 up() { cut -d' ' -f1 /proc/uptime | tr -d .; }
+gfp() { sed -n -E 's/^(rx|wake|read|tx): ([0-9]+),.*/\1 \2/p' /proc/gfpipe_stats 2>/dev/null | tr '\n' ' '; }
+echo "gfpipe start \$(gfp)"
+echo "netaddr \$(ip -4 -o addr show eth1 2>&1 | head -n 1)"
+echo "netdev start \$(grep 'eth1:' /proc/net/dev)"
+echo "netping \$(timeout 120 ping -c 3 -w 60 $NETGW 2>&1 | grep -E 'transmitted|rtt' | tr '\n' ' ')"
+a=\$(up)
+timeout 300 screencap -p /data/local/tmp/t2-cap.png > /dev/null 2>&1; e=\$?
+echo "screencap rc \$e bytes \$(wc -c < /data/local/tmp/t2-cap.png 2>/dev/null) \$(( (\$(up) - a) * 10 )) ms"
+rm -f /data/local/tmp/t2-cap.png
 logd_state() {
 for t in /proc/\$(pidof logd)/task/*; do echo "logdtask \$1 \$(cat \$t/comm) \$(cut -d' ' -f3 \$t/stat) \$(cat \$t/wchan 2>/dev/null)"; done
 a=\$(up)
@@ -186,6 +200,8 @@ timeout 120 logcat -d -b crash | sed -n 's/.*pid: \([0-9]*\),.*>>> \([^ ]*\) <<<
 echo "step crash \$((\$(cut -d. -f1 /proc/uptime) - t0))"
 z=\$(pidof zygote64)
 [ -n "\$z" ] && timeout 60 logcat -d -b main --pid=\$z | grep -m1 -i collector | sed 's/^/gc /'
+echo "gfpipe end \$(gfp)"
+echo "netdev end \$(grep 'eth1:' /proc/net/dev)"
 getprop | sed -n 's/^\[init\.svc\.\(.*\)\]: \[\(.*\)\]\$/svcend \1 \2/p'
 echo "uptimeend \$(cut -d' ' -f1 /proc/uptime)"
 echo "collect \$((\$(cut -d. -f1 /proc/uptime) - t0)) s"
