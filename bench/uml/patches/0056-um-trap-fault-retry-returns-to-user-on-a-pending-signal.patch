@@ -1,0 +1,120 @@
+Subject: [PATCH] um/trap: a fault retry returns to user on a pending signal
+
+handle_page_fault() retried every VM_FAULT_RETRY in the kernel, and only
+a fatal signal stopped it. A fault gives up with VM_FAULT_RETRY, the mmap
+lock dropped, when a signal is pending in an interruptible wait: above
+all handle_userfault(), which FAULT_FLAG_INTERRUPTIBLE (part of
+FAULT_FLAG_DEFAULT) lets out for any signal. So a thread blocked in a
+userfault that got a signal spun in the kernel until the fault was
+resolved: its handler ran only after UFFDIO_COPY, and a userfault nobody
+resolves never let a non-fatal signal in (C3 syscalls#4; ART's
+compacting GC uses userfaultfd). The T3 uffd-signal item
+failed in both modes ('handler ran 0 times while blocked').
+
+- Do what every arch does (fault_signal_pending()): a user fault that
+  gave up for a pending signal returns 0, nothing mapped; the way out
+  (interrupt_end(), user_exit() in co-hosted mode) delivers the signal,
+  and the access faults again after the handler. A fatal signal ends
+  user faults the same way instead of with a SIGSEGV for a dying task.
+  A kernel fault (uaccess) still stops only for a fatal signal and takes
+  the exception fixup.
+- The co-hosted fault path (cohost_exec_fault()) needs no branch of its
+  own: with the 0 the resync and the sync map nothing new, and before
+  this a fatal one would have turned into a guest SIGSEGV.
+- /proc/cohost gets 'fault_signal_returns N', both modes: the T3 item
+
+diff --git a/arch/um/kernel/trap.c b/arch/um/kernel/trap.c
+--- a/arch/um/kernel/trap.c
++++ b/arch/um/kernel/trap.c
+@@ -13,6 +13,7 @@
+ #include <linux/sched/debug.h>
+ #include <asm/current.h>
+ #include <asm/tlbflush.h>
++#include <asm/cohost.h>
+ #include <arch.h>
+ #include <as-layout.h>
+ #include <kern_util.h>
+@@ -394,9 +395,13 @@
+ 	return true;
+ }
+ 
++/* user faults that went back to user mode for a signal: /proc/cohost */
++atomic_long_t um_fault_signal_returns;
++
+ /*
+  * Note this is constrained to return 0, -EFAULT, -EACCES, -ENOMEM by
+- * segv().
++ * segv(). 0 also for a user fault that gave up for a signal: nothing is
++ * mapped, and the access faults again once the signal is handled.
+  */
+ int handle_page_fault(unsigned long address, unsigned long ip,
+ 		      int is_write, int is_user, int *code_out)
+@@ -440,8 +445,28 @@
+ 
+ 		fault = handle_mm_fault(vma, address, flags, NULL);
+ 
+-		if ((fault & VM_FAULT_RETRY) && fatal_signal_pending(current))
++		/*
++		 * The fault gave up for a signal, the mmap lock already
++		 * dropped (VM_FAULT_RETRY): a userfaultfd wait, or a killable
++		 * page lock. A user fault goes back to user mode, as every
++		 * arch does it (fault_signal_pending()): the way out delivers
++		 * the signal and the access faults again afterwards. Retrying
++		 * here instead spins in the kernel until the fault is
++		 * resolved -- the handler of a thread blocked in a userfault
++		 * would run only after UFFDIO_COPY, and a fault nobody
++		 * resolves would never let a non-fatal signal in. A kernel
++		 * fault (uaccess) stops only for a fatal signal, and takes
++		 * the exception fixup.
++		 */
++		if ((fault & VM_FAULT_RETRY) &&
++		    (fatal_signal_pending(current) ||
++		     (is_user && signal_pending(current)))) {
++			if (is_user) {
++				atomic_long_inc(&um_fault_signal_returns);
++				err = 0;
++			}
+ 			goto out_nosemaphore;
++		}
+ 
+ 		/* The fault is fully completed (including releasing mmap lock) */
+ 		if (fault & VM_FAULT_COMPLETED)
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -373,6 +373,14 @@
+ 			cohost_guest_signal(SIGSEGV, code, addr, ip);
+ 		return 0;
+ 	}
++	/*
++	 * 0 also when the fault gave up for a signal (handle_page_fault()):
++	 * the PTE is mostly still none and the resync and the sync map
++	 * nothing new (or the page another thread put there meanwhile), and
++	 * the way out (user_exit) delivers the signal; the guest's access
++	 * faults again after its handler. An error here instead would turn
++	 * a userfault interrupted by a signal into a SIGSEGV.
++	 */
+ 	CXT("cx fault resolved", current->mm->context.sync_tlb_range_from,
+ 	    current->mm->context.sync_tlb_range_to);
+ 	cohost_resync_page(current->mm, addr);
+@@ -753,6 +761,9 @@
+ 		   READ_ONCE(um_kvm_resync_races));
+ 	seq_printf(m, "%slost %d early %d\n", prefix, atomic_read(&cohost_stat_lost),
+ 		   atomic_read(&cohost_stat_early));
++	/* 0056, both modes: a userfault wait that a signal interrupted, mostly */
++	seq_printf(m, "%sfault_signal_returns %ld\n", prefix,
++		   atomic_long_read(&um_fault_signal_returns));
+ 	/*
+ 	 * 0055: IRQ signals that waited -- for a borrower to give back
+ 	 * CPU 0 (lent; forwarded: IPIs that sent them to it instead), or
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -131,4 +131,7 @@
+ #define COHOST_REBOOT_RESTART	2
+ extern void __noreturn cohost_reboot_forward(int mode);
+ 
++/* 0056: user faults that gave up for a signal and went back to user (trap.c) */
++extern atomic_long_t um_fault_signal_returns;
++
+ #endif

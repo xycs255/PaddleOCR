@@ -919,6 +919,16 @@ handle_page_fault (trap.c ~440-461) gets the generic fault_signal_pending(fault,
 - Risk: Low to medium. This is the generic path, so a classic regression is possible. T2 runs a classic-vs-classic pair up to zygote.
 - Test: The T3 uffd items move from expected-fail to ok: a SIGUSR1 sent to a thread blocked in a userfault is delivered once, and the data is correct after UFFDIO_COPY. Before the fix, the thread spins and the 0045 watchdog or the hung-task detector catches it. The classic pair boot is unchanged.
 
+- Done (patch and cloud tests; the classic T2 check follows in part 2): 0056 as planned. handle_page_fault() (trap.c): a fault that returned VM_FAULT_RETRY with a fatal signal pending, or a user fault with any signal pending, stops retrying; a user fault returns 0 (nothing mapped; interrupt_end(), or user_exit() in co-hosted mode, delivers the signal and the access faults again after the handler), a kernel fault keeps the old -EFAULT and the exception fixup, and a non-fatal signal does not stop a kernel fault (the generic fault_signal_pending() rule). Deviations:
+  - cohost_exec_fault() needs no branch of its own: with the 0 its page resync and the sync map nothing new (or the page another thread put there meanwhile). Only a comment there; before, a user fault abandoned for a fatal signal returned -EFAULT, which in co-hosted mode became a guest SIGSEGV (and in classic a SIGSEGV for a dying task).
+  - New /proc/cohost line 'fault_signal_returns N' (both modes; a rare-path atomic in trap.c, declared in asm/cohost.h). T3's uffd-signal item reads it before and after and, in UML, fails unless it rose: the pass must come from this path. The item's XF_UML flag is gone (the XF_UML class is now empty), so it must pass on the host and in both modes.
+  - Not run: a negative control on the old kernel. The failure before the fix is the one every T3 run since T3 logged ('handler ran 0 times while blocked (1 after the copy)').
+  - check-host-syscalls.sh not run: the patch changes no host-side (os-Linux) code.
+  - Kernel 0d45f052ae3d (build.sh glibc reapplies every patch, 28 warnings, none in the changed files).
+  - T3 (vm.cohost_selftest=/cohost-android, cohost=off) at ncpus 2, classic: static and dynamic 26 ok, 0 failed, xfail {} (before: 25 ok, xfail {uffd-signal}). Host (HOST_SELFTEST=uffd-signal): ok.
+  - R1 (a) (cohost_watchdog=30 cohost_fd_test=1 cohost_kvm_test=1 cohost=/cohost-hello) at ncpus 2 (229 s) and 4 (230 s; the host was slower than for 0055's 141 and 135 s): ok. T3 static and dynamic co-hosted 26 ok, 0 failed, xfail {}; kvm lap and tag 'read gen 2 (ok, page unmapped)', kproc 8/8; C3.fd ok; irq ok (x1.05, x1.30); 33 checks 0 failed; ptrace ok; selftest exit 42; 0 physmem mappers.
+  - Regression stress (cohost_test=20, ncpus 2 and 4): 2 ok of 2 (604 s, 446 s), exit 42, C1.8b 0 lost, C2 and ptrace ok.
+
 ### 0057-um-cohost-user-shootdown-by-host-signal-to-the-home (~160 lines)
 
 The smp_call_function in um_cohost_flush_user (tlb.c:442-465), and its silent drop when IRQs are off (:459-462), are replaced by a direct host shootdown:

@@ -54,7 +54,7 @@
 #include <linux/android/binder.h>
 
 #define PG 4096UL
-#define XF_UML 1		/* fails in UML (both modes) until 0056 */
+#define XF_UML 1		/* fails in UML (both modes); none since 0056 (uffd-signal) */
 /*
  * May fail in classic UML: a process spinning in user mode on another CPU
  * keeps its stub's old mapping of a page another process changed until
@@ -1267,14 +1267,33 @@ static void on_usr1(int sig)
 /*
  * A thread blocked in a userfault takes a signal: the fault returns to
  * user, the handler runs once, the access faults again and waits for the
- * copy. Before 0056, UML retries the fault in the kernel with the signal
- * pending: the handler runs only after the copy.
+ * copy. Before 0056, UML retried the fault in the kernel with the signal
+ * pending: the handler ran only after the copy ('ran 0 times while
+ * blocked'). Must pass on the host and in both UML modes.
  */
+/* /proc/cohost "fault_signal_returns N" (0056), -1 where there is none: the host, older kernels */
+static long fault_signal_returns(void)
+{
+	char line[160];
+	long v = -1;
+	FILE *f;
+
+	snprintf(line, sizeof(line), "%s/cohost", proc_root);
+	f = fopen(line, "r");
+	while (f && fgets(line, sizeof(line), f))
+		if (sscanf(line, "fault_signal_returns %ld", &v) == 1)
+			break;
+	if (f)
+		fclose(f);
+	return v;
+}
+
 static int it_uffd_signal(void)
 {
 	struct sigaction sa = { .sa_handler = on_usr1 };
 	char *a = map_anon(PG);
 	int fd = uffd_open(0, NULL), e, before;
+	long ret0 = fault_signal_returns(), ret1;
 	pthread_t t;
 
 	if (fd < 0)
@@ -1299,6 +1318,10 @@ static int it_uffd_signal(void)
 		return fail("read %#x after the copy", uf_val);
 	if (before != 1)
 		return fail("handler ran %d times while blocked (%d after the copy)", before, uf_sigs);
+	/* in UML: the fault went back to user through the 0056 path, not some other way */
+	ret1 = fault_signal_returns();
+	if (ret0 >= 0 && ret1 <= ret0)
+		return fail("/proc/cohost fault_signal_returns %ld -> %ld", ret0, ret1);
 	return uf_sigs == 1 ? 0 : fail("handler ran %d times", uf_sigs);
 }
 
@@ -1426,7 +1449,7 @@ static const struct item {
 	{ "free-sibling", it_free_sibling, 0, 5 }, { "mprotect-4g", it_mprotect_4g, 0, 1 },
 	{ "fixed-noreplace", it_fixed_noreplace, 0, 1 }, { "uffd-copy", it_uffd_copy, 0, 1 },
 	{ "uffd-sigbus", it_uffd_sigbus, 0, 1 }, { "uffd-dontunmap", it_uffd_dontunmap, 0, 1 },
-	{ "uffd-signal", it_uffd_signal, XF_UML, 1 }, { "clone3-pidfd", it_clone3_pidfd, 0, 1 },
+	{ "uffd-signal", it_uffd_signal, 0, 1 }, { "clone3-pidfd", it_clone3_pidfd, 0, 1 },
 	{ "membarrier", it_membarrier, 0, 1 }, { "main-exit", it_main_exit, 0, 1 },
 };
 #define NITEMS (sizeof(items) / sizeof(items[0]))
