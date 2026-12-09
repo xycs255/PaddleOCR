@@ -26,7 +26,8 @@
     算参照的日志停得早，只提一句；参照采样时在跑、采样结束时停了的算一次性服务，Rfix）；起的次数不能比每份参照都多
     （崩过的、参照里就重启过的服务只提一句；init 的 exec 一次性命令参照也跑过的，多跑几次只提一句）
   - service list（R2）：参照带名字时（R2b 以后的探针），每份带名字的参照都有、这次没有的名字算差别，不给余量
-    （Rfix），经典开机自己也会缺的名字（c3-late-names.txt）只提一句；没有名字的参照（R2a 那一对）还是比个数：
+    （Rfix），经典开机自己也会缺的名字（c3-late-names.txt）只提一句；采样正赶上崩溃循环的重启时，跟着重启的服务
+    （c3-name-owners.txt 写了归属、参照里也重启过、采样结束时在跑）的名字也只提一句（0055）；没有名字的参照（R2a 那一对）还是比个数：
     不能比每份都少 20% 以上（经典开机之间就差 12%）；hwservice list（R2b，lshal 数的 HIDL 服务）同样，
     只和有这一项的参照比。
     lshal 对 hwservicemanager 的 list 调用只等 500 ms，探针隔 10 秒重试，最多 5 次：重试过才成的只提一句
@@ -79,6 +80,21 @@ def load_late_names():
     except OSError:
         pass
     return names
+
+
+def load_name_owners():
+    """c3-name-owners.txt (0055): service / hwservice 名字 -> 注册它的 init 服务"""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c3-name-owners.txt")
+    owners = {}
+    try:
+        for line in open(path, encoding="utf-8"):
+            if line.strip() and not line.startswith("#"):
+                f = line.rstrip("\n").split("\t")
+                if len(f) >= 2:
+                    owners[f[0].strip()] = f[1].strip()
+    except OSError:
+        pass
+    return owners
 
 
 def load_patterns(path):
@@ -272,6 +288,8 @@ def first(d):
 
 def compare(run, refs):
     rep, diffs = [], []
+    # 采样那一刻正赶上崩溃循环里的重启的服务（0055：service list 的名字规则要用）
+    loop_window = []
     cls = run["class"]
     m = run["meta"]
     rep.append(f"run: cohost={m.get('cohost')} ncpus={m.get('ncpus')} class {cls}"
@@ -347,6 +365,7 @@ def compare(run, refs):
                 # stopping（Rfix）：init 按 onrestart 先停掉跟着重启的服务，停下来以前是 stopping，同一回事
                 notes.append(f"{svc}={st} at sample, {end} at probe end, started "
                              f"{run['starts'].get(svc, 0)} times, refs at most {most} (crash-loop restart)")
+                loop_window.append(svc)
                 continue
             if st == "running" and set(have) <= {"running"} | loop and most > 1:
                 # 反过来：这次在跑，参照采样那一刻正赶上崩溃循环里的重启（Rfix：经典参照 run-1 里 zygote 和
@@ -484,6 +503,22 @@ def compare(run, refs):
                     if slow:
                         rep.append(f"  {what}: lacks {len(slow)} name(s) classic boots also miss at times "
                                    f"(c3-late-names.txt): " + ", ".join(slow))
+                    # 0055：采样正赶上崩溃循环的重启（上面记成 crash-loop restart 的服务）时，跟着重启的服务
+                    # （参照里也起过不止一次、这次起的次数不比参照多、采样结束时在跑）注册的名字那一刻还没有，
+                    # 只是时间点不同（R3 0055 的同址开机：zygote 采样时 stopping，onrestart 连带停了 netd 和
+                    # vendor.audio-hal，正好少了它们的 5 个名字）。名字归谁在 c3-name-owners.txt；
+                    # 没写归属的名字、或者没赶上重启窗口，照样算差别
+                    owners = load_name_owners() if loop_window else {}
+                    def follower(o):
+                        most = max((r.get("starts", {}).get(o, 0) for r in refs), default=0)
+                        return most > 1 and run.get("starts", {}).get(o, 0) <= most and \
+                            run.get("svc_end", {}).get(o) in ("running", "restarting")
+                    inwin = [n for n in lack if n in owners and follower(owners[n])]
+                    lack = [n for n in lack if n not in inwin]
+                    if inwin:
+                        rep.append(f"  {what}: lacks {len(inwin)} name(s) of services in the crash-loop restart "
+                                   f"at the sample ({', '.join(loop_window)}; c3-name-owners.txt): "
+                                   + ", ".join(f"{n} ({owners[n]})" for n in inwin))
                     if lack:
                         diffs.append(f"{what} lacks {len(lack)} name(s) every ref has: " + ", ".join(lack[:12])
                                      + (" ..." if len(lack) > 12 else ""))

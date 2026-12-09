@@ -1,0 +1,16 @@
+# Which init service registers a service-list or hwservice-list name (0055).
+# c3-judge.py compare: when the probe's sample caught a crash-loop restart (a service judged 'crash-loop restart'
+# at the sample), a name every named reference has and the run lacks is only a note if its owner here restarts
+# in the references too (started more than once there, no more often in the run) and runs at the probe's end.
+# Without an owner here, or outside such a window, a missing name stays a difference.
+# Each line: name<Tab>owner service<Tab>how it is known. Add a name only with its owner checked in the image.
+netd	netd	netd's main publishes it; zygote's onrestart restarts netd (R3 0055 co-hosted run: netd restarting at the sample)
+android.system.net.netd.INetd/default	netd	netd's main publishes it next to netd
+dnsresolver	netd	netd loads libnetd_resolv, which publishes it
+mdns	netd	netd publishes the MDns service
+android.hardware.bluetooth.audio.IBluetoothAudioProviderFactory/default	vendor.audio-hal	android.hardware.audio.service (vendor/etc/init/android.hardware.audio.service.rc) loads android.hardware.bluetooth.audio-impl; audioserver's onrestart restarts it, and zygote's restarts audioserver
+media.camera	cameraserver	cameraserver publishes it; zygote's onrestart restarts cameraserver (classic ref 9c3e42397eed run-1 sampled without it, all 'running')
+android.frameworks.cameraservice.service.ICameraService/default	cameraserver	cameraserver publishes it next to media.camera
+media.player	media	the 'media' service (/system/bin/mediaserver) publishes it; zygote's onrestart restarts media
+media.resource_manager	media	mediaserver publishes it
+media.resource_observer	media	mediaserver publishes it
