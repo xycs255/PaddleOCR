@@ -935,6 +935,28 @@ handle_page_fault (trap.c ~440-461) gets the generic fault_signal_pending(fault,
     - Not judged, noted: the logcat line counts at the probe were lower than the refs' (events 191 against 4460/4058, main 1475 against 2667/5846); the boot was sampled later in its crash loop on a slower host, and logcat -d and the follower both read the marker (192 s and 204 s, refs 100-109 s and 80-88 s).
     - No own classic pair for 0d45f052ae3d: the next step's patches rebuild the kernel, and a pair is per md5. This run's summary is kept as c3-ref/0d45f052ae3d-n3/1209-0431-run-1.json.
 
+### Ckpt-long-cloud-boots-survive-container-restarts (android/tools; not a kernel patch)
+
+The cloud container is restarted without warning every 35 min to 3 h (4 times in 5 h during 0055-0056), and QEMU dies with it. A classic Android boot takes 50-110 min, and the R4/R5 boots will take longer, so they might never finish. This step adds opt-in checkpointing to the cloud runner.
+
+- qemu-test.sh CKPT=<minutes>:
+  - The work disk becomes a qcow2 overlay over the raw work.img. The raw image moves into CKPT_DIR (default .work/qemu/ckpt) as the base, and QEMU gets a QMP socket. The new tools/qemu-ckpt.py watches QEMU through it.
+  - Every N minutes it runs: stop; blockdev-snapshot-sync (the overlay is frozen, a new one takes the writes); migrate to `exec:lz4 -1` (RAM and device state, zero pages skipped); sync; write meta.tmp and rename it to meta; delete the older checkpoint's files; cont; block-commit the frozen layers into the base.
+  - The rename is the commit point, so only the newest complete checkpoint is kept: its mem file plus the frozen overlay chain. The block-commit cannot break it, because the base changes only under clusters that the frozen layer covers.
+  - Timeout: qemu-ckpt.py enforces TIMEOUT on run time (wall time minus the checkpoint pauses, plus what was used before a resume) and quits QEMU. coreutils timeout stays as a backstop at +1800 s.
+  - Normal end (guest power-off, STOP_AT, timeout): the overlays are committed into the base, which goes back to .work/qemu/work.img as before (CKPT_DISCARD=1 deletes it instead), and the dir is removed. If only QEMU was killed (SIGKILL), the checkpoint is kept and qemu-test.sh exits 75. If QEMU cannot start or the restore fails, it exits 1 and the dir is kept.
+  - Every checkpoint and resume adds a line to <log>.ckpt (not to the log itself, which c3-judge parses).
+  - qemu-test.sh refuses CKPT with GFX_SOCK: the host renderer and the socat connections of the guestfwd are outside QEMU, so they cannot be checkpointed.
+- RESUME=<dir> qemu-test.sh (no other arguments):
+  - It cuts the log back to its length at the checkpoint and appends to it from there.
+  - It creates a fresh overlay on top of the frozen chain, so the checkpoint itself is never written and the same checkpoint can be resumed again after another restart.
+  - It starts QEMU with the same machine arguments (saved in <dir>/params) plus -incoming "exec:lz4 -dc", and cont once the state is loaded. The timeout counts the run time already used.
+- c3-run.sh: CKPT passes through to qemu-test.sh. The runner's own variables go into <dir>/caller.c3-run, and RESUME=<dir> tools/c3-run.sh (no arguments) resumes QEMU and then judges as usual. In runs.log the seconds are run time (no pauses, no lost time), followed by 'ckpt C resumed R'. When qemu-test.sh exits 75, c3-run exits 75 without judging.
+- Guest time: the VM is stopped when it is saved, so QEMU's virtual clock (the arm generic timer counts it) is saved as an absolute value and continues after the restore. The outer Linux, UML and Android see continuous monotonic and realtime clocks, with no jump for UML or Android to tolerate. Their wall clock falls behind the real one by the pauses and the lost time. The outer Linux reads the RTC only at boot, and nothing in the guest compares against host time.
+- Done (part 1, tooling and short tests):
+  - R1 (a) (ncpus 2, cohost=/cohost-hello with all its items, vm.cohost_selftest poweroff) with CKPT=0.5: 8 checkpoints, each a pause of 1.6-2.5 s, 330-370 MB of non-zero RAM, 110-145 MB of lz4 file. Exit 42, 33 checks 0 failed, ptrace, kvm lap and C3.fd ok, 0 physmem mappers. The run's last checkpoint resumed by hand also reached exit 42, and the busybox suite that spanned the checkpoint timed 31.7 s against 31.1 s uninterrupted, so the guest clock did not jump.
+  - The same run killed with kill -9 (the run's process group, then QEMU and its timeout, which coreutils puts in a process group of its own) 12 s after its third checkpoint, then RESUME: the guest went on from 90 s of run time, 5 more checkpoints (the first with a chain of 2, then 1 again after the commit), exit 42, 33 checks 0 failed, ptrace, kvm lap and C3.fd ok, 0 physmem mappers.
+
 ### 0057-um-cohost-user-shootdown-by-host-signal-to-the-home (~160 lines)
 
 The smp_call_function in um_cohost_flush_user (tlb.c:442-465), and its silent drop when IRQs are off (:459-462), are replaced by a direct host shootdown:
@@ -1034,6 +1056,19 @@ Sizes the bionic per-thread TLS copy from the real sizeof(bionic_tls) of the NDK
 - With the phantom property unset, a co-hosted start is refused.
 - After Stop, the App's process list shows only the App.
 - The probe reports that clone with CLONE_FILES but not CLONE_VM, and rt_sigqueueinfo, are allowed.
+
+## Tools: long cloud boots and container restarts
+
+How a workflow step runs a long cloud boot (a classic reference, a c3-run Android run, R4/R5) so that a container restart costs at most a few minutes (Ckpt):
+- Start it with CKPT=10, detached, and write the command and the checkpoint dir into STATE.md:
+  `setsid nohup bash -c 'CKPT=10 tools/c3-run.sh <kernel> .work/img <out>; echo EXIT $? >> <file>' > <file> 2>&1 < /dev/null &`
+  Short boots (R1 (a), cohost-stress, T3) do not need it.
+- After a restart, look at the checkpoint with `python3 tools/qemu-ckpt.py info .work/qemu/ckpt`:
+  - If there is one, run the same detached command with `RESUME=.work/qemu/ckpt tools/c3-run.sh` (no other arguments; REFDIR, REF_MAX and KEEP come from the checkpoint). The run continues from the last checkpoint, at most CKPT minutes back, with the same log, the same timeout and the same judging.
+  - If there is none (killed before the first checkpoint), start the run again.
+- Another QEMU without CKPT may run while a checkpoint waits; a new CKPT run with the same CKPT_DIR deletes it. One checkpointed run per CKPT_DIR.
+- Disk: the dir holds the base (about 1.4 GB), the overlay chain and one lz4 mem file (sizes in the Ckpt section), plus a second mem file while a checkpoint is written. qemu-ckpt.py skips a checkpoint when fewer than 3 GB plus the last mem file are free. Delete an abandoned dir with `rm -rf .work/qemu/ckpt`.
+- Not with GFX_SOCK (qemu-test.sh refuses).
 
 ## Rollout milestones
 

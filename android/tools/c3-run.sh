@@ -20,6 +20,10 @@
 #   KEEP=1                通过的开机也留整份日志（默认只留摘要 .json 和报告 .txt）
 #   WATCHDOG=<秒>         cohost_watchdog=，默认 60，0 = 不开。参照和这次用同一个值
 #   HOST_PROBE=<秒>       外层系统里每隔多久数一次借用进程的开销，默认 60（qemu-test.sh）
+#   CKPT=<分钟>           每隔这么多分钟存一次档（qemu-test.sh 的 CKPT，存档在 CKPT_DIR，默认 .work/qemu/ckpt）：
+#                         容器重启后用 RESUME=<存档目录> tools/c3-run.sh（不带参数）接着跑，跑完照常判定。QEMU 被 kill -9
+#                         时退出码 75、存档留着。runs.log 的那一行多一段「ckpt <存了几次> resumed <接着跑了几次>」，秒数是
+#                         客户机真跑的时间（不算存档停的、容器重启丢掉的）
 #   HUNG=<秒>             hung task 检查的超时（sysctl.kernel.hung_task_timeout_secs=），默认 120，0 = 用内核自己的（20 秒）。
 #                         采样那 6-11 分钟里系统忙到经典开机也会有任务 D 状态等 20 秒以上，「blocked for more than」
 #                         按 HANG 算就把经典开机也判成卡住（R1-gate 审查第 11 条）。没有把这类行降成 WARN：真卡住 120 秒以上的还要报
@@ -31,9 +35,17 @@
 # 一次开机一共 20-27 分钟（R2b 的探针加了 lshal 以后 29-34 分钟；R2c 加了 logcat 那几步、主机又慢的时段，80-100 分钟：
 # 采样里一次 logcat -d 就要 50-80 秒，dmesg 那一步 15-30 分钟，经典和同址一样）。跑的时候别改这个脚本和 qemu-test.sh（bash 边跑边读脚本文件）。
 set -u
-KERNEL=$1 IMG=$2 OUT=$3; shift 3
 HERE="$(cd "$(dirname "$0")" && pwd)"
 W="${WORK:-$HERE/../.work}"
+# RESUME=<存档目录>：这次运行的变量（结果目录、名字、参照……）在存档目录的 caller.c3-run 里，接着跑 QEMU 后照常判定
+if [ -n "${RESUME:-}" ]; then
+CK=$(cd "$RESUME" && pwd) || exit 1
+. "$CK/caller.c3-run" || exit 1
+echo "$(date '+%m-%d %H:%M') $name: resumed from $CK ($(python3 -I "$HERE/qemu-ckpt.py" info "$CK"))"
+RESUME="$CK" "$HERE/qemu-test.sh" >> "$OUT/$name.qemu.out" 2>&1
+qrc=$?
+else
+KERNEL=$1 IMG=$2 OUT=$(realpath -m "$3"); shift 3
 COHOST="${COHOST:-off}" NCPUS="${NCPUS:-3}"
 WAIT_PROP="${WAIT_PROP:-init.svc.zygote=running}" WAIT_MAX="${WAIT_MAX:-900}" SETTLE="${SETTLE:-60}"
 PAT="$HERE/c3-patterns.txt"
@@ -187,11 +199,34 @@ SA='T2[|] end [0-9]'
 
 LOG="$OUT/$name.log"
 t0=$(date +%s)
+REF_MAX="${REF_MAX:-2}" KEEP="${KEEP:-}"
 echo "$(date '+%m-%d %H:%M') $name: cohost=$COHOST ncpus=$NCPUS kernel $md5 args '$EXTRA', probe after ${PROBE_START:-240} s waits for $WAIT_PROP"
-PROBE_EXTRA="$P" PROBE_START="${PROBE_START:-240}" PROBE_EVERY=99999 PROBE_ONLY_EXTRA=1 HOST_PROBE="${HOST_PROBE:-60}" \
+rm -f "$LOG.ckpt"
+if [ -n "${CKPT:-}" ]; then
+  # 判定要用的变量存进存档目录（qemu-test.sh 清存档目录时留着 caller.*），RESUME 时读回来
+  CK=$(realpath -m "${CKPT_DIR:-$W/qemu/ckpt}")
+  mkdir -p "$CK" && rm -f "$CK"/caller.*
+  declare -p KERNEL md5 OUT name LOG P PAT COHOST NCPUS EXTRA prop val REFDIR REF_MAX KEEP t0 > "$CK/caller.c3-run"
+  echo "checkpoint every $CKPT min in $CK; after a container restart: RESUME=$CK $0"
+fi
+CKPT_DISCARD=1 PROBE_EXTRA="$P" PROBE_START="${PROBE_START:-240}" PROBE_EVERY=99999 PROBE_ONLY_EXTRA=1 HOST_PROBE="${HOST_PROBE:-60}" \
   STOP_AT="$SA" "$HERE/qemu-test.sh" "$KERNEL" "$IMG" "$LOG" "${TIMEOUT:-9000}" \
   kimage=shared cohost_layout=1 cohost=$COHOST ncpus=$NCPUS printk.time=1 log_buf_len=4M $EXTRA > "$OUT/$name.qemu.out" 2>&1
+qrc=$?
+fi
+# QEMU 被 kill -9、存档留着（qemu-test.sh 退出码 75）：不判定，等 RESUME
+if [ $qrc = 75 ]; then
+  echo "$(date '+%m-%d %H:%M') $name: QEMU killed, checkpoint kept; continue with: RESUME=$CK $0"
+  exit 75
+fi
 t=$(( $(date +%s) - t0 ))
+ck=
+# 存过档的：秒数换成客户机真跑的时间（qemu-ckpt.py 最后一行 end run N s），再记存了几次、接着跑了几次
+if [ -f "$LOG.ckpt" ]; then
+  tr=$(sed -n 's/.* end run \([0-9]*\) s.*/\1/p' "$LOG.ckpt" | tail -n 1)
+  [ -n "$tr" ] && t=$tr
+  ck="ckpt $(grep -c ' ckpt [0-9]* ok ' "$LOG.ckpt") resumed $(grep -c ' resumed ckpt ' "$LOG.ckpt") "
+fi
 rm -f "$W/qemu/work.img"		# 1.4 GB 以上，下一次开机 qemu-test.sh 会重新做
 
 python3 -I "$HERE/c3-judge.py" parse "$LOG" "$OUT/$name.json" "$PAT" \
@@ -202,13 +237,13 @@ python3 -I "$HERE/c3-judge.py" compare "$OUT/$name.json" "${refs[@]}" > "$OUT/$n
 res=$(sed -n 's/^RESULT //p' "$OUT/$name.txt")
 verdict=${res##*| }
 # 经典开机：判为 ok（或还没有参照，自己的类别是 ok）就收进参照，凑够 REF_MAX 份
-if [ "$COHOST" = off ] && [ ${#refs[@]} -lt "${REF_MAX:-2}" ] && { [ "$verdict" = ok ] || [ "$verdict" = "ok (no reference)" ]; }; then
+if [ "$COHOST" = off ] && [ ${#refs[@]} -lt "$REF_MAX" ] && { [ "$verdict" = ok ] || [ "$verdict" = "ok (no reference)" ]; }; then
   mkdir -p "$REFDIR" && cp "$OUT/$name.json" "$REFDIR/$(date +%m%d-%H%M)-$name.json"
-  res="$res | added to reference ($(( ${#refs[@]} + 1 )) of ${REF_MAX:-2})"
+  res="$res | added to reference ($(( ${#refs[@]} + 1 )) of $REF_MAX)"
 fi
 grep -v '^RESULT ' "$OUT/$name.txt"
-[ "$verdict" = ok ] || [ "$verdict" = "ok (no reference)" ] && [ -z "${KEEP:-}" ] && rm -f "$LOG"
+[ "$verdict" = ok ] || [ "$verdict" = "ok (no reference)" ] && [ -z "$KEEP" ] && rm -f "$LOG"
 rm -f "$OUT/$name.qemu.out"
-line="$(date '+%m-%d %H:%M') $name cohost=$COHOST ncpus=$NCPUS ${t}s refs ${#refs[@]} | $res"
+line="$(date '+%m-%d %H:%M') $name cohost=$COHOST ncpus=$NCPUS ${t}s ${ck}refs ${#refs[@]} | $res"
 echo "$line" >> "$OUT/runs.log"
 echo "$line"

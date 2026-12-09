@@ -18,11 +18,85 @@
 #             「cohost-echo-back <n>」：cohost-hello 的 irq 项量控制台中断的来回，0055）
 #           HOST_PROBE=<秒>（每隔这么多秒在外层系统里数一次借用进程（子进程）的 VmPTE、RssShmem、线程、maps 行、fd，
 #             打一行「HOST: t2-host …」；c3-run.sh 用，见 T2）
+#           CKPT=<分钟>（存档：每隔这么多分钟把整个 QEMU 存一次档，容器重启后用 RESUME 接着跑；见 qemu-ckpt.py 开头。
+#             工作盘改成 qcow2 叠加层，放在 CKPT_DIR（默认 .work/qemu/ckpt）；QEMU 被 kill -9 时存档留着，脚本退出码 75。
+#             超时按客户机跑的时间算：存档停着的时间不算，接着跑时扣掉已经用掉的。和 GFX_SOCK 不能一起用（渲染器的状态存不下来）。
+#             CKPT_DISCARD=1：跑完不把工作盘还原成 .work/qemu/work.img，直接删（c3-run.sh 用）
+#           RESUME=<存档目录>（不带其他参数：从这个目录里最新的完整存档接着跑，日志接着写、超时扣掉用掉的时间）
 # 不开安卓、只跑一个测试程序：额外内核参数加 vm.cohost_selftest=/cohost-hello[,参数,…] vm.cohost_selftest_poweroff
 #   （vinit 在挂分区之前 fork + exec 它，打印「vinit: selftest exit N」后关机，见 vinit.c 的 selftest()）。
 # UML 退出后打印外层系统里还剩哪些进程、几个还映射着 UML 的物理内存（memfd uml-physmem）：应该是 0
 # 镜像目录里要有：system.img vendor.img product.img system_ext.img system_dlkm.img（lpunpack 拆出来的）
 set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+W="${WORK:-$HERE/../.work}/qemu"
+
+# 起 QEMU 并等它结束（新开机和 RESUME 共用）。CKPT 时旁边跑 qemu-ckpt.py：存档、按客户机时间管超时
+run_qemu() {
+  local args=(-M virt -cpu max,pauth-impdef=on -smp 4 -m 8192 -nographic
+    -kernel "$HOSTK" -initrd "$INITRD" -append "console=ttyAMA0 rdinit=/init quiet"
+    -drive "$DRIVE" "${NET[@]}")
+  local q h= rc=0 hrc=0 sock to=$TIMEOUT
+  if [ -n "${CKPT:-}" ]; then
+    sock=/tmp/qemu-ckpt-$$.qmp
+    args+=(-qmp "unix:$sock,server=on,wait=off")
+    [ -n "${CK_MEM:-}" ] && args+=(-incoming "exec:lz4 -dc '$CK_MEM'")
+    # 超时由 qemu-ckpt.py 按客户机跑的时间管；timeout 只兜底（它死了的话）
+    to=$(( TIMEOUT - ${CK_USED:-0} + 1800 ))
+  fi
+  if [ -n "${CK_MEM:-}" ]; then
+    timeout "$to" qemu-system-aarch64 "${args[@]}" >> "$LOG" 2>&1 &
+  else
+    timeout "$to" qemu-system-aarch64 "${args[@]}" > "$LOG" 2>&1 &
+  fi
+  q=$!
+  if [ -n "${CKPT:-}" ]; then
+    python3 -I "$HERE/qemu-ckpt.py" watch --qmp "$sock" --dir "$CK" --log "$LOG" \
+      --every "$(awk "BEGIN{print $CKPT * 60}")" --budget "$TIMEOUT" --used "${CK_USED:-0}" ${CK_MEM:+--incoming} &
+    h=$!
+  fi
+  # STOP_AT=<正则>：日志里一出现就关掉 QEMU（比如同址测试只看到 "Run /init" 为止，不用等安卓开完）
+  if [ -n "${STOP_AT:-}" ]; then
+    while kill -0 $q 2>/dev/null; do
+      # QEMU 可能在这 2 秒里自己退了（客户机关机），kill 失败不算错
+      if grep -aqE "$STOP_AT" "$LOG" 2>/dev/null; then sleep 2; kill $q 2>/dev/null || true; break; fi
+      sleep 2
+    done
+  fi
+  wait $q || rc=$?
+  echo "QEMU 结束"
+  [ -n "${CKPT:-}" ] || return 0
+  wait $h || hrc=$?
+  rm -f "$sock"
+  # QEMU 没起来或存档恢复不了（qemu-ckpt.py 退出码 2）：存档留着看原因，再 RESUME 多半也一样
+  if [ $hrc = 2 ]; then
+    echo "QEMU 没起来或存档恢复失败（原因见上面和 $LOG.ckpt），存档目录留着：$CK"
+    exit 1
+  fi
+  # QEMU 被 kill -9（容器重启时整组都死，到不了这里；只死了 QEMU 时到这里），或存档程序出错：存档留着
+  if [ $rc = 137 ] || [ $hrc != 0 ]; then
+    python3 -I "$HERE/qemu-ckpt.py" info "$CK" || true
+    echo "QEMU 退出 $rc，存档程序退出 $hrc：存档留在 $CK，接着跑：RESUME=$CK $0"
+    exit 75
+  fi
+  # 正常结束（包括超时、STOP_AT）：存档没用了。工作盘合回 raw 放回原处（和不存档时一样），或者直接删
+  python3 -I "$HERE/qemu-ckpt.py" finish --dir "$CK" ${CKPT_DISCARD:+--discard} --to "$W/work.img"
+}
+
+# RESUME=<存档目录>：从最新的完整存档接着跑（参数都在存档目录的 params 里）
+if [ -n "${RESUME:-}" ]; then
+  CK=$(cd "$RESUME" && pwd)
+  . "$CK/params"
+  INITRD="$CK/hostinitrd.gz"
+  # 赋值单独一行：prep-resume 失败时 set -e 在这里停（eval "$(…)" 会吞掉失败，变成不带 -incoming 重新开机）
+  v=$(python3 -I "$HERE/qemu-ckpt.py" prep-resume --dir "$CK" --log "$LOG")
+  eval "$v"
+  DRIVE="id=wd,file=$CK_ACTIVE,if=virtio,format=qcow2,cache=unsafe"
+  echo "接着跑存档 $CK_N（已用 ${CK_USED}s，超时 ${TIMEOUT}s），日志：$LOG"
+  run_qemu
+  exit 0
+fi
+
 KERNEL=$1 IMG=$2 LOG=$3 TIMEOUT=${4:-3000}; shift 4 || true
 EXTRA="$*"
 # GFX_SOCK=<vmgfx 的 unix socket>：虚拟机的 goldfish pipe 经 QEMU 网络转发到云端主机上的 vmgfx（gfxstream 渲染器）
@@ -32,8 +106,6 @@ if [ -n "$GFX_SOCK" ]; then
   NET=(-netdev "user,id=n0,restrict=on,guestfwd=tcp:10.0.2.100:7000-cmd:socat - UNIX-CONNECT:$GFX_SOCK" -device virtio-net-pci,netdev=n0)
   EXTRA="goldfish_pipe=tcp:10.0.2.100:7000 androidboot.opengles.version=196608 $EXTRA"
 fi
-HERE="$(cd "$(dirname "$0")" && pwd)"
-W="${WORK:-$HERE/../.work}/qemu"
 HOSTK="${HOST_KERNEL:-$W/vmlinuz}"
 BB="${BUSYBOX:-$HERE/../../bench/uml/.work/busybox}"
 mkdir -p "$W"
@@ -233,19 +305,23 @@ INIT
 chmod +x "$R/init"
 (cd "$R" && find . | cpio -o -H newc 2>/dev/null | gzip -1) > "$W/hostinitrd.gz"
 
-echo "开始 QEMU（超时 ${TIMEOUT}s），日志：$LOG"
-timeout "$TIMEOUT" qemu-system-aarch64 -M virt -cpu max,pauth-impdef=on -smp 4 -m 8192 -nographic \
-  -kernel "$HOSTK" -initrd "$W/hostinitrd.gz" -append "console=ttyAMA0 rdinit=/init quiet" \
-  -drive file="$W/work.img",if=virtio,format=raw,cache=unsafe \
-  "${NET[@]}" \
-  > "$LOG" 2>&1 &
-q=$!
-# STOP_AT=<正则>：日志里一出现就关掉 QEMU（比如同址测试只看到 "Run /init" 为止，不用等安卓开完）
-if [ -n "${STOP_AT:-}" ]; then
-  while kill -0 $q 2>/dev/null; do
-    if grep -aqE "$STOP_AT" "$LOG" 2>/dev/null; then sleep 2; kill $q 2>/dev/null; break; fi
-    sleep 2
-  done
+INITRD="$W/hostinitrd.gz"
+DRIVE="file=$W/work.img,if=virtio,format=raw,cache=unsafe"
+if [ -n "${CKPT:-}" ]; then
+  [ -z "$GFX_SOCK" ] || { echo "CKPT 和 GFX_SOCK 不能一起用：主机上渲染器的状态存不进存档"; exit 1; }
+  # 存档目录：raw 工作盘挪进来当底盘（同一个文件系统，mv 不拷），上面一层 qcow2；c3-run.sh 放的 caller.* 留着
+  CK=$(realpath -m "${CKPT_DIR:-$W/ckpt}")
+  mkdir -p "$CK"
+  find "$CK" -mindepth 1 -maxdepth 1 ! -name 'caller.*' -exec rm -rf {} +
+  mv "$W/work.img" "$CK/base.img"
+  cp "$W/hostinitrd.gz" "$CK/"
+  INITRD="$CK/hostinitrd.gz"
+  qemu-img create -q -f qcow2 -F raw -b "$CK/base.img" "$CK/ov-0.qcow2"
+  DRIVE="id=wd,file=$CK/ov-0.qcow2,if=virtio,format=qcow2,cache=unsafe"
+  LOG=$(realpath -m "$LOG") STOP_AT="${STOP_AT:-}"
+  rm -f "$LOG.ckpt"
+  declare -p LOG TIMEOUT STOP_AT HOSTK CKPT NET > "$CK/params"
+  echo "存档：每 ${CKPT} 分钟一次，存在 $CK"
 fi
-wait $q || true
-echo "QEMU 结束"
+echo "开始 QEMU（超时 ${TIMEOUT}s），日志：$LOG"
+run_qemu
