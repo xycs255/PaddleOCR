@@ -122,7 +122,15 @@ def parse(log, out, patfile, meta):
     for line in text.split("\n"):
         i = line.find(PROBE)
         if i >= 0:
-            probe.append(line[i + len(PROBE):].rstrip())
+            p = line[i + len(PROBE):]
+            # 外层系统的 HOST 行（qemu-test.sh 的 host_probe）和 UML 控制台共用一条串口，会插进一行探针输出的
+            # 末尾（Ckpt 的同期对照开机：「svcname android.hardware.power.IPower/defaultHOST: t2-host …」，
+            # 名字因此对不上，判成少了一个名字）：从 HOST: 切开，前面是探针行，后面归控制台
+            j = p.find("HOST: ")
+            if j >= 0:
+                console.append(p[j:])
+                p = p[:j]
+            probe.append(p.rstrip())
         else:
             console.append(line)
     # 探针跑完的标志：最后一行「end N」，N 是采样打出的行数（不算前面的 wait 行；行被别的输出插坏了就对不上）

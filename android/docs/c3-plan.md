@@ -953,9 +953,35 @@ The cloud container is restarted without warning every 35 min to 3 h (4 times in
   - It starts QEMU with the same machine arguments (saved in <dir>/params) plus -incoming "exec:lz4 -dc", and cont once the state is loaded. The timeout counts the run time already used.
 - c3-run.sh: CKPT passes through to qemu-test.sh. The runner's own variables go into <dir>/caller.c3-run, and RESUME=<dir> tools/c3-run.sh (no arguments) resumes QEMU and then judges as usual. In runs.log the seconds are run time (no pauses, no lost time), followed by 'ckpt C resumed R'. When qemu-test.sh exits 75, c3-run exits 75 without judging.
 - Guest time: the VM is stopped when it is saved, so QEMU's virtual clock (the arm generic timer counts it) is saved as an absolute value and continues after the restore. The outer Linux, UML and Android see continuous monotonic and realtime clocks, with no jump for UML or Android to tolerate. Their wall clock falls behind the real one by the pauses and the lost time. The outer Linux reads the RTC only at boot, and nothing in the guest compares against host time.
-- Done (part 1, tooling and short tests):
+- Done: CKPT and RESUME in qemu-test.sh and c3-run.sh, with the new tools/qemu-ckpt.py, as planned (part 1 the tooling and short tests, part 2 the classic Android verification). Deviations:
+  - -m stays 8192: a classic Android boot holds at most 1.6 GB of non-zero guest RAM (UML's 2 GB physmem is mostly untouched), zero pages cost nothing in the stream, and lz4 halves the rest. A smaller -m would save no disk and would change the machine the references were taken on.
+  - The verification boot is judged ok against a same-period uninterrupted classic boot, not against the reference pair alone (details below). Against the pair alone it is WRONG on 5 netd and vendor.audio-hal names, which is a slow-host effect that the control boot shows too.
+  - c3-judge fix: the outer system's 'HOST: t2-host' line shares the serial console with UML and can land at the end of a probe line. The control boot got 'svcname android.hardware.power.IPower/defaultHOST: t2-host ...' and was judged to lack that name. parse now cuts a probe line at 'HOST: ' and gives the rest to the console lines.
+  - c3-run.sh RESUME stops without judging when qemu-test.sh fails to resume (its exit code, reason in <name>.qemu.out and <log>.ckpt), because the log is then incomplete.
+- Part 1, tooling and short tests:
   - R1 (a) (ncpus 2, cohost=/cohost-hello with all its items, vm.cohost_selftest poweroff) with CKPT=0.5: 8 checkpoints, each a pause of 1.6-2.5 s, 330-370 MB of non-zero RAM, 110-145 MB of lz4 file. Exit 42, 33 checks 0 failed, ptrace, kvm lap and C3.fd ok, 0 physmem mappers. The run's last checkpoint resumed by hand also reached exit 42, and the busybox suite that spanned the checkpoint timed 31.7 s against 31.1 s uninterrupted, so the guest clock did not jump.
   - The same run killed with kill -9 (the run's process group, then QEMU and its timeout, which coreutils puts in a process group of its own) 12 s after its third checkpoint, then RESUME: the guest went on from 90 s of run time, 5 more checkpoints (the first with a chain of 2, then 1 again after the commit), exit 42, 33 checks 0 failed, ptrace, kvm lap and C3.fd ok, 0 physmem mappers.
+- Part 2, classic Android boot (kernel 0d45f052ae3d, ncpus 3, c3-run.sh CKPT=5 COHOST=off, REFDIR the 9c3e42397eed pair, REF_MAX=0):
+  - Two simulated container restarts (kill -9 of the runner's process group, QEMU and its timeout):
+    - The first came 148 s of run after checkpoint 2 (run 600 s), during post-fs-data before zygote.
+    - The second came 195 s after checkpoint 6 (run 1801 s), inside the probe's su sample.
+    - Each time, RESUME=.work/qemu/ckpt tools/c3-run.sh continued from the checkpoint, with the log cut back by 21.9 KB and then 1.6 KB.
+    - The run then went to the end: run time 7228 s, 24 checkpoints, runs.log '7228s ckpt 24 resumed 2'.
+  - Checkpoints: non-zero guest RAM 459 MB at 300 s, 1.0 GB at 600 s, at most 1.6 GB later. lz4 files 165-783 MB. Each pause took 2.3-9.3 s (migrate at most 8.5 s), 160 s for all 24. The dir held 2.3 GB at 600 s (base about 1.4 GB, overlays, one mem file).
+  - Clocks continue across both cuts: UML printk 588.18 -> 589.04 s at the first, the outer system's uptime in the HOST lines 1764 -> 1828 s (its usual 64 s step) at the second. The milestone ratio against the pair is the same before any checkpoint (ueventd x2.70 at 67 s) as after the two resumes (zygote x2.79, surfaceflinger x2.71), so neither the pauses nor the resumes slowed the guest.
+  - The host was slow, x2.69 against the pair (zygote at 1210 s against 418-450 s).
+  - Against the pair alone the judge says WRONG on one difference: the service list lacks netd's four names (netd, INetd/default, dnsresolver, mdns) and vendor.audio-hal's IBluetoothAudioProviderFactory/default. Every service state, the crash set (surfaceflinger, vendor.dlkm_loader, vendor.sensors-hal-multihal) and every milestone match.
+    - These are the names that 0055's co-hosted run and 0056's classic run also lacked on a slow host. There the sample caught zygote 'stopping', so the 0055 name-owner rule made them notes.
+    - In this run the sample saw everything 'running' while netd was in its own iptables-restore timeout crash loop: the probe's first logcat line is 'Netd: iptables-restore process 741 terminated status=15'.
+  - Same-period control: one classic boot of the same kernel without CKPT, started right after (zygote 1188 s, x2.67), 8216 s.
+    - Its service list has the same 49 names, missing the same 5. Its sample caught zygote and vendor.audio-hal 'stopping', so the 5 names are notes there.
+    - Against the pair it is WRONG as well: hwservicemanager's lshal list timed out on all 5 tries. It also lacked a name, which turned out to be the HOST-line merge fixed above.
+  - Verdicts with the fixed parser:
+    - Checkpointed run against the control: ok, diff 0, median ratio x1.00, milestones x0.84-1.06.
+    - Against the pair plus the control: ok, diff 0.
+    - Against 0056's uninterrupted classic boot of the same kernel (c3-ref/0d45f052ae3d-n3): ok, diff 0, x1.46.
+  - So a checkpointed boot that was killed twice and resumed cannot be told apart from an uninterrupted boot of the same period. On this slow host both differ from the faster-period pair in the same slow-host ways.
+  - The control is not kept as a reference (its lshal never answered). The next kernel rebuild takes a new pair anyway.
 
 ### 0057-um-cohost-user-shootdown-by-host-signal-to-the-home (~160 lines)
 
@@ -1067,7 +1093,8 @@ How a workflow step runs a long cloud boot (a classic reference, a c3-run Androi
   - If there is one, run the same detached command with `RESUME=.work/qemu/ckpt tools/c3-run.sh` (no other arguments; REFDIR, REF_MAX and KEEP come from the checkpoint). The run continues from the last checkpoint, at most CKPT minutes back, with the same log, the same timeout and the same judging.
   - If there is none (killed before the first checkpoint), start the run again.
 - Another QEMU without CKPT may run while a checkpoint waits; a new CKPT run with the same CKPT_DIR deletes it. One checkpointed run per CKPT_DIR.
-- Disk: the dir holds the base (about 1.4 GB), the overlay chain and one lz4 mem file (sizes in the Ckpt section), plus a second mem file while a checkpoint is written. qemu-ckpt.py skips a checkpoint when fewer than 3 GB plus the last mem file are free. Delete an abandoned dir with `rm -rf .work/qemu/ckpt`.
+- Cost: a pause of 2-9 s per checkpoint, which counts neither as run time nor in the guest's clocks. A container restart loses the run since the last checkpoint (up to CKPT minutes) plus the resume (a few seconds).
+- Disk: the dir holds the base (about 1.4 GB), the overlay chain and one lz4 mem file (up to about 0.8 GB for a classic Android boot), plus a second mem file while a checkpoint is written. qemu-ckpt.py skips a checkpoint when fewer than 3 GB plus the last mem file are free. Delete an abandoned dir with `rm -rf .work/qemu/ckpt`.
 - Not with GFX_SOCK (qemu-test.sh refuses).
 
 ## Rollout milestones

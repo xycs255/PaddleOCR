@@ -219,6 +219,11 @@ if [ $qrc = 75 ]; then
   echo "$(date '+%m-%d %H:%M') $name: QEMU killed, checkpoint kept; continue with: RESUME=$CK $0"
   exit 75
 fi
+# 接着跑没成（存档读不进来等，原因在 $name.qemu.out 和 $name.log.ckpt）：日志是半截的，不判定
+if [ -n "${RESUME:-}" ] && [ $qrc != 0 ]; then
+  echo "$(date '+%m-%d %H:%M') $name: resume failed (qemu-test.sh exit $qrc), see $OUT/$name.qemu.out and $LOG.ckpt"
+  exit $qrc
+fi
 t=$(( $(date +%s) - t0 ))
 ck=
 # 存过档的：秒数换成客户机真跑的时间（qemu-ckpt.py 最后一行 end run N s），再记存了几次、接着跑了几次
