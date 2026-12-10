@@ -7,3 +7,4 @@ storaged_pri	storaged: as above
 wifinl80211	wificond: restarted by surfaceflinger's crash loop (onrestart), re-registers each time; classic R2c run 6
 android.system.wifi.keystore@1.0::IKeystore/default	wificond: as above; classic R2b run 3
 android.hidl.base@1.0::IBase/default	wificond: hwservicemanager lists IKeystore/default's interface chain, IBase included; classic R2b run 3
+apexservice	apexd: a lazy AIDL service (AidlLazyServiceRegistrar); with no clients for a while after boot it takes the name back and then exits; classic 0057-58 run 2 (kernel 1f7ef4147859) sampled at 305 s, the name gone and apexd stopped by the end of the sample, run 1 at 235 s still had it
