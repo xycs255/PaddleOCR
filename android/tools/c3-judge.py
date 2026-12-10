@@ -216,8 +216,14 @@ def parse(log, out, patfile, meta):
             s["procs"] = v
         elif k in ("svclist", "hwlist"):
             s[k] = int(v) if v.isdigit() else None
-        elif k in ("svcname", "hwname"):
-            s[k + "s"].append(v)
+        elif k in ("svcname", "hwname", "svcnameend"):
+            s.setdefault(k + "s", []).append(v)
+        elif k == "svclistend":
+            s[k] = int(v) if v.isdigit() else None
+        elif k == "focus":
+            s[k] = v.strip()[:200]
+        elif k == "amev":
+            s.setdefault(k, []).append(v[:200])
         elif k in ("logmark", "logwatch"):
             # 「logmark <找到几行> <写后多少毫秒> ms …」；R2c 最早那版只有个数
             a = v.split()
@@ -557,6 +563,14 @@ def compare(run, refs):
                         rep.append(f"  {what}: lacks {len(inwin)} name(s) of services in the crash-loop restart "
                                    f"at the sample ({', '.join(loop_window)}; c3-name-owners.txt): "
                                    + ", ".join(f"{n} ({owners[n]})" for n in inwin))
+                    # R3：采样开头没有、采样结束时（service list 再列一次，svcnameend）有了的名字，和 svcend 的规则一样
+                    # 只是注册得晚，提一句；结束时还没有的照样算差别
+                    end = set(run.get("svcnameends") or []) if key == "svclist" else set()
+                    later = [n for n in lack if n in end]
+                    lack = [n for n in lack if n not in end]
+                    if later:
+                        rep.append(f"  {what}: {len(later)} name(s) every ref has were registered only during the "
+                                   f"sample (there at its end): " + ", ".join(later))
                     if lack:
                         diffs.append(f"{what} lacks {len(lack)} name(s) every ref has: " + ", ".join(lack[:12])
                                      + (" ..." if len(lack) > 12 else ""))
@@ -657,7 +671,13 @@ def compare(run, refs):
     if run.get("netdev"):
         rep.append("  eth1 packets rx/tx: " + ", ".join(f"{k} {v[0]}/{v[1]}" for k, v in run["netdev"].items()))
     if run.get("screencap"):
-        rep.append(f"  screencap {run['screencap']}")
+        rep.append(f"  screencap {run['screencap']}"
+                   + "".join(f"; ref {r['screencap']}" for r in refs if r.get("screencap")))
+    if run.get("focus") is not None:
+        rep.append(f"  focus at the end: {run['focus'] or '-'}"
+                   + "".join(f"; ref {r['focus'] or '-'}" for r in refs if r.get("focus") is not None))
+    for v in run.get("amev", []):
+        rep.append(f"  am event: {v}")
     gp = run.get("gfpipe") or {}
     if gp.get("start") is not None and gp.get("end") is not None:
         adv = {k: gp["end"].get(k, 0) - gp["start"].get(k, 0) for k in gp["end"]}

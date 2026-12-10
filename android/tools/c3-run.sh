@@ -134,7 +134,7 @@ echo "netdev start \$(grep 'eth1:' /proc/net/dev)"
 echo "netping \$(timeout 120 ping -c 3 -w 60 $NETGW 2>&1 | grep -E 'transmitted|rtt' | tr '\n' ' ')"
 a=\$(up)
 timeout 300 screencap -p /data/local/tmp/t2-cap.png > /dev/null 2>&1; e=\$?
-echo "screencap rc \$e bytes \$(wc -c < /data/local/tmp/t2-cap.png 2>/dev/null) \$(( (\$(up) - a) * 10 )) ms"
+echo "screencap rc \$e bytes \$(wc -c < /data/local/tmp/t2-cap.png 2>/dev/null) \$(( (\$(up) - a) * 10 )) ms md5 \$(md5sum < /data/local/tmp/t2-cap.png 2>/dev/null | cut -c1-12)"
 rm -f /data/local/tmp/t2-cap.png
 logd_state() {
 for t in /proc/\$(pidof logd)/task/*; do echo "logdtask \$1 \$(cat \$t/comm) \$(cut -d' ' -f3 \$t/stat) \$(cat \$t/wchan 2>/dev/null)"; done
@@ -201,6 +201,11 @@ echo "step crash \$((\$(cut -d. -f1 /proc/uptime) - t0))"
 z=\$(pidof zygote64)
 [ -n "\$z" ] && timeout 60 logcat -d -b main --pid=\$z | grep -m1 -i collector | sed 's/^/gc /'
 echo "gfpipe end \$(gfp)"
+l=\$(timeout 60 service list 2>/dev/null)
+echo "svclistend \$(printf '%s\n' "\$l" | sed -n 's/^Found \([0-9]*\) services.*/\1/p')"
+printf '%s\n' "\$l" | sed -n 's/^[0-9][0-9]*[[:space:]][[:space:]]*\([^:]*\):.*/svcnameend \1/p'
+echo "focus \$(timeout 120 dumpsys window displays 2>/dev/null | grep -m 1 mCurrentFocus)"
+timeout 60 logcat -d -b events 2>/dev/null | grep -E 'am_anr|am_crash|am_proc_died|am_process_start_timeout' | tail -n 8 | sed 's/^/amev /'
 echo "netdev end \$(grep 'eth1:' /proc/net/dev)"
 getprop | sed -n 's/^\[init\.svc\.\(.*\)\]: \[\(.*\)\]\$/svcend \1 \2/p'
 echo "uptimeend \$(cut -d' ' -f1 /proc/uptime)"
