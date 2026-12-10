@@ -24,6 +24,11 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <elf.h>
+#include <stddef.h>
+#include <linux/sched.h>	/* CLONE_*: <sched.h> has them only with _GNU_SOURCE */
+#include <sys/prctl.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 
 /*
  * C1.8b: fork, exec, exit. Every child is a task the kernel moves into a
@@ -1999,6 +2004,131 @@ static int irq_tests(int echo, int mib, int alone)
 }
 
 /*
+ * 0058: clone flags. In co-hosted mode a child that shares the mm without
+ * being a thread is made a fork (cohost_clone_flags(), kernel/cohost.c),
+ * inside clone and clone3 since 0058: the syscall-entry stop and seccomp
+ * see the flags the guest passed. Each in a child of its own:
+ *  - seccomp: a traced child with a filter that returns SECCOMP_RET_TRACE
+ *    for clone calls vfork(); its tracer must see CLONE_VM|CLONE_VFORK at
+ *    the syscall-entry stop and at the seccomp stop, and the vfork child
+ *    exits 5 (the parent waited for it).
+ *  - clone3: CLONE_VM|CLONE_VFORK with no stack returns a pid (ENOSYS
+ *    before 0058); the child exits 7 at once.
+ *  - spawn: bionic's posix_spawn (libc/bionic/spawn.cpp: vfork, exec,
+ *    _exit(127) when the exec fails; posix_spawn itself returns 0) of a
+ *    path that does not exist: status 127, and the child saw ENOENT.
+ * The same in classic mode, where vfork is real.
+ */
+#define CL_VM_VFORK	(CLONE_VM | CLONE_VFORK)
+
+struct cl_args {		/* struct clone_args up to tls: CLONE_ARGS_SIZE_VER0 */
+	unsigned long long flags, pidfd, child_tid, parent_tid, exit_signal;
+	unsigned long long stack, stack_size, tls;
+};
+
+static int cl_seccomp(unsigned long *entry, unsigned long *sc)
+{
+	struct user_regs_struct r;
+	int st, seen = 0;
+	pid_t c;
+
+	fflush(stdout);
+	c = fork();
+	if (c == 0) {
+		struct sock_filter f[] = {
+			BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 1),
+			BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE),
+			BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+		};
+		struct sock_fprog prog = { sizeof(f) / sizeof(f[0]), f };
+		pid_t v;
+
+		alarm(60);
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL))
+			_exit(2);
+		raise(SIGSTOP);
+		if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
+		    syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog))
+			_exit(3);
+		v = vfork();
+		if (v == 0)
+			_exit(5);
+		if (v < 0)
+			_exit(4);
+		st = child_status(v);
+		_exit(WIFEXITED(st) && WEXITSTATUS(st) == 5 ? 0 : 1);
+	}
+	if (c < 0 || waitpid(c, &st, 0) != c || !WIFSTOPPED(st))
+		return -1;
+	ptrace(PTRACE_SETOPTIONS, c, NULL,
+	       (void *) (PTRACE_O_TRACESECCOMP | PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL));
+	ptrace(PTRACE_SYSCALL, c, NULL, NULL);
+	while (waitpid(c, &st, 0) == c && WIFSTOPPED(st)) {
+		int sig = WSTOPSIG(st), ev = st >> 16;
+
+		if (sig == (SIGTRAP | 0x80) || (sig == SIGTRAP && ev == PTRACE_EVENT_SECCOMP)) {
+			if (!get_regs(c, &r) && r.regs[8] == __NR_clone) {
+				if (ev == PTRACE_EVENT_SECCOMP)
+					*sc = r.regs[0];
+				else if (!seen++)
+					*entry = r.regs[0];	/* the entry stop, not the exit */
+			}
+			sig = 0;
+		}
+		ptrace(PTRACE_SYSCALL, c, NULL, (void *) (long) sig);
+	}
+	return st;
+}
+
+static long cl_clone3_exit7(void)
+{
+	struct cl_args a = { .flags = CL_VM_VFORK, .exit_signal = SIGCHLD };
+	register long x0 asm("x0") = (long) &a;
+	register long x1 asm("x1") = sizeof(a);
+	register long x8 asm("x8") = 435;		/* clone3 */
+
+	/* the child, on the parent's stack if the VM is shared: exit_group(7) at once */
+	asm volatile("svc #0\n\tcbnz x0, 1f\n\tmov x0, #7\n\tmov x8, #94\n\tsvc #0\n1:"
+		     : "+r" (x0) : "r" (x1), "r" (x8) : "memory", "cc");
+	return x0;
+}
+
+static int clone_tests(void)
+{
+	unsigned long entry = 0, sc = 0;
+	int st1, st2 = -1, st3 = -1, ok1, ok2, ok3;
+	long p3;
+	pid_t v;
+
+	st1 = cl_seccomp(&entry, &sc);
+	ok1 = WIFEXITED(st1) && !WEXITSTATUS(st1) && (entry & CL_VM_VFORK) == CL_VM_VFORK &&
+	      (sc & CL_VM_VFORK) == CL_VM_VFORK;
+	fflush(stdout);
+	p3 = cl_clone3_exit7();
+	if (p3 > 0)
+		st2 = child_status(p3);
+	ok2 = p3 > 0 && WIFEXITED(st2) && WEXITSTATUS(st2) == 7;
+	v = vfork();
+	if (v == 0) {
+		char *argv[] = { "/cohost-no-such-program", NULL };
+
+		execve(argv[0], argv, __environ);
+		_exit(errno == ENOENT ? 127 : 126);
+	}
+	if (v > 0)
+		st3 = child_status(v);
+	ok3 = v > 0 && WIFEXITED(st3) && WEXITSTATUS(st3) == 127;
+	printf("cohost-hello: clone: vfork under ptrace and seccomp: flags %#lx at the entry stop, "
+	       "%#lx at the seccomp stop, child %#x (%s); clone3 CLONE_VM|CLONE_VFORK: %ld, "
+	       "status %#x (%s); bionic posix_spawn of a missing path: status %#x (%s) (%s)\n",
+	       entry, sc, st1, ok1 ? "ok" : "WRONG", p3, st2, ok2 ? "ok" : "WRONG", st3,
+	       ok3 ? "ok" : "WRONG", ok1 && ok2 && ok3 ? "ok" : "WRONG");
+	fflush(stdout);
+	return !(ok1 && ok2 && ok3);
+}
+
+/*
  * 0053: leave co-hosted processes behind and exit -- one asleep, one asleep
  * in two threads. For vinit (vm.cohost_selftest=/cohost-hello,linger with
  * vm.cohost_selftest_poweroff): the power-off that follows must take their
@@ -2237,6 +2367,8 @@ int main(int argc, char **argv)
 		return kv_tests() ? 43 : 42;	/* 0051's items alone */
 	if (argc > 1 && !strcmp(argv[1], "fd"))
 		return fd_tests() ? 43 : 42;	/* 0052's item alone */
+	if (argc > 1 && !strcmp(argv[1], "clone"))
+		return clone_tests() ? 43 : 42;	/* 0058's item alone */
 	if (argc > 1 && !strcmp(argv[1], "irq"))	/* 0055's item alone; "irq echo [MiB]" */
 		return irq_tests(argc > 2 && !strcmp(argv[2], "echo"),
 				 argc > 3 ? atoi(argv[3]) : 200, 1) ? 43 : 42;
@@ -2310,8 +2442,9 @@ int main(int argc, char **argv)
 	{
 		int f = fork_tests(), t = thread_tests(), sd = shootdown_tests(), p = ptrace_tests(),
 		    fp = fp_tests(), hy = hyg_tests(), po = po_tests(), kv = kv_tests(),
-		    fd = fd_tests(), iq = irq_tests(0, 32, 0), an = android_tests(), b = busybox_tests();
+		    fd = fd_tests(), iq = irq_tests(0, 32, 0), cl = clone_tests(),
+		    an = android_tests(), b = busybox_tests();
 
-		return f || t || sd || p || fp || hy || po || kv || fd || iq || an || b ? 43 : 42;
+		return f || t || sd || p || fp || hy || po || kv || fd || iq || cl || an || b ? 43 : 42;
 	}
 }

@@ -1108,6 +1108,17 @@ Guest seccomp filters and the ptrace syscall-entry stop then see the original fl
 - clone3(CLONE_VM|CLONE_VFORK) returns a pid, not ENOSYS.
 - The parent gets the child's exit status.
 - bionic-style posix_spawn of a nonexistent path returns ENOENT.
+- Done (0057-58 step, kernel 0057+0058 1f7ef4147859): bench/uml/patches/0058-um-cohost-clone-flag-rewrite-after-seccomp-and-ptrace.patch.
+  - How: the syscall table's clone and clone3 entries are UML wrappers (arch/arm64/um/sys_call_table.c, syscalls.c). For a co-hosted mm they clear CLONE_VM when CLONE_THREAD is not set (cohost_clone_flags() in kernel/cohost.c, which also counts 'vforks made forks'), inside the syscall, so the syscall-entry stop and seccomp see the guest's flags. CLONE_VFORK stays: the parent still waits for the exec or exit. clone3 forks too, said once on the console (ratelimited). The pre-dispatch rewrite in cohost_exec_syscall() and its clone3 ENOSYS are gone.
+  - Deviations:
+    - The clone3 wrapper needs clone3's own argument copy and checks, so kernel/fork.c's copy_clone_args_from_user() and clone3_args_valid() lose their 'static' and are declared in include/linux/sched/task.h. Copying them into arch code would have duplicated about 60 lines of checks.
+    - bionic's posix_spawn (libc/bionic/spawn.cpp, read from the GitHub mirror) is vfork, exec, then _exit(127) when the exec fails, and posix_spawn itself returns 0: it reports a missing path through the exit status, not as ENOENT. So the item checks status 127, with the child exiting 127 only if its execve failed with ENOENT (126 otherwise). This is what the Deferred entry on real vfork already says.
+  - Test: cohost-hello 'clone' item (alone: vm.cohost_selftest=/cohost-hello,clone; also in the full suite): a traced child with a seccomp filter returning SECCOMP_RET_TRACE for clone calls vfork(), and the tracer reads x0 at the syscall-entry stop and at the seccomp stop; clone3(CLONE_VM|CLONE_VFORK, SIGCHLD) with no stack, the child exits 7 at once (raw svc); the posix_spawn way of a missing path.
+  - Red (0057 kernel; the 0057 stress boot at ncpus 4, which already built the new item): 'flags 0x4011 at the entry stop, 0x4011 at the seccomp stop' (CLONE_VM gone before the stops), 'clone3 CLONE_VM|CLONE_VFORK: -38' (ENOSYS); the vfork child's status and the spawn item were ok.
+  - Green: the item alone at ncpus 2 and in every boot below: 'flags 0x4111' at both stops, clone3 returns a pid, status 7, spawn status 127. Classic mode (no cohost=, ncpus 2): the same.
+    - R1 (a): ncpus 2 209 s, ncpus 4 231 s, exit 42, 33 checks 0 failed, ptrace, kvm (irqoff 3/3), C3.fd ok, T3 static and dynamic 26 ok, xfail {}, 0 physmem mappers.
+    - cohost-stress (cohost_test=20): 2 ok of 2 (ncpus 2 467 s, ncpus 4 361 s).
+    - build.sh glibc 28 warnings, none in the changed files. No host-side code changed; check-host-syscalls ran on the bionic-lkm build with 0057 and 0058 (114 numbers, 0 not allowed or unknown).
 
 ### 0059-um-cohost-entry-stacks-retry-guard-and-account (~90 lines)
 
