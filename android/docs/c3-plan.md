@@ -1175,8 +1175,30 @@ When cohost is on:
 - Fixes: memory#8 (minor), memory#9 (minor, logging), entry#12 (unknown, logging), and the max_map_count input for syscalls#12
 - Risk: Low. The reservation costs one VMA.
 - Test: A cloud boot shows the limits line and 'below guest_top: 0', and the cohost-hello and T3 suites still pass. T2 adds 'below guest_top: [1-9]' to its FAIL patterns. On the phone, the line appears in the App log.
+- Done (0059-60 step, kernel 0057-0060 23855ad4dcd4): bench/uml/patches/0060-um-cohost-host-limits-and-guest-range-sanity.patch.
+  - How: cohost_host_check() (kernel/cohost.c) runs once when co-hosting starts, from cohost_policy_start() and from cohost_test, before the first borrower.
+    - os_cohost_host_limits() prints 'cohost: host limits: nproc S/H, sigpending S/H, nofile S/H, pid_max N, threads-max N, max_map_count N, page size N' and raises each soft limit to its hard one ('raised' after the pair).
+    - os_cohost_guest_range() counts the /proc/self/maps lines below TASK_SIZE and, when there are none, reserves [lowest mappable address, TASK_SIZE) PROT_NONE with MAP_NORESERVE|MAP_FIXED_NOREPLACE (it tries vm.mmap_min_addr, then 0x8000 and 0x10000 on EPERM): 'cohost: host VMAs below guest_top: 0, [0x8000, 0x5000000000) reserved in the kernel process'. Not empty is a pr_err with the first mapping ('below guest_top: N, the first at ...; nothing reserved'); empty but not reservable is a pr_warn.
+    - borrower_start() unmaps [0, guest_top) first thing in every borrower, as an exec does.
+    - The step tests' private entry stack (no kernel stack set) is no longer at the fixed 0x5f00010000 in the vmalloc range: it is mapped wherever the host puts it, cut to the 64 KiB alignment, and refused below the end of the kernel's region. COHOST_PERPROC and COHOST_ALTSTACK are gone.
+  - T2: c3-patterns.txt has FAIL 'below guest_top: [1-9]' and WARN 'below guest_top: .* could not be reserved'; c3-judge copies the two boot lines into the report ('boot log: cohost: ...').
+  - Deviations:
+    - Files: kernel/cohost.c, kernel/cohost_test.c, os-Linux/cohost.c, asm/cohost.h, shared/os.h. main.c and um_arch.c are not touched: the check needs TASK_SIZE and the kernel log, and runs only when co-hosting starts.
+    - A borrower unmaps the range only when it was seen empty (or the reservation succeeded). When the host has something there, unmapping it in the borrower would only move the crash; that boot has its pr_err and the FAIL pattern.
+    - The check is skipped in the classic layout (only the limits line is printed): there the image and physmem sit among the guests' addresses, and cohost= is refused anyway.
+    - New knob cohost_range_test=1 maps one host page at TASK_SIZE/2 first, to see the check and the FAIL pattern work.
+    - Also in this patch: /proc/cohost and /proc/umlstat 'vforks_forked N', the clones 0058 runs as forks (the 0057-58 step could not see the count in an Android boot).
+  - Tests (kernel 23855ad4dcd4, the 0057-0060 build):
+    - Range test (cohost_range_test=1, clone item, ncpus 2): 'host VMAs below guest_top: 1, the first at 2800000000-2800001000 ---p ...; nothing reserved'; the FAIL pattern matches this log and not the R1 (a) log; the boot itself still ran the item and exited 42.
+    - R1 (a): ncpus 2 162 s, ncpus 4 187 s, both exit 42, 33 checks 0 failed, kvm, C3.fd, clone and T3 ok, 0 physmem mappers, with 'nofile 1024/4096 raised' and 'below guest_top: 0, [0x8000, 0x5000000000) reserved'. Cloud host limits: nproc and sigpending 31510, pid_max 32768, threads-max 63021, max_map_count 65530, page size 4096.
+    - mass (600, ncpus 2, 95 s): 50/50 processes and 1000/1000 threads, 0 fails, deepest 19200 bytes, ok: 1050 borrowers and host threads each started under the reservation.
+    - cohost-stress (cohost_test=20, which uses the step tests' private entry stack): 2 ok of 2 (ncpus 2 498 s, ncpus 4 389 s), both with the two lines.
+    - build.sh glibc: 28 warnings, none in the changed files. check-host-syscalls (bionic-lkm build with 0059 and 0060): 114 numbers, 0 not allowed or unknown, 0 waived; getrlimit and setrlimit (prlimit64) are in the app allowlist.
+  - Phone-only: the limits line and 'below guest_top: 0' have to appear in the App log (kernel process under the App's uid: NPROC and SIGPENDING are shared with the App's own threads; nofile is 32768 there). vm.mmap_min_addr may not be readable under SELinux, so the reservation is expected to start at 0x8000. On a 39-bit host the mmap area is the 128 GiB above the kernel region.
 
 ### 0061-um-cohost-kvm-log-ranges (conditional) (~150 lines)
+
+Not written (0059-60 step): R3's counters stayed under the trigger (full_drops 7 in group 1's whole boot, about 2 a guest minute, 0 in groups 2 and 3; laps 0), and the 0057-58 Android run had full_drops 0. R4 checks again with app_process64.
 
 Written only if the R3 or R4 counters show more than about 10 full drops a minute, or kvm_catch_up costing more than 5%:
 - coalesce consecutive unmaps from one um_tlb_sync walk into range entries (tlb.c:52-58, 149-153)

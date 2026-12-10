@@ -1,0 +1,429 @@
+Subject: [PATCH] um/cohost: host limits and guest range sanity
+
+Two things a co-hosted boot depends on were neither checked nor said.
+
+What the host allows: every borrower is a host process and every guest
+thread a host thread under the kernel process's uid (RLIMIT_NPROC),
+each with a POSIX timer whose expiry is a queued signal, as every
+shootdown and IPI in flight is (RLIMIT_SIGPENDING); they share one fd
+table (RLIMIT_NOFILE); pid_max and threads-max bound them too, and
+vm.max_map_count the pieces one borrower's memory can be in. A boot
+that runs into one of these fails far from the cause (C3 memory#9,
+entry#12, syscalls#12).
+
+The guests' range, [0, TASK_SIZE): every borrower is forked from the
+kernel process and maps its guest there page by page, over whatever
+the fork brought along. Nothing checked that the host had put nothing
+of its own there, and nothing kept a later malloc arena or thread
+stack out (memory#8).
+
+- When co-hosting starts (cohost=, cohost_test), once:
+  "cohost: host limits: nproc S/H, sigpending S/H, nofile S/H,
+  pid_max N, threads-max N, max_map_count N, page size N". The soft
+  limits are raised to the hard ones ("raised").
+- /proc/self/maps is counted below TASK_SIZE: "cohost: host VMAs below
+  guest_top: 0, [start, top) reserved in the kernel process". Not 0 is
+  a pr_err with the first such mapping, and a FAIL for the runners
+  ("below guest_top: [1-9]").
+- An empty range is reserved in the kernel process, PROT_NONE and
+  MAP_NORESERVE, from the lowest address the host lets it map: one
+  VMA. Each borrower unmaps its copy first thing (borrower_start()),
+  as an exec does; not when the range was found in use, where that
+  would only move the crash.
+- The private entry stack of the step tests (no kernel stack set) sat
+  at a fixed address in the middle of the vmalloc range
+  (COHOST_PERPROC, COHOST_ALTSTACK): now wherever the host maps it,
+  aligned, and refused inside the kernel's region.
+- cohost_range_test=1 maps a host page into the guests' range first,
+  to see the check find it.
+- /proc/cohost and /proc/umlstat: "vforks_forked N", the clones 0058
+  runs as forks, which only cohost_test printed.
+
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -125,6 +125,8 @@
+ /* what cohost= needs: physmem.c (kimage=shared), um_arch.c (cohost_layout=1) */
+ extern bool kimage_is_shared(void);
+ extern bool cohost_layout_is_on(void);
++/* 0060: host limits and the guests' address range, said once co-hosting starts */
++extern void cohost_host_check(void);
+ 
+ /*
+  * 0054: reboot(2), halt and power-off from a co-hosted task (reboot.c).
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -322,6 +322,11 @@
+ /* 0059: its deepest use in bytes (-1: overflowed, 0: never set up), of how many */
+ extern long os_cohost_entry_used(void *base);
+ extern unsigned long os_cohost_entry_room(void);
++/* 0060: host limits, one line; the guest's range empty and reserved in the kernel process */
++extern void os_cohost_host_limits(char *buf, int len);
++extern int os_cohost_guest_range(unsigned long top, unsigned long kern_end,
++				 unsigned long *start, int *below, char *first, int len);
++extern void os_cohost_range_test(unsigned long addr);
+ /* C1.8b: fork / exec / exit */
+ extern int os_cohost_move_home(int cpu, void *stack_top, int (*fn)(void *), void *arg,
+ 			       struct os_cohost_home *home, int *host_pid);
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -888,6 +888,8 @@
+ 		   atomic_read(&cohost_entry_overflows));
+ 	seq_printf(m, "%sexecs %d switches %lu\n", prefix,
+ 		   atomic_read(&cohost_stat_execs), os_cohost_switches());
++	/* 0058's rewrite, counted: clones with CLONE_VM and no CLONE_THREAD run as forks */
++	seq_printf(m, "%svforks_forked %d\n", prefix, atomic_read(&cohost_stat_vforks));
+ 	seq_printf(m, "%ssyscalls %ld faults %ld kfaults %ld relays %ld signals %d\n", prefix,
+ 		   cohost_hot_read(nsys), cohost_hot_read(faults), cohost_hot_read(kfaults),
+ 		   cohost_hot_read(relays), atomic_read(&cohost_stat_sigs));
+@@ -1024,6 +1026,50 @@
+ }
+ 
+ /*
++ * 0060: once, when co-hosting starts (cohost=, cohost_test), before the
++ * first borrower: what the host allows the kernel process and its
++ * borrowers, and the guests' range of the address space, checked empty
++ * and reserved (os-Linux/cohost.c has the why of both). Two lines in the
++ * boot log; a range that is not empty is an error there, and for a
++ * runner ("below guest_top: [1-9]").
++ *
++ * cohost_range_test=1: a host page in the middle of the guests' range
++ * first, to see the check find it.
++ */
++static int cohost_range_test;
++core_param(cohost_range_test, cohost_range_test, int, 0444);
++
++void cohost_host_check(void)
++{
++	static bool done;
++	unsigned long start;
++	char buf[256];
++	int below, err;
++
++	if (done)
++		return;
++	done = true;
++	os_cohost_host_limits(buf, sizeof(buf));
++	pr_info("cohost: host limits: %s\n", buf);
++	/* the classic layout has the image and physmem among the guests' addresses */
++	if (!cohost_layout_is_on())
++		return;
++	if (cohost_range_test)
++		os_cohost_range_test(TASK_SIZE / 2);
++	err = os_cohost_guest_range(TASK_SIZE, VMALLOC_END + 2 * PAGE_SIZE, &start, &below,
++				    buf, sizeof(buf));
++	if (below > 0)
++		pr_err("cohost: host VMAs below guest_top: %d, the first at %s; nothing reserved\n",
++		       below, buf);
++	else if (err)
++		pr_warn("cohost: host VMAs below guest_top: %d, but [..., %#lx) could not be reserved: %d\n",
++			below, TASK_SIZE, err);
++	else
++		pr_info("cohost: host VMAs below guest_top: %d, [%#lx, %#lx) reserved in the kernel process\n",
++			below, start, TASK_SIZE);
++}
++
++/*
+  * Before the first exec, and before smp_init() starts the other CPUs:
+  * the spawner is the first thread the kernel process gets for co-hosting,
+  * an idle one until a task asks it for a borrower (0047). cohost_test
+@@ -1067,6 +1113,7 @@
+ 	cohost_policy_on = true;
+ 	pr_info("cohost: policy %s, spawner tid %d\n", cohost_policy_arg,
+ 		os_cohost_spawner_tid());
++	cohost_host_check();
+ 	return 0;
+ }
+ early_initcall(cohost_policy_start);
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -1271,6 +1271,7 @@
+ 		pr_err("cohost_test: no spawner thread, err %d\n", err);
+ 		return 0;
+ 	}
++	cohost_host_check();	/* 0060: if cohost= did not already */
+ 
+ 	b = kzalloc(sizeof(*b), GFP_KERNEL);
+ 	stack = alloc_pages(GFP_KERNEL, BORROW_STACK_ORDER);
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -72,6 +72,7 @@
+ #include <linux/futex.h>
+ #include <sys/mman.h>
+ #include <sys/prctl.h>
++#include <sys/resource.h>
+ #include <sys/ucontext.h>
+ #include <linux/audit.h>
+ #include <linux/filter.h>
+@@ -447,6 +448,13 @@
+ static __thread int is_borrower;
+ 
+ /*
++ * 0060: where guests end, once co-hosting is on and their range was seen
++ * empty in the kernel process, and where the kernel's own region ends
++ * (os_cohost_guest_range()); 0 before that.
++ */
++static unsigned long guest_range_top, kern_range_end;
++
++/*
+  * Who logged an unmap of kernel vmalloc space (kvm_catch_up()): 0 in the
+  * kernel process, a generation of its own in each borrower, taken at its
+  * start (kvm_new_tag()) and copied along to its later host threads with
+@@ -482,6 +490,17 @@
+ 	syscall(__NR_prctl, PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+ 	if (syscall(__NR_getppid) != os_kernel_pid())
+ 		syscall(__NR_exit_group, 1);
++	/*
++	 * 0060: the guest's range is this process's to fill from here on.
++	 * What the fork brought along there is the kernel process's
++	 * reservation (os_cohost_guest_range()), and an exec starts the same
++	 * way (os_cohost_unmap_guest()). Not when the range was found in use
++	 * by the host (guest_range_top stays 0): that boot has its error in
++	 * the log, and unmapping what the host has there would only move the
++	 * crash to here.
++	 */
++	if (guest_range_top)
++		munmap(NULL, guest_range_top);
+ 	kvm_new_tag();
+ }
+ 
+@@ -875,15 +894,14 @@
+  */
+ #define COHOST_ENTRY_SIZE	0x10000UL
+ #define COHOST_PP_SPACE		0x1000UL	/* the state, below the stack */
+-#define COHOST_PERPROC	0x5f00000000UL
+ /*
+  * The entry handlers' own stack. The host pushes a signal frame onto the
+  * current stack, and that is the guest's: a guest stack is guest memory,
+  * where the kernel builds the guest's own signal frames -- the host frame
+  * would land right on top of them. So every entry runs on sigaltstack
+- * (in the real thing, the task's kernel stack).
++ * (in the real thing, the task's kernel stack; a private mapping for the
++ * step tests that set none, os_cohost_entry_setup()).
+  */
+-#define COHOST_ALTSTACK		(COHOST_PERPROC + 0x10000)	/* aligned */
+ 
+ struct cohost_perproc {
+ 	unsigned long host_tp;
+@@ -1121,11 +1139,30 @@
+ 		    ((unsigned long) alt & (COHOST_ENTRY_SIZE - 1)))
+ 			return -EINVAL;
+ 	} else {
+-		alt = mmap((void *) COHOST_ALTSTACK, COHOST_ENTRY_SIZE,
+-			   PROT_READ | PROT_WRITE,
+-			   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+-		if (alt != (void *) COHOST_ALTSTACK)
+-			return alt == MAP_FAILED ? -errno : -EEXIST;
++		/*
++		 * 0060: wherever the host puts it, cut to the alignment the
++		 * handlers find it by. It used to sit at a fixed address in
++		 * the middle of the kernel's vmalloc range, where a vmalloc
++		 * area mapped later would have replaced it. The host maps
++		 * top down from far above the kernel's region; checked all
++		 * the same.
++		 */
++		unsigned long a;
++
++		alt = mmap(NULL, 2 * COHOST_ENTRY_SIZE, PROT_READ | PROT_WRITE,
++			   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++		if (alt == MAP_FAILED)
++			return -errno;
++		a = ((unsigned long) alt + COHOST_ENTRY_SIZE - 1) & ~(COHOST_ENTRY_SIZE - 1);
++		if (a > (unsigned long) alt)
++			munmap(alt, a - (unsigned long) alt);
++		munmap((void *) (a + COHOST_ENTRY_SIZE),
++		       (unsigned long) alt + COHOST_ENTRY_SIZE - a);
++		if (a < kern_range_end) {
++			munmap((void *) a, COHOST_ENTRY_SIZE);
++			return -EEXIST;
++		}
++		alt = (void *) a;
+ 	}
+ 	pp = alt;
+ 	memset(pp, 0, sizeof(*pp));
+@@ -1359,6 +1396,181 @@
+ 	return 0;
+ }
+ 
++/*
++ * 0060: what the host allows this process, said once when co-hosting
++ * starts. Every borrower is a host process and every guest thread a host
++ * thread, all under the kernel process's uid (on Android: the app's, with
++ * everything else the app runs): RLIMIT_NPROC counts them. Each has a
++ * POSIX timer, whose queued expiry counts against RLIMIT_SIGPENDING as
++ * every shootdown and IPI in flight does. They share one fd table (0052):
++ * RLIMIT_NOFILE. The system's pid_max and threads-max bound them as well,
++ * and vm.max_map_count the pieces one borrower's memory can be in -- a
++ * guest page that is not next to its neighbour in the physmem file is a
++ * host mapping of its own. A boot that fails on one of these later has
++ * the numbers in its log from the start. The soft limits go up to the hard
++ * ones, which is all a process can do about them.
++ */
++static long host_number(const char *path)
++{
++	char buf[32];
++	long n;
++	int fd = open(path, O_RDONLY | O_CLOEXEC);
++
++	if (fd < 0)
++		return -1;
++	n = read(fd, buf, sizeof(buf) - 1);
++	close(fd);
++	if (n <= 0)
++		return -1;
++	buf[n] = 0;
++	return strtol(buf, NULL, 10);
++}
++
++/* One line into buf: "<limit> <soft>/<hard>[ raised]", -1 for none or unknown */
++void os_cohost_host_limits(char *buf, int len)
++{
++	static const struct {
++		int res;
++		const char *name;
++	} lim[] = {
++		{ RLIMIT_NPROC, "nproc" },
++		{ RLIMIT_SIGPENDING, "sigpending" },
++		{ RLIMIT_NOFILE, "nofile" },
++	};
++	int i, n = 0;
++
++	buf[0] = 0;
++	for (i = 0; i < 3 && n < len; i++) {
++		long long soft = -1, hard = -1;
++		struct rlimit r;
++		int raised = 0;
++
++		if (!getrlimit(lim[i].res, &r)) {
++			if (r.rlim_cur != RLIM_INFINITY)
++				soft = r.rlim_cur;
++			if (r.rlim_max != RLIM_INFINITY)
++				hard = r.rlim_max;
++			if (r.rlim_cur != r.rlim_max) {
++				r.rlim_cur = r.rlim_max;
++				raised = !setrlimit(lim[i].res, &r);
++			}
++		}
++		n += snprintf(buf + n, len - n, "%s %lld/%lld%s, ", lim[i].name, soft, hard,
++			      raised ? " raised" : "");
++	}
++	if (n < len)
++		snprintf(buf + n, len - n, "pid_max %ld, threads-max %ld, max_map_count %ld, "
++			 "page size %ld", host_number("/proc/sys/kernel/pid_max"),
++			 host_number("/proc/sys/kernel/threads-max"),
++			 host_number("/proc/sys/vm/max_map_count"), (long) getpagesize());
++}
++
++/*
++ * 0060: the guest's part of the address space, [0, top), has to be empty
++ * in the kernel process -- every borrower is forked from it, and maps its
++ * guest there page by page, over whatever the fork brought along: a libc
++ * arena or a thread stack the host put there would be overwritten without
++ * a word. So, when co-hosting starts:
++ *  - count what /proc/self/maps has below top (*below, the first such
++ *    line in first): 0 with the co-hosted layout, where the image and the
++ *    kernel's memory sit above the guests and the host maps libraries and
++ *    stacks from the top of its range down. Said in the boot log;
++ *  - reserve the range, PROT_NONE and unaccounted, from the lowest
++ *    address the host lets a process map (*start), so that nothing the
++ *    host places later -- malloc, a new thread's stack -- can land there.
++ *    One VMA; each borrower drops its copy first thing
++ *    (borrower_start()).
++ * kern_end: where the kernel's own region ends (the image, physmem,
++ * vmalloc; 0: no such bound), for os_cohost_entry_setup().
++ * Returns 0, or -errno if the range could not be reserved (-EEXIST: it
++ * is not empty).
++ */
++int os_cohost_guest_range(unsigned long top, unsigned long kern_end,
++			  unsigned long *start, int *below, char *first, int len)
++{
++	static const unsigned long tries[] = { 0, 0x8000, 0x10000 };
++	unsigned long page = getpagesize(), addr = 0, min;
++	int fd, i, n, col = 0, k = 0, err = -ENOENT, counting = 1;
++	char buf[1024];
++	long v;
++	void *p;
++
++	*below = 0;
++	*start = 0;
++	first[0] = 0;
++	fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
++	/* "<start>-<end> ...", by address: stop at the first one at or above top */
++	while (fd >= 0 && counting && (n = read(fd, buf, sizeof(buf))) > 0) {
++		for (i = 0; i < n && counting; i++) {
++			char c = buf[i];
++
++			if (c == '\n') {
++				col = 0;
++				addr = 0;
++				continue;
++			}
++			if (col >= 0) {
++				if (c == '-') {
++					if (addr >= top) {
++						counting = 0;
++						break;
++					}
++					if (!(*below)++)
++						k = snprintf(first, len, "%lx", addr);
++					col = -1;	/* the rest of the line */
++				} else {
++					addr = addr << 4 | (c <= '9' ? c - '0' : (c | 32) - 'a' + 10);
++					col++;
++					continue;
++				}
++			}
++			if (*below == 1 && k < len - 1) {
++				first[k++] = c;
++				first[k] = 0;
++			}
++		}
++	}
++	if (fd >= 0)
++		close(fd);
++	else
++		*below = -1;		/* no /proc: unknown */
++
++	kern_range_end = kern_end;
++	if (*below > 0)
++		return -EEXIST;
++	if (!*below)
++		guest_range_top = top;	/* empty, reserved or not */
++	v = host_number("/proc/sys/vm/mmap_min_addr");
++	for (i = 0; i < 3; i++) {
++		min = tries[i] ? tries[i] : (v > 0 ? v : page);
++		min = (min + page - 1) & ~(page - 1);
++		p = mmap((void *) min, top - min, PROT_NONE,
++			 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE,
++			 -1, 0);
++		if (p == (void *) min) {
++			*start = min;
++			guest_range_top = top;	/* empty even if maps could not be read */
++			return 0;
++		}
++		if (p != MAP_FAILED) {
++			/* a host without MAP_FIXED_NOREPLACE put it elsewhere */
++			munmap(p, top - min);
++			return -EEXIST;
++		}
++		err = -errno;
++		if (errno != EPERM && errno != EACCES)
++			break;		/* not the host's lower bound: no point going up */
++	}
++	return err;
++}
++
++/* cohost_range_test=1: something of the host's at addr, for the check above to find */
++void os_cohost_range_test(unsigned long addr)
++{
++	mmap((void *) addr, getpagesize(), PROT_NONE,
++	     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
++}
++
+ long os_cohost_run_guest(void)
+ {
+ 	struct cohost_perproc *pp = self_pp;

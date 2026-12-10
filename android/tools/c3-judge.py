@@ -73,6 +73,8 @@ SVC_EXIT = re.compile(r"init: Service '([^']+)' \(pid [0-9]+\) exited with statu
 SVC_START = re.compile(r"init: starting service '([^']+)'\.\.\.")
 HOSTLINE = re.compile(r"HOST: t2-host (.*)")
 COHOSTED = re.compile(r"cohost: pid [0-9]+ \((.+?)\) runs co-hosted in host pid")
+# 0060：同址模式开始时内核说的两行（宿主的限额；内核进程里客户机地址范围空不空），照抄进报告
+HOSTCHECK = re.compile(r"cohost: (host limits: .*|host VMAs below guest_top: .*)")
 WORST = {"ok": 0, "WRONG": 1, "HANG": 2, "FAIL": 3}
 
 
@@ -191,6 +193,9 @@ def parse(log, out, patfile, meta):
         if mc and not dup:
             s.setdefault("cohosted", {})
             s["cohosted"][mc.group(1)] = s["cohosted"].get(mc.group(1), 0) + 1
+        mh = HOSTCHECK.search(line)
+        if mh and mh.group(1).strip()[:300] not in s.setdefault("hostcheck", []):
+            s["hostcheck"].append(mh.group(1).strip()[:300])
         m = SVC_CRASH.search(line)
         if m and m.group(2) not in ("9", "15"):
             crash_svc.add(m.group(1))
@@ -631,6 +636,8 @@ def compare(run, refs):
         rep.append(f"  gc: {run['gc']}")
     if run["vmstat"]:
         rep.append("  vmstat: " + " ".join(f"{k} {v}" for k, v in sorted(run["vmstat"].items())))
+    for line in run.get("hostcheck") or []:
+        rep.append(f"  boot log: cohost: {line}")
     for line in run["cohost"]:
         if not line.startswith("task "):
             rep.append(f"  /proc/cohost: {line}")
