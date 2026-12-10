@@ -1080,6 +1080,18 @@ Unchanged: the drop path when the caller is inside the home, and 'the marks stay
 - Test: Rerun the 0050 'pageout' test without the delay knob. Add a cohost_test case in which a kthread calls flush_tlb_range on a co-hosted mm inside local_irq_save while a P thread reads the page with a generation pattern.
 - Before the fix: irqoff > 0 and P reads stale data.
 - After: irqoff == 0, P refaults (the refault counter rises) and reads the new generation.
+- Done (0057-58 step, kernel 0057 f77ad57cf8bf): bench/uml/patches/0057-um-cohost-user-shootdown-by-host-signal-to-the-home.patch.
+  - How: um_cohost_flush_user() fills a per-CPU request {start, len, seq} in the image's bss and queues COHOST_SHOOT_SIGNAL (SIGRTMIN + 2; +0 is the IPI, +1 the watchdog's dump) to the home with rt_sigqueueinfo, the request's address in si_value. It waits with interrupts off on a futex for the ack and checks every 10 ms with kill(home, 0) that the home is still there. The handler (any home thread, any context, guest TLS included: raw syscalls only, full sa_mask) munmaps the range and acks. borrower_start(), cohost_handler_mask() and cohost_exec_unblock() keep the signal unblocked in every borrower thread. The IPI path and its irqs-off drop are gone; the home's own drop path, the marks, 0050's trylock loop and cohost_shoot_delay_us stay.
+  - rt_sigqueueinfo, futex and kill are all in android-app-seccomp-arm64.txt, so the tgkill fallback was not needed. check-host-syscalls (bionic-lkm, 0057+0058): 114 numbers (113 before), 0 not allowed or unknown, 0 waived.
+  - /proc/cohost: 'user_drops D shootdowns S shot H irqoff I gone G lost L wait_us W max_us M'.
+  - Deviations:
+    - irqoff now counts shootdowns sent with interrupts off; before 0057 the same counter meant 'dropped with interrupts off'. Nothing is dropped any more, so R4's 'um_user_shoot_irqoff = 0' becomes 'lost 0' (a send that failed: no signal could be queued within 1 s, WARN_ONCE), and the old meaning is 'shot == shootdowns - gone - lost'.
+    - The test is a write-protect, not a page replacement: /proc/cohost-kvm-test 'irqoff <addr> <tid>' (cohost-hello kvm item, ks_run() in cohost_test.c). A kernel thread waits until the co-hosted thread T is on a CPU writing a counter into its private page, write-protects the PTE under the PTE lock and flushes inside local_irq_save(). T must fault before its next write. A new value while the PTE (read after the value) is still read-only is a write through the stale host mapping. Three rounds per run, because the first drop's WARN_ONCE was slow enough for T to take a tick and resync (the first red try saw 'faulted first' in its one round). Skipped at one CPU. The 0050 pageout item runs without the delay knob in every R1 (a) and stress boot.
+  - Red (kernel with the test, without the fix, ncpus 2, kvm item alone): 'irqoff: 3 rounds, T faulted first 1, wrote through a read-only PTE 2, irqoff +3 shot +0 (WRONG)', plus the 0050 WARN_ONCE at tlb.c.
+  - Green: the kvm item alone (ncpus 2) 3 of 3 faulted, irqoff +3 shot +3.
+    - R1 (a) (cohost_watchdog=30 cohost_fd_test=1 cohost_kvm_test=1 cohost=/cohost-hello, selftest poweroff): ncpus 2 257 s and ncpus 4 211 s, both exit 42, 33 checks 0 failed, ptrace ok, kvm lap/tag/kproc ok, irqoff 3/3 with shot +3, C3.fd ok, T3 static and dynamic 26 ok, xfail {}, 0 physmem mappers. pageout without the knob: shootdowns +8470 shot +8470 irqoff +0 (n2), +14381 / +14381 / +0 (n4).
+    - cohost-stress (cohost_test=20): ncpus 2 ok (547 s); ncpus 4 (403 s) had every 0057 item ok (irqoff 3/3, pageout shot +10153, C2.3 '10644 sent from elsewhere (10644 reached the home, 3 of them with irqs off, 0 homes gone, 0 not sent)') and was WRONG only on 0058's new clone item, which the boot already built (it is 0058's red run).
+    - build.sh glibc: 28 warnings, none in the changed files.
 
 ### 0058-um-cohost-clone-flag-rewrite-after-seccomp-and-ptrace (~70 lines)
 
@@ -1241,7 +1253,7 @@ Optional: a phone smoke run of cohost=servicemanager through extraArgs.
 - R4 (cloud if the R2 ratio is under about 3x, otherwise the phone): 0057, 0058, 0059, 0060, plus 0061 if triggered. The list adds /system/bin/app_process64, which brings zygote, system_server and every app, and with them ART signals, FP, the uffd GC, binder and process_madvise compaction. Exit criteria at the 900 s and 1200 s probes:
 - zygote is running, and system_server reaches the same boot_progress_* events as classic
 - 0 lost tasks and 0 order-4 failures
-- um_user_shoot_irqoff = 0
+- um_user_shoot_irqoff = 0 (since 0057: /proc/cohost 'lost 0'; irqoff now counts irqs-off shootdowns that were sent)
 - pgscan and process_madvise activity with no hang
 - thread count and bytes held are recorded
 - the ART GC type is known

@@ -1,0 +1,634 @@
+Subject: [PATCH] um/cohost: user shootdown by host signal to the home
+
+A user-page shootdown from outside the home process (reclaim, compaction,
+process_madvise, a tracer breaking COW) was an IPI to every CPU; the CPU
+running in the home dropped the range from its host mappings. With
+interrupts off on the sender the IPI could not be sent at all, so the
+flush was dropped (counted as irqoff, WARN_ONCE since 0050) and the home
+kept writing and reading through the old mapping until its next sync
+(C3 syscalls#5). The IPI also tied the shootdown to the waiting CPU
+taking IPIs, the critic#0 deadlock class 0050 worked around.
+
+- The sender fills a per-CPU request {start, len, seq} in the image's
+  bss (shared, mapped in every process) and queues COHOST_SHOOT_SIGNAL
+  (SIGRTMIN + 2) to the home process with rt_sigqueueinfo, the request's
+  address in si_value. It waits, interrupts off, on a futex for the ack
+  and checks every 10 ms with kill(home, 0) that the home still exists.
+- The handler, in whichever thread of the home takes it (guest code on
+  the guest's TLS, kernel code, parked): munmap of the range and the ack,
+  raw syscalls only, no lock, no CPU. So the sender can wait under any
+  lock and with interrupts off: nothing is dropped any more.
+- Every borrower thread keeps the signal unblocked at all times:
+  borrower_start(), cohost_handler_mask() (entry sa_masks) and
+  cohost_exec_unblock() (new C2 threads).
+- /proc/cohost: 'user_drops D shootdowns S shot H irqoff I gone G lost L
+  wait_us W max_us M'. irqoff now counts flushes sent with interrupts
+  off (before: dropped); gone, a home that exited first; lost, no signal
+  could be queued within 1 s (RLIMIT_SIGPENDING; WARN_ONCE).
+- Unchanged: the drop when the flush comes from the home itself, the
+  marks staying (a refault maps the page again), 0050's trylock loop as
+  defence in depth, cohost_shoot_delay_us.
+- Test: /proc/cohost-kvm-test 'irqoff <addr> <tid>' (cohost-hello kvm
+  item): a kernel thread write-protects a page a co-hosted thread T keeps
+  writing, and flushes it inside local_irq_save(), three rounds; T must
+  fault before its next write. Before: 2 of 3 rounds written through the
+  read-only PTE, irqoff +3 shot +0. After: 3 of 3 faulted, shot +3.
+
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -473,6 +473,10 @@
+  * only puts back what it had). init_mm keeps the plain wait: it is synced
+  * from kernel faults with interrupts off, and no shootdown waits under
+  * its lock.
++ *
++ * 0057: a user shootdown is a host signal to the home now, which no home
++ * thread ever blocks, so it no longer needs this CPU to take an IPI. The
++ * loop stays, as defence in depth (kvm_shoot() is still an IPI).
+  */
+ static int __um_tlb_sync(struct mm_struct *mm)
+ {
+@@ -567,71 +571,73 @@
+  *    the host kernel takes it from the sibling host threads at once. With
+  *    no other user of the mm there is no sibling, nothing to do.
+  *  - From elsewhere (a tracer's write breaking COW, reclaim, migration):
+- *    an IPI to every CPU; the one running in the home process drops it.
+- *    A home process holding no CPU runs no guest code, and syncs before it
+- *    does. With interrupts off an IPI cannot be sent: counted, see below.
++ *    0057: a host signal to the home process, whose handler drops it in
++ *    whichever of its threads takes it, guest code or kernel code; this
++ *    CPU waits until it has (os_cohost_shoot()). It used to be an IPI to
++ *    every CPU, which reached only a home that held a CPU, and with
++ *    interrupts off could not be sent at all: dropped, the home kept the
++ *    old mapping until its next sync (syscalls#5). The handler takes no
++ *    lock and needs no CPU, so this waits under any lock and with
++ *    interrupts in any state.
+  */
+ unsigned long um_user_drops, um_user_shootdowns, um_user_shot, um_user_shoot_irqoff;
++/* 0057: home gone first; not sent (no signal could be queued); wait in ns */
++unsigned long um_user_shoot_gone, um_user_shoot_lost;
++unsigned long long um_user_shoot_ns, um_user_shoot_max_ns;
+ 
+ /*
+  * 0050: cohost_shoot_delay_us=N holds every shootdown from elsewhere N
+- * microseconds before the IPI -- with the caller's PTE lock held, as a
+- * rule -- so a test widens the window __um_tlb_sync() must survive
++ * microseconds before it is sent -- with the caller's PTE lock held, as
++ * a rule -- so a test widens the window __um_tlb_sync() must survive
+  * instead of waiting for it. Off by default.
+  */
+ static unsigned int cohost_shoot_delay_us;
+ core_param(cohost_shoot_delay_us, cohost_shoot_delay_us, uint, 0444);
+ 
+-struct user_shoot {
+-	struct mm_struct *mm;
+-	unsigned long start, end;
+-};
+-
+-static void user_shoot(void *p)
+-{
+-	struct user_shoot *s = p;
+-	int me = os_cohost_host_pid();
+-
+-	if (me && READ_ONCE(s->mm->context.cohost_home) == me) {
+-		os_cohost_drop(s->start, s->end - s->start);
+-		um_user_shot++;
+-	}
+-}
+-
+ void um_cohost_flush_user(struct mm_struct *mm, unsigned long start,
+ 			  unsigned long end)
+ {
+-	struct user_shoot s = { mm, start & PAGE_MASK, PAGE_ALIGN(end) };
+-	int home = READ_ONCE(mm->context.cohost_home);
+-
+-	if (s.end > TASK_SIZE)
+-		s.end = TASK_SIZE;
+-	if (!home || s.start >= s.end || atomic_read(&mm->mm_users) == 0)
++	unsigned long s = start & PAGE_MASK, e = PAGE_ALIGN(end), flags;
++	int home = READ_ONCE(mm->context.cohost_home), err;
++	long long t;
++
++	if (e > TASK_SIZE)
++		e = TASK_SIZE;
++	if (!home || s >= e || atomic_read(&mm->mm_users) == 0)
+ 		return;
+ 	if (home == os_cohost_host_pid()) {
+ 		if (atomic_read(&mm->mm_users) > 1) {
+ 			um_user_drops++;
+-			os_cohost_drop(s.start, s.end - s.start);
++			os_cohost_drop(s, e - s);
+ 		}
+ 		return;
+ 	}
+-	if (irqs_disabled()) {
+-		um_user_shoot_irqoff++;
+-		/*
+-		 * The home keeps the old mapping until it next syncs: name the
+-		 * first caller that gets here, for 0057 (a shootdown that needs
+-		 * no IPI) to know how urgent it is.
+-		 */
+-		WARN_ONCE(1, "cohost: user shootdown %lx-%lx with irqs off dropped\n",
+-			  s.start, s.end);
+-		return;
+-	}
+ 	um_user_shootdowns++;
++	if (irqs_disabled())
++		um_user_shoot_irqoff++;		/* before 0057: dropped */
+ 	if (cohost_shoot_delay_us) {
+ 		long long until = os_nsecs() + cohost_shoot_delay_us * 1000LL;
+ 
+ 		while (os_nsecs() < until)
+ 			cpu_relax();
+ 	}
+-	smp_call_function(user_shoot, &s, 1);
++	/* this CPU's request slot is its own until the ack */
++	local_irq_save(flags);
++	t = os_nsecs();
++	err = os_cohost_shoot(smp_processor_id(), home, s, e - s);
++	t = os_nsecs() - t;
++	local_irq_restore(flags);
++	um_user_shoot_ns += t;
++	if (t > um_user_shoot_max_ns)
++		um_user_shoot_max_ns = t;
++	if (!err) {
++		um_user_shot++;
++	} else if (err == -ESRCH) {
++		um_user_shoot_gone++;		/* nothing left to drop */
++	} else {
++		um_user_shoot_lost++;
++		/* the home keeps the old mapping until its next sync */
++		WARN_ONCE(1, "cohost: user shootdown %lx-%lx to host pid %d not sent: %d\n",
++			  s, e, home, err);
++	}
+ }
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -233,6 +233,7 @@
+ 
+ #ifdef __aarch64__
+ static int wd_handler_install(void);
++static int shoot_handler_install(void);
+ #endif
+ static int reaper_start(void);
+ 
+@@ -251,6 +252,8 @@
+ #ifdef __aarch64__
+ 	/* before the spawner makes any borrower: see wd_handler_install() */
+ 	err = wd_handler_install();
++	if (!err)
++		err = shoot_handler_install();
+ 	if (err)
+ 		return err;
+ #endif
+@@ -437,6 +440,7 @@
+ 	sigdelset(set, SIGSEGV);
+ 	sigdelset(set, SIGBUS);
+ 	sigdelset(set, COHOST_WD_SIGNAL);	/* kernel code here may be what hangs */
++	sigdelset(set, COHOST_SHOOT_SIGNAL);	/* 0057: a sender may wait for it */
+ }
+ 
+ /* Set in a borrower process: only it may sync a co-hosted mm. */
+@@ -469,6 +473,12 @@
+  */
+ static void borrower_start(void)
+ {
++	sigset_t shoot;
++
++	/* 0057: before it can be any mm's home; the spawner blocked it */
++	sigemptyset(&shoot);
++	sigaddset(&shoot, COHOST_SHOOT_SIGNAL);
++	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &shoot, NULL, _NSIG / 8);
+ 	syscall(__NR_prctl, PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+ 	if (syscall(__NR_getppid) != os_kernel_pid())
+ 		syscall(__NR_exit_group, 1);
+@@ -2433,6 +2443,7 @@
+ 	 * resets it to the default -- the whole process is killed.
+ 	 */
+ 	sigaddset(&set, SIGSYS);
++	sigaddset(&set, COHOST_SHOOT_SIGNAL);	/* 0057, as borrower_start() */
+ 	if (cohost_wd_on)
+ 		sigaddset(&set, COHOST_WD_SIGNAL);
+ 	syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &set, NULL, _NSIG / 8);
+@@ -2695,6 +2706,104 @@
+ }
+ #endif
+ 
++/*
++ * 0057: a user shootdown from outside the home is a host signal to the
++ * home, not an IPI. The IPI went to every CPU, and only the one running
++ * in the home -- if any -- dropped the range; with interrupts off on the
++ * sender it could not be sent at all, and the home kept the old mapping
++ * until its next sync (syscalls#5). The signal goes to the home process
++ * itself, whichever of its threads takes it, wherever they are: guest
++ * code, kernel code with interrupts off, parked. Its handler only unmaps
++ * the range -- a host munmap reaches every thread of the process at once
++ * -- and says so; it takes no lock and needs no CPU, so the sender can
++ * wait for it under any lock and with interrupts off.
++ *
++ * The request is in the image's bss (shared, mapped everywhere), one per
++ * CPU: the sender keeps interrupts off from filling it until the ack,
++ * so nothing else on its CPU uses it meanwhile. The signal carries its
++ * address. The ack is a futex word; the sender looks every 10 ms whether
++ * the home still exists, and stops waiting once it does not -- an exited
++ * home maps nothing. (A zombie still answers kill(); the reaper waits for
++ * every borrower at once, 0053.)
++ *
++ * Every borrower thread keeps the signal unblocked at all times
++ * (borrower_start(), cohost_handler_mask(), cohost_exec_unblock()): with
++ * every thread of the home blocking it, the sender would wait for good.
++ */
++static struct shoot_req {
++	unsigned long start, len;
++	int seq, ack;
++} __attribute__((aligned(64))) shoot_req[COHOST_MAX_CPUS];
++
++#ifdef __aarch64__
++/*
++ * In the home, any thread, any context: on the guest's TLS too (no libc,
++ * no TLS). Full sa_mask, the dump signal too: it ends in two syscalls,
++ * so there is nothing to dump in it, and no cohost_wd_let_in() -- it
++ * needs libc, and this never runs on the kernel process's sigaltstack.
++ */
++static __attribute__((no_stack_protector)) void
++cohost_shoot_handler(int sig, siginfo_t *si, void *ctx)
++{
++	struct shoot_req *q = si->si_value.sival_ptr;
++	int seq;
++
++	if (si->si_code != SI_QUEUE || q < shoot_req || q >= shoot_req + COHOST_MAX_CPUS)
++		return;		/* not a shootdown: someone else's signal */
++	seq = __atomic_load_n(&q->seq, __ATOMIC_ACQUIRE);
++	wd_sys(__NR_munmap, q->start, q->len, 0, 0, 0);
++	__atomic_store_n(&q->ack, seq, __ATOMIC_RELEASE);
++	wd_sys(__NR_futex, (long) &q->ack, FUTEX_WAKE, 1, 0, 0);
++}
++
++/* In the kernel process, before the first borrower: they inherit it. */
++static int shoot_handler_install(void)
++{
++	struct sigaction sa = { };
++
++	sa.sa_sigaction = cohost_shoot_handler;
++	sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
++	sigfillset(&sa.sa_mask);
++	return sigaction(COHOST_SHOOT_SIGNAL, &sa, NULL) < 0 ? -errno : 0;
++}
++#endif
++
++/*
++ * Drop [start, start + len) from home's host mappings and wait until it
++ * has. The caller keeps interrupts off throughout and passes its CPU.
++ * 0, -ESRCH if home exited first, or -errno if no signal could be queued
++ * for 1 s (RLIMIT_SIGPENDING).
++ */
++int os_cohost_shoot(int cpu, int home, unsigned long start, unsigned long len)
++{
++	struct shoot_req *q = &shoot_req[cpu];
++	struct timespec ts = { 0, 10000000 };
++	unsigned long long t0 = mono_ns();
++	siginfo_t si;
++	int seq = q->seq + 1, a;
++
++	q->start = start;
++	q->len = len;
++	__atomic_store_n(&q->seq, seq, __ATOMIC_RELEASE);
++	memset(&si, 0, sizeof(si));
++	si.si_signo = COHOST_SHOOT_SIGNAL;
++	si.si_code = SI_QUEUE;
++	si.si_pid = syscall(__NR_getpid);
++	si.si_uid = syscall(__NR_getuid);
++	si.si_value.sival_ptr = q;
++	while (syscall(__NR_rt_sigqueueinfo, home, COHOST_SHOOT_SIGNAL, &si) < 0) {
++		if (errno != EAGAIN || mono_ns() - t0 > 1000000000ULL)
++			return -errno;
++		syscall(__NR_sched_yield);
++	}
++	while ((a = __atomic_load_n(&q->ack, __ATOMIC_ACQUIRE)) != seq) {
++		if (syscall(__NR_futex, &q->ack, FUTEX_WAIT, a, &ts, NULL, 0) < 0 &&
++		    errno == ETIMEDOUT && syscall(__NR_kill, home, 0) < 0 && errno == ESRCH)
++			return -ESRCH;
++	}
++	return 0;
++}
++
+ /* The watchdog's own output: its own TLS and stack, plain libc is fine. */
+ static int wd_fmt(char *b, int n, int len, const char *fmt, ...)
+ {
+diff --git a/arch/um/os-Linux/internal.h b/arch/um/os-Linux/internal.h
+--- a/arch/um/os-Linux/internal.h
++++ b/arch/um/os-Linux/internal.h
+@@ -50,6 +50,12 @@
+ void cohost_wd_let_in(void *ucontext);
+ 
+ /*
++ * cohost.c, 0057: a user shootdown, sent to the home process itself; see
++ * os_cohost_shoot(). Unblocked in every borrower thread at all times.
++ */
++#define COHOST_SHOOT_SIGNAL	(SIGRTMIN + 2)
++
++/*
+  * cohost.c, 0053: a borrower died under a live task; the next timer
+  * signal on any CPU panics. One load per tick while it is not set.
+  */
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -287,6 +287,7 @@
+ /* C2.3: this host process's pid if it is a borrower with a home, else 0; drop guest mappings */
+ extern int os_cohost_host_pid(void);
+ extern int os_cohost_drop(unsigned long addr, unsigned long len);
++extern int os_cohost_shoot(int cpu, int home, unsigned long start, unsigned long len);
+ extern void os_cohost_switch(void *me, struct os_cohost_home *to, void *you,
+ 			     int cpu, int dead);
+ extern int os_cohost_lend_home(int cpu, void *stack_top, int (*fn)(void *), void *arg,
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -34,7 +34,8 @@
+ extern void um_cohost_flush_user(struct mm_struct *mm, unsigned long start,
+ 				 unsigned long end);
+ extern unsigned long um_user_drops, um_user_shootdowns, um_user_shot,
+-		     um_user_shoot_irqoff;
++		     um_user_shoot_irqoff, um_user_shoot_gone, um_user_shoot_lost;
++extern unsigned long long um_user_shoot_ns, um_user_shoot_max_ns;
+ extern int um_tlb_map_kernel_page(unsigned long addr);
+ extern int um_tlb_kernel_syncing(void);
+ 
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -748,8 +748,16 @@
+ 		   cohost_hot_read(relays), atomic_read(&cohost_stat_sigs));
+ 	os_cohost_spawn_stats(&n, &wait, &max);
+ 	seq_printf(m, "%sspawns %lu wait_ns %llu max_ns %llu\n", prefix, n, wait, max);
+-	seq_printf(m, "%suser_drops %lu shootdowns %lu shot %lu irqoff %lu\n", prefix,
+-		   um_user_drops, um_user_shootdowns, um_user_shot, um_user_shoot_irqoff);
++	/*
++	 * 0057: irqoff counts the shootdowns sent with interrupts off (sent
++	 * like the rest now); gone, a home that exited first; lost, none
++	 * could be sent -- the home kept the old mapping until its next sync
++	 */
++	seq_printf(m, "%suser_drops %lu shootdowns %lu shot %lu irqoff %lu gone %lu lost %lu "
++		   "wait_us %llu max_us %llu\n", prefix,
++		   um_user_drops, um_user_shootdowns, um_user_shot, um_user_shoot_irqoff,
++		   um_user_shoot_gone, um_user_shoot_lost, um_user_shoot_ns / 1000,
++		   um_user_shoot_max_ns / 1000);
+ 	os_cohost_reaper_stats(&n, &dead, &foreign, &live);
+ 	seq_printf(m, "%sreaper registered %d reaped %lu died %lu foreign %lu\n", prefix,
+ 		   live, n, dead, foreign);
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -1171,10 +1171,10 @@
+ 			n, runs, gone, atomic_read(&cohost_stat_vforks),
+ 			n && !lost && gone == n ? "ok" : "CHECK");
+ 		pr_info("cohost_test:   C2.3: user-page shootdowns: %lu dropped in the home process "
+-			"itself, %lu sent from elsewhere (%lu reached the home, %lu skipped with irqs "
+-			"off), %d pages mapped again after a fault\n",
++			"itself, %lu sent from elsewhere (%lu reached the home, %lu of them with irqs "
++			"off, %lu homes gone, %lu not sent), %d pages mapped again after a fault\n",
+ 			um_user_drops, um_user_shootdowns, um_user_shot, um_user_shoot_irqoff,
+-			atomic_read(&cohost_stat_refaults));
++			um_user_shoot_gone, um_user_shoot_lost, atomic_read(&cohost_stat_refaults));
+ 		n = atomic_read(&cohost_stat_children);
+ 		gone = atomic_read(&cohost_stat_reaped);
+ 		early = atomic_read(&cohost_stat_early);
+@@ -1360,6 +1360,8 @@
+  *
+  * kproc: the kernel process's own drop of everything (kr_run()).
+  *
++ * irqoff: 0057's user shootdown sent with interrupts off (ks_run()).
++ *
+  * The write returns the length if B read generation 2, -ESTALE if it read
+  * 1, -ETIME if the test could not be set up as described (B did not map
+  * A, X never saw B asleep, B's replay dropped everything at once, being
+@@ -1664,14 +1666,214 @@
+ 	return ret;
+ }
+ 
++/*
++ * 0057: "irqoff <addr> <tid>", a user shootdown sent with interrupts off.
++ * The writer W is co-hosted; its thread T (tid) writes a counter into the
++ * page at addr -- a private anonymous page of W's, T's alone -- in a loop
++ * with no syscalls. A kernel thread X, in the kernel process, waits until
++ * T holds a CPU and writes, then write-protects the page's PTE under the
++ * PTE lock and flushes it inside local_irq_save(): what reclaim,
++ * compaction or a COW break may do on the phone with interrupts off
++ * (syscalls#5). From then on T must fault before it writes the page again
++ * (the fault makes the PTE writable again: the page is T's alone). X
++ * watches the page: a new value while the PTE is still read-only (read
++ * after the value) is a write through the home's old host mapping -- the
++ * shootdown was lost. Before 0057 it was dropped with interrupts off.
++ *
++ * The write returns the length if T faulted first in every round,
++ * -ESTALE if it wrote through in any, -ETIME if T was never seen writing
++ * on a CPU or never wrote again, -ENXIO if the writer is not co-hosted, -EINVAL if addr is not a
++ * present, writable, private anonymous page of W's or tid not W's thread.
++ */
++struct ks {
++	struct mm_struct *mm;
++	struct task_struct *t;
++	unsigned long addr;
++	int tries, rounds, faulted, stale;
++	unsigned long v0, v1, irqoff, shot;
++	struct completion done;
++};
++
++#define KS_ROUNDS	3
++
++static pte_t *ks_pte(struct mm_struct *mm, unsigned long addr, spinlock_t **ptl)
++{
++	pgd_t *pgd = pgd_offset(mm, addr);
++	p4d_t *p4d;
++	pud_t *pud;
++	pmd_t *pmd;
++
++	if (!pgd_present(*pgd))
++		return NULL;
++	p4d = p4d_offset(pgd, addr);
++	if (!p4d_present(*p4d))
++		return NULL;
++	pud = pud_offset(p4d, addr);
++	if (!pud_present(*pud))
++		return NULL;
++	pmd = pmd_offset(pud, addr);
++	if (!pmd_present(*pmd))
++		return NULL;
++	return pte_offset_map_lock(mm, pmd, addr, ptl);
++}
++
++/*
++ * One round: wait until T is on a CPU and writing through a writable PTE,
++ * write-protect and flush with interrupts off, then see how T's next
++ * write got there. 1: faulted first, 0: written through, -1: no round
++ * (T never seen so, or never wrote again).
++ */
++static int ks_round(struct ks *s, struct vm_area_struct *vma, struct page *page)
++{
++	volatile unsigned long *v = page_address(page);
++	unsigned long flags, irqoff0 = 0, shot0 = 0, until;
++	spinlock_t *ptl;
++	pte_t *pte;
++	int moved = 0, wrote;
++
++	for (; s->tries < 4000 && !moved; s->tries++) {
++		pte = ks_pte(s->mm, s->addr, &ptl);
++		if (!pte)
++			return -1;
++		if (task_curr(s->t) && pte_present(*pte) && pte_write(*pte) &&
++		    pte_page(*pte) == page) {
++			s->v0 = *v;
++			udelay(50);
++			moved = *v != s->v0 && task_curr(s->t);
++		}
++		if (moved) {
++			irqoff0 = READ_ONCE(um_user_shoot_irqoff);
++			shot0 = READ_ONCE(um_user_shot);
++			ptep_set_wrprotect(s->mm, s->addr, pte);
++			local_irq_save(flags);
++			flush_tlb_page(vma, s->addr);
++			local_irq_restore(flags);
++			s->v0 = *v;
++		}
++		pte_unmap_unlock(pte, ptl);
++		if (!moved)
++			usleep_range(200, 400);
++	}
++	if (!moved)
++		return -1;
++	s->irqoff += READ_ONCE(um_user_shoot_irqoff) - irqoff0;
++	s->shot += READ_ONCE(um_user_shot) - shot0;
++	/*
++	 * T's first write after the flush. The PTE is read after the new
++	 * value: still read-only then, the write went through without a fault.
++	 */
++	until = jiffies + 2 * HZ;
++	while (*v == s->v0 && time_before(jiffies, until))
++		cpu_relax();
++	s->v1 = *v;
++	if (s->v1 == s->v0)
++		return -1;
++	pte = ks_pte(s->mm, s->addr, &ptl);
++	if (!pte)
++		return -1;
++	wrote = pte_present(*pte) && !pte_write(*pte) && pte_page(*pte) == page;
++	pte_unmap_unlock(pte, ptl);
++	return !wrote;
++}
++
++/*
++ * X: in the kernel process, while W sleeps in its write. A few rounds: the
++ * first irqs-off drop before 0057 says so with a WARN_ONCE, which is slow
++ * enough for T to take a tick (and so resync) meanwhile.
++ */
++static int ks_x(void *p)
++{
++	struct ks *s = p;
++	struct vm_area_struct *vma;
++	struct page *page = NULL;
++	spinlock_t *ptl;
++	pte_t *pte;
++	int r;
++
++	mmap_read_lock(s->mm);
++	vma = vma_lookup(s->mm, s->addr);
++	if (vma && vma_is_anonymous(vma) &&
++	    (vma->vm_flags & (VM_SHARED | VM_WRITE)) == VM_WRITE) {
++		pte = ks_pte(s->mm, s->addr, &ptl);
++		if (pte) {
++			if (pte_present(*pte) && pte_write(*pte))
++				page = pte_page(*pte);
++			pte_unmap_unlock(pte, ptl);
++		}
++	}
++	for (s->rounds = 0; page && s->rounds < KS_ROUNDS; s->rounds++) {
++		r = ks_round(s, vma, page);
++		if (r < 0)
++			break;
++		s->faulted += r;
++		s->stale += !r;
++	}
++	mmap_read_unlock(s->mm);
++	if (!page)
++		s->rounds = -1;
++	complete(&s->done);
++	return 0;
++}
++
++static int ks_run(unsigned long addr, int tid, char *out, size_t len)
++{
++	struct task_struct *x;
++	struct ks *s;
++	int ret;
++
++	if (!current->thread.cohost_home || !os_cohost_is_borrower())
++		return -ENXIO;
++	s = kzalloc(sizeof(*s), GFP_KERNEL);
++	if (!s)
++		return -ENOMEM;
++	s->addr = addr & PAGE_MASK;
++	s->mm = current->mm;
++	init_completion(&s->done);
++	rcu_read_lock();
++	s->t = find_task_by_vpid(tid);
++	if (s->t)
++		get_task_struct(s->t);
++	rcu_read_unlock();
++	ret = -EINVAL;
++	if (!s->t || s->t->mm != s->mm || s->t == current)
++		goto out;
++	x = kthread_run(ks_x, s, "cohost-shoottest");
++	if (IS_ERR(x)) {
++		ret = PTR_ERR(x);
++		goto out;
++	}
++	wait_for_completion(&s->done);
++	if (s->rounds < 0)
++		ret = -EINVAL;
++	else if (s->stale)
++		ret = -ESTALE;
++	else
++		ret = s->faulted ? 0 : -ETIME;
++	snprintf(out, len, "irqoff: %d rounds after %d tries, T faulted first %d, "
++		 "wrote through a read-only PTE %d, irqoff +%lu shot +%lu (%s)",
++		 s->rounds, s->tries, s->faulted, s->stale, s->irqoff, s->shot,
++		 ret == 0 ? "ok" : ret == -ESTALE ? "WRONG" :
++		 ret == -EINVAL ? "bad page" : "no test");
++out:
++	if (s->t)
++		put_task_struct(s->t);
++	kfree(s);
++	return ret;
++}
++
+ static ssize_t kt_write(struct file *file, const char __user *ubuf, size_t n, loff_t *pos)
+ {
+-	char cmd[8] = { };
+-	int ret, lap, i;
++	char cmd[48] = { };
++	unsigned long addr = 0;
++	int ret, lap, i, tid = 0;
+ 
+ 	if (copy_from_user(cmd, ubuf, min(n, sizeof(cmd) - 1)))
+ 		return -EFAULT;
+-	if (!strncmp(cmd, "lap", 3))
++	if (!strncmp(cmd, "irqoff ", 7)) {
++		if (sscanf(cmd + 7, "%lx %d", &addr, &tid) != 2)
++			return -EINVAL;
++		lap = 3;
++	} else if (!strncmp(cmd, "lap", 3))
+ 		lap = 1;
+ 	else if (!strncmp(cmd, "tag", 3))
+ 		lap = 0;
+@@ -1684,7 +1886,8 @@
+ 	/* no test (-ETIME): what it waits for can be slow on a busy boot */
+ 	for (i = 1; i <= 3; i++) {
+ 		kt_last[0] = 0;
+-		ret = lap == 2 ? kr_run(kt_last, sizeof(kt_last)) :
++		ret = lap == 3 ? ks_run(addr, tid, kt_last, sizeof(kt_last)) :
++		      lap == 2 ? kr_run(kt_last, sizeof(kt_last)) :
+ 				 kt_run(lap, kt_last, sizeof(kt_last));
+ 		if (kt_last[0])
+ 			pr_info("cohost_kvm_test: %s, try %d\n", kt_last, i);

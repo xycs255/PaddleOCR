@@ -1580,9 +1580,49 @@ static int kv_one(const char *path, const char *cmd, char *line, int len)
 	return -e;
 }
 
+/*
+ * 0057, "irqoff": a thread T of this process writes a counter into a page
+ * of its own, with no syscalls, while the kernel write-protects that page
+ * and flushes it with interrupts off from the kernel process; T must fault
+ * before its next write (ks_run() in kernel/cohost_test.c). Needs T and
+ * the kernel thread on two CPUs at once.
+ */
+static volatile unsigned long *ks_page;
+static volatile int ks_stop, ks_tid;
+
+static void *ks_loop(void *unused)
+{
+	ks_tid = syscall(SYS_gettid);
+	while (!ks_stop)
+		(*ks_page)++;
+	return NULL;
+}
+
+static int ks_child(const char *path, char *line, int len)
+{
+	char cmd[48];
+	pthread_t th;
+	unsigned long v;
+	int e, k;
+
+	ks_page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (ks_page == MAP_FAILED)
+		return -ENOMEM;
+	*ks_page = 1;
+	if (pthread_create(&th, NULL, ks_loop, NULL))
+		return -EAGAIN;
+	for (k = 0, v = *ks_page; k < 1000 && (!ks_tid || *ks_page == v); k++)
+		ms_sleep(1);		/* it has started writing */
+	snprintf(cmd, sizeof(cmd), "irqoff %lx %d", (unsigned long) ks_page, ks_tid);
+	e = kv_one(path, cmd, line, len);
+	ks_stop = 1;
+	pthread_join(th, NULL);
+	return e;
+}
+
 static int kv_tests(void)
 {
-	static const char *const cmd[3] = { "lap", "tag", "kproc" };
+	static const char *const cmd[4] = { "lap", "tag", "kproc", "irqoff" };
 	const char *dir = "/cohost-kv-proc";
 	char *res = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	char path[64];
@@ -1598,17 +1638,22 @@ static int kv_tests(void)
 		snprintf(path, sizeof(path), "%s/cohost-kvm-test", dir);
 	}
 	printf("cohost-hello: kvm:");
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < 4; i++) {
 		char *line = res + i * 1024;
 		int st, e;
 		pid_t p;
 
+		if (i == 3 && sysconf(_SC_NPROCESSORS_ONLN) < 2) {
+			printf(" %s: one CPU, skipped;", cmd[i]);
+			continue;
+		}
 		fflush(stdout);
 		memset(line, 0, 1024);
 		p = fork();
 		if (p == 0) {
 			alarm(60);
-			e = kv_one(path, cmd[i], line + 4, 1020);
+			e = i == 3 ? ks_child(path, line + 4, 1020) :
+				     kv_one(path, cmd[i], line + 4, 1020);
 			memcpy(line, &e, sizeof(e));
 			_exit(0);
 		}
