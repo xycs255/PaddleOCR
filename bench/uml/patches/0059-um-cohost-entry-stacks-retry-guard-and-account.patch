@@ -1,0 +1,550 @@
+Subject: [PATCH] um/cohost: entry stacks retry, guard and account
+
+Every borrower holds a 16 KiB kernel stack and a 64 KiB entry stack,
+every host thread a 64 KiB entry stack and its host TLS, all from
+alloc_pages(GFP_KERNEL). With memory fragmented (and this kernel has no
+compaction) that went wrong three ways: the order-1 and order-2 ones
+called the OOM killer although half of memory was free, the order-4
+ones failed with a warning and a stack dump each, and a fork child was
+only found to have no stacks after its parent had its pid -- it was
+killed ("lost"), and a thread's creator got ENOMEM. Nothing guarded the
+entry stack below either, where all kernel code of a co-hosted task
+runs under nested host signal frames (C3 entry#7, memory#3).
+
+- The stacks and the TLS are allocated with __GFP_RETRY_MAYFAIL |
+  __GFP_NOWARN (reclaim as long as it helps, never the OOM killer),
+  and once more after drain_all_pages(). cohost_fail_stack=N makes
+  every Nth allocation fail.
+- A fork child's stacks are allocated in copy_thread(), in the parent
+  (cohost_fork_prepare()), where a failure is still the fork's: clone
+  returns EAGAIN, as it does for a thread (was ENOMEM), with a
+  ratelimited pr_err. cohost_move_current() uses the prepared stacks;
+  a child that never gets its borrower frees them with the task.
+- The lowest word of every entry stack is a canary, set where the
+  entry state below it is set up and checked on every way back to the
+  guest: one load. A dead one is a panic there. It is checked again
+  when the stack is freed, for a task killed inside the kernel.
+- Entry stacks are handed out zeroed, so the first word that is not
+  zero tells how deep one got: measured when it is freed, and for the
+  stacks in use on each read of /proc/cohost.
+- /proc/cohost: "stacks allocs A retries R fails F entry_freed N
+  entry_hwm H of 61440 overflows O" (also in /proc/umlstat) and
+  "entry_live N deepest D pid P overflows O"; held_bytes counts a fork
+  child's stacks from the fork on.
+- Test: cohost-hello 'mass' item (alone, mem=1024M): a tmpfs file with
+  a hole punched in every other page fragments memory, then 50
+  processes of 20 threads each are alive at once. Nothing may be lost,
+  every failed clone must say EAGAIN and be counted as a failed
+  allocation, no entry stack deeper than 48 KiB or run over.
+
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -100,6 +100,8 @@
+ extern int cohost_move_current(void);
+ /* kernel/process.c: a co-hosted task's fork child moves to its own borrower */
+ extern void __noreturn cohost_child_start(void);
++/* kernel/process.c (0059): its borrower's stacks, at the fork; 0 or -EAGAIN */
++extern int cohost_fork_prepare(struct task_struct *p);
+ /* kernel/process.c (C2): a thread of a co-hosted task, a host thread in its borrower */
+ extern int cohost_thread_create(struct task_struct *p);
+ extern void __noreturn cohost_thread_start(void);
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -319,6 +319,9 @@
+ extern void os_cohost_kvm_catch_up(void);
+ extern int os_kern_sync_depth(int delta);
+ extern void os_cohost_set_entry_stack(void *base, unsigned long size);
++/* 0059: its deepest use in bytes (-1: overflowed, 0: never set up), of how many */
++extern long os_cohost_entry_used(void *base);
++extern unsigned long os_cohost_entry_room(void);
+ /* C1.8b: fork / exec / exit */
+ extern int os_cohost_move_home(int cpu, void *stack_top, int (*fn)(void *), void *arg,
+ 			       struct os_cohost_home *home, int *host_pid);
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -145,6 +145,84 @@
+ atomic_long_t cohost_stat_held;
+ 
+ /*
++ * 0059: every borrower holds a kernel stack and an entry stack, every
++ * host thread an entry stack and its host TLS: 16 and 64 KiB runs of
++ * pages (and what the TLS takes), for as long as the task lives. Once
++ * memory is fragmented a run of 16 pages is not there for the asking,
++ * and plain GFP_KERNEL gives up on one early, with a warning and a stack
++ * dump per failure. So they are asked for the patient way --
++ * __GFP_RETRY_MAYFAIL: reclaim until it stops helping, never the OOM
++ * killer -- and once more after the per-CPU free lists went back to the
++ * buddy lists, where their pages can merge. If that fails too the clone
++ * fails with EAGAIN (cohost_fork_prepare(), cohost_thread_create()): the
++ * guest hears it, where a child without stacks could only be killed.
++ *
++ * cohost_fail_stack=N: every Nth of these allocations fails, to see that
++ * path. /proc/cohost "stacks": retries, fails, and what the entry stacks
++ * were used for (cohost_entry_account()).
++ */
++static int cohost_fail_stack;
++core_param(cohost_fail_stack, cohost_fail_stack, int, 0444);
++static atomic_t cohost_stack_allocs, cohost_stack_retries, cohost_stack_fails;
++static atomic_t cohost_entry_overflows;
++static unsigned long cohost_entry_hwm;		/* only the reaper writes it */
++static atomic_long_t cohost_entry_freed;
++
++static struct page *cohost_alloc_stack(unsigned int order, gfp_t extra)
++{
++	const gfp_t gfp = GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN | extra;
++	int n = atomic_inc_return(&cohost_stack_allocs);
++	struct page *page;
++
++	if (unlikely(cohost_fail_stack > 0 && !(n % cohost_fail_stack))) {
++		atomic_inc(&cohost_stack_fails);
++		return NULL;
++	}
++	page = alloc_pages(gfp, order);
++	if (likely(page))
++		return page;
++	atomic_inc(&cohost_stack_retries);
++	drain_all_pages(NULL);
++	page = alloc_pages(gfp, order);
++	if (!page)
++		atomic_inc(&cohost_stack_fails);
++	return page;
++}
++
++/*
++ * The entry stack: zeroed, so that the words a task leaves on it tell how
++ * deep it got (os_cohost_entry_used()); 64 KiB of memset per fork or
++ * thread, next to the fork itself.
++ */
++static struct page *cohost_alloc_entry(void)
++{
++	return cohost_alloc_stack(COHOST_ENTRY_ORDER, __GFP_ZERO);
++}
++
++/*
++ * An entry stack is about to be freed: how deep its task got, for the
++ * high-water mark in /proc/cohost, and whether its canary is alive. The
++ * ways back to the guest check that too (and stop the kernel), but a task
++ * killed inside the kernel never takes one.
++ */
++static void cohost_entry_account(struct page *entry, int host_pid, int task_pid)
++{
++	long used = os_cohost_entry_used(page_address(entry));
++
++	if (used < 0) {
++		atomic_inc(&cohost_entry_overflows);
++		pr_err("cohost: entry stack overflow: a stack of pid %d (host pid %d) ran over its end\n",
++		       task_pid, host_pid);
++		return;
++	}
++	if (!used)
++		return;
++	atomic_long_inc(&cohost_entry_freed);
++	if (used > cohost_entry_hwm)
++		WRITE_ONCE(cohost_entry_hwm, used);
++}
++
++/*
+  * A co-hosted task cannot go on: the kernel failed it at step (spawn,
+  * start, sync, run, thread), with err. The caller kills it.
+  */
+@@ -460,7 +538,7 @@
+ struct cohost_child {
+ 	struct os_cohost_home home;
+ 	struct page *stack, *entry;
+-	int pid;
++	int pid;			/* its host process; 0: it has none (yet) */
+ 	int task_pid;			/* whose borrower: said if it dies badly */
+ 	unsigned long held;		/* bytes of the pages above, for /proc/cohost */
+ 	struct llist_node dead;
+@@ -524,24 +602,80 @@
+  * Returns only on failure, with nothing left allocated: what the task
+  * does then is the caller's choice.
+  */
++/*
++ * 0059: a borrower's two stacks, held from here on (cohost_stat_held)
++ * until cohost_child_free(). NULL: no memory, said by the caller.
++ */
++static struct cohost_child *cohost_child_alloc(void)
++{
++	struct cohost_child *c = kzalloc(sizeof(*c), GFP_KERNEL);
++
++	if (!c)
++		return NULL;
++	c->stack = cohost_alloc_stack(BORROW_STACK_ORDER, 0);
++	c->entry = c->stack ? cohost_alloc_entry() : NULL;
++	if (!c->entry) {
++		if (c->stack)
++			__free_pages(c->stack, BORROW_STACK_ORDER);
++		kfree(c);
++		return NULL;
++	}
++	c->held = (PAGE_SIZE << BORROW_STACK_ORDER) + (PAGE_SIZE << COHOST_ENTRY_ORDER);
++	atomic_long_add(c->held, &cohost_stat_held);
++	return c;
++}
++
++/* A borrower's or a host thread's memory, when no host code can use it any more */
++static void cohost_child_free(struct cohost_child *c)
++{
++	cohost_entry_account(c->entry, c->pid, c->task_pid);
++	atomic_long_sub(c->held, &cohost_stat_held);
++	if (c->stack)
++		__free_pages(c->stack, BORROW_STACK_ORDER);
++	__free_pages(c->entry, COHOST_ENTRY_ORDER);
++	if (c->tls)
++		__free_pages(c->tls, c->tls_order);
++	kfree(c);
++}
++
++/*
++ * 0059: copy_thread() for a co-hosted task's fork child, in the parent:
++ * the stacks of the borrower the child will move to when it first runs
++ * (cohost_child_start()), while a failure can still be the fork's own.
++ * Found only there, in the child, it could no longer be reported: the
++ * parent had its pid, and the child was killed.
++ */
++int cohost_fork_prepare(struct task_struct *p)
++{
++	struct cohost_child *c = cohost_child_alloc();
++
++	if (!c) {
++		pr_err_ratelimited("cohost: no stacks for a fork child of pid %d (%s): the fork fails with EAGAIN\n",
++				   task_pid_nr(current), current->comm);
++		return -EAGAIN;
++	}
++	/* freed with the task (arch_release_task_struct()), even one that never runs */
++	p->thread.cohost_child = c;
++	return 0;
++}
++
+ int cohost_move_current(void)
+ {
+-	struct cohost_child *c;
++	struct cohost_child *c = current->thread.cohost_child;
++	bool prepared = c;		/* by cohost_fork_prepare(): the task's to free */
+ 	unsigned long flags;
+ 	int err = -ENOMEM;
+ 
+ 	/* already in a borrower, or a thread of one */
+-	if (current->thread.cohost_home || current->thread.cohost_child)
++	if (current->thread.cohost_home || (c && (c->pid || c->thread)))
+ 		return -EBUSY;
+ 	if (!current->mm || !current->mm->context.cohost)
+ 		return -EINVAL;
+-	c = kzalloc(sizeof(*c), GFP_KERNEL);
++	/* at an exec cohost= named (0047), the test: nobody to report it to */
++	if (!c)
++		c = cohost_child_alloc();
+ 	if (!c)
+ 		return -ENOMEM;
+-	c->stack = alloc_pages(GFP_KERNEL, BORROW_STACK_ORDER);
+-	c->entry = alloc_pages(GFP_KERNEL, COHOST_ENTRY_ORDER);
+-	if (!c->stack || !c->entry)
+-		goto fail;
+ 	if (atomic_inc_return(&cohost_moves) == cohost_fail_spawn) {
+ 		err = -EAGAIN;			/* cohost_fail_spawn=N */
+ 		goto fail;
+@@ -549,8 +683,6 @@
+ 	c->task_pid = task_pid_nr(current);
+ 	c->home.task_pid = task_tgid_nr(current);
+ 	get_task_comm(c->home.task_comm, current);
+-	c->held = (PAGE_SIZE << BORROW_STACK_ORDER) + (PAGE_SIZE << COHOST_ENTRY_ORDER);
+-	atomic_long_add(c->held, &cohost_stat_held);
+ 	/*
+ 	 * Counted here, before the borrower exists, not in it: the reaper
+ 	 * counts it gone, and a count of the borrower's own could come
+@@ -566,21 +698,17 @@
+ 				  &c->home, &c->pid);
+ 	/* only on failure */
+ 	current->thread.cohost_home = NULL;
+-	current->thread.cohost_child = NULL;
++	current->thread.cohost_child = prepared ? c : NULL;
+ 	local_irq_restore(flags);
+ 	atomic_dec(&cohost_stat_children);
+-	atomic_long_sub(c->held, &cohost_stat_held);
+ 	/*
+ 	 * The home was published: a /proc/cohost reader may still hold it,
+ 	 * under RCU only. It may sleep here (the caller holds no locks).
+ 	 */
+ 	synchronize_rcu();
+ fail:
+-	if (c->stack)
+-		__free_pages(c->stack, BORROW_STACK_ORDER);
+-	if (c->entry)
+-		__free_pages(c->entry, COHOST_ENTRY_ORDER);
+-	kfree(c);
++	if (!prepared)
++		cohost_child_free(c);
+ 	return err;
+ }
+ 
+@@ -609,25 +737,28 @@
+ {
+ 	unsigned long need = os_cohost_thread_tls_size();
+ 	struct cohost_child *c;
+-	int err = -ENOMEM;
++	int err;
+ 
+ 	if (!need)
+ 		return -EINVAL;
+ 	c = kzalloc(sizeof(*c), GFP_KERNEL);
+ 	if (!c)
+-		return -ENOMEM;
++		return -EAGAIN;
+ 	c->thread = 1;
+ 	c->tls_order = get_order(need);
+-	c->entry = alloc_pages(GFP_KERNEL, COHOST_ENTRY_ORDER);
+-	c->tls = alloc_pages(GFP_KERNEL, c->tls_order);
+-	if (!c->entry || !c->tls)
++	c->entry = cohost_alloc_entry();
++	c->tls = c->entry ? cohost_alloc_stack(c->tls_order, 0) : NULL;
++	if (!c->tls) {
++		err = -EAGAIN;		/* what pthread_create() says for it */
+ 		goto fail;
++	}
+ 	err = os_cohost_thread_create(&c->home, page_address(c->entry),
+ 				      page_address(c->tls), PAGE_SIZE << c->tls_order,
+ 				      &c->ctid);
+ 	if (err)
+ 		goto fail;
+ 	c->pid = c->home.pid;
++	c->task_pid = task_tgid_nr(current);	/* p has no pid yet */
+ 	c->held = (PAGE_SIZE << COHOST_ENTRY_ORDER) + (PAGE_SIZE << c->tls_order);
+ 	atomic_long_add(c->held, &cohost_stat_held);
+ 	/* released (arch_release_task_struct) even if the clone fails later */
+@@ -675,6 +806,11 @@
+ 	int again = 0, status = 0;
+ 
+ 	llist_for_each_entry_safe(c, tmp, n, dead) {
++		/* 0059: a fork child that never got its borrower, only its stacks */
++		if (!c->thread && !c->pid) {
++			cohost_child_free(c);
++			continue;
++		}
+ 		if (c->thread ? !os_cohost_thread_gone(&c->home, &c->ctid) :
+ 				!os_cohost_reap(&c->home, &status)) {
+ 			llist_add(&c->dead, &cohost_dead);
+@@ -689,12 +825,6 @@
+ 		if (!c->thread && status)
+ 			pr_warn_ratelimited("cohost: borrower host pid %d of pid %d died: wait status %#x\n",
+ 					    c->pid, c->task_pid, status);
+-		atomic_long_sub(c->held, &cohost_stat_held);
+-		if (c->stack)
+-			__free_pages(c->stack, BORROW_STACK_ORDER);
+-		__free_pages(c->entry, COHOST_ENTRY_ORDER);
+-		if (c->tls)
+-			__free_pages(c->tls, c->tls_order);
+ 		/*
+ 		 * Ordered after the count of its fork, for the readers that
+ 		 * take the reaped count first (cohost_stat_show()): whoever
+@@ -702,7 +832,7 @@
+ 		 */
+ 		smp_mb__before_atomic();
+ 		atomic_inc(c->thread ? &cohost_stat_threads_reaped : &cohost_stat_reaped);
+-		kfree(c);
++		cohost_child_free(c);
+ 	}
+ 	if (again)
+ 		queue_delayed_work(system_dfl_wq, &cohost_reap_work, 1);
+@@ -745,6 +875,17 @@
+ 	seq_printf(m, "%sthreads live %d total %d\n", prefix,
+ 		   threads > threads_reaped ? threads - threads_reaped : 0, threads);
+ 	seq_printf(m, "%sheld_bytes %ld\n", prefix, atomic_long_read(&cohost_stat_held));
++	/*
++	 * 0059: the stack allocations that needed their second try and
++	 * those that failed (a clone that said EAGAIN, mostly); the entry
++	 * stacks freed after use, the deepest of them in bytes, of what an
++	 * entry stack has, and those found run over
++	 */
++	seq_printf(m, "%sstacks allocs %d retries %d fails %d entry_freed %ld entry_hwm %lu of %lu overflows %d\n",
++		   prefix, atomic_read(&cohost_stack_allocs), atomic_read(&cohost_stack_retries),
++		   atomic_read(&cohost_stack_fails), atomic_long_read(&cohost_entry_freed),
++		   READ_ONCE(cohost_entry_hwm), os_cohost_entry_room(),
++		   atomic_read(&cohost_entry_overflows));
+ 	seq_printf(m, "%sexecs %d switches %lu\n", prefix,
+ 		   atomic_read(&cohost_stat_execs), os_cohost_switches());
+ 	seq_printf(m, "%ssyscalls %ld faults %ld kfaults %ld relays %ld signals %d\n", prefix,
+@@ -1047,9 +1188,35 @@
+ static int cohost_proc_show(struct seq_file *m, void *v)
+ {
+ 	struct task_struct *p, *t;
++	long used, deepest = 0;
++	int live = 0, over = 0, deepest_pid = 0;
+ 
+ 	seq_printf(m, "policy %s\n", cohost_policy_on ? cohost_policy_arg : "off");
+ 	cohost_stat_show(m, "");
++	/*
++	 * 0059: the entry stacks in use now, as "stacks" has it for those
++	 * freed: how many, the deepest and whose, and those whose canary is
++	 * dead. Their memory outlives the task (cohost_reap()), and reading
++	 * a stack its task runs on is only a number that may be behind.
++	 */
++	rcu_read_lock();
++	for_each_process_thread(p, t) {
++		struct cohost_child *c = READ_ONCE(t->thread.cohost_child);
++
++		if (!c || !READ_ONCE(t->thread.cohost_home))
++			continue;
++		used = os_cohost_entry_used(page_address(c->entry));
++		live++;
++		if (used < 0)
++			over++;
++		if (used > deepest) {
++			deepest = used;
++			deepest_pid = task_pid_nr(t);
++		}
++	}
++	rcu_read_unlock();
++	seq_printf(m, "entry_live %d deepest %ld pid %d overflows %d\n", live, deepest,
++		   deepest_pid, over);
+ 	seq_puts(m, "tasks: pid tgid host_pid host_tid cpu syscalls comm\n");
+ 	rcu_read_lock();
+ 	for_each_process_thread(p, t) {
+diff --git a/arch/um/kernel/process.c b/arch/um/kernel/process.c
+--- a/arch/um/kernel/process.c
++++ b/arch/um/kernel/process.c
+@@ -238,6 +238,9 @@
+ 			ret = arch_set_tls(p, tls);
+ 		if (!ret && handler == cohost_thread_handler)
+ 			ret = cohost_thread_create(p);
++		/* 0059: a fork child's stacks, while the fork can still fail */
++		if (!ret && handler == cohost_fork_handler)
++			ret = cohost_fork_prepare(p);
+ 	}
+ 
+ 	return ret;
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -917,6 +917,64 @@
+ }
+ 
+ /*
++ * 0059: the entry stack is where all kernel code of a co-hosted task
++ * runs, with the host's signal frames (a timer tick, an IPI, a shootdown,
++ * a fault in kernel code, each several KiB and more where SVE is) nested
++ * on top. Nothing stops it below: the state above sits there, and below
++ * that whatever kernel page comes first. So its lowest word holds a
++ * canary, looked at on every way back to the guest -- one load, the state
++ * pointer is at hand -- and once more when the stack is freed, where the
++ * deepest use is measured too (os_cohost_entry_used(); the kernel hands
++ * out zeroed stacks for that). A dead canary on the way to the guest
++ * stops the kernel: something below the stack was overwritten, and what
++ * breaks next would be far from the cause.
++ */
++#define COHOST_CANARY		0x5ac0de57ac0ca9a7UL
++#define cohost_canary(pp)	(((unsigned long *) (pp))[COHOST_PP_SPACE / sizeof(long)])
++
++static __attribute__((__noinline__)) void cohost_canary_dead(struct cohost_perproc *pp)
++{
++	panic("cohost: entry stack overflow in host pid %d tid %d: the word at %p is %#lx",
++	      (int) syscall(__NR_getpid), (int) syscall(__NR_gettid),
++	      &cohost_canary(pp), cohost_canary(pp));
++}
++
++/* Last thing before a handler gives the thread back to the guest's TLS */
++static inline __attribute__((always_inline)) void cohost_canary_check(struct cohost_perproc *pp)
++{
++	if (__builtin_expect(cohost_canary(pp) != COHOST_CANARY, 0))
++		cohost_canary_dead(pp);
++}
++
++/* What an entry stack has: its size less the state below it */
++unsigned long os_cohost_entry_room(void)
++{
++	return COHOST_ENTRY_SIZE - COHOST_PP_SPACE;
++}
++
++/*
++ * The deepest the entry stack at base ever got, in bytes from its top, as
++ * far as the words it left behind tell (a stack handed out zeroed): the
++ * first one that is not zero, from the bottom. -1 if its canary is dead
++ * -- it overflowed --, 0 if it was never set up (its task never ran: the
++ * state below it is still zero too).
++ */
++long os_cohost_entry_used(void *base)
++{
++	struct cohost_perproc *pp = base;
++	unsigned long *w = &cohost_canary(pp);
++	unsigned long *top = (unsigned long *) ((char *) base + COHOST_ENTRY_SIZE);
++
++	if (!*w && !pp->host_tp)
++		return 0;
++	if (*w != COHOST_CANARY)
++		return -1;
++	for (w++; w < top && !*w; w++)
++		;
++	return (char *) top - (char *) w;
++}
++
++/*
+  * C1.10b: the CPU's timer (SIGALRM) and IPIs reach a borrower while it
+  * runs guest code. Kernel code in a borrower takes them as the kernel
+  * process does -- UML's own handlers, its soft interrupt flag -- so they
+@@ -974,6 +1032,7 @@
+ 		cohost_async(SIG_BLOCK);
+ 	put_fp_to_mc(r, &uc->uc_mcontext);
+ 	get_mc_from_regs(r, &uc->uc_mcontext, 0);
++	cohost_canary_check(pp);
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
+ }
+ 
+@@ -1021,6 +1080,7 @@
+ 	cohost_async(SIG_BLOCK);
+ 	put_fp_to_mc(r, &uc->uc_mcontext);
+ 	get_mc_from_regs(r, &uc->uc_mcontext, 0);
++	cohost_canary_check(pp);
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
+ }
+ 
+@@ -1069,6 +1129,7 @@
+ 	}
+ 	pp = alt;
+ 	memset(pp, 0, sizeof(*pp));
++	cohost_canary(pp) = COHOST_CANARY;
+ 	ss.ss_sp = alt + COHOST_PP_SPACE;
+ 	ss.ss_size = COHOST_ENTRY_SIZE - COHOST_PP_SPACE;
+ 	if (sigaltstack(&ss, NULL) < 0)
+@@ -1149,6 +1210,7 @@
+ 		err = pp->fault((unsigned long) si->si_addr, uc->uc_mcontext.pc, is_write);
+ 		if (err)
+ 			os_cohost_leave(-2000 + err);
++		cohost_canary_check(pp);
+ 		asm volatile("msr tpidr_el0, %0" : : "r" (guest_tp) : "memory");
+ 		return;
+ 	}
+@@ -1176,6 +1238,7 @@
+ 	cohost_async(SIG_BLOCK);
+ 	put_fp_to_mc(r, &uc->uc_mcontext);
+ 	get_mc_from_regs(r, &uc->uc_mcontext, 0);
++	cohost_canary_check(pp);
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
+ }
+ 
+@@ -1207,6 +1270,7 @@
+ 	cohost_async(SIG_BLOCK);
+ 	put_fp_to_mc(r, &uc->uc_mcontext);
+ 	get_mc_from_regs(r, &uc->uc_mcontext, 0);
++	cohost_canary_check(pp);
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
+ }
+ 
+@@ -1226,6 +1290,7 @@
+ 
+ 	put_fp_to_mc(r, &uc->uc_mcontext);
+ 	get_mc_from_regs(r, &uc->uc_mcontext, 0);
++	cohost_canary_check(pp);
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
+ }
+ 
+@@ -2515,6 +2580,7 @@
+ #endif
+ 	/* the creator's entry state: the same handlers, its own counters */
+ 	memcpy(pp, self_pp, sizeof(*pp));
++	cohost_canary(pp) = COHOST_CANARY;
+ 	pp->host_tp = ntp;
+ 	pp->entries = pp->faults = pp->irqs = 0;
+ 	pp->leave_code = 0;

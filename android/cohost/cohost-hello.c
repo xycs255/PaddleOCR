@@ -2129,6 +2129,322 @@ static int clone_tests(void)
 }
 
 /*
+ * 0059: many co-hosted tasks at once, with memory fragmented. Every
+ * co-hosted process holds a 16 KiB kernel stack and a 64 KiB entry stack
+ * in the kernel, every thread a 64 KiB entry stack and its host TLS: runs
+ * of pages the kernel may not find once free memory is in single pages.
+ * It must then say EAGAIN to the fork or the pthread_create -- not kill
+ * the child after its parent has the pid, not ENOMEM, no task "lost".
+ *
+ * Fragmenting: a tmpfs file of <MiB> (unreclaimable without swap, and
+ * never mapped, so the host sees none of it), then a hole punched in every
+ * other page: half of it is free again, one page at a time. /proc/buddyinfo
+ * says what is left in runs of 16 pages and more. Then <procs> processes
+ * of <threads> threads each, all alive at once and asleep in the kernel
+ * (on their entry stacks), where /proc/cohost says what they hold.
+ * After they are gone: nothing lost, every failure an EAGAIN and counted
+ * by the kernel as a failed allocation ("stacks ... fails"), the deepest
+ * use of an entry stack under 48 KiB of its 60, no stack run over.
+ *
+ * Alone, as vm.cohost_selftest=/cohost-hello,mass[,MiB[,procs[,threads]]]
+ * with mem=1024M: it is not part of the full run.
+ * cohost_fail_stack=N makes every Nth allocation fail whatever is free.
+ */
+#include <linux/futex.h>
+#include <linux/falloc.h>
+
+struct ms {
+	int go;				/* a futex: 0 until all may go */
+	int ready, started;		/* processes done creating, threads running */
+	int thr_ok, thr_eagain, thr_other, thr_errno, join_bad;
+};
+
+struct ms_stat {
+	long live_b, live_t, held, lost;
+	long allocs, retries, fails, freed, hwm, room, overflows;
+	long live, live_deepest, live_over;	/* the entry stacks in use */
+	int found;			/* 1: counters, 2: the stacks line, 4: this task is listed */
+};
+
+static void ms_stat(struct ms_stat *v)
+{
+	const char *dir = "/cohost-ms-proc";
+	char path[64], line[200];
+	int mounted = 0;
+	FILE *f;
+
+	memset(v, 0, sizeof(*v));
+	f = fopen("/proc/cohost", "r");
+	if (!f) {
+		mkdir(dir, 0755);
+		if (mount("proc", dir, "proc", 0, NULL) == 0)
+			mounted = 1;
+		snprintf(path, sizeof(path), "%s/cohost", dir);
+		f = fopen(path, "r");
+	}
+	while (f && fgets(line, sizeof(line), f)) {
+		long a, b;
+		int pid;
+
+		if (sscanf(line, "borrowers live %ld total %ld", &a, &b) == 2)
+			v->live_b = a, v->found |= 1;
+		if (sscanf(line, "threads live %ld total %ld", &a, &b) == 2)
+			v->live_t = a;
+		sscanf(line, "held_bytes %ld", &v->held);
+		sscanf(line, "lost %ld early", &v->lost);
+		if (sscanf(line, "stacks allocs %ld retries %ld fails %ld entry_freed %ld "
+			   "entry_hwm %ld of %ld overflows %ld", &v->allocs, &v->retries,
+			   &v->fails, &v->freed, &v->hwm, &v->room, &v->overflows) == 7)
+			v->found |= 2;
+		sscanf(line, "entry_live %ld deepest %ld pid %*d overflows %ld", &v->live,
+		       &v->live_deepest, &v->live_over);
+		if (sscanf(line, "task %d ", &pid) == 1 && pid == getpid())
+			v->found |= 4;
+	}
+	if (f)
+		fclose(f);
+	if (mounted)
+		umount(dir);
+	rmdir(dir);
+}
+
+/* free memory in runs of 16 pages and more, in MiB; *all: all of it */
+static long ms_buddy(long *all)
+{
+	char line[400], *q;
+	long big = 0, sum = 0;
+	FILE *f = fopen("/proc/buddyinfo", "r");
+	int mounted = 0;
+
+	if (!f) {
+		mkdir("/cohost-ms-proc", 0755);
+		if (mount("proc", "/cohost-ms-proc", "proc", 0, NULL) == 0)
+			mounted = 1;
+		f = fopen("/cohost-ms-proc/buddyinfo", "r");
+	}
+	while (f && fgets(line, sizeof(line), f)) {
+		int order = 0;
+
+		q = strstr(line, "zone");
+		if (!q)
+			continue;
+		q += 4;
+		while (*q == ' ')
+			q++;
+		while (*q && *q != ' ')
+			q++;			/* the zone's name */
+		for (;; order++) {
+			char *e;
+			long n = strtol(q, &e, 10);
+
+			if (e == q)
+				break;
+			q = e;
+			sum += n << order;
+			if (order >= 4)
+				big += n << order;
+		}
+	}
+	if (f)
+		fclose(f);
+	if (mounted)
+		umount("/cohost-ms-proc");
+	rmdir("/cohost-ms-proc");
+	*all = sum >> 8;
+	return big >> 8;
+}
+
+static void *ms_thread(void *arg)
+{
+	struct ms *m = arg;
+
+	__atomic_add_fetch(&m->started, 1, __ATOMIC_ACQ_REL);
+	while (!__atomic_load_n(&m->go, __ATOMIC_ACQUIRE))
+		syscall(SYS_futex, &m->go, FUTEX_WAIT, 0, NULL, NULL, 0);
+	return NULL;
+}
+
+static void ms_child(struct ms *m, int nthr)
+{
+	pthread_t *t = calloc(nthr, sizeof(*t));
+	char *made = calloc(nthr, 1);
+	pthread_attr_t attr;
+	int k, bad = 0;
+
+	alarm(1800);
+	pthread_attr_init(&attr);
+	pthread_attr_setstacksize(&attr, 256 << 10);
+	for (k = 0; t && made && k < nthr; k++) {
+		int err = pthread_create(&t[k], &attr, ms_thread, m);
+
+		if (!err) {
+			made[k] = 1;
+			__atomic_add_fetch(&m->thr_ok, 1, __ATOMIC_ACQ_REL);
+		} else if (err == EAGAIN) {
+			__atomic_add_fetch(&m->thr_eagain, 1, __ATOMIC_ACQ_REL);
+		} else {
+			__atomic_add_fetch(&m->thr_other, 1, __ATOMIC_ACQ_REL);
+			__atomic_store_n(&m->thr_errno, err, __ATOMIC_RELEASE);
+		}
+	}
+	__atomic_add_fetch(&m->ready, 1, __ATOMIC_ACQ_REL);
+	while (!__atomic_load_n(&m->go, __ATOMIC_ACQUIRE))
+		syscall(SYS_futex, &m->go, FUTEX_WAIT, 0, NULL, NULL, 0);
+	for (k = 0; t && made && k < nthr; k++)
+		if (made[k] && pthread_join(t[k], NULL))
+			bad = 1;
+	if (bad)
+		__atomic_add_fetch(&m->join_bad, 1, __ATOMIC_ACQ_REL);
+	_exit(bad || !t || !made ? 3 : 0);
+}
+
+static int mass_tests(int mib, int nproc, int nthr)
+{
+	struct ms *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	const char *dir = "/cohost-ms-tmp";
+	struct ms_stat v0, v1, v2;
+	long big0, big1, big2, all0, all1, all2, i, pages, t0, punched = 0, wrote = 0;
+	int fd = -1, k, forks = 0, fork_eagain = 0, fork_other = 0, fork_errno = 0;
+	int st_bad = 0, eagain, ok, cohosted, waited;
+	char opt[32], path[64], *buf;
+	pid_t *pid;
+
+	if (m == MAP_FAILED || nproc < 1 || nthr < 0)
+		return 1;
+	pid = calloc(nproc, sizeof(*pid));
+	buf = malloc(1 << 20);
+	if (!pid || !buf)
+		return 1;
+	memset(buf, 0x6d, 1 << 20);
+	ms_stat(&v0);
+	big0 = ms_buddy(&all0);
+
+	/* 1. fragment */
+	t0 = now_us();
+	pages = (long) mib << 8;
+	mkdir(dir, 0700);
+	snprintf(opt, sizeof(opt), "size=%dm", mib + 16);
+	snprintf(path, sizeof(path), "%s/fill", dir);
+	if (mib > 0 && mount("tmpfs", dir, "tmpfs", 0, opt) == 0)
+		fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
+	for (i = 0; fd >= 0 && i < mib; i++) {
+		if (write(fd, buf, 1 << 20) != 1 << 20)
+			break;
+		wrote++;
+	}
+	for (i = 0; fd >= 0 && i < wrote << 8; i += 2)
+		if (!syscall(SYS_fallocate, fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+			     i << 12, 4096L))
+			punched++;
+	big1 = ms_buddy(&all1);
+	printf("cohost-hello: mass: %ld of %d MiB in tmpfs, %ld of %ld pages punched out in %ld ms; "
+	       "free in runs of 16 pages and more: %ld of %ld MiB before, %ld of %ld MiB now\n",
+	       wrote, mib, punched, pages, (now_us() - t0) / 1000, big0, all0, big1, all1);
+	fflush(stdout);
+
+	/* 2. the processes and their threads, all at once */
+	t0 = now_us();
+	for (k = 0; k < nproc; k++) {
+		pid[k] = fork();
+		if (pid[k] == 0)
+			ms_child(m, nthr);
+		if (pid[k] > 0) {
+			forks++;
+		} else if (errno == EAGAIN) {
+			fork_eagain++;
+		} else {
+			fork_other++;
+			fork_errno = errno;
+		}
+	}
+	/* every child done creating, every thread it made running (and asleep soon) */
+	for (waited = 0; waited < 18000; waited++) {
+		if (__atomic_load_n(&m->ready, __ATOMIC_ACQUIRE) == forks &&
+		    __atomic_load_n(&m->started, __ATOMIC_ACQUIRE) ==
+		    __atomic_load_n(&m->thr_ok, __ATOMIC_ACQUIRE))
+			break;
+		/* a child that died (lost, killed) never gets ready: do not wait for it */
+		for (k = 0; k < nproc; k++) {
+			int st;
+
+			if (pid[k] > 0 && waitpid(pid[k], &st, WNOHANG) == pid[k]) {
+				pid[k] = -1;
+				forks--;
+				st_bad++;
+				printf("cohost-hello: mass: child %d ended early, status %#x\n", k, st);
+			}
+		}
+		ms_sleep(100);
+	}
+	ms_sleep(200);
+	ms_stat(&v1);
+	big2 = ms_buddy(&all2);
+	printf("cohost-hello: mass: %d of %d processes (fork: %d EAGAIN, %d other, errno %d), "
+	       "%d of %d threads running (pthread_create: %d EAGAIN, %d other, error %d) after %ld ms; "
+	       "the kernel holds %ld bytes more for %ld more processes and %ld more threads, "
+	       "%ld entry stacks in use, the deepest at %ld bytes; "
+	       "free in runs of 16 pages and more: %ld of %ld MiB\n",
+	       forks, nproc, fork_eagain, fork_other, fork_errno,
+	       m->started, nproc * nthr, m->thr_eagain, m->thr_other, m->thr_errno,
+	       (now_us() - t0) / 1000, v1.held - v0.held, v1.live_b - v0.live_b,
+	       v1.live_t - v0.live_t, v1.live, v1.live_deepest, big2, all2);
+	fflush(stdout);
+
+	/* 3. let them go; then what the kernel made of their stacks */
+	__atomic_store_n(&m->go, 1, __ATOMIC_RELEASE);
+	syscall(SYS_futex, &m->go, FUTEX_WAKE, 0x7fffffff, NULL, NULL, 0);
+	for (k = 0; k < nproc; k++) {
+		int st;
+
+		if (pid[k] <= 0)
+			continue;
+		st = child_status(pid[k]);
+		if (!WIFEXITED(st) || WEXITSTATUS(st)) {
+			st_bad++;
+			printf("cohost-hello: mass: child %d: status %#x\n", k, st);
+		}
+	}
+	/* the stacks are freed (and measured) by a worker after each task is */
+	for (waited = 0; waited < 600; waited++) {
+		ms_stat(&v2);
+		if (v2.live_b <= v0.live_b && v2.live_t <= v0.live_t)
+			break;
+		ms_sleep(100);
+	}
+	if (fd >= 0)
+		close(fd);
+	unlink(path);
+	umount(dir);
+	rmdir(dir);
+
+	cohosted = v0.found & 4;
+	eagain = fork_eagain + m->thr_eagain;
+	ok = !st_bad && !fork_other && !m->thr_other && !m->join_bad && forks > 0 &&
+	     m->started == m->thr_ok && (m->thr_ok > 0 || !nthr) &&
+	     forks + fork_eagain == nproc && m->thr_ok + m->thr_eagain == forks * nthr;
+	if (cohosted)
+		ok = ok && (v2.found & 2) && v2.lost == v0.lost && !v2.overflows && !v1.live_over &&
+		     v1.live >= forks + m->thr_ok && v1.live_deepest < (48 << 10) &&
+		     v2.fails - v0.fails == eagain && v2.freed > v0.freed &&
+		     v2.hwm > 0 && v2.hwm < (48 << 10) &&
+		     v2.live_b <= v0.live_b && v2.live_t <= v0.live_t;
+	printf("cohost-hello: mass: %d processes x %d threads %s: %d clones said EAGAIN, the kernel "
+	       "counts %ld failed stack allocations (%ld retried, %ld made); lost +%ld; "
+	       "entry stacks: %ld freed, deepest %ld of %ld bytes, %ld run over; "
+	       "held now %ld bytes (%ld before), %d bad exits (%s)\n",
+	       nproc, nthr, cohosted ? "co-hosted" : "classic", eagain,
+	       v2.fails - v0.fails, v2.retries - v0.retries, v2.allocs - v0.allocs,
+	       v2.lost - v0.lost, v2.freed - v0.freed, v2.hwm, v2.room, v2.overflows,
+	       v2.held, v0.held, st_bad,
+	       !ok ? "WRONG" : cohosted ? "ok" : "ok, nothing to count");
+	fflush(stdout);
+	munmap(m, 4096);
+	free(pid);
+	free(buf);
+	return !ok;
+}
+
+/*
  * 0053: leave co-hosted processes behind and exit -- one asleep, one asleep
  * in two threads. For vinit (vm.cohost_selftest=/cohost-hello,linger with
  * vm.cohost_selftest_poweroff): the power-off that follows must take their
@@ -2369,6 +2685,9 @@ int main(int argc, char **argv)
 		return fd_tests() ? 43 : 42;	/* 0052's item alone */
 	if (argc > 1 && !strcmp(argv[1], "clone"))
 		return clone_tests() ? 43 : 42;	/* 0058's item alone */
+	if (argc > 1 && !strcmp(argv[1], "mass"))	/* 0059's; "mass [MiB [procs [threads]]]" */
+		return mass_tests(argc > 2 ? atoi(argv[2]) : 600, argc > 3 ? atoi(argv[3]) : 50,
+				  argc > 4 ? atoi(argv[4]) : 20) ? 43 : 42;
 	if (argc > 1 && !strcmp(argv[1], "irq"))	/* 0055's item alone; "irq echo [MiB]" */
 		return irq_tests(argc > 2 && !strcmp(argv[2], "echo"),
 				 argc > 3 ? atoi(argv[3]) : 200, 1) ? 43 : 42;
