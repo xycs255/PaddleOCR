@@ -1,0 +1,155 @@
+Subject: [PATCH] um/smp: the IPI handler keeps SIGSEGV deliverable
+
+Co-hosted mode: every host process maps kernel vmalloc pages for itself,
+on its first fault there (segv() in kernel/trap.c). The IPI handler had
+every signal in its sa_mask, SIGSEGV too. What an IPI runs -- the called
+function, and the softirqs at its irq_exit(), RCU callbacks among them --
+reads vmalloc memory that a borrower allocated and the kernel process has
+never touched; that fault could not be delivered, and the host killed the
+whole VM with SIGSEGV's default action: a bare "Segmentation fault", no
+panic, exit 139.
+
+Seen in R4, the first boots with app_process64 co-hosted (zygote,
+system_server and the apps): twice, shortly after system_server started
+its services, with pc in rcu_cblist_dequeue() called from rcu_do_batch()
+on a CPU's IRQ stack in the kernel process.
+
+The timer and I/O handlers (set_handler()) and the borrowers' handlers
+(cohost_handler_mask()) already leave SIGSEGV and SIGBUS deliverable; the
+IPI handler now does too.
+
+Test: /proc/cohost-kvm-test "ipi" (cohost-hello's kvm item): a borrower
+vmallocs a page per round and has another CPU read it from a
+function-call IPI; rounds count when that CPU was in the kernel process
+and had not mapped the page. Without the fix the VM dies there.
+
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -1363,6 +1363,8 @@
+  *
+  * irqoff: 0057's user shootdown sent with interrupts off (ks_run()).
+  *
++ * ipi: 0063's fault on vmalloc space inside the IPI handler (ki_run()).
++ *
+  * The write returns the length if B read generation 2, -ESTALE if it read
+  * 1, -ETIME if the test could not be set up as described (B did not map
+  * A, X never saw B asleep, B's replay dropped everything at once, being
+@@ -1862,6 +1864,75 @@
+ 	return ret;
+ }
+ 
++/*
++ * ipi: a function-call IPI whose handler reads kernel vmalloc memory that
++ * the handling host process has not mapped. Every host process maps
++ * vmalloc pages for itself, on its first fault there (segv() in
++ * kernel/trap.c), so the kernel process meets such a page whenever a
++ * borrower allocated it: an rcu_head in a kvmalloc'ed object, freed by a
++ * co-hosted task and called back from the softirq at the end of the
++ * kernel process's IPI, killed the whole VM with a plain "Segmentation
++ * fault" while system_server started (SIGSEGV was blocked in that
++ * handler). Here the writer, a borrower, vmallocs a page per round and
++ * has another CPU read it in ki_read(). A round counts when that CPU was
++ * in the kernel process and the page was not mapped there before the
++ * read. The pages stay allocated to the end, so no address comes back
++ * with a mapping left from an earlier round.
++ */
++#define KI_ROUNDS	16
++
++struct ki {
++	u32 *p;
++	u32 val;
++	int kproc, fresh;
++};
++
++static void ki_read(void *arg)
++{
++	struct ki *k = arg;
++
++	k->kproc = !os_cohost_is_borrower();
++	k->fresh = os_cohost_kvm_test_mapped((unsigned long) k->p) != 1;
++	k->val = READ_ONCE(*k->p);
++}
++
++static int ki_run(char *out, size_t len)
++{
++	int i, cpu, calls = 0, kproc = 0, fresh = 0, bad = 0, ret = 0;
++	u32 *pg[KI_ROUNDS] = { };
++	struct ki k;
++
++	if (!current->thread.cohost_home || !os_cohost_is_borrower())
++		return -ENXIO;
++	cpu = get_cpu();
++	put_cpu();
++	for (i = 0; i < KI_ROUNDS; i++) {
++		pg[i] = vmalloc(PAGE_SIZE);
++		if (!pg[i]) {
++			ret = -ENOMEM;
++			break;
++		}
++		*pg[i] = KT_GEN(i + 1);
++		/* the CPUs in turn; this task's own one answers without an IPI */
++		cpu = cpumask_next_wrap(cpu, cpu_online_mask);
++		k = (struct ki) { .p = pg[i] };
++		if (smp_call_function_single(cpu, ki_read, &k, 1))
++			continue;
++		calls++;
++		kproc += k.kproc;
++		fresh += k.kproc && k.fresh;
++		bad += k.val != KT_GEN(i + 1);
++	}
++	for (i = 0; i < KI_ROUNDS; i++)
++		vfree(pg[i]);
++	if (!ret)
++		ret = bad ? -ESTALE : fresh ? 0 : -ETIME;
++	snprintf(out, len, "ipi: %d calls, %d handled in the kernel process, %d of them "
++		 "on a page it had not mapped, %d read wrong (%s)", calls, kproc, fresh, bad,
++		 ret == 0 ? "ok" : ret == -ESTALE ? "WRONG" : "no test");
++	return ret;
++}
++
+ static ssize_t kt_write(struct file *file, const char __user *ubuf, size_t n, loff_t *pos)
+ {
+ 	char cmd[48] = { };
+@@ -1880,6 +1951,8 @@
+ 		lap = 0;
+ 	else if (!strncmp(cmd, "kproc", 5))
+ 		lap = 2;
++	else if (!strncmp(cmd, "ipi", 3))
++		lap = 4;
+ 	else
+ 		return -EINVAL;
+ 	if (!mutex_trylock(&kt_lock))
+@@ -1887,7 +1960,8 @@
+ 	/* no test (-ETIME): what it waits for can be slow on a busy boot */
+ 	for (i = 1; i <= 3; i++) {
+ 		kt_last[0] = 0;
+-		ret = lap == 3 ? ks_run(addr, tid, kt_last, sizeof(kt_last)) :
++		ret = lap == 4 ? ki_run(kt_last, sizeof(kt_last)) :
++		      lap == 3 ? ks_run(addr, tid, kt_last, sizeof(kt_last)) :
+ 		      lap == 2 ? kr_run(kt_last, sizeof(kt_last)) :
+ 				 kt_run(lap, kt_last, sizeof(kt_last));
+ 		if (kt_last[0])
+diff --git a/arch/um/os-Linux/smp.c b/arch/um/os-Linux/smp.c
+--- a/arch/um/os-Linux/smp.c
++++ b/arch/um/os-Linux/smp.c
+@@ -213,6 +213,19 @@
+ 	};
+ 
+ 	sigfillset(&action.sa_mask);
++	/*
++	 * Co-hosted mode: each host process maps kernel vmalloc pages for
++	 * itself, on its first fault there (segv()). What an IPI runs --
++	 * the function called, and the softirqs at its irq_exit(), RCU
++	 * callbacks among them -- reads vmalloc memory that a borrower
++	 * allocated and this process has never touched. With SIGSEGV in
++	 * the mask that fault cannot be delivered and the host kills the
++	 * whole VM with the default action. The timer and I/O handlers
++	 * (set_handler()) and the borrowers' handlers
++	 * (cohost_handler_mask()) leave both deliverable as well.
++	 */
++	sigdelset(&action.sa_mask, SIGSEGV);
++	sigdelset(&action.sa_mask, SIGBUS);
+ 
+ 	if (sigaction(IPI_SIGNAL, &action, NULL) < 0)
+ 		panic("%s: sigaction failed, errno = %d", __func__, errno);

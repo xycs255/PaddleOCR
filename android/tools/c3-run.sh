@@ -30,6 +30,7 @@
 #                         容器重启后用 RESUME=<存档目录> tools/c3-run.sh（不带参数）接着跑，跑完照常判定。QEMU 被 kill -9
 #                         时退出码 75、存档留着。runs.log 的那一行多一段「ckpt <存了几次> resumed <接着跑了几次>」，秒数是
 #                         客户机真跑的时间（不算存档停的、容器重启丢掉的）
+#   PROBE_PRE=<文件>      采样最前面插进去的命令（查卡住的开机：配合短的 WAIT_MAX，见下面 PRE=）
 #   HUNG=<秒>             hung task 检查的超时（sysctl.kernel.hung_task_timeout_secs=），默认 120，0 = 用内核自己的（20 秒）。
 #                         采样那 6-11 分钟里系统忙到经典开机也会有任务 D 状态等 20 秒以上，「blocked for more than」
 #                         按 HANG 算就把经典开机也判成卡住（R1-gate 审查第 11 条）。没有把这类行降成 WARN：真卡住 120 秒以上的还要报
@@ -107,6 +108,11 @@ name="run-$i"
 # lshal 的超时也从 60 秒放到 120 秒，超时（124）也重试：同一次开机里一次 lshal 要 67-83 秒，60 秒超时把它当成没答。
 # 等属性和各步的秒数按 /proc/uptime 算，不用 mksh 的 SECONDS：SECONDS 跟着墙上时间走，system_server 起来后把时钟
 # 拨到编译时间（2023 年），SECONDS 一下子跳了 17 亿，等 sys.boot_completed 的循环当场以为超时了（CloudBC）。
+# R4 加的：events 缓冲区里的 boot_progress_*（zygote、system_server 一路到 boot_progress_enable_screen）和
+# sf_stop_bootanim、wm_boot_animation_done，各一行「bootev <名字> <值>」（值是那时的开机毫秒数）：参照都有、这次没有的
+# 名字算差别。ART 用的是哪种 GC：gc 行（zygote 日志里的 collector）在这个镜像上一直是空的，所以再打一行 gcinfo：
+# zygote 开着几个 userfaultfd、堆里有哪些 space（region space 是 CC，带 moving space 的是用 userfaultfd 的 CMC）、
+# 相关的属性。只报不判。
 # hwping 的循环变量原来也叫 k，把采样前存下的 printk 级别冲掉了（采样完写回去的是 3），R2c 改成 j。
 bracket() { sed -E 's/^([A-Za-z])/[\1]/'; }
 KPAT=$( { grep -v '^#' "$PAT" | grep . | cut -f2
@@ -115,6 +121,9 @@ KPAT=$( { grep -v '^#' "$PAT" | grep . | cut -f2
   echo "init: Service .* (received signal|exited with status)"; } | bracket | paste -sd'|')
 prop=${WAIT_PROP%%=*} val=${WAIT_PROP#*=}
 NETGW="${NETGW:-192.168.127.1}"
+# PROBE_PRE=<文件>：采样最前面（uptime、svc 之后）原样插进去的命令，在 su 0 的 shell 里跑，输出照样带前缀。
+# 查卡住的开机用（R4：把 WAIT_MAX 设短，属性等不到也照样采样，这里打线程状态、内核栈、logcat 尾巴）
+PRE=; [ -n "${PROBE_PRE:-}" ] && PRE=$(cat "$PROBE_PRE")
 P="$OUT/$name.probe"
 cat > "$P" <<EOF
 t2c() {
@@ -125,6 +134,7 @@ echo 1 > /proc/sys/kernel/printk
 {
 echo "uptime \$(cut -d' ' -f1 /proc/uptime)"
 getprop | sed -n 's/^\[init\.svc\.\(.*\)\]: \[\(.*\)\]\$/svc \1 \2/p'
+$PRE
 echo "procs \$(ls -d /proc/[0-9]* | wc -l) threads \$(ls -d /proc/[0-9]*/task/[0-9]* | wc -l)"
 up() { cut -d' ' -f1 /proc/uptime | tr -d .; }
 gfp() { sed -n -E 's/^(rx|wake|read|tx): ([0-9]+),.*/\1 \2/p' /proc/gfpipe_stats 2>/dev/null | tr '\n' ' '; }
@@ -200,6 +210,8 @@ timeout 120 logcat -d -b crash | sed -n 's/.*pid: \([0-9]*\),.*>>> \([^ ]*\) <<<
 echo "step crash \$((\$(cut -d. -f1 /proc/uptime) - t0))"
 z=\$(pidof zygote64)
 [ -n "\$z" ] && timeout 60 logcat -d -b main --pid=\$z | grep -m1 -i collector | sed 's/^/gc /'
+[ -n "\$z" ] && echo "gcinfo zygote64 uffd_fds \$(ls -l /proc/\$z/fd 2>/dev/null | grep -c userfaultfd) spaces \$(sed -n 's/.*\[anon:dalvik-\(.*space[^]]*\)\].*/\1/p' /proc/\$z/maps 2>/dev/null | sort -u | tr '\n' ',') props \$(getprop | grep -i -E 'uffd|gctype|gc_' | tr -d '\n')"
+timeout 120 logcat -d -b events 2>/dev/null | sed -n -E 's/.* I (boot_progress_[a-z_]*|sf_stop_bootanim|wm_boot_animation_done): ([0-9]*).*/bootev \1 \2/p'
 echo "gfpipe end \$(gfp)"
 l=\$(timeout 60 service list 2>/dev/null)
 echo "svclistend \$(printf '%s\n' "\$l" | sed -n 's/^Found \([0-9]*\) services.*/\1/p')"

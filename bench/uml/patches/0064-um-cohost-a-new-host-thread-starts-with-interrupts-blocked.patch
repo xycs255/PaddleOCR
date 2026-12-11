@@ -1,0 +1,186 @@
+Subject: [PATCH] um/cohost: a new host thread starts with interrupts blocked
+
+C2: a guest thread of a co-hosted task is a host thread in the same
+borrower, cloned from copy_thread() in the creator's host thread. It
+started with the creator's signal mask, and the creator is in a syscall:
+the timer and IPIs are let in. cohost_thread_main() blocks everything as
+its first step -- but the host need not run the new thread at once. The
+creator goes on, wakes the new task, a CPU picks it and hands itself to
+the thread's home, which from then on is that CPU's holder: os_send_ipi()
+signals that thread. An IPI that arrives before the thread has run its
+first instruction is handled there and then, on the creator's copy of the
+host TLS (its CPU number, its interrupt flag, its home) and under the run
+queue lock that the context switch handed over and that only
+schedule_tail() -- not reached yet -- drops. sched_ttwu_pending() takes
+that lock again: the CPU spins on it for good, and the other CPUs pile up
+behind it in sched_balance_rq().
+
+Seen in R4 (app_process64 co-hosted: several hundred threads created
+while the apps start) on a busy host: all three CPUs on run queue locks,
+the one in sched_ttwu_pending() under ipi_sig_handler() in the newest
+host thread of its process, its signal frame the first thing on that
+thread's entry stack. With CONFIG_DEBUG_SPINLOCK the same shows as "BUG:
+spinlock recursion on CPU#2", the lock's owner the new task.
+
+The creator now blocks everything the new thread is not ready for around
+the clone -- all but the faults and the shootdown signal, which need no
+set-up -- as a borrower's first thread gets from the spawner's mask;
+cohost_thread_main() lets in the rest as before.
+
+Test: /proc/cohost-kvm-test "tstart N" makes every new host thread sleep
+N ms before its first instruction, "tstart 0" ends that and reports how
+many interrupts a thread took before it had set itself up (the async
+handler counts them: such a thread still has its creator's self_pp).
+cohost-hello's kvm item creates threads in between while another thread
+sends IPIs to the CPUs that run its mm (membarrier). Without the mask:
+59 such interrupts in 12 thread starts; with it: 0.
+
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -352,6 +352,7 @@
+ extern void os_cohost_kvm_test_disarm(void);
+ extern void os_cohost_kvm_test_info(unsigned long info[5]);
+ extern int os_cohost_kvm_test_mapped(unsigned long addr);
++extern unsigned long os_cohost_test_thread_start(int delay_ms);
+ extern int os_cohost_kvm_test_kproc(unsigned long dummy, unsigned long probe, int lap);
+ /* kernel/tlb.c: the kernel process's drop of all of vmalloc space (0051) */
+ extern unsigned long um_kvm_resync(unsigned long start, unsigned long end);
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -1365,6 +1365,14 @@
+  *
+  * ipi: 0063's fault on vmalloc space inside the IPI handler (ki_run()).
+  *
++ * tstart: 0064's new host thread that the host is slow to run. "tstart N"
++ * makes every new host thread of a borrower sleep N ms before its first
++ * instruction; "tstart 0" ends that and says how many interrupts such a
++ * thread took before it had set itself up. The writer creates threads in
++ * between, while another of its threads sends IPIs to the CPUs that run
++ * its mm (membarrier): a new thread's task is given a CPU while the
++ * thread still sleeps, and the IPI for that CPU goes to it.
++ *
+  * The write returns the length if B read generation 2, -ESTALE if it read
+  * 1, -ETIME if the test could not be set up as described (B did not map
+  * A, X never saw B asleep, B's replay dropped everything at once, being
+@@ -1941,6 +1949,27 @@
+ 
+ 	if (copy_from_user(cmd, ubuf, min(n, sizeof(cmd) - 1)))
+ 		return -EFAULT;
++	if (!strncmp(cmd, "tstart ", 7)) {
++		static unsigned long base;
++		unsigned long now;
++
++		if (kstrtoint(strim(cmd + 7), 10, &lap) || lap < 0 || lap > 100)
++			return -EINVAL;
++		if (!os_cohost_is_borrower())
++			return -ENXIO;
++		mutex_lock(&kt_lock);
++		now = os_cohost_test_thread_start(lap);
++		if (lap) {
++			base = now;
++		} else {
++			snprintf(kt_last, sizeof(kt_last), "tstart: %lu interrupts taken by a host "
++				 "thread before it was set up (%s)", now - base,
++				 now == base ? "ok" : "WRONG");
++			pr_info("cohost_kvm_test: %s\n", kt_last);
++		}
++		mutex_unlock(&kt_lock);
++		return lap || now == base ? n : -ESTALE;
++	}
+ 	if (!strncmp(cmd, "irqoff ", 7)) {
+ 		if (sscanf(cmd + 7, "%lx %d", &addr, &tid) != 2)
+ 			return -EINVAL;
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -1000,6 +1000,16 @@
+  * where TLS is the guest's but the code is not (a handler's first and
+  * last instructions) keep them blocked.
+  */
++/* 0064: interrupts taken by a host thread before it was set up; the test's knob */
++static unsigned long early_irqs;
++static int thread_start_delay_ms;
++
++unsigned long os_cohost_test_thread_start(int delay_ms)
++{
++	__atomic_store_n(&thread_start_delay_ms, delay_ms, __ATOMIC_RELEASE);
++	return __atomic_load_n(&early_irqs, __ATOMIC_RELAXED);
++}
++
+ static void cohost_async(int how)
+ {
+ 	sigset_t set;
+@@ -1082,6 +1092,13 @@
+ 
+ 	asm volatile("mrs %0, tpidr_el0" : "=r" (tp));
+ 	if (tp == pp->host_tp) {
++		/*
++		 * 0064: a new host thread that has not set itself up yet
++		 * (cohost_thread_main()) still has its creator's self_pp. It
++		 * must never get here; the 'tstart' test counts on that.
++		 */
++		if (__builtin_expect(self_pp != pp, 0))
++			__atomic_add_fetch(&early_irqs, 1, __ATOMIC_RELAXED);
+ 		cohost_chain[sig].sa_sigaction(sig, si, ctx);
+ 		return;
+ 	}
+@@ -2733,7 +2750,19 @@
+ 	struct cohost_perproc *pp = entry_pp();
+ 	stack_t ss = { };
+ 	sigset_t all;
++	int ms = __atomic_load_n(&thread_start_delay_ms, __ATOMIC_ACQUIRE);
+ 
++	/*
++	 * The 'tstart' test: a host that does not run this thread for a
++	 * while after the clone, by which time its task may have been
++	 * given a CPU and IPIs for that CPU are sent here.
++	 */
++	if (__builtin_expect(ms, 0)) {
++		struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
++
++		while (syscall(__NR_nanosleep, &ts, &ts) < 0 && errno == EINTR)
++			;
++	}
+ 	sigfillset(&all);
+ 	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, NULL, _NSIG / 8);
+ 	/* what the copy brought along from the creator is not this thread's */
+@@ -2772,6 +2801,7 @@
+ {
+ 	struct cohost_perproc *pp = entry;
+ 	unsigned long tp, ntp, *sp;
++	sigset_t async, old;
+ 	long tid;
+ 
+ 	if (!self_pp || !is_borrower)
+@@ -2808,10 +2838,29 @@
+ 	/* 0053: one more task here; counted before the thread can exit */
+ 	if (self_reg >= 0)
+ 		__atomic_add_fetch(&reg[self_reg].tasks, 1, __ATOMIC_ACQ_REL);
++	/*
++	 * The new thread starts with this thread's signal mask, and this
++	 * thread is in a syscall: the timer and IPIs are let in. The host
++	 * may not run the new thread for a while, and by the time it does
++	 * its task may have been woken and given a CPU (its home is that
++	 * CPU's holder, with a tid: os_send_ipi() signals it). An IPI taken
++	 * before cohost_thread_main() ran is handled on the creator's copy
++	 * of the host TLS -- its CPU number, its interrupt flag, its home --
++	 * and under the run queue lock the switch handed over, which
++	 * sched_ttwu_pending() then takes again: that CPU spins for good,
++	 * and the others behind it. So it starts with everything blocked
++	 * that it is not ready for, as a borrower's first thread does
++	 * (the spawner's mask); cohost_thread_main() lets in the rest.
++	 * A fault and the shootdown stay: neither needs the thread set up.
++	 */
++	cohost_handler_mask(&async);
++	sigaddset(&async, COHOST_WD_SIGNAL);
++	syscall(__NR_rt_sigprocmask, SIG_BLOCK, &async, &old, _NSIG / 8);
+ 	tid = cohost_clone_thread(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+ 				  CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS |
+ 				  CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID,
+ 				  sp, ctid, ntp, ctid);
++	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &old, NULL, _NSIG / 8);
+ 	if (tid < 0) {
+ 		if (self_reg >= 0)
+ 			__atomic_sub_fetch(&reg[self_reg].tasks, 1, __ATOMIC_ACQ_REL);

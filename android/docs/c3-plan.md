@@ -1245,6 +1245,34 @@ Sizes the bionic per-thread TLS copy from the real sizeof(bionic_tls) of the NDK
 - After Stop, the App's process list shows only the App.
 - The probe reports that clone with CLONE_FILES but not CLONE_VM, and rt_sigqueueinfo, are allowed.
 
+### 0063-um-smp-the-ipi-handler-keeps-sigsegv-deliverable (R4 fix, ~90 lines with its test)
+
+Not planned; found by R4's first boots with app_process64 co-hosted.
+
+- Bug: the IPI handler (os-Linux/smp.c) had every signal in its sa_mask, SIGSEGV too. What an IPI runs -- the called function, and the softirqs at its irq_exit(), RCU callbacks among them -- reads vmalloc memory that a borrower allocated and the kernel process never touched. Each host process maps such a page on its first fault (segv()); inside the IPI handler that fault could not be delivered, and the host killed the whole VM with the default action: a bare 'Segmentation fault', UML exit 139, no panic.
+- Seen: R4 boots a2 and a3, shortly after system_server started its services. With print-fatal-signals on in the outer kernel: pc rcu_cblist_dequeue (rcu_segcblist.c:75), lr rcu_do_batch, sp on a CPU's IRQ stack, in the kernel process.
+- Fix: SIGSEGV and SIGBUS are taken out of the IPI handler's sa_mask, as the timer and I/O handlers (set_handler()) and the borrowers' handlers (cohost_handler_mask()) already have it.
+- Files: arch/um/os-Linux/smp.c, arch/um/kernel/cohost_test.c
+- Test: /proc/cohost-kvm-test 'ipi' (cohost-hello kvm item 5, ki_run()): a borrower vmallocs a page per round (16, all kept to the end) and has the next CPU read it from smp_call_function_single(); a round counts when that CPU was in the kernel process and had not mapped the page. Skipped on one CPU.
+- Done: bench/uml/patches/0063-um-smp-the-ipi-handler-keeps-sigsegv-deliverable.patch.
+  - Red (the test without the fix, R1 (a) ncpus 2): 'Segmentation fault', UML exit 139, fatal signal dump with pc in ki_read. Green: 16 calls, 8 in the kernel process, 8 on a page it had not mapped, 0 read wrong (ncpus 2); 16/12/12/0 (ncpus 4).
+  - Tool change that found it: qemu-test.sh turns on kernel.print-fatal-signals in the outer kernel and prints the last 60 dmesg lines when UML exits with 128 or more ('HOST: dmesg ...').
+
+### 0064-um-cohost-a-new-host-thread-starts-with-interrupts-blocked (R4 fix, ~100 lines with its test)
+
+Not planned; found by R4.
+
+- Bug: a guest thread's host thread is cloned in copy_thread() by the creator's host thread and started with the creator's signal mask -- in a syscall, so the timer and IPIs are let in. cohost_thread_main() blocks everything first thing, but the host need not run the new thread at once. Meanwhile the creator wakes the new task, a CPU picks it and hands itself to the thread's home; from then on os_send_ipi() signals that thread. An IPI taken before the thread's first instruction runs on the creator's copy of the host TLS (CPU number, interrupt flag, home) and under the run queue lock the switch handed over, which only schedule_tail() drops. sched_ttwu_pending() takes that lock again: the CPU spins for good and the others pile up behind it in sched_balance_rq().
+- Seen: R4 boot b1 (host busy with kernel builds), guest 300 s, 417 host threads: watchdog dump with all three CPUs on run queue locks; cpu2's holder was the newest thread of its process, in sched_ttwu_pending() under ipi_sig_handler(), its signal frame the first thing on its entry stack. Not hit in the next two boots on an idle host. Caught again in a diagnostic build with CONFIG_DEBUG_SPINLOCK once QEMU was pinned to two host cores: 'BUG: spinlock recursion on CPU#2, netd/2096', lock owner netd/2096 (the new task, set by the switch), a few minutes after pinning.
+- Fix: os_cohost_thread_create() blocks every signal the new thread is not ready for around the clone (cohost_handler_mask() plus the watchdog's dump signal: all but SIGSEGV, SIGBUS and the 0057 shootdown, whose handlers need no set-up) and restores its own mask after. cohost_thread_main() lets in the rest as before. A borrower's first thread always had this from the spawner's mask.
+- Files: arch/um/os-Linux/cohost.c, arch/um/kernel/cohost_test.c, arch/um/include/shared/os.h
+- Test: /proc/cohost-kvm-test 'tstart N' makes every new host thread sleep N ms before its first instruction (the slow host); 'tstart 0' ends that and reports how many interrupts a host thread took before it had set itself up. The count is kept by cohost_async_handler(): on the host TLS, a thread whose self_pp is not its own entry stack's is still its creator's copy. cohost-hello kvm item 6 (ts_child()): 'tstart 20', 12 pthread_create+join while a second thread calls membarrier(PRIVATE_EXPEDITED) in a loop (IPIs to every CPU that runs the mm: the new task's CPU, whose holder is the sleeping thread), 'tstart 0'.
+- Done: bench/uml/patches/0064-um-cohost-a-new-host-thread-starts-with-interrupts-blocked.patch.
+  - Red (the patch without the two mask calls, R1 (a) ncpus 3): 'tstart: 59 interrupts taken by a host thread before it was set up (WRONG)', exit 43. Green: 0, exit 42 (ncpus 2, 3 and 4).
+  - How it was narrowed down (diagnostic builds, not committed): prints for 'IPI taken with the interrupt flag off' and 'cohost_async(SIG_UNBLOCK) with the flag off' never fired; CONFIG_DEBUG_SPINLOCK named the lock and its owner; pinning QEMU to 2 of the host's 4 cores (taskset) made a 1-in-3 boot failure show within minutes. CONFIG_DEBUG_SPINLOCK and taskset are the tools to reach for when CPUs stall on a lock.
+  - Regression for 0063 and 0064 together (kernel 3875f4e8c9b0): build.sh glibc reapplied every patch, 28 warnings, none in the changed files; check-host-syscalls on the bionic-lkm build: 114 numbers, 0 not allowed or unknown, 0 waived (nanosleep and rt_sigprocmask were in use already); R1 (a) ncpus 2 186 s and ncpus 4 200 s: exit 42, 33 checks 0 failed, T3 static and dynamic 26 ok, kvm '6 run (ok)', 0 physmem mappers; cohost-stress (cohost_test=20): 2 ok of 2 (ncpus 2 464 s, ncpus 4 419 s; exit 42, C1.8b 0 lost).
+  - Phone: the same race exists on a phone (more cores, but big.LITTLE and thermal throttling deschedule threads at will); the phone rounds so far ran few co-hosted threads. No phone-only check beyond the usual cohost-hello kvm item, which now includes 'ipi' and 'tstart'.
+
 ## Tools: long cloud boots and container restarts
 
 How a workflow step runs a long cloud boot (a classic reference, a c3-run Android run, R4/R5) so that a container restart costs at most a few minutes (Ckpt):

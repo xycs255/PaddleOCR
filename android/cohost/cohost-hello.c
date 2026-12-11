@@ -1564,7 +1564,9 @@ static int po_tests(void)
  * goes round inside its replay, before the slot is read. "tag": the
  * unmap was logged by a gone borrower that had this host pid. "kproc":
  * the kernel process drops all of vmalloc space, a log behind or lapped,
- * and must keep what init_mm maps mapped (its CPU threads' stacks). Each
+ * and must keep what init_mm maps mapped (its CPU threads' stacks). "ipi"
+ * (0063): another CPU, in the kernel process, reads a vmalloc page this
+ * process's borrower just allocated, inside its IPI handler. Each
  * in a child of its own. Not co-hosted (or no such file): skipped.
  */
 static int kv_one(const char *path, const char *cmd, char *line, int len)
@@ -1625,11 +1627,59 @@ static int ks_child(const char *path, char *line, int len)
 	return e;
 }
 
+/*
+ * 0064: a new host thread the host is slow to run ("tstart N": it sleeps
+ * N ms before its first instruction). Its task is given a CPU meanwhile
+ * (this thread sleeps in the join), and the other thread's membarrier
+ * sends that CPU an IPI, which goes to the sleeping host thread. It must
+ * stay pending until the thread has set itself up.
+ */
+static volatile int ts_stop;
+
+static void *ts_ipis(void *unused)
+{
+	while (!ts_stop)
+		syscall(SYS_membarrier, 8 /* PRIVATE_EXPEDITED */, 0, 0);
+	return NULL;
+}
+
+static void *ts_nop(void *unused)
+{
+	return NULL;
+}
+
+static int ts_child(const char *path, char *line, int len)
+{
+	pthread_t th, t;
+	int e, k, made = 0;
+
+	if (syscall(SYS_membarrier, 16 /* REGISTER_PRIVATE_EXPEDITED */, 0, 0))
+		return -errno;
+	e = kv_one(path, "tstart 20", line, len);
+	if (e)
+		return e;
+	if (pthread_create(&th, NULL, ts_ipis, NULL))
+		e = -EAGAIN;
+	for (k = 0; !e && k < 12; k++) {
+		if (pthread_create(&t, NULL, ts_nop, NULL))
+			e = -EAGAIN;
+		else if (!pthread_join(t, NULL))
+			made++;
+	}
+	ts_stop = 1;
+	if (e != -EAGAIN || made)
+		pthread_join(th, NULL);
+	k = kv_one(path, "tstart 0", line, len);
+	if (!e && !k && made < 12)
+		e = -EAGAIN;
+	return e ? e : k;
+}
+
 static int kv_tests(void)
 {
-	static const char *const cmd[4] = { "lap", "tag", "kproc", "irqoff" };
+	static const char *const cmd[6] = { "lap", "tag", "kproc", "irqoff", "ipi", "tstart" };
 	const char *dir = "/cohost-kv-proc";
-	char *res = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	char *res = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	char path[64];
 	int i, mounted = 0, bad = 0, ran = 0;
 
@@ -1643,22 +1693,23 @@ static int kv_tests(void)
 		snprintf(path, sizeof(path), "%s/cohost-kvm-test", dir);
 	}
 	printf("cohost-hello: kvm:");
-	for (i = 0; i < 4; i++) {
-		char *line = res + i * 1024;
+	for (i = 0; i < 6; i++) {
+		char *line = res + i * 768;
 		int st, e;
 		pid_t p;
 
-		if (i == 3 && sysconf(_SC_NPROCESSORS_ONLN) < 2) {
+		if (i >= 3 && sysconf(_SC_NPROCESSORS_ONLN) < 2) {
 			printf(" %s: one CPU, skipped;", cmd[i]);
 			continue;
 		}
 		fflush(stdout);
-		memset(line, 0, 1024);
+		memset(line, 0, 768);
 		p = fork();
 		if (p == 0) {
 			alarm(60);
-			e = i == 3 ? ks_child(path, line + 4, 1020) :
-				     kv_one(path, cmd[i], line + 4, 1020);
+			e = i == 3 ? ks_child(path, line + 4, 764) :
+			    i == 5 ? ts_child(path, line + 4, 764) :
+				     kv_one(path, cmd[i], line + 4, 764);
 			memcpy(line, &e, sizeof(e));
 			_exit(0);
 		}
@@ -1683,7 +1734,7 @@ static int kv_tests(void)
 	if (mounted)
 		umount(dir);
 	rmdir(dir);
-	munmap(res, 4096);
+	munmap(res, 8192);
 	return bad;
 }
 

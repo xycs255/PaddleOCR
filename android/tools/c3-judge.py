@@ -38,6 +38,8 @@
     等了多久（毫秒）、liblog 记的丢失行数（logdrop）、各缓冲区的行数（logbuf）、events 里最多的 tag（logev）、
     logd 各线程的状态（logdtask）和 main 最新一行（loglast）只报不判：同一时段的经典和同址开机，events 的行数
     就差一倍多（R2c run-5/6），行数比不出 logd 坏没坏
+  - R4：events 缓冲区里的 boot_progress_*、sf_stop_bootanim、wm_boot_animation_done（探针的 bootev 行）：
+    每份带这项的参照都有、这次没有的算差别；gcinfo（zygote 的 userfaultfd 个数和 GC 属性）只报
   - R3：cohost= 的每一项（目录除外）都得换过去过（控制台的「runs co-hosted」行，或 /proc/cohost 的任务）；
     NIC=1 时 ping 网关一个都没回来、参照里回来过的算差别；GFX=1 时 goldfish pipe 的收消息数（rx）在采样里
     （中间截一次屏）没往前走、参照里走了的算差别。早采样时前两条只提一句
@@ -280,6 +282,13 @@ def parse(log, out, patfile, meta):
             s.setdefault("steps", []).append(v)
         elif k == "gc":
             s["gc"] = v[:200]
+        elif k == "gcinfo":
+            s["gcinfo"] = v[:300]
+        elif k == "bootev":
+            # 「bootev <events 缓冲区里的名字> <值>」（R4）：boot_progress_* 等；同名的（zygote 重启过）留第一条
+            a = v.split()
+            if len(a) == 2 and a[1].isdigit():
+                s.setdefault("bootev", {}).setdefault(a[0], int(a[1]))
         elif k == "gfpipe":
             # 「gfpipe start|end rx N wake N read N tx N」：goldfish pipe 各方向处理过的消息数（/proc/gfpipe_stats，R3）
             a = v.split()
@@ -505,6 +514,20 @@ def compare(run, refs):
         # 坏了的话注册会成片失败）；所有参照都有、这次没有的名字（参照有名字时）列出来，只提一句
         # hwservice list（R2b，hwservicemanager 里注册了的 HIDL 服务，lshal 数的）同一条规则。参照里没这项
         # （R2b 以前采的）的不比；HIDL 的 HAL 开机早就注册完了，个数在参照之间该是一样的
+        # boot_progress_* 等（R4，探针的 bootev 行）：每份有这项的参照都有、这次没有的名字算差别
+        # （system_server 没走到那一步）；参照里没这项（旧探针）或早采样的只报
+        rb = [r["bootev"] for r in refs if r.get("bootev")]
+        if run.get("bootev") is not None or rb:
+            mine = run.get("bootev") or {}
+            lack = sorted(n for n in set.intersection(*map(set, rb)) if n not in mine) if rb else []
+            line = ", ".join(f"{n[14:] if n.startswith('boot_progress_') else n} {v / 1000:.0f}s"
+                             for n, v in sorted(mine.items(), key=lambda x: x[1]))
+            rep.append(f"  boot events: {len(mine)}" + (f" ({line})" if line else "")
+                       + ("" if rb else " (no reference has them)"))
+            if lack and not early:
+                diffs.append(f"boot events missing: {', '.join(lack)}")
+            elif lack:
+                rep.append(f"  boot events not yet: {', '.join(lack)}")
         for key, names, what in (("svclist", "svcnames", "service list"), ("hwlist", "hwnames", "hwservice list")):
             # 带名字的参照比名字（下面），个数的 20% 规则只对没有名字的参照（R2a 那一对）；
             # 这次没有名字（旧探针）时还是比所有参照的个数
@@ -634,6 +657,8 @@ def compare(run, refs):
         rep.append(f"  procs {run['procs']}")
     if run["gc"]:
         rep.append(f"  gc: {run['gc']}")
+    if run.get("gcinfo"):
+        rep.append(f"  gc: {run['gcinfo']}")
     if run["vmstat"]:
         rep.append("  vmstat: " + " ".join(f"{k} {v}" for k, v in sorted(run["vmstat"].items())))
     for line in run.get("hostcheck") or []:
@@ -644,9 +669,11 @@ def compare(run, refs):
     tasks = [line for line in run["cohost"] if line.startswith("task ")]
     if tasks:
         rep.append(f"  /proc/cohost: {len(tasks)} co-hosted tasks: " + ", ".join(t.split()[-1] for t in tasks[:20]))
-    # cohost= 里按路径给的程序，/proc/cohost 的任务里得有它（comm 是文件名的前 15 个字符）
+    # cohost= 里按路径给的程序，/proc/cohost 的任务里得有它（comm 是文件名的前 15 个字符）。
+    # R4：会给自己改名的程序（app_process64 起来后叫 main / zygote64 / system_server）任务表里找不到原名，
+    # 有它的「runs co-hosted」行也算
     if run["probe_complete"]:
-        comms = {t.split()[-1] for t in tasks}
+        comms = {t.split()[-1] for t in tasks} | set(run.get("cohosted") or {})
         for want in (m.get("cohost") or "").split(","):
             if want.startswith("/") and not want.endswith("/") and want.rsplit("/", 1)[-1][:15] not in comms:
                 diffs.append(f"/proc/cohost does not list {want}")

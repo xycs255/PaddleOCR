@@ -309,6 +309,7 @@ else
 fi
 rc=\$(cat /tmp/uml.rc)
 echo "HOST: UML 退出 \$rc"
+[ "\$rc" -ge 128 ] 2>/dev/null && busybox dmesg | tail -n 60 | sed 's/^/HOST: dmesg /'
 [ -f /tmp/vmnet.log ] && sed 's/^/HOST: vmnet /' /tmp/vmnet.log | tail -n 40
 leftovers
 [ \$rc = 99 ] && [ \$BOOTN -lt ${BOOTS:-1} ] || break
@@ -333,6 +334,9 @@ cat > "$R/init" <<'INIT'
 #!/bin/sh
 mkdir -p /proc /sys /dev /w /tmp
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+# UML 自己被主机信号杀掉（内核进程段错误之类，控制台上只有一行 Segmentation fault）时，让外层内核把寄存器记进它的日志，
+# UML 退出后打出来（下面的「HOST: dmesg」行）。外层内核带 quiet，这些行平时不上控制台
+echo 1 > /proc/sys/kernel/print-fatal-signals 2>/dev/null
 mkdir -p /dev/shm; mount -t tmpfs -o size=7g tmpfs /dev/shm; mount -t tmpfs tmpfs /tmp
 export TMPDIR=/dev/shm
 ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up 2>/dev/null
