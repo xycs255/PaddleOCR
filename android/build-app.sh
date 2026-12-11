@@ -25,6 +25,9 @@ KSU=lkm "$HERE/kernel/build.sh" bionic
 # 编完先查一遍，不过就不打包（Kfix，见 tools/check-host-syscalls.sh）
 "$HERE/tools/check-host-syscalls.sh" "$HERE/../bench/uml/.work/android-bionic-lkm"
 cp "$HERE/.work/linux-android-bionic-lkm" "$APP/jniLibs/arm64-v8a/libumlandroid.so"
+# stub 程序的副本：内核默认把它写进 memfd 再 exec，有的手机系统拒绝 exec memfd（日志里「stub is gone」），
+# App 就用 stub_exe=<原生库目录>/libstubexe.so 让内核直接从文件 exec（和内核里嵌的是同一个文件）
+cp "$HERE/../bench/uml/.work/android-bionic-lkm/arch/um/kernel/skas/stub_exe" "$APP/jniLibs/arm64-v8a/libstubexe.so"
 rm -rf "$APP/assets/ksu" && mkdir -p "$APP/assets/ksu"
 cp "$HERE/.work/ksu-bionic/"kernelsu-*.ko "$APP/assets/ksu/"
 "$HERE/kernel/ksu/build-ksuinit.sh" "$APP/assets/ksu"

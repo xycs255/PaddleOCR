@@ -789,8 +789,16 @@ public final class VmEngine {
     }
     if (netSock != null) cmd.add("vec0:transport=bess,dst=" + netSock.getPath() + ",mac=" + GUEST_MAC);
     if (store.prefs().getBoolean("cohostTest", false)) cmd.addAll(Arrays.asList(COHOST_TEST_ARGS.split(" ")));
+    // 内核默认把 stub 写进 memfd 再 exec；有的系统（例如更新后的 Android 16）会拒绝 exec memfd，
+    // 日志里就是「stub is gone」。stub 的副本随 APK 装在原生库目录，内核直接从文件 exec 它，两边都能走。
+    // 想退回 memfd 方式：在「附加内核参数」里写 stub_exe=memfd（这个词只给 App 看，不会传给内核）
+    File stubExe = new File(ctx.getApplicationInfo().nativeLibraryDir, "libstubexe.so");
+    boolean stubArgGiven = false;
+    for (String a : extraArgs().split("\\s+")) if (a.startsWith("stub_exe=")) stubArgGiven = true;
+    if (stubExe.isFile() && !stubArgGiven) cmd.add("stub_exe=" + stubExe.getPath());
     // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
-    for (String a : extraArgs().split("\\s+")) if (!a.isEmpty() && !cmd.contains(a)) cmd.add(a);
+    for (String a : extraArgs().split("\\s+"))
+      if (!a.isEmpty() && !cmd.contains(a) && !a.equals("stub_exe=memfd")) cmd.add(a);
     post("启动：" + TextUtils.join(" ", cmd.subList(1, cmd.size())).replace(dir.getPath() + "/", "")
         .replace(image.dir.getPath() + "/", ""));
 
