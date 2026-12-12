@@ -19,20 +19,28 @@ public class VmService extends Service {
   private static final String CH_RUN = "vm-run", CH_DONE = "vm-done";
   private static final int ID_RUN = 1, ID_DONE = 2;
 
+  /** 前台服务现在是什么情况（给诊断摘要的「宿主状态」用：进程在后台被判成「缓存」就是这个服务没起来） */
+  static volatile String note = "还没请求过";
+
   /** 按虚拟机的状态和设置开 / 关前台服务 */
   public static void update(Context c) {
     VmEngine e = VmEngine.get(c);
     boolean want = e.running() || e.busy;
-    want &= VmStore.get(c).prefs().getBoolean("fgService", true);
+    boolean pref = VmStore.get(c).prefs().getBoolean("fgService", true);
+    if (want && !pref) note = "设置里关了「后台常驻通知」，没有前台服务";
+    want &= pref;
     Intent i = new Intent(c, VmService.class);
     try {
       if (want) {
         if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i);
         else c.startService(i);
+        if (note.startsWith("还没") || note.startsWith("已停") || note.startsWith("设置里")) note = "已请求启动，等 startForeground";
       } else {
         c.stopService(i);
+        if (!note.startsWith("设置里")) note = "已停（虚拟机没在跑）";
       }
-    } catch (Exception ignored) {  // 在后台时安卓 12 起不让开前台服务：这次就算了
+    } catch (Exception ex) {  // 在后台时安卓 12 起不让开前台服务：这次就算了
+      note = "startForegroundService 失败：" + ex;
     }
   }
 
@@ -82,9 +90,20 @@ public class VmService extends Service {
         .setContentIntent(open(this))
         .setOngoing(true)
         .build();
-    if (Build.VERSION.SDK_INT >= 34) startForeground(ID_RUN, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-    else startForeground(ID_RUN, n);
+    try {
+      if (Build.VERSION.SDK_INT >= 34) startForeground(ID_RUN, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+      else startForeground(ID_RUN, n);
+      note = "前台服务在运行（startForeground 成功"
+          + (getSystemService(NotificationManager.class).areNotificationsEnabled() ? "）" : "，但通知被关了）");
+    } catch (Throwable t) {
+      note = "startForeground 失败：" + t;
+    }
     return START_NOT_STICKY;
+  }
+
+  @Override
+  public void onDestroy() {
+    note = "前台服务被停掉了（onDestroy）";
   }
 
   @Override

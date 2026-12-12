@@ -111,6 +111,7 @@ final class HostWatch {
         sb.append(pm.isPowerSaveMode() ? "，省电模式" : "");
         sb.append(pm.isDeviceIdleMode() ? "，Doze" : "");
         if (Build.VERSION.SDK_INT >= 29) sb.append("，发热等级 ").append(pm.getCurrentThermalStatus());
+        sb.append("，前台服务：").append(VmService.note);
         sb.append(wl != null && wl.isHeld() ? "，WakeLock 持有" : "，WakeLock 未持有");
       } catch (Exception e) {
         sb.append("（读状态失败 ").append(e).append("）");
