@@ -129,7 +129,7 @@ final class HostWatch {
         wl = null;
         ev("WakeLock 拿不到：" + e);
       }
-      ev("开始：" + state() + "，cgroup " + cgroup());
+      ev("开始：" + state() + "，cgroup " + cgroup() + "；App " + cpus(0) + "；虚拟机 " + cpus(vmPid));
       try {
         cb = new Application.ActivityLifecycleCallbacks() {
           public void onActivityStarted(Activity a) {
@@ -189,6 +189,7 @@ final class HostWatch {
       long lastBoot = SystemClock.elapsedRealtimeNanos();
       double maxLate = 0;
       long lastSummary = lastMono;
+      double lastCpu = vmCpuSec();
       while (running) {
         try {
           Thread.sleep(1000);
@@ -203,12 +204,15 @@ final class HostWatch {
         lastBoot = boot;
         if (dMono > maxLate) maxLate = dMono;
         if (dMono > 1.5 || dBoot > 1.5) {
-          ev(String.format(Locale.ROOT, "STALL：心跳晚了 %.1f 秒（开机钟晚了 %.1f 秒）；%s；虚拟机进程 %s；cgroup %s",
-              dMono, dBoot, state(), vmState(), cgroup()));
+          ev(String.format(Locale.ROOT, "STALL：心跳晚了 %.1f 秒（开机钟晚了 %.1f 秒）；%s；虚拟机进程 %s；App %s；虚拟机 %s；cgroup %s",
+              dMono, dBoot, state(), vmState(), cpus(0), cpus(vmPid), cgroup()));
         }
         if ((mono - lastSummary) / 1e9 >= 60) {
           lastSummary = mono;
-          ev(String.format(Locale.ROOT, "每分钟小结：最大心跳延迟 %.2f 秒；%s", maxLate, state()));
+          double cpu = vmCpuSec();
+          ev(String.format(Locale.ROOT, "每分钟小结：最大心跳延迟 %.2f 秒；虚拟机主进程这一分钟用了 %.1f 秒 CPU；App %s；虚拟机 %s；%s",
+              maxLate, cpu >= 0 && lastCpu >= 0 ? cpu - lastCpu : -1.0, cpus(0), cpus(vmPid), state()));
+          lastCpu = cpu;
           maxLate = 0;
         }
       }
@@ -222,6 +226,35 @@ final class HostWatch {
         return i > 0 && i + 2 < s.length() ? "状态 " + s.charAt(i + 2) : "?";
       } catch (Exception e) {
         return "读不到";
+      }
+    }
+
+    /** /proc/<pid>/status 里的 Cpus_allowed_list 和 State：进程在后台被圈到小核时这里会变少 */
+    String cpus(int pid) {
+      String list = "?", st = "?";
+      try (BufferedReader r = new BufferedReader(new FileReader("/proc/" + (pid > 0 ? String.valueOf(pid) : "self") + "/status"))) {
+        String l;
+        while ((l = r.readLine()) != null) {
+          if (l.startsWith("Cpus_allowed_list:")) list = l.substring(18).trim();
+          else if (l.startsWith("State:")) st = l.substring(6).trim();
+        }
+      } catch (Exception e) {
+        return "读不到";
+      }
+      return "允许的核 " + list + "，" + st;
+    }
+
+    /** 虚拟机主进程累计用掉的 CPU 秒数（utime+stime），用来看每分钟它实际拿到多少 CPU */
+    double vmCpuSec() {
+      if (vmPid <= 0) return -1;
+      try (BufferedReader r = new BufferedReader(new FileReader("/proc/" + vmPid + "/stat"))) {
+        String s = r.readLine();
+        int i = s == null ? -1 : s.lastIndexOf(')');
+        if (i < 0) return -1;
+        String[] f = s.substring(i + 2).split(" ");
+        return (Long.parseLong(f[11]) + Long.parseLong(f[12])) / 100.0; // utime、stime（USER_HZ = 100）
+      } catch (Exception e) {
+        return -1;
       }
     }
 
