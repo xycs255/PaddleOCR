@@ -1,5 +1,5 @@
 #!/bin/bash
-# vinit 的 VINTF 补丁离线测试：从本地镜像里取真实的 XML，跑 vinit.c 里的纯文本函数，检查结果。
+# vinit 的 VINTF 补丁、USB 功能声明离线测试：从本地镜像里取真实的 XML，跑 vinit.c 里的纯文本函数，检查结果。
 # 不启动虚拟机、不需要 NDK，只要 gcc、debugfs、xmllint（没有 xmllint 就用 python3 的 minidom）。
 #
 # 用法：vintf-test.sh [工作目录]      （默认 mktemp 一个；镜像目录用环境变量 IMG 改，默认 ../.work/img）
@@ -15,15 +15,17 @@ for n in 7 8 device; do
     debugfs -R "dump /system/etc/vintf/compatibility_matrix.$n.xml $T/real/cm.$n.xml" "$IMG/system.img" 2>/dev/null
 done
 debugfs -R "dump /etc/vintf/manifest.xml $T/real/vendor-manifest.xml" "$IMG/vendor.img" 2>/dev/null
-[ -s "$T/real/cm.7.xml" ] && [ -s "$T/real/vendor-manifest.xml" ] || { echo "从镜像里取不到 XML：$IMG"; exit 2; }
+debugfs -R "dump /etc/permissions/android.hardware.bluetooth_le.xml $T/real/bluetooth_le.xml" "$IMG/vendor.img" 2>/dev/null
+[ -s "$T/real/cm.7.xml" ] && [ -s "$T/real/vendor-manifest.xml" ] && [ -s "$T/real/bluetooth_le.xml" ] || { echo "从镜像里取不到 XML：$IMG"; exit 2; }
 ls -l "$T/real"
 
 # NEWROOT 换成 /mnt（路径要短，vinit.c 里的缓冲区是按 /newroot 算的）：下面再跑一遍真正读写文件、绑定挂载的那部分。
 # 在 unshare -m 的独立挂载命名空间里，把临时目录绑到 /mnt 上，不影响主机
 R="$T/newroot"
-mkdir -p "$R/system/etc/vintf" "$R/vendor/etc/vintf" "$R/debug_ramdisk"
+mkdir -p "$R/system/etc/vintf" "$R/vendor/etc/vintf" "$R/vendor/etc/permissions" "$R/debug_ramdisk"
 cp "$T/real/cm.7.xml" "$R/system/etc/vintf/compatibility_matrix.7.xml"
 cp "$T/real/vendor-manifest.xml" "$R/vendor/etc/vintf/manifest.xml"
+cp "$T/real/bluetooth_le.xml" "$R/vendor/etc/permissions/android.hardware.bluetooth_le.xml"
 # -Wno-return-type：vinit.c 的 main（这里改名成 vinit_main）末尾靠 die() 永不返回收尾，改名后 gcc 不再豁免它
 gcc -Wall -Wextra -Werror -Wno-return-type -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
     -DNEWROOT='"/mnt"' -o "$T/vintf-test" "$HERE/vintf-test.c"

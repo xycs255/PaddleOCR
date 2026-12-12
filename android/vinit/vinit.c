@@ -9,6 +9,7 @@
 //   3. 用我们的 fstab 替换 vendor 里的（原版 /data 要「元数据加密」，需要主线内核没有的 dm-default-key）；
 //      命令行里的 vm.prop.<名字>=<值> 追加到 vendor 的 build.prop
 //      另外给 VINTF 补内核条目，让系统不弹「设备出现内部问题」（命令行 vm.vintf_kernel=0 关掉，见 vintf_cover_matrix）
+//      还有 USB：声明 android.hardware.usb.accessory 让 system_server 启动 usb 服务（设置要用 UsbManager，命令行 vm.usb_service=0 关掉，见 usb_feature_on）
 //   4. 控制台总是启动（user 版 GSI 的 init.rc 只在 debuggable 时启动）；没有 /system/xbin/su 时
 //      控制台以 root 运行，并在 mkshrc 末尾加一个 su 函数（只在这个控制台里定义），让 App 发的「su 0 …」照常工作
 //   5. 切换根目录，清空环境变量，exec /system/bin/init selinux_setup
@@ -509,16 +510,75 @@ static void replace_in_rc(const char *rc, const char *copy, const char *from, co
 }
 
 // 用一个新文件盖住镜像里的某个文件（写到 tmpfs 再绑定，镜像不改）
-static void cover_file(const char *path, const char *copy, const char *content) {
+// 返回 1 = 盖住了，0 = 镜像里没有这个文件（只能盖已有的文件，不能新建），-1 = 写副本或绑定失败（不停机，交给调用方）
+static int cover_file_try(const char *path, const char *copy, const char *content) {
     char src[256], dst[256];
     snprintf(src, sizeof src, NEWROOT "%s", path);
     snprintf(dst, sizeof dst, NEWROOT "/debug_ramdisk/%s", copy);
-    if (access(src, F_OK) < 0) { say("没有 %s，不用盖", path); return; }
+    if (access(src, F_OK) < 0) { say("没有 %s，不用盖", path); return 0; }
     int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (out < 0 || write(out, content, strlen(content)) < 0) die("写 %s", dst);
+    if (out < 0) { say("写 %s 失败（errno %d）", dst, errno); return -1; }
+    if (write(out, content, strlen(content)) < 0) { say("写 %s 失败（errno %d）", dst, errno); close(out); return -1; }
     close(out);
-    if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
+    if (mount(dst, src, NULL, MS_BIND, NULL) < 0) { say("绑定 %s 失败（errno %d）", src, errno); return -1; }
     say("盖住 %s", path);
+    return 1;
+}
+
+static void cover_file(const char *path, const char *copy, const char *content) {
+    if (cover_file_try(path, copy, content) < 0) die("盖住 %s", path);
+}
+
+// ---- USB 服务 ----
+// 现象：设置（com.android.settings）每次启动都崩：SettingsLib Utils.containsIncompatibleChargers 里
+// context.getSystemService(UsbManager.class) 是 null（getPorts() 对 null 调用）。
+// 原因（AOSP android-14.0.0_r10 SystemServer.startOtherServices）：「usb」系统服务只在声明了
+// android.hardware.usb.host、android.hardware.usb.accessory 功能，或 ro.boot.qemu=1（Build.IS_EMULATOR，官方模拟器走这条）时才启动。
+// 我们的虚拟机不是 QEMU，镜像里也没有这两个功能，usb 服务没发布，UsbManager 取不到。
+// 做法：声明 usb.accessory，不声明 usb.host、不设 ro.boot.qemu（后者会让 IS_EMULATOR 对所有地方都变成 true）。
+// 不声明 usb.host 的原因：它会多建 UsbHostManager（盯 /dev/bus/usb 的原生观察者）和 UsbPortManager（走 USB HAL，
+// 这台虚拟机里注册了 android.hardware.usb.IUsb/default），这两条路没测过；只有 accessory 时是和官方模拟器相同的最小状态
+// （UsbService 构造函数里 mHostManager 只看 usb.host 功能，所以只有 accessory 时是 null）。
+// 推断（没在设备上验证）：UML 内核没开 CONFIG_USB，没有 /sys/class/android_usb，所以 mDeviceManager、mPortManager 也是 null，
+// getPorts() 返回空列表。注意：旧启动日志 boot-ksu.log 里 init.usb.rc 往 /sys/class/android_usb/android0/* 写「成功」，
+// 和这个推断矛盾，没查清；万一这个目录存在，会多建 UsbDeviceManager 和 UsbPortManager（要连 USB HAL）。
+// 首次启动后用 ls /sys/class/android_usb、service list | grep usb 确认。
+// 副作用：应用看到设备声称支持 USB 配件但实际没有；设置里「默认 USB 配置」等页面要 UsbDeviceManager，会抛异常（只有手动点进去才会走到）。
+// 命令行 vm.usb_service=0（或 off）关掉这个声明；vm.usb_host 是旧名字，同样认。
+// 注意：名字里的 usb_host 不是 usb.host 功能，我们并不声明 usb.host。功能 XML 的写法见 cover_bt_eth_usb。
+static int usb_feature_on(void) {
+    static const char *const NAMES[] = { "vm.usb_service", "vm.usb_host" };
+    for (size_t i = 0; i < sizeof NAMES / sizeof NAMES[0]; i++) {
+        char v[16];
+        if (cmdline_get(NAMES[i], v, sizeof v) && (!strcmp(v, "0") || !strcmp(v, "off"))) {
+            say("USB：命令行 %s=%s，不声明 usb.accessory（设置会因为没有 usb 服务而崩）", NAMES[i], v);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// 盖住 /vendor/etc/permissions/android.hardware.bluetooth_le.xml：蓝牙、蓝牙 LE 声明成不可用，
+// 声明 ethernet，|usb| 非 0 时再声明 usb.accessory。只能盖镜像里已有的文件（见 cover_file_try），
+// 找不到这个文件（比如换了别家的 GSI）就都不声明，只记日志。
+// 写副本或绑定失败就停机，和以前直接用 cover_file 一样；不为 USB 另做退路（写不出带 USB 的副本，
+// 同一个目录下写不带 USB 的副本多半也会失败，退路几乎走不到）。
+// 重复调用没有副作用：绑定到同一路径，后一次盖住前一次，内容一样
+static void cover_bt_eth_usb(int usb) {
+    static const char HEAD[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
+        "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n"
+        "    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n"
+        "    <feature name=\"android.hardware.ethernet\" />\n";
+    static const char USB_FEAT[] = "    <feature name=\"android.hardware.usb.accessory\" />\n";
+    static const char TAIL[] = "</permissions>\n";
+    static const char P[] = "/vendor/etc/permissions/android.hardware.bluetooth_le.xml";
+    char buf[sizeof HEAD + sizeof USB_FEAT + sizeof TAIL];
+    snprintf(buf, sizeof buf, "%s%s%s", HEAD, usb ? USB_FEAT : "", TAIL);
+    int r = cover_file_try(P, "no-bluetooth-le.xml", buf);
+    if (r < 0) die("盖住 %s", P);
+    if (!usb) return;
+    if (r > 0) say("USB：声明 android.hardware.usb.accessory（system_server 因此启动 usb 服务，设置的 UsbManager 才不是 null；不声明 usb.host）");
+    else say("USB：没有 %s，没法声明 usb.accessory（设置可能因没有 usb 服务而崩）", P);
 }
 
 // 看超级块认文件系统：GSI 和各家 ROM 的 system 可能是 ext4，也可能是 erofs（安卓 13 起越来越多）
@@ -703,11 +763,8 @@ int main(void) {
     cover_file("/vendor/etc/permissions/android.hardware.bluetooth.xml", "no-bluetooth.xml", NO_BT);
     // 网络：内核的 vector 网卡（eth0）经 App 里的 vmnet 出去。安卓的 EthernetService 只在声明了
     // android.hardware.ethernet（或 usb.host）功能时才启动，模拟器镜像两个都没有，顺带在这里声明
-    static const char NO_BT_ETH[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
-        "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n"
-        "    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n"
-        "    <feature name=\"android.hardware.ethernet\" />\n</permissions>\n";
-    cover_file("/vendor/etc/permissions/android.hardware.bluetooth_le.xml", "no-bluetooth-le.xml", NO_BT_ETH);
+    // USB 服务同理（原因见 usb_feature_on）：一起在同一个文件里声明 usb.accessory
+    cover_bt_eth_usb(usb_feature_on());
 
     // 4. 切换根目录（initramfs 不能 pivot_root，用 MS_MOVE + chroot，和 switch_root 一样）
     umount2("/proc", MNT_DETACH);

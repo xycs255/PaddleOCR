@@ -4,10 +4,11 @@
 // 用法：vintf-test <放真实 XML 的目录> <输出目录>
 //   输入目录要有：vendor-manifest.xml（vendor 镜像的 /etc/vintf/manifest.xml）、cm.7.xml、cm.8.xml、cm.device.xml
 //   （system 镜像的 /system/etc/vintf/compatibility_matrix.*.xml）
-//   输出目录里写 manifest.patched.xml、cm.7.patched.xml、cm.8.patched.xml，由脚本再用 xmllint 查格式
+//   输出目录里写 manifest.patched.xml、cm.7.patched.xml、cm.8.patched.xml、usb-on.xml，由脚本再用 xmllint 查格式
 // 可选第三个参数：一个假的 NEWROOT（脚本用 -DNEWROOT 编进来，并且在 unshare -m 的挂载命名空间里跑），
 // 里面放好 system/etc/vintf/compatibility_matrix.7.xml、vendor/etc/vintf/manifest.xml、debug_ramdisk/，
-// 再跑一遍真正的 strip_hals + vintf_cover_matrix（含读文件、写副本、绑定挂载），看绑定后的文件内容。
+// 再跑一遍真正的 strip_hals + vintf_cover_matrix（含读文件、写副本、绑定挂载），看绑定后的文件内容；
+// 假根里还要有 vendor/etc/permissions/android.hardware.bluetooth_le.xml，用来测 USB 声明（test_usb）。
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>
@@ -374,11 +375,80 @@ static void test_glue(void) {
     free(m0); free(c0); free(m1); free(c1); free(m2); free(c2);
 }
 
+// USB 声明（cover_bt_eth_usb / usb_feature_on）：真实的 bluetooth_le.xml 放在假根里，看盖完后的内容
+static void test_usb(const char *outdir) {
+    printf("== USB 功能声明（NEWROOT=%s）\n", NEWROOT);
+    static const char P[] = "/vendor/etc/permissions/android.hardware.bluetooth_le.xml";
+    static const char REAL[] = NEWROOT "/vendor/etc/permissions/android.hardware.bluetooth_le.xml";
+    static const char AWAY[] = NEWROOT "/vendor/etc/permissions/away.xml";
+    static const char COPY[] = NEWROOT "/debug_ramdisk/no-bluetooth-le.xml";
+    char *b0 = slurp_root(P);
+    CHECK(count(b0, "<feature name=\"android.hardware.bluetooth_le\" />") == 1 && count(b0, "usb") == 0, "起始状态不对");
+    free(b0);
+
+    // 目标不存在：只记日志，不新建、不绑定、不停机
+    unlink(COPY);   // 之前的运行（工作目录复用）可能留下副本
+    CHECK(rename(REAL, AWAY) == 0, "挪不走目标");
+    cover_bt_eth_usb(1);
+    CHECK(access(COPY, F_OK) != 0 && access(REAL, F_OK) != 0, "目标缺失时不该产生文件");
+    CHECK(cover_file_try(P, "no-bluetooth-le.xml", "x") == 0, "目标缺失应返回 0");
+    CHECK(rename(AWAY, REAL) == 0, "挪不回目标");
+
+    // 副本目录写不进去：cover_file_try 返回 -1，不停机，原文件不变
+    CHECK(rename(NEWROOT "/debug_ramdisk", NEWROOT "/debug_ramdisk.away") == 0, "挪不走副本目录");
+    CHECK(cover_file_try(P, "no-bluetooth-le.xml", "x") == -1, "写不了副本应返回 -1");
+    b0 = slurp_root(P);
+    CHECK(count(b0, "<feature name=\"android.hardware.bluetooth_le\" />") == 1, "失败后原文件被改了");
+    free(b0);
+    CHECK(rename(NEWROOT "/debug_ramdisk.away", NEWROOT "/debug_ramdisk") == 0, "挪不回副本目录");
+
+    // 开关 vm.usb_service（旧名 vm.usb_host 同样认）：没有命令行 / 无关参数 / =1 都开；=0、=off 关
+    unlink(CMDLINE_PATH);
+    CHECK(usb_feature_on() == 1, "默认应当开");
+    static const struct { const char *cmdline; int on; } cl[] = {
+        {"console=ttyS0 vm.usb_host=0\n", 0}, {"vm.usb_host=off", 0}, {"a=1 vm.usb_host=1 b=2", 1},
+        {"vm.usb_host=0x", 1}, {"xvm.usb_host=0", 1}, {"vm.vintf_kernel=0\n", 1},
+        {"console=ttyS0 vm.usb_service=0\n", 0}, {"vm.usb_service=off", 0}, {"a=1 vm.usb_service=1 b=2", 1},
+        {"vm.usb_service=0x", 1}, {"xvm.usb_service=0", 1}, {"vm.usb_service=1 vm.usb_host=0", 0},
+    };
+    for (size_t i = 0; i < sizeof cl / sizeof cl[0]; i++) {
+        FILE *f = fopen(CMDLINE_PATH, "w");
+        if (!f || fputs(cl[i].cmdline, f) < 0) { perror(CMDLINE_PATH); exit(2); }
+        fclose(f);
+        CHECK(usb_feature_on() == cl[i].on, "命令行「%s」", cl[i].cmdline);
+    }
+    unlink(CMDLINE_PATH);
+
+    // 开：蓝牙不可用 + ethernet + usb.accessory，不含 usb.host；重复调用结果一样
+    cover_bt_eth_usb(usb_feature_on());
+    char *b1 = slurp_root(P);
+    CHECK(count(b1, "<feature name=\"android.hardware.usb.accessory\" />") == 1 &&
+          count(b1, "<feature name=\"android.hardware.ethernet\" />") == 1 &&
+          count(b1, "<unavailable-feature name=\"android.hardware.bluetooth\" />") == 1 &&
+          count(b1, "<unavailable-feature name=\"android.hardware.bluetooth_le\" />") == 1 &&
+          count(b1, "usb.host") == 0 && count(b1, "ro.boot.qemu") == 0, "开启时内容不对：%s", b1);
+    cover_bt_eth_usb(usb_feature_on());
+    char *b2 = slurp_root(P);
+    CHECK(!strcmp(b1, b2), "重复调用内容变了");
+    save(outdir, "usb-on.xml", b1, strlen(b1));
+
+    // 关（命令行 vm.usb_service=0）：只剩原来的蓝牙 + ethernet，没有 usb
+    FILE *f = fopen(CMDLINE_PATH, "w");
+    if (!f || fputs("vm.usb_service=0\n", f) < 0) { perror(CMDLINE_PATH); exit(2); }
+    fclose(f);
+    cover_bt_eth_usb(usb_feature_on());
+    char *b3 = slurp_root(P);
+    CHECK(count(b3, "usb") == 0 && count(b3, "<feature name=\"android.hardware.ethernet\" />") == 1 &&
+          count(b3, "<unavailable-feature name=\"android.hardware.bluetooth\" />") == 1, "关闭时内容不对：%s", b3);
+    unlink(CMDLINE_PATH);
+    free(b1); free(b2); free(b3);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) { fprintf(stderr, "用法：%s <输入目录> <输出目录> [假 NEWROOT]\n", argv[0]); return 2; }
     test_manifest(argv[1], argv[2]);
     test_matrix(argv[1], argv[2]);
-    if (argc == 4) test_glue();
+    if (argc == 4) { test_glue(); test_usb(argv[2]); }
     printf(fails ? "\n失败 %d 项\n" : "\n全部通过\n", fails);
     return fails ? 1 : 0;
 }
