@@ -141,9 +141,13 @@ fun LogPage(c: VmConfig) {
   }
   val text = { if (mine) e.exportLog() else lines.joinToString("\n") }
   Page("日志和终端", listState = state, actions = {
-    TopAction(Ic.Copy, "复制") { AppState.host.copy(text()) }
+    // 右上角「复制」直接复制诊断摘要（短、要紧的都在）；完整日志走「分享」或底下的「存成文件」
+    TopAction(Ic.Copy, "复制摘要") { logJob({ engine.digestNow(c) }) { AppState.host.copy(it) } }
     TopAction(Ic.Share, "分享") { AppState.host.share(text(), "分享日志") }
   }, bottom = {
+    // 导出按钮钉在底部：日志自动滚到最下面时，放在列表顶部的按钮会被滚出屏幕看不到
+    Column(Modifier.background(pal.bg)) {
+    Box(Modifier.padding(top = 8.dp)) { LogExportRow(c) }
     if (mine && e.hasConsole()) {
       Row(Modifier.background(pal.bg).padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         TextField(value = cmd, onValueChange = { cmd = it }, label = "控制台命令，比如 getprop sys.boot_completed",
@@ -157,8 +161,8 @@ fun LogPage(c: VmConfig) {
         }
       }
     }
+    }
   }) {
-    item("export") { LogExportRow(c) }
     item("tabs") {
       Row(Modifier.padding(horizontal = 12.dp).padding(bottom = 10.dp).horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
