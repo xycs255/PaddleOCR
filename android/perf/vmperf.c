@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -28,6 +29,8 @@ static void report(const char *name, double v, const char *unit) {
   fflush(stdout);
 }
 
+static uint64_t last_ops;  // 上一项测了多少次操作（PERF-CH 行里用）
+
 // 反复执行 fn，直到总时长超过 budget_ms，返回每次的平均 ns
 static double per_op(void (*fn)(void), int batch, int budget_ms) {
   uint64_t t0 = now_ns(), n = 0, end = t0 + (uint64_t)budget_ms * 1000000ull;
@@ -37,6 +40,7 @@ static double per_op(void (*fn)(void), int batch, int budget_ms) {
     n += (uint64_t)batch;
     t = now_ns();
   } while (t < end);
+  last_ops = n;
   return (double)(t - t0) / (double)n;
 }
 
@@ -82,6 +86,7 @@ static double bench_fault(void) {
     double v = (double)t / (double)(sz / 4096);
     if (v < best) best = v;
   }
+  last_ops = 3 * (sz / 4096);
   return best;
 }
 
@@ -112,6 +117,7 @@ static double bench_pingpong(void) {
   write(a[1], &c, 1);
   waitpid(p, NULL, 0);
   close(a[0]); close(a[1]); close(b[0]); close(b[1]);
+  last_ops = n;
   return (double)(t - t0) / (double)n;
 }
 
@@ -206,13 +212,65 @@ static void ustat_dump(const char *tag) {
   fflush(stdout);
 }
 
+// ---- 同址模式（cohost）里的自检：/proc/cohost（内核补丁 0044，root 才读得了）----
+// 在同址虚拟机里：本进程出现在 task 行里 = 测速程序自己是同址的；每项前后读 syscalls/faults 计数，
+// 差值写进 PERF-CH 行，看这一项有没有真的走同址入口。读不了（手机宿主、经典虚拟机）就都不打。
+static int g_cohost = -1;  // 1 本进程同址，0 /proc/cohost 能读但没有本进程，-1 读不了
+
+static int ch_read(uint64_t *sys, uint64_t *flt, int *self) {
+  FILE *f = fopen("/proc/cohost", "re");
+  if (!f) return -1;
+  char l[512], key[32];
+  snprintf(key, sizeof key, "task %d ", (int)getpid());
+  *sys = *flt = 0;
+  *self = 0;
+  while (fgets(l, sizeof l, f)) {
+    unsigned long long a = 0, b = 0;
+    if (!strncmp(l, "syscalls", 8)) {
+      if (sscanf(l, "syscalls %llu faults %llu", &a, &b) >= 1) { *sys = a; *flt = b; }
+    } else if (!strncmp(l, key, strlen(key))) {
+      *self = 1;
+    }
+  }
+  fclose(f);
+  return 0;
+}
+
+static uint64_t ch_s0, ch_f0;
+static void ch_begin(void) {
+  int self;
+  if (g_cohost >= 0) ch_read(&ch_s0, &ch_f0, &self);
+}
+static void ch_end(const char *name) {
+  uint64_t s, f;
+  int self;
+  if (g_cohost < 0 || ch_read(&s, &f, &self)) return;
+  printf("PERF-CH %s %llu %llu %llu\n", name, (unsigned long long)(s - ch_s0), (unsigned long long)(f - ch_f0),
+         (unsigned long long)last_ops);
+  fflush(stdout);
+}
+
+static void env_report(void) {
+  struct utsname u;
+  if (!uname(&u)) printf("PERF-ENV kernel %s %s\n", u.release, u.version);
+  printf("PERF-ENV ncpu %ld\n", sysconf(_SC_NPROCESSORS_ONLN));
+  uint64_t s, f;
+  int self = 0;
+  if (ch_read(&s, &f, &self) == 0) g_cohost = self;
+  printf("PERF-ENV cohost %s\n", g_cohost < 0 ? "na" : g_cohost ? "1" : "0");
+  fflush(stdout);
+}
+
 static void with_policies(const char *name, double (*run)(void)) {
   char tag[64], cmd[32];
-  for (int pol = 0; pol <= 1; pol++) {
+  // 同址模式下自旋策略不起作用，只跑第 0 遍（省一半时间，也不会有两个数）
+  for (int pol = 0; pol <= (g_cohost == 1 ? 0 : 1); pol++) {
     snprintf(cmd, sizeof cmd, "policy %d", pol);
     ustat_cmd(cmd);
     ustat_cmd("reset");
+    if (pol == 0) ch_begin();
     double v = run();
+    if (pol == 0) ch_end(name);
     snprintf(tag, sizeof tag, "%s_p%d", name, pol);
     ustat_dump(tag);
     report(pol ? tag : name, v, "ns");
@@ -230,6 +288,7 @@ int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "--noop")) return 0;
   const char *dir = argc > 1 ? argv[1] : ".";
   self_path = argv[0];
+  env_report();
   report("cpu_loop", bench_cpu(), "ns");
   report("memcpy", bench_memcpy(), "MB/s");
   int ustat = access("/proc/umlstat", W_OK) == 0 && ustat_cmd("reset") == 0;
@@ -237,19 +296,33 @@ int main(int argc, char **argv) {
     with_policies("syscall", run_syscall);
     with_policies("clock_gettime", run_clock);
   } else {
+    ch_begin();
     report("syscall", run_syscall(), "ns");
+    ch_end("syscall");
+    ch_begin();
     report("clock_gettime", run_clock(), "ns");
+    ch_end("clock_gettime");
   }
+  ch_begin();
   report("page_fault", bench_fault(), "ns");
+  ch_end("page_fault");
   if (ustat) {
     with_policies("mmap_munmap", run_mmap);
     with_policies("pipe_pingpong", run_pingpong);
   } else {
+    ch_begin();
     report("mmap_munmap", run_mmap(), "ns");
+    ch_end("mmap_munmap");
+    ch_begin();
     report("pipe_pingpong", bench_pingpong(), "ns");
+    ch_end("pipe_pingpong");
   }
+  ch_begin();
   report("fork_exit_wait", per_op(op_fork, 10, 1500), "ns");
+  ch_end("fork_exit_wait");
+  ch_begin();
   report("fork_exec_wait", per_op(op_exec, 5, 1500), "ns");
+  ch_end("fork_exec_wait");
   bench_file(dir);
   printf("PERF-DONE\n");
   return 0;
