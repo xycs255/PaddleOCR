@@ -1354,6 +1354,15 @@ The R3 list plus /system/bin/app_process64: zygote, system_server and every app 
 - On the 0066 kernel (b2a77c50b760): k1, k2, k3 and k4 all boot_completed, svc 91, crash 1 (the dlkm_loader abort every boot has), diff 0 (judged against no reference: the new kernel md5 has no classic pair, the judge says "no reference"). The user set the bar at 3 consecutive boots, so k5 and the classic reference pair were not run. Open: whether h3's SIGSEGV can still occur (it was seen once in 3 boots on the old kernel and not in 4 on the new one: this is not statistics), and the classic pair for b2a7.
 - Phone-side findings of the same days (App v95-v102, kernel #45/#47): see the "Phone results" notes in the milestones; the slow boots seen on the phone had two independent causes: the gfxstream `sInitialized` flag cleared when the display window detaches (patched in android/gfx/gfxstream-android.patch, v100) and the whole app process being frozen or throttled while in the background (v102 records host state to find out).
 
+### C3-closed (decision of 12-12)
+
+- The user closed C3 on the evidence below and chose not to run the planned 5-boot phone rotation. What is not covered, so it is not lost:
+  - phone: 5 consecutive boots in a row on one build were never run on purpose. The phone boots on record (cohost=all, kernel #45/#47, v96-v105): 11 reached sys.boot_completed with 0 autoDiagnose crashes, 4 of them slow for the two reasons in the R5 section (display-window `sInitialized`, now patched, and the app process being throttled while in the background without the foreground service). The slow-boot cause that remains is a setting on the user's phone ("后台常驻通知" off), not a defect of the co-hosted mode.
+  - classic reference pair for the 0066 kernel (b2a77c50b760) was started and stopped unfinished: the four cloud boots k1-k4 are judged "no reference".
+  - 0 phantom kills / 0 orphans after Stop on the phone, the host-limit line on the phone, and the classic-versus-co-hosted stage times on the phone were not measured.
+  - the h3 `sh` SIGSEGV (signal 11 at guest 210 s on the pre-0066 kernel) has no root cause; 4 clean boots on the new kernel are not proof.
+- Next in the plan: the overnight stress run, then C4 (the App chooses the mode, M0 comparison, KSU feature list).
+
 ## Tools: long cloud boots and container restarts
 
 How a workflow step runs a long cloud boot (a classic reference, a c3-run Android run, R4/R5) so that a container restart costs at most a few minutes (Ckpt):
