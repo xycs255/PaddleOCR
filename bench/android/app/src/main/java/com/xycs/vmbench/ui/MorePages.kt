@@ -444,6 +444,10 @@ fun DeveloperPage() {
       ArrowRow("机制测试", "宿主和虚拟机内核的系统调用、缺页、进程切换", icon = Ic.Gauge) { AppState.go(Route.Bench) }
       ArrowRow("测速", if (e.perfBusy) "测着……" else "开机后在虚拟机里测 CPU、内存、磁盘、图形", icon = Ic.Gauge,
         enabled = e.booted() && !e.perfBusy) { e.perfRun() }
+      ArrowRow("两种模式对比", if (e.perfBusy) "测着……" else e.compareSubtitle(), icon = Ic.Gauge, enabled = e.booted() && !e.perfBusy) {
+        AppState.confirm("对比两种模式？", "先测一次现在的模式，再重启进另一个模式测一次，约 5 分钟，期间别操作（虚拟机里的应用会被关掉，/data 不动）。" +
+          "测完运行模式选项还原成你原来选的，下次开机生效。", "开始") { e.perfBoth() }
+      }
       ArrowRow("网络诊断", "开机后看虚拟机的网卡和联网检测", icon = Ic.Info, enabled = e.booted()) {
         e.netDiagnose()
         e.current?.let { AppState.go(Route.Log(it.id)) }

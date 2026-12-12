@@ -72,6 +72,12 @@ public final class VmEngine {
   private volatile int bootMode;  // start() 时定下的运行模式，reboot_exit 循环里不变
   private volatile String bootModeLabel, bootModeVm;
   private volatile boolean expectCohostAll;
+  /** 这次开机实际用的模式（按最终命令行）：seccomp / cohost=<值>；测速记录按它打标签 */
+  private volatile String bootTag = "seccomp";
+  /** 这次开机 boot_completed 的时刻（elapsedRealtime），0 = 还没开完；测速要等它过了 60 秒 */
+  private volatile long bootDoneAt;
+  /** 「两种模式对比」要在下一次 reboot_exit 重启时换模式（普通的重启不换，见 start()） */
+  private volatile boolean remodeOnReboot;
   public static final String[] GFX_MODE_NAME = {"省往返（默认）", "异步", "同步"};
   public static final String[] GFX_MODE_DESC = {"异步交换、异步合成、glBufferData 不等回话", "异步交换、异步合成", "同步交换、同步合成"};
 
@@ -157,6 +163,13 @@ public final class VmEngine {
     ctx = c;
     store = VmStore.get(c);
     gfxMode = store.prefs().getInt("gfxMode", 0);
+    // App 被杀时「两种模式对比」可能做到一半：运行模式选项还停在对比换过去的那个，这里还原
+    PerfCompare.Plan left = loadPlan();
+    if (left != null) {
+      clearPlan();
+      setRunMode(left.restore);
+    }
+    perfTable = compareText();
   }
 
   public void addListener(Listener l) {
@@ -368,6 +381,11 @@ public final class VmEngine {
     if (hw != null) {
       int at = d.indexOf("==里程碑==");
       d = at < 0 ? d + "\n" + hw : d.substring(0, at) + hw + d.substring(at);
+    }
+    String m0 = PerfCompare.section(loadRec("seccomp"), loadRec("cohost"), loadRec("partial"), System.currentTimeMillis());
+    if (m0 != null) {
+      int at = d.indexOf("==里程碑==");
+      d = at < 0 ? d + "\n" + m0 : d.substring(0, at) + m0 + d.substring(at);
     }
     return d;
   }
@@ -685,6 +703,8 @@ public final class VmEngine {
     current = c;
     busy = true;
     bootMode = runMode();
+    remodeOnReboot = false;
+    bootDoneAt = 0;
     clearLog();
     stage = 0;
     Arrays.fill(stageAt, 0);
@@ -727,6 +747,7 @@ public final class VmEngine {
       if (importing) importDone("导入 APK：虚拟机已停止，没装完");
       if (ksuBusy) ksuDone("KSU：虚拟机已停止");
       perfBusy = false;
+      abortPlan("测速：虚拟机停了，两种模式对比没做完");
       busy = false;
       if (stopping) setStatus("已关机", IDLE);
       else if (stage < DONE) setStatus("开机失败：停在「" + STAGES[stage][1] + "」", ERR);
@@ -815,6 +836,11 @@ public final class VmEngine {
         if ((System.nanoTime() - t0) / 1e9 < 120 && ++quickReboots >= 3)
           return "（连续 3 次开机不到 2 分钟就重启，停下了。可以在「KernelSU」里还原原版 init_boot 再启动）";
         post("—— 虚拟机里要求重启：重新读 init_boot，再开机 ——");
+        bootDoneAt = 0;
+        if (remodeOnReboot) {  // 两种模式对比的第二步：这次重启换成运行模式选项里现在的值
+          remodeOnReboot = false;
+          bootMode = runMode();
+        }
         stage = 0;
         Arrays.fill(stageAt, 0);
         zygoteDeaths = 0;
@@ -985,6 +1011,7 @@ public final class VmEngine {
     boolean co = RunMode.policy(cmd) != null && !"off".equals(RunMode.policy(cmd));
     bootModeVm = c.id;
     expectCohostAll = "all".equals(RunMode.policy(cmd));
+    bootTag = co ? "cohost=" + RunMode.policy(cmd) : "seccomp";
     String note = RunMode.overrideNote(bootMode, cmd, ex);
     String modeLine = "运行模式：" + bootModeLabel + "，" + Math.max(1, Math.min(c.cpus, VmStore.KERNEL_MAX_CPUS)) + " 核" + (note != null ? note : "");
     writeLog(modeLine);
@@ -1095,6 +1122,7 @@ public final class VmEngine {
         if (i == DONE) {
           send(PROBE_URLS_CMD);
           bootedAfter = (int) sec;
+          bootDoneAt = SystemClock.elapsedRealtime();
           c.bootSec = (int) sec;
           c.save();
           setStatus("运行中", OK);
@@ -1104,6 +1132,7 @@ public final class VmEngine {
           });
           ui.postDelayed(this::autoDiagnose, 5000);
           ui.postDelayed(this::netDiagnose, 30000);
+          planBooted();
           // 开完机：等自动诊断的结果进了日志，在后台存一份诊断摘要进「历史」
           final Process bootedVm = vm;
           ui.postDelayed(() -> {
@@ -1599,20 +1628,53 @@ public final class VmEngine {
   private Map<String, String[]> perfHost = new LinkedHashMap<>();
   public volatile String perfTable;
 
-  public void perfRun() {
+  /** boot_completed 之后要等这么久再测：前一分钟系统自己在忙（诊断、dexopt），CPU 被抢，数字偏慢 */
+  private static final int PERF_SETTLE_SEC = 60;
+  private volatile PerfCompare.Rec perfRec;
+
+  private int perfWaitSec() {
+    long t = bootDoneAt;
+    if (t == 0) return PERF_SETTLE_SEC;
+    return (int) Math.max(0, PERF_SETTLE_SEC - (SystemClock.elapsedRealtime() - t) / 1000);
+  }
+
+  /** 开始测速；没开始（没开完机、有别的活、刚开完机）返回 false，已经弹过提示 */
+  public boolean perfRun() {
     if (!booted()) {
       toast("等安卓启动完成再测");
-      return;
+      return false;
     }
     if (perfBusy || ksuBusy || importing) {
       toast("有别的操作在进行，等它结束");
-      return;
+      return false;
     }
+    int wait = perfWaitSec();
+    if (wait > 0) {
+      toast("刚开完机，等 " + wait + " 秒再测，免得和系统启动抢 CPU");
+      return false;
+    }
+    VmConfig cfg = current;
+    PerfCompare.Rec rec = new PerfCompare.Rec();
+    rec.app = version();
+    rec.mode = bootTag;
+    rec.cpus = cfg != null ? Math.max(1, Math.min(cfg.cpus, VmStore.KERNEL_MAX_CPUS)) : 0;
+    rec.memMb = cfg != null ? (int) store.memMb(cfg) : 0;
+    rec.idle = cpuPct;
+    rec.settle = (int) ((SystemClock.elapsedRealtime() - bootDoneAt) / 1000);
+    try {
+      android.os.PowerManager pm = ctx.getSystemService(android.os.PowerManager.class);
+      if (pm != null) {
+        rec.powerSave = pm.isPowerSaveMode();
+        if (Build.VERSION.SDK_INT >= 29) rec.thermal = pm.getCurrentThermalStatus();
+      }
+    } catch (Exception ignored) {
+    }
+    perfRec = rec;
     perfBusy = true;
     perfVm.clear();
     perfStats.setLength(0);
     changed();
-    post("测速：先在手机上跑，再在虚拟机里跑同一个程序（各约 15 秒），这期间别操作");
+    post("测速（" + PerfCompare.modeName(bootTag) + "）：先在手机上跑，再在虚拟机里跑同一个程序（各约 15 秒），这期间别操作");
     new Thread(() -> {
       File bin = new File(ctx.getApplicationInfo().nativeLibraryDir, "libvmperf.so");
       Map<String, String[]> host = new LinkedHashMap<>();
@@ -1623,6 +1685,7 @@ public final class VmEngine {
           while ((line = r.readLine()) != null) {
             writeLog("手机：" + line);
             parsePerf(line, host);
+            PerfCompare.parseLine(rec, line, true);
           }
         }
         p.waitFor();
@@ -1637,6 +1700,7 @@ public final class VmEngine {
       } catch (Exception e) {
         perfBusy = false;
         post("测速：手机上跑不起来（" + e.getMessage() + "）");
+        abortPlan("测速：两种模式对比取消");
         changed();
         return;
       }
@@ -1648,11 +1712,13 @@ public final class VmEngine {
       ui.postDelayed(() -> {
         if (perfBusy && perfSeq == seq) {
           perfBusy = false;
-          post("测速：3 分钟没等到虚拟机的结果，看日志");
+          post("测速：" + (activePlan() != null ? 4 : 3) + " 分钟没等到虚拟机的结果，看日志");
+          abortPlan("测速：两种模式对比取消");
           changed();
         }
-      }, 180000);
+      }, activePlan() != null ? 240000 : 180000);
     }, "perf").start();
+    return true;
   }
 
   private static void parsePerf(String line, Map<String, String[]> into) {
@@ -1666,6 +1732,8 @@ public final class VmEngine {
   private void checkPerf(String line) {
     if (line.contains("$(echo")) return;
     parsePerf(line, perfVm);
+    PerfCompare.Rec rec0 = perfRec;
+    if (rec0 != null) PerfCompare.parseLine(rec0, line, false);
     int si = line.indexOf("STAT ");
     if (si >= 0) perfStats.append(line.substring(si + 5).trim()).append('\n');
     if (!line.contains(PERF_MARK)) return;
@@ -1691,10 +1759,164 @@ public final class VmEngine {
     if (perfStats.length() > 0) sb.append("\n交接计数（/proc/umlstat）：\n").append(perfStats);
     String table = sb.toString();
     VmConfig c = current;
+    PerfCompare.Rec rec = perfRec;
+    perfRec = null;
+    boolean saved = false;
+    if (rec != null && rec.vm.size() >= 3) {
+      rec.at = System.currentTimeMillis();
+      if (rec.kernel.isEmpty() && kernelVersion != null) rec.kernel = kernelVersion;
+      saveRec(PerfCompare.slotOf(rec.mode), rec);
+      saved = true;
+    }
+    String cmp = compareText();
+    if (cmp != null) table = table + "\n" + cmp;
     perfTable = table;
     writeLog("测速结果（App 版本 " + version() + "，" + (c != null ? c.cpus : 0) + " 核）：\n" + table);
     post("测速结果：\n" + table);
     result("测速结果（" + (c != null ? c.cpus : 0) + " 核）", table);
+    changed();
+    PerfCompare.Plan pl = activePlan();
+    if (pl == null) return;
+    if (!saved) abortPlan("测速：没收到虚拟机的测速数据，两种模式对比取消");
+    else if (pl.step == 1) planSwitch(pl);
+    else planDone(pl);
+  }
+
+  // ---- M0 两种模式对比：每种模式留一份记录（prefs），再加一个「两种都测」的一键流程 ----
+
+  private PerfCompare.Rec loadRec(String slot) {
+    return PerfCompare.Rec.fromText(store.prefs().getString("perf." + slot, null));
+  }
+
+  private void saveRec(String slot, PerfCompare.Rec r) {
+    store.prefs().edit().putString("perf." + slot, r.toText()).apply();
+    VmConfig c = current;
+    if (c == null) return;
+    try (OutputStream os = new FileOutputStream(new File(c.logs(), "perf-" + slot + ".txt"))) {
+      os.write(r.toText().getBytes(StandardCharsets.UTF_8));
+    } catch (Exception ignored) {
+    }
+  }
+
+  /** 两种模式的对比表（从存下的记录算；没有记录返回 null） */
+  public String compareText() {
+    PerfCompare.Rec s = loadRec("seccomp"), c = loadRec("cohost"), p = loadRec("partial");
+    return s == null && c == null && p == null ? null : PerfCompare.render(s, c, p, false, System.currentTimeMillis());
+  }
+
+  /** 「两种模式对比」那一行的副标题 */
+  public String compareSubtitle() {
+    PerfCompare.Plan pl = activePlan();
+    if (pl != null) return pl.step == 1 ? "测着第一种模式……" : "重启进另一种模式，开完机再测";
+    return PerfCompare.subtitle(loadRec("seccomp"), loadRec("cohost"));
+  }
+
+  private PerfCompare.Plan loadPlan() {
+    return PerfCompare.Plan.parse(store.prefs().getString("perfPlan", null));
+  }
+
+  private void clearPlan() {
+    store.prefs().edit().remove("perfPlan").apply();
+  }
+
+  /** 进行中的对比计划；超过 30 分钟的当场作废（并把运行模式选项还原） */
+  private synchronized PerfCompare.Plan activePlan() {
+    PerfCompare.Plan pl = loadPlan();
+    if (pl != null && pl.expired(System.currentTimeMillis())) {
+      abortPlan("测速：两种模式对比超过 30 分钟没做完");
+      return null;
+    }
+    return pl;
+  }
+
+  /** 取消对比：运行模式选项还原成用户原来选的，计划清掉。任何出口（停止、开机失败、超时、App 被杀后的下一次启动）都走这里 */
+  private synchronized void abortPlan(String why) {
+    PerfCompare.Plan pl = loadPlan();
+    if (pl == null) return;
+    clearPlan();
+    remodeOnReboot = false;
+    setRunMode(pl.restore);
+    post(why + "；运行模式选项已还原成「" + RunMode.NAME[pl.restore] + "」");
+    changed();
+  }
+
+  /** 一键对比：先测现在这个模式，再重启进另一个模式测，最后把运行模式选项还原（界面先弹确认） */
+  public void perfBoth() {
+    if (!booted()) {
+      toast("等安卓启动完成再测");
+      return;
+    }
+    if (activePlan() != null) {
+      toast("两种模式对比正在进行");
+      return;
+    }
+    if (perfBusy || ksuBusy || importing) {
+      toast("有别的操作在进行，等它结束");
+      return;
+    }
+    if (RunMode.hasKey(Arrays.asList(extraArgs().split("\\s+")), "cohost")) {
+      toast("附加内核参数里写了 cohost=，运行模式选项不起作用，对比不了；先把它清掉");
+      return;
+    }
+    if (Boolean.FALSE.equals(PagesKt.phantomLimitOff())) {
+      toast("同址模式要先在系统「开发者选项」里停用子进程限制，才能对比");
+      return;
+    }
+    if (!bootTag.equals("seccomp") && !bootTag.equals("cohost=all")) {
+      toast("这次开机不是安全模式也不是同址模式（" + bootTag + "），对比不了");
+      return;
+    }
+    int wait = perfWaitSec();
+    if (wait > 0) {
+      toast("刚开完机，等 " + wait + " 秒再测，免得和系统启动抢 CPU");
+      return;
+    }
+    PerfCompare.Plan pl = new PerfCompare.Plan();
+    pl.restore = runMode();
+    pl.next = bootTag.equals("seccomp") ? 1 : 0;
+    pl.step = 1;
+    pl.at = System.currentTimeMillis();
+    store.prefs().edit().putString("perfPlan", pl.toText()).apply();
+    if (!perfRun()) {
+      clearPlan();  // 运行模式选项还没动过，不用还原
+      return;
+    }
+    ui.postDelayed(this::activePlan, PerfCompare.PLAN_MS + 5000);
+  }
+
+  /** 第一种模式测完：运行模式选项改成另一种，重启（这一次重启用新选项） */
+  private void planSwitch(PerfCompare.Plan pl) {
+    pl.step = 2;
+    store.prefs().edit().putString("perfPlan", pl.toText()).apply();
+    setRunMode(pl.next);
+    remodeOnReboot = true;
+    post("测速：第一种模式测完，重启进「" + RunMode.NAME[pl.next] + "」再测一次（约 3 分钟）");
+    restart();
+  }
+
+  /** 开完机（checkStage）：计划在第二步就等 62 秒后在新模式里测；开出来的模式不对就取消 */
+  private void planBooted() {
+    PerfCompare.Plan pl = activePlan();
+    if (pl == null || pl.step != 2) return;
+    String want = pl.next == 1 ? "cohost=all" : "seccomp";
+    if (!want.equals(bootTag)) {
+      abortPlan("测速：重启后没进「" + RunMode.NAME[pl.next] + "」（实际 " + bootTag + "），两种模式对比取消");
+      return;
+    }
+    final Process p = vm;
+    ui.postDelayed(() -> {
+      PerfCompare.Plan now = activePlan();
+      if (now == null || now.step != 2) return;
+      if (vm != p || p == null || stage < DONE) abortPlan("测速：虚拟机不在了，两种模式对比取消");
+      else if (!perfRun()) abortPlan("测速：第二种模式没能开始测，两种模式对比取消");
+    }, (PERF_SETTLE_SEC + 2) * 1000L);
+  }
+
+  /** 第二种模式测完：运行模式选项还原（不再重启，当前这次开机留在第二种模式，下次开机回到原来的） */
+  private void planDone(PerfCompare.Plan pl) {
+    clearPlan();
+    setRunMode(pl.restore);
+    post("测速：两种模式都测完，下次开机回到「" + RunMode.NAME[pl.restore] + "」");
     changed();
   }
 
