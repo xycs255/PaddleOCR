@@ -114,6 +114,7 @@ public final class LogDigestTest {
       raw("图形渲染器已就绪");
       raw("vmnet: listening on /cache/vmnet.sock");
       vmnet++;
+      raw("运行模式：同址模式（cohost=all），4 核");
       raw("启动：mem=2048M ncpus=4 initrd=/data/boot-ramdisk.img reboot_exit ubd0r=system.img ubd1r=vendor.img ubd3=userdata.img kimage=shared cohost_layout=1");
       at(0.0, "Linux version 7.2.0-test (builder@example) (clang version 18.0.0) #1 SMP");
       at(0.0, "Co-hosted layout: guests below 0x5000000000, vmalloc up to 0x5fffffe000");
@@ -209,6 +210,7 @@ public final class LogDigestTest {
 
     String info = sec(d, "启动信息");
     has(info, "启动：mem=2048M", "App 的启动行");
+    has(info, "运行模式：同址模式（cohost=all），4 核", "运行模式行");
     has(info, "Kernel command line: mem=2048M", "内核命令行");
     has(info, "Linux version 7.2.0-test", "内核版本");
     has(info, "cohost: policy /system/bin/servicemanager", "策略行");

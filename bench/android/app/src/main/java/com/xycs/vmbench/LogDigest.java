@@ -245,9 +245,9 @@ public final class LogDigest {
   }
 
   private static final String[] INFO_KEYS = {
-    "启动：", "Kernel command line:", "Linux version", "cohost: policy", "Co-hosted layout", "Kernel image shared", "Userspace mode",
+    "启动：", "Kernel command line:", "Linux version", "cohost: policy", "Co-hosted layout", "Kernel image shared", "Userspace mode", "运行模式：",
   };
-  private static final int[] INFO_MAX = {700, 600, 200, 300, 160, 160, 160};
+  private static final int[] INFO_MAX = {700, 600, 200, 300, 160, 160, 160, 200};
 
   // ---------------------------------------------------------------- 累积
 

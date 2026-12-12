@@ -69,6 +69,9 @@ public final class VmEngine {
 
   // 开发者选项里「同址模式测试」打开时加的开机参数
   public static final String COHOST_TEST_ARGS = "kimage=shared cohost_layout=1 cohost_test=20 cohost_exec=2";
+  private volatile int bootMode;  // start() 时定下的运行模式，reboot_exit 循环里不变
+  private volatile String bootModeLabel, bootModeVm;
+  private volatile boolean expectCohostAll;
   public static final String[] GFX_MODE_NAME = {"省往返（默认）", "异步", "同步"};
   public static final String[] GFX_MODE_DESC = {"异步交换、异步合成、glBufferData 不等回话", "异步交换、异步合成", "同步交换、同步合成"};
 
@@ -76,7 +79,7 @@ public final class VmEngine {
   private static final int MAX_LOG_CHARS = 300_000;
   private static final int BOOT_HEAD_CHARS = 40_000;
   private static final java.util.regex.Pattern KEY_LINE = java.util.regex.Pattern.compile(
-      "cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/system/etc/init/hw|Co-hosted layout|Address space|Kernel image shared|Kernel command line|Kernel panic|BUG:|Oops");
+      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/system/etc/init/hw|Co-hosted layout|Address space|Kernel image shared|Kernel command line|Kernel panic|BUG:|Oops");
   /** 日志页「出错」里列的行 */
   public static final java.util.regex.Pattern ERR_LINE = java.util.regex.Pattern.compile(
       "Kernel panic|BUG:|Oops|FATAL|InitFatalReboot|received signal|exited with status [1-9]|失败|出错|崩溃|注意：|Segmentation fault|Unable to|cannot |Failed to mount");
@@ -355,7 +358,8 @@ public final class VmEngine {
     VmConfig cur = current;
     boolean mine = c != null && cur != null && cur.id.equals(c.id);
     if (mine) flushLogFile();
-    String dev = deviceLine() + (c != null ? "，虚拟机 " + c.id : "");
+    String dev = deviceLine() + (c != null ? "，虚拟机 " + c.id : "")
+        + (c != null && bootModeLabel != null && c.id.equals(bootModeVm) ? "，" + bootModeLabel : "");
     File last = c != null ? new File(c.logs(), "last.log") : null;
     String d = last != null && last.length() > 0 ? LogDigest.digest(last, DIGEST_TAIL_BYTES, dev, ERR_LINE)
         : LogDigest.digest(mine ? lines() : new ArrayList<String>(), dev, ERR_LINE);
@@ -655,6 +659,8 @@ public final class VmEngine {
     if (!store.image.ready()) return "还没下载系统";
     if (c.isGsi() && store.gsiOf(c) == null) return "它用的导入系统已经删了，在设置里换一个系统或重新导入";
     if (job != null) return job + "，等它做完";
+    if (wantsCohost() && Boolean.FALSE.equals(PagesKt.phantomLimitOff()))
+      return "同址模式要先在系统「开发者选项」里停用子进程限制（不然进程一多就被杀）；也可以在开发者选项里把运行模式改回安全模式";
     return null;
   }
 
@@ -678,6 +684,7 @@ public final class VmEngine {
     File kernel = new File(ctx.getApplicationInfo().nativeLibraryDir, "libumlandroid.so");
     current = c;
     busy = true;
+    bootMode = runMode();
     clearLog();
     stage = 0;
     Arrays.fill(stageAt, 0);
@@ -883,6 +890,27 @@ public final class VmEngine {
     return store.prefs().getString("extraArgs", "").trim();
   }
 
+  public int runMode() {
+    return store.prefs().getInt("runMode", 0) == 1 ? 1 : 0;
+  }
+
+  public void setRunMode(int m) {
+    store.prefs().edit().putInt("runMode", m == 1 ? 1 : 0).apply();
+  }
+
+  public int bootMode() {
+    return bootMode;
+  }
+
+  /** 现在跑的这次开机用的模式和选项不一样（选项下次开机才生效） */
+  public boolean runModeStale() {
+    return vm != null && runMode() != bootMode;
+  }
+
+  private boolean wantsCohost() {
+    return RunMode.wantsCohost(runMode(), Arrays.asList(extraArgs().split("\\s+")));
+  }
+
   private String bootKernel(VmConfig c, File kernel, File initrd, File userdata, String gfxSock, File netSock,
       boolean gsiBoot, int guestW) throws Exception {
     AndroidImage image = store.image;
@@ -935,6 +963,9 @@ public final class VmEngine {
     }
     if (netSock != null) cmd.add("vec0:transport=bess,dst=" + netSock.getPath() + ",mac=" + GUEST_MAC);
     if (store.prefs().getBoolean("cohostTest", false)) cmd.addAll(Arrays.asList(COHOST_TEST_ARGS.split(" ")));
+    // 运行模式：安全模式什么都不加；同址模式补 kimage/cohost_layout/cohost，附加内核参数里写了的 key 不补
+    List<String> ex = Arrays.asList(extraArgs().split("\\s+"));
+    RunMode.inject(bootMode, cmd, ex);
     // 内核默认把 stub 写进 memfd 再 exec；有的系统（例如更新后的 Android 16）会拒绝 exec memfd，
     // 日志里就是「stub is gone」。stub 的副本随 APK 装在原生库目录，内核直接从文件 exec 它，两边都能走。
     // 想退回 memfd 方式：在「附加内核参数」里写 stub_exe=memfd（这个词只给 App 看，不会传给内核）
@@ -949,6 +980,17 @@ public final class VmEngine {
     // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
     for (String a : extraArgs().split("\\s+"))
       if (!a.isEmpty() && !cmd.contains(a) && !a.equals("stub_exe=memfd")) cmd.add(a);
+    // 模式名按最终命令行算（不是按选项），日志里写的就是实际跑的
+    bootModeLabel = RunMode.label(cmd, ex);
+    boolean co = RunMode.policy(cmd) != null && !"off".equals(RunMode.policy(cmd));
+    bootModeVm = c.id;
+    expectCohostAll = "all".equals(RunMode.policy(cmd));
+    String note = RunMode.overrideNote(bootMode, cmd, ex);
+    String modeLine = "运行模式：" + bootModeLabel + "，" + Math.max(1, Math.min(c.cpus, VmStore.KERNEL_MAX_CPUS)) + " 核" + (note != null ? note : "");
+    writeLog(modeLine);
+    post(modeLine);
+    if (co && !stubExe.isFile()) post("注意：APK 里没有 libstubexe.so，同址模式在新系统上可能起不来（stub is gone）");
+    if (co && gfxSock == null) post("注意：渲染器没起来，开机会卡在开机动画");
     String bootLine = "启动：" + TextUtils.join(" ", cmd.subList(1, cmd.size())).replace(dir.getPath() + "/", "")
         .replace(image.dir.getPath() + "/", "");
     // 日志文件里也记一行（诊断摘要读的是文件）
@@ -1017,6 +1059,10 @@ public final class VmEngine {
   }
 
   private void checkStage(VmConfig c, String line, double sec) {
+    if (expectCohostAll && line.startsWith("cohost: policy ")) {
+      expectCohostAll = false;
+      if (!line.startsWith("cohost: policy all")) post("注意：要的是同址模式，内核报的是「" + line + "」，这次实际按安全模式在跑");
+    }
     if (kernelVersion == null && line.startsWith("Linux version ")) {
       String[] f = line.split(" ");
       if (f.length > 2) kernelVersion = f[2];

@@ -398,16 +398,26 @@ fun DeveloperPage() {
   Page("开发者选项") {
     section("开机参数")
     card("boot") {
+      ChoiceRow("运行模式", RunMode.DESC[e.runMode()] +
+        if (e.runModeStale()) "（现在跑的是${RunMode.NAME[e.bootMode()]}，下次开机生效）" else "",
+        RunMode.NAME.toList(), e.runMode()) {
+        e.setRunMode(it)
+        rev++
+      }
       SwitchRow("同址模式测试", "开机时加上 ${VmEngine.COHOST_TEST_ARGS}", p.getBoolean("cohostTest", false)) {
         p.edit().putBoolean("cohostTest", it).apply()
         rev++
       }
       ArrowRow("附加内核参数", value = e.extraArgs().ifEmpty { "无" }) {
-        AppState.ask("附加内核参数", e.extraArgs(), "比如 loglevel=7", "下次开机加在内核命令行后面") {
+        AppState.ask("附加内核参数", e.extraArgs(), "比如 loglevel=7", "下次开机加在内核命令行后面；里面写了的参数比运行模式优先（例如写了 cohost= 就按它的）") {
           p.edit().putString("extraArgs", it.trim()).apply()
           rev++
         }
       }
+    }
+    live("modeWarn") {
+      if (e.runMode() == 1 && phantomLimitOff() == false)
+        Banner("同址模式要先停用子进程限制，不然开不了机", 1, "去打开") { AppState.host.openDevSettings() }
     }
     section("图形")
     card("gfx") {
