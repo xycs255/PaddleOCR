@@ -80,6 +80,9 @@ HOSTCHECK = re.compile(r"cohost: (host limits: .*|host VMAs below guest_top: .*)
 WORST = {"ok": 0, "WRONG": 1, "HANG": 2, "FAIL": 3}
 
 
+# init 里按需启动的服务：重启次数不同不算差别（见上面用到它的地方）
+LAZY_SERVICES = {"apexd"}
+
 def load_late_names():
     """c3-late-names.txt (Rfix): 经典开机采样时也会缺的 service / hwservice 名字，缺了只提一句"""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c3-late-names.txt")
@@ -510,6 +513,10 @@ def compare(run, refs):
                 # 只提一句；参照里一次都没跑过的照样算差别
                 if svc.startswith("exec # ") and most >= 1:
                     rep.append(f"  restarts: {svc} ran {n} times, refs at most {most} (one-shot, once per trigger)")
+                elif svc in LAZY_SERVICES:
+                    # 懒启动的 AIDL 服务（apexd 在没有客户端时自己退出，servicemanager 下次有人查 apexservice 时再叫 init 起它）：
+                    # 退出和重新被查的先后差几百毫秒，经典开机里也是时间点的事（R4 g2：boot_completed 后 9 秒退出，0.4 秒后被查而重起）
+                    rep.append(f"  restarts: {svc} started {n} times, refs at most {most} (lazy AIDL service, restarts when asked again)")
                 elif svc in flaky or most > 1:
                     rep.append(f"  restarts: {svc} started {n} times, refs at most {most} (restarts in classic too)")
                 else:
