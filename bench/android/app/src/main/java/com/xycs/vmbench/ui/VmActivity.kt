@@ -164,6 +164,48 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     toast("已复制")
   }
 
+  override fun saveText(name: String, text: String): Uri? = saveFile(name) { it.write(text.toByteArray(Charsets.UTF_8)) }
+
+  /** 存到 Download（MediaStore，不用存储权限）。可以在后台线程调：提示都切回界面线程 */
+  override fun saveFile(name: String, write: (java.io.OutputStream) -> Unit): Uri? {
+    if (Build.VERSION.SDK_INT < 29) {
+      runOnUiThread { toast("安卓 10 以下存不了文件，请用「复制摘要」") }
+      return null
+    }
+    var uri: Uri? = null
+    return try {
+      val v = android.content.ContentValues().apply {
+        put(MediaStore.Downloads.DISPLAY_NAME, name)
+        put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+        put(MediaStore.Downloads.IS_PENDING, 1)
+      }
+      uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: throw Exception("Download 不让写")
+      (contentResolver.openOutputStream(uri) ?: throw Exception("Download 不让写")).use { o ->
+        java.io.BufferedOutputStream(o, 1 shl 16).use { write(it) }
+      }
+      contentResolver.update(uri, android.content.ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+      uri
+    } catch (e: Exception) {
+      try {
+        if (uri != null) contentResolver.delete(uri, null, null)
+      } catch (ignored: Exception) {
+      }
+      runOnUiThread { toast("存文件失败：${e.message}") }
+      null
+    }
+  }
+
+  override fun shareFile(uri: Uri, title: String) {
+    try {
+      val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_STREAM, uri)
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      i.clipData = ClipData.newRawUri(title, uri)
+      startActivity(Intent.createChooser(i, title).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+    } catch (e: Exception) {
+      toast("分享不了：${e.message}")
+    }
+  }
+
   override fun toast(msg: String) {
     Toast.makeText(this, msg, if (msg.length > 20) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
   }

@@ -1,0 +1,847 @@
+package com.xycs.vmbench;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.Reader;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * 诊断摘要：从一份开机日志（可能上百 MB）里挑出开发者要看的内容，压到 {@link #MAX_CHARS} 字以内，一次复制就能发。
+ *
+ * <p>纯 Java，不依赖 Android（bench/android/tools/LogDigestTest.java 在电脑上直接用 javac 测）。日志一行一行流过
+ * {@link Builder}，内存里只留计数和少量样本行。
+ *
+ * <p>日志行：内核 / 控制台的行以 "[ 123.4] " 开头（App 加的，秒；后面可能还跟着内核自己的 "[  123.400000] "），
+ * 也有不带时间的行（vmnet:、App 自己打的）。
+ */
+public final class LogDigest {
+  /** 摘要总长上限（字符） */
+  public static final int MAX_CHARS = 24000;
+  /** 文件比「最后一段」长时，开头另外读这么多（启动参数和早期里程碑在开头） */
+  static final int HEAD_BYTES = 512 * 1024;
+  private static final int MAX_LINE = 2000;
+  private static final int KEEP_LINE = 240;
+  private static final int TAIL_RING = 3000;
+  private static final int TAIL_SHOW = 120;
+  private static final double GAP_SEC = 8;
+  private static final int MAX_GAPS = 12;
+  private static final int MAX_EVENTS = 40;
+  private static final int MAX_ERRS = 30;
+  private static final int MAX_REP_KEYS = 20000;
+
+  private LogDigest() {
+  }
+
+  /** 读文件做摘要：文件比 maxTailBytes 长时只读开头 512KB 和最后 maxTailBytes（≤0 = 全读）。读不了也不抛异常。 */
+  public static String digest(File logFile, long maxTailBytes, String deviceLine, Pattern errLine) {
+    Builder b = new Builder(errLine);
+    try {
+      long len = logFile.length();
+      b.fileBytes = len;
+      if (maxTailBytes <= 0 || len <= maxTailBytes + HEAD_BYTES) {
+        try (InputStream in = new FileInputStream(logFile)) {
+          b.feedStream(in, len, false, false);
+        }
+      } else {
+        try (InputStream in = new FileInputStream(logFile)) {
+          b.feedStream(in, HEAD_BYTES, false, true);
+        }
+        long from = len - maxTailBytes;
+        b.skip(from - HEAD_BYTES);
+        try (InputStream in = new FileInputStream(logFile)) {
+          long left = from;
+          while (left > 0) {
+            long k = in.skip(left);
+            if (k <= 0) break;
+            left -= k;
+          }
+          b.feedStream(in, maxTailBytes, true, false);
+        }
+      }
+    } catch (IOException | RuntimeException e) {
+      b.readError = String.valueOf(e);
+    }
+    return b.finish(deviceLine);
+  }
+
+  /** 内存里的行做摘要 */
+  public static String digest(List<String> lines, String deviceLine, Pattern errLine) {
+    Builder b = new Builder(errLine);
+    if (lines != null) for (String l : lines) if (l != null) b.feed(l);
+    return b.finish(deviceLine);
+  }
+
+  // ---------------------------------------------------------------- 行的解析
+
+  /** s 从 from 起是不是 "[ 123.4]"：是就返回 ']' 后面（跳过一个空格）的位置，不是返回 -1 */
+  static int tsEnd(String s, int from) {
+    int n = s.length(), i = from;
+    if (i >= n || s.charAt(i) != '[') return -1;
+    i++;
+    while (i < n && s.charAt(i) == ' ') i++;
+    int d0 = i;
+    while (i < n && s.charAt(i) >= '0' && s.charAt(i) <= '9') i++;
+    if (i == d0 || i - d0 > 9) return -1;
+    if (i < n && s.charAt(i) == '.') {
+      i++;
+      int f0 = i;
+      while (i < n && s.charAt(i) >= '0' && s.charAt(i) <= '9') i++;
+      if (i == f0) return -1;
+    }
+    if (i >= n || s.charAt(i) != ']') return -1;
+    i++;
+    if (i < n && s.charAt(i) == ' ') i++;
+    return i;
+  }
+
+  /** 行首的时间（秒），没有就是 NaN */
+  static double tsOf(String s) {
+    if (tsEnd(s, 0) < 0) return Double.NaN;
+    int i = 1, n = s.length();
+    while (s.charAt(i) == ' ') i++;
+    double v = 0;
+    while (i < n && s.charAt(i) >= '0' && s.charAt(i) <= '9') v = v * 10 + (s.charAt(i++) - '0');
+    if (i < n && s.charAt(i) == '.') {
+      i++;
+      double f = 0.1;
+      while (i < n && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
+        v += (s.charAt(i++) - '0') * f;
+        f /= 10;
+      }
+    }
+    return v;
+  }
+
+  /** 去掉行首时间戳（App 的和内核的，最多两个）后正文从哪开始 */
+  static int bodyAt(String s) {
+    int a = tsEnd(s, 0);
+    if (a < 0) return 0;
+    int b = tsEnd(s, a);
+    return b < 0 ? a : b;
+  }
+
+  /** 去掉时间戳和数字（数字开头的一串十六进制也算）后的样子，用来判断「是不是同一种行」 */
+  static String norm(String s, int from) {
+    int n = Math.min(s.length(), from + 160);
+    StringBuilder sb = new StringBuilder(n - from);
+    for (int i = from; i < n; i++) {
+      char c = s.charAt(i);
+      if (c >= '0' && c <= '9') {
+        sb.append('#');
+        while (i + 1 < n && isHex(s.charAt(i + 1))) i++;
+      } else {
+        sb.append(c);
+      }
+    }
+    return sb.toString();
+  }
+
+  /**
+   * 正则是「a|b|c」这种简单样子时，取每个分支开头的固定文字（匹配的行一定含其中之一）；看不懂的样子返回 null（不筛）。
+   */
+  static String[] literals(String regex) {
+    if (regex.indexOf('(') >= 0 || regex.indexOf('\\') >= 0) return null;
+    String[] alts = regex.split("\\|", -1);
+    String[] out = new String[alts.length];
+    for (int k = 0; k < alts.length; k++) {
+      String a = alts[k];
+      int i = 0;
+      while (i < a.length() && "[].*+?^${}".indexOf(a.charAt(i)) < 0) i++;
+      if (i < a.length() && "*?{".indexOf(a.charAt(i)) >= 0) i--;
+      if (i < 2) return null;
+      out[k] = a.substring(0, i);
+    }
+    return out;
+  }
+
+  private static boolean isHex(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+  }
+
+  /** 明确是崩溃的字样 */
+  private static final String[] CRASH_STRONG = {
+    "Fatal signal", "SIGSEGV", "SIGABRT", "SIGBUS", "Abort message", "Process: ", "FATAL EXCEPTION", "ANR in",
+    "Kernel panic", "BUG:", "Oops", "Segmentation fault", "stub is gone", "Attempted to kill init",
+  };
+  /** 可能有关的字样（正常开机里也有，比如 tombstoned 这个服务启动）：篇幅不够时先让给上面那些 */
+  private static final String[] CRASH_WEAK = {"crash_dump", "tombstone", "died", "watchdog"};
+
+  /**
+   * 崩溃线索行：0 = 不是，2 = 明确的，1 = 可能有关的。等价于正则 Fatal signal|signal \d+ \(SIG|SIGSEGV|…|>>> .* <<<|…，
+   * 用字符串查找写是为了快。
+   */
+  static int crashLevel(String s) {
+    for (String w : CRASH_STRONG) if (s.contains(w)) return 2;
+    int a = s.indexOf(">>> ");
+    if (a >= 0 && s.indexOf(" <<<", a + 4) > 0) return 2;
+    int g = s.indexOf(" (SIG");
+    if (g > 0) {
+      int i = g;
+      while (i > 0 && s.charAt(i - 1) >= '0' && s.charAt(i - 1) <= '9') i--;
+      if (i < g && i >= 7 && s.startsWith("signal ", i - 7)) return 2;
+    }
+    for (String w : CRASH_WEAK) if (s.contains(w)) return 1;
+    return 0;
+  }
+
+  static boolean isCrash(String s) {
+    return crashLevel(s) > 0;
+  }
+
+  private static final String[] EXIT_WORDS = {
+    "exit code", "退出码", "Segmentation fault", "Kernel panic", "Attempted to kill init", "stub is gone",
+  };
+
+  private static final String[] SF_MISSING = {
+    "not find", "Could not", "could not", "not found", "unable", "Unable", "Waiting for", "waiting for", "找不到",
+    "Failed", "failed", "doesn't exist", "isn't", "not declared", "Tried to start",
+  };
+
+  private static final String[] MILESTONES = {
+    "cohost 策略", "pid 1 同址", "zygote 启动", "system_server 出现", "surfaceflinger 启动", "composer3 在 VINTF 里 Found",
+    "SurfaceFlingerAIDL 第一次找不到", "sys.boot_completed=1", "开机动画结束：1", "自动诊断：崩溃次数", "UML 退出",
+  };
+
+  private static boolean milestone(int i, String s) {
+    switch (i) {
+      case 0: return s.contains("cohost: policy");
+      case 1: return s.contains("cohost: pid 1 (") && s.contains("runs co-hosted");
+      case 2: return s.contains("starting service 'zygote") || (s.contains("app_process64") && s.contains("runs co-hosted"));
+      case 3: return s.contains("system_server");
+      case 4: return s.contains("starting service 'surfaceflinger'");
+      case 5: return s.contains("graphics.composer3.IComposer/default in device VINTF");
+      case 6:
+        if (!s.contains("SurfaceFlingerAIDL")) return false;
+        for (String w : SF_MISSING) if (s.contains(w)) return true;
+        return false;
+      case 7: return s.contains("sys.boot_completed=1") && s.contains("init");
+      case 8: return s.contains("开机动画结束：1");
+      case 9: {
+        int k = s.indexOf("崩溃次数：");
+        return k >= 0 && k + 5 < s.length() && s.charAt(k + 5) >= '0' && s.charAt(k + 5) <= '9';
+      }
+      case 10:
+        for (String w : EXIT_WORDS) if (s.contains(w)) return true;
+        return false;
+      default: return false;
+    }
+  }
+
+  private static final String[] INFO_KEYS = {
+    "启动：", "Kernel command line:", "Linux version", "cohost: policy", "Co-hosted layout", "Kernel image shared", "Userspace mode",
+  };
+  private static final int[] INFO_MAX = {700, 600, 200, 300, 160, 160, 160};
+
+  // ---------------------------------------------------------------- 累积
+
+  private static final class Event {
+    String line;
+    int count = 1;
+    double t1, t2;
+    long lastN;
+    final List<String> before = new ArrayList<>(3);
+    final List<String> after = new ArrayList<>(3);
+    boolean strong;
+    long seq;
+  }
+
+  /** 事件太多时只留最早的 30 个和最后的 30 个 */
+  private static final class Events {
+    final ArrayList<Event> head = new ArrayList<>();
+    final ArrayDeque<Event> tail = new ArrayDeque<>();
+    long total;
+
+    void add(Event e) {
+      total++;
+      if (head.size() < 30) {
+        head.add(e);
+      } else {
+        tail.addLast(e);
+        if (tail.size() > 30) tail.removeFirst();
+      }
+    }
+
+    /** 最多 max 个：放不下时留前面六成、后面四成 */
+    List<Event> pick(int max) {
+      List<Event> all = new ArrayList<>(head);
+      all.addAll(tail);
+      if (all.size() <= max) return all;
+      int first = max * 6 / 10;
+      List<Event> out = new ArrayList<>(all.subList(0, first));
+      out.addAll(all.subList(all.size() - (max - first), all.size()));
+      return out;
+    }
+  }
+
+  private static final class Gap {
+    double t1, t2;
+    final List<String> before = new ArrayList<>(2);
+    final List<String> after = new ArrayList<>(2);
+  }
+
+  private static final class Rep {
+    String line;
+    int count;
+    double t1 = Double.NaN, t2 = Double.NaN;
+  }
+
+  /** 一行一行喂进来，最后 finish() 出摘要 */
+  static final class Builder {
+    private final Matcher err;
+    /** 出错行的正则每个分支开头的固定文字：先用字符串查找筛一遍，绝大多数行不用跑正则 */
+    private final String[] errWords;
+    long fileBytes = -1;
+    String readError;
+    private long skipped;
+    private long n, chars;
+    private double firstTs = Double.NaN, prevTs = Double.NaN, lastTs = Double.NaN, maxTs = Double.NaN;
+    private int restarts;
+
+    private final String[] info = new String[INFO_KEYS.length];
+    private int infoLeft = INFO_KEYS.length;
+    private final String[] msLine = new String[MILESTONES.length];
+    private final double[] msAt = new double[MILESTONES.length];
+    private final boolean[] msExact = new boolean[MILESTONES.length];
+    private int msLeft = MILESTONES.length;
+
+    private long avcLines;
+    private long cohostRuns, suppressed, suppressedLines;
+    private final HashMap<String, int[]> cohostBy = new HashMap<>();
+
+    private final ArrayDeque<String> last3 = new ArrayDeque<>(4);
+    /** 还在等「后面几行」的上下文：{列表, 要凑够几行} */
+    private final ArrayList<Object[]> pending = new ArrayList<>();
+
+    private final HashMap<String, Event> openEvents = new HashMap<>();
+    private final Events evStrong = new Events(), evWeak = new Events();
+    private long evLines;
+
+    private final ArrayList<Gap> gaps = new ArrayList<>();
+    private long gapCount;
+
+    private final HashMap<String, Rep> reps = new HashMap<>();
+    private int repPruneAt = 2;
+
+    private long errTotal;
+    private final HashSet<String> errKeys = new HashSet<>();
+    private final ArrayList<String> errs = new ArrayList<>();
+
+    private final String[] ring = new String[TAIL_RING];
+    private long ringN;
+
+    Builder(Pattern errLine) {
+      err = errLine != null ? errLine.matcher("") : null;
+      errWords = errLine != null ? literals(errLine.pattern()) : null;
+    }
+
+    private boolean isErr(String s) {
+      if (errWords != null) {
+        boolean any = false;
+        for (String w : errWords) {
+          if (s.contains(w)) {
+            any = true;
+            break;
+          }
+        }
+        if (!any) return false;
+      }
+      return err.reset(s).find();
+    }
+
+    /** 从流里读最多 limit 字节，按行喂（一行最多留 2000 字符）。dropFirst / dropLast：头尾可能是半行，丢掉 */
+    void feedStream(InputStream in, long limit, boolean dropFirst, boolean dropLast) throws IOException {
+      final long[] left = {limit};
+      InputStream lim = new InputStream() {
+        @Override
+        public int read() throws IOException {
+          if (left[0] <= 0) return -1;
+          int c = in.read();
+          if (c >= 0) left[0]--;
+          return c;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+          if (left[0] <= 0) return -1;
+          int k = in.read(b, off, (int) Math.min(len, left[0]));
+          if (k > 0) left[0] -= k;
+          return k;
+        }
+      };
+      Reader r = new InputStreamReader(lim, StandardCharsets.UTF_8);
+      char[] buf = new char[1 << 16];
+      StringBuilder sb = new StringBuilder(256);
+      boolean skipFirst = dropFirst;
+      int k;
+      while ((k = r.read(buf)) > 0) {
+        for (int i = 0; i < k; i++) {
+          char c = buf[i];
+          if (c == '\n') {
+            if (skipFirst) skipFirst = false;
+            else feed(sb.toString());
+            sb.setLength(0);
+          } else if (c != '\r' && sb.length() < MAX_LINE) {
+            sb.append(c);
+          }
+        }
+      }
+      if (sb.length() > 0 && !skipFirst && !dropLast) feed(sb.toString());
+    }
+
+    /** 中间跳过了一段没读：前后不算时间空档，上下文也不跨过去 */
+    void skip(long bytes) {
+      skipped += Math.max(0, bytes);
+      prevTs = Double.NaN;
+      last3.clear();
+      pending.clear();
+      openEvents.clear();
+      java.util.Arrays.fill(ring, null);
+      ringN = 0;
+    }
+
+    void feed(String raw) {
+      n++;
+      chars += raw.length() + 1;
+      String line = raw.length() > KEEP_LINE ? raw.substring(0, KEEP_LINE) + "…" : raw;
+      double ts = tsOf(raw);
+      int body = bodyAt(raw);
+
+      // 前面的事件 / 空档等着的「后面几行」
+      if (!pending.isEmpty()) {
+        for (Iterator<Object[]> it = pending.iterator(); it.hasNext(); ) {
+          Object[] p = it.next();
+          @SuppressWarnings("unchecked")
+          List<String> l = (List<String>) p[0];
+          l.add(line);
+          if (l.size() >= (Integer) p[1]) it.remove();
+        }
+      }
+
+      if (!Double.isNaN(ts)) {
+        if (Double.isNaN(firstTs)) firstTs = ts;
+        if (!Double.isNaN(prevTs)) {
+          double d = ts - prevTs;
+          if (d > GAP_SEC) addGap(prevTs, ts, line);
+          else if (d < -5) restarts++;
+        }
+        prevTs = ts;
+        lastTs = ts;
+        if (Double.isNaN(maxTs) || ts > maxTs) maxTs = ts;
+      }
+      double at = Double.isNaN(ts) ? lastTs : ts;
+      // 控制台回显的命令行（自动诊断那条里什么关键字都有）不算数
+      boolean echoed = raw.contains("$(") || raw.contains("grep -");
+
+      if (infoLeft > 0 && !echoed) {
+        for (int i = 0; i < info.length; i++) {
+          if (info[i] != null) continue;
+          boolean hit = i == 0 ? raw.startsWith(INFO_KEYS[0], body) && raw.contains("mem=") : raw.contains(INFO_KEYS[i]);
+          if (hit) {
+            info[i] = cut(raw, INFO_MAX[i]);
+            infoLeft--;
+          }
+        }
+      }
+      if (msLeft > 0 && !echoed) {
+        for (int i = 0; i < msLine.length; i++) {
+          if (msLine[i] != null || !milestone(i, raw)) continue;
+          msLine[i] = cut(raw.substring(body), 160);
+          msAt[i] = at;
+          msExact[i] = !Double.isNaN(ts);
+          msLeft--;
+        }
+      }
+
+      boolean cohostRun = false;
+      if (raw.contains("cohost")) {
+        int cs = raw.indexOf(" callbacks suppressed");
+        if (cs > 0) {
+          int i = cs;
+          while (i > 0 && raw.charAt(i - 1) >= '0' && raw.charAt(i - 1) <= '9') i--;
+          if (i < cs && cs - i < 10) suppressed += Long.parseLong(raw.substring(i, cs));
+          suppressedLines++;
+        } else {
+          int e = raw.indexOf(") runs co-hosted");
+          int p = raw.indexOf("cohost: pid ");
+          if (e > 0 && p >= 0) {
+            int o = raw.indexOf('(', p);
+            if (o > 0 && o < e) {
+              cohostRun = true;
+              cohostRuns++;
+              String name = raw.substring(o + 1, e);
+              int[] c = cohostBy.get(name);
+              if (c == null) {
+                if (cohostBy.size() < 5000) cohostBy.put(name, new int[] {1});
+              } else {
+                c[0]++;
+              }
+            }
+          }
+        }
+      }
+
+      String key = norm(raw, body);
+
+      // SELinux 的 avc 拒绝（宽容模式下只是记录）刷屏太多：只数个数，不进「崩溃线索」「重复最多」和「最后 120 行」
+      boolean avc = raw.contains("avc:  denied");
+      if (avc) avcLines++;
+
+      int crash = echoed || avc || raw.contains("Kernel command line:") ? 0 : crashLevel(raw);
+      if (crash > 0) {
+        evLines++;
+        Event ev = openEvents.get(key);
+        boolean near = ev != null && (n - ev.lastN <= 300 || (!Double.isNaN(at) && !Double.isNaN(ev.t2) && at >= ev.t2 && at - ev.t2 <= 30));
+        if (near) {
+          ev.count++;
+          ev.t2 = at;
+          ev.lastN = n;
+          ev.after.clear();
+          unpend(ev.after);
+        } else {
+          ev = new Event();
+          ev.line = line;
+          ev.t1 = ev.t2 = at;
+          ev.lastN = n;
+          ev.seq = n;
+          ev.strong = crash > 1;
+          ev.before.addAll(last3);
+          (ev.strong ? evStrong : evWeak).add(ev);
+          if (openEvents.size() > 5000) openEvents.clear();
+          openEvents.put(key, ev);
+        }
+        pending.add(new Object[] {ev.after, 3});
+      }
+
+      if (!cohostRun && !avc) {
+        Rep r = reps.get(key);
+        if (r == null) {
+          if (reps.size() >= MAX_REP_KEYS) pruneReps();
+          r = new Rep();
+          r.line = line;
+          r.t1 = at;
+          reps.put(key, r);
+        }
+        r.count++;
+        r.t2 = at;
+      }
+
+      if (err != null && !echoed && isErr(raw)) {
+        errTotal++;
+        if (errs.size() < MAX_ERRS && errKeys.size() < 5000 && errKeys.add(key)) errs.add(line);
+      }
+
+      last3.addLast(line);
+      if (last3.size() > 3) last3.removeFirst();
+      if (!avc) ring[(int) (ringN++ % TAIL_RING)] = line;
+    }
+
+    private void unpend(List<String> l) {
+      for (Iterator<Object[]> it = pending.iterator(); it.hasNext(); ) if (it.next()[0] == l) it.remove();
+    }
+
+    private void addGap(double t1, double t2, String line) {
+      gapCount++;
+      Gap g = new Gap();
+      g.t1 = t1;
+      g.t2 = t2;
+      Iterator<String> it = last3.iterator();
+      if (last3.size() > 2) it.next();
+      while (it.hasNext()) g.before.add(it.next());
+      g.after.add(line);
+      if (gaps.size() >= MAX_GAPS) {
+        int min = 0;
+        for (int i = 1; i < gaps.size(); i++) if (gaps.get(i).t2 - gaps.get(i).t1 < gaps.get(min).t2 - gaps.get(min).t1) min = i;
+        if (gaps.get(min).t2 - gaps.get(min).t1 >= t2 - t1) return;
+        unpend(gaps.remove(min).after);
+      }
+      gaps.add(g);
+      pending.add(new Object[] {g.after, 2});
+    }
+
+    /** 种类太多时把只出现过几次的丢掉（重复很多的行早就超过门槛了） */
+    private void pruneReps() {
+      while (reps.size() >= MAX_REP_KEYS * 3 / 4) {
+        final int th = repPruneAt;
+        for (Iterator<Map.Entry<String, Rep>> it = reps.entrySet().iterator(); it.hasNext(); ) if (it.next().getValue().count < th) it.remove();
+        if (reps.size() >= MAX_REP_KEYS * 3 / 4) repPruneAt++;
+      }
+    }
+
+    // -------------------------------------------------------------- 输出
+
+    String finish(String deviceLine) {
+      StringBuilder out = new StringBuilder(MAX_CHARS);
+      out.append("==诊断摘要==\n");
+      if (deviceLine != null && !deviceLine.isEmpty()) out.append(cut(deviceLine, 300)).append('\n');
+      out.append("日志：").append(n).append(" 行，").append(size(chars));
+      if (skipped > 0) out.append("（文件共 ").append(size(fileBytes)).append("，只看了开头 ").append(size(HEAD_BYTES)).append(" 和最后一段，中间 ").append(size(skipped)).append(" 没看）");
+      if (!Double.isNaN(firstTs)) out.append("，时间 ").append(t(firstTs)).append("–").append(t(lastTs)).append(" 秒");
+      if (restarts > 0) out.append("，时间倒退 ").append(restarts).append(" 次（中途重启过，下面的时间以各次开机为准）");
+      if (avcLines > 0) out.append("；其中 avc: denied ").append(avcLines).append(" 行（下面除了「出错行」都不算它）");
+      out.append('\n');
+      if (readError != null) out.append("（读日志出错：").append(cut(readError, 200)).append("）\n");
+      if (n == 0) out.append("（没有日志）\n");
+
+      section(out, "启动信息", infoLines(), 2400);
+      section(out, "里程碑", milestoneLines(), 2300);
+      section(out, "同址统计", cohostLines(), 900);
+      section(out, "崩溃线索", crashLines(6000), 6200);
+      section(out, "时间空档", gapLines(), 3000);
+      section(out, "重复最多的行", repLines(), 2000);
+      List<String> errSec = errLines();
+      int errLen = Math.min(2400, len(errSec) + 60);
+      // 最后 120 行放在出错行前面，篇幅用剩下的
+      int room = MAX_CHARS - out.length() - errLen - 200;
+      section(out, "最后 " + TAIL_SHOW + " 行", tailLines(Math.max(1500, room - 80)), Math.max(1600, room));
+      section(out, "出错行", errSec, 2400);
+      if (out.length() > MAX_CHARS) {
+        out.setLength(MAX_CHARS - 12);
+        out.append("\n…（超长截断）\n");
+      }
+      return out.toString();
+    }
+
+    private List<String> infoLines() {
+      List<String> l = new ArrayList<>();
+      StringBuilder miss = new StringBuilder();
+      for (int i = 0; i < info.length; i++) {
+        if (info[i] != null) l.add(info[i]);
+        else miss.append(miss.length() > 0 ? "、" : "").append(INFO_KEYS[i].replace("：", "").replace(":", ""));
+      }
+      if (miss.length() > 0) l.add("（没出现：" + miss + "）");
+      return l;
+    }
+
+    private List<String> milestoneLines() {
+      List<String> l = new ArrayList<>();
+      for (int i = 0; i < MILESTONES.length; i++) {
+        if (msLine[i] == null) l.add(String.format(Locale.ROOT, "%8s  %s", "没出现", MILESTONES[i]));
+        else l.add(String.format(Locale.ROOT, "%8s  %s | %s", Double.isNaN(msAt[i]) ? "?" : (msExact[i] ? "" : "~") + t(msAt[i]), MILESTONES[i], msLine[i]));
+      }
+      l.add("（左边是第一次出现的时间，秒；~ = 那行自己没有时间，用的是前一行的）");
+      return l;
+    }
+
+    private List<String> cohostLines() {
+      List<String> l = new ArrayList<>();
+      l.add("runs co-hosted 共 " + cohostRuns + " 行，" + cohostBy.size() + " 种程序"
+          + (suppressedLines > 0 ? "；另有 " + suppressedLines + " 行 callbacks suppressed，被抑制 " + suppressed + " 条" : ""));
+      List<Map.Entry<String, int[]>> es = new ArrayList<>(cohostBy.entrySet());
+      Collections.sort(es, (a, b) -> b.getValue()[0] != a.getValue()[0] ? b.getValue()[0] - a.getValue()[0] : a.getKey().compareTo(b.getKey()));
+      StringBuilder sb = new StringBuilder();
+      for (int i = 0; i < es.size() && i < 25; i++) {
+        String s = es.get(i).getValue()[0] + " " + cut(es.get(i).getKey(), 20);
+        if (sb.length() + s.length() > 96) {
+          l.add(sb.toString());
+          sb.setLength(0);
+        }
+        sb.append(sb.length() > 0 ? "，" : "").append(s);
+      }
+      if (sb.length() > 0) l.add(sb.toString());
+      if (es.size() > 25) l.add("（还有 " + (es.size() - 25) + " 种没列）");
+      return l;
+    }
+
+    private List<String> crashLines(int budget) {
+      List<String> l = new ArrayList<>();
+      long total = evStrong.total + evWeak.total;
+      if (total == 0) {
+        l.add("（没有）");
+        return l;
+      }
+      // 最多 40 个：明确是崩溃的优先，剩下的名额给「可能有关的」；列的时候按出现的先后
+      List<Event> pick = evStrong.pick(MAX_EVENTS);
+      if (pick.size() < MAX_EVENTS) pick.addAll(evWeak.pick(MAX_EVENTS - pick.size()));
+      Collections.sort(pick, (a, b) -> Long.compare(a.seq, b.seq));
+      int m = pick.size();
+      // 篇幅：先给明确的事件（最后 3 个先来，多半是致命的那个）连上下文，再给其余事件的事件行，还有剩的补上下文
+      List<Integer> order = new ArrayList<>();
+      for (int i = m - 1, k = 0; i >= 0 && k < 3; i--) {
+        if (pick.get(i).strong) {
+          order.add(i);
+          k++;
+        }
+      }
+      for (int i = 0; i < m; i++) if (pick.get(i).strong && !order.contains(i)) order.add(i);
+      boolean[] ctx = new boolean[m], show = new boolean[m];
+      int used = 100;
+      for (int i : order) {
+        int c = mainCost(pick.get(i)) + ctxCost(pick.get(i));
+        if (used + c <= budget * 7 / 10) {
+          used += c;
+          show[i] = ctx[i] = true;
+        } else if (used + mainCost(pick.get(i)) <= budget) {
+          used += mainCost(pick.get(i));
+          show[i] = true;
+        }
+      }
+      for (int i = 0; i < m; i++) {
+        if (show[i] || used + mainCost(pick.get(i)) > budget) continue;
+        used += mainCost(pick.get(i));
+        show[i] = true;
+      }
+      for (int i = 0; i < m; i++) {
+        if (!show[i] || ctx[i] || used + ctxCost(pick.get(i)) > budget) continue;
+        used += ctxCost(pick.get(i));
+        ctx[i] = true;
+      }
+      long shown = 0;
+      l.add("共 " + total + " 个事件（" + evLines + " 行；相似的行折叠成一个），其中明确是崩溃的 " + evStrong.total + " 个。> 是事件行，缩进的是它前后各 3 行");
+      for (int i = 0; i < m; i++) {
+        if (!show[i]) continue;
+        Event e = pick.get(i);
+        shown++;
+        if (ctx[i]) for (String x : e.before) l.add("    " + cut(x, 120));
+        l.add("  > " + cut(e.line, 200) + (e.count > 1 ? "（×" + e.count + "，" + t(e.t1) + "–" + t(e.t2) + " 秒）" : ""));
+        if (ctx[i]) for (String x : e.after) l.add("    " + cut(x, 120));
+      }
+      if (total > shown) l.add("还有 " + (total - shown) + " 个没列");
+      return l;
+    }
+
+    private static int mainCost(Event e) {
+      return Math.min(201, e.line.length()) + 30;
+    }
+
+    private static int ctxCost(Event e) {
+      int c = 0;
+      for (String x : e.before) c += Math.min(121, x.length()) + 5;
+      for (String x : e.after) c += Math.min(121, x.length()) + 5;
+      return c;
+    }
+
+    private List<String> gapLines() {
+      List<String> l = new ArrayList<>();
+      if (gapCount == 0) {
+        l.add("（没有超过 " + (int) GAP_SEC + " 秒的）");
+        return l;
+      }
+      l.add("相邻两行相差超过 " + (int) GAP_SEC + " 秒的有 " + gapCount + " 处" + (gapCount > gaps.size() ? "，列最长的 " + gaps.size() + " 处" : "") + "：");
+      List<Gap> gs = new ArrayList<>(gaps);
+      if (restarts == 0) Collections.sort(gs, (a, b) -> Double.compare(a.t1, b.t1));
+      for (Gap g : gs) {
+        l.add(t(g.t1) + " → " + t(g.t2) + "（" + t(g.t2 - g.t1) + " 秒）");
+        for (String s : g.before) l.add("    " + cut(s, 100));
+        l.add("    ……");
+        for (String s : g.after) l.add("    " + cut(s, 100));
+      }
+      return l;
+    }
+
+    private List<String> repLines() {
+      List<Rep> rs = new ArrayList<>();
+      for (Rep r : reps.values()) if (r.count >= 5) rs.add(r);
+      Collections.sort(rs, (a, b) -> b.count != a.count ? b.count - a.count : Double.compare(a.t1, b.t1));
+      List<String> l = new ArrayList<>();
+      if (rs.isEmpty()) l.add("（没有出现 5 次以上的）");
+      for (int i = 0; i < rs.size() && i < 10; i++) l.add(cut(rs.get(i).line, 150) + times(rs.get(i).count, rs.get(i).t1, rs.get(i).t2));
+      if (rs.size() > 10) l.add("（出现 5 次以上的行共 " + rs.size() + " 种，只列前 10）");
+      return l;
+    }
+
+    private List<String> errLines() {
+      List<String> l = new ArrayList<>();
+      if (err == null) return l;
+      if (errTotal == 0) {
+        l.add("（没有）");
+        return l;
+      }
+      l.add("共 " + errTotal + " 行，前 " + errs.size() + " 种：");
+      for (String s : errs) l.add(cut(s, 140));
+      return l;
+    }
+
+    /** 最后的行：同一种行只留最后一次（标上次数），留够 120 种；篇幅不够就从前面去掉 */
+    private List<String> tailLines(int budget) {
+      int have = (int) Math.min(ringN, TAIL_RING);
+      LinkedHashMap<String, Rep> seen = new LinkedHashMap<>();
+      for (int i = 0; i < have; i++) {
+        String s = ring[(int) ((ringN - 1 - i) % TAIL_RING)];
+        double ts = tsOf(s);
+        String key = norm(s, bodyAt(s));
+        Rep r = seen.get(key);
+        if (r == null) {
+          if (seen.size() >= TAIL_SHOW) continue;
+          r = new Rep();
+          r.line = s;
+          r.t2 = ts;
+          seen.put(key, r);
+        }
+        r.count++;
+        if (!Double.isNaN(ts)) r.t1 = ts;
+      }
+      ArrayList<String> rev = new ArrayList<>();
+      int used = 0, dropped = 0;
+      for (Rep r : seen.values()) {
+        String s = cut(r.line, 140) + (r.count > 1 ? times(r.count, r.t1, r.t2) : "");
+        if (dropped > 0 || used + s.length() + 1 > budget) {
+          dropped++;
+          continue;
+        }
+        used += s.length() + 1;
+        rev.add(s);
+      }
+      List<String> l = new ArrayList<>();
+      if (have == 0) l.add("（没有）");
+      if (dropped > 0) l.add("（篇幅不够，前面 " + dropped + " 行没放）");
+      for (int i = rev.size() - 1; i >= 0; i--) l.add(rev.get(i));
+      return l;
+    }
+  }
+
+  // ---------------------------------------------------------------- 小工具
+
+  private static void section(StringBuilder out, String title, List<String> lines, int max) {
+    if (lines.isEmpty()) return;
+    out.append("==").append(title).append("==\n");
+    int start = out.length();
+    for (int i = 0; i < lines.size(); i++) {
+      String s = lines.get(i);
+      if (out.length() - start + s.length() + 1 > max) {
+        out.append("（这一节太长，后面 ").append(lines.size() - i).append(" 行略）\n");
+        return;
+      }
+      out.append(s).append('\n');
+    }
+  }
+
+  private static int len(List<String> l) {
+    int k = 0;
+    for (String s : l) k += s.length() + 1;
+    return k;
+  }
+
+  private static String times(int count, double t1, double t2) {
+    if (Double.isNaN(t1) || Double.isNaN(t2)) return "（×" + count + "）";
+    return "（×" + count + "，" + t(t1) + "–" + t(t2) + " 秒）";
+  }
+
+  private static String cut(String s, int max) {
+    return s.length() <= max ? s : s.substring(0, max) + "…";
+  }
+
+  private static String t(double v) {
+    return Double.isNaN(v) ? "?" : String.format(Locale.ROOT, "%.1f", v);
+  }
+
+  private static String size(long b) {
+    if (b < 0) return "?";
+    if (b < 1024 * 1024) return String.format(Locale.ROOT, "%.0f KB", b / 1024.0);
+    return String.format(Locale.ROOT, "%.1f MB", b / 1048576.0);
+  }
+}

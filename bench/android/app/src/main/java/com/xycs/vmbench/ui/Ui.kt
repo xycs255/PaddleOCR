@@ -121,6 +121,12 @@ interface Host {
   fun pick(mimes: Array<String>, cb: (android.net.Uri) -> Unit)
   fun share(text: String, title: String)
   fun copy(text: String)
+  /** 把文字存成手机 Download 里的一个文件，返回它的 Uri；存不了（安卓 10 以下、不让写）返回 null 并提示。哪个线程调都行。 */
+  fun saveText(name: String, text: String): android.net.Uri?
+  /** 同上，内容由 write 往流里写（大文件用，放后台线程调） */
+  fun saveFile(name: String, write: (java.io.OutputStream) -> Unit): android.net.Uri?
+  /** 用系统分享把 saveText / saveFile 存的文件发出去 */
+  fun shareFile(uri: android.net.Uri, title: String)
   fun toast(msg: String)
   fun relaunch(bootId: String?)
   fun openUrl(url: String)

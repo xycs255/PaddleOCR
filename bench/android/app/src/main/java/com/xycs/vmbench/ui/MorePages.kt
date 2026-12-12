@@ -55,6 +55,57 @@ fun tailLines(f: File, maxBytes: Long = 400_000): List<String> {
   }
 }
 
+/** 日志页的后台活（做摘要、存文件）正在跑：按钮先变灰，免得连点 */
+private var logBusy by mutableStateOf(false)
+
+/** 在后台线程做 work，做完回界面线程调 done；出错就提示 */
+private fun <T> logJob(work: () -> T, done: (T) -> Unit) {
+  if (logBusy) return
+  logBusy = true
+  Thread({
+    var r: Result<T>
+    try {
+      r = Result.success(work())
+    } catch (e: Throwable) {
+      r = Result.failure(e)
+    }
+    android.os.Handler(android.os.Looper.getMainLooper()).post {
+      logBusy = false
+      r.onSuccess(done).onFailure { AppState.host.toast("没做成：${it.message ?: it.javaClass.simpleName}") }
+    }
+  }, "log-job").start()
+}
+
+private fun stamp() = java.text.SimpleDateFormat("MMdd-HHmm", Locale.ROOT).format(java.util.Date())
+
+/** 「摘要 + 分隔线 + 完整日志（最后约 40MB）」存到 Download（在后台线程调），返回文件的 Uri */
+private fun saveLogFile(c: VmConfig): Pair<android.net.Uri?, String> {
+  val name = "vm-日志-${c.id}-${stamp()}.txt"
+  val digest = engine.digestNow(c)
+  val uri = AppState.host.saveFile(name) { o ->
+    o.write(digest.toByteArray(Charsets.UTF_8))
+    o.write("\n\n==================== 以下是完整日志 ====================\n\n".toByteArray(Charsets.UTF_8))
+    engine.writeFullLog(c, o)
+  }
+  return uri to name
+}
+
+/** 「复制摘要」「存成文件」「分享文件」三个小按钮（日志页标签行上面） */
+@Composable
+private fun LogExportRow(c: VmConfig) {
+  val busy = logBusy
+  Row(Modifier.padding(horizontal = 12.dp).padding(bottom = 10.dp).horizontalScroll(rememberScrollState()),
+    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    SmallBtn("复制摘要", { logJob({ engine.digestNow(c) }) { AppState.host.copy(it) } }, enabled = !busy)
+    SmallBtn("存成文件", {
+      logJob({ saveLogFile(c) }) { (uri, name) -> if (uri != null) AppState.host.toast("已存到 Download：$name") }
+    }, enabled = !busy)
+    SmallBtn("分享文件", {
+      logJob({ saveLogFile(c) }) { (uri, _) -> if (uri != null) AppState.host.shareFile(uri, "分享日志文件") }
+    }, enabled = !busy)
+  }
+}
+
 @Composable
 fun LogLine(s: String) {
   val pal = LocalPal.current
@@ -80,6 +131,7 @@ fun LogPage(c: VmConfig) {
     else -> tailLines(File(c.logs(), "last.log")).takeLast(6000)
   }
   val fails = remember(t) { VmEngine.failedLogs(c) }
+  val digests = remember(t) { VmEngine.bootDigests(c) }
   // 新日志来了跟到最下面（已经在最下面时）
   LaunchedEffect(lines.size, tab) {
     if (lines.isNotEmpty() && (tab == 0 || tab == 2)) {
@@ -106,11 +158,12 @@ fun LogPage(c: VmConfig) {
       }
     }
   }) {
+    item("export") { LogExportRow(c) }
     item("tabs") {
       Row(Modifier.padding(horizontal = 12.dp).padding(bottom = 10.dp).horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         val errs = if (mine) e.errorCount() else -1
-        for ((i, name) in listOf("全部", "开机步骤", if (errs >= 0) "出错 $errs" else "出错", "历史 ${fails.size}").withIndex()) {
+        for ((i, name) in listOf("全部", "开机步骤", if (errs >= 0) "出错 $errs" else "出错", "历史 ${fails.size + digests.size}").withIndex()) {
           val on = tab == i
           Text(name, fontSize = 14.sp, color = if (on) Color.White else pal.text, fontWeight = if (on) FontWeight.Medium else FontWeight.Normal,
             modifier = Modifier.clip(RoundedCornerShape(16.dp)).background(if (on) pal.primary else pal.card).clickable { tab = i }
@@ -129,6 +182,16 @@ fun LogPage(c: VmConfig) {
         else item("tl0") { Note("这台还没在这次打开 App 后开过机。上次开机：${if (c.bootSec > 0) "${c.bootSec} 秒" else "没开完"}") }
       }
       3 -> {
+        if (digests.isEmpty()) item("nod") { Note("还没有开机摘要。开机结束（开完了，或者虚拟机自己退出了）会自动存一份诊断摘要（最多 10 份）。") }
+        else card("digests") {
+          for (f in digests) {
+            val m = Regex("boot-(\\d{4})(\\d{2})(\\d{2})-(\\d{2})(\\d{2})(\\d{2})").find(f.name)
+            val title = m?.let { "开机摘要 ${it.groupValues[2]}-${it.groupValues[3]} ${it.groupValues[4]}:${it.groupValues[5]}" } ?: f.name
+            ArrowRow(title, "诊断摘要，可以直接复制发出去", VmStore.sizeText(f.length()), icon = Ic.Copy) {
+              AppState.go(Route.LogFile(c.id, f.path))
+            }
+          }
+        }
         if (fails.isEmpty()) item("nof") { Note("没有开机失败的记录。开机没完成就停了会自动存一份（最多 10 份）。") }
         else card("fails") {
           for (f in fails) {
@@ -158,12 +221,20 @@ fun LogFilePage(c: VmConfig, path: String) {
   val pal = LocalPal.current
   val f = File(path)
   val lines = remember(path) { tailLines(f) }
-  Page(f.name.removeSuffix(".log"), actions = {
+  Page(f.name.removeSuffix(".log").removeSuffix(".txt"), actions = {
     TopAction(Ic.Copy, "复制") { AppState.host.copy(lines.joinToString("\n")) }
     TopAction(Ic.Share, "分享") { AppState.host.share(lines.joinToString("\n"), "分享日志") }
   }) {
     item("del") {
       Row(Modifier.padding(horizontal = 16.dp).padding(bottom = 10.dp)) {
+        SmallBtn("存成文件", {
+          // 整份文件原样存到 Download（失败日志可能很大，后台写）
+          val name = "vm-日志-${c.id}-" + f.name.removeSuffix(".log").removeSuffix(".txt") + ".txt"
+          logJob({ AppState.host.saveFile(name) { o -> f.inputStream().use { it.copyTo(o, 1 shl 16) } } }) { uri ->
+            if (uri != null) AppState.host.toast("已存到 Download：$name")
+          }
+        }, enabled = !logBusy)
+        Box(Modifier.size(8.dp))
         SmallBtn("删除这份", {
           f.delete()
           AppState.back()
@@ -420,7 +491,7 @@ fun HelpPage() {
     "装 App" to "开机后「导入 APK」把手机上的 APK 装进虚拟机（单个 APK；.xapk/.apks 这类拆分包装不了）。「发文件」把手机上的文件放进虚拟机的 Download。",
     "KernelSU" to "新建时选了 KernelSU，开机就加载。管理器 App 要自己下载 APK 再用「导入 APK」装。换家族、还原原版在「KernelSU」页（关机时做）。开机过程中连按三下音量下 = 安全模式。",
     "GSI" to "新建时选「导入 GSI」可以用别的系统（system.img，支持 .zip / .xz / .gz / 稀疏镜像）。vendor 和内核仍用原版的。",
-    "出问题时" to "「日志和终端」右上角分享日志发过来。开机没完成就停了会自动存一份到「历史」。日志下面的输入框能敲控制台命令。",
+    "出问题时" to "「日志和终端」里点「复制摘要」（App 自己挑出要紧的内容，一次就能粘贴完）发过来；要完整日志就点「存成文件」（存到手机的 Download）或「分享文件」。开机结束（开完了，或者虚拟机自己退出了）会自动存一份摘要到「历史」，开机没完成就停了还会另存一份完整日志。日志下面的输入框能敲控制台命令。",
   )
   Page("使用说明") {
     for ((title, body) in items) card("h-$title") {

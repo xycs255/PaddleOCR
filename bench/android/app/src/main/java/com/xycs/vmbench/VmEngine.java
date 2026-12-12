@@ -331,6 +331,106 @@ public final class VmEngine {
     }
   }
 
+  private synchronized void flushLogFile() {
+    try {
+      if (logFile != null) logFile.flush();
+    } catch (Exception ignored) {
+    }
+  }
+
+  // ---- 诊断摘要（LogDigest）：一次复制就能发的短日志 ----
+
+  /** 做摘要 / 存成文件时，日志文件只看最后这么多 */
+  public static final long DIGEST_TAIL_BYTES = 40L << 20;
+  private static final int MAX_BOOT_DIGESTS = 10;
+  private final Object digestLock = new Object();
+
+  /** 正在跑（或刚跑过）的那台的诊断摘要。要读日志文件，别在界面线程调。 */
+  public String digestNow() {
+    return digestNow(current);
+  }
+
+  /** 这台最近一次开机的诊断摘要：读 logs/last.log（正在跑就先把缓冲写进去）；没有文件就用内存里的行。别在界面线程调。 */
+  public String digestNow(VmConfig c) {
+    VmConfig cur = current;
+    boolean mine = c != null && cur != null && cur.id.equals(c.id);
+    if (mine) flushLogFile();
+    String dev = deviceLine() + (c != null ? "，虚拟机 " + c.id : "");
+    File last = c != null ? new File(c.logs(), "last.log") : null;
+    if (last != null && last.length() > 0) return LogDigest.digest(last, DIGEST_TAIL_BYTES, dev, ERR_LINE);
+    return LogDigest.digest(mine ? lines() : new ArrayList<String>(), dev, ERR_LINE);
+  }
+
+  /** 把这台的完整日志（最后约 40MB）写到 out：给「存成文件」用，摘要由调用的人先写。别在界面线程调。 */
+  public void writeFullLog(VmConfig c, OutputStream out) throws IOException {
+    VmConfig cur = current;
+    boolean mine = c != null && cur != null && cur.id.equals(c.id);
+    if (mine) flushLogFile();
+    File last = c != null ? new File(c.logs(), "last.log") : null;
+    if (last != null && last.length() > 0) {
+      long len = last.length(), from = Math.max(0, len - DIGEST_TAIL_BYTES);
+      if (from > 0) out.write(("（日志共 " + VmStore.sizeText(len) + "，这里是最后 " + VmStore.sizeText(len - from) + "）\n").getBytes(StandardCharsets.UTF_8));
+      try (InputStream in = new java.io.FileInputStream(last)) {
+        long skip = from;
+        while (skip > 0) {
+          long k = in.skip(skip);
+          if (k <= 0) break;
+          skip -= k;
+        }
+        byte[] buf = new byte[1 << 16];
+        long left = len - from;
+        int n;
+        while (left > 0 && (n = in.read(buf, 0, (int) Math.min(buf.length, left))) > 0) {
+          out.write(buf, 0, n);
+          left -= n;
+        }
+      }
+    } else if (mine) {
+      for (String l : lines()) out.write((l + "\n").getBytes(StandardCharsets.UTF_8));
+    }
+    File gfx = new File(ctx.getFilesDir(), "vmgfx.log");
+    if (mine && gfx.length() > 0) {
+      try (RandomAccessFile r = new RandomAccessFile(gfx, "r")) {
+        long len = r.length(), from = Math.max(0, len - 20_000);
+        byte[] b = new byte[(int) (len - from)];
+        r.seek(from);
+        r.readFully(b);
+        out.write("\n—— 图形渲染器日志 ——\n".getBytes(StandardCharsets.UTF_8));
+        out.write(b);
+      } catch (Exception ignored) {
+      }
+    }
+  }
+
+  /** 开机结束（开完了，或者虚拟机自己退出了）：存一份诊断摘要到 logs/boot-时间.txt，最多留 10 份。在后台线程调。 */
+  private void saveBootDigest(VmConfig c) {
+    synchronized (digestLock) {
+      try {
+        String text = digestNow(c);
+        String name = "boot-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new java.util.Date()) + ".txt";
+        try (OutputStream os = new FileOutputStream(new File(c.logs(), name))) {
+          os.write(text.getBytes(StandardCharsets.UTF_8));
+        }
+        File[] fs = c.logs().listFiles((d, n) -> n.startsWith("boot-") && n.endsWith(".txt"));
+        if (fs != null && fs.length > MAX_BOOT_DIGESTS) {
+          Arrays.sort(fs, (a, b) -> a.getName().compareTo(b.getName()));
+          for (int i = 0; i < fs.length - MAX_BOOT_DIGESTS; i++) fs[i].delete();
+        }
+      } catch (Exception | OutOfMemoryError ignored) {
+      }
+    }
+    changed();
+  }
+
+  /** 自动存的开机摘要，新的在前 */
+  public static List<File> bootDigests(VmConfig c) {
+    File[] fs = c.logs().listFiles((d, n) -> n.startsWith("boot-") && n.endsWith(".txt"));
+    List<File> out = new ArrayList<>();
+    if (fs != null) out.addAll(Arrays.asList(fs));
+    java.util.Collections.sort(out, (a, b) -> b.getName().compareTo(a.getName()));
+    return out;
+  }
+
   /** 失败记录，新的在前 */
   public static List<File> failedLogs(VmConfig c) {
     File[] fs = c.logs().listFiles((d, n) -> n.startsWith("fail-"));
@@ -584,6 +684,7 @@ public final class VmEngine {
       if (stopping) setStatus("已关机", IDLE);
       else if (stage < DONE) setStatus("开机失败：停在「" + STAGES[stage][1] + "」", ERR);
       else setStatus("已关机", IDLE);
+      writeLog(e);
       post(e);
       appendGfxLog();
       post(deviceLine());
@@ -591,6 +692,9 @@ public final class VmEngine {
       if (failed) saveFailedLog(c);
       VmService.update(ctx);
       changed();
+      // 虚拟机自己退出的（开机失败，或者开完机后才崩）：存一份诊断摘要进「历史」。这里已经在后台线程；
+      // 要在下面重新开机之前做完（重新开机会清空 last.log）
+      if (!stopping || failed) saveBootDigest(c);
       if (again) ui.post(() -> start(c));
     }, "vm").start();
   }
@@ -658,6 +762,7 @@ public final class VmEngine {
         long t0 = System.nanoTime();
         String end = bootKernel(c, kernel, initrd, userdata, gfxSock, net != null ? netSock : null, gsiBoot, gw);
         if (lastExit != REBOOT_EXIT || stopping) return end;
+        writeLog(end);
         post(end);
         if ((System.nanoTime() - t0) / 1e9 < 120 && ++quickReboots >= 3)
           return "（连续 3 次开机不到 2 分钟就重启，停下了。可以在「KernelSU」里还原原版 init_boot 再启动）";
@@ -799,8 +904,11 @@ public final class VmEngine {
     // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
     for (String a : extraArgs().split("\\s+"))
       if (!a.isEmpty() && !cmd.contains(a) && !a.equals("stub_exe=memfd")) cmd.add(a);
-    post("启动：" + TextUtils.join(" ", cmd.subList(1, cmd.size())).replace(dir.getPath() + "/", "")
-        .replace(image.dir.getPath() + "/", ""));
+    String bootLine = "启动：" + TextUtils.join(" ", cmd.subList(1, cmd.size())).replace(dir.getPath() + "/", "")
+        .replace(image.dir.getPath() + "/", "");
+    // 日志文件里也记一行（诊断摘要读的是文件）
+    writeLog(bootLine);
+    post(bootLine);
 
     ProcessBuilder pb = new ProcessBuilder(cmd);
     pb.redirectErrorStream(true);
@@ -903,6 +1011,12 @@ public final class VmEngine {
           });
           ui.postDelayed(this::autoDiagnose, 5000);
           ui.postDelayed(this::netDiagnose, 30000);
+          // 开完机：等自动诊断的结果进了日志，在后台存一份诊断摘要进「历史」
+          final Process bootedVm = vm;
+          ui.postDelayed(() -> {
+            if (vm != bootedVm || bootedVm == null || stopping || stage < DONE) return;
+            new Thread(() -> saveBootDigest(c), "boot-digest").start();
+          }, 20000);
         } else {
           setStatus("启动中", WORK);
         }
