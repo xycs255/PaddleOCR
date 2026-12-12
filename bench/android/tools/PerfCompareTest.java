@@ -154,8 +154,16 @@ public final class PerfCompareTest {
     has(w, "9 天前", "旧记录");
     has(w, "没走同址入口", "计数没涨");
     has(w, "有 1 项没测到", "缺项");
+    has(w, "不下判定", "自检为 0 时不下判定");
+    no(w, "同址模式：达标", "自检为 0 时没有汇总");
+    no(w, "比安全模式慢：", "自检为 0 时不点名慢的项");
+    int[] n0 = PerfCompare.counts(s, c2);
+    eq(n0[PerfCompare.NONE], 7, "自检为 0：七项都不判");
+    eq(PerfCompare.markable(s, c2), false, "自检为 0 不可判");
+    eq(w.contains("比安全慢") && !w.contains("比安全慢 = 超过"), false, "自检为 0 表里没有判定标记");
     c2.cohostSelf = "na";
     has(PerfCompare.render(s, c2, null, false, NOW), "没读到 /proc/cohost", "读不了 /proc/cohost");
+    eq(PerfCompare.markable(s, c2), true, "读不了自检（旧版测速程序）只警告，照常判定");
     s.cohostSelf = "1";
     has(PerfCompare.render(s, c, null, false, NOW), "安全模式那次测速程序却在同址里", "安全模式那次反而同址");
     s.cohostSelf = "0";

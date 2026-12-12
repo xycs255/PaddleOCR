@@ -170,11 +170,20 @@ final class PerfCompare {
     return d == null ? -1 : d;
   }
 
+  /**
+   * 两份记录能不能拿来判定：都要有；同址那份测速程序自检说自己不在同址里（PERF-ENV cohost 0）就不判
+   * （静态的测速程序要是没走同址入口，量到的是安全模式的数字，判定会骗人）。
+   */
+  static boolean markable(Rec sec, Rec co) {
+    return sec != null && co != null && !co.cohostSelf.equals("0");
+  }
+
   static int[] counts(Rec sec, Rec co) {
     int[] n = new int[4];
+    boolean ok = markable(sec, co);
     for (Object[] r : ROWS) {
       String key = (String) r[0];
-      n[sec == null || co == null ? NONE : mark(secBest(sec, key), val(co.vm, key), (Double) r[4])]++;
+      n[!ok ? NONE : mark(secBest(sec, key), val(co.vm, key), (Double) r[4])]++;
     }
     return n;
   }
@@ -252,13 +261,15 @@ final class PerfCompare {
       String key = (String) r[0];
       double sv = sec == null ? -1 : secBest(sec, key), cv = co == null ? -1 : val(co.vm, key);
       double hv = phoneRec == null ? -1 : val(phoneRec.host, key);
-      int m = sec == null || co == null ? NONE : mark(sv, cv, (Double) r[4]);
+      int m = !markable(sec, co) ? NONE : mark(sv, cv, (Double) r[4]);
       if (m == WORSE) worse.add((String) r[1]);
       String mt = m == OK ? "达标" : m == TARGET ? "没达标" : m == WORSE ? "比安全慢" : "-";
       sb.append(padR((String) r[1], 10)).append(' ').append(padL(fmt(hv), 7)).append(' ').append(padL(fmt(sv), 7)).append(' ')
           .append(padL(fmt(cv), 7)).append(' ').append(padL("<" + fmt((Double) r[4]), 7)).append(' ').append(mt).append('\n');
     }
-    if (sec != null && co != null) {
+    if (sec != null && co != null && !markable(sec, co)) {
+      sb.append("\n不下判定：同址那次测速程序自检说自己不在同址里（PERF-ENV cohost 0），量到的多半是安全模式的数字。\n");
+    } else if (sec != null && co != null) {
       int n = cnt[OK] + cnt[TARGET] + cnt[WORSE];
       sb.append("\n同址模式：达标 ").append(cnt[OK]).append('/').append(n).append("，不比安全模式慢 ").append(cnt[OK] + cnt[TARGET]).append('/').append(n);
       if (!worse.isEmpty()) sb.append("；比安全模式慢：").append(String.join("、", worse));
@@ -287,7 +298,7 @@ final class PerfCompare {
       if (sec.cpus != co.cpus) w.add("两次的核数不一样（安全 " + sec.cpus + "，同址 " + co.cpus + "）");
     }
     if (co != null) {
-      if (co.cohostSelf.equals("0")) w.add("同址那次测速程序自己不在同址里（/proc/cohost 里没有它），数字多半是安全模式的");
+      if (co.cohostSelf.equals("0")) w.add("同址那次测速程序自己不在同址里（/proc/cohost 里没有它），数字多半是安全模式的，所以不下判定");
       else if (!co.cohostSelf.equals("1")) w.add("同址那次没读到 /proc/cohost，没法确认测速程序在同址里");
       double[] c = co.ch.get("syscall");
       if (c != null && c[2] > 0 && c[0] < 0.5 * c[2]) w.add("同址那次的系统调用一项里 /proc/cohost 的计数没涨（" + (long) c[0] + " / " + (long) c[2] + "），这个静态程序没走同址入口");
