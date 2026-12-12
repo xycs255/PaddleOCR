@@ -1323,6 +1323,7 @@ public final class VmEngine {
     sc.add("V=\"$V|Kernel version mismatch|incompatible with kernel|HALs incompatible\"");
     sc.add("S vintf");
     sc.add("logcat -d -b main,system -v threadtime|grep -E \"$V\"|cut -c1-420|head -12");
+    sc.add("dmesg|grep 'vinit: VINTF'|sed 's/^.*] //'|cut -c1-200|head -4");
     // 现场 2：内核版本、属性、config.gz、sepolicy 版本
     sc.add("S meta");
     sc.add("uname -r; P ro.build.type; P ro.treble.enabled; P ro.boot.logcat");

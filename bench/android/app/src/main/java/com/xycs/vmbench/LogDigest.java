@@ -972,7 +972,7 @@ public final class LogDigest {
 
     private static final String[] CHATTER_START = {
       "logd: ", "init: ", "libprocessgroup: ", "servicemanager: ", "hwservicemanager: ", "apexd: ", "vmnet: ", "vold: ", "ueventd: ",
-      "netd: ", "lmkd: ", "BpBinder: ", "AidlLazyServiceRegistrar: ", "reboot: ", "Kernel panic", "BUG: ", "Oops", "console:/", "> ",
+      "netd: ", "lmkd: ", "cohost: ", "cohost_exec_flush", "binder: ", "BpBinder: ", "AidlLazyServiceRegistrar: ", "reboot: ", "Kernel panic", "BUG: ", "Oops", "console:/", "> ",
     };
 
     /**

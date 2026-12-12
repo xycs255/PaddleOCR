@@ -504,6 +504,7 @@ public final class LogDigestTest {
         "init: Service 'zygote' (pid 80) received signal 11", "libprocessgroup: Successfully killed process cgroup uid 0 pid 418 in 0ms",
         "servicemanager: Could not find x in the VINTF manifest.", "reboot: Restarting system", "Kernel panic - not syncing: Attempted to kill init!",
         "console:/ $ ", "> logcat -d|grep -E \"$V\"", "echo ==现场$(echo 结束)==", "F=\"CurrentFocus|FocusedApp\"; timeout 20 dumpsys window|grep -E \"$F\"",
+        "cohost: pid 1469 (logcat) runs co-hosted in host pid 28338", "cohost_exec_flush: 8 callbacks suppressed", "binder: undelivered transaction 5, process died.",
         "BUG: unable to handle kernel paging request", "[  12.3] init: 夹进来的内核行", "[  12.4] type=1400 audit(1.2:3): avc:  denied  { read }"};
     ok(sc.feed("==现场开始:手动==") && sc.feed("==现场:repro=="), "开始");
     sc.feed("am rc=0");
