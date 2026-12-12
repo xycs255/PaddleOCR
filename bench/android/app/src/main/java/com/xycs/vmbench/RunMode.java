@@ -27,9 +27,9 @@ final class RunMode {
     return false;
   }
 
-  /** 同址模式时，把 cmd 和 extra 里都没有的 key 补上 */
+  /** 同址模式时，把 cmd 和 extra 里都没有的 key 补上；附加内核参数里写了 cohost=off 就整套不补（那是安全模式的命令行，和 v105 一样） */
   static void inject(int mode, List<String> cmd, List<String> extra) {
-    if (mode != 1) return;
+    if (mode != 1 || "off".equals(policy(extra))) return;
     for (String a : COHOST_ARGS) {
       String k = argKey(a);
       if (!hasKey(cmd, k) && !hasKey(extra, k)) cmd.add(a);
@@ -57,9 +57,9 @@ final class RunMode {
     return "（附加内核参数里写了 cohost=，运行模式选项没起作用）";
   }
 
-  /** 这次的开机参数会不会用到同址（选了同址模式，或附加内核参数里写了 cohost=非 off） */
-  static boolean wantsCohost(int mode, List<String> extra) {
+  /** 这次开机会不会把整个安卓放进同址（cohost=all：选了同址模式，或附加内核参数里写了 cohost=all）。自检用的 cohost=/路径 不算 */
+  static boolean wantsCohostAll(int mode, List<String> extra) {
     String p = policy(extra);
-    return p != null ? !p.equals("off") : mode == 1;
+    return p != null ? p.equals("all") : mode == 1;
   }
 }

@@ -54,7 +54,7 @@ public final class RunModeTest {
     eq(RunMode.label(c, l("kimage=shared cohost_layout=1 cohost=all")), "同址模式（cohost=all，来自附加内核参数）", "来源");
     // cohost=off 优先
     c = boot(1, "mem=1M", "cohost=off");
-    eq(c, "[mem=1M, kimage=shared, cohost_layout=1, cohost=off]", "off 时 kimage 仍补（无害）");
+    eq(c, "[mem=1M, cohost=off]", "off 时整套都不补，命令行就是安全模式的");
     eq(RunMode.label(c, l("cohost=off")), "安全模式（seccomp）", "off 是安全模式");
     eq(RunMode.overrideNote(1, c, l("cohost=off")).contains("没起作用"), true, "覆盖说明");
     // 自定义策略
@@ -65,11 +65,13 @@ public final class RunModeTest {
     c = boot(1, "mem=1M kimage=shared cohost_layout=1 cohost_test=20", "");
     eq(c, "[mem=1M, kimage=shared, cohost_layout=1, cohost_test=20, cohost=all]", "和测试开关不重复");
     // wantsCohost
-    eq(RunMode.wantsCohost(0, l("")), false, "安全不要同址");
-    eq(RunMode.wantsCohost(1, l("")), true, "同址要");
-    eq(RunMode.wantsCohost(1, l("cohost=off")), false, "同址但 off");
-    eq(RunMode.wantsCohost(0, l("cohost=all")), true, "安全但手写 cohost=all");
-    eq(RunMode.wantsCohost(0, l("loglevel=7")), false, "无关参数");
+    eq(RunMode.wantsCohostAll(0, l("")), false, "安全不要同址");
+    eq(RunMode.wantsCohostAll(1, l("")), true, "同址要");
+    eq(RunMode.wantsCohostAll(1, l("cohost=off")), false, "同址但 off");
+    eq(RunMode.wantsCohostAll(0, l("cohost=all")), true, "安全但手写 cohost=all");
+    eq(RunMode.wantsCohostAll(0, l("loglevel=7")), false, "无关参数");
+    eq(RunMode.wantsCohostAll(0, l("cohost=/cohost-hello")), false, "自检用的 cohost=/路径 不算整个安卓进同址");
+    eq(RunMode.wantsCohostAll(1, l("cohost=/cohost-hello")), false, "同址选项被自检参数覆盖也不算");
 
     if (fail == 0) System.out.println("RunModeTest: all passed");
     else System.exit(1);

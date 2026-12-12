@@ -78,6 +78,8 @@ public final class VmEngine {
   private volatile long bootDoneAt;
   /** 「两种模式对比」要在下一次 reboot_exit 重启时换模式（普通的重启不换，见 start()） */
   private volatile boolean remodeOnReboot;
+  /** restart() 已让虚拟机重启、reboot_exit 循环还没接手：这段时间引擎仍报「开完机」，但测速不该开始 */
+  private volatile long rebootReqAt;  // elapsedRealtime，0 = 没有
   public static final String[] GFX_MODE_NAME = {"省往返（默认）", "异步", "同步"};
   public static final String[] GFX_MODE_DESC = {"异步交换、异步合成、glBufferData 不等回话", "异步交换、异步合成", "同步交换、同步合成"};
 
@@ -359,6 +361,8 @@ public final class VmEngine {
   /** 做摘要 / 存成文件时，日志文件只看最后这么多 */
   public static final long DIGEST_TAIL_BYTES = 40L << 20;
   private static final int MAX_BOOT_DIGESTS = 10;
+  /** 摘要里之后要插的段落（M0 对比、画面窗口、宿主状态）留的字数；真超了由 LogDigest.fit 去掉「最后 N 行」前面的旧行 */
+  private static final int DIGEST_RESERVE = 7000;
   private final Object digestLock = new Object();
 
   /** 正在跑（或刚跑过）的那台的诊断摘要。要读日志文件，别在界面线程调。 */
@@ -374,8 +378,8 @@ public final class VmEngine {
     String dev = deviceLine() + (c != null ? "，虚拟机 " + c.id : "")
         + (c != null && bootModeLabel != null && c.id.equals(bootModeVm) ? "，" + bootModeLabel : "");
     File last = c != null ? new File(c.logs(), "last.log") : null;
-    String d = last != null && last.length() > 0 ? LogDigest.digest(last, DIGEST_TAIL_BYTES, dev, ERR_LINE)
-        : LogDigest.digest(mine ? lines() : new ArrayList<String>(), dev, ERR_LINE);
+    String d = last != null && last.length() > 0 ? LogDigest.digest(last, DIGEST_TAIL_BYTES, dev, ERR_LINE, DIGEST_RESERVE)
+        : LogDigest.digest(mine ? lines() : new ArrayList<String>(), dev, ERR_LINE, DIGEST_RESERVE);
     d = withWindowTimeline(d);
     String hw = HostWatch.section();
     if (hw != null) {
@@ -387,7 +391,7 @@ public final class VmEngine {
       int at = d.indexOf("==里程碑==");
       d = at < 0 ? d + "\n" + m0 : d.substring(0, at) + m0 + d.substring(at);
     }
-    return d;
+    return LogDigest.fit(d);
   }
 
   /**
@@ -677,8 +681,8 @@ public final class VmEngine {
     if (!store.image.ready()) return "还没下载系统";
     if (c.isGsi() && store.gsiOf(c) == null) return "它用的导入系统已经删了，在设置里换一个系统或重新导入";
     if (job != null) return job + "，等它做完";
-    if (wantsCohost() && Boolean.FALSE.equals(PagesKt.phantomLimitOff()))
-      return "同址模式要先在系统「开发者选项」里停用子进程限制（不然进程一多就被杀）；也可以在开发者选项里把运行模式改回安全模式";
+    if (wantsCohostAll() && Boolean.FALSE.equals(PagesKt.phantomLimitOff()))
+      return "同址模式（cohost=all）要先在系统「开发者选项」里停用子进程限制（不然进程一多就被杀）；也可以把运行模式改回安全模式，并把附加内核参数里的 cohost=all 去掉";
     return null;
   }
 
@@ -704,6 +708,7 @@ public final class VmEngine {
     busy = true;
     bootMode = runMode();
     remodeOnReboot = false;
+    rebootReqAt = 0;
     bootDoneAt = 0;
     clearLog();
     stage = 0;
@@ -837,6 +842,7 @@ public final class VmEngine {
           return "（连续 3 次开机不到 2 分钟就重启，停下了。可以在「KernelSU」里还原原版 init_boot 再启动）";
         post("—— 虚拟机里要求重启：重新读 init_boot，再开机 ——");
         bootDoneAt = 0;
+        rebootReqAt = 0;
         if (remodeOnReboot) {  // 两种模式对比的第二步：这次重启换成运行模式选项里现在的值
           remodeOnReboot = false;
           bootMode = runMode();
@@ -933,8 +939,8 @@ public final class VmEngine {
     return vm != null && runMode() != bootMode;
   }
 
-  private boolean wantsCohost() {
-    return RunMode.wantsCohost(runMode(), Arrays.asList(extraArgs().split("\\s+")));
+  private boolean wantsCohostAll() {
+    return RunMode.wantsCohostAll(runMode(), Arrays.asList(extraArgs().split("\\s+")));
   }
 
   private String bootKernel(VmConfig c, File kernel, File initrd, File userdata, String gfxSock, File netSock,
@@ -1319,6 +1325,8 @@ public final class VmEngine {
     if (vm == null) return;
     if (console != null && stage >= SHELL_STAGE) {
       setStatus("重启中……", WORK);
+      remodeOnReboot = true;  // 重启也重新读「运行模式」选项（和附加内核参数一样），不只是两种模式对比那一次
+      rebootReqAt = SystemClock.elapsedRealtime();
       send("su 0 reboot");
       return;
     }
@@ -1648,6 +1656,10 @@ public final class VmEngine {
       toast("有别的操作在进行，等它结束");
       return false;
     }
+    if (rebootReqAt != 0 && SystemClock.elapsedRealtime() - rebootReqAt < 90000) {  // 超过 90 秒还没重启就不拦了
+      toast("虚拟机正在重启，等它开完机再测");
+      return false;
+    }
     int wait = perfWaitSec();
     if (wait > 0) {
       toast("刚开完机，等 " + wait + " 秒再测，免得和系统启动抢 CPU");
@@ -1765,8 +1777,11 @@ public final class VmEngine {
     if (rec != null && rec.vm.size() >= 3) {
       rec.at = System.currentTimeMillis();
       if (rec.kernel.isEmpty() && kernelVersion != null) rec.kernel = kernelVersion;
-      saveRec(PerfCompare.slotOf(rec.mode), rec);
-      saved = true;
+      String slot = PerfCompare.slotOf(rec.mode);
+      PerfCompare.Rec old = loadRec(slot);
+      // 这次只测到几行（输出被截断）时，不拿它盖掉同一种模式里一份更完整的记录
+      if (old == null || rec.vm.size() >= old.vm.size() || rec.vm.size() >= PerfCompare.ROWS.length) saveRec(slot, rec);
+      saved = true;  // 对比计划只要这次有数据就往下走
     }
     String cmp = compareText();
     if (cmp != null) table = table + "\n" + cmp;

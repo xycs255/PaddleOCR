@@ -362,6 +362,28 @@ public final class LogDigestTest {
     ok(count(sec(g, "崩溃线索"), "  > ") <= 40, "最多列 40 个事件，实际 " + count(sec(g, "崩溃线索"), "  > "));
     has(sec(g, "最后 120 行"), "init: after reboot", "极端输入的最后一行");
     ok(sec(g, "时间空档").split("\n").length <= 2 + 12 * 6, "空档最多 12 处");
+    // 留余地：基础摘要压到 MAX_CHARS - reserve
+    String gr = LogDigest.digest(l, DEVICE, ERR, 7000);
+    ok(gr.length() <= LogDigest.MAX_CHARS - 7000, "留 7000 余地后基础摘要不超过 17000，实际 " + gr.length());
+    // 调用方插完段落后 fit 保证总长不超：先去掉「最后 N 行」里旧的
+    StringBuilder fb = new StringBuilder("==诊断摘要==\n头\n==M0 对比==\n");
+    for (int i = 0; i < 100; i++) fb.append("插入行 ").append(i).append('\n');
+    fb.append("==最后 120 行==\n");
+    for (int i = 0; i < 120; i++) fb.append("[ 1.0] tail line ").append(i).append(" ").append("y".repeat(180)).append('\n');
+    fb.append("==出错行==\nE1\n");
+    String big2 = fb.toString();
+    ok(big2.length() > LogDigest.MAX_CHARS - 1500 && big2.length() < LogDigest.MAX_CHARS + 6000, "构造的摘要接近上限，实际 " + big2.length());
+    StringBuilder pad = new StringBuilder();
+    while (big2.length() + pad.length() <= LogDigest.MAX_CHARS) pad.append("补一行\n");
+    big2 = big2.replace("==最后 120 行==", pad + "==最后 120 行==");
+    ok(big2.length() > LogDigest.MAX_CHARS, "插入后确实超了 " + big2.length());
+    String fit = LogDigest.fit(big2);
+    ok(fit.length() <= LogDigest.MAX_CHARS, "fit 之后不超过 24000，实际 " + fit.length());
+    has(fit, "==M0 对比==", "fit 不动插入的段落");
+    has(fit, "tail line 119", "fit 去掉的是最后 N 行里旧的，最后一行还在");
+    has(fit, "==出错行==", "后面的段落还在");
+    ok(!fit.contains("tail line 0 "), "最旧的一行被去掉了");
+    ok(LogDigest.fit("abc").equals("abc"), "不超就原样");
   }
 
   // ---- 真实日志冒烟 ----

@@ -49,7 +49,13 @@ public final class LogDigest {
 
   /** 读文件做摘要：文件比 maxTailBytes 长时只读开头 512KB 和最后 maxTailBytes（≤0 = 全读）。读不了也不抛异常。 */
   public static String digest(File logFile, long maxTailBytes, String deviceLine, Pattern errLine) {
+    return digest(logFile, maxTailBytes, deviceLine, errLine, 0);
+  }
+
+  /** 同上，但给调用方之后要插进去的段落留 reserve 字的余地（摘要本身压到 MAX_CHARS - reserve 以内） */
+  public static String digest(File logFile, long maxTailBytes, String deviceLine, Pattern errLine, int reserve) {
     Builder b = new Builder(errLine);
+    b.cap = MAX_CHARS - Math.max(0, Math.min(reserve, MAX_CHARS / 2));
     try {
       long len = logFile.length();
       b.fileBytes = len;
@@ -81,9 +87,40 @@ public final class LogDigest {
 
   /** 内存里的行做摘要 */
   public static String digest(List<String> lines, String deviceLine, Pattern errLine) {
+    return digest(lines, deviceLine, errLine, 0);
+  }
+
+  public static String digest(List<String> lines, String deviceLine, Pattern errLine, int reserve) {
     Builder b = new Builder(errLine);
+    b.cap = MAX_CHARS - Math.max(0, Math.min(reserve, MAX_CHARS / 2));
     if (lines != null) for (String l : lines) if (l != null) b.feed(l);
     return b.finish(deviceLine);
+  }
+
+  /**
+   * 调用方在摘要里插了别的段落之后，保证总长不超过 {@link #MAX_CHARS}：先从「最后 N 行」那一节的前面去掉旧行，
+   * 还不够就在末尾截断。
+   */
+  public static String fit(String d) {
+    if (d == null || d.length() <= MAX_CHARS) return d;
+    int at = d.indexOf("==最后 ");
+    if (at >= 0) {
+      int nl = d.indexOf('\n', at);
+      int end = d.indexOf("\n==", nl < 0 ? at : nl);
+      end = end < 0 ? d.length() : end + 1;
+      if (nl >= 0 && nl < end) {
+        String body = d.substring(nl + 1, end);
+        int over = d.length() - MAX_CHARS + 40;
+        int keepFrom = Math.min(body.length(), over);
+        int cut = body.indexOf('\n', keepFrom);
+        int minKeep = 800;
+        if (cut >= 0 && body.length() - cut - 1 >= minKeep) {
+          d = d.substring(0, nl + 1) + "（为了总长不超限，前面的行略）\n" + body.substring(cut + 1) + d.substring(end);
+        }
+      }
+    }
+    if (d.length() > MAX_CHARS) d = d.substring(0, MAX_CHARS - 12) + "\n…（超长截断）\n";
+    return d;
   }
 
   // ---------------------------------------------------------------- 行的解析
@@ -308,6 +345,7 @@ public final class LogDigest {
     /** 出错行的正则每个分支开头的固定文字：先用字符串查找筛一遍，绝大多数行不用跑正则 */
     private final String[] errWords;
     long fileBytes = -1;
+    int cap = MAX_CHARS;
     String readError;
     private long skipped;
     private long n, chars;
@@ -608,11 +646,11 @@ public final class LogDigest {
       List<String> errSec = errLines();
       int errLen = Math.min(2400, len(errSec) + 60);
       // 最后 120 行放在出错行前面，篇幅用剩下的
-      int room = MAX_CHARS - out.length() - errLen - 200;
+      int room = cap - out.length() - errLen - 200;
       section(out, "最后 " + TAIL_SHOW + " 行", tailLines(Math.max(1500, room - 80)), Math.max(1600, room));
       section(out, "出错行", errSec, 2400);
-      if (out.length() > MAX_CHARS) {
-        out.setLength(MAX_CHARS - 12);
+      if (out.length() > cap) {
+        out.setLength(cap - 12);
         out.append("\n…（超长截断）\n");
       }
       return out.toString();

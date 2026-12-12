@@ -356,6 +356,7 @@ final class PerfCompare {
       } catch (RuntimeException e) {
         return null;
       }
+      if (p.restore < 0 || p.restore > 1 || p.next < 0 || p.next > 1) return null;
       return p.step == 1 || p.step == 2 ? p : null;
     }
 
