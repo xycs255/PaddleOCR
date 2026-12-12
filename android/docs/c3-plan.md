@@ -1463,6 +1463,13 @@ Then the phone, with the bionic kernel, 0062 and A1 in one APK, cohost= through 
 - the host-limit line is recorded
 After that, in the cloud: the overnight long stress run deferred by cohost.md:281 (cohost-hello, T3 and R3-step boots), then C4.
 
+## VINTF kernel fallback in vinit (UNVERIFIED, remove when the kernel is rebuilt)
+
+- Cause of the "internal problem with your device" dialog: Build.isBuildConsistent() is false because libvintf finds no `<kernel>` entry for the guest release 7.2.99-rc4-android14-vm in /system/etc/vintf/compatibility_matrix.7.xml (it has only 5.10.107 and 5.15.41; the vendor manifest has target-level 7).
+- Proper fix (needs the user's go-ahead for a kernel build): a `-mainline` release suffix (android/kernel/build.sh LOCALVERSION), which makes libvintf skip the kernel match entirely. vinit turns its fallback off by itself when the release ends in `-mainline` or contains `-mainline-`.
+- Fallback (vinit.c vintf_cover_matrix, strip_hals): a tmpfs copy of the level-N matrix with one config-free `<kernel version="A.B.0" level="N"/>` (skipped if the matrix already has an entry for A.B), and `<kernel target-level="N"/>` in the vendor manifest copy. Only for N >= 6. Switch it off with the kernel argument `vm.vintf_kernel=0` (or `off`). Offline test: android/vinit/vintf-test.sh (needs android/.work/img; run as root for the bind-mount part).
+- Not verified on a device: libvintf accepting the config-free entry is inferred from disassembly (about 40% chance), and another VINTF failure (HAL, sepolicy) could hide behind the kernel one. Confirm with the VintfObject lines in the boot capture; if the dialog stays, do the `-mainline` kernel rebuild.
+
 ## Deferred
 
 - Co-hosted to classic at exec (the other half of entry#2). A one-way classic-to-co-hosted switch, plus inheritance through fork, is enough for a per-process rollout. Widening the list step by step already shows which step breaks. The reverse direction needs an 'abandon home' flow in os_cohost_switch.

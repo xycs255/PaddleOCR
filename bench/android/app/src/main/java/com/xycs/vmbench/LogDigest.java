@@ -234,8 +234,42 @@ public final class LogDigest {
       while (i > 0 && s.charAt(i - 1) >= '0' && s.charAt(i - 1) <= '9') i--;
       if (i < g && i >= 7 && s.startsWith("signal ", i - 7)) return 2;
     }
-    for (String w : CRASH_WEAK) if (s.contains(w)) return 1;
+    for (String w : CRASH_WEAK) if (s.contains(w) && !counterOnly(s, w)) return 1;
     return 0;
+  }
+
+  /** s 里每一处 w 后面都跟着 " 0"（"died 0"、"lost 0" 这种计数器，0 说明什么都没发生）：不是崩溃 */
+  private static boolean counterOnly(String s, String w) {
+    for (int i = s.indexOf(w); i >= 0; i = s.indexOf(w, i + 1)) {
+      int j = i + w.length();
+      boolean zero = j + 1 < s.length() && s.charAt(j) == ' ' && s.charAt(j + 1) == '0'
+          && (j + 2 >= s.length() || " ,;)\t".indexOf(s.charAt(j + 2)) >= 0);  // died 0x7f、died 0:、died 05 都不是计数器
+      if (!zero) return false;
+    }
+    return true;
+  }
+
+  private static final String[] PERF_PREFIX = {
+    "STAT ", "PERF ", "PERF-", "手机：", "测速", "两种模式对比（", "交接计数", "同址入口计数", "项目 ", "判定：", "同址模式：达标", "不下判定",
+    "另一种模式还没测", "还没有记录",
+  };
+  /** /proc/umlstat、/proc/cohost 的计数行（测速表里「交接计数」那段，前面是测速项的名字） */
+  private static final Pattern PERF_STAT_ROW = Pattern.compile(
+      "^[a-z][a-z0-9_]*(_p[01])? (policy \\d|waits \\d|kern_spin |stub_spin |avg_ns |cohost )");
+  /** 测速表里一行的结尾：「慢 3.7 倍」「快 1.2 倍」，或对比表里的「<500ns 达标」 */
+  private static final Pattern PERF_ROW_END = Pattern.compile("(?:[慢快] [0-9.]+ 倍|<[0-9.]+(?:ns|us|ms|s) +(?:达标|没达标|比安全慢|-))\\s*$");
+
+  /**
+   * 测速输出：vmperf 的 STAT / PERF 行、测速表和「两种模式对比」表（含 /proc/umlstat、/proc/cohost 的计数行）、测速命令的回显。
+   * 它们不是系统出的事：不进「崩溃线索」「重复最多」和「最后 120 行」。
+   */
+  static boolean perfNoise(String s, int body) {
+    for (String p : PERF_PREFIX) if (s.startsWith(p, body)) return true;
+    if (s.contains("vmperf") || s.contains("，测速程序") || s.contains("vmscene")) return true;
+    if (s.startsWith("注意：", body) && (s.contains("那次") || s.contains("两次的"))) return true;
+    String b = body == 0 ? s : s.substring(body);
+    if (b.length() > 0 && b.charAt(0) >= 'a' && b.charAt(0) <= 'z' && PERF_STAT_ROW.matcher(b).find()) return true;
+    return (b.indexOf('倍') >= 0 || b.indexOf('<') >= 0) && PERF_ROW_END.matcher(b).find();
   }
 
   static boolean isCrash(String s) {
@@ -281,10 +315,12 @@ public final class LogDigest {
     }
   }
 
+  /** 运行模式和附加内核参数放在最前面；每一项都取最后一次出现的（中途重启换了模式，说的是最后一次开机） */
   private static final String[] INFO_KEYS = {
-    "启动：", "Kernel command line:", "Linux version", "cohost: policy", "Co-hosted layout", "Kernel image shared", "Userspace mode", "运行模式：",
+    "运行模式：", "附加内核参数：", "启动：", "Kernel command line:", "Linux version", "cohost: policy", "Co-hosted layout", "Kernel image shared", "Userspace mode",
   };
-  private static final int[] INFO_MAX = {700, 600, 200, 300, 160, 160, 160, 200};
+  private static final int[] INFO_MAX = {200, 300, 700, 600, 200, 300, 160, 160, 160};
+  private static final int INFO_START = 2;
 
   // ---------------------------------------------------------------- 累积
 
@@ -353,7 +389,6 @@ public final class LogDigest {
     private int restarts;
 
     private final String[] info = new String[INFO_KEYS.length];
-    private int infoLeft = INFO_KEYS.length;
     private final String[] msLine = new String[MILESTONES.length];
     private final double[] msAt = new double[MILESTONES.length];
     private final boolean[] msExact = new boolean[MILESTONES.length];
@@ -487,14 +522,10 @@ public final class LogDigest {
       // 控制台回显的命令行（自动诊断那条里什么关键字都有）不算数
       boolean echoed = raw.contains("$(") || raw.contains("grep -");
 
-      if (infoLeft > 0 && !echoed) {
+      if (!echoed) {
         for (int i = 0; i < info.length; i++) {
-          if (info[i] != null) continue;
-          boolean hit = i == 0 ? raw.startsWith(INFO_KEYS[0], body) && raw.contains("mem=") : raw.contains(INFO_KEYS[i]);
-          if (hit) {
-            info[i] = cut(raw, INFO_MAX[i]);
-            infoLeft--;
-          }
+          boolean hit = i == INFO_START ? raw.startsWith(INFO_KEYS[i], body) && raw.contains("mem=") : raw.contains(INFO_KEYS[i]);
+          if (hit) info[i] = cut(raw, INFO_MAX[i]);
         }
       }
       if (msLeft > 0 && !echoed) {
@@ -541,7 +572,11 @@ public final class LogDigest {
       boolean avc = raw.contains("avc:  denied");
       if (avc) avcLines++;
 
+      boolean noise = perfNoise(raw, body);
       int crash = echoed || avc || raw.contains("Kernel command line:") ? 0 : crashLevel(raw);
+      // 测速噪声只管弱线索：测速程序自己段错误（Fatal signal …）是真证据，不能因为行里有 vmperf 就藏起来
+      boolean quiet = noise && crash < 2;
+      if (quiet) crash = 0;
       if (crash > 0) {
         evLines++;
         Event ev = openEvents.get(key);
@@ -567,7 +602,7 @@ public final class LogDigest {
         pending.add(new Object[] {ev.after, 3});
       }
 
-      if (!cohostRun && !avc) {
+      if (!cohostRun && !avc && !quiet) {
         Rep r = reps.get(key);
         if (r == null) {
           if (reps.size() >= MAX_REP_KEYS) pruneReps();
@@ -587,7 +622,7 @@ public final class LogDigest {
 
       last3.addLast(line);
       if (last3.size() > 3) last3.removeFirst();
-      if (!avc) ring[(int) (ringN++ % TAIL_RING)] = line;
+      if (!avc && !quiet && !echoed) ring[(int) (ringN++ % TAIL_RING)] = line;
     }
 
     private void unpend(List<String> l) {
@@ -842,6 +877,220 @@ public final class LogDigest {
       for (int i = rev.size() - 1; i >= 0; i--) l.add(rev.get(i));
       return l;
     }
+  }
+
+  // ---------------------------------------------------------------- 现场
+
+  /** 现场段给摘要放的字数（约）；VmEngine 按它给摘要留余地（它加上别的段的余地不超过 MAX_CHARS 的一半） */
+  public static final int SCENE_BUDGET = 5500;
+
+  /**
+   * 「现场」：自动诊断和「Settings 复现并抓崩溃」在虚拟机控制台里打出来的分段输出，格式
+   * <pre>
+   * ==现场开始[:标签]==
+   * ==现场:名字==
+   * （这一段的内容）
+   * ==现场结束[:标签]==
+   * </pre>
+   * 这些行不写进 last.log（不然「最后 120 行」全是它），收进这里，摘要最前面按字数预算放一段。
+   * 现场进行中控制台上夹进来的别的行（内核行、audit/avc、init/logd 等服务的输出、重启和内核 panic、命令回显、提示符）不收，
+   * feed 返回 false 让调用方照常写 last.log、认阶段：要是它们被吞掉，现场期间的 zygote 崩溃、panic 就记不下来了。
+   * 同名的段后来的盖掉先来的（后来的是空的就不盖）。收集和读取在不同线程，所以都 synchronized。
+   */
+  public static final class Scene {
+    /** {名字, 标题, 模式（H = 留开头，T = 留结尾，M = 头尾都留）}，按放进摘要的优先顺序 */
+    static final String[][] SECTIONS = {
+      {"vintf", "VINTF 兼容性", "H"}, {"repro", "Settings 复现", "H"}, {"control", "DeskClock 对照", "H"}, {"crash", "崩溃缓冲", "M"},
+      {"events", "am 事件", "T"}, {"dropbox", "dropbox 与 tombstone", "M"}, {"focus", "窗口焦点", "H"}, {"meta", "系统属性", "H"},
+      {"crashcount", "崩溃计数", "H"}, {"main", "main/system 相关行", "T"}, {"dmesg", "内核日志", "T"},
+    };
+    // 手动抓的脚本（vmscene.sh）每段输出的上限和这里对齐：多出来的反正放不进摘要
+    private static final int[] CAP = {1400, 600, 250, 3000, 800, 1500, 450, 600, 350, 900, 700};
+    /** 只有自动诊断跑过时，预期有的段 */
+    private static final String AUTO = "vintf meta focus crashcount";
+    private static final int MAX_RAW = 12000;
+    static final String TAG_MANUAL = "手动";
+
+    private boolean in, manual, any;
+    /** 当前这次的标签；上一次（同标签）没等到结束标记就是 incompleteTag，同标签的再收完一次才清掉 */
+    private String runTag = "", incompleteTag;
+    private String cur;
+    private final StringBuilder buf = new StringBuilder();
+    private final LinkedHashMap<String, String> got = new LinkedHashMap<>();
+    private int endSeq;
+    private String endTag = "";
+
+    /** 一行控制台输出：是现场的（标记、或标记之间的内容）就收下，返回 true；不是返回 false，调用方照常处理 */
+    public synchronized boolean feed(String line) {
+      String t = line.trim();
+      if (t.startsWith("==现场") && t.endsWith("==") && t.indexOf("$(") < 0) {
+        String rest = t.substring(4, t.length() - 2);
+        String tag = "";
+        int c = rest.indexOf(':');
+        if (c >= 0) {
+          tag = rest.substring(c + 1);
+          rest = rest.substring(0, c);
+        }
+        if (rest.isEmpty() && c == 0 && !tag.isEmpty()) {  // ==现场:名字==
+          if (!in) return false;
+          close();
+          cur = tag;
+          return true;
+        }
+        if (rest.equals("开始")) {
+          if (in) {
+            close();
+            incompleteTag = runTag;  // 上一次没等到结束标记
+          }
+          in = any = true;
+          runTag = tag;
+          cur = null;
+          if (tag.equals(TAG_MANUAL)) manual = true;
+          return true;
+        }
+        if (rest.equals("结束") && in) {
+          close();
+          in = false;
+          if (tag.equals(incompleteTag)) incompleteTag = null;
+          endTag = tag;
+          endSeq++;
+          return true;
+        }
+        return false;
+      }
+      if (!in) return false;
+      // 现场进行中夹进来的别的行不是现场的：audit/avc 刷屏任何一段都不收；内核自己的行（"[  12.3] ..."）只有内核日志那一段本来就长这样
+      if (line.contains("avc:") || line.contains("audit(")) return false;
+      if (tsEnd(line, 0) >= 0) {
+        if (!"dmesg".equals(cur)) return false;
+      } else if (chatter(line)) {
+        return false;
+      }
+      if (cur != null && buf.length() < MAX_RAW) buf.append(line).append('\n');
+      return true;
+    }
+
+    private static final String[] CHATTER_START = {
+      "logd: ", "init: ", "libprocessgroup: ", "servicemanager: ", "hwservicemanager: ", "apexd: ", "vmnet: ", "vold: ", "ueventd: ",
+      "netd: ", "lmkd: ", "BpBinder: ", "AidlLazyServiceRegistrar: ", "reboot: ", "Kernel panic", "BUG: ", "Oops", "console:/", "> ",
+    };
+
+    /**
+     * 现场进行中控制台上夹进来的、不是现场输出的行：服务自己打的日志（没有内核时间戳，行首是「名字: 」）、命令回显（$( 和 grep - 是
+     * 键入的命令里才有的）、shell 的提示符。logcat 的行（以「月-日 时:分:秒.毫秒」开头）是现场的，不在这里挡。
+     */
+    static boolean chatter(String line) {
+      if (line.contains("$(") || line.contains("grep -")) return true;
+      if (logcatLine(line)) return false;
+      for (String p : CHATTER_START) if (line.startsWith(p)) return true;
+      return line.contains("console:/ ") || line.contains("Kernel panic") || line.contains("Oops:");
+    }
+
+    /** "12-12 10:00:00.000 ..."（logcat threadtime 的行首） */
+    private static boolean logcatLine(String s) {
+      return s.length() > 18 && s.charAt(2) == '-' && s.charAt(5) == ' ' && s.charAt(8) == ':' && s.charAt(11) == ':' && s.charAt(14) == '.'
+          && Character.isDigit(s.charAt(0)) && Character.isDigit(s.charAt(17));
+    }
+
+    private void close() {
+      if (cur != null) {
+        String text = buf.toString().trim();
+        if (!text.isEmpty() || !got.containsKey(cur)) got.put(cur, text);
+      }
+      cur = null;
+      buf.setLength(0);
+    }
+
+    /** 等不到结束标记（看门狗超时）：已经收到的留着，摘要里标「没收完」 */
+    public synchronized void abort() {
+      if (!in) return;
+      close();
+      in = false;
+      incompleteTag = runTag;
+    }
+
+    public synchronized void clear() {
+      in = manual = any = false;
+      runTag = "";
+      incompleteTag = null;
+      cur = null;
+      buf.setLength(0);
+      got.clear();
+    }
+
+    /** 结束标记收到过几次、最后一次的标签（调用方对比前后值，知道自己等的那次有没有结束） */
+    public synchronized int endSeq() {
+      return endSeq;
+    }
+
+    public synchronized String endTag() {
+      return endTag;
+    }
+
+    public synchronized boolean running() {
+      return in;
+    }
+
+    /** 摘要里的「现场」一段（budget 字左右）；一次都没抓过返回 null（不放空标题） */
+    public synchronized String section(int budget) {
+      if (!any) return null;
+      StringBuilder out = new StringBuilder("==现场==\n");
+      if (in || incompleteTag != null) out.append("（没收完）\n");
+      int left = budget - out.length();
+      for (int i = 0; i < SECTIONS.length; i++) {
+        String name = SECTIONS[i][0];
+        String text = got.get(name);
+        if (text == null && in && name.equals(cur)) text = buf.toString().trim();  // 正在收的这一段
+        if (text == null) {
+          if (manual || (" " + AUTO + " ").contains(" " + name + " ")) {
+            String miss = "（没抓到：" + name + "）\n";
+            out.append(miss);
+            left -= miss.length();
+          }
+          continue;
+        }
+        String head = "--" + name + "：" + SECTIONS[i][1] + "--\n";
+        int take = Math.min(CAP[i], left - head.length() - 1);
+        if (take < 120) {
+          out.append("（篇幅不够，略：").append(name).append("）\n");
+          continue;
+        }
+        String body = text.isEmpty() ? "（没有匹配的行）" : fitLines(text, take, SECTIONS[i][2].charAt(0));
+        out.append(head).append(body).append('\n');
+        left -= head.length() + body.length() + 1;
+      }
+      return out.toString();
+    }
+
+    /** 压到 max 字以内：mode H 留开头、T 留结尾、M 头 40% 尾 60% */
+    static String fitLines(String text, int max, char mode) {
+      String[] ls = text.split("\n", -1);
+      for (int i = 0; i < ls.length; i++) ls[i] = cut(ls[i], 240);
+      int total = 0;
+      for (String l : ls) total += l.length() + 1;
+      if (total <= max) return String.join("\n", ls);
+      int room = Math.max(60, max - 24);
+      int h = mode == 'H' ? room : mode == 'T' ? 0 : room * 4 / 10;
+      int tl = mode == 'H' ? 0 : room - h;
+      int a = 0, used = 0;
+      while (a < ls.length && used + ls[a].length() + 1 <= h) used += ls[a++].length() + 1;
+      int b = ls.length, usedT = 0;
+      while (b > a && usedT + ls[b - 1].length() + 1 <= tl) usedT += ls[--b].length() + 1;
+      if (a >= b) b = a;
+      StringBuilder sb = new StringBuilder();
+      for (int i = 0; i < a; i++) sb.append(ls[i]).append('\n');
+      sb.append("（").append(a == 0 ? "前面" : b == ls.length ? "后面" : "中间").append("略 ").append(b - a).append(" 行）");
+      for (int i = b; i < ls.length; i++) sb.append('\n').append(ls[i]);
+      return sb.toString();
+    }
+  }
+
+  /** 把一段放进摘要最前面（「启动信息」前面；没有这一节就放在「里程碑」前面，再没有就接在最后） */
+  public static String insertTop(String digest, String sec) {
+    if (sec == null || sec.isEmpty()) return digest;
+    int at = digest.indexOf("==启动信息==");
+    if (at < 0) at = digest.indexOf("==里程碑==");
+    return at < 0 ? digest + "\n" + sec : digest.substring(0, at) + sec + digest.substring(at);
   }
 
   // ---------------------------------------------------------------- 小工具

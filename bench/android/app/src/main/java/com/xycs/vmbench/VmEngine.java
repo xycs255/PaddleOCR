@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 运行虚拟机的部分（v83 从界面里拆出来）：开机、关机、重启，控制台和日志，下载 / 导入系统，导入 APK，
@@ -138,6 +139,8 @@ public final class VmEngine {
   public volatile String job;
 
   public volatile boolean importing, ksuBusy, perfBusy, benchBusy, m1Busy;
+  /** 「Settings 复现并抓崩溃」在虚拟机里跑着 */
+  public volatile boolean sceneBusy;
   public volatile String smoothLabel;
   public final StringBuilder benchLog = new StringBuilder();
 
@@ -362,8 +365,17 @@ public final class VmEngine {
   public static final long DIGEST_TAIL_BYTES = 40L << 20;
   private static final int MAX_BOOT_DIGESTS = 10;
   /** 摘要里之后要插的段落（M0 对比、画面窗口、宿主状态）留的字数；真超了由 LogDigest.fit 去掉「最后 N 行」前面的旧行 */
-  private static final int DIGEST_RESERVE = 7000;
+  private static final int DIGEST_RESERVE = LogDigest.MAX_CHARS / 2 - LogDigest.SCENE_BUDGET - 200;
+  /** 现场段（LogDigest.Scene）：控制台里收进缓冲、不写 last.log，摘要里按 LogDigest.SCENE_BUDGET 放最前面 */
+  private final LogDigest.Scene scene = new LogDigest.Scene();
+  private volatile String sceneVm;
+  /** 每次开始 / 结束 / 作废一次手动抓取就加一（看门狗靠它认出自己等的那次已经过去了）；几个线程都会改，所以用原子的 */
+  private final AtomicInteger sceneSeq = new AtomicInteger();
+  private static final String SCENE_ASSET = "vmscene.sh";
   private final Object digestLock = new Object();
+  /** 开机后存的那份摘要和它属于哪个虚拟机进程（digestLock 保护）：晚一点那次要换掉早的那份 */
+  private File lastDigest;
+  private Process lastDigestOwner;
 
   /** 正在跑（或刚跑过）的那台的诊断摘要。要读日志文件，别在界面线程调。 */
   public String digestNow() {
@@ -375,11 +387,15 @@ public final class VmEngine {
     VmConfig cur = current;
     boolean mine = c != null && cur != null && cur.id.equals(c.id);
     if (mine) flushLogFile();
+    // 这里写「内核用户态」（seccomp / cohost=…），不写「安全模式」：那是运行模式的名字，两个说法放一起容易看混
     String dev = deviceLine() + (c != null ? "，虚拟机 " + c.id : "")
-        + (c != null && bootModeLabel != null && c.id.equals(bootModeVm) ? "，" + bootModeLabel : "");
+        + (c != null && bootModeLabel != null && c.id.equals(bootModeVm) ? "，" + RunMode.userModeHeader(bootTag) : "");
+    // 现场（自动诊断 + 「Settings 复现并抓崩溃」收到的）放最前面；没抓过就不放
+    String sc = c != null && c.id.equals(sceneVm) ? scene.section(LogDigest.SCENE_BUDGET) : null;
+    int reserve = DIGEST_RESERVE + (sc != null ? sc.length() : 0);
     File last = c != null ? new File(c.logs(), "last.log") : null;
-    String d = last != null && last.length() > 0 ? LogDigest.digest(last, DIGEST_TAIL_BYTES, dev, ERR_LINE, DIGEST_RESERVE)
-        : LogDigest.digest(mine ? lines() : new ArrayList<String>(), dev, ERR_LINE, DIGEST_RESERVE);
+    String d = last != null && last.length() > 0 ? LogDigest.digest(last, DIGEST_TAIL_BYTES, dev, ERR_LINE, reserve)
+        : LogDigest.digest(mine ? lines() : new ArrayList<String>(), dev, ERR_LINE, reserve);
     d = withWindowTimeline(d);
     String hw = HostWatch.section();
     if (hw != null) {
@@ -391,6 +407,7 @@ public final class VmEngine {
       int at = d.indexOf("==里程碑==");
       d = at < 0 ? d + "\n" + m0 : d.substring(0, at) + m0 + d.substring(at);
     }
+    d = LogDigest.insertTop(d, sc);
     return LogDigest.fit(d);
   }
 
@@ -466,13 +483,26 @@ public final class VmEngine {
 
   /** 开机结束（开完了，或者虚拟机自己退出了）：存一份诊断摘要到 logs/boot-时间.txt，最多留 10 份。在后台线程调。 */
   private void saveBootDigest(VmConfig c) {
+    saveBootDigest(c, null, false);
+  }
+
+  /**
+   * replace = true（开机后约 100 秒那次，这时第二次自动诊断的「现场」收完了）：把同一台虚拟机（owner）早先存的那份换掉，历史里不留两份差不多的。
+   * 最早那份（开机后 20 秒）留着当兜底：虚拟机在 100 秒之前就退出，还是有一份。
+   */
+  private void saveBootDigest(VmConfig c, Process owner, boolean replace) {
     synchronized (digestLock) {
       try {
         String text = digestNow(c);
         String name = "boot-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new java.util.Date()) + ".txt";
-        try (OutputStream os = new FileOutputStream(new File(c.logs(), name))) {
+        File out = new File(c.logs(), name);
+        try (OutputStream os = new FileOutputStream(out)) {
           os.write(text.getBytes(StandardCharsets.UTF_8));
         }
+        File prev = lastDigest;
+        if (replace && owner != null && prev != null && lastDigestOwner == owner && !prev.equals(out)) prev.delete();
+        lastDigest = out;
+        lastDigestOwner = owner;
         File[] fs = c.logs().listFiles((d, n) -> n.startsWith("boot-") && n.endsWith(".txt"));
         if (fs != null && fs.length > MAX_BOOT_DIGESTS) {
           Arrays.sort(fs, (a, b) -> a.getName().compareTo(b.getName()));
@@ -752,6 +782,11 @@ public final class VmEngine {
       if (importing) importDone("导入 APK：虚拟机已停止，没装完");
       if (ksuBusy) ksuDone("KSU：虚拟机已停止");
       perfBusy = false;
+      if (sceneBusy) {
+        scene.abort();
+        sceneBusy = false;
+        sceneSeq.incrementAndGet();
+      }
       abortPlan("测速：虚拟机停了，两种模式对比没做完");
       busy = false;
       if (stopping) setStatus("已关机", IDLE);
@@ -997,7 +1032,9 @@ public final class VmEngine {
     if (store.prefs().getBoolean("cohostTest", false)) cmd.addAll(Arrays.asList(COHOST_TEST_ARGS.split(" ")));
     // 运行模式：安全模式什么都不加；同址模式补 kimage/cohost_layout/cohost，附加内核参数里写了的 key 不补
     List<String> ex = Arrays.asList(extraArgs().split("\\s+"));
+    int n0 = cmd.size();
     RunMode.inject(bootMode, cmd, ex);
+    List<String> injected = new ArrayList<>(cmd.subList(n0, cmd.size()));
     // 内核默认把 stub 写进 memfd 再 exec；有的系统（例如更新后的 Android 16）会拒绝 exec memfd，
     // 日志里就是「stub is gone」。stub 的副本随 APK 装在原生库目录，内核直接从文件 exec 它，两边都能走。
     // 想退回 memfd 方式：在「附加内核参数」里写 stub_exe=memfd（这个词只给 App 看，不会传给内核）
@@ -1022,6 +1059,15 @@ public final class VmEngine {
     String modeLine = "运行模式：" + bootModeLabel + "，" + Math.max(1, Math.min(c.cpus, VmStore.KERNEL_MAX_CPUS)) + " 核" + (note != null ? note : "");
     writeLog(modeLine);
     post(modeLine);
+    // 实际生效的附加内核参数：用户写的 + 运行模式补的（诊断摘要放在运行模式后面）
+    String xs = extraArgs().trim();
+    String exLine = "附加内核参数：" + (xs.isEmpty() ? "（无）" : xs) + (injected.isEmpty() ? "" : "；运行模式补的：" + TextUtils.join(" ", injected));
+    writeLog(exLine);
+    post(exLine);
+    scene.clear();  // 新的一次开机，上一次的现场作废
+    sceneVm = c.id;
+    sceneBusy = false;
+    sceneSeq.incrementAndGet();
     if (co && !stubExe.isFile()) post("注意：APK 里没有 libstubexe.so，同址模式在新系统上可能起不来（stub is gone）");
     if (co && gfxSock == null) post("注意：渲染器没起来，开机会卡在开机动画");
     String bootLine = "启动：" + TextUtils.join(" ", cmd.subList(1, cmd.size())).replace(dir.getPath() + "/", "")
@@ -1067,6 +1113,10 @@ public final class VmEngine {
       while ((line = r.readLine()) != null) {
         double s = (System.nanoTime() - t0) / 1e9;
         String l = String.format(Locale.ROOT, "[%6.1f] %s", s, line);
+        if (checkScene(line)) {  // 现场的输出收进缓冲，不写 last.log（界面上照常显示）
+          post(l);
+          continue;
+        }
         writeLog(l);
         checkStage(c, line, s);
         Runnable go = swipeStart;
@@ -1136,15 +1186,24 @@ public final class VmEngine {
           ui.post(() -> {
             for (Listener l : listeners) l.onBooted(c);
           });
+          final Process bootedVm = vm;
           ui.postDelayed(this::autoDiagnose, 5000);
+          // 再来一次：第一次那会儿 logd 里的东西可能还没出来，也方便对照（有别的操作在跑就算了，免得抢 CPU、扰乱它们的输出）
+          ui.postDelayed(() -> {
+            if (vm == bootedVm && bootedVm != null && !stopping && !sceneBusy && !perfBusy && !ksuBusy && !importing) autoDiagnose(false);
+          }, 55000);
           ui.postDelayed(this::netDiagnose, 30000);
           planBooted();
-          // 开完机：等自动诊断的结果进了日志，在后台存一份诊断摘要进「历史」
-          final Process bootedVm = vm;
+          // 开完机：等自动诊断的结果进了日志，在后台存一份诊断摘要进「历史」；第二次自动诊断（+55 秒）收完后再存一次换掉它，
+          // 这样历史里那份带着完整的「现场」（VINTF 原因、焦点），而不是只有第一次没收完的
           ui.postDelayed(() -> {
             if (vm != bootedVm || bootedVm == null || stopping || stage < DONE) return;
-            new Thread(() -> saveBootDigest(c), "boot-digest").start();
+            new Thread(() -> saveBootDigest(c, bootedVm, false), "boot-digest").start();
           }, 20000);
+          ui.postDelayed(() -> {
+            if (vm != bootedVm || bootedVm == null || stopping || stage < DONE) return;
+            new Thread(() -> saveBootDigest(c, bootedVm, true), "boot-digest").start();
+          }, 100000);
         } else {
           setStatus("启动中", WORK);
         }
@@ -1230,16 +1289,131 @@ public final class VmEngine {
     lastCpuAt = now;
   }
 
-  /** zygote 被杀时自动往控制台敲命令把原因打出来，分享的日志里直接带着 Java 层的崩溃堆栈 */
+  /** zygote 被杀时、开完机 5 秒后（和约一分钟后再一次）自动往控制台敲命令，分享的日志里直接带着 Java 层的崩溃堆栈和 VINTF 报的原因 */
   private void autoDiagnose() {
-    send("echo ==自动诊断==; uname -r; getprop sys.boot_completed; "
-        + "echo 崩溃次数：$(logcat -d -b crash | grep -c \"Process: \"); "
-        + "logcat -d -b crash -v brief | grep -E \"Abort message|>>> |#0[0-9] \" | tail -24; "
-        + "echo 启动镜像：; logcat -d | grep -E \"Could not create image space|imageless|Failed to mmap at expected\" | cut -c1-200 | head -4; "
-        + "echo 开机动画结束：$(getprop service.bootanim.exit); ls /dev/input; "
-        + "logcat -d -b main,system -v brief | grep -E \"^[EF]/\" "
-        + "| grep -vE \"E/ashmem|GenerationRegistry|lcd_density|RenderEngineType\" | tail -40; "
-        + "echo ==自动诊断结束==");
+    autoDiagnose(true);
+  }
+
+  /**
+   * 控制台是交互的 mksh：每一行它都在读到的时候才回显，所以分开发的多行，后一行的回显会混进前一条命令的输出里（行长超过 60 列左右还会
+   * 重画，回显更乱）。「现场」那几段因此整个包在一个 { … } 里发：mksh 把整块读完、回显完才开始跑，回显都在「现场开始」之前。
+   * 分段的标记用 $(echo …) 拼，回显的命令行本身不会匹配到；LogDigest.Scene.feed 对漏进来的回显也有兜底（带 $( 或 grep - 的行不收）。
+   * full = false（第二次）只跑「现场」那几段，不再重复前面几项。
+   */
+  private void autoDiagnose(boolean full) {
+    List<String> c = new ArrayList<>();
+    c.add("K(){ logcat -d -b crash 2>&1; }; P(){ echo $1=$(getprop $1); }");
+    c.add("S(){ echo ==现场$(echo :$1)==; }");
+    if (full) {
+      c.add("echo ==自动诊断==; uname -r; getprop sys.boot_completed");
+      c.add("echo 崩溃次数：$(K|grep -c \"Process: \")，缓冲行数 $(K|grep -c .)");
+      c.add("logcat -d -b crash -v brief|grep -E \"Abort message|>>> |#0[0-9] \"|tail -24");
+      c.add("I=\"Could not create image space|imageless|Failed to mmap at expected\"");
+      c.add("echo 启动镜像：; logcat -d|grep -E \"$I\"|cut -c1-200|head -4");
+      c.add("echo 开机动画结束：$(getprop service.bootanim.exit); ls /dev/input");
+      c.add("X=\"E/ashmem|GenerationRegistry|lcd_density|RenderEngineType\"");
+      c.add("logcat -d -b main,system -v brief|grep -E \"^[EF]/\"|grep -vE \"$X\"|tail -40");
+      c.add("echo ==自动诊断结束==");
+    }
+    // 现场 1：VINTF 报了什么（error=1 是兼容性不过，-19 是读不到运行时信息）
+    List<String> sc = new ArrayList<>();
+    sc.add("echo ==现场$(echo 开始)==");
+    sc.add("V='Vendor interface is incompatible|Build fingerprint is not consistent'");
+    sc.add("V=\"$V|VintfObject|verifyWithoutAvb|UIDs on the system|No kernel entry\"");
+    sc.add("V=\"$V|Kernel version mismatch|incompatible with kernel|HALs incompatible\"");
+    sc.add("S vintf");
+    sc.add("logcat -d -b main,system -v threadtime|grep -E \"$V\"|cut -c1-420|head -12");
+    // 现场 2：内核版本、属性、config.gz、sepolicy 版本
+    sc.add("S meta");
+    sc.add("uname -r; P ro.build.type; P ro.treble.enabled; P ro.boot.logcat");
+    sc.add("P sys.boot_completed; P ro.build.fingerprint");
+    sc.add("ls -l /proc/config.gz; echo policyvers=$(cat /sys/fs/selinux/policyvers)");
+    sc.add("echo getenforce=$(getenforce)");
+    // 现场 3：谁有焦点（TYPE_SYSTEM_ERROR 的「Android System」窗口就是那个对话框）
+    sc.add("S focus");
+    // 模式串拆开写：回显的命令行里不能出现「CurrentFocus」「Android System」，不然焦点那一段永远像是有系统错误对话框
+    sc.add("F=\"Current\"\"Focus|Focused\"\"App|Android\"\" System\"");
+    sc.add("timeout 20 dumpsys window|grep -E \"$F\"|head -5");
+    // 现场 4：崩溃计数要分清「0 个」和「logcat 没读出来」
+    sc.add("S crashcount");
+    sc.add("echo crash缓冲行数=$(K|grep -c .) Process行数=$(K|grep -c \"Process: \")");
+    sc.add("logcat -g -b main|head -3; P init.svc.logd");
+    sc.add("echo ==现场$(echo 结束)==");
+    send(TextUtils.join("\n", c) + "\n{\n" + TextUtils.join("\n", sc) + "\n}");
+  }
+
+  // ---- Settings 复现并抓崩溃（开发者选项里的一行）：脚本 assets/vmscene.sh 经共享目录放进虚拟机跑，输出收进「现场」----
+
+  /** 控制台的一行是不是现场的输出（是就已经收进缓冲）；手动那次的结束标记到了就收尾 */
+  private boolean checkScene(String line) {
+    int seq = scene.endSeq();
+    boolean mine = scene.feed(line);
+    if (mine && scene.endSeq() != seq && sceneBusy && LogDigest.Scene.TAG_MANUAL.equals(scene.endTag())) {
+      sceneBusy = false;
+      sceneSeq.incrementAndGet();
+      String msg = "Settings 复现：抓完了，结果在诊断摘要最前面的「现场」一段（日志页上方「复制摘要」）";
+      writeLog(msg);
+      post(msg);
+      toast("抓完了，复制诊断摘要就带着");
+      changed();
+    }
+    return mine;
+  }
+
+  /** 开始抓；没开始（没开完机、有别的活）返回 false，已经弹过提示 */
+  public boolean sceneRun() {
+    if (!booted()) {
+      toast("等安卓启动完成再抓");
+      return false;
+    }
+    if (stopping || shuttingDown) {
+      toast("虚拟机正在关机，不抓了");
+      return false;
+    }
+    if (sceneBusy || perfBusy || ksuBusy || importing) {
+      toast("有别的操作在进行，等它结束");
+      return false;
+    }
+    if (rebootReqAt != 0 && SystemClock.elapsedRealtime() - rebootReqAt < 90000) {
+      toast("虚拟机正在重启，等它开完机再抓");
+      return false;
+    }
+    sceneBusy = true;
+    final int seq = sceneSeq.incrementAndGet();
+    changed();
+    String msg = "Settings 复现并抓崩溃：开 Settings、再开时钟对照，然后抓日志，通常 1 到 3 分钟，这期间别操作虚拟机";
+    writeLog(msg);
+    post(msg);
+    new Thread(() -> {
+      try {
+        File dst = new File(shareDir(), SCENE_ASSET);
+        BootLoader.copyAsset(ctx, SCENE_ASSET, dst);
+        dst.setReadable(true, false);
+      } catch (IOException e) {
+        if (sceneSeq.get() == seq) {
+          sceneBusy = false;
+          post("Settings 复现：准备脚本失败（" + e.getMessage() + "）");
+          changed();
+        }
+        return;
+      }
+      if (!sceneBusy || sceneSeq.get() != seq) return;
+      // 一行发完（挂载的判断和导入 APK、测速一样用 MOUNT_SHARE）；这一行的回显在脚本开始跑之前就打完了，不会混进现场
+      send("su 0 sh -c '" + MOUNT_SHARE + "sh /mnt/vmshare/" + SCENE_ASSET + "'");
+      ui.postDelayed(() -> {
+        if (sceneBusy && sceneSeq.get() == seq) {
+          scene.abort();
+          sceneBusy = false;
+          sceneSeq.incrementAndGet();
+          String m = "Settings 复现：5 分钟没等到结束标记，已收到的放进了摘要（标了「没收完」）";
+          writeLog(m);
+          post(m);
+          toast(m);
+          changed();
+        }
+      }, 300000);  // 脚本自己超过 150 秒就不再开新的一段，最坏约 200 秒
+    }, "scene").start();
+    return true;
   }
 
   /**
@@ -1253,6 +1427,11 @@ public final class VmEngine {
           + "settings put global captive_portal_other_fallback_urls http://connectivitycheck.gstatic.cn/generate_204' </dev/null >/dev/null 2>&1 &";
 
   public void netDiagnose() {
+    // 抓现场的两三分钟里别往控制台敲东西：命令的回显和输出会混进正在收的那一段
+    if (sceneBusy) {
+      toast("正在抓现场，等它结束再做网络诊断");
+      return;
+    }
     send("echo ==网络诊断==; ip -4 addr show eth1 | grep inet; "
         + "dumpsys connectivity | grep -E \"Active default network\"; "
         + "dumpsys connectivity 2>/dev/null | grep -m1 \"NetworkAgentInfo{\" | grep -oE \"Capabilities: [A-Z_&]*\"; "
@@ -1352,8 +1531,8 @@ public final class VmEngine {
       toast("等安卓启动完成再导入");
       return;
     }
-    if (importing) {
-      toast("上一个还在安装");
+    if (importing || sceneBusy) {
+      toast(importing ? "上一个还在安装" : "正在抓 Settings 崩溃现场，等它结束");
       return;
     }
     String name = displayName(uri);
@@ -1479,8 +1658,8 @@ public final class VmEngine {
       toast("等安卓启动完成");
       return false;
     }
-    if (ksuBusy) {
-      toast("上一个 KernelSU 操作还没完");
+    if (ksuBusy || sceneBusy) {
+      toast(ksuBusy ? "上一个 KernelSU 操作还没完" : "正在抓 Settings 崩溃现场，等它结束");
       return false;
     }
     return true;
@@ -1652,7 +1831,7 @@ public final class VmEngine {
       toast("等安卓启动完成再测");
       return false;
     }
-    if (perfBusy || ksuBusy || importing) {
+    if (perfBusy || ksuBusy || importing || sceneBusy) {
       toast("有别的操作在进行，等它结束");
       return false;
     }
@@ -1865,7 +2044,7 @@ public final class VmEngine {
       toast("两种模式对比正在进行");
       return;
     }
-    if (perfBusy || ksuBusy || importing) {
+    if (perfBusy || ksuBusy || importing || sceneBusy) {
       toast("有别的操作在进行，等它结束");
       return;
     }

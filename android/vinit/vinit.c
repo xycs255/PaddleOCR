@@ -8,6 +8,7 @@
 //   2. 在新根里准备 /dev（tmpfs + 必需的设备节点）、/proc、/sys、selinuxfs、/mnt 等——和 AOSP 的 FirstStageMain 一致
 //   3. 用我们的 fstab 替换 vendor 里的（原版 /data 要「元数据加密」，需要主线内核没有的 dm-default-key）；
 //      命令行里的 vm.prop.<名字>=<值> 追加到 vendor 的 build.prop
+//      另外给 VINTF 补内核条目，让系统不弹「设备出现内部问题」（命令行 vm.vintf_kernel=0 关掉，见 vintf_cover_matrix）
 //   4. 控制台总是启动（user 版 GSI 的 init.rc 只在 debuggable 时启动）；没有 /system/xbin/su 时
 //      控制台以 root 运行，并在 mkshrc 末尾加一个 su 函数（只在这个控制台里定义），让 App 发的「su 0 …」照常工作
 //   5. 切换根目录，清空环境变量，exec /system/bin/init selinux_setup
@@ -30,10 +31,16 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef NEWROOT   // 离线测试（vintf-test.sh）用 -DNEWROOT 换成临时目录
 #define NEWROOT "/newroot"
+#endif
+#ifndef CMDLINE_PATH   // 离线测试也可以换成临时文件
+#define CMDLINE_PATH "/proc/cmdline"
+#endif
 #define UBD_MAJOR 98
 
 static void say(const char *fmt, ...) {
@@ -75,7 +82,7 @@ static void node(const char *path, mode_t mode, int maj, int min) {
 // 读内核命令行里 key= 的值；out 为 NULL 时只看有没有这个参数（只写 key 的开关也算）
 static int cmdline_get(const char *key, char *out, size_t sz) {
     char buf[4096];
-    int fd = open("/proc/cmdline", O_RDONLY);
+    int fd = open(CMDLINE_PATH, O_RDONLY);
     if (fd < 0) return 0;
     ssize_t n = read(fd, buf, sizeof buf - 1);
     close(fd);
@@ -222,21 +229,12 @@ static void disable_service(const char *rc, const char *service) {
     say("禁用服务 %s", service);
 }
 
-// 把某个 .rc 文件里的一段文字换掉（拷到 tmpfs 改好再绑定，镜像不改）
-// 从 VINTF 清单里删掉名字含 |needle| 的整段 <hal>…</hal>，删完绑定盖住原文件
-static void strip_hals(const char *path, const char *copy, const char *needle) {
-    char src[256], dst[256];
-    snprintf(src, sizeof src, NEWROOT "%s", path);
-    snprintf(dst, sizeof dst, NEWROOT "/debug_ramdisk/%s", copy);
-    static char buf[256 * 1024], out[256 * 1024];
-    int fd = open(src, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) { say("没有 %s，跳过修改", path); return; }
-    ssize_t n = read(fd, buf, sizeof buf - 1);
-    close(fd);
-    if (n <= 0 || n >= (ssize_t)sizeof buf - 1) { say("读不了 %s", path); return; }
-    buf[n] = 0;
-    char *p = buf, *o = out;
-    int removed = 0;
+// 从 VINTF 清单文本 |in|（以 0 结尾；处理中会临时改写再还原，所以要可写）里删掉名字含 |needle| 的整段
+// <hal>…</hal>，结果写进 |out|（容量至少 strlen(in)+1），返回结果长度，*removed 是删掉的段数。
+// 纯文本处理，不碰文件（离线测试 vintf-test.sh 直接调它）
+static size_t hals_strip(char *in, char *out, const char *needle, int *removed) {
+    char *p = in, *o = out;
+    *removed = 0;
     for (;;) {
         char *h = strstr(p, "<hal");
         char *e = h ? strstr(h, "</hal>") : NULL;
@@ -252,7 +250,7 @@ static void strip_hals(const char *path, const char *copy, const char *needle) {
             while (ls > p && (ls[-1] == ' ' || ls[-1] == '\t')) ls--;
             memcpy(o, p, ls - p); o += ls - p;
             if (*e == '\n') e++;
-            removed++;
+            (*removed)++;
         } else {
             memcpy(o, p, e - p); o += e - p;
         }
@@ -260,14 +258,234 @@ static void strip_hals(const char *path, const char *copy, const char *needle) {
     }
     size_t tail = strlen(p);
     memcpy(o, p, tail); o += tail;
-    if (!removed) { say("%s 里没有 %s", path, needle); return; }
-    int w = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (w < 0 || write(w, out, o - out) < 0) die("写 %s", dst);
-    close(w);
-    if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
-    say("%s：去掉 %d 个 %s", path, removed, needle);
+    *o = 0;
+    return o - out;
 }
 
+// ---- VINTF 内核条目补丁 ----
+// 安卓 14 的 Build.isBuildConsistent() 用 libvintf 比对「运行时信息」和框架兼容矩阵；矩阵里 <kernel> 条目只有
+// 5.10 / 5.15（等级 7）和 5.15 / 6.1（等级 8），我们的 7.2.x 内核找不到同 主.次 版本的条目，比对失败，
+// system_server 开机后弹「设备出现内部问题」。真正的修法是内核发行号带 -mainline（libvintf 就整段跳过内核比对），
+// 需要重编内核；这里是不重编内核的备选（没在真机上验证）：给 target-level 对应的那份框架矩阵加一条
+// 不要求任何内核配置的 <kernel version="7.2.0" level="N"/>，再让设备清单带上 <kernel target-level="N"/>。
+// 依据 libvintf.so 反汇编：内核等级取设备清单的 <kernel target-level>，没写就取清单根的 target-level（>=5）；
+// 只有「来源矩阵等级 == 内核等级」的 <kernel> 条目参与匹配，所以只改等级 N 那一份矩阵；
+// 条目没有 <config>/<conditions>，匹配后没有配置要求，次版本号 0 <= 实际的 99。
+// 命令行 vm.vintf_kernel=0 关掉这个补丁；内核发行号带 -mainline（真正的修法落地后）时也自动不补。
+// 所有失败都只记一行日志然后跳过，不影响开机。
+// 补丁只用于 target-level >= VINTF_MIN_LEVEL（反汇编读的是这个范围，更老的镜像没分析过，不碰）。
+#define VINTF_MIN_LEVEL 6
+
+// 在 XML 文本里找第一个不在注释里的 <name 元素（后面紧跟空白、/ 或 >），没有返回 NULL
+static const char *xml_elem(const char *s, const char *name) {
+    size_t nl = strlen(name);
+    while (*s) {
+        if (!strncmp(s, "<!--", 4)) {
+            const char *e = strstr(s + 4, "-->");
+            if (!e) return NULL;
+            s = e + 3;
+            continue;
+        }
+        if (s[0] == '<' && !strncmp(s + 1, name, nl) && s[1 + nl] && strchr(" \t\r\n/>", s[1 + nl])) return s;
+        s++;
+    }
+    return NULL;
+}
+
+// 起始标签（到第一个 '>' 为止）里 key="…" 的值的起点，没有返回 NULL
+static const char *tag_attr(const char *tag, const char *key) {
+    const char *end = strchr(tag, '>');
+    char pat[48];
+    int pl = snprintf(pat, sizeof pat, " %s=\"", key);
+    if (!end || pl <= 0 || pl >= (int)sizeof pat) return NULL;
+    for (const char *p = tag; p + pl < end; p++)
+        if (!strncmp(p, pat, pl)) return p + pl;
+    return NULL;
+}
+
+// 起始标签里 key="N" 的整数值（0~99），没有或不是数字返回 -1
+static int tag_int(const char *tag, const char *key) {
+    const char *v = tag_attr(tag, key);
+    char *e;
+    if (!v) return -1;
+    long x = strtol(v, &e, 10);
+    return (e == v || *e != '"' || x < 0 || x > 99) ? -1 : (int)x;
+}
+
+// 起始标签里有没有 key="val"
+static int tag_has(const char *tag, const char *key, const char *val) {
+    const char *v = tag_attr(tag, key);
+    size_t vl = strlen(val);
+    return v && !strncmp(v, val, vl) && v[vl] == '"';
+}
+
+// 在 buf（现有 *n 字节，容量 cap）的 at 位置所在行的行首插入一整行 line（带换行）。
+// at 必须是该行第一个非空白字符；放不下或者不在行首返回 0，成功返回 1
+static int insert_line_before(char *buf, size_t *n, size_t cap, const char *at, const char *line) {
+    const char *ls = at;
+    while (ls > buf && (ls[-1] == ' ' || ls[-1] == '\t')) ls--;
+    if (ls > buf && ls[-1] != '\n') return 0;
+    size_t head = ls - buf, add = strlen(line);
+    if (*n + add + 1 > cap) return 0;
+    memmove(buf + head + add, buf + head, *n - head + 1);
+    memcpy(buf + head, line, add);
+    *n += add;
+    return 1;
+}
+
+// 设备清单：根标签 <manifest> 的 target-level，读不到 -1
+static int manifest_target_level(const char *xml) {
+    const char *m = xml_elem(xml, "manifest");
+    return m ? tag_int(m, "target-level") : -1;
+}
+
+// 设备清单：没有 <kernel> 元素时在 </manifest> 前加 <kernel target-level="level"/>。
+// 返回 1 加了，0 已经有 <kernel>（不动），-1 做不了（格式不对或放不下）
+static int manifest_add_kernel(char *buf, size_t *n, size_t cap, int level) {
+    if (xml_elem(buf, "kernel")) return 0;
+    const char *close = NULL;
+    for (const char *p = buf; (p = strstr(p, "</manifest>")); p++) close = p;
+    if (!close) return -1;
+    char line[64];
+    snprintf(line, sizeof line, "    <kernel target-level=\"%d\"/>\n", level);
+    return insert_line_before(buf, n, cap, close, line) ? 1 : -1;
+}
+
+// 框架矩阵：在第一个 <kernel version=…> 前加 <kernel version="ver" level="level"/>（ver 形如 "A.B.0"）。
+// 要求根标签是 type="framework" 且 level 等于 level、文件里已经有 <kernel version=…>（当作定位点）；
+// 已经有同 主.次 版本（A.B.）的条目就不加：libvintf 对同一 主.次 + 等级的两个条目会报冲突，整份矩阵都加载失败。
+// 返回 1 加了，0 已经有，-1 不像预期的矩阵（不动）
+static int matrix_add_kernel(char *buf, size_t *n, size_t cap, const char *ver, int level) {
+    const char *dot = strrchr(ver, '.');
+    if (!dot) return -1;
+    size_t pl = dot - ver + 1;   // "A.B." 的长度
+    const char *root = xml_elem(buf, "compatibility-matrix");
+    if (!root || !tag_has(root, "type", "framework") || tag_int(root, "level") != level) return -1;
+    const char *first = NULL;
+    for (const char *k = xml_elem(buf, "kernel"); k; k = xml_elem(k + 1, "kernel")) {
+        const char *v = tag_attr(k, "version");
+        if (!v) continue;   // 不是 <kernel version=…> 的写法，不当定位点
+        if (!strncmp(v, ver, pl)) return 0;
+        if (!first) first = k;
+    }
+    if (!first) return -1;
+    char line[96];
+    snprintf(line, sizeof line, "    <kernel version=\"%s\" level=\"%d\"/>\n", ver, level);
+    return insert_line_before(buf, n, cap, first, line) ? 1 : -1;
+}
+
+// uname 的发行号 "7.2.99-rc4-…" → 矩阵里的最小版本 "7.2.0"
+static int kernel_min_ver(const char *release, char *ver, size_t sz) {
+    int a, b;
+    if (sscanf(release, "%d.%d", &a, &b) != 2 || a <= 0 || b < 0) return 0;
+    return snprintf(ver, sz, "%d.%d.0", a, b) < (int)sz;
+}
+
+// 发行号以 -mainline 结尾或含 -mainline-：libvintf 整段跳过内核比对（kernelReleaseIsMainline）
+static int kernel_is_mainline(const char *release) {
+    size_t n = strlen(release), ml = strlen("-mainline");
+    return (n >= ml && !strcmp(release + n - ml, "-mainline")) || strstr(release, "-mainline-") != NULL;
+}
+
+// 要不要补 VINTF 内核条目：默认开；命令行 vm.vintf_kernel=0（或 off）或内核发行号带 -mainline 时关
+static int vintf_kernel_on(void) {
+    char v[16];
+    struct utsname u;
+    if (cmdline_get("vm.vintf_kernel", v, sizeof v) && (!strcmp(v, "0") || !strcmp(v, "off"))) {
+        say("VINTF：命令行 vm.vintf_kernel=%s，不补内核条目", v);
+        return 0;
+    }
+    if (uname(&u) == 0 && kernel_is_mainline(u.release)) {
+        say("VINTF：内核发行号带 -mainline，libvintf 不比对内核，不补条目");
+        return 0;
+    }
+    return 1;
+}
+
+// 读文件进 buf（至少留 2 字节）。成功返回长度，失败返回 -1（没有）或 -2（读不了或太大）
+static ssize_t slurp(const char *path, char *buf, size_t cap) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t got = 0;
+    ssize_t r = 0;
+    while (got < cap - 1 && (r = read(fd, buf + got, cap - 1 - got)) > 0) got += r;
+    close(fd);
+    if (r < 0 || got == 0 || got >= cap - 1) return -2;
+    buf[got] = 0;
+    return got;
+}
+
+// 给 target-level 对应的框架矩阵 /system/etc/vintf/compatibility_matrix.<level>.xml 加内核条目（拷到 tmpfs 再绑定）。
+// 出任何问题都只记日志、不改任何东西
+static void vintf_cover_matrix(int level) {
+    static char buf[256 * 1024];
+    char path[96], src[128], dst[128], ver[32];
+    struct utsname u;
+    if (level < 0) { say("VINTF：厂商清单读不到 target-level，不补矩阵"); return; }
+    if (level < VINTF_MIN_LEVEL) { say("VINTF：target-level %d 低于 %d，不补矩阵", level, VINTF_MIN_LEVEL); return; }
+    if (uname(&u) < 0 || !kernel_min_ver(u.release, ver, sizeof ver)) { say("VINTF：认不出内核版本，不补矩阵"); return; }
+    snprintf(path, sizeof path, "/system/etc/vintf/compatibility_matrix.%d.xml", level);
+    snprintf(src, sizeof src, NEWROOT "%s", path);
+    snprintf(dst, sizeof dst, NEWROOT "/debug_ramdisk/compat-matrix.%d.xml", level);
+    ssize_t n = slurp(src, buf, sizeof buf - 128);   // 留出插入一行的余量
+    if (n < 0) { say(n == -1 ? "VINTF：没有 %s，不补矩阵" : "VINTF：读不了 %s，不补矩阵", path); return; }
+    size_t len = n;
+    int r = matrix_add_kernel(buf, &len, sizeof buf, ver, level);
+    if (r == 0) { say("VINTF：%s 已有同 主.次 版本（%s）的 <kernel>，不动", path, ver); return; }
+    if (r < 0) { say("VINTF：%s 不像预期的框架矩阵（等级 %d），不动", path, level); return; }
+    int e = 0;   // 失败时的 errno，每一步失败后马上存，免得被后面的调用盖掉
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (out < 0) e = errno;
+    else {
+        ssize_t w = write(out, buf, len);
+        if (w != (ssize_t)len) e = w < 0 ? errno : EIO;
+        close(out);
+    }
+    if (!e && mount(dst, src, NULL, MS_BIND, NULL) < 0) e = errno;
+    if (e) { say("VINTF：写或绑定 %s 失败（errno %d），不补矩阵", path, e); return; }
+    say("VINTF：%s 加了 <kernel version=\"%s\" level=\"%d\"/>（内核 %s）", path, ver, level, u.release);
+}
+
+// 从 VINTF 清单里删掉名字含 |needle| 的整段 <hal>…</hal>；|add_kernel| 非 0 时再补一个
+// <kernel target-level="N"/>（N 取清单自己的 target-level）。两处改动写成同一个副本，删完绑定盖住原文件。
+// 返回清单的 target-level（读不到 -1）
+static int strip_hals(const char *path, const char *copy, const char *needle, int add_kernel) {
+    char src[256], dst[256];
+    snprintf(src, sizeof src, NEWROOT "%s", path);
+    snprintf(dst, sizeof dst, NEWROOT "/debug_ramdisk/%s", copy);
+    static char buf[256 * 1024], out[256 * 1024];
+    int fd = open(src, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { say("没有 %s，跳过修改", path); return -1; }
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0 || n >= (ssize_t)sizeof buf - 1) { say("读不了 %s", path); return -1; }
+    buf[n] = 0;
+    int level = manifest_target_level(buf);
+    int removed = 0, added = 0;
+    size_t len = hals_strip(buf, out, needle, &removed);
+    if (add_kernel) {
+        if (level < 0) {
+            say("VINTF：%s 没有 target-level，不加 <kernel>", path);
+        } else if (level < VINTF_MIN_LEVEL) {
+            say("VINTF：%s 的 target-level %d 低于 %d，不加 <kernel>", path, level, VINTF_MIN_LEVEL);
+        } else {
+            int r = manifest_add_kernel(out, &len, sizeof out, level);
+            if (r < 0) say("VINTF：%s 不像预期的设备清单，不加 <kernel>", path);
+            else if (r == 0) say("VINTF：%s 已有 <kernel>，不动", path);
+            added = r > 0;
+        }
+    }
+    if (!removed && !added) { say("%s 里没有 %s", path, needle); return level; }
+    int w = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (w < 0 || write(w, out, len) < 0) die("写 %s", dst);
+    close(w);
+    if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
+    if (removed) say("%s：去掉 %d 个 %s", path, removed, needle);
+    if (added) say("VINTF：%s 加了 <kernel target-level=\"%d\"/>", path, level);
+    return level;
+}
+
+// 把某个 .rc 文件里的一段文字换掉（拷到 tmpfs 改好再绑定，镜像不改）
 static void replace_in_rc(const char *rc, const char *copy, const char *from, const char *to) {
     char src[256], dst[256];
     snprintf(src, sizeof src, NEWROOT "%s", rc);
@@ -440,7 +658,11 @@ int main(void) {
     // 基带 HAL 停掉以后，vendor 的 VINTF 清单里还声明着 IRadioModem/slot1 等 9 个基带接口。
     // 电话服务等声明过的服务会一直等（libbinder 每秒重问一次，servicemanager 每次都去拉起，init 每次都找不到），
     // v32 实测日志每秒刷 3 行、两个进程各被唤醒一次。删掉这些声明，电话服务一问就知道没有基带，不再等
-    strip_hals("/vendor/etc/vintf/manifest.xml", "vendor-manifest.xml", "android.hardware.radio");
+    // 同一份副本里再补 <kernel target-level>，并给框架矩阵补一条内核条目，让 libvintf 的内核比对过得去，
+    // 系统就不会开机弹「设备出现内部问题」（原因和做法见 vintf_cover_matrix 上面的注释；vm.vintf_kernel=0 关掉）
+    int vintf_k = vintf_kernel_on();
+    int tlevel = strip_hals("/vendor/etc/vintf/manifest.xml", "vendor-manifest.xml", "android.hardware.radio", vintf_k);
+    if (vintf_k) vintf_cover_matrix(tlevel);
     // 安卓 14 的 init.rc 在 post-fs-data 阶段写死 setprop sys.use_memfd false，会盖掉 build.prop 里的 true。
     // 不用 memfd 就得有 /dev/ashmem，主线内核没有，system_server 起传感器服务时 FMQ 建不出来直接崩
     replace_in_rc("/system/etc/init/hw/init.rc", "init.rc", "setprop sys.use_memfd false",

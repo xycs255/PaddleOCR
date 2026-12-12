@@ -73,6 +73,11 @@ public final class RunModeTest {
     eq(RunMode.wantsCohostAll(0, l("cohost=/cohost-hello")), false, "自检用的 cohost=/路径 不算整个安卓进同址");
     eq(RunMode.wantsCohostAll(1, l("cohost=/cohost-hello")), false, "同址选项被自检参数覆盖也不算");
 
+    // 摘要第一行的「内核用户态」不能用运行模式的名字
+    eq(RunMode.userModeHeader("seccomp"), "内核用户态：seccomp", "摘要头：seccomp");
+    eq(RunMode.userModeHeader("cohost=all"), "内核用户态：cohost=all", "摘要头：cohost");
+    eq(RunMode.userModeHeader("seccomp").contains("安全模式"), false, "摘要头里没有「安全模式」");
+
     if (fail == 0) System.out.println("RunModeTest: all passed");
     else System.exit(1);
   }

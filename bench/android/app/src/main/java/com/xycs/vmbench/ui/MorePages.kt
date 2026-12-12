@@ -448,9 +448,13 @@ fun DeveloperPage() {
         AppState.confirm("对比两种模式？", "先测一次现在的模式，再重启进另一个模式测一次，约 5 分钟，期间别操作（虚拟机里的应用会被关掉，/data 不动）。" +
           "测完运行模式选项还原成你原来选的，下次开机生效。", "开始") { e.perfBoth() }
       }
-      ArrowRow("网络诊断", "开机后看虚拟机的网卡和联网检测", icon = Ic.Info, enabled = e.booted()) {
+      ArrowRow("网络诊断", "开机后看虚拟机的网卡和联网检测", icon = Ic.Info, enabled = e.booted() && !e.sceneBusy) {
         e.netDiagnose()
         e.current?.let { AppState.go(Route.Log(it.id)) }
+      }
+      ArrowRow("Settings 复现并抓崩溃", if (e.sceneBusy) "抓着……通常 1 到 3 分钟，别操作虚拟机" else "开 Settings 和时钟、抓崩溃堆栈，结果在诊断摘要最前面",
+        icon = Ic.Info, enabled = e.booted() && !e.sceneBusy && !e.perfBusy) {
+        if (e.sceneRun()) e.current?.let { AppState.go(Route.Log(it.id)) }
       }
       ArrowRow("同址模式 M1", if (e.m1Busy) "测着……" else "入口往返耗时（不用开虚拟机）", icon = Ic.Chip, enabled = !e.m1Busy) { e.m1Run() }
       ArrowRow("同址模式 C0", "四个未知数的探路测试", icon = Ic.Chip, enabled = !e.m1Busy) { e.c0Run() }

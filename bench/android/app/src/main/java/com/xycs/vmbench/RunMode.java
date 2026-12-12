@@ -51,6 +51,14 @@ final class RunMode {
     return p.equals("all") ? "同址模式（cohost=all" + src + "）" : "自定义同址（cohost=" + p + src + "）";
   }
 
+  /**
+   * 诊断摘要第一行里写的「内核用户态」：tag 是 seccomp / cohost=…（VmEngine.bootTag）。
+   * 不叫「安全模式」：那是运行模式的名字（摘要里「运行模式：…」那一行），两个说法放一起容易看混。
+   */
+  static String userModeHeader(String tag) {
+    return "内核用户态：" + tag;
+  }
+
   /** 选了同址模式但附加内核参数里的 cohost= 改了结果，给一句说明；否则 null */
   static String overrideNote(int mode, List<String> cmd, List<String> extra) {
     if (mode != 1 || !hasKey(extra, "cohost") || "all".equals(policy(cmd))) return null;

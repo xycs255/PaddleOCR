@@ -1,0 +1,50 @@
+#!/bin/bash
+# vinit 的 VINTF 补丁离线测试：从本地镜像里取真实的 XML，跑 vinit.c 里的纯文本函数，检查结果。
+# 不启动虚拟机、不需要 NDK，只要 gcc、debugfs、xmllint（没有 xmllint 就用 python3 的 minidom）。
+#
+# 用法：vintf-test.sh [工作目录]      （默认 mktemp 一个；镜像目录用环境变量 IMG 改，默认 ../.work/img）
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+IMG="${IMG:-$HERE/../.work/img}"
+T="${1:-$(mktemp -d)}"
+mkdir -p "$T/real" "$T/out"
+
+# system 是 system-as-root，矩阵在 /system/etc/vintf；vendor 镜像的根就是 /vendor
+[ -s "$IMG/system.img" ] && [ -s "$IMG/vendor.img" ] || { echo "没有镜像：$IMG/system.img、vendor.img（用 IMG=… 指定目录）"; exit 2; }
+for n in 7 8 device; do
+    debugfs -R "dump /system/etc/vintf/compatibility_matrix.$n.xml $T/real/cm.$n.xml" "$IMG/system.img" 2>/dev/null
+done
+debugfs -R "dump /etc/vintf/manifest.xml $T/real/vendor-manifest.xml" "$IMG/vendor.img" 2>/dev/null
+[ -s "$T/real/cm.7.xml" ] && [ -s "$T/real/vendor-manifest.xml" ] || { echo "从镜像里取不到 XML：$IMG"; exit 2; }
+ls -l "$T/real"
+
+# NEWROOT 换成 /mnt（路径要短，vinit.c 里的缓冲区是按 /newroot 算的）：下面再跑一遍真正读写文件、绑定挂载的那部分。
+# 在 unshare -m 的独立挂载命名空间里，把临时目录绑到 /mnt 上，不影响主机
+R="$T/newroot"
+mkdir -p "$R/system/etc/vintf" "$R/vendor/etc/vintf" "$R/debug_ramdisk"
+cp "$T/real/cm.7.xml" "$R/system/etc/vintf/compatibility_matrix.7.xml"
+cp "$T/real/vendor-manifest.xml" "$R/vendor/etc/vintf/manifest.xml"
+# -Wno-return-type：vinit.c 的 main（这里改名成 vinit_main）末尾靠 die() 永不返回收尾，改名后 gcc 不再豁免它
+gcc -Wall -Wextra -Werror -Wno-return-type -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -DNEWROOT='"/mnt"' -o "$T/vintf-test" "$HERE/vintf-test.c"
+if unshare -m true 2>/dev/null; then
+    # 在这个命名空间里盖掉 /dev：vinit 的 say() 打不开 /dev/kmsg 就改打到标准输出，不会往主机内核日志里写
+    unshare -m sh -c 'mount --bind "$1" /mnt && mount -t tmpfs tmpfs /dev && shift && exec "$@"' sh "$R" \
+        "$T/vintf-test" "$T/real" "$T/out" "$R"
+else
+    echo "!!!! 没有 unshare -m 权限（要 root）：跳过读文件 / 绑定挂载 / 命令行开关那部分，只测了纯文本函数 !!!!" >&2
+    "$T/vintf-test" "$T/real" "$T/out"
+fi
+
+echo "== 格式检查（补丁后的文件必须是合法 XML）"
+for f in "$T/out/"*.xml; do
+    if command -v xmllint >/dev/null; then
+        xmllint --noout "$f"
+    else
+        python3 -I -c 'import sys, xml.dom.minidom as m; m.parse(sys.argv[1])' "$f"
+    fi
+    echo "  ok   $(basename "$f")"
+done
+echo "== 和原文件的差异"
+diff -u "$T/real/cm.7.xml" "$T/out/cm.7.patched.xml" | head -12 || true
+diff -u "$T/real/vendor-manifest.xml" "$T/out/manifest.patched.xml" | grep '^[-+]' | grep -v '^[-+][-+]' | head -40 || true
