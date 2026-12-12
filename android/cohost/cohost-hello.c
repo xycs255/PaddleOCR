@@ -1566,7 +1566,9 @@ static int po_tests(void)
  * the kernel process drops all of vmalloc space, a log behind or lapped,
  * and must keep what init_mm maps mapped (its CPU threads' stacks). "ipi"
  * (0063): another CPU, in the kernel process, reads a vmalloc page this
- * process's borrower just allocated, inside its IPI handler. Each
+ * process's borrower just allocated, inside its IPI handler. "hostbuf"
+ * (0065): the kernel hands the host a vmalloc buffer this process's
+ * borrower does not map, for a write and a read on a socket. Each
  * in a child of its own. Not co-hosted (or no such file): skipped.
  */
 static int kv_one(const char *path, const char *cmd, char *line, int len)
@@ -1677,7 +1679,7 @@ static int ts_child(const char *path, char *line, int len)
 
 static int kv_tests(void)
 {
-	static const char *const cmd[6] = { "lap", "tag", "kproc", "irqoff", "ipi", "tstart" };
+	static const char *const cmd[7] = { "lap", "tag", "kproc", "irqoff", "ipi", "tstart", "hostbuf" };
 	const char *dir = "/cohost-kv-proc";
 	char *res = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	char path[64];
@@ -1693,12 +1695,12 @@ static int kv_tests(void)
 		snprintf(path, sizeof(path), "%s/cohost-kvm-test", dir);
 	}
 	printf("cohost-hello: kvm:");
-	for (i = 0; i < 6; i++) {
+	for (i = 0; i < 7; i++) {
 		char *line = res + i * 768;
 		int st, e;
 		pid_t p;
 
-		if (i >= 3 && sysconf(_SC_NPROCESSORS_ONLN) < 2) {
+		if (i >= 3 && i <= 5 && sysconf(_SC_NPROCESSORS_ONLN) < 2) {
 			printf(" %s: one CPU, skipped;", cmd[i]);
 			continue;
 		}

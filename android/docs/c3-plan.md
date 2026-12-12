@@ -1273,6 +1273,30 @@ Not planned; found by R4.
   - Regression for 0063 and 0064 together (kernel 3875f4e8c9b0): build.sh glibc reapplied every patch, 28 warnings, none in the changed files; check-host-syscalls on the bionic-lkm build: 114 numbers, 0 not allowed or unknown, 0 waived (nanosleep and rt_sigprocmask were in use already); R1 (a) ncpus 2 186 s and ncpus 4 200 s: exit 42, 33 checks 0 failed, T3 static and dynamic 26 ok, kvm '6 run (ok)', 0 physmem mappers; cohost-stress (cohost_test=20): 2 ok of 2 (ncpus 2 464 s, ncpus 4 419 s; exit 42, C1.8b 0 lost).
   - Phone: the same race exists on a phone (more cores, but big.LITTLE and thermal throttling deschedule threads at will); the phone rounds so far ran few co-hosted threads. No phone-only check beyond the usual cohost-hello kvm item, which now includes 'ipi' and 'tstart'.
 
+### 0065-um-goldfish-pipe-host-io-on-kernel-memory-this-process-does-not-map (R4 fix, ~170 lines with its test)
+
+Not planned; found by R4 (the app crashes after boot_completed in runs f1 and f4).
+
+- Bug: kernel vmalloc space is mapped into a host process only where that process needs it. vmalloc() maps the pages in the process that calls it; every other process maps a page on its first fault there; a borrower drops pages again when it replays the unmap log (ranges others freed, or all of vmalloc space when it is too far behind or was lapped). Kernel code never notices, the next access faults the page back in. A host syscall does: given such a buffer it does not fault, it returns EFAULT.
+  - The goldfish pipe driver's gf_write() copied the caller's data into a kvmalloc() buffer of up to 256 KiB and sent it to the renderer from there. kvmalloc() falls back to vmalloc space once memory is fragmented. A replay that drops the buffer between the copy and the send (the sender sleeps while the socket is full) makes send() return EFAULT; gf_tx_full() took every error but EAGAIN for a dead connection and marked all pipes dead, without a message. From then on every write and every open of /dev/goldfish_pipe* fails with EIO.
+- Seen: R4 boots f1 and f4, 2 of 5 boots with app_process64 co-hosted, right after boot_completed.
+  - f4 (the first boot whose probe printed tombstones): surfaceflinger aborted in RenderEngine with 'Failed to create a valid texture. [720,32]' at guest 200 s, and every restart of it aborted with 'no suitable EGLConfig found, giving up' after 'Could not open '/dev/goldfish_pipe_dprctd': I/O error'. The renderer's socket was alive all along: the driver's rx counter kept advancing and the renderer logged nothing.
+  - f1: surfaceflinger survived, systemui (4 times) and launcher3 (3 times) died in turn.
+  - Both boots had unmap log entries (/proc/cohost kvm_head 1401 and 10115, replays 69 and 157): vmalloc buffers were being freed. The three boots without the crash (d1, f2, f3) had kvm_head 0, no vmalloc buffer freed in the whole boot.
+  - The driver did not record which error the host returned, so the Android crashes are tied to this bug by that evidence and by the test below, which gets the same EFAULT; the Android runs with the fix are the confirmation.
+- Fix:
+  - gfpipe_user_read() and gfpipe_user_write() (the host side of the driver) touch the buffer after an EFAULT, so each page faults and is mapped like any other kernel access, and try again, up to 64 times. /proc/gfpipe_stats counts the retries ('host I/O retried after EFAULT').
+  - gf_write() takes its buffer from kmalloc(), with a smaller chunk when a large one is not to be had (256 KiB, 64, 16, 4): physical memory is mapped in every host process, and no unmap log entry is made per write.
+  - A failed host write or read is logged before the pipes are marked dead ('goldfish_pipe: write to host failed: N'); c3-patterns.txt counts that line as FAIL.
+- Files: arch/um/drivers/goldfish_pipe_user.c, goldfish_pipe_kern.c, goldfish_pipe.h, arch/um/kernel/cohost_test.c; android/cohost/cohost-hello.c, android/tools/c3-patterns.txt
+- Test: /proc/cohost-kvm-test 'hostbuf' (cohost-hello kvm item 7, kh_run()). A work item, which runs in the kernel process, allocates two vmalloc buffers of 4 pages and fills one. The writer, a borrower that maps neither (checked with mincore), sends the first through a host socket pair with the driver's own I/O calls and receives it into the second.
+- Done: bench/uml/patches/0065-um-goldfish-pipe-host-io-on-kernel-memory-this-process-does-not-map.patch.
+  - Red (GF_EFAULT_TRIES 0, R1 (a) ncpus 2): 'hostbuf: 4 of 4 pages of each buffer not mapped here, sent 0 and received 0 of 16384 bytes (last call -14) ... (WRONG)', exit 43. Green: 'sent 16384 and received 16384 of 16384 bytes, 0 words wrong, 2 retries after EFAULT (ok)', '7 run (ok)', exit 42 (ncpus 2 and 4).
+  - A first version of the test let the borrower allocate the buffers itself and found all pages mapped: vmalloc() syncs the caller's process. That is why only a drop (or another process's buffer) shows the bug, and why most boots never met it.
+  - Tool change: c3-run.sh prints the retry counter ('gfefault'), c3-judge reports it.
+  - The same class elsewhere: any host syscall on vmalloc memory in a co-hosted kernel can fail this way. The other host I/O paths in this kernel use physical memory (ubd bios, skb data, kernel stacks, kmalloc buffers); the pipe driver's vsock transmit buffer and receive buffers are kvmalloc'ed and now covered by the retry. A new driver that hands vmalloc memory to the host needs the same retry.
+  - Phone: the phone kernel has the same driver and the same unmap log; the fix is needed there as soon as apps run co-hosted. No phone-only check beyond the cohost-hello kvm item.
+
 ### R4-app-process64-co-hosted (android/tools c3-run.sh and c3-judge.py; kernel fixes are 0063 and 0064)
 
 The R3 list plus /system/bin/app_process64: zygote, system_server and every app run co-hosted (13 of the 16 list entries). Cloud runs as in R3: ncpus 3, GFX=1 NIC=1 time_dilate=10, WAIT_PROP=sys.boot_completed=1 SETTLE=10, judged against a classic pair of the same kernel.

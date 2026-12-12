@@ -231,6 +231,8 @@ def parse(log, out, patfile, meta):
             s[k] = v.strip()[:200]
         elif k == "amev":
             s.setdefault(k, []).append(v[:200])
+        elif k == "gfefault":
+            s[k] = v.strip()
         elif k in ("crashlog", "errlog"):
             # R4：崩溃缓冲区不空时采样打出的 tombstone 摘要和 E 级日志，只报不判
             s.setdefault(k, []).append(v[:300])
@@ -715,6 +717,9 @@ def compare(run, refs):
                    + "".join(f"; ref {r['focus'] or '-'}" for r in refs if r.get("focus") is not None))
     for v in run.get("amev", []):
         rep.append(f"  am event: {v}")
+    if run.get("gfefault"):
+        rep.append(f"  goldfish pipe host I/O retried after EFAULT: {run['gfefault']}"
+                   + "".join(f"; ref {r['gfefault']}" for r in refs if r.get("gfefault")))
     for k in ("crashlog", "errlog"):
         for v in run.get(k, []):
             rep.append(f"  {k}: {v}")

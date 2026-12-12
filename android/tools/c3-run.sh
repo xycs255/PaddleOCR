@@ -115,6 +115,7 @@ name="run-$i"
 # 相关的属性。只报不判。
 # R4：崩溃缓冲区不空时，crash 行之后把 tombstone 摘要（信号、出错地址、abort 原因、回溯，最多 260 行）和最后 120 行
 # E 级日志原样打出来（crashlog / errlog 行，只报不判）：偶发的崩溃下一次开机不一定再有，只有名字和 pid 查不下去。
+# 0065：gfefault 行是 goldfish pipe 驱动收发时宿主返回 EFAULT、摸一遍缓冲区后重试的次数（/proc/gfpipe_stats），只报不判。
 # hwping 的循环变量原来也叫 k，把采样前存下的 printk 级别冲掉了（采样完写回去的是 3），R2c 改成 j。
 bracket() { sed -E 's/^([A-Za-z])/[\1]/'; }
 KPAT=$( { grep -v '^#' "$PAT" | grep . | cut -f2
@@ -217,6 +218,7 @@ z=\$(pidof zygote64)
 [ -n "\$z" ] && echo "gcinfo zygote64 uffd_fds \$(ls -l /proc/\$z/fd 2>/dev/null | grep -c userfaultfd) spaces \$(sed -n 's/.*\[anon:dalvik-\(.*space[^]]*\)\].*/\1/p' /proc/\$z/maps 2>/dev/null | sort -u | tr '\n' ',') props \$(getprop | grep -i -E 'uffd|gctype|gc_' | tr -d '\n')"
 timeout 120 logcat -d -b events 2>/dev/null | sed -n -E 's/.* I (boot_progress_[a-z_]*|sf_stop_bootanim|wm_boot_animation_done): ([0-9]*).*/bootev \1 \2/p'
 echo "gfpipe end \$(gfp)"
+echo "gfefault \$(sed -n 's/^host I.O retried after EFAULT: //p' /proc/gfpipe_stats 2>/dev/null)"
 l=\$(timeout 60 service list 2>/dev/null)
 echo "svclistend \$(printf '%s\n' "\$l" | sed -n 's/^Found \([0-9]*\) services.*/\1/p')"
 printf '%s\n' "\$l" | sed -n 's/^[0-9][0-9]*[[:space:]][[:space:]]*\([^:]*\):.*/svcnameend \1/p'
