@@ -4,6 +4,7 @@
 用法：
   c3-judge.py parse <日志> <摘要.json> <模式文件> [键=值 …]   摘出里程碑、init.svc 状态、崩溃集合、失败行、探针、宿主开销
   c3-judge.py compare <摘要.json> [参照摘要.json …]             和参照比，打印报告，最后一行是 runs.log 用的结论
+  c3-judge.py ksu <日志> [编号 …]                              只看 KernelSU 清单的行（tools/c3-ksu.sh 用）
 
 摘要很小（几 KB），参照就存摘要，不存整份日志。
 
@@ -43,6 +44,9 @@
   - R3：cohost= 的每一项（目录除外）都得换过去过（控制台的「runs co-hosted」行，或 /proc/cohost 的任务）；
     NIC=1 时 ping 网关一个都没回来、参照里回来过的算差别；GFX=1 时 goldfish pipe 的收消息数（rx）在采样里
     （中间截一次屏）没往前走、参照里走了的算差别。早采样时前两条只提一句
+  - KernelSU 清单（C4，kernel/ksu/、tools/c3-ksu.sh）：探针打「ksu expect <编号> …」声明这次要看哪些项，
+    再每项一行「ksu <编号> ok|FAIL <说明>」（也可以用 ksu_expect=<编号,编号> 参数声明）。声明了的项没有 ok 行
+    （没打、或打了 FAIL）就是 WRONG，没有参照也算；没声明的项只有出现 FAIL 才算。
 探针等的属性和参照不一样（比如等 servicemanager、参照等 zygote）时是「早采样」：参照有、这次还没起来的
 服务和里程碑、service list 只提一句，不算差别。
 里程碑的耗时比（这次 / 参照平均）只报告，不判；前 20 秒的经典开机之间就能差 27%（0046），所以比值的中位数从 ueventd 起算。
@@ -129,6 +133,42 @@ def signature(line):
     return line.strip()
 
 
+KSU_ANY = re.compile(r"T[0-9]\| ksu (.*)")
+
+
+def ksu_add(res, expect, v):
+    """一行「ksu …」（前缀已去掉）：expect 声明要看的项，其余是「<编号> ok|FAIL <说明>」，同一项以最后一行为准"""
+    a = v.strip().split(None, 2)
+    if not a:
+        return
+    if a[0] == "expect":
+        expect.extend(x for x in v.split()[1:] if x not in expect)
+    elif len(a) >= 2 and a[1] in ("ok", "FAIL"):
+        res[a[0]] = (a[1], a[2] if len(a) > 2 else "")
+
+
+def ksu_verdict(res, expect):
+    """(报告行, 不满足的项)：声明了的项没有 ok 行算不满足；没声明的项只有 FAIL 才算"""
+    rep, bad = [], []
+    for k in expect:
+        st = res.get(k)
+        if st is None:
+            rep.append(f"  ksu {k}: MISSING (no result line)")
+            bad.append(f"ksu {k} missing")
+        elif st[0] != "ok":
+            rep.append(f"  ksu {k}: FAIL {st[1]}")
+            bad.append(f"ksu {k} FAIL {st[1]}"[:200])
+        else:
+            rep.append(f"  ksu {k}: ok {st[1]}"[:240])
+    for k, st in sorted(res.items()):
+        if k in expect:
+            continue
+        rep.append(f"  ksu {k}: {st[0]} {st[1]} (not declared)"[:240])
+        if st[0] != "ok":
+            bad.append(f"ksu {k} FAIL {st[1]}"[:200])
+    return rep, bad
+
+
 def parse(log, out, patfile, meta):
     pats = load_patterns(patfile)
     text = open(log, "rb").read().decode("utf-8", "replace").replace("\r", "")
@@ -207,6 +247,7 @@ def parse(log, out, patfile, meta):
             svc_pid[re.search(r"\(pid ([0-9]+)\)", line).group(1)] = m.group(1)
     s["crash_svc"] = sorted(crash_svc)
     crash_exe, crash_map = set(), {}
+    ksu_res, ksu_exp = {}, [x for x in (meta.get("ksu_expect") or "").split(",") if x]
     for p in probe:
         k, _, v = p.partition(" ")
         if k == "wait":
@@ -276,6 +317,8 @@ def parse(log, out, patfile, meta):
             m = re.fullmatch(r"([0-9]+)(?: tries ([0-9]+))?", v)
             if m:
                 s["hwrc"], s["hwtries"] = int(m.group(1)), int(m.group(2) or 1)
+        elif k == "ksu":
+            ksu_add(ksu_res, ksu_exp, v)
         elif k in ("cohost", "umlstat"):
             s[k].append(v)
         elif k == "vmstat":
@@ -320,6 +363,8 @@ def parse(log, out, patfile, meta):
             if len(a) >= 12 and a[0] in ("start", "end") and a[1] == "eth1":
                 s.setdefault("netdev", {})[a[0]] = [int(a[3]), int(a[11])]
     s["crash_exe"] = sorted(crash_exe)
+    if ksu_res or ksu_exp:
+        s["ksu"], s["ksu_expect"] = ksu_res, ksu_exp
     # 同一次崩溃 init 记服务名、logcat -b crash 记程序路径：pid 对得上的，程序换成服务名，比的时候算一个
     s["crashes"] = sorted(crash_svc | {crash_map.get(e, e) for e in crash_exe})
     for line in console:
@@ -755,10 +800,17 @@ def compare(run, refs):
         if rh and run["probe_complete"]:
             rep.append("  host - refs: " + " ".join(
                 f"{k} {v - statistics.mean(x.get(k, 0) for x in rh):+.0f}" for k, v in h.items() if k != "up"))
+    ksu_bad = []
+    if run.get("ksu") is not None:
+        krep, ksu_bad = ksu_verdict(run["ksu"], run.get("ksu_expect") or [])
+        rep.extend(krep)
+        diffs.extend(ksu_bad)
     for d in diffs:
         rep.append(f"  DIFF: {d}")
     if cls in ("FAIL", "HANG"):
         verdict = cls
+    elif ksu_bad:
+        verdict = "WRONG"      # KSU 清单不靠参照：声明了的项没过就是 WRONG
     elif not refs:
         verdict = cls + " (no reference)"
     elif diffs:
@@ -784,6 +836,19 @@ def main():
         run = json.load(open(sys.argv[2]))
         refs = [json.load(open(p)) for p in sys.argv[3:]]
         compare(run, refs)
+    elif len(sys.argv) >= 3 and sys.argv[1] == "ksu":
+        # c3-ksu.sh 用：从日志里捞所有「T<n>| ksu …」行，再加命令行上声明的项（ksu <日志> [编号 …]）；
+        # 退出码 0 = 声明的都 ok 且没有 FAIL
+        text = open(sys.argv[2], "rb").read().decode("utf-8", "replace").replace("\r", "")
+        res, exp = {}, list(sys.argv[3:])
+        for line in text.split("\n"):
+            m = KSU_ANY.search(line)
+            if m:
+                ksu_add(res, exp, m.group(1))
+        rep, bad = ksu_verdict(res, exp)
+        print("\n".join(rep))
+        print(f"KSU {len(exp)} declared, {len(bad)} not ok" if exp else "KSU nothing declared")
+        sys.exit(1 if bad or not exp else 0)
     else:
         sys.exit(__doc__)
 
