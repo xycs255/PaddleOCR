@@ -113,6 +113,8 @@ name="run-$i"
 # 名字算差别。ART 用的是哪种 GC：gc 行（zygote 日志里的 collector）在这个镜像上一直是空的，所以再打一行 gcinfo：
 # zygote 开着几个 userfaultfd、堆里有哪些 space（region space 是 CC，带 moving space 的是用 userfaultfd 的 CMC）、
 # 相关的属性。只报不判。
+# R4：崩溃缓冲区不空时，crash 行之后把 tombstone 摘要（信号、出错地址、abort 原因、回溯，最多 260 行）和最后 120 行
+# E 级日志原样打出来（crashlog / errlog 行，只报不判）：偶发的崩溃下一次开机不一定再有，只有名字和 pid 查不下去。
 # hwping 的循环变量原来也叫 k，把采样前存下的 printk 级别冲掉了（采样完写回去的是 3），R2c 改成 j。
 bracket() { sed -E 's/^([A-Za-z])/[\1]/'; }
 KPAT=$( { grep -v '^#' "$PAT" | grep . | cut -f2
@@ -207,6 +209,8 @@ echo "step proc \$((\$(cut -d. -f1 /proc/uptime) - t0))"
 dmesg | tail -n 3000 | grep -E '$KPAT' | sed 's/^/kmsg /'
 echo "step dmesg \$((\$(cut -d. -f1 /proc/uptime) - t0))"
 timeout 120 logcat -d -b crash | sed -n 's/.*pid: \([0-9]*\),.*>>> \([^ ]*\) <<<.*/crash \2 \1/p; s/.*Process: \([^ ,]*\), PID: \([0-9]*\).*/crash \1 \2/p' | sort -u
+c=\$(timeout 120 logcat -d -b crash -v brief 2>/dev/null | grep -E 'F/DEBUG|F/libc|E/AndroidRuntime' | head -n 260)
+if [ -n "\$c" ]; then printf '%s\n' "\$c" | sed 's/^/crashlog /'; timeout 120 logcat -d -v brief '*:E' 2>/dev/null | tail -n 120 | sed 's/^/errlog /'; fi
 echo "step crash \$((\$(cut -d. -f1 /proc/uptime) - t0))"
 z=\$(pidof zygote64)
 [ -n "\$z" ] && timeout 60 logcat -d -b main --pid=\$z | grep -m1 -i collector | sed 's/^/gc /'

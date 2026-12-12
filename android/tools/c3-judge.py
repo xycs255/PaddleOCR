@@ -231,6 +231,9 @@ def parse(log, out, patfile, meta):
             s[k] = v.strip()[:200]
         elif k == "amev":
             s.setdefault(k, []).append(v[:200])
+        elif k in ("crashlog", "errlog"):
+            # R4：崩溃缓冲区不空时采样打出的 tombstone 摘要和 E 级日志，只报不判
+            s.setdefault(k, []).append(v[:300])
         elif k in ("logmark", "logwatch"):
             # 「logmark <找到几行> <写后多少毫秒> ms …」；R2c 最早那版只有个数
             a = v.split()
@@ -712,6 +715,9 @@ def compare(run, refs):
                    + "".join(f"; ref {r['focus'] or '-'}" for r in refs if r.get("focus") is not None))
     for v in run.get("amev", []):
         rep.append(f"  am event: {v}")
+    for k in ("crashlog", "errlog"):
+        for v in run.get(k, []):
+            rep.append(f"  {k}: {v}")
     gp = run.get("gfpipe") or {}
     if gp.get("start") is not None and gp.get("end") is not None:
         adv = {k: gp["end"].get(k, 0) - gp["start"].get(k, 0) for k in gp["end"]}

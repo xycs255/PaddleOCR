@@ -1273,6 +1273,47 @@ Not planned; found by R4.
   - Regression for 0063 and 0064 together (kernel 3875f4e8c9b0): build.sh glibc reapplied every patch, 28 warnings, none in the changed files; check-host-syscalls on the bionic-lkm build: 114 numbers, 0 not allowed or unknown, 0 waived (nanosleep and rt_sigprocmask were in use already); R1 (a) ncpus 2 186 s and ncpus 4 200 s: exit 42, 33 checks 0 failed, T3 static and dynamic 26 ok, kvm '6 run (ok)', 0 physmem mappers; cohost-stress (cohost_test=20): 2 ok of 2 (ncpus 2 464 s, ncpus 4 419 s; exit 42, C1.8b 0 lost).
   - Phone: the same race exists on a phone (more cores, but big.LITTLE and thermal throttling deschedule threads at will); the phone rounds so far ran few co-hosted threads. No phone-only check beyond the usual cohost-hello kvm item, which now includes 'ipi' and 'tstart'.
 
+### R4-app-process64-co-hosted (android/tools c3-run.sh and c3-judge.py; kernel fixes are 0063 and 0064)
+
+The R3 list plus /system/bin/app_process64: zygote, system_server and every app run co-hosted (13 of the 16 list entries). Cloud runs as in R3: ncpus 3, GFX=1 NIC=1 time_dilate=10, WAIT_PROP=sys.boot_completed=1 SETTLE=10, judged against a classic pair of the same kernel.
+
+- Done: on the final kernel (3875f4e8c9b0 = 0057-0060 + 0063 + 0064) the list reaches boot_completed and is judged ok with 0 differences in 2 of 3 boots (f2, f3); the third (f1) reached boot_completed too but had app crashes that are not explained yet (below).
+  - Bugs found on the way, each with a red/green test: 0063 (the IPI handler could not take its own page fault; the VM died with a bare 'Segmentation fault') and 0064 (an IPI in a host thread that had not started yet; all CPUs on run queue locks).
+  - A false alarm on the way: the first boot looked stalled from guest 118 s for over a minute of guest time. It was dexopt (artd and dex2oat run classic and are quiet); a classic boot's log is just as silent there. A boot with app_process64 co-hosted must be given the same time as a classic one before it is called hung.
+- Runs (same evening, classic pair c1 and c2 taken around f1):
+
+  | run | list | boot_completed (guest s) | against the pair | verdict |
+  |---|---|---|---|---|
+  | c1 | classic | 242 | - | ok, reference 1 |
+  | f1 | G4 | 198 | x0.85 | WRONG: new crashes com.android.systemui (4), com.android.launcher3 (3) |
+  | c2 | classic | 224 | x0.93 of c1 | ok, diff 0, reference 2 |
+  | f2 | G4 | 216 | x0.93 | ok, diff 0 |
+  | f3 | G4 | 225 | x0.97 | ok, diff 0 |
+
+- Exit criteria, read from f2 and f3 (f1's counters are the same kind unless noted):
+  - zygote running, and the same 13 boot events as classic (boot_progress_start .. pms_ready, ams_ready, enable_screen, sf_stop_bootanim, wm_boot_animation_done). Zygote starts at x0.70-0.75 of classic and system_server's package scan ends at guest 74-77 s (classic 100 s); from ams_ready on the two are level (180 s both).
+  - All 91 service states match; crash set is vendor.dlkm_loader as in classic; service list 264 and hwservice list 27 as the references; ping 3/3; the screencap is byte-identical to classic's (md5 52213a0de107) and the focused window is the same.
+  - 0 lost tasks ('lost 0 early 0', reaper 'died 0'), with 963-972 co-hosted tasks in 78 borrowers at the sample (108 borrowers and 1476-1482 threads over the boot).
+  - 0 order-4 failures: 'stacks allocs 3168-3180 retries 0 fails 0', entry_hwm 20.7-22.2 KiB of 60, 'entry_live 963-972 deepest 24.2-24.7 KiB', overflows 0. ART's signal handlers did not deepen the entry stacks (R3: 24.6 KiB).
+  - Shootdowns: 13503 (f3) to 53103 (f2), every one delivered ('shot' equal), irqoff 0, gone 0, lost 0; the longest wait 454-532 ms of host time (R3: 23 ms), mean 2.0-2.3 ms.
+  - No hang under reclaim: kswapd scanned 64535-68749 pages, direct reclaim 0-192 (f1: 958, 18 throttled); no HANG or WARN line. process_madvise compaction is not reached in a boot (ActivityManager compacts cached apps later).
+  - Threads and bytes held: 885-894 threads live, held_bytes 71.6-72.3 MB (about 81 KB a thread: the 60 KiB entry stack, guard and TLS).
+  - ART GC: concurrent copying. zygote64 has a 'main space (region space)' and no userfaultfd, and ro.dalvik.vm.enable_uffd_gc is false in this image, so the uffd (CMC) collector does not run here. T3's uffd items stay the only cover for it.
+  - 'host VMAs below guest_top: 0' in every boot.
+  - vforks_forked 6: app_process64 brings the first users of 0058's path.
+  - kvm: full_drops 0, laps 0 (0061 stays unwritten).
+- Host cost at the sample minus the references: 78-79 host processes, 960-1020 host threads, VmPTE 152 MB, RssShmem 12.0-12.2 GB (shared guest pages counted once per mapper), 326-368 thousand maps and 4.5-4.9 thousand fds summed over the processes.
+- sigio: 18581-19945 lent, all forwarded; the longest wait from arrival to the forwarded handler 1.0-1.4 s of host time and the 'off' wait 1.2-1.9 s (0.10-0.19 s of guest time at x10). Higher than R3 (474 ms), with no visible cost at this dilation; the Deferred I/O host thread stays the fix if the phone shows one.
+- Open: f1's app crashes. systemui's first process (pid 863) died of a native crash between boot_completed (198 s) and the probe (215 s): the crash buffer already held one tombstone (71 lines) when the sample began. After that systemui was restarted and died three more times and launcher3 three times ('Native crash', Aborted once, then Segmentation fault) within about 60 s; system_server, surfaceflinger and the HALs stayed up, lost 0, no kernel line, and the renderer's log is the same as in the ok boots. The screencap was black (3682 bytes). f1's probe printed only names and pids, so the faulting address and backtrace are not known.
+  - Not reproduced: d1 (0063 kernel), f2 and f3 have an empty crash buffer. That is 1 boot in 4 with app_process64 co-hosted, 0 in the classic boots.
+  - Classic boots of this kernel never show it (crash buffer 0 lines in c1, c2 and every earlier reference), so it is counted as a co-hosting bug until a tombstone says otherwise. Fresh processes forked from zygote kept dying, so the damage was in something that outlives an app: zygote's own pages, or state held for these two GL clients by surfaceflinger or the graphics HALs.
+  - Tool change so that the next occurrence is not lost: when the crash buffer is not empty the probe now prints the tombstone summary (signal, fault address, abort message, backtrace; up to 260 lines) and the last 120 error-level log lines as 'crashlog' and 'errlog' lines, and c3-judge copies them into the report. (A first try wrote them to /dev/kmsg, which the probe silences and filters; that run, f2, would have shown nothing even if it had crashed.)
+- Deviations:
+  - The plan's '900 s and 1200 s probes' are one probe at boot_completed (guest 216-225 s under x10 dilation, 35-40 min of host time), as in R3.
+  - c3-judge accepts app_process64 in the cohost= list by its 'runs co-hosted' exec line: the processes are named zygote64, system_server and by package, never app_process64.
+  - c3-run.sh gained PROBE_PRE (commands put at the front of the sample, for diagnosing a boot that stalls), 'bootev' lines (the boot_progress events with their times, judged: an event every reference has and the run lacks is a difference) and 'gcinfo'.
+- Phone-only: the uffd GC if the phone's image enables it; the per-process limits (a co-hosted system_server's host VMAs against max_map_count 65530, fds against nofile) need per-process numbers, the cloud report only has sums; the 1-2 s sigio waits under real (undilated) time.
+
 ## Tools: long cloud boots and container restarts
 
 How a workflow step runs a long cloud boot (a classic reference, a c3-run Android run, R4/R5) so that a container restart costs at most a few minutes (Ckpt):
@@ -1350,7 +1391,7 @@ Optional: a phone smoke run of cohost=servicemanager through extraArgs.
 - laps and full drops are recorded; above threshold, write 0061
 - host VMA, VmPTE and fd sums are recorded
 - the T3 uffd items are ok
-- R4 (cloud if the R2 ratio is under about 3x, otherwise the phone): 0057, 0058, 0059, 0060, plus 0061 if triggered. 0057-0060 are done: the R3 list reaches boot_completed with all four (ok, diff 0, shootdowns lost 0, stacks fails 0, below guest_top 0); 0061 was not triggered (full_drops and laps 0); the app_process64 list is next. The list adds /system/bin/app_process64, which brings zygote, system_server and every app, and with them ART signals, FP, the uffd GC, binder and process_madvise compaction. Exit criteria at the 900 s and 1200 s probes:
+- R4 (cloud if the R2 ratio is under about 3x, otherwise the phone): 0057, 0058, 0059, 0060, plus 0061 if triggered. 0057-0060 are done: the R3 list reaches boot_completed with all four (ok, diff 0, shootdowns lost 0, stacks fails 0, below guest_top 0); 0061 was not triggered (full_drops and laps 0). Done with one open point (section R4-app-process64-co-hosted): after 0063 and 0064 the list with app_process64 reaches boot_completed, ok with 0 differences in 2 of 3 boots of the final kernel, every exit criterion below met; one boot had systemui and launcher3 native crashes after boot_completed that did not come back in the next boots and are not diagnosed (the probe now prints the tombstone when it happens again). The list adds /system/bin/app_process64, which brings zygote, system_server and every app, and with them ART signals, FP, the uffd GC, binder and process_madvise compaction. Exit criteria at the 900 s and 1200 s probes:
 - zygote is running, and system_server reaches the same boot_progress_* events as classic
 - 0 lost tasks and 0 order-4 failures
 - um_user_shoot_irqoff = 0 (since 0057: /proc/cohost 'lost 0'; irqoff now counts irqs-off shootdowns that were sent)
