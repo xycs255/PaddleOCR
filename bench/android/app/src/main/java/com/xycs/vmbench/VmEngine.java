@@ -1,0 +1,2140 @@
+package com.xycs.vmbench;
+
+import android.content.Context;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.text.TextUtils;
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.RandomAccessFile;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+/**
+ * 运行虚拟机的部分（v83 从界面里拆出来）：开机、关机、重启，控制台和日志，下载 / 导入系统，导入 APK，
+ * KernelSU，测速和各种测试。一个 App 进程一份，同时只开一台虚拟手机；界面通过 {@link Listener} 看状态变化。
+ *
+ * <p>虚拟机是用户态内核（libumlandroid.so）作为子进程跑，控制台接在它的标准输入输出上；
+ * 画面走 gfxstream 渲染器（{@link VmGfx}），网络走 vmnet 子进程。
+ */
+public final class VmEngine {
+  public interface Listener {
+    /** 状态变了（主线程，合并后最多每 0.2 秒一次） */
+    void onChange();
+
+    void onToast(String msg);
+
+    /** 测试结果之类要弹出来给人看的 */
+    void onResult(String title, String text);
+
+    /** 安卓启动完成 */
+    void onBooted(VmConfig c);
+  }
+
+  public static final int IDLE = 0, WORK = 1, OK = 2, ERR = 3;
+
+  // 启动进度：控制台里出现这些字样，说明走到了对应阶段（init 会把每个动作写进内核日志）
+  public static final String[][] STAGES = {
+    {"", "内核"},
+    {"vinit: 第一阶段开始", "挂载分区"},
+    {"init second stage started", "安卓 init 启动"},
+    {"started service 'servicemanager'", "servicemanager（进程间通信）"},
+    {"Userdata mounted", "/data 已挂载"},
+    {"apexd: Activated", "系统模块（APEX）已激活"},
+    {"started service 'zygote'", "zygote（Java 层）"},
+    {"starting service 'surfaceflinger'", "图形服务（手机 GPU）"},
+    {"starting service 'bootanim'", "开机动画"},
+    {"sys.boot_completed=1", "启动完成"},
+  };
+  public static final int DONE = STAGES.length - 1;
+  /** 到这一步安卓 init 第二阶段已经在跑，控制台 shell（vinit 让它 on init 就起）能收 reboot 命令；/data 在这之后才挂 */
+  private static final int SHELL_STAGE = 3;
+
+  // 开发者选项里「同址模式测试」打开时加的开机参数
+  public static final String COHOST_TEST_ARGS = "kimage=shared cohost_layout=1 cohost_test=20 cohost_exec=2";
+  public static final String[] GFX_MODE_NAME = {"省往返（默认）", "异步", "同步"};
+  public static final String[] GFX_MODE_DESC = {"异步交换、异步合成、glBufferData 不等回话", "异步交换、异步合成", "同步交换、同步合成"};
+
+  private static final int MAX_LINES = 6000;
+  private static final int MAX_LOG_CHARS = 300_000;
+  private static final int BOOT_HEAD_CHARS = 40_000;
+  private static final java.util.regex.Pattern KEY_LINE = java.util.regex.Pattern.compile(
+      "cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/system/etc/init/hw|Co-hosted layout|Address space|Kernel image shared|Kernel command line|Kernel panic|BUG:|Oops");
+  /** 日志页「出错」里列的行 */
+  public static final java.util.regex.Pattern ERR_LINE = java.util.regex.Pattern.compile(
+      "Kernel panic|BUG:|Oops|FATAL|InitFatalReboot|received signal|exited with status [1-9]|失败|出错|崩溃|注意：|Segmentation fault|Unable to|cannot |Failed to mount");
+
+  private static VmEngine inst;
+
+  public static synchronized VmEngine get(Context c) {
+    if (inst == null) inst = new VmEngine(c.getApplicationContext());
+    return inst;
+  }
+
+  private final Context ctx;
+  public final VmStore store;
+  private final Handler ui = new Handler(Looper.getMainLooper());
+  private final List<Listener> listeners = new CopyOnWriteArrayList<>();
+
+  // ---- 状态（界面直接读） ----
+  public volatile VmConfig current;
+  public volatile boolean busy;
+  public volatile int stage;
+  public final double[] stageAt = new double[STAGES.length];
+  public volatile String status = "未启动";
+  public volatile int level = IDLE;
+  public volatile boolean shuttingDown;
+  public volatile long startedAt;
+  public volatile int bootedAfter;
+  public volatile int cpuPct = -1;
+  public volatile long rssMb;
+  /** 这次开机 KernelSU 有没有加载（null = 还不知道） */
+  public volatile Boolean ksuLoaded;
+  /** 这次开机 init_boot 里的 kernelsu.ko 换成了 APK 里的 */
+  public volatile boolean koReplaced;
+  /** 虚拟机里装了哪家的管理器（包名），null = 没装或不知道 */
+  public volatile String ksuManager;
+  public volatile String kernelVersion;
+
+  // 下载系统
+  public volatile boolean downloading;
+  public volatile String dlWhat = "";
+  public volatile long dlDone, dlTotal;
+  public volatile String dlError;
+  public volatile long dlStartedAt;
+  // 导入系统镜像
+  public volatile boolean importingSys;
+  public volatile String sysWhat = "";
+  public volatile long sysDone, sysAll;
+  // 复制 / 修补等后台活
+  public volatile String job;
+
+  public volatile boolean importing, ksuBusy, perfBusy, benchBusy, m1Busy;
+  public volatile String smoothLabel;
+  public final StringBuilder benchLog = new StringBuilder();
+
+  private final ArrayDeque<String> lines = new ArrayDeque<>();
+  private final ArrayDeque<String> errLines = new ArrayDeque<>();
+  public volatile int rev;
+  private final StringBuilder log = new StringBuilder();
+  private final StringBuilder bootHead = new StringBuilder();
+  private final StringBuilder keyLines = new StringBuilder();
+
+  private volatile Process vm;
+  private volatile Writer console;
+  private volatile boolean stopping, restartPending;
+  private volatile int vmPid;
+  private volatile int lastExit;
+  private volatile int zygoteDeaths, sfDeaths;
+  private Writer logFile;
+
+  // 调试开关（开发者选项）
+  public int gfxMode;
+  public boolean trace;
+  public boolean autoSwipe = true;
+
+  private VmEngine(Context c) {
+    ctx = c;
+    store = VmStore.get(c);
+    gfxMode = store.prefs().getInt("gfxMode", 0);
+  }
+
+  public void addListener(Listener l) {
+    listeners.add(l);
+  }
+
+  public void removeListener(Listener l) {
+    listeners.remove(l);
+  }
+
+  private volatile boolean changePosted;
+
+  private void changed() {
+    if (changePosted) return;
+    changePosted = true;
+    ui.postDelayed(() -> {
+      changePosted = false;
+      for (Listener l : listeners) l.onChange();
+    }, 200);
+  }
+
+  private void toast(String msg) {
+    ui.post(() -> {
+      for (Listener l : listeners) l.onToast(msg);
+    });
+  }
+
+  private void result(String title, String text) {
+    ui.post(() -> {
+      for (Listener l : listeners) l.onResult(title, text);
+    });
+  }
+
+  public boolean running() {
+    return vm != null;
+  }
+
+  public boolean isRunning(VmConfig c) {
+    return vm != null && current != null && c != null && current.id.equals(c.id);
+  }
+
+  public boolean booted() {
+    return vm != null && stage >= DONE;
+  }
+
+  public boolean hasConsole() {
+    return console != null;
+  }
+
+  private void setStatus(String text, int lv) {
+    status = text;
+    level = lv;
+    changed();
+  }
+
+  // ---- 日志 ----
+
+  public synchronized List<String> lines() {
+    return new ArrayList<>(lines);
+  }
+
+  public synchronized List<String> errorLines() {
+    return new ArrayList<>(errLines);
+  }
+
+  public synchronized int errorCount() {
+    return errLines.size();
+  }
+
+  /** 界面上和日志文件里各一份 */
+  public void post(String line) {
+    synchronized (this) {
+      for (String l : line.split("\n", -1)) {
+        lines.addLast(l);
+        if (lines.size() > MAX_LINES) lines.removeFirst();
+        if (ERR_LINE.matcher(l).find() && !l.contains("$(echo")) {
+          errLines.addLast(l);
+          if (errLines.size() > 500) errLines.removeFirst();
+        }
+      }
+      log.append(line).append('\n');
+      if (log.length() > MAX_LOG_CHARS * 2) log.delete(0, log.length() - MAX_LOG_CHARS);
+      keep(line + "\n");
+      rev++;
+    }
+    changed();
+  }
+
+  private void keep(String s) {
+    if (bootHead.length() < BOOT_HEAD_CHARS)
+      bootHead.append(s, 0, Math.min(s.length(), BOOT_HEAD_CHARS - bootHead.length()));
+    if (keyLines.length() > 20_000) return;
+    for (String l : s.split("\n")) if (KEY_LINE.matcher(l).find()) keyLines.append(l).append('\n');
+  }
+
+  private static String tail(CharSequence s, int n) {
+    return s.length() <= n ? s.toString() : s.subSequence(s.length() - n, s.length()).toString();
+  }
+
+  /** 复制 / 分享用的日志：日志太长时，前面先放关键行和开机前段，再放最后的部分。 */
+  public synchronized String exportLog() {
+    if (vm != null) appendGfxLog();
+    String head = bootHead.substring(0, Math.min(200, bootHead.length()));
+    String body;
+    if (bootHead.length() == 0 || (log.length() <= 100_000 && log.indexOf(head) == 0)) body = tail(log, 100_000);
+    else body = "==关键行==\n" + keyLines + "==开机前段==\n" + bootHead + "\n==最后部分==\n" + tail(log, 80_000);
+    return body + "\n" + deviceLine();
+  }
+
+  public String deviceLine() {
+    return "App 版本 " + version() + "，Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "），"
+        + Build.MANUFACTURER + " " + Build.MODEL + "，" + Build.HARDWARE;
+  }
+
+  public String version() {
+    try {
+      return ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).versionName;
+    } catch (Exception e) {
+      return "?";
+    }
+  }
+
+  private synchronized void clearLog() {
+    lines.clear();
+    errLines.clear();
+    log.setLength(0);
+    bootHead.setLength(0);
+    keyLines.setLength(0);
+    rev++;
+  }
+
+  private synchronized void openLogFile(VmConfig c) {
+    closeLogFile();
+    try {
+      logFile = new OutputStreamWriter(new FileOutputStream(new File(c.logs(), "last.log")), StandardCharsets.UTF_8);
+    } catch (Exception ignored) {
+      logFile = null;
+    }
+  }
+
+  private synchronized void writeLog(String l) {
+    if (logFile == null) return;
+    try {
+      logFile.write(l);
+      logFile.write('\n');
+    } catch (Exception ignored) {
+    }
+  }
+
+  private synchronized void closeLogFile() {
+    try {
+      if (logFile != null) logFile.close();
+    } catch (Exception ignored) {
+    }
+    logFile = null;
+  }
+
+  /** 开机失败：把这次的完整日志留一份（logs/fail-时间-s步骤.log），最多留 10 份 */
+  private void saveFailedLog(VmConfig c) {
+    File last = new File(c.logs(), "last.log");
+    if (!last.exists()) return;
+    String name = "fail-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new java.util.Date())
+        + "-s" + stage + ".log";
+    try (InputStream in = new java.io.FileInputStream(last); OutputStream os = new FileOutputStream(new File(c.logs(), name))) {
+      byte[] buf = new byte[1 << 16];
+      int n;
+      while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+      os.write(("\n" + deviceLine() + "\n").getBytes(StandardCharsets.UTF_8));
+    } catch (IOException ignored) {
+    }
+    File[] fs = c.logs().listFiles((d, n) -> n.startsWith("fail-"));
+    if (fs != null && fs.length > 10) {
+      Arrays.sort(fs, (a, b) -> a.getName().compareTo(b.getName()));
+      for (int i = 0; i < fs.length - 10; i++) fs[i].delete();
+    }
+  }
+
+  private synchronized void flushLogFile() {
+    try {
+      if (logFile != null) logFile.flush();
+    } catch (Exception ignored) {
+    }
+  }
+
+  // ---- 诊断摘要（LogDigest）：一次复制就能发的短日志 ----
+
+  /** 做摘要 / 存成文件时，日志文件只看最后这么多 */
+  public static final long DIGEST_TAIL_BYTES = 40L << 20;
+  private static final int MAX_BOOT_DIGESTS = 10;
+  private final Object digestLock = new Object();
+
+  /** 正在跑（或刚跑过）的那台的诊断摘要。要读日志文件，别在界面线程调。 */
+  public String digestNow() {
+    return digestNow(current);
+  }
+
+  /** 这台最近一次开机的诊断摘要：读 logs/last.log（正在跑就先把缓冲写进去）；没有文件就用内存里的行。别在界面线程调。 */
+  public String digestNow(VmConfig c) {
+    VmConfig cur = current;
+    boolean mine = c != null && cur != null && cur.id.equals(c.id);
+    if (mine) flushLogFile();
+    String dev = deviceLine() + (c != null ? "，虚拟机 " + c.id : "");
+    File last = c != null ? new File(c.logs(), "last.log") : null;
+    String d = last != null && last.length() > 0 ? LogDigest.digest(last, DIGEST_TAIL_BYTES, dev, ERR_LINE)
+        : LogDigest.digest(mine ? lines() : new ArrayList<String>(), dev, ERR_LINE);
+    d = withWindowTimeline(d);
+    String hw = HostWatch.section();
+    if (hw != null) {
+      int at = d.indexOf("==里程碑==");
+      d = at < 0 ? d + "\n" + hw : d.substring(0, at) + hw + d.substring(at);
+    }
+    return d;
+  }
+
+  /**
+   * 在「里程碑」前面插一段「画面窗口」：渲染器日志里的窗口接上/断开，带「虚拟机连上渲染器后第几秒」。
+   * 开机被卡住和窗口有没有接上有关，没有这段就没法对照。
+   */
+  private String withWindowTimeline(String digest) {
+    try {
+      File f = new File(ctx.getFilesDir(), "vmgfx.log");
+      if (!f.isFile() || f.length() == 0) return digest;
+      ArrayList<String> keep = new ArrayList<>();
+      try (BufferedReader r = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(f), StandardCharsets.UTF_8))) {
+        String l;
+        while ((l = r.readLine()) != null) {
+          if (l.contains("显示窗口") || l.contains("虚拟机已连接") || l.contains("bootcomplete")) {
+            keep.add(l.startsWith("vmgfx: ") ? l.substring(7) : l);
+          }
+        }
+      }
+      if (keep.isEmpty()) return digest;
+      StringBuilder sb = new StringBuilder("==画面窗口==\n（虚拟机连上渲染器大约在开机的第 5 秒；没有「连上后」字样说明那时还没连）\n");
+      int from = Math.max(0, keep.size() - 40);
+      if (from > 0) sb.append("（前面 ").append(from).append(" 行没放）\n");
+      for (int i = from; i < keep.size(); i++) sb.append(keep.get(i)).append('\n');
+      int at = digest.indexOf("==里程碑==");
+      return at < 0 ? digest + "\n" + sb : digest.substring(0, at) + sb + digest.substring(at);
+    } catch (Exception | OutOfMemoryError e) {
+      return digest;
+    }
+  }
+
+  /** 把这台的完整日志（最后约 40MB）写到 out：给「存成文件」用，摘要由调用的人先写。别在界面线程调。 */
+  public void writeFullLog(VmConfig c, OutputStream out) throws IOException {
+    VmConfig cur = current;
+    boolean mine = c != null && cur != null && cur.id.equals(c.id);
+    if (mine) flushLogFile();
+    File last = c != null ? new File(c.logs(), "last.log") : null;
+    if (last != null && last.length() > 0) {
+      long len = last.length(), from = Math.max(0, len - DIGEST_TAIL_BYTES);
+      if (from > 0) out.write(("（日志共 " + VmStore.sizeText(len) + "，这里是最后 " + VmStore.sizeText(len - from) + "）\n").getBytes(StandardCharsets.UTF_8));
+      try (InputStream in = new java.io.FileInputStream(last)) {
+        long skip = from;
+        while (skip > 0) {
+          long k = in.skip(skip);
+          if (k <= 0) break;
+          skip -= k;
+        }
+        byte[] buf = new byte[1 << 16];
+        long left = len - from;
+        int n;
+        while (left > 0 && (n = in.read(buf, 0, (int) Math.min(buf.length, left))) > 0) {
+          out.write(buf, 0, n);
+          left -= n;
+        }
+      }
+    } else if (mine) {
+      for (String l : lines()) out.write((l + "\n").getBytes(StandardCharsets.UTF_8));
+    }
+    File gfx = new File(ctx.getFilesDir(), "vmgfx.log");
+    if (mine && gfx.length() > 0) {
+      try (RandomAccessFile r = new RandomAccessFile(gfx, "r")) {
+        long len = r.length(), from = Math.max(0, len - 20_000);
+        byte[] b = new byte[(int) (len - from)];
+        r.seek(from);
+        r.readFully(b);
+        out.write("\n—— 图形渲染器日志 ——\n".getBytes(StandardCharsets.UTF_8));
+        out.write(b);
+      } catch (Exception ignored) {
+      }
+    }
+  }
+
+  /** 开机结束（开完了，或者虚拟机自己退出了）：存一份诊断摘要到 logs/boot-时间.txt，最多留 10 份。在后台线程调。 */
+  private void saveBootDigest(VmConfig c) {
+    synchronized (digestLock) {
+      try {
+        String text = digestNow(c);
+        String name = "boot-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new java.util.Date()) + ".txt";
+        try (OutputStream os = new FileOutputStream(new File(c.logs(), name))) {
+          os.write(text.getBytes(StandardCharsets.UTF_8));
+        }
+        File[] fs = c.logs().listFiles((d, n) -> n.startsWith("boot-") && n.endsWith(".txt"));
+        if (fs != null && fs.length > MAX_BOOT_DIGESTS) {
+          Arrays.sort(fs, (a, b) -> a.getName().compareTo(b.getName()));
+          for (int i = 0; i < fs.length - MAX_BOOT_DIGESTS; i++) fs[i].delete();
+        }
+      } catch (Exception | OutOfMemoryError ignored) {
+      }
+    }
+    changed();
+  }
+
+  /** 自动存的开机摘要，新的在前 */
+  public static List<File> bootDigests(VmConfig c) {
+    File[] fs = c.logs().listFiles((d, n) -> n.startsWith("boot-") && n.endsWith(".txt"));
+    List<File> out = new ArrayList<>();
+    if (fs != null) out.addAll(Arrays.asList(fs));
+    java.util.Collections.sort(out, (a, b) -> b.getName().compareTo(a.getName()));
+    return out;
+  }
+
+  /** 失败记录，新的在前 */
+  public static List<File> failedLogs(VmConfig c) {
+    File[] fs = c.logs().listFiles((d, n) -> n.startsWith("fail-"));
+    List<File> out = new ArrayList<>();
+    if (fs != null) out.addAll(Arrays.asList(fs));
+    out.sort((a, b) -> b.getName().compareTo(a.getName()));
+    return out;
+  }
+
+  /** 渲染器自己的日志（文件）附在控制台日志后面，分享日志时一起带上。 */
+  private void appendGfxLog() {
+    File f = new File(ctx.getFilesDir(), "vmgfx.log");
+    if (!f.exists() || f.length() == 0) return;
+    try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
+      long len = r.length(), from = Math.max(0, len - 20_000);
+      byte[] b = new byte[(int) (len - from)];
+      r.seek(from);
+      r.readFully(b);
+      synchronized (this) {
+        log.append("—— 图形渲染器日志 ——\n").append(new String(b, StandardCharsets.UTF_8)).append('\n');
+      }
+    } catch (Exception ignored) {
+    }
+  }
+
+  // ---- 下载系统 ----
+
+  public void install() {
+    if (downloading) return;
+    long free = new android.os.StatFs(ctx.getFilesDir().getPath()).getAvailableBytes();
+    if (free < (3L << 30)) {
+      dlError = String.format(Locale.ROOT, "手机剩余空间 %.1f GB，下载和拆包需要约 3 GB", free / 1e9);
+      changed();
+      return;
+    }
+    downloading = true;
+    AndroidImage.pause = false;
+    dlError = null;
+    dlWhat = "下载";
+    dlDone = store.image.downloaded();
+    dlTotal = AndroidImage.ZIP_SIZE;
+    dlStartedAt = SystemClock.elapsedRealtime();
+    changed();
+    post("开始下载：" + AndroidImage.URL);
+    new Thread(() -> {
+      String end = null;
+      try {
+        store.image.install((what, done, total) -> {
+          dlWhat = what;
+          dlDone = done;
+          dlTotal = total;
+          changed();
+        });
+        post("系统下载完成");
+      } catch (Exception e) {
+        end = e.getMessage();
+        post("下载失败：" + end);
+      }
+      dlError = end;
+      downloading = false;
+      changed();
+    }, "download").start();
+  }
+
+  public void pauseDownload() {
+    AndroidImage.pause = true;
+  }
+
+  public void cancelDownload() {
+    AndroidImage.pause = true;
+    new Thread(() -> {
+      while (downloading) SystemClock.sleep(100);
+      store.image.discardPartial();
+      dlDone = 0;
+      changed();
+    }).start();
+  }
+
+  // ---- 导入系统镜像（GSI） ----
+
+  /** 导入成另一个系统（以前导入的都留着）；成功后在界面线程回调新系统的编号 */
+  public interface Imported {
+    void done(String id);
+  }
+
+  private java.io.FileInputStream openForSeek(Uri uri) {
+    try {
+      android.os.ParcelFileDescriptor pfd = ctx.getContentResolver().openFileDescriptor(uri, "r");
+      return pfd == null ? null : new android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd);
+    } catch (Exception e) {
+      return null;
+    }
+  }
+
+  public void importSystem(Uri uri, Imported done) {
+    String name = displayName(uri);
+    long size = -1;
+    try (android.database.Cursor c = ctx.getContentResolver().query(uri,
+        new String[] {android.provider.OpenableColumns.SIZE}, null, null, null)) {
+      if (c != null && c.moveToFirst() && !c.isNull(0)) size = c.getLong(0);
+    } catch (Exception ignored) {
+    }
+    if (ctx.getFilesDir().getUsableSpace() < (4L << 30)) {
+      toast("手机剩余空间不到 4 GB，导入不了");
+      return;
+    }
+    importingSys = true;
+    sysWhat = "导入 " + name;
+    sysDone = 0;
+    sysAll = size;
+    changed();
+    long total = size;
+    SystemImport slot = store.newGsiSlot();
+    new Thread(() -> {
+      // 7z 要随机读：能拿到文件描述符就顺便给一个通道（拿不到也照样能导别的格式）
+      // （AutoCloseInputStream 管着描述符，只关一次：两边各关一次会被 fdsan 当成错误直接杀掉）
+      try (java.io.FileInputStream seekIn = openForSeek(uri);
+          InputStream in = ctx.getContentResolver().openInputStream(uri)) {
+        if (in == null) throw new IOException("读不到文件");
+        String line = slot.importFrom(in, name, total, (what, d, all) -> {
+          sysWhat = what;
+          sysDone = d;
+          sysAll = all;
+          changed();
+        }, seekIn == null ? null : seekIn.getChannel());
+        post("导入系统完成：" + line);
+        importingSys = false;
+        changed();
+        if (done != null) ui.post(() -> done.done(slot.id()));
+      } catch (Exception | OutOfMemoryError e) {
+        // OutOfMemoryError：7z / xz 极限压缩的字典可以上百 MB 到 1.5 GB，解压要一样大的内存。
+        // 不接住的话整个 App 闪退
+        String why = e instanceof OutOfMemoryError
+            ? "压缩包用的字典太大，手机给 App 的内存不够解（7z 极限压缩常见），请在电脑上解压成 .img 或重新压成 .img.xz 再导入"
+            : e.getMessage();
+        slot.delete();
+        importingSys = false;
+        post("导入系统失败：" + why);
+        toast("导入失败：" + why);
+        changed();
+      }
+    }, "import-system").start();
+  }
+
+  public String displayName(Uri uri) {
+    try (android.database.Cursor c = ctx.getContentResolver().query(uri,
+        new String[] {android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+      if (c != null && c.moveToFirst() && !c.isNull(0)) return c.getString(0);
+    } catch (Exception ignored) {
+    }
+    String s = uri.getLastPathSegment();
+    return s != null ? s : "文件";
+  }
+
+  // ---- 后台活（建新机、复制、修补） ----
+
+  public interface Job {
+    void run() throws Exception;
+  }
+
+  public void runJob(String what, Job j, Runnable done) {
+    job = what;
+    changed();
+    new Thread(() -> {
+      try {
+        j.run();
+        job = null;
+        changed();
+        if (done != null) ui.post(done);
+      } catch (Exception e) {
+        job = null;
+        toast(what + "失败：" + e.getMessage());
+        changed();
+      }
+    }, "job").start();
+  }
+
+  // ---- 开机 ----
+
+  /** 开不了机的原因（null = 能开） */
+  public String cannotStart(VmConfig c) {
+    if (vm != null) return current != null && current.id.equals(c.id) ? "已经在运行" : "「" + current.name + "」还开着，先关掉它";
+    if (busy) return "正在启动";
+    if (!new File(ctx.getApplicationInfo().nativeLibraryDir, "libumlandroid.so").exists())
+      return "这个 APK 里没有安卓版内核（编译时没运行 android/build-app.sh）";
+    if (!store.image.ready()) return "还没下载系统";
+    if (c.isGsi() && store.gsiOf(c) == null) return "它用的导入系统已经删了，在设置里换一个系统或重新导入";
+    if (job != null) return job + "，等它做完";
+    return null;
+  }
+
+  /** 渲染器已经按别的尺寸起了（这个进程里开过另一种分辨率的机）：要重开 App 才能用这台的分辨率 */
+  public boolean needsRelaunch(VmConfig c) {
+    int[] r = c.resolution();
+    return VmGfx.startedWidth != 0 && (VmGfx.startedWidth != r[0] || VmGfx.startedHeight != r[1]);
+  }
+
+  public int[] screenSize(VmConfig c) {
+    if (VmGfx.startedWidth != 0 && isRunning(c)) return new int[] {VmGfx.startedWidth, VmGfx.startedHeight};
+    return c.resolution();
+  }
+
+  public void start(VmConfig c) {
+    String why = cannotStart(c);
+    if (why != null) {
+      toast(why);
+      return;
+    }
+    File kernel = new File(ctx.getApplicationInfo().nativeLibraryDir, "libumlandroid.so");
+    current = c;
+    busy = true;
+    clearLog();
+    stage = 0;
+    Arrays.fill(stageAt, 0);
+    zygoteDeaths = 0;
+    sfDeaths = 0;
+    stopping = false;
+    shuttingDown = false;
+    startedAt = 0;
+    bootedAfter = 0;
+    cpuPct = -1;
+    rssMb = 0;
+    ksuLoaded = null;
+    ksuManager = null;
+    koReplaced = false;
+    kernelVersion = null;
+    lastCpu = -1;
+    setStatus("启动中：内核", WORK);
+    c.lastRun = System.currentTimeMillis();
+    c.save();
+    VmService.update(ctx);
+    new Thread(() -> {
+      String end;
+      try {
+        end = runVm(c, kernel);
+      } catch (Exception e) {
+        end = stopping ? "（已停止）" : "（运行失败：" + e + "）";
+      } catch (Error e) {
+        end = "（运行出错：" + e + "）";
+      } finally {
+        HostWatch.stop();
+      }
+      String e = end;
+      boolean failed = !stopping && stage < DONE;
+      vm = null;
+      vmPid = 0;
+      console = null;
+      boolean again = restartPending;
+      restartPending = false;
+      shuttingDown = false;
+      if (importing) importDone("导入 APK：虚拟机已停止，没装完");
+      if (ksuBusy) ksuDone("KSU：虚拟机已停止");
+      perfBusy = false;
+      busy = false;
+      if (stopping) setStatus("已关机", IDLE);
+      else if (stage < DONE) setStatus("开机失败：停在「" + STAGES[stage][1] + "」", ERR);
+      else setStatus("已关机", IDLE);
+      writeLog(e);
+      post(e);
+      appendGfxLog();
+      post(deviceLine());
+      closeLogFile();
+      if (failed) saveFailedLog(c);
+      VmService.update(ctx);
+      changed();
+      // 虚拟机自己退出的（开机失败，或者开完机后才崩）：存一份诊断摘要进「历史」。这里已经在后台线程；
+      // 要在下面重新开机之前做完（重新开机会清空 last.log）
+      if (!stopping || failed) saveBootDigest(c);
+      if (again) ui.post(() -> start(c));
+    }, "vm").start();
+  }
+
+  private String gfxFeatures(int mode) {
+    return mode == 0 ? "GlAsyncSwap:enabled,AsyncComposeSupport:enabled,SyncBufferData:disabled"
+        : mode == 1 ? "GlAsyncSwap:enabled,AsyncComposeSupport:enabled" : "";
+  }
+
+  /** 渲染方式和已经起来的渲染器不一样（要重开 App） */
+  public boolean gfxModeStale() {
+    String applied = VmGfx.appliedFeatures();
+    return applied != null && !applied.equals(gfxFeatures(gfxMode));
+  }
+
+  public void setGfxMode(int m) {
+    gfxMode = m;
+    store.prefs().edit().putInt("gfxMode", m).apply();
+  }
+
+  private String runVm(VmConfig c, File kernel) throws Exception {
+    File dir = c.dir;
+    openLogFile(c);
+    // init_boot 分区：没有就按 Root 选项准备（修补好 KernelSU 或原厂）
+    File ib = BootLoader.initBoot(dir);
+    if (!ib.exists() || ib.length() < 4096) {
+      store.prepareInitBoot(c);
+      post("新建 init_boot 分区（" + (BootLoader.patchedFamily(dir) != null ? "已装 " + VmStore.rootName(c.root) : "原厂") + "）");
+    }
+    SystemImport gsi = store.gsiOf(c);
+    boolean gsiBoot = gsi != null;
+    File userdata = c.userdata();
+    post("「" + c.name + "」：" + store.systemName(c) + " · " + store.summary(c));
+    if (gsiBoot) post("系统：导入的 " + gsi.info() + "（vendor、内核用原版的）");
+    if (!userdata.exists()) {
+      try (RandomAccessFile f = new RandomAccessFile(userdata, "rw")) {
+        f.setLength(VmStore.USERDATA_BYTES);
+      }
+      post("新建 /data（" + (VmStore.USERDATA_BYTES >> 30) + " GB 稀疏文件），第一次启动会格式化");
+    }
+    File gfxLog = new File(ctx.getFilesDir(), "vmgfx.log");
+    // 清空而不是删除：渲染线程在第二次以后启动时还活着，它一直握着旧文件的句柄，删掉的话新日志就空了
+    try { new java.io.FileOutputStream(gfxLog, false).close(); } catch (Exception ignored) { gfxLog.delete(); }
+    int[] res = c.resolution();
+    int gw = VmGfx.startedWidth != 0 ? VmGfx.startedWidth : res[0], gh = VmGfx.startedWidth != 0 ? VmGfx.startedHeight : res[1];
+    String gfxSock = VmGfx.ensureStarted(ctx.getCacheDir(), gfxLog, gw, gh, gfxFeatures(gfxMode));
+    if (gw != res[0] || gh != res[1]) post("注意：这台的分辨率 " + res[0] + "×" + res[1] + " 要重开 App 才生效，这次还是 " + gw + "×" + gh);
+    String applied = VmGfx.appliedFeatures();
+    int am = 2;
+    for (int m = 0; m < 3; m++) if (gfxFeatures(m).equals(applied)) am = m;
+    post("渲染器：" + GFX_MODE_DESC[am] + (gfxModeStale() ? "（和开发者选项里选的不一样：要把 App 划掉重开）" : ""));
+    post(gfxSock != null ? "图形渲染器已就绪" : "注意：" + VmGfx.error() + "，图形服务会起不来");
+    File netSock = new File(ctx.getCacheDir(), "vmnet.sock");
+    Process net = null;
+    if (c.net) net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock);
+    else post("网络：这台关了网络");
+    try {
+      // 「bootloader」：每次开机从 init_boot 取 ramdisk，拼上 APK 里的 vinit 交给内核。
+      // 安卓里重启（比如 KernelSU 刷完要重启）时内核退出码 99（内核参数 reboot_exit），重新取一遍再开机
+      File initrd = new File(ctx.getFilesDir(), "boot-ramdisk.img");
+      int quickReboots = 0;
+      while (true) {
+        String desc = BootLoader.prepareInitrd(ctx, dir, initrd);
+        koReplaced = desc.contains("换成 APK 里的");
+        post(desc);
+        long t0 = System.nanoTime();
+        String end = bootKernel(c, kernel, initrd, userdata, gfxSock, net != null ? netSock : null, gsiBoot, gw);
+        if (lastExit != REBOOT_EXIT || stopping) return end;
+        writeLog(end);
+        post(end);
+        if ((System.nanoTime() - t0) / 1e9 < 120 && ++quickReboots >= 3)
+          return "（连续 3 次开机不到 2 分钟就重启，停下了。可以在「KernelSU」里还原原版 init_boot 再启动）";
+        post("—— 虚拟机里要求重启：重新读 init_boot，再开机 ——");
+        stage = 0;
+        Arrays.fill(stageAt, 0);
+        zygoteDeaths = 0;
+        sfDeaths = 0;
+        ksuLoaded = null;
+        setStatus("重启中：内核", WORK);
+      }
+    } finally {
+      if (net != null) net.destroy();
+    }
+  }
+
+  /** 虚拟机进程和渲染器线程在手机上的 nice 值（安卓的 THREAD_PRIORITY_URGENT_DISPLAY，和系统合成线程一样） */
+  private static final int VM_HOST_NICE = -8;
+  private static final String GUEST_MAC = "5a:94:ef:e4:0c:ee";
+  /** 内核参数 reboot_exit：虚拟机里重启时内核以这个退出码结束，App 重新读 init_boot 再开机（内核补丁 0015） */
+  private static final int REBOOT_EXIT = 99;
+
+  private static String hostNice(int pid) {
+    try (BufferedReader r = new BufferedReader(new java.io.FileReader("/proc/" + pid + "/stat"))) {
+      String st = r.readLine();
+      return st.substring(st.lastIndexOf(')') + 2).split(" ")[16];
+    } catch (Exception e) {
+      return "?";
+    }
+  }
+
+  private static int pidOf(Process p) {
+    java.util.regex.Matcher m = java.util.regex.Pattern.compile("pid=(\\d+)").matcher(p.toString());
+    return m.find() ? Integer.parseInt(m.group(1)) : 0;
+  }
+
+  /** 启动网络程序，等它建好 socket；没有或失败时返回 null（虚拟机照样启动，只是没网）。 */
+  private Process startNet(File exe, File sock) {
+    if (!exe.exists()) {
+      post("注意：这个 APK 里没有网络程序（libvmnet.so），虚拟机没有网");
+      return null;
+    }
+    sock.delete();
+    try {
+      ProcessBuilder pb = new ProcessBuilder(exe.getPath(), sock.getPath());
+      pb.redirectErrorStream(true);
+      Process p = pb.start();
+      Thread t = new Thread(() -> {
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+          String line;
+          while ((line = r.readLine()) != null) {
+            // 一加/OPPO 的系统 libc 解析域名时往 stderr 打调试行（DNS_CACHE: ...），不是 vmnet 的日志
+            if (line.isEmpty() || line.startsWith("DNS_CACHE:")) continue;
+            String l = "vmnet: " + line;
+            writeLog(l);
+            post(l);
+          }
+        } catch (IOException ignored) {
+        }
+      }, "vmnet-log");
+      t.setDaemon(true);
+      t.start();
+      for (int i = 0; i < 150 && !sock.exists() && p.isAlive(); i++) Thread.sleep(20);
+      if (!sock.exists()) {
+        post("注意：网络程序没起来" + (p.isAlive() ? "" : "（退出码 " + p.exitValue() + "）") + "，虚拟机没有网");
+        p.destroy();
+        return null;
+      }
+      return p;
+    } catch (Exception e) {
+      post("注意：网络程序启动失败（" + e.getMessage() + "），虚拟机没有网");
+      return null;
+    }
+  }
+
+  public String extraArgs() {
+    return store.prefs().getString("extraArgs", "").trim();
+  }
+
+  private String bootKernel(VmConfig c, File kernel, File initrd, File userdata, String gfxSock, File netSock,
+      boolean gsiBoot, int guestW) throws Exception {
+    AndroidImage image = store.image;
+    File dir = c.dir;
+    List<String> cmd = new ArrayList<>(Arrays.asList(
+        kernel.getPath(),
+        "mem=" + store.memMb(c) + "M",
+        "ncpus=" + Math.max(1, Math.min(c.cpus, VmStore.KERNEL_MAX_CPUS)),
+        "initrd=" + initrd.getPath(),
+        "reboot_exit"));
+    if (gsiBoot) {
+      // GSI 的 system 里自带 product 和 system_ext，不挂这两个盘。user 版 GSI 的 init 会强制打开 SELinux，
+      // 内核参数 selinux_permissive=1 让它保持宽容模式（内核补丁 0018），和原版一样
+      cmd.addAll(Arrays.asList(
+          "ubd0r=" + store.gsiOf(c).system().getPath(),
+          "ubd1r=" + image.part("vendor").getPath(),
+          "ubd2r=" + image.part("system_dlkm").getPath(),
+          "ubd3=" + userdata.getPath(),
+          "ubd4=" + BootLoader.initBoot(dir).getPath(),
+          "vm.disks=system,vendor,system_dlkm,userdata,init_boot",
+          "selinux_permissive=1"));
+    } else {
+      cmd.addAll(Arrays.asList(
+          "ubd0r=" + image.part("system").getPath(),
+          "ubd1r=" + image.part("vendor").getPath(),
+          "ubd2r=" + image.part("product").getPath(),
+          "ubd3r=" + image.part("system_ext").getPath(),
+          "ubd4r=" + image.part("system_dlkm").getPath(),
+          "ubd5=" + userdata.getPath(),
+          "ubd6=" + BootLoader.initBoot(dir).getPath(),
+          "vm.disks=system,vendor,product,system_ext,system_dlkm,userdata,init_boot"));
+    }
+    cmd.addAll(Arrays.asList(
+        "androidboot.hardware=ranchu",
+        "androidboot.selinux=permissive",
+        "androidboot.logcat=*:S",
+        "androidboot.serialno=VM" + c.id.toUpperCase(Locale.ROOT),
+        "printk.devkmsg=on",
+        "con=null",
+        "con0=fd:0,fd:1",
+        "hostfs=" + shareDir().getPath(),
+        "seccomp=on",
+        // 屏幕密度：模拟器镜像里没设，安卓按 160 算。720×1280 用 320（360dp 宽，和手机一样的布局）
+        "vm.prop.ro.sf.lcd_density=" + (c.dpi > 0 ? c.dpi : guestW * 320 / 720),
+        // 导航栏：模拟器靠这个属性打开（0 = 没有实体键、显示导航栏）
+        "vm.prop.qemu.hw.mainkeys=0"));
+    if (gfxSock != null) {
+      cmd.add("goldfish_pipe=" + gfxSock);
+      cmd.add("androidboot.opengles.version=196608");
+    }
+    if (netSock != null) cmd.add("vec0:transport=bess,dst=" + netSock.getPath() + ",mac=" + GUEST_MAC);
+    if (store.prefs().getBoolean("cohostTest", false)) cmd.addAll(Arrays.asList(COHOST_TEST_ARGS.split(" ")));
+    // 内核默认把 stub 写进 memfd 再 exec；有的系统（例如更新后的 Android 16）会拒绝 exec memfd，
+    // 日志里就是「stub is gone」。stub 的副本随 APK 装在原生库目录，内核直接从文件 exec 它，两边都能走。
+    // 想退回 memfd 方式：在「附加内核参数」里写 stub_exe=memfd（这个词只给 App 看，不会传给内核）
+    File stubExe = new File(ctx.getApplicationInfo().nativeLibraryDir, "libstubexe.so");
+    boolean stubArgGiven = false;
+    for (String a : extraArgs().split("\\s+")) if (a.startsWith("stub_exe=")) stubArgGiven = true;
+    if (stubExe.isFile() && !stubArgGiven) cmd.add("stub_exe=" + stubExe.getPath());
+    // 宿主看门狗：进程被冻结/限速时内核会打 "cohost: watchdog: host paused N s"，分清是宿主晾着还是客户机自己卡住
+    boolean wdGiven = false;
+    for (String a : extraArgs().split("\\s+")) if (a.startsWith("cohost_watchdog=")) wdGiven = true;
+    if (!wdGiven) cmd.add("cohost_watchdog=30");
+    // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
+    for (String a : extraArgs().split("\\s+"))
+      if (!a.isEmpty() && !cmd.contains(a) && !a.equals("stub_exe=memfd")) cmd.add(a);
+    String bootLine = "启动：" + TextUtils.join(" ", cmd.subList(1, cmd.size())).replace(dir.getPath() + "/", "")
+        .replace(image.dir.getPath() + "/", "");
+    // 日志文件里也记一行（诊断摘要读的是文件）
+    writeLog(bootLine);
+    post(bootLine);
+
+    ProcessBuilder pb = new ProcessBuilder(cmd);
+    pb.redirectErrorStream(true);
+    pb.environment().put("TMPDIR", ctx.getCacheDir().getPath());
+    long t0 = System.nanoTime();
+    // 宿主状态记录（前后台、亮灭屏、心跳）+ WakeLock；虚拟机线程结束时在 start() 里 stop
+    // 宿主调度优先级：子进程都继承 fork 它的线程的 nice 值，所以只在 start() 前后临时把当前线程调高
+    int tid = android.os.Process.myTid();
+    int oldPrio = android.os.Process.getThreadPriority(tid);
+    try {
+      android.os.Process.setThreadPriority(VM_HOST_NICE);
+    } catch (Exception e) {
+      post("注意：调不了虚拟机进程优先级（" + e.getMessage() + "）");
+    }
+    Process p;
+    try {
+      p = pb.start();
+    } finally {
+      try {
+        android.os.Process.setThreadPriority(oldPrio);
+      } catch (Exception ignored) {
+      }
+    }
+    vm = p;
+    vmPid = pidOf(p);
+    HostWatch.start(ctx, t0, vmPid);
+    post("宿主调度优先级：虚拟机进程 nice " + hostNice(vmPid) + "（目标 " + VM_HOST_NICE + "）");
+    console = new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8);
+    busy = false;
+    if (startedAt == 0) startedAt = SystemClock.elapsedRealtime();
+    ui.removeCallbacks(tick);
+    ui.post(tick);
+    changed();
+    try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+      String line;
+      while ((line = r.readLine()) != null) {
+        double s = (System.nanoTime() - t0) / 1e9;
+        String l = String.format(Locale.ROOT, "[%6.1f] %s", s, line);
+        writeLog(l);
+        checkStage(c, line, s);
+        Runnable go = swipeStart;
+        if (go != null && line.contains(SWIPE_MARK)) {
+          swipeStart = null;
+          ui.post(go);
+        }
+        checkProbe(line);
+        if (importing) checkImport(line);
+        if (ksuBusy) checkKsu(line);
+        if (perfBusy) checkPerf(line);
+        // SELinux 的 avc 拒绝（permissive 下只是记录）刷屏太多，界面上不显示，日志文件里有
+        if (line.contains("avc:  denied")) continue;
+        post(l);
+      }
+    }
+    int code = p.waitFor();
+    lastExit = code;
+    if (code == REBOOT_EXIT) return String.format(Locale.ROOT, "（虚拟机重启，这次运行了 %.1f 秒）", (System.nanoTime() - t0) / 1e9);
+    String took = String.format(Locale.ROOT, "（虚拟机结束，运行 %.1f 秒，退出码 %d", (System.nanoTime() - t0) / 1e9, code);
+    if (code == 137 || code == 9) took += "：被系统杀掉了，可能是子进程限制没关，或者手机内存不够";
+    return took + "）";
+  }
+
+  private void checkStage(VmConfig c, String line, double sec) {
+    if (kernelVersion == null && line.startsWith("Linux version ")) {
+      String[] f = line.split(" ");
+      if (f.length > 2) kernelVersion = f[2];
+    }
+    if (line.contains("Service 'surfaceflinger'") && (line.contains("exited") || line.contains("received signal"))) {
+      sfDeaths++;
+      setStatus("图形服务 surfaceflinger 崩溃了 " + sfDeaths + " 次，请分享日志", ERR);
+      return;
+    }
+    if (line.contains("Service 'zygote'") && (line.contains("exited") || line.contains("received signal"))) {
+      zygoteDeaths++;
+      if (zygoteDeaths <= 3) autoDiagnose();
+      if (sfDeaths > 0) return;
+      setStatus("zygote 退出了 " + zygoteDeaths + " 次，正在重启（停在：" + STAGES[stage][1] + "）", ERR);
+      return;
+    }
+    if (line.startsWith("reboot: Restarting system")) {
+      setStatus("重启中……", WORK);
+      return;
+    }
+    if (line.contains("InitFatalReboot") || line.startsWith("reboot: ")) {
+      if (!shuttingDown) setStatus("安卓 init 出错要求重启（停在：" + STAGES[stage][1] + "），请分享日志", ERR);
+      return;
+    }
+    for (int i = STAGES.length - 1; i > stage; i--) {
+      if (line.contains(STAGES[i][0])) {
+        for (int j = stage + 1; j <= i; j++) if (stageAt[j] == 0) stageAt[j] = sec;
+        stage = i;
+        if (STAGES[i][0].contains("bootanim")) send(PROBE_URLS_CMD);
+        if (i == DONE) {
+          send(PROBE_URLS_CMD);
+          bootedAfter = (int) sec;
+          c.bootSec = (int) sec;
+          c.save();
+          setStatus("运行中", OK);
+          send(probeCmd());
+          ui.post(() -> {
+            for (Listener l : listeners) l.onBooted(c);
+          });
+          ui.postDelayed(this::autoDiagnose, 5000);
+          ui.postDelayed(this::netDiagnose, 30000);
+          // 开完机：等自动诊断的结果进了日志，在后台存一份诊断摘要进「历史」
+          final Process bootedVm = vm;
+          ui.postDelayed(() -> {
+            if (vm != bootedVm || bootedVm == null || stopping || stage < DONE) return;
+            new Thread(() -> saveBootDigest(c), "boot-digest").start();
+          }, 20000);
+        } else {
+          setStatus("启动中", WORK);
+        }
+        return;
+      }
+    }
+  }
+
+  /** 开机完成后问一下：KernelSU 加载了没有、装的是哪家的管理器 */
+  private String probeCmd() {
+    StringBuilder pk = new StringBuilder();
+    for (String[] f : KSU_FAMILIES) pk.append(f[2]).append(' ');
+    return "if [ -d /sys/module/kernelsu ]; then echo KSU_LOADED$(echo =1); else echo KSU_LOADED$(echo =0); fi; "
+        + "for p in " + pk.toString().trim() + "; do pm path $p >/dev/null 2>&1 && echo KSU_MGR$(echo =)$p && break; done";
+  }
+
+  private void checkProbe(String line) {
+    String l = line.trim();
+    if (l.contains("$(")) return;
+    if (l.equals("KSU_LOADED=1")) ksuLoaded = true;
+    else if (l.equals("KSU_LOADED=0")) ksuLoaded = false;
+    else if (l.startsWith("KSU_MGR=")) ksuManager = l.substring(8);
+    else return;
+    changed();
+  }
+
+  /** 每秒：运行时长、内存、CPU */
+  private final Runnable tick = new Runnable() {
+    @Override
+    public void run() {
+      if (vm == null) return;
+      rssMb = vmRssMb();
+      sampleCpu();
+      changed();
+      ui.postDelayed(this, 2000);
+    }
+  };
+
+  private long vmRssMb() {
+    int pid = vmPid;
+    if (pid <= 0) return 0;
+    try (BufferedReader r = new BufferedReader(new java.io.FileReader("/proc/" + pid + "/status"))) {
+      String l;
+      while ((l = r.readLine()) != null)
+        if (l.startsWith("VmRSS:")) return Long.parseLong(l.replaceAll("[^0-9]", "")) / 1024;
+    } catch (Exception ignored) {
+    }
+    return 0;
+  }
+
+  private long lastCpu = -1, lastCpuAt;
+
+  /** 虚拟机用的 CPU：这个 App 的子进程（内核和每个客户机进程对应的宿主进程）的 CPU 时间之和 */
+  private void sampleCpu() {
+    long sum = 0;
+    int me = android.os.Process.myPid();
+    File[] ps = new File("/proc").listFiles();
+    if (ps == null) return;
+    for (File f : ps) {
+      String n = f.getName();
+      if (n.isEmpty() || n.charAt(0) < '0' || n.charAt(0) > '9') continue;
+      int pid;
+      try {
+        pid = Integer.parseInt(n);
+      } catch (NumberFormatException e) {
+        continue;
+      }
+      if (pid == me) continue;
+      try (BufferedReader r = new BufferedReader(new java.io.FileReader(new File(f, "stat")))) {
+        String st = r.readLine();
+        String[] x = st.substring(st.lastIndexOf(')') + 2).split(" ");
+        if (x[0].equals("vmnet")) continue;
+        sum += Long.parseLong(x[11]) + Long.parseLong(x[12]);
+      } catch (Exception ignored) {
+      }
+    }
+    long now = SystemClock.elapsedRealtime();
+    if (lastCpu >= 0 && now > lastCpuAt && current != null) {
+      double ticks = (sum - lastCpu) * 1000.0 / 100.0;  // USER_HZ = 100 → 毫秒
+      cpuPct = (int) Math.max(0, Math.min(100, ticks * 100 / ((now - lastCpuAt) * Math.max(1, current.cpus))));
+    }
+    lastCpu = sum;
+    lastCpuAt = now;
+  }
+
+  /** zygote 被杀时自动往控制台敲命令把原因打出来，分享的日志里直接带着 Java 层的崩溃堆栈 */
+  private void autoDiagnose() {
+    send("echo ==自动诊断==; uname -r; getprop sys.boot_completed; "
+        + "echo 崩溃次数：$(logcat -d -b crash | grep -c \"Process: \"); "
+        + "logcat -d -b crash -v brief | grep -E \"Abort message|>>> |#0[0-9] \" | tail -24; "
+        + "echo 启动镜像：; logcat -d | grep -E \"Could not create image space|imageless|Failed to mmap at expected\" | cut -c1-200 | head -4; "
+        + "echo 开机动画结束：$(getprop service.bootanim.exit); ls /dev/input; "
+        + "logcat -d -b main,system -v brief | grep -E \"^[EF]/\" "
+        + "| grep -vE \"E/ashmem|GenerationRegistry|lcd_density|RenderEngineType\" | tail -40; "
+        + "echo ==自动诊断结束==");
+  }
+
+  /**
+   * 安卓默认的联网检测要连 www.google.com，国内连不上，网络会被标成「部分连接」。换成国内能访问的地址。
+   * 后台任务碰终端会被 SIGTTOU 停住，所以用 setsid 放进新会话。
+   */
+  private static final String PROBE_URLS_CMD =
+      "setsid sh -c 'until settings put global captive_portal_http_url http://connectivitycheck.gstatic.cn/generate_204; do sleep 1; done; "
+          + "settings put global captive_portal_https_url https://www.google.cn/generate_204; "
+          + "settings put global captive_portal_fallback_url http://www.google.cn/generate_204; "
+          + "settings put global captive_portal_other_fallback_urls http://connectivitycheck.gstatic.cn/generate_204' </dev/null >/dev/null 2>&1 &";
+
+  public void netDiagnose() {
+    send("echo ==网络诊断==; ip -4 addr show eth1 | grep inet; "
+        + "dumpsys connectivity | grep -E \"Active default network\"; "
+        + "dumpsys connectivity 2>/dev/null | grep -m1 \"NetworkAgentInfo{\" | grep -oE \"Capabilities: [A-Z_&]*\"; "
+        + "logcat -d | grep -E \"NetworkMonitor/\" | grep -E \"PROBE|isCaptivePortal\" | cut -c1-200 | tail -6; "
+        + "echo ==网络诊断结束==");
+  }
+
+  // ---- 关机、重启、控制台 ----
+
+  public void send(String cmd) {
+    Writer w = console;
+    if (w == null) return;
+    new Thread(() -> {
+      try {
+        w.write(cmd + "\n");
+        w.flush();
+      } catch (Exception e) {
+        post("（发送失败：" + e.getMessage() + "）");
+      }
+    }).start();
+  }
+
+  /** 控制台里敲的命令（日志页下面的输入框） */
+  public boolean sendCommand(String cmd) {
+    if (console == null) {
+      toast("虚拟机没在运行");
+      return false;
+    }
+    post("$ " + cmd);
+    send(cmd);
+    return true;
+  }
+
+  /** 强制停止：直接结束虚拟机进程（相当于拔电源） */
+  public void forceStop() {
+    stopping = true;
+    Process p = vm;
+    if (p != null) p.destroy();
+  }
+
+  /**
+   * 关机：安卓的控制台 shell 起来以后让它自己关（reboot -p，/data 不会坏）；
+   * 还没到那一步或者 30 秒没关掉，就直接停。之后再按一次就是强制停止。
+   */
+  public void shutdown() {
+    if (vm == null) return;
+    if (shuttingDown) {
+      forceStop();
+      return;
+    }
+    shuttingDown = true;
+    if (console == null || stage < SHELL_STAGE) {
+      forceStop();
+      return;
+    }
+    stopping = true;
+    setStatus("正在关机……", WORK);
+    send("su 0 reboot -p");
+    Process p = vm;
+    ui.postDelayed(() -> {
+      if (vm != null && vm == p) {
+        post("（30 秒没关掉，强制停止）");
+        forceStop();
+      }
+    }, 30000);
+  }
+
+  /** 重启：安卓起来了就让它自己重启（内核以退出码 99 结束，App 重新读 init_boot 再开机）；否则停掉再开 */
+  public void restart() {
+    if (vm == null) return;
+    if (console != null && stage >= SHELL_STAGE) {
+      setStatus("重启中……", WORK);
+      send("su 0 reboot");
+      return;
+    }
+    restartPending = true;
+    forceStop();
+  }
+
+  public File shareDir() {
+    File d = new File(ctx.getFilesDir(), "vmshare");
+    d.mkdirs();
+    return d;
+  }
+
+  // ---- 导入 APK ----
+
+  private static final String IMPORT_NAME = "import.apk";
+  private static final String IMPORT_MARK = "==导入结束==";
+  private volatile int importSeq;
+  private volatile Runnable importAfter;
+
+  public void importApk(Uri uri, Runnable after) {
+    if (!booted()) {
+      toast("等安卓启动完成再导入");
+      return;
+    }
+    if (importing) {
+      toast("上一个还在安装");
+      return;
+    }
+    String name = displayName(uri);
+    importing = true;
+    importAfter = after;
+    changed();
+    new Thread(() -> {
+      File dst = new File(shareDir(), IMPORT_NAME);
+      long n = 0;
+      byte[] head = new byte[4];
+      try (InputStream in = ctx.getContentResolver().openInputStream(uri); OutputStream o = new FileOutputStream(dst)) {
+        if (in == null) throw new IOException("读不到文件");
+        byte[] buf = new byte[1 << 16];
+        int r;
+        while ((r = in.read(buf)) > 0) {
+          if (n < 4) System.arraycopy(buf, 0, head, (int) n, (int) Math.min(4 - n, r));
+          o.write(buf, 0, r);
+          n += r;
+        }
+      } catch (Exception e) {
+        dst.delete();
+        importDone("导入失败：拷贝文件出错（" + e.getMessage() + "）");
+        return;
+      }
+      // APK 就是 zip（PK\3\4）；.xapk/.apks 这类拆分包也是 zip，但 pm install 装不了
+      if (head[0] != 'P' || head[1] != 'K') {
+        dst.delete();
+        importDone("导入失败：「" + name + "」不是 APK");
+        return;
+      }
+      dst.setReadable(true, false);
+      post(String.format(Locale.ROOT, "导入 APK：%s（%.1f MB），在虚拟机里安装……", name, n / 1048576.0));
+      send("su 0 sh -c '" + MOUNT_SHARE + "pm install -r /mnt/vmshare/" + IMPORT_NAME + "; rm -f /mnt/vmshare/" + IMPORT_NAME
+          + "'; echo ==导入$(echo 结束)==");
+      int seq = importSeq;
+      ui.postDelayed(() -> {
+        if (importing && importSeq == seq) importDone("导入：3 分钟没等到结果，看日志里 pm install 的输出");
+      }, 180000);
+    }, "import-apk").start();
+  }
+
+  private void checkImport(String line) {
+    String l = line.trim();
+    if (l.startsWith("Success")) {
+      Runnable a = importAfter;
+      importDone("导入 APK：安装成功");
+      if (a != null) ui.post(a);
+    } else if (l.contains("Can't find service: package")) {
+      importDone("导入 APK：虚拟机里的系统服务还没起来，等开机完成再试");
+    } else if (l.startsWith("Failure") || l.startsWith("Error:") || l.contains("Exception occurred")) {
+      importDone("导入 APK：安装失败（" + l + "）");
+    } else if (l.contains(IMPORT_MARK) && !l.contains("$(echo")) {
+      importDone("导入 APK：结束，没看到 pm install 的结果，看日志");
+    }
+  }
+
+  private void importDone(String msg) {
+    if (!importing) return;
+    importing = false;
+    importAfter = null;
+    importSeq++;
+    post(msg);
+    writeLog(msg);
+    toast(msg);
+    changed();
+  }
+
+  // ---- KernelSU（LKM 模式）----
+  //
+  // 内核本身不带 KernelSU，开了模块支持。各家的 kernelsu.ko 按这个内核编好放在 APK 里。
+  // init_boot 修补后：/init = ksuinit、/init.real → vinit、/kernelsu.ko。App 当 bootloader，开机时读 init_boot。
+  // 修补可以 App 自己做（BootLoader.patchKsu，关机时），也可以在虚拟机里用管理器 / ksud 做（下面这些）。
+
+  /** {家族, 名字, 管理器包名（空格分隔，按顺序找）} */
+  public static final String[][] KSU_FAMILIES = {
+    {"official", "官方 KernelSU", "me.weishu.kernelsu"},
+    {"nova", "SukiSU-Nova", "com.sukisu.nova com.sukisu.ultra com.sukisu.nova.pr"},
+  };
+  private static final String KSU_MARK = "==KSU结束==";
+  private static final String KSU_FLASHED = "==刷入成功==";
+  private static final String MOUNT_SHARE =
+      "mkdir -p /mnt/vmshare; grep -q \" /mnt/vmshare hostfs \" /proc/mounts || mount -t hostfs none /mnt/vmshare; ";
+  private static final String FLASH_CHECK =
+      "if [ -z \"$f\" ]; then echo 没找到要刷的镜像; elif [ \"$(head -c 8 \"$f\")\" != ANDROID! ]; then echo 不是安卓 boot 镜像：$f; "
+      + "else echo 刷入 $f; dd if=\"$f\" of=/dev/block/by-name/init_boot bs=1048576 conv=fsync && sync && echo ==刷入$(echo 成功)==; fi";
+  private volatile boolean ksuRebootAfter, ksuFlashed;
+  private volatile int ksuSeq;
+
+  /** 关机时：App 自己修补（或换一家） */
+  public void ksuPatch(VmConfig c, String family, Runnable done) {
+    if (isRunning(c)) {
+      toast("关机后才能修补");
+      return;
+    }
+    runJob("修补 init_boot", () -> {
+      BootLoader.patchKsu(ctx, c.dir, family);
+      c.root = family;
+      c.save();
+    }, () -> {
+      toast("已修补：下次开机加载 " + VmStore.rootName(family));
+      if (done != null) done.run();
+    });
+  }
+
+  /** 关机时：还原原厂 init_boot */
+  public void ksuRestoreStock(VmConfig c, Runnable done) {
+    if (isRunning(c)) {
+      toast("关机后才能还原");
+      return;
+    }
+    runJob("还原 init_boot", () -> {
+      BootLoader.writeStock(ctx, BootLoader.initBoot(c.dir));
+      c.root = VmConfig.ROOT_NONE;
+      c.save();
+    }, () -> {
+      toast("已还原原版 init_boot，下次开机不加载 KernelSU");
+      if (done != null) done.run();
+    });
+  }
+
+  private boolean ksuReady() {
+    if (!booted()) {
+      toast("等安卓启动完成");
+      return false;
+    }
+    if (ksuBusy) {
+      toast("上一个 KernelSU 操作还没完");
+      return false;
+    }
+    return true;
+  }
+
+  /** 把 APK 里的 kernelsu-*.ko、示例 KPM 和原厂 init_boot.img 拷进共享目录 ksu/（虚拟机里是 /mnt/vmshare/ksu） */
+  private void stageKsuFiles() throws IOException {
+    File d = new File(shareDir(), "ksu");
+    d.mkdirs();
+    d.setReadable(true, false);
+    d.setExecutable(true, false);
+    for (String[] f : KSU_FAMILIES) {
+      File ko = new File(d, "kernelsu-" + f[0] + ".ko");
+      BootLoader.copyAsset(ctx, "ksu/kernelsu-" + f[0] + ".ko", ko);
+      ko.setReadable(true, false);
+    }
+    String[] assets = ctx.getAssets().list("ksu");
+    if (assets != null)
+      for (String a : assets) {
+        if (!a.endsWith(".kpm")) continue;
+        File kpm = new File(d, a);
+        BootLoader.copyAsset(ctx, "ksu/" + a, kpm);
+        kpm.setReadable(true, false);
+      }
+    File img = new File(d, "init_boot.img");
+    BootLoader.copyAsset(ctx, "init_boot.img", img);
+    img.setReadable(true, false);
+  }
+
+  private void ksuRun(String what, boolean rebootAfter, String cmd) {
+    ksuBusy = true;
+    ksuRebootAfter = rebootAfter;
+    changed();
+    post("KSU：" + what);
+    writeLog("KSU：" + what);
+    new Thread(() -> {
+      try {
+        stageKsuFiles();
+      } catch (IOException e) {
+        ksuDone("KSU：准备文件失败（" + e.getMessage() + "）");
+        return;
+      }
+      send("su 0 sh -c '" + MOUNT_SHARE + cmd + "'; echo ==KSU$(echo 结束)==");
+      int seq = ++ksuSeq;
+      ui.postDelayed(() -> {
+        if (ksuBusy && ksuSeq == seq) ksuDone("KSU：3 分钟没等到结果，看日志");
+      }, 180000);
+    }, "ksu").start();
+  }
+
+  /** 把 kernelsu.ko 和原厂 init_boot.img 放进虚拟机的 Download/KernelSU（管理器里自己修补用） */
+  public void ksuPrepare() {
+    if (!ksuReady()) return;
+    ksuRun("把 kernelsu.ko 和原厂 init_boot.img 放进虚拟机 Download/KernelSU", false,
+        "d=/sdcard/Download/KernelSU; mkdir -p $d && cp /mnt/vmshare/ksu/* $d/ && ls -l $d");
+  }
+
+  /** 刷入虚拟机 Download 里最新的 kernelsu_patched_*.img，然后重启 */
+  public void ksuFlashPatched() {
+    if (!ksuReady()) return;
+    ksuRun("刷入修补好的 init_boot", true,
+        "f=$(ls -t /sdcard/Download/kernelsu_patched_*.img 2>/dev/null | head -n 1); " + FLASH_CHECK);
+  }
+
+  /** 用虚拟机里已装的管理器自带的 ksud 修补并刷入，然后重启 */
+  public void ksuOneClick(int which) {
+    if (!ksuReady()) return;
+    String[] f = KSU_FAMILIES[which];
+    ksuRun("用 " + f[1] + " 管理器自带的 ksud 修补 init_boot 并刷入", true,
+        "p=; for c in " + f[2] + "; do p=$(pm path $c 2>/dev/null | head -n 1 | sed s/^package://); "
+        + "[ -n \"$p\" ] && { echo 找到管理器 $c; break; }; done; "
+        + "if [ -z \"$p\" ]; then echo 虚拟机里没装 " + f[1] + " 管理器（找的包名：" + f[2] + "），先用「导入 APK」装上。"
+        + "虚拟机里像 KernelSU 管理器的应用：; pm list packages | grep -iE \"ksu|kernelsu|sukisu|weishu\" || echo （没有）; "
+        + "else k=$(ls ${p%/*}/lib/*/libksud.so 2>/dev/null | head -n 1); "
+        + "if [ -z \"$k\" ]; then for f in ${p%/*}/lib/*/lib*.so; do case ${f##*/} in libkptools.so|libadbroot.so) continue;; esac; "
+        + "grep -q boot-patch \"$f\" 2>/dev/null && { k=$f; echo ksud 是 ${f##*/}; break; }; done; fi; "
+        + "if [ -z \"$k\" ]; then echo 找不到管理器里的 ksud（${p%/*}/lib 下没有 libksud.so，也没有带 boot-patch 的库）; ls -lR ${p%/*}/lib; "
+        + "else cd /data/local/tmp && \"$k\" boot-patch -b /dev/block/by-name/init_boot --flash -m /mnt/vmshare/ksu/kernelsu-" + f[0]
+        + ".ko && echo ==刷入$(echo 成功)==; fi; fi");
+  }
+
+  /** 运行中：把原厂 init_boot 刷回去并重启 */
+  public void ksuRestoreRunning() {
+    if (!ksuReady()) return;
+    ksuRun("恢复原厂 init_boot", true, "f=/mnt/vmshare/ksu/init_boot.img; " + FLASH_CHECK);
+  }
+
+  /** 在虚拟机里打开管理器 */
+  public void openManager() {
+    String p = ksuManager;
+    if (p == null) {
+      toast("虚拟机里还没装管理器");
+      return;
+    }
+    send("monkey -p " + p + " -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1");
+  }
+
+  private void checkKsu(String line) {
+    String l = line.trim();
+    if (l.contains("$(echo")) return;
+    if (l.contains(KSU_FLASHED)) {
+      ksuFlashed = true;
+    } else if (l.contains(KSU_MARK)) {
+      if (ksuFlashed && ksuRebootAfter) {
+        ksuDone("KSU：init_boot 已刷入，正在重启虚拟机");
+        VmConfig c = current;
+        if (c != null) {
+          String fam = BootLoader.patchedFamily(c.dir);
+          c.root = fam != null ? fam : VmConfig.ROOT_NONE;
+          c.save();
+        }
+        send("su 0 reboot");
+      } else if (ksuRebootAfter) {
+        ksuDone("KSU：没刷成，看日志里的输出");
+      } else {
+        ksuDone("KSU：完成，看日志里的输出");
+      }
+    }
+  }
+
+  private void ksuDone(String msg) {
+    ksuBusy = false;
+    ksuFlashed = false;
+    post(msg);
+    writeLog(msg);
+    toast(msg);
+    changed();
+  }
+
+  // ---- 测速（M0 基准）：同一个程序 libvmperf.so 先在手机上跑，再放进虚拟机跑，对比每项的倍数 ----
+
+  private static final String PERF_MARK = "==测速结束==";
+  private static final String[][] PERF_NAMES = {
+    {"cpu_loop", "纯计算"},
+    {"memcpy", "内存拷贝"},
+    {"syscall", "系统调用"},
+    {"syscall_p1", "  新自旋策略"},
+    {"clock_gettime", "读时钟"},
+    {"clock_gettime_p1", "  新自旋策略"},
+    {"page_fault", "缺页（每页）"},
+    {"mmap_munmap", "映射+解除映射"},
+    {"mmap_munmap_p1", "  新自旋策略"},
+    {"pipe_pingpong", "进程间往返"},
+    {"pipe_pingpong_p1", "  新自旋策略"},
+    {"fork_exit_wait", "创建进程"},
+    {"fork_exec_wait", "启动程序"},
+    {"file_write_fsync", "写文件+落盘"},
+    {"file_read_cached", "读文件（缓存）"},
+  };
+  private volatile int perfSeq;
+  private final Map<String, String[]> perfVm = new LinkedHashMap<>();
+  private final StringBuilder perfStats = new StringBuilder();
+  private Map<String, String[]> perfHost = new LinkedHashMap<>();
+  public volatile String perfTable;
+
+  public void perfRun() {
+    if (!booted()) {
+      toast("等安卓启动完成再测");
+      return;
+    }
+    if (perfBusy || ksuBusy || importing) {
+      toast("有别的操作在进行，等它结束");
+      return;
+    }
+    perfBusy = true;
+    perfVm.clear();
+    perfStats.setLength(0);
+    changed();
+    post("测速：先在手机上跑，再在虚拟机里跑同一个程序（各约 15 秒），这期间别操作");
+    new Thread(() -> {
+      File bin = new File(ctx.getApplicationInfo().nativeLibraryDir, "libvmperf.so");
+      Map<String, String[]> host = new LinkedHashMap<>();
+      try {
+        Process p = new ProcessBuilder(bin.getPath(), ctx.getCacheDir().getPath()).redirectErrorStream(true).start();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+          String line;
+          while ((line = r.readLine()) != null) {
+            writeLog("手机：" + line);
+            parsePerf(line, host);
+          }
+        }
+        p.waitFor();
+        File dst = new File(shareDir(), "vmperf");
+        try (InputStream in = new java.io.FileInputStream(bin); OutputStream os = new FileOutputStream(dst)) {
+          byte[] buf = new byte[1 << 16];
+          int n;
+          while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+        }
+        dst.setReadable(true, false);
+        dst.setExecutable(true, false);
+      } catch (Exception e) {
+        perfBusy = false;
+        post("测速：手机上跑不起来（" + e.getMessage() + "）");
+        changed();
+        return;
+      }
+      perfHost = host;
+      post("测速：手机上跑完，开始在虚拟机里跑");
+      send("su 0 sh -c '" + MOUNT_SHARE + "cp /mnt/vmshare/vmperf /data/local/tmp/vmperf && chmod 755 /data/local/tmp/vmperf"
+          + " && /data/local/tmp/vmperf /data/local/tmp; rm -f /data/local/tmp/vmperf'; echo ==测速$(echo 结束)==");
+      int seq = ++perfSeq;
+      ui.postDelayed(() -> {
+        if (perfBusy && perfSeq == seq) {
+          perfBusy = false;
+          post("测速：3 分钟没等到虚拟机的结果，看日志");
+          changed();
+        }
+      }, 180000);
+    }, "perf").start();
+  }
+
+  private static void parsePerf(String line, Map<String, String[]> into) {
+    String l = line.trim();
+    int i = l.indexOf("PERF ");
+    if (i < 0) return;
+    String[] f = l.substring(i + 5).trim().split("\\s+");
+    if (f.length >= 3) into.put(f[0], new String[] {f[1], f[2]});
+  }
+
+  private void checkPerf(String line) {
+    if (line.contains("$(echo")) return;
+    parsePerf(line, perfVm);
+    int si = line.indexOf("STAT ");
+    if (si >= 0) perfStats.append(line.substring(si + 5).trim()).append('\n');
+    if (!line.contains(PERF_MARK)) return;
+    perfBusy = false;
+    StringBuilder sb = new StringBuilder();
+    sb.append(String.format(Locale.ROOT, "%-14s %12s %12s  %s\n", "项目", "手机", "虚拟机", "虚拟机相对手机"));
+    for (String[] n : PERF_NAMES) {
+      String[] h = perfHost.get(n[0].replace("_p1", "")), v = perfVm.get(n[0]);
+      if (v == null && n[0].endsWith("_p1")) continue;
+      String hs = h == null ? "-" : h[0] + " " + h[1];
+      String vs = v == null ? "-" : v[0] + " " + v[1];
+      String ratio = "";
+      try {
+        if (h != null && v != null) {
+          double hv = Double.parseDouble(h[0]), vv = Double.parseDouble(v[0]);
+          double r = "ns".equals(h[1]) ? vv / hv : hv / vv;
+          ratio = r >= 1 ? String.format(Locale.ROOT, "慢 %.1f 倍", r) : String.format(Locale.ROOT, "快 %.1f 倍", 1 / r);
+        }
+      } catch (NumberFormatException ignored) {
+      }
+      sb.append(String.format(Locale.ROOT, "%-14s %12s %12s  %s\n", n[1], hs, vs, ratio));
+    }
+    if (perfStats.length() > 0) sb.append("\n交接计数（/proc/umlstat）：\n").append(perfStats);
+    String table = sb.toString();
+    VmConfig c = current;
+    perfTable = table;
+    writeLog("测速结果（App 版本 " + version() + "，" + (c != null ? c.cpus : 0) + " 核）：\n" + table);
+    post("测速结果：\n" + table);
+    result("测速结果（" + (c != null ? c.cpus : 0) + " 核）", table);
+    changed();
+  }
+
+  // ---- 测流畅度 ----
+
+  // 当前在前台的应用包名（取有焦点的窗口）
+  private static final String FOCUS_PKG =
+      "P=$(dumpsys window 2>/dev/null | grep -m1 mCurrentFocus | sed -E 's/.* u[0-9]+ ([^/} ]+).*/\\1/'); ";
+  private static final int MEASURE_SEC = 10;
+  /**
+   * 把 gfxinfo framestats（每帧各阶段的时间戳，纳秒）按阶段求平均，看一帧的时间花在哪：
+   * 起步（输入、等主线程开始）→ 动画 → 布局和录制绘制（主线程）→ 等 RenderThread → 同步和上传纹理
+   * → 发绘制指令（GL 指令经 goldfish pipe 送到主机渲染器）→ 交换缓冲（取/送图形缓冲）。
+   */
+  private static final String FRAMESTATS_AWK =
+      "awk -F, '/^Flags,/{for(i=1;i<=NF;i++)c[$i]=i;h=1;next} "
+          + "h&&$1==0{v=$c[\"IntendedVsync\"];A=$c[\"AnimationStart\"];P=$c[\"PerformTraversalsStart\"];Q=$c[\"SyncQueued\"];"
+          + "S=$c[\"SyncStart\"];I=$c[\"IssueDrawCommandsStart\"];W=$c[\"SwapBuffers\"];F=$c[\"FrameCompleted\"];"
+          + "V=$c[\"Vsync\"];H=$c[\"HandleInputStart\"];D=$c[\"DequeueBufferDuration\"];"
+          // 有的帧某些时间戳是 0 或对不上（没走完整流程），各段都要在 0～1 秒之间才算
+          + "if(v<=0||A<v||P<A||Q<P||S<Q||I<S||W<I||F<W||F-v>1e9){bad++;next}"
+          + "n++;a+=A-v;b+=P-A;d+=Q-P;w+=S-Q;y+=I-S;x+=W-I;z+=F-W;"
+          + "q+=D;r+=$c[\"QueueBufferDuration\"];t+=F-v;"
+          // 起步再拆三段：vsync 信号晚到（主线程收到的帧时间比计划晚）、主线程醒来、处理触摸事件
+          + "if(V>=v&&H>=V&&A>=H){k++;g1+=V-v;g2+=H-V;g3+=A-H}"
+          // 记下最慢的 3 帧各段耗时，看慢帧卡在哪一段
+          + "T=F-v;o=sprintf(\"%.0f ms（起步 %.1f 动画 %.1f 布局绘制 %.1f 等渲染线程 %.1f 同步上传 %.1f 发绘制指令 %.1f 交换缓冲 %.1f 其中取缓冲 %.1f）\","
+          + "T/1e6,(A-v)/1e6,(P-A)/1e6,(Q-P)/1e6,(S-Q)/1e6,(I-S)/1e6,(W-I)/1e6,(F-W)/1e6,D/1e6);"
+          + "if(T>t1){t3=t2;s3=s2;t2=t1;s2=s1;t1=T;s1=o}else if(T>t2){t3=t2;s3=s2;t2=T;s2=o}else if(T>t3){t3=T;s3=o}} "
+          + "END{if(n){m=n*1e6;printf \"逐帧拆分（%d 帧，另有 %d 帧数据不全没算，平均毫秒）：总 %.1f = 起步 %.1f + 动画 %.1f + 布局绘制 %.1f "
+          + "+ 等渲染线程 %.1f + 同步上传 %.1f + 发绘制指令 %.1f + 交换缓冲 %.1f（其中取缓冲 %.1f 送缓冲 %.1f）\\n\","
+          + "n,bad,t/m,a/m,b/m,d/m,w/m,y/m,x/m,z/m,q/m,r/m;"
+          + "if(k)printf \"起步拆分（%d 帧）：vsync 晚到 %.1f + 主线程醒来 %.1f + 处理触摸 %.1f\\n\",k,g1/k/1e6,g2/k/1e6,g3/k/1e6;"
+          + "print \"最慢的 3 帧：\";print \" \"s1;print \" \"s2;print \" \"s3}}'";
+
+  /**
+   * 调度等待：前台应用主线程、它的 RenderThread、surfaceflinger 主线程在滑动期间的
+   * /proc/TID/schedstat（运行时间、在运行队列里等 CPU 的时间、上 CPU 次数，纳秒）。
+   * 「平均每次等」大，说明线程被唤醒后要排很久才轮到（虚拟 CPU 被别的线程占着，或者空闲的虚拟 CPU 醒得慢）。
+   */
+  private static final String SCHED_SNAP =
+      "L=$(pidof $P); for t in $L $(grep -lx RenderThread /proc/$L/task/*/comm 2>/dev/null | cut -d/ -f5) $(pidof surfaceflinger) $(grep -lx gfpiped /proc/[0-9]*/comm 2>/dev/null | cut -d/ -f3); "
+          + "do echo $t $(cat /proc/$t/comm) $(cat /proc/$t/schedstat); done";
+  private static final String SCHED_DIFF =
+      "echo 调度等待（滑动期间）：; while read t c a w n; do echo $t $c $(cat /proc/$t/schedstat 2>/dev/null); done "
+          + "< /data/local/tmp/vmsched0 > /data/local/tmp/vmsched1; "
+          + "awk 'NR==FNR{a[$1]=$3;w[$1]=$4;n[$1]=$5;next} ($1 in a)&&NF>=5{da=($3-a[$1])/1e6;dw=($4-w[$1])/1e6;dn=$5-n[$1];"
+          + "printf \" %s：运行 %.0f ms，排队等 CPU %.0f ms，上 CPU %d 次，平均每次等 %.2f ms\\n\",$2,da,dw,dn,dn?dw/dn:0}' "
+          + "/data/local/tmp/vmsched0 /data/local/tmp/vmsched1; ";
+
+  /**
+   * 详细调度统计（v39）：用 su 打开 schedstats，把被测的三个线程的 /proc/TID/sched 清零，
+   * 并记下所有线程的 schedstat。测完打印三个线程单次最长的排队、阻塞、连续运行，
+   * 以及滑动期间全系统跑得最多、排队最久的线程，找 100 ms 以上的卡顿是谁造成的。
+   */
+  private static final String SCHED_DETAIL_START =
+      "su 0 rm -f /data/local/tmp/vmall0 /data/local/tmp/vmall1 /data/local/tmp/vmcomm; "
+          + "su 0 sh -c 'echo 1 > /proc/sys/kernel/sched_schedstats; for t in $(cut -d\" \" -f1 /data/local/tmp/vmsched0); do echo 0 > /proc/$t/sched; done; grep -H \"\" /proc/[0-9]*/task/*/schedstat' > /data/local/tmp/vmall0; ";
+  /** 控制台出现这一行，说明准备命令跑完了。命令里写成 $(echo …) 拼出来，回显的命令行本身不会匹配到 */
+  private static final String SWIPE_MARK = "==开始滑动==";
+  private static final String SCHED_DETAIL_END =
+      "su 0 sh -c 'for t in $(cut -d\" \" -f1 /data/local/tmp/vmsched0); do echo \"== $(cat /proc/$t/comm)\"; cat /proc/$t/sched; done' > /data/local/tmp/vmsd 2>/dev/null; echo 单次最长（滑动期间，ms）：; awk '/^== /{if(n)print o;n=$2;o=\" \"n\"：\";next} /sum_block_runtime/{o=o\"阻塞共 \"int($NF)\"，\"} /sleep_max/{o=o\"睡最长 \"int($NF)\"，\"} /block_max/{o=o\"阻塞(D)最长 \"int($NF)\"，\"} /exec_max/{o=o\"一口气运行最长 \"int($NF)\"，\"} /wait_max/{o=o\"排队最长 \"int($NF)\"，\"} /iowait_sum/{o=o\"等IO共 \"int($NF)} END{if(n)print o}' /data/local/tmp/vmsd; "
+          + "su 0 sh -c 'grep -H \"\" /proc/[0-9]*/task/*/schedstat' > /data/local/tmp/vmall1; su 0 sh -c 'grep -H \"\" /proc/[0-9]*/task/*/comm' > /data/local/tmp/vmcomm; su 0 sh -c 'echo 0 > /proc/sys/kernel/sched_schedstats'; "
+          + "echo 显卡通道（gfpiped，微秒）：; cat /proc/gfpipe_stats; awk 'function k(){split($0,x,\"/\");t=x[5];p=x[3];r=substr($0,index($0,\":\")+1)} FILENAME~/vmcomm/{k();c[t]=r;next} FILENAME~/vmall0/{k();split(r,v,\" \");a[t]=v[1];w[t]=v[2];next} {k();split(r,v,\" \");if((t in a)&&v[2]>=w[t]&&v[2]-w[t]<6e10)printf \"%.0f %.0f %s（%s）\\n\",(v[1]-a[t])/1e6,(v[2]-w[t])/1e6,c[t],c[p]}' /data/local/tmp/vmcomm /data/local/tmp/vmall0 /data/local/tmp/vmall1 > /data/local/tmp/vmtop; echo 滑动期间跑得最多的线程（运行 ms、排队 ms、线程（进程））：; sort -rn /data/local/tmp/vmtop | head -12; echo 排队最久的线程：; sort -k2,2 -rn /data/local/tmp/vmtop | head -6; ";
+
+  /**
+   * 跟踪（v43，可选）：滑动期间用 atrace 记下调度（sched）、图形/界面/输入的跟踪段，再加上内核高精度定时器事件。
+   * 测完在虚拟机里用 awk 统计：定时器到点后多久才进中断（UML 的定时器靠主机信号），线程被唤醒到真正上 CPU 要多久
+   * （分目标核空闲/在忙，看空闲的虚拟 CPU 醒得慢不慢），合成服务发出 app 刷新信号到应用开始画帧的延迟，
+   * 以及各进程耗时最多的跟踪段（比如 dequeueBuffer 等在哪、合成服务每帧忙什么）。
+   */
+  private static final String TRACE_START =
+      "su 0 rm -f /data/local/tmp/vmtrace; su 0 atrace --async_start -b 8192 gfx view input sched 2>&1 | tail -2; "
+          + "su 0 sh -c 'cd /sys/kernel/tracing/events/timer && echo 1 > hrtimer_start/enable && echo 1 > hrtimer_expire_entry/enable'; ";
+  /** 一停手先关掉记录，后面的统计命令不混进跟踪里 */
+  private static final String TRACE_STOP = "su 0 sh -c 'echo 0 > /sys/kernel/tracing/tracing_on'; ";
+  private static final String TRACE_AWK =
+      "awk '"
+          + "function bk(x){return x<50?0:x<100?1:x<200?2:x<500?3:x<1000?4:x<2000?5:x<5000?6:x<10000?7:8} function pn(t,  f,x){if(!(t in PN)){f=\"/proc/\" t \"/comm\";"
+          + "if((getline x < f)>0)PN[t]=x;else PN[t]=(t in cm)?cm[t]:t;"
+          + "close(f)}return PN[t]} function fv(k,  r){if(!match($0,k \"=[^ ]+\"))return \"\";"
+          + "r=substr($0,RSTART+length(k)+1,RLENGTH-length(k)-1);return r} function hist(a,n,  i,o){o=\"\";for(i=0;i<9;"
+          + "i++)o=o sprintf(\" %s %d\",BL[i],a[n,i]+0);"
+          + "return o} BEGIN{split(\"<50us <0.1ms <0.2ms <0.5ms <1ms <2ms <5ms <10ms ≥10ms\",z,\" \");for(i=1;i<=9;"
+          + "i++)BL[i-1]=z[i]} { for(i=2;i<=NF&&$i!~/^\\[[0-9]+\\]$/;i++);if(i>NF)next;for(j=i+1;"
+          + "j<=NF&&$j!~/^[0-9]+\\.[0-9]+:$/;j++);if(j>NF)next;c=substr($i,2)+0;ts=substr($j,1,length($j)-1)*1e6;ev=$(j+1);"
+          + "if(!t0)t0=ts;t1=ts;ne++;for(k=i-1;k>0&&$k!~/-[0-9]+$/;k--);if(k<1)next;tid=$k;sub(/.*-/,\"\",tid);tid+=0;"
+          + "if(ev==\"sched_switch:\"){p=fv(\"prev_pid\")+0;q=fv(\"next_pid\")+0;delete run[p];"
+          + "if(match($0,/next_comm=.* next_pid=/))cm[q]=substr($0,RSTART+10,RLENGTH-20);cur[c]=q;if(q){run[q]=1;"
+          + "if(q in w){l=ts-w[q];W=(q in idl)?idl[q]:2;wn[q]++;ws[q]+=l;if(l>wm[q])wm[q]=l;gn[W]++;gs[W]+=l;G[W,bk(l)]++;"
+          + "delete w[q];delete idl[q]}} next} if(ev==\"sched_waking:\"){q=fv(\"pid\")+0;if(!(q in run)&&!(q in w))w[q]=ts;"
+          + "next} if(ev==\"sched_wakeup:\"){q=fv(\"pid\")+0;if(!(q in run)){if(!(q in w))w[q]=ts;x=fv(\"target_cpu\")+0;"
+          + "idl[q]=(cur[x]==0)?1:0};next} if(ev==\"hrtimer_start:\"){h=fv(\"hrtimer\");se[h]=fv(\"softexpires\");"
+          + "hf[h]=fv(\"function\");next} if(ev==\"hrtimer_expire_entry:\"){h=fv(\"hrtimer\");if(h in se){f=hf[h];"
+          + "K=f==\"tick_sched_timer\"?\"时钟节拍\":f==\"hrtimer_wakeup\"?\"线程定时睡眠\":f==\"timerfd_tmrproc\"?\"timerfd（合成服务的刷新信号定时器）\":\"其它\";"
+          + "l=(fv(\"now\")-se[h])/1000;tn[K]++;tsum[K]+=l;if(l>tm[K])tm[K]=l;T[K,bk(l)]++;delete se[h]};"
+          + "next} if(ev==\"tracing_mark_write:\"){s=substr($0,index($0,\"tracing_mark_write: \")+20);y=substr(s,1,1);"
+          + "if(y==\"B\"){n=split(s,v,\"|\");g=v[2]+0;nm=substr(s,length(v[1])+length(v[2])+3);d=++sp[tid];sn[tid,d]=nm;"
+          + "sg[tid,d]=g;st[tid,d]=ts;if(nm~/^Choreographer#doFrame/&&lv>0){l=ts-lv;dn[g]++;dsum[g]+=l;if(l>dm[g])dm[g]=l;"
+          + "D[g,bk(l)]++}} else if(y==\"E\"){if(sp[tid]>0){d=sp[tid]--;nm=sn[tid,d];gsub(/[0-9]+/,\"N\",nm);"
+          + "nm=substr(nm,1,60);K=sg[tid,d]\"|\"nm;l=ts-st[tid,d];an[K]++;as[K]+=l;"
+          + "if(l>am[K])am[K]=l}} else if(y==\"C\"&&index(s,\"|VSYNC-app|\"))lv=ts} } END{printf \"跟踪：%d 条事件，覆盖 %.1f 秒\\n\",ne,(t1-t0)/1e6;"
+          + "print \"定时器迟到（到点后多久才进中断，微秒）：\";"
+          + "for(K in tn)printf \" %s：%d 次，平均 %.0f，最长 %.0f；%s\\n\",K,tn[K],tsum[K]/tn[K],tm[K],hist(T,K);"
+          + "print \"线程被唤醒到真正上 CPU（微秒）：\";split(\"目标核在忙,目标核空闲,不明\",gl,\",\");for(W=0;W<3;"
+          + "W++)if(gn[W])printf \" %s：%d 次，平均 %.0f；%s\\n\",gl[W+1],gn[W],gs[W]/gn[W],hist(G,W);"
+          + "print \"唤醒等待合计最多的线程（线程(tid) 次数 平均us 最长us 合计ms）：\";"
+          + "for(q in wn)printf \"%.1f %s(%d) %d %.0f %.0f %.1f\\n\",ws[q]/1e3,cm[q],q,wn[q],ws[q]/wn[q],wm[q],ws[q]/1e3 | \"sort -rn | head -15 | cut -d\\\" \\\" -f2-\";"
+          + "close(\"sort -rn | head -15 | cut -d\\\" \\\" -f2-\");"
+          + "print \"合成服务发出 app 刷新信号 → 应用开始画这一帧（Choreographer#doFrame，微秒）：\";"
+          + "for(g in dn)printf \" %s：%d 帧，平均 %.0f，最长 %.0f；%s\\n\",pn(g),dn[g],dsum[g]/dn[g],dm[g],hist(D,g);"
+          + "print \"各进程耗时最多的跟踪段（进程｜段名：次数 平均ms 最长ms 合计ms）：\";for(K in an){split(K,v,\"|\");"
+          + "printf \"%.1f %s｜%s：%d %.2f %.1f %.0f\\n\",as[K]/1e3,pn(v[1]),substr(K,length(v[1])+2),an[K],as[K]/an[K]/1e3,am[K]/1e3,as[K]/1e3 | \"sort -rn | head -40 | cut -d\\\" \\\" -f2-\"} close(\"sort -rn | head -40 | cut -d\\\" \\\" -f2-\");"
+          + "}"
+          + "'";
+  private static final String TRACE_END =
+      "echo 跟踪分析（滑动期间）：; su 0 sh -c 'atrace --async_stop -o /data/local/tmp/vmtrace >/dev/null 2>&1; "
+          + "echo 0 > /sys/kernel/tracing/events/timer/enable; chmod 644 /data/local/tmp/vmtrace'; ls -l /data/local/tmp/vmtrace; "
+          + TRACE_AWK + " /data/local/tmp/vmtrace; ";
+
+  private volatile Runnable swipeStart;
+  private volatile boolean swiping;
+
+  public void measureSmoothness() {
+    if (!booted()) {
+      toast("等安卓启动完成再测");
+      return;
+    }
+    if (smoothLabel != null) return;
+    send(FOCUS_PKG + SCHED_SNAP + " > /data/local/tmp/vmsched0; " + SCHED_DETAIL_START
+        + SCHED_SNAP + " > /data/local/tmp/vmsched0; head -1 /proc/stat > /data/local/tmp/vmcpu0; echo 0 > /proc/gfpipe_stats; "
+        + "dumpsys gfxinfo $P reset >/dev/null 2>&1; dumpsys SurfaceFlinger --timestats -clear -enable >/dev/null 2>&1; "
+        + (trace ? TRACE_START : "")
+        + "echo ==开始$(echo 滑动)==");
+    smoothLabel = "准备中";
+    changed();
+    toast(autoSwipe ? "准备中（约 5 秒），之后 App 自己滑 10 秒，别碰虚拟机屏幕" : "准备中（约 5 秒），按钮变成「滑动 10」再开始来回滑");
+    Runnable go = this::startSwipe;
+    swipeStart = go;
+    ui.postDelayed(() -> {
+      if (swipeStart == go) {
+        swipeStart = null;
+        go.run();
+      }
+    }, 20000);
+  }
+
+  private void runAutoSwipe(long durationMs) {
+    swiping = true;
+    new Thread(() -> {
+      long t0 = SystemClock.uptimeMillis();
+      boolean left = true;
+      int gestures = 0;
+      try {
+        while (swiping && SystemClock.uptimeMillis() - t0 < durationMs - 400) {
+          float from = left ? 0.8f : 0.2f, to = left ? 0.2f : 0.8f, y = 0.45f;
+          VmScreen.synthTouch(0, from, y);
+          long g0 = SystemClock.uptimeMillis();
+          while (true) {
+            Thread.sleep(8);
+            long e = SystemClock.uptimeMillis() - g0;
+            if (e >= 300) break;
+            VmScreen.synthTouch(1, from + (to - from) * e / 300f, y);
+          }
+          VmScreen.synthTouch(1, to, y);
+          VmScreen.synthTouch(2, to, y);
+          gestures++;
+          left = !left;
+          Thread.sleep(450);
+        }
+      } catch (InterruptedException ignored) {
+        VmScreen.synthTouch(2, 0.5f, 0.45f);
+      }
+      swiping = false;
+      post("自动滑动：" + gestures + " 次翻页手势");
+      writeLog("自动滑动：" + gestures + " 次翻页手势");
+    }, "auto-swipe").start();
+  }
+
+  private void startSwipe() {
+    VmGfx.stats();  // 清零渲染器统计
+    if (autoSwipe) {
+      runAutoSwipe(MEASURE_SEC * 1000L);
+      toast("开始测：App 自动来回翻页 " + MEASURE_SEC + " 秒，别碰屏幕");
+    } else {
+      toast("开始测：接下来 " + MEASURE_SEC + " 秒请在虚拟机里来回滑动");
+    }
+    for (int i = MEASURE_SEC; i > 0; i--) {
+      int left = i;
+      ui.postDelayed(() -> {
+        smoothLabel = "滑动 " + left;
+        changed();
+      }, (MEASURE_SEC - i) * 1000L);
+    }
+    ui.postDelayed(() -> {
+      smoothLabel = null;
+      changed();
+      boolean tr = trace;
+      send((tr ? TRACE_STOP : "") + "echo ==流畅度==; " + FOCUS_PKG + "echo 前台应用：$P，核数 $(nproc)，负载 $(cat /proc/loadavg); "
+          + "head -1 /proc/stat | cat /data/local/tmp/vmcpu0 - | awk '{u[NR]=$2+$3;s[NR]=$4+$7+$8;i[NR]=$5;o[NR]=$6} "
+          + "END{U=u[2]-u[1];S=s[2]-s[1];I=i[2]-i[1];O=o[2]-o[1];T=U+S+I+O;if(T>0)printf \"滑动期间 CPU：用户态 %d%% 内核态 %d%% 空闲 %d%% 等IO %d%%\\n\",U*100/T,S*100/T,I*100/T,O*100/T}'; "
+          + "dumpsys gfxinfo $P framestats | " + FRAMESTATS_AWK + "; "
+          + SCHED_DIFF
+          + SCHED_DETAIL_END
+          + "echo 分组修复（内核补丁 0009）：$(cat /sys/module/kernel/parameters/cgroup1_cap_nice_migrate); "
+          + "echo 桌面所在的 cgroup：$(grep -E \"cpu,|cpuset|:cpu:\" /proc/$(pidof $P)/cgroup | tr \"\\n\" \" \"); "
+          + "echo 调度域（应为 MC，即唤醒时会找空闲的核）：$(grep -m1 ^domain /proc/schedstat | cut -d\" \" -f1-3); "
+          + "dumpsys gfxinfo $P | grep -E \"Total frames|Janky frames|percentile|Number (Missed|Slow|Frozen)|HISTOGRAM\" | grep -v GPU | head -12; "
+          + "dumpsys SurfaceFlinger --timestats -dump 2>/dev/null | grep -E \"^(totalFrames|missedFrames|clientCompositionFrames|averageFrameDuration|averageRenderEngineTiming|displayOnTime)\" | head -8; "
+          + "echo 停手后 4 秒里占 CPU 最多的线程（找空转的服务）：; top -H -b -d 4 -n 2 -m 10 2>/dev/null | tail -11; "
+          + (tr ? TRACE_END : "")
+          + "echo ==流畅度结束==");
+      String gfx = VmGfx.stats();
+      post("渲染器统计（滑动期间）：" + gfx);
+      writeLog("渲染器统计（滑动期间）：" + gfx);
+      toast("可以停手了，正在整理结果（约 10 秒），看到「==流畅度结束==」再分享日志");
+    }, MEASURE_SEC * 1000L);
+  }
+
+  // ---- 机制测试（手机上 vmbench；最小 Linux 里再测一遍）、同址模式 M1 / C0 ----
+
+  private volatile Process benchProc;
+
+  private void bench(String line) {
+    synchronized (benchLog) {
+      benchLog.append(line).append('\n');
+    }
+    changed();
+  }
+
+  public void runBench(boolean uml) {
+    if (benchBusy) return;
+    if (uml && vm != null) {
+      toast("先关掉正在运行的虚拟手机");
+      return;
+    }
+    benchBusy = true;
+    synchronized (benchLog) {
+      benchLog.setLength(0);
+    }
+    changed();
+    String libDir = ctx.getApplicationInfo().nativeLibraryDir;
+    new Thread(() -> {
+      String end;
+      try {
+        if (uml) {
+          end = benchKernel(libDir);
+        } else {
+          end = exec(Arrays.asList(new File(libDir, "libvmbench.so").getPath(), "7"), 300, null);
+        }
+      } catch (Exception e) {
+        end = "（运行失败：" + e + "）";
+      }
+      if (end != null) bench(end);
+      bench(deviceLine());
+      benchProc = null;
+      benchBusy = false;
+      changed();
+    }, "bench").start();
+  }
+
+  public void stopBench() {
+    Process p = benchProc;
+    if (p != null) p.destroy();
+  }
+
+  private String benchKernel(String libDir) throws Exception {
+    File kernel = new File(libDir, "libuml.so");
+    if (!kernel.exists()) return "（这个 APK 里没有机制测试用的内核：编译时没运行 bench/uml/build.sh）";
+    File disk = new File(ctx.getFilesDir(), "guest.ext4");
+    bench("准备测试用的小磁盘……");
+    InputStream src;
+    try {
+      src = ctx.getAssets().open("guest.ext4");
+    } catch (IOException notPlain) {
+      src = new java.util.zip.GZIPInputStream(ctx.getAssets().open("guest.ext4.gz"));
+    }
+    try (InputStream in = src; OutputStream os = new FileOutputStream(disk)) {
+      byte[] buf = new byte[1 << 16];
+      int n;
+      while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+    }
+    List<String> cmd = new ArrayList<>(Arrays.asList(
+        new File(libDir, "libvmbench.so").getPath(), "--run-pinned", kernel.getPath(), "mem=256M", "ubd0=" + disk.getPath(),
+        "root=/dev/ubda", "rw", "init=/sbin/ginit", "VMB_ROUNDS=3", "con=null", "con0=null,fd:1", "seccomp=on"));
+    bench("启动：" + TextUtils.join(" ", cmd.subList(3, cmd.size())));
+    return exec(cmd, 600, ctx.getCacheDir().getPath());
+  }
+
+  private String exec(List<String> cmd, int timeoutSec, String tmpDir) throws Exception {
+    ProcessBuilder pb = new ProcessBuilder(cmd);
+    pb.redirectErrorStream(true);
+    if (tmpDir != null) pb.environment().put("TMPDIR", tmpDir);
+    long t0 = System.nanoTime();
+    Process p = pb.start();
+    benchProc = p;
+    Thread reader = new Thread(() -> {
+      try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+        String line;
+        while ((line = r.readLine()) != null) {
+          double s = (System.nanoTime() - t0) / 1e9;
+          bench(line.startsWith("GUEST_") ? String.format(Locale.ROOT, "[%.1f 秒] %s", s, line) : line);
+        }
+      } catch (Exception ignored) {
+      }
+    });
+    reader.start();
+    long deadline = t0 + timeoutSec * 1_000_000_000L;
+    Integer code = null;
+    while (code == null) {
+      try {
+        code = p.exitValue();
+      } catch (IllegalThreadStateException stillRunning) {
+        if (System.nanoTime() > deadline) {
+          p.destroy();
+          reader.join(2000);
+          return "（超过 " + timeoutSec + " 秒没结束，已强制停止）";
+        }
+        Thread.sleep(200);
+      }
+    }
+    reader.join(2000);
+    String took = String.format(Locale.ROOT, "（用时 %.1f 秒", (System.nanoTime() - t0) / 1e9);
+    return code == 0 ? took + "）" : took + "，退出码 " + code + "）";
+  }
+
+  /** 同址内核 M1 原型（android/cohost/m1.c）：在手机上直接跑，比较原生系统调用、同址入口、seccomp 兜底、UML 跨进程 */
+  public void m1Run() {
+    File bin = new File(ctx.getApplicationInfo().nativeLibraryDir, "libcohostm1.so");
+    if (!bin.exists()) {
+      toast("这个 APK 里没有 M1 测试程序");
+      return;
+    }
+    if (m1Busy) return;
+    m1Busy = true;
+    changed();
+    post("同址内核 M1 测试：约 10 秒，这期间别操作");
+    new Thread(() -> {
+      Map<String, Double> ns = new java.util.HashMap<>();
+      String libc = null, err = null;
+      boolean ok = false;
+      try {
+        Process p = new ProcessBuilder(bin.getPath()).redirectErrorStream(true).start();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+          String line;
+          while ((line = r.readLine()) != null) {
+            post(line);
+            String[] f = line.split(" ");
+            if (f.length >= 4 && f[0].equals("M1") && f[3].equals("ns")) {
+              try {
+                ns.put(f[1], Double.parseDouble(f[2]));
+              } catch (NumberFormatException ignored) {
+              }
+            } else if (line.startsWith("M1 libc ")) libc = line.substring(8);
+            else if (line.startsWith("M1 check ok")) ok = true;
+          }
+        }
+        int rc = p.waitFor();
+        if (rc != 0) err = "测试程序退出码 " + rc;
+      } catch (Exception e) {
+        err = e.toString();
+      }
+      m1Busy = false;
+      changed();
+      StringBuilder sb = new StringBuilder();
+      if (err != null || !ok) sb.append("⚠ 没跑完").append(err != null ? "：" + err : "（正确性检查没过）").append("\n\n");
+      Double nat = ns.get("native"), co = ns.get("cohost");
+      String[][] rows = {
+        {"native", "原生系统调用（手机本身）"},
+        {"cohost", "同址入口（不进宿主内核）"},
+        {"cohost_sigmask", "同址入口 + 真的屏蔽信号"},
+        {"seccomp_local", "兜底：本进程 SIGSYS"},
+        {"seccomp_remote", "跨进程，不自旋"},
+        {"seccomp_remote_spin", "跨进程，先自旋再睡（现在 UML 的方式）"},
+      };
+      for (String[] row : rows) {
+        Double v = ns.get(row[0]);
+        sb.append(row[1]).append("\n    ");
+        if (v == null || v < 0) sb.append("没测到");
+        else {
+          sb.append(String.format(Locale.ROOT, "%.0f ns", v));
+          if (co != null && co > 0 && !row[0].equals("cohost")) sb.append(String.format(Locale.ROOT, "（同址的 %.1f 倍）", v / co));
+        }
+        sb.append("\n");
+      }
+      if (libc != null) sb.append("\n").append(libc).append("\n");
+      if (co != null && co > 0)
+        sb.append("\nM1 门槛 1000 ns：").append(co < 1000 ? "通过" : "未通过")
+            .append(nat != null && nat > 0 ? String.format(Locale.ROOT, "（原生的 %.2f 倍）", co / nat) : "");
+      String text = sb.toString();
+      post("M1 结果\n" + text);
+      result("同址内核 M1", text + "\n\n" + deviceLine());
+    }, "m1").start();
+  }
+
+  private static final String[][] C0_TESTS = {
+    {"layout", "地址空间放得下内核区"},
+    {"shared", "内核数据跨进程共享、共用句柄、改代码立即生效"},
+    {"seccomp", "按地址放行的 seccomp（兜底）"},
+    {"thread", "裸线程能用 libc（errno、时钟、信号栈）"},
+    {"fault", "本进程内处理缺页"},
+    {"spawn", "新建宿主进程"},
+    {"tramp", "改写跳板（±127 MB）"},
+  };
+  private static final String[][] C0_TIMES = {
+    {"seccomp_trap", "兜底一次往返（SIGSYS）"},
+    {"seccomp_allowed", "放行区系统调用（对照）"},
+    {"fault_native", "原生缺页（对照）"},
+    {"fault_1page", "本进程缺页，每次 1 页（首次分配）"},
+    {"fault_1page_warm", "本进程缺页，每次 1 页（页已在内存）"},
+    {"fault_16page", "本进程缺页，每次 16 页（平均每页）"},
+    {"spawn_clone_files", "新建宿主进程（共用句柄）"},
+    {"spawn_fork", "fork（对照）"},
+  };
+
+  /** 同址模式 C0 探路（docs/cohost.md 第 11 节）：libcohostc0.so 逐项输出 PASS / FAIL / 耗时 / 记录值 */
+  public void c0Run() {
+    File bin = new File(ctx.getApplicationInfo().nativeLibraryDir, "libcohostc0.so");
+    if (!bin.exists()) {
+      toast("这个 APK 里没有 C0 探路程序");
+      return;
+    }
+    if (m1Busy) return;
+    m1Busy = true;
+    changed();
+    post("同址模式 C0 探路：约 10 秒，这期间别操作");
+    new Thread(() -> {
+      Map<String, String> res = new LinkedHashMap<>();
+      Map<String, Double> ns = new java.util.HashMap<>();
+      StringBuilder info = new StringBuilder();
+      String err = null;
+      boolean done = false;
+      try {
+        Process p = new ProcessBuilder(bin.getPath()).redirectErrorStream(true).start();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+          String line;
+          while ((line = r.readLine()) != null) {
+            post(line);
+            if (!line.startsWith("C0 ")) continue;
+            String[] f = line.split(" ", 4);
+            if (f.length >= 3 && (f[1].equals("PASS") || f[1].equals("FAIL"))) {
+              String why = f.length == 4 ? f[3] : "";
+              if (!res.containsKey(f[2]) || f[1].equals("FAIL") && res.get(f[2]).startsWith("✓"))
+                res.put(f[2], (f[1].equals("PASS") ? "✓ " : "✗ ") + why);
+            } else if (f.length >= 4 && f[3].equals("ns")) {
+              try {
+                ns.put(f[1], Double.parseDouble(f[2]));
+              } catch (NumberFormatException ignored) {
+              }
+            } else if (f[1].equals("info") && f.length >= 3) {
+              info.append("  ").append(line.substring(8)).append("\n");
+            } else if (f[1].equals("done")) done = true;
+          }
+        }
+        int rc = p.waitFor();
+        if (rc != 0) err = "探路程序退出码 " + rc;
+      } catch (Exception e) {
+        err = e.toString();
+      }
+      m1Busy = false;
+      changed();
+      StringBuilder sb = new StringBuilder();
+      if (err != null || !done) sb.append("⚠ 没跑完").append(err != null ? "：" + err : "").append("\n\n");
+      int pass = 0;
+      for (String[] t : C0_TESTS) {
+        String v = res.get(t[0]);
+        if (v != null && v.startsWith("✓")) pass++;
+        sb.append(v == null ? "？" : v.substring(0, 1)).append(" ").append(t[1]).append("\n");
+        if (v != null && v.startsWith("✗")) sb.append("    ").append(v.substring(2)).append("\n");
+      }
+      sb.append("\n耗时（每次）\n");
+      for (String[] t : C0_TIMES) {
+        Double v = ns.get(t[0]);
+        sb.append("  ").append(t[1]).append("：").append(v == null || v < 0 ? "没测到" : fmtNs(v)).append("\n");
+      }
+      if (info.length() > 0) sb.append("\n记录\n").append(info);
+      sb.append("\nC0 门槛：").append(pass).append("/").append(C0_TESTS.length).append(pass == C0_TESTS.length ? " 全部通过" : " 项通过");
+      String text = sb.toString();
+      post("C0 结果\n" + text);
+      result("同址模式 C0 探路", text + "\n\n" + deviceLine());
+    }, "c0").start();
+  }
+
+  private static String fmtNs(double v) {
+    if (v >= 1e6) return String.format(Locale.ROOT, "%.2f ms", v / 1e6);
+    if (v >= 1e4) return String.format(Locale.ROOT, "%.1f µs", v / 1e3);
+    return String.format(Locale.ROOT, "%.0f ns", v);
+  }
+}

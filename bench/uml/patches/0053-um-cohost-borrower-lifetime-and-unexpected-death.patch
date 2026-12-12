@@ -1,0 +1,1173 @@
+Subject: [PATCH] um/cohost: borrower lifetime and unexpected death
+
+Nothing tied a borrower to the kernel process, and nothing watched it
+die (C3 entry#6, memory#1, the borrower half of validation#2, the
+verified claim 'reboot', second half). Borrowers are forked with exit
+signal 0 and no PDEATHSIG. kill_off_processes() skips co-hosted mms,
+whose stub pid is -1, and no exitcall knows them. So every borrower
+outlived the kernel process however it ended -- exit, reboot_exit's
+re-exec, a host SIGKILL (the app's Process.destroy()) -- each still
+mapping physmem and the image. And a borrower that died under a live
+task (a host kill, a crash of its own) went unseen: its task stayed
+where it was, on a CPU it never handed back or parked for one, with
+whatever kernel lock it held, and the kernel hung. The kernel looked
+at a borrower's exit only after its task was freed, which such a task
+never is.
+
+- Each borrower, first thing (borrower_start()), asks for SIGKILL when
+  its parent goes: the spawner thread, which lives as long as the
+  kernel process (exit_group, a host SIGKILL, the other threads killed
+  by an execve). If the kernel process died before that, getppid() is
+  no longer it, and the borrower goes at once. Its guest threads die
+  with it.
+- A registry of borrowers in the image's bss: a slot per spawn, taken
+  in cohost_spawn(), with the pid from the spawner, the first task's
+  home, pid and comm, and its wait status. The pid and comm are copies,
+  renamed at each exec of a co-hosted task (cohost_new_exec(), after
+  de_thread()): the reaper never reads a task_struct, which a thread's
+  exec can free (the old leader) while its borrower lives on. tasks
+  counts the borrower's host threads that have a task or are parked for
+  one; the last to exit (cohost_thread_exit()) marks the borrower
+  expected. The test lenders mark theirs before they let go.
+- A host thread of the kernel process, the reaper, waits for every
+  borrower: waitid(P_ALL, WEXITED|__WCLONE|WNOWAIT), then reaps only
+  what the registry names. __WCLONE never sees the classic stubs
+  (SIGCHLD), and run_helper()'s children, clone children as well, are
+  left to their owners. os_cohost_reap() and the test lenders take the
+  status from the registry instead of their own wait4(), so the two
+  never race. It takes no kernel locks. While a foreign zombie stands
+  in the way of the peek, it looks for borrowers' exits slot by slot,
+  20 ms after the zombie is seen and then less and less often, down to
+  once a second, until its owner has reaped it.
+- A borrower reaped while not expected writes 'cohost: borrower H (pid
+  P comm C cpu N) died: signal S' to host stderr, and the kernel
+  panics. If it held a CPU, the reaper hands that CPU back to its CPU
+  thread in the kernel process, with no resume point, and that thread
+  panics (cohost_park()). Every other CPU's holder gets a timer signal
+  whose handler checks the flag first, once a second for 10 s. If the
+  kernel process is still there after 30 s (every CPU waits for the
+  dead one with interrupts off), the reaper aborts it.
+- uml_cleanup() (so last_ditch_exit() too), last, SIGKILLs every
+  borrower still there and waits up to 2 s for each to be gone -- a
+  spawn in flight too: the spawner forks no more from then on, and a
+  slot it has forked but not yet marked live is killed like any.
+- The watchdog's dump also signals each live borrower by its first
+  thread, and names the reaper.
+- /proc/cohost: 'reaper registered N reaped N died N foreign N'.
+- cohost_kill_test=N: the Nth borrower that starts a task (or the next
+  one, if that is gone by then) gets a SIGKILL from a kworker
+  cohost_kill_test_ms (200) later, as the host would kill it.
+
+Test:
+- vm.cohost_selftest=/cohost-hello,linger with
+  vm.cohost_selftest_poweroff and cohost=/cohost-hello: cohost-hello
+  leaves two co-hosted children asleep, one in two threads, and exits;
+  vinit powers off. Before: UML exits 0 and two borrowers still map
+  uml-physmem 5 s later (qemu-test.sh's leftovers). After: 0, at once
+  (2 CPUs and 1).
+- KILL_UML_AT (qemu-test.sh): kill -9 of the kernel process 50-60 s
+  into a cohost_test=20 STRESS=2 boot. Before: two borrowers still map
+  uml-physmem 5 s later. After: 0, at once (2 CPUs and 4).
+- cohost_kill_test=N, under R1 (cohost=/cohost-hello) and under
+  cohost_test=20. Before (this patch with the death report, PDEATHSIG
+  and the exit kill turned off): a hang, and the watchdog's dump of a
+  CPU held by the dead borrower. After: one 'died: signal 9' line and
+  a panic -- on the dead borrower's CPU taken back (1 CPU), or on
+  another CPU's timer signal for a borrower that held none -- UML
+  exits 134, 0 borrowers left. cohost-stress.sh now calls a panic or
+  a 'died' line a FAIL, not a HANG.
+- cohost_test=20 stress (1, 2 and 4 CPUs), R1 at 2 CPUs, cohost=init
+  to vinit's handoff and a classic run: as before, no 'died' line.
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -221,6 +221,7 @@
+ 	int (*fn)(void *);
+ 	void *arg;
+ 	long pid;
++	int reg;		/* 0053: its registry slot */
+ };
+ extern int os_cohost_pool_start(struct os_cohost_pool *pool, void *stack_top);
+ extern int os_cohost_pool_lend(struct os_cohost_pool *pool, int cpu, int (*fn)(void *), void *arg);
+@@ -273,6 +274,14 @@
+ 	int pid, tid;		/* borrowers: its host thread, for IPIs */
+ 	volatile int dead;	/* C2: a thread home whose task is gone */
+ 	unsigned long nsys;	/* its task's syscalls, for /proc/cohost */
++	/*
++	 * 0053: a borrower's first home: its registry slot, and whom to name
++	 * if the borrower dies (copies: the task can be freed before its
++	 * borrower is gone, and the reaper never reads kernel structures)
++	 */
++	int reg;
++	int task_pid;
++	char task_comm[16];
+ };
+ extern struct os_cohost_home *os_cohost_self(void);
+ /* C2.3: this host process's pid if it is a borrower with a home, else 0; drop guest mappings */
+@@ -304,7 +313,14 @@
+ /* C1.8b: fork / exec / exit */
+ extern int os_cohost_move_home(int cpu, void *stack_top, int (*fn)(void *), void *arg,
+ 			       struct os_cohost_home *home, int *host_pid);
+-extern int os_cohost_reap(int pid, int *status);
++extern int os_cohost_reap(struct os_cohost_home *home, int *status);
++/* 0053: the borrower reaper; borrowers go with the kernel process */
++extern void os_cohost_reaper_setup(int ncpus);
++extern void os_cohost_reg_exec(int pid, const char *comm);
++extern void os_cohost_reaper_stats(unsigned long *reaped, unsigned long *died,
++				   unsigned long *foreign, int *live);
++extern void os_cohost_kill_borrowers(void);
++extern int os_cohost_kill_test(int pid);
+ /* /proc/cohost: borrowers forked and the wait for each; vmalloc replays */
+ extern void os_cohost_spawn_stats(unsigned long *n, unsigned long long *wait_ns,
+ 				  unsigned long long *max_ns);
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -21,7 +21,8 @@
+  * failure of the kernel's own -- no borrower, no sync, a fault kernel code
+  * could not take -- says so on the console, as does a borrower that did
+  * not exit the way it should: in a boot with hundreds of processes a task
+- * that just vanishes is not found again.
++ * that just vanishes is not found again. 0053: a borrower that dies under
++ * a live task is a panic (os-Linux/cohost.c, the reaper).
+  */
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+@@ -74,6 +75,44 @@
+ core_param(cohost_fail_spawn, cohost_fail_spawn, int, 0444);
+ static atomic_t cohost_moves;
+ 
++/*
++ * cohost_kill_test=N: the Nth borrower that starts a task (or, if that
++ * one is gone by then, the next) gets a SIGKILL from the kernel process
++ * cohost_kill_test_ms later -- what the host does to a process
++ * (Android's low-memory killer, the app's Process.destroy()), with the
++ * task still alive in it. It must end in one 'died' line and a panic,
++ * which a runner calls a failure, not a hang (0053).
++ */
++static int cohost_kill_test;
++core_param(cohost_kill_test, cohost_kill_test, int, 0444);
++static int cohost_kill_test_ms = 200;
++core_param(cohost_kill_test_ms, cohost_kill_test_ms, int, 0444);
++static atomic_t cohost_kill_starts;
++static int cohost_kill_pid;
++
++static void cohost_kill_fn(struct work_struct *w)
++{
++	int pid = READ_ONCE(cohost_kill_pid);
++
++	if (os_cohost_kill_test(pid)) {
++		pr_info("cohost: cohost_kill_test: borrower %d is gone already, the next one\n", pid);
++		atomic_set(&cohost_kill_starts, cohost_kill_test - 1);
++		return;
++	}
++	pr_info("cohost: cohost_kill_test: SIGKILL to borrower %d\n", pid);
++}
++static DECLARE_DELAYED_WORK(cohost_kill_work, cohost_kill_fn);
++
++/* In the new borrower, as it starts its task */
++static void cohost_kill_arm(void)
++{
++	if (likely(!cohost_kill_test) ||
++	    atomic_inc_return(&cohost_kill_starts) != cohost_kill_test)
++		return;
++	WRITE_ONCE(cohost_kill_pid, os_cohost_host_pid());
++	schedule_delayed_work(&cohost_kill_work, msecs_to_jiffies(cohost_kill_test_ms));
++}
++
+ DEFINE_PER_CPU_ALIGNED(struct cohost_hot, cohost_hot);
+ /*
+  * C1.8b: execs that replaced a co-hosted mm (0047: and those that made
+@@ -418,6 +457,7 @@
+ 	long err;
+ 
+ 	local_irq_enable();
++	cohost_kill_arm();
+ 	os_cohost_set_entry_stack(page_address(c->entry), PAGE_SIZE << COHOST_ENTRY_ORDER);
+ 	err = cohost_setup_entries();
+ 	if (err) {
+@@ -486,6 +526,8 @@
+ 		goto fail;
+ 	}
+ 	c->task_pid = task_pid_nr(current);
++	c->home.task_pid = task_tgid_nr(current);
++	get_task_comm(c->home.task_comm, current);
+ 	c->held = (PAGE_SIZE << BORROW_STACK_ORDER) + (PAGE_SIZE << COHOST_ENTRY_ORDER);
+ 	atomic_long_add(c->held, &cohost_stat_held);
+ 	/*
+@@ -613,7 +655,7 @@
+ 
+ 	llist_for_each_entry_safe(c, tmp, n, dead) {
+ 		if (c->thread ? !os_cohost_thread_gone(&c->home, &c->ctid) :
+-				!os_cohost_reap(c->pid, &status)) {
++				!os_cohost_reap(&c->home, &status)) {
+ 			llist_add(&c->dead, &cohost_dead);
+ 			again = 1;
+ 			continue;
+@@ -673,8 +715,9 @@
+ 	int threads_reaped = atomic_read_acquire(&cohost_stat_threads_reaped);
+ 	int children = atomic_read(&cohost_stat_children);
+ 	int threads = atomic_read(&cohost_stat_threads);
+-	unsigned long n, replays, full, laps;
++	unsigned long n, replays, full, laps, dead, foreign;
+ 	unsigned long long wait, max;
++	int live;
+ 
+ 	seq_printf(m, "%sborrowers live %d total %d\n", prefix,
+ 		   children > reaped ? children - reaped : 0, children);
+@@ -690,6 +733,9 @@
+ 	seq_printf(m, "%sspawns %lu wait_ns %llu max_ns %llu\n", prefix, n, wait, max);
+ 	seq_printf(m, "%suser_drops %lu shootdowns %lu shot %lu irqoff %lu\n", prefix,
+ 		   um_user_drops, um_user_shootdowns, um_user_shot, um_user_shoot_irqoff);
++	os_cohost_reaper_stats(&n, &dead, &foreign, &live);
++	seq_printf(m, "%sreaper registered %d reaped %lu died %lu foreign %lu\n", prefix,
++		   live, n, dead, foreign);
+ 	os_cohost_kvm_stats(&replays, &full, &laps);
+ 	seq_printf(m, "%skvm_head %lu replays %lu full_drops %lu laps %lu shootdowns %lu shot %lu "
+ 		   "resyncs %lu (%lu pages, %lu raced)\n",
+@@ -784,6 +830,9 @@
+ 	const char *why;
+ 	int err;
+ 
++	/* before either this or cohost_test starts the reaper */
++	os_cohost_reaper_setup(num_possible_cpus());
++
+ 	if (!cohost_policy_arg[0] || !strcmp(cohost_policy_arg, "off"))
+ 		return 0;
+ 	why = cohost_policy_parse();
+@@ -871,6 +920,14 @@
+ void cohost_new_exec(void)
+ {
+ 	/*
++	 * 0053: a co-hosted task's exec renames what its borrower is
++	 * reported by, should it die. After de_thread(), so a thread that
++	 * execs is the process now, under its pid; the leader it replaced
++	 * may be freed already.
++	 */
++	if (current->thread.cohost_home && os_cohost_is_borrower())
++		os_cohost_reg_exec(task_tgid_nr(current), current->comm);
++	/*
+ 	 * Asked once per exec, whatever the task: it counts pid 1's first.
+ 	 * cohost_test's exec thread lends itself a borrower of the test's
+ 	 * own (lend_home): marked here as well, it would move again on its
+diff --git a/arch/um/kernel/reboot.c b/arch/um/kernel/reboot.c
+--- a/arch/um/kernel/reboot.c
++++ b/arch/um/kernel/reboot.c
+@@ -41,6 +41,12 @@
+ 	kmalloc_ok = 0;
+ 	do_uml_exitcalls();
+ 	kill_off_processes();
++	/*
++	 * Co-hosted processes have no stub to kill: their borrowers, last,
++	 * so that none runs on, in kernel code with kernel locks, while the
++	 * steps above still need them.
++	 */
++	os_cohost_kill_borrowers();
+ }
+ 
+ void machine_restart(char * __unused)
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -40,9 +40,20 @@
+  *
+  * The clone is raw, not libc's clone(): bionic's wrapper also updates the
+  * caller's cached pid in its pthread structure.
++ *
++ * 0053: a borrower lives no longer than the kernel process, and no
++ * borrower dies unseen. Each asks the host for SIGKILL when its parent --
++ * the spawner thread, which lives as long as the process -- is gone, and
++ * each has a slot in a registry in the image's bss (shared). A host thread
++ * of the kernel process, the reaper, waits for every borrower: one that
++ * exits while it still has tasks (killed by the host, a crash of the
++ * process itself) took a CPU or kernel locks with it, so it says so on
++ * host stderr and the kernel panics. On the way out the kernel process
++ * kills and waits for the ones still there.
+  */
+ #include <errno.h>
+ #include <fcntl.h>
++#include <limits.h>
+ #include <link.h>
+ #include <pthread.h>
+ #include <sched.h>
+@@ -125,12 +136,49 @@
+ 	void *stack;
+ 	void (*fn)(void *);
+ 	void *arg;
++	int slot;
+ 	long pid;
+ } sp;
+ static pthread_t spawner;
+ static int spawner_up, spawner_tid;
+ static int wd_skip;		/* cohost_watchdog_test=N */
+ 
++/*
++ * 0053: the borrower registry. A slot is taken in cohost_spawn(), gets the
++ * pid from the spawner, the exit status from the reaper (reaper_main()),
++ * and is given back by whoever waits for that borrower: os_cohost_reap()
++ * for a task's, the test lenders for theirs. In the image's bss, so a
++ * borrower updates its own slot (tasks, expected) in place.
++ *
++ * tasks counts the borrower's host threads that have a task or are
++ * parked for one; the last of them to exit sets expected. A borrower
++ * that is reaped while not expected died under a live task.
++ */
++#define REG_SLOTS	4096
++enum { REG_FREE, REG_SPAWNING, REG_LIVE, REG_GONE };
++static struct reg {
++	volatile int state;
++	int pid;
++	int tasks;
++	volatile int expected;
++	int status;		/* wait status, once REG_GONE */
++	struct os_cohost_home *home;	/* its first task's; NULL for a test lend */
++	/*
++	 * whom it runs, for the death report: its first task's pid and comm,
++	 * renamed at each exec (os_cohost_reg_exec()). Copies, never the
++	 * task: one that execs from a thread frees the leader it replaces.
++	 */
++	int task_pid;
++	char comm[16];
++} reg[REG_SLOTS];
++static int reg_top;		/* slots ever used: scans stop here */
++static int reg_spawned;		/* bumped per spawn: the reaper's futex word */
++static int reg_shutdown;	/* os_cohost_kill_borrowers(): deaths expected */
++static unsigned long reg_reaped, reg_died, reg_foreign;
++static int reaper_tid, reaper_ncpus;
++/* a borrower's own slot: the spawner's, as it forks it; copied to its threads */
++static __thread int self_reg = -1;
++
+ static void *spawner_main(void *unused)
+ {
+ 	sigset_t all;
+@@ -152,15 +200,31 @@
+ 		if (wd_skip && ++n == wd_skip)
+ 			continue;
+ #ifdef __aarch64__
++		/* what the child finds in its copy of this thread's TLS */
++		self_reg = sp.slot;
+ 		/*
+ 		 * One fd table with the kernel process (see the top of the
+ 		 * file). No CLONE_VM, and exit signal 0: no SIGCHLD, so the
+-		 * stub reaper never takes a borrower.
++		 * stub reaper never takes a borrower; the cohost reaper waits
++		 * for clone children only (__WCLONE).
+ 		 */
+-		sp.pid = cohost_raw_clone(CLONE_FILES, sp.stack, NULL, sp.fn, sp.arg);
++		if (__atomic_load_n(&reg_shutdown, __ATOMIC_SEQ_CST))
++			sp.pid = -ESHUTDOWN;	/* none after os_cohost_kill_borrowers() */
++		else
++			sp.pid = cohost_raw_clone(CLONE_FILES, sp.stack, NULL, sp.fn, sp.arg);
+ #else
+ 		sp.pid = -ENOSYS;
+ #endif
++		if (sp.pid > 0) {
++			int s = REG_SPAWNING;
++
++			/* before anything else: the reaper may see it exit at once */
++			__atomic_store_n(&reg[sp.slot].pid, (int) sp.pid, __ATOMIC_RELEASE);
++			__atomic_compare_exchange_n(&reg[sp.slot].state, &s, REG_LIVE, 0,
++						    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++			__atomic_add_fetch(&reg_spawned, 1, __ATOMIC_RELEASE);
++			syscall(__NR_futex, &reg_spawned, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
++		}
+ 		__atomic_store_n(&sp.ack, seen, __ATOMIC_RELEASE);
+ 		syscall(__NR_futex, &sp.ack, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+ 	}
+@@ -170,6 +234,7 @@
+ #ifdef __aarch64__
+ static int wd_handler_install(void);
+ #endif
++static int reaper_start(void);
+ 
+ /*
+  * Process context, interrupts enabled: pthread_create allocates. Called
+@@ -191,6 +256,10 @@
+ #endif
+ 	/* C2: the static TLS layout, once, here in the kernel process */
+ 	os_cohost_thread_tls_size();
++	/* 0053: before any borrower: nothing may exit unwaited for */
++	err = reaper_start();
++	if (err)
++		return err;
+ 	/* Block everything while creating it, so the new thread never runs
+ 	 * a kernel signal handler before it has set its own mask. */
+ 	sigfillset(&all);
+@@ -244,18 +313,85 @@
+ 	*max_ns = __atomic_load_n(&sp_max_ns, __ATOMIC_RELAXED);
+ }
+ 
+-/* Fork a borrower (through the spawner) that runs fn(arg) on stack_top. */
+-static long cohost_spawn(void *stack_top, void (*fn)(void *), void *arg)
++/*
++ * 0053: a free registry slot for the next spawn, under sp_lock. Full -- a
++ * few thousand borrowers alive or not yet waited for -- fails the spawn,
++ * loudly in the caller (cohost_lost()), rather than make one the reaper
++ * cannot tell from any other child.
++ */
++static int reg_take(struct os_cohost_home *home)
++{
++	static int next;
++	int i, k;
++
++	for (k = 0; k < REG_SLOTS; k++) {
++		i = (next + k) % REG_SLOTS;
++		if (__atomic_load_n(&reg[i].state, __ATOMIC_ACQUIRE) != REG_FREE)
++			continue;
++		next = i + 1;
++		reg[i].pid = 0;
++		reg[i].tasks = 1;
++		reg[i].expected = 0;
++		reg[i].status = 0;
++		reg[i].home = home;
++		reg[i].task_pid = home ? home->task_pid : 0;
++		memset(reg[i].comm, 0, sizeof(reg[i].comm));
++		if (home) {
++			home->reg = i;
++			memcpy(reg[i].comm, home->task_comm, sizeof(reg[i].comm) - 1);
++		}
++		if (i >= reg_top)
++			__atomic_store_n(&reg_top, i + 1, __ATOMIC_RELEASE);
++		__atomic_store_n(&reg[i].state, REG_SPAWNING, __ATOMIC_RELEASE);
++		return i;
++	}
++	return -EAGAIN;
++}
++
++/*
++ * Once the reaper has taken borrower i, give the slot back and return its
++ * wait status in *status. ms: how long to wait for that -- 0 for as long
++ * as it takes, < 0 not at all (-ETIMEDOUT: not yet).
++ */
++static int reg_wait(int i, int *status, long ms)
++{
++	struct timespec ts = { ms / 1000, (ms % 1000) * 1000000 };
++	int s;
++
++	while ((s = __atomic_load_n(&reg[i].state, __ATOMIC_ACQUIRE)) != REG_GONE)
++		if (ms < 0 ||
++		    (syscall(__NR_futex, &reg[i].state, FUTEX_WAIT, s, ms ? &ts : NULL,
++			     NULL, 0) < 0 && errno == ETIMEDOUT))
++			return -ETIMEDOUT;
++	*status = reg[i].status;
++	__atomic_store_n(&reg[i].state, REG_FREE, __ATOMIC_RELEASE);
++	return 0;
++}
++
++/*
++ * Fork a borrower (through the spawner) that runs fn(arg) on stack_top,
++ * with registry slot *slot; home is its first task's, if it has one.
++ */
++static long cohost_spawn(void *stack_top, void (*fn)(void *), void *arg,
++			 struct os_cohost_home *home, int *slot)
+ {
+ 	unsigned long long t0, t;
+ 	long pid;
+-	int req;
++	int req, i;
+ 
+ 	if (!spawner_up)
+ 		return -EAGAIN;
+ 	t0 = mono_ns();
+ 	while (__atomic_exchange_n(&sp_lock, 1, __ATOMIC_ACQUIRE))
+ 		syscall(__NR_sched_yield);
++	i = reg_take(home);
++	if (i < 0) {
++		__atomic_store_n(&sp_lock, 0, __ATOMIC_RELEASE);
++		return i;
++	}
++	if (slot)
++		*slot = i;
++	sp.slot = i;
+ 	sp.stack = stack_top;
+ 	sp.fn = fn;
+ 	sp.arg = arg;
+@@ -265,6 +401,8 @@
+ 	while (__atomic_load_n(&sp.ack, __ATOMIC_ACQUIRE) != req)
+ 		syscall(__NR_futex, &sp.ack, FUTEX_WAIT_PRIVATE, req - 1, NULL, NULL, 0);
+ 	pid = sp.pid;
++	if (pid < 0)
++		__atomic_store_n(&reg[i].state, REG_FREE, __ATOMIC_RELEASE);
+ 	t = mono_ns() - t0;
+ 	__atomic_store_n(&sp_count, sp_count + 1, __ATOMIC_RELAXED);
+ 	__atomic_store_n(&sp_wait_ns, sp_wait_ns + t, __ATOMIC_RELAXED);
+@@ -319,17 +457,41 @@
+ 	return is_borrower;
+ }
+ 
++/*
++ * 0053: first thing in every borrower. Its parent is the spawner thread,
++ * which lives as long as the kernel process: SIGKILL when that is gone --
++ * exit_group, a SIGKILL from the host (the app's Process.destroy()), the
++ * other threads killed by an execve -- and so do the borrower's guest
++ * threads with it. A kernel process that died before the request reparented
++ * the borrower already: then it goes at once.
++ */
++static void borrower_start(void)
++{
++	syscall(__NR_prctl, PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
++	if (syscall(__NR_getppid) != os_kernel_pid())
++		syscall(__NR_exit_group, 1);
++	kvm_new_tag();
++}
++
++/* This borrower is meant to go now (the end of a test lend). */
++static void reg_expect_self(void)
++{
++	if (self_reg >= 0)
++		__atomic_store_n(&reg[self_reg].expected, 1, __ATOMIC_RELEASE);
++}
++
+ static void borrower(void *p)
+ {
+ 	struct lend *l = p;
+ 
+-	kvm_new_tag();
++	borrower_start();
+ 	*l->t_entry = mono_ns();
+ 	*l->host_pid = syscall(__NR_getpid);
+ 	*l->errno_at = (unsigned long) &errno;
+ 	os_set_curr_cpu(l->cpu);
+ 	is_borrower = 1;
+ 	l->fn(l->arg);
++	reg_expect_self();
+ 	/* done lives in kernel memory, shared with the lender: a plain
+ 	 * (not FUTEX_PRIVATE) futex works across the two processes. */
+ 	__atomic_store_n(l->done, 1, __ATOMIC_RELEASE);
+@@ -369,7 +531,7 @@
+ 	struct timespec ts = { .tv_sec = 5 };
+ 	sigset_t all, old;
+ 	long pid;
+-	int status, err = 0;
++	int status, slot, err = 0;
+ 
+ 	*done = 0;
+ 	/*
+@@ -382,11 +544,12 @@
+ 	syscall(__NR_rt_sigprocmask, SIG_BLOCK, &all, &old, _NSIG / 8);
+ 
+ 	*t_start = mono_ns();
+-	/* exit_signal 0: no SIGCHLD; reaped below with __WALL. The struct
++	/* exit_signal 0: no SIGCHLD; the reaper takes it (__WCLONE) and
++	 * reg_wait() below waits for that. The struct
+ 	 * lend is on the caller's kernel stack, which is in physmem and so
+ 	 * shared; the lender keeps this frame alive until the borrower is
+ 	 * done, and the borrower only reads it. */
+-	pid = cohost_spawn(stack_top, borrower, &l);
++	pid = cohost_spawn(stack_top, borrower, &l, NULL, &slot);
+ 	if (pid < 0) {
+ 		err = (int) pid;
+ 		goto out;
+@@ -403,16 +566,16 @@
+ 				syscall(__NR_kill, pid, SIGALRM);
+ 				continue;
+ 			}
+-			/* The borrower died or hangs: don't let wait4()
+-			 * hang the boot with it. */
++			/* The borrower died or hangs: don't let the
++			 * wait hang the boot with it. */
+ 			err = -ETIMEDOUT;
++			__atomic_store_n(&reg[slot].expected, 1, __ATOMIC_RELEASE);
+ 			syscall(__NR_kill, pid, SIGKILL);
+ 			break;
+ 		}
+ 	}
+ 	*t_back = mono_ns();
+-	if (syscall(__NR_wait4, pid, &status, __WALL, NULL) < 0 && !err)
+-		err = -errno;
++	reg_wait(slot, &status, 0);	/* 0053: the reaper reaps it */
+ out:
+ 	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &old, NULL, _NSIG / 8);
+ 	return err;
+@@ -433,13 +596,15 @@
+ 	struct os_cohost_pool *pool = p;
+ 	int seen = 0;
+ 
+-	kvm_new_tag();
++	borrower_start();
+ 	for (;;) {
+ 		while (__atomic_load_n(&pool->go, __ATOMIC_ACQUIRE) == seen)
+ 			syscall(__NR_futex, &pool->go, FUTEX_WAIT, seen, NULL, NULL, 0);
+ 		seen = pool->go;
+-		if (pool->quit)
++		if (pool->quit) {
++			reg_expect_self();
+ 			break;
++		}
+ 		os_set_curr_cpu(pool->cpu);
+ 		pool->fn(pool->arg);
+ 		__atomic_store_n(&pool->done, seen, __ATOMIC_RELEASE);
+@@ -453,7 +618,7 @@
+ {
+ #ifdef __aarch64__
+ 	pool->go = pool->done = pool->quit = 0;
+-	pool->pid = cohost_spawn(stack_top, pool_borrower, pool);
++	pool->pid = cohost_spawn(stack_top, pool_borrower, pool, NULL, &pool->reg);
+ 	return pool->pid < 0 ? (int) pool->pid : 0;
+ #else
+ 	return -ENOSYS;
+@@ -491,16 +656,14 @@
+ {
+ 	int status;
+ 
++	/* it may be stuck, and then killed: either way expected */
++	__atomic_store_n(&reg[pool->reg].expected, 1, __ATOMIC_RELEASE);
+ 	pool->quit = 1;
+ 	__atomic_store_n(&pool->go, pool->go + 1, __ATOMIC_RELEASE);
+ 	syscall(__NR_futex, &pool->go, FUTEX_WAKE, 1, NULL, NULL, 0);
+-	if (syscall(__NR_wait4, pool->pid, &status, __WALL | WNOHANG, NULL) == 0) {
+-		struct timespec d = { 0, 50 * 1000 * 1000 };
+-
+-		syscall(__NR_nanosleep, &d, NULL);
+-		if (syscall(__NR_wait4, pool->pid, &status, __WALL | WNOHANG, NULL) == 0)
+-			syscall(__NR_kill, pool->pid, SIGKILL);
+-		syscall(__NR_wait4, pool->pid, &status, __WALL, NULL);
++	if (reg_wait(pool->reg, &status, 50) == -ETIMEDOUT) {
++		syscall(__NR_kill, pool->pid, SIGKILL);
++		reg_wait(pool->reg, &status, 0);
+ 	}
+ }
+ 
+@@ -1319,6 +1482,7 @@
+ static void timer_take(int cpu);
+ static void kvm_catch_up(void);
+ static void __attribute__((noreturn)) cohost_thread_exit(void);
++static void __attribute__((noreturn)) reaper_take_cpu(void);
+ 
+ static void __attribute__((noreturn)) cohost_park(struct os_cohost_home *self)
+ {
+@@ -1345,6 +1509,9 @@
+ 	self->wake = 0;
+ 	self_cpu = self->cpu;
+ 	os_set_curr_cpu(self->cpu);
++	/* 0053: the CPU of a borrower that died, handed back by the reaper */
++	if (!self->resume)
++		reaper_take_cpu();
+ 	kvm_catch_up();
+ 	timer_take(self->cpu);
+ 	os_ipi_recheck(self->cpu);
+@@ -2005,7 +2172,7 @@
+ {
+ 	struct lend_home l = *(struct lend_home *) p;
+ 
+-	kvm_new_tag();
++	borrower_start();
+ 	*l.host_pid = syscall(__NR_getpid);
+ 	if (kvm_seen)
+ 		kvm_seen[1] = 0;	/* a replay lock held across the fork */
+@@ -2020,9 +2187,11 @@
+ 	timer_take(l.cpu);
+ 	os_ipi_recheck(l.cpu);
+ 	l.fn(l.arg);
+-	if (!l.back)		/* os_cohost_move_home(): fn does not return */
++	/* os_cohost_move_home(): fn does not return; if it does, the reaper says so */
++	if (!l.back)
+ 		syscall(__NR_exit, 1);
+ 	/* Done: the CPU goes back to the frame in os_cohost_lend_home(). */
++	reg_expect_self();
+ 	timer_give(self_cpu);
+ 	cohost_hand(&cpu_home[self_cpu], l.back, self_cpu);
+ }
+@@ -2059,7 +2228,7 @@
+ 		home->wake = 0;
+ 		cpu_home[cpu].wake = 0;
+ 		timer_give(cpu);
+-		pid = cohost_spawn(stack_top, home_borrower, &l);
++		pid = cohost_spawn(stack_top, home_borrower, &l, home, NULL);
+ 		if (pid < 0) {
+ 			__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
+ 			timer_take(cpu);
+@@ -2067,7 +2236,7 @@
+ 		}
+ 		park_kernel_thread(NULL, NULL, cpu);
+ 	}
+-	syscall(__NR_wait4, pid, &status, __WALL, NULL);
++	reg_wait(home->reg, &status, 0);	/* home is the caller's: still there */
+ 	__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
+ 	kvm_catch_up();		/* what the borrower unmapped */
+ 	return 0;
+@@ -2095,7 +2264,7 @@
+ 	home->wake = 0;
+ 	cpu_home[cpu].wake = 0;
+ 	timer_give(cpu);
+-	pid = cohost_spawn(stack_top, home_borrower, &l);
++	pid = cohost_spawn(stack_top, home_borrower, &l, home, NULL);
+ 	if (pid < 0) {
+ 		__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
+ 		timer_take(cpu);
+@@ -2110,18 +2279,15 @@
+ }
+ 
+ /*
+- * 1: the borrower is gone (reaped), with its wait status in *status -- 0
+- * when it exited behind its task's last switch (os_cohost_switch()), as it
+- * should; -1 if there was nothing to wait for. 0: not exited yet.
++ * 1: home's borrower is gone (reaped), with its wait status in *status --
++ * 0 when it exited behind its task's last switch (os_cohost_switch()), as
++ * it should. 0: not exited yet. 0053: the reaper thread has waited for it
++ * (reaper_main()); this only takes the status from its registry slot.
+  */
+-int os_cohost_reap(int pid, int *status)
++int os_cohost_reap(struct os_cohost_home *home, int *status)
+ {
+-	long r = syscall(__NR_wait4, pid, status, __WALL | WNOHANG, NULL);
+-
+-	if (r == 0)
++	if (reg_wait(home->reg, status, -1) == -ETIMEDOUT)
+ 		return 0;
+-	if (r < 0)
+-		*status = -1;
+ 	__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
+ 	return 1;
+ }
+@@ -2235,6 +2401,9 @@
+ 	if (own_timer >= 0)
+ 		syscall(__NR_timer_delete, own_timer);
+ 	own_timer = -1;
++	/* 0053: the borrower's last task is gone: it may go */
++	if (self_reg >= 0 && !__atomic_sub_fetch(&reg[self_reg].tasks, 1, __ATOMIC_ACQ_REL))
++		__atomic_store_n(&reg[self_reg].expected, 1, __ATOMIC_RELEASE);
+ 	syscall(__NR_exit, 0);
+ 	__builtin_unreachable();
+ }
+@@ -2338,12 +2507,19 @@
+ 	home->dead = 0;
+ 	home->pid = syscall(__NR_getpid);
+ 	home->tid = 0;
++	home->reg = -1;		/* the process's slot is its first home's */
++	/* 0053: one more task here; counted before the thread can exit */
++	if (self_reg >= 0)
++		__atomic_add_fetch(&reg[self_reg].tasks, 1, __ATOMIC_ACQ_REL);
+ 	tid = cohost_clone_thread(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+ 				  CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS |
+ 				  CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID,
+ 				  sp, ctid, ntp, ctid);
+-	if (tid < 0)
++	if (tid < 0) {
++		if (self_reg >= 0)
++			__atomic_sub_fetch(&reg[self_reg].tasks, 1, __ATOMIC_ACQ_REL);
+ 		return (int) tid;
++	}
+ 	home->tid = tid;
+ 	return 0;
+ }
+@@ -2542,6 +2718,8 @@
+ 
+ 	if (pid == kpid && tid == spawner_tid)
+ 		n = wd_fmt(b, n, len, " spawner");
++	if (pid == kpid && tid == reaper_tid)
++		n = wd_fmt(b, n, len, " reaper");
+ 	for (cpu = 0; cpu < wd_ncpus; cpu++) {
+ 		struct os_cohost_home *h = __atomic_load_n(&cpu_holder[cpu], __ATOMIC_SEQ_CST);
+ 		int ktid = os_cpu_tid(cpu);
+@@ -2613,6 +2791,21 @@
+ 		if (h && h->tid)
+ 			wd_signal(h->pid, h->tid, sent, &nsent);
+ 	}
++	/*
++	 * 0053: and every other borrower, by its first thread: one that
++	 * holds no CPU can still hold the lock a CPU spins on.
++	 */
++	k = __atomic_load_n(&reg_top, __ATOMIC_ACQUIRE);
++	for (i = 0; i < k; i++) {
++		int pid = __atomic_load_n(&reg[i].pid, __ATOMIC_ACQUIRE), j, dup = 0;
++
++		if (__atomic_load_n(&reg[i].state, __ATOMIC_ACQUIRE) != REG_LIVE || pid <= 0)
++			continue;
++		for (j = 0; j < nsent && !dup; j++)
++			dup = sent[2 * j] == pid && sent[2 * j + 1] == pid;
++		if (!dup)
++			wd_signal(pid, pid, sent, &nsent);
++	}
+ 	/* a thread blocked in the host with the signal blocked never answers */
+ 	for (i = 0; i < 20 && __atomic_load_n(&wd_nslots, __ATOMIC_ACQUIRE) < nsent; i++)
+ 		nanosleep(&tenth, NULL);
+@@ -2809,3 +3002,361 @@
+ 	return -ENOSYS;
+ #endif
+ }
++
++/*
++ * 0053: the reaper. A host thread of the kernel process, the parent (by
++ * thread group) of every borrower, that waits for each one's exit: a
++ * waitid() for clone children only -- exit signal 0, as borrowers have;
++ * never the classic stubs (SIGCHLD), so it does not race the SIGCHLD
++ * reaper. It peeks first (WNOWAIT) and reaps only what the registry
++ * names: run_helper()'s children are clone children too, and their
++ * owners wait for them by pid. It takes no kernel locks and runs no
++ * kernel code but the describe hook: it stores, signals and writes to
++ * host stderr.
++ */
++/* The kernel side: how many CPUs to look at. */
++void os_cohost_reaper_setup(int ncpus)
++{
++	reaper_ncpus = ncpus < COHOST_MAX_CPUS ? ncpus : COHOST_MAX_CPUS;
++}
++
++/*
++ * A co-hosted task's exec, in its borrower (cohost_new_exec()): the name
++ * the borrower is reported by from now on. The reaper may read it at the
++ * same moment; a torn name in a death report is all that can come of it.
++ */
++void os_cohost_reg_exec(int pid, const char *comm)
++{
++	struct reg *r;
++
++	if (self_reg < 0)
++		return;
++	r = &reg[self_reg];
++	r->task_pid = pid;
++	memset(r->comm, 0, sizeof(r->comm));
++	strncpy(r->comm, comm, sizeof(r->comm) - 1);
++}
++
++void os_cohost_reaper_stats(unsigned long *reaped, unsigned long *died,
++			    unsigned long *foreign, int *live)
++{
++	int i, top = __atomic_load_n(&reg_top, __ATOMIC_ACQUIRE), n = 0;
++
++	for (i = 0; i < top; i++)
++		n += __atomic_load_n(&reg[i].state, __ATOMIC_RELAXED) == REG_LIVE;
++	*reaped = __atomic_load_n(&reg_reaped, __ATOMIC_RELAXED);
++	*died = __atomic_load_n(&reg_died, __ATOMIC_RELAXED);
++	*foreign = __atomic_load_n(&reg_foreign, __ATOMIC_RELAXED);
++	*live = n;
++}
++
++/* The slot of borrower pid, alive as far as the registry knows, or -1. */
++static int reg_find(int pid)
++{
++	int i, top = __atomic_load_n(&reg_top, __ATOMIC_ACQUIRE), st;
++
++	for (i = 0; i < top; i++) {
++		st = __atomic_load_n(&reg[i].state, __ATOMIC_ACQUIRE);
++		if ((st == REG_SPAWNING || st == REG_LIVE) &&
++		    __atomic_load_n(&reg[i].pid, __ATOMIC_ACQUIRE) == pid)
++			return i;
++	}
++	return -1;
++}
++
++/*
++ * A borrower died under a live task. The task stays where it was -- on
++ * a CPU it never gives back, or parked for one -- and whatever kernel
++ * lock it held stays held: nothing can go on. Say so on host stderr at
++ * once (the console may be what is stuck), then have a CPU panic: the
++ * dead one's CPU, if it held one, comes back to its CPU thread in the
++ * kernel process (cohost_park(): no resume), and every other CPU's
++ * holder gets a timer signal, whose handler checks cohost_dead_borrower
++ * first. If no CPU takes it -- all of them waiting for the dead one with
++ * interrupts off -- abort.
++ */
++int cohost_dead_borrower;
++static int died_pid, died_panicking;
++static char died_how[32];
++
++void cohost_death_panic(void)
++{
++	if (__atomic_exchange_n(&died_panicking, 1, __ATOMIC_ACQ_REL))
++		return;
++	panic("cohost: borrower host pid %d is gone under a live task (%s)", died_pid, died_how);
++}
++
++static void __attribute__((noreturn)) reaper_take_cpu(void)
++{
++	static int never;
++
++	cohost_death_panic();
++	/* another CPU panics already */
++	for (;;)
++		syscall(__NR_futex, &never, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
++}
++
++static void reaper_nudge(int dead)
++{
++	int cpu, kpid = os_kernel_pid();
++
++	for (cpu = 0; cpu < reaper_ncpus; cpu++) {
++		struct os_cohost_home *h = __atomic_load_n(&cpu_holder[cpu], __ATOMIC_SEQ_CST);
++
++		if (h && h->tid && h->pid != dead)
++			syscall(__NR_tgkill, h->pid, h->tid, SIGALRM);
++		else if (!h && os_cpu_tid(cpu) > 0)
++			syscall(__NR_tgkill, kpid, os_cpu_tid(cpu), SIGALRM);
++	}
++}
++
++static void reaper_died(struct reg *r, int status)
++{
++	static char b[256];
++	struct timespec tenth = { 0, 100000000 };
++	char comm[sizeof(r->comm)];
++	int cpu, held = -1, n, i;
++
++	__atomic_add_fetch(&reg_died, 1, __ATOMIC_RELAXED);
++	for (cpu = 0; cpu < reaper_ncpus && held < 0; cpu++) {
++		struct os_cohost_home *h = __atomic_load_n(&cpu_holder[cpu], __ATOMIC_SEQ_CST);
++
++		if (h && h->pid == r->pid)
++			held = cpu;
++	}
++	n = wd_fmt(b, 0, sizeof(b), "cohost: borrower %d (", r->pid);
++	memcpy(comm, r->comm, sizeof(comm));
++	comm[sizeof(comm) - 1] = 0;
++	if (r->task_pid)
++		n = wd_fmt(b, n, sizeof(b), "pid %d comm %s", r->task_pid, comm);
++	else
++		n = wd_fmt(b, n, sizeof(b), "a test lend");
++	if (held >= 0)
++		n = wd_fmt(b, n, sizeof(b), " cpu %d) died: ", held);
++	else
++		n = wd_fmt(b, n, sizeof(b), " cpu none) died: ");
++	if (WIFSIGNALED(status))
++		snprintf(died_how, sizeof(died_how), "signal %d", WTERMSIG(status));
++	else
++		snprintf(died_how, sizeof(died_how), "exit status %d", WEXITSTATUS(status));
++	n = wd_fmt(b, n, sizeof(b), "%s", died_how);
++	wd_say(b, n);
++	died_pid = r->pid;
++	__atomic_store_n(&cohost_dead_borrower, 1, __ATOMIC_SEQ_CST);
++	if (held >= 0)
++		cohost_hand(&cpu_home[held], NULL, held);
++	for (i = 0; i < 300; i++) {
++		if (!__atomic_load_n(&died_panicking, __ATOMIC_ACQUIRE) && i % 10 == 0 &&
++		    i < 100)
++			reaper_nudge(r->pid);
++		nanosleep(&tenth, NULL);
++	}
++	n = wd_fmt(b, 0, sizeof(b), "cohost: borrower %d died and no CPU %s in 30 s: aborting",
++		   r->pid, died_panicking ? "finished the panic" : "took the panic");
++	wd_say(b, n);
++	abort();
++}
++
++/* wait status, as wait4() has it, from a waitid() siginfo */
++static int reaper_status(siginfo_t *si)
++{
++	if (si->si_code == CLD_EXITED)
++		return (si->si_status & 0xff) << 8;
++	return (si->si_status & 0x7f) | (si->si_code == CLD_DUMPED ? 0x80 : 0);
++}
++
++/*
++ * Reap borrower i if it has exited; 0 if it has not or someone else did.
++ * Never blocks, not even after the reaper's peek found it a zombie: at
++ * shutdown os_cohost_kill_borrowers() may take it between the peek and
++ * this, and its pid may then be a new clone child's (run_helper()) that
++ * a blocking wait would sit on.
++ */
++static int reaper_take(int i)
++{
++	struct reg *r = &reg[i];
++	siginfo_t si;
++	int status;
++
++	memset(&si, 0, sizeof(si));
++	if (syscall(__NR_waitid, P_PID, r->pid, &si, WEXITED | __WCLONE | WNOHANG,
++		    NULL) < 0 || si.si_pid != r->pid)
++		return 0;
++	status = reaper_status(&si);
++	__atomic_add_fetch(&reg_reaped, 1, __ATOMIC_RELAXED);
++	if (!__atomic_load_n(&r->expected, __ATOMIC_ACQUIRE) &&
++	    !__atomic_load_n(&reg_shutdown, __ATOMIC_ACQUIRE))
++		reaper_died(r, status);
++	r->status = status;
++	__atomic_store_n(&r->state, REG_GONE, __ATOMIC_RELEASE);
++	syscall(__NR_futex, &r->state, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
++	return 1;
++}
++
++/*
++ * Not a borrower, but a clone child all the same (run_helper()'s), that
++ * has exited and that its owner has not reaped yet -- or a borrower whose
++ * pid the spawner has not stored yet. The peek keeps finding the first
++ * such zombie as long as it is there, so it is no use until the zombie
++ * goes: meanwhile borrowers' exits are looked for slot by slot, one
++ * waitid() per live borrower, at 20 ms and then less and less often, up
++ * to once a second (a death is reported that much later). One owner that
++ * never reaps would otherwise have this thread polling every borrower at
++ * 50 Hz for good. Counted once per pid.
++ */
++#define REAPER_FOREIGN	8
++
++static int reaper_foreign[REAPER_FOREIGN], reaper_nforeign;
++
++static void reaper_foreign_add(int pid)
++{
++	int k;
++
++	for (k = 0; k < reaper_nforeign; k++)
++		if (reaper_foreign[k] == pid)
++			return;
++	__atomic_add_fetch(&reg_foreign, 1, __ATOMIC_RELAXED);
++	if (reaper_nforeign < REAPER_FOREIGN)
++		reaper_foreign[reaper_nforeign++] = pid;
++}
++
++/* forget the foreign zombies that their owners have reaped */
++static void reaper_foreign_prune(void)
++{
++	siginfo_t si;
++	int k;
++
++	for (k = 0; k < reaper_nforeign; ) {
++		memset(&si, 0, sizeof(si));
++		if (syscall(__NR_waitid, P_PID, reaper_foreign[k], &si,
++			    WEXITED | __WCLONE | WNOWAIT | WNOHANG, NULL) < 0 ||
++		    si.si_pid != reaper_foreign[k])
++			reaper_foreign[k] = reaper_foreign[--reaper_nforeign];
++		else
++			k++;
++	}
++}
++
++static void *reaper_main(void *unused)
++{
++	struct timespec nap;
++	long nap_ms = 20;
++	sigset_t all;
++	siginfo_t si;
++	int seen, i, top;
++
++	sigfillset(&all);
++	sigdelset(&all, COHOST_WD_SIGNAL);	/* the watchdog's dump shows it too */
++	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, NULL, _NSIG / 8);
++	__atomic_store_n(&reaper_tid, syscall(__NR_gettid), __ATOMIC_RELEASE);
++	for (;;) {
++		if (!reaper_nforeign) {
++			seen = __atomic_load_n(&reg_spawned, __ATOMIC_ACQUIRE);
++			memset(&si, 0, sizeof(si));
++			if (syscall(__NR_waitid, P_ALL, 0, &si,
++				    WEXITED | __WCLONE | WNOWAIT, NULL) < 0) {
++				/* none at all: wait for the next spawn */
++				if (errno == ECHILD)
++					syscall(__NR_futex, &reg_spawned, FUTEX_WAIT_PRIVATE,
++						seen, NULL, NULL, 0);
++				continue;
++			}
++			i = reg_find(si.si_pid);
++			if (i >= 0) {
++				reaper_take(i);
++				continue;
++			}
++			reaper_foreign_add(si.si_pid);
++			nap_ms = 20;
++		}
++		top = __atomic_load_n(&reg_top, __ATOMIC_ACQUIRE);
++		for (i = 0; i < top; i++)
++			if (__atomic_load_n(&reg[i].state, __ATOMIC_ACQUIRE) == REG_LIVE)
++				reaper_take(i);
++		reaper_foreign_prune();
++		if (!reaper_nforeign)
++			continue;
++		nap.tv_sec = nap_ms / 1000;
++		nap.tv_nsec = (nap_ms % 1000) * 1000000;
++		nanosleep(&nap, NULL);
++		if (nap_ms < 1000)
++			nap_ms = nap_ms * 2 < 1000 ? nap_ms * 2 : 1000;
++	}
++	return NULL;
++}
++
++static int reaper_start(void)
++{
++	sigset_t all, old;
++	pthread_t t;
++	int err;
++
++	sigfillset(&all);
++	pthread_sigmask(SIG_SETMASK, &all, &old);
++	err = pthread_create(&t, NULL, reaper_main, NULL);
++	pthread_sigmask(SIG_SETMASK, &old, NULL);
++	if (err)
++		return -err;
++	while (!__atomic_load_n(&reaper_tid, __ATOMIC_ACQUIRE))
++		syscall(__NR_sched_yield);
++	return 0;
++}
++
++/*
++ * From uml_cleanup(), in the kernel process on its way out: SIGKILL every
++ * borrower still there and wait (up to 2 s) until each is gone -- with it
++ * its mappings of physmem and the image -- so that whatever starts next
++ * (reboot_exit's next boot, the app's next run) finds none of them. A
++ * borrower is not the parent of any: 0054 keeps uml_cleanup() out of
++ * them. Their PDEATHSIG does the same when the kernel process dies any
++ * other way, without the wait.
++ */
++void os_cohost_kill_borrowers(void)
++{
++	struct timespec ms10 = { 0, 10000000 };
++	int i, k, top, left;
++
++	if (is_borrower)
++		return;
++	/* from here on the spawner forks none (spawner_main()) */
++	__atomic_store_n(&reg_shutdown, 1, __ATOMIC_SEQ_CST);
++	top = __atomic_load_n(&reg_top, __ATOMIC_ACQUIRE);
++	for (k = 0; k < 200; k++) {
++		left = 0;
++		for (i = 0; i < top; i++) {
++			int st = __atomic_load_n(&reg[i].state, __ATOMIC_ACQUIRE);
++			int pid = __atomic_load_n(&reg[i].pid, __ATOMIC_ACQUIRE);
++
++			if (st != REG_LIVE && st != REG_SPAWNING)
++				continue;
++			/*
++			 * A spawn in flight: forked (the spawner stores the pid
++			 * before it marks the slot live) or about to be, or
++			 * refused. Wait for which; a fork is killed like any.
++			 */
++			if (pid <= 0) {
++				left++;
++				continue;
++			}
++			syscall(__NR_kill, pid, SIGKILL);
++			/* the reaper may get it first: then this finds it gone */
++			if (!reaper_take(i) &&
++			    __atomic_load_n(&reg[i].state, __ATOMIC_ACQUIRE) == st &&
++			    syscall(__NR_kill, pid, 0) == 0)
++				left++;
++		}
++		if (!left)
++			break;
++		nanosleep(&ms10, NULL);
++	}
++}
++
++/* cohost_kill_test: SIGKILL borrower pid as the host would, if it still runs a task */
++int os_cohost_kill_test(int pid)
++{
++	int i = reg_find(pid);
++
++	if (i < 0 || __atomic_load_n(&reg[i].expected, __ATOMIC_ACQUIRE))
++		return -ESRCH;
++	return syscall(__NR_kill, pid, SIGKILL) ? -errno : 0;
++}
+diff --git a/arch/um/os-Linux/internal.h b/arch/um/os-Linux/internal.h
+--- a/arch/um/os-Linux/internal.h
++++ b/arch/um/os-Linux/internal.h
+@@ -49,4 +49,11 @@
+ void cohost_wd_irqoff(unsigned long site);
+ void cohost_wd_let_in(void *ucontext);
+ 
++/*
++ * cohost.c, 0053: a borrower died under a live task; the next timer
++ * signal on any CPU panics. One load per tick while it is not set.
++ */
++extern int cohost_dead_borrower;
++void cohost_death_panic(void);
++
+ #endif /* __UM_OS_LINUX_INTERNAL_H */
+diff --git a/arch/um/os-Linux/signal.c b/arch/um/os-Linux/signal.c
+--- a/arch/um/os-Linux/signal.c
++++ b/arch/um/os-Linux/signal.c
+@@ -136,6 +136,8 @@
+ 		get_regs_from_mc(&regs, mc);
+ 	else
+ 		memset(&regs, 0, sizeof(regs));
++	if (__builtin_expect(cohost_dead_borrower, 0))
++		cohost_death_panic();
+ 	if (cohost_wd_on)
+ 		cohost_wd_tick();
+ 	timer_handler(SIGALRM, NULL, &regs);

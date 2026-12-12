@@ -1,0 +1,696 @@
+diff -ruN a/Kbuild b/Kbuild
+--- a/Kbuild
++++ b/Kbuild
+@@ -10,7 +10,10 @@
+ kernelsu-objs += hook/syscall_event_bridge.o
+ kernelsu-objs += hook/syscall_hook_manager.o
+ kernelsu-objs += hook/tp_marker.o
+-ifeq ($(CONFIG_ARM64),y)
++ifeq ($(CONFIG_UML),y)
++kernelsu-objs += hook/um/patch_memory.o
++kernelsu-objs += hook/um/syscall_hook.o
++else ifeq ($(CONFIG_ARM64),y)
+ kernelsu-objs += hook/arm64/patch_memory.o
+ kernelsu-objs += hook/arm64/syscall_hook.o
+ else ifeq ($(CONFIG_X86_64),y)
+@@ -124,9 +127,15 @@
+ ccflags-y += -DKSU_VERSION=$(KSU_VERSION)
+ else
+ # If there is no .git directory, use default version
++ifdef KSU_VERSION_PINNED
++# 源码是拷进内核树的（不是单独的 git 仓库），版本号由构建脚本按钉住的提交给出
++$(info -- KernelSU version: $(KSU_VERSION_PINNED))
++ccflags-y += -DKSU_VERSION=$(KSU_VERSION_PINNED)
++else
+ $(warning "KSU_GIT_VERSION not defined! It is better to make KernelSU a git repository!")
+ ccflags-y += -DKSU_VERSION=16
+ endif
++endif
+ 
+ KSU_NEW_DCACHE_FLUSH := $(shell grep -q __flush_dcache_area $(srctree)/arch/arm64/include/asm/cacheflush.h ; echo $$?)
+ $(info -- KSU_NEW_DCACHE_FLUSH: $(KSU_NEW_DCACHE_FLUSH))
+diff -ruN a/Kconfig b/Kconfig
+--- a/Kconfig
++++ b/Kconfig
+@@ -2,7 +2,7 @@
+ 
+ config KSU
+ 	tristate "KernelSU function support"
+-	depends on KPROBES && EXT4_FS
++	depends on (KPROBES || UML) && EXT4_FS
+ 	default y
+ 	help
+ 	  Enable kernel-level root privileges on Android System.
+diff -ruN a/hook/patch_memory.h b/hook/patch_memory.h
+--- a/hook/patch_memory.h
++++ b/hook/patch_memory.h
+@@ -9,7 +9,9 @@
+ #include <linux/types.h>
+ #include "linux/version.h"
+ 
+-#ifdef __aarch64__
++#if defined(CONFIG_UML)
++/* UML：没有 fixmap，直接改；只读段先临时放开写权限，见 hook/um/patch_memory.c */
++#elif defined(__aarch64__)
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+ #include "asm/text-patching.h" // IWYU pragma: keep
+ #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
+diff -ruN a/hook/syscall_hook.h b/hook/syscall_hook.h
+--- a/hook/syscall_hook.h
++++ b/hook/syscall_hook.h
+@@ -2,7 +2,10 @@
+ #define __KSU_H_KSU_SYSCALL_HOOK
+ #include <asm/syscall.h>
+ 
+-#if defined(__x86_64__)
++#if defined(CONFIG_UML)
++/* UML：KSU 这边一律按 pt_regs 调用，hook/um 负责和 UML 的六参数表互转 */
++typedef long (*syscall_fn_t)(const struct pt_regs *);
++#elif defined(__x86_64__)
+ typedef sys_call_ptr_t syscall_fn_t;
+ #elif defined(__riscv)
+ typedef long (*syscall_fn_t)(const struct pt_regs *);
+diff -ruN a/hook/syscall_hook_manager.c b/hook/syscall_hook_manager.c
+--- a/hook/syscall_hook_manager.c
++++ b/hook/syscall_hook_manager.c
+@@ -96,12 +96,15 @@
+ // sys_enter handler: redirect hooked syscalls to the dispatcher
+ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
+ {
+-#if defined(__x86_64__)
++#if defined(CONFIG_UML)
++    /* UML 客户机只有 64 位，没有 compat */
++#elif defined(__x86_64__)
+     if (unlikely(in_compat_syscall()))
++        return;
+ #elif defined(__aarch64__) || defined(__riscv)
+     if (unlikely(is_compat_task()))
+-#endif
+         return;
++#endif
+ 
+     if (ksu_dispatcher_nr < 0)
+         return;
+@@ -109,7 +112,11 @@
+     if (ksu_has_syscall_hook(id)) {
+         struct pt_regs *current_regs = task_pt_regs(current);
+ 
+-#if defined(__x86_64__)
++#if defined(CONFIG_UML)
++        // handle_syscall() 调完跟踪点会重新读 UPT_SYSCALL_NR；
++        // 原调用号还在 gp[HOST_SYSCALL_NR]，分发器从那里取。
++        UPT_SYSCALL_NR(&current_regs->regs) = ksu_dispatcher_nr;
++#elif defined(__x86_64__)
+         // Stash the original syscall number in ax.
+         // We use ax because it currently just holds -ENOSYS and is safe to overwrite.
+         current_regs->ax = id;
+diff -ruN a/hook/um/patch_memory.c b/hook/um/patch_memory.c
+--- a/hook/um/patch_memory.c
++++ b/hook/um/patch_memory.c
+@@ -0,0 +1,56 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ARCH=um 的 ksu_patch_text。
++ *
++ * UML 内核就是宿主上的一个普通进程：没有 fixmap，也没有物理地址，改内存就是
++ * memcpy。唯一的麻烦是 mark_rodata_ro() 会把 [__start_rodata, __end_rodata)
++ * 用 mprotect 设成只读（.rodata 和 __ro_after_init 都在里面，系统调用表和
++ * LSM 的 static call 表也在里面）。所以落在这段里的写，先把涉及的页临时改成
++ * 可读写，写完再改回只读。
++ *
++ * KSU 只用它改函数指针（系统调用表项、LSM 表项、selinuxfs 的 ops），不改指令，
++ * 所以不需要刷指令缓存。
++ */
++#include <linux/kernel.h>
++#include <linux/mm.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <asm/sections.h>
++#include <os.h>
++
++#include "../patch_memory.h"
++
++static DEFINE_RAW_SPINLOCK(ksu_um_patch_lock);
++
++unsigned long phys_from_virt(unsigned long addr, int *err)
++{
++	*err = 0;
++	return addr;
++}
++
++int ksu_patch_text(void *dst, void *src, size_t len, int flags)
++{
++	unsigned long start = (unsigned long)dst & PAGE_MASK;
++	unsigned long end = PAGE_ALIGN((unsigned long)dst + len);
++	unsigned long ro_start = PFN_ALIGN(__start_rodata);
++	unsigned long ro_end = PFN_ALIGN(__end_rodata);
++	bool in_ro = start < ro_end && end > ro_start;
++	unsigned long irq;
++	int ret = 0;
++
++	if (!dst || !src || !len)
++		return -EINVAL;
++
++	raw_spin_lock_irqsave(&ksu_um_patch_lock, irq);
++	if (in_ro) {
++		ret = os_protect_memory((void *)start, end - start, 1, 1, 0);
++		if (ret)
++			goto out;
++	}
++	memcpy(dst, src, len);
++	if (in_ro && system_state >= SYSTEM_RUNNING)
++		os_protect_memory((void *)start, end - start, 1, 0, 0);
++out:
++	raw_spin_unlock_irqrestore(&ksu_um_patch_lock, irq);
++	return ret;
++}
+diff -ruN a/hook/um/syscall_hook.c b/hook/um/syscall_hook.c
+--- a/hook/um/syscall_hook.c
++++ b/hook/um/syscall_hook.c
+@@ -0,0 +1,258 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ARCH=um SUBARCH=arm64 的系统调用钩子。
++ *
++ * 真机 arm64 上，sys_call_table 每一项都是 __arm64_sys_xxx(const struct pt_regs *)，
++ * KSU 的钩子、分发器和「调用原函数」都按这个形状写。UML 不一样：
++ * handle_syscall()（arch/um/kernel/skas/syscall.c）自己把六个参数从寄存器里拆出来，
++ * 直接调 sys_xxx(a1..a6)，表里放的是不带包装的 sys_*。
++ *
++ * 所以这里维护两张表：
++ *
++ *   ksu_um_table[nr]   KSU 看到的「系统调用表」（导出为 ksu_syscall_table），
++ *                      pt_regs 形状。初始每项是 orig_N：从 regs 里取六个参数，
++ *                      调 UML 原表里的 sys_xxx。KSU 直接挂钩（ksu_syscall_table_hook）
++ *                      改的就是这一项。
++ *   sys_call_table[nr] UML 真正分发用的表，六参数形状。某一项被 KSU 挂钩后，
++ *                      改成 entry_N：取 current 的 pt_regs，调 ksu_um_table[N]。
++ *
++ * 分发器（给 sys_enter 跟踪点转发用的那一格）也是六参数形状，放在原表里一个空着的
++ * ni_syscall 位置。跟踪点只改 UPT_SYSCALL_NR（handle_syscall 调完跟踪点会重新读它），
++ * 原来的调用号还在 gp[HOST_SYSCALL_NR] 里，分发器从那里取。系统调用被信号打断要重启时，
++ * UML 也是看 gp[HOST_SYSCALL_NR]，所以重启的是原调用，不是分发器。
++ */
++#include "../syscall_hook.h"
++
++#include <linux/kernel.h>
++#include <linux/linkage.h>
++#include <linux/mutex.h>
++#include <linux/ptrace.h>
++#include <linux/sched.h>
++#include <linux/syscalls.h>
++#include <asm/syscall.h>
++#include <asm/unistd.h>
++
++#include "../patch_memory.h"
++#include "ksu_arch.h"
++#include "klog.h" // IWYU pragma: keep
++
++typedef long (*um_sys_fn)(unsigned long, unsigned long, unsigned long,
++			  unsigned long, unsigned long, unsigned long);
++
++static syscall_fn_t ksu_um_table[__NR_syscalls];
++syscall_fn_t *ksu_syscall_table = NULL;
++int ksu_dispatcher_nr = -1;
++
++/* UML 原表的副本（挂钩前的值），orig_N 从这里调 */
++static um_sys_fn um_orig[__NR_syscalls];
++static ksu_syscall_hook_fn syscall_hooks[__NR_syscalls];
++
++#define UM_ARGS(r)                                                                                     \
++	PT_REGS_SYSCALL_PARM1(r), PT_REGS_PARM2(r), PT_REGS_PARM3(r), PT_REGS_SYSCALL_PARM4(r),        \
++		PT_REGS_PARM5(r), PT_REGS_PARM6(r)
++
++/* 每个调用号一对转接函数：orig_N（pt_regs → 六参数原函数），entry_N（六参数 → KSU 表） */
++#define __SYSCALL_WITH_COMPAT(nr, native, compat) __SYSCALL(nr, native)
++#define __SYSCALL(nr, sym)                                                                             \
++	static long __nocfi ksu_um_orig_##nr(const struct pt_regs *regs)                               \
++	{                                                                                              \
++		return um_orig[nr](UM_ARGS(regs));                                                     \
++	}                                                                                              \
++	static long __nocfi ksu_um_entry_##nr(unsigned long a1, unsigned long a2, unsigned long a3,    \
++					      unsigned long a4, unsigned long a5, unsigned long a6)    \
++	{                                                                                              \
++		return READ_ONCE(ksu_um_table[nr])(current_pt_regs());                                 \
++	}
++#include <asm/syscall_table_64.h>
++#undef __SYSCALL
++
++#define __SYSCALL(nr, sym) [nr] = ksu_um_orig_##nr,
++static const syscall_fn_t ksu_um_orig_fns[__NR_syscalls] = {
++#include <asm/syscall_table_64.h>
++};
++#undef __SYSCALL
++
++#define __SYSCALL(nr, sym) [nr] = ksu_um_entry_##nr,
++static const um_sys_fn ksu_um_entry_fns[__NR_syscalls] = {
++#include <asm/syscall_table_64.h>
++};
++#undef __SYSCALL
++
++static long __nocfi ksu_um_enosys(const struct pt_regs *regs)
++{
++	return -ENOSYS;
++}
++
++/* 写 UML 原表的第 nr 项（它在 .rodata 里，ksu_patch_text 会临时放开写权限） */
++static int um_set_entry(int nr, um_sys_fn fn)
++{
++	if (ksu_patch_text((void *)&sys_call_table[nr], &fn, sizeof(fn), 0)) {
++		pr_err("patch syscall %d failed\n", nr);
++		return -EIO;
++	}
++	return 0;
++}
++
++struct syscall_hook_entry {
++	int nr;
++	syscall_fn_t orig;
++};
++
++static DEFINE_MUTEX(hooked_entries_lock);
++static struct syscall_hook_entry hooked_entries[16];
++static int hooked_count = 0;
++
++void ksu_syscall_table_hook(int nr, syscall_fn_t fn, syscall_fn_t *old)
++{
++	syscall_fn_t orig;
++	int i;
++
++	if (!ksu_syscall_table || nr < 0 || nr >= __NR_syscalls || !ksu_um_entry_fns[nr]) {
++		pr_info("invalid nr: %d\n", nr);
++		return;
++	}
++
++	mutex_lock(&hooked_entries_lock);
++	orig = READ_ONCE(ksu_um_table[nr]);
++	if (old)
++		*old = orig;
++
++	for (i = 0; i < hooked_count; i++)
++		if (hooked_entries[i].nr == nr)
++			break;
++	if (i == hooked_count) {
++		if (hooked_count < ARRAY_SIZE(hooked_entries)) {
++			hooked_entries[hooked_count].nr = nr;
++			hooked_entries[hooked_count].orig = orig;
++			hooked_count++;
++		} else {
++			pr_warn("hooked_entries full, cannot track syscall %d\n", nr);
++		}
++	}
++
++	pr_info("hook syscall %d: %ps -> %ps\n", nr, orig, fn);
++	WRITE_ONCE(ksu_um_table[nr], fn);
++	um_set_entry(nr, ksu_um_entry_fns[nr]);
++	mutex_unlock(&hooked_entries_lock);
++}
++
++void ksu_syscall_table_unhook(int nr)
++{
++	int i;
++
++	if (!ksu_syscall_table || nr < 0 || nr >= __NR_syscalls)
++		return;
++
++	mutex_lock(&hooked_entries_lock);
++	for (i = 0; i < hooked_count; i++) {
++		if (hooked_entries[i].nr != nr)
++			continue;
++		WRITE_ONCE(ksu_um_table[nr], hooked_entries[i].orig);
++		/* 原表项留在 entry_N：它转给 ksu_um_table，效果和原函数一样，免得和并发调用抢 */
++		hooked_entries[i] = hooked_entries[--hooked_count];
++		mutex_unlock(&hooked_entries_lock);
++		pr_info("unhooked syscall %d\n", nr);
++		return;
++	}
++	mutex_unlock(&hooked_entries_lock);
++	pr_warn("syscall %d not found in hooked entries\n", nr);
++}
++
++/* 分发器：sys_enter 跟踪点把 UPT_SYSCALL_NR 改成 ksu_dispatcher_nr，原调用号留在 gp[HOST_SYSCALL_NR] */
++static long __nocfi ksu_um_dispatcher(unsigned long a1, unsigned long a2, unsigned long a3,
++				      unsigned long a4, unsigned long a5, unsigned long a6)
++{
++	struct pt_regs *regs = current_pt_regs();
++	int orig_nr;
++
++	if (UPT_SYSCALL_NR(&regs->regs) != ksu_dispatcher_nr)
++		return -ENOSYS;
++
++	orig_nr = (int)PT_REGS_ORIG_SYSCALL(regs);
++	if (orig_nr == ksu_dispatcher_nr)
++		return -ENOSYS;
++
++	UPT_SYSCALL_NR(&regs->regs) = orig_nr;
++
++	if (likely(orig_nr >= 0 && orig_nr < __NR_syscalls)) {
++		ksu_syscall_hook_fn fn = READ_ONCE(syscall_hooks[orig_nr]);
++		if (likely(fn))
++			return fn(orig_nr, regs);
++	}
++	return -ENOSYS;
++}
++
++int ksu_register_syscall_hook(int nr, ksu_syscall_hook_fn fn)
++{
++	if (nr < 0 || nr >= __NR_syscalls)
++		return -EINVAL;
++	if (READ_ONCE(syscall_hooks[nr])) {
++		pr_warn("syscall hook for nr=%d already registered, skip\n", nr);
++		return -EEXIST;
++	}
++	WRITE_ONCE(syscall_hooks[nr], fn);
++	pr_info("registered syscall hook for nr=%d\n", nr);
++	return 0;
++}
++
++void ksu_unregister_syscall_hook(int nr)
++{
++	if (nr < 0 || nr >= __NR_syscalls)
++		return;
++	WRITE_ONCE(syscall_hooks[nr], NULL);
++}
++
++bool ksu_has_syscall_hook(int nr)
++{
++	if (nr < 0 || nr >= __NR_syscalls)
++		return false;
++	return READ_ONCE(syscall_hooks[nr]) != NULL;
++}
++
++void __init ksu_syscall_hook_init(void)
++{
++	void *ni = (void *)sys_ni_syscall;
++	int i;
++
++	memset(syscall_hooks, 0, sizeof(syscall_hooks));
++
++	for (i = 0; i < __NR_syscalls; i++) {
++		um_orig[i] = (um_sys_fn)sys_call_table[i];
++		ksu_um_table[i] = ksu_um_orig_fns[i] ?: ksu_um_enosys;
++	}
++	ksu_syscall_table = ksu_um_table;
++
++	/*
++	 * 分发器放在第一个还是 sys_ni_syscall 的号上（和真机 arm64 版一样）。
++	 * syscall_table_64.h 把没用的号也列出来了（__SYSCALL(18, sys_ni_syscall)），
++	 * 所以按函数地址找，不能按「表里没列」找。
++	 */
++	for (i = 0; i < __NR_syscalls; i++)
++		if ((void *)um_orig[i] == ni)
++			break;
++	if (i == __NR_syscalls) {
++		pr_err("failed to find ni_syscall slot for dispatcher\n");
++		return;
++	}
++
++	if (um_set_entry(i, ksu_um_dispatcher))
++		return;
++	ksu_dispatcher_nr = i;
++	pr_info("dispatcher installed at slot %d\n", ksu_dispatcher_nr);
++}
++
++void __exit ksu_syscall_hook_exit(void)
++{
++	int i;
++
++	mutex_lock(&hooked_entries_lock);
++	for (i = 0; i < hooked_count; i++)
++		WRITE_ONCE(ksu_um_table[hooked_entries[i].nr], hooked_entries[i].orig);
++	hooked_count = 0;
++	mutex_unlock(&hooked_entries_lock);
++
++	if (ksu_dispatcher_nr >= 0)
++		um_set_entry(ksu_dispatcher_nr, um_orig[ksu_dispatcher_nr]);
++	memset(syscall_hooks, 0, sizeof(syscall_hooks));
++	ksu_dispatcher_nr = -1;
++}
+diff -ruN a/include/ksu_arch.h b/include/ksu_arch.h
+--- a/include/ksu_arch.h
++++ b/include/ksu_arch.h
+@@ -3,7 +3,38 @@
+ 
+ #include <linux/version.h>
+ 
+-#if defined(__aarch64__)
++#if defined(CONFIG_UML)
++/*
++ * ARCH=um SUBARCH=arm64：struct pt_regs 里只有一个 struct uml_pt_regs，
++ * 寄存器放在 gp[] 里，下标是 HOST_* 常量。UML 自己也定义了几个 PT_REGS_*，
++ * 先撤掉，换成 KSU 要的意思（含义一致，只是写法不同）。
++ */
++#undef PT_REGS_IP
++#undef PT_REGS_SP
++#undef PT_REGS_ORIG_SYSCALL
++
++#define __PT_PARM1_REG regs.gp[HOST_X0]
++#define __PT_PARM2_REG regs.gp[HOST_X1]
++#define __PT_PARM3_REG regs.gp[HOST_X2]
++#define __PT_SYSCALL_PARM4_REG regs.gp[HOST_X3]
++#define __PT_CCALL_PARM4_REG regs.gp[HOST_X3]
++#define __PT_PARM5_REG regs.gp[HOST_X4]
++#define __PT_PARM6_REG regs.gp[HOST_X5]
++#define __PT_RET_REG regs.gp[HOST_X30]
++#define __PT_FP_REG regs.gp[HOST_X29]
++#define __PT_RC_REG regs.gp[HOST_X0]
++#define __PT_SP_REG regs.gp[HOST_SP]
++#define __PT_IP_REG regs.gp[HOST_PC]
++/* 系统调用号：UML 从 NT_ARM_SYSTEM_CALL 读进这一格，重启系统调用也看这一格 */
++#define __PT_ORIG_SYSCALL_REG regs.gp[HOST_SYSCALL_NR]
++
++/* UML 的系统调用表里直接是 sys_*，没有 __arm64_sys_* 包装 */
++#define REBOOT_SYMBOL "sys_reboot"
++#define SYS_READ_SYMBOL "sys_read"
++#define SYS_EXECVE_SYMBOL "sys_execve"
++#define SYS_FSTAT_SYMBOL "sys_newfstat"
++
++#elif defined(__aarch64__)
+ 
+ #define __PT_PARM1_REG regs[0]
+ #define __PT_PARM2_REG regs[1]
+diff -ruN a/include/util.h b/include/util.h
+--- a/include/util.h
++++ b/include/util.h
+@@ -12,7 +12,10 @@
+ 
+ #include "ksu_arch.h"
+ 
+-#if defined(__aarch64__)
++#if defined(CONFIG_UML)
++/* UML 没有 pt_regs 包装，sys_* 直接收六个参数，见下面 __ksyscall 的 UML 版 */
++#define KSU_SYS_PREFIX(name) sys_##name
++#elif defined(__aarch64__)
+ #define KSU_SYS_PREFIX(name) __arm64_sys_##name
+ #elif defined(__x86_64__)
+ #define KSU_SYS_PREFIX(name) __x64_sys_##name
+@@ -29,6 +32,12 @@
+  *
+  * usage: ksyscall(close, fd);
+  */
++#if defined(CONFIG_UML)
++#define __ksyscall(name, a, b, c, d, e, f)                                                                             \
++    ((long (*)(unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long))(sys_##name))( \
++        (unsigned long)(a), (unsigned long)(b), (unsigned long)(c), (unsigned long)(d), (unsigned long)(e),            \
++        (unsigned long)(f))
++#else
+ #define __ksyscall(name, a, b, c, d, e, f)                                                                             \
+     ({                                                                                                                 \
+         extern long KSU_SYS_PREFIX(name)(const struct pt_regs *);                                                      \
+@@ -41,6 +50,7 @@
+         PT_REGS_PARM6(&__ksu_regs) = (unsigned long)(f);                                                               \
+         (long)KSU_SYS_PREFIX(name)(&__ksu_regs);                                                                       \
+     })
++#endif
+ 
+ // https://elixir.bootlin.com/musl/v1.2.6/source/src/internal/syscall.h#L45
+ #define ksyscall_0(name) __ksyscall(name, 0, 0, 0, 0, 0, 0)
+diff -ruN a/runtime/ksud_integration.c b/runtime/ksud_integration.c
+--- a/runtime/ksud_integration.c
++++ b/runtime/ksud_integration.c
+@@ -613,6 +613,7 @@
+     return ret;
+ }
+ 
++#ifndef CONFIG_UML
+ static int input_handle_event_handler_pre(struct kprobe *p, struct pt_regs *regs)
+ {
+     unsigned int *type = (unsigned int *)&PT_REGS_PARM2(regs);
+@@ -626,9 +627,84 @@
+     .pre_handler = input_handle_event_handler_pre,
+ };
+ 
++#else
++/*
++ * UML 没有 kprobes：注册一个普通的输入处理器，旁观所有带「音量下」键的输入设备（虚拟机的
++ * vmgfx-touch；手机 App 把真机的音量键转进来）。和 kprobe 挂 input_event 的效果一样：
++ * 只数按键、不改事件，开机阶段结束后注销。
++ */
++#include <linux/input.h>
++
++static void ksu_input_event(struct input_handle *handle, unsigned int type, unsigned int code, int value)
++{
++    ksu_handle_input_handle_event(&type, &code, &value);
++}
++
++static int ksu_input_connect(struct input_handler *handler, struct input_dev *dev,
++                             const struct input_device_id *id)
++{
++    struct input_handle *handle = kzalloc(sizeof(*handle), GFP_KERNEL);
++    int err;
++
++    if (!handle)
++        return -ENOMEM;
++    handle->dev = dev;
++    handle->handler = handler;
++    handle->name = "ksu_safe_mode";
++    err = input_register_handle(handle);
++    if (err)
++        goto free;
++    err = input_open_device(handle);
++    if (err)
++        goto unregister;
++    return 0;
++unregister:
++    input_unregister_handle(handle);
++free:
++    kfree(handle);
++    return err;
++}
++
++static void ksu_input_disconnect(struct input_handle *handle)
++{
++    input_close_device(handle);
++    input_unregister_handle(handle);
++    kfree(handle);
++}
++
++static const struct input_device_id ksu_input_ids[] = {
++    {
++        .flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_KEYBIT,
++        .evbit = { BIT_MASK(EV_KEY) },
++        .keybit = { [BIT_WORD(KEY_VOLUMEDOWN)] = BIT_MASK(KEY_VOLUMEDOWN) },
++    },
++    {},
++};
++
++static struct input_handler ksu_input_handler = {
++    .event = ksu_input_event,
++    .connect = ksu_input_connect,
++    .disconnect = ksu_input_disconnect,
++    .name = "ksu_safe_mode",
++    .id_table = ksu_input_ids,
++};
++
++static atomic_t ksu_input_registered = ATOMIC_INIT(0);
++
++static void ksu_input_stop(void)
++{
++    if (atomic_xchg(&ksu_input_registered, 0))
++        input_unregister_handler(&ksu_input_handler);
++}
++#endif
++
+ static void do_stop_input_hook(struct work_struct *work)
+ {
++#ifndef CONFIG_UML
+     unregister_kprobe(&input_event_kp);
++#else
++    ksu_input_stop();
++#endif
+ }
+ 
+ static void stop_init_rc_hook()
+@@ -657,8 +733,14 @@
+     ksu_syscall_table_hook(__NR_read, ksu_sys_read, &orig_sys_read);
+     ksu_syscall_table_hook(__NR_fstat, ksu_sys_fstat, &orig_sys_fstat);
+ 
++#ifndef CONFIG_UML
+     ret = register_kprobe(&input_event_kp);
+     pr_info("ksud: input_event_kp: %d\n", ret);
++#else
++    ret = input_register_handler(&ksu_input_handler);
++    atomic_set(&ksu_input_registered, !ret);
++    pr_info("ksud: input handler: %d\n", ret);
++#endif
+ 
+     INIT_WORK(&stop_input_hook_work, do_stop_input_hook);
+ }
+@@ -668,7 +750,11 @@
+     // TODO:
+     // this should be done before unregister vfs_read_kp
+     // stop_init_rc_hook();
++#ifndef CONFIG_UML
+     unregister_kprobe(&input_event_kp);
++#else
++    ksu_input_stop();
++#endif
+ 
+     if (module_rc_buf) {
+         free_module_rc();
+diff -ruN a/supercall/supercall.c b/supercall/supercall.c
+--- a/supercall/supercall.c
++++ b/supercall/supercall.c
+@@ -113,6 +113,7 @@
+     kfree(tw);
+ }
+ 
++#ifndef CONFIG_UML
+ static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
+ {
+     struct pt_regs *real_regs = PT_REAL_REGS(regs);
+@@ -138,7 +139,49 @@
+ 
+     return 0;
+ }
++#endif
+ 
++#ifdef CONFIG_UML
++/*
++ * UML 没有 kprobes：直接挂 reboot 系统调用。效果和 kprobe 的前置处理一样——
++ * 先看是不是 KSU 的魔数，然后照常走原来的 reboot。
++ */
++#include "hook/syscall_hook.h"
++static syscall_fn_t orig_sys_reboot;
++
++static long __nocfi ksu_um_sys_reboot(const struct pt_regs *regs)
++{
++    int magic1 = (int)PT_REGS_SYSCALL_PARM1(regs);
++    int magic2 = (int)PT_REGS_PARM2(regs);
++
++    if (magic1 == KSU_INSTALL_MAGIC1 && magic2 == KSU_INSTALL_MAGIC2) {
++        struct ksu_install_fd_tw *tw = kzalloc(sizeof(*tw), GFP_KERNEL);
++
++        if (tw) {
++            tw->outp = (int __user *)PT_REGS_SYSCALL_PARM4(regs);
++            tw->cb.func = ksu_install_fd_tw_func;
++            if (task_work_add(current, &tw->cb, TWA_RESUME)) {
++                kfree(tw);
++                pr_warn("install fd add task_work failed\n");
++            }
++        }
++    }
++    return orig_sys_reboot(regs);
++}
++
++void __init ksu_supercalls_init(void)
++{
++    ksu_supercall_dump_commands();
++    ksu_syscall_table_hook(__NR_reboot, ksu_um_sys_reboot, &orig_sys_reboot);
++    pr_info("reboot syscall hooked (uml)\n");
++}
++
++void __exit ksu_supercalls_exit(void)
++{
++    ksu_syscall_table_unhook(__NR_reboot);
++    ksu_supercall_cleanup_state();
++}
++#else
+ static struct kprobe reboot_kp = {
+     .symbol_name = REBOOT_SYMBOL,
+     .pre_handler = reboot_handler_pre,
+@@ -163,3 +206,4 @@
+     unregister_kprobe(&reboot_kp);
+     ksu_supercall_cleanup_state();
+ }
++#endif /* CONFIG_UML */

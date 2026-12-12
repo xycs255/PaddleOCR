@@ -1,0 +1,43 @@
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -152,13 +152,28 @@
+ 	return 0;
+ }
+ 
++/*
++ * One request at a time: sp has a single slot. Callers are the kernel
++ * process's CPU threads, with interrupts off, and two of them can ask at
++ * once (two CPUs each starting a freshly forked child): without this they
++ * both take the same request number or overwrite each other's slot, the
++ * spawner answers only one, and the other CPU waits for an ack that never
++ * comes -- the whole kernel stops (2 vCPUs, two test suites forking at
++ * once: about one boot in eight). The holder only waits for one host
++ * clone(), so the other just spins, yielding its host CPU.
++ */
++static int sp_lock;
++
+ /* Fork a borrower (through the spawner) that runs fn(arg) on stack_top. */
+ static long cohost_spawn(void *stack_top, void (*fn)(void *), void *arg)
+ {
++	long pid;
+ 	int req;
+ 
+ 	if (!spawner_up)
+ 		return -EAGAIN;
++	while (__atomic_exchange_n(&sp_lock, 1, __ATOMIC_ACQUIRE))
++		syscall(__NR_sched_yield);
+ 	sp.stack = stack_top;
+ 	sp.fn = fn;
+ 	sp.arg = arg;
+@@ -167,7 +182,9 @@
+ 	syscall(__NR_futex, &sp.req, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+ 	while (__atomic_load_n(&sp.ack, __ATOMIC_ACQUIRE) != req)
+ 		syscall(__NR_futex, &sp.ack, FUTEX_WAIT_PRIVATE, req - 1, NULL, NULL, 0);
+-	return sp.pid;
++	pid = sp.pid;
++	__atomic_store_n(&sp_lock, 0, __ATOMIC_RELEASE);
++	return pid;
+ }
+ 
+ struct lend {

@@ -1,0 +1,508 @@
+Subject: [PATCH] um/cohost: switch to co-hosted at exec
+
+0046 lets cohost= name the programs that run co-hosted; this makes an
+exec of one of them do it (C3 entry#1, entry#2 classic to co-hosted,
+entry#8, critic#3). It is the first time classic userspace() tasks and
+their stubs, the stub SIGCHLD reaper and borrowers holding CPUs run in
+one boot: mixed mode.
+
+The switch is at exec, the one point where the kernel can tell what a
+task is about to run, before any of it has run. UML now has an
+arch_setup_new_exec() (kernel/exec.c). setup_new_exec() calls it after
+de_thread(), so the task is the only one left on the new mm, and past
+the point of no return, with exe_file set to the new program. It asks
+cohost_policy_match() (0046), once per exec. A task that matches and is
+not co-hosted yet:
+- drops the new mm's stub, cohost_mm_drop_stub() (skas/mmu.c). The mm
+  leaves mm_list first, so the stub's death is never taken for a lost
+  one, and the stub, its pages and its socket are released the way
+  destroy_context() releases a stub, factored out as release_stub().
+  Whatever the exec had batched for the stub is dropped with it. The
+  mm is co-hosted from then on: id.pid -1, no stack, no socket;
+- is marked thread.cohost_pending.
+
+The rest of the exec only builds page tables. On its way out of the
+kernel the marked task moves to a borrower of its own,
+cohost_exec_start() -> cohost_move_current() (0043), which maps the mm
+whole and starts the new program there, and prints the banner, once
+per switch and never ratelimited (it is how a boot shows what switched):
+
+  cohost: pid 65 (cohost-hello) runs co-hosted in host pid 135
+
+cohost_test's own exec thread is never marked: it lends itself a
+borrower of the test's, and a mark would move it again on its way out
+of the kernel thread (thread.cohost_test_exec, set before its exec).
+
+The mark is checked at two places, both in the kernel process with no
+locks held: the top of userspace()'s loop, for a classic task's execve
+(one call per return to the guest), and new_thread_handler() after
+fn() returns, for a kernel thread's exec: pid 1 and usermode helpers.
+If the move fails, pid 1 panics with "cohost: cannot start init in a
+borrower: %d", and any other task is lost loudly (step=exec) and
+killed: its mm has no stub to go on with.
+
+The switch is one way. Fork children inherit the mode, and a co-hosted
+task's exec stays co-hosted whatever it runs (cohost_exec_flush()).
+init_new_context() now decides co-hosting first: a co-hosted mm (the
+mm of a co-hosted task's fork or exec) gets no stub pages and no place
+on mm_list, only id.pid -1, stack 0, sock 0 and an empty list entry.
+Before, every such mm allocated stub pages it never used.
+destroy_context() already treated pid -1, sock 0 and stack 0 as no
+stub. The classic syscall_stub_* paths are reached only for classic
+mms: every user of id.stack, id.sock, id.pid and mm_list was checked.
+That check found an older hole, fixed here: when start_userspace()
+fails, init_new_context() freed the stub pages but left the mm on
+mm_list, and the caller frees the mm without destroy_context(), so the
+SIGCHLD reaper's next walk of mm_list read a freed mm. It now takes
+the mm off the list first.
+
+Not as in the plan: the plan let init_new_context() make a kernel
+thread's exec mm co-hosted directly when cohost=all, keyed on
+in_execve. in_execve is set only after bprm_mm_init() has made the mm,
+so that test cannot work. A kernel thread's exec under cohost=all
+takes the same path as cohost=init: a stub is started and dropped at
+arch_setup_new_exec(). That is one stub per kernel-thread exec (pid 1
+and usermode helpers), and there is only one way into co-hosted mode.
+
+Test (cloud, R1, no Android; cohost_watchdog=30 on every boot,
+kimage=shared cohost_layout=1):
+(a) cohost=/cohost-hello vm.cohost_selftest=/cohost-hello: classic vinit
+    forks and execs it, and it switches. At ncpus 1, 2 and 4, and at
+    ncpus 3 with STRESS=2: the 'runs co-hosted' line, vinit's waitpid
+    sees exit 42 ("vinit: selftest exit 42"), ptrace ok, "busybox sh:
+    33 checks, 0 failed" (two suites at once with STRESS=2), so
+    proc-cohost and vdso found their tasks in /proc/cohost; 0 host
+    processes left mapping the physmem file after poweroff.
+(b) cohost=init, the same selftest, ended by STOP_AT at vinit's
+    handoff line: "cohost: pid 1 (init) runs co-hosted in host pid N",
+    then the same results as (a) and "vinit: 交给 /system/bin/init
+    selinux_setup", at ncpus 1, 2 and 4. With the selftest
+    /cohost/busybox,grep,^task.1.1.,/proc/cohost instead: "task 1 1
+    133 133 0 28 init", selftest exit 0.
+(c) cohost=off: no banner, the classic suite "31 checks, 0 failed",
+    selftest exit 42.
+- cohost_fail_spawn=1: with (a) "cohost: lost pid 64 (cohost-hello):
+  step=exec err=-11" and "vinit: selftest signal 9"; with (b) the
+  panic "cohost: cannot start init in a borrower: -11".
+- cohost_test=20 cohost_exec=2 STRESS=2 regression boots at ncpus 2
+  and 4: exit 42, bb 0,0, ptrace, C2 and C1.8b ok.
+- No watchdog dump, lost task, BUG or panic in any other boot.
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -109,6 +109,15 @@
+  * new program): "init" matches pid 1's first exec only.
+  */
+ extern bool cohost_policy_match(void);
++/*
++ * 0047, classic to co-hosted at exec (one way only): from
++ * arch_setup_new_exec(). If cohost= names the program and the task is not
++ * co-hosted yet, the new mm drops its stub and becomes co-hosted
++ * (cohost_mm_drop_stub(), skas/mmu.c), and the task moves to a borrower
++ * on its way out of the kernel (cohost_exec_start(), skas.h).
++ */
++extern void cohost_new_exec(void);
++extern void cohost_mm_drop_stub(struct mm_struct *mm);
+ /* what cohost= needs: physmem.c (kimage=shared), um_arch.c (cohost_layout=1) */
+ extern bool kimage_is_shared(void);
+ extern bool cohost_layout_is_on(void);
+diff --git a/arch/um/include/asm/processor-generic.h b/arch/um/include/asm/processor-generic.h
+--- a/arch/um/include/asm/processor-generic.h
++++ b/arch/um/include/asm/processor-generic.h
+@@ -37,6 +37,17 @@
+ 	struct os_cohost_home *cohost_home;
+ 	/* C1.8b: a forked co-hosted task: its borrower, freed with the task */
+ 	void *cohost_child;
++	/*
++	 * 0047: an exec cohost= matched made the mm co-hosted, in the kernel
++	 * process; the task moves to a borrower on its way out of the kernel
++	 * (cohost_exec_start()). Set and cleared by the task itself.
++	 */
++	int cohost_pending;
++	/*
++	 * cohost_test's exec thread: it makes its own exec co-hosted, so
++	 * cohost= must not mark it too. Set by the test before its exec.
++	 */
++	int cohost_test_exec;
+ 
+ 	/* Contains variable sized FP registers */
+ 	struct pt_regs regs;
+diff --git a/arch/um/include/asm/thread_info.h b/arch/um/include/asm/thread_info.h
+--- a/arch/um/include/asm/thread_info.h
++++ b/arch/um/include/asm/thread_info.h
+@@ -29,6 +29,10 @@
+ 	.preempt_count = INIT_PREEMPT_COUNT,	\
+ }
+ 
++/* kernel/exec.c: where cohost= switches a program to co-hosted */
++#define arch_setup_new_exec arch_setup_new_exec
++extern void arch_setup_new_exec(void);
++
+ #endif
+ 
+ #define TIF_SYSCALL_TRACE	0	/* syscall trace active */
+diff --git a/arch/um/include/shared/skas/skas.h b/arch/um/include/shared/skas/skas.h
+--- a/arch/um/include/shared/skas/skas.h
++++ b/arch/um/include/shared/skas/skas.h
+@@ -25,6 +25,8 @@
+ extern unsigned long current_stub_stack(void);
+ extern struct mm_id *current_mm_id(void);
+ extern void current_mm_sync(void);
++/* kernel/cohost.c: after an exec cohost= matched, to a borrower (0047) */
++extern void cohost_exec_start(void);
+ void initial_jmpbuf_lock(void);
+ void initial_jmpbuf_unlock(void);
+ 
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -76,9 +76,10 @@
+ 
+ DEFINE_PER_CPU_ALIGNED(struct cohost_hot, cohost_hot);
+ /*
+- * C1.8b: execs that replaced a co-hosted mm, signals the guest got for
+- * its own faults and traps. C2: vforks made forks. C2.3: pages mapped
+- * again after a fault that changed no PTE.
++ * C1.8b: execs that replaced a co-hosted mm (0047: and those that made
++ * a classic task co-hosted), signals the guest got for its own faults
++ * and traps. C2: vforks made forks. C2.3: pages mapped again after a
++ * fault that changed no PTE.
+  */
+ atomic_t cohost_stat_execs, cohost_stat_sigs, cohost_stat_vforks, cohost_stat_refaults;
+ /*
+@@ -395,6 +396,14 @@
+ 		cohost_lost("start", err);
+ 		do_group_exit(SIGKILL);
+ 	}
++	/* 0047: a classic task's exec cohost= named, here for good */
++	if (current->thread.cohost_pending) {
++		current->thread.cohost_pending = 0;
++		atomic_inc(&cohost_stat_execs);
++		/* once per program cohost= switched: never dropped */
++		pr_info("cohost: pid %d (%s) runs co-hosted in host pid %d\n",
++			task_pid_nr(current), current->comm, os_cohost_host_pid());
++	}
+ 	mmap_read_lock(mm);
+ 	flush_tlb_mm(mm);
+ 	mmap_read_unlock(mm);
+@@ -820,6 +829,56 @@
+ }
+ 
+ /*
++ * 0047: the exec of a classic task, from arch_setup_new_exec(). If
++ * cohost= names the program, the new mm is co-hosted from now on: its
++ * stub goes (the rest of the exec only builds page tables, which a stub
++ * would map only on the way to the guest), and the task moves to a
++ * borrower on its way out of the kernel, cohost_exec_start(). A task
++ * that is co-hosted already stays so whatever its exec runs: in a
++ * borrower, cohost_exec_flush() follows. One way only: co-hosted to
++ * classic would need a borrower that hands its task back for good.
++ */
++void cohost_new_exec(void)
++{
++	/*
++	 * Asked once per exec, whatever the task: it counts pid 1's first.
++	 * cohost_test's exec thread lends itself a borrower of the test's
++	 * own (lend_home): marked here as well, it would move again on its
++	 * way out of the kernel thread, into the program it already runs.
++	 */
++	if (!cohost_policy_match() || current->thread.cohost_home ||
++	    current->thread.cohost_test_exec)
++		return;
++	if (!current->mm->context.cohost)
++		cohost_mm_drop_stub(current->mm);
++	current->thread.cohost_pending = 1;
++}
++
++/*
++ * The way out of the kernel of a task cohost_new_exec() marked, in the
++ * kernel process: the top of userspace()'s loop, for a classic task's
++ * execve, and new_thread_handler() after a kernel thread's exec (pid 1,
++ * usermode helpers). It holds no locks there. Its mm has no stub, so it
++ * cannot go on here: it moves to a borrower of its own, which starts it
++ * in the new program, and this frame is never resumed. A task that has
++ * no borrower is lost, and pid 1 is the whole boot.
++ */
++void cohost_exec_start(void)
++{
++	int err;
++
++	if (likely(!current->thread.cohost_pending))
++		return;
++	err = cohost_move_current();
++	/* only on failure */
++	current->thread.cohost_pending = 0;
++	if (is_global_init(current))
++		panic("cohost: cannot start init in a borrower: %d\n", err);
++	cohost_lost("exec", err);
++	do_group_exit(SIGKILL);
++}
++
++/*
+  * /proc/cohost: the counters, then each co-hosted task -- every task with
+  * a home -- with the host thread it runs in. A task's home lives until
+  * the task is freed (arch_release_task_struct(), after a grace period), so
+diff --git a/arch/um/kernel/exec.c b/arch/um/kernel/exec.c
+--- a/arch/um/kernel/exec.c
++++ b/arch/um/kernel/exec.c
+@@ -19,6 +19,7 @@
+ #include <registers.h>
+ #include <skas.h>
+ #include <os.h>
++#include <asm/cohost.h>
+ 
+ void flush_thread(void)
+ {
+@@ -35,3 +36,13 @@
+ 	clear_thread_flag(TIF_SINGLESTEP);
+ }
+ EXPORT_SYMBOL(start_thread);
++
++/*
++ * setup_new_exec(): after de_thread(), so the task is the only one left
++ * on the new mm, and past the point of no return, with exe_file the new
++ * program. The one place an exec can tell what it runs before it runs.
++ */
++void arch_setup_new_exec(void)
++{
++	cohost_new_exec();
++}
+diff --git a/arch/um/kernel/process.c b/arch/um/kernel/process.c
+--- a/arch/um/kernel/process.c
++++ b/arch/um/kernel/process.c
+@@ -149,6 +149,8 @@
+ 	 * callback returns only if the kernel thread execs a process
+ 	 */
+ 	fn(arg);
++	/* 0047: one cohost= names goes to a borrower instead: pid 1, a helper */
++	cohost_exec_start();
+ 	userspace(&current->thread.regs.regs);
+ }
+ 
+@@ -260,6 +262,8 @@
+ 	/* where src runs is not where dst will, and dst owns no borrower */
+ 	dst->thread.cohost_home = NULL;
+ 	dst->thread.cohost_child = NULL;
++	dst->thread.cohost_pending = 0;
++	dst->thread.cohost_test_exec = 0;
+ 
+ 	return 0;
+ }
+diff --git a/arch/um/kernel/skas/mmu.c b/arch/um/kernel/skas/mmu.c
+--- a/arch/um/kernel/skas/mmu.c
++++ b/arch/um/kernel/skas/mmu.c
+@@ -12,6 +12,7 @@
+ #include <asm/pgalloc.h>
+ #include <asm/sections.h>
+ #include <asm/mmu_context.h>
++#include <asm/cohost.h>
+ #include <as-layout.h>
+ #include <os.h>
+ #include <skas.h>
+@@ -56,6 +57,28 @@
+ 	mm->context.prefault_next = 0;
+ 	mm->context.prefault_level = 0;
+ 
++	/*
++	 * Co-hosted (android/docs/cohost.md, C1.8b): the mms of a co-hosted
++	 * task -- its fork's, its execve's -- are co-hosted too. A borrower
++	 * maps them itself: no stub, so no stub pages and no place on
++	 * mm_list, which is for finding a stub that died. pid -1 is what a
++	 * dead stub looks like, so nothing signals or kills one; fork copied
++	 * the parent's context wholesale, so none of its stub (pages,
++	 * socket, batched calls) may be taken along. A classic mm becomes
++	 * co-hosted only at exec, see cohost_mm_drop_stub().
++	 */
++	mm->context.cohost = current->mm && current->mm->context.cohost;
++	mm->context.cohost_home = 0;	/* not the parent's: set by its own first sync */
++	if (mm->context.cohost) {
++		new_id->pid = -1;
++		new_id->stack = 0;
++		new_id->sock = 0;
++		new_id->syscall_data_len = 0;
++		new_id->syscall_fd_num = 0;
++		INIT_LIST_HEAD(&mm->context.list);
++		return 0;
++	}
++
+ 	stack = __get_free_pages(GFP_KERNEL | __GFP_ZERO, ilog2(STUB_DATA_PAGES));
+ 	if (stack == 0) {
+ 		printk(KERN_ERR "%s: failed to allocate %d stub data pages\n",
+@@ -72,21 +95,6 @@
+ 		list_add(&mm->context.list, &mm_list);
+ 	}
+ 
+-	/*
+-	 * Co-hosted (android/docs/cohost.md, C1.8b): the mms of a co-hosted
+-	 * task -- its fork's, its execve's -- are co-hosted too. A borrower
+-	 * maps them itself: no stub. pid -1 is what a dead stub looks like,
+-	 * so nothing signals or kills one; fork copied the parent's context
+-	 * wholesale, so its stub's socket must not be taken along either.
+-	 */
+-	mm->context.cohost = current->mm && current->mm->context.cohost;
+-	mm->context.cohost_home = 0;	/* not the parent's: set by its own first sync */
+-	if (mm->context.cohost) {
+-		new_id->pid = -1;
+-		new_id->sock = 0;
+-		return 0;
+-	}
+-
+ 	ret = start_userspace(new_id);
+ 	if (ret < 0) {
+ 		printk(KERN_ERR "%s: start_userspace failed: %d\n",
+@@ -100,6 +108,13 @@
+ 	return 0;
+ 
+  out_free:
++	/*
++	 * Off mm_list again: the caller frees the mm without
++	 * destroy_context(), and the SIGCHLD reaper would walk into it.
++	 * start_userspace() has killed and reaped its stub, if there was one.
++	 */
++	scoped_guard(spinlock_irqsave, &mm_list_lock)
++		list_del(&mm->context.list);
+ 	free_pages(new_id->stack, ilog2(STUB_DATA_PAGES));
+  out:
+ 	return ret;
+@@ -137,27 +152,12 @@
+ 	}
+ }
+ 
+-void destroy_context(struct mm_struct *mm)
++/*
++ * Let go of the stub of an mm that is off mm_list: killed, and its pages
++ * and socket released. Returns with nothing of the stub left in mmu.
++ */
++static void release_stub(struct mm_context *mmu)
+ {
+-	struct mm_context *mmu = &mm->context;
+-
+-	/*
+-	 * If init_new_context wasn't called, this will be
+-	 * zero, resulting in a kill(0), which will result in the
+-	 * whole UML suddenly dying.  Also, cover negative and
+-	 * 1 cases, since they shouldn't happen either.
+-	 *
+-	 * Negative cases happen if the child died unexpectedly.
+-	 */
+-	if (mmu->id.pid >= 0 && mmu->id.pid < 2) {
+-		printk(KERN_ERR "corrupt mm_context - pid = %d\n",
+-		       mmu->id.pid);
+-		return;
+-	}
+-
+-	scoped_guard(spinlock_irqsave, &mm_list_lock)
+-		list_del(&mm->context.list);
+-
+ 	/*
+ 	 * Killing a stub is cheap; waiting for it to die is not, and this path
+ 	 * runs twice for every guest execve. os_kill_ptraced_process() with
+@@ -188,21 +188,71 @@
+ 			scoped_guard(spinlock_irqsave, &mm_list_lock)
+ 				list_add(&d->list, &dying_stubs);
+ 			os_kill_ptraced_process(mmu->id.pid, 0);
+-			mmu->id.pid = -1;
+-			return;
++			goto out;
+ 		}
+ 		/* Out of memory: do it the slow, safe way below instead. */
+ 	}
+ 
+-	if (mmu->id.pid > 0) {
++	if (mmu->id.pid > 0)
+ 		os_kill_ptraced_process(mmu->id.pid, 1);
+-		mmu->id.pid = -1;
+-	}
+ 
+ 	if (using_seccomp && mmu->id.sock)
+ 		os_close_file(mmu->id.sock);
+ 
+ 	free_pages(mmu->id.stack, ilog2(STUB_DATA_PAGES));
++out:
++	mmu->id.pid = -1;
++	mmu->id.stack = 0;
++	mmu->id.sock = 0;
++	mmu->id.syscall_data_len = 0;
++	mmu->id.syscall_fd_num = 0;
++}
++
++void destroy_context(struct mm_struct *mm)
++{
++	struct mm_context *mmu = &mm->context;
++
++	/*
++	 * If init_new_context wasn't called, this will be
++	 * zero, resulting in a kill(0), which will result in the
++	 * whole UML suddenly dying.  Also, cover negative and
++	 * 1 cases, since they shouldn't happen either.
++	 *
++	 * Negative cases happen if the child died unexpectedly, and
++	 * for a co-hosted mm, which has no stub (and no stub pages).
++	 */
++	if (mmu->id.pid >= 0 && mmu->id.pid < 2) {
++		printk(KERN_ERR "corrupt mm_context - pid = %d\n",
++		       mmu->id.pid);
++		return;
++	}
++
++	/* a co-hosted mm is not on mm_list: its entry points at itself */
++	scoped_guard(spinlock_irqsave, &mm_list_lock)
++		list_del(&mm->context.list);
++
++	release_stub(mmu);
++}
++
++/*
++ * 0047: exec made a classic task's new mm, with a stub of its own, and
++ * cohost= names the program it runs: from now on a borrower maps the mm,
++ * and the stub, which has run nothing for it yet, goes. Off mm_list
++ * first, so that the stub's death is never taken for a lost one: the
++ * SIGCHLD reaper releases it like the stub of a destroyed mm. Whatever
++ * the exec batched for the stub (the unmap in init_new_context()) is
++ * dropped with it: the borrower maps the mm whole on its first sync.
++ * Called by the task itself, the only one on the mm (after de_thread()).
++ */
++void cohost_mm_drop_stub(struct mm_struct *mm)
++{
++	struct mm_context *mmu = &mm->context;
++
++	scoped_guard(spinlock_irqsave, &mm_list_lock)
++		list_del_init(&mmu->list);
++	release_stub(mmu);
++	mmu->cohost_home = 0;
++	WRITE_ONCE(mmu->cohost, 1);
+ }
+ 
+ static irqreturn_t mm_sigchld_irq(int irq, void* dev)
+diff --git a/arch/um/os-Linux/skas/process.c b/arch/um/os-Linux/skas/process.c
+--- a/arch/um/os-Linux/skas/process.c
++++ b/arch/um/os-Linux/skas/process.c
+@@ -882,7 +882,15 @@
+ 	interrupt_end();
+ 
+ 	while (1) {
+-		struct mm_id *mm_id = current_mm_id();
++		struct mm_id *mm_id;
++
++		/*
++		 * 0047: an execve cohost= named made the mm co-hosted, with no
++		 * stub to run it: the task goes on in a borrower, and this
++		 * loop is never resumed. One call per return to the guest.
++		 */
++		cohost_exec_start();
++		mm_id = current_mm_id();
+ 
+ 		if (using_seccomp && uml_sc_ticks_per_us) {
+ 			t0 = stub_cycles();
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -1048,6 +1048,8 @@
+ 			fput(out);
+ 		}
+ 	}
++	/* the test makes this exec co-hosted itself, whatever cohost= says */
++	current->thread.cohost_test_exec = 1;
+ 	t->exec_err = kernel_execve(CX_PATH, argv, envp);
+ 	CXT("cx execve", t->exec_err, current->thread.regs.regs.gp[HOST_PC]);
+ 	if (t->exec_err) {

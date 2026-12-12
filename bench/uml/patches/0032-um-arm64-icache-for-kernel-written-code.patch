@@ -1,0 +1,31 @@
+diff --git a/arch/um/include/asm/cacheflush.h b/arch/um/include/asm/cacheflush.h
+index 4c9858cd3..7eb0361f9 100644
+--- a/arch/um/include/asm/cacheflush.h
++++ b/arch/um/include/asm/cacheflush.h
+@@ -5,5 +5,26 @@
+ #define flush_cache_vmap flush_tlb_kernel_range
+ #define flush_cache_vunmap flush_tlb_kernel_range
+ 
++#ifdef CONFIG_UML_ARM64
++/*
++ * arm64 does not keep the instruction cache coherent with data writes. Code
++ * the kernel writes and someone then runs -- a module, or a debugger's
++ * breakpoint written into a tracee through ptrace -- needs a clean to the
++ * point of unification and an instruction-cache invalidate, as arm64's own
++ * flush_icache_range() and flush_ptrace_access() do. DC CVAU and IC IVAU
++ * act on the physical line, so cleaning through the kernel's alias covers
++ * the guest's mapping of the same page in its borrower or stub process.
++ */
++#define flush_icache_range(start, end) \
++	__builtin___clear_cache((char *) (start), (char *) (end))
++#define copy_to_user_page(vma, page, vaddr, dst, src, len)		\
++	do {								\
++		memcpy(dst, src, len);					\
++		if ((vma)->vm_flags & VM_EXEC)				\
++			__builtin___clear_cache((char *) (dst),		\
++						(char *) (dst) + (len));	\
++	} while (0)
++#endif
++
+ #include <asm-generic/cacheflush.h>
+ #endif /* __UM_ASM_CACHEFLUSH_H */

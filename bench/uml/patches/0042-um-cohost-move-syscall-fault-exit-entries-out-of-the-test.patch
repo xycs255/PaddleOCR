@@ -1,0 +1,775 @@
+Subject: [PATCH] um/cohost: move the syscall, fault and exit entries out of the test
+
+A co-hosted task's entries -- the syscall, page fault, kernel-mode fault,
+trap relay and return-to-guest handlers that os_cohost_exec_setup() hands
+to the borrower -- lived in cohost_test.c and reached into the test's
+state through cx_cur on every syscall and fault. Nothing outside the
+test could run a co-hosted task without the test running (C3 entry#0,
+syscalls#13).
+
+They move verbatim into the new arch/um/kernel/cohost.c, together with
+cohost_map_range() (cohost_exec_kfault() needs it) and the cohost_trace
+parameter. cx_cur is gone from them. What the test needs on those paths
+goes through cohost_test_ops, which only cohost_test sets, while it runs,
+and each hook call sits exactly where the cx_cur check was:
+
+- the first task's exit and unresolved fault go back to the test
+- the getppid marks (C1.10b) and the cohost_exec=1 write capture
+- the C1.10b stale-buffer check on every way back to the guest, in every
+  co-hosted task as before (the children's exits are most of the checks)
+
+Without the test, the way back is interrupt_end() and um_tlb_sync(). The
+counters the entries bump on every syscall (syscalls, need_resched) become
+per-CPU atomics (struct cohost_hot, each CPU's set on lines of its own,
+summed on read), the others global atomics (cohost_stat_*); the test reads
+them. cohost_test_ops, read on every entry, is cacheline aligned: off
+the lines that counters write. No behaviour change: the cohost_test lines are
+the same.
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+new file mode 100644
+--- /dev/null
++++ b/arch/um/include/asm/cohost.h
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Co-hosted mode (android/docs/cohost.md): the kernel side of a co-hosted
++ * task's entries, arch/um/kernel/cohost.c. The host side is
++ * arch/um/os-Linux/cohost.c (os_cohost_* in os.h).
++ */
++#ifndef __UM_COHOST_H
++#define __UM_COHOST_H
++
++#include <linux/atomic.h>
++#include <linux/percpu.h>
++#include <linux/types.h>
++
++struct uml_pt_regs;
++struct mm_struct;
++struct task_struct;
++
++/* cohost_trace=1: trace co-hosted entries to host stderr (needs os.h) */
++extern int cohost_trace_on;
++#define CXT(what, a, b) do { if (cohost_trace_on) os_cohost_trace(what, a, b); } while (0)
++
++/*
++ * What cohost_test needs on the entry paths, set only while it runs: the
++ * runtime itself never depends on the test. Each hook sits where the
++ * test's own checks were before the entries left cohost_test.c.
++ */
++struct cohost_test_ops {
++	/* the test's first co-hosted task: its exit goes back to the test */
++	struct task_struct *task;
++	/* exit or exit_group of ->task; does not return */
++	void (*exit)(struct uml_pt_regs *r);
++	/* any syscall, before handle_syscall(); true if the hook did it */
++	bool (*syscall)(struct uml_pt_regs *r, long nr);
++	/* a guest fault the kernel could not resolve; true: return the error */
++	bool (*fault)(unsigned long addr, unsigned long ip);
++	/* every way back to the guest */
++	void (*user_exit)(void);
++};
++extern const struct cohost_test_ops *cohost_test_ops;
++
++/*
++ * The counters the entries bump on every syscall (and fault): one set
++ * per CPU, each on cache lines of its own, summed on read. A global
++ * atomic would bounce between the CPUs on every syscall. Atomic all the
++ * same: an entry can be preempted and go on on another CPU, and then it
++ * just counts in that CPU's set.
++ */
++struct cohost_hot {
++	/* syscalls through the entry; need_resched seen on the way out of one */
++	atomic_long_t nsys, resched;
++};
++DECLARE_PER_CPU_ALIGNED(struct cohost_hot, cohost_hot);
++#define cohost_hot_inc(f)	atomic_long_inc(&raw_cpu_ptr(&cohost_hot)->f)
++/* the sum over all CPUs: only reads, from any context */
++#define cohost_hot_read(f) ({						\
++	long __sum = 0;							\
++	int __cpu;							\
++	for_each_possible_cpu(__cpu)					\
++		__sum += atomic_long_read(&per_cpu_ptr(&cohost_hot, __cpu)->f); \
++	__sum;								\
++})
++extern atomic_t cohost_stat_execs, cohost_stat_sigs, cohost_stat_vforks,
++		cohost_stat_refaults;
++
++extern int cohost_map_range(struct mm_struct *mm, unsigned long start,
++			    unsigned long end, int replace, int *mapped);
++
++/* the entries, for os_cohost_exec_setup() */
++extern struct uml_pt_regs *cohost_entry_regs(void);
++extern void cohost_exec_syscall(struct uml_pt_regs *r);
++extern int cohost_exec_fault(unsigned long addr, unsigned long ip, int is_write);
++extern int cohost_exec_kfault(unsigned long addr, unsigned long ip);
++extern void cohost_exec_user_exit(struct uml_pt_regs *r);
++extern void cohost_exec_relay(int sig, int code, unsigned long addr,
++			      struct uml_pt_regs *r);
++
++#endif
+diff --git a/arch/um/kernel/Makefile b/arch/um/kernel/Makefile
+--- a/arch/um/kernel/Makefile
++++ b/arch/um/kernel/Makefile
+@@ -18,7 +18,7 @@
+ 	physmem.o process.o ptrace.o reboot.o sigio.o \
+ 	signal.o sysrq.o time.o tlb.o trap.o \
+ 	um_arch.o umid.o kmsg_dump.o skas/
+-obj-y += cohost_test.o load_file.o umlstat.o
++obj-y += cohost.o cohost_test.o load_file.o umlstat.o
+ 
+ obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
+ obj-$(CONFIG_GPROF)	+= gprof_syms.o
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+new file mode 100644
+--- /dev/null
++++ b/arch/um/kernel/cohost.c
+@@ -0,0 +1,268 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Co-hosted mode (android/docs/cohost.md): the entries of a co-hosted
++ * task, run in the host process that is its home (its borrower). The
++ * borrower's signal handlers and guest-entry code (arch/um/os-Linux/
++ * cohost.c) come here for every syscall, page fault, kernel-mode fault
++ * and trap of the guest, and on every way back to it.
++ *
++ * This is the runtime, not the test: cohost_test (cohost_test.c) only
++ * starts the first co-hosted program. What the test needs on these paths
++ * -- the first task's exit and fault going back to it, its marks, its
++ * output, its stale-read check -- goes through cohost_test_ops, which is
++ * NULL unless the test is running.
++ */
++#include <linux/kernel.h>
++#include <linux/moduleparam.h>
++#include <linux/sched.h>
++#include <linux/sched/signal.h>
++#include <linux/mm.h>
++#include <linux/pgtable.h>
++#include <linux/uaccess.h>
++#include <linux/atomic.h>
++#include <asm/tlbflush.h>
++#include <asm/unistd.h>
++#include <asm/cohost.h>
++#include <mem.h>
++#include <kern_util.h>
++#include <skas.h>
++#include <os.h>
++
++int cohost_trace_on;	/* cohost_trace=1: trace the entries to host stderr */
++core_param(cohost_trace, cohost_trace_on, int, 0444);
++
++/*
++ * Read on every entry: a cache line of its own, not one that counters
++ * write (UML has no __read_mostly section of its own).
++ */
++const struct cohost_test_ops *cohost_test_ops __cacheline_aligned_in_smp;
++
++DEFINE_PER_CPU_ALIGNED(struct cohost_hot, cohost_hot);
++/*
++ * C1.8b: execs that replaced a co-hosted mm, signals the guest got for
++ * its own faults and traps. C2: vforks made forks. C2.3: pages mapped
++ * again after a fault that changed no PTE.
++ */
++atomic_t cohost_stat_execs, cohost_stat_sigs, cohost_stat_vforks, cohost_stat_refaults;
++
++/*
++ * Realize [start, end) of mm in this host process: every present pte
++ * becomes a mmap of its physmem page. For user memory the co-hosted
++ * um_tlb_sync() ops do this; for one kernel page (cohost_exec_kfault())
++ * and the step tests a plain walk is enough.
++ */
++int cohost_map_range(struct mm_struct *mm, unsigned long start,
++		     unsigned long end, int replace, int *mapped)
++{
++	unsigned long addr;
++	int err;
++
++	for (addr = start; addr < end; addr += PAGE_SIZE) {
++		pgd_t *pgd = pgd_offset(mm, addr);
++		p4d_t *p4d;
++		pud_t *pud;
++		pmd_t *pmd;
++		pte_t pte;
++		unsigned long long off;
++		int fd;
++
++		if (!pgd_present(*pgd))
++			continue;
++		p4d = p4d_offset(pgd, addr);
++		if (!p4d_present(*p4d))
++			continue;
++		pud = pud_offset(p4d, addr);
++		if (!pud_present(*pud))
++			continue;
++		pmd = pmd_offset(pud, addr);
++		if (!pmd_present(*pmd))
++			continue;
++		pte = *pte_offset_kernel(pmd, addr);
++		if (!pte_present(pte))
++			continue;
++		fd = phys_mapping(pte_pfn(pte) << PAGE_SHIFT, &off);
++		err = os_cohost_map(addr, fd, off, pte_read(pte),
++				    pte_write(pte), pte_exec(pte), replace);
++		if (err)
++			return err;
++		if (mapped)
++			(*mapped)++;
++	}
++	return 0;
++}
++
++struct uml_pt_regs *cohost_entry_regs(void)
++{
++	return &current->thread.regs.regs;
++}
++
++/* Back to the guest: what UML's userspace loop does after a syscall or
++ * an interrupt (reschedule, signals), then the mm into this process. */
++void cohost_exec_user_exit(struct uml_pt_regs *r)
++{
++	const struct cohost_test_ops *ops = READ_ONCE(cohost_test_ops);
++
++	if (ops)
++		ops->user_exit();
++	interrupt_end();
++	um_tlb_sync(current->mm);
++}
++
++/*
++ * execve() in a borrower: the new mm is co-hosted (init_new_context), but
++ * this process still maps the old one, whose pages are free now. Drop all
++ * of it and mark the new mm whole for the sync on the way out.
++ */
++static void cohost_exec_flush(struct uml_pt_regs *r)
++{
++	struct mm_struct *mm = current->mm;
++
++	atomic_inc(&cohost_stat_execs);
++	os_cohost_unmap_guest();
++	REGS_TLS(r->gp) = 0;		/* the new program sets its own */
++	mmap_read_lock(mm);
++	flush_tlb_mm(mm);
++	mmap_read_unlock(mm);
++}
++
++void cohost_exec_syscall(struct uml_pt_regs *r)
++{
++	const struct cohost_test_ops *ops = READ_ONCE(cohost_test_ops);
++	struct pt_regs *regs = container_of(r, struct pt_regs, regs);
++	long nr = r->gp[HOST_SYSCALL_NR];
++	struct mm_struct *mm = current->mm;
++
++	cohost_hot_inc(nsys);
++	CXT("cx sys", nr, r->gp[HOST_PC]);
++	/*
++	 * The test's first task exits back to cohost_exec_thread(), which
++	 * reports. Everything else exits the real way, here in its
++	 * borrower: do_exit() ends in a switch away from a dead task, and the
++	 * borrower exits behind it (os_cohost_switch()).
++	 */
++	if ((nr == __NR_exit_group || nr == __NR_exit) && ops && current == ops->task)
++		ops->exit(r);
++	/*
++	 * C2: a child that shares the mm without being a thread (vfork,
++	 * posix_spawn) would have to live in this borrower, and its exec
++	 * would unmap the parent. Until it can move out at exec, it is a
++	 * fork: a copy of the mm, which is all a vfork child may rely on.
++	 * clone3 says ENOSYS, and libc falls back to clone.
++	 */
++	if (nr == __NR_clone && (r->gp[HOST_X0] & CLONE_VM) &&
++	    !(r->gp[HOST_X0] & CLONE_THREAD)) {
++		r->gp[HOST_X0] &= ~(unsigned long) CLONE_VM;
++		atomic_inc(&cohost_stat_vforks);
++	}
++	if (nr == __NR_clone3) {
++		struct clone_args __user *ca = (void __user *) r->gp[HOST_X0];
++		u64 fl;
++
++		if (!get_user(fl, &ca->flags) && (fl & CLONE_VM) && !(fl & CLONE_THREAD)) {
++			r->gp[HOST_X0] = -ENOSYS;
++			cohost_exec_user_exit(r);
++			return;
++		}
++	}
++	/* the test's marks (getppid) and, with cohost_exec=1, its output */
++	if (ops && ops->syscall(r, nr))
++		return;
++	handle_syscall(r);
++	if (current->mm != mm)
++		cohost_exec_flush(r);
++	if (test_thread_flag(TIF_NEED_RESCHED))
++		cohost_hot_inc(resched);
++	(void) regs;
++	cohost_exec_user_exit(r);
++}
++
++/*
++ * C2.3: a shootdown (um_cohost_flush_user) may have dropped the host mapping
++ * of a page whose PTE did not change. The fault then changes nothing, and
++ * the sync after it -- which only maps PTEs marked as changed -- would
++ * leave it unmapped: mark it, so it is mapped again.
++ */
++static void cohost_resync_page(struct mm_struct *mm, unsigned long addr)
++{
++	unsigned long page = addr & PAGE_MASK;
++	spinlock_t *ptl;
++	pgd_t *pgd;
++	p4d_t *p4d;
++	pud_t *pud;
++	pmd_t *pmd;
++	pte_t *pte;
++
++	mmap_read_lock(mm);
++	pgd = pgd_offset(mm, page);
++	if (!pgd_present(*pgd))
++		goto out;
++	p4d = p4d_offset(pgd, page);
++	if (!p4d_present(*p4d))
++		goto out;
++	pud = pud_offset(p4d, page);
++	if (!pud_present(*pud))
++		goto out;
++	pmd = pmd_offset(pud, page);
++	if (!pmd_present(*pmd))
++		goto out;
++	pte = pte_offset_map_lock(mm, pmd, page, &ptl);
++	if (!pte)
++		goto out;
++	if (pte_present(*pte) && !pte_needsync(*pte)) {
++		set_pte(pte, *pte);		/* sets _PAGE_NEEDSYNC */
++		um_tlb_mark_sync(mm, page, page + PAGE_SIZE);
++		atomic_inc(&cohost_stat_refaults);
++	}
++	pte_unmap_unlock(pte, ptl);
++out:
++	mmap_read_unlock(mm);
++}
++
++int cohost_exec_fault(unsigned long addr, unsigned long ip, int is_write)
++{
++	const struct cohost_test_ops *ops = READ_ONCE(cohost_test_ops);
++	int code, err;
++
++	CXT("cx fault", addr, ip);
++	err = handle_page_fault(addr, ip, is_write, 1, &code);
++	if (err) {
++		if (ops && ops->fault(addr, ip))
++			return err;		/* the test's first task reports it */
++		/* as UML's segv(): a signal for the guest, delivered on the way out */
++		atomic_inc(&cohost_stat_sigs);
++		if (err == -EACCES)
++			force_sig_fault(SIGBUS, BUS_ADRERR, (void __user *) addr);
++		else
++			force_sig_fault(SIGSEGV, code, (void __user *) addr);
++		return 0;
++	}
++	CXT("cx fault resolved", current->mm->context.sync_tlb_range_from,
++	    current->mm->context.sync_tlb_range_to);
++	cohost_resync_page(current->mm, addr);
++	err = um_tlb_sync(current->mm);
++	CXT("cx fault synced", err, 0);
++	return err;
++}
++
++/*
++ * Kernel code in the borrower touched kernel memory this process never
++ * mapped: what the kernel process gets from um_tlb_sync(&init_mm) on a
++ * kernel-mode fault. Here: map that one page from init_mm's tables.
++ */
++int cohost_exec_kfault(unsigned long addr, unsigned long ip)
++{
++	unsigned long page = addr & PAGE_MASK;
++	int mapped = 0, err;
++
++	CXT("cx kfault page", addr, ip);
++	os_cohost_kvm_catch_up();
++	err = cohost_map_range(&init_mm, page, page + PAGE_SIZE, 1, &mapped);
++	return err ? err : (mapped ? 0 : -EFAULT);
++}
++
++/* SIGILL, SIGTRAP, SIGFPE from guest code: the guest's, as relay_signal() */
++void cohost_exec_relay(int sig, int code, unsigned long addr, struct uml_pt_regs *r)
++{
++	atomic_inc(&cohost_stat_sigs);
++	force_sig_fault(sig, code, (void __user *) addr);
++}
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -47,6 +47,7 @@
+ #include <asm/sections.h>
+ #include <asm/syscall.h>
+ #include <asm/unistd.h>
++#include <asm/cohost.h>
+ #include <as-layout.h>
+ #include <os.h>
+ 
+@@ -54,9 +55,6 @@
+ core_param(cohost_test, cohost_test_runs, int, 0444);
+ static int cohost_exec_on;	/* cohost_exec=1: also run /cohost-hello (C1.9a) */
+ core_param(cohost_exec, cohost_exec_on, int, 0444);
+-static int cohost_trace_on;	/* cohost_trace=1: trace C1.9a to host stderr */
+-core_param(cohost_trace, cohost_trace_on, int, 0444);
+-#define CXT(what, a, b) do { if (cohost_trace_on) os_cohost_trace(what, a, b); } while (0)
+ 
+ #define BORROW_STACK_ORDER 2		/* 16 KiB */
+ 
+@@ -230,51 +228,6 @@
+ 	struct page *stack;
+ };
+ 
+-/*
+- * Realize [start, end) of mm in this host process: every present pte
+- * becomes a mmap of its physmem page. In the real thing this is the
+- * co-hosted um_tlb_sync() ops; here a plain walk is enough.
+- */
+-static int cohost_map_range(struct mm_struct *mm, unsigned long start,
+-			    unsigned long end, int replace, int *mapped)
+-{
+-	unsigned long addr;
+-	int err;
+-
+-	for (addr = start; addr < end; addr += PAGE_SIZE) {
+-		pgd_t *pgd = pgd_offset(mm, addr);
+-		p4d_t *p4d;
+-		pud_t *pud;
+-		pmd_t *pmd;
+-		pte_t pte;
+-		unsigned long long off;
+-		int fd;
+-
+-		if (!pgd_present(*pgd))
+-			continue;
+-		p4d = p4d_offset(pgd, addr);
+-		if (!p4d_present(*p4d))
+-			continue;
+-		pud = pud_offset(p4d, addr);
+-		if (!pud_present(*pud))
+-			continue;
+-		pmd = pmd_offset(pud, addr);
+-		if (!pmd_present(*pmd))
+-			continue;
+-		pte = *pte_offset_kernel(pmd, addr);
+-		if (!pte_present(pte))
+-			continue;
+-		fd = phys_mapping(pte_pfn(pte) << PAGE_SHIFT, &off);
+-		err = os_cohost_map(addr, fd, off, pte_read(pte),
+-				    pte_write(pte), pte_exec(pte), replace);
+-		if (err)
+-			return err;
+-		if (mapped)
+-			(*mapped)++;
+-	}
+-	return 0;
+-}
+-
+ static int borrowed_mm(void *p)
+ {
+ 	struct c14 *t = p;
+@@ -509,11 +462,6 @@
+ 
+ static struct c15b *c15b_cur;
+ 
+-static struct uml_pt_regs *cohost_entry_regs(void)
+-{
+-	return &current->thread.regs.regs;
+-}
+-
+ static void cohost_entry_syscall(struct uml_pt_regs *r)
+ {
+ 	c15b_cur->kernel_saw_tp = REGS_TLS(r->gp);
+@@ -975,90 +923,41 @@
+ 	spin_unlock_irqrestore(&cx_buf_lock, flags);
+ }
+ 
+-/* Back to the guest: what UML's userspace loop does after a syscall or
+- * an interrupt (reschedule, signals), then the mm into this process. */
+-static void cohost_exec_user_exit(struct uml_pt_regs *r)
+-{
+-	cx_check_buf();
+-	interrupt_end();
+-	um_tlb_sync(current->mm);
+-}
+-
+ /*
+  * C1.8b counters: borrowers started for forked children, reaped after
+- * their task died, execs that replaced a co-hosted mm, signals the guest
+- * got for its own faults and traps.
++ * their task died, lost, killed before they first ran. Execs in a
++ * borrower and guest faults/traps turned into signals are counted by the
++ * entries themselves (kernel/cohost.c), as are vforks made forks and
++ * pages mapped again after a fault.
+  */
+-static atomic_t cx_children, cx_reaped, cx_execs, cx_sigs, cx_lost, cx_early;
+-/* C2: guest threads created, started in their host thread, reaped; vforks made forks */
+-static atomic_t cx_threads, cx_thread_runs, cx_threads_reaped, cx_vforks;
++static atomic_t cx_children, cx_reaped, cx_lost, cx_early;
++/* C2: guest threads created, started in their host thread, reaped */
++static atomic_t cx_threads, cx_thread_runs, cx_threads_reaped;
+ 
+ /*
+- * execve() in a borrower: the new mm is co-hosted (init_new_context), but
+- * this process still maps the old one, whose pages are free now. Drop all
+- * of it and mark the new mm whole for the sync on the way out.
++ * The test's part of the entries, which kernel/cohost.c calls through
++ * cohost_test_ops while this test runs.
++ *
++ * The first task's exit goes back to cohost_exec_thread(), which
++ * reports. Everything forked from it exits the real way, in its borrower.
+  */
+-static void cohost_exec_flush(struct uml_pt_regs *r)
++static void cx_exit(struct uml_pt_regs *r)
+ {
+-	struct mm_struct *mm = current->mm;
+-
+-	atomic_inc(&cx_execs);
+-	os_cohost_unmap_guest();
+-	REGS_TLS(r->gp) = 0;		/* the new program sets its own */
+-	mmap_read_lock(mm);
+-	flush_tlb_mm(mm);
+-	mmap_read_unlock(mm);
+-}
+-
+-static void cohost_exec_syscall(struct uml_pt_regs *r)
+-{
+-	struct pt_regs *regs = container_of(r, struct pt_regs, regs);
+-	long nr = r->gp[HOST_SYSCALL_NR];
+-	struct mm_struct *mm = current->mm;
++	int i;
+ 
+-	cx_cur->nsys++;
+-	CXT("cx sys", nr, r->gp[HOST_PC]);
+ 	/*
+-	 * The first task's exit goes back to cohost_exec_thread(), which
+-	 * reports. Everything forked from it exits the real way, here in its
+-	 * borrower: do_exit() ends in a switch away from a dead task, and the
+-	 * borrower exits behind it (os_cohost_switch()).
++	 * C2: its threads' host threads live in this borrower, which
++	 * ends with it: let the joined ones finish their way out
++	 * (the last switch away, then the host thread's exit) first.
+ 	 */
+-	if ((nr == __NR_exit_group || nr == __NR_exit) && current == cx_cur->task) {
+-		int i;
++	for (i = 0; i < 500 && atomic_read(&cx_threads_reaped) <
++				 atomic_read(&cx_threads); i++)
++		msleep(4);
++	os_cohost_leave(r->gp[HOST_X0] & 0xff);
++}
+ 
+-		/*
+-		 * C2: its threads' host threads live in this borrower, which
+-		 * ends with it: let the joined ones finish their way out
+-		 * (the last switch away, then the host thread's exit) first.
+-		 */
+-		for (i = 0; i < 500 && atomic_read(&cx_threads_reaped) <
+-					 atomic_read(&cx_threads); i++)
+-			msleep(4);
+-		os_cohost_leave(r->gp[HOST_X0] & 0xff);
+-	}
+-	/*
+-	 * C2: a child that shares the mm without being a thread (vfork,
+-	 * posix_spawn) would have to live in this borrower, and its exec
+-	 * would unmap the parent. Until it can move out at exec, it is a
+-	 * fork: a copy of the mm, which is all a vfork child may rely on.
+-	 * clone3 says ENOSYS, and libc falls back to clone.
+-	 */
+-	if (nr == __NR_clone && (r->gp[HOST_X0] & CLONE_VM) &&
+-	    !(r->gp[HOST_X0] & CLONE_THREAD)) {
+-		r->gp[HOST_X0] &= ~(unsigned long) CLONE_VM;
+-		atomic_inc(&cx_vforks);
+-	}
+-	if (nr == __NR_clone3) {
+-		struct clone_args __user *ca = (void __user *) r->gp[HOST_X0];
+-		u64 fl;
+-
+-		if (!get_user(fl, &ca->flags) && (fl & CLONE_VM) && !(fl & CLONE_THREAD)) {
+-			r->gp[HOST_X0] = -ENOSYS;
+-			cohost_exec_user_exit(r);
+-			return;
+-		}
+-	}
++static bool cx_syscall(struct uml_pt_regs *r, long nr)
++{
+ 	if (nr == __NR_getppid && cx_cur->marks < 2) {
+ 		struct cx *t = cx_cur;
+ 
+@@ -1087,110 +986,24 @@
+ 			len = 0;
+ 		t->out_len += len;
+ 		r->gp[HOST_X0] = r->gp[HOST_X0 + 2];
+-		return;
+-	}
+-	handle_syscall(r);
+-	if (current->mm != mm)
+-		cohost_exec_flush(r);
+-	if (test_thread_flag(TIF_NEED_RESCHED))
+-		cx_cur->resched++;
+-	(void) regs;
+-	cohost_exec_user_exit(r);
+-}
+-
+-/*
+- * C2.3: a shootdown (um_cohost_flush_user) may have dropped the host mapping
+- * of a page whose PTE did not change. The fault then changes nothing, and
+- * the sync after it -- which only maps PTEs marked as changed -- would
+- * leave it unmapped: mark it, so it is mapped again.
+- */
+-static atomic_t cx_refaults;
+-
+-static void cohost_resync_page(struct mm_struct *mm, unsigned long addr)
+-{
+-	unsigned long page = addr & PAGE_MASK;
+-	spinlock_t *ptl;
+-	pgd_t *pgd;
+-	p4d_t *p4d;
+-	pud_t *pud;
+-	pmd_t *pmd;
+-	pte_t *pte;
+-
+-	mmap_read_lock(mm);
+-	pgd = pgd_offset(mm, page);
+-	if (!pgd_present(*pgd))
+-		goto out;
+-	p4d = p4d_offset(pgd, page);
+-	if (!p4d_present(*p4d))
+-		goto out;
+-	pud = pud_offset(p4d, page);
+-	if (!pud_present(*pud))
+-		goto out;
+-	pmd = pmd_offset(pud, page);
+-	if (!pmd_present(*pmd))
+-		goto out;
+-	pte = pte_offset_map_lock(mm, pmd, page, &ptl);
+-	if (!pte)
+-		goto out;
+-	if (pte_present(*pte) && !pte_needsync(*pte)) {
+-		set_pte(pte, *pte);		/* sets _PAGE_NEEDSYNC */
+-		um_tlb_mark_sync(mm, page, page + PAGE_SIZE);
+-		atomic_inc(&cx_refaults);
+-	}
+-	pte_unmap_unlock(pte, ptl);
+-out:
+-	mmap_read_unlock(mm);
+-}
+-
+-static int cohost_exec_fault(unsigned long addr, unsigned long ip, int is_write)
+-{
+-	int code, err;
+-
+-	CXT("cx fault", addr, ip);
+-	err = handle_page_fault(addr, ip, is_write, 1, &code);
+-	if (err) {
+-		cx_cur->bad_addr = addr;
+-		cx_cur->bad_ip = ip;
+-		if (current == cx_cur->task)
+-			return err;		/* the first task reports it */
+-		/* as UML's segv(): a signal for the guest, delivered on the way out */
+-		atomic_inc(&cx_sigs);
+-		if (err == -EACCES)
+-			force_sig_fault(SIGBUS, BUS_ADRERR, (void __user *) addr);
+-		else
+-			force_sig_fault(SIGSEGV, code, (void __user *) addr);
+-		return 0;
++		return true;
+ 	}
+-	CXT("cx fault resolved", current->mm->context.sync_tlb_range_from,
+-	    current->mm->context.sync_tlb_range_to);
+-	cohost_resync_page(current->mm, addr);
+-	err = um_tlb_sync(current->mm);
+-	CXT("cx fault synced", err, 0);
+-	return err;
++	return false;
+ }
+ 
+-/*
+- * Kernel code in the borrower touched kernel memory this process never
+- * mapped: what the kernel process gets from um_tlb_sync(&init_mm) on a
+- * kernel-mode fault. Here: map that one page from init_mm's tables.
+- */
+-static int cohost_exec_kfault(unsigned long addr, unsigned long ip)
++static bool cx_fault(unsigned long addr, unsigned long ip)
+ {
+-	unsigned long page = addr & PAGE_MASK;
+-	int mapped = 0, err;
+-
+-	CXT("cx kfault page", addr, ip);
+-	os_cohost_kvm_catch_up();
+-	err = cohost_map_range(&init_mm, page, page + PAGE_SIZE, 1, &mapped);
+-	return err ? err : (mapped ? 0 : -EFAULT);
++	cx_cur->bad_addr = addr;
++	cx_cur->bad_ip = ip;
++	return current == cx_cur->task;		/* the first task reports it */
+ }
+ 
+-/* SIGILL, SIGTRAP, SIGFPE from guest code: the guest's, as relay_signal() */
+-static void cohost_exec_relay(int sig, int code, unsigned long addr, struct uml_pt_regs *r)
+-{
+-	atomic_inc(&cx_sigs);
+-	force_sig_fault(sig, code, (void __user *) addr);
+-}
++static struct cohost_test_ops cx_ops = {
++	.exit		= cx_exit,
++	.syscall	= cx_syscall,
++	.fault		= cx_fault,
++	.user_exit	= cx_check_buf,		/* C1.10b, in every co-hosted task */
++};
+ 
+ static int borrowed_exec(void *p)
+ {
+@@ -1453,6 +1266,14 @@
+ 	t->mm->context.cohost = 1;
+ 	t->task = current;
+ 	cx_cur = t;
++	t->nsys = cohost_hot_read(nsys);
++	t->resched = cohost_hot_read(resched);
++	/*
++	 * From here on the entries call the test (cx_ops). Release: a
++	 * borrower that sees the ops sees their task and cx_cur too.
++	 */
++	cx_ops.task = current;
++	smp_store_release(&cohost_test_ops, &cx_ops);
+ 	/* C1.10b: stay on one CPU, with a rival kernel thread bound to it */
+ 	cpu = raw_smp_processor_id();
+ 	set_cpus_allowed_ptr(current, cpumask_of(cpu));
+@@ -1489,6 +1310,8 @@
+ 	current->thread.cohost_home = NULL;
+ 	local_irq_restore(flags);
+ 	CXT("cx lend back", err, t->leave);
++	t->nsys = cohost_hot_read(nsys) - t->nsys;
++	t->resched = cohost_hot_read(resched) - t->resched;
+ 	t->shoot0 = um_kvm_shootdowns - t->shoot0;
+ 	t->shot0 = um_kvm_shot_borrower - t->shot0;
+ 	if (stress)
+@@ -1541,20 +1364,21 @@
+ 			"borrower, %d of them ran there, %d host threads gone and freed after "
+ 			"their task; %d vforks made forks (%s)\n",
+ 			atomic_read(&cx_threads), atomic_read(&cx_thread_runs),
+-			atomic_read(&cx_threads_reaped), atomic_read(&cx_vforks),
++			atomic_read(&cx_threads_reaped), atomic_read(&cohost_stat_vforks),
+ 			atomic_read(&cx_threads) && !atomic_read(&cx_lost) &&
+ 			atomic_read(&cx_threads_reaped) == atomic_read(&cx_threads) ? "ok" : "CHECK");
+ 		pr_info("cohost_test:   C2.3: user-page shootdowns: %lu dropped in the home process "
+ 			"itself, %lu sent from elsewhere (%lu reached the home, %lu skipped with irqs "
+ 			"off), %d pages mapped again after a fault\n",
+ 			um_user_drops, um_user_shootdowns, um_user_shot, um_user_shoot_irqoff,
+-			atomic_read(&cx_refaults));
++			atomic_read(&cohost_stat_refaults));
+ 		pr_info("cohost_test:   C1.8b: %d forked children ran in borrowers of their own, "
+ 			"%d of those host processes reaped after their task died (%d more killed "
+ 			"before they first ran), %d execs in a borrower, %d guest faults/traps "
+ 			"turned into signals, %d lost (%s)\n",
+ 			atomic_read(&cx_children), atomic_read(&cx_reaped), atomic_read(&cx_early),
+-			atomic_read(&cx_execs), atomic_read(&cx_sigs), atomic_read(&cx_lost),
++			atomic_read(&cohost_stat_execs), atomic_read(&cohost_stat_sigs),
++			atomic_read(&cx_lost),
+ 			atomic_read(&cx_children) && !atomic_read(&cx_lost) &&
+ 			atomic_read(&cx_reaped) == atomic_read(&cx_children) ? "ok" : "CHECK");
+ 	}
+@@ -1562,6 +1386,8 @@
+ 		t->mm->start_stack, t->mm->mmap_base, (unsigned long) __binary_start);
+ 	if (t->leave < 0)
+ 		pr_info("cohost_test:   stopped at addr %#lx ip %#lx\n", t->bad_addr, t->bad_ip);
++	/* its children are gone: later co-hosted tasks are not the test's */
++	WRITE_ONCE(cohost_test_ops, NULL);
+ 	complete(&t->done);
+ 	CXT("cx exiting", 0, 0);
+ 	do_group_exit(((t->leave >= 0 ? t->leave : 1) & 0xff) << 8);

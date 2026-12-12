@@ -1,0 +1,337 @@
+Subject: [PATCH] um/goldfish_pipe: host I/O on kernel memory this process does not map
+
+Kernel vmalloc space is mapped into a host process only where that
+process needs it: vmalloc() maps the pages in the process that calls it,
+every other process maps a page on its first fault there, and in
+co-hosted mode a borrower drops pages again when it replays the unmap
+log (ranges others freed; all of vmalloc space when it is too far behind
+or was lapped). Kernel code never notices: the next access faults the
+page back in. A host syscall does: given a buffer whose page is not
+mapped it does not fault, it fails with EFAULT.
+
+gf_write() copied the caller's data into a kvmalloc() buffer of up to
+256 KiB and sent it to the renderer from there. With memory fragmented
+kvmalloc() falls back to vmalloc space; a replay that drops such a
+buffer between the copy and the send (the sender sleeps while the socket
+is full) makes send() return EFAULT. gf_tx_full() took any error but
+EAGAIN for a dead connection and marked every pipe dead -- without a
+word. From then on each write and each open of the pipe device fails
+with EIO, and every program that draws aborts, restarts and aborts again.
+
+Seen in R4 (app_process64 co-hosted) in 2 of 5 boots, right after
+boot_completed: surfaceflinger "Failed to create a valid texture" and
+then "no suitable EGLConfig found" on every restart ("Could not open
+'/dev/goldfish_pipe_dprctd': I/O error"), or systemui and launcher3
+dying in turn, with the renderer's socket still delivering. The driver
+did not say which error it was; what points here is that both boots had
+unmap log entries (kvm_head 1401 and 10115) and the three boots without
+the crash had none at all, and that the test below gets the same EFAULT.
+
+- gfpipe_user_read()/gfpipe_user_write() touch the buffer after an
+  EFAULT -- each page faults and is mapped like any other kernel access
+  -- and try again, up to 64 times (the page can go again in between).
+  /proc/gfpipe_stats counts the retries.
+- gf_write() takes its buffer from kmalloc(), a smaller chunk if a large
+  one is not to be had: always mapped everywhere, and no unmap log entry
+  per write.
+- A failed host write or read says so before the pipes are marked dead.
+
+Test: /proc/cohost-kvm-test "hostbuf" (cohost-hello's kvm item 7). A
+work item, in the kernel process, allocates two vmalloc buffers and
+fills one; the writer, a borrower that maps neither, sends the first
+through a host socket pair with the driver's I/O calls and receives it
+into the second. Without the retry: "sent 0 and received 0 of 16384
+bytes (last call -14)". With it: all bytes, 0 words wrong, 2 retries.
+
+diff --git a/arch/um/drivers/goldfish_pipe.h b/arch/um/drivers/goldfish_pipe.h
+--- a/arch/um/drivers/goldfish_pipe.h
++++ b/arch/um/drivers/goldfish_pipe.h
+@@ -75,6 +75,7 @@
+ int gfpipe_user_connect(const char *addr);
+ int gfpipe_user_read(int fd, void *buf, int len);
+ int gfpipe_user_write(int fd, const void *buf, int len);
++unsigned long gfpipe_user_efaults(void);
+ void gfpipe_user_close(int fd);
+ 
+ #endif
+diff --git a/arch/um/drivers/goldfish_pipe_kern.c b/arch/um/drivers/goldfish_pipe_kern.c
+--- a/arch/um/drivers/goldfish_pipe_kern.c
++++ b/arch/um/drivers/goldfish_pipe_kern.c
+@@ -176,6 +176,7 @@
+ 	seq_printf(m, "gfpiped realtime: %s\n", gf_rt ? "yes" : "no");
+ 	seq_printf(m, "nonblocking reads wait: %s, EAGAIN returned: %lld\n",
+ 		   gf_nb_wait ? "yes" : "no", atomic64_read(&gf_eagain));
++	seq_printf(m, "host I/O retried after EFAULT: %lu\n", gfpipe_user_efaults());
+ 	gf_hist_show(m, "rx", &gf_h_rx, gf_fine_names);
+ 	gf_hist_show(m, "wake", &gf_h_wake, gf_fine_names);
+ 	gf_hist_show(m, "read", &gf_h_read, gf_coarse_names);
+@@ -267,6 +268,9 @@
+ 			if (t)
+ 				gf_hist_add(&gf_h_rx, gf_fine, ktime_get_ns() - t);
+ 		} else {
++			/* 0: the renderer closed the socket */
++			if (n)
++				pr_err("goldfish_pipe: read from host failed: %d\n", n);
+ 			return -EIO;
+ 		}
+ 	}
+@@ -396,6 +400,11 @@
+ 			wait_event(tx_wq, atomic_read(&tx_gen) != gen || gf_dead);
+ 			gf_hist_add(&gf_h_tx, gf_fine, ktime_get_ns() - t0);
+ 		} else {
++			/*
++			 * Every pipe is dead from here on, and every program
++			 * that draws aborts sooner or later: say why.
++			 */
++			pr_err("goldfish_pipe: write to host failed: %d\n", n);
+ 			gf_mark_dead();
+ 			return -EIO;
+ 		}
+@@ -613,7 +622,7 @@
+ static ssize_t gf_write(struct file *file, const char __user *buf, size_t count, loff_t *ppos)
+ {
+ 	struct gf_pipe *p = file->private_data;
+-	size_t done = 0;
++	size_t done = 0, chunk;
+ 	char *tmp;
+ 
+ 	if (p->host_closed)
+@@ -622,11 +631,23 @@
+ 		return -EIO;
+ 	if (!count)
+ 		return 0;
+-	tmp = kvmalloc(min_t(size_t, count, TX_CHUNK), GFP_KERNEL);
++	/*
++	 * Not kvmalloc(): when memory is fragmented it falls back to vmalloc
++	 * space, which a host process maps on demand and drops again
++	 * (gfpipe_user_write()), and every such buffer freed is an entry in
++	 * the co-hosted unmap log for every process to replay. A smaller
++	 * chunk of always-mapped memory costs a few more messages.
++	 */
++	for (chunk = min_t(size_t, count, TX_CHUNK); ; chunk = max_t(size_t, chunk / 4, PAGE_SIZE)) {
++		tmp = kmalloc(chunk, chunk > PAGE_SIZE ?
++			      GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN : GFP_KERNEL);
++		if (tmp || chunk <= PAGE_SIZE)
++			break;
++	}
+ 	if (!tmp)
+ 		return -ENOMEM;
+ 	while (done < count) {
+-		size_t n = min_t(size_t, count - done, TX_CHUNK);
++		size_t n = min_t(size_t, count - done, chunk);
+ 		int err;
+ 
+ 		if (copy_from_user(tmp, buf + done, n)) {
+@@ -642,7 +663,7 @@
+ 		}
+ 		done += n;
+ 	}
+-	kvfree(tmp);
++	kfree(tmp);
+ 	return done;
+ }
+ 
+diff --git a/arch/um/drivers/goldfish_pipe_user.c b/arch/um/drivers/goldfish_pipe_user.c
+--- a/arch/um/drivers/goldfish_pipe_user.c
++++ b/arch/um/drivers/goldfish_pipe_user.c
+@@ -76,18 +76,55 @@
+ 	return fd;
+ }
+ 
+-/* Non-blocking I/O on the (O_NONBLOCK) socket: bytes done, or -errno. */
++/*
++ * Non-blocking I/O on the (O_NONBLOCK) socket: bytes done, or -errno.
++ *
++ * The buffer is kernel memory, and kernel vmalloc space is mapped into a
++ * host process only where that process touched it: on its first fault
++ * there, and again after it dropped the page with a replay of the unmap
++ * log (co-hosted mode: a borrower drops ranges others freed, or all of
++ * vmalloc space when it is too far behind; the page comes back on the
++ * next fault). Kernel code never notices. The host kernel does: a syscall
++ * does not fault a page in for us, it fails with EFAULT. So touch the
++ * buffer -- each page faults and is mapped like any other kernel access
++ * -- and try again. A few rounds: the page can go again in between.
++ */
++#define GF_EFAULT_TRIES	64
++
++static unsigned long gf_efaults;
++
++unsigned long gfpipe_user_efaults(void)
++{
++	return __atomic_load_n(&gf_efaults, __ATOMIC_RELAXED);
++}
++
++static void gf_touch(const void *buf, int len)
++{
++	const volatile char *p = buf, *end = p + len;
++
++	__atomic_add_fetch(&gf_efaults, 1, __ATOMIC_RELAXED);
++	if (len <= 0)
++		return;
++	for (; p < end; p = (const volatile char *) (((unsigned long) p | 4095UL) + 1))
++		(void) *p;
++}
++
+ int gfpipe_user_read(int fd, void *buf, int len)
+ {
+-	int n = read(fd, buf, len);
++	int tries = 0, n;
+ 
++	while ((n = read(fd, buf, len)) < 0 && errno == EFAULT && tries++ < GF_EFAULT_TRIES)
++		gf_touch(buf, len);
+ 	return n < 0 ? -errno : n;
+ }
+ 
+ int gfpipe_user_write(int fd, const void *buf, int len)
+ {
+-	int n = send(fd, buf, len, MSG_NOSIGNAL);
++	int tries = 0, n;
+ 
++	while ((n = send(fd, buf, len, MSG_NOSIGNAL)) < 0 && errno == EFAULT &&
++	       tries++ < GF_EFAULT_TRIES)
++		gf_touch(buf, len);
+ 	return n < 0 ? -errno : n;
+ }
+ 
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -56,6 +56,9 @@
+ #include <asm/cohost.h>
+ #include <as-layout.h>
+ #include <os.h>
++#ifdef CONFIG_UML_GOLDFISH_PIPE
++#include "../drivers/goldfish_pipe.h"
++#endif
+ 
+ static int cohost_test_runs;
+ core_param(cohost_test, cohost_test_runs, int, 0444);
+@@ -1373,6 +1376,9 @@
+  * its mm (membarrier): a new thread's task is given a CPU while the
+  * thread still sleeps, and the IPI for that CPU goes to it.
+  *
++ * hostbuf: 0065's host syscall on kernel memory that the calling host
++ * process does not map (kh_run()).
++ *
+  * The write returns the length if B read generation 2, -ESTALE if it read
+  * 1, -ETIME if the test could not be set up as described (B did not map
+  * A, X never saw B asleep, B's replay dropped everything at once, being
+@@ -1941,6 +1947,99 @@
+ 	return ret;
+ }
+ 
++/*
++ * hostbuf: a host read or write on kernel vmalloc memory that the calling
++ * host process does not map. Every host process maps vmalloc pages for
++ * itself, on its first fault there, and a borrower drops them again when
++ * it replays the unmap log -- kernel code faults them back in and never
++ * notices. A host syscall given such a buffer does not fault: it returns
++ * EFAULT. The goldfish pipe driver took that for a dead renderer
++ * connection, and every program that draws aborted from then on (R4: the
++ * tx buffer was kvmalloc'ed, vmalloc space once memory was fragmented).
++ *
++ * Here a work item -- a kernel thread, so in the kernel process --
++ * allocates two vmalloc buffers and fills one (vmalloc() maps the pages
++ * in the process that calls it, so the writer cannot allocate them
++ * itself). The writer, a borrower, has no mapping of either, as after a
++ * drop: it sends the first through a host socket pair with the pipe
++ * driver's own I/O calls and receives it into the second.
++ */
++#define KH_PAGES	4
++
++struct kh {
++	struct work_struct work;
++	u32 *out, *in;
++	int kproc;
++};
++
++static void kh_fill(struct work_struct *work)
++{
++	struct kh *k = container_of(work, struct kh, work);
++	int i;
++
++	k->kproc = !os_cohost_is_borrower();
++	k->out = vmalloc(KH_PAGES * PAGE_SIZE);
++	k->in = vmalloc(KH_PAGES * PAGE_SIZE);
++	for (i = 0; k->out && i < KH_PAGES; i++)
++		memset32((u32 *) ((char *) k->out + i * PAGE_SIZE), KT_GEN(i + 1),
++			 PAGE_SIZE / 4);
++}
++
++static int kh_run(char *out, size_t len)
++{
++#ifdef CONFIG_UML_GOLDFISH_PIPE
++	const int size = KH_PAGES * PAGE_SIZE;
++	int fds[2], i, n = 0, fresh = 0, wr = 0, rd = 0, bad = 0, ret;
++	unsigned long retries;
++	struct kh k = { };
++	u32 *in;
++
++	if (!current->thread.cohost_home || !os_cohost_is_borrower())
++		return -ENXIO;
++	INIT_WORK_ONSTACK(&k.work, kh_fill);
++	schedule_work(&k.work);
++	flush_work(&k.work);
++	destroy_work_on_stack(&k.work);
++	in = k.in;
++	if (!k.out || !in || os_pipe(fds, 1, 1)) {
++		vfree(k.out);
++		vfree(in);
++		return -ENOMEM;
++	}
++	for (i = 0; i < KH_PAGES; i++)
++		fresh += os_cohost_kvm_test_mapped((unsigned long) k.out + i * PAGE_SIZE) != 1 &&
++			 os_cohost_kvm_test_mapped((unsigned long) in + i * PAGE_SIZE) != 1;
++	retries = gfpipe_user_efaults();
++	while (wr < size) {
++		n = gfpipe_user_write(fds[0], (char *) k.out + wr, size - wr);
++		if (n <= 0)
++			break;
++		wr += n;
++	}
++	while (wr == size && rd < size) {
++		n = gfpipe_user_read(fds[1], (char *) in + rd, size - rd);
++		if (n <= 0)
++			break;
++		rd += n;
++	}
++	retries = gfpipe_user_efaults() - retries;
++	for (i = 0; rd == size && i < size / 4; i++)
++		bad += in[i] != KT_GEN(i / (PAGE_SIZE / 4) + 1);
++	os_close_file(fds[0]);
++	os_close_file(fds[1]);
++	vfree(k.out);
++	vfree(in);
++	ret = wr != size || rd != size || bad ? -ESTALE : fresh && k.kproc ? 0 : -ETIME;
++	snprintf(out, len, "hostbuf: %d of %d pages of each buffer not mapped here, sent %d and received %d "
++		 "of %d bytes (last call %d), %d words wrong, %lu retries after EFAULT (%s)",
++		 fresh, KH_PAGES, wr, rd, size, n, bad, retries,
++		 ret == 0 ? "ok" : ret == -ESTALE ? "WRONG" : "no test");
++	return ret;
++#else
++	return -ENXIO;
++#endif
++}
++
+ static ssize_t kt_write(struct file *file, const char __user *ubuf, size_t n, loff_t *pos)
+ {
+ 	char cmd[48] = { };
+@@ -1982,6 +2081,8 @@
+ 		lap = 2;
+ 	else if (!strncmp(cmd, "ipi", 3))
+ 		lap = 4;
++	else if (!strncmp(cmd, "hostbuf", 7))
++		lap = 5;
+ 	else
+ 		return -EINVAL;
+ 	if (!mutex_trylock(&kt_lock))
+@@ -1989,7 +2090,8 @@
+ 	/* no test (-ETIME): what it waits for can be slow on a busy boot */
+ 	for (i = 1; i <= 3; i++) {
+ 		kt_last[0] = 0;
+-		ret = lap == 4 ? ki_run(kt_last, sizeof(kt_last)) :
++		ret = lap == 5 ? kh_run(kt_last, sizeof(kt_last)) :
++		      lap == 4 ? ki_run(kt_last, sizeof(kt_last)) :
+ 		      lap == 3 ? ks_run(addr, tid, kt_last, sizeof(kt_last)) :
+ 		      lap == 2 ? kr_run(kt_last, sizeof(kt_last)) :
+ 				 kt_run(lap, kt_last, sizeof(kt_last));

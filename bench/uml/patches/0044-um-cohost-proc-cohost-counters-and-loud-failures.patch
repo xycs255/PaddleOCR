@@ -1,0 +1,651 @@
+Subject: [PATCH] um/cohost: /proc/cohost, counters and loud failures
+
+The co-hosted runtime kept its counters for the boot test alone, and a
+co-hosted task the kernel itself failed -- no borrower, no sync, a fault
+kernel code in its borrower could not take -- just went away: a forked
+child was SIGKILLed after atomic_inc(&cx_lost), a thread's group after
+the same. With one test program that showed in its report; with a boot
+of hundreds of processes it shows nowhere (C3 validation#1, validation#2).
+
+/proc/cohost now shows the counters, and one line per co-hosted task:
+
+  borrowers live and total, host threads live and total, the bytes their
+  kernel stacks, entry stacks and host TLS hold, execs, switches,
+  syscalls, guest faults, kernel faults in borrowers, relayed traps and
+  signals, spawns with their total and longest wait (the CPU waits with
+  interrupts off), the user-page and vmalloc shootdowns, the vmalloc log
+  head with replays and full drops, lost and early tasks; then
+  "task pid tgid host_pid host_tid cpu syscalls comm" for every task
+  with a home.
+
+/proc/umlstat gets the same counters as "cohost ..." lines. The per-task
+syscall count lives in the task's home and only the task writes it; the
+entries' new counters (faults, kernel faults, relays) join the per-CPU
+set of 0042, the others are global atomics. /proc/cohost is 0400: it
+lists host pids. A borrower is counted when the kernel forks it, not in
+the borrower when it first runs, and "live" reads the reaped count
+first, with acquire against a full barrier before the reaper's count,
+so it never goes below 0 (the reaper could count one gone before its
+own count landed). Replays count only catch-ups that unmapped
+something. The /proc/cohost walk reads the tasks' homes under RCU, so a
+move that published its home and then failed waits a grace period
+before it frees it.
+
+Loud failures:
+- every path that kills a co-hosted task for a failure of the kernel's
+  own says "cohost: lost pid N (comm): step=<spawn|start|sync|run|thread>
+  err=E", ratelimited; err of a run is the entries' leave code
+- os_cohost_reap() returns the borrower's wait status: a borrower that
+  did not exit with 0 behind its task's last switch died under it, and
+  the reaper says so
+- a guest fault or trap turned into a signal that nothing handles is
+  said with signal, code, address, pc and comm, as show_segv_info() does
+  for classic tasks (handled ones stay quiet: ART takes SIGSEGV for null
+  checks)
+- every exec in a borrower says "cohost: pid N (comm) runs co-hosted in
+  host pid H", ratelimited
+- cohost_fail_spawn=N makes the Nth move of a task to a borrower fail,
+  to see the above end to end
+
+No behaviour change: the cohost_test lines are the same. The busybox
+suite checks that /proc/cohost lists the shell itself, and that 10,000
+clock_gettime() calls of cohost-hello take fewer than 100 syscalls --
+the vDSO works co-hosted (syscalls#7). tools/cohost-stress.sh calls any
+boot with a "cohost: lost pid" line FAIL, and boots with log_buf_len=1M:
+the test runs before the console is registered, and the default 16 KiB
+buffer dropped its early lines -- a lost-task line among them.
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -52,6 +52,11 @@
+ struct cohost_hot {
+ 	/* syscalls through the entry; need_resched seen on the way out of one */
+ 	atomic_long_t nsys, resched;
++	/*
++	 * /proc/cohost: guest page faults, kernel-memory faults in a
++	 * borrower, signals relayed from guest code (SIGILL, SIGTRAP, SIGFPE)
++	 */
++	atomic_long_t faults, kfaults, relays;
+ };
+ DECLARE_PER_CPU_ALIGNED(struct cohost_hot, cohost_hot);
+ #define cohost_hot_inc(f)	atomic_long_inc(&raw_cpu_ptr(&cohost_hot)->f)
+@@ -69,6 +74,11 @@
+ 		cohost_stat_early;
+ extern atomic_t cohost_stat_threads, cohost_stat_thread_runs,
+ 		cohost_stat_threads_reaped;
++extern atomic_long_t cohost_stat_held;
++
++struct seq_file;
++/* the counters as /proc/cohost shows them, each line led by prefix */
++extern void cohost_stat_show(struct seq_file *m, const char *prefix);
+ 
+ extern int cohost_map_range(struct mm_struct *mm, unsigned long start,
+ 			    unsigned long end, int replace, int *mapped);
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -269,6 +269,7 @@
+ 	void *resume;		/* jmp_buf * to continue at */
+ 	int pid, tid;		/* borrowers: its host thread, for IPIs */
+ 	volatile int dead;	/* C2: a thread home whose task is gone */
++	unsigned long nsys;	/* its task's syscalls, for /proc/cohost */
+ };
+ extern struct os_cohost_home *os_cohost_self(void);
+ /* C2.3: this host process's pid if it is a borrower with a home, else 0; drop guest mappings */
+@@ -299,7 +300,11 @@
+ /* C1.8b: fork / exec / exit */
+ extern int os_cohost_move_home(int cpu, void *stack_top, int (*fn)(void *), void *arg,
+ 			       struct os_cohost_home *home, int *host_pid);
+-extern int os_cohost_reap(int pid);
++extern int os_cohost_reap(int pid, int *status);
++/* /proc/cohost: borrowers forked and the wait for each; vmalloc replays */
++extern void os_cohost_spawn_stats(unsigned long *n, unsigned long long *wait_ns,
++				  unsigned long long *max_ns);
++extern void os_cohost_kvm_stats(unsigned long *replays, unsigned long *full_drops);
+ extern void os_cohost_unmap_guest(void);
+ /* C2: guest threads, each a host thread of its borrower */
+ extern unsigned long os_cohost_thread_tls_size(void);
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -15,7 +15,15 @@
+  * -- the first task's exit and fault going back to it, its marks, its
+  * output, its stale-read check -- goes through cohost_test_ops, which is
+  * NULL unless the test is running.
++ *
++ * What it does is counted, and shown in /proc/cohost (and /proc/umlstat)
++ * with one line per co-hosted task. Whatever kills a co-hosted task for a
++ * failure of the kernel's own -- no borrower, no sync, a fault kernel code
++ * could not take -- says so on the console, as does a borrower that did
++ * not exit the way it should: in a boot with hundreds of processes a task
++ * that just vanishes is not found again.
+  */
++#include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/moduleparam.h>
+ #include <linux/sched.h>
+@@ -29,6 +37,9 @@
+ #include <linux/llist.h>
+ #include <linux/workqueue.h>
+ #include <linux/sched/task.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/ratelimit.h>
+ #include <asm/sections.h>
+ #include <asm/tlbflush.h>
+ #include <asm/unistd.h>
+@@ -47,6 +58,15 @@
+  */
+ const struct cohost_test_ops *cohost_test_ops __cacheline_aligned_in_smp;
+ 
++/*
++ * cohost_fail_spawn=N: the Nth move of a task to a borrower of its own
++ * fails as if the host could not fork one, to see that a lost task is
++ * loud (and that a runner calls it a failure, not a hang).
++ */
++static int cohost_fail_spawn;
++core_param(cohost_fail_spawn, cohost_fail_spawn, int, 0444);
++static atomic_t cohost_moves;
++
+ DEFINE_PER_CPU_ALIGNED(struct cohost_hot, cohost_hot);
+ /*
+  * C1.8b: execs that replaced a co-hosted mm, signals the guest got for
+@@ -61,6 +81,40 @@
+  */
+ atomic_t cohost_stat_children, cohost_stat_reaped, cohost_stat_lost, cohost_stat_early;
+ atomic_t cohost_stat_threads, cohost_stat_thread_runs, cohost_stat_threads_reaped;
++/*
++ * /proc/cohost: the kernel memory the borrowers and host threads hold
++ * (kernel and entry stacks, host TLS). The entries' own counters are
++ * per CPU (struct cohost_hot).
++ */
++atomic_long_t cohost_stat_held;
++
++/*
++ * A co-hosted task cannot go on: the kernel failed it at step (spawn,
++ * start, sync, run, thread), with err. The caller kills it.
++ */
++static void cohost_lost(const char *step, long err)
++{
++	atomic_inc(&cohost_stat_lost);
++	pr_err_ratelimited("cohost: lost pid %d (%s): step=%s err=%ld\n",
++			   task_pid_nr(current), current->comm, step, err);
++}
++
++/*
++ * A guest fault or trap the kernel turns into a signal for the guest,
++ * delivered on the way out. Said on the console only if nothing handles
++ * it (it kills the task), as UML's show_segv_info(): runtimes like ART
++ * take SIGSEGV for null checks all the time.
++ */
++static void cohost_guest_signal(int sig, int code, unsigned long addr,
++				unsigned long pc)
++{
++	atomic_inc(&cohost_stat_sigs);
++	if (unhandled_signal(current, sig))
++		pr_info_ratelimited("cohost: pid %d (%s): signal %d code %d at %#lx pc %#lx\n",
++				    task_pid_nr(current), current->comm, sig, code,
++				    addr, pc);
++	force_sig_fault(sig, code, (void __user *) addr);
++}
+ 
+ /*
+  * Realize [start, end) of mm in this host process: every present pte
+@@ -135,6 +189,8 @@
+ 	struct mm_struct *mm = current->mm;
+ 
+ 	atomic_inc(&cohost_stat_execs);
++	pr_info_ratelimited("cohost: pid %d (%s) runs co-hosted in host pid %d\n",
++			    task_pid_nr(current), current->comm, os_cohost_host_pid());
+ 	os_cohost_unmap_guest();
+ 	REGS_TLS(r->gp) = 0;		/* the new program sets its own */
+ 	mmap_read_lock(mm);
+@@ -146,10 +202,13 @@
+ {
+ 	const struct cohost_test_ops *ops = READ_ONCE(cohost_test_ops);
+ 	struct pt_regs *regs = container_of(r, struct pt_regs, regs);
++	struct os_cohost_home *home = current->thread.cohost_home;
+ 	long nr = r->gp[HOST_SYSCALL_NR];
+ 	struct mm_struct *mm = current->mm;
+ 
+ 	cohost_hot_inc(nsys);
++	if (home)
++		home->nsys++;		/* only this task writes it */
+ 	CXT("cx sys", nr, r->gp[HOST_PC]);
+ 	/*
+ 	 * The test's first task exits back to cohost_exec_thread(), which
+@@ -241,16 +300,16 @@
+ 	int code, err;
+ 
+ 	CXT("cx fault", addr, ip);
++	cohost_hot_inc(faults);
+ 	err = handle_page_fault(addr, ip, is_write, 1, &code);
+ 	if (err) {
+ 		if (ops && ops->fault(addr, ip))
+ 			return err;		/* the test's first task reports it */
+ 		/* as UML's segv(): a signal for the guest, delivered on the way out */
+-		atomic_inc(&cohost_stat_sigs);
+ 		if (err == -EACCES)
+-			force_sig_fault(SIGBUS, BUS_ADRERR, (void __user *) addr);
++			cohost_guest_signal(SIGBUS, BUS_ADRERR, addr, ip);
+ 		else
+-			force_sig_fault(SIGSEGV, code, (void __user *) addr);
++			cohost_guest_signal(SIGSEGV, code, addr, ip);
+ 		return 0;
+ 	}
+ 	CXT("cx fault resolved", current->mm->context.sync_tlb_range_from,
+@@ -272,6 +331,7 @@
+ 	int mapped = 0, err;
+ 
+ 	CXT("cx kfault page", addr, ip);
++	cohost_hot_inc(kfaults);
+ 	os_cohost_kvm_catch_up();
+ 	err = cohost_map_range(&init_mm, page, page + PAGE_SIZE, 1, &mapped);
+ 	return err ? err : (mapped ? 0 : -EFAULT);
+@@ -280,8 +340,8 @@
+ /* SIGILL, SIGTRAP, SIGFPE from guest code: the guest's, as relay_signal() */
+ void cohost_exec_relay(int sig, int code, unsigned long addr, struct uml_pt_regs *r)
+ {
+-	atomic_inc(&cohost_stat_sigs);
+-	force_sig_fault(sig, code, (void __user *) addr);
++	cohost_hot_inc(relays);
++	cohost_guest_signal(sig, code, addr, r->gp[HOST_PC]);
+ }
+ 
+ /* All of the above, as the entries of this borrower (or host thread) */
+@@ -305,6 +365,8 @@
+ 	struct os_cohost_home home;
+ 	struct page *stack, *entry;
+ 	int pid;
++	int task_pid;			/* whose borrower: said if it dies badly */
++	unsigned long held;		/* bytes of the pages above, for /proc/cohost */
+ 	struct llist_node dead;
+ 	/* C2: a thread -- a host thread in its creator's borrower */
+ 	int thread;
+@@ -317,22 +379,31 @@
+ {
+ 	struct cohost_child *c = p;
+ 	struct mm_struct *mm = current->mm;
+-	int err;
++	long err;
+ 
+ 	local_irq_enable();
+-	atomic_inc(&cohost_stat_children);
+ 	os_cohost_set_entry_stack(page_address(c->entry), PAGE_SIZE << COHOST_ENTRY_ORDER);
+ 	err = cohost_setup_entries();
+-	if (!err) {
+-		mmap_read_lock(mm);
+-		flush_tlb_mm(mm);
+-		mmap_read_unlock(mm);
+-		err = um_tlb_sync(mm);
+-	}
+-	if (!err)
+-		os_cohost_run_guest();
+-	/* could not start, or kernel code failed in it: the task cannot go on */
+-	atomic_inc(&cohost_stat_lost);
++	if (err) {
++		cohost_lost("start", err);
++		do_group_exit(SIGKILL);
++	}
++	mmap_read_lock(mm);
++	flush_tlb_mm(mm);
++	mmap_read_unlock(mm);
++	err = um_tlb_sync(mm);
++	if (err) {
++		cohost_lost("sync", err);
++		do_group_exit(SIGKILL);
++	}
++	/*
++	 * Returns only if kernel code failed in it, with the entries' leave
++	 * code (os-Linux/cohost.c): -1000 - sig, a kernel-memory fault not
++	 * mapped; -2000 + err, a guest fault the kernel could not handle;
++	 * -3000 - sig, a trap in kernel code. The task cannot go on.
++	 */
++	err = os_cohost_run_guest();
++	cohost_lost("run", err);
+ 	do_group_exit(SIGKILL);
+ }
+ 
+@@ -366,6 +437,19 @@
+ 	c->entry = alloc_pages(GFP_KERNEL, COHOST_ENTRY_ORDER);
+ 	if (!c->stack || !c->entry)
+ 		goto fail;
++	if (atomic_inc_return(&cohost_moves) == cohost_fail_spawn) {
++		err = -EAGAIN;			/* cohost_fail_spawn=N */
++		goto fail;
++	}
++	c->task_pid = task_pid_nr(current);
++	c->held = (PAGE_SIZE << BORROW_STACK_ORDER) + (PAGE_SIZE << COHOST_ENTRY_ORDER);
++	atomic_long_add(c->held, &cohost_stat_held);
++	/*
++	 * Counted here, before the borrower exists, not in it: the reaper
++	 * counts it gone, and a count of the borrower's own could come
++	 * after that (or never, if its task is killed first).
++	 */
++	atomic_inc(&cohost_stat_children);
+ 	local_irq_save(flags);
+ 	/* home first: the borrower may preempt the task straight away */
+ 	current->thread.cohost_home = &c->home;
+@@ -377,6 +461,13 @@
+ 	current->thread.cohost_home = NULL;
+ 	current->thread.cohost_child = NULL;
+ 	local_irq_restore(flags);
++	atomic_dec(&cohost_stat_children);
++	atomic_long_sub(c->held, &cohost_stat_held);
++	/*
++	 * The home was published: a /proc/cohost reader may still hold it,
++	 * under RCU only. It may sleep here (the caller holds no locks).
++	 */
++	synchronize_rcu();
+ fail:
+ 	if (c->stack)
+ 		__free_pages(c->stack, BORROW_STACK_ORDER);
+@@ -397,8 +488,7 @@
+ 		do_exit(SIGKILL);
+ 	}
+ 	err = cohost_move_current();
+-	pr_err("cohost: no borrower for forked pid %d: %d\n", task_pid_nr(current), err);
+-	atomic_inc(&cohost_stat_lost);
++	cohost_lost("spawn", err);
+ 	do_exit(SIGKILL);
+ }
+ 
+@@ -431,13 +521,17 @@
+ 	if (err)
+ 		goto fail;
+ 	c->pid = c->home.pid;
++	c->held = (PAGE_SIZE << COHOST_ENTRY_ORDER) + (PAGE_SIZE << c->tls_order);
++	atomic_long_add(c->held, &cohost_stat_held);
+ 	/* released (arch_release_task_struct) even if the clone fails later */
+ 	p->thread.cohost_home = &c->home;
+ 	p->thread.cohost_child = c;
+ 	atomic_inc(&cohost_stat_threads);
+ 	return 0;
+ fail:
+-	pr_err("cohost: no host thread for a new thread: %d\n", err);
++	/* the clone fails: the creator gets the error, nothing is lost */
++	pr_err_ratelimited("cohost: no host thread for a new thread of pid %d (%s): %d\n",
++			   task_pid_nr(current), current->comm, err);
+ 	if (c->entry)
+ 		__free_pages(c->entry, COHOST_ENTRY_ORDER);
+ 	if (c->tls)
+@@ -448,10 +542,12 @@
+ 
+ void __noreturn cohost_thread_start(void)
+ {
++	long err;
++
+ 	atomic_inc(&cohost_stat_thread_runs);
+-	os_cohost_run_guest();
+-	/* kernel code failed in it: the thread group cannot go on */
+-	atomic_inc(&cohost_stat_lost);
++	err = os_cohost_run_guest();
++	/* kernel code failed in it (as cohost_child_main()): the thread group cannot go on */
++	cohost_lost("thread", err);
+ 	do_group_exit(SIGKILL);
+ }
+ 
+@@ -469,20 +565,35 @@
+ {
+ 	struct llist_node *n = llist_del_all(&cohost_dead);
+ 	struct cohost_child *c, *tmp;
+-	int again = 0;
++	int again = 0, status = 0;
+ 
+ 	llist_for_each_entry_safe(c, tmp, n, dead) {
+ 		if (c->thread ? !os_cohost_thread_gone(&c->home, &c->ctid) :
+-				!os_cohost_reap(c->pid)) {
++				!os_cohost_reap(c->pid, &status)) {
+ 			llist_add(&c->dead, &cohost_dead);
+ 			again = 1;
+ 			continue;
+ 		}
++		/*
++		 * A borrower exits with 0 behind its task's last switch. Any
++		 * other status -- a host signal, an exit of its own -- means
++		 * it died under its task, which the kernel never saw.
++		 */
++		if (!c->thread && status)
++			pr_warn_ratelimited("cohost: borrower host pid %d of pid %d died: wait status %#x\n",
++					    c->pid, c->task_pid, status);
++		atomic_long_sub(c->held, &cohost_stat_held);
+ 		if (c->stack)
+ 			__free_pages(c->stack, BORROW_STACK_ORDER);
+ 		__free_pages(c->entry, COHOST_ENTRY_ORDER);
+ 		if (c->tls)
+ 			__free_pages(c->tls, c->tls_order);
++		/*
++		 * Ordered after the count of its fork, for the readers that
++		 * take the reaped count first (cohost_stat_show()): whoever
++		 * sees this one gone also sees it made.
++		 */
++		smp_mb__before_atomic();
+ 		atomic_inc(c->thread ? &cohost_stat_threads_reaped : &cohost_stat_reaped);
+ 		kfree(c);
+ 	}
+@@ -500,3 +611,78 @@
+ 	llist_add(&c->dead, &cohost_dead);
+ 	mod_delayed_work(system_dfl_wq, &cohost_reap_work, 0);
+ }
++
++/*
++ * The counters, one "name value..." line each, every line led by prefix:
++ * /proc/cohost and the cohost section of /proc/umlstat. Lock-free reads
++ * of counters that move meanwhile: each is right, a sum of two may be off
++ * by what ran in between.
++ */
++void cohost_stat_show(struct seq_file *m, const char *prefix)
++{
++	/*
++	 * Gone before made, and acquire, against cohost_reap(): one counted
++	 * gone between the two reads is not live, and none counted gone is
++	 * missing from the made count, so live never goes below the truth.
++	 */
++	int reaped = atomic_read_acquire(&cohost_stat_reaped);
++	int threads_reaped = atomic_read_acquire(&cohost_stat_threads_reaped);
++	int children = atomic_read(&cohost_stat_children);
++	int threads = atomic_read(&cohost_stat_threads);
++	unsigned long n, replays, full;
++	unsigned long long wait, max;
++
++	seq_printf(m, "%sborrowers live %d total %d\n", prefix,
++		   children > reaped ? children - reaped : 0, children);
++	seq_printf(m, "%sthreads live %d total %d\n", prefix,
++		   threads > threads_reaped ? threads - threads_reaped : 0, threads);
++	seq_printf(m, "%sheld_bytes %ld\n", prefix, atomic_long_read(&cohost_stat_held));
++	seq_printf(m, "%sexecs %d switches %lu\n", prefix,
++		   atomic_read(&cohost_stat_execs), os_cohost_switches());
++	seq_printf(m, "%ssyscalls %ld faults %ld kfaults %ld relays %ld signals %d\n", prefix,
++		   cohost_hot_read(nsys), cohost_hot_read(faults), cohost_hot_read(kfaults),
++		   cohost_hot_read(relays), atomic_read(&cohost_stat_sigs));
++	os_cohost_spawn_stats(&n, &wait, &max);
++	seq_printf(m, "%sspawns %lu wait_ns %llu max_ns %llu\n", prefix, n, wait, max);
++	seq_printf(m, "%suser_drops %lu shootdowns %lu shot %lu irqoff %lu\n", prefix,
++		   um_user_drops, um_user_shootdowns, um_user_shot, um_user_shoot_irqoff);
++	os_cohost_kvm_stats(&replays, &full);
++	seq_printf(m, "%skvm_head %lu replays %lu full_drops %lu shootdowns %lu shot %lu\n",
++		   prefix, os_cohost_kvm_logged(), replays, full, um_kvm_shootdowns,
++		   um_kvm_shot_borrower);
++	seq_printf(m, "%slost %d early %d\n", prefix, atomic_read(&cohost_stat_lost),
++		   atomic_read(&cohost_stat_early));
++}
++
++/*
++ * /proc/cohost: the counters, then each co-hosted task -- every task with
++ * a home -- with the host thread it runs in. A task's home lives until
++ * the task is freed (arch_release_task_struct(), after a grace period), so
++ * what RCU still lists can be read.
++ */
++static int cohost_proc_show(struct seq_file *m, void *v)
++{
++	struct task_struct *p, *t;
++
++	cohost_stat_show(m, "");
++	seq_puts(m, "tasks: pid tgid host_pid host_tid cpu syscalls comm\n");
++	rcu_read_lock();
++	for_each_process_thread(p, t) {
++		struct os_cohost_home *h = READ_ONCE(t->thread.cohost_home);
++
++		if (h)
++			seq_printf(m, "task %d %d %d %d %d %lu %s\n", task_pid_nr(t),
++				   task_tgid_nr(t), h->pid, h->tid, task_cpu(t),
++				   READ_ONCE(h->nsys), t->comm);
++	}
++	rcu_read_unlock();
++	return 0;
++}
++
++static int __init cohost_proc_init(void)
++{
++	/* host pids and tids of every co-hosted task: root only */
++	proc_create_single("cohost", 0400, NULL, cohost_proc_show);
++	return 0;
++}
++late_initcall(cohost_proc_init);
+diff --git a/arch/um/kernel/umlstat.c b/arch/um/kernel/umlstat.c
+--- a/arch/um/kernel/umlstat.c
++++ b/arch/um/kernel/umlstat.c
+@@ -1,7 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+  * /proc/umlstat: the SECCOMP handoff counters of sc-stats.h, plus run-time
+- * control of the spin policy so one boot can compare both.
++ * control of the spin policy so one boot can compare both. The co-hosted
++ * mode's counters follow, as "cohost ..." lines (/proc/cohost has them
++ * with its tasks).
+  *
+  *   cat /proc/umlstat            counters since the last reset
+  *   echo reset > /proc/umlstat
+@@ -16,6 +18,7 @@
+ #include <linux/string.h>
+ #include <linux/uaccess.h>
+ #include <skas/sc-stats.h>
++#include <asm/cohost.h>
+ 
+ static unsigned long per_ns(unsigned long ticks, unsigned long n)
+ {
+@@ -46,6 +49,7 @@
+ 		   per_ns(s.t_turnstile, s.waits), per_ns(s.t_sync, s.waits));
+ 	seq_printf(m, "kern_blocked %lu of %lu\n", s.kern_blocked,
+ 		   s.kern_blocked + s.kern_n);
++	cohost_stat_show(m, "cohost ");
+ 	return 0;
+ }
+ 
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -164,14 +164,33 @@
+  */
+ static int sp_lock;
+ 
++/*
++ * /proc/cohost: spawns, and how long the CPUs waited for them (from the
++ * request, the lock included, to the ack). The caller has interrupts off
++ * for all of it, so a long wait here is a stalled CPU. Written under
++ * sp_lock only.
++ */
++static unsigned long sp_count;
++static unsigned long long sp_wait_ns, sp_max_ns;
++
++void os_cohost_spawn_stats(unsigned long *n, unsigned long long *wait_ns,
++			   unsigned long long *max_ns)
++{
++	*n = __atomic_load_n(&sp_count, __ATOMIC_RELAXED);
++	*wait_ns = __atomic_load_n(&sp_wait_ns, __ATOMIC_RELAXED);
++	*max_ns = __atomic_load_n(&sp_max_ns, __ATOMIC_RELAXED);
++}
++
+ /* Fork a borrower (through the spawner) that runs fn(arg) on stack_top. */
+ static long cohost_spawn(void *stack_top, void (*fn)(void *), void *arg)
+ {
++	unsigned long long t0, t;
+ 	long pid;
+ 	int req;
+ 
+ 	if (!spawner_up)
+ 		return -EAGAIN;
++	t0 = mono_ns();
+ 	while (__atomic_exchange_n(&sp_lock, 1, __ATOMIC_ACQUIRE))
+ 		syscall(__NR_sched_yield);
+ 	sp.stack = stack_top;
+@@ -183,6 +202,11 @@
+ 	while (__atomic_load_n(&sp.ack, __ATOMIC_ACQUIRE) != req)
+ 		syscall(__NR_futex, &sp.ack, FUTEX_WAIT_PRIVATE, req - 1, NULL, NULL, 0);
+ 	pid = sp.pid;
++	t = mono_ns() - t0;
++	__atomic_store_n(&sp_count, sp_count + 1, __ATOMIC_RELAXED);
++	__atomic_store_n(&sp_wait_ns, sp_wait_ns + t, __ATOMIC_RELAXED);
++	if (t > sp_max_ns)
++		__atomic_store_n(&sp_max_ns, t, __ATOMIC_RELAXED);
+ 	__atomic_store_n(&sp_lock, 0, __ATOMIC_RELEASE);
+ 	return pid;
+ }
+@@ -1359,6 +1383,14 @@
+ static int kvm_homes;			/* borrowers alive: log unmaps */
+ static int kvm_ever;			/* a borrower existed: map on demand */
+ static unsigned long *kvm_seen;		/* private page: per host process */
++/* /proc/cohost: catch-ups that unmapped something, and of those, whole drops */
++static unsigned long kvm_replays, kvm_full_drops;
++
++void os_cohost_kvm_stats(unsigned long *replays, unsigned long *full_drops)
++{
++	*replays = __atomic_load_n(&kvm_replays, __ATOMIC_RELAXED);
++	*full_drops = __atomic_load_n(&kvm_full_drops, __ATOMIC_RELAXED);
++}
+ 
+ int os_cohost_kvm_tracking(void)
+ {
+@@ -1452,14 +1484,27 @@
+ 	 * child for good. (A fault while unmapping does not start over: the
+ 	 * nested call sees the replay lock is its own and returns.)
+ 	 */
++	/*
++	 * Counted only if something was unmapped: entries this process
++	 * logged itself are skipped. The replay lock is per address space,
++	 * so the borrowers count at once.
++	 */
+ 	if (head - s > KVM_LOG / 2) {
++		__atomic_add_fetch(&kvm_replays, 1, __ATOMIC_RELAXED);
++		__atomic_add_fetch(&kvm_full_drops, 1, __ATOMIC_RELAXED);
+ 		syscall(__NR_munmap, start_vm, end_vm - start_vm);
+ 	} else {
++		int dropped = 0;
++
+ 		me = syscall(__NR_getpid);
+ 		for (; s != head; s++)
+-			if (kvm_log[s % KVM_LOG].pid != me)
++			if (kvm_log[s % KVM_LOG].pid != me) {
+ 				syscall(__NR_munmap, kvm_log[s % KVM_LOG].start,
+ 					kvm_log[s % KVM_LOG].end - kvm_log[s % KVM_LOG].start);
++				dropped = 1;
++			}
++		if (dropped)
++			__atomic_add_fetch(&kvm_replays, 1, __ATOMIC_RELAXED);
+ 	}
+ 	__atomic_store_n(kvm_seen, head, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&kvm_seen[1], 0, __ATOMIC_RELEASE);
+@@ -1605,14 +1650,19 @@
+ 	park_kernel_thread(NULL, NULL, cpu);
+ }
+ 
+-/* 1: the borrower is gone (reaped); 0: not exited yet */
+-int os_cohost_reap(int pid)
++/*
++ * 1: the borrower is gone (reaped), with its wait status in *status -- 0
++ * when it exited behind its task's last switch (os_cohost_switch()), as it
++ * should; -1 if there was nothing to wait for. 0: not exited yet.
++ */
++int os_cohost_reap(int pid, int *status)
+ {
+-	int status;
+-	long r = syscall(__NR_wait4, pid, &status, __WALL | WNOHANG, NULL);
++	long r = syscall(__NR_wait4, pid, status, __WALL | WNOHANG, NULL);
+ 
+ 	if (r == 0)
+ 		return 0;
++	if (r < 0)
++		*status = -1;
+ 	__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
+ 	return 1;
+ }

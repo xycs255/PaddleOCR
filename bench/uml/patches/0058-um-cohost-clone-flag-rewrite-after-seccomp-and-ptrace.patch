@@ -1,0 +1,219 @@
+Subject: [PATCH] um/cohost: clone flag rewrite after seccomp and ptrace
+
+In co-hosted mode a child that shares the mm without being a thread
+(vfork, posix_spawn) is made a fork: it would have to live in its
+parent's borrower, and its exec would unmap the parent. The rewrite ran
+in cohost_exec_syscall(), before handle_syscall(), so the syscall-entry
+stop and seccomp saw a plain fork: a tracer, or a filter that checks
+clone's flags, got something the guest never passed. clone3 with these
+flags returned ENOSYS there, before seccomp and ptrace too (C3
+syscalls#2, the ordering part; real vfork stays deferred).
+
+- clone and clone3 get UML wrappers in the syscall table
+  (arch/arm64/um/sys_call_table.c, syscalls.c). For a co-hosted mm
+  (current->mm->context.cohost) they clear CLONE_VM when CLONE_THREAD
+  is not set (cohost_clone_flags(), kernel/cohost.c), inside the
+  syscall: after the entry stop and seccomp, which see the guest's flags.
+  CLONE_VFORK stays, so the parent still waits for the child's exec or
+  exit. Anything else goes to the generic syscalls unchanged.
+- clone3 with CLONE_VM and no CLONE_THREAD forks too, said once
+  (ratelimited) on the console. Its wrapper runs clone3's own argument
+  copy and checks first, shared from kernel/fork.c
+  (copy_clone_args_from_user(), clone3_args_valid(), no longer static).
+- The 'vforks made forks' counter (C2) counts both.
+- Test: cohost-hello 'clone' item: a traced child with a seccomp filter
+  returning SECCOMP_RET_TRACE for clone calls vfork(), and the tracer
+  must see CLONE_VM|CLONE_VFORK at the syscall-entry stop and at the
+  seccomp stop; clone3(CLONE_VM|CLONE_VFORK) returns a pid and the
+  parent gets the child's status; bionic's posix_spawn way (vfork, exec,
+  _exit(127)) of a missing path exits 127 with ENOENT seen in the child.
+
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -254,6 +254,32 @@
+ 	mmap_read_unlock(mm);
+ }
+ 
++/*
++ * C2: a child that shares the mm without being a thread (vfork,
++ * posix_spawn) would have to live in this borrower, and its exec would
++ * unmap the parent. Until it can move out at exec, it is a fork: a copy
++ * of the mm, which is all a vfork child may rely on (CLONE_VFORK stays:
++ * the parent still waits for its exec or exit).
++ *
++ * 0058: done inside clone and clone3 (arch/arm64/um/syscalls.c), after
++ * the syscall-entry stop and seccomp have seen the flags the guest
++ * passed; it used to be done before them, in cohost_exec_syscall(), so a
++ * tracer or a filter saw a plain fork. clone3 with these flags said
++ * ENOSYS then (libc fell back to clone); it forks now, said once.
++ */
++u64 cohost_clone_flags(u64 flags, bool clone3)
++{
++	if (!current->mm || !current->mm->context.cohost ||
++	    (flags & (CLONE_VM | CLONE_THREAD)) != CLONE_VM)
++		return flags;
++	atomic_inc(&cohost_stat_vforks);
++	if (clone3)
++		pr_info_ratelimited("cohost: pid %d (%s): clone3 with CLONE_VM and no CLONE_THREAD "
++				    "(flags %#llx) runs as a fork\n",
++				    task_pid_nr(current), current->comm, flags);
++	return flags & ~(u64) CLONE_VM;
++}
++
+ void cohost_exec_syscall(struct uml_pt_regs *r)
+ {
+ 	const struct cohost_test_ops *ops = READ_ONCE(cohost_test_ops);
+@@ -274,28 +300,6 @@
+ 	 */
+ 	if ((nr == __NR_exit_group || nr == __NR_exit) && ops && current == ops->task)
+ 		ops->exit(r);
+-	/*
+-	 * C2: a child that shares the mm without being a thread (vfork,
+-	 * posix_spawn) would have to live in this borrower, and its exec
+-	 * would unmap the parent. Until it can move out at exec, it is a
+-	 * fork: a copy of the mm, which is all a vfork child may rely on.
+-	 * clone3 says ENOSYS, and libc falls back to clone.
+-	 */
+-	if (nr == __NR_clone && (r->gp[HOST_X0] & CLONE_VM) &&
+-	    !(r->gp[HOST_X0] & CLONE_THREAD)) {
+-		r->gp[HOST_X0] &= ~(unsigned long) CLONE_VM;
+-		atomic_inc(&cohost_stat_vforks);
+-	}
+-	if (nr == __NR_clone3) {
+-		struct clone_args __user *ca = (void __user *) r->gp[HOST_X0];
+-		u64 fl;
+-
+-		if (!get_user(fl, &ca->flags) && (fl & CLONE_VM) && !(fl & CLONE_THREAD)) {
+-			r->gp[HOST_X0] = -ENOSYS;
+-			cohost_exec_user_exit(r);
+-			return;
+-		}
+-	}
+ 	/* the test's marks (getppid) and, with cohost_exec=1, its output */
+ 	if (ops && ops->syscall(r, nr))
+ 		return;
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -75,6 +75,8 @@
+ extern atomic_t cohost_stat_threads, cohost_stat_thread_runs,
+ 		cohost_stat_threads_reaped;
+ extern atomic_long_t cohost_stat_held;
++/* 0058: clone and clone3 flags for the current task, see cohost.c */
++extern u64 cohost_clone_flags(u64 flags, bool clone3);
+ 
+ struct seq_file;
+ /* the counters as /proc/cohost shows them, each line led by prefix */
+diff --git a/arch/arm64/um/syscalls.c b/arch/arm64/um/syscalls.c
+--- a/arch/arm64/um/syscalls.c
++++ b/arch/arm64/um/syscalls.c
+@@ -7,8 +7,12 @@
+ #include <linux/syscalls.h>
+ #include <linux/uaccess.h>
+ #include <asm/ptrace.h>
++#include <linux/sched/task.h>
++#include <linux/pid_namespace.h>
++#include <uapi/linux/sched.h>
+ #include <registers.h>
+ #include <os.h>
++#include <asm/cohost.h>
+ 
+ /*
+  * arm64's sys_mmap takes a byte offset, not a page offset (that is what
+@@ -47,3 +51,37 @@
+ 	 * __pthread_self() against TPIDR_EL0 and traps.
+ 	 */
+ }
++
++/*
++ * 0058: clone and clone3 as the table has them (sys_call_table.c). For a
++ * co-hosted mm a child that shares the mm without being a thread becomes
++ * a fork (cohost_clone_flags()). Here, in the syscall itself, the
++ * syscall-entry stop and seccomp have already seen what the guest passed.
++ * Anything else goes to the generic syscalls unchanged.
++ */
++SYSCALL_DEFINE5(um_clone, unsigned long, clone_flags, unsigned long, newsp,
++		int __user *, parent_tidptr, unsigned long, tls,
++		int __user *, child_tidptr)
++{
++	return sys_clone(cohost_clone_flags(clone_flags, false), newsp,
++			 parent_tidptr, tls, child_tidptr);
++}
++
++SYSCALL_DEFINE2(um_clone3, struct clone_args __user *, uargs, size_t, size)
++{
++	struct kernel_clone_args kargs;
++	pid_t set_tid[MAX_PID_NS_LEVEL];
++	int err;
++
++	if (!current->mm || !current->mm->context.cohost)
++		return sys_clone3(uargs, size);
++	/* sys_clone3(), with the flags rewritten after its checks */
++	kargs.set_tid = set_tid;
++	err = copy_clone_args_from_user(&kargs, uargs, size);
++	if (err)
++		return err;
++	if (!clone3_args_valid(&kargs))
++		return -EINVAL;
++	kargs.flags = cohost_clone_flags(kargs.flags, true);
++	return kernel_clone(&kargs);
++}
+diff --git a/arch/arm64/um/sys_call_table.c b/arch/arm64/um/sys_call_table.c
+--- a/arch/arm64/um/sys_call_table.c
++++ b/arch/arm64/um/sys_call_table.c
+@@ -31,10 +31,18 @@
+ #include <asm/syscall_table_64.h>
+ #undef  __SYSCALL
+ 
++/* 0058: co-hosted mode rewrites clone flags inside these (syscalls.c) */
++extern asmlinkage long sys_um_clone(unsigned long, unsigned long, unsigned long,
++				    unsigned long, unsigned long, unsigned long);
++extern asmlinkage long sys_um_clone3(unsigned long, unsigned long, unsigned long,
++				     unsigned long, unsigned long, unsigned long);
++
+ #define __SYSCALL(nr, sym) [nr] = sym,
+ const sys_call_ptr_t sys_call_table[__NR_syscalls] ____cacheline_aligned = {
+ 	[0 ... __NR_syscalls - 1] = sys_ni_syscall,
+ #include <asm/syscall_table_64.h>
++	[__NR_clone] = sys_um_clone,
++	[__NR_clone3] = sys_um_clone3,
+ };
+ 
+ int syscall_table_size = sizeof(sys_call_table);
+diff --git a/kernel/fork.c b/kernel/fork.c
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -2890,7 +2890,7 @@
+ }
+ #endif
+ 
+-static noinline int copy_clone_args_from_user(struct kernel_clone_args *kargs,
++noinline int copy_clone_args_from_user(struct kernel_clone_args *kargs,
+ 					      struct clone_args __user *uargs,
+ 					      size_t usize)
+ {
+@@ -2985,7 +2985,7 @@
+ 	return true;
+ }
+ 
+-static bool clone3_args_valid(struct kernel_clone_args *kargs)
++bool clone3_args_valid(struct kernel_clone_args *kargs)
+ {
+ 	/* Verify that no unknown flags are passed along. */
+ 	if (kargs->flags &
+diff --git a/include/linux/sched/task.h b/include/linux/sched/task.h
+--- a/include/linux/sched/task.h
++++ b/include/linux/sched/task.h
+@@ -96,6 +96,11 @@
+ extern void exit_itimers(struct task_struct *);
+ 
+ extern pid_t kernel_clone(struct kernel_clone_args *kargs);
++/* clone3's own argument checks, for an arch's clone3 wrapper (UML co-hosted mode) */
++struct clone_args;
++extern int copy_clone_args_from_user(struct kernel_clone_args *kargs,
++				     struct clone_args __user *uargs, size_t usize);
++extern bool clone3_args_valid(struct kernel_clone_args *kargs);
+ struct task_struct *copy_process(struct pid *pid, int trace, int node,
+ 				 struct kernel_clone_args *args);
+ struct task_struct *create_io_thread(int (*fn)(void *), void *arg, int node);

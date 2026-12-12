@@ -1,0 +1,61 @@
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -98,22 +98,39 @@
+ 
+ 	pte = pte_offset_kernel(pmd, addr);
+ 	do {
+-		if (!pte_needsync(*pte))
++		/*
++		 * One snapshot, and the mark cleared only if the PTE still
++		 * is that snapshot. The page table lock held here does not
++		 * keep every writer out: vunmap clears kernel PTEs without
++		 * it, from any CPU. "*pte = pte_mkuptodate(*pte)" read the
++		 * PTE again after the host mapping was made from the first
++		 * read, so a clear landing in between was written back with
++		 * its sync mark dropped: the old page stayed mapped in this
++		 * process, nothing logged the unmap, nobody shot it down,
++		 * and once the address was reused this process read the
++		 * previous contents (the cohost stress test's C1.10b stale
++		 * vmalloc reads, at 3 and 4 CPUs). A PTE that changed under
++		 * us keeps its mark -- every writer sets it -- and the next
++		 * sync acts on the new value.
++		 */
++		pte_t val = READ_ONCE(*pte);
++
++		if (!pte_needsync(val))
+ 			continue;
+ 
+-		if (pte_present(*pte)) {
++		if (pte_present(val)) {
+ 			__u64 offset;
+-			unsigned long phys = pte_val(*pte) & PAGE_MASK;
++			unsigned long phys = pte_val(val) & PAGE_MASK;
+ 			int fd = phys_mapping(phys, &offset);
+ 			int r, w, x, prot;
+ 
+-			r = pte_read(*pte);
+-			w = pte_write(*pte);
+-			x = pte_exec(*pte);
+-			if (!pte_young(*pte)) {
++			r = pte_read(val);
++			w = pte_write(val);
++			x = pte_exec(val);
++			if (!pte_young(val)) {
+ 				r = 0;
+ 				w = 0;
+-			} else if (!pte_dirty(*pte))
++			} else if (!pte_dirty(val))
+ 				w = 0;
+ 
+ 			prot = (r ? UM_PROT_READ : 0) |
+@@ -125,7 +142,8 @@
+ 		} else
+ 			ret = ops->unmap(ops->mm_idp, addr, PAGE_SIZE);
+ 
+-		*pte = pte_mkuptodate(*pte);
++		cmpxchg(&pte_val(*pte), pte_val(val),
++			pte_val(pte_mkuptodate(val)));
+ 	} while (pte++, addr += PAGE_SIZE, ((addr < end) && !ret));
+ 	return ret;
+ }

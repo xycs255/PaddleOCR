@@ -1,0 +1,291 @@
+Subject: [PATCH] um/cohost: reboot and halt run in the kernel process
+
+reboot(2), halt and power-off from a co-hosted task ran the kernel's
+exit path in the task's borrower (C3 entry#5, the verified claim
+'reboot', first half). machine_restart() and machine_power_off() call
+uml_cleanup() and then longjmp to initial_jmpbuf, which main() set up
+on the kernel process's main-thread stack. A borrower has only the
+copy of that stack it was forked with, and shares the image bss, the
+fd table (0052) and the epoll set with the kernel process. So the
+borrower ran the exitcalls, killed the classic stubs, and came out of
+main() as if it were the kernel: it took the kernel's IRQ fds out of
+the shared epoll set and exited 99 (reboot_exit) or exec'd a second
+kernel, with initial_jmpbuf_lock held, while the kernel process ran
+on. The host never saw UML exit: the caller was lost ('cohost: lost
+pid N ... step=run') and the boot went on, or the borrower stuck in
+host code holding CPU 0 and the kernel hung (soft lockup).
+
+- machine_restart() and machine_power_off() (machine_halt() too) in a
+  borrower call cohost_reboot_forward() instead: it records what was
+  asked (the first caller wins), wakes cohost-reboot, a kthread bound
+  to CPU 0, and sleeps for good with interrupts on.
+- cohost-reboot is created at boot (late_initcall_sync) when the
+  spawner is up, i.e. only where borrowers can exist. Kthreads run in
+  the kernel process, and CPU 0's thread there is its main thread; the
+  kthread checks that (os_cohost_on_main_thread(): gettid() is the
+  kernel pid) and panics if not. Then uml_cleanup() -- whose last step
+  (0053) SIGKILLs every borrower, the caller's too, and waits for them
+  -- and reboot_skas() or halt_skas(), exactly as a classic reboot on
+  CPU 0.
+- What runs before machine_*() -- the reboot notifiers,
+  device_shutdown(), syscore_shutdown() -- still runs in the caller's
+  borrower: since 0052 its fds are the kernel's own.
+- From an interrupt or with interrupts off (an emergency_restart() by
+  sysrq in a borrower) the caller cannot sleep to let CPU 0 run the
+  kthread: that, or a missing kthread, is a panic that says so.
+- halt_skas() and reboot_skas() panic in a borrower, so that no path
+  missed here can make a second kernel out of one.
+
+Test:
+- cohost=init, vm.cohost_selftest=/cohost/busybox,reboot,-f (the
+  co-hosted vinit forks a co-hosted busybox), BOOTS=2. Before: 'reboot:
+  Restarting system', 'cohost: lost pid 74 (busybox)', vinit sees
+  signal 9 and boots Android on; no UML exit. After: 'cohost: restart
+  from co-hosted pid 73 (busybox) ... handed to the kernel process',
+  UML exits 99, the second boot does the same, 0 processes left
+  mapping uml-physmem after each.
+- The same with poweroff -f (before: 'Power down', the boot goes on;
+  after: exit 0, 2 CPUs), halt -f (exit 0, 1 CPU), and vinit's own
+  power-off as co-hosted pid 1 (vm.cohost_selftest_poweroff, 4 CPUs).
+- cohost-hello reboot restart|poweroff|halt (new item): leaves the
+  linger children (two co-hosted processes, one in two threads), then
+  calls reboot(2). R1 (cohost=/cohost-hello, classic vinit), restart,
+  BOOTS=2. Before: 'Restarting system', then CPU 0 soft lockups in
+  cohost-hello and a heartbeat with cpu0 held by its borrower for
+  9 minutes. After: exit 99 twice, 0 left. poweroff at 1 CPU: exit 0,
+  0 left. A classic run (no cohost=): exit 99 twice, 0 left.
+- cohost=all with busybox reboot -f, BOOTS=2: exit 99 twice, 0 left.
+- cohost_test=20 stress (2 and 4 CPUs), R1 with all items at 2 CPUs:
+  as before.
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -122,4 +122,13 @@
+ extern bool kimage_is_shared(void);
+ extern bool cohost_layout_is_on(void);
+ 
++/*
++ * 0054: reboot(2), halt and power-off from a co-hosted task (reboot.c).
++ * Only the kernel process may run uml_cleanup() and come out of main():
++ * the borrower hands both to a kthread there and sleeps for good.
++ */
++#define COHOST_REBOOT_HALT	1
++#define COHOST_REBOOT_RESTART	2
++extern void __noreturn cohost_reboot_forward(int mode);
++
+ #endif
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -321,6 +321,8 @@
+ 				   unsigned long *foreign, int *live);
+ extern void os_cohost_kill_borrowers(void);
+ extern int os_cohost_kill_test(int pid);
++/* 0054: on the kernel process's main thread, the one that set up initial_jmpbuf */
++extern int os_cohost_on_main_thread(void);
+ /* /proc/cohost: borrowers forked and the wait for each; vmalloc replays */
+ extern void os_cohost_spawn_stats(unsigned long *n, unsigned long long *wait_ns,
+ 				  unsigned long long *max_ns);
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -47,6 +47,8 @@
+ #include <linux/fs.h>
+ #include <linux/dcache.h>
+ #include <linux/string.h>
++#include <linux/kthread.h>
++#include <linux/hardirq.h>
+ #include <asm/sections.h>
+ #include <asm/tlbflush.h>
+ #include <asm/unistd.h>
+@@ -1071,3 +1073,98 @@
+ 	return 0;
+ }
+ device_initcall(cohost_watchdog_init);
++
++/*
++ * 0054: reboot(2), halt and power-off from a co-hosted task. The last two
++ * steps, uml_cleanup() and the longjmp to initial_jmpbuf that leaves
++ * main() to exit (or, without reboot_exit, exec the next kernel), belong
++ * to the kernel process's main thread, which set the jmpbuf up on its own
++ * stack. A borrower has a fork-time copy of that stack and shares the
++ * image bss, the fd table and the epoll set with the kernel process, so
++ * there it would come out of main() as a second kernel, after taking the
++ * kernel's IRQ fds away. So the borrower records what was asked and
++ * wakes cohost-reboot, a kthread bound to CPU 0: kthreads run in the
++ * kernel process, and CPU 0 is its main thread there. That kthread does
++ * both, and uml_cleanup() SIGKILLs every borrower -- the caller's too --
++ * and waits for them, so whatever starts next finds none.
++ *
++ * Everything before machine_restart()/machine_power_off() (the reboot
++ * notifiers, device_shutdown(), syscore_shutdown()) has run in the
++ * caller's borrower: since 0052 its fds are the kernel's own.
++ */
++static struct task_struct *cohost_reboot_task;
++static int cohost_reboot_mode;		/* the first one asked; 0 until then */
++
++static int cohost_reboot_fn(void *unused)
++{
++	int mode;
++
++	for (;;) {
++		/* TASK_IDLE: asleep for the whole uptime, no hung-task report */
++		set_current_state(TASK_IDLE);
++		mode = READ_ONCE(cohost_reboot_mode);
++		if (mode)
++			break;
++		schedule();
++	}
++	__set_current_state(TASK_RUNNING);
++	if (!os_cohost_on_main_thread())
++		panic("cohost: the reboot kthread is not on the kernel process's main thread (host pid %d)",
++		      os_getpid());
++	pr_info("cohost: %s in the kernel process\n",
++		mode == COHOST_REBOOT_RESTART ? "restart" : "halt");
++	uml_cleanup();
++	if (mode == COHOST_REBOOT_RESTART)
++		reboot_skas();
++	halt_skas();
++	return 0;	/* not reached */
++}
++
++void __noreturn cohost_reboot_forward(int mode)
++{
++	const char *what = mode == COHOST_REBOOT_RESTART ? "restart" : "halt";
++
++	/*
++	 * The caller must sleep so that CPU 0 can run the kthread: not from
++	 * an interrupt or with interrupts off (an emergency_restart() from
++	 * sysrq in a borrower). Nothing here can do it then: say so.
++	 */
++	if (!cohost_reboot_task || in_interrupt() || irqs_disabled())
++		panic("cohost: %s from co-hosted pid %d (%s) %s: only the kernel process can do it",
++		      what, current->pid, current->comm,
++		      cohost_reboot_task ? "in atomic context" : "without a reboot kthread");
++	pr_info("cohost: %s from co-hosted pid %d (%s), host pid %d: handed to the kernel process\n",
++		what, current->pid, current->comm, os_getpid());
++	/* a second caller (another CPU, the same moment) only waits */
++	if (!cmpxchg(&cohost_reboot_mode, 0, mode))
++		wake_up_process(cohost_reboot_task);
++	/* until uml_cleanup() kills this borrower; with interrupts on, as asleep */
++	for (;;) {
++		set_current_state(TASK_IDLE);
++		schedule();
++	}
++}
++
++/*
++ * Only where borrowers can exist: once cohost= or cohost_test (a late
++ * initcall) has the spawner up. Created at boot, not at the reboot: the
++ * caller may be short of memory then, and creating it needs kthreadd.
++ */
++static int __init cohost_reboot_init(void)
++{
++	struct task_struct *t;
++
++	if (!os_cohost_spawner_tid())
++		return 0;
++	t = kthread_create(cohost_reboot_fn, NULL, "cohost-reboot");
++	if (IS_ERR(t)) {
++		pr_err("cohost: no reboot kthread, err %ld: a co-hosted reboot will panic\n",
++		       PTR_ERR(t));
++		return 0;
++	}
++	kthread_bind(t, 0);
++	cohost_reboot_task = t;
++	wake_up_process(t);
++	return 0;
++}
++late_initcall_sync(cohost_reboot_init);
+diff --git a/arch/um/kernel/reboot.c b/arch/um/kernel/reboot.c
+--- a/arch/um/kernel/reboot.c
++++ b/arch/um/kernel/reboot.c
+@@ -13,6 +13,7 @@
+ #include <kern_util.h>
+ #include <os.h>
+ #include <skas.h>
++#include <asm/cohost.h>
+ 
+ void (*pm_power_off)(void);
+ EXPORT_SYMBOL(pm_power_off);
+@@ -49,14 +50,26 @@
+ 	os_cohost_kill_borrowers();
+ }
+ 
++/*
++ * In a borrower (a co-hosted task's host process, 0054) neither step may
++ * run: uml_cleanup() would run the exitcalls and take the kernel's IRQ
++ * fds out of the epoll set it shares, and the longjmp lands on the kernel
++ * process's main-thread stack, of which a borrower has only the copy it
++ * was forked with, so the borrower would come out of main() as a second
++ * kernel. cohost_reboot_forward() has the kernel process do both.
++ */
+ void machine_restart(char * __unused)
+ {
++	if (os_cohost_is_borrower())
++		cohost_reboot_forward(COHOST_REBOOT_RESTART);
+ 	uml_cleanup();
+ 	reboot_skas();
+ }
+ 
+ void machine_power_off(void)
+ {
++	if (os_cohost_is_borrower())
++		cohost_reboot_forward(COHOST_REBOOT_HALT);
+ 	uml_cleanup();
+ 	halt_skas();
+ }
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -3351,6 +3351,18 @@
+ 	}
+ }
+ 
++/*
++ * 0054: true on the kernel process's main thread. main() set
++ * initial_jmpbuf up there, and only there may halt_skas() and
++ * reboot_skas() jump to it. CPU 0's kernel thread should be this one (smp.c
++ * starts the other CPUs as threads of their own): the reboot kthread,
++ * bound to CPU 0, checks that it is.
++ */
++int os_cohost_on_main_thread(void)
++{
++	return !is_borrower && syscall(__NR_gettid) == os_kernel_pid();
++}
++
+ /* cohost_kill_test: SIGKILL borrower pid as the host would, if it still runs a task */
+ int os_cohost_kill_test(int pid)
+ {
+diff --git a/arch/um/os-Linux/skas/process.c b/arch/um/os-Linux/skas/process.c
+--- a/arch/um/os-Linux/skas/process.c
++++ b/arch/um/os-Linux/skas/process.c
+@@ -1387,8 +1387,20 @@
+ 	cb_back = NULL;
+ }
+ 
++/*
++ * initial_jmpbuf holds an SP on the kernel process's main-thread stack: a
++ * borrower that jumped there would run the rest of main() on its private
++ * copy of that stack, as a second kernel (0054: reboot.c forwards).
++ */
++static void skas_exit_check(const char *what)
++{
++	if (os_cohost_is_borrower())
++		panic("%s in a borrower (host pid %d)", what, os_getpid());
++}
++
+ void halt_skas(void)
+ {
++	skas_exit_check("halt_skas");
+ 	initial_jmpbuf_lock();
+ 	UML_LONGJMP(&initial_jmpbuf, INIT_JMP_HALT);
+ 	/* unreachable */
+@@ -1411,6 +1423,7 @@
+ 
+ void reboot_skas(void)
+ {
++	skas_exit_check("reboot_skas");
+ 	initial_jmpbuf_lock();
+ 	UML_LONGJMP(&initial_jmpbuf, noreboot ? INIT_JMP_HALT : INIT_JMP_REBOOT);
+ 	/* unreachable */

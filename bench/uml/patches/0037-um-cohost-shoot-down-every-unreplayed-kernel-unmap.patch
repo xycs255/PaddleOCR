@@ -1,0 +1,52 @@
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -214,18 +214,46 @@
+ 	os_cohost_kvm_catch_up();
+ }
+ 
++/*
++ * How far into the unmap log every CPU is known to have replayed: set when
++ * a shootdown round has completed on all of them.
++ */
++static unsigned long kvm_all_seen;
++
+ void um_flush_tlb_kernel_range(unsigned long start, unsigned long end)
+ {
+-	unsigned long logged = os_cohost_kvm_logged();
++	unsigned long head, seen;
+ 
+ 	um_tlb_mark_sync(&init_mm, start, end);
+ 
+ 	/* Kernel needs to be synced immediately */
+ 	um_tlb_sync(&init_mm);
+ 
+-	if (os_cohost_kvm_logged() != logged && !irqs_disabled()) {
++	/*
++	 * Whether this sync logged anything is the wrong question. Any host
++	 * process that faults on a vmalloc address syncs all of init_mm's
++	 * pending marks, so a cleared PTE in this range may already have
++	 * been unmapped -- and logged -- by a borrower, with no shootdown,
++	 * before the flush that hands the range back for reuse. This sync
++	 * then finds nothing to do, and the other processes (this one
++	 * included) kept the old page until the address came back with a
++	 * new one: the stress test's C1.10b caught a borrower reading a
++	 * buffer's previous generation, 15 times in one boot at 3 CPUs.
++	 *
++	 * So: anything in the log that not every CPU is known to have
++	 * replayed is replayed here and shot down everywhere else before
++	 * the range can be reused. With no borrowers the log does not
++	 * grow, and this costs a compare.
++	 */
++	head = os_cohost_kvm_logged();
++	seen = READ_ONCE(kvm_all_seen);
++	if (head != seen && !irqs_disabled()) {
+ 		um_kvm_shootdowns++;
++		os_cohost_kvm_catch_up();
+ 		smp_call_function(kvm_shoot, NULL, 1);
++		while ((long)(head - seen) > 0 &&
++		       !try_cmpxchg(&kvm_all_seen, &seen, head))
++			;
+ 	}
+ }
+ 

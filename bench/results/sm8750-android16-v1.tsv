@@ -1,0 +1,23 @@
+# 一加 PJZ110（骁龙 8 至尊版 SM8750），Android 16，内核 6.6.89 GKI，4K 页，vmbench 1（App 版本 1），7 轮，校验抖动 0.5%
+# 注意：trap_hybrid 和 pp_hybrid 用的是旧的「按次数忙等」（4000 次），在这颗 CPU 上太短，vmbench 2 改为按时间（50 µs）
+key	median_ns	min_ns	max_ns
+compute	1.79	1.78	1.79
+syscall	182.91	181.91	187.17
+filter_allow	211.07	209.29	212.61
+seccomp_trap	1384.46	1371.87	1391.11
+trap_futex	43322.22	35390.56	47400.03
+trap_hybrid	9827.62	5463.34	13429.77
+user_notif	39351.13	32633.44	40443.01
+user_notif_sync	36724.64	33923.64	43137.07
+ptrace_sysemu	40165.67	34990.70	45761.23
+ptrace_syscall	83997.07	74466.22	88606.74
+pp_futex	34096.26	31613.00	43282.04
+pp_hybrid	727.59	297.83	2860.79
+pp_spin	170.63	139.97	258.34
+fault_native	1703.01	1473.08	1796.43
+fault_memfd	2347.34	2180.98	2439.16
+fault_sigsegv	4686.30	4175.53	4946.86
+fault_uffd	14119.82	12642.08	14662.44
+mmap	2890.96	2843.66	3099.61
+mprotect	1770.33	1503.74	1936.11
+mmap_fixed	2685.35	2481.64	2799.89

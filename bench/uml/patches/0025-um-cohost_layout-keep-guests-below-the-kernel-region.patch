@@ -1,0 +1,94 @@
+diff --git a/arch/um/include/asm/pgtable.h b/arch/um/include/asm/pgtable.h
+index 88ea84343..ff581ecf1 100644
+--- a/arch/um/include/asm/pgtable.h
++++ b/arch/um/include/asm/pgtable.h
+@@ -48,7 +48,9 @@ extern pgd_t swapper_pg_dir[PTRS_PER_PGD];
+ 
+ #define VMALLOC_OFFSET	(__va_space)
+ #define VMALLOC_START	((high_physmem + VMALLOC_OFFSET) & ~(VMALLOC_OFFSET-1))
+-#define VMALLOC_END	(TASK_SIZE-2*PAGE_SIZE)
++/* TASK_SIZE - 2 pages, or the end of the kernel region with cohost_layout=1 */
++extern unsigned long um_vmalloc_end;
++#define VMALLOC_END	(um_vmalloc_end)
+ #define MODULES_VADDR	VMALLOC_START
+ #define MODULES_END	VMALLOC_END
+ 
+diff --git a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
+index 166a7b939..c420e116a 100644
+--- a/arch/um/kernel/um_arch.c
++++ b/arch/um/kernel/um_arch.c
+@@ -284,6 +284,32 @@ unsigned long stub_start;
+ unsigned long task_size;
+ EXPORT_SYMBOL(task_size);
+ 
++/*
++ * cohost_layout=1 (android/docs/cohost.md, step C1.4b). Classic UML keeps
++ * the kernel and each guest in different host processes, so the guest
++ * address space [0, TASK_SIZE) and the kernel's vmalloc area [physmem end,
++ * TASK_SIZE) may overlap: nobody ever sees both. A co-hosted process maps
++ * both at once. So split the host address space instead: guests get
++ * everything below the kernel region (the image is linked at
++ * 0x50_0000_0000, see arch/arm64/Makefile.um), and vmalloc ends at the
++ * end of that 64 GiB region, below the host's own mappings.
++ */
++#define COHOST_KERNEL_REGION	(64UL << 30)
++unsigned long um_vmalloc_end;
++EXPORT_SYMBOL(um_vmalloc_end);
++static int cohost_layout_on;
++
++static int __init cohost_layout_setup(char *line, int *add)
++{
++	cohost_layout_on = line[0] == '1';
++	return 0;
++}
++__uml_setup("cohost_layout=", cohost_layout_setup,
++"cohost_layout=<0|1>\n"
++"    1: keep guest address spaces below the kernel image and the vmalloc\n"
++"    area inside the kernel region, so that a host process can map the\n"
++"    kernel and a guest at the same time (co-hosted mode). Default: 0.\n\n");
++
+ unsigned long brk_start;
+ 
+ #define MIN_VMALLOC (32 * 1024 * 1024)
+@@ -430,6 +456,22 @@ int __init linux_main(int argc, char **argv, char **envp)
+ 	 * reconstructing them afterwards requires a debugger on a host that may
+ 	 * be a phone.
+ 	 */
++	um_vmalloc_end = task_size - 2 * PAGE_SIZE;
++	if (cohost_layout_on) {
++		unsigned long kbase = (unsigned long) __binary_start & PUD_MASK;
++
++		if (kbase + COHOST_KERNEL_REGION <= task_size && kbase) {
++			um_vmalloc_end = kbase + COHOST_KERNEL_REGION - 2 * PAGE_SIZE;
++			task_size = kbase;
++			os_info("Co-hosted layout: guests below 0x%lx, vmalloc up to 0x%lx\n",
++				task_size, um_vmalloc_end);
++		} else {
++			os_info("Co-hosted layout does not fit (kernel at 0x%lx, top 0x%lx), "
++				"using the classic one\n", kbase, task_size);
++			cohost_layout_on = 0;
++		}
++	}
++
+ 	os_info("Address space: host top 0x%lx, stub at 0x%lx, guest TASK_SIZE 0x%lx\n",
+ 		stub_start + STUB_SIZE, stub_start, task_size);
+ 
+@@ -467,7 +509,7 @@ int __init linux_main(int argc, char **argv, char **envp)
+ 	setup_machinename(init_utsname()->machine);
+ 
+ 	physmem_size = PAGE_ALIGN(physmem_size);
+-	max_physmem = TASK_SIZE - uml_physmem - MIN_VMALLOC;
++	max_physmem = um_vmalloc_end - uml_physmem - MIN_VMALLOC;
+ 	if (physmem_size > max_physmem) {
+ 		physmem_size = max_physmem;
+ 		os_info("Physical memory size shrunk to %llu bytes\n",
+@@ -488,6 +530,9 @@ int __init linux_main(int argc, char **argv, char **envp)
+ 	if (physmem_size > avail)
+ 		virtmem_size = avail;
+ 	end_vm = start_vm + virtmem_size;
++	/* vmalloc hands out the top first (per-cpu chunks): cover it all. */
++	if (cohost_layout_on)
++		end_vm = VMALLOC_END;
+ 
+ 	if (virtmem_size < physmem_size)
+ 		os_info("Kernel virtual memory size shrunk to %lu bytes\n",

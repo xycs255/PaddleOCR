@@ -1,0 +1,358 @@
+Subject: [PATCH] um/cohost: SIGIO follows CPU 0
+
+SIGIO, and with SECCOMP stubs SIGCHLD, reach only the kernel process's
+main thread, which is CPU 0's: the other CPU threads block them, and a
+borrower is never the F_SETOWN owner (0052). While a borrower holds
+CPU 0 that thread is parked with interrupts off, so the signal was only
+recorded and handled when CPU 0 came back to the kernel process (C3
+entry#4, critic#4, R1-gate review finding 2). A co-hosted task that
+spins in guest code on CPU 0 does not give it back on its own: the
+reader the interrupt would wake is not runnable to preempt it, so the
+interrupt waited for the next kernel thread to need CPU 0.
+
+- An IRQ signal that finds CPU 0 lent (os_cohost_cpu_lent(0): its
+  cpu_holder is a borrower) sets a bit in lent_irqs, in the shared image
+  bss, and sends a new IPI vector, UML_IPI_IRQ (4), to CPU 0
+  (os_send_ipi() resolves the holder). The holder's IPI path runs
+  os_irq_forwarded(): it takes the bits and runs sigio_handler() or
+  sigchld_handler() there -- the epoll fd and every device fd are its
+  own since 0052. A spinning borrower takes the IPI in
+  cohost_async_handler() and goes through user_exit(), so the woken
+  reader preempts it at once.
+- Only CPU 0's holder drains lent_irqs, so the handlers still run one at
+  a time and on CPU 0. A holder that hands CPU 0 on before taking the IPI
+  leaves the vector pending; the next holder looks at it when it takes
+  the CPU (os_ipi_recheck()), the kernel process's thread included. If
+  the IPI cannot be sent, the bits go back to the old wait.
+- /proc/cohost gets a 'sigio' line: the IRQ signals that waited for a
+  borrower to give CPU 0 back ('lent'), the IPIs sent for them
+  ('forwarded'), the longest and total wait from arrival to handler,
+  and the ones that only waited for CPU 0's own thread to turn
+  interrupts on ('off'). They are timed only once the spawner is up
+  (cohost_irq_watch): one host clock read per deferred signal.
+- cohost_irq_forward=0 keeps the old wait, to measure it.
+
+Not changed: SIGWINCH, and the time-travel external mode, which records
+SIGIO as before.
+
+Test (cohost-hello irq echo, new item: it and a spinner child pinned to
+CPU 0; O_DIRECT reads from ubda, 40 single 4 KiB ones and a 200 MiB
+"dd", without and with the spinner; with CONSOLE_ECHO=1 five console
+round trips while the spinner runs; cohost=/cohost-hello, selftest):
+- cohost_irq_forward=0 (the old wait), 1 CPU: 238 lent IRQ signals,
+  mean wait 313 ms, the longest 974 ms; 4 KiB read max 961 ms, mean
+  188 ms; dd 70.2 s against 4.0 s alone (x17); echo slowest 928 ms.
+  WRONG.
+- With the forward, 1 CPU: 287 lent, 287 forwarded, mean wait 324 us,
+  the longest of the boot 2.4 ms (the tick is 4 ms); read max 12.8 ms,
+  mean 5.2 ms; dd 4.7 s (x1.35 alone, x1.27 the classic run's 3.7 s
+  with its spinner); echo slowest 36 ms. 2 and 4 CPUs: mean wait 316
+  and 440 us, dd x1.05 and x1.08, echo 27 and 35 ms.
+- Classic (cohost=off), 1 CPU: dd 3.5 s alone, 3.7 s with the spinner,
+  echo 31 ms, no lent signals.
+- R1 (a) with every item (the irq item runs in the full suite, 32 MiB)
+  at 2 and 4 CPUs, cohost_test=20 stress at 2 and 4 CPUs: ok.
+
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -297,7 +297,15 @@
+ 			      unsigned long long *interval);
+ extern void os_timer_take(int cpu, unsigned long long value, unsigned long long interval);
+ extern void os_cohost_holder(int cpu, int *pid, int *tid);
++extern int os_cohost_cpu_lent(int cpu);
+ extern void os_ipi_recheck(int cpu);
++/* 0055: IRQ signals for CPU 0's holder (signal.c); cohost_irq_forward=0|1 */
++extern int cohost_irq_forward, cohost_irq_watch;
++extern void os_irq_forwarded(struct uml_pt_regs *regs);
++extern void os_irq_wait_stats(unsigned long *lent, unsigned long *forwards,
++			      unsigned long long *lent_max_ns,
++			      unsigned long long *lent_total_ns,
++			      unsigned long *off, unsigned long long *off_max_ns);
+ extern int os_alarm_take_pending(void);
+ extern unsigned long os_cohost_kvm_logged(void);
+ extern long os_cohost_kvm_find(unsigned long addr, unsigned long *tag, unsigned long *seen);
+diff --git a/arch/um/include/shared/smp.h b/arch/um/include/shared/smp.h
+--- a/arch/um/include/shared/smp.h
++++ b/arch/um/include/shared/smp.h
+@@ -2,6 +2,13 @@
+ #ifndef __UM_SHARED_SMP_H
+ #define __UM_SHARED_SMP_H
+ 
++/*
++ * 0055: the IPI that hands CPU 0's holder the IRQ signals (SIGIO, SIGCHLD)
++ * that reached the kernel process while a borrower held CPU 0. After the
++ * vectors of kernel/smp.c.
++ */
++#define UML_IPI_IRQ	4
++
+ #if IS_ENABLED(CONFIG_SMP)
+ 
+ extern int uml_ncpus;
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -85,6 +85,13 @@
+  * task still alive in it. It must end in one 'died' line and a panic,
+  * which a runner calls a failure, not a hang (0053).
+  */
++/*
++ * cohost_irq_forward=0: a SIGIO that finds CPU 0 lent to a borrower waits
++ * for CPU 0 to come back to the kernel process, as before 0055, instead
++ * of going to the borrower: to measure that wait (/proc/cohost "sigio").
++ */
++core_param(cohost_irq_forward, cohost_irq_forward, int, 0444);
++
+ static int cohost_kill_test;
+ core_param(cohost_kill_test, cohost_kill_test, int, 0444);
+ static int cohost_kill_test_ms = 200;
+@@ -746,6 +753,21 @@
+ 		   READ_ONCE(um_kvm_resync_races));
+ 	seq_printf(m, "%slost %d early %d\n", prefix, atomic_read(&cohost_stat_lost),
+ 		   atomic_read(&cohost_stat_early));
++	/*
++	 * 0055: IRQ signals that waited -- for a borrower to give back
++	 * CPU 0 (lent; forwarded: IPIs that sent them to it instead), or
++	 * for CPU 0's own thread to turn interrupts on (off) -- and how
++	 * long, from their arrival to their handler
++	 */
++	{
++		unsigned long lent, fwd, off;
++		unsigned long long lmax, ltotal, omax;
++
++		os_irq_wait_stats(&lent, &fwd, &lmax, &ltotal, &off, &omax);
++		seq_printf(m, "%ssigio lent %lu forwarded %lu max_us %llu total_us %llu "
++			   "off %lu max_us %llu forward %d\n", prefix, lent, fwd,
++			   lmax / 1000, ltotal / 1000, off, omax / 1000, cohost_irq_forward);
++	}
+ }
+ 
+ /*
+diff --git a/arch/um/kernel/smp.c b/arch/um/kernel/smp.c
+--- a/arch/um/kernel/smp.c
++++ b/arch/um/kernel/smp.c
+@@ -29,6 +29,7 @@
+ 	UML_IPI_CALL,
+ 	UML_IPI_STOP,
+ };
++static_assert(UML_IPI_STOP < UML_IPI_IRQ);	/* <smp.h> */
+ 
+ void arch_smp_send_reschedule(int cpu)
+ {
+@@ -91,6 +92,11 @@
+ 			pause();
+ 		break;
+ 
++	case UML_IPI_IRQ:
++		/* 0055: device IRQs that came while this borrower held CPU 0 */
++		os_irq_forwarded(regs);
++		break;
++
+ 	default:
+ 		pr_err("CPU#%d received unknown IPI (vector=%d)!\n", cpu, vector);
+ 		break;
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -276,6 +276,8 @@
+ 	while (!__atomic_load_n(&spawner_tid, __ATOMIC_ACQUIRE))
+ 		syscall(__NR_sched_yield);
+ 	spawner_up = 1;
++	/* 0055: from here on CPU 0 can be lent: time and forward IRQ signals */
++	__atomic_store_n(&cohost_irq_watch, 1, __ATOMIC_RELEASE);
+ 	return 0;
+ }
+ 
+@@ -1468,6 +1470,12 @@
+ 	}
+ }
+ 
++/* 0055: a borrower holds cpu (its kernel-process thread is parked) */
++int os_cohost_cpu_lent(int cpu)
++{
++	return __atomic_load_n(&cpu_holder[cpu], __ATOMIC_SEQ_CST) != NULL;
++}
++
+ static void cohost_hand(struct os_cohost_home *to, void *resume, int cpu)
+ {
+ 	to->resume = resume;
+diff --git a/arch/um/os-Linux/signal.c b/arch/um/os-Linux/signal.c
+--- a/arch/um/os-Linux/signal.c
++++ b/arch/um/os-Linux/signal.c
+@@ -23,6 +23,7 @@
+ #include <sys/syscall.h>
+ #include <unistd.h>
+ #include <timetravel.h>
++#include <smp.h>
+ #include "internal.h"
+ 
+ void (*sig_info[NSIG])(int, struct siginfo *, struct uml_pt_regs *, void *mc) = {
+@@ -85,6 +86,135 @@
+ static __thread unsigned int signals_pending;
+ static __thread unsigned int signals_active;
+ 
++/*
++ * 0055: SIGIO (and, with SECCOMP stubs, SIGCHLD) reach only the kernel
++ * process's main thread, CPU 0's: the other CPU threads block them, and
++ * borrowers are never the owner (os_set_fd_async()). While a borrower
++ * holds CPU 0 that thread is parked with interrupts off, and the signal
++ * used to wait there until CPU 0 came back to it -- which a co-hosted
++ * task spinning in guest code may not give up for a long time, since the
++ * reader the interrupt would wake is not runnable to preempt it. So such
++ * a signal goes to whoever holds CPU 0: a bit in lent_irqs and an IPI.
++ * The holder runs the handler there (os_irq_forwarded(); the epoll fd and
++ * every device fd are its own too since 0052). Only CPU 0's holder drains
++ * the word, so the handlers still run one at a time, on CPU 0.
++ *
++ * cohost_irq_forward=0 keeps the old wait, to measure it. The waits are
++ * counted in /proc/cohost ("sigio"): from the signal's arrival to its
++ * handler, for those that found CPU 0 lent and for those that found its
++ * own thread with interrupts off. Only while co-hosting is up: the clock
++ * read costs a host call per deferred signal.
++ */
++int cohost_irq_forward = 1;
++int cohost_irq_watch;			/* set when the spawner starts */
++static unsigned int lent_irqs;		/* SIGIO_MASK | SIGCHLD_MASK, for CPU 0's holder */
++static unsigned long long lent_since;	/* when the first of them came */
++static struct irq_wait {
++	unsigned long n;
++	unsigned long long max_ns, total_ns;
++} wait_lent, wait_off;
++static unsigned long irq_forwards;	/* IPIs sent for them */
++static __thread unsigned long long defer_since;	/* signals_pending's first IRQ bit */
++static __thread int defer_lent;			/* ... came while CPU 0 was lent */
++
++/* a raw clock_gettime: a borrower may have no host vDSO mapped */
++static unsigned long long irq_now(void)
++{
++	return os_cohost_now_ns();
++}
++
++static void irq_waited(struct irq_wait *w, unsigned long long since)
++{
++	unsigned long long d, now = irq_now(), max;
++
++	d = now > since ? now - since : 0;
++	__atomic_add_fetch(&w->n, 1, __ATOMIC_RELAXED);
++	__atomic_add_fetch(&w->total_ns, d, __ATOMIC_RELAXED);
++	max = __atomic_load_n(&w->max_ns, __ATOMIC_RELAXED);
++	while (d > max && !__atomic_compare_exchange_n(&w->max_ns, &max, d, 0,
++						       __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++		;
++}
++
++void os_irq_wait_stats(unsigned long *lent, unsigned long *forwards,
++		       unsigned long long *lent_max_ns, unsigned long long *lent_total_ns,
++		       unsigned long *off, unsigned long long *off_max_ns)
++{
++	*lent = __atomic_load_n(&wait_lent.n, __ATOMIC_RELAXED);
++	*forwards = __atomic_load_n(&irq_forwards, __ATOMIC_RELAXED);
++	*lent_max_ns = __atomic_load_n(&wait_lent.max_ns, __ATOMIC_RELAXED);
++	*lent_total_ns = __atomic_load_n(&wait_lent.total_ns, __ATOMIC_RELAXED);
++	*off = __atomic_load_n(&wait_off.n, __ATOMIC_RELAXED);
++	*off_max_ns = __atomic_load_n(&wait_off.max_ns, __ATOMIC_RELAXED);
++}
++
++/*
++ * An IRQ signal that found interrupts off here: handled when they go on
++ * (unblock_signals()), or, on the main thread while a borrower holds
++ * CPU 0, by that borrower.
++ */
++static void irq_defer(unsigned int bit)
++{
++	int lent = 0;
++
++	if (__atomic_load_n(&cohost_irq_watch, __ATOMIC_RELAXED) &&
++	    !os_cohost_is_borrower() && os_cohost_cpu_lent(0)) {
++		lent = 1;
++#if IS_ENABLED(CONFIG_SMP)
++		if (cohost_irq_forward) {
++			/*
++			 * The time first, then the bit: a holder that takes
++			 * the bit finds the time that goes with it (at worst
++			 * a later one, if it took an earlier batch meanwhile).
++			 */
++			if (!__atomic_load_n(&lent_irqs, __ATOMIC_ACQUIRE))
++				__atomic_store_n(&lent_since, irq_now(), __ATOMIC_RELAXED);
++			if (__atomic_fetch_or(&lent_irqs, bit, __ATOMIC_ACQ_REL))
++				return;		/* the IPI for them is on its way */
++			__atomic_add_fetch(&irq_forwards, 1, __ATOMIC_RELAXED);
++			if (!os_send_ipi(0, UML_IPI_IRQ))
++				return;
++			/* no holder to signal: they wait here, as before */
++			bit = __atomic_exchange_n(&lent_irqs, 0, __ATOMIC_ACQ_REL);
++			if (!bit)
++				return;
++		}
++#endif
++	}
++	if (__atomic_load_n(&cohost_irq_watch, __ATOMIC_RELAXED) &&
++	    !(signals_pending & (SIGIO_MASK | SIGCHLD_MASK))) {
++		defer_since = irq_now();
++		defer_lent = lent;
++	} else if (lent) {
++		defer_lent = 1;
++	}
++	signals_pending |= bit;
++}
++
++/* unblock_signals() is about to run the IRQ signals deferred here */
++static void irq_deferred_done(void)
++{
++	if (!defer_since)
++		return;
++	irq_waited(defer_lent ? &wait_lent : &wait_off, defer_since);
++	defer_since = 0;
++	defer_lent = 0;
++}
++
++/* CPU 0's holder, in its IPI handler: the IRQ signals that waited for it */
++void os_irq_forwarded(struct uml_pt_regs *regs)
++{
++	unsigned int m = __atomic_exchange_n(&lent_irqs, 0, __ATOMIC_ACQ_REL);
++
++	if (!m)
++		return;
++	irq_waited(&wait_lent, __atomic_load_n(&lent_since, __ATOMIC_RELAXED));
++	if (m & SIGIO_MASK)
++		sigio_handler(SIGIO, NULL, regs, NULL);
++	if (m & SIGCHLD_MASK)
++		sigchld_handler(SIGCHLD, NULL, regs, NULL);
++}
++
+ static void sig_handler(int sig, struct siginfo *si, mcontext_t *mc)
+ {
+ 	int enabled = signals_enabled;
+@@ -112,12 +242,12 @@
+ 		if (time_travel_mode == TT_MODE_EXTERNAL)
+ 			sigio_run_timetravel_handlers();
+ 		else
+-			signals_pending |= SIGIO_MASK;
++			irq_defer(SIGIO_MASK);
+ 		return;
+ 	}
+ 
+ 	if (!enabled && (sig == SIGCHLD)) {
+-		signals_pending |= SIGCHLD_MASK;
++		irq_defer(SIGCHLD_MASK);
+ 		return;
+ 	}
+ 
+@@ -390,6 +520,8 @@
+ 		 */
+ 		__block_signals();
+ 		um_trace_signals_off();
++		if (save_pending & (SIGIO_MASK | SIGCHLD_MASK))
++			irq_deferred_done();
+ 
+ 		/*
+ 		 * Deal with SIGIO first because the alarm handler might
+@@ -435,6 +567,8 @@
+ 	signals_enabled = 0;
+ 	signals_pending = 0;
+ 	signals_active = 0;
++	defer_since = 0;
++	defer_lent = 0;
+ }
+ 
+ int um_set_signals(int enable)

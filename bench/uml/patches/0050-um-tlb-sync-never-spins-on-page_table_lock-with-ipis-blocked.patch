@@ -1,0 +1,145 @@
+Subject: [PATCH] um: tlb sync never spins on page_table_lock with IPIs blocked
+
+A CPU that synced a co-hosted mm waited for its page_table_lock with
+interrupts off (C3 critic#0, the verified claim 'ipi-ptl'). In UML that
+means IPI_SIGNAL blocked in the host, and the lock's holder may be
+waiting for exactly that IPI: reclaim, another process's
+process_madvise(MADV_PAGEOUT), or a copy-on-write broken from outside
+(process_vm_writev, ptrace, /proc/pid/mem) clears the PTE under the PTE
+lock -- page_table_lock on UML -- and um_cohost_flush_user() then waits
+in smp_call_function() for every other CPU. Every co-hosted return to
+user mode syncs its mm, so the two CPUs met at once: the new pageout
+test hung on its first boot, the 0045 watchdog showing the home's thread
+in __um_tlb_sync()'s spin_lock_irqsave and the other process's in
+smp_call_function() under try_to_unmap_one().
+
+- __um_tlb_sync() takes a user mm's page_table_lock with a trylock loop
+  that turns interrupts back on between attempts, so a queued IPI runs
+  while it waits. Once taken, the lock is still held with interrupts off
+  as before. init_mm keeps the plain wait: it is synced from kernel
+  faults with interrupts off, and no shootdown waits under its lock.
+  sync_tlb_lock is unchanged. A caller that syncs a user mm with
+  interrupts already off would still spin as before: none does, and
+  WARN_ON_ONCE(irqs_disabled()) names the first that would.
+- The irqs-off path of um_cohost_flush_user(), which drops the shootdown
+  (counted in /proc/cohost as irqoff), now says so once with a stack
+  (WARN_ONCE), so the first boot that reaches it names the caller. The
+  real fix for that path is 0057.
+- cohost_shoot_delay_us=N (off by default) holds every shootdown from
+  elsewhere N microseconds before its IPI, with the caller's PTE lock
+  held, to widen the window for tests.
+
+Test (android/cohost/cohost-hello.c, "pageout"): P and Q are co-hosted
+children. A: P maps a 64-page memfd MAP_SHARED and one thread of P loops
+on getppid() and writes to the pages; Q loops on pidfd_open(P) and
+process_madvise(MADV_PAGEOUT) over them. B: P (one thread) forks each
+round, so its pages are copy-on-write, and spins on getppid() and reads
+while Q process_vm_writev()s all of them; P must then read Q's values
+and the child its own. Before this patch: hung at once (cohost_test=20
+and R1, 2 CPUs). After: no hang, data right, P's CPU shot.
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -285,14 +285,13 @@
+ 	}
+ }
+ 
+-static int __um_tlb_sync(struct mm_struct *mm)
++static int __um_tlb_sync_locked(struct mm_struct *mm)
+ {
+ 	pgd_t *pgd;
+ 	struct vm_ops ops;
+ 	unsigned long addr, next;
+ 	int ret = 0;
+ 
+-	guard(spinlock_irqsave)(&mm->page_table_lock);
+ 	guard(spinlock_irqsave)(&mm->context.sync_tlb_lock);
+ 
+ 	/* C2.3: only its own process syncs a co-hosted mm: that is its home */
+@@ -346,6 +345,48 @@
+ }
+ 
+ /*
++ * 0050: never wait for a user mm's page_table_lock with interrupts off.
++ * Its holder may be shooting down a page of that mm: reclaim, another
++ * process's process_madvise(MADV_PAGEOUT), a copy-on-write broken by
++ * process_vm_writev() or ptrace -- all clear the PTE under the PTE lock,
++ * which on UML is page_table_lock, and um_cohost_flush_user() then waits
++ * in smp_call_function() for every other CPU. In UML interrupts off means
++ * IPI_SIGNAL blocked in the host, so a CPU that spins here with them off
++ * never takes that IPI, and the two wait for each other for good. Every
++ * co-hosted return to user mode syncs its mm, so that is no corner case:
++ * the 0050 pageout test hung on its first boot.
++ *
++ * So wait with interrupts on and turn them off only to try: a queued IPI
++ * runs in between. Once taken, the lock is held with interrupts off, as
++ * before (a tick must not park this host thread holding it). The callers
++ * sync user mms with interrupts on; one that had them off would spin as
++ * it always did, so it is named the first time (the restore in the loop
++ * only puts back what it had). init_mm keeps the plain wait: it is synced
++ * from kernel faults with interrupts off, and no shootdown waits under
++ * its lock.
++ */
++static int __um_tlb_sync(struct mm_struct *mm)
++{
++	unsigned long flags;
++	int ret;
++
++	if (mm == &init_mm) {
++		guard(spinlock_irqsave)(&mm->page_table_lock);
++		return __um_tlb_sync_locked(mm);
++	}
++	WARN_ON_ONCE(irqs_disabled());
++	local_irq_save(flags);
++	while (!spin_trylock(&mm->page_table_lock)) {
++		local_irq_restore(flags);
++		cpu_relax();
++		local_irq_save(flags);
++	}
++	ret = __um_tlb_sync_locked(mm);
++	spin_unlock_irqrestore(&mm->page_table_lock, flags);
++	return ret;
++}
++
++/*
+  * Co-hosted mode maps kernel vmalloc pages on first touch, so syncing
+  * init_mm can itself fault -- on a page of this task's own stack not
+  * mapped here yet, say -- with init_mm's page_table_lock held. segv()
+@@ -423,6 +464,15 @@
+  */
+ unsigned long um_user_drops, um_user_shootdowns, um_user_shot, um_user_shoot_irqoff;
+ 
++/*
++ * 0050: cohost_shoot_delay_us=N holds every shootdown from elsewhere N
++ * microseconds before the IPI -- with the caller's PTE lock held, as a
++ * rule -- so a test widens the window __um_tlb_sync() must survive
++ * instead of waiting for it. Off by default.
++ */
++static unsigned int cohost_shoot_delay_us;
++core_param(cohost_shoot_delay_us, cohost_shoot_delay_us, uint, 0444);
++
+ struct user_shoot {
+ 	struct mm_struct *mm;
+ 	unsigned long start, end;
+@@ -458,8 +508,21 @@
+ 	}
+ 	if (irqs_disabled()) {
+ 		um_user_shoot_irqoff++;
++		/*
++		 * The home keeps the old mapping until it next syncs: name the
++		 * first caller that gets here, for 0057 (a shootdown that needs
++		 * no IPI) to know how urgent it is.
++		 */
++		WARN_ONCE(1, "cohost: user shootdown %lx-%lx with irqs off dropped\n",
++			  s.start, s.end);
+ 		return;
+ 	}
+ 	um_user_shootdowns++;
++	if (cohost_shoot_delay_us) {
++		long long until = os_nsecs() + cohost_shoot_delay_us * 1000LL;
++
++		while (os_nsecs() < until)
++			cpu_relax();
++	}
+ 	smp_call_function(user_shoot, &s, 1);
+ }

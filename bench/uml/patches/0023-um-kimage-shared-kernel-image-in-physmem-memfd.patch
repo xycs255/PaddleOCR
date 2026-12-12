@@ -1,0 +1,204 @@
+diff --git a/arch/um/include/shared/mem_user.h b/arch/um/include/shared/mem_user.h
+index 8a5b72872..4735196d7 100644
+--- a/arch/um/include/shared/mem_user.h
++++ b/arch/um/include/shared/mem_user.h
+@@ -34,6 +34,7 @@
+ 
+ #define ROUND_4M(n) ((((unsigned long) (n)) + (1 << 22)) & ~((1 << 22) - 1))
+ 
++extern void kimage_share(unsigned long start, unsigned long long len);
+ extern void setup_physmem(unsigned long start, unsigned long usable,
+ 			  unsigned long len);
+ extern void map_memory(unsigned long virt, unsigned long phys,
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 24b56cde2..826cf9fff 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -209,6 +209,8 @@ extern int os_map_memory(void *virt, int fd, unsigned long long off,
+ extern int os_protect_memory(void *addr, unsigned long len,
+ 			     int r, int w, int x);
+ extern int os_unmap_memory(void *addr, int len);
++extern int os_share_image(unsigned long start, unsigned long len, int fd);
++extern int os_share_image_check(volatile unsigned long *word);
+ extern int os_drop_memory(void *addr, int length);
+ extern int can_drop_memory(void);
+ 
+diff --git a/arch/um/kernel/physmem.c b/arch/um/kernel/physmem.c
+index d703a6ec3..235e6089a 100644
+--- a/arch/um/kernel/physmem.c
++++ b/arch/um/kernel/physmem.c
+@@ -18,6 +18,58 @@
+ 
+ static int physmem_fd = -1;
+ 
++/*
++ * kimage=shared: the kernel image lives in the physmem file, mapped
++ * MAP_SHARED over itself (os_share_image()). Groundwork for the co-hosted
++ * mode, where every guest host process maps the same kernel; on its own it
++ * changes nothing the guest can see. Off by default: host tools such as
++ * Android's debuggerd find symbols through the executable's file mapping,
++ * which this replaces with an anonymous memfd.
++ */
++static bool kimage_shared;
++static unsigned long kimage_probe;
++
++static int __init kimage_setup(char *line, int *add)
++{
++	*add = 0;
++	if (!strcmp(line, "shared"))
++		kimage_shared = true;
++	else if (strcmp(line, "private"))
++		os_warn("kimage=%s: expected shared or private\n", line);
++	return 0;
++}
++__uml_setup("kimage=", kimage_setup,
++"kimage=<private|shared>\n"
++"    shared: copy the kernel image into the physmem memfd and map it back\n"
++"    MAP_SHARED at the same address, so other host processes can map the\n"
++"    same kernel (co-hosted mode groundwork). Default: private.\n\n");
++
++/*
++ * Called from linux_main() on the host stack, before anything runs on
++ * init_task's stack inside the image; see os_share_image() for why that
++ * matters. Creates the physmem file early, which setup_physmem() reuses.
++ */
++void __init kimage_share(unsigned long start, unsigned long long len)
++{
++	unsigned long end = PAGE_ALIGN((unsigned long) &_end);
++	int err;
++
++	if (!kimage_shared)
++		return;
++
++	physmem_fd = create_mem_file(len);
++	err = os_share_image(start, end - start, physmem_fd);
++	if (err) {
++		os_warn("kimage=shared: remapping the image failed, errno = %d\n",
++			-err);
++		exit(1);
++	}
++	err = os_share_image_check(&kimage_probe);
++	os_info("Kernel image shared: %lu KiB in the physmem file, "
++		"cross-process check %s (%d)\n", (end - start) >> 10,
++		err ? "FAILED" : "ok", err);
++}
++
+ /* Changed during early boot */
+ unsigned long high_physmem;
+ EXPORT_SYMBOL(high_physmem);
+@@ -72,7 +124,8 @@ void __init setup_physmem(unsigned long start, unsigned long reserve_end,
+ 		exit(1);
+ 	}
+ 
+-	physmem_fd = create_mem_file(len);
++	if (physmem_fd < 0)
++		physmem_fd = create_mem_file(len);
+ 
+ 	err = os_map_memory((void *) reserve_end, physmem_fd, reserve,
+ 			    map_size, 1, 1, 1);
+diff --git a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
+index 29f7632ff..a56186a28 100644
+--- a/arch/um/kernel/um_arch.c
++++ b/arch/um/kernel/um_arch.c
+@@ -476,6 +476,9 @@ int __init linux_main(int argc, char **argv, char **envp)
+ 
+ 	high_physmem = uml_physmem + physmem_size;
+ 
++	/* Still on the host stack: the image can be moved now (kimage=shared). */
++	kimage_share(uml_physmem, physmem_size);
++
+ 	start_vm = VMALLOC_START;
+ 
+ 	virtmem_size = physmem_size;
+diff --git a/arch/um/os-Linux/mem.c b/arch/um/os-Linux/mem.c
+index aab9a8a47..15d4fecdc 100644
+--- a/arch/um/os-Linux/mem.c
++++ b/arch/um/os-Linux/mem.c
+@@ -13,6 +13,8 @@
+ #include <sys/stat.h>
+ #include <sys/mman.h>
+ #include <sys/vfs.h>
++#include <sys/wait.h>
++#include <sys/syscall.h>
+ #include <linux/magic.h>
+ #include <init.h>
+ #include <kern_util.h>
+@@ -237,6 +239,78 @@ int __init create_mem_file(unsigned long long len)
+ 	return fd;
+ }
+ 
++/*
++ * kimage=shared (arch/um/kernel/physmem.c): put the kernel image -- text,
++ * data and bss -- into the physmem file and map it back over itself,
++ * MAP_SHARED, at the same address. Afterwards every host process that maps
++ * the physmem file at the same place sees one and the same kernel, which is
++ * what the co-hosted mode needs (android/docs/cohost.md, section 2).
++ *
++ * The image is copied with pwrite() and then replaced in one mmap(). The
++ * contents must not change in between, or the change is lost: this runs
++ * from linux_main(), on the host's own stack -- not on init_task's, which
++ * lives in the image's data -- with a single host thread and no timers yet.
++ * Success paths of pwrite() and mmap() write no globals, so nothing in the
++ * image moves. The instructions executing it are in the image too; they are
++ * replaced by identical bytes, so execution continues undisturbed.
++ *
++ * A page the host has not mapped (padding between segments) makes pwrite()
++ * stop short or fail with EFAULT; it is left as zeros in the file.
++ */
++int __init os_share_image(unsigned long start, unsigned long len, int fd)
++{
++	unsigned long page = UM_KERN_PAGE_SIZE, off = 0;
++	ssize_t n;
++	void *p;
++
++	while (off < len) {
++		n = pwrite(fd, (void *) (start + off), len - off, off);
++		if (n > 0)
++			off += n;
++		else if (n < 0 && errno == EINTR)
++			continue;
++		else if (n < 0 && errno == EFAULT)
++			off = (off + page) & ~(page - 1);
++		else
++			return n < 0 ? -errno : -EIO;
++	}
++
++	p = mmap((void *) start, len, PROT_READ | PROT_WRITE | PROT_EXEC,
++		 MAP_SHARED | MAP_FIXED, fd, 0);
++	if (p == MAP_FAILED)
++		return -errno;
++	return 0;
++}
++
++/*
++ * Proof that the sharing is real: a second host process -- an ordinary
++ * fork, no CLONE_VM, like a co-hosted guest process -- writes a word of the
++ * kernel's bss, and this process must see it. With the private image the
++ * child's write lands on its own copy-on-write page and this returns -1.
++ *
++ * Raw clone without an exit signal: no SIGCHLD reaches the kernel's
++ * handlers, and the child runs nothing but one store and exit_group.
++ */
++int __init os_share_image_check(volatile unsigned long *word)
++{
++	long pid;
++	int status, ok;
++
++	*word = 0;
++	pid = syscall(__NR_clone, 0UL, 0UL, 0UL, 0UL, 0UL);
++	if (pid < 0)
++		return -errno;
++	if (pid == 0) {
++		*word = 0x5ead;
++		syscall(__NR_exit_group, 0);
++	}
++	if (waitpid(pid, &status, __WALL) < 0)
++		return -errno;
++	ok = *word == 0x5ead;
++	*word = 0;
++	return ok ? 0 : -1;
++}
++
+ void __init check_tmpexec(void)
+ {
+ 	void *addr;

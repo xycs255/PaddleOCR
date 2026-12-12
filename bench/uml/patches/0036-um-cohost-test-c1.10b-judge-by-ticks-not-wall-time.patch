@@ -1,0 +1,31 @@
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -1463,12 +1463,25 @@
+ 		"hand the CPU to the kernel process and back)\n", t->switches);
+ 	if (t->marks == 2) {
+ 		unsigned long runs = t->mark_rival[1] - t->mark_rival[0];
++		unsigned long irqs = t->mark_irqs[1] - t->mark_irqs[0];
++		/*
++		 * What is being tested is that the spinning borrower can be
++		 * preempted at all, so any run of the rival proves it. The
++		 * count only says how much CPU the guest got: on a busy host
++		 * the 30 ms of wall time can be a handful of ticks (seen: 6
++		 * interrupts, 3 runs, while the host was compiling). Only no
++		 * run at all, with enough ticks that the rival should have
++		 * had several turns, is a failure.
++		 */
++		const char *verdict = runs >= 5 ? "preempted, ok" :
++				      runs ? "preempted, ok (few ticks: host busy)" :
++				      irqs < 5 ? "too few ticks to tell" : "WRONG";
+ 
+ 		pr_info("cohost_test:   C1.10b: guest spun %llu ms without a syscall: %lu interrupts "
+ 			"in guest code, %lu cross-process switches, a kernel thread bound to the "
+ 			"same CPU ran %lu times meanwhile (%s)\n",
+-			(t->mark_ns[1] - t->mark_ns[0]) / 1000000, t->mark_irqs[1] - t->mark_irqs[0],
+-			t->mark_sw[1] - t->mark_sw[0], runs, runs >= 5 ? "preempted, ok" : "WRONG");
++			(t->mark_ns[1] - t->mark_ns[0]) / 1000000, irqs,
++			t->mark_sw[1] - t->mark_sw[0], runs, verdict);
+ 	}
+ 	pr_info("cohost_test:   C1.10b: %lu interrupts in guest code in all; vmalloc shootdowns "
+ 		"while it ran: %lu (%lu reached the borrower); %lu checks of a buffer another "

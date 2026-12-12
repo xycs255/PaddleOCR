@@ -1,0 +1,950 @@
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+index d8e3ebaff..eef62d486 100644
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -48,13 +48,13 @@ static inline void flush_tlb_range(struct vm_area_struct *vma,
+ 	um_tlb_mark_sync(vma->vm_mm, start, end);
+ }
+ 
++extern void um_flush_tlb_kernel_range(unsigned long start, unsigned long end);
++extern unsigned long um_kvm_shootdowns, um_kvm_shot_borrower;
++
+ static inline void flush_tlb_kernel_range(unsigned long start,
+ 					  unsigned long end)
+ {
+-	um_tlb_mark_sync(&init_mm, start, end);
+-
+-	/* Kernel needs to be synced immediately */
+-	um_tlb_sync(&init_mm);
++	um_flush_tlb_kernel_range(start, end);
+ }
+ 
+ #endif
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 4dfeae486..ebf35a42b 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -241,7 +241,8 @@ extern int os_cohost_exec_setup(unsigned long guest_top,
+ 				struct uml_pt_regs *(*regs)(void),
+ 				void (*syscall_fn)(struct uml_pt_regs *r),
+ 				int (*fault)(unsigned long addr, unsigned long ip, int is_write),
+-				int (*kfault)(unsigned long addr, unsigned long ip));
++				int (*kfault)(unsigned long addr, unsigned long ip),
++				void (*user_exit)(struct uml_pt_regs *r));
+ extern long os_cohost_run_guest(void);
+ extern void os_cohost_leave(long code) __attribute__((noreturn));
+ extern unsigned long os_cohost_faults(void);
+@@ -264,13 +265,23 @@ struct os_cohost_home {
+ 	volatile int wake;
+ 	int cpu;
+ 	void *resume;		/* jmp_buf * to continue at */
++	int pid, tid;		/* borrowers: its host thread, for IPIs */
+ };
+ extern struct os_cohost_home *os_cohost_self(void);
+ extern void os_cohost_switch(void *me, struct os_cohost_home *to, void *you,
+ 			     int cpu, int dead);
+ extern int os_cohost_lend_home(int cpu, void *stack_top, int (*fn)(void *), void *arg,
+ 			       struct os_cohost_home *home, int *host_pid);
+-extern void os_cohost_defer_timer(int cpu, int kind, unsigned long long nsecs);
++/* C1.10b: the CPU's timer moves with the CPU; IPIs go to its holder */
++extern int os_cohost_timer_set(unsigned long long value, unsigned long long interval);
++extern void os_timer_hand_off(int cpu, unsigned long long *at,
++			      unsigned long long *interval);
++extern void os_timer_take(int cpu, unsigned long long value, unsigned long long interval);
++extern void os_cohost_holder(int cpu, int *pid, int *tid);
++extern void os_ipi_recheck(int cpu);
++extern int os_alarm_take_pending(void);
++extern unsigned long os_cohost_kvm_logged(void);
++extern unsigned long os_cohost_irqs(void);
+ extern unsigned long os_cohost_switches(void);
+ /* kernel vmalloc space is mapped per host process */
+ extern int os_cohost_kvm_tracking(void);
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+index f5f91d7eb..8418548e1 100644
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -37,6 +37,10 @@
+ #include <linux/file.h>
+ #include <linux/fs.h>
+ #include <asm/tlbflush.h>
++#include <linux/vmalloc.h>
++#include <linux/delay.h>
++#include <linux/spinlock.h>
++#include <linux/cpumask.h>
+ #include <asm/sections.h>
+ #include <asm/syscall.h>
+ #include <asm/unistd.h>
+@@ -846,10 +850,96 @@ struct cx {
+ 	unsigned long switches;
+ 	char out[512];			/* what it wrote to fd 1/2 */
+ 	int out_len;
++	/* C1.10b: the guest marks its CPU-bound stretch with two getppid() */
++	int marks;
++	unsigned long mark_rival[2], mark_sw[2], mark_irqs[2];
++	unsigned long long mark_ns[2];
++	unsigned long irqs, shoot0, shot0;
+ };
+ 
+ static struct cx *cx_cur;
+ 
++/*
++ * C1.10b checks. A kernel thread bound to the guest's CPU sleeps ~1 ms at
++ * a time: it can only run while the guest spins if the borrower is
++ * preempted. With more CPUs, another kernel thread keeps reallocating a
++ * vmalloc buffer (stamped with a generation number) and forcing the lazy
++ * purge, so its range is unmapped and reused over and over; the borrower
++ * reads it at every syscall and interrupt exit. A stale mapping in the
++ * borrower would show an old generation.
++ */
++static unsigned long cx_rival_runs;
++static DEFINE_SPINLOCK(cx_buf_lock);
++static u32 *cx_buf, cx_buf_gen;
++static unsigned long cx_buf_checks, cx_buf_stale, cx_buf_rounds;
++#define CX_BUF_SIZE	(4 * PAGE_SIZE)
++
++static int cx_rival(void *unused)
++{
++	while (!kthread_should_stop()) {
++		usleep_range(1000, 1200);
++		cx_rival_runs++;
++	}
++	return 0;
++}
++
++static int cx_vmalloc_stress(void *unused)
++{
++	u32 gen = 0, *p, *old;
++	int i;
++
++	while (!kthread_should_stop()) {
++		p = vmalloc(CX_BUF_SIZE);
++		if (p) {
++			gen++;
++			for (i = 0; i < CX_BUF_SIZE / 4; i += PAGE_SIZE / 4)
++				p[i] = gen;
++			spin_lock_irq(&cx_buf_lock);
++			old = cx_buf;
++			cx_buf = p;
++			cx_buf_gen = gen;
++			spin_unlock_irq(&cx_buf_lock);
++			vfree(old);
++		}
++		if (!(gen % 4))
++			vm_unmap_aliases();	/* purge now: unmap, flush, reuse */
++		usleep_range(200, 400);
++	}
++	spin_lock_irq(&cx_buf_lock);
++	old = cx_buf;
++	cx_buf = NULL;
++	spin_unlock_irq(&cx_buf_lock);
++	vfree(old);
++	cx_buf_rounds = gen;
++	return 0;
++}
++
++static void cx_check_buf(void)
++{
++	unsigned long flags;
++	int i;
++
++	spin_lock_irqsave(&cx_buf_lock, flags);
++	if (cx_buf) {
++		for (i = 0; i < CX_BUF_SIZE / 4; i += PAGE_SIZE / 4)
++			if (READ_ONCE(cx_buf[i]) != cx_buf_gen) {
++				cx_buf_stale++;
++				break;
++			}
++		cx_buf_checks++;
++	}
++	spin_unlock_irqrestore(&cx_buf_lock, flags);
++}
++
++/* Back to the guest: what UML's userspace loop does after a syscall or
++ * an interrupt (reschedule, signals), then the mm into this process. */
++static void cohost_exec_user_exit(struct uml_pt_regs *r)
++{
++	cx_check_buf();
++	interrupt_end();
++	um_tlb_sync(current->mm);
++}
++
+ static void cohost_exec_syscall(struct uml_pt_regs *r)
+ {
+ 	struct pt_regs *regs = container_of(r, struct pt_regs, regs);
+@@ -859,6 +949,15 @@ static void cohost_exec_syscall(struct uml_pt_regs *r)
+ 	CXT("cx sys", nr, r->gp[HOST_PC]);
+ 	if (nr == __NR_exit_group || nr == __NR_exit)
+ 		os_cohost_leave(r->gp[HOST_X0] & 0xff);
++	if (nr == __NR_getppid && cx_cur->marks < 2) {
++		struct cx *t = cx_cur;
++
++		t->mark_rival[t->marks] = READ_ONCE(cx_rival_runs);
++		t->mark_sw[t->marks] = os_cohost_switches();
++		t->mark_irqs[t->marks] = os_cohost_irqs();
++		t->mark_ns[t->marks] = os_cohost_now_ns();
++		t->marks++;
++	}
+ 	/*
+ 	 * cohost_exec=1: no fds exist this early in boot, so fd 1 and 2 are
+ 	 * copied out here. cohost_exec=2 gives the program a real file
+@@ -880,11 +979,8 @@ static void cohost_exec_syscall(struct uml_pt_regs *r)
+ 	handle_syscall(r);
+ 	if (test_thread_flag(TIF_NEED_RESCHED))
+ 		cx_cur->resched++;
+-	um_tlb_sync(current->mm);
+-	if (test_thread_flag(TIF_SIGPENDING) || test_thread_flag(TIF_NOTIFY_SIGNAL)) {
+-		do_signal(regs);
+-		um_tlb_sync(current->mm);
+-	}
++	(void) regs;
++	cohost_exec_user_exit(r);
+ }
+ 
+ static int cohost_exec_fault(unsigned long addr, unsigned long ip, int is_write)
+@@ -931,7 +1027,8 @@ static int borrowed_exec(void *p)
+ 	os_cohost_set_entry_stack(page_address(t->entry), PAGE_SIZE << CX_ENTRY_ORDER);
+ 	t->setup_err = os_cohost_exec_setup((unsigned long) __binary_start,
+ 					    cohost_entry_regs, cohost_exec_syscall,
+-					    cohost_exec_fault, cohost_exec_kfault);
++					    cohost_exec_fault, cohost_exec_kfault,
++					    cohost_exec_user_exit);
+ 	if (t->setup_err)
+ 		goto out;
+ 	mmap_read_lock(t->mm);
+@@ -946,6 +1043,7 @@ static int borrowed_exec(void *p)
+ 	t->switches = os_cohost_switches();
+ 	t->leave = os_cohost_run_guest();
+ 	t->switches = os_cohost_switches() - t->switches;
++	t->irqs = os_cohost_irqs();
+ 	CXT("cx left", t->leave, 0);
+ 	t->ns = os_cohost_now_ns() - t0;
+ 	t->faults = os_cohost_faults();
+@@ -960,8 +1058,9 @@ static int cohost_exec_thread(void *p)
+ 	static const char *const argv[] = { CX_PATH, "co-hosted", NULL };
+ 	static const char *const envp[] = { "HOME=/", "COHOST=1", NULL };
+ 	struct cx *t = p;
++	struct task_struct *rival = NULL, *stress = NULL;
+ 	unsigned long flags;
+-	int host_pid, err;
++	int host_pid, err, cpu, other;
+ 
+ 	CXT("cx thread", 0, 0);
+ 	if (cohost_exec_on == 2) {
+@@ -988,6 +1087,28 @@ static int cohost_exec_thread(void *p)
+ 	t->mm = current->mm;
+ 	t->mm->context.cohost = 1;
+ 	cx_cur = t;
++	/* C1.10b: stay on one CPU, with a rival kernel thread bound to it */
++	cpu = raw_smp_processor_id();
++	set_cpus_allowed_ptr(current, cpumask_of(cpu));
++	rival = kthread_create(cx_rival, NULL, "cohost-rival");
++	if (!IS_ERR(rival)) {
++		kthread_bind(rival, cpu);
++		wake_up_process(rival);
++	} else {
++		rival = NULL;
++	}
++	other = cpumask_any_but(cpu_online_mask, cpu);
++	if (other < nr_cpu_ids) {
++		stress = kthread_create(cx_vmalloc_stress, NULL, "cohost-vstress");
++		if (!IS_ERR(stress)) {
++			kthread_bind(stress, other);
++			wake_up_process(stress);
++		} else {
++			stress = NULL;
++		}
++	}
++	t->shoot0 = um_kvm_shootdowns;
++	t->shot0 = um_kvm_shot_borrower;
+ 	local_irq_save(flags);
+ 	t->cpu = smp_processor_id();
+ 	/*
+@@ -1002,12 +1123,32 @@ static int cohost_exec_thread(void *p)
+ 	current->thread.cohost_home = NULL;
+ 	local_irq_restore(flags);
+ 	CXT("cx lend back", err, t->leave);
++	t->shoot0 = um_kvm_shootdowns - t->shoot0;
++	t->shot0 = um_kvm_shot_borrower - t->shot0;
++	if (stress)
++		kthread_stop(stress);
++	if (rival)
++		kthread_stop(rival);
+ 	pr_info("cohost_test: %s ran co-hosted in host pid %d: exit %ld (%s), %lu syscalls, "
+ 		"%lu page faults (need_resched pending at %lu exits), %llu us, err %d/%d/%d\n",
+ 		CX_PATH, host_pid, t->leave, t->leave == 42 ? "ok" : "WRONG", t->nsys, t->faults,
+ 		t->resched, t->ns / 1000, err, t->setup_err, t->sync_err);
+ 	pr_info("cohost_test:   C1.10: %lu cross-process switches while it ran (blocking syscalls "
+ 		"hand the CPU to the kernel process and back)\n", t->switches);
++	if (t->marks == 2) {
++		unsigned long runs = t->mark_rival[1] - t->mark_rival[0];
++
++		pr_info("cohost_test:   C1.10b: guest spun %llu ms without a syscall: %lu interrupts "
++			"in guest code, %lu cross-process switches, a kernel thread bound to the "
++			"same CPU ran %lu times meanwhile (%s)\n",
++			(t->mark_ns[1] - t->mark_ns[0]) / 1000000, t->mark_irqs[1] - t->mark_irqs[0],
++			t->mark_sw[1] - t->mark_sw[0], runs, runs >= 5 ? "preempted, ok" : "WRONG");
++	}
++	pr_info("cohost_test:   C1.10b: %lu interrupts in guest code in all; vmalloc shootdowns "
++		"while it ran: %lu (%lu reached the borrower); %lu checks of a buffer another "
++		"CPU reallocated %lu times, %lu stale (%s)\n", t->irqs, t->shoot0, t->shot0,
++		cx_buf_checks, cx_buf_rounds, cx_buf_stale,
++		cx_buf_stale ? "WRONG" : (cx_buf_checks ? "ok" : "one CPU: not run"));
+ 	pr_info("cohost_test:   guest stack at %#lx, mmap base %#lx, kernel image from %#lx\n",
+ 		t->mm->start_stack, t->mm->mmap_base, (unsigned long) __binary_start);
+ 	if (t->leave < 0)
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 7bb1db89e..235a2fa99 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -199,6 +199,36 @@ static inline int update_p4d_range(pgd_t *pgd, unsigned long addr,
+ 	return ret;
+ }
+ 
++/*
++ * Co-hosted mode: other host processes may hold CPUs, with kernel vmalloc
++ * pages mapped that this flush just dropped here. Before the range can be
++ * reused, every other CPU drops them too -- whoever runs it: a TLB
++ * shootdown, as other architectures do it with an IPI.
++ */
++unsigned long um_kvm_shootdowns, um_kvm_shot_borrower;
++
++static void kvm_shoot(void *unused)
++{
++	if (os_cohost_is_borrower())
++		um_kvm_shot_borrower++;
++	os_cohost_kvm_catch_up();
++}
++
++void um_flush_tlb_kernel_range(unsigned long start, unsigned long end)
++{
++	unsigned long logged = os_cohost_kvm_logged();
++
++	um_tlb_mark_sync(&init_mm, start, end);
++
++	/* Kernel needs to be synced immediately */
++	um_tlb_sync(&init_mm);
++
++	if (os_cohost_kvm_logged() != logged && !irqs_disabled()) {
++		um_kvm_shootdowns++;
++		smp_call_function(kvm_shoot, NULL, 1);
++	}
++}
++
+ int um_tlb_sync(struct mm_struct *mm)
+ {
+ 	pgd_t *pgd;
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index 1604dde5f..93c0cd623 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -51,6 +51,7 @@
+ #include <sysdep/faultinfo.h>
+ #include <sysdep/ptrace.h>
+ #include <longjmp.h>
++#include "internal.h"
+ 
+ #ifdef __aarch64__
+ /* x0 flags, x1 stack top, x2 tls (unused without CLONE_SETTLS), x3 fn, x4 arg.
+@@ -572,8 +573,30 @@ struct cohost_perproc {
+ 	long leave_code;
+ 	jmp_buf leave;		/* UML's own setjmp: libc's is renamed away */
+ 	sigset_t leave_mask;
++	/* C1.10b: interrupts while the guest runs */
++	int async;
++	void (*user_exit)(struct uml_pt_regs *r);
++	unsigned long irqs;
+ };
+ 
++/*
++ * C1.10b: the CPU's timer (SIGALRM) and IPIs reach a borrower while it
++ * runs guest code. Kernel code in a borrower takes them as the kernel
++ * process does -- UML's own handlers, its soft interrupt flag -- so they
++ * stay unblocked whenever this process runs on its own TLS. The windows
++ * where TLS is the guest's but the code is not (a handler's first and
++ * last instructions) keep them blocked.
++ */
++static void cohost_async(int how)
++{
++	sigset_t set;
++
++	sigemptyset(&set);
++	sigaddset(&set, SIGALRM);
++	sigaddset(&set, IPI_SIGNAL);
++	syscall(__NR_rt_sigprocmask, how, &set, NULL, _NSIG / 8);
++}
++
+ static __attribute__((no_stack_protector)) void
+ cohost_entry_handler(int sig, siginfo_t *si, void *ctx)
+ {
+@@ -588,11 +611,56 @@ cohost_entry_handler(int sig, siginfo_t *si, void *ctx)
+ 	r = pp->regs();
+ 	get_regs_from_mc(r, &uc->uc_mcontext);
+ 	REGS_TLS(r->gp) = guest_tp;
++	if (pp->async)
++		cohost_async(SIG_UNBLOCK);
+ 	pp->syscall(r);
++	if (pp->async)
++		cohost_async(SIG_BLOCK);
++	get_mc_from_regs(r, &uc->uc_mcontext, 0);
++	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
++}
++
++/*
++ * C1.10b: SIGALRM / IPI. On this process's own TLS the interrupted code is
++ * kernel code: UML's handler, as in the kernel process. On the guest's,
++ * it is guest code: switch TLS, take the interrupt with the guest's
++ * registers in the task's pt_regs, then do what UML does on the way back
++ * to user mode (reschedule -- possibly to another host process --,
++ * signals, mm sync) and return into the guest, wherever it now continues.
++ */
++static struct sigaction cohost_chain[_NSIG];
++
++static __attribute__((no_stack_protector)) void
++cohost_async_handler(int sig, siginfo_t *si, void *ctx)
++{
++	struct cohost_perproc *pp = (struct cohost_perproc *) COHOST_PERPROC;
++	ucontext_t *uc = ctx;
++	struct uml_pt_regs *r;
++	unsigned long tp;
++
++	asm volatile("mrs %0, tpidr_el0" : "=r" (tp));
++	if (tp == pp->host_tp) {
++		cohost_chain[sig].sa_sigaction(sig, si, ctx);
++		return;
++	}
++	asm volatile("msr tpidr_el0, %0" : : "r" (pp->host_tp) : "memory");
++	pp->irqs++;
++	r = pp->regs();
++	get_regs_from_mc(r, &uc->uc_mcontext);
++	REGS_TLS(r->gp) = tp;
++	cohost_chain[sig].sa_sigaction(sig, si, ctx);
++	cohost_async(SIG_UNBLOCK);
++	pp->user_exit(r);
++	cohost_async(SIG_BLOCK);
+ 	get_mc_from_regs(r, &uc->uc_mcontext, 0);
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
+ }
+ 
++unsigned long os_cohost_irqs(void)
++{
++	return ((struct cohost_perproc *) COHOST_PERPROC)->irqs;
++}
++
+ /*
+  * C1.10: a task that blocks inside an entry leaves kernel state on this
+  * stack -- an hrtimer, wait queue entries -- that the kernel process and
+@@ -687,9 +755,13 @@ cohost_fault_entry(int sig, siginfo_t *si, void *ctx)
+ 		(UM_ESR_EC(esr) == UM_ESR_EC_DABT_LOW ||
+ 		 UM_ESR_EC(esr) == UM_ESR_EC_DABT_CUR);
+ 	pp->faults++;
++	if (pp->async)
++		cohost_async(SIG_UNBLOCK);
+ 	err = pp->fault((unsigned long) si->si_addr, uc->uc_mcontext.pc, is_write);
+ 	if (err)
+ 		os_cohost_leave(-2000 + err);	/* SIGSEGV for the guest: not yet */
++	if (pp->async)
++		cohost_async(SIG_BLOCK);
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (guest_tp) : "memory");
+ }
+ 
+@@ -708,12 +780,13 @@ int os_cohost_exec_setup(unsigned long guest_top,
+ 			 struct uml_pt_regs *(*regs)(void),
+ 			 void (*syscall_fn)(struct uml_pt_regs *r),
+ 			 int (*fault)(unsigned long addr, unsigned long ip, int is_write),
+-			 int (*kfault)(unsigned long addr, unsigned long ip))
++			 int (*kfault)(unsigned long addr, unsigned long ip),
++			 void (*user_exit)(struct uml_pt_regs *r))
+ {
+ 	struct cohost_perproc *pp = (struct cohost_perproc *) COHOST_PERPROC;
+ 	struct sigaction sa = { };
+ 	sigset_t set;
+-	int err;
++	int err, sig;
+ 
+ 	err = os_cohost_entry_setup(guest_top, regs, syscall_fn);
+ 	if (err)
+@@ -731,6 +804,19 @@ int os_cohost_exec_setup(unsigned long guest_top,
+ 	sa.sa_sigaction = cohost_enter_handler;
+ 	if (sigaction(SIGUSR2, &sa, NULL) < 0)
+ 		return -errno;
++	if (user_exit) {
++		pp->user_exit = user_exit;
++		sa.sa_sigaction = cohost_async_handler;
++		sa.sa_flags |= SA_RESTART;
++		for (sig = 0; sig < 2; sig++) {
++			int s = sig ? IPI_SIGNAL : SIGALRM;
++
++			if (sigaction(s, NULL, &cohost_chain[s]) < 0 ||
++			    sigaction(s, &sa, NULL) < 0)
++				return -errno;
++		}
++		pp->async = 1;
++	}
+ 	sigemptyset(&set);
+ 	sigaddset(&set, SIGSEGV);
+ 	sigaddset(&set, SIGBUS);
+@@ -750,6 +836,8 @@ long os_cohost_run_guest(void)
+ 			_NSIG / 8);
+ 		return pp->leave_code;
+ 	}
++	if (pp->async)
++		cohost_async(SIG_UNBLOCK);	/* the guest runs with them */
+ 	syscall(__NR_tgkill, syscall(__NR_getpid), syscall(__NR_gettid), SIGUSR2);
+ 	return -EIO;	/* not reached: the handler returned into the guest */
+ }
+@@ -881,15 +969,31 @@ unsigned long os_cohost_switches(void)
+ 	return cohost_switch_count;
+ }
+ 
++/* Who runs each CPU: a borrower's home, or NULL for the kernel process. */
++static struct os_cohost_home *cpu_holder[COHOST_MAX_CPUS];
++
++void os_cohost_holder(int cpu, int *pid, int *tid)
++{
++	struct os_cohost_home *h = __atomic_load_n(&cpu_holder[cpu], __ATOMIC_SEQ_CST);
++
++	if (h && h->tid) {
++		*pid = h->pid;
++		*tid = h->tid;
++	}
++}
++
+ static void cohost_hand(struct os_cohost_home *to, void *resume, int cpu)
+ {
+ 	to->resume = resume;
+ 	to->cpu = cpu;
++	__atomic_store_n(&cpu_holder[cpu], to == &cpu_home[cpu] ? NULL : to,
++			 __ATOMIC_SEQ_CST);
+ 	if (__atomic_exchange_n(&to->wake, 1, __ATOMIC_ACQ_REL) == 2)
+ 		syscall(__NR_futex, &to->wake, FUTEX_WAKE, 1, NULL, NULL, 0);
+ }
+ 
+-static void os_cohost_apply_timer(int cpu);
++static void timer_give(int cpu);
++static void timer_take(int cpu);
+ static void kvm_catch_up(void);
+ 
+ static void __attribute__((noreturn)) cohost_park(struct os_cohost_home *self)
+@@ -915,8 +1019,8 @@ static void __attribute__((noreturn)) cohost_park(struct os_cohost_home *self)
+ 	self_cpu = self->cpu;
+ 	os_set_curr_cpu(self->cpu);
+ 	kvm_catch_up();
+-	if (!self_home)
+-		os_cohost_apply_timer(self->cpu);
++	timer_take(self->cpu);
++	os_ipi_recheck(self->cpu);
+ 	UML_LONGJMP((jmp_buf *) self->resume, 1);
+ 	__builtin_unreachable();
+ }
+@@ -932,6 +1036,7 @@ void os_cohost_switch(void *me, struct os_cohost_home *to, void *you, int cpu, i
+ 	struct os_cohost_home *target = to ? to : &cpu_home[cpu];
+ 
+ 	cohost_switch_count++;
++	timer_give(cpu);
+ 	if (dead && self_home) {
+ 		cohost_hand(target, you, cpu);
+ 		syscall(__NR_exit, 0);
+@@ -943,16 +1048,19 @@ void os_cohost_switch(void *me, struct os_cohost_home *to, void *you, int cpu, i
+ }
+ 
+ /*
+- * The CPU's host timer belongs to the kernel process (POSIX timers are not
+- * inherited across fork). A borrower holding the CPU records what it wants;
+- * the kernel process applies it when the CPU comes back. (C1.10b: while the
+- * CPU is away, the parked kernel thread will also be the timer that
+- * interrupts the borrower.)
++ * C1.10b: the CPU's timer goes with the CPU. POSIX timers are per host
++ * process (and not inherited across fork), so each home has its own: the
++ * kernel process one per CPU thread, a borrower one. Whoever hands the
++ * CPU on stops its timer and leaves what remained of it in the CPU's slot
++ * (absolute time); whoever takes the CPU starts its own from there. So
++ * the timer interrupts whoever runs the CPU -- a borrower running guest
++ * code included, which is what preempts it.
+  */
+ static struct {
+-	int kind;	/* 0 nothing pending, 1 one-shot, 2 interval, 3 disable */
+-	unsigned long long at, interval;
+-} cpu_timer[COHOST_MAX_CPUS];
++	unsigned long long at, interval;	/* at 0: not armed */
++} cpu_slot[COHOST_MAX_CPUS];
++static __thread int own_timer = -1;	/* a borrower's */
++static __thread unsigned long long own_at, own_iv;	/* when it is due */
+ 
+ static unsigned long long now_ns(void)
+ {
+@@ -962,30 +1070,85 @@ static unsigned long long now_ns(void)
+ 	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+ }
+ 
+-void os_cohost_defer_timer(int cpu, int kind, unsigned long long nsecs)
++#ifndef sigev_notify_thread_id
++#define sigev_notify_thread_id _sigev_un._tid
++#endif
++
++static void own_timer_create(void)
+ {
+-	cpu_timer[cpu].at = now_ns() + nsecs;
+-	cpu_timer[cpu].interval = nsecs;
+-	cpu_timer[cpu].kind = kind;
++	struct sigevent sev = { };
++	int id;
++
++	sev.sigev_notify = SIGEV_THREAD_ID;
++	sev.sigev_signo = SIGALRM;
++	sev.sigev_notify_thread_id = syscall(__NR_gettid);
++	if (syscall(__NR_timer_create, CLOCK_MONOTONIC, &sev, &id) == 0)
++		own_timer = id;
+ }
+ 
+-static void os_cohost_apply_timer(int cpu)
++static void own_settime(unsigned long long value, unsigned long long interval)
+ {
+-	unsigned long long now;
+-	int kind = cpu_timer[cpu].kind;
++	struct itimerspec its = {
++		.it_value.tv_sec = value / 1000000000ULL,
++		.it_value.tv_nsec = value % 1000000000ULL,
++		.it_interval.tv_sec = interval / 1000000000ULL,
++		.it_interval.tv_nsec = interval % 1000000000ULL,
++	};
+ 
+-	if (!kind)
+-		return;
+-	cpu_timer[cpu].kind = 0;
+-	if (kind == 3) {
+-		os_timer_disable(cpu);
+-		return;
++	syscall(__NR_timer_settime, own_timer, 0, &its, NULL);
++	own_at = value ? now_ns() + value : 0;
++	own_iv = interval;
++}
++
++/* time.c, in a borrower: program its own timer */
++int os_cohost_timer_set(unsigned long long value, unsigned long long interval)
++{
++	if (own_timer < 0)
++		return -EINVAL;
++	own_settime(value, interval);
++	return 0;
++}
++
++/*
++ * What passes is when the timer is due (absolute), not what the host
++ * timer has left: a tick that fired just now may still be on its way as a
++ * signal, and setting the timer again (stopping it) makes the host drop
++ * that signal. Due in the past: the taker ticks at once (at worst a
++ * spurious tick, which is harmless). A tick this thread took but has not
++ * handled yet goes along the same way.
++ */
++static void timer_give(int cpu)
++{
++	unsigned long long at = 0, iv = 0;
++
++	if (self_home) {
++		at = own_at;
++		iv = own_iv;
++		if (own_timer >= 0)
++			own_settime(0, 0);
++	} else {
++		os_timer_hand_off(cpu, &at, &iv);
+ 	}
++	if (os_alarm_take_pending())
++		at = 1;
++	cpu_slot[cpu].interval = iv;
++	cpu_slot[cpu].at = at;
++}
++
++static void timer_take(int cpu)
++{
++	unsigned long long at = cpu_slot[cpu].at, now, v;
++
++	if (!at)
++		return;
+ 	now = now_ns();
+-	if (kind == 2)
+-		os_timer_set_interval(cpu, cpu_timer[cpu].interval);
+-	else
+-		os_timer_one_shot(cpu, cpu_timer[cpu].at > now ? cpu_timer[cpu].at - now : 1);
++	v = at > now ? at - now : 1;
++	if (self_home) {
++		if (own_timer >= 0)
++			own_settime(v, cpu_slot[cpu].interval);
++	} else {
++		os_timer_take(cpu, v, cpu_slot[cpu].interval);
++	}
+ }
+ 
+ /*
+@@ -1018,6 +1181,12 @@ int os_cohost_kvm_tracking(void)
+ 	return kvm_ever;
+ }
+ 
++/* Unmaps logged so far: grows only while borrowers are alive. */
++unsigned long os_cohost_kvm_logged(void)
++{
++	return __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE);
++}
++
+ void os_cohost_kvm_unmapped(unsigned long start, unsigned long len)
+ {
+ 	int pid;
+@@ -1085,12 +1254,19 @@ static void home_borrower(void *p)
+ 	struct lend_home l = *(struct lend_home *) p;
+ 
+ 	*l.host_pid = syscall(__NR_getpid);
++	l.home->pid = *l.host_pid;
++	l.home->tid = syscall(__NR_gettid);
+ 	os_set_curr_cpu(l.cpu);
+ 	self_cpu = l.cpu;
+ 	is_borrower = 1;
+ 	self_home = l.home;
++	own_timer_create();
++	__atomic_store_n(&cpu_holder[l.cpu], l.home, __ATOMIC_SEQ_CST);
++	timer_take(l.cpu);
++	os_ipi_recheck(l.cpu);
+ 	l.fn(l.arg);
+ 	/* Done: the CPU goes back to the frame in os_cohost_lend_home(). */
++	timer_give(self_cpu);
+ 	cohost_hand(&cpu_home[self_cpu], l.back, self_cpu);
+ }
+ 
+@@ -1117,9 +1293,11 @@ int os_cohost_lend_home(int cpu, void *stack_top, int (*fn)(void *), void *arg,
+ 	if (UML_SETJMP(&back) == 0) {
+ 		home->wake = 0;
+ 		cpu_home[cpu].wake = 0;
++		timer_give(cpu);
+ 		pid = cohost_spawn(stack_top, home_borrower, &l);
+ 		if (pid < 0) {
+ 			__atomic_sub_fetch(&kvm_homes, 1, __ATOMIC_ACQ_REL);
++			timer_take(cpu);
+ 			return (int) pid;
+ 		}
+ 		cohost_park(&cpu_home[cpu]);
+diff --git a/arch/um/os-Linux/signal.c b/arch/um/os-Linux/signal.c
+index 6c993bc8c..f5965b2f8 100644
+--- a/arch/um/os-Linux/signal.c
++++ b/arch/um/os-Linux/signal.c
+@@ -20,6 +20,8 @@
+ #include <sysdep/mcontext.h>
+ #include <um_malloc.h>
+ #include <sys/ucontext.h>
++#include <sys/syscall.h>
++#include <unistd.h>
+ #include <timetravel.h>
+ #include "internal.h"
+ 
+@@ -149,6 +151,26 @@ static void timer_alarm_handler(int sig, struct siginfo *unused_si, mcontext_t *
+ 	um_set_signals_trace(enabled);
+ }
+ 
++/*
++ * Co-hosted mode, handing the CPU to another host process: a timer tick
++ * this thread has taken but not handled yet (recorded while interrupts
++ * were off, or still blocked) belongs to the CPU, not to this thread.
++ * Take it back out; the caller passes it on with the CPU.
++ */
++int os_alarm_take_pending(void)
++{
++	struct timespec zero = { 0, 0 };
++	sigset_t set;
++	int got = !!(signals_pending & SIGALRM_MASK);
++
++	signals_pending &= ~SIGALRM_MASK;
++	sigemptyset(&set);
++	sigaddset(&set, SIGALRM);
++	if (syscall(__NR_rt_sigtimedwait, &set, NULL, &zero, _NSIG / 8) == SIGALRM)
++		got = 1;
++	return got;
++}
++
+ void deliver_alarm(void) {
+     timer_alarm_handler(SIGALRM, NULL, NULL);
+ }
+diff --git a/arch/um/os-Linux/smp.c b/arch/um/os-Linux/smp.c
+index e1a0ae5e9..10789d0b0 100644
+--- a/arch/um/os-Linux/smp.c
++++ b/arch/um/os-Linux/smp.c
+@@ -38,6 +38,14 @@ void os_set_curr_cpu(int cpu)
+ static pthread_t cpu_threads[CONFIG_NR_CPUS];
+ /* co-hosted mode: an IPI can come from another host process */
+ static int cpu_tids[CONFIG_NR_CPUS], kernel_tgid;
++/*
++ * Co-hosted mode: the host thread that runs a CPU changes (a borrower can
++ * hold it), and a signal can reach the one that just let go of it. So an
++ * IPI is a bit in the CPU's pending word first; the signal only says
++ * "look", whoever runs the CPU at that moment drains the word, and the
++ * next holder of a CPU looks once when it takes it (os_ipi_recheck()).
++ */
++static unsigned int ipi_pending[CONFIG_NR_CPUS];
+ 
+ static void *cpu_thread(void *arg)
+ {
+@@ -101,24 +109,47 @@ void os_start_secondary(void *arg, jmp_buf *switch_buf)
+ 	fatal_sigsegv();
+ }
+ 
+-int os_send_ipi(int cpu, int vector)
++static int ipi_signal(int pid, int tid, int vector)
+ {
+-	union sigval value = { .sival_int = vector };
+ 	siginfo_t si;
+ 
+-	if (!cpu_tids[cpu])
+-		return pthread_sigqueue(cpu_threads[cpu], IPI_SIGNAL, value);
+ 	memset(&si, 0, sizeof(si));
+ 	si.si_signo = IPI_SIGNAL;
+ 	si.si_code = SI_QUEUE;
+ 	si.si_pid = kernel_tgid;
+ 	si.si_uid = getuid();
+-	si.si_value = value;
+-	if (syscall(__NR_rt_tgsigqueueinfo, kernel_tgid, cpu_tids[cpu], IPI_SIGNAL, &si))
++	si.si_value.sival_int = vector;
++	if (syscall(__NR_rt_tgsigqueueinfo, pid, tid, IPI_SIGNAL, &si))
+ 		return errno;
+ 	return 0;
+ }
+ 
++int os_send_ipi(int cpu, int vector)
++{
++	union sigval value = { .sival_int = vector };
++	unsigned int bit = 1U << vector;
++	int pid = kernel_tgid, tid = cpu_tids[cpu], err;
++
++	if (__atomic_fetch_or(&ipi_pending[cpu], bit, __ATOMIC_SEQ_CST) & bit)
++		return 0;	/* not drained yet: a signal is on its way */
++	if (!tid)
++		err = pthread_sigqueue(cpu_threads[cpu], IPI_SIGNAL, value);
++	else {
++		os_cohost_holder(cpu, &pid, &tid);
++		err = ipi_signal(pid, tid, vector);
++	}
++	if (err)
++		__atomic_and_fetch(&ipi_pending[cpu], ~bit, __ATOMIC_SEQ_CST);
++	return err;
++}
++
++/* Taking a CPU: an IPI may have gone to the thread that had it. */
++void os_ipi_recheck(int cpu)
++{
++	if (__atomic_load_n(&ipi_pending[cpu], __ATOMIC_SEQ_CST))
++		ipi_signal(syscall(__NR_getpid), syscall(__NR_gettid), 0);
++}
++
+ static void __local_ipi_set(int enable)
+ {
+ 	sigset_t sigset;
+@@ -147,7 +178,17 @@ static void ipi_sig_handler(int sig, siginfo_t *si, void *uc)
+ 	signals_enabled = 0;
+ 	um_trace_signals_off();
+ 
+-	uml_ipi_handler(si->si_value.sival_int);
++	{
++		unsigned int m = __atomic_exchange_n(&ipi_pending[__curr_cpu], 0,
++						     __ATOMIC_SEQ_CST);
++
++		while (m) {
++			int vector = __builtin_ctz(m);
++
++			m &= m - 1;
++			uml_ipi_handler(vector);
++		}
++	}
+ 
+ 	um_trace_signals_on();
+ 	signals_enabled = 1;
+diff --git a/arch/um/os-Linux/time.c b/arch/um/os-Linux/time.c
+index d4fb4c794..9a9a63625 100644
+--- a/arch/um/os-Linux/time.c
++++ b/arch/um/os-Linux/time.c
+@@ -58,14 +58,30 @@ int os_timer_create(void)
+ 	return 0;
+ }
+ 
++/*
++ * Co-hosted mode: when each CPU's timer is due, as absolute time. Handing
++ * the CPU on passes this, not what the host timer has left: a host
++ * kernel drops a timer signal still pending when the timer is set again,
++ * so a tick that came in just before the hand-off would be lost.
++ */
++static unsigned long long timer_at[CONFIG_NR_CPUS], timer_iv[CONFIG_NR_CPUS];
++
++static void timer_note(int cpu, unsigned long long value, unsigned long long interval)
++{
++	struct timespec ts;
++
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	timer_at[cpu] = value ? timespec_to_ns(&ts) + value : 0;
++	timer_iv[cpu] = interval;
++}
++
+ int os_timer_set_interval(int cpu, unsigned long long nsecs)
+ {
+ 	struct itimerspec its;
+ 
+-	if (os_cohost_self()) {
+-		os_cohost_defer_timer(cpu, 2, nsecs);
+-		return 0;
+-	}
++	if (os_cohost_self())
++		return os_cohost_timer_set(nsecs, nsecs);
++	timer_note(cpu, nsecs, nsecs);
+ 
+ 	its.it_value.tv_sec = nsecs / UM_NSEC_PER_SEC;
+ 	its.it_value.tv_nsec = nsecs % UM_NSEC_PER_SEC;
+@@ -89,10 +105,9 @@ int os_timer_one_shot(int cpu, unsigned long long nsecs)
+ 		.it_interval.tv_nsec = 0, // we cheat here
+ 	};
+ 
+-	if (os_cohost_self()) {
+-		os_cohost_defer_timer(cpu, 1, nsecs);
+-		return 0;
+-	}
++	if (os_cohost_self())
++		return os_cohost_timer_set(nsecs ? nsecs : 1, 0);
++	timer_note(cpu, nsecs ? nsecs : 1, 0);
+ 
+ 	timer_settime(event_high_res_timer[cpu], 0, &its, NULL);
+ 	return 0;
+@@ -107,13 +122,41 @@ void os_timer_disable(int cpu)
+ 	struct itimerspec its;
+ 
+ 	if (os_cohost_self()) {
+-		os_cohost_defer_timer(cpu, 3, 0);
++		os_cohost_timer_set(0, 0);
+ 		return;
+ 	}
++	timer_note(cpu, 0, 0);
+ 	memset(&its, 0, sizeof(struct itimerspec));
+ 	timer_settime(event_high_res_timer[cpu], 0, &its, NULL);
+ }
+ 
++/*
++ * Co-hosted mode: the CPU's timer goes with the CPU. Handing the CPU to
++ * another host process stops this CPU thread's timer and returns when it
++ * was due; taking the CPU back starts it again for then.
++ */
++void os_timer_hand_off(int cpu, unsigned long long *at, unsigned long long *interval)
++{
++	struct itimerspec its = { };
++
++	timer_settime(event_high_res_timer[cpu], 0, &its, NULL);
++	*at = timer_at[cpu];
++	*interval = timer_iv[cpu];
++}
++
++void os_timer_take(int cpu, unsigned long long value, unsigned long long interval)
++{
++	struct itimerspec its = {
++		.it_value.tv_sec = value / UM_NSEC_PER_SEC,
++		.it_value.tv_nsec = value % UM_NSEC_PER_SEC,
++		.it_interval.tv_sec = interval / UM_NSEC_PER_SEC,
++		.it_interval.tv_nsec = interval % UM_NSEC_PER_SEC,
++	};
++
++	timer_settime(event_high_res_timer[cpu], 0, &its, NULL);
++	timer_note(cpu, value, interval);
++}
++
+ long long os_nsecs(void)
+ {
+ 	struct timespec ts;

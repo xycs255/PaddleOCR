@@ -1,0 +1,126 @@
+diff --git a/arch/arm64/um/cntvct.c b/arch/arm64/um/cntvct.c
+--- a/arch/arm64/um/cntvct.c
++++ b/arch/arm64/um/cntvct.c
+@@ -40,6 +40,7 @@
+ #include <linux/spinlock.h>
+ #include <linux/time.h>
+ #include <linux/timekeeper_internal.h>
++#include <linux/time-internal.h>
+ #include <os.h>
+ #include <skas.h>
+ #include <timetravel.h>
+@@ -223,7 +224,17 @@
+ 
+ 	/* The notifier first, so the switch-over itself is published. */
+ 	pvclock_gtod_register_notifier(&vvar_nb);
+-	clocksource_register_hz(&cntvct_cs, cntvct_hz);
++	/*
++	 * time_dilate=n: claim a counter n times faster than it is, so each
++	 * cycle counts n times less guest time. The vDSO extrapolates with the
++	 * timekeeper's mult and shift, so guest processes see the same dilated
++	 * time. The host-sleep check above compares raw cycles with host time
++	 * and needs no change. In kHz, as n times the frequency can pass 32 bits.
++	 */
++	if (um_time_dilate > 1)
++		clocksource_register_khz(&cntvct_cs, cntvct_hz / 1000 * um_time_dilate);
++	else
++		clocksource_register_hz(&cntvct_cs, cntvct_hz);
+ 	pr_info("UML: CNTVCT clocksource at %llu Hz, vDSO clock_gettime on\n", cntvct_hz);
+ 	return 0;
+ }
+diff --git a/arch/um/include/linux/time-internal.h b/arch/um/include/linux/time-internal.h
+--- a/arch/um/include/linux/time-internal.h
++++ b/arch/um/include/linux/time-internal.h
+@@ -85,6 +85,9 @@
+ 
+ extern unsigned long tt_extra_sched_jiffies;
+ 
++/* time_dilate=: guest time runs this many times slower than the host's. */
++extern unsigned int um_time_dilate;
++
+ /*
+  * Without CONFIG_UML_TIME_TRAVEL_SUPPORT this is a linker error if used,
+  * which is intentional since we really shouldn't link it in that case.
+diff --git a/arch/um/kernel/time.c b/arch/um/kernel/time.c
+--- a/arch/um/kernel/time.c
++++ b/arch/um/kernel/time.c
+@@ -24,6 +24,20 @@
+ #include <linux/um_timetravel.h>
+ #include <shared/init.h>
+ 
++/*
++ * time_dilate=<n> (test-only): guest time runs n times slower than the
++ * host's. The cloud test boots Android on an arm64 machine that QEMU
++ * emulates without hardware help, 30-80 times slower than a phone, so
++ * Android's fixed timeouts fire there and nowhere else: netd gives
++ * iptables-restore 5 s to answer, then exits, and init restarts zygote
++ * with it. Dilation makes the machine look n times faster to the guest:
++ * every timer waits n times longer on the host and every clock reads n
++ * times less elapsed time. CPU-bound work takes as long as before on the
++ * host; only the guest's sense of time changes. Wall time (the realtime
++ * clock at boot) still starts from the host's. Never set on the phone.
++ */
++unsigned int um_time_dilate = 1;
++
+ #ifdef CONFIG_UML_TIME_TRAVEL_SUPPORT
+ #include <linux/sched/clock.h>
+ 
+@@ -811,7 +825,7 @@
+ 
+ 	if (time_travel_mode != TT_MODE_INFCPU &&
+ 	    time_travel_mode != TT_MODE_EXTERNAL)
+-		os_timer_set_interval(cpu, interval);
++		os_timer_set_interval(cpu, interval * um_time_dilate);
+ 
+ 	return 0;
+ }
+@@ -831,7 +845,8 @@
+ 
+ 	if (time_travel_mode != TT_MODE_INFCPU &&
+ 	    time_travel_mode != TT_MODE_EXTERNAL)
+-		return os_timer_one_shot(raw_smp_processor_id(), delta);
++		return os_timer_one_shot(raw_smp_processor_id(),
++					 delta * um_time_dilate);
+ 
+ 	return 0;
+ }
+@@ -901,7 +916,7 @@
+ 		return time_travel_time / TIMER_MULTIPLIER;
+ 	}
+ 
+-	return os_nsecs() / TIMER_MULTIPLIER;
++	return os_nsecs() / TIMER_MULTIPLIER / um_time_dilate;
+ }
+ 
+ static struct clocksource timer_clocksource = {
+@@ -972,6 +987,30 @@
+ 	late_time_init = um_timer_init;
+ }
+ 
++static int __init setup_time_dilate(char *str)
++{
++	unsigned int n;
++
++	if (kstrtouint(str, 0, &n) || n < 1 || n > 1000)
++		return -EINVAL;
++	um_time_dilate = n;
++	return 1;
++}
++__setup("time_dilate=", setup_time_dilate);
++__uml_help(setup_time_dilate,
++"time_dilate=<n>\n"
++"    Test-only: guest clocks and timers run n times slower than the host's,\n"
++"    so a slow emulated host looks n times faster to fixed guest timeouts.\n\n");
++
++static int __init time_dilate_note(void)
++{
++	if (um_time_dilate > 1)
++		pr_info("UML: time dilated %ux (guest time runs %ux slower than the host's)\n",
++			um_time_dilate, um_time_dilate);
++	return 0;
++}
++late_initcall(time_dilate_note);
++
+ #ifdef CONFIG_UML_TIME_TRAVEL_SUPPORT
+ unsigned long calibrate_delay_is_known(void)
+ {

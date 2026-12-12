@@ -1,0 +1,61 @@
+diff --git a/net/core/sysctl_net_core.c b/net/core/sysctl_net_core.c
+index b508618bf..95d8b2afb 100644
+--- a/net/core/sysctl_net_core.c
++++ b/net/core/sysctl_net_core.c
+@@ -372,6 +372,32 @@ static int proc_do_skb_defer_max(const struct ctl_table *table, int write,
+ 	return ret;
+ }
+ 
++#if defined(CONFIG_UML) && defined(CONFIG_BPF_SYSCALL) && !defined(CONFIG_BPF_JIT)
++/*
++ * bpf_jit_enable and bpf_jit_kallsyms for a kernel that has no JIT.
++ *
++ * UML has no eBPF JIT, so neither sysctl exists, and Android's bpfloader
++ * writes both at boot and treats the open() failing as fatal -- init then
++ * reboots the system before netd has started. The programs themselves run
++ * fine in the interpreter.
++ *
++ * So the files exist and accept the values a JIT kernel would, and reading
++ * them says what is true: 0, nothing is JIT-compiled.
++ */
++static int proc_bpf_nojit(const struct ctl_table *table, int write,
++			  void *buffer, size_t *lenp, loff_t *ppos)
++{
++	int val = 0;
++	struct ctl_table tmp = *table;
++
++	if (write && !capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
++	tmp.data = &val;
++	return proc_dointvec_minmax(&tmp, write, buffer, lenp, ppos);
++}
++#endif
++
+ #ifdef CONFIG_BPF_JIT
+ static int proc_dointvec_minmax_bpf_enable(const struct ctl_table *table, int write,
+ 					   void *buffer, size_t *lenp,
+@@ -525,6 +551,23 @@ static struct ctl_table net_core_table[] = {
+ 		.extra1		= SYSCTL_LONG_ONE,
+ 		.extra2		= &bpf_jit_limit_max,
+ 	},
++#elif defined(CONFIG_UML) && defined(CONFIG_BPF_SYSCALL)
++	{
++		.procname	= "bpf_jit_enable",
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_bpf_nojit,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_TWO,
++	},
++	{
++		.procname	= "bpf_jit_kallsyms",
++		.maxlen		= sizeof(int),
++		.mode		= 0600,
++		.proc_handler	= proc_bpf_nojit,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
+ #endif
+ 	{
+ 		.procname	= "netdev_tstamp_prequeue",

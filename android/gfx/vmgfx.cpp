@@ -1,0 +1,1077 @@
+// vmgfx：虚拟机的「主机端 GPU」。
+//
+// 虚拟机内核里的 goldfish_pipe 驱动（bench/uml/patches/0004）把所有 pipe 复用在一条 socket 上，
+// 每条消息 = 头（pipe 编号、类型、长度，小端 u32×3）+ 数据，见 goldfish_pipe.h。
+// 这里按 pipe 的服务名分发：
+//   pipe:opengles       → gfxstream 的 RenderChannel（客户机的 GLES 指令在主机 GPU 上执行）
+//   pipe:GLProcessPipe  → 给客户机进程分配 puid，进程退出时清理它的 GL 对象
+//   pipe:refcount       → 颜色缓冲引用计数（关掉时释放）
+//   pipe:qemud:sensors  → 传感器（目前报告没有）；qemud:boot-properties、qemud:hw-control
+//   pipe:QemuMiscPipe   → 开机完成等通知
+//   其他                → 直接关闭（客户机会当作「没有这个服务」）
+// 另外 /dev/goldfish_sync（GPU 栅栏）也走这条 socket，pipe 编号 0：客户机发 SYNC_WAIT 让主机等一个
+// GL 同步对象，主机等到后回 SYNC_INC，客户机那边的栅栏就发出信号。
+// vsock（Android 14 起 qemud 服务不走 pipe，改连主机 vsock 5000 端口，连上后同样先写服务名）也走这条
+// socket：消息里是 virtio-vsock 包，这里做主机那一端（应答连接、流量额度），数据交给同样的服务。
+//
+// 手机上这段代码在 App 进程里跑（JNI 调 vmgfx_run），云端测试时编成独立程序。
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <cstdarg>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "gfxstream/host/features.h"
+#include "vmgfx_opnames.h"
+#include "render-utils/RenderChannel.h"
+#include "render-utils/RenderLib.h"
+#include "render-utils/Renderer.h"
+#include "render-utils/render_api.h"
+#include "render-utils/sync_device.h"
+
+#ifdef __ANDROID__
+#include <android/log.h>
+#include <android/native_window.h>
+#endif
+
+#include "vmgfx.h"
+
+namespace {
+
+enum : uint32_t { kOpen = 1, kData = 2, kClose = 3, kSyncWait = 4, kSyncInc = 5, kVsock = 6, kInput = 7 };
+
+// 和内核 goldfish_pipe.h 里的 struct gfsync_wait / gfsync_inc 一致
+struct SyncWait {
+    uint64_t glsync, thread, timeline;
+};
+struct SyncInc {
+    uint64_t timeline;
+    uint32_t count, pad;
+};
+constexpr uint32_t kMaxPayload = 1 << 20;
+
+// 日志另外写一份文件（App 把它附在虚拟机日志后面，用户分享日志时能看到）
+std::mutex gLogLock;
+FILE* gLogFile = nullptr;
+
+void toFile(const char* tag, const char* msg) {
+    std::lock_guard<std::mutex> lock(gLogLock);
+    if (!gLogFile) return;
+    fprintf(gLogFile, "%s: %s\n", tag, msg);
+    fflush(gLogFile);
+}
+
+// 虚拟机连上渲染器的时刻（CLOCK_MONOTONIC 毫秒，0 = 还没连）。画面窗口的接上/断开日志带上「连上后第几秒」，
+// 诊断摘要才能看出窗口是在开机的哪一刻变的（日志里没有统一的时钟）。
+std::atomic<long long> gConnectMs{0};
+
+long long monoMs() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+std::string sinceConnect() {
+    long long c = gConnectMs.load();
+    if (!c) return "，虚拟机还没连上";
+    char b[64];
+    snprintf(b, sizeof(b), "，虚拟机连上后 %.1f 秒", (monoMs() - c) / 1000.0);
+    return b;
+}
+
+void logf(const char* fmt, ...) {
+    char msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+#ifdef __ANDROID__
+    __android_log_write(ANDROID_LOG_INFO, "vmgfx", msg);
+#else
+    fprintf(stderr, "vmgfx: %s\n", msg);
+#endif
+    toFile("vmgfx", msg);
+}
+
+void gfxLog(gfxstream_logging_level level, const char* file, int line, const char* function,
+            const char* message) {
+    if (level <= GFXSTREAM_LOGGING_LEVEL_WARNING) {
+        char msg[1200];
+        const char* base = strrchr(file, '/');
+        snprintf(msg, sizeof(msg), "%s:%d %s", base ? base + 1 : file, line, message);
+        toFile("gfxstream", msg);
+    }
+#ifdef __ANDROID__
+    int prio = level <= GFXSTREAM_LOGGING_LEVEL_ERROR ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO;
+    __android_log_print(prio, "gfxstream", "%s:%d %s", file, line, message);
+#else
+    fprintf(stderr, "gfxstream[%d] %s:%d %s\n", (int)level, file, line, message);
+#endif
+}
+
+bool writeAll(int fd, const void* buf, size_t len) {
+    const char* p = static_cast<const char*>(buf);
+    while (len) {
+        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        p += n;
+        len -= n;
+    }
+    return true;
+}
+
+bool readAll(int fd, void* buf, size_t len) {
+    char* p = static_cast<char*>(buf);
+    while (len) {
+        ssize_t n = read(fd, p, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        p += n;
+        len -= n;
+    }
+    return true;
+}
+
+struct Global {
+    gfxstream::RenderLibPtr lib;
+    gfxstream::RendererPtr renderer;
+    gfxstream::OnLastColorBufferRef onLastColorBufferRef;
+    std::atomic<uint64_t> nextPuid{1};
+    std::atomic<gfxstream_sync_trigger_wait_t> triggerWait{nullptr};
+    int fbWidth = 0, fbHeight = 0;
+};
+Global* g = nullptr;
+
+// 统计（App 的「测流畅度」用）：opengles pipe 的收发量和往返时间。
+// 客户机的 GL 调用要返回值时（glGet*、eglSwapBuffers 等）会停下来等主机回话，每等一次就是一个往返：
+//   主机耗时 = 客户机最后一条数据到 → 主机回话（渲染器解码、在手机 GPU 上执行）
+//   客户机耗时 = 主机回话发出 → 客户机下一条数据到（虚拟机内核送达、唤醒线程、编码下一批指令、送回来）
+uint64_t nowNs() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+struct GlStats {
+    std::atomic<uint64_t> inMsgs{0}, inBytes{0}, outMsgs{0}, outBytes{0};
+    std::atomic<uint64_t> guestTurns{0}, guestNs{0}, guestSlow{0};
+    // 客户机耗时分布：<0.1 / <0.3 / <1 / <3 / <10 / ≥10 ms。≥10ms 的多半是两帧之间闲着，不算往返延迟
+    std::atomic<uint64_t> guestHist[6]{};
+    std::atomic<uint64_t> hostTurns{0}, hostNs{0}, hostSlow{0}, hostMax{0};
+    // 主机耗时分布，分档同上
+    std::atomic<uint64_t> hostHist[6]{};
+    std::atomic<uint64_t> syncWaits{0};
+    // 栅栏：客户机要求等 GPU 完成 → 主机放行（timeline +1）的耗时，分档 <1 / <3 / <10 / ≥10 ms
+    std::atomic<uint64_t> fenceN{0}, fenceNs{0}, fenceMax{0};
+    std::atomic<uint64_t> fenceHist[4]{};
+    std::atomic<uint64_t> since{0};
+};
+GlStats gStats;
+
+// 每种 GL 调用引起的往返（v45）：客户机停下来等主机回话之前发的最后一条指令，就是要回话的那个调用。
+// 按指令号记次数和主机耗时，看每帧的往返都花在哪些调用上（glGet*、rcCreateSyncKHR……）
+constexpr uint32_t kMaxOp = 10100;
+std::atomic<uint32_t> gOpTurns[kMaxOp];
+std::atomic<uint64_t> gOpHostNs[kMaxOp];
+std::atomic<uint64_t> gOpBadStreams{0};
+
+int histBucket(uint64_t d) {
+    static const uint64_t edges[5] = {100000, 300000, 1000000, 3000000, 10000000};
+    int b = 0;
+    while (b < 5 && d >= edges[b]) b++;
+    return b;
+}
+void atomicMax(std::atomic<uint64_t>& m, uint64_t v) {
+    uint64_t cur = m.load();
+    while (v > cur && !m.compare_exchange_weak(cur, v)) {}
+}
+
+// 显示窗口（App 的 SurfaceView）：渲染器可能还没初始化，先记下来，初始化完再接上。
+// 渲染器在 PostWorker 线程里把客户机 post 的帧直接画到这个窗口的 EGL surface 上（不读回 CPU）。
+std::mutex gWinLock;
+void* gWin = nullptr;  // ANativeWindow*（已 acquire）
+int gWinW = 0, gWinH = 0;
+
+void applyWindowLocked() {
+    if (!g || !g->renderer) return;
+#ifdef __ANDROID__
+    if (gWin) {
+        // fbw/fbh 不是客户机画面尺寸，而是画面在窗口里显示的大小（PostWorker 的 GL 视口），
+        // 客户机的帧会拉伸到这个大小。SurfaceView 已经按客户机宽高比摆好，直接铺满整个窗口
+        bool ok = g->renderer->showOpenGLSubwindow(static_cast<ANativeWindow*>(gWin), 0, 0, gWinW, gWinH,
+                                                   gWinW, gWinH, 1.0f, 0.0f, true, false);
+        logf("显示窗口 %dx%d（客户机画面 %dx%d 拉伸铺满）：%s%s", gWinW, gWinH, g->fbWidth, g->fbHeight,
+             ok ? "已接上" : "失败", sinceConnect().c_str());
+        if (ok) g->renderer->repaintOpenGLDisplay();
+    } else {
+        g->renderer->destroyOpenGLSubwindow();
+        logf("显示窗口已断开%s", sinceConnect().c_str());
+    }
+#endif
+}
+
+// 一个虚拟机连接：所有 pipe 共用，发送要加锁（每条消息头 + 数据必须连续写）
+class Conn {
+  public:
+    explicit Conn(int fd) : mFd(fd) {}
+    bool send(uint32_t id, uint32_t type, const void* data, size_t len) {
+        std::lock_guard<std::mutex> lock(mTxLock);
+        do {
+            uint32_t n = len > kMaxPayload ? kMaxPayload : (uint32_t)len;
+            uint32_t hdr[3] = {id, type, n};
+            if (!writeAll(mFd, hdr, sizeof(hdr))) return false;
+            if (n && !writeAll(mFd, data, n)) return false;
+            data = static_cast<const char*>(data) + n;
+            len -= n;
+        } while (len);
+        return true;
+    }
+    int fd() const { return mFd; }
+
+  private:
+    int mFd;
+    std::mutex mTxLock;
+};
+
+// 当前连着的虚拟机（栅栏信号从渲染器的线程发回来，要找到连接）
+std::mutex gConnLock;
+Conn* gConn = nullptr;
+
+// 每条 timeline 上还没放行的栅栏等待（收到的时间），按先后顺序放行
+std::mutex gFenceLock;
+std::unordered_map<uint64_t, std::deque<uint64_t>> gFencePending;
+
+void fenceWaitStarted(uint64_t timeline) {
+    std::lock_guard<std::mutex> lock(gFenceLock);
+    auto& q = gFencePending[timeline];
+    if (q.size() < 256) q.push_back(nowNs());
+}
+
+void syncTimelineInc(uint64_t timeline, uint32_t count) {
+    {
+        uint64_t now = nowNs();
+        std::lock_guard<std::mutex> lock(gFenceLock);
+        auto it = gFencePending.find(timeline);
+        for (uint32_t i = 0; it != gFencePending.end() && i < count && !it->second.empty(); i++) {
+            uint64_t d = now - it->second.front();
+            it->second.pop_front();
+            gStats.fenceN++;
+            gStats.fenceNs += d;
+            atomicMax(gStats.fenceMax, d);
+            gStats.fenceHist[d < 1000000 ? 0 : d < 3000000 ? 1 : d < 10000000 ? 2 : 3]++;
+        }
+        if (it != gFencePending.end() && it->second.empty()) gFencePending.erase(it);
+    }
+    SyncInc inc{timeline, count, 0};
+    std::lock_guard<std::mutex> lock(gConnLock);
+    if (gConn) gConn->send(0, kSyncInc, &inc, sizeof(inc));
+}
+// 下面三个只在 virtio-gpu 路径用到，goldfish pipe 用不上
+uint64_t syncCreateTimeline() { return 0; }
+int syncCreateFence(uint64_t, uint32_t) { return -1; }
+void syncDestroyTimeline(uint64_t) {}
+void syncRegisterTriggerWait(gfxstream_sync_trigger_wait_t fn) { g->triggerWait = fn; }
+bool syncDeviceExists() { return !getenv("VMGFX_NO_SYNC"); }
+
+// 服务往客户机回数据的出口：goldfish pipe 或 vsock 连接
+class Sink {
+  public:
+    virtual ~Sink() = default;
+    virtual bool send(const void* data, size_t len) = 0;
+};
+
+class PipeSink : public Sink {
+  public:
+    PipeSink(Conn* conn, uint32_t id) : mConn(conn), mId(id) {}
+    bool send(const void* data, size_t len) override { return mConn->send(mId, kData, data, len); }
+
+  private:
+    Conn* mConn;
+    uint32_t mId;
+};
+
+class Pipe {
+  public:
+    explicit Pipe(Sink* out) : mOut(out) {}
+    virtual ~Pipe() = default;
+    virtual void onData(const char* data, size_t len) = 0;
+    // 客户机关闭了 pipe（或虚拟机断开）
+    virtual void onGuestClose() {}
+
+  protected:
+    Sink* mOut;
+};
+
+class OpenglesPipe : public Pipe {
+  public:
+    explicit OpenglesPipe(Sink* out) : Pipe(out) {
+        mChannel = g->renderer->createRenderChannel(nullptr, -1);
+        if (mChannel) mReader = std::thread([this] { readLoop(); });
+    }
+    ~OpenglesPipe() override {
+        if (mChannel) mChannel->stop();
+        if (mReader.joinable()) mReader.join();
+    }
+    void onData(const char* data, size_t len) override {
+        if (!mChannel) return;
+        uint64_t now = nowNs();
+        gStats.inMsgs++;
+        gStats.inBytes += len;
+        if (uint64_t out = mLastOut.exchange(0)) {
+            uint64_t d = now - out;
+            int b = histBucket(d);
+            gStats.guestHist[b]++;
+            if (b < 5) {  // 只把 10ms 以内的算进平均（更长的是闲着等下一帧）
+                gStats.guestTurns++;
+                gStats.guestNs += d;
+                if (d > 1000000) gStats.guestSlow++;
+            }
+        }
+        mLastIn = now;
+        parseOps(reinterpret_cast<const uint8_t*>(data), len);
+        gfxstream::RenderChannel::Buffer buf;
+        buf.resize_noinit(len);
+        memcpy(buf.data(), data, len);
+        while (true) {
+            auto r = mChannel->tryWrite(std::move(buf));
+            if (r == gfxstream::RenderChannel::IoResult::Ok) return;
+            if (r != gfxstream::RenderChannel::IoResult::TryAgain) return;
+            mChannel->waitUntilWritable();
+        }
+    }
+
+  private:
+    // 指令流：开头 4 字节标志，之后每条指令是「指令号 u32 + 总长 u32（含这 8 字节）+ 参数」
+    void parseOps(const uint8_t* p, size_t len) {
+        while (len > 0 && !mBad) {
+            if (mFlagsLeft) {
+                size_t k = std::min(len, (size_t)mFlagsLeft);
+                mFlagsLeft -= k;
+                p += k;
+                len -= k;
+                continue;
+            }
+            if (mSkip) {
+                size_t k = std::min<uint64_t>(len, mSkip);
+                mSkip -= k;
+                p += k;
+                len -= k;
+                continue;
+            }
+            size_t k = std::min(len, (size_t)(8 - mHdrLen));
+            memcpy(mHdr + mHdrLen, p, k);
+            mHdrLen += k;
+            p += k;
+            len -= k;
+            if (mHdrLen < 8) break;
+            uint32_t op, size;
+            memcpy(&op, mHdr, 4);
+            memcpy(&size, mHdr + 4, 4);
+            mHdrLen = 0;
+            if (size < 8 || size > (256u << 20) || op >= kMaxOp) {
+                mBad = true;  // 对不上就不再解析这条 pipe（只影响统计）
+                gOpBadStreams++;
+                mLastOp = 0;
+                break;
+            }
+            mLastOp = op;
+            mSkip = size - 8;
+        }
+    }
+
+    void readLoop() {
+        while (true) {
+            gfxstream::RenderChannel::Buffer buf;
+            auto r = mChannel->tryRead(&buf);
+            if (r == gfxstream::RenderChannel::IoResult::TryAgain) {
+                mChannel->waitUntilReadable();
+                if ((int)mChannel->state() & (int)gfxstream::RenderChannel::State::Stopped) break;
+                continue;
+            }
+            if (r != gfxstream::RenderChannel::IoResult::Ok) break;
+            uint64_t now = nowNs();
+            if (uint64_t in = mLastIn.exchange(0)) {
+                gStats.hostTurns++;
+                gStats.hostNs += now - in;
+                if (now - in > 1000000) gStats.hostSlow++;
+                gStats.hostHist[histBucket(now - in)]++;
+                atomicMax(gStats.hostMax, now - in);
+                uint32_t op = mLastOp.load();
+                if (op && op < kMaxOp) {
+                    gOpTurns[op]++;
+                    gOpHostNs[op] += now - in;
+                }
+            }
+            if (!mOut->send(buf.data(), buf.size())) break;
+            gStats.outMsgs++;
+            gStats.outBytes += buf.size();
+            mLastOut = nowNs();
+        }
+    }
+
+    std::atomic<uint64_t> mLastIn{0}, mLastOut{0};
+    std::atomic<uint32_t> mLastOp{0};
+    uint32_t mFlagsLeft = 4;
+    uint64_t mSkip = 0;
+    uint8_t mHdr[8];
+    uint32_t mHdrLen = 0;
+    bool mBad = false;
+    gfxstream::RenderChannelPtr mChannel;
+    std::thread mReader;
+};
+
+class ProcessPipe : public Pipe {
+  public:
+    using Pipe::Pipe;
+    void onData(const char* data, size_t len) override {
+        mIn.append(data, len);
+        if (mPuid || mIn.size() < 4) return;
+        int32_t confirm;
+        memcpy(&confirm, mIn.data(), 4);
+        if (confirm != 100) {
+            logf("GLProcessPipe: 意外的确认值 %d", confirm);
+            return;
+        }
+        mPuid = g->nextPuid++;
+        g->renderer->onGuestGraphicsProcessCreate(mPuid);
+        mOut->send(&mPuid, sizeof(mPuid));
+    }
+    void onGuestClose() override {
+        if (mPuid) g->renderer->cleanupProcGLObjects(mPuid);
+    }
+
+  private:
+    std::string mIn;
+    uint64_t mPuid = 0;
+};
+
+class RefcountPipe : public Pipe {
+  public:
+    using Pipe::Pipe;
+    void onData(const char* data, size_t len) override { mIn.append(data, len); }
+    void onGuestClose() override {
+        if (mIn.size() >= 4 && g->onLastColorBufferRef) {
+            uint32_t handle;
+            memcpy(&handle, mIn.data(), 4);
+            g->onLastColorBufferRef(handle);
+        }
+    }
+
+  private:
+    std::string mIn;
+};
+
+// qemud 服务：每条消息前面是 4 位十六进制长度（客户机和主机两个方向都是）
+class QemudPipe : public Pipe {
+  public:
+    QemudPipe(Sink* out, std::string service) : Pipe(out), mService(std::move(service)) {}
+    void onData(const char* data, size_t len) override {
+        mIn.append(data, len);
+        while (mIn.size() >= 4) {
+            size_t n = strtoul(mIn.substr(0, 4).c_str(), nullptr, 16);
+            if (mIn.size() < 4 + n) break;
+            std::string msg = mIn.substr(4, n);
+            mIn.erase(0, 4 + n);
+            onMessage(msg);
+        }
+    }
+
+  private:
+    void reply(const std::string& msg) {
+        char hdr[5];
+        snprintf(hdr, sizeof(hdr), "%04zx", msg.size());
+        std::string out = std::string(hdr, 4) + msg;
+        mOut->send(out.data(), out.size());
+    }
+    void onMessage(const std::string& msg) {
+        if (mService == "sensors") {
+            // 传感器：先报告「一个都没有」（位掩码 0），传感器 HAL 就能正常起来；以后再接手机的真实传感器
+            if (msg == "list-sensors") reply("0");
+            return;  // set:… / set-delay:… / time:… 不用回
+        } else if (mService == "boot-properties") {
+            // qemu-props 开机时要主机给的属性（屏幕密度等），一条一条回，单独一个 '\0' 表示结束
+            // qemu-props 把每条 "名字=值" 设成系统属性，单独一个 NUL 表示结束。
+            // 需要的属性由 vinit 写进 vendor 的 build.prop（更早生效），这里不下发
+            if (msg == "list") reply(std::string(1, '\0'));
+        }
+        // hw-control（亮度、电源）：只收不回
+    }
+
+    std::string mService;
+    std::string mIn;
+};
+
+// 还没收到服务名的 pipe：攒到 '\0' 为止，再换成具体的实现
+// QemuMiscPipe：qemu-props 报告 heartbeat / bootcomplete。每条消息 = u32 长度 + 内容，回同样格式
+class MiscPipe : public Pipe {
+  public:
+    using Pipe::Pipe;
+    void onData(const char* data, size_t len) override {
+        mIn.append(data, len);
+        while (mIn.size() >= 4) {
+            uint32_t n;
+            memcpy(&n, mIn.data(), 4);
+            if (mIn.size() < 4 + (size_t)n) break;
+            std::string msg(mIn.data() + 4, strnlen(mIn.data() + 4, n));
+            mIn.erase(0, 4 + n);
+            if (msg != "heartbeat") logf("客户机：%s", msg.c_str());
+            uint32_t one = 1;
+            char reply[5];
+            memcpy(reply, &one, 4);
+            reply[4] = '\0';
+            mOut->send(reply, sizeof(reply));
+        }
+    }
+
+  private:
+    std::string mIn;
+};
+
+bool isQemudService(const std::string& s) {
+    return s == "sensors" || s == "boot-properties" || s == "hw-control";
+}
+
+std::unique_ptr<Pipe> createPipe(const std::string& name, Sink* out) {
+    if (name == "pipe:opengles") return std::make_unique<OpenglesPipe>(out);
+    if (name == "pipe:GLProcessPipe") return std::make_unique<ProcessPipe>(out);
+    if (name == "pipe:refcount") return std::make_unique<RefcountPipe>(out);
+    if (name == "pipe:QemuMiscPipe") return std::make_unique<MiscPipe>(out);
+    const std::string qemud = "pipe:qemud:";
+    if (name.compare(0, qemud.size(), qemud) == 0 && isQemudService(name.substr(qemud.size())))
+        return std::make_unique<QemudPipe>(out, name.substr(qemud.size()));
+    return nullptr;
+}
+
+// 还没收到服务名的 pipe：攒到 '\0' 为止，再换成具体的实现
+class PendingPipe {
+  public:
+    PendingPipe(Conn* conn, uint32_t id) : sink(conn, id) {}
+    PipeSink sink;
+    std::string name;
+    std::unique_ptr<Pipe> impl;
+    bool refused = false;
+};
+
+// ---- vsock ----
+#pragma pack(push, 1)
+struct VsockHdr {
+    uint64_t srcCid, dstCid;
+    uint32_t srcPort, dstPort, len;
+    uint16_t type, op;
+    uint32_t flags, bufAlloc, fwdCnt;
+};
+#pragma pack(pop)
+static_assert(sizeof(VsockHdr) == 44, "virtio_vsock_hdr");
+enum : uint16_t { kOpRequest = 1, kOpResponse = 2, kOpRst = 3, kOpShutdown = 4, kOpRw = 5,
+                  kOpCreditUpdate = 6, kOpCreditRequest = 7 };
+constexpr uint16_t kVsockStream = 1;
+constexpr uint64_t kHostCid = 2;
+constexpr uint32_t kQemudVsockPort = 5000;
+constexpr uint32_t kVsockBufAlloc = 256 * 1024;  // 主机这边的接收额度（数据收到就交给服务，不会真的攒）
+constexpr uint32_t kVsockChunk = 32 * 1024;
+
+class Vsock;
+
+// 客户机连过来的一条 vsock 连接
+class VsockStream : public Sink {
+  public:
+    VsockStream(Vsock* v, uint64_t guestCid, uint32_t guestPort, uint32_t hostPort)
+        : mV(v), guestCid(guestCid), guestPort(guestPort), hostPort(hostPort) {}
+    bool send(const void* data, size_t len) override;
+    void flush();  // 在额度内把攒着的数据发出去
+
+    Vsock* mV;
+    uint64_t guestCid;
+    uint32_t guestPort, hostPort;
+    uint32_t peerBufAlloc = 0, peerFwdCnt = 0;  // 客户机报告的接收额度
+    uint32_t txCnt = 0;                         // 发给客户机的字节数
+    uint32_t fwdCnt = 0, reportedFwdCnt = 0;    // 从客户机收下的字节数
+    std::string pending;                        // 额度不够时攒着
+    std::string name;
+    std::unique_ptr<Pipe> impl;
+};
+
+class Vsock {
+  public:
+    explicit Vsock(Conn* conn) : mConn(conn) {}
+    ~Vsock() { closeAll(); }
+
+    void onPacket(const char* p, size_t n) {
+        if (n < sizeof(VsockHdr)) return;
+        VsockHdr h;
+        memcpy(&h, p, sizeof(h));
+        if (h.len != n - sizeof(h) || h.type != kVsockStream) return;
+        const char* data = p + sizeof(h);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
+        uint64_t key = ((uint64_t)h.srcPort << 32) | h.dstPort;
+        auto it = mStreams.find(key);
+        VsockStream* st = it == mStreams.end() ? nullptr : it->second.get();
+        if (h.op == kOpRequest) {
+            if (st || h.dstPort != kQemudVsockPort) {
+                ctrl(h.srcCid, h.srcPort, h.dstPort, kOpRst, 0, 0);
+                return;
+            }
+            auto ns = std::make_unique<VsockStream>(this, h.srcCid, h.srcPort, h.dstPort);
+            st = ns.get();
+            mStreams[key] = std::move(ns);
+            credit(st, h);
+            packet(st, kOpResponse, 0, nullptr, 0);
+            return;
+        }
+        if (!st) {
+            if (h.op != kOpRst) ctrl(h.srcCid, h.srcPort, h.dstPort, kOpRst, 0, 0);
+            return;
+        }
+        credit(st, h);
+        switch (h.op) {
+            case kOpRw:
+                st->fwdCnt += h.len;
+                deliver(st, key, data, h.len);
+                if (mStreams.count(key) && st->fwdCnt - st->reportedFwdCnt >= kVsockBufAlloc / 4)
+                    packet(st, kOpCreditUpdate, 0, nullptr, 0);
+                break;
+            case kOpCreditRequest:
+                packet(st, kOpCreditUpdate, 0, nullptr, 0);
+                break;
+            case kOpShutdown:  // 客户机 close()：回 RST 结束连接
+                packet(st, kOpRst, 0, nullptr, 0);
+                drop(key);
+                break;
+            case kOpRst:
+                drop(key);
+                break;
+            default:
+                break;
+        }
+    }
+
+    void closeAll() {
+        std::lock_guard<std::recursive_mutex> lock(mLock);
+        for (auto& [k, st] : mStreams)
+            if (st->impl) st->impl->onGuestClose();
+        mStreams.clear();
+    }
+
+    // 发一个包给客户机（带上主机这边的接收额度）
+    bool packet(VsockStream* st, uint16_t op, uint32_t flags, const void* data, uint32_t len) {
+        st->reportedFwdCnt = st->fwdCnt;
+        return raw(st->guestCid, st->guestPort, st->hostPort, op, flags, st->fwdCnt, data, len);
+    }
+    std::recursive_mutex mLock;
+
+  private:
+    bool raw(uint64_t guestCid, uint32_t guestPort, uint32_t hostPort, uint16_t op, uint32_t flags,
+             uint32_t fwdCnt, const void* data, uint32_t len) {
+        std::string buf(sizeof(VsockHdr) + len, '\0');
+        VsockHdr h{kHostCid, guestCid, hostPort, guestPort, len, kVsockStream, op, flags,
+                   kVsockBufAlloc, fwdCnt};
+        memcpy(&buf[0], &h, sizeof(h));
+        if (len) memcpy(&buf[sizeof(h)], data, len);
+        return mConn->send(0, kVsock, buf.data(), buf.size());
+    }
+    void ctrl(uint64_t guestCid, uint32_t guestPort, uint32_t hostPort, uint16_t op, uint32_t flags,
+              uint32_t fwdCnt) {
+        raw(guestCid, guestPort, hostPort, op, flags, fwdCnt, nullptr, 0);
+    }
+    void credit(VsockStream* st, const VsockHdr& h) {
+        st->peerBufAlloc = h.bufAlloc;
+        st->peerFwdCnt = h.fwdCnt;
+        st->flush();
+    }
+    void deliver(VsockStream* st, uint64_t key, const char* data, size_t n) {
+        if (!st->impl) {
+            const char* nul = static_cast<const char*>(memchr(data, 0, n));
+            size_t take = nul ? (size_t)(nul - data) : n;
+            st->name.append(data, take);
+            if (!nul) return;
+            data += take + 1;
+            n -= take + 1;
+            st->impl = createPipe(st->name, st);
+            if (!st->impl) {
+                logf("没有这个服务（vsock）：%s", st->name.c_str());
+                packet(st, kOpRst, 0, nullptr, 0);
+                drop(key);
+                return;
+            }
+        }
+        if (n) st->impl->onData(data, n);
+    }
+    void drop(uint64_t key) {
+        auto it = mStreams.find(key);
+        if (it == mStreams.end()) return;
+        if (it->second->impl) it->second->impl->onGuestClose();
+        mStreams.erase(it);
+    }
+
+    Conn* mConn;
+    std::map<uint64_t, std::unique_ptr<VsockStream>> mStreams;
+};
+
+bool VsockStream::send(const void* data, size_t len) {
+    std::lock_guard<std::recursive_mutex> lock(mV->mLock);
+    pending.append(static_cast<const char*>(data), len);
+    flush();
+    return true;
+}
+
+void VsockStream::flush() {
+    while (!pending.empty()) {
+        uint32_t used = txCnt - peerFwdCnt;
+        uint32_t credit = peerBufAlloc > used ? peerBufAlloc - used : 0;
+        if (!credit) return;  // 等客户机的 CREDIT_UPDATE
+        uint32_t n = (uint32_t)std::min<size_t>({pending.size(), (size_t)credit, (size_t)kVsockChunk});
+        if (!mV->packet(this, kOpRw, 0, pending.data(), n)) return;
+        txCnt += n;
+        pending.erase(0, n);
+    }
+}
+
+void serve(int fd) {
+    Conn conn(fd);
+    {
+        std::lock_guard<std::mutex> lock(gConnLock);
+        gConn = &conn;
+    }
+    std::map<uint32_t, PendingPipe> pipes;
+    Vsock vsock(&conn);
+    std::vector<char> buf;
+    gConnectMs.store(monoMs());
+    logf("虚拟机已连接");
+    while (true) {
+        uint32_t hdr[3];
+        if (!readAll(fd, hdr, sizeof(hdr))) break;
+        uint32_t id = hdr[0], type = hdr[1], len = hdr[2];
+        if (len > kMaxPayload) {
+            logf("消息太长（%u），断开", len);
+            break;
+        }
+        buf.resize(len);
+        if (len && !readAll(fd, buf.data(), len)) break;
+
+        if (type == kSyncWait) {
+            if (len != sizeof(SyncWait)) continue;
+            gStats.syncWaits++;
+            SyncWait w;
+            memcpy(&w, buf.data(), sizeof(w));
+            fenceWaitStarted(w.timeline);
+            auto fn = g->triggerWait.load();
+            if (fn)
+                fn(w.glsync, w.thread, w.timeline);
+            else
+                syncTimelineInc(w.timeline, 1);  // 渲染器还没就绪：直接放行，别让客户机卡住
+        } else if (type == kVsock) {
+            vsock.onPacket(buf.data(), len);
+        } else if (type == kOpen) {
+            pipes.erase(id);
+            pipes.emplace(std::piecewise_construct, std::forward_as_tuple(id),
+                          std::forward_as_tuple(&conn, id));
+        } else if (type == kClose) {
+            auto it = pipes.find(id);
+            if (it != pipes.end()) {
+                if (it->second.impl) it->second.impl->onGuestClose();
+                pipes.erase(it);
+            }
+        } else if (type == kData) {
+            auto it = pipes.find(id);
+            if (it == pipes.end()) continue;
+            PendingPipe& p = it->second;
+            if (p.refused) continue;
+            const char* data = buf.data();
+            size_t n = len;
+            if (!p.impl) {
+                const char* nul = static_cast<const char*>(memchr(data, 0, n));
+                size_t take = nul ? (size_t)(nul - data) : n;
+                p.name.append(data, take);
+                if (!nul) continue;
+                data += take + 1;
+                n -= take + 1;
+                p.impl = createPipe(p.name, &p.sink);
+                if (!p.impl) {
+                    logf("没有这个服务：%s", p.name.c_str());
+                    p.refused = true;
+                    conn.send(id, kClose, nullptr, 0);
+                    continue;
+                }
+            }
+            if (n) p.impl->onData(data, n);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(gConnLock);
+        gConn = nullptr;
+    }
+    logf("虚拟机断开，清理 %zu 个 pipe", pipes.size());
+    vsock.closeAll();
+    for (auto& [id, p] : pipes)
+        if (p.impl) p.impl->onGuestClose();
+    pipes.clear();
+}
+
+bool initRenderer(int width, int height) {
+    if (g) return true;
+    g = new Global();
+    gfxstream::host::FeatureSet features;
+    // 主机端用 EGL/GLES（手机没有桌面 OpenGL），不开窗口；客户机只用 GLES，不用 Vulkan
+    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, EglOnEgl, true);
+    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, Surfaceless, true);
+    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, GlesDynamicVersion, true);
+    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, HostComposition, true);
+    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, NoDelayCloseColorBuffer, true);
+    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, GlPipeChecksum, false);
+    // 颜色缓冲的生命周期跟客户机里 refcount pipe 的文件走（所有进程都关了才释放）。
+    // 关掉的话 gfxstream 按「哪个进程 open/close」计数，分配器进程一 close 别的进程还在用的缓冲就没了
+    // （手机上 surfaceflinger 刷屏 bad color buffer handle）。官方模拟器 API 26 以上都开着。
+    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, RefCountPipe, true);
+    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, Vulkan, false);
+    // App 的「异步」开关经这个环境变量传进来（v44）：
+    //   GlAsyncSwap：客户机 eglSwapBuffers 用 GPU 栅栏（goldfish_sync）代替 eglWaitClient，
+    //     不用每帧等主机 GPU 画完才把缓冲交给合成服务；
+    //   AsyncComposeSupport：合成器（hwc3）用 rcComposeAsync，surfaceflinger 送显不用等主机合成并贴到手机窗口。
+    //   SyncBufferData:disabled（v46，vmgfx 自己的）：glBufferData 不再走要回话的 glBufferDataSyncAEMU。
+    const char* extra = getenv("VMGFX_FEATURES");
+    logf("渲染器附加特性：%s", extra && *extra ? extra : "无（同步交换、同步合成）");
+    if (extra && *extra) {
+        std::string s(extra);
+        size_t start = 0;
+        while (start <= s.size()) {
+            size_t end = s.find_first_of(",;", start);
+            std::string f = s.substr(start, end == std::string::npos ? std::string::npos : end - start);
+            // SyncBufferData:disabled 不是 gfxstream 的特性名，是 vmgfx 自己的开关（v46）：
+            // 主机不报 ANDROID_EMU_sync_buffer_data，客户机 glBufferData 就不再每次等回话。
+            if (f == "SyncBufferData:disabled") setenv("VMGFX_NO_SYNC_BUFFER_DATA", "1", 1);
+            else if (!f.empty()) features.processFeatureString(f, "VMGFX_FEATURES");
+            if (end == std::string::npos) break;
+            start = end + 1;
+        }
+    }
+    setenv("ANDROID_EMU_HEADLESS", "1", 0);
+    setenv("ANDROID_EGL_ON_EGL", "1", 0);
+
+    g->lib = gfxstream::initLibrary();
+    g->lib->setLogger(gfxLog);
+    g->lib->setRenderer(SELECTED_RENDERER_HOST);
+    g->lib->setGuestAndroidApiLevel(34);
+    g->lib->setSyncDevice(syncCreateTimeline, syncCreateFence, syncTimelineInc, syncDestroyTimeline,
+                          syncRegisterTriggerWait, syncDeviceExists);
+#ifdef __ANDROID__
+    const bool useSubWindow = true;  // 画到 App 的 SurfaceView 上
+#else
+    const bool useSubWindow = false;  // 云端测试（Mesa 无窗口）
+#endif
+    g->fbWidth = width;
+    g->fbHeight = height;
+    g->renderer = g->lib->initRenderer(width, height, features, useSubWindow);
+    if (!g->renderer) {
+        logf("渲染器初始化失败");
+        delete g;
+        g = nullptr;
+        return false;
+    }
+    g->onLastColorBufferRef = g->lib->getOnLastColorBufferRef();
+    auto hw = g->renderer->getHardwareStrings();
+    logf("渲染器就绪 %dx%d：%s / %s / %s", width, height, hw.vendor.c_str(), hw.renderer.c_str(),
+         hw.version.c_str());
+    {
+        std::lock_guard<std::mutex> lock(gWinLock);
+        if (gWin) applyWindowLocked();
+    }
+    return true;
+}
+
+int listenOn(const char* addr) {
+    int fd;
+    if (strncmp(addr, "tcp:", 4) == 0) {
+        fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        sin.sin_port = htons(atoi(addr + 4));
+        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(fd, (sockaddr*)&sin, sizeof(sin)) < 0) return -errno;
+    } else {
+        fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_un sun{};
+        sun.sun_family = AF_UNIX;
+        size_t n = strlen(addr);
+        if (n == 0 || n >= sizeof(sun.sun_path)) return -EINVAL;
+        memcpy(sun.sun_path, addr, n);
+        if (addr[0] == '@') sun.sun_path[0] = '\0';
+        else unlink(addr);
+        if (bind(fd, (sockaddr*)&sun, offsetof(sockaddr_un, sun_path) + n) < 0) return -errno;
+    }
+    if (listen(fd, 4) < 0) return -errno;
+    return fd;
+}
+
+std::atomic<int> gListenFd{-1};
+
+}  // namespace
+
+extern "C" int vmgfx_run(const char* addr, int width, int height) {
+    signal(SIGPIPE, SIG_IGN);
+    int lfd = listenOn(addr);
+    if (lfd < 0) {
+        logf("监听 %s 失败：%s", addr, strerror(-lfd));
+        return lfd;
+    }
+    gListenFd = lfd;
+    logf("在 %s 等虚拟机连接", addr);
+    // 这个线程之后建的线程（渲染器初始化、每条 pipe 的读线程、gfxstream 的 PostWorker 和
+    // 各客户机 GL 线程）都继承它的 nice。调到 -8（和安卓系统的显示合成线程同级），
+    // 手机忙的时候渲染器少排队，客户机等 GL 回包的时间就短
+    if (setpriority(PRIO_PROCESS, 0, -8) == 0)
+        logf("渲染线程优先级：nice %d", getpriority(PRIO_PROCESS, 0));
+    else
+        logf("渲染线程优先级调不了：%s", strerror(errno));
+    // 渲染器在第一次有虚拟机连上时才初始化（初始化要几百毫秒，用不上就不做）
+    while (true) {
+        int fd = accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
+        if (fd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        if (!initRenderer(width, height)) {
+            close(fd);
+            continue;
+        }
+        serve(fd);
+        close(fd);
+    }
+    return 0;
+}
+
+extern "C" int vmgfx_input(const void* events, int count) {
+    if (count <= 0 || count > 512) return -1;
+    std::lock_guard<std::mutex> lock(gConnLock);
+    if (!gConn) return -1;  // 虚拟机还没连上
+    return gConn->send(0, kInput, events, (size_t)count * 8) ? 0 : -1;
+}
+
+extern "C" void vmgfx_set_window(void* window, int width, int height) {
+#ifdef __ANDROID__
+    std::lock_guard<std::mutex> lock(gWinLock);
+    if (window == gWin && width == gWinW && height == gWinH) return;
+    if (window) ANativeWindow_acquire(static_cast<ANativeWindow*>(window));
+    void* old = gWin;
+    gWin = window;
+    gWinW = width;
+    gWinH = height;
+    applyWindowLocked();  // 先让渲染器放开旧窗口，再释放它
+    if (old) ANativeWindow_release(static_cast<ANativeWindow*>(old));
+#else
+    (void)window, (void)width, (void)height;
+#endif
+}
+
+extern "C" void vmgfx_log_file(const char* path) {
+    std::lock_guard<std::mutex> lock(gLogLock);
+    if (gLogFile) fclose(gLogFile);
+    gLogFile = path && *path ? fopen(path, "a") : nullptr;
+}
+
+extern "C" void vmgfx_stop(void) {
+    int fd = gListenFd.exchange(-1);
+    if (fd >= 0) {
+        shutdown(fd, SHUT_RDWR);
+        close(fd);
+    }
+}
+
+#ifdef VMGFX_MAIN
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        fprintf(stderr, "用法：%s <socket 路径 | @抽象名 | tcp:端口> [宽 高]\n", argv[0]);
+        return 1;
+    }
+    int w = argc > 3 ? atoi(argv[2]) : 720, h = argc > 3 ? atoi(argv[3]) : 1280;
+    return vmgfx_run(argv[1], w, h) == 0 ? 0 : 1;
+}
+#endif
+
+// 统计取一次清零一次：返回上次调用以来的 opengles 收发量和往返时间
+extern "C" int vmgfx_stats(char* out, int size) {
+    uint64_t now = nowNs(), since = gStats.since.exchange(now);
+    double sec = since ? (now - since) / 1e9 : 0;
+    uint64_t inM = gStats.inMsgs.exchange(0), inB = gStats.inBytes.exchange(0);
+    uint64_t outM = gStats.outMsgs.exchange(0), outB = gStats.outBytes.exchange(0);
+    uint64_t gT = gStats.guestTurns.exchange(0), gN = gStats.guestNs.exchange(0), gS = gStats.guestSlow.exchange(0);
+    uint64_t hT = gStats.hostTurns.exchange(0), hN = gStats.hostNs.exchange(0), hS = gStats.hostSlow.exchange(0);
+    uint64_t sw = gStats.syncWaits.exchange(0);
+    uint64_t h[6], hh[6], fh[4];
+    for (int i = 0; i < 6; i++) h[i] = gStats.guestHist[i].exchange(0);
+    for (int i = 0; i < 6; i++) hh[i] = gStats.hostHist[i].exchange(0);
+    for (int i = 0; i < 4; i++) fh[i] = gStats.fenceHist[i].exchange(0);
+    uint64_t hMax = gStats.hostMax.exchange(0);
+    uint64_t fN = gStats.fenceN.exchange(0), fNs = gStats.fenceNs.exchange(0), fMax = gStats.fenceMax.exchange(0);
+    int n = snprintf(out, size,
+                    "%.1f 秒：客户机→主机 %llu 条 %.1f MB，主机→客户机 %llu 条 %.1f MB；"
+                    "往返 %llu 次，每次主机耗时 %.2f ms（超 1ms 的 %llu 次），客户机耗时 %.2f ms（超 1ms 的 %llu 次）；"
+                    "栅栏等待 %llu 次；客户机耗时分布 <0.1ms %llu、<0.3ms %llu、<1ms %llu、<3ms %llu、<10ms %llu、"
+                    "≥10ms %llu（≥10ms 的多半是两帧之间闲着，不算进平均）",
+                    sec, (unsigned long long)inM, inB / 1048576.0, (unsigned long long)outM, outB / 1048576.0,
+                    (unsigned long long)hT, hT ? hN / 1e6 / hT : 0.0, (unsigned long long)hS,
+                    gT ? gN / 1e6 / gT : 0.0, (unsigned long long)gS, (unsigned long long)sw,
+                    (unsigned long long)h[0], (unsigned long long)h[1], (unsigned long long)h[2],
+                    (unsigned long long)h[3], (unsigned long long)h[4], (unsigned long long)h[5]);
+    if (n < 0 || n >= size) return n;
+    n += snprintf(out + n, size - n,
+                    "；主机耗时分布 <0.1ms %llu、<0.3ms %llu、<1ms %llu、<3ms %llu、<10ms %llu、≥10ms %llu，最长 %.1f ms"
+                    "；栅栏放行 %llu 次，平均 %.2f ms，最长 %.1f ms，分布 <1ms %llu、<3ms %llu、<10ms %llu、≥10ms %llu",
+                    (unsigned long long)hh[0], (unsigned long long)hh[1], (unsigned long long)hh[2],
+                    (unsigned long long)hh[3], (unsigned long long)hh[4], (unsigned long long)hh[5], hMax / 1e6,
+                    (unsigned long long)fN, fN ? fNs / 1e6 / fN : 0.0, fMax / 1e6,
+                    (unsigned long long)fh[0], (unsigned long long)fh[1], (unsigned long long)fh[2],
+                    (unsigned long long)fh[3]);
+    if (n < 0 || n >= size) return n;
+    // 引起往返最多的调用
+    std::vector<std::pair<uint32_t, uint32_t>> ops;
+    uint64_t opNs[kMaxOp];
+    for (uint32_t i = 0; i < kMaxOp; i++) {
+        uint32_t c = gOpTurns[i].exchange(0);
+        opNs[i] = gOpHostNs[i].exchange(0);
+        if (c) ops.push_back({c, i});
+    }
+    std::sort(ops.begin(), ops.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    n += snprintf(out + n, size - n, "；往返最多的调用（次数/主机平均 ms）：");
+    for (size_t i = 0; i < ops.size() && i < 14 && n < size; i++) {
+        uint32_t op = ops[i].second;
+        const char* name = nullptr;
+        for (const auto& e : kVmgfxOpNames)
+            if (e.op == op) name = e.name;
+        char tmp[16];
+        if (!name) {
+            snprintf(tmp, sizeof(tmp), "#%u", op);
+            name = tmp;
+        }
+        n += snprintf(out + n, size - n, "%s%s %u/%.2f", i ? "、" : "", name, ops[i].first,
+                      opNs[op] / 1e6 / ops[i].first);
+    }
+    uint64_t bad = gOpBadStreams.exchange(0);
+    if (bad && n < size) n += snprintf(out + n, size - n, "（%llu 条 pipe 指令流解析不了没算）", (unsigned long long)bad);
+    return n;
+}

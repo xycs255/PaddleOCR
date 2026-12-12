@@ -1,0 +1,58 @@
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -918,6 +918,35 @@
+ 	return 0;
+ }
+ 
++/*
++ * A stale read, described: through the linear map (always right: all of
++ * physical memory is mapped there, the same in every host process) the
++ * page the PTE names either holds this generation -- then this process
++ * maps an old page at that address -- or not, and the writer wrote into
++ * an old page of its own. Then: does replaying the unmap log cure it (a
++ * shootdown that did not reach here) or only mapping the page afresh
++ * (an unmap nobody logged)?
++ */
++static void cx_stale_report(u32 *p, u32 got, u32 want)
++{
++	unsigned long a = (unsigned long) p;
++	struct page *pg = vmalloc_to_page(p);
++	u32 lin = pg ? READ_ONCE(*(u32 *)(page_address(pg) + offset_in_page(a))) : 0;
++	u32 after_log, after_map;
++
++	os_cohost_kvm_catch_up();
++	after_log = READ_ONCE(*p);
++	um_tlb_map_kernel_page(a);
++	after_map = READ_ONCE(*p);
++	pr_info("cohost_test:   C1.10b stale: %lx read gen %u, want %u; page by the linear map: %u "
++		"(%s); after replaying the log: %u, after mapping afresh: %u; host pid %d, %s, "
++		"cpu %d, log %lu\n", a, got, want, lin,
++		lin == want ? "this process maps an old page" : "the writer wrote an old page",
++		after_log, after_map, os_cohost_host_pid(),
++		os_cohost_is_borrower() ? "borrower" : "kernel process", smp_processor_id(),
++		os_cohost_kvm_logged());
++}
++
+ static void cx_check_buf(void)
+ {
+ 	unsigned long flags;
+@@ -925,11 +954,15 @@
+ 
+ 	spin_lock_irqsave(&cx_buf_lock, flags);
+ 	if (cx_buf) {
+-		for (i = 0; i < CX_BUF_SIZE / 4; i += PAGE_SIZE / 4)
+-			if (READ_ONCE(cx_buf[i]) != cx_buf_gen) {
+-				cx_buf_stale++;
++		for (i = 0; i < CX_BUF_SIZE / 4; i += PAGE_SIZE / 4) {
++			u32 v = READ_ONCE(cx_buf[i]);
++
++			if (v != cx_buf_gen) {
++				if (cx_buf_stale++ < 4)
++					cx_stale_report(&cx_buf[i], v, cx_buf_gen);
+ 				break;
+ 			}
++		}
+ 		cx_buf_checks++;
+ 	}
+ 	spin_unlock_irqrestore(&cx_buf_lock, flags);

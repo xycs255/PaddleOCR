@@ -1,0 +1,128 @@
+package com.xycs.vmbench;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/**
+ * 一台虚拟手机：名字、系统、硬件、Root。每台一个目录（files/vms/&lt;id&gt;/），放 config.json、自己的
+ * /data（userdata.img）、init_boot 分区（init_boot.img）和开机记录（logs/）。系统镜像多台共用。
+ */
+public final class VmConfig {
+  public static final String STOCK = "stock";
+  /** 导入的系统：「gsi:<导入的编号>」，对应 files/gsis/<编号>/（v85 及以前只有一个，叫「gsi」，v86 搬成 gsi:g1） */
+  public static final String GSI_PREFIX = "gsi:";
+  public static final String ROOT_OFFICIAL = "official", ROOT_NOVA = "nova", ROOT_NONE = "none";
+
+  public final String id;
+  public final File dir;
+  public String name = "虚拟手机";
+  /** stock = 原版 Android 14；gsi:<编号> = 导入的系统（只换 system，vendor 用原版的） */
+  public String system = STOCK;
+  public int cpus = 4;
+  /** 0 = 自动（手机内存的 1/3，2–8 GB） */
+  public int memMb;
+  /** VmStore.RES 的下标 */
+  public int res;
+  /** 0 = 按分辨率（宽 360dp） */
+  public int dpi;
+  public String root = ROOT_OFFICIAL;
+  public boolean net = true;
+  /** 打开 App 时自动开机（只能有一台开着） */
+  public boolean autoBoot;
+  /** 开机完成后自动进入画面 */
+  public boolean autoEnter = true;
+  public long created;
+  public long lastRun;
+  /** 上次开机到完成用了几秒（0 = 还没开完过） */
+  public int bootSec;
+
+  VmConfig(String id, File dir) {
+    this.id = id;
+    this.dir = dir;
+  }
+
+  public File userdata() {
+    return new File(dir, "userdata.img");
+  }
+
+  public File logs() {
+    File d = new File(dir, "logs");
+    d.mkdirs();
+    return d;
+  }
+
+  public boolean isGsi() {
+    return system.startsWith("gsi");
+  }
+
+  /** 用的是哪个导入的系统（不是 GSI 就是 null） */
+  public String gsiId() {
+    return system.startsWith(GSI_PREFIX) ? system.substring(GSI_PREFIX.length()) : null;
+  }
+
+  public static String gsi(String id) {
+    return GSI_PREFIX + id;
+  }
+
+  public boolean hasRoot() {
+    return !ROOT_NONE.equals(root);
+  }
+
+  public int[] resolution() {
+    return VmStore.RES[Math.max(0, Math.min(res, VmStore.RES.length - 1))];
+  }
+
+  static VmConfig load(File dir) throws IOException {
+    VmConfig c = new VmConfig(dir.getName(), dir);
+    byte[] b;
+    try (FileInputStream in = new FileInputStream(new File(dir, "config.json"))) {
+      b = new byte[(int) Math.min(1 << 20, in.getChannel().size())];
+      int n = 0;
+      while (n < b.length) {
+        int r = in.read(b, n, b.length - n);
+        if (r < 0) break;
+        n += r;
+      }
+    }
+    try {
+      JSONObject o = new JSONObject(new String(b, StandardCharsets.UTF_8));
+      c.name = o.optString("name", c.name);
+      c.system = o.optString("system", STOCK);
+      c.cpus = o.optInt("cpus", 4);
+      c.memMb = o.optInt("memMb", 0);
+      c.res = o.optInt("res", 0);
+      c.dpi = o.optInt("dpi", 0);
+      c.root = o.optString("root", ROOT_OFFICIAL);
+      c.net = o.optBoolean("net", true);
+      c.autoBoot = o.optBoolean("autoBoot", false);
+      c.autoEnter = o.optBoolean("autoEnter", true);
+      c.created = o.optLong("created", dir.lastModified());
+      c.lastRun = o.optLong("lastRun", 0);
+      c.bootSec = o.optInt("bootSec", 0);
+    } catch (JSONException e) {
+      throw new IOException("config.json 坏了：" + e.getMessage());
+    }
+    return c;
+  }
+
+  public synchronized void save() {
+    try {
+      JSONObject o = new JSONObject();
+      o.put("name", name).put("system", system).put("cpus", cpus).put("memMb", memMb).put("res", res).put("dpi", dpi)
+          .put("root", root).put("net", net).put("autoBoot", autoBoot).put("autoEnter", autoEnter)
+          .put("created", created).put("lastRun", lastRun).put("bootSec", bootSec);
+      File tmp = new File(dir, "config.json.tmp");
+      try (FileOutputStream out = new FileOutputStream(tmp)) {
+        out.write(o.toString(2).getBytes(StandardCharsets.UTF_8));
+        out.getFD().sync();
+      }
+      if (!tmp.renameTo(new File(dir, "config.json"))) tmp.delete();
+    } catch (Exception ignored) {
+    }
+  }
+}

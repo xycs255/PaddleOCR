@@ -1,0 +1,95 @@
+um/cohost: cohost= names a directory, and a symlinked program by its exec'd name
+
+R3 widens cohost= to the early daemons, netd, surfaceflinger and the HALs.
+Two of them cannot be named with exe_file alone:
+- about 36 HALs live in /vendor/bin/hw, more than 16 entries and 255
+  characters can list; an entry that ends in '/' now names every
+  executable below that directory (full path, prefix match);
+- ueventd is a symlink to init, so its exe_file is /system/bin/init;
+  a basename entry of at most 14 characters now also matches the comm,
+  which begin_new_exec() has just set to the exec'd name (uncut at that
+  length, so equal means the whole name).
+
+Test (vm.cohost_selftest busybox script, cohost=echo,/d/,echoabcdefghijk):
+before, no program runs co-hosted; after, '/echo' (a link to busybox) and
+'/d/busybox' run co-hosted, '/cohost/busybox echo' and the 19-character
+link do not.
+
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -789,8 +789,19 @@
+  * A program is named by its executable: an entry with a '/' is the full
+  * path of exe_file as d_path() gives it (the task's own root, so after
+  * init's switch_root it is /system/bin/...), one without is its basename.
+- * Never the comm: it is cut to 15 characters, and many HALs share
+- * "android.hardwar". An executable that is gone from its path by the
++ * An entry that ends in '/' is a directory, by full path, and names every
++ * executable below it: the R3 list has about 36 HALs in /vendor/bin/hw,
++ * which neither 16 entries nor 255 characters can list one by one.
++ * Not the comm as a rule: it is cut to 15 characters, and many HALs share
++ * "android.hardwar". But exe_file is the target of a symlink, so a program
++ * that is a link to another one (ueventd is /system/bin/ueventd -> init)
++ * can only be told apart by the name it was exec'd under, and that is
++ * what the comm holds at this point: begin_new_exec() has just set it to
++ * the basename of the exec'd path (of the file, for an exec by fd). So
++ * a basename entry of at most 14 characters also matches the comm: a
++ * comm that short was not cut, so equal means the whole name.
++ *
++ * An executable that is gone from its path by the
+  * time it runs does not match -- one unlinked or renamed over while it
+  * was being exec'd, /proc/self/exe after an update replaced the file, a
+  * memfd: d_path() ends its path with " (deleted)", and the match takes
+@@ -820,7 +831,9 @@
+ "cohost=off|all|init|<path-or-basename>[,...]\n"
+ "    Run these programs co-hosted, each in a host process of its own that\n"
+ "    also maps the kernel: \"all\", pid 1's first exec (\"init\"), or up to\n"
+-"    16 executables by full path or by basename. Needs kimage=shared,\n"
++"    16 executables by full path or by basename (or the name a symlink\n"
++"    exec'd them under), or every one below a directory given as a full\n"
++"    path ending in '/'. Needs kimage=shared,\n"
+ "    cohost_layout=1, SMP and seccomp userspace; without them a warning,\n"
+ "    and the kernel stays classic. Default: off.\n\n");
+ 
+@@ -849,6 +862,9 @@
+ 		}
+ 		if (cohost_policy_n == COHOST_POLICY_MAX)
+ 			return "has more than 16 entries";
++		/* a directory is matched as a prefix of the full path */
++		if (e[strlen(e) - 1] == '/' && e[0] != '/')
++			return "has a directory entry that is not a full path";
+ 		cohost_policy_list[cohost_policy_n++] = e;
+ 	}
+ 	return NULL;
+@@ -911,7 +927,8 @@
+ 	bool first_init = false, hit = false;
+ 	struct file *exe;
+ 	char *buf, *path;
+-	const char *base;
++	const char *base, *e;
++	size_t len;
+ 	int i;
+ 
+ 	if (!cohost_policy_on)
+@@ -932,9 +949,18 @@
+ 	if (!IS_ERR(path)) {
+ 		base = strrchr(path, '/');
+ 		base = base ? base + 1 : path;
+-		for (i = 0; i < cohost_policy_n && !hit; i++)
+-			hit = !strcmp(cohost_policy_list[i],
+-				      strchr(cohost_policy_list[i], '/') ? path : base);
++		for (i = 0; i < cohost_policy_n && !hit; i++) {
++			e = cohost_policy_list[i];
++			len = strlen(e);
++			if (e[len - 1] == '/')
++				hit = !strncmp(e, path, len);
++			else if (strchr(e, '/'))
++				hit = !strcmp(e, path);
++			else
++				hit = !strcmp(e, base) ||
++				      (len < TASK_COMM_LEN - 1 &&
++				       !strcmp(e, current->comm));
++		}
+ 	}
+ 	if (buf)
+ 		__putname(buf);

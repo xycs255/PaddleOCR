@@ -1,0 +1,694 @@
+Subject: [PATCH] um/cohost: move fork, thread start and reaping out of the test
+
+How a co-hosted task's fork child gets a borrower of its own, how a new
+thread gets a host thread in its creator's borrower, and how both are
+reaped after their task is freed still lived in cohost_test.c, with the
+counters the test reports (C3 entry#0). kernel/process.c reached them
+through externs of its own.
+
+They move into kernel/cohost.c: struct cohost_child, cohost_child_main,
+cohost_child_start, cohost_thread_create, cohost_thread_start, the
+reaper (cx_reap, now cohost_reap) and arch_release_task_struct. The code
+is the same; the test's names become runtime ones:
+
+- the C1.8b and C2 counters become cohost_stat_* atomics, which the
+  test reads (cx_exit waits on the thread ones as before)
+- CX_ENTRY_ORDER becomes COHOST_ENTRY_ORDER, and it and
+  BORROW_STACK_ORDER go to asm/cohost.h, as do process.c's externs
+- os_cohost_exec_setup() with the six entries, the same in the test's
+  borrower and a fork child's, is cohost_setup_entries()
+
+cohost_child_start() is split: its move into a fresh borrower is now
+cohost_move_current(), callable from any kernel-process context of a
+task with a co-hosted mm that holds no locks. It returns only on
+failure, with everything freed, and leaves to the caller what the task
+does then; a fork child still counts as lost and exits. That is what
+production will use (entry#8): os_cohost_lend_home() and
+cohost_exec_thread() stay the test's alone.
+
+No behaviour change: the cohost_test lines are the same. cohost-hello
+gets one more item, execve in a second thread of a forked child (the
+critic's question about exec from a non-main thread): the parent sees
+the new program's exit status for the child's pid, and the C1.8b line
+still counts every borrower reaped once.
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -1,8 +1,8 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ /*
+  * Co-hosted mode (android/docs/cohost.md): the kernel side of a co-hosted
+- * task's entries, arch/um/kernel/cohost.c. The host side is
+- * arch/um/os-Linux/cohost.c (os_cohost_* in os.h).
++ * task's entries, borrowers and host threads, arch/um/kernel/cohost.c.
++ * The host side is arch/um/os-Linux/cohost.c (os_cohost_* in os.h).
+  */
+ #ifndef __UM_COHOST_H
+ #define __UM_COHOST_H
+@@ -11,6 +11,10 @@
+ #include <linux/percpu.h>
+ #include <linux/types.h>
+ 
++/* a borrower's kernel stack; the entries' stack, as COHOST_ENTRY_SIZE on the host side */
++#define BORROW_STACK_ORDER	2	/* 16 KiB */
++#define COHOST_ENTRY_ORDER	4	/* host signal frames are big where SVE/SME are */
++
+ struct uml_pt_regs;
+ struct mm_struct;
+ struct task_struct;
+@@ -61,6 +65,10 @@
+ })
+ extern atomic_t cohost_stat_execs, cohost_stat_sigs, cohost_stat_vforks,
+ 		cohost_stat_refaults;
++extern atomic_t cohost_stat_children, cohost_stat_reaped, cohost_stat_lost,
++		cohost_stat_early;
++extern atomic_t cohost_stat_threads, cohost_stat_thread_runs,
++		cohost_stat_threads_reaped;
+ 
+ extern int cohost_map_range(struct mm_struct *mm, unsigned long start,
+ 			    unsigned long end, int replace, int *mapped);
+@@ -73,5 +81,15 @@
+ extern void cohost_exec_user_exit(struct uml_pt_regs *r);
+ extern void cohost_exec_relay(int sig, int code, unsigned long addr,
+ 			      struct uml_pt_regs *r);
++/* os_cohost_exec_setup() with all of them */
++extern int cohost_setup_entries(void);
++
++/* the current task (kernel process, co-hosted mm) to a new borrower; on failure only */
++extern int cohost_move_current(void);
++/* kernel/process.c: a co-hosted task's fork child moves to its own borrower */
++extern void __noreturn cohost_child_start(void);
++/* kernel/process.c (C2): a thread of a co-hosted task, a host thread in its borrower */
++extern int cohost_thread_create(struct task_struct *p);
++extern void __noreturn cohost_thread_start(void);
+ 
+ #endif
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -6,6 +6,10 @@
+  * cohost.c) come here for every syscall, page fault, kernel-mode fault
+  * and trap of the guest, and on every way back to it.
+  *
++ * A co-hosted task's fork child and its threads get their borrower or
++ * host thread here too, and the borrowers are reaped here after their
++ * task is gone.
++ *
+  * This is the runtime, not the test: cohost_test (cohost_test.c) only
+  * starts the first co-hosted program. What the test needs on these paths
+  * -- the first task's exit and fault going back to it, its marks, its
+@@ -20,6 +24,12 @@
+ #include <linux/pgtable.h>
+ #include <linux/uaccess.h>
+ #include <linux/atomic.h>
++#include <linux/slab.h>
++#include <linux/gfp.h>
++#include <linux/llist.h>
++#include <linux/workqueue.h>
++#include <linux/sched/task.h>
++#include <asm/sections.h>
+ #include <asm/tlbflush.h>
+ #include <asm/unistd.h>
+ #include <asm/cohost.h>
+@@ -44,6 +54,13 @@
+  * again after a fault that changed no PTE.
+  */
+ atomic_t cohost_stat_execs, cohost_stat_sigs, cohost_stat_vforks, cohost_stat_refaults;
++/*
++ * C1.8b: borrowers started for forked children, reaped after their task
++ * died, lost, killed before they first ran. C2: guest threads created,
++ * started in their host thread, reaped.
++ */
++atomic_t cohost_stat_children, cohost_stat_reaped, cohost_stat_lost, cohost_stat_early;
++atomic_t cohost_stat_threads, cohost_stat_thread_runs, cohost_stat_threads_reaped;
+ 
+ /*
+  * Realize [start, end) of mm in this host process: every present pte
+@@ -266,3 +283,220 @@
+ 	atomic_inc(&cohost_stat_sigs);
+ 	force_sig_fault(sig, code, (void __user *) addr);
+ }
++
++/* All of the above, as the entries of this borrower (or host thread) */
++int cohost_setup_entries(void)
++{
++	return os_cohost_exec_setup((unsigned long) __binary_start,
++				    cohost_entry_regs, cohost_exec_syscall,
++				    cohost_exec_fault, cohost_exec_kfault,
++				    cohost_exec_user_exit, cohost_exec_relay);
++}
++
++/*
++ * C1.8b: a co-hosted task's fork child (copy_thread() gives it
++ * cohost_fork_handler) starts in the kernel process, like every new task,
++ * and moves to a borrower of its own there: forked from the kernel process
++ * (through the spawner), with the child's mm synced in whole and its
++ * registers -- the parent's, x0 = 0 -- loaded on the way into the guest.
++ * From then on its home is that borrower, until it dies there.
++ */
++struct cohost_child {
++	struct os_cohost_home home;
++	struct page *stack, *entry;
++	int pid;
++	struct llist_node dead;
++	/* C2: a thread -- a host thread in its creator's borrower */
++	int thread;
++	int ctid;			/* the host clears it when the thread is gone */
++	struct page *tls;		/* its host TLS */
++	unsigned int tls_order;
++};
++
++static int cohost_child_main(void *p)
++{
++	struct cohost_child *c = p;
++	struct mm_struct *mm = current->mm;
++	int err;
++
++	local_irq_enable();
++	atomic_inc(&cohost_stat_children);
++	os_cohost_set_entry_stack(page_address(c->entry), PAGE_SIZE << COHOST_ENTRY_ORDER);
++	err = cohost_setup_entries();
++	if (!err) {
++		mmap_read_lock(mm);
++		flush_tlb_mm(mm);
++		mmap_read_unlock(mm);
++		err = um_tlb_sync(mm);
++	}
++	if (!err)
++		os_cohost_run_guest();
++	/* could not start, or kernel code failed in it: the task cannot go on */
++	atomic_inc(&cohost_stat_lost);
++	do_group_exit(SIGKILL);
++}
++
++/*
++ * Move the current task, in the kernel process, to a borrower of its own
++ * for good: forked from the kernel process, with the task's mm synced in
++ * whole and its pt_regs loaded on the way into the guest. Its kernel
++ * stack frame here is never resumed: from then on its home is that
++ * borrower, until it dies there, and the borrower is reaped after the
++ * task is freed (arch_release_task_struct()). The mm must be co-hosted.
++ * Callable from any kernel-process context of the task that holds no
++ * locks -- what runs next on this CPU is whatever the scheduler picks.
++ * Returns only on failure, with nothing left allocated: what the task
++ * does then is the caller's choice.
++ */
++int cohost_move_current(void)
++{
++	struct cohost_child *c;
++	unsigned long flags;
++	int err = -ENOMEM;
++
++	/* already in a borrower, or a thread of one */
++	if (current->thread.cohost_home || current->thread.cohost_child)
++		return -EBUSY;
++	if (!current->mm || !current->mm->context.cohost)
++		return -EINVAL;
++	c = kzalloc(sizeof(*c), GFP_KERNEL);
++	if (!c)
++		return -ENOMEM;
++	c->stack = alloc_pages(GFP_KERNEL, BORROW_STACK_ORDER);
++	c->entry = alloc_pages(GFP_KERNEL, COHOST_ENTRY_ORDER);
++	if (!c->stack || !c->entry)
++		goto fail;
++	local_irq_save(flags);
++	/* home first: the borrower may preempt the task straight away */
++	current->thread.cohost_home = &c->home;
++	current->thread.cohost_child = c;
++	err = os_cohost_move_home(smp_processor_id(), page_address(c->stack) +
++				  (PAGE_SIZE << BORROW_STACK_ORDER), cohost_child_main, c,
++				  &c->home, &c->pid);
++	/* only on failure */
++	current->thread.cohost_home = NULL;
++	current->thread.cohost_child = NULL;
++	local_irq_restore(flags);
++fail:
++	if (c->stack)
++		__free_pages(c->stack, BORROW_STACK_ORDER);
++	if (c->entry)
++		__free_pages(c->entry, COHOST_ENTRY_ORDER);
++	kfree(c);
++	return err;
++}
++
++/* From cohost_fork_handler() (kernel/process.c), in the kernel process */
++void __noreturn cohost_child_start(void)
++{
++	int err;
++
++	/* killed before it ever ran: no borrower needed to die */
++	if (fatal_signal_pending(current)) {
++		atomic_inc(&cohost_stat_early);
++		do_exit(SIGKILL);
++	}
++	err = cohost_move_current();
++	pr_err("cohost: no borrower for forked pid %d: %d\n", task_pid_nr(current), err);
++	atomic_inc(&cohost_stat_lost);
++	do_exit(SIGKILL);
++}
++
++/*
++ * C2: copy_thread() for CLONE_VM in a co-hosted task, in the creator's
++ * borrower: a host thread there for the new task, parked on its home
++ * until the scheduler first picks the task. It starts in
++ * cohost_thread_handler() -> cohost_thread_start(), on that host thread.
++ */
++int cohost_thread_create(struct task_struct *p)
++{
++	unsigned long need = os_cohost_thread_tls_size();
++	struct cohost_child *c;
++	int err = -ENOMEM;
++
++	if (!need)
++		return -EINVAL;
++	c = kzalloc(sizeof(*c), GFP_KERNEL);
++	if (!c)
++		return -ENOMEM;
++	c->thread = 1;
++	c->tls_order = get_order(need);
++	c->entry = alloc_pages(GFP_KERNEL, COHOST_ENTRY_ORDER);
++	c->tls = alloc_pages(GFP_KERNEL, c->tls_order);
++	if (!c->entry || !c->tls)
++		goto fail;
++	err = os_cohost_thread_create(&c->home, page_address(c->entry),
++				      page_address(c->tls), PAGE_SIZE << c->tls_order,
++				      &c->ctid);
++	if (err)
++		goto fail;
++	c->pid = c->home.pid;
++	/* released (arch_release_task_struct) even if the clone fails later */
++	p->thread.cohost_home = &c->home;
++	p->thread.cohost_child = c;
++	atomic_inc(&cohost_stat_threads);
++	return 0;
++fail:
++	pr_err("cohost: no host thread for a new thread: %d\n", err);
++	if (c->entry)
++		__free_pages(c->entry, COHOST_ENTRY_ORDER);
++	if (c->tls)
++		__free_pages(c->tls, c->tls_order);
++	kfree(c);
++	return err;
++}
++
++void __noreturn cohost_thread_start(void)
++{
++	atomic_inc(&cohost_stat_thread_runs);
++	os_cohost_run_guest();
++	/* kernel code failed in it: the thread group cannot go on */
++	atomic_inc(&cohost_stat_lost);
++	do_group_exit(SIGKILL);
++}
++
++/*
++ * The task is freed (after its parent reaped it, and an RCU grace period):
++ * its borrower exited right after the task's last switch. Reap the host
++ * process and free its stacks -- in a worker, in the kernel process, whose
++ * child the borrower is.
++ */
++static LLIST_HEAD(cohost_dead);
++static void cohost_reap(struct work_struct *w);
++static DECLARE_DELAYED_WORK(cohost_reap_work, cohost_reap);
++
++static void cohost_reap(struct work_struct *w)
++{
++	struct llist_node *n = llist_del_all(&cohost_dead);
++	struct cohost_child *c, *tmp;
++	int again = 0;
++
++	llist_for_each_entry_safe(c, tmp, n, dead) {
++		if (c->thread ? !os_cohost_thread_gone(&c->home, &c->ctid) :
++				!os_cohost_reap(c->pid)) {
++			llist_add(&c->dead, &cohost_dead);
++			again = 1;
++			continue;
++		}
++		if (c->stack)
++			__free_pages(c->stack, BORROW_STACK_ORDER);
++		__free_pages(c->entry, COHOST_ENTRY_ORDER);
++		if (c->tls)
++			__free_pages(c->tls, c->tls_order);
++		atomic_inc(c->thread ? &cohost_stat_threads_reaped : &cohost_stat_reaped);
++		kfree(c);
++	}
++	if (again)
++		queue_delayed_work(system_dfl_wq, &cohost_reap_work, 1);
++}
++
++void arch_release_task_struct(struct task_struct *tsk)
++{
++	struct cohost_child *c = tsk->thread.cohost_child;
++
++	if (!c)
++		return;
++	tsk->thread.cohost_child = NULL;
++	llist_add(&c->dead, &cohost_dead);
++	mod_delayed_work(system_dfl_wq, &cohost_reap_work, 0);
++}
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -56,8 +56,6 @@
+ static int cohost_exec_on;	/* cohost_exec=1: also run /cohost-hello (C1.9a) */
+ core_param(cohost_exec, cohost_exec_on, int, 0444);
+ 
+-#define BORROW_STACK_ORDER 2		/* 16 KiB */
+-
+ struct borrow {
+ 	volatile int done;
+ 	int host_pid;
+@@ -783,8 +781,6 @@
+ #define CX_PATH	"/cohost-hello"
+ #define CX_OUT	"/cohost-hello.out"	/* cohost_exec=2: stdout is a real file */
+ 
+-#define CX_ENTRY_ORDER 4
+-
+ struct cx {
+ 	struct completion done;
+ 	struct page *stack;
+@@ -924,17 +920,6 @@
+ }
+ 
+ /*
+- * C1.8b counters: borrowers started for forked children, reaped after
+- * their task died, lost, killed before they first ran. Execs in a
+- * borrower and guest faults/traps turned into signals are counted by the
+- * entries themselves (kernel/cohost.c), as are vforks made forks and
+- * pages mapped again after a fault.
+- */
+-static atomic_t cx_children, cx_reaped, cx_lost, cx_early;
+-/* C2: guest threads created, started in their host thread, reaped */
+-static atomic_t cx_threads, cx_thread_runs, cx_threads_reaped;
+-
+-/*
+  * The test's part of the entries, which kernel/cohost.c calls through
+  * cohost_test_ops while this test runs.
+  *
+@@ -950,8 +935,8 @@
+ 	 * ends with it: let the joined ones finish their way out
+ 	 * (the last switch away, then the host thread's exit) first.
+ 	 */
+-	for (i = 0; i < 500 && atomic_read(&cx_threads_reaped) <
+-				 atomic_read(&cx_threads); i++)
++	for (i = 0; i < 500 && atomic_read(&cohost_stat_threads_reaped) <
++				 atomic_read(&cohost_stat_threads); i++)
+ 		msleep(4);
+ 	os_cohost_leave(r->gp[HOST_X0] & 0xff);
+ }
+@@ -1012,11 +997,8 @@
+ 
+ 	local_irq_enable();
+ 	CXT("cx borrower", 0, 0);
+-	os_cohost_set_entry_stack(page_address(t->entry), PAGE_SIZE << CX_ENTRY_ORDER);
+-	t->setup_err = os_cohost_exec_setup((unsigned long) __binary_start,
+-					    cohost_entry_regs, cohost_exec_syscall,
+-					    cohost_exec_fault, cohost_exec_kfault,
+-					    cohost_exec_user_exit, cohost_exec_relay);
++	os_cohost_set_entry_stack(page_address(t->entry), PAGE_SIZE << COHOST_ENTRY_ORDER);
++	t->setup_err = cohost_setup_entries();
+ 	if (t->setup_err)
+ 		goto out;
+ 	mmap_read_lock(t->mm);
+@@ -1041,196 +1023,6 @@
+ 	return 0;
+ }
+ 
+-/*
+- * C1.8b: a co-hosted task's fork child (copy_thread() gives it
+- * cohost_fork_handler) starts in the kernel process, like every new task,
+- * and moves to a borrower of its own there: forked from the kernel process
+- * (through the spawner), with the child's mm synced in whole and its
+- * registers -- the parent's, x0 = 0 -- loaded on the way into the guest.
+- * From then on its home is that borrower, until it dies there.
+- */
+-struct cohost_child {
+-	struct os_cohost_home home;
+-	struct page *stack, *entry;
+-	int pid;
+-	struct llist_node dead;
+-	/* C2: a thread -- a host thread in its creator's borrower */
+-	int thread;
+-	int ctid;			/* the host clears it when the thread is gone */
+-	struct page *tls;		/* its host TLS */
+-	unsigned int tls_order;
+-};
+-
+-static int cohost_child_main(void *p)
+-{
+-	struct cohost_child *c = p;
+-	struct mm_struct *mm = current->mm;
+-	int err;
+-
+-	local_irq_enable();
+-	atomic_inc(&cx_children);
+-	os_cohost_set_entry_stack(page_address(c->entry), PAGE_SIZE << CX_ENTRY_ORDER);
+-	err = os_cohost_exec_setup((unsigned long) __binary_start,
+-				   cohost_entry_regs, cohost_exec_syscall,
+-				   cohost_exec_fault, cohost_exec_kfault,
+-				   cohost_exec_user_exit, cohost_exec_relay);
+-	if (!err) {
+-		mmap_read_lock(mm);
+-		flush_tlb_mm(mm);
+-		mmap_read_unlock(mm);
+-		err = um_tlb_sync(mm);
+-	}
+-	if (!err)
+-		os_cohost_run_guest();
+-	/* could not start, or kernel code failed in it: the task cannot go on */
+-	atomic_inc(&cx_lost);
+-	do_group_exit(SIGKILL);
+-}
+-
+-void __noreturn cohost_child_start(void);
+-void __noreturn cohost_child_start(void)
+-{
+-	struct cohost_child *c;
+-	unsigned long flags;
+-	int err = -ENOMEM;
+-
+-	/* killed before it ever ran: no borrower needed to die */
+-	if (fatal_signal_pending(current)) {
+-		atomic_inc(&cx_early);
+-		do_exit(SIGKILL);
+-	}
+-	c = kzalloc(sizeof(*c), GFP_KERNEL);
+-	if (!c)
+-		goto fail;
+-	c->stack = alloc_pages(GFP_KERNEL, BORROW_STACK_ORDER);
+-	c->entry = alloc_pages(GFP_KERNEL, CX_ENTRY_ORDER);
+-	if (!c->stack || !c->entry)
+-		goto fail;
+-	local_irq_save(flags);
+-	/* home first: the borrower may preempt the task straight away */
+-	current->thread.cohost_home = &c->home;
+-	current->thread.cohost_child = c;
+-	err = os_cohost_move_home(smp_processor_id(), page_address(c->stack) +
+-				  (PAGE_SIZE << BORROW_STACK_ORDER), cohost_child_main, c,
+-				  &c->home, &c->pid);
+-	/* only on failure */
+-	current->thread.cohost_home = NULL;
+-	current->thread.cohost_child = NULL;
+-	local_irq_restore(flags);
+-fail:
+-	pr_err("cohost: no borrower for forked pid %d: %d\n", task_pid_nr(current), err);
+-	if (c) {
+-		if (c->stack)
+-			__free_pages(c->stack, BORROW_STACK_ORDER);
+-		if (c->entry)
+-			__free_pages(c->entry, CX_ENTRY_ORDER);
+-		kfree(c);
+-	}
+-	atomic_inc(&cx_lost);
+-	do_exit(SIGKILL);
+-}
+-
+-/*
+- * C2: copy_thread() for CLONE_VM in a co-hosted task, in the creator's
+- * borrower: a host thread there for the new task, parked on its home
+- * until the scheduler first picks the task. It starts in
+- * cohost_thread_handler() -> cohost_thread_start(), on that host thread.
+- */
+-int cohost_thread_create(struct task_struct *p);
+-int cohost_thread_create(struct task_struct *p)
+-{
+-	unsigned long need = os_cohost_thread_tls_size();
+-	struct cohost_child *c;
+-	int err = -ENOMEM;
+-
+-	if (!need)
+-		return -EINVAL;
+-	c = kzalloc(sizeof(*c), GFP_KERNEL);
+-	if (!c)
+-		return -ENOMEM;
+-	c->thread = 1;
+-	c->tls_order = get_order(need);
+-	c->entry = alloc_pages(GFP_KERNEL, CX_ENTRY_ORDER);
+-	c->tls = alloc_pages(GFP_KERNEL, c->tls_order);
+-	if (!c->entry || !c->tls)
+-		goto fail;
+-	err = os_cohost_thread_create(&c->home, page_address(c->entry),
+-				      page_address(c->tls), PAGE_SIZE << c->tls_order,
+-				      &c->ctid);
+-	if (err)
+-		goto fail;
+-	c->pid = c->home.pid;
+-	/* released (arch_release_task_struct) even if the clone fails later */
+-	p->thread.cohost_home = &c->home;
+-	p->thread.cohost_child = c;
+-	atomic_inc(&cx_threads);
+-	return 0;
+-fail:
+-	pr_err("cohost: no host thread for a new thread: %d\n", err);
+-	if (c->entry)
+-		__free_pages(c->entry, CX_ENTRY_ORDER);
+-	if (c->tls)
+-		__free_pages(c->tls, c->tls_order);
+-	kfree(c);
+-	return err;
+-}
+-
+-void __noreturn cohost_thread_start(void);
+-void __noreturn cohost_thread_start(void)
+-{
+-	atomic_inc(&cx_thread_runs);
+-	os_cohost_run_guest();
+-	/* kernel code failed in it: the thread group cannot go on */
+-	atomic_inc(&cx_lost);
+-	do_group_exit(SIGKILL);
+-}
+-
+-/*
+- * The task is freed (after its parent reaped it, and an RCU grace period):
+- * its borrower exited right after the task's last switch. Reap the host
+- * process and free its stacks -- in a worker, in the kernel process, whose
+- * child the borrower is.
+- */
+-static LLIST_HEAD(cx_dead);
+-static void cx_reap(struct work_struct *w);
+-static DECLARE_DELAYED_WORK(cx_reap_work, cx_reap);
+-
+-static void cx_reap(struct work_struct *w)
+-{
+-	struct llist_node *n = llist_del_all(&cx_dead);
+-	struct cohost_child *c, *tmp;
+-	int again = 0;
+-
+-	llist_for_each_entry_safe(c, tmp, n, dead) {
+-		if (c->thread ? !os_cohost_thread_gone(&c->home, &c->ctid) :
+-				!os_cohost_reap(c->pid)) {
+-			llist_add(&c->dead, &cx_dead);
+-			again = 1;
+-			continue;
+-		}
+-		if (c->stack)
+-			__free_pages(c->stack, BORROW_STACK_ORDER);
+-		__free_pages(c->entry, CX_ENTRY_ORDER);
+-		if (c->tls)
+-			__free_pages(c->tls, c->tls_order);
+-		atomic_inc(c->thread ? &cx_threads_reaped : &cx_reaped);
+-		kfree(c);
+-	}
+-	if (again)
+-		queue_delayed_work(system_dfl_wq, &cx_reap_work, 1);
+-}
+-
+-void arch_release_task_struct(struct task_struct *tsk)
+-{
+-	struct cohost_child *c = tsk->thread.cohost_child;
+-
+-	if (!c)
+-		return;
+-	tsk->thread.cohost_child = NULL;
+-	llist_add(&c->dead, &cx_dead);
+-	mod_delayed_work(system_dfl_wq, &cx_reap_work, 0);
+-}
+-
+ static int cohost_exec_thread(void *p)
+ {
+ 	static const char *const argv[] = { CX_PATH, "co-hosted", NULL };
+@@ -1353,34 +1145,39 @@
+ 		cx_buf_stale ? "WRONG" : (cx_buf_checks ? "ok" : "one CPU: not run"));
+ 	{
+ 		/* the children's tasks are freed after an RCU grace period */
+-		int i;
++		int i, n, runs, gone, early, lost;
+ 
+-		for (i = 0; i < 100 && atomic_read(&cx_reaped) < atomic_read(&cx_children); i++)
++		for (i = 0; i < 100 && atomic_read(&cohost_stat_reaped) <
++				       atomic_read(&cohost_stat_children); i++)
+ 			msleep(10);
+-		for (i = 0; i < 100 && atomic_read(&cx_threads_reaped) < atomic_read(&cx_threads);
+-		     i++)
++		for (i = 0; i < 100 && atomic_read(&cohost_stat_threads_reaped) <
++				       atomic_read(&cohost_stat_threads); i++)
+ 			msleep(10);
++		n = atomic_read(&cohost_stat_threads);
++		runs = atomic_read(&cohost_stat_thread_runs);
++		gone = atomic_read(&cohost_stat_threads_reaped);
++		lost = atomic_read(&cohost_stat_lost);
+ 		pr_info("cohost_test:   C2: %d threads got a host thread in their creator's "
+ 			"borrower, %d of them ran there, %d host threads gone and freed after "
+ 			"their task; %d vforks made forks (%s)\n",
+-			atomic_read(&cx_threads), atomic_read(&cx_thread_runs),
+-			atomic_read(&cx_threads_reaped), atomic_read(&cohost_stat_vforks),
+-			atomic_read(&cx_threads) && !atomic_read(&cx_lost) &&
+-			atomic_read(&cx_threads_reaped) == atomic_read(&cx_threads) ? "ok" : "CHECK");
++			n, runs, gone, atomic_read(&cohost_stat_vforks),
++			n && !lost && gone == n ? "ok" : "CHECK");
+ 		pr_info("cohost_test:   C2.3: user-page shootdowns: %lu dropped in the home process "
+ 			"itself, %lu sent from elsewhere (%lu reached the home, %lu skipped with irqs "
+ 			"off), %d pages mapped again after a fault\n",
+ 			um_user_drops, um_user_shootdowns, um_user_shot, um_user_shoot_irqoff,
+ 			atomic_read(&cohost_stat_refaults));
++		n = atomic_read(&cohost_stat_children);
++		gone = atomic_read(&cohost_stat_reaped);
++		early = atomic_read(&cohost_stat_early);
++		lost = atomic_read(&cohost_stat_lost);
+ 		pr_info("cohost_test:   C1.8b: %d forked children ran in borrowers of their own, "
+ 			"%d of those host processes reaped after their task died (%d more killed "
+ 			"before they first ran), %d execs in a borrower, %d guest faults/traps "
+ 			"turned into signals, %d lost (%s)\n",
+-			atomic_read(&cx_children), atomic_read(&cx_reaped), atomic_read(&cx_early),
+-			atomic_read(&cohost_stat_execs), atomic_read(&cohost_stat_sigs),
+-			atomic_read(&cx_lost),
+-			atomic_read(&cx_children) && !atomic_read(&cx_lost) &&
+-			atomic_read(&cx_reaped) == atomic_read(&cx_children) ? "ok" : "CHECK");
++			n, gone, early, atomic_read(&cohost_stat_execs),
++			atomic_read(&cohost_stat_sigs), lost,
++			n && !lost && gone == n ? "ok" : "CHECK");
+ 	}
+ 	pr_info("cohost_test:   guest stack at %#lx, mmap base %#lx, kernel image from %#lx\n",
+ 		t->mm->start_stack, t->mm->mmap_base, (unsigned long) __binary_start);
+@@ -1410,7 +1207,7 @@
+ 	init_completion(&t->done);
+ 	t->stack = stack;
+ 	/* host signal frames are big where SVE/SME are: 64 KiB, as before */
+-	t->entry = alloc_pages(GFP_KERNEL, CX_ENTRY_ORDER);
++	t->entry = alloc_pages(GFP_KERNEL, COHOST_ENTRY_ORDER);
+ 	if (!t->entry) {
+ 		kfree(t);
+ 		return;
+diff --git a/arch/um/kernel/process.c b/arch/um/kernel/process.c
+--- a/arch/um/kernel/process.c
++++ b/arch/um/kernel/process.c
+@@ -29,6 +29,7 @@
+ #include <asm/mmu_context.h>
+ #include <asm/switch_to.h>
+ #include <asm/exec.h>
++#include <asm/cohost.h>
+ #include <linux/uaccess.h>
+ #include <as-layout.h>
+ #include <kern_util.h>
+@@ -151,12 +152,6 @@
+ 	userspace(&current->thread.regs.regs);
+ }
+ 
+-/* cohost_test.c: a co-hosted task's fork child moves to its own borrower */
+-extern void __noreturn cohost_child_start(void);
+-/* cohost_test.c (C2): a thread of a co-hosted task, a host thread in its borrower */
+-extern int cohost_thread_create(struct task_struct *p);
+-extern void __noreturn cohost_thread_start(void);
+-
+ /* Called magically, like fork_handler below, for a co-hosted parent */
+ static void cohost_fork_handler(void)
+ {
