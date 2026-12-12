@@ -95,6 +95,11 @@ final class VmGfx {
     if (loaded) setSurfaceNative(s, width, height);
   }
 
+  /** 画面窗口现在接着没有（详情页的 SurfaceView 在屏幕上）；测流畅度要它为真，不然渲染器没有地方送帧 */
+  static synchronized boolean hasSurface() {
+    return surface != null && loaded;
+  }
+
   /** 只在当前用的还是这个 surface 时断开（换页时新画面可能已经先接上了） */
   static synchronized void releaseSurface(Surface s) {
     if (surface == s) setSurface(null, 0, 0);

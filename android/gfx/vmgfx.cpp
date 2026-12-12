@@ -25,7 +25,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <dirent.h>
+#include <pthread.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -131,14 +135,29 @@ void gfxLog(gfxstream_logging_level level, const char* file, int line, const cha
 #endif
 }
 
-bool writeAll(int fd, const void* buf, size_t len) {
-    const char* p = static_cast<const char*>(buf);
-    while (len) {
-        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+// 一条消息的头和数据合成一次 sendmsg 发出（原来是两次 send，每次都要进一趟内核、唤醒一次对端）。
+// 阻塞套接字：被信号打断（EINTR）重试，写了一半的接着写，其余错误（含 EAGAIN）按失败处理，和原来的 writeAll 一样。
+bool writeAll2(int fd, const void* a, size_t alen, const void* b, size_t blen) {
+    const char* pa = static_cast<const char*>(a);
+    const char* pb = static_cast<const char*>(b);
+    while (alen || blen) {
+        iovec iov[2];
+        int cnt = 0;
+        if (alen) iov[cnt++] = {const_cast<char*>(pa), alen};
+        if (blen) iov[cnt++] = {const_cast<char*>(pb), blen};
+        msghdr mh{};
+        mh.msg_iov = iov;
+        mh.msg_iovlen = cnt;
+        ssize_t n = sendmsg(fd, &mh, MSG_NOSIGNAL);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
-        p += n;
-        len -= n;
+        size_t k = (size_t)n;
+        size_t t = std::min(k, alen);
+        pa += t;
+        alen -= t;
+        k -= t;
+        pb += k;
+        blen -= k;
     }
     return true;
 }
@@ -208,6 +227,110 @@ void atomicMax(std::atomic<uint64_t>& m, uint64_t v) {
     while (v > cur && !m.compare_exchange_weak(cur, v)) {}
 }
 
+// 合成/送显指令的到达间隔（v110）：客户机每发一次「送显/合成」指令，记它和上一次同种指令之间隔了多久。
+// 画面是否均匀、能不能到 60 帧，先看这里：间隔分布集中在 <20ms 里才跟得上 60 帧（16.7ms），
+// 有一堆 ≥28ms 就是客户机出帧不均（和主机渲染快慢无关）。
+// 用到的指令号：10018 rcFBPost、10037 rcCompose、10058 rcComposeAsync、10060 rcComposeWithoutPost
+// （hwc3 走哪一个看安卓版本和异步开关，四个分开数）。所有 opengles pipe 合在一起算，热路径只有原子操作，不加锁。
+constexpr int kArrN = 4;
+constexpr uint32_t kArrOps[kArrN] = {10018, 10037, 10058, 10060};
+constexpr const char* kArrNames[kArrN] = {"rcFBPost", "rcCompose", "rcComposeAsync", "rcComposeWithoutPost"};
+// 分档上限（毫秒）：<9、<13、<20、<28、<40、<60、≥60
+constexpr int kArrBuckets = 7;
+constexpr uint64_t kArrEdgesNs[kArrBuckets - 1] = {9000000, 13000000, 20000000, 28000000, 40000000, 60000000};
+// 间隔 ≥500ms 当作画面静止的空闲间隔：只记进末档，不进平均和最长（否则一次几秒的空闲会把平均拉高好几毫秒）
+constexpr uint64_t kArrIdleNs = 500000000;
+struct ArrStat {
+    std::atomic<uint64_t> last{0};  // 上一次到达的时刻（取统计时清零：窗口里第一次到达只记时刻、不算间隔，避开静止期的空闲间隔）
+    std::atomic<uint64_t> count{0}, intervals{0}, sumNs{0}, maxNs{0};
+    std::atomic<uint64_t> hist[kArrBuckets]{};
+};
+ArrStat gArr[kArrN];
+// 第一帧到了以后 3 秒，把本进程各线程的 nice 记一份日志（serve 开头重新置位，每次虚拟机连上记一次）
+std::atomic<bool> gThreadDumpArmed{false};
+
+void atomicMaxRelaxed(std::atomic<uint64_t>& m, uint64_t v) {
+    uint64_t cur = m.load(std::memory_order_relaxed);
+    while (v > cur && !m.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
+}
+
+void dumpThreads(const char* label) {
+    // 线程表：线程号、名字、nice、累计 CPU 时间（时钟节拍）。gfxstream 的 Post 线程是哪个，nice 是 0 还是 -8，看这张表
+    DIR* d = opendir("/proc/self/task");
+    if (!d) return;
+    logf("vmgfx 线程表（%s）：tid comm nice cpu节拍（累计值，两张表相减才是这段时间的耗时）", label);
+    int shown = 0;
+    while (dirent* e = readdir(d)) {
+        int tid = atoi(e->d_name);
+        if (tid <= 0 || shown >= 200) continue;
+        char path[64], buf[1024];
+        snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+        FILE* f = fopen(path, "r");
+        if (!f) continue;
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        buf[n] = 0;
+        // 格式：pid (comm) state ...；comm 里可能有空格和括号，所以从最后一个 ')' 往后数
+        const char* lp = strchr(buf, '(');
+        const char* rp = strrchr(buf, ')');
+        if (!lp || !rp || rp < lp) continue;
+        std::string comm(lp + 1, rp - lp - 1);
+        // ')' 之后的字段从第 3 个（state）开始：utime 是第 14 个、stime 第 15 个、nice 第 19 个
+        unsigned long long ut = 0, st = 0;
+        long nice = 0;
+        char state;
+        long long skip;
+        int got = sscanf(rp + 1, " %c %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %llu %llu %lld %lld %lld %ld",
+                         &state, &skip, &skip, &skip, &skip, &skip, &skip, &skip, &skip, &skip, &skip, &ut,
+                         &st, &skip, &skip, &skip, &nice);
+        if (got < 17) continue;
+        logf("vmgfx 线程：%d %s %ld %llu", tid, comm.c_str(), nice, ut + st);
+        shown++;
+    }
+    closedir(d);
+}
+
+// 起一个分离线程，delaySec 秒后记一张线程表。不在调用线程里读 /proc，调用方（统计在界面线程）不会被卡住；
+// 线程创建失败（线程或内存耗尽）只是少一张表，不能让异常把进程带走。
+void spawnDumpThreads(const char* label, int delaySec) {
+    try {
+        std::thread([label, delaySec] {
+            pthread_setname_np(pthread_self(), "vmgfx-dump");
+            if (delaySec > 0) {
+                struct timespec ts = {delaySec, 0};
+                while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {}
+            }
+            dumpThreads(label);
+        }).detach();
+    } catch (...) {
+    }
+}
+
+// now = 这批数据到达的时刻（一批里有多条指令时共用，同一批里的间隔算 0）。
+// 注意：这是主机收到数据的时刻，不是客户机发出的时刻。客户机把几次合成攒在一次写里时，它们共用一个时刻，
+// 会在 <9ms 档里多出一堆 0 间隔；<9ms 档很多、同时 ≥28ms 档也很多，是客户机攒批，不是 120Hz 出帧。
+void noteArrival(int idx, uint64_t now) {
+    ArrStat& a = gArr[idx];
+    a.count.fetch_add(1, std::memory_order_relaxed);
+    uint64_t prev = a.last.exchange(now, std::memory_order_relaxed);
+    if (prev && now >= prev) {
+        uint64_t d = now - prev;
+        if (d >= kArrIdleNs) {
+            a.hist[kArrBuckets - 1].fetch_add(1, std::memory_order_relaxed);
+        } else {
+            int b = 0;
+            while (b < kArrBuckets - 1 && d >= kArrEdgesNs[b]) b++;
+            a.hist[b].fetch_add(1, std::memory_order_relaxed);
+            a.intervals.fetch_add(1, std::memory_order_relaxed);
+            a.sumNs.fetch_add(d, std::memory_order_relaxed);
+            atomicMaxRelaxed(a.maxNs, d);
+        }
+    }
+    if (gThreadDumpArmed.load(std::memory_order_relaxed) && gThreadDumpArmed.exchange(false)) {
+        spawnDumpThreads("第一帧后 3 秒", 3);
+    }
+}
+
 // 显示窗口（App 的 SurfaceView）：渲染器可能还没初始化，先记下来，初始化完再接上。
 // 渲染器在 PostWorker 线程里把客户机 post 的帧直接画到这个窗口的 EGL surface 上（不读回 CPU）。
 std::mutex gWinLock;
@@ -241,8 +364,7 @@ class Conn {
         do {
             uint32_t n = len > kMaxPayload ? kMaxPayload : (uint32_t)len;
             uint32_t hdr[3] = {id, type, n};
-            if (!writeAll(mFd, hdr, sizeof(hdr))) return false;
-            if (n && !writeAll(mFd, data, n)) return false;
+            if (!writeAll2(mFd, hdr, sizeof(hdr), data, n)) return false;
             data = static_cast<const char*>(data) + n;
             len -= n;
         } while (len);
@@ -350,7 +472,7 @@ class OpenglesPipe : public Pipe {
             }
         }
         mLastIn = now;
-        parseOps(reinterpret_cast<const uint8_t*>(data), len);
+        parseOps(reinterpret_cast<const uint8_t*>(data), len, now);
         gfxstream::RenderChannel::Buffer buf;
         buf.resize_noinit(len);
         memcpy(buf.data(), data, len);
@@ -364,7 +486,7 @@ class OpenglesPipe : public Pipe {
 
   private:
     // 指令流：开头 4 字节标志，之后每条指令是「指令号 u32 + 总长 u32（含这 8 字节）+ 参数」
-    void parseOps(const uint8_t* p, size_t len) {
+    void parseOps(const uint8_t* p, size_t len, uint64_t now) {
         while (len > 0 && !mBad) {
             if (mFlagsLeft) {
                 size_t k = std::min(len, (size_t)mFlagsLeft);
@@ -397,11 +519,17 @@ class OpenglesPipe : public Pipe {
                 break;
             }
             mLastOp = op;
+            for (int i = 0; i < kArrN; i++)
+                if (op == kArrOps[i]) {
+                    noteArrival(i, now);
+                    break;
+                }
             mSkip = size - 8;
         }
     }
 
     void readLoop() {
+        pthread_setname_np(pthread_self(), "vmgfx-rd");
         while (true) {
             gfxstream::RenderChannel::Buffer buf;
             auto r = mChannel->tryRead(&buf);
@@ -771,6 +899,8 @@ void VsockStream::flush() {
 }
 
 void serve(int fd) {
+    pthread_setname_np(pthread_self(), "vmgfx-serve");
+    gThreadDumpArmed.store(true);
     Conn conn(fd);
     {
         std::lock_guard<std::mutex> lock(gConnLock);
@@ -780,7 +910,7 @@ void serve(int fd) {
     Vsock vsock(&conn);
     std::vector<char> buf;
     gConnectMs.store(monoMs());
-    logf("虚拟机已连接");
+    logf("虚拟机已连接（serve 线程 tid %ld）", (long)syscall(SYS_gettid));
     while (true) {
         uint32_t hdr[3];
         if (!readAll(fd, hdr, sizeof(hdr))) break;
@@ -1093,6 +1223,37 @@ extern "C" int vmgfx_stats(char* out, int size) {
         n += snprintf(out + n, size - n, "%s%s %u/%.2f", i ? "、" : "", name, ops[i].first,
                       opNs[op] / 1e6 / ops[i].first);
     }
+    // 合成/送显到达间隔（v110）
+    if (n < 0 || n >= size) return n;
+    n += snprintf(out + n, size - n,
+                  "；合成/送显到达间隔（毫秒档 <9、<13、<20、<28、<40、<60、≥60；≥500ms 的空闲间隔只进末档，不算平均和最长）：");
+    if (n < 0 || n >= size) return n;
+    uint64_t compN = 0;
+    bool any = false;
+    for (int i = 0; i < kArrN && n < size; i++) {
+        ArrStat& a = gArr[i];
+        a.last.store(0, std::memory_order_relaxed);  // 下个窗口的第一次到达不算间隔（它前面是静止期）
+        uint64_t cnt = a.count.exchange(0), iv = a.intervals.exchange(0), sum = a.sumNs.exchange(0);
+        uint64_t mx = a.maxNs.exchange(0), ah[kArrBuckets];
+        for (int k = 0; k < kArrBuckets; k++) ah[k] = a.hist[k].exchange(0);
+        if (i >= 1) compN += cnt;  // 10037/10058/10060 是合成；10018 rcFBPost 是送显
+        if (!cnt) continue;
+        n += snprintf(out + n, size - n,
+                      "%s%s %llu 次，平均 %.1f ms，最长 %.1f ms，分档 %llu/%llu/%llu/%llu/%llu/%llu/%llu",
+                      any ? "；" : "", kArrNames[i], (unsigned long long)cnt, iv ? sum / 1e6 / iv : 0.0, mx / 1e6,
+                      (unsigned long long)ah[0], (unsigned long long)ah[1], (unsigned long long)ah[2],
+                      (unsigned long long)ah[3], (unsigned long long)ah[4], (unsigned long long)ah[5],
+                      (unsigned long long)ah[6]);
+        any = true;
+    }
+    if (n < size && !any) n += snprintf(out + n, size - n, "这段时间没有送显/合成指令");
+    // 往返总数 / 合成次数：往返是所有 opengles pipe 的（含应用自己的 GL 线程），只能当上限看；合成本身的耗时看上面各调用的主机平均 ms
+    if (n < size && compN)
+        n += snprintf(out + n, size - n, "；全部 pipe 往返 %llu 次 / 合成 %llu 次 = 每次合成对应 %.1f 次（含应用自己的 GL 往返）",
+                      (unsigned long long)hT, (unsigned long long)compN, (double)hT / compN);
+    // 线程表：每次取统计各记一张（App 在测试开头和结尾各取一次，两张相减 = 这 10 秒各线程的 CPU 耗时）；
+    // 线程在分离线程里读 /proc，这里不阻塞
+    spawnDumpThreads("取统计时", 0);
     uint64_t bad = gOpBadStreams.exchange(0);
     if (bad && n < size) n += snprintf(out + n, size - n, "（%llu 条 pipe 指令流解析不了没算）", (unsigned long long)bad);
     return n;

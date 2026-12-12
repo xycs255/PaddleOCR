@@ -429,7 +429,7 @@ private fun ScreenMenu(c: VmConfig, land: Boolean, rotate: () -> Unit, exit: () 
         MenuIcon(Ic.Folder, "发文件") { close(); sendFileToVm() }
       }
       if (store.prefs().getBoolean("smoothBtn", false))
-        ArrowRow("测流畅度", e.smoothLabel ?: "自动滑动几次，结果弹窗显示", icon = Ic.Gauge) { close(); e.measureSmoothness() }
+        ArrowRow("测流畅度", e.smoothLabel ?: "约 2 分钟：静止、桌面、抽屉、Settings 各 10 秒，结果在诊断摘要", icon = Ic.Gauge) { close(); e.measureSmoothness() }
       ArrowRow("重启", icon = Ic.Refresh) { close(); AppState.confirm("重启「${c.name}」？", null, "重启") { e.restart() } }
       ArrowRow(if (e.shuttingDown) "强制停止" else "关机", icon = Ic.Power, danger = true) { close(); stopVm(c) }
       ArrowRow("收起画面", icon = Ic.Down) { close(); exit() }

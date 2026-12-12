@@ -66,6 +66,19 @@ final class HostWatch {
     }
   }
 
+  /** 现在的发热等级（PowerManager.getCurrentThermalStatus，0 = 正常，3 以上开始限速）；没有记录会话或读不到返回 "?" */
+  static String thermalNow() {
+    Session s;
+    synchronized (LOCK) {
+      s = cur;
+    }
+    try {
+      if (s != null && s.pm != null && Build.VERSION.SDK_INT >= 29) return String.valueOf(s.pm.getCurrentThermalStatus());
+    } catch (Exception ignored) {
+    }
+    return "?";
+  }
+
   private static void add(String l) {
     synchronized (LOCK) {
       if (lines.size() >= MAX_LINES) lines.remove(MAX_LINES / 4); // 开头几行（起始状态）留着，丢中间旧的

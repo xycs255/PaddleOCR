@@ -1,9 +1,14 @@
 package com.xycs.vmbench;
 
 import android.content.Context;
+import android.os.Build;
 import android.view.MotionEvent;
+import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.Iterator;
 
 /**
  * 虚拟机的屏幕：按客户机画面的宽高比摆放的 SurfaceView。surface 交给 gfxstream 渲染器
@@ -22,7 +27,7 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
   private static final int ABS_MT_SLOT = 0x2f, ABS_MT_POSITION_X = 0x35, ABS_MT_POSITION_Y = 0x36,
       ABS_MT_TRACKING_ID = 0x39;
   private static final int SLOTS = 10, MAX = 32767;
-  private final int[] ev = new int[3 * 128];
+  private int[] ev = new int[3 * 64];
   private int nev;
   private int nextTrackingId;
   private int down;  // 正按着的手指数
@@ -44,24 +49,26 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
   }
 
   private void add(int type, int code, int value) {
-    if (nev >= ev.length / 3) return;
+    if (nev * 3 + 3 > ev.length) ev = Arrays.copyOf(ev, ev.length * 2);
     ev[nev * 3] = type;
     ev[nev * 3 + 1] = code;
     ev[nev * 3 + 2] = value;
     nev++;
   }
 
-  private void position(MotionEvent e, int index) {
-    float x = e.getX(index) / Math.max(1, getWidth()), y = e.getY(index) / Math.max(1, getHeight());
+  private void position(float px, float py) {
+    float x = px / Math.max(1, getWidth()), y = py / Math.max(1, getHeight());
     add(EV_ABS, ABS_MT_POSITION_X, Math.round(Math.max(0f, Math.min(1f, x)) * MAX));
     add(EV_ABS, ABS_MT_POSITION_Y, Math.round(Math.max(0f, Math.min(1f, y)) * MAX));
   }
 
+  /** 触摸事件在界面线程里只拼出 evdev 事件，交给 {@link Sender} 的线程送进虚拟机：送出去时 JNI 可能阻塞，不能占着界面线程 */
   @Override
   public boolean onTouchEvent(MotionEvent e) {
     nev = 0;
     int action = e.getActionMasked();
     int index = e.getActionIndex();
+    boolean move = false;
     switch (action) {
       case MotionEvent.ACTION_DOWN:
       case MotionEvent.ACTION_POINTER_DOWN: {
@@ -69,18 +76,23 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
         if (slot >= SLOTS) return true;
         add(EV_ABS, ABS_MT_SLOT, slot);
         add(EV_ABS, ABS_MT_TRACKING_ID, nextTrackingId++ & 0xffff);
-        position(e, index);
+        position(e.getX(index), e.getY(index));
         if (down++ == 0) add(EV_KEY, BTN_TOUCH, 1);
         break;
       }
-      case MotionEvent.ACTION_MOVE:
+      case MotionEvent.ACTION_MOVE: {
+        // 每个 MOVE 批次只送各手指当前的位置、一次 SYN_REPORT：evdev 的写入不带时间戳，客户机内核在收到时才盖章，
+        // 把系统攒下的历史采样一口气写进去，客户机看到的是一串时间相同的点（不会更密，还会搅乱速度估计），所以不送历史采样
+        move = true;
         for (int i = 0; i < e.getPointerCount(); i++) {
           int slot = e.getPointerId(i);
           if (slot >= SLOTS) continue;
           add(EV_ABS, ABS_MT_SLOT, slot);
-          position(e, i);
+          position(e.getX(i), e.getY(i));
         }
+        add(EV_SYN, SYN_REPORT, 0);
         break;
+      }
       case MotionEvent.ACTION_UP:
       case MotionEvent.ACTION_POINTER_UP: {
         int slot = e.getPointerId(index);
@@ -104,9 +116,89 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
       default:
         return true;
     }
-    add(EV_SYN, SYN_REPORT, 0);
-    VmGfx.input(ev, nev);
+    if (!move) add(EV_SYN, SYN_REPORT, 0);
+    Sender.post(Arrays.copyOf(ev, nev * 3), nev, move);
     return true;
+  }
+
+  /**
+   * 送事件的线程：一个有上限的队列。排队的 MOVE 太多（客户机或渲染器那头慢）就丢最旧的 MOVE
+   * （每个 MOVE 批次带的都是各手指的绝对位置，丢了只是轨迹稀一点）；DOWN / UP / CANCEL 和按键永远不丢，顺序不变。
+   * 线程用到才起，闲了 20 秒自己退出，不跟着虚拟机的生死走：虚拟机没连上时 {@link VmGfx#input} 直接返回 false。
+   */
+  private static final class Sender implements Runnable {
+    private static final int MAX_QUEUE = 64, HARD_MAX = 4096;
+    private static final Sender I = new Sender();
+    private final ArrayDeque<Item> q = new ArrayDeque<>();
+    private Thread th;
+
+    private static final class Item {
+      final int[] ev;
+      final int n;
+      final boolean droppable;
+
+      Item(int[] ev, int n, boolean droppable) {
+        this.ev = ev;
+        this.n = n;
+        this.droppable = droppable;
+      }
+    }
+
+    static void post(int[] ev, int n, boolean droppable) {
+      I.add(new Item(ev, n, droppable));
+    }
+
+    static void flush() {
+      synchronized (I) {
+        I.q.clear();
+      }
+    }
+
+    private synchronized void add(Item it) {
+      if (q.size() >= MAX_QUEUE) {
+        // 从最旧的开始丢 MOVE，直到不满
+        for (Iterator<Item> i = q.iterator(); i.hasNext() && q.size() >= MAX_QUEUE; ) {
+          if (i.next().droppable) i.remove();
+        }
+        if (q.size() >= MAX_QUEUE && it.droppable) return;  // 满的都是不能丢的：新的 MOVE 不要了
+        if (q.size() >= HARD_MAX) return;
+      }
+      q.addLast(it);
+      if (th == null) {
+        th = new Thread(this, "vm-input");
+        th.setDaemon(true);
+        th.start();
+      }
+      notify();
+    }
+
+    @Override
+    public void run() {
+      while (true) {
+        Item it;
+        synchronized (this) {
+          long until = System.nanoTime() + 20_000_000_000L;
+          while (q.isEmpty()) {
+            long left = (until - System.nanoTime()) / 1_000_000L;
+            if (left <= 0) {
+              th = null;
+              return;
+            }
+            try {
+              wait(left);
+            } catch (InterruptedException e) {
+              th = null;
+              return;
+            }
+          }
+          it = q.pollFirst();
+        }
+        try {
+          VmGfx.input(it.ev, it.n);
+        } catch (RuntimeException ignored) {
+        }
+      }
+    }
   }
 
   private static int synthTrackingId = 0x8000;
@@ -138,13 +230,18 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
   /** 按一下虚拟机的按键（返回、主页、最近任务、电源）。 */
   public static void pressKey(int code) {
     int[] k = {EV_KEY, code, 1, EV_SYN, SYN_REPORT, 0, EV_KEY, code, 0, EV_SYN, SYN_REPORT, 0};
-    VmGfx.input(k, 4);
+    Sender.post(k, 4, false);
   }
 
   /** 按下或松开一个键（手机的音量键直接转给虚拟机，见 AndroidVmActivity.dispatchKeyEvent）。 */
   public static void key(int code, boolean down) {
     int[] k = {EV_KEY, code, down ? 1 : 0, EV_SYN, SYN_REPORT, 0};
-    VmGfx.input(k, 2);
+    Sender.post(k, 2, false);
+  }
+
+  /** 虚拟机停了：还在排队的触摸和按键不要了（下一次开机不该收到上一次的手势） */
+  static void flushInput() {
+    Sender.flush();
   }
 
   @Override
@@ -153,6 +250,38 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
   @Override
   public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
     VmGfx.setSurface(holder.getSurface(), width, height);
+    hintFrameRate(holder.getSurface());
+  }
+
+  private static String lastHint;
+
+  /**
+   * 告诉系统这个画面是定频的 N 帧/秒（N = 客户机的 vsync，默认 60），让合成服务按整数倍选屏幕刷新率，
+   * 不要让它根据不规则的送图间隔来回跳（渲染器 swapInterval 0，送图时刻不齐）。API 30 起有，31 起能限定「只在无缝切换时才换」。
+   */
+  private void hintFrameRate(Surface s) {
+    float hz = VmEngine.get(getContext()).guestVsyncHz();
+    String msg;
+    try {
+      if (s == null || !s.isValid()) {
+        return;
+      } else if (Build.VERSION.SDK_INT >= 31) {
+        s.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+        msg = "告诉系统这个画面是 " + (int) hz + " 帧/秒（定频，只在无缝时才换刷新率）";
+      } else if (Build.VERSION.SDK_INT >= 30) {
+        s.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+        msg = "告诉系统这个画面是 " + (int) hz + " 帧/秒（定频）";
+      } else {
+        msg = "没设：系统太旧（API " + Build.VERSION.SDK_INT + " < 30）";
+      }
+    } catch (Throwable t) {
+      msg = "没设：" + t;
+    }
+    // 换了尺寸 surfaceChanged 会再来，同一句只记一次
+    if (!msg.equals(lastHint)) {
+      lastHint = msg;
+      VmEngine.get(getContext()).note("帧率提示：" + msg);
+    }
   }
 
   @Override

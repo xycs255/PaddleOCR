@@ -555,6 +555,266 @@ public final class LogDigestTest {
     ok(bs.length() + (LogDigest.MAX_CHARS / 2 - LogDigest.SCENE_BUDGET - 200) <= LogDigest.MAX_CHARS / 2, "现场段不超出预留，实际 " + bs.length());
   }
 
+  // ---- v110 画面流畅度：控制台分段输出收进 Smooth，摘要里放在现场后面、启动信息前面 ----
+
+  static final String[] SEG_NAMES = {"idle", "hswipe", "drawer", "settings"};
+
+  /** 一段客户机输出（和 vmsmooth.sh 打出来的格式一致） */
+  static String[] guestSeg(String name) {
+    return new String[] {"==流畅:" + name + "==", "==流畅动作:" + (name.equals("idle") ? "idle" : "vscroll") + ":10:" + name + "==",
+        "窗口 10.0s 帧 " + name.length() + "00；CPU 用户 33% 内核 20% 空闲 47%；切换 4100/s；CPU 压力 3%；同址 每秒 系统调用 90000 缺页 1200 切换 8000 新进程 2；每帧 系统调用 150 缺页 2.0 切换 13.3",
+        "帧 543 卡顿 120(22.10%) p50 14ms p90 28ms p95 34ms p99 73ms；漏 vsync 40 慢 UI 12 慢发令 33 超期 77",
+        "T n=100 p50=34.0 p90=54.0 p95=57.0 p99=59.0 max=60.0", "G n=99 p50=33.3 p90=50.0 p95=50.0 p99=50.0 max=50.0",
+        "P n=99 p50=16.7 p90=33.3 p95=33.3 p99=33.3 max=33.3", "阶段 ms：起步 0.0 录制 0.0 等RT 0.0 同步 0.0 发令 32.9 交换 0.0；周期 16.7 间隔 1倍 49 2倍 25 3倍+ 25",
+        "L n=49 p50=16.7 p90=16.7 p95=16.7 p99=16.7 max=16.7", "调度（运行/排队等 ms，上 CPU 次数）： main 500/40 ms 60 次; RenderThread 900/50 ms 300 次;",
+        "SF totalFrames=543 missedFrames=40 clientCompositionFrames=12 "};
+  }
+
+  static void smooth() {
+    LogDigest.Smooth sm = new LogDigest.Smooth();
+    ok(sm.section(LogDigest.SMOOTH_BUDGET) == null, "没测过：不出这一段（没有空标题）");
+    ok(!sm.feed("==流畅:idle==") && !sm.feed("帧 1") && !sm.feed("==流畅结束:手动==") && !sm.feed("==流畅度==") && !sm.feed("==流畅度结束=="), "没开始的时候什么都不收，旧版的「流畅度」标记也不是");
+    ok(!sm.feed("echo ==流畅开始$(echo :手动)==") && !sm.running(), "命令回显不是标记");
+
+    // 完整的一次：meta + 4 段，每段 App 再补渲染器和手机侧
+    ok(sm.feed("==流畅开始:手动==") && sm.running(), "开始标记");
+    ok(sm.section(LogDigest.SMOOTH_BUDGET).contains("（没收完）"), "还在收的时候标没收完");
+    feedSm(sm, "==流畅:meta==", "kernel 7.2.99 nproc 8 load 0.1 0.2 0.3", "cmdline cohost=all ncpus=8 androidboot.qemu.vsync=30");
+    ok(!sm.feed("[  12.3] init: 夹进来的内核行") && !sm.feed("type=1400 audit(1.2:3): avc:  denied  { read }") && !sm.feed("logd: x")
+        && !sm.feed("su 0 sh -c 'echo $(date)'"), "杂音和回显不收，留给普通日志");
+    for (String n : SEG_NAMES) {
+      if (n.equals("settings")) feedSm(sm, "==流畅:launch==", "am rc=0 Status: ok TotalTime: 500");
+      feedSm(sm, guestSeg(n));
+    }
+    ok(sm.feed("==流畅结束:手动==") && sm.endSeq() == 1 && sm.endTag().equals("手动") && !sm.running(), "结束标记");
+    String hostText = "10.0 秒：客户机→主机 4000 条 1.2 MB；往返 900 次，每次主机耗时 0.80 ms；" + "x".repeat(900)
+        + "；合成/送显到达间隔（毫秒档 <9、<13、<20、<28、<40、<60、≥60）：rcComposeAsync 300 次，平均 16.9 ms，分档 0/2/200/60/30/8/0";
+    String phoneText = "编舞者间隔 <6ms 0 <10ms 0 <14ms 0 <20ms 500 <28ms 20 <40ms 10 ≥40ms 2；刷新率 120Hz×9；\n线程：vcpu0(n-8,核5) 812/9 ms；" + "y".repeat(500);
+    for (String n : SEG_NAMES) {
+      sm.put(n, 'h', hostText);
+      sm.put(n, 'p', phoneText);
+    }
+    String d = sm.section(LogDigest.SMOOTH_BUDGET);
+    ok(d.startsWith("==画面流畅度==\n"), "标题");
+    for (String l : LogDigest.Smooth.LEGEND) has(d, l.substring(0, 12), "三行读法都在");
+    ok(LogDigest.Smooth.LEGEND.length == 3, "读法正好 3 行");
+    ok(d.length() <= LogDigest.SMOOTH_BUDGET + 250, "不超预算太多，预算 " + LogDigest.SMOOTH_BUDGET + "，实际 " + d.length());
+    int last = -1;
+    for (String n : SEG_NAMES) {
+      int at = d.indexOf("--" + n + "：");
+      ok(at > last, "段按顺序放：" + n);
+      last = at;
+    }
+    ok(d.indexOf("--meta") < d.indexOf("--idle"), "meta 在最前");
+    has(d, "cmdline cohost=all ncpus=8 androidboot.qemu.vsync=30", "meta 内容");
+    has(d, "am rc=0 Status: ok", "Settings 段带着启动那一行");
+    has(d, "p50=34.0", "T 分位数（每段客户机行靠前，预算里留得住）");
+    has(d, "渲染器（主机侧）：", "渲染器块");
+    has(d, "rcComposeAsync 300 次", "到达间隔在渲染器块的尾部，不被截掉");
+    has(d, "手机侧：", "手机侧块");
+    ok(!d.contains("==流畅动作") && !d.contains("avc:") && !d.contains("夹进来的内核行") && !d.contains("$("), "暗号、杂音没进来");
+    ok(count(d, "渲染器（主机侧）：") == 4 && count(d, "手机侧：") == 4 && count(d, "客户机：") == 4, "4 段各 3 块");
+    for (int budget : new int[] {6500, 4000, 2500}) {
+      String db = sm.section(budget);
+      ok(db.length() <= budget + 700, "预算 " + budget + " 时总长大致跟着缩，实际 " + db.length());
+      has(db, "--settings", "预算小也每段都在");
+      has(db, "--idle", "idle 也在");
+    }
+
+    // 缺数据：整段没测、客户机没收到、渲染器/手机侧没有
+    LogDigest.Smooth part = new LogDigest.Smooth();
+    feedSm(part, "==流畅开始:手动==");
+    feedSm(part, guestSeg("idle"));
+    feedSm(part, "==流畅结束:手动==");
+    part.put("hswipe", 'h', "只有渲染器");
+    String pd = part.section(LogDigest.SMOOTH_BUDGET);
+    has(pd, "--meta：系统和显示--\n（没测）", "meta 缺：没测");
+    has(pd, "--idle：主页静止--\n客户机：\n窗口 10.0s", "idle 的客户机行在");
+    has(pd, "渲染器（主机侧）：\n（没测）", "idle 没补渲染器：没测");
+    has(pd, "--hswipe：桌面横滑--\n客户机：\n（没收到）", "hswipe 客户机没收到");
+    has(pd, "只有渲染器", "hswipe 的渲染器在");
+    has(pd, "--drawer：应用抽屉竖滑--\n（没测）", "整段没测写一行");
+    has(pd, "--settings：Settings 列表竖滑--\n（没测）", "settings 整段没测");
+    ok(!pd.contains("（没收完）"), "收完了不标没收完");
+    part.setNote("开机不满 10 分钟，着色器还在编译，数字会偏差");
+    has(part.section(LogDigest.SMOOTH_BUDGET), "注意：开机不满 10 分钟，着色器还在编译，数字会偏差", "提醒写进去");
+
+    // 没等到结束标记（看门狗）：收到的留着，标没收完；clear 之后什么都没有；新开始的一次盖掉上一次
+    LogDigest.Smooth ab = new LogDigest.Smooth();
+    feedSm(ab, "==流畅开始:手动==", "==流畅:idle==", "帧 5");
+    ab.abort();
+    ok(!ab.running(), "abort 后不在收了");
+    has(ab.section(LogDigest.SMOOTH_BUDGET), "（没收完）", "abort：标没收完");
+    has(ab.section(LogDigest.SMOOTH_BUDGET), "帧 5", "abort：收到的留着");
+    feedSm(ab, "==流畅开始:手动==", "==流畅:idle==", "帧 77", "==流畅结束:手动==");
+    ab.put("idle", 'h', "新的渲染器");
+    String ad = ab.section(LogDigest.SMOOTH_BUDGET);
+    ok(!ad.contains("帧 5\n") && ad.contains("帧 77") && !ad.contains("（没收完）"), "新一次盖掉上一次：" + ad);
+    ab.clear();
+    ok(ab.section(LogDigest.SMOOTH_BUDGET) == null, "clear 之后没有");
+
+    // 放进摘要：现场之后、启动信息之前；总长在 MAX_CHARS 以内
+    List<String> lines = new ArrayList<>();
+    lines.add("[   0.1] Linux version 7.2.99 (x)");
+    for (int i = 0; i < 400; i++) lines.add(String.format(Locale.ROOT, "[%6.1f] init: filler %d %s", 1.0 + i * 0.5, i, "z".repeat(120)));
+    LogDigest.Scene sc = new LogDigest.Scene();
+    feedAll(sc, "==现场开始:手动==", "==现场:repro==", "am rc=0", "==现场结束:手动==");
+    String scs = sc.section(LogDigest.SCENE_BUDGET);
+    int reserve = (LogDigest.MAX_CHARS / 2 - LogDigest.SCENE_BUDGET - 200) + scs.length() + d.length();
+    String base = LogDigest.digest(lines, DEVICE, ERR, reserve);
+    ok(base.length() <= LogDigest.MAX_CHARS - Math.min(reserve, LogDigest.MAX_CHARS * 2 / 3), "留的余地算上流畅度这一段，基础摘要 " + base.length());
+    String full = LogDigest.insertTop(base, scs);
+    full = LogDigest.insertTop(full, d);
+    full = LogDigest.fit(full);
+    int iScene = full.indexOf("==现场=="), iSmooth = full.indexOf("==画面流畅度=="), iBoot = full.indexOf("==启动信息==");
+    ok(iScene >= 0 && iScene < iSmooth && iSmooth < iBoot, "顺序：现场 < 画面流畅度 < 启动信息：" + iScene + " " + iSmooth + " " + iBoot);
+    ok(full.length() <= LogDigest.MAX_CHARS, "总长不超 " + LogDigest.MAX_CHARS + "，实际 " + full.length());
+    has(full, "--settings：Settings 列表竖滑--", "放进去之后 4 段都在");
+    has(sec(full, "最后 120 行"), "filler 399", "最后 120 行还在");
+    // 没有现场时，流畅度直接在启动信息前面
+    String only = LogDigest.insertTop(LogDigest.digest(lines, DEVICE, ERR), d);
+    ok(only.indexOf("==画面流畅度==") < only.indexOf("==启动信息==") && only.indexOf("==诊断摘要==") < only.indexOf("==画面流畅度=="), "没有现场也在启动信息前面");
+    ok(LogDigest.insertTop(only, null).equals(only), "没测过（null）不改摘要");
+  }
+
+  /** 真实长度的一段客户机输出：行的形状和 vmsmooth.sh（check-vmsmooth.sh --print 的假数据）打出来的一样，不填充 */
+  static String[] realGuest(String name, boolean idle) {
+    List<String> l = new ArrayList<>();
+    l.add("==流畅:" + name + "==");
+    l.add("==流畅动作:" + (idle ? "idle" : name.equals("hswipe") ? "hswipe" : "vscroll") + ":10:" + name + "==");
+    l.add("窗口 10.0s 帧 543；CPU 用户 33% 内核 20% 空闲 47%；切换 4100/s；CPU 压力 3%；同址 每秒 系统调用 90000 缺页 1200 切换 8000 新进程 2；每帧 系统调用 150 缺页 2.0 切换 13.3");
+    if (!idle) l.add("焦点 com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher");
+    if (!idle) l.add("帧 543 卡顿 120(22.10%) p50 14ms p90 28ms p95 34ms p99 73ms；漏 vsync 40 慢 UI 12 慢发令 33 超期 77");
+    l.add("T（最近）n=120 p50=34.0 p90=54.0 p95=57.0 p99=59.0 max=60.0");
+    if (!idle) {
+      l.add("G（最近）n=119 p50=33.3 p90=50.0 p95=50.0 p99=50.0 max=50.0");
+      l.add("P（最近）n=106 p50=16.7 p90=33.3 p95=33.3 p99=33.3 max=33.3");
+      l.add("调度（运行/排队等 ms，上 CPU 次数）： com.android.launcher3 500/40 ms 60 次; RenderThread 900/50 ms 300 次; surfaceflinger 300/20 ms 600 次; gfpiped 200/10 ms 900 次; gfpiped 100/5 ms 300 次;");
+    }
+    l.add("SF totalFrames=543 missedFrames=40 clientCompositionFrames=12 ");
+    if (!idle) {
+      l.add("阶段 ms：起步 0.0 录制 0.0 等RT 0.0 同步 0.0 发令 32.9 交换 0.0；周期 16.7 间隔 1倍 49 2倍 25 3倍+ 25");
+      l.add("L（最近）n=126 p50=16.7 p90=16.7 p95=16.7 p99=16.7 max=16.7");
+      l.add("gfpipe pipes 12,msgs 3400,bytes 880000;reads 3300,waits 12,sleeps 4;writes 3400,wake 3300,x 1;open 2,close 1,y 0;a 1,b 2,c 3;d 4,e 5,f 6;");
+    }
+    return l.toArray(new String[0]);
+  }
+
+  static final String REAL_HOST = "10.0 秒：客户机→主机 54321 条 12.3 MB，主机→客户机 20000 条 3.4 MB；"
+      + "往返 9000 次，每次主机耗时 0.80 ms（超 1ms 的 1200 次），客户机耗时 0.55 ms（超 1ms 的 300 次）；栅栏等待 12 次；"
+      + "客户机耗时分布 <0.1ms 100、<0.3ms 2000、<1ms 4000、<3ms 1500、<10ms 300、≥10ms 100（≥10ms 的多半是两帧之间闲着，不算进平均）；"
+      + "主机耗时分布 <0.1ms 100、<0.3ms 2000、<1ms 4000、<3ms 1500、<10ms 300、≥10ms 100，最长 12.3 ms；"
+      + "栅栏放行 500 次，平均 0.20 ms，最长 3.1 ms，分布 <1ms 400、<3ms 90、<10ms 9、≥10ms 1；"
+      + "往返最多的调用（次数/主机平均 ms）：rcReadColorBuffer 12/3.40、rcCreateSyncKHR 600/0.90、rcComposeAsync 600/12.50、rcSetViewportFlag 400/0.01、"
+      + "rcGetGLString 300/0.02、rcFlushWindowColorBuffer 200/0.10、rcCreateDisplayById 100/0.30、rcMakeCurrent 90/0.05、rcDestroySyncKHR 80/0.02、"
+      + "rcGetFBParam 70/0.01、rcColorBufferCacheFlush 60/0.01、rcWaitSyncKHR 50/0.20、rcTriggerWait 40/0.01、rcSetDisplayColorTransform 30/0.01；"
+      + "合成/送显到达间隔（毫秒档 <9、<13、<20、<28、<40、<60、≥60；≥500ms 的空闲间隔只进末档，不算平均和最长）：rcComposeAsync 300 次，平均 16.9 ms，最长 40.1 ms，分档 0/2/200/60/30/8/0；"
+      + "rcFBPost 300 次，平均 16.9 ms，最长 40.1 ms，分档 0/2/200/60/30/8/0；全部 pipe 往返 9000 次 / 合成 300 次 = 每次合成对应 30.0 次（含应用自己的 GL 往返）";
+
+  static final String REAL_PHONE = "编舞者间隔 n=580（ms） <6 0 <10 1 <14 3 <20 520 <28 40 <40 10 ≥40 6，最长 83；刷新率 120Hz×10\n"
+      + "合计：虚拟机进程 运行 8200 ms（约 0.8 核）排队等 450 ms；App 运行 1500 ms（约 0.2 核）排队等 90 ms；所有子进程 CPU 合计 90%（约 0.9 核）\n"
+      + "各核频率 MHz（最低/平均，4 次/秒）：c0 300/1200 c1 300/1300 c2 300/1100 c3 300/1250 c4 700/2100 c5 700/2200 c6 700/2300 c7 800/2800\n"
+      + "发热等级 0→1\n"
+      + "线程（运行/排队等 ms，nice，末次所在核，前 6）：虚拟机 vcpu0 812/9 n-8 c5；虚拟机 vmgfx-render 700/30 n-8 c6；虚拟机 gfpipe-post 400/80 n0 c1；"
+      + "App smooth-probe 90/1 n0 c2；虚拟机 vcpu1 80/3 n-8 c4；App main 70/20 n-10 c7";
+
+  static void smoothRealistic() {
+    LogDigest.Smooth sm = new LogDigest.Smooth();
+    feedSm(sm, "==流畅开始:手动==", "==流畅:meta==", "kernel 7.2.99 nproc 8 load 0.10 0.20 0.30",
+        "cmdline cohost=all ncpus=8 seccomp=on androidboot.qemu.vsync=30 ",
+        "  renderFrameRate=60.0 activeMode=1",
+        "  refresh rate: 60.00 Hz (Active mode: {id=1, width=720, height=1280, fps=60.0, vsyncPeriod=16666666})",
+        "[qemu.vsync]: [30]", "[debug.sf.hw]: [1]", "[ro.hwui.renderer]: [skiagl]");
+    for (String n : SEG_NAMES) {
+      if (n.equals("settings")) feedSm(sm, "==流畅:launch==", "am rc=0 Status: ok TotalTime: 500 ");
+      feedSm(sm, realGuest(n, n.equals("idle")));
+    }
+    feedSm(sm, "==流畅结束:手动==");
+    for (String n : SEG_NAMES) {
+      sm.put(n, 'h', REAL_HOST);
+      sm.put(n, 'p', REAL_PHONE);
+    }
+    String d = sm.section(LogDigest.SMOOTH_BUDGET);
+    ok(d.length() <= LogDigest.SMOOTH_BUDGET + 600, "真实长度：不超预算太多，实际 " + d.length());
+    // 区分「出帧慢 / 调度 / 节奏」的行都在（没有填充，这些行就是原来被单行 240 字和头 / 尾压缩切掉的）
+    has(d, "qemu.vsync", "meta：qemu.vsync");
+    has(d, "renderFrameRate=60.0", "meta：显示刷新率");
+    has(d, "refresh rate: 60.00 Hz", "meta：合成服务的刷新率");
+    ok(count(d, "调度（") == 3, "三个动作段各有一行调度：" + count(d, "调度（"));
+    ok(count(d, "gfpiped 100/5 ms 300 次") == 3, "调度行尾部（最后一个线程）没被截掉：" + count(d, "gfpiped 100/5 ms 300 次"));
+    ok(count(d, "SF totalFrames=543") == 4, "四段各有 SF：" + count(d, "SF totalFrames=543"));
+    ok(count(d, "T（最近）n=120") == 4, "四段各有 T：" + count(d, "T（最近）n=120"));
+    ok(count(d, "G（最近）n=119") == 3 && count(d, "P（最近）n=106") == 3, "三个动作段各有 G 和 P");
+    ok(count(d, "合计：") == 4, "四段手机侧各有合计：" + count(d, "合计："));
+    ok(count(d, "各核频率") == 4, "四段手机侧各有各核频率：" + count(d, "各核频率"));
+    ok(count(d, "c7 800/2800") >= 3, "各核频率的最后一核在");
+    ok(count(d, "往返最多的调用") >= 3, "三个动作段的渲染器各有往返最多的调用：" + count(d, "往返最多的调用"));
+    ok(count(d, "rcSetDisplayColorTransform") >= 3, "往返最多的调用列表到最后一项");
+    ok(count(d, "合成/送显到达间隔") >= 3 && count(d, "rcFBPost 300 次") >= 3, "到达间隔和送显那一项也在");
+    ok(count(d, "主机耗时分布") >= 3, "主机耗时分布在");
+    ok(count(d, "刷新率 120Hz×10") == 4, "编舞者那一行的刷新率在");
+    ok(count(d, "发热等级 0→1") == 4, "发热等级在");
+    ok(count(d, "焦点 com.android.launcher3/") == 3, "三个动作段各有焦点行：" + count(d, "焦点 com.android.launcher3/"));
+    ok(!d.contains("…（"), "没有行被硬切（行尾「…」）");
+    // 单行超过 240 字的没有（wrap 拆过）
+    int maxLine = 0;
+    for (String l : d.split("\n")) maxLine = Math.max(maxLine, l.length());
+    ok(maxLine <= 240, "最长的一行 " + maxLine + " 字，没被 240 字上限切到");
+
+    // 放进摘要：有流畅度时现场只留 SCENE_BUDGET_WITH_SMOOTH，总长在 MAX_CHARS 以内，现场、流畅度、最后 120 行都在
+    List<String> lines = new ArrayList<>();
+    lines.add("[   0.1] Linux version 7.2.99 (x)");
+    for (int i = 0; i < 400; i++) lines.add(String.format(Locale.ROOT, "[%6.1f] init: filler %d %s", 1.0 + i * 0.5, i, "z".repeat(120)));
+    LogDigest.Scene sc = new LogDigest.Scene();
+    feedAll(sc, "==现场开始:手动==", "==现场:vintf==", "VINTF " + "v".repeat(300), "==现场:repro==", "am rc=0", "==现场:dmesg==", "[ 1.0] x", "==现场结束:手动==");
+    String scs = sc.section(LogDigest.SCENE_BUDGET_WITH_SMOOTH);
+    ok(scs.length() <= LogDigest.SCENE_BUDGET_WITH_SMOOTH + 300, "现场收窄后的长度 " + scs.length());
+    has(scs, "--vintf", "收窄的现场还有头一段");
+    int reserve = (LogDigest.MAX_CHARS / 2 - LogDigest.SCENE_BUDGET - 200) + scs.length() + d.length();
+    String base = LogDigest.digest(lines, DEVICE, ERR, reserve);
+    String full = LogDigest.fit(LogDigest.insertTop(LogDigest.insertTop(base, scs), d));
+    ok(full.length() <= LogDigest.MAX_CHARS, "总长不超 " + LogDigest.MAX_CHARS + "，实际 " + full.length());
+    ok(!full.contains("超长截断") && !full.contains("为了总长不超限"), "放得下，不用截断也不用去掉旧行：" + full.length());
+    has(full, "--settings：Settings 列表竖滑--", "4 段都在");
+    has(sec(full, "最后 120 行"), "filler 399", "最后 120 行还在");
+  }
+
+  static void smoothParse() {
+    // 动作暗号解析（VmEngine.checkSmooth 用）
+    String[] a = LogDigest.Smooth.actionOf("==流畅动作:hswipe:10:hswipe==");
+    ok(a != null && a[0].equals("hswipe") && a[1].equals("10") && a[2].equals("hswipe"), "动作 秒 段名");
+    a = LogDigest.Smooth.actionOf("  ==流畅动作:home:1:==  \r");
+    ok(a != null && a[0].equals("home") && a[1].equals("1") && a[2].isEmpty(), "段名为空 = 只动手，前后空白不碍事");
+    a = LogDigest.Smooth.actionOf("==流畅动作:vscroll:600:drawer==");
+    ok(a != null && a[1].equals("60"), "秒夹在 60 以内");
+    a = LogDigest.Smooth.actionOf("==流畅动作:vscroll:-5:drawer==");
+    ok(a != null && a[1].equals("0"), "秒不小于 0");
+    a = LogDigest.Smooth.actionOf("==流畅动作:idle:10==");
+    ok(a != null && a[0].equals("idle") && a[2].isEmpty(), "只有动作和秒，没有段名");
+    ok(LogDigest.Smooth.actionOf("==流畅动作:hswipe==") == null, "缺秒数不是暗号");
+    ok(LogDigest.Smooth.actionOf("==流畅动作:hswipe:abc:x==") == null, "秒不是数字不是暗号");
+    ok(LogDigest.Smooth.actionOf("A() { echo ==流畅动作:$1:$2:$3==; }") == null, "命令回显不是暗号");
+    ok(LogDigest.Smooth.actionOf("echo ==流畅动作:$(echo hswipe):10:x==") == null, "带 $( 的伪造行不是暗号");
+    ok(LogDigest.Smooth.actionOf("==流畅:idle==") == null && LogDigest.Smooth.actionOf("普通行") == null && LogDigest.Smooth.actionOf(null) == null, "别的行不是暗号");
+    ok(LogDigest.Smooth.actionOf("==流畅动作:") == null && LogDigest.Smooth.actionOf("==流畅动作:==") == null, "残缺的暗号不炸");
+
+    // wrap：短行不动，长行在分隔符处拆开，每行不超过 140（除非一项自己就更长），内容不丢
+    ok(LogDigest.Smooth.wrap(null) == null && LogDigest.Smooth.wrap("短行").equals("短行") && LogDigest.Smooth.wrap("").equals(""), "短行 / null / 空");
+    String longLine = "调度：" + String.join("；", java.util.Collections.nCopies(30, "线程名 123/45 ms 678 次"));
+    String w = LogDigest.Smooth.wrap(longLine);
+    boolean within = true;
+    for (String l : w.split("\n")) within &= l.length() <= 140;
+    ok(within && w.split("\n").length >= 4, "长行拆成几行：" + w.split("\n").length);
+    ok(w.replace("\n", "").equals(longLine), "拆开不丢字");
+    String noDelim = "x".repeat(500);
+    ok(LogDigest.Smooth.wrap(noDelim).equals(noDelim), "没有分隔符的长行不动（交给 240 字上限）");
+  }
+
+  static void feedSm(LogDigest.Smooth sm, String... lines) {
+    for (String l : lines) sm.feed(l);
+  }
+
+
   static void scene() {
     LogDigest.Scene sc = new LogDigest.Scene();
     ok(sc.section(6500) == null, "没抓过现场：不出这一段（没有空标题）");
@@ -704,6 +964,9 @@ public final class LogDigestTest {
     noise();
     scene();
     sceneChatter();
+    smooth();
+    smoothRealistic();
+    smoothParse();
     synthetic(print);
     smoke(real);
     System.out.println((fail == 0 ? "全部通过：" : "有失败：") + pass + " 条通过，" + fail + " 条失败");

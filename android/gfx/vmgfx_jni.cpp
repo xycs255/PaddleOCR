@@ -2,6 +2,7 @@
 #include <android/native_window_jni.h>
 #include <jni.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "vmgfx.h"
 
@@ -43,7 +44,18 @@ extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_inputNative(JNIEnv
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_xycs_vmbench_VmGfx_statsNative(JNIEnv* env, jclass) {
-    static char buf[4096];
+    // 最坏约 3 KB（中文每字 3 字节）；放在栈上，不共用静态缓冲。写满被截断时退回到最后一个完整的 UTF-8 字符，
+    // 否则 NewStringUTF 收到半个字符（CheckJNI 下直接中止）
+    char buf[8192];
+    buf[0] = 0;
     vmgfx_stats(buf, sizeof(buf));
+    buf[sizeof(buf) - 1] = 0;
+    size_t len = strlen(buf), i = len;
+    while (i > 0 && ((unsigned char)buf[i - 1] & 0xC0) == 0x80) i--;  // 退到最后一个字符的首字节
+    if (i > 0) {
+        unsigned char lead = (unsigned char)buf[i - 1];
+        size_t need = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+        if (len - (i - 1) < need) buf[i - 1] = 0;  // 最后一个字符不完整：去掉
+    }
     return env->NewStringUTF(buf);
 }

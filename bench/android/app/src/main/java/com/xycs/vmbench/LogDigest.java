@@ -55,7 +55,7 @@ public final class LogDigest {
   /** 同上，但给调用方之后要插进去的段落留 reserve 字的余地（摘要本身压到 MAX_CHARS - reserve 以内） */
   public static String digest(File logFile, long maxTailBytes, String deviceLine, Pattern errLine, int reserve) {
     Builder b = new Builder(errLine);
-    b.cap = MAX_CHARS - Math.max(0, Math.min(reserve, MAX_CHARS / 2));
+    b.cap = MAX_CHARS - Math.max(0, Math.min(reserve, MAX_CHARS * 2 / 3));
     try {
       long len = logFile.length();
       b.fileBytes = len;
@@ -92,7 +92,7 @@ public final class LogDigest {
 
   public static String digest(List<String> lines, String deviceLine, Pattern errLine, int reserve) {
     Builder b = new Builder(errLine);
-    b.cap = MAX_CHARS - Math.max(0, Math.min(reserve, MAX_CHARS / 2));
+    b.cap = MAX_CHARS - Math.max(0, Math.min(reserve, MAX_CHARS * 2 / 3));
     if (lines != null) for (String l : lines) if (l != null) b.feed(l);
     return b.finish(deviceLine);
   }
@@ -1062,7 +1062,7 @@ public final class LogDigest {
       return out.toString();
     }
 
-    /** 压到 max 字以内：mode H 留开头、T 留结尾、M 头 40% 尾 60% */
+    /** 压到 max 字以内：mode H 留开头、T 留结尾、M 头 40% 尾 60%、N 头 25% 尾 75% */
     static String fitLines(String text, int max, char mode) {
       String[] ls = text.split("\n", -1);
       for (int i = 0; i < ls.length; i++) ls[i] = cut(ls[i], 240);
@@ -1070,7 +1070,7 @@ public final class LogDigest {
       for (String l : ls) total += l.length() + 1;
       if (total <= max) return String.join("\n", ls);
       int room = Math.max(60, max - 24);
-      int h = mode == 'H' ? room : mode == 'T' ? 0 : room * 4 / 10;
+      int h = mode == 'H' ? room : mode == 'T' ? 0 : mode == 'N' ? room / 4 : room * 4 / 10;
       int tl = mode == 'H' ? 0 : room - h;
       int a = 0, used = 0;
       while (a < ls.length && used + ls[a].length() + 1 <= h) used += ls[a++].length() + 1;
@@ -1082,6 +1082,281 @@ public final class LogDigest {
       sb.append("（").append(a == 0 ? "前面" : b == ls.length ? "后面" : "中间").append("略 ").append(b - a).append(" 行）");
       for (int i = b; i < ls.length; i++) sb.append('\n').append(ls[i]);
       return sb.toString();
+    }
+  }
+
+  // ---------------------------------------------------------------- 画面流畅度
+
+  /**
+   * 画面流畅度段给摘要放的字数（约）；VmEngine 把它算进给摘要留的余地。
+   * 每段客户机 + 渲染器 + 手机侧约 3300 字，三个动作段加 idle 和 meta 约 11000，再加三行读法，所以放 11500；
+   * 为了总长放得下，有这一段时现场段只给 {@link #SCENE_BUDGET_WITH_SMOOTH}（见 VmEngine.digestNow）。
+   */
+  public static final int SMOOTH_BUDGET = 11500;
+  /** 摘要里有「画面流畅度」时，现场段只留这么多字（现场的头几段：VINTF 和复现） */
+  public static final int SCENE_BUDGET_WITH_SMOOTH = 2500;
+
+  /**
+   * 「画面流畅度」：App 的「测流畅度」在虚拟机里跑 vmsmooth.sh，控制台打出分段输出，格式
+   * <pre>
+   * ==流畅开始:手动==
+   * ==流畅:名字==
+   * （这一段客户机里量到的）
+   * ==流畅动作:动作:秒:段名==     （给 App 看的暗号，这里不收内容）
+   * ==流畅结束:手动==
+   * </pre>
+   * 和 {@link Scene} 一样：这些行不写进 last.log，收进这里；每一段另外由 App 补上两块——渲染器（主机侧）的统计和手机侧的探针
+   * （{@link #put}）。摘要里这一段放在「现场」后面、「启动信息」前面，最前面三行写怎么读这些数字。
+   * 收集和读取在不同线程，所以都 synchronized。
+   */
+  public static final class Smooth {
+    /** {段名, 标题}，按放进摘要的顺序；meta 单独放最前面 */
+    static final String[][] SEGMENTS = {
+      {"idle", "主页静止"}, {"hswipe", "桌面横滑"}, {"drawer", "应用抽屉竖滑"}, {"settings", "Settings 列表竖滑"},
+    };
+    static final String[] LEGEND = {
+      "读法：T=一帧从该出现到画完（毫秒），G=相邻两帧该出现的间隔（理想=一个周期，2 倍=丢了一帧），P=相邻两次真正呈现的间隔；T/G/P/L 只是这一段最后约 120 帧（约 2 秒，p99 约等于最大值），「帧 N 卡顿」那一行才是整段 10 秒；渲染器行里是主机收到合成/送显指令的间隔分档。",
+      "判断：T 的 p50 超过一个周期、或 G 里 2 倍/3 倍很多，又伴随每帧切换/系统调用多、客户机每往返耗时长 → 客户机出帧慢；G 基本是 1 倍但合成到达间隔不匀、刷新率在跳 → 显示节奏。",
+      "线程挤在 0–3 核或低频、排队等得久 → 调度/降频；只有 max、p99 几帧高且有 rcReadColorBuffer 或着色器链接 → 尾部卡顿。T 的 p50 < 14 且 p99 < 33 排除第一种；到达间隔 16.7±3 ms 占 95% 以上排除节奏。",
+    };
+    private static final int MAX_RAW = 8000;
+    // 一段的行按「能分清出帧慢 / 调度 / 节奏」的顺序放（vmsmooth.sh 和 SmoothProbe.end 都是这个顺序），超出上限从后面略
+    private static final int CAP_META = 600, CAP_GUEST = 1300, CAP_HOST = 1500, CAP_PHONE = 950;
+    /** 静止那一段没有帧，只留速率、T、SF；渲染器和手机侧留空闲时的消耗 */
+    private static final int CAP_IDLE_GUEST = 500, CAP_IDLE_HOST = 600, CAP_IDLE_PHONE = 600;
+    /** 一行超过这么长就在分隔符处拆成几行（拆完每行都在 fitLines 的 240 字单行上限以内，尾巴不会被整个切掉） */
+    private static final int WRAP = 140;
+    /** 预算再紧，每块文字也至少给这么多字 */
+    private static final int MIN_TAKE = 100;
+    static final String TAG_MANUAL = "手动";
+
+    private boolean in, any;
+    private String runTag = "", incompleteTag;
+    private String cur;
+    private String note;
+    private final StringBuilder buf = new StringBuilder();
+    private final LinkedHashMap<String, String> got = new LinkedHashMap<>();
+    private final HashMap<String, String> host = new HashMap<>(), phone = new HashMap<>();
+    private int endSeq;
+    private String endTag = "";
+
+    /** 一行控制台输出：是这次测量的（标记、或标记之间的内容）就收下，返回 true；不是返回 false，调用方照常处理 */
+    public synchronized boolean feed(String line) {
+      String t = line.trim();
+      if (t.startsWith("==流畅") && t.endsWith("==") && t.length() > 6 && t.indexOf("$(") < 0) {
+        String rest = t.substring(4, t.length() - 2);
+        String tag = "";
+        int c = rest.indexOf(':');
+        if (c >= 0) {
+          tag = rest.substring(c + 1);
+          rest = rest.substring(0, c);
+        }
+        if (rest.isEmpty() && c == 0 && !tag.isEmpty()) {  // ==流畅:名字==
+          if (!in) return false;
+          close();
+          cur = tag;
+          return true;
+        }
+        if (rest.equals("开始")) {
+          if (in) {
+            close();
+            incompleteTag = runTag;
+          }
+          in = any = true;
+          runTag = tag;
+          cur = null;
+          got.clear();
+          host.clear();
+          phone.clear();
+          return true;
+        }
+        if (rest.equals("动作")) return in;  // 给 App 的暗号，内容不收
+        if (rest.equals("结束") && in) {
+          close();
+          in = false;
+          if (tag.equals(incompleteTag)) incompleteTag = null;
+          endTag = tag;
+          endSeq++;
+          return true;
+        }
+        return false;
+      }
+      if (!in) return false;
+      if (line.contains("avc:") || line.contains("audit(") || tsEnd(line, 0) >= 0 || Scene.chatter(line)) return false;
+      if (cur != null && buf.length() < MAX_RAW) buf.append(line).append('\n');
+      return true;
+    }
+
+    private void close() {
+      if (cur != null) {
+        String text = buf.toString().trim();
+        if (!text.isEmpty() || !got.containsKey(cur)) got.put(cur, text);
+      }
+      cur = null;
+      buf.setLength(0);
+    }
+
+    /** App 补一块：kind 'h' = 渲染器（主机侧）统计，'p' = 手机侧探针；seg 是段名（idle / hswipe / drawer / settings） */
+    public synchronized void put(String seg, char kind, String text) {
+      if (seg == null || text == null) return;
+      any = true;
+      // 渲染器的统计是一整行很长的字，用「；」隔开；拆成多行，压缩时才能按行留头留尾，不会把一行从中间截掉
+      (kind == 'h' ? host : phone).put(seg, kind == 'h' ? text.trim().replace("；", "\n") : text.trim());
+    }
+
+    /** 提醒一句（比如「开机不满 10 分钟」），放在读法后面；null = 没有 */
+    public synchronized void setNote(String n) {
+      note = n;
+    }
+
+    /** 等不到结束标记（看门狗超时）：已经收到的留着，摘要里标「没收完」 */
+    public synchronized void abort() {
+      if (!in) return;
+      close();
+      in = false;
+      incompleteTag = runTag;
+    }
+
+    public synchronized void clear() {
+      in = any = false;
+      runTag = "";
+      incompleteTag = null;
+      cur = null;
+      note = null;
+      buf.setLength(0);
+      got.clear();
+      host.clear();
+      phone.clear();
+    }
+
+    public synchronized int endSeq() {
+      return endSeq;
+    }
+
+    public synchronized String endTag() {
+      return endTag;
+    }
+
+    public synchronized boolean running() {
+      return in;
+    }
+
+    private static final class Part {
+      final String head, text, mode;
+      final int cap;
+      int take;
+
+      Part(String head, String text, int cap, String mode) {
+        this.head = head;
+        this.text = text;
+        this.cap = cap;
+        this.mode = mode;
+      }
+    }
+
+    /**
+     * 太长的行在「；」「;」「、」后面拆成几行（每行尽量塞满到 {@link #WRAP} 字）：一行里挤了很多项（每个线程、每个调用）时，
+     * 单行 240 字的上限和按行留头留尾的压缩才不会把后半截整个丢掉。短的行不动。
+     */
+    static String wrap(String text) {
+      if (text == null || text.length() <= WRAP) return text;
+      StringBuilder out = new StringBuilder();
+      for (String l : text.split("\n", -1)) {
+        if (out.length() > 0) out.append('\n');
+        if (l.length() <= WRAP) {
+          out.append(l);
+          continue;
+        }
+        int lineStart = out.length();
+        int from = 0;
+        for (int i = 0; i < l.length(); i++) {
+          char c = l.charAt(i);
+          boolean last = i == l.length() - 1;
+          if (c != '；' && c != ';' && c != '、' && !last) continue;
+          String piece = l.substring(from, i + 1);
+          from = i + 1;
+          if (out.length() - lineStart + piece.length() > WRAP && out.length() > lineStart) {
+            out.append('\n');
+            lineStart = out.length();
+          }
+          out.append(piece);
+        }
+      }
+      return out.toString();
+    }
+
+    /**
+     * 脚本打的动作暗号「==流畅动作:动作:秒:段名==」→ {动作, 秒（夹在 0..60 之内的整数字符串）, 段名（可为空）}；
+     * 不是暗号、命令回显（带 $(）、秒不是数字都返回 null。
+     */
+    public static String[] actionOf(String line) {
+      if (line == null) return null;
+      String t = line.trim();
+      String pre = "==流畅动作:";
+      if (!t.startsWith(pre) || !t.endsWith("==") || t.length() < pre.length() + 2 || t.indexOf("$(") >= 0) return null;
+      String[] f = t.substring(pre.length(), t.length() - 2).split(":", -1);
+      if (f.length < 2) return null;
+      int sec;
+      try {
+        sec = Math.max(0, Math.min(60, Integer.parseInt(f[1].trim())));
+      } catch (NumberFormatException e) {
+        return null;
+      }
+      return new String[] {f[0], String.valueOf(sec), f.length > 2 ? f[2].trim() : ""};
+    }
+
+    /** 摘要里的「画面流畅度」一段（budget 字左右）；一次都没测过返回 null（不放空标题） */
+    public synchronized String section(int budget) {
+      if (!any) return null;
+      StringBuilder out = new StringBuilder("==画面流畅度==\n");
+      for (String l : LEGEND) out.append(l).append('\n');
+      if (note != null) out.append("注意：").append(note).append('\n');
+      if (in || incompleteTag != null) out.append("（没收完）\n");
+      List<Part> parts = new ArrayList<>();
+      String meta = cur != null && cur.equals("meta") ? buf.toString().trim() : got.get("meta");
+      parts.add(new Part("--meta：系统和显示--\n", wrap(meta), CAP_META, "H"));
+      for (String[] sg : SEGMENTS) {
+        String n = sg[0];
+        String guest = n.equals(cur) ? buf.toString().trim() : got.get(n);
+        if (n.equals("settings") && got.containsKey("launch") && !got.get("launch").isEmpty())
+          guest = got.get("launch") + (guest == null ? "" : "\n" + guest);
+        if (guest == null && host.get(n) == null && phone.get(n) == null) {  // 这一段整个没测
+          parts.add(new Part("--" + n + "：" + sg[1] + "--\n", null, 0, "H"));
+          continue;
+        }
+        boolean idle = n.equals("idle");
+        parts.add(new Part("--" + n + "：" + sg[1] + "--\n客户机：\n", wrap(guest), idle ? CAP_IDLE_GUEST : CAP_GUEST, "H"));
+        parts.add(new Part("渲染器（主机侧）：\n", wrap(host.get(n)), idle ? CAP_IDLE_HOST : CAP_HOST, "N"));
+        parts.add(new Part("手机侧：\n", wrap(phone.get(n)), idle ? CAP_IDLE_PHONE : CAP_PHONE, "H"));
+      }
+      int fixed = out.length();
+      for (Part p : parts) {
+        fixed += p.head.length() + 24;
+        if (p.text != null) p.take = Math.min(p.text.length() + 1, p.cap);  // 先按各自需要的算（整段放得下就不压缩）
+      }
+      // 字数不够时「注水」：短的块拿够自己要的，长的块共用剩下的，不是按比例把所有块都砍一刀（本来就短的块不该被砍）
+      int avail = budget - fixed;
+      long need = 0;
+      for (Part p : parts) need += p.take;
+      if (need > avail) {
+        int lo = MIN_TAKE, hi = 0;
+        for (Part p : parts) hi = Math.max(hi, p.take);
+        while (lo < hi) {  // 最大的水位 L，使 sum(min(take, L)) <= avail
+          int mid = (lo + hi + 1) / 2;
+          long sum = 0;
+          for (Part p : parts) sum += Math.min(p.take, mid);
+          if (sum <= avail) lo = mid;
+          else hi = mid - 1;
+        }
+        for (Part p : parts) p.take = Math.min(p.take, lo);
+      }
+      for (Part p : parts) {
+        out.append(p.head);
+        if (p.text == null) out.append(p.head.endsWith("客户机：\n") ? "（没收到）" : "（没测）").append('\n');
+        else if (p.text.isEmpty()) out.append("（没有内容）\n");
+        else out.append(Scene.fitLines(p.text, p.take, p.mode.charAt(0))).append('\n');
+      }
+      return out.toString();
     }
   }
 

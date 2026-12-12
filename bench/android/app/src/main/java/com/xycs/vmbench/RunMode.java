@@ -70,4 +70,22 @@ final class RunMode {
     String p = policy(extra);
     return p != null ? p.equals("all") : mode == 1;
   }
+
+  /**
+   * 客户机的 vsync 频率：命令行里最后一个 androidboot.qemu.vsync=N（合成 HAL 读它当刷新率，没写就是 60）。
+   * VmScreen 用它给 SurfaceView 的 surface 报「我这个画面是 N 帧/秒」。N 不在 1..240 就当没写。
+   */
+  static int vsyncHz(List<String> args) {
+    int hz = 60;
+    for (String a : args) {
+      if (!a.startsWith("androidboot.qemu.vsync=")) continue;
+      try {
+        int n = Integer.parseInt(a.substring(23).trim());
+        hz = n >= 1 && n <= 240 ? n : 60;
+      } catch (NumberFormatException e) {
+        hz = 60;
+      }
+    }
+    return hz;
+  }
 }

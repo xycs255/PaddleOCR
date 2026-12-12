@@ -141,6 +141,8 @@ public final class VmEngine {
   public volatile boolean importing, ksuBusy, perfBusy, benchBusy, m1Busy;
   /** 「Settings 复现并抓崩溃」在虚拟机里跑着 */
   public volatile boolean sceneBusy;
+  /** 「测流畅度」在跑着（脚本在虚拟机里、App 在合成手势） */
+  public volatile boolean smoothBusy;
   public volatile String smoothLabel;
   public final StringBuilder benchLog = new StringBuilder();
 
@@ -372,6 +374,9 @@ public final class VmEngine {
   /** 每次开始 / 结束 / 作废一次手动抓取就加一（看门狗靠它认出自己等的那次已经过去了）；几个线程都会改，所以用原子的 */
   private final AtomicInteger sceneSeq = new AtomicInteger();
   private static final String SCENE_ASSET = "vmscene.sh";
+  /** 画面流畅度（LogDigest.Smooth）：脚本 vmsmooth.sh 的输出，加上 App 补的渲染器统计和手机侧探针 */
+  private final LogDigest.Smooth smooth = new LogDigest.Smooth();
+  private volatile String smoothVm;
   private final Object digestLock = new Object();
   /** 开机后存的那份摘要和它属于哪个虚拟机进程（digestLock 保护）：晚一点那次要换掉早的那份 */
   private File lastDigest;
@@ -391,8 +396,10 @@ public final class VmEngine {
     String dev = deviceLine() + (c != null ? "，虚拟机 " + c.id : "")
         + (c != null && bootModeLabel != null && c.id.equals(bootModeVm) ? "，" + RunMode.userModeHeader(bootTag) : "");
     // 现场（自动诊断 + 「Settings 复现并抓崩溃」收到的）放最前面；没抓过就不放
-    String sc = c != null && c.id.equals(sceneVm) ? scene.section(LogDigest.SCENE_BUDGET) : null;
-    int reserve = DIGEST_RESERVE + (sc != null ? sc.length() : 0);
+    // 画面流畅度（「测流畅度」收到的）接在现场后面；没测过就不放。有流畅度这一段时现场只留头几段，总长才放得下
+    String sm = c != null && c.id.equals(smoothVm) ? smooth.section(LogDigest.SMOOTH_BUDGET) : null;
+    String sc = c != null && c.id.equals(sceneVm) ? scene.section(sm != null ? LogDigest.SCENE_BUDGET_WITH_SMOOTH : LogDigest.SCENE_BUDGET) : null;
+    int reserve = DIGEST_RESERVE + (sc != null ? sc.length() : 0) + (sm != null ? sm.length() : 0);
     File last = c != null ? new File(c.logs(), "last.log") : null;
     String d = last != null && last.length() > 0 ? LogDigest.digest(last, DIGEST_TAIL_BYTES, dev, ERR_LINE, reserve)
         : LogDigest.digest(mine ? lines() : new ArrayList<String>(), dev, ERR_LINE, reserve);
@@ -408,6 +415,7 @@ public final class VmEngine {
       d = at < 0 ? d + "\n" + m0 : d.substring(0, at) + m0 + d.substring(at);
     }
     d = LogDigest.insertTop(d, sc);
+    d = LogDigest.insertTop(d, sm);  // 都插在「启动信息」前面，后插的在后面：现场 → 画面流畅度 → 启动信息
     return LogDigest.fit(d);
   }
 
@@ -755,7 +763,6 @@ public final class VmEngine {
     ksuManager = null;
     koReplaced = false;
     kernelVersion = null;
-    lastCpu = -1;
     setStatus("启动中：内核", WORK);
     c.lastRun = System.currentTimeMillis();
     c.save();
@@ -787,6 +794,11 @@ public final class VmEngine {
         sceneBusy = false;
         sceneSeq.incrementAndGet();
       }
+      if (smoothBusy) {
+        smooth.abort();
+        smoothEnd(null);
+      }
+      VmScreen.flushInput();
       abortPlan("测速：虚拟机停了，两种模式对比没做完");
       busy = false;
       if (stopping) setStatus("已关机", IDLE);
@@ -953,6 +965,20 @@ public final class VmEngine {
     }
   }
 
+  /** 往日志里记一行（界面和日志文件各一份）；VmScreen 的「帧率提示」用 */
+  public void note(String msg) {
+    writeLog(msg);
+    post(msg);
+  }
+
+  /** 客户机的 vsync 频率（Hz）：开着机就按这次开机的最终命令行，没开机按「附加内核参数」；没写 androidboot.qemu.vsync= 就是 60 */
+  public int guestVsyncHz() {
+    int b = bootVsync;
+    return vm != null && b > 0 ? b : RunMode.vsyncHz(Arrays.asList(extraArgs().split("\\s+")));
+  }
+
+  private volatile int bootVsync;
+
   public String extraArgs() {
     return store.prefs().getString("extraArgs", "").trim();
   }
@@ -1049,6 +1075,7 @@ public final class VmEngine {
     // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
     for (String a : extraArgs().split("\\s+"))
       if (!a.isEmpty() && !cmd.contains(a) && !a.equals("stub_exe=memfd")) cmd.add(a);
+    bootVsync = RunMode.vsyncHz(cmd);
     // 模式名按最终命令行算（不是按选项），日志里写的就是实际跑的
     bootModeLabel = RunMode.label(cmd, ex);
     boolean co = RunMode.policy(cmd) != null && !"off".equals(RunMode.policy(cmd));
@@ -1068,6 +1095,12 @@ public final class VmEngine {
     sceneVm = c.id;
     sceneBusy = false;
     sceneSeq.incrementAndGet();
+    smooth.clear();  // 流畅度同理
+    smoothVm = c.id;
+    smoothBusy = false;
+    smoothLabel = null;
+    smoothSeq.incrementAndGet();
+    smoothRun.incrementAndGet();  // 上一次还没结束的动作线程补的数不要了
     if (co && !stubExe.isFile()) post("注意：APK 里没有 libstubexe.so，同址模式在新系统上可能起不来（stub is gone）");
     if (co && gfxSock == null) post("注意：渲染器没起来，开机会卡在开机动画");
     String bootLine = "启动：" + TextUtils.join(" ", cmd.subList(1, cmd.size())).replace(dir.getPath() + "/", "")
@@ -1107,6 +1140,7 @@ public final class VmEngine {
     if (startedAt == 0) startedAt = SystemClock.elapsedRealtime();
     ui.removeCallbacks(tick);
     ui.post(tick);
+    startCpuSampler();
     changed();
     try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
       String line;
@@ -1117,13 +1151,12 @@ public final class VmEngine {
           post(l);
           continue;
         }
+        if (checkSmooth(line)) {  // 流畅度的输出同样收进缓冲，不写 last.log
+          post(l);
+          continue;
+        }
         writeLog(l);
         checkStage(c, line, s);
-        Runnable go = swipeStart;
-        if (go != null && line.contains(SWIPE_MARK)) {
-          swipeStart = null;
-          ui.post(go);
-        }
         checkProbe(line);
         if (importing) checkImport(line);
         if (ksuBusy) checkKsu(line);
@@ -1190,7 +1223,7 @@ public final class VmEngine {
           ui.postDelayed(this::autoDiagnose, 5000);
           // 再来一次：第一次那会儿 logd 里的东西可能还没出来，也方便对照（有别的操作在跑就算了，免得抢 CPU、扰乱它们的输出）
           ui.postDelayed(() -> {
-            if (vm == bootedVm && bootedVm != null && !stopping && !sceneBusy && !perfBusy && !ksuBusy && !importing) autoDiagnose(false);
+            if (vm == bootedVm && bootedVm != null && !stopping && !sceneBusy && !perfBusy && !ksuBusy && !importing && !smoothBusy) autoDiagnose(false);
           }, 55000);
           ui.postDelayed(this::netDiagnose, 30000);
           planBooted();
@@ -1230,13 +1263,12 @@ public final class VmEngine {
     changed();
   }
 
-  /** 每秒：运行时长、内存、CPU */
+  /** 每 2 秒：内存（读一个文件）；CPU 在 {@link #startCpuSampler} 的线程里测，不占界面线程 */
   private final Runnable tick = new Runnable() {
     @Override
     public void run() {
       if (vm == null) return;
       rssMb = vmRssMb();
-      sampleCpu();
       changed();
       ui.postDelayed(this, 2000);
     }
@@ -1255,13 +1287,41 @@ public final class VmEngine {
   }
 
   private long lastCpu = -1, lastCpuAt;
+  /** 保护 lastCpu / lastCpuAt（采样线程写，start() 重置）；cpuGen 每次开机加一，上一次开机的采样线程看到变了就退出 */
+  private final Object cpuLock = new Object();
+  private final AtomicInteger cpuGen = new AtomicInteger();
 
-  /** 虚拟机用的 CPU：这个 App 的子进程（内核和每个客户机进程对应的宿主进程）的 CPU 时间之和 */
-  private void sampleCpu() {
+  /**
+   * 每 5 秒量一次虚拟机用的 CPU（cpuPct，界面状态行上的数）。要翻 /proc 里一百多个进程，原来在界面线程每 2 秒做一次，
+   * 现在放在守护线程里；虚拟机一停（vm == null）或者又开了一次机，线程自己退出。
+   */
+  private void startCpuSampler() {
+    final int gen;
+    synchronized (cpuLock) {
+      gen = cpuGen.incrementAndGet();
+      lastCpu = -1;
+    }
+    Thread t = new Thread(() -> {
+      while (vm != null && cpuGen.get() == gen) {
+        sampleCpu(gen);
+        changed();
+        try {
+          Thread.sleep(5000);
+        } catch (InterruptedException e) {
+          return;
+        }
+      }
+    }, "cpu-sample");
+    t.setDaemon(true);
+    t.start();
+  }
+
+  /** 这个 App 所有子进程（内核和每个客户机进程对应的宿主进程）的 CPU 时间（utime+stime，滴答，USER_HZ = 100）之和；读不了 /proc 返回 -1 */
+  private long childCpuTicks() {
     long sum = 0;
     int me = android.os.Process.myPid();
     File[] ps = new File("/proc").listFiles();
-    if (ps == null) return;
+    if (ps == null) return -1;
     for (File f : ps) {
       String n = f.getName();
       if (n.isEmpty() || n.charAt(0) < '0' || n.charAt(0) > '9') continue;
@@ -1280,13 +1340,23 @@ public final class VmEngine {
       } catch (Exception ignored) {
       }
     }
+    return sum;
+  }
+
+  private void sampleCpu(int gen) {
+    long sum = childCpuTicks();
+    if (sum < 0) return;
     long now = SystemClock.elapsedRealtime();
-    if (lastCpu >= 0 && now > lastCpuAt && current != null) {
-      double ticks = (sum - lastCpu) * 1000.0 / 100.0;  // USER_HZ = 100 → 毫秒
-      cpuPct = (int) Math.max(0, Math.min(100, ticks * 100 / ((now - lastCpuAt) * Math.max(1, current.cpus))));
+    VmConfig cur = current;
+    synchronized (cpuLock) {
+      if (cpuGen.get() != gen) return;  // 又开了一次机：这个结果是上一次的
+      if (lastCpu >= 0 && now > lastCpuAt && cur != null) {
+        double ticks = (sum - lastCpu) * 1000.0 / 100.0;  // USER_HZ = 100 → 毫秒
+        cpuPct = (int) Math.max(0, Math.min(100, ticks * 100 / ((now - lastCpuAt) * Math.max(1, cur.cpus))));
+      }
+      lastCpu = sum;
+      lastCpuAt = now;
     }
-    lastCpu = sum;
-    lastCpuAt = now;
   }
 
   /** zygote 被杀时、开完机 5 秒后（和约一分钟后再一次）自动往控制台敲命令，分享的日志里直接带着 Java 层的崩溃堆栈和 VINTF 报的原因 */
@@ -1371,7 +1441,7 @@ public final class VmEngine {
       toast("虚拟机正在关机，不抓了");
       return false;
     }
-    if (sceneBusy || perfBusy || ksuBusy || importing) {
+    if (sceneBusy || perfBusy || ksuBusy || importing || smoothBusy) {
       toast("有别的操作在进行，等它结束");
       return false;
     }
@@ -1429,8 +1499,8 @@ public final class VmEngine {
 
   public void netDiagnose() {
     // 抓现场的两三分钟里别往控制台敲东西：命令的回显和输出会混进正在收的那一段
-    if (sceneBusy) {
-      toast("正在抓现场，等它结束再做网络诊断");
+    if (sceneBusy || smoothBusy) {
+      toast(smoothBusy ? "正在测流畅度，等它结束再做网络诊断" : "正在抓现场，等它结束再做网络诊断");
       return;
     }
     send("echo ==网络诊断==; ip -4 addr show eth1 | grep inet; "
@@ -1532,8 +1602,8 @@ public final class VmEngine {
       toast("等安卓启动完成再导入");
       return;
     }
-    if (importing || sceneBusy) {
-      toast(importing ? "上一个还在安装" : "正在抓 Settings 崩溃现场，等它结束");
+    if (importing || sceneBusy || smoothBusy) {
+      toast(importing ? "上一个还在安装" : smoothBusy ? "正在测流畅度，等它结束" : "正在抓 Settings 崩溃现场，等它结束");
       return;
     }
     String name = displayName(uri);
@@ -1659,8 +1729,8 @@ public final class VmEngine {
       toast("等安卓启动完成");
       return false;
     }
-    if (ksuBusy || sceneBusy) {
-      toast(ksuBusy ? "上一个 KernelSU 操作还没完" : "正在抓 Settings 崩溃现场，等它结束");
+    if (ksuBusy || sceneBusy || smoothBusy) {
+      toast(ksuBusy ? "上一个 KernelSU 操作还没完" : smoothBusy ? "正在测流畅度，等它结束" : "正在抓 Settings 崩溃现场，等它结束");
       return false;
     }
     return true;
@@ -1832,7 +1902,7 @@ public final class VmEngine {
       toast("等安卓启动完成再测");
       return false;
     }
-    if (perfBusy || ksuBusy || importing || sceneBusy) {
+    if (perfBusy || ksuBusy || importing || sceneBusy || smoothBusy) {
       toast("有别的操作在进行，等它结束");
       return false;
     }
@@ -2045,7 +2115,7 @@ public final class VmEngine {
       toast("两种模式对比正在进行");
       return;
     }
-    if (perfBusy || ksuBusy || importing || sceneBusy) {
+    if (perfBusy || ksuBusy || importing || sceneBusy || smoothBusy) {
       toast("有别的操作在进行，等它结束");
       return;
     }
@@ -2117,65 +2187,31 @@ public final class VmEngine {
 
   // ---- 测流畅度 ----
 
-  // 当前在前台的应用包名（取有焦点的窗口）
-  private static final String FOCUS_PKG =
-      "P=$(dumpsys window 2>/dev/null | grep -m1 mCurrentFocus | sed -E 's/.* u[0-9]+ ([^/} ]+).*/\\1/'); ";
+  /** 每一段的秒数（vmsmooth.sh 里的秒数要和它一致，App 按脚本的暗号里写的秒数动手） */
   private static final int MEASURE_SEC = 10;
-  /**
-   * 把 gfxinfo framestats（每帧各阶段的时间戳，纳秒）按阶段求平均，看一帧的时间花在哪：
-   * 起步（输入、等主线程开始）→ 动画 → 布局和录制绘制（主线程）→ 等 RenderThread → 同步和上传纹理
-   * → 发绘制指令（GL 指令经 goldfish pipe 送到主机渲染器）→ 交换缓冲（取/送图形缓冲）。
-   */
-  private static final String FRAMESTATS_AWK =
-      "awk -F, '/^Flags,/{for(i=1;i<=NF;i++)c[$i]=i;h=1;next} "
-          + "h&&$1==0{v=$c[\"IntendedVsync\"];A=$c[\"AnimationStart\"];P=$c[\"PerformTraversalsStart\"];Q=$c[\"SyncQueued\"];"
-          + "S=$c[\"SyncStart\"];I=$c[\"IssueDrawCommandsStart\"];W=$c[\"SwapBuffers\"];F=$c[\"FrameCompleted\"];"
-          + "V=$c[\"Vsync\"];H=$c[\"HandleInputStart\"];D=$c[\"DequeueBufferDuration\"];"
-          // 有的帧某些时间戳是 0 或对不上（没走完整流程），各段都要在 0～1 秒之间才算
-          + "if(v<=0||A<v||P<A||Q<P||S<Q||I<S||W<I||F<W||F-v>1e9){bad++;next}"
-          + "n++;a+=A-v;b+=P-A;d+=Q-P;w+=S-Q;y+=I-S;x+=W-I;z+=F-W;"
-          + "q+=D;r+=$c[\"QueueBufferDuration\"];t+=F-v;"
-          // 起步再拆三段：vsync 信号晚到（主线程收到的帧时间比计划晚）、主线程醒来、处理触摸事件
-          + "if(V>=v&&H>=V&&A>=H){k++;g1+=V-v;g2+=H-V;g3+=A-H}"
-          // 记下最慢的 3 帧各段耗时，看慢帧卡在哪一段
-          + "T=F-v;o=sprintf(\"%.0f ms（起步 %.1f 动画 %.1f 布局绘制 %.1f 等渲染线程 %.1f 同步上传 %.1f 发绘制指令 %.1f 交换缓冲 %.1f 其中取缓冲 %.1f）\","
-          + "T/1e6,(A-v)/1e6,(P-A)/1e6,(Q-P)/1e6,(S-Q)/1e6,(I-S)/1e6,(W-I)/1e6,(F-W)/1e6,D/1e6);"
-          + "if(T>t1){t3=t2;s3=s2;t2=t1;s2=s1;t1=T;s1=o}else if(T>t2){t3=t2;s3=s2;t2=T;s2=o}else if(T>t3){t3=T;s3=o}} "
-          + "END{if(n){m=n*1e6;printf \"逐帧拆分（%d 帧，另有 %d 帧数据不全没算，平均毫秒）：总 %.1f = 起步 %.1f + 动画 %.1f + 布局绘制 %.1f "
-          + "+ 等渲染线程 %.1f + 同步上传 %.1f + 发绘制指令 %.1f + 交换缓冲 %.1f（其中取缓冲 %.1f 送缓冲 %.1f）\\n\","
-          + "n,bad,t/m,a/m,b/m,d/m,w/m,y/m,x/m,z/m,q/m,r/m;"
-          + "if(k)printf \"起步拆分（%d 帧）：vsync 晚到 %.1f + 主线程醒来 %.1f + 处理触摸 %.1f\\n\",k,g1/k/1e6,g2/k/1e6,g3/k/1e6;"
-          + "print \"最慢的 3 帧：\";print \" \"s1;print \" \"s2;print \" \"s3}}'";
-
-  /**
-   * 调度等待：前台应用主线程、它的 RenderThread、surfaceflinger 主线程在滑动期间的
-   * /proc/TID/schedstat（运行时间、在运行队列里等 CPU 的时间、上 CPU 次数，纳秒）。
-   * 「平均每次等」大，说明线程被唤醒后要排很久才轮到（虚拟 CPU 被别的线程占着，或者空闲的虚拟 CPU 醒得慢）。
-   */
-  private static final String SCHED_SNAP =
-      "L=$(pidof $P); for t in $L $(grep -lx RenderThread /proc/$L/task/*/comm 2>/dev/null | cut -d/ -f5) $(pidof surfaceflinger) $(grep -lx gfpiped /proc/[0-9]*/comm 2>/dev/null | cut -d/ -f3); "
-          + "do echo $t $(cat /proc/$t/comm) $(cat /proc/$t/schedstat); done";
-  private static final String SCHED_DIFF =
-      "echo 调度等待（滑动期间）：; while read t c a w n; do echo $t $c $(cat /proc/$t/schedstat 2>/dev/null); done "
-          + "< /data/local/tmp/vmsched0 > /data/local/tmp/vmsched1; "
-          + "awk 'NR==FNR{a[$1]=$3;w[$1]=$4;n[$1]=$5;next} ($1 in a)&&NF>=5{da=($3-a[$1])/1e6;dw=($4-w[$1])/1e6;dn=$5-n[$1];"
-          + "printf \" %s：运行 %.0f ms，排队等 CPU %.0f ms，上 CPU %d 次，平均每次等 %.2f ms\\n\",$2,da,dw,dn,dn?dw/dn:0}' "
-          + "/data/local/tmp/vmsched0 /data/local/tmp/vmsched1; ";
-
-  /**
-   * 详细调度统计（v39）：用 su 打开 schedstats，把被测的三个线程的 /proc/TID/sched 清零，
-   * 并记下所有线程的 schedstat。测完打印三个线程单次最长的排队、阻塞、连续运行，
-   * 以及滑动期间全系统跑得最多、排队最久的线程，找 100 ms 以上的卡顿是谁造成的。
-   */
-  private static final String SCHED_DETAIL_START =
-      "su 0 rm -f /data/local/tmp/vmall0 /data/local/tmp/vmall1 /data/local/tmp/vmcomm; "
-          + "su 0 sh -c 'echo 1 > /proc/sys/kernel/sched_schedstats; for t in $(cut -d\" \" -f1 /data/local/tmp/vmsched0); do echo 0 > /proc/$t/sched; done; grep -H \"\" /proc/[0-9]*/task/*/schedstat' > /data/local/tmp/vmall0; ";
-  /** 控制台出现这一行，说明准备命令跑完了。命令里写成 $(echo …) 拼出来，回显的命令行本身不会匹配到 */
-  private static final String SWIPE_MARK = "==开始滑动==";
-  private static final String SCHED_DETAIL_END =
-      "su 0 sh -c 'for t in $(cut -d\" \" -f1 /data/local/tmp/vmsched0); do echo \"== $(cat /proc/$t/comm)\"; cat /proc/$t/sched; done' > /data/local/tmp/vmsd 2>/dev/null; echo 单次最长（滑动期间，ms）：; awk '/^== /{if(n)print o;n=$2;o=\" \"n\"：\";next} /sum_block_runtime/{o=o\"阻塞共 \"int($NF)\"，\"} /sleep_max/{o=o\"睡最长 \"int($NF)\"，\"} /block_max/{o=o\"阻塞(D)最长 \"int($NF)\"，\"} /exec_max/{o=o\"一口气运行最长 \"int($NF)\"，\"} /wait_max/{o=o\"排队最长 \"int($NF)\"，\"} /iowait_sum/{o=o\"等IO共 \"int($NF)} END{if(n)print o}' /data/local/tmp/vmsd; "
-          + "su 0 sh -c 'grep -H \"\" /proc/[0-9]*/task/*/schedstat' > /data/local/tmp/vmall1; su 0 sh -c 'grep -H \"\" /proc/[0-9]*/task/*/comm' > /data/local/tmp/vmcomm; su 0 sh -c 'echo 0 > /proc/sys/kernel/sched_schedstats'; "
-          + "echo 显卡通道（gfpiped，微秒）：; cat /proc/gfpipe_stats; awk 'function k(){split($0,x,\"/\");t=x[5];p=x[3];r=substr($0,index($0,\":\")+1)} FILENAME~/vmcomm/{k();c[t]=r;next} FILENAME~/vmall0/{k();split(r,v,\" \");a[t]=v[1];w[t]=v[2];next} {k();split(r,v,\" \");if((t in a)&&v[2]>=w[t]&&v[2]-w[t]<6e10)printf \"%.0f %.0f %s（%s）\\n\",(v[1]-a[t])/1e6,(v[2]-w[t])/1e6,c[t],c[p]}' /data/local/tmp/vmcomm /data/local/tmp/vmall0 /data/local/tmp/vmall1 > /data/local/tmp/vmtop; echo 滑动期间跑得最多的线程（运行 ms、排队 ms、线程（进程））：; sort -rn /data/local/tmp/vmtop | head -12; echo 排队最久的线程：; sort -k2,2 -rn /data/local/tmp/vmtop | head -6; ";
+  private static final String SMOOTH_ASSET = "vmsmooth.sh";
+  /** 开完机这么久之后再测：之前着色器还在编译、dexopt 还在跑，数字偏慢；不满只提醒，不拦 */
+  private static final int SMOOTH_SETTLE_SEC = 600;
+  /** 脚本自己 150 秒不再开新的一段，最坏约 200 秒；看门狗 4 分钟 */
+  private static final int SMOOTH_WATCHDOG_SEC = 240;
+  /** 脚本起不来的提前判断：发出命令后这么久还没读到开始标记，就不再干等 4 分钟 */
+  private static final int SMOOTH_START_SEC = 30;
+  private static final int MAX_SMOOTH_FILES = 10;
+  /** 每次开始 / 结束 / 作废都加一：动作线程看到变了就停手 */
+  private final AtomicInteger smoothSeq = new AtomicInteger();
+  /** 只在开始一次新的测量（和新开机）时加一：动作线程结束时补的渲染器和手机侧数字，只要还是同一次测量就收（结束标记比它早到也行） */
+  private final AtomicInteger smoothRun = new AtomicInteger();
+  /** 改 smoothBusy / smoothLabel 的互斥：按钮上的倒数不会在收尾之后又被写回来 */
+  private final Object smoothLock = new Object();
+  /** 这一次测量的完整原文（客户机的行、渲染器和手机侧的整段文字），摘要里是压缩过的，这份留着给人看 */
+  private final StringBuilder smoothFull = new StringBuilder();
+  private volatile File smoothFile;
+  /** 合成手指现在是不是按着（只有动作线程在改）：收尾时只在按着的时候才补一次抬起，手动滑的时候不去打断用户的手指 */
+  private volatile boolean synthDown;
+  private volatile SmoothProbe probe;
+  private static final String[][] SMOOTH_SEG = {
+    {"idle", "主页静止"}, {"hswipe", "桌面横滑"}, {"drawer", "抽屉竖滑"}, {"settings", "Settings 竖滑"},
+  };
 
   /**
    * 跟踪（v43，可选）：滑动期间用 atrace 记下调度（sched）、图形/界面/输入的跟踪段，再加上内核高精度定时器事件。
@@ -2232,103 +2268,328 @@ public final class VmEngine {
           + "echo 0 > /sys/kernel/tracing/events/timer/enable; chmod 644 /data/local/tmp/vmtrace'; ls -l /data/local/tmp/vmtrace; "
           + TRACE_AWK + " /data/local/tmp/vmtrace; ";
 
-  private volatile Runnable swipeStart;
-  private volatile boolean swiping;
-
+  /**
+   * 测流畅度（v110）：先把 assets/vmsmooth.sh 放进共享目录，在虚拟机里 root 下跑。脚本按段（主页静止、桌面横滑、抽屉竖滑、
+   * Settings 竖滑，各 10 秒）取客户机里的数（帧时间、gfxinfo、合成服务、调度、同址计数器），到该动手的时候打一行暗号
+   * 「==流畅动作:动作:秒:段名==」，App 在这里读到就合成手指（走 vmgfx-touch 触摸屏，和真手指一样的 evdev 事件，不用在虚拟机里起
+   * input 进程）、清渲染器统计、开手机侧探针（SmoothProbe），到点再各取一次放进同一段。输出收进 LogDigest.Smooth，
+   * 诊断摘要里有「画面流畅度」一节。
+   */
   public void measureSmoothness() {
     if (!booted()) {
       toast("等安卓启动完成再测");
       return;
     }
-    if (smoothLabel != null) return;
-    send(FOCUS_PKG + SCHED_SNAP + " > /data/local/tmp/vmsched0; " + SCHED_DETAIL_START
-        + SCHED_SNAP + " > /data/local/tmp/vmsched0; head -1 /proc/stat > /data/local/tmp/vmcpu0; echo 0 > /proc/gfpipe_stats; "
-        + "dumpsys gfxinfo $P reset >/dev/null 2>&1; dumpsys SurfaceFlinger --timestats -clear -enable >/dev/null 2>&1; "
-        + (trace ? TRACE_START : "")
-        + "echo ==开始$(echo 滑动)==");
-    smoothLabel = "准备中";
+    if (stopping || shuttingDown) {
+      toast("虚拟机正在关机，不测了");
+      return;
+    }
+    if (smoothBusy) {
+      toast("流畅度正在测，等它结束");
+      return;
+    }
+    if (perfBusy || ksuBusy || importing || sceneBusy) {
+      toast("有别的操作在进行，等它结束");
+      return;
+    }
+    if (rebootReqAt != 0 && SystemClock.elapsedRealtime() - rebootReqAt < 90000) {
+      toast("虚拟机正在重启，等它开完机再测");
+      return;
+    }
+    if (!VmGfx.hasSurface()) {
+      toast("要在虚拟机的画面开着时测：先进虚拟机详情页，看得到画面再点");
+      return;
+    }
+    if (console == null) {
+      toast("虚拟机控制台没连上");
+      return;
+    }
+    long age = bootDoneAt == 0 ? 0 : (SystemClock.elapsedRealtime() - bootDoneAt) / 1000;
+    String warn = age < SMOOTH_SETTLE_SEC ? "开机不满 10 分钟，着色器还在编译，数字会偏差" : null;
+    String note = warn;
+    if (trace) {
+      String tw = "同时录 atrace 开着：跟踪会拖慢整个测量，各段数字偏慢，跟踪只剩最后一段（Settings）";
+      note = note == null ? tw : note + "；" + tw;
+    }
+    smooth.clear();
+    smooth.setNote(note);
+    final VmConfig cfg = current;
+    smoothVm = cfg != null ? cfg.id : null;
+    smoothRun.incrementAndGet();
+    smoothFile = cfg != null
+        ? new File(cfg.logs(), "smooth-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new java.util.Date()) + ".txt")
+        : null;
+    synchronized (smoothFull) {
+      smoothFull.setLength(0);
+    }
+    if (cfg != null) pruneSmoothFiles(cfg);
+    final int seq;
+    final int endSeq0;
+    synchronized (smoothLock) {
+      seq = smoothSeq.incrementAndGet();
+      smoothBusy = true;
+      smoothLabel = "准备中";
+    }
+    endSeq0 = smooth.endSeq();
+    probe = new SmoothProbe(ctx, vmPid, this::childCpuTicks);
     changed();
-    toast(autoSwipe ? "准备中（约 5 秒），之后 App 自己滑 10 秒，别碰虚拟机屏幕" : "准备中（约 5 秒），按钮变成「滑动 10」再开始来回滑");
-    Runnable go = this::startSwipe;
-    swipeStart = go;
-    ui.postDelayed(() -> {
-      if (swipeStart == go) {
-        swipeStart = null;
-        go.run();
-      }
-    }, 20000);
-  }
-
-  private void runAutoSwipe(long durationMs) {
-    swiping = true;
+    String msg = "测流畅度：主页静止、桌面横滑、抽屉竖滑、Settings 竖滑各 " + MEASURE_SEC + " 秒，约 1.5 到 2 分钟，"
+        + (autoSwipe ? "App 自己滑，别碰屏幕" : "按提示自己在画面里滑") + "，别切走虚拟机画面";
+    writeLog(msg);
+    post(msg);
+    if (note != null) {
+      writeLog("测流畅度：" + note);
+      post("测流畅度：" + note);
+    }
+    toast(warn != null ? warn + "；还是照测" : msg);
     new Thread(() -> {
-      long t0 = SystemClock.uptimeMillis();
-      boolean left = true;
-      int gestures = 0;
       try {
-        while (swiping && SystemClock.uptimeMillis() - t0 < durationMs - 400) {
-          float from = left ? 0.8f : 0.2f, to = left ? 0.2f : 0.8f, y = 0.45f;
-          VmScreen.synthTouch(0, from, y);
-          long g0 = SystemClock.uptimeMillis();
-          while (true) {
-            Thread.sleep(8);
-            long e = SystemClock.uptimeMillis() - g0;
-            if (e >= 300) break;
-            VmScreen.synthTouch(1, from + (to - from) * e / 300f, y);
-          }
-          VmScreen.synthTouch(1, to, y);
-          VmScreen.synthTouch(2, to, y);
-          gestures++;
-          left = !left;
-          Thread.sleep(450);
+        File dst = new File(shareDir(), SMOOTH_ASSET);
+        BootLoader.copyAsset(ctx, SMOOTH_ASSET, dst);
+        dst.setReadable(true, false);
+      } catch (IOException e) {
+        if (smoothSeq.get() == seq) {
+          post("测流畅度：准备脚本失败（" + e.getMessage() + "）");
+          smoothEnd(null);
         }
-      } catch (InterruptedException ignored) {
-        VmScreen.synthTouch(2, 0.5f, 0.45f);
+        return;
       }
-      swiping = false;
-      post("自动滑动：" + gestures + " 次翻页手势");
-      writeLog("自动滑动：" + gestures + " 次翻页手势");
-    }, "auto-swipe").start();
+      if (!smoothBusy || smoothSeq.get() != seq) return;
+      // 敲进控制台的每一行都在 80 列以内（交互的 mksh 超过会重画，回显乱）：分几行写在一个 su 的引号里，脚本里的命令不受限
+      send((trace ? TRACE_START + "\n" : "")
+          + "su 0 sh -c '\nmkdir -p /mnt/vmshare\n"
+          + "grep -q \" /mnt/vmshare hostfs \" /proc/mounts ||\n"
+          + "mount -t hostfs none /mnt/vmshare\n"
+          + "sh /mnt/vmshare/" + SMOOTH_ASSET + "'");
+      // 命令敲进去之后一直没读到开始标记（引号没配对、挂载失败、没有 su、共享目录里没有脚本……）：很快放弃，别占着按钮 4 分钟
+      ui.postDelayed(() -> {
+        if (smoothBusy && smoothSeq.get() == seq && !smooth.running() && smooth.endSeq() == endSeq0) {
+          smooth.abort();
+          String m = "测流畅度：脚本没跑起来（" + SMOOTH_START_SEC + " 秒没看到开始标记），看日志里 su / mount / sh 的报错";
+          writeLog(m);
+          post(m);
+          toast(m);
+          smoothEnd(null);
+        }
+      }, SMOOTH_START_SEC * 1000L);
+      ui.postDelayed(() -> {
+        if (smoothBusy && smoothSeq.get() == seq) {
+          smooth.abort();
+          String m = "测流畅度：" + (SMOOTH_WATCHDOG_SEC / 60) + " 分钟没等到结束标记，已收到的放进了摘要（标了「没收完」）";
+          writeLog(m);
+          post(m);
+          toast(m);
+          smoothEnd(null);
+        }
+      }, SMOOTH_WATCHDOG_SEC * 1000L);
+    }, "smooth").start();
   }
 
-  private void startSwipe() {
-    VmGfx.stats();  // 清零渲染器统计
-    if (autoSwipe) {
-      runAutoSwipe(MEASURE_SEC * 1000L);
-      toast("开始测：App 自动来回翻页 " + MEASURE_SEC + " 秒，别碰屏幕");
-    } else {
-      toast("开始测：接下来 " + MEASURE_SEC + " 秒请在虚拟机里来回滑动");
+  /** 控制台的一行是不是流畅度的输出（是就已经收进缓冲）；读到「动作」暗号就让 App 动手，结束标记到了就收尾 */
+  private boolean checkSmooth(String line) {
+    if (smoothBusy) {
+      String[] a = LogDigest.Smooth.actionOf(line);
+      if (a != null) smoothAction(a[0], Integer.parseInt(a[1]), a[2]);
     }
-    for (int i = MEASURE_SEC; i > 0; i--) {
-      int left = i;
-      ui.postDelayed(() -> {
-        smoothLabel = "滑动 " + left;
-        changed();
-      }, (MEASURE_SEC - i) * 1000L);
+    int seq = smooth.endSeq();
+    boolean mine = smooth.feed(line);
+    if (mine) smoothKeep(line);
+    if (mine && smooth.endSeq() != seq && smoothBusy) {
+      final boolean tr = trace;
+      smoothEnd("测流畅度：测完了，结果在诊断摘要的「画面流畅度」一段（日志页上方「复制摘要」）"
+          + (smoothFile != null ? "；完整原文：" + smoothFile.getPath() : ""));
+      if (tr) send(TRACE_STOP + TRACE_END);
     }
-    ui.postDelayed(() -> {
+    return mine;
+  }
+
+  /** 完整原文里加一行（客户机的行从控制台线程来，渲染器和手机侧的从动作线程来） */
+  private void smoothKeep(String s) {
+    synchronized (smoothFull) {
+      if (smoothFull.length() < (1 << 20)) smoothFull.append(s).append('\n');
+    }
+  }
+
+  /** 把完整原文写成 logs/smooth-时间.txt（整份重写；不在控制台线程里调，写一份几十 KB 很快） */
+  private void smoothSave() {
+    File f = smoothFile;
+    if (f == null) return;
+    String text;
+    synchronized (smoothFull) {
+      text = smoothFull.toString();
+    }
+    if (text.isEmpty()) return;  // 脚本没跑起来，没有东西可存
+    try (OutputStream os = new FileOutputStream(f)) {
+      os.write(text.getBytes(StandardCharsets.UTF_8));
+    } catch (IOException ignored) {
+    }
+  }
+
+  private static void pruneSmoothFiles(VmConfig c) {
+    File[] fs = c.logs().listFiles((d, n) -> n.startsWith("smooth-") && n.endsWith(".txt"));
+    if (fs == null || fs.length < MAX_SMOOTH_FILES) return;
+    Arrays.sort(fs, (a, b) -> a.getName().compareTo(b.getName()));
+    for (int i = 0; i <= fs.length - MAX_SMOOTH_FILES; i++) fs[i].delete();
+  }
+
+  /** 一次测量收尾（正常结束、看门狗、虚拟机停了都走这里）；msg 为 null 就不提示 */
+  private void smoothEnd(String msg) {
+    synchronized (smoothLock) {
+      smoothSeq.incrementAndGet();  // 还在跑的动作线程看到序号变了就停手
+      smoothBusy = false;
       smoothLabel = null;
-      changed();
-      boolean tr = trace;
-      send((tr ? TRACE_STOP : "") + "echo ==流畅度==; " + FOCUS_PKG + "echo 前台应用：$P，核数 $(nproc)，负载 $(cat /proc/loadavg); "
-          + "head -1 /proc/stat | cat /data/local/tmp/vmcpu0 - | awk '{u[NR]=$2+$3;s[NR]=$4+$7+$8;i[NR]=$5;o[NR]=$6} "
-          + "END{U=u[2]-u[1];S=s[2]-s[1];I=i[2]-i[1];O=o[2]-o[1];T=U+S+I+O;if(T>0)printf \"滑动期间 CPU：用户态 %d%% 内核态 %d%% 空闲 %d%% 等IO %d%%\\n\",U*100/T,S*100/T,I*100/T,O*100/T}'; "
-          + "dumpsys gfxinfo $P framestats | " + FRAMESTATS_AWK + "; "
-          + SCHED_DIFF
-          + SCHED_DETAIL_END
-          + "echo 分组修复（内核补丁 0009）：$(cat /sys/module/kernel/parameters/cgroup1_cap_nice_migrate); "
-          + "echo 桌面所在的 cgroup：$(grep -E \"cpu,|cpuset|:cpu:\" /proc/$(pidof $P)/cgroup | tr \"\\n\" \" \"); "
-          + "echo 调度域（应为 MC，即唤醒时会找空闲的核）：$(grep -m1 ^domain /proc/schedstat | cut -d\" \" -f1-3); "
-          + "dumpsys gfxinfo $P | grep -E \"Total frames|Janky frames|percentile|Number (Missed|Slow|Frozen)|HISTOGRAM\" | grep -v GPU | head -12; "
-          + "dumpsys SurfaceFlinger --timestats -dump 2>/dev/null | grep -E \"^(totalFrames|missedFrames|clientCompositionFrames|averageFrameDuration|averageRenderEngineTiming|displayOnTime)\" | head -8; "
-          + "echo 停手后 4 秒里占 CPU 最多的线程（找空转的服务）：; top -H -b -d 4 -n 2 -m 10 2>/dev/null | tail -11; "
-          + (tr ? TRACE_END : "")
-          + "echo ==流畅度结束==");
-      String gfx = VmGfx.stats();
-      post("渲染器统计（滑动期间）：" + gfx);
-      writeLog("渲染器统计（滑动期间）：" + gfx);
-      toast("可以停手了，正在整理结果（约 10 秒），看到「==流畅度结束==」再分享日志");
-    }, MEASURE_SEC * 1000L);
+    }
+    final SmoothProbe p = probe;
+    probe = null;
+    if (p != null) {
+      Thread t = new Thread(p::end, "smooth-probe-end");  // end 里要读 /proc、等采样线程，不在读控制台的线程里做
+      t.setDaemon(true);
+      t.start();
+    }
+    Thread sv = new Thread(this::smoothSave, "smooth-save");
+    sv.setDaemon(true);
+    sv.start();
+    if (msg != null) {
+      writeLog(msg);
+      post(msg);
+      toast("测完了，复制诊断摘要，里面有「画面流畅度」一段");
+    }
+    changed();
+  }
+
+  private boolean smoothAlive(int seq) {
+    return smoothBusy && smoothSeq.get() == seq;
+  }
+
+  /** 只在这一次测量还活着时写按钮上的倒数，和 smoothEnd 互斥：收尾之后不会又写回来 */
+  private boolean setSmoothLabel(int seq, String lb) {
+    synchronized (smoothLock) {
+      if (!smoothAlive(seq)) return false;
+      smoothLabel = lb;
+      return true;
+    }
+  }
+
+  /** 合成手指（VmScreen.synthTouch），并记下现在是不是按着 */
+  private void synth(int phase, float x, float y) {
+    synthDown = phase != 2;
+    VmScreen.synthTouch(phase, x, y);
+  }
+
+  /** 脚本暗号 动作:秒:段名（段名为空 = 只动手，不统计）→ 在新线程里动手，读控制台的线程不能被占住 */
+  private void smoothAction(String act, int secs, String seg) {
+    final int seq = smoothSeq.get();
+    final int run = smoothRun.get();
+    Thread t = new Thread(() -> runSmoothAction(seq, run, act, secs, seg), "smooth-act");
+    t.setDaemon(true);
+    t.start();
+  }
+
+  private void runSmoothAction(int seq, int run, String act, int sec, String seg) {
+    if (!smoothAlive(seq)) return;
+    SmoothProbe pr = probe;
+    String title = seg;
+    for (String[] sg : SMOOTH_SEG) if (sg[0].equals(seg)) title = sg[1];
+    final long end = SystemClock.uptimeMillis() + sec * 1000L;  // 和脚本睡的秒数对齐：先定终点，探针起步的几十毫秒不算在后面
+    if (!seg.isEmpty()) {
+      VmGfx.stats();  // 清零渲染器统计（取一次清零一次）
+      if (pr != null) pr.begin();
+    }
+    try {
+      switch (act) {
+        case "home":
+          VmScreen.pressKey(VmScreen.KEY_HOMEPAGE);
+          break;
+        case "opendrawer":
+          if (autoSwipe) swipeUpFromDock();
+          else toast("先自己把应用抽屉拉出来（从底部上滑），下一段在抽屉里竖滑");
+          break;
+        case "hswipe":
+        case "vscroll":
+          if (autoSwipe) {
+            dragPingPong(seq, end, act.equals("hswipe"), title);
+          } else {
+            toast("现在在虚拟机画面里来回滑 " + sec + " 秒（" + title + "）");
+          }
+          break;
+        default:  // idle：不动
+          break;
+      }
+      // 补足剩下的时间（空闲段、手动滑、或者提前停手），每秒更新一次按钮上的倒数
+      while (smoothAlive(seq)) {
+        long left = end - SystemClock.uptimeMillis();
+        if (left <= 0) break;
+        if (!seg.isEmpty()) {
+          String lb = title + " " + (left + 999) / 1000;
+          if (!lb.equals(smoothLabel) && setSmoothLabel(seq, lb)) changed();
+        }
+        Thread.sleep(Math.min(left, 250));
+      }
+    } catch (InterruptedException ignored) {
+    } finally {
+      if (synthDown) synth(2, 0.5f, 0.5f);  // 停在按着的状态才抬起；手动滑的时候那是用户的手指，不去碰
+      if (!seg.isEmpty()) {
+        String ph = pr != null ? pr.end() : null;
+        String host = VmGfx.stats();
+        // 只要还是同一次测量就收：结束标记比这里先到（动作线程还在收尾）也不丢
+        if (smoothRun.get() == run) {
+          smooth.put(seg, 'h', host);
+          if (ph != null) smooth.put(seg, 'p', ph);
+          // 界面日志里留一份完整的（摘要里会按字数压缩），完整原文另存一份文件
+          post("流畅度·" + title + "·渲染器：" + host);
+          if (ph != null) post("流畅度·" + title + "·手机侧：" + ph);
+          smoothKeep("==流畅:" + seg + "·渲染器==\n" + host.replace("；", "\n"));
+          if (ph != null) smoothKeep("==流畅:" + seg + "·手机侧==\n" + ph);
+          smoothSave();
+        }
+      }
+    }
+  }
+
+  /**
+   * 连续来回拖：一笔 450 毫秒从一头拖到另一头（每 8 毫秒一个点），抬手、等 60 毫秒再反方向拖回来，约 88% 的时间手指在动
+   * （原来 300 毫秒一划再停 450 毫秒，只有 40%）。横滑沿屏幕 45% 高度，竖滑沿屏幕中线，避开状态栏和导航栏。
+   */
+  private void dragPingPong(int seq, long end, boolean horizontal, String title) throws InterruptedException {
+    boolean fwd = true;
+    long lastLabel = 0;
+    while (smoothAlive(seq) && end - SystemClock.uptimeMillis() > 200) {
+      float a = horizontal ? (fwd ? 0.8f : 0.2f) : (fwd ? 0.72f : 0.28f);
+      float b = horizontal ? (fwd ? 0.2f : 0.8f) : (fwd ? 0.28f : 0.72f);
+      long stroke = Math.min(450, end - SystemClock.uptimeMillis() - 80);
+      touch(0, a, horizontal);
+      long g0 = SystemClock.uptimeMillis();
+      while (smoothAlive(seq)) {
+        Thread.sleep(8);
+        long e = SystemClock.uptimeMillis() - g0;
+        if (e >= stroke) break;
+        touch(1, a + (b - a) * e / stroke, horizontal);
+        long now = SystemClock.uptimeMillis();
+        if (now - lastLabel >= 1000) {
+          lastLabel = now;
+          if (setSmoothLabel(seq, title + " " + (end - now + 999) / 1000)) changed();
+        }
+      }
+      touch(1, b, horizontal);
+      touch(2, b, horizontal);
+      fwd = !fwd;
+      Thread.sleep(60);
+    }
+  }
+
+  private void touch(int phase, float pos, boolean horizontal) {
+    if (horizontal) synth(phase, pos, 0.45f);
+    else synth(phase, 0.5f, pos);
+  }
+
+  /** 从底部（桌面的 dock 位置）快速上滑：打开应用抽屉 */
+  private void swipeUpFromDock() throws InterruptedException {
+    synth(0, 0.5f, 0.88f);
+    for (int i = 1; i <= 20; i++) {
+      Thread.sleep(15);
+      synth(1, 0.5f, 0.88f - 0.55f * i / 20f);
+    }
+    synth(2, 0.5f, 0.33f);
   }
 
   // ---- 机制测试（手机上 vmbench；最小 Linux 里再测一遍）、同址模式 M1 / C0 ----

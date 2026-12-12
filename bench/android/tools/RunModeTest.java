@@ -39,6 +39,16 @@ public final class RunModeTest {
     eq(RunMode.hasKey(l("cohost"), "cohost"), true, "hasKey 不带值");
     eq(RunMode.hasKey(l("cohost_test=20"), "cohost"), false, "cohost_test 不算");
 
+    // 客户机 vsync：最后一个 androidboot.qemu.vsync=N，没有或不合法就是 60
+    eq(RunMode.vsyncHz(l("mem=1M seccomp=on")), 60, "没写 vsync 是 60");
+    eq(RunMode.vsyncHz(l("androidboot.qemu.vsync=30")), 30, "vsync=30");
+    eq(RunMode.vsyncHz(l("androidboot.qemu.vsync=40 x androidboot.qemu.vsync=45")), 45, "取最后一个");
+    eq(RunMode.vsyncHz(l("androidboot.qemu.vsync=0")), 60, "0 不合法，回到 60");
+    eq(RunMode.vsyncHz(l("androidboot.qemu.vsync=abc")), 60, "不是数字，回到 60");
+    eq(RunMode.vsyncHz(l("androidboot.qemu.vsync=999")), 60, "太大，回到 60");
+    eq(RunMode.vsyncHz(l("androidboot.qemu.vsync=30 androidboot.qemu.vsync=x")), 60, "最后一个坏了就是 60（不沿用前面的）");
+    eq(RunMode.vsyncHz(l("qemu.vsync=30")), 60, "没有 androidboot. 前缀的不算");
+
     // 安全模式：什么都不加
     List<String> c = boot(0, "mem=1M seccomp=on", "");
     eq(c, "[mem=1M, seccomp=on]", "安全模式不加东西");

@@ -434,7 +434,7 @@ fun DeveloperPage() {
         e.autoSwipe = it
         rev++
       }
-      SwitchRow("同时录 atrace", "测流畅度时顺便抓调度和图形的 trace（结果更慢出来）", e.trace) {
+      SwitchRow("同时录 atrace", "测流畅度时顺便抓调度和图形的 trace（整个测量期间都录，会拖慢画面让各段数字偏慢，8 MB 缓冲只留最后一段；只在看调度时开）", e.trace) {
         e.trace = it
         rev++
       }
