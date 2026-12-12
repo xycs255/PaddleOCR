@@ -1096,6 +1096,7 @@ public final class VmEngine {
     sceneBusy = false;
     sceneSeq.incrementAndGet();
     smooth.clear();  // 流畅度同理
+    VmScreen.resetHint();
     smoothVm = c.id;
     smoothBusy = false;
     smoothLabel = null;
@@ -1560,7 +1561,7 @@ public final class VmEngine {
     }
     stopping = true;
     setStatus("正在关机……", WORK);
-    send("su 0 reboot -p");
+    send(smoothInterrupt() + "su 0 reboot -p");
     Process p = vm;
     ui.postDelayed(() -> {
       if (vm != null && vm == p) {
@@ -1570,6 +1571,14 @@ public final class VmEngine {
     }, 30000);
   }
 
+  /** 流畅度脚本在前台跑着（一两分钟）：关机/重启的命令会排在它后面，先结束这次测量并发 Ctrl-C 打断脚本；没在测就是空串 */
+  private String smoothInterrupt() {
+    if (!smoothBusy) return "";
+    smooth.abort();
+    smoothEnd("测流畅度：关机/重启，这次不测了");
+    return "\u0003\n";
+  }
+
   /** 重启：安卓起来了就让它自己重启（内核以退出码 99 结束，App 重新读 init_boot 再开机）；否则停掉再开 */
   public void restart() {
     if (vm == null) return;
@@ -1577,7 +1586,7 @@ public final class VmEngine {
       setStatus("重启中……", WORK);
       remodeOnReboot = true;  // 重启也重新读「运行模式」选项（和附加内核参数一样），不只是两种模式对比那一次
       rebootReqAt = SystemClock.elapsedRealtime();
-      send("su 0 reboot");
+      send(smoothInterrupt() + "su 0 reboot");
       return;
     }
     restartPending = true;
@@ -2311,11 +2320,11 @@ public final class VmEngine {
       String tw = "同时录 atrace 开着：跟踪会拖慢整个测量，各段数字偏慢，跟踪只剩最后一段（Settings）";
       note = note == null ? tw : note + "；" + tw;
     }
+    smoothRun.incrementAndGet();  // 先换代再清：上一次的动作线程补的数就进不来了
     smooth.clear();
     smooth.setNote(note);
     final VmConfig cfg = current;
     smoothVm = cfg != null ? cfg.id : null;
-    smoothRun.incrementAndGet();
     smoothFile = cfg != null
         ? new File(cfg.logs(), "smooth-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new java.util.Date()) + ".txt")
         : null;
@@ -2342,6 +2351,27 @@ public final class VmEngine {
       post("测流畅度：" + note);
     }
     toast(warn != null ? warn + "；还是照测" : msg);
+    // 命令敲进去之后一直没读到开始标记（引号没配对、挂载失败、没有 su、共享目录里没有脚本……）：很快放弃，别占着按钮 4 分钟
+    ui.postDelayed(() -> {
+      if (smoothBusy && smoothSeq.get() == seq && !smooth.running() && smooth.endSeq() == endSeq0) {
+        smooth.abort();
+        String m = "测流畅度：脚本没跑起来（" + SMOOTH_START_SEC + " 秒没看到开始标记），看日志里 su / mount / sh 的报错";
+        writeLog(m);
+        post(m);
+        toast(m);
+        smoothEnd(null);
+      }
+    }, SMOOTH_START_SEC * 1000L);
+    ui.postDelayed(() -> {
+      if (smoothBusy && smoothSeq.get() == seq) {
+        smooth.abort();
+        String m = "测流畅度：" + (SMOOTH_WATCHDOG_SEC / 60) + " 分钟没等到结束标记，已收到的放进了摘要（标了「没收完」）";
+        writeLog(m);
+        post(m);
+        toast(m);
+        smoothEnd(null);
+      }
+    }, SMOOTH_WATCHDOG_SEC * 1000L);
     new Thread(() -> {
       try {
         File dst = new File(shareDir(), SMOOTH_ASSET);
@@ -2361,32 +2391,12 @@ public final class VmEngine {
           + "grep -q \" /mnt/vmshare hostfs \" /proc/mounts ||\n"
           + "mount -t hostfs none /mnt/vmshare\n"
           + "sh /mnt/vmshare/" + SMOOTH_ASSET + "'");
-      // 命令敲进去之后一直没读到开始标记（引号没配对、挂载失败、没有 su、共享目录里没有脚本……）：很快放弃，别占着按钮 4 分钟
-      ui.postDelayed(() -> {
-        if (smoothBusy && smoothSeq.get() == seq && !smooth.running() && smooth.endSeq() == endSeq0) {
-          smooth.abort();
-          String m = "测流畅度：脚本没跑起来（" + SMOOTH_START_SEC + " 秒没看到开始标记），看日志里 su / mount / sh 的报错";
-          writeLog(m);
-          post(m);
-          toast(m);
-          smoothEnd(null);
-        }
-      }, SMOOTH_START_SEC * 1000L);
-      ui.postDelayed(() -> {
-        if (smoothBusy && smoothSeq.get() == seq) {
-          smooth.abort();
-          String m = "测流畅度：" + (SMOOTH_WATCHDOG_SEC / 60) + " 分钟没等到结束标记，已收到的放进了摘要（标了「没收完」）";
-          writeLog(m);
-          post(m);
-          toast(m);
-          smoothEnd(null);
-        }
-      }, SMOOTH_WATCHDOG_SEC * 1000L);
     }, "smooth").start();
   }
 
   /** 控制台的一行是不是流畅度的输出（是就已经收进缓冲）；读到「动作」暗号就让 App 动手，结束标记到了就收尾 */
   private boolean checkSmooth(String line) {
+    if (!smoothBusy && !smooth.running()) return false;  // 没在测（看门狗已收尾）：迟到的脚本输出当普通控制台行
     if (smoothBusy) {
       String[] a = LogDigest.Smooth.actionOf(line);
       if (a != null) smoothAction(a[0], Integer.parseInt(a[1]), a[2]);
@@ -2411,17 +2421,21 @@ public final class VmEngine {
   }
 
   /** 把完整原文写成 logs/smooth-时间.txt（整份重写；不在控制台线程里调，写一份几十 KB 很快） */
+  private final Object smoothSaveLock = new Object();
+
   private void smoothSave() {
     File f = smoothFile;
     if (f == null) return;
-    String text;
-    synchronized (smoothFull) {
-      text = smoothFull.toString();
-    }
-    if (text.isEmpty()) return;  // 脚本没跑起来，没有东西可存
-    try (OutputStream os = new FileOutputStream(f)) {
-      os.write(text.getBytes(StandardCharsets.UTF_8));
-    } catch (IOException ignored) {
+    synchronized (smoothSaveLock) {  // 取快照和写文件在同一把锁里：最后写的一定是最新的
+      String text;
+      synchronized (smoothFull) {
+        text = smoothFull.toString();
+      }
+      if (text.isEmpty()) return;  // 脚本没跑起来，没有东西可存
+      try (OutputStream os = new FileOutputStream(f)) {
+        os.write(text.getBytes(StandardCharsets.UTF_8));
+      } catch (IOException ignored) {
+      }
     }
   }
 
@@ -2434,13 +2448,14 @@ public final class VmEngine {
 
   /** 一次测量收尾（正常结束、看门狗、虚拟机停了都走这里）；msg 为 null 就不提示 */
   private void smoothEnd(String msg) {
+    final SmoothProbe p;
     synchronized (smoothLock) {
       smoothSeq.incrementAndGet();  // 还在跑的动作线程看到序号变了就停手
       smoothBusy = false;
       smoothLabel = null;
+      p = probe;
+      probe = null;
     }
-    final SmoothProbe p = probe;
-    probe = null;
     if (p != null) {
       Thread t = new Thread(p::end, "smooth-probe-end");  // end 里要读 /proc、等采样线程，不在读控制台的线程里做
       t.setDaemon(true);

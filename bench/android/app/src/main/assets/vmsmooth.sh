@@ -15,10 +15,10 @@ T0=$(date +%s)
 LAUNCHER=com.android.launcher3
 SETTINGS=com.android.settings
 rm -rf $D; mkdir -p $D
-# 开一段；开始超过 150 秒就写一句「时间不够」并返回 1（调用的地方 if S 名字; then … fi 跳过这一段）
+# 开一段；开始超过 175 秒就写一句「时间不够」并返回 1（调用的地方 if S 名字; then … fi 跳过这一段）
 S() {
   echo "==流畅:$1=="
-  [ $(( $(date +%s) - T0 )) -le 150 ] && return 0
+  [ $(( $(date +%s) - T0 )) -le 175 ] && return 0
   echo "（时间不够，略）"; return 1
 }
 # 让 App 动手：动作、秒数、段名（段名为空 = 只动作，不统计）
@@ -85,11 +85,11 @@ G() {
       printf "T %.1f\n",(f-v)/1e6
       if(pv){g=v-pv; printf "G %.1f\n",g/1e6
         if(P0>0){if(g<P0*1.5)g1++; else if(g<P0*2.5)g2++; else g3++}}
-      if(pp&&p>pp)printf "P %.1f\n",(p-pp)/1e6
+      if(pp&&p>pp&&p<9e18)printf "P %.1f\n",(p-pp)/1e6
       s1+=$c["AnimationStart"]-v; s2+=$c["SyncQueued"]-$c["AnimationStart"]
       s3+=$c["SyncStart"]-$c["SyncQueued"]; s4+=$c["IssueDrawCommandsStart"]-$c["SyncStart"]
       s5+=$c["SwapBuffers"]-$c["IssueDrawCommandsStart"]; s6+=f-$c["SwapBuffers"]; k++
-      pv=v; if(p>0)pp=p}
+      pv=v; if(p>0&&p<9e18)pp=p}
     h&&NF<5{h=0}
     END{if(k>0)printf "S 阶段 ms：起步 %.1f 录制 %.1f 等RT %.1f 同步 %.1f 发令 %.1f 交换 %.1f；周期 %.1f 间隔 1倍 %d 2倍 %d 3倍+ %d\n",
       s1/k/1e6,s2/k/1e6,s3/k/1e6,s4/k/1e6,s5/k/1e6,s6/k/1e6,P0/1e6,g1,g2,g3}' > $D/fs
@@ -100,7 +100,9 @@ G() {
 }
 # 合成服务里这个应用的图层：实际呈现间隔（毫秒）
 L() {
-  y=$($T dumpsys SurfaceFlinger --list 2>&1 | grep -m1 "^$1")
+  y=$($T dumpsys SurfaceFlinger --list 2>&1 | grep "^$1")
+  # 缓冲在 (BLAST) 子图层上，优先取它；没有就取第一个同名的
+  yb=$(echo "$y" | grep -m1 BLAST); [ -n "$yb" ] && y=$yb || y=$(echo "$y" | head -n 1)
   [ -z "$y" ] && { echo "L（最近）没找到 $1 的图层"; return; }
   printf 'L（最近）'
   $T dumpsys SurfaceFlinger --latency "$y" 2>&1 | awk '
@@ -143,19 +145,19 @@ seg() {
   sdiff s0 s1 > $D/sd
   [ "$3" = idle ] || cat $D/sd
   $T dumpsys SurfaceFlinger --timestats -dump 2>&1 \
-    | grep -E '^(totalFrames|missedFrames|clientCompositionFrames)' \
+    | grep -m 3 -E '^(totalFrames|missedFrames|clientCompositionFrames) ' \
     | tr -d ' ' | tr '\n' ' ' | sed 's/^/SF /'; echo
   [ "$3" = idle ] && return
   cat $D/s
   L $2
-  [ -r /proc/gfpipe_stats ] && echo "gfpipe $(head -n 6 /proc/gfpipe_stats | cut -d, -f1-3 | tr '\n' ';')"
+  [ -r /proc/gfpipe_stats ] && echo "gfpipe $(grep -E '^(rx|tx|wake|read)' /proc/gfpipe_stats | cut -d, -f1-3 | tr '\n' ';')"
 }
 
 echo "==流畅开始:手动=="
 if S meta; then
   echo "kernel $(uname -r) nproc $(nproc) load $(cat /proc/loadavg | cut -d' ' -f1-3)"
   echo "cmdline $(tr ' ' '\n' < /proc/cmdline | grep -E '^(cohost|ncpus|seccomp|time_dilate|kimage|androidboot\.qemu)' | tr '\n' ' ')"
-  $T dumpsys display | grep -E 'renderFrameRate|activeMode' | head -n 2 | cut -c1-140
+  $T dumpsys display | grep -iE 'renderFrameRate|activeMode' | head -n 2 | cut -c1-140
   $T dumpsys SurfaceFlinger > $D/sf 2>&1
   grep -iE 'refresh rate|active mode|vsyncPeriod|idle timer' $D/sf | head -n 3 | cut -c1-140
   getprop | grep -E 'qemu\.vsync|boot\.qemu|debug\.sf|hwui\.renderer|ro\.sf' | cut -c1-70 | head -n 5

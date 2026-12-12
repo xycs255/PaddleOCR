@@ -174,6 +174,16 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
 
     @Override
     public void run() {
+      try {
+        loop();
+      } finally {
+        synchronized (this) {
+          if (th == Thread.currentThread()) th = null;  // 不管怎么退出，下次 add 都能重新起线程
+        }
+      }
+    }
+
+    private void loop() {
       while (true) {
         Item it;
         synchronized (this) {
@@ -195,7 +205,7 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
         }
         try {
           VmGfx.input(it.ev, it.n);
-        } catch (RuntimeException ignored) {
+        } catch (Throwable ignored) {  // Error 也不能让送事件的线程悄悄死掉
         }
       }
     }
@@ -254,6 +264,11 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
   }
 
   private static String lastHint;
+
+  /** 新一次开机：日志清了，下一次 surfaceChanged 要再记一行帧率提示 */
+  static void resetHint() {
+    lastHint = null;
+  }
 
   /**
    * 告诉系统这个画面是定频的 N 帧/秒（N = 客户机的 vsync，默认 60），让合成服务按整数倍选屏幕刷新率，
