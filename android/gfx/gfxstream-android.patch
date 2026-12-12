@@ -12,6 +12,24 @@ index 639baeb..ac582a5 100644
  elseif(UNIX)
      # Use X11 version of EGL platform specific definitions.
      add_compile_definitions(USE_X11)
+diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
+index 01959d3..3cb82bf 100644
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -2119,9 +2119,10 @@ bool FrameBuffer::Impl::removeSubWindow() {
+         return false;
+     }
+ 
+-    AutoLock lock(sGlobals()->lock);
+-    sInitialized.store(false, std::memory_order_relaxed);
+-    sGlobals()->condVar.broadcastAndUnlock(&lock);
++    // vmgfx: 窗口断开不能把 sInitialized 清成 false。waitUntilInitialized() 没有超时，
++    // 窗口断开期间新连上来的 opengles 管道（SurfaceFlinger、bootanim……）会一直卡到
++    // 下一次 setupSubWindow，开机因此被拖慢上百秒。没有窗口时帧缓冲照样能工作
++    // （云端无窗口的渲染器一直这样跑），所以这个标志只表示「帧缓冲已初始化」。
+ 
+     std::unique_ptr<ScopedPromise> postWorkerContinueSignal;
+     std::future<void> postWorkerContinueSignalFuture;
 diff --git a/host/gl/glestranslator/egl/CMakeLists.txt b/host/gl/glestranslator/egl/CMakeLists.txt
 index 103b18e..6466fa6 100644
 --- a/host/gl/glestranslator/egl/CMakeLists.txt

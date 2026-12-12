@@ -177,9 +177,11 @@ public final class LogDigest {
   private static final String[] CRASH_STRONG = {
     "Fatal signal", "SIGSEGV", "SIGABRT", "SIGBUS", "Abort message", "Process: ", "FATAL EXCEPTION", "ANR in",
     "Kernel panic", "BUG:", "Oops", "Segmentation fault", "stub is gone", "Attempted to kill init",
+    // init 报的「某某服务被信号杀了」：6 = abort，11 = 段错误，7 = 总线错误，4 = 非法指令（9 是正常的 kill，不算）
+    "received signal 6", "received signal 11", "received signal 7", "received signal 4", "F/DEBUG",
   };
-  /** 可能有关的字样（正常开机里也有，比如 tombstoned 这个服务启动）：篇幅不够时先让给上面那些 */
-  private static final String[] CRASH_WEAK = {"crash_dump", "tombstone", "died", "watchdog"};
+  /** 可能有关的字样（正常开机里也有）：篇幅不够时先让给上面那些。不能写 "tombstone"：tombstoned 服务每次开机都会启动，会整片误报 */
+  private static final String[] CRASH_WEAK = {"crash_dump", "Tombstone written", "died", "watchdog"};
 
   /**
    * 崩溃线索行：0 = 不是，2 = 明确的，1 = 可能有关的。等价于正则 Fatal signal|signal \d+ \(SIG|SIGSEGV|…|>>> .* <<<|…，
@@ -222,7 +224,7 @@ public final class LogDigest {
       case 0: return s.contains("cohost: policy");
       case 1: return s.contains("cohost: pid 1 (") && s.contains("runs co-hosted");
       case 2: return s.contains("starting service 'zygote") || (s.contains("app_process64") && s.contains("runs co-hosted"));
-      case 3: return s.contains("system_server");
+      case 3: return s.contains("system_server") && !s.contains("avc:") && !s.contains("audit(");
       case 4: return s.contains("starting service 'surfaceflinger'");
       case 5: return s.contains("graphics.composer3.IComposer/default in device VINTF");
       case 6:

@@ -357,8 +357,38 @@ public final class VmEngine {
     if (mine) flushLogFile();
     String dev = deviceLine() + (c != null ? "，虚拟机 " + c.id : "");
     File last = c != null ? new File(c.logs(), "last.log") : null;
-    if (last != null && last.length() > 0) return LogDigest.digest(last, DIGEST_TAIL_BYTES, dev, ERR_LINE);
-    return LogDigest.digest(mine ? lines() : new ArrayList<String>(), dev, ERR_LINE);
+    String d = last != null && last.length() > 0 ? LogDigest.digest(last, DIGEST_TAIL_BYTES, dev, ERR_LINE)
+        : LogDigest.digest(mine ? lines() : new ArrayList<String>(), dev, ERR_LINE);
+    return withWindowTimeline(d);
+  }
+
+  /**
+   * 在「里程碑」前面插一段「画面窗口」：渲染器日志里的窗口接上/断开，带「虚拟机连上渲染器后第几秒」。
+   * 开机被卡住和窗口有没有接上有关，没有这段就没法对照。
+   */
+  private String withWindowTimeline(String digest) {
+    try {
+      File f = new File(ctx.getFilesDir(), "vmgfx.log");
+      if (!f.isFile() || f.length() == 0) return digest;
+      ArrayList<String> keep = new ArrayList<>();
+      try (BufferedReader r = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(f), StandardCharsets.UTF_8))) {
+        String l;
+        while ((l = r.readLine()) != null) {
+          if (l.contains("显示窗口") || l.contains("虚拟机已连接") || l.contains("bootcomplete")) {
+            keep.add(l.startsWith("vmgfx: ") ? l.substring(7) : l);
+          }
+        }
+      }
+      if (keep.isEmpty()) return digest;
+      StringBuilder sb = new StringBuilder("==画面窗口==\n（虚拟机连上渲染器大约在开机的第 5 秒；没有「连上后」字样说明那时还没连）\n");
+      int from = Math.max(0, keep.size() - 40);
+      if (from > 0) sb.append("（前面 ").append(from).append(" 行没放）\n");
+      for (int i = from; i < keep.size(); i++) sb.append(keep.get(i)).append('\n');
+      int at = digest.indexOf("==里程碑==");
+      return at < 0 ? digest + "\n" + sb : digest.substring(0, at) + sb + digest.substring(at);
+    } catch (Exception | OutOfMemoryError e) {
+      return digest;
+    }
   }
 
   /** 把这台的完整日志（最后约 40MB）写到 out：给「存成文件」用，摘要由调用的人先写。别在界面线程调。 */

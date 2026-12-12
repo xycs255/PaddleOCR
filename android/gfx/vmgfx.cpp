@@ -83,6 +83,24 @@ void toFile(const char* tag, const char* msg) {
     fflush(gLogFile);
 }
 
+// 虚拟机连上渲染器的时刻（CLOCK_MONOTONIC 毫秒，0 = 还没连）。画面窗口的接上/断开日志带上「连上后第几秒」，
+// 诊断摘要才能看出窗口是在开机的哪一刻变的（日志里没有统一的时钟）。
+std::atomic<long long> gConnectMs{0};
+
+long long monoMs() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+std::string sinceConnect() {
+    long long c = gConnectMs.load();
+    if (!c) return "，虚拟机还没连上";
+    char b[64];
+    snprintf(b, sizeof(b), "，虚拟机连上后 %.1f 秒", (monoMs() - c) / 1000.0);
+    return b;
+}
+
 void logf(const char* fmt, ...) {
     char msg[1024];
     va_list ap;
@@ -204,12 +222,12 @@ void applyWindowLocked() {
         // 客户机的帧会拉伸到这个大小。SurfaceView 已经按客户机宽高比摆好，直接铺满整个窗口
         bool ok = g->renderer->showOpenGLSubwindow(static_cast<ANativeWindow*>(gWin), 0, 0, gWinW, gWinH,
                                                    gWinW, gWinH, 1.0f, 0.0f, true, false);
-        logf("显示窗口 %dx%d（客户机画面 %dx%d 拉伸铺满）：%s", gWinW, gWinH, g->fbWidth, g->fbHeight,
-             ok ? "已接上" : "失败");
+        logf("显示窗口 %dx%d（客户机画面 %dx%d 拉伸铺满）：%s%s", gWinW, gWinH, g->fbWidth, g->fbHeight,
+             ok ? "已接上" : "失败", sinceConnect().c_str());
         if (ok) g->renderer->repaintOpenGLDisplay();
     } else {
         g->renderer->destroyOpenGLSubwindow();
-        logf("显示窗口已断开");
+        logf("显示窗口已断开%s", sinceConnect().c_str());
     }
 #endif
 }
@@ -739,6 +757,7 @@ void serve(int fd) {
     std::map<uint32_t, PendingPipe> pipes;
     Vsock vsock(&conn);
     std::vector<char> buf;
+    gConnectMs.store(monoMs());
     logf("虚拟机已连接");
     while (true) {
         uint32_t hdr[3];

@@ -324,7 +324,10 @@ public final class LogDigestTest {
     ok(LogDigest.norm("[  12.3] pid 82 at 0x7f00ab12 took 15ms", 9).equals("pid # at #x# took #ms"), "去数字：" + LogDigest.norm("[  12.3] pid 82 at 0x7f00ab12 took 15ms", 9));
     ok(LogDigest.isCrash("init: Service 'x' received signal 11 (SIGKILL)") && LogDigest.isCrash("a >>> b <<< c") && LogDigest.isCrash("x died")
         && !LogDigest.isCrash("avc:  denied  { read }")
-        && LogDigest.crashLevel("init: starting service 'tombstoned'...") == 1 && LogDigest.crashLevel("Kernel panic - not syncing") == 2 && !LogDigest.isCrash("signal handler (SIGNAL)") && !LogDigest.isCrash(">>> only"), "崩溃线索的判断");
+        && LogDigest.crashLevel("init: starting service 'tombstoned'...") == 0 && LogDigest.crashLevel("init: Parsing file /system/etc/init/tombstoned.rc...") == 0
+        && LogDigest.crashLevel("init: Service 'vendor.dlkm_loader' (pid 185) received signal 6 oneshot service took 0.19") == 2
+        && LogDigest.crashLevel("init: Service 'idmap2d' (pid 459) received signal 9") == 0
+        && LogDigest.crashLevel("cohost: pid 192 (crash_dump64) runs co-hosted in host pid 32097") == 1 && LogDigest.crashLevel("Kernel panic - not syncing") == 2 && !LogDigest.isCrash("signal handler (SIGNAL)") && !LogDigest.isCrash(">>> only"), "崩溃线索的判断");
 
     String[] lit = LogDigest.literals(ERR.pattern());
     ok(lit != null && lit.length == 15 && Arrays.asList(lit).contains("exited with status ") && Arrays.asList(lit).contains("cannot "), "出错行正则的固定文字：" + Arrays.toString(lit));
