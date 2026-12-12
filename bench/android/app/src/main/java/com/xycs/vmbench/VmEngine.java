@@ -766,7 +766,8 @@ public final class VmEngine {
       post("新建 /data（" + (VmStore.USERDATA_BYTES >> 30) + " GB 稀疏文件），第一次启动会格式化");
     }
     File gfxLog = new File(ctx.getFilesDir(), "vmgfx.log");
-    gfxLog.delete();
+    // 清空而不是删除：渲染线程在第二次以后启动时还活着，它一直握着旧文件的句柄，删掉的话新日志就空了
+    try { new java.io.FileOutputStream(gfxLog, false).close(); } catch (Exception ignored) { gfxLog.delete(); }
     int[] res = c.resolution();
     int gw = VmGfx.startedWidth != 0 ? VmGfx.startedWidth : res[0], gh = VmGfx.startedWidth != 0 ? VmGfx.startedHeight : res[1];
     String gfxSock = VmGfx.ensureStarted(ctx.getCacheDir(), gfxLog, gw, gh, gfxFeatures(gfxMode));

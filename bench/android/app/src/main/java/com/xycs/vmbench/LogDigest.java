@@ -178,7 +178,7 @@ public final class LogDigest {
     "Fatal signal", "SIGSEGV", "SIGABRT", "SIGBUS", "Abort message", "Process: ", "FATAL EXCEPTION", "ANR in",
     "Kernel panic", "BUG:", "Oops", "Segmentation fault", "stub is gone", "Attempted to kill init",
     // init 报的「某某服务被信号杀了」：6 = abort，11 = 段错误，7 = 总线错误，4 = 非法指令（9 是正常的 kill，不算）
-    "received signal 6", "received signal 11", "received signal 7", "received signal 4", "F/DEBUG",
+    "received signal 6", "received signal 11", "received signal 7", "received signal 4",
   };
   /** 可能有关的字样（正常开机里也有）：篇幅不够时先让给上面那些。不能写 "tombstone"：tombstoned 服务每次开机都会启动，会整片误报 */
   private static final String[] CRASH_WEAK = {"crash_dump", "Tombstone written", "died", "watchdog"};
