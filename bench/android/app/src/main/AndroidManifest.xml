@@ -8,6 +8,7 @@
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <uses-permission android:name="android.permission.WAKE_LOCK" />
   <!-- largeHeap：导入 7z / xz 压缩的 GSI 时，解压字典要放在 Java 堆里（7z 常见 64–256 MB） -->
   <application
     android:label="虚拟安卓"

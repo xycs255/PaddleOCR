@@ -359,7 +359,13 @@ public final class VmEngine {
     File last = c != null ? new File(c.logs(), "last.log") : null;
     String d = last != null && last.length() > 0 ? LogDigest.digest(last, DIGEST_TAIL_BYTES, dev, ERR_LINE)
         : LogDigest.digest(mine ? lines() : new ArrayList<String>(), dev, ERR_LINE);
-    return withWindowTimeline(d);
+    d = withWindowTimeline(d);
+    String hw = HostWatch.section();
+    if (hw != null) {
+      int at = d.indexOf("==里程碑==");
+      d = at < 0 ? d + "\n" + hw : d.substring(0, at) + hw + d.substring(at);
+    }
+    return d;
   }
 
   /**
@@ -698,6 +704,10 @@ public final class VmEngine {
         end = runVm(c, kernel);
       } catch (Exception e) {
         end = stopping ? "（已停止）" : "（运行失败：" + e + "）";
+      } catch (Error e) {
+        end = "（运行出错：" + e + "）";
+      } finally {
+        HostWatch.stop();
       }
       String e = end;
       boolean failed = !stopping && stage < DONE;
@@ -932,6 +942,10 @@ public final class VmEngine {
     boolean stubArgGiven = false;
     for (String a : extraArgs().split("\\s+")) if (a.startsWith("stub_exe=")) stubArgGiven = true;
     if (stubExe.isFile() && !stubArgGiven) cmd.add("stub_exe=" + stubExe.getPath());
+    // 宿主看门狗：进程被冻结/限速时内核会打 "cohost: watchdog: host paused N s"，分清是宿主晾着还是客户机自己卡住
+    boolean wdGiven = false;
+    for (String a : extraArgs().split("\\s+")) if (a.startsWith("cohost_watchdog=")) wdGiven = true;
+    if (!wdGiven) cmd.add("cohost_watchdog=30");
     // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
     for (String a : extraArgs().split("\\s+"))
       if (!a.isEmpty() && !cmd.contains(a) && !a.equals("stub_exe=memfd")) cmd.add(a);
@@ -945,6 +959,7 @@ public final class VmEngine {
     pb.redirectErrorStream(true);
     pb.environment().put("TMPDIR", ctx.getCacheDir().getPath());
     long t0 = System.nanoTime();
+    // 宿主状态记录（前后台、亮灭屏、心跳）+ WakeLock；虚拟机线程结束时在 start() 里 stop
     // 宿主调度优先级：子进程都继承 fork 它的线程的 nice 值，所以只在 start() 前后临时把当前线程调高
     int tid = android.os.Process.myTid();
     int oldPrio = android.os.Process.getThreadPriority(tid);
@@ -964,6 +979,7 @@ public final class VmEngine {
     }
     vm = p;
     vmPid = pidOf(p);
+    HostWatch.start(ctx, t0, vmPid);
     post("宿主调度优先级：虚拟机进程 nice " + hostNice(vmPid) + "（目标 " + VM_HOST_NICE + "）");
     console = new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8);
     busy = false;
