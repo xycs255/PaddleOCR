@@ -483,6 +483,27 @@ class RefcountPipe : public Pipe {
     std::string mIn;
 };
 
+// 测试用（gfpipe-test，R5）：客户机写 4 字节 N（小端），主机回 N 个字节，第 i 个是 (i * 7 + 3) & 0xff。
+// 一次回的 N 可以到几 MiB（Conn::send 按 1 MiB 一条切），用来在客户机的 goldfish pipe 驱动上收大消息
+class EchoPipe : public Pipe {
+  public:
+    using Pipe::Pipe;
+    void onData(const char* data, size_t len) override {
+        mIn.append(data, len);
+        while (mIn.size() >= 4) {
+            uint32_t n;
+            memcpy(&n, mIn.data(), 4);
+            mIn.erase(0, 4);
+            std::string reply(n, '\0');
+            for (uint32_t i = 0; i < n; i++) reply[i] = (char)((i * 7 + 3) & 0xff);
+            mOut->send(reply.data(), reply.size());
+        }
+    }
+
+  private:
+    std::string mIn;
+};
+
 // qemud 服务：每条消息前面是 4 位十六进制长度（客户机和主机两个方向都是）
 class QemudPipe : public Pipe {
   public:
@@ -558,6 +579,7 @@ std::unique_ptr<Pipe> createPipe(const std::string& name, Sink* out) {
     if (name == "pipe:GLProcessPipe") return std::make_unique<ProcessPipe>(out);
     if (name == "pipe:refcount") return std::make_unique<RefcountPipe>(out);
     if (name == "pipe:QemuMiscPipe") return std::make_unique<MiscPipe>(out);
+    if (name == "pipe:gfpipe-test") return std::make_unique<EchoPipe>(out);
     const std::string qemud = "pipe:qemud:";
     if (name.compare(0, qemud.size(), qemud) == 0 && isQemudService(name.substr(qemud.size())))
         return std::make_unique<QemudPipe>(out, name.substr(qemud.size()));

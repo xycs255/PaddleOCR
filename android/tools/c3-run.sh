@@ -145,8 +145,10 @@ echo "gfpipe start \$(gfp)"
 echo "netaddr \$(ip -4 -o addr show eth1 2>&1 | head -n 1)"
 echo "netdev start \$(grep 'eth1:' /proc/net/dev)"
 echo "netping \$(timeout 120 ping -c 3 -w 60 $NETGW 2>&1 | grep -E 'transmitted|rtt' | tr '\n' ' ')"
+echo "r5buddy before screencap: \$(tr -s ' ' < /proc/buddyinfo | tr '\n' '|') \$(grep -E '^(MemFree|MemAvailable)' /proc/meminfo | tr -s ' ' | tr '\n' ' ')"
 a=\$(up)
 timeout 300 screencap -p /data/local/tmp/t2-cap.png > /dev/null 2>&1; e=\$?
+echo "r5buddy after screencap: \$(tr -s ' ' < /proc/buddyinfo | tr '\n' '|')"
 echo "screencap rc \$e bytes \$(wc -c < /data/local/tmp/t2-cap.png 2>/dev/null) \$(( (\$(up) - a) * 10 )) ms md5 \$(md5sum < /data/local/tmp/t2-cap.png 2>/dev/null | cut -c1-12)"
 rm -f /data/local/tmp/t2-cap.png
 logd_state() {
@@ -217,6 +219,13 @@ z=\$(pidof zygote64)
 [ -n "\$z" ] && timeout 60 logcat -d -b main --pid=\$z | grep -m1 -i collector | sed 's/^/gc /'
 [ -n "\$z" ] && echo "gcinfo zygote64 uffd_fds \$(ls -l /proc/\$z/fd 2>/dev/null | grep -c userfaultfd) spaces \$(sed -n 's/.*\[anon:dalvik-\(.*space[^]]*\)\].*/\1/p' /proc/\$z/maps 2>/dev/null | sort -u | tr '\n' ',') props \$(getprop | grep -i -E 'uffd|gctype|gc_' | tr -d '\n')"
 timeout 120 logcat -d -b events 2>/dev/null | sed -n -E 's/.* I (boot_progress_[a-z_]*|sf_stop_bootanim|wm_boot_animation_done): ([0-9]*).*/bootev \1 \2/p'
+lf=threadtime; logcat -d -b crash -v monotonic -t 1 > /dev/null 2>&1 && lf=monotonic
+echo "r5fmt \$lf"
+timeout 120 logcat -d -b crash -v \$lf 2>/dev/null | grep -E 'DEBUG.*(pid: [0-9]+, tid|Cmdline:|signal [0-9]+|Abort message)' | head -n 40 | sed 's/^/r5crash /'
+cc=\$(timeout 120 logcat -d -b all -v \$lf 2>/dev/null | grep -E '^ *[0-9]' | grep -i -E 'composer|hwc|SurfaceFlinger' | cut -c1-200)
+{ printf '%s\n' "\$cc" | head -n 14; echo '...'; printf '%s\n' "\$cc" | tail -n 4; } | sed 's/^/r5composer /'
+echo "r5sfpoll \$(timeout 120 logcat -d -b all -v \$lf 2>/dev/null | grep -c 'SurfaceFlingerAIDL')"
+sed 's/^/r5gfp /' /proc/gfpipe_stats 2>/dev/null
 echo "gfpipe end \$(gfp)"
 echo "gfefault \$(sed -n 's/^host I.O retried after EFAULT: //p' /proc/gfpipe_stats 2>/dev/null)"
 l=\$(timeout 60 service list 2>/dev/null)

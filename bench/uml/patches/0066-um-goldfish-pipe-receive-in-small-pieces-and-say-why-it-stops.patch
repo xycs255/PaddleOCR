@@ -1,0 +1,167 @@
+Subject: [PATCH] um/goldfish_pipe: receive in small pieces, and say why the receive thread stops
+
+The renderer answers a guest read with one message of up to 1 MiB (a
+screen readback is 3.7 MB, sent as 1 MiB messages). The receive thread
+took each message into one kmalloc(): sizeof(chunk) + 1 MiB, an order-9
+request. When the guest is fragmented that request fails, the thread
+stopped, and from then on every pipe is dead: each write and each open of
+the device fails with EIO, and every program that draws aborts, restarts
+and aborts again. All of this without a kernel message: the thread's
+exits (no memory, an orderly close by the renderer) printed only the
+generic "connection to host renderer lost", and the probe lowers the
+console level while it samples, so that line was not on the console
+either.
+
+Seen in R5 (cohost=all, a thousand 60 KiB entry stacks): in 1 of 3
+boots the probe's first screencap (guest 188 s) killed the pipes.
+composer3 logged "commitBufferAndReadFully: Error reading from pipe: 5"
+(EIO) in the same second, launcher3 and systemui died with
+"Failed to create context, error = EGL_NOT_INITIALIZED" and "drawRenderNode
+called on a context with no surface", and the screencap came back as a
+4 KiB blank. The classic and G4 boots of R4 (14 of them) never met it.
+It is not proven that the allocation was what failed there (the line
+that would say so was not kept); it is the only silent exit that a
+fragmented guest and the first large reply explain, and the test below
+makes it happen on demand.
+
+- gf_rx_thread() takes a message in pieces of at most 16 KiB (one slab
+  object each, which a fragmented guest still has), collects them on a
+  local list, and puts them on the pipe's queue in one go. The reader
+  already walks a list of chunks, so nothing else changes.
+- Every way the thread can stop now says so: no memory (with the size),
+  the renderer closing the socket, as well as the existing read error and
+  bad-message lines.
+- gfpipe_rx_limit=<bytes> (test only): an allocation for a received piece
+  larger than that fails, as it does in a fragmented guest.
+
+Test: cohost-hello "gfpipe" with qemu-test.sh GFX=1 and vmgfx's test
+service "pipe:gfpipe-test" (a 4-byte request N is answered with N bytes
+of a known pattern): 100, 70000, 1 MiB and 3 MiB + 5 bytes. With
+gfpipe_rx_limit=65536 and the old whole-message allocation: "no memory for
+70000 of a 70000 byte message from the host", "connection to host renderer
+lost", the read fails with EIO, exit 43. With the pieces: all four sizes
+correct, exit 42. Without the limit both kernels pass.
+
+diff --git a/arch/um/drivers/goldfish_pipe_kern.c b/arch/um/drivers/goldfish_pipe_kern.c
+--- a/arch/um/drivers/goldfish_pipe_kern.c
++++ b/arch/um/drivers/goldfish_pipe_kern.c
+@@ -150,6 +150,38 @@
+  */
+ static bool gf_nb_wait = true;
+ core_param(gfpipe_nonblock_wait, gf_nb_wait, bool, 0444);
++
++/*
++ * A host message of up to GFPIPE_MAX_PAYLOAD (1 MiB: a screen readback) used
++ * to be one kmalloc(), an order-9 request. Once the guest is fragmented
++ * (a co-hosted boot holds a thousand 60 KiB entry stacks) that request
++ * fails, the receive thread stopped, and every pipe was dead from then on:
++ * all drawing stopped and every program that draws aborted (R5, cohost=all,
++ * the first screencap of a boot). Payload now arrives in pieces that fit
++ * the 16 KiB slab, which a fragmented guest still has.
++ *
++ * gfpipe_rx_limit=<bytes> (test only): a receive allocation larger than
++ * that fails, as it does in a fragmented guest.
++ */
++#define RX_PIECE	(16384 - sizeof(struct gf_chunk))
++static unsigned int gf_rx_limit;
++core_param(gfpipe_rx_limit, gf_rx_limit, uint, 0444);
++
++static struct gf_chunk *gf_rx_alloc(size_t len)
++{
++	if (gf_rx_limit && len > gf_rx_limit)
++		return NULL;
++	return kmalloc(sizeof(struct gf_chunk) + len, GFP_KERNEL);
++}
++
++static void gf_rx_free(struct list_head *pieces)
++{
++	struct gf_chunk *c, *n;
++
++	list_for_each_entry_safe(c, n, pieces, list)
++		kfree(c);
++	INIT_LIST_HEAD(pieces);
++}
+ static atomic64_t gf_eagain;
+ core_param(gfpipe_rt, gf_rt, bool, 0444);
+ 
+@@ -268,9 +300,10 @@
+ 			if (t)
+ 				gf_hist_add(&gf_h_rx, gf_fine, ktime_get_ns() - t);
+ 		} else {
+-			/* 0: the renderer closed the socket */
+ 			if (n)
+ 				pr_err("goldfish_pipe: read from host failed: %d\n", n);
++			else
++				pr_err("goldfish_pipe: the renderer closed the socket\n");
+ 			return -EIO;
+ 		}
+ 	}
+@@ -281,8 +314,9 @@
+ {
+ 	while (!kthread_should_stop()) {
+ 		struct gfpipe_hdr h;
+-		struct gf_chunk *c = NULL;
++		struct gf_chunk *c;
+ 		struct gf_pipe *p;
++		LIST_HEAD(pieces);
+ 
+ 		if (gf_rx_full(&h, sizeof(h)))
+ 			break;
+@@ -291,17 +325,28 @@
+ 			break;
+ 		}
+ 		if (h.type == GFPIPE_DATA) {
+-			c = kmalloc(sizeof(*c) + h.len, GFP_KERNEL);
+-			if (!c)
+-				break;
+-			c->len = h.len;
+-			if (gf_rx_full(c->data, h.len)) {
+-				kfree(c);
+-				break;
+-			}
+-			if (h.len == 0) {
+-				kfree(c);
++			u32 left = h.len;
++
++			if (!left)
+ 				continue;
++			while (left) {
++				u32 n = min_t(u32, left, RX_PIECE);
++
++				c = gf_rx_alloc(n);
++				if (!c) {
++					pr_err("goldfish_pipe: no memory for %u of a %u byte message from the host\n",
++					       n, h.len);
++					gf_rx_free(&pieces);
++					goto out;
++				}
++				c->len = n;
++				if (gf_rx_full(c->data, n)) {
++					kfree(c);
++					gf_rx_free(&pieces);
++					goto out;
++				}
++				list_add_tail(&c->list, &pieces);
++				left -= n;
+ 			}
+ 		} else if (h.type == GFPIPE_SYNC_INC && h.len == sizeof(struct gfsync_inc)) {
+ 			struct gfsync_inc inc;
+@@ -358,8 +403,7 @@
+ 		spin_lock(&pipes_lock);
+ 		p = idr_find(&pipes, h.id);
+ 		if (p && h.type == GFPIPE_DATA) {
+-			list_add_tail(&c->list, &p->rxq);
+-			c = NULL;
++			list_splice_tail_init(&pieces, &p->rxq);
+ 			if (!p->wake_ns)
+ 				p->wake_ns = ktime_get_ns();
+ 			wake_up_interruptible(&p->wq);
+@@ -368,7 +412,7 @@
+ 			wake_up_interruptible(&p->wq);
+ 		}
+ 		spin_unlock(&pipes_lock);
+-		kfree(c);	/* data for a pipe the guest already closed */
++		gf_rx_free(&pieces);	/* data for a pipe the guest already closed */
+ 	}
+ out:
+ 	pr_err("goldfish_pipe: connection to host renderer lost\n");

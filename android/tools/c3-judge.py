@@ -236,6 +236,10 @@ def parse(log, out, patfile, meta):
             s.setdefault(k, []).append(v[:200])
         elif k == "gfefault":
             s[k] = v.strip()
+        elif k.startswith("r5"):
+            # R5：崩溃的时间和进程（crash 缓冲区）、composer 相关日志、system_server 轮询 SurfaceFlingerAIDL 的次数、
+            # /proc/gfpipe_stats 全文：只报不判
+            s.setdefault("r5", []).append((k + " " + v)[:240])
         elif k in ("crashlog", "errlog"):
             # R4：崩溃缓冲区不空时采样打出的 tombstone 摘要和 E 级日志，只报不判
             s.setdefault(k, []).append(v[:300])
@@ -727,6 +731,8 @@ def compare(run, refs):
     if run.get("gfefault"):
         rep.append(f"  goldfish pipe host I/O retried after EFAULT: {run['gfefault']}"
                    + "".join(f"; ref {r['gfefault']}" for r in refs if r.get("gfefault")))
+    for v in run.get("r5", []):
+        rep.append(f"  {v}")
     for k in ("crashlog", "errlog"):
         for v in run.get(k, []):
             rep.append(f"  {k}: {v}")

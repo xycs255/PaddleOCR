@@ -2710,6 +2710,55 @@ static int vdso_test(const char *path)
 	return 0;
 }
 
+/*
+ * R5 (0066): the host renderer sends a reply to a guest read in one message of
+ * up to 1 MiB (a screen readback). The guest driver must take it whatever the
+ * guest's free memory looks like. "gfpipe" needs a renderer (qemu-test.sh GFX=1
+ * and vmgfx's test service "pipe:gfpipe-test", which answers a 4-byte count N
+ * with N bytes, byte i being (i * 7 + 3) & 255) and is not part of the
+ * cohost_test run. With gfpipe_rx_limit=65536 on the kernel command line a
+ * driver that asks for the whole message at once loses every pipe here.
+ */
+static int gfpipe_tests(void)
+{
+	static const unsigned int sizes[] = { 100, 70000, 1 << 20, (3 << 20) + 5 };
+	static const char *const dev[] = { "/dev/goldfish_pipe_dprctd", "/dev/goldfish_pipe", "/dev/qemu_pipe" };
+	static const char name[] = "pipe:gfpipe-test";
+	unsigned int k, i;
+	int fd = -1, bad = 0;
+	unsigned char *buf = malloc(sizes[3]);
+
+	for (k = 0; k < 3 && fd < 0; k++)
+		fd = open(dev[k], O_RDWR);
+	if (fd < 0 || !buf || write(fd, name, sizeof(name)) != (ssize_t) sizeof(name)) {
+		printf("cohost-hello: gfpipe: cannot open the test pipe (%s)\n", strerror(errno));
+		return 1;
+	}
+	for (k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
+		unsigned int n = sizes[k], got = 0, wrong = 0;
+		ssize_t r = 0;
+
+		if (write(fd, &n, 4) != 4) {
+			printf("cohost-hello: gfpipe: write of the request %u failed (%s)\n", n, strerror(errno));
+			bad++;
+			break;
+		}
+		while (got < n && (r = read(fd, buf + got, n - got)) > 0)
+			got += r;
+		for (i = 0; i < got; i++)
+			wrong += buf[i] != ((i * 7 + 3) & 0xff);
+		printf("cohost-hello: gfpipe: %u bytes: got %u, %u wrong%s%s\n", n, got, wrong,
+		       got < n ? ", read failed: " : "", got < n ? strerror(errno) : "");
+		if (got != n || wrong) {
+			bad++;
+			break;
+		}
+	}
+	printf("cohost-hello: gfpipe %s\n", bad ? "WRONG" : "ok");
+	fflush(stdout);
+	return bad;
+}
+
 int main(int argc, char **argv)
 {
 	struct utsname u;
@@ -2744,6 +2793,8 @@ int main(int argc, char **argv)
 	if (argc > 1 && !strcmp(argv[1], "irq"))	/* 0055's item alone; "irq echo [MiB]" */
 		return irq_tests(argc > 2 && !strcmp(argv[2], "echo"),
 				 argc > 3 ? atoi(argv[3]) : 200, 1) ? 43 : 42;
+	if (argc > 1 && !strcmp(argv[1], "gfpipe"))
+		return gfpipe_tests() ? 43 : 42;	/* 0066's item alone, needs the renderer */
 	if (argc > 1 && !strcmp(argv[1], "android"))
 		return android_tests() ? 43 : 42;	/* T3's suite */
 	if (argc > 1 && !strcmp(argv[1], "linger"))
