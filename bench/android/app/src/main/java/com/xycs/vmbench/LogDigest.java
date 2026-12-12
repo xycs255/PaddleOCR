@@ -295,7 +295,7 @@ public final class LogDigest {
       case 0: return s.contains("cohost: policy");
       case 1: return s.contains("cohost: pid 1 (") && s.contains("runs co-hosted");
       case 2: return s.contains("starting service 'zygote") || (s.contains("app_process64") && s.contains("runs co-hosted"));
-      case 3: return s.contains("system_server") && !s.contains("avc:") && !s.contains("audit(");
+      case 3: return s.contains("system_server") && !s.contains("avc:") && !s.contains("audit(") && !s.contains("vinit:");
       case 4: return s.contains("starting service 'surfaceflinger'");
       case 5: return s.contains("graphics.composer3.IComposer/default in device VINTF");
       case 6:

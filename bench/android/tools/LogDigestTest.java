@@ -123,6 +123,7 @@ public final class LogDigestTest {
       at(0.0, "Kernel command line: mem=2048M ncpus=4 initrd=/data/boot-ramdisk.img reboot_exit kimage=shared cohost_layout=1 root=/dev/ram0");
       at(0.1, "cohost: policy /system/bin/servicemanager,/system/bin/logd,ueventd,vold,apexd,surfaceflinger,/system/bin/app_process64, spawner tid 138");
       at(0.2, "Calibrating delay loop... 6000.00 BogoMIPS");
+      at(0.3, "vinit: USB：声明 android.hardware.usb.accessory（system_server 因此启动 usb 服务；不声明 usb.host）");
       fill(0.2, 1.0, 400);
       co(1.0, 1, "init");
       fill(1.0, 12.0, 12000);
