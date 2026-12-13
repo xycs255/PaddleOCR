@@ -1,0 +1,590 @@
+Subject: [PATCH] um: module window below the image, so modules reach the kernel at any RAM size
+
+The arm64 module loader (arch/arm64/kernel/module.c, module-plts.c, lib/insn.c,
+shared verbatim with UML) reaches kernel symbols with ADRP, which is +-4 GiB, and
+the PLT veneers it builds for calls farther than +-128 MiB are ADRP + ADD + BR
+themselves. UML's module area was the default one, [VMALLOC_START, VMALLOC_END)
+with VMALLOC_START = (high_physmem + 8 MiB) & ~(8 MiB - 1): guest RAM plus 8 MiB
+above the image, because PAGE_OFFSET is the image's own start and RAM follows it.
+So the distance from module memory to every kernel symbol is the RAM size:
+
+  mem=3776M  module ~3.70 GiB from _text: loads (312 MiB of reach left)
+  mem=4088M and up: out of reach
+  mem=10240M / 11776M: "Modules: module kernelsu: overflow in relocation
+    type 275 val 5000d325c0" (R_AARCH64_ADR_PREL_PG_HI21), ksuinit: "Cannot load
+    kernelsu.ko: init_module failed ... Exec format error", KernelSU is not loaded
+
+The overflow message is only the first reported one. A CALL26/JUMP26 whose PLT
+veneer is out of ADRP reach is not reported at all (aarch64_insn_gen_adr()
+returns AARCH64_BREAK_FAULT): about 2000 calls to kernel functions in
+kernelsu-nova.ko would be BRKs in a module whose ADRP overflow was ignored.
+
+Fix: 1 GiB is set aside right below the image, [kbase - 1 GiB, kbase) =
+[0x4fc0000000, 0x5000000000), and execmem_arch_setup() hands it to the module
+allocator (EXECMEM_DEFAULT; MODULES_VADDR/MODULES_END follow). Every module byte
+is then within 1 GiB + the image of every kernel symbol, whatever the amount of
+RAM (up to the 64 GiB cap).
+
+- Co-hosted layout (cohost_layout=1): always, carved out of the guests' range
+  (TASK_SIZE becomes kbase - 1 GiB, still PUD aligned).
+- Classic layout (the app's default "safe mode", seccomp, no cohost_layout): only
+  when RAM is more than 4000 MiB, i.e. when the vmalloc area would be out of
+  reach; with less RAM nothing changes. TASK_SIZE stays as it is: the guests are
+  separate host processes there, and the kernel process holds only the image,
+  physmem and vmalloc.
+- No room (kbase < 4 GiB) or the host refuses the reservation: the old behaviour
+  (modules in the vmalloc area), with a warning at boot.
+
+The kernel's own page-fault and unmap-replay code treats "kernel virtual memory"
+as the single range [start_vm, end_vm). The window is a second one, and must not
+be merged with it (um_kvm_resync() unmaps every run that init_mm does not map,
+and the image and RAM lie in between). So the places that name the range learn
+about it:
+
+- trap.c segv(): the two kernel-vmalloc-fault predicates (map the page on
+  demand in a borrower) use um_in_kernel_vm(), a start_vm/end_vm or window test.
+  It is tested before "kernel access to user memory" (address < TASK_SIZE),
+  which matters in the classic layout where the window is below TASK_SIZE.
+- os-Linux/cohost.c kvm_drop_all(): a borrower unmaps the window as well, the
+  kernel process resyncs it from init_mm's page tables as well.
+- The unmap replay log is keyed by address and needs no change.
+- os_reserve_range(): the window is reserved PROT_NONE with MAP_FIXED_NOREPLACE
+  at execmem setup. (Like the vmalloc area, the reservation does not survive the
+  first full um_kvm_resync(); what keeps the host out afterwards is that it maps
+  from far above the kernel region.)
+- Where a borrower tells guest code from kernel code: the pc against
+  guest_top (the seccomp filter, the SIGSYS/SIGSEGV/SIGBUS/SIGILL entries, the
+  exec-time munmap(NULL, guest_top)). Module code is in the window now, BELOW the
+  image, so guest_top must be the window's start, not __binary_start: otherwise
+  a fault of module code in a borrower (a KernelSU hook called from a guest
+  syscall, with the module page not yet mapped in that process) is taken for a
+  guest fault and the guest gets a SIGSEGV, and every exec in a borrower unmaps the
+  window. cohost_guest_top() is the one place that says it (kernel/cohost.c);
+  cohost_setup_entries() and all cohost_test callers use it.
+- cohost_test: kernel code in the window runs in the borrowers of the C1.8b
+  guest(s): a stub copied into two execmem pages is called on every guest entry,
+  every 16th time after munmapping its pages, so that the instruction fetch and
+  the load fault and have to be resolved as kernel faults ("0073:" line).
+- MODULES_VADDR/MODULES_END expand to um_modwin_* which asm/pgtable.h declares
+  itself now (it did not before: it relied on as-layout.h).
+
+Guests lose 1 GiB of address space below the image in the co-hosted layout (of
+~320 GiB); stack and mmap bases move down by that much. kpuml's fallback
+allocation (execmem_alloc_rw) lands in the window too.
+
+Checked statically with android/kernel/check-module-reloc.sh (every relocation of
+kernelsu-*.ko against the built System.map and the layouts of this patch; it is
+relocation arithmetic only: the run-time behaviour is for the phone).
+
+diff --git a/arch/um/include/asm/pgtable.h b/arch/um/include/asm/pgtable.h
+--- a/arch/um/include/asm/pgtable.h
++++ b/arch/um/include/asm/pgtable.h
+@@ -51,8 +51,10 @@ extern pgd_t swapper_pg_dir[PTRS_PER_PGD
+ /* TASK_SIZE - 2 pages, or the end of the kernel region with cohost_layout=1 */
+ extern unsigned long um_vmalloc_end;
+ #define VMALLOC_END	(um_vmalloc_end)
+-#define MODULES_VADDR	VMALLOC_START
+-#define MODULES_END	VMALLOC_END
++/* 0073: the module window when there is one (um_arch.c), else the vmalloc area */
++extern unsigned long um_modwin_start, um_modwin_end;
++#define MODULES_VADDR	(um_modwin_end ? um_modwin_start : VMALLOC_START)
++#define MODULES_END	(um_modwin_end ? um_modwin_end : VMALLOC_END)
+ 
+ #define _PAGE_TABLE	(_PAGE_PRESENT | _PAGE_RW | _PAGE_USER | _PAGE_ACCESSED | _PAGE_DIRTY)
+ #define _KERNPG_TABLE	(_PAGE_PRESENT | _PAGE_RW | _PAGE_ACCESSED | _PAGE_DIRTY)
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -127,6 +127,14 @@ extern bool kimage_is_shared(void);
+ extern bool cohost_layout_is_on(void);
+ /* 0060: host limits and the guests' address range, said once co-hosting starts */
+ extern void cohost_host_check(void);
++/*
++ * 0073: the lowest address of kernel code, which is what a borrower's entry
++ * handlers (and the seccomp filter) tell guest code from kernel code by:
++ * pc < this is the guest's, pc >= this is the kernel's. The image, unless
++ * there is a module window below it (modules run in borrowers too): then the
++ * window's start, which is also the guests' TASK_SIZE.
++ */
++extern unsigned long cohost_guest_top(void);
+ 
+ /*
+  * 0054: reboot(2), halt and power-off from a co-hosted task (reboot.c).
+diff --git a/arch/um/include/shared/as-layout.h b/arch/um/include/shared/as-layout.h
+--- a/arch/um/include/shared/as-layout.h
++++ b/arch/um/include/shared/as-layout.h
+@@ -71,6 +71,29 @@ extern unsigned long uml_reserved;
+ extern unsigned long end_vm;
+ extern unsigned long start_vm;
+ 
++/*
++ * 0073: the module window of the co-hosted layout, [um_modwin_start,
++ * um_modwin_end): 1 GiB just below the kernel image, so that module code
++ * and data are within reach of the ADRP / PLT veneers of the arm64 module
++ * loader (+-4 GiB) from every kernel symbol, whatever the amount of RAM.
++ * Both 0 when there is no such window (classic layout, or it could not be
++ * reserved): modules then live at the bottom of the vmalloc area, which is
++ * only in reach of the image for up to about 4 GiB of RAM.
++ */
++extern unsigned long um_modwin_start;
++extern unsigned long um_modwin_end;
++
++/*
++ * Kernel virtual memory that other host processes map on demand (co-hosted
++ * mode): the vmalloc area and the module window. Not one range from the
++ * window to the end of vmalloc: the image and physmem lie in between.
++ */
++static inline int um_in_kernel_vm(unsigned long addr)
++{
++	return (addr >= start_vm && addr < end_vm) ||
++	       (addr >= um_modwin_start && addr < um_modwin_end);
++}
++
+ extern unsigned long brk_start;
+ 
+ extern unsigned long stub_start;
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -211,6 +211,7 @@ extern int os_map_memory(void *virt, int
+ extern int os_protect_memory(void *addr, unsigned long len,
+ 			     int r, int w, int x);
+ extern int os_unmap_memory(void *addr, int len);
++extern int os_reserve_range(unsigned long start, unsigned long len);
+ extern int os_share_image(unsigned long start, unsigned long len, int fd);
+ extern int os_share_image_check(volatile unsigned long *word);
+ 
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -518,10 +518,15 @@ void cohost_exec_relay(int sig, int code
+ 	cohost_guest_signal(sig, code, addr, r->gp[HOST_PC]);
+ }
+ 
++unsigned long cohost_guest_top(void)
++{
++	return um_modwin_end ? um_modwin_start : (unsigned long) __binary_start;
++}
++
+ /* All of the above, as the entries of this borrower (or host thread) */
+ int cohost_setup_entries(void)
+ {
+-	return os_cohost_exec_setup((unsigned long) __binary_start,
++	return os_cohost_exec_setup(cohost_guest_top(),
+ 				    cohost_entry_regs, cohost_exec_syscall,
+ 				    cohost_exec_fault, cohost_exec_kfault,
+ 				    cohost_exec_user_exit, cohost_exec_relay);
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -38,6 +38,9 @@
+ #include <linux/fs.h>
+ #include <asm/tlbflush.h>
+ #include <linux/vmalloc.h>
++#include <linux/execmem.h>
++#include <linux/bitops.h>
++#include <asm/cacheflush.h>
+ #include <linux/delay.h>
+ #include <linux/spinlock.h>
+ #include <linux/cpumask.h>
+@@ -179,7 +182,7 @@ static int borrowed_sigsys(void *p)
+ 	struct sigsys_res *r = p;
+ 
+ 	/* Guest code below the kernel image: trap; image, libc, vDSO: pass. */
+-	r->err = os_cohost_sigsys_test((unsigned long) __binary_start,
++	r->err = os_cohost_sigsys_test(cohost_guest_top(),
+ 				       0x10000000, cohost_kernel_sys, 2000,
+ 				       &r->guest, &r->host,
+ 				       &r->ns_trap, &r->ns_host);
+@@ -243,7 +246,7 @@ static int borrowed_mm(void *p)
+ 				      &t->mapped);
+ 	if (t->map_err || !t->mapped)
+ 		return 0;
+-	t->trap_err = os_cohost_trap_setup((unsigned long) __binary_start,
++	t->trap_err = os_cohost_trap_setup(cohost_guest_top(),
+ 					   cohost_kernel_sys);
+ 	if (t->trap_err)
+ 		return 0;
+@@ -294,7 +297,7 @@ static int borrowed_fault(void *p)
+ 				      NULL);
+ 	if (t->map_err)
+ 		goto out;
+-	t->setup_err = os_cohost_trap_setup((unsigned long) __binary_start,
++	t->setup_err = os_cohost_trap_setup(cohost_guest_top(),
+ 					    cohost_kernel_sys);
+ 	if (!t->setup_err)
+ 		t->setup_err = os_cohost_fault_setup(cohost_fault_kernel);
+@@ -486,7 +489,7 @@ static int borrowed_entry(void *p)
+ 				      NULL);
+ 	if (t->map_err)
+ 		return 0;
+-	t->setup_err = os_cohost_entry_setup((unsigned long) __binary_start,
++	t->setup_err = os_cohost_entry_setup(cohost_guest_top(),
+ 					     cohost_entry_regs, cohost_entry_syscall);
+ 	if (t->setup_err)
+ 		return 0;
+@@ -608,7 +611,7 @@ static int borrowed_sig(void *p)
+ 	t->map_err = cohost_map_range(t->mm, C18_CODE, C18_STACK_TOP, 0, &t->mapped);
+ 	if (t->map_err)
+ 		return 0;
+-	t->setup_err = os_cohost_entry_setup((unsigned long) __binary_start,
++	t->setup_err = os_cohost_entry_setup(cohost_guest_top(),
+ 					     cohost_entry_regs, cohost_entry_syscall_sig);
+ 	if (t->setup_err)
+ 		return 0;
+@@ -992,11 +995,112 @@ static bool cx_fault(unsigned long addr,
+ 	return current == cx_cur->task;		/* the first task reports it */
+ }
+ 
++/*
++ * 0073: kernel code that runs in the module window, in a borrower. Module
++ * text and data live below the image there, and a borrower tells kernel
++ * code from guest code by the pc (cohost_guest_top()): a fault of module
++ * code must be the kernel's ("kernel memory not mapped here yet": the
++ * page is mapped from init_mm), not a guest SIGSEGV. A stub (ldr x0,
++ * [x0]; add x0, x0, #1; ret) is copied into the first of two pages of the
++ * window, a word into the second; every guest entry then calls it from
++ * the borrower, every CX_WIN_DROP-th time after dropping both pages from
++ * this host process, so that the instruction fetch and then the load
++ * fault and are resolved by the kernel-fault path. Run from the user_exit
++ * hook, i.e. as kernel code in whichever borrower the task lives in. A
++ * borrower is new every time: its first call faults in any case.
++ */
++#define CX_WIN_MAGIC	0xc0de0073UL
++#define CX_WIN_DROP	16
++
++#ifdef CONFIG_EXECMEM
++static unsigned long cx_win;		/* 0: no window, or not allocated */
++static unsigned long cx_win_calls, cx_win_dropped, cx_win_bad;
++static unsigned long cx_win_busy[BITS_TO_LONGS(NR_CPUS)];
++
++static void cx_win_setup(void)
++{
++	static const u32 code[] = {
++		0xf9400000,	/* ldr x0, [x0] */
++		0x91000400,	/* add x0, x0, #1 */
++		0xd65f03c0,	/* ret */
++	};
++	char *p;
++
++	if (!um_modwin_end)
++		return;
++	p = execmem_alloc_rw(EXECMEM_DEFAULT, 2 * PAGE_SIZE);
++	if (!p)
++		return;
++	if ((unsigned long) p < um_modwin_start ||
++	    (unsigned long) p + 2 * PAGE_SIZE > um_modwin_end) {
++		pr_err("cohost_test:   0073: execmem at %px is not in the window [%#lx, %#lx)\n",
++		       p, um_modwin_start, um_modwin_end);
++		execmem_free(p);
++		return;
++	}
++	memcpy(p, code, sizeof(code));
++	*(unsigned long *) (p + PAGE_SIZE) = CX_WIN_MAGIC;
++	flush_icache_range((unsigned long) p, (unsigned long) p + sizeof(code));
++	smp_store_release(&cx_win, (unsigned long) p);
++}
++
++static void cx_win_check(void)
++{
++	unsigned long a = smp_load_acquire(&cx_win), n, got;
++	int cpu = raw_smp_processor_id();
++
++	if (!a || !os_cohost_is_borrower())
++		return;
++	/* not from inside its own fault handling: a failure must end, not recurse */
++	if (test_and_set_bit(cpu, cx_win_busy))
++		return;
++	n = __sync_add_and_fetch(&cx_win_calls, 1);
++	if (!(n % CX_WIN_DROP)) {
++		os_cohost_drop(a, 2 * PAGE_SIZE);
++		__sync_add_and_fetch(&cx_win_dropped, 1);
++	}
++	got = ((unsigned long (*)(unsigned long)) a)(a + PAGE_SIZE);
++	if (got != CX_WIN_MAGIC + 1)
++		__sync_add_and_fetch(&cx_win_bad, 1);
++	clear_bit(cpu, cx_win_busy);
++}
++
++static void cx_win_report(void)
++{
++	unsigned long a = cx_win;
++
++	if (!a) {
++		pr_info("cohost_test:   0073: no module window (or no execmem): not run\n");
++		return;
++	}
++	pr_info("cohost_test:   0073: kernel code in the module window [%#lx, %#lx) ran in "
++		"borrowers: %lu calls of a stub at %#lx, %lu after dropping its pages first "
++		"(fetch and load faults taken as kernel faults), %lu wrong (%s)\n",
++		um_modwin_start, um_modwin_end, cx_win_calls, a, cx_win_dropped, cx_win_bad,
++		cx_win_bad || !cx_win_calls ? "WRONG" : "ok");
++	/*
++	 * Stop the calls; the two pages are not freed: a forked child still
++	 * running in another borrower may be in the middle of one.
++	 */
++	WRITE_ONCE(cx_win, 0);
++}
++#else
++static void cx_win_setup(void) {}
++static void cx_win_check(void) {}
++static void cx_win_report(void) {}
++#endif
++
++static void cx_user_exit(void)
++{
++	cx_check_buf();			/* C1.10b */
++	cx_win_check();			/* 0073 */
++}
++
+ static struct cohost_test_ops cx_ops = {
+ 	.exit		= cx_exit,
+ 	.syscall	= cx_syscall,
+ 	.fault		= cx_fault,
+-	.user_exit	= cx_check_buf,		/* C1.10b, in every co-hosted task */
++	.user_exit	= cx_user_exit,		/* in every co-hosted task */
+ };
+ 
+ static int borrowed_exec(void *p)
+@@ -1075,6 +1179,7 @@ static int cohost_exec_thread(void *p)
+ 	 * From here on the entries call the test (cx_ops). Release: a
+ 	 * borrower that sees the ops sees their task and cx_cur too.
+ 	 */
++	cx_win_setup();
+ 	cx_ops.task = current;
+ 	smp_store_release(&cohost_test_ops, &cx_ops);
+ 	/* C1.10b: stay on one CPU, with a rival kernel thread bound to it */
+@@ -1154,6 +1259,7 @@ static int cohost_exec_thread(void *p)
+ 		"CPU reallocated %lu times, %lu stale (%s)\n", t->irqs, t->shoot0, t->shot0,
+ 		cx_buf_checks, cx_buf_rounds, cx_buf_stale,
+ 		cx_buf_stale ? "WRONG" : (cx_buf_checks ? "ok" : "one CPU: not run"));
++	cx_win_report();
+ 	{
+ 		/* the children's tasks are freed after an RCU grace period */
+ 		int i, n, runs, gone, early, lost;
+diff --git a/arch/um/kernel/mem.c b/arch/um/kernel/mem.c
+--- a/arch/um/kernel/mem.c
++++ b/arch/um/kernel/mem.c
+@@ -22,6 +22,8 @@
+ #include <um_malloc.h>
+ #include <linux/sched/task.h>
+ #include <linux/kasan.h>
++#include <linux/execmem.h>
++#include <linux/printk.h>
+ 
+ #ifdef CONFIG_KASAN
+ void __init kasan_init(void)
+@@ -137,3 +139,48 @@ void mark_rodata_ro(void)
+ 
+ 	os_protect_memory((void *)rodata_start, rodata_end - rodata_start, 1, 0, 0);
+ }
++
++/*
++ * 0073: where kernel modules go. The arm64 module loader (shared with the
++ * real arm64 port) reaches kernel symbols with ADRP (+-4 GiB), and with
++ * the PLT veneers it builds for far calls, which are ADRP + ADD + BR
++ * themselves: out of range, the relocation overflows ("overflow in
++ * relocation type 275") or, for a call, silently becomes a BRK. The
++ * default range, the bottom of the vmalloc area, is guest RAM plus 8 MiB
++ * above the image: beyond 4 GiB for any VM with about 4 GiB of RAM or
++ * more, and then no KernelSU module loads. linux_main() sets aside a 1 GiB
++ * window right below the image (always in the co-hosted layout, with more
++ * than 4000 MiB of RAM in the classic one): nothing in the kernel region
++ * is farther than that from it.
++ *
++ * The PROT_NONE reservation only keeps the host from placing something
++ * there while the kernel boots: like the vmalloc area, the window loses it
++ * to the first full um_kvm_resync() (holes are unmapped), and what keeps
++ * the host's own mappings out after that is that they are placed top
++ * down from far above the kernel region.
++ */
++static struct execmem_info um_execmem_info __ro_after_init;
++
++struct execmem_info __init *execmem_arch_setup(void)
++{
++	struct execmem_range *r = &um_execmem_info.ranges[EXECMEM_DEFAULT];
++	int err;
++
++	if (!um_modwin_end)
++		return NULL;	/* the generic default: the vmalloc area */
++	err = os_reserve_range(um_modwin_start, um_modwin_end - um_modwin_start);
++	if (err) {
++		pr_warn("modules: the host has something in [%#lx, %#lx) (%d): "
++			"modules go to the vmalloc area, out of reach of the image beyond 4 GiB of RAM\n",
++			um_modwin_start, um_modwin_end, err);
++		um_modwin_start = um_modwin_end = 0;
++		return NULL;
++	}
++	r->start = um_modwin_start;
++	r->end = um_modwin_end;
++	r->pgprot = PAGE_KERNEL_EXEC;
++	r->alignment = 1;
++	pr_info("modules: window [%#lx, %#lx) below the kernel image\n",
++		um_modwin_start, um_modwin_end);
++	return &um_execmem_info;
++}
+diff --git a/arch/um/kernel/trap.c b/arch/um/kernel/trap.c
+--- a/arch/um/kernel/trap.c
++++ b/arch/um/kernel/trap.c
+@@ -613,7 +613,7 @@ unsigned long segv(struct faultinfo fi,
+ 	if (!is_user && regs)
+ 		current->thread.segv_regs = container_of(regs, struct pt_regs, regs);
+ 
+-	if (!is_user && address >= start_vm && address < end_vm &&
++	if (!is_user && um_in_kernel_vm(address) &&
+ 	    um_tlb_kernel_syncing()) {
+ 		/* faulted while syncing init_mm: map the page, see um_tlb_sync() */
+ 		err = um_tlb_map_kernel_page(address);
+@@ -622,7 +622,7 @@ unsigned long segv(struct faultinfo fi,
+ 			      address, err);
+ 		goto out;
+ 	}
+-	if (!is_user && address >= start_vm && address < end_vm) {
++	if (!is_user && um_in_kernel_vm(address)) {
+ 		/*
+ 		 * Kernel has pending updates from set_ptes that were not
+ 		 * flushed yet. Syncing them should fix the pagefault (if not
+diff --git a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
+--- a/arch/um/kernel/um_arch.c
++++ b/arch/um/kernel/um_arch.c
+@@ -298,6 +298,16 @@ EXPORT_SYMBOL(task_size);
+ #define COHOST_KERNEL_REGION	(64UL << 30)
+ unsigned long um_vmalloc_end;
+ EXPORT_SYMBOL(um_vmalloc_end);
++/*
++ * 0073: 1 GiB for kernel modules right below the image, see
++ * execmem_arch_setup() in mem.c. Co-hosted layout: carved out of the guests'
++ * range (task_size, which the borrowers share with the kernel). Classic
++ * layout: only when the RAM needs it, task_size unchanged (linux_main()).
++ */
++#define COHOST_MODULE_WINDOW	(1UL << 30)
++unsigned long um_modwin_start, um_modwin_end;
++EXPORT_SYMBOL(um_modwin_start);
++EXPORT_SYMBOL(um_modwin_end);
+ static int cohost_layout_on;
+ 
+ static int __init cohost_layout_setup(char *line, int *add)
+@@ -473,8 +483,20 @@ int __init linux_main(int argc, char **a
+ 		if (kbase + COHOST_KERNEL_REGION <= task_size && kbase) {
+ 			um_vmalloc_end = kbase + COHOST_KERNEL_REGION - 2 * PAGE_SIZE;
+ 			task_size = kbase;
++			/*
++			 * Both ends PUD aligned (task_size has to be). Needs
++			 * room for the guests as well: not on a tiny range.
++			 */
++			if (kbase >= 4 * COHOST_MODULE_WINDOW) {
++				um_modwin_start = kbase - COHOST_MODULE_WINDOW;
++				um_modwin_end = kbase;
++				task_size = um_modwin_start;
++			}
+ 			os_info("Co-hosted layout: guests below 0x%lx, vmalloc up to 0x%lx\n",
+ 				task_size, um_vmalloc_end);
++			if (um_modwin_end)
++				os_info("Module window: 0x%lx-0x%lx\n",
++					um_modwin_start, um_modwin_end);
+ 		} else {
+ 			os_info("Co-hosted layout does not fit (kernel at 0x%lx, top 0x%lx), "
+ 				"using the classic one\n", kbase, task_size);
+@@ -528,6 +550,46 @@ int __init linux_main(int argc, char **a
+ 
+ 	high_physmem = uml_physmem + physmem_size;
+ 
++	/*
++	 * The classic layout (cohost_layout=0, the app's safe mode, or a
++	 * co-hosted one that did not fit): the guests live in processes of
++	 * their own, and the kernel process holds only the image, physmem and
++	 * vmalloc, so the 1 GiB right below the image is free there too
++	 * (the host puts its mappings far above, see Makefile.um). The window
++	 * is made when it is needed, i.e. when modules in the vmalloc area
++	 * (physmem_size + 8 MiB above the image) would be out of the 4 GiB
++	 * reach of the arm64 module loader (ADRP, PLT veneers): with less RAM
++	 * nothing changes. task_size stays as it is: nothing is carved out of
++	 * the guests' range, which the kernel process does not use; its
++	 * faults at these addresses are the kernel's own (um_in_kernel_vm(),
++	 * tested before "kernel access to user memory" in segv()).
++	 */
++	if (!um_modwin_end && physmem_size > (4000UL << 20)) {
++		unsigned long kbase = (unsigned long) __binary_start & PUD_MASK;
++
++		if (kbase >= 4 * COHOST_MODULE_WINDOW) {
++			um_modwin_start = kbase - COHOST_MODULE_WINDOW;
++			um_modwin_end = kbase;
++			os_info("Module window: 0x%lx-0x%lx (classic layout, "
++				"guest TASK_SIZE unchanged)\n",
++				um_modwin_start, um_modwin_end);
++		}
++	}
++	/*
++	 * Still none: modules go to the bottom of the vmalloc area, which with
++	 * this much RAM is beyond the 4 GiB reach of module relocations. Say
++	 * so, at boot, once: the failure otherwise is an "overflow in
++	 * relocation type 275" from the module loader and a kernelsu.ko that
++	 * does not load. (execmem_arch_setup() says it too if the host refuses
++	 * the reservation later.)
++	 */
++	if (!um_modwin_end && physmem_size > (4000UL << 20))
++		os_warn("Module window: none (no room below the image at 0x%lx), and "
++			"%llu MiB of RAM put the vmalloc area beyond the 4 GiB reach of "
++			"module relocations: kernel modules (KernelSU) will fail to load\n",
++			(unsigned long) __binary_start,
++			(unsigned long long) physmem_size >> 20);
++
+ 	/* Still on the host stack: the image can be moved now (kimage=shared). */
+ 	kimage_share(uml_physmem, physmem_size);
+ 
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -2041,6 +2041,7 @@ static void timer_take(int cpu)
+ #define KVM_LOG		4096
+ 
+ extern unsigned long start_vm, end_vm;
++extern unsigned long um_modwin_start, um_modwin_end;
+ static struct { unsigned long start, end, tag; } kvm_log[KVM_LOG];
+ static unsigned long kvm_head;		/* unmaps ever logged */
+ static unsigned long kvm_tags;		/* borrower generations handed out */
+@@ -2318,10 +2319,15 @@ static unsigned long kvm_drop_all(unsign
+ 
+ 	if (is_borrower) {
+ 		syscall(__NR_munmap, start_vm, end_vm - start_vm);
++		if (um_modwin_end)	/* 0073: and the module window */
++			syscall(__NR_munmap, um_modwin_start,
++				um_modwin_end - um_modwin_start);
+ 		return head;
+ 	}
+ 	for (tries = 0; tries < 4; tries++) {
+ 		um_kvm_resync(start_vm, end_vm);
++		if (um_modwin_end)
++			um_kvm_resync(um_modwin_start, um_modwin_end);
+ 		h = __atomic_load_n(&kvm_head, __ATOMIC_ACQUIRE);
+ 		if (h - head < KVM_LOG) {
+ 			for (s = head; s != h; s++)
+diff --git a/arch/um/os-Linux/mem.c b/arch/um/os-Linux/mem.c
+--- a/arch/um/os-Linux/mem.c
++++ b/arch/um/os-Linux/mem.c
+@@ -332,3 +332,25 @@ void __init check_tmpexec(void)
+ 
+ 	close(fd);
+ }
++
++/*
++ * 0073: claim [start, start + len) for the kernel, PROT_NONE and unaccounted,
++ * without replacing anything: 0, or -errno (-EEXIST: the host has something
++ * there). Pages are mapped into it later with MAP_FIXED, as in the rest of
++ * the kernel's region.
++ */
++int os_reserve_range(unsigned long start, unsigned long len)
++{
++	void *p = mmap((void *) start, len, PROT_NONE,
++		       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE |
++		       MAP_FIXED_NOREPLACE, -1, 0);
++
++	if (p == (void *) start)
++		return 0;
++	if (p != MAP_FAILED) {
++		/* a host without MAP_FIXED_NOREPLACE put it elsewhere */
++		munmap(p, len);
++		return -EEXIST;
++	}
++	return -errno;
++}

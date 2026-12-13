@@ -100,4 +100,9 @@ if [ "${KSU:-1}" = lkm ]; then
     "$strip" --strip-debug "$OUT/ksu-$flavor/kernelsu-$fam.ko"
   done
   ls -l "$OUT/ksu-$flavor"
+  # 静态检查（补丁 0073）：每个 kernelsu-*.ko 的每条重定位，在内核给模块的地址上放得下（不启动任何东西）；
+  # 放不下就是手机上的 "overflow in relocation type 275"，宁可编译时就失败
+  if [ "$flavor" = bionic ]; then
+    "$HERE/check-module-reloc.sh" --layout both --ko "$(ls "$OUT"/ksu-bionic/kernelsu-*.ko | tr '\n' ' ')" --kpm ""
+  fi
 fi

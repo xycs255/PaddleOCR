@@ -76,6 +76,19 @@ M0 实测（OnePlus PJZ110，v63）里，慢的几项全是跨进程交接造成
   - seccomp 模式不受影响：客户进程是单独的宿主进程，`task_size` 仍按宿主地址宽度算。
   - 内核搬高后，kallsyms 链接失败过：UML 宿主侧代码的 `__thread` 变量被 nm 当成地址 0x0～0x28 列出来，离 `_text` 超出 32 位偏移表的范围。现在 kallsyms 跳过编码不了的符号（它们本来就不是内核地址）。
 - 安卓 64 位程序本身不要求 39 位地址都可用，`task_size` 是 320 GB 没有影响；ART 要的低 4 GB 在客户区里。
+- **模块窗口（补丁 0073）**：镜像正下方 1 GB，[0x4f_c000_0000, 0x50_0000_0000)，从客户区里划出来（`task_size` 变成 0x4f_c000_0000，仍然按 PUD 对齐），
+  内核模块（kernelsu.ko 等）只放这里。原因：UML 的模块区原来是 vmalloc 区的最低处，也就是 physmem 末尾，离镜像整整一个「客户内存」那么远；
+  arm64 模块加载器用 ADRP（±4 GB）和 PLT（ADRP+ADD+BR，也是 ±4 GB）找内核符号，内存 ≥ 4088 MB 时 `kernelsu.ko` 报
+  `overflow in relocation type 275`、加载失败（mem=3776M 还有 312 MB 余量，mem=10240M / 11776M 的手机日志就是这个）。窗口里任何地址离内核任何符号都不到 1.1 GB，和内存多大无关。
+  窗口是第二段「内核虚拟内存」：借用进程缺页按需补映射、`kvm_drop_all()` 清理时，和 vmalloc 区分开处理（不能合成一段，中间是镜像和 physmem）。
+  **借用进程怎么分辨「客户代码」和「内核代码」**：看 pc，`pc < guest_top` 是客户的，`pc >= guest_top` 是内核的（seccomp 过滤器、SIGSYS / SIGSEGV / SIGILL 入口、exec 时 `munmap(NULL, guest_top)` 都用它）。
+  模块代码在窗口里，比镜像低，所以 `guest_top` 不能再是 `__binary_start`，而是窗口起点（也就是新的 `TASK_SIZE`）：`cohost_guest_top()`，
+  `cohost_setup_entries()` 和 cohost_test 的所有调用都用它。否则内核里调用 KSU 钩子（函数指针进 kernelsu.ko）时，模块页在这个借用进程里还没映射，缺页会被当成客户缺页，客户进程莫名 SIGSEGV。
+  以后任何「内核地址 / 客户地址」的判断，都要用 `cohost_guest_top()` 或 `TASK_SIZE`，不要用 `__binary_start`。cohost_test 里有一项（`0073:` 行）：在窗口里放一小段代码，每次客户进内核都从借用进程里调它，每 16 次先把它的页 munmap 掉，让取指和读数据重新缺页。
+  经典布局（安全模式，不带 `cohost_layout=1`）：内存 > 4000 MB 时同样建窗口，但不动 `task_size`（那里客户在别的进程里，内核进程只有镜像、physmem、vmalloc）；
+  内存 ≤ 4000 MB 时不建，行为和以前完全一样。宿主不让预留这 1 GB 时回到老行为并在开机时警告。
+  静态检查：`android/kernel/check-module-reloc.sh`（读已编好的 .ko 和 System.map，不启动任何东西；同址、经典两个布局都查，build.sh 用 `--layout both`，补丁前的布局当对照，大内存必须失败）。
+  它只算重定位的算术，不证明内核真的把模块放在那里，也不证明运行时的行为（借用进程里的缺页、钩子调用）：这些只有手机能验。
 
 ## 2. 内核怎么在所有进程里共享
 
