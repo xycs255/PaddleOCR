@@ -49,6 +49,7 @@
 ### 阶段 1：图形
 - GLES 3.0 → 3.2；
 - kgsl 直通原型（设计、里程碑 G0–G6 和 G0 手机探针定义见 [gpu-passthrough.md](gpu-passthrough.md)）。
+  - 覆盖所有安卓版本的分级方案（原生档 / 良好档 / 现状档、版本矩阵、开机能力探测、分阶段计划）见 [gpu-all-versions.md](gpu-all-versions.md)；上面「ROM ≥ 手机系统」的约束在该文档里被拆开重估，尚待 G0C / A14 加载实验验证。
 
 ### 阶段 2：同址内核
 - **M1 门槛**：arm64 上同址入口 getpid 往返 < 1 µs（单线程、不 fork）。已通过（手机实测 26 ns，v62）。
