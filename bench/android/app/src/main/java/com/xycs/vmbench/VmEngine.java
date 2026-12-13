@@ -2062,6 +2062,11 @@ public final class VmEngine {
     return PerfCompare.Rec.fromText(store.prefs().getString("perf." + slot, null));
   }
 
+  /** 界面（实验室页）读某种模式的测速记录：slot = "seccomp" / "cohost" / "partial"；只读，没有记录返回 null */
+  PerfCompare.Rec perfRec(String slot) {
+    return loadRec(slot);
+  }
+
   private void saveRec(String slot, PerfCompare.Rec r) {
     store.prefs().edit().putString("perf." + slot, r.toText()).apply();
     VmConfig c = current;

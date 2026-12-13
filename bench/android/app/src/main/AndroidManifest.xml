@@ -14,7 +14,7 @@
     android:label="虚拟安卓"
     android:extractNativeLibs="true"
     android:largeHeap="true"
-    android:theme="@android:style/Theme.Material.Light.NoActionBar">
+    android:theme="@style/Theme.VmBench">
     <!-- 虚拟机管理器（v83 起只有这一个入口；以前的「虚拟机机制测试」在 开发者选项 → 机制测试） -->
     <activity android:name=".VmActivity" android:exported="true" android:launchMode="singleTask"
       android:windowSoftInputMode="adjustResize"

@@ -1,0 +1,205 @@
+package com.xycs.vmbench
+
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableIntState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+// 这台的「设置」（S13）：名字 / 系统 / 开关、硬件、引擎入口、数据（复制 / 恢复出厂 / 删除）。
+// 开着时只能改名字和开关，硬件和系统关机后再改。c 的字段是普通变量，改完用 rev 通知界面重画。
+
+@Composable
+fun VmSettingsScreen(c: VmConfig) {
+  val p = LocalPal.current
+  // 开着没有：只在它变了才重画读它的地方（不在页面根上直接读 tick）
+  val running by remember(c.id) { derivedStateOf { AppState.tick; engine.isRunning(c) } }
+  val rev = remember { mutableIntStateOf(0) }
+  // 删除能释放多少：后台数（稀疏的 /data 要逐个 stat），数完才显示
+  val freed by produceState<Long?>(null, c.id, running) {
+    value = null
+    if (!running) value = withContext(Dispatchers.IO) { VmStore.usedBytes(c.dir) }
+  }
+  AppPage(header = {
+    BackHeader(run { rev.intValue; c.name }, trailing = {
+      CircleIconButton(Ic.MoreV, "更多操作", { moreMenu(c) { rev.intValue++ } })
+    })
+  }) {
+    item("tabs") { VmTabs(c, VmTab.Settings) }
+    // 开着时的锁定提示
+    item("lock") {
+      if (running) Callout("开着时只能改名字和开关；\n硬件和系统关机后再改", Tone.Warn, Ic.Lock, CalloutStyle.Box, modifier = Modifier.padding(top = 10.dp).semantics { liveRegion = LiveRegionMode.Polite })
+    }
+
+    item("basic-label") { SectionLabel("基本") }
+    item("basic") {
+      rev.intValue
+      ListGroup {
+        ListRow("名字", value = c.name, chevron = true, onClick = { renameVm(c) { rev.intValue++ } })
+        ListRow(
+          "系统",
+          sub = if (c.isGsi() && store.gsiOf(c) == null) "它用的导入系统已经删了，换一个" else null,
+          value = store.systemName(c),
+          trailing = if (running) ({ AppIcon(Ic.Lock, "关机后可换", p.text3, 16.dp) }) else null,
+          chevron = !running,
+          onClick = { chooseSystem(c) { rev.intValue++ } },
+        )
+        ToggleRow("打开 App 时自动开机", "同时只能有一台设这个", c.autoBoot, {
+          store.setAutoBoot(c, it)
+          rev.intValue++
+        })
+        ToggleRow("开机完成后进入画面", null, c.autoEnter, { saveCfg(c, rev) { c.autoEnter = it } })
+        ToggleRow("上网", if (running) "通过手机上网；下次开机生效" else null, c.net, { saveCfg(c, rev) { c.net = it } }, divider = false)
+      }
+    }
+
+    item("hw-label") { SectionLabel(
+        "硬件", hint = if (running) "关机后可改" else null,
+        trailing = if (running) ({ Spacer(Modifier.width(4.dp)); AppIcon(Ic.Lock, null, p.text3, 12.dp) }) else null,
+      ) }
+    item("hw") {
+      rev.intValue
+      HardwareCard(
+        c.cpus, c.memMb, c.res, c.dpi, !running,
+        onCpus = { v -> if (c.cpus != v) saveCfg(c, rev) { c.cpus = v } },
+        onMem = { v -> if (c.memMb != v) saveCfg(c, rev) { c.memMb = v } },
+        onRes = { v -> if (c.res != v) saveCfg(c, rev) { c.res = v } },
+        onDpi = { v -> if (c.dpi != v) saveCfg(c, rev) { c.dpi = v } },
+        lockedHint = false,
+      )
+    }
+
+    // 引擎与性能入口
+    item("engine") {
+      AppCard(
+        modifier = Modifier.padding(top = 12.dp), radius = Dim.R24,
+        padding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
+        onClick = { AppState.go(Route.Engine(c.id)) },
+      ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          IconTile(Ic.Bolt, Tone.Accent, 44.dp, 14.dp)
+          Spacer(Modifier.width(14.dp))
+          Column(Modifier.weight(1f)) {
+            T("引擎与性能", 15, p.text, FontWeight.SemiBold)
+            EngineSub()
+          }
+          Spacer(Modifier.width(8.dp))
+          AppIcon(Ic.Chevron, null, p.text3, 18.dp)
+        }
+      }
+    }
+
+    item("data-label") { SectionLabel("数据") }
+    item("data") {
+      ListGroup {
+        ListRow(
+          "复制一台", value = if (running) "关机后可用" else null, chevron = !running, enabled = !running,
+          onClick = { cloneVmFlow(c) },
+        )
+        ListRow(
+          "恢复出厂", value = if (running) "关机后可用" else "清空 /data", danger = true, enabled = !running,
+          onClick = { factoryResetConfirm(c) },
+        )
+        ListRow(
+          "删除这台", danger = true, enabled = !running, divider = false,
+          trailing = {
+            val f = freed
+            if (running) T("关机后可用", 13, p.text2, maxLines = 1)
+            else if (f == null) T("计算中…", 13, p.text2, maxLines = 1)
+            else T("释放 " + VmStore.sizeText(f), 13, p.text2, mono = true, maxLines = 1)
+          },
+          onClick = { deleteVmConfirm(c) },
+        )
+      }
+    }
+  }
+}
+
+/** 改一项配置并存盘；rev 加一让界面重画 */
+private fun saveCfg(c: VmConfig, rev: MutableIntState, f: () -> Unit) {
+  f()
+  c.save()
+  rev.intValue++
+}
+
+/** 入口卡上的那行小字：自己读 tick（运行方式、开机状态变了就跟着变） */
+@Composable
+private fun EngineSub() {
+  val p = LocalPal.current
+  AppState.tick
+  T(engineSub(), 12, p.text2, lineHeight = 17, modifier = Modifier.padding(top = 2.dp))
+}
+
+/** 「引擎与性能」入口的说明：现在选的运行方式 · 兼容图形（· 下次开机生效） */
+private fun engineSub(): String {
+  val mode = if (engine.runMode() == 1) "快速模式" else "安全模式"
+  return mode + " · 兼容图形" + if (engine.runModeStale()) " · 下次开机生效" else ""
+}
+
+/** 顶栏的「更多操作」 */
+private fun moreMenu(c: VmConfig, onDone: () -> Unit) {
+  AppState.choose("更多操作", listOf("重命名", "引擎与性能", "删除这台"), -1) { i ->
+    when (i) {
+      0 -> renameVm(c, onDone)
+      1 -> AppState.go(Route.Engine(c.id))
+      else -> deleteVmConfirm(c)
+    }
+  }
+}
+
+/** 换系统：原版 + 导入的系统 + 「导入新的 GSI…」；开着不让换，换了要清 /data（switchSystemConfirm 里确认） */
+private fun chooseSystem(c: VmConfig, onDone: () -> Unit) {
+  if (engine.isRunning(c)) {
+    AppState.host.toast("开着时不能换系统，先关机")
+    return
+  }
+  val gsis = store.gsis()
+  val keys = listOf(VmConfig.STOCK) + gsis.map { VmConfig.gsi(it.id()) }
+  val names = listOf("Android 14 原版") + gsis.map { it.title() } + (if (engine.importingSys) "正在导入……" else "导入新的 GSI…")
+  val gone = c.isGsi() && store.gsiOf(c) == null
+  AppState.choose("系统", names, if (gone) -1 else keys.indexOf(c.system)) { i ->
+    if (i < keys.size) switchSystemConfirm(c, keys[i], onDone)
+    else if (!engine.importingSys) importGsi { switchSystemConfirm(c, VmConfig.gsi(it), onDone) }
+  }
+}
+
+/** 复制一台：问个名字，然后走新建的「创建」流程（草稿里记着从哪台复制），和新建页里选「复制一台」一样 */
+private fun cloneVmFlow(c: VmConfig) {
+  if (engine.isRunning(c)) {
+    AppState.host.toast("先关机再复制")
+    return
+  }
+  if (engine.job != null || engine.importingSys) {
+    AppState.host.toast("正在忙，等做完再复制")
+    return
+  }
+  val def = store.freeName(c.name + " 副本")
+  AppState.dialog = DialogSpec(
+    "复制一台", "新的一台和「${c.name}」一样：系统、设置、装好的 App 和数据都带着；要一点时间。",
+    "复制", input = def, inputHint = "虚拟手机",
+    onConfirm = { s ->
+      val d = AppState.draft
+      d.reset(store)
+      d.cloneFrom = c.id
+      d.name = s.trim().take(24).ifBlank { def }
+      Setup.begin(false)
+    },
+  )
+}

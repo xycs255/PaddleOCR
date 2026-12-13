@@ -27,7 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 
 /**
- * 虚拟机管理器（v83 起的唯一入口）：虚拟手机列表、新建、详情、画面、设置。界面是 Compose + miuix，
+ * 虚拟机管理器（v83 起的唯一入口）：虚拟手机列表、新建、详情、画面、设置。界面是 Compose（新样稿），
  * 运行虚拟机的部分在 {@link VmEngine}。
  */
 class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
@@ -46,6 +46,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     super.onCreate(state)
     engine = VmEngine.get(this)
     AppState.host = this
+    AppState.loadTheme(engine.store.prefs().getInt("theme", 0))
     engine.addListener(this)
     if (state == null) startRoute(intent)
     setContent { Root() }
@@ -59,6 +60,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     when {
       boot != null -> store.find(boot)?.let { c ->
         AppState.reset(Route.Detail(c.id))
+        AppState.autoEnterOnce = null
         engine.start(c)
       }
       store.list().isEmpty() && !engine.running() -> AppState.reset(Route.Welcome)
@@ -66,6 +68,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
       else -> store.autoBootVm()?.let { c ->
         if (engine.cannotStart(c) == null && !engine.needsRelaunch(c)) {
           AppState.reset(Route.Detail(c.id))
+          AppState.autoEnterOnce = null
           engine.start(c)
         }
       }
@@ -79,8 +82,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
 
   @Composable
   private fun Root() {
-    val theme = engine.store.prefs().getInt("theme", 0).let { AppState.tick; engine.store.prefs().getInt("theme", 0) }
-    val dark = when (theme) {
+    val dark = when (AppState.theme) {
       1 -> false
       2 -> true
       else -> isSystemInDarkTheme()
@@ -94,7 +96,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
       }
     }
     AppTheme(dark) {
-      // 最外层的 Scaffold 放弹窗（miuix 的弹窗要有它）
+      // 外面这层 miuix 的 Scaffold 只给还没换掉的旧页面（下拉、弹出层要有它）；新页面和弹窗都不用，旧页面全换掉后可以去掉
       top.yukonga.miuix.kmp.basic.Scaffold(containerColor = LocalPal.current.bg) {
         BackHandler(enabled = AppState.stack.size > 1) { AppState.back() }
         Pages()
@@ -122,7 +124,10 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     VmService.update(this)
     if (engine.store.prefs().getBoolean("notifyBoot", true)) VmService.notifyBooted(this, c)
     val top = AppState.top
-    if (c.autoEnter && (top == Route.Detail(c.id) || top == Route.Preparing)) AppState.reset(Route.Detail(c.id), Route.Screen(c.id))
+    // 开机中页的「开好后自动进入画面」只管这一次；没碰过就用这台自己的设置
+    val enter = AppState.autoEnterOnce ?: c.autoEnter
+    AppState.autoEnterOnce = null
+    if (enter && (top == Route.Detail(c.id) || top == Route.Preparing)) AppState.reset(Route.Detail(c.id), Route.Screen(c.id))
   }
 
   /** 虚拟机开着时手机的音量键给虚拟机（调虚拟机音量；开机时连按三下音量下 = KernelSU 安全模式） */

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <!-- 深色：窗口底色 = 样稿深色页面底色，冷启动不闪白 -->
+  <style name="Theme.VmBench" parent="android:Theme.Material.NoActionBar">
+    <item name="android:windowBackground">#0B0C0F</item>
+  </style>
+</resources>

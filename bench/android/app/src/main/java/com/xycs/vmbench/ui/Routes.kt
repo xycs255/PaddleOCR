@@ -1,0 +1,37 @@
+package com.xycs.vmbench
+
+import androidx.compose.runtime.Composable
+
+/**
+ * 路由表：栈顶的 Route → 那一页的入口。各页的入口签名是固定的，页面自己的文件里只改入口里面的内容。
+ * 只组合这一页（见 Shell.kt 的 Pages）。
+ */
+@Composable
+fun RouteHost(r: Route) {
+  when (r) {
+    Route.Home -> HomeScreen()
+    Route.Library -> LibraryScreen()
+    Route.Lab -> LabScreen()
+    Route.AppSettings -> AppSettingsScreen()
+    Route.Welcome -> WelcomeScreen()
+    Route.Preparing -> CreatingScreen()
+    Route.NewSystem -> NewVmScreen()
+    Route.NewHardware -> NewVmHardwareScreen()
+    is Route.Detail -> withVm(r.id) { DetailScreen(it) }
+    is Route.Screen -> withVm(r.id) { VmScreenRoute(it) }
+    is Route.VmSettings -> withVm(r.id) { VmSettingsScreen(it) }
+    is Route.Engine -> withVm(r.id) { EngineScreen(it) }
+    is Route.Ksu -> withVm(r.id) { RootScreen(it) }
+    is Route.Snapshots -> withVm(r.id) { SnapshotsScreen(it) }
+    is Route.Transfer -> withVm(r.id) { TransferScreen(it) }
+    is Route.Floating -> withVm(r.id) { FloatingScreen(it) }
+    is Route.Log -> withVm(r.id) { LogsScreen(it) }
+    is Route.LogFile -> withVm(r.id) { LogFileScreen(it, r.path) }
+    Route.ImportGsi -> ImportGsiScreen()
+    Route.Kernel -> KernelScreen()
+    Route.Storage -> StorageScreen()
+    Route.Developer -> DeveloperScreen()
+    Route.Bench -> BenchScreen()
+    Route.Help -> HelpScreen()
+  }
+}

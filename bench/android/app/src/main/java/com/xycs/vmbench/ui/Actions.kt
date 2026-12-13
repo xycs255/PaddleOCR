@@ -1,0 +1,341 @@
+@file:JvmName("PagesKt") // 引擎（Java）按这个类名调 phantomLimitOff，保持不变
+
+package com.xycs.vmbench
+
+import android.view.SurfaceView
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import java.io.File
+import java.io.RandomAccessFile
+import java.lang.ref.WeakReference
+import java.util.Locale
+
+// 各页共用的动作（开机 / 关机 / 导入 / 截图 / 日志导出 / 这台的改名删除…）。从旧页面原样搬来，只把 private 改成公开。
+
+// ---------------- 开机 / 关机 / 状态文字 ----------------
+
+
+/** 开机：检查能不能开、要不要重开 App（换了分辨率 / 渲染方式），然后进详情页看开机过程 */
+fun startVm(c: VmConfig, openDetail: Boolean = true) {
+  val why = engine.cannotStart(c)
+  if (why != null) {
+    AppState.host.toast(why)
+    return
+  }
+  if (engine.needsRelaunch(c) || engine.gfxModeStale()) {
+    AppState.confirm("要重开 App",
+      "画面的分辨率（或渲染方式）在 App 打开期间定死了，这台和刚才开过的不一样。重开 App 后自动开这台。", "重开并开机") {
+      AppState.host.relaunch(c.id)
+    }
+    return
+  }
+  AppState.autoEnterOnce = null  // 「开好后自动进入画面」只管这一次开机，上次没用掉的不带过来
+  engine.start(c)
+  if (openDetail && AppState.top != Route.Detail(c.id)) AppState.go(Route.Detail(c.id))
+}
+
+fun stopVm(c: VmConfig) {
+  if (engine.shuttingDown) {
+    AppState.confirm("强制停止？", "相当于拔电源，没保存的数据会丢，/data 一般不会坏。", "强制停止", danger = true) { engine.forceStop() }
+    return
+  }
+  AppState.confirm("关机「${c.name}」？", "让安卓自己关机（30 秒没关掉就直接停）。", "关机") { engine.shutdown() }
+}
+
+fun uptime(): String {
+  val s = if (engine.startedAt > 0) (android.os.SystemClock.elapsedRealtime() - engine.startedAt) / 1000 else 0
+  return if (s >= 3600) String.format(Locale.ROOT, "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
+  else String.format(Locale.ROOT, "%d:%02d", s / 60, s % 60)
+}
+
+fun ago(t: Long): String {
+  if (t <= 0) return "还没开过机"
+  val m = (System.currentTimeMillis() - t) / 60000
+  return when {
+    m < 1 -> "刚刚开过"
+    m < 60 -> "$m 分钟前开过"
+    m < 60 * 24 -> "${m / 60} 小时前开过"
+    else -> "${m / 60 / 24} 天前开过"
+  }
+}
+
+/** 状态一行：运行中 · 12:03 / 启动中 第 3/9 步 / 已关机 */
+fun stateText(c: VmConfig): String = when {
+  engine.isRunning(c) && engine.shuttingDown -> "正在关机……"
+  engine.isRunning(c) && engine.booted() -> "运行中 · ${uptime()}"
+  engine.isRunning(c) -> "启动中 · 第 ${engine.stage + 1}/${VmEngine.STAGES.size} 步 ${VmEngine.STAGES[engine.stage][1]}"
+  engine.current?.id == c.id && engine.level == VmEngine.ERR -> engine.status
+  else -> "已关机 · " + ago(c.lastRun)
+}
+
+/** 下载 / 导入的进度文字 */
+fun dlText(): String {
+  val e = engine
+  val pct = if (e.dlTotal > 0) e.dlDone * 100 / e.dlTotal else 0
+  val secs = (android.os.SystemClock.elapsedRealtime() - e.dlStartedAt) / 1000.0
+  val speed = if (e.dlWhat == "下载" && secs > 1) String.format(Locale.ROOT, " · %.1f MB/s", e.dlDone / 1048576.0 / secs) else ""
+  return "${e.dlWhat} $pct%（${VmStore.sizeText(e.dlDone)} / ${VmStore.sizeText(e.dlTotal)}）$speed"
+}
+
+fun newVm() {
+  AppState.draft.reset(store)
+  AppState.go(Route.NewSystem)
+}
+
+// ---------------- 手机状态 ----------------
+
+/** 欢迎页默认的配置：原版 Android 14、6 核、自动内存、720×1280、官方 KernelSU */
+fun defaultDraft() {
+  val d = AppState.draft
+  d.reset(store)
+  d.name = "我的虚拟手机"
+  d.cpus = minOf(6, VmStore.maxCpus())
+  d.memMb = VmStore.autoMemMb(store.totalRamMb()).toInt()
+}
+
+/** SystemProperties.get 的反射句柄：查一次留着（界面每次重组都会问，别每次 Class.forName） */
+private val sysPropGet: java.lang.reflect.Method? by lazy {
+  try {
+    Class.forName("android.os.SystemProperties").getMethod("get", String::class.java)
+  } catch (e: Exception) {
+    null
+  }
+}
+
+fun phantomLimitOff(): Boolean? {
+  // 安卓 14「停用子进程限制」= 特性开关 settings_enable_monitor_phantom_procs 设成 false
+  val v = try {
+    sysPropGet!!.invoke(null, "persist.sys.fflag.override.settings_enable_monitor_phantom_procs") as String
+  } catch (e: Exception) {
+    ""
+  }
+  return when (v) {
+    "false" -> true
+    "true" -> false
+    else -> null
+  }
+}
+
+fun onWifi(): Boolean = try {
+  val cm = store.ctx.getSystemService(android.net.ConnectivityManager::class.java)
+  cm?.getNetworkCapabilities(cm.activeNetwork)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
+} catch (e: Exception) {  // 只是个提示，查不到就当没连
+  false
+}
+
+val CPU_CHOICES = listOf(2, 4, 6, 8)
+
+// ---------------- 往虚拟机里送东西 / 截图 ----------------
+
+/** 正在显示画面的 SurfaceView（截图用） */
+var liveScreen: WeakReference<SurfaceView>? = null
+
+fun screenshot() = AppState.host.screenshot(liveScreen?.get())
+
+/** 手机上选一个文件放进虚拟机的 Download（经共享目录 /mnt/vmshare） */
+fun sendFileToVm() {
+  if (!engine.booted()) {
+    AppState.host.toast("等安卓启动完成")
+    return
+  }
+  AppState.host.pick(arrayOf("*/*")) { uri ->
+    val name = engine.displayName(uri).replace(Regex("[^\\w.\\-\\u4e00-\\u9fa5]"), "_")
+    engine.runJob("拷文件", {
+      val f = File(engine.shareDir(), name)
+      store.ctx.contentResolver.openInputStream(uri).use { i -> f.outputStream().use { o -> i!!.copyTo(o) } }
+      f.setReadable(true, false)
+    }) {
+      engine.send("su 0 sh -c 'mkdir -p /mnt/vmshare; grep -q \" /mnt/vmshare hostfs \" /proc/mounts || mount -t hostfs none /mnt/vmshare; " +
+        "cp \"/mnt/vmshare/$name\" /sdcard/Download/ && rm -f \"/mnt/vmshare/$name\" && echo 已放进 Download：$name'")
+      AppState.host.toast("已放进虚拟机的 Download：$name")
+    }
+  }
+}
+
+fun importApk() {
+  if (!engine.booted()) {
+    AppState.host.toast("等安卓启动完成再导入")
+    return
+  }
+  AppState.host.pick(arrayOf("application/vnd.android.package-archive", "application/octet-stream")) { uri ->
+    engine.importApk(uri, null)
+  }
+}
+
+fun typeText() {
+  AppState.ask("输入文字", "", "要输入的文字", "发到虚拟机里当前的输入框（只支持英文、数字和符号；中文请在虚拟机里用输入法）") { s ->
+    if (s.isNotEmpty()) {
+      val esc = s.replace("'", "'\\''").replace(" ", "%s")
+      engine.send("input text '$esc'")
+    }
+  }
+}
+
+fun ksuState(c: VmConfig): String {
+  val e = engine
+  if (e.isRunning(c) && e.booted()) return when (e.ksuLoaded) {
+    true -> "工作中"
+    false -> "没加载"
+    null -> "检测中"
+  }
+  val fam = BootLoader.patchedFamily(c.dir)
+  return if (fam != null) "已装 " + VmStore.rootName(fam).replace("官方 ", "") else "没装"
+}
+
+// ---------------- 日志：读、做摘要、存文件 ----------------
+
+/** 读文件最后 maxBytes 字节，按行 */
+fun tailLines(f: File, maxBytes: Long = 400_000): List<String> {
+  if (!f.exists()) return emptyList()
+  return try {
+    RandomAccessFile(f, "r").use { r ->
+      val from = maxOf(0, r.length() - maxBytes)
+      val b = ByteArray((r.length() - from).toInt())
+      r.seek(from)
+      r.readFully(b)
+      String(b, Charsets.UTF_8).split('\n')
+    }
+  } catch (e: Exception) {
+    listOf("（读不了：${e.message}）")
+  }
+}
+
+/** 日志的后台活（做摘要、存文件）正在跑：按钮先变灰，免得连点 */
+var logBusy by mutableStateOf(false)
+  private set
+
+/** 在后台线程做 work，做完回界面线程调 done；出错就提示 */
+fun <T> logJob(work: () -> T, done: (T) -> Unit) {
+  if (logBusy) return
+  logBusy = true
+  Thread({
+    var r: Result<T>
+    try {
+      r = Result.success(work())
+    } catch (e: Throwable) {
+      r = Result.failure(e)
+    }
+    android.os.Handler(android.os.Looper.getMainLooper()).post {
+      logBusy = false
+      r.onSuccess(done).onFailure { AppState.host.toast("没做成：${it.message ?: it.javaClass.simpleName}") }
+    }
+  }, "log-job").start()
+}
+
+private fun stamp() = java.text.SimpleDateFormat("MMdd-HHmm", Locale.ROOT).format(java.util.Date())
+
+/** 「摘要 + 分隔线 + 完整日志（最后约 40MB）」存到 Download（在后台线程调），返回文件的 Uri */
+fun saveLogFile(c: VmConfig): Pair<android.net.Uri?, String> {
+  val name = "vm-日志-${c.id}-${stamp()}.txt"
+  val digest = engine.digestNow(c)
+  val uri = AppState.host.saveFile(name) { o ->
+    o.write(digest.toByteArray(Charsets.UTF_8))
+    o.write("\n\n==================== 以下是完整日志 ====================\n\n".toByteArray(Charsets.UTF_8))
+    engine.writeFullLog(c, o)
+  }
+  return uri to name
+}
+
+/** 复制诊断摘要（短、要紧的都在）到剪贴板；后台做 */
+fun copyDigest(c: VmConfig) = logJob({ engine.digestNow(c) }) { AppState.host.copy(it) }
+
+/** 分享日志文字（这台是当前台就分享控制台日志，否则分享上次开机日志的末尾）；后台做 */
+fun shareDigest(c: VmConfig) {
+  val mine = engine.current?.id == c.id
+  logJob({ if (mine) engine.exportLog() else tailLines(File(c.logs(), "last.log")).takeLast(6000).joinToString("\n") }) {
+    AppState.host.share(it, "分享日志")
+  }
+}
+
+/** 摘要 + 完整日志存成手机 Download 里的文件 */
+fun saveDigestFile(c: VmConfig) =
+  logJob({ saveLogFile(c) }) { (uri, name) -> if (uri != null) AppState.host.toast("已存到 Download：$name") }
+
+/** 摘要 + 完整日志存成文件后用系统分享发出去 */
+fun shareDigestFile(c: VmConfig) =
+  logJob({ saveLogFile(c) }) { (uri, _) -> if (uri != null) AppState.host.shareFile(uri, "分享日志文件") }
+
+// ---------------- 这台虚拟手机：改名、删除、恢复出厂、换系统 ----------------
+
+/** 改名（弹输入框，≤ 24 字）；改完回调 onDone */
+fun renameVm(c: VmConfig, onDone: () -> Unit = {}) {
+  AppState.ask("名字", c.name, "虚拟手机") { s ->
+    if (s.isNotBlank()) {
+      c.name = s.trim().take(24)
+      c.save()
+      onDone()
+    }
+  }
+}
+
+/** 删除这台（先确认）；开着的不让删。删完回首页 */
+fun deleteVmConfirm(c: VmConfig) {
+  if (engine.isRunning(c)) {
+    AppState.host.toast("先关机再删除")
+    return
+  }
+  if (engine.busy && engine.current?.id == c.id) {  // 点了开机、进程还没起来
+    AppState.host.toast("正在准备开机，稍后再删除")
+    return
+  }
+  AppState.confirm("删除「${c.name}」？", "这台的 /data、设置和日志全删掉，不能恢复。系统镜像留着。", "删除", danger = true) {
+    store.delete(c)
+    AppState.reset()
+  }
+}
+
+/** 恢复出厂（先确认）：清空 /data，系统和设置保留；开着的不让做 */
+fun factoryResetConfirm(c: VmConfig) {
+  if (engine.isRunning(c)) {
+    AppState.host.toast("先关机再恢复出厂")
+    return
+  }
+  AppState.confirm("恢复出厂「${c.name}」？", "清空 /data，装的 App 和数据都没了，系统和设置保留。", "恢复出厂", danger = true) {
+    engine.runJob("恢复出厂", { store.factoryReset(c) }) { AppState.host.toast("已恢复出厂") }
+  }
+}
+
+/** 换系统（先确认，会清空 /data）：want = VmConfig.STOCK 或 VmConfig.gsi(id)；换完回调 onDone */
+fun switchSystemConfirm(c: VmConfig, want: String, onDone: () -> Unit = {}) {
+  if (want == c.system) return
+  if (engine.isRunning(c)) {
+    AppState.host.toast("开着时不能换系统，先关机")
+    return
+  }
+  AppState.confirm("换系统？", "要清空这台的 /data（装的 App 和数据都没了）。", "清空并换", danger = true) {
+    if (engine.isRunning(c)) {
+      AppState.host.toast("开着时不能换系统，先关机")
+      return@confirm
+    }
+    engine.runJob("换系统", {
+      c.system = want
+      c.save()
+      store.factoryReset(c)
+    }) { onDone() }
+  }
+}
+
+// ---------------- 运行方式 ----------------
+
+/** 选运行方式（0 安全模式 / 1 快速模式）：全局的，所有虚拟手机共用，下次开机生效；警告条见 PhantomLimitCallout */
+fun setRunModeUi(mode: Int) {
+  engine.setRunMode(mode)
+  AppState.refresh()
+}
+
+// ---------------- 导入 GSI ----------------
+
+/**
+ * 导入 GSI 的交接：调用方（新建页、这台的设置）先 importGsi{ id -> … }，再由「导入 GSI」页选文件导入，
+ * 导入成功后那一页调 GsiImportFlow.onDone?.invoke(新系统的编号)；从系统库进去的没有回调（null）。
+ */
+object GsiImportFlow {
+  var onDone: ((String) -> Unit)? = null
+}
+
+/** 去「导入 GSI」页；导入成功后回调新系统的编号 */
+fun importGsi(done: (String) -> Unit) {
+  GsiImportFlow.onDone = done
+  AppState.go(Route.ImportGsi)
+}
