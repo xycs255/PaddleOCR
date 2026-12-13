@@ -86,7 +86,7 @@ private fun GfxSection(changed: () -> Unit) {
   }
 }
 
-/** 测试：机制测试、测速、两种模式对比、网络诊断、Settings 复现、同址 M1 / C0 */
+/** 测试：机制测试、测速、两种模式对比、网络诊断、Settings 复现、同址 M1 / C0、GPU 直通 G0 探路 */
 @Composable
 private fun TestSection() {
   val e = engine
@@ -112,9 +112,15 @@ private fun TestSection() {
         if (e.sceneRun()) e.current?.let { AppState.go(Route.Log(it.id)) }
       })
     ListRow("同址模式 M1", if (e.m1Busy) "测着……" else "入口往返耗时（不用开虚拟机）", leading = icon(Ic.Chip),
-      enabled = !e.m1Busy, chevron = true, onClick = { e.m1Run() })
+      enabled = !e.m1Busy && !e.gpuBusy, chevron = true, onClick = { e.m1Run() })
     ListRow("同址模式 C0", "四个未知数的探路测试", leading = icon(Ic.Chip),
-      enabled = !e.m1Busy, chevron = true, divider = false, onClick = { e.c0Run() })
+      enabled = !e.m1Busy && !e.gpuBusy, chevron = true, onClick = { e.c0Run() })
+    ListRow("GPU 直通 G0 探路", if (e.gpuBusy) "测着……约 20 秒" else "不开虚拟机，只读查询手机 GPU 驱动，结果进诊断摘要",
+      leading = icon(Ic.Chip), enabled = e.gpuBlocked() == null, chevron = true, divider = false, onClick = {
+        AppState.confirm("运行 GPU 直通探路？",
+          "会做：读 GPU 驱动信息；向 GPU 驱动申请一块 4 KB 内存和一个 GL 上下文再立刻释放；在本 App 里建一个 GL 环境和一块屏幕大小的图形缓冲再释放；检查系统库能不能读。" +
+            "不会做：提交 GPU 命令、改任何设置、联网、复制或上传系统库。约 20 秒，期间别操作；结果存在 App 私有目录 logs/gpu-probe-*.txt，并出现在诊断摘要里。", "开始") { e.gpuProbeRun() }
+      })
   }
 }
 

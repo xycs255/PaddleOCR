@@ -29,6 +29,37 @@ val buildVmbench =
     commandLine(clang, "-O2", "-Wall", "-Wno-missing-field-initializers", "-fPIE", "-pie", "-s", "-o", out.path, src.path)
   }
 
+// GPU 直通 G0A 探路（docs/gpu-passthrough.md 第 14 节）：子进程探针（可执行文件，同 vmbench 的做法）和进程内探针（JNI 库）。
+// 源文件没有时跳过（onlyIf），Java 侧容忍二进制不存在。这里不加 -Werror：NDK 升级后新警告不该让整个构建挂掉；-Werror 只在 bench/native/check-gpuprobe.sh 里
+fun ndkClang(api: Int): String {
+  val host = if (System.getProperty("os.name").startsWith("Mac")) "darwin-x86_64" else "linux-x86_64"
+  return "$sdkDir/ndk/$ndkVersion/toolchains/llvm/prebuilt/$host/bin/aarch64-linux-android$api-clang"
+}
+
+val buildKgslprobe =
+  tasks.register<Exec>("buildKgslprobe") {
+    val src = rootProject.file("../native/kgslprobe.c")
+    val hdr = rootProject.file("../native/kgsl_uapi_min.h")
+    val out = jniOut.get().file("arm64-v8a/libkgslprobe.so").asFile
+    onlyIf { src.exists() }
+    inputs.files(src, hdr)
+    outputs.file(out)
+    doFirst { out.parentFile.mkdirs() }
+    commandLine(ndkClang(23), "-O2", "-Wall", "-Wextra", "-fPIE", "-pie", "-s", "-o", out.path, src.path)
+  }
+
+val buildGpuprobe =
+  tasks.register<Exec>("buildGpuprobe") {
+    val src = rootProject.file("../native/gpuprobe_jni.c")
+    val hdr = rootProject.file("../native/kgsl_uapi_min.h")
+    val out = jniOut.get().file("arm64-v8a/libgpuprobe.so").asFile
+    onlyIf { src.exists() }
+    inputs.files(src, hdr)
+    outputs.file(out)
+    doFirst { out.parentFile.mkdirs() }
+    commandLine(ndkClang(29), "-O2", "-Wall", "-Wextra", "-shared", "-fPIC", "-fvisibility=hidden", "-s", "-o", out.path, src.path, "-llog", "-ldl")
+  }
+
 android {
   namespace = "com.xycs.vmbench"
   compileSdk = 36
@@ -38,8 +69,8 @@ android {
     applicationId = "com.xycs.vmbench"
     minSdk = 23
     targetSdk = 36
-    versionCode = 112
-    versionName = "112"
+    versionCode = 113
+    versionName = "113"
     ndk { abiFilters += "arm64-v8a" }
   }
 
@@ -77,4 +108,4 @@ dependencies {
   testImplementation("org.robolectric:robolectric:4.16.1")
 }
 
-tasks.named("preBuild") { dependsOn(buildVmbench) }
+tasks.named("preBuild") { dependsOn(buildVmbench, buildKgslprobe, buildGpuprobe) }

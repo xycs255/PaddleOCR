@@ -421,11 +421,11 @@ private fun DevCard() {
     )
     ListRow(
       "同址模式 M1", if (e.m1Busy) "测着……" else "入口往返耗时（不用开虚拟机）", leading = { dev(Ic.Chip) }, chevron = true,
-      dividerInset = 68.dp, minHeight = 60.dp, enabled = !e.m1Busy, onClick = { e.m1Run() },
+      dividerInset = 68.dp, minHeight = 60.dp, enabled = !e.m1Busy && !e.gpuBusy, onClick = { e.m1Run() },
     )
     ListRow(
       "同址模式 C0", "四个未知数的探路测试", leading = { dev(Ic.Chip) }, chevron = true,
-      dividerInset = 68.dp, minHeight = 60.dp, enabled = !e.m1Busy, onClick = { e.c0Run() },
+      dividerInset = 68.dp, minHeight = 60.dp, enabled = !e.m1Busy && !e.gpuBusy, onClick = { e.c0Run() },
     )
     ListRow(
       "更多开发者选项", "同址测试、渲染方式、附加内核参数", leading = { dev(Ic.Code) }, chevron = true,

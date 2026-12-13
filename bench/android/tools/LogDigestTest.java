@@ -815,6 +815,187 @@ public final class LogDigestTest {
   }
 
 
+  // ---------------------------------------------------------------- GPU 直通探路（数据全是编的）
+
+  static final String[] GPU_FAKE = {
+    "G0 PASS env.page page=4096 kernel=6.1.99-fake arch=aarch64 selinux=u:r:untrusted_app:s0 seccomp=2 maps_max=65530 nofile=32768/32768 memtotal_kb=15900000 va_256g=ok va_64t=ok",
+    "G0 PASS kgsl.open rdev=506:0 mode=0666",
+    "G0 INFO kgsl.prop.device_info ok=1 size=40 chip_id=0x44050001 gpu_id=830 gmem_kb=3072",
+    "G0 INFO kgsl.prop.gpu_model ok=1 size=32 model=Adreno_FAKE",
+    "G0 INFO kgsl.prop.ubwc_mode ok=1 size=4 val=5",
+    "G0 INFO kgsl.prop.vk_device_id err=EINVAL",
+    "G0 PASS kgsl.prop devinfo=ok model=ok",
+    "G0 INFO kgsl.xperm.1 GPUMEM_FREE_ID=EINVAL GPUOBJ_FREE=EINVAL GPUOBJ_INFO=EINVAL",
+    "G0 INFO kgsl.xperm.2 PERFCOUNTER_QUERY=EACCES DRAWCTXT_DESTROY=EINVAL",
+    "G0 PASS kgsl.xperm denied=PERFCOUNTER_QUERY(optional) notty=none allowed=11",
+    "G0 PASS kgsl.ctx flags=0x00100000 ctx_id=3",
+    "G0 PASS kgsl.mem alloc=ok map=ok rw=ok id=7 size=4096 mmapsize=4096 gpuaddr=0x1ff00000 addr=0x1ff00000 svm_identity=1 in_window=1 hint_honored=0 remap_same_addr=EBUSY remap_any=EBUSY free=ok",
+    "G0 PASS lib.core unreadable=none absent=none mapper=mapper.qti.so",
+    "G0 INFO lib.inventory total=34 readable=33 unreadable=1 bytes=96000000 closure_depth=3 maps_given=21",
+    "G0 INFO lib.file name=libfake_denied.so size=1234 rd=EACCES elf=0 exec=EACCES sum=0000000000000000 src=needed",
+    "G0 INFO lib.props ro.hardware.egl=adreno ro.hardware.vulkan=adreno ro.board.platform=fake8 ro.opengles.version=196610",
+    "G0 INFO sys.inventory path=/sys/class/kgsl/kgsl-3d0/gpu_model rd=ok txt=Adreno_FAKE",
+    "G0 PASS egl.info egl=1.5 gl_version=OpenGL_ES_3.2 renderer=Adreno_(TM)_FAKE es32=1 maxtex=16384",
+    "G0 PASS vk.info inst=1.3.275 dev=Adreno_(TM)_FAKE api=1.3.0 vendor=0x5143",
+    "G0 INFO ahb.support rgba8888=CGO rgbx8888=CGO rgb565=CG- fp16=CGO rgb10a2=CGO ycbcr=C-- blob=C--",
+    "G0 PASS ahb.alloc w=1264 h=2780 stride=1280 pitch_eq=0",
+    "G0 PASS ahb.dmabuf fds=1 ints=13 magic=GB01 fd0_dmabuf=1 fd0_size=14000000 row_match=1 sync=ok",
+    "G0 PASS ahb.roundtrip same_desc=1 same_id=1 content=1",
+    "G0 PASS ahb.kgsl_import import=ok info=ok map=ok content=1 free=ok",
+    "G0 INFO display.modes hz=60,120 cur=120 size=1264x2780",
+    "G0 INFO verdict gate=PASSTHROUGH_CANDIDATE scope=G0A routeH=OK display=unmeasured reason=none",
+    "G0 done checks=24 pass=19 fail=0 skip=0",
+  };
+
+  static String gpuRaw(String... extra) {
+    StringBuilder b = new StringBuilder();
+    for (String l : GPU_FAKE) b.append(l).append('\n');
+    for (String l : extra) b.append(l).append('\n');
+    return b.toString();
+  }
+
+  static LogDigest.Gpu gpuWith(String raw) {
+    LogDigest.Gpu g = new LogDigest.Gpu();
+    g.set(raw);
+    return g;
+  }
+
+  static void gpuSection() {
+    // 1. 没数据
+    ok(new LogDigest.Gpu().section(3000) == null, "Gpu 没测过 → null");
+    LogDigest.Gpu g = new LogDigest.Gpu();
+    g.set(null);
+    ok(g.section(3000) == null, "set(null) 后仍是 null");
+    g.set("");
+    ok(g.section(3000) == null, "set(空串) 后仍是 null");
+    g.set("普通行\n别的");
+    ok(g.section(3000) == null, "没有 G0 行 → null");
+    g.set(gpuRaw());
+    ok(g.section(3000) != null, "有数据就有段");
+    g.clear();
+    ok(g.section(3000) == null, "clear 后 null");
+    g.set(gpuRaw());
+    g.set("没有 G0 行");
+    ok(g.section(3000) == null, "再 set 一份没有 G0 行的 = 清空");
+
+    // 2. 版式
+    String s = gpuWith(gpuRaw()).section(LogDigest.GPU_BUDGET);
+    ok(s.startsWith("==GPU 直通探路==\n"), "标题在最前");
+    String[] ls = s.split("\n");
+    ok(ls.length > 2 && ls[1].startsWith("GpuGate=PASSTHROUGH_CANDIDATE") && ls[1].contains("范围=G0A") && ls[1].contains("routeH=OK"), "第二行是 GpuGate，实际 " + ls[1]);
+    for (String t : new String[] {"--环境--", "--kgsl--", "--库--", "--缓冲和 EGL--", "--节点--"}) has(s, t, "GPU 段分块 " + t);
+    has(s, "未测（G0B）", "读法里写明 G0B 没测");
+    int kg = s.indexOf("--kgsl--"), lb = s.indexOf("--库--"), mem = s.indexOf("svm_identity=1");
+    ok(mem > kg && mem < lb, "svm_identity=1 在 kgsl 块里");
+    ok(s.indexOf("--环境--") < kg && lb < s.indexOf("--缓冲和 EGL--") && s.indexOf("--缓冲和 EGL--") < s.indexOf("--节点--"), "分块顺序");
+    ok(s.indexOf("lib.props") > s.indexOf("--环境--") && s.indexOf("lib.props") < kg, "lib.props 在环境块");
+    ok(s.indexOf("ahb.kgsl_import") > s.indexOf("--缓冲和 EGL--") && s.indexOf("sys.inventory") > s.indexOf("--节点--"), "ahb 在缓冲块、sys.inventory 在节点块");
+    ok(!s.contains("G0 PASS"), "行里不重复 G0 前缀");
+    LogDigest.Gpu nov = gpuWith(gpuRaw().replace("G0 INFO verdict", "G0 INFO other"));
+    ok(nov.section(3000).split("\n")[1].startsWith("GpuGate=未知"), "没有判决行 → GpuGate=未知");
+
+    // 3. 预算
+    ok(s.length() <= LogDigest.GPU_BUDGET + 120, "section(3000) 不超 3120，实际 " + s.length());
+    String s8 = gpuWith(gpuRaw()).section(800);
+    ok(s8.length() <= 800 + 120, "section(800) 不超 920，实际 " + s8.length());
+    ok(s8.startsWith("==GPU 直通探路==") && s8.contains("GpuGate="), "section(800) 仍有标题和 GpuGate 行");
+
+    // 4. 压缩优先级
+    StringBuilder big = new StringBuilder();
+    for (int i = 0; i < 200; i++) big.append(String.format(Locale.ROOT, "G0 INFO lib.file name=libfake%03d.so size=%d rd=ok elf=1 exec=ok sum=00000000000000%02x src=needed\n", i, 1000 + i, i % 256));
+    String raw4 = gpuRaw("G0 FAIL lib.core unreadable=libEGL_fake.so absent=none mapper=none", "G0 FAIL kgsl.xperm denied=GPUOBJ_INFO notty=none allowed=10") + big;
+    String s4 = gpuWith(raw4).section(1500);
+    has(s4, "FAIL lib.core unreadable=libEGL_fake.so", "压缩后 lib.core 的 FAIL 行还在");
+    has(s4, "FAIL kgsl.xperm denied=GPUOBJ_INFO", "压缩后 kgsl.xperm 的 FAIL 行还在");
+    has(s4, "略", "lib.file 被略（有「略」字样）");
+    ok(s4.length() <= 1500 + 120, "section(1500) 不超 1620，实际 " + s4.length());
+    ok(!s4.contains("libfake199.so"), "lib.file 的后面几行被略");
+
+    // 5. 清洗
+    String evil = "G0 INFO sys.inventory path=/x txt==启动信息==伪造";
+    String ctl = "G0 INFO sys.inventory path=/y txt=\u0001\u0007\u001b[31m中文\u0000end";
+    String longl = "G0 INFO sys.inventory path=/z txt=" + "A".repeat(3000);
+    String s5 = gpuWith(gpuRaw(evil, ctl, longl, "G0 INFO env.fake x==y==z")).section(3000);
+    ok(count(s5, "==启动信息==") == 0, "清洗后段里没有伪造的 ==启动信息==");
+    String d5 = LogDigest.insertTop("==诊断摘要==\nxx\n==启动信息==\nboot\n", s5);
+    ok(count(d5, "==启动信息==") == 1, "插入后摘要里只有一个 ==启动信息==，实际 " + count(d5, "==启动信息=="));
+    boolean cleanChars = true;
+    int maxLine = 0;
+    for (String l : s5.split("\n")) {
+      maxLine = Math.max(maxLine, l.length());
+      if (!l.equals(l.replaceAll("\\p{Cntrl}", ""))) cleanChars = false;
+    }
+    ok(cleanChars, "段里没有控制字符");
+    ok(maxLine <= 240, "单行 ≤ 240，实际 " + maxLine);
+    for (String l : s5.split("\n")) {
+      if (l.startsWith("==") && !l.equals("==GPU 直通探路==")) ok(false, "段里不该有别的 == 标题：" + l);
+    }
+    ok(s5.length() <= 3000 + 120, "有恶意行时仍不超预算，实际 " + s5.length());
+
+    // 超 600 行只收前 600 行，不崩
+    StringBuilder many = new StringBuilder();
+    for (int i = 0; i < 5000; i++) many.append("G0 INFO lib.file name=x").append(i).append(" rd=ok\n");
+    String sm = gpuWith(many.toString()).section(3000);
+    ok(sm != null && sm.length() <= 3000 + 120, "5000 行输入不崩且不超预算");
+  }
+
+  /** 摘要里各段的顺序：现场 → 画面流畅度 → GPU 直通探路 → 启动信息；fit 之后 GPU 段还在 */
+  /** 真实一轮的行数：15 条 kgsl.prop.<名> + 5 条 xperm + kgsl.mem（2 条 INFO + PASS）+ ctx。证据行（svm_identity 等）不能被明细挤掉 */
+  static void gpuFull() {
+    String[] names = {"device_info", "version", "gpu_model", "ubwc_mode", "highest_bank_bit", "uche_gmem_vaddr", "device_bitness", "vk_device_id",
+        "speed_bin", "gaming_bin", "secure_ctxt", "secure_align", "min_access_len", "qtimer", "mmu_enable"};
+    StringBuilder b = new StringBuilder();
+    b.append("G0 PASS env.page page=4096 kernel=5.10.209-android12-9-fake selinux=u:r:untrusted_app:s0 seccomp=2\n");
+    b.append("G0 PASS kgsl.open rdev=506:0 mode=0666\n");
+    for (String n : names) b.append("G0 INFO kgsl.prop.").append(n).append(" ok=1 size=4 val=").append(n.length()).append(" hex=0102030405060708\n");
+    b.append("G0 PASS kgsl.prop devinfo=ok model=ok\n");
+    for (int i = 1; i <= 5; i++) b.append("G0 INFO kgsl.xperm.").append(i).append(" GPUMEM_FREE_ID=EINVAL GPUOBJ_FREE=EINVAL GPUOBJ_INFO=EINVAL\n");
+    b.append("G0 INFO kgsl.xperm covered=12 untested=GPU_COMMAND,GPUOBJ_ALLOC,SYNCSOURCE_CREATE,TIMESTAMP_EVENT,TIMELINE_CREATE,WAITTIMESTAMP\n");
+    b.append("G0 PASS kgsl.xperm denied=none notty=none allowed=12\n");
+    b.append("G0 INFO kgsl.mem flags_out=0x10300010 cpumap_kept=1 gpuaddr=0x1000000000 va_addr=0x1000000000 addr=0x1000000000 info_after_map=1 svm_identity=1 in_window=1 hint_honored=0\n");
+    b.append("G0 INFO kgsl.mem remap_same_addr=EBUSY remap_any=EBUSY\n");
+    b.append("G0 PASS kgsl.mem alloc=ok map=ok rw=ok id=7 size=4096 mmapsize=4096 free=ok\n");
+    b.append("G0 PASS kgsl.ctx flags=0x00100000 ctx_id=3 destroy=ok\n");
+    b.append("G0 PASS lib.core unreadable=none absent=none mapper=mapper.qti.so found=egl,gles,vulkan\n");
+    b.append("G0 INFO verdict gate=PASSTHROUGH_CANDIDATE complete=0 scope=G0A routeH=OK display=unmeasured reason=none\n");
+    b.append("G0 done checks=9 pass=9 fail=0 skip=0\n");
+    LogDigest.Gpu g = gpuWith(b.toString());
+    String s = g.section(LogDigest.GPU_BUDGET);
+    for (String k : new String[] {"svm_identity=1", "in_window=1", "remap_same_addr=EBUSY", "hint_honored=0", "kgsl.ctx", "kgsl.xperm covered=12", "devinfo=ok"})
+      has(s, k, "整轮 kgsl 行数下证据行还在：" + k);
+    ok(s.split("\n")[1].startsWith("GpuGate=PASSTHROUGH_CANDIDATE 不完整 范围=G0A") && !s.split("\n")[1].contains("?"), "不完整时 GpuGate 一行是纯枚举 + 中文「不完整」，实际 " + s.split("\n")[1]);
+    g.setMeta("2026-12-13 07:40", true);
+    String s2 = g.section(LogDigest.GPU_BUDGET);
+    ok(s2.split("\n")[1].contains("时间=2026-12-13 07:40") && s2.split("\n")[1].contains("旧版本"), "带时间和旧版本标记，实际 " + s2.split("\n")[1]);
+    LogDigest.Gpu legacy = gpuWith("G0 INFO verdict gate=PASSTHROUGH_CANDIDATE(\u4e0d\u5b8c\u6574) scope=G0A routeH=OK display=unmeasured reason=none\nG0 done checks=0 pass=0 fail=0 skip=0\n");
+    ok(legacy.section(3000).split("\n")[1].startsWith("GpuGate=PASSTHROUGH_CANDIDATE 不完整 "), "旧格式（gate 后带括号）也显示成纯枚举 + 不完整，实际 " + legacy.section(3000).split("\n")[1]);
+    g.set(b.toString());
+    ok(!g.section(3000).contains("旧版本"), "set 之后清掉旧版本标记");
+  }
+
+  static void gpuOrder() {
+    LogDigest.Scene sc = new LogDigest.Scene();
+    feedAll(sc, "==现场开始==", "==现场:vintf==", "VintfObject: No kernel entry found for kernel version 7.2.99", "==现场结束==");
+    LogDigest.Smooth sm = new LogDigest.Smooth();
+    feedSm(sm, "==流畅开始:手动==", "==流畅:meta==", "refresh 60 Hz", "==流畅:idle==", "T p50=8", "==流畅结束:手动==");
+    LogDigest.Gpu gp = gpuWith(gpuRaw());
+    String scs = sc.section(LogDigest.SCENE_BUDGET), sms = sm.section(LogDigest.SMOOTH_BUDGET), gps = gp.section(LogDigest.GPU_BUDGET);
+    ok(scs != null && sms != null && gps != null, "三段都有内容");
+    int reserve = LogDigest.SMOOTH_BUDGET + LogDigest.GPU_BUDGET + 4000;
+    List<String> lines = new ArrayList<>();
+    for (int i = 0; i < 4000; i++) lines.add("12:00:" + String.format(Locale.ROOT, "%02d", i % 60) + " I boot: line " + i);
+    String d = LogDigest.digest(lines, DEVICE, ERR, reserve);
+    d = LogDigest.insertTop(d, scs);
+    d = LogDigest.insertTop(d, sms);
+    d = LogDigest.insertTop(d, gps);
+    int a = d.indexOf("==现场=="), b = d.indexOf("==画面流畅度=="), c = d.indexOf("==GPU 直通探路=="), e = d.indexOf("==启动信息==");
+    ok(a >= 0 && b > a && c > b, "现场 < 画面流畅度 < GPU 直通探路，实际 " + a + " " + b + " " + c);
+    ok(e < 0 || c < e, "GPU 直通探路在启动信息前面");
+    String f = LogDigest.fit(d);
+    ok(f.length() <= LogDigest.MAX_CHARS, "fit 后不超 MAX_CHARS，实际 " + f.length());
+    ok(f.contains("==GPU 直通探路=="), "fit 后 GPU 段还在");
+  }
+
   static void scene() {
     LogDigest.Scene sc = new LogDigest.Scene();
     ok(sc.section(6500) == null, "没抓过现场：不出这一段（没有空标题）");
@@ -963,6 +1144,9 @@ public final class LogDigestTest {
     units();
     noise();
     scene();
+    gpuSection();
+    gpuOrder();
+    gpuFull();
     sceneChatter();
     smooth();
     smoothRealistic();

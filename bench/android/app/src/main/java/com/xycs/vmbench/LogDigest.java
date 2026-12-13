@@ -1360,6 +1360,194 @@ public final class LogDigest {
     }
   }
 
+  // ---------------------------------------------------------------- GPU 直通探路
+
+  /** 摘要里「GPU 直通探路」一段给的字数（约）；VmEngine 把它算进给摘要留的余地 */
+  public static final int GPU_BUDGET = 3000;
+
+  /**
+   * 「GPU 直通探路」：App 的「GPU 直通 G0 探路」（{@link GpuProbe}）收到的 G0 行，格式
+   * <pre>G0 &lt;PASS|FAIL|INFO|SKIP&gt; &lt;id&gt; key=value ...</pre>
+   * 探针输出的是别人的进程里读到的东西，所以每行先清洗（只留可见 ASCII、「==」拆开、≤ 200 字），不会冒充摘要标题。
+   * 分五块放：环境、kgsl、库、缓冲和 EGL、节点；每块失败 / 跳过的行放前面，字数不够时压缩的是后面的 INFO 行。
+   * 放在「画面流畅度」后面、「启动信息」前面。没测过返回 null（不放空标题）。收集和读取在不同线程，所以 synchronized。
+   */
+  public static final class Gpu {
+    static final String[] LEGEND = {
+      "读法：PASS=通过 FAIL=失败 INFO=只记录；未测（G0B）：真实 ioctl 追踪、出图循环、内存斜坡、fence。"
+    };
+    private static final int MAX_LINES = 600;
+    /** 预算再紧，每块文字也至少给这么多字 */
+    private static final int MIN_TAKE = 80;
+    private static final int WRAP = 140;
+    /** {标题, 上限}；块的顺序就是放进摘要的顺序 */
+    private static final String[][] BLOCKS = {
+      {"环境", "600"}, {"kgsl", "1100"}, {"库", "600"}, {"缓冲和 EGL", "700"}, {"节点", "300"},
+    };
+
+    private final ArrayList<String> lines = new ArrayList<>();
+    /** 这份结果是什么时候测的（「yyyy-MM-dd HH:mm」，空 = 不知道）和是不是别的系统版本测的 */
+    private String when = "";
+    private boolean staleBuild;
+
+    /** 记下结果的时间和是否来自别的系统版本（Build.FINGERPRINT 变了结论要重测）；每次 {@link #set} 会清掉 */
+    public synchronized void setMeta(String time, boolean otherBuild) {
+      when = time == null ? "" : GpuVerdict.sanitize(time);
+      staleBuild = otherBuild;
+    }
+
+    /** 收一份探路输出：只收以「G0 」开头的行，每行清洗，最多 600 行；null / 空 / 没有 G0 行 = 清空 */
+    public synchronized void set(String raw) {
+      lines.clear();
+      when = "";
+      staleBuild = false;
+      if (raw == null || raw.isEmpty()) return;
+      for (String l : raw.split("\n", -1)) {
+        if (lines.size() >= MAX_LINES) break;
+        if (!l.startsWith("G0 ")) continue;
+        String s = GpuVerdict.sanitize(l);
+        if (s.length() > 3) lines.add(s);
+      }
+    }
+
+    public synchronized void clear() {
+      lines.clear();
+      when = "";
+      staleBuild = false;
+    }
+
+    public synchronized boolean isEmpty() {
+      return lines.isEmpty();
+    }
+
+    /** 逐条明细的 id（量大、单条不要紧） */
+    private static boolean isDetail(String id) {
+      return id.startsWith("kgsl.prop.") || id.startsWith("kgsl.xperm.") || id.equals("lib.file") || id.equals("sys.inventory");
+    }
+
+    private static int blockOf(String id) {
+      if (id.startsWith("kgsl.")) return 1;
+      if (id.equals("lib.props")) return 0;
+      if (id.startsWith("lib.")) return 2;
+      if (id.startsWith("egl.") || id.startsWith("vk.") || id.startsWith("asurf.") || id.startsWith("ahb.")) return 3;
+      if (id.equals("dev.inventory") || id.equals("sys.inventory")) return 4;
+      return 0;  // env.* dev.build display.modes jni.* exe.* guard done 等
+    }
+
+    /** 太长的行在空格处拆成几行（续行缩进两格），单行 240 字的上限和按行留头留尾的压缩才不会把后半截丢掉 */
+    static String wrapSpaces(String text) {
+      if (text == null || text.length() <= WRAP) return text;
+      StringBuilder out = new StringBuilder();
+      for (String l : text.split("\n", -1)) {
+        if (out.length() > 0) out.append('\n');
+        if (l.length() <= WRAP) {
+          out.append(l);
+          continue;
+        }
+        StringBuilder cur = new StringBuilder();
+        for (String tok : l.split(" ", -1)) {
+          if (cur.length() > 0 && cur.length() + 1 + tok.length() > WRAP) {
+            out.append(cur).append('\n');
+            cur.setLength(0);
+            cur.append("  ").append(tok);
+          } else {
+            if (cur.length() > 0) cur.append(' ');
+            cur.append(tok);
+          }
+        }
+        out.append(cur);
+      }
+      return out.toString();
+    }
+
+    /** 摘要里的「GPU 直通探路」一段（budget 字左右）；没数据返回 null */
+    public synchronized String section(int budget) {
+      if (lines.isEmpty()) return null;
+      String verdict = null;
+      StringBuilder[] bad = new StringBuilder[BLOCKS.length], rest = new StringBuilder[BLOCKS.length], detail = new StringBuilder[BLOCKS.length];
+      for (int i = 0; i < BLOCKS.length; i++) {
+        bad[i] = new StringBuilder();
+        rest[i] = new StringBuilder();
+        detail[i] = new StringBuilder();
+      }
+      for (String l : lines) {
+        String[] t = l.split(" ", 4);
+        if (t.length < 2) continue;
+        if (t[1].equals("done")) {
+          rest[0].append(l.substring(3)).append('\n');
+          continue;
+        }
+        if (t.length < 3) continue;
+        if (t[2].equals("verdict")) {
+          verdict = l;
+          continue;
+        }
+        int b = blockOf(t[2]);
+        boolean worse = t[1].equals("FAIL") || t[1].equals("SKIP");
+        // 顺序：失败 / 跳过 > 每项的结论行（kgsl.mem 的 INFO 也在这）> 逐条明细（kgsl.prop.<名>、kgsl.xperm.<n>、lib.file、sys.inventory）；
+        // 字数不够时 fitLines 丢后面的，所以丢的是明细，不是 svm_identity 这类要紧的证据
+        (worse ? bad[b] : isDetail(t[2]) ? detail[b] : rest[b]).append(l.substring(3)).append('\n');
+      }
+      StringBuilder out = new StringBuilder("==GPU 直通探路==\n");
+      String gate = "未知", scope = "G0A", why = "", route = "", complete = "";
+      if (verdict != null) {
+        for (String tok : verdict.split(" ")) {
+          int eq = tok.indexOf('=');
+          if (eq <= 0) continue;
+          String k = tok.substring(0, eq), v = tok.substring(eq + 1);
+          if (k.equals("gate")) gate = v;
+          else if (k.equals("scope")) scope = v;
+          else if (k.equals("reason")) why = v.length() > 100 ? v.substring(0, 100) : v;
+          else if (k.equals("routeH")) route = v;
+          else if (k.equals("complete")) complete = v;
+        }
+      }
+      int paren = gate.indexOf('(');
+      if (paren > 0) {  // 旧格式（gate 后面带中文「(不完整)」，被清洗成 ???）
+        gate = gate.substring(0, paren);
+        complete = "0";
+      }
+      out.append("GpuGate=").append(gate);
+      if (complete.equals("0")) out.append(" 不完整");
+      out.append(" 范围=").append(scope);
+      if (!when.isEmpty()) out.append(" 时间=").append(when);
+      if (staleBuild) out.append(" 旧版本（系统版本变了，结论过期，要重测）");
+      if (!why.isEmpty()) out.append(" 原因=").append(why);
+      if (!route.isEmpty()) out.append(" routeH=").append(route);
+      out.append('\n');
+      for (String l : LEGEND) out.append(l).append('\n');
+
+      List<Smooth.Part> parts = new ArrayList<>();
+      for (int i = 0; i < BLOCKS.length; i++) {
+        String text = (bad[i].toString() + rest[i] + detail[i]).trim();
+        parts.add(new Smooth.Part("--" + BLOCKS[i][0] + "--\n", text.isEmpty() ? "（没有）" : wrapSpaces(text), Integer.parseInt(BLOCKS[i][1]), "H"));
+      }
+      int fixed = out.length();
+      for (Smooth.Part p : parts) {
+        fixed += p.head.length() + 2;
+        p.take = Math.min(p.text.length() + 1, p.cap);
+      }
+      // 字数不够时「注水」：短的块拿够自己要的，长的块共用剩下的（和 Smooth.section 同一个算法，这里拷一份，不动 Smooth）
+      int avail = budget - fixed;
+      long need = 0;
+      for (Smooth.Part p : parts) need += p.take;
+      if (need > avail) {
+        int lo = MIN_TAKE, hi = 0;
+        for (Smooth.Part p : parts) hi = Math.max(hi, p.take);
+        while (lo < hi) {
+          int mid = (lo + hi + 1) / 2;
+          long sum = 0;
+          for (Smooth.Part p : parts) sum += Math.min(p.take, mid);
+          if (sum <= avail) lo = mid;
+          else hi = mid - 1;
+        }
+        for (Smooth.Part p : parts) p.take = Math.min(p.take, lo);
+      }
+      for (Smooth.Part p : parts) out.append(p.head).append(Scene.fitLines(p.text, p.take, 'H')).append('\n');
+      return out.toString();
+    }
+  }
+
   /** 把一段放进摘要最前面（「启动信息」前面；没有这一节就放在「里程碑」前面，再没有就接在最后） */
   public static String insertTop(String digest, String sec) {
     if (sec == null || sec.isEmpty()) return digest;
