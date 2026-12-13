@@ -1,0 +1,328 @@
+Subject: [PATCH] um/hostdev: map a guest VMA backed by a host fd
+
+A co-hosted guest process is a host process that maps the guest's memory
+at the guest's own addresses, lazily, out of the guest page table. A
+device that lives on the host, such as the phone's GPU (/dev/kgsl-3d0,
+android/docs/gpu-passthrough.md section 7), cannot be mapped that way: the
+pages are the host driver's. This adds the one helper a guest driver's
+.mmap needs to hand the host mapping straight to the guest process:
+
+  int um_hostdev_mmap(file, vma, host_fd, host_off)
+
+It makes the mapping in the calling host process (the VMA's home) with
+MAP_FIXED, at the address the guest chose, and turns the VMA into a
+VM_IO|VM_PFNMAP one with no PTEs. Nothing else in the guest kernel sees the
+mapping: kernel uaccess walks the software page table and finds nothing
+there (-EFAULT, as it should be).
+
+- um_tlb_sync() first, so that a stale "needs sync" mark over the range
+  cannot make the next sync unmap the fresh host mapping.
+- Only MAP_SHARED, not executable, below TASK_SIZE; not splittable
+  (may_split), not movable (mremap), not inherited by fork (VM_DONTCOPY),
+  not mergeable (VM_PFNMAP). One VMA is one host mapping.
+- A guest fault on it is a bug (the host mapping did not stand): SIGBUS.
+  It must not be VM_FAULT_NOPAGE: the fault loop in trap.c retries until
+  the PTE is present and would spin forever.
+- close() removes the host mapping: with munmap() in the home process, and
+  by a shootdown to the home from any other host process (the kernel's
+  reaper after a borrower died), as um_cohost_flush_user() does, unless the
+  home is gone (-ESRCH) or its mm has no users left (nothing to unmap, only
+  counted). Only the original VMA counts: the copy a failed mremap leaves
+  behind carries a different vm_private_data and is ignored (it would
+  otherwise unmap the host mapping a second time and wrap the counter).
+- mprotect is passed to the host from the home process only, and only for
+  the whole VMA without VM_EXEC (-EINVAL otherwise): the hook runs before
+  mprotect_fixup, so a partial range would leave host and guest disagreeing.
+- Faults are counted, not warned about: a user-mode fault (FAULT_FLAG_USER)
+  means the host mapping is gone and bumps "faults" with a ratelimited
+  message; a kernel uaccess fault is expected and counted separately.
+  Neither can flood the log from a guest process.
+
+Known gap (patch 0068): a device VMA has no PTEs, so any
+um_cohost_flush_user() on an mm with more than one user (fork, gathered
+munmap/mprotect/madvise, flush_tlb_batched_pending) drops the host mapping
+for good. Remapping from the fault handler is not an answer: remapping an
+SVM object gives EBUSY. A single-threaded, non-forking user (the G2
+selftest) never hits it.
+
+New files only (kernel/hostdev.c, asm/hostdev.h) and one line in
+kernel/Makefile: no change to os.h, os-Linux/*, mmu.h, tlb.c or trap.c;
+the host calls are the existing os_map_memory / os_unmap_memory /
+os_protect_memory / os_cohost_shoot.
+
+Compile-checked only (glibc and bionic toolchains); it needs the phone:
+whether an os_map_memory(MAP_FIXED) of a device fd over the guest range is
+accepted, and that guest user code can use it without a page fault.
+
+diff --git a/arch/um/include/asm/hostdev.h b/arch/um/include/asm/hostdev.h
+new file mode 100644
+--- /dev/null
++++ b/arch/um/include/asm/hostdev.h
+@@ -0,0 +1,40 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __UM_ASM_HOSTDEV_H
++#define __UM_ASM_HOSTDEV_H
++/*
++ * Host-device mappings for co-hosted guest processes
++ * (android/docs/gpu-passthrough.md, section 7, patch 0067): a guest mmap()
++ * of a device that lives on the host, such as the GPU's /dev/kgsl-3d0,
++ * is made by mapping the host fd straight into the borrower host process,
++ * at the address the guest asked for. The guest's own page table never
++ * holds a page of it.
++ */
++
++struct file;
++struct vm_area_struct;
++
++struct um_hostdev_stats {
++	unsigned long maps;		/* mappings made */
++	unsigned long closes;		/* vm_ops->close calls */
++	unsigned long closes_foreign;	/* of those, from another host process than the home */
++	unsigned long close_err;	/* host munmap / shootdown that failed (not "home gone") */
++	unsigned long closes_dead;	/* of those, mm_users == 0 (exit / exec): the host range was left to exit_mmap's unmap_guest */
++	unsigned long faults;		/* guest USER-mode faults on a device VMA: the host mapping was dropped (SIGBUS) */
++	unsigned long faults_kernel;	/* kernel uaccess into a device VMA (SIGBUS -> -EFAULT); expected, not a bug */
++	unsigned long protects;		/* mprotect passed on to the host */
++	unsigned long protect_refused;	/* partial-range or executable mprotect, refused before the host */
++};
++
++/*
++ * For a driver's .mmap: map the whole VMA to @host_fd at @host_off in the
++ * calling host process (the guest process's home). Returns 0 or -errno;
++ * on failure nothing is left mapped on the host. The VMA must be MAP_SHARED
++ * and not executable; it may not be split, mremap()ed or inherited by fork,
++ * and mprotect() must cover all of it. Known gap until 0068: a flush that
++ * covers it with mm_users > 1 drops the host mapping (see hostdev.c).
++ */
++int um_hostdev_mmap(struct file *file, struct vm_area_struct *vma, int host_fd,
++		    unsigned long long host_off);
++void um_hostdev_get_stats(struct um_hostdev_stats *s);
++
++#endif
+diff --git a/arch/um/kernel/Makefile b/arch/um/kernel/Makefile
+--- a/arch/um/kernel/Makefile
++++ b/arch/um/kernel/Makefile
+@@ -19,6 +19,7 @@ obj-y = config.o exec.o exitcode.o irq.o ksyms.o mem.o \
+ 	signal.o sysrq.o time.o tlb.o trap.o \
+ 	um_arch.o umid.o kmsg_dump.o skas/
+ obj-y += cohost.o cohost_test.o load_file.o umlstat.o
++obj-y += hostdev.o
+ 
+ obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
+ obj-$(CONFIG_GPROF)	+= gprof_syms.o
+diff --git a/arch/um/kernel/hostdev.c b/arch/um/kernel/hostdev.c
+new file mode 100644
+--- /dev/null
++++ b/arch/um/kernel/hostdev.c
+@@ -0,0 +1,211 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Map a host fd into a co-hosted guest process (patch 0067, see
++ * asm/hostdev.h and android/docs/gpu-passthrough.md section 7).
++ *
++ * A co-hosted guest process is a host process that maps the guest's memory
++ * at the guest's own addresses, lazily, from the guest page table
++ * (um_tlb_sync()). A device mapping cannot come from that table: the pages
++ * are the host driver's, not ours. So the VMA is a VM_IO|VM_PFNMAP one with
++ * no PTEs, and the host mapping is made straight onto the home process's
++ * address space with MAP_FIXED. Nothing in the guest kernel ever touches
++ * it (kernel uaccess walks the software page table and finds nothing there,
++ * which is -EFAULT: the way it should be).
++ *
++ * Rules that keep this safe:
++ *  - um_tlb_sync() first: a stale "needs sync" mark over the range would
++ *    otherwise make the next sync unmap the fresh host mapping.
++ *  - the VMA is never split, moved, merged or copied, so one VMA is one
++ *    host mapping, and close() has one range to remove.
++ *  - a guest page fault on it is SIGBUS, never VM_FAULT_NOPAGE: trap.c
++ *    would retry until the PTE is present, forever. A fault from guest
++ *    user code means the host mapping is gone (see "known gap" below) and
++ *    is counted as such; a fault from kernel uaccess (write(fd, gpu_ptr, n),
++ *    process_vm_readv, ...) is the documented limit of a PTE-less VMA and is
++ *    counted apart. Neither prints a stack trace: both are guest-triggerable.
++ *  - close() runs in the home process (munmap) or in any other host process
++ *    that happens to tear the mm down (the kernel's reaper after a
++ *    borrower died): then the home is asked to drop it, as a TLB shootdown
++ *    does, unless it is gone.
++ *  - close() only counts and unmaps for the VMA that was host-mapped: a
++ *    copy made by move_vma() (its ->mremap fails, then it is unmapped) carries
++ *    the same vm_ops but a different vm_start, and was never mapped.
++ *
++ * Known gap (0068, android/docs/gpu-passthrough.md section 7.3): the sync
++ * only maps pages that have a PTE mark, and this VMA has none, so a flush
++ * that covers its range (um_cohost_flush_user() with mm_users > 1: fork() of
++ * a threaded process, a gathered munmap / mprotect / madvise range that spans
++ * it, flush_tlb_batched_pending()) drops the host mapping for good; for a
++ * kgsl SVM object it cannot be mapped again (EBUSY). Nothing here can see the
++ * drop. What it can do is make the next guest access attributable: a user-mode
++ * fault on this VMA is counted as faults_user and logged (rate limited), and
++ * it is SIGBUS. G2's selftest is single-threaded and does not fork, so it
++ * never gets there.
++ */
++#include <linux/atomic.h>
++#include <linux/bug.h>
++#include <linux/errno.h>
++#include <linux/irqflags.h>
++#include <linux/mm.h>
++#include <linux/mm_types.h>
++#include <linux/printk.h>
++#include <linux/sched.h>
++#include <linux/smp.h>
++#include <asm/tlbflush.h>
++#include <asm/hostdev.h>
++#include <os.h>
++
++static atomic_long_t hd_maps, hd_closes, hd_closes_foreign, hd_close_err, hd_closes_dead,
++		     hd_faults_user, hd_faults_kernel, hd_protects, hd_protect_refused;
++
++/* the VMA that um_hostdev_mmap() mapped: a copy made by move_vma() has another vm_start */
++static bool hostdev_is_original(struct vm_area_struct *vma)
++{
++	return (unsigned long)vma->vm_private_data == vma->vm_start;
++}
++
++static void hostdev_close(struct vm_area_struct *vma)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	unsigned long start = vma->vm_start, len = vma->vm_end - vma->vm_start;
++	int home = READ_ONCE(mm->context.cohost_home), err;
++	unsigned long flags;
++
++	if (!hostdev_is_original(vma))
++		return;			/* the copy of a failed mremap: nothing was mapped for it */
++	atomic_long_inc(&hd_closes);
++	/*
++	 * exit_mmap() (mm_users == 0): the process-exit and exec paths
++	 * (os_cohost_unmap_guest) remove the whole guest range from the host. The
++	 * last mmput can run late, in another host process, after the home has
++	 * exec'ed a new program at the same addresses; a munmap or a shootdown
++	 * now would take that program's own mapping, as um_cohost_flush_user() knows.
++	 */
++	if (!home || atomic_read(&mm->mm_users) == 0) {
++		atomic_long_inc(&hd_closes_dead);
++		return;
++	}
++	if (home == os_cohost_host_pid()) {
++		err = os_unmap_memory((void *)start, len);
++		if (err)
++			atomic_long_inc(&hd_close_err);
++		return;
++	}
++	atomic_long_inc(&hd_closes_foreign);
++	/* this CPU's request slot is its own until the ack, as in um_cohost_flush_user() */
++	local_irq_save(flags);
++	err = os_cohost_shoot(smp_processor_id(), home, start, len);
++	local_irq_restore(flags);
++	if (err && err != -ESRCH)
++		atomic_long_inc(&hd_close_err);
++}
++
++static vm_fault_t hostdev_fault(struct vm_fault *vmf)
++{
++	if (vmf->flags & FAULT_FLAG_USER) {
++		/* guest user code touched it and the host had no mapping: lost (see "known gap") */
++		atomic_long_inc(&hd_faults_user);
++		pr_warn_ratelimited("hostdev: guest user fault on a host device mapping at %lx (%s[%d]): the host mapping was dropped\n",
++				    vmf->address, current->comm, current->pid);
++	} else {
++		/* kernel uaccess into the VMA: no PTE to read it through, -EFAULT like a hole */
++		atomic_long_inc(&hd_faults_kernel);
++	}
++	return VM_FAULT_SIGBUS;		/* never NOPAGE, see above */
++}
++
++static int hostdev_may_split(struct vm_area_struct *vma, unsigned long addr)
++{
++	return -EINVAL;
++}
++
++static int hostdev_mremap(struct vm_area_struct *vma)
++{
++	return -EINVAL;
++}
++
++/*
++ * vm_ops->mprotect runs BEFORE mprotect_fixup(), which is what splits a VMA
++ * (and fails in hostdev_may_split) or fails for lack of memory. So the host
++ * must only be touched for a change that cannot fail afterwards: the whole
++ * VMA, which needs no split. A partial range is -EINVAL before any host call.
++ */
++static int hostdev_mprotect(struct vm_area_struct *vma, unsigned long start,
++			    unsigned long end, unsigned long newflags)
++{
++	int err;
++
++	if (os_cohost_host_pid() != READ_ONCE(vma->vm_mm->context.cohost_home))
++		return -EPERM;
++	if (start != vma->vm_start || end != vma->vm_end || (newflags & VM_EXEC)) {
++		atomic_long_inc(&hd_protect_refused);
++		return -EINVAL;
++	}
++	err = os_protect_memory((void *)start, end - start, !!(newflags & VM_READ),
++				!!(newflags & VM_WRITE), 0);
++	if (!err)
++		atomic_long_inc(&hd_protects);
++	return err;
++}
++
++static int hostdev_access(struct vm_area_struct *vma, unsigned long addr, void *buf,
++			  int len, int write)
++{
++	return -EIO;
++}
++
++static const struct vm_operations_struct hostdev_vm_ops = {
++	.close = hostdev_close,
++	.fault = hostdev_fault,
++	.may_split = hostdev_may_split,
++	.mremap = hostdev_mremap,
++	.mprotect = hostdev_mprotect,
++	.access = hostdev_access,
++};
++
++int um_hostdev_mmap(struct file *file, struct vm_area_struct *vma, int host_fd,
++		    unsigned long long host_off)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	unsigned long len = vma->vm_end - vma->vm_start;
++	vm_flags_t fl = vma->vm_flags;
++	int err;
++
++	if (!mm->context.cohost || !os_cohost_is_borrower())
++		return -ENODEV;
++	if (!(fl & VM_SHARED) || (fl & VM_EXEC))
++		return -EINVAL;
++	if (vma->vm_end > TASK_SIZE || len > 0x7fffffffUL)
++		return -EINVAL;
++
++	vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY);
++
++	err = um_tlb_sync(mm);
++	if (err)
++		return err;
++	/* the host mapping is made in the calling process: it must be the one that maps this mm */
++	if (READ_ONCE(mm->context.cohost_home) != os_cohost_host_pid())
++		return -EINVAL;
++	err = os_map_memory((void *)vma->vm_start, host_fd, host_off, len,
++			    !!(fl & VM_READ), !!(fl & VM_WRITE), 0);
++	if (err)
++		return err;	/* the host kept nothing; no vm_ops yet, so no close() */
++
++	vma->vm_ops = &hostdev_vm_ops;
++	vma->vm_private_data = (void *)vma->vm_start;	/* marks the original, see hostdev_is_original() */
++	atomic_long_inc(&hd_maps);
++	return 0;
++}
++
++void um_hostdev_get_stats(struct um_hostdev_stats *s)
++{
++	s->maps = atomic_long_read(&hd_maps);
++	s->closes = atomic_long_read(&hd_closes);
++	s->closes_foreign = atomic_long_read(&hd_closes_foreign);
++	s->close_err = atomic_long_read(&hd_close_err);
++	s->closes_dead = atomic_long_read(&hd_closes_dead);
++	s->faults = atomic_long_read(&hd_faults_user);
++	s->faults_kernel = atomic_long_read(&hd_faults_kernel);
++	s->protects = atomic_long_read(&hd_protects);
++	s->protect_refused = atomic_long_read(&hd_protect_refused);
++}

@@ -88,10 +88,10 @@ public final class VmEngine {
   private static final int MAX_LOG_CHARS = 300_000;
   private static final int BOOT_HEAD_CHARS = 40_000;
   private static final java.util.regex.Pattern KEY_LINE = java.util.regex.Pattern.compile(
-      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/system/etc/init/hw|Co-hosted layout|Address space|Kernel image shared|Kernel command line|Kernel panic|BUG:|Oops");
+      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/system/etc/init/hw|Co-hosted layout|Address space|Kernel image shared|Kernel command line|Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done");
   /** 日志页「出错」里列的行 */
   public static final java.util.regex.Pattern ERR_LINE = java.util.regex.Pattern.compile(
-      "Kernel panic|BUG:|Oops|FATAL|InitFatalReboot|received signal|exited with status [1-9]|失败|出错|崩溃|注意：|Segmentation fault|Unable to|cannot |Failed to mount");
+      "Kernel panic|BUG:|Oops|FATAL|InitFatalReboot|received signal|exited with status [1-9]|失败|出错|崩溃|注意：|Segmentation fault|Unable to|cannot |Failed to mount|G2 [a-z0-9_.]+ FAIL");
 
   private static VmEngine inst;
 
@@ -1074,10 +1074,19 @@ public final class VmEngine {
     }
     if (netSock != null) cmd.add("vec0:transport=bess,dst=" + netSock.getPath() + ",mac=" + GUEST_MAC);
     if (store.prefs().getBoolean("cohostTest", false)) cmd.addAll(Arrays.asList(COHOST_TEST_ARGS.split(" ")));
+    // GPU 转发自检（G2，开发者选项里的一次性开关）：本次开机用同址模式、vinit 跑 /kgslpt-selftest、跑完关机；开关立刻写回关掉，
+    // 所以哪怕这次开机失败，下次也是正常开机。附加内核参数里自己写了 cohost= 的照旧按它走（那时自检会得到 SKIP）
+    boolean gpuSelftest = store.prefs().getBoolean("gpuSelftest", false);
+    if (gpuSelftest) {
+      store.prefs().edit().putBoolean("gpuSelftest", false).apply();
+      cmd.add("vm.gpu.selftest=only");
+      cmd.add("kgslpt=1");  // 内核侧开关（默认关）：只有自检 / 直通模式才让 /dev/kgsl-3d0 转发和 /proc/kgslpt-test 出现
+    }
+    final int bm = gpuSelftest ? 1 : bootMode;  // 本次开机实际用的运行模式（字段 bootMode 不动）
     // 运行模式：安全模式什么都不加；同址模式补 kimage/cohost_layout/cohost，附加内核参数里写了的 key 不补
     List<String> ex = Arrays.asList(extraArgs().split("\\s+"));
     int n0 = cmd.size();
-    RunMode.inject(bootMode, cmd, ex);
+    RunMode.inject(bm, cmd, ex);
     List<String> injected = new ArrayList<>(cmd.subList(n0, cmd.size()));
     // 内核默认把 stub 写进 memfd 再 exec；有的系统（例如更新后的 Android 16）会拒绝 exec memfd，
     // 日志里就是「stub is gone」。stub 的副本随 APK 装在原生库目录，内核直接从文件 exec 它，两边都能走。
@@ -1100,10 +1109,14 @@ public final class VmEngine {
     bootModeVm = c.id;
     expectCohostAll = "all".equals(RunMode.policy(cmd));
     bootTag = co ? "cohost=" + RunMode.policy(cmd) : "seccomp";
-    String note = RunMode.overrideNote(bootMode, cmd, ex);
+    String note = RunMode.overrideNote(bm, cmd, ex);
     String modeLine = "运行模式：" + bootModeLabel + "，" + Math.max(1, Math.min(c.cpus, VmStore.KERNEL_MAX_CPUS)) + " 核" + (note != null ? note : "");
     writeLog(modeLine);
     post(modeLine);
+    if (gpuSelftest) {
+      post("GPU 转发自检（G2）：本次开机用同址模式，只跑自检、跑完自动关机，结果在诊断摘要的「G2 自检」；这个开关已自动关掉");
+      if (!co) post("注意：GPU 转发自检需要同址模式，本次会得到 SKIP");
+    }
     // 实际生效的附加内核参数：用户写的 + 运行模式补的（诊断摘要放在运行模式后面）
     String xs = extraArgs().trim();
     String exLine = "附加内核参数：" + (xs.isEmpty() ? "（无）" : xs) + (injected.isEmpty() ? "" : "；运行模式补的：" + TextUtils.join(" ", injected));

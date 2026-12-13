@@ -30,7 +30,7 @@ import java.util.regex.Pattern;
 public final class LogDigestTest {
   /** 和 VmEngine.ERR_LINE 一样（这里不能引用 VmEngine：它依赖 Android） */
   static final Pattern ERR = Pattern.compile(
-      "Kernel panic|BUG:|Oops|FATAL|InitFatalReboot|received signal|exited with status [1-9]|失败|出错|崩溃|注意：|Segmentation fault|Unable to|cannot |Failed to mount");
+      "Kernel panic|BUG:|Oops|FATAL|InitFatalReboot|received signal|exited with status [1-9]|失败|出错|崩溃|注意：|Segmentation fault|Unable to|cannot |Failed to mount|G2 [a-z0-9_.]+ FAIL");
   static final String DEVICE = "App 版本 0.0-test，Android 99（API 99），TestCo TestPhone 1，testhw";
 
   static int pass, fail;
@@ -333,7 +333,7 @@ public final class LogDigestTest {
         && LogDigest.crashLevel("cohost: pid 192 (crash_dump64) runs co-hosted in host pid 32097") == 1 && LogDigest.crashLevel("Kernel panic - not syncing") == 2 && !LogDigest.isCrash("signal handler (SIGNAL)") && !LogDigest.isCrash(">>> only"), "崩溃线索的判断");
 
     String[] lit = LogDigest.literals(ERR.pattern());
-    ok(lit != null && lit.length == 15 && Arrays.asList(lit).contains("exited with status ") && Arrays.asList(lit).contains("cannot "), "出错行正则的固定文字：" + Arrays.toString(lit));
+    ok(lit != null && lit.length == 16 && Arrays.asList(lit).contains("exited with status ") && Arrays.asList(lit).contains("cannot "), "出错行正则的固定文字：" + Arrays.toString(lit));
     ok(LogDigest.literals("a(b|c)") == null && LogDigest.literals("ab|\\d+") == null && LogDigest.literals("abc|x") == null
         && Arrays.equals(LogDigest.literals("abc?d|xyz+"), new String[] {"ab", "xyz"}), "看不懂的正则不筛");
     List<String> pe = Arrays.asList("[   1.0] a.c hit", "[   2.0] abc miss", "[   3.0] xyz9 hit");
@@ -1245,6 +1245,291 @@ public final class LogDigestTest {
     }
   }
 
+  // ---- GPU 直通 G2 自检（客户机 /kgslpt-selftest 的输出，值全是编的） ----
+
+  /** 契约 1.7 的黄金样例（不带时间戳；pass=35） */
+  static List<String> g2Golden() {
+    return new ArrayList<>(Arrays.asList(
+        "G2 begin PASS ver=1 pid=37 uid=0 page=4096 cohost=1",
+        "G2 open PASS fd=3",
+        "G2 getprop.devinfo PASS size=40 chip_id=0x1234 gpu_id=999 gmem_kb=3072 device_id=0",
+        "G2 getprop.model PASS size=32 model=AdrenoTEST",
+        "G2 getprop.repeat PASS same=1 guard=1",
+        "G2 ctx PASS id=1 destroy=ok",
+        "G2 mem.alloc PASS id=2 size=4096 mmapsize=4096 flags=0x34000000",
+        "G2 mem.mmap PASS addr=0x2000000000 in_window=1 hint=1",
+        "G2 mem.identity PASS gpuaddr=0x2000000000 addr=0x2000000000 same=1",
+        "G2 mem.rw PASS n=4096",
+        "G2 mem.getinfo PASS gpuaddr=0x2000000000 size=4096 same=1",
+        "G2 mem.munmap PASS",
+        "G2 mem.remap PASS errno=EBUSY",
+        "G2 mem.free PASS",
+        "G2 neg.unknown PASS errno=ENOTTY counter=1",
+        "G2 neg.mismatch PASS errno=ENOTTY guard=1 counter=1",
+        "G2 neg.e2big PASS errno=E2BIG",
+        "G2 neg.sizebytes PASS errno=EINVAL",
+        "G2 neg.badptr PASS errno=EFAULT efault_pre=1",
+        "G2 neg.tagged PASS rc=-14 tag=efault",
+        "G2 perf.loop PASS n=1000 total_us=6.8 host_p50_us=2.5 ovh_p50_us=3.0 ovh_p99_us=7.5 fwd_us=4.3 review=0",
+        "G2 close PASS",
+        "G2 proc.reconcile PASS opens=1 releases=1 hostfds=0 hostmaps=0 efault_pre=1 efault_post=0",
+        "G2 acl.fork PASS errno=EACCES acl_denied=2 hostfds=0 live=0",
+        "G2 k.gate PASS borrower=1 cohost=1",
+        "G2 k.rules PASS rules=7",
+        "G2 k.unknown PASS",
+        "G2 k.mismatch PASS",
+        "G2 k.e2big PASS",
+        "G2 k.getprop PASS",
+        "G2 k.efault PASS",
+        "G2 k.rollback PASS",
+        "G2 k.hist PASS",
+        "G2 k.timing PASS ns_per_call=180 distinct=900",
+        "G2 k.done PASS pass=10 fail=0",
+        "G2 done pass=35 fail=0 skip=0"));
+  }
+
+  /** 给每行加 "[ 41.2] " 时间戳（App 加的那个） */
+  static List<String> stamp(List<String> l, double t) {
+    List<String> o = new ArrayList<>();
+    for (String s : l) o.add(String.format(Locale.ROOT, "[%5.1f] %s", t, s));
+    return o;
+  }
+
+  /** 一份带「启动信息」的开机日志，里面夹着 G2 行，做成摘要 */
+  static String g2Digest(List<String> g2lines) {
+    List<String> l = new ArrayList<>();
+    l.add("[  0.1] Linux version 7.2.0-rc4 (test) #1 SMP");
+    l.add("[  0.2] cohost: policy all");
+    l.add("[ 40.0] vinit: gpu-selftest 开始（only）");
+    l.addAll(g2lines);
+    l.add("[ 41.5] vinit: gpu-selftest exit 0");
+    l.add("[ 41.6] vinit: gpu-selftest 完，关机");
+    return LogDigest.digest(l, DEVICE, ERR);
+  }
+
+  static LogDigest.G2 g2Of(List<String> lines) {
+    LogDigest.G2 g = new LogDigest.G2();
+    for (String s : lines) g.add(s);
+    return g;
+  }
+
+  static void g2() {
+    // 1. 黄金样例（带时间戳）：通过
+    String d = g2Digest(stamp(g2Golden(), 41.2));
+    String s = sec(d, "G2 自检");
+    ok(!s.isEmpty() && d.contains("==G2 自检==\n"), "有 ==G2 自检== 一节");
+    has(s, "G2 自检 结论：通过（通过 35 失败 0 跳过 0；只含最近一次运行）", "黄金样例：结论通过、计数 35/0/0");
+    ok(d.indexOf("==G2 自检==") > d.indexOf("日志：") && d.indexOf("==G2 自检==") < d.indexOf("==启动信息=="), "G2 一节在「日志」行之后、「启动信息」之前");
+    ok(d.length() <= LogDigest.MAX_CHARS, "整份摘要 <= MAX_CHARS，实际 " + d.length());
+    ok(s.length() + 1 <= LogDigest.G2.G2_BUDGET, "G2 一节 <= 2600 字，实际 " + s.length());
+    ok(!s.contains("略"), "35 行放得下，没有「略」");
+    // 顺序：perf.loop / mem.identity / mem.mmap / getprop.devinfo / getprop.model 在最前面，其余 PASS 按原顺序
+    int pl = s.indexOf("G2 perf.loop PASS"), mi = s.indexOf("G2 mem.identity PASS"), mm = s.indexOf("G2 mem.mmap PASS"), gd = s.indexOf("G2 getprop.devinfo PASS"),
+        gm = s.indexOf("G2 getprop.model PASS"), be = s.indexOf("G2 begin PASS");
+    ok(pl > 0 && pl < mi && mi < mm && mm < gd && gd < gm && gm < be, "先看的 PASS 行在前：perf.loop、mem.identity、mem.mmap、devinfo、model，然后才是 begin，实际 "
+        + pl + " " + mi + " " + mm + " " + gd + " " + gm + " " + be);
+    ok(s.indexOf("G2 open PASS") > be && s.indexOf("G2 k.done PASS") > s.indexOf("G2 acl.fork PASS"), "其余 PASS 行保持原顺序");
+    LogDigest.G2 g = g2Of(g2Golden());
+    ok(g.gate().equals("PASS") && g.passCount() == 35 && g.failCount() == 0 && g.skipCount() == 0, "G2.gate()=PASS 与计数");
+    ok(new LogDigest.G2().gate().equals("NONE") && new LogDigest.G2().section() == null, "空收集器：NONE、section null");
+
+    // 2. 双时间戳（App 的 + 内核的）照样认
+    List<String> dbl = new ArrayList<>();
+    for (String x : g2Golden()) dbl.add("[ 41.2] [   12.345678] " + x);
+    String d2 = g2Digest(dbl);
+    has(sec(d2, "G2 自检"), "G2 自检 结论：通过（通过 35 失败 0 跳过 0", "双时间戳：照样识别");
+
+    // 3. 一个 FAIL：结论失败，FAIL 行在最前面（begin 之前）
+    List<String> f = g2Golden();
+    f.set(8, "G2 mem.identity FAIL gpuaddr=0x2000000000 addr=0x3000000000 same=0");
+    f.set(f.size() - 1, "G2 done pass=34 fail=1 skip=0");
+    String sf = sec(g2Digest(stamp(f, 41.2)), "G2 自检");
+    has(sf, "G2 自检 结论：失败（通过 34 失败 1 跳过 0", "一个 FAIL：结论失败");
+    ok(sf.indexOf("G2 mem.identity FAIL") > 0 && sf.indexOf("G2 mem.identity FAIL") < sf.indexOf("G2 begin PASS"), "FAIL 行排在 begin 之前");
+    ok(sf.indexOf("G2 mem.identity FAIL") < sf.indexOf("G2 perf.loop PASS"), "FAIL 行排在所有 PASS 行之前");
+    ok(g2Of(f).gate().equals("FAIL"), "gate()=FAIL");
+    // FAIL 的行也进「出错行」（ERR 的新分支）
+    has(sec(g2Digest(stamp(f, 41.2)), "出错行"), "G2 mem.identity FAIL", "FAIL 行进「出错行」");
+
+    // 4. 缺 done 行（被杀）：不完整
+    List<String> nd = g2Golden();
+    nd.remove(nd.size() - 1);
+    nd.subList(nd.size() - 12, nd.size()).clear();  // 被杀在 acl.fork 之前
+    String sn = sec(g2Digest(stamp(nd, 41.2)), "G2 自检");
+    has(sn, "G2 自检 结论：不完整（没有 done 行：被杀或超时）", "缺 done：不完整并提示缺 done");
+    ok(g2Of(nd).gate().equals("INCOMPLETE"), "gate()=INCOMPLETE（缺 done）");
+    // 缺 done 又有 FAIL：失败
+    List<String> nf = new ArrayList<>(nd);
+    nf.add("G2 acl.fork FAIL child=exit1 acl_denied_before=0 acl_denied=0");
+    has(sec(g2Digest(stamp(nf, 41.2)), "G2 自检"), "G2 自检 结论：失败（还没有 done 行）", "缺 done 且有 FAIL：失败");
+
+    // 5. 缺必需步骤（删掉 mem.free，但有 done）：不完整，第二行列出
+    List<String> mf = g2Golden();
+    mf.remove("G2 mem.free PASS");
+    mf.set(mf.size() - 1, "G2 done pass=34 fail=0 skip=0");
+    String sm = sec(g2Digest(stamp(mf, 41.2)), "G2 自检");
+    has(sm, "G2 自检 结论：不完整（缺必需步骤）（通过 34 失败 0 跳过 0", "缺必需步骤：不完整");
+    ok(sm.split("\n")[2].startsWith("缺少必需步骤：") && sm.split("\n")[2].contains("mem.free"), "第二行列出 mem.free，实际 " + sm.split("\n")[2]);
+    ok(g2Of(mf).gate().equals("INCOMPLETE"), "gate()=INCOMPLETE（缺 mem.free）");
+    // 必需步骤是 SKIP 也不算
+    List<String> ms = g2Golden();
+    ms.set(13, "G2 mem.free SKIP reason=no_alloc");
+    ok(g2Of(ms).gate().equals("INCOMPLETE"), "必需步骤是 SKIP 不算通过");
+    // REQUIRED 表整个钉住：每个必需步骤各删一次（连同 done 的计数），都必须是不完整，且第二行点名它；
+    // 表里少了任何一项（或被改成别的），这里会有一条过不了；表本身 17 项，和契约一致
+    ok(LogDigest.G2.REQUIRED.length == 17, "REQUIRED 有 17 项，实际 " + LogDigest.G2.REQUIRED.length);
+    for (String req : LogDigest.G2.REQUIRED) {
+      List<String> rl = new ArrayList<>();
+      for (String x : g2Golden()) if (!x.startsWith("G2 " + req + " ")) rl.add(x);
+      ok(rl.size() == g2Golden().size() - 1, "删 " + req + "：恰好少一行");
+      rl.set(rl.size() - 1, "G2 done pass=34 fail=0 skip=0");
+      LogDigest.G2 rg = g2Of(rl);
+      String rs = sec(g2Digest(stamp(rl, 41.2)), "G2 自检");
+      ok(rg.gate().equals("INCOMPLETE"), "缺必需步骤 " + req + "：gate()=INCOMPLETE，实际 " + rg.gate());
+      String l2 = rs.split("\n").length > 2 ? rs.split("\n")[2] : "";
+      ok(l2.startsWith("缺少必需步骤：") && (" " + l2.substring(7) + " ").contains(" " + req + " "), "缺必需步骤 " + req + "：第二行点名它，实际 " + l2);
+    }
+    // 失败计数 = max(收到的 FAIL 行数, done 自己写的 fail)：两边谁大取谁，不漏报
+    List<String> f0 = g2Golden();
+    f0.set(f0.indexOf("G2 mem.free PASS"), "G2 mem.free FAIL errno=EIO");
+    f0.set(f0.size() - 1, "G2 done pass=34 fail=0 skip=0");  // done 说 0，其实有 1 行 FAIL
+    ok(g2Of(f0).failCount() == 1 && g2Of(f0).gate().equals("FAIL"), "done 写 fail=0 但有一行 FAIL：失败 1，gate()=FAIL");
+    has(sec(g2Digest(stamp(f0, 41.2)), "G2 自检"), "G2 自检 结论：失败（通过 34 失败 1 跳过 0", "done fail=0 + 一行 FAIL：报失败 1");
+    List<String> f2 = g2Golden();
+    f2.set(f2.size() - 1, "G2 done pass=33 fail=2 skip=0");  // done 说 2，一行 FAIL 都没收到（被丢了）
+    ok(g2Of(f2).failCount() == 2 && g2Of(f2).gate().equals("FAIL"), "done 写 fail=2 但一行 FAIL 都没有：失败 2，gate()=FAIL");
+    has(sec(g2Digest(stamp(f2, 41.2)), "G2 自检"), "G2 自检 结论：失败（通过 33 失败 2 跳过 0", "done fail=2 + 没有 FAIL 行：报失败 2");
+    // 1 行 FAIL、done 写 fail=3：取大
+    List<String> f3 = g2Golden();
+    f3.set(f3.indexOf("G2 mem.free PASS"), "G2 mem.free FAIL errno=EIO");
+    f3.set(f3.size() - 1, "G2 done pass=32 fail=3 skip=0");
+    ok(g2Of(f3).failCount() == 3, "1 行 FAIL + done fail=3：取大 = 3");
+    // 没有 done 行：只有收到的行数
+    List<String> f4 = g2Golden();
+    f4.remove(f4.size() - 1);
+    f4.set(f4.indexOf("G2 mem.free PASS"), "G2 mem.free FAIL errno=EIO");
+    ok(g2Of(f4).failCount() == 1 && g2Of(f4).passCount() == 34, "没有 done：计数用收到的行（失败 1，通过 34）");
+    // open SKIP reason=disabled（内核没带 kgslpt=1）：和 not_cohost 一样是跳过，不是失败
+    List<String> dis = new ArrayList<>();
+    dis.add("G2 begin PASS ver=1 pid=37 uid=0 page=4096 cohost=1");
+    dis.add("G2 open SKIP reason=disabled");
+    dis.add("G2 done pass=1 fail=0 skip=1");
+    ok(g2Of(dis).gate().equals("SKIP"), "open SKIP reason=disabled：gate()=SKIP");
+    // k.* / acl.fork / perf.loop 缺席不影响通过
+    List<String> nk = new ArrayList<>();
+    for (String x : g2Golden()) if (!x.startsWith("G2 k.") && !x.startsWith("G2 acl.fork") && !x.startsWith("G2 perf.loop")) nk.add(x);
+    nk.set(nk.size() - 1, "G2 done pass=20 fail=0 skip=0");
+    ok(g2Of(nk).gate().equals("PASS"), "k.* / acl.fork / perf.loop 缺席：仍是通过");
+
+    // 6. 没开同址：open SKIP，其余 no_open
+    List<String> sk = new ArrayList<>();
+    sk.add("G2 begin PASS ver=1 pid=37 uid=0 page=4096 cohost=0");
+    sk.add("G2 open SKIP reason=not_cohost");
+    String[] rest = {"getprop.devinfo", "getprop.model", "getprop.repeat", "ctx", "mem.alloc", "mem.mmap", "mem.identity", "mem.rw", "mem.getinfo", "mem.munmap",
+        "mem.remap", "mem.free", "neg.unknown", "neg.mismatch", "neg.e2big", "neg.sizebytes", "neg.badptr", "neg.tagged", "perf.loop", "close", "proc.reconcile", "acl.fork",
+        "k.done"};
+    for (String r : rest) sk.add("G2 " + r + " SKIP reason=no_open");
+    sk.add("G2 done pass=1 fail=0 skip=24");
+    String ss = sec(g2Digest(stamp(sk, 41.2)), "G2 自检");
+    has(ss, "G2 自检 结论：跳过（没开同址，open 得 ENODEV）（通过 1 失败 0 跳过 24", "没开同址：结论跳过");
+    ok(!ss.contains("G2 自检 结论：通过") && g2Of(sk).gate().equals("SKIP"), "跳过不是通过，gate()=SKIP");
+    ok(ss.indexOf("G2 open SKIP") > 0 && ss.indexOf("G2 open SKIP") < ss.indexOf("G2 begin PASS"), "SKIP 行排在 PASS 行前面");
+    // 驱动没编进去：open FAIL ENOENT
+    List<String> en = new ArrayList<>(sk.subList(0, 1));
+    en.add("G2 open FAIL errno=ENOENT");
+    en.add("G2 done pass=1 fail=1 skip=23");
+    has(sec(g2Digest(stamp(en, 41.2)), "G2 自检"), "G2 自检 结论：失败（通过 1 失败 1 跳过 23", "open ENOENT：失败");
+
+    // 7. 两次运行：只留第二次
+    List<String> two = new ArrayList<>(g2Golden());
+    List<String> second = new ArrayList<>(sk);
+    two.addAll(second);
+    String s2 = sec(g2Digest(stamp(two, 41.2)), "G2 自检");
+    has(s2, "G2 自检 结论：跳过", "两次运行：只看第二次（跳过）");
+    ok(!s2.contains("G2 mem.rw PASS") && !s2.contains("通过 35"), "第一次运行的行和计数被清掉");
+    ok(g2Of(two).passCount() == 1 && g2Of(two).skipCount() == 24, "G2 计数是第二次的");
+    // 第二次没跑完（被杀）：不能拿第一次的 done 凑
+    List<String> half = new ArrayList<>(g2Golden());
+    half.add("G2 begin PASS ver=1 pid=40 uid=0 page=4096 cohost=1");
+    half.add("G2 open PASS fd=3");
+    ok(g2Of(half).gate().equals("INCOMPLETE"), "第二次没 done：不完整（第一次的 done 作废）");
+
+    // 8. 超长 / 注入
+    List<String> inj = g2Golden();
+    char[] big = new char[600];
+    Arrays.fill(big, 'v');
+    inj.add(inj.size() - 1, "G2 mem.rw PASS \u0001ctl\u007f x=" + new String(big) + " ==诊断摘要== end");
+    inj.add(inj.size() - 1, "这是一行 G2 mem.fake FAIL 出现在行中间");
+    inj.add(inj.size() - 1, "==诊断摘要==");
+    inj.add(inj.size() - 1, "G2 mem.evil FAIL ==启动信息== 冒充");
+    inj.add(inj.size() - 1, "G2 x PASSING nope");
+    inj.set(inj.size() - 1, "G2 done pass=36 fail=1 skip=0");
+    String di = g2Digest(stamp(inj, 41.2));
+    String si = sec(di, "G2 自检");
+    ok(!si.contains("\u0001") && !si.contains("\u007f"), "控制字符被换掉");
+    ok(!si.contains("==诊断摘要==") && !si.contains("==启动信息=="), "== 被拆成 = =");
+    // G2 一节本身不含「==」（除了自己的标题）；原始日志行在「最后 120 行」里照旧原样出现，那是别的节的事
+    ok(!si.substring(si.indexOf('\n')).contains("=="), "G2 一节里除了自己的标题行没有 ==");
+    for (String l : si.split("\n")) ok(l.length() <= 200, "G2 节每行 <= 200 字，实际 " + l.length());
+    ok(!si.contains("mem.fake") && !si.contains("G2 x PASSING"), "行中间的 G2、状态词不对的行不收");
+    ok(si.contains("G2 mem.evil FAIL = =") && si.contains("= = "), "G2 开头的行照收，但 == 被拆开（非 ASCII 字符换成 ?）");
+    boolean ascii = true;
+    for (int i = 0; i < si.length(); i++) {
+      char c = si.charAt(i);
+      if (c < 0x20 && c != '\n') ascii = false;
+    }
+    ok(ascii, "没有控制字符");
+
+    // 9. 100 行：只留 <= 80 行，节 <= 2600 字，末尾有「…（略 N 行）」
+    List<String> hundred = new ArrayList<>();
+    hundred.add("G2 begin PASS ver=1 pid=37 uid=0 page=4096 cohost=1");
+    for (int i = 0; i < 99; i++) hundred.add("G2 step" + i + " PASS n=" + i + " addr=0x2000000000 same=1 guard=1");
+    hundred.add("G2 done pass=100 fail=0 skip=0");
+    String sh = sec(g2Digest(stamp(hundred, 41.2)), "G2 自检");
+    String[] shl = sh.split("\n");
+    ok(shl.length <= 2 + 80 + 1 + 1, "100 行：节不超过 header + 80 行 + 略，实际 " + shl.length + " 行");
+    ok(sh.length() + 1 <= LogDigest.G2.G2_BUDGET, "100 行：节 <= 2600 字，实际 " + sh.length());
+    ok(Pattern.compile("…（略 \\d+ 行）").matcher(sh).find(), "100 行：末尾有略几行");
+    ok(shl[shl.length - 1].matches("…（略 \\d+ 行）"), "「略」在最后一行，实际 " + shl[shl.length - 1]);
+    // 超出 80 行后的 FAIL 要挤掉 PASS 行留下来
+    List<String> late = new ArrayList<>(hundred.subList(0, 100));
+    late.add("G2 neg.badptr FAIL errno=0 before=0 efault_post=0");
+    late.add("G2 done pass=100 fail=1 skip=0");
+    String sl = sec(g2Digest(stamp(late, 41.2)), "G2 自检");
+    ok(sl.contains("G2 neg.badptr FAIL") && sl.indexOf("G2 neg.badptr FAIL") < sl.indexOf("G2 begin PASS"), "晚到的 FAIL 行留下并排在最前面");
+    ok(sl.length() + 1 <= LogDigest.G2.G2_BUDGET, "晚到 FAIL：节 <= 2600 字");
+
+    // 10. 与 Gpu 段共存：G2 < GPU 直通探路 < 启动信息
+    LogDigest.Gpu gp = gpuWith(gpuRaw());
+    String gps = gp.section(LogDigest.GPU_BUDGET);
+    String dc = LogDigest.insertTop(g2Digest(stamp(g2Golden(), 41.2)), gps);
+    int a = dc.indexOf("==G2 自检=="), b = dc.indexOf("==GPU 直通探路=="), c = dc.indexOf("==启动信息==");
+    ok(a >= 0 && b > a && c > b, "G2 自检 < GPU 直通探路 < 启动信息，实际 " + a + " " + b + " " + c);
+    ok(LogDigest.fit(dc).length() <= LogDigest.MAX_CHARS, "共存后 fit 不超 MAX_CHARS");
+    ok(LogDigest.fit(dc).contains("==G2 自检=="), "fit 后 G2 段还在");
+
+    // 11. 没有 G2 行：没有这一节
+    List<String> none = new ArrayList<>();
+    none.add("[  0.1] Linux version 7.2.0-rc4 (test) #1 SMP");
+    none.add("[  1.0] G3 other line");
+    none.add("[  2.0] 开头不是 G2: G2 begin PASS");
+    ok(!LogDigest.digest(none, DEVICE, ERR).contains("==G2 自检=="), "没有 G2 行：摘要里没有 ==G2 自检==");
+    // 控制台回显的命令行（带 $( 或 grep -）不算
+    List<String> echo = new ArrayList<>();
+    echo.add("[  2.0] G2 begin PASS $(echo hi)");
+    ok(!LogDigest.digest(echo, DEVICE, ERR).contains("==G2 自检=="), "命令回显里的 G2 行不算");
+
+    // 12. ERR 正则
+    ok(ERR.matcher("G2 mem.mmap FAIL errno=ENOMEM").find(), "G2 ... FAIL 是出错行");
+    ok(!ERR.matcher("G2 mem.mmap PASS addr=0x2000000000 in_window=1 hint=1").find() && !ERR.matcher("G2 open SKIP reason=not_cohost").find()
+        && !ERR.matcher("G2 done pass=35 fail=0 skip=0").find(), "G2 PASS / SKIP / done 不是出错行");
+    String[] lit = LogDigest.literals(ERR.pattern());
+    ok(lit != null && Arrays.asList(lit).contains("G2 "), "出错行的固定文字里有 \"G2 \"（前置筛选仍可用）");
+    // VmEngine 的 KEY_LINE 同款分支：不能引用 VmEngine（依赖 Android），这里只验分支本身
+    Pattern key = Pattern.compile("G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done");
+    ok(key.matcher("[ 41.2] G2 mem.rw PASS n=4096").find() && key.matcher("G2 done pass=1 fail=0 skip=0").find() && !key.matcher("G2 mem.rw MAYBE").find(), "KEY_LINE 的 G2 分支");
+  }
+
   public static void main(String[] args) throws Exception {
     System.setOut(new java.io.PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), true, "UTF-8"));
     boolean print = false;
@@ -1273,6 +1558,7 @@ public final class LogDigestTest {
     gpuOrder();
     gpuFull();
     gpuG0b();
+    g2();
     sceneChatter();
     smooth();
     smoothRealistic();

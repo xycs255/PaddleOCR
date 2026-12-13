@@ -1,6 +1,6 @@
 # GPU 直通（kgsl）设计
 
-状态：设计 + **G0A 子集已实现，并在用户手机（OnePlus PJZ110，Android 16，内核 6.6.89，Adreno 830）上跑过一次（v113，2026-12-13）：判决 PASSTHROUGH_CANDIDATE**，数字见 14.7.1；G0B 的精确定义见 14.8（**已实现，只做过云端编译与 host 自检，没上过手机（v114）**；实现与 14.8 有出入的地方见 14.8.9），G1 之后都没有一行实现。云端环境不能开机、不能编内核、没有 Adreno，所以本文里没有被 G0A 真机数据覆盖到的「手机上会怎样」仍是推断，已逐条标出。
+状态：设计 + **G0A 子集已实现，并在用户手机（OnePlus PJZ110，Android 16，内核 6.6.89，Adreno 830）上跑过一次（v113，2026-12-13）：判决 PASSTHROUGH_CANDIDATE**，数字见 14.7.1；G0B 的精确定义见 14.8（**已实现，v114 在用户手机上跑过一次：`PASSTHROUGH_CANDIDATE`，`g0b=PASS`，G0 门槛的硬项全部满足；数字、评审与 PERFCOUNTER 规则决定见 14.7.2**；实现与 14.8 有出入的地方见 14.8.9）。**G2（内核转发最小闭环）2026-12-13 起进行中，范围见 13.1**；G1、G3 之后都没有一行实现。云端环境不能开机（用户禁止云端测试，内核只做编译）、没有 Adreno，所以本文里没有被 G0A / G0B 真机数据覆盖到的「手机上会怎样」仍是推断，已逐条标出。
 关联：[roadmap.md](roadmap.md) 阶段 1「kgsl 直通原型」，[cohost.md](cohost.md)（同址内核，本方案的前提）。
 
 证据标签：**[核]** 本文作者对着仓库源码 / 头文件 / NDK 核过；**[侦]** 侦察笔记里读过的第三方源码（kgsl **5.10** 内核树、Mesa Turnip、AOSP sepolicy），没有在手机上验过；**[侦6]** 读过的 **6.6** kgsl 源码与 UAPI 头：OnePlus 官方开源的 PJZ110_16.0.9.401 同步提交（`OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750`，`vendor/qcom/opensource/graphics-kernel`，配套内核树 6.6.118；手机跑的是 6.6.**89**，**UAPI 头 md5 与 6.6.66 / 6.6.118 各分支完全相同所以几乎可以肯定同样**，但驱动内部实现没有逐个中间版本核过）；**[推]** 推断；**[手机]** 手机上实测过（来自 14.7.1 的 G0A 结果，或标明待 G0B）；**[待手机]** 只有手机能回答、还没测。
@@ -11,8 +11,9 @@
 
 1. **做法**：同址（cohost）快速模式下，在 UML 客户机内核里加一个字符设备 `/dev/kgsl-3d0`（驱动 `kgslpt`），把 `open / ioctl / mmap / release` 转给 App 进程树里手机真正的 `/dev/kgsl-3d0`。客户机里跑的是**手机自己的 Adreno 用户态驱动**（运行时从手机 `/vendor` 读来，不入库、不分发）。出图走「宿主分配 AHardwareBuffer → 客户机用手机的 QTI mapper 导入 → 客户机 SurfaceFlinger 用 Adreno 合成 → 自写的客户机 HWC 把缓冲交给宿主 → `ASurfaceControl` 子层上屏」，零拷贝。gfxstream 整条路原样保留，是兜底、云端 CI 的唯一路径，也是 ROM 比手机旧时的唯一路径。
 2. **本方案不是新机制，而是新顺序**：把能一票否决整个方案的未知（SELinux / ColorOS、A16 厂商库能否在客户机里加载、A16 GSI 能否在 cohost 开机、SVM 映射行为）全部放在**不需要写内核转发**的台阶（G0、G1）里先问清；内核转发（G2、G3）在它们之后。
-3. **第一个手机实验是 G0**（App 里一个按钮，不开虚拟机，不改内核）。它的定义见第 14 节（G0A 已实现并在真机上跑过，结果见 14.7.1；G0B 的精确定义见 14.8），是本文最重要的一节。**G0A 的 PASSTHROUGH_CANDIDATE 只说明「读得到、申请得到」，不等于过 G0 门槛**：门槛要的真实 ioctl 追踪、出图环路、SVM 窗口扫描都在 G0B。
+3. **第一个手机实验是 G0**（App 里一个按钮，不开虚拟机，不改内核）。它的定义见第 14 节（G0A 已实现并在真机上跑过，结果见 14.7.1；G0B 的精确定义见 14.8），是本文最重要的一节。**G0A 的 PASSTHROUGH_CANDIDATE 只说明「读得到、申请得到」，不等于过 G0 门槛**：门槛要的真实 ioctl 追踪、出图环路、SVM 窗口扫描都在 G0B（**G0B 已在真机跑过，门槛的硬项全部满足，14.7.2；人工评审已做**）。
    - **G0A 真机结果的要点 [手机]**：Adreno 830（`Adreno830v2`）、GLES 3.2、Vulkan 1.3.284；内核 6.6.89；`/dev/kgsl-3d0` 对 `untrusted_app` 0666 可开；SVM 身份成立（`gpuaddr == mmap 地址 == 0x2000000000`，在 [64 GB, 256 GB) 内，hint 被采纳，同对象重映射 `EBUSY`）；宿主分配的 AHardwareBuffer 导出 dma-buf、往返、导入 kgsl 都成功（路线 H 的下限成立）。**没有任何一项触发一票否决**；但 G0A 一行客户机侧的东西都没碰，真正能杀方案的（G1 的 A16 厂商库加载、G5 的 QTI mapper 句柄、G6 的帧率）它回答不了。
+   - **G0B 真机结果的要点 [手机]（v114，14.7.2）**：G0 门槛的 5 条硬项全部满足，`trace.unknown` 只有两条（PERFCOUNTER_GET / PUT，无指针，规则决定见 14.7.2.3）；一次 GL + 一次 Vulkan + AHB 采样共 350 次 kgsl 调用、`GPU_COMMAND` GL 21 + Vulkan 22 次全部放行（`denied=0`）；SVM 窗口实测 [64 GB, 256 GB)、窗口外 `ENOMEM`、**宿主不强制对齐**；宿主出图环路 300/300 帧、60.3 Hz、但 **3 块缓冲没有余量**（`p2r` p99 = 1.94 个 vsync）。转发开销的 4.2 µs 只有陷入是实测，其余是占位系数，只是下限。**G0B 同样对客户机侧没有信息。**
    - **6.6 与设计依据的 5.10 差别很小 [侦6]**：所有旧 ioctl 号与结构大小不变，只多一个 ioctl（nr 0x60 `READ_CALIBRATED_TIMESTAMPS`）、7 个 GETPROPERTY 类型、1 个内存 flag、1 个 UBWC 版本；但**有几条行为性结论要改**（宿主只按 nr 分发、导入对象不能经 kgsl fd 做 CPU mmap、窗口外是 `-ENOMEM`、阻塞等待返回 `-ERESTARTSYS`、`timeout=0` 是永久等待），逐条见第 2、6、7、8 节。
 4. **诚实预期**：直通的全部台阶要约 **18–26 周**（单人，±30%），其中在 G5（上屏）之前**没有任何肉眼可见的 60 帧收益**。如果目标只是「界面更顺」，更便宜的东西（任务 #82 查清画面卡的真正瓶颈、gfxstream 上的 GLES 3.2 / ADPF / 帧率提示）应并行先做（第 15 节）。直通只有在 G6 的同场景对比里**确实赢过 gfxstream** 才会默认开启；赢不了就留作实验功能，这是明确的退出条件，不是失败。
 5. **安全一句话**：直通只在快速模式成立，开了之后客户机里**每个进程都握着手机真实 GPU 驱动的原始访问**，能提交任意命令流、能碰手机内核 kgsl 驱动的全部攻击面。不越过 App 沙盒，但新增了「客户机里装的不可信 App → 手机内核驱动」这条路。默认关，用户显式打开，安全模式永远走 gfxstream。
@@ -45,14 +46,14 @@
 | V1 | 宿主 kgsl 的 SVM 映射「不可重做」：`_gpu_set_svm_region()` 里 `entry->memdesc.gpuaddr` 已非零就返回 `-EBUSY` | **[核]** `drivers/gpu/msm/kgsl.c`（OnePlus sm8475 5.10）原文如此；**[侦6]** 6.6（`kgsl.c:4806-4817`）代码相同；**[手机]** G0A：`munmap` 后同址 / 异址再 `mmap` 同一对象都是 `EBUSY`。后果：对 `USE_CPU_MAP` 缓冲，宿主 mmap 一旦被 munmap，**再也映射不回来**。**V1 在这台手机上成立**，补丁 0068（躲冲刷）是必须的。 |
 | V2 | cohost 的 `flush_tlb_mm()` 会把整段 `[lo,hi)` 的宿主映射 `munmap` 掉，连设备映射一起 | **[核]** `arch/um/kernel/tlb.c` `flush_tlb_mm` → `um_cohost_flush_user` → `os_cohost_drop(s, e-s)`，条件 `mm_users > 1`（home 进程）；非 home 进程走 `os_cohost_shoot`。Android 进程几乎都多线程，所以必然触发。V1 + V2 ⇒ **必须让设备映射躲过冲刷**（kgsl-fd 设计的补丁 0068；shim 设计的「缺页重映射」对 SVM 对象是错的）。 |
 | V3 | `handle_page_fault` 有 `do { … } while (!pte_present(*pte))`，设备 VMA 的 `->fault` 若只做宿主映射不装客户机 PTE 会原地死循环 | **[核]** `arch/um/kernel/trap.c:494`。必须打补丁。 |
-| V4 | kgsl SVM 窗口 64 位进程 `[0x10_0000_0000, 0x40_0000_0000)` = [64 GB, 256 GB) | **[核]** sm8475 的 `kgsl_iommu.h`：`KGSL_IOMMU_SVM_BASE64 0x1000000000ULL`、`END64 0x4000000000ULL`。**[侦6]** 6.6 的四个常量逐字相同（`SVM_BASE64/END64` 与 `VA_BASE64/END64 = [256 GB, 512 GB)`，`kgsl_iommu.h:74-77`），`kgsl_iommu_svm_range()` / `set_svm_region` 逻辑相同。**[手机]** G0A：`gpuaddr = mmap 地址 = 0x2000000000`（128 GB），在窗口内，hint 被采纳。**窗口上下界仍没扫**（G0B `kgsl.svm`，可用 6.6 新增的 `GETPROPERTY(GPU_VA64_SIZE 0x2C)` 读非 SVM VA 大小）。**另外有个非 SVM 区间 [256 GB, 512 GB)**：导入的 dma-buf、非 `USE_CPU_MAP` 对象的 GPU VA 落在这里，不对应任何 CPU 地址（见 V10）。 |
+| V4 | kgsl SVM 窗口 64 位进程 `[0x10_0000_0000, 0x40_0000_0000)` = [64 GB, 256 GB) | **[核]** sm8475 的 `kgsl_iommu.h`：`KGSL_IOMMU_SVM_BASE64 0x1000000000ULL`、`END64 0x4000000000ULL`。**[侦6]** 6.6 的四个常量逐字相同（`SVM_BASE64/END64` 与 `VA_BASE64/END64 = [256 GB, 512 GB)`，`kgsl_iommu.h:74-77`），`kgsl_iommu_svm_range()` / `set_svm_region` 逻辑相同。**[手机]** G0A：`gpuaddr = mmap 地址 = 0x2000000000`（128 GB），在窗口内，hint 被采纳。**窗口上下界 [手机] G0B 已扫**：`lo=0x1000000000`、`hi=0x4000000000`，窗口外 / 低于下界 / 跨上沿都是 `ENOMEM`，`GPU_VA64_SIZE=0x4000000000`（非 SVM VA 256 GB），见 14.7.2。**另外有个非 SVM 区间 [256 GB, 512 GB)**：导入的 dma-buf、非 `USE_CPU_MAP` 对象的 GPU VA 落在这里，不对应任何 CPU 地址（见 V10）。 |
 | V5 | ioctl 数值与结构大小 | **[核]** 对着 `kgsl510.h` 用 host gcc 编出的表核过（`GETPROPERTY c0180902`、`GPU_COMMAND c040094a`、`GPUOBJ_IMPORT c0200948`、`TIMESTAMP_EVENT c0200933`、`WAITTIMESTAMP_CTXTID 400c0907` 等）。**[侦6] 已对 6.6 头重核（host gcc 编出 71 行表，与 5.10 的 70 行逐行 diff）：所有已有 ioctl 号和结构大小一字不差，只多一行 `READ_CALIBRATED_TIMESTAMPS` = `_IOWR(0x09,0x60,…)` = `c0200960`（结构 32 字节）**；`kgsl_uapi_min.h` 的全部 `_Static_assert` 对 5.10 与 6.6 头都编译通过（本次重跑），常量宏值一致，所以 `kgsl_uapi_min.h` 的号和结构**不需要改**（只有头注释里「结构只会在尾部多字段」一句过时，已有 6.6 头可比，G0B 实现时顺手改成「已核 6.6：结构大小 / 偏移不变」）。**[手机]** G0A 用这些号和结构在 6.6.89 上 GETPROPERTY / DRAWCTXT / ALLOC_ID / GPUOBJ_INFO / IMPORT / FREE 全部正常，布局没漂移。 |
 | V6 | 借用进程的 seccomp 过滤器只拦「指令地址 < `guest_top`」的 `svc`，更高地址的 `svc` 放行 | **[核]** `os-Linux/cohost.c` `os_cohost_trap_setup`。shim 设计的「gadget」（客户代码跳到内核镜像里的 `svc; ret` 直接发宿主系统调用）因此技术上成立，**但等于给客户机每个进程任意宿主系统调用**，只能当一次性实验，不进产品（见第 4 节）。 |
 | V7 | NDK 30 公共 API 够用：`ASurfaceTransaction_setBufferWithRelease` 是 **API 36**；`AHardwareBuffer_sendHandleToUnixSocket/recvHandleFromUnixSocket` API 26；`AHardwareBuffer_isSupported` API 29；`ASurfaceControl_createFromWindow` API 29；`APerformanceHint_*` | **[核]** `surface_control.h:407-412`、`hardware_buffer.h:593/658`、`performance_hint.h`。**没有**公共的 dma-buf→AHardwareBuffer（`createFromHandle/getNativeHandle` 只在 llndk systemapi），所以出图必须是「宿主分配」。 |
 | V8 | `msm_kgsl.h` 不在 NDK sysroot | **[侦]** 侦察已搜过。UAPI 头来自 kernel 树 / Mesa 镜像；GPL-2.0 WITH Linux-syscall-note，是否整份入库由 lead 定，本文默认自己写最小头 `kgsl_uapi_min.h`（只含常量和用到的结构）。 |
 | V9 | 现有探针模板 | **[核]** `bench/android/app/build.gradle.kts:20-33` 的 `buildVmbench`（NDK clang 把 `bench/native/*.c` 编成可执行的 `lib*.so`），`VmEngine.java` 的 `c0Run()`（逐行读 `C0 PASS/FAIL …`）、`digestNow()`（`DIGEST_RESERVE`）、`LabScreen.kt:423-431` 的 `ListRow`。G0 沿用这些，不另起炉灶。 |
 | V10 | 导入的 dma-buf 不能经 kgsl fd 做 CPU `mmap`（G0A 唯一的 ✗：`map=EINVAL content=0` 的原因） | **[核]** 5.10 与 **[侦6]** 6.6 同：`kgsl_dmabuf_ops` 只有 `.free` / `.put_gpuaddr`，没有 `.vmflags` / `.vmfault`（`kgsl.c:364`）；`get_mmap_entry()` 对这种对象一律 `-EINVAL`（`kgsl.c:4757`，`kgsl_mmap` 与 `kgsl_get_unmapped_area` 都先调它）；`kgsl_setup_dma_buf()` 还会把 `USE_CPU_MAP` 静默清掉（`kgsl.c:3527`，注释 `USE_CPU_MAP is not impemented for ION`）。**[手机]** G0A `map=EINVAL` 与此一致。结论：**这不是 6.6 的变化，也不是路线 H 的问题，而是 G0A 探针的判据写错了**（14.7.1）。真 Adreno blob 对 gralloc 缓冲做 CPU 访问也是 mmap **dma-buf fd**，不是 mmap kgsl fd；kgsl 只负责建 GPU 侧映射。所以 kgslpt 的 `mmap` 对导入对象返回宿主给的 `-EINVAL` 就是正确语义，不用特殊处理（`GPUOBJ_INFO.gpuaddr` 会落在 [256 GB, 512 GB)，`flags` 不含 `USE_CPU_MAP`，可用来确认）。 |
-| V11 | 宿主 kgsl 的 ioctl 分发**只看 nr**，不要求用户 cmd 与表里的 cmd 全等 | **[侦6]** `kgsl_ioctl_helper()`（`kgsl_ioctl.c`，与 5.10 逐字相同）：`nr = _IOC_NR(cmd)` 作数组下标，`data[128]` 清零；`copy_in/out` 取 `min(用户 size, 内核 size)`，且只有「内核 cmd 与用户 cmd 同时带 `IOC_IN`（`IOC_OUT`）」才拷。nr ≥ 表长或函数为 `NULL` → `-ENOIOCTLCMD`，再落到 `adreno_ioctl()`，它按**完整 cmd 值**匹配（`PERFCOUNTER_GET/PUT/QUERY/READ`、`PREEMPTIONCOUNTER_QUERY`、新的 `READ_CALIBRATED_TIMESTAMPS`），其它 `-ENOTTY`。后果：客户机若传来清掉了 `IOC_IN` 的 cmd，宿主会跳过 copy_in、用全零结构执行。**转发层必须用规则表里的规范 cmd 发给宿主，不能原样转发客户机的 cmd**（6.1 第 1–2 条已据此改）。**sparse 系列**（`SPARSE_PHYS_ALLOC/FREE`、`SPARSE_VIRT_ALLOC/FREE`、`SPARSE_BIND`、`GPU_SPARSE_COMMAND`）在通用表里是 `NULL`，落到 adreno 表 `-ENOTTY`：**这台手机上这几个号不存在**，规则表不用写。 |
+| V11 | 宿主 kgsl 的 ioctl 分发**只看 nr**，不要求用户 cmd 与表里的 cmd 全等 | **[侦6]** `kgsl_ioctl_helper()`（`kgsl_ioctl.c`，与 5.10 逐字相同）：`nr = _IOC_NR(cmd)` 作数组下标，`data[128]` 清零；`copy_in/out` 取 `min(用户 size, 内核 size)`，且只有「内核 cmd 与用户 cmd 同时带 `IOC_IN`（`IOC_OUT`）」才拷。nr ≥ 表长或函数为 `NULL` → `-ENOIOCTLCMD`，再落到 `adreno_ioctl()`，它调的 `adreno_ioctl_helper()` **同样只按 nr 匹配**（[核] G0B 评审时核过 `adreno_ioctl.c:267`，早先写的「按完整 cmd 值」是错的；type 也不看，所以宿主 kgsl fd 上任何 type 的 `nr=0x38` 都会被当成 `PERFCOUNTER_GET`，转发层必须有 type 白名单；表里有 `PERFCOUNTER_GET/PUT/QUERY/READ`、`PREEMPTIONCOUNTER_QUERY`、新的 `READ_CALIBRATED_TIMESTAMPS`），其它 `-ENOTTY`。后果：客户机若传来清掉了 `IOC_IN` 的 cmd，宿主会跳过 copy_in、用全零结构执行。**转发层必须用规则表里的规范 cmd 发给宿主，不能原样转发客户机的 cmd**（6.1 第 1–2 条已据此改）。**sparse 系列**（`SPARSE_PHYS_ALLOC/FREE`、`SPARSE_VIRT_ALLOC/FREE`、`SPARSE_BIND`、`GPU_SPARSE_COMMAND`）在通用表里是 `NULL`，落到 adreno 表 `-ENOTTY`：**这台手机上这几个号不存在**，规则表不用写。 |
 | V12 | 阻塞等待的语义 | **[侦6]** `WAITTIMESTAMP_CTXTID` 走 `wait_event_interruptible_timeout`（`adreno_drawctxt.c:168`），**`timeout == 0` 是永久等待**（`if (timeout == 0) timeout = UINT_MAX`，`:160-163`），超时 `-ETIMEDOUT`，context 失效 `-EDEADLK`，已 detach `-ENOENT`；`TIMELINE_WAIT` 用 `dma_fence_wait_timeout(fence, true, …)`（`kgsl_timeline.c`），`tv_sec/tv_nsec` 是**相对**时间，**0 = 只查询（未触发 `-EBUSY`）**，`tv_sec ≥ KTIME_SEC_MAX` = 永久，超时 `-ETIMEDOUT`，换成 jiffies 有取整。被信号打断都返回 `-ERESTARTSYS`：带 `SA_RESTART` 的处理函数下宿主内核**自动重启系统调用，用户态看不到 `EINTR`，且 timeout 按原参数重新计时**（打断足够频繁时可能永远等不完，详见第 8 节）。以上是源码推断，**实际行为 [待手机]**（G0B `kgsl.wait`）。 |
 | V13 | 手机 kgsl 与读过的 6.6 源码是否一致 | **[侦6] 没有证明**：读的是 6.6.118（PJZ110 16.0.9.401），手机 6.6.89。UAPI 头相同（md5 对 6.6.66 / 6.6.118 各分支）；`dmabuf_ops` 无 vmflags 这类实现细节在 5.10 与 6.6.118 两头一致，中间版本改掉的可能性极低，而且 G0A 的 `map=EINVAL` 已在 6.6.89 手机上复现了它。驱动内部（等待路径、`GPU_COMMAND` 在 queue 满时的阻塞行为、gen8 硬件调度 / hw fence 对 UAPI 的影响）**[待手机]**，由 G0B 追踪回答。 |
 
@@ -125,12 +126,12 @@
 
 | 补丁 | 内容 | 新增 / 改动 | 落在哪一级 |
 |---|---|---|---|
-| 0067 `um-hostdev-map` | 通用宿主设备映射：`um_hostdev_mmap(vma, host_fd, off)`（先 `um_tlb_sync`，整块 VMA 一次 `mmap(MAP_FIXED)`，prot 取自 `vm_flags`）；统一 `vm_operations_struct`：`close` → 宿主 munmap（非 home 进程走 `os_cohost_shoot`）、`fault` → 重映射兜底、`may_split` / `mremap` 拒绝、`mprotect` 转宿主、`access` 返回 -EIO；`mm->context.cohost_devmaps` 计数 | 新 `arch/um/kernel/hostdev.c`、`include/asm/hostdev.h`、`os-Linux/hostdev.c`（一行 `mmap/munmap/mprotect` 封装，**新增 `os_cohost_map_fd()`，不复用只认 4K 的 `os_cohost_map`**）；改 `include/asm/mmu.h` | G2 |
+| 0067 `um-hostdev-map` | 通用宿主设备映射：`um_hostdev_mmap(vma, host_fd, off)`（先 `um_tlb_sync`，整块 VMA 一次 `mmap(MAP_FIXED)`，prot 取自 `vm_flags`）；统一 `vm_operations_struct`：`close` → 宿主 munmap（非 home 进程走 `os_cohost_shoot`；只有原始 VMA 的 close 才算，`mremap` 失败留下的副本带不同的 `vm_private_data`，不算）、`fault` **一律 `VM_FAULT_SIGBUS`**（不重映射，只计数 + 限速日志，用户态与内核态访问分开计）、`may_split` / `mremap` 拒绝、`mprotect` 只接受整个 VMA 且不带 `VM_EXEC` 才转宿主（其余 `-EINVAL`）、`access` 返回 -EIO；`mm->context.cohost_devmaps` 计数 | **G2 实际落地**：新 `arch/um/kernel/hostdev.c`、`include/asm/hostdev.h`，复用现成的 `os_map_memory / os_unmap_memory / os_protect_memory`（`os.h`、`os-Linux/*`、`mmu.h` 都不动，它们被 20 多个补丁碰过）；`cohost_devmaps` 计数留给 0068（原计划：新 `os-Linux/hostdev.c`、新增 `os_cohost_map_fd()`、改 `include/asm/mmu.h`）| G2 |
 | 0068 `um-cohost-skip-device-vmas` | `um_cohost_flush_user()` 与 `os_cohost_shoot()` 在 `cohost_devmaps>0` 时按 VMA 把范围切开**跳过设备 VMA**；`trap.c:494` 循环加出口：设备 VMA 上 `VM_FAULT_NOPAGE` 且无 PTE → 用户态缺页返回 0、内核态访问返回 -EFAULT | 改 `arch/um/kernel/tlb.c`、`trap.c` | G3（G2 用单线程自检程序，`mm_users==1` 时本来就不 munmap，不依赖它） |
 | 0069 `um-hostfd` | 宿主 fd 包装文件（匿名 inode）：fops 转发 `llseek / read / write / unlocked_ioctl / poll / mmap / release`；`hostfd_wrap()`、`hostfd_lookup()`（**只认自己的 fops**）；控制设备 `/dev/vmhostfd`：`HOSTFD_EXPORT(guest_fd)→宿主 fd 号`、`HOSTFD_IMPORT(宿主 fd 号)→客户 fd`；poll 经 `um_request_irq(UM_IRQ_ALLOC, host_fd, IRQ_READ, …)` | 新 `arch/um/drivers/hostfd_kern.c`、`hostfd_user.c`、`hostfd.h` | G3 |
-| 0070 `um-kgslpt` | `/dev/kgsl-3d0`（`misc_register`，mode 0666）、`open`（借用进程检查 + 宿主 `open("/dev/kgsl-3d0")`，**路径写死，不接受客户机给路径**）、`unlocked_ioctl`、`mmap`、`get_unmapped_area`（SVM 窗口内选址）、`read`、`release`（显式 `os_close_file`：宿主 fd 表共用，客户进程死了宿主 fd 不会自动关）、`/proc/kgslpt`（计数、未知 ioctl 环形日志、宿主 fd 对账）。**规则引擎 `kgslpt_marshal.c` 是纯 C、不含 Linux 头**（`copy_from/to_user`、`kmalloc`、`fd_translate` 走函数表），可在云端用 host gcc 单测 | 新 `arch/um/drivers/kgslpt_kern.c`、`kgslpt_user.c`（`os_*` 调用）、`kgslpt_marshal.c/.h`、`kgslpt_rules.c`、`kgslpt_uapi.h`；改 `drivers/Kconfig`（`UML_KGSLPT`）、`Makefile`；`android/kernel/android.config` 加一行 | G2（原始模式 + 顶层结构）→ G3（规则表） |
-| 0071 `um-dmaheap-shim`（可选） | 客户机 `/dev/dma_heap/{system,system-uncached,qcom,system*}` 与可选 `/dev/ion`，`DMA_HEAP_IOCTL_ALLOC` 转宿主 `system` / `system-uncached`，返回 fd 包装 | 新 `arch/um/drivers/dmaheap_pt_kern.c` | 仅当 G0 追踪证明 blob 自己开堆 |
-| 0072 `um-kgslpt-selftest` | `/proc/kgslpt-test`（仿 `cohost_test.c` 的 `/proc/cohost-kvm-test`）：借用进程内跑自检，每项一行 | 新 | G2 / G3 |
+| 0070 `um-kgslpt` | `/dev/kgsl-3d0`（`misc_register`，mode 0666）、`open`（借用进程检查 + 宿主 `open("/dev/kgsl-3d0")`，**路径写死，不接受客户机给路径**）、`unlocked_ioctl`、`mmap`、`get_unmapped_area`（SVM 窗口内选址）、`release`（**没有 `read` / `write` 操作**）（显式 `os_close_file`：宿主 fd 表共用，客户进程死了宿主 fd 不会自动关）、`/proc/kgslpt`（计数、未知 ioctl 环形日志、宿主 fd 对账）。**默认关**：内核命令行没有 `kgslpt=1` 时不注册设备（`/proc/kgslpt` 仍在，`state gate=disabled`），App 只在 G2 自检 / 直通模式加这个参数；全局最多 64 个并发 open、每个客户机 tgid 最多 8 个（`-EMFILE`）；每次 open 有配额（上下文 16、对象 256、总字节 1 GiB，单个对象 ≤ 256 MB）；GETPROPERTY 是类型白名单（带指针的类型不转发），DRAWCTXT_CREATE / GPUMEM_ALLOC_ID 的 flags 是白名单（13.1 第 6–9 条）。**规则引擎 `kgslpt_marshal.c` 是纯 C、不含 Linux 头**（`copy_from/to_user`、`kmalloc`、`fd_translate` 走函数表），可在云端用 host gcc 单测 | 新 `arch/um/drivers/kgslpt_kern.c`（**G2 不需要 `kgslpt_user.c`**：`os_open_file / os_ioctl_generic / os_close_file` 在 `*_kern.c` 里直接调就够）、`kgslpt_marshal.c/.h`、`kgslpt_rules.c`、`kgslpt_uapi.h`；改 `arch/um/drivers/Kconfig`（`UML_KGSLPT`；自检另有 `UML_KGSLPT_SELFTEST`）、`arch/um/drivers/Makefile`；`android/kernel/android.config` 加一行 | G2（原始模式 + 顶层结构）→ G3（规则表） |
+| 0071 `um-dmaheap-shim`（可选） | 客户机 `/dev/dma_heap/{system,system-uncached,qcom,system*}` 与可选 `/dev/ion`，`DMA_HEAP_IOCTL_ALLOC` 转宿主 `system` / `system-uncached`，返回 fd 包装 | 新 `arch/um/drivers/dmaheap_pt_kern.c` | **待 `trace.open.*` 确认，倾向必需**（G0B：`heap_direct=1`，14.7.2.4） |
+| 0072 `um-kgslpt-selftest` | `/proc/kgslpt-test`（仿 `cohost_test.c` 的 `/proc/cohost-kvm-test`）：在内核里用假后端跑规则引擎的冒烟用例 + 对账，每项一行 `G2 k.<步骤> PASS|FAIL …`；客户机里的 `kgslpt-selftest` 最后把这些行原样转出（13.1） | 新 `arch/um/drivers/kgslpt_test.c`（Kconfig `UML_KGSLPT_SELFTEST`，要 `kgslpt=1` 才出现，权限 0400） | G2 / G3 |
 
 **所有 kgslpt 入口先检查** `os_cohost_is_borrower() && current->mm->context.cohost`，否则 `-ENODEV`（经典模式、混合模式没匹配的程序都落在这里，自然回退）。**不碰安全模式的行为。**
 
@@ -169,7 +170,7 @@
 `kp_forward(file, cmd, arg)`：
 
 1. 白名单：type ∈ {`0x09` kgsl, `'b'` dma-buf, `'>'` sync_file, `'H'` dma-heap（仅垫片设备）}；其余 `-ENOTTY`。**`'b'` 与 binder 的 type 相同**（`BINDER_WRITE_READ = _IOWR('b',1,…)`，`DMA_BUF_SET_NAME = _IOW('b',1,…)` nr 都是 1，只有 dir / size 不同），所以 `'b'` 的规则必须挂在 hostfd 包装文件上（按 fd 的类别区分），不能只按 type 放行。
-2. **按完整 cmd 值（含方向与 size 位）匹配规则**（不是只按 `(type, nr)`）；**没有规则 → `-ENOTTY` + 计数 + 环形日志（cmd/size）**，不悄悄吞。`size > 4096` → `-E2BIG`。**发给宿主的 cmd 一律用规则里的规范值，不转发客户机原值**：宿主 kgsl 只看 nr，`IOC_IN/OUT` 与 size 取自用户 cmd（V11），客户机可以构造「清掉 `IOC_IN`」的 cmd 让宿主拿零结构执行。
+2. **按完整 cmd 值（含方向与 size 位）匹配规则**（不是只按 `(type, nr)`）；**没有规则 → `-ENOTTY` + 计数 + 环形日志（cmd/size）**，不悄悄吞。`size > 4096` → `-E2BIG`。**发给宿主的 cmd 一律用规则里的规范值，不转发客户机原值**：宿主 kgsl 只看 nr（adreno 表的 `adreno_ioctl_helper` 也一样，type 都不看，G0B 评审核过），`IOC_IN/OUT` 与 size 取自用户 cmd（V11），客户机可以构造「清掉 `IOC_IN`」的 cmd 让宿主拿零结构执行。
 3. `kmalloc` 顶层缓冲，`copy_from_user`；对每个指针字段先 `untagged_addr()`（arm64 TBI 标签，[手机] 客户机 bionic 是否打标未查），校验 `count×elem ≤ cap`（单数组 ≤ 1 MB / 16384 项，单次总预算 ≤ 1 MB），`kmalloc` 弹跳缓冲，`copy_from_user`，**把顶层缓冲里的指针改写成弹跳地址，原值存起来**；嵌套按子规则递归，深度 ≤ 3。
 4. `FD_IN`：`fget(客户 fd)`，**只接受 hostfd 包装文件或 kgslpt 文件**，换成宿主 fd 号。客户机内部的 fd（ashmem、memfd、客户机自己的 dma-buf）→ `-EINVAL`（宿主 kgsl 导入不了，这就是缓冲必须由宿主分配的原因）。持有 `fget` 引用到调用返回，防止另一线程 `close` 后宿主 fd 号被复用。
 5. `os_ioctl_generic(hostfd, cmd, kbuf)`。**宿主调用之后不做任何重试**（非幂等 ioctl 不会重复执行）；`-EINTR` 的处理见第 8 节。
@@ -197,7 +198,8 @@
 | | GPU_AUX_COMMAND 57 `c0300957` | `cmdlist` → `kgsl_gpu_aux_command_generic[]` → 其 `priv` 指向 bind `rangeslist` / timeline `timelines`；`synclist` 同 GPU_COMMAND |
 | | GPUMEM_BIND_RANGES 56 `c0200956` | `ranges` PTR_ARRAY IN；`BIND_FENCE_OUT` 置位时 `fence_id` FD_OUT |
 | | GET_FAULT_REPORT 5e | `faultlist` → `kgsl_fault[]` → `fault`，三层，OUT |
-| C（可缺） | PERFCOUNTER_* 38–3b、PREEMPTIONCOUNTER_QUERY 4b、GPUOBJ_SET_INFO 4c、SUBMIT_COMMANDS 3d、MAP_USER_MEM 15、RECURRING_COMMAND 5f | G0B 追踪里出现才补；PERFCOUNTER 若 SELinux 本来就拒绝则不补。**sparse 系列（`SPARSE_PHYS_ALLOC/FREE` 50/51、`SPARSE_VIRT_ALLOC/FREE` 52/53、`SPARSE_BIND` 54、`GPU_SPARSE_COMMAND` 55）在 6.6 通用表里是 `NULL`，落到 adreno 表 `-ENOTTY`：不需要规则**（V11） |
+| **A 补充（G3；G0B 追踪里出现了）** | PERFCOUNTER_GET 38 `c0140938`（20 B，RW）/ PUT 39 `40100939`（16 B，W） | 无指针 / 无 fd，纯顶层结构：GET 输入 `groupid, countable`、输出 `offset, offset_hi`（弹跳缓冲先清零）。**默认只放行 ALWAYSON（`groupid == 0x1b && countable == 0`），其它 `-EACCES` + 计数；每个 open 文件 `perfcounter_outstanding` > 64 → `-EBUSY`；启动参数 `kgslpt.perfcounter=alwayson|all|off`**；生命周期跟宿主 fd 走（`release` 关 fd，宿主驱动逐个释放），不需要回滚（14.7.2.3）。**G2 里它们是未知 cmd** |
+| C（可缺） | PERFCOUNTER_QUERY 3a / READ 3b（G0B 没观测到，默认 `-ENOTTY`）、PREEMPTIONCOUNTER_QUERY 4b、GPUOBJ_SET_INFO 4c、SUBMIT_COMMANDS 3d、MAP_USER_MEM 15、RECURRING_COMMAND 5f | G0B 追踪里出现才补（v114 没出现）。**sparse 系列（`SPARSE_PHYS_ALLOC/FREE` 50/51、`SPARSE_VIRT_ALLOC/FREE` 52/53、`SPARSE_BIND` 54、`GPU_SPARSE_COMMAND` 55）在 6.6 通用表里是 `NULL`，落到 adreno 表 `-ENOTTY`：不需要规则**（V11） |
 | 非 kgsl | `'b'` DMA_BUF_IOCTL_SYNC / SET_NAME / EXPORT/IMPORT_SYNC_FILE；`'>'` SYNC_IOC_MERGE（`fd2` FD_IN + `fence` FD_OUT）/ FILE_INFO（`sync_fence_info` 数组，INOUT，两次调用）/ SET_DEADLINE；`'H'` DMA_HEAP_IOCTL_ALLOC（`fd` FD_OUT）；`lseek(SEEK_END)`（dma-buf 查大小）；`read/write` 弹跳 ≤ 64 KB | 全部挂在 hostfd 包装文件上 |
 
 **规则表的最终依据是 G0B 的真实 ioctl 追踪**（14.8 `trace.real`），上表是「内核源码（5.10 + 6.6）+ Turnip 推断」，不是 blob 实测 [侦][侦6]。G2 的 `/proc/kgslpt` 日志要与 G0B 追踪逐条对账（同一份 blob、同一个内核，两份应一致，有差异的就是规则或客户机环境的问题）。
@@ -213,9 +215,9 @@
 **这是整个方案里最危险的一点**（侦察和三份设计都指向它，V1 / V2 / V3 已核）。
 
 1. `kgslpt_mmap` 只在借用进程里工作（否则 `-ENODEV`）；`vm_flags |= VM_IO|VM_PFNMAP|VM_DONTEXPAND|VM_DONTDUMP|VM_DONTCOPY`（fork 不继承，与 kgsl 自身一致 [侦]）。
-2. **选址由客户机做，宿主只验证**：宿主 kgsl 的 `get_unmapped_area` 只看得到宿主 mm 里已映射的页，看不到客户机尚未缺页的 VMA。`file_operations.get_unmapped_area` 在客户机 VMA 树里自下而上找 [64 GB, 256 GB) 内的空位（V4），`align_mask` = 该对象的 kgsl 对齐 − 1。**kgsl 的对齐只会是 {4 KB, 64 KB, 1 MB, 2 MB}，上限 2 MB**（`kgsl_get_align()`：`bit ≥ ilog2(2M) → 2M；≥ 1M → 1M；≥ 64K → 64K；否则 4K`，`kgsl.c:4848`；对象大小 ≥ 2 MB 设 2 MB、≥ 1 MB 设 1 MB、≥ 64 KB 设 64 KB，导入对象最大 1 MB，`kgsl.c:3358-3361 / 3699`；**[侦6]**），所以**不需要「翻倍到 64 MB 再试」的分支**：对齐由 `GPUOBJ_INFO.flags` 里的 `KGSL_MEMALIGN` 位或按 size 规则推出，`MAP_FIXED` 地址不满足对齐宿主返回 `-EINVAL`（`get_svm_unmapped_area`：「Even fixed addresses need to obey alignment」）。选好后**当场**对宿主 `mmap(addr, len, prot, MAP_SHARED|MAP_FIXED, hostfd, pgoff<<12)`（先 `um_tlb_sync`，持写锁）。宿主错误码（**[侦6]**，窗口外与被占的真实返回值 [待手机] G0B `kgsl.svm`）：**窗口外、跨窗口边界、已被别的 GPU 对象占用 → `-ENOMEM`**（`kgsl_iommu_set_svm_region`：`iommu_addr_in_svm_ranges()` 假或与红黑树里的条目重叠都返回 `-ENOMEM`，**不是 `-ERANGE`**）；宿主 mm 里该地址已有映射且用 `MAP_FIXED_NOREPLACE` → `-EEXIST`；`-EBUSY` = 该对象已有 GPU 地址（V1）→ 直接返回；`-ERANGE` 的**真正原因是 `len != footprint`**（CPU-map 对象必须用 `mmapsize`；非 CPU-map 对象允许 `footprint` 或 `size` 两种长度），不是对齐，不重试。选址失败（`-ENOMEM/-EEXIST`）→ 候选后移，≤16 次。选址阶段做宿主 mmap 是因为只有这里能重试。窗口外的非 CPU-map 对象不受窗口限制（GPU VA 在 [256 GB, 512 GB)，不要求与 CPU 地址相同），同样 `MAP_FIXED` 到客户机选的地址。**6.6 另有一处内核内部重试**：`-ENOMEM` 时 `flush_workqueue(kgsl_driver.lockless_workqueue)` 后再试一次，用户态看不到。
+2. **选址由客户机做，宿主只验证**：宿主 kgsl 的 `get_unmapped_area` 只看得到宿主 mm 里已映射的页，看不到客户机尚未缺页的 VMA。`file_operations.get_unmapped_area` 在客户机 VMA 树里自下而上找 [64 GB, 256 GB) 内的空位（V4），`align_mask` = 该对象的 kgsl 对齐 − 1。**kgsl 的对齐只会是 {4 KB, 64 KB, 1 MB, 2 MB}，上限 2 MB**（`kgsl_get_align()`：`bit ≥ ilog2(2M) → 2M；≥ 1M → 1M；≥ 64K → 64K；否则 4K`，`kgsl.c:4848`；对象大小 ≥ 2 MB 设 2 MB、≥ 1 MB 设 1 MB、≥ 64 KB 设 64 KB，导入对象最大 1 MB，`kgsl.c:3358-3361 / 3699`；**[侦6]**），所以**不需要「翻倍到 64 MB 再试」的分支**：对齐由 `GPUOBJ_INFO.flags` 里的 `KGSL_MEMALIGN` 位或按 size 规则推出，**源码（`get_svm_unmapped_area`：「Even fixed addresses need to obey alignment」）说 `MAP_FIXED` 地址也要满足对齐，但 [手机] G0B `kgsl.svm` 证伪了：`unaligned=ok`（64 KB 对象放在只 4 KB 对齐的地址也成功），`align4k / 64k / 1m / 2m` 的最小成功对齐全是 `4k`——这台手机上宿主不强制对齐**，所以选址**不要求对齐，也不需要「对齐失败重试」**（G2 用 4 KB，对象自然对齐无害）。选好后**当场**对宿主 `mmap(addr, len, prot, MAP_SHARED|MAP_FIXED, hostfd, pgoff<<12)`（先 `um_tlb_sync`，持写锁）。宿主错误码（**[侦6]**，窗口外 / 低于下界 / 跨上沿的真实返回值 [手机] G0B：全是 `ENOMEM`，同对象重映射 `EBUSY`；被别的 GPU 对象占用时 [待手机]）：**窗口外、跨窗口边界、已被别的 GPU 对象占用 → `-ENOMEM`**（`kgsl_iommu_set_svm_region`：`iommu_addr_in_svm_ranges()` 假或与红黑树里的条目重叠都返回 `-ENOMEM`，**不是 `-ERANGE`**）；宿主 mm 里该地址已有映射且用 `MAP_FIXED_NOREPLACE` → `-EEXIST`；`-EBUSY` = 该对象已有 GPU 地址（V1）→ 直接返回；`-ERANGE` 的**真正原因是 `len != footprint`**（CPU-map 对象必须用 `mmapsize`；非 CPU-map 对象允许 `footprint` 或 `size` 两种长度），不是对齐，不重试。选址失败（`-ENOMEM/-EEXIST`）→ 候选后移，≤16 次。选址阶段做宿主 mmap 是因为只有这里能重试。窗口外的非 CPU-map 对象不受窗口限制（GPU VA 在 [256 GB, 512 GB)，不要求与 CPU 地址相同），同样 `MAP_FIXED` 到客户机选的地址。**6.6 另有一处内核内部重试**：`-ENOMEM` 时 `flush_workqueue(kgsl_driver.lockless_workqueue)` 后再试一次，用户态看不到。
    - 窗口与客户机布局：客户区 task_size = 320 GB（[侦] cohost.md），PIE 可执行文件从 ~213 GB 起（[侦]）也落在窗口内，所以窗口并非空的；选址是找洞，不是假定为空。窗口压力（WebView 之类越过 256 GB）[待手机]，`/proc/kgslpt` 记录重试次数。**ColorOS 钩子已不是问题**：5.10 里 `OPLUS_FEATURE_VIRTUAL_RESERVE_MEMORY` 的 `update_oom_pid_and_time()` 在 6.6 这棵树的 graphics-kernel 里已整段删除（grep 无命中；它在 5.10 里只是记账，本来也不改选址返回值）。**GPU VA 在客户 `mmap` 那一刻才由宿主 `mmap` 决定**（`gpuaddr` 在 mmap 之前恒为 0，[手机] G0A 的 `svm_identity` 要在 mmap 之后用 `GPUOBJ_INFO` 才能取到），所以选址当场做宿主 mmap 这一点不能延后到缺页。
-3. **躲冲刷（补丁 0068，V1+V2）**：`um_cohost_flush_user` 遍历 `[s,e)`，把设备 VMA 从待冲刷范围里减掉，只对剩下的段 `os_cohost_drop / os_cohost_shoot`。`cohost_devmaps==0` 的进程走原路径，零额外开销。**不能靠「缺页后重映射」兜底**：对 SVM 对象重映射必得 `-EBUSY`（V1），所以 `fault` 回调只对非 SVM 对象（dma-buf、非 CPU-map）有效，对 SVM 对象 `VM_FAULT_SIGBUS` + `WARN_ONCE`（表示 0068 漏了一条冲刷路径）。
+3. **躲冲刷（补丁 0068，V1+V2）**：`um_cohost_flush_user` 遍历 `[s,e)`，把设备 VMA 从待冲刷范围里减掉，只对剩下的段 `os_cohost_drop / os_cohost_shoot`。`cohost_devmaps==0` 的进程走原路径，零额外开销。**不能靠「缺页后重映射」兜底**：对 SVM 对象重映射必得 `-EBUSY`（V1），所以 `fault` 回调只对非 SVM 对象（dma-buf、非 CPU-map）有效，对 SVM 对象 `VM_FAULT_SIGBUS`。**G2 实际落地**：`fault` 对所有设备 VMA 一律 `SIGBUS`，不 `WARN_ONCE`（客户机进程能触发的东西不该能刷内核日志）；用户态缺页计 `faults`（`/proc/kgslpt` 的 `fault_sigbus`，并 `pr_warn_ratelimited`，它出现就说明设备映射被冲掉了，即下面「已知缺口」），内核态访问（`fault_uaccess`）单独计。**已知缺口（0068 之前）**：设备 VMA 没有 PTE，所以任何 `um_cohost_flush_user`（`mm_users > 1`：fork、成批 munmap / mprotect / madvise、`flush_tlb_batched_pending`）都会把宿主映射永久冲掉，之后客户机访问得 `SIGBUS`。G2 单线程不 fork，碰不到；G3 前不要让借用进程多线程 / fork 之后继续用设备映射。
 4. `vm_ops->close`：home 进程直接 `os_cohost_drop(start,len)`，否则 `os_cohost_shoot`（补丁 0057）；`mremap` / 部分 `munmap` / `mprotect` 拆分拒绝。进程退出和 exec 的整段 `os_cohost_unmap_guest()` 会带走设备映射，宿主 kgsl 的 VMA close 正常引用计数。
 5. **已知局限**：客户内核自己读写设备 VMA 地址（`read()` 到 GPU 缓冲、`process_vm_readv`、ptrace peek）走客户页表，没有 PTE，会 -EFAULT；真 Android 上这是能行的。影响面窄，先接受，`fault` 里计数（`kernel access to device vma`）；若有人踩到，补 uaccess 回退（对设备 VMA 直接用宿主地址 `memcpy`，借用进程里成立）。
 6. **分级**：G2 的自检程序是单线程、不 fork，`mm_users==1` 时 `um_cohost_flush_user` 本来就不 munmap（`tlb.c`，[核]），所以 G2 **不依赖 0068**，先用最小改动看到「客户机真的碰到了 kgsl」；0068 + 多线程回归在 G3。
@@ -230,11 +232,11 @@
 
 - **fd 翻译**是核心机制：`hostfd_wrap`（宿主 fd → 客户 fd）、`hostfd_lookup`（客户 fd → 宿主 fd，只认自己的 fops）、`release` 时 `os_close_file`。宿主 fd 表共用，**客户进程退出不会自动关宿主 fd，必须靠 `release`**；每个包装 fd 在 `/proc/kgslpt` 登记，开机自检、关机时对账（泄漏 = 摘要标红）。
 - **poll**（`libsync`、Looper、SF 都会对 sync_file 做 poll/epoll）：`poll_wait` + 宿主 `ppoll(timeout=0)`；首次 `poll_wait` 时懒登记 `um_request_irq(UM_IRQ_ALLOC, host_fd, IRQ_READ, …)`（goldfish_pipe 已有此机制，`goldfish_pipe_kern.c:493` [侦]），宿主 fd 可读 → 唤醒客户机等待队列。sync_file 就绪是一次性单调的，边沿触发够用。**UML sigio 的唤醒延迟没测过 [手机]**（G2/G3 测）；第一版允许延迟高，present 的 acquire fence 先不转发宿主，由客户机 HWC 自己 poll。
-- **阻塞型 ioctl**（`WAITTIMESTAMP_CTXTID`、`TIMELINE_WAIT`，GPU_COMMAND 资源紧张时也可能）：客户 CPU = 宿主线程，睡在宿主 ioctl 里这个客户 CPU 就被占住（`PREEMPT_VOLUNTARY` 不可抢占），SIGKILL 也叫不醒；借用进程时钟信号处理函数是 `SA_RESTART`（`cohost.c:1385` [侦]）。**[侦6] 宿主 kgsl 的两条等待路径都是可中断等待，被信号打断返回 `-ERESTARTSYS`**（`wait_event_interruptible_timeout` / `dma_fence_wait_timeout(…, true, …)`，V12），所以带 `SA_RESTART` 的处理函数下宿主内核会**自动重启系统调用，用户态看不到 `EINTR`**；这和原先设想的「宿主返回 `-EINTR`、驱动自己循环」不同，**驱动不要自己对 `-EINTR` 循环 64 次**（拿到 `-EINTR` 说明处理函数没带 `SA_RESTART`，如实返回给客户机 libc）。**重启时 `timeout` 按原参数重新计时**：总等待可能超过请求值，打断足够频繁（时钟信号每 1 ms）时一个长超时甚至可能永远等不完——这是 G0B `kgsl.wait` 要量的（带上限的 `setitimer`）。实际行为仍是 [待手机]。
+- **阻塞型 ioctl**（`WAITTIMESTAMP_CTXTID`、`TIMELINE_WAIT`，GPU_COMMAND 资源紧张时也可能）：客户 CPU = 宿主线程，睡在宿主 ioctl 里这个客户 CPU 就被占住（`PREEMPT_VOLUNTARY` 不可抢占），SIGKILL 也叫不醒；借用进程时钟信号处理函数是 `SA_RESTART`（`cohost.c:1385` [侦]）。**[侦6] 宿主 kgsl 的两条等待路径都是可中断等待，被信号打断返回 `-ERESTARTSYS`**（`wait_event_interruptible_timeout` / `dma_fence_wait_timeout(…, true, …)`，V12），所以带 `SA_RESTART` 的处理函数下宿主内核会**自动重启系统调用，用户态看不到 `EINTR`**（**G3 要处理**：G2 的转发层对宿主 ioctl 只调一次、不重试，没带 `SA_RESTART` 的信号会让它得 `-EINTR` 原样回给客户机；G3 要么在转发期间挡掉时钟信号，要么只对幂等的 cmd 重试，非幂等的绝不重试）；这和原先设想的「宿主返回 `-EINTR`、驱动自己循环」不同，**驱动不要自己对 `-EINTR` 循环 64 次**（拿到 `-EINTR` 说明处理函数没带 `SA_RESTART`，如实返回给客户机 libc）。**重启时 `timeout` 按原参数重新计时**：总等待可能超过请求值，打断足够频繁（时钟信号每 1 ms）时一个长超时甚至可能永远等不完——这是 G0B `kgsl.wait` 要量的（带上限的 `setitimer`）。实际行为仍是 [待手机]。
   - **`WAITTIMESTAMP_CTXTID` 的 `timeout == 0` 是永久等待**（`adreno_drawctxt.c:160-163`），**不是**「立即返回」；`TIMELINE_WAIT` 的 `tv = 0` 才是「只查询」（未触发 `-EBUSY`），`tv_sec ≥ KTIME_SEC_MAX` 永久。切片循环里「剩余时间归零」要改成**不再发宿主调用**，不能把 0 传给宿主 `WAITTIMESTAMP`。超时 `-ETIMEDOUT`；context 被置无效 `-EDEADLK`；已 detach `-ENOENT`。
-  - **第一版切片**：把超时切成 ≤ 2 ms 的宿主等待，片间 `cond_resched()` 并检查 `signal_pending`（有信号 → `-ERESTARTSYS`），剩余时间累计。
+  - **第一版切片**：把超时切成短的宿主等待（**[手机] G0B：宿主按 jiffy 取整，`HZ=250`，一格 4 ms：请求 1 ms 实得 3.9 ms，请求 5 ms 实得 8.0 ms，所以最短一片实际 ≥ 4 ms，不是 2 ms**；客户机信号 / SIGKILL 的响应最坏一片约 4 ms，可接受），片间 `cond_resched()` 并检查 `signal_pending`（有信号 → `-ERESTARTSYS`），剩余时间累计。
   - **第二版事件化（G6）**：`TIMESTAMP_EVENT(FENCE)` 拿到 sync_file → 走 poll/sigio，不占 CPU；额外一次宿主 ioctl + 一个 fd，是否值得由 G4 / G6 的 CPU 占用数据决定。
-  - 宿主 `TIMELINE_WAIT` 被 SIGALRM 打断时到底返回 EINTR 还是透明重启 [待手机]，G0B `kgsl.wait` 测（用 timeline 而不是 `WAITTIMESTAMP`：前者是纯软件 dma_fence，不碰 GPU 上下文，对无效上下文的 `WAITTIMESTAMP` 在老式路径上可能触发内核 `WARN`，G0A 已去掉）。
+  - 宿主 `TIMELINE_WAIT` 被 SIGALRM 打断时到底返回 EINTR 还是透明重启 [待手机]（G0B `kgsl.wait` 跑过了，但摘要没贴 `restart_a / restart_b`，要取原始日志 [缺]）；测法是（用 timeline 而不是 `WAITTIMESTAMP`：前者是纯软件 dma_fence，不碰 GPU 上下文，对无效上下文的 `WAITTIMESTAMP` 在老式路径上可能触发内核 `WARN`，G0A 已去掉）。
 - 栅栏产生：Adreno EGL 的 `eglDupNativeFenceFDANDROID`、Vulkan sync-fd 信号量 → kgsl `TIMESTAMP_EVENT / SYNCSOURCE_CREATE_FENCE / TIMELINE_FENCE_GET` → `FD_OUT` 包装；GPU 侧消费（`GPU_COMMAND` 的 syncpoint.fence）不阻塞客户 CPU。**返回 fd 的 kgsl ioctl 全表 [侦6]**：出 = `SYNCSOURCE_CREATE_FENCE` 的 `fence_fd`、`TIMESTAMP_EVENT` 经 `priv` 写回的 fence fd（type=FENCE）、`TIMELINE_FENCE_GET` 的 `handle`、`GPUMEM_BIND_RANGES` 的 `fence_id`（仅 `BIND_ASYNC|BIND_FENCE_OUT`）；入 = `SYNCSOURCE_SIGNAL_FENCE`、`GPU_COMMAND` / `GPU_AUX_COMMAND` synclist 里 `kgsl_cmd_syncpoint_fence.fd`、`GPUOBJ_FREE` 经 `priv` 的 `kgsl_gpu_event_fence.fd`、`GPUOBJ_IMPORT` 的 dma-buf `fd`、旧的 `MAP_USER_MEM`。**没有任何 kgsl ioctl 返回 dma-buf fd 或 kgsl 自己的 fd**（`GPUOBJ_*` 返回的是 id），与 6.2 一致。6.6 还引入 `kgsl_hw_fence_*` / `KGSL_SYNCOBJ_HW`（synx / msm_hw_fence，gen8 硬件调度）：内核内部的硬件 fence，没有 UAPI，转发层看不到，但 `GPU_COMMAND` 在 queue 满时的阻塞行为是否因此与 5.10 不同 [待手机]（G0B 追踪的 `trace.block`）。
 - GPU 复位：`GETPROPERTY(GPU_RESET_STAT)` 原样透传；复位期间 App 自己的 UI 也会卡 [推]，无法隔离。
 
@@ -247,9 +249,9 @@
 1. **PresentWorker 自环（G0A 只确认接口在，自环本身在 G0B `surf.loop`）**：`ASurfaceControl_createFromWindow(SurfaceView 的 ANativeWindow)` 建子层，`ASurfaceTransaction_setBuffer(txn, sc, ahb, acquire_fence)` + `setBufferWithRelease`（`dlsym`，A16 才有）。**[手机] G0A：`createFromWindow=1 setBuffer=1 setBufferWithRelease=1`，三个接口都在**；`surf.loop` 里用 CPU 画的渐变 AHB 每 vsync 换一块，测实际帧间隔与「一帧一释放」是否成立（14.8）。G5 把这段代码原样搬进 `android/gfx/vmpresent.cpp`。
 2. **客户机测试客户端（不需要 Adreno）** `android/gpu/vmpresent-test.c`：经 `vmpresent` 向宿主要 N 块 AHB（宿主 `AHardwareBuffer_sendHandleToUnixSocket` 取出 payload 与 dma-buf fd，同进程 socketpair，fd 已在共享表里），客户机把宿主 fd 包成客户 fd、mmap，CPU 画 60 Hz 色条，present，用 release 回调同步。回答 fence 语义、缓冲轮转（3–4 块）、子层帧间隔。
 3. **真合成**：
-   - **[手机] G0A 的缓冲数字**：分配 1440×3168 RGBA8888 成功，`stride=1472`（宽度对齐 64 像素 = 23×64，线性缓冲也这样，**不能据此推出 UBWC**），导出 dma-buf **`fds=2`**（数据 fd + 元数据 fd，QTI `qdMetaData`；`HOSTFD_IMPORT` 必须两个 fd 都转，元数据 fd 的内容（UBWC 标志、stride 等）mapper 也会读，不是不透明的垃圾），句柄往返 / 导入 kgsl 成功。总缓冲 1472×3168×4 ≈ 18.7 MB / 块，3 块轮转 ≈ 56 MB（纳入 G6 内存预算）。**重要的盲区**：G0A 的分配带了 `CPU_READ_RARELY | CPU_WRITE_RARELY`，QTI gralloc 对要 CPU 访问的缓冲通常不启用 UBWC [推]，而 `row_match=1` 恰好说明测到的是可直读的线性布局；**真正的 client target（`GPU_FRAMEBUFFER | COMPOSER_OVERLAY`，无 CPU 用途位）很可能是 UBWC，完全没测**，G0B 补（`ahb.*.gpu` 变体 + `ahb.egl_import`）。
+   - **[手机] G0A 的缓冲数字**：分配 1440×3168 RGBA8888 成功，`stride=1472`（宽度对齐 64 像素 = 23×64，线性缓冲也这样，**不能据此推出 UBWC**），导出 dma-buf **`fds=2`**（数据 fd + 元数据 fd，QTI `qdMetaData`；`HOSTFD_IMPORT` 必须两个 fd 都转，元数据 fd 的内容（UBWC 标志、stride 等）mapper 也会读，不是不透明的垃圾），句柄往返 / 导入 kgsl 成功。总缓冲 1472×3168×4 ≈ 18.7 MB / 块，3 块轮转 ≈ 56 MB（**[手机] G0B：`p2r` p99 = 1.94 个 vsync，3 块缓冲没有余量，client target 按 4 块设计，约 75 MB**，纳入 G6 内存预算）。**重要的盲区**：G0A 的分配带了 `CPU_READ_RARELY | CPU_WRITE_RARELY`，QTI gralloc 对要 CPU 访问的缓冲通常不启用 UBWC [推]，而 `row_match=1` 恰好说明测到的是可直读的线性布局；**真正的 client target（`GPU_FRAMEBUFFER | COMPOSER_OVERLAY`，无 CPU 用途位）很可能是 UBWC，完全没测**，G0B 补（`ahb.*.gpu` 变体 + `ahb.egl_import`）。
    - **route H 分配**：`vmgralloc`（客户机 IAllocator 代理）`allocate()` 转给宿主 `AHardwareBuffer_allocate`（用途位 `GPU_FRAMEBUFFER | GPU_SAMPLED_IMAGE | COMPOSER_OVERLAY`，gralloc 与 AHB 用途位同值，VENDOR 位透传；先 `isSupported`），宿主用公共 `sendHandleToUnixSocket` 取出句柄字节和 fd，客户机把宿主 fd 号 `HOSTFD_IMPORT` 成客户 fd、按 `'GB01'` 魔数 + `numFds/numInts` 重建 `native_handle_t`（**其余整体当不透明字节**，不匹配就失败回退）。客户机里用**手机自己的 QTI mapper** `importBuffer`——**它是否接受这样重建的 `private_handle_t`（magic / pid / id 校验）是整条出图线的核心未知 [手机]**。
-   - **`vmhwc`**：AIDL composer3 client-only，`validateDisplay` 全部改 CLIENT；`presentDisplay` 把 client target 句柄（`HOSTFD_EXPORT` → 宿主 fd 号）+ acquire fence + 序号发给宿主；present fence 用**现有 goldfish_sync 时间线**（`vmgfx.cpp` 已有这套，V9），宿主在释放回调里 `SYNC_INC`，所以 SF 等的 present fence 是真的「上一块缓冲宿主不再读了」。vsync 先用 `androidboot.qemu.vsync` 定时器，量到抖动再换 `AChoreographer_postVsyncCallback`（API 33）。
+   - **`vmhwc`**：AIDL composer3 client-only，`validateDisplay` 全部改 CLIENT；`presentDisplay` 把 client target 句柄（`HOSTFD_EXPORT` → 宿主 fd 号）+ acquire fence + 序号发给宿主；present fence 用**现有 goldfish_sync 时间线**（`vmgfx.cpp` 已有这套，V9），宿主在释放回调里 `SYNC_INC`，所以 SF 等的 present fence 是真的「上一块缓冲宿主不再读了」。**guest vsync 直接由宿主 `AChoreographer_postVsyncCallback`（API 33）驱动，不先用 `androidboot.qemu.vsync` 定时器**（[手机] G0B：面板实际 60.3 Hz，60.000 Hz 的定时器会以 0.3 Hz 拍频每约 3.3 s 重复 / 丢一帧；宿主 vsync 回调经 UML 中断传给客户机多约 0.1–0.2 ms，相对 16.7 ms 可以接受）。
    - **宿主**：`fstat(宿主 fd).st_ino` → 缓冲表 → `AHardwareBuffer*`，`dup(acquire_fd)` → `setBuffer`。UBWC 由手机显示管线原生处理，不占宿主 GPU，不需要宿主 EGL 上下文。
 4. **退路**：QTI mapper 拒绝 route H 句柄 → 退到 P2（宿主 `eglGetNativeClientBufferANDROID` → EGLImage → 纹理 → 全屏 quad，复用 vmgfx 的 EGL 上下文；代价是宿主 GPU 多一次全屏读写和一帧延迟）；仍不行 → 显示面用 CPU 拷贝，仅作对拍，此时直通的帧率意义不大。
 5. 与 gfxstream 互斥（同一个 SurfaceView 窗口）：直通模式客户机不连 `pipe:opengles`，gfxstream 的 `RenderLib` 本来就是首个连接才 `initRenderer`（`vmgfx.cpp:984-1050`），不占资源；切换 = 重启虚拟机。
@@ -301,9 +303,9 @@
 | 级 | 交付 | 手机上怎么测 | 看哪个数字（门槛） | 不过怎么办 | 工作量 |
 |---|---|---|---|---|---|
 | **G0A 手机探路（已完成）** | `kgslprobe` + `libgpuprobe` + `GpuVerdict` + 摘要段（14.7） | 开发者选项「GPU 直通 G0 探路」，约 20 秒，不开虚拟机 | NO_GO / GFXSTREAM_ONLY / PASSTHROUGH_CANDIDATE / UNKNOWN 判决 | — | **v113 已在真机跑过：PASSTHROUGH_CANDIDATE（14.7.1）；只排除了便宜的失败** |
-| **G0B 手机探路（14.8，已实现：只云端编译 + host 自检，未上手机）** | `trace.real`（独立进程 + seccomp TRAP）、`kgsl.svm` / `kgsl.sync` / `kgsl.wait`、`surf.loop`、`ahb.*.gpu` / `ahb.egl_import`、`heap.matrix`、`kgsl.prop` 补 0x2C–0x32、可选 `mem.ramp`；G0A 勘误（`ahb.kgsl_import` 判据等） | 开发者选项「GPU 直通 G0B」，前台约 1–2 分钟（中间弹全屏测试画面十几秒），2–3 次手机往返 | **14.8.6 的 G0 门槛**：追踪完整（含 GL 与 Vulkan 各一次提交、`trace.unknown` 已人工评审）、SVM 窗口实测、`surf.loop` 默认刷新率 300 帧完成、`fwd_est` 有数 | `NO_GO` / `GFXSTREAM_ONLY`（14.4）→ 整条停在 gfxstream；只是显示面不行则继续（P2） | 2–3 周（含手机往返） |
+| **G0B 手机探路（14.8，已实现，v114 真机跑过：门槛硬项全过，14.7.2）** | `trace.real`（独立进程 + seccomp TRAP）、`kgsl.svm` / `kgsl.sync` / `kgsl.wait`、`surf.loop`、`ahb.*.gpu` / `ahb.egl_import`、`heap.matrix`、`kgsl.prop` 补 0x2C–0x32、可选 `mem.ramp`；G0A 勘误（`ahb.kgsl_import` 判据等） | 开发者选项「GPU 直通 G0B」，前台约 1–2 分钟（中间弹全屏测试画面十几秒），2–3 次手机往返 | **14.8.6 的 G0 门槛**：追踪完整（含 GL 与 Vulkan 各一次提交、`trace.unknown` 已人工评审）、SVM 窗口实测、`surf.loop` 默认刷新率 300 帧完成、`fwd_est` 有数 | `NO_GO` / `GFXSTREAM_ONLY`（14.4）→ 整条停在 gfxstream；只是显示面不行则继续（P2） | 2–3 周（含手机往返） |
 | **G1 客户机「只加载」**（**硬依赖 A16 GSI 能在 cohost 下开机，见第 10 节**） | `VendorOverlay`、vinit 覆盖、`vmgpu-dryload`、A16 GSI 开机（并入任务 #63） | 开发者选项「G1 只加载」（重新开机一次，带 `vm.gpu.overlay=1 vm.gpu.dryload=1`，经典 / 同址均可） | 至少一种 ROM 上（**A16 GSI 为主；A14 现状只作一次便宜试验，预期失败**，第 10 节）：`libEGL_adreno / libGLESv2_adreno / libgsl / vulkan.adreno / mapper` 全部 `dlopen(RTLD_NOW)` 通过并 `eglInitialize` 走到 `open /dev/kgsl-3d0 → ENOENT`；该 ROM 在 `cohost=all` 下 5 次开机 ≥ 4 次 `sys.boot_completed=1`；记录 hostfs `PROT_EXEC` 是否可用与冷加载耗时 | 两种 ROM 都不过 → **NO_GO**，把 `dlerror` 全文交给下游判断是否做垫片库 | 2–3 周 |
-| **G2 内核转发最小闭环（3a）**（**不依赖 GSI，可与 #63 并行；规则表之外的前提是 G0B 过关**） | 补丁 0067 + 0070（原始指针模式 + 顶层结构）+ 0072 自检；`kgslpt-selftest` | 同址模式开机带 `vm.gpu.selftest=1`；摘要里 `G2 PASS/FAIL <步骤>` 与 `/proc/kgslpt` | 自检全 PASS：GETPROPERTY 与 G0 同一调用**逐字节一致**；ALLOC_ID + mmap 后 `GPUOBJ_INFO.gpuaddr == mmap 地址`（证明 CPU 地址 = GPU 地址，SVM 身份）；写读回一致；free/close 后 `/proc/kgslpt` 宿主 fd 计数 = 0；EFAULT 重试 = 0 或可解释；每次转发开销 **中位数 ≤ 10 µs**（预期 3–6 µs [推]） | 最可能败在 mmap 簿记：先停下修补丁，不进 G3 | 2–3 周 |
+| **G2 内核转发最小闭环（3a）**（**G0 已过，2026-12-13 起进行中，范围见 13.1**；不依赖 GSI，可与 #63 并行） | 补丁 0067 + 0070（弹跳 + 顶层结构，不做 raw 模式，见 13.1）+ 0072 自检；`kgslpt-selftest` | 同址模式开机带 `vm.gpu.selftest=only`（`=1` 则测完继续开机）；摘要里 `G2 PASS/FAIL <步骤>` 与 `/proc/kgslpt` | 自检全 PASS：GETPROPERTY 与 G0 同一调用**逐字节一致**；ALLOC_ID + mmap 后 `GPUOBJ_INFO.gpuaddr == mmap 地址`（证明 CPU 地址 = GPU 地址，SVM 身份）；写读回一致；free/close 后 `/proc/kgslpt` 宿主 fd 计数 = 0；EFAULT 重试 = 0 或可解释；每次转发开销 **中位数 ≤ 10 µs 作 review 线、不作 fail 线**（预期 3–6 µs [推]；G0B 的 4.2 µs 只是下限，14.7.2.2） | 最可能败在 mmap 簿记：先停下修补丁，不进 G3 | 2–3 周 |
 | **G3 内核转发完整（3b）**（**不依赖 GSI**） | 补丁 0068 + 0069、规则引擎与全部 A/B 类规则（依据 G0B 追踪）、阻塞切片（按第 8 节新语义）、`kgslpt.fail` 故障注入；host 单测 `bench/uml/tests/kgslpt/` | `vm.gpu.selftest=1` 的扩展项：多线程 + fork + ptrace 写后访问 kgsl 缓冲 | **云端**：host gcc 单测全绿 + `_Static_assert` 对 UAPI 头全过。**手机**：冲刷回归（多线程 + fork + ptrace 写）100 次 0 次 SIGBUS / 丢映射；1000 次 open/close 宿主 fd 对账 0 泄漏；`cohost=all` 5 连开不退化、`cohost-hello` / C3 开机不退化；`/proc/kgslpt` 未知 ioctl = 0（与 G0 追踪对账）；sync_file `poll` 唤醒延迟有数 | 0068 做不干净 → 限制为「只有单线程进程可用」（降级，意义大减）或放弃；其它项修 | 3–4 周 |
 | **G4 Adreno 离屏**（依赖 G1 的 ROM，即 A16 GSI） | `gpu-hello`（GL + Vulkan）、属性 / sysfs 伪造 | `vm.gpu.hello=1`；摘要 `G4 PASS gles-readback / vk-readback / fence-poll` | GL 清屏 + `glReadPixels` 像素**逐字节**正确；`GL_RENDERER` 含 Adreno；Vulkan 清屏 + 拷回正确；100 次运行无泄漏；**每帧 ioctl 数 × 每次开销 ≤ 4 ms**（约占 16.7 ms 预算的 1/4，数字来自 `/proc/kgslpt` 计数；[推]，这是评估 60 帧可行性的第一个真实数字） | 库加载失败（符号 / 命名空间）→ 看 dlerror，评估垫片库或放弃；ioctl 开销超标 → 评估 vsyscall 式改写（cohost.md 的「svc 改写」尚未做 [核]）再判断 | 2–3 周 |
 | **G5 上屏**（依赖 A16 GSI；mapper / composer3 版本要 ≥ 手机的） | `vmpresent`、`PresentWorker`、`vmgralloc`、`vmhwc` | ① 开发者选项「直通上屏测试」（CPU 色条）；② `gpuMode=passthrough` 开机 | 桌面出画面且无撕裂；**30 fps 稳定持续 60 s**；present fence 语义正确（没有缓冲被两边同时写）；PresentWorker 帧间隔 p95 ≤ 2×vsync；`dumpsys SurfaceFlinger` 宿主侧看到子层 | QTI mapper 拒绝 route H 句柄 → P2；仍不行 → 显示面退化，直通停在「离屏」 | 5–7 周 |
@@ -312,6 +314,82 @@
 **合计 ≈ 18–26 周。** 如果 G0 / G1 判 NO_GO，已花的只有 3.5–5.5 周，且没有一行内核补丁被浪费；G0 的追踪文件、AHB 自环、`GpuGate`，以及 G1 的 overlay 构造器，直接成为后面各级的输入。
 
 **G0A 通过后的状态（[判]，不是数据）**：G0A 把「读得到、申请得到、基础对象能建」做实了，宿主侧的一票否决项（SELinux、页大小、库可读、AHB 导出 / 导入）一个都没触发；风险质量全部集中在客户机侧（G1 的 A16 库加载与 A16 GSI、G5 的 QTI mapper 句柄）和每帧开销（G4 / G6），这几项 G0A **没有任何信息**，G0B 也只能回答其中「每帧 ioctl 数 / 每次开销」的第一个估计。剩余关键路径：G0B（2–3 周）→ [G1 ← #63 A16 GSI] 与 [G2 → G3，约 5–7 周] 并行 → G4（2–3 周）→ G5（5–7 周）→ G6（2–3 周），**扣掉已完成的 G0A 后剩余约 17–24 周**，总量几乎没变——G0A 只排除了便宜的失败，没有缩短贵的部分；手机往返预计仍 30–50 次。主观概率（[判]）：到 G4 约 55–60%，到 G5（桌面出画面 30 fps）约 35–40%，到 G6 且「同场景赢过 gfxstream」约 20–25%。「界面 60 帧」的目标直通只是手段，第 15 节并行轨仍应优先。
+
+**G0B 之后的状态（2026-12-13，[判]，不是数据）**：G0B 把宿主侧剩下的一票否决项基本清空了——提交 / 申请 / 同步对象创建的 SELinux 放行有实测（`trace.denied=0`，GL 21 + Vulkan 22 次 `GPU_COMMAND`）、两条未知 cmd 已解且无指针、SVM 窗口 / 错误码 / 对齐已量、无 CPU 位缓冲导入采样成立、宿主出图环路 300/300 完成。**所以宿主侧的风险从「未知」降到「已知且小」，规则表工作量也没变大**。但它**没有给客户机侧的任何一项增加信息**（A16 GSI 开机、A16 库加载、QTI mapper 句柄、客户机里的 blob 选的代码路径），也没有量真实 UI 工作负载（追踪只有一种玩具形状，`threads=1`），而且新增了一条约束：**3 块缓冲没有余量**（要按 4 块设计）。转发开销的 4.2 µs 是下限不是预测，但按 3–5 倍悲观系数每帧也在 4 ms 线内有 3–10 倍余量，这条线从「担心」降到「G2 / G4 复核」。剩余关键路径不变：G2 → G3（约 5–7 周）与 [G1 ← #63 A16 GSI] 并行 → G4 → G5 → G6，扣掉 G0A / G0B 后约 15–22 周；手机往返预计仍 30–50 次。主观概率（[判]，只上调了「宿主侧」那部分，不夸大）：G2 通过 ≈ 80%（最可能败在设备映射簿记 / 宿主 VMA 与 cohost 的交互）；到 G3 ≈ 70%；到 G4（客户机里 GL + Vulkan 离屏正确）≈ 58–62%（G0A 时 55–60%）；到 G5（桌面出画面 30 fps）≈ 35–40%（不变：宿主侧的好消息被 3 块缓冲无余量、A16 GSI 与 QTI mapper 两个未知抵消）；到 G6 且「同场景赢过 gfxstream」≈ 20–25%（不变）。**G0B 没有让「界面 60 帧」更近；它让「会不会死在手机侧」更清楚了**。第 15 节并行轨仍应优先。
+
+
+### 13.1 G2 的精确范围（2026-12-13 起，进行中；步骤表与输出格式见 13.2）
+
+**状态**：G0 门槛已过（14.7.2.1），G2 开工。G2 的目标只有一个：**让「客户机里一个静态程序 → `/dev/kgsl-3d0` → 宿主真 kgsl」这条最短链路在手机上走通一遍，并且有数字**。不提交 GPU 命令（G3 / G4）。
+
+**G2 做什么**
+- 0067 `um-hostdev-map`：新文件 `arch/um/kernel/hostdev.c` + `arch/um/include/asm/hostdev.h`，只提供 `um_hostdev_mmap()`（整块 VMA 一次宿主 `mmap(MAP_FIXED)`，先 `um_tlb_sync`）和统一 `vm_operations_struct`；**复用** `os_map_memory / os_unmap_memory / os_protect_memory`，**不改** `os.h`、`os-Linux/*`、`mmu.h`、`tlb.c`、`trap.c`（它们被 20 多个补丁碰过，冲突风险最高）；`cohost_devmaps`、躲冲刷留给 0068。
+- 0070 `um-kgslpt`：`/dev/kgsl-3d0`（`misc_register`，0666）+ 纯 C 规则引擎（`kgslpt_marshal.[ch]`、`kgslpt_rules.c`、`kgslpt_uapi.h`，不含 Linux 头，可在云端 host gcc + ASan / UBSan 单测）+ `/proc/kgslpt`（计数、每 cmd 的 p50 / p99、未知 ioctl 环形日志、宿主 fd 对账）+ Kconfig `UML_KGSLPT`。**规则集**：GETPROPERTY（`value` 一个 `PTR_BYTES`，**IN | OUT**）、DRAWCTXT_CREATE / DESTROY、GPUMEM_ALLOC_ID / FREE_ID / GET_INFO、GPUOBJ_INFO，其余一律 `-ENOTTY` + 日志。
+- 0072 `um-kgslpt-selftest`：`/proc/kgslpt-test`，在内核里用假后端跑引擎的冒烟用例（和 host 单测同一批断言的子集）+ 对账，每项一行 `G2 k.<步骤> PASS|FAIL …`。
+- 客户机静态程序 `android/gpu/kgslpt-selftest.c`（NDK 静态、单线程）、vinit 的 `vm.gpu.selftest=1|only`、开发者选项开关、诊断摘要「G2 自检」一节。输出行格式固定：`G2 <步骤> PASS|FAIL|SKIP <键=值…>`，最后一行 `G2 done pass=<n> fail=<n> skip=<n>`。
+
+**与前文字面不一致处（以此为准）**
+1. **G2 不实现 raw 指针模式**（13 节旧写法「原始指针模式 + 顶层结构」、6.3 的 `kgslpt.raw=1`）：G2 唯一的指针字段（`GETPROPERTY.value`，≤ 4096 B）直接走弹跳，引擎只有一条代码路径（6.1 的总则）。理由：弹跳对一个 `PTR_BYTES` 只多约 40 行，而且引擎的指针改写 / 弹跳上限 / `EFAULT` 路径本来就要在云端单测；加 raw 等于多一条没人测的路径。所以 G2 门槛里的「EFAULT 重试 = 0」是引擎**设计性质**（单测断言宿主调用恰好 1 次），不是手机上的统计。
+2. **cmd 严格全等匹配**：先按 `(type, nr)` 找规则，**cmd 的方向 / size 与规范值不全等一律 `-ENOTTY`，不重写**（6.1 第 8 条的「容忍更小 / 更大 size」留到 G3，有真实日志再说）；计数 `mismatch` 与 `unknown` 分开记。清掉 `IOC_IN` 的 GETPROPERTY 因此得 `-ENOTTY`，宿主一次都不调。
+3. **mmap 不做重试环**（7.2 的「候选后移 ≤ 16 次」留到 G3）：`get_unmapped_area` 在 [64 GB, 256 GB) 里选址（优先用提示地址），宿主 `mmap` 失败就把 errno 原样返回。**不要求对齐**（G0B：宿主不强制，14.7.2.2）。
+4. **PERFCOUNTER_GET / PUT 在 G2 是未知 cmd**（`neg.unknown` 用例就是它）；规则与 `-EACCES` 过滤在 G3 加（14.7.2.3）。
+5. **规则引擎 G2 就带 `FD_IN / FD_OUT` 两种字段类型**（只用测试专用规则表在 host 单测里覆盖；G2 的生产规则表不含任何 fd 字段，内核 ops 的 fd 钩子返回 `-EINVAL`），为 G3 的 0069 留好接口，不是 G2 的验收项。
+6. **`kgslpt=1` 内核开关，默认关**（独立评审后加）：`core_param(kgslpt, …, 0444)`，没有它设备不注册、`/proc/kgslpt-test` 不出现，`/proc/kgslpt` 仍在（0440）且 `state gate=disabled`。App 只在 G2 自检（`vm.gpu.selftest=only`）时往命令行加它；以后的直通模式同理。意义：同址模式下客户机里每个进程都能碰宿主真 kgsl，不该因为内核里编进去了就默认开着。客户机自检程序遇到它没开：`open SKIP reason=disabled`（退出码 3），不是失败。
+7. **GETPROPERTY 的 `value` 是 IN | OUT，不是 OUT**：有的类型（输入决定输出）要先读用户缓冲区；所以坏指针在**拷入阶段**失败（`efault_pre`，宿主一次都不调），`neg.badptr` 因此期望 `efault_pre` +1、`efault_post` 不动。`efault_post` 只剩「宿主调用成功后拷回失败」（有回滚）这一种，由 `k.efault` 用注入的第 N 次拷贝失败来覆盖。
+8. **GETPROPERTY 类型白名单**（不是黑名单）：只转发 0x01 0x06 0x08 0x09 0x13 0x17 0x18 0x1A 0x1B 0x20 0x23 0x24 0x25 0x26 0x29 0x2A 0x2B 0x2C 0x2D–0x32，每个类型有 `sizebytes` 上限（多数 ≤ 16，三个 64 位类型 ≤ 64，0x2C 恰好 8）；大小不对 `-EINVAL`，不在表里（含 G0B 没见过的和结构里带指针的）`-ENOTTY`，计 `refused`，宿主不调。
+9. **DRAWCTXT_CREATE / GPUMEM_ALLOC_ID 的参数在转发前验**：上下文 flags 走白名单（类型只能是 GL / Vulkan，拒绝 `0x10000 / 0x20000 / 0x80000 / 0x20000000` 这几个特权 / 调试位）；内存 flags 走白名单 `0x9FFFFF00`（拒绝 SECURE、USERMEM、SPARSE），memtype ≤ 20，`0 < size ≤ 256 MB`，`gpuaddr` 与 pad 置零；全部由 `kgslpt_uapi.h` 里的常量 + `_Static_assert` 与手机内核 6.6 的 UAPI 头逐位核对过。每次 open 的配额：上下文 ≤ 16、对象 ≤ 256、总字节 ≤ 1 GiB，超了 `-ENOMEM`（计 `quota_refused`），宿主不调；配额在宿主调用前预留、成功后提交、宿主错误或拷回失败时取消、FREE / DESTROY 成功时归还。
+10. **宿主 fd 上限**：全局 ≤ 64、每个客户机 tgid ≤ 8 个并发 open，超了 `-EMFILE`（计 `open_refused`）；宿主 fd 表是所有借用进程共用的，不设上限一个客户机进程就能把 App 的 fd 耗尽。
+11. **`fault` 一律 SIGBUS，没有 `read` 操作**：5.1 / 7 节早先写「fault → 重映射兜底」「`read`」，实现没有这两样：`fault` 只有 SIGBUS（SVM 对象重映射必 `EBUSY`），驱动不提供 `read` / `write`。设备映射被冲掉的**已知缺口**（7 节第 3 点）只计数 + 限速日志，不修，留给 0068。
+12. **`/proc/kgslpt` 0440、`/proc/kgslpt-test` 0400**（原先 0444 / 0444，且自检总是跑）；`/proc/kgslpt-test` 有自己的 Kconfig `UML_KGSLPT_SELFTEST`（`android/kernel/android.config` 里开着，正式发布的内核可以去掉），宿主 fd 行最多列 64 个，其余写 `hostfd_more N`。
+13. **`k.timing`**：时钟太粗或不动（`distinct` 太少）记 `PASS reason=coarse`，不是 FAIL（时钟精度不是转发层的正确性）。
+14. **`acl.fork` 之后再对一次账**：子进程退出、父进程 close 后，`hostfds == 0`、`hostmaps == 0`、`opens == releases`、`live == 0` 折进 `acl.fork` 这一行，不满足记 FAIL。这条路径正是宿主 fd 表共用的风险点。
+15. **G2 的输出是客户机里的不可信输出**：`G2 … PASS` 行由客户机里的进程打到控制台，客户机里任何进程都能伪造同样的行，所以**绝不能凭它自动打开直通**（直通的开关只能由用户在 App 里手动打开）。评审提过「命令行带一个随机数、自检程序回显」：**否决**，因为 `/proc/cmdline` 全局可读，客户机里的进程读得到这个随机数，防不了伪造，只会给人错误的安全感。
+16. **已知的云端测试缺口**：`android/tools/qemu-test.sh` 的 vinit-root 场景没有跑 `kgslpt-selftest`，所以「vinit 按 `vm.gpu.selftest=only` 起自检程序、收输出、关机」这段**云端没有覆盖**（云端只能编译，不能开 UML）；自检程序本身有 host 版 + 假转发层（`android/gpu/check-kgslpt-selftest.sh`），内核引擎有 host 单测（`bench/uml/tests/kgslpt/check-kgslpt.sh`），内核本体有编译检查，端到端只有手机上能验。
+
+**G2 的验收（手机上，同址模式开机带 `vm.gpu.selftest=only`，约几秒，不需要 Android 开机）**：`G2 done fail=0`，且
+1. `getprop.devinfo` / `getprop.model` 的键值与 G0A 的 `kgsl.prop.device_info` / `kgsl.prop.gpu_model` 行**逐键一致**（同一个宿主、同一次开机的 G0 日志里有，人工对一眼；字段逐个比，不比结构的填充字节）；
+2. `mem.alloc` → `mem.mmap` → `mem.identity`：`GPUOBJ_INFO.gpuaddr == 客户机 mmap 地址`（SVM 身份经客户机 mmap 成立）、在 [64 GB, 256 GB) 内；`mem.rw` 写读回一致；`mem.remap` 再映射得 `EBUSY`（V1 经转发层原样透出）；
+3. 五个负面用例（`neg.unknown / mismatch / e2big / sizebytes / badptr`）错误码对且宿主没被多调；
+4. `close` 之后 `/proc/kgslpt`：宿主 fd 数 = 0、宿主映射数 = 0、`opens == releases`（`proc.reconcile`）；
+5. `perf.loop`：1000 次 `GETPROPERTY` 的客户机可见平均耗时与内核侧 p50 / p99（**review 线 10 µs，不是 fail 线**，14.7.2.2）；
+6. 同址模式下 fork 出的子进程用继承来的 fd 发 ioctl 得 `-EACCES`（`acl.fork`，最后一项，失败只影响本项）。
+
+**G2 证明什么、不证明什么**
+- 证明：转发层的最短闭环在手机上成立（open / ioctl / mmap / release 四条入口、宿主 fd 的开关对账）；SVM 身份经客户机选址 + 宿主 `MAP_FIXED` 成立；引擎的 EFAULT / 超大 size / 越界 / 指针改写性质（云端单测 + 手机冒烟）；每次转发的开销数字（只代表最便宜的那一类 ioctl）。
+- **不证明**：设备映射躲冲刷（`mm_users > 1` 时 `flush_tlb_mm` 会 munmap 宿主映射，V1 + V2；G2 单线程不 fork 所以碰不到，**0068 与多线程回归在 G3**）；任何带 fd 的 cmd（`GPUOBJ_IMPORT`、`SYNCSOURCE_*`、`TIMELINE_*`、`TIMESTAMP_EVENT`，需要 0069）；`GPU_COMMAND` 等数组类、阻塞等待（8 节）、fence / poll；客户机里 Adreno blob 能不能用（G1 / G4）；dma-heap（0071）；PERFCOUNTER 规则；客户机 bionic 是否给指针打标签（引擎入口统一 `untagged_addr`，UML 里它是恒等，打了标签的指针会得 `EFAULT`，`neg.tagged` 只是探一下）；借用进程在设备 VMA 还在时死掉的行为（0053 收割线程可能让 `close` 在内核进程里跑，靠 `-ESRCH` 跳过，没测）；宿主 kgsl 是否接受不同 tgid 的 ioctl（设计上禁止，只用 `acl.fork` 验证我们这一侧的拒绝）。
+- 所以 **G2 通过 ≠ GPU 能用**，它只把风险 4（设备映射簿记）的第一半和规则引擎的正确性挪到已知。
+
+
+### 13.2 G2 的步骤表与输出格式（契约；实现与 `check-kgslpt-selftest.sh` 写死的步骤名一致）
+
+**客户机程序 `kgslpt-selftest` 输出**：每步一行 ASCII（`0x20-0x7e`，含换行 ≤ 200 字节，一次 `write(1, …)`）`G2 <步骤> <PASS|FAIL|SKIP> [key=value …]`，最后一行 `G2 done pass=<n> fail=<n> skip=<n>`（没有它 = 被杀或超时）。退出码：`fail==0` 且 open 通过 → 0；有 FAIL → 1；`open` 得 `ENODEV`（没开同址）或 `kgslpt=1` 没开 → 3（SKIP）。内核侧步骤（`k.*`）的行由程序原样转出（先验证格式，不合格记 `k.format FAIL`）。共 35 步（含 `k.done`）：
+
+| 步骤 | 检查 |
+|---|---|
+| `begin` | 版本、pid、uid、页大小、`cohost=`（读 `/proc/kgslpt` 的 `gate=ok`） |
+| `open` | 开 `/dev/kgsl-3d0`；ENODEV → `SKIP reason=not_cohost`；节点不存在且 `gate=disabled` → `SKIP reason=disabled`；其余 FAIL |
+| `getprop.devinfo` / `getprop.model` / `getprop.repeat` | `DEVICE_INFO`（40 B）、`GPU_MODEL`（32 B）、同一请求两次结果一致 |
+| `ctx` | `DRAWCTXT_CREATE`（GL）+ `DESTROY` |
+| `mem.alloc` / `mem.mmap` / `mem.identity` / `mem.rw` / `mem.getinfo` | `GPUMEM_ALLOC_ID`（4 KB）→ 客户机 `mmap`（地址在 [64 GB, 256 GB)）→ `GPUOBJ_INFO.gpuaddr == mmap 地址` → 写读回 → `GPUMEM_GET_INFO` |
+| `mem.munmap` / `mem.remap` / `mem.free` | `munmap` 后再 `mmap` 同一对象得 `EBUSY`（V1）→ `FREE_ID` |
+| `neg.unknown` / `neg.mismatch` / `neg.e2big` / `neg.sizebytes` / `neg.badptr` | 未知 cmd（PERFCOUNTER_GET）`ENOTTY` 且 `unknown` 恰好 +1；cmd 方向 / size 不全等 `ENOTTY` 且 `mismatch` +1；超大 size `E2BIG`；GETPROPERTY `sizebytes` 非法 `EINVAL`；坏指针 `EFAULT` 且 `efault_pre` +1、宿主未调 |
+| `neg.tagged` | 带高位标签的指针发一次 GETPROPERTY：不崩且返回 0 或 `EFAULT` 都 PASS（UML 里 untag 是恒等，预期 `EFAULT`）；其它返回值 FAIL |
+| `perf.loop` | 1000 次 GETPROPERTY：客户机可见总耗时与 `/proc/kgslpt` 的 `ovh_*` / `host_*`；`review=1` 表示超过 10 µs（review 线，不是 fail 线） |
+| `close` / `proc.reconcile` | 关 fd 后 `hostfds=0 hostmaps=0 opens==releases`，并读出 `efault_pre / efault_post` |
+| `acl.fork` | fork 出的子进程用继承的 fd 发 ioctl 得 `EACCES`；子进程退出、父进程 close 后再对一次账（`hostfds / hostmaps / live` 都为 0） |
+| `k.gate` `k.rules` `k.unknown` `k.mismatch` `k.e2big` `k.getprop` `k.efault` `k.rollback` `k.hist` `k.timing` `k.done` | `/proc/kgslpt-test`：同一个引擎在客户机内核里、用假后端跑（门控、规则表自检、未知 / 不全等 / 超大、GETPROPERTY 白名单、拷入拷出失败注入、回滚、直方图、计时）；`k.done` 汇总 `pass=10 fail=0` |
+
+**`/proc/kgslpt`**（0440，一次读完，行都以 `key=value` 空格分隔）：
+- `kgslpt v1`
+- `state enabled= gate=disabled|nocohost|ok opens= releases= live= hostfds= hostmaps= hostmaps_total= hostmap_closes= mmap_err= fault_sigbus= open_refused= fault_uaccess= closes_dead= protect_refused=`（`fault_sigbus` = 用户态访问设备映射缺页的次数，非 0 说明映射被冲掉；`fault_uaccess` = 内核态访问）
+- `calls total= ok= host_err= unknown= mismatch= e2big= einval= enomem= efault_pre= efault_post= rollback= rollback_fail= acl_denied= bounce_max= refused= quota_refused=`
+- `cmd <名字> cmd=0x… n= err= ovh_p50_ns= ovh_p99_ns= host_p50_ns= host_p99_ns=`（每条有规则的 cmd 一行）
+- `unknown <序号> cmd=0x… kind=<unknown|mismatch|e2big|einval|efault_pre|efault_post|rollback|refused> seq= pid= comm=`（环形日志）
+- `hostfd <i> opener_pid= guest_tgid= ctx= objs= bytes=`（≤ 64 行）、`hostfd_more <n>`、`end`
+
+**`/proc/kgslpt-test`**（0400，只在 `kgslpt=1` 时存在，一次读 = 跑一遍）：`G2 k.<步骤> PASS|FAIL|SKIP key=value …` 若干行，最后 `G2 k.done PASS|FAIL pass=<n> fail=<n>`。
+
+**云端能验证什么（不开机）**：引擎 host 单测（gcc / clang，ASan / UBSan / TSan、模糊、并发）`bench/uml/tests/kgslpt/check-kgslpt.sh`；客户机自检程序的 NDK 静态编译、host + 假转发层完整流程、ENODEV / disabled / 缺 `/proc` / 坏内核行、Java 摘要解析（`LogDigest.G2`，`tools/G2OutputCheck.java`）`android/gpu/check-kgslpt-selftest.sh`；内核补丁整串能 `git apply`、相关对象与整个 android 内核能编译链接（只编译，不启动）；`LogDigestTest` 钉住摘要对 `REQUIRED` 步骤表与失败计数规则的判定。手机上才能验：`kgslpt=1` 门控在真开机上的行为、真实 PERFCOUNTER 的未知路径、设备映射在真宿主下的行为与用户态缺页计数、配额与 open 上限在真 open 下的表现、`neg.badptr` 在真内核上的结果、`perf.loop` 的真实数字、借用进程在设备 VMA 还在时退出 / exec 的 close 顺序。
 
 ---
 
@@ -386,7 +464,7 @@
 - 工作量：G0A（已完成）1.5–2.5 周；**G0B 约 2–3 周**（含 2–3 次手机往返：追踪进程 + `libgputrace` + 三个小 GL / VK / AHB 工作负载 + `surf.loop` + 解析 / 摘要 / 界面）。**风险**：① 线程级 seccomp 追踪与 bionic 自己的 SIGSYS 处理函数冲突（debuggerd 占着 SIGSYS）：追踪放在**独立的 `:gputrace` 进程**里，用裸 `rt_sigaction` 换掉并只在这个可丢弃进程里这么干，处理函数里只用桩、不调 libc，进程用完即退（14.8.2）；② `mem.ramp` 可能触发 LMKD 杀 App（上限已保守，用户确认才跑，最后跑、每步 flush）；③ 无法在云端验证行为，只能验证编译；第一次手机上跑多半会有 bug，G0A 预计 3–5 次往返（实际 1 次就拿到了有用结果），G0B 预计 2–3 次。
 - 云端能验的：`./gradlew :app:compileDebugJavaWithJavac`（按任务给定的串行命令）、NDK clang 编 `kgslprobe.c` / `gpuprobe_jni.c`、`javac`。
 
-### 14.7 G0A（已实现，v113 真机跑过一次）与 G0B（已实现，只云端编译 + host 自检，未上手机；精确定义见 14.8，与实现的出入见 14.8.9）
+### 14.7 G0A（已实现，v113 真机跑过一次）与 G0B（已实现，v114 真机跑过一次，结果见 14.7.2；精确定义见 14.8，与实现的出入见 14.8.9）
 
 **G0A = 14.2 里不需要写 / 提交任何 GPU 命令的那一部分**。代码：`bench/native/kgslprobe.c`（子进程）、`bench/native/gpuprobe_jni.c`（进程内）、`bench/native/kgsl_uapi_min.h`；Java：`GpuProbe` / `GpuProbeNative` / `GpuVerdict`；摘要：`LogDigest.Gpu`。入口：开发者选项 → 测试 → 「GPU 直通 G0 探路」（不开虚拟机；探路期间不能同时开机、导入、跑 M1 / C0 / 测速，互相拒绝）。云端自检：`bash bench/native/check-gpuprobe.sh`（NDK `-Werror` 编两个产物，host 故障注入），`bench/android/tools/GpuVerdictTest.java`、`LogDigestTest.java`。
 
@@ -400,7 +478,7 @@
 | `lib.inventory` / `lib.core` | 做 | `lib.core` 只有在 EGL、GLES 和 Vulkan 或 mapper 至少各找到一个且读得开时才 PASS；一个都没找到是 `SKIP reason=not_found`（判决 UNKNOWN）；名字也按 `ro.hardware.egl / vulkan` 的真实后缀找；`PROT_EXEC` 的 mmap 只对核心库 + 前 20 个别的文件做（避免 avc 审计噪音），其余 `exec=na` |
 | `lib.props` / `dev.inventory` / `sys.inventory` | 做 | 只记录 |
 | `egl.info` / `vk.info`（只建实例）/ `asurf.api` / `ahb.support` / `ahb.alloc` / `ahb.dmabuf` / `ahb.roundtrip` / `ahb.kgsl_import` | 做（进程内，带崩溃守卫） | `ahb.kgsl_import` 在 fork 出的子进程里做一次 `GPUOBJ_IMPORT` + `INFO` + `FREE` |
-| `kgsl.svm`（窗口扫描）、`kgsl.sync`、`kgsl.wait`、`heap.matrix`、`ahb.egl_import`、`surf.loop`、**`trace.real`**、`mem.ramp`、`kgsl.prop` 的 0x2C–0x32、`ahb.*` 的 `gpu` 变体 | **G0B，已实现但未上手机**（14.8；v114 起） | |
+| `kgsl.svm`（窗口扫描）、`kgsl.sync`、`kgsl.wait`、`heap.matrix`、`ahb.egl_import`、`surf.loop`、**`trace.real`**、`mem.ramp`、`kgsl.prop` 的 0x2C–0x32、`ahb.*` 的 `gpu` 变体 | **G0B，已实现，v114 真机跑过**（14.8；结果见 14.7.2） | |
 | `kgsl.fork`、`kgsl.ioctls` 的 nr 0x60–0x7f 盲扫、`adpf.hint` | **不做 / 移出** | 理由见 14.8.1 |
 
 **所以 G0A 的 `PASSTHROUGH_CANDIDATE`（判决行里 `scope=G0A`）不等于过了 14.5 的门槛**：门槛要的 `trace.real`、`surf.loop`、`kgsl.svm` 窗口扫描都还没有。它只说明「读得到、申请得到、没有明显的 SELinux / 页大小 / 库可读性否决项」。
@@ -450,7 +528,92 @@ G0 done checks=<n> pass=<p> fail=<f> skip=<s>        每份输出的最后一行
 
 **G0A 已知的探针 / 文档缺陷**（14.8.7 的勘误清单修）：`ahb.kgsl_import` 判据；`ahb.alloc` 的 `overlay` / `pitch_eq` 键名与「间接判断 UBWC」的说法；`kgsl.prop` 没读 6.6 新增的 0x2C–0x32（尤其 `GPU_VA64_SIZE`）；`kgsl_uapi_min.h` 头注释里「结构只会在尾部多字段」已有 6.6 头可比，应改成「已核：大小 / 偏移不变」。
 
-### 14.8 G0B 的精确定义（已实现，只云端编译 + host 自检，未上手机；**与实现有出入处以 14.8.9 为准**；实现拆分见 5.2 与本节末）
+### 14.7.2 G0B 真机结果（v114，2026-12-13，用户手机）
+
+输入是用户贴的**屏幕摘要**（不是完整日志 `gpu-probe-20261213-205523.txt`；摘要里没有 `trace.cmd / phase / open / type / mmap / tbi` 行，也没有 `kgsl.wait` 的 `restart_a / restart_b`，这些在手机 `files/logs/` 里，G3 写规则表之前必须取回，见「待补数据」）。App 版本 114，Android 16（API 36），OnePlus PJZ110，qcom。判决：**`PASSTHROUGH_CANDIDATE`，`scope=G0B`，`display=P1`，`g0b=PASS`，`fwd=NEEDS_RULES`**（`reason=unknown_cmd`）。**下面标 [手机] 的数字都来自这份摘要**；标 [核] 的是评审时对着 6.6 源码 / 本仓库代码核过的；[推] 是推断。评审另有笔记（G0B 结果人工评审），本节是它的结论 + 我对关键断言的复核。
+
+**复核过的断言**：① `adreno_ioctl_helper()` 也只按 nr 匹配（`_IOC_NR(cmd) == _IOC_NR(cmds[i].cmd)`，`adreno_ioctl.c:267`）[核]，连 type 都不看，所以 V11 / 6.2 里「adreno 表按完整 cmd 值」要改（已改）：转发层用规范 cmd + type 白名单的理由更强，因为宿主 kgsl fd 上任何 type 的 `nr=0x38` 都会被当成 `PERFCOUNTER_GET`；② `kgsl.svm` 的 `align*` 键是「候选地址从 4 KB 对齐往上、第一个成功的最小对齐」（`kgslprobe.c chk_svm`），全是 `4k` 且 `unaligned=ok`（探针预期 `EINVAL`）= **宿主在手机上不强制 `MAP_FIXED` 对齐**，7.2 的「不满足对齐返回 -EINVAL」被证伪（已改）；③ `trace.verdict` 的 `reason` 有优先级（`map_user_mem > unknown_cmd > useaddr > heap_direct`，`gputrace_core.h`），`heap_direct=1` 被 `reason=unknown_cmd` 盖住了；④ 算术全部重算过（下表与 14.7.2.2）。
+
+#### 14.7.2.1 G0 门槛（14.8.6）逐条
+
+| # | 门槛 | 实测 [手机] | 判 |
+|---|---|---|---|
+| 1 | 判决非 NO_GO / GFXSTREAM_ONLY / UNKNOWN 且 `complete=1` | `PASSTHROUGH_CANDIDATE`，`scope=G0B`，`g0b=PASS`（摘要没有「不完整」标记） | 满足 |
+| 2a | `kgsl_calls ≥ 100` | 350（总 1142，kgsl 占 31%），`threads=1`，`dur_ms=162` | 满足 |
+| 2b | GL、Vulkan 各至少一次成功 `GPU_COMMAND` | GL `21/21`，Vulkan `22/22`（成功 / 尝试，无失败）；`trace.gl`、`trace.vk` 的 readback 都对，`timeline=ok` | 满足 |
+| 2c | `events_dropped = 0` | 0；`ring_n=1142`（环 16384，7%）、`slot_overflow=0`、`tslot_overflow=0`；**`open_overflow=15`（见 14.7.2.4）** | 满足 |
+| 2d | `trace.unknown` / `trace.verdict` 已人工评审并写回 6.2 | **已评审，已写回**：2 条未知 cmd = PERFCOUNTER_GET / PUT，规则见 6.2 与 14.7.2.3；verdict 的 `heap_direct=1` 见 14.7.2.4 | 满足 |
+| 3 | `kgsl.svm`：窗口内 5 点 `gpuaddr == addr`，上下界 / 对齐 / 错误码已记录 | `in_ok=5/5 id_ok=5`；`lo=0x1000000000`（64 GB）、`hi=0x4000000000`（256 GB），`va64=0x4000000000`（非 SVM VA 256 GB）；`out_below / out_above / cross = ENOMEM`；`remap_same / any = EBUSY`；`allocs=65`（上限 80） | 满足 |
+| 4 | `surf.loop default`：300 帧完成、`releases ≥ 提交 − 缓冲数`、无超时 | `frames=300 completes=300 releases=299`（≥ 300 − 3 = 297），`over2x=0`，`eff_hz=60.3`，`pass60=1` | 满足 |
+| 5 | `trace.fwd` 有数；`est_p50 > 10 µs` 或 `frame_est_ms > 4` 才 `review` | `est_p50=4.2`、`est_p99=5.3`、`frame_est_ms=0.0`、`review=0`（**占位系数，见 14.7.2.2**） | 满足（但数字含义有限） |
+
+**结论：G0 门槛（硬项）通过，可以开 G2。**「有条件」只剩文书 / 排期动作（本节写回、G3 前取回原始日志缺项），没有一项需要再上手机。G0A 不放行的反例（`map_user_mem` / `useaddr` 非 0、必需 cmd 被 `EACCES`、SVM 身份不成立、出图环路不通）一个都没出现（`map_user_mem=0 useaddr=0 denied=0 id_ok=5/5 completes=300/300`）。
+
+#### 14.7.2.2 其余数字与算术
+
+| 项 | 实测 [手机] | 读法 |
+|---|---|---|
+| 页大小 / SELinux / seccomp | `4096` / `u:r:untrusted_app:s0` / `2`；内核 `6.6.89-android15-8-g97a9aaefab9a-ab14519…` | 与 G0A 一致 |
+| xperm | `allowed=12 covered=12 denied=none`；追踪 `denied=0`；`kgsl.sync src_create / tl_create = ok` | **提交 / 申请 / 同步对象创建的放行现在有实测**：`GPU_COMMAND` GL 21 次 + Vulkan 22 次、`GPUOBJ_ALLOC`、`SYNCSOURCE_CREATE`、`TIMELINE_*` 都被放行 |
+| 无 CPU 位 AHB | `w=1440 h=3168 stride=1472 usage_ok=1 stride_mod64=0`；导出 `fds=2 num_ints=34 fd0_size=18653184 fd1_size=28672`；导入 `import=ok info=ok free=ok gpuaddr_in_va=1 size=18653184` | `1472 × 3168 × 4 = 18,653,184`，**与线性布局逐字节相等**（没有 UBWC 元数据平面 [推]；元数据 fd 28672 B = 7 页，是 QTI `qdMetaData`）；导入后 GPU 地址在 [256 GB, 512 GB)；`ahb → EGLImage → 纹理` `cpu=ok gpu=ok`（P2 备选也成立）。**注意：这是 `usage_ok` 的用途位组合下的结果，别的用途位（如 `GPU_FRAMEBUFFER` + `COMPOSER_OVERLAY` + 压缩格式）仍可能是 UBWC，G5 的真 client target 要再测** |
+| `kgsl.mem.matrix` | `ok=12/12 cpu_wb_4k=ok nocpu_ok=6` | 合格 |
+| `kgsl.svm` 其它 | `unaligned=ok`、`align4k/64k/1m/2m = 4k`、`remap_same / remap_any = EBUSY` | 不强制对齐（见上） |
+| fence | `src_create fence signal = ok`，poll p50 20.7 µs / p99 98.2；timeline poll p50 27.1 µs；`raced=0/0` | 宿主原生数。客户机多出 UML 的 sigio → 唤醒链（cohost.md C1.10：两次宿主唤醒各约 50–110 µs），客户机可见 p50 约 0.15–0.3 ms [推] |
+| 阻塞等待 | `to1_p50_ms=3.9`、`to5_p50_ms=8.0`、`tv0=EBUSY`、`wake_p50_us=35.9` | **宿主超时按 jiffy 取整（`HZ=250`，一格 4 ms）**：请求 1 ms 实得 3.9 ms，5 ms 实得 8.0 ms。8 节「≤ 2 ms 一片」实际是 ≥ 4 ms 一片（已改）；`tv0=EBUSY` 证实 `TIMELINE_WAIT` 的 0 = 只查询；`restart_a / restart_b`（被信号打断后是否透明重启）**不在摘要里** |
+| dma-heap | `nodes=11 alloc_ok=1 import_ok=1 shim_backend=system` | 宿主 system 堆分配并导入 kgsl 成功，0071 的后端可用 |
+| 陷入 | `trap_p50_ns=2812 trap_p99_ns=3073 svc_p50_ns=2304 via=seccomp` | 与 cohost.md C1 的客户机系统调用入口 2.65 µs 一致；`svc` 是宿主侧发 kgsl ioctl 的原生耗时（含 ioctl 本身）。**只有这几个是实测** |
+| 出图（默认刷新率） | `hz=60 frames=300 latch_p50 16.6 / p95 16.8 / p99 17.0 ms over2x=0 p2r_p50 29.1 / p99 32.3 ms eff_hz=60.3` | 每个 vsync 一块缓冲，没丢没重（p99 − p50 = 0.4 ms） |
+| 出图（60 Hz 提示） | `fr_ret=0 eff_hz=60.3 pass60=1 latch_p50 16.6 p95 16.7` | `setFrameRate(60)` 生效 |
+
+**转发开销怎么算出来的（模型 v1，14.8.9 第 10 条）**：`est_us = trap_p50 + 1.0 + 0.4 × 指针字段数 + 0.1 × KB`。p50：`2.812 + 1.0 + 0.4 × 0.97 ≈ 4.2`；p99：`3.073 + 1.0 + 0.4 × 3 = 5.27 ≈ 5.3`（GPU_COMMAND 的三个数组）。**只有 `trap` 是实测，`1.0 µs` 和 `0.4 µs / 指针` 是占位**，没算的东西：宿主侧真正发 ioctl 的 `svc`（2.3 µs 原生，已含在原生耗时里，但经 UML 内核发出要再过两层 cBPF）、`kmalloc / kfree / copy_from_user / fget`、UML 的系统调用分发、一帧里 ioctl 之间被用户态绘制冲掉的缓存。所以 4.2 / 5.3 是**下限**，不是预测。取 1× / 2.4× / 3.6× / 4.8× 悲观系数得 c = 4.2 / 10 / 15 / 20 µs。
+
+| 每帧 kgsl 调用 N | c = 4.2 µs | c = 10 µs | c = 20 µs | c = 50 µs |
+|---|---|---|---|---|
+| 10 | 0.04 ms | 0.10 ms | 0.20 ms | 0.5 ms |
+| 50 | 0.21 ms | 0.5 ms | 1.0 ms | 2.5 ms |
+| 100 | 0.42 ms（2.5%） | 1.0 ms（6%） | 2.0 ms（12%） | 5.0 ms **超 4 ms 线** |
+| 300 | 1.26 ms | 3.0 ms（18%） | 6.0 ms **超** | 15 ms **超** |
+
+`N_max = 4000 µs / c` = 952 / 400 / 200 / 80。上界参照：整个 G0B（含两次首次运行、40 次稳态、上下文创建 / 销毁、属性查询、AHB）一共 **350 次** kgsl 调用，全塞进一帧也只有 350 × 4.2 = 1.5 ms 或 350 × 10 = 3.5 ms。稳态一次「清屏 + 8 三角形 + finish + 读 1 像素」的 kgsl 调用数：`frame_est_ms=0.0`（显示精度 0.1 ms）只能反推 `iter_kgsl_p50 × 4.2 µs < 50 µs`，即 **< 12 次**，上界而已（真值要看 `trace.phase`，摘要没有 [缺]）。真实 UI 一帧的 kgsl 调用数 [推，不是测量]：app + SurfaceFlinger + SystemUI 三个进程合计约 30–120；120 × 10 µs = 1.2 ms（7%）在线内。**结论：每帧 `N × c` 在 G4 线内有约 3–10 倍余量，这条线不太可能是杀手 [判]**；真正会吃帧时间的是阻塞等待占住客户 CPU、fence 唤醒链（每个 hop 客户机比宿主多 0.1–0.2 ms，一帧 3–5 个 hop 是 0.5–1 ms 的延迟，不一定吃吞吐）、客户 CPU 数量；这三项 G0B 都没量（宿主原生数），G4 / G5 才有数。
+
+**G2 门槛的 10 µs 怎么用**：G2 selftest 里的调用都是最便宜那一类（GETPROPERTY / DRAWCTXT / ALLOC_ID / INFO），中位数偏乐观，`GPU_COMMAND`（三个数组 + 嵌套 syncpoint）要到 G3。**把 10 µs 当 review 线、不当 fail 线**，G2 按 cmd 分组报 p50 / p99；真正的验收是 G4 的「每帧 `N × c` ≤ 4 ms」（上表）。测到 10–20 µs 仍有 N ≤ 200–400 的余量，设计先不动；> 20 µs 才讨论「svc 改写」（cohost.md 第 3 节）。
+
+#### 14.7.2.3 两条未知 cmd：PERFCOUNTER_GET / PUT 的规则决定
+
+6.6 头（与 5.10 逐字相同）[核]：
+
+```c
+struct kgsl_perfcounter_get { u32 groupid; u32 countable; u32 offset; u32 offset_hi; u32 __pad; };  /* 20 B */
+#define IOCTL_KGSL_PERFCOUNTER_GET  _IOWR(0x09, 0x38, struct kgsl_perfcounter_get)   /* c0140938 */
+struct kgsl_perfcounter_put { u32 groupid; u32 countable; u32 __pad[2]; };                          /* 16 B */
+#define IOCTL_KGSL_PERFCOUNTER_PUT  _IOW (0x09, 0x39, struct kgsl_perfcounter_put)   /* 40100939 */
+```
+
+**没有指针字段**（与追踪的 `ptrs=none` 一致）。追踪原始数据：PUT `hex0=1b000000…` → `groupid=0x1b`（`KGSL_PERFCOUNTER_GROUP_ALWAYSON`）、`countable=0`；GET 调用后 `groupid=0x1b countable=0 offset=0x8e7 offset_hi=0x8e8`、`ret=ok`。驱动路径 [核]：ALWAYSON 在 gen8 是固定组（`ADRENO_PERFCOUNTER_GROUP_FIXED`，一个寄存器对 `GEN8_CP_ALWAYS_ON_COUNTER_LO/HI`，`enable` 是空函数），这次调用 = 「给我 GPU always-on 计数器（CP 时间戳）的寄存器偏移」，Adreno 用户态用它实现 `GL_TIMESTAMP` / `EXT_disjoint_timer_query` / Vulkan 时间戳，之后在命令流里用 `CP_REG_TO_MEM` 读，**CPU 侧不 mmap 寄存器、没有数据面**。`adreno_ioctl_perfcounter_get` 成功后在**这个 kgsl fd** 的 `perfcounter_list` 里 `kmalloc` 一个节点（**不去重**），`PUT` 找不到 `(groupid, countable)` 返回 `-ENODEV`，fd 关闭时（`adreno_device_private_destroy`）逐个释放。**所以生命周期完全跟宿主 fd 走：只要 `kgslpt_release` 一定关宿主 fd，就不需要为 PERFCOUNTER 做回滚或对账。**
+
+**决定（G3 加规则，G2 不碰）**：
+- 两条都是**纯顶层结构**，不需要指针 / fd 功能：GET 规范值 `c0140938`（20 B，RW，弹跳缓冲清零，输入 `groupid, countable`，输出 `offset, offset_hi`），PUT 规范值 `40100939`（16 B，W）。
+- 策略：**默认只放行 ALWAYSON**（`groupid == 0x1b && countable == 0`），其它组 `-EACCES`（与 SELinux 拒绝同一个 errno）+ 计数 `perfcounter_denied` + 环形日志。理由：① 宿主已放行（`ret=ok`，`trace.denied=0`），App 自己本来能对所有组调用，不增加越过 App 沙盒的能力；② 新增的是「客户机里不可信 App 可达」：GPU 性能计数器是**整个 GPU 共享**的，非固定组（TP / UCHE / SP / RB / L2 / VBIF …）能读到别的 App、SurfaceFlinger 的缓存命中 / 带宽 / 着色器活动，是已知类别的 GPU 侧信道 [推，不是具体 CVE]；③ blob 只要 ALWAYSON（追踪里只出现 `groupid=0x1b` 一次）；④ 固定组不占独立计数器，不会 `-EBUSY` 挤占别人的；⑤ 但每次 GET 会在宿主内核 `kmalloc` 一个不去重的节点，所以每个 open 文件维护 `perfcounter_outstanding`（GET 成功 +1、PUT 成功 −1），**> 64 就 `-EBUSY`**。
+- 启动参数 `kgslpt.perfcounter=alwayson`（默认）/ `all` / `off`（blob 行为异常时的排查开关）。被拒时 blob 的表现 [推，没有 blob 源码]：和「SELinux 没放行这个号」的设备一样，计数器获取失败时驱动有回退（时间戳查询不可用，不崩）；这正是 ALWAYSON 要放行的原因，**G4 要验证**。
+- **PERFCOUNTER_QUERY（`c020093a`，有 `countables` 指针）、PERFCOUNTER_READ（`c018093b`，`reads` 指针数组）、PREEMPTIONCOUNTER_QUERY 没观测到，不进规则表**，落到默认 `-ENOTTY` + 日志。
+- **G2 里 PERFCOUNTER_GET 就是未知 cmd**：selftest 的负面用例 `neg.unknown` 正好用它（`c0140938` → `-ENOTTY`，`/proc/kgslpt` 未知计数 +1）。G3 补规则后这个用例要换成别的号（如 `c020093a`）。
+- `perf_event_open`：kgsl 6.6 没有 PMU（`graphics-kernel` 里 `perf_pmu_register` 无命中；`adreno_coresight.c` 里的 `perf_event` 是 CoreSight sink 回调），宿主侧不存在「对 kgsl fd 发 `perf_event_open`」这种用法；客户机里 blob 若为别的用途调它，UML 客户机内核没有 perf，返回 `-ENOSYS / -ENOENT`。**从人工评审项里划掉**，G4 看一次客户机 `strace`。`/dev/ion`：宿主是 GKI 6.6，ION 已删、只有 dma-heap，kgsl 只导入 dma-buf fd，`ion_semantics` 风险不存在。
+
+#### 14.7.2.4 没解决的 / 要带着走的（开放项）
+
+1. **`heap_direct=1`**（被 `reason=unknown_cmd` 盖住）：追踪看到**一次**对 dma-heap / ion 类路径的 `openat`，或一次落在这类 fd 上的 ioctl；只有一次，最可能是 blob（`libdmabufheap` / gralloc 辅助库）`open` 了某个 `/dev/dma_heap/<节点>` 却没发 `DMA_HEAP_IOCTL_ALLOC`（发了同 fd 上的 ioctl 会让计数 ≥ 2），也可能 open 失败。**路径和返回值在 `trace.open.*` [缺]**。`open` 成功 → 客户机里要有这个节点，**补丁 0071 从「可选」升为「待确认，倾向必需」**，`DMA_HEAP_IOCTL_ALLOC` 返回的 fd 要被 hostfd 包装（G3 的 0069）；`open` 失败 → blob 有回退，0071 仍可选。**不影响 G2**。
+2. **`open_overflow=15`**：`trace.open` 表只有 `GT_NOPEN=32` 槽（去重路径），满了之后**每个**没见过的路径的 `openat` 都记一次溢出，所以 15 是**事件数**；至少 15 次 `/dev|/sys|/proc|/vendor`（非 `.so`）的 `openat` 路径没记下来。影响 10 节「客户机里要伪造哪个最小 sysfs 子集」的清单不完整；**不影响 `fwd` 判决**（`heap_direct / useaddr / map_user_mem` 是独立计数器，`slot_overflow=0`）。
+3. **追踪只覆盖一种工作负载形状**：GL = 512² pbuffer + 8 个三角形 + 2 个 program；Vulkan = 64² 清屏 + 拷贝；AHB = 采样；`threads=1`；冷进程第一次运行。**没有**窗口化 EGL / Vulkan swapchain（`eglSwapBuffers` 的 dequeue / queue、native fence、BufferQueue 缓冲每帧的 `GPUOBJ_IMPORT`）、大纹理 / mipmap / compute / SSBO / PBO、多线程共享上下文（HWUI RenderThread、SF）、热着色器缓存的第二次运行、视频 / secure 内存、跨进程 fd 传递（`SYNC_IOC_MERGE` 等）、`trace.tbi`（客户机 bionic 是否打标签指针，影响 6.1 第 3 条的 `untagged_addr`）。**`fwd=OK / NEEDS_RULES` 只表示「出现过的」都有规则**。规则表的最终依据到 G4（客户机里跑 blob、`/proc/kgslpt` 的未知 ioctl 日志）才有。建议做一次便宜的 **G0C-lite**（窗口化 GL / Vulkan + 大一点的工作 + 同进程第二次运行 + 追踪器的 `GT_NOPEN` 32 → 96、摘要里补 `trace.cmd / phase / type / mmap / open / tbi / fdout`、`trace.unknown` 记第一次出现的相位）：2–3 个工作日 + 一次手机往返，**与 G2 并行，不挡 G2**；做不做由 lead 定。
+4. **3 块缓冲没有余量**：`p2r` p99 = 32.3 ms = 1.94 个 vsync（eff 60.3 Hz → 周期 16.58 ms），3 块缓冲轮转的极限是 2 个 vsync，余量约 0.9–1.0 ms；探针的生产者几乎零耗时，真实客户机里 SF 的 GPU 合成（几 ms）+ vmhwc 的 present（经 UML 内核多 0.1–0.3 ms）会把它吃光。**G5 按 4 块 client target 设计**（4 块 ≈ 75 MB，进 G6 内存预算），`vmpresent-test` 同时跑 3 块 / 4 块对比；**guest vsync 直接由宿主 `AChoreographer` 驱动，不先用定时器**（60.000 Hz 对 60.3 Hz 每 ~3.3 s 重复 / 丢一帧）。9 节第 3 步已改。
+5. **G0B 对客户机侧仍然没有信息**：A16 库加载与 A16 GSI 开机（G1）、QTI mapper 是否接受重建的句柄（G5）、帧率（G6）、客户机里的 sysfs / 属性环境（blob 在客户机里选的代码路径可能不同）。**宿主追踪只能证明「手机上的同一个 blob 在手机上这么做」**。
+6. **`trace.cost` / `trace.fwd` 带 `hist_err=12pct`、`basis=getppid_min_path`**（14.8.9 第 10 条）：是最短系统调用路径估的代价，不是被追踪 ioctl 的实测。
+
+**待补数据**（都在手机 `files/logs/` 的原始日志里，不需要再跑，G3 写规则表前取回）：`trace.cmd.*`（每个 cmd 次数 / p50 / p99）、`trace.phase.*`（每阶段 kgsl 调用数，核 `gl_iter kgsl_p50` 不是 0）、`trace.type`、`trace.mmap.*`、`trace.open.*`、`trace.block`、`trace.tbi`、`trace.fdout`、`kgsl.wait` 的 `restart_a / restart_b`、`kgsl.prop.*` 的值、`lib.inventory` 总字节数、`egl.ext`、`dev.inventory`、`sys.inventory`、`display.modes`。
+
+**G0B 之后对设计的改动**（已写回对应小节）：V11 / 6.1 第 2 条（adreno 表也只看 nr）；6.2 的 PERFCOUNTER 行；7.2（宿主不强制对齐，删对齐重试）；8 节（超时按 4 ms 取整）；9 节第 3 步（Choreographer、4 块缓冲）；5.1 的 0071（倾向必需）；16.1 / 16.2；13 节 G2 行与新增的 13.1（G2 的精确范围）。
+
+
+### 14.8 G0B 的精确定义（已实现，v114 真机跑过一次，结果见 14.7.2；**与实现有出入处以 14.8.9 为准**；实现拆分见 5.2 与本节末）
 
 **目的**：回答 G0A 回答不了、且会改变 go / no-go 或规则表的那些手机侧未知：**blob 真实调用哪些 kgsl ioctl（规则表的事实依据）、转发的第一个开销估计、SVM 窗口边界与对齐、阻塞 / 同步语义、宿主出图环路的上限、无 CPU 位缓冲（UBWC client target）的导入与采样**。G0B **不回答**客户机侧的问题（A16 库加载、QTI mapper 句柄、帧率），那是 G1 / G5 / G6 的事。
 
@@ -550,7 +713,7 @@ G0 INFO trace.verdict fwd=OK|NEEDS_RULES|BLOCKER|NA unknown=<n> denied=<n> usead
 3. `kgsl.svm`：窗口内 5 个对齐地址都 `gpuaddr == addr`；窗口上下界与 `GPU_VA64_SIZE` 已记录；对齐与错误码表已记录（定 7.2）；
 4. `surf.loop mode=default`：300 帧提交完成、release 回调数 ≥ 提交数 − 缓冲数、无超时；**数字本身不设下限**（它给「界面 60 帧」划上限，不是直通的否决项；`pass60` 只作 INFO）；
 5. `trace.fwd` 有数（`est_p50`、`frame_est_ms`）：**不设通过线**，但 `est_p50 > 10 µs` 或 `frame_est_ms > 4` 时 `review=1`，G2 开工前要先讨论是否需要 vsyscall 式改写（cohost.md 的「svc 改写」尚未做 [核]）。
-**不要求**：`ahb.egl_import` 的 `gpu` 变体、`heap.matrix`、`mem.ramp`、`kgsl.sync` / `kgsl.wait` 的具体数字（只记录）；`ahb.egl_import cpu` 失败只意味着 P2 备选作废，不否决。
+**不要求**：`ahb.egl_import` 的 `gpu` 变体、`heap.matrix`、`mem.ramp`、`kgsl.sync` / `kgsl.wait` 的具体数字（只记录）；`ahb.egl_import cpu` 失败只意味着 P2 备选作废，不否决。**v114 真机逐条结果见 14.7.2.1：硬项全部满足。**
 
 #### 14.8.7 G0A 勘误（G0B 实现时一并修）
 
@@ -564,11 +727,11 @@ G0 INFO trace.verdict fwd=OK|NEEDS_RULES|BLOCKER|NA unknown=<n> denied=<n> usead
 
 - **原生**（`bench/native/*` 与 `app/build.gradle.kts` 的 Exec 任务）：`kgslprobe.c`（`--g0b` / `--only=ramp` 参数，新检查，勘误）、`kgsl_uapi_min.h`、`gpuprobe_jni.c`（`gpu` 变体、`ahb.kgsl_import` 勘误、`surfLoop` 导出）、**新** `gputrace_jni.c` + `gputrace_core.h`（可在 host 上单测的纯 C 聚合 / 解码 / 格式化）+ `gputrace_host_test.c`、`check-gpuprobe.sh`、`buildGputrace` 任务。
 - **应用**（Java / Kotlin / 清单 / 测试）：`GpuTraceService`、`GpuTraceNative`、`GpuSurfActivity`、`AndroidManifest.xml`（Service + Activity）、`GpuProbe`（模式与阶段编排）、`GpuProbeNative`（`surfLoop`）、`GpuVerdict`（G0B 解析 / 判决 / 摘要 / 勘误）、`LogDigest.Gpu`（G0B 子块）、`VmEngine`（入口、预算）、`DeveloperScreen.kt`（按钮与确认框）、`tools/GpuVerdictTest.java`、`tools/LogDigestTest.java`。
-- **云端能验的**：NDK `-Werror` 编三个原生产物；host gcc + ASan/UBSan 跑 `kgslprobe`（故障注入）与 `gputrace_host_test`（在 host 上真的装 seccomp TRAP 过滤器，对伪造的 fd 类别发合成 ioctl，核对聚合数字、分桶直方图、行格式与上限）；`GpuVerdictTest` / `LogDigestTest` 的 G0B 夹具；`./gradlew :app:compileDebugJavaWithJavac`。**云端验不了的**：一切真机行为（追踪处理函数与 ART / blob 的交互、`SA_RESTART` 语义、Surface 生命周期）——所以 G0B 第一次上手机多半有 bug，预计 2–3 次往返。
+- **云端能验的**：NDK `-Werror` 编三个原生产物；host gcc + ASan/UBSan 跑 `kgslprobe`（故障注入）与 `gputrace_host_test`（在 host 上真的装 seccomp TRAP 过滤器，对伪造的 fd 类别发合成 ioctl，核对聚合数字、分桶直方图、行格式与上限）；`GpuVerdictTest` / `LogDigestTest` 的 G0B 夹具；`./gradlew :app:compileDebugJavaWithJavac`。**云端验不了的**：一切真机行为（追踪处理函数与 ART / blob 的交互、`SA_RESTART` 语义、Surface 生命周期）——所以 G0B 第一次上手机多半有 bug，预计 2–3 次往返（**实际：v114 第一次上手机就拿到了完整结果，没有崩溃、没有被 seccomp 拦，14.7.2**）。
 
 #### 14.8.9 实现与 14.8 的出入（评审后，以代码为准）
 
-只云端编译 + host 自检，未上手机。以下与 14.8.2 / 14.8.4 的字面不一致：
+（v114 已在真机跑过；以下是跑之前评审出的出入，真机没有推翻其中任何一条。）以下与 14.8.2 / 14.8.4 的字面不一致：
 
 1. SIGSYS 用 libc `sigaction`，不是裸 `rt_sigaction`。
 2. 不用 `process_vm_readv`：内核接受指针（返回值 >= 0）之后才读结构，失败的 ioctl 不记结构头样本。
@@ -584,6 +747,8 @@ G0 INFO trace.verdict fwd=OK|NEEDS_RULES|BLOCKER|NA unknown=<n> denied=<n> usead
 12. dma-heap 只对 `system`、`system-uncached`、`qcom,system`、`qcom,system-uncached` 分配 / mmap / 导入；其余节点只 open（`alloc=skipped_policy`）。
 13. `surf.loop` 的 mode-1 INFO 行用 `reason_fps60=`（不再用 `fps60=na reason=`）。
 14. `GpuVerdict`：g0b 要求 `trace.gl` 与 `trace.vk` 都是 PASS 且 `result=ok`；必需 cmd 的 EACCES 才算 NO_GO，EPERM 只加备注。
+15. `trace.verdict` 的 `reason` 有优先级：`map_user_mem > unknown_cmd > useaddr > heap_direct > none`（`gputrace_core.h`），`heap_direct` 会被 `unknown_cmd` 盖住（v114 真机就是这样，14.7.2.4）；看摘要要看 `heap_direct=` 键本身，不能只看 `reason`。
+16. `trace.open` 表只有 `GT_NOPEN=32` 槽（去重路径），满了之后每个没见过的路径的 `openat` 都计一次 `open_overflow`（是事件数，不是路径数）；v114 真机 `open_overflow=15`，客户机 sysfs 清单不完整（建议 G0C-lite 扩到 96 槽，14.7.2.4）。
 
 ---
 
@@ -605,35 +770,35 @@ G0 INFO trace.verdict fwd=OK|NEEDS_RULES|BLOCKER|NA unknown=<n> denied=<n> usead
 
 ### 16.1 风险（1 = 能杀整个方案）
 
-1. **SELinux / ColorOS**：**G0A 后已大幅下降 [手机]**：`/dev/kgsl-3d0` 对 App 域 0666 可开、12 个销毁 / 查询类 ioctl 放行、核心库可读、基础申请 / 上下文都通；常规渲染路径（`GPU_COMMAND` 等）因 App 自己的 HWUI 在同一个域里天天在用而必然放行 [推，强]。剩下：blob 非常规路径（PERFCOUNTER / TIMELINE / SYNCSOURCE / BIND_RANGES）与 dma-heap（G0B 追踪与 `heap.matrix` 收尾）。
+1. **SELinux / ColorOS**：**G0A 后已大幅下降 [手机]**：`/dev/kgsl-3d0` 对 App 域 0666 可开、12 个销毁 / 查询类 ioctl 放行、核心库可读、基础申请 / 上下文都通；常规渲染路径（`GPU_COMMAND` 等）因 App 自己的 HWUI 在同一个域里天天在用而必然放行 [推，强]。**G0B（v114）之后再降 [手机]**：`GPU_COMMAND`（GL 21 + Vulkan 22）、`GPUOBJ_ALLOC`、`SYNCSOURCE_CREATE`、`TIMELINE_*`、PERFCOUNTER 都被放行（`trace.denied=0`），宿主 dma-heap 的 system 堆分配并导入成功。剩下：客户机里 blob 走的路径可能和宿主上不同（G4）、BIND_RANGES / GET_FAULT_REPORT 等没观测到的号。
 2. **A16 厂商库在客户机里加载**（A14 客户机 bionic / VNDK 下，或 A16 GSI + A14 vendor 的组合）（G1 回答）。**G0A 之后「放宽到 A14 system」大概率走不通**（`mapper.qti.so` 是 AIMapper 形态 [推]，第 10 节），所以它和下一条合并成同一个前置：**需要 A16 GSI**。
 3. **A16 GSI 在 cohost 下能否开机**，VINTF / FCM 与 A14 vendor 是否兼容（G1，与任务 #63 合并）。**G1 / G4 / G5 的硬前置**；G2 / G3 不依赖它。
 4. **设备映射簿记**：冲刷、SVM 不可重做（V1）、`trap.c:494`（V3）；偶发 SIGBUS 难复现，所以 G3 要 100 次回归。
 5. **QTI mapper / gralloc 句柄**：route H 重建的 `private_handle_t` 是否被手机 mapper 接受（G5；G0 的 `ahb.roundtrip` 只给下限）。
-6. **阻塞 ioctl 占客户 CPU / 每帧 ioctl 开销**导致 60 帧不可达（G0B `trace.fwd` 给第一个估计，G2 测每次开销，G4 测每帧次数，G6 事件化）。
+6. **阻塞 ioctl 占客户 CPU / 每帧 ioctl 开销**导致 60 帧不可达（G0B `trace.fwd` 给了下限 4.2 µs，系数是占位，14.7.2.2；G2 测每次开销，G4 测每帧次数，G6 事件化）。
 7. GPU 复位 / 内存记账波及 App 自己的 UI 或让 LMKD 杀 App（G0 `mem.ramp`、G6）。
 
 ### 16.2 未知项（按能否一票否决排序；括号 = 由哪一级回答）
 
-1. **SELinux 对完整 kgsl ioctl 集、`/dev/dma_heap/*`、`/vendor/lib64/**`、`/sys/class/kgsl/**` 的放行**。AOSP `app.te` 说都允许 [侦]；**[手机] G0A：kgsl 基础 ioctl 12 个、`/vendor` 核心库都放行**；blob 非常规 ioctl 与 dma-heap 仍未知。（G0B `trace.real` / `kgsl.sync` / `heap.matrix`）
+1. **SELinux 对完整 kgsl ioctl 集、`/dev/dma_heap/*`、`/vendor/lib64/**`、`/sys/class/kgsl/**` 的放行**。AOSP `app.te` 说都允许 [侦]；**[手机] G0A：kgsl 基础 ioctl 12 个、`/vendor` 核心库都放行**；客户机里 blob 的路径仍未知。（G0B `trace.real` / `kgsl.sync` / `heap.matrix` 已回答宿主侧，14.7.2；客户机侧 G4）
 2. **手机 Adreno 库在客户机里能否 `dlopen` 并走到 `open kgsl`**。（G1）
 3. **A16 GSI 在 cohost 下能否 boot_completed**。（G1）
 4. ~~手机 kgsl UAPI 与 5.10 头的差异~~ **源码层面已关闭 [侦6]**：只多 nr 0x60、7 个 GETPROPERTY 类型、1 个 flag、1 个 UBWC 版本；无新字段、无新强制 flag（V5）。**剩下的只有 blob 真实调用集合与顺序，以及读的 6.6.118 源码与手机 6.6.89 模块是否一致（V13）。**（G0B `trace.real`）
-5. **SVM 窗口**：**源码层面已关闭 [侦6]**（常量不变，ColorOS 的 `OPLUS_FEATURE_VIRTUAL_RESERVE_MEMORY` 钩子在 6.6 里已删）；**[手机] G0A：窗口含 128 GB 一点，重复 mmap `-EBUSY` 成立**。剩下：窗口上下界的实测、窗口外 / 对齐错误码的真实值（预期 `ENOMEM` / `EINVAL`）。（G0B `kgsl.svm`）
+5. **SVM 窗口**：**源码层面已关闭 [侦6]**（常量不变，ColorOS 的 `OPLUS_FEATURE_VIRTUAL_RESERVE_MEMORY` 钩子在 6.6 里已删）；**[手机] G0A：窗口含 128 GB 一点，重复 mmap `-EBUSY` 成立**。**G0B [手机] 已关闭**：上下界 [64 GB, 256 GB)、窗口外 / 跨界 `ENOMEM`、宿主不强制对齐（14.7.2.2）。剩下：被别的 GPU 对象占用时的错误码。
 6. ~~宿主页大小是否 4K~~ **[手机] G0A：`page=4096`**。
 7. 设备 VMA 簿记：冲刷切分是否覆盖所有调用点（`flush_tlb_mm/range/page`、ptrace 写打破 COW、回收、迁移、`os_cohost_shoot` 信号路径）；0068 对经典模式零影响。（G2/G3）
-8. `um_tlb_sync` / `fault_in_*` 在系统调用里（process context）调用是否安全——仓库里没人这样用过。（G2）
-9. 阻塞 ioctl 在 cohost 信号下的返回（源码倾向 `-ERESTARTSYS` + `SA_RESTART` 透明重启并重新计时，第 8 节；实测 [待手机]）；sigio 唤醒 sync_file poll 的延迟。（G0B `kgsl.wait/sync` + G3）
+8. `um_tlb_sync` / `fault_in_*` 在系统调用里（process context）调用是否安全——仓库里没人这样用过。**[核] 侦察：`um_tlb_sync(current->mm)` 在进程上下文本来就在每次回用户态时做（`cohost_exec_user_exit`），`.mmap` 里（持 `mmap_write_lock`）再调只会拿 `page_table_lock` 的 trylock 循环和 `sync_tlb_lock`，预期安全；G2 的 `mem.mmap` 在手机上验证。**（G2）
+9. 阻塞 ioctl 在 cohost 信号下的返回（源码倾向 `-ERESTARTSYS` + `SA_RESTART` 透明重启并重新计时，第 8 节；实测 [待手机]）；sigio 唤醒 sync_file poll 的延迟。（G0B `kgsl.wait/sync` 已跑：宿主 fence poll p50 20.7 µs、超时按 4 ms 取整，`restart_a / restart_b` 摘要没贴 [缺]；客户机侧 G3）
 10. QTI mapper `importBuffer` 是否接受 route H 重建的句柄（magic / pid / id 校验）；A16 的 `GB01` flatten 是否仍是 13 个 int 头。（G5；G0 给下限）
-11. 宿主 kgsl 能否导入宿主 AHB 的 dma-buf（blob 会做的一步）。**[手机] G0A：能（`import=ok info=ok free=ok`），但 CPU 侧 kgsl `mmap` 永远 `EINVAL`（预期，V10）**；**无 CPU 位（UBWC client target）变体 [待手机]**（G0B `ahb.*.gpu`、`ahb.egl_import`）。
-12. `ASurfaceControl` 子层在 ColorOS 上的帧间隔、`setBufferWithRelease` 释放时机、`setFrameRate` 对 SurfaceView 是否生效。（接口在 [手机] G0A；其余 G0B `surf.loop`）
+11. 宿主 kgsl 能否导入宿主 AHB 的 dma-buf（blob 会做的一步）。**[手机] G0A：能（`import=ok info=ok free=ok`），但 CPU 侧 kgsl `mmap` 永远 `EINVAL`（预期，V10）**；**无 CPU 位变体 [手机] G0B：导入成功、采样成立**（`stride=1472`，18,653,184 B 与线性布局逐字节相等，没有元数据平面）；**别的用途位 / 压缩格式的 client target 仍没测**（G5）。
+12. `ASurfaceControl` 子层在 ColorOS 上的帧间隔、`setBufferWithRelease` 释放时机、`setFrameRate` 对 SurfaceView 是否生效。（接口在 [手机] G0A；G0B `surf.loop`：300 帧 0 丢帧、eff 60.3 Hz、`setFrameRate(60)` 生效，3 块缓冲 `p2r` p99 = 1.94 个 vsync 没余量，14.7.2.4）
 13. hostfs 上 `mmap(PROT_EXEC)` 与冷启动加载 100+ MB 库的耗时；tmpfs 备选的内存代价。（G1）
 14. `ro.*` 属性经 `vm.prop.*` 追加后能否压过 vendor 原值（`ro.hardware.egl`）。（G1 / G4）
 15. Adreno 库启动时读的 sysfs / proc 清单（要在 vinit 伪造的最小子集）。（G0 `sys.inventory` + G4 追踪）
 16. 跨 fork 的 kgsl fd / process_priv 语义；zygote 是否带 kgsl fd。（G0 `kgsl.fork` + G4）
 17. GPU hang 的爆炸半径（App 自己 UI 卡多久）、LMKD 对 kgsl 内存的记账。（G0 `mem.ramp` + G6）
 18. `RLIMIT_NOFILE`（共享一张表，补丁 0052/0060）与 `vm.max_map_count` 的预算：每个客户进程多占 kgsl fd + dma-buf + sync_file + 设备 VMA。（G3 对账、G6 压力）
-19. 客户机 bionic 是否给指针打 TBI 标签（UML arm64 的 `PR_SET_TAGGED_ADDR_CTRL` 未查）；规则引擎入口统一 `untagged_addr()`。（G2）
+19. 客户机 bionic 是否给指针打 TBI 标签（UML arm64 的 `PR_SET_TAGGED_ADDR_CTRL` 未查）；规则引擎入口统一 `untagged_addr()`。（G2 的 `neg.tagged` 只探「内核收到标签指针会怎样」，不回答 bionic 会不会打；G4 看 `trace.tbi`）
 20. 现有「画面卡」的真实瓶颈（任务 #82）。**不在梯子内，但决定直通是否是对症药。**（并行轨 P0）
 21. **QTI mapper 形态**：`mapper.qti.so`（AIMapper）[手机 文件名 + 推]，A14 系统很可能加载不了（第 10 节）；**allocator 是 binder 服务，客户机必须自带 `vmgralloc`**；`ahb.dmabuf` 的 `fds=2`（数据 + 元数据）两个 fd 都要转（G1 / G5）。
 22. 本文所有 [推] 条目，尤其：bionic linker 的 per-namespace 加载行为、`LD_PRELOAD` 是否进 sphal（已不依赖）、UML 上 arm64 缓存维护、plain 可执行文件能否 `dlopen` 平台 EGL。我没有读 bionic linker 源码，也没有任何一台设备的数据。
@@ -646,3 +811,4 @@ G0 INFO trace.verdict fwd=OK|NEEDS_RULES|BLOCKER|NA unknown=<n> denied=<n> usead
 - 三份设计与三份侦察（作者笔记，非仓库文件）；kgsl 5.10 源码副本 `k_kgsl.c`（`_gpu_set_svm_region`、`set_svm_area`、`get_svm_unmapped_area`）、`kgsl_iommu.h`（SVM 常量，从 OnePlusOSS sm8475 树取）、`kgsl510.h`、Mesa Turnip kgsl 后端、AOSP sepolicy 文本、`Loader.cpp` / linkerconfig。
 - 仓库（只读核对）：`bench/uml/.work/src/arch/um/kernel/tlb.c`（`flush_tlb_mm` / `um_cohost_flush_user`）、`kernel/trap.c:494`、`os-Linux/cohost.c`（`os_cohost_trap_setup`）；`android/gfx/vmgfx.cpp`、`bench/android/app/src/main/java/com/xycs/vmbench/VmEngine.java`、`bench/android/app/build.gradle.kts`；`android/docs/roadmap.md`、`cohost.md`。
 - NDK 30.0.16248370 头文件：`android/surface_control.h`、`hardware_buffer.h`、`performance_hint.h`。
+- **G0B 评审与 G2 计划时新读 / 复核的**：6.6 `adreno_ioctl.c`（`adreno_ioctl_helper` 按 nr、`perfcounter_get/put/add/del`）、`kgslprobe.c chk_svm` 的 `align*` 键含义、`gputrace_core.h` 的 `trace.verdict` 优先级与 `GT_NOPEN`、`bench/uml/.work/src/arch/um` 的 `os.h`（`os_open_file / os_ioctl_generic / os_map_memory / os_cohost_*`）、`kernel/tlb.c`（`um_tlb_sync`）、`kernel/cohost.c`（`cohost_exec_user_exit`）、`drivers/goldfish_pipe_kern.c`（驱动模板）、`android/vinit/vinit.c`（`selftest()`）、`VmEngine.java` / `LogDigest.java`（日志与摘要管线）。

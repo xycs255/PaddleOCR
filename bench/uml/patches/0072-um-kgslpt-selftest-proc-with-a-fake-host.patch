@@ -1,0 +1,630 @@
+Subject: [PATCH] um/kgslpt: selftest /proc file with a fake host
+
+/proc/kgslpt-test (0400, only on a boot with kgslpt=1, own symbol
+CONFIG_UML_KGSLPT_SELFTEST): runs the forwarding engine of patch 0070 inside
+the real guest kernel, against a fake host, and prints G2 lines
+(android/docs/gpu-passthrough.md section 13.2):
+
+  G2 k.<step> PASS|FAIL|SKIP key=value ...
+  G2 k.done PASS|FAIL pass=<n> fail=<n>
+
+The host unit test runs the same engine source under sanitizers on a build
+machine; this runs it with the kernel's compiler flags, allocator and
+clock. The fake world is a kmalloc'ed "user memory" block, a scripted host
+call, and failure injection into the Nth copy, allocation or host call. It
+never touches the real device and needs no co-hosted mode; only k.gate
+looks at the borrower state (SKIP reason=not_cohost when there is none).
+
+Steps: k.gate, k.rules (selfcheck of the rule table), k.unknown,
+k.mismatch (IOC_IN cleared: guest memory untouched, host not called),
+k.e2big, k.getprop (bounce buffer, exactly sizebytes written, the guest's
+pointer restored, lengths 0 and 4097, allowlist refusals 0x27 / unseen types / a wrong size, NULL), k.efault
+(copy-out failure after the host call: no retry), k.rollback (CREATE ->
+DESTROY(77), ALLOC_ID -> FREE_ID(9), a failing rollback), k.hist,
+k.timing (ktime_get_ns() monotonic; a coarse or flat clock is PASS
+reason=coarse, not a failure: it only tells whether the 0.5 us histograms
+of /proc/kgslpt mean anything in this kernel).
+
+The guest program android/gpu/kgslpt-selftest.c forwards these lines.
+
+diff --git a/arch/um/drivers/Kconfig b/arch/um/drivers/Kconfig
+--- a/arch/um/drivers/Kconfig
++++ b/arch/um/drivers/Kconfig
+@@ -185,6 +185,15 @@ config UML_KGSLPT
+ 	  unless the kernel command line has kgslpt=1: without it there is no
+ 	  /dev/kgsl-3d0. Without co-hosted mode every open fails with ENODEV.
+ 
++config UML_KGSLPT_SELFTEST
++	bool "kgslpt self test (/proc/kgslpt-test)"
++	depends on UML_KGSLPT
++	help
++	  /proc/kgslpt-test runs the forwarding engine against a fake host
++	  (android/gpu/kgslpt-selftest.c forwards its lines). Only present on
++	  a boot with kgslpt=1, and root only. For G2 bring-up: leave it out
++	  of a release kernel.
++
+ config UML_RTC
+ 	bool "UML RTC driver"
+ 	depends on RTC_CLASS
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -47,6 +47,7 @@ obj-$(CONFIG_UML_PCI_OVER_VIRTIO) += virtio_pcidev.o
+ obj-$(CONFIG_UML_PCI_OVER_VFIO) += vfio_uml.o
+ obj-$(CONFIG_UML_GOLDFISH_PIPE) += goldfish_pipe_kern.o goldfish_pipe_user.o
+ obj-$(CONFIG_UML_KGSLPT) += kgslpt_kern.o kgslpt_marshal.o kgslpt_rules.o
++obj-$(CONFIG_UML_KGSLPT_SELFTEST) += kgslpt_test.o
+ 
+ # pcap_user.o must be added explicitly.
+ USER_OBJS := fd.o null.o pty.o tty.o xterm.o vector_user.o goldfish_pipe_user.o
+diff --git a/arch/um/drivers/kgslpt_test.c b/arch/um/drivers/kgslpt_test.c
+new file mode 100644
+--- /dev/null
++++ b/arch/um/drivers/kgslpt_test.c
+@@ -0,0 +1,566 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * /proc/kgslpt-test: the forwarding engine, run inside the real guest
++ * kernel (patch 0072, android/docs/gpu-passthrough.md section 13.1).
++ *
++ * The host unit test (bench/uml/tests/kgslpt) runs the same engine source
++ * under ASan/UBSan/TSan on a build machine; this runs it with the kernel's
++ * own compiler flags, allocator and clock, against a fake host: "user
++ * memory" is one kmalloc'ed block, the host call is a script that writes a
++ * fixed pattern, and a failure can be injected into the Nth copy, allocation
++ * or host call. It never touches the real device, so it needs no co-host
++ * and no phone GPU: only k.gate looks at the co-host state.
++ *
++ * The file exists only on a boot with kgslpt=1 (the same switch as the
++ * device), and is root only: a read runs the whole set, with a 1000-step
++ * timing loop and a few KB of allocation, which is not for any guest app to
++ * trigger at will.
++ *
++ * Reading the file (the whole run is done on open) gives the G2 lines the
++ * guest selftest forwards unchanged (android/gpu/kgslpt-selftest.c):
++ *
++ *   G2 k.<step> PASS|FAIL|SKIP key=value ...
++ *   G2 k.done PASS|FAIL pass=<n> fail=<n>
++ */
++#include <linux/errno.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/stdarg.h>
++#include <linux/mm.h>
++#include <linux/proc_fs.h>
++#include <linux/sched.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <os.h>
++#include "kgslpt_marshal.h"
++#include "kgslpt_uapi.h"
++
++extern bool kgslpt_enabled;	/* kgslpt_kern.c: "kgslpt=1" */
++
++#define KT_MEM		16384
++#define KT_BUF		256		/* the guest's value buffer inside the fake user memory */
++#define KT_BUFSZ	4096
++#define KT_LIVE		8
++#define KT_CALLS	4
++
++#define KT_CMD_PERF_GET	0xc0140938u	/* seen in G0B, no rule */
++#define KT_CMD_PERF_PUT	0x40100939u
++#define KT_CMD_OTHER_TYPE 0xc0086201u	/* type 'b' */
++#define KT_CMD_NO_IN	(KGSLPT_IOCTL_GETPROPERTY & ~(1u << 30))
++#define KT_CMD_BIG	((3u << 30) | (5000u << 16) | (0x09u << 8) | 0x02u)
++#define KT_CMD_4096	((3u << 30) | (4096u << 16) | (0x09u << 8) | 0x02u)
++
++struct kt {
++	struct seq_file *m;
++	int pass, fail;
++
++	u8 *mem;			/* fake user memory */
++	u64 base;
++	int nth_from, nth_to, nth_alloc, nth_host;	/* fail the Nth call (1-based), 0 = never */
++	int cnt_from, cnt_to, cnt_alloc, cnt_host;
++	u32 fail_cmd;			/* the host fails this cmd with -EIO */
++
++	void *live[KT_LIVE];
++	int nlive, bad_free, overflow;
++
++	int host_calls;
++	u32 host_cmd[KT_CALLS];
++	u32 host_id[KT_CALLS];
++	u64 host_saw_value;
++	int host_bad_ptr;
++	int host_saw_in;		/* the first byte of the bounce buffer when the host got it */
++
++	struct kp_stats st;
++};
++
++/* ---- the fake kernel ---- */
++
++static int kt_copy_from(void *ctx, void *dst, kp_u64 uaddr, kp_size n)
++{
++	struct kt *t = ctx;
++
++	t->cnt_from++;
++	if (t->nth_from && t->cnt_from == t->nth_from)
++		return -KP_EFAULT;
++	if (uaddr < t->base || n > KT_MEM || uaddr - t->base > KT_MEM - n)
++		return -KP_EFAULT;
++	memcpy(dst, t->mem + (uaddr - t->base), n);
++	return 0;
++}
++
++static int kt_copy_to(void *ctx, kp_u64 uaddr, const void *src, kp_size n)
++{
++	struct kt *t = ctx;
++
++	t->cnt_to++;
++	if (t->nth_to && t->cnt_to == t->nth_to)
++		return -KP_EFAULT;
++	if (uaddr < t->base || n > KT_MEM || uaddr - t->base > KT_MEM - n)
++		return -KP_EFAULT;
++	memcpy(t->mem + (uaddr - t->base), src, n);
++	return 0;
++}
++
++static void *kt_alloc(void *ctx, kp_size n)
++{
++	struct kt *t = ctx;
++	void *p;
++
++	t->cnt_alloc++;
++	if (t->nth_alloc && t->cnt_alloc == t->nth_alloc)
++		return NULL;
++	p = kzalloc(n, GFP_KERNEL);
++	if (!p)
++		return NULL;
++	if (t->nlive >= KT_LIVE) {
++		t->overflow++;
++		kfree(p);
++		return NULL;
++	}
++	t->live[t->nlive++] = p;
++	return p;
++}
++
++static void kt_free(void *ctx, void *p)
++{
++	struct kt *t = ctx;
++	int i;
++
++	for (i = 0; i < t->nlive; i++) {
++		if (t->live[i] == p) {
++			t->live[i] = t->live[--t->nlive];
++			kfree(p);
++			return;
++		}
++	}
++	t->bad_free++;			/* not ours, or freed twice: do not pass it to kfree() */
++}
++
++static bool kt_is_live(struct kt *t, const void *p)
++{
++	int i;
++
++	for (i = 0; i < t->nlive; i++)
++		if (t->live[i] == p)
++			return true;
++	return false;
++}
++
++static long kt_host(void *ctx, kp_u32 cmd, void *kbuf)
++{
++	struct kt *t = ctx;
++	u32 id = 0;
++	int n = t->host_calls++;
++
++	if (n < KT_CALLS) {
++		t->host_cmd[n] = cmd;
++		memcpy(&id, kbuf, sizeof(id));
++		t->host_id[n] = id;
++	}
++	t->cnt_host++;
++	if (t->nth_host && t->cnt_host == t->nth_host)
++		return -EIO;
++	if (cmd == t->fail_cmd)
++		return -EIO;
++	if (cmd == KGSLPT_IOCTL_GETPROPERTY) {
++		struct kgslpt_device_getproperty *p = kbuf;
++		u8 *v = (u8 *)(unsigned long)p->value;
++		u64 i;
++
++		t->host_saw_value = p->value;
++		if (!kt_is_live(t, v)) {
++			t->host_bad_ptr++;
++			return -EFAULT;
++		}
++		t->host_saw_in = v[0];
++		for (i = 0; i < p->sizebytes; i++)
++			v[i] = (i * 13 + 5) & 0xff;
++	} else if (cmd == KGSLPT_IOCTL_DRAWCTXT_CREATE) {
++		struct kgslpt_drawctxt_create *p = kbuf;
++
++		p->drawctxt_id = 77;
++	} else if (cmd == KGSLPT_IOCTL_GPUMEM_ALLOC_ID) {
++		struct kgslpt_gpumem_alloc_id *p = kbuf;
++
++		p->id = 9;
++	}
++	return 0;
++}
++
++static const struct kp_ops kt_ops_tmpl = {
++	.copy_from = kt_copy_from,
++	.copy_to = kt_copy_to,
++	.alloc = kt_alloc,
++	.free = kt_free,
++	.host_ioctl = kt_host,
++};
++
++/* a fresh scene: user memory 0xA5 everywhere, no counters, no injection */
++static void kt_reset(struct kt *t)
++{
++	memset(t->mem, 0xA5, KT_MEM);
++	memset(&t->st, 0, sizeof(t->st));
++	t->nth_from = t->nth_to = t->nth_alloc = t->nth_host = 0;
++	t->cnt_from = t->cnt_to = t->cnt_alloc = t->cnt_host = 0;
++	t->fail_cmd = 0;
++	t->nlive = t->bad_free = t->overflow = 0;
++	t->host_calls = 0;
++	memset(t->host_cmd, 0, sizeof(t->host_cmd));
++	memset(t->host_id, 0, sizeof(t->host_id));
++	t->host_saw_value = 0;
++	t->host_bad_ptr = 0;
++	t->host_saw_in = -1;
++}
++
++static long kt_call(struct kt *t, u32 cmd, u64 uarg)
++{
++	struct kp_ops ops = kt_ops_tmpl;
++
++	ops.ctx = t;
++	return kp_forward(&ops, &kp_g2_table, &t->st, cmd, uarg);
++}
++
++static void kt_put_getprop(struct kt *t, u32 type, u64 value, u64 size)
++{
++	struct kgslpt_device_getproperty gp = { .type = type, .value = value, .sizebytes = size };
++
++	memcpy(t->mem, &gp, sizeof(gp));
++}
++
++static void kt_get_getprop(struct kt *t, struct kgslpt_device_getproperty *gp)
++{
++	memcpy(gp, t->mem, sizeof(*gp));
++}
++
++static bool kt_pattern_ok(struct kt *t, u64 n)
++{
++	u64 i;
++
++	for (i = 0; i < n; i++)
++		if (t->mem[KT_BUF + i] != ((i * 13 + 5) & 0xff))
++			return false;
++	return !memchr_inv(t->mem + KT_BUF + n, 0xA5, KT_BUFSZ - n);
++}
++
++static __printf(4, 5) void kt_res(struct kt *t, const char *step, bool ok, const char *fmt, ...)
++{
++	va_list ap;
++
++	seq_printf(t->m, "G2 k.%s %s", step, ok ? "PASS" : "FAIL");
++	if (fmt && *fmt) {
++		seq_putc(t->m, ' ');
++		va_start(ap, fmt);
++		seq_vprintf(t->m, fmt, ap);
++		va_end(ap);
++	}
++	seq_putc(t->m, '\n');
++	if (ok)
++		t->pass++;
++	else
++		t->fail++;
++}
++
++/* ---- the steps ---- */
++
++static void kt_gate(struct kt *t)
++{
++	int borrower = os_cohost_is_borrower();
++	int cohost = current->mm && current->mm->context.cohost;
++
++	if (borrower && cohost && current->thread.cohost_home)
++		kt_res(t, "gate", true, "borrower=%d cohost=%d", borrower, cohost);
++	else
++		seq_puts(t->m, "G2 k.gate SKIP reason=not_cohost\n");
++}
++
++static void kt_rules(struct kt *t)
++{
++	const char *why = "";
++	char w[48];
++	int i, err = kp_selfcheck(&kp_g2_table, &why);
++
++	if (!err) {
++		kt_res(t, "rules", true, "rules=%u", kp_g2_table.n);
++		return;
++	}
++	strscpy(w, why, sizeof(w));
++	for (i = 0; w[i]; i++)
++		if (w[i] == ' ')
++			w[i] = '_';
++	kt_res(t, "rules", false, "why=%s", w);
++}
++
++static void kt_unknown(struct kt *t)
++{
++	bool ok = true;
++
++	kt_reset(t);
++	ok &= kt_call(t, KT_CMD_PERF_GET, t->base) == -ENOTTY;
++	ok &= kt_call(t, KT_CMD_PERF_PUT, t->base) == -ENOTTY;
++	ok &= kt_call(t, KT_CMD_OTHER_TYPE, t->base) == -ENOTTY;
++	ok &= t->st.unknown == 3 && t->st.mismatch == 0 && t->host_calls == 0;
++	ok &= t->nlive == 0 && t->bad_free == 0 && !memchr_inv(t->mem, 0xA5, KT_MEM);
++	kt_res(t, "unknown", ok, "");
++}
++
++static void kt_mismatch(struct kt *t)
++{
++	bool ok = true;
++
++	kt_reset(t);
++	/* IOC_IN cleared: the buffer must come back untouched, the host must not be called */
++	ok &= kt_call(t, KT_CMD_NO_IN, t->base) == -ENOTTY;
++	ok &= t->st.mismatch == 1 && t->st.unknown == 0 && t->host_calls == 0;
++	ok &= t->nlive == 0 && t->bad_free == 0 && !memchr_inv(t->mem, 0xA5, KT_MEM);
++	kt_res(t, "mismatch", ok, "");
++}
++
++static void kt_e2big(struct kt *t)
++{
++	bool ok = true;
++
++	kt_reset(t);
++	ok &= kt_call(t, KT_CMD_BIG, t->base) == -E2BIG;
++	ok &= t->st.e2big == 1 && t->host_calls == 0 && t->nlive == 0;
++	/* 4096 is the largest size that is looked up: then it is a mismatch, not E2BIG */
++	ok &= kt_call(t, KT_CMD_4096, t->base) == -ENOTTY;
++	ok &= t->st.e2big == 1 && t->st.mismatch == 1 && t->host_calls == 0;
++	kt_res(t, "e2big", ok, "");
++}
++
++static void kt_getprop(struct kt *t)
++{
++	struct kgslpt_device_getproperty gp;
++	u64 value;
++	bool ok = true;
++
++	kt_reset(t);
++	value = t->base + KT_BUF;
++	kt_put_getprop(t, KGSLPT_PROP_DEVICE_INFO, value, 40);
++	ok &= kt_call(t, KGSLPT_IOCTL_GETPROPERTY, t->base) == 0;
++	kt_get_getprop(t, &gp);
++	ok &= gp.value == value && gp.sizebytes == 40 && gp.type == KGSLPT_PROP_DEVICE_INFO;
++	ok &= kt_pattern_ok(t, 40);	/* exactly sizebytes written, nothing after it */
++	ok &= t->host_calls == 1 && t->host_cmd[0] == KGSLPT_IOCTL_GETPROPERTY;
++	ok &= t->host_saw_value != value && !t->host_bad_ptr;	/* the host saw a bounce buffer */
++	ok &= t->host_saw_in == 0xA5;	/* ... holding the guest's own bytes (some types read their input) */
++	ok &= t->st.ok == 1 && t->st.bounce_max == 40;
++	ok &= t->nlive == 0 && t->bad_free == 0;
++
++	/* lengths the host must never see */
++	kt_put_getprop(t, KGSLPT_PROP_DEVICE_INFO, value, 0);
++	ok &= kt_call(t, KGSLPT_IOCTL_GETPROPERTY, t->base) == -EINVAL;
++	kt_put_getprop(t, KGSLPT_PROP_DEVICE_INFO, value, 4097);
++	ok &= kt_call(t, KGSLPT_IOCTL_GETPROPERTY, t->base) == -EINVAL;
++	/* allowlist: types that hold a pointer, and types nobody has vetted, never reach the host */
++	kt_put_getprop(t, KGSLPT_PROP_SECOND_PTR_A, value, 40);
++	ok &= kt_call(t, KGSLPT_IOCTL_GETPROPERTY, t->base) == -ENOTTY;
++	kt_put_getprop(t, 0x7777, value, 40);
++	ok &= kt_call(t, KGSLPT_IOCTL_GETPROPERTY, t->base) == -ENOTTY;
++	kt_put_getprop(t, KGSLPT_PROP_GPU_VA64_SIZE, value, 4);	/* exactly 8 */
++	ok &= kt_call(t, KGSLPT_IOCTL_GETPROPERTY, t->base) == -EINVAL;
++	kt_put_getprop(t, KGSLPT_PROP_DEVICE_INFO, 0, 40);
++	ok &= kt_call(t, KGSLPT_IOCTL_GETPROPERTY, t->base) == -EFAULT;
++	ok &= t->st.einval == 3 && t->st.refused == 2 && t->st.efault_pre == 1 && t->host_calls == 1;
++	ok &= t->nlive == 0 && t->bad_free == 0;
++	kt_res(t, "getprop", ok, "");
++}
++
++static void kt_efault(struct kt *t)
++{
++	bool ok = true;
++	u64 value;
++
++	/* the struct cannot be copied back after the host call: -EFAULT, no retry */
++	kt_reset(t);
++	value = t->base + KT_BUF;
++	kt_put_getprop(t, KGSLPT_PROP_DEVICE_INFO, value, 40);
++	t->nth_to = 2;			/* 1st copy_to: the bounce buffer, 2nd: the struct */
++	ok &= kt_call(t, KGSLPT_IOCTL_GETPROPERTY, t->base) == -EFAULT;
++	ok &= t->st.efault_post == 1 && t->host_calls == 1 && t->st.rollback == 0;
++	ok &= t->nlive == 0 && t->bad_free == 0;
++
++	/* the bounce buffer cannot be copied out: the host call went through once, -EFAULT, no retry */
++	kt_reset(t);
++	kt_put_getprop(t, KGSLPT_PROP_DEVICE_INFO, value, 40);
++	t->nth_to = 1;
++	ok &= kt_call(t, KGSLPT_IOCTL_GETPROPERTY, t->base) == -EFAULT;
++	ok &= t->st.efault_post == 1 && t->host_calls == 1 && !t->host_bad_ptr;
++	ok &= t->nlive == 0 && t->bad_free == 0;
++
++	/* the guest's buffer is not mapped: it is read first (the buffer goes both ways), the host is not called */
++	kt_reset(t);
++	kt_put_getprop(t, KGSLPT_PROP_DEVICE_INFO, 0x10, 40);
++	ok &= kt_call(t, KGSLPT_IOCTL_GETPROPERTY, t->base) == -EFAULT;
++	ok &= t->st.efault_pre == 1 && t->st.efault_post == 0 && t->host_calls == 0;
++	ok &= t->nlive == 0 && t->bad_free == 0;
++
++	/* the struct itself is not readable: the host is not called */
++	kt_reset(t);
++	ok &= kt_call(t, KGSLPT_IOCTL_GETPROPERTY, 0x20) == -EFAULT;
++	ok &= t->st.efault_pre == 1 && t->host_calls == 0 && t->nlive == 0;
++	kt_res(t, "efault", ok, "");
++}
++
++static void kt_rollback(struct kt *t)
++{
++	struct kgslpt_drawctxt_create cc = { .flags = (KGSLPT_CTX_TYPE_GL << KGSLPT_CTX_TYPE_SHIFT) | 0x2 };
++	struct kgslpt_gpumem_alloc_id ma = { .size = 4096, .flags = 0x1c000000 };
++	bool ok = true;
++
++	/* flags and sizes the policy refuses never reach the host (einval, not unknown) */
++	kt_reset(t);
++	cc.flags |= 0x20000;				/* SECURE */
++	memcpy(t->mem, &cc, sizeof(cc));
++	ok &= kt_call(t, KGSLPT_IOCTL_DRAWCTXT_CREATE, t->base) == -EINVAL;
++	cc.flags = 0x2;					/* no context type */
++	memcpy(t->mem, &cc, sizeof(cc));
++	ok &= kt_call(t, KGSLPT_IOCTL_DRAWCTXT_CREATE, t->base) == -EINVAL;
++	cc.flags = (KGSLPT_CTX_TYPE_GL << KGSLPT_CTX_TYPE_SHIFT) | 0x2;
++	ma.flags = 0x1c000000 | (1u << 3);		/* SECURE memory */
++	memcpy(t->mem, &ma, sizeof(ma));
++	ok &= kt_call(t, KGSLPT_IOCTL_GPUMEM_ALLOC_ID, t->base) == -EINVAL;
++	ma.flags = 0x1c000000;
++	ma.size = KGSLPT_MEM_MAX_SIZE + 1;
++	memcpy(t->mem, &ma, sizeof(ma));
++	ok &= kt_call(t, KGSLPT_IOCTL_GPUMEM_ALLOC_ID, t->base) == -EINVAL;
++	ma.size = 4096;
++	ok &= t->host_calls == 0 && t->st.einval == 4 && t->st.unknown == 0 && t->nlive == 0;
++
++	kt_reset(t);
++	memcpy(t->mem, &cc, sizeof(cc));
++	t->nth_to = 1;
++	ok &= kt_call(t, KGSLPT_IOCTL_DRAWCTXT_CREATE, t->base) == -EFAULT;
++	ok &= t->host_calls == 2 && t->host_cmd[1] == KGSLPT_IOCTL_DRAWCTXT_DESTROY && t->host_id[1] == 77;
++	ok &= t->st.rollback == 1 && t->st.rollback_fail == 0 && t->nlive == 0 && t->bad_free == 0;
++
++	kt_reset(t);
++	memcpy(t->mem, &ma, sizeof(ma));
++	t->nth_to = 1;
++	ok &= kt_call(t, KGSLPT_IOCTL_GPUMEM_ALLOC_ID, t->base) == -EFAULT;
++	ok &= t->host_calls == 2 && t->host_cmd[1] == KGSLPT_IOCTL_GPUMEM_FREE_ID && t->host_id[1] == 9;
++	ok &= t->st.rollback == 1 && t->nlive == 0 && t->bad_free == 0;
++
++	/* the rollback itself fails: counted, still -EFAULT */
++	kt_reset(t);
++	memcpy(t->mem, &cc, sizeof(cc));
++	t->nth_to = 1;
++	t->fail_cmd = KGSLPT_IOCTL_DRAWCTXT_DESTROY;
++	ok &= kt_call(t, KGSLPT_IOCTL_DRAWCTXT_CREATE, t->base) == -EFAULT;
++	ok &= t->st.rollback == 0 && t->st.rollback_fail == 1 && t->host_calls == 2 && t->nlive == 0;
++
++	/* a host error is not rolled back and not copied back */
++	kt_reset(t);
++	memcpy(t->mem, &cc, sizeof(cc));
++	t->fail_cmd = KGSLPT_IOCTL_DRAWCTXT_CREATE;
++	ok &= kt_call(t, KGSLPT_IOCTL_DRAWCTXT_CREATE, t->base) == -EIO;
++	ok &= t->host_calls == 1 && t->st.host_err == 1 && t->st.rollback == 0 && t->nlive == 0;
++	ok &= !memcmp(t->mem, &cc, sizeof(cc));
++	kt_res(t, "rollback", ok, "");
++}
++
++static void kt_hist(struct kt *t)
++{
++	u32 h[KP_HB];
++	bool ok = true;
++	int i;
++
++	memset(h, 0, sizeof(h));
++	ok &= kp_hist_pct(h, 50) == 0;
++	kp_hist_add(h, 700);
++	ok &= kp_hist_pct(h, 50) == 1000 && kp_hist_pct(h, 99) == 1000;
++	memset(h, 0, sizeof(h));
++	kp_hist_add(h, 40000);
++	ok &= kp_hist_pct(h, 50) == 32000;
++	memset(h, 0, sizeof(h));
++	kp_hist_add(h, 499);
++	kp_hist_add(h, 500);
++	ok &= h[0] == 1 && h[1] == 1 && kp_hist_pct(h, 50) == 500 && kp_hist_pct(h, 100) == 1000;
++	memset(h, 0, sizeof(h));
++	for (i = 0; i < 99; i++)
++		kp_hist_add(h, 100);
++	kp_hist_add(h, 40000);
++	ok &= kp_hist_pct(h, 50) == 500 && kp_hist_pct(h, 99) == 500 && kp_hist_pct(h, 100) == 32000;
++	kt_res(t, "hist", ok, "");
++}
++
++static void kt_timing(struct kt *t)
++{
++	u64 first, prev, now;
++	int i, distinct = 1;
++	bool mono = true;
++
++	first = prev = ktime_get_ns();
++	for (i = 0; i < 1000; i++) {
++		now = ktime_get_ns();
++		if (now < prev)
++			mono = false;
++		if (now != prev)
++			distinct++;
++		prev = now;
++	}
++	if (!mono)
++		kt_res(t, "timing", false, "reason=backwards");
++	else if (distinct < 2)
++		/* a measurement-precision finding, not a driver bug: the ovh_* numbers are order of magnitude then */
++		kt_res(t, "timing", true, "reason=coarse distinct=%d", distinct);
++	else
++		kt_res(t, "timing", true, "ns_per_call=%llu distinct=%d", div_u64(prev - first, 1000), distinct);
++}
++
++static int kgslpt_test_show(struct seq_file *m, void *v)
++{
++	struct kt *t = kzalloc(sizeof(*t), GFP_KERNEL);
++	int pass, fail;
++
++	if (!t)
++		return -ENOMEM;
++	t->mem = kmalloc(KT_MEM, GFP_KERNEL);
++	if (!t->mem) {
++		kfree(t);
++		return -ENOMEM;
++	}
++	t->m = m;
++	t->base = (u64)(unsigned long)t->mem;
++
++	kt_gate(t);
++	kt_rules(t);
++	kt_unknown(t);
++	kt_mismatch(t);
++	kt_e2big(t);
++	kt_getprop(t);
++	kt_efault(t);
++	kt_rollback(t);
++	kt_hist(t);
++	kt_timing(t);
++	pass = t->pass;
++	fail = t->fail;
++	seq_printf(m, "G2 k.done %s pass=%d fail=%d\n", fail ? "FAIL" : "PASS", pass, fail);
++	kfree(t->mem);
++	kfree(t);
++	return 0;
++}
++
++static int kgslpt_test_open(struct inode *inode, struct file *file)
++{
++	return single_open_size(file, kgslpt_test_show, NULL, 4096);
++}
++
++static const struct proc_ops kgslpt_test_ops = {
++	.proc_open = kgslpt_test_open,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
++static int __init kgslpt_test_init(void)
++{
++	if (!kgslpt_enabled)
++		return 0;
++	proc_create("kgslpt-test", 0400, NULL, &kgslpt_test_ops);
++	return 0;
++}
++device_initcall(kgslpt_test_init);

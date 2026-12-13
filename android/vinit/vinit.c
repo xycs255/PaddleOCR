@@ -16,6 +16,8 @@
 //
 // 调试用（C3 同址模式测试，App 不传）：vm.cohost_selftest=<程序>[,参数…] 在第 1 步之前先跑一个测试程序，
 // 见 selftest()。
+// GPU 直通 G2（内核转发最小闭环）：命令行有 vm.gpu.selftest=1|only 时，/dev、/proc 挂好后起 /kgslpt-selftest（gpu/kgslpt-selftest.c），
+// 见 gpu_selftest()。App 的开发者选项里的「GPU 转发自检（G2）」传 only（跑完关机），一次性。
 //
 // 编译：静态链接（它运行在虚拟机里，用什么 C 库都行）。
 // 出错时打印原因并停住，不让内核 panic 刷掉日志。
@@ -138,6 +140,43 @@ static void selftest(void) {
     }
     if (cmdline_get("vm.cohost_selftest_poweroff", NULL, 0)) {
         say("selftest 完，关机");
+        sync();
+        reboot(RB_POWER_OFF);
+        die("关机");
+    }
+}
+
+// vm.gpu.selftest=1|only：GPU（kgsl）直通 G2 的客户机自检（android/gpu/kgslpt-selftest.c，打成 /kgslpt-selftest 放进 vinit.cpio）。
+// /dev（devtmpfs）和 /proc 此时已挂好，/dev/kgsl-3d0 和 /proc/kgslpt 由内核驱动提供（没编进去时程序自己报 SKIP / FAIL，不影响这里）。
+// 行为和 selftest() 一样：fork + exec（标准输入输出是 pid 1 的 /dev/console，程序打的 "G2 …" 行直接进控制台、进 App 的日志），
+// 等它退出，打印「vinit: gpu-selftest exit N」；值是 only 就测完关机（UML 退出），其它值（比如 1）继续正常开机。
+// 不认识的值当 1。App 传 only 是为了几秒出结果、不用等 Android 开机。
+static void gpu_selftest(void) {
+    char val[32];
+    if (!cmdline_get("vm.gpu.selftest", val, sizeof val)) return;
+    int only = !strcmp(val, "only");
+    char *argv[] = {"/kgslpt-selftest", NULL};
+    char *envp[] = {"HOME=/", "COHOST=vinit", NULL};
+    say("gpu-selftest 开始（%s）", only ? "only" : "继续开机");
+    pid_t pid = fork();
+    if (pid == 0) {
+        execve(argv[0], argv, envp);
+        say("gpu-selftest exec 失败（%s）", strerror(errno));
+        _exit(127);
+    }
+    if (pid < 0) {
+        say("gpu-selftest fork 失败（%s）", strerror(errno));
+    } else {
+        int st;
+        pid_t r;
+        while ((r = waitpid(pid, &st, 0)) < 0 && errno == EINTR)
+            ;
+        if (r != pid) say("gpu-selftest waitpid 失败（%s）", strerror(errno));
+        else if (WIFEXITED(st)) say("gpu-selftest exit %d", WEXITSTATUS(st));
+        else say("gpu-selftest signal %d", WTERMSIG(st));
+    }
+    if (only) {
+        say("gpu-selftest 完，关机");
         sync();
         reboot(RB_POWER_OFF);
         die("关机");
@@ -612,6 +651,7 @@ int main(void) {
     must_mount("proc", "/proc", "proc", 0, NULL);
     say("第一阶段开始");
     selftest();
+    gpu_selftest();
 
     char disks[512] = "system,vendor,product,system_ext,system_dlkm,userdata";
     cmdline_get("vm.disks", disks, sizeof disks);

@@ -1,0 +1,1703 @@
+Subject: [PATCH] um/kgslpt: forward /dev/kgsl-3d0 to the host device
+
+Step G2 of the GPU passthrough (android/docs/gpu-passthrough.md sections 5,
+6 and 13.1): a guest driver that gives co-hosted guest processes the
+phone's own Adreno driver. open / ioctl / mmap / release of the guest's
+/dev/kgsl-3d0 become the same calls on the host's /dev/kgsl-3d0, made by the
+guest process's own host process. Without co-hosted mode every call fails
+with ENODEV. Nothing is submitted to the GPU yet: the rule table has the
+seven ioctls the G0B trace showed a context, an SVM object and the device
+properties need.
+
+The engine is pure C with no #include (kgslpt_marshal.[ch], kgslpt_rules.c,
+kgslpt_uapi.h): the kernel builds it with -nostdinc, and the host unit test
+(bench/uml/tests/kgslpt/check-kgslpt.sh, ASan/UBSan/TSan) builds the same
+source. It talks to the kernel only through a table of function pointers.
+
+- A cmd is forwarded only if it equals a rule's cmd (direction, size and
+  all). The same (type, nr) with another direction or size is refused with
+  -ENOTTY and counted as a mismatch; so is every cmd without a rule (the
+  G0B trace has PERFCOUNTER_GET/PUT, which stay refused); _IOC_SIZE above
+  4096 is -E2BIG, before the lookup. Refused calls never reach the host
+  and never touch the guest's memory.
+- The top-level struct is copied in and out; the one pointer there is
+  (GETPROPERTY.value) is bounced through a kmalloc buffer of exactly
+  sizebytes (1..4096; 0 or more is -EINVAL), so the host never reads or
+  writes guest memory and the guest never sees a kernel address. The value
+  is IN|OUT: it is copied in first (some property types take input), so a
+  bad pointer fails before the host is called (efault_pre). GETPROPERTY is
+  an allowlist of types with a maximum sizebytes each; a type that is not on
+  it (pointer-carrying ones such as 0x27/0x28, anything unseen) is -ENOTTY
+  and counted as refused.
+- DRAWCTXT_CREATE and GPUMEM_ALLOC_ID are checked before the host sees them:
+  flag allowlists (context type GL or VK only, no privileged bits; no SECURE,
+  USERMEM or SPARSE memory), memtype <= 20, 0 < size <= 256 MB, gpuaddr
+  cleared. Each open file has a quota (16 contexts, 256 objects, 1 GiB):
+  reserved before the host call, committed on success, cancelled on a host
+  error or a failed copy-out, returned by FREE_ID / DESTROY.
+- One host call per guest call, never retried: -EINTR and the like go back
+  to the guest as they are. A host error is returned as is, nothing copied
+  back. If the copy-out fails after the host call went through, the call is
+  undone (DRAWCTXT_CREATE -> DRAWCTXT_DESTROY, GPUMEM_ALLOC_ID ->
+  GPUMEM_FREE_ID), counted, and the guest gets -EFAULT.
+- The engine can translate fds (FD_IN / FD_OUT rules, with reserve / commit
+  / abort); the production table does not use them yet (G3), only the unit
+  test tables do.
+- Off by default: without "kgslpt=1" on the kernel command line the misc
+  device is not registered (/proc/kgslpt says gate=disabled). The host fd
+  table is shared by every borrower, so there is also a cap on live host
+  fds: 64 in all, 8 per guest process (-EMFILE).
+- The gate: only a co-hosted borrower may open, ioctl, mmap. An fd
+  inherited through fork() belongs to another host process (the host's kgsl
+  keys its state by tgid): -EACCES, counted. release() closes the host fd
+  whichever process it runs in: the host fd table is shared with the kernel
+  process and nothing closes it otherwise.
+- mmap goes through um_hostdev_mmap() (0067); the offset (object id << 12)
+  is handed to the host as it is. get_unmapped_area picks the address in
+  the window the host's kgsl hands SVM addresses out of, [64 GB, 256 GB),
+  using the caller's hint if it is free and inside, and passes MAP_FIXED
+  through for the host to judge.
+- /proc/kgslpt (0440): counters, per-cmd latency histograms (0.5 us bins),
+  the last 32 refused or failed calls, the open host fds (at most 64
+  lines); "echo reset" clears the per-cmd part. Format:
+  android/docs/gpu-passthrough.md section 13.2.
+
+Config: CONFIG_UML_KGSLPT (bool, 64BIT), on in android.config; it still
+does nothing without kgslpt=1.
+
+The phone is the only place this can be run: whether the host calls made
+from a borrower work, what the host's kgsl says to a request from a
+different host process, and the real overhead.
+
+diff --git a/arch/um/drivers/Kconfig b/arch/um/drivers/Kconfig
+--- a/arch/um/drivers/Kconfig
++++ b/arch/um/drivers/Kconfig
+@@ -176,6 +176,15 @@ config UML_GOLDFISH_PIPE
+ 	  /dev/goldfish_sync, /dev/goldfish_address_space and (with VSOCKETS)
+ 	  an AF_VSOCK transport to the same host process.
+ 
++config UML_KGSLPT
++	bool "GPU (kgsl) passthrough to the host, co-hosted mode only"
++	depends on 64BIT
++	help
++	  /dev/kgsl-3d0 forwarded to the host's /dev/kgsl-3d0 for co-hosted
++	  guest processes (android/docs/gpu-passthrough.md). Off at run time
++	  unless the kernel command line has kgslpt=1: without it there is no
++	  /dev/kgsl-3d0. Without co-hosted mode every open fails with ENODEV.
++
+ config UML_RTC
+ 	bool "UML RTC driver"
+ 	depends on RTC_CLASS
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -46,6 +46,7 @@ obj-$(CONFIG_UML_PCI) += virt-pci.o
+ obj-$(CONFIG_UML_PCI_OVER_VIRTIO) += virtio_pcidev.o
+ obj-$(CONFIG_UML_PCI_OVER_VFIO) += vfio_uml.o
+ obj-$(CONFIG_UML_GOLDFISH_PIPE) += goldfish_pipe_kern.o goldfish_pipe_user.o
++obj-$(CONFIG_UML_KGSLPT) += kgslpt_kern.o kgslpt_marshal.o kgslpt_rules.o
+ 
+ # pcap_user.o must be added explicitly.
+ USER_OBJS := fd.o null.o pty.o tty.o xterm.o vector_user.o goldfish_pipe_user.o
+diff --git a/arch/um/drivers/kgslpt_kern.c b/arch/um/drivers/kgslpt_kern.c
+new file mode 100644
+--- /dev/null
++++ b/arch/um/drivers/kgslpt_kern.c
+@@ -0,0 +1,589 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * /dev/kgsl-3d0 for co-hosted guest processes: open / ioctl / mmap /
++ * release forwarded to the host's own /dev/kgsl-3d0 (the phone's Adreno
++ * driver). Design: android/docs/gpu-passthrough.md (sections 5-8, 13.1).
++ *
++ * A co-hosted guest process is a host process (a "borrower") that runs
++ * guest code and, for its system calls, guest kernel code, on its own host
++ * thread. So the host system calls made here (os_open_file, os_ioctl_generic,
++ * os_close_file, os_map_memory) are made by that very host process, and the
++ * host's kgsl sees one client per guest process, as with a native app.
++ * All borrowers and the kernel process share one host fd table: a host fd
++ * opened here is closed here, in release(), whichever process that runs in.
++ *
++ * What is forwarded is decided by the engine and its rule table
++ * (kgslpt_marshal.c, kgslpt_rules.c): full-cmd match, the top-level struct
++ * and one bounced buffer are copied, never a guest pointer handed to the
++ * host. This file is the kernel glue: the device, the gate (no co-host: no
++ * device), the per-open record, mmap through um_hostdev_mmap() (0067), and
++ * /proc/kgslpt (counters, latency histograms, a log of refused cmds, the
++ * open host fds), which is what the G2 selftest reconciles.
++ *
++ * Not here (G3): fd translation (dma-buf, sync fds), GPU command
++ * submission rules, fault injection.
++ *
++ * Off by default. The device exists, and the host driver is reachable, only
++ * with "kgslpt=1" on the kernel command line (the App adds it for the G2
++ * selftest boot, and for a VM whose GPU mode is passthrough): the host's
++ * kgsl is attack surface, and a guest app must not get at it just because
++ * the kernel was built with this driver. Limits that hold even then, against
++ * a guest that opens and allocates in a loop: LIVE open files in all (and per
++ * guest process), and per open file the contexts, objects and bytes of GPU
++ * memory (the host fd table is the App's own, shared by every borrower and
++ * by the kernel's own host files).
++ */
++#include <linux/atomic.h>
++#include <linux/ctype.h>
++#include <linux/errno.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/ktime.h>
++#include <linux/list.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/mman.h>
++#include <linux/moduleparam.h>
++#include <linux/proc_fs.h>
++#include <linux/sched.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <asm/hostdev.h>
++#include <os.h>
++#include "kgslpt_marshal.h"
++
++#define KGSLPT_HOST_DEV		"/dev/kgsl-3d0"
++/* the window the host kgsl gives SVM addresses in (G0B: [64 GB, 256 GB), out of it ENOMEM) */
++#define KGSLPT_SVM_LO		0x1000000000UL
++#define KGSLPT_SVM_HI		0x4000000000UL
++#define KGSLPT_MAP_MAX		(1UL << 30)
++#define KGSLPT_RING		32
++#define KGSLPT_ULL(x)		((unsigned long long)(x))
++
++/* limits (see the header comment) */
++#define KGSLPT_MAX_OPEN		64		/* live host fds, all guest processes together */
++#define KGSLPT_MAX_OPEN_TGID	8		/* ... of one guest process */
++#define KGSLPT_MAX_CTX		16		/* per open file */
++#define KGSLPT_MAX_OBJS		256		/* ALLOC_ID objects per open file */
++#define KGSLPT_MAX_BYTES	(1ULL << 30)	/* ... and their sum */
++#define KGSLPT_PROC_FDS		64		/* "hostfd" lines in /proc/kgslpt */
++
++struct kgslpt_obj {
++	u32 id;
++	u64 size;			/* 0 = free slot */
++};
++
++struct kgslpt_file {
++	int hostfd;			/* -1 while the host open is in flight */
++	int opener_hostpid;		/* host pid of the process that opened it */
++	pid_t guest_tgid;
++	struct list_head node;
++	spinlock_t qlock;		/* the quota below */
++	u32 nctx, nobj;
++	u64 bytes;
++	struct kgslpt_obj obj[KGSLPT_MAX_OBJS];
++};
++
++struct kgslpt_ring_ent {
++	u32 cmd, kind, seq;
++	pid_t pid;
++	char comm[TASK_COMM_LEN];
++};
++
++/* "kgslpt=1": the passthrough is off unless the command line turns it on (kgslpt_test.c reads it) */
++extern bool kgslpt_enabled;
++bool kgslpt_enabled;
++core_param(kgslpt, kgslpt_enabled, bool, 0444);
++
++static LIST_HEAD(kgslpt_files);
++static unsigned int kgslpt_nfiles;	/* entries in the list, in-flight opens included; under kgslpt_lock */
++static DEFINE_SPINLOCK(kgslpt_lock);
++static atomic_long_t kgslpt_opens, kgslpt_releases, kgslpt_open_err, kgslpt_mmap_err, kgslpt_acl_denied,
++		     kgslpt_open_refused, kgslpt_quota_refused;
++static struct kp_stats kgslpt_stats;
++
++static struct kgslpt_ring_ent kgslpt_ring[KGSLPT_RING];
++static u32 kgslpt_ring_seq;
++static DEFINE_SPINLOCK(kgslpt_ring_lock);
++
++/*
++ * Every entry point needs a co-hosted borrower: seccomp-mode ("safe") guest
++ * processes are run by stubs, and a stub-run process has no host process of
++ * its own to open the device in. And kgslpt=1.
++ */
++static bool kgslpt_gate(void)
++{
++	return kgslpt_enabled && os_cohost_is_borrower() && current->mm && current->mm->context.cohost &&
++	       current->thread.cohost_home;
++}
++
++/* ---- the engine's view of the kernel ---- */
++
++static kp_u64 kgslpt_op_untag(void *ctx, kp_u64 uaddr)
++{
++	return (unsigned long)untagged_addr((unsigned long)uaddr);
++}
++
++static int kgslpt_op_copy_from(void *ctx, void *dst, kp_u64 uaddr, kp_size n)
++{
++	return copy_from_user(dst, (const void __user *)(unsigned long)uaddr, n) ? -EFAULT : 0;
++}
++
++static int kgslpt_op_copy_to(void *ctx, kp_u64 uaddr, const void *src, kp_size n)
++{
++	return copy_to_user((void __user *)(unsigned long)uaddr, src, n) ? -EFAULT : 0;
++}
++
++/*
++ * kmalloc, not vmalloc: the host process makes the system call on this
++ * buffer, and only the direct map is mapped in every borrower (patch 0065).
++ * At most 4096 bytes (KP_TOP_MAX, KP_PTR_MAX).
++ */
++static void *kgslpt_op_alloc(void *ctx, kp_size n)
++{
++	return kzalloc(n, GFP_KERNEL);
++}
++
++static void kgslpt_op_free(void *ctx, void *p)
++{
++	kfree(p);
++}
++
++/*
++ * Per-open quota (the engine calls it for the rules that carry .acct).
++ * Reserve before the host call, commit when the call went well, cancel when
++ * it did not; free after a successful FREE_ID / DRAWCTXT_DESTROY. The table
++ * remembers each object's requested size to give it back; an object the host
++ * freed through another open file of the same process is still counted here
++ * until this one is closed (the count can only be too high, never too low).
++ */
++static int kgslpt_op_quota(void *ctx, int op, kp_u32 id, kp_u64 size)
++{
++	struct kgslpt_file *kf = ctx;
++	int err = 0, i;
++
++	spin_lock(&kf->qlock);
++	switch (op) {
++	case KP_Q_CTX_RESERVE:
++		if (kf->nctx >= KGSLPT_MAX_CTX)
++			err = -ENOMEM;
++		else
++			kf->nctx++;
++		break;
++	case KP_Q_CTX_CANCEL:
++	case KP_Q_CTX_FREE:
++		if (kf->nctx)
++			kf->nctx--;
++		break;
++	case KP_Q_MEM_RESERVE:
++		if (kf->nobj >= KGSLPT_MAX_OBJS || size > KGSLPT_MAX_BYTES - kf->bytes) {
++			err = -ENOMEM;
++		} else {
++			kf->nobj++;
++			kf->bytes += size;
++		}
++		break;
++	case KP_Q_MEM_CANCEL:
++		if (kf->nobj)
++			kf->nobj--;
++		kf->bytes -= min_t(u64, kf->bytes, size);
++		break;
++	case KP_Q_MEM_COMMIT:
++		for (i = 0; i < KGSLPT_MAX_OBJS; i++) {
++			if (!kf->obj[i].size) {
++				kf->obj[i].id = id;
++				kf->obj[i].size = size ? size : 1;
++				break;
++			}
++		}
++		break;
++	case KP_Q_MEM_FREE:
++		for (i = 0; i < KGSLPT_MAX_OBJS; i++) {
++			if (kf->obj[i].size && kf->obj[i].id == id) {
++				if (kf->nobj)
++					kf->nobj--;
++				kf->bytes -= min_t(u64, kf->bytes, kf->obj[i].size);
++				kf->obj[i].size = 0;
++				break;
++			}
++		}
++		break;
++	}
++	spin_unlock(&kf->qlock);
++	if (err)
++		atomic_long_inc(&kgslpt_quota_refused);
++	return err;
++}
++
++static long kgslpt_op_host_ioctl(void *ctx, kp_u32 cmd, void *kbuf)
++{
++	struct kgslpt_file *kf = ctx;
++
++	/* -EINTR and the like go back to the guest as they are: no loop here */
++	return os_ioctl_generic(kf->hostfd, cmd, (unsigned long)kbuf);
++}
++
++static kp_u64 kgslpt_op_now_ns(void *ctx)
++{
++	return ktime_get_ns();
++}
++
++static void kgslpt_op_log(void *ctx, const struct kp_log *rec)
++{
++	struct kgslpt_ring_ent *e;
++	unsigned long flags;
++
++	spin_lock_irqsave(&kgslpt_ring_lock, flags);
++	e = &kgslpt_ring[kgslpt_ring_seq % KGSLPT_RING];
++	e->cmd = rec->cmd;
++	e->kind = rec->kind;
++	e->seq = kgslpt_ring_seq;
++	e->pid = current->pid;
++	memcpy(e->comm, current->comm, sizeof(e->comm));
++	kgslpt_ring_seq++;
++	spin_unlock_irqrestore(&kgslpt_ring_lock, flags);
++}
++
++/* ---- the device ---- */
++
++static int kgslpt_open(struct inode *inode, struct file *file)
++{
++	struct kgslpt_file *kf, *o;
++	unsigned int same = 0;
++	int fd;
++
++	if (!kgslpt_gate())
++		return -ENODEV;
++	kf = kzalloc(sizeof(*kf), GFP_KERNEL);
++	if (!kf)
++		return -ENOMEM;
++	kf->hostfd = -1;
++	kf->opener_hostpid = os_cohost_host_pid();
++	kf->guest_tgid = current->tgid;
++	spin_lock_init(&kf->qlock);
++	/* the limits: counted and listed under one lock, so that threads racing to open cannot all pass */
++	spin_lock(&kgslpt_lock);
++	list_for_each_entry(o, &kgslpt_files, node)
++		if (o->guest_tgid == kf->guest_tgid)
++			same++;
++	if (kgslpt_nfiles >= KGSLPT_MAX_OPEN || same >= KGSLPT_MAX_OPEN_TGID) {
++		spin_unlock(&kgslpt_lock);
++		atomic_long_inc(&kgslpt_open_refused);
++		kfree(kf);
++		return -EMFILE;
++	}
++	list_add_tail(&kf->node, &kgslpt_files);
++	kgslpt_nfiles++;
++	spin_unlock(&kgslpt_lock);
++
++	fd = os_open_file(KGSLPT_HOST_DEV, of_cloexec(of_rdwr(OPENFLAGS())), 0);
++	if (fd < 0) {
++		atomic_long_inc(&kgslpt_open_err);
++		spin_lock(&kgslpt_lock);
++		list_del(&kf->node);
++		kgslpt_nfiles--;
++		spin_unlock(&kgslpt_lock);
++		kfree(kf);
++		return fd;
++	}
++	WRITE_ONCE(kf->hostfd, fd);
++	atomic_long_inc(&kgslpt_opens);
++	file->private_data = kf;
++	return nonseekable_open(inode, file);
++}
++
++/*
++ * No gate here: the last close can run in any host process, the kernel's
++ * own among them (a borrower that died), and the host fd must go either way.
++ */
++static int kgslpt_release(struct inode *inode, struct file *file)
++{
++	struct kgslpt_file *kf = file->private_data;
++
++	if (!kf)
++		return 0;
++	os_close_file(kf->hostfd);
++	spin_lock(&kgslpt_lock);
++	list_del(&kf->node);
++	kgslpt_nfiles--;
++	spin_unlock(&kgslpt_lock);
++	atomic_long_inc(&kgslpt_releases);
++	kfree(kf);
++	return 0;
++}
++
++/* a descriptor inherited through fork() belongs to another host process: the host's kgsl keys its state by tgid */
++static int kgslpt_check(struct kgslpt_file *kf)
++{
++	if (!kgslpt_gate())
++		return -ENODEV;
++	if (os_cohost_host_pid() != kf->opener_hostpid) {
++		atomic_long_inc(&kgslpt_acl_denied);
++		return -EACCES;
++	}
++	return 0;
++}
++
++static long kgslpt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct kgslpt_file *kf = file->private_data;
++	struct kp_ops ops = {
++		.ctx = kf,
++		.untag = kgslpt_op_untag,
++		.copy_from = kgslpt_op_copy_from,
++		.copy_to = kgslpt_op_copy_to,
++		.alloc = kgslpt_op_alloc,
++		.free = kgslpt_op_free,
++		.host_ioctl = kgslpt_op_host_ioctl,
++		.now_ns = kgslpt_op_now_ns,
++		.log = kgslpt_op_log,
++		.quota = kgslpt_op_quota,
++	};
++	int err = kgslpt_check(kf);
++
++	if (err)
++		return err;
++	return kp_forward(&ops, &kp_g2_table, &kgslpt_stats, cmd, arg);
++}
++
++/*
++ * The host kgsl gives a CPU-mapped (SVM) object the same address for the
++ * GPU and the CPU, inside [64 GB, 256 GB): the guest's mmap has to ask for
++ * exactly that kind of address. The hint is used when it is inside the
++ * window and free; MAP_FIXED goes to the host as it is, which decides.
++ */
++static unsigned long kgslpt_get_unmapped_area(struct file *file, unsigned long addr,
++					      unsigned long len, unsigned long pgoff,
++					      unsigned long flags)
++{
++	struct kgslpt_file *kf = file->private_data;
++	struct vm_unmapped_area_info info = {};
++	int err = kgslpt_check(kf);
++
++	if (err)
++		return err;
++	if (flags & MAP_FIXED)
++		return addr;
++	if (!len || len > KGSLPT_MAP_MAX)
++		return -ENOMEM;
++	if (addr) {
++		addr = PAGE_ALIGN(addr);
++		if (addr >= KGSLPT_SVM_LO && addr + len > addr && addr + len <= KGSLPT_SVM_HI &&
++		    !find_vma_intersection(current->mm, addr, addr + len))
++			return addr;
++	}
++	info.length = len;
++	info.low_limit = KGSLPT_SVM_LO;
++	info.high_limit = KGSLPT_SVM_HI;
++	return vm_unmapped_area(&info);
++}
++
++/* the mmap offset is the object id << 12; the host takes it as it is */
++static int kgslpt_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	struct kgslpt_file *kf = file->private_data;
++	int err = kgslpt_check(kf);
++
++	if (!err)
++		err = um_hostdev_mmap(file, vma, kf->hostfd, (u64)vma->vm_pgoff << PAGE_SHIFT);
++	if (err)
++		atomic_long_inc(&kgslpt_mmap_err);
++	return err;
++}
++
++static const struct file_operations kgslpt_fops = {
++	.owner = THIS_MODULE,
++	.open = kgslpt_open,
++	.release = kgslpt_release,
++	.unlocked_ioctl = kgslpt_ioctl,
++	.mmap = kgslpt_mmap,
++	.get_unmapped_area = kgslpt_get_unmapped_area,
++};
++
++static struct miscdevice kgslpt_dev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "kgsl-3d0",
++	.fops = &kgslpt_fops,
++	.mode = 0666,
++};
++
++/* ---- /proc/kgslpt ---- */
++
++static const char *kgslpt_kind_name(u32 kind)
++{
++	switch (kind) {
++	case KP_L_UNKNOWN:	return "unknown";
++	case KP_L_MISMATCH:	return "mismatch";
++	case KP_L_E2BIG:	return "e2big";
++	case KP_L_EINVAL:	return "einval";
++	case KP_L_EFAULT_PRE:	return "efault_pre";
++	case KP_L_EFAULT_POST:	return "efault_post";
++	case KP_L_ROLLBACK:	return "rollback";
++	case KP_L_LEAK:		return "leak";
++	case KP_L_REFUSED:	return "refused";
++	}
++	return "other";
++}
++
++static int kgslpt_show(struct seq_file *m, void *v)
++{
++	struct kp_stats *s = &kgslpt_stats;
++	struct um_hostdev_stats hs;
++	struct kgslpt_file *kf;
++	unsigned long opens = atomic_long_read(&kgslpt_opens);
++	unsigned long releases = atomic_long_read(&kgslpt_releases);
++	unsigned long hostfds = 0;
++	unsigned long flags;
++	u32 i, n, seq;
++	int idx;
++
++	um_hostdev_get_stats(&hs);
++	spin_lock(&kgslpt_lock);
++	list_for_each_entry(kf, &kgslpt_files, node)
++		if (READ_ONCE(kf->hostfd) >= 0)
++			hostfds++;
++	spin_unlock(&kgslpt_lock);
++
++	seq_puts(m, "kgslpt v1\n");
++	/*
++	 * fault_sigbus = guest USER-mode faults on a device VMA = a host mapping that was dropped
++	 * (0067's known gap, fixed by 0068); fault_uaccess = kernel uaccess into one, expected.
++	 */
++	seq_printf(m, "state gate=%s opens=%lu releases=%lu live=%lu hostfds=%lu hostmaps=%lu hostmaps_total=%lu hostmap_closes=%lu mmap_err=%lu fault_sigbus=%lu enabled=%d open_refused=%lu fault_uaccess=%lu closes_dead=%lu protect_refused=%lu\n",
++		   !kgslpt_enabled ? "disabled" : kgslpt_gate() ? "ok" : "nocohost", opens, releases,
++		   opens - releases, hostfds, hs.maps - hs.closes, hs.maps, hs.closes,
++		   atomic_long_read(&kgslpt_mmap_err), hs.faults, kgslpt_enabled,
++		   atomic_long_read(&kgslpt_open_refused), hs.faults_kernel, hs.closes_dead,
++		   hs.protect_refused);
++	seq_printf(m, "calls total=%llu ok=%llu host_err=%llu unknown=%llu mismatch=%llu e2big=%llu einval=%llu enomem=%llu efault_pre=%llu efault_post=%llu rollback=%llu rollback_fail=%llu acl_denied=%lu bounce_max=%llu refused=%llu quota_refused=%lu\n",
++		   KGSLPT_ULL(READ_ONCE(s->calls)), KGSLPT_ULL(READ_ONCE(s->ok)), KGSLPT_ULL(READ_ONCE(s->host_err)), KGSLPT_ULL(READ_ONCE(s->unknown)),
++		   KGSLPT_ULL(READ_ONCE(s->mismatch)), KGSLPT_ULL(READ_ONCE(s->e2big)), KGSLPT_ULL(READ_ONCE(s->einval)), KGSLPT_ULL(READ_ONCE(s->enomem)),
++		   KGSLPT_ULL(READ_ONCE(s->efault_pre)), KGSLPT_ULL(READ_ONCE(s->efault_post)), KGSLPT_ULL(READ_ONCE(s->rollback)),
++		   KGSLPT_ULL(READ_ONCE(s->rollback_fail)), atomic_long_read(&kgslpt_acl_denied),
++		   KGSLPT_ULL(READ_ONCE(s->bounce_max)), KGSLPT_ULL(READ_ONCE(s->refused)),
++		   atomic_long_read(&kgslpt_quota_refused));
++	for (i = 0; i < kp_g2_table.n; i++) {
++		const struct kp_rule *r = &kp_g2_table.r[i];
++		struct kp_cmdstat *c = &s->cmd[i];
++
++		if (!KGSLPT_ULL(READ_ONCE(c->n)))
++			continue;
++		seq_printf(m, "cmd %s cmd=0x%08x n=%llu err=%llu ovh_p50_ns=%llu ovh_p99_ns=%llu host_p50_ns=%llu host_p99_ns=%llu\n",
++			   r->name, r->cmd, KGSLPT_ULL(READ_ONCE(c->n)), KGSLPT_ULL(READ_ONCE(c->err)),
++			   KGSLPT_ULL(kp_hist_pct(c->ovh, 50)), KGSLPT_ULL(kp_hist_pct(c->ovh, 99)),
++			   KGSLPT_ULL(kp_hist_pct(c->host, 50)), KGSLPT_ULL(kp_hist_pct(c->host, 99)));
++	}
++
++	spin_lock_irqsave(&kgslpt_ring_lock, flags);
++	seq = kgslpt_ring_seq;
++	n = min_t(u32, seq, KGSLPT_RING);
++	for (i = 0; i < n; i++) {
++		const struct kgslpt_ring_ent *e = &kgslpt_ring[(seq - 1 - i) % KGSLPT_RING];
++		char comm[TASK_COMM_LEN];
++		int k;
++
++		for (k = 0; k < TASK_COMM_LEN; k++)
++			comm[k] = (isalnum(e->comm[k]) || e->comm[k] == '.' || e->comm[k] == '-') ?
++				  e->comm[k] : (e->comm[k] ? '_' : 0);
++		comm[TASK_COMM_LEN - 1] = 0;
++		seq_printf(m, "unknown %u cmd=0x%x kind=%s seq=%u pid=%d comm=%s\n",
++			   i, e->cmd, kgslpt_kind_name(e->kind), e->seq, e->pid, comm);
++	}
++	spin_unlock_irqrestore(&kgslpt_ring_lock, flags);
++
++	/* at most KGSLPT_PROC_FDS lines (the open limit is no larger, but the file must not depend on it) */
++	idx = 0;
++	spin_lock(&kgslpt_lock);
++	list_for_each_entry(kf, &kgslpt_files, node) {
++		if (READ_ONCE(kf->hostfd) < 0)
++			continue;
++		if (idx < KGSLPT_PROC_FDS) {
++			spin_lock(&kf->qlock);
++			seq_printf(m, "hostfd %d opener_pid=%d guest_tgid=%d ctx=%u objs=%u bytes=%llu\n", idx,
++				   kf->opener_hostpid, kf->guest_tgid, kf->nctx, kf->nobj,
++				   KGSLPT_ULL(kf->bytes));
++			spin_unlock(&kf->qlock);
++		}
++		idx++;
++	}
++	spin_unlock(&kgslpt_lock);
++	if (idx > KGSLPT_PROC_FDS)
++		seq_printf(m, "hostfd_more %d\n", idx - KGSLPT_PROC_FDS);
++	seq_puts(m, "end\n");
++	return 0;
++}
++
++static int kgslpt_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, kgslpt_show, NULL);
++}
++
++/* "reset": zero the per-cmd counters and histograms (not state, calls or the log) */
++static ssize_t kgslpt_proc_write(struct file *file, const char __user *ubuf, size_t count,
++				 loff_t *ppos)
++{
++	char buf[16];
++	u32 i, j;
++
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = 0;
++	strim(buf);
++	if (strcmp(buf, "reset"))
++		return -EINVAL;
++	for (i = 0; i < KP_MAX_RULES; i++) {
++		struct kp_cmdstat *c = &kgslpt_stats.cmd[i];
++
++		WRITE_ONCE(c->n, 0);
++		WRITE_ONCE(c->err, 0);
++		for (j = 0; j < KP_HB; j++) {
++			WRITE_ONCE(c->ovh[j], 0);
++			WRITE_ONCE(c->host[j], 0);
++		}
++	}
++	return count;
++}
++
++static const struct proc_ops kgslpt_proc_ops = {
++	.proc_open = kgslpt_proc_open,
++	.proc_read = seq_read,
++	.proc_write = kgslpt_proc_write,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
++static int __init kgslpt_init(void)
++{
++	const char *why = "";
++	int err;
++
++	if (kp_selfcheck(&kp_g2_table, &why)) {
++		pr_err("kgslpt: rule table rejected: %s\n", why);
++		return -EINVAL;
++	}
++	/*
++	 * /proc/kgslpt is root only (it names host pids and what other guest
++	 * processes asked of the GPU) and always there, so that a selftest on a
++	 * boot without kgslpt=1 can say "disabled" instead of "no driver". The
++	 * device node is registered only with kgslpt=1.
++	 */
++	proc_create("kgslpt", 0440, NULL, &kgslpt_proc_ops);
++	if (!kgslpt_enabled) {
++		pr_info("kgslpt: off (boot with kgslpt=1 to enable /dev/kgsl-3d0)\n");
++		return 0;
++	}
++	err = misc_register(&kgslpt_dev);
++	if (err) {
++		pr_err("kgslpt: cannot register /dev/kgsl-3d0: %d\n", err);
++		return err;
++	}
++	pr_info("kgslpt: /dev/kgsl-3d0 -> host, %u rules, cohost only, limits %u open / %u per process\n",
++		kp_g2_table.n, KGSLPT_MAX_OPEN, KGSLPT_MAX_OPEN_TGID);
++	return 0;
++}
++device_initcall(kgslpt_init);
+diff --git a/arch/um/drivers/kgslpt_marshal.c b/arch/um/drivers/kgslpt_marshal.c
+new file mode 100644
+--- /dev/null
++++ b/arch/um/drivers/kgslpt_marshal.c
+@@ -0,0 +1,500 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * kgsl passthrough: the forwarding engine. See kgslpt_marshal.h and
++ * android/docs/gpu-passthrough.md (sections 6 and 13.1). Pure C, no
++ * #include besides our own header: the kernel builds it with -nostdinc and
++ * the unit test (bench/uml/tests/kgslpt) builds the very same file with
++ * host gcc/clang under ASan/UBSan/TSan.
++ *
++ * Order of a call (the order is the semantics):
++ *   type / size / cmd lookup (nothing allocated, host untouched) ->
++ *   top-level copy-in -> rule pre-check -> per-field preparation (bounce
++ *   buffers, fd translation) -> quota reserve -> ONE host call -> on failure: return it as is;
++ *   on success: copy-out, restore the guest's pointers, copy the top-level
++ *   struct back, and if any of that fails after the host call went through,
++ *   undo the host call (rollback) and say -EFAULT. Every allocation is
++ *   released exactly once, on the single exit label.
++ */
++#include "kgslpt_marshal.h"
++
++#define KP_ADD(p, v) __atomic_fetch_add(&(p), (v), __ATOMIC_RELAXED)
++
++static kp_u64 kp_ld64(const void *p)
++{
++	kp_u64 v;
++
++	__builtin_memcpy(&v, p, sizeof(v));
++	return v;
++}
++
++static kp_u32 kp_ld32(const void *p)
++{
++	kp_u32 v;
++
++	__builtin_memcpy(&v, p, sizeof(v));
++	return v;
++}
++
++static void kp_st64(void *p, kp_u64 v)
++{
++	__builtin_memcpy(p, &v, sizeof(v));
++}
++
++static void kp_st32(void *p, kp_u32 v)
++{
++	__builtin_memcpy(p, &v, sizeof(v));
++}
++
++static kp_u64 kp_untag(const struct kp_ops *ops, kp_u64 a)
++{
++	return ops->untag ? ops->untag(ops->ctx, a) : a;
++}
++
++static void kp_log(const struct kp_ops *ops, kp_u32 cmd, kp_u32 kind, int err, kp_u64 aux)
++{
++	struct kp_log rec;
++
++	if (!ops->log)
++		return;
++	rec.cmd = cmd;
++	rec.kind = kind;
++	rec.err = err;
++	rec.pad = 0;
++	rec.aux = aux;
++	ops->log(ops->ctx, &rec);
++}
++
++static void kp_max(kp_u64 *p, kp_u64 v)
++{
++	kp_u64 cur = __atomic_load_n(p, __ATOMIC_RELAXED);
++
++	while (v > cur &&
++	       !__atomic_compare_exchange_n(p, &cur, v, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++		;
++}
++
++void kp_hist_add(kp_u32 *h, kp_u64 ns)
++{
++	kp_u64 bin = ns / KP_HBIN_NS;
++
++	if (bin >= KP_HB - 1)
++		bin = KP_HB - 1;
++	__atomic_fetch_add(&h[bin], 1, __ATOMIC_RELAXED);
++}
++
++kp_u64 kp_hist_pct(const kp_u32 *h, unsigned pct)
++{
++	kp_u64 total = 0, need, acc = 0;
++	unsigned i;
++
++	for (i = 0; i < KP_HB; i++)
++		total += __atomic_load_n(&h[i], __ATOMIC_RELAXED);
++	if (!total)
++		return 0;
++	if (pct > 100)
++		pct = 100;
++	need = (total * pct + 99) / 100;
++	if (!need)
++		need = 1;
++	for (i = 0; i < KP_HB; i++) {
++		acc += __atomic_load_n(&h[i], __ATOMIC_RELAXED);
++		if (acc >= need)
++			return i == KP_HB - 1 ? 32000 : (kp_u64)(i + 1) * KP_HBIN_NS;
++	}
++	return 32000;
++}
++
++int kp_selfcheck(const struct kp_table *tab, const char **why)
++{
++	const char *w = "";
++	kp_u32 i, j;
++	unsigned k;
++
++#define KP_BAD(msg) do { w = (msg); goto bad; } while (0)
++	if (!tab || !tab->r)
++		KP_BAD("no table");
++	if (tab->n > KP_MAX_RULES)
++		KP_BAD("too many rules");
++	for (i = 0; i < tab->n; i++) {
++		const struct kp_rule *r = &tab->r[i];
++
++		if (!r->name)
++			KP_BAD("rule without a name");
++		if (r->size == 0 || r->size > KP_TOP_MAX)
++			KP_BAD("rule size out of range");
++		if (r->size != KP_IOC_SIZE(r->cmd))
++			KP_BAD("rule size is not the cmd's size");
++		if (KP_IOC_TYPE(r->cmd) != KP_TYPE_KGSL)
++			KP_BAD("rule cmd is not a kgsl cmd");
++		if (r->nfield > KP_MAX_FIELDS)
++			KP_BAD("too many fields");
++		for (k = 0; k < r->nfield; k++) {
++			const struct kp_field *f = &r->f[k];
++
++			if (f->kind < KP_K_PTR_BYTES || f->kind > KP_K_FD_OUT)
++				KP_BAD("bad field kind");
++			if (f->kind == KP_K_PTR_BYTES) {
++				if ((kp_u32)f->off + 8 > r->size)
++					KP_BAD("pointer field out of the struct");
++				if (f->len_w != 4 && f->len_w != 8)
++					KP_BAD("bad length width");
++				if ((kp_u32)f->len_off + f->len_w > r->size)
++					KP_BAD("length field out of the struct");
++				if (f->max == 0 || f->max > KP_PTR_MAX)
++					KP_BAD("bad pointer length limit");
++				if (f->dir < 1 || f->dir > 3)
++					KP_BAD("bad pointer direction");
++			} else if ((kp_u32)f->off + 4 > r->size) {
++				KP_BAD("fd field out of the struct");
++			}
++		}
++		if (r->rb_has) {
++			if (r->rb_size < 4 || r->rb_size > KP_TOP_MAX)
++				KP_BAD("bad rollback size");
++			if ((kp_u32)r->rb_src_off + 4 > r->size)
++				KP_BAD("rollback id out of the struct");
++			if (KP_IOC_TYPE(r->rb_cmd) != KP_TYPE_KGSL)
++				KP_BAD("rollback cmd is not a kgsl cmd");
++			if (r->rb_cmd == r->cmd)
++				KP_BAD("rollback cmd is the rule's own");
++		}
++		if (r->acct > KP_A_MEM_FREE)
++			KP_BAD("bad accounting kind");
++		if (r->acct && (kp_u32)r->acct_id_off + 4 > r->size)
++			KP_BAD("accounting id out of the struct");
++		if (r->acct == KP_A_MEM_ALLOC && (kp_u32)r->acct_size_off + 8 > r->size)
++			KP_BAD("accounting size out of the struct");
++		for (j = 0; j < i; j++) {
++			if (tab->r[j].cmd == r->cmd)
++				KP_BAD("duplicate cmd");
++			if (KP_IOC_NR(tab->r[j].cmd) == KP_IOC_NR(r->cmd) &&
++			    KP_IOC_TYPE(tab->r[j].cmd) == KP_IOC_TYPE(r->cmd))
++				KP_BAD("duplicate (type, nr)");
++		}
++	}
++	if (why)
++		*why = "";
++	return 0;
++bad:
++	if (why)
++		*why = w;
++	return -KP_EINVAL;
++#undef KP_BAD
++}
++
++/* the host call for a rollback; returns what the host returned */
++static long kp_rollback(const struct kp_ops *ops, const struct kp_rule *r, kp_u32 id,
++			struct kp_stats *st, kp_u32 cmd)
++{
++	void *rb = ops->alloc(ops->ctx, r->rb_size);
++	long e;
++
++	if (!rb) {
++		KP_ADD(st->rollback_fail, 1);
++		kp_log(ops, cmd, KP_L_LEAK, -KP_ENOMEM, id);
++		return -KP_ENOMEM;
++	}
++	kp_st32(rb, id);
++	e = ops->host_ioctl(ops->ctx, r->rb_cmd, rb);
++	ops->free(ops->ctx, rb);
++	if (e < 0) {
++		KP_ADD(st->rollback_fail, 1);
++		kp_log(ops, cmd, KP_L_LEAK, (int)e, id);
++	} else {
++		KP_ADD(st->rollback, 1);
++		kp_log(ops, cmd, KP_L_ROLLBACK, 0, id);
++	}
++	return e;
++}
++
++long kp_forward(const struct kp_ops *ops, const struct kp_table *tab, struct kp_stats *st,
++		kp_u32 cmd, kp_u64 uarg)
++{
++	const struct kp_rule *r = 0;
++	void *top = 0;
++	void *b[KP_MAX_FIELDS] = { 0, 0 };
++	void *tok[KP_MAX_FIELDS] = { 0, 0 };
++	kp_u64 orig[KP_MAX_FIELDS] = { 0, 0 };
++	kp_u64 blen[KP_MAX_FIELDS] = { 0, 0 };
++	kp_u64 t0 = 0, t1 = 0, t2 = 0, t3, total = 0, uarg_u;
++	unsigned inmask = 0, resmask = 0, called = 0;
++	kp_u64 qsize = 0;
++	kp_u32 i, ri = 0, rbid = 0;
++	int fail = 0, ferr = 0, qres = 0;
++	long ret;
++
++	KP_ADD(st->calls, 1);
++	if (ops->now_ns)
++		t0 = ops->now_ns(ops->ctx);
++
++	if (KP_IOC_TYPE(cmd) != KP_TYPE_KGSL) {
++		KP_ADD(st->unknown, 1);
++		kp_log(ops, cmd, KP_L_UNKNOWN, -KP_ENOTTY, 0);
++		return -KP_ENOTTY;
++	}
++	if (KP_IOC_SIZE(cmd) > KP_TOP_MAX) {
++		KP_ADD(st->e2big, 1);
++		kp_log(ops, cmd, KP_L_E2BIG, -KP_E2BIG, KP_IOC_SIZE(cmd));
++		return -KP_E2BIG;
++	}
++	for (i = 0; i < tab->n; i++) {
++		if (tab->r[i].cmd == cmd) {
++			r = &tab->r[i];
++			ri = i;
++			break;
++		}
++	}
++	if (!r) {
++		for (i = 0; i < tab->n; i++) {
++			if (KP_IOC_NR(tab->r[i].cmd) == KP_IOC_NR(cmd)) {
++				KP_ADD(st->mismatch, 1);
++				kp_log(ops, cmd, KP_L_MISMATCH, -KP_ENOTTY, tab->r[i].cmd);
++				return -KP_ENOTTY;
++			}
++		}
++		KP_ADD(st->unknown, 1);
++		kp_log(ops, cmd, KP_L_UNKNOWN, -KP_ENOTTY, 0);
++		return -KP_ENOTTY;
++	}
++
++	/* top-level struct */
++	uarg_u = kp_untag(ops, uarg);
++	top = ops->alloc(ops->ctx, r->size);
++	if (!top) {
++		KP_ADD(st->enomem, 1);
++		ret = -KP_ENOMEM;
++		goto out;
++	}
++	if (KP_IOC_DIR(cmd) & KP_IOC_W) {
++		if (ops->copy_from(ops->ctx, top, uarg_u, r->size)) {
++			KP_ADD(st->efault_pre, 1);
++			kp_log(ops, cmd, KP_L_EFAULT_PRE, -KP_EFAULT, uarg);
++			ret = -KP_EFAULT;
++			goto out;
++		}
++	}
++	if (r->pre) {
++		int e = r->pre(top, r->size);
++
++		if (e) {
++			if (e == -KP_EINVAL) {
++				KP_ADD(st->einval, 1);
++				kp_log(ops, cmd, KP_L_EINVAL, e, 0);
++			} else {
++				KP_ADD(st->refused, 1);	/* -ENOTTY / -EACCES: not forwarded by policy */
++				kp_log(ops, cmd, KP_L_REFUSED, e, r->size >= 4 ? kp_ld32(top) : 0);
++			}
++			ret = e;
++			goto out;
++		}
++	}
++
++	/* fields, in table order */
++	for (i = 0; i < r->nfield; i++) {
++		const struct kp_field *f = &r->f[i];
++		kp_u8 *fp = (kp_u8 *)top + f->off;
++
++		if (f->kind == KP_K_PTR_BYTES) {
++			kp_u64 ptr = kp_ld64(fp);
++			kp_u64 len = f->len_w == 8 ? kp_ld64((kp_u8 *)top + f->len_off)
++						   : kp_ld32((kp_u8 *)top + f->len_off);
++
++			if (len == 0 || len > f->max || len > KP_PTR_MAX - total) {
++				KP_ADD(st->einval, 1);
++				kp_log(ops, cmd, KP_L_EINVAL, -KP_EINVAL, len);
++				ret = -KP_EINVAL;
++				goto out;
++			}
++			if (ptr == 0) {
++				KP_ADD(st->efault_pre, 1);
++				kp_log(ops, cmd, KP_L_EFAULT_PRE, -KP_EFAULT, ptr);
++				ret = -KP_EFAULT;
++				goto out;
++			}
++			orig[i] = ptr;
++			blen[i] = len;
++			b[i] = ops->alloc(ops->ctx, (kp_size)len);
++			if (!b[i]) {
++				KP_ADD(st->enomem, 1);
++				ret = -KP_ENOMEM;
++				goto out;
++			}
++			total += len;
++			kp_max(&st->bounce_max, total);
++			if ((f->dir & KP_F_IN) &&
++			    ops->copy_from(ops->ctx, b[i], kp_untag(ops, ptr), (kp_size)len)) {
++				KP_ADD(st->efault_pre, 1);
++				kp_log(ops, cmd, KP_L_EFAULT_PRE, -KP_EFAULT, ptr);
++				ret = -KP_EFAULT;
++				goto out;
++			}
++			kp_st64(fp, (kp_u64)(kp_uptr)b[i]);
++		} else if (f->kind == KP_K_FD_IN) {
++			int gfd = (int)kp_ld32(fp), hfd = -1, e;
++			void *t = 0;
++
++			if (gfd < 0 || !ops->fd_in || !ops->fd_put) {
++				KP_ADD(st->einval, 1);
++				kp_log(ops, cmd, KP_L_EINVAL, -KP_EINVAL, (kp_u32)gfd);
++				ret = -KP_EINVAL;
++				goto out;
++			}
++			e = ops->fd_in(ops->ctx, gfd, &hfd, &t);
++			if (e) {
++				ret = e < 0 ? e : -KP_EINVAL;
++				goto out;
++			}
++			orig[i] = (kp_u32)gfd;
++			tok[i] = t;
++			inmask |= 1u << i;
++			kp_st32(fp, (kp_u32)hfd);
++		} else if (f->kind == KP_K_FD_OUT) {
++			if (!ops->fd_out_reserve || !ops->fd_out_commit || !ops->fd_out_abort) {
++				KP_ADD(st->einval, 1);
++				kp_log(ops, cmd, KP_L_EINVAL, -KP_EINVAL, 0);
++				ret = -KP_EINVAL;
++				goto out;
++			}
++		}
++	}
++
++	/* per-open quota: reserved here, so a refusal costs the host nothing */
++	if (r->acct == KP_A_CTX_CREATE || r->acct == KP_A_MEM_ALLOC) {
++		if (ops->quota) {
++			int e;
++
++			qsize = r->acct == KP_A_MEM_ALLOC ? kp_ld64((kp_u8 *)top + r->acct_size_off) : 0;
++			e = ops->quota(ops->ctx, r->acct == KP_A_CTX_CREATE ? KP_Q_CTX_RESERVE : KP_Q_MEM_RESERVE, 0, qsize);
++			if (e) {
++				KP_ADD(st->refused, 1);
++				kp_log(ops, cmd, KP_L_REFUSED, e, qsize);
++				ret = e < 0 ? e : -KP_ENOMEM;
++				goto out;
++			}
++			qres = 1;
++		}
++	}
++
++	/* the one host call; never retried */
++	if (ops->now_ns)
++		t1 = ops->now_ns(ops->ctx);
++	ret = ops->host_ioctl(ops->ctx, r->cmd, top);
++	if (ops->now_ns)
++		t2 = ops->now_ns(ops->ctx);
++	called = 1;
++	if (ret < 0) {
++		KP_ADD(st->host_err, 1);
++		KP_ADD(st->cmd[ri].err, 1);
++		if (qres) {
++			ops->quota(ops->ctx, r->acct == KP_A_CTX_CREATE ? KP_Q_CTX_CANCEL : KP_Q_MEM_CANCEL, 0, qsize);
++			qres = 0;
++		}
++		goto out;		/* not copied back, not rolled back */
++	}
++	if (r->rb_has)
++		rbid = kp_ld32((kp_u8 *)top + r->rb_src_off);
++
++	/* copy-out: bounce buffers, then fd numbers, then the guest's own pointers, then the struct */
++	for (i = 0; i < r->nfield && !fail; i++) {
++		if (r->f[i].kind == KP_K_PTR_BYTES && (r->f[i].dir & KP_F_OUT) &&
++		    ops->copy_to(ops->ctx, kp_untag(ops, orig[i]), b[i], (kp_size)blen[i]))
++			fail = 1;
++	}
++	for (i = 0; i < r->nfield && !fail; i++) {
++		if (r->f[i].kind == KP_K_FD_OUT) {
++			kp_u8 *fp = (kp_u8 *)top + r->f[i].off;
++			int gfd = -1, e;
++			void *t = 0;
++
++			e = ops->fd_out_reserve(ops->ctx, (int)kp_ld32(fp), &gfd, &t);
++			if (e) {
++				fail = 1;
++				ferr = e < 0 ? e : -KP_EINVAL;
++				break;
++			}
++			tok[i] = t;
++			resmask |= 1u << i;
++			kp_st32(fp, (kp_u32)gfd);
++		}
++	}
++	if (!fail) {
++		for (i = 0; i < r->nfield; i++) {
++			if (r->f[i].kind == KP_K_PTR_BYTES)
++				kp_st64((kp_u8 *)top + r->f[i].off, orig[i]);
++			else if (r->f[i].kind == KP_K_FD_IN)
++				kp_st32((kp_u8 *)top + r->f[i].off, (kp_u32)orig[i]);
++		}
++		if ((KP_IOC_DIR(cmd) & KP_IOC_R) && ops->copy_to(ops->ctx, uarg_u, top, r->size))
++			fail = 1;
++	}
++	if (fail) {
++		for (i = 0; i < r->nfield; i++) {
++			if (resmask & (1u << i))
++				ops->fd_out_abort(ops->ctx, tok[i]);
++		}
++		resmask = 0;
++		if (!ferr)
++			KP_ADD(st->efault_post, 1);
++		kp_log(ops, cmd, KP_L_EFAULT_POST, ferr ? ferr : -KP_EFAULT, uarg);
++		if (r->rb_has)
++			kp_rollback(ops, r, rbid, st, cmd);
++		if (qres) {
++			ops->quota(ops->ctx, r->acct == KP_A_CTX_CREATE ? KP_Q_CTX_CANCEL : KP_Q_MEM_CANCEL, 0, qsize);
++			qres = 0;
++		}
++		KP_ADD(st->cmd[ri].err, 1);
++		ret = ferr ? ferr : -KP_EFAULT;
++		goto out;
++	}
++	for (i = 0; i < r->nfield; i++) {
++		if (resmask & (1u << i))
++			ops->fd_out_commit(ops->ctx, tok[i]);
++	}
++	if (ops->quota && r->acct) {
++		kp_u32 qid = kp_ld32((kp_u8 *)top + r->acct_id_off);
++
++		switch (r->acct) {
++		case KP_A_CTX_CREATE:
++			ops->quota(ops->ctx, KP_Q_CTX_COMMIT, qid, 0);
++			break;
++		case KP_A_MEM_ALLOC:
++			ops->quota(ops->ctx, KP_Q_MEM_COMMIT, qid, qsize);
++			break;
++		case KP_A_CTX_DESTROY:
++			ops->quota(ops->ctx, KP_Q_CTX_FREE, qid, 0);
++			break;
++		case KP_A_MEM_FREE:
++			ops->quota(ops->ctx, KP_Q_MEM_FREE, qid, 0);
++			break;
++		default:
++			break;
++		}
++		qres = 0;
++	}
++	KP_ADD(st->ok, 1);
++
++out:
++	for (i = 0; i < KP_MAX_FIELDS; i++) {
++		if (inmask & (1u << i))
++			ops->fd_put(ops->ctx, tok[i]);
++	}
++	for (i = 0; i < KP_MAX_FIELDS; i++) {
++		if (b[i])
++			ops->free(ops->ctx, b[i]);
++	}
++	if (top)
++		ops->free(ops->ctx, top);
++	if (called) {
++		KP_ADD(st->cmd[ri].n, 1);
++		if (ops->now_ns) {
++			kp_u64 host, all;
++
++			t3 = ops->now_ns(ops->ctx);
++			host = t2 > t1 ? t2 - t1 : 0;
++			all = t3 > t0 ? t3 - t0 : 0;
++			kp_hist_add(st->cmd[ri].host, host);
++			kp_hist_add(st->cmd[ri].ovh, all > host ? all - host : 0);
++		}
++	}
++	return ret;
++}
+diff --git a/arch/um/drivers/kgslpt_marshal.h b/arch/um/drivers/kgslpt_marshal.h
+new file mode 100644
+--- /dev/null
++++ b/arch/um/drivers/kgslpt_marshal.h
+@@ -0,0 +1,144 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef KGSLPT_MARSHAL_H
++#define KGSLPT_MARSHAL_H
++/*
++ * kgsl passthrough: the ioctl forwarding engine (android/docs/gpu-passthrough.md,
++ * section 6). Pure C: no #include. Built both in the kernel (-nostdinc) and by
++ * host gcc/clang for the unit test (bench/uml/tests/kgslpt), from this one file.
++ *
++ * The engine owns the policy: which cmds are forwarded (a rule table, full
++ * cmd match), what is copied (the top-level struct and at most one bounced
++ * pointer buffer), what happens when a copy-out fails after the host call
++ * went through (a rollback call). It talks to the outside only through
++ * struct kp_ops, so the kernel wrapper (kgslpt_kern.c), the in-kernel
++ * selftest (kgslpt_test.c) and the host test all drive the same code.
++ */
++
++typedef __UINT8_TYPE__   kp_u8;
++typedef __UINT16_TYPE__  kp_u16;
++typedef __UINT32_TYPE__  kp_u32;
++typedef __UINT64_TYPE__  kp_u64;
++typedef __SIZE_TYPE__    kp_size;
++typedef __UINTPTR_TYPE__ kp_uptr;
++
++/* errno values (asm-generic, same on arm64 and x86); the kernel wrapper and the test _Static_assert them */
++#define KP_EIO     5
++#define KP_E2BIG   7
++#define KP_EBADF   9
++#define KP_ENOMEM 12
++#define KP_EACCES 13
++#define KP_EFAULT 14
++#define KP_EINVAL 22
++#define KP_ENOTTY 25
++#define KP_ENOSYS 38
++
++/* ioctl cmd layout (asm-generic) */
++#define KP_IOC_NR(c)   ((kp_u32)(c) & 0xffu)
++#define KP_IOC_TYPE(c) (((kp_u32)(c) >> 8) & 0xffu)
++#define KP_IOC_SIZE(c) (((kp_u32)(c) >> 16) & 0x3fffu)
++#define KP_IOC_DIR(c)  (((kp_u32)(c) >> 30) & 3u)
++#define KP_IOC_W 1u            /* user -> kernel (_IOC_WRITE) */
++#define KP_IOC_R 2u            /* kernel -> user (_IOC_READ)  */
++
++#define KP_TYPE_KGSL  0x09
++#define KP_TOP_MAX    4096     /* larger _IOC_SIZE -> -E2BIG                      */
++#define KP_PTR_MAX    4096     /* G2: one PTR_BYTES field, and the sum per call    */
++#define KP_MAX_FIELDS 2
++#define KP_MAX_RULES  16
++#define KP_HB         65       /* histogram bins: 64 x 500 ns, last = overflow      */
++#define KP_HBIN_NS    500
++
++enum kp_kind { KP_K_NONE = 0, KP_K_PTR_BYTES = 1, KP_K_FD_IN = 2, KP_K_FD_OUT = 3 };
++enum { KP_F_IN = 1, KP_F_OUT = 2 };   /* PTR_BYTES: IN = copy user->bounce before the call; OUT = bounce->user after success */
++
++struct kp_field {
++	kp_u16 off;      /* offset in the top-level struct of the pointer (PTR_BYTES, 8 bytes) or the int (FD_*) */
++	kp_u16 len_off;  /* PTR_BYTES: offset of the length field                                               */
++	kp_u8  kind;     /* enum kp_kind                                                                        */
++	kp_u8  dir;      /* PTR_BYTES: KP_F_IN | KP_F_OUT                                                       */
++	kp_u8  len_w;    /* PTR_BYTES: width of the length field, 4 or 8                                        */
++	kp_u8  pad;
++	kp_u32 max;      /* PTR_BYTES: largest accepted length (<= KP_PTR_MAX)                                  */
++};
++
++/*
++ * Per-open resource accounting a rule can ask for (ops->quota; NULL = none): contexts and GPU
++ * memory objects are reserved before the host call, committed when the whole call went well
++ * (cancelled when it did not: host error, copy-out failure and its rollback), and released when
++ * the matching free / destroy call succeeded.
++ */
++enum kp_acct { KP_A_NONE = 0, KP_A_CTX_CREATE, KP_A_CTX_DESTROY, KP_A_MEM_ALLOC, KP_A_MEM_FREE };
++enum kp_qop {
++	KP_Q_CTX_RESERVE = 1, KP_Q_CTX_COMMIT, KP_Q_CTX_CANCEL, KP_Q_CTX_FREE,
++	KP_Q_MEM_RESERVE, KP_Q_MEM_COMMIT, KP_Q_MEM_CANCEL, KP_Q_MEM_FREE,
++};
++
++struct kp_rule {
++	kp_u32 cmd;                 /* canonical full cmd; sent to the host instead of the guest's value */
++	kp_u16 size;                /* == KP_IOC_SIZE(cmd), > 0, <= KP_TOP_MAX                           */
++	kp_u8  nfield;
++	kp_u8  rb_has;              /* rollback if the host call succeeded but copy-out failed           */
++	const char *name;
++	struct kp_field f[KP_MAX_FIELDS];
++	/*
++	 * optional; 0 or -KP_E*; runs after copy-in, before any bounce, on the engine's own copy of the
++	 * struct (the one the host will see): it may refuse (-KP_EINVAL: counted as einval; anything else:
++	 * counted as refused) and it may clear fields the host treats as output.
++	 */
++	int (*pre)(void *top, kp_size n);
++	kp_u32 rb_cmd;              /* rollback cmd (canonical), e.g. DRAWCTXT_DESTROY                    */
++	kp_u16 rb_size;             /* rollback struct size (zeroed, one u32 id at offset 0)             */
++	kp_u16 rb_src_off;          /* offset in the call's top-level struct (after the host call) of the id */
++	kp_u8  acct;                /* enum kp_acct                                                      */
++	kp_u16 acct_id_off;         /* u32 id: CTX_CREATE / MEM_ALLOC output, CTX_DESTROY / MEM_FREE input */
++	kp_u16 acct_size_off;       /* MEM_ALLOC: u64 requested size                                     */
++};
++
++struct kp_table { const struct kp_rule *r; kp_u32 n; };   /* n <= KP_MAX_RULES */
++extern const struct kp_table kp_g2_table;                 /* kgslpt_rules.c: the 7 G2 rules */
++
++enum { KP_L_UNKNOWN = 1, KP_L_MISMATCH, KP_L_E2BIG, KP_L_EINVAL, KP_L_EFAULT_PRE, KP_L_EFAULT_POST,
++       KP_L_ROLLBACK, KP_L_LEAK, KP_L_REFUSED };
++struct kp_log { kp_u32 cmd; kp_u32 kind; int err; int pad; kp_u64 aux; };
++
++struct kp_ops {
++	void *ctx;
++	kp_u64 (*untag)(void *ctx, kp_u64 uaddr);                              /* NULL = identity               */
++	int    (*copy_from)(void *ctx, void *dst, kp_u64 uaddr, kp_size n);   /* 0 or -KP_EFAULT               */
++	int    (*copy_to)(void *ctx, kp_u64 uaddr, const void *src, kp_size n);
++	void  *(*alloc)(void *ctx, kp_size n);                                 /* zeroed; NULL on failure       */
++	void   (*free)(void *ctx, void *p);                                    /* exactly once per alloc        */
++	long   (*host_ioctl)(void *ctx, kp_u32 cmd, void *kbuf);               /* >= 0 or -errno; kbuf is kernel memory the host can touch */
++	kp_u64 (*now_ns)(void *ctx);                                           /* NULL = no timing              */
++	void   (*log)(void *ctx, const struct kp_log *rec);                    /* NULL = no log                 */
++	/* per-open quota for rules with .acct; 0 or -errno from a reserve (the call is then refused, host untouched) */
++	int    (*quota)(void *ctx, int op, kp_u32 id, kp_u64 size);
++	/* fd translation (G3 fills these; G2's kernel ops leave them NULL = any fd rule gives -KP_EINVAL) */
++	int    (*fd_in)(void *ctx, int guest_fd, int *host_fd, void **tok);    /* take a reference; 0 or -errno  */
++	void   (*fd_put)(void *ctx, void *tok);                                /* drop it, after the host call   */
++	/* On failure fd_out_reserve itself closes host_fd (nothing is left to abort for it). */
++	int    (*fd_out_reserve)(void *ctx, int host_fd, int *guest_fd, void **tok);
++	void   (*fd_out_commit)(void *ctx, void *tok);
++	void   (*fd_out_abort)(void *ctx, void *tok);                          /* release the number and close host_fd */
++};
++
++struct kp_cmdstat { kp_u64 n, err; kp_u32 ovh[KP_HB], host[KP_HB]; };
++struct kp_stats {
++	kp_u64 calls, ok, host_err, unknown, mismatch, e2big, einval, enomem;
++	kp_u64 efault_pre, efault_post, rollback, rollback_fail, bounce_max, refused;
++	struct kp_cmdstat cmd[KP_MAX_RULES];
++};
++
++/*
++ * Returns what ioctl() returns: >= 0 (the host's value) or -errno. Counters are updated with
++ * __atomic_fetch_add(..., __ATOMIC_RELAXED).
++ *
++ * cmdstat[i].n counts the calls of rule i that reached the host (the histograms are of those
++ * only); .err those of them that did not end well (host error, or copy-out failure).
++ */
++long kp_forward(const struct kp_ops *ops, const struct kp_table *tab, struct kp_stats *st,
++		kp_u32 cmd, kp_u64 uarg);
++int  kp_selfcheck(const struct kp_table *tab, const char **why);   /* 0 or -KP_EINVAL, *why = static string */
++void   kp_hist_add(kp_u32 *h, kp_u64 ns);
++kp_u64 kp_hist_pct(const kp_u32 *h, unsigned pct);   /* upper edge (ns) of the bin holding that percentile; 0 if empty; overflow bin -> 32000 */
++#endif
+diff --git a/arch/um/drivers/kgslpt_rules.c b/arch/um/drivers/kgslpt_rules.c
+new file mode 100644
+--- /dev/null
++++ b/arch/um/drivers/kgslpt_rules.c
+@@ -0,0 +1,192 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * kgsl passthrough: the G2 rule table (android/docs/gpu-passthrough.md,
++ * section 6.2 and 13.1). Seven ioctls, enough for a selftest that makes a
++ * context, an SVM-mapped object and reads the device properties. Anything
++ * else is refused with -ENOTTY and counted (/proc/kgslpt, "unknown").
++ * Only GETPROPERTY has a pointer; its buffer is bounced through kernel
++ * memory, so the host never reads or writes guest memory. The flag words
++ * of DRAWCTXT_CREATE and GPUMEM_ALLOC_ID, the size of one object and the
++ * GETPROPERTY type are checked here (the host driver has bits for secure
++ * and sparse memory, and types that carry pointers, that no guest needs);
++ * the per-open totals are the engine's quota hook. No rule has an fd
++ * field yet: the engine can translate fds (the test tables use that), the
++ * production table starts using it in G3.
++ *
++ * The order of the rows is the order /proc/kgslpt prints them in.
++ */
++#include "kgslpt_marshal.h"
++#include "kgslpt_uapi.h"
++
++/*
++ * GETPROPERTY is an ALLOWLIST of types. The host's handler for each type
++ * does its own thing with the buffer: some read their input from it (the
++ * reset-status query reads a context id), a few hold a pointer of their own
++ * (QUERY_CAPABILITIES 0x27, CONTEXT_PROPERTY 0x28, and any type a newer
++ * driver adds), and a pointer in the buffer would reach the host's
++ * copy_from_user / copy_to_user as a guest address, which the bounce exists
++ * to prevent. So only types known to be plain scalars or small structs
++ * (the ones G0A / G0B read on the phone, kgsl_uapi_min.h) go through; the
++ * rest are -ENOTTY and counted as refused (/proc/kgslpt, "refused"). A type
++ * that holds a pointer needs a union rule first (G3), not an entry here.
++ * The buffer goes both ways (IN | OUT): the guest's own bytes are what the
++ * host reads, and the unwritten tail of the guest's buffer is not zeroed.
++ */
++static const struct {
++	kp_u32 type;
++	kp_u32 min, max;	/* sizebytes the bounce may have */
++} kgslpt_props[] = {
++	{ 0x01, 1, 64 },	/* DEVICE_INFO */
++	{ 0x06, 1, 16 },	/* MMU_ENABLE */
++	{ 0x08, 1, 64 },	/* VERSION */
++	{ 0x09, 1, 16 },	/* GPU_RESET_STAT (reads the context id from the buffer) */
++	{ 0x13, 1, 16 },	/* UCHE_GMEM_VADDR */
++	{ 0x17, 1, 16 },	/* HIGHEST_BANK_BIT */
++	{ 0x18, 1, 16 },	/* DEVICE_BITNESS */
++	{ 0x1A, 1, 16 },	/* MIN_ACCESS_LENGTH */
++	{ 0x1B, 1, 16 },	/* UBWC_MODE */
++	{ 0x20, 1, 16 },	/* DEVICE_QTIMER */
++	{ 0x23, 1, 16 },	/* SECURE_BUFFER_ALIGNMENT */
++	{ 0x24, 1, 16 },	/* SECURE_CTXT_SUPPORT */
++	{ 0x25, 1, 16 },	/* SPEED_BIN */
++	{ 0x26, 1, 16 },	/* GAMING_BIN */
++	{ 0x29, 1, 64 },	/* GPU_MODEL */
++	{ 0x2A, 1, 16 },	/* VK_DEVICE_ID */
++	{ 0x2B, 1, 16 },	/* IS_LPAC_ENABLED */
++	{ 0x2C, 8, 8 },		/* GPU_VA64_SIZE: exactly 8 */
++	{ 0x2D, 1, 16 },	/* IS_RAYTRACING_ENABLED */
++	{ 0x2E, 1, 16 },	/* IS_FASTBLEND_ENABLED */
++	{ 0x2F, 1, 16 },	/* UCHE_TRAP_BASE */
++	{ 0x30, 1, 16 },	/* IS_AQE_ENABLED */
++	{ 0x31, 1, 16 },	/* GPU_SECURE_VA_SIZE */
++	{ 0x32, 1, 16 },	/* GPU_SECURE_VA_INUSE */
++};
++
++static int kgslpt_pre_getprop(void *top, kp_size n)
++{
++	const struct kgslpt_device_getproperty *p = top;
++	unsigned i;
++
++	if (n < sizeof(*p))
++		return -KP_EINVAL;
++	for (i = 0; i < sizeof(kgslpt_props) / sizeof(kgslpt_props[0]); i++) {
++		if (kgslpt_props[i].type != p->type)
++			continue;
++		if (p->sizebytes < kgslpt_props[i].min || p->sizebytes > kgslpt_props[i].max)
++			return -KP_EINVAL;
++		return 0;
++	}
++	return -KP_ENOTTY;
++}
++
++/*
++ * Context flags: see KGSLPT_CTX_FLAGS_OK. The context type must be GL or
++ * Vulkan (the two the G4 blobs create).
++ */
++static int kgslpt_pre_ctx_create(void *top, kp_size n)
++{
++	const struct kgslpt_drawctxt_create *p = top;
++	kgslpt_u32 type = (p->flags & KGSLPT_CTX_TYPE_MASK) >> KGSLPT_CTX_TYPE_SHIFT;
++
++	if (n < sizeof(*p))
++		return -KP_EINVAL;
++	if (p->flags & ~(KGSLPT_CTX_FLAGS_OK | KGSLPT_CTX_TYPE_MASK))
++		return -KP_EINVAL;
++	if (type != KGSLPT_CTX_TYPE_GL && type != KGSLPT_CTX_TYPE_VK)
++		return -KP_EINVAL;
++	return 0;
++}
++
++/*
++ * GPU memory: only the flags in KGSLPT_MEM_FLAGS_OK, a memtype the UAPI
++ * defines, and one object of at most KGSLPT_MEM_MAX_SIZE (the per-open total
++ * and object count are the quota's, kgslpt_kern.c). gpuaddr and pad are
++ * outputs for the host: whatever the guest put there is dropped, so it cannot
++ * be taken for a placement hint.
++ */
++static int kgslpt_pre_alloc_id(void *top, kp_size n)
++{
++	struct kgslpt_gpumem_alloc_id *p = top;
++
++	if (n < sizeof(*p))
++		return -KP_EINVAL;
++	if (p->flags & ~KGSLPT_MEM_FLAGS_OK)
++		return -KP_EINVAL;
++	if (((p->flags >> KGSLPT_MEM_TYPE_SHIFT) & 0xffu) > KGSLPT_MEM_TYPE_MAX)
++		return -KP_EINVAL;
++	if (p->size == 0 || p->size > KGSLPT_MEM_MAX_SIZE)
++		return -KP_EINVAL;
++	p->gpuaddr = 0;
++	p->pad[0] = 0;
++	p->pad[1] = 0;
++	return 0;
++}
++
++static const struct kp_rule kgslpt_g2_rules[] = {
++	{
++		.cmd = KGSLPT_IOCTL_GETPROPERTY,
++		.size = sizeof(struct kgslpt_device_getproperty),
++		.nfield = 1,
++		.name = "GETPROPERTY",
++		.f = { {
++			.off = __builtin_offsetof(struct kgslpt_device_getproperty, value),
++			.len_off = __builtin_offsetof(struct kgslpt_device_getproperty, sizebytes),
++			.kind = KP_K_PTR_BYTES, .dir = KP_F_IN | KP_F_OUT, .len_w = 8, .max = KP_PTR_MAX,
++		} },
++		.pre = kgslpt_pre_getprop,
++	},
++	{
++		.cmd = KGSLPT_IOCTL_DRAWCTXT_CREATE,
++		.size = sizeof(struct kgslpt_drawctxt_create),
++		.name = "DRAWCTXT_CREATE",
++		.rb_has = 1,
++		.rb_cmd = KGSLPT_IOCTL_DRAWCTXT_DESTROY,
++		.rb_size = sizeof(struct kgslpt_drawctxt_destroy),
++		.rb_src_off = __builtin_offsetof(struct kgslpt_drawctxt_create, drawctxt_id),
++		.pre = kgslpt_pre_ctx_create,
++		.acct = KP_A_CTX_CREATE,
++		.acct_id_off = __builtin_offsetof(struct kgslpt_drawctxt_create, drawctxt_id),
++	},
++	{
++		.cmd = KGSLPT_IOCTL_DRAWCTXT_DESTROY,
++		.size = sizeof(struct kgslpt_drawctxt_destroy),
++		.name = "DRAWCTXT_DESTROY",
++		.acct = KP_A_CTX_DESTROY,
++		.acct_id_off = __builtin_offsetof(struct kgslpt_drawctxt_destroy, drawctxt_id),
++	},
++	{
++		.cmd = KGSLPT_IOCTL_GPUMEM_ALLOC_ID,
++		.size = sizeof(struct kgslpt_gpumem_alloc_id),
++		.name = "GPUMEM_ALLOC_ID",
++		.rb_has = 1,
++		.rb_cmd = KGSLPT_IOCTL_GPUMEM_FREE_ID,
++		.rb_size = sizeof(struct kgslpt_gpumem_free_id),
++		.rb_src_off = __builtin_offsetof(struct kgslpt_gpumem_alloc_id, id),
++		.pre = kgslpt_pre_alloc_id,
++		.acct = KP_A_MEM_ALLOC,
++		.acct_id_off = __builtin_offsetof(struct kgslpt_gpumem_alloc_id, id),
++		.acct_size_off = __builtin_offsetof(struct kgslpt_gpumem_alloc_id, size),
++	},
++	{
++		.cmd = KGSLPT_IOCTL_GPUMEM_FREE_ID,
++		.size = sizeof(struct kgslpt_gpumem_free_id),
++		.name = "GPUMEM_FREE_ID",
++		.acct = KP_A_MEM_FREE,
++		.acct_id_off = __builtin_offsetof(struct kgslpt_gpumem_free_id, id),
++	},
++	{
++		.cmd = KGSLPT_IOCTL_GPUMEM_GET_INFO,
++		.size = sizeof(struct kgslpt_gpumem_get_info),
++		.name = "GPUMEM_GET_INFO",
++	},
++	{
++		.cmd = KGSLPT_IOCTL_GPUOBJ_INFO,
++		.size = sizeof(struct kgslpt_gpuobj_info),
++		.name = "GPUOBJ_INFO",
++	},
++};
++
++const struct kp_table kp_g2_table = {
++	.r = kgslpt_g2_rules,
++	.n = sizeof(kgslpt_g2_rules) / sizeof(kgslpt_g2_rules[0]),
++};
+diff --git a/arch/um/drivers/kgslpt_uapi.h b/arch/um/drivers/kgslpt_uapi.h
+new file mode 100644
+--- /dev/null
++++ b/arch/um/drivers/kgslpt_uapi.h
+@@ -0,0 +1,152 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef KGSLPT_UAPI_H
++#define KGSLPT_UAPI_H
++/*
++ * The few KGSL (Adreno kernel driver) ioctls the passthrough knows, as the
++ * kernel variant of bench/native/kgsl_uapi_min.h: same structs and numbers
++ * (taken from Qualcomm's msm_kgsl.h, GPL-2.0 WITH Linux-syscall-note;
++ * the phone's 6.6 headers were checked: these numbers and sizes did not
++ * move), but with no #include at all, so the same text builds inside the
++ * kernel (-nostdinc) and in the host unit test. Guest and host are both
++ * LP64 arm64: one layout.
++ *
++ * A pointer member is declared as a u64, which is what it is on LP64.
++ */
++
++typedef __UINT32_TYPE__ kgslpt_u32;
++typedef __UINT64_TYPE__ kgslpt_u64;
++
++_Static_assert(sizeof(void *) == 8, "kgslpt: LP64 only");
++
++#define KGSLPT_IOC_TYPE 0x09u
++#define KGSLPT_IOC(dir, nr, size) \
++	(((kgslpt_u32)(dir) << 30) | ((kgslpt_u32)(size) << 16) | (KGSLPT_IOC_TYPE << 8) | (kgslpt_u32)(nr))
++#define KGSLPT_IOC_W 1u
++#define KGSLPT_IOC_R 2u
++
++#define KGSLPT_PROP_DEVICE_INFO   0x1u
++#define KGSLPT_PROP_SECOND_PTR_A  0x27u	/* GETPROPERTY types whose value holds a pointer: never forwarded (and not in the allowlist) */
++#define KGSLPT_PROP_SECOND_PTR_B  0x28u
++#define KGSLPT_PROP_GPU_VA64_SIZE 0x2Cu	/* exactly 8 bytes */
++
++/*
++ * DRAWCTXT_CREATE.flags: the type field, and every defined flag bit but the
++ * ones the passthrough keeps out of the guest's reach: IFH_NOP (debug),
++ * SECURE, SPARSE, LPAC. Anything else (undefined bits, the other context
++ * types) is -EINVAL until a rule table level needs it (the refused flags are
++ * counted, so /proc/kgslpt says what a real blob asked for).
++ */
++#define KGSLPT_CTX_TYPE_MASK      0x01F00000u
++#define KGSLPT_CTX_TYPE_SHIFT     20
++#define KGSLPT_CTX_TYPE_GL        1u
++#define KGSLPT_CTX_TYPE_VK        5u
++#define KGSLPT_CTX_FLAGS_OK \
++	(0x00000001u | 0x00000002u | 0x00000004u | 0x00000008u | 0x00000010u | 0x00000020u | \
++	 0x00000040u | 0x00000080u | 0x00000100u | 0x00000200u | 0x00000400u | 0x00000800u | \
++	 0x0000F000u | 0x00040000u | 0x0E000000u | 0x10000000u | 0x40000000u)
++#define KGSLPT_CTX_REFUSED_FLAGS  (0x00010000u | 0x00020000u | 0x00080000u | 0x20000000u)
++
++/*
++ * GPUMEM_ALLOC_ID.flags: memtype (<= 20), alignment, GPU read/write-only,
++ * cache mode, USE_CPU_MAP, IO-coherent. Not: SECURE (bit 3), the user-memory
++ * type bits (5-7), SPARSE_PHYS / SPARSE_VIRT (29, 30) and undefined bits.
++ */
++#define KGSLPT_MEM_FLAGS_OK       0x9FFFFF00u
++#define KGSLPT_MEM_TYPE_SHIFT     8
++#define KGSLPT_MEM_TYPE_MAX       20u
++#define KGSLPT_MEM_MAX_SIZE       (256ULL << 20)	/* per object; the per-open totals are in kgslpt_kern.c */
++
++struct kgslpt_device_getproperty {
++	kgslpt_u32 type;
++	kgslpt_u32 pad_;
++	kgslpt_u64 value;		/* void * */
++	kgslpt_u64 sizebytes;
++};
++
++struct kgslpt_drawctxt_create {
++	kgslpt_u32 flags;
++	kgslpt_u32 drawctxt_id;		/* output */
++};
++
++struct kgslpt_drawctxt_destroy {
++	kgslpt_u32 drawctxt_id;
++};
++
++struct kgslpt_gpumem_alloc_id {
++	kgslpt_u32 id;			/* output */
++	kgslpt_u32 flags;
++	kgslpt_u64 size;
++	kgslpt_u64 mmapsize;		/* output */
++	kgslpt_u64 gpuaddr;
++	kgslpt_u64 pad[2];
++};
++
++struct kgslpt_gpumem_free_id {
++	kgslpt_u32 id;
++	kgslpt_u32 pad;
++};
++
++struct kgslpt_gpumem_get_info {
++	kgslpt_u64 gpuaddr;
++	kgslpt_u32 id;
++	kgslpt_u32 flags;
++	kgslpt_u64 size;
++	kgslpt_u64 mmapsize;
++	kgslpt_u64 useraddr;
++	kgslpt_u64 pad[4];
++};
++
++struct kgslpt_gpuobj_info {
++	kgslpt_u64 gpuaddr;
++	kgslpt_u64 flags;
++	kgslpt_u64 size;
++	kgslpt_u64 va_len;
++	kgslpt_u64 va_addr;
++	kgslpt_u32 id;
++	kgslpt_u32 pad;
++};
++
++#define KGSLPT_IOCTL_GETPROPERTY       KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x02, sizeof(struct kgslpt_device_getproperty))
++#define KGSLPT_IOCTL_DRAWCTXT_CREATE   KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x13, sizeof(struct kgslpt_drawctxt_create))
++#define KGSLPT_IOCTL_DRAWCTXT_DESTROY  KGSLPT_IOC(KGSLPT_IOC_W, 0x14, sizeof(struct kgslpt_drawctxt_destroy))
++#define KGSLPT_IOCTL_GPUMEM_ALLOC_ID   KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x34, sizeof(struct kgslpt_gpumem_alloc_id))
++#define KGSLPT_IOCTL_GPUMEM_FREE_ID    KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x35, sizeof(struct kgslpt_gpumem_free_id))
++#define KGSLPT_IOCTL_GPUMEM_GET_INFO   KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x36, sizeof(struct kgslpt_gpumem_get_info))
++#define KGSLPT_IOCTL_GPUOBJ_INFO       KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x47, sizeof(struct kgslpt_gpuobj_info))
++
++/* the numbers the phone's kgsl uses (G0A/G0B logs, kgsl_uapi_min.h) */
++_Static_assert(KGSLPT_IOCTL_GETPROPERTY == 0xc0180902u, "GETPROPERTY");
++_Static_assert(KGSLPT_IOCTL_DRAWCTXT_CREATE == 0xc0080913u, "DRAWCTXT_CREATE");
++_Static_assert(KGSLPT_IOCTL_DRAWCTXT_DESTROY == 0x40040914u, "DRAWCTXT_DESTROY");
++_Static_assert(KGSLPT_IOCTL_GPUMEM_ALLOC_ID == 0xc0300934u, "GPUMEM_ALLOC_ID");
++_Static_assert(KGSLPT_IOCTL_GPUMEM_FREE_ID == 0xc0080935u, "GPUMEM_FREE_ID");
++_Static_assert(KGSLPT_IOCTL_GPUMEM_GET_INFO == 0xc0480936u, "GPUMEM_GET_INFO");
++_Static_assert(KGSLPT_IOCTL_GPUOBJ_INFO == 0xc0300947u, "GPUOBJ_INFO");
++
++_Static_assert((KGSLPT_CTX_FLAGS_OK & KGSLPT_CTX_REFUSED_FLAGS) == 0, "ctx flags overlap");
++_Static_assert((KGSLPT_CTX_FLAGS_OK & KGSLPT_CTX_TYPE_MASK) == 0, "ctx type is checked apart");
++_Static_assert((KGSLPT_MEM_FLAGS_OK & 0xE8u) == 0, "mem flags: no secure, no user-memory bits");
++_Static_assert((KGSLPT_MEM_FLAGS_OK & ((1u << 29) | (1u << 30))) == 0, "mem flags: no sparse");
++
++/* struct sizes and the member offsets the rules and the tests use */
++_Static_assert(sizeof(struct kgslpt_device_getproperty) == 24, "getproperty");
++_Static_assert(__builtin_offsetof(struct kgslpt_device_getproperty, type) == 0, "getproperty.type");
++_Static_assert(__builtin_offsetof(struct kgslpt_device_getproperty, value) == 8, "getproperty.value");
++_Static_assert(__builtin_offsetof(struct kgslpt_device_getproperty, sizebytes) == 16, "getproperty.sizebytes");
++_Static_assert(sizeof(struct kgslpt_drawctxt_create) == 8, "drawctxt_create");
++_Static_assert(__builtin_offsetof(struct kgslpt_drawctxt_create, drawctxt_id) == 4, "drawctxt_create.id");
++_Static_assert(sizeof(struct kgslpt_drawctxt_destroy) == 4, "drawctxt_destroy");
++_Static_assert(sizeof(struct kgslpt_gpumem_alloc_id) == 48, "alloc_id");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpumem_alloc_id, size) == 8, "alloc_id.size");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpumem_alloc_id, mmapsize) == 16, "alloc_id.mmapsize");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpumem_alloc_id, gpuaddr) == 24, "alloc_id.gpuaddr");
++_Static_assert(sizeof(struct kgslpt_gpumem_free_id) == 8, "free_id");
++_Static_assert(sizeof(struct kgslpt_gpumem_get_info) == 72, "get_info");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpumem_get_info, id) == 8, "get_info.id");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpumem_get_info, size) == 16, "get_info.size");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpumem_get_info, useraddr) == 32, "get_info.useraddr");
++_Static_assert(sizeof(struct kgslpt_gpuobj_info) == 48, "gpuobj_info");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_info, va_addr) == 32, "gpuobj_info.va_addr");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_info, id) == 40, "gpuobj_info.id");
++
++#endif

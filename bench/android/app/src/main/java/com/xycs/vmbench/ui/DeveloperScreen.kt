@@ -33,6 +33,7 @@ fun DeveloperScreen() {
 /** 开机参数：运行模式、同址模式测试、附加内核参数（和「内核与启动」里的启动参数是同一个设置） */
 @Composable
 private fun BootSection(changed: () -> Unit) {
+  AppState.tick  // 引擎发进度就重组：「GPU 转发自检」开关被 VmEngine.bootKernel 取走并写回 false 之后，界面要跟着关（不然会一直显示开着）
   val e = engine
   val p = store.prefs()
   SectionLabel("开机参数")
@@ -48,6 +49,22 @@ private fun BootSection(changed: () -> Unit) {
       p.edit().putBoolean("cohostTest", it).apply()
       changed()
     })
+    ToggleRow("GPU 转发自检（G2）", "下次开机用同址模式（更快的运行模式）只开一次机跑 kgslpt 自检，跑完自动关机并关掉这个开关；结果在诊断摘要的「G2 自检」",
+      p.getBoolean("gpuSelftest", false), { on ->
+        if (!on) {
+          p.edit().putBoolean("gpuSelftest", false).apply()
+          changed()
+        } else {
+          AppState.confirm("跑一次 GPU 转发自检？",
+            "开启后，下次启动虚拟手机会用同址模式（更快的运行模式）开一次机：这次不进安卓，只在虚拟机里跑一个小程序，试一遍「虚拟机把 GPU 请求转给手机的 GPU 驱动」通不通。" +
+              "它只会向手机的 GPU 驱动要几小块内存、读几项信息，再全部还回去，另外故意发几个错误请求看有没有被正确拒绝；" +
+              "不会让 GPU 干活、不改任何设置、不联网。几秒就结束并自动关机，这个开关也会自动关掉（只管下一次开机）。" +
+              "结果在「诊断摘要」的「G2 自检」一节。如果虚拟手机正开着，要先关机再开才生效。", "开启") {
+            p.edit().putBoolean("gpuSelftest", true).apply()
+            changed()
+          }
+        }
+      })
     ListRow("附加内核参数", value = e.extraArgs().ifEmpty { "无" }, chevron = true, divider = false, onClick = {
       AppState.ask("附加内核参数", e.extraArgs(), "比如 loglevel=7", "下次开机加在内核命令行后面；里面写了的参数比运行模式优先（例如写了 cohost= 就按它的）") {
         p.edit().putString("extraArgs", it.trim()).apply()

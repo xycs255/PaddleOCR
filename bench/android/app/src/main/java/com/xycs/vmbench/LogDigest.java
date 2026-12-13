@@ -398,6 +398,9 @@ public final class LogDigest {
     private long cohostRuns, suppressed, suppressedLines;
     private final HashMap<String, int[]> cohostBy = new HashMap<>();
 
+    /** GPU 直通 G2 自检的行（正文以 "G2 " 开头）；摘要里的「G2 自检」一节 */
+    private final G2 g2 = new G2();
+
     private final ArrayDeque<String> last3 = new ArrayDeque<>(4);
     /** 还在等「后面几行」的上下文：{列表, 要凑够几行} */
     private final ArrayList<Object[]> pending = new ArrayList<>();
@@ -521,6 +524,8 @@ public final class LogDigest {
       double at = Double.isNaN(ts) ? lastTs : ts;
       // 控制台回显的命令行（自动诊断那条里什么关键字都有）不算数
       boolean echoed = raw.contains("$(") || raw.contains("grep -");
+
+      if (!echoed && raw.startsWith("G2 ", body)) g2.add(raw.substring(body));
 
       if (!echoed) {
         for (int i = 0; i < info.length; i++) {
@@ -672,6 +677,8 @@ public final class LogDigest {
       if (readError != null) out.append("（读日志出错：").append(cut(readError, 200)).append("）\n");
       if (n == 0) out.append("（没有日志）\n");
 
+      String g2sec = g2.section();
+      if (g2sec != null) out.append(g2sec);
       section(out, "启动信息", infoLines(), 2400);
       section(out, "里程碑", milestoneLines(), 2300);
       section(out, "同址统计", cohostLines(), 900);
@@ -1640,6 +1647,200 @@ public final class LogDigest {
         for (Smooth.Part p : parts) p.take = Math.min(p.take, lo);
       }
       for (Smooth.Part p : parts) out.append(p.head).append(Scene.fitLines(p.text, p.take, 'H')).append('\n');
+      return out.toString();
+    }
+  }
+
+  // ---------------------------------------------------------------- GPU 直通 G2 自检
+
+  /**
+   * 「G2 自检」：虚拟机里 /kgslpt-selftest（android/gpu/kgslpt-selftest.c，vinit 在 vm.gpu.selftest 时起）打在控制台上的行，格式
+   * <pre>G2 &lt;步骤&gt; &lt;PASS|FAIL|SKIP&gt; [key=value ...]
+   * G2 done pass=&lt;n&gt; fail=&lt;n&gt; skip=&lt;n&gt;</pre>
+   * 内核侧自检（/proc/kgslpt-test）的行也由程序原样转出（步骤名以 k. 开头）。{@link Builder#feed} 发现正文（去掉时间戳后）以 "G2 " 开头的行就交给 {@link #add}。
+   * 只留最近一次运行：看到 {@code G2 begin} 就清空前面收的。行来自虚拟机里别人的进程，所以每行先清洗（只留可见 ASCII、「==」拆开、≤ 200 字），
+   * 不会冒充摘要标题。放在「日志：…」那一行后面、「启动信息」前面，整节 ≤ {@link #G2_BUDGET} 字。
+   * 不进 G0 判决（{@link GpuVerdict}）。
+   */
+  public static final class G2 {
+    public static final int G2_BUDGET = 2600;
+    public static final int MAX_LINES = 80;
+    /** 「…（略 N 行）」那一行给的余地 */
+    private static final int OMIT_RESERVE = 28;
+    /** 结论「通过」要求都有 PASS 行的步骤（k.*、acl.fork、perf.loop 缺席不影响「通过」，它们的 FAIL 照样算失败） */
+    static final String[] REQUIRED = {
+      "begin", "open", "getprop.devinfo", "getprop.model", "ctx", "mem.alloc", "mem.mmap", "mem.identity", "mem.rw", "mem.free", "close",
+      "proc.reconcile", "neg.unknown", "neg.mismatch", "neg.e2big", "neg.sizebytes", "neg.badptr",
+    };
+    /** 放在 PASS 行最前面的几行（人要先看的数字） */
+    private static final String[] FIRST = {"perf.loop", "mem.identity", "mem.mmap", "getprop.devinfo", "getprop.model"};
+
+    private static final class Ln {
+      final String text, step, st;
+
+      Ln(String text, String step, String st) {
+        this.text = text;
+        this.step = step;
+        this.st = st;
+      }
+    }
+
+    G2() {
+    }
+
+    private final ArrayList<Ln> lines = new ArrayList<>();
+    private final HashMap<String, String> last = new HashMap<>();
+    private int tp, tf, ts, dropped;
+    private boolean any, done;
+    private int dp = -1, df = -1, ds = -1;
+
+    /** 清掉已收的（新的一次运行开始） */
+    private void reset() {
+      lines.clear();
+      last.clear();
+      tp = tf = ts = dropped = 0;
+      any = done = false;
+      dp = df = ds = -1;
+    }
+
+    /** 收一行：body 是去掉时间戳后、以 "G2 " 开头的正文；不是步骤行 / done 行的（状态词不对等）忽略 */
+    public void add(String body) {
+      if (body == null) return;
+      String s = GpuVerdict.sanitize(body);
+      if (!s.startsWith("G2 ")) return;
+      String[] t = s.split(" ", 4);
+      if (t.length < 2 || t[1].isEmpty()) return;
+      String step = t[1];
+      if (step.equals("done")) {
+        if (!any) return;  // 没有 begin / 步骤行的孤立 done：不当一次运行
+        done = true;
+        dp = kvInt(s, "pass");
+        df = kvInt(s, "fail");
+        ds = kvInt(s, "skip");
+        return;
+      }
+      if (t.length < 3) return;
+      String st = t[2];
+      if (!st.equals("PASS") && !st.equals("FAIL") && !st.equals("SKIP")) return;
+      if (step.equals("begin")) reset();
+      any = true;
+      last.put(step, st);
+      if (st.equals("PASS")) tp++;
+      else if (st.equals("FAIL")) tf++;
+      else ts++;
+      Ln ln = new Ln(s, step, st);
+      if (lines.size() < MAX_LINES) {
+        lines.add(ln);
+        return;
+      }
+      dropped++;
+      if (st.equals("FAIL")) {
+        // 满了：失败行比通过行重要，挤掉最后一条 PASS 行（没有 PASS 行可挤就算丢了这条）
+        for (int i = lines.size() - 1; i >= 0; i--) {
+          if (lines.get(i).st.equals("PASS")) {
+            lines.remove(i);
+            lines.add(ln);
+            return;
+          }
+        }
+      }
+    }
+
+    /** s 里 " key=<整数>" 的值；没有 -1 */
+    private static int kvInt(String s, String key) {
+      String k = " " + key + "=";
+      int i = s.indexOf(k);
+      if (i < 0) return -1;
+      i += k.length();
+      int e = i;
+      while (e < s.length() && s.charAt(e) >= '0' && s.charAt(e) <= '9' && e - i < 9) e++;
+      return e > i ? Integer.parseInt(s.substring(i, e)) : -1;
+    }
+
+    /** 报出来的计数：有 done 行用它自己写的（它是所有步骤行的计数），没有就用收到的行数；失败取两者大的（不漏报） */
+    public int passCount() {
+      return done && dp >= 0 ? dp : tp;
+    }
+
+    public int failCount() {
+      return Math.max(tf, done && df >= 0 ? df : 0);
+    }
+
+    public int skipCount() {
+      return done && ds >= 0 ? ds : ts;
+    }
+
+    private List<String> missing() {
+      List<String> m = new ArrayList<>();
+      for (String r : REQUIRED) if (!"PASS".equals(last.get(r))) m.add(r);
+      return m;
+    }
+
+    /** "PASS" | "FAIL" | "INCOMPLETE" | "SKIP" | "NONE"（一行 G2 也没有） */
+    public String gate() {
+      if (!any) return "NONE";
+      if (failCount() > 0) return "FAIL";
+      if (!done) return "INCOMPLETE";
+      if ("SKIP".equals(last.get("open"))) return "SKIP";
+      return missing().isEmpty() ? "PASS" : "INCOMPLETE";
+    }
+
+    /** 整节文本（"==G2 自检==\n" 开头，每行换行结尾，≤ {@link #G2_BUDGET} 字）；一行 G2 也没有返回 null */
+    public String section() {
+      if (!any) return null;
+      String gate = gate();
+      String concl;
+      switch (gate) {
+        case "PASS":
+          concl = "通过";
+          break;
+        case "FAIL":
+          concl = done ? "失败" : "失败（还没有 done 行）";
+          break;
+        case "SKIP":
+          concl = "跳过（没开同址，open 得 ENODEV）";
+          break;
+        default:
+          concl = done ? "不完整（缺必需步骤）" : "不完整（没有 done 行：被杀或超时）";
+          break;
+      }
+      StringBuilder out = new StringBuilder(G2_BUDGET);
+      out.append("==G2 自检==\n");
+      out.append("G2 自检 结论：").append(concl).append("（通过 ").append(passCount()).append(" 失败 ").append(failCount()).append(" 跳过 ").append(skipCount())
+          .append("；只含最近一次运行）\n");
+      List<String> miss = missing();
+      if (gate.equals("INCOMPLETE") && !miss.isEmpty()) {
+        StringBuilder m = new StringBuilder("缺少必需步骤：");
+        for (int i = 0; i < miss.size(); i++) m.append(i > 0 ? " " : "").append(miss.get(i));
+        out.append(m.length() > 400 ? m.substring(0, 400) + "…" : m.toString()).append('\n');
+      }
+      // 顺序：所有 FAIL / SKIP（原顺序）、几行要先看的 PASS、其余 PASS（原顺序）
+      ArrayList<String> ordered = new ArrayList<>();
+      for (Ln l : lines) if (!l.st.equals("PASS")) ordered.add(l.text);
+      boolean[] used = new boolean[lines.size()];
+      for (String f : FIRST) {
+        for (int i = 0; i < lines.size(); i++) {
+          Ln l = lines.get(i);
+          if (!used[i] && l.st.equals("PASS") && l.step.equals(f)) {
+            used[i] = true;
+            ordered.add(l.text);
+          }
+        }
+      }
+      for (int i = 0; i < lines.size(); i++) if (!used[i] && lines.get(i).st.equals("PASS")) ordered.add(lines.get(i).text);
+      int total = out.length();
+      for (String l : ordered) total += l.length() + 1;
+      if (dropped == 0 && total <= G2_BUDGET) {
+        for (String l : ordered) out.append(l).append('\n');
+        return out.toString();
+      }
+      int i = 0;
+      for (; i < ordered.size(); i++) {
+        String l = ordered.get(i);
+        if (out.length() + l.length() + 1 > G2_BUDGET - OMIT_RESERVE) break;
+        out.append(l).append('\n');
+      }
+      out.append("…（略 ").append(dropped + ordered.size() - i).append(" 行）\n");
       return out.toString();
     }
   }
