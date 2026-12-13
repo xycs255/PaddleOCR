@@ -876,12 +876,14 @@ static void step_ahb_alloc(void)
 		P("FAIL", "ahb.alloc", "stage=unlock err=%d", lk);
 		return;
 	}
+	/* G0B 勘误（14.8.7）：overlay 改名 overlay_usage_ok（只表示 COMPOSER_OVERLAY 用途位申请成功，不代表真能走 overlay）；
+	 * pitch_eq=0 只是 64 像素宽度对齐，与 UBWC 无关（stride_mod64 把这一点写明）；variant=cpu 是 G0A 一直测的带 CPU 位缓冲 */
 	if (have_id)
-		P("PASS", "ahb.alloc", "w=%u h=%u stride=%u pitch_eq=%d overlay=%d cpu_read=%d id=%llu", g_desc.width, g_desc.height, g_desc.stride,
-		  g_desc.stride == g_desc.width, overlay, cpu_read, (unsigned long long)id);
+		P("PASS", "ahb.alloc", "variant=cpu w=%u h=%u stride=%u pitch_eq=%d stride_mod64=%u overlay_usage_ok=%d cpu_read=%d id=%llu", g_desc.width,
+		  g_desc.height, g_desc.stride, g_desc.stride == g_desc.width, g_desc.stride % 64, overlay, cpu_read, (unsigned long long)id);
 	else
-		P("PASS", "ahb.alloc", "w=%u h=%u stride=%u pitch_eq=%d overlay=%d cpu_read=%d", g_desc.width, g_desc.height, g_desc.stride,
-		  g_desc.stride == g_desc.width, overlay, cpu_read);
+		P("PASS", "ahb.alloc", "variant=cpu w=%u h=%u stride=%u pitch_eq=%d stride_mod64=%u overlay_usage_ok=%d cpu_read=%d", g_desc.width, g_desc.height,
+		  g_desc.stride, g_desc.stride == g_desc.width, g_desc.stride % 64, overlay, cpu_read);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1087,7 +1089,8 @@ struct imp_res {
 	int stage; /* 0 全部完成 1 open 2 import 3 info 4 map */
 	int open_err, import_err, info_err, map_err, free_err;
 	int content;
-	unsigned long long size;
+	int cpumap_used; /* 第一次 IMPORT 返回 EINVAL 后带 USE_CPU_MAP 重试才成功 */
+	unsigned long long size, gpuaddr, flags;
 };
 
 /* 子进程里发 kgsl ioctl 的封装：禁止清单命中就 _exit(98)（父进程报 reason=guard） */
@@ -1099,7 +1102,7 @@ static int imp_ioctl(int fd, unsigned long cmd, void *arg)
 }
 
 /* 子进程：只用 open/ioctl/mmap/munmap/write/_exit，不用 stdio / malloc / 格式化 */
-static void gp_imp_child(int wfd, int dmafd)
+static void gp_imp_child(int wfd, int dmafd, int want_map)
 {
 	struct imp_res r;
 	struct kgsl_gpuobj_import imp;
@@ -1139,6 +1142,7 @@ static void gp_imp_child(int wfd, int dmafd)
 			imp.type = KGSL_USER_MEM_TYPE_DMABUF;
 			rc = imp_ioctl(kfd, IOCTL_KGSL_GPUOBJ_IMPORT, &imp);
 			e = rc == 0 ? 0 : errno;
+			r.cpumap_used = rc == 0;
 		}
 		r.import_err = e;
 		if (e == 0 && imp.id == 0) /* 成功但没给 id：当失败 */
@@ -1155,7 +1159,11 @@ static void gp_imp_child(int wfd, int dmafd)
 		r.info_err = errno;
 	} else {
 		r.size = gi.size;
-		if (gi.size >= 4096 && gi.size <= (64ULL << 20)) {
+		r.gpuaddr = gi.gpuaddr;
+		r.flags = gi.flags;
+		if (!want_map) {
+			/* gpu 变体（无 CPU 位、可能是 UBWC）：不 mmap、不比内容，只看 import / info / free */
+		} else if (gi.size >= 4096 && gi.size <= (64ULL << 20)) {
 			void *m = mmap(NULL, (size_t)gi.size, PROT_READ, MAP_SHARED, kfd, (off_t)((unsigned long long)imp.id << 12));
 			if (m == MAP_FAILED) {
 				r.stage = 4;
@@ -1202,43 +1210,39 @@ out:
 	_exit(0);
 }
 
-static void step_ahb_kgsl_import(void)
+/* 跑一次子进程导入。返回 0 = 拿到了结果（*r 有效）；<0 = 已经用 P() 报告了 FAIL / SKIP */
+static int gp_kgsl_import_run(const char *id, int dmafd, int want_map, struct imp_res *r)
 {
 	int pfd[2], status = 0, reaped = 0, i;
 	pid_t pid;
-	struct imp_res r;
 	size_t got = 0;
 	long long dl = gp_now_ms() + 4500;
 
-	if (!g_dmabuf_pass || g_data_fd < 0) {
-		P("SKIP", "ahb.kgsl_import", "reason=no_dmabuf");
-		return;
-	}
 	/* 导入用的 ioctl 号必须不在禁止清单里（自检） */
 	if (kp_nr_forbidden(_IOC_NR(IOCTL_KGSL_GPUOBJ_IMPORT)) || kp_nr_forbidden(_IOC_NR(IOCTL_KGSL_GPUOBJ_INFO)) ||
 	    kp_nr_forbidden(_IOC_NR(IOCTL_KGSL_GPUOBJ_FREE))) {
-		P("FAIL", "ahb.kgsl_import", "reason=guard");
-		return;
+		P("FAIL", id, "reason=guard");
+		return -1;
 	}
 	if (pipe2(pfd, O_CLOEXEC) != 0) {
-		P("FAIL", "ahb.kgsl_import", "stage=pipe err=%s", gp_errname(errno));
-		return;
+		P("FAIL", id, "stage=pipe err=%s", gp_errname(errno));
+		return -1;
 	}
 	pid = fork();
 	if (pid < 0) {
-		P("FAIL", "ahb.kgsl_import", "stage=fork err=%s", gp_errname(errno));
+		P("FAIL", id, "stage=fork err=%s", gp_errname(errno));
 		close(pfd[0]);
 		close(pfd[1]);
-		return;
+		return -1;
 	}
 	if (pid == 0) {
 		close(pfd[0]);
-		gp_imp_child(pfd[1], g_data_fd);
+		gp_imp_child(pfd[1], dmafd, want_map);
 		_exit(0);
 	}
 	close(pfd[1]);
-	memset(&r, 0, sizeof(r));
-	while (got < sizeof(r)) {
+	memset(r, 0, sizeof(*r));
+	while (got < sizeof(*r)) {
 		struct pollfd p;
 		long long rem = dl - gp_now_ms();
 		ssize_t n;
@@ -1252,7 +1256,7 @@ static void step_ahb_kgsl_import(void)
 			break;
 		if (i <= 0)
 			continue;
-		n = read(pfd[0], (char *)&r + got, sizeof(r) - got);
+		n = read(pfd[0], (char *)r + got, sizeof(*r) - got);
 		if (n < 0 && errno == EINTR)
 			continue;
 		if (n <= 0)
@@ -1260,7 +1264,7 @@ static void step_ahb_kgsl_import(void)
 		got += (size_t)n;
 	}
 	close(pfd[0]);
-	if (got < sizeof(r))
+	if (got < sizeof(*r))
 		kill(pid, SIGKILL);
 	for (i = 0; i < 40; i++) {
 		pid_t w = waitpid(pid, &status, WNOHANG);
@@ -1275,28 +1279,192 @@ static void step_ahb_kgsl_import(void)
 			nanosleep(&ts, NULL);
 		}
 	}
-	if (got < sizeof(r)) {
+	if (got < sizeof(*r)) {
 		if (reaped && WIFSIGNALED(status))
-			P("FAIL", "ahb.kgsl_import", "stage=child signal=%s", WTERMSIG(status) == SIGSYS ? "SIGSYS" : (WTERMSIG(status) == SIGSEGV ? "SIGSEGV" : (WTERMSIG(status) == SIGALRM ? "SIGALRM" : "SIG?")));
+			P("FAIL", id, "stage=child signal=%s", WTERMSIG(status) == SIGSYS ? "SIGSYS" : (WTERMSIG(status) == SIGSEGV ? "SIGSEGV" : (WTERMSIG(status) == SIGALRM ? "SIGALRM" : "SIG?")));
 		else if (reaped && WIFEXITED(status) && WEXITSTATUS(status) == 98)
-			P("FAIL", "ahb.kgsl_import", "stage=child reason=guard");
+			P("FAIL", id, "stage=child reason=guard");
 		else
-			P("FAIL", "ahb.kgsl_import", "stage=child reason=%s got=%d", reaped ? "no_result" : "timeout", (int)got);
+			P("FAIL", id, "stage=child reason=%s got=%d", reaped ? "no_result" : "timeout", (int)got);
+		return -1;
+	}
+	if (r->stage == 1) {
+		P("SKIP", id, "reason=no_open err=%s", gp_errname(r->open_err));
+		return -1;
+	}
+	return 0;
+}
+
+static int gp_in_va(unsigned long long a)
+{
+	return a >= 0x4000000000ULL && a < 0x8000000000ULL; /* [256 GB, 512 GB)：非 SVM 的 GPU VA */
+}
+
+static void step_ahb_kgsl_import(void)
+{
+	struct imp_res r;
+	char a[16], b[16], c[16], d[16];
+	int imp_ok, info_ok, free_ok;
+
+	if (!g_dmabuf_pass || g_data_fd < 0) {
+		P("SKIP", "ahb.kgsl_import", "reason=no_dmabuf");
 		return;
 	}
-	if (r.stage == 1) {
-		P("SKIP", "ahb.kgsl_import", "reason=no_open err=%s", gp_errname(r.open_err));
+	if (gp_kgsl_import_run("ahb.kgsl_import", g_data_fd, 1, &r) != 0)
+		return;
+	imp_ok = r.import_err == 0;
+	info_ok = imp_ok && (r.stage == 0 || r.stage == 4);
+	free_ok = imp_ok && r.free_err == 0;
+	snprintf(a, sizeof(a), "%s", gp_errname(r.import_err));
+	snprintf(b, sizeof(b), "%s", imp_ok ? gp_errname(r.info_err) : "na");
+	snprintf(c, sizeof(c), "%s", info_ok ? gp_errname(r.map_err) : "na");
+	snprintf(d, sizeof(d), "%s", imp_ok ? gp_errname(r.free_err) : "na");
+	/* G0B 勘误（14.8.7）：P = import + info + free 都 ok；导入对象经 kgsl fd 的 CPU mmap 永远 EINVAL（V10），是预期，不是 FAIL */
+	P(imp_ok && info_ok && free_ok ? "PASS" : "FAIL", "ahb.kgsl_import", "import=%s info=%s free=%s size=%llu", a, b, d, r.size);
+	P("INFO", "ahb.kgsl_import", "map=%s content=%d expected=%d gpuaddr_in_va=%d cpumap=%d", c, r.content, r.stage == 4 && r.map_err == EINVAL, info_ok ? gp_in_va(r.gpuaddr) : -1,
+	  r.cpumap_used);
+}
+
+/* ------------------------------------------------------------------ */
+/* G0B：gpu 变体（无 CPU 用途位；真正的 client target 很可能是 UBWC）                           */
+/* ahb.alloc.gpu / ahb.dmabuf.gpu / ahb.kgsl_import.gpu：全部 INFO，不 mmap、不 dump 任何内容       */
+/* ------------------------------------------------------------------ */
+static AHardwareBuffer *g_ahb_gpu;
+static AHardwareBuffer_Desc g_gdesc;
+static int g_gpu_fd = -1, g_gpu_sv[2] = { -1, -1 }, g_gpu_ok;
+static int g_gfds[8], g_gnfds;
+
+static void step_ahb_alloc_gpu(void)
+{
+	AHardwareBuffer_Desc d;
+	uint32_t w = (uint32_t)g_w, h = (uint32_t)g_h;
+	int r, usage_ok = 1;
+	if (!gp_have_ahb_core()) {
+		P("SKIP", "ahb.alloc.gpu", "reason=no_symbols");
 		return;
 	}
+	if (w < 320)
+		w = 320;
+	if (w > 4096)
+		w = 4096;
+	if (h < 320)
+		h = 320;
+	if (h > 4096)
+		h = 4096;
+	memset(&d, 0, sizeof(d));
+	d.width = w;
+	d.height = h;
+	d.layers = 1;
+	d.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+	d.usage = AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+	r = a_allocate(&d, &g_ahb_gpu);
+	if (r != 0) {
+		/* 带 overlay 位申请失败：去掉 overlay 再试一次，usage_ok=0 记下这件事 */
+		g_ahb_gpu = NULL;
+		usage_ok = 0;
+		d.usage = AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+		r = a_allocate(&d, &g_ahb_gpu);
+	}
+	if (r != 0 || !g_ahb_gpu) {
+		g_ahb_gpu = NULL;
+		P("INFO", "ahb.alloc.gpu", "usage_ok=0 err=%d w=%u h=%u", r, w, h);
+		return;
+	}
+	a_describe(g_ahb_gpu, &g_gdesc);
+	g_gpu_ok = 1;
+	P("INFO", "ahb.alloc.gpu", "w=%u h=%u stride=%u usage_ok=%d stride_mod64=%u", g_gdesc.width, g_gdesc.height, g_gdesc.stride, usage_ok, g_gdesc.stride % 64);
+}
+
+static void step_ahb_dmabuf_gpu(void)
+{
+	char payload[4096];
+	char ctl[CMSG_SPACE(8 * sizeof(int))];
+	struct iovec iov;
+	struct msghdr mh;
+	struct cmsghdr *cm;
+	struct timeval tv = { 2, 0 };
+	int *fds = g_gfds, nfds = 0, i, r, pick = -1, hdr_ints = -1;
+	long long sz[8], best = -1;
+	ssize_t pl;
+
+	if (!g_ahb_gpu || !g_gpu_ok) {
+		P("SKIP", "ahb.dmabuf.gpu", "reason=no_ahb");
+		return;
+	}
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, g_gpu_sv) != 0) {
+		g_gpu_sv[0] = g_gpu_sv[1] = -1;
+		P("INFO", "ahb.dmabuf.gpu", "stage=socketpair err=%s", gp_errname(errno));
+		return;
+	}
+	setsockopt(g_gpu_sv[0], SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	setsockopt(g_gpu_sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	r = a_send(g_ahb_gpu, g_gpu_sv[0]);
+	if (r != 0) {
+		P("INFO", "ahb.dmabuf.gpu", "stage=send err=%d", r);
+		return;
+	}
+	memset(&mh, 0, sizeof(mh));
+	iov.iov_base = payload;
+	iov.iov_len = sizeof(payload);
+	mh.msg_iov = &iov;
+	mh.msg_iovlen = 1;
+	mh.msg_control = ctl;
+	mh.msg_controllen = sizeof(ctl);
+	pl = recvmsg(g_gpu_sv[1], &mh, MSG_CMSG_CLOEXEC);
+	if (pl < 0) {
+		P("INFO", "ahb.dmabuf.gpu", "stage=recv err=%s", gp_errname(errno));
+		return;
+	}
+	for (cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm))
+		if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+			size_t cnt = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int), k;
+			for (k = 0; k < cnt && nfds < 8; k++)
+				memcpy(&fds[nfds++], CMSG_DATA(cm) + k * sizeof(int), sizeof(int));
+		}
+	g_gnfds = nfds;
+	if (pl >= 48) {
+		int32_t v0, h2[2];
+		memcpy(&v0, payload, 4);
+		if (v0 == 0x47423031 /* 'GB01' */) {
+			memcpy(h2, payload + 40, 8);
+			hdr_ints = h2[1];
+		}
+	}
+	for (i = 0; i < nfds; i++) {
+		off_t e = lseek(fds[i], 0, SEEK_END); /* 只量大小：不 mmap、不读内容 */
+		if (e >= 0)
+			lseek(fds[i], 0, SEEK_SET);
+		sz[i] = e;
+		if (e > best) {
+			best = e;
+			pick = i;
+		}
+	}
+	if (pick >= 0)
+		g_gpu_fd = fcntl(fds[pick], F_DUPFD_CLOEXEC, 3);
+	for (i = 0; i < nfds; i++)
+		close(fds[i]);
+	g_gnfds = 0;
 	{
-		char a[16], b[16], c[16], d[16];
-		snprintf(a, sizeof(a), "%s", gp_errname(r.import_err));
-		snprintf(b, sizeof(b), "%s", r.stage >= 3 || r.stage == 0 ? gp_errname(r.info_err) : "na");
-		snprintf(c, sizeof(c), "%s", r.stage == 0 || r.stage == 4 ? gp_errname(r.map_err) : "na");
-		snprintf(d, sizeof(d), "%s", r.stage >= 2 && r.import_err ? "na" : gp_errname(r.free_err));
-		P(r.stage == 0 && r.content && r.free_err == 0 ? "PASS" : "FAIL", "ahb.kgsl_import", "import=%s info=%s map=%s content=%d free=%s size=%llu", a, b, c,
-		  r.content, d, r.size);
+		char s0[24], s1[24];
+		snprintf(s0, sizeof(s0), "%lld", nfds > 0 ? sz[0] : -1LL);
+		snprintf(s1, sizeof(s1), "%lld", nfds > 1 ? sz[1] : -1LL);
+		P("INFO", "ahb.dmabuf.gpu", "fds=%d num_ints=%d fd0_size=%s fd1_size=%s payload=%d", nfds, hdr_ints, s0, s1, (int)pl);
 	}
+}
+
+static void step_ahb_kgsl_import_gpu(void)
+{
+	struct imp_res r;
+	if (g_gpu_fd < 0) {
+		P("SKIP", "ahb.kgsl_import.gpu", "reason=no_dmabuf");
+		return;
+	}
+	if (gp_kgsl_import_run("ahb.kgsl_import.gpu", g_gpu_fd, 0, &r) != 0)
+		return;
+	P("INFO", "ahb.kgsl_import.gpu", "import=%s info=%s free=%s gpuaddr_in_va=%d size=%llu cpumap=%d", gp_errname(r.import_err),
+	  r.import_err == 0 ? gp_errname(r.info_err) : "na", r.import_err == 0 ? gp_errname(r.free_err) : "na", r.import_err == 0 && r.info_err == 0 ? gp_in_va(r.gpuaddr) : -1,
+	  r.size, r.cpumap_used);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1319,6 +1487,20 @@ static void step_cleanup(void)
 	if (g_sv[1] >= 0)
 		close(g_sv[1]);
 	g_data_fd = g_sv[0] = g_sv[1] = -1;
+	for (i = 0; i < g_gnfds; i++)
+		close(g_gfds[i]);
+	g_gnfds = 0;
+	if (g_gpu_fd >= 0)
+		close(g_gpu_fd);
+	if (g_gpu_sv[0] >= 0)
+		close(g_gpu_sv[0]);
+	if (g_gpu_sv[1] >= 0)
+		close(g_gpu_sv[1]);
+	g_gpu_fd = g_gpu_sv[0] = g_gpu_sv[1] = -1;
+	if (g_ahb_gpu && a_release && !g_tripped_run)
+		a_release(g_ahb_gpu);
+	g_ahb_gpu = NULL;
+	g_gpu_ok = 0;
 	/* 守卫触发过：驱动 / gralloc 的锁可能还被被打断的调用握着，不再经 binder release（有意泄漏一块 AHB） */
 	if (g_ahb && a_release && !g_tripped_run)
 		a_release(g_ahb);
@@ -1337,7 +1519,557 @@ static void gp_run_all(void)
 	gp_step("ahb.dmabuf", step_ahb_dmabuf, 0);
 	gp_step("ahb.roundtrip", step_ahb_roundtrip, 0);
 	gp_step("ahb.kgsl_import", step_ahb_kgsl_import, 0);
+	gp_step("ahb.alloc.gpu", step_ahb_alloc_gpu, 0);
+	gp_step("ahb.dmabuf.gpu", step_ahb_dmabuf_gpu, 0);
+	gp_step("ahb.kgsl_import.gpu", step_ahb_kgsl_import_gpu, 0);
 	gp_step("jni.cleanup", step_cleanup, 1);
+}
+
+/* ------------------------------------------------------------------ */
+/* surf.loop：主进程里的出图环路（G0B，14.8.4）                                                */
+/* 由 GpuSurfActivity 提供 Surface；3 块 CPU 绘制的 AHB 经 ASurfaceControl 子层轮换，逐 vsync 提交，   */
+/* 记 latch 间隔 / 提交到释放的延迟。全部符号 dlsym，缺哪个就 SKIP（mode 1 报 na），不挂死。          */
+/* 调用线程必须是 Java 的普通工作线程（不是主线程）：这里自己 ALooper_prepare，轮询 100 ms 一次。       */
+/* ------------------------------------------------------------------ */
+#define SL_MAX_FRAMES 600
+#define SL_NBUF 3
+
+typedef void *(*sl_win_from)(JNIEnv *, jobject);
+typedef void (*sl_win_rel)(void *);
+typedef int32_t (*sl_win_setfr)(void *, float, int8_t);
+typedef void *(*sl_sc_create)(void *, const char *);
+typedef void (*sl_sc_rel)(void *);
+typedef void *(*sl_tx_create)(void);
+typedef void (*sl_tx_del)(void *);
+typedef void (*sl_tx_apply)(void *);
+typedef void (*sl_tx_setbuf)(void *, void *, void *, int);
+typedef void (*sl_rel_cb)(void *, int);
+typedef void (*sl_tx_setbuf_rel)(void *, void *, void *, int, void *, sl_rel_cb);
+typedef void (*sl_done_cb)(void *, void *);
+typedef void (*sl_tx_oncomplete)(void *, void *, sl_done_cb);
+typedef void (*sl_tx_setfr)(void *, void *, float, int8_t);
+typedef int64_t (*sl_st_latch)(void *);
+typedef int (*sl_st_prevrel)(void *, void *);
+typedef void *(*sl_ch_get)(void);
+typedef void (*sl_vs_cb)(const void *, void *);
+typedef void (*sl_f64_cb)(int64_t, void *);
+typedef void (*sl_ch_postv)(void *, sl_vs_cb, void *);
+typedef void (*sl_ch_post64)(void *, sl_f64_cb, void *);
+typedef int64_t (*sl_cb_ft)(const void *);
+typedef void *(*sl_lp_prepare)(int);
+typedef int (*sl_lp_poll)(int, int *, int *, void **);
+
+static struct {
+	sl_win_from win_from;
+	sl_win_rel win_rel;
+	sl_win_setfr win_setfr;
+	sl_sc_create sc_create;
+	sl_sc_rel sc_rel;
+	sl_tx_create tx_create;
+	sl_tx_del tx_del;
+	sl_tx_apply tx_apply;
+	sl_tx_setbuf tx_setbuf;
+	sl_tx_setbuf_rel tx_setbuf_rel;
+	sl_tx_oncomplete tx_oncomplete;
+	sl_tx_setfr tx_setfr;
+	sl_st_latch st_latch;
+	sl_st_prevrel st_prevrel;
+	sl_ch_get ch_get;
+	sl_ch_postv ch_postv;
+	sl_ch_post64 ch_post64;
+	sl_cb_ft cb_ft;
+	sl_lp_prepare lp_prepare;
+	sl_lp_poll lp_poll;
+} sf;
+
+struct sl_state {
+	pthread_mutex_t mu;
+	unsigned gen;
+	int active, mode, frames, w, h, use_rel;
+	void *sc, *choreo;
+	AHardwareBuffer *buf[SL_NBUF];
+	int busy[SL_NBUF], rel_fd[SL_NBUF];
+	uint32_t stride;
+	long long sub_ns[SL_MAX_FRAMES], lat_ns[SL_MAX_FRAMES], p2r_ns[SL_MAX_FRAMES], vs_ns[SL_MAX_FRAMES];
+	int sub_buf[SL_MAX_FRAMES];
+	int submitted, completes, releases, nvs, nlat, np2r, skipped, fill_err;
+	long long last_submit_ms;
+};
+static struct sl_state g_sl = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static JNIEnv *g_sl_env;
+static jobject g_sl_surf;
+static int g_sl_w, g_sl_h, g_sl_mode, g_sl_frames;
+
+static long long sl_now_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static int sl_cmp_ll(const void *a, const void *b)
+{
+	long long x = *(const long long *)a, y = *(const long long *)b;
+	return x < y ? -1 : (x > y);
+}
+
+/* 在 v[0..n) 里取百分位（会排序 v）；n=0 返回 -1 */
+static long long sl_pct(long long *v, int n, int pct)
+{
+	int idx;
+	if (n <= 0)
+		return -1;
+	qsort(v, (size_t)n, sizeof(v[0]), sl_cmp_ll);
+	idx = (int)(((long long)(n - 1) * pct + 50) / 100);
+	return v[idx];
+}
+
+static void sl_on_complete(void *ctx, void *stats)
+{
+	unsigned gen = (unsigned)((uintptr_t)ctx >> 16);
+	long long now = sl_now_ns();
+	pthread_mutex_lock(&g_sl.mu);
+	if (gen == g_sl.gen && g_sl.active && stats) {
+		int k = g_sl.completes++;
+		long long lt = sf.st_latch ? (long long)sf.st_latch(stats) : 0;
+		if (g_sl.nlat < SL_MAX_FRAMES)
+			g_sl.lat_ns[g_sl.nlat++] = lt;
+		if (!g_sl.use_rel && k >= 1 && k - 1 < g_sl.submitted && sf.st_prevrel) {
+			/* 没有 setBufferWithRelease（API < 36）：第 k 次完成时，第 k-1 帧的缓冲被释放 */
+			int bi = g_sl.sub_buf[k - 1];
+			int fd = sf.st_prevrel(stats, g_sl.sc);
+			if (g_sl.rel_fd[bi] >= 0)
+				close(g_sl.rel_fd[bi]);
+			g_sl.rel_fd[bi] = fd;
+			g_sl.busy[bi] = 0;
+			g_sl.releases++;
+			if (g_sl.np2r < SL_MAX_FRAMES)
+				g_sl.p2r_ns[g_sl.np2r++] = now - g_sl.sub_ns[k - 1];
+		}
+	}
+	pthread_mutex_unlock(&g_sl.mu);
+}
+
+static void sl_on_release(void *ctx, int fd)
+{
+	unsigned gen = (unsigned)((uintptr_t)ctx >> 16);
+	int fr = (int)((uintptr_t)ctx & 0xffff);
+	long long now = sl_now_ns();
+	int keep = 0;
+	pthread_mutex_lock(&g_sl.mu);
+	if (gen == g_sl.gen && g_sl.active && fr >= 0 && fr < g_sl.submitted) {
+		int bi = g_sl.sub_buf[fr];
+		if (g_sl.rel_fd[bi] >= 0)
+			close(g_sl.rel_fd[bi]);
+		g_sl.rel_fd[bi] = fd;
+		keep = 1;
+		g_sl.busy[bi] = 0;
+		g_sl.releases++;
+		if (g_sl.np2r < SL_MAX_FRAMES)
+			g_sl.p2r_ns[g_sl.np2r++] = now - g_sl.sub_ns[fr];
+	}
+	pthread_mutex_unlock(&g_sl.mu);
+	if (!keep && fd >= 0)
+		close(fd); /* 过期 / 收尾后才到的回调：fd 归我们，必须关 */
+}
+
+/* fence 的所有权：本函数收下并一定关掉它（调用方之后不能再 close）。
+ * AHardwareBuffer_lock 一旦走到 GraphicBuffer::lockAsync 就会把 fence 包进 unique_fd 自己关掉，
+ * 但提前失败的路径（usage 非法 / mapper 太旧 / 多层）不会碰它——所以 lock 的行为两种都有可能。
+ * 唯一在两种情况下都正好关一次的做法：自己先等 fence（poll POLLIN）、自己关，再用 -1 去 lock。 */
+#define SL_FENCE_WAIT_MS 500
+static int sl_fill(AHardwareBuffer *b, int fence, int frame)
+{
+	void *addr = NULL;
+	uint32_t y, x;
+	uint32_t color = 0xff000000u | (uint32_t)((frame * 5) & 0xff) | ((uint32_t)((frame * 3) & 0xff) << 8) | (0x80u << 16);
+	if (fence >= 0) {
+		struct pollfd pf;
+		pf.fd = fence;
+		pf.events = POLLIN;
+		pf.revents = 0;
+		(void)poll(&pf, 1, SL_FENCE_WAIT_MS);
+		close(fence);
+	}
+	if (a_lock(b, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &addr) != 0 || !addr)
+		return -1;
+	for (y = 0; y < (uint32_t)g_sl.h; y++) {
+		uint32_t *row = (uint32_t *)((char *)addr + (size_t)y * g_sl.stride * 4);
+		for (x = 0; x < (uint32_t)g_sl.w; x++)
+			row[x] = color + ((y & 64) ? 0x00101010u : 0);
+	}
+	a_unlock(b, NULL);
+	return 0;
+}
+
+/* 每个 vsync 调一次：有空闲缓冲就画 + 提交，再续订下一个 vsync；没空闲就记 skipped */
+static void sl_tick(void)
+{
+	int bi = -1, i, fence = -1, fr;
+	void *txn;
+	pthread_mutex_lock(&g_sl.mu);
+	if (!g_sl.active || g_sl.submitted >= g_sl.frames) {
+		pthread_mutex_unlock(&g_sl.mu);
+		return;
+	}
+	for (i = 0; i < SL_NBUF; i++)
+		if (!g_sl.busy[i]) {
+			bi = i;
+			break;
+		}
+	if (bi < 0) {
+		g_sl.skipped++;
+		pthread_mutex_unlock(&g_sl.mu);
+		return; /* 续订在 sl_on_vsync / sl_on_frame64 里做（Choreographer 回调只触发一次） */
+	}
+	g_sl.busy[bi] = 1;
+	fence = g_sl.rel_fd[bi];
+	g_sl.rel_fd[bi] = -1;
+	fr = g_sl.submitted;
+	pthread_mutex_unlock(&g_sl.mu);
+
+	if (sl_fill(g_sl.buf[bi], fence, fr) != 0) {
+		g_sl.fill_err++;
+		pthread_mutex_lock(&g_sl.mu);
+		g_sl.busy[bi] = 0;
+		pthread_mutex_unlock(&g_sl.mu);
+		return; /* fence 已在 sl_fill 里关掉 */
+	}
+	txn = sf.tx_create();
+	if (g_sl.mode == 1 && fr == 0 && sf.tx_setfr)
+		sf.tx_setfr(txn, g_sl.sc, 60.0f, 1 /* FIXED_SOURCE */);
+	pthread_mutex_lock(&g_sl.mu);
+	g_sl.sub_ns[fr] = sl_now_ns();
+	g_sl.sub_buf[fr] = bi;
+	g_sl.submitted = fr + 1;
+	g_sl.last_submit_ms = gp_now_ms();
+	pthread_mutex_unlock(&g_sl.mu);
+	if (g_sl.use_rel)
+		sf.tx_setbuf_rel(txn, g_sl.sc, g_sl.buf[bi], -1, (void *)(uintptr_t)(((uintptr_t)g_sl.gen << 16) | (unsigned)fr), sl_on_release);
+	else
+		sf.tx_setbuf(txn, g_sl.sc, g_sl.buf[bi], -1);
+	sf.tx_oncomplete(txn, (void *)(uintptr_t)((uintptr_t)g_sl.gen << 16), sl_on_complete);
+	sf.tx_apply(txn);
+	sf.tx_del(txn);
+}
+
+/* Choreographer 回调没法取消：上一遍（mode 0）超时 / 提交完后还排着的那一个回调会在下一遍（mode 1，同一个线程同一个 Choreographer）里触发。
+ * 回调的 arg 带上发起它的那一遍的 gen，gen 对不上就直接返回，不 tick、也不再续订，所以只会剩一条回调链 */
+static void sl_on_vsync(const void *data, void *arg)
+{
+	if ((unsigned)(uintptr_t)arg != g_sl.gen)
+		return;
+	if (g_sl.active) {
+		if (g_sl.nvs < SL_MAX_FRAMES && sf.cb_ft && data)
+			g_sl.vs_ns[g_sl.nvs++] = sf.cb_ft(data);
+		sl_tick();
+		if (g_sl.active && g_sl.submitted < g_sl.frames && sf.ch_postv)
+			sf.ch_postv(g_sl.choreo, sl_on_vsync, (void *)(uintptr_t)g_sl.gen);
+	}
+}
+
+static void sl_on_frame64(int64_t t, void *arg)
+{
+	if ((unsigned)(uintptr_t)arg != g_sl.gen)
+		return;
+	if (g_sl.active) {
+		if (g_sl.nvs < SL_MAX_FRAMES)
+			g_sl.vs_ns[g_sl.nvs++] = t;
+		sl_tick();
+		if (g_sl.active && g_sl.submitted < g_sl.frames && sf.ch_post64)
+			sf.ch_post64(g_sl.choreo, sl_on_frame64, (void *)(uintptr_t)g_sl.gen);
+	}
+}
+
+/* 统计 + 输出（不碰 Android 接口，host 测试可以直接喂合成数据） */
+struct sl_out {
+	int hz, p2r_n, over2x, pass60;
+	double lat50, lat95, lat99, p2r50, p2r99, eff_hz, vs_ms;
+	int nint;
+};
+
+static void sl_summarize(struct sl_state *s, struct sl_out *o)
+{
+	static long long tmp[SL_MAX_FRAMES];
+	int i, n = 0;
+	long long v;
+	memset(o, 0, sizeof(*o));
+	o->lat50 = o->lat95 = o->lat99 = o->p2r50 = o->p2r99 = o->eff_hz = o->vs_ms = -1;
+	for (i = 1; i < s->nvs; i++)
+		if (s->vs_ns[i] > s->vs_ns[i - 1])
+			tmp[n++] = s->vs_ns[i] - s->vs_ns[i - 1];
+	v = sl_pct(tmp, n, 50);
+	if (v > 0) {
+		o->vs_ms = (double)v / 1e6;
+		o->hz = (int)(1e9 / (double)v + 0.5);
+	}
+	n = 0;
+	for (i = 1; i < s->nlat; i++)
+		if (s->lat_ns[i] > 0 && s->lat_ns[i - 1] > 0 && s->lat_ns[i] > s->lat_ns[i - 1])
+			tmp[n++] = s->lat_ns[i] - s->lat_ns[i - 1];
+	o->nint = n;
+	for (i = 0; i < n; i++)
+		if (o->vs_ms > 0 && (double)tmp[i] / 1e6 > 2.0 * o->vs_ms)
+			o->over2x++;
+	v = sl_pct(tmp, n, 50);
+	if (v > 0) {
+		o->lat50 = (double)v / 1e6;
+		o->eff_hz = 1000.0 / o->lat50;
+	}
+	v = sl_pct(tmp, n, 95);
+	if (v > 0)
+		o->lat95 = (double)v / 1e6;
+	v = sl_pct(tmp, n, 99);
+	if (v > 0)
+		o->lat99 = (double)v / 1e6;
+	n = 0;
+	for (i = 0; i < s->np2r; i++)
+		if (s->p2r_ns[i] > 0)
+			tmp[n++] = s->p2r_ns[i];
+	o->p2r_n = n;
+	v = sl_pct(tmp, n, 50);
+	if (v > 0)
+		o->p2r50 = (double)v / 1e6;
+	v = sl_pct(tmp, n, 99);
+	if (v > 0)
+		o->p2r99 = (double)v / 1e6;
+	o->pass60 = o->lat95 > 0 && o->vs_ms > 0 && o->lat95 <= 2.0 * o->vs_ms;
+}
+
+static void sl_f1(char *out, size_t cap, double v)
+{
+	if (v < 0)
+		snprintf(out, cap, "na");
+	else
+		snprintf(out, cap, "%.1f", v);
+}
+
+static void sl_report(const char *mname, struct sl_state *s, const struct sl_out *o, const char *fr_ret, int fr_txn, int dur_ms)
+{
+	char id[32], a[16], b[16], c[16], d[16], e[16], f[16], g[16];
+	snprintf(id, sizeof(id), "surf.loop.%s", mname);
+	sl_f1(a, sizeof(a), o->lat50);
+	sl_f1(b, sizeof(b), o->lat95);
+	sl_f1(c, sizeof(c), o->lat99);
+	sl_f1(d, sizeof(d), o->p2r50);
+	sl_f1(e, sizeof(e), o->p2r99);
+	sl_f1(f, sizeof(f), o->eff_hz);
+	P("INFO", id, "hz=%d frames=%d submitted=%d completes=%d releases=%d latch_p50_ms=%s latch_p95_ms=%s latch_p99_ms=%s over2x=%d p2r_p50_ms=%s p2r_p99_ms=%s fr_ret=%s eff_hz=%s",
+	  o->hz, s->frames, s->submitted, s->completes, s->releases, a, b, c, o->over2x, d, e, fr_ret, f);
+	snprintf(g, sizeof(g), "%d", dur_ms);
+	P("INFO", id, "skipped=%d fill_err=%d pass60=%d relcb=%d fr_txn=%d dur_ms=%s intervals=%d", s->skipped, s->fill_err, o->pass60, s->use_rel, fr_txn, g, o->nint);
+}
+
+static void sl_dump_file(const char *mname, struct sl_state *s)
+{
+	char path[360];
+	FILE *fp;
+	int i;
+	if (!g_outdir[0])
+		return;
+	snprintf(path, sizeof(path), "%s/surf-loop-%s.txt", g_outdir, mname);
+	fp = fopen(path, "w");
+	if (!fp)
+		return;
+	fprintf(fp, "# i sub_ms latch_ms p2r_ms (相对第一次提交)\n");
+	for (i = 0; i < s->submitted && i < SL_MAX_FRAMES; i++) {
+		long long t0 = s->sub_ns[0];
+		fprintf(fp, "%d %.2f %.2f %.2f\n", i, (double)(s->sub_ns[i] - t0) / 1e6, i < s->nlat && s->lat_ns[i] > 0 ? (double)(s->lat_ns[i] - t0) / 1e6 : -1.0,
+			i < s->np2r ? (double)s->p2r_ns[i] / 1e6 : -1.0);
+	}
+	fclose(fp);
+}
+
+#define SL_NEED(field, name)                                                       \
+	do {                                                                       \
+		sf.field = dlsym(h, name);                                          \
+		if (!sf.field && !missing[0])                                       \
+			snprintf(missing, sizeof(missing), "%s", name);             \
+	} while (0)
+
+static void step_surf(void)
+{
+	const char *mname = g_sl_mode == 1 ? "fps60" : "default";
+	char missing[64] = "", fr_ret[16] = "na";
+	void *h, *window = NULL;
+	long long t0, dl, now;
+	int i, ok = 0, timeout = 0, usage_overlay = 1;
+	struct sl_out o;
+	const char *why = "";
+
+	if (!g_h_android || !g_h_nw)
+		gp_load_ahb();
+	h = g_h_android;
+	memset(&sf, 0, sizeof(sf));
+	if (!h) {
+		snprintf(missing, sizeof(missing), "libandroid.so");
+	} else {
+		SL_NEED(win_from, "ANativeWindow_fromSurface");
+		SL_NEED(win_rel, "ANativeWindow_release");
+		SL_NEED(sc_create, "ASurfaceControl_createFromWindow");
+		SL_NEED(sc_rel, "ASurfaceControl_release");
+		SL_NEED(tx_create, "ASurfaceTransaction_create");
+		SL_NEED(tx_del, "ASurfaceTransaction_delete");
+		SL_NEED(tx_apply, "ASurfaceTransaction_apply");
+		SL_NEED(tx_setbuf, "ASurfaceTransaction_setBuffer");
+		SL_NEED(tx_oncomplete, "ASurfaceTransaction_setOnComplete");
+		SL_NEED(st_latch, "ASurfaceTransactionStats_getLatchTime");
+		SL_NEED(st_prevrel, "ASurfaceTransactionStats_getPreviousReleaseFenceFd");
+		SL_NEED(ch_get, "AChoreographer_getInstance");
+		SL_NEED(lp_prepare, "ALooper_prepare");
+		SL_NEED(lp_poll, "ALooper_pollOnce");
+		sf.win_setfr = dlsym(h, "ANativeWindow_setFrameRate");
+		sf.tx_setfr = dlsym(h, "ASurfaceTransaction_setFrameRate");
+		sf.tx_setbuf_rel = dlsym(h, "ASurfaceTransaction_setBufferWithRelease");
+		sf.ch_postv = dlsym(h, "AChoreographer_postVsyncCallback");
+		sf.cb_ft = dlsym(h, "AChoreographerFrameCallbackData_getFrameTimeNanos");
+		sf.ch_post64 = dlsym(h, "AChoreographer_postFrameCallback64");
+		if (!(sf.ch_postv && sf.cb_ft) && !sf.ch_post64 && !missing[0])
+			snprintf(missing, sizeof(missing), "AChoreographer_post");
+	}
+	if (!missing[0] && !gp_have_ahb_core())
+		snprintf(missing, sizeof(missing), "AHardwareBuffer");
+	if (missing[0]) {
+		if (g_sl_mode == 1)
+			P("INFO", "surf.loop", "fps60=na reason_fps60=no_symbols missing=%s", missing);
+		else
+			P("SKIP", "surf.loop", "reason=no_symbols missing=%s", missing);
+		return;
+	}
+	if (!g_sl_surf || !g_sl_env) {
+		if (g_sl_mode == 1)
+			P("INFO", "surf.loop", "fps60=na reason_fps60=no_surface");
+		else
+			P("SKIP", "surf.loop", "reason=no_surface");
+		return;
+	}
+
+	pthread_mutex_lock(&g_sl.mu);
+	g_sl.gen++;
+	g_sl.active = 0;
+	g_sl.mode = g_sl_mode;
+	g_sl.frames = g_sl_frames;
+	g_sl.w = g_sl_w;
+	g_sl.h = g_sl_h;
+	g_sl.use_rel = sf.tx_setbuf_rel != NULL;
+	g_sl.submitted = g_sl.completes = g_sl.releases = g_sl.nvs = g_sl.nlat = g_sl.np2r = g_sl.skipped = g_sl.fill_err = 0;
+	for (i = 0; i < SL_NBUF; i++) {
+		g_sl.buf[i] = NULL;
+		g_sl.busy[i] = 0;
+		g_sl.rel_fd[i] = -1;
+	}
+	pthread_mutex_unlock(&g_sl.mu);
+
+	t0 = gp_now_ms();
+	dl = g_deadline < t0 + 12000 ? g_deadline : t0 + 12000;
+
+	window = sf.win_from(g_sl_env, g_sl_surf);
+	if (!window) {
+		if (g_sl_mode == 1)
+			P("INFO", "surf.loop", "fps60=na reason_fps60=no_window");
+		else
+			P("SKIP", "surf.loop", "reason=no_window");
+		return;
+	}
+	g_sl.sc = sf.sc_create(window, "gpuprobe-surf");
+	if (!g_sl.sc) {
+		sf.win_rel(window);
+		P(g_sl_mode == 1 ? "INFO" : "FAIL", "surf.loop", "%s", g_sl_mode == 1 ? "fps60=fail reason_fps60=no_surface_control" : "default=fail reason=no_surface_control");
+		return;
+	}
+	/* 3 块 CPU 绘制的 AHB（尺寸 = SurfaceView 像素大小）；带 overlay 位申请失败就去掉再试 */
+	for (i = 0; i < SL_NBUF; i++) {
+		AHardwareBuffer_Desc d;
+		int r;
+		memset(&d, 0, sizeof(d));
+		d.width = (uint32_t)g_sl_w;
+		d.height = (uint32_t)g_sl_h;
+		d.layers = 1;
+		d.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+		d.usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | (usage_overlay ? AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY : 0);
+		r = a_allocate(&d, &g_sl.buf[i]);
+		if (r != 0 && usage_overlay) {
+			usage_overlay = 0;
+			d.usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+			r = a_allocate(&d, &g_sl.buf[i]);
+		}
+		if (r != 0 || !g_sl.buf[i]) {
+			g_sl.buf[i] = NULL;
+			why = "alloc";
+			break;
+		}
+		if (i == 0) {
+			AHardwareBuffer_Desc d2;
+			a_describe(g_sl.buf[0], &d2);
+			g_sl.stride = d2.stride;
+		}
+	}
+	if (!*why) {
+		if (g_sl_mode == 1) {
+			if (sf.win_setfr)
+				snprintf(fr_ret, sizeof(fr_ret), "%d", (int)sf.win_setfr(window, 60.0f, 1 /* FIXED_SOURCE */));
+			else
+				snprintf(fr_ret, sizeof(fr_ret), "nosym");
+		}
+		sf.lp_prepare(1 /* ALOOPER_PREPARE_ALLOW_NON_CALLBACKS */);
+		g_sl.choreo = sf.ch_get();
+		if (!g_sl.choreo) {
+			why = "no_choreographer";
+		} else {
+			g_sl.active = 1;
+			if (sf.ch_postv && sf.cb_ft)
+				sf.ch_postv(g_sl.choreo, sl_on_vsync, (void *)(uintptr_t)g_sl.gen);
+			else
+				sf.ch_post64(g_sl.choreo, sl_on_frame64, (void *)(uintptr_t)g_sl.gen);
+			g_sl.last_submit_ms = gp_now_ms();
+			for (;;) {
+				now = gp_now_ms();
+				if (now > dl) {
+					timeout = 1;
+					break;
+				}
+				if (g_sl.submitted >= g_sl.frames && (g_sl.completes >= g_sl.submitted || now > g_sl.last_submit_ms + 1500))
+					break;
+				sf.lp_poll(100, NULL, NULL, NULL);
+			}
+		}
+	}
+	/* 收尾：先让回调失效，再释放（迟到的回调只关 fd） */
+	pthread_mutex_lock(&g_sl.mu);
+	g_sl.active = 0;
+	pthread_mutex_unlock(&g_sl.mu);
+	sl_summarize(&g_sl, &o);
+	ok = !*why && !timeout && g_sl.submitted >= g_sl.frames && g_sl.releases >= g_sl.submitted - SL_NBUF && g_sl.fill_err == 0;
+	if (!*why && timeout)
+		why = "timeout";
+	else if (!*why && g_sl.submitted < g_sl.frames)
+		why = "submit_short";
+	else if (!*why && g_sl.fill_err)
+		why = "fill";
+	else if (!*why && !ok)
+		why = "releases";
+	if (g_sl_mode == 1)
+		P("INFO", "surf.loop", "fps60=%s%s%s", ok ? "ok" : "fail", *why ? " reason_fps60=" : "", why);
+	else
+		P(ok ? "PASS" : "FAIL", "surf.loop", "default=%s%s%s", ok ? "ok" : "fail", *why ? " reason=" : "", why);
+	sl_report(mname, &g_sl, &o, fr_ret, g_sl_mode == 1 && sf.tx_setfr != NULL, (int)(gp_now_ms() - t0));
+	sl_dump_file(mname, &g_sl);
+	pthread_mutex_lock(&g_sl.mu);
+	for (i = 0; i < SL_NBUF; i++)
+		if (g_sl.rel_fd[i] >= 0) {
+			close(g_sl.rel_fd[i]);
+			g_sl.rel_fd[i] = -1;
+		}
+	pthread_mutex_unlock(&g_sl.mu);
+	if (!g_tripped_run) {
+		sf.sc_rel(g_sl.sc);
+		for (i = 0; i < SL_NBUF; i++)
+			if (g_sl.buf[i])
+				a_release(g_sl.buf[i]);
+		sf.win_rel(window);
+	}
+	g_sl.sc = NULL;
+	memset(g_sl.buf, 0, sizeof(g_sl.buf));
 }
 
 /* ------------------------------------------------------------------ */
@@ -1376,6 +2108,10 @@ JNIEXPORT jstring JNICALL Java_com_xycs_vmbench_GpuProbeNative_run(JNIEnv *env, 
 	g_outdir[0] = 0;
 	g_ahb = NULL;
 	g_data_fd = g_sv[0] = g_sv[1] = -1;
+	g_ahb_gpu = NULL;
+	g_gpu_fd = g_gpu_sv[0] = g_gpu_sv[1] = -1;
+	g_gpu_ok = 0;
+	g_gnfds = 0;
 	g_dmabuf_pass = 0;
 	g_tripped_run = 0;
 	g_nfds = 0;
@@ -1407,6 +2143,53 @@ JNIEXPORT jstring JNICALL Java_com_xycs_vmbench_GpuProbeNative_run(JNIEnv *env, 
 	g_len += (size_t)snprintf(g_buf + g_len, sizeof(g_buf) - g_len, "G0 done checks=%d pass=%d fail=%d skip=%d\n", g_pass + g_fail + g_skip, g_pass,
 				  g_fail, g_skip);
 	res = (*env)->NewStringUTF(env, g_buf); /* 纯 ASCII，合法 UTF-8 */
+	pthread_mutex_unlock(&g_mu);
+	return res;
+}
+
+/* surf.loop：由 GpuSurfActivity 的 SurfaceView 提供 Surface。调用线程必须是 Java 的普通工作线程（有自己的 ALooper）。
+ * mode 0 = 默认刷新率（主行 PASS/FAIL），mode 1 = 先 setFrameRate(60, FIXED_SOURCE)（INFO）。返回 G0 行，不含 G0 done。 */
+JNIEXPORT jstring JNICALL Java_com_xycs_vmbench_GpuProbeNative_surfLoop(JNIEnv *env, jclass cls, jobject surface, jint w, jint h, jint mode, jint frames,
+									  jint budgetMs, jstring outDir)
+{
+	const char *od = NULL;
+	jstring res;
+	(void)cls;
+	if (pthread_mutex_trylock(&g_mu) != 0)
+		return (*env)->NewStringUTF(env, "G0 FAIL surf.loop reason=busy\n");
+	g_len = 0;
+	g_buf[0] = 0;
+	g_trunc = g_pass = g_fail = g_skip = 0;
+	g_outdir[0] = 0;
+	g_tripped_run = 0;
+	g_w = w;
+	g_h = h;
+	g_sl_w = w < 64 ? 64 : (w > 4096 ? 4096 : w);
+	g_sl_h = h < 64 ? 64 : (h > 4096 ? 4096 : h);
+	g_sl_mode = mode == 1 ? 1 : 0;
+	g_sl_frames = frames < 30 ? 30 : (frames > SL_MAX_FRAMES ? SL_MAX_FRAMES : frames);
+	g_sl_env = env;
+	g_sl_surf = surface;
+	g_budget_ms = budgetMs < 2000 ? 12000 : (budgetMs > 14000 ? 14000 : budgetMs);
+	g_deadline = gp_now_ms() + g_budget_ms;
+	if (outDir)
+		od = (*env)->GetStringUTFChars(env, outDir, NULL);
+	if (od) {
+		snprintf(g_outdir, sizeof(g_outdir), "%s", od);
+		(*env)->ReleaseStringUTFChars(env, outDir, od);
+	}
+	if (g_tripped_ever) {
+		P("SKIP", "surf.loop", "reason=guard_tripped_earlier");
+	} else {
+		gp_guard_install();
+		gp_step("surf.loop", step_surf, 0);
+		gp_guard_remove();
+	}
+	g_sl_env = NULL;
+	g_sl_surf = NULL;
+	if (g_trunc)
+		g_len += (size_t)snprintf(g_buf + g_len, sizeof(g_buf) - g_len, "G0 INFO truncated lines=%d\n", g_trunc);
+	res = (*env)->NewStringUTF(env, g_buf);
 	pthread_mutex_unlock(&g_mu);
 	return res;
 }

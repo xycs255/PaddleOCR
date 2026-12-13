@@ -28,5 +28,12 @@
       <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
         android:value="在 App 里运行一台虚拟安卓手机（用户态内核是这个 App 的子进程），切到后台时保持运行" />
     </service>
+    <!-- GPU 直通 G0B：真实 ioctl 追踪放在独立进程（seccomp 过滤器装上卸不掉，崩了也只丢这一次）；只有本 App 能绑 -->
+    <service android:name=".GpuTraceService" android:process=":gputrace" android:exported="false" />
+    <!-- GPU 直通 G0B：出图环路要一个真的 Surface，全屏黑底几十秒，不进最近任务 -->
+    <activity android:name=".GpuSurfActivity" android:exported="false" android:excludeFromRecents="true"
+      android:screenOrientation="portrait" android:launchMode="singleTop"
+      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|density|fontScale|uiMode"
+      android:theme="@style/Theme.VmBench" />
   </application>
 </manifest>

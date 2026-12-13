@@ -12,14 +12,16 @@ import java.util.Map;
  * <p>输入是探针输出的行，格式 {@code G0 <PASS|FAIL|INFO|SKIP> <id> [key=value ...]}（行格式契约见 android/docs/gpu-passthrough.md
  * 第 14.7 节）；这里只按 id 和 key 查表，读不到的当「未知」，永远不抛异常、不递归、字符串操作有界。
  *
- * <p>范围只到 G0A：结论最多是 PASSTHROUGH_CANDIDATE，不等于过 G0 门槛（门槛还要 G0B 的真实 ioctl 追踪和出图循环）。
+ * <p>范围：只有 G0A 的行时结论最多是 PASSTHROUGH_CANDIDATE，不等于过 G0 门槛；有 {@code trace.real} 行（跑过 G0B）时 scope=G0B，
+ * 另外给 display（P1 / P2 / NONE / UNKNOWN）、g0b（PASS / PARTIAL / FAIL / NA）和 fwd（OK / NEEDS_RULES / BLOCKER / NA），
+ * 规则见 android/docs/gpu-passthrough.md 第 14.8.5、14.8.6 节。
  */
 final class GpuVerdict {
   private GpuVerdict() {}
 
   static final String NO_GO = "NO_GO", GFXSTREAM_ONLY = "GFXSTREAM_ONLY", CANDIDATE = "PASSTHROUGH_CANDIDATE", UNKNOWN = "UNKNOWN";
-  /** 一份输入最多看这么多行（探针自己的上限：子进程 260 行 + 进程内约 100 行 + Java 几行） */
-  static final int MAX_LINES = 600;
+  /** 一份输入最多看这么多行（探针自己的上限：G0A 子进程 260 行 + G0B 子进程 260 行 + 进程内约 120 行 + 追踪 80 行 + 出图 / 斜坡几十行 + Java 几行） */
+  static final int MAX_LINES = 1000;
   static final int MAX_LINE = 200;
 
   /** 一个 id 的合并记录：同 id 多行时状态取最差（FAIL > SKIP > PASS > INFO），key 合并（后面的覆盖前面的） */
@@ -48,8 +50,20 @@ final class GpuVerdict {
     /** OK / NO / UNKNOWN：AHardwareBuffer 的 dma-buf 能不能导入 kgsl（路线 H 的前提） */
     String routeH = "UNKNOWN";
     boolean complete = true;
+    /** G0A（只有 G0A 的行）或 G0B（出现了 trace.real 行） */
+    String scope = "G0A";
+    /** G0A 范围内是 unmeasured；G0B 范围内是 P1 / P2 / NONE / UNKNOWN */
+    String display = "unmeasured";
+    /** PASS / PARTIAL / FAIL / NA（NA = 没跑 G0B） */
+    String g0b = "NA";
+    /** 追踪给的转发初判：OK / NEEDS_RULES / BLOCKER / NA */
+    String fwd = "NA";
+    /** g0b 不是 PASS 时哪些门槛没达标（纯 ASCII 短词，进摘要用） */
+    final List<String> g0bMissing = new ArrayList<>();
     final List<String> failed = new ArrayList<>();
     final List<String> warnings = new ArrayList<>();
+    /** 只是记录、不算问题的说明（比如 kgsl 不支持对导入对象 CPU mmap，预期） */
+    final List<String> notes = new ArrayList<>();
   }
 
   private static int rank(String s) {
@@ -170,12 +184,18 @@ final class GpuVerdict {
   private static String missingEvidence(Rec open, Rec prop, Rec xperm, Rec mem, Rec ctx, Rec core) {
     if (open == null || !open.status.equals("PASS")) return "kgsl.open";
     // GPU_MODEL 读失败只是警告（老内核没有），所以这里看 devinfo=ok 而不是整行 PASS
-    if (prop == null || !prop.get("devinfo").equals("ok") || !prop.get("signal").isEmpty() || !prop.get("reason").isEmpty()) return "kgsl.prop";
+    if (prop == null || !prop.get("devinfo").equals("ok") || !sigOf(prop).isEmpty() || !prop.get("reason").isEmpty()) return "kgsl.prop";
     if (xperm == null || !xperm.status.equals("PASS")) return "kgsl.xperm";
     if (mem == null || !mem.status.equals("PASS")) return "kgsl.mem";
     if (ctx == null || !ctx.status.equals("PASS")) return "kgsl.ctx";
     if (core == null || !core.status.equals("PASS")) return "lib.core";
     return null;
+  }
+
+  /** 真正的信号名（SIGSYS / SIGSEGV…）；kgsl.sync 的 signal=<errno> 之类的键不是信号，返回空串 */
+  private static String sigOf(Rec r) {
+    String v = r.get("signal");
+    return v.startsWith("SIG") ? v : "";
   }
 
   private static boolean perm(String e) {
@@ -213,7 +233,7 @@ final class GpuVerdict {
 
     // 探路本身有没有跑完
     boolean done = m.containsKey("done");
-    for (String st : new String[] {"jni.stage", "exe.stage"}) {
+    for (String st : new String[] {"jni.stage", "exe.stage", "exe.g0b.stage", "trace.stage", "surf.stage"}) {
       Rec r = m.get(st);
       if (r == null) continue;
       if (r.fail() || r.status.equals("SKIP")) {
@@ -229,19 +249,22 @@ final class GpuVerdict {
     }
     for (Map.Entry<String, Rec> e : m.entrySet()) {
       Rec r = e.getValue();
-      String sig = r.get("signal");
+      String sig = sigOf(r);
       String id = e.getKey();
       if (!sig.isEmpty() && !(id.startsWith("kgsl.") && sig.equals("SIGSYS"))) {
         d.warnings.add(id + " 被信号 " + sig + (r.get("nr").isEmpty() ? "" : "（系统调用 " + r.get("nr") + "）") + " 终止");
-        if (id.startsWith("egl.") || id.startsWith("vk.") || id.startsWith("ahb.") || id.startsWith("asurf.") || id.startsWith("jni."))
-          d.warnings.add("进程内探针出过信号，建议重启 App 再测");
+        // 追踪（trace.* / ahb.egl_import）在 :gputrace 进程里跑，不用重启 App；出图环路（surf.*）在主进程里
+        boolean inMain = id.startsWith("egl.") || id.startsWith("vk.") || id.startsWith("asurf.") || id.startsWith("jni.") || id.startsWith("surf.")
+            || (id.startsWith("ahb.") && !id.equals("ahb.egl_import"));
+        if (inMain) d.warnings.add("进程内探针出过信号，建议重启 App 再测");
         d.complete = false;
       }
       if (r.get("reason").equals("timeout") && r.fail() && !id.endsWith(".stage")) {
         d.warnings.add(id + " 超时");
         d.complete = false;
       }
-      if (r.get("reason").equals("budget") || r.get("reason").equals("guard_tripped") || r.get("reason").equals("guard_tripped_earlier")) {
+      if (r.get("reason").equals("budget") || r.get("reason").equals("guard_tripped") || r.get("reason").equals("guard_tripped_earlier")
+          || r.get("reason").equals("prior_hang")) {
         d.warnings.add(id + " 没做（" + r.get("reason") + "）");
         d.complete = false;
       }
@@ -253,15 +276,15 @@ final class GpuVerdict {
     // ---- NO_GO ----
     if (page != null && page.fail()) {
       String pg = page.get("page");
-      if (!pg.isEmpty() && !pg.equals("4096") && page.get("signal").isEmpty() && page.get("reason").isEmpty())
+      if (!pg.isEmpty() && !pg.equals("4096") && sigOf(page).isEmpty() && page.get("reason").isEmpty())
         noGo(d, "env.page_" + pg.replaceAll("[^0-9]", ""), "手机内存页不是 4 KB（page=" + pg + "）");
-      else if (pg.isEmpty() && page.get("signal").isEmpty() && page.get("reason").isEmpty()) {
+      else if (pg.isEmpty() && sigOf(page).isEmpty() && page.get("reason").isEmpty()) {
         d.warnings.add("env.page 检查没出结果（" + (page.get("exit").isEmpty() ? "原因不明" : "exit=" + page.get("exit")) + "），页大小未确认");
         d.complete = false;
       }
     }
-    if (open != null && open.fail() && (!open.get("err").isEmpty() || open.get("signal").equals("SIGSYS"))) {
-      if (open.get("signal").equals("SIGSYS")) noGo(d, "kgsl.open_SIGSYS", "打开 /dev/kgsl-3d0 被系统调用过滤器拦下（SIGSYS）");
+    if (open != null && open.fail() && (!open.get("err").isEmpty() || sigOf(open).equals("SIGSYS"))) {
+      if (sigOf(open).equals("SIGSYS")) noGo(d, "kgsl.open_SIGSYS", "打开 /dev/kgsl-3d0 被系统调用过滤器拦下（SIGSYS）");
       else noGo(d, "kgsl.open_" + open.get("err"), "不能打开 /dev/kgsl-3d0：" + open.get("err"));
     }
     if (prop != null) {
@@ -279,7 +302,9 @@ final class GpuVerdict {
         d.warnings.add("ioctl 对无效参数返回了成功：" + xperm.get("unexpected_ok") + "（探针对它的假设不对，要人看）");
       if (xperm.get("denied").contains("(optional)")) d.warnings.add("可选 ioctl 被拒：" + xperm.get("denied"));
       if (!xperm.get("notty").isEmpty() && !xperm.get("notty").equals("none")) d.warnings.add("内核没实现这些 ioctl（ENOTTY）：" + xperm.get("notty"));
-      d.warnings.add("xperm 只覆盖了销毁 / 查询类 ioctl；提交（GPU_COMMAND）、申请（GPUOBJ_ALLOC）、同步对象创建的放行没测");
+      Rec tr0 = m.get("trace.real");
+      if (tr0 != null && num(tr0.get("kgsl_calls")) > 0) d.notes.add("提交（GPU_COMMAND）、申请（GPUOBJ_ALLOC）、同步对象创建的 SELinux 放行由追踪回答（有没有被拒看 trace.denied）");
+      else d.warnings.add("xperm 只覆盖了销毁 / 查询类 ioctl；提交（GPU_COMMAND）、申请（GPUOBJ_ALLOC）、同步对象创建的放行没测");
     }
     if (ctx != null && ctx.fail() && perm(ctx.get("err"))) noGo(d, "kgsl.ctx_" + ctx.get("err"), "建 GPU 上下文被拒：" + ctx.get("err"));
     if (mem != null && (perm(mem.get("alloc")) || perm(mem.get("map"))))
@@ -288,7 +313,7 @@ final class GpuVerdict {
     if (core != null && !core.get("unreadable").isEmpty() && !core.get("unreadable").equals("none"))
       noGo(d, "lib.core_unreadable_" + core.get("unreadable").replace(' ', '_'), "核心 GPU 库读不了：" + core.get("unreadable"));
     for (Map.Entry<String, Rec> e : m.entrySet()) {
-      if (e.getKey().startsWith("kgsl.") && e.getValue().fail() && e.getValue().get("signal").equals("SIGSYS"))
+      if (e.getKey().startsWith("kgsl.") && e.getValue().fail() && sigOf(e.getValue()).equals("SIGSYS"))
         noGo(d, e.getKey() + "_SIGSYS", e.getKey() + " 被系统调用过滤器拦下（SIGSYS，系统调用 " + e.getValue().get("nr") + "）");
     }
 
@@ -327,7 +352,7 @@ final class GpuVerdict {
         d.reason = "kgsl.ctx_" + ctx.get("err");
         d.reasonZh = "GPU 上下文建不了：" + ctx.get("err");
       } else if (ctx != null && ctx.fail() && ctx.get("err").isEmpty() && !ctx.get("destroy").isEmpty() && !ctx.get("destroy").equals("ok")
-          && ctx.get("signal").isEmpty() && ctx.get("reason").isEmpty()) {
+          && sigOf(ctx).isEmpty() && ctx.get("reason").isEmpty()) {
         d.gate = GFXSTREAM_ONLY;
         d.reason = "kgsl.ctx_destroy_" + ctx.get("destroy");
         d.reasonZh = "GPU 上下文销毁失败：" + ctx.get("destroy");
@@ -361,21 +386,153 @@ final class GpuVerdict {
     d.routeH = "UNKNOWN";
     if (ki != null) {
       String imp = ki.get("import");
-      boolean clean = ki.get("signal").isEmpty() && ki.get("reason").isEmpty() && ki.get("stage").isEmpty();
+      boolean clean = sigOf(ki).isEmpty() && ki.get("reason").isEmpty() && ki.get("stage").isEmpty();
       if (imp.equals("ok") && ki.get("info").equals("ok") && ki.get("free").equals("ok")) d.routeH = "OK";
       else if (clean && (imp.equals("EACCES") || imp.equals("EPERM") || imp.equals("EINVAL") || imp.equals("ENOTTY") || imp.equals("ENODEV"))) d.routeH = "NO";
-      if (imp.equals("ok") && (!ki.get("map").equals("ok") || ki.get("content").equals("0")))
+      // 勘误（doc 14.8.7）：导入对象经 kgsl fd 的 CPU mmap 永远 EINVAL（V10，预期）；只看 import / info / free，这条只是记录，不是警告
+      if (imp.equals("ok") && ki.get("info").equals("ok") && ki.get("free").equals("ok") && (!ki.get("map").isEmpty() && !ki.get("map").equals("ok")))
+        d.notes.add("kgsl 不支持对导入对象做 CPU mmap（预期，V10；map=" + ki.get("map") + "），内容对比留给 ahb.dmabuf 与 G4");
+      else if (imp.equals("ok") && (!ki.get("map").equals("ok") || ki.get("content").equals("0")))
         d.warnings.add("dma-buf 已导入 kgsl，但 CPU 侧映射 / 内容对比没过（map=" + ki.get("map") + " content=" + ki.get("content") + "），路线 H 不受影响，另行记录");
     }
+    g0bRules(m, d);
     Rec dm = m.get("ahb.dmabuf");
     if (dm != null && dm.fail() && dm.get("row_match").equals("0") && dm.get("fd0_dmabuf").equals("1"))
       d.warnings.add("图形缓冲导出的 dma-buf 内容对不上（可能是 UBWC / 平铺布局），布局存疑，不据此下结论");
   }
 
-  /** 一行判决（纯 ASCII）：G0 INFO verdict gate=… complete=0|1 scope=G0A routeH=… display=unmeasured reason=… */
+  private static long num(String s) {
+    if (s == null || s.isEmpty() || s.length() > 12) return -1;
+    try {
+      return Long.parseLong(s);
+    } catch (NumberFormatException e) {
+      return -1;
+    }
+  }
+
+  private static double dbl(String s) {
+    if (s == null || s.isEmpty() || s.length() > 16) return Double.NaN;
+    try {
+      return Double.parseDouble(s);
+    } catch (NumberFormatException e) {
+      return Double.NaN;
+    }
+  }
+
+  /** trace.denied.<n> 里这些 kgsl 号被拒就是 NO_GO（GL / Vulkan 必需）；可选的（性能计数器、校准时间戳、属性设置）只记录 */
+  private static boolean requiredCmd(String name) {
+    switch (name) {
+      case "GPU_COMMAND":
+      case "GPU_AUX_COMMAND":
+      case "SUBMIT_COMMANDS":
+      case "GPUOBJ_ALLOC":
+      case "GPUMEM_ALLOC_ID":
+      case "GPUOBJ_FREE":
+      case "GPUMEM_FREE_ID":
+      case "GPUOBJ_INFO":
+      case "GPUOBJ_IMPORT":
+      case "GPUOBJ_SYNC":
+      case "GPUOBJ_SET_INFO":
+      case "DRAWCTXT_CREATE":
+      case "DRAWCTXT_DESTROY":
+      case "GETPROPERTY":
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /** 窗口上下界：0x<hex>（二分得到的精确值）或 le_0x / ge_0x（二分起点就越界，只知道一侧）；"na" / 空 = 没测到，不算「已记录」 */
+  private static boolean boundOk(String v) {
+    return v != null && v.matches("(le_|ge_)?0x[0-9a-f]{1,16}");
+  }
+
+  private static boolean hexOk(String v) {
+    return v != null && v.matches("0x[0-9a-f]{1,16}");
+  }
+
+  /** G0B：出现 trace.real 行才是 G0B 范围；NO_GO / GFXSTREAM_ONLY 的新条件、display、g0b、fwd（doc 14.8.5 / 14.8.6） */
+  private static void g0bRules(Map<String, Rec> m, Decision d) {
+    Rec tr = m.get("trace.real");
+    if (tr == null) return;
+    d.scope = "G0B";
+    Rec tv = m.get("trace.verdict");
+    String fv = tv == null ? "" : tv.get("fwd");
+    d.fwd = fv.equals("OK") || fv.equals("NEEDS_RULES") || fv.equals("BLOCKER") ? fv : "NA";
+    boolean traced = tr.status.equals("PASS");
+
+    // 新增的 NO_GO：GL / VK 必需的号被 SELinux 拒（EACCES）。EPERM 不一定是 SELinux（驱动自己的逻辑也会给 EPERM，
+    // 例如对象 / 上下文状态不对），所以只记 note 要人看，不直接 NO_GO
+    for (Map.Entry<String, Rec> e : m.entrySet()) {
+      if (!e.getKey().startsWith("trace.denied.")) continue;
+      Rec r = e.getValue();
+      String name = r.get("cmd");
+      if (!requiredCmd(name)) continue;
+      if (r.get("err").equals("EACCES")) noGo(d, "trace.denied_" + name, "追踪里 " + name + " 被 SELinux 拒绝（" + r.get("err") + "）");
+      else if (r.get("err").equals("EPERM"))
+        d.notes.add("追踪里 " + name + " 返回 EPERM（不一定是 SELinux，也可能是驱动自己的状态检查）：要人工看，不据此判 NO_GO");
+    }
+    // 新增的 GFXSTREAM_ONLY：转发层无法转发的东西（kgsl fd 上的 MAP_USER_MEM 等）
+    if (d.fwd.equals("BLOCKER") && !d.gate.equals(NO_GO) && !d.gate.equals(GFXSTREAM_ONLY)) {
+      d.gate = GFXSTREAM_ONLY;
+      d.reason = "trace.verdict_BLOCKER";
+      d.reasonZh = "追踪发现转发层转发不了的东西（" + (tv.get("reason").isEmpty() ? "BLOCKER" : tv.get("reason")) + "）";
+    }
+
+    // display
+    Rec sl = m.get("surf.loop"), ei = m.get("ahb.egl_import");
+    boolean slOk = sl != null && sl.status.equals("PASS") && sl.get("default").equals("ok");
+    boolean slMeasured = sl != null && !sl.status.equals("SKIP") && !sl.get("default").isEmpty();
+    boolean eiOk = ei != null && ei.get("cpu").equals("ok");
+    boolean eiMeasured = ei != null && !ei.status.equals("SKIP") && !ei.get("cpu").isEmpty() && !ei.get("cpu").equals("na");
+    // 原因句只在「追踪真的跑成了（trace.real PASS）且出图环路测过」时才说「也跑了」；否则如实写没跑全，不让标题和明细互相打架
+    if (d.gate.equals(CANDIDATE)) {
+      if (traced && slMeasured)
+        d.reasonZh = "G0A 的项都通过，G0B 的追踪和出图循环也跑了（trace.unknown / trace.verdict 还要人工评审，不等于过门槛）";
+      else
+        d.reasonZh = "G0A 通过；G0B 没跑全（trace.real=" + tr.status + (tr.get("reason").isEmpty() ? "" : "/" + tr.get("reason")) + "，surf.loop=" + (sl == null ? "无" : sl.status + (sl.get("reason").isEmpty() ? "" : "/" + sl.get("reason"))) + "）";
+    }
+    if (slOk && d.routeH.equals("OK")) d.display = "P1";
+    else if (eiOk) d.display = "P2";
+    else if (((slMeasured && !slOk) || d.routeH.equals("NO")) && eiMeasured) d.display = "NONE";
+    else d.display = "UNKNOWN";
+
+    // g0b
+    if (!traced) {
+      d.g0b = "FAIL";
+      String why = tr.get("reason").isEmpty() ? (tr.status.equals("SKIP") ? "skipped" : "failed") : tr.get("reason");
+      d.g0bMissing.add("trace.real_" + why);
+      return;
+    }
+    List<String> miss = d.g0bMissing;
+    if (!(d.gate.equals(CANDIDATE) && d.complete)) miss.add(d.gate.equals(CANDIDATE) ? "incomplete" : "gate_" + d.gate);
+    if (num(tr.get("kgsl_calls")) < 100) miss.add("kgsl_calls<100");
+    // gl_gpucmd / vk_gpucmd 只数成功（ret >= 0）的 GPU_COMMAND；尝试数另有 trace.gpucmd gl_try / vk_try
+    if (num(tr.get("gl_gpucmd")) <= 0) miss.add("gl_gpucmd");
+    if (num(tr.get("vk_gpucmd")) <= 0) miss.add("vk_gpucmd");
+    // 两个绘制自己也得成功（readback 校验过），不能只看到过 GPU_COMMAND
+    Rec tgl = m.get("trace.gl"), tvk = m.get("trace.vk");
+    if (tgl == null || !tgl.status.equals("PASS") || !tgl.get("result").equals("ok")) miss.add("trace.gl");
+    if (tvk == null || !tvk.status.equals("PASS") || !tvk.get("result").equals("ok")) miss.add("trace.vk");
+    if (num(tr.get("events_dropped")) != 0) miss.add("events_dropped");
+    Rec svm = m.get("kgsl.svm");
+    if (svm == null || !svm.status.equals("PASS") || !svm.get("in_ok").equals("5/5") || num(svm.get("id_ok")) != 5) miss.add("kgsl.svm");
+    else if (!boundOk(svm.get("lo")) || !boundOk(svm.get("hi")) || !hexOk(svm.get("va64"))) miss.add("svm_bounds");
+    if (!slOk) miss.add("surf.loop");
+    Rec fw = m.get("trace.fwd");
+    if (fw == null || Double.isNaN(dbl(fw.get("est_p50_us"))) || Double.isNaN(dbl(fw.get("frame_est_ms")))) miss.add("trace.fwd");
+    d.g0b = miss.isEmpty() ? "PASS" : "PARTIAL";
+    if (fw != null && fw.get("review").equals("1"))
+      d.notes.add("转发开销估计超过门槛（est_p50 > 10 us 或 frame_est_ms > 4 ms，模型 v1 的系数是占位）：G2 开工前要先讨论");
+  }
+
+  /** 一行判决（纯 ASCII）：G0A 范围 G0 INFO verdict gate=… complete=0|1 scope=G0A routeH=… display=unmeasured reason=…；G0B 范围多 g0b= fwd= */
   static String verdictLine(Decision d) {
-    return "G0 INFO verdict gate=" + d.gate + " complete=" + (d.complete ? 1 : 0) + " scope=G0A routeH=" + d.routeH + " display=unmeasured reason="
-        + (d.reason.isEmpty() ? "none" : d.reason);
+    String why = d.reason.isEmpty() ? "none" : d.reason;
+    if (!d.scope.equals("G0B"))
+      return "G0 INFO verdict gate=" + d.gate + " complete=" + (d.complete ? 1 : 0) + " scope=G0A routeH=" + d.routeH + " display=unmeasured reason=" + why;
+    return "G0 INFO verdict gate=" + d.gate + " complete=" + (d.complete ? 1 : 0) + " scope=G0B routeH=" + d.routeH + " display=" + d.display + " g0b=" + d.g0b
+        + " fwd=" + d.fwd + " reason=" + why;
   }
 
   private static final String[][] ITEMS = {
@@ -391,41 +548,110 @@ final class GpuVerdict {
     {"egl.info", "EGL / GLES", "gl_version,renderer,es32"},
     {"vk.info", "Vulkan", "inst,dev,api"},
     {"asurf.api", "ASurfaceControl 接口", "createFromWindow,setBuffer,setBufferWithRelease"},
-    {"ahb.alloc", "图形缓冲分配", "w,h,stride,pitch_eq,overlay"},
+    // overlay 是旧版的键名（现在叫 overlay_usage_ok：带 COMPOSER_OVERLAY 用途位的申请成功了）；pitch_eq / stride 只是宽度按 64 像素对齐，不代表 UBWC
+    {"ahb.alloc", "图形缓冲分配", "variant,w,h,stride,pitch_eq,stride_mod64,overlay_usage_ok,overlay"},
     {"ahb.dmabuf", "图形缓冲导出 dma-buf", "fds,fd0_dmabuf,row_match,sync"},
     {"ahb.roundtrip", "图形缓冲往返", "same_desc,same_id,content"},
     {"ahb.kgsl_import", "dma-buf 导入 kgsl", "import,info,map,content,free"},
   };
 
-  /** 中文总结（弹窗用，≤ 3500 字） */
+  /** G0B 的项：第四个元素 1 = 跑过 G0B 就一定要列（没数据也写「没数据」），0 = 有才列 */
+  private static final String[][] ITEMS_G0B = {
+    {"ahb.alloc.gpu", "图形缓冲分配（无 CPU 位）", "w,h,stride,usage_ok,stride_mod64", "0"},
+    {"ahb.dmabuf.gpu", "无 CPU 位缓冲导出 dma-buf", "fds,num_ints,fd0_size,fd1_size", "0"},
+    {"ahb.kgsl_import.gpu", "无 CPU 位缓冲导入 kgsl", "import,info,free,gpuaddr_in_va,size", "0"},
+    {"kgsl.mem.matrix", "GPU 内存小矩阵", "ok,cpu_wb_4k,nocpu_ok", "0"},
+    {"kgsl.svm", "SVM 窗口", "in_ok,id_ok,lo,hi,va64,allocs,out_below,out_above,cross,unaligned,align4k,align64k,align1m,align2m,remap_same,remap_any", "1"},
+    {"kgsl.sync", "软件同步对象（fence）", "src_create,fence,signal,poll_p50_us,poll_p99_us,tl_create,tl_fence,tl_signal,tl_poll_p50_us,raced,denied", "1"},
+    {"kgsl.wait", "阻塞等待", "to1_p50_ms,to5_p50_ms,tv0,wake_p50_us", "0"},
+    {"heap.matrix", "dma-heap 节点", "nodes,alloc_ok,import_ok,shim_backend", "0"},
+    {"ahb.egl_import", "缓冲 → EGLImage → 纹理", "cpu,gpu,dmabuf_direct", "1"},
+    {"trace.real", "真实 ioctl 追踪", "proc,filt,kgsl_calls,total_calls,threads,dur_ms,events_dropped,gl_gpucmd,vk_gpucmd", "1"},
+    {"trace.gl", "追踪：GL 绘制", "result,ver,draws,readback", "1"},
+    {"trace.vk", "追踪：Vulkan 绘制", "result,ver,draws,readback,timeline", "1"},
+    {"trace.ahb", "追踪：缓冲采样", "result,readback,gpu", "0"},
+    {"trace.cost", "陷入单次开销", "trap_p50_ns,trap_p99_ns,svc_p50_ns,via", "0"},
+    {"trace.fwd", "转发开销估计（模型 v1，系数是占位；gate_proxy 不是通过线）", "est_p50_us,est_p99_us,basis,gate_proxy,frame_est_ms,frame_gate_proxy,review", "0"},
+    {"trace.verdict", "追踪初判（fwd=OK 是有条件的）", "fwd,unknown,denied,useaddr,heap_direct,map_user_mem,reason", "0"},
+    {"trace.gpucmd", "追踪：GPU_COMMAND 成功 / 尝试", "gl_ok,gl_try,vk_ok,vk_try", "0"},
+    {"trace.cover", "追踪没覆盖到的", "fwd_conditional,not_observed,slot_overflow,open_overflow,tslot_overflow,ring_n,dropped", "0"},
+    {"surf.loop", "出图环路（ASurfaceControl）", "default,fps60,reason,reason_fps60", "1"},
+    {"surf.loop.default", "出图：默认刷新率", "hz,frames,completes,releases,latch_p50_ms,latch_p95_ms,latch_p99_ms,over2x,p2r_p50_ms,p2r_p99_ms,eff_hz", "0"},
+    {"surf.loop.fps60", "出图：60 Hz 提示", "hz,frames,latch_p50_ms,latch_p95_ms,over2x,fr_ret,eff_hz,pass60", "0"},
+    {"mem.ramp", "内存斜坡", "peak_mb,freed,avail_recovered,killed,stop", "0"},
+  };
+
+  private static void item(StringBuilder b, Map<String, Rec> m, String id, String zh, String keys, boolean must, Decision d) {
+    Rec r = m.get(id);
+    if (r == null) {
+      if (must) b.append("？ ").append(zh).append("（没数据）\n");
+      return;
+    }
+    String st = r.status;
+    // 勘误 14.8.7：ahb.kgsl_import 只看 import / info / free；CPU 侧 mmap 不支持是预期，旧版日志里它被记成 FAIL 也不显示 ✗
+    if (id.equals("ahb.kgsl_import") && r.get("import").equals("ok") && r.get("info").equals("ok") && r.get("free").equals("ok")) st = "PASS";
+    b.append(st.equals("PASS") ? "✓ " : st.equals("FAIL") ? "✗ " : "· ").append(zh);
+    if (st.equals("SKIP")) b.append("（跳过）");
+    StringBuilder kv = new StringBuilder();
+    int n = 0;
+    for (String k : keys.split(",")) {
+      String v = r.kv.get(k);
+      if (v == null || n >= 16) continue;
+      kv.append(n++ == 0 ? "" : " ").append(k).append('=').append(v.length() > 40 ? v.substring(0, 40) + "…" : v);
+    }
+    for (String k : new String[] {"signal", "nr", "reason", "stage"}) {
+      String v = r.kv.get(k);
+      if (v != null && !keys.contains(k)) kv.append(kv.length() == 0 ? "" : " ").append(k).append('=').append(v);
+    }
+    if (kv.length() > 0) b.append("　").append(kv);
+    b.append('\n');
+  }
+
+  private static void unknownDenied(StringBuilder b, Map<String, Rec> m) {
+    int n = 0;
+    for (Map.Entry<String, Rec> e : m.entrySet()) {
+      String id = e.getKey();
+      if (!(id.startsWith("trace.unknown.") || id.startsWith("trace.denied."))) continue;
+      if (n++ >= 8) {
+        b.append("  …还有更多（看日志文件）\n");
+        break;
+      }
+      Rec r = e.getValue();
+      b.append("  ").append(id.startsWith("trace.unknown.") ? "未知 cmd：" : "被拒：").append(r.line.length() > 10 ? r.line.substring(r.line.indexOf(id) + id.length()).trim() : "").append('\n');
+    }
+  }
+
+  /** 中文总结（弹窗用；G0A ≤ 3500 字，G0B ≤ 6000 字） */
   static String summary(Map<String, Rec> m, Decision d, String deviceLine) {
     if (m == null) m = new LinkedHashMap<>();
+    boolean g0b = d.scope.equals("G0B");
     StringBuilder b = new StringBuilder();
-    b.append("GPU 直通 G0A 探路：").append(d.gate).append(d.complete ? "" : "（不完整）").append('\n');
+    b.append(g0b ? "GPU 直通 G0B 探路：" : "GPU 直通 G0A 探路：").append(d.gate).append(d.complete ? "" : "（不完整）").append('\n');
     if (!d.reasonZh.isEmpty()) b.append("原因：").append(d.reasonZh).append('\n');
-    b.append("路线 H（图形缓冲导入 GPU 驱动）：").append(d.routeH).append("　显示面：未测（G0B）\n");
-    b.append("G0A 通过只说明「读得到、申请得到」，不等于过 G0 门槛。\n\n");
-    for (String[] it : ITEMS) {
-      Rec r = m.get(it[0]);
-      if (r == null) {
-        b.append("？ ").append(it[1]).append("（没数据）\n");
-        continue;
-      }
-      b.append(r.status.equals("PASS") ? "✓ " : r.status.equals("FAIL") ? "✗ " : "· ").append(it[1]);
-      if (r.status.equals("SKIP")) b.append("（跳过）");
-      StringBuilder kv = new StringBuilder();
-      int n = 0;
-      for (String k : it[2].split(",")) {
-        String v = r.kv.get(k);
-        if (v == null || n >= 12) continue;
-        kv.append(n++ == 0 ? "" : " ").append(k).append('=').append(v.length() > 40 ? v.substring(0, 40) + "…" : v);
-      }
-      for (String k : new String[] {"signal", "nr", "reason", "stage"}) {
-        String v = r.kv.get(k);
-        if (v != null && !it[2].contains(k)) kv.append(kv.length() == 0 ? "" : " ").append(k).append('=').append(v);
-      }
-      if (kv.length() > 0) b.append("　").append(kv);
-      b.append('\n');
+    b.append("路线 H（图形缓冲导入 GPU 驱动）：").append(d.routeH);
+    if (g0b) {
+      String disp = d.display.equals("P1") ? "P1（缓冲直接交给宿主合成，出图环路通）"
+          : d.display.equals("P2") ? "P2（EGLImage 采样路线，P1 没成立）" : d.display.equals("NONE") ? "NONE（两条都不成立）" : "UNKNOWN（没测全）";
+      b.append("　显示面：").append(disp).append('\n');
+      b.append("G0 门槛（14.8.6 的硬项）：").append(d.g0b.equals("PASS") ? "PASS（只表示硬项满足，人工评审还没做）" : d.g0b);
+      if (!d.g0bMissing.isEmpty()) b.append("　没达标：").append(String.join(",", d.g0bMissing));
+      b.append("　转发初判：").append(d.fwd).append('\n');
+      b.append("trace.unknown / trace.verdict 要人工评审（fwd=OK 只表示出现过的 cmd 都有规则，perf_event_open / ion 私有语义追踪看不到）；转发开销数字是估计（系数是占位），不是验收数字。\n\n");
+    } else {
+      b.append("　显示面：未测（G0B）\n");
+      b.append("G0A 通过只说明「读得到、申请得到」，不等于过 G0 门槛。\n\n");
+    }
+    for (String[] it : ITEMS) item(b, m, it[0], it[1], it[2], true, d);
+    if (g0b) {
+      b.append("\n— G0B —\n");
+      for (String[] it : ITEMS_G0B) item(b, m, it[0], it[1], it[2], it[3].equals("1"), d);
+      StringBuilder ud = new StringBuilder();
+      unknownDenied(ud, m);
+      if (ud.length() > 0) b.append("追踪里要看的：\n").append(ud);
+    }
+    if (!d.notes.isEmpty()) {
+      b.append("\n记录：\n");
+      for (String w : d.notes) b.append("  · ").append(w).append('\n');
     }
     if (!d.warnings.isEmpty()) {
       b.append("\n注意：\n");
@@ -438,10 +664,12 @@ final class GpuVerdict {
         b.append("  - ").append(w).append('\n');
       }
     }
-    b.append("\n没做的（G0B）：真实 ioctl 追踪、出图循环、内存斜坡、fence、dma-heap、帧率提示。\n");
+    if (!g0b) b.append("\n没做的（G0B）：真实 ioctl 追踪、出图循环、内存斜坡、fence、dma-heap、帧率提示。\n");
+    else if (!m.containsKey("mem.ramp")) b.append("\n没跑内存斜坡（可选，要用户确认）。客户机侧的问题（A16 库加载、QTI mapper 句柄、帧率）不在 G0 里。\n");
     if (deviceLine != null && !deviceLine.isEmpty()) b.append(deviceLine).append('\n');
     String s = b.toString();
-    return s.length() > 3500 ? s.substring(0, 3490) + "\n…（略）\n" : s;
+    int cap = g0b ? 6000 : 3500;
+    return s.length() > cap ? s.substring(0, cap - 10) + "\n…（略）\n" : s;
   }
 
   /** 8 位十六进制（给 dev.build 里的 fp_hash 用） */

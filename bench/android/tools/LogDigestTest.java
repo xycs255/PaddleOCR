@@ -973,6 +973,131 @@ public final class LogDigestTest {
     ok(!g.section(3000).contains("旧版本"), "set 之后清掉旧版本标记");
   }
 
+
+  // ---------------------------------------------------------------- GPU 直通 G0B 探路（数据全是编的）
+
+  static final String[] GPU_G0B_FAKE = {
+    "G0 PASS exe.g0b.stage exit=0 ms=9000",
+    "G0 INFO kgsl.prop.g0b ok=7 err=0 va64=0x4000000000 va64_expected=1",
+    "G0 INFO kgsl.mem.matrix.4k_cpu wc=ok wb=ok uc=ok",
+    "G0 INFO kgsl.mem.matrix.2m_nocpu wc=ok wb=ok uc=ok",
+    "G0 PASS kgsl.mem.matrix ok=12/12 cpu_wb_4k=ok nocpu_ok=1",
+    "G0 PASS kgsl.svm in_ok=5/5 id_ok=5 lo=0x1000000000 hi=0x4000000000 va64=0x4000000000 bis_exact=11 allocs=60",
+    "G0 INFO kgsl.svm out_below=ENOMEM out_above=ENOMEM cross=ENOMEM unaligned=EINVAL len_mismatch=ERANGE partial=ENOMEM",
+    "G0 PASS kgsl.sync src_create=ok fence=ok signal=ok poll_p50_us=2.1 poll_p99_us=5.0 n=200 pre_signaled=0 poll_timeouts=0",
+    "G0 INFO kgsl.wait to1_p50_ms=1.1 to1_p99_ms=1.4 to5_p50_ms=5.1 to5_p99_ms=5.5 tv0=EBUSY wake_p50_us=60 n1=20 n5=20 nw=20",
+    "G0 INFO kgsl.wait.restart_a sa_restart=1 ret=EINTR elapsed_ms=20 handler=3 retimed=1",
+    "G0 INFO heap.matrix.dev_dma_heap_system open=ok alloc=ok mmap=ok sync=ok seek=ok import=ok info_va=in_256_512G cpumap=EINVAL free=ok",
+    "G0 INFO heap.matrix nodes=3 alloc_ok=2 import_ok=2 shim_backend=system",
+    "G0 INFO ahb.alloc.gpu w=1264 h=2780 stride=1280 usage_ok=1 stride_mod64=1",
+    "G0 PASS trace.stage via=msg ms=26000",
+    "G0 PASS trace.real proc=ok filt=ok kgsl_calls=420 total_calls=900 threads=5 dur_ms=22000 events_dropped=0 gl_gpucmd=30 vk_gpucmd=25",
+    "G0 PASS trace.gl result=ok ver=OpenGL_ES_3.2_FAKE draws=21 readback=ok csum=00ff00ff",
+    "G0 PASS ahb.egl_import cpu=ok gpu=ok",
+    "G0 INFO trace.type kgsl=420 dmabuf=30 sync=20 dmaheap=0 ion=0 binder=300 other=130",
+    "G0 INFO trace.cost trap_p50_ns=1500 trap_p99_ns=3200 svc_p50_ns=900 svc_p99_ns=2100 calib_n=2000 via=seccomp",
+    "G0 INFO trace.fwd est_p50_us=3.2 est_p99_us=6.1 model=v1 gate=ok iter_kgsl_p50=40 frame_est_ms=0.13 frame_gate=ok review=0",
+    "G0 INFO trace.verdict fwd=NEEDS_RULES unknown=1 denied=1 useaddr=0 heap_direct=0 map_user_mem=0 reason=unknown_cmd",
+    "G0 INFO trace.cmd.01 cmd=GPU_COMMAND cls=kgsl val=0xc040094a n=240 err=0 sz=64 dir=rw p50_us=3.1 p99_us=21.0 max_us=40.0 shape=ptr@8,24,40 fdout=none",
+    "G0 INFO trace.cmd.02 cmd=GPUOBJ_ALLOC cls=kgsl val=0xc0300945 n=60 err=2 sz=48 dir=rw p50_us=5.5 p99_us=18.0 max_us=33.0 shape=ptr@40 fdout=none",
+    "G0 INFO trace.cmd.03 cmd=UNK_09_99 cls=kgsl val=0xc0100999 n=2 err=0 sz=16 dir=rw p50_us=1.0 p99_us=2.0 max_us=2.0 shape=none fdout=none",
+    "G0 INFO trace.phase.gl_iter n=20 kgsl=800 ioctls=700 mmaps=3 kgsl_p50=40 kgsl_max=44 ms_p50=4.2",
+    "G0 INFO trace.phase.vk_iter n=20 kgsl=500 ioctls=480 mmaps=1 kgsl_p50=25 kgsl_max=30 ms_p50=3.0",
+    "G0 INFO trace.unknown.1 cmd=0xc0100999 type=0x09 nr=0x99 dir=rw size=16 n=2 ret=ok ptrs=none hex0=01020304",
+    "G0 INFO trace.denied.1 cmd=PERFCOUNTER_GET err=EPERM n=2",
+    "G0 INFO trace.field.1 cmd=GPU_COMMAND f=numcmds min=1 max=4 vals=1,2,4",
+    "G0 INFO trace.fdout.1 cmd=SYNCSOURCE_CREATE_FENCE off=@4 n=20",
+    "G0 INFO trace.mmap.kgsl n=40 len_min=4096 len_max=2097152 fixed=0 hint=40 in_svm=40 err=0 prot=rw",
+    "G0 INFO trace.open.1 path=/dev/kgsl-3d0 cls=kgsl n=3 err=0",
+    "G0 INFO trace.block n=2 max_ms=15.0 cmds=TIMELINE_WAIT:2 errs=ETIMEDOUT:1",
+    "G0 PASS surf.stage ms=14000",
+    "G0 PASS surf.loop default=ok",
+    "G0 INFO surf.loop fps60=ok",
+    "G0 INFO surf.loop.default hz=120 frames=300 submitted=300 completes=300 releases=297 latch_p50_ms=8.3 latch_p95_ms=8.6 latch_p99_ms=9.0 over2x=0 p2r_p50_ms=17.0 p2r_p99_ms=25.0 fr_ret=na eff_hz=120",
+    "G0 INFO surf.loop.fps60 hz=60 frames=300 latch_p50_ms=16.6 latch_p95_ms=16.9 over2x=0 fr_ret=0 eff_hz=60 pass60=1",
+    "G0 PASS mem.ramp peak_mb=256 freed=ok avail_recovered=1 killed=0 stop=limit ms=9000",
+  };
+
+  static String g0bRaw(String... extra) {
+    StringBuilder b = new StringBuilder();
+    for (String l : GPU_FAKE) {
+      if (l.startsWith("G0 INFO verdict") || l.startsWith("G0 done")) continue;
+      b.append(l).append('\n');
+    }
+    for (String l : GPU_G0B_FAKE) b.append(l).append('\n');
+    for (String l : extra) b.append(l).append('\n');
+    b.append("G0 INFO verdict gate=PASSTHROUGH_CANDIDATE complete=1 scope=G0B routeH=OK display=P1 g0b=PASS fwd=NEEDS_RULES reason=none\n");
+    b.append("G0 done checks=30 pass=29 fail=0 skip=0\n");
+    return b.toString();
+  }
+
+  static void gpuG0b() {
+    String s = gpuWith(g0bRaw()).section(LogDigest.GPU_BUDGET);
+    ok(s.startsWith("==GPU 直通探路==\n"), "G0B 段标题仍在最前");
+    String gl = s.split("\n")[1];
+    ok(gl.startsWith("GpuGate=PASSTHROUGH_CANDIDATE") && gl.contains("范围=G0B") && gl.contains("display=P1") && gl.contains("g0b=PASS") && gl.contains("fwd=NEEDS_RULES"), "GpuGate 行带范围 / display / g0b / fwd，实际 " + gl);
+    ok(s.contains("--G0B--") && s.indexOf("--G0B--") > s.indexOf("--节点--"), "G0B 块在节点块后面");
+    has(s, "系数是占位", "G0B 的读法写明估计是占位");
+    ok(!s.contains("未测（G0B）"), "跑过 G0B 读法里不再写「未测（G0B）」");
+    ok(s.length() <= LogDigest.GPU_BUDGET + 160, "G0B 段不超 GPU_BUDGET，实际 " + s.length());
+    String blk = s.substring(s.indexOf("--G0B--"));
+    // 压成一行一个的 ioctl 表
+    has(blk, "ioctl GPU_COMMAND n=240 p50=3.1us p99=21.0us sz=64", "ioctl 表一行一个（n / p50 / p99）");
+    has(blk, "ioctl GPUOBJ_ALLOC n=60 err=2 p50=5.5us", "出错的 cmd 带 err");
+    ok(!blk.contains("shape=") && !blk.contains("max_us="), "ioctl 表去掉 shape / max");
+    has(blk, "phase gl_iter n=20 kgsl_p50=40", "各阶段稳态 kgsl 调用数");
+    has(blk, "est_p50_us=3.2", "转发估计（对着 10 us 门槛）");
+    has(blk, "kgsl_calls=420", "追踪总览");
+    has(blk, "latch_p50_ms=8.3", "出图 latch p50");
+    has(blk, "latch_p99_ms=9.0", "出图 latch p99");
+    has(blk, "releases=297", "出图释放计数");
+    // 未知 / 被拒放最前
+    ok(blk.indexOf("trace.unknown.1") >= 0 && blk.indexOf("trace.unknown.1") < blk.indexOf("trace.real"), "unknown 在追踪总览前面");
+    ok(blk.indexOf("trace.denied.1") >= 0 && blk.indexOf("trace.denied.1") < blk.indexOf("trace.real"), "denied 在追踪总览前面");
+    ok(blk.indexOf("trace.verdict") > blk.indexOf("trace.real") && blk.indexOf("trace.verdict") < blk.indexOf("ioctl GPU_COMMAND"), "总览 → 初判 → ioctl 表");
+    // kgsl 块的 G0B 证据
+    String kg = s.substring(s.indexOf("--kgsl--"), s.indexOf("--库--"));
+    has(kg, "kgsl.svm in_ok=5/5", "svm 证据在 kgsl 块");
+    has(kg, "kgsl.sync src_create=ok", "sync 证据在 kgsl 块");
+    // 只有 G0A 的数据没有 G0B 块
+    String a = gpuWith(gpuRaw()).section(LogDigest.GPU_BUDGET);
+    ok(!a.contains("--G0B--") && a.contains("未测（G0B）"), "没跑过 G0B 就没有 G0B 块、读法照旧");
+    ok(a.length() <= 3000 + 160, "G0A 数据的段仍然不长，实际 " + a.length());
+    // 失败行永远排前
+    String f = gpuWith(g0bRaw("G0 FAIL trace.gl result=bad reason=timeout", "G0 SKIP surf.loop reason=no_surface")).section(LogDigest.GPU_BUDGET);
+    String fb = f.substring(f.indexOf("--G0B--"));
+    ok(fb.indexOf("FAIL trace.gl") >= 0 && fb.indexOf("FAIL trace.gl") < fb.indexOf("trace.unknown.1") && fb.indexOf("SKIP surf.loop") < fb.indexOf("trace.unknown.1"), "G0B 块里 FAIL / SKIP 在 unknown 前面");
+    // 预算紧：标题 + GpuGate 还在；失败行不丢
+    String t = gpuWith(g0bRaw("G0 FAIL trace.real proc=ok reason=watchdog")).section(1800);
+    ok(t.length() <= 1800 + 160, "section(1800) 不超 1960，实际 " + t.length());
+    ok(t.contains("FAIL trace.real proc=ok reason=watchdog") && t.contains("GpuGate="), "预算紧时 trace.real 的 FAIL 行还在");
+    // 清洗：追踪行里伪造的标题
+    String e = gpuWith(g0bRaw("G0 INFO trace.unknown.2 cmd==启动信息==x type=0x09", "G0 INFO trace.open.2 path=/dev/\u0001中文==x==")).section(LogDigest.GPU_BUDGET);
+    ok(count(e, "==启动信息==") == 0, "追踪行里的 ==启动信息== 被拆开");
+    for (String l : e.split("\n")) {
+      if (l.startsWith("==") && !l.equals("==GPU 直通探路==")) ok(false, "段里不该有别的 == 标题：" + l);
+      ok(l.length() <= 240, "单行 ≤ 240：" + l.length());
+    }
+    // 行数：G0B 一整份（约 1000 行）不崩
+    StringBuilder many = new StringBuilder(g0bRaw());
+    for (int i = 0; i < 1500; i++) many.append("G0 INFO trace.open.").append(i).append(" path=/dev/x").append(i).append(" cls=other n=1 err=0\n");
+    String big = gpuWith(many.toString()).section(LogDigest.GPU_BUDGET);
+    ok(big != null && big.length() <= LogDigest.GPU_BUDGET + 160, "1500 行追踪明细不崩且不超预算，实际 " + big.length());
+    // condense 单测
+    ok(LogDigest.Gpu.condense("trace.cmd.01", "INFO trace.cmd.01 cmd=X cls=dmabuf n=3 err=0 sz=8 p50_us=1.0 p99_us=2.0").equals("ioctl X(dmabuf) n=3 p50=1.0us p99=2.0us sz=8"), "condense 非 kgsl 类别带括号，实际 " + LogDigest.Gpu.condense("trace.cmd.01", "INFO trace.cmd.01 cmd=X cls=dmabuf n=3 err=0 sz=8 p50_us=1.0 p99_us=2.0"));
+    ok(LogDigest.Gpu.condense("trace.cmd.01", "garbage").equals("garbage"), "condense 没有 cmd= 原样");
+    ok(LogDigest.Gpu.condense("trace.phase.gl_first", "INFO trace.phase.gl_first n=1 kgsl=300 ioctls=290 mmaps=5 kgsl_p50=300 kgsl_max=300 ms_p50=120").startsWith("phase gl_first n=1 kgsl_p50=300"), "condense phase");
+    // 摘要整体顺序：G0B 段仍在启动信息前面，fit 之后还在
+    LogDigest.Gpu gp = gpuWith(g0bRaw());
+    String gps = gp.section(LogDigest.GPU_BUDGET);
+    int reserve = LogDigest.SMOOTH_BUDGET + LogDigest.GPU_BUDGET + 4000;
+    List<String> lines = new ArrayList<>();
+    for (int i = 0; i < 4000; i++) lines.add("12:00:" + String.format(Locale.ROOT, "%02d", i % 60) + " I boot: line " + i);
+    String d = LogDigest.insertTop(LogDigest.digest(lines, DEVICE, ERR, reserve), gps);
+    String fit = LogDigest.fit(d);
+    ok(fit.length() <= LogDigest.MAX_CHARS && fit.contains("--G0B--") && fit.indexOf("==GPU 直通探路==") < fit.indexOf("==启动信息=="), "G0B 段 fit 之后还在、在启动信息前面");
+  }
+
   static void gpuOrder() {
     LogDigest.Scene sc = new LogDigest.Scene();
     feedAll(sc, "==现场开始==", "==现场:vintf==", "VintfObject: No kernel entry found for kernel version 7.2.99", "==现场结束==");
@@ -1147,6 +1272,7 @@ public final class LogDigestTest {
     gpuSection();
     gpuOrder();
     gpuFull();
+    gpuG0b();
     sceneChatter();
     smooth();
     smoothRealistic();

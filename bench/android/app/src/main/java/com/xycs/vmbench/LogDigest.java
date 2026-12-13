@@ -1363,32 +1363,47 @@ public final class LogDigest {
   // ---------------------------------------------------------------- GPU 直通探路
 
   /** 摘要里「GPU 直通探路」一段给的字数（约）；VmEngine 把它算进给摘要留的余地 */
-  public static final int GPU_BUDGET = 3000;
+  public static final int GPU_BUDGET = 4600;
 
   /**
    * 「GPU 直通探路」：App 的「GPU 直通 G0 探路」（{@link GpuProbe}）收到的 G0 行，格式
    * <pre>G0 &lt;PASS|FAIL|INFO|SKIP&gt; &lt;id&gt; key=value ...</pre>
    * 探针输出的是别人的进程里读到的东西，所以每行先清洗（只留可见 ASCII、「==」拆开、≤ 200 字），不会冒充摘要标题。
-   * 分五块放：环境、kgsl、库、缓冲和 EGL、节点；每块失败 / 跳过的行放前面，字数不够时压缩的是后面的 INFO 行。
+   * 分六块放：环境、kgsl、库、缓冲和 EGL、节点，和 G0B 一块（真实 ioctl 追踪、出图环路、dma-heap、内存斜坡；没跑过 G0B 就没有这一块，
+   * 约 1600 字：未知 cmd / 被拒放最前，然后追踪总览和对着 10 us 门槛的转发开销估计、ioctl 表压成一行一个、各阶段稳态 kgsl 调用数、出图两遍的 latch 分位和释放计数）；
+   * 每块失败 / 跳过的行放前面，字数不够时压缩的是后面的 INFO 行。
    * 放在「画面流畅度」后面、「启动信息」前面。没测过返回 null（不放空标题）。收集和读取在不同线程，所以 synchronized。
    */
   public static final class Gpu {
     static final String[] LEGEND = {
       "读法：PASS=通过 FAIL=失败 INFO=只记录；未测（G0B）：真实 ioctl 追踪、出图循环、内存斜坡、fence。"
     };
-    private static final int MAX_LINES = 600;
+    /** 跑过 G0B 的读法：转发开销是估计（模型 v1，系数是占位），不是验收数字 */
+    static final String[] LEGEND_G0B = {
+      "读法：PASS=通过 FAIL=失败 INFO=只记录；G0B 的转发开销（est）是估计（model=v1，系数是占位），不是验收数字；trace.unknown / trace.verdict 要人工评审。"
+    };
+    private static final int MAX_LINES = 1000;
     /** 预算再紧，每块文字也至少给这么多字 */
     private static final int MIN_TAKE = 80;
     private static final int WRAP = 140;
     /** {标题, 上限}；块的顺序就是放进摘要的顺序 */
     private static final String[][] BLOCKS = {
-      {"环境", "600"}, {"kgsl", "1100"}, {"库", "600"}, {"缓冲和 EGL", "700"}, {"节点", "300"},
+      {"环境", "600"}, {"kgsl", "1300"}, {"库", "600"}, {"缓冲和 EGL", "700"}, {"节点", "300"}, {"G0B", "1700"},
     };
+    private static final int G0B_BLOCK = 5;
 
     private final ArrayList<String> lines = new ArrayList<>();
     /** 这份结果是什么时候测的（「yyyy-MM-dd HH:mm」，空 = 不知道）和是不是别的系统版本测的 */
     private String when = "";
     private boolean staleBuild;
+
+    /** 当前这份是不是跑过 G0B 的（有 trace.real 行） */
+    public synchronized boolean hasG0b() {
+      for (String l : lines) {
+        if (l.startsWith("G0 ") && l.contains(" trace.real")) return true;
+      }
+      return false;
+    }
 
     /** 记下结果的时间和是否来自别的系统版本（Build.FINGERPRINT 变了结论要重测）；每次 {@link #set} 会清掉 */
     public synchronized void setMeta(String time, boolean otherBuild) {
@@ -1422,10 +1437,24 @@ public final class LogDigest {
 
     /** 逐条明细的 id（量大、单条不要紧） */
     private static boolean isDetail(String id) {
-      return id.startsWith("kgsl.prop.") || id.startsWith("kgsl.xperm.") || id.equals("lib.file") || id.equals("sys.inventory");
+      return id.startsWith("kgsl.prop.") || id.startsWith("kgsl.xperm.") || id.equals("lib.file") || id.equals("sys.inventory")
+          || id.startsWith("kgsl.mem.matrix.") || id.startsWith("kgsl.wait.restart") || id.startsWith("heap.matrix.")
+          || id.startsWith("trace.field.") || id.startsWith("trace.fdout.") || id.startsWith("trace.mmap.") || id.startsWith("trace.open.")
+          || id.equals("trace.appfilter") || id.equals("trace.type") || id.equals("trace.block") || id.equals("trace.tbi") || id.equals("trace.stackfree");
+    }
+
+    /** G0B 里要人看的（最前）：追踪总览、对着门槛的转发开销、初判 */
+    private static boolean isTop(String id) {
+      return id.equals("trace.real") || id.equals("trace.cost") || id.equals("trace.fwd") || id.equals("trace.verdict") || id.equals("trace.stage");
+    }
+
+    /** 比总览还靠前：未知 cmd、被拒（SELinux 收窄的直接证据，才是要人看的） */
+    private static boolean isHot(String id) {
+      return id.startsWith("trace.unknown.") || id.startsWith("trace.denied.");
     }
 
     private static int blockOf(String id) {
+      if (id.startsWith("trace.") || id.startsWith("surf.") || id.startsWith("heap.") || id.startsWith("mem.ramp") || id.equals("surf.stage")) return G0B_BLOCK;
       if (id.startsWith("kgsl.")) return 1;
       if (id.equals("lib.props")) return 0;
       if (id.startsWith("lib.")) return 2;
@@ -1460,13 +1489,65 @@ public final class LogDigest {
       return out.toString();
     }
 
+    private static String tok(String line, String key) {
+      String p = key + "=";
+      int at = line.indexOf(" " + p);
+      if (at < 0) return "";
+      int from = at + 1 + p.length(), to = line.indexOf(' ', from);
+      return to < 0 ? line.substring(from) : line.substring(from, to);
+    }
+
+    /** 「<数>」+ 单位；空 = 没有这个键（不输出） */
+    private static String withUnit(String v, String unit) {
+      return v.isEmpty() ? "" : v + unit;
+    }
+
+    /**
+     * trace.cmd.NN（一个 cmd 一行 12 个键）压成一行一个：{@code ioctl GPU_COMMAND n=240 p50=3.1us p99=21us err=0 sz=64}；
+     * trace.phase.<名> 压成 {@code phase gl_iter n=20 kgsl_p50=123 max=130 ms_p50=4.2}。别的行原样（去掉 "G0 " 由调用方做）。
+     */
+    static String condense(String id, String body) {
+      try {
+        if (id.startsWith("trace.cmd.")) {
+          String cmd = tok(body, "cmd"), cls = tok(body, "cls");
+          if (cmd.isEmpty()) return body;
+          StringBuilder b = new StringBuilder("ioctl ").append(cmd);
+          if (!cls.isEmpty() && !cls.equals("kgsl")) b.append('(').append(cls).append(')');
+          b.append(" n=").append(tok(body, "n"));
+          String e = tok(body, "err");
+          if (!e.isEmpty() && !e.equals("0")) b.append(" err=").append(e);
+          b.append(" p50=").append(withUnit(tok(body, "p50_us"), "us")).append(" p99=").append(withUnit(tok(body, "p99_us"), "us"));
+          String sz = tok(body, "sz");
+          if (!sz.isEmpty()) b.append(" sz=").append(sz);
+          return b.toString();
+        }
+        if (id.startsWith("trace.phase.")) {
+          StringBuilder b = new StringBuilder("phase ").append(id.substring("trace.phase.".length())).append(" n=").append(tok(body, "n"));
+          String v = tok(body, "kgsl_p50");
+          if (!v.isEmpty()) b.append(" kgsl_p50=").append(v);
+          v = tok(body, "kgsl_max");
+          if (!v.isEmpty()) b.append(" max=").append(v);
+          v = tok(body, "ms_p50");
+          if (!v.isEmpty()) b.append(" ms_p50=").append(v);
+          return b.toString();
+        }
+      } catch (RuntimeException e) {
+        // 压不了就原样
+      }
+      return body;
+    }
+
     /** 摘要里的「GPU 直通探路」一段（budget 字左右）；没数据返回 null */
     public synchronized String section(int budget) {
       if (lines.isEmpty()) return null;
       String verdict = null;
-      StringBuilder[] bad = new StringBuilder[BLOCKS.length], rest = new StringBuilder[BLOCKS.length], detail = new StringBuilder[BLOCKS.length];
+      boolean g0bRan = false;
+      StringBuilder[] bad = new StringBuilder[BLOCKS.length], hot = new StringBuilder[BLOCKS.length], top = new StringBuilder[BLOCKS.length],
+          rest = new StringBuilder[BLOCKS.length], detail = new StringBuilder[BLOCKS.length];
       for (int i = 0; i < BLOCKS.length; i++) {
         bad[i] = new StringBuilder();
+        hot[i] = new StringBuilder();
+        top[i] = new StringBuilder();
         rest[i] = new StringBuilder();
         detail[i] = new StringBuilder();
       }
@@ -1483,13 +1564,19 @@ public final class LogDigest {
           continue;
         }
         int b = blockOf(t[2]);
+        if (b == G0B_BLOCK) g0bRan = true;
+        if (t[2].equals("trace.real")) g0bRan = true;
         boolean worse = t[1].equals("FAIL") || t[1].equals("SKIP");
-        // 顺序：失败 / 跳过 > 每项的结论行（kgsl.mem 的 INFO 也在这）> 逐条明细（kgsl.prop.<名>、kgsl.xperm.<n>、lib.file、sys.inventory）；
+        // 顺序：失败 / 跳过 > （G0B 块：未知 cmd、被拒、追踪总览和转发估计放最前）> 每项的结论行（kgsl.mem 的 INFO 也在这）>
+        // 逐条明细（kgsl.prop.<名>、kgsl.xperm.<n>、lib.file、sys.inventory、trace.field 等）；
         // 字数不够时 fitLines 丢后面的，所以丢的是明细，不是 svm_identity 这类要紧的证据
-        (worse ? bad[b] : isDetail(t[2]) ? detail[b] : rest[b]).append(l.substring(3)).append('\n');
+        String body = l.substring(3);
+        if (b == G0B_BLOCK && !worse && !isTop(t[2]) && !isHot(t[2]) && !isDetail(t[2])) body = condense(t[2], body);
+        (worse ? bad[b] : b == G0B_BLOCK && isHot(t[2]) ? hot[b] : b == G0B_BLOCK && isTop(t[2]) ? top[b] : isDetail(t[2]) ? detail[b] : rest[b])
+            .append(body).append('\n');
       }
       StringBuilder out = new StringBuilder("==GPU 直通探路==\n");
-      String gate = "未知", scope = "G0A", why = "", route = "", complete = "";
+      String gate = "未知", scope = "G0A", why = "", route = "", complete = "", display = "", g0bv = "", fwd = "";
       if (verdict != null) {
         for (String tok : verdict.split(" ")) {
           int eq = tok.indexOf('=');
@@ -1500,6 +1587,9 @@ public final class LogDigest {
           else if (k.equals("reason")) why = v.length() > 100 ? v.substring(0, 100) : v;
           else if (k.equals("routeH")) route = v;
           else if (k.equals("complete")) complete = v;
+          else if (k.equals("display")) display = v;
+          else if (k.equals("g0b")) g0bv = v;
+          else if (k.equals("fwd")) fwd = v;
         }
       }
       int paren = gate.indexOf('(');
@@ -1514,12 +1604,18 @@ public final class LogDigest {
       if (staleBuild) out.append(" 旧版本（系统版本变了，结论过期，要重测）");
       if (!why.isEmpty()) out.append(" 原因=").append(why);
       if (!route.isEmpty()) out.append(" routeH=").append(route);
+      if (scope.equals("G0B")) {  // G0B 的判决行才有这三个；G0A 的 display 恒为 unmeasured，不显示
+        if (!display.isEmpty()) out.append(" display=").append(display);
+        if (!g0bv.isEmpty()) out.append(" g0b=").append(g0bv);
+        if (!fwd.isEmpty()) out.append(" fwd=").append(fwd);
+      }
       out.append('\n');
-      for (String l : LEGEND) out.append(l).append('\n');
+      for (String l : g0bRan ? LEGEND_G0B : LEGEND) out.append(l).append('\n');
 
       List<Smooth.Part> parts = new ArrayList<>();
       for (int i = 0; i < BLOCKS.length; i++) {
-        String text = (bad[i].toString() + rest[i] + detail[i]).trim();
+        if (i == G0B_BLOCK && !g0bRan) continue;  // 没跑过 G0B 就没有这一块（不放「没有」占字数）
+        String text = (bad[i].toString() + hot[i] + top[i] + rest[i] + detail[i]).trim();
         parts.add(new Smooth.Part("--" + BLOCKS[i][0] + "--\n", text.isEmpty() ? "（没有）" : wrapSpaces(text), Integer.parseInt(BLOCKS[i][1]), "H"));
       }
       int fixed = out.length();

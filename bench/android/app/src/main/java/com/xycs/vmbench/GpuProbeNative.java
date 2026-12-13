@@ -41,4 +41,12 @@ final class GpuProbeNative {
    * 返回 1 = 本进程里守卫触发过：调用 {@link #run} 的线程不要退出（退出时 bionic 的 EGL TLS 析构会在可能已坏的驱动上再跑一遍）。
    */
   static native int guardOff();
+
+  /**
+   * G0B 的 surf.loop：在 {@link GpuSurfActivity} 给的 Surface 上用 ASurfaceControl 轮换 3 块图形缓冲，逐 vsync 提交 {@code frames} 帧。
+   * mode 0 = 默认刷新率（主行 PASS/FAIL）；mode 1 = 先 setFrameRate(60)（INFO）。budgetMs 原生夹到 [2000, 14000]。
+   * 调用线程必须是 Java 的普通工作线程（内部 ALooper_prepare），Surface 必须已就绪且 Activity 在前台。返回 G0 行（不含 G0 done）；
+   * 缺系统符号时是 SKIP surf.loop reason=no_symbols。永不抛 Java 异常；守卫触发过（{@link #guardOff} 返回 1）时调用线程别退出。
+   */
+  static native String surfLoop(android.view.Surface surface, int w, int h, int mode, int frames, int budgetMs, String outDir);
 }

@@ -428,6 +428,10 @@ private fun DevCard() {
       dividerInset = 68.dp, minHeight = 60.dp, enabled = !e.m1Busy && !e.gpuBusy, onClick = { e.c0Run() },
     )
     ListRow(
+      "GPU 直通 G0B", if (e.gpuBusy) (if (e.gpuRunG0b) "测着……约 1 到 2 分钟" else "G0 探路在跑（约 20 秒）……") else "真实 GL / Vulkan 的 ioctl 追踪和出图环路，会弹全屏测试画面，结果进诊断摘要",
+      leading = { dev(Ic.Chip) }, chevron = true, dividerInset = 68.dp, minHeight = 60.dp, enabled = e.gpuBlocked() == null, onClick = { confirmGpuG0b() },
+    )
+    ListRow(
       "更多开发者选项", "同址测试、渲染方式、附加内核参数", leading = { dev(Ic.Code) }, chevron = true,
       dividerInset = 68.dp, minHeight = 60.dp, divider = false, onClick = { AppState.go(Route.Developer) },
     )

@@ -60,6 +60,19 @@ val buildGpuprobe =
     commandLine(ndkClang(29), "-O2", "-Wall", "-Wextra", "-shared", "-fPIC", "-fvisibility=hidden", "-s", "-o", out.path, src.path, "-llog", "-ldl")
   }
 
+val buildGputrace =
+  tasks.register<Exec>("buildGputrace") {
+    val src = rootProject.file("../native/gputrace_jni.c")
+    val core = rootProject.file("../native/gputrace_core.h")
+    val hdr = rootProject.file("../native/kgsl_uapi_min.h")
+    val out = jniOut.get().file("arm64-v8a/libgputrace.so").asFile
+    onlyIf { src.exists() }
+    inputs.files(src, core, hdr)
+    outputs.file(out)
+    doFirst { out.parentFile.mkdirs() }
+    commandLine(ndkClang(29), "-O2", "-Wall", "-Wextra", "-shared", "-fPIC", "-fvisibility=hidden", "-s", "-o", out.path, src.path, "-llog", "-ldl")
+  }
+
 android {
   namespace = "com.xycs.vmbench"
   compileSdk = 36
@@ -69,8 +82,8 @@ android {
     applicationId = "com.xycs.vmbench"
     minSdk = 23
     targetSdk = 36
-    versionCode = 113
-    versionName = "113"
+    versionCode = 114
+    versionName = "114"
     ndk { abiFilters += "arm64-v8a" }
   }
 
@@ -108,4 +121,4 @@ dependencies {
   testImplementation("org.robolectric:robolectric:4.16.1")
 }
 
-tasks.named("preBuild") { dependsOn(buildVmbench, buildKgslprobe, buildGpuprobe) }
+tasks.named("preBuild") { dependsOn(buildVmbench, buildKgslprobe, buildGpuprobe, buildGputrace) }

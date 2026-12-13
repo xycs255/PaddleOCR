@@ -141,6 +141,10 @@ public final class VmEngine {
   public volatile boolean importing, ksuBusy, perfBusy, benchBusy, m1Busy;
   /** 「GPU 直通 G0 探路」在跑着（不开虚拟机，只读手机 GPU 驱动） */
   public volatile boolean gpuBusy;
+  /** 正在跑的探路是不是 G0B（给界面选「约 20 秒 / 约 1 到 2 分钟」；gpuBusy 为 false 时无意义） */
+  public volatile boolean gpuRunG0b;
+  /** G0B 里「同时跑内存斜坡」：默认关，只在这次运行里有效（不存盘，重开 App 就回到关），打开前要在界面上确认 */
+  public volatile boolean gpuRamp;
   /** 「Settings 复现并抓崩溃」在虚拟机里跑着 */
   public volatile boolean sceneBusy;
   /** 「测流畅度」在跑着（脚本在虚拟机里、App 在合成手势） */
@@ -2917,22 +2921,38 @@ public final class VmEngine {
   }
 
   public void gpuProbeRun() {
+    gpuProbeRun(false);
+  }
+
+  /** 界面上的「同时跑内存斜坡」开关（只管这次运行，默认关）；改了就让界面重画 */
+  public void setGpuRamp(boolean on) {
+    gpuRamp = on;
+    changed();
+  }
+
+  /** g0b = 在 G0A 之后接着跑 G0B（真实 ioctl 追踪 + 出图环路，会弹全屏测试画面；斜坡看 {@link #gpuRamp}） */
+  public void gpuProbeRun(boolean g0b) {
     String blocked = gpuBlocked();
     if (blocked != null) {
       toast(blocked);
       return;
     }
+    gpuRunG0b = g0b;
     gpuBusy = true;
+    final boolean ramp = g0b && gpuRamp;
     changed();
-    post("GPU 直通 G0A 探路：约 20 秒，这期间别操作");
+    final String what = g0b ? "GPU 直通 G0B 探路" : "GPU 直通 G0A 探路";
+    post(what + (g0b ? "：约 1 到 2 分钟，中间会弹全屏测试画面，这期间别操作" : "：约 20 秒，这期间别操作"));
     new Thread(() -> {
       GpuProbe.Result r = null;
       try {
-        r = new GpuProbe(ctx, deviceLine()).run(this::post);
+        r = new GpuProbe(ctx, deviceLine()).run(this::post, g0b, ramp);
       } catch (Throwable t) {
         post("GPU 探路出错：" + t);
       }
-      if (r != null && !"ERROR".equals(r.gate)) {  // 出错的结果不覆盖已有的好结果
+      if (!g0b) gpuSection();  // 先把最近一份存盘的结果读进来（只读一次），下面才知道里面有没有 G0B
+      // 出错的结果不覆盖已有的好结果；只跑 G0A 的结果也不顶掉摘要里已有的 G0B（G0B 含 G0A 的全部检查；原始文件 logs/gpu-probe-*.txt 两份都留）
+      if (r != null && !"ERROR".equals(r.gate) && (g0b || !gpu.hasG0b())) {
         gpu.set(r.raw);
         gpu.setMeta(stamp(System.currentTimeMillis()), false);
         gpuLoaded = true;
@@ -2941,7 +2961,7 @@ public final class VmEngine {
       changed();
       if (r != null) {
         post("GPU 探路结果：" + r.gate);  // 只发一行结论，几百行原始输出不灌进虚拟机控制台缓冲
-        result("GPU 直通 G0A 探路", r.summary + (r.file != null ? "\n\n日志：" + r.file.getName() : ""));
+        result(what, r.summary + (r.file != null ? "\n\n日志：" + r.file.getName() : ""));
       }
     }, "gpu-probe").start();
   }
@@ -2955,7 +2975,7 @@ public final class VmEngine {
         if (fs != null && fs.length > 0) {
           Arrays.sort(fs, (a, b) -> b.getName().compareTo(a.getName()));
           File f = fs[0];
-          if (f.length() <= 64 * 1024 && System.currentTimeMillis() - f.lastModified() < 7L * 24 * 3600 * 1000) {
+          if (f.length() <= 160 * 1024 && System.currentTimeMillis() - f.lastModified() < 7L * 24 * 3600 * 1000) {
             byte[] buf = new byte[(int) f.length()];
             try (InputStream in = new java.io.FileInputStream(f)) {
               int n = 0, k;

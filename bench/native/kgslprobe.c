@@ -5,15 +5,22 @@
  * 所以它在手机上测出来的「kgsl 能不能用 / 厂商库读不读得到」= 将来 UML 能做到的。
  * 详见 android/docs/gpu-passthrough.md 第 14 节（行格式契约在 14.7）。
  *
- * 用法：libkgslprobe.so [maps文件路径|-] [总预算毫秒，默认 25000，上限 40000]
+ * 用法：libkgslprobe.so [maps文件路径|-] [总预算毫秒] [--g0b | --only=ramp [--ramp-mib=N]]
+ *   无 flag：G0A 的全部检查（env.page ... sys.inventory），预算默认 25000，上限 40000。
+ *   --g0b：只跑 G0B 新检查（不重复 G0A）：kgsl.open（作门闸）-> kgsl.prop.g0b -> kgsl.xperm.cal -> kgsl.ctx.vk ->
+ *          kgsl.mem.matrix -> kgsl.svm -> kgsl.sync -> kgsl.wait -> heap.matrix；预算默认 38000。maps 参数此时不用（传 -）。
+ *   --only=ramp --ramp-mib=N：只跑 mem.ramp（GPU 内存斜坡，用户确认后才由 App 起；N 会再被夹到 min(512, MemTotal*3%) 且 >=128）；预算默认 20000。
  * 输出（stdout，纯 ASCII，<=16 KiB、<=260 行、单行 <=200 字节，超限丢弃并报 truncated）：
  *     G0 <PASS|FAIL|INFO|SKIP> <id> [key=value ...]
  *     G0 done checks=<n> pass=<p> fail=<f> skip=<s>
  *
  * 安全（G0A 的硬性要求，不是建议）：
- *   - kgsl 的写类操作总共只有：一次 4 KB GPUMEM_ALLOC_ID（+mmap/munmap/FREE_ID）、
+ *   - G0A 的 kgsl 写类操作总共只有：一次 4 KB GPUMEM_ALLOC_ID（+mmap/munmap/FREE_ID）、
  *     一次 GL 类型 DRAWCTXT_CREATE（+DESTROY）。其余全是只读 GETPROPERTY，和对「必然被处理函数
  *     拒绝」的参数发的放行探测（kgsl.xperm）。
+ *   - G0B 另加（仍然不提交任何 GPU 命令）：GPUMEM_ALLOC_ID 矩阵 / SVM 探测（<=84 次小申请）、VK 类型 DRAWCTXT、
+ *     GPUOBJ_IMPORT（dma-heap 缓冲）、READ_CALIBRATED_TIMESTAMPS(count=0)，以及只在 kgsl.sync / kgsl.wait 里
+ *     经 permit 放行的 SYNCSOURCE_* / TIMELINE_* 软件同步对象；mem.ramp 单独一次调用。
  *   - 不发 GPU_COMMAND / GPU_AUX_COMMAND / SUBMIT_COMMANDS / SETPROPERTY / TIMESTAMP_EVENT /
  *     SYNCSOURCE_CREATE / PERFCOUNTER_GET / GPUOBJ_ALLOC / sparse / bind（见 kgsl_uapi_min.h 的
  *     KP_FORBIDDEN_NRS；kp_ioctl() 发之前强制检查，命中就输出 "G0 FAIL guard" 并 _exit(98)）。
@@ -28,7 +35,11 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-heap.h>
 #include <poll.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -39,6 +50,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -64,11 +76,30 @@
 #define KP_MAP_FIXED_NOREPLACE 0x100000
 #endif
 
+/*
+ * kgsl / dma-heap 的 open / ioctl / mmap 都走这三个宏：产品里就是系统调用；云端自检（-DKP_FAKE_KGSL，
+ * 见 kgslprobe_host_test.c）换成假驱动，这样 host 上能把 svm / sync / wait / matrix / heap 的逻辑真的跑一遍。
+ */
+#ifdef KP_FAKE_KGSL
+int kp_fake_open(const char *path, int flags);
+int kp_fake_ioctl(int fd, unsigned long cmd, void *arg);
+void *kp_fake_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off);
+#define KP_OPEN(p, f) kp_fake_open((p), (f))
+#define KP_IOCTL(fd, c, a) kp_fake_ioctl((fd), (c), (a))
+#define KP_MMAP(a, l, p, f, fd, o) kp_fake_mmap((a), (l), (p), (f), (fd), (o))
+#else
+#define KP_OPEN(p, f) open((p), (f))
+#define KP_IOCTL(fd, c, a) ioctl((fd), (c), (a))
+#define KP_MMAP(a, l, p, f, fd, o) mmap((a), (l), (p), (f), (fd), (o))
+#endif
+
 #define KP_MAX_BYTES 16384
 #define KP_MAX_LINES 260
 #define KP_MAX_LINE  200
 #define KP_DEFAULT_BUDGET_MS 25000
 #define KP_MAX_BUDGET_MS     40000
+#define KP_G0B_BUDGET_MS     38000
+#define KP_RAMP_BUDGET_MS    20000
 
 /* ------------------------------------------------------------------ */
 /* 小格式化器：自己实现，只用于子进程里（不依赖 stdio / malloc，信号处理函数里也能用）        */
@@ -205,6 +236,7 @@ static const char *kp_errname(int e)
 	case EAGAIN: return "EAGAIN";
 	case ENODEV: return "ENODEV";
 	case EIO: return "EIO";
+	case ETIMEDOUT: return "ETIMEDOUT";
 	default: break;
 	}
 	b = ring[ri++ & 3];
@@ -300,18 +332,23 @@ static int kp_readfile(const char *path, char *buf, size_t cap)
 /* ------------------------------------------------------------------ */
 /* kgsl ioctl 封装：发之前强制过禁止清单                                                    */
 /* ------------------------------------------------------------------ */
-static int kp_ioctl(int fd, unsigned long cmd, void *arg)
+static int kp_ioctl_p(int fd, unsigned long cmd, void *arg, unsigned permit)
 {
-	if (_IOC_TYPE(cmd) == KGSL_IOC_TYPE && kp_nr_forbidden(_IOC_NR(cmd))) {
+	if (_IOC_TYPE(cmd) == KGSL_IOC_TYPE && kp_nr_forbidden_ex(_IOC_NR(cmd), permit)) {
 		L("FAIL", "guard", "nr=0x%02x", (unsigned)_IOC_NR(cmd));
 		_exit(98);
 	}
-	return ioctl(fd, cmd, arg);
+	return KP_IOCTL(fd, cmd, arg);
+}
+
+static int kp_ioctl(int fd, unsigned long cmd, void *arg)
+{
+	return kp_ioctl_p(fd, cmd, arg, 0);
 }
 
 static int kp_kgsl_open(void)
 {
-	int fd = open("/dev/kgsl-3d0", O_RDWR | O_CLOEXEC);
+	int fd = KP_OPEN("/dev/kgsl-3d0", O_RDWR | O_CLOEXEC);
 	return fd < 0 ? -errno : fd;
 }
 
@@ -1447,6 +1484,1199 @@ static void chk_sys(void)
 	}
 }
 
+/* ================================================================== */
+/* G0B 新检查（--g0b / --only=ramp）。每项都在 run_isolated 的子进程里跑；                       */
+/* 只用 GPUMEM_ALLOC_ID / FREE_ID / GPUOBJ_INFO / GPUOBJ_IMPORT / GETPROPERTY / DRAWCTXT_* 和        */
+/* （kgsl.sync / kgsl.wait 内、带 permit）SYNCSOURCE_* / TIMELINE_* 软件同步对象；不提交任何 GPU 命令。  */
+/* ================================================================== */
+
+static unsigned long long kp_now_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (unsigned long long)ts.tv_sec * 1000000000ULL + (unsigned long long)ts.tv_nsec;
+}
+
+/* num/den 保留 1 位小数（向下取整），写进 b */
+static const char *kp_d1(char *b, size_t cap, unsigned long long num, unsigned long long den)
+{
+	unsigned long long t = den ? (num * 10ULL) / den : 0;
+	kp_fmt(b, cap, "%llu.%llu", t / 10, t % 10);
+	return b;
+}
+
+static int kp_cmp_u64(const void *a, const void *b)
+{
+	unsigned long long x = *(const unsigned long long *)a, y = *(const unsigned long long *)b;
+	return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+/* 排序后取百分位（nearest-rank）；会改变 a 的顺序 */
+static unsigned long long kp_pct(unsigned long long *a, int n, int pct)
+{
+	int i;
+	if (n <= 0)
+		return 0;
+	qsort(a, (size_t)n, sizeof(a[0]), kp_cmp_u64);
+	i = (int)(((long long)n * pct + 99) / 100) - 1;
+	if (i < 0)
+		i = 0;
+	if (i >= n)
+		i = n - 1;
+	return a[i];
+}
+
+static unsigned kp_mkflags(int cpumap, int cache)
+{
+	return (unsigned)((cpumap ? KGSL_MEMFLAGS_USE_CPU_MAP : 0ULL) | ((unsigned long long)cache << KGSL_CACHEMODE_SHIFT) |
+			  ((unsigned long long)KGSL_MEMTYPE_OBJECTANY << KGSL_MEMTYPE_SHIFT));
+}
+
+/* 返回 0 或 errno（正数） */
+static int kp_alloc(int fd, unsigned long long size, unsigned flags, struct kgsl_gpumem_alloc_id *a)
+{
+	memset(a, 0, sizeof(*a));
+	a->size = (__kernel_size_t)size;
+	a->flags = flags;
+	return kp_ioctl(fd, IOCTL_KGSL_GPUMEM_ALLOC_ID, a) == 0 ? 0 : errno;
+}
+
+static int kp_free_id(int fd, unsigned id)
+{
+	struct kgsl_gpumem_free_id fr;
+	memset(&fr, 0, sizeof(fr));
+	fr.id = id;
+	return kp_ioctl(fd, IOCTL_KGSL_GPUMEM_FREE_ID, &fr) == 0 ? 0 : errno;
+}
+
+/* ------------------------------------------------------------------ */
+/* kgsl.prop.g0b：6.6 新增的 GETPROPERTY 0x2C-0x32                       */
+/* ------------------------------------------------------------------ */
+static const struct prop_def PROPS_G0B[] = {
+	{ "gpu_va64_size", KGSL_PROP_GPU_VA64_SIZE, 8 },
+	{ "raytracing", KGSL_PROP_IS_RAYTRACING_ENABLED, 4 },
+	{ "fastblend", KGSL_PROP_IS_FASTBLEND_ENABLED, 4 },
+	{ "uche_trap_base", KGSL_PROP_UCHE_TRAP_BASE, 8 },
+	{ "aqe", KGSL_PROP_IS_AQE_ENABLED, 4 },
+	{ "secure_va_size", KGSL_PROP_GPU_SECURE_VA_SIZE, 8 },
+	{ "secure_va_inuse", KGSL_PROP_GPU_SECURE_VA_INUSE, 8 },
+};
+#define PROPS_G0B_N (sizeof(PROPS_G0B) / sizeof(PROPS_G0B[0]))
+
+static void chk_prop_g0b(void)
+{
+	static unsigned char buf[256];
+	int fd = kp_kgsl_open(), nok = 0, nerr = 0;
+	char va64[24] = "na";
+	int va64_exp = -1;
+	size_t i;
+	if (fd < 0) {
+		L("FAIL", "kgsl.prop.g0b", "open=%s", kp_errname(-fd));
+		return;
+	}
+	for (i = 0; i < PROPS_G0B_N; i++) {
+		char name[40], tried[40];
+		unsigned sz = 0;
+		int r = kp_getprop(fd, PROPS_G0B[i].type, PROPS_G0B[i].exp, buf, sizeof(buf), &sz, tried, sizeof(tried));
+		kp_fmt(name, sizeof(name), "kgsl.prop.%s", PROPS_G0B[i].name);
+		if (r != 0) {
+			nerr++;
+			L("INFO", name, "err=%s tried=%s", kp_errname(-r), tried);
+			continue;
+		}
+		nok++;
+		if (sz >= 8) {
+			unsigned long long v;
+			memcpy(&v, buf, 8);
+			if (PROPS_G0B[i].type == KGSL_PROP_GPU_VA64_SIZE) {
+				kp_fmt(va64, sizeof(va64), "0x%llx", v);
+				va64_exp = v == 0x4000000000ULL;
+				L("INFO", name, "ok=1 size=%u val=0x%llx expected_256g=%d", sz, v, va64_exp);
+			} else
+				L("INFO", name, "ok=1 size=%u val=0x%llx", sz, v);
+		} else if (sz == 4) {
+			unsigned v;
+			memcpy(&v, buf, 4);
+			L("INFO", name, "ok=1 size=%u val=%u", sz, v);
+		} else {
+			L("INFO", name, "ok=1 size=%u", sz);
+		}
+	}
+	close(fd);
+	L("INFO", "kgsl.prop.g0b", "ok=%d err=%d va64=%s va64_expected=%d", nok, nerr, va64, va64_exp);
+}
+
+/* kgsl.xperm 的可选项：READ_CALIBRATED_TIMESTAMPS（nr 0x60，count=0，预期 EINVAL；EACCES/EPERM = xperm 没放行这个新号） */
+static void chk_xperm_cal(void)
+{
+	int fd = kp_kgsl_open(), r, e;
+	struct kgsl_read_calibrated_timestamps c;
+	if (fd < 0) {
+		L("FAIL", "kgsl.xperm.cal", "open=%s", kp_errname(-fd));
+		return;
+	}
+	memset(&c, 0, sizeof(c));
+	r = kp_ioctl(fd, IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS, &c);
+	e = r == 0 ? 0 : errno;
+	close(fd);
+	L("INFO", "kgsl.xperm.cal", "READ_CALIBRATED_TIMESTAMPS=%s optional=1 denied=%d", kp_errname(e), e == EACCES || e == EPERM);
+}
+
+/* kgsl.ctx 的 VK 变体：建完立刻销毁，只记录，不影响判决 */
+static void chk_ctx_vk(void)
+{
+	struct kgsl_drawctxt_create c;
+	struct kgsl_drawctxt_destroy d;
+	int fd = kp_kgsl_open(), ret, e = 0;
+	unsigned flags = KGSL_CONTEXT_TYPE_VK << KGSL_CONTEXT_TYPE_SHIFT;
+	if (fd < 0) {
+		L("FAIL", "kgsl.ctx.vk", "err=%s stage=open", kp_errname(-fd));
+		return;
+	}
+	memset(&c, 0, sizeof(c));
+	c.flags = flags;
+	ret = kp_ioctl(fd, IOCTL_KGSL_DRAWCTXT_CREATE, &c);
+	if (ret != 0) {
+		e = errno;
+		close(fd);
+		L("INFO", "kgsl.ctx.vk", "result=fail err=%s flags=0x%08x", kp_errname(e), flags);
+		return;
+	}
+	memset(&d, 0, sizeof(d));
+	d.drawctxt_id = c.drawctxt_id;
+	ret = kp_ioctl(fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &d);
+	e = ret == 0 ? 0 : errno;
+	close(fd);
+	L("INFO", "kgsl.ctx.vk", "result=%s flags=0x%08x ctx_id=%u destroy=%s", e == 0 ? "ok" : "fail", flags, c.drawctxt_id, kp_errname(e));
+}
+
+/* ------------------------------------------------------------------ */
+/* kgsl.mem.matrix：{4 KB, 2 MB} x {USE_CPU_MAP, 否} x {WRITECOMBINE, WRITEBACK, UNCACHED} = 12 次申请     */
+/* ------------------------------------------------------------------ */
+static int mem_cell(int fd, unsigned long long size, int cpumap, int cache, char *st, size_t cap)
+{
+	struct kgsl_gpumem_alloc_id a;
+	int e = kp_alloc(fd, size, kp_mkflags(cpumap, cache), &a), me = 0, fe, ok = 1;
+	size_t len, o;
+	void *m;
+	if (e) {
+		kp_fmt(st, cap, "alloc_%s", kp_errname(e));
+		return 0;
+	}
+	len = a.mmapsize ? (size_t)a.mmapsize : (size_t)a.size;
+	if (len > (4u << 20))
+		len = 4u << 20; /* 防御：不会发生 */
+	m = KP_MMAP(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)((unsigned long long)a.id << 12));
+	if (m == MAP_FAILED) {
+		me = errno;
+		fe = kp_free_id(fd, a.id);
+		kp_fmt(st, cap, "map_%s%s", kp_errname(me), fe ? "_freefail" : "");
+		return 0;
+	}
+	{
+		volatile unsigned char *p = (volatile unsigned char *)m;
+		for (o = 0; o < len; o += 4096)
+			p[o] = (unsigned char)((o >> 12) * 7 + 3);
+		for (o = 0; o < len; o += 4096)
+			if (p[o] != (unsigned char)((o >> 12) * 7 + 3)) {
+				ok = 0;
+				break;
+			}
+	}
+	munmap(m, len);
+	fe = kp_free_id(fd, a.id);
+	if (!ok)
+		kp_fmt(st, cap, "rw_bad");
+	else if (fe)
+		kp_fmt(st, cap, "free_%s", kp_errname(fe));
+	else
+		kp_fmt(st, cap, "ok");
+	return ok && !fe;
+}
+
+static void chk_mem_matrix(void)
+{
+	static const struct {
+		const char *tag;
+		unsigned long long size;
+	} SZ[2] = { { "4k", 4096ULL }, { "2m", 2ULL << 20 } };
+	static const int CM[3] = { KGSL_CACHEMODE_WRITECOMBINE, KGSL_CACHEMODE_WRITEBACK, KGSL_CACHEMODE_UNCACHED };
+	int fd = kp_kgsl_open(), nok = 0, nocpu_ok = 0, s, c, cm;
+	char cpu_wb_4k[24] = "na";
+	if (fd < 0) {
+		L("FAIL", "kgsl.mem.matrix", "stage=open err=%s", kp_errname(-fd));
+		return;
+	}
+	for (s = 0; s < 2; s++)
+		for (c = 1; c >= 0; c--) {
+			char id[40], st[3][28];
+			for (cm = 0; cm < 3; cm++) {
+				int ok = mem_cell(fd, SZ[s].size, c, CM[cm], st[cm], sizeof(st[cm]));
+				nok += ok;
+				if (!c)
+					nocpu_ok += ok;
+				if (s == 0 && c == 1 && cm == 1)
+					kp_fmt(cpu_wb_4k, sizeof(cpu_wb_4k), "%s", st[cm]);
+			}
+			kp_fmt(id, sizeof(id), "kgsl.mem.matrix.%s_%s", SZ[s].tag, c ? "cpu" : "nocpu");
+			L("INFO", id, "wc=%s wb=%s uc=%s", st[0], st[1], st[2]);
+		}
+	close(fd);
+	L(strcmp(cpu_wb_4k, "ok") == 0 && nocpu_ok >= 1 ? "PASS" : "FAIL", "kgsl.mem.matrix", "ok=%d/12 cpu_wb_4k=%s nocpu_ok=%d", nok, cpu_wb_4k,
+	  nocpu_ok);
+}
+
+/* ------------------------------------------------------------------ */
+/* kgsl.svm：SVM 窗口、对齐、错误码、二分上下界（<=84 次 4 KB 级申请，全部 MAP_FIXED_NOREPLACE）          */
+/* ------------------------------------------------------------------ */
+struct svm_res {
+	int alloc_e, map_e, info_e;
+	unsigned long long got, gpuaddr;
+};
+static int g_svm_allocs;
+#define SVM_ALLOC_CAP 84
+
+/* 一次：ALLOC(USE_CPU_MAP) -> mmap(NOREPLACE) -> INFO -> munmap -> [remap 探测] -> FREE。maplen=0 取 mmapsize。 */
+static void svm_try(int fd, unsigned long long objsize, unsigned long long addr, unsigned long long maplen, struct svm_res *r, char *rs, char *ra,
+		    size_t rcap)
+{
+	struct kgsl_gpumem_alloc_id a;
+	struct kgsl_gpuobj_info gi;
+	size_t ml;
+	void *m;
+	off_t off;
+	memset(r, 0, sizeof(*r));
+	g_svm_allocs++;
+	r->alloc_e = kp_alloc(fd, objsize, kp_mkflags(1, KGSL_CACHEMODE_WRITEBACK), &a);
+	if (r->alloc_e)
+		return;
+	ml = maplen ? (size_t)maplen : (a.mmapsize ? (size_t)a.mmapsize : (size_t)a.size);
+	off = (off_t)((unsigned long long)a.id << 12);
+	m = KP_MMAP((void *)(uintptr_t)addr, ml, PROT_READ | PROT_WRITE, MAP_SHARED | KP_MAP_FIXED_NOREPLACE, fd, off);
+	if (m == MAP_FAILED) {
+		r->map_e = errno;
+	} else {
+		r->got = (unsigned long long)(uintptr_t)m;
+		memset(&gi, 0, sizeof(gi));
+		gi.id = a.id;
+		if (kp_ioctl(fd, IOCTL_KGSL_GPUOBJ_INFO, &gi) == 0)
+			r->gpuaddr = gi.gpuaddr;
+		else
+			r->info_e = errno;
+		munmap(m, ml);
+		if (rs && ra) {
+			void *m2 = KP_MMAP((void *)(uintptr_t)r->got, ml, PROT_READ | PROT_WRITE, MAP_SHARED | KP_MAP_FIXED_NOREPLACE, fd, off);
+			if (m2 == MAP_FAILED)
+				kp_fmt(rs, rcap, "%s", kp_errname(errno));
+			else {
+				kp_fmt(rs, rcap, "%s", (unsigned long long)(uintptr_t)m2 == r->got ? "ok" : "moved");
+				munmap(m2, ml);
+			}
+			m2 = KP_MMAP(NULL, ml, PROT_READ | PROT_WRITE, MAP_SHARED, fd, off);
+			if (m2 == MAP_FAILED)
+				kp_fmt(ra, rcap, "%s", kp_errname(errno));
+			else {
+				kp_fmt(ra, rcap, "ok");
+				munmap(m2, ml);
+			}
+		}
+	}
+	kp_free_id(fd, a.id);
+}
+
+static void svm_st(const struct svm_res *r, char *b, size_t cap)
+{
+	if (r->alloc_e)
+		kp_fmt(b, cap, "alloc_%s", kp_errname(r->alloc_e));
+	else if (r->map_e)
+		kp_fmt(b, cap, "%s", kp_errname(r->map_e));
+	else
+		kp_fmt(b, cap, "ok");
+}
+
+/* 1 = 映射成功且落在 addr；0 = 失败（窗口外 / 对齐 / ...）；-1 = 地址被宿主占着（EEXIST）或申请失败，无结论 */
+static int svm_pred(int fd, unsigned long long addr)
+{
+	struct svm_res r;
+	svm_try(fd, 4096, addr, 0, &r, NULL, NULL, 0);
+	if (r.alloc_e)
+		return -1;
+	if (r.map_e == EEXIST)
+		return -1;
+	return !r.map_e && r.got == addr;
+}
+
+/*
+ * 在 [a, b) 里找边界。up=0：下界，pred(a)=0、pred(b)=1，返回最小的 pred=1 地址；
+ * up=1：上界，pred(a)=1、pred(b)=0，返回最小的 pred=0 地址（= 可映射区间的上端，开区间）。
+ * 每步 4 KB 页粒度对半；pred=-1（地址被占）时顺延 +4 KB 最多 2 次，仍无结论按「不可映射」处理并标 inexact。
+ */
+static unsigned long long svm_bisect(int fd, unsigned long long a, unsigned long long b, int up, int steps, int *exact)
+{
+	int k;
+	*exact = 1;
+	for (k = 0; k < steps; k++) {
+		unsigned long long mid;
+		int p = -1, tries;
+		if (b - a <= 4096)
+			break;
+		mid = a + (((b - a) / 2) & ~0xfffULL);
+		if (mid <= a)
+			break;
+		for (tries = 0; tries < 3 && p < 0; tries++) {
+			if (g_svm_allocs >= SVM_ALLOC_CAP) {
+				*exact = 0;
+				return b;
+			}
+			p = svm_pred(fd, mid + (unsigned long long)tries * 4096);
+		}
+		if (p < 0) {
+			*exact = 0;
+			p = 0;
+		}
+		if (up ? p : !p)
+			a = mid;
+		else
+			b = mid;
+	}
+	if (b - a > 4096)
+		*exact = 0;
+	return b;
+}
+
+static void chk_svm(void)
+{
+	static const unsigned long long IN[5] = { 0x1800000000ULL, 0x2000000000ULL, 0x2800000000ULL, 0x3000000000ULL, 0x3800000000ULL };
+	static const unsigned long long ALSZ[4] = { 4096ULL, 65536ULL, 1ULL << 20, 2ULL << 20 };
+	static const char *const ALKEY[4] = { "align4k", "align64k", "align1m", "align2m" };
+	static const unsigned long long ALOFF[4] = { 0x1000ULL, 0x10000ULL, 0x100000ULL, 0x200000ULL };
+	static const char *const ALTAG[4] = { "4k", "64k", "1m", "2m" };
+	int fd = kp_kgsl_open(), i, in_ok = 0, id_ok = 0, lo_exact = 0, hi_exact = 0, lo_valid = 0, hi_valid = 0, in_hit[5] = { 0, 0, 0, 0, 0 };
+	struct svm_res r;
+	char s_below[20], s_above[20], s_cross[20], s_unal[20], s_len[20], s_part[20], rs[16] = "na", ra[16] = "na";
+	char al[4][16];
+	char va64[24] = "na", lo[24] = "na", hi[24] = "na";
+	unsigned long long lo_v = 0, hi_v = 0;
+	if (fd < 0) {
+		L("FAIL", "kgsl.svm", "stage=open err=%s", kp_errname(-fd));
+		return;
+	}
+	{
+		static unsigned char buf[64];
+		unsigned sz = 0;
+		char tried[40];
+		if (kp_getprop(fd, KGSL_PROP_GPU_VA64_SIZE, 8, buf, sizeof(buf), &sz, tried, sizeof(tried)) == 0 && sz == 8) {
+			unsigned long long v;
+			memcpy(&v, buf, 8);
+			kp_fmt(va64, sizeof(va64), "0x%llx", v);
+		}
+	}
+	/* 窗口内 5 个对齐地址：映射成功且 gpuaddr == addr；第 2 个顺便做 munmap 后再映射（EBUSY） */
+	for (i = 0; i < 5; i++) {
+		svm_try(fd, 4096, IN[i], 0, &r, i == 1 ? rs : NULL, i == 1 ? ra : NULL, 16);
+		if (!r.alloc_e && !r.map_e && r.got == IN[i]) {
+			in_ok++;
+			in_hit[i] = 1;
+			if (r.gpuaddr == IN[i])
+				id_ok++;
+		}
+	}
+	/* 窗口外 / 跨界（预期 ENOMEM） */
+	svm_try(fd, 4096, 0x800000000ULL, 0, &r, NULL, NULL, 0);
+	svm_st(&r, s_below, sizeof(s_below));
+	svm_try(fd, 4096, 0x4000000000ULL, 0, &r, NULL, NULL, 0);
+	svm_st(&r, s_above, sizeof(s_above));
+	svm_try(fd, 8192, 0x3FFFFFF000ULL, 0, &r, NULL, NULL, 0); /* 8 KB 对象放在 256 GB - 4 KB：跨窗口上沿 */
+	svm_st(&r, s_cross, sizeof(s_cross));
+	/* 非对齐（预期 EINVAL）：64 KB 对象放在只 4 KB 对齐的地址 */
+	svm_try(fd, 65536, 0x2400001000ULL, 0, &r, NULL, NULL, 0);
+	svm_st(&r, s_unal, sizeof(s_unal));
+	/* len 与对象不符（预期 ERANGE）：4 KB 对象映 8 KB；16 KB 对象只映 8 KB（部分映射） */
+	svm_try(fd, 4096, IN[0], 8192, &r, NULL, NULL, 0);
+	svm_st(&r, s_len, sizeof(s_len));
+	svm_try(fd, 16384, IN[0], 8192, &r, NULL, NULL, 0);
+	svm_st(&r, s_part, sizeof(s_part));
+	/* 对齐：对象大小 {4K,64K,1M,2M}，候选地址从只 4K 对齐到 2M 对齐，第一个成功的就是最小对齐 */
+	for (i = 0; i < 4; i++) {
+		int k, found = 0, occ = 0;
+		for (k = 0; k < 4 && !found; k++) {
+			if (g_svm_allocs >= SVM_ALLOC_CAP)
+				break;
+			svm_try(fd, ALSZ[i], 0x2400000000ULL + ALOFF[k], 0, &r, NULL, NULL, 0);
+			if (!r.alloc_e && !r.map_e && r.got == 0x2400000000ULL + ALOFF[k]) {
+				found = 1;
+				kp_fmt(al[i], sizeof(al[i]), "%s", ALTAG[k]);
+			} else if (r.map_e == EEXIST)
+				occ = 1;
+		}
+		if (!found)
+			kp_fmt(al[i], sizeof(al[i]), "%s", occ ? "occupied" : "none");
+	}
+	/* 实测上下界：只在窗口内那几点成功时才二分（下界 [32G,96G)，上界 [224G,288G)，各 <=24 步） */
+	if (in_hit[0] && g_svm_allocs < SVM_ALLOC_CAP) {
+		int p = svm_pred(fd, 0x800000000ULL);
+		if (p == 0) {
+			lo_v = svm_bisect(fd, 0x800000000ULL, 0x1800000000ULL, 0, 24, &lo_exact);
+			lo_valid = 1;
+		} else if (p == 1) {
+			kp_fmt(lo, sizeof(lo), "le_0x800000000");
+		}
+	}
+	if (in_hit[4] && g_svm_allocs < SVM_ALLOC_CAP) {
+		int p = svm_pred(fd, 0x4800000000ULL);
+		if (p == 0) {
+			hi_v = svm_bisect(fd, 0x3800000000ULL, 0x4800000000ULL, 1, 24, &hi_exact);
+			hi_valid = 1;
+		} else if (p == 1) {
+			kp_fmt(hi, sizeof(hi), "ge_0x4800000000");
+		}
+	}
+	if (lo_valid)
+		kp_fmt(lo, sizeof(lo), "0x%llx", lo_v);
+	if (hi_valid)
+		kp_fmt(hi, sizeof(hi), "0x%llx", hi_v);
+	close(fd);
+	L(in_ok == 5 && id_ok == 5 ? "PASS" : "FAIL", "kgsl.svm", "in_ok=%d/5 id_ok=%d lo=%s hi=%s va64=%s bis_exact=%d%d allocs=%d", in_ok, id_ok, lo, hi,
+	  va64, lo_exact, hi_exact, g_svm_allocs);
+	L("INFO", "kgsl.svm", "out_below=%s out_above=%s cross=%s unaligned=%s len_mismatch=%s partial=%s", s_below, s_above, s_cross, s_unal, s_len, s_part);
+	L("INFO", "kgsl.svm", "%s=%s %s=%s %s=%s %s=%s remap_same=%s remap_any=%s", ALKEY[0], al[0], ALKEY[1], al[1], ALKEY[2], al[2], ALKEY[3], al[3], rs, ra);
+}
+
+/* ------------------------------------------------------------------ */
+/* kgsl.sync / kgsl.wait：只用软件同步对象（SYNCSOURCE_*、TIMELINE_*），不碰 WAITTIMESTAMP / TIMESTAMP_EVENT  */
+/* ------------------------------------------------------------------ */
+struct sync_waiter {
+	int fd;
+	volatile int ready;
+	volatile unsigned long long t_wake;
+	volatile int pr;
+};
+
+static void *sync_waiter_fn(void *p)
+{
+	struct sync_waiter *w = (struct sync_waiter *)p;
+	struct pollfd pf;
+	int r;
+	pf.fd = w->fd;
+	pf.events = POLLIN;
+	pf.revents = 0;
+	__atomic_store_n(&w->ready, 1, __ATOMIC_RELEASE);
+	r = poll(&pf, 1, 400);
+	w->t_wake = kp_now_ns();
+	w->pr = r > 0 ? (pf.revents & POLLIN ? 1 : 0) : (r == 0 ? 0 : -1);
+	return NULL;
+}
+
+struct sync_res {
+	int c_e, f_e, s_e, d_e; /* errno；-1 = 没做（前一步失败） */
+	int n, pre, timeout_n, raced;
+	unsigned long long p50, p99; /* ns；n = 干净样本数；raced = waiter 还没睡进 poll 信号就到了的轮数（不计入延迟） */
+};
+
+#define SYNC_N 200
+#define SYNC_RACED (-2)
+#define SYNC_TIME_CAP_NS 900000000ULL
+
+static void sync_sleep_us(long us)
+{
+	struct timespec ts;
+	ts.tv_sec = 0;
+	ts.tv_nsec = us * 1000L;
+	nanosleep(&ts, NULL);
+}
+
+/* 通用一轮：fence_fd 已拿到、pre 检查、waiter 线程阻塞在 poll、signal 后量唤醒延迟。signal_fn 返回 0 或 errno */
+static int sync_round(int fence_fd, int (*signal_fn)(void *), void *ctx, struct sync_res *o, unsigned long long *lat, int idx)
+{
+	struct sync_waiter w;
+	pthread_t th;
+	struct pollfd pf;
+	unsigned long long t0;
+	int e;
+	pf.fd = fence_fd;
+	pf.events = POLLIN;
+	pf.revents = 0;
+	if (poll(&pf, 1, 0) > 0 && (pf.revents & POLLIN))
+		o->pre++;
+	memset(&w, 0, sizeof(w));
+	w.fd = fence_fd;
+	if (pthread_create(&th, NULL, sync_waiter_fn, &w) != 0)
+		return ENOMEM;
+	{
+		int spin = 0;
+		while (!__atomic_load_n(&w.ready, __ATOMIC_ACQUIRE) && spin++ < 2000000)
+			sched_yield();
+	}
+	sync_sleep_us(300); /* 让 waiter 真的睡进 poll */
+	t0 = kp_now_ns();
+	e = signal_fn(ctx);
+	pthread_join(th, NULL);
+	if (e)
+		return e;
+	if (w.pr != 1) {
+		o->timeout_n++;
+		return ETIMEDOUT;
+	}
+	/* waiter 只给了 300 us 去睡进 poll：负载高时 poll 时 fence 已经是 signaled，t_wake 早于 t0，这一轮不是「signal 到唤醒」的延迟，丢掉并计数。
+	 * （t0 在 signal ioctl 之前取，所以延迟里包含 signal ioctl 本身的耗时——数字是「signal 调用开始 -> waiter 醒来」。） */
+	if (w.t_wake <= t0) {
+		o->raced++;
+		return SYNC_RACED;
+	}
+	lat[idx] = w.t_wake - t0;
+	return 0;
+}
+
+struct src_ctx {
+	int fd;
+	unsigned id;
+	int fence_fd;
+};
+static int src_signal(void *p)
+{
+	struct src_ctx *c = (struct src_ctx *)p;
+	struct kgsl_syncsource_signal_fence sg;
+	memset(&sg, 0, sizeof(sg));
+	sg.id = c->id;
+	sg.fence_fd = c->fence_fd;
+	return kp_ioctl_p(c->fd, IOCTL_KGSL_SYNCSOURCE_SIGNAL_FENCE, &sg, KP_PERMIT_SYNCSRC) == 0 ? 0 : errno;
+}
+
+static void sync_run_src(int fd, struct sync_res *o)
+{
+	static unsigned long long lat[SYNC_N];
+	struct kgsl_syncsource_create sc;
+	struct kgsl_syncsource_destroy ds;
+	unsigned long long start = kp_now_ns();
+	int i;
+	memset(o, 0, sizeof(*o));
+	o->c_e = o->f_e = o->s_e = o->d_e = -1;
+	memset(&sc, 0, sizeof(sc));
+	if (kp_ioctl_p(fd, IOCTL_KGSL_SYNCSOURCE_CREATE, &sc, KP_PERMIT_SYNCSRC) != 0) {
+		o->c_e = errno;
+		return;
+	}
+	o->c_e = 0;
+	for (i = 0; i < SYNC_N && kp_now_ns() - start < SYNC_TIME_CAP_NS; i++) {
+		struct kgsl_syncsource_create_fence cf;
+		struct src_ctx ctx;
+		int e;
+		memset(&cf, 0, sizeof(cf));
+		cf.id = sc.id;
+		cf.fence_fd = -1;
+		if (kp_ioctl_p(fd, IOCTL_KGSL_SYNCSOURCE_CREATE_FENCE, &cf, KP_PERMIT_SYNCSRC) != 0) {
+			o->f_e = errno;
+			break;
+		}
+		o->f_e = 0;
+		ctx.fd = fd;
+		ctx.id = sc.id;
+		ctx.fence_fd = cf.fence_fd;
+		e = sync_round(cf.fence_fd, src_signal, &ctx, o, lat, o->n);
+		close(cf.fence_fd);
+		if (e == ETIMEDOUT || e == SYNC_RACED) {
+			o->s_e = 0;
+			continue; /* 信号成功但没被唤醒（timeout_n）或 waiter 没赶上睡（raced）：不计入延迟 */
+		}
+		if (e) {
+			o->s_e = e;
+			break;
+		}
+		o->s_e = 0;
+		o->n++;
+	}
+	if (o->n > 0) {
+		o->p50 = kp_pct(lat, o->n, 50);
+		o->p99 = kp_pct(lat, o->n, 99);
+	}
+	memset(&ds, 0, sizeof(ds));
+	ds.id = sc.id;
+	o->d_e = kp_ioctl_p(fd, IOCTL_KGSL_SYNCSOURCE_DESTROY, &ds, KP_PERMIT_SYNCSRC) == 0 ? 0 : errno;
+}
+
+struct tl_ctx {
+	int fd;
+	unsigned id;
+	unsigned long long seqno;
+};
+static int tl_signal(void *p)
+{
+	struct tl_ctx *c = (struct tl_ctx *)p;
+	struct kgsl_timeline_val v;
+	struct kgsl_timeline_signal sg;
+	memset(&v, 0, sizeof(v));
+	v.seqno = c->seqno;
+	v.timeline = c->id;
+	memset(&sg, 0, sizeof(sg));
+	sg.timelines = (__u64)(uintptr_t)&v;
+	sg.count = 1;
+	sg.timelines_size = sizeof(v);
+	return kp_ioctl_p(c->fd, IOCTL_KGSL_TIMELINE_SIGNAL, &sg, KP_PERMIT_TIMELINE) == 0 ? 0 : errno;
+}
+
+static int tl_create(int fd, unsigned *id)
+{
+	struct kgsl_timeline_create tc;
+	memset(&tc, 0, sizeof(tc));
+	if (kp_ioctl_p(fd, IOCTL_KGSL_TIMELINE_CREATE, &tc, KP_PERMIT_TIMELINE) != 0)
+		return errno;
+	*id = tc.id;
+	return 0;
+}
+
+static int tl_destroy(int fd, unsigned id)
+{
+	__u32 v = id;
+	return kp_ioctl_p(fd, IOCTL_KGSL_TIMELINE_DESTROY, &v, KP_PERMIT_TIMELINE) == 0 ? 0 : errno;
+}
+
+static void sync_run_tl(int fd, struct sync_res *o)
+{
+	static unsigned long long lat[SYNC_N];
+	unsigned long long start = kp_now_ns();
+	unsigned tl = 0;
+	int i, e;
+	memset(o, 0, sizeof(*o));
+	o->c_e = o->f_e = o->s_e = o->d_e = -1;
+	e = tl_create(fd, &tl);
+	if (e) {
+		o->c_e = e;
+		return;
+	}
+	o->c_e = 0;
+	for (i = 0; i < SYNC_N && kp_now_ns() - start < SYNC_TIME_CAP_NS; i++) {
+		struct kgsl_timeline_fence_get fg;
+		struct tl_ctx ctx;
+		memset(&fg, 0, sizeof(fg));
+		fg.seqno = (unsigned long long)i + 1;
+		fg.timeline = tl;
+		fg.handle = -1;
+		if (kp_ioctl_p(fd, IOCTL_KGSL_TIMELINE_FENCE_GET, &fg, KP_PERMIT_TIMELINE) != 0) {
+			o->f_e = errno;
+			break;
+		}
+		o->f_e = 0;
+		ctx.fd = fd;
+		ctx.id = tl;
+		ctx.seqno = fg.seqno;
+		e = sync_round(fg.handle, tl_signal, &ctx, o, lat, o->n);
+		close(fg.handle);
+		if (e == ETIMEDOUT || e == SYNC_RACED) {
+			o->s_e = 0;
+			continue;
+		}
+		if (e) {
+			o->s_e = e;
+			break;
+		}
+		o->s_e = 0;
+		o->n++;
+	}
+	if (o->n > 0) {
+		o->p50 = kp_pct(lat, o->n, 50);
+		o->p99 = kp_pct(lat, o->n, 99);
+	}
+	o->d_e = tl_destroy(fd, tl);
+}
+
+static void sync_es(int e, char *b, size_t cap)
+{
+	if (e < 0)
+		kp_fmt(b, cap, "na");
+	else
+		kp_fmt(b, cap, "%s", kp_errname(e));
+}
+
+static void chk_sync(void)
+{
+	int fd = kp_kgsl_open();
+	struct sync_res a, t;
+	char c1[16], f1[16], s1[16], c2[16], f2[16], s2[16], d1[16], d2[16], p50[20], p99[20], q50[20], q99[20];
+	int src_ok, tl_ok;
+	char denied[80] = "";
+	size_t dl = 0;
+	if (fd < 0) {
+		L("FAIL", "kgsl.sync", "stage=open err=%s", kp_errname(-fd));
+		return;
+	}
+	sync_run_src(fd, &a);
+	sync_run_tl(fd, &t);
+	close(fd);
+	src_ok = a.c_e == 0 && a.f_e == 0 && a.s_e == 0 && (a.n > 0 || a.raced > 0);
+	tl_ok = t.c_e == 0 && t.f_e == 0 && t.s_e == 0 && (t.n > 0 || t.raced > 0);
+	sync_es(a.c_e, c1, sizeof(c1));
+	sync_es(a.f_e, f1, sizeof(f1));
+	sync_es(a.s_e, s1, sizeof(s1));
+	sync_es(a.d_e, d1, sizeof(d1));
+	sync_es(t.c_e, c2, sizeof(c2));
+	sync_es(t.f_e, f2, sizeof(f2));
+	sync_es(t.s_e, s2, sizeof(s2));
+	sync_es(t.d_e, d2, sizeof(d2));
+	if (a.c_e == EACCES || a.c_e == EPERM || a.f_e == EACCES || a.f_e == EPERM || a.s_e == EACCES || a.s_e == EPERM)
+		dl += kp_fmt(denied + dl, sizeof(denied) - dl, "%sSYNCSOURCE", dl ? "," : "");
+	if (t.c_e == EACCES || t.c_e == EPERM || t.f_e == EACCES || t.f_e == EPERM || t.s_e == EACCES || t.s_e == EPERM)
+		dl += kp_fmt(denied + dl, sizeof(denied) - dl, "%sTIMELINE", dl ? "," : "");
+	L(src_ok || tl_ok ? "PASS" : "FAIL", "kgsl.sync", "src_create=%s fence=%s signal=%s poll_p50_us=%s poll_p99_us=%s n=%d pre_signaled=%d poll_timeouts=%d", c1, f1,
+	  s1, kp_d1(p50, sizeof(p50), a.p50, 1000), kp_d1(p99, sizeof(p99), a.p99, 1000), a.n, a.pre, a.timeout_n);
+	L("INFO", "kgsl.sync", "tl_create=%s tl_fence=%s tl_signal=%s tl_poll_p50_us=%s tl_poll_p99_us=%s tl_n=%d tl_pre=%d tl_destroy=%s src_destroy=%s raced=%d/%d", c2,
+	  f2, s2, kp_d1(q50, sizeof(q50), t.p50, 1000), kp_d1(q99, sizeof(q99), t.p99, 1000), t.n, t.pre, d2, d1, a.raced, t.raced);
+	if (dl)
+		L("INFO", "kgsl.sync", "denied=%s", denied);
+}
+
+/* ---- kgsl.wait ---- */
+static int tl_wait(int fd, unsigned tl, unsigned long long seqno, long long timeout_ns)
+{
+	struct kgsl_timeline_val v;
+	struct kgsl_timeline_wait w;
+	memset(&v, 0, sizeof(v));
+	v.seqno = seqno;
+	v.timeline = tl;
+	memset(&w, 0, sizeof(w));
+	w.tv_sec = timeout_ns / 1000000000LL;
+	w.tv_nsec = timeout_ns % 1000000000LL;
+	w.timelines = (__u64)(uintptr_t)&v;
+	w.count = 1;
+	w.timelines_size = sizeof(v);
+	w.flags = KGSL_TIMELINE_WAIT_ALL;
+	return kp_ioctl_p(fd, IOCTL_KGSL_TIMELINE_WAIT, &w, KP_PERMIT_TIMELINE) == 0 ? 0 : errno;
+}
+
+static volatile sig_atomic_t g_sig_count;
+static void kp_alrm(int s)
+{
+	(void)s;
+	if (++g_sig_count >= 20) { /* 数到 20 次就把定时器关掉：SA_RESTART + 每次重新计时可能永远等不完 */
+		struct itimerval z;
+		memset(&z, 0, sizeof(z));
+		setitimer(ITIMER_REAL, &z, NULL);
+	}
+}
+
+struct wake_ctx {
+	int fd;
+	unsigned id;
+	unsigned long long seqno;
+	volatile unsigned long long t_sig;
+};
+static void *wake_thread(void *p)
+{
+	struct wake_ctx *c = (struct wake_ctx *)p;
+	struct tl_ctx t;
+	sync_sleep_us(3000);
+	t.fd = c->fd;
+	t.id = c->id;
+	t.seqno = c->seqno;
+	c->t_sig = kp_now_ns();
+	tl_signal(&t);
+	return NULL;
+}
+
+struct rst_res {
+	int ret;
+	unsigned long long elapsed_us;
+	int handler, retimed;
+};
+
+static void restart_test(int fd, unsigned tl, unsigned long long seqno, int sa_restart, struct rst_res *o)
+{
+	struct sigaction sa, olds;
+	struct itimerval it, oldit;
+	unsigned long long t0, t1;
+	memset(o, 0, sizeof(*o));
+	g_sig_count = 0;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = kp_alrm;
+	sa.sa_flags = sa_restart ? SA_RESTART : 0;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGALRM, &sa, &olds);
+	memset(&it, 0, sizeof(it));
+	it.it_interval.tv_usec = 1000;
+	it.it_value.tv_usec = 1000;
+	setitimer(ITIMER_REAL, &it, &oldit);
+	t0 = kp_now_ns();
+	o->ret = tl_wait(fd, tl, seqno, 50000000LL);
+	t1 = kp_now_ns();
+	memset(&it, 0, sizeof(it));
+	setitimer(ITIMER_REAL, &it, NULL);
+	sigaction(SIGALRM, &olds, NULL);
+	setitimer(ITIMER_REAL, &oldit, NULL); /* 还原子进程自己的超时闹钟（run_isolated 的 alarm） */
+	o->elapsed_us = (t1 - t0) / 1000;
+	o->handler = (int)g_sig_count;
+	o->retimed = o->elapsed_us > 50000ULL + 400ULL * (unsigned long long)o->handler;
+}
+
+static void chk_wait(void)
+{
+	static unsigned long long d1[200], d5[200], wk[50];
+	int fd = kp_kgsl_open(), n1 = 0, n5 = 0, nw = 0, tv0, i, e;
+	unsigned tl = 0;
+	unsigned long long start;
+	struct rst_res ra, rb;
+	char a[20], b[20], c[20], d[20], w[20], tv0s[16], ea[16], eb[16], ela[20], elb[20];
+	if (fd < 0) {
+		L("FAIL", "kgsl.wait", "stage=open err=%s", kp_errname(-fd));
+		return;
+	}
+	e = tl_create(fd, &tl);
+	if (e) {
+		L("INFO", "kgsl.wait", "tl_create=%s", kp_errname(e));
+		close(fd);
+		return;
+	}
+	tv0 = tl_wait(fd, tl, 1, 0); /* 从未信号的 timeline，tv=0 -> 预期 EBUSY */
+	kp_fmt(tv0s, sizeof(tv0s), "%s", kp_errname(tv0));
+	start = kp_now_ns();
+	for (i = 0; i < 200 && kp_now_ns() - start < 600000000ULL; i++) {
+		unsigned long long t0 = kp_now_ns();
+		tl_wait(fd, tl, 1, 1000000LL);
+		d1[n1++] = kp_now_ns() - t0;
+	}
+	start = kp_now_ns();
+	for (i = 0; i < 200 && kp_now_ns() - start < 900000000ULL; i++) {
+		unsigned long long t0 = kp_now_ns();
+		tl_wait(fd, tl, 1, 5000000LL);
+		d5[n5++] = kp_now_ns() - t0;
+	}
+	/* 另一线程 3 ms 后信号 -> 唤醒延迟 */
+	for (i = 0; i < 50; i++) {
+		struct wake_ctx wc;
+		pthread_t th;
+		unsigned long long t1;
+		int r;
+		wc.fd = fd;
+		wc.id = tl;
+		wc.seqno = 100 + (unsigned long long)i;
+		wc.t_sig = 0;
+		if (pthread_create(&th, NULL, wake_thread, &wc) != 0)
+			break;
+		r = tl_wait(fd, tl, wc.seqno, 100000000LL);
+		t1 = kp_now_ns();
+		pthread_join(th, NULL);
+		if (r == 0 && wc.t_sig && t1 > wc.t_sig)
+			wk[nw++] = t1 - wc.t_sig;
+		else if (r != 0)
+			break;
+	}
+	restart_test(fd, tl, 10000, 1, &ra); /* 10000：从未信号过的 seqno（wake 测试已把 timeline 推到 ~150） */
+	restart_test(fd, tl, 10000, 0, &rb);
+	tl_destroy(fd, tl);
+	close(fd);
+	L("INFO", "kgsl.wait", "to1_p50_ms=%s to1_p99_ms=%s to5_p50_ms=%s to5_p99_ms=%s tv0=%s wake_p50_us=%s n1=%d n5=%d nw=%d",
+	  kp_d1(a, sizeof(a), kp_pct(d1, n1, 50), 1000000), kp_d1(b, sizeof(b), kp_pct(d1, n1, 99), 1000000),
+	  kp_d1(c, sizeof(c), kp_pct(d5, n5, 50), 1000000), kp_d1(d, sizeof(d), kp_pct(d5, n5, 99), 1000000), tv0s,
+	  kp_d1(w, sizeof(w), kp_pct(wk, nw, 50), 1000), n1, n5, nw);
+	kp_fmt(ea, sizeof(ea), "%s", kp_errname(ra.ret));
+	kp_fmt(eb, sizeof(eb), "%s", kp_errname(rb.ret));
+	L("INFO", "kgsl.wait.restart_a", "sa_restart=1 ret=%s elapsed_ms=%s handler=%d retimed=%d", ea, kp_d1(ela, sizeof(ela), ra.elapsed_us, 1000), ra.handler,
+	  ra.retimed);
+	L("INFO", "kgsl.wait.restart_b", "sa_restart=0 ret=%s elapsed_ms=%s handler=%d retimed=%d", eb, kp_d1(elb, sizeof(elb), rb.elapsed_us, 1000), rb.handler,
+	  rb.retimed);
+}
+
+/* ------------------------------------------------------------------ */
+/* heap.matrix：/dev/dma_heap 下逐节点：open -> ALLOC(1 MB) -> mmap + 写读回 + SYNC + lseek -> 导入 kgsl -> INFO -> FREE */
+/* secure 堆与 /dev/ion 只 open；全部只记录，不影响判决                                      */
+/* ------------------------------------------------------------------ */
+#define HEAP_MAXNODES 14
+
+static int heap_alloc_allowed(const char *node)
+{
+	static const char *const ok[] = { "system", "system-uncached", "qcom,system", "qcom,system-uncached" };
+	size_t i;
+	if (strstr(node, "secure"))
+		return 0;
+	for (i = 0; i < sizeof(ok) / sizeof(ok[0]); i++)
+		if (strcmp(node, ok[i]) == 0)
+			return 1;
+	return 0;
+}
+
+static void heap_one(const char *node, int kfd, int *alloc_ok, int *import_ok, char *backend, size_t bcap, size_t *bl)
+{
+	char path[96], id[64];
+	int hfd, secure = strstr(node, "secure") != NULL, i;
+	char open_s[16] = "na", alloc_s[16] = "na", mmap_s[16] = "na", sync_s[16] = "na", imp_s[16] = "na", free_s[16] = "na", va[28] = "na";
+	long long seek_sz = -1;
+	int cpumap = -1;
+	kp_fmt(path, sizeof(path), "/dev/dma_heap/%s", node);
+	kp_fmt(id, sizeof(id), "heap.matrix.");
+	{
+		size_t n = strlen(id);
+		for (i = 0; node[i] && n + 1 < sizeof(id); i++) {
+			char c = node[i];
+			id[n++] = (c == '/' || c == ',' || c == ' ' || c < 0x21 || c > 0x7e) ? '_' : c;
+		}
+		id[n] = 0;
+	}
+	hfd = KP_OPEN(path, O_RDONLY | O_CLOEXEC);
+	if (hfd < 0) {
+		kp_fmt(open_s, sizeof(open_s), "%s", kp_errname(errno));
+		L("INFO", id, "open=%s", open_s);
+		return;
+	}
+	kp_fmt(open_s, sizeof(open_s), "ok");
+	if (secure) {
+		close(hfd);
+		L("INFO", id, "open=ok alloc=skipped_secure");
+		return;
+	}
+	/* 只对 system / system-uncached 系列真的分配：高通上还有 qcom,tui / qseecom / trusted_vm / camera / display ...
+	 * 这些是 TZ、hyp_assign 或 carveout 堆，分配本身会动内核状态，导入 GPU SMMU 更不是普通 App 会做的事，探测不需要 */
+	if (!heap_alloc_allowed(node)) {
+		close(hfd);
+		L("INFO", id, "open=ok alloc=skipped_policy");
+		return;
+	}
+	{
+		struct dma_heap_allocation_data d;
+		memset(&d, 0, sizeof(d));
+		d.len = 1u << 20;
+		d.fd_flags = O_RDWR | O_CLOEXEC;
+		if (KP_IOCTL(hfd, DMA_HEAP_IOCTL_ALLOC, &d) != 0) {
+			kp_fmt(alloc_s, sizeof(alloc_s), "%s", kp_errname(errno));
+		} else {
+			int dfd = (int)d.fd;
+			void *m;
+			kp_fmt(alloc_s, sizeof(alloc_s), "ok");
+			(*alloc_ok)++;
+			seek_sz = (long long)lseek(dfd, 0, SEEK_END);
+			lseek(dfd, 0, SEEK_SET);
+			m = mmap(NULL, 1u << 20, PROT_READ | PROT_WRITE, MAP_SHARED, dfd, 0);
+			if (m == MAP_FAILED) {
+				kp_fmt(mmap_s, sizeof(mmap_s), "%s", kp_errname(errno));
+			} else {
+				struct dma_buf_sync s;
+				volatile unsigned char *p = (volatile unsigned char *)m;
+				size_t o;
+				int ok = 1;
+				s.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW;
+				kp_fmt(sync_s, sizeof(sync_s), "%s", KP_IOCTL(dfd, DMA_BUF_IOCTL_SYNC, &s) == 0 ? "ok" : kp_errname(errno));
+				for (o = 0; o < (1u << 20); o += 4096)
+					p[o] = (unsigned char)(o >> 12) ^ 0x5a;
+				for (o = 0; o < (1u << 20); o += 4096)
+					if (p[o] != (unsigned char)((o >> 12) ^ 0x5a)) {
+						ok = 0;
+						break;
+					}
+				s.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW;
+				KP_IOCTL(dfd, DMA_BUF_IOCTL_SYNC, &s);
+				munmap(m, 1u << 20);
+				kp_fmt(mmap_s, sizeof(mmap_s), "%s", ok ? "ok" : "rw_bad");
+			}
+			if (kfd >= 0) {
+				struct kgsl_gpuobj_import imp;
+				struct kgsl_gpuobj_import_dma_buf pb;
+				memset(&pb, 0, sizeof(pb));
+				pb.fd = dfd;
+				memset(&imp, 0, sizeof(imp));
+				imp.priv = (__u64)(uintptr_t)&pb;
+				imp.priv_len = sizeof(pb);
+				imp.type = KGSL_USER_MEM_TYPE_DMABUF;
+				if (kp_ioctl(kfd, IOCTL_KGSL_GPUOBJ_IMPORT, &imp) != 0) {
+					kp_fmt(imp_s, sizeof(imp_s), "%s", kp_errname(errno));
+				} else {
+					struct kgsl_gpuobj_info gi;
+					struct kgsl_gpuobj_free fr;
+					kp_fmt(imp_s, sizeof(imp_s), "ok");
+					(*import_ok)++;
+					memset(&gi, 0, sizeof(gi));
+					gi.id = imp.id;
+					if (kp_ioctl(kfd, IOCTL_KGSL_GPUOBJ_INFO, &gi) == 0) {
+						cpumap = (gi.flags & KGSL_MEMFLAGS_USE_CPU_MAP) != 0;
+						if (gi.gpuaddr >= 0x4000000000ULL && gi.gpuaddr < 0x8000000000ULL)
+							kp_fmt(va, sizeof(va), "in_256_512G");
+						else
+							kp_fmt(va, sizeof(va), "other_0x%llx", (unsigned long long)gi.gpuaddr);
+					} else
+						kp_fmt(va, sizeof(va), "%s", kp_errname(errno));
+					memset(&fr, 0, sizeof(fr));
+					fr.id = imp.id;
+					kp_fmt(free_s, sizeof(free_s), "%s", kp_ioctl(kfd, IOCTL_KGSL_GPUOBJ_FREE, &fr) == 0 ? "ok" : kp_errname(errno));
+					if (strcmp(node, "system") == 0 || strcmp(node, "system-uncached") == 0)
+						*bl += kp_fmt(backend + *bl, bcap - *bl, "%s%s", *bl ? "," : "", node);
+				}
+			} else
+				kp_fmt(imp_s, sizeof(imp_s), "no_kgsl");
+			close(dfd);
+		}
+	}
+	close(hfd);
+	L("INFO", id, "open=%s alloc=%s mmap=%s sync=%s seek=%lld import=%s info_va=%s cpumap=%d free=%s", open_s, alloc_s, mmap_s, sync_s, seek_sz, imp_s, va,
+	  cpumap, free_s);
+}
+
+static void chk_heap(void)
+{
+	char names[HEAP_MAXNODES][64];
+	int n = 0, i, kfd, alloc_ok = 0, import_ok = 0, ion_fd;
+	char backend[64] = "";
+	size_t bl = 0;
+	char rb[300];
+	const char *dir = lf_real("/dev/dma_heap", rb, sizeof(rb));
+	DIR *d = opendir(dir);
+	struct dirent *de;
+	if (!d) {
+		L("INFO", "heap.matrix", "nodes=0 dir=%s", kp_errname(errno));
+	} else {
+		while ((de = readdir(d)) != NULL && n < HEAP_MAXNODES) {
+			if (de->d_name[0] == '.')
+				continue;
+			kp_fmt(names[n], sizeof(names[n]), "%s", de->d_name);
+			n++;
+		}
+		closedir(d);
+		/* readdir 顺序不定：排序保证输出稳定 */
+		for (i = 1; i < n; i++) {
+			char t[64];
+			int j = i - 1;
+			memcpy(t, names[i], sizeof(t));
+			while (j >= 0 && strcmp(names[j], t) > 0) {
+				memcpy(names[j + 1], names[j], sizeof(t));
+				j--;
+			}
+			memcpy(names[j + 1], t, sizeof(t));
+		}
+	}
+	kfd = kp_kgsl_open();
+	for (i = 0; i < n; i++)
+		heap_one(names[i], kfd, &alloc_ok, &import_ok, backend, sizeof(backend), &bl);
+	if (kfd >= 0)
+		close(kfd);
+	ion_fd = KP_OPEN("/dev/ion", O_RDONLY | O_CLOEXEC); /* 只 open，旧 ION_IOC_ALLOC 结构不同，不分配 */
+	if (ion_fd >= 0) {
+		close(ion_fd);
+		L("INFO", "heap.matrix.ion", "open=ok alloc=skipped");
+	} else
+		L("INFO", "heap.matrix.ion", "open=%s alloc=skipped", kp_errname(errno));
+	L("INFO", "heap.matrix", "nodes=%d alloc_ok=%d import_ok=%d shim_backend=%s", n, alloc_ok, import_ok, bl ? backend : "none");
+}
+
+/* ------------------------------------------------------------------ */
+/* mem.ramp：--only=ramp --ramp-mib=N。32 MB 步长 GPUMEM_ALLOC_ID（非 USE_CPU_MAP）+ 触摸；                */
+/* 上限 min(N, 512 MB, MemTotal*3%)，不低于 128 MB；MemAvailable < 25% MemTotal 即停；一律在本子进程自己的 kgsl fd 下，    */
+/* 退出（含被 SIGKILL）内核回收；正常路径按相反顺序 FREE 并核对 MemAvailable 恢复                       */
+/* ------------------------------------------------------------------ */
+static long g_ramp_mib;
+
+static int kp_meminfo(unsigned long long *total_kb, unsigned long long *avail_kb)
+{
+	static char mi[2048];
+	char *p, rb[300];
+	*total_kb = *avail_kb = 0;
+	if (kp_readfile(lf_real("/proc/meminfo", rb, sizeof(rb)), mi, sizeof(mi)) <= 0) /* 自检时 KP_ROOT 可换成假 meminfo */
+		return 0;
+	p = strstr(mi, "MemTotal:");
+	if (p)
+		*total_kb = strtoull(p + 9, NULL, 10);
+	p = strstr(mi, "MemAvailable:");
+	if (p)
+		*avail_kb = strtoull(p + 13, NULL, 10);
+	return *total_kb > 0 && *avail_kb > 0;
+}
+
+#define RAMP_STEP_MB 32
+#define RAMP_MAX_STEPS 16
+
+static void chk_ramp(void)
+{
+	unsigned long long tot, av0, av, cap_mb, mx;
+	unsigned ids[RAMP_MAX_STEPS];
+	int fd, steps = 0, i, freed_ok = 1, nf = 0;
+	const char *stop = "limit";
+	unsigned long long t_start = kp_now_ns();
+	char proc[96], pv[3][40];
+	if (!kp_meminfo(&tot, &av0)) {
+		L("FAIL", "mem.ramp", "reason=no_meminfo");
+		return;
+	}
+	cap_mb = (unsigned long long)(g_ramp_mib > 0 ? g_ramp_mib : 128);
+	if (cap_mb > 512)
+		cap_mb = 512;
+	mx = tot / 1024 * 3 / 100; /* MemTotal 的 3%（MB） */
+	if (mx < 128)
+		mx = 128;
+	if (cap_mb > mx)
+		cap_mb = mx;
+	if (cap_mb < RAMP_STEP_MB)
+		cap_mb = RAMP_STEP_MB;
+	fd = kp_kgsl_open();
+	if (fd < 0) {
+		L("FAIL", "mem.ramp", "reason=open err=%s", kp_errname(-fd));
+		return;
+	}
+	L("INFO", "mem.ramp", "limit_mb=%llu step_mb=%d total_mb=%llu avail_mb=%llu", cap_mb, RAMP_STEP_MB, tot / 1024, av0 / 1024);
+	while ((unsigned long long)(steps + 1) * RAMP_STEP_MB <= cap_mb && steps < RAMP_MAX_STEPS) {
+		struct kgsl_gpumem_alloc_id a;
+		unsigned long long t0 = kp_now_ns(), ms;
+		unsigned long long t, avk;
+		int e;
+		void *m;
+		size_t len, o;
+		if (!kp_meminfo(&t, &avk) || avk * 4 < t) {
+			stop = "low_avail";
+			break;
+		}
+		e = kp_alloc(fd, (unsigned long long)RAMP_STEP_MB << 20, kp_mkflags(0, KGSL_CACHEMODE_WRITEBACK), &a);
+		if (e) {
+			L("INFO", "mem.ramp", "step=%d alloc=%s", steps + 1, kp_errname(e));
+			stop = "alloc_fail";
+			break;
+		}
+		ids[steps++] = a.id;
+		len = a.mmapsize ? (size_t)a.mmapsize : (size_t)a.size;
+		m = KP_MMAP(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)((unsigned long long)a.id << 12));
+		if (m == MAP_FAILED) {
+			L("INFO", "mem.ramp", "step=%d map=%s", steps, kp_errname(errno));
+			stop = "map_fail";
+			break;
+		}
+		for (o = 0; o < len; o += 4096)
+			((volatile unsigned char *)m)[o] = (unsigned char)o;
+		munmap(m, len);
+		ms = (kp_now_ns() - t0) / 1000000ULL;
+		kp_meminfo(&t, &avk);
+		L("INFO", "mem.ramp", "step=%d total_mb=%d avail_mb=%llu ms=%llu", steps, steps * RAMP_STEP_MB, avk / 1024, ms); /* 每步先 flush 一行 */
+		if (ms > 2500) {
+			stop = "stall";
+			break;
+		}
+	}
+	/* /sys/class/kgsl/kgsl/proc/<pid>/ 读数（若可读） */
+	kp_fmt(proc, sizeof(proc), "/sys/class/kgsl/kgsl/proc/%d", (int)getpid());
+	{
+		static const char *const NM[3] = { "gpumem_mapped", "gpumem_unmapped", "imported_mem" };
+		for (i = 0; i < 3; i++) {
+			char path[140], txt[32];
+			int r;
+			kp_fmt(path, sizeof(path), "%s/%s", proc, NM[i]);
+			r = kp_readfile(path, txt, sizeof(txt));
+			if (r > 0) {
+				kp_tok(txt);
+				kp_fmt(pv[i], sizeof(pv[i]), "%s", txt);
+			} else
+				kp_fmt(pv[i], sizeof(pv[i]), "%s", r < 0 ? kp_errname(-r) : "empty");
+		}
+		L("INFO", "mem.ramp", "kgslproc_mapped=%s unmapped=%s imported=%s", pv[0], pv[1], pv[2]);
+	}
+	/* 按相反顺序 FREE，再核对 MemAvailable 恢复 */
+	for (i = steps - 1; i >= 0; i--) {
+		if (kp_free_id(fd, ids[i]))
+			freed_ok = 0;
+		else
+			nf++;
+	}
+	close(fd);
+	{
+		struct timespec ts = { 0, 200 * 1000 * 1000 };
+		nanosleep(&ts, NULL);
+	}
+	kp_meminfo(&tot, &av);
+	/* 恢复：回到起点 -5% MemTotal 以内（其它进程的波动不算） */
+	L(freed_ok ? "PASS" : "INFO", "mem.ramp", "peak_mb=%d freed=%s avail_recovered=%d killed=0 stop=%s ms=%llu freed_n=%d", steps * RAMP_STEP_MB,
+	  freed_ok ? "ok" : "na", av + tot / 20 >= av0, stop, (kp_now_ns() - t_start) / 1000000ULL, nf);
+}
+
 /* ------------------------------------------------------------------ */
 /* 父进程：隔离执行、限流输出                                                              */
 /* ------------------------------------------------------------------ */
@@ -1526,7 +2756,7 @@ static void handle_line(char *ln, size_t ll, struct pstate *ps)
 		const char *q = p + 5;
 		if (strncmp(q, ps->id, idl) == 0 && (q[idl] == 0 || q[idl] == ' ')) {
 			ps->main_status = p[0] == 'P' ? 'P' : (p[0] == 'F' ? 'F' : 'S');
-			if (p[0] == 'F' && strstr(q, "signal="))
+			if (p[0] == 'F' && strstr(q, " signal=SIG"))
 				ps->reported_signal = 1;
 		}
 	}
@@ -1789,13 +3019,28 @@ static int selftest_elf(const char *path)
 }
 #endif
 
-/* 启动自检：任何会在检查里发出的 kgsl 命令号都不能在禁止清单里 */
+/* 启动自检：任何会在检查里发出的 kgsl 命令号都不能在禁止清单里；permit 逻辑自己也要对 */
 static int guard_selfcheck(void)
 {
 	static const unsigned long used[] = {
 		IOCTL_KGSL_DEVICE_GETPROPERTY, IOCTL_KGSL_DRAWCTXT_CREATE, IOCTL_KGSL_DRAWCTXT_DESTROY, IOCTL_KGSL_GPUMEM_ALLOC_ID,
 		IOCTL_KGSL_GPUMEM_FREE_ID, IOCTL_KGSL_GPUOBJ_INFO,
+		/* G0B 里不靠 permit 发的号 */
+		IOCTL_KGSL_GPUOBJ_IMPORT, IOCTL_KGSL_GPUOBJ_FREE, IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS,
+		IOCTL_KGSL_SYNCSOURCE_DESTROY, IOCTL_KGSL_TIMELINE_DESTROY,
 	};
+	/* 只有 kgsl.sync / kgsl.wait 带 permit 发的号：不带 permit 必须被禁（或本来就不在清单里），带对应 permit 必须放行 */
+	static const struct {
+		unsigned long cmd;
+		unsigned permit;
+	} permitted[] = {
+		{ IOCTL_KGSL_SYNCSOURCE_CREATE, KP_PERMIT_SYNCSRC }, { IOCTL_KGSL_SYNCSOURCE_CREATE_FENCE, KP_PERMIT_SYNCSRC },
+		{ IOCTL_KGSL_SYNCSOURCE_SIGNAL_FENCE, KP_PERMIT_SYNCSRC }, { IOCTL_KGSL_TIMELINE_CREATE, KP_PERMIT_TIMELINE },
+		{ IOCTL_KGSL_TIMELINE_WAIT, KP_PERMIT_TIMELINE }, { IOCTL_KGSL_TIMELINE_QUERY, KP_PERMIT_TIMELINE },
+		{ IOCTL_KGSL_TIMELINE_SIGNAL, KP_PERMIT_TIMELINE }, { IOCTL_KGSL_TIMELINE_FENCE_GET, KP_PERMIT_TIMELINE },
+	};
+	/* 任何 permit 组合都不能放行的号 */
+	static const unsigned char never[] = { 0x32, 0x33, 0x38, 0x3d, 0x45, 0x4a, 0x54, 0x55, 0x56, 0x57, 0x5f };
 	size_t i;
 	for (i = 0; i < sizeof(used) / sizeof(used[0]); i++)
 		if (kp_nr_forbidden(_IOC_NR(used[i]))) {
@@ -1807,23 +3052,88 @@ static int guard_selfcheck(void)
 			emitf("G0 FAIL guard nr=0x%02x", (unsigned)_IOC_NR(XP[i].cmd));
 			return 0;
 		}
+	for (i = 0; i < sizeof(permitted) / sizeof(permitted[0]); i++) {
+		unsigned nr = _IOC_NR(permitted[i].cmd);
+		if (!kp_nr_forbidden(nr) || kp_nr_forbidden_ex(nr, permitted[i].permit) ||
+		    !kp_nr_forbidden_ex(nr, permitted[i].permit == KP_PERMIT_SYNCSRC ? KP_PERMIT_TIMELINE : KP_PERMIT_SYNCSRC)) {
+			emitf("G0 FAIL guard nr=0x%02x", nr);
+			return 0;
+		}
+	}
+	for (i = 0; i < sizeof(never) / sizeof(never[0]); i++)
+		if (!kp_nr_forbidden_ex(never[i], KP_PERMIT_SYNCSRC | KP_PERMIT_TIMELINE)) {
+			emitf("G0 FAIL guard nr=0x%02x", (unsigned)never[i]);
+			return 0;
+		}
 	return 1;
+}
+
+/* --g0b：新检查依次跑；任何一项超时 / 被信号杀 / 没收回子进程 -> 其余 kgsl.* 与 heap.matrix（要导入 kgsl）全部 SKIP prior_hang */
+static void run_g0b(long long deadline)
+{
+	static const struct {
+		const char *id;
+		void (*fn)(void);
+		int timeout_ms;
+		int cap_lines;
+		int info_only;
+	} G[] = {
+		{ "kgsl.prop.g0b", chk_prop_g0b, 3000, 14, 1 },   { "kgsl.xperm.cal", chk_xperm_cal, 2500, 4, 1 },
+		{ "kgsl.ctx.vk", chk_ctx_vk, 3000, 4, 1 },        { "kgsl.mem.matrix", chk_mem_matrix, 4000, 8, 0 },
+		{ "kgsl.svm", chk_svm, 4000, 8, 0 },              { "kgsl.sync", chk_sync, 4000, 8, 0 },
+		{ "kgsl.wait", chk_wait, 4000, 8, 1 },            { "heap.matrix", chk_heap, 4000, 24, 1 },
+	};
+	char st = run_isolated("kgsl.open", chk_open, 3000, deadline, 0, 6);
+	int have_open = st == 'P', hang = g_last_hang;
+	size_t k;
+	for (k = 0; k < sizeof(G) / sizeof(G[0]); k++) {
+		if (hang) {
+			emitf("G0 SKIP %s reason=prior_hang", G[k].id);
+			continue;
+		}
+		if (!have_open) {
+			emitf("G0 SKIP %s reason=no_open", G[k].id);
+			continue;
+		}
+		run_isolated(G[k].id, G[k].fn, G[k].timeout_ms, deadline, G[k].info_only, G[k].cap_lines);
+		hang = g_last_hang;
+	}
 }
 
 int main(int argc, char **argv)
 {
 	long long start = kp_now_ms(), budget = KP_DEFAULT_BUDGET_MS, deadline;
 	char st;
-	int have_open = 0;
+	int have_open = 0, g0b = 0, only_ramp = 0, np = 0, i;
+	const char *pos[2] = { NULL, NULL };
 
 	signal(SIGPIPE, SIG_IGN);
 #ifdef KP_SELFTEST
 	if (argc >= 3 && strcmp(argv[1], "--selftest-elf") == 0)
 		return selftest_elf(argv[2]);
 #endif
-	g_maps = (argc > 1 && strcmp(argv[1], "-") != 0 && argv[1][0]) ? argv[1] : NULL;
-	if (argc > 2) {
-		long v = atol(argv[2]);
+	for (i = 1; i < argc; i++) {
+		const char *a = argv[i];
+		if (strcmp(a, "--g0b") == 0)
+			g0b = 1;
+		else if (strcmp(a, "--only=ramp") == 0)
+			only_ramp = 1;
+		else if (strncmp(a, "--ramp-mib=", 11) == 0)
+			g_ramp_mib = atol(a + 11);
+		else if (a[0] == '-' && a[1] == '-')
+			continue; /* 不认识的 flag 忽略 */
+		else if (np < 2)
+			pos[np++] = a;
+	}
+	if (g0b && only_ramp)
+		g0b = 0; /* --only=ramp 优先 */
+	if (g0b)
+		budget = KP_G0B_BUDGET_MS;
+	else if (only_ramp)
+		budget = KP_RAMP_BUDGET_MS;
+	g_maps = (pos[0] && strcmp(pos[0], "-") != 0 && pos[0][0]) ? pos[0] : NULL;
+	if (pos[1]) {
+		long v = atol(pos[1]);
 		if (v >= 1000)
 			budget = v > KP_MAX_BUDGET_MS ? KP_MAX_BUDGET_MS : v;
 	}
@@ -1834,34 +3144,42 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
-	run_isolated("env.page", chk_env, 2000, deadline, 0, 12);
-	st = run_isolated("kgsl.open", chk_open, 3000, deadline, 0, 6);
-	have_open = st == 'P';
-	{
-		/* kgsl.* 检查依次跑；任何一项超时 / 被信号杀 / 没收回子进程，其余 kgsl.* 一律 SKIP prior_hang（不在可能卡死的驱动上继续申请内存、建上下文） */
-		static const struct {
-			const char *id;
-			void (*fn)(void);
-			int cap;
-		} KG[] = { { "kgsl.prop", chk_prop, 30 }, { "kgsl.xperm", chk_xperm, 16 }, { "kgsl.mem", chk_mem, 10 }, { "kgsl.ctx", chk_ctx, 6 } };
-		int hang = g_last_hang, k;
-		for (k = 0; k < 4; k++) {
-			if (hang) {
-				emitf("G0 SKIP %s reason=prior_hang", KG[k].id);
-				continue;
+	if (only_ramp) {
+		if (g_ramp_mib < 32)
+			g_ramp_mib = 128; /* 没给或太小：取下限 128 MB */
+		run_isolated("mem.ramp", chk_ramp, 15000, deadline, 0, 26);
+	} else if (g0b) {
+		run_g0b(deadline);
+	} else {
+		run_isolated("env.page", chk_env, 2000, deadline, 0, 12);
+		st = run_isolated("kgsl.open", chk_open, 3000, deadline, 0, 6);
+		have_open = st == 'P';
+		{
+			/* kgsl.* 检查依次跑；任何一项超时 / 被信号杀 / 没收回子进程，其余 kgsl.* 一律 SKIP prior_hang（不在可能卡死的驱动上继续申请内存、建上下文） */
+			static const struct {
+				const char *id;
+				void (*fn)(void);
+				int cap;
+			} KG[] = { { "kgsl.prop", chk_prop, 30 }, { "kgsl.xperm", chk_xperm, 16 }, { "kgsl.mem", chk_mem, 10 }, { "kgsl.ctx", chk_ctx, 6 } };
+			int hang = g_last_hang, k;
+			for (k = 0; k < 4; k++) {
+				if (hang) {
+					emitf("G0 SKIP %s reason=prior_hang", KG[k].id);
+					continue;
+				}
+				if (!have_open) {
+					emitf("G0 SKIP %s reason=no_open", KG[k].id);
+					continue;
+				}
+				run_isolated(KG[k].id, KG[k].fn, 4000, deadline, 0, KG[k].cap);
+				hang = g_last_hang;
 			}
-			if (!have_open) {
-				emitf("G0 SKIP %s reason=no_open", KG[k].id);
-				continue;
-			}
-			run_isolated(KG[k].id, KG[k].fn, 4000, deadline, 0, KG[k].cap);
-			hang = g_last_hang;
 		}
+		run_isolated("lib.core", chk_lib, 8000, deadline, 0, 110);
+		run_isolated("lib.props", chk_props, 2000, deadline, 1, 8);
+		run_isolated("dev.inventory", chk_dev, 2000, deadline, 1, 12);
+		run_isolated("sys.inventory", chk_sys, 3000, deadline, 1, 30);
 	}
-	run_isolated("lib.core", chk_lib, 8000, deadline, 0, 110);
-	run_isolated("lib.props", chk_props, 2000, deadline, 1, 8);
-	run_isolated("dev.inventory", chk_dev, 2000, deadline, 1, 12);
-	run_isolated("sys.inventory", chk_sys, 3000, deadline, 1, 30);
 
 	if (g_dropped) {
 		char b[80];

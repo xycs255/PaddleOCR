@@ -28,17 +28,26 @@ echo "输出目录：$OUT"
 ok "NDK 编 libkgslprobe.so（可执行）"
 "$T/aarch64-linux-android29-clang" -O2 -Wall -Wextra -Werror -shared -fPIC -fvisibility=hidden -s -o "$OUT/libgpuprobe.so" "$HERE/gpuprobe_jni.c" -llog -ldl
 ok "NDK 编 libgpuprobe.so（JNI）"
+"$T/aarch64-linux-android29-clang" -O2 -Wall -Wextra -Werror -shared -fPIC -fvisibility=hidden -s -o "$OUT/libgputrace.so" "$HERE/gputrace_jni.c" -llog -ldl
+ok "NDK 编 libgputrace.so（JNI，trace.real 工作负载 + seccomp 追踪核心）"
+"$T/aarch64-linux-android29-clang" -O1 -g -Wall -Wextra -Werror -fsyntax-only -Wno-unused-function -D_GNU_SOURCE -x c "$HERE/gputrace_core.h"
+ok "NDK 单独编 gputrace_core.h（aarch64 汇编桩 + BPF + 处理函数，-Werror）"
 
 # ---------- 2) ELF 属性 ----------
 "$T/llvm-readelf" -d "$OUT/libgpuprobe.so" | grep NEEDED > "$OUT/needed.txt" || true
 if grep -Ev 'liblog\.so|libc\.so|libdl\.so|libm\.so' "$OUT/needed.txt" | grep -q .; then fail "libgpuprobe.so 的 NEEDED 超出 liblog/libc/libdl/libm"; cat "$OUT/needed.txt" >&2; else ok "libgpuprobe.so NEEDED 只有 liblog/libc/libdl"; fi
 "$T/llvm-nm" -D --defined-only "$OUT/libgpuprobe.so" | awk '{print $3}' | sort > "$OUT/exports.txt"
-if grep -Ev '^(JNI_OnLoad|Java_com_xycs_vmbench_GpuProbeNative_(abi|run|guardOff))$' "$OUT/exports.txt" | grep -q .; then fail "libgpuprobe.so 导出了多余符号"; cat "$OUT/exports.txt" >&2; else ok "libgpuprobe.so 只导出 Java_com_xycs_vmbench_GpuProbeNative_{abi,run,guardOff}"; fi
+if grep -Ev '^(JNI_OnLoad|Java_com_xycs_vmbench_GpuProbeNative_(abi|run|guardOff|surfLoop))$' "$OUT/exports.txt" | grep -q .; then fail "libgpuprobe.so 导出了多余符号"; cat "$OUT/exports.txt" >&2; else ok "libgpuprobe.so 只导出 Java_com_xycs_vmbench_GpuProbeNative_{abi,run,guardOff,surfLoop}"; fi
+"$T/llvm-readelf" -d "$OUT/libgputrace.so" | grep NEEDED > "$OUT/needed-gt.txt" || true
+if grep -Ev 'liblog\.so|libc\.so|libdl\.so|libm\.so' "$OUT/needed-gt.txt" | grep -q .; then fail "libgputrace.so 的 NEEDED 超出 liblog/libc/libdl/libm"; cat "$OUT/needed-gt.txt" >&2; else ok "libgputrace.so NEEDED 只有 liblog/libc/libdl（EGL / GLES / Vulkan / libandroid 全 dlopen）"; fi
+"$T/llvm-nm" -D --defined-only "$OUT/libgputrace.so" | awk '{print $3}' | sort > "$OUT/exports-gt.txt"
+if grep -Ev '^(JNI_OnLoad|Java_com_xycs_vmbench_GpuTraceNative_(abi|run))$' "$OUT/exports-gt.txt" | grep -q .; then fail "libgputrace.so 导出了多余符号"; cat "$OUT/exports-gt.txt" >&2; else ok "libgputrace.so 只导出 Java_com_xycs_vmbench_GpuTraceNative_{abi,run}"; fi
+grep -q 'GpuTraceNative_run' "$OUT/exports-gt.txt" && grep -q 'GpuTraceNative_abi' "$OUT/exports-gt.txt" && ok "libgputrace.so 导出了 abi 与 run" || fail "libgputrace.so 缺 abi / run 导出"
 "$T/llvm-readelf" -h "$OUT/libkgslprobe.so" | grep -q 'Type:.*DYN' && ok "libkgslprobe.so 是 PIE（DYN）" || fail "libkgslprobe.so 不是 PIE"
 "$T/llvm-readelf" -d "$OUT/libkgslprobe.so" | grep NEEDED | grep -Ev 'libc\.so|libdl\.so|libm\.so' | grep -q . && fail "libkgslprobe.so NEEDED 多余" || ok "libkgslprobe.so NEEDED 只有 libc/libdl"
 
 # ---------- 3) host：kgslprobe（ASan + UBSan，-DKP_SELFTEST） ----------
-gcc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -DKP_SELFTEST -o "$OUT/kp-host" "$HERE/kgslprobe.c"
+gcc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -DKP_SELFTEST -pthread -o "$OUT/kp-host" "$HERE/kgslprobe.c"
 ok "host gcc 编 kp-host（ASan/UBSan）"
 export ASAN_OPTIONS=detect_leaks=0
 
@@ -159,6 +168,129 @@ cp /bin/true "$R/vendor/lib64/egl/libEGL_adreno.so"; cp /bin/true "$R/vendor/lib
 must '^G0 PASS lib.core unreadable=none .*found=egl,gles,' "$OUT/kp.lib2.txt" "lib.core 有正面证据才 PASS"
 mustnot '/etc/passwd' "$OUT/kp.lib.txt" "maps 之外的路径不进清单"
 
+
+# ---------- 3b) G0B：kgslprobe --g0b / --only=ramp ----------
+# (a) host 没有 kgsl：门卫 kgsl.open FAIL，8 项全部 SKIP no_open，仍以 G0 done 结尾
+KP_ARGS=(- 8000 --g0b)
+run_kp "$OUT/kp.g0b.nokgsl.txt" X=1
+if [ ! -e /dev/kgsl-3d0 ]; then
+  must '^G0 FAIL kgsl.open err=ENOENT' "$OUT/kp.g0b.nokgsl.txt" "--g0b：host 无 kgsl -> kgsl.open FAIL ENOENT"
+  for c in kgsl.prop.g0b kgsl.xperm.cal kgsl.ctx.vk kgsl.mem.matrix kgsl.svm kgsl.sync kgsl.wait heap.matrix; do
+    must "^G0 SKIP $c reason=no_open" "$OUT/kp.g0b.nokgsl.txt" "--g0b：$c SKIP no_open"
+  done
+  mustnot '^G0 (PASS|INFO) env.page' "$OUT/kp.g0b.nokgsl.txt" "--g0b 只跑 G0B 的检查（不带 G0A 的 env.page）"
+fi
+tail -n1 "$OUT/kp.g0b.nokgsl.txt" | grep -q '^G0 done checks=' && ok "--g0b 末行是 G0 done" || fail "--g0b 末行不是 G0 done"
+
+# (b) 假 kgsl 驱动（kgslprobe_host_test.c）：把 svm / sync / wait / matrix / heap / ramp 的逻辑真的跑一遍。
+#     SVM 窗口 [64G,256G) 与 ASan 的影子内存撞车，所以逻辑测试用 UBSan 版；ASan 版用 FK_NO_SVM=1 跑其余部分查内存错误。
+gcc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=undefined -pthread -o "$OUT/kp-fake" "$HERE/kgslprobe_host_test.c"
+gcc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -pthread -o "$OUT/kp-fake-asan" "$HERE/kgslprobe_host_test.c"
+ok "host gcc 编 kp-fake / kp-fake-asan（假 kgsl 驱动）"
+FR="$OUT/fakeroot"; rm -rf "$FR"; mkdir -p "$FR/dev/dma_heap" "$FR/proc"
+for n in system system-uncached qcom,system qcom,secure_display qcom,cma-secure qcom,tui qcom,qseecom qcom,camera; do : > "$FR/dev/dma_heap/$n"; done
+printf 'MemTotal:       16000000 kB\nMemFree:         1000000 kB\nMemAvailable:   12000000 kB\n' > "$FR/proc/meminfo"
+run_fk() { # run_fk <输出> <二进制> <参数串> <环境...>
+  local out="$1" bin="$2" args="$3"; shift 3
+  # shellcheck disable=SC2086
+  ( env "$@" timeout 100 "$OUT/$bin" - 30000 $args > "$out" 2> "$out.err" ) || true
+}
+lim_ok() { # lim_ok <文件> <说明>
+  local n b
+  n=$(wc -l < "$1"); b=$(wc -c < "$1")
+  [ "$n" -le 260 ] && [ "$b" -le 16384 ] && ok "$2 输出 $n 行 / $b 字节在上限内" || fail "$2 输出超限 $n/$b"
+  if grep -Eq '[^ -~]' "$1"; then fail "$2 输出含非可见 ASCII"; else ok "$2 输出全是可见 ASCII"; fi
+  if awk '{ if (length($0) > 200) bad = 1 } END { exit bad ? 0 : 1 }' "$1"; then fail "$2 有单行 > 200 字节"; else ok "$2 单行 <= 200 字节"; fi
+  tail -n1 "$1" | grep -q '^G0 done checks=' && ok "$2 末行是 G0 done" || fail "$2 末行不是 G0 done"
+}
+KGSL_ASAN_ENV=(FK_NO_SVM=1 KP_ROOT="$FR" ASAN_OPTIONS=detect_leaks=0)
+run_fk "$OUT/fk.normal.txt" kp-fake "--g0b" KP_ROOT="$FR" FK_ION=1
+F="$OUT/fk.normal.txt"
+lim_ok "$F" "假 kgsl --g0b"
+must '^G0 PASS kgsl.open' "$F" "假 kgsl：kgsl.open PASS"
+must '^G0 INFO kgsl.prop.gpu_va64_size ok=1 size=8 val=0x4000000000 expected_256g=1' "$F" "prop 0x2C：size=8，256G"
+must '^G0 INFO kgsl.prop.g0b ok=7 err=0 va64=0x4000000000 va64_expected=1' "$F" "prop.g0b 汇总"
+must '^G0 INFO kgsl.xperm.cal READ_CALIBRATED_TIMESTAMPS=EINVAL optional=1 denied=0' "$F" "xperm.cal：EINVAL 视为放行（optional）"
+must '^G0 INFO kgsl.ctx.vk result=ok ' "$F" "ctx.vk result=ok"
+must '^G0 PASS kgsl.mem.matrix ok=10/12 cpu_wb_4k=ok ' "$F" "mem.matrix：CPU_MAP+UNCACHED 不支持、其余 10/12"
+must '^G0 INFO kgsl.mem.matrix.4k_cpu wc=ok wb=ok uc=alloc_EINVAL' "$F" "mem.matrix 4k_cpu 行"
+must '^G0 PASS kgsl.svm in_ok=5/5 id_ok=5 lo=0x1000000000 hi=0x4000000000 ' "$F" "svm：5 个窗口内地址全 OK，二分得到 64G / 256G"
+must '^G0 INFO kgsl.svm out_below=ENOMEM out_above=ENOMEM cross=ENOMEM unaligned=EINVAL len_mismatch=ERANGE partial=ERANGE' "$F" "svm：窗口外 / 跨界 ENOMEM、未对齐 EINVAL、len 不符 ERANGE"
+must '^G0 INFO kgsl.svm align4k=4k align64k=64k align1m=1m align2m=2m remap_same=EBUSY remap_any=EBUSY' "$F" "svm：对齐按对象大小；再映射 EBUSY"
+must '^G0 PASS kgsl.sync src_create=ok fence=ok signal=ok ' "$F" "sync：syncsource 往返 PASS"
+must '^G0 INFO kgsl.sync tl_create=ok tl_fence=ok tl_signal=ok ' "$F" "sync：timeline 往返"
+mustnot 'kgsl.sync .*(poll_timeouts=[1-9])' "$F" "sync：没有未被唤醒的轮次"
+must '^G0 INFO kgsl.wait to1_p50_ms=[0-9.]+ .*tv0=EBUSY ' "$F" "wait：tv=0 -> EBUSY"
+must '^G0 INFO kgsl.wait.restart_a sa_restart=1 ret=ETIMEDOUT .*retimed=1' "$F" "wait：SA_RESTART 下相对超时被重新计时"
+must '^G0 INFO kgsl.wait.restart_b sa_restart=0 ret=EINTR ' "$F" "wait：无 SA_RESTART -> EINTR"
+must '^G0 INFO heap.matrix.qcom_system open=ok alloc=ok mmap=ok sync=ok seek=[0-9]+ import=ok ' "$F" "heap：逐节点 open/alloc/mmap/sync/seek/import（逗号换成下划线）"
+must '^G0 INFO heap.matrix.qcom_secure_display open=ok alloc=skipped_secure' "$F" "heap：secure 节点只 open 不 alloc"
+must '^G0 INFO heap.matrix.qcom_tui open=ok alloc=skipped_policy' "$F" "heap：非 allowlist 节点（qcom,tui）只 open 不 alloc"
+must '^G0 INFO heap.matrix.qcom_qseecom open=ok alloc=skipped_policy' "$F" "heap：qcom,qseecom 只 open 不 alloc"
+must '^G0 INFO heap.matrix.qcom_camera open=ok alloc=skipped_policy' "$F" "heap：qcom,camera 只 open 不 alloc"
+mustnot 'FK_FORBIDDEN_HEAP_ALLOC' "$F.err" "heap：对非 allowlist 节点没有发过任何 alloc ioctl"
+must '^G0 INFO heap.matrix nodes=8 alloc_ok=3 import_ok=3 shim_backend=system,system-uncached' "$F" "heap：汇总与 shim_backend"
+must '^G0 INFO heap.matrix.ion open=ok' "$F" "heap：/dev/ion 可开时有 open=ok"
+# ASan 版（FK_NO_SVM）：其余逻辑无内存错误
+run_fk "$OUT/fk.asan.txt" kp-fake-asan "--g0b" "${KGSL_ASAN_ENV[@]}"
+lim_ok "$OUT/fk.asan.txt" "假 kgsl ASan --g0b"
+if [ -s "$OUT/fk.asan.txt.err" ]; then fail "假 kgsl ASan 报错"; sed -n '1,20p' "$OUT/fk.asan.txt.err" >&2; else ok "假 kgsl ASan/UBSan 无报错"; fi
+must '^G0 PASS kgsl.sync ' "$OUT/fk.asan.txt" "ASan 版 sync PASS"
+# 驱动拒绝 / 不支持
+run_fk "$OUT/fk.denysync.txt" kp-fake "--g0b" FK_DENY_SYNC=1 KP_ROOT="$FR"
+must '^G0 FAIL kgsl.sync src_create=EACCES ' "$OUT/fk.denysync.txt" "SELinux 拒绝 syncsource -> FAIL，带 errno"
+must '^G0 INFO kgsl.sync denied=SYNCSOURCE,TIMELINE' "$OUT/fk.denysync.txt" "sync 被拒时 denied= 点名"
+mustnot 'kgsl.(wait|heap.matrix) reason=prior_hang' "$OUT/fk.denysync.txt" "sync 报告了 key=signal=... 不会被父进程当成崩溃（断路器不误触发）"
+must '^G0 (INFO|PASS|FAIL) kgsl.wait ' "$OUT/fk.denysync.txt" "sync 被拒后 wait 仍照跑"
+run_fk "$OUT/fk.novk.txt" kp-fake "--g0b" FK_NO_VK=1
+must '^G0 INFO kgsl.ctx.vk result=fail err=EINVAL' "$OUT/fk.novk.txt" "VK 上下文被拒 -> result=fail err=EINVAL（INFO，不拉低整体）"
+run_fk "$OUT/fk.alloclim.txt" kp-fake "--g0b" FK_ALLOC_LIMIT_MB=1
+lim_ok "$OUT/fk.alloclim.txt" "分配上限 1 MB"
+mustnot 'reason=prior_hang' "$OUT/fk.alloclim.txt" "分配上限：不触发断路器"
+run_fk "$OUT/fk.nosvm.txt" kp-fake "--g0b" FK_NO_SVM=1
+must '^G0 FAIL kgsl.svm in_ok=0/5 ' "$OUT/fk.nosvm.txt" "驱动不支持 USE_CPU_MAP -> svm FAIL（不是 PASS）"
+run_fk "$OUT/fk.nokgsl.txt" kp-fake "--g0b" FK_NO_KGSL=1
+must '^G0 SKIP kgsl.svm reason=no_open' "$OUT/fk.nokgsl.txt" "假驱动 ENOENT -> 其余 SKIP no_open"
+run_fk "$OUT/fk.heapdeny.txt" kp-fake "--g0b" KP_ROOT="$FR" FK_HEAP_DENY=system
+must '^G0 INFO heap.matrix.system open=EACCES' "$OUT/fk.heapdeny.txt" "dma-heap 节点 EACCES 被如实记录"
+# 故障注入：新 id 上 segv / hang
+run_fk "$OUT/fk.svmsegv.txt" kp-fake "--g0b" KP_FAULT=kgsl.svm:segv
+must '^G0 FAIL kgsl.svm signal=SIGSEGV via=child' "$OUT/fk.svmsegv.txt" "kgsl.svm 内 SIGSEGV 被隔离"
+must '^G0 SKIP kgsl.sync reason=prior_hang' "$OUT/fk.svmsegv.txt" "崩溃后其余 kgsl 检查 SKIP prior_hang（断路器）"
+must '^G0 PASS kgsl.mem.matrix ' "$OUT/fk.svmsegv.txt" "崩溃之前的检查结果保留"
+s=$(date +%s%N); run_fk "$OUT/fk.syncpanic.txt" kp-fake "--g0b" KP_FAULT=kgsl.sync:hang; e=$(date +%s%N)
+ms=$(( (e - s) / 1000000 ))
+must '^G0 FAIL kgsl.sync reason=timeout ms=4000' "$OUT/fk.syncpanic.txt" "kgsl.sync 挂住被父进程 4 s 超时杀掉"
+must '^G0 SKIP kgsl.wait reason=prior_hang' "$OUT/fk.syncpanic.txt" "挂住之后 kgsl.wait SKIP prior_hang"
+must '^G0 SKIP heap.matrix reason=prior_hang' "$OUT/fk.syncpanic.txt" "挂住之后 heap.matrix SKIP prior_hang"
+[ "$ms" -lt 12000 ] && ok "挂住测试总耗时 ${ms} ms" || fail "挂住测试耗时 ${ms} ms"
+run_fk "$OUT/fk.flood.txt" kp-fake "--g0b" KP_FAULT=kgsl.svm:flood
+lim_ok "$OUT/fk.flood.txt" "svm 刷屏"
+must '^G0 INFO truncated lines=[0-9]+' "$OUT/fk.flood.txt" "svm 刷屏后出现 truncated"
+run_fk "$OUT/fk.garb.txt" kp-fake "--g0b" KP_FAULT=kgsl.svm:garbage
+mustnot 'G0 BOGUS|checks=999' "$OUT/fk.garb.txt" "svm 垃圾输出被丢弃"
+# 预算：给 1.5 s，svm 挂住 -> 之后全 SKIP（budget 或 prior_hang）
+( KP_FAULT=kgsl.svm:hang timeout 30 "$OUT/kp-fake" - 1500 --g0b > "$OUT/fk.budget.txt" 2>&1 ) || true
+must '^G0 (FAIL|SKIP) kgsl.svm ' "$OUT/fk.budget.txt" "小预算下 svm 有结论"
+tail -n1 "$OUT/fk.budget.txt" | grep -q '^G0 done' && ok "小预算下仍以 G0 done 结尾" || fail "小预算末行不是 G0 done"
+
+# (c) mem.ramp：--only=ramp --ramp-mib=N（假 meminfo 经 KP_ROOT）
+run_fk "$OUT/fk.ramp.txt" kp-fake "--only=ramp --ramp-mib=128" KP_ROOT="$FR"
+lim_ok "$OUT/fk.ramp.txt" "mem.ramp"
+must '^G0 INFO mem.ramp limit_mb=128 step_mb=32 ' "$OUT/fk.ramp.txt" "ramp：上限 128 MB / 步长 32 MB"
+must '^G0 PASS mem.ramp peak_mb=128 freed=ok avail_recovered=1 killed=0 stop=limit ' "$OUT/fk.ramp.txt" "ramp：到上限、全部释放、MemAvailable 恢复、killed=0"
+mustnot 'kgsl.(prop|svm|sync)' "$OUT/fk.ramp.txt" "--only=ramp 不跑别的检查"
+run_fk "$OUT/fk.ramp2.txt" kp-fake "--only=ramp --ramp-mib=512" KP_ROOT="$FR" FK_ALLOC_LIMIT_MB=64
+must '^G0 (PASS|INFO|FAIL) mem.ramp .*peak_mb=64 .*stop=' "$OUT/fk.ramp2.txt" "ramp：驱动 ENOMEM 即停，peak 记录分配成功的部分"
+mustnot 'stop=limit' "$OUT/fk.ramp2.txt" "ramp：因 ENOMEM 停，不是 limit"
+printf 'MemTotal:       16000000 kB\nMemFree:          100000 kB\nMemAvailable:    3000000 kB\n' > "$FR/proc/meminfo"
+run_fk "$OUT/fk.ramp3.txt" kp-fake "--only=ramp --ramp-mib=512" KP_ROOT="$FR"
+must '^G0 (PASS|INFO|FAIL) mem.ramp .*stop=(low_avail|memavail|avail)' "$OUT/fk.ramp3.txt" "ramp：MemAvailable < 25% MemTotal 时不开始 / 即停"
+run_fk "$OUT/fk.ramp4.txt" kp-fake "--only=ramp --ramp-mib=1" KP_ROOT="$FR"
+must '^G0 INFO mem.ramp limit_mb=' "$OUT/fk.ramp4.txt" "ramp：过小的 --ramp-mib 取下限"
+run_fk "$OUT/fk.rampsegv.txt" kp-fake "--only=ramp --ramp-mib=128" KP_FAULT=mem.ramp:segv
+must '^G0 FAIL mem.ramp signal=SIGSEGV' "$OUT/fk.rampsegv.txt" "ramp 子进程崩溃被隔离"
+
 # ---------- 4) host：gpuprobe_jni.c（假 JNIEnv，-DGP_SELFTEST） ----------
 HI="$OUT/hostinc"; mkdir -p "$HI/sys" "$HI/android"
 printf '#define PROP_VALUE_MAX 92\nint __system_property_get(const char *name, char *value);\n' > "$HI/sys/system_properties.h"
@@ -182,9 +314,61 @@ run_gp gp-host "$OUT/gp.abort.txt" 1 GP_FAULT=vk.info:abort
 must '^G0 FAIL vk.info signal=SIGABRT' "$OUT/gp.abort.txt" "进程内守卫拦下 SIGABRT"
 run_gp gp-host-plain "$OUT/gp.sigsys.txt" 1 GP_FAULT=asurf.api:sigsys
 must '^G0 FAIL asurf.api signal=SIGSYS nr=[0-9]+' "$OUT/gp.sigsys.txt" "进程内守卫拦下 SIGSYS 并给 nr"
+# G0B 勘误 + gpu 变体 + surf.loop（host 没有 AHB / libandroid：失败路径不崩，格式正确）
+must '^G0 (FAIL|SKIP) ahb.alloc ' "$OUT/gp.normal.txt" "host 无 AHB：ahb.alloc FAIL/SKIP（不崩）"
+must '^G0 SKIP ahb.alloc.gpu reason=no_symbols' "$OUT/gp.normal.txt" "ahb.alloc.gpu 无符号时 SKIP"
+must '^G0 SKIP ahb.dmabuf.gpu reason=no_ahb' "$OUT/gp.normal.txt" "ahb.dmabuf.gpu 无 AHB 时 SKIP"
+must '^G0 SKIP ahb.kgsl_import.gpu reason=no_dmabuf' "$OUT/gp.normal.txt" "ahb.kgsl_import.gpu 无 dma-buf 时 SKIP"
+must '^G0 SKIP ahb.kgsl_import reason=no_dmabuf' "$OUT/gp.normal.txt" "ahb.kgsl_import 无 dma-buf 时 SKIP"
+run_gp gp-host "$OUT/gp.gpufault.txt" 1 GP_FAULT=ahb.dmabuf.gpu:segv
+must '^G0 FAIL ahb.dmabuf.gpu signal=SIGSEGV' "$OUT/gp.gpufault.txt" "gpu 变体的步骤也在守卫里"
+( "$OUT/gp-host" --surf-loop > "$OUT/gp.surf.txt" 2>"$OUT/gp.surf.err" ) || fail "surfLoop host 调用失败"
+must '^G0 SKIP surf.loop reason=no_symbols missing=libandroid.so' "$OUT/gp.surf.txt" "surfLoop mode 0：无 libandroid.so -> SKIP no_symbols"
+must '^G0 INFO surf.loop fps60=na reason_fps60=no_symbols' "$OUT/gp.surf.txt" "surfLoop mode 1：fps60=na"
+mustnot '^G0 done' "$OUT/gp.surf.txt" "surfLoop 不输出 G0 done"
+( "$OUT/gp-host" --surf-stats > "$OUT/gp.surfstats.txt" 2>"$OUT/gp.surfstats.err" ) || fail "surf 统计自测失败"
+must '^G0 INFO surf.loop.default hz=120 frames=300 submitted=300 completes=300 releases=298 latch_p50_ms=8.3 latch_p95_ms=8.3 latch_p99_ms=8.3 over2x=1 p2r_p50_ms=24.0 p2r_p99_ms=24.0 fr_ret=na eff_hz=120.0' "$OUT/gp.surfstats.txt" "surf 统计：120 Hz、一次 25 ms 卡顿 -> over2x=1（单个离群值不到 p99）"
+must '^G0 INFO surf.loop.default skipped=0 fill_err=0 pass60=1 relcb=1 fr_txn=0 dur_ms=2600 intervals=299' "$OUT/gp.surfstats.txt" "surf 统计：pass60=1"
+must '^G0 INFO surf.loop.fps60 hz=0 frames=0 submitted=0 completes=0 releases=0 latch_p50_ms=na latch_p95_ms=na latch_p99_ms=na over2x=0 p2r_p50_ms=na p2r_p99_ms=na fr_ret=0 eff_hz=na' "$OUT/gp.surfstats.txt" "surf 统计：空数据不除零"
+mustnot '.{201,}' "$OUT/gp.surfstats.txt" "surf 明细行 <= 200 字节"
+if [ -s "$OUT/gp.surfstats.err" ] || [ -s "$OUT/gp.surf.err" ]; then fail "surf 自测 ASan/UBSan 报错"; cat "$OUT/gp.surfstats.err" "$OUT/gp.surf.err" >&2; else ok "surf 自测无 sanitizer 报错"; fi
+( "$OUT/gp-host" --fence-own > "$OUT/gp.fence.txt" 2>"$OUT/gp.fence.err" ) || true
+must '^fence_own ok$' "$OUT/gp.fence.txt" "sl_fill：fence 只关一次（lock 收到 -1，不会重复 close 到别人的 fd）"
+[ -s "$OUT/gp.fence.err" ] && { fail "fence_own 有 sanitizer 报错"; head -20 "$OUT/gp.fence.err" >&2; } || ok "fence_own 无 sanitizer 报错"
 ( "$OUT/gp-host" /nonexistent-dir 1 > "$OUT/gp.baddir.txt" 2>&1 ) || true
 must '^G0 FAIL jni.outdir' "$OUT/gp.baddir.txt" "outDir 不存在 -> jni.outdir"
 
+# ---------- 5) host：gputrace_core.h / gputrace_jni.c（x86_64 syscall 桩 + 真 seccomp TRAP） ----------
+GTFLAGS=("${GPFLAGS[@]}")
+gcc "${GTFLAGS[@]}" -Werror -fsanitize=address,undefined -o "$OUT/gt-pure" "$HERE/gputrace_host_test.c" -ldl -lpthread
+gcc "${GTFLAGS[@]}" -Werror -o "$OUT/gt-plain" "$HERE/gputrace_host_test.c" -ldl -lpthread   # seccomp 的 SIGSYS / 汇编桩与 ASan 不兼容：无 sanitizer 版
+ok "host gcc 编 gt-pure（ASan/UBSan）/ gt-plain（真 seccomp）"
+"$OUT/gt-pure" --pure > "$OUT/gt.pure.txt" 2> "$OUT/gt.pure.err" && must '^pure ok$' "$OUT/gt.pure.txt" "gputrace 纯逻辑自测通过（直方图 / 已知表对账 / 聚合 / 估计 / 格式上限）" || { fail "gputrace --pure 失败"; cat "$OUT/gt.pure.err" >&2; }
+[ -s "$OUT/gt.pure.err" ] && { fail "gputrace --pure 有 stderr 输出（sanitizer 或检查失败）"; head -20 "$OUT/gt.pure.err" >&2; } || ok "gputrace --pure 无 sanitizer 报错"
+( timeout 120 "$OUT/gt-plain" --trap > "$OUT/gt.trap.txt" 2> "$OUT/gt.trap.err" ) || true
+must '^trap ok$' "$OUT/gt.trap.txt" "gputrace 真 seccomp 自测通过（计数 / errno 透传 / type 白名单 / 线程继承 / 外来 SIGSYS / 事件环溢出）"
+[ -s "$OUT/gt.trap.err" ] && { fail "gputrace --trap 失败"; head -20 "$OUT/gt.trap.err" >&2; } || ok "gputrace --trap 无失败项"
+mkdir -p "$OUT/gtrun"
+for f in none segv abort hang; do
+  rm -rf "$OUT/gtrun/$f"; mkdir -p "$OUT/gtrun/$f"
+  ( GT_FAULT=$f timeout 60 "$OUT/gt-plain" --run "$OUT/gtrun/$f" > "$OUT/gt.run.$f.txt" 2> "$OUT/gt.run.$f.err" ) || true
+done
+must '^G0 (PASS|FAIL) trace.real proc=ok filt=ok ' "$OUT/gt.run.none.txt" "trace run：host 上流程走完，trace.real 行格式对"
+must '^G0 SKIP trace.real reason=reentry' "$OUT/gt.run.none.txt" "trace run：同进程再入被拒（SKIP reentry）"
+must '^G0 FAIL trace.gl .*reason=no_symbols' "$OUT/gt.run.none.txt" "trace run：host 无 EGL -> trace.gl FAIL no_symbols（不崩）"
+mustnot '^G0 done' "$OUT/gt.run.none.txt" "trace run：不输出 G0 done（由 App 侧合并）"
+mustnot '[^ -~]' "$OUT/gt.run.none.txt" "trace run：输出全是可见 ASCII"
+mustnot '.{201,}' "$OUT/gt.run.none.txt" "trace run：每行 <= 200 字节"
+must '^G0 (PASS|FAIL) trace.real ' "$OUT/gtrun/none/trace-lines.txt" "trace run：trace-lines.txt 落盘"
+[ -s "$OUT/gtrun/none/trace.txt" ] && [ "$(wc -c < "$OUT/gtrun/none/trace.txt")" -le 262144 ] && ok "trace run：trace.txt 落盘且 <= 256 KB" || fail "trace.txt 缺失或超限"
+must 'reason=crash signal=SIGSEGV' "$OUT/gtrun/segv/trace-lines.txt" "崩溃路径：工作线程 SIGSEGV -> 看门狗写出 trace-lines.txt 并 _exit（reason=crash signal=SIGSEGV）"
+must 'reason=crash signal=SIGABRT' "$OUT/gtrun/abort/trace-lines.txt" "崩溃路径：SIGABRT 同上"
+must '^G0 FAIL trace.real .*reason=timeout' "$OUT/gt.run.hang.txt" "超时路径：工作线程挂死 -> 协调线程到预算返回 reason=timeout"
+must 'reason=timeout' "$OUT/gtrun/hang/trace-lines.txt" "超时路径：trace-lines.txt 同样落盘"
+for f in none segv abort hang; do
+  if grep -Eq 'AddressSanitizer|runtime error' "$OUT/gt.run.$f.err" 2>/dev/null; then fail "trace run $f 有 sanitizer 报错"; fi
+done
+
 if [ "$FAILED" -ne 0 ]; then echo "check-gpuprobe: 有失败项" >&2; exit 1; fi
 echo "check-gpuprobe: 全部通过（产物在 $OUT）"
-md5sum "$OUT/libkgslprobe.so" "$OUT/libgpuprobe.so"
+md5sum "$OUT/libkgslprobe.so" "$OUT/libgpuprobe.so" "$OUT/libgputrace.so"
