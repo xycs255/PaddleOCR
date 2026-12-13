@@ -80,7 +80,8 @@ fun VmSettingsScreen(c: VmConfig) {
         c.cpus, c.memMb, c.res, c.dpi, !running,
         onCpus = { v -> if (c.cpus != v) saveCfg(c, rev) { c.cpus = v } },
         onMem = { v -> if (c.memMb != v) saveCfg(c, rev) { c.memMb = v } },
-        onRes = { v -> if (c.res != v) saveCfg(c, rev) { c.res = v } },
+        // 手动 DPI 是按 720 宽设计的：在「固定预设」和「跟随手机」之间切换时改回自动，免得宽度变了密度还停在旧值
+        onRes = { v -> if (c.res != v) saveCfg(c, rev) { if (VmStore.isFollow(c.res) != VmStore.isFollow(v)) c.dpi = 0; c.res = v } },
         onDpi = { v -> if (c.dpi != v) saveCfg(c, rev) { c.dpi = v } },
         lockedHint = false,
       )

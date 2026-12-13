@@ -26,9 +26,9 @@ public final class VmConfig {
   public int cpus = 4;
   /** 0 = 自动（手机内存的 1/3，2–8 GB） */
   public int memMb;
-  /** VmStore.RES 的下标 */
+  /** 0..2 = VmStore.RES 预设下标；VmStore.RES_FOLLOW.. = 跟随手机（质量 = res - RES_FOLLOW） */
   public int res;
-  /** 0 = 按分辨率（宽 360dp） */
+  /** 0 = 自动（跟随手机：和手机同 dp 宽度；预设：宽 360dp） */
   public int dpi;
   public String root = ROOT_OFFICIAL;
   public boolean net = true;
@@ -74,7 +74,7 @@ public final class VmConfig {
   }
 
   public int[] resolution() {
-    return VmStore.RES[Math.max(0, Math.min(res, VmStore.RES.length - 1))];
+    return VmStore.sizeOf(res);
   }
 
   static VmConfig load(File dir) throws IOException {

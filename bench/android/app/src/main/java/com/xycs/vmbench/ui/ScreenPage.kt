@@ -1,26 +1,27 @@
 package com.xycs.vmbench
 
 import android.app.Activity
-import android.os.SystemClock
+import android.content.res.Configuration
+import android.os.Build
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.systemBarsIgnoringVisibility
+import androidx.compose.foundation.layout.systemGestures
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -36,60 +37,82 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.min
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import java.lang.ref.WeakReference
-import java.util.Locale
 import kotlinx.coroutines.delay
 
-// 画面页（S09 竖屏 / S11 横屏）。性能：
-// - 页面根和装 SurfaceView 的那一块不读 AppState.tick、也不读任何会变的状态；工具面板开关、边上小条开关都是 remember 的
-//   MutableState，只在各自的叶子组合里读（读取的组合会单独重组，SurfaceView 那一块不重组）。
-// - 会变的文字（状态行 / 横屏的时长胶囊）各是一个小叶子，LaunchedEffect 里每秒算一次字符串，变了才写状态。
-// - 虚拟机关了回详情：RunningGuard 这个叶子读 tick，页面根不读。
-// - 触摸和按键的路径一概没动（VmScreen 自己处理触摸）；画面上方不盖任何东西，只有「工具」面板打开时的遮罩，
-//   和铺满兜底布局里右边缘那个小把手。
+// 画面页（S09 竖屏 / S11 横屏）：真沉浸全屏。
+// - 系统栏（状态栏 + 导航栏 / 手势条）整个藏掉，从边上滑一下才临时露出；画面铺在整块屏幕上，包括刘海和手势条下面。
+// - 画面是一个 VmScreen（SurfaceView），自己在 onMeasure 里按客户机的宽高比取最大尺寸（客户机尺寸 = 手机屏幕等比缩小时正好铺满，
+//   不拉伸；预设分辨率在这台手机上会留黑边但也不失真）。触摸按这个视图归一化，所以映射是精确的。
+// - 旋转手机不重建 Activity（manifest 的 configChanges），也不重建 SurfaceView：画面只有这一处，客户机始终是竖屏，横屏时居中、两边黑。
+// - 画面页上唯一常驻的东西是右边缘一个半透明小把手（EdgeRail），点开才是按键条；「工具」面板盖在画面上，里面的东西都放在安全区里。
+// - 性能：页面根和装 SurfaceView 的那一块不读 AppState.tick、也不读任何会变的状态；工具面板开关、边上小条开关都是 remember 的
+//   MutableState，只在各自的叶子组合里读。
 
 /** 画面页的底是纯黑（两个主题一样），上面的按键条、侧栏固定用深色配色 */
 private val ScreenPal = Pal(true)
 
-/**
- * 画面圆角裁剪的总开关：SurfaceView 在高版本系统上圆角裁剪由合成器做，个别机型可能不走硬件叠加层、更费电；
- * 觉得有影响把它改成 false 就变成直角。
- */
-private const val CLIP_DISPLAY = true
-
-/** 竖屏时显示画面以外要占的高度：上边距 14 + 间距 12 + 状态行 16 + 间距 12 + 按键条 58 + 下边距 18 */
-private val ChromeV = 130.dp
-
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun VmScreenRoute(c: VmConfig) {
   val ctx = LocalContext.current
-  // 工具面板开着没有、铺满兜底布局里边上的竖条展开没有：都只在叶子里读 .value
+  // 工具面板开着没有、边上的竖条展开没有：都只在叶子里读 .value
   val sheet = remember { mutableStateOf(false) }
   val rail = remember { mutableStateOf(false) }
-  // 沉浸：藏掉手机的状态栏和导航栏（从边上滑出来）
+  // 沉浸：藏掉手机的状态栏和导航栏（从边上滑出来），画着刘海和手势条下面
   DisposableEffect(Unit) {
-    val w = (ctx as Activity).window
+    val act = ctx as Activity
+    val w = act.window
+    WindowCompat.setDecorFitsSystemWindows(w, false)
+    // 刘海：横竖屏都画到刘海下面（enableEdgeToEdge 已经设过，这里保险；离开不还原，这就是 Activity 默认的）
+    if (Build.VERSION.SDK_INT >= 28) {
+      w.attributes = w.attributes.also {
+        it.layoutInDisplayCutoutMode =
+          if (Build.VERSION.SDK_INT >= 30) WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+          else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+      }
+    }
     val ic = WindowCompat.getInsetsController(w, w.decorView)
+    // 画面页底是纯黑：系统栏图标（时钟、电量、手势条）一律用浅色，不然亮色主题下的深色图标在黑底上看不见；离开时原样还回去
+    val oldBehavior = ic.systemBarsBehavior
+    val oldLightStatus = ic.isAppearanceLightStatusBars
+    val oldLightNav = ic.isAppearanceLightNavigationBars
+    ic.isAppearanceLightStatusBars = false
+    ic.isAppearanceLightNavigationBars = false
     ic.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
     ic.hide(WindowInsetsCompat.Type.systemBars())
+    // 弹窗、输入法、下拉通知栏回来之后系统栏会露出来：窗口重新拿到焦点、回到前台时再藏一次
+    val focus = android.view.ViewTreeObserver.OnWindowFocusChangeListener { has -> if (has) ic.hide(WindowInsetsCompat.Type.systemBars()) }
+    w.decorView.viewTreeObserver.addOnWindowFocusChangeListener(focus)
+    val lifecycle = (ctx as? LifecycleOwner)?.lifecycle
+    val obs = LifecycleEventObserver { _, ev -> if (ev == Lifecycle.Event.ON_RESUME) ic.hide(WindowInsetsCompat.Type.systemBars()) }
+    lifecycle?.addObserver(obs)
     onDispose {
-      ic.show(WindowInsetsCompat.Type.systemBars())
+      lifecycle?.removeObserver(obs)
+      try {
+        w.decorView.viewTreeObserver.removeOnWindowFocusChangeListener(focus)
+      } catch (_: Exception) {
+      }
+      // 先还方向再还系统栏：方向变化和栏的 insets 变化别挤在同一帧
       AppState.host.setLandscape(null)
+      ic.systemBarsBehavior = oldBehavior
+      ic.isAppearanceLightStatusBars = oldLightStatus
+      ic.isAppearanceLightNavigationBars = oldLightNav
+      ic.show(WindowInsetsCompat.Type.systemBars())
     }
   }
   // 手机的返回 = 虚拟机的返回；退出画面用「收起」
@@ -101,57 +124,29 @@ fun VmScreenRoute(c: VmConfig) {
   }
   RunningGuard(c)
   val r = engine.screenSize(c)
-  val aspect = r[0].toFloat() / r[1]
   val exit = { AppState.back() }
   val openTools = {
     rail.value = false
     sheet.value = true
   }
-  BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black).windowInsetsPadding(WindowInsets.displayCutout)) {
-    val landscape = maxWidth > maxHeight
-    // 竖屏、下面放得下状态行和按键条：画面缩进去一点，按样稿摆
-    val portraitW = min(maxWidth - 34.dp, (maxHeight - ChromeV) * aspect)
-    // 横屏：两边各留 16 边距 + 56 侧栏 + 16 间距；画面是竖屏比例，只把手机转过来，画面不转（两边黑边）
-    val landW = min(maxWidth - 176.dp, (maxHeight - 24.dp) * aspect)
-    when {
-      !landscape && portraitW >= maxWidth * 0.7f -> {
-        val fitH = portraitW / aspect
-        Column(
-          Modifier.fillMaxSize().padding(top = 14.dp, bottom = 18.dp),
-          horizontalAlignment = Alignment.CenterHorizontally,
-          verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
-        ) {
-          VmDisplay(c, r, portraitW, fitH, 18.dp)
-          StatusLine(c)
-          ControlPill(exit, openTools)
-        }
-      }
-      // 横屏：左栏 收起 + 时长，右栏 按键 + 工具
-      landscape && landW >= 120.dp -> {
-        val fitH = landW / aspect
-        Row(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-          Column(Modifier.width(56.dp).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.SpaceBetween) {
-            CircleIconButton(Ic.Down, "收起", exit, 56.dp, ScreenPal.card, ScreenPal.text2, iconSize = 22.dp)
-            UptimeCapsule()
-          }
-          Spacer(Modifier.width(16.dp))
-          Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) { VmDisplay(c, r, landW, fitH, 14.dp) }
-          Spacer(Modifier.width(16.dp))
-          Column(Modifier.width(56.dp).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.SpaceBetween) {
-            KeyPill()
-            ToolsRailButton(openTools)
-          }
-        }
-      }
-      // 放不下：画面铺满，右边缘一个小把手，点开竖着的一条（收起 / 三个键 / 工具），几秒后自己收回去
-      else -> {
-        val fitW = min(maxWidth, maxHeight * aspect)
-        Box(Modifier.fillMaxSize()) {
-          Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { VmDisplay(c, r, fitW, fitW / aspect, 0.dp) }
-          EdgeRail(rail, exit, openTools, Modifier.align(Alignment.CenterEnd))
-        }
-      }
+  // 手机现在是不是横着（只管工具面板的列数和把手的位置；分屏时看窗口的方向才对）
+  val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+  // 系统栏藏起来时可见的 insets 是 0，所以要用 IgnoringVisibility：覆盖层放在「系统栏本来的位置」之内，加上刘海
+  val safe = WindowInsets.systemBarsIgnoringVisibility.union(WindowInsets.displayCutout)
+  Box(Modifier.fillMaxSize().background(Color.Black)) {
+    // 整个屏幕都是画面：一个 VmScreen，不加尺寸，由它自己按比例取最大。旋转时这个 AndroidView 不重建
+    Box(
+      Modifier.fillMaxSize().semantics { contentDescription = "${c.name}的画面"; role = Role.Image },
+      contentAlignment = Alignment.Center,
+    ) {
+      AndroidView(factory = { VmScreen(it, r[0], r[1], true).also { v -> liveScreen = WeakReference(v) } })
     }
+    EdgeRail(
+      rail, exit, openTools, landscape,
+      Modifier.align(Alignment.CenterEnd)
+        // 竖屏下往里缩出右边的返回手势区，横屏避开刘海和手势条
+        .windowInsetsPadding(safe.union(WindowInsets.systemGestures).only(WindowInsetsSides.End + WindowInsetsSides.Vertical)),
+    )
     ToolsSheetHost(c, sheet, landscape)
   }
 }
@@ -161,114 +156,6 @@ fun VmScreenRoute(c: VmConfig) {
 private fun RunningGuard(c: VmConfig) {
   AppState.tick
   if (!engine.isRunning(c)) LaunchedEffect(Unit) { AppState.back() }
-}
-
-/**
- * 虚拟机画面本体。AndroidView 的工厂、liveScreen、触摸都和原来一样；外面套一层 Box 只为了圆角裁剪和读屏描述。
- * 这个组合里没有任何会变的状态。
- */
-@Composable
-private fun VmDisplay(c: VmConfig, r: IntArray, w: Dp, h: Dp, radius: Dp) {
-  Box(
-    Modifier.size(w, h)
-      .then(if (CLIP_DISPLAY && radius > 0.dp) Modifier.clip(RoundedCornerShape(radius)) else Modifier)
-      .semantics { contentDescription = "${c.name}的画面"; role = Role.Image },
-  ) {
-    AndroidView(
-      factory = { VmScreen(it, r[0], r[1]).also { v -> liveScreen = WeakReference(v) } },
-      modifier = Modifier.fillMaxSize(),
-    )
-  }
-}
-
-// ---------------- 状态（每秒一次的叶子） ----------------
-
-private fun uptimeSec(): Long = if (engine.startedAt > 0) (SystemClock.elapsedRealtime() - engine.startedAt) / 1000 else 0L
-
-/** 01:12:03 */
-private fun clock(sec: Long): String =
-  String.format(Locale.ROOT, "%02d:%02d:%02d", sec / 3600, sec / 60 % 60, sec % 60)
-
-/** 状态行：名字 · 时长 · CPU（引擎量到了才有） · 测流畅度的进度（在测才有）。没有帧率这一项：引擎量不到 */
-private fun statusText(c: VmConfig): String {
-  val e = engine
-  val sb = StringBuilder(c.name).append(" · ")
-  when {
-    e.shuttingDown -> sb.append("正在关机")
-    e.booted() -> sb.append(clock(uptimeSec()))
-    else -> sb.append("启动中 ").append(e.stage + 1).append('/').append(VmEngine.STAGES.size)
-  }
-  val cpu = e.cpuPct
-  if (cpu >= 0) sb.append(" · CPU ").append(cpu).append('%')
-  val sm = e.smoothLabel
-  if (sm != null) sb.append(" · 测流畅度：").append(sm)
-  return sb.toString()
-}
-
-/** 画面下面那一行：绿点（启动中 / 关机中是琥珀点）+ 等宽小字。每秒算一次，字变了才写状态 */
-@Composable
-private fun StatusLine(c: VmConfig) {
-  val p = ScreenPal
-  var text by remember { mutableStateOf(statusText(c)) }
-  var steady by remember { mutableStateOf(engine.booted() && !engine.shuttingDown) }
-  LaunchedEffect(c.id) {
-    while (true) {
-      val s = statusText(c)
-      if (s != text) text = s
-      val ok = engine.booted() && !engine.shuttingDown
-      if (ok != steady) steady = ok
-      delay(1000)
-    }
-  }
-  Row(Modifier.height(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-    Box(Modifier.size(6.dp).background(if (steady) p.success else p.warn, CircleShape))
-    T(text, 11, p.text3, mono = true, maxLines = 1, lineHeight = 16)
-  }
-}
-
-/** 横屏左栏的时长胶囊：绿点 + 等宽的 hh:mm 时长；没开好就写「启动中」；在测流畅度时下面多一行进度 */
-@Composable
-private fun UptimeCapsule() {
-  val p = ScreenPal
-  var label by remember { mutableStateOf("") }
-  var desc by remember { mutableStateOf("") }
-  var steady by remember { mutableStateOf(false) }
-  var sm by remember { mutableStateOf<String?>(null) }
-  LaunchedEffect(Unit) {
-    while (true) {
-      val e = engine
-      val ok = e.booted() && !e.shuttingDown
-      val s = uptimeSec()
-      val l = when {
-        e.shuttingDown -> "关机中"
-        !e.booted() -> "启动中"
-        else -> String.format(Locale.ROOT, "%02d:%02d", s / 3600, s / 60 % 60)
-      }
-      val m = e.smoothLabel
-      if (m != sm) sm = m
-      val d = when {
-        e.shuttingDown -> "正在关机"
-        !e.booted() -> "启动中"
-        else -> "运行中，已运行 ${s / 3600} 小时 ${s / 60 % 60} 分"
-      } + (if (m != null) "，测流畅度：$m，请别碰画面" else "")
-      if (l != label) label = l
-      if (d != desc) desc = d
-      if (ok != steady) steady = ok
-      delay(1000)
-    }
-  }
-  Column(
-    Modifier.width(56.dp).clip(RoundedCornerShape(28.dp)).background(p.card).padding(vertical = 14.dp)
-      .semantics(mergeDescendants = true) { contentDescription = desc; liveRegion = LiveRegionMode.Polite },
-    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp),
-  ) {
-    Box(Modifier.size(13.dp).background(if (steady) p.successHalo else p.warnHalo, CircleShape), contentAlignment = Alignment.Center) {
-      Box(Modifier.size(7.dp).background(if (steady) p.success else p.warn, CircleShape))
-    }
-    T(label, 12, p.text, FontWeight.Medium, mono = true, maxLines = 1, lineHeight = 16)
-    val m = sm
-    if (m != null) T(m, 10, p.accentText, mono = true, maxLines = 1, lineHeight = 14)
-  }
 }
 
 // ---------------- 按键 ----------------
@@ -286,71 +173,22 @@ private fun KeyButton(k: ScreenKey, tint: Color) {
   CircleIconButton(k.icon, k.desc, { VmScreen.pressKey(k.code) }, 44.dp, Color.Transparent, tint, iconSize = 20.dp)
 }
 
-/** 竖屏下面那条控制条：收起 | 返回 主页 多任务 | 工具 */
-@Composable
-private fun ControlPill(onExit: () -> Unit, onTools: () -> Unit) {
-  val p = ScreenPal
-  val shape = RoundedCornerShape(29.dp)
-  Row(
-    Modifier.height(58.dp).clip(shape).background(p.card).border(1.dp, p.border, shape).padding(horizontal = 7.dp),
-    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp),
-  ) {
-    CircleIconButton(Ic.Down, "收起", onExit, 44.dp, Color.Transparent, p.text, iconSize = 22.dp)
-    Box(Modifier.width(1.dp).height(24.dp).background(p.border))
-    for (k in KEYS) KeyButton(k, p.text)
-    Box(Modifier.width(1.dp).height(24.dp).background(p.border))
-    Row(
-      Modifier.height(44.dp).tap(onTools, true, Role.Button).clip(RoundedCornerShape(22.dp)).background(p.accentSoft)
-        .padding(start = 12.dp, end = 16.dp).semantics { contentDescription = "工具" },
-      verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-      AppIcon(Ic.Grid, null, p.accentText, 18.dp)
-      T("工具", 14, p.accentText, FontWeight.SemiBold, maxLines = 1)
-    }
-  }
-}
-
-/** 横屏右栏上面的按键条：返回 / 主页 / 多任务，竖着排 */
-@Composable
-private fun KeyPill() {
-  val p = ScreenPal
-  Column(
-    Modifier.width(56.dp).clip(RoundedCornerShape(28.dp)).background(p.card).padding(6.dp),
-    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp),
-  ) {
-    for (k in KEYS) KeyButton(k, p.text2)
-  }
-}
-
-/** 横屏右栏下面的「工具」：56×64 */
-@Composable
-private fun ToolsRailButton(onTools: () -> Unit) {
-  val p = ScreenPal
-  Column(
-    Modifier.size(56.dp, 64.dp).tap(onTools, true, Role.Button).clip(RoundedCornerShape(28.dp)).background(p.card)
-      .semantics { contentDescription = "工具" },
-    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
-  ) {
-    AppIcon(Ic.Grid, null, p.accentText, 20.dp)
-    T("工具", 11, p.accentText, FontWeight.SemiBold, maxLines = 1)
-  }
-}
-
 /**
- * 铺满兜底布局的右边缘：平时一个小把手，点一下展开成竖条（收起 / 返回 / 主页 / 多任务 / 工具），4 秒没动自己收起。
+ * 画面页右边缘唯一常驻的东西：平时一个半透明小把手，点一下展开成竖条（收起 / 返回 / 主页 / 多任务 / 工具），4 秒没动自己收起。
  * 只在这个叶子里读 open，页面根不重组。
  */
 @Composable
-private fun EdgeRail(open: MutableState<Boolean>, onExit: () -> Unit, onTools: () -> Unit, modifier: Modifier) {
+private fun EdgeRail(open: MutableState<Boolean>, onExit: () -> Unit, onTools: () -> Unit, landscape: Boolean, modifier: Modifier) {
   val p = ScreenPal
   var poke by remember { mutableIntStateOf(0) }
   if (!open.value) {
-    // 点击区 44×72：贴着右边缘。只在铺满兜底布局里出现（没有黑边可放），这一条会吃掉画面右缘 44dp 的触摸
+    // 点击区 36×72：贴着可用区的右边缘，会吃掉画面右缘这一小块的触摸。竖屏时往上挪出 VmScreen 的右侧手势排除带
+    // （正中 ±100dp），这样画面中部从右边缘侧滑（客户机抽屉）不会被它截走
     Box(
-      modifier.size(44.dp, 72.dp).tap({ open.value = true }, true, Role.Button).semantics { contentDescription = "展开按键条" },
+      modifier.offset(y = if (landscape) 0.dp else (-150).dp).size(36.dp, 72.dp).tap({ open.value = true }, true, Role.Button).semantics { contentDescription = "展开按键条" },
       contentAlignment = Alignment.CenterEnd,
     ) {
-      Box(Modifier.padding(end = 3.dp).size(5.dp, 48.dp).clip(RoundedCornerShape(3.dp)).background(Color.White.copy(alpha = 0.45f)))
+      Box(Modifier.padding(end = 3.dp).size(5.dp, 48.dp).clip(RoundedCornerShape(3.dp)).background(Color.White.copy(alpha = 0.55f)))
     }
     return
   }

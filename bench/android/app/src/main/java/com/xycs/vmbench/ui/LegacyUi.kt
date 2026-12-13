@@ -405,11 +405,16 @@ fun HardwareEditor(cpus: Int, memMb: Int, res: Int, dpi: Int, enabled: Boolean,
     Gap(22.dp)
     Text("屏幕", fontSize = 16.sp, color = pal.text)
     Gap(10.dp)
-    Segmented(VmStore.RES.map { "${it[0]}×${it[1]}" }, res, enabled) { onRes(it) }
-    Text("分辨率越高越清楚，也越吃手机 GPU；720×1280 最流畅", fontSize = 12.sp, color = pal.text2, modifier = Modifier.padding(top = 6.dp))
+    Segmented(listOf("跟随手机") + VmStore.RES.map { "${it[0]}×${it[1]}" }, if (VmStore.isFollow(res)) 0 else res + 1, enabled) {
+      onRes(if (it == 0) VmStore.followRes(VmStore.followQuality(res)) else it - 1)
+    }
+    if (VmStore.isFollow(res)) {
+      Gap(8.dp)
+      Segmented((0 until GuestGeometry.Q_COUNT).map { GuestGeometry.qualityLabel(it) }, VmStore.followQuality(res), enabled) { onRes(VmStore.followRes(it)) }
+    }
+    Text("${VmStore.resText(res)}。分辨率越高越清楚，也越吃手机 GPU；「跟随手机」按手机屏幕比例铺满", fontSize = 12.sp, color = pal.text2, modifier = Modifier.padding(top = 6.dp))
   }
-  val r = VmStore.RES[res.coerceIn(0, VmStore.RES.size - 1)]
-  ChoiceRow("DPI（显示大小）", "越大字和图标越大", VmStore.DPIS.map { if (it == 0) "自动（${r[0] * 320 / 720}）" else "$it" },
+  ChoiceRow("DPI（显示大小）", "越大字和图标越大", VmStore.DPIS.map { if (it == 0) "自动（${VmStore.autoDpiForRes(res)}）" else "$it" },
     VmStore.DPIS.indexOf(dpi).coerceAtLeast(0), enabled) { onDpi(VmStore.DPIS[it]) }
 }
 

@@ -14,7 +14,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.systemGestures
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -74,6 +82,7 @@ internal fun ToolsSheetHost(c: VmConfig, state: MutableState<Boolean>, landscape
 
 private const val SMOOTH_WHAT = "约 2 分钟：静止、桌面、抽屉、Settings 各 10 秒，结果在诊断摘要。测的时候 App 会自己在画面上划动，请别碰。"
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ToolsSheet(c: VmConfig, landscape: Boolean, close: () -> Unit) {
   val p = LocalPal.current
@@ -118,7 +127,12 @@ private fun ToolsSheet(c: VmConfig, landscape: Boolean, close: () -> Unit) {
         // 面板上的空白处点一下不要穿到遮罩上
         .pointerInput(Unit) { detectTapGestures { } }
         .semantics { paneTitle = "工具" }
-        .navigationBarsPadding()
+        // 画面页的系统栏是藏起来的：用 IgnoringVisibility，面板最后一行才不会落在底部手势区里；横屏躲开刘海
+        .windowInsetsPadding(
+          WindowInsets.navigationBarsIgnoringVisibility.union(WindowInsets.displayCutout)
+            .union(WindowInsets.systemGestures.only(WindowInsetsSides.Bottom))
+            .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom),
+        )
         .verticalScroll(rememberScrollState())
         .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 28.dp),
       verticalArrangement = Arrangement.spacedBy(14.dp),

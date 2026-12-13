@@ -18,7 +18,7 @@
     <!-- 虚拟机管理器（v83 起只有这一个入口；以前的「虚拟机机制测试」在 开发者选项 → 机制测试） -->
     <activity android:name=".VmActivity" android:exported="true" android:launchMode="singleTask"
       android:windowSoftInputMode="adjustResize"
-      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboardHidden|keyboard|density">
+      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboardHidden|keyboard|density|fontScale|locale|layoutDirection|colorMode|navigation">
       <intent-filter>
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />

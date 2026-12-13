@@ -169,7 +169,7 @@ class Draft {
   var cloneFrom by mutableStateOf<String?>(null)
   var cpus by mutableIntStateOf(4)
   var memMb by mutableIntStateOf(0)
-  var res by mutableIntStateOf(0)
+  var res by mutableIntStateOf(VmStore.RES_FOLLOW)
   var dpi by mutableIntStateOf(0)
   var root by mutableStateOf(VmConfig.ROOT_OFFICIAL)
   var net by mutableStateOf(true)
@@ -180,7 +180,7 @@ class Draft {
     cloneFrom = null
     cpus = minOf(4, VmStore.maxCpus())
     memMb = 0
-    res = 0
+    res = VmStore.RES_FOLLOW
     dpi = 0
     root = VmConfig.ROOT_OFFICIAL
     net = true

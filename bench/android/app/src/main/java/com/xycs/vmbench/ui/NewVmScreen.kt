@@ -45,12 +45,7 @@ import kotlinx.coroutines.withContext
 /** 「4 核 · 3 GB · 720p」；memMb = 0 是自动档（按手机内存算） */
 internal fun newVmHwLine(cpus: Int, memMb: Int, res: Int): String {
   val mem = if (memMb > 0) memMb.toLong() else VmStore.autoMemMb(store.totalRamMb())
-  val label = when (res) {
-    0 -> "720p"
-    1 -> "1080p"
-    else -> "1080 长屏"
-  }
-  return "$cpus 核 · ${VmStore.memText(mem)} · $label"
+  return "$cpus 核 · ${VmStore.memText(mem)} · ${VmStore.resText(res)}"
 }
 
 @Composable
@@ -86,7 +81,7 @@ fun NewVmHardwareScreen() {
     item("hw") {
       val d = AppState.draft
       Column(Modifier.padding(top = 8.dp)) {
-        HardwareCard(d.cpus, d.memMb, d.res, d.dpi, true, { d.cpus = it }, { d.memMb = it }, { d.res = it }, { d.dpi = it })
+        HardwareCard(d.cpus, d.memMb, d.res, d.dpi, true, { d.cpus = it }, { d.memMb = it }, { if (VmStore.isFollow(d.res) != VmStore.isFollow(it)) d.dpi = 0; d.res = it }, { d.dpi = it })
       }
     }
     item("net-label") { SectionLabel("网络", null) }

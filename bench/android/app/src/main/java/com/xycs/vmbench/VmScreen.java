@@ -19,6 +19,8 @@ import java.util.Iterator;
  */
 public final class VmScreen extends SurfaceView implements SurfaceHolder.Callback {
   private final int guestWidth, guestHeight;
+  /** true = 画面页里的全屏画面（surface 缓冲固定成客户机尺寸、比例容差、边缘手势排除）；false = 缩略图 / 旧页面，行为不变 */
+  private final boolean screenPage;
 
   // linux/input-event-codes.h
   static final int EV_SYN = 0, EV_KEY = 1, EV_ABS = 3, SYN_REPORT = 0, BTN_TOUCH = 0x14a;
@@ -33,19 +35,58 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
   private int down;  // 正按着的手指数
 
   public VmScreen(Context context, int guestWidth, int guestHeight) {
+    this(context, guestWidth, guestHeight, false);
+  }
+
+  public VmScreen(Context context, int guestWidth, int guestHeight, boolean screenPage) {
     super(context);
     this.guestWidth = guestWidth;
     this.guestHeight = guestHeight;
+    this.screenPage = screenPage;
+    if (screenPage) {
+      // surface 缓冲 = 客户机尺寸：渲染器 1:1 画，放大交给 SurfaceFlinger；旋转手机、视图变了缓冲也不变，surface 不重建
+      getHolder().setFixedSize(guestWidth, guestHeight);
+      if (Build.VERSION.SDK_INT >= 29) {
+        addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> updateGestureExclusion(r - l, b - t));
+      }
+    }
     getHolder().addCallback(this);
   }
 
+  /**
+   * 放得下的最大尺寸，保持客户机的宽高比（GuestGeometry.fitView）。画面页里比例差 1.5% 以内就铺满（消除 dp 取整的 1px 黑边，
+   * 最多 1.5% 的线性拉伸）；缩略图容差 0，行为和以前一样。这个尺寸就是画面矩形本身，触摸按它归一化，所以映射是精确的。
+   */
   @Override
   protected void onMeasure(int widthSpec, int heightSpec) {
-    int w = MeasureSpec.getSize(widthSpec), h = MeasureSpec.getSize(heightSpec);
-    // 放得下的最大尺寸，保持客户机的宽高比
-    if ((long) w * guestHeight > (long) h * guestWidth) w = (int) ((long) h * guestWidth / guestHeight);
-    else h = (int) ((long) w * guestHeight / guestWidth);
-    setMeasuredDimension(w, h);
+    int[] s = GuestGeometry.fitView(
+        MeasureSpec.getSize(widthSpec), MeasureSpec.getSize(heightSpec), guestWidth, guestHeight, screenPage ? 0.015 : 0.0);
+    setMeasuredDimension(s[0], s[1]);
+  }
+
+  /**
+   * 左右边缘各留一条 24dp 宽、最高 200dp 的「系统手势排除」带（系统每边只认 200dp，底部 home 手势不能排除）：
+   * 画面中部从边上侧滑留给客户机（抽屉等），其余位置的侧滑仍是系统返回。
+   */
+  private void updateGestureExclusion(int w, int h) {
+    if (Build.VERSION.SDK_INT < 29) return;
+    if (w <= 0 || h <= 0) {
+      setSystemGestureExclusionRects(java.util.Collections.<android.graphics.Rect>emptyList());
+      return;
+    }
+    // 横屏时视图居中、两边是黑边，视图边缘不是屏幕边缘，排除带放在那里没有意义（真正的屏幕边缘继续走系统返回手势）
+    android.view.View root = getRootView();
+    if (root != null && root.getWidth() > w + 2) {
+      setSystemGestureExclusionRects(java.util.Collections.<android.graphics.Rect>emptyList());
+      return;
+    }
+    float d = getResources().getDisplayMetrics().density;
+    int ew = Math.min(Math.round(24 * d), w / 4);
+    int eh = Math.min(Math.round(200 * d), h);
+    int top = (h - eh) / 2;
+    setSystemGestureExclusionRects(java.util.Arrays.asList(
+        new android.graphics.Rect(0, top, ew, top + eh),
+        new android.graphics.Rect(w - ew, top, w, top + eh)));
   }
 
   private void add(int type, int code, int value) {
@@ -57,9 +98,9 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
   }
 
   private void position(float px, float py) {
-    float x = px / Math.max(1, getWidth()), y = py / Math.max(1, getHeight());
-    add(EV_ABS, ABS_MT_POSITION_X, Math.round(Math.max(0f, Math.min(1f, x)) * MAX));
-    add(EV_ABS, ABS_MT_POSITION_Y, Math.round(Math.max(0f, Math.min(1f, y)) * MAX));
+    // 视图 == 画面矩形（onMeasure 取的就是画面比例的最大尺寸），所以按视图宽高归一化就是客户机的绝对位置
+    add(EV_ABS, ABS_MT_POSITION_X, GuestGeometry.touch(px, getWidth()));
+    add(EV_ABS, ABS_MT_POSITION_Y, GuestGeometry.touch(py, getHeight()));
   }
 
   /** 触摸事件在界面线程里只拼出 evdev 事件，交给 {@link Sender} 的线程送进虚拟机：送出去时 JNI 可能阻塞，不能占着界面线程 */

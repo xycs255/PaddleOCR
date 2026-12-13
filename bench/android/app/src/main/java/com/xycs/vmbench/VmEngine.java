@@ -858,10 +858,16 @@ public final class VmEngine {
     File gfxLog = new File(ctx.getFilesDir(), "vmgfx.log");
     // 清空而不是删除：渲染线程在第二次以后启动时还活着，它一直握着旧文件的句柄，删掉的话新日志就空了
     try { new java.io.FileOutputStream(gfxLog, false).close(); } catch (Exception ignored) { gfxLog.delete(); }
+    VmStore.freezeHost();
     int[] res = c.resolution();
     int gw = VmGfx.startedWidth != 0 ? VmGfx.startedWidth : res[0], gh = VmGfx.startedWidth != 0 ? VmGfx.startedHeight : res[1];
     String gfxSock = VmGfx.ensureStarted(ctx.getCacheDir(), gfxLog, gw, gh, gfxFeatures(gfxMode));
     if (gw != res[0] || gh != res[1]) post("注意：这台的分辨率 " + res[0] + "×" + res[1] + " 要重开 App 才生效，这次还是 " + gw + "×" + gh);
+    {
+      int[] hi = VmStore.hostInfo();
+      post("屏幕：" + VmStore.resText(c.res) + "，客户机 " + gw + "×" + gh + " @ " + VmStore.autoDpiForWidth(c, gw)
+          + "dpi（手机 " + hi[0] + "×" + hi[1] + " @ " + hi[2] + "）");
+    }
     String applied = VmGfx.appliedFeatures();
     int am = 2;
     for (int m = 0; m < 3; m++) if (gfxFeatures(m).equals(applied)) am = m;
@@ -1046,8 +1052,8 @@ public final class VmEngine {
         "con0=fd:0,fd:1",
         "hostfs=" + shareDir().getPath(),
         "seccomp=on",
-        // 屏幕密度：模拟器镜像里没设，安卓按 160 算。720×1280 用 320（360dp 宽，和手机一样的布局）
-        "vm.prop.ro.sf.lcd_density=" + (c.dpi > 0 ? c.dpi : guestW * 320 / 720),
+        // 屏幕密度：模拟器镜像里没设，安卓按 160 算。跟随手机时和手机同 dp 宽度；预设 720×1280 用 320（360dp 宽）
+        "vm.prop.ro.sf.lcd_density=" + VmStore.autoDpiForWidth(c, guestW),
         // 导航栏：模拟器靠这个属性打开（0 = 没有实体键、显示导航栏）
         "vm.prop.qemu.hw.mainkeys=0"));
     if (gfxSock != null) {

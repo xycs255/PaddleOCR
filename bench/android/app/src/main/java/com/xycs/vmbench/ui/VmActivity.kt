@@ -45,12 +45,21 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     enableEdgeToEdge()
     super.onCreate(state)
     engine = VmEngine.get(this)
+    // 记下这部手机的屏幕（客户机尺寸跟着它走）：必须在 startRoute 之前，那里可能马上开机
+    VmStore.recordDisplay(this)
     AppState.host = this
     AppState.loadTheme(engine.store.prefs().getInt("theme", 0))
     engine.addListener(this)
     if (state == null) startRoute(intent)
+    applyKeepOn()
     setContent { Root() }
     if (state == null) CrashLog.showIfAny(this)
+  }
+
+  /** 旋转 / 换显示大小：不重建 Activity（manifest 的 configChanges）。重新记一下屏幕（渲染器起了之后只写 prefs，下个进程才生效） */
+  override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+    super.onConfigurationChanged(newConfig)
+    VmStore.recordDisplay(this)
   }
 
   /** 第一次打开（没有虚拟手机）→ 欢迎页；重开 App 带着要开机的那台；设了「打开时自动开机」的那台 */
@@ -109,9 +118,19 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
 
   override fun onChange() {
     AppState.refresh()
+    applyKeepOn()
+  }
+
+  /** 虚拟机开着（且设置里没关）就保持亮屏。窗口重建（改字体大小、语言等）后新窗口没有这个标志，所以 onCreate / onResume 也要调 */
+  private fun applyKeepOn() {
     val keep = engine.running() && engine.store.prefs().getBoolean("keepOn", true)
     if (keep) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+  }
+
+  override fun onResume() {
+    super.onResume()
+    applyKeepOn()
   }
 
   override fun onToast(msg: String) = toast(msg)

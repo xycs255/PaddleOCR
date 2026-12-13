@@ -69,7 +69,13 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.compose.runtime.SideEffect
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.ui.window.DialogProperties
 
 // 新样稿的控件：开关、分段标签、选项卡、提示条、输入框、弹窗。
@@ -500,7 +506,17 @@ fun DialogHost() {
     }
   }
   val dismiss = { AppState.dialog = null }
+  val onScreenPage = AppState.top is Route.Screen
   Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    // 画面页是沉浸全屏：弹窗是另一个窗口，拿到焦点时系统栏会跟着露出来，所以弹窗窗口也把系统栏藏起来（从边上滑仍可临时露出）
+    if (onScreenPage) {
+      val dw = (LocalView.current.parent as? DialogWindowProvider)?.window
+      if (dw != null) SideEffect {
+        val ic = WindowCompat.getInsetsController(dw, dw.decorView)
+        ic.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        ic.hide(WindowInsetsCompat.Type.systemBars())
+      }
+    }
     Column(
       Modifier.padding(horizontal = 28.dp).fillMaxWidth().imePadding().navigationBarsPadding()
         .clip(RoundedCornerShape(Dim.R28)).background(p.card).border(1.dp, p.border, RoundedCornerShape(Dim.R28)).padding(20.dp),

@@ -36,10 +36,11 @@ import kotlin.math.roundToInt
 
 // 硬件卡（这台的设置 / 新建时的硬件页共用）：处理器、内存、屏幕、DPI。
 
-private val RES_LABEL = arrayOf("720p 流畅", "1080p", "1080 长屏")
+/** 屏幕第一层：跟随手机 + 三个固定预设（和 VmStore.RES 的下标错一位） */
+private val RES_LABEL = arrayOf("720p", "1080p", "1080 长屏")
 
 /**
- * 硬件卡：核数分段、内存滑块（超过手机内存 45% 标橙并提醒）、屏幕分段（和 VmStore.RES 一一对应）、DPI 一行（点开选）。
+ * 硬件卡：核数分段、内存滑块（超过手机内存 45% 标橙并提醒）、屏幕分段（跟随手机 + 质量档，或 VmStore.RES 的固定预设）、DPI 一行（点开选）。
  * enabled = false 时全部不可改（开着的虚拟手机）；lockedHint 是顶上那行「开着时不能改」（页面自己有提示就传 false）。
  */
 @Composable
@@ -63,8 +64,10 @@ fun HardwareCard(
   val mem = (if (memMb > 0) memMb else VmStore.autoMemMb(total).toInt()).coerceIn(2048, maxMem)
   val heavy = mem > total * 0.45
   val amber = if (maxMem > 2048) ((total * 0.45 - 2048) / (maxMem - 2048)).toFloat().coerceIn(0f, 1f) else -1f
-  val r = VmStore.RES[res.coerceIn(0, VmStore.RES.size - 1)]
-  val dpiItems = VmStore.DPIS.map { if (it == 0) "自动（${r[0] * 320 / 720}）" else "$it" }
+  val follow = VmStore.isFollow(res)
+  val r = VmStore.sizeOf(res)
+  val host = VmStore.hostInfo()
+  val dpiItems = VmStore.DPIS.map { if (it == 0) "自动（${VmStore.autoDpiForRes(res)}）" else "$it" }
   val dpiIdx = VmStore.DPIS.indexOf(dpi).coerceAtLeast(0)
   AppCard(padding = androidx.compose.foundation.layout.PaddingValues(horizontal = 18.dp, vertical = 16.dp)) {
     if (lockedHint) {
@@ -92,9 +95,28 @@ fun HardwareCard(
     Spacer(Modifier.height(22.dp))
     T("屏幕", 15, p.text, FontWeight.SemiBold)
     Spacer(Modifier.height(10.dp))
-    SegTabs(VmStore.RES.indices.map { RES_LABEL.getOrNull(it) ?: "${VmStore.RES[it][0]}×${VmStore.RES[it][1]}" }, res, onRes, enabled, 44.dp)
+    // 第一层：跟随手机（画面铺满、不拉伸）/ 固定预设（在这台手机上会留黑边）
+    SegTabs(
+      listOf("跟随手机") + VmStore.RES.indices.map { RES_LABEL.getOrNull(it) ?: "${VmStore.RES[it][0]}×${VmStore.RES[it][1]}" },
+      if (follow) 0 else res + 1,
+      { onRes(if (it == 0) VmStore.followRes(VmStore.followQuality(res)) else it - 1) },
+      enabled, 44.dp,
+    )
+    if (follow) {
+      // 第二层：清晰度档位（宽 720 / 900 / 1080 / 手机原生）
+      Spacer(Modifier.height(8.dp))
+      SegTabs(
+        (0 until GuestGeometry.Q_COUNT).map { GuestGeometry.qualityLabel(it) },
+        VmStore.followQuality(res), { onRes(VmStore.followRes(it)) }, enabled, 40.dp,
+      )
+    }
     Spacer(Modifier.height(6.dp))
-    T("${r[0]}×${r[1]}。分辨率越高越清楚，也越吃手机 GPU；720p 最流畅", 12, p.text3, lineHeight = 17)
+    if (follow) {
+      T("${r[0]}×${r[1]} · 手机 ${host[0]}×${host[1]}。画面按手机屏幕的比例铺满、不拉伸；越高越清楚，也越吃手机 GPU，流畅最顺", 12, p.text3, lineHeight = 17)
+    } else {
+      T("${r[0]}×${r[1]}。在这台手机上画面会留黑边（不拉伸）；选「跟随手机」可以铺满。越高越清楚，也越吃手机 GPU；720p 最流畅", 12, p.text3, lineHeight = 17)
+    }
+    T("改了要重新开机；和这次打开 App 时用过的分辨率不同的话要重开 App", 12, p.text3, lineHeight = 17)
     Spacer(Modifier.height(8.dp))
     Row(
       Modifier.fillMaxWidth().heightIn(min = 56.dp)

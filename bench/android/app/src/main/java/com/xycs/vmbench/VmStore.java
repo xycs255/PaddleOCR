@@ -21,12 +21,22 @@ public final class VmStore {
   /** 客户机屏幕（渲染器报给 SurfaceFlinger 的尺寸）。渲染器每个 App 进程只按第一次的尺寸起，换尺寸要重开 App */
   public static final int[][] RES = {{720, 1280}, {1080, 1920}, {1080, 2340}};
   public static final int[] DPIS = {0, 240, 320, 400, 480};
+  /**
+   * VmConfig.res 的编码：0..2 = RES 预设；RES_FOLLOW.. = 跟随手机（质量 = res - RES_FOLLOW，流畅/均衡/清晰/原生）。
+   * config.json 的 "res" 字段不变，旧 App 读到大数会夹成最后一个预设，不会崩
+   */
+  public static final int RES_FOLLOW = 3;
+  public static final int RES_COUNT = RES_FOLLOW + GuestGeometry.Q_COUNT;
   /** 内核编译时的 CONFIG_NR_CPUS */
   public static final int KERNEL_MAX_CPUS = 8;
   public static final long USERDATA_BYTES = 8L << 30;
   public static final String PREFS = "vm";
 
   private static VmStore inst;
+  /** 手机竖屏像素和密度（归一化：宽 < 高）。没记录过 = 0；渲染器起来后不再变（同一进程里尺寸要稳定） */
+  private static volatile int[] host;
+  /** 开机流程已经取过一次手机尺寸：之后同一进程里不再变（客户机尺寸、密度、画面页用同一份） */
+  private static volatile boolean hostFrozen;
 
   public final Context ctx;
   public final File root;
@@ -45,9 +55,112 @@ public final class VmStore {
     root = new File(c.getFilesDir(), "vms");
     image = new AndroidImage(new File(c.getFilesDir(), "android14"));
     gsiRoot = new File(c.getFilesDir(), "gsis");
+    loadHost();
     migrate();
     reload();
     migrate86();
+    migrateFollow();
+  }
+
+  // ---- 手机屏幕（客户机「跟随手机」用） ----
+
+  private void loadHost() {
+    if (host != null) return; // 本进程已经定了（或 recordDisplay 已经写过）
+    SharedPreferences p = prefs();
+    int w = p.getInt("hostW", 0), h = p.getInt("hostH", 0), d = p.getInt("hostDpi", 0);
+    if (w > 0 && h > 0) host = new int[] {w, h, d};
+  }
+
+  /** 开机流程里在取客户机尺寸之前调一次：从这里起手机尺寸、密度不再变（避免开机中途转屏/折叠让尺寸和密度来自两份快照） */
+  public static void freezeHost() {
+    hostFrozen = true;
+  }
+
+  /**
+   * 记下这部手机的屏幕：整块屏幕像素（含刘海、系统栏）归一化成竖屏，加上密度。
+   * 总是写进 prefs；渲染器已经按某个尺寸起了（VmGfx.startedWidth != 0）就不改内存里的值，下个进程再生效。
+   * 必须在 Activity 的 startRoute / engine.start 之前调用。
+   */
+  public static void recordDisplay(android.app.Activity a) {
+    int w, h;
+    if (android.os.Build.VERSION.SDK_INT >= 30) {
+      android.graphics.Rect b = a.getWindowManager().getMaximumWindowMetrics().getBounds();
+      w = b.width();
+      h = b.height();
+    } else {
+      android.util.DisplayMetrics m = new android.util.DisplayMetrics();
+      a.getWindowManager().getDefaultDisplay().getRealMetrics(m);
+      w = m.widthPixels;
+      h = m.heightPixels;
+    }
+    int dpi = a.getResources().getDisplayMetrics().densityDpi;
+    if (w <= 0 || h <= 0) return;
+    int pw = Math.min(w, h), ph = Math.max(w, h);
+    try {
+      a.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+          .putInt("hostW", pw).putInt("hostH", ph).putInt("hostDpi", dpi).apply();
+    } catch (RuntimeException ignored) {
+    }
+    if (VmGfx.startedWidth != 0 || hostFrozen) return;
+    host = new int[] {pw, ph, dpi}; // 一次写入一份不可变快照，读的一边永远拿到同一份
+  }
+
+  /** {手机宽, 手机高, 手机 dpi}（竖屏、归一化）；没记录过 = 默认 1080×2340 @ 420 */
+  public static int[] hostInfo() {
+    int[] x = host;
+    int w = x == null ? 0 : x[0], h = x == null ? 0 : x[1], d = x == null ? 0 : x[2];
+    if (w <= 0 || h <= 0) return new int[] {GuestGeometry.DEF_W, GuestGeometry.DEF_H, GuestGeometry.DEF_DPI};
+    return new int[] {w, h, d > 0 ? d : GuestGeometry.DEF_DPI};
+  }
+
+  public static boolean isFollow(int res) {
+    return res >= RES_FOLLOW;
+  }
+
+  /** 跟随手机的质量档 0..3；非跟随返回 0 */
+  public static int followQuality(int res) {
+    return isFollow(res) ? Math.min(res - RES_FOLLOW, GuestGeometry.Q_COUNT - 1) : 0;
+  }
+
+  public static int followRes(int q) {
+    return RES_FOLLOW + GuestGeometry.clampQ(q);
+  }
+
+  /** res 编码 → 客户机 {宽, 高} */
+  public static int[] sizeOf(int res) {
+    res = Math.max(0, Math.min(res, RES_COUNT - 1));
+    if (!isFollow(res)) return RES[res];
+    int[] h = hostInfo();
+    return GuestGeometry.guestSize(h[0], h[1], res - RES_FOLLOW);
+  }
+
+  /** 开机用的 DPI：手动设了的优先；跟随手机按手机 dp 宽度换算；预设按宽 360dp */
+  public static int autoDpiForWidth(VmConfig c, int guestW) {
+    if (c.dpi > 0) return c.dpi;
+    return autoDpiFor(c.res, guestW);
+  }
+
+  /** 设置页「自动（N）」 */
+  public static int autoDpiForRes(int res) {
+    return autoDpiFor(res, sizeOf(res)[0]);
+  }
+
+  private static int autoDpiFor(int res, int guestW) {
+    if (isFollow(res)) {
+      int[] h = hostInfo();
+      return GuestGeometry.dpiFor(h[2], h[0], h[1], guestW);
+    }
+    return guestW * 320 / 720;
+  }
+
+  /** 「720p」「1080p」「1080 长屏」「跟随手机 720×1584」 */
+  public static String resText(int res) {
+    res = Math.max(0, Math.min(res, RES_COUNT - 1));
+    if (res == 0) return "720p";
+    if (res == 1) return "1080p";
+    if (res == 2) return "1080 长屏";
+    int[] r = sizeOf(res);
+    return "跟随手机 " + r[0] + "×" + r[1];
   }
 
   // ---- 导入的系统（GSI） ----
@@ -108,6 +221,23 @@ public final class VmStore {
         c.system = VmConfig.gsi("g1");
         c.save();
       }
+  }
+
+  /**
+   * 一次性：以前建的虚拟手机还是固定预设（720p / 1080p / 1080 长屏），在这台手机上会留黑边。改成「跟随手机」
+   * （720p → 流畅，其余 → 清晰），手动 DPI 是按 720 宽设计的，一并改回自动。/data 不受影响（密度每次开机由内核参数给）。
+   * 想用固定预设的，迁移之后在设置里自己再选一次。
+   */
+  private void migrateFollow() {
+    SharedPreferences p = prefs();
+    if (p.getBoolean("resFollowMigrated", false)) return;
+    for (VmConfig c : list())
+      if (!isFollow(c.res)) {
+        c.res = followRes(c.res == 0 ? 0 : 2);
+        c.dpi = 0;
+        c.save();
+      }
+    p.edit().putBoolean("resFollowMigrated", true).apply();
   }
 
   public SharedPreferences prefs() {
@@ -339,7 +469,7 @@ public final class VmStore {
     c.created = System.currentTimeMillis() + n;
     c.cpus = p.getInt("ncpus", 4);
     c.memMb = p.getInt("memMb", 0);
-    c.res = p.getInt("res", 0);
+    c.res = p.getInt("res", RES_FOLLOW);
     c.dpi = p.getInt("dpi", 0);
     c.net = p.getBoolean("net", true);
     return c;
@@ -390,9 +520,9 @@ public final class VmStore {
     return Math.min(hostCores(), KERNEL_MAX_CPUS);
   }
 
-  /** 开机用的 DPI：设了的，或者按分辨率（宽 360dp，和手机一样的布局） */
+  /** 开机用的 DPI：设了的，或者自动（跟随手机时和手机同 dp 宽度，预设按宽 360dp） */
   public static int dpiOf(VmConfig c) {
-    return c.dpi > 0 ? c.dpi : c.resolution()[0] * 320 / 720;
+    return autoDpiForWidth(c, c.resolution()[0]);
   }
 
   public static String memText(long mb) {
