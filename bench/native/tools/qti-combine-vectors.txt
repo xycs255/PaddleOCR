@@ -1,0 +1,38 @@
+# 两遍合并（gq_combine / GpuVerdict.G0c.qtiCombine）和梯子诊断（gq_diag / GpuVerdict.G0c.qtiDiag）的共享向量。C：gpuqti_host_test.c；Java：GpuVerdictG0cTest。
+# C 行：C name <A 遍 7 个词> <Q 遍 7 个词> => verdict reason pass level strength strong crash lvl_a lvl_q rejects
+#   每一遍 7 个词：verdict reason level strength strong crash rejects（level = - import lock gl；这一遍没做写 ABSENT - - - 0 0 -）
+#   规则：任一遍 REJECTS -> REJECTS（pass 标 a / q / aq）；A ACCEPTS -> ACCEPTS（Q 也 ACCEPTS 则 aq），级别 / 强度取 A 的；A 没结论（reason 不是 accepted_unusable / flaky / ctrl_* / prime_fail / post_alloc_failed）而 Q ACCEPTS -> ACCEPTS pass=q，级别 Q 的、强度 <= medium、strong 恒 0；
+#   其它 INCONCLUSIVE，理由取 A 的（A 没做取 Q 的）。lvl_a / lvl_q 是两遍各自的级别。
+# D 行：D name p.self p.reimp c.self c.imp c.nocl c.lock c.dma c.vk imp.chg => cause hint     （梯子状态字，没有写 -；hint 没有写 -）
+C c_both_accept_gl_strong     ACCEPTS_REWRITE none gl strong 1 0 none  ACCEPTS_REWRITE none lock medium 0 0 none => ACCEPTS_REWRITE none aq gl strong 1 0 gl lock none
+C c_both_accept_weak          ACCEPTS_REWRITE no_pos_control gl weak 0 0 none  ACCEPTS_REWRITE no_pos_control lock weak 0 0 none => ACCEPTS_REWRITE no_pos_control aq gl weak 0 0 gl lock none
+C c_a_import_accept_q_lock    ACCEPTS_REWRITE none import weak 0 0 none  ACCEPTS_REWRITE none lock medium 0 0 none => ACCEPTS_REWRITE none aq import weak 0 0 import lock none
+C c_a_accept_q_reject         ACCEPTS_REWRITE none gl strong 1 0 none  REJECTS_REWRITE none lock conclusive 0 0 pid,gpid => REJECTS_REWRITE none q lock conclusive 0 0 gl lock pid,gpid
+C c_a_reject_q_accept         REJECTS_REWRITE none gl conclusive 0 0 id,gid  ACCEPTS_REWRITE none lock medium 0 0 none => REJECTS_REWRITE none a gl conclusive 0 0 gl lock id,gid
+C c_both_reject_union         REJECTS_REWRITE none import conclusive 0 0 pid,gpid  REJECTS_REWRITE none lock conclusive 0 0 pid,id => REJECTS_REWRITE none aq import conclusive 0 0 import lock pid,gpid,id
+C c_reject_crash_unsafe       REJECTS_REWRITE unsafe gl conclusive 0 1 pid  ACCEPTS_REWRITE none lock weak 0 0 none => REJECTS_REWRITE unsafe a gl conclusive 0 1 gl lock pid
+C c_a_inconc_q_medium         INCONCLUSIVE budget gl none 0 0 none  ACCEPTS_REWRITE none lock medium 0 0 none => ACCEPTS_REWRITE none q lock medium 0 0 gl lock none
+C c_a_inconc_q_weak           INCONCLUSIVE too_few import none 0 0 none  ACCEPTS_REWRITE no_pos_control lock weak 0 0 none => ACCEPTS_REWRITE no_pos_control q lock weak 0 0 import lock none
+C c_a_ctrl_xproc_q_import     INCONCLUSIVE ctrl_rejected_xproc - none 0 0 none  ACCEPTS_REWRITE none import weak 0 0 none => INCONCLUSIVE ctrl_rejected_xproc aq - none 0 0 - import none
+C c_a_ctrl_fail_q_accept      INCONCLUSIVE ctrl_fail:TMO - none 0 0 none  ACCEPTS_REWRITE none lock medium 0 0 none => INCONCLUSIVE ctrl_fail:TMO aq - none 0 0 - lock none
+C c_a_ctrl_drift_q_accept     INCONCLUSIVE ctrl_drift gl none 0 0 none  ACCEPTS_REWRITE none lock medium 0 0 none => INCONCLUSIVE ctrl_drift aq gl none 0 0 gl lock none
+C c_a_prime_fail_q_accept     INCONCLUSIVE prime_fail gl none 0 0 none  ACCEPTS_REWRITE none lock medium 0 0 none => INCONCLUSIVE prime_fail aq gl none 0 0 gl lock none
+C c_a_post_alloc_q_accept     INCONCLUSIVE post_alloc_failed gl none 0 0 none  ACCEPTS_REWRITE none lock medium 0 0 none => INCONCLUSIVE post_alloc_failed aq gl none 0 0 gl lock none
+C c_q_strong_is_capped        INCONCLUSIVE budget gl none 0 0 none  ACCEPTS_REWRITE none gl strong 1 0 none => ACCEPTS_REWRITE none q gl weak 0 0 gl gl none
+C c_a_unusable_q_accept       INCONCLUSIVE accepted_unusable gl none 0 0 id  ACCEPTS_REWRITE none lock medium 0 0 none => INCONCLUSIVE accepted_unusable aq gl none 0 0 gl lock id
+C c_a_flaky_q_accept          INCONCLUSIVE flaky gl none 0 0 none  ACCEPTS_REWRITE none lock medium 0 0 none => INCONCLUSIVE flaky aq gl none 0 0 gl lock none
+C c_both_inconclusive         INCONCLUSIVE budget gl none 0 0 none  INCONCLUSIVE flaky lock none 0 0 none => INCONCLUSIVE budget aq gl none 0 0 gl lock none
+C c_a_only_inconclusive       INCONCLUSIVE accepted_unusable gl none 0 0 id  ABSENT - - - 0 0 - => INCONCLUSIVE accepted_unusable a gl none 0 0 gl - id
+C c_q_only_inconclusive       ABSENT - - - 0 0 -  INCONCLUSIVE ctrl_fail:REJ - none 0 0 none => INCONCLUSIVE ctrl_fail:REJ q - none 0 0 - - none
+C c_a_only_accept             ACCEPTS_REWRITE none import weak 0 0 none  ABSENT - - - 0 0 - => ACCEPTS_REWRITE none a import weak 0 0 import - none
+C c_none                      ABSENT - - - 0 0 -  ABSENT - - - 0 0 - => INCONCLUSIVE no_pass - - none 0 0 - - none
+D d_use_ok                    ok ok ok ok ok ok ok na ok => gl_use_ok -
+D d_variant_needed            ok ok ok okv2 ok ok ok na ok => gl_variant_needed B
+D d_imported_handle_nouse     ok ok ok img img ok ok na ok => imported_handle_gpu_use C
+D d_open_failed_both          nogl na nogl nogl na ok ok na ok => gl_open_failed A
+D d_open_failed_consumer      ok ok nogl nogl na ok ok na ok => gl_open_failed A
+D d_consumer_env              ok ok img img img ok ok na ok => consumer_env A
+D d_recipe_platform           img na img img img ok ok na ok => recipe_or_platform B
+D d_import_gl_not_run         ok ok ok - - ok ok na ok => import_gl_not_run -
+D d_no_gl_rungs               - - - - - ok ok na ok => no_gl_rungs -
+D d_unknown                   na na na tex na ok ok na ok => unknown -

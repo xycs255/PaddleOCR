@@ -1,7 +1,8 @@
 # 计数 -> 判决 的共享测试向量（C：gpuqti_host_test.c；Java：GpuVerdictG0cTest 的 qtiVerdict 读同一份）。规则见 gpuqti_core.h gq_verdict / GpuVerdict.G0c.qtiVerdict。
 # 行格式（空白分隔，# 开头是注释，空行忽略）：
-#   name prod_ok ctrl1 ctrl2 xproc rel_planned rel_done n_pid n_id r_ok r_stable_bad r_odd r_flaky_bad crash gpi mag_done mag_ok rejects => verdict reason strong crash rejects
+#   name use prod_ok ctrl1 ctrl2 xproc rel_planned rel_done n_pid n_id r_ok r_stable_bad r_odd r_flaky_bad crash gpi mag_done mag_ok rejects => verdict reason strong crash rejects level strength
 # 输入：
+#   use         这一遍请求的使用级别：imp（只到导入）lock（CPU lock 读固定像素）gl（EGLImage + FBO 读回）；- 表示没给，按 gl 算
 #   prod_ok     qti.prod 是 PASS 吗（0/1）
 #   ctrl1/ctrl2 第一个 / 最后一个 ctrl 的第一次结果：OK REJ DESC NOUSE BADC CRASH TMO，没有写 -
 #   xproc       消费者 pid != 生产者 pid（0/1）
@@ -13,37 +14,60 @@
 #   gpi         组试验 gpi（pid 与 id 整组归零）的第一次结果：ok bad na（没跑）
 #   mag_done mag_ok  magic 类（正对照：改魔数应该被拒）做了几个 / 其中 OK（被接受）几个
 #   rejects     稳定非 OK 的类（去重、按计划顺序，逗号分隔），没有写 none
-# 输出（=> 之后）：verdict(ACCEPTS_REWRITE|REJECTS_REWRITE|INCONCLUSIVE) reason strong(0/1) crash(0/1) rejects
-produce_failed        0 OK OK 1 17 17 1 2 17 0 0 0 0 ok 3 0 none => INCONCLUSIVE produce_failed 0 0 none
-ctrl_rej_same_proc    1 REJ OK 0 17 17 1 2 17 0 0 0 0 ok 3 0 none => INCONCLUSIVE ctrl_fail:REJ 0 0 none
-ctrl_rej_xproc        1 REJ - 1 17 0 1 2 0 0 0 0 0 na 0 0 none => INCONCLUSIVE ctrl_rejected_xproc 0 0 none
-ctrl_nouse            1 NOUSE - 1 17 0 1 2 0 0 0 0 0 na 0 0 none => INCONCLUSIVE ctrl_no_gpu_use 0 0 none
-ctrl_badc             1 BADC BADC 1 17 17 1 2 17 0 0 0 0 ok 3 0 none => INCONCLUSIVE ctrl_no_gpu_use 0 0 none
-ctrl_desc             1 DESC - 1 17 0 1 2 0 0 0 0 0 na 0 0 none => INCONCLUSIVE ctrl_fail:DESC 0 0 none
-ctrl_crash            1 CRASH - 1 17 0 1 2 0 0 0 0 0 na 0 0 none => INCONCLUSIVE ctrl_fail:CRASH 0 0 none
-ctrl_tmo              1 TMO - 1 17 0 1 2 0 0 0 0 0 na 0 0 none => INCONCLUSIVE ctrl_fail:TMO 0 0 none
-ctrl_missing          1 - - 1 17 0 1 2 0 0 0 0 0 na 0 0 none => INCONCLUSIVE ctrl_missing 0 0 none
-ctrl_drift            1 OK REJ 1 17 17 1 2 17 0 0 0 0 ok 3 0 none => INCONCLUSIVE ctrl_drift 0 0 none
-ctrl_drift_over_bad   1 OK TMO 1 17 17 1 2 13 4 0 0 0 bad 3 0 pid,gpid,gpi => INCONCLUSIVE ctrl_drift 0 0 none
-rejects_pid           1 OK OK 1 17 17 1 2 13 4 0 0 0 bad 3 0 pid,gpid,gpi => REJECTS_REWRITE none 0 0 pid,gpid,gpi
-rejects_id            1 OK OK 1 17 17 1 2 11 6 0 0 0 bad 3 0 id,gid,gpi => REJECTS_REWRITE none 0 0 id,gid,gpi
-rejects_crash         1 OK OK 1 17 17 1 2 13 4 0 0 1 bad 3 0 pid,gpid,gpi => REJECTS_REWRITE unsafe 0 1 pid,gpid,gpi
-rejects_over_flaky    1 OK OK 1 17 17 1 2 12 4 0 1 0 ok 3 0 pid => REJECTS_REWRITE none 0 0 pid
-rejects_one_class     1 OK OK 1 17 17 1 2 16 1 0 0 0 ok 3 0 gid => REJECTS_REWRITE none 0 0 gid
-rejects_over_odd      1 OK OK 1 17 17 1 2 13 3 1 0 0 bad 3 0 pid,gpid,gpi,id => REJECTS_REWRITE none 0 0 pid,gpid,gpi,id
-odd_only_unusable     1 OK OK 1 17 17 1 2 15 0 2 0 0 ok 3 0 id => INCONCLUSIVE accepted_unusable 0 0 id
-odd_over_budget       1 OK OK 1 17 12 1 2 10 0 2 0 0 na 3 0 id => INCONCLUSIVE accepted_unusable 0 0 id
-flaky_only            1 OK OK 1 17 17 1 2 16 0 0 1 0 ok 3 0 none => INCONCLUSIVE flaky 0 0 none
-budget_short          1 OK OK 1 17 11 1 2 11 0 0 0 0 na 3 0 none => INCONCLUSIVE budget 0 0 none
-budget_over_noids     1 OK OK 1 17 11 0 0 11 0 0 0 0 na 3 0 none => INCONCLUSIVE budget 0 0 none
-flaky_over_budget     1 OK OK 1 17 11 1 2 10 0 0 1 0 na 3 0 none => INCONCLUSIVE flaky 0 0 none
-no_id_ints            1 OK OK 1 0 0 0 0 0 0 0 0 0 na 3 0 none => INCONCLUSIVE no_id_ints 0 0 none
-accepts_strong        1 OK OK 1 17 17 1 2 17 0 0 0 0 ok 3 0 none => ACCEPTS_REWRITE none 1 0 none
-accepts_strong_one_magic_rejected 1 OK OK 1 17 17 1 2 17 0 0 0 0 ok 3 2 none => ACCEPTS_REWRITE none 1 0 none
-accepts_no_pos_control 1 OK OK 1 17 17 1 2 17 0 0 0 0 ok 3 3 none => ACCEPTS_REWRITE no_pos_control 0 0 none
-accepts_no_magic_ints 1 OK OK 1 17 17 1 2 17 0 0 0 0 ok 0 0 none => ACCEPTS_REWRITE no_pos_control 0 0 none
-accepts_ctrl2_absent  1 OK - 1 17 17 1 2 17 0 0 0 0 ok 3 0 none => ACCEPTS_REWRITE none 1 0 none
-accepts_group_na      1 OK OK 1 16 16 1 2 16 0 0 0 0 na 3 0 none => ACCEPTS_REWRITE group_untested 0 0 none
-accepts_boundary_6    1 OK OK 1 6 6 1 0 6 0 0 0 0 na 3 0 none => ACCEPTS_REWRITE group_untested 0 0 none
-too_few_5             1 OK OK 1 5 5 1 0 5 0 0 0 0 na 3 0 none => INCONCLUSIVE too_few 0 0 none
-too_few_0             1 OK OK 1 0 0 1 2 0 0 0 0 0 na 3 0 none => INCONCLUSIVE too_few 0 0 none
+# 输出（=> 之后）：verdict(ACCEPTS_REWRITE|REJECTS_REWRITE|INCONCLUSIVE) reason strong(0/1) crash(0/1) rejects level(-|import|lock|gl) strength(none|weak|medium|strong|conclusive)
+#   控制 NOUSE / BADC = 「导入通过、GPU / lock 使用失败」：level 降成 import，后面照常判（ctrl1 / ctrl2 在 import 级里 OK NOUSE BADC 视为相同）。
+#   import 级的拒绝是确凿的（conclusive）；import 级的接受只是必要条件（weak，strong 恒 0）；strong 只在 level=gl 且有正对照 + gpi ok；lock 级最多 medium。
+produce_failed               gl   0 OK OK 1 17 17 1 2 17 0 0 0 0 ok 3 0 none => INCONCLUSIVE produce_failed 0 0 none - none
+ctrl_rej_same_proc           gl   1 REJ OK 0 17 17 1 2 17 0 0 0 0 ok 3 0 none => INCONCLUSIVE ctrl_fail:REJ 0 0 none - none
+ctrl_rej_xproc               gl   1 REJ - 1 17 0 1 2 0 0 0 0 0 na 0 0 none => INCONCLUSIVE ctrl_rejected_xproc 0 0 none - none
+ctrl_nouse                   gl   1 NOUSE - 1 17 0 1 2 0 0 0 0 0 na 0 0 none => INCONCLUSIVE budget 0 0 none import none
+ctrl_badc                    gl   1 BADC BADC 1 17 17 1 2 17 0 0 0 0 ok 3 0 none => ACCEPTS_REWRITE none 0 0 none import weak
+ctrl_desc                    gl   1 DESC - 1 17 0 1 2 0 0 0 0 0 na 0 0 none => INCONCLUSIVE ctrl_fail:DESC 0 0 none - none
+ctrl_crash                   gl   1 CRASH - 1 17 0 1 2 0 0 0 0 0 na 0 0 none => INCONCLUSIVE ctrl_fail:CRASH 0 0 none - none
+ctrl_tmo                     gl   1 TMO - 1 17 0 1 2 0 0 0 0 0 na 0 0 none => INCONCLUSIVE ctrl_fail:TMO 0 0 none - none
+ctrl_missing                 gl   1 - - 1 17 0 1 2 0 0 0 0 0 na 0 0 none => INCONCLUSIVE ctrl_missing 0 0 none - none
+ctrl_drift                   gl   1 OK REJ 1 17 17 1 2 17 0 0 0 0 ok 3 0 none => INCONCLUSIVE ctrl_drift 0 0 none gl none
+ctrl_drift_over_bad          gl   1 OK TMO 1 17 17 1 2 13 4 0 0 0 bad 3 0 pid,gpid,gpi => INCONCLUSIVE ctrl_drift 0 0 none gl none
+rejects_pid                  gl   1 OK OK 1 17 17 1 2 13 4 0 0 0 bad 3 0 pid,gpid,gpi => REJECTS_REWRITE none 0 0 pid,gpid,gpi gl conclusive
+rejects_id                   gl   1 OK OK 1 17 17 1 2 11 6 0 0 0 bad 3 0 id,gid,gpi => REJECTS_REWRITE none 0 0 id,gid,gpi gl conclusive
+rejects_crash                gl   1 OK OK 1 17 17 1 2 13 4 0 0 1 bad 3 0 pid,gpid,gpi => REJECTS_REWRITE unsafe 0 1 pid,gpid,gpi gl conclusive
+rejects_over_flaky           gl   1 OK OK 1 17 17 1 2 12 4 0 1 0 ok 3 0 pid => REJECTS_REWRITE none 0 0 pid gl conclusive
+rejects_one_class            gl   1 OK OK 1 17 17 1 2 16 1 0 0 0 ok 3 0 gid => REJECTS_REWRITE none 0 0 gid gl conclusive
+rejects_over_odd             gl   1 OK OK 1 17 17 1 2 13 3 1 0 0 bad 3 0 pid,gpid,gpi,id => REJECTS_REWRITE none 0 0 pid,gpid,gpi,id gl conclusive
+odd_only_unusable            gl   1 OK OK 1 17 17 1 2 15 0 2 0 0 ok 3 0 id => INCONCLUSIVE accepted_unusable 0 0 id gl none
+odd_over_budget              gl   1 OK OK 1 17 12 1 2 10 0 2 0 0 na 3 0 id => INCONCLUSIVE accepted_unusable 0 0 id gl none
+flaky_only                   gl   1 OK OK 1 17 17 1 2 16 0 0 1 0 ok 3 0 none => INCONCLUSIVE flaky 0 0 none gl none
+budget_short                 gl   1 OK OK 1 17 11 1 2 11 0 0 0 0 na 3 0 none => INCONCLUSIVE budget 0 0 none gl none
+budget_over_noids            gl   1 OK OK 1 17 11 0 0 11 0 0 0 0 na 3 0 none => INCONCLUSIVE budget 0 0 none gl none
+flaky_over_budget            gl   1 OK OK 1 17 11 1 2 10 0 0 1 0 na 3 0 none => INCONCLUSIVE flaky 0 0 none gl none
+no_id_ints                   gl   1 OK OK 1 0 0 0 0 0 0 0 0 0 na 3 0 none => INCONCLUSIVE no_id_ints 0 0 none gl none
+accepts_strong               gl   1 OK OK 1 17 17 1 2 17 0 0 0 0 ok 3 0 none => ACCEPTS_REWRITE none 1 0 none gl strong
+accepts_strong_one_magic_rejected gl   1 OK OK 1 17 17 1 2 17 0 0 0 0 ok 3 2 none => ACCEPTS_REWRITE none 1 0 none gl strong
+accepts_no_pos_control       gl   1 OK OK 1 17 17 1 2 17 0 0 0 0 ok 3 3 none => ACCEPTS_REWRITE no_pos_control 0 0 none gl weak
+accepts_no_magic_ints        gl   1 OK OK 1 17 17 1 2 17 0 0 0 0 ok 0 0 none => ACCEPTS_REWRITE no_pos_control 0 0 none gl weak
+accepts_ctrl2_absent         gl   1 OK - 1 17 17 1 2 17 0 0 0 0 ok 3 0 none => ACCEPTS_REWRITE none 1 0 none gl strong
+accepts_group_na             gl   1 OK OK 1 16 16 1 2 16 0 0 0 0 na 3 0 none => ACCEPTS_REWRITE group_untested 0 0 none gl weak
+accepts_boundary_6           gl   1 OK OK 1 6 6 1 0 6 0 0 0 0 na 3 0 none => ACCEPTS_REWRITE group_untested 0 0 none gl weak
+too_few_5                    gl   1 OK OK 1 5 5 1 0 5 0 0 0 0 na 3 0 none => INCONCLUSIVE too_few 0 0 none gl none
+too_few_0                    gl   1 OK OK 1 0 0 1 2 0 0 0 0 0 na 3 0 none => INCONCLUSIVE too_few 0 0 none gl none
+imp_accepts                  imp  1 OK OK 1 17 17 1 2 17 0 0 0 0 ok 3 0 none => ACCEPTS_REWRITE none 0 0 none import weak
+imp_accepts_no_magic         imp  1 OK OK 1 17 17 1 2 17 0 0 0 0 ok 3 3 none => ACCEPTS_REWRITE no_pos_control 0 0 none import weak
+imp_rejects_pid              imp  1 OK OK 1 17 17 1 2 13 4 0 0 0 bad 3 0 pid,gpid,gpi => REJECTS_REWRITE none 0 0 pid,gpid,gpi import conclusive
+imp_rejects_crash            imp  1 OK OK 1 17 17 1 2 13 4 0 0 1 bad 3 0 pid,gpid,gpi => REJECTS_REWRITE unsafe 0 1 pid,gpid,gpi import conclusive
+imp_budget                   imp  1 OK OK 1 17 11 1 2 11 0 0 0 0 na 3 0 none => INCONCLUSIVE budget 0 0 none import none
+imp_ctrl_rej                 imp  1 REJ - 1 17 0 1 2 0 0 0 0 0 na 0 0 none => INCONCLUSIVE ctrl_rejected_xproc 0 0 none - none
+lock_medium                  lock 1 OK OK 1 16 16 1 2 16 0 0 0 0 ok 3 0 none => ACCEPTS_REWRITE none 0 0 none lock medium
+lock_weak_no_pos             lock 1 OK OK 1 16 16 1 2 16 0 0 0 0 ok 3 3 none => ACCEPTS_REWRITE no_pos_control 0 0 none lock weak
+lock_weak_gpi_na             lock 1 OK OK 1 16 16 1 2 16 0 0 0 0 na 3 0 none => ACCEPTS_REWRITE group_untested 0 0 none lock weak
+lock_rejects                 lock 1 OK OK 1 16 16 1 2 12 4 0 0 0 bad 3 0 pid,gpid,gpi => REJECTS_REWRITE none 0 0 pid,gpid,gpi lock conclusive
+lock_ctrl_nouse_drops_to_import lock 1 NOUSE NOUSE 1 16 16 1 2 16 0 0 0 0 ok 3 0 none => ACCEPTS_REWRITE none 0 0 none import weak
+gl_ctrl_nouse_import_accepts gl   1 NOUSE NOUSE 1 17 17 1 2 17 0 0 0 0 ok 3 0 none => ACCEPTS_REWRITE none 0 0 none import weak
+gl_ctrl_nouse_ctrl2_ok       gl   1 NOUSE OK 1 17 17 1 2 17 0 0 0 0 ok 3 0 none => ACCEPTS_REWRITE none 0 0 none import weak
+gl_ctrl_nouse_ctrl2_rej      gl   1 NOUSE REJ 1 17 17 1 2 17 0 0 0 0 ok 3 0 none => INCONCLUSIVE ctrl_drift 0 0 none import none
+gl_ctrl_nouse_rejects        gl   1 NOUSE NOUSE 1 17 17 1 2 13 4 0 0 0 bad 3 0 pid,gpid,gpi => REJECTS_REWRITE none 0 0 pid,gpid,gpi import conclusive
+gl_ctrl_nouse_odd_still_odd  gl   1 NOUSE NOUSE 1 17 17 1 2 15 0 2 0 0 ok 3 0 id => INCONCLUSIVE accepted_unusable 0 0 id import none
+gl_ctrl_nouse_budget         gl   1 NOUSE - 1 17 5 1 2 5 0 0 0 0 na 3 0 none => INCONCLUSIVE budget 0 0 none import none
+gl_strong                    gl   1 OK OK 1 17 17 1 2 17 0 0 0 0 ok 3 1 none => ACCEPTS_REWRITE none 1 0 none gl strong
+gl_weak_gpi_bad_is_reject    gl   1 OK OK 1 17 17 1 2 16 1 0 0 0 bad 3 1 gpi => REJECTS_REWRITE none 0 0 gpi gl conclusive
+gl_weak_no_pos               gl   1 OK OK 1 17 17 1 2 17 0 0 0 0 ok 3 3 none => ACCEPTS_REWRITE no_pos_control 0 0 none gl weak
+unspecified_use_is_gl        -    1 OK OK 1 17 17 1 2 17 0 0 0 0 ok 3 0 none => ACCEPTS_REWRITE none 1 0 none gl strong

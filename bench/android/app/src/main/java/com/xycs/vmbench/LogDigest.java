@@ -1679,6 +1679,14 @@ public final class LogDigest {
       staleBuild = otherBuild;
     }
 
+    public synchronized String when() {
+      return when;
+    }
+
+    public synchronized boolean staleBuild() {
+      return staleBuild;
+    }
+
     /** 收一份 G0C 输出：只收以「G0 」开头的行，每行清洗，最多 1000 行；null / 空 / 没有 G0 行 = 清空 */
     public synchronized void set(String raw) {
       lines.clear();

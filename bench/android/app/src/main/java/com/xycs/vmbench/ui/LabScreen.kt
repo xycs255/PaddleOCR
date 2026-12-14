@@ -428,12 +428,16 @@ private fun DevCard() {
       dividerInset = 68.dp, minHeight = 60.dp, enabled = !e.m1Busy && !e.gpuBusy, onClick = { e.c0Run() },
     )
     ListRow(
-      "GPU 直通 G0B", if (e.gpuBusy) (when (e.gpuRunKind) { 2 -> "G0C 在跑（约 1 到 3 分钟）……"; 1 -> "测着……约 1 到 2 分钟"; else -> "G0 探路在跑（约 20 秒）……" }) else "真实 GL / Vulkan 的 ioctl 追踪和出图环路，会弹全屏测试画面，结果进诊断摘要",
+      "GPU 直通 G0B", if (e.gpuBusy) (when (e.gpuRunKind) { 3 -> "QTI 单项在跑（通常 30 到 60 秒）……"; 2 -> "G0C 在跑（约 1 到 3 分钟）……"; 1 -> "测着……约 1 到 2 分钟"; else -> "G0 探路在跑（约 20 秒）……" }) else "真实 GL / Vulkan 的 ioctl 追踪和出图环路，会弹全屏测试画面，结果进诊断摘要",
       leading = { dev(Ic.Chip) }, chevron = true, dividerInset = 68.dp, minHeight = 60.dp, enabled = e.gpuBlocked() == null, onClick = { confirmGpuG0b() },
     )
     ListRow(
       "GPU 直通 G0C", if (e.gpuBusy && e.gpuRunKind == 2) "G0C 在跑（约 1 到 3 分钟）……" else if (e.gpuBusy) "别的 GPU 探路在跑……" else "五项测量：库 ABI、Vulkan 能力、每帧调用数、显存对象、句柄改写，约 1 到 3 分钟，结果进诊断摘要",
       leading = { dev(Ic.Chip) }, chevron = true, dividerInset = 68.dp, minHeight = 60.dp, enabled = e.gpuBlocked() == null, onClick = { confirmGpuG0c() },
+    )
+    ListRow(
+      "QTI 句柄单项测试", if (e.gpuBusy && e.gpuRunKind == 3) "QTI 单项在跑（通常 30 到 60 秒）……" else if (e.gpuBusy) "别的 GPU 探路在跑……" else "只测句柄这一项，和 G0C 里的第 5 项是同一份代码，通常 30 到 60 秒",
+      leading = { dev(Ic.Chip) }, chevron = true, dividerInset = 68.dp, minHeight = 60.dp, enabled = e.gpuBlocked() == null, onClick = { confirmGpuQti() },
     )
     ListRow(
       "更多开发者选项", "同址测试、渲染方式、附加内核参数", leading = { dev(Ic.Code) }, chevron = true,

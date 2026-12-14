@@ -132,7 +132,7 @@ private fun TestSection() {
       enabled = !e.m1Busy && !e.gpuBusy, chevron = true, onClick = { e.m1Run() })
     ListRow("同址模式 C0", "四个未知数的探路测试", leading = icon(Ic.Chip),
       enabled = !e.m1Busy && !e.gpuBusy, chevron = true, onClick = { e.c0Run() })
-    ListRow("GPU 直通 G0 探路", if (e.gpuBusy) (when (e.gpuRunKind) { 2 -> "G0C 在跑（约 1 到 3 分钟）……"; 1 -> "G0B 在跑（约 1 到 2 分钟）……"; else -> "测着……约 20 秒" }) else "不开虚拟机，只读查询手机 GPU 驱动，结果进诊断摘要",
+    ListRow("GPU 直通 G0 探路", if (e.gpuBusy) (when (e.gpuRunKind) { 3 -> "QTI 单项在跑（通常 30 到 60 秒）……"; 2 -> "G0C 在跑（约 1 到 3 分钟）……"; 1 -> "G0B 在跑（约 1 到 2 分钟）……"; else -> "测着……约 20 秒" }) else "不开虚拟机，只读查询手机 GPU 驱动，结果进诊断摘要",
       leading = icon(Ic.Chip), enabled = e.gpuBlocked() == null, chevron = true, onClick = {
         AppState.confirm("运行 GPU 直通探路？",
           "会做：读 GPU 驱动信息；向 GPU 驱动申请一块 4 KB 内存和一个 GL 上下文再立刻释放；在本 App 里建一个 GL 环境和一块屏幕大小的图形缓冲再释放；检查系统库能不能读。" +
@@ -140,7 +140,9 @@ private fun TestSection() {
       })
     ListRow("GPU 直通 G0C 测量", if (e.gpuBusy && e.gpuRunKind == 2) "G0C 在跑（约 1 到 3 分钟）……" else if (e.gpuBusy) "别的 GPU 探路在跑……" else "五项测量：库 ABI、Vulkan 能力、每帧调用数、显存对象、句柄改写（约 1 到 3 分钟）",
       leading = icon(Ic.Chip), enabled = e.gpuBlocked() == null, chevron = true, onClick = { confirmGpuG0c() })
-    ListRow("GPU 直通 G0B 追踪 + 出图环路", if (e.gpuBusy) (when (e.gpuRunKind) { 2 -> "G0C 在跑（约 1 到 3 分钟）……"; 1 -> "测着……约 1 到 2 分钟"; else -> "G0 探路在跑（约 20 秒）……" }) else "真实 GL / Vulkan 的 ioctl 追踪、出图环路（会弹全屏测试画面），含 G0A",
+    ListRow("QTI 句柄单项测试", if (e.gpuBusy && e.gpuRunKind == 3) "QTI 单项在跑（通常 30 到 60 秒）……" else if (e.gpuBusy) "别的 GPU 探路在跑……" else "只测句柄这一项，和 G0C 里的第 5 项是同一份代码，通常 30 到 60 秒",
+      leading = icon(Ic.Chip), enabled = e.gpuBlocked() == null, chevron = true, onClick = { confirmGpuQti() })
+    ListRow("GPU 直通 G0B 追踪 + 出图环路", if (e.gpuBusy) (when (e.gpuRunKind) { 3 -> "QTI 单项在跑（通常 30 到 60 秒）……"; 2 -> "G0C 在跑（约 1 到 3 分钟）……"; 1 -> "测着……约 1 到 2 分钟"; else -> "G0 探路在跑（约 20 秒）……" }) else "真实 GL / Vulkan 的 ioctl 追踪、出图环路（会弹全屏测试画面），含 G0A",
       leading = icon(Ic.Chip), enabled = e.gpuBlocked() == null, chevron = true, divider = false, onClick = { confirmGpuG0b() })
     ToggleRow("G0B 同时跑内存斜坡", "默认关。最多申请 512 MB（手机内存的 3% 封顶），可能让后台应用被系统清理；只管下一次 G0B，重开 App 回到关",
       e.gpuRamp, { on ->
@@ -175,9 +177,23 @@ internal fun confirmGpuG0c() {
       "\n2. 读 Vulkan 的扩展、特性和上限；" +
       "\n3. 在独立进程里让手机自己的 GL 和 Vulkan 各画两组、每组 60 帧类似界面的场景（含 1080×2376 的离屏画布），数 GPU 驱动每帧被调用了几次；这期间 GPU 会短暂满载，手机可能发热；" +
       "\n4. 统计显存对象和同步对象的数量与大小；" +
-      "\n5. 把一块图形缓冲的句柄里的整数（进程号、编号、大小等）逐个改掉，交给另一个独立进程，用手机自己的图形库重新导入，看它认不认。这一项是故意喂改坏的句柄：那个独立进程预计会崩溃好几次、自动重启，系统可能留下崩溃记录，不影响本 App 和系统；极少数情况下屏幕可能卡顿一下。结束后会再申请一块小缓冲，确认系统的图形分配器没被弄坏。" +
+      "\n5. 句柄测试（QTI）：先在后台的独立进程里一级一级地试「手机自己的图形库能不能把这块缓冲导入、用 GPU 读写、读回像素」，每一级单独记结果（哪一级不通就能看出来）；再把一块图形缓冲和一块 CPU 可读写的小缓冲的句柄里的整数（进程号、编号、大小等）逐个改掉，交给另一个独立进程重新导入，看它认不认。这一项是故意喂改坏的句柄：那个独立进程预计会崩溃好几次、自动重启，系统可能留下崩溃记录，不影响本 App 和系统；极少数情况下屏幕可能卡顿一下。结束后会再申请一块小缓冲，确认系统的图形分配器没被弄坏。" +
       "\n\n不会做：手工构造 GPU 命令、改任何设置、联网、跑内存斜坡。显存占用不超过约 200 MB，跑完全部释放。" +
       "\n\n结果存在 App 私有目录 logs/gpu-g0c-*.txt，并出现在诊断摘要里。", "开始") { e.gpuProbeRunC() }
+}
+
+/** QTI 句柄单项测试的确认框（开发者选项和实验室页共用）：同一份代码，只是不跑 G0C 的另外四项 */
+internal fun confirmGpuQti() {
+  val e = engine
+  AppState.confirm("运行 QTI 句柄单项测试？",
+    "只测 G0C 里的第 5 项「句柄测试」，和完整 G0C 用的是同一份代码，所以结果可以直接对比；省掉另外四项（库 ABI、Vulkan 能力、每帧调用数、显存对象），通常 30 到 60 秒。" +
+      "请保持屏幕亮着、App 留在前台：切走会中止。不开虚拟机、不装任何东西、不联网，数据不会离开手机，不会弹出测试窗口。" +
+      "\n\n会做：" +
+      "\n1. 在本 App 里申请一块屏幕大小的图形缓冲和一块 256×256 的 CPU 可读写小缓冲，自己读写一遍确认能用；" +
+      "\n2. 在后台独立进程里一级一级地试：重新导入这块缓冲、用 GPU 读写、读回像素，每一级单独记结果，看哪一级不通；" +
+      "\n3. 把句柄里的整数逐个改掉再交给独立进程导入。这一步是故意喂改坏的句柄：独立进程预计会崩溃几次、自动重启，系统可能留下崩溃记录，不影响本 App 和系统。结束后再申请一块小缓冲确认系统的图形分配器没被弄坏。" +
+      "\n\n不会做：手工构造 GPU 命令、改任何设置、联网。跑完全部释放。" +
+      "\n\n结果存在 App 私有目录 logs/gpu-g0cq-*.txt，并替换诊断摘要里 G0C 一段的句柄结果。", "开始") { e.gpuProbeRunCQti() }
 }
 
 /** 测速 / 对比的结果表（等宽字，终端那种深底） */

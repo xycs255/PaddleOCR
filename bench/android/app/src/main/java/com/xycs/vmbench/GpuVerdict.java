@@ -714,6 +714,47 @@ final class GpuVerdict {
     /** 120 Hz 一帧的毫秒数 */
     static final double FRAME_MS_120 = 8.33;
 
+    /** 使用级别（gpuqti_core.h GQ_UM_*：导入之后做什么）。传给原生 consume 的 mode = 使用级别 | GL 变体 << 4 | Q 计划 << 8 */
+    static final int UM_NONE = 0, UM_IMPORT = 1, UM_LOCK = 2, UM_GLR = 3, UM_GLW = 4;
+    static final int MODE_VAR_SHIFT = 4, MODE_QPLAN = 1 << 8;
+    /** 判决里的级别（GQ_L_*）：import 只做 recv + describe + id；lock 再做 CPU lock 读固定像素；gl 再做 EGLImage + FBO 读回 */
+    static final int L_NONE = 0, L_IMPORT = 1, L_LOCK = 2, L_GL = 3;
+    static final String[] LV = {"-", "import", "lock", "gl"};
+    /** 梯子的级（gpuqti_core.h GQ_RG_*，下标 = 编号）。p.* 在主进程（生产者），c.* / imp.chg 在消费者进程 */
+    static final String[] RG = {"p.self", "p.reimp", "c.self", "c.imp", "c.nocl", "c.lock", "c.dma", "c.vk", "imp.chg"};
+    static final int RG_PSELF = 0, RG_PREIMP = 1, RG_CSELF = 2, RG_CIMP = 3, RG_CNOCL = 4, RG_CLOCK = 5, RG_CDMA = 6, RG_CVK = 7, RG_IMPCHG = 8, NRG = 9;
+    /** 消费者进程里梯子的执行顺序（下标 = 原生 ladder() 的 startRung） */
+    static final int[] CRUNG = {RG_IMPCHG, RG_CDMA, RG_CLOCK, RG_CSELF, RG_CNOCL, RG_CIMP};
+
+    static int modeLevel(int mode) {
+      switch (mode & 0xf) {
+        case UM_IMPORT:
+          return L_IMPORT;
+        case UM_LOCK:
+          return L_LOCK;
+        case UM_GLR:
+        case UM_GLW:
+          return L_GL;
+        default:
+          return L_NONE;
+      }
+    }
+
+    static String modeName(int mode) {
+      int m = mode & 0xf;
+      return m == UM_IMPORT ? "imp" : m == UM_LOCK ? "lock" : (m == UM_GLR || m == UM_GLW) ? "gl" : "-";
+    }
+
+    static int levelOf(String s) {
+      for (int i = 0; i < LV.length; i++) if (LV[i].equals(s)) return i;
+      return -1;
+    }
+
+    static int rungId(String s) {
+      for (int i = 0; i < NRG; i++) if (RG[i].equals(s)) return i;
+      return -1;
+    }
+
     static boolean isG0cId(String id) {
       return id.startsWith("g0c.") || id.startsWith("trace.g0c.") || id.startsWith("trace.frame.") || id.startsWith("bo.") || id.startsWith("ctx.sum.") || (id.startsWith("vk.") && !id.equals("vk.info"))
           || id.startsWith("lib.abi.") || id.startsWith("qti.");
@@ -806,6 +847,16 @@ final class GpuVerdict {
       String abiWhy = "", vkWhy = "", framesWhy = "";
       String qtiReason = "none", qtiRejects = "none";
       boolean qtiStrong, qtiCrash;
+      /** v118：判决级别（import / lock / gl / -）、证据强度（none weak medium strong conclusive）、哪几遍（a / q / aq / -）；旧日志没有这些字段，级别按 gl 算（旧版只做 GL 读回） */
+      String qtiLevel = "gl", qtiStrength = "none", qtiPass = "-";
+      /** 梯子诊断：原因词 + A–E 提示；没有梯子 = 空 */
+      String qtiCause = "", qtiHint = "-";
+      /** 梯子每级的状态（RG 下标；"" = 没有）和是否跑过梯子 */
+      final String[] qtiLad = new String[NRG];
+      boolean qtiLadder;
+      /** 各遍用的使用级别 / 级别 / 降级情况（来自 qti.evid） */
+      String qtiUseA = "", qtiUseQ = "", qtiLvlA = "", qtiLvlQ = "", qtiAFirst = "-", qtiAErr = "-", qtiQFirst = "-", qtiQErr = "-";
+      boolean qtiAFb, qtiQFb;
       final Api gl = new Api("gl"), vkn = new Api("vk");
       // abi 汇总
       int abiTotal = -1, abiParsed = -1, abiBad = -1, llMax = -1, relrStd = -1, relrAndroid = -1, apacked = -1, tls = -1, unresPhone = -1, llUnk = -1, incompleteExt = 0, sysUndUnique = -1, ms = -1;
@@ -818,6 +869,10 @@ final class GpuVerdict {
       final List<String> warnings = new ArrayList<>(), notes = new ArrayList<>();
       /** 手机总内存 MB（g0c.preflight 里的 mem_total_mb），算全局上限用；未知 -1 */
       int memTotalMb = -1;
+
+      Result() {
+        java.util.Arrays.fill(qtiLad, "");
+      }
     }
 
     // ------------------------------------------------------------ 判决
@@ -1018,10 +1073,15 @@ final class GpuVerdict {
         r.qtiRejects = qv.get("rejects").isEmpty() ? "none" : qv.get("rejects");
         r.qtiStrong = qv.get("strong").equals("1");
         r.qtiCrash = qv.get("reason").equals("unsafe");
+        if (levelOf(qv.get("level")) >= 0 && !qv.get("level").isEmpty()) r.qtiLevel = qv.get("level");
+        r.qtiStrength = qv.get("strength").isEmpty() ? (r.qti.equals("REJECTS_REWRITE") ? "conclusive" : r.qtiStrong ? "strong" : r.qti.equals("ACCEPTS_REWRITE") ? "weak" : "none") : qv.get("strength");
+        r.qtiPass = qv.get("pass").isEmpty() ? "a" : qv.get("pass");
+        qtiLadderInto(m, r);
       } else {
         r.qti = "NA";
         Rec stQ = m.get("g0c.stage.qti");
         r.qtiReason = stQ != null && !stQ.get("reason").isEmpty() ? stQ.get("reason") : "no_data";
+        qtiLadderInto(m, r);
       }
       // ---- gate ----
       boolean abiOk = r.abi.equals("OK"), vkOk = r.vk.equals("OK"), frOk = r.frames.equals("OK");
@@ -1040,6 +1100,36 @@ final class GpuVerdict {
       stageWarnings(m, r);
       readingWarnings(m, r);
       quota(m, r);
+    }
+
+    /** 梯子 / 诊断 / 证据行（v118）读进 Result；旧日志没有就保持空 */
+    static void qtiLadderInto(Map<String, Rec> m, Result r) {
+      Rec lad = m.get("qti.lad");
+      if (lad != null) {
+        r.qtiLadder = true;
+        for (int i = 0; i < NRG; i++) {
+          String v = lad.get(RG[i]);
+          r.qtiLad[i] = v.equals("-") || v.equals("open") ? "" : v;
+        }
+      }
+      Rec dg = m.get("qti.diag");
+      if (dg != null) {
+        r.qtiCause = dg.get("cause");
+        r.qtiHint = dg.get("hint").isEmpty() ? "-" : dg.get("hint");
+      }
+      Rec ev = m.get("qti.evid");
+      if (ev != null) {
+        r.qtiUseA = ev.get("use_a");
+        r.qtiUseQ = ev.get("use_q");
+        r.qtiLvlA = ev.get("lvl_a");
+        r.qtiLvlQ = ev.get("lvl_q");
+        r.qtiAFb = ev.get("a_fb").equals("1");
+        r.qtiQFb = ev.get("q_fb").equals("1");
+        r.qtiAFirst = ev.get("a_first").isEmpty() ? "-" : ev.get("a_first");
+        r.qtiAErr = ev.get("a_err").isEmpty() ? "-" : ev.get("a_err");
+        r.qtiQFirst = ev.get("q_first").isEmpty() ? "-" : ev.get("q_first");
+        r.qtiQErr = ev.get("q_err").isEmpty() ? "-" : ev.get("q_err");
+      }
     }
 
     /** 理由进 G0 行里：只留字母数字和 _ : , . -，截 40 */
@@ -1188,6 +1278,8 @@ final class GpuVerdict {
     /** QTI 判决的输入（计数；和 tools/qti-vectors.txt 的列一一对应） */
     static final class QtiIn {
       boolean prodOk, xproc, crash;
+      /** 这一遍请求的使用级别（UM_*）；0 = 没给，按 GL 算 */
+      int useMode;
       /** 结果码 1..7，0 = 没有 */
       int ctrl1, ctrl2;
       int relPlanned, relDone, nPid, nId, rOk, rStableBad, rOdd, rFlakyBad;
@@ -1203,7 +1295,18 @@ final class GpuVerdict {
 
     static final class QtiOut {
       String verdict = "INCONCLUSIVE", reason = "none", rejects = "none";
+      /** none weak medium strong conclusive：import 级的拒绝是 conclusive，import 级的接受只是必要条件（weak）；strong 只在 gl 级 + 正对照 + gpi ok；lock 级最多 medium */
+      String strength = "none";
       boolean strong, crash;
+      /** 判决依据的级别（L_*；对照没通过时 0） */
+      int level;
+      /** 对照导入通过但 GPU / lock 使用失败（NOUSE / BADC）：整遍降成 import 级判 */
+      boolean useUnavail;
+    }
+
+    /** import 级比较对照用：OK / NOUSE / BADC 都算「导入通过」 */
+    static int ctrlClass(int c) {
+      return (c == R_NOUSE || c == R_BADC) ? R_OK : c;
     }
 
     /** 进判决的类：pid id gpid gid gpi（手机 mapper 层面的身份整数）。hid 只测 GraphicBuffer 自己的解析器，gmin 已取消，几何 / 大小 / 头 / 小值 / 其它只做 recv + describe，都只作信息 */
@@ -1216,26 +1319,35 @@ final class GpuVerdict {
       return c == 0 || c == 1 || c == 2 || c == 3 || c == 4 || c == 10 || c == 11 || c == 12;
     }
 
-    /** 按顺序判，先命中先出（Java 权威；C 版 gq_verdict 只给 host 测试对拍，共享向量 tools/qti-vectors.txt） */
+    /**
+     * 按顺序判，先命中先出（Java 权威；C 版 gq_verdict 只给 host 测试对拍，共享向量 tools/qti-vectors.txt）。
+     * 对照 OK -> 级别 = 请求的使用级别；对照 NOUSE / BADC（导入通过、GPU / lock 使用失败）-> 级别降成 import、useUnavail，后面照常判；
+     * import 级的「拒绝」是确凿的；import 级的「接受」只是必要条件（weak，strong 恒假）；strong 只在 gl 级；lock 级最多 medium。
+     */
     static QtiOut qtiVerdict(QtiIn in) {
       QtiOut o = new QtiOut();
       if (in == null || !in.prodOk) {
         o.reason = "produce_failed";
         return o;
       }
-      if (in.ctrl1 != R_OK) {
+      int lv = in.useMode != 0 ? modeLevel(in.useMode) : L_GL;
+      if (in.ctrl1 == R_NOUSE || in.ctrl1 == R_BADC) {
+        lv = L_IMPORT;
+        o.useUnavail = true;
+      } else if (in.ctrl1 != R_OK) {
         if (in.ctrl1 <= 0 || in.ctrl1 >= RN.length) o.reason = "ctrl_missing";
         else if (in.ctrl1 == R_REJ && in.xproc) o.reason = "ctrl_rejected_xproc";
-        else if (in.ctrl1 == R_NOUSE || in.ctrl1 == R_BADC) o.reason = "ctrl_no_gpu_use";
         else o.reason = "ctrl_fail:" + RN[in.ctrl1];
         return o;
       }
-      if (in.ctrl2 > 0 && in.ctrl2 != in.ctrl1) {
+      o.level = lv;
+      if (in.ctrl2 > 0 && (lv == L_IMPORT ? ctrlClass(in.ctrl2) != ctrlClass(in.ctrl1) : in.ctrl2 != in.ctrl1)) {
         o.reason = "ctrl_drift";
         return o;
       }
       if (in.rStableBad > 0) {
         o.verdict = "REJECTS_REWRITE";
+        o.strength = "conclusive";
         o.rejects = in.rejects == null || in.rejects.isEmpty() ? "none" : in.rejects;
         o.crash = in.crash;
         if (in.crash) o.reason = "unsafe";
@@ -1261,13 +1373,219 @@ final class GpuVerdict {
       if (in.relDone >= 6 && in.rOk == in.relDone) {
         boolean posCtrl = in.magDone > 0 && in.magOk < in.magDone;  // 正对照：至少有一个魔数改写被拒，说明改写真的碰到了 mapper 解析的字节
         o.verdict = "ACCEPTS_REWRITE";
-        o.strong = in.gpi == 1 && posCtrl;
+        o.strong = lv == L_GL && in.gpi == 1 && posCtrl;
+        o.strength = o.strong ? "strong" : (lv == L_LOCK && in.gpi == 1 && posCtrl) ? "medium" : "weak";
         if (!posCtrl) o.reason = "no_pos_control";
         else if (in.gpi == 0) o.reason = "group_untested";
         return o;
       }
       o.reason = "too_few";
       return o;
+    }
+
+    /** 两遍合并的结果（和 gpuqti_core.h gq_combine 一致，共享向量 tools/qti-combine-vectors.txt） */
+    static final class QtiComb {
+      String verdict = "INCONCLUSIVE", reason = "none", rejects = "none", strength = "none", pass = "-";
+      boolean strong, crash;
+      int level, lvlA, lvlQ;
+    }
+
+    private static void listAdd(StringBuilder b, String csv) {
+      for (String w : list(csv)) {
+        boolean have = false;
+        for (String x : b.toString().split(",")) if (x.equals(w)) have = true;
+        if (!have) b.append(b.length() > 0 ? "," : "").append(w);
+      }
+    }
+
+    /**
+     * A = GPU 缓冲（D1 真正要用的那类缓冲，A 决定级别），Q = 可锁缓冲（只到 lock 级，额外证据）。null = 这一遍没做。
+     * 1 任一遍稳定拒绝 -> REJECTS（pass = a / q / aq，确凿）；2 A 接受 -> ACCEPTS（Q 也接受则 aq），级别 / 强度取 A 的；
+     * 3 A 没结论（reason 不是 accepted_unusable / flaky 这类反面证据）而 Q 接受 -> ACCEPTS pass=q，级别 Q 的、强度 <= medium；4 其它 -> INCONCLUSIVE，理由取 A 的（A 没做取 Q 的）。
+     */
+    /** A 遍有反面证据 / 自己的前提没成立（对照导入失败、漂移、prime_fail、事后分配失败）：不能靠 Q 翻成接受 */
+    static boolean aEvidenceAgainst(String r) {
+      return r.equals("accepted_unusable") || r.equals("flaky") || r.startsWith("ctrl_") || r.equals("prime_fail") || r.equals("post_alloc_failed");
+    }
+
+    static QtiComb qtiCombine(QtiOut a, QtiOut q) {
+      QtiComb o = new QtiComb();
+      boolean ra = a != null && a.verdict.equals("REJECTS_REWRITE"), rq = q != null && q.verdict.equals("REJECTS_REWRITE");
+      boolean aa = a != null && a.verdict.equals("ACCEPTS_REWRITE"), aq = q != null && q.verdict.equals("ACCEPTS_REWRITE");
+      o.lvlA = a == null ? 0 : a.level;
+      o.lvlQ = q == null ? 0 : q.level;
+      if (a == null && q == null) {
+        o.reason = "no_pass";
+        return o;
+      }
+      if (ra || rq) {
+        QtiOut f = ra ? a : q;
+        o.verdict = "REJECTS_REWRITE";
+        o.strength = "conclusive";
+        o.pass = ra && rq ? "aq" : ra ? "a" : "q";
+        StringBuilder rj = new StringBuilder();
+        if (ra) listAdd(rj, a.rejects);
+        if (rq) listAdd(rj, q.rejects);
+        if (rj.length() > 0) o.rejects = rj.toString();
+        o.crash = (ra && a.crash) || (rq && q.crash);
+        if (o.crash) o.reason = "unsafe";
+        o.level = f.level;
+        return o;
+      }
+      if (aa) {
+        o.verdict = "ACCEPTS_REWRITE";
+        o.reason = a.reason;
+        o.strength = a.strength;
+        o.pass = aq ? "aq" : "a";
+        o.level = a.level;
+        o.strong = a.strong;
+        return o;
+      }
+      if (aq && !(a != null && aEvidenceAgainst(a.reason))) {
+        o.verdict = "ACCEPTS_REWRITE";
+        o.reason = q.reason;
+        o.strength = q.strength.equals("medium") ? "medium" : "weak";
+        o.pass = "q";
+        o.level = q.level;
+        return o;
+      }
+      QtiOut f = a != null ? a : q;
+      o.reason = f.reason;
+      o.rejects = f.rejects;
+      o.pass = a != null && q != null ? "aq" : a != null ? "a" : "q";
+      o.level = f.level;
+      return o;
+    }
+
+    // ------------------------------------------------------------ 梯子：互相独立的观测，一级失败不影响后面
+
+    /**
+     * qti-ladder.txt 的解析结果（{@code L <级> B} 开始、{@code L <级> E <状态> <egl> <gl> <px> <ms> <det>} 结束；进程死在某一级里就只有 B）。
+     * 状态字：ok / okv1 / okv2（某个 GL 变体才通）/ nogl img tex fbo clear read mism（GL 使用的失败阶段）/ rej desc lock alloc dma / na / crash tmo（Java 补的）；"" = 没有。
+     */
+    static final class QtiLadder {
+      final String[] st = new String[NRG], det = new String[NRG], px = new String[NRG];
+      final int[] egl = new int[NRG], gl = new int[NRG], ms = new int[NRG];
+      final boolean[] begun = new boolean[NRG], ended = new boolean[NRG];
+      /** 最后一个只有 B 没有 E 的级；没有 -1 */
+      int openRung = -1;
+
+      QtiLadder() {
+        for (int i = 0; i < NRG; i++) {
+          st[i] = "";
+          det[i] = "-";
+          px[i] = "-";
+          ms[i] = -1;
+        }
+      }
+
+      private static int hex(String s) {
+        if (s == null || s.isEmpty() || s.length() > 8) return -1;
+        try {
+          return (int) Long.parseLong(s, 16);
+        } catch (NumberFormatException e) {
+          return -1;
+        }
+      }
+
+      /** dead[r] 非空 = 之前的进程死在 r 里（"crash" / "tmo"），盖在解析结果上 */
+      static QtiLadder parse(String text, String[] dead) {
+        QtiLadder l = new QtiLadder();
+        if (text != null) {
+          try {
+            int from = 0, lines = 0;
+            while (from < text.length() && lines < 2000) {
+              int nl = text.indexOf('\n', from);
+              if (nl < 0) break;
+              String ln = text.substring(from, nl);
+              from = nl + 1;
+              lines++;
+              if (ln.length() > 190 || !ln.startsWith("L ")) continue;
+              String[] p = ln.trim().split(" +");
+              if (p.length < 3) continue;
+              int r = rungId(p[1]);
+              if (r < 0) continue;
+              if (p[2].equals("B") && p.length == 3) {
+                l.begun[r] = true;
+                l.ended[r] = false;
+                l.st[r] = "";
+                l.openRung = r;
+              } else if (p[2].equals("E") && p.length == 9) {
+                l.end(r, p);
+              }
+            }
+          } catch (RuntimeException e) {
+            // 解析不出来就用已有的
+          }
+        }
+        if (dead != null) for (int r = 0; r < NRG && r < dead.length; r++) if (dead[r] != null && !dead[r].isEmpty()) l.st[r] = dead[r];
+        return l;
+      }
+
+      private void end(int r, String[] p) {
+        // L <级> E <st> <egl> <gl> <px> <ms> <det>  = 9 个词
+        st[r] = cut(p[3], 7);
+        egl[r] = hex(p[4]);
+        gl[r] = hex(p[5]);
+        px[r] = cut(p[6], 8);
+        int m = -1;
+        try {
+          m = Integer.parseInt(p[7]);
+        } catch (NumberFormatException ignored) {
+        }
+        ms[r] = m;
+        det[r] = cut(p[8], 23);
+        ended[r] = true;
+        begun[r] = true;
+        if (openRung == r) openRung = -1;
+      }
+
+      /** 所有已有状态字（没有的是 ""），按 RG 下标 */
+      String[] states() {
+        return st.clone();
+      }
+    }
+
+    private static boolean stOk(String s) {
+      return s != null && s.startsWith("ok");
+    }
+
+    private static boolean stNa(String s) {
+      return s == null || s.isEmpty() || s.equals("na");
+    }
+
+    /**
+     * 诊断：把梯子读成「NOUSE 的原因在哪一类」（g0cf-qti §2 的 A / B / C / D）。只是推断，不是证明。返回 {cause, hint}（hint = A 到 E，没有写 "-"）。
+     * 和 gpuqti_core.h gq_diag 一一对应（共享向量 tools/qti-combine-vectors.txt 的 D 行）。
+     */
+    static String[] qtiDiag(String[] st) {
+      String ps = st[RG_PSELF], cs = st[RG_CSELF], ci = st[RG_CIMP];
+      if (ps == null) ps = "";
+      if (cs == null) cs = "";
+      if (ci == null) ci = "";
+      String ca, hi = "-";
+      if (stOk(ci)) {
+        boolean plain = ci.equals("ok");
+        ca = plain ? "gl_use_ok" : "gl_variant_needed";
+        hi = plain ? "-" : "B";
+      } else if (stNa(ci) && stNa(cs) && stNa(ps)) {
+        ca = "no_gl_rungs";
+      } else if (cs.equals("nogl") || ps.equals("nogl")) {
+        ca = "gl_open_failed";
+        hi = "A";
+      } else if (stOk(cs)) {  // 消费者自己分配的缓冲能用，recv 导入的不能
+        ca = stNa(ci) ? "import_gl_not_run" : "imported_handle_gpu_use";
+        hi = stNa(ci) ? "-" : "C";
+      } else if (stOk(ps) && !stNa(cs)) {  // 生产者自用能用，消费者自分配不能
+        ca = "consumer_env";
+        hi = "A";
+      } else if (!stNa(cs) && !stNa(ps)) {  // 两个进程里同一函数在自己分配的缓冲上都不通
+        ca = "recipe_or_platform";
+        hi = "B";
+      } else {
+        ca = "unknown";
+      }
+      return new String[] {ca, hi};
     }
 
     /** qti-trials.txt 的解析结果（计划 §7.3 的 P / B / E 三种行）。容错：丢半行、乱码行、越界序号 */
@@ -1415,19 +1733,39 @@ final class GpuVerdict {
       int done, reps;
     }
 
+    /** gq_import 的本地管道失败（和 mapper 的拒绝区分开）：err 以 socketpair / send_ 开头 */
+    static boolean plumbingErr(String e) {
+      return e != null && (e.startsWith("socketpair") || e.startsWith("send_"));
+    }
+
+    /** 序号 i 第一次的结果码；本地管道失败的 REJ 当 TMO（基础设施失败，不是 mapper 的拒绝） */
+    private static int ctrlCode(QtiTrials t, int i) {
+      int r = t.r[i][1];
+      return r == R_REJ && plumbingErr(t.err[i][1]) ? R_TMO : r;
+    }
+
     static QtiSum summarize(QtiTrials t, int nPid, int nId, boolean prodOk, boolean xproc) {
+      return summarize(t, nPid, nId, prodOk, xproc, UM_GLR);
+    }
+
+    static QtiSum summarize(QtiTrials t, int nPid, int nId, boolean prodOk, boolean xproc, int useMode) {
       QtiSum s = new QtiSum();
       QtiIn in = s.in;
+      in.useMode = useMode;
       in.prodOk = prodOk;
       in.xproc = xproc;
       in.nPid = Math.max(0, nPid);
       in.nId = Math.max(0, nId);
-      in.ctrl1 = t.r[1][1];
-      in.ctrl2 = t.nplan > 1 ? t.r[t.nplan][1] : 0;
+      in.ctrl1 = ctrlCode(t, 1);
+      in.ctrl2 = t.nplan > 1 ? ctrlCode(t, t.nplan) : 0;
       StringBuilder rej = new StringBuilder();
       for (int i = 1; i <= t.nplan; i++) {
         int c = t.cls[i], r1 = t.r[i][1], r2 = t.r[i][2];
         boolean bad = r1 > R_OK, rejectLike = r1 == R_REJ || r1 == R_CRASH || r1 == R_TMO;
+        // 本地管道失败（socketpair / send_*）不是 mapper 的拒绝，是基础设施失败：永远算不稳定（INCONCLUSIVE），不进 REJECTS
+        boolean infra = (r1 == R_REJ && plumbingErr(t.err[i][1])) || (r2 == R_REJ && plumbingErr(t.err[i][2]));
+        // 稳定：死亡（CRASH / TMO）必须有第二次同样的结果才算（试验只跑了一次就被中断时 r2 == 0，不能当拒绝）；其它第一次非 OK 的没有第二次也算稳定
+        boolean stable = !infra && ((r1 == R_CRASH || r1 == R_TMO) ? (r2 != 0 && r2 == r1) : (r2 == 0 || r2 == r1));
         s.planned[c]++;
         if (r1 != 0) {
           s.done++;
@@ -1437,9 +1775,11 @@ final class GpuVerdict {
         if (r2 != 0) s.reps++;
         if (c == 1 && r1 != 0) {
           in.magDone++;
-          if (!bad) in.magOk++;
+          // 正对照只认确认过的拒绝：干净的 REJ，或第二次同样的 DESC / CRASH；一次性的 NOUSE / BADC / TMO / 死亡 / 管道失败都不算（magOk = 没有被确认拒绝的个数）
+          boolean pos = bad && !infra && (r1 == R_REJ ? stable : ((r1 == R_DESC || r1 == R_CRASH) && r2 == r1));
+          if (!pos) in.magOk++;
         }
-        if ((c == 7 || c == 8) && bad && rejectLike && (r2 == 0 || r2 == r1)) in.rejSo++;
+        if ((c == 7 || c == 8) && bad && rejectLike && stable) in.rejSo++;
         if (!relevantCls(c)) continue;
         in.relPlanned++;
         if (r1 == 0) continue;
@@ -1449,7 +1789,6 @@ final class GpuVerdict {
           in.rOk++;
           continue;
         }
-        boolean stable = r2 == 0 || r2 == r1;
         if (!stable) {
           in.rFlakyBad++;
           continue;
@@ -1487,14 +1826,50 @@ final class GpuVerdict {
       long postMs;
     }
 
+    /** 一遍试验（A = GPU 缓冲 / Q = 可锁缓冲）的输入：试验文件解析结果、进程运行情况、用的使用级别 */
+    static final class QtiPass {
+      QtiTrials t = new QtiTrials();
+      QtiRun run = new QtiRun();
+      /** 用的使用级别 UM_*（降级重跑后是 UM_IMPORT）和 GL 变体 */
+      int mode = UM_GLR, variant;
+      /** qti-meta.txt 的内容 */
+      String meta = "";
+      /** 对照失败（NOUSE / BADC）后从原级别降成 import 重跑的：降级前第一次对照的结果码和 err */
+      boolean fellBack;
+      int firstCtrl;
+      String firstErr = "-";
+    }
+
+    /** 整个 QTI 阶段：生产者信息、梯子、A 遍、Q 遍（可空） */
+    static final class QtiFlow {
+      String prodText = "", ladderText = "";
+      /** 梯子：null = 没跑；进程死在某级里的记录（"crash" / "tmo"）、消费者进程数 / 崩溃 / 超时 */
+      QtiLadder ladder;
+      int ladSpawns, ladCrashes, ladTimeouts;
+      QtiPass a = new QtiPass();
+      QtiPass q;
+    }
+
     /**
-     * 把 qti.prod 文本（生产者 info()）+ qti-meta.txt + 试验文件解析结果（已经并进了死亡）变成 G0 行：
-     * qti.prod、qti.hdr / ints / map / ctrl（原样转发，只收这几个 id）、qti.cons、qti.t.NNN、qti.cls.<类>、qti.run、qti.verdict。永不抛异常。
+     * 把 qti.prod 文本（生产者 info()）+ qti-meta.txt + 试验文件解析结果（已经并进了死亡）变成 G0 行（只有 A 遍，旧接口）。永不抛异常。
      */
     static List<String> qtiLines(String prodText, String metaText, QtiTrials t, QtiRun run) {
+      QtiFlow f = new QtiFlow();
+      f.prodText = prodText;
+      f.a.meta = metaText == null ? "" : metaText;
+      f.a.t = t == null ? new QtiTrials() : t;
+      f.a.run = run == null ? new QtiRun() : run;
+      return qtiLines(f);
+    }
+
+    /**
+     * 整个 QTI 阶段的 G0 行：qti.prod / qti.prodq、梯子（qti.gl.*、qti.lad、qti.rung.<级>、qti.diag）、A 遍（qti.hdr / ints / map / ctrl / cons / t.NNN / cls.<类> / run / a.verdict）、
+     * Q 遍（qti.q.ctrl / cons / t.NNN（只有非 OK 的）/ cls.<类> / run / verdict）、合并判决 qti.verdict 和证据 qti.evid。永不抛异常。
+     */
+    static List<String> qtiLines(QtiFlow f) {
       List<String> out = new ArrayList<>();
       try {
-        qtiLinesInner(out, prodText, metaText, t == null ? new QtiTrials() : t, run == null ? new QtiRun() : run);
+        qtiLinesInner(out, f);
       } catch (RuntimeException e) {
         out.add("G0 FAIL qti.verdict reason=internal_" + e.getClass().getSimpleName());
       }
@@ -1517,52 +1892,30 @@ final class GpuVerdict {
       }
     }
 
-    private static void qtiLinesInner(List<String> out, String prodText, String metaText, QtiTrials t, QtiRun run) {
-      Map<String, Rec> prod = parse(prodText == null ? "" : prodText), meta = parse(metaText == null ? "" : metaText);
-      passThrough(out, prodText, "qti.prod");
-      Rec pr = prod.get("qti.prod");
-      boolean prodOk = pr != null && !pr.fail() && pr.get("alloc").equals("ok") && pr.get("reason").isEmpty();
+    /** 一遍的评估结果 */
+    private static final class PassEval {
+      QtiSum s;
+      QtiOut v;
+      boolean heuristic, prodOk;
+      int nPid, nId;
+    }
+
+    private static PassEval evalPass(QtiPass ps, Map<String, Rec> meta, Rec pr) {
+      PassEval e = new PassEval();
+      QtiRun run = ps.run;
+      e.prodOk = pr != null && !pr.fail() && pr.get("alloc").equals("ok") && pr.get("reason").isEmpty();
       boolean layoutOk = pr != null && pr.get("layout").equals("ok");
-      passThrough(out, metaText, "qti.hdr", "qti.ints", "qti.map.", "qti.ctrl");
-      if (!run.consLine.isEmpty()) passThrough(out, run.consLine, "qti.cons");
       Rec ints = meta.get("qti.ints"), ctrl = meta.get("qti.ctrl");
-      int nPid = Math.max(0, iv(ints, "pid")), nId = Math.max(0, iv(ints, "id"));
+      e.nPid = Math.max(0, iv(ints, "pid"));
+      e.nId = Math.max(0, iv(ints, "id"));
       boolean xproc = ctrl == null || !ctrl.get("xproc").equals("0");
-      StringBuilder res = new StringBuilder();
-      for (int i = 0; i < run.resumedAt.size() && i < 12; i++) res.append(i > 0 ? "," : "").append(run.resumedAt.get(i));
-      out.add("G0 INFO qti.cons spawns=" + run.spawns + " crashes=" + run.crashes + " timeouts=" + run.timeouts + " resumed_at=" + (res.length() == 0 ? "-" : res) + " ms=" + run.ms
-          + (run.respawnCap ? " reason=respawn_cap" : ""));
-      QtiSum s = summarize(t, nPid, nId, prodOk, xproc);
-      // 试验行（按计划序号，不按执行顺序）
-      for (int i = 1; i <= t.nplan && i <= MAX_PLAN; i++) {
-        int r1 = t.r[i][1], r2 = t.r[i][2];
-        String e = r1 > R_OK ? t.err[i][1] : r2 > R_OK ? t.err[i][2] : "-";
-        if (e == null || e.isEmpty()) e = "-";
-        out.add(String.format(Locale.ROOT, "G0 INFO qti.t.%03d c=%s t=%s m=%s v=%s r=%s r2=%s e=%s ms=%s u=%s", i, CLS[t.cls[i]], t.target[i], MUT[t.mut[i]], t.newhex[i], RN[r1], RN[r2],
-            e, r1 != 0 && t.ms[i][1] >= 0 ? String.valueOf(t.ms[i][1]) : "-", glUseCls(t.cls[i]) ? "gl" : "skip"));
-      }
-      int[] ints4 = new int[CLS.length];
-      ints4[1] = Math.max(0, iv(ints, "magic"));
-      ints4[2] = nPid;
-      ints4[3] = nId;
-      ints4[5] = Math.max(0, iv(ints, "geom"));
-      ints4[6] = Math.max(0, iv(ints, "size"));
-      ints4[7] = Math.max(0, iv(ints, "small"));
-      ints4[8] = Math.max(0, iv(ints, "other"));
-      for (int c = 0; c < CLS.length; c++) {
-        if (s.planned[c] == 0) continue;
-        out.add("G0 INFO qti.cls." + CLS[c] + " ints=" + ints4[c] + " trials=" + s.trials[c] + " ok=" + s.n[c][R_OK] + " rej=" + s.n[c][R_REJ] + " desc=" + s.n[c][R_DESC] + " nouse="
-            + s.n[c][R_NOUSE] + " badc=" + s.n[c][R_BADC] + " crash=" + s.n[c][R_CRASH] + " tmo=" + s.n[c][R_TMO]);
-      }
-      out.add("G0 INFO qti.run planned=" + t.nplan + " done=" + s.done + " relevant_planned=" + s.in.relPlanned + " relevant_done=" + s.in.relDone + " reps=" + s.reps + " respawns="
-          + Math.max(0, run.spawns - 1) + " ms=" + run.ms);
-      QtiOut v = qtiVerdict(s.in);
-      boolean heuristic = false;
-      if (!layoutOk && prodOk) {
-        // 序列化头布局对不上 GB01 的假设（整数区靠猜）：控制试验两次都 OK 且有 pid / id 样整数才照常判并标 basis=heuristic；否则没有结论
+      e.s = summarize(ps.t, e.nPid, e.nId, e.prodOk, xproc, ps.mode);
+      QtiOut v = qtiVerdict(e.s.in);
+      if (!layoutOk && e.prodOk) {
+        // 序列化头布局对不上 GB01 的假设（整数区靠猜）：控制试验两次都通过且有 pid / id 样整数才照常判并标 basis=heuristic；否则没有结论
         // （对照试验本身的失败理由更具体，保留）
-        if (s.in.ctrl1 == R_OK && s.in.ctrl2 == R_OK && nPid + nId >= 1) {
-          heuristic = true;
+        if (ctrlClass(e.s.in.ctrl1) == R_OK && ctrlClass(e.s.in.ctrl2) == R_OK && e.nPid + e.nId >= 1) {
+          e.heuristic = true;
         } else if (!v.reason.startsWith("ctrl_")) {
           v = new QtiOut();
           v.reason = "layout";
@@ -1572,19 +1925,137 @@ final class GpuVerdict {
       if (run.primeFail && !v.reason.startsWith("ctrl_") && !v.reason.equals("produce_failed")) {
         boolean rej = v.verdict.equals("REJECTS_REWRITE") && !v.crash;
         if (!rej) {
+          int lv = v.level;
           v = new QtiOut();
+          v.level = lv;
           v.reason = "prime_fail";
         }
       }
       if (run.post.equals("fail")) {
         if (v.verdict.equals("ACCEPTS_REWRITE")) {
+          int lv = v.level;
           v = new QtiOut();
+          v.level = lv;
         }
         v.reason = "post_alloc_failed";
       }
-      if (!run.post.isEmpty()) out.add((run.post.equals("ok") ? "G0 PASS" : "G0 FAIL") + " qti.post alloc=" + run.post + " ms=" + run.postMs);
-      out.add("G0 INFO qti.verdict verdict=" + v.verdict + " strong=" + (v.strong ? 1 : 0) + " rejects=" + v.rejects + " reason=" + reasonWord(v.reason) + " n_pid=" + nPid + " n_id=" + nId
-          + " basis=" + (heuristic ? "heuristic" : "use") + " rej_so=" + s.in.rejSo + " mag=" + s.in.magOk + "/" + s.in.magDone);
+      e.v = v;
+      return e;
+    }
+
+    private static String verdictLine(String id, QtiOut v, PassEval e, String pass) {
+      return "G0 INFO " + id + " verdict=" + v.verdict + " strong=" + (v.strong ? 1 : 0) + " level=" + LV[v.level & 3] + " strength=" + v.strength + " pass=" + pass + " rejects=" + v.rejects
+          + " reason=" + reasonWord(v.reason) + " n_pid=" + e.nPid + " n_id=" + e.nId + " basis=" + (e.heuristic ? "heuristic" : "use") + " rej_so=" + e.s.in.rejSo + " mag=" + e.s.in.magOk + "/"
+          + e.s.in.magDone;
+    }
+
+    private static String clsNote(String t) {
+      return t == null || t.isEmpty() ? "-" : cut(t, 15);
+    }
+
+    private static void passLines(List<String> out, String px, QtiPass ps, PassEval e, Map<String, Rec> meta, boolean onlyBad, String[] ints4names) {
+      QtiRun run = ps.run;
+      QtiTrials t = ps.t;
+      StringBuilder res = new StringBuilder();
+      for (int i = 0; i < run.resumedAt.size() && i < 12; i++) res.append(i > 0 ? "," : "").append(run.resumedAt.get(i));
+      out.add("G0 INFO " + px + "cons spawns=" + run.spawns + " crashes=" + run.crashes + " timeouts=" + run.timeouts + " resumed_at=" + (res.length() == 0 ? "-" : res) + " ms=" + run.ms
+          + (run.respawnCap ? " reason=respawn_cap" : "") + " mode=" + modeName(ps.mode) + (ps.variant > 0 ? " var=" + ps.variant : ""));
+      // 试验行（按计划序号，不按执行顺序）
+      for (int i = 1; i <= t.nplan && i <= MAX_PLAN; i++) {
+        int r1 = t.r[i][1], r2 = t.r[i][2];
+        if (onlyBad && r1 <= R_OK && r2 <= R_OK) continue;
+        String er = r1 > R_OK ? t.err[i][1] : r2 > R_OK ? t.err[i][2] : "-";
+        if (er == null || er.isEmpty()) er = "-";
+        out.add(String.format(Locale.ROOT, "G0 INFO %st.%03d c=%s t=%s m=%s v=%s r=%s r2=%s e=%s ms=%s u=%s", px, i, CLS[t.cls[i]], t.target[i], MUT[t.mut[i]], t.newhex[i], RN[r1], RN[r2], er,
+            r1 != 0 && t.ms[i][1] >= 0 ? String.valueOf(t.ms[i][1]) : "-", glUseCls(t.cls[i]) ? modeName(ps.mode) : "skip"));
+      }
+      Rec ints = meta.get("qti.ints");
+      int[] ints4 = new int[CLS.length];
+      ints4[1] = Math.max(0, iv(ints, "magic"));
+      ints4[2] = e.nPid;
+      ints4[3] = e.nId;
+      ints4[5] = Math.max(0, iv(ints, "geom"));
+      ints4[6] = Math.max(0, iv(ints, "size"));
+      ints4[7] = Math.max(0, iv(ints, "small"));
+      ints4[8] = Math.max(0, iv(ints, "other"));
+      QtiSum s = e.s;
+      for (int c = 0; c < CLS.length; c++) {
+        if (s.planned[c] == 0) continue;
+        out.add("G0 INFO " + px + "cls." + CLS[c] + " ints=" + ints4[c] + " trials=" + s.trials[c] + " ok=" + s.n[c][R_OK] + " rej=" + s.n[c][R_REJ] + " desc=" + s.n[c][R_DESC] + " nouse="
+            + s.n[c][R_NOUSE] + " badc=" + s.n[c][R_BADC] + " crash=" + s.n[c][R_CRASH] + " tmo=" + s.n[c][R_TMO]);
+      }
+      out.add("G0 INFO " + px + "run planned=" + t.nplan + " done=" + s.done + " relevant_planned=" + s.in.relPlanned + " relevant_done=" + s.in.relDone + " reps=" + s.reps + " respawns="
+          + Math.max(0, run.spawns - 1) + " ms=" + run.ms);
+    }
+
+    private static void qtiLinesInner(List<String> out, QtiFlow f) {
+      Map<String, Rec> prod = parse(f.prodText == null ? "" : f.prodText);
+      Map<String, Rec> metaA = parse(f.a.meta == null ? "" : f.a.meta);
+      Map<String, Rec> metaQ = f.q == null ? new LinkedHashMap<>() : parse(f.q.meta == null ? "" : f.q.meta);
+      passThrough(out, f.prodText, "qti.prod", "qti.prodq");
+      Rec prQ = prod.get("qti.prodq");
+      // ---- 梯子 ----
+      String[] st = new String[NRG];
+      for (int i = 0; i < NRG; i++) st[i] = "";
+      if (f.ladder != null) {
+        QtiLadder l = f.ladder;
+        passThrough(out, f.ladderText, "qti.gl.");
+        StringBuilder lb = new StringBuilder("G0 INFO qti.lad");
+        for (int i = 0; i < NRG; i++) {
+          String v = l.st[i].isEmpty() ? (i == RG_CVK ? "na" : l.begun[i] ? "open" : "-") : l.st[i];
+          if (i == RG_CVK && l.st[i].isEmpty()) v = "na";
+          st[i] = l.st[i];
+          lb.append(' ').append(RG[i]).append('=').append(v);
+        }
+        lb.append(" spawns=").append(f.ladSpawns).append(" crashes=").append(f.ladCrashes).append(" timeouts=").append(f.ladTimeouts);
+        out.add(lb.toString());
+        for (int i = 0; i < NRG; i++) {
+          if (l.st[i].isEmpty()) continue;
+          out.add("G0 INFO qti.rung." + RG[i] + " st=" + l.st[i] + " egl=" + Integer.toHexString(Math.max(0, l.egl[i])) + " gl=" + Integer.toHexString(Math.max(0, l.gl[i])) + " px=" + l.px[i] + " ms=" + l.ms[i]
+              + " det=" + l.det[i]);
+        }
+        String[] dg = qtiDiag(st);
+        out.add("G0 INFO qti.diag cause=" + dg[0] + " hint=" + dg[1] + " mode_a=" + modeName(f.a.mode) + (f.a.variant > 0 ? "v" + f.a.variant : "") + " mode_q=" + (f.q == null ? "na" : modeName(f.q.mode)));
+      }
+      // ---- A 遍 ----
+      passThrough(out, f.a.meta, "qti.hdr", "qti.ints", "qti.map.", "qti.ctrl");
+      if (!f.a.run.consLine.isEmpty()) passThrough(out, f.a.run.consLine, "qti.cons");
+      PassEval ea = evalPass(f.a, metaA, prod.get("qti.prod"));
+      passLines(out, "qti.", f.a, ea, metaA, false, null);
+      if (!f.a.run.post.isEmpty()) out.add((f.a.run.post.equals("ok") ? "G0 PASS" : "G0 FAIL") + " qti.post alloc=" + f.a.run.post + " ms=" + f.a.run.postMs);
+      out.add(verdictLine("qti.a.verdict", ea.v, ea, "a"));
+      // ---- Q 遍 ----
+      PassEval eq = null;
+      if (f.q != null) {
+        // Q 的 qti.ctrl 改名成 qti.q.ctrl（A 的 qti.ctrl 已经转发过，同名会被合并）
+        if (f.q.meta != null) {
+          int n = 0;
+          for (String l : f.q.meta.split("\n", -1)) {
+            if (n >= 2 || !l.startsWith("G0 ")) continue;
+            String z = sanitize(l);
+            String[] tk = z.split(" ", 4);
+            if (tk.length >= 3 && tk[2].equals("qti.ctrl")) {
+              out.add(tk[0] + " " + tk[1] + " qti.q.ctrl" + (tk.length > 3 ? " " + tk[3] : ""));
+              n++;
+            }
+          }
+        }
+        if (!f.q.run.consLine.isEmpty()) passThrough(out, f.q.run.consLine, "qti.cons");
+        f.q.run.post = f.a.run.post;
+        f.q.run.postMs = f.a.run.postMs;
+        eq = evalPass(f.q, metaQ, prQ);
+        passLines(out, "qti.q.", f.q, eq, metaQ, true, null);
+        out.add(verdictLine("qti.q.verdict", eq.v, eq, "q"));
+      }
+      // ---- 合并 ----
+      QtiComb c = qtiCombine(ea.v, eq == null ? null : eq.v);
+      PassEval base = ea;
+      out.add("G0 INFO qti.verdict verdict=" + c.verdict + " strong=" + (c.strong ? 1 : 0) + " level=" + LV[c.level & 3] + " strength=" + c.strength + " pass=" + c.pass + " rejects=" + c.rejects
+          + " reason=" + reasonWord(c.reason) + " n_pid=" + base.nPid + " n_id=" + base.nId + " basis=" + (base.heuristic ? "heuristic" : "use") + " rej_so=" + base.s.in.rejSo + " mag=" + base.s.in.magOk
+          + "/" + base.s.in.magDone);
+      out.add("G0 INFO qti.evid use_a=" + modeName(f.a.mode) + (f.a.variant > 0 ? "v" + f.a.variant : "") + " use_q=" + (f.q == null ? "na" : modeName(f.q.mode)) + " lvl_a=" + LV[c.lvlA & 3] + " lvl_q=" + LV[c.lvlQ & 3]
+          + " a_fb=" + (f.a.fellBack ? 1 : 0) + " q_fb=" + (f.q != null && f.q.fellBack ? 1 : 0) + " a_first=" + (f.a.fellBack ? RN[Math.max(0, Math.min(RN.length - 1, f.a.firstCtrl))] : "-") + " a_err="
+          + clsNote(f.a.firstErr) + " q_first=" + (f.q != null && f.q.fellBack ? RN[Math.max(0, Math.min(RN.length - 1, f.q.firstCtrl))] : "-") + " q_err=" + (f.q == null ? "-" : clsNote(f.q.firstErr)));
     }
 
     // ------------------------------------------------------------ 中文：弹窗总结与摘要块
@@ -1627,20 +2098,96 @@ final class GpuVerdict {
       return b.toString();
     }
 
-    /** QTI 结论的中文一句话 */
+    static String strengthZh(String st) {
+      switch (st == null ? "" : st) {
+        case "weak":
+          return "弱";
+        case "medium":
+          return "中";
+        case "strong":
+          return "强";
+        case "conclusive":
+          return "确凿";
+        default:
+          return "无";
+      }
+    }
+
+    static String levelZh(String lv) {
+      switch (lv == null ? "" : lv) {
+        case "import":
+          return "只到导入（recv + 描述 + id）";
+        case "lock":
+          return "导入 + CPU 读固定像素";
+        case "gl":
+          return "导入 + GPU（EGLImage）读回";
+        default:
+          return "无";
+      }
+    }
+
+    /** QTI 结论的中文一句话（不写比证据更强的话：import 级的接受只是必要条件） */
     static String qtiZh(Result r) {
       switch (r.qti) {
-        case "ACCEPTS_REWRITE":
-          return "改写句柄里像 pid / id 的整数后，另一个进程照样能导入并用 GPU 读写" + (r.qtiStrong ? "（魔数改写被拒、整组改写也通过，对照有效）" : r.qtiReason.equals("no_pos_control") ? "（但魔数改写也都被接受：改写可能没碰到 mapper 解析的字节，对照无效，只能当很弱的参考）" : "（整组改写没测全，弱结论）")
+        case "ACCEPTS_REWRITE": {
+          boolean qAlso = r.qtiPass.contains("q");
+          String qs = qAlso ? "；可锁缓冲上 CPU 读固定像素也通过" : "";
+          if (r.qtiLevel.equals("import"))
+            return "改写句柄里像 pid / id 的整数后，另一个进程照样能导入（证据只到「导入」这一级，强度：弱）。这只说明图形缓冲管理器导入时不校验这些整数，不说明导入后 GPU 真能用"
+                + (r.qtiUseA.equals("imp") && !r.qtiCause.isEmpty() && !r.qtiCause.equals("gl_use_ok") ? "（这台手机上导入的句柄 GPU 读写没通，见下面的梯子诊断）" : "") + qs + "：B-1 现在不能下结论，要 E1 才行";
+          if (r.qtiLevel.equals("lock"))
+            return "改写句柄里像 pid / id 的整数后，另一个进程照样能导入并用 CPU 读出生产者写的固定像素（证据强度：" + strengthZh(r.qtiStrength) + "，只到 lock 级，没有验证 GPU）：B-1 现在不能下结论，要 E1 才行";
+          return "改写句柄里像 pid / id 的整数后，另一个进程照样能导入并用 GPU 读写" + (r.qtiStrong ? "（魔数改写被拒、整组改写也通过，对照有效）" : r.qtiReason.equals("no_pos_control") ? "（但魔数改写也都被接受：改写可能没碰到 mapper 解析的字节，对照无效，只能当很弱的参考）" : "（整组改写没测全，弱结论）") + qs
               + (r.qtiStrong ? "：这台手机的图形缓冲管理器看来不校验这些身份整数，D1 的最大未知（B-1）可能降为 E1 的动态加载；仍要 E1 才能下结论" : "：现在不能据此判断 B-1");
+        }
         case "REJECTS_REWRITE":
           return "改写后被拒 / 崩溃的类：" + r.qtiRejects + (r.qtiCrash ? "（有崩溃，那个独立进程已自动重启）" : "")
-              + "：手机的图形缓冲管理器对这些改写有反应。待复核（同样的类再测一遍、对照真实 pid / id 字段）；若确认是 pid / id 被校验，D1 倾向要自带 mapper 或补丁，A10–A16 倾向走 D2，但这一次的结果不单独决定";
+              + "：手机的图形缓冲管理器对这些改写有反应（证据确凿" + (r.qtiLevel.equals("import") ? "；在「导入」这一级就被拒，与 GPU 能不能用无关" : "") + "）。待复核（同样的类再测一遍、对照真实 pid / id 字段）；若确认是 pid / id 被校验，D1 倾向要自带 mapper 或补丁，A10–A16 倾向走 D2，但这一次的结果不单独决定";
         case "INCONCLUSIVE":
           return "这次没有结论（" + qtiReasonZh(r.qtiReason) + "）";
         default:
           return "没跑（" + qtiReasonZh(r.qtiReason) + "）";
       }
+    }
+
+    /** 梯子诊断的中文（推断，不是证明） */
+    static String diagZh(Result r) {
+      String c = r.qtiCause == null ? "" : r.qtiCause;
+      String h = r.qtiHint == null || r.qtiHint.equals("-") ? "" : "（假设 " + r.qtiHint + "）";
+      switch (c) {
+        case "gl_use_ok":
+          return "导入后的缓冲能被 GPU 读写";
+        case "gl_variant_needed":
+          return "导入的缓冲要换一种 GL 用法（过滤 / renderbuffer）才读得通，默认写法不行" + h + "：读回方法的问题，不是句柄的问题";
+        case "gl_open_failed":
+          return "EGL 环境没起来" + h + "：这是进程环境问题，不能据此说句柄不能用";
+        case "imported_handle_gpu_use":
+          return "自己分配的缓冲 GPU 读写正常，但经句柄导入的缓冲不行" + h + "：导入的句柄在这台手机上 GPU 用不了（跨进程 GPU 使用是 D1 的关键，要单独查）";
+        case "consumer_env":
+          return "生产者进程里 GPU 读写正常，消费者进程里不行" + h + "：消费者进程的环境问题";
+        case "recipe_or_platform":
+          return "两个进程里对自己分配的缓冲 GPU 读回都失败" + h + "：读回配方或平台问题，和句柄无关";
+        case "import_gl_not_run":
+          return "消费者自己分配的缓冲能读写，导入的那一级没跑出结果";
+        case "no_gl_rungs":
+          return "GL 梯子没有数据";
+        case "unknown":
+          return "梯子结果对不上已知类型";
+        default:
+          return "";
+      }
+    }
+
+    /** 对照试验（qti.ctrl）的一句话：哪一步失败（阶段 / egl / gl）；ctrl 行可空 */
+    static String ctrlZh(Rec ctrl) {
+      if (ctrl == null) return "";
+      StringBuilder b = new StringBuilder("对照：").append(ctrl.get("r1").isEmpty() ? "?" : ctrl.get("r1"));
+      b.append("，跨进程=").append(ctrl.get("xproc"));
+      String sst = ctrl.get("st");
+      if (!sst.isEmpty() && !sst.equals("-")) b.append("，失败阶段 ").append(sst).append(" egl=").append(ctrl.get("eglE")).append(" gl=").append(ctrl.get("glE"));
+      String mode = ctrl.get("mode");
+      if (!mode.isEmpty()) b.append("，级别 ").append(mode);
+      return b.toString();
     }
 
     static String qtiReasonZh(String reason) {
@@ -1656,7 +2203,7 @@ final class GpuVerdict {
         case "ctrl_rejected_xproc":
           return "同一份没改动的句柄在另一个进程里就被拒了——手机的 mapper 拒绝非分配者进程，D1 几乎必须自带 mapper（重要结果）";
         case "ctrl_no_gpu_use":
-          return "原样导入后 EGL 读写不通，别的结果都不可信";
+          return "原样导入后 EGL 读写不通，别的结果都不可信（v117 的旧日志；v118 起这种情况自动降到 import 级继续判）";
         case "ctrl_drift":
           return "前后两次对照结果不一致";
         case "flaky":
@@ -1785,14 +2332,7 @@ final class GpuVerdict {
       }
       b.append('\n');
       // QTI
-      b.append(r.qti.equals("ACCEPTS_REWRITE") ? "✓ " : r.qti.equals("REJECTS_REWRITE") ? "✗ " : "？ ").append("QTI 句柄：").append(qtiZh(r));
-      String mx = qtiMatrix(m);
-      if (!mx.isEmpty()) b.append("；各类（OK 数/试验数）").append(mx);
-      Rec ctrl = m.get("qti.ctrl");
-      if (ctrl != null) b.append("；对照：").append(ctrl.get("r1").isEmpty() ? "?" : ctrl.get("r1")).append("，跨进程=").append(ctrl.get("xproc"));
-      Rec cons = m.get("qti.cons");
-      if (cons != null && (iv(cons, "crashes") > 0 || iv(cons, "timeouts") > 0)) b.append("；消费者进程崩溃 ").append(q(iv(cons, "crashes"))).append(" 次、超时 ").append(q(iv(cons, "timeouts"))).append(" 次，已自动重启续跑");
-      b.append('\n');
+      b.append(qtiParagraphZh(m, r));
       b.append("没测：真实窗口 Surface 的 dequeue / queue、HWUI 真实帧、SurfaceFlinger / HWC、多进程并发、功耗 / 降频；N 是「界面样子」的代理数字，只定数量级。\n");
       if (!r.notes.isEmpty()) {
         b.append("\n记录：\n");
@@ -1814,6 +2354,100 @@ final class GpuVerdict {
       return s.length() > 6000 ? s.substring(0, 5990) + "\n…（略）\n" : s;
     }
 
+    /** QTI 一段（弹窗和 QTI 单项测试共用）：结论、各类矩阵、对照、消费者进程、梯子 + 诊断、两遍的级别；末尾带换行 */
+    static String qtiParagraphZh(Map<String, Rec> m, Result r) {
+      StringBuilder b = new StringBuilder();
+      String mk = r.qti.equals("ACCEPTS_REWRITE") ? (r.qtiStrength.equals("strong") ? "✓ " : "△ ") : r.qti.equals("REJECTS_REWRITE") ? "✗ " : "？ ";
+      b.append(mk).append("QTI 句柄：").append(qtiZh(r));
+      if (!r.qti.equals("NA")) b.append("；证据强度：").append(strengthZh(r.qtiStrength)).append("，级别：").append(levelZh(r.qtiLevel)).append(r.qtiPass.equals("-") ? "" : "，来自 " + passZh(r.qtiPass));
+      String mx = qtiMatrix(m);
+      if (!mx.isEmpty()) b.append("；各类（OK 数/试验数）").append(mx);
+      b.append('；').append(ctrlZh(m.get("qti.ctrl")));
+      Rec cons = m.get("qti.cons");
+      if (cons != null && (iv(cons, "crashes") > 0 || iv(cons, "timeouts") > 0)) b.append("；消费者进程崩溃 ").append(q(iv(cons, "crashes"))).append(" 次、超时 ").append(q(iv(cons, "timeouts"))).append(" 次，已自动重启续跑");
+      b.append('\n');
+      if (r.qtiAFb) b.append("  · A 遍（GPU 缓冲）：对照在 GPU 读回那一级失败（").append(r.qtiAFirst).append("，").append(r.qtiAErr).append("），自动降到「导入」级重跑，所以上面的结论只到导入级\n");
+      if (r.qtiQFb) b.append("  · Q 遍（可锁缓冲）：对照在 CPU 读那一级失败（").append(r.qtiQFirst).append("，").append(r.qtiQErr).append("），自动降到「导入」级重跑\n");
+      if (r.qtiLadder) {
+        StringBuilder lb = new StringBuilder();
+        for (int i = 0; i < NRG; i++) lb.append(i > 0 ? " " : "").append(RG[i]).append('=').append(r.qtiLad[i].isEmpty() ? (i == RG_CVK ? "na" : "-") : r.qtiLad[i]);
+        b.append("  · 梯子（各级独立观测）：").append(lb).append('\n');
+        String dz = diagZh(r);
+        if (!dz.isEmpty()) b.append("  · 诊断（推断，不是证明）：").append(dz).append('\n');
+      }
+      Rec qa = m.get("qti.a.verdict"), qq = m.get("qti.q.verdict");
+      if (qa != null && qq != null) b.append("  · 两遍：A（GPU 缓冲）").append(qa.get("verdict")).append("/").append(qa.get("level")).append("/").append(qa.get("strength")).append("；Q（可锁缓冲）").append(qq.get("verdict")).append("/").append(qq.get("level")).append("/").append(qq.get("strength")).append('\n');
+      return b.toString();
+    }
+
+    private static String idOfLine(String l) {
+      if (l == null || !l.startsWith("G0 ")) return "";
+      String[] tk = l.split(" ", 4);
+      return tk.length >= 3 ? tk[2] : "";
+    }
+
+    /** 这份输出里 QTI 阶段真的产出了数据（有 qti.prod / qti.a.verdict 行） */
+    static boolean qtiStageRan(String raw) {
+      if (raw == null) return false;
+      for (String l : raw.split("\n", -1)) {
+        String id = idOfLine(l);
+        if (id.equals("qti.prod") || id.equals("qti.a.verdict")) return true;
+      }
+      return false;
+    }
+
+    private static boolean isQtiId(String id) {
+      return id.startsWith("qti.") || id.equals("g0c.stage.qti") || id.startsWith("g0cq.");
+    }
+
+    /**
+     * 把「QTI 单项测试」的输出并进一份 G0C 全量输出：全量里的 qti.* / g0c.stage.qti 行换成单项的（单项更新、同一套代码跑出来的），其余（trace / abi / vk / bo）原样保留；
+     * 全量为空就只有单项的行。去掉旧的 g0c.verdict / G0 done（判决由 decide 现算）。永不抛异常，输入为空返回另一个。
+     */
+    static String mergeQtiOnly(String full, String qonly) {
+      if (qonly == null || qonly.isEmpty()) return full == null ? "" : full;
+      // QTI 阶段没真正跑（只有 SKIP / FAIL 的阶段行：切后台、过热、没有库……）：不拿它覆盖已有的好结果
+      if (full != null && !full.isEmpty() && !qtiStageRan(qonly)) return full;
+      try {
+        StringBuilder b = new StringBuilder();
+        if (full != null) {
+          for (String l : full.split("\n", -1)) {
+            String id = idOfLine(l);
+            if (id.isEmpty() || isQtiId(id) || id.equals("g0c.verdict")) continue;
+            b.append(l).append('\n');
+          }
+        }
+        for (String l : qonly.split("\n", -1)) {
+          String id = idOfLine(l);
+          if (id.isEmpty() || !isQtiId(id)) continue;
+          b.append(l).append('\n');
+        }
+        return b.toString();
+      } catch (RuntimeException e) {
+        return full == null ? "" : full;
+      }
+    }
+
+    /** 「QTI 单项测试」弹窗的结果文字（只含 QTI 一段 + 怎么读；G0C 其余几项这次没测） */
+    static String qtiOnlySummary(Map<String, Rec> m, Result r, String deviceLine) {
+      if (m == null) m = new LinkedHashMap<>();
+      StringBuilder b = new StringBuilder("GPU 直通 QTI 句柄单项测试（只测句柄这一项，G0C 的 Vulkan / 帧调用 / 库 ABI 这次没测）\n");
+      Rec st = m.get("g0c.stage.qti");
+      if (st != null && st.fail()) b.append("这一项没跑完：").append(orQ(st.get("reason"))).append("。下面是已经拿到的部分。\n");
+      if (r.qti.equals("NA") && !r.qtiLadder) {
+        b.append("没有拿到 QTI 数据（").append(st == null ? "没有阶段行" : orQ(st.get("reason"))).append("）。\n");
+        return b.toString();
+      }
+      b.append(qtiParagraphZh(m, r));
+      b.append("证据强度的意思：强 = 在 GPU 读写那一级有正向对照且被拒；中 = 只到可锁缓冲（CPU 读写）那一级；弱 = 只说明「导入」这一步没拦，不说明 GPU 真能用；结论性 = 在导入这一步就被拒了。\n");
+      if (deviceLine != null && !deviceLine.isEmpty()) b.append(deviceLine.replace('\n', ' ')).append('\n');
+      return b.toString();
+    }
+
+    static String passZh(String p) {
+      return p.equals("aq") ? "GPU 缓冲和可锁缓冲两遍" : p.equals("q") ? "可锁缓冲这一遍" : "GPU 缓冲这一遍";
+    }
+
     static String quotaText(Result r) {
       if (r.quotaObj <= 0) return "";
       return "配额建议: 每 open ≤" + r.quotaObj + " 个 / ≤" + r.quotaBytesMb + " MB，全局 ≤" + r.globalMb + " MB（现 256 个 / 256 MB / 1 GiB；S1 先放 4096 / 1 GiB / 4 GiB 再收紧；只是建议）";
@@ -1825,6 +2459,7 @@ final class GpuVerdict {
     static String overview(Result r) {
       StringBuilder b = new StringBuilder();
       b.append("QTI=").append(r.qti);
+      if (r.qti.equals("ACCEPTS_REWRITE") || r.qti.equals("REJECTS_REWRITE")) b.append('(').append(r.qtiLevel).append('/').append(r.qtiStrength).append(')');
       if (r.qti.equals("INCONCLUSIVE") && !r.qtiReason.equals("none")) b.append('(').append(r.qtiReason).append(')');
       b.append(" N(GL)=").append(r.gl.nkP50 >= 0 ? r.gl.nkP50 + "/" + q(r.gl.nkP95) : "无").append(" N(VK)=").append(r.vkn.nkP50 >= 0 ? r.vkn.nkP50 + "/" + q(r.vkn.nkP95) : "无");
       b.append(" E0=").append(r.e0Present >= 0 ? r.e0Present + "/8" : "无");
@@ -2009,11 +2644,28 @@ final class GpuVerdict {
       badLines(b, m, "qti.prod", "g0c.stage.qti", "qti.cons");
       Rec v = m.get("qti.verdict");
       if (v != null) {
-        b.append("判决 ").append(r.qti).append(" strong=").append(r.qtiStrong ? 1 : 0).append(" rejects=").append(r.qtiRejects).append(" reason=").append(r.qtiReason).append(" basis=").append(v.get("basis")).append(" 魔数被接受=").append(v.get("mag")).append(" 小值/其它被拒=").append(v.get("rej_so")).append('\n');
+        b.append("判决 ").append(r.qti).append(" level=").append(r.qtiLevel).append(" strength=").append(r.qtiStrength).append(" pass=").append(r.qtiPass).append(" strong=").append(r.qtiStrong ? 1 : 0).append(" rejects=").append(r.qtiRejects).append(" reason=").append(r.qtiReason).append(" basis=").append(v.get("basis")).append(" 魔数被接受=").append(v.get("mag")).append(" 小值/其它被拒=").append(v.get("rej_so")).append('\n');
         b.append(qtiZh(r)).append('\n');
       } else {
         b.append("没有判决：").append(qtiReasonZh(r.qtiReason)).append('\n');
       }
+      if (r.qtiLadder) {
+        StringBuilder lb = new StringBuilder();
+        for (int i = 0; i < NRG; i++) lb.append(i > 0 ? " " : "").append(RG[i]).append('=').append(r.qtiLad[i].isEmpty() ? (i == RG_CVK ? "na" : "-") : r.qtiLad[i]);
+        b.append("梯子 ").append(lb).append('\n');
+        for (int i = 0; i < NRG; i++) {
+          Rec rg = m.get("qti.rung." + RG[i]);
+          if (rg == null || rg.get("st").equals("ok")) continue;
+          b.append("  ").append(RG[i]).append(" st=").append(rg.get("st")).append(" egl=").append(rg.get("egl")).append(" gl=").append(rg.get("gl")).append(" det=").append(cut(rg.get("det"), 23)).append('\n');
+        }
+        if (!r.qtiCause.isEmpty()) b.append("诊断(推断) ").append(r.qtiCause).append(" 假设=").append(r.qtiHint).append(" A遍级别=").append(r.qtiUseA).append(" Q遍=").append(r.qtiUseQ).append(" 降级A=").append(r.qtiAFb ? 1 : 0).append(" 降级Q=").append(r.qtiQFb ? 1 : 0).append('\n');
+        String dz = diagZh(r);
+        if (!dz.isEmpty()) b.append(dz).append('\n');
+      }
+      if (r.qtiAFb) b.append("A遍降级前对照 ").append(r.qtiAFirst).append(" err=").append(r.qtiAErr).append('\n');
+      Rec qa = m.get("qti.a.verdict"), qq = m.get("qti.q.verdict");
+      if (qa != null) b.append("A遍 ").append(qa.get("verdict")).append(" level=").append(qa.get("level")).append(" strength=").append(qa.get("strength")).append(" reason=").append(qa.get("reason")).append('\n');
+      if (qq != null) b.append("Q遍 ").append(qq.get("verdict")).append(" level=").append(qq.get("level")).append(" strength=").append(qq.get("strength")).append(" reason=").append(qq.get("reason")).append('\n');
       Rec ints = m.get("qti.ints");
       if (ints != null)
         b.append("句柄整数 n=").append(ints.get("n")).append(": 魔数").append(ints.get("magic")).append(" pid").append(ints.get("pid")).append(" id").append(ints.get("id")).append(" 几何").append(ints.get("geom")).append(" 大小")
@@ -2022,7 +2674,7 @@ final class GpuVerdict {
       if (!mx.isEmpty()) b.append("试验(OK/总): ").append(mx).append('\n');
       Rec ctrl = m.get("qti.ctrl");
       if (ctrl != null) b.append("对照 r1=").append(ctrl.get("r1")).append(" r2=").append(ctrl.get("r2")).append(" 跨进程=").append(ctrl.get("xproc")).append(" 描述=").append(ctrl.get("desc")).append(" id=").append(ctrl.get("id"))
-          .append(" 读写=").append(ctrl.get("use")).append(" lock无CPU位=").append(ctrl.get("lock_cpu")).append('\n');
+          .append(" 读写=").append(ctrl.get("use")).append(" lock无CPU位=").append(ctrl.get("lock_cpu")).append(" 失败阶段=").append(ctrl.get("st")).append(" egl=").append(ctrl.get("eglE")).append(" gl=").append(ctrl.get("glE")).append(" 级别=").append(ctrl.get("mode")).append('\n');
       Rec cons = m.get("qti.cons");
       if (cons != null) b.append("消费者进程: 起了").append(cons.get("spawns")).append("次 崩溃").append(cons.get("crashes")).append(" 超时").append(cons.get("timeouts")).append(" 续跑点").append(cons.get("resumed_at"))
           .append(' ').append(cons.get("ms")).append("ms\n");

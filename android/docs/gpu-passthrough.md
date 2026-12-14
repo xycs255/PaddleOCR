@@ -752,7 +752,10 @@ G0 INFO trace.verdict fwd=OK|NEEDS_RULES|BLOCKER|NA unknown=<n> denied=<n> usead
 15. `trace.verdict` 的 `reason` 有优先级：`map_user_mem > unknown_cmd > useaddr > heap_direct > none`（`gputrace_core.h`），`heap_direct` 会被 `unknown_cmd` 盖住（v114 真机就是这样，14.7.2.4）；看摘要要看 `heap_direct=` 键本身，不能只看 `reason`。
 16. `trace.open` 表只有 `GT_NOPEN=32` 槽（去重路径），满了之后每个没见过的路径的 `openat` 都计一次 `open_overflow`（是事件数，不是路径数）；v114 真机 `open_overflow=15`，客户机 sysfs 清单不完整（建议 G0C-lite 扩到 96 槽，14.7.2.4）。
 
-### 14.9 G0C（v117，已实现，**尚未在手机上跑过**）
+### 14.9 G0C（v117，已实现，**已在手机上跑过一次（2026-12-15）：四项有结果，QTI 句柄无结论**）
+
+**状态：v117 真机结果见 gpu-all-versions.md §7.3。** 一句话：每帧 kgsl 调用 GL p95 4 / Vulkan 2（下界，转发开销不再是顾虑）；宿主 Vulkan 缺 `EXT_external_memory_dma_buf` / `EXT_image_drm_format_modifier` / `EXT_external_memory_host`，AHB 为 EId；闭包 103 个库，62 个标准 `DT_RELR`（A14 上没问题）；QTI 对照项 `NOUSE`、一个改写试验也没跑成，裁决 `INCONCLUSIVE`，D1 的句柄风险仍未决，需要 v118（G0C-F）补跑（v118 已重做 QTI 探针，设计见 §14.10，尚未在手机上跑）。另：`gpu-g0c-*.txt` 存在 `filesDir/logs/`，现有日志页不列它，v118 要加导出入口（§7.3「怎么把日志文件拿到云端」）。以下是 v117 当时的设计契约，未改。
+
 
 范围：gpu-all-versions.md §7.2 E0 的五项，App 内一次运行（`GpuProbeC`），与 G0A / G0B 互斥，也与运行中的虚拟机、GSI 导入互斥（`VmEngine.gpuBlocked`）。不动内核，不输出厂商二进制，只出元数据。
 
@@ -763,6 +766,26 @@ G0 INFO trace.verdict fwd=OK|NEEDS_RULES|BLOCKER|NA unknown=<n> denied=<n> usead
 **行契约**：`G0 <PASS|FAIL|INFO|SKIP> id k=v`，ASCII，每行 <= 200 字节；QTI 部分是 `qti.prod / qti.trial（带 u=gl|skip）/ qti.post / qti.verdict（带 rej_so= mag=）`。裁决规则的权威实现是 `GpuVerdict.G0c`（Java），C 的 `gq_verdict` 是参考，两者用同一份向量 `bench/native/tools/qti-vectors.txt`（35 条）互相约束。
 
 **手机上才能验证的**：N 的真值与 BO 分布；QTI 是否真的对 pid / id 类改写敏感；崩溃后系统是否留下记录或让 App 卡住；`:gpuqti` 被杀后是否真的退出；热状态与前台判断的阈值；Adreno 上 `vkGetSemaphoreFdKHR`、DRM modifier 的 extmem 是否可用。
+
+### 14.10 G0C-F（v118，QTI 句柄测试重做；**已实现并通过云端编译 / 主机自检，没有在手机上跑过**）
+
+**为什么重做**：v117 的 QTI 对照试验（原样、没改过的句柄，第二个进程）得到 `NOUSE`（导入通过、EGL 读回失败），于是一个改写试验也没跑，B-1 风险仍是未知（见 gpu-all-versions.md §7.3）。v118 的目标不是「保证 EGL 读回能通」，而是：**不管 use 级通不通，都要拿到尽可能强的、并且标明强度的结论**；同时把「use 级为什么不通」拆成一级一级可观测的东西。
+
+**设计（实现：`bench/native/gpuqti_core.h` + `gpuqti_jni.c`，Java 侧 `GpuProbeC.qtiFlow` / `GpuVerdict.G0c`；主机自检 `gpuqti_host_test.c` 用假的 mapper 策略跑同一套流程）**
+
+1. **两块缓冲**：A = GPU 缓冲（1080×2376，无 CPU 位，与 v117 相同）；Q = 可锁缓冲（256×256，有 CPU 读写位），作正向对照：Q 上 CPU 能写能读，所以「导入后读回」有一个确定能通的参照。
+2. **梯子**（`qti-ladder.txt`，`L <级> B` / `L <级> E <状态> <egl> <gl> <像素> <毫秒> <det>`）：九级，输出顺序 `p.self`（生产者进程里对 A 自用读回，同时把 C0 写进 A）、`p.reimp`（生产者进程里重新导入再读回）、`c.self`（消费者进程自己分配一块同规格缓冲，不经导入，读回）、`c.imp`（导入 A 后 GL 清屏并读回；GL 变体 0 默认 / 1 NEAREST 过滤 / 2 renderbuffer，哪个变体成功就写 `okv<n>`）、`c.nocl`（导入 A 后不清屏直接读回，验证 p.self 写进去的 C0 还在）、`c.lock`（导入 Q 并 CPU lock 读回图案）、`c.dma`（直接 mmap Q 的 fd 比对图案，判断它是不是 dma-buf）、`c.vk`（未实现，报 `na`）、`imp.chg`（导入 A 后，把 mapper 返回的 native_handle 整数区和载荷整数区比，只输出变了的下标，不输出值）。消费者实际按 `imp.chg, c.dma, c.lock, c.self, c.nocl, c.imp` 的顺序执行（先做导入后立刻能看到的、不依赖 GL 的几级，GL 相关的 c.self、c.nocl、c.imp 放最后）；死在某一级里（只有 B 没有 E）就换新进程从下一级续跑，最多 4 个进程，死亡记成 `crash` / `tmo`。状态码有 `ok / okv1 / okv2 / nogl / img / tex / fbo / clear / read / mism / lock / rej / desc / alloc / dma / na / crash / tmo`；err 里带阶段码（`img.300c.0` 这类，EGL / GL 错误号）。
+3. **诊断**（`qti.diag cause= hint=`，**推断，不是证明**）：`gl_use_ok / gl_variant_needed / gl_open_failed / imported_handle_gpu_use / consumer_env / recipe_or_platform / import_gl_not_run / no_gl_rungs / unknown`，hint A / B / C 是云端读代码得到的原因候选分类（A = 环境 / 平台侧，B = 配方 / 实现细节，C = 导入句柄本身的 GPU 使用问题），仍是推断。
+4. **A 遍的使用级别**由梯子选：`c.imp` 通过才用 GL（`c.nocl` 通过用「只读」模式 GLR，否则「写」模式 GLW），否则停在 import 级；**对照（计划第 1 个试验）在 GL / 可锁级别 `NOUSE` / `BADC` 就把整遍在 import 级重跑**（`a_fb=1`，记第一次的结果码和原因）。Q 遍同理（lock 级失败降到 import 级）。`prime_fail` 只在 import 级失败时才触发。
+5. **判决**（`qti.verdict ... level=import|lock|gl strength=conclusive|strong|medium|weak pass=a|q|aq`）：import 级**拒绝** = 结论性（`conclusive`）；import 级**接受** = 弱（`weak`，必要不充分，不说明 GPU 真能用）；lock 级接受最多 `medium`；**strong 只出现在 gl 级、gpi 通过、且有一个魔数改写被拒（正向对照成立）**。两遍合并：任一遍拒绝 → 拒绝（并集）；A 接受 → 接受（A 的级别与强度）；A 无结论但 Q 接受且 A 的原因不是 `accepted_unusable / flaky / ctrl_* / prime_fail / post_alloc_failed`（A 的对照导入失败是对 D1 的反面证据，不能靠 Q 翻成接受）→ 接受，`pass=q`，强度最多 medium、`strong=0`；否则无结论。对照 NOUSE / BADC 被解释为「import 通过、use 失败」，判决降到 `level=import`，`ctrl1 / ctrl2` 的漂移检查在 import 级把 OK / NOUSE / BADC 视作相同。 **稳定性规则（v118 修）**：死亡（CRASH / TMO）必须有第二次同样的结果才算稳定拒绝，只死一次（遍被中断、切后台、过热、预算用完）= flaky → INCONCLUSIVE，不出 conclusive REJECTS；本地管道失败（`socketpair` / `send_*`）不算 mapper 拒绝（也不算对照的 ctrl_rejected_xproc）；魔数正对照只认干净的 REJ 或第二次同样的 DESC / CRASH（日志里 `mag=x/y` 的 x 现在是「没被确认拒绝」的个数）。
+6. **日志行**（id 全部唯一，`GpuVerdict.parse` 同 id 会合并）：`qti.lad`（九级一览）、`qti.rung.<级>`、`qti.diag`、`qti.gl.open.<谁>`、`qti.gl.<级>.v<n>`、`qti.a.verdict`、`qti.q.verdict`、`qti.q.ctrl`、`qti.q.cons`、`qti.q.t.NNN`（只写非 OK 的）、`qti.q.cls.*`、`qti.q.run`、`qti.evid`、合并后的 `qti.verdict`。QTI 阶段预算 140 秒（梯子 45 / A 遍 60 / Q 遍 40），上限 270 行 / 34 KB。
+7. **QTI 单项测试**（开发者选项 / 实验室里的「QTI 句柄单项测试」，`VmEngine.gpuProbeRunCQti`，`gpuRunKind = 3`）：只跑上面的 QTI 阶段（同一个方法 `GpuProbeC.runQti`），通常 30 到 60 秒；存 `logs/gpu-g0cq-*.txt`（留 5 份），摘要里 G0C 一段的 qti.* 行换成它的（`GpuVerdict.G0c.mergeQtiOnly`）。
+
+**与 v117 设计的出入**：Q 遍用精简计划（22 个试验，其中 17 个进裁决）而不是 77 个；`c.vk` 没做；主进程里的 `selfCheck`（p.self / p.reimp）没有原生看门狗，由 Java 用线程 + 10 秒超时兜底，超时就 `markStuck`（要重启 App）；根因（use 级为什么 `NOUSE`）**仍未确定**，v118 做的是把它拆开观测并保证有 import 级结论。
+
+**主机自检**（`bench/native/check-gpuprobe.sh`）：假 mapper 策略 18 个（lenient / strict_pid / strict_id / magic_only / crash_on_zero / hang_on_inc / bad_color / no_gl / cons_nogl / imp_nouse（v117 观测的复现）/ imp_nouse_strict_pid / imp_nouse_v2 / ctrl_nouse / own_bad / gl_dead / q_lock_bad / ladder_crash / prime_bad）+ SIGKILL 续跑；向量文件 `qti-vectors.txt`（约 55 条，C 与 Java 共用）和 `qti-combine-vectors.txt`（合并与诊断）。
+
+**手机上才能验证的**：梯子每一级在 Adreno 830 / Android 16 上的真实结果（哪一级不通）；`imp.chg` / `c.dma` 是否会让消费者崩溃（所以排在前面，崩了换新进程续跑）；import 级是否真的校验 pid / id；消费者崩溃是否会在系统里留下影响；QTI 单项的实际耗时。
 
 ---
 

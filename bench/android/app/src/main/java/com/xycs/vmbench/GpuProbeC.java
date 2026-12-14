@@ -37,20 +37,24 @@ import java.util.concurrent.atomic.AtomicReference;
  * 不改它们的判决和文件。五项测量分在三个阶段（顺序固定，互斥由 {@link GpuProbe#claim} 保证，和 VM / 测速 / G0A / G0B 都不会同时跑）：
  * <ol>
  *   <li><b>trace</b>：独立进程 {@code :gputrace}（{@link GpuTraceService}，K_MODE=1）里 Vulkan 枚举（b）+ GL / Vulkan 各 120 帧界面样子的负载和每帧 kgsl 调用统计（c）；
- *   <li><b>qti</b>：主进程分配 / 序列化 AHardwareBuffer（生产者），独立进程 {@code :gpuqti}（{@link GpuQtiService}）逐个改写句柄整数再导入（d）。
- *       消费者可能被改写的句柄弄崩，所以每次死亡后读试验文件、按 pid 杀、换新进程从下一个试验续跑，最多 10 次；
+ *   <li><b>qti</b>：主进程分配 / 序列化 AHardwareBuffer（生产者，GPU 缓冲 A + 可锁缓冲 Q），自测，独立进程 {@code :gpuqti}（{@link GpuQtiService}）先跑梯子再逐个改写句柄整数再导入（d）。
+ *       消费者可能被改写的句柄弄崩，所以每次死亡后读试验 / 梯子文件、按 pid 杀、换新进程从下一个试验 / 下一级续跑；
  *   <li><b>abi</b>：子进程 {@code libgpuabi.so}（只读文件的可执行文件）解析 vendor 库闭包（a）。trace 卡住不影响它（它不碰 GPU）。
  * </ol>
  * 然后合成 → {@link GpuVerdict.G0c} 判决 → 存 logs/gpu-g0c-*.txt（留 5 份）和 logs/gpu-g0c-trace-*.txt（留 2 份）。
+ * v118：QTI 阶段是「梯子（各级独立观测）→ A 遍（GPU 缓冲）→ Q 遍（可锁缓冲，正向对照）」，见 {@link #qtiFlow}；{@link #runQtiOnly} 单独跑这一阶段（logs/gpu-g0cq-*.txt）。
  * 任何一步挂了，后面凡是碰 GPU 的一律 {@code SKIP reason=prior_hang}。不提交手工构造的 GPU 命令、不联网、不复制库内容。{@link #run} 永不抛异常。
  */
 final class GpuProbeC {
   // ---- 时间 / 大小上限（计划 §2.2、§4.0）----
   private static final int TRACE_BUDGET_MS = 40_000, TRACE_WAIT_MS = 55_000, TRACE_MAX_LINES = 300, TRACE_MAX_BYTES = 46 * 1024, TRACE_READ_BYTES = 48 * 1024;
-  private static final int QTI_STAGE_MS = 75_000, QTI_PRODUCE_WAIT_MS = 8_000, QTI_MIN_SPAWN_MS = 5_000;
-  private static final int QTI_MAX_LINES = 220, QTI_MAX_BYTES = 24 * 1024, QTI_READ_BYTES = 64 * 1024;
+  /** QTI 阶段总预算（梯子 + A 遍 + Q 遍）和各段上限；正常情况几秒到几十秒就跑完，这些只是兜底 */
+  private static final int QTI_STAGE_MS = 140_000, QTI_PRODUCE_WAIT_MS = 8_000, QTI_MIN_SPAWN_MS = 5_000, QTI_SELF_WAIT_MS = 10_000;
+  private static final int QTI_LADDER_MS = 45_000, QTI_A_MS = 60_000, QTI_Q_MS = 40_000, QTI_LADDER_SPAWNS = 4;
+  private static final int QTI_MAX_LINES = 270, QTI_MAX_BYTES = 34 * 1024, QTI_READ_BYTES = 64 * 1024;
+  private static final int QTI_ONLY_MAX_LINES = 400, QTI_ONLY_MAX_BYTES = 48 * 1024;
   private static final int ABI_BUDGET_MS = 15_000, ABI_WAIT_MS = 22_000, ABI_MAX_LINES = 520, ABI_MAX_BYTES = 64 * 1024 + 4096, EXE_MAX_LINE = 300;
-  private static final int MAX_SAVE_BYTES = 150 * 1024, KEEP_FILES = 5, KEEP_TRACE_FILES = 2;
+  private static final int MAX_SAVE_BYTES = 150 * 1024, KEEP_FILES = 5, KEEP_TRACE_FILES = 2, KEEP_QTI_FILES = 5;
   private static final int PREFLIGHT_MIN_AVAIL_MB = 800;
   /** 单个试验的看门狗是 3 秒（原生 _exit(97)）；文件最后一次写入离断开超过这么久就当超时（拿不到退出信息时的兜底） */
   private static final int TRIAL_WATCHDOG_MS = 2700;
@@ -65,22 +69,32 @@ final class GpuProbeC {
 
   /** 阻塞，工作线程调；永不抛异常。占不到位（别的探路 / 上次卡死）直接返回 gate=ERROR 的结果 */
   GpuProbe.Result run(GpuProbe.Progress p) {
+    return runGuarded(p, false);
+  }
+
+  /** QTI 句柄单项测试（开发者 / 实验室里的「QTI 单项」按钮）：和 G0C 里的 QTI 阶段是同一份代码（runQti），只是不跑 trace / abi。永不抛异常 */
+  GpuProbe.Result runQtiOnly(GpuProbe.Progress p) {
+    return runGuarded(p, true);
+  }
+
+  private GpuProbe.Result runGuarded(GpuProbe.Progress p, boolean qtiOnly) {
     if (!GpuProbe.claim()) return error(GpuProbe.busy() ? "别的 GPU 探路在跑，或上次探路卡死了（要重启 App）" : "探路正在跑");
     PowerManager.WakeLock wl = null;
     try {
       try {
         PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
         if (pm != null) {
-          wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "vmbench:g0c");
+          wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, qtiOnly ? "vmbench:g0cq" : "vmbench:g0c");
           wl.setReferenceCounted(false);
-          wl.acquire(210_000L);  // 兜底：最多 210 秒（各阶段上限加起来约 140 秒），正常结束就放
+          // 兜底：全量最多 270 秒（trace 55 + QTI 148 + abi 22 + 余量），QTI 单项最多 170 秒；正常结束就放
+          wl.acquire(qtiOnly ? 170_000L : 270_000L);
         }
       } catch (Throwable ignored) {
         wl = null;
       }
-      return runInner(p);
+      return qtiOnly ? runQtiOnlyInner(p) : runInner(p);
     } catch (Throwable t) {
-      return error("G0C 出错：" + t);
+      return error((qtiOnly ? "QTI 单项测试出错：" : "G0C 出错：") + t);
     } finally {
       try {
         if (wl != null && wl.isHeld()) wl.release();
@@ -117,6 +131,36 @@ final class GpuProbeC {
     return "";
   }
 
+  /** 预检（计划 §2.2：不过就不起任何子进程）：返回 null = 通过（并往 java 里加 g0c.preflight 行），否则是给人看的原因 */
+  private String preflight(List<String> java) {
+    String abi = Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "?";
+    if (!abi.equals("arm64-v8a")) return "这台手机不是 arm64（" + abi + "），GPU 直通只做 arm64。";
+    if (Build.VERSION.SDK_INT < 29) return "系统版本太低（Android " + Build.VERSION.RELEASE + "），G0C 需要 Android 10 以上。";
+    // ---- 预检（计划 §2.2：不过就不起任何子进程）----
+    long availMb = -1, totalMb = -1;
+    try {
+      ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+      ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+      if (am != null) {
+        am.getMemoryInfo(mi);
+        availMb = mi.availMem >> 20;
+        totalMb = mi.totalMem >> 20;
+        if (mi.lowMemory) return "系统正在报低内存，先别测（关掉一些后台应用再试）";
+        if (availMb < PREFLIGHT_MIN_AVAIL_MB) return "可用内存只有 " + availMb + " MB（要 " + PREFLIGHT_MIN_AVAIL_MB + " MB 以上），先关掉一些后台应用再试";
+      }
+    } catch (Throwable ignored) {
+    }
+    int thermal = -1;
+    try {
+      PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+      if (pm != null) thermal = pm.getCurrentThermalStatus();
+      if (thermal >= PowerManager.THERMAL_STATUS_SEVERE) return "手机现在很烫（温控等级 " + thermal + "），凉一会儿再测";
+    } catch (Throwable ignored) {
+    }
+    java.add("G0 INFO g0c.preflight mem_avail_mb=" + availMb + " mem_total_mb=" + totalMb + " thermal=" + thermal + " sdk=" + Build.VERSION.SDK_INT + " abi=" + abi);
+    return null;
+  }
+
   private static void step(GpuProbe.Progress p, String s) {
     try {
       if (p != null) p.step(s);
@@ -129,31 +173,8 @@ final class GpuProbeC {
   private GpuProbe.Result runInner(GpuProbe.Progress p) {
     long t0 = System.currentTimeMillis();
     List<String> java = new ArrayList<>();
-    String abi = Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "?";
-    if (!abi.equals("arm64-v8a")) return error("这台手机不是 arm64（" + abi + "），GPU 直通只做 arm64。");
-    if (Build.VERSION.SDK_INT < 29) return error("系统版本太低（Android " + Build.VERSION.RELEASE + "），G0C 需要 Android 10 以上。");
-    // ---- 预检（计划 §2.2：不过就不起任何子进程）----
-    long availMb = -1, totalMb = -1;
-    try {
-      ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
-      ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-      if (am != null) {
-        am.getMemoryInfo(mi);
-        availMb = mi.availMem >> 20;
-        totalMb = mi.totalMem >> 20;
-        if (mi.lowMemory) return error("系统正在报低内存，先别测（关掉一些后台应用再试）");
-        if (availMb < PREFLIGHT_MIN_AVAIL_MB) return error("可用内存只有 " + availMb + " MB（要 " + PREFLIGHT_MIN_AVAIL_MB + " MB 以上），先关掉一些后台应用再试");
-      }
-    } catch (Throwable ignored) {
-    }
-    int thermal = -1;
-    try {
-      PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
-      if (pm != null) thermal = pm.getCurrentThermalStatus();
-      if (thermal >= PowerManager.THERMAL_STATUS_SEVERE) return error("手机现在很烫（温控等级 " + thermal + "），凉一会儿再测");
-    } catch (Throwable ignored) {
-    }
-    java.add("G0 INFO g0c.preflight mem_avail_mb=" + availMb + " mem_total_mb=" + totalMb + " thermal=" + thermal + " sdk=" + Build.VERSION.SDK_INT + " abi=" + abi);
+    String pe = preflight(java);
+    if (pe != null) return error(pe);
 
     File root = new File(ctx.getFilesDir(), "g0c");
     GpuProbe.deleteTree(root);  // 每次用干净的目录：读之前不能留着上一次的文件
@@ -194,6 +215,36 @@ final class GpuProbeC {
     saveTrace(traceDir, t0);
     remember(r, m);
     return new GpuProbe.Result(raw, summary + (f != null ? "" : "\n（日志文件没存成）"), r.gate, f);
+  }
+
+  /** QTI 单项：预检 → QTI 阶段（同 G0C 里的 runQti）→ 判决（只看 qti.*）→ 存 logs/gpu-g0cq-*.txt（留 5 份）。G0C 的 trace / abi 这次不跑，所以不写 G0C 的总判决行 */
+  private GpuProbe.Result runQtiOnlyInner(GpuProbe.Progress p) {
+    long t0 = System.currentTimeMillis();
+    List<String> java = new ArrayList<>();
+    String pe = preflight(java);
+    if (pe != null) return error(pe);
+    File root = new File(ctx.getFilesDir(), "g0c");
+    GpuProbe.deleteTree(root);
+    root.mkdirs();
+    File qtiDir = new File(root, "qti");
+    qtiDir.mkdirs();
+    List<String> qti = new ArrayList<>();
+    String block = stageBlock();
+    if (!block.isEmpty()) {
+      java.add("G0 SKIP g0c.stage.qti reason=" + block);
+    } else {
+      step(p, "QTI 句柄单项测试：先在本进程自测，再起独立进程逐级观测、跑两遍改写试验（通常 30 到 60 秒）…");
+      qti = runQti(qtiDir, java);
+    }
+    java.add("G0 INFO g0cq.run scope=qti_only ms=" + (System.currentTimeMillis() - t0));
+    java.add(GpuProbe.buildLine());
+    String body = GpuVerdict.composeCap(QTI_ONLY_MAX_LINES, QTI_ONLY_MAX_BYTES, true, String.join("\n", java), String.join("\n", qti));
+    Map<String, GpuVerdict.Rec> m = GpuVerdict.parse(body);
+    GpuVerdict.G0c.Result r = GpuVerdict.G0c.decide(m);
+    String summary = GpuVerdict.G0c.qtiOnlySummary(m, r, deviceLine);
+    File f = save(body, t0, "gpu-g0cq-", "# GPU 直通 QTI 句柄单项测试 ", KEEP_QTI_FILES);
+    rememberQti(r);
+    return new GpuProbe.Result(body, summary + (f != null ? "" : "\n（日志文件没存成）"), "QTI_" + r.qti, f);
   }
 
   // ------------------------------------------------------------ 1 trace（:gputrace，K_MODE=1）
@@ -442,7 +493,7 @@ final class GpuProbeC {
     boolean unkillable;
   }
 
-  /** 返回 G0 行（qti.prod / 元信息 / 试验 / 汇总 / 判决）；阶段行加进 java */
+  /** 返回 G0 行（qti.prod / 梯子 / 两遍的元信息、试验、汇总 / 判决 / 诊断 / 证据）；阶段行加进 java。G0C 全量和「QTI 单项」共用这一个方法 */
   private List<String> runQti(File dir, List<String> java) {
     long t0 = System.currentTimeMillis();
     List<String> none = new ArrayList<>();
@@ -481,6 +532,7 @@ final class GpuProbeC {
       info = GpuQtiNative.info();
     } catch (Throwable ignored) {
     }
+    boolean stuck = false;
     try {
       byte[] pay = GpuQtiNative.payload();
       int[] pinfo = GpuQtiNative.prodInfo();
@@ -491,18 +543,209 @@ final class GpuProbeC {
         if (out.isEmpty()) out.add("G0 FAIL qti.prod reason=produce_failed");
         return out;
       }
-      return consumeLoop(dir, java, t0, pay, pinfo, info);
-    } finally {
+      byte[] payq = null;
       try {
-        GpuQtiNative.release();
+        payq = GpuQtiNative.payloadQ();
       } catch (Throwable ignored) {
+      }
+      QtiResult qr = qtiFlow(dir, java, t0, pay, payq, pinfo, info);
+      stuck = qr.stuck;
+      return qr.lines;
+    } finally {
+      // 生产者线程卡在 GL / 分配里时不能释放它手里的缓冲（会在别的线程用着的时候被释放）：泄漏一点，要重启 App
+      if (!stuck) {
+        try {
+          GpuQtiNative.release();
+        } catch (Throwable ignored) {
+        }
       }
     }
   }
 
-  private List<String> consumeLoop(File dir, List<String> java, long t0, byte[] pay, int[] pinfo, String info) {
-    final File trialsFile = new File(dir, "qti-trials.txt");
+  private static final class QtiResult {
+    List<String> lines = new ArrayList<>();
+    boolean stuck;
+  }
+
+  private static boolean stOk(String st) {
+    return st != null && (st.equals("ok") || st.startsWith("okv"));
+  }
+
+  /** 读梯子文件并把已知的死亡盖上去（梯子进程死在某级里 = 那一级只有 B 没有 E） */
+  private static GpuVerdict.G0c.QtiLadder readLadder(File f, String[] dead, String[] deadDet) {
+    GpuVerdict.G0c.QtiLadder l = GpuVerdict.G0c.QtiLadder.parse(GpuProbe.readSmall(f, QTI_READ_BYTES), dead);
+    for (int r = 0; r < GpuVerdict.G0c.NRG; r++) if (dead[r] != null && !dead[r].isEmpty() && deadDet[r] != null) l.det[r] = deadDet[r];
+    return l;
+  }
+
+  /** 梯子 + A 遍 + Q 遍（流程和 gpuqti_host_test.c 的 drive() 一一对应；主机自检用假的 mapper 跑过同一套流程） */
+  private QtiResult qtiFlow(File dir, List<String> java, long t0, byte[] pay, byte[] payq, int[] pinfo, String info) {
+    final long end = t0 + QTI_STAGE_MS;
+    final int nrg = GpuVerdict.G0c.NRG;
+    QtiResult res = new QtiResult();
+    GpuVerdict.G0c.QtiFlow f = new GpuVerdict.G0c.QtiFlow();
+    f.prodText = info;
+    String why = "";
+    final File ladFile = new File(dir, "qti-ladder.txt");
+    final String[] dead = new String[nrg], deadDet = new String[nrg];
+
+    // ---- 生产者进程里的 p.self / p.reimp（主进程，放在线程里，卡住就放弃：这个进程里不再跑探路）----
+    final CountDownLatch sdone = new CountDownLatch(1);
+    Thread st = new Thread(() -> {
+      try {
+        GpuQtiNative.selfCheck(dir.getAbsolutePath());
+      } catch (Throwable ignored) {
+      }
+      sdone.countDown();
+    }, "gpuc-qti-self");
+    st.setDaemon(true);
+    st.start();
+    boolean selfDone = false;
+    try {
+      selfDone = sdone.await(QTI_SELF_WAIT_MS, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+    GpuVerdict.G0c.QtiLadder lad = readLadder(ladFile, dead, deadDet);
+    if (!selfDone) {
+      GpuProbe.markStuck();
+      res.stuck = true;
+      why = "selfcheck_timeout";
+      if (lad.openRung >= 0) {
+        dead[lad.openRung] = "tmo";
+        deadDet[lad.openRung] = "-";
+        lad = readLadder(ladFile, dead, deadDet);
+      }
+    }
+    int flags = stOk(lad.st[GpuVerdict.G0c.RG_PSELF]) ? 1 : 0;
+
+    // ---- 梯子：消费者进程里逐级独立观测（最多 4 个进程；死在某级里就从下一级续）----
+    int start = 0;
+    boolean unkillable = false;
+    while (!res.stuck && f.ladSpawns < QTI_LADDER_SPAWNS && start < GpuVerdict.G0c.CRUNG.length) {
+      long left = end - System.currentTimeMillis();
+      if (left < QTI_MIN_SPAWN_MS) {
+        if (why.isEmpty()) why = "budget";
+        break;
+      }
+      String block = stageBlock();
+      if (!block.isEmpty()) {
+        if (why.isEmpty()) why = block;
+        break;
+      }
+      f.ladSpawns++;
+      int budget = (int) Math.min(QTI_LADDER_MS, Math.max(3000, left - 4000));
+      Spawn sp = runConsumer(GpuQtiService.OP_LADDER, dir, pay, payq, pinfo, false, start, 1, budget, budget + 6000, 0, flags);
+      lad = readLadder(ladFile, dead, deadDet);
+      if (sp.unkillable) {
+        unkillable = true;
+        GpuProbe.markStuck();
+        if (why.isEmpty()) why = "unkillable";
+        break;
+      }
+      if (sp.done != null) {
+        if (!sp.done.startsWith("done")) {
+          if (why.isEmpty()) why = "ladder_" + reasonOf(sp.done);
+        } else if (sp.done.contains("stopped=budget") && why.isEmpty()) why = "budget";
+        break;
+      }
+      int open = lad.openRung;
+      if (open < 0) {
+        // 一级都没开始就死了（加载库 / EGL 初始化 / 写文件）：记一次崩溃或超时，不再重试
+        if (sp.died) f.ladCrashes++;
+        else f.ladTimeouts++;
+        if (why.isEmpty()) why = "ladder_no_start";
+        break;
+      }
+      int[] how = classifyDeath(sp, ladFile);
+      boolean tmo = how[0] == GpuVerdict.G0c.R_TMO;
+      dead[open] = tmo ? "tmo" : "crash";
+      deadDet[open] = tmo ? "-" : signalName(how[1]);
+      if (tmo) f.ladTimeouts++;
+      else f.ladCrashes++;
+      lad = readLadder(ladFile, dead, deadDet);
+      for (int i = 0; i < GpuVerdict.G0c.CRUNG.length; i++) if (GpuVerdict.G0c.CRUNG[i] == open) start = i + 1;
+    }
+    f.ladder = lad;
+    f.ladderText = String.valueOf(GpuProbe.readSmall(ladFile, QTI_READ_BYTES));
+    if (f.ladderText.equals("null")) f.ladderText = "";
+
+    // ---- 选 A 遍的使用级别（和 drive_mode 一样）：c.imp 通过才上 GL（有 okv<n> 就带变体），c.nocl 通过用「只读」，否则写；c.imp 不通过就停在导入级 ----
+    int use = GpuVerdict.G0c.UM_IMPORT, variant = 0;
+    String ci = lad.st[GpuVerdict.G0c.RG_CIMP];
+    if (stOk(ci)) {
+      if (ci.length() >= 4 && ci.charAt(2) == 'v') variant = Math.max(0, Math.min(2, ci.charAt(3) - '0'));
+      use = stOk(lad.st[GpuVerdict.G0c.RG_CNOCL]) ? GpuVerdict.G0c.UM_GLR : GpuVerdict.G0c.UM_GLW;
+    }
+
+    // ---- A 遍（GPU 缓冲）和 Q 遍（可锁缓冲，目录 q/）----
+    String whyA = "", whyQ = "";
+    if (res.stuck || unkillable) {
+      f.a = new GpuVerdict.G0c.QtiPass();
+      f.a.mode = use;
+      f.a.variant = variant;
+    } else {
+      String[] w = new String[1];
+      f.a = passWithFallback(dir, pay, pinfo, false, use, variant, end - (payq != null ? 15_000 : 0), QTI_A_MS, w);
+      whyA = w[0];
+      if (f.a.run.unkillable) unkillable = true;
+      if (payq != null && !unkillable) {
+        File qd = new File(dir, "q");
+        qd.mkdirs();
+        f.q = passWithFallback(qd, payq, pinfo, true, GpuVerdict.G0c.UM_LOCK, 0, end, QTI_Q_MS, w);
+        whyQ = w[0];
+        if (f.q.run.unkillable) unkillable = true;
+      }
+    }
+    if (!unkillable && !res.stuck) postCheck(dir, f.a.run);
+    f.a.meta = f.a.meta == null ? "" : f.a.meta;
+    long ms = System.currentTimeMillis() - t0;
+    if (why.isEmpty()) why = whyA;
+    if (why.isEmpty() && !whyQ.isEmpty()) why = "q_" + whyQ;
+    if (why.isEmpty() && f.a.run.post.equals("fail")) why = "post_alloc_failed";
+    java.add((why.isEmpty() ? "G0 PASS" : "G0 FAIL") + " g0c.stage.qti spawns=" + f.a.run.spawns + " crashes=" + f.a.run.crashes + " timeouts=" + f.a.run.timeouts + " ms=" + ms + " lad_spawns=" + f.ladSpawns
+        + " lad_crashes=" + f.ladCrashes + " lad_timeouts=" + f.ladTimeouts + " q_spawns=" + (f.q == null ? 0 : f.q.run.spawns) + (why.isEmpty() ? "" : " reason=" + GpuVerdict.G0c.reasonWord(why)));
+    res.lines = capList(GpuVerdict.G0c.qtiLines(f), QTI_MAX_LINES, QTI_MAX_BYTES);
+    return res;
+  }
+
+  /** modeFull = 使用级别 | GL 变体 << MODE_VAR_SHIFT | (Q 计划 ? MODE_QPLAN : 0)（和 gpuqti_core.h 一致） */
+  private static int modeFull(int use, int variant, boolean q) {
+    return use | (variant << GpuVerdict.G0c.MODE_VAR_SHIFT) | (q ? GpuVerdict.G0c.MODE_QPLAN : 0);
+  }
+
+  /** 跑一遍；对照（计划第 1 个试验）在 GPU / 可锁级别「导入通过、使用失败」（NOUSE / BADC）就把整遍在导入级重跑一次（记下第一次的结果码和原因） */
+  private GpuVerdict.G0c.QtiPass passWithFallback(File pdir, byte[] pay, int[] pinfo, boolean q, int use, int variant, long end, int capMs, String[] whyOut) {
+    GpuVerdict.G0c.QtiPass ps = new GpuVerdict.G0c.QtiPass();
+    ps.mode = use;
+    ps.variant = variant;
+    whyOut[0] = runPass(pdir, pay, pinfo, q, modeFull(use, variant, q), Math.min(end, System.currentTimeMillis() + capMs), ps);
+    int c1 = ps.t.r[1][1];
+    if (!ps.run.unkillable && use != GpuVerdict.G0c.UM_IMPORT && (c1 == GpuVerdict.G0c.R_NOUSE || c1 == GpuVerdict.G0c.R_BADC)) {
+      GpuVerdict.G0c.QtiPass first = ps;
+      ps = new GpuVerdict.G0c.QtiPass();
+      ps.mode = GpuVerdict.G0c.UM_IMPORT;
+      ps.variant = 0;
+      ps.fellBack = true;
+      ps.firstCtrl = c1;
+      ps.firstErr = first.t.err[1][1] == null ? "-" : first.t.err[1][1];
+      whyOut[0] = runPass(pdir, pay, pinfo, q, modeFull(GpuVerdict.G0c.UM_IMPORT, 0, q), Math.min(end, System.currentTimeMillis() + capMs), ps);
+    }
+    return ps;
+  }
+
+  /**
+   * 一遍：消费者可能被改写的句柄弄崩，所以每次死亡后读试验文件、按 pid 杀、换新进程从下一个试验续跑，最多 {@code 1 + MAX_RESPAWN} 个进程。
+   * 结果放进 ps（t / run / meta）；返回「没跑完」的理由（空 = 跑完了）。每遍开始前先删掉这个目录里上一遍的试验 / 元信息文件。
+   */
+  private String runPass(File pdir, byte[] pay, int[] pinfo, boolean q, int mode, long passEnd, GpuVerdict.G0c.QtiPass ps) {
+    pdir.mkdirs();
+    final File trialsFile = new File(pdir, "qti-trials.txt"), metaFile = new File(pdir, "qti-meta.txt");
+    trialsFile.delete();
+    metaFile.delete();
+    final long t0 = System.currentTimeMillis();
     final GpuVerdict.G0c.QtiRun run = new GpuVerdict.G0c.QtiRun();
+    ps.run = run;
     final List<int[]> deaths = new ArrayList<>();  // {idx, rep, code}
     final List<String> deathErr = new ArrayList<>();
     GpuVerdict.G0c.QtiTrials tf = new GpuVerdict.G0c.QtiTrials();
@@ -510,7 +753,7 @@ final class GpuProbeC {
     boolean budgetStop = false;
     String reason = "";
     while (true) {
-      long left = t0 + QTI_STAGE_MS - System.currentTimeMillis();
+      long left = passEnd - System.currentTimeMillis();
       if (left < QTI_MIN_SPAWN_MS) {
         budgetStop = true;
         break;
@@ -519,7 +762,7 @@ final class GpuProbeC {
         run.respawnCap = true;
         break;
       }
-      String block = run.spawns > 0 ? stageBlock() : "";  // 第一次起之前 runInner 已经查过
+      String block = stageBlock();
       if (!block.isEmpty()) {
         reason = block;
         break;
@@ -527,7 +770,7 @@ final class GpuProbeC {
       run.spawns++;
       if (sidx > 0) run.resumedAt.add(sidx);
       int budget = (int) Math.max(3000, left - 4000);
-      Spawn sp = runConsumer(dir, pay, pinfo, sidx, srep, budget, (int) Math.min(left, budget + 6000));
+      Spawn sp = runConsumer(GpuQtiService.OP_CONSUME, pdir, pay, null, pinfo, q, sidx, srep, budget, (int) Math.min(left, budget + 6000), mode, 0);
       tf = GpuVerdict.G0c.QtiTrials.parse(GpuProbe.readSmall(trialsFile, QTI_READ_BYTES));
       for (int i = 0; i < deaths.size(); i++) tf.applyDeath(deaths.get(i)[0], deaths.get(i)[1], deaths.get(i)[2], deathErr.get(i));
       if (sp.unkillable) {
@@ -579,17 +822,11 @@ final class GpuProbeC {
       }
       if (tf.nplan > 0 && sidx > tf.nplan) break;  // 最后一个试验也死过了：没有下一个了
     }
-    if (!run.unkillable) postCheck(dir, run);
     run.ms = System.currentTimeMillis() - t0;
-    String meta = GpuProbe.readSmall(new File(dir, "qti-meta.txt"), QTI_READ_BYTES);
-    List<String> lines = GpuVerdict.G0c.qtiLines(info, meta == null ? "" : meta, tf, run);
-    // 阶段行：跑完（含判了 INCONCLUSIVE）= PASS；没跑完 = FAIL + 理由
-    String why = run.respawnCap ? "respawn_cap" : budgetStop ? "budget" : reason;
-    if (why.isEmpty() && run.post.equals("fail")) why = "post_alloc_failed";
-    java.add((why.isEmpty() ? "G0 PASS" : "G0 FAIL") + " g0c.stage.qti spawns=" + run.spawns + " crashes=" + run.crashes + " timeouts=" + run.timeouts + " ms=" + run.ms
-        + (why.isEmpty() ? "" : " reason=" + GpuVerdict.G0c.reasonWord(why)));
-    // 总量封顶（计划 §4.0：≤ 220 行 / 24 KB）
-    return capList(lines, QTI_MAX_LINES, QTI_MAX_BYTES);
+    ps.t = tf;
+    String meta = GpuProbe.readSmall(metaFile, QTI_READ_BYTES);
+    ps.meta = meta == null ? "" : meta;
+    return run.respawnCap ? "respawn_cap" : budgetStop ? "budget" : reason;
   }
 
   /** 消费者阶段结束后在主进程里新分配 + 释放一块小 AHardwareBuffer：确认系统的分配器 / mapper 还好（试验用的是被改写的句柄，不能留一个坏掉的系统） */
@@ -703,8 +940,11 @@ final class GpuProbeC {
     }
   }
 
-  /** 绑一个新的 :gpuqti 进程，发一次 MSG_RUN（payload + 新 dup 的 fd），等 DONE / 断开 / waitMs；结束后解绑并按 pid 杀掉这个进程（下一次要新进程） */
-  private Spawn runConsumer(File dir, byte[] pay, int[] pinfo, int sidx, int srep, int budgetMs, int waitMs) {
+  /**
+   * 绑一个新的 :gpuqti 进程，发一次 MSG_RUN（payload + 新 dup 的 fd），等 DONE / 断开 / waitMs；结束后解绑并按 pid 杀掉这个进程（下一次要新进程）。
+   * op = OP_LADDER：梯子（sidx = 从 CRUNG 的第几级开始，flags bit0 = p.self 通过），带两块缓冲；op = OP_CONSUME：一遍试验（q = 用可锁缓冲 Q 的载荷和 fd，mode = 使用级别 | 变体 | Q 计划）
+   */
+  private Spawn runConsumer(int op, File dir, byte[] pay, byte[] payq, int[] pinfo, boolean q, int sidx, int srep, int budgetMs, int waitMs, int mode, int flags) {
     final Spawn sp = new Spawn();
     final CountDownLatch end = new CountDownLatch(1);
     final AtomicBoolean sent = new AtomicBoolean();
@@ -724,19 +964,28 @@ final class GpuProbeC {
       @Override
       public void onServiceConnected(ComponentName n, IBinder b) {
         if (!sent.compareAndSet(false, true)) return;  // 进程死了又被系统拉起来时不再发（那是另一个没人要的新进程）
-        ArrayList<ParcelFileDescriptor> pfds = new ArrayList<>();
+        ArrayList<ParcelFileDescriptor> pfds = new ArrayList<>(), qfdl = new ArrayList<>();
         try {
-          int[] fds = GpuQtiNative.fds();
+          int[] fds = op == GpuQtiService.OP_CONSUME && q ? GpuQtiNative.fdsQ() : GpuQtiNative.fds();
           if (fds != null) for (int fd : fds) pfds.add(ParcelFileDescriptor.adoptFd(fd));
+          if (op == GpuQtiService.OP_LADDER) {
+            int[] qf = GpuQtiNative.fdsQ();
+            if (qf != null) for (int fd : qf) qfdl.add(ParcelFileDescriptor.adoptFd(fd));
+          }
           Message m = Message.obtain(null, GpuQtiService.MSG_RUN);
           Bundle d = new Bundle();
           d.putString(GpuQtiService.K_OUT, dir.getAbsolutePath());
+          d.putInt(GpuQtiService.K_OP, op);
           d.putByteArray(GpuQtiService.K_PAY, pay);
+          if (payq != null) d.putByteArray(GpuQtiService.K_PAYQ, payq);
           d.putParcelableArrayList(GpuQtiService.K_FDS, pfds);
+          if (!qfdl.isEmpty()) d.putParcelableArrayList(GpuQtiService.K_FDSQ, qfdl);
           d.putIntArray(GpuQtiService.K_INFO, pinfo);
           d.putInt(GpuQtiService.K_SIDX, sidx);
           d.putInt(GpuQtiService.K_SREP, srep);
           d.putInt(GpuQtiService.K_BUDGET, budgetMs);
+          d.putInt(GpuQtiService.K_MODE, mode);
+          d.putInt(GpuQtiService.K_FLAGS, flags);
           m.setData(d);
           m.replyTo = me;
           new Messenger(b).send(m);
@@ -746,6 +995,12 @@ final class GpuProbeC {
           for (ParcelFileDescriptor p : pfds) {
             try {
               p.close();  // 主进程这一份关掉（binder 事务里已经带过去了）
+            } catch (Throwable ignored) {
+            }
+          }
+          for (ParcelFileDescriptor p : qfdl) {
+            try {
+              p.close();
             } catch (Throwable ignored) {
             }
           }
@@ -860,12 +1115,16 @@ final class GpuProbeC {
   // ------------------------------------------------------------ 存文件和缓存
 
   private File save(String raw, long t0) {
+    return save(raw, t0, "gpu-g0c-", "# GPU 直通 G0C 测量 ", KEEP_FILES);
+  }
+
+  private File save(String raw, long t0, String prefix, String title, int keep) {
     try {
       File dir = new File(ctx.getFilesDir(), "logs");
       dir.mkdirs();
       java.util.Date now = new java.util.Date();
-      File f = new File(dir, "gpu-g0c-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(now) + ".txt");
-      String head = "# GPU 直通 G0C 测量 " + new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(now) + "\n# " + deviceLine.replace('\n', ' ') + "\n";
+      File f = new File(dir, prefix + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(now) + ".txt");
+      String head = title + new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(now) + "\n# " + deviceLine.replace('\n', ' ') + "\n";
       // 下次启动读回做摘要时 VmEngine 只收 <= 160 KB 的文件：存的时候封顶 150 KB（按行截，截掉的末尾写一行说明）
       byte[] body = (head + raw).getBytes(StandardCharsets.UTF_8);
       if (body.length > MAX_SAVE_BYTES) {
@@ -880,7 +1139,8 @@ final class GpuProbeC {
       try (OutputStream os = new FileOutputStream(f)) {
         os.write(body);
       }
-      prune(dir, false, KEEP_FILES);
+      if (prefix.equals("gpu-g0c-")) prune(dir, false, keep);
+      else pruneByPrefix(dir, prefix, keep);
       return f;
     } catch (Throwable e) {
       return null;
@@ -912,6 +1172,23 @@ final class GpuProbeC {
     if (fs == null || fs.length <= keep) return;
     Arrays.sort(fs, (a, b) -> a.getName().compareTo(b.getName()));
     for (int i = 0; i < fs.length - keep; i++) fs[i].delete();
+  }
+
+  /** logs/ 里以 prefix 开头的 .txt，按名字（时间戳）排序留最新的 keep 份 */
+  static void pruneByPrefix(File dir, String prefix, int keep) {
+    File[] fs = dir.listFiles((d, n) -> n.endsWith(".txt") && n.startsWith(prefix));
+    if (fs == null || fs.length <= keep) return;
+    Arrays.sort(fs, (a, b) -> a.getName().compareTo(b.getName()));
+    for (int i = 0; i < fs.length - keep; i++) fs[i].delete();
+  }
+
+  /** QTI 单项只记 g0cq_* 键（不碰 G0C 全量的 g0c_*：全量的 gate / qti 结论还是上次全量的） */
+  private void rememberQti(GpuVerdict.G0c.Result r) {
+    try {
+      SharedPreferences sp = ctx.getSharedPreferences("gpu", Context.MODE_PRIVATE);
+      sp.edit().putString("g0cq_qti", r.qti).putString("g0cq_level", r.qtiLevel).putString("g0cq_strength", r.qtiStrength).putLong("g0cq_time", System.currentTimeMillis()).apply();
+    } catch (Throwable ignored) {
+    }
   }
 
   /** 记到 SharedPreferences "gpu" 的 g0c_* 键（不写 G0A / G0B 的 gate / scope / complete / fp / time） */

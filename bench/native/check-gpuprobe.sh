@@ -437,6 +437,28 @@ mkdir -p "$OUT/gawork"
 ( ASAN_OPTIONS=detect_leaks=0:handle_segv=0:handle_sigbus=0:allow_user_segv_handler=1 timeout 300 python3 -I "$HERE/tools/gpuabi-selftest.py" "$OUT/ga-host" "$OUT/ga-mkelf" "$HERE/tools/ref_hash.py" "$OUT/gawork" "$HERE/abi_intro.h" > "$OUT/ga.selftest.txt" 2>&1 ) && ok "gpuabi 自测通过（ASan 版：夹具 / 畸形 ELF / 环 / segv / hang / 截断 / --ref）" || { fail "gpuabi 自测失败（ASan 版）"; tail -20 "$OUT/ga.selftest.txt" >&2; }
 rm -rf "$OUT/gawork-plain"; mkdir -p "$OUT/gawork-plain"
 ( timeout 300 python3 -I "$HERE/tools/gpuabi-selftest.py" "$OUT/ga-host-plain" "$OUT/ga-mkelf" "$HERE/tools/ref_hash.py" "$OUT/gawork-plain" "$HERE/abi_intro.h" > "$OUT/ga.selftest-plain.txt" 2>&1 ) && ok "gpuabi 自测通过（无 sanitizer 版：真 SIGSEGV 守卫）" || { fail "gpuabi 自测失败（无 sanitizer 版）"; tail -20 "$OUT/ga.selftest-plain.txt" >&2; }
+# abi-diff.py（云端比较工具）：内置自检 + 用真 gpuabi 输出（假 ELF 夹具）端到端对一遍（输出格式 / 哈希 / 集合哈希 / users / first 都经过真发射器）
+rm -rf "${OUT:?}/abidiff"; mkdir -p "$OUT/abidiff"
+python3 -I "$HERE/tools/abi-diff.py" selftest "$OUT/abidiff/self" > "$OUT/abidiff.selftest.txt" 2>&1 && ok "abi-diff.py 自检通过（哈希对拍 ref_hash.py / 日志解析 / 差集 / 篡改检测 / relr-retag）" || { fail "abi-diff.py 自检失败"; tail -15 "$OUT/abidiff.selftest.txt" >&2; }
+AD="$OUT/abidiff"; mkdir -p "$AD/root/vendor/lib64" "$AD/root/system/lib64" "$AD/guest"
+"$OUT/ga-mkelf" "$AD/root/vendor/lib64/libV1.so" "und=memcpy,pthread_cond_clockwait,_ZNSt3__112__next_primeEm,__libcpp_verbose_abort,sinf" "needed=libc.so,libc++.so,libm.so" "def=V1_api" hash=dt
+"$OUT/ga-mkelf" "$AD/root/vendor/lib64/libV2.so" "und=memcpy,__libcpp_verbose_abort,dlopen" "needed=libc.so,libc++.so,libdl.so" hash=gnu
+"$OUT/ga-mkelf" "$AD/root/system/lib64/libc.so" "def=memcpy,pthread_cond_clockwait" hash=dt
+"$OUT/ga-mkelf" "$AD/root/system/lib64/libc++.so" "def=_ZNSt3__112__next_primeEm,__libcpp_verbose_abort" hash=dt
+"$OUT/ga-mkelf" "$AD/root/system/lib64/libm.so" "def=sinf" hash=dt
+"$OUT/ga-mkelf" "$AD/root/system/lib64/libdl.so" "def=dlopen" hash=dt
+"$OUT/ga-mkelf" "$AD/guest/libc.so" "def=memcpy" hash=dt
+"$OUT/ga-mkelf" "$AD/guest/libc++.so" "def=_ZNSt3__112__next_primeEm" hash=dt
+"$OUT/ga-mkelf" "$AD/guest/libm.so" "def=sinf" hash=dt
+"$OUT/ga-mkelf" "$AD/guest/libdl.so" "def=dlopen" hash=dt
+printf '/vendor/lib64/libV1.so\n/vendor/lib64/libV2.so\n' > "$AD/maps.txt"
+( GA_ROOT="$AD/root" timeout 60 "$OUT/ga-host-plain" "$AD/maps.txt" 15000 > "$AD/digest.txt" 2> "$AD/digest.err" ) || true
+printf '__libcpp_verbose_abort\npthread_cond_clockwait\n' > "$AD/names.txt"
+python3 -I "$HERE/tools/abi-diff.py" diff "$AD/digest.txt" --guest "$AD/guest" --names "$AD/names.txt" --json "$AD/diff.json" > "$AD/diff.txt" 2> "$AD/diff.err" && ok "abi-diff.py diff 能读 gpuabi 真输出" || { fail "abi-diff.py diff 失败"; cat "$AD/diff.err" >&2; }
+must 'TOTAL missing in guest: 2$' "$AD/diff.txt" "abi-diff 端到端：缺口 = 2（pthread_cond_clockwait、__libcpp_verbose_abort）"
+must 'users=2 first=#[12]\(libV[12].so\) api=- __libcpp_verbose_abort' "$AD/diff.txt" "abi-diff 端到端：__libcpp_verbose_abort users=2、名字由 --names 还原"
+must 'pthread_cond_clockwait' "$AD/diff.txt" "abi-diff 端到端：libc 缺口点名"
+mustnot 'WARNING' "$AD/diff.txt" "abi-diff 端到端：集合哈希 / 条数与 gpuabi 的 shs 头一致（无告警）"
 # 不带任何参数直接跑（host 上没有 /vendor）：必须 exit 0 且末行 G0 done
 ( timeout 30 "$OUT/ga-host-plain" > "$OUT/ga.noargs.txt" 2> "$OUT/ga.noargs.err" ) && ok "libgpuabi 无参数 exit 0" || fail "libgpuabi 无参数没有 exit 0"
 [ "$(tail -n1 "$OUT/ga.noargs.txt" | cut -c1-8)" = "G0 done " ] && ok "libgpuabi 末行 G0 done" || fail "libgpuabi 末行不是 G0 done"
@@ -449,17 +471,17 @@ ok "NDK 编 libgpuqti.so（JNI，-Werror）"
 "$T/llvm-readelf" -d "$OUT/libgpuqti.so" | grep NEEDED > "$OUT/needed-gq.txt" || true
 if grep -Ev 'liblog\.so|libc\.so|libdl\.so|libm\.so' "$OUT/needed-gq.txt" | grep -q .; then fail "libgpuqti.so 的 NEEDED 超出 liblog/libc/libdl/libm"; cat "$OUT/needed-gq.txt" >&2; else ok "libgpuqti.so NEEDED 只有 liblog/libc/libdl（EGL / GLES / nativewindow 全 dlopen）"; fi
 "$T/llvm-nm" -D --defined-only "$OUT/libgpuqti.so" | awk '{print $3}' | sort > "$OUT/exports-gq.txt"
-if grep -Ev '^(JNI_OnLoad|Java_com_xycs_vmbench_GpuQtiNative_(abi|produce|payload|fds|prodInfo|info|release|consume))$' "$OUT/exports-gq.txt" | grep -q .; then fail "libgpuqti.so 导出了多余符号"; cat "$OUT/exports-gq.txt" >&2; else ok "libgpuqti.so 只导出 GpuQtiNative_{abi,produce,payload,fds,prodInfo,info,release,consume}"; fi
-for fn in abi produce payload fds prodInfo info release consume; do grep -q "GpuQtiNative_$fn\$" "$OUT/exports-gq.txt" || fail "libgpuqti.so 缺 GpuQtiNative_$fn 导出"; done
+if grep -Ev '^(JNI_OnLoad|Java_com_xycs_vmbench_GpuQtiNative_(abi|produce|payload|fds|payloadQ|fdsQ|prodInfo|info|release|selfCheck|ladder|consume))$' "$OUT/exports-gq.txt" | grep -q .; then fail "libgpuqti.so 导出了多余符号"; cat "$OUT/exports-gq.txt" >&2; else ok "libgpuqti.so 只导出 GpuQtiNative_{abi,produce,payload,fds,payloadQ,fdsQ,prodInfo,info,release,selfCheck,ladder,consume}"; fi
+for fn in abi produce payload fds payloadQ fdsQ prodInfo info release selfCheck ladder consume; do grep -q "GpuQtiNative_$fn\$" "$OUT/exports-gq.txt" || fail "libgpuqti.so 缺 GpuQtiNative_$fn 导出"; done
 GQFLAGS=(-std=gnu11 -Wall -Wextra -Werror -O1 -g -DGQ_SELFTEST "-I$HERE")
 gcc "${GQFLAGS[@]}" -fsanitize=address,undefined -o "$OUT/gq-host" "$HERE/gpuqti_host_test.c" -ldl -lpthread
 gcc "${GQFLAGS[@]}" -o "$OUT/gq-host-plain" "$HERE/gpuqti_host_test.c" -ldl -lpthread
 ok "host gcc 编 gq-host（ASan/UBSan，假 AHB）/ gq-host-plain"
 mkdir -p "$OUT/gqwork" "$OUT/gqwork-plain"
-( ASAN_OPTIONS=detect_leaks=0 timeout 300 "$OUT/gq-host" "$OUT/gqwork" "$HERE/tools/qti-vectors.txt" > "$OUT/gq.txt" 2> "$OUT/gq.err" ) || true
-must '^qti ok$' "$OUT/gq.txt" "gpuqti 自测通过（ASan 版：头解析 / 分类 / 计划 / 协议 / 九种假 AHB 策略 / 崩溃续跑 / 判定向量）"
+( ASAN_OPTIONS=detect_leaks=0 timeout 300 "$OUT/gq-host" "$OUT/gqwork" "$HERE/tools/qti-vectors.txt" "$HERE/tools/qti-combine-vectors.txt" > "$OUT/gq.txt" 2> "$OUT/gq.err" ) || true
+must '^qti ok$' "$OUT/gq.txt" "gpuqti 自测通过（ASan 版：头解析 / 分类 / 计划 / 协议 / selfCheck + 梯子 + 使用级别选择 + A/Q 两遍 + 合并 / 诊断，18 种假 AHB / GL 策略（含 v117 对照 NOUSE 复现） / 崩溃续跑 / 判定与合并向量）"
 [ -s "$OUT/gq.err" ] && { fail "gpuqti 自测有 stderr 输出"; head -20 "$OUT/gq.err" >&2; } || ok "gpuqti 自测无 sanitizer 报错"
-( timeout 300 "$OUT/gq-host-plain" "$OUT/gqwork-plain" "$HERE/tools/qti-vectors.txt" > "$OUT/gq-plain.txt" 2> "$OUT/gq-plain.err" ) || true
+( timeout 300 "$OUT/gq-host-plain" "$OUT/gqwork-plain" "$HERE/tools/qti-vectors.txt" "$HERE/tools/qti-combine-vectors.txt" > "$OUT/gq-plain.txt" 2> "$OUT/gq-plain.err" ) || true
 must '^qti ok$' "$OUT/gq-plain.txt" "gpuqti 自测通过（无 sanitizer 版）"
 
 if [ "$FAILED" -ne 0 ]; then echo "check-gpuprobe: 有失败项" >&2; exit 1; fi

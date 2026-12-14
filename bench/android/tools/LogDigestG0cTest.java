@@ -103,6 +103,24 @@ public final class LogDigestG0cTest {
       ok(iq > 0 && sb.indexOf("qti", iq) > 0 || sb.indexOf("QTI", iq) > 0, "QTI 块有内容");
     }
 
+    // 新版 QTI 流程（梯子 + A + Q）：摘要里有梯子 / 诊断 / 证据，原始试验行和 qti.gl.* 不进摘要，仍在预算内
+    {
+      GpuVerdict.G0c.QtiFlow ff = new GpuVerdict.G0c.QtiFlow();
+      ff.prodText = "G0 PASS qti.prod alloc=ok layout=ok pid=100\n";
+      ff.ladderText = "L c.imp B\nL c.imp E img 3000 0 - 5 x\nG0 INFO qti.gl.c.imp.v0 st=img\n";
+      ff.ladder = GpuVerdict.G0c.QtiLadder.parse(ff.ladderText, null);
+      ff.a = GpuVerdictG0cTest.allOkPass(GpuVerdict.G0c.UM_IMPORT, "");
+      List<String> fl = GpuVerdictG0cTest.fixtureWith(GpuVerdict.G0c.qtiLines(ff));
+      String sf = load(join(fl)).section(LogDigest.GPU_C_BUDGET);
+      ok(sf != null && sf.length() <= LogDigest.GPU_C_BUDGET + 400, "流程摘要长度");
+      if (sf != null) {
+        int iq = sf.indexOf("--QTI 句柄--");
+        ok(iq > 0, "有 QTI 块");
+        ok(sf.indexOf("qti.t.0") < 0 && sf.indexOf("qti.q.t.") < 0 && sf.indexOf("qti.gl.") < 0, "原始试验行 / GL 行不进摘要");
+        ok(sf.indexOf("梯子", iq) > 0 || sf.indexOf("c.imp", iq) > 0, "摘要有梯子信息：" + sf.substring(iq, Math.min(sf.length(), iq + 600)));
+      }
+    }
+
     // 清洗：非 ASCII 控制字符、== 拆开
     List<String> dirty = GpuVerdictG0cTest.fixture("G0 INFO vk.chk.e0 present=20 miss=VK_a==b\u0001\u0007,VK_c");
     String sd = load(join(dirty)).section(LogDigest.GPU_C_BUDGET);

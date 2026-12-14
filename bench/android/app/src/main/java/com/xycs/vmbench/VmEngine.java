@@ -143,7 +143,7 @@ public final class VmEngine {
   public volatile boolean gpuBusy;
   /** 正在跑的探路是不是 G0B（给界面选「约 20 秒 / 约 1 到 2 分钟」；gpuBusy 为 false 时无意义） */
   public volatile boolean gpuRunG0b;
-  /** 正在跑的探路是哪一种：0 = G0A，1 = G0B，2 = G0C（gpuRunG0b 保留，等于 gpuRunKind == 1；gpuBusy 为 false 时无意义） */
+  /** 正在跑的探路是哪一种：0 = G0A，1 = G0B，2 = G0C 全量，3 = QTI 句柄单项测试（G0C 里的 QTI 阶段单独跑，同一份代码）（gpuRunG0b 保留，等于 gpuRunKind == 1；gpuBusy 为 false 时无意义） */
   public volatile int gpuRunKind;
   /** G0B 里「同时跑内存斜坡」：默认关，只在这次运行里有效（不存盘，重开 App 就回到关），打开前要在界面上确认 */
   public volatile boolean gpuRamp;
@@ -391,6 +391,8 @@ public final class VmEngine {
   /** GPU 直通 G0C（LogDigest.GpuC）：最近一次的 G0 行；digestNow 里放在 GPU 直通探路后面（G0C 自己的文件，不和 G0A / G0B 混） */
   private final LogDigest.GpuC gpuc = new LogDigest.GpuC();
   private volatile boolean gpucLoaded;
+  /** gpuc 里现在放的原始文本（G0C 全量，可能已经并进了 QTI 单项的行）；QTI 单项跑完要在它上面换 qti.* 行 */
+  private volatile String gpucRaw = "";
   private final Object digestLock = new Object();
   /** 开机后存的那份摘要和它属于哪个虚拟机进程（digestLock 保护）：晚一点那次要换掉早的那份 */
   private File lastDigest;
@@ -3024,6 +3026,7 @@ public final class VmEngine {
       // 出错的结果（占不到位 / 预检没过）不覆盖已有的好结果
       if (r != null && !"ERROR".equals(r.gate)) {
         gpuc.set(r.raw);
+        gpucRaw = r.raw;
         gpuc.setMeta(stamp(System.currentTimeMillis()), false);
         gpucLoaded = true;
       }
@@ -3036,9 +3039,89 @@ public final class VmEngine {
     }, "gpu-probe-c").start();
   }
 
+  /**
+   * QTI 句柄单项测试（{@link GpuProbeC#runQtiOnly}）：G0C 里的 QTI 阶段单独跑（梯子 + A 遍 + Q 遍，同一份代码），通常 30 到 60 秒；
+   * 不跑 Vulkan / 帧调用 / 库 ABI。结果存 logs/gpu-g0cq-*.txt，并把摘要里 G0C 一段的 qti.* 行换成这次的。和 G0A / G0B / G0C / 虚拟机 / 各种测速互斥（{@link #gpuBlocked}）。
+   */
+  public void gpuProbeRunCQti() {
+    String blocked = gpuBlocked();
+    if (blocked != null) {
+      toast(blocked);
+      return;
+    }
+    gpuRunG0b = false;
+    gpuRunKind = 3;
+    gpuBusy = true;
+    changed();
+    final String what = "QTI 句柄单项测试";
+    post(what + "：通常 30 到 60 秒，这期间别操作、别切走");
+    new Thread(() -> {
+      GpuProbe.Result r = null;
+      try {
+        r = new GpuProbeC(ctx, deviceLine()).runQtiOnly(this::post);
+      } catch (Throwable t) {
+        post("QTI 单项测试出错：" + t);
+      }
+      gpuCSection();  // 先把最近一份存盘的结果读进来（只读一次），再并入这次的 QTI 行
+      if (r != null && !"ERROR".equals(r.gate) && GpuVerdict.G0c.qtiStageRan(r.raw)) {
+        // 只有 QTI 阶段真的跑出数据才并入；没跑（切后台 / 过热 / 没有库）就保留原来的结果，不拿 SKIP 覆盖
+        boolean hadFull = gpucRaw != null && !gpucRaw.isEmpty();
+        String oldWhen = gpuc.when();
+        boolean oldStale = gpuc.staleBuild();
+        String merged = GpuVerdict.G0c.mergeQtiOnly(gpucRaw, r.raw);
+        gpuc.set(merged);
+        gpucRaw = merged;
+        gpucLoaded = true;
+        gpuc.setMeta(qtiMetaWhen(hadFull ? oldWhen : "", System.currentTimeMillis()), oldStale || qtiOtherBuild(r.raw));
+      }
+      gpuBusy = false;
+      changed();
+      if (r != null) {
+        post("QTI 单项测试结果：" + r.gate);
+        result(what, r.summary + (r.file != null ? "\n\n日志：" + r.file.getName() : ""));
+      }
+    }, "gpu-probe-cq").start();
+  }
+
   /** 摘要里「GPU 直通 G0C」一段；这次运行里没测过就读最近一份 gpu-g0c-*.txt（14 天内，≤ 160 KB，只读一次） */
   private String gpuCSection() {
     return gpuCSection(LogDigest.GPU_C_BUDGET);
+  }
+
+  private volatile long qtiOnlyTime;
+
+  /** 全量结果的时间 + 「QTI 单项」的时间（全量时间为空就只有单项的）；已有的单项标注会先去掉 */
+  private String qtiMetaWhen(String fullWhen, long qtiTime) {
+    String base = fullWhen == null ? "" : fullWhen;
+    int i = base.indexOf("（QTI 单项");
+    if (i >= 0) base = base.substring(0, i);
+    return base.isEmpty() ? stamp(qtiTime) : base + "（QTI 单项 " + stamp(qtiTime) + "）";
+  }
+
+  private boolean qtiOtherBuild(String raw) {
+    GpuVerdict.Rec qb = GpuVerdict.parse(raw).get("dev.build");
+    String curFp = GpuVerdict.hex8(String.valueOf(Build.FINGERPRINT).hashCode());
+    return qb != null && !qb.get("fp_hash").isEmpty() && !qb.get("fp_hash").equals(curFp);
+  }
+
+  /** 最近一份 logs/gpu-g0cq-*.txt 的内容（14 天内、≤ 160 KB、比 newerThan 新）；没有返回 null。时间记在 qtiOnlyTime */
+  private String latestQtiOnly(long newerThan) {
+    try {
+      File[] fs = new File(ctx.getFilesDir(), "logs").listFiles((d, n) -> n.startsWith("gpu-g0cq-") && n.endsWith(".txt"));
+      if (fs == null || fs.length == 0) return null;
+      Arrays.sort(fs, (a, b) -> b.getName().compareTo(a.getName()));
+      File f = fs[0];
+      if (f.length() > 160 * 1024 || f.lastModified() <= newerThan || System.currentTimeMillis() - f.lastModified() >= 14L * 24 * 3600 * 1000) return null;
+      byte[] buf = new byte[(int) f.length()];
+      try (InputStream in = new java.io.FileInputStream(f)) {
+        int n = 0, k;
+        while (n < buf.length && (k = in.read(buf, n, buf.length - n)) > 0) n += k;
+      }
+      qtiOnlyTime = f.lastModified();
+      return new String(buf, StandardCharsets.UTF_8);
+    } catch (Throwable e) {
+      return null;
+    }
   }
 
   private String gpuCSection(int budget) {
@@ -3056,11 +3139,32 @@ public final class VmEngine {
               while (n < buf.length && (k = in.read(buf, n, buf.length - n)) > 0) n += k;
             }
             String txt = new String(buf, StandardCharsets.UTF_8);
-            gpuc.set(txt);
+            long when = f.lastModified();
             String curFp = GpuVerdict.hex8(String.valueOf(Build.FINGERPRINT).hashCode());
             GpuVerdict.Rec bld = GpuVerdict.parse(txt).get("dev.build");
             boolean other = bld != null && !bld.get("fp_hash").isEmpty() && !bld.get("fp_hash").equals(curFp);
-            gpuc.setMeta(stamp(f.lastModified()), other);
+            // 比这份全量更新的 QTI 单项测试（logs/gpu-g0cq-*.txt）：把它的 qti.* 行并进来
+            String q = latestQtiOnly(f.lastModified());
+            String whenStr = stamp(when);
+            if (q != null && GpuVerdict.G0c.qtiStageRan(q)) {
+              txt = GpuVerdict.G0c.mergeQtiOnly(txt, q);
+              if (qtiOtherBuild(q)) other = true;
+              whenStr = qtiMetaWhen(whenStr, qtiOnlyTime);  // 保留全量的时间，QTI 部分另标
+            }
+            gpuc.set(txt);
+            gpucRaw = txt;
+            gpuc.setMeta(whenStr, other);
+          }
+        } else {
+          // 没有全量：只有 QTI 单项的话也放进摘要（只有 QTI 一块有内容）
+          String q = latestQtiOnly(0);
+          if (q != null) {
+            String txt = GpuVerdict.G0c.mergeQtiOnly("", q);
+            String curFp = GpuVerdict.hex8(String.valueOf(Build.FINGERPRINT).hashCode());
+            GpuVerdict.Rec qb = GpuVerdict.parse(q).get("dev.build");
+            gpuc.set(txt);
+            gpucRaw = txt;
+            gpuc.setMeta(stamp(qtiOnlyTime), qb != null && !qb.get("fp_hash").isEmpty() && !qb.get("fp_hash").equals(curFp));
           }
         }
       }

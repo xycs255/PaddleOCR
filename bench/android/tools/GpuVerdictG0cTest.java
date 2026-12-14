@@ -171,18 +171,23 @@ public final class GpuVerdictG0cTest {
     ok(GpuVerdict.G0c.quotaGlobalMb(10, -1) == 180, "总内存未知 → 只用按进程");
   }
 
-  static void qtiVectors() {
-    // -Dqti.vectors=<文件> 优先；否则从当前目录往上逐级找 bench/native/tools/qti-vectors.txt（或 native/tools/…、tools/…），不写死绝对路径
+  /** -Dqti.vectors=<文件>（只对 qti-vectors.txt）优先；否则从当前目录往上逐级找 bench/native/tools/<name>（或 native/tools/…），不写死绝对路径 */
+  static File findVec(String name, String prop) {
     File f = null;
-    String prop = System.getProperty("qti.vectors", "");
-    if (!prop.isEmpty() && new File(prop).isFile()) f = new File(prop);
-    String[] rels = {"bench/native/tools/qti-vectors.txt", "native/tools/qti-vectors.txt"};
+    String pv = prop == null ? "" : System.getProperty(prop, "");
+    if (!pv.isEmpty() && new File(pv).isFile()) f = new File(pv);
+    String[] rels = {"bench/native/tools/" + name, "native/tools/" + name};
     File dir = new File(System.getProperty("user.dir", ".")).getAbsoluteFile();
     for (int up = 0; f == null && dir != null && up < 8; up++, dir = dir.getParentFile())
       for (String r : rels) {
         File c = new File(dir, r);
         if (f == null && c.isFile()) f = c;
       }
+    return f;
+  }
+
+  static void qtiVectors() {
+    File f = findVec("qti-vectors.txt", "qti.vectors");
     ok(f != null, "找不到 qti-vectors.txt");
     if (f == null) return;
     int n = 0;
@@ -192,34 +197,85 @@ public final class GpuVerdictG0cTest {
         if (s.isEmpty() || s.startsWith("#")) continue;
         String[] sides = s.split("=>");
         String[] a = sides[0].trim().split("\\s+"), b = sides[1].trim().split("\\s+");
-        ok(a.length == 18 && b.length == 5, "向量列数 " + s);
+        ok(a.length == 19 && b.length == 7, "向量列数 " + s);
         GpuVerdict.G0c.QtiIn in = new GpuVerdict.G0c.QtiIn();
-        in.prodOk = a[1].equals("1");
-        in.ctrl1 = code(a[2]);
-        in.ctrl2 = code(a[3]);
-        in.xproc = a[4].equals("1");
-        in.relPlanned = Integer.parseInt(a[5]);
-        in.relDone = Integer.parseInt(a[6]);
-        in.nPid = Integer.parseInt(a[7]);
-        in.nId = Integer.parseInt(a[8]);
-        in.rOk = Integer.parseInt(a[9]);
-        in.rStableBad = Integer.parseInt(a[10]);
-        in.rOdd = Integer.parseInt(a[11]);
-        in.rFlakyBad = Integer.parseInt(a[12]);
-        in.crash = a[13].equals("1");
-        in.gpi = grp(a[14]);
-        in.magDone = Integer.parseInt(a[15]);
-        in.magOk = Integer.parseInt(a[16]);
-        in.rejects = a[17];
+        in.useMode = a[1].equals("imp") ? GpuVerdict.G0c.UM_IMPORT : a[1].equals("lock") ? GpuVerdict.G0c.UM_LOCK : a[1].equals("gl") ? GpuVerdict.G0c.UM_GLR : 0;
+        in.prodOk = a[2].equals("1");
+        in.ctrl1 = code(a[3]);
+        in.ctrl2 = code(a[4]);
+        in.xproc = a[5].equals("1");
+        in.relPlanned = Integer.parseInt(a[6]);
+        in.relDone = Integer.parseInt(a[7]);
+        in.nPid = Integer.parseInt(a[8]);
+        in.nId = Integer.parseInt(a[9]);
+        in.rOk = Integer.parseInt(a[10]);
+        in.rStableBad = Integer.parseInt(a[11]);
+        in.rOdd = Integer.parseInt(a[12]);
+        in.rFlakyBad = Integer.parseInt(a[13]);
+        in.crash = a[14].equals("1");
+        in.gpi = grp(a[15]);
+        in.magDone = Integer.parseInt(a[16]);
+        in.magOk = Integer.parseInt(a[17]);
+        in.rejects = a[18];
         GpuVerdict.G0c.QtiOut o = GpuVerdict.G0c.qtiVerdict(in);
-        boolean same = o.verdict.equals(b[0]) && o.reason.equals(b[1]) && o.strong == b[2].equals("1") && o.crash == b[3].equals("1") && o.rejects.equals(b[4]);
-        ok(same, "向量 " + a[0] + "：期望 " + String.join(" ", b) + "，实际 " + o.verdict + " " + o.reason + " " + (o.strong ? 1 : 0) + " " + (o.crash ? 1 : 0) + " " + o.rejects);
+        boolean same = o.verdict.equals(b[0]) && o.reason.equals(b[1]) && o.strong == b[2].equals("1") && o.crash == b[3].equals("1") && o.rejects.equals(b[4])
+            && GpuVerdict.G0c.LV[o.level].equals(b[5]) && o.strength.equals(b[6]);
+        ok(same, "向量 " + a[0] + "：期望 " + String.join(" ", b) + "，实际 " + o.verdict + " " + o.reason + " " + (o.strong ? 1 : 0) + " " + (o.crash ? 1 : 0) + " " + o.rejects + " "
+            + GpuVerdict.G0c.LV[o.level] + " " + o.strength);
         n++;
       }
     } catch (Exception e) {
       ok(false, "读向量出错 " + e);
     }
-    ok(n >= 30, "向量条数 " + n);
+    ok(n >= 40, "向量条数 " + n);
+  }
+
+  static GpuVerdict.G0c.QtiOut readOut(String[] t, int at) {
+    GpuVerdict.G0c.QtiOut o = new GpuVerdict.G0c.QtiOut();
+    if (t[at].equals("ABSENT")) return null;
+    o.verdict = t[at];
+    o.reason = t[at + 1];
+    o.level = GpuVerdict.G0c.levelOf(t[at + 2]);
+    o.strength = t[at + 3];
+    o.strong = t[at + 4].equals("1");
+    o.crash = t[at + 5].equals("1");
+    o.rejects = t[at + 6];
+    return o;
+  }
+
+  /** 合并 / 诊断向量（C 的 gq_combine / gq_diag 读同一份） */
+  static void qtiCombineVectors() {
+    File f = findVec("qti-combine-vectors.txt", "qti.combine.vectors");
+    ok(f != null, "找不到 qti-combine-vectors.txt");
+    if (f == null) return;
+    int nc = 0, nd = 0;
+    try {
+      for (String ln : Files.readAllLines(f.toPath(), StandardCharsets.UTF_8)) {
+        String s = ln.trim();
+        if (s.isEmpty() || s.startsWith("#")) continue;
+        String[] t = s.split("\\s+");
+        if (t[0].equals("C")) {
+          ok(t.length == 27 && t[16].equals("=>"), "合并向量列数 " + s);
+          GpuVerdict.G0c.QtiComb c = GpuVerdict.G0c.qtiCombine(readOut(t, 2), readOut(t, 9));
+          boolean same = c.verdict.equals(t[17]) && c.reason.equals(t[18]) && c.pass.equals(t[19]) && GpuVerdict.G0c.LV[c.level].equals(t[20]) && c.strength.equals(t[21]) && c.strong == t[22].equals("1")
+              && c.crash == t[23].equals("1") && GpuVerdict.G0c.LV[c.lvlA].equals(t[24]) && GpuVerdict.G0c.LV[c.lvlQ].equals(t[25]) && c.rejects.equals(t[26]);
+          ok(same, "合并向量 " + t[1] + "：实际 " + c.verdict + " " + c.reason + " " + c.pass + " " + GpuVerdict.G0c.LV[c.level] + " " + c.strength + " " + c.strong + " " + c.crash + " "
+              + GpuVerdict.G0c.LV[c.lvlA] + " " + GpuVerdict.G0c.LV[c.lvlQ] + " " + c.rejects);
+          nc++;
+        } else if (t[0].equals("D")) {
+          int nrg = GpuVerdict.G0c.NRG;
+          ok(t.length == 2 + nrg + 1 + 2 && t[2 + nrg].equals("=>"), "诊断向量列数 " + s);
+          String[] st = new String[nrg];
+          for (int k = 0; k < nrg; k++) st[k] = t[2 + k].equals("-") ? "" : t[2 + k];
+          String[] d = GpuVerdict.G0c.qtiDiag(st);
+          ok(d[0].equals(t[3 + nrg]) && d[1].equals(t[4 + nrg]), "诊断向量 " + t[1] + "：实际 " + d[0] + " " + d[1] + "，期望 " + t[3 + nrg] + " " + t[4 + nrg]);
+          nd++;
+        } else ok(false, "未知向量行 " + s);
+      }
+    } catch (Exception e) {
+      ok(false, "读合并向量出错 " + e);
+    }
+    ok(nc >= 12 && nd >= 8, "合并 / 诊断向量条数 " + nc + " / " + nd);
   }
 
   static int code(String s) {
@@ -323,6 +379,168 @@ public final class GpuVerdictG0cTest {
     s = GpuVerdict.G0c.summarize(t, 1, 1, true, true);
     o = GpuVerdict.G0c.qtiVerdict(s.in);
     ok(o.verdict.equals("REJECTS_REWRITE") && o.crash && o.reason.equals("unsafe") && o.rejects.contains("pid"), "pid 被拒 + 崩溃：" + o.verdict + o.reason + o.rejects);
+    // 只死了一次（遍被中断，rep 2 没跑）：不是稳定拒绝；CRASH 和 TMO 都一样
+    for (int dc : new int[] {GpuVerdict.G0c.R_CRASH, GpuVerdict.G0c.R_TMO}) {
+      t = GpuVerdict.G0c.QtiTrials.parse(plan() + "B 1 1\nE 1 1 OK - 5\nB 2 1\n");
+      t.death(dc, "SIGSEGV");
+      s = GpuVerdict.G0c.summarize(t, 1, 1, true, true);
+      o = GpuVerdict.G0c.qtiVerdict(s.in);
+      ok(!o.verdict.equals("REJECTS_REWRITE") && s.in.rStableBad == 0 && s.in.rFlakyBad == 1 && !o.crash && o.reason.equals("flaky"), "单次死亡 " + dc + "（没复测）不是稳定拒绝：" + o.verdict + o.reason + o.strength);
+    }
+    // 死一次、复测 OK = flaky
+    t = GpuVerdict.G0c.QtiTrials.parse(plan() + "B 1 1\nE 1 1 OK - 5\nB 2 1\n");
+    t.death(GpuVerdict.G0c.R_CRASH, "SIGSEGV");
+    t = GpuVerdict.G0c.QtiTrials.parse(plan() + "B 1 1\nE 1 1 OK - 5\nB 2 2\nE 2 2 OK - 5\n");
+    t.applyDeath(2, 1, GpuVerdict.G0c.R_CRASH, "SIGSEGV");
+    s = GpuVerdict.G0c.summarize(t, 1, 1, true, true);
+    ok(s.in.rFlakyBad == 1 && s.in.rStableBad == 0, "死一次复测 OK = flaky");
+    // 干净的 REJ 只跑一次仍算稳定拒绝
+    t = GpuVerdict.G0c.QtiTrials.parse(plan() + "B 1 1\nE 1 1 OK - 5\nB 2 1\nE 2 1 REJ EINVAL 7\n");
+    s = GpuVerdict.G0c.summarize(t, 1, 1, true, true);
+    ok(s.in.rStableBad == 1 && !s.in.crash, "干净 REJ（rep 2 没跑）仍稳定");
+    // 本地管道失败（send_EMFILE / socketpair）的 REJ 两次也不是 mapper 拒绝
+    for (String pe : new String[] {"send_EMFILE", "socketpair"}) {
+      t = GpuVerdict.G0c.QtiTrials.parse(plan() + "B 1 1\nE 1 1 OK - 5\nB 2 1\nE 2 1 REJ " + pe + " 7\nB 2 2\nE 2 2 REJ " + pe + " 7\n");
+      s = GpuVerdict.G0c.summarize(t, 1, 1, true, true);
+      o = GpuVerdict.G0c.qtiVerdict(s.in);
+      ok(s.in.rStableBad == 0 && s.in.rFlakyBad == 1 && !o.verdict.equals("REJECTS_REWRITE"), "管道失败 " + pe + " 不算拒绝：" + o.verdict + o.reason);
+    }
+    // 对照的管道失败不是 ctrl_rejected_xproc
+    t = GpuVerdict.G0c.QtiTrials.parse(plan() + "B 1 1\nE 1 1 REJ send_EPIPE 7\n");
+    s = GpuVerdict.G0c.summarize(t, 1, 1, true, true);
+    o = GpuVerdict.G0c.qtiVerdict(s.in);
+    ok(o.reason.equals("ctrl_fail:TMO"), "对照管道失败 -> ctrl_fail:TMO：" + o.reason);
+    // 正对照只被一次性的 NOUSE 满足：不算有效（no_pos_control，不强）
+    b = new StringBuilder(plan());
+    for (int i = 1; i <= 12; i++) b.append("B ").append(i).append(" 1\nE ").append(i).append(i == 10 ? " 1 NOUSE egl 12\n" : " 1 OK - 12\n");
+    t = GpuVerdict.G0c.QtiTrials.parse(b.toString());
+    s = GpuVerdict.G0c.summarize(t, 1, 1, true, true);
+    o = GpuVerdict.G0c.qtiVerdict(s.in);
+    ok(o.verdict.equals("ACCEPTS_REWRITE") && !o.strong && o.reason.equals("no_pos_control") && s.in.magOk == s.in.magDone, "魔数只有一次性 NOUSE：no_pos_control：" + o.reason + " mag=" + s.in.magOk + "/" + s.in.magDone);
+    // 魔数只有一次性的 TMO / CRASH 也不算
+    for (int dc : new int[] {GpuVerdict.G0c.R_CRASH, GpuVerdict.G0c.R_TMO}) {
+      b = new StringBuilder(plan());
+      for (int i = 1; i <= 9; i++) b.append("B ").append(i).append(" 1\nE ").append(i).append(" 1 OK - 12\n");
+      b.append("B 10 1\n");
+      t = GpuVerdict.G0c.QtiTrials.parse(b.toString());
+      t.death(dc, "SIGSEGV");
+      t.applyDeath(11, 1, GpuVerdict.G0c.R_OK, "-");
+      t.applyDeath(12, 1, GpuVerdict.G0c.R_OK, "-");
+      s = GpuVerdict.G0c.summarize(t, 1, 1, true, true);
+      o = GpuVerdict.G0c.qtiVerdict(s.in);
+      ok(o.reason.equals("no_pos_control") && !o.strong, "魔数一次性死亡 " + dc + " 不算正对照：" + o.reason);
+    }
+  }
+
+  static GpuVerdict.G0c.QtiPass allOkPass(int mode, String meta) {
+    StringBuilder b = new StringBuilder(plan());
+    for (int i = 1; i <= 12; i++) b.append("B ").append(i).append(" 1\nE ").append(i).append(" 1 OK - 12\n");
+    GpuVerdict.G0c.QtiPass ps = new GpuVerdict.G0c.QtiPass();
+    ps.t = GpuVerdict.G0c.QtiTrials.parse(b.toString());
+    ps.run.spawns = 1;
+    ps.mode = mode;
+    ps.meta = meta;
+    return ps;
+  }
+
+  static void qtiFlow() {
+    // 梯子解析：B 没有 E = 死在里面；dead 盖上去；坏行不抛
+    String lt = "L p.self B\nL p.self E ok 0 0 - 12 -\nL c.self B\nL c.self E ok 0 0 3f3f3f3f 20 -\nL c.imp B\nL c.imp E okv1 0 0 41414141 30 -\nL c.nocl B\n"
+        + "L junk B\nL c.dma B x\nL c.lock E lock 3000 0 - 5 x\ngarbage\n";
+    GpuVerdict.G0c.QtiLadder l = GpuVerdict.G0c.QtiLadder.parse(lt, null);
+    int rSelf = GpuVerdict.G0c.rungId("p.self"), rImp = GpuVerdict.G0c.rungId("c.imp"), rNocl = GpuVerdict.G0c.rungId("c.nocl");
+    ok(l.st[rSelf].equals("ok") && l.st[rImp].equals("okv1") && l.openRung == rNocl, "梯子解析：" + l.st[rSelf] + l.st[rImp] + l.openRung);
+    ok(l.px[GpuVerdict.G0c.rungId("c.self")].equals("3f3f3f3f"), "梯子 px");
+    String[] dead = new String[GpuVerdict.G0c.NRG];
+    dead[rNocl] = "crash";
+    l = GpuVerdict.G0c.QtiLadder.parse(lt, dead);
+    ok(l.st[rNocl].equals("crash"), "死亡盖在没有 E 的级上");
+    ok(GpuVerdict.G0c.QtiLadder.parse(null, null).openRung == -1 && GpuVerdict.G0c.QtiLadder.parse("L c.imp E ok\n\0\n", null).st[rImp].isEmpty(), "梯子坏输入");
+
+    // 整个流程：梯子 + A（gl 级）+ Q（lock 级）
+    GpuVerdict.G0c.QtiFlow f = new GpuVerdict.G0c.QtiFlow();
+    f.prodText = "G0 PASS qti.prod alloc=ok layout=ok pid=100\nG0 INFO qti.prodq alloc=ok usage=0x333\n";
+    f.ladderText = lt + "G0 INFO qti.gl.open.cons egl=3000 gl=0 v=1\nG0 INFO qti.gl.c.imp.v1 st=okv1 px=41414141\n";
+    f.ladder = GpuVerdict.G0c.QtiLadder.parse(f.ladderText, dead);
+    f.ladSpawns = 3;
+    f.ladCrashes = 1;
+    f.a = allOkPass(GpuVerdict.G0c.UM_IMPORT, "");
+    f.q = allOkPass(GpuVerdict.G0c.UM_LOCK | GpuVerdict.G0c.MODE_QPLAN, "");
+    List<String> out = GpuVerdict.G0c.qtiLines(f);
+    java.util.Set<String> ids = new java.util.HashSet<>();
+    boolean dup = false, lad = false, diag = false, evid = false, av = false, qv = false, rung = false, verdict = false;
+    for (String ln : out) {
+      ok(ln.startsWith("G0 ") && ln.length() <= 200, "flow 行格式 " + ln);
+      String id = ln.split(" ")[2];
+      if (!ids.add(id)) dup = true;
+      if (id.equals("qti.lad")) lad = true;
+      if (id.equals("qti.diag")) diag = true;
+      if (id.equals("qti.evid")) evid = true;
+      if (id.equals("qti.a.verdict")) av = true;
+      if (id.equals("qti.q.verdict")) qv = true;
+      if (id.startsWith("qti.rung.")) rung = true;
+      if (id.equals("qti.verdict")) verdict = true;
+      ok(!id.startsWith("qti.q.t.") || !ln.contains(" r=OK"), "Q 遍只写非 OK 试验：" + ln);
+    }
+    ok(!dup, "行 id 不重复（parse 会合并同 id）：" + out);
+    ok(lad && diag && evid && av && qv && rung && verdict, "flow 行齐全：" + out);
+    GpuVerdict.G0c.Result r = decide(fixtureWith(out));
+    ok(r.qtiLevel != null && r.qtiStrength != null && r.qtiPass != null, "Result 有 level/strength/pass");
+    ok(r.qtiLadder, "Result 认得梯子");
+    ok(r.qtiCause != null && !r.qtiCause.isEmpty(), "Result 有 diag：" + r.qtiCause);
+
+    // A 在 import 级全 OK = 弱；Q 的 lock 级通过也不会让合并变强
+    ok(!r.qtiStrength.equals("strong"), "import/lock 级接受不能是 strong：" + r.qtiStrength);
+    ok(r.qti.equals("ACCEPTS_REWRITE") || r.qti.length() > 0, "有判决");
+
+    // 没有梯子（QTI-only 之外的旧路径）和没有 Q 都不抛
+    f.q = null;
+    f.ladder = null;
+    f.ladderText = "";
+    out = GpuVerdict.G0c.qtiLines(f);
+    ok(!out.isEmpty(), "无梯子无 Q 也有输出");
+    for (String ln : out) ok(ln.length() <= 200, "行长 " + ln);
+    ok(GpuVerdict.G0c.qtiLines((GpuVerdict.G0c.QtiFlow) null) != null, "null flow 不抛");
+  }
+
+  static void qtiOnly() {
+    GpuVerdict.G0c.QtiFlow f = new GpuVerdict.G0c.QtiFlow();
+    f.prodText = "G0 PASS qti.prod alloc=ok layout=ok pid=100\n";
+    f.a = allOkPass(GpuVerdict.G0c.UM_IMPORT, "");
+    List<String> ql = GpuVerdict.G0c.qtiLines(f);
+    List<String> body = new ArrayList<>();
+    body.add("G0 INFO g0c.preflight mem_total_mb=16000 sdk=36");
+    body.add("G0 PASS g0c.stage.qti spawns=1 crashes=0 timeouts=0 ms=900");
+    body.addAll(ql);
+    body.add("G0 INFO g0cq.run scope=qti_only ms=1000");
+    String qtxt = String.join("\n", body) + "\nG0 done checks=1 pass=1 fail=0 skip=0\n";
+    Map<String, GpuVerdict.Rec> m = GpuVerdict.parse(qtxt);
+    GpuVerdict.G0c.Result r = GpuVerdict.G0c.decide(m);
+    String sum = GpuVerdict.G0c.qtiOnlySummary(m, r, "dev");
+    ok(sum.contains("QTI 句柄单项测试") && sum.contains("QTI 句柄：") && !sum.contains("null"), "单项结果文字：" + sum);
+    ok(GpuVerdict.G0c.qtiOnlySummary(null, r, null) != null && GpuVerdict.G0c.qtiOnlySummary(new java.util.LinkedHashMap<String, GpuVerdict.Rec>(), r, "").length() > 0, "单项文字空输入不抛");
+    // 并进全量：qti.* 换成单项的，其余保留；旧的 g0c.verdict 不留
+    List<String> full = fixture("G0 INFO g0c.verdict gate=X qti=OLD");
+    String merged = GpuVerdict.G0c.mergeQtiOnly(String.join("\n", full), qtxt);
+    Map<String, GpuVerdict.Rec> mm = GpuVerdict.parse(merged);
+    ok(mm.containsKey("trace.g0c.gl") && mm.containsKey("vk.dev") && mm.containsKey("lib.abi.sum"), "全量的别的块保留");
+    ok(!mm.containsKey("g0c.verdict") && mm.containsKey("qti.a.verdict") && mm.containsKey("g0cq.run"), "qti 行换成单项的");
+    ok(mm.get("qti.verdict").get("reason").length() > 0 && !mm.get("qti.verdict").get("verdict").equals("ACCEPTS_REWRITE") || mm.get("qti.verdict").get("level").equals("import"), "合并后的 qti.verdict 是单项的：" + mm.get("qti.verdict"));
+    GpuVerdict.G0c.Result rm = GpuVerdict.G0c.decide(mm);
+    ok(!rm.abi.equals("SKIP") || rm.abi.equals("OK"), "合并后别的块照常判");
+    ok(GpuVerdict.G0c.mergeQtiOnly("G0 PASS x.y a=1\n", "").equals("G0 PASS x.y a=1\n") && GpuVerdict.G0c.mergeQtiOnly(null, null).isEmpty(), "空单项原样返回");
+    ok(!GpuVerdict.G0c.mergeQtiOnly("", qtxt).isEmpty() && GpuVerdict.G0c.mergeQtiOnly("", qtxt).contains("qti.verdict"), "没有全量只有单项");
+    // 单项被跳过（只有 SKIP 阶段行、没有 qti.prod / qti.a.verdict）：不覆盖已有的好结果
+    String skipped = "G0 INFO g0c.preflight sdk=36\nG0 SKIP g0c.stage.qti reason=thermal\nG0 done checks=1 pass=0 fail=0 skip=1\n";
+    ok(!GpuVerdict.G0c.qtiStageRan(skipped) && GpuVerdict.G0c.qtiStageRan(qtxt), "qtiStageRan 区分跑了 / 没跑");
+    String keep = String.join("\n", full);
+    ok(GpuVerdict.G0c.mergeQtiOnly(keep, skipped).equals(keep), "跳过的单项不替换全量里的 qti 行");
+  }
+
+  static List<String> fixtureWith(List<String> qtiLines) {
+    List<String> l = fixture("-qti.verdict");
+    l.addAll(l.size() - 1, qtiLines);
+    return l;
   }
 
   static void qtiLines() {
@@ -370,7 +588,9 @@ public final class GpuVerdictG0cTest {
     out = GpuVerdict.G0c.qtiLines(prod2, "", t, run);
     boolean postFail = false, postLine = false;
     for (String l : out) {
-      if (l.contains(" qti.verdict ") && l.contains("reason=post_alloc_failed") && !l.contains("ACCEPTS_REWRITE")) postFail = true;
+      // 本例带崩溃，合并后 reason 为 unsafe；post_alloc_failed 留在 A 轮自己的判决行里
+      if (l.contains(" qti.a.verdict ") && l.contains("reason=post_alloc_failed") && !l.contains("ACCEPTS_REWRITE")) postFail = true;
+      if (l.contains(" qti.verdict ") && l.contains("ACCEPTS_REWRITE")) postFail = false;
       if (l.startsWith("G0 FAIL qti.post ") && l.contains("alloc=fail")) postLine = true;
     }
     ok(postFail && postLine, "post 失败：" + out);
@@ -459,8 +679,11 @@ public final class GpuVerdictG0cTest {
     states();
     quota();
     qtiVectors();
+    qtiCombineVectors();
     trials();
     qtiLines();
+    qtiFlow();
+    qtiOnly();
     robust();
     regression();
     System.out.println("GpuVerdictG0cTest: " + pass + " 通过，" + fail + " 失败");
