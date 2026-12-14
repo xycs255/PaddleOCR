@@ -112,21 +112,23 @@ __asm__(".text\n"
 #define GT_SLOTS 192
 #define GT_HB 168       /* 对数直方图桶数：每 2 倍 4 个子桶，最大约 2^42 ns */
 #define GT_MAXF 4       /* 已知 cmd 的跟踪字段数 */
-#define GT_RING 16384
+#ifndef GT_RING
+#define GT_RING 65536 /* G0C 一次要记 ~2 万+事件（2 API x 120 帧）；G0B 远小于它。bss 2 MB，按需才真正占内存 */
+#endif
 #define GT_MAXFD 4096
 #define GT_NOPEN 32
 #define GT_NTID 64
 #define GT_NAPP 8
 #define GT_CALIB_MAX 2048
 #define GT_ITERS 40
-#define GT_NPH 8
+#define GT_NPH 12 /* G0B 只用前 8 个（trace.phase.* 只输出 n>0 的阶段）；8..11 给 G0C */
 #define GT_BLOCK_NS 1000000ULL
 
 enum { GC_UNK = 0, GC_KGSL, GC_DMABUF, GC_SYNC, GC_DMAHEAP, GC_ION, GC_BINDER, GC_SYS, GC_PROC, GC_OTHER, GC_N };
 static const char *const GT_CLS_NAME[GC_N] = { "unknown", "kgsl", "dmabuf", "sync", "dmaheap", "ion", "binder", "sys", "proc", "other" };
 
-enum { PH_SETUP = 0, PH_GL_FIRST, PH_GL_ITER, PH_VK_FIRST, PH_VK_ITER, PH_VK_TL, PH_AHB_CPU, PH_AHB_GPU };
-static const char *const GT_PH_NAME[GT_NPH] = { "setup", "gl_first", "gl_iter", "vk_first", "vk_iter", "vk_timeline", "ahb_cpu", "ahb_gpu" };
+enum { PH_SETUP = 0, PH_GL_FIRST, PH_GL_ITER, PH_VK_FIRST, PH_VK_ITER, PH_VK_TL, PH_AHB_CPU, PH_AHB_GPU, PH_VK_AHB, PH_G0C_GL_SETUP, PH_G0C_GL, PH_G0C_VK_SETUP };
+static const char *const GT_PH_NAME[GT_NPH] = { "setup", "gl_first", "gl_iter", "vk_first", "vk_iter", "vk_timeline", "ahb_cpu", "ahb_gpu", "vk_ahb", "g0c_gl_setup", "g0c_gl", "g0c_vk_setup" };
 
 /* 被陷入的系统调用号（BPF 与处理函数共用） */
 #define GT_NR_IOCTL __NR_ioctl
@@ -628,23 +630,25 @@ static void gt_slot_err(struct gt_slot *s, int e)
 	}
 }
 
-static void gt_note_tid(uint32_t tid)
+/* 线程槽位（0..GT_NTID-1，第一次见到时占；满了 -1）。G0C 的每帧线程位图用它 */
+static int gt_tid_slot(uint32_t tid)
 {
 	uint32_t i;
 	for (i = 0; i < GT_NTID; i++) {
 		uint32_t cur = __atomic_load_n(&g_gt.tids[i], __ATOMIC_RELAXED);
 		if (cur == tid)
-			return;
+			return (int)i;
 		if (cur == 0) {
 			uint32_t exp = 0;
 			if (__atomic_compare_exchange_n(&g_gt.tids[i], &exp, tid, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
 				GT_ATOMIC_ADD(&g_gt.ntid, 1);
-				return;
+				return (int)i;
 			}
 			if (exp == tid)
-				return;
+				return (int)i;
 		}
 	}
+	return -1;
 }
 
 static void gt_note_app(long nr)
@@ -732,6 +736,520 @@ static void gt_note_ptr(uint64_t v)
 static inline int gt_cls_gpu(int cls)
 {
 	return cls == GC_KGSL || cls == GC_DMABUF || cls == GC_SYNC || cls == GC_DMAHEAP || cls == GC_ION;
+}
+
+/* ------------------------------------------------------------------ */
+/* G0C：每帧矩阵 / BO 跟踪 / 上下文·同步计数（只在 gt_gc_enable() 之后才累加；G0B 路径完全不碰）              */
+/* ------------------------------------------------------------------ */
+#define GT_FR_API 136   /* 每个 API 的帧槽：sync 0..63、pipe 64..127、setup 128 */
+#define GT_FRAMES_MAX (2 * GT_FR_API)
+#define GT_FR_NSYNC 64
+#define GT_KNR 128      /* kgsl nr 0x00..0x7f */
+#define GT_BO_TAB 8192
+#define GT_BO_SIZES 4096
+#define GT_NFLAGS 8
+#define GT_NCTXF 4
+#define GT_MEMCAP_MB 192
+#define GT_NAPI 2       /* 0 = GL，1 = Vulkan */
+
+/* 6.6 kgsl 命令号（全部来自 GT_KNOWN / scratchpad/gpu/uapi66/kgsl66.h；结构偏移见 gt_gc_kgsl） */
+#define GT_CMD_GPUOBJ_ALLOC 0xc0300945u
+#define GT_CMD_GPUOBJ_FREE 0x40200946u
+#define GT_CMD_GPUOBJ_INFO 0xc0300947u
+#define GT_CMD_GPUMEM_ALLOC_ID 0xc0300934u
+#define GT_CMD_GPUMEM_FREE_ID 0xc0080935u
+#define GT_CMD_DRAWCTXT_CREATE 0xc0080913u
+#define GT_CMD_DRAWCTXT_DESTROY 0x40040914u
+#define GT_CMD_SYNCSOURCE_CREATE 0xc0100940u
+#define GT_CMD_TIMELINE_CREATE 0xc0100958u
+#define GT_CMD_TIMELINE_WAIT 0x40280959u
+#define GT_CMD_TIMESTAMP_EVENT 0xc0200933u
+#define GT_CMD_WAITTIMESTAMP 0x400c0907u
+#define GT_CMD_PERF_GET 0xc0140938u
+#define GT_CMD_PERF_PUT 0x40100939u
+
+/* 本地镜像结构：偏移 / 大小固定到 6.6 头（_Static_assert 保证没写错） */
+struct gt_k_gpuobj_alloc {
+	uint64_t size, flags, va_len, mmapsize;
+	uint32_t id, metadata_len;
+	uint64_t metadata;
+};
+struct gt_k_gpuobj_info {
+	uint64_t gpuaddr, flags, size, va_len, va_addr;
+	uint32_t id, pad;
+};
+struct gt_k_gpuobj_import {
+	uint64_t priv, priv_len, flags;
+	uint32_t type, id;
+};
+struct gt_k_gpuobj_free {
+	uint64_t flags, priv;
+	uint32_t id, type, len, pad;
+};
+struct gt_k_gpumem_alloc_id {
+	uint32_t id, flags;
+	uint64_t size, mmapsize, gpuaddr, pad[2];
+};
+struct gt_k_gpu_command {
+	uint64_t flags, cmdlist;
+	uint32_t cmdsize, numcmds;
+	uint64_t objlist;
+	uint32_t objsize, numobjs;
+	uint64_t synclist;
+	uint32_t syncsize, numsyncs, context_id, timestamp;
+};
+_Static_assert(sizeof(struct gt_k_gpuobj_alloc) == 48 && offsetof(struct gt_k_gpuobj_alloc, id) == 32, "kgsl_gpuobj_alloc");
+_Static_assert(offsetof(struct gt_k_gpuobj_info, size) == 16 && offsetof(struct gt_k_gpuobj_info, id) == 40, "kgsl_gpuobj_info");
+_Static_assert(offsetof(struct gt_k_gpuobj_import, type) == 24 && offsetof(struct gt_k_gpuobj_import, id) == 28, "kgsl_gpuobj_import");
+_Static_assert(offsetof(struct gt_k_gpuobj_free, id) == 16, "kgsl_gpuobj_free");
+_Static_assert(sizeof(struct gt_k_gpumem_alloc_id) == 48 && offsetof(struct gt_k_gpumem_alloc_id, size) == 8, "kgsl_gpumem_alloc_id");
+_Static_assert(sizeof(struct gt_k_gpu_command) == 64 && offsetof(struct gt_k_gpu_command, numcmds) == 20 && offsetof(struct gt_k_gpu_command, numobjs) == 36 &&
+		       offsetof(struct gt_k_gpu_command, numsyncs) == 52,
+	       "kgsl_gpu_command");
+
+struct gt_frame {
+	uint16_t nr[GT_KNR];            /* 每个 kgsl nr 的次数 */
+	uint32_t nk, nmm, nmu, nd, ns, nhp, nio, np, nb;
+	uint32_t bo_alloc, bo_import, bo_free, bo_info;
+	uint64_t bo_alloc_bytes;
+	uint64_t tid_mask;              /* 本窗口里见过的线程槽位位图（槽位 = gt_tid_slot） */
+	uint32_t ms10;                  /* 窗口墙钟，0.1 ms */
+	uint64_t t0;
+	uint8_t used, set, api;         /* set: 0 sync 1 pipe 2 setup */
+};
+
+struct gt_bo {
+	uint32_t id;      /* 0 = 空 */
+	uint32_t st;      /* bit0 活 bit1 已释放 bit2 导入；bit8.. = api+1 */
+	uint64_t size;
+};
+
+struct gt_apist {
+	uint32_t bo_alloc, bo_import, bo_free, bo_info, alloc_fail;
+	int64_t live_n, live_bytes, live_max_n, live_max_bytes, live_end_n, live_end_bytes;
+	int64_t imp_live, imp_live_max;
+	uint64_t total_bytes, max_size;
+	uint32_t bucket[5];             /* <=4K <=64K <=1M <=16M >16M */
+	uint32_t nsz;
+	uint32_t sz_kb[GT_BO_SIZES];
+	uint64_t flag_v[GT_NFLAGS];
+	volatile uint32_t flag_st[GT_NFLAGS]; /* 0 空 2 占用中 1 就绪 */
+	uint32_t flag_n[GT_NFLAGS], flag_distinct;
+	uint32_t ctx_create, ctx_destroy, ctx_live_max, ctx_nflags;
+	int32_t ctx_live;
+	uint32_t ctx_flags[GT_NCTXF];
+	uint32_t syncsrc, tl_create, tl_wait, fence_out, ts_event, gpucmd, gpucmd_try;
+	uint32_t numcmds_max, numobjs_max, numsyncs_max;
+	uint32_t waitts;
+	uint64_t waitts_max_ns;
+	uint32_t perf_get, perf_put, perf_err;
+};
+
+struct gt_gc {
+	volatile int on;
+	volatile int api;     /* -1 = 不在任何 API 阶段 */
+	volatile int fr_cur;  /* -1 = 窗口外 */
+	volatile int mem_cap;
+	uint32_t fr_overflow;
+	uint32_t outside, outside_gpu;
+	uint32_t bo_overflow, free_unknown;
+	struct gt_frame fr[GT_FRAMES_MAX];
+	struct gt_bo bo[GT_BO_TAB];
+	struct gt_apist ap[GT_NAPI];
+};
+static struct gt_gc g_gc;
+
+static void gt_gc_enable(void)
+{
+	g_gc.fr_cur = -1;
+	g_gc.api = -1;
+	__atomic_store_n(&g_gc.on, 1, __ATOMIC_RELEASE);
+}
+
+static int gt_fr_slot(int api, int set, int idx)
+{
+	if (api < 0 || api >= GT_NAPI)
+		return -1;
+	if (set == 2)
+		return api * GT_FR_API + 128;
+	if (set < 0 || set > 1 || idx < 0 || idx >= GT_FR_NSYNC)
+		return -1;
+	return api * GT_FR_API + set * GT_FR_NSYNC + idx;
+}
+
+/* 工作线程调用（不在处理函数里） */
+static void gt_frame_end(void)
+{
+	int cur = __atomic_exchange_n(&g_gc.fr_cur, -1, __ATOMIC_ACQ_REL);
+	if (cur >= 0 && cur < GT_FRAMES_MAX) {
+		struct gt_frame *f = &g_gc.fr[cur];
+		f->ms10 = (uint32_t)((gt_now_ns() - f->t0) / 100000ULL);
+	}
+}
+static void gt_frame_begin(int api, int set, int idx)
+{
+	int slot;
+	struct gt_frame *f;
+	gt_frame_end();
+	slot = gt_fr_slot(api, set, idx);
+	if (slot < 0 || g_gc.fr[slot].used) {
+		g_gc.fr_overflow++;
+		return;
+	}
+	f = &g_gc.fr[slot];
+	f->used = 1;
+	f->set = (uint8_t)set;
+	f->api = (uint8_t)api;
+	f->t0 = gt_now_ns();
+	__atomic_store_n(&g_gc.fr_cur, slot, __ATOMIC_RELEASE);
+}
+static void gt_gc_api_begin(int api)
+{
+	__atomic_store_n(&g_gc.api, api, __ATOMIC_RELEASE);
+}
+static void gt_gc_api_end(int api)
+{
+	gt_frame_end();
+	if (api >= 0 && api < GT_NAPI) {
+		g_gc.ap[api].live_end_n = __atomic_load_n(&g_gc.ap[api].live_n, __ATOMIC_RELAXED);
+		g_gc.ap[api].live_end_bytes = __atomic_load_n(&g_gc.ap[api].live_bytes, __ATOMIC_RELAXED);
+	}
+	__atomic_store_n(&g_gc.api, -1, __ATOMIC_RELEASE);
+}
+
+static struct gt_bo *gt_bo_find(uint32_t id, int create)
+{
+	uint32_t h = (id * 2654435761u) >> 19, i;
+	for (i = 0; i < GT_BO_TAB; i++) {
+		struct gt_bo *e = &g_gc.bo[(h + i) & (GT_BO_TAB - 1)];
+		uint32_t k = __atomic_load_n(&e->id, __ATOMIC_ACQUIRE);
+		if (k == id)
+			return e;
+		if (k == 0) {
+			uint32_t exp = 0;
+			if (!create)
+				return NULL;
+			if (__atomic_compare_exchange_n(&e->id, &exp, id, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || exp == id)
+				return e;
+		}
+	}
+	GT_ATOMIC_ADD(&g_gc.bo_overflow, 1);
+	return NULL;
+}
+
+static void gt_gc_max_s64(int64_t *p, int64_t v)
+{
+	gt_max64s(p, v);
+}
+
+static void gt_gc_flags_note(struct gt_apist *S, uint64_t v)
+{
+	uint32_t i;
+	int pass;
+	for (pass = 0; pass < 2; pass++) {
+		for (i = 0; i < GT_NFLAGS; i++) {
+			uint32_t st = __atomic_load_n(&S->flag_st[i], __ATOMIC_ACQUIRE);
+			if (st == 1 && S->flag_v[i] == v) {
+				GT_ATOMIC_ADD(&S->flag_n[i], 1);
+				return;
+			}
+			if (st == 0) {
+				uint32_t exp = 0;
+				if (__atomic_compare_exchange_n(&S->flag_st[i], &exp, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					S->flag_v[i] = v;
+					GT_ATOMIC_ADD(&S->flag_distinct, 1);
+					GT_ATOMIC_ADD(&S->flag_n[i], 1);
+					__atomic_store_n(&S->flag_st[i], 1, __ATOMIC_RELEASE);
+					return;
+				}
+			}
+		}
+	}
+	GT_ATOMIC_ADD(&S->flag_distinct, 0); /* 表满：flag_distinct 停在 GT_NFLAGS（格式化时写 >=8） */
+}
+
+static void gt_gc_bo_alloc(struct gt_apist *S, int api, struct gt_frame *f, uint32_t id, uint64_t size, uint64_t flags)
+{
+	struct gt_bo *e = id ? gt_bo_find(id, 1) : NULL;
+	int64_t ln, lb;
+	uint32_t bi, si;
+	GT_ATOMIC_ADD(&S->bo_alloc, 1);
+	GT_ATOMIC_ADD(&S->total_bytes, size);
+	gt_max64(&S->max_size, size);
+	bi = size <= 4096 ? 0 : size <= 65536 ? 1 : size <= (1u << 20) ? 2 : size <= (16u << 20) ? 3 : 4;
+	GT_ATOMIC_ADD(&S->bucket[bi], 1);
+	si = GT_ATOMIC_ADD(&S->nsz, 1);
+	if (si < GT_BO_SIZES) {
+		uint64_t kb = (size + 1023) / 1024;
+		S->sz_kb[si] = kb > 0xffffffffULL ? 0xffffffffu : (uint32_t)kb;
+	}
+	gt_gc_flags_note(S, flags);
+	if (f) {
+		GT_ATOMIC_ADD(&f->bo_alloc, 1);
+		GT_ATOMIC_ADD(&f->bo_alloc_bytes, size);
+	}
+	if (e) {
+		uint32_t old = __atomic_exchange_n(&e->st, 1u | ((uint32_t)(api + 1) << 8), __ATOMIC_ACQ_REL);
+		uint64_t osz = e->size;
+		e->size = size;
+		if (old & 1u) { /* 同 id 又 alloc 了一次（漏了 free）：先扣旧的 */
+			struct gt_apist *O = &g_gc.ap[((old >> 8) & 0xff) ? (int)((old >> 8) & 0xff) - 1 : api];
+			if (old & 4u) {
+				__atomic_fetch_sub(&O->imp_live, 1, __ATOMIC_RELAXED);
+			} else {
+				__atomic_fetch_sub(&O->live_n, 1, __ATOMIC_RELAXED);
+				__atomic_fetch_sub(&O->live_bytes, (int64_t)osz, __ATOMIC_RELAXED);
+			}
+		}
+	}
+	ln = __atomic_add_fetch(&S->live_n, 1, __ATOMIC_RELAXED);
+	lb = __atomic_add_fetch(&S->live_bytes, (int64_t)size, __ATOMIC_RELAXED);
+	gt_gc_max_s64(&S->live_max_n, ln);
+	gt_gc_max_s64(&S->live_max_bytes, lb);
+	if (lb > (int64_t)GT_MEMCAP_MB * 1024 * 1024)
+		__atomic_store_n(&g_gc.mem_cap, 1, __ATOMIC_RELAXED);
+}
+
+static void gt_gc_bo_free(struct gt_apist *S, struct gt_frame *f, uint32_t id)
+{
+	struct gt_bo *e = id ? gt_bo_find(id, 0) : NULL;
+	GT_ATOMIC_ADD(&S->bo_free, 1);
+	if (f)
+		GT_ATOMIC_ADD(&f->bo_free, 1);
+	if (e) {
+		uint32_t old = __atomic_load_n(&e->st, __ATOMIC_ACQUIRE);
+		if ((old & 1u) && __atomic_compare_exchange_n(&e->st, &old, (old & ~1u) | 2u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			struct gt_apist *O = &g_gc.ap[((old >> 8) & 0xff) ? (int)((old >> 8) & 0xff) - 1 : 0];
+			if (old & 4u) {
+				__atomic_fetch_sub(&O->imp_live, 1, __ATOMIC_RELAXED);
+			} else {
+				__atomic_fetch_sub(&O->live_n, 1, __ATOMIC_RELAXED);
+				__atomic_fetch_sub(&O->live_bytes, (int64_t)e->size, __ATOMIC_RELAXED);
+			}
+			return;
+		}
+	}
+	GT_ATOMIC_ADD(&g_gc.free_unknown, 1);
+}
+
+/* kgsl ioctl 的细节：BO / 上下文 / 同步计数。读用户结构一律在内核接受之后（ret >= 0），坏指针只会 EFAULT 而不会崩 */
+static void gt_gc_kgsl(struct gt_apist *S, struct gt_frame *f, int api, const long *a, long ret, uint32_t cmd, uint64_t svc)
+{
+	const uint8_t *arg = (const uint8_t *)a[2];
+	unsigned sz = gt_ioc_size(cmd);
+	int ok = ret >= 0 && arg && gt_ioc_dir(cmd);
+	const struct gt_known *k;
+	if (!S)
+		return;
+	switch (cmd) {
+	case GT_CMD_GPUOBJ_ALLOC:
+		if (ok && sz >= 40) {
+			struct gt_k_gpuobj_alloc q;
+			memset(&q, 0, sizeof(q));
+			memcpy(&q, arg, sizeof(q) < sz ? sizeof(q) : sz);
+			gt_gc_bo_alloc(S, api, f, q.id, q.size, q.flags);
+		} else if (ret < 0) {
+			GT_ATOMIC_ADD(&S->alloc_fail, 1);
+		}
+		break;
+	case GT_CMD_GPUMEM_ALLOC_ID:
+		if (ok && sz >= 16) {
+			struct gt_k_gpumem_alloc_id q;
+			memset(&q, 0, sizeof(q));
+			memcpy(&q, arg, sizeof(q) < sz ? sizeof(q) : sz);
+			gt_gc_bo_alloc(S, api, f, q.id, q.size, q.flags);
+		} else if (ret < 0) {
+			GT_ATOMIC_ADD(&S->alloc_fail, 1);
+		}
+		break;
+	case GT_CMD_GPUOBJ_IMPORT:
+		if (ok && sz >= 32) {
+			struct gt_k_gpuobj_import q;
+			struct gt_bo *e;
+			memset(&q, 0, sizeof(q));
+			memcpy(&q, arg, sizeof(q) < sz ? sizeof(q) : sz);
+			GT_ATOMIC_ADD(&S->bo_import, 1);
+			if (f)
+				GT_ATOMIC_ADD(&f->bo_import, 1);
+			e = q.id ? gt_bo_find(q.id, 1) : NULL;
+			if (e) {
+				e->size = 0;
+				__atomic_store_n(&e->st, 1u | 4u | ((uint32_t)(api + 1) << 8), __ATOMIC_RELEASE);
+			}
+			gt_gc_max_s64(&S->imp_live_max, __atomic_add_fetch(&S->imp_live, 1, __ATOMIC_RELAXED));
+		}
+		break;
+	case GT_CMD_GPUOBJ_INFO:
+		if (ok && sz >= 44) {
+			struct gt_k_gpuobj_info q;
+			struct gt_bo *e;
+			memset(&q, 0, sizeof(q));
+			memcpy(&q, arg, sizeof(q) < sz ? sizeof(q) : sz);
+			GT_ATOMIC_ADD(&S->bo_info, 1);
+			if (f)
+				GT_ATOMIC_ADD(&f->bo_info, 1);
+			e = q.id ? gt_bo_find(q.id, 0) : NULL;
+			if (e && e->size == 0)
+				e->size = q.size;
+		}
+		break;
+	case GT_CMD_GPUOBJ_FREE:
+		if (ok && sz >= 20) {
+			struct gt_k_gpuobj_free q;
+			memset(&q, 0, sizeof(q));
+			memcpy(&q, arg, sizeof(q) < sz ? sizeof(q) : sz);
+			gt_gc_bo_free(S, f, q.id);
+		}
+		break;
+	case GT_CMD_GPUMEM_FREE_ID:
+		if (ok && sz >= 4) {
+			uint32_t id;
+			memcpy(&id, arg, 4);
+			gt_gc_bo_free(S, f, id);
+		}
+		break;
+	case GT_CMD_DRAWCTXT_CREATE:
+		if (ok && sz >= 8) {
+			uint32_t fl, i, nf;
+			int32_t live;
+			memcpy(&fl, arg, 4);
+			GT_ATOMIC_ADD(&S->ctx_create, 1);
+			live = __atomic_add_fetch(&S->ctx_live, 1, __ATOMIC_RELAXED);
+			{
+				uint32_t cur = __atomic_load_n(&S->ctx_live_max, __ATOMIC_RELAXED);
+				while ((uint32_t)live > cur && !__atomic_compare_exchange_n(&S->ctx_live_max, &cur, (uint32_t)live, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+					;
+			}
+			nf = __atomic_load_n(&S->ctx_nflags, __ATOMIC_RELAXED);
+			for (i = 0; i < nf && i < GT_NCTXF; i++)
+				if (S->ctx_flags[i] == fl)
+					break;
+			if (i == nf && nf < GT_NCTXF) {
+				uint32_t idx = GT_ATOMIC_ADD(&S->ctx_nflags, 1);
+				if (idx < GT_NCTXF)
+					S->ctx_flags[idx] = fl;
+			}
+		}
+		break;
+	case GT_CMD_DRAWCTXT_DESTROY:
+		if (ret >= 0) {
+			GT_ATOMIC_ADD(&S->ctx_destroy, 1);
+			__atomic_fetch_sub(&S->ctx_live, 1, __ATOMIC_RELAXED);
+		}
+		break;
+	case GT_CMD_SYNCSOURCE_CREATE:
+		GT_ATOMIC_ADD(&S->syncsrc, 1);
+		break;
+	case GT_CMD_TIMELINE_CREATE:
+		GT_ATOMIC_ADD(&S->tl_create, 1);
+		break;
+	case GT_CMD_TIMELINE_WAIT:
+		GT_ATOMIC_ADD(&S->tl_wait, 1);
+		break;
+	case GT_CMD_TIMESTAMP_EVENT:
+		GT_ATOMIC_ADD(&S->ts_event, 1);
+		break;
+	case GT_CMD_WAITTIMESTAMP:
+		GT_ATOMIC_ADD(&S->waitts, 1);
+		gt_max64(&S->waitts_max_ns, svc);
+		break;
+	case GT_CMD_PERF_GET:
+		GT_ATOMIC_ADD(&S->perf_get, 1);
+		if (ret < 0)
+			GT_ATOMIC_ADD(&S->perf_err, 1);
+		break;
+	case GT_CMD_PERF_PUT:
+		GT_ATOMIC_ADD(&S->perf_put, 1);
+		if (ret < 0)
+			GT_ATOMIC_ADD(&S->perf_err, 1);
+		break;
+	case GT_CMD_GPU_COMMAND:
+		GT_ATOMIC_ADD(&S->gpucmd_try, 1);
+		if (ok && sz >= 56) {
+			struct gt_k_gpu_command q;
+			uint32_t cur;
+			memset(&q, 0, sizeof(q));
+			memcpy(&q, arg, sizeof(q) < sz ? sizeof(q) : sz);
+			GT_ATOMIC_ADD(&S->gpucmd, 1);
+#define GT_GC_MAX32(fld, v) \
+	cur = __atomic_load_n(&S->fld, __ATOMIC_RELAXED); \
+	while ((v) > cur && !__atomic_compare_exchange_n(&S->fld, &cur, (v), 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) \
+		;
+			GT_GC_MAX32(numcmds_max, q.numcmds)
+			GT_GC_MAX32(numobjs_max, q.numobjs)
+			GT_GC_MAX32(numsyncs_max, q.numsyncs)
+#undef GT_GC_MAX32
+		}
+		break;
+	default:
+		break;
+	}
+	k = gt_known_find(cmd);
+	if (k && ret >= 0 && k->fdout >= 0 && k->fdcls == GC_SYNC)
+		GT_ATOMIC_ADD(&S->fence_out, 1);
+}
+
+/* 被陷入调用记录之后调用（处理函数里；只有原子操作和 memcpy） */
+static void gt_gc_hook(long nr, long *a, long ret, int cls, uint64_t svc, int tslot)
+{
+	int cur, ap, counted = 0, kgsl_ev = 0;
+	struct gt_frame *f;
+	struct gt_apist *S;
+	if (!__atomic_load_n(&g_gc.on, __ATOMIC_ACQUIRE))
+		return;
+	cur = __atomic_load_n(&g_gc.fr_cur, __ATOMIC_ACQUIRE);
+	ap = __atomic_load_n(&g_gc.api, __ATOMIC_ACQUIRE);
+	f = (cur >= 0 && cur < GT_FRAMES_MAX) ? &g_gc.fr[cur] : NULL;
+	S = (ap >= 0 && ap < GT_NAPI) ? &g_gc.ap[ap] : NULL;
+	if (f && tslot >= 0 && tslot < 64)
+		__atomic_fetch_or(&f->tid_mask, 1ULL << tslot, __ATOMIC_RELAXED);
+	if (nr == GT_NR_IOCTL) {
+		uint32_t cmd = (uint32_t)a[1];
+		if (cls == GC_KGSL) {
+			counted = kgsl_ev = 1;
+			if (f) {
+				GT_ATOMIC_ADD(&f->nk, 1);
+				if (gt_ioc_type(cmd) == 0x09 && gt_ioc_nr(cmd) < GT_KNR)
+					__atomic_fetch_add(&f->nr[gt_ioc_nr(cmd)], 1, __ATOMIC_RELAXED);
+			}
+			gt_gc_kgsl(S, f, ap, a, ret, cmd, svc);
+		} else if (cls == GC_DMABUF) {
+			counted = 1;
+			if (f)
+				GT_ATOMIC_ADD(&f->nd, 1);
+		} else if (cls == GC_SYNC) {
+			counted = 1;
+			if (f)
+				GT_ATOMIC_ADD(&f->ns, 1);
+		} else if (cls == GC_DMAHEAP) {
+			counted = 1;
+			if (f)
+				GT_ATOMIC_ADD(&f->nhp, 1);
+		} else if (cls == GC_ION) {
+			counted = 1;
+			if (f)
+				GT_ATOMIC_ADD(&f->nio, 1);
+		} else if (cls == GC_BINDER) {
+			if (f)
+				GT_ATOMIC_ADD(&f->nb, 1);
+		}
+	} else if (nr == GT_NR_MMAP && cls == GC_KGSL) {
+		counted = kgsl_ev = 1;
+		if (f)
+			GT_ATOMIC_ADD(&f->nmm, 1);
+	} else if (nr == GT_NR_MUNMAP) { /* 只陷入起址在 kgsl SVM 窗口内的 munmap */
+		counted = kgsl_ev = 1;
+		if (f)
+			GT_ATOMIC_ADD(&f->nmu, 1);
+	} else if (nr == GT_NR_PPOLL && gt_cls_gpu(cls)) {
+		if (f)
+			GT_ATOMIC_ADD(&f->np, 1);
+	}
+	if (counted && !f) {
+		GT_ATOMIC_ADD(&g_gc.outside, 1);
+		if (kgsl_ev)
+			GT_ATOMIC_ADD(&g_gc.outside_gpu, 1);
+	}
 }
 
 static void gt_record_ioctl(long *a, long ret, int cls, uint64_t svc)
@@ -904,8 +1422,9 @@ static void gt_record(long nr, long *a, long ret, int pre_cls, uint64_t svc, uin
 	uint32_t cmd = 0;
 	struct gt_ev *ev;
 	uint32_t ri, tid = gt_tid();
+	int tslot;
 	GT_ATOMIC_ADD(&g_gt.ctr_total, 1);
-	gt_note_tid(tid);
+	tslot = gt_tid_slot(tid);
 	if (nr == GT_NR_OPENAT) {
 		const char *p = (const char *)a[1];
 		cls = GC_OTHER;
@@ -972,6 +1491,7 @@ static void gt_record(long nr, long *a, long ret, int pre_cls, uint64_t svc, uin
 		else if (ret == -EAGAIN)
 			GT_ATOMIC_ADD(&g_gt.blk_eagain, 1);
 	}
+	gt_gc_hook(nr, a, ret, cls, svc, tslot);
 	ri = GT_ATOMIC_ADD(&g_gt.ring_n, 1);
 	if (ri >= GT_RING) {
 		GT_ATOMIC_ADD(&g_gt.ev_dropped, 1);
@@ -1284,6 +1804,8 @@ struct gt_out {
 	char *buf;
 	size_t cap, len;
 	int lines, dropped;
+	int max_lines;     /* 0 = GT_OUT_MAXLINES（G0B 默认，行为不变） */
+	size_t max_bytes;  /* 0 = GT_OUT_MAXBYTES */
 };
 
 static void gt_emit(struct gt_out *o, const char *st, const char *id, const char *fmt, ...)
@@ -1314,7 +1836,8 @@ static void gt_emit(struct gt_out *o, const char *st, const char *id, const char
 			line[i] = '?';
 	while (n > 0 && line[n - 1] == ' ')
 		n--;
-	if (o->lines >= GT_OUT_MAXLINES - 1 || o->len + (size_t)n + 1 > o->cap - 64 || o->len + (size_t)n + 1 > GT_OUT_MAXBYTES - 64) {
+	if (o->lines >= (o->max_lines ? o->max_lines : GT_OUT_MAXLINES) - 1 || o->len + (size_t)n + 1 > o->cap - 64 ||
+	    o->len + (size_t)n + 1 > (o->max_bytes ? o->max_bytes : (size_t)GT_OUT_MAXBYTES) - 64) {
 		o->dropped++;
 		return;
 	}
@@ -1892,4 +2415,570 @@ static size_t gt_format_events(char *buf, size_t cap, size_t off)
 	}
 	return len;
 }
+
+/* ================================================================== */
+/* G0C 输出：行队列（FAIL / SKIP / PASS 先于 INFO；INFO 按 prio 0..3 再按入队顺序）+ 帧矩阵 / BO / ctx 的格式化         */
+/* ================================================================== */
+#define GT_LQ_MAX 640
+#define GT_G0C_MAXLINES 300
+#define GT_G0C_MAXBYTES 45056 /* 44 KB */
+
+struct gt_lq_e {
+	uint8_t info, prio;
+	uint16_t len;
+};
+static struct gt_lq_e g_lq[GT_LQ_MAX];
+static char g_lq_txt[GT_LQ_MAX][GT_LINE_MAX + 1];
+static int g_lq_n, g_lq_over;
+
+static void gt_q_reset(void)
+{
+	g_lq_n = 0;
+	g_lq_over = 0;
+}
+
+static void gt_qv(int prio, const char *st, const char *id, const char *fmt, va_list ap)
+{
+	char line[GT_LINE_MAX + 64];
+	int n = snprintf(line, sizeof(line), "G0 %s %s", st, id), i;
+	if (n < 0)
+		return;
+	if ((size_t)n >= sizeof(line))
+		n = (int)sizeof(line) - 1;
+	if (fmt && *fmt) {
+		int m;
+		line[n++] = ' ';
+		m = vsnprintf(line + n, sizeof(line) - (size_t)n, fmt, ap);
+		if (m > 0)
+			n += m;
+		if ((size_t)n >= sizeof(line))
+			n = (int)sizeof(line) - 1;
+	}
+	if (n > GT_LINE_MAX)
+		n = GT_LINE_MAX;
+	for (i = 0; i < n; i++)
+		if ((unsigned char)line[i] < 0x20 || (unsigned char)line[i] > 0x7e)
+			line[i] = '?';
+	while (n > 0 && line[n - 1] == ' ')
+		n--;
+	if (g_lq_n >= GT_LQ_MAX) {
+		g_lq_over++;
+		return;
+	}
+	memcpy(g_lq_txt[g_lq_n], line, (size_t)n);
+	g_lq_txt[g_lq_n][n] = 0;
+	g_lq[g_lq_n].len = (uint16_t)n;
+	g_lq[g_lq_n].info = strcmp(st, "INFO") == 0;
+	g_lq[g_lq_n].prio = (uint8_t)prio;
+	g_lq_n++;
+}
+static void gt_q(int prio, const char *st, const char *id, const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	gt_qv(prio, st, id, fmt, ap);
+	va_end(ap);
+}
+
+static int gt_out_put(struct gt_out *o, const char *line, int n)
+{
+	int ml = o->max_lines ? o->max_lines : GT_OUT_MAXLINES;
+	size_t mb = o->max_bytes ? o->max_bytes : (size_t)GT_OUT_MAXBYTES;
+	if (o->lines >= ml - 1 || o->len + (size_t)n + 1 > o->cap - 64 || o->len + (size_t)n + 1 > mb - 64) {
+		o->dropped++;
+		return 0;
+	}
+	memcpy(o->buf + o->len, line, (size_t)n);
+	o->len += (size_t)n;
+	o->buf[o->len++] = '\n';
+	o->buf[o->len] = 0;
+	o->lines++;
+	return 1;
+}
+
+/* 排队的行 -> o：非 INFO 先（入队顺序），再 INFO（prio 升序、同 prio 入队顺序）。超限丢尾并报一行 truncated */
+static void gt_q_flush(struct gt_out *o)
+{
+	int pr, i;
+	for (i = 0; i < g_lq_n; i++)
+		if (!g_lq[i].info)
+			gt_out_put(o, g_lq_txt[i], g_lq[i].len);
+	for (pr = 0; pr < 4; pr++)
+		for (i = 0; i < g_lq_n; i++)
+			if (g_lq[i].info && g_lq[i].prio == pr)
+				gt_out_put(o, g_lq_txt[i], g_lq[i].len);
+	if (o->dropped || g_lq_over) {
+		int n = snprintf(o->buf + o->len, o->cap - o->len, "G0 INFO truncated lines=%d part=g0c\n", o->dropped + g_lq_over);
+		if (n > 0 && (size_t)n < o->cap - o->len) {
+			o->len += (size_t)n;
+			o->lines++;
+		}
+	}
+}
+
+/* ---- 结果结构（JNI 层填；host 测试直接填）---- */
+struct gt_g0c_api {
+	int ran, ok, frames_ok, readback; /* readback: 0 na 1 ok 2 bad */
+	unsigned csum;
+	int draws, uploads;
+	long setup_ms, run_ms;
+	char ver[56], reason[32], target[16], devext[96], vkapi[16], proxy[16];
+};
+struct gt_g0c_rep {
+	int flags; /* bit0 GL bit1 VK bit2 仅枚举 */
+	int proc_ok, filt_ok;
+	long dur_ms;
+	char reason[32], sig[16];
+	int signr, sysnr;
+	uint32_t rss_hwm_mb;
+	struct gt_g0c_api api[GT_NAPI]; /* 0 gl 1 vk */
+};
+
+/* ---- 帧集合与统计 ---- */
+struct gt_fs {
+	uint32_t n;
+	const struct gt_frame *p[GT_FR_NSYNC];
+};
+enum { GF_NK, GF_NF, GF_NMM, GF_NMU, GF_ND, GF_NS, GF_NHP, GF_NIO, GF_NP, GF_NB, GF_TIDS, GF_MS10, GF_BOA, GF_BOF, GF_BOI };
+
+static void gt_fs_collect(struct gt_fs *fs, int api, int set, int from)
+{
+	int idx;
+	fs->n = 0;
+	for (idx = from; idx < GT_FR_NSYNC; idx++) {
+		int slot = gt_fr_slot(api, set, idx);
+		if (slot >= 0 && g_gc.fr[slot].used)
+			fs->p[fs->n++] = &g_gc.fr[slot];
+	}
+}
+
+static uint32_t gt_fr_nf(const struct gt_frame *f)
+{
+	return f->nk + f->nmm + f->nmu + f->nd + f->ns + f->nhp + f->nio;
+}
+
+static uint32_t gt_fr_val(const struct gt_frame *f, int w)
+{
+	switch (w) {
+	case GF_NK: return f->nk;
+	case GF_NF: return gt_fr_nf(f);
+	case GF_NMM: return f->nmm;
+	case GF_NMU: return f->nmu;
+	case GF_ND: return f->nd;
+	case GF_NS: return f->ns;
+	case GF_NHP: return f->nhp;
+	case GF_NIO: return f->nio;
+	case GF_NP: return f->np;
+	case GF_NB: return f->nb;
+	case GF_TIDS: return (uint32_t)__builtin_popcountll(f->tid_mask);
+	case GF_MS10: return f->ms10;
+	case GF_BOA: return f->bo_alloc;
+	case GF_BOF: return f->bo_free;
+	case GF_BOI: return f->bo_import;
+	default: return 0;
+	}
+}
+
+/* nearest-rank：rank = ceil(p/100 * n)，idx = rank - 1，不插值 */
+static uint32_t gt_nrank(const uint32_t *sorted, uint32_t n, int pct)
+{
+	uint32_t rank;
+	if (!n)
+		return 0;
+	rank = ((uint32_t)pct * n + 99) / 100;
+	if (rank < 1)
+		rank = 1;
+	if (rank > n)
+		rank = n;
+	return sorted[rank - 1];
+}
+
+static void gt_vec_sort(uint32_t *v, uint32_t n)
+{
+	if (n > 1)
+		qsort(v, n, sizeof(v[0]), gt_cmp_u32d);
+}
+
+static void gt_fs_stat(const struct gt_fs *fs, int w, uint32_t *p50, uint32_t *p95, uint32_t *mx, uint32_t *mn)
+{
+	uint32_t v[GT_FR_NSYNC], i;
+	for (i = 0; i < fs->n; i++)
+		v[i] = gt_fr_val(fs->p[i], w);
+	gt_vec_sort(v, fs->n);
+	*p50 = gt_nrank(v, fs->n, 50);
+	*p95 = gt_nrank(v, fs->n, 95);
+	*mx = fs->n ? v[fs->n - 1] : 0;
+	*mn = fs->n ? v[0] : 0;
+}
+
+static void gt_fs_line(const char *api, const char *set, const struct gt_fs *fs)
+{
+	char id[48], m50[16], m95[16];
+	uint32_t a50, a95, amx, amn, b50, b95, bmx, bmn, c50, c95, cmx, cmn, d50, e50, f50, g50, h50, ms50, ms95, x;
+	snprintf(id, sizeof(id), "trace.frame.%s.%s", api, set);
+	gt_fs_stat(fs, GF_NK, &a50, &a95, &amx, &amn);
+	gt_fs_stat(fs, GF_NF, &b50, &b95, &bmx, &bmn);
+	gt_fs_stat(fs, GF_NMM, &c50, &c95, &cmx, &cmn);
+	gt_fs_stat(fs, GF_ND, &d50, &x, &x, &x);
+	gt_fs_stat(fs, GF_NS, &e50, &x, &x, &x);
+	gt_fs_stat(fs, GF_NP, &f50, &x, &x, &x);
+	gt_fs_stat(fs, GF_NB, &g50, &x, &x, &x);
+	gt_fs_stat(fs, GF_TIDS, &x, &x, &h50, &x);
+	gt_fs_stat(fs, GF_MS10, &ms50, &ms95, &x, &x);
+	snprintf(m50, sizeof(m50), "%u.%u", ms50 / 10, ms50 % 10);
+	snprintf(m95, sizeof(m95), "%u.%u", ms95 / 10, ms95 % 10);
+	gt_q(1, "INFO", id, "n=%u nk_p50=%u nk_p95=%u nk_max=%u nk_min=%u nf_p50=%u nf_p95=%u nf_max=%u nf_min=%u", fs->n, a50, a95, amx, amn, b50, b95, bmx, bmn);
+	gt_q(1, "INFO", id, "nmm_p50=%u nd_p50=%u ns_p50=%u np_p50=%u nb_p50=%u tid_max=%u ms_p50=%s ms_p95=%s", c50, d50, e50, f50, g50, h50, m50, m95);
+}
+
+static const struct gt_known *gt_kgsl_nr_known(unsigned nr)
+{
+	size_t i;
+	for (i = 0; i < GT_NKNOWN; i++)
+		if (gt_ioc_type(GT_KNOWN[i].cmd) == 0x09 && gt_ioc_nr(GT_KNOWN[i].cmd) == nr)
+			return &GT_KNOWN[i];
+	return NULL;
+}
+static void gt_kgsl_nr_name(unsigned nr, char *out, size_t cap, unsigned *sz)
+{
+	const struct gt_known *k = gt_kgsl_nr_known(nr);
+	if (k) {
+		snprintf(out, cap, "%s", k->name);
+		*sz = gt_ioc_size(k->cmd);
+	} else {
+		snprintf(out, cap, "UNK_09_%02X", nr);
+		*sz = 0;
+	}
+}
+
+/* nk 的桶下界（12 个；桶 i = [edge[i], edge[i+1])，最后一个桶是 >= 500，所以 counts 有 12 个数） */
+static const uint32_t GT_HEDGE[12] = { 0, 5, 10, 20, 30, 50, 75, 100, 150, 200, 300, 500 };
+
+static void gt_fs_hist(const char *id, const char *setname, const struct gt_fs *fs)
+{
+	uint32_t cnt[12], i, j;
+	char b[160];
+	size_t l = 0;
+	memset(cnt, 0, sizeof(cnt));
+	for (i = 0; i < fs->n; i++) {
+		uint32_t v = fs->p[i]->nk;
+		for (j = 11; j > 0; j--)
+			if (v >= GT_HEDGE[j])
+				break;
+		cnt[j]++;
+	}
+	b[0] = 0;
+	for (i = 0; i < 12; i++)
+		l += (size_t)snprintf(b + l, sizeof(b) - l, "%s%u", i ? "," : "", cnt[i]);
+	gt_q(2, "INFO", id, "set=%s edges=0,5,10,20,30,50,75,100,150,200,300,500 counts=%s", setname, b);
+}
+
+struct gt_nrtot {
+	unsigned nr;
+	uint64_t tot;
+};
+static int gt_cmp_nrtot(const void *x, const void *y)
+{
+	const struct gt_nrtot *a = x, *b = y;
+	if (a->tot != b->tot)
+		return a->tot < b->tot ? 1 : -1;
+	return a->nr < b->nr ? -1 : (a->nr > b->nr);
+}
+
+/* 每个 kgsl cmd 的「每帧次数」分布（含 0 的帧）：前 maxn 个（按总次数降序） */
+static void gt_fs_cmds(const char *api, const char *kind, const char *setname, const struct gt_fs *fs, int maxn)
+{
+	struct gt_nrtot t[GT_KNR];
+	uint32_t i, nt = 0;
+	int shown = 0;
+	unsigned nr;
+	for (nr = 0; nr < GT_KNR; nr++) {
+		uint64_t tot = 0;
+		for (i = 0; i < fs->n; i++)
+			tot += fs->p[i]->nr[nr];
+		if (tot) {
+			t[nt].nr = nr;
+			t[nt].tot = tot;
+			nt++;
+		}
+	}
+	if (nt > 1)
+		qsort(t, nt, sizeof(t[0]), gt_cmp_nrtot);
+	for (i = 0; i < nt && shown < maxn; i++) {
+		uint32_t v[GT_FR_NSYNC], j, frames = 0;
+		char nm[40], id[48];
+		unsigned sz;
+		for (j = 0; j < fs->n; j++) {
+			v[j] = fs->p[j]->nr[t[i].nr];
+			if (v[j])
+				frames++;
+		}
+		gt_vec_sort(v, fs->n);
+		gt_kgsl_nr_name(t[i].nr, nm, sizeof(nm), &sz);
+		snprintf(id, sizeof(id), "trace.frame.%s.%s.%02d", api, kind, ++shown);
+		gt_q(shown <= 8 ? 2 : 3, "INFO", id, "cmd=%s set=%s tot=%llu per_p50=%u per_p95=%u per_max=%u frames=%u sz=%u", nm, setname, (unsigned long long)t[i].tot, gt_nrank(v, fs->n, 50),
+		     gt_nrank(v, fs->n, 95), fs->n ? v[fs->n - 1] : 0, frames, sz);
+	}
+}
+
+static void gt_fs_cls(const char *api, const struct gt_fs *fs)
+{
+	static const struct {
+		const char *nm;
+		int w;
+	} C[] = { { "dmabuf", GF_ND }, { "sync", GF_NS }, { "dmaheap", GF_NHP }, { "ion", GF_NIO }, { "mmap", GF_NMM }, { "munmap", GF_NMU }, { "poll", GF_NP }, { "binder", GF_NB } };
+	size_t k;
+	for (k = 0; k < sizeof(C) / sizeof(C[0]); k++) {
+		uint32_t v[GT_FR_NSYNC], j, frames = 0;
+		char id[48];
+		for (j = 0; j < fs->n; j++) {
+			v[j] = gt_fr_val(fs->p[j], C[k].w);
+			if (v[j])
+				frames++;
+		}
+		if (!frames)
+			continue;
+		gt_vec_sort(v, fs->n);
+		snprintf(id, sizeof(id), "trace.frame.%s.cls.%s", api, C[k].nm);
+		gt_q(2, "INFO", id, "set=steady per_p50=%u per_p95=%u per_max=%u frames=%u", gt_nrank(v, fs->n, 50), gt_nrank(v, fs->n, 95), v[fs->n - 1], frames);
+	}
+}
+
+static void gt_fs_ser(const char *api, int set, int base)
+{
+	char id[48], b[200];
+	int line, i;
+	for (line = 0; line < 3; line++) {
+		size_t l = 0;
+		int any = 0;
+		for (i = 0; i < 20; i++) {
+			int idx = line * 20 + i, slot = gt_fr_slot(base, set, idx);
+			if (slot >= 0 && g_gc.fr[slot].used) {
+				l += (size_t)snprintf(b + l, sizeof(b) - l, "%s%u", i ? "," : "", g_gc.fr[slot].nk);
+				any = 1;
+			} else {
+				l += (size_t)snprintf(b + l, sizeof(b) - l, "%s-", i ? "," : "");
+			}
+		}
+		if (!any)
+			continue;
+		snprintf(id, sizeof(id), "trace.frame.%s.ser.%c%d", api, set ? 'p' : 's', line + 1);
+		gt_q(3, "INFO", id, "v=%s", b);
+	}
+}
+
+static void gt_mb1(char *out, size_t cap, int64_t bytes)
+{
+	double mb = (double)bytes / 1048576.0;
+	snprintf(out, cap, "%.1f", mb < 0 ? 0.0 : mb);
+}
+
+struct gt_fc {
+	uint64_t cnt;
+	uint64_t v;
+};
+static int gt_cmp_fc(const void *x, const void *y)
+{
+	const struct gt_fc *a = x, *b = y;
+	return a->cnt < b->cnt ? 1 : (a->cnt > b->cnt ? -1 : 0);
+}
+
+static void gt_format_api(const char *an, int api, const struct gt_g0c_api *r)
+{
+	char id[48], b1[48], b2[24], nm[40], top[120];
+	struct gt_fs all, steady, pipe, setup;
+	const struct gt_apist *S = &g_gc.ap[api];
+	uint32_t i;
+	int slot;
+	int64_t lend_n = S->live_end_n, lend_b = S->live_end_bytes;
+	if (!r->ran)
+		return;
+	if (!lend_n && !lend_b && __atomic_load_n(&g_gc.api, __ATOMIC_RELAXED) == api) {
+		lend_n = S->live_n;
+		lend_b = S->live_bytes;
+	}
+	gt_fs_collect(&all, api, 0, 0);
+	gt_fs_collect(&steady, api, 0, 5);
+	gt_fs_collect(&pipe, api, 1, 5);
+	gt_fs_collect(&setup, api, 2, 0);
+	setup.n = 0;
+	slot = gt_fr_slot(api, 2, 0);
+	if (slot >= 0 && g_gc.fr[slot].used)
+		setup.p[setup.n++] = &g_gc.fr[slot];
+	snprintf(id, sizeof(id), "trace.g0c.%s", an);
+	snprintf(b1, sizeof(b1), "%s%s", r->reason[0] ? " reason=" : "", r->reason);
+	if (api == 0) {
+		gt_q(0, r->ok ? "PASS" : "FAIL", id, "result=%s ver=%s target=%s ok=%d readback=%s csum=%08x draws=%d%s", r->ok ? "ok" : "fail", r->ver[0] ? r->ver : "na",
+		     r->target[0] ? r->target : "na", r->frames_ok, r->readback == 1 ? "ok" : (r->readback == 2 ? "bad" : "na"), r->csum, r->draws, b1);
+		gt_q(1, "INFO", id, "frames=60+60 setup_ms=%ld run_ms=%ld uploads=%d", r->setup_ms, r->run_ms, r->uploads);
+	} else {
+		gt_q(0, r->ok ? "PASS" : "FAIL", id, "result=%s dev=%s api=%s target=%s ok=%d readback=%s csum=%08x draws=%d%s", r->ok ? "ok" : "fail", r->ver[0] ? r->ver : "na",
+		     r->vkapi[0] ? r->vkapi : "na", r->target[0] ? r->target : "na", r->frames_ok, r->readback == 1 ? "ok" : (r->readback == 2 ? "bad" : "na"), r->csum, r->draws, b1);
+		gt_q(1, "INFO", id, "frames=60+60 setup_ms=%ld run_ms=%ld ahb_proxy=%s devext=%s", r->setup_ms, r->run_ms, r->proxy[0] ? r->proxy : "na", r->devext[0] ? r->devext : "none");
+	}
+	if (all.n)
+		gt_fs_line(an, "all", &all);
+	if (steady.n)
+		gt_fs_line(an, "steady", &steady);
+	if (pipe.n)
+		gt_fs_line(an, "pipe", &pipe);
+	/* first：sync 套第 0..4 帧 */
+	{
+		char a[100], c[100];
+		size_t la = 0, lc = 0;
+		for (i = 0; i < 5; i++) {
+			int s2 = gt_fr_slot(api, 0, (int)i);
+			if (s2 >= 0 && g_gc.fr[s2].used) {
+				la += (size_t)snprintf(a + la, sizeof(a) - la, "%s%u", i ? "," : "", g_gc.fr[s2].nk);
+				lc += (size_t)snprintf(c + lc, sizeof(c) - lc, "%s%u", i ? "," : "", gt_fr_nf(&g_gc.fr[s2]));
+			} else {
+				la += (size_t)snprintf(a + la, sizeof(a) - la, "%s-", i ? "," : "");
+				lc += (size_t)snprintf(c + lc, sizeof(c) - lc, "%s-", i ? "," : "");
+			}
+		}
+		snprintf(id, sizeof(id), "trace.frame.%s.first", an);
+		gt_q(1, "INFO", id, "nk=%s nf=%s", a, c);
+	}
+	snprintf(id, sizeof(id), "trace.frame.%s.hist", an);
+	if (steady.n)
+		gt_fs_hist(id, "steady", &steady);
+	snprintf(id, sizeof(id), "trace.frame.%s.hist2", an);
+	if (pipe.n)
+		gt_fs_hist(id, "pipe", &pipe);
+	/* setup：第一帧之前的整段 */
+	if (setup.n) {
+		const struct gt_frame *f = setup.p[0];
+		struct gt_nrtot t[GT_KNR];
+		uint32_t nt = 0, j;
+		size_t l = 0;
+		unsigned nr, sz;
+		for (nr = 0; nr < GT_KNR; nr++)
+			if (f->nr[nr]) {
+				t[nt].nr = nr;
+				t[nt].tot = f->nr[nr];
+				nt++;
+			}
+		if (nt > 1)
+			qsort(t, nt, sizeof(t[0]), gt_cmp_nrtot);
+		top[0] = 0;
+		for (j = 0; j < nt && j < 3; j++) {
+			gt_kgsl_nr_name(t[j].nr, nm, sizeof(nm), &sz);
+			l += (size_t)snprintf(top + l, sizeof(top) - l, "%s%s:%llu", j ? "," : "", nm, (unsigned long long)t[j].tot);
+		}
+		if (!l)
+			snprintf(top, sizeof(top), "none");
+		snprintf(id, sizeof(id), "trace.frame.%s.setup", an);
+		gt_q(1, "INFO", id, "nk=%u nf=%u alloc=%u import=%u free=%u ms=%u.%u top=%s", f->nk, gt_fr_nf(f), f->bo_alloc, f->bo_import, f->bo_free, f->ms10 / 10, f->ms10 % 10, top);
+	}
+	gt_fs_ser(an, 0, api);
+	gt_fs_ser(an, 1, api);
+	gt_fs_cmds(an, "cmd", "steady", &steady, 16);
+	gt_fs_cmds(an, "cmdp", "pipe", &pipe, 8);
+	gt_fs_cls(an, &steady);
+	/* perf：PERFCOUNTER_GET/PUT 全程次数 + 稳态里有没有 */
+	{
+		uint32_t in_steady = 0;
+		for (i = 0; i < steady.n; i++)
+			in_steady += steady.p[i]->nr[0x38] + steady.p[i]->nr[0x39];
+		snprintf(id, sizeof(id), "trace.frame.%s.perf", an);
+		gt_q(2, "INFO", id, "get=%u put=%u in_steady=%u err=%u", S->perf_get, S->perf_put, in_steady, S->perf_err);
+	}
+	/* BO */
+	{
+		uint32_t sa50, sa95, samx, sam, sf50, sfx, si50;
+		uint32_t sz[GT_BO_SIZES], ns = S->nsz > GT_BO_SIZES ? GT_BO_SIZES : S->nsz, q;
+		struct gt_fc fc[GT_NFLAGS];
+		uint32_t nfc = 0;
+		size_t l = 0;
+		char fl[120];
+		gt_fs_stat(&steady, GF_BOA, &sa50, &sa95, &samx, &sam);
+		gt_fs_stat(&steady, GF_BOF, &sf50, &sfx, &sfx, &sam);
+		gt_fs_stat(&steady, GF_BOI, &si50, &sfx, &sfx, &sam);
+		gt_mb1(b1, sizeof(b1), S->live_max_bytes);
+		gt_mb1(b2, sizeof(b2), lend_b);
+		snprintf(id, sizeof(id), "bo.sum.%s", an);
+		gt_q(1, "INFO", id, "alloc=%u import=%u free=%u info=%u alloc_fail=%u live_max_n=%lld live_max_mb=%s live_end_n=%lld live_end_mb=%s import_live_max=%lld", S->bo_alloc, S->bo_import,
+		     S->bo_free, S->bo_info, S->alloc_fail, (long long)S->live_max_n, b1, (long long)lend_n, b2, (long long)S->imp_live_max);
+		gt_q(1, "INFO", id, "steady_alloc_p50=%u steady_alloc_p95=%u steady_alloc_max=%u steady_free_p50=%u steady_import_p50=%u", sa50, sa95, samx, sf50, si50);
+		memcpy(sz, S->sz_kb, ns * sizeof(sz[0]));
+		gt_vec_sort(sz, ns);
+		gt_mb1(b1, sizeof(b1), (int64_t)S->max_size);
+		gt_mb1(b2, sizeof(b2), (int64_t)S->total_bytes);
+		snprintf(id, sizeof(id), "bo.size.%s", an);
+		gt_q(1, "INFO", id, "b4k=%u b64k=%u b1m=%u b16m=%u bmax=%u max_mb=%s p50_kb=%u p95_kb=%u total_mb=%s buckets=le4k,le64k,le1m,le16m,gt16m", S->bucket[0], S->bucket[1], S->bucket[2],
+		     S->bucket[3], S->bucket[4], b1, gt_nrank(sz, ns, 50), gt_nrank(sz, ns, 95), b2);
+		for (q = 0; q < GT_NFLAGS; q++)
+			if (__atomic_load_n(&S->flag_st[q], __ATOMIC_ACQUIRE) == 1) {
+				fc[nfc].cnt = S->flag_n[q];
+				fc[nfc].v = S->flag_v[q];
+				nfc++;
+			}
+		if (nfc > 1)
+			qsort(fc, nfc, sizeof(fc[0]), gt_cmp_fc);
+		fl[0] = 0;
+		for (q = 0; q < nfc && q < 3; q++)
+			l += (size_t)snprintf(fl + l, sizeof(fl) - l, "%s0x%016llx:%llu", q ? "," : "", (unsigned long long)fc[q].v, (unsigned long long)fc[q].cnt);
+		if (!l)
+			snprintf(fl, sizeof(fl), "none");
+		snprintf(id, sizeof(id), "bo.flags.%s", an);
+		gt_q(2, "INFO", id, "top=%s n_distinct=%s%u", fl, S->flag_distinct >= GT_NFLAGS ? ">=" : "", S->flag_distinct >= GT_NFLAGS ? (unsigned)GT_NFLAGS : S->flag_distinct);
+	}
+	/* 上下文 / 同步 */
+	{
+		char cf[80];
+		size_t l = 0;
+		uint32_t q, nf = S->ctx_nflags > GT_NCTXF ? GT_NCTXF : S->ctx_nflags;
+		cf[0] = 0;
+		for (q = 0; q < nf; q++)
+			l += (size_t)snprintf(cf + l, sizeof(cf) - l, "%s0x%08x", q ? "," : "", S->ctx_flags[q]);
+		if (!l)
+			snprintf(cf, sizeof(cf), "none");
+		snprintf(id, sizeof(id), "ctx.sum.%s", an);
+		gt_q(1, "INFO", id, "ctx_create=%u ctx_destroy=%u ctx_live_max=%u ctx_flags=%s gpucmd=%u gpucmd_try=%u numcmds_max=%u numobjs_max=%u numsyncs_max=%u", S->ctx_create, S->ctx_destroy,
+		     S->ctx_live_max, cf, S->gpucmd, S->gpucmd_try, S->numcmds_max, S->numobjs_max, S->numsyncs_max);
+		snprintf(b1, sizeof(b1), "%u.%u", (unsigned)(S->waitts_max_ns / 1000000ULL), (unsigned)((S->waitts_max_ns / 100000ULL) % 10));
+		gt_q(1, "INFO", id, "syncsrc_create=%u timeline_create=%u timeline_wait=%u fence_fd_out=%u ts_event=%u waitts=%u waitts_to_max_ms=%s perf_get=%u perf_put=%u", S->syncsrc, S->tl_create,
+		     S->tl_wait, S->fence_out, S->ts_event, S->waitts, b1, S->perf_get, S->perf_put);
+	}
+}
+
+static uint32_t gt_g0c_tids(void)
+{
+	return g_gt.ntid;
+}
+
+/* 把 G0C 追踪结果排进行队列（Vulkan 枚举的 vk.* 行在此之前已由协调线程排好）。只调一次。 */
+static void gt_format_g0c(const struct gt_g0c_rep *r)
+{
+	char b1[24], b2[24], tmp[64];
+	uint32_t c50, c99, i;
+	gt_slot_fix_meta();
+	gt_calib_stats(&c50, &c99);
+	snprintf(tmp, sizeof(tmp), "%s%s", r->reason[0] ? " reason=" : "", r->reason);
+	if (r->sig[0]) {
+		size_t l = strlen(tmp);
+		snprintf(tmp + l, sizeof(tmp) - l, " signal=%s", r->sig);
+	}
+	gt_q(0, r->proc_ok && r->filt_ok && !r->reason[0] ? "PASS" : "FAIL", "trace.g0c.run", "proc=%s filt=%s kgsl_calls=%u total_calls=%u threads=%u dur_ms=%ld%s", r->proc_ok ? "ok" : "fail",
+	     r->filt_ok ? "ok" : "fail", g_gt.ctr_kgsl, g_gt.ctr_total, g_gt.ntid, r->dur_ms, tmp);
+	gt_format_api("gl", 0, &r->api[0]);
+	gt_format_api("vk", 1, &r->api[1]);
+	{
+		uint32_t app_total = g_gt.app_total;
+		snprintf(b1, sizeof(b1), "%u", gt_g0c_tids());
+		gt_q(1, "INFO", "trace.g0c.cover",
+		     "events=%u dropped=%u slot_overflow=%u tslot_overflow=%u outside=%u outside_gpu=%u appfilter=%u tids=%s rss_hwm_mb=%u mem_cap_mb=%d mem_cap_hit=%d fr_overflow=%u bo_overflow=%u free_unknown=%u",
+		     g_gt.ring_n > GT_RING ? (uint32_t)GT_RING : g_gt.ring_n, g_gt.ev_dropped, g_gt.slot_overflow, gt_tslot_overflow, g_gc.outside, g_gc.outside_gpu, app_total, b1, r->rss_hwm_mb,
+		     GT_MEMCAP_MB, g_gc.mem_cap ? 1 : 0, g_gc.fr_overflow, g_gc.bo_overflow, g_gc.free_unknown);
+	}
+	snprintf(b1, sizeof(b1), "%llu", (unsigned long long)gt_hpct(g_gt.kgsl_hist, 50));
+	snprintf(b2, sizeof(b2), "%u", c50);
+	gt_q(1, "INFO", "trace.g0c.cost", "trap_p50_ns=%s trap_p99_ns=%u svc_p50_ns=%s calib_n=%u basis=getppid_min_path via=%s hist_err=12pct", b2, c99, b1, g_gt.calib_n, g_gt.via_prctl ? "prctl" : "seccomp");
+	/* N 的口径：离屏帧、不经 BufferQueue / 合成器；Vulkan 实例 / 物理设备枚举发生在 seccomp 过滤器安装之前（没有 TSYNC），那部分 kgsl 调用不在追踪里。N 因此是下界 */
+	gt_q(1, "INFO", "trace.g0c.def", "frame_def=offscreen_no_present_no_bufferqueue setup_untraced=vk_inst_pd_enum n_basis=lower_bound");
+	for (i = 0; i < GT_NAPP; i++)
+		if (g_gt.app_nr[i])
+			gt_q(2, "INFO", "trace.g0c.appfilter", "nr=%u n=%u", g_gt.app_nr[i] - 1, g_gt.app_n[i]);
+}
+
 #endif /* GPUTRACE_CORE_H */

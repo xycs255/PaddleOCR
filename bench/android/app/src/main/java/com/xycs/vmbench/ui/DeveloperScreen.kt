@@ -132,13 +132,15 @@ private fun TestSection() {
       enabled = !e.m1Busy && !e.gpuBusy, chevron = true, onClick = { e.m1Run() })
     ListRow("同址模式 C0", "四个未知数的探路测试", leading = icon(Ic.Chip),
       enabled = !e.m1Busy && !e.gpuBusy, chevron = true, onClick = { e.c0Run() })
-    ListRow("GPU 直通 G0 探路", if (e.gpuBusy) (if (e.gpuRunG0b) "G0B 在跑（约 1 到 2 分钟）……" else "测着……约 20 秒") else "不开虚拟机，只读查询手机 GPU 驱动，结果进诊断摘要",
+    ListRow("GPU 直通 G0 探路", if (e.gpuBusy) (when (e.gpuRunKind) { 2 -> "G0C 在跑（约 1 到 3 分钟）……"; 1 -> "G0B 在跑（约 1 到 2 分钟）……"; else -> "测着……约 20 秒" }) else "不开虚拟机，只读查询手机 GPU 驱动，结果进诊断摘要",
       leading = icon(Ic.Chip), enabled = e.gpuBlocked() == null, chevron = true, onClick = {
         AppState.confirm("运行 GPU 直通探路？",
           "会做：读 GPU 驱动信息；向 GPU 驱动申请一块 4 KB 内存和一个 GL 上下文再立刻释放；在本 App 里建一个 GL 环境和一块屏幕大小的图形缓冲再释放；检查系统库能不能读。" +
             "不会做：提交 GPU 命令、改任何设置、联网、复制或上传系统库。约 20 秒，期间别操作；结果存在 App 私有目录 logs/gpu-probe-*.txt，并出现在诊断摘要里。", "开始") { e.gpuProbeRun() }
       })
-    ListRow("GPU 直通 G0B 追踪 + 出图环路", if (e.gpuBusy) (if (e.gpuRunG0b) "测着……约 1 到 2 分钟" else "G0 探路在跑（约 20 秒）……") else "真实 GL / Vulkan 的 ioctl 追踪、出图环路（会弹全屏测试画面），含 G0A",
+    ListRow("GPU 直通 G0C 测量", if (e.gpuBusy && e.gpuRunKind == 2) "G0C 在跑（约 1 到 3 分钟）……" else if (e.gpuBusy) "别的 GPU 探路在跑……" else "五项测量：库 ABI、Vulkan 能力、每帧调用数、显存对象、句柄改写（约 1 到 3 分钟）",
+      leading = icon(Ic.Chip), enabled = e.gpuBlocked() == null, chevron = true, onClick = { confirmGpuG0c() })
+    ListRow("GPU 直通 G0B 追踪 + 出图环路", if (e.gpuBusy) (when (e.gpuRunKind) { 2 -> "G0C 在跑（约 1 到 3 分钟）……"; 1 -> "测着……约 1 到 2 分钟"; else -> "G0 探路在跑（约 20 秒）……" }) else "真实 GL / Vulkan 的 ioctl 追踪、出图环路（会弹全屏测试画面），含 G0A",
       leading = icon(Ic.Chip), enabled = e.gpuBlocked() == null, chevron = true, divider = false, onClick = { confirmGpuG0b() })
     ToggleRow("G0B 同时跑内存斜坡", "默认关。最多申请 512 MB（手机内存的 3% 封顶），可能让后台应用被系统清理；只管下一次 G0B，重开 App 回到关",
       e.gpuRamp, { on ->
@@ -161,6 +163,21 @@ internal fun confirmGpuG0b() {
       "不会做：手工构造 GPU 命令、改任何设置、联网、复制或上传系统库。" +
       (if (ramp) "\n\n已开启「同时跑内存斜坡」：最后会申请最多 512 MB，可能让后台应用被清理。" else "\n\n不跑内存斜坡。") +
       "\n结果存在 logs/gpu-probe-*.txt 和 logs/gpu-trace-*.txt，并出现在诊断摘要里。", "开始") { e.gpuProbeRun(true) }
+}
+
+/** G0C 的确认框（开发者选项和实验室页共用）：写明做什么、不做什么、要多久、会不会弹窗、改坏句柄的试验会让独立进程崩溃 */
+internal fun confirmGpuG0c() {
+  val e = engine
+  AppState.confirm("运行 GPU 直通 G0C 测量？",
+    "约 1 到 3 分钟。请保持屏幕亮着、App 留在前台：切走会中止，后面几项就不测了。不开虚拟机、不装任何东西、不联网，数据不会离开手机。" +
+      "不会弹出任何测试窗口，画图都在后台的独立进程里离屏完成。会做五项测量：" +
+      "\n1. 读手机 GPU 库的文件头和接口清单（只记函数名、数量和哈希，不复制库）；" +
+      "\n2. 读 Vulkan 的扩展、特性和上限；" +
+      "\n3. 在独立进程里让手机自己的 GL 和 Vulkan 各画两组、每组 60 帧类似界面的场景（含 1080×2376 的离屏画布），数 GPU 驱动每帧被调用了几次；这期间 GPU 会短暂满载，手机可能发热；" +
+      "\n4. 统计显存对象和同步对象的数量与大小；" +
+      "\n5. 把一块图形缓冲的句柄里的整数（进程号、编号、大小等）逐个改掉，交给另一个独立进程，用手机自己的图形库重新导入，看它认不认。这一项是故意喂改坏的句柄：那个独立进程预计会崩溃好几次、自动重启，系统可能留下崩溃记录，不影响本 App 和系统；极少数情况下屏幕可能卡顿一下。结束后会再申请一块小缓冲，确认系统的图形分配器没被弄坏。" +
+      "\n\n不会做：手工构造 GPU 命令、改任何设置、联网、跑内存斜坡。显存占用不超过约 200 MB，跑完全部释放。" +
+      "\n\n结果存在 App 私有目录 logs/gpu-g0c-*.txt，并出现在诊断摘要里。", "开始") { e.gpuProbeRunC() }
 }
 
 /** 测速 / 对比的结果表（等宽字，终端那种深底） */

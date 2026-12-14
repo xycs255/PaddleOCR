@@ -100,6 +100,8 @@ final class GpuProbe {
   private static final int MAPS_LINES = 400;
 
   private static volatile boolean running;
+  /** G0C（{@link GpuProbeC}）占着：和 G0A / G0B 互斥（它们碰同一批驱动和进程级信号处理函数） */
+  private static volatile boolean claimedByC;
   /** 上一次进程内那一步卡住了（驱动里的死锁 / 死循环）：线程还挂着，这个进程里不再跑 */
   private static volatile boolean stuck;
 
@@ -113,7 +115,23 @@ final class GpuProbe {
 
   /** 进程内是否有一次在跑，或上次卡死了（卡死后要重启 App） */
   static boolean busy() {
-    return running || stuck;
+    return running || stuck || claimedByC;
+  }
+
+  /** G0C 开跑前占位：G0A / G0B 在跑、上次卡死、G0C 已在跑都返回 false（不占）。占到了要在 finally 里 {@link #release} */
+  static synchronized boolean claim() {
+    if (running || stuck || claimedByC) return false;
+    claimedByC = true;
+    return true;
+  }
+
+  static synchronized void release() {
+    claimedByC = false;
+  }
+
+  /** G0C 的主进程步骤（AHB 生产者）卡死了：这个进程里不再跑任何探路（同 G0A 进程内那一步的处理） */
+  static void markStuck() {
+    stuck = true;
   }
 
   /** 阻塞，工作线程调；永不抛异常。只跑 G0A */
@@ -125,7 +143,7 @@ final class GpuProbe {
   Result run(Progress p, boolean g0b, boolean ramp) {
     if (stuck) return error("上一次探路卡在驱动里了，这个进程里不再跑；请重启 App 再测");
     synchronized (GpuProbe.class) {
-      if (running) return error("探路正在跑");
+      if (running || claimedByC) return error("探路正在跑");
       running = true;
     }
     try {
@@ -473,7 +491,7 @@ final class GpuProbe {
     return out;
   }
 
-  private static void kill(Process pr) {
+  static void kill(Process pr) {
     try {
       pr.destroy();
       if (Build.VERSION.SDK_INT >= 26) {
@@ -624,7 +642,7 @@ final class GpuProbe {
   }
 
   /** pid 是不是本 App 的 :gputrace 进程：不能是自己，cmdline（以 NUL 结尾的进程名）要以 ":gputrace" 结尾 */
-  private static boolean isTraceProcess(long pid) {
+  static boolean isTraceProcess(long pid) {
     try {
       if (pid <= 0 || pid > Integer.MAX_VALUE || pid == android.os.Process.myPid()) return false;
       String c = readSmall(new File("/proc/" + pid + "/cmdline"), 512);
@@ -637,7 +655,7 @@ final class GpuProbe {
     }
   }
 
-  private static String capLines(String text, int maxLines, int maxBytes) {
+  static String capLines(String text, int maxLines, int maxBytes) {
     StringBuilder sb = new StringBuilder();
     int n = 0, dropped = 0;
     for (String l : text.split("\n", -1)) {
@@ -654,7 +672,7 @@ final class GpuProbe {
     return sb.toString();
   }
 
-  private static String readSmall(File f, int max) {
+  static String readSmall(File f, int max) {
     try {
       if (!f.isFile() || f.length() == 0) return null;
       int len = (int) Math.min(f.length(), max);
@@ -669,7 +687,7 @@ final class GpuProbe {
     }
   }
 
-  private static void deleteTree(File f) {
+  static void deleteTree(File f) {
     try {
       File[] fs = f.listFiles();
       if (fs != null) for (File c : fs) deleteTree(c);
@@ -862,7 +880,7 @@ final class GpuProbe {
     }
   }
 
-  private String buildLine() {
+  static String buildLine() {
     StringBuilder sb = new StringBuilder("G0 INFO dev.build sdk=").append(Build.VERSION.SDK_INT);
     try {
       if (Build.VERSION.SDK_INT >= 31 && Build.SOC_MODEL != null) sb.append(" soc=").append(Build.SOC_MODEL.replace(' ', '_'));

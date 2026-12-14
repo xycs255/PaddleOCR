@@ -752,6 +752,18 @@ G0 INFO trace.verdict fwd=OK|NEEDS_RULES|BLOCKER|NA unknown=<n> denied=<n> usead
 15. `trace.verdict` 的 `reason` 有优先级：`map_user_mem > unknown_cmd > useaddr > heap_direct > none`（`gputrace_core.h`），`heap_direct` 会被 `unknown_cmd` 盖住（v114 真机就是这样，14.7.2.4）；看摘要要看 `heap_direct=` 键本身，不能只看 `reason`。
 16. `trace.open` 表只有 `GT_NOPEN=32` 槽（去重路径），满了之后每个没见过的路径的 `openat` 都计一次 `open_overflow`（是事件数，不是路径数）；v114 真机 `open_overflow=15`，客户机 sysfs 清单不完整（建议 G0C-lite 扩到 96 槽，14.7.2.4）。
 
+### 14.9 G0C（v117，已实现，**尚未在手机上跑过**）
+
+范围：gpu-all-versions.md §7.2 E0 的五项，App 内一次运行（`GpuProbeC`），与 G0A / G0B 互斥，也与运行中的虚拟机、GSI 导入互斥（`VmEngine.gpuBlocked`）。不动内核，不输出厂商二进制，只出元数据。
+
+**与 E0 原文的出入**：(1) 帧数是 GL / Vulkan 各 2 组 × 60 帧；帧 = 离屏提交，不经 BufferQueue / 不 present；N 是下界。(2) QTI 试验是 77 个计划（`gq_plan`），按类别分：ctrl / magic / pid（含自身 pid）/ id / hid / geom / size / small / other / hdr / gpid / gid / gpi。裁决只看 pid、id、gpid、gid、gpi；hid 与 gmin 不进裁决；魔数试验作为阳性对照（魔数被改后若仍被接受则 ACCEPTS 只算弱）。(3) 试验在 `:gpuqti` 进程里跑，每进程至多 20 次、任一非 OK 就换进程、换进程后先用一次对照导入「预热」；GL 使用只对 ctrl / magic / pid / id / hid / gpid / gid / gpi 做，其余只做到 describe，避免畸形几何在驱动里被当成真缓冲使用。(4) 结束后做一次 64×64 的分配健康检查（`G0 PASS|FAIL qti.post`），失败则整体 INCONCLUSIVE（`post_alloc_failed`）。(5) 开跑前和每次起新进程前检查前台与热状态（`backgrounded` / `thermal`）。
+
+**A/B 层**：`libgpuabi.so`（A）读闭包并给 `lib.abi.sum / sum2`（`ll_max` 只是 NDK 公开 API 里的下界，`ll_basis=ndk_public_only`，`ll_by=-` 表示没有 NDK 之外的证据）；`libgputrace.so` 的 g0c 部分（B）给 GL / Vulkan 的 `trace.g0c.*`、`vk.ext.*`、`vk.feat.*`（`extmem.img` 现在三行：optimal / lin / drm）和 `trace.g0c.def`（帧定义与 N 的下界声明）。
+
+**行契约**：`G0 <PASS|FAIL|INFO|SKIP> id k=v`，ASCII，每行 <= 200 字节；QTI 部分是 `qti.prod / qti.trial（带 u=gl|skip）/ qti.post / qti.verdict（带 rej_so= mag=）`。裁决规则的权威实现是 `GpuVerdict.G0c`（Java），C 的 `gq_verdict` 是参考，两者用同一份向量 `bench/native/tools/qti-vectors.txt`（35 条）互相约束。
+
+**手机上才能验证的**：N 的真值与 BO 分布；QTI 是否真的对 pid / id 类改写敏感；崩溃后系统是否留下记录或让 App 卡住；`:gpuqti` 被杀后是否真的退出；热状态与前台判断的阈值；Adreno 上 `vkGetSemaphoreFdKHR`、DRM modifier 的 extmem 是否可用。
+
 ---
 
 ## 15. 并行轨：不依赖 kgsl 的便宜收益与前置问题

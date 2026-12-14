@@ -143,6 +143,8 @@ public final class VmEngine {
   public volatile boolean gpuBusy;
   /** 正在跑的探路是不是 G0B（给界面选「约 20 秒 / 约 1 到 2 分钟」；gpuBusy 为 false 时无意义） */
   public volatile boolean gpuRunG0b;
+  /** 正在跑的探路是哪一种：0 = G0A，1 = G0B，2 = G0C（gpuRunG0b 保留，等于 gpuRunKind == 1；gpuBusy 为 false 时无意义） */
+  public volatile int gpuRunKind;
   /** G0B 里「同时跑内存斜坡」：默认关，只在这次运行里有效（不存盘，重开 App 就回到关），打开前要在界面上确认 */
   public volatile boolean gpuRamp;
   /** 「Settings 复现并抓崩溃」在虚拟机里跑着 */
@@ -386,6 +388,9 @@ public final class VmEngine {
   /** GPU 直通探路（LogDigest.Gpu）：最近一次的 G0 行；digestNow 里放进摘要（不属于哪台虚拟机） */
   private final LogDigest.Gpu gpu = new LogDigest.Gpu();
   private volatile boolean gpuLoaded;
+  /** GPU 直通 G0C（LogDigest.GpuC）：最近一次的 G0 行；digestNow 里放在 GPU 直通探路后面（G0C 自己的文件，不和 G0A / G0B 混） */
+  private final LogDigest.GpuC gpuc = new LogDigest.GpuC();
+  private volatile boolean gpucLoaded;
   private final Object digestLock = new Object();
   /** 开机后存的那份摘要和它属于哪个虚拟机进程（digestLock 保护）：晚一点那次要换掉早的那份 */
   private File lastDigest;
@@ -408,8 +413,15 @@ public final class VmEngine {
     // 画面流畅度（「测流畅度」收到的）接在现场后面；没测过就不放。有流畅度这一段时现场只留头几段，总长才放得下
     String sm = c != null && c.id.equals(smoothVm) ? smooth.section(LogDigest.SMOOTH_BUDGET) : null;
     String sc = c != null && c.id.equals(sceneVm) ? scene.section(sm != null ? LogDigest.SCENE_BUDGET_WITH_SMOOTH : LogDigest.SCENE_BUDGET) : null;
-    String gp = gpuSection();
-    int reserve = DIGEST_RESERVE + (sc != null ? sc.length() : 0) + (sm != null ? sm.length() : 0) + (gp != null ? gp.length() : 0);
+    String gp = gpuSection(LogDigest.GPU_BUDGET);
+    String gc = gpuCSection(LogDigest.GPU_C_BUDGET);
+    {
+      // 可选段合起来不能把基础摘要（至少 8000 字）挤掉：现场 + 流畅度之外剩下的字数分给两个 GPU 段
+      int[] bud = LogDigest.gpuBudgets(sc != null ? sc.length() : 0, sm != null ? sm.length() : 0, gp != null ? gp.length() : 0, gc != null ? gc.length() : 0);
+      if (gc != null && bud[1] < LogDigest.GPU_C_BUDGET) gc = gpuCSection(bud[1]);
+      if (gp != null && bud[0] < LogDigest.GPU_BUDGET) gp = gpuSection(bud[0]);
+    }
+    int reserve = DIGEST_RESERVE + (sc != null ? sc.length() : 0) + (sm != null ? sm.length() : 0) + (gp != null ? gp.length() : 0) + (gc != null ? gc.length() : 0);
     File last = c != null ? new File(c.logs(), "last.log") : null;
     String d = last != null && last.length() > 0 ? LogDigest.digest(last, DIGEST_TAIL_BYTES, dev, ERR_LINE, reserve)
         : LogDigest.digest(mine ? lines() : new ArrayList<String>(), dev, ERR_LINE, reserve);
@@ -425,8 +437,9 @@ public final class VmEngine {
       d = at < 0 ? d + "\n" + m0 : d.substring(0, at) + m0 + d.substring(at);
     }
     d = LogDigest.insertTop(d, sc);
-    d = LogDigest.insertTop(d, sm);  // 都插在「启动信息」前面，后插的在后面：现场 → 画面流畅度 → GPU 直通探路 → 启动信息
+    d = LogDigest.insertTop(d, sm);  // 都插在「启动信息」前面，后插的在后面：现场 → 画面流畅度 → GPU 直通探路 → G0C → 启动信息
     d = LogDigest.insertTop(d, gp);
+    d = LogDigest.insertTop(d, gc);  // 现场 → 画面流畅度 → GPU 直通探路 → GPU 直通 G0C → 启动信息
     return LogDigest.fit(d);
   }
 
@@ -637,6 +650,10 @@ public final class VmEngine {
   }
 
   public void importSystem(Uri uri, Imported done) {
+    if (gpuBusy || GpuProbe.busy()) {  // 导入是大块读写 + 大内存，GPU 探路的看门狗 / 计时会被它拖乱
+      toast("GPU 探路在跑，等它做完再导入");
+      return;
+    }
     String name = displayName(uri);
     long size = -1;
     try (android.database.Cursor c = ctx.getContentResolver().query(uri,
@@ -2929,7 +2946,7 @@ public final class VmEngine {
     if (GpuProbe.busy()) return gpuBusy ? "探路正在跑" : "上次探路卡住了，先重启 App 再测";
     if (gpuBusy) return "探路正在跑";
     if (job != null) return job + "，等它做完";
-    if (m1Busy || benchBusy || perfBusy || ksuBusy || importing || sceneBusy || smoothBusy) return "别的测试或安装还在跑，等它做完";
+    if (m1Busy || benchBusy || perfBusy || ksuBusy || importing || importingSys || sceneBusy || smoothBusy) return "别的测试或安装还在跑，等它做完";
     return null;
   }
 
@@ -2951,6 +2968,7 @@ public final class VmEngine {
       return;
     }
     gpuRunG0b = g0b;
+    gpuRunKind = g0b ? 1 : 0;
     gpuBusy = true;
     final boolean ramp = g0b && gpuRamp;
     changed();
@@ -2979,8 +2997,85 @@ public final class VmEngine {
     }, "gpu-probe").start();
   }
 
+  /**
+   * GPU 直通 G0C 测量（android/docs/gpu-all-versions.md §5.1 S0；{@link GpuProbeC}）：库 ABI、Vulkan 能力、GL / Vulkan 每帧 kgsl 调用数、显存对象、QTI 句柄改写。
+   * 不开虚拟机、不改内核、不装任何东西；约 1 到 3 分钟，期间别操作。和 G0A / G0B / 虚拟机 / 各种测速互斥（{@link #gpuBlocked}）。
+   */
+  public void gpuProbeRunC() {
+    String blocked = gpuBlocked();
+    if (blocked != null) {
+      toast(blocked);
+      return;
+    }
+    gpuRunG0b = false;
+    gpuRunKind = 2;
+    gpuBusy = true;
+    changed();
+    final String what = "GPU 直通 G0C 测量";
+    post(what + "：约 1 到 3 分钟，这期间别操作、别切走");
+    new Thread(() -> {
+      GpuProbe.Result r = null;
+      try {
+        r = new GpuProbeC(ctx, deviceLine()).run(this::post);
+      } catch (Throwable t) {
+        post("GPU G0C 出错：" + t);
+      }
+      gpuCSection();  // 先把最近一份存盘的结果读进来（只读一次），再决定要不要覆盖
+      // 出错的结果（占不到位 / 预检没过）不覆盖已有的好结果
+      if (r != null && !"ERROR".equals(r.gate)) {
+        gpuc.set(r.raw);
+        gpuc.setMeta(stamp(System.currentTimeMillis()), false);
+        gpucLoaded = true;
+      }
+      gpuBusy = false;
+      changed();
+      if (r != null) {
+        post("GPU G0C 结果：" + r.gate);  // 只发一行结论，几百行原始输出不灌进虚拟机控制台缓冲
+        result(what, r.summary + (r.file != null ? "\n\n日志：" + r.file.getName() : ""));
+      }
+    }, "gpu-probe-c").start();
+  }
+
+  /** 摘要里「GPU 直通 G0C」一段；这次运行里没测过就读最近一份 gpu-g0c-*.txt（14 天内，≤ 160 KB，只读一次） */
+  private String gpuCSection() {
+    return gpuCSection(LogDigest.GPU_C_BUDGET);
+  }
+
+  private String gpuCSection(int budget) {
+    try {
+      if (gpuc.isEmpty() && !gpucLoaded) {
+        gpucLoaded = true;
+        File[] fs = new File(ctx.getFilesDir(), "logs").listFiles((d, n) -> n.startsWith("gpu-g0c-") && !n.startsWith("gpu-g0c-trace-") && n.endsWith(".txt"));
+        if (fs != null && fs.length > 0) {
+          Arrays.sort(fs, (a, b) -> b.getName().compareTo(a.getName()));
+          File f = fs[0];
+          if (f.length() <= 160 * 1024 && System.currentTimeMillis() - f.lastModified() < 14L * 24 * 3600 * 1000) {
+            byte[] buf = new byte[(int) f.length()];
+            try (InputStream in = new java.io.FileInputStream(f)) {
+              int n = 0, k;
+              while (n < buf.length && (k = in.read(buf, n, buf.length - n)) > 0) n += k;
+            }
+            String txt = new String(buf, StandardCharsets.UTF_8);
+            gpuc.set(txt);
+            String curFp = GpuVerdict.hex8(String.valueOf(Build.FINGERPRINT).hashCode());
+            GpuVerdict.Rec bld = GpuVerdict.parse(txt).get("dev.build");
+            boolean other = bld != null && !bld.get("fp_hash").isEmpty() && !bld.get("fp_hash").equals(curFp);
+            gpuc.setMeta(stamp(f.lastModified()), other);
+          }
+        }
+      }
+      return gpuc.section(budget);
+    } catch (Throwable e) {
+      return null;
+    }
+  }
+
   /** 摘要里「GPU 直通探路」一段；这次运行里没测过就读最近一份 gpu-probe-*.txt（7 天内，只读一次） */
   private String gpuSection() {
+    return gpuSection(LogDigest.GPU_BUDGET);
+  }
+
+  private String gpuSection(int budget) {
     try {
       if (gpu.isEmpty() && !gpuLoaded) {
         gpuLoaded = true;
@@ -3003,7 +3098,7 @@ public final class VmEngine {
           }
         }
       }
-      return gpu.section(LogDigest.GPU_BUDGET);
+      return gpu.section(budget);
     } catch (Throwable e) {
       return null;
     }

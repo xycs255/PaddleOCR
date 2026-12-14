@@ -30,6 +30,8 @@
     </service>
     <!-- GPU 直通 G0B：真实 ioctl 追踪放在独立进程（seccomp 过滤器装上卸不掉，崩了也只丢这一次）；只有本 App 能绑 -->
     <service android:name=".GpuTraceService" android:process=":gputrace" android:exported="false" />
+    <!-- GPU 直通 G0C：QTI 句柄改写试验的消费者放在独立进程（改写后的句柄可能让 mapper 崩溃，崩的只能是它；主进程按 pid 杀掉并续跑）；只有本 App 能绑 -->
+    <service android:name=".GpuQtiService" android:process=":gpuqti" android:exported="false" />
     <!-- GPU 直通 G0B：出图环路要一个真的 Surface，全屏黑底几十秒，不进最近任务 -->
     <activity android:name=".GpuSurfActivity" android:exported="false" android:excludeFromRecents="true"
       android:screenOrientation="portrait" android:launchMode="singleTop"

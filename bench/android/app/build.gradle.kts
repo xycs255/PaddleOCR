@@ -65,9 +65,37 @@ val buildGputrace =
     val src = rootProject.file("../native/gputrace_jni.c")
     val core = rootProject.file("../native/gputrace_core.h")
     val hdr = rootProject.file("../native/kgsl_uapi_min.h")
+    val g0c = listOf("gputrace_g0c.h", "gputrace_g0c_gl.h", "gputrace_g0c_vk.h", "gputrace_spv.h").map { rootProject.file("../native/$it") }
     val out = jniOut.get().file("arm64-v8a/libgputrace.so").asFile
     onlyIf { src.exists() }
     inputs.files(src, core, hdr)
+    inputs.files(g0c)
+    outputs.file(out)
+    doFirst { out.parentFile.mkdirs() }
+    commandLine(ndkClang(29), "-O2", "-Wall", "-Wextra", "-shared", "-fPIC", "-fvisibility=hidden", "-s", "-o", out.path, src.path, "-llog", "-ldl")
+  }
+
+// G0C：lib.abi 静态分析（可执行，经 ProcessBuilder 起）
+val buildGpuabi =
+  tasks.register<Exec>("buildGpuabi") {
+    val src = rootProject.file("../native/gpuabi.c")
+    val hdr = rootProject.file("../native/abi_intro.h")
+    val out = jniOut.get().file("arm64-v8a/libgpuabi.so").asFile
+    onlyIf { src.exists() }
+    inputs.files(src, hdr)
+    outputs.file(out)
+    doFirst { out.parentFile.mkdirs() }
+    commandLine(ndkClang(23), "-O2", "-Wall", "-Wextra", "-fPIE", "-pie", "-s", "-o", out.path, src.path)
+  }
+
+// G0C：QTI mapper handle 序列化 / 变异 / 导入（JNI，:gpuqti 进程里加载）
+val buildGpuqti =
+  tasks.register<Exec>("buildGpuqti") {
+    val src = rootProject.file("../native/gpuqti_jni.c")
+    val core = rootProject.file("../native/gpuqti_core.h")
+    val out = jniOut.get().file("arm64-v8a/libgpuqti.so").asFile
+    onlyIf { src.exists() }
+    inputs.files(src, core)
     outputs.file(out)
     doFirst { out.parentFile.mkdirs() }
     commandLine(ndkClang(29), "-O2", "-Wall", "-Wextra", "-shared", "-fPIC", "-fvisibility=hidden", "-s", "-o", out.path, src.path, "-llog", "-ldl")
@@ -82,8 +110,8 @@ android {
     applicationId = "com.xycs.vmbench"
     minSdk = 23
     targetSdk = 36
-    versionCode = 116
-    versionName = "116"
+    versionCode = 117
+    versionName = "117"
     ndk { abiFilters += "arm64-v8a" }
   }
 
@@ -121,4 +149,4 @@ dependencies {
   testImplementation("org.robolectric:robolectric:4.16.1")
 }
 
-tasks.named("preBuild") { dependsOn(buildVmbench, buildKgslprobe, buildGpuprobe, buildGputrace) }
+tasks.named("preBuild") { dependsOn(buildVmbench, buildKgslprobe, buildGpuprobe, buildGputrace, buildGpuabi, buildGpuqti) }

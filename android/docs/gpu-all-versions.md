@@ -286,6 +286,8 @@ A10–A13 把 D2 放在 D1 前面的理由：D2 全部 NDK 可编、由我们说
 | **E8** | 手机，在 G2 selftest 里加客户用户态循环 | **(i)** 客户进程发 `GETPROPERTY` 1000 次（不是内核循环）：≤4.5 µs ⇒ 6.7 µs 的加性假设不成立；≥6 µs ⇒ 成立；**(ii)** vCPU 令牌饿死：K = vCPU 数个客户线程各在从未信号的 timeline 上做 20 ms 等待，计时线程每 1 ms 唤醒记延迟 p99，K=1…vCPU 各跑一次，K=vCPU 时 p99 > 10 ms ⇒ 阻塞型等待会让整机卡，事件化（G6）要提前到 G4 | 修正全部 N×c 表；阻塞等待是否占住客户机 vCPU（D1/D2 特有，R 没有）| 各约 1 天 |
 | **E9** | 云端静态 | 对 API 26/27/28 的 emulator `system.img`（debugfs 取 `init`、`ueventd.rc`、`init.rc`）grep `/dev/ashmem`、`/dev/ion`、`INIT_SECOND_STAGE`、`selinux`，对照 `android.config`；顺带看 API 28 的 `vulkan.ranchu.so` 是否是 gfxstream 编码器 | A8/A9 开机还缺什么内核特性；A9 的 Vulkan 矛盾 | 0.5 天 |
 
+**E0（G0C）状态（v117，已实现，**尚未在手机上跑过**）**：五项都在 App 内完成，入口是「开发者选项 / 实验室」里的「G0C：GPU 直通测量」，一次运行、不重跑 G0A / G0B。与本表的出入：(c) 是 GL / Vulkan 各 **2 组 × 60 帧**（共 120 帧），N 是「每帧 kgsl 调用数」的下界（帧外调用与未追踪的 vkCreateInstance / 枚举不计入）；(d) 的试验计划是 77 个试验（对照 / 魔数 / 自身 pid / id / 几何 / 其它字段 / 头），**只有 pid / id / gpid / gid / gpi 五类进裁决**，hid 与小值 / 其它只作旁证；(d) 在独立进程 `:gpuqti` 里做，每 20 次或任何一次失败就换新进程，结束后做一次平台分配器健康检查。裁决（ACCEPTS / REJECTS / INCONCLUSIVE）与行契约见 gpu-passthrough.md §14.9。真机结果出来之前，E0 的任何数字都是 [待手机]。
+
 ### 7.3 决策树（E0 + E1 + E2 之后）
 
 | D1（E1 + E0-d） | D2（E2） | 决定 |

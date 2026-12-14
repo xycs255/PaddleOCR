@@ -23,6 +23,7 @@
  * 编译：aarch64-linux-android29-clang -shared -fPIC -fvisibility=hidden -O2 -s gputrace_jni.c -llog -ldl
  */
 #define _GNU_SOURCE
+#define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
@@ -44,7 +45,8 @@
 /* 全局状态                                                                */
 /* ------------------------------------------------------------------ */
 static struct gt_report g_rep;
-static char g_lines[GT_OUT_MAXBYTES + 256];
+static char g_lines[GT_G0C_MAXBYTES + 256]; /* G0B 只用前 GT_OUT_MAXBYTES；G0C 用到 44 KB */
+static int g_mode; /* 0 = G0B trace.real，1 = G0C */
 static char g_txt[262144];
 static char g_outdir[256];
 static int g_flags;
@@ -94,7 +96,9 @@ static unsigned fnv(unsigned h, const uint8_t *p, size_t n)
 	X(glGenBuffers) X(glBindBuffer) X(glBufferData) X(glDeleteBuffers) X(glVertexAttribPointer) X(glEnableVertexAttribArray) X(glDrawArrays) \
 	X(glFinish) X(glFlush) X(glReadPixels) X(glGenTextures) X(glBindTexture) X(glTexImage2D) X(glTexParameteri) X(glDeleteTextures) \
 	X(glGenFramebuffers) X(glBindFramebuffer) X(glFramebufferTexture2D) X(glCheckFramebufferStatus) X(glDeleteFramebuffers) \
-	X(glGetUniformLocation) X(glUniform1i) X(glActiveTexture) X(glFenceSync) X(glClientWaitSync) X(glDeleteSync)
+	X(glGetUniformLocation) X(glUniform1i) X(glActiveTexture) X(glFenceSync) X(glClientWaitSync) X(glDeleteSync) \
+	X(glBlendFunc) X(glEnable) X(glDisable) X(glBufferSubData) X(glTexSubImage2D) X(glPixelStorei) X(glGenVertexArrays) X(glBindVertexArray) \
+	X(glDeleteVertexArrays) X(glDrawElements) X(glUniform1f) X(glUniform2f) X(glUniform4f) X(glTexStorage2D)
 #define AHB_LIST(X) X(AHardwareBuffer_allocate) X(AHardwareBuffer_release) X(AHardwareBuffer_describe) X(AHardwareBuffer_lock) X(AHardwareBuffer_unlock)
 #define DECL_(n) typeof(&n) n;
 
@@ -136,6 +140,17 @@ static void preload(void)
 	g_h_gl = dlopen("libGLESv3.so", RTLD_NOW | RTLD_LOCAL);
 	g_h_nw = dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL);
 	g_h_vk = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+#ifdef GT_SELFTEST
+	/* host 自检：GT_REAL_LIBS=1 时回退到 Mesa / 系统的库名（默认不开，G0B 的 host 测试要求 host 上 trace.gl = no_symbols） */
+	if (getenv("GT_REAL_LIBS")) {
+		if (!g_h_egl)
+			g_h_egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
+		if (!g_h_gl)
+			g_h_gl = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_LOCAL);
+		if (!g_h_vk)
+			g_h_vk = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+	}
+#endif
 	G.missing[0] = 0;
 	if (g_h_egl) {
 		h = g_h_egl;
@@ -178,11 +193,12 @@ static struct {
 	int has_nfence, has_img;
 } E;
 
+static int g_pbuf = 512; /* G0B 512x512；G0C 16x16（只为让上下文 current，真正的目标是 FBO） */
 static int egl_ready(void)
 {
 	EGLint maj = 0, min = 0, n = 0;
 	static const EGLint ca[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE };
-	static const EGLint pa[] = { EGL_WIDTH, 512, EGL_HEIGHT, 512, EGL_NONE };
+	const EGLint pa[] = { EGL_WIDTH, g_pbuf, EGL_HEIGHT, g_pbuf, EGL_NONE };
 	static const EGLint xa[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
 	const char *r;
 	if (E.tried)
@@ -1058,6 +1074,8 @@ vk_out:
 	}
 }
 
+#include "gputrace_g0c.h"
+
 /* ------------------------------------------------------------------ */
 /* 输出：格式化 + 写文件（只在不被追踪的线程里调：协调线程 / 看门狗）                                     */
 /* ------------------------------------------------------------------ */
@@ -1079,6 +1097,55 @@ static void write_file(const char *name, const char *data, size_t len)
 		off += (size_t)n;
 	}
 	close(fd);
+}
+
+/* /proc/self/maps 里 /vendor /odm /system_ext 的路径（去重、<= 400、字符白名单）-> outDir/maps-vendor.txt。
+ * 等价于 G0A 在主进程里 EGL / Vulkan 初始化之后的快照，但 GL + VK + AHB 都跑过，更全。只在协调线程 / 看门狗里调。 */
+static void write_maps_vendor(void)
+{
+	static char seen[400][160];
+	static char outb[400 * 161 + 16];
+	int n = 0, i;
+	size_t ol = 0;
+	char line[600];
+	FILE *f = fopen("/proc/self/maps", "r");
+	if (!f)
+		return;
+	while (fgets(line, sizeof(line), f)) {
+		char *p = strchr(line, '/');
+		size_t l, k;
+		int okc = 1, dup = 0;
+		if (!p)
+			continue;
+		l = strlen(p);
+		while (l && (p[l - 1] == '\n' || p[l - 1] == ' '))
+			p[--l] = 0;
+		if (strncmp(p, "/vendor/", 8) && strncmp(p, "/odm/", 5) && strncmp(p, "/system_ext/", 12))
+			continue;
+		if (l >= sizeof(seen[0]))
+			continue;
+		for (k = 0; k < l; k++) {
+			unsigned char c = (unsigned char)p[k];
+			if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '/' || c == '_' || c == '-' || c == '+'))
+				okc = 0;
+		}
+		if (!okc)
+			continue;
+		for (i = 0; i < n; i++)
+			if (strcmp(seen[i], p) == 0) {
+				dup = 1;
+				break;
+			}
+		if (dup || n >= 400)
+			continue;
+		memcpy(seen[n], p, l + 1);
+		memcpy(outb + ol, p, l);
+		ol += l;
+		outb[ol++] = '\n';
+		n++;
+	}
+	fclose(f);
+	write_file("maps-vendor.txt", outb, ol);
 }
 
 /* 只格式化一次；reason 非空时（timeout / watchdog / crash）填到报告里 */
@@ -1103,7 +1170,30 @@ static void finish_output(const char *reason)
 		o.buf = g_lines;
 		o.cap = sizeof(g_lines);
 		g_lines[0] = 0;
-		gt_format(&o, &g_rep);
+		if (g_mode == 1) {
+			int ai;
+			write_maps_vendor();
+			g_g0c.flags = g_flags;
+			g_g0c.proc_ok = g_rep.proc_ok;
+			g_g0c.filt_ok = g_rep.filt_ok;
+			g_g0c.dur_ms = g_rep.dur_ms;
+			g_g0c.signr = g_rep.signr;
+			g_g0c.sysnr = g_rep.sysnr;
+			set_str(g_g0c.reason, sizeof(g_g0c.reason), g_rep.reason);
+			set_str(g_g0c.sig, sizeof(g_g0c.sig), g_rep.sig);
+			if (!g_g0c.rss_hwm_mb)
+				g_g0c.rss_hwm_mb = g0c_rss_hwm_mb();
+			for (ai = 0; ai < GT_NAPI; ai++)
+				if (g_g0c.api[ai].ran && !g_g0c.api[ai].ok && !g_g0c.api[ai].reason[0])
+					set_str(g_g0c.api[ai].reason, sizeof(g_g0c.api[ai].reason), "aborted");
+			if (!(g_flags & 4)) /* 仅枚举：不输出追踪块（没装过滤器） */
+				gt_format_g0c(&g_g0c);
+			o.max_lines = GT_G0C_MAXLINES;
+			o.max_bytes = GT_G0C_MAXBYTES;
+			gt_q_flush(&o);
+		} else {
+			gt_format(&o, &g_rep);
+		}
 		off = o.len;
 		write_file("trace-lines.txt", g_lines, off);
 		if (off < sizeof(g_txt) / 2) {
@@ -1205,6 +1295,58 @@ static void *worker_main(void *arg)
 	return NULL;
 }
 
+static void *worker_g0c(void *arg)
+{
+	sigset_t ss;
+	int r;
+	(void)arg;
+	sigemptyset(&ss);
+	sigaddset(&ss, SIGSYS);
+	pthread_sigmask(SIG_UNBLOCK, &ss, NULL);
+	gt_phase_set(PH_SETUP);
+	r = gt_install();
+	if (r < 0) {
+		g_rep.filt_ok = 0;
+		snprintf(g_rep.reason, sizeof(g_rep.reason), "filter_%d", -r);
+		g_worker_done = 1;
+		for (;;)
+			sleep(60);
+	}
+	g_rep.filt_ok = 1;
+	gt_calibrate(2000);
+	gt_gc_enable();
+#ifdef GT_SELFTEST
+	{ /* host 自检：软件渲染很慢，GT_G0C_DL_MS 放宽两个 API 的墙钟截止（正式构建里没有这个口子） */
+		const char *e = getenv("GT_G0C_DL_MS");
+		if (e && atol(e) > 0) {
+			g0c_dl_gl = g0c_dl_vk = (uint64_t)atol(e) * 1000000ULL;
+		}
+	}
+#endif
+#ifdef GT_SELFTEST
+	{ /* 故障注入（host 自检用）：GT_FAULT=segv|abort|hang */
+		const char *f = getenv("GT_FAULT");
+		if (f && !strcmp(f, "segv"))
+			*(volatile int *)0 = 1;
+		else if (f && !strcmp(f, "abort"))
+			abort();
+		else if (f && !strcmp(f, "hang"))
+			for (;;)
+				sleep(60);
+	}
+#endif
+	if (g_flags & 1)
+		g0c_run_gl();
+	if ((g_flags & 2) && !g_stop)
+		g0c_run_vk();
+	g_g0c.rss_hwm_mb = g0c_rss_hwm_mb();
+	gt_phase_set(PH_SETUP);
+	g_worker_done = 1;
+	for (;;)
+		sleep(60);
+	return NULL;
+}
+
 static void install_crash_handlers(void)
 {
 	struct sigaction sa;
@@ -1218,7 +1360,7 @@ static void install_crash_handlers(void)
 		sigaction(sigs[i], &sa, NULL);
 }
 
-static const char *run_all(const char *outdir, int budget_ms, int flags)
+static const char *run_all(const char *outdir, int budget_ms, int flags, int mode)
 {
 	pthread_t wd, wk;
 	pthread_attr_t at;
@@ -1228,15 +1370,20 @@ static const char *run_all(const char *outdir, int budget_ms, int flags)
 		o.buf = g_lines;
 		o.cap = sizeof(g_lines);
 		g_lines[0] = 0;
-		gt_emit(&o, "SKIP", "trace.real", "reason=reentry");
+		gt_emit(&o, "SKIP", mode == 1 ? "trace.g0c.run" : "trace.real", "reason=reentry");
 		return g_lines;
 	}
 	if (budget_ms < 3000)
 		budget_ms = 3000;
-	if (budget_ms > 40000)
-		budget_ms = 40000;
+	if (budget_ms > (mode == 1 ? 60000 : 40000))
+		budget_ms = mode == 1 ? 60000 : 40000;
 	g_budget_ms = budget_ms;
-	g_flags = flags & 31;
+	g_mode = mode;
+	g_flags = mode == 1 ? (flags & 7) : (flags & 31);
+	if (mode == 1) {
+		g_pbuf = 16; /* G0C：16x16 pbuffer，只为让上下文 current */
+		gt_q_reset();
+	}
 	snprintf(g_outdir, sizeof(g_outdir), "%s", outdir ? outdir : "");
 	g_t_start = nowns();
 	g_deadline = g_t_start + (uint64_t)budget_ms * 1000000ULL;
@@ -1256,9 +1403,19 @@ static const char *run_all(const char *outdir, int budget_ms, int flags)
 		return g_lines;
 	}
 	pthread_detach(wd);
+	if (mode == 1) {
+		/* Vulkan 枚举：协调线程、过滤器之前；只用实例级函数。仅枚举模式（bit2）不保留实例 */
+		if (g_flags & 6)
+			g0c_vk_enum((g_flags & 2) && !(g_flags & 4));
+		if (g_flags & 4) {
+			finish_output(NULL);
+			g_result_ready = 1;
+			return g_lines;
+		}
+	}
 	pthread_attr_init(&at);
 	pthread_attr_setstacksize(&at, 2u << 20);
-	if (pthread_create(&wk, &at, worker_main, NULL) != 0) {
+	if (pthread_create(&wk, &at, mode == 1 ? worker_g0c : worker_main, NULL) != 0) {
 		g_rep.proc_ok = 0;
 		set_str(g_rep.reason, sizeof(g_rep.reason), "no_worker");
 		finish_output(NULL);
@@ -1296,7 +1453,22 @@ JNIEXPORT jint JNICALL __attribute__((visibility("default"))) Java_com_xycs_vmbe
 {
 	(void)env;
 	(void)cls;
-	return 1;
+	return 2; /* 契约版本：2 = 带 runG0c */
+}
+
+JNIEXPORT jstring JNICALL __attribute__((visibility("default"))) Java_com_xycs_vmbench_GpuTraceNative_runG0c(JNIEnv *env, jclass cls, jstring outDir, jint budgetMs, jint flags)
+{
+	const char *od = NULL;
+	const char *res;
+	jstring js;
+	(void)cls;
+	if (outDir)
+		od = (*env)->GetStringUTFChars(env, outDir, NULL);
+	res = run_all(od, (int)budgetMs, (int)flags, 1);
+	if (od)
+		(*env)->ReleaseStringUTFChars(env, outDir, od);
+	js = (*env)->NewStringUTF(env, res);
+	return js;
 }
 
 JNIEXPORT jstring JNICALL __attribute__((visibility("default"))) Java_com_xycs_vmbench_GpuTraceNative_run(JNIEnv *env, jclass cls, jstring outDir, jint budgetMs, jint flags)
@@ -1307,7 +1479,7 @@ JNIEXPORT jstring JNICALL __attribute__((visibility("default"))) Java_com_xycs_v
 	(void)cls;
 	if (outDir)
 		od = (*env)->GetStringUTFChars(env, outDir, NULL);
-	res = run_all(od, (int)budgetMs, (int)flags);
+	res = run_all(od, (int)budgetMs, (int)flags, 0);
 	if (od)
 		(*env)->ReleaseStringUTFChars(env, outDir, od);
 	js = (*env)->NewStringUTF(env, res);

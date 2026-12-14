@@ -516,7 +516,7 @@ static void pure_limits(void)
 		rec(GT_NR_IOCTL, 5, (long)cmd, 0, 0, 0, i % 2 ? -EACCES : -ENOTTY, GC_KGSL, 1000 + (uint64_t)i);
 	}
 	CHK(g_gt.slot_overflow > 0, "槽满后只计数不崩 slot_overflow=%u", g_gt.slot_overflow);
-	for (i = 0; i < 17000; i++)
+	for (i = 0; i < (int)GT_RING + 1000; i++)
 		rec(GT_NR_LSEEK, 5, 0, 0, 0, 0, 0, GC_KGSL, 300);
 	CHK(g_gt.ev_dropped == g_gt.ring_n - GT_RING && g_gt.ev_dropped > 0, "事件环溢出只计数: dropped=%u ring_n=%u", g_gt.ev_dropped, g_gt.ring_n);
 	fill_report(&r, 7);
@@ -534,7 +534,11 @@ static void pure_limits(void)
 	CHK(has(buf, "events_dropped=") && !has(buf, "events_dropped=0 "), "events_dropped 被报告");
 	n = gt_format_events(txt, sizeof(txt) - 1, 0);
 	CHK(n < sizeof(txt) && n > 1000, "事件文本长度 %zu", n);
-	CHK(strncmp(txt, "# events=16384 dropped=", 23) == 0, "事件文本头: %.40s", txt);
+	{
+		char hd[48];
+		snprintf(hd, sizeof(hd), "# events=%u dropped=", (unsigned)GT_RING);
+		CHK(strncmp(txt, hd, strlen(hd)) == 0, "事件文本头: %.40s", txt);
+	}
 	/* 极小缓冲不越界 */
 	{
 		static char tiny[512];
@@ -738,6 +742,258 @@ static void pure_bpf(void)
 	CHK(bpf_run(f, n, &d) == AL, "架构不对放行");
 }
 
+
+/* ---------------- G0C：每帧矩阵 / BO 跟踪 / 格式上限 ---------------- */
+static uint32_t nrank_ref(uint32_t *v, int n, int pct) /* 独立实现：排序后 rank=ceil(pct*n/100) */
+{
+	int i, j, rank;
+	for (i = 1; i < n; i++) {
+		uint32_t x = v[i];
+		for (j = i - 1; j >= 0 && v[j] > x; j--)
+			v[j + 1] = v[j];
+		v[j + 1] = x;
+	}
+	rank = (pct * n + 99) / 100;
+	if (rank < 1)
+		rank = 1;
+	return v[rank - 1];
+}
+static uint32_t g0c_nk_of(int set, int i)
+{
+	if (set == 0)
+		return i < 5 ? (uint32_t)(400 - i * 50) : (uint32_t)(30 + ((i * 7) % 11));
+	return (uint32_t)(20 + ((i * 5) % 9));
+}
+static void check_g0c_format(const char *buf, size_t len, const char *what)
+{
+	const char *p = buf, *e;
+	int lines = 0, seen_info = 0;
+	size_t i;
+	CHK(len <= GT_G0C_MAXBYTES, "%s: %zu 字节 > 44 KB", what, len);
+	for (i = 0; i < len; i++)
+		CHK((unsigned char)buf[i] == '\n' || ((unsigned char)buf[i] >= 0x20 && (unsigned char)buf[i] <= 0x7e), "%s: 非 ASCII 字节 @%zu", what, i);
+	while (*p) {
+		e = strchr(p, '\n');
+		CHK(e != NULL, "%s: 末行没有换行", what);
+		if (!e)
+			break;
+		CHK((size_t)(e - p) <= GT_LINE_MAX, "%s: 行长 %zu > 200: %.60s", what, (size_t)(e - p), p);
+		CHK(strncmp(p, "G0 ", 3) == 0, "%s: 行不以 G0 开头: %.40s", what, p);
+		if (strncmp(p, "G0 INFO ", 8) == 0)
+			seen_info = 1;
+		else
+			CHK(!seen_info, "%s: 非 INFO 行出现在 INFO 之后: %.60s", what, p);
+		lines++;
+		p = e + 1;
+	}
+	CHK(lines <= GT_G0C_MAXLINES, "%s: %d 行 > %d", what, lines, GT_G0C_MAXLINES);
+}
+static void pure_g0c(void)
+{
+	static char buf[GT_G0C_MAXBYTES + 256];
+	struct gt_out o;
+	struct gt_g0c_rep r;
+	struct gt_k_gpuobj_alloc al;
+	struct gt_k_gpuobj_free fr;
+	struct gt_k_gpu_command gc;
+	uint32_t v[64];
+	int i, j, set, api;
+	char want[200];
+	struct pollfd ppf;
+	static const uint64_t SZ[10] = { 4096, 4097, 65536, 65537, 1u << 20, (1u << 20) + 1, 16u << 20, (16u << 20) + 1, 100, 200 };
+	memset(&g_gt, 0, sizeof(g_gt));
+	memset(&g_gc, 0, sizeof(g_gc));
+	g_gt.calib_n = 10;
+	for (i = 0; i < 10; i++)
+		g_gt.calib_ns[i] = 1400;
+	gt_q_reset();
+	/* 事件在 gt_gc_enable 之前不计 */
+	rec(GT_NR_IOCTL, 5, (long)0xc0300945u, 0, 0, 0, 0, GC_KGSL, 100);
+	CHK(g_gc.fr[0].nk == 0 && g_gc.outside == 0, "未 enable 前不计数");
+	gt_gc_enable();
+	memset(&ppf, 0, sizeof(ppf));
+	ppf.fd = 5;
+	gt_set_cls(5, GC_KGSL);
+	/* 窗口外的 kgsl 事件算 outside / outside_gpu；非 kgsl 的 ioctl 不算 */
+	rec(GT_NR_IOCTL, 5, (long)0xc0100900u, 0, 0, 0, 0, GC_KGSL, 100);
+	rec(GT_NR_IOCTL, 5, (long)0xc0100900u, 0, 0, 0, 0, GC_OTHER, 100);
+	CHK(g_gc.outside == 1 && g_gc.outside_gpu == 1, "窗口外：outside=%u outside_gpu=%u", g_gc.outside, g_gc.outside_gpu);
+	for (api = 0; api < 2; api++) {
+		gt_gc_api_begin(api);
+		/* setup 窗口：10 次 BO 分配（大小跨所有桶边界，9 个不同的 flags） */
+		gt_frame_begin(api, 2, 0);
+		for (i = 0; i < 10; i++) {
+			memset(&al, 0, sizeof(al));
+			al.size = SZ[i];
+			al.flags = 0x100u + (uint64_t)(i % 9);
+			al.id = (uint32_t)(api * 100 + i + 1);
+			rec(GT_NR_IOCTL, 5, (long)GT_CMD_GPUOBJ_ALLOC, (long)&al, 0, 0, 0, GC_KGSL, 100);
+		}
+		gt_frame_end();
+		for (set = 0; set < 2; set++)
+			for (i = 0; i < 60; i++) {
+				uint32_t nk = g0c_nk_of(set, i);
+				gt_frame_begin(api, set, i);
+				for (j = 0; j < (int)nk; j++) {
+					if (j % 5 == 0) {
+						memset(&gc, 0, sizeof(gc));
+						gc.numcmds = (uint32_t)(j % 4 + 1);
+						gc.numobjs = 7;
+						rec(GT_NR_IOCTL, 5, (long)GT_CMD_GPU_COMMAND, (long)&gc, 0, 0, 0, GC_KGSL, 100);
+					} else {
+						rec(GT_NR_IOCTL, 5, (long)0xc0100900u + 0x0b, 0, 0, 0, 0, GC_KGSL, 100);
+					}
+				}
+				rec(GT_NR_IOCTL, 6, (long)0xc0100900u, 0, 0, 0, 0, GC_DMABUF, 100);
+				rec(GT_NR_IOCTL, 7, (long)0xc0100900u, 0, 0, 0, 0, GC_SYNC, 100);
+				rec(GT_NR_IOCTL, 8, (long)0xc0100900u, 0, 0, 0, 0, GC_BINDER, 100);
+				rec(GT_NR_MMAP, 0, 4096, 3, 1, 5, 0x1000, GC_KGSL, 100);
+				rec(GT_NR_PPOLL, (long)&ppf, 1, 0, 0, 0, 1, GC_KGSL, 100);
+				gt_frame_end();
+			}
+		/* 释放前 8 个，留 2 个活（泄漏检查）；释放发生在 api 阶段内、帧窗口外 */
+		for (i = 0; i < 8; i++) {
+			memset(&fr, 0, sizeof(fr));
+			fr.id = (uint32_t)(api * 100 + i + 1);
+			rec(GT_NR_IOCTL, 5, (long)GT_CMD_GPUOBJ_FREE, (long)&fr, 0, 0, 0, GC_KGSL, 100);
+		}
+		gt_frame_begin(api, 2, 0); /* 重复开 setup 窗口：已用 -> fr_overflow，不崩 */
+		gt_gc_api_end(api);
+	}
+	CHK(g_gc.fr_overflow == 2, "重复开窗口计 fr_overflow=%u", g_gc.fr_overflow);
+	/* 每帧计数 */
+	for (set = 0; set < 2; set++) {
+		int nok = 0;
+		for (i = 0; i < 60; i++) {
+			const struct gt_frame *f = &g_gc.fr[gt_fr_slot(0, set, i)];
+			if (f->nk == g0c_nk_of(set, i) && f->nd == 1 && f->ns == 1 && f->nb == 1 && f->nmm == 1 && f->np == 1 && gt_fr_nf(f) == f->nk + 3)
+				nok++;
+		}
+		CHK(nok == 60, "set %d 每帧计数正确的帧数 %d/60", set, nok);
+	}
+	/* nearest-rank */
+	{
+		struct gt_fs fs;
+		uint32_t p50, p95, mx, mn;
+		for (i = 5; i < 60; i++)
+			v[i - 5] = g0c_nk_of(0, i);
+		gt_fs_collect(&fs, 0, 0, 5);
+		gt_fs_stat(&fs, GF_NK, &p50, &p95, &mx, &mn);
+		CHK(fs.n == 55 && p50 == nrank_ref(v, 55, 50) && p95 == nrank_ref(v, 55, 95) && mn == v[0] && mx == v[54], "steady nearest-rank p50=%u p95=%u", p50, p95);
+		snprintf(want, sizeof(want), "G0 INFO trace.frame.gl.steady n=55 nk_p50=%u nk_p95=%u nk_max=%u nk_min=%u", p50, p95, mx, mn);
+		/* 小样本：n=1 / n=2 / n=3 的 p50 / p95 */
+		{
+			uint32_t t1[1] = { 7 }, t2[2] = { 3, 9 }, t3[3] = { 1, 5, 9 };
+			CHK(gt_nrank(t1, 1, 50) == 7 && gt_nrank(t1, 1, 95) == 7, "n=1");
+			CHK(gt_nrank(t2, 2, 50) == 3 && gt_nrank(t2, 2, 95) == 9, "n=2 p50=%u p95=%u", gt_nrank(t2, 2, 50), gt_nrank(t2, 2, 95));
+			CHK(gt_nrank(t3, 3, 50) == 5 && gt_nrank(t3, 3, 95) == 9, "n=3");
+			CHK(gt_nrank(t1, 0, 50) == 0, "n=0");
+		}
+	}
+	memset(&r, 0, sizeof(r));
+	r.proc_ok = r.filt_ok = 1;
+	r.dur_ms = 1234;
+	for (api = 0; api < 2; api++) {
+		r.api[api].ran = r.api[api].ok = 1;
+		r.api[api].frames_ok = 120;
+		r.api[api].readback = 1;
+		r.api[api].draws = 2640;
+		snprintf(r.api[api].ver, sizeof(r.api[api].ver), "Adreno_830");
+		snprintf(r.api[api].target, sizeof(r.api[api].target), api ? "t3+p3" : "ahb3");
+		snprintf(r.api[api].vkapi, sizeof(r.api[api].vkapi), "1.3.284");
+	}
+	gt_format_g0c(&r);
+	memset(&o, 0, sizeof(o));
+	o.buf = buf;
+	o.cap = sizeof(buf);
+	o.max_lines = GT_G0C_MAXLINES;
+	o.max_bytes = GT_G0C_MAXBYTES;
+	gt_q_flush(&o);
+	if (getenv("GT_DUMP_G0C"))
+		fputs(buf, stderr);
+	check_g0c_format(buf, o.len, "g0c-format");
+	CHK(has(buf, want), "steady 行: 想要 %s", want);
+	CHK(has(buf, "G0 PASS trace.g0c.run proc=ok filt=ok "), "trace.g0c.run");
+	CHK(has(buf, "G0 PASS trace.g0c.gl result=ok ") && has(buf, "G0 PASS trace.g0c.vk result=ok "), "trace.g0c.gl/vk 状态行");
+	CHK(has(buf, "trace.frame.gl.first nk=400,350,300,250,200 nf=403,353,303,253,203"), "first 行（含 nf = nk + nd + ns + nmm）");
+	CHK(has(buf, "G0 INFO trace.frame.vk.pipe n=55 "), "pipe 集合 n=55");
+	CHK(has(buf, "trace.frame.gl.setup nk=10 nf=10 alloc=10 "), "setup 行 nk/alloc");
+	CHK(has(buf, "b4k=3 b64k=2 b1m=2 b16m=2 bmax=1 "), "bo.size 桶边界（<= 含上界）");
+	CHK(has(buf, "G0 INFO bo.sum.gl alloc=10 import=0 free=8 "), "bo.sum.gl alloc/free");
+	CHK(has(buf, "live_end_n=2 "), "泄漏：live_end_n=2");
+	CHK(has(buf, "n_distinct=>=8"), "flags 表满写 >=8");
+	CHK(has(buf, "G0 INFO ctx.sum.gl ") && has(buf, "numobjs_max=7"), "ctx.sum 行");
+	CHK(has(buf, "G0 INFO trace.g0c.cover events=") && has(buf, "outside=17 outside_gpu=17 "), "cover: outside = 1（窗口外）+ 16（两个 API 各 8 次 free）");
+	CHK(has(buf, "G0 INFO trace.frame.gl.cmd.01 cmd=UNK_09_0B set=steady tot=1520 ") && has(buf, "G0 INFO trace.frame.gl.cmd.02 cmd=GPU_COMMAND set=steady tot=405 "), "cmd.01 / cmd.02 按稳态总次数降序");
+	CHK(has(buf, "G0 INFO trace.frame.gl.ser.s1 v=400,350,300,250,200,"), "ser.s1");
+	CHK(has(buf, "G0 INFO trace.frame.gl.hist set=steady edges=0,5,10,20,30,50,75,100,150,200,300,500 counts="), "hist 行（12 个边界 / 12 个计数）");
+	/* 行队列极限：塞 1000 行，上限生效且非 INFO 先出 */
+	gt_q_reset();
+	for (i = 0; i < 1000; i++)
+		gt_q(i % 4, i % 97 == 0 ? "FAIL" : "INFO", "x.y", "n=%d", i);
+	memset(&o, 0, sizeof(o));
+	o.buf = buf;
+	o.cap = sizeof(buf);
+	o.max_lines = GT_G0C_MAXLINES;
+	o.max_bytes = GT_G0C_MAXBYTES;
+	buf[0] = 0;
+	gt_q_flush(&o);
+	check_g0c_format(buf, o.len, "g0c-flood");
+	CHK(has(buf, "G0 INFO truncated lines="), "队列溢出有 truncated 行");
+	/* 超长 id / 值也不超 200 字节 */
+	gt_q_reset();
+	{
+		char big[400];
+		memset(big, 'z', sizeof(big) - 1);
+		big[sizeof(big) - 1] = 0;
+		gt_q(0, "INFO", big, "k=%s", big);
+		memset(&o, 0, sizeof(o));
+		o.buf = buf;
+		o.cap = sizeof(buf);
+		o.max_lines = GT_G0C_MAXLINES;
+		o.max_bytes = GT_G0C_MAXBYTES;
+		buf[0] = 0;
+		gt_q_flush(&o);
+		check_g0c_format(buf, o.len, "g0c-longline");
+	}
+	/* BO 表：同 id 重复 alloc / 未知 id free / 满表 */
+	memset(&g_gc, 0, sizeof(g_gc));
+	gt_gc_enable();
+	gt_gc_api_begin(0);
+	memset(&al, 0, sizeof(al));
+	al.size = 1000;
+	al.id = 5;
+	rec(GT_NR_IOCTL, 5, (long)GT_CMD_GPUOBJ_ALLOC, (long)&al, 0, 0, 0, GC_KGSL, 1);
+	rec(GT_NR_IOCTL, 5, (long)GT_CMD_GPUOBJ_ALLOC, (long)&al, 0, 0, 0, GC_KGSL, 1); /* 漏 free 又 alloc 同 id：只算 1 个活 */
+	CHK(g_gc.ap[0].live_n == 1 && g_gc.ap[0].live_bytes == 1000, "同 id 重复 alloc 不重复计活 live_n=%ld", (long)g_gc.ap[0].live_n);
+	memset(&fr, 0, sizeof(fr));
+	fr.id = 999;
+	rec(GT_NR_IOCTL, 5, (long)GT_CMD_GPUOBJ_FREE, (long)&fr, 0, 0, 0, GC_KGSL, 1);
+	CHK(g_gc.free_unknown == 1, "未知 id free 计 free_unknown");
+	rec(GT_NR_IOCTL, 5, (long)GT_CMD_GPUOBJ_ALLOC, (long)&al, 0, 0, -ENOMEM, GC_KGSL, 1);
+	CHK(g_gc.ap[0].alloc_fail == 1, "alloc 失败计 alloc_fail");
+	for (i = 0; i < GT_BO_TAB + 100; i++) {
+		memset(&al, 0, sizeof(al));
+		al.size = 1;
+		al.id = (uint32_t)(1000 + i);
+		rec(GT_NR_IOCTL, 5, (long)GT_CMD_GPUOBJ_ALLOC, (long)&al, 0, 0, 0, GC_KGSL, 1);
+	}
+	CHK(g_gc.bo_overflow > 0, "BO 表满只计 bo_overflow=%u 不崩", g_gc.bo_overflow);
+	/* 内存封顶：累计活字节 > 192 MB 置 mem_cap */
+	memset(&g_gc, 0, sizeof(g_gc));
+	gt_gc_enable();
+	gt_gc_api_begin(1);
+	for (i = 0; i < 13; i++) {
+		memset(&al, 0, sizeof(al));
+		al.size = 16u << 20;
+		al.id = (uint32_t)(i + 1);
+		rec(GT_NR_IOCTL, 5, (long)GT_CMD_GPUOBJ_ALLOC, (long)&al, 0, 0, 0, GC_KGSL, 1);
+		if (i < 11)
+			CHK(!g_gc.mem_cap, "未超 192 MB 不置 mem_cap i=%d", i);
+	}
+	CHK(g_gc.mem_cap == 1, "超过 192 MB 置 mem_cap（13 x 16 MB = 208 MB）");
+}
+
 static int run_pure(void)
 {
 	pure_bpf();
@@ -748,6 +1004,7 @@ static int run_pure(void)
 	pure_record_format();
 	pure_limits();
 	pure_misc();
+	pure_g0c();
 	if (g_bad) {
 		fprintf(stderr, "pure: %d 项失败\n", g_bad);
 		return 1;
@@ -919,16 +1176,38 @@ static void *trap_worker(void *arg)
 				munmap(p, 8192); /* 该地址在这台机器上映射不到：窗口内用例跳过 */
 		}
 	}
+	/* G0C：真 seccomp 下的帧窗口 / 窗口外 / 线程位图（hook 在处理函数里跑） */
+	{
+		const struct gt_frame *fr;
+		uint32_t out0;
+		gt_gc_enable();
+		gt_gc_api_begin(0);
+		out0 = g_gc.outside;
+		r = ioctl(fd, 0xc040094aUL, buf); /* 窗口外 */
+		TCHK(g_gc.outside == out0 + 1 && g_gc.outside_gpu == 1, "G0C 窗口外 outside=%u gpu=%u", g_gc.outside, g_gc.outside_gpu);
+		gt_frame_begin(0, 0, 3);
+		for (i = 0; i < 8; i++)
+			r = ioctl(fd, 0xc040094aUL, buf);
+		gt_frame_end();
+		fr = &g_gc.fr[gt_fr_slot(0, 0, 3)];
+		TCHK(fr->used && fr->nk == 8 && fr->nr[0x4a] == 8, "G0C 帧 3：nk=%u nr[4a]=%u", fr->nk, fr->nr[0x4a]);
+		TCHK(__builtin_popcountll(fr->tid_mask) == 1 && fr->ms10 < 10000, "G0C 帧线程位图 %d 位 ms10=%u", __builtin_popcountll(fr->tid_mask), fr->ms10);
+		gt_gc_api_end(0);
+		g_gc.on = 0;
+		out0 = g_gc.outside;
+		r = ioctl(fd, 0xc040094aUL, buf);
+		TCHK(g_gc.outside == out0 && fr->nk == 8, "G0C 关闭后不再计数");
+	}
 	/* close */
 	TCHK(close(fd) == 0 && g_gt.fdcls[fd] == 0, "close 清类别");
 	{
 		const struct gt_slot *s = find_slot(GT_NR_CLOSE, GC_KGSL, 0);
 		TCHK(s && s->n == 1, "close 槽 n=%u", s ? s->n : 0);
 	}
-	/* 事件环溢出：17000 次 getppid（便宜的陷入） */
-	for (i = 0; i < 17000; i++)
+	/* 事件环溢出：GT_RING + 1000 次 getppid（便宜的陷入） */
+	for (i = 0; i < (int)GT_RING + 1000; i++)
 		syscall(__NR_getppid);
-	TCHK(g_gt.ring_n >= 17000 && g_gt.ev_dropped >= 600, "事件环溢出 ring_n=%u dropped=%u", g_gt.ring_n, g_gt.ev_dropped);
+	TCHK(g_gt.ring_n >= GT_RING + 1000 && g_gt.ev_dropped >= 600, "事件环溢出 ring_n=%u dropped=%u", g_gt.ring_n, g_gt.ev_dropped);
 done:
 	g_t_done = 1;
 	for (;;)
@@ -969,7 +1248,7 @@ static int run_trap(void)
 	o.cap = sizeof(buf);
 	gt_format(&o, &r);
 	check_format(buf, o.len, "trap-format");
-	CHK(has(buf, "G0 PASS trace.real proc=ok filt=ok kgsl_calls=51 ") || has(buf, "G0 PASS trace.real proc=ok filt=ok kgsl_calls=52 "), "trace.real PASS + kgsl_calls: %.200s", buf);
+	CHK(has(buf, "G0 PASS trace.real proc=ok filt=ok kgsl_calls=61 ") || has(buf, "G0 PASS trace.real proc=ok filt=ok kgsl_calls=62 "), "trace.real PASS + kgsl_calls: %.200s", buf);
 	CHK(has(buf, "threads=2 "), "threads=2");
 	CHK(has(buf, "G0 INFO trace.appfilter nr="), "trace.appfilter 行");
 	CHK(has(buf, "trace.unknown.1 cmd=c0100977 "), "trace.unknown 行");
@@ -997,7 +1276,7 @@ static int run_jni(const char *dir)
 	ni.NewStringUTF = fake_NewStringUTF;
 	ni.GetStringUTFChars = fake_GetStringUTFChars;
 	ni.ReleaseStringUTFChars = fake_ReleaseStringUTFChars;
-	if (Java_com_xycs_vmbench_GpuTraceNative_abi(&env, NULL) != 1)
+	if (Java_com_xycs_vmbench_GpuTraceNative_abi(&env, NULL) != 2)
 		return 1;
 	Java_com_xycs_vmbench_GpuTraceNative_run(&env, NULL, (jstring)(void *)dir, 5000, 15);
 	fputs("---- reentry ----\n", stdout);
@@ -1012,6 +1291,29 @@ static int run_jni(const char *dir)
 	return g_bad ? 1 : 0;
 }
 
+/* G0C：runG0c（flags bit0 GL bit1 VK bit2 仅枚举）；host 上需要 GT_REAL_LIBS=1（Mesa / lavapipe）才有场景可跑 */
+static int run_g0c(const char *dir, int flags, int budget)
+{
+	struct JNINativeInterface ni;
+	JNIEnv env = &ni;
+	char p[300];
+	struct stat st;
+	memset(&ni, 0, sizeof(ni));
+	ni.NewStringUTF = fake_NewStringUTF;
+	ni.GetStringUTFChars = fake_GetStringUTFChars;
+	ni.ReleaseStringUTFChars = fake_ReleaseStringUTFChars;
+	if (Java_com_xycs_vmbench_GpuTraceNative_abi(&env, NULL) != 2)
+		return 1;
+	Java_com_xycs_vmbench_GpuTraceNative_runG0c(&env, NULL, (jstring)(void *)dir, budget, flags);
+	fputs("---- reentry ----\n", stdout);
+	Java_com_xycs_vmbench_GpuTraceNative_runG0c(&env, NULL, (jstring)(void *)dir, budget, flags);
+	snprintf(p, sizeof(p), "%s/trace-lines.txt", dir);
+	if (stat(p, &st) != 0 || st.st_size < 100)
+		fprintf(stderr, "trace-lines.txt 缺失\n"), g_bad++;
+	fflush(stdout);
+	return g_bad ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "--pure"))
@@ -1020,6 +1322,8 @@ int main(int argc, char **argv)
 		return run_trap();
 	if (argc > 2 && !strcmp(argv[1], "--run"))
 		return run_jni(argv[2]);
-	fprintf(stderr, "usage: %s --pure | --trap | --run <dir>\n", argv[0]);
+	if (argc > 2 && !strcmp(argv[1], "--run-g0c"))
+		return run_g0c(argv[2], argc > 3 ? atoi(argv[3]) : 3, argc > 4 ? atoi(argv[4]) : 40000);
+	fprintf(stderr, "usage: %s --pure | --trap | --run <dir> | --run-g0c <dir> [flags] [budget_ms]\n", argv[0]);
 	return 2;
 }

@@ -15,6 +15,9 @@ mkdir -p "$OUT"
 FAILED=0
 fail() { echo "FAIL: $*" >&2; FAILED=1; }
 ok() { echo "ok: $*"; }
+# 因为环境缺东西而没跑的检查：不算失败，但要在最后大声列出来；GPUPROBE_STRICT=1 时有任何一项被跳过就以 3 退出
+SKIPPED=()
+skip() { SKIPPED+=("$*"); echo "SKIPPED: $*"; }
 must() { # must <正则> <文件> <说明>
   if grep -Eq -- "$1" "$2"; then ok "$3"; else fail "$3 (想要 /$1/ 出现在 $2)"; sed -n '1,12p' "$2" >&2; fi
 }
@@ -41,8 +44,8 @@ if grep -Ev '^(JNI_OnLoad|Java_com_xycs_vmbench_GpuProbeNative_(abi|run|guardOff
 "$T/llvm-readelf" -d "$OUT/libgputrace.so" | grep NEEDED > "$OUT/needed-gt.txt" || true
 if grep -Ev 'liblog\.so|libc\.so|libdl\.so|libm\.so' "$OUT/needed-gt.txt" | grep -q .; then fail "libgputrace.so 的 NEEDED 超出 liblog/libc/libdl/libm"; cat "$OUT/needed-gt.txt" >&2; else ok "libgputrace.so NEEDED 只有 liblog/libc/libdl（EGL / GLES / Vulkan / libandroid 全 dlopen）"; fi
 "$T/llvm-nm" -D --defined-only "$OUT/libgputrace.so" | awk '{print $3}' | sort > "$OUT/exports-gt.txt"
-if grep -Ev '^(JNI_OnLoad|Java_com_xycs_vmbench_GpuTraceNative_(abi|run))$' "$OUT/exports-gt.txt" | grep -q .; then fail "libgputrace.so 导出了多余符号"; cat "$OUT/exports-gt.txt" >&2; else ok "libgputrace.so 只导出 Java_com_xycs_vmbench_GpuTraceNative_{abi,run}"; fi
-grep -q 'GpuTraceNative_run' "$OUT/exports-gt.txt" && grep -q 'GpuTraceNative_abi' "$OUT/exports-gt.txt" && ok "libgputrace.so 导出了 abi 与 run" || fail "libgputrace.so 缺 abi / run 导出"
+if grep -Ev '^(JNI_OnLoad|Java_com_xycs_vmbench_GpuTraceNative_(abi|run|runG0c))$' "$OUT/exports-gt.txt" | grep -q .; then fail "libgputrace.so 导出了多余符号"; cat "$OUT/exports-gt.txt" >&2; else ok "libgputrace.so 只导出 Java_com_xycs_vmbench_GpuTraceNative_{abi,run,runG0c}"; fi
+grep -q 'GpuTraceNative_run$' "$OUT/exports-gt.txt" && grep -q 'GpuTraceNative_runG0c$' "$OUT/exports-gt.txt" && grep -q 'GpuTraceNative_abi$' "$OUT/exports-gt.txt" && ok "libgputrace.so 导出了 abi / run / runG0c" || fail "libgputrace.so 缺 abi / run / runG0c 导出"
 "$T/llvm-readelf" -h "$OUT/libkgslprobe.so" | grep -q 'Type:.*DYN' && ok "libkgslprobe.so 是 PIE（DYN）" || fail "libkgslprobe.so 不是 PIE"
 "$T/llvm-readelf" -d "$OUT/libkgslprobe.so" | grep NEEDED | grep -Ev 'libc\.so|libdl\.so|libm\.so' | grep -q . && fail "libkgslprobe.so NEEDED 多余" || ok "libkgslprobe.so NEEDED 只有 libc/libdl"
 
@@ -369,6 +372,101 @@ for f in none segv abort hang; do
   if grep -Eq 'AddressSanitizer|runtime error' "$OUT/gt.run.$f.err" 2>/dev/null; then fail "trace run $f 有 sanitizer 报错"; fi
 done
 
+# ---------- 5b) G0C：trace 的 runG0c（GL / VK 场景）host 回归 ----------
+GT_DUMP=1 "$OUT/gt-pure" --pure > /dev/null 2> "$OUT/gt.g0b.dump" || true
+if diff -q "$OUT/gt.g0b.dump" "$HERE/testdata/gt-g0b-golden.txt" > /dev/null; then ok "G0B 回归：聚合输出与 testdata/gt-g0b-golden.txt 逐字节一致（G0C 改动没动 G0B 行）"; else fail "G0B 回归：聚合输出与 golden 不一致"; diff "$OUT/gt.g0b.dump" "$HERE/testdata/gt-g0b-golden.txt" | head -10 >&2; fi
+for f in none segv abort hang; do
+  rm -rf "$OUT/gtrun/g0c-$f"; mkdir -p "$OUT/gtrun/g0c-$f"
+  ( GT_FAULT=$f timeout 60 "$OUT/gt-plain" --run-g0c "$OUT/gtrun/g0c-$f" 3 6000 > "$OUT/gt.g0c.$f.txt" 2> "$OUT/gt.g0c.$f.err" ) || true
+  [ -s "$OUT/gt.g0c.$f.err" ] && grep -Eq 'AddressSanitizer|runtime error' "$OUT/gt.g0c.$f.err" && fail "runG0c $f 有 sanitizer 报错"
+done
+must '^G0 (PASS|FAIL) trace.g0c.run proc=ok filt=ok ' "$OUT/gt.g0c.none.txt" "runG0c：host 上流程走完，trace.g0c.run 行格式对"
+must '^G0 FAIL trace.g0c.gl .*reason=no_symbols' "$OUT/gt.g0c.none.txt" "runG0c：host 无 EGL -> trace.g0c.gl FAIL no_symbols（不崩）"
+must '^G0 FAIL trace.g0c.vk .*reason=vk_dlopen' "$OUT/gt.g0c.none.txt" "runG0c：host 无 libvulkan -> trace.g0c.vk FAIL vk_dlopen"
+must '^G0 SKIP trace.g0c.run reason=reentry' "$OUT/gt.g0c.none.txt" "runG0c：同进程再入被拒"
+mustnot '^G0 done' "$OUT/gt.g0c.none.txt" "runG0c：不输出 G0 done（由 App 侧合并）"
+mustnot '[^ -~]' "$OUT/gt.g0c.none.txt" "runG0c：输出全是可见 ASCII"
+mustnot '.{201,}' "$OUT/gt.g0c.none.txt" "runG0c：每行 <= 200 字节"
+for f in trace-lines.txt trace.txt maps-vendor.txt; do [ -f "$OUT/gtrun/g0c-none/$f" ] && ok "runG0c：$f 落盘" || fail "runG0c：缺 $f"; done
+must 'reason=crash signal=SIGSEGV' "$OUT/gtrun/g0c-segv/trace-lines.txt" "runG0c 崩溃路径：SIGSEGV -> trace-lines.txt 含 reason=crash signal=SIGSEGV"
+must 'reason=crash signal=SIGABRT' "$OUT/gtrun/g0c-abort/trace-lines.txt" "runG0c 崩溃路径：SIGABRT 同上"
+must '^G0 FAIL trace.g0c.run .*reason=timeout' "$OUT/gt.g0c.hang.txt" "runG0c 超时路径：挂死 -> reason=timeout"
+must 'reason=timeout' "$OUT/gtrun/g0c-hang/trace-lines.txt" "runG0c 超时路径：trace-lines.txt 同样落盘"
+if ldconfig -p 2>/dev/null | grep -q 'libvulkan_lvp' && ldconfig -p 2>/dev/null | grep -q 'libEGL.so.1' && ldconfig -p 2>/dev/null | grep -q 'libGLESv2.so.2'; then
+  rm -rf "$OUT/gtrun/g0c-real"; mkdir -p "$OUT/gtrun/g0c-real"
+  ( GT_REAL_LIBS=1 EGL_PLATFORM=surfaceless GT_G0C_DL_MS=120000 timeout 240 "$OUT/gt-plain" --run-g0c "$OUT/gtrun/g0c-real" 3 60000 > "$OUT/gt.g0c.real.txt" 2> "$OUT/gt.g0c.real.err" ) || true
+  must '^G0 PASS trace.g0c.gl result=ok .*ok=120 readback=ok ' "$OUT/gt.g0c.real.txt" "runG0c 真库（Mesa llvmpipe）：GL 场景 120 帧、回读 ok"
+  must '^G0 PASS trace.g0c.vk result=ok .*ok=120 readback=ok ' "$OUT/gt.g0c.real.txt" "runG0c 真库（lavapipe）：VK 场景 120 帧、回读 ok"
+  mustnot '.{201,}' "$OUT/gt.g0c.real.txt" "runG0c 真库：每行 <= 200 字节"
+  mustnot '^G0 FAIL (trace|bo|ctx|vk\.(dev|enum|ext))' "$OUT/gt.g0c.real.txt" "runG0c 真库：trace / 枚举没有 FAIL 行（vk.chk.e0 在 lavapipe 上缺扩展是预期的 FAIL）"
+else
+  skip "runG0c 真库场景（GL / Vulkan 各 120 帧对着 Mesa llvmpipe / lavapipe 跑）：host 没装 Mesa / lavapipe。帧边界和 BO 记账只由 gputrace_host_test.c 的假 kgsl 单元测试覆盖，没有对着真驱动验证"
+fi
+# shader：重新生成 gputrace_spv.h 并 diff；SPIR-V 校验
+SPVT="$NDK/shader-tools/linux-x86_64"
+if [ -x "$SPVT/glslc" ]; then
+  NDK="$NDK" bash "$HERE/tools/gen-spv.sh" "$OUT/gputrace_spv.regen.h"
+  if diff -q "$OUT/gputrace_spv.regen.h" "$HERE/gputrace_spv.h" > /dev/null; then ok "gputrace_spv.h 与 shaders/ 重新生成的一致"; else fail "gputrace_spv.h 与 shaders/ 不同步（跑 tools/gen-spv.sh）"; fi
+  for n in quad.vert text.vert tex.frag glyph.frag sdf.frag; do
+    "$SPVT/glslc" --target-env=vulkan1.0 -O -o "$OUT/$n.spv" "$HERE/shaders/$n"
+    "$SPVT/spirv-val" --target-env vulkan1.0 "$OUT/$n.spv" && ok "spirv-val vulkan1.0：$n" || fail "spirv-val 失败：$n"
+  done
+else
+  skip "SPIR-V 重新生成与校验：NDK 没有 shader-tools"
+fi
+"$T/aarch64-linux-android29-clang" -O1 -Wall -Wextra -Werror -fsyntax-only -Wno-unused-function -x c "$HERE/gputrace_jni.c"
+ok "NDK -fsyntax-only gputrace_jni.c（含 g0c / gl / vk / spv 头）"
+
+# ---------- 6) G0C lib.abi：libgpuabi.so（可执行，ELF/ABI 静态分析） ----------
+"$T/aarch64-linux-android23-clang" -O2 -Wall -Wextra -Werror -fPIE -pie -s -o "$OUT/libgpuabi.so" "$HERE/gpuabi.c"
+ok "NDK 编 libgpuabi.so（可执行，-Werror）"
+"$T/aarch64-linux-android23-clang" -O2 -Wall -Wextra -Werror -fPIE -pie -s -DGA_P2 -o "$OUT/libgpuabi-p2.so" "$HERE/gpuabi.c"
+ok "NDK 编 libgpuabi.so 带 -DGA_P2（--ref 路径也过 -Werror）"
+"$T/llvm-readelf" -h "$OUT/libgpuabi.so" | grep -q 'Type:.*DYN' && ok "libgpuabi.so 是 PIE（DYN）" || fail "libgpuabi.so 不是 PIE"
+"$T/llvm-readelf" -d "$OUT/libgpuabi.so" | grep NEEDED > "$OUT/needed-ga.txt" || true
+if grep -Ev 'libc\.so|libdl\.so|libm\.so' "$OUT/needed-ga.txt" | grep -q .; then fail "libgpuabi.so 的 NEEDED 超出 libc/libdl/libm"; cat "$OUT/needed-ga.txt" >&2; else ok "libgpuabi.so NEEDED 只有 libc/libdl"; fi
+python3 -I "$HERE/tools/ref_hash.py" --vectors > "$OUT/ga.vectors.txt" 2>&1 && ok "ref_hash.py FNV-1a 向量通过" || { fail "ref_hash.py --vectors 失败"; cat "$OUT/ga.vectors.txt" >&2; }
+python3 -I "$HERE/tools/gen-abi-intro.py" "$NDK" > "$OUT/abi_intro.regen.h"
+if diff -q "$OUT/abi_intro.regen.h" "$HERE/abi_intro.h" > /dev/null; then ok "abi_intro.h 与 NDK 重新生成的一致"; else fail "abi_intro.h 与 NDK 不同步（跑 tools/gen-abi-intro.py）"; fi
+GAFLAGS=(-std=gnu11 -Wall -Wextra -Werror -O1 -g -DGA_SELFTEST -DGA_P2)
+gcc "${GAFLAGS[@]}" -fsanitize=address,undefined -o "$OUT/ga-host" "$HERE/gpuabi.c"
+gcc "${GAFLAGS[@]}" -o "$OUT/ga-host-plain" "$HERE/gpuabi.c"
+gcc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -o "$OUT/ga-mkelf" "$HERE/gpuabi_mkelf.c"
+ok "host gcc 编 ga-host（ASan/UBSan）/ ga-host-plain / ga-mkelf"
+mkdir -p "$OUT/gawork"
+( ASAN_OPTIONS=detect_leaks=0:handle_segv=0:handle_sigbus=0:allow_user_segv_handler=1 timeout 300 python3 -I "$HERE/tools/gpuabi-selftest.py" "$OUT/ga-host" "$OUT/ga-mkelf" "$HERE/tools/ref_hash.py" "$OUT/gawork" "$HERE/abi_intro.h" > "$OUT/ga.selftest.txt" 2>&1 ) && ok "gpuabi 自测通过（ASan 版：夹具 / 畸形 ELF / 环 / segv / hang / 截断 / --ref）" || { fail "gpuabi 自测失败（ASan 版）"; tail -20 "$OUT/ga.selftest.txt" >&2; }
+rm -rf "$OUT/gawork-plain"; mkdir -p "$OUT/gawork-plain"
+( timeout 300 python3 -I "$HERE/tools/gpuabi-selftest.py" "$OUT/ga-host-plain" "$OUT/ga-mkelf" "$HERE/tools/ref_hash.py" "$OUT/gawork-plain" "$HERE/abi_intro.h" > "$OUT/ga.selftest-plain.txt" 2>&1 ) && ok "gpuabi 自测通过（无 sanitizer 版：真 SIGSEGV 守卫）" || { fail "gpuabi 自测失败（无 sanitizer 版）"; tail -20 "$OUT/ga.selftest-plain.txt" >&2; }
+# 不带任何参数直接跑（host 上没有 /vendor）：必须 exit 0 且末行 G0 done
+( timeout 30 "$OUT/ga-host-plain" > "$OUT/ga.noargs.txt" 2> "$OUT/ga.noargs.err" ) && ok "libgpuabi 无参数 exit 0" || fail "libgpuabi 无参数没有 exit 0"
+[ "$(tail -n1 "$OUT/ga.noargs.txt" | cut -c1-8)" = "G0 done " ] && ok "libgpuabi 末行 G0 done" || fail "libgpuabi 末行不是 G0 done"
+mustnot '[^ -~]' "$OUT/ga.noargs.txt" "libgpuabi 输出全是可见 ASCII"
+mustnot '.{201,}' "$OUT/ga.noargs.txt" "libgpuabi 每行 <= 200 字节"
+
+# ---------- 7) G0C QTI：libgpuqti.so（JNI，handle 序列化 / 变异 / 导入） ----------
+"$T/aarch64-linux-android29-clang" -O2 -Wall -Wextra -Werror -shared -fPIC -fvisibility=hidden -s -o "$OUT/libgpuqti.so" "$HERE/gpuqti_jni.c" -llog -ldl
+ok "NDK 编 libgpuqti.so（JNI，-Werror）"
+"$T/llvm-readelf" -d "$OUT/libgpuqti.so" | grep NEEDED > "$OUT/needed-gq.txt" || true
+if grep -Ev 'liblog\.so|libc\.so|libdl\.so|libm\.so' "$OUT/needed-gq.txt" | grep -q .; then fail "libgpuqti.so 的 NEEDED 超出 liblog/libc/libdl/libm"; cat "$OUT/needed-gq.txt" >&2; else ok "libgpuqti.so NEEDED 只有 liblog/libc/libdl（EGL / GLES / nativewindow 全 dlopen）"; fi
+"$T/llvm-nm" -D --defined-only "$OUT/libgpuqti.so" | awk '{print $3}' | sort > "$OUT/exports-gq.txt"
+if grep -Ev '^(JNI_OnLoad|Java_com_xycs_vmbench_GpuQtiNative_(abi|produce|payload|fds|prodInfo|info|release|consume))$' "$OUT/exports-gq.txt" | grep -q .; then fail "libgpuqti.so 导出了多余符号"; cat "$OUT/exports-gq.txt" >&2; else ok "libgpuqti.so 只导出 GpuQtiNative_{abi,produce,payload,fds,prodInfo,info,release,consume}"; fi
+for fn in abi produce payload fds prodInfo info release consume; do grep -q "GpuQtiNative_$fn\$" "$OUT/exports-gq.txt" || fail "libgpuqti.so 缺 GpuQtiNative_$fn 导出"; done
+GQFLAGS=(-std=gnu11 -Wall -Wextra -Werror -O1 -g -DGQ_SELFTEST "-I$HERE")
+gcc "${GQFLAGS[@]}" -fsanitize=address,undefined -o "$OUT/gq-host" "$HERE/gpuqti_host_test.c" -ldl -lpthread
+gcc "${GQFLAGS[@]}" -o "$OUT/gq-host-plain" "$HERE/gpuqti_host_test.c" -ldl -lpthread
+ok "host gcc 编 gq-host（ASan/UBSan，假 AHB）/ gq-host-plain"
+mkdir -p "$OUT/gqwork" "$OUT/gqwork-plain"
+( ASAN_OPTIONS=detect_leaks=0 timeout 300 "$OUT/gq-host" "$OUT/gqwork" "$HERE/tools/qti-vectors.txt" > "$OUT/gq.txt" 2> "$OUT/gq.err" ) || true
+must '^qti ok$' "$OUT/gq.txt" "gpuqti 自测通过（ASan 版：头解析 / 分类 / 计划 / 协议 / 九种假 AHB 策略 / 崩溃续跑 / 判定向量）"
+[ -s "$OUT/gq.err" ] && { fail "gpuqti 自测有 stderr 输出"; head -20 "$OUT/gq.err" >&2; } || ok "gpuqti 自测无 sanitizer 报错"
+( timeout 300 "$OUT/gq-host-plain" "$OUT/gqwork-plain" "$HERE/tools/qti-vectors.txt" > "$OUT/gq-plain.txt" 2> "$OUT/gq-plain.err" ) || true
+must '^qti ok$' "$OUT/gq-plain.txt" "gpuqti 自测通过（无 sanitizer 版）"
+
 if [ "$FAILED" -ne 0 ]; then echo "check-gpuprobe: 有失败项" >&2; exit 1; fi
+if [ "${#SKIPPED[@]}" -gt 0 ]; then
+  echo "================ check-gpuprobe: 有 ${#SKIPPED[@]} 项被跳过（不算通过，只是这台机器上没法测） ================"
+  for sk in "${SKIPPED[@]}"; do echo "  SKIPPED: $sk"; done
+  if [ "${GPUPROBE_STRICT:-0}" = "1" ]; then echo "check-gpuprobe: GPUPROBE_STRICT=1，有跳过项，退出码 3" >&2; exit 3; fi
+fi
 echo "check-gpuprobe: 全部通过（产物在 $OUT）"
-md5sum "$OUT/libkgslprobe.so" "$OUT/libgpuprobe.so" "$OUT/libgputrace.so"
+md5sum "$OUT/libkgslprobe.so" "$OUT/libgpuprobe.so" "$OUT/libgputrace.so" "$OUT/libgpuabi.so" "$OUT/libgpuqti.so"

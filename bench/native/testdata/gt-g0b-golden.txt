@@ -1,0 +1,38 @@
+G0 PASS trace.real proc=ok filt=ok kgsl_calls=16 total_calls=26 threads=1 dur_ms=1234 events_dropped=0 gl_gpucmd=6 vk_gpucmd=0
+G0 PASS trace.gl result=ok ver=Adreno_830 draws=21 readback=ok csum=deadbeef
+G0 PASS trace.vk result=ok ver=Adreno_830_v1.3 draws=22 readback=ok csum=00000000
+G0 PASS trace.ahb result=ok ver=na draws=0 readback=ok csum=00000000
+G0 INFO trace.gl fence=ok native_fence=ok
+G0 INFO trace.vk timeline=ok
+G0 PASS ahb.egl_import cpu=ok gpu=ok dmabuf_direct=unsupported
+G0 INFO trace.cost trap_p50_ns=1549 trap_p99_ns=1598 svc_p50_ns=2816 svc_p99_ns=5767168 calib_n=100 via=seccomp hist_err=12pct
+G0 INFO trace.gpucmd gl_ok=6 gl_try=6 vk_ok=0 vk_try=0
+G0 INFO trace.fwd est_p50_us=3.0 est_p99_us=3.8 model=v1 basis=getppid_min_path gate_proxy=ok iter_kgsl_p50=0 frame_est_ms=na frame_gate_proxy=na review=0
+G0 INFO trace.verdict fwd=BLOCKER unknown=2 denied=2 useaddr=1 heap_direct=1 map_user_mem=1 reason=map_user_mem
+G0 INFO trace.cover fwd_conditional=1 not_observed=perf_event_open,ion_semantics slot_overflow=0 open_overflow=0 tslot_overflow=0 ring_n=26 dropped=0
+G0 INFO trace.unknown.1 cmd=c0400999 name=UNK_09_99 type=09 nr=99 dir=rw size=64 n=1 ret=ok ptrs=@8,@24 hex0=0000000000000000001000e07f000000
+G0 INFO trace.unknown.2 cmd=c0300915 name=MAP_USER_MEM type=09 nr=15 dir=rw size=48 n=1 ret=EINVAL ptrs=none hex0=na
+G0 INFO trace.denied.1 cmd=GPUMEM_ALLOC_ID err=EACCES n=2
+G0 INFO trace.denied.2 cmd=READ_CALIBRATED_TIMESTAMPS err=EPERM n=1
+G0 INFO trace.block n=3 max_ms=6.0 cmds=TIMELINE_WAIT:3 errs=ETIMEDOUT:2,EINTR:1,EAGAIN:0
+G0 INFO trace.tbi tagged=6 of=17 top=0xb4
+G0 INFO trace.type kgsl=16 dmabuf=0 sync=0 dmaheap=0 ion=0 binder=1 other=0
+G0 INFO trace.cmd.01 cmd=GPU_COMMAND cls=kgsl val=c040094a n=6 err=0 sz=64 dir=rw p50_us=3.3 p99_us=3.3 max_us=3.5 shape=@8,@24,@40 fdout=none
+G0 INFO trace.cmd.02 cmd=TIMELINE_WAIT cls=kgsl val=40280959 n=3 err=3 sz=40 dir=w p50_us=4718.6 p99_us=5767.2 max_us=6000.0 shape=@16 fdout=none
+G0 INFO trace.cmd.03 cmd=GPUMEM_ALLOC_ID cls=kgsl val=c0300934 n=2 err=2 sz=48 dir=rw p50_us=0.8 p99_us=0.8 max_us=0.8 shape=none fdout=none
+G0 INFO trace.cmd.04 cmd=UNK_09_99 cls=kgsl val=c0400999 n=1 err=0 sz=64 dir=rw p50_us=0.6 p99_us=0.6 max_us=0.6 shape=@8,@24 fdout=none
+G0 INFO trace.cmd.05 cmd=GPUOBJ_IMPORT cls=kgsl val=c0200948 n=1 err=0 sz=32 dir=rw p50_us=0.5 p99_us=0.5 max_us=0.5 shape=@0 fdout=none
+G0 INFO trace.cmd.06 cmd=READ_CALIBRATED_TIMESTAMPS cls=kgsl val=c0200960 n=1 err=1 sz=32 dir=rw p50_us=0.8 p99_us=0.8 max_us=0.8 shape=@0,@8,@16 fdout=none
+G0 INFO trace.cmd.07 cmd=MAP_USER_MEM cls=kgsl val=c0300915 n=1 err=1 sz=48 dir=rw p50_us=0.5 p99_us=0.5 max_us=0.5 shape=none fdout=none
+G0 INFO trace.cmd.08 cmd=SYNCSOURCE_CREATE_FENCE cls=kgsl val=c0180942 n=1 err=0 sz=24 dir=rw p50_us=0.5 p99_us=0.5 max_us=0.5 shape=none fdout=@4
+G0 INFO trace.field.1 cmd=GPUOBJ_IMPORT f=type min=2 max=2 vals=0x2
+G0 INFO trace.field.2 cmd=GPUOBJ_IMPORT f=flags min=0 max=0 vals=0x0
+G0 INFO trace.field.3 cmd=GPU_COMMAND f=flags min=4660 max=4660 vals=0x1234
+G0 INFO trace.field.4 cmd=GPU_COMMAND f=numcmds min=7 max=9 vals=0x7,0x9
+G0 INFO trace.field.5 cmd=GPU_COMMAND f=numobjs min=3 max=3 vals=0x3
+G0 INFO trace.field.6 cmd=GPU_COMMAND f=numsyncs min=2 max=2 vals=0x2
+G0 INFO trace.fdout.1 cmd=SYNCSOURCE_CREATE_FENCE off=@4 n=1
+G0 INFO trace.mmap.kgsl n=2 len_min=4096 len_max=8192 fixed=1 hint=1 in_svm=1 err=1 prot=rw/r
+G0 INFO trace.mmap.dmabuf n=1 len_min=65536 len_max=65536 fixed=0 hint=0 in_svm=0 err=0 prot=r
+G0 INFO trace.open.1 path=/dev/kgsl-3d0 cls=kgsl n=1 err=0
+G0 INFO trace.open.2 path=/dev/ion cls=ion n=1 err=1

@@ -1651,6 +1651,106 @@ public final class LogDigest {
     }
   }
 
+  // ---------------------------------------------------------------- GPU 直通 G0C
+
+  /** 摘要里「GPU 直通 G0C」一段给的字数（约）；VmEngine 把它算进给摘要留的余地 */
+  public static final int GPU_C_BUDGET = 4400;
+
+  /**
+   * 「GPU 直通 G0C」：App 的「GPU 直通 G0C 测量」（{@link GpuProbeC}）收到的 G0 行（格式同 {@link Gpu}），不并入 {@link Gpu}（G0A / G0B 的摘要和判决不变）。
+   * 结构：标题 + 一行总览 + 一行读法 + 五块（每帧调用 N、显存对象 BO、Vulkan、库 ABI、QTI 句柄）；块文字和中文读数由 {@link GpuVerdict.G0c#digestBlocks} 算，
+   * 这里只排版：每块先放 FAIL / SKIP，再放要人看的，最后放明细；字数不够时同 {@link Gpu} 的「注水」分配，压缩的是明细。
+   * 原始 ser.* / ext.NN / sh.* / qti.t.* / qti.map.* 不进摘要（只在 logs/gpu-g0c-*.txt 里）。探针输出是别人的进程里读到的东西：每行先清洗，不会冒充摘要标题。
+   * 放在「GPU 直通探路」后面、「启动信息」前面。没测过（或收到的不是 G0C 的行）返回 null。收集和读取在不同线程，所以 synchronized。
+   */
+  public static final class GpuC {
+    private static final int MAX_LINES = 1000;
+    private static final int MIN_TAKE = 80;
+    /** {标题, 上限}；块的顺序就是放进摘要的顺序 */
+    private static final String[][] BLOCKS = {{"每帧调用 N", "1000"}, {"显存对象 BO", "550"}, {"Vulkan", "800"}, {"库 ABI", "850"}, {"QTI 句柄", "650"}};
+
+    private final ArrayList<String> lines = new ArrayList<>();
+    private String when = "";
+    private boolean staleBuild;
+
+    /** 记下结果的时间和是否来自别的系统版本；每次 {@link #set} 会清掉 */
+    public synchronized void setMeta(String time, boolean otherBuild) {
+      when = time == null ? "" : GpuVerdict.sanitize(time);
+      staleBuild = otherBuild;
+    }
+
+    /** 收一份 G0C 输出：只收以「G0 」开头的行，每行清洗，最多 1000 行；null / 空 / 没有 G0 行 = 清空 */
+    public synchronized void set(String raw) {
+      lines.clear();
+      when = "";
+      staleBuild = false;
+      if (raw == null || raw.isEmpty()) return;
+      for (String l : raw.split("\n", -1)) {
+        if (lines.size() >= MAX_LINES) break;
+        if (!l.startsWith("G0 ")) continue;
+        String s = GpuVerdict.sanitize(l);
+        if (s.length() > 3) lines.add(s);
+      }
+    }
+
+    public synchronized void clear() {
+      lines.clear();
+      when = "";
+      staleBuild = false;
+    }
+
+    public synchronized boolean isEmpty() {
+      return lines.isEmpty();
+    }
+
+    /** 摘要里的「GPU 直通 G0C」一段（budget 字左右）；没数据返回 null */
+    public synchronized String section(int budget) {
+      if (lines.isEmpty()) return null;
+      try {
+        Map<String, GpuVerdict.Rec> m = GpuVerdict.parse(String.join("\n", lines));
+        GpuVerdict.G0c.Result r = GpuVerdict.G0c.decide(m);
+        if (r.reason.equals("no_g0c")) return null;  // 收到的不是 G0C 的输出：不放空标题
+        String[] blocks = GpuVerdict.G0c.digestBlocks(m, r);
+        StringBuilder out = new StringBuilder("==GPU 直通 G0C==\n");
+        out.append("G0C=").append(GpuVerdict.G0c.gateZh(r));
+        if (!when.isEmpty()) out.append(" 时间=").append(when);
+        if (staleBuild) out.append(" 旧版本（系统版本变了，结论过期，要重测）");
+        out.append(' ').append(GpuVerdict.G0c.overview(r)).append('\n');
+        out.append(GpuVerdict.G0c.LEGEND).append('\n');
+        List<Smooth.Part> parts = new ArrayList<>();
+        for (int i = 0; i < BLOCKS.length; i++) {
+          String text = blocks[i] == null ? "" : blocks[i].trim();
+          parts.add(new Smooth.Part("--" + BLOCKS[i][0] + "--\n", text.isEmpty() ? "（没有）" : Gpu.wrapSpaces(text), Integer.parseInt(BLOCKS[i][1]), "H"));
+        }
+        int fixed = out.length();
+        for (Smooth.Part p : parts) {
+          fixed += p.head.length() + 2;
+          p.take = Math.min(p.text.length() + 1, p.cap);
+        }
+        // 字数不够时「注水」：短的块拿够自己要的，长的块共用剩下的（和 Gpu.section 同一个算法）
+        int avail = budget - fixed;
+        long need = 0;
+        for (Smooth.Part p : parts) need += p.take;
+        if (need > avail) {
+          int lo = MIN_TAKE, hi = 0;
+          for (Smooth.Part p : parts) hi = Math.max(hi, p.take);
+          while (lo < hi) {
+            int mid = (lo + hi + 1) / 2;
+            long sum = 0;
+            for (Smooth.Part p : parts) sum += Math.min(p.take, mid);
+            if (sum <= avail) lo = mid;
+            else hi = mid - 1;
+          }
+          for (Smooth.Part p : parts) p.take = Math.min(p.take, lo);
+        }
+        for (Smooth.Part p : parts) out.append(p.head).append(Scene.fitLines(p.text, p.take, 'H')).append('\n');
+        return out.toString();
+      } catch (RuntimeException e) {
+        return null;
+      }
+    }
+  }
+
   // ---------------------------------------------------------------- GPU 直通 G2 自检
 
   /**
@@ -1846,6 +1946,19 @@ public final class LogDigest {
   }
 
   /** 把一段放进摘要最前面（「启动信息」前面；没有这一节就放在「里程碑」前面，再没有就接在最后） */
+  /**
+   * 两个 GPU 段（GPU 直通探路 / G0C）的字数分配：基础摘要至少留 8000 字，现场 + 流畅度先占，剩下的（avail）分给两个 GPU 段；
+   * 放得下就原样（返回 {GPU_BUDGET, GPU_C_BUDGET}），放不下 G0C 拿约 45%、各最少 1000。返回 {gpu 段预算, G0C 段预算}。
+   * 没有对应段（长度 <= 0）时不给它留字。
+   */
+  public static int[] gpuBudgets(int sceneLen, int smoothLen, int gpuLen, int gcLen) {
+    int avail = Math.max(0, MAX_CHARS - 8000 - Math.max(0, sceneLen) - Math.max(0, smoothLen));
+    if (Math.max(0, gpuLen) + Math.max(0, gcLen) <= avail) return new int[] {GPU_BUDGET, GPU_C_BUDGET};
+    int cb = Math.max(1000, Math.min(GPU_C_BUDGET, gpuLen <= 0 ? avail : avail * 45 / 100));
+    int pb = Math.max(1000, Math.min(GPU_BUDGET, avail - cb));
+    return new int[] {pb, cb};
+  }
+
   public static String insertTop(String digest, String sec) {
     if (sec == null || sec.isEmpty()) return digest;
     int at = digest.indexOf("==启动信息==");
