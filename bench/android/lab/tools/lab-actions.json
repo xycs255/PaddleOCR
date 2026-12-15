@@ -1,0 +1,70 @@
+{
+ "version": 1,
+ "_comment": "Whitelist of remote-lab actions. Single source for Java (ActionRegistry) and Python (vmlab.py). The phone side is authoritative; this table only makes the assistant fail early. Pure ASCII on purpose: the strict Json parser rejects non-ASCII.",
+ "name_re": "^[a-z0-9_.]{1,32}$",
+ "tiers": {
+  "T0": {"default_on": true, "note": "read only"},
+  "T1": {"default_on": true, "note": "run tests, boot/stop VM"},
+  "T2": {"default_on": false, "note": "heavy GPU probes, user re-ticks each session"},
+  "TR": {"default_on": false, "note": "root read-only probes, red, 15 min max"}
+ },
+ "mutex_groups": ["none", "vm", "gpu", "root"],
+ "actions": [
+  {"name": "lab.ping", "tier": "T0", "any_session": true, "fg": false, "mutex": "none", "timeout_s": 10, "params": {}},
+  {"name": "lab.selftest", "tier": "T0", "any_session": false, "fg": false, "mutex": "none", "timeout_s": 30, "params": {}},
+  {"name": "lab.off", "tier": "T0", "any_session": false, "fg": false, "mutex": "none", "timeout_s": 10, "params": {}},
+  {"name": "device.facts", "tier": "T0", "any_session": true, "fg": false, "mutex": "none", "timeout_s": 20, "params": {}},
+  {"name": "engine.status", "tier": "T0", "any_session": false, "fg": false, "mutex": "none", "timeout_s": 15, "params": {}},
+  {"name": "digest.collect", "tier": "T0", "any_session": false, "fg": false, "mutex": "none", "timeout_s": 30, "params": {
+    "scope": {"t": "enum", "values": ["current", "vm", "none"], "def": "current"},
+    "vm": {"t": "str", "re": "^(first|[a-z0-9]{4,32})$", "optional": true},
+    "maxChars": {"t": "int", "min": 2000, "max": 24000, "def": 24000}}},
+  {"name": "log.tail", "tier": "T0", "any_session": false, "fg": false, "mutex": "none", "timeout_s": 30, "params": {
+    "source": {"t": "enum", "values": ["console", "errors", "boot_digest", "last_fail", "crash"], "def": "console"},
+    "lines": {"t": "int", "min": 1, "max": 400, "def": 100}}},
+  {"name": "frame.stats", "tier": "T0", "any_session": false, "fg": false, "mutex": "none", "timeout_s": 60, "params": {
+    "windowSec": {"t": "int", "min": 1, "max": 30, "def": 5}}},
+  {"name": "history.list", "tier": "T0", "any_session": false, "fg": false, "mutex": "none", "timeout_s": 10, "params": {
+    "n": {"t": "int", "min": 1, "max": 50, "def": 10}}},
+  {"name": "cancel", "tier": "T0", "any_session": false, "fg": false, "mutex": "none", "timeout_s": 10, "params": {
+    "target": {"t": "id"}}},
+
+  {"name": "vm.boot", "tier": "T1", "any_session": false, "fg": false, "mutex": "vm", "timeout_s": 660, "params": {
+    "vm": {"t": "str", "re": "^(first|[a-z0-9]{4,32})$", "def": "first"},
+    "mode": {"t": "enum", "values": ["safe", "fast"], "def": "safe"},
+    "cohostTest": {"t": "bool", "def": false},
+    "waitSec": {"t": "int", "min": 30, "max": 600, "def": 300},
+    "digest": {"t": "bool", "def": false}}},
+  {"name": "vm.stop", "tier": "T1", "any_session": false, "fg": false, "mutex": "vm", "timeout_s": 90, "params": {
+    "how": {"t": "enum", "values": ["shutdown", "force"], "def": "shutdown"}}},
+  {"name": "vm.restart", "tier": "T1", "any_session": false, "fg": false, "mutex": "vm", "timeout_s": 330, "params": {}},
+  {"name": "bench.m0", "tier": "T1", "any_session": false, "fg": false, "mutex": "vm", "timeout_s": 370, "params": {
+    "settleMaxSec": {"t": "int", "min": 0, "max": 120, "def": 60}}},
+  {"name": "bench.m0.both", "tier": "T1", "any_session": false, "fg": false, "mutex": "vm", "timeout_s": 630, "params": {}},
+  {"name": "bench.mech", "tier": "T1", "any_session": false, "fg": false, "mutex": "vm", "timeout_s": 300, "params": {
+    "target": {"t": "enum", "values": ["host", "uml"], "def": "host"}}},
+  {"name": "cohost.m1", "tier": "T1", "any_session": false, "fg": false, "mutex": "vm", "timeout_s": 90, "params": {}},
+  {"name": "cohost.c0", "tier": "T1", "any_session": false, "fg": false, "mutex": "vm", "timeout_s": 90, "params": {}},
+  {"name": "gpu.g0a", "tier": "T1", "any_session": false, "fg": false, "mutex": "gpu", "timeout_s": 120, "params": {}},
+  {"name": "gpu.g2", "tier": "T1", "any_session": false, "fg": false, "mutex": "gpu", "timeout_s": 330, "params": {
+    "waitSec": {"t": "int", "min": 30, "max": 300, "def": 120}}},
+  {"name": "vm.netdiag", "tier": "T1", "any_session": false, "fg": false, "mutex": "vm", "timeout_s": 60, "params": {}},
+  {"name": "vm.scene", "tier": "T1", "any_session": false, "fg": false, "mutex": "vm", "timeout_s": 360, "params": {}},
+  {"name": "vm.smooth", "tier": "T1", "any_session": false, "fg": true, "mutex": "vm", "timeout_s": 360, "params": {
+    "autoSwipe": {"t": "bool", "def": false}}},
+
+  {"name": "gpu.g0b", "tier": "T2", "any_session": false, "fg": true, "mutex": "gpu", "timeout_s": 150, "params": {
+    "ramp": {"t": "bool", "def": false}}},
+  {"name": "gpu.g0c", "tier": "T2", "any_session": false, "fg": false, "mutex": "gpu", "timeout_s": 240, "params": {}},
+  {"name": "gpu.qti", "tier": "T2", "any_session": false, "fg": false, "mutex": "gpu", "timeout_s": 240, "params": {}},
+
+  {"name": "root.virt", "tier": "TR", "any_session": false, "fg": false, "mutex": "root", "timeout_s": 30, "params": {}},
+  {"name": "root.cpufreq", "tier": "TR", "any_session": false, "fg": false, "mutex": "root", "timeout_s": 30, "params": {}},
+  {"name": "root.thermal", "tier": "TR", "any_session": false, "fg": false, "mutex": "root", "timeout_s": 30, "params": {}},
+  {"name": "root.selinux", "tier": "TR", "any_session": false, "fg": false, "mutex": "root", "timeout_s": 30, "params": {}},
+  {"name": "root.sample", "tier": "TR", "any_session": false, "fg": false, "mutex": "root", "timeout_s": 150, "params": {
+    "what": {"t": "enum", "values": ["thermal", "cpufreq"], "def": "thermal"},
+    "seconds": {"t": "int", "min": 5, "max": 120, "def": 30},
+    "stepSec": {"t": "int", "min": 1, "max": 10, "def": 2}}}
+ ]
+}
