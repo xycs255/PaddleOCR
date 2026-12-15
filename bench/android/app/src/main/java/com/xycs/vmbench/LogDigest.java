@@ -216,6 +216,10 @@ public final class LogDigest {
     "Kernel panic", "BUG:", "Oops", "Segmentation fault", "stub is gone", "Attempted to kill init",
     // init 报的「某某服务被信号杀了」：6 = abort，11 = 段错误，7 = 总线错误，4 = 非法指令（9 是正常的 kill，不算）
     "received signal 6", "received signal 11", "received signal 7", "received signal 4",
+    // #64 zygote poll() 返回 -1（非 EINTR）：内核补丁 0035 的警告「um: syscall N returned -5xx to user space (comm, pid)」（正常开机一次都不该有；
+    // 要带 " (" 才算，免得「back to user space now」这类普通文字误报），和 Zygote 抛出的 RuntimeException("poll failed")，
+    // logcat 里是「java.lang.RuntimeException: poll failed」；不能只写 "poll failed"：epoll failed / ppoll failed 在正常开机里也有
+    "to user space (", "RuntimeException: poll failed",
   };
   /** 可能有关的字样（正常开机里也有）：篇幅不够时先让给上面那些。不能写 "tombstone"：tombstoned 服务每次开机都会启动，会整片误报 */
   private static final String[] CRASH_WEAK = {"crash_dump", "Tombstone written", "died", "watchdog"};
@@ -252,12 +256,14 @@ public final class LogDigest {
   private static final String[] PERF_PREFIX = {
     "STAT ", "PERF ", "PERF-", "手机：", "测速", "两种模式对比（", "交接计数", "同址入口计数", "项目 ", "判定：", "同址模式：达标", "不下判定",
     "另一种模式还没测", "还没有记录",
+    // v120：摘要里 M0 基准的倍数块（标题行）
+    "M0 基准（",
   };
   /** /proc/umlstat、/proc/cohost 的计数行（测速表里「交接计数」那段，前面是测速项的名字） */
   private static final Pattern PERF_STAT_ROW = Pattern.compile(
       "^[a-z][a-z0-9_]*(_p[01])? (policy \\d|waits \\d|kern_spin |stub_spin |avg_ns |cohost )");
-  /** 测速表里一行的结尾：「慢 3.7 倍」「快 1.2 倍」，或对比表里的「<500ns 达标」 */
-  private static final Pattern PERF_ROW_END = Pattern.compile("(?:[慢快] [0-9.]+ 倍|<[0-9.]+(?:ns|us|ms|s) +(?:达标|没达标|比安全慢|-))\\s*$");
+  /** 测速表里一行的结尾：「慢 3.7 倍」「快 1.2 倍」，对比表里的「<500ns 达标」，或 M0 基准倍数块里的「×1.8」「×-」（手机是 0 时没有倍数） */
+  private static final Pattern PERF_ROW_END = Pattern.compile("(?:[慢快] [0-9.]+ 倍|<[0-9.]+(?:ns|us|ms|s) +(?:达标|没达标|比安全慢|-)|(?:^|\\s)\\S+\\s+\\S+\\s+×(?:[0-9.]+|-))\\s*$");
 
   /**
    * 测速输出：vmperf 的 STAT / PERF 行、测速表和「两种模式对比」表（含 /proc/umlstat、/proc/cohost 的计数行）、测速命令的回显。
@@ -269,7 +275,7 @@ public final class LogDigest {
     if (s.startsWith("注意：", body) && (s.contains("那次") || s.contains("两次的"))) return true;
     String b = body == 0 ? s : s.substring(body);
     if (b.length() > 0 && b.charAt(0) >= 'a' && b.charAt(0) <= 'z' && PERF_STAT_ROW.matcher(b).find()) return true;
-    return (b.indexOf('倍') >= 0 || b.indexOf('<') >= 0) && PERF_ROW_END.matcher(b).find();
+    return (b.indexOf('倍') >= 0 || b.indexOf('<') >= 0 || b.indexOf('×') >= 0) && PERF_ROW_END.matcher(b).find();
   }
 
   static boolean isCrash(String s) {

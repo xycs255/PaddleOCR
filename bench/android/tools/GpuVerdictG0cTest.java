@@ -674,6 +674,90 @@ public final class GpuVerdictG0cTest {
     }
   }
 
+  /** v120：NO_ID_INTS 正面标签（总览 / 中文说明 / 注意事项 / 三个级别 / 旧日志） */
+  static void noIdInts() {
+    String[] lvs = {"gl", "lock", "import"};
+    String[] stg = {"weak", "weak", "weak"};  // 强度恒 weak：证据只有「对照通过」，不比同级 ACCEPTS 的弱档强
+    for (int i = 0; i < 3; i++) {
+      GpuVerdict.G0c.Result r = decide(fixture("G0 INFO qti.verdict verdict=NO_ID_INTS reason=no_id_ints strong=0 rejects=none level=" + lvs[i] + " strength=" + stg[i] + " pass=a"));
+      ok(r.qti.equals("NO_ID_INTS") && r.qtiLevel.equals(lvs[i]) && r.qtiStrength.equals(stg[i]) && !r.qtiStrong, "NO_ID_INTS 解析 " + lvs[i] + "：" + r.qti + r.qtiLevel + r.qtiStrength);
+      ok(r.gate.equals("G0C_COMPLETE"), "NO_ID_INTS 算跑完：" + r.gate);
+      String ov = GpuVerdict.G0c.overview(r);
+      ok(ov.contains("QTI=NO_ID_INTS(" + lvs[i] + "/" + stg[i] + ")"), "overview：" + ov);
+      String zh = GpuVerdict.G0c.qtiZh(r);
+      ok(zh.contains("没认出") && zh.contains("可能不需要改写") && zh.contains("E1 验证"), "qtiZh 写「没认出」而不是「没有」：" + zh);
+      ok(!zh.contains("无需改写") && !zh.contains("没有需要改写") && !zh.contains("只剩 fd 的翻译：") && !zh.contains("读写已经通过") && !zh.contains("没有结论"), "qtiZh 不把没找到写成没有：" + zh);
+      ok(zh.contains("启发式") && zh.contains("fd"), "qtiZh 保留启发式 / fd：" + zh);
+      if (i == 0) ok(zh.contains("GPU 读写通过"), "gl 级才说 GPU 读写：" + zh);
+      if (i == 1) ok(zh.contains("CPU 读出固定像素") && zh.contains("没有验证 GPU") && !zh.contains("GPU 读写通过"), "lock 级只说 CPU 读固定像素：" + zh);
+      if (i == 2) ok(zh.contains("只到「导入」") && !zh.contains("读写通过") && !zh.contains("读出固定像素"), "import 级强调只到导入、不说读写：" + zh);
+      boolean noConcl = false;
+      for (String w : r.warnings) if (w.contains("QTI 没有结论")) noConcl = true;
+      ok(!noConcl, "warnings 不含「QTI 没有结论」：" + r.warnings);
+      boolean note = false;
+      for (String w : r.notes) if (w.contains("pid/id 样整数")) note = true;
+      ok(note, "notes 里有一条记录：" + r.notes);
+      String sum = GpuVerdict.G0c.summary(GpuVerdict.parse(String.join("\n", fixture("G0 INFO qti.verdict verdict=NO_ID_INTS reason=no_id_ints strong=0 rejects=none level=" + lvs[i] + " strength=" + stg[i] + " pass=a"))), r, "d");
+      ok(sum.contains("△ ") && !sum.contains("✓ QTI") && sum.contains("NO_ID_INTS"), "summary 标记恒为 △（启发式「没找到」不给 ✓）" + lvs[i]);
+    }
+    // 缺 level 字段（旧日志 / `-`）：不给正面结论
+    GpuVerdict.G0c.Result rl = decide(fixture("G0 INFO qti.verdict verdict=NO_ID_INTS reason=no_id_ints strong=0 rejects=none level=- strength=weak pass=a"));
+    ok(GpuVerdict.G0c.qtiZh(rl).contains("没有可靠结论") || GpuVerdict.G0c.qtiZh(rl).contains("没认出"), "缺级别不给 gl 路径的正面句：" + GpuVerdict.G0c.qtiZh(rl));
+    // A 的 gl 级证据被 Q 的 lock 级结论盖住时，段落里补一句
+    GpuVerdict.G0c.Result rq = decide(fixture("G0 INFO qti.verdict verdict=ACCEPTS_REWRITE reason=none strong=0 rejects=none level=lock strength=medium pass=q",
+        "G0 INFO qti.evid use_a=glr use_q=lock lvl_a=gl lvl_q=lock"));
+    String para = GpuVerdict.G0c.qtiParagraphZh(new java.util.HashMap<>(), rq);
+    ok(para.contains("GPU 缓冲那一遍的级别是 gl"), "pass=q 且 lvl_a > lvl_q 时补一句：" + para);
+    // 旧日志没有 strength / level 字段：强度按 weak 兜底
+    GpuVerdict.G0c.Result r = decide(fixture("G0 INFO qti.verdict verdict=NO_ID_INTS reason=no_id_ints strong=0 rejects=none"));
+    ok(r.qti.equals("NO_ID_INTS") && r.qtiStrength.equals("weak"), "无 strength 字段兜底 weak：" + r.qtiStrength);
+    // v119 的旧日志（INCONCLUSIVE + no_id_ints）：仍按「没有结论」显示，不回溯
+    r = decide(fixture("G0 INFO qti.verdict verdict=INCONCLUSIVE reason=no_id_ints strong=0 rejects=none"));
+    String zh = GpuVerdict.G0c.qtiZh(r);
+    ok(r.qti.equals("INCONCLUSIVE") && zh.contains("没有结论") && zh.contains("弱利好") || zh.contains("没有结论"), "旧日志仍显示没有结论：" + zh);
+    // 其它判决的总览没有被动到
+    ok(GpuVerdict.G0c.overview(decide(fixture())).contains("QTI=ACCEPTS_REWRITE"), "ACCEPTS 总览不变");
+    // qtiVerdict 直接调用：预算没做完仍 INCONCLUSIVE（顺序）；REJECTS 优先
+    GpuVerdict.G0c.QtiIn in = new GpuVerdict.G0c.QtiIn();
+    in.prodOk = true;
+    in.ctrl1 = in.ctrl2 = GpuVerdict.G0c.R_OK;
+    in.xproc = true;
+    in.relPlanned = 17;
+    in.relDone = 17;
+    in.useMode = GpuVerdict.G0c.UM_IMPORT;
+    GpuVerdict.G0c.QtiOut o = GpuVerdict.G0c.qtiVerdict(in);
+    ok(o.verdict.equals("NO_ID_INTS") && o.reason.equals("no_id_ints") && o.level == GpuVerdict.G0c.L_IMPORT && o.strength.equals("weak") && !o.strong, "qtiVerdict import 级：" + o.verdict + o.strength);
+    in.useMode = GpuVerdict.G0c.UM_GLR;
+    o = GpuVerdict.G0c.qtiVerdict(in);
+    ok(o.verdict.equals("NO_ID_INTS") && o.level == GpuVerdict.G0c.L_GL && o.strength.equals("weak") && !o.strong, "qtiVerdict gl 级强度也是 weak：" + o.strength);
+    in.xproc = false;  // NO_ID_INTS 不看 xproc（真实消费者恒为独立进程；防御性）
+    o = GpuVerdict.G0c.qtiVerdict(in);
+    ok(o.verdict.equals("NO_ID_INTS"), "xproc=0 + 无整数：判决不看 xproc：" + o.verdict);
+    in.xproc = true;
+    in.magDone = 3;
+    in.magOk = 3;  // 魔数改写全被接受也不降级（没有整数、没有改写对象，强度本来就是 weak）
+    o = GpuVerdict.G0c.qtiVerdict(in);
+    ok(o.verdict.equals("NO_ID_INTS") && o.strength.equals("weak"), "魔数全被接受 + 无整数：仍 weak：" + o.verdict + o.strength);
+    in.relDone = 11;
+    o = GpuVerdict.G0c.qtiVerdict(in);
+    ok(o.verdict.equals("INCONCLUSIVE") && o.reason.equals("budget"), "预算没做完仍 INCONCLUSIVE：" + o.verdict + o.reason);
+    // 两遍合并：A 做了但没结论（budget / too_few / produce_failed / layout），Q 的「没找到」不能翻成正面；A 没做才用 Q
+    GpuVerdict.G0c.QtiOut qn = new GpuVerdict.G0c.QtiOut();
+    qn.verdict = "NO_ID_INTS";
+    qn.reason = "no_id_ints";
+    qn.strength = "weak";
+    qn.level = GpuVerdict.G0c.L_LOCK;
+    for (String rs : new String[] {"budget", "too_few", "produce_failed", "layout"}) {
+      GpuVerdict.G0c.QtiOut ai = new GpuVerdict.G0c.QtiOut();
+      ai.reason = rs;
+      ai.level = GpuVerdict.G0c.L_GL;
+      GpuVerdict.G0c.QtiComb cb = GpuVerdict.G0c.qtiCombine(ai, qn);
+      ok(cb.verdict.equals("INCONCLUSIVE") && cb.reason.equals(rs), "A " + rs + " + Q NO_ID_INTS -> INCONCLUSIVE：" + cb.verdict + cb.reason);
+    }
+    GpuVerdict.G0c.QtiComb cq = GpuVerdict.G0c.qtiCombine(null, qn);
+    ok(cq.verdict.equals("NO_ID_INTS") && cq.pass.equals("q") && cq.strength.equals("weak"), "A 没做 + Q NO_ID_INTS -> NO_ID_INTS pass=q：" + cq.verdict + cq.pass);
+  }
+
   public static void main(String[] args) {
     complete();
     states();
@@ -684,6 +768,7 @@ public final class GpuVerdictG0cTest {
     qtiLines();
     qtiFlow();
     qtiOnly();
+    noIdInts();
     robust();
     regression();
     System.out.println("GpuVerdictG0cTest: " + pass + " 通过，" + fail + " 失败");

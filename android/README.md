@@ -307,6 +307,23 @@ KernelPatch 原本是贴在真 arm64 内核镜像上的。这里把它不依赖 
 所以内核版本写成 GKI 的格式 `7.2.99-rc4-android14-vm`，直接安装就能用（云端验证过官方和 Nova 两家）。
 App 的「一键安装」（在虚拟机里用管理器自带的 ksud `boot-patch -b /dev/block/by-name/init_boot --flash -m <kernelsu.ko>`）也还在。
 
+UI 里的提示（v120）：`RootScreen` 在「管理器已装但 KernelSU 没生效」时出现一条提示，**主推 App 的按钮**（用 App 自带、按家族选好的 kernelsu.ko 跑 ksud `boot-patch`，
+这条路径云端验证过）；管理器自己的「安装 → 直接安装」只写成「可以试，没验证过」——它按 KMI 匹配管理器内置 / 手选的 LKM，而这个内核的版本串没有小版本号，能不能匹配上没人看过。
+提示里用检测到的管理器所属家族（装的是 Nova 管理器就用 Nova 的 .ko），并提醒「开机时连按过三下音量下是安全模式，正常重启即可，不用刷」。
+状态卡和「打开管理器」下面各补了一句，`HelpScreen` 的 KernelSU 条目里也有。前提：内核版本串是 GKI 格式（见上）；管理器要和选的家族一致；
+刷完 init_boot 后（选了重启才会）虚拟机退出码 99，App 重新读 init_boot 再开机（3 次开机不足 2 分钟就停）。
+**待手机实测**：管理器真实界面里的叫法（「安装」「直接安装」）和它能否匹配这个内核，云端没看过；不一致就改 `RootScreen.ManagerHint` / `HelpScreen` 的文字。
+
+### zygote 偶发崩溃（#64）
+
+- **症状**：v59 手机上出现过一次：zygote 的 `poll()` 返回 -1、errno 不是 EINTR，Java 层是 `ZygoteServer.runSelectLoop` 抛 `RuntimeException("poll failed")`，zygote 退出。之后再没复现。
+- **假设 1**：内核内部码 `-ERESTART_RESTARTBLOCK`（516）等没有被 `do_signal` 转成重启或 `-EINTR` 就回到用户态，bionic 把它当 errno，于是「-1 + errno 5xx」，不是 EINTR。补丁 `bench/uml/patches/0035` 为此加了警告 `um: syscall N returned -5xx to user space (comm, pid)`；`0049` 修了同址入口里「restart 被跳过」的一个路径。
+- **假设 2**：stale PTE（`0038` / `0041`，见 `docs/cohost.md`），zygote 自己的页错乱、间接崩溃；0041 之后 30 次开机 0 次 stale。
+- **现状：只做监控，没有根因**。v120 起诊断摘要的「崩溃线索」认这两类行：`to user space (`（0035 的警告，正常开机一次都不该有）和 `RuntimeException: poll failed`（只认带 RuntimeException 的原文：`epoll failed` / `ppoll failed` 在正常开机里也有，不算）；自动诊断（`VmEngine.autoDiagnose`）会多打两段「内核警告」「zygote poll」。
+- **下次出现时怎么看**：崩溃线索里有 `to user space (` 就是假设 1，行里的 syscall 号（poll = 73、ppoll = 73、epoll_pwait = 22）和 comm 就是答案；没有就看 stale 计数（假设 2）。
+- **何时关闭**：连续 30 次手机开机没有 `to user space (` 也没有 `RuntimeException: poll failed`。
+- **下一步（要重编内核，这次没做）**：`to user space (` 真的出现，就在 `arch/um/kernel/process.c` 同位置多打 `regs->syscall`、信号待处理状态、`TIF_SIGPENDING` 和是否在 cohost 路径。
+
 云端测试：`tools/qemu-test.sh` 也按这个结构跑（init_boot 分区、每次开机取 ramdisk、`BOOTS=<次数>` 允许虚拟机里重启），
 `INIT_BOOT=<镜像>` 直接用修补好的镜像开机。
 

@@ -839,7 +839,7 @@ final class GpuVerdict {
     static final class Result {
       /** G0C_COMPLETE / G0C_PARTIAL / G0C_FAILED */
       String gate = "G0C_FAILED";
-      /** abi / vk / frames：OK PARTIAL FAIL SKIP；qti：ACCEPTS_REWRITE REJECTS_REWRITE INCONCLUSIVE NA */
+      /** abi / vk / frames：OK PARTIAL FAIL SKIP；qti：ACCEPTS_REWRITE REJECTS_REWRITE NO_ID_INTS（v120）INCONCLUSIVE NA */
       String abi = "SKIP", vk = "SKIP", frames = "SKIP", qti = "NA";
       boolean complete;
       /** 第一条未达标理由（ASCII 单词） */
@@ -1074,7 +1074,7 @@ final class GpuVerdict {
         r.qtiStrong = qv.get("strong").equals("1");
         r.qtiCrash = qv.get("reason").equals("unsafe");
         if (levelOf(qv.get("level")) >= 0 && !qv.get("level").isEmpty()) r.qtiLevel = qv.get("level");
-        r.qtiStrength = qv.get("strength").isEmpty() ? (r.qti.equals("REJECTS_REWRITE") ? "conclusive" : r.qtiStrong ? "strong" : r.qti.equals("ACCEPTS_REWRITE") ? "weak" : "none") : qv.get("strength");
+        r.qtiStrength = qv.get("strength").isEmpty() ? (r.qti.equals("REJECTS_REWRITE") ? "conclusive" : r.qtiStrong ? "strong" : r.qti.equals("ACCEPTS_REWRITE") || r.qti.equals("NO_ID_INTS") ? "weak" : "none") : qv.get("strength");
         r.qtiPass = qv.get("pass").isEmpty() ? "a" : qv.get("pass");
         qtiLadderInto(m, r);
       } else {
@@ -1192,6 +1192,7 @@ final class GpuVerdict {
       if (r.llMax >= 0) r.notes.add("LL-NDK 最大 API 只是下界：只统计 NDK 公开的 LL-NDK 符号" + (r.llUnk >= 0 ? "，另有 " + r.llUnk + " 个提供者符号不在表里（按 21 记）" : "") + (r.llMax <= 21 ? "；=21 并不表示 ABI 在 21 就够用" : ""));
       if (r.incompleteExt > 0) r.warnings.add("Vulkan 扩展清单不完整（缓冲放不下，incomplete=" + r.incompleteExt + "）：E0 清单可能漏项");
       if (r.qti.equals("INCONCLUSIVE") && !r.qtiReason.equals("none")) r.warnings.add("QTI 没有结论：" + r.qtiReason);
+      else if (r.qti.equals("NO_ID_INTS")) r.notes.add("QTI：本探针没在句柄里认出 pid/id 样整数（只认等于本进程 pid / 头里 id 的值，认不出就是 0；启发式），可能不需要改写，仍要 E1 验证");
       if (r.qti.equals("REJECTS_REWRITE")) r.warnings.add("QTI：手机的图形缓冲管理器校验了句柄里的整数（" + r.qtiRejects + "）");
     }
 
@@ -1323,6 +1324,9 @@ final class GpuVerdict {
      * 按顺序判，先命中先出（Java 权威；C 版 gq_verdict 只给 host 测试对拍，共享向量 tools/qti-vectors.txt）。
      * 对照 OK -> 级别 = 请求的使用级别；对照 NOUSE / BADC（导入通过、GPU / lock 使用失败）-> 级别降成 import、useUnavail，后面照常判；
      * import 级的「拒绝」是确凿的；import 级的「接受」只是必要条件（weak，strong 恒假）；strong 只在 gl 级；lock 级最多 medium。
+     * v120：对照通过、没有稳定拒绝 / 抖动 / 不可用、预算做完，而句柄里找不到 pid / id 样整数（nPid + nId == 0，启发式）-> NO_ID_INTS
+     * （reason 仍写 no_id_ints；强度恒 weak、strong 恒假：证据只有「对照通过」，相关试验可以一个都没做，不能比同级 ACCEPTS 的弱档还强）。
+     * 顺序在 budget 之后、ACCEPTS 之前，所以预算没做完仍是 INCONCLUSIVE。
      */
     static QtiOut qtiVerdict(QtiIn in) {
       QtiOut o = new QtiOut();
@@ -1367,7 +1371,10 @@ final class GpuVerdict {
         return o;
       }
       if (in.nPid + in.nId == 0) {  // hid 不算：它只测 GraphicBuffer 自己的解析器
+        // v120：对照通过、没有拒绝 / 抖动、预算做完，而句柄里找不到 pid / id 样整数 -> 正面标签 NO_ID_INTS（启发式，强度恒 weak）
+        o.verdict = "NO_ID_INTS";
         o.reason = "no_id_ints";
+        o.strength = "weak";
         return o;
       }
       if (in.relDone >= 6 && in.rOk == in.relDone) {
@@ -1412,6 +1419,7 @@ final class GpuVerdict {
       QtiComb o = new QtiComb();
       boolean ra = a != null && a.verdict.equals("REJECTS_REWRITE"), rq = q != null && q.verdict.equals("REJECTS_REWRITE");
       boolean aa = a != null && a.verdict.equals("ACCEPTS_REWRITE"), aq = q != null && q.verdict.equals("ACCEPTS_REWRITE");
+      boolean na = a != null && a.verdict.equals("NO_ID_INTS"), nq = q != null && q.verdict.equals("NO_ID_INTS");
       o.lvlA = a == null ? 0 : a.level;
       o.lvlQ = q == null ? 0 : q.level;
       if (a == null && q == null) {
@@ -1445,6 +1453,24 @@ final class GpuVerdict {
         o.verdict = "ACCEPTS_REWRITE";
         o.reason = q.reason;
         o.strength = q.strength.equals("medium") ? "medium" : "weak";
+        o.pass = "q";
+        o.level = q.level;
+        return o;
+      }
+      if (na) {  // NO_ID_INTS 低于 ACCEPTS、高于 INCONCLUSIVE；级别 / 强度取 A 的
+        o.verdict = "NO_ID_INTS";
+        o.reason = a.reason;
+        o.strength = a.strength;
+        o.pass = nq ? "aq" : "a";
+        o.level = a.level;
+        return o;
+      }
+      // NO_ID_INTS 的 Q 回退只在 A 这一遍没做时成立：A 做了但没结论（budget / too_few / produce_failed / layout…）时，
+      // A 的句柄里可能有整数而没测完，Q 的「没找到」不能把它翻成正面（A 才是 D1 要用的缓冲）。强度恒 weak
+      if (nq && a == null) {
+        o.verdict = "NO_ID_INTS";
+        o.reason = q.reason;
+        o.strength = "weak";
         o.pass = "q";
         o.level = q.level;
         return o;
@@ -1932,7 +1958,7 @@ final class GpuVerdict {
         }
       }
       if (run.post.equals("fail")) {
-        if (v.verdict.equals("ACCEPTS_REWRITE")) {
+        if (v.verdict.equals("ACCEPTS_REWRITE") || v.verdict.equals("NO_ID_INTS")) {
           int lv = v.level;
           v = new QtiOut();
           v.level = lv;
@@ -2113,6 +2139,11 @@ final class GpuVerdict {
       }
     }
 
+    static int lvRank(String lv) {
+      for (int i = 0; i < LV.length; i++) if (LV[i].equals(lv)) return i;
+      return 0;
+    }
+
     static String levelZh(String lv) {
       switch (lv == null ? "" : lv) {
         case "import":
@@ -2143,6 +2174,17 @@ final class GpuVerdict {
         case "REJECTS_REWRITE":
           return "改写后被拒 / 崩溃的类：" + r.qtiRejects + (r.qtiCrash ? "（有崩溃，那个独立进程已自动重启）" : "")
               + "：手机的图形缓冲管理器对这些改写有反应（证据确凿" + (r.qtiLevel.equals("import") ? "；在「导入」这一级就被拒，与 GPU 能不能用无关" : "") + "）。待复核（同样的类再测一遍、对照真实 pid / id 字段）；若确认是 pid / id 被校验，D1 倾向要自带 mapper 或补丁，A10–A16 倾向走 D2，但这一次的结果不单独决定";
+        case "NO_ID_INTS": {
+          String qs = r.qtiPass.contains("q") ? "；可锁缓冲上也一样" : "";
+          String did;  // 按级别分别写：import 级没有读写，lock 级是 CPU 读固定像素，不是 GPU 读写
+          if (r.qtiLevel.equals("import")) did = "另一个进程原样导入句柄通过（证据只到「导入」这一级，导入后 GPU 能不能用没验证）";
+          else if (r.qtiLevel.equals("lock")) did = "另一个进程原样导入句柄并用 CPU 读出固定像素通过（只到 lock 级，没有验证 GPU）";
+          else if (r.qtiLevel.equals("gl")) did = "另一个进程原样导入句柄并用 GPU 读写通过";
+          else return "这次没有可靠结论（缺少证据级别，可能是旧日志）";
+          return "这台手机上，" + did + qs + "（强度：" + strengthZh(r.qtiStrength) + "），而且本探针没认出句柄里 pid / id 样的整数"
+              + "（只认等于本进程 pid / 头里 id 的值，认不出就是 0）：可能不需要改写整数、D1 可能只剩 fd 的翻译，但这是启发式的弱利好，不是对 D1 的证明："
+              + "c.vk、客户机里的 mapper、A14 客户机上的 gralloc 协议、同址下的 fd 表都没测，仍要 E1 验证";
+        }
         case "INCONCLUSIVE":
           return "这次没有结论（" + qtiReasonZh(r.qtiReason) + "）";
         default:
@@ -2213,7 +2255,7 @@ final class GpuVerdict {
         case "respawn_cap":
           return "消费者进程重启次数用完";
         case "no_id_ints":
-          return "句柄里找不到 pid / id 样的整数（跨进程原样导入是通的，弱利好）";
+          return "本探针没认出句柄里 pid / id 样的整数（启发式：只认等于本进程 pid / 头里 id 的值；跨进程原样导入是通的）";
         case "too_few":
           return "相关试验太少（<6）";
         case "layout":
@@ -2357,9 +2399,11 @@ final class GpuVerdict {
     /** QTI 一段（弹窗和 QTI 单项测试共用）：结论、各类矩阵、对照、消费者进程、梯子 + 诊断、两遍的级别；末尾带换行 */
     static String qtiParagraphZh(Map<String, Rec> m, Result r) {
       StringBuilder b = new StringBuilder();
-      String mk = r.qti.equals("ACCEPTS_REWRITE") ? (r.qtiStrength.equals("strong") ? "✓ " : "△ ") : r.qti.equals("REJECTS_REWRITE") ? "✗ " : "？ ";
+      String mk = r.qti.equals("ACCEPTS_REWRITE") ? (r.qtiStrength.equals("strong") ? "✓ " : "△ ") : r.qti.equals("REJECTS_REWRITE") ? "✗ " : r.qti.equals("NO_ID_INTS") ? "△ " : "？ ";
       b.append(mk).append("QTI 句柄：").append(qtiZh(r));
       if (!r.qti.equals("NA")) b.append("；证据强度：").append(strengthZh(r.qtiStrength)).append("，级别：").append(levelZh(r.qtiLevel)).append(r.qtiPass.equals("-") ? "" : "，来自 " + passZh(r.qtiPass));
+      // 合并结果来自 Q 遍（可锁缓冲）而 A 遍（GPU 缓冲）的级别更高：A 的信息只在 qti.evid 里，别让人以为 A 只到 Q 的级别
+      if (r.qtiPass.equals("q") && lvRank(r.qtiLvlA) > lvRank(r.qtiLevel)) b.append("（GPU 缓冲那一遍的级别是 ").append(r.qtiLvlA).append("，但没拿到这个结论，见 qti.evid）");
       String mx = qtiMatrix(m);
       if (!mx.isEmpty()) b.append("；各类（OK 数/试验数）").append(mx);
       b.append('；').append(ctrlZh(m.get("qti.ctrl")));
@@ -2459,7 +2503,7 @@ final class GpuVerdict {
     static String overview(Result r) {
       StringBuilder b = new StringBuilder();
       b.append("QTI=").append(r.qti);
-      if (r.qti.equals("ACCEPTS_REWRITE") || r.qti.equals("REJECTS_REWRITE")) b.append('(').append(r.qtiLevel).append('/').append(r.qtiStrength).append(')');
+      if (r.qti.equals("ACCEPTS_REWRITE") || r.qti.equals("REJECTS_REWRITE") || r.qti.equals("NO_ID_INTS")) b.append('(').append(r.qtiLevel).append('/').append(r.qtiStrength).append(')');
       if (r.qti.equals("INCONCLUSIVE") && !r.qtiReason.equals("none")) b.append('(').append(r.qtiReason).append(')');
       b.append(" N(GL)=").append(r.gl.nkP50 >= 0 ? r.gl.nkP50 + "/" + q(r.gl.nkP95) : "无").append(" N(VK)=").append(r.vkn.nkP50 >= 0 ? r.vkn.nkP50 + "/" + q(r.vkn.nkP95) : "无");
       b.append(" E0=").append(r.e0Present >= 0 ? r.e0Present + "/8" : "无");

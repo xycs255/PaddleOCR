@@ -14,9 +14,10 @@
 #   gpi         组试验 gpi（pid 与 id 整组归零）的第一次结果：ok bad na（没跑）
 #   mag_done mag_ok  magic 类（正对照：改魔数应该被拒）做了几个 / 其中 OK（被接受）几个
 #   rejects     稳定非 OK 的类（去重、按计划顺序，逗号分隔），没有写 none
-# 输出（=> 之后）：verdict(ACCEPTS_REWRITE|REJECTS_REWRITE|INCONCLUSIVE) reason strong(0/1) crash(0/1) rejects level(-|import|lock|gl) strength(none|weak|medium|strong|conclusive)
+# 输出（=> 之后）：verdict(ACCEPTS_REWRITE|REJECTS_REWRITE|NO_ID_INTS|INCONCLUSIVE) reason strong(0/1) crash(0/1) rejects level(-|import|lock|gl) strength(none|weak|medium|strong|conclusive)
 #   控制 NOUSE / BADC = 「导入通过、GPU / lock 使用失败」：level 降成 import，后面照常判（ctrl1 / ctrl2 在 import 级里 OK NOUSE BADC 视为相同）。
 #   import 级的拒绝是确凿的（conclusive）；import 级的接受只是必要条件（weak，strong 恒 0）；strong 只在 level=gl 且有正对照 + gpi ok；lock 级最多 medium。
+#   v120：NO_ID_INTS = 对照通过、没有拒绝 / 抖动 / 不可用、预算做完（rel_done >= rel_planned）而 n_pid + n_id == 0；reason 仍是 no_id_ints；强度恒 weak（证据只有「对照通过」，相关试验可以一个都没做），strong 恒 0。顺序在 budget 之后、ACCEPTS 之前（budget_over_noids 是顺序回归）。
 produce_failed               gl   0 OK OK 1 17 17 1 2 17 0 0 0 0 ok 3 0 none => INCONCLUSIVE produce_failed 0 0 none - none
 ctrl_rej_same_proc           gl   1 REJ OK 0 17 17 1 2 17 0 0 0 0 ok 3 0 none => INCONCLUSIVE ctrl_fail:REJ 0 0 none - none
 ctrl_rej_xproc               gl   1 REJ - 1 17 0 1 2 0 0 0 0 0 na 0 0 none => INCONCLUSIVE ctrl_rejected_xproc 0 0 none - none
@@ -40,7 +41,11 @@ flaky_only                   gl   1 OK OK 1 17 17 1 2 16 0 0 1 0 ok 3 0 none => 
 budget_short                 gl   1 OK OK 1 17 11 1 2 11 0 0 0 0 na 3 0 none => INCONCLUSIVE budget 0 0 none gl none
 budget_over_noids            gl   1 OK OK 1 17 11 0 0 11 0 0 0 0 na 3 0 none => INCONCLUSIVE budget 0 0 none gl none
 flaky_over_budget            gl   1 OK OK 1 17 11 1 2 10 0 0 1 0 na 3 0 none => INCONCLUSIVE flaky 0 0 none gl none
-no_id_ints                   gl   1 OK OK 1 0 0 0 0 0 0 0 0 0 na 3 0 none => INCONCLUSIVE no_id_ints 0 0 none gl none
+no_id_ints                   gl   1 OK OK 1 0 0 0 0 0 0 0 0 0 na 3 0 none => NO_ID_INTS no_id_ints 0 0 none gl weak
+no_id_ints_import            imp  1 OK OK 1 0 0 0 0 0 0 0 0 0 na 3 0 none => NO_ID_INTS no_id_ints 0 0 none import weak
+no_id_ints_lock              lock 1 OK OK 1 0 0 0 0 0 0 0 0 0 na 3 0 none => NO_ID_INTS no_id_ints 0 0 none lock weak
+no_id_ints_mag_accepted      gl   1 OK OK 1 6 6 0 0 6 0 0 0 0 na 3 3 none => NO_ID_INTS no_id_ints 0 0 none gl weak
+no_id_ints_no_xproc          gl   1 OK OK 0 0 0 0 0 0 0 0 0 0 na 3 0 none => NO_ID_INTS no_id_ints 0 0 none gl weak
 accepts_strong               gl   1 OK OK 1 17 17 1 2 17 0 0 0 0 ok 3 0 none => ACCEPTS_REWRITE none 1 0 none gl strong
 accepts_strong_one_magic_rejected gl   1 OK OK 1 17 17 1 2 17 0 0 0 0 ok 3 2 none => ACCEPTS_REWRITE none 1 0 none gl strong
 accepts_no_pos_control       gl   1 OK OK 1 17 17 1 2 17 0 0 0 0 ok 3 3 none => ACCEPTS_REWRITE no_pos_control 0 0 none gl weak

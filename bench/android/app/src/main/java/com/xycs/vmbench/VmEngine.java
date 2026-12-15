@@ -433,7 +433,7 @@ public final class VmEngine {
       int at = d.indexOf("==里程碑==");
       d = at < 0 ? d + "\n" + hw : d.substring(0, at) + hw + d.substring(at);
     }
-    String m0 = PerfCompare.section(loadRec("seccomp"), loadRec("cohost"), loadRec("partial"), System.currentTimeMillis());
+    String m0 = PerfCompare.section(loadRec("seccomp"), loadRec("cohost"), loadRec("partial"), loadRec("host"), System.currentTimeMillis());
     if (m0 != null) {
       int at = d.indexOf("==里程碑==");
       d = at < 0 ? d + "\n" + m0 : d.substring(0, at) + m0 + d.substring(at);
@@ -819,7 +819,7 @@ public final class VmEngine {
       shuttingDown = false;
       if (importing) importDone("导入 APK：虚拟机已停止，没装完");
       if (ksuBusy) ksuDone("KSU：虚拟机已停止");
-      perfBusy = false;
+      if (!perfHostRunning) perfBusy = false;  // 只测手机的那个进程和虚拟机无关，别因为虚拟机退出就放开互斥（会同时起第二个测速互相污染）
       if (sceneBusy) {
         scene.abort();
         sceneBusy = false;
@@ -1434,6 +1434,9 @@ public final class VmEngine {
       c.add("echo 开机动画结束：$(getprop service.bootanim.exit); ls /dev/input");
       c.add("X=\"E/ashmem|GenerationRegistry|lcd_density|RenderEngineType\"");
       c.add("logcat -d -b main,system -v brief|grep -E \"^[EF]/\"|grep -vE \"$X\"|tail -40");
+      // #64 zygote poll() 返回 -1：下一次发生时一定带着名字（内核 0035 的警告 + Zygote 的异常）；没有这两类行就只有标题行
+      c.add("echo 内核警告：; dmesg|grep -E \"to user space \\(|stale|cohost: lost\"|cut -c1-200|tail -5");
+      c.add("echo zygote poll：; logcat -d -b main,system,crash -v brief|grep -E \"poll failed|Zygote.*(error|abort)|ErrnoException\"|cut -c1-200|tail -6");
       c.add("echo ==自动诊断结束==");
     }
     // 现场 1：VINTF 报了什么（error=1 是兼容性不过，-19 是读不到运行时信息）
@@ -1936,6 +1939,18 @@ public final class VmEngine {
     {"pipe_pingpong_p1", "  新自旋策略"},
     {"fork_exit_wait", "创建进程"},
     {"fork_exec_wait", "启动程序"},
+    // v120 新增（M0 基准补全）：getpid、稀疏首触、futex 往返、定时器迟到（帧时间抖动的代理）、迟到帧数、帧间隔 σ；P99 是「一批 N 次的平均」的第 99 百分位
+    {"syscall_p99", "  系统调用 P99"},
+    {"getpid", "getpid"},
+    {"getpid_p99", "  getpid P99"},
+    {"page_fault_sparse", "稀疏首触（每页）"},
+    {"futex_pingpong", "futex 往返"},
+    {"futex_pingpong_p99", "  futex 往返 P99"},
+    {"fork_exec_wait_p99", "  启动程序 P99"},
+    {"sleep_jitter_p50", "定时器迟到 P50"},
+    {"sleep_jitter_p99", "定时器迟到 P99"},
+    {"frame_miss", "迟到>4ms 帧数"},
+    {"frame_sigma", "帧间隔 σ"},
     {"file_write_fsync", "写文件+落盘"},
     {"file_read_cached", "读文件（缓存）"},
   };
@@ -1948,6 +1963,10 @@ public final class VmEngine {
   /** boot_completed 之后要等这么久再测：前一分钟系统自己在忙（诊断、dexopt），CPU 被抢，数字偏慢 */
   private static final int PERF_SETTLE_SEC = 60;
   private volatile PerfCompare.Rec perfRec;
+  /** 「M0 基准（仅手机）」在跑：和虚拟机进程的生死无关，虚拟机退出时不能顺手放开 perfBusy */
+  private volatile boolean perfHostRunning;
+  /** 虚拟机里的测速输出读到了 PERF-DONE（没读到 = 被截断 / 超时，不拿它盖掉同模式里更完整的记录） */
+  private volatile boolean perfVmDone;
 
   private int perfWaitSec() {
     long t = bootDoneAt;
@@ -1992,10 +2011,11 @@ public final class VmEngine {
     }
     perfRec = rec;
     perfBusy = true;
+    perfVmDone = false;
     perfVm.clear();
     perfStats.setLength(0);
     changed();
-    post("测速（" + PerfCompare.modeName(bootTag) + "）：先在手机上跑，再在虚拟机里跑同一个程序（各约 15 秒），这期间别操作");
+    post("测速（" + PerfCompare.modeName(bootTag) + "）：先在手机上跑，再在虚拟机里跑同一个程序（各约 25 秒），这期间别操作");
     new Thread(() -> {
       File bin = new File(ctx.getApplicationInfo().nativeLibraryDir, "libvmperf.so");
       Map<String, String[]> host = new LinkedHashMap<>();
@@ -2042,6 +2062,92 @@ public final class VmEngine {
     return true;
   }
 
+  /**
+   * M0 基准（仅手机）：不用开虚拟机，只在手机上跑 libvmperf.so（约 25 秒），结果存成「手机基线」（记录槽 host，prefs 键 perf.host，日志 perf-host.txt）。
+   * 之后「M0 基准」在虚拟机里测完，摘要里的 ==M0 对比== 就能给出 虚拟机/手机 的倍数；没测虚拟机时摘要里只有手机一列。和 perfRun 互斥（perfBusy）。
+   */
+  public boolean perfHostRun() {
+    if (perfBusy || ksuBusy || importing || sceneBusy || smoothBusy) {
+      toast("有别的操作在进行，等它结束");
+      return false;
+    }
+    if (running()) {  // 虚拟机开着时手机核被它占着，基线会偏慢、倍数偏小
+      toast("先把虚拟机关机再测手机基线，免得被虚拟机抢 CPU");
+      return false;
+    }
+    PerfCompare.Rec rec = new PerfCompare.Rec();
+    rec.app = version();
+    rec.mode = "host";
+    rec.cpus = Math.max(1, Runtime.getRuntime().availableProcessors());
+    try {
+      android.os.PowerManager pm = ctx.getSystemService(android.os.PowerManager.class);
+      if (pm != null) {
+        rec.powerSave = pm.isPowerSaveMode();
+        if (Build.VERSION.SDK_INT >= 29) rec.thermal = pm.getCurrentThermalStatus();
+      }
+    } catch (Exception ignored) {
+    }
+    perfBusy = true;
+    perfHostRunning = true;
+    int seq = ++perfSeq;
+    changed();
+    post("M0 基准（仅手机）：约 25 秒，期间别操作");
+    final Process[] pp = new Process[1];
+    new Thread(() -> {
+      File bin = new File(ctx.getApplicationInfo().nativeLibraryDir, "libvmperf.so");
+      Map<String, String[]> host = new LinkedHashMap<>();
+      boolean done = false;  // 读到 PERF-DONE 才算跑完
+      try {
+        Process p = new ProcessBuilder(bin.getPath(), ctx.getCacheDir().getPath()).redirectErrorStream(true).start();
+        pp[0] = p;
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+          String line;
+          while ((line = r.readLine()) != null) {
+            writeLog("手机：" + line);
+            parsePerf(line, host);
+            PerfCompare.parseLine(rec, line, true);
+            if (line.contains("PERF-DONE")) done = true;
+          }
+        }
+        p.waitFor();
+      } catch (Exception e) {
+        perfBusy = false;
+        perfHostRunning = false;
+        post("M0 基准（仅手机）：跑不起来（" + e.getMessage() + "）");
+        changed();
+        return;
+      }
+      perfBusy = false;
+      perfHostRunning = false;
+      StringBuilder sb = new StringBuilder("M0 基准（手机基线，还没测虚拟机）\n");
+      for (String[] n : PERF_NAMES) {
+        if (n[0].endsWith("_p1")) continue;
+        String[] h = host.get(n[0]);
+        if (h != null) sb.append(String.format(Locale.ROOT, "%-16s %14s\n", n[1], h[0] + " " + h[1]));
+      }
+      if (done && rec.host.size() >= 3) {
+        rec.at = System.currentTimeMillis();
+        if (rec.kernel.isEmpty()) rec.kernel = String.valueOf(System.getProperty("os.version", ""));
+        saveRec("host", rec);
+      } else if (rec.host.size() >= 3) {
+        sb.append("没跑完（看门狗超时或程序被杀），这次的结果没保存，原来的手机基线保持不变，看日志\n");  // 不拿残缺的结果盖掉一份完整基线
+      } else {
+        sb.append("没测到几项（输出被截断？），看日志\n");
+      }
+      String table = sb.toString();
+      perfTable = table;
+      writeLog("M0 基准（仅手机）结果（App 版本 " + version() + "）：\n" + table);
+      post("M0 基准（仅手机）结果：\n" + table);
+      result("M0 基准（仅手机）", table);
+      changed();
+    }, "perf-host").start();
+    // 看门狗：90 秒还没结束就把测速程序杀掉（正常约 25 秒）
+    ui.postDelayed(() -> {
+      if (perfBusy && perfSeq == seq && pp[0] != null) pp[0].destroy();
+    }, 90000);
+    return true;
+  }
+
   private static void parsePerf(String line, Map<String, String[]> into) {
     String l = line.trim();
     int i = l.indexOf("PERF ");
@@ -2053,6 +2159,7 @@ public final class VmEngine {
   private void checkPerf(String line) {
     if (line.contains("$(echo")) return;
     parsePerf(line, perfVm);
+    if (line.trim().endsWith("PERF-DONE")) perfVmDone = true;
     PerfCompare.Rec rec0 = perfRec;
     if (rec0 != null) PerfCompare.parseLine(rec0, line, false);
     int si = line.indexOf("STAT ");
@@ -2064,13 +2171,15 @@ public final class VmEngine {
     for (String[] n : PERF_NAMES) {
       String[] h = perfHost.get(n[0].replace("_p1", "")), v = perfVm.get(n[0]);
       if (v == null && n[0].endsWith("_p1")) continue;
+      if (h == null && v == null) continue;  // 这一项两边都没测到（比如 futex 在这台机器上失败了）：不占一行
       String hs = h == null ? "-" : h[0] + " " + h[1];
       String vs = v == null ? "-" : v[0] + " " + v[1];
       String ratio = "";
       try {
         if (h != null && v != null) {
           double hv = Double.parseDouble(h[0]), vv = Double.parseDouble(v[0]);
-          double r = "ns".equals(h[1]) ? vv / hv : hv / vv;
+          if (!(hv > 0) || !(vv > 0)) throw new NumberFormatException("0");  // count / ratio 项手机是 0 或没测到：不算倍数
+          double r = !"MB/s".equals(h[1]) ? vv / hv : hv / vv;  // ns / count / ratio 都是越小越好，只有 MB/s 越大越好
           ratio = r >= 1 ? String.format(Locale.ROOT, "慢 %.1f 倍", r) : String.format(Locale.ROOT, "快 %.1f 倍", 1 / r);
         }
       } catch (NumberFormatException ignored) {
@@ -2088,8 +2197,8 @@ public final class VmEngine {
       if (rec.kernel.isEmpty() && kernelVersion != null) rec.kernel = kernelVersion;
       String slot = PerfCompare.slotOf(rec.mode);
       PerfCompare.Rec old = loadRec(slot);
-      // 这次只测到几行（输出被截断）时，不拿它盖掉同一种模式里一份更完整的记录
-      if (old == null || rec.vm.size() >= old.vm.size() || rec.vm.size() >= PerfCompare.ROWS.length) saveRec(slot, rec);
+      // 这次没读到 PERF-DONE（输出被截断）且没有旧记录那么多键时，不拿它盖掉同一种模式里一份更完整的记录
+      if (old == null || perfVmDone || rec.vm.size() >= old.vm.size()) saveRec(slot, rec);
       saved = true;  // 对比计划只要这次有数据就往下走
     }
     String cmp = compareText();

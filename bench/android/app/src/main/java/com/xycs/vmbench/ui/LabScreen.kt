@@ -53,7 +53,7 @@ import kotlinx.coroutines.withContext
 private class LabRow(val name: String, val host: Double, val vm: Double, val ratio: Double, val other: Double?)
 
 /** 两种模式各一份最近的记录，外加别的同址设置那一份（partial，只用来认「上次测试」） */
-private class LabData(val sec: PerfCompare.Rec?, val co: PerfCompare.Rec?, val partial: PerfCompare.Rec?) {
+private class LabData(val sec: PerfCompare.Rec?, val co: PerfCompare.Rec?, val partial: PerfCompare.Rec?, val host: PerfCompare.Rec? = null) {
   /** 最近一次测速的记录（三份里最新的那份） */
   val last: PerfCompare.Rec? = listOfNotNull(sec, co, partial).maxByOrNull { it.at }
 
@@ -163,7 +163,7 @@ private fun SpeedCard(dataState: androidx.compose.runtime.State<LabData?>) {
       IconTile(Ic.Gauge, Tone.Accent, 48.dp, 16.dp)
       Spacer(Modifier.width(14.dp))
       Column(Modifier.weight(1f)) {
-        T("一键测速", 22, p.text, FontWeight.Bold, lineHeight = 28, ls = -0.3f)
+        T("M0 基准", 22, p.text, FontWeight.Bold, lineHeight = 28, ls = -0.3f)
         T("宿主和虚拟机跑同一组测试，给出倍数", 13, p.text2, lineHeight = 18, modifier = Modifier.padding(top = 3.dp))
       }
     }
@@ -173,6 +173,9 @@ private fun SpeedCard(dataState: androidx.compose.runtime.State<LabData?>) {
       val busy = e.perfBusy
       val booted = e.booted()
       PillButton("开始测试", { e.perfRun() }, Modifier.fillMaxWidth(), icon = Ic.Play, enabled = booted && !busy)
+      Spacer(Modifier.height(8.dp))
+      // 不用开虚拟机：先量手机基线，之后「开始测试」的摘要里才有 虚拟机/手机 的倍数
+      PillButton("只测手机", { e.perfHostRun() }, Modifier.fillMaxWidth(), PillKind.Secondary, enabled = !busy)
       Spacer(Modifier.height(16.dp))
       if (busy) {
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -182,11 +185,15 @@ private fun SpeedCard(dataState: androidx.compose.runtime.State<LabData?>) {
         }
       } else {
         val last = data?.last
+        val hostRec = data?.host
+        val hostPart = if (hostRec != null && hostRec.at > 0) " · 手机基线 ${relTime(hostRec.at)}" else ""
         val line = when {
           data == null -> " "  // 记录还在后台读，先占着一行，别闪出「还没测过」
-          !booted && last != null -> "先开机 · 上次测试 ${relTime(last.at)} · ${data.lastName}"
-          !booted -> "先开机，开好后才能测"
-          last != null -> "上次测试 ${relTime(last.at)} · ${data.lastName}"
+          !booted && last != null -> "开机才能测虚拟机 · 上次测试 ${relTime(last.at)} · ${data.lastName}$hostPart"
+          !booted && hostPart.isNotEmpty() -> "开机才能测虚拟机${hostPart}"
+          !booted -> "开机才能测虚拟机；手机基线随时可测（先关掉虚拟机）"
+          last != null -> "上次测试 ${relTime(last.at)} · ${data.lastName}$hostPart"
+          hostPart.isNotEmpty() -> "还没测过虚拟机${hostPart}"
           else -> "还没测过"
         }
         T(line, 12, p.text3, align = TextAlign.Center, lineHeight = 16, modifier = Modifier.fillMaxWidth())
@@ -204,7 +211,7 @@ private fun rememberLabData(): androidx.compose.runtime.State<LabData?> {
   val e = engine
   val key by remember { derivedStateOf { AppState.tick; e.perfBusy to e.perfTable } }
   return produceState<LabData?>(null, key) {
-    value = withContext(Dispatchers.IO) { LabData(e.perfRec("seccomp"), e.perfRec("cohost"), e.perfRec("partial")) }
+    value = withContext(Dispatchers.IO) { LabData(e.perfRec("seccomp"), e.perfRec("cohost"), e.perfRec("partial"), e.perfRec("host")) }
   }
 }
 

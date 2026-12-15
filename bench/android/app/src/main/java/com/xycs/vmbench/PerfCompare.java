@@ -31,6 +31,25 @@ final class PerfCompare {
     {"fork_exec_wait", "启动程序", 1000000.0, 18000000.0, 4000000.0},
   };
 
+  /**
+   * v120 新增的项（M0 基准补全）：键、短名、单位（ns / count / ratio，都是「越小越好」）。
+   * 不进 ROWS：PerfCompareTest、counts()、render 的「达标 n/7」都依赖那 7 行。_pNN 是批平均的百分位（见 vmperf.c），
+   * 只挑 p99（摘要篇幅）；p50 / p95 / max 照样进记录（Rec.vm 是通用的键值）。
+   */
+  static final Object[][] EXTRA = {
+    {"syscall_p99", "系统调用 P99", "ns"},
+    {"getpid", "getpid", "ns"},
+    {"getpid_p99", "getpid P99", "ns"},
+    {"page_fault_sparse", "稀疏首触", "ns"},
+    {"futex_pingpong", "futex 往返", "ns"},
+    {"futex_pingpong_p99", "futex 往返 P99", "ns"},
+    {"fork_exec_wait_p99", "启动程序 P99", "ns"},
+    {"sleep_jitter_p50", "定时器迟到 P50", "ns"},
+    {"sleep_jitter_p99", "定时器迟到 P99", "ns"},
+    {"frame_miss", "迟到>4ms 帧数", "count"},
+    {"frame_sigma", "帧间隔 σ", "ratio"},
+  };
+
   private PerfCompare() {}
 
   /** 一次测速的记录 */
@@ -324,10 +343,110 @@ final class PerfCompare {
     return w;
   }
 
+  // ---- v120：M0 基准的「虚拟机 / 手机」倍数块（诊断摘要里用）----
+
+  static final String RATIO_TITLE = "M0 基准（虚拟机相对手机，越接近 ×1 越好）";
+
+  /** 一项（ROWS 或 EXTRA）：{键, 短名, 单位} */
+  private static List<String[]> allItems() {
+    List<String[]> l = new ArrayList<>();
+    for (Object[] r : ROWS) l.add(new String[] {(String) r[0], (String) r[1], "ns"});
+    for (Object[] r : EXTRA) l.add(new String[] {(String) r[0], (String) r[1], (String) r[2]});
+    return l;
+  }
+
+  /** 按单位写数：ns 用 fmt（0 / 负数显示 "-"，它们不是有效的耗时），count 取整，ratio 保留 4 位 */
+  static String fmtUnit(double v, String unit) {
+    if (unit.equals("count")) return String.format(Locale.ROOT, "%.0f", v);
+    if (unit.equals("ratio")) return String.format(Locale.ROOT, "%.4f", v);
+    return fmt(v);
+  }
+
+  /** 这项的数算不算「测到了」：ns 要 > 0（0 是没测到），count / ratio 有键就算（0 个迟到帧是好结果） */
+  private static boolean has(Map<String, Double> m, String key, String unit) {
+    Double d = m.get(key);
+    if (d == null || d.isNaN() || d.isInfinite()) return false;
+    return unit.equals("ns") ? d > 0 : d >= 0;
+  }
+
+  /** 虚拟机一侧的数：ns 项安全模式取两种自旋策略里快的（secBest），同址模式直接用 vm 的；count / ratio 项直接用 vm 的（0 是有效值）。没有 -1 */
+  private static double vmSide(Rec r, String key, String unit) {
+    if (!unit.equals("ns")) return val(r.vm, key);
+    return r.mode == null || r.mode.equals("seccomp") ? secBest(r, key) : val(r.vm, key);
+  }
+
+  private static boolean vmHas(Rec r, String key, String unit) {
+    double v = vmSide(r, key, unit);
+    if (Double.isNaN(v) || Double.isInfinite(v)) return false;
+    return unit.equals("ns") ? v > 0 : v >= 0;
+  }
+
+  /** 这份记录里手机和虚拟机都有数据的项数（ratioBlock 会列几行） */
+  static int pairCount(Rec r) {
+    if (r == null) return 0;
+    int n = 0;
+    for (String[] it : allItems()) if (has(r.host, it[0], it[2]) && vmHas(r, it[0], it[2])) n++;
+    return n;
+  }
+
+  /**
+   * 每项一行：{短名  手机  虚拟机  ×倍数}。倍数 = 虚拟机 / 手机（都是「越小越好」的单位）；count / ratio 项手机为 0 时不算倍数（手机列写 0，倍数写 ×-）。
+   * 手机或虚拟机哪边没数据的项不列（旧记录只有 7 个键就只列那 7 行，不抛）。纯函数，不依赖 Android。
+   */
+  static String ratioBlock(Rec r) {
+    return ratioBlock(r, null);
+  }
+
+  /** tag 非空时写进标题：「M0 基准（安全模式，虚拟机相对手机，…）」 */
+  static String ratioBlock(Rec r, String tag) {
+    String title = tag == null || tag.isEmpty() ? RATIO_TITLE : "M0 基准（" + tag + "，" + RATIO_TITLE.substring("M0 基准（".length());
+    StringBuilder sb = new StringBuilder(title).append('\n');
+    if (r == null) return sb.toString();
+    for (String[] it : allItems()) {
+      String key = it[0], unit = it[2];
+      if (!(has(r.host, key, unit) && vmHas(r, key, unit))) continue;
+      double h = r.host.get(key), v = vmSide(r, key, unit);
+      String mult;
+      if (h > 0) mult = String.format(Locale.ROOT, "×%.1f", v / h);
+      else mult = "×-";  // count / ratio 项手机是 0（手机列写着 0）：没法算倍数
+      sb.append(padR(it[1], 15)).append(' ').append(padL(fmtUnit(h, unit), 8)).append(' ').append(padL(fmtUnit(v, unit), 8)).append(' ').append(mult).append('\n');
+    }
+    return sb.toString();
+  }
+
+  /** 只有手机一侧的基线（还没测虚拟机）：每项「短名  手机」 */
+  static String hostBaselineBlock(Rec hostOnly) {
+    StringBuilder sb = new StringBuilder("M0 基准（手机基线，还没测虚拟机）\n");
+    if (hostOnly == null) return sb.toString();
+    for (String[] it : allItems()) {
+      if (!has(hostOnly.host, it[0], it[2])) continue;
+      sb.append(padR(it[1], 15)).append(' ').append(padL(fmtUnit(hostOnly.host.get(it[0]), it[2]), 8)).append(" 手机\n");
+    }
+    return sb.toString();
+  }
+
+  /**
+   * 摘要里的倍数块：安全模式 / 同址模式里有「手机和虚拟机都有数据」的各放一块（标出模式名）；都没有但有只测手机的基线（hostOnly）就放手机基线一块；
+   * 什么都没有返回 null。
+   */
+  static String blockForDigest(Rec sec, Rec co, Rec hostOnly, long now) {
+    StringBuilder sb = new StringBuilder();
+    if (pairCount(sec) > 0) sb.append(ratioBlock(sec, modeName(sec.mode)));
+    if (pairCount(co) > 0) sb.append(ratioBlock(co, modeName(co.mode)));
+    if (sb.length() == 0 && hostOnly != null && !hostOnly.host.isEmpty()) sb.append(hostBaselineBlock(hostOnly));
+    return sb.length() == 0 ? null : sb.toString();
+  }
+
   /** 诊断摘要里的一段（放在「里程碑」前面）；没有任何记录返回 null */
   static String section(Rec sec, Rec co, Rec part, long now) {
-    if (sec == null && co == null && part == null) return null;
-    return "==M0 对比==\n" + render(sec, co, part, true, now);
+    return section(sec, co, part, null, now);
+  }
+
+  /** 同上，hostOnly = 「M0 基准（仅手机）」存的记录（不开虚拟机，只有 host 一侧） */
+  static String section(Rec sec, Rec co, Rec part, Rec hostOnly, long now) {
+    String blk = blockForDigest(sec, co, hostOnly, now);
+    if (sec == null && co == null && part == null) return blk == null ? null : "==M0 对比==\n" + blk;
+    return "==M0 对比==\n" + (blk == null ? "" : blk + "\n") + render(sec, co, part, true, now);
   }
 
   // ---- 「两种模式对比」的计划（存在 prefs 里，进程被杀后下次启动按它把选项还原）----

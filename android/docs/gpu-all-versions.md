@@ -404,10 +404,10 @@ python3 -I bench/native/tools/abi-diff.py diff gpu-g0c-20261215-014821.txt \
 v118 的「仅 QTI」全程 `nogl`，根因是探针自己把 `eglCreatePbufferSurface` 拼成了不存在的 `eglCreatePbuffer`（v119 修复，并在 `check-gpuprobe.sh` 里加了 EGL 名字回归检查）。v119 的真机结果：
 
 - 梯子全 ok：`p.self p.reimp c.self c.imp c.nocl c.lock c.dma imp.chg`（`c.vk` 没测）。**对照（原样句柄、另一个进程）在 GPU（EGLImage）这一级导入、读写、读回全部成功**（xproc=1，level=gl）。
-- 判定仍是 INCONCLUSIVE，理由 `no_id_ints`：句柄里找不到 pid / id 样的整数，所以「改写 pid 后是否被接受」这个实验没有对象。
+- 判定（v119 当时是 INCONCLUSIVE，理由 `no_id_ints`；**v120 起判决为 `NO_ID_INTS`（弱利好）**，见下面「解读」）：本探针没在句柄里认出 pid / id 样的整数（只认等于本进程 pid / 头里 id 的值，认不出就是 0），所以「改写 pid 后是否被接受」这个实验没有对象。v119 的真机日志里仍是旧写法，解析时不回溯改。
 - 改写分类（OK/试验）：头 id 4/4、大小 2/2、小值 22/23、其它 6/6 被接受；几何 1/4、头字段 1/6 大多被拒（头字段被拒相当于「魔数改了就拒」的正对照，说明解析器会校验）。
-- 解读：D1（把手机厂商库放进客户机用）需要的是「另一个进程拿到句柄并真的用起来」，这一步已经通过，而且句柄里没有需要翻译的 pid；剩下要做的只是翻译 fd（SCM_RIGHTS 或同址模式下的同一 fd 表）。这是弱利好，不是对 D1 的证明：`c.vk`（Vulkan 导入）、客户机里的 mapper 实现、和 A14 客户机上 gralloc 协议没有测。
-- 待办：把 `no_id_ints` 在对照 GPU 级通过时显示成「无需改写 id」的利好，而不是「没有结论」（下个版本顺带改）。
+- 解读：D1（把手机厂商库放进客户机用）需要的是「另一个进程拿到句柄并真的用起来」，这一步已经通过，而且本探针没认出需要翻译的 pid / id 整数；**可能**只剩翻译 fd（SCM_RIGHTS 或同址模式下的同一 fd 表）。这是启发式的弱利好，不是对 D1 的证明：手机 gralloc 若是进程外 allocator，句柄里的 pid 是 allocator 进程的、不等于本 App 的 pid，会被归进 other 类而认不出（other / small 类只做 recv + describe，没有 GPU 使用验证）；`c.vk`（Vulkan 导入）、客户机里的 mapper 实现、A14 客户机上 gralloc 协议、同址下的 fd 表都没有测，仍要 E1 验证。
+- v120 已把 `no_id_ints` 显示成正面标签 `NO_ID_INTS`：条件 = 对照通过、没有稳定拒绝 / 抖动 / 接受但不可用、预算做完，而且 `n_pid + n_id == 0`（**启发式**，「没找到」不是「证明没有」）；`reason` 仍写 `no_id_ints`；强度**恒 `weak`**（证据只有「对照通过」，相关试验可以一个都没做，不能比同级 ACCEPTS 的弱档还强），`strong` 恒 0；总览 `QTI=NO_ID_INTS(gl/weak)`，图标恒「△」。两遍合并时 A 遍的 NO_ID_INTS 优先；只有 A 这一遍没做时才用 Q 遍的 NO_ID_INTS（A 做了但没结论——budget / too_few / produce_failed / layout——时，A 的句柄里可能有整数而没测完，维持 INCONCLUSIVE）；A NO_ID_INTS（gl）+ Q ACCEPTS（lock）合并为 ACCEPTS 且级别降成 lock，A 的 gl 级证据只在 `qti.evid` 的 `lvl_a` 里（摘要里会补一句）。两遍合并时 NO_ID_INTS 低于 ACCEPTS、高于 INCONCLUSIVE（共享向量 `bench/native/tools/qti-vectors.txt`、`qti-combine-vectors.txt`）。
 
 ### 7.4 决策树（E0 + E1 + E2 之后）
 

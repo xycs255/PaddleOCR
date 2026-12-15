@@ -71,7 +71,7 @@ fun RootScreen(c: VmConfig) {
   }) {
     item("tabs") { VmTabs(c, VmTab.Root) }
     item("status") { StatusCard(c, facts) }
-    item("manager") { ManagerHint(c) }
+    item("manager") { ManagerHint(c, fam) }
 
     // 超级用户 / 模块 / KPM：读不到，先放「—」
     item("counters") {
@@ -126,7 +126,7 @@ private fun StatusCard(c: VmConfig, f: RootFacts) {
   val patched = f.patched
   val (word, tone, sub) = when {
     booted && loaded == true -> Triple("工作中", Tone.Success, "开机就是 root")
-    booted && loaded == false -> Triple("未生效", Tone.Warn, "init_boot 里没有 KernelSU，或开机时进了安全模式")
+    booted && loaded == false -> Triple("未生效", Tone.Warn, "init_boot 里没有 KernelSU，或开机时进了安全模式；装好管理器后可点下方提示里的按钮刷入（开机时连按过三下音量下的话，是安全模式，正常重启即可）")
     booted -> Triple("检测中", Tone.Neutral, "等虚拟机里的检测结果……")
     !f.ready -> Triple("检测中", Tone.Neutral, "正在看 init_boot……")
     patched != null -> Triple("已安装", Tone.Success, "开机就加载 ${VmStore.rootName(patched)}")
@@ -165,16 +165,34 @@ private fun StatusCard(c: VmConfig, f: RootFacts) {
   }
 }
 
-/** 开机后发现虚拟机里还没装管理器：提示怎么装 */
+/**
+ * 开机后的两种管理器提示：
+ * 1 KernelSU 已生效但虚拟机里没装管理器：提示怎么装（已经生效，不提刷 init_boot）；
+ * 2 管理器已装但 KernelSU 没生效（init_boot 里没有，或开机时进了安全模式）：主推 App 的按钮（用 App 自带、按家族选好的 kernelsu.ko，云端验证过的路径）；
+ *   管理器自己的「安装 → 直接安装」只写成「可以试，没验证过」（它按 KMI 匹配 LKM，这个内核版本串没有小版本号，匹配得上没人看过；界面叫法也没在手机上核对过）。
+ * 按钮和文字用检测到的管理器所属的家族（装的是 Nova 管理器就用 Nova 的 .ko），认不出才用这里选的家族。
+ */
 @Composable
-private fun ManagerHint(c: VmConfig) {
+private fun ManagerHint(c: VmConfig, fam: Int) {
   AppState.tick
   val e = engine
-  if (e.isRunning(c) && e.booted() && e.ksuLoaded == true && e.ksuManager == null)
+  if (!(e.isRunning(c) && e.booted())) return
+  if (e.ksuLoaded == true && e.ksuManager == null)
     Callout(
       "虚拟机里还没装管理器 App：先在手机上下载管理器 APK，再用「导入 APK」装进去",
       Tone.Warn, Ic.Info, CalloutStyle.Box, action = "导入 APK" to { importApk() }, modifier = Modifier.padding(top = 10.dp),
     )
+  else if (e.ksuLoaded == false && e.ksuManager != null) {
+    val mgr = e.ksuManager ?: ""
+    val det = VmEngine.KSU_FAMILIES.indexOfFirst { f -> f[2].split(" ").contains(mgr) }
+    val use = if (det >= 0) det else fam
+    val who = if (det >= 0) "检测到装的是 ${VmEngine.KSU_FAMILIES[det][1]} 的管理器" else "没认出装的是哪家的管理器，按这里选的家族（${VmEngine.KSU_FAMILIES[fam][1]}）"
+    Callout(
+      "管理器已装（$who），但 KernelSU 还没生效。点右边的按钮：用 App 自带的 ${VmEngine.KSU_FAMILIES[use][1]} kernelsu.ko 修补并刷入 init_boot，然后重启虚拟机。"
+        + "管理器里自己的「安装 → 直接安装」也可以试，但没验证过。如果开机时连按过三下音量下，那是安全模式，正常重启即可，不用刷",
+      Tone.Accent, Ic.Info, CalloutStyle.Box, action = "用管理器修补并刷入" to { e.ksuOneClick(use) }, modifier = Modifier.padding(top = 10.dp),
+    )
+  }
 }
 
 @Composable

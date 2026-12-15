@@ -2,6 +2,7 @@
 # C 行：C name <A 遍 7 个词> <Q 遍 7 个词> => verdict reason pass level strength strong crash lvl_a lvl_q rejects
 #   每一遍 7 个词：verdict reason level strength strong crash rejects（level = - import lock gl；这一遍没做写 ABSENT - - - 0 0 -）
 #   规则：任一遍 REJECTS -> REJECTS（pass 标 a / q / aq）；A ACCEPTS -> ACCEPTS（Q 也 ACCEPTS 则 aq），级别 / 强度取 A 的；A 没结论（reason 不是 accepted_unusable / flaky / ctrl_* / prime_fail / post_alloc_failed）而 Q ACCEPTS -> ACCEPTS pass=q，级别 Q 的、强度 <= medium、strong 恒 0；
+#   v120：NO_ID_INTS 低于 ACCEPTS、高于 INCONCLUSIVE：A NO_ID_INTS -> NO_ID_INTS（Q 也是则 pass=aq，否则 a），级别 / 强度取 A 的；只有 A 这一遍没做（ABSENT）而 Q NO_ID_INTS 时才 -> NO_ID_INTS pass=q、强度 weak（A 做了但没结论——budget / too_few / produce_failed / layout 等——A 的句柄里可能有整数而没测完，不能靠 Q 的「没找到」翻成正面，维持 INCONCLUSIVE）；NO_ID_INTS 强度恒 weak（证据只有「对照通过」，相关试验可以一个都没做）；REJECTS 仍最高，A NO_ID_INTS 而 Q ACCEPTS 时 ACCEPTS pass=q（Q 的证据更强）。
 #   其它 INCONCLUSIVE，理由取 A 的（A 没做取 Q 的）。lvl_a / lvl_q 是两遍各自的级别。
 # D 行：D name p.self p.reimp c.self c.imp c.nocl c.lock c.dma c.vk imp.chg => cause hint     （梯子状态字，没有写 -；hint 没有写 -）
 C c_both_accept_gl_strong     ACCEPTS_REWRITE none gl strong 1 0 none  ACCEPTS_REWRITE none lock medium 0 0 none => ACCEPTS_REWRITE none aq gl strong 1 0 gl lock none
@@ -25,6 +26,19 @@ C c_both_inconclusive         INCONCLUSIVE budget gl none 0 0 none  INCONCLUSIVE
 C c_a_only_inconclusive       INCONCLUSIVE accepted_unusable gl none 0 0 id  ABSENT - - - 0 0 - => INCONCLUSIVE accepted_unusable a gl none 0 0 gl - id
 C c_q_only_inconclusive       ABSENT - - - 0 0 -  INCONCLUSIVE ctrl_fail:REJ - none 0 0 none => INCONCLUSIVE ctrl_fail:REJ q - none 0 0 - - none
 C c_a_only_accept             ACCEPTS_REWRITE none import weak 0 0 none  ABSENT - - - 0 0 - => ACCEPTS_REWRITE none a import weak 0 0 import - none
+C c_both_noid                 NO_ID_INTS no_id_ints gl weak 0 0 none  NO_ID_INTS no_id_ints lock weak 0 0 none => NO_ID_INTS no_id_ints aq gl weak 0 0 gl lock none
+C c_a_noid_q_absent           NO_ID_INTS no_id_ints import weak 0 0 none  ABSENT - - - 0 0 - => NO_ID_INTS no_id_ints a import weak 0 0 import - none
+C c_a_noid_q_inconc           NO_ID_INTS no_id_ints gl weak 0 0 none  INCONCLUSIVE budget lock none 0 0 none => NO_ID_INTS no_id_ints a gl weak 0 0 gl lock none
+C c_a_noid_q_accept           NO_ID_INTS no_id_ints gl weak 0 0 none  ACCEPTS_REWRITE none lock medium 0 0 none => ACCEPTS_REWRITE none q lock medium 0 0 gl lock none
+C c_a_noid_q_reject           NO_ID_INTS no_id_ints gl weak 0 0 none  REJECTS_REWRITE none lock conclusive 0 0 pid => REJECTS_REWRITE none q lock conclusive 0 0 gl lock pid
+C c_a_budget_q_noid           INCONCLUSIVE budget gl none 0 0 none  NO_ID_INTS no_id_ints lock weak 0 0 none => INCONCLUSIVE budget aq gl none 0 0 gl lock none
+C c_a_too_few_q_noid          INCONCLUSIVE too_few gl none 0 0 none  NO_ID_INTS no_id_ints lock weak 0 0 none => INCONCLUSIVE too_few aq gl none 0 0 gl lock none
+C c_a_produce_failed_q_noid   INCONCLUSIVE produce_failed - none 0 0 none  NO_ID_INTS no_id_ints lock weak 0 0 none => INCONCLUSIVE produce_failed aq - none 0 0 - lock none
+C c_a_layout_q_noid           INCONCLUSIVE layout gl none 0 0 none  NO_ID_INTS no_id_ints lock weak 0 0 none => INCONCLUSIVE layout aq gl none 0 0 gl lock none
+C c_a_ctrl_fail_q_noid        INCONCLUSIVE ctrl_fail:TMO - none 0 0 none  NO_ID_INTS no_id_ints lock weak 0 0 none => INCONCLUSIVE ctrl_fail:TMO aq - none 0 0 - lock none
+C c_a_unusable_q_noid         INCONCLUSIVE accepted_unusable gl none 0 0 id  NO_ID_INTS no_id_ints lock weak 0 0 none => INCONCLUSIVE accepted_unusable aq gl none 0 0 gl lock id
+C c_a_accept_q_noid           ACCEPTS_REWRITE none gl strong 1 0 none  NO_ID_INTS no_id_ints lock weak 0 0 none => ACCEPTS_REWRITE none a gl strong 1 0 gl lock none
+C c_q_only_noid               ABSENT - - - 0 0 -  NO_ID_INTS no_id_ints lock weak 0 0 none => NO_ID_INTS no_id_ints q lock weak 0 0 - lock none
 C c_none                      ABSENT - - - 0 0 -  ABSENT - - - 0 0 - => INCONCLUSIVE no_pass - - none 0 0 - - none
 D d_use_ok                    ok ok ok ok ok ok ok na ok => gl_use_ok -
 D d_variant_needed            ok ok ok okv2 ok ok ok na ok => gl_variant_needed B

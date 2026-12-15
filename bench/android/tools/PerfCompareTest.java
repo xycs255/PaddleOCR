@@ -66,6 +66,130 @@ public final class PerfCompareTest {
     return m;
   }
 
+  /** v120：M0 基准补全——新键解析、倍数块、记录往返、只测手机的基线、旧记录 */
+  static void m0v120(PerfCompare.Rec s, PerfCompare.Rec c) {
+    // 解析：新键（百分位后缀、count、ratio），PERF-ERR 忽略
+    PerfCompare.Rec r = new PerfCompare.Rec();
+    PerfCompare.parseLine(r, "PERF getpid_p99 96.3 ns", false);
+    PerfCompare.parseLine(r, "PERF frame_sigma 0.01234 ratio", false);
+    PerfCompare.parseLine(r, "PERF frame_miss 0.0 count", false);
+    PerfCompare.parseLine(r, "PERF-ERR futex pthread_create: Operation not permitted", false);
+    PerfCompare.parseLine(r, "PERF-ERR futex 对端 2000 ms 没回应，跳过", false);
+    PerfCompare.parseLine(r, "PERF-ERR page_fault_sparse mmap", false);
+    eq(r.vm.get("getpid_p99"), 96.3, "getpid_p99 进 vm");
+    eq(r.vm.get("frame_sigma"), 0.01234, "frame_sigma（ratio）进 vm");
+    eq(r.vm.get("frame_miss"), 0.0, "frame_miss（count）进 vm");
+    eq(r.vm.size(), 3, "PERF-ERR 行一个都不进");
+    PerfCompare.Rec h = new PerfCompare.Rec();
+    PerfCompare.parseLine(h, "PERF getpid 65.7 ns", true);
+    PerfCompare.parseLine(h, "PERF-ERR futex x", true);
+    eq(h.host.size(), 1, "手机侧只吃 PERF 行");
+
+    // 倍数块：4 项手机 + 虚拟机（ns 项 = 虚拟机 / 手机；frame_miss 手机 0 不算倍数；count / ratio 项的 0 是有效值）
+    PerfCompare.Rec x = new PerfCompare.Rec();
+    x.mode = "cohost=all";
+    x.host.put("syscall", 200.0);
+    x.vm.put("syscall", 1000.0);
+    x.host.put("getpid", 100.0);
+    x.vm.put("getpid", 350.0);
+    x.host.put("frame_miss", 0.0);
+    x.vm.put("frame_miss", 3.0);
+    x.host.put("frame_sigma", 0.01);
+    x.vm.put("frame_sigma", 0.05);
+    x.host.put("futex_pingpong", 25000.0);  // 只有手机有：不列
+    String b = PerfCompare.ratioBlock(x);
+    has(b, "M0 基准（虚拟机相对手机，越接近 ×1 越好）", "标题");
+    eq(b.split("\n")[0], PerfCompare.RATIO_TITLE, "第一行就是标题");
+    has(b, "×5.0", "系统调用 1000/200 = ×5.0");
+    has(b, "×3.5", "getpid 350/100 = ×3.5");
+    has(b, "×5.0", "frame_sigma 0.05/0.01 = ×5.0");
+    String missRow = null;
+    for (String l : b.split("\n")) if (l.contains("迟到>4ms")) missRow = l;
+    eq(missRow != null && missRow.trim().endsWith("×-") && missRow.contains("3"), true, "frame_miss 手机 0：不算倍数（×-）：" + missRow);
+    no(b, "futex", "只有一侧有数的项不列");
+    eq(b.split("\n").length, 5, "标题 + 4 项");
+    // 同址模式：直接用 vm；安全模式：secBest（_p1 更快取 _p1）
+    PerfCompare.Rec sx = new PerfCompare.Rec();
+    sx.mode = "seccomp";
+    sx.host.put("syscall", 200.0);
+    sx.vm.put("syscall", 52000.0);
+    sx.vm.put("syscall_p1", 48000.0);
+    has(PerfCompare.ratioBlock(sx), "×240.0", "安全模式取 syscall_p1：48000/200 = ×240.0");
+    has(PerfCompare.ratioBlock(sx, "安全模式"), "M0 基准（安全模式，虚拟机相对手机，越接近 ×1 越好）", "带模式名的标题");
+    // 旧记录（只有 7 个键）：不抛，只列有的行
+    String old = PerfCompare.ratioBlock(s);
+    eq(old.split("\n").length, 1 + 7, "旧记录只列那 7 行");
+    no(old, "getpid", "旧记录没有新项");
+    eq(PerfCompare.ratioBlock(null).trim(), PerfCompare.RATIO_TITLE, "null 不抛");
+    eq(PerfCompare.ratioBlock(new PerfCompare.Rec()).trim(), PerfCompare.RATIO_TITLE, "空记录不抛");
+    // 异常数值（NaN / 负数 / 无穷）不列、不抛
+    PerfCompare.Rec bad = new PerfCompare.Rec();
+    bad.mode = "cohost=all";
+    bad.host.put("syscall", Double.NaN);
+    bad.vm.put("syscall", 100.0);
+    bad.host.put("getpid", 100.0);
+    bad.vm.put("getpid", Double.POSITIVE_INFINITY);
+    bad.host.put("page_fault_sparse", -1.0);
+    bad.vm.put("page_fault_sparse", 1.0);
+    eq(PerfCompare.pairCount(bad), 0, "NaN / 无穷 / 负数都不算有数据");
+
+    // 记录往返带新键
+    PerfCompare.Rec full = rec("cohost=all", NOW - 1000, new double[] {2700, 150, 4000, 160000, 200000, 900000, 4.5e6});
+    full.vm.put("getpid_p99", 96.3);
+    full.vm.put("frame_miss", 0.0);
+    full.vm.put("frame_sigma", 0.01234);
+    full.host.put("frame_sigma", 0.008);
+    PerfCompare.Rec back = PerfCompare.Rec.fromText(full.toText());
+    eq(back.vm.get("getpid_p99"), 96.3, "往返：getpid_p99");
+    eq(back.vm.get("frame_miss"), 0.0, "往返：frame_miss 0");
+    eq(back.host.get("frame_sigma"), 0.008, "往返：host.frame_sigma");
+    eq(back.toText(), full.toText(), "往返文字一致");
+
+    // 摘要块：两种模式各一块（标模式名）；只有一种时一块；都没有但有只测手机的基线时只有手机一列；都没有返回 null
+    PerfCompare.Rec hostOnly = new PerfCompare.Rec();
+    hostOnly.mode = "host";
+    hostOnly.host.put("syscall", 216.0);
+    hostOnly.host.put("getpid", 70.0);
+    hostOnly.host.put("frame_miss", 0.0);
+    hostOnly.host.put("frame_sigma", 0.008);
+    String hb = PerfCompare.blockForDigest(null, null, hostOnly, NOW);
+    has(hb, "手机基线", "只有手机基线");
+    has(hb, "216ns", "基线里的手机数");
+    no(hb, "×", "基线没有倍数列");
+    no(hb, "虚拟机相对手机", "基线不是倍数块");
+    eq(PerfCompare.blockForDigest(null, null, null, NOW), null, "什么都没有就是 null");
+    eq(PerfCompare.blockForDigest(null, null, new PerfCompare.Rec(), NOW), null, "空基线也是 null");
+    PerfCompare.Rec both = rec("cohost=all", NOW, new double[] {2700, 150, 4000, 160000, 200000, 900000, 4.5e6});
+    PerfCompare.Rec secR = rec("seccomp", NOW, new double[] {52000, 30000, 10000, 120000, 243000, 5e6, 18e6});
+    String two = PerfCompare.blockForDigest(secR, both, hostOnly, NOW);
+    has(two, "M0 基准（安全模式，", "安全模式块");
+    has(two, "M0 基准（同址模式，", "同址模式块");
+    no(two, "手机基线", "有虚拟机数据时不放手机基线");
+    String one = PerfCompare.blockForDigest(null, both, hostOnly, NOW);
+    has(one, "M0 基准（同址模式，", "只有同址模式一块");
+    no(one, "安全模式", "只有同址模式时没有安全模式块");
+    // section：块放在表前面；只有基线也出段；篇幅
+    String sec = PerfCompare.section(secR, both, null, hostOnly, NOW);
+    has(sec, "==M0 对比==\nM0 基准（", "块紧跟段名");
+    has(sec, "两种模式对比（越小越快）", "原来的表还在");
+    eq(sec.length() < 3600, true, "摘要段不长：" + sec.length());
+    String hs = PerfCompare.section(null, null, null, hostOnly, NOW);
+    has(hs, "==M0 对比==", "只有基线也出段");
+    has(hs, "手机基线", "只有基线的段里是基线");
+    eq(PerfCompare.section(null, null, null, null, NOW), null, "全没有就没有这一段");
+    // 旧四参数 section 仍然可用，行为同旧
+    eq(PerfCompare.section(secR, both, null, NOW), PerfCompare.section(secR, both, null, null, NOW), "四参数 = 五参数 hostOnly=null");
+    // 每个块的行都是 LogDigest 认得的测速行（以 × 结尾）
+    for (String l : two.split("\n")) {
+      if (l.startsWith("M0 基准（")) continue;
+      eq(l.matches(".*×(?:[0-9.]+|-)\\s*$"), true, "倍数行以 × 结尾：" + l);
+    }
+    // 新项没有改 ROWS（7 行）
+    eq(PerfCompare.ROWS.length, 7, "ROWS 还是 7 行");
+    int[] cnt = PerfCompare.counts(secR, both);
+    eq(cnt[PerfCompare.OK] + cnt[PerfCompare.TARGET] + cnt[PerfCompare.WORSE] + cnt[PerfCompare.NONE], 7, "判定仍只数 7 项");
+  }
+
   public static void main(String[] a) {
     // 判定：噪声带 1.25，目标
     eq(PerfCompare.mark(1000, 1250, 5000), PerfCompare.OK, "1.25 倍整数还算不慢");
@@ -187,6 +311,8 @@ public final class PerfCompareTest {
     has(sec, "内核 7.2.0 #47", "摘要里带内核");
     eq(sec.length() < 3000, true, "摘要段不长：" + sec.length());
     eq(PerfCompare.section(null, null, null, NOW), null, "没记录就没有这一段");
+
+    m0v120(s, c);
 
     // 计划
     PerfCompare.Plan pl = new PerfCompare.Plan();

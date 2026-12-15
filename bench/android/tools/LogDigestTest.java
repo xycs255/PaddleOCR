@@ -1530,6 +1530,74 @@ public final class LogDigestTest {
     ok(key.matcher("[ 41.2] G2 mem.rw PASS n=4096").find() && key.matcher("G2 done pass=1 fail=0 skip=0").find() && !key.matcher("G2 mem.rw MAYBE").find(), "KEY_LINE 的 G2 分支");
   }
 
+  /** v120 #64：zygote poll() 返回 -1（非 EINTR）——内核 0035 的警告和 Zygote 的 "poll failed" 要进崩溃线索；普通文字不误报 */
+  static void zygotePoll() {
+    String w = "[ 12.3] um: syscall 73 returned -516 to user space (main, pid 612)";
+    ok(LogDigest.crashLevel(w) == 2, "0035 的警告是明确的崩溃线索");
+    ok(LogDigest.crashLevel("E AndroidRuntime: java.lang.RuntimeException: poll failed") == 2, "Zygote 的 poll failed 是明确的崩溃线索");
+    ok(LogDigest.crashLevel("[ 5.0] back to user space now") == 0 && LogDigest.crashLevel("returned to user space") == 0, "不带 ( 的 to user space 不误报");
+    ok(LogDigest.crashLevel("sync stalled, will not be polled") == 0, "别的 poll 字样不误报");
+    ok(LogDigest.crashLevel("E/AndroidRuntime: epoll failed") == 0 && LogDigest.crashLevel("adbd: ppoll failed") == 0
+        && LogDigest.crashLevel("pollOnce: poll failed: Interrupted") == 0, "epoll / ppoll / 普通 poll failed 不误报（只认 RuntimeException: poll failed）");
+    List<String> l = new ArrayList<>();
+    l.add("[   0.0] Linux version 7.2.99-rc4-android14-vm (b@c) #47 SMP");
+    l.add("[  10.0] init: starting service 'zygote'...");
+    l.add("[  11.0] back to user space now");
+    l.add(w);
+    l.add("E AndroidRuntime: java.lang.RuntimeException: poll failed");
+    l.add("[ 100.0] init: sys.boot_completed=1");
+    l.add("[ 101.0] init: real final line");
+    String d = LogDigest.digest(l, DEVICE, ERR);
+    String cr = sec(d, "崩溃线索");
+    ok(cr.contains("to user space (main, pid 612)") && cr.contains("poll failed"), "崩溃线索里有 0035 警告和 poll failed：\n" + cr);
+    boolean badEv = false;
+    for (String ln : cr.split("\n")) if (ln.startsWith("  > ") && ln.contains("back to user space now")) badEv = true;
+    ok(!badEv && cr.contains("共 2 个事件"), "普通 to user space 不成事件（上下文里出现不算）：\n" + cr);
+    // 自动诊断命令的回显（grep -E "…poll failed…"）不算线索
+    List<String> e = new ArrayList<>();
+    e.add("[   0.0] Linux version 7.2.99-rc4-android14-vm (b@c) #47 SMP");
+    e.add("echo zygote poll：; logcat -d -b main,system,crash -v brief|grep -E \"poll failed|Zygote.*(error|abort)|ErrnoException\"|cut -c1-200|tail -6");
+    e.add("echo 内核警告：; dmesg|grep -E \"to user space \\(|stale|cohost: lost\"|cut -c1-200|tail -5");
+    String de = LogDigest.digest(e, DEVICE, ERR);
+    ok(sec(de, "崩溃线索").contains("（没有）"), "自动诊断命令回显不进崩溃线索：\n" + sec(de, "崩溃线索"));
+  }
+
+  /** v120：M0 基准的倍数块（摘要里插的那种）若出现在日志里，要当测速噪声，不进崩溃线索 / 重复最多 / 最后 120 行 */
+  static void m0Block() {
+    String[] rows = {
+      "M0 基准（安全模式，虚拟机相对手机，越接近 ×1 越好）",
+      "M0 基准（虚拟机相对手机，越接近 ×1 越好）",
+      "M0 基准（手机基线，还没测虚拟机）",
+      "系统调用            71ns    214ns ×3.0",
+      "futex 往返 P99    45.7us  137.2us ×3.0",
+      "迟到>4ms 帧数          0        3 ×-",
+      "帧间隔 σ          0.0113   0.0340 ×1.8",
+      "[ 321.5] getpid              85ns    256ns ×12.5",
+    };
+    for (String n : rows) {
+      ok(LogDigest.perfNoise(n, 0) || LogDigest.perfNoise(n, LogDigest.bodyAt(n)), "该算测速噪声：" + n);
+      ok(LogDigest.crashLevel(n) == 0, "倍数行不是崩溃线索：" + n);
+    }
+    ok(!LogDigest.perfNoise("init: starting service 'vold'...", 0) && !LogDigest.perfNoise("E libc: x ×2 failed", 0), "普通行不当噪声");
+    ok(!LogDigest.perfNoise("分辨率 1080×2400", 0) && !LogDigest.perfNoise("display 720×1280", 0) && !LogDigest.perfNoise("[ 3.1] mode 1080×2400", 0),
+        "分辨率这类「数×数」的行不当测速噪声（倍数行要求「名字 手机 虚拟机 ×倍数」）");
+    ok(LogDigest.crashLevel("F libc: Fatal signal 11 (SIGSEGV) in vmperf ×3.0") == 2, "测速程序自己段错误仍是明确的崩溃线索（和已有的规则一致）");
+    List<String> l = new ArrayList<>();
+    l.add("[   0.0] Linux version 7.2.99-rc4-android14-vm (b@c) #47 SMP");
+    l.add("[ 100.0] init: sys.boot_completed=1");
+    l.add("[ 160.0] init: real final line");
+    for (String n : rows) l.add(n);
+    l.add("PERF getpid_p99 96.3 ns");
+    l.add("PERF frame_sigma 0.01234 ratio");
+    l.add("PERF-ERR futex pthread_create: Operation not permitted");
+    String d = LogDigest.digest(l, DEVICE, ERR);
+    String crash = sec(d, "崩溃线索");
+    ok(crash.contains("（没有）"), "倍数块不出崩溃线索：\n" + crash);
+    String tail = sec(d, "最后 120 行");
+    has(tail, "real final line", "最后 120 行里有真的最后一行");
+    ok(!tail.contains("×") && !tail.contains("M0 基准") && !tail.contains("PERF"), "最后 120 行里没有倍数块 / PERF 行：\n" + tail);
+  }
+
   public static void main(String[] args) throws Exception {
     System.setOut(new java.io.PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), true, "UTF-8"));
     boolean print = false;
@@ -1553,6 +1621,8 @@ public final class LogDigestTest {
     }
     units();
     noise();
+    zygotePoll();
+    m0Block();
     scene();
     gpuSection();
     gpuOrder();

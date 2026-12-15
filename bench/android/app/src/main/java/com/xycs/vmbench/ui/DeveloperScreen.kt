@@ -112,8 +112,10 @@ private fun TestSection() {
   SectionLabel("测试")
   ListGroup {
     ListRow("机制测试", "宿主和虚拟机内核的系统调用、缺页、进程切换", leading = icon(Ic.Gauge), chevron = true, onClick = { AppState.go(Route.Bench) })
-    ListRow("测速", if (e.perfBusy) "测着……" else "开机后在虚拟机里测 CPU、内存、磁盘、图形", leading = icon(Ic.Gauge),
+    ListRow("M0 基准", if (e.perfBusy) "测着……" else "开机后在虚拟机里测并和手机对比（约 25 秒）", leading = icon(Ic.Gauge),
       enabled = e.booted() && !e.perfBusy, chevron = true, onClick = { e.perfRun() })
+    ListRow("M0 基准（仅手机）", if (e.perfBusy) "测着……" else "不用开虚拟机，先量手机基线（虚拟机要先关机）", leading = icon(Ic.Gauge),
+      enabled = !e.perfBusy, chevron = true, onClick = { e.perfHostRun() })
     ListRow("两种模式对比", if (e.perfBusy) "测着……" else e.compareSubtitle(), leading = icon(Ic.Gauge),
       enabled = e.booted() && !e.perfBusy, chevron = true, onClick = {
         AppState.confirm("对比两种模式？", "先测一次现在的模式，再重启进另一个模式测一次，约 5 分钟，期间别操作（虚拟机里的应用会被关掉，/data 不动）。" +

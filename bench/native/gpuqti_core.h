@@ -619,7 +619,8 @@ GQ_U static int gq_ctrl_class(int c)
 
 /* 规则（Java 的 GpuVerdict.G0c.qtiVerdict 是权威，这里只给 host 对拍，共享向量 tools/qti-vectors.txt）：
  *  对照 OK -> level = 请求的使用级别；对照 NOUSE / BADC（导入通过、GPU / lock 使用失败）-> level = import、use_unavail=1，后面照常判；
- *  import 级的「拒绝」是确凿的（strength=conclusive）；import 级的「接受」只是必要条件（strength=weak，strong 恒 0）；strong 只可能在 level=gl。 */
+ *  import 级的「拒绝」是确凿的（strength=conclusive）；import 级的「接受」只是必要条件（strength=weak，strong 恒 0）；strong 只可能在 level=gl。
+ *  v120：对照通过、没有拒绝 / 抖动 / 不可用、预算做完而句柄里没有 pid / id 样整数 -> NO_ID_INTS（reason=no_id_ints，强度恒 weak、strong 恒 0：证据只有「对照通过」，相关试验可以一个都没做；顺序在 budget 之后、ACCEPTS 之前）。 */
 GQ_U static void gq_verdict(const struct gq_vin *in, struct gq_vout *o)
 {
 	int lv;
@@ -673,7 +674,10 @@ GQ_U static void gq_verdict(const struct gq_vin *in, struct gq_vout *o)
 		return;
 	}
 	if (in->n_pid + in->n_id == 0) { /* hid 不算：它只测 GraphicBuffer 自己的解析器 */
+		/* v120：正面标签 NO_ID_INTS（启发式；reason 仍写 no_id_ints，强度恒 weak，strong 恒 0） */
+		snprintf(o->verdict, sizeof(o->verdict), "NO_ID_INTS");
 		snprintf(o->reason, sizeof(o->reason), "no_id_ints");
+		snprintf(o->strength, sizeof(o->strength), "weak");
 		return;
 	}
 	if (in->rel_done >= 6 && in->r_ok == in->rel_done) {
@@ -708,6 +712,7 @@ GQ_U static void gq_combine(const struct gq_vout *a, const struct gq_vout *q, st
 {
 	int ra = a && !strcmp(a->verdict, "REJECTS_REWRITE"), rq = q && !strcmp(q->verdict, "REJECTS_REWRITE");
 	int aa = a && !strcmp(a->verdict, "ACCEPTS_REWRITE"), aq = q && !strcmp(q->verdict, "ACCEPTS_REWRITE");
+	int na = a && !strcmp(a->verdict, "NO_ID_INTS"), nq = q && !strcmp(q->verdict, "NO_ID_INTS");
 	memset(o, 0, sizeof(*o));
 	snprintf(o->verdict, sizeof(o->verdict), "INCONCLUSIVE");
 	snprintf(o->reason, sizeof(o->reason), "none");
@@ -766,6 +771,24 @@ GQ_U static void gq_combine(const struct gq_vout *a, const struct gq_vout *q, st
 		snprintf(o->pass, sizeof(o->pass), "q");
 		o->level = q->level;
 		o->strong = 0;
+		return;
+	}
+	if (na) { /* NO_ID_INTS 低于 ACCEPTS、高于 INCONCLUSIVE；级别 / 强度取 A 的 */
+		snprintf(o->verdict, sizeof(o->verdict), "NO_ID_INTS");
+		snprintf(o->reason, sizeof(o->reason), "%s", a->reason);
+		snprintf(o->strength, sizeof(o->strength), "%s", a->strength);
+		snprintf(o->pass, sizeof(o->pass), "%s", nq ? "aq" : "a");
+		o->level = a->level;
+		return;
+	}
+	/* NO_ID_INTS 的 Q 回退只在 A 这一遍没做时成立：A 做了但没结论（budget / too_few / produce_failed / layout…）时，
+	 * A 的句柄里可能有整数而没测完，Q 的「没找到」不能把它翻成正面（A 才是 D1 要用的缓冲）。强度恒 weak */
+	if (nq && !a) {
+		snprintf(o->verdict, sizeof(o->verdict), "NO_ID_INTS");
+		snprintf(o->reason, sizeof(o->reason), "%s", q->reason);
+		snprintf(o->strength, sizeof(o->strength), "weak");
+		snprintf(o->pass, sizeof(o->pass), "q");
+		o->level = q->level;
 		return;
 	}
 	{
