@@ -484,6 +484,15 @@ must '^qti ok$' "$OUT/gq.txt" "gpuqti 自测通过（ASan 版：头解析 / 分�
 ( timeout 300 "$OUT/gq-host-plain" "$OUT/gqwork-plain" "$HERE/tools/qti-vectors.txt" "$HERE/tools/qti-combine-vectors.txt" > "$OUT/gq-plain.txt" 2> "$OUT/gq-plain.err" ) || true
 must '^qti ok$' "$OUT/gq-plain.txt" "gpuqti 自测通过（无 sanitizer 版）"
 
+# v118 真机教训：E_(CreatePbuffer) 拼出不存在的 eglCreatePbuffer，dlsym 为 NULL，整个 QTI 探针 nogl。
+# 静态核对：E_() 宏拼出来的每个名字都必须是真实的 EGL 1.4 / 1.5 导出。
+EGL_REAL=" eglGetDisplay eglInitialize eglChooseConfig eglCreatePbufferSurface eglCreateContext eglMakeCurrent eglDestroyContext eglDestroySurface eglGetError eglQueryString eglGetProcAddress eglTerminate "
+bad=0
+for n in $(grep -oE '^[[:space:]]*E_\([A-Za-z]+\);' "$HERE/gpuqti_jni.c" | sed -E 's/.*E_\(([A-Za-z]+)\).*/\1/'); do
+  case "$EGL_REAL" in *" egl$n "*) ;; *) fail "gpuqti_jni.c: E_($n) 拼出的 egl$n 不是真实 EGL 导出"; bad=1;; esac
+done
+[ "$bad" -eq 0 ] && ok "gpuqti_jni.c 的 E_() 名字都是真实 EGL 导出（v118 nogl 根因的回归检查）"
+
 if [ "$FAILED" -ne 0 ]; then echo "check-gpuprobe: 有失败项" >&2; exit 1; fi
 if [ "${#SKIPPED[@]}" -gt 0 ]; then
   echo "================ check-gpuprobe: 有 ${#SKIPPED[@]} 项被跳过（不算通过，只是这台机器上没法测） ================"

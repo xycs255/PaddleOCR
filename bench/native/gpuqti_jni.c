@@ -403,7 +403,7 @@ static int real_gl_open(struct gq_glo *go)
 	E_(GetDisplay);
 	E_(Initialize);
 	E_(ChooseConfig);
-	E_(CreatePbuffer);
+	*(void **)&RG.CreatePbuffer = dlsym(RG.egl, "eglCreatePbufferSurface"); /* 真名；E_ 宏会拼成不存在的 eglCreatePbuffer（v118 的 nogl 根因） */
 	E_(CreateContext);
 	E_(MakeCurrent);
 	E_(DestroyContext);
