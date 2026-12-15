@@ -104,3 +104,127 @@
 - A16 `validateProg` JIT 检查只来自 LineageOS 镜像网页；手机 GSI 的确切版本（A15 还是 A16 QPR2）没确认（bpf.md 推断 38 只在 23.2 及以后）。
 - `reboot_on_failure` 触发重启的 init 行为未核源码。
 - fork 所有毫秒数均为推算。
+
+## 6. v121 实施记录（步骤 1–3；没有开过机，只编译 / 单元测试）
+
+| 步骤 | 做了什么 | 在哪 | 运行时开关 |
+|---|---|---|---|
+| 1 诊断 | 摘要新增「bpf 加载」一节（`LogDigest.Bpf`）：bpfloader exit code 单独一行、Kernel eBPF JIT failure 计数和首个路径、init 因 bpfloader 重启单列、成功迹象、应急开关状态、头 5 + 尾 8 行原文；`autoDiagnose` 多抓 `bpf.progs_loaded` / `init.svc.bpfloader` 两个属性（不再 `dmesg|grep` 一遍，见第 8 节） | `bench/android/app/src/main/java/com/xycs/vmbench/LogDigest.java`、`VmEngine.java`；测试 `tools/LogDigestTest.java` 的 `bpfLoad()` | 不改行为，无开关 |
+| 2 补丁 0074 | `bpf_prog_get_info_by_fd()` 复制 JIT 镜像块之后，`!prog->jited` 时 `jited_prog_len = bpf_prog_insn_size(prog)`；守卫 `CONFIG_UML && !CONFIG_BPF_JIT` | `bench/uml/patches/0074-um-bpf-report-nonzero-jited-len-without-jit.patch` | 内核参数 `um_bpf_jited_len=0|1`（默认 1），运行中 `/sys/module/kernel/parameters/um_bpf_jited_len` 可写 |
+| 3 应急开关 | vinit：`vm.bpf_skip=1` 时把 `exec_start bpfloader` 换成 `setprop bpf.progs_loaded 1`（`init.rc` 和 `bpfloader.rc` 都试）；App：开发者选项开关 + `RunMode.injectBpfSkip` | `android/vinit/vinit.c`（`bpf_skip_on` / `bpf_skip_rc`）、`RunMode.java`、`ui/DeveloperScreen.kt` | 内核参数 `vm.bpf_skip`（默认关，不自动打开；附加内核参数里的 `vm.bpf_skip=0` 压过开关） |
+| 4 dlkm 降噪 | 没做（PLAN 里本来就是「确认步骤 2 有效之后再做」） | — | — |
+
+为什么 0074 默认开、不会拖累安卓 14：被改的只是 `BPF_OBJ_GET_INFO_BY_FD` 对**特权调用者**返回的 `jited_prog_len` 数字。内核里没有别的读它的地方
+（`bpf_prog_get_info_by_fd` 之外没人用 `info.jited_prog_len`）；安卓 14 的 `/system/bin/bpfloader`（`android/.work/img/system.img`）里没有 `jited` 字样，只有 `bpf_jit_enable` / `bpf_jit_kallsyms` 两个 sysctl 路径，
+A14 的开机日志里它 1265 ms 成功；复制 JIT 镜像的块在新代码之前执行，看到的仍是 0，所以不会导出解释器入口的字节；`!bpf_capable()` 的分支仍把字段清零；
+`prog->jited`、`bpf_func`、`bpf_jit_free` 路径都没碰（这是不做 bpf.md 4.2「伪 JIT」的原因）。副作用只有一个：bpftool 之类拿到长度却没有镜像（UML 上无所谓）。
+
+两个开关的关系（PLAN 第 4 节）：`vm.bpf_skip=1` 时 bpfloader 根本没跑，0074 得不到验证，也会让 netd 缺 map 而崩溃循环；所以应急开关只在「装了 0074 之后仍是 38 且没有 JIT failure 行」时用。
+没有做 PLAN 里「可选的全自动版」（上次摘要是 bpfloader 重启就自动打开 vm.bpf_skip）：自动打开会掩盖症状，也让下一次日志不再有 bpf 信息。
+
+PLAN 里一处要更正的细节：PLAN 说 `exec_start bpfloader` 在 A16 的 `init.rc`；仓库里的 A14 镜像（`android/.work/img/system.img`）里它在 `/system/etc/init/bpfloader.rc`（`on load_bpf_programs`，下划线），
+A14 的 `init.rc` 只有 `trigger load_bpf_programs`。所以 vinit 两个文件都试，并且只匹配不带缩进的 `exec_start bpfloader`（缩进原样留着）。
+
+### 手机上才能验证的点
+1. 摘要的「bpf 加载」一节里 `bpfloader exit code` 是几；`Kernel eBPF JIT failure` 有没有（坐实 / 否定 70% 的那个判断）；`init 因 bpfloader 重启` 有没有 `bpfloader-failed` 行（PLAN 里「init 行为未核源码」那条）。
+2. 0074 之后 GSI 是否越过 27 秒：`Loaded total objects took N ms`、`bpf.progs_loaded=1`、没有 `waiting took 20 seconds`；越过后下一个卡点（zygote / system_server / netd）。
+3. 安卓 14 原版仍能开到 boot_completed，且它的摘要里是 `bpfloader exit code：0`（0074 不改变 A14）。
+4. A16 `init.rc` 里 `exec_start bpfloader` 的真实写法：打开应急开关后日志里应有 `vinit: /system/etc/init/hw/init.rc：「exec_start bpfloader」→「setprop bpf.progs_loaded 1」` 和 `bpf：vm.bpf_skip=1，已跳过 exec_start bpfloader（1 处）`；出现「没有跳过」说明 A16 的写法不同，要看那份 init.rc。
+5. `/sys/module/kernel/parameters/um_bpf_jited_len` 在客户机里是否存在、能否写（UML 的 sysfs 参数支持没在云端验证过；不存在不影响命令行参数）。
+6. `vm.bpf_skip=1` 打开后 init 是否不再重启、能走到哪一步（预期联网不可用）。
+
+
+## 7. v121 fork：先量清楚 4.43 ms 去哪了，再只做能用内核命令行关掉的小改动（没有开过机，只编译 / 单元测试）
+
+起点（v120 手机实测，cohost）：创建进程 7.27 ms（原生 289 us，25.2 倍），`/proc/umlstat`：`spawns 371 wait_ns 1645227599`（每次 spawn 平均 4.43 ms，最大 28.8 ms）。
+这一个数分不出是宿主 clone 整个内核进程、两次冷唤醒、`sp_lock` 排队，还是新 borrower 自己的起步，所以第一步只加仪器，不改 fork 路径。
+
+### 7.1 补丁 0075：把一次 spawn 拆开（不改行为）
+`/proc/cohost` 和 `/proc/umlstat`（前缀 `cohost `）新增几行，每段给「合计 ns + 最大 ns」：
+
+| 段 | 量的是 |
+|---|---|
+| `wait` | 整个 `cohost_spawn()`（原来的 `spawns … wait_ns` 就是它） |
+| `lock` | 等 `sp_lock`（别的 CPU 线程也在 spawn） |
+| `wake` | 请求写好并 futex wake → spawner 线程醒来运行 |
+| `clone` | spawner 在宿主 `clone()` 里（= 复制整个内核进程的 VMA / 页表） |
+| `ack` | ack 写好 → 发请求的 CPU 线程醒来 |
+| `child` | `clone()` 进入 → 新 borrower 的第一条指令（含 clone 本身，和 `clone` 重叠，不要相加） |
+| `binit` | `borrower_start()` → 它的任务函数被进入（`home_borrower()`：定时器、CPU 持有者） |
+| `setup` / `sync` | `cohost_child_main()` 里：入口准备；`flush_tlb_mm()` + 整份 `um_tlb_sync()` |
+
+行：`spawn_n`（各段的次数）、`spawn_ns`（合计 / 最大）、`spawn_avg_us`（每次平均 us，方便直接读日志）、`kproc vmas N pte_kb K held_pages P`（内核进程的宿主 VMA 数和页表大小，
+读 `/proc/<内核进程>/maps`，最多每秒一次；读不到是 -1；`held_pages` = `held_bytes / 4096`）、`tlb_mmaps total T old O batched B saved S`（为 PTE 做的宿主 mmap 次数、
+其中「不是 young、映射成没有访问权限」的次数、0077 批量映射的次数和省下的调用数）。`echo spawnmax > /proc/umlstat` 让「最大」重新算，vmperf 在每个 fork 项前用它。
+
+代价：每次 spawn 十几次 `clock_gettime` 系统调用（分布在请求线程、spawner、新 borrower 上，宿主上各几百 ns，对 4 ms）加几次原子加。
+
+App 侧：vmperf 在 `fork_exit_wait` / `fork_exec_wait` 前后读 `/proc/umlstat`（普通用户可读，不再依赖 0400 的 `/proc/cohost`），打 `PERF-SPAWN <项> <次数…> <9 段 合计 最大>`、`PERF-KPROC`、`PERF-ENV spawn_tune`、`PERF-ENV tlb_batch`；
+`PerfCompare.spawnBlock` 把它们写成诊断摘要 `==M0 对比==` 里的「同址 fork 拆分」块（每段每次平均 us 和最大、起步链合计、最大的一块、内核进程 VMA / 页表 / 宿主 mmap 次数、当前调参值）。
+测试：`PerfCompareTest.spawnSplit`（解析、坏行、记录往返、块内容、旧记录没有该块、安全模式那份不出块）、`LogDigestTest` 噪声表（PERF-SPAWN / PERF-KPROC / 新的 cohost 行不算崩溃）。
+
+怎么读（决策表，数都是每次 spawn 的平均）：
+- `clone` ≥ 总等待的 60%：大头是宿主复制内核进程的 VMA（见 `kproc vmas`）。→ 7.4 的 VMAP_STACK 实验、`docs/cohost-fork-pool.md` 的模板 / 进程池；自旋和绑核帮不上。
+- `wake` + `ack` ≥ 30%：冷唤醒的代价。→ 7.2 的自旋（`cohost_spawn_spin`）。
+- `child` 比 `clone` 大很多：clone 结束后新进程很久才被调度（落在小核）。→ 绑核方向（目前只绑 spawner，不绑 borrower）。
+- `sync` 大（≈ 页数 × 2.7 us）：整份同步逐页 mmap。→ 7.3 批量映射；`tlb_mmaps old` 占大头说明 fork 子进程的页大多是「白映射」（见 7.3 没做的部分）。
+- `lock` 大：多个 CPU 同时 fork，`sp_lock` 排队（spawner 是单线程）。
+
+### 7.2 补丁 0076：spawn 握手的自旋和 spawner 绑核（内核命令行，默认全关）
+| 开关 | 值 | 做什么 | 默认 / App |
+|---|---|---|---|
+| `cohost_spawn_spin=N` | 微秒，最大 10000 | spawn 握手两边在睡 futex 之前先自旋：spawner 在答完一个请求后等下一个，发请求的 CPU 线程等 ack。`cohost_spawn()` 原来一次自旋都没有（`cohost_park()` 有 2000 次 yield） | 0 = 原代码。运行中 `/sys/module/kernel/parameters/cohost_spawn_spin` 可写，每次 spawn 重读 |
+| `cohost_spawn_cpus=M` | 十六进制或十进制掩码（bit n = 宿主 CPU n）；`-1` = cpufreq `cpuinfo_max_freq`（读不到用 `cpu_capacity`）最高的那几个核 | 只把 spawner 线程绑到这些核（它做宿主 clone，是 fork 里最重的一块）；borrower 是 spawner 的 clone，会继承掩码，所以 `borrower_start()` 在「曾经绑过」之后把内核进程自己的掩码设回去（`os_cohost_init()` 里取的） | 0 = 不绑（绑过再改回 0 会恢复）。掩码和允许的核没有交集、sysfs 读不到：忽略，`pin_err` 里写 EINVAL |
+
+`/proc/umlstat` 的 `spawn_tune spin_us … cpus … mask … pin_err … req_spin 命中/次数 spawner_spin 命中/次数` 说明实际生效了没有、自旋抓到对方的比例。
+为什么「默认关」是可证明的中性：自旋分支以 `sp_spin_us() != 0` 为条件，值为 0 时一条都不执行；绑核只在 `want != sp_cpus_seen`（初值 0）时动作，0 不动作，`sp_ever_pinned` 不置位所以 `borrower_start()` 也不多一次系统调用。
+代价：自旋烧电（只在 fork 的时候烧，每次最多 N us × 2）；绑核后所有 spawn 串到那几个核上，`lock` 可能变大。
+App：开发者选项两个**分开**的开关：「fork 实验：spawn 自旋」= 补 `cohost_spawn_spin=2000`，「fork 实验：spawner 绑大核」= 补 `cohost_spawn_cpus=-1`（`RunMode.injectKnobs`，附加内核参数里写了同 key 的优先，写 `=0` 就是关；日志里有「fork 实验开关：…」一行）。默认都关。分开是因为 spawner 钉到大核后，请求方线程也常在大核上，自旋会和它抢同一个核（审查 R2），先各量各的。
+
+### 7.3 补丁 0077：`um_tlb_batch=1` 把连续物理页合成一次宿主 mmap（默认关）
+`update_pte_range()` 现在每个 PTE 一次 `mmap()`。`um_tlb_batch=1` 时，在**同址用户 mm**（不是 `init_mm`，不是经典 mm）里，一段最多 32 个 PTE：都是 needsync、都 present、物理页依次相邻、宿主保护位相同，就用**一次** mmap 映射整段（同一个 fd，`offset + n 页`），
+然后仍然**逐个** PTE 用 cmpxchg 按各自的快照清标记。计数在 `tlb_mmaps … batched B saved S`。
+
+证明它没破坏 NEEDSYNC 的规则（0037 / 0038 / 0041 的 stale 读都是「PTE 在快照和宿主映射之间变了」或「标记被一个已经变了的 PTE 清掉」）——只靠读代码：
+1. 每个 PTE 仍按自己的快照清标记（`cmpxchg(&pte_val(pte[i]), snapshot[i], uptodate(snapshot[i]))`），变过的那个 PTE 保留标记，下次同步按新值处理——和单页完全一样，失败只影响那一页。
+2. 用户 mm 的同步整个在 `mm->page_table_lock` 下（`__um_tlb_sync()`），所有改用户 mm PTE 的路径都拿这把锁（0050 的注释：UML 的 PTE 锁就是它），所以「快照 → cmpxchg」之间别人改不了；批量只是把这个窗口拉长了「后面几个 PTE 的读」那么一点，没有换锁。
+3. `init_mm`（vmalloc 空间）不批量：那里 vunmap 不拿锁清 PTE、宿主 unmap 要进 kvm 日志（0051 / C1.10b），正是 0037 系列的雷区；unmap 也不批量。
+4. mmap 失败时：旧代码也会在 mmap 失败后清那一页的标记（然后任务被 `cohost_lost("sync")` 杀掉）；批量时**只清第一页**的标记，整段里其余页（失败的那次调用一个都没映射）保留标记，不比旧代码更差（审查 R1 发现原来是整段都清，第 8 节已改）。
+5. 默认 `um_tlb_batch=0` 时 `ops.batch = 0`，`run` 恒为 1，路径和原来一样（多一个局部变量和一次 `if`）。
+没证明的：**收益**。物理连续的程度取决于分配器，fork 子进程的页大多不连续的话 `saved` 会很小；`tlb_mmaps batched/saved` 就是为了在手机上看这个。
+App：开发者选项「fork 实验：宿主 mmap 批量」（`um_tlb_batch=1`，开之前有确认框，说明没在手机上验证过）。默认关。
+
+**没做的两项（读代码后的结论，不是疏忽）**：
+- 「新 borrower 同步时跳过 `!young` 的 PTE」（fork.md 的 D 项，最大的白功）：`!young` 的页现在被映射成没有访问权限，碰到时 SIGSEGV 的 `si_code` 是 `SEGV_ACCERR`；不映射就变成 `SEGV_MAPERR`。
+  同址的 fault 路径对两者是否一视同仁、以及宿主那段地址在同步时是否一定是干净的（刚 `munmap(NULL, guest_range_top)` 之后才成立），我没有读完所有调用点，不能证明，所以不做。7.1 的 `tlb_mmaps old` 会告诉你这笔白功有多大，值不值得去证明。
+- 「父进程写保护改用一次 `mprotect`」：需要按 VMA 而不是按 PTE 知道哪些页只改权限，而同步是按 PTE 标记走的；改它要动标记的语义，风险大于收益。
+
+### 7.4 VMAP_STACK=n：只做成构建选项，没有打开
+`android.config` 没有动；新增 `android/kernel/novmap.config`（一行 `# CONFIG_VMAP_STACK is not set`）和 `build.sh` 的环境变量 `VMAP_STACK=0`：设了才把片段合进去，产物和构建目录都带 `-novmap`（`android/.work/linux-android-<flavor>[-lkm]-novmap`），
+不设则 `build.sh` 的行为和输出一个字节都不变（`VMAP_STACK` 未设时不走新分支）。它必须是编译时选项，内核命令行切换不了，所以按任务要求只文档化、不启用；`build-app.sh` 仍拷 `linux-android-bionic-lkm`。
+为什么值得试：UML 的内核栈现在是 vmalloc 出来的（`arch/um/Kconfig:57` `select HAVE_ARCH_VMAP_STACK`，defconfig 里 `CONFIG_VMAP_STACK=y`，`KERNEL_STACK_ORDER=2`），同址模式里 vmalloc 的每一页在内核进程里是一次 `kern_map`（一个宿主 VMA，物理不连续不能合并），
+满载安卓有上千个线程，每个 borrower 继承它们，宿主 clone 要逐个复制。关掉后栈来自物理内存的直接映射（一个大 VMA）。
+风险：(1) 失去栈溢出的 guard page；(2) 每个任务要一块物理连续的 16 KiB（order 2），长时间运行后内存碎片化时 fork 可能 ENOMEM（vmap 栈本来就是为了避免这个）；(3) 所有同址 / 经典模式的路径都没在开机里验证过。
+怎么试：`VMAP_STACK=0 KSU=lkm android/kernel/build.sh bionic`，把 `…-novmap` 换进 App 的内核（手动），跑 M0，看 `kproc vmas` 和 `spawn_ns clone` 的变化。判据：`vmas` 从上千降到几十且 `clone` 明显降、没有 `cohost: lost`、开机能到 boot_completed。
+`VMAP_STACK=0` 时 KSU/KP 模块输出到 `android/.work/ksu-<flavor>-novmap/`，不会覆盖默认的 `ksu-<flavor>/`（第一次试编时曾覆盖过，已改并用默认构建重新生成）。编译结果记录在 v121/fork.md：默认与 novmap 两个配置都是打完 0001–0077 后 0 个新警告，`check-module-reloc.sh` PASS。
+
+### 7.5 没做：模板 borrower / 进程池
+设计和风险写在 `android/docs/cohost-fork-pool.md`，这一轮不实现。
+
+### 7.6 检查结果（原样记录在 v121/fork.md）与手机上才能验证的点
+1. 先用默认（所有开关关）开一次机、跑 M0，看摘要里的「同址 fork 拆分」：`clone` / `wake` / `ack` / `child` / `sync` 各占多少，`kproc vmas` 是多少。这一步决定后面该试哪个开关（7.1 的决策表）。
+2. 先只开「spawn 自旋」再跑，再换成只开「spawner 绑大核」，最后两个一起：`spawn_tune` 里 `mask` 是不是最大频率的那几个核（8 Elite 应该是 2 个 prime 核）、`pin_err` 是 0、`req_spin` / `spawner_spin` 的命中率；`wake`、`ack` 是否下降；`fork_exit_wait` 是否下降。每种设置至少三次开机（每次开机差 15–25%）。
+3. 开「宿主 mmap 批量」再跑：`tlb_mmaps batched/saved` 是否远大于 0；`sync` 是否下降；然后做**正确性**检查——开机能到 boot_completed、没有 `cohost: lost`、同址压力测试（`cohost_test`）通过；这一项没有任何手机或云端运行过。
+4. `/sys/module/kernel/parameters/cohost_spawn_spin`、`cohost_spawn_cpus`、`um_tlb_batch` 在客户机里是否存在、能否写（和 0074 的同类疑问）。
+5. `kproc vmas` 在 `su 0` 之外（普通用户）是否读得到；读不到是 -1。（0078 之后可用 `cohost_kproc_stats=0` 关掉这个宿主 /proc 读；关了就恒为 -1。）
+
+## 8. v121 审查后的修正（fix 轮；同样没有开过机，只编译 / 单元测试）
+
+独立审查（scratchpad/v121/review-kernel.md、review-app.md）的发现逐条对着代码核过，结果见 scratchpad/v121/fix-done.md。改动和新增的运行时开关：
+- 补丁 0077：批量 `mmap` 失败时只清第一页的同步标记，其余页保留标记、不计入 batched（R1）。
+- 补丁 0078（新）：`cohost spawn_tune … unpin_err N` 统计 `borrower` 里放回亲和性掩码失败的次数（R2 次要点）；`cohost_kproc_stats=0|1`（默认 1，内核命令行或 `/sys/module/kernel/parameters/cohost_kproc_stats` 可写）开关「`/proc/umlstat` 读内核进程 `/proc/<pid>/maps`」那一步（R3）：关了 `kproc` 一行是 -1，不再拿内核进程的 mmap 读锁。
+- App：「fork 实验」拆成「spawn 自旋」和「spawner 绑大核」两个开关（R2）；「GSI 应急：跳过 bpf 加载」改成**一次性**（取走就关，和 GPU 自检一样；它对所有虚拟机生效，包括安卓 14）；GSI 要每次都跳过就在附加内核参数里写 `vm.bpf_skip=1`。fork 实验开关在安全模式下开了日志会说不起作用。
+- `LogDigest.Bpf`：vold 等别的服务的 `reboot_on_failure` 不再算「init 因 bpfloader 重启」；`exec_start bpfloader … and failed` 单列为失败证据而不是「成功的迹象」；应急开关开着时 vinit 自己的 `setprop bpf.progs_loaded 1` 不算成功；`autoDiagnose` 不再 `dmesg|grep` 一遍 init 行（同一行会数两次、时间戳还会倒退）；被换行截断的命令回显不收；`vm.bpf_skip` 第一个为准。
+- 摘要「同址 fork 拆分」块：写 `spawn/操作` 比值，偏离 1 就写「占比不可信」；括号里的最大值说明是全客户机的；批量开着时 `tlb_mmaps` 是调用数不是页数。
+- vinit：`vm.bpf_skip` 只换「整行的命令」那一处，注释里的同样字串不算（R5）。
+- `build.sh`：`VMAP_STACK=0` 构建结束时的 `check-module-reloc.sh` 带上 `--map` / `--image` 指向 `-novmap` 内核自己的产物（R8），不再是默认内核的。

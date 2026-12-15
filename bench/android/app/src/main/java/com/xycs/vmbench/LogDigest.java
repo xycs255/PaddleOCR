@@ -407,6 +407,9 @@ public final class LogDigest {
     /** GPU 直通 G2 自检的行（正文以 "G2 " 开头）；摘要里的「G2 自检」一节 */
     private final G2 g2 = new G2();
 
+    /** bpfloader / NetBpfLoad 相关的行和退出码；摘要里的「bpf 加载」一节（GSI 重启的根因在这里） */
+    private final Bpf bpf = new Bpf();
+
     private final ArrayDeque<String> last3 = new ArrayDeque<>(4);
     /** 还在等「后面几行」的上下文：{列表, 要凑够几行} */
     private final ArrayList<Object[]> pending = new ArrayList<>();
@@ -582,6 +585,7 @@ public final class LogDigest {
       // SELinux 的 avc 拒绝（宽容模式下只是记录）刷屏太多：只数个数，不进「崩溃线索」「重复最多」和「最后 120 行」
       boolean avc = raw.contains("avc:  denied");
       if (avc) avcLines++;
+      if (!echoed && !avc) bpf.add(raw, body);
 
       boolean noise = perfNoise(raw, body);
       int crash = echoed || avc || raw.contains("Kernel command line:") ? 0 : crashLevel(raw);
@@ -687,6 +691,7 @@ public final class LogDigest {
       if (g2sec != null) out.append(g2sec);
       section(out, "启动信息", infoLines(), 2400);
       section(out, "里程碑", milestoneLines(), 2300);
+      section(out, "bpf 加载", bpf.lines(), 2200);
       section(out, "同址统计", cohostLines(), 900);
       section(out, "崩溃线索", crashLines(6000), 6200);
       section(out, "时间空档", gapLines(), 3000);
@@ -888,6 +893,196 @@ public final class LogDigest {
       if (have == 0) l.add("（没有）");
       if (dropped > 0) l.add("（篇幅不够，前面 " + dropped + " 行没放）");
       for (int i = rev.size() - 1; i >= 0; i--) l.add(rev.get(i));
+      return l;
+    }
+  }
+
+  // ---------------------------------------------------------------- bpf 加载（GSI 重启）
+
+  /**
+   * bpfloader / netbpfload 的日志行。安卓 16 的 init 在 load-bpf-programs 里 exec_start bpfloader（实际跑 tethering APEX 里的 netbpfload），
+   * 它失败（exit status 38：loadAllObjects 失败，先 sleep 20 秒）后 reboot_on_failure 让 init 重启整机，虚拟机在约 27 秒处反复重启，
+   * 根本到不了 zygote，所以控制台自动诊断（开完机才跑）看不到它——这一节直接从开机日志（内核控制台 + init 写 /dev/kmsg 的行）里收：
+   * NetBpfLoad / LibBpfLoader / bpfloader / Kernel eBPF JIT / CRITICAL FAILURE / reboot_on_failure / bpfloader-failed / sys.powerctl。
+   *
+   * 单独一行「bpfloader exit code」：init 打的「Service 'bpfloader' (pid N) exited with status N waiting took S seconds」里的 N，
+   * 每个不同的值数几次（中途重启会有好几次），再加一句这个值是什么意思（0 = 成功；38 = netbpfload 的 loadAllObjects 失败）。
+   * 内核补丁 0074 是对症的修（Kernel eBPF JIT failure 那一行消失）；vm.bpf_skip=1 是应急开关（不是修复），也在这一节标出来。
+   */
+  static final class Bpf {
+    private static final String[] KEYS = {
+      "NetBpfLoad", "LibBpfLoader", "bpfloader", "netbpfload", "Kernel eBPF JIT", "CRITICAL FAILURE", "reboot_on_failure",
+      "sys.powerctl", "bpf.progs_loaded", "load-bpf-programs", "load_bpf_programs",
+    };
+    private static final Pattern EXIT = Pattern.compile("Service '[^']*(?:bpfloader|netbpfload)[^']*'.*?(exited with status|killed by signal) (\\d+)");
+    private static final Pattern WAIT = Pattern.compile("waiting took ([0-9.]+) seconds");
+    private static final Pattern LOADED = Pattern.compile("Loaded total objects took (\\d+) ?ms");
+    /** init 的「Command 'exec_start bpfloader' action=… took N ms and succeeded / and failed: …」（真实写法：成功和失败同一个句型，要看最后的词） */
+    private static final Pattern CMD_TOOK = Pattern.compile("exec_start bpfloader.*? took (\\d+) ?ms and (succeeded|failed)");
+    private static final Pattern PROGS = Pattern.compile("bpf\\.progs_loaded\\W{0,4}1(?!\\d)|bpf\\.progs_loaded'? to '?1(?!\\d)");
+    private static final Pattern SKIP_KEY = Pattern.compile("(?<![\\w.])vm\\.bpf_skip=([0-9A-Za-z]*)");
+    private static final Pattern JIT_PATH = Pattern.compile("Kernel eBPF JIT failure for (\\S+)");
+    private static final int HEAD = 5, TAIL = 8;
+
+    private long total;
+    private final ArrayList<String> head = new ArrayList<>();
+    private final ArrayDeque<String> tail = new ArrayDeque<>();
+    /** 退出码 → 次数 / 最后一次的 init 行和等了几秒；用 LinkedHashMap 保持第一次出现的先后 */
+    private final LinkedHashMap<String, int[]> exits = new LinkedHashMap<>();
+    private String exitLine, exitWait;
+    private long jitFail, critical, rebootBpf, powerctl;
+    private String jitFirst;
+    private String loadedMs, cmdTookMs, cmdFailMs;
+    private boolean transferred, progsLoaded;
+    private String skipLine, jitOffLine;
+    /** vinit 说了「没有跳过」（开着 vm.bpf_skip 但 rc 里找不到 exec_start bpfloader） */
+    private boolean skipFailed;
+
+    void add(String raw, int body) {
+      // 命令行里的两个开关只记标志，不收那一整行（启动命令行很长，会占掉头几行的位置）
+      // 第一个 vm.bpf_skip 为准（和 vinit 的 cmdline_get 一致：「vm.bpf_skip=0 vm.bpf_skip=1」是关）；vm.bpf_skip_x 不算同一个 key
+      Matcher sk = SKIP_KEY.matcher(raw);
+      if (sk.find()) {
+        String v = sk.group(1);
+        if ((v.equals("1") || v.equals("on") || v.equals("true")) && skipLine == null) skipLine = "命令行里有 vm.bpf_skip=1";
+      }
+      if (raw.contains("um_bpf_jited_len=0")) jitOffLine = "命令行里有 um_bpf_jited_len=0";
+      // 控制台回显的诊断命令（行被换行截断时 $( / grep - 可能被切到上一行，通用的 echoed 认不出来）不收
+      if (raw.contains("logcat -d") || raw.contains("getprop ") || raw.contains("dmesg|") || raw.contains("dmesg |")) return;
+      boolean hit = false;
+      for (String k : KEYS) {
+        if (raw.contains(k)) {
+          hit = true;
+          break;
+        }
+      }
+      if (!hit) return;
+      String text = raw.substring(Math.min(body, raw.length()));
+      total++;
+      if (head.size() < HEAD) {
+        head.add(text);
+      } else {
+        tail.addLast(text);
+        if (tail.size() > TAIL) tail.removeFirst();
+      }
+      boolean isBpfloader = raw.contains("bpfloader") || raw.contains("netbpfload");
+      if (isBpfloader) {
+        Matcher m = EXIT.matcher(raw);
+        if (m.find()) {
+          String code = ("killed by signal".equals(m.group(1)) ? "信号 " : "") + m.group(2);
+          int[] c = exits.get(code);
+          if (c == null) exits.put(code, c = new int[1]);
+          c[0]++;
+          exitLine = cut(text, 200);
+          Matcher w = WAIT.matcher(raw);
+          exitWait = w.find() ? trimZeros(w.group(1)) : null;
+        }
+        Matcher t = CMD_TOOK.matcher(raw);
+        if (t.find()) {
+          if ("failed".equals(t.group(2))) cmdFailMs = t.group(1);
+          else cmdTookMs = t.group(1);
+        }
+        if (raw.contains("transferring control to platform bpfloader")) transferred = true;
+        // 重启的证据：reboot,bpfloader-failed，或带 bpfloader / netbpfload 名字的 reboot_on_failure（别的服务如 vold 的 reboot_on_failure 不算：正常关机时也会打）
+        if (raw.contains("bpfloader-failed") || (raw.contains("reboot_on_failure") && raw.contains("fail"))) rebootBpf++;
+      }
+      if (raw.contains("Kernel eBPF JIT")) {
+        jitFail++;
+        Matcher m = JIT_PATH.matcher(raw);
+        if (jitFirst == null && m.find()) jitFirst = m.group(1);
+      }
+      if (raw.contains("CRITICAL FAILURE")) critical++;
+      if (raw.contains("sys.powerctl")) powerctl++;
+      Matcher l = LOADED.matcher(raw);
+      if (l.find()) loadedMs = l.group(1);
+      // vinit 自己打的「「exec_start bpfloader」→「setprop bpf.progs_loaded 1」」不是 bpfloader 成功
+      if (PROGS.matcher(raw).find() && !raw.contains("「") && !raw.contains("→")) progsLoaded = true;
+      if (raw.contains("已跳过 exec_start bpfloader")) skipLine = cut(text, 160);
+      if (raw.contains("vm.bpf_skip=1") && raw.contains("没有跳过")) skipFailed = true;
+    }
+
+    /** 20.153000 → 20.153，3.000000 → 3（init 打的秒数带 6 位小数） */
+    private static String trimZeros(String v) {
+      if (v.indexOf('.') < 0) return v;
+      int e = v.length();
+      while (e > 0 && v.charAt(e - 1) == '0') e--;
+      if (e > 0 && v.charAt(e - 1) == '.') e--;
+      return v.substring(0, e);
+    }
+
+    /** 退出码的含义：给第一次看到的人一句话 */
+    static String meaning(String code) {
+      switch (code) {
+        case "0": return "成功";
+        case "38": return "据 LineageOS 镜像的源码推测：netbpfload 的 loadAllObjects 失败（安卓 16 QPR2 起，失败后先 sleep 20 秒再 return 38，init 因 reboot_on_failure 重启整机）";
+        case "2": return "据源码推测：netbpfload 失败（安卓 15 到 16 QPR1 的写法，先 sleep 20 秒再 return 2）";
+        default: return code.startsWith("信号") ? "被信号杀掉" : "不是 0：bpfloader 失败";
+      }
+    }
+
+    List<String> lines() {
+      List<String> l = new ArrayList<>();
+      if (total == 0) {
+        l.add("（日志里没有 bpfloader / NetBpfLoad / sys.powerctl 的行：这次开机没走到 load-bpf-programs，或日志里没有 init 写的 kmsg）");
+        if (skipLine != null) l.add("应急开关：vm.bpf_skip=1 开着（不是修复）：" + skipLine);
+        if (jitOffLine != null) l.add("注意：" + jitOffLine + "（补丁 0074 的开关被关了）");
+        return l;
+      }
+      // 退出码：专门一行
+      if (exits.isEmpty()) {
+        l.add("bpfloader exit code：没出现（没有 init 报 bpfloader 退出的行；还没跑完、被 vm.bpf_skip 跳过，或日志被截掉了）");
+      } else {
+        StringBuilder sb = new StringBuilder("bpfloader exit code：");
+        int i = 0;
+        for (Map.Entry<String, int[]> e : exits.entrySet()) {
+          sb.append(i++ > 0 ? "，" : "").append(e.getKey()).append(e.getValue()[0] > 1 ? " ×" + e.getValue()[0] : "");
+        }
+        l.add(sb.toString());
+        String last = null;
+        for (String k : exits.keySet()) last = k;
+        l.add("  " + last + " = " + meaning(last) + (exitWait != null ? "；最后一次 init 等了 " + exitWait + " 秒" : ""));
+        if (exitLine != null) l.add("  " + exitLine);
+      }
+      boolean bad = false;
+      for (String k : exits.keySet()) bad |= !k.equals("0");
+      if (cmdFailMs != null) {
+        bad = true;
+        l.add("init 报 exec_start bpfloader 用了 " + cmdFailMs + " ms 后失败（init 自己的 and failed 行，比 exit code 更早、更稳的失败证据）");
+      }
+      // 根因线索
+      if (jitFail > 0) {
+        l.add("根因线索：Kernel eBPF JIT failure ×" + jitFail + (jitFirst != null ? "，第一个 " + cut(jitFirst, 80) : "")
+            + "（安卓 16 要求 jited_prog_len 非 0；UML 没有 JIT，内核补丁 0074 报非零长度，内核参数 um_bpf_jited_len=0 关掉它）");
+      } else if (bad || critical > 0) {
+        l.add("根因线索：没有 Kernel eBPF JIT failure 的行（失败不是 JIT 检查：看下面的 verifier / BTF / kfunc / BPF_PROG_LOAD 行，再看 LibBpfLoader）");
+      }
+      if (critical > 0) l.add("CRITICAL FAILURE LOADING BPF PROGRAMS ×" + critical + "（netbpfload 的 loadAllObjects 失败，之后 sleep 20 秒）");
+      if (jitOffLine != null) l.add("注意：" + jitOffLine + "（补丁 0074 的开关被关了）");
+      // 重启
+      if (rebootBpf > 0) {
+        l.add("init 因 bpfloader 重启：是（reboot_on_failure / bpfloader-failed 共 " + rebootBpf + " 行；sys.powerctl 共 " + powerctl + " 行）");
+      } else {
+        l.add("init 因 bpfloader 重启：没看到 reboot_on_failure / bpfloader-failed 的行" + (powerctl > 0 ? "（有 " + powerctl + " 行 sys.powerctl，看下面是不是别的原因的关机 / 重启）" : ""));
+      }
+      // 成功
+      StringBuilder ok = new StringBuilder();
+      if (loadedMs != null) ok.append("Loaded total objects took ").append(loadedMs).append(" ms；");
+      if (transferred) ok.append("transferring control to platform bpfloader；");
+      if (progsLoaded && skipLine == null) ok.append("bpf.progs_loaded=1；");  // 应急开关开着时它是 vinit 放行的，不是 bpfloader 成功
+      if (cmdTookMs != null) ok.append("init 的 exec_start bpfloader 用了 ").append(cmdTookMs).append(" ms；");
+      l.add("bpf 加载成功的迹象：" + (ok.length() == 0 ? "没看到（没有 Loaded total objects / bpf.progs_loaded=1）" : ok.substring(0, ok.length() - 1)));
+      if (skipLine != null) {
+        l.add(skipFailed
+            ? "应急开关：vm.bpf_skip=1 开着，但 vinit 在 init 的 rc 里没找到 exec_start bpfloader，没有跳过（init 的写法变了）：" + skipLine
+            : "应急开关：vm.bpf_skip=1 开着（不是修复：bpfloader 没跑，没有 bpf map / prog，联网多半不可用）：" + skipLine);
+      } else {
+        l.add("应急开关 vm.bpf_skip：没开（开发者选项「GSI 应急：跳过 bpf 加载」，默认关）");
+      }
+      // 原始行：头几行和最后几行
+      l.add("相关行共 " + total + " 行，" + (total > HEAD + TAIL ? "头 " + HEAD + " 行和最后 " + TAIL + " 行" : "全部") + "：");
+      for (String s : head) l.add("  " + cut(s, 170));
+      if (total > HEAD + tail.size()) l.add("  ……（中间 " + (total - HEAD - tail.size()) + " 行略）");
+      for (String s : tail) l.add("  " + cut(s, 170));
       return l;
     }
   }

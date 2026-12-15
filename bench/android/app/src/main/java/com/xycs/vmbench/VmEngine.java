@@ -1107,6 +1107,16 @@ public final class VmEngine {
     int n0 = cmd.size();
     RunMode.inject(bm, cmd, ex);
     List<String> injected = new ArrayList<>(cmd.subList(n0, cmd.size()));
+    // GSI 应急（开发者选项，默认关，不会自动打开）：跳过 init 里的 exec_start bpfloader。不是修复：没有 bpf map / prog，联网多半不可用
+    // 一次性：只管这一次开机，取走就写回关掉（和 gpuSelftest 一样）。它对所有虚拟机生效，A14 的 bpfloader 也会被跳过，不能留着；
+    // GSI 要连续几次都跳过，在附加内核参数里写 vm.bpf_skip=1（那个是这台机器自己的、一直有效）
+    boolean bpfSkipOnce = store.prefs().getBoolean("bpfSkip", false);
+    if (bpfSkipOnce) store.prefs().edit().putBoolean("bpfSkip", false).apply();
+    RunMode.injectBpfSkip(bpfSkipOnce, cmd, ex);
+    // fork 实验（开发者选项，默认关，内核命令行，不用重编）：spawn 握手自旋 + spawner 绑最快核（补丁 0076）、同址 mm 宿主 mmap 批量（补丁 0077）
+    RunMode.injectKnobs(store.prefs().getBoolean("forkTune", false), RunMode.FORK_SPIN_ARGS, cmd, ex);
+    RunMode.injectKnobs(store.prefs().getBoolean("forkPin", false), RunMode.FORK_PIN_ARGS, cmd, ex);
+    RunMode.injectKnobs(store.prefs().getBoolean("tlbBatch", false), RunMode.TLB_BATCH_ARGS, cmd, ex);
     // 内核默认把 stub 写进 memfd 再 exec；有的系统（例如更新后的 Android 16）会拒绝 exec memfd，
     // 日志里就是「stub is gone」。stub 的副本随 APK 装在原生库目录，内核直接从文件 exec 它，两边都能走。
     // 想退回 memfd 方式：在「附加内核参数」里写 stub_exe=memfd（这个词只给 App 看，不会传给内核）
@@ -1141,6 +1151,17 @@ public final class VmEngine {
     String exLine = "附加内核参数：" + (xs.isEmpty() ? "（无）" : xs) + (injected.isEmpty() ? "" : "；运行模式补的：" + TextUtils.join(" ", injected));
     writeLog(exLine);
     post(exLine);
+    String forkNote = RunMode.forkTuneNote(cmd);
+    if (forkNote != null) {
+      String fl = "fork 实验开关：" + forkNote + "（只改同址 fork 的等待方式 / 宿主 mmap 次数；对比 /proc/umlstat 的 spawn_ns 和 tlb_mmaps，关掉在开发者选项）" + (co ? "" : "；注意：这次不是同址模式，这些参数不起作用");
+      writeLog(fl);
+      post(fl);
+    }
+    if (RunMode.bpfSkipOn(cmd)) {
+      String bl = "GSI 应急：vm.bpf_skip=1，vinit 会跳过 init 里的 exec_start bpfloader（不是修复：没有 bpf map / prog，联网多半不可用；开发者选项里的开关只管这一次开机，已自动关掉）";
+      writeLog(bl);
+      post(bl);
+    }
     scene.clear();  // 新的一次开机，上一次的现场作废
     sceneVm = c.id;
     sceneBusy = false;
@@ -1437,6 +1458,10 @@ public final class VmEngine {
       // #64 zygote poll() 返回 -1：下一次发生时一定带着名字（内核 0035 的警告 + Zygote 的异常）；没有这两类行就只有标题行
       c.add("echo 内核警告：; dmesg|grep -E \"to user space \\(|stale|cohost: lost\"|cut -c1-200|tail -5");
       c.add("echo zygote poll：; logcat -d -b main,system,crash -v brief|grep -E \"poll failed|Zygote.*(error|abort)|ErrnoException\"|cut -c1-200|tail -6");
+      // GSI(A16) 重启的根因（bpfloader 退出码 38 / Kernel eBPF JIT failure / init 因 bpfloader 重启）：LogDigest 的「bpf 加载」一节从内核控制台里收这些行
+      // （init 写 /dev/kmsg 的行本来就在控制台里；这里不再 dmesg|grep 一遍：同一行会被数两次，×N 变成假的「重启过」）。只取两个属性；
+      // 命令里有 $(，回显不会被收，输出里的 key=value 会
+      c.add("echo bpf.progs_loaded=$(getprop bpf.progs_loaded) init.svc.bpfloader=$(getprop init.svc.bpfloader)");
       c.add("echo ==自动诊断结束==");
     }
     // 现场 1：VINTF 报了什么（error=1 是兼容性不过，-19 是读不到运行时信息）

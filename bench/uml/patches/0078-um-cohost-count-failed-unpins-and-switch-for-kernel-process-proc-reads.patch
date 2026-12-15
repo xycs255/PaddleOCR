@@ -1,0 +1,121 @@
+Subject: [PATCH] um: cohost: count failed spawner unpins; cohost_kproc_stats=0 stops the kernel process /proc reads
+
+Two review fixes to 0075 / 0076, both only visible with the new counters:
+
+ - borrower_start() puts the kernel process's CPU mask back (sp_unpin_child())
+   once a spawner pin was ever made, and ignored the result. If Android has
+   changed the cpuset since os_cohost_init() took the mask and the two do not
+   intersect any more, sched_setaffinity() fails with EINVAL and every guest
+   process keeps the spawner's CPUs. The failures are counted now:
+   /proc/umlstat "cohost spawn_tune ... unpin_err N" (0 = all good).
+ - /proc/umlstat is readable by every guest user and its "kproc vmas" line walks
+   /proc/<kernel process>/maps (once a second at most), which holds the kernel
+   process's mmap lock for read while the spawner's clone() wants it for write.
+   cohost_kproc_stats=0 (kernel command line, or
+   /sys/module/kernel/parameters/cohost_kproc_stats at run time; default 1 =
+   as before) turns the read off: the kproc line then shows -1.
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -100,6 +100,7 @@
+  */
+ core_param(cohost_spawn_spin, cohost_spawn_spin_us, long, 0644);
+ core_param(cohost_spawn_cpus, cohost_spawn_cpus, long, 0644);
++core_param(cohost_kproc_stats, cohost_kproc_stats, long, 0644);	/* 0078 */
+ 
+ static int cohost_kill_test;
+ core_param(cohost_kill_test, cohost_kill_test, int, 0444);
+@@ -995,9 +996,10 @@
+ 
+ 		os_cohost_spawn_tune_stats(&tu);
+ 		seq_printf(m, "%sspawn_tune spin_us %ld cpus %ld mask %#llx pin_err %d "
+-			   "req_spin %lu/%lu spawner_spin %lu/%lu\n", prefix,
++			   "req_spin %lu/%lu spawner_spin %lu/%lu unpin_err %lu\n", prefix,
+ 			   READ_ONCE(cohost_spawn_spin_us), READ_ONCE(cohost_spawn_cpus),
+-			   tu.mask, tu.pin_err, tu.req_hits, tu.req_tries, tu.spw_hits, tu.spw_tries);
++			   tu.mask, tu.pin_err, tu.req_hits, tu.req_tries, tu.spw_hits, tu.spw_tries,
++			   tu.unpin_err);
+ 	}
+ 	{
+ 		long vmas, pte_kb;
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -165,6 +165,7 @@
+ static int sp_ever_pinned;		/* a pin was made: borrowers put their mask back */
+ static int sp_pin_err;
+ static long sp_cpus_seen;
++static unsigned long sp_unpin_err;	/* 0078 */
+ 
+ static unsigned long sp_spin_us(void)
+ {
+@@ -281,8 +282,14 @@
+ /* in a new borrower: it inherited the spawner's pin, which is the spawner's alone */
+ static void sp_unpin_child(void)
+ {
+-	if (__atomic_load_n(&sp_ever_pinned, __ATOMIC_ACQUIRE) && sp_orig_len)
+-		syscall(__NR_sched_setaffinity, 0, sp_orig_len, sp_orig_mask);
++	/*
++	 * 0078: counted when it fails (the Android cpuset may have changed since
++	 * os_cohost_init() took sp_orig_mask, and the intersection is empty): that
++	 * borrower, a guest process, keeps the spawner's CPUs. spawn_tune unpin_err.
++	 */
++	if (__atomic_load_n(&sp_ever_pinned, __ATOMIC_ACQUIRE) && sp_orig_len &&
++	    syscall(__NR_sched_setaffinity, 0, sp_orig_len, sp_orig_mask))
++		__atomic_fetch_add(&sp_unpin_err, 1, __ATOMIC_RELAXED);
+ }
+ 
+ void os_cohost_spawn_tune_stats(struct os_spawn_tune *o)
+@@ -293,6 +300,7 @@
+ 	o->spw_hits = __atomic_load_n(&sp_spw_hits, __ATOMIC_RELAXED);
+ 	o->mask = sp_pin_mask;
+ 	o->pin_err = sp_pin_err;
++	o->unpin_err = __atomic_load_n(&sp_unpin_err, __ATOMIC_RELAXED);
+ }
+ 
+ /* ---- the spawner thread ---- */
+@@ -572,6 +580,14 @@
+ static unsigned long long kp_at;
+ static int kp_busy;
+ static char kp_buf[32768];
++/*
++ * 0078: cohost_kproc_stats=0 (kernel command line, or /sys/module/kernel/parameters
++ * at run time) never reads the kernel process's /proc: the walk of its maps
++ * takes the kernel process's mmap lock for read, which the spawner's clone() has
++ * to wait out, and any /proc/umlstat reader (it is 0644) can trigger it once a
++ * second. 1 (default): as 0075 had it.
++ */
++long cohost_kproc_stats = 1;
+ 
+ static long kp_read(const char *what, int pid, int count_lines, const char *key)
+ {
+@@ -612,7 +628,8 @@
+ {
+ 	unsigned long long now = mono_ns();
+ 
+-	if (now - __atomic_load_n(&kp_at, __ATOMIC_RELAXED) > 1000000000ULL &&
++	if (__atomic_load_n(&cohost_kproc_stats, __ATOMIC_RELAXED) > 0 &&
++	    now - __atomic_load_n(&kp_at, __ATOMIC_RELAXED) > 1000000000ULL &&
+ 	    !__atomic_exchange_n(&kp_busy, 1, __ATOMIC_ACQUIRE)) {
+ 		int pid = os_kernel_pid();
+ 
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -363,6 +363,8 @@
+ extern void os_cohost_spawn_split_reset_max(void);
+ /* 0075: the kernel process's host VMA count and VmPTE in kB, -1 when /proc says nothing (cached ~1 s) */
+ extern void os_cohost_kproc_stats(long *vmas, long *pte_kb);
++/* 0078: cohost_kproc_stats=0 stops os_cohost_kproc_stats() reading the kernel process's /proc (1: on, the default) */
++extern long cohost_kproc_stats;
+ /*
+  * 0076: the spawn tuning knobs (kernel command line / /sys/module/kernel/parameters), both
+  * 0 = off: cohost_spawn_spin=N microseconds of spinning before a futex wait on either side of
+@@ -374,6 +376,7 @@
+ 	unsigned long req_tries, req_hits, spw_tries, spw_hits;
+ 	unsigned long long mask;	/* host CPUs the spawner was last put on; 0: not pinned */
+ 	int pin_err;			/* 0, or the errno of the last pin attempt */
++	unsigned long unpin_err;	/* 0078: borrowers whose sched_setaffinity(original mask) failed */
+ };
+ extern void os_cohost_spawn_tune_stats(struct os_spawn_tune *o);
+ extern void os_cohost_kvm_stats(unsigned long *replays, unsigned long *full_drops,

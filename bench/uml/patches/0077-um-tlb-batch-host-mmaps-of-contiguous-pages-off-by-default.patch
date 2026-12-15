@@ -1,0 +1,199 @@
+Subject: [PATCH] um: tlb: um_tlb_batch=1 maps runs of contiguous pages of a co-hosted mm with one mmap() (off by default)
+
+update_pte_range() makes one host mmap() per PTE. A fork child's first
+um_tlb_sync() maps every page of its mm that has a PTE (all old, so with no
+access), the parent's write-protect after dup_mmap() maps them all again, and an
+exec's fault-around maps 16 file pages one by one. Pages that were allocated one
+after another are physically consecutive, so many of those calls can be one.
+
+um_tlb_batch=0 (default): the old loop's behaviour (one extra "run" local,
+never above 1). um_tlb_batch=1 (kernel command line, or
+/sys/module/kernel/parameters/um_tlb_batch at run time): in a co-hosted user mm
+(not init_mm, not a classic mm), a run of up to 32 PTEs that each need a sync, are
+present, map the next physical page and have the same host protection is mapped
+with a single mmap() of the whole run (same fd, offset + n pages). The sync marks
+are cleared as before: one PTE at a time, each with a compare-and-swap against its
+own snapshot, after the mmap().
+
+Why it keeps the NEEDSYNC rules of 0037/0038/0041 (the stale reads were all
+about PTEs changing between the snapshot and the host mapping, or the mark being
+dropped for a PTE that had changed):
+ - the snapshot of every PTE is the one its mark is cleared against; a PTE that
+   changed since keeps its mark (the cmpxchg fails for that page alone) and the
+   next sync acts on the new value, exactly as for a single page;
+ - the whole sync of a user mm runs under mm->page_table_lock (__um_tlb_sync()),
+   which every writer of a user mm's PTE holds, so the window between a PTE's
+   snapshot and its cmpxchg is not even open to a writer (the run widens it by the
+   few reads of the PTEs after it, not by a lock change);
+ - init_mm, the vmalloc space where vunmap clears PTEs without the lock and the
+   host unmap must be logged, is never batched; unmaps are never batched;
+ - a failed mmap() leaves what the one-page loop left: the loop ends and only the
+   mark of the first page is cleared (the old code clears a page's mark after a
+   failed mmap too; the task is lost then, cohost_lost("sync")). The marks of the
+   other pages of the run stay set, so no page without a host mapping loses its
+   mark (the failed call mapped none of the run); they are not counted as batched.
+/proc/cohost "tlb_mmaps ... batched B saved S": runs mapped with one call, host
+calls saved.
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -157,7 +157,7 @@
+ };
+ static struct cohost_ns cohost_t_setup, cohost_t_sync;
+ static atomic_t cohost_t_n;
+-extern atomic_long_t um_tlb_mmaps, um_tlb_old_mmaps;
++extern atomic_long_t um_tlb_mmaps, um_tlb_old_mmaps, um_tlb_batched, um_tlb_batched_saved;
+ 
+ static void cohost_ns_add(struct cohost_ns *c, u64 v)
+ {
+@@ -1005,8 +1005,9 @@
+ 		os_cohost_kproc_stats(&vmas, &pte_kb);
+ 		seq_printf(m, "%skproc vmas %ld pte_kb %ld held_pages %ld\n", prefix, vmas, pte_kb,
+ 			   atomic_long_read(&cohost_stat_held) >> PAGE_SHIFT);
+-		seq_printf(m, "%stlb_mmaps total %ld old %ld\n", prefix,
+-			   atomic_long_read(&um_tlb_mmaps), atomic_long_read(&um_tlb_old_mmaps));
++		seq_printf(m, "%stlb_mmaps total %ld old %ld batched %ld saved %ld\n", prefix,
++			   atomic_long_read(&um_tlb_mmaps), atomic_long_read(&um_tlb_old_mmaps),
++			   atomic_long_read(&um_tlb_batched), atomic_long_read(&um_tlb_batched_saved));
+ 	}
+ 	/*
+ 	 * 0057: irqoff counts the shootdowns sent with interrupts off (sent
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -17,6 +17,7 @@
+ 
+ struct vm_ops {
+ 	struct mm_id *mm_idp;
++	int batch;		/* 0077: map runs of contiguous pages with one mmap() */
+ 
+ 	int (*mmap)(struct mm_id *mm_idp,
+ 		    unsigned long virt, unsigned long len, int prot,
+@@ -215,6 +216,67 @@
+  */
+ atomic_long_t um_tlb_mmaps, um_tlb_old_mmaps;
+ 
++/*
++ * 0077: um_tlb_batch=1 (kernel command line, or /sys/module/kernel/parameters
++ * at run time; 0, off, by default): in a co-hosted mm, a run of PTEs that
++ * all need a sync, are present, map consecutive physical pages and have the
++ * same host protection is mapped with ONE host mmap() instead of one per
++ * page. The marks are still cleared one PTE at a time, each only if the PTE
++ * is still the snapshot taken for it, after the mmap, as before. Not in
++ * init_mm (kernel space is synced without the page table lock, see
++ * update_pte_range()) and not for a classic mm (its mappings are stub
++ * commands, already batched there). Counted: tlb_batch calls / pages saved.
++ */
++static int um_tlb_batch;
++core_param(um_tlb_batch, um_tlb_batch, int, 0644);
++atomic_long_t um_tlb_batched, um_tlb_batched_saved;
++#define UM_TLB_BATCH_MAX	32
++
++/* what update_pte_range() maps a present PTE as: no access when it is old, read-only when it is clean */
++static int pte_host_prot(pte_t val)
++{
++	int r = pte_read(val), w = pte_write(val), x = pte_exec(val);
++
++	if (!pte_young(val)) {
++		r = 0;
++		w = 0;
++	} else if (!pte_dirty(val))
++		w = 0;
++	return (r ? UM_PROT_READ : 0) | (w ? UM_PROT_WRITE : 0) | (x ? UM_PROT_EXEC : 0);
++}
++
++/*
++ * pte[0] is present, needs a sync, and is snap[0]; it maps phys with prot.
++ * How many PTEs from there (at most UM_TLB_BATCH_MAX, none at or past end)
++ * can the same mmap() cover: each must be present, need a sync, map the
++ * next physical page and have the same protection. The PTEs are read once
++ * each, into snap[]. The caller holds the mm's page table lock, which every
++ * writer of a user mm's PTE takes: they cannot change between this read and
++ * the clearing of their marks, and if one did (lockless, not seen so far),
++ * the compare-and-swap that clears the mark would fail for that page alone
++ * and leave it marked, exactly as for a single page.
++ */
++static unsigned int pte_run(pte_t *pte, unsigned long addr, unsigned long end,
++			    unsigned long phys, int fd, int prot, pte_t *snap)
++{
++	unsigned int n = 1;
++
++	while (n < UM_TLB_BATCH_MAX && addr + n * PAGE_SIZE < end) {
++		pte_t next = READ_ONCE(pte[n]);
++		unsigned long long off;
++		unsigned long nphys;
++
++		if (!pte_needsync(next) || !pte_present(next))
++			break;
++		nphys = pte_val(next) & PAGE_MASK;
++		if (nphys != phys + n * PAGE_SIZE || phys_mapping(nphys, &off) != fd ||
++		    pte_host_prot(next) != prot)
++			break;
++		snap[n++] = next;
++	}
++	return n;
++}
++
+ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 				   unsigned long end,
+ 				   struct vm_ops *ops)
+@@ -224,6 +286,9 @@
+ 
+ 	pte = pte_offset_kernel(pmd, addr);
+ 	do {
++		unsigned int run = 1;	/* 0077: PTEs this round covers */
++		pte_t snap[UM_TLB_BATCH_MAX];
++
+ 		/*
+ 		 * One snapshot, and the mark cleared only if the PTE still
+ 		 * is that snapshot. The page table lock held here does not
+@@ -263,8 +328,16 @@
+ 			       (w ? UM_PROT_WRITE : 0) |
+ 			       (x ? UM_PROT_EXEC : 0);
+ 
+-			ret = ops->mmap(ops->mm_idp, addr, PAGE_SIZE,
++			if (ops->batch && fd >= 0) {
++				snap[0] = val;
++				run = pte_run(pte, addr, end, phys, fd, prot, snap);
++			}
++			ret = ops->mmap(ops->mm_idp, addr, run * PAGE_SIZE,
+ 					prot, fd, offset);
++			if (run > 1 && !ret) {
++				atomic_long_inc(&um_tlb_batched);
++				atomic_long_add(run - 1, &um_tlb_batched_saved);
++			}
+ 			atomic_long_inc(&um_tlb_mmaps);
+ 			if (!pte_young(val))
+ 				atomic_long_inc(&um_tlb_old_mmaps);
+@@ -273,6 +346,16 @@
+ 
+ 		cmpxchg(&pte_val(*pte), pte_val(val),
+ 			pte_val(pte_mkuptodate(val)));
++		/* 0077: the rest of a run, each against its own snapshot, after the mmap() */
++		if (run > 1 && !ret) {
++			unsigned int i;
++
++			for (i = 1; i < run; i++)
++				cmpxchg(&pte_val(pte[i]), pte_val(snap[i]),
++					pte_val(pte_mkuptodate(snap[i])));
++			pte += run - 1;
++			addr += (run - 1) * PAGE_SIZE;
++		}
+ 	} while (pte++, addr += PAGE_SIZE, ((addr < end) && !ret));
+ 	return ret;
+ }
+@@ -425,12 +508,14 @@
+ 		return 0;
+ 
+ 	ops.mm_idp = &mm->context.id;
++	ops.batch = 0;
+ 	if (mm->context.cohost) {
+ 		/* Leave the range marked until its own process syncs it. */
+ 		if (!os_cohost_is_borrower())
+ 			return 0;
+ 		ops.mmap = kern_map;
+ 		ops.unmap = kern_unmap;
++		ops.batch = READ_ONCE(um_tlb_batch) && mm != &init_mm;
+ 	} else if (mm == &init_mm) {
+ 		ops.mmap = kern_map;
+ 		ops.unmap = kern_unmap_logged;

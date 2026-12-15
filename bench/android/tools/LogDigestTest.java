@@ -415,6 +415,17 @@ public final class LogDigestTest {
     "注意：同址那次测速程序自己不在同址里（/proc/cohost 里没有它），数字多半是安全模式的，所以不下判定",
     "su 0 sh -c 'mkdir -p /mnt/vmshare; cp /mnt/vmshare/vmperf /data/local/tmp/vmperf && /data/local/tmp/vmperf'",
     "su 0 sh /mnt/vmshare/vmscene.sh",
+    // v121：fork 拆分（内核补丁 0075 / 0076 / 0077）：vmperf 的 PERF-SPAWN / PERF-KPROC / 调参，/proc/umlstat 里新增的 cohost 行
+    "PERF-SPAWN fork_exit_wait 371 371 371 371 1645227599 28800000 740000 40000 66780000 900000 1150000000 9000000 55650000 700000 81620000 800000 33390000 400000 14840000 100000 222600000 3000000",
+    "PERF-KPROC fork_exit_wait 1234 5120 33000 1500 600 0 0",
+    "PERF-ENV spawn_tune spin_us 2000 cpus -1 mask 0xc0 pin_err 0 req_spin 90/100 spawner_spin 80/100",
+    "PERF-ENV tlb_batch 1",
+    "STAT syscall_p0 cohost spawn_n 371 child_n 371 binit_n 371 sync_n 371",
+    "STAT syscall_p0 cohost spawn_ns wait 1645227599 28800000 lock 1000 50 wake 100000 900 clone 1100000000 9000000 ack 50000 700 child 200000 800 binit 90000 400 setup 40000 100 sync 600000 3000",
+    "STAT syscall_p0 cohost spawn_avg_us wait 4434 lock 0 wake 0 clone 3000 ack 0 child 540 binit 220 setup 90 sync 600",
+    "STAT syscall_p0 cohost spawn_tune spin_us 0 cpus 0 mask 0 pin_err 0 req_spin 0/0 spawner_spin 0/0",
+    "STAT syscall_p0 cohost kproc vmas 1234 pte_kb 5120 held_pages 33000",
+    "STAT syscall_p0 cohost tlb_mmaps total 1500 old 600 batched 3 saved 30",
   };
 
   static void noise() {
@@ -1598,6 +1609,165 @@ public final class LogDigestTest {
     ok(!tail.contains("×") && !tail.contains("M0 基准") && !tail.contains("PERF"), "最后 120 行里没有倍数块 / PERF 行：\n" + tail);
   }
 
+  /** GSI(A16) 重启：bpfloader 退出码、JIT 检查失败、init 因 bpfloader 重启，都要从开机日志里收进「bpf 加载」一节 */
+  static void bpfLoad() {
+    // 安卓 16 失败（v120 的手机日志形状）：JIT 检查失败 → sleep 20 秒 → return 38 → reboot_on_failure
+    List<String> a = new ArrayList<>();
+    a.add("[   0.0] Linux version 7.2.99-rc4-android14-vm (b@c) #47 SMP");
+    a.add("[   0.0] Kernel command line: mem=3000M ubd0r=/x/system.img selinux_permissive=1 seccomp=on");
+    a.add("[   7.7] init: processing action (load-bpf-programs) from (/system/etc/init/hw/init.rc:1137)");
+    a.add("[   7.7] init: starting service 'bpfloader'...");
+    a.add("[   7.8] <6>NetBpfLoad: NetBpfLoad (platform) v1.0");
+    a.add("[   7.9] <3>NetBpfLoad: Kernel eBPF JIT failure for /sys/fs/bpf/prog_dscpPolicy_schedcls_set_dscp_ipv6");
+    a.add("[   7.9] <3>NetBpfLoad: Kernel eBPF JIT failure for /sys/fs/bpf/prog_netd_cgroupsock_inet_create");
+    a.add("[   7.9] <3>NetBpfLoad: === CRITICAL FAILURE LOADING BPF PROGRAMS ===");
+    a.add("[  26.1] init: Service 'bpfloader' (pid 241) exited with status 38 waiting took 20.153000 seconds");
+    a.add("[  26.1] init: Service with 'reboot_on_failure' option failed, shutting down system.");
+    a.add("[  26.1] init: Received sys.powerctl='reboot,bpfloader-failed' from pid: 1 (/system/bin/init)");
+    a.add("[  26.2] reboot: Restarting system with command 'bpfloader-failed'");
+    a.add("[  26.3] type=1400 audit(1.0:9): avc:  denied  { read } for  comm=\"bpfloader\" name=\"x\" scontext=u:r:bpfloader:s0");
+    a.add("[  26.3] echo bpf诊断：; dmesg|grep -E \"NetBpfLoad|bpfloader|Kernel eBPF JIT\"|cut -c1-220|tail -16");
+    String d = LogDigest.digest(a, DEVICE, ERR);
+    String b = sec(d, "bpf 加载");
+    ok(!b.isEmpty(), "有「bpf 加载」一节：\n" + d);
+    ok(b.contains("bpfloader exit code：38\n"), "单独一行 bpfloader exit code：38：\n" + b);
+    ok(b.contains("38 = ") && b.contains("netbpfload 的 loadAllObjects 失败") && b.contains("等了 20.153 秒"), "说明 38 的意思和等了几秒：\n" + b);
+    ok(b.contains("Kernel eBPF JIT failure ×2") && b.contains("/sys/fs/bpf/prog_dscpPolicy_schedcls_set_dscp_ipv6") && b.contains("0074"), "JIT 检查失败 ×2、第一个路径、指到补丁 0074：\n" + b);
+    ok(b.contains("CRITICAL FAILURE LOADING BPF PROGRAMS ×1"), "CRITICAL FAILURE：\n" + b);
+    ok(b.contains("init 因 bpfloader 重启：是") && b.contains("sys.powerctl 共 1 行"), "init 因 bpfloader 重启单列：\n" + b);
+    ok(b.contains("bpf 加载成功的迹象：没看到"), "没有成功迹象：\n" + b);
+    ok(b.contains("应急开关 vm.bpf_skip：没开"), "应急开关没开：\n" + b);
+    ok(!b.contains("audit(") && !b.contains("dmesg|grep"), "avc 行和自动诊断回显不收进这一节：\n" + b);
+    ok(b.indexOf("bpfloader exit code") < b.indexOf("根因线索") && b.indexOf("根因线索") < b.indexOf("init 因 bpfloader 重启"), "顺序：退出码、根因、重启：\n" + b);
+    ok(d.indexOf("==里程碑==") < d.indexOf("==bpf 加载==") && d.indexOf("==bpf 加载==") < d.indexOf("==同址统计=="), "这一节放在里程碑后面：\n" + d);
+
+    // 重启了三次（反复重启），退出码 ×3；另一次是被信号杀掉
+    List<String> r = new ArrayList<>();
+    for (int i = 0; i < 3; i++) {
+      r.add("[   7." + i + "] <3>NetBpfLoad: Kernel eBPF JIT failure for /sys/fs/bpf/prog_x" + i);
+      r.add("[  26." + i + "] init: Service 'bpfloader' (pid 24" + i + ") exited with status 38 waiting took 20.15" + i + "000 seconds");
+      r.add("[  26." + i + "] init: Received sys.powerctl='reboot,bpfloader-failed' from pid: 1 (/system/bin/init)");
+    }
+    r.add("[  90.0] init: Service 'bpfloader' (pid 99) killed by signal 11 waiting took 0.5 seconds");
+    String br = sec(LogDigest.digest(r, DEVICE, ERR), "bpf 加载");
+    ok(br.contains("bpfloader exit code：38 ×3，信号 11"), "同一个码数次数，信号另列：\n" + br);
+    ok(br.contains("Kernel eBPF JIT failure ×3"), "JIT ×3：\n" + br);
+
+    // 安卓 14 成功（退出码 0 和 exec_start 行是 android/.work/boot-gsi.log 里的真实写法；Loaded total objects 和 setprop 两行按 A16 源码推测，真实日志里没出现过）：没有 JIT 失败、没有重启
+    List<String> g = new ArrayList<>();
+    g.add("[   9.0] init: starting service 'bpfloader'...");
+    g.add("[   9.0] init: SVC_EXEC service 'bpfloader' pid 324 (uid 0 gid 0+7 context default) started; waiting...");
+    g.add("[  10.3] init: Command 'exec_start bpfloader' action=load_bpf_programs (/system/etc/init/bpfloader.rc:18) took 1265ms and succeeded");
+    for (int i = 0; i < 30; i++) g.add("[  10.4] LibBpfLoader: Section bpfloader_min_ver value is 2 [0x2]");
+    g.add("[  11.0] bpfloader: Loaded object: /apex/com.android.tethering/etc/bpf/test.o");
+    g.add("[  12.0] NetBpfLoad: Loaded total objects took 1190 ms");
+    g.add("[  12.1] init: Service 'bpfloader' (pid 324) exited with status 0 waiting took 167.947998 seconds");
+    g.add("[  12.2] init: Setting property 'bpf.progs_loaded' to '1'");
+    String bg = sec(LogDigest.digest(g, DEVICE, ERR), "bpf 加载");
+    ok(bg.contains("bpfloader exit code：0\n") && bg.contains("0 = 成功"), "成功：退出码 0：\n" + bg);
+    ok(!bg.contains("根因线索"), "成功时没有根因线索：\n" + bg);
+    ok(bg.contains("init 因 bpfloader 重启：没看到"), "成功时没有重启：\n" + bg);
+    ok(bg.contains("Loaded total objects took 1190 ms") && bg.contains("bpf.progs_loaded=1") && bg.contains("exec_start bpfloader 用了 1265 ms"), "成功迹象：\n" + bg);
+    ok(bg.contains("中间") && bg.contains("行略"), "LibBpfLoader 刷屏只留头尾：\n" + bg);
+    ok(bg.length() < 2300, "这一节不长（" + bg.length() + "）");
+
+    // 退出码是 38 但没有 JIT 失败的行：不是 JIT 检查
+    List<String> n = new ArrayList<>();
+    n.add("[   7.9] <3>NetBpfLoad: === CRITICAL FAILURE LOADING BPF PROGRAMS ===");
+    n.add("[  26.1] init: Service 'bpfloader' (pid 241) exited with status 38 waiting took 20.153000 seconds");
+    String bn = sec(LogDigest.digest(n, DEVICE, ERR), "bpf 加载");
+    ok(bn.contains("没有 Kernel eBPF JIT failure 的行") && bn.contains("verifier"), "38 但没有 JIT 失败：指向 verifier / BTF：\n" + bn);
+    ok(bn.contains("init 因 bpfloader 重启：没看到"), "没有 reboot 行就如实说没看到：\n" + bn);
+
+    // vm.bpf_skip=1：命令行里有，vinit 说跳过了；没有 exit code
+    List<String> k = new ArrayList<>();
+    k.add("[   0.0] Kernel command line: mem=3000M vm.bpf_skip=1 seccomp=on");
+    k.add("[   5.0] vinit: /system/etc/init/hw/init.rc：「exec_start bpfloader」→「setprop bpf.progs_loaded 1」");
+    k.add("[   5.0] vinit: bpf：vm.bpf_skip=1，已跳过 exec_start bpfloader（1 处）。应急，不是修复：没有 bpf map / prog，联网多半不可用");
+    String bk = sec(LogDigest.digest(k, DEVICE, ERR), "bpf 加载");
+    ok(bk.contains("bpfloader exit code：没出现"), "跳过时没有退出码：\n" + bk);
+    ok(bk.contains("应急开关：vm.bpf_skip=1 开着") && bk.contains("不是修复") && !bk.contains("没找到 exec_start"), "标出应急开关开着：\n" + bk);
+    ok(!bk.contains("mem=3000M"), "不把整条启动命令行收进来：\n" + bk);
+    // vm.bpf_skip=1 但 rc 里找不到
+    List<String> f = new ArrayList<>();
+    f.add("[   0.0] Kernel command line: mem=3000M vm.bpf_skip=1");
+    f.add("[   5.0] vinit: bpf：vm.bpf_skip=1，但两个 rc 里都没找到「exec_start bpfloader」，没有跳过（init 的写法变了，看上面的日志）");
+    String bf = sec(LogDigest.digest(f, DEVICE, ERR), "bpf 加载");
+    ok(bf.contains("没有跳过（init 的写法变了）"), "开着但没跳成：\n" + bf);
+    // vm.bpf_skip 没开时 vinit 的那一行
+    List<String> o = new ArrayList<>();
+    o.add("[   5.0] vinit: bpf：vm.bpf_skip 没开，bpfloader 照常加载（失败时看诊断摘要的「bpf 加载」一节）");
+    String bo = sec(LogDigest.digest(o, DEVICE, ERR), "bpf 加载");
+    ok(bo.contains("应急开关 vm.bpf_skip：没开"), "vinit 说没开就是没开：\n" + bo);
+    // 补丁 0074 的开关被关
+    List<String> j = new ArrayList<>();
+    j.add("[   0.0] Kernel command line: mem=3000M um_bpf_jited_len=0");
+    j.add("[   7.9] <3>NetBpfLoad: Kernel eBPF JIT failure for /sys/fs/bpf/p");
+    ok(sec(LogDigest.digest(j, DEVICE, ERR), "bpf 加载").contains("um_bpf_jited_len=0（补丁 0074 的开关被关了）"), "0074 开关被关要标出来");
+    // 日志里什么都没有
+    List<String> z = new ArrayList<>();
+    z.add("[   0.0] Linux version 7.2.99-rc4-android14-vm (b@c) #47 SMP");
+    z.add("[   1.0] init: starting service 'zygote'...");
+    ok(sec(LogDigest.digest(z, DEVICE, ERR), "bpf 加载").contains("日志里没有 bpfloader / NetBpfLoad / sys.powerctl 的行"), "没有相关行：一行说明");
+    // v121 审查修复 1：正常关机时别的服务（vold）的 reboot_on_failure 不是 bpfloader 重启（真实日志里 5/5 是这样）
+    List<String> vo = new ArrayList<>();
+    vo.add("[  12.1] init: Service 'bpfloader' (pid 324) exited with status 0 waiting took 1.2 seconds");
+    vo.add("[ 300.0] init: Received sys.powerctl='reboot,shell' from pid: 5000 (reboot)");
+    vo.add("[ 300.1] init: Service vold has 'reboot_on_failure' option and failed, shutting down system.");
+    String bvo = sec(LogDigest.digest(vo, DEVICE, ERR), "bpf 加载");
+    ok(bvo.contains("init 因 bpfloader 重启：没看到") && !bvo.contains("init 因 bpfloader 重启：是"), "vold 的 reboot_on_failure 不算 bpfloader 重启：\n" + bvo);
+    List<String> vb = new ArrayList<>();
+    vb.add("[  26.1] init: Service bpfloader has 'reboot_on_failure' option and failed, shutting down system.");
+    ok(sec(LogDigest.digest(vb, DEVICE, ERR), "bpf 加载").contains("init 因 bpfloader 重启：是"), "带 bpfloader 名字的 reboot_on_failure 才算");
+    // 审查修复 2a：exec_start bpfloader 用了 N ms and failed 是失败证据，不能写进「成功的迹象」
+    List<String> tf = new ArrayList<>();
+    tf.add("[  27.1] init: Command 'exec_start bpfloader' action=load-bpf-programs (/system/etc/init/hw/init.rc:1137) took 20153ms and failed: Service 'bpfloader' (pid 241) exited with status 38");
+    String btf = sec(LogDigest.digest(tf, DEVICE, ERR), "bpf 加载");
+    ok(btf.contains("用了 20153 ms 后失败") && btf.contains("bpf 加载成功的迹象：没看到") && !btf.contains("exec_start bpfloader 用了 20153 ms；"), "and failed 单列为失败：\n" + btf);
+    ok(btf.contains("没有 Kernel eBPF JIT failure 的行"), "只有 and failed 也算 bad，给根因线索：\n" + btf);
+    // 审查修复 2b：应急开关开着时，vinit 自己打的 setprop bpf.progs_loaded 1 不是 bpfloader 成功
+    String bk2 = sec(LogDigest.digest(k, DEVICE, ERR), "bpf 加载");
+    ok(bk2.contains("bpf 加载成功的迹象：没看到") && !bk2.contains("bpf.progs_loaded=1；") && !bk2.contains("成功的迹象：bpf.progs_loaded=1"), "跳过时不把 vinit 的 setprop 当成功：\n" + bk2);
+    // 审查修复 3：同一行出现两次（控制台一次、dmesg 又一次）不是「重启过」——这里只验证 autoDiagnose 不再发那条 dmesg|grep
+    //   （VmEngine 源码里没有 bpf诊断 的 dmesg 行，见下面的源码检查）
+    // 审查修复 8：被换行截断的诊断命令回显不收
+    List<String> ec = new ArrayList<>();
+    ec.add("[  50.0] ll -d|bpfloader|vold)|boot_completed\"; logcat -d -b all -v brief|grep -E x");
+    ec.add("[  50.1] bpf.progs_loaded=1 init.svc.bpfloader=stopped");
+    String bec = sec(LogDigest.digest(ec, DEVICE, ERR), "bpf 加载");
+    ok(!bec.contains("logcat -d") && bec.contains("相关行共 1 行"), "回显残片不收，属性行收：\n" + bec);
+    // 审查修复：第一个 vm.bpf_skip 为准
+    List<String> s01 = new ArrayList<>();
+    s01.add("[   0.0] Kernel command line: mem=3000M vm.bpf_skip=0 vm.bpf_skip=1");
+    ok(sec(LogDigest.digest(s01, DEVICE, ERR), "bpf 加载").contains("应急开关 vm.bpf_skip：没开") || sec(LogDigest.digest(s01, DEVICE, ERR), "bpf 加载").contains("日志里没有"),
+        "vm.bpf_skip=0 在前：算关");
+    ok(sec(LogDigest.digest(Arrays.asList("[   0.0] Kernel command line: mem=3000M vm.bpf_skip=on"), DEVICE, ERR), "bpf 加载").contains("vm.bpf_skip=1 开着"), "vm.bpf_skip=on 算开");
+    // 真实云端日志（有就测，没有跳过）：没有 bpfloader-failed / 带 bpfloader 名字的 reboot_on_failure 的，不许写「重启：是」
+    File[] reals = new File("../../android/.work").listFiles((dir, nm) -> nm.startsWith("boot-") && nm.endsWith(".log"));
+    int realN = 0;
+    if (reals != null) {
+      for (File rf : reals) {
+        try {
+          List<String> lines = java.nio.file.Files.readAllLines(rf.toPath(), StandardCharsets.UTF_8);
+          boolean hasFail = false;
+          for (String ln : lines) {
+            if (ln.contains("bpfloader-failed") || (ln.contains("reboot_on_failure") && (ln.contains("bpfloader") || ln.contains("netbpfload")))) hasFail = true;
+          }
+          String br2 = sec(LogDigest.digest(lines, DEVICE, ERR), "bpf 加载");
+          ok(hasFail || !br2.contains("init 因 bpfloader 重启：是"), "真实日志 " + rf.getName() + " 没有 bpfloader 重启的证据，却写了「是」：\n" + br2);
+          realN++;
+        } catch (java.io.IOException | RuntimeException e) {
+          // 读不了的跳过
+        }
+      }
+    }
+    System.out.println("bpfLoad：真实云端日志核对 " + realN + " 份");
+    // 摘要的总长度上限还在
+    List<String> big = new ArrayList<>(a);
+    for (int i = 0; i < 30000; i++) big.add("[  " + (30 + i / 100.0) + "] LibBpfLoader: Section bpfloader_min_ver value is " + i);
+    ok(LogDigest.digest(big, DEVICE, ERR).length() <= LogDigest.MAX_CHARS, "bpf 行刷屏也不超过摘要上限");
+  }
+
   public static void main(String[] args) throws Exception {
     System.setOut(new java.io.PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), true, "UTF-8"));
     boolean print = false;
@@ -1622,6 +1792,7 @@ public final class LogDigestTest {
     units();
     noise();
     zygotePoll();
+    bpfLoad();
     m0Block();
     scene();
     gpuSection();

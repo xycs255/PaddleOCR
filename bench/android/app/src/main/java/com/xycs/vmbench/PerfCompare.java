@@ -61,6 +61,15 @@ final class PerfCompare {
     final Map<String, Double> vm = new LinkedHashMap<>(), host = new LinkedHashMap<>();
     /** 键 → {syscalls 差, faults 差, 操作数}（PERF-CH 行） */
     final Map<String, double[]> ch = new LinkedHashMap<>();
+    /**
+     * v121：键（fork_exit_wait / fork_exec_wait）→ 这一项里同址 fork 的拆分（PERF-SPAWN 行，内核补丁 0075）：
+     * {spawn 次数, child 次数, binit 次数, sync 次数, 然后 SP_NK 个「合计 ns, 最大 ns」}，顺序见 SP_KEYS。
+     */
+    final Map<String, double[]> spawn = new LinkedHashMap<>();
+    /** v121：键 → {内核进程宿主 VMA 数, VmPTE kB, 持有页数, 宿主 mmap 差, 其中没访问权限的差, 批量映射次数差, 批量省掉的 mmap 差}（PERF-KPROC 行） */
+    final Map<String, double[]> kproc = new LinkedHashMap<>();
+    /** v121：PERF-ENV spawn_tune（cohost_spawn_spin / cpus 等的当前值和命中数）、PERF-ENV tlb_batch（um_tlb_batch） */
+    String tune = "", tlbBatch = "";
 
     String toText() {
       StringBuilder sb = new StringBuilder();
@@ -79,6 +88,10 @@ final class PerfCompare {
       for (Map.Entry<String, Double> e : host.entrySet()) kv(sb, "host." + e.getKey(), e.getValue().toString());
       for (Map.Entry<String, double[]> e : ch.entrySet())
         kv(sb, "ch." + e.getKey(), e.getValue()[0] + "," + e.getValue()[1] + "," + e.getValue()[2]);
+      for (Map.Entry<String, double[]> e : spawn.entrySet()) kv(sb, "sp." + e.getKey(), join(e.getValue()));
+      for (Map.Entry<String, double[]> e : kproc.entrySet()) kv(sb, "kp." + e.getKey(), join(e.getValue()));
+      if (!tune.isEmpty()) kv(sb, "tune", tune);
+      if (!tlbBatch.isEmpty()) kv(sb, "tlb", tlbBatch);
       return sb.toString();
     }
 
@@ -107,12 +120,28 @@ final class PerfCompare {
           else if (k.startsWith("ch.")) {
             String[] f = v.split(",");
             r.ch.put(k.substring(3), new double[] {Double.parseDouble(f[0]), Double.parseDouble(f[1]), Double.parseDouble(f[2])});
-          }
+          } else if (k.startsWith("sp.")) r.spawn.put(k.substring(3), split(v));
+          else if (k.startsWith("kp.")) r.kproc.put(k.substring(3), split(v));
+          else if (k.equals("tune")) r.tune = v;
+          else if (k.equals("tlb")) r.tlbBatch = v;
         } catch (RuntimeException ignored) {
           // 坏的一行跳过
         }
       }
       return any ? r : null;
+    }
+
+    private static String join(double[] a) {
+      StringBuilder b = new StringBuilder();
+      for (int i = 0; i < a.length; i++) b.append(i == 0 ? "" : ",").append(a[i]);
+      return b.toString();
+    }
+
+    private static double[] split(String v) {
+      String[] f = v.split(",");
+      double[] a = new double[f.length];
+      for (int i = 0; i < f.length; i++) a[i] = Double.parseDouble(f[i]);
+      return a;
     }
 
     private static void kv(StringBuilder sb, String k, String v) {
@@ -134,6 +163,34 @@ final class PerfCompare {
       if (f[0].equals("kernel")) r.kernel = f[1];
       else if (f[0].equals("ncpu")) { /* 核数用 App 里配的，这里不管 */ }
       else if (f[0].equals("cohost")) r.cohostSelf = f[1].trim();
+      else if (f[0].equals("spawn_tune")) r.tune = f[1].trim();
+      else if (f[0].equals("tlb_batch")) r.tlbBatch = f[1].trim();
+      return;
+    }
+    i = l.indexOf("PERF-SPAWN ");
+    if (i >= 0) {
+      if (host) return;
+      String[] f = l.substring(i + 11).trim().split("\\s+");
+      if (f.length < 5) return;
+      try {
+        double[] a = new double[f.length - 1];
+        for (int k = 1; k < f.length; k++) a[k - 1] = Double.parseDouble(f[k]);
+        r.spawn.put(f[0], a);
+      } catch (NumberFormatException ignored) {
+      }
+      return;
+    }
+    i = l.indexOf("PERF-KPROC ");
+    if (i >= 0) {
+      if (host) return;
+      String[] f = l.substring(i + 11).trim().split("\\s+");
+      if (f.length < 4) return;
+      try {
+        double[] a = new double[f.length - 1];
+        for (int k = 1; k < f.length; k++) a[k - 1] = Double.parseDouble(f[k]);
+        r.kproc.put(f[0], a);
+      } catch (NumberFormatException ignored) {
+      }
       return;
     }
     i = l.indexOf("PERF-CH ");
@@ -305,7 +362,93 @@ final class PerfCompare {
         sb.append(String.format(Locale.ROOT, "  %s %.2f / %.3f（%d 次）\n", r[0], c[0] / c[2], c[1] / c[2], (long) c[2]));
       }
     }
+    if (detail && co != null) sb.append(spawnBlock(co));
     for (String w : warnings(sec, co, now)) sb.append("注意：").append(w).append('\n');
+    return sb.toString();
+  }
+
+  // ---- v121：同址 fork 的拆分（摘要 ==M0 对比== 里；数据来自内核补丁 0075 的 /proc/umlstat spawn_ns 行）----
+
+  /** PERF-SPAWN 里 9 段的顺序（和 vmperf.c 的 SP_KEYS 一致）：总等待、抢锁、叫醒 spawner、宿主 clone、ack 叫醒、clone 到子进程起跑、borrower 初始化、入口准备、首次同步 */
+  static final String[] SP_NAMES = {"总等待", "抢锁", "叫醒 spawner", "宿主 clone", "ack 叫醒", "clone→起跑", "borrower 初始化", "入口准备", "首次同步"};
+
+  /** ns → us 的文字：>= 100 取整，否则一位小数 */
+  static String us(double ns) {
+    double u = ns / 1000.0;
+    return u >= 100 ? String.format(Locale.ROOT, "%.0f", u) : String.format(Locale.ROOT, "%.1f", u);
+  }
+
+  /** 第 k 段的每次平均 ns：总等待 / 抢锁 / 叫醒 / clone / ack 除以 spawn 次数，起跑除以 child 次数，初始化除以 binit 次数，准备 / 同步除以 sync 次数 */
+  static double spAvg(double[] a, int k) {
+    double n = k <= 4 ? a[0] : k == 5 ? a[1] : k == 6 ? a[2] : a[3];
+    return n > 0 ? a[4 + 2 * k] / n : 0;
+  }
+
+  private static String spPart(double[] a, int k) {
+    return SP_NAMES[k] + " " + us(spAvg(a, k)) + "（" + us(a[5 + 2 * k]) + "）";
+  }
+
+  /**
+   * 每项（创建进程 / 启动程序）写：每次 spawn 平均各段多少 us（括号里是这一项里最大的一次）、起步链合计、最大的一块、
+   * 内核进程的宿主 VMA 数和页表、宿主 mmap 次数。没有 PERF-SPAWN 数据（没读到 /proc/umlstat 的 spawn_ns，或这一项没有 spawn）返回 ""。
+   */
+  static String spawnBlock(Rec r) {
+    if (r == null || r.spawn.isEmpty()) return "";
+    StringBuilder sb = new StringBuilder("\n同址 fork 拆分（/proc/umlstat 的 spawn_ns）：\n")
+        .append("每次 spawn 平均 us，括号里是 spawnmax 清零后整个客户机里最大的一次（含这期间别的进程的 spawn；vmperf 写不了清零命令时是开机以来的）；\n")
+        .append("clone→起跑 包含宿主 clone 的时间，和它重叠，不相加；/proc/umlstat 的 spawn 计数是全客户机的，\"spawn/操作\"偏离 1 时平均和占比不可信\n");
+    for (Map.Entry<String, double[]> e : r.spawn.entrySet()) {
+      double[] a = e.getValue();
+      if (a.length < 4 + 2 * SP_NAMES.length || !(a[0] > 0)) continue;
+      String item = e.getKey();
+      double opNs = val(r.vm, item);
+      sb.append("  ").append(item).append("：").append((long) a[0]).append(" 次 spawn");
+      if (opNs > 0) sb.append("，每次操作 ").append(us(opNs)).append(" us");
+      // 一次操作 = 一次 spawn 才能把「每次 spawn 平均」当成「每次操作里的」：操作数来自同一项的 PERF-CH（vmperf 的 last_ops）
+      double[] chOps = r.ch.get(item);
+      double ops = chOps != null && chOps.length >= 3 ? chOps[2] : 0;
+      double ratio = ops > 0 ? a[0] / ops : 0;
+      boolean trust = ratio >= 0.9 && ratio <= 1.2;
+      if (ops > 0) sb.append("，spawn/操作 = ").append(String.format(Locale.ROOT, "%.2f", ratio));
+      else sb.append("，操作数未知（没有这一项的 PERF-CH）");
+      sb.append('\n');
+      if (ops > 0 && !trust) sb.append("    注意：spawn 数和操作数差得多（有别的进程在 spawn，或一次操作不止一个 spawn），下面的每次平均和占比不可信\n");
+      sb.append("    请求侧：\n");
+      for (int k = 1; k <= 4; k++) sb.append(k % 2 == 1 ? "      " : "").append(spPart(a, k)).append(k % 2 == 0 ? "\n" : "  ");
+      sb.append("      总等待 ").append(us(spAvg(a, 0))).append('（').append(us(a[5])).append("）\n");
+      sb.append("    新进程侧：\n");
+      for (int k = 5; k < SP_NAMES.length; k++) sb.append(k % 2 == 1 ? "      " : "").append(spPart(a, k)).append(k % 2 == 0 || k == SP_NAMES.length - 1 ? "\n" : "  ");
+      // 起步链 = 新进程开始跑客户代码之前：抢锁 + 叫醒 + 起跑 + 初始化 + 入口准备 + 首次同步（clone 在起跑里）
+      double chain = 0, best = -1;
+      int bk = 1;
+      int[] chainParts = {1, 2, 5, 6, 7, 8};
+      for (int k : chainParts) chain += spAvg(a, k);
+      for (int k = 1; k < SP_NAMES.length; k++) {
+        double v = k == 5 ? Math.max(0, spAvg(a, 5) - spAvg(a, 3)) : spAvg(a, k);  // 起跑里扣掉宿主 clone 重叠的那部分，免得重复计
+        if (v > best) {
+          best = v;
+          bk = k;
+        }
+      }
+      sb.append("    起步链（到新进程开始跑客户代码）约 ").append(us(chain)).append(" us");
+      if (opNs > 0) sb.append(trust ? "，占每次操作的 " + String.format(Locale.ROOT, "%.0f%%", 100.0 * chain / opNs) : "，占比不可信（spawn/操作 不是 1）");
+      sb.append("；最大的一块：").append(SP_NAMES[bk]).append(' ').append(us(best)).append(" us\n");
+      double[] k = r.kproc.get(item);
+      if (k != null && k.length >= 3) {
+        sb.append("    内核进程宿主 VMA ").append(k[0] < 0 ? "?" : String.format(Locale.ROOT, "%.0f", k[0]))
+            .append("，页表 ").append(k[1] < 0 ? "?" : String.format(Locale.ROOT, "%.0f kB", k[1]))
+            .append("，持有页 ").append(String.format(Locale.ROOT, "%.0f", k[2]));
+        if (k.length >= 7) {
+          sb.append("；这项期间宿主 mmap ").append(String.format(Locale.ROOT, "%.0f", k[3])).append(" 次（其中没访问权限的 ")
+              .append(String.format(Locale.ROOT, "%.0f", k[4])).append(" 次");
+          if (k[5] > 0) sb.append("，批量映射 ").append(String.format(Locale.ROOT, "%.0f", k[5])).append(" 次（批量开着时上面的次数是调用数，不是页数）省了 ").append(String.format(Locale.ROOT, "%.0f", k[6])).append(" 次");
+          sb.append("）");
+        }
+        sb.append('\n');
+      }
+    }
+    if (!r.tune.isEmpty() || !r.tlbBatch.isEmpty())
+      sb.append("  fork 实验开关：").append(r.tune.isEmpty() ? "" : "spawn_tune " + r.tune).append(r.tlbBatch.isEmpty() ? "" : "  um_tlb_batch=" + r.tlbBatch).append('\n');
     return sb.toString();
   }
 

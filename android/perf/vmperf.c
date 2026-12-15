@@ -496,6 +496,115 @@ static void ch_end(const char *name) {
   fflush(stdout);
 }
 
+// ---- v121：同址 fork 的拆分（内核补丁 0075，/proc/umlstat 里 "cohost spawn_*" 等行，普通用户也读得了）----
+// 每个 spawn 的时间（合计 ns 和最大值）分成：wait 总等待、lock 抢锁、wake 叫醒 spawner、clone 宿主 clone 内核进程、ack 叫醒回来、
+// child clone 开始到新进程第一条指令、binit borrower 初始化、setup 入口准备、sync 首次整份同步。
+// fork_exit_wait / fork_exec_wait 前后各读一次，差值写成 PERF-SPAWN 和 PERF-KPROC 行（内核没有这些行、或这一项没有 spawn 就不打）。
+#define SP_NK 9
+static const char *const SP_KEYS[SP_NK] = {"wait", "lock", "wake", "clone", "ack", "child", "binit", "setup", "sync"};
+struct spawn_snap {
+  int ok;
+  unsigned long long n, child_n, binit_n, sync_n;
+  unsigned long long sum[SP_NK], max[SP_NK];
+  long long vmas, pte_kb, held;
+  unsigned long long mm_total, mm_old, mm_batched, mm_saved;
+};
+static struct spawn_snap g_sp0;
+
+// 把一行按空白切成词；返回词数（最多 max 个）
+static int split_words(char *l, char **w, int max) {
+  int n = 0;
+  char *sv = NULL;
+  for (char *p = strtok_r(l, " \t\r\n", &sv); p && n < max; p = strtok_r(NULL, " \t\r\n", &sv)) w[n++] = p;
+  return n;
+}
+
+static int word_u64(char **w, int n, const char *key, int off, unsigned long long *out) {
+  for (int i = 0; i + off < n; i++)
+    if (!strcmp(w[i], key)) {
+      *out = strtoull(w[i + off], NULL, 0);
+      return 1;
+    }
+  return 0;
+}
+
+static int spawn_read(struct spawn_snap *s) {
+  memset(s, 0, sizeof *s);
+  FILE *f = fopen("/proc/umlstat", "re");
+  if (!f) return -1;
+  char line[640], *w[48];
+  while (fgets(line, sizeof line, f)) {
+    int n = split_words(line, w, 48);
+    if (n < 3 || strcmp(w[0], "cohost")) continue;
+    unsigned long long v;
+    if (!strcmp(w[1], "spawn_n")) {
+      word_u64(w, n, "spawn_n", 1, &s->n);
+      word_u64(w, n, "child_n", 1, &s->child_n);
+      word_u64(w, n, "binit_n", 1, &s->binit_n);
+      word_u64(w, n, "sync_n", 1, &s->sync_n);
+    } else if (!strcmp(w[1], "spawn_ns")) {
+      for (int k = 0; k < SP_NK; k++)
+        for (int i = 2; i + 2 < n; i++)
+          if (!strcmp(w[i], SP_KEYS[k])) {
+            s->sum[k] = strtoull(w[i + 1], NULL, 0);
+            s->max[k] = strtoull(w[i + 2], NULL, 0);
+            s->ok = 1;
+          }
+    } else if (!strcmp(w[1], "kproc")) {
+      if (word_u64(w, n, "vmas", 1, &v)) s->vmas = (long long)v;
+      if (word_u64(w, n, "pte_kb", 1, &v)) s->pte_kb = (long long)v;
+      if (word_u64(w, n, "held_pages", 1, &v)) s->held = (long long)v;
+    } else if (!strcmp(w[1], "tlb_mmaps")) {
+      word_u64(w, n, "total", 1, &s->mm_total);
+      word_u64(w, n, "old", 1, &s->mm_old);
+      word_u64(w, n, "batched", 1, &s->mm_batched);
+      word_u64(w, n, "saved", 1, &s->mm_saved);
+    }
+  }
+  fclose(f);
+  return s->ok ? 0 : -1;
+}
+
+static void spawn_begin(void) {
+  ustat_cmd("spawnmax");  // 最大值重新算（老内核没有这条命令：写失败，最大值就是开机以来的）
+  spawn_read(&g_sp0);
+}
+
+static void spawn_end(const char *name) {
+  struct spawn_snap s;
+  if (!g_sp0.ok || spawn_read(&s) || s.n <= g_sp0.n) return;
+  printf("PERF-SPAWN %s %llu %llu %llu %llu", name, s.n - g_sp0.n, s.child_n - g_sp0.child_n, s.binit_n - g_sp0.binit_n,
+         s.sync_n - g_sp0.sync_n);
+  for (int k = 0; k < SP_NK; k++) printf(" %llu %llu", s.sum[k] - g_sp0.sum[k], s.max[k]);
+  printf("\nPERF-KPROC %s %lld %lld %lld %llu %llu %llu %llu\n", name, s.vmas, s.pte_kb, s.held, s.mm_total - g_sp0.mm_total,
+         s.mm_old - g_sp0.mm_old, s.mm_batched - g_sp0.mm_batched, s.mm_saved - g_sp0.mm_saved);
+  fflush(stdout);
+}
+
+// 调参开关当前值（补丁 0076 / 0077）：PERF-ENV spawn_tune <spawn_tune 行后面的词>，PERF-ENV tlb_batch 0|1
+static void tune_report(void) {
+  FILE *f = fopen("/proc/umlstat", "re");
+  if (f) {
+    char line[640];
+    while (fgets(line, sizeof line, f))
+      if (!strncmp(line, "cohost spawn_tune ", 18)) {
+        line[strcspn(line, "\r\n")] = 0;
+        printf("PERF-ENV spawn_tune %s\n", line + 18);
+      }
+    fclose(f);
+  }
+  f = fopen("/sys/module/kernel/parameters/um_tlb_batch", "re");
+  if (f) {
+    char v[16] = "";
+    if (fgets(v, sizeof v, f)) {
+      v[strcspn(v, "\r\n")] = 0;
+      printf("PERF-ENV tlb_batch %s\n", v);
+    }
+    fclose(f);
+  }
+  fflush(stdout);
+}
+
 static void env_report(void) {
   struct utsname u;
   if (!uname(&u)) printf("PERF-ENV kernel %s %s\n", u.release, u.version);
@@ -514,6 +623,7 @@ static void env_report(void) {
   if (ch_read(&s, &f, &self) == 0) g_cohost = self;
   printf("PERF-ENV cohost %s\n", g_cohost < 0 ? "na" : g_cohost ? "1" : "0");
   fflush(stdout);
+  tune_report();
 }
 
 static void with_policies(const char *name, double (*run)(void)) {
@@ -580,11 +690,15 @@ int main(int argc, char **argv) {
   }
   // fork / exec 每次本身 >= 100us，batch=1 单次计时，计时开销可忽略
   ch_begin();
+  spawn_begin();
   report("fork_exit_wait", per_op(op_fork, 1, 1500), "ns");
+  spawn_end("fork_exit_wait");
   ch_end("fork_exit_wait");
   report_pct_last("fork_exit_wait");
   ch_begin();
+  spawn_begin();
   report("fork_exec_wait", per_op(op_exec, 1, 1500), "ns");
+  spawn_end("fork_exec_wait");
   ch_end("fork_exec_wait");
   report_pct_last("fork_exec_wait");
   // ---- v120 新增项：getpid、稀疏首触、futex 往返、睡眠抖动（任何一项失败都只打 PERF-ERR，不影响后面）----

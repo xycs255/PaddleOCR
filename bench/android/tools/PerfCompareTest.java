@@ -66,6 +66,89 @@ public final class PerfCompareTest {
     return m;
   }
 
+  /** v121：PERF-SPAWN / PERF-KPROC / PERF-ENV spawn_tune 的解析、记录往返、摘要里的「同址 fork 拆分」块 */
+  static void spawnSplit(PerfCompare.Rec s, PerfCompare.Rec c0) {
+    PerfCompare.Rec c = PerfCompare.Rec.fromText(c0.toText());  // 不动调用方的记录
+    // vmperf 打的行：n child_n binit_n sync_n，然后 wait lock wake clone ack child binit setup sync 各「合计 ns, 最大 ns」
+    String sp = "PERF-SPAWN fork_exit_wait 100 100 100 100 443000000 28800000 200000 40000 18000000 900000 310000000 9000000 15000000 700000 360000000 12000000 9000000 400000 4000000 100000 60000000 3000000";
+    PerfCompare.parseLine(c, sp, false);
+    PerfCompare.parseLine(c, "PERF-KPROC fork_exit_wait 1234 5120 33000 1500 600 0 0", false);
+    PerfCompare.parseLine(c, "PERF-SPAWN fork_exec_wait 50 50 50 50 300000000 20000000 1 1 5000000 600000 200000000 8000000 8000000 500000 12000000 700000 5000000 300000 2000000 90000 30000000 2000000", false);
+    PerfCompare.parseLine(c, "PERF-ENV spawn_tune spin_us 2000 cpus -1 mask 0xc0 pin_err 0 req_spin 90/100 spawner_spin 80/100", false);
+    PerfCompare.parseLine(c, "PERF-ENV tlb_batch 1", false);
+    PerfCompare.parseLine(c, "PERF-CH fork_exit_wait 1000 200 100", false);  // 100 次操作 = 100 次 spawn
+    PerfCompare.parseLine(c, "PERF-CH fork_exec_wait 500 100 150", false);   // 150 次操作、50 次 spawn：比值 0.33
+    eq(c.spawn.size(), 2, "两项 PERF-SPAWN");
+    eq(c.spawn.get("fork_exit_wait").length, 22, "PERF-SPAWN 22 个数");
+    eq(c.spawn.get("fork_exit_wait")[0], 100.0, "spawn 次数");
+    eq(c.kproc.get("fork_exit_wait")[0], 1234.0, "内核进程 VMA");
+    eq(c.tune, "spin_us 2000 cpus -1 mask 0xc0 pin_err 0 req_spin 90/100 spawner_spin 80/100", "spawn_tune 整串");
+    eq(c.tlbBatch, "1", "tlb_batch");
+    // 坏行不进
+    PerfCompare.Rec bad = new PerfCompare.Rec();
+    PerfCompare.parseLine(bad, "PERF-SPAWN fork_exit_wait 1 2", false);
+    PerfCompare.parseLine(bad, "PERF-SPAWN fork_exit_wait x y z w 1", false);
+    PerfCompare.parseLine(bad, "PERF-KPROC a b", false);
+    PerfCompare.parseLine(bad, "手机：PERF-SPAWN fork_exit_wait 100 100 100 100 1 1", true);
+    eq(bad.spawn.size(), 0, "短行、非数字、手机那份都不进 spawn");
+    eq(bad.kproc.size(), 0, "短行不进 kproc");
+    // 记录往返（旧记录没有这些键也能读）
+    PerfCompare.Rec back = PerfCompare.Rec.fromText(c.toText());
+    eq(back.toText(), c.toText(), "含 spawn 的记录往返");
+    eq(back.spawn.get("fork_exec_wait")[3], 50.0, "往返后的 sync 次数");
+    eq(PerfCompare.Rec.fromText(c0.toText()).spawn.size(), 0, "旧记录没有 spawn，读出来是空");
+    // 块
+    String b = PerfCompare.spawnBlock(c);
+    has(b, "同址 fork 拆分", "块标题");
+    has(b, "fork_exit_wait：100 次 spawn", "每项一段");
+    has(b, "每次操作 ", "有每次操作耗时");
+    has(b, "总等待 4430（28800）", "总等待每次 4430 us，最大 28800");
+    has(b, "宿主 clone 3100（9000）", "宿主 clone：310 ms / 100 = 3100 us");
+    has(b, "叫醒 spawner 180（900）", "叫醒 spawner：18 ms / 100 = 180");
+    has(b, "ack 叫醒 150（700）", "ack");
+    has(b, "clone→起跑 3600（12000）", "起跑：包含宿主 clone，所以不小于它（夹具已改成真实量级）");
+    has(b, "首次同步 600（3000）", "首次同步");
+    has(b, "起步链（到新进程开始跑客户代码）约 4512 us", "起步链 = 抢锁 2 + 叫醒 180 + 起跑 3600 + 初始化 90 + 入口 40 + 同步 600");
+    has(b, "最大的一块：宿主 clone 3100 us", "最大一块是宿主 clone（起跑扣掉 clone 重叠后 500）");
+    has(b, "spawn/操作 = 1.00", "spawn 数和操作数 1:1");
+    String exitPart = b.substring(b.indexOf("fork_exit_wait："), b.indexOf("fork_exec_wait："));
+    no(exitPart, "占比不可信（spawn/操作 不是 1）", "1:1 时占比可信");
+    has(exitPart, "占每次操作的 ", "1:1 时写占比");
+    no(exitPart, "注意：spawn 数和操作数差得多", "1:1 时没有告警");
+    has(b, "fork_exec_wait：50 次 spawn", "第二项在");
+    has(b, "spawn/操作 = 0.33", "后台/比值偏离时写出比值");
+    has(b, "注意：spawn 数和操作数差得多", "偏离 1 时有告警");
+    has(b, "占比不可信（spawn/操作 不是 1）", "偏离 1 时占比不写数");
+    has(b, "内核进程宿主 VMA 1234，页表 5120 kB，持有页 33000", "kproc 行");
+    has(b, "宿主 mmap 1500 次（其中没访问权限的 600 次）", "mmap 计数，批量 0 时不提批量");
+    no(b, "批量映射", "没批量不提");
+    has(b, "fork_exec_wait：50 次 spawn", "第二项");
+    has(b, "spawn_tune spin_us 2000 cpus -1 mask 0xc0", "调参开关写出来");
+    has(b, "um_tlb_batch=1", "批量开关写出来");
+    // 批量开着、省了：写出来
+    c.kproc.put("fork_exec_wait", new double[] {1300, 5000, 33100, 900, 300, 40, 410});
+    has(PerfCompare.spawnBlock(c), "批量映射 40 次（批量开着时上面的次数是调用数，不是页数）省了 410 次", "批量统计");
+    // 没数据 / 次数为 0 / 数组太短：不出块
+    eq(PerfCompare.spawnBlock(null), "", "null");
+    eq(PerfCompare.spawnBlock(new PerfCompare.Rec()), "", "没有 spawn：空");
+    PerfCompare.Rec z = new PerfCompare.Rec();
+    z.spawn.put("fork_exit_wait", new double[22]);
+    eq(PerfCompare.spawnBlock(z).contains("fork_exit_wait："), false, "0 次 spawn 不写");
+    z.spawn.put("fork_exit_wait", new double[] {5, 5, 5});
+    eq(PerfCompare.spawnBlock(z).contains("fork_exit_wait："), false, "短数组不写、不抛");
+    // 摘要里：在 ==M0 对比== 段里，同址那份有拆分才出现
+    String sec = PerfCompare.section(s, c, null, NOW);
+    has(sec, "==M0 对比==", "段名");
+    has(sec, "同址 fork 拆分", "摘要里有拆分块");
+    eq(sec.indexOf("同址入口计数") < sec.indexOf("同址 fork 拆分"), true, "拆分块在入口计数后面");
+    no(PerfCompare.section(s, c0, null, NOW), "同址 fork 拆分", "旧记录的摘要里没有拆分块");
+    no(PerfCompare.render(s, c, null, false, NOW), "同址 fork 拆分", "不带 detail 的表格里不放（只进摘要）");
+    // 安全模式那份有 spawn 也不写（块只给同址那份）
+    PerfCompare.Rec s2 = PerfCompare.Rec.fromText(s.toText());
+    PerfCompare.parseLine(s2, sp, false);
+    no(PerfCompare.section(s2, c0, null, NOW), "同址 fork 拆分", "安全模式那份不出拆分块");
+  }
+
   /** v120：M0 基准补全——新键解析、倍数块、记录往返、只测手机的基线、旧记录 */
   static void m0v120(PerfCompare.Rec s, PerfCompare.Rec c) {
     // 解析：新键（百分位后缀、count、ratio），PERF-ERR 忽略
@@ -313,6 +396,7 @@ public final class PerfCompareTest {
     eq(PerfCompare.section(null, null, null, NOW), null, "没记录就没有这一段");
 
     m0v120(s, c);
+    spawnSplit(s, c);
 
     // 计划
     PerfCompare.Plan pl = new PerfCompare.Plan();

@@ -14,6 +14,7 @@
 //      控制台以 root 运行，并在 mkshrc 末尾加一个 su 函数（只在这个控制台里定义），让 App 发的「su 0 …」照常工作
 //   5. 切换根目录，清空环境变量，exec /system/bin/init selinux_setup
 //
+// GSI 应急（默认关）：命令行 vm.bpf_skip=1 时，把 init 里的 `exec_start bpfloader` 换成 `setprop bpf.progs_loaded 1`（不是修复，见 bpf_skip_on）。
 // 调试用（C3 同址模式测试，App 不传）：vm.cohost_selftest=<程序>[,参数…] 在第 1 步之前先跑一个测试程序，
 // 见 selftest()。
 // GPU 直通 G2（内核转发最小闭环）：命令行有 vm.gpu.selftest=1|only 时，/dev、/proc 挂好后起 /kgslpt-selftest（gpu/kgslpt-selftest.c），
@@ -525,20 +526,29 @@ static int strip_hals(const char *path, const char *copy, const char *needle, in
     return level;
 }
 
-// 把某个 .rc 文件里的一段文字换掉（拷到 tmpfs 改好再绑定，镜像不改）
-static void replace_in_rc(const char *rc, const char *copy, const char *from, const char *to) {
+// 把某个 .rc 文件里的一段文字换掉（拷到 tmpfs 改好再绑定，镜像不改）。换了返回 1，没有这个文件 / 找不到原文返回 0（只记日志）
+// cmd_line = 1：只认「一整行的命令」（行首只有空白，后面是行尾 / 空白）的那一处，注释里（# exec_start bpfloader）或别的词里的同样字串不算；
+// 0 是老行为：第一处出现的字串（memfd / console / su 那几个调用没有改）
+static int replace_in_rc_x(const char *rc, const char *copy, const char *from, const char *to, int cmd_line) {
     char src[256], dst[256];
     snprintf(src, sizeof src, NEWROOT "%s", rc);
     snprintf(dst, sizeof dst, NEWROOT "/debug_ramdisk/%s", copy);
     static char buf[256 * 1024];
     int fd = open(src, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) { say("没有 %s，跳过修改", rc); return; }
+    if (fd < 0) { say("没有 %s，跳过修改", rc); return 0; }
     ssize_t n = read(fd, buf, sizeof buf - 1);
     close(fd);
-    if (n <= 0 || n >= (ssize_t)sizeof buf - 1) { say("读不了 %s", rc); return; }
+    if (n <= 0 || n >= (ssize_t)sizeof buf - 1) { say("读不了 %s", rc); return 0; }
     buf[n] = 0;
     char *at = strstr(buf, from);
-    if (!at) { say("%s 里没有「%s」", rc, from); return; }
+    while (cmd_line && at) {
+        char *ls = at;
+        while (ls > buf && (ls[-1] == ' ' || ls[-1] == '\t')) ls--;
+        char after = at[strlen(from)];
+        if ((ls == buf || ls[-1] == '\n') && (after == 0 || after == '\n' || after == '\r' || after == ' ' || after == '\t')) break;
+        at = strstr(at + 1, from);
+    }
+    if (!at) { say("%s 里没有「%s」%s", rc, from, cmd_line ? "（整行的命令；注释里的不算）" : ""); return 0; }
     char *rest = at + strlen(from);
     int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (out < 0 || write(out, buf, at - buf) < 0 || write(out, to, strlen(to)) < 0 ||
@@ -546,6 +556,11 @@ static void replace_in_rc(const char *rc, const char *copy, const char *from, co
     close(out);
     if (mount(dst, src, NULL, MS_BIND, NULL) < 0) die("绑定 %s", src);
     say("%s：「%s」→「%s」", rc, from, to);
+    return 1;
+}
+
+static int replace_in_rc(const char *rc, const char *copy, const char *from, const char *to) {
+    return replace_in_rc_x(rc, copy, from, to, 0);
 }
 
 // 用一个新文件盖住镜像里的某个文件（写到 tmpfs 再绑定，镜像不改）
@@ -635,6 +650,36 @@ static const char *detect_fs(const char *dev) {
     die("%s 不是 ext4、erofs 或 f2fs（开头 %02x%02x%02x%02x，偏移 1024 处 %02x%02x%02x%02x）", dev,
         sb[0], sb[1], sb[2], sb[3], sb[1024], sb[1025], sb[1026], sb[1027]);
     return NULL;
+}
+
+// vm.bpf_skip=1（内核命令行，默认关）：GSI 应急开关，不是修复。
+// 背景：Android 16 QPR2 以后的 init 在 load-bpf-programs 里 `exec_start bpfloader`（实际跑 tethering APEX 里的 netbpfload），
+// 它失败（日志里是 exit status 38，先 sleep 20 秒）后 bpfloader 服务的 reboot_on_failure 会让 init 重启整机，
+// 虚拟机在约 27 秒处反复重启，到不了 zygote。内核补丁 0074 是对症的修（解释器程序报非零 jited_prog_len）；
+// 这个开关是 0074 之后日志里仍是 38 时的退路：把 init 里的 `exec_start bpfloader` 换成 `setprop bpf.progs_loaded 1`，
+// init 不再等它、也不再因它重启，能看看后面能不能走到 zygote / system_server。
+// 代价：/sys/fs/bpf 里没有任何 map / prog，netd 和 system_server 里的 BpfNetMaps 找不到它们，多半崩溃循环，联网、流量统计都不可用。
+// 所以默认关，也不自动打开；打开后和 0074 不要同时指望：开着它，bpfloader 根本没跑，0074 得不到验证。
+// 取值：1 / on / true 或只写 vm.bpf_skip 开；其他值（0 / off / 空 / 不认识的）和没写都是关。
+// 要改的行在哪个 rc 里随版本变：Android 14 在 /system/etc/init/bpfloader.rc，Android 16 在 /system/etc/init/hw/init.rc
+// （写法都是一行 `exec_start bpfloader`，缩进不同：只认「行首只有空白、后面是行尾」的那一行，注释里提到的同样字串不算，换成同一行的 setprop，缩进原样留着）；两个文件都试，找不到的那个只记一行日志。
+// 服务本身（bpfloader.rc / tethering APEX 里的 netbpfload.rc）这个阶段碰不到，只能改调用点。
+static int bpf_skip_on(void) {
+    char v[16];
+    if (cmdline_get("vm.bpf_skip", v, sizeof v)) return !strcmp(v, "1") || !strcmp(v, "on") || !strcmp(v, "true");
+    return cmdline_get("vm.bpf_skip", NULL, 0);  // 只写 vm.bpf_skip（没有 =）也算开
+}
+
+static void bpf_skip_rc(void) {
+    if (!bpf_skip_on()) {
+        say("bpf：vm.bpf_skip 没开，bpfloader 照常加载（失败时看诊断摘要的「bpf 加载」一节）");
+        return;
+    }
+    static const char FROM[] = "exec_start bpfloader", TO[] = "setprop bpf.progs_loaded 1";
+    int n = replace_in_rc_x("/system/etc/init/hw/init.rc", "bpf-init.rc", FROM, TO, 1);
+    n += replace_in_rc_x("/system/etc/init/bpfloader.rc", "bpf-bpfloader.rc", FROM, TO, 1);
+    if (n > 0) say("bpf：vm.bpf_skip=1，已跳过 exec_start bpfloader（%d 处）。应急，不是修复：没有 bpf map / prog，联网多半不可用", n);
+    else say("bpf：vm.bpf_skip=1，但两个 rc 里都没找到「exec_start bpfloader」，没有跳过（init 的写法变了，看上面的日志）");
 }
 
 // 我们的 fstab：只有 /data（不加密）；system 等已经由 vinit 挂好。
@@ -767,6 +812,8 @@ int main(void) {
     // 不用 memfd 就得有 /dev/ashmem，主线内核没有，system_server 起传感器服务时 FMQ 建不出来直接崩
     replace_in_rc("/system/etc/init/hw/init.rc", "init.rc", "setprop sys.use_memfd false",
                   "setprop sys.use_memfd true");
+    // GSI 应急（默认关）：vm.bpf_skip=1 时不跑 bpfloader，见 bpf_skip_on 上面的说明
+    bpf_skip_rc();
     // 控制台 shell（App 里的输入框、自动诊断都靠它）：init.rc 只在 ro.debuggable=1 时启动。
     // 谷歌官方 GSI 等 user 版系统是 0，这里改成总是启动。不动 ro.debuggable 本身：
     // 很多 App 拿它判断是不是调试环境

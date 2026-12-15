@@ -1,0 +1,318 @@
+Subject: [PATCH] um: cohost: optional spin in the spawn handshake and a pin for the spawner thread (both off)
+
+Two knobs for the fork path, both 0 = exactly the old code (the spin branches are
+not taken, the pin is never applied). Both are core_param, so they are on the
+kernel command line (cohost_spawn_spin=3000 cohost_spawn_cpus=-1) and, in the
+running guest, in /sys/module/kernel/parameters/, read again for every spawn.
+
+cohost_spawn_spin=<us> (at most 10000): before it sleeps in a futex, each side of
+the handshake spins that long. The spawner, right after it answered a request,
+for the next one; the requesting CPU thread (interrupts off, it stalls anyway)
+for the ack. cohost_spawn() had no spin at all (cohost_park() has 2000 yields),
+so every fork paid two cold-core wake-ups, and the requester's core idled for
+the milliseconds the clone takes. A spin of the order of the clone keeps it
+awake as well. /proc/cohost "spawn_tune ... req_spin hits/tries spawner_spin
+hits/tries" says how often it caught the other side in time; "spawn_ns wake" and
+"ack" (0075) say what it saved.
+
+cohost_spawn_cpus=<mask>|-1: the host CPUs (bit n = CPU n) the spawner thread
+runs on; -1 = the CPUs with the highest cpufreq/cpuinfo_max_freq (or cpu_capacity),
+the prime cores of a phone. The spawner does the host clone() of the whole kernel
+process, the heaviest piece of a fork. Only that thread is pinned: every borrower
+is a clone of it and would inherit the mask, so borrower_start() sets back the
+kernel process's own mask (taken in os_cohost_init()) as soon as a pin has ever
+been made (one sched_setaffinity() per borrower, only then). A mask with none of
+the allowed CPUs, or unreadable sysfs, is ignored and reported in spawn_tune
+"pin_err"; 0 un-pins the spawner. "mask" in spawn_tune is what it is on now.
+
+Not touched: the borrowers' own affinity (they run wherever the host puts them),
+the CPU threads, the kernel process.
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -363,6 +363,19 @@
+ extern void os_cohost_spawn_split_reset_max(void);
+ /* 0075: the kernel process's host VMA count and VmPTE in kB, -1 when /proc says nothing (cached ~1 s) */
+ extern void os_cohost_kproc_stats(long *vmas, long *pte_kb);
++/*
++ * 0076: the spawn tuning knobs (kernel command line / /sys/module/kernel/parameters), both
++ * 0 = off: cohost_spawn_spin=N microseconds of spinning before a futex wait on either side of
++ * the spawn handshake, cohost_spawn_cpus=<mask>|-1 the host CPUs the spawner thread runs on
++ * (-1: the CPUs with the highest max frequency). Defined in os-Linux/cohost.c.
++ */
++extern long cohost_spawn_spin_us, cohost_spawn_cpus;
++struct os_spawn_tune {
++	unsigned long req_tries, req_hits, spw_tries, spw_hits;
++	unsigned long long mask;	/* host CPUs the spawner was last put on; 0: not pinned */
++	int pin_err;			/* 0, or the errno of the last pin attempt */
++};
++extern void os_cohost_spawn_tune_stats(struct os_spawn_tune *o);
+ extern void os_cohost_kvm_stats(unsigned long *replays, unsigned long *full_drops,
+ 				unsigned long *laps);
+ /* cohost_kvm_test: laps and reused pids in the vmalloc unmap log (0051) */
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -92,6 +92,15 @@
+  */
+ core_param(cohost_irq_forward, cohost_irq_forward, int, 0444);
+ 
++/*
++ * 0076: the spawn handshake's two knobs, off by default; see the top of
++ * os-Linux/cohost.c. Writable at run time (0644), read for every spawn.
++ *   cohost_spawn_spin=<us>     spin up to that long before a futex wait
++ *   cohost_spawn_cpus=<mask>   host CPUs of the spawner thread; -1: the fastest ones
++ */
++core_param(cohost_spawn_spin, cohost_spawn_spin_us, long, 0644);
++core_param(cohost_spawn_cpus, cohost_spawn_cpus, long, 0644);
++
+ static int cohost_kill_test;
+ core_param(cohost_kill_test, cohost_kill_test, int, 0444);
+ static int cohost_kill_test_ms = 200;
+@@ -982,6 +991,15 @@
+ 			   sync_s / tnn / 1000);
+ 	}
+ 	{
++		struct os_spawn_tune tu;
++
++		os_cohost_spawn_tune_stats(&tu);
++		seq_printf(m, "%sspawn_tune spin_us %ld cpus %ld mask %#llx pin_err %d "
++			   "req_spin %lu/%lu spawner_spin %lu/%lu\n", prefix,
++			   READ_ONCE(cohost_spawn_spin_us), READ_ONCE(cohost_spawn_cpus),
++			   tu.mask, tu.pin_err, tu.req_hits, tu.req_tries, tu.spw_hits, tu.spw_tries);
++	}
++	{
+ 		long vmas, pte_kb;
+ 
+ 		os_cohost_kproc_stats(&vmas, &pte_kb);
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -131,6 +131,170 @@
+ 	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+ }
+ 
++/*
++ * ---- 0076: spawn tuning, both off (0) by default ----
++ *
++ * cohost_spawn_spin=<us>: before it sleeps in a futex, each side of the
++ * spawn handshake spins for up to that long -- the spawner for the next
++ * request (right after answering one), the requester (a CPU thread, with
++ * interrupts off) for the ack. The wake-ups cost a cold core's wake each
++ * (a few tens of us, on a phone's little cores much more; /proc/cohost
++ * spawn_ns wake and ack) and the clone in between keeps the requester's
++ * core idle for milliseconds, so a spin of the order of the clone's own
++ * time (cohost_spawn_spin=3000) keeps it awake too. At most
++ * SP_SPIN_MAX_US. 0: exactly the old code (a futex wait at once).
++ *
++ * cohost_spawn_cpus=<mask>|-1: the host CPUs the spawner thread runs on
++ * (bit n = CPU n), -1 = the CPUs with the highest max frequency (cpufreq
++ * cpuinfo_max_freq, or cpu_capacity). The spawner does the host clone() of
++ * the whole kernel process, the heaviest single piece of a fork. It only
++ * pins that thread: every borrower is a clone of it and would inherit the
++ * mask, so borrower_start() puts back the kernel process's own mask, taken
++ * in os_cohost_init(), once any pin has been made. A mask that has no CPU
++ * of that set is ignored (sp_pin_err). 0: unpinned again.
++ * Both are read for every request, so /sys/module/kernel/parameters/ can
++ * change them in a running guest.
++ */
++long cohost_spawn_spin_us;
++long cohost_spawn_cpus;
++#define SP_SPIN_MAX_US	10000
++static unsigned long sp_req_tries, sp_req_hits, sp_spw_tries, sp_spw_hits;
++static unsigned char sp_orig_mask[128];
++static int sp_orig_len;
++static unsigned long long sp_pin_mask;	/* what the spawner was last pinned to; 0: not */
++static int sp_ever_pinned;		/* a pin was made: borrowers put their mask back */
++static int sp_pin_err;
++static long sp_cpus_seen;
++
++static unsigned long sp_spin_us(void)
++{
++	long v = __atomic_load_n(&cohost_spawn_spin_us, __ATOMIC_RELAXED);
++
++	return v <= 0 ? 0 : v > SP_SPIN_MAX_US ? SP_SPIN_MAX_US : v;
++}
++
++/* 1 when *w is not val any more within us microseconds. The time is read every 64 looks. */
++static int sp_spin_ne(volatile int *w, int val, unsigned long us)
++{
++	unsigned long long end = mono_ns() + us * 1000ULL;
++	int i;
++
++	for (;;) {
++		for (i = 0; i < 64; i++) {
++			if (__atomic_load_n(w, __ATOMIC_ACQUIRE) != val)
++				return 1;
++#ifdef __aarch64__
++			__asm__ volatile("yield" ::: "memory");
++#else
++			__asm__ volatile("" ::: "memory");
++#endif
++		}
++		if (mono_ns() >= end)
++			return 0;
++	}
++}
++
++/* one number from a sysfs file of cpu n, -1 if it is not readable */
++static long sp_cpu_val(int cpu, const char *file)
++{
++	char path[96], b[32];
++	ssize_t n;
++	int fd;
++
++	snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/%s", cpu, file);
++	fd = syscall(__NR_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
++	if (fd < 0)
++		return -1;
++	n = syscall(__NR_read, fd, b, sizeof(b) - 1);
++	syscall(__NR_close, fd);
++	if (n <= 0)
++		return -1;
++	b[n] = 0;
++	return strtol(b, NULL, 10);
++}
++
++/* the CPUs (bit n = CPU n, the first 64) with the highest max frequency; 0: nothing readable */
++static unsigned long long sp_big_mask(void)
++{
++	unsigned long long mask = 0;
++	long best = -1, v;
++	int cpu;
++
++	for (cpu = 0; cpu < 64; cpu++) {
++		v = sp_cpu_val(cpu, "cpufreq/cpuinfo_max_freq");
++		if (v < 0)
++			v = sp_cpu_val(cpu, "cpu_capacity");
++		if (v < 0)
++			continue;
++		if (v > best) {
++			best = v;
++			mask = 0;
++		}
++		if (v == best)
++			mask |= 1ULL << cpu;
++	}
++	return mask;
++}
++
++/*
++ * The spawner thread, before it clones: put it where cohost_spawn_cpus says
++ * if that changed since the last time.
++ */
++static void sp_tune_pin(void)
++{
++	long want = __atomic_load_n(&cohost_spawn_cpus, __ATOMIC_RELAXED);
++	unsigned char buf[sizeof(sp_orig_mask)];
++	unsigned long long mask;
++	int cpu, any = 0;
++
++	if (want == sp_cpus_seen || !sp_orig_len)
++		return;
++	sp_cpus_seen = want;
++	sp_pin_err = 0;
++	if (!want) {
++		/* the kernel process's own mask again */
++		if (sp_pin_mask)
++			syscall(__NR_sched_setaffinity, 0, sp_orig_len, sp_orig_mask);
++		sp_pin_mask = 0;
++		return;
++	}
++	mask = want > 0 ? (unsigned long long) want : sp_big_mask();
++	memset(buf, 0, sizeof(buf));
++	for (cpu = 0; cpu < 64 && cpu / 8 < sp_orig_len; cpu++) {
++		if ((mask >> cpu & 1) && (sp_orig_mask[cpu / 8] >> (cpu % 8) & 1)) {
++			buf[cpu / 8] |= 1 << (cpu % 8);
++			any = 1;
++		}
++	}
++	if (!any) {
++		sp_pin_err = EINVAL;	/* nothing readable, or none of those CPUs is allowed */
++		return;
++	}
++	__atomic_store_n(&sp_ever_pinned, 1, __ATOMIC_RELEASE);
++	if (syscall(__NR_sched_setaffinity, 0, sp_orig_len, buf)) {
++		sp_pin_err = errno;
++		return;
++	}
++	sp_pin_mask = mask;
++}
++
++/* in a new borrower: it inherited the spawner's pin, which is the spawner's alone */
++static void sp_unpin_child(void)
++{
++	if (__atomic_load_n(&sp_ever_pinned, __ATOMIC_ACQUIRE) && sp_orig_len)
++		syscall(__NR_sched_setaffinity, 0, sp_orig_len, sp_orig_mask);
++}
++
++void os_cohost_spawn_tune_stats(struct os_spawn_tune *o)
++{
++	o->req_tries = __atomic_load_n(&sp_req_tries, __ATOMIC_RELAXED);
++	o->req_hits = __atomic_load_n(&sp_req_hits, __ATOMIC_RELAXED);
++	o->spw_tries = __atomic_load_n(&sp_spw_tries, __ATOMIC_RELAXED);
++	o->spw_hits = __atomic_load_n(&sp_spw_hits, __ATOMIC_RELAXED);
++	o->mask = sp_pin_mask;
++	o->pin_err = sp_pin_err;
++}
++
+ /* ---- the spawner thread ---- */
+ static struct {
+ 	volatile int req, ack;
+@@ -198,7 +362,15 @@
+ 	sigfillset(&all);
+ 	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, NULL, _NSIG / 8);
+ 	__atomic_store_n(&spawner_tid, syscall(__NR_gettid), __ATOMIC_RELEASE);
++	sp_tune_pin();		/* cohost_spawn_cpus= on the command line: from the start */
+ 	for (;;) {
++		unsigned long spin = sp_spin_us();
++
++		if (spin && __atomic_load_n(&sp.req, __ATOMIC_ACQUIRE) == seen) {
++			__atomic_add_fetch(&sp_spw_tries, 1, __ATOMIC_RELAXED);
++			if (sp_spin_ne(&sp.req, seen, spin))
++				__atomic_add_fetch(&sp_spw_hits, 1, __ATOMIC_RELAXED);
++		}
+ 		while (__atomic_load_n(&sp.req, __ATOMIC_ACQUIRE) == seen)
+ 			syscall(__NR_futex, &sp.req, FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0);
+ 		seen = sp.req;
+@@ -222,6 +394,7 @@
+ 		if (__atomic_load_n(&reg_shutdown, __ATOMIC_SEQ_CST)) {
+ 			sp.pid = -ESHUTDOWN;	/* none after os_cohost_kill_borrowers() */
+ 		} else {
++			sp_tune_pin();
+ 			/* 0075: the child reads it (borrower_start()): the registry is shared */
+ 			sp.t_clone0 = mono_ns();
+ 			__atomic_store_n(&reg[sp.slot].t_clone0, sp.t_clone0, __ATOMIC_RELEASE);
+@@ -274,6 +447,12 @@
+ 	if (err)
+ 		return err;
+ #endif
++	/* 0076: the mask every borrower runs with, whatever the spawner is pinned to */
++	{
++		long n = syscall(__NR_sched_getaffinity, 0, sizeof(sp_orig_mask), sp_orig_mask);
++
++		sp_orig_len = n > 0 ? (int) n : 0;
++	}
+ 	/* C2: the static TLS layout, once, here in the kernel process */
+ 	os_cohost_thread_tls_size();
+ 	/* 0053: before any borrower: nothing may exit unwaited for */
+@@ -535,6 +714,11 @@
+ 	sp.t_req = mono_ns();
+ 	__atomic_store_n(&sp.req, req, __ATOMIC_RELEASE);
+ 	syscall(__NR_futex, &sp.req, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
++	if (sp_spin_us() && __atomic_load_n(&sp.ack, __ATOMIC_ACQUIRE) != req) {
++		__atomic_add_fetch(&sp_req_tries, 1, __ATOMIC_RELAXED);
++		if (sp_spin_ne(&sp.ack, req - 1, sp_spin_us()))
++			__atomic_add_fetch(&sp_req_hits, 1, __ATOMIC_RELAXED);
++	}
+ 	while (__atomic_load_n(&sp.ack, __ATOMIC_ACQUIRE) != req)
+ 		syscall(__NR_futex, &sp.ack, FUTEX_WAIT_PRIVATE, req - 1, NULL, NULL, 0);
+ 	t_back = mono_ns();
+@@ -640,6 +824,7 @@
+ 	syscall(__NR_prctl, PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+ 	if (syscall(__NR_getppid) != os_kernel_pid())
+ 		syscall(__NR_exit_group, 1);
++	sp_unpin_child();	/* 0076 */
+ 	/*
+ 	 * 0060: the guest's range is this process's to fill from here on.
+ 	 * What the fork brought along there is the kernel process's

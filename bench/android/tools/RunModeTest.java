@@ -88,6 +88,62 @@ public final class RunModeTest {
     eq(RunMode.userModeHeader("cohost=all"), "内核用户态：cohost=all", "摘要头：cohost");
     eq(RunMode.userModeHeader("seccomp").contains("安全模式"), false, "摘要头里没有「安全模式」");
 
+    // v121 fork 实验开关：cohost_spawn_spin / cohost_spawn_cpus / um_tlb_batch（开发者选项，默认关）
+    List<String> fk = l("mem=1M");
+    eq(RunMode.injectKnobs(false, RunMode.FORK_SPIN_ARGS, fk, l("")), 0, "fork 实验关：不补");
+    eq(RunMode.injectKnobs(false, RunMode.FORK_PIN_ARGS, fk, l("")), 0, "fork 绑核实验关：不补");
+    eq(fk, "[mem=1M]", "fork 实验关：命令行不变");
+    eq(RunMode.injectKnobs(true, RunMode.FORK_SPIN_ARGS, fk, l("")), 1, "spin 开：补一个");
+    eq(fk, "[mem=1M, cohost_spawn_spin=2000]", "只开 spin：不带 cpus（两个分开开关）");
+    eq(RunMode.injectKnobs(true, RunMode.FORK_SPIN_ARGS, fk, l("")), 0, "已经有了：不补第二份");
+    eq(RunMode.injectKnobs(true, RunMode.FORK_PIN_ARGS, fk, l("")), 1, "绑核开：补一个");
+    eq(fk, "[mem=1M, cohost_spawn_spin=2000, cohost_spawn_cpus=-1]", "两个都开：spin 和 cpus");
+    fk = l("mem=1M");
+    eq(RunMode.injectKnobs(true, RunMode.FORK_SPIN_ARGS, fk, l("cohost_spawn_spin=0 loglevel=7")), 0, "附加参数里写了 spin=0：不补");
+    eq(RunMode.injectKnobs(true, RunMode.FORK_PIN_ARGS, fk, l("cohost_spawn_spin=0 loglevel=7")), 1, "绑核另一个照补");
+    eq(fk, "[mem=1M, cohost_spawn_cpus=-1]", "附加参数优先");
+    fk = l("mem=1M");
+    eq(RunMode.injectKnobs(true, RunMode.TLB_BATCH_ARGS, fk, l("")), 1, "um_tlb_batch 开：补");
+    eq(fk, "[mem=1M, um_tlb_batch=1]", "um_tlb_batch=1");
+    eq(RunMode.injectKnobs(true, RunMode.TLB_BATCH_ARGS, l("mem=1M"), l("um_tlb_batch=0")), 0, "附加参数里写 um_tlb_batch=0：优先，不补");
+    eq(RunMode.knobValue(l("a=1 cohost_spawn_spin=500 cohost_spawn_spin=9"), "cohost_spawn_spin"), "500", "第一个为准");
+    eq(RunMode.knobValue(l("a=1"), "cohost_spawn_spin"), null, "没写：null");
+    eq(RunMode.knobValue(l("xcohost_spawn_spin=5"), "cohost_spawn_spin"), null, "key 要整个相等");
+    eq(RunMode.forkTuneNote(l("mem=1M")), null, "没开：没有说明行");
+    eq(RunMode.forkTuneNote(l("cohost_spawn_spin=0 cohost_spawn_cpus=0 um_tlb_batch=0")), null, "都写 0：没有说明行");
+    eq(RunMode.forkTuneNote(l("cohost_spawn_spin=2000 cohost_spawn_cpus=-1 um_tlb_batch=1")), "cohost_spawn_spin=2000 cohost_spawn_cpus=-1 um_tlb_batch=1", "三个都开");
+    eq(RunMode.forkTuneNote(l("um_tlb_batch=1")), "um_tlb_batch=1", "只开批量");
+    fk = l("mem=1M kimage=shared cohost_layout=1 cohost=all");
+    RunMode.injectKnobs(true, RunMode.FORK_SPIN_ARGS, fk, l(""));
+    eq(RunMode.label(fk, l("")), "同址模式（cohost=all）", "fork 实验不改运行模式名");
+
+    // GSI 应急：vm.bpf_skip（开发者选项，默认关）
+    List<String> cm = l("mem=1M seccomp=on");
+    eq(RunMode.injectBpfSkip(false, cm, l("")), false, "bpf_skip 选项关：不补");
+    eq(cm, "[mem=1M, seccomp=on]", "bpf_skip 选项关：命令行不变");
+    eq(RunMode.injectBpfSkip(true, cm, l("loglevel=7")), true, "bpf_skip 选项开：补");
+    eq(cm, "[mem=1M, seccomp=on, vm.bpf_skip=1]", "bpf_skip 选项开：补 vm.bpf_skip=1");
+    eq(RunMode.injectBpfSkip(true, cm, l("")), false, "命令行里已经有了：不补第二个");
+    cm = l("mem=1M");
+    eq(RunMode.injectBpfSkip(true, cm, l("vm.bpf_skip=0")), false, "附加内核参数里写了 vm.bpf_skip=0：优先，不补");
+    eq(cm, "[mem=1M]", "附加参数优先时命令行不变");
+    eq(RunMode.injectBpfSkip(true, l("mem=1M vm.bpf_skip_x=1"), l("")), true, "别的 vm.bpf_skip_x 不算同一个 key");
+    // bpfSkipOn 和 vinit.c 的 bpf_skip_on 一致：取第一个，1 / on / true 或不带 = 为开
+    eq(RunMode.bpfSkipOn(l("mem=1M")), false, "没写：关");
+    eq(RunMode.bpfSkipOn(l("vm.bpf_skip=1")), true, "=1 开");
+    eq(RunMode.bpfSkipOn(l("vm.bpf_skip=on")), true, "=on 开");
+    eq(RunMode.bpfSkipOn(l("vm.bpf_skip=true")), true, "=true 开");
+    eq(RunMode.bpfSkipOn(l("vm.bpf_skip")), true, "只写 key 开");
+    eq(RunMode.bpfSkipOn(l("vm.bpf_skip=0")), false, "=0 关");
+    eq(RunMode.bpfSkipOn(l("vm.bpf_skip=2")), false, "=2 不认识：关");
+    eq(RunMode.bpfSkipOn(l("vm.bpf_skip=0 vm.bpf_skip=1")), false, "第一个为准");
+    eq(RunMode.bpfSkipOn(l("xvm.bpf_skip=1 vm.bpf_skip_x=1")), false, "key 要整个相等");
+    // 和运行模式互不影响：同址模式 + 应急，两组参数都在
+    c = boot(1, "mem=1M", "");
+    RunMode.injectBpfSkip(true, c, l(""));
+    eq(c, "[mem=1M, kimage=shared, cohost_layout=1, cohost=all, vm.bpf_skip=1]", "同址模式 + bpf_skip");
+    eq(RunMode.label(c, l("")), "同址模式（cohost=all）", "bpf_skip 不改运行模式名");
+
     if (fail == 0) System.out.println("RunModeTest: all passed");
     else System.exit(1);
   }

@@ -1,0 +1,498 @@
+Subject: [PATCH] um: cohost: split a spawn's time into where it goes, in /proc/cohost and /proc/umlstat
+
+The v120 phone run measured a fork of 7.27 ms (native 289 us) and, in
+/proc/umlstat, "spawns 371 wait_ns 1645227599 max_ns 28.8 ms": 4.43 ms of every
+fork is spent in cohost_spawn(), the CPU thread's wait for the spawner thread to
+fork a borrower. That one number does not say whether the time is the host
+clone() of the whole kernel process (dup_mmap of its VMAs), two cold futex
+wake-ups, a contended sp_lock, or the borrower's own start. This patch only
+measures; nothing about the fork path changes.
+
+Per spawn (sum and largest, ns), the new "spawn_ns" line:
+  wait   the whole of cohost_spawn() (what "spawns" already had)
+  lock   waiting for sp_lock
+  wake   request stored + futex wake -> the spawner thread runs
+  clone  the spawner inside cohost_raw_clone() = the host clone() of the kernel process
+  ack    ack stored -> the requesting CPU thread runs again
+  child  clone() entered -> the new borrower's first instruction (borrower_start())
+  binit  borrower start -> its task's function is entered (home_borrower(): timer, CPU)
+  setup  cohost_child_main(): the entries
+  sync   cohost_child_main(): flush_tlb_mm() + the first um_tlb_sync() of the whole mm
+"spawn_avg_us" is the same per spawn (the last four per borrower that got there),
+"spawn_n" the counts. "echo spawnmax > /proc/umlstat" restarts the largest of
+each, so one benchmark item can have its own.
+
+Also:
+  kproc vmas N pte_kb K held_pages P   the kernel process's host VMA count (what
+      every fork's dup_mmap walks) and VmPTE, from /proc/<pid>/maps and status of
+      the kernel process, read at most once a second; -1 when /proc says nothing.
+      held_pages = held_bytes / 4096.
+  tlb_mmaps total T old O              host mmap() calls made for PTEs, and how many
+      of them were for a page that is not young (mapped with no access): a fork
+      child's whole mm is old, so each of its pages is mapped once for nothing.
+
+Costs: about a dozen clock_gettime() syscalls per spawn (a few hundred ns each on the
+host, against 4 ms), two atomic adds per counter. The timestamps the spawner
+writes are plain stores in sp (read by the requester after the ack's
+release/acquire) and, for the child, in the registry slot, which the borrower
+reads: the image's bss is shared in co-hosted mode, as reg[] already relies on.
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -81,6 +81,7 @@
+ struct seq_file;
+ /* the counters as /proc/cohost shows them, each line led by prefix */
+ extern void cohost_stat_show(struct seq_file *m, const char *prefix);
++extern void cohost_stat_reset_max(void);
+ 
+ extern int cohost_map_range(struct mm_struct *mm, unsigned long start,
+ 			    unsigned long end, int replace, int *mapped);
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -344,6 +344,25 @@
+ /* /proc/cohost: borrowers forked and the wait for each; vmalloc replays */
+ extern void os_cohost_spawn_stats(unsigned long *n, unsigned long long *wait_ns,
+ 				  unsigned long long *max_ns);
++/*
++ * 0075: where a spawn's time goes, in ns, summed and the largest one. The
++ * spawn is cut where its host threads hand over: lock (waiting for sp_lock),
++ * wake (request -> the spawner runs), clone (the spawner inside the host
++ * clone() of the kernel process), ack (ack stored -> the requester runs),
++ * child (clone() entered -> the new borrower runs its first instruction),
++ * binit (borrower start -> its first task's function is entered). setup and
++ * sync are the kernel's, around the borrower's first um_tlb_sync(): they are
++ * kept in kernel/cohost.c.
++ */
++enum { OS_SPT_LOCK, OS_SPT_WAKE, OS_SPT_CLONE, OS_SPT_ACK, OS_SPT_CHILD, OS_SPT_BINIT, OS_SPT_N };
++struct os_spawn_split {
++	unsigned long child_n, binit_n;
++	unsigned long long sum[OS_SPT_N], max[OS_SPT_N];
++};
++extern void os_cohost_spawn_split(struct os_spawn_split *o);
++extern void os_cohost_spawn_split_reset_max(void);
++/* 0075: the kernel process's host VMA count and VmPTE in kB, -1 when /proc says nothing (cached ~1 s) */
++extern void os_cohost_kproc_stats(long *vmas, long *pte_kb);
+ extern void os_cohost_kvm_stats(unsigned long *replays, unsigned long *full_drops,
+ 				unsigned long *laps);
+ /* cohost_kvm_test: laps and reused pids in the vmalloc unmap log (0051) */
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -137,6 +137,35 @@
+  */
+ atomic_t cohost_stat_children, cohost_stat_reaped, cohost_stat_lost, cohost_stat_early;
+ atomic_t cohost_stat_threads, cohost_stat_thread_runs, cohost_stat_threads_reaped;
++
++/*
++ * 0075: the part of a fork's time that is the kernel's, in the new
++ * borrower: setup (the entries) and the first um_tlb_sync() of its whole
++ * mm. Sum and largest, in ns, of the borrowers that got that far.
++ */
++struct cohost_ns {
++	atomic64_t sum, max;
++};
++static struct cohost_ns cohost_t_setup, cohost_t_sync;
++static atomic_t cohost_t_n;
++extern atomic_long_t um_tlb_mmaps, um_tlb_old_mmaps;
++
++static void cohost_ns_add(struct cohost_ns *c, u64 v)
++{
++	s64 m = atomic64_read(&c->max);
++
++	atomic64_add(v, &c->sum);
++	while (v > m && !atomic64_try_cmpxchg(&c->max, &m, v))
++		;
++}
++
++/* "echo spawnmax > /proc/umlstat": the largest of each start again (not the sums) */
++void cohost_stat_reset_max(void)
++{
++	atomic64_set(&cohost_t_setup.max, 0);
++	atomic64_set(&cohost_t_sync.max, 0);
++	os_cohost_spawn_split_reset_max();
++}
+ /*
+  * /proc/cohost: the kernel memory the borrowers and host threads hold
+  * (kernel and entry stacks, host TLS). The entries' own counters are
+@@ -559,6 +588,7 @@
+ 	struct cohost_child *c = p;
+ 	struct mm_struct *mm = current->mm;
+ 	long err;
++	u64 t0 = os_cohost_now_ns(), t1, t2;
+ 
+ 	local_irq_enable();
+ 	cohost_kill_arm();
+@@ -576,6 +606,7 @@
+ 		pr_info("cohost: pid %d (%s) runs co-hosted in host pid %d\n",
+ 			task_pid_nr(current), current->comm, os_cohost_host_pid());
+ 	}
++	t1 = os_cohost_now_ns();
+ 	mmap_read_lock(mm);
+ 	flush_tlb_mm(mm);
+ 	mmap_read_unlock(mm);
+@@ -584,6 +615,10 @@
+ 		cohost_lost("sync", err);
+ 		do_group_exit(SIGKILL);
+ 	}
++	t2 = os_cohost_now_ns();
++	cohost_ns_add(&cohost_t_setup, t1 - t0);
++	cohost_ns_add(&cohost_t_sync, t2 - t1);
++	atomic_inc(&cohost_t_n);
+ 	/*
+ 	 * Returns only if kernel code failed in it, with the entries' leave
+ 	 * code (os-Linux/cohost.c): -1000 - sig, a kernel-memory fault not
+@@ -901,6 +936,61 @@
+ 	os_cohost_spawn_stats(&n, &wait, &max);
+ 	seq_printf(m, "%sspawns %lu wait_ns %llu max_ns %llu\n", prefix, n, wait, max);
+ 	/*
++	 * 0075: the same spawns, cut up. spawn_ns: per piece, total ns and
++	 * the largest one -- wait is the whole of cohost_spawn() (the CPU
++	 * thread that asked has interrupts off for all of it); lock sp_lock;
++	 * wake the request until the spawner runs; clone
++	 * the spawner in the host clone() of the kernel process; ack its ack
++	 * until the requester runs; child clone() entered until the new
++	 * borrower's first instruction; binit the borrower's start until its
++	 * task's function; setup and sync the kernel's in that function
++	 * (the entries; flush_tlb_mm() + the first um_tlb_sync()).
++	 * spawn_avg_us: the same, per spawn (child, binit, setup, sync: per
++	 * borrower that got there). spawn_window_max: spawn_ns's maxima
++	 * since the last "echo spawnmax > /proc/umlstat".
++	 */
++	{
++		struct os_spawn_split sps;
++		unsigned long tn = atomic_read(&cohost_t_n);
++		unsigned long long setup_s = atomic64_read(&cohost_t_setup.sum),
++				   sync_s = atomic64_read(&cohost_t_sync.sum);
++		unsigned long long setup_m = atomic64_read(&cohost_t_setup.max),
++				   sync_m = atomic64_read(&cohost_t_sync.max);
++		unsigned long nn = n ? n : 1, cn, bn, tnn = tn ? tn : 1;
++
++		os_cohost_spawn_split(&sps);
++		cn = sps.child_n ? sps.child_n : 1;
++		bn = sps.binit_n ? sps.binit_n : 1;
++		seq_printf(m, "%sspawn_n %lu child_n %lu binit_n %lu sync_n %lu\n", prefix, n,
++			   sps.child_n, sps.binit_n, tn);
++		seq_printf(m, "%sspawn_ns wait %llu %llu lock %llu %llu wake %llu %llu "
++			   "clone %llu %llu ack %llu %llu child %llu %llu binit %llu %llu "
++			   "setup %llu %llu sync %llu %llu\n", prefix, wait, max,
++			   sps.sum[OS_SPT_LOCK], sps.max[OS_SPT_LOCK],
++			   sps.sum[OS_SPT_WAKE], sps.max[OS_SPT_WAKE],
++			   sps.sum[OS_SPT_CLONE], sps.max[OS_SPT_CLONE],
++			   sps.sum[OS_SPT_ACK], sps.max[OS_SPT_ACK],
++			   sps.sum[OS_SPT_CHILD], sps.max[OS_SPT_CHILD],
++			   sps.sum[OS_SPT_BINIT], sps.max[OS_SPT_BINIT],
++			   setup_s, setup_m, sync_s, sync_m);
++		seq_printf(m, "%sspawn_avg_us wait %llu lock %llu wake %llu clone %llu ack %llu "
++			   "child %llu binit %llu setup %llu sync %llu\n", prefix,
++			   wait / nn / 1000, sps.sum[OS_SPT_LOCK] / nn / 1000,
++			   sps.sum[OS_SPT_WAKE] / nn / 1000, sps.sum[OS_SPT_CLONE] / nn / 1000,
++			   sps.sum[OS_SPT_ACK] / nn / 1000, sps.sum[OS_SPT_CHILD] / cn / 1000,
++			   sps.sum[OS_SPT_BINIT] / bn / 1000, setup_s / tnn / 1000,
++			   sync_s / tnn / 1000);
++	}
++	{
++		long vmas, pte_kb;
++
++		os_cohost_kproc_stats(&vmas, &pte_kb);
++		seq_printf(m, "%skproc vmas %ld pte_kb %ld held_pages %ld\n", prefix, vmas, pte_kb,
++			   atomic_long_read(&cohost_stat_held) >> PAGE_SHIFT);
++		seq_printf(m, "%stlb_mmaps total %ld old %ld\n", prefix,
++			   atomic_long_read(&um_tlb_mmaps), atomic_long_read(&um_tlb_old_mmaps));
++	}
++	/*
+ 	 * 0057: irqoff counts the shootdowns sent with interrupts off (sent
+ 	 * like the rest now); gone, a home that exited first; lost, none
+ 	 * could be sent -- the home kept the old mapping until its next sync
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -208,6 +208,13 @@
+ 			"vm.max_map_count has been reached.\n");
+ }
+ 
++/*
++ * 0075: host mmap() calls made for PTEs, and how many of them were for a
++ * page that is not young (mapped with no access: the fork child's every
++ * page, see update_pte_range()). /proc/cohost "tlb_mmaps".
++ */
++atomic_long_t um_tlb_mmaps, um_tlb_old_mmaps;
++
+ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 				   unsigned long end,
+ 				   struct vm_ops *ops)
+@@ -258,6 +265,9 @@
+ 
+ 			ret = ops->mmap(ops->mm_idp, addr, PAGE_SIZE,
+ 					prot, fd, offset);
++			atomic_long_inc(&um_tlb_mmaps);
++			if (!pte_young(val))
++				atomic_long_inc(&um_tlb_old_mmaps);
+ 		} else
+ 			ret = ops->unmap(ops->mm_idp, addr, PAGE_SIZE);
+ 
+diff --git a/arch/um/kernel/umlstat.c b/arch/um/kernel/umlstat.c
+--- a/arch/um/kernel/umlstat.c
++++ b/arch/um/kernel/umlstat.c
+@@ -73,6 +73,8 @@
+ 
+ 	if (!strcmp(buf, "reset"))
+ 		uml_sc_stats_reset();
++	else if (!strcmp(buf, "spawnmax"))	/* 0075: the spawn split's maxima start again */
++		cohost_stat_reset_max();
+ 	else if (sscanf(buf, "policy %lu", &v) == 1 && v <= 1)
+ 		uml_seccomp_spin_policy = v;
+ 	else if (sscanf(buf, "spin %lu", &v) == 1)
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -139,6 +139,13 @@
+ 	void *arg;
+ 	int slot;
+ 	long pid;
++	/*
++	 * 0075: the handshake's clock, CLOCK_MONOTONIC ns. Written by the
++	 * requester (t_req) and the spawner (the rest) under sp_lock, read
++	 * by the requester once the ack is in: the ack's release/acquire
++	 * orders them.
++	 */
++	unsigned long long t_req, t_woke, t_clone0, t_clone1, t_ack;
+ } sp;
+ static pthread_t spawner;
+ static int spawner_up, spawner_tid;
+@@ -171,6 +178,8 @@
+ 	 */
+ 	int task_pid;
+ 	char comm[16];
++	/* 0075: when the spawner entered the clone() that made it; the borrower reads it */
++	unsigned long long t_clone0;
+ } reg[REG_SLOTS];
+ static int reg_top;		/* slots ever used: scans stop here */
+ static int reg_spawned;		/* bumped per spawn: the reaper's futex word */
+@@ -193,6 +202,7 @@
+ 		while (__atomic_load_n(&sp.req, __ATOMIC_ACQUIRE) == seen)
+ 			syscall(__NR_futex, &sp.req, FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0);
+ 		seen = sp.req;
++		sp.t_woke = mono_ns();
+ 		/*
+ 		 * cohost_watchdog_test=N: the Nth request is never answered.
+ 		 * Its CPU waits in cohost_spawn() with interrupts off for good
+@@ -209,10 +219,15 @@
+ 		 * stub reaper never takes a borrower; the cohost reaper waits
+ 		 * for clone children only (__WCLONE).
+ 		 */
+-		if (__atomic_load_n(&reg_shutdown, __ATOMIC_SEQ_CST))
++		if (__atomic_load_n(&reg_shutdown, __ATOMIC_SEQ_CST)) {
+ 			sp.pid = -ESHUTDOWN;	/* none after os_cohost_kill_borrowers() */
+-		else
++		} else {
++			/* 0075: the child reads it (borrower_start()): the registry is shared */
++			sp.t_clone0 = mono_ns();
++			__atomic_store_n(&reg[sp.slot].t_clone0, sp.t_clone0, __ATOMIC_RELEASE);
+ 			sp.pid = cohost_raw_clone(CLONE_FILES, sp.stack, NULL, sp.fn, sp.arg);
++			sp.t_clone1 = mono_ns();
++		}
+ #else
+ 		sp.pid = -ENOSYS;
+ #endif
+@@ -226,6 +241,7 @@
+ 			__atomic_add_fetch(&reg_spawned, 1, __ATOMIC_RELEASE);
+ 			syscall(__NR_futex, &reg_spawned, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+ 		}
++		sp.t_ack = mono_ns();
+ 		__atomic_store_n(&sp.ack, seen, __ATOMIC_RELEASE);
+ 		syscall(__NR_futex, &sp.ack, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+ 	}
+@@ -320,6 +336,117 @@
+ }
+ 
+ /*
++ * 0075: the same wait, cut up (struct os_spawn_split in os.h). The first
++ * four are written under sp_lock, child and binit by the new borrower
++ * itself (borrower_start(), home_borrower()), so every field is a relaxed
++ * atomic: a sum read while a spawn is in flight is off by that spawn,
++ * which is all /proc/cohost promises anyway.
++ */
++static struct {
++	unsigned long long sum, max;
++} spt[OS_SPT_N];
++static unsigned long spt_child_n, spt_binit_n;
++
++static void spt_add(int k, unsigned long long v)
++{
++	unsigned long long m = __atomic_load_n(&spt[k].max, __ATOMIC_RELAXED);
++
++	__atomic_add_fetch(&spt[k].sum, v, __ATOMIC_RELAXED);
++	while (v > m && !__atomic_compare_exchange_n(&spt[k].max, &m, v, 0,
++						     __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++		;
++}
++
++void os_cohost_spawn_split(struct os_spawn_split *o)
++{
++	int k;
++
++	o->child_n = __atomic_load_n(&spt_child_n, __ATOMIC_RELAXED);
++	o->binit_n = __atomic_load_n(&spt_binit_n, __ATOMIC_RELAXED);
++	for (k = 0; k < OS_SPT_N; k++) {
++		o->sum[k] = __atomic_load_n(&spt[k].sum, __ATOMIC_RELAXED);
++		o->max[k] = __atomic_load_n(&spt[k].max, __ATOMIC_RELAXED);
++	}
++}
++
++/* "echo spawnmax > /proc/umlstat": the maxima start again, so one benchmark item has its own */
++void os_cohost_spawn_split_reset_max(void)
++{
++	int k;
++
++	for (k = 0; k < OS_SPT_N; k++)
++		__atomic_store_n(&spt[k].max, 0, __ATOMIC_RELAXED);
++	__atomic_store_n(&sp_max_ns, 0, __ATOMIC_RELAXED);
++}
++
++/*
++ * 0075: how many host VMAs the kernel process has (every borrower is a
++ * fork of it: its dup_mmap() walks them all) and its page tables' size.
++ * From /proc/<pid>/maps and /status of the kernel process, read in one
++ * pass and kept for a second: a /proc/cohost reader gets the last one
++ * without the maps being walked again (a thousand lines is about a
++ * millisecond; the walk takes the kernel process's mmap lock for read, as
++ * any page fault does). One reader at a time, the others take the cached
++ * value; -1 when /proc cannot be read.
++ */
++static long kp_vmas = -1, kp_pte_kb = -1;
++static unsigned long long kp_at;
++static int kp_busy;
++static char kp_buf[32768];
++
++static long kp_read(const char *what, int pid, int count_lines, const char *key)
++{
++	char path[64];
++	long total = 0;
++	ssize_t n;
++	int fd;
++
++	snprintf(path, sizeof(path), "/proc/%d/%s", pid, what);
++	fd = syscall(__NR_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
++	if (fd < 0)
++		return -1;
++	if (count_lines) {
++		while ((n = syscall(__NR_read, fd, kp_buf, sizeof(kp_buf))) > 0) {
++			ssize_t i;
++
++			for (i = 0; i < n; i++)
++				total += kp_buf[i] == '\n';
++		}
++		total = n < 0 ? -1 : total;
++	} else {
++		char *p;
++
++		n = syscall(__NR_read, fd, kp_buf, sizeof(kp_buf) - 1);
++		total = -1;
++		if (n > 0) {
++			kp_buf[n] = 0;
++			p = strstr(kp_buf, key);
++			if (p)
++				total = strtol(p + strlen(key), NULL, 10);
++		}
++	}
++	syscall(__NR_close, fd);
++	return total;
++}
++
++void os_cohost_kproc_stats(long *vmas, long *pte_kb)
++{
++	unsigned long long now = mono_ns();
++
++	if (now - __atomic_load_n(&kp_at, __ATOMIC_RELAXED) > 1000000000ULL &&
++	    !__atomic_exchange_n(&kp_busy, 1, __ATOMIC_ACQUIRE)) {
++		int pid = os_kernel_pid();
++
++		kp_vmas = kp_read("maps", pid, 1, NULL);
++		kp_pte_kb = kp_read("status", pid, 0, "VmPTE:");
++		__atomic_store_n(&kp_at, mono_ns(), __ATOMIC_RELAXED);
++		__atomic_store_n(&kp_busy, 0, __ATOMIC_RELEASE);
++	}
++	*vmas = kp_vmas;
++	*pte_kb = kp_pte_kb;
++}
++
++/*
+  * 0053: a free registry slot for the next spawn, under sp_lock. Full -- a
+  * few thousand borrowers alive or not yet waited for -- fails the spawn,
+  * loudly in the caller (cohost_lost()), rather than make one the reaper
+@@ -385,11 +512,14 @@
+ 	long pid;
+ 	int req, i;
+ 
++	unsigned long long t_lock, t_back;
++
+ 	if (!spawner_up)
+ 		return -EAGAIN;
+ 	t0 = mono_ns();
+ 	while (__atomic_exchange_n(&sp_lock, 1, __ATOMIC_ACQUIRE))
+ 		syscall(__NR_sched_yield);
++	t_lock = mono_ns();
+ 	i = reg_take(home);
+ 	if (i < 0) {
+ 		__atomic_store_n(&sp_lock, 0, __ATOMIC_RELEASE);
+@@ -402,14 +532,24 @@
+ 	sp.fn = fn;
+ 	sp.arg = arg;
+ 	req = sp.req + 1;
++	sp.t_req = mono_ns();
+ 	__atomic_store_n(&sp.req, req, __ATOMIC_RELEASE);
+ 	syscall(__NR_futex, &sp.req, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+ 	while (__atomic_load_n(&sp.ack, __ATOMIC_ACQUIRE) != req)
+ 		syscall(__NR_futex, &sp.ack, FUTEX_WAIT_PRIVATE, req - 1, NULL, NULL, 0);
++	t_back = mono_ns();
+ 	pid = sp.pid;
+ 	if (pid < 0)
+ 		__atomic_store_n(&reg[i].state, REG_FREE, __ATOMIC_RELEASE);
+-	t = mono_ns() - t0;
++	t = t_back - t0;
++	/* 0075: the spawn, cut at its hand-overs (a refused one has no clone times) */
++	spt_add(OS_SPT_LOCK, t_lock - t0);
++	if (sp.t_woke >= sp.t_req)
++		spt_add(OS_SPT_WAKE, sp.t_woke - sp.t_req);
++	if (sp.t_clone1 >= sp.t_clone0 && sp.t_clone0 >= sp.t_woke)
++		spt_add(OS_SPT_CLONE, sp.t_clone1 - sp.t_clone0);
++	if (t_back >= sp.t_ack)
++		spt_add(OS_SPT_ACK, t_back - sp.t_ack);
+ 	__atomic_store_n(&sp_count, sp_count + 1, __ATOMIC_RELAXED);
+ 	__atomic_store_n(&sp_wait_ns, sp_wait_ns + t, __ATOMIC_RELAXED);
+ 	if (t > sp_max_ns)
+@@ -482,6 +622,16 @@
+ static void borrower_start(void)
+ {
+ 	sigset_t shoot;
++	/* 0075: clone() entered in the spawner -> this, the child's first instruction */
++	unsigned long long t_run = mono_ns(), t_c0;
++
++	if (self_reg >= 0) {
++		t_c0 = __atomic_load_n(&reg[self_reg].t_clone0, __ATOMIC_ACQUIRE);
++		if (t_c0 && t_run >= t_c0) {
++			spt_add(OS_SPT_CHILD, t_run - t_c0);
++			__atomic_add_fetch(&spt_child_n, 1, __ATOMIC_RELAXED);
++		}
++	}
+ 
+ 	/* 0057: before it can be any mm's home; the spawner blocked it */
+ 	sigemptyset(&shoot);
+@@ -2489,6 +2639,7 @@
+ static void home_borrower(void *p)
+ {
+ 	struct lend_home l = *(struct lend_home *) p;
++	unsigned long long t_b0 = mono_ns();	/* 0075: binit starts here */
+ 
+ 	borrower_start();
+ 	*l.host_pid = syscall(__NR_getpid);
+@@ -2504,6 +2655,8 @@
+ 	__atomic_store_n(&cpu_holder[l.cpu], l.home, __ATOMIC_SEQ_CST);
+ 	timer_take(l.cpu);
+ 	os_ipi_recheck(l.cpu);
++	spt_add(OS_SPT_BINIT, mono_ns() - t_b0);
++	__atomic_add_fetch(&spt_binit_n, 1, __ATOMIC_RELAXED);
+ 	l.fn(l.arg);
+ 	/* os_cohost_move_home(): fn does not return; if it does, the reaper says so */
+ 	if (!l.back)

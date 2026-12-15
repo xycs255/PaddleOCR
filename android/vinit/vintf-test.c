@@ -444,11 +444,72 @@ static void test_usb(const char *outdir) {
     free(b1); free(b2); free(b3);
 }
 
+// vm.bpf_skip（bpf_skip_on / bpf_skip_rc）：假根里放 A16 写法（hw/init.rc，4 格缩进）和 A14 写法（bpfloader.rc）的 exec_start bpfloader，
+// 默认和 =0 不动文件；=1 两处都换成 setprop bpf.progs_loaded 1，缩进原样；换完再来一次找不到原文，不动也不崩
+static void test_bpf_skip(void) {
+    printf("== vm.bpf_skip（NEWROOT=%s）\n", NEWROOT);
+    static const struct { const char *cmdline; int on; } cl[] = {
+        {"", 0}, {"console=ttyS0 vm.bpf_skip=0\n", 0}, {"vm.bpf_skip=off", 0}, {"vm.bpf_skip=2", 0}, {"vm.bpf_skip=", 0},
+        {"xvm.bpf_skip=1", 0}, {"vm.bpf_skip_x=1", 0}, {"vm.vintf_kernel=0", 0},
+        {"a=1 vm.bpf_skip=1 b=2", 1}, {"vm.bpf_skip=on", 1}, {"vm.bpf_skip=true", 1}, {"vm.bpf_skip", 1}, {"vm.bpf_skip=0 vm.bpf_skip=1", 0},  /* 第一个为准，和 cmdline_get 的别的开关一样 */
+    };
+    unlink(CMDLINE_PATH);
+    CHECK(bpf_skip_on() == 0, "没有命令行应当是关");
+    for (size_t i = 0; i < sizeof cl / sizeof cl[0]; i++) {
+        FILE *f = fopen(CMDLINE_PATH, "w");
+        if (!f || fputs(cl[i].cmdline, f) < 0) { perror(CMDLINE_PATH); exit(2); }
+        fclose(f);
+        CHECK(bpf_skip_on() == cl[i].on, "命令行「%s」", cl[i].cmdline);
+    }
+    unlink(CMDLINE_PATH);
+
+    mkdir(NEWROOT "/system", 0755);
+    mkdir(NEWROOT "/system/etc", 0755);
+    mkdir(NEWROOT "/system/etc/init", 0755);
+    mkdir(NEWROOT "/system/etc/init/hw", 0755);
+    mkdir(NEWROOT "/debug_ramdisk", 0755);
+    static const char RC16[] = "on init\n    start console\n\non load-bpf-programs\n    exec_start bpfloader\n\non boot\n    start netd\n";
+    static const char RC14[] = "# exec_start 这里只是注释里提一句 bpfloader\n# exec_start bpfloader（注释里整句重复，不能被换）\non load_bpf_programs\n\texec_start bpfloader\n\nservice bpfloader /system/bin/bpfloader\n    oneshot\n";
+    FILE *f = fopen(NEWROOT "/system/etc/init/hw/init.rc", "w");
+    if (!f || fputs(RC16, f) < 0) { perror("init.rc"); exit(2); }
+    fclose(f);
+    f = fopen(NEWROOT "/system/etc/init/bpfloader.rc", "w");
+    if (!f || fputs(RC14, f) < 0) { perror("bpfloader.rc"); exit(2); }
+    fclose(f);
+
+    // 默认关：两个文件都不动
+    bpf_skip_rc();
+    char *a = slurp_root("/system/etc/init/hw/init.rc"), *b = slurp_root("/system/etc/init/bpfloader.rc");
+    CHECK(!strcmp(a, RC16) && !strcmp(b, RC14), "默认关时文件被改了");
+    free(a); free(b);
+
+    // 开：A16 的 init.rc 和 A14 的 bpfloader.rc 都换；缩进、前后文原样；服务定义不动
+    f = fopen(CMDLINE_PATH, "w");
+    if (!f || fputs("vm.bpf_skip=1\n", f) < 0) { perror(CMDLINE_PATH); exit(2); }
+    fclose(f);
+    bpf_skip_rc();
+    a = slurp_root("/system/etc/init/hw/init.rc");
+    b = slurp_root("/system/etc/init/bpfloader.rc");
+    CHECK(!strcmp(a, "on init\n    start console\n\non load-bpf-programs\n    setprop bpf.progs_loaded 1\n\non boot\n    start netd\n"),
+          "A16 写法换错了：%s", a);
+    CHECK(!strstr(b, "\texec_start bpfloader") && strstr(b, "\tsetprop bpf.progs_loaded 1\n") &&
+          strstr(b, "service bpfloader /system/bin/bpfloader\n    oneshot\n") && strstr(b, "# exec_start 这里只是注释里提一句 bpfloader") && strstr(b, "# exec_start bpfloader（注释里整句重复，不能被换）"),
+          "A14 写法换错了：%s", b);
+    free(a); free(b);
+
+    // 再来一次：原文已经没了，不改、不崩（日志里说没有跳过）
+    bpf_skip_rc();
+    a = slurp_root("/system/etc/init/hw/init.rc");
+    CHECK(count(a, "setprop bpf.progs_loaded 1") == 1 && count(a, "exec_start") == 0, "重复调用后内容不对：%s", a);
+    free(a);
+    unlink(CMDLINE_PATH);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) { fprintf(stderr, "用法：%s <输入目录> <输出目录> [假 NEWROOT]\n", argv[0]); return 2; }
     test_manifest(argv[1], argv[2]);
     test_matrix(argv[1], argv[2]);
-    if (argc == 4) { test_glue(); test_usb(argv[2]); }
+    if (argc == 4) { test_glue(); test_usb(argv[2]); test_bpf_skip(); }
     printf(fails ? "\n失败 %d 项\n" : "\n全部通过\n", fails);
     return fails ? 1 : 0;
 }

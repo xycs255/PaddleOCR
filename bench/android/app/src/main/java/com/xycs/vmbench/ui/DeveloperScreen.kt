@@ -65,8 +65,49 @@ private fun BootSection(changed: () -> Unit) {
           }
         }
       })
+    ToggleRow("GSI 应急：跳过 bpf 加载（只管下一次开机）", "不是修复：下次开机让 vinit 把 init 里的 exec_start bpfloader 换成直接放行（vm.bpf_skip=1），GSI 不再因 bpfloader 失败而重启，但没有 bpf 程序，联网多半不可用。对所有虚拟机生效（包括安卓 14），所以开机取走后自动关掉；默认关",
+      p.getBoolean("bpfSkip", false), { on ->
+        if (!on) {
+          p.edit().putBoolean("bpfSkip", false).apply()
+          changed()
+        } else {
+          AppState.confirm("打开「跳过 bpf 加载」？",
+            "这是 GSI（安卓 16）一直在约 27 秒处重启时的应急手段，不是修复：下次开机起，虚拟机的启动程序会让安卓跳过 bpfloader（负责把网络用的 bpf 程序装进内核）。" +
+              "这样安卓不会再因为它失败而整机重启，也许能走到桌面；但没有这些 bpf 程序，联网、流量统计多半用不了，系统服务还可能反复崩溃。" +
+              "只在更新内核补丁（0074）后日志里仍然是「bpfloader exit code：38」时才用；平时请保持关闭。它对所有虚拟机生效（安卓 14 的 bpfloader 也会被跳过），所以只管下一次开机，开机后这个开关会自动关掉；" +
+              "要让某一台 GSI 每次都跳过，在「附加内核参数」里写 vm.bpf_skip=1。需要先关机再开机才生效。", "开启") {
+            p.edit().putBoolean("bpfSkip", true).apply()
+            changed()
+          }
+        }
+      })
+    ToggleRow("fork 实验：spawn 自旋", "只在同址模式有效（安全模式下开了也没用）。spawn 握手两边在睡 futex 之前先自旋（cohost_spawn_spin=2000 微秒）。不改 fork 的行为，只改等待方式；多烧一点电，默认关。和下一项分开量：两个一起开时请求方和 spawner 可能抢同一个大核",
+      p.getBoolean("forkTune", false), { on ->
+        p.edit().putBoolean("forkTune", on).apply()
+        changed()
+      })
+    ToggleRow("fork 实验：spawner 绑大核", "只在同址模式有效。把宿主上做 clone 的 spawner 线程绑到最快的核（cohost_spawn_cpus=-1），borrower 会换回原来的掩码。不改 fork 的行为；默认关。先单独开，量过再和自旋一起试",
+      p.getBoolean("forkPin", false), { on ->
+        p.edit().putBoolean("forkPin", on).apply()
+        changed()
+      })
+    ToggleRow("fork 实验：宿主 mmap 批量", "只在同址模式有效。把连续物理页合成一次宿主 mmap（um_tlb_batch=1，减少 fork / exec 时的宿主调用）。还没在手机上验证过，默认关；开了之后先看 M0 的对比和 /proc/umlstat 的 tlb_mmaps 再决定留不留",
+      p.getBoolean("tlbBatch", false), { on ->
+        if (!on) {
+          p.edit().putBoolean("tlbBatch", false).apply()
+          changed()
+        } else {
+          AppState.confirm("打开「宿主 mmap 批量」？",
+            "这是一个性能实验：同址模式给新进程 / 新程序同步内存映射时，把物理上连续的页合成一次宿主 mmap，预期 fork / exec 更快。" +
+              "它改的是内存映射同步这条最敏感的路径，没有在手机上跑过；万一出问题表现会是进程读到旧数据或崩溃。" +
+              "下次开机才生效，随时可以在这里关掉；平时请保持关闭。", "开启") {
+            p.edit().putBoolean("tlbBatch", true).apply()
+            changed()
+          }
+        }
+      })
     ListRow("附加内核参数", value = e.extraArgs().ifEmpty { "无" }, chevron = true, divider = false, onClick = {
-      AppState.ask("附加内核参数", e.extraArgs(), "比如 loglevel=7", "下次开机加在内核命令行后面；里面写了的参数比运行模式优先（例如写了 cohost= 就按它的）") {
+      AppState.ask("附加内核参数", e.extraArgs(), "比如 loglevel=7", "下次开机加在内核命令行后面；里面写了的参数比运行模式优先（例如写了 cohost= 就按它的）。GSI 的 bpf 补丁 0074 默认开着，想关写 um_bpf_jited_len=0；fork 实验的值也能直接写 cohost_spawn_spin=… 等") {
         p.edit().putString("extraArgs", it.trim()).apply()
         changed()
       }

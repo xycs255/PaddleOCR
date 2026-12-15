@@ -5,6 +5,7 @@
 #   build.sh bionic   手机版（NDK + bionic 静态链接）            → ../.work/linux-android-bionic
 #   KSU=lkm build.sh …  内核开模块支持（linux-android-<flavor>-lkm），各家 KernelSU 编成 kernelsu.ko（ksu-<flavor>/）；
 #                       KSU=0 不要 KernelSU；默认 KSU=1 是编进内核
+#   VMAP_STACK=0 build.sh …  实验：内核栈不走 vmalloc（novmap.config），产物带 -novmap 后缀；默认不开，见 android/docs/gsi-and-fork-plan.md
 #   build.sh test     云端测试版：glibc + cloud-test.config（单核、时间旅行）→ ../.work/linux-android-test
 #
 # 源码和补丁与 bench/uml/build.sh 共用（同一个钉住的提交、同一组 patches/*.patch）。
@@ -56,6 +57,12 @@ case "${KSU:-1}" in
   lkm) frags="$frags $HERE/ksu/lkm.config $HERE/kp/kp.config" ;;   # 编成 kernelsu.ko；内核带 KernelPatch
 esac
 sfx=""; [ "${KSU:-1}" = lkm ] && sfx=-lkm
+# 实验（默认不开，默认构建一个字节都不变）：VMAP_STACK=0 把内核栈从 vmalloc 挪回直接映射，见 novmap.config。
+# 编译时选项（内核命令行改不了）；产物、构建目录都带 -novmap，不会盖掉正常内核
+if [ "${VMAP_STACK:-1}" = 0 ]; then
+  frags="$frags $HERE/novmap.config"
+  sfx="$sfx-novmap"
+fi
 B="${UML_WORK:-$UML/.work}/android-$flavor$sfx"
 # 内核版本号：7.2.99-rc4-android14-vm。
 #   SUBLEVEL 99：KernelSU 的 ksud「直接安装」先查内核是不是 GKI（版本号第三段 > 5，或 5.10+），
@@ -73,6 +80,9 @@ kmake olddefconfig >/dev/null
 
 # 片段里要的选项，olddefconfig 之后还在不在（依赖不满足会被悄悄丢掉）
 missing=0
+if [ "${VMAP_STACK:-1}" = 0 ] && ! grep -qx '# CONFIG_VMAP_STACK is not set' "$B/.config"; then
+  echo "未生效：# CONFIG_VMAP_STACK is not set"; missing=1
+fi
 while IFS= read -r line; do
   case "$line" in CONFIG_*=*) ;; *) continue ;; esac
   grep -qxF "$line" "$B/.config" || { echo "未生效：$line"; missing=1; }
@@ -84,7 +94,8 @@ kmake -j"$(nproc)"
 ls -l "$OUT/linux-android-$flavor$sfx"
 # LKM：各家 KernelSU 的 kernelsu.ko（树外模块，见 ksu/family.sh）→ ../.work/ksu-<flavor>/kernelsu-<家族>.ko
 if [ "${KSU:-1}" = lkm ]; then
-  mkdir -p "$OUT/ksu-$flavor"
+  KSUD="ksu-$flavor"; [ "${VMAP_STACK:-1}" = 0 ] && KSUD="$KSUD-novmap"   # -novmap 的模块是按 -novmap 内核的配置编的，不能放进默认目录
+  mkdir -p "$OUT/$KSUD"
   # Nova 的 preinit（init 第二阶段之前跑模块的 preinit 动作）要编一个客户机用户态小程序，
   # 它按 $B/usr/include 的内核头文件编；UML 不能 headers_install，客户机是 arm64，就按 arm64 导出同一份源码的头文件
   if [ ! -f "$B/usr/include/linux/unistd.h" ]; then
@@ -95,14 +106,17 @@ if [ "${KSU:-1}" = lkm ]; then
     find "$B/usr/include" -name '.*' -type f -delete
   fi
   for fam in ${KSU_FAMILIES:-official nova}; do
-    "$HERE/ksu/family.sh" "$fam" "$SRC" "$B" "${UML_WORK:-$UML/.work}" "$OUT/ksu-$flavor/kernelsu-$fam.ko" \
+    "$HERE/ksu/family.sh" "$fam" "$SRC" "$B" "${UML_WORK:-$UML/.work}" "$OUT/$KSUD/kernelsu-$fam.ko" \
       ARCH=um SUBARCH=arm64 LLVM="$llvm" CLANG_TARGET_FLAGS_arm64="$triple" "$STUB" "${VER[@]}" -j"$(nproc)"
-    "$strip" --strip-debug "$OUT/ksu-$flavor/kernelsu-$fam.ko"
+    "$strip" --strip-debug "$OUT/$KSUD/kernelsu-$fam.ko"
   done
-  ls -l "$OUT/ksu-$flavor"
+  ls -l "$OUT/$KSUD"
   # 静态检查（补丁 0073）：每个 kernelsu-*.ko 的每条重定位，在内核给模块的地址上放得下（不启动任何东西）；
   # 放不下就是手机上的 "overflow in relocation type 275"，宁可编译时就失败
   if [ "$flavor" = bionic ]; then
-    "$HERE/check-module-reloc.sh" --layout both --ko "$(ls "$OUT"/ksu-bionic/kernelsu-*.ko | tr '\n' ' ')" --kpm ""
+    # 检查器默认看 android-bionic-lkm（默认内核）的 System.map；-novmap 等别的构建目录要明说，不然这次 PASS 查的是另一个内核
+    chk=(--layout both --ko "$(ls "$OUT/$KSUD"/kernelsu-*.ko | tr '\n' ' ')" --kpm "")
+    [ "$B" != "${UML_WORK:-$UML/.work}/android-bionic-lkm" ] && chk+=(--map "$B/System.map" --image "$B/linux")
+    "$HERE/check-module-reloc.sh" "${chk[@]}"
   fi
 fi

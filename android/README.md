@@ -338,6 +338,8 @@ UI 里的提示（v120）：`RootScreen` 在「管理器已装但 KernelSU 没�
 | cgroup v1 的 memory、cpuset 控制器 | 已修（`MEMCG_V1`、`SMP` + `CPUSETS`） |
 | servicemanager、logd、vold、keystore2，/data 挂载 | ✅ |
 | bpfloader：UML 没有 BPF JIT，缺 `bpf_jit_enable`，init 直接重启 | 已修（补丁 0003；程序走解释器） |
+| bpfloader（安卓 16 GSI）：netbpfload 要求 `jited_prog_len` 非 0，失败后 init 约 27 秒处反复重启 | v121 补丁 0074 + 诊断 + 应急开关，**待手机验证**（见文末 v121） |
+| 同址 fork 慢（创建进程 7.27 ms，cohost spawn 平均 4.43 ms） | v121：补丁 0075 拆分仪器 + 0076 自旋 / 绑核 + 0077 批量映射（后两项默认关，内核命令行开关），**待手机验证**（见文末 v121 fork） |
 | apexd：/data 里的 APEX（含 ART）要 dm-verity | 已加 `BLK_DEV_DM`、`DM_VERITY`；云端模拟太慢，用 `vm.prop.apexd.config.dm_create.timeout` 放宽 |
 | 32 个 APEX 全部激活（云端模拟要放宽 dm 超时） | ✅ |
 | netd（按 android-base 补齐 netfilter） | ✅ 能起来；云端因模拟太慢超时 |
@@ -842,3 +844,42 @@ SIGPIPE、文件读写、gzip、真的程序 exec 和段错误退出码、挂 /p
 - `cohost_test:   | busybox sh: 31 checks, 0 failed` 和下一行 `test suite exited 0 after … ms (ok)`（手机上应该几秒）；
   有没过的项会在前面打一行 `FAIL 名字: want [...] got [...]`；
 - `C1.8b: … forked children …` 末尾 `0 lost (ok)`，`exit 42 (ok)`，开到桌面正常。
+
+### v121：GSI（安卓 16）约 27 秒处反复重启——诊断、补丁 0074、应急开关（只编译，没开过机）
+
+v120 手机日志：导入的安卓 16 GSI 在约 27 秒处整机重启，到不了 zygote。链条（推断，细节和置信度见 `docs/gsi-and-fork-plan.md`）：
+init 的 `exec_start bpfloader` 跑 netbpfload → `loadAllObjects()` 失败（最可能：安卓 16 的 `validateProg()` 看到 `jited_prog_len == 0`，UML 只有解释器）→
+`sleep(20)` 后退出码 38 → `bpfloader` 服务带 `reboot_on_failure` → init 重启整机 → 补丁 0015 以状态 99 退出 → App 重拉虚拟机。**这次没有在云端开机验证任何一条**，
+下面三项都是「手机上看日志确认」。
+
+1. **诊断（不改行为）**：诊断摘要多一节「bpf 加载」（`LogDigest.Bpf`）：收 `NetBpfLoad / LibBpfLoader / bpfloader / Kernel eBPF JIT / CRITICAL FAILURE /
+   reboot_on_failure / bpfloader-failed / sys.powerctl / bpf.progs_loaded` 的行（内核控制台里 init 写 `/dev/kmsg` 的行，所以反复重启、到不了开机完成也有），
+   单独一行 `bpfloader exit code：38 ×N`（连同「38 = loadAllObjects 失败」的说明和 init 等了几秒）、`根因线索`（Kernel eBPF JIT failure ×N 和第一个路径）、
+   `init 因 bpfloader 重启：是 / 没看到`、`bpf 加载成功的迹象`、应急开关状态，后面是头 5 行和最后 8 行原文。开机完成后的自动诊断（`VmEngine.autoDiagnose`）也多抓 dmesg 里这些行和 `bpf.progs_loaded` / `init.svc.bpfloader`。
+2. **内核补丁 0074**（`bench/uml/patches/0074-um-bpf-report-nonzero-jited-len-without-jit.patch`）：`bpf_prog_get_info_by_fd()` 在「复制 JIT 镜像」的块**之后**，
+   对没有 JIT 的程序（`!prog->jited`）把 `jited_prog_len` 报成 `bpf_prog_insn_size(prog)`；`prog->jited` / `bpf_func` / 解释器 / `bpf_jit_free` 都不碰，也不导出任何镜像字节。
+   守卫 `CONFIG_UML && !CONFIG_BPF_JIT`。**运行时开关**：内核参数 `um_bpf_jited_len=0` 关掉（默认 1），客户机里也可 `echo 0 > /sys/module/kernel/parameters/um_bpf_jited_len`。
+   默认开的理由：只有安卓 16 的 netbpfload 看这个数，安卓 14 的 `/system/bin/bpfloader` 里没有 `jited_prog_len`（只有两个 sysctl 路径字符串），开机路径不变；不开则 GSI 必然重启。
+3. **应急开关 `vm.bpf_skip=1`（默认关，不是修复，不会自动打开）**：vinit 把 init 的 rc 里 `exec_start bpfloader` 换成 `setprop bpf.progs_loaded 1`（A16 在 `init.rc`，A14 在 `bpfloader.rc`，两个都试；
+   找不到只记日志「没有跳过」）。开发者选项 → 开机参数 →「GSI 应急：跳过 bpf 加载」（带确认框，只管下一次开机、开机后自动关掉，因为它对所有虚拟机生效）；也可在「附加内核参数」里写 `vm.bpf_skip=1`（写 `vm.bpf_skip=0` 压过开关）。
+   代价：没有 bpf map / prog，联网多半不可用、system_server 可能反复崩溃。只在装了 0074、日志里仍是 `bpfloader exit code：38` 且**没有** `Kernel eBPF JIT failure` 时才用。
+
+**请你这样测（手机）**：先把「GSI 应急」保持关，开 GSI，开机失败后复制诊断摘要，看「bpf 加载」一节：
+- `Kernel eBPF JIT failure` 没了、`bpfloader exit code：0`、有 `Loaded total objects took N ms` / `bpf.progs_loaded=1`、没有 27 秒重启 → 0074 起作用，再看后面还卡在哪（zygote / system_server）；
+- 仍是 `38` 且有 `Kernel eBPF JIT failure` → 0074 没生效（内核没更新？附加内核参数里有 `um_bpf_jited_len=0`？这一节会标出来）；
+- 仍是 `38` 但没有 JIT 的行 → 失败原因是别的（verifier / BTF / kfunc，看相关行里的 `BPF_PROG_LOAD`、`LibBpfLoader`），这时才试「GSI 应急」；
+- 手机上要对照原版 Android 14 能照常开机（0074 不能改变它）。
+
+### v121 fork：把 cohost 一次 spawn 的 4.43 ms 拆开量、再加三个默认关的小开关（只编译，没开过机）
+
+v120 手机：创建进程 7.27 ms（原生 289 us），`/proc/umlstat` 里 cohost 每次 spawn 平均等 4.43 ms（最大 28.8 ms），但分不出是宿主 clone 内核进程、冷唤醒还是新进程自己的起步。细节和判据在 `docs/gsi-and-fork-plan.md` 第 7 节。
+
+1. **补丁 0075（只加仪器）**：`/proc/cohost` / `/proc/umlstat` 把一次 spawn 拆成 抢锁 / 叫醒 spawner / 宿主 clone / ack 叫醒 / clone→起跑 / borrower 初始化 / 入口准备 / 首次同步，
+   各给合计和最大；再加内核进程宿主 VMA 数和页表（`kproc`）、宿主 mmap 次数（`tlb_mmaps`）。vmperf 在 fork 两项前后读它们，诊断摘要 `==M0 对比==` 里多一块「同址 fork 拆分」。
+2. **补丁 0076（默认关）**：`cohost_spawn_spin=<us>` spawn 握手两边先自旋再睡 futex；`cohost_spawn_cpus=<掩码>|-1` 只把 spawner 线程绑到最快的核。
+3. **补丁 0077（默认关）**：`um_tlb_batch=1` 同址用户 mm 里物理连续的页合成一次宿主 mmap（逐页清标记的顺序没变，证明见文档）。
+4. **构建选项（没打开）**：`VMAP_STACK=0 build.sh …` 编一个不用 vmalloc 内核栈的内核（`-novmap` 后缀），默认构建不变。
+5. **App**：开发者选项 → 开机参数 → 「fork 实验：spawn 自旋」「fork 实验：spawner 绑大核」（两个分开开）「fork 实验：宿主 mmap 批量」，默认关，补的就是上面的内核参数（附加内核参数里写同 key 的优先）。审查后的修正（补丁 0078、一次性的 GSI 应急开关等）见 docs/gsi-and-fork-plan.md 第 8 节。
+6. **没做**：模板 borrower / 进程池，只写了设计和风险（`docs/cohost-fork-pool.md`）。
+
+**请你这样测（手机）**：全关先开机跑一次 M0，看摘要里「同址 fork 拆分」哪一段最大，再按文档的决策表挑开关；每个设置至少三次开机，数字每次差 15–25%。

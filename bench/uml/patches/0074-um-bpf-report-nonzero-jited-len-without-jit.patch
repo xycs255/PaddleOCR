@@ -1,0 +1,82 @@
+Subject: [PATCH] um: report a non-zero jited_prog_len without a JIT, so Android 16 netbpfload accepts the interpreter
+
+UML has no eBPF JIT (HAVE_EBPF_JIT is an architecture option, UML has none), so
+every program runs in the interpreter and BPF_OBJ_GET_INFO_BY_FD reports
+jited_prog_len == 0. Android 16 QPR2 (api 25Q2 and later) netbpfload, in
+validateProg() after each program is loaded and pinned, takes jited_prog_len == 0
+as "this kernel has no eBPF JIT" and fails the whole load with -ENOTSUP:
+
+    NetBpfLoad: Kernel eBPF JIT failure for /sys/fs/bpf/...
+    NetBpfLoad: === CRITICAL FAILURE LOADING BPF PROGRAMS ===
+    sleep(20); return 38;
+
+The service is "reboot_on_failure reboot,bpfloader-failed", so init reboots the
+virtual phone about 27 s into the boot, over and over (v120 on a GSI of that
+generation). Android 14 and 15 do not have the check; patch 0003 (the two
+bpf_jit_* sysctls) is all they needed.
+
+The check only asks whether the length is non-zero. It never reads the JIT image
+back. So in bpf_prog_get_info_by_fd(), after the block that copies the JIT image
+out (so that block still sees 0 and exports nothing: no buffer is ever filled
+with the interpreter entry point's bytes), a program that is not JITed
+(!prog->jited) is reported with bpf_prog_insn_size(prog) as jited_prog_len.
+
+What this does not touch: prog->jited, prog->jited_len, prog->bpf_func (the
+interpreter runs exactly as before), bpf_jit_free() and the free paths (a
+"fake JIT" that sets prog->jited would send bpf_func to bpf_jit_free() as an
+image), jited_ksyms / jited_func_lens, the !bpf_capable() branch (it still
+zeroes the field for unprivileged callers). Only the number a privileged
+BPF_OBJ_GET_INFO_BY_FD caller reads changes; bpftool-style dumps would see a
+length with no image behind it, on UML only.
+
+Android 14's /system/bin/bpfloader has no jited_prog_len anywhere in it (only the
+two sysctl path strings), so nothing changes for the A14 path that boots today.
+
+Run-time switch, no rebuild: kernel command line um_bpf_jited_len=0 (default 1)
+or, in the running guest, echo 0 > /sys/module/kernel/parameters/um_bpf_jited_len.
+The App passes it through "附加内核参数".
+
+diff --git a/kernel/bpf/syscall.c b/kernel/bpf/syscall.c
+index 6db306d23..560e7021f 100644
+--- a/kernel/bpf/syscall.c
++++ b/kernel/bpf/syscall.c
+@@ -5151,6 +5151,12 @@ static int set_info_rec_size(struct bpf_prog_info *info)
+ 	return 0;
+ }
+ 
++#if defined(CONFIG_UML) && !defined(CONFIG_BPF_JIT)
++/* um_bpf_jited_len=0|1 (default 1): see bpf_prog_get_info_by_fd() */
++static bool um_bpf_jited_len = true;
++core_param(um_bpf_jited_len, um_bpf_jited_len, bool, 0644);
++#endif
++
+ static int bpf_prog_get_info_by_fd(struct file *file,
+ 				   struct bpf_prog *prog,
+ 				   const union bpf_attr *attr,
+@@ -5302,6 +5308,26 @@ static int bpf_prog_get_info_by_fd(struct file *file,
+ 		}
+ 	}
+ 
++#if defined(CONFIG_UML) && !defined(CONFIG_BPF_JIT)
++	/*
++	 * UML has no eBPF JIT, so the interpreter runs every program and
++	 * jited_prog_len is 0. Android 16 (25Q2+) netbpfload takes that as
++	 * "the kernel has no JIT" and refuses to load anything (-ENOTSUP, then
++	 * sleep(20) and exit 38), after which init reboots the system.
++	 *
++	 * It only looks at whether the length is non-zero; it never reads the
++	 * instructions back. So report a non-zero length, and do it HERE, after
++	 * the image copy above, so no buffer is ever filled with the interpreter
++	 * entry point's bytes and prog->jited / bpf_func / bpf_jit_free() are not
++	 * touched. jited_ksyms / jited_func_lens above are left as they are.
++	 *
++	 * um_bpf_jited_len=0 on the kernel command line (or the same file under
++	 * /sys/module/kernel/parameters) puts the honest 0 back.
++	 */
++	if (um_bpf_jited_len && !info.jited_prog_len && !prog->jited)
++		info.jited_prog_len = bpf_prog_insn_size(prog);
++#endif
++
+ 	ulen = info.nr_jited_ksyms;
+ 	info.nr_jited_ksyms = prog->aux->func_cnt ? : 1;
+ 	if (ulen) {

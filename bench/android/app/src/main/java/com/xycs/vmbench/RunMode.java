@@ -36,6 +36,81 @@ final class RunMode {
     }
   }
 
+  /** GSI 应急开关传给 vinit 的内核参数（vinit.c 的 bpf_skip_on：1 / on / true 或只写 key 为开，其余为关） */
+  static final String BPF_SKIP_ARG = "vm.bpf_skip=1";
+
+  /**
+   * 开发者选项「GSI 应急：跳过 bpf 加载」：选项开着就补 vm.bpf_skip=1（vinit 把 init.rc 里的 exec_start bpfloader 换成 setprop bpf.progs_loaded 1）。
+   * 不是修复，默认关，也不会自动打开。cmd 或附加内核参数里已经写了 vm.bpf_skip 的就不补（附加参数优先：写 vm.bpf_skip=0 就是关）。
+   * 返回补了没有。
+   */
+  static boolean injectBpfSkip(boolean on, List<String> cmd, List<String> extra) {
+    if (!on || hasKey(cmd, "vm.bpf_skip") || hasKey(extra, "vm.bpf_skip")) return false;
+    cmd.add(BPF_SKIP_ARG);
+    return true;
+  }
+
+  /** 最终命令行里 vinit 会不会跳过 bpfloader：和 vinit.c 的 bpf_skip_on 一致，取第一个 vm.bpf_skip（1 / on / true 或不带 = 为开） */
+  static boolean bpfSkipOn(List<String> cmd) {
+    for (String a : cmd) {
+      if (!"vm.bpf_skip".equals(argKey(a))) continue;
+      int i = a.indexOf('=');
+      if (i < 0) return true;
+      String v = a.substring(i + 1);
+      return v.equals("1") || v.equals("on") || v.equals("true");
+    }
+    return false;
+  }
+
+  /**
+   * v121 fork 实验开关传给内核的参数（补丁 0076 / 0077，都是内核命令行，不用重编；默认关）：
+   * cohost_spawn_spin=<us>：spawn 握手两边在睡 futex 之前先自旋这么久；cohost_spawn_cpus=-1：spawner 线程绑到最大频率的核；
+   * um_tlb_batch=1：同址 mm 的连续物理页合成一次宿主 mmap。
+   */
+  // 两个分开：审查指出 spawner 钉到大核时，请求方（也在大核上）自旋会和它抢同一个核，两个一起开未必好；各自开，各自量
+  static final List<String> FORK_SPIN_ARGS = Arrays.asList("cohost_spawn_spin=2000");
+  static final List<String> FORK_PIN_ARGS = Arrays.asList("cohost_spawn_cpus=-1");
+  static final List<String> TLB_BATCH_ARGS = Arrays.asList("um_tlb_batch=1");
+
+  /**
+   * 开发者选项里的 fork 实验开关：开着就把 args 里 cmd 和附加内核参数都没写的 key 补上（附加参数优先：
+   * 写 cohost_spawn_spin=0 就是关）。返回补了几个。
+   */
+  static int injectKnobs(boolean on, List<String> args, List<String> cmd, List<String> extra) {
+    if (!on) return 0;
+    int n = 0;
+    for (String a : args) {
+      String k = argKey(a);
+      if (hasKey(cmd, k) || hasKey(extra, k)) continue;
+      cmd.add(a);
+      n++;
+    }
+    return n;
+  }
+
+  /** key 在最终命令行里的值（第一个）；没写返回 null，只写 key 返回 "" */
+  static String knobValue(List<String> cmd, String key) {
+    for (String a : cmd) {
+      if (!key.equals(argKey(a))) continue;
+      int i = a.indexOf('=');
+      return i < 0 ? "" : a.substring(i + 1);
+    }
+    return null;
+  }
+
+  /** 日志里写的一行：最终命令行里哪些 fork 实验开关是开着的（值不是 0）；都没开返回 null */
+  static String forkTuneNote(List<String> cmd) {
+    StringBuilder sb = new StringBuilder();
+    String[] keys = {"cohost_spawn_spin", "cohost_spawn_cpus", "um_tlb_batch"};
+    for (String k : keys) {
+      String v = knobValue(cmd, k);
+      if (v == null || v.isEmpty() || v.equals("0")) continue;
+      if (sb.length() > 0) sb.append(' ');
+      sb.append(k).append('=').append(v);
+    }
+    return sb.length() == 0 ? null : sb.toString();
+  }
+
   /** 最后一个 cohost= 的值；没有就是 null */
   static String policy(List<String> cmd) {
     String p = null;
