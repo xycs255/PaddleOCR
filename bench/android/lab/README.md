@@ -98,8 +98,7 @@ Android 侧攻击面检查：`tools/check-labapp-surface.sh`（L1–L16，`check
 - 真 GitHub：`git/ref` 与目录是否带 ETag、304 是否不扣限额、创建已存在文件返回 422 还是 409、按提交 sha 读 contents 刚提交时是否 404、细粒度令牌调 `GET /user/repos` 的行为；
 - 无头开机（`vm.boot` 在息屏下能否到 `boot_completed`）、`gpu.*` 后台起 Activity、各处理器对真 `VmEngine` 时序的假设（只对假引擎测过）、空闲耗电。
 
-**已知不一致（需要二选一修一边）**：App 的 `LabSettings.defaults()` 分支名是 `lab-cmd` / `lab-res`，而 `tools/vmlab.py`（`init` 与所有读写）写死 `cmd` / `res`。
-现在靠用户在页面「分支 → 高级」里改成 `cmd` / `res` 对齐（见 `android/docs/remote-lab.md` 4.4）。
+分支名：v124 起 App 默认值与 `tools/vmlab.py` 一致，都是 `cmd` / `res`（v123 的默认值曾是 `lab-cmd` / `lab-res`，已改）。
 
 真机首测清单见 `android/docs/remote-lab.md` 第 10 节。
 

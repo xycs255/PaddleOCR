@@ -36,7 +36,7 @@ public final class LabSettings {
   }
 
   public static LabSettings defaults() {
-    return new LabSettings("", "", "lab-cmd", "lab-res", "k1", false, false, false, false);
+    return new LabSettings("", "", "cmd", "res", "k1", false, false, false, false);
   }
 
   public LabSettings withRepo(String owner, String repo) {

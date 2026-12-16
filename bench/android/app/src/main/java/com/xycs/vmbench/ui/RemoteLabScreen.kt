@@ -187,10 +187,10 @@ private fun LabChannelSection(
     )
     if (advanced) {
       ListRow("命令分支", "云端助手往这里写命令", value = s.cmdBranch, chevron = true, enabled = !live, onClick = {
-        AppState.ask("命令分支", s.cmdBranch, "lab-cmd") { v -> save(s.withBranches(v.trim(), s.resBranch).also { checkBranches(it) }) }
+        AppState.ask("命令分支", s.cmdBranch, "cmd") { v -> save(s.withBranches(v.trim(), s.resBranch).also { checkBranches(it) }) }
       })
       ListRow("结果分支", "手机把结果写到这里", value = s.resBranch, chevron = true, enabled = !live, onClick = {
-        AppState.ask("结果分支", s.resBranch, "lab-res") { v -> save(s.withBranches(s.cmdBranch, v.trim()).also { checkBranches(it) }) }
+        AppState.ask("结果分支", s.resBranch, "res") { v -> save(s.withBranches(s.cmdBranch, v.trim()).also { checkBranches(it) }) }
       })
     }
     ListRow("清除令牌", danger = true, enabled = info.tokenSet && !live, onClick = { confirmClearToken() })
