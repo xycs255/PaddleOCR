@@ -19,17 +19,19 @@ NDK="${NDK:-${ANDROID_HOME:-/opt/android-sdk}/ndk/30.0.16248370}"
 NB="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 mkdir -p "$APP/jniLibs/arm64-v8a" "$APP/assets" "$HERE/.work"
 
+# VMAP_STACK=0 bash build-app.sh：打包 -novmap 内核（实验，默认不设，行为不变）
+VSFX=""; [ "${VMAP_STACK:-1}" = 0 ] && VSFX=-novmap
 # 内核开模块支持，KernelSU 用 LKM（管理器修补 init_boot，App 当 bootloader）
 KSU=lkm "$HERE/kernel/build.sh" bionic
 # 手机上内核是 App 的子进程，带着 App 的 seccomp 过滤器：白名单外的宿主系统调用一发就是 SIGSYS（v90 的 kcmp）。
 # 编完先查一遍，不过就不打包（Kfix，见 tools/check-host-syscalls.sh）
-"$HERE/tools/check-host-syscalls.sh" "$HERE/../bench/uml/.work/android-bionic-lkm"
-cp "$HERE/.work/linux-android-bionic-lkm" "$APP/jniLibs/arm64-v8a/libumlandroid.so"
+"$HERE/tools/check-host-syscalls.sh" "$HERE/../bench/uml/.work/android-bionic-lkm$VSFX"
+cp "$HERE/.work/linux-android-bionic-lkm$VSFX" "$APP/jniLibs/arm64-v8a/libumlandroid.so"
 # stub 程序的副本：内核默认把它写进 memfd 再 exec，有的手机系统拒绝 exec memfd（日志里「stub is gone」），
 # App 就用 stub_exe=<原生库目录>/libstubexe.so 让内核直接从文件 exec（和内核里嵌的是同一个文件）
-cp "$HERE/../bench/uml/.work/android-bionic-lkm/arch/um/kernel/skas/stub_exe" "$APP/jniLibs/arm64-v8a/libstubexe.so"
+cp "$HERE/../bench/uml/.work/android-bionic-lkm$VSFX/arch/um/kernel/skas/stub_exe" "$APP/jniLibs/arm64-v8a/libstubexe.so"
 rm -rf "$APP/assets/ksu" && mkdir -p "$APP/assets/ksu"
-cp "$HERE/.work/ksu-bionic/"kernelsu-*.ko "$APP/assets/ksu/"
+cp "$HERE/.work/ksu-bionic$VSFX/"kernelsu-*.ko "$APP/assets/ksu/"
 "$HERE/kernel/ksu/build-ksuinit.sh" "$APP/assets/ksu"
 # KernelPatch 自带的示例 KPM（和内核里的 KP 同一个提交，见 kernel/kp/build-blob.sh），给 SukiSU 管理器试加载
 "$HERE/kernel/kp/build-demos.sh" "$APP/assets/ksu"
