@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 明文 HTTP 一律禁止，只信系统证书（把 targetSdk 28+ 的默认写成可检查的声明）。不做证书固定：GitHub 换证书会把通道弄断。 -->
+<network-security-config>
+  <base-config cleartextTrafficPermitted="false">
+    <trust-anchors>
+      <certificates src="system" />
+    </trust-anchors>
+  </base-config>
+</network-security-config>

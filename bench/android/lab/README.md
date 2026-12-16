@@ -6,9 +6,9 @@
 
 通道很简单：仓库里两个分支，`cmd` 只有云端写（`v1/queue/<id>.json`，命令带 HMAC 签名），`res` 只有手机写
 （`v1/status.json`、`v1/claims/`、`v1/results/<id>.json` + `<id>.digest.txt`，结果同样签名）。令牌无法限定到分支，
-所以**安全靠 HMAC + 白名单 + 会话开关**，不靠分支。完整设计见 SPEC（`SPEC.md`，设计阶段产物，不在仓库里）。
+所以**安全靠 HMAC + 白名单 + 会话开关**，不靠分支。完整设计见 `android/docs/remote-lab-spec.md`（设计阶段的最终规格，部分细节已被实现取代），用户使用说明见 `android/docs/remote-lab.md`。
 
-本目录是 SPEC §4 **第 1–7 步**：全部是纯 JDK（不引用任何 Android 类、不依赖第三方库）+ 纯标准库 Python，
+本目录是 SPEC §4 **第 1–7 步**（第 8–16 步在 App 模块里，见下面「已完成与未完成」）：全部是纯 JDK（不引用任何 Android 类、不依赖第三方库）+ 纯标准库 Python，
 用普通 `javac` / `java` / `python3` / `git` 就能编译和跑；**不碰** `bench/android/app`、`bench/native`，不跑 gradle、不开机、不需要手机和网络。
 
 ## 目录
@@ -38,6 +38,7 @@ bench/android/lab/
       lab_gen_vectors.py / lab_difffuzz.py / lab_check_xlang.py   向量生成、Python 端差分模糊、Java 产物核对
       lab_check_gitrepo.py           第 7 步事后核对：直接读裸仓库，独立验每个结果
       check-lab-surface.sh           攻击面静态检查（src 里不许出现引擎类、su、第二处 HTTP、DELETE、动态加载等）
+      check-labapp-surface.sh        Android 侧（app 模块 labapp 包 + 清单 + 界面 lab 文件）的攻击面检查 L1..L16：进程边界、su/网络/日志/前台服务的落点、组件不导出等；check-lab.sh 的 2d/2e 步调用它并在副本里植入违规自检
 ```
 
 ## 怎么跑
@@ -71,23 +72,38 @@ LAB_REDACT_N=600 LAB_REDACT_SEED=7 bash bench/android/lab/check-lab.sh      # �
 
 ## 已完成与未完成
 
-已完成（SPEC §4 第 1–7 步）：共享规格与向量、严格 JSON/规范化/HMAC 与差分模糊测试、动作白名单与校验链、重放账本与会话、
-脱敏与结果信封、GitHub 通道与假 GitHub、执行器与端到端、**跨语言端到端（本步）**。
+SPEC §4 第 1–7 步（本目录，纯 JDK + 标准库 Python）：共享规格与向量、严格 JSON/规范化/HMAC 与差分模糊测试、动作白名单与校验链、重放账本与会话、
+脱敏与结果信封、GitHub 通道与假 GitHub、执行器与端到端、跨语言端到端。
 
-**没做的（第 8–16 步，都要手机 / App 集成，且要等 v120 合入主工程后才能动 `bench/android/app`）**：
+**第 8–16 步现在也有了（都在 App 模块，不在本目录；核心仍然是纯 JDK，被 `app/build.gradle.kts` 里的 `sourceSets.main { java.srcDir("../lab/src") }` 编进 App）**：
 
-- 8：主工程第一次改动——`HostFacts.phantomLimitOff()`、`bootTag()`、`perfPlanActive()`，`LabBridge`、`InProcessEngineLink`、`EngineCommandService`、
-  「远程实验室」页的本机试跑，清单 `allowBackup=false` + `dataExtractionRules` + `networkSecurityConfig`。
-- 9：`:lab` 进程的前台服务 `LabService`、`MessengerEngineLink`、常驻通知与「立即关闭」、会话到期。
-- 10：`KeystoreSecretStore`（令牌 AES-GCM、K 导入 Keystore）、令牌/K 输入页、`FLAG_SECURE`。
-- 11：`GithubChannel` 接入 `LabService`，真仓库往返（含验证 304 不扣限额）。
-- 12–14：T0 / T1 / T2 动作接到真引擎，文本回传开关与预览页，前台判断，无头开机验证。
-- 15：TR root 只读（`RootProbe` 常量命令表）。
-- 16：`/security-review`、用户文档、一小时整会话演练与耗电实测。
+| 步 | 在哪里 |
+|---|---|
+| 8 引擎侧入口与桥 | `app/src/main/java/com/xycs/vmbench/labapp/engine/`：`LabBridge`、`EngineCommandService`（主进程）、`InProcessEngineLink`、`LocalRun`（本机试跑）、`PrefGuard`；`HostFacts.java`（`phantomLimitOff()` 的公开外观）；`VmEngine` 里的 `bootTag()` / `perfPlanActive()` / `exists()`；清单 `allowBackup=false` + `dataExtractionRules` + `networkSecurityConfig`（`res/xml/`） |
+| 9 `:lab` 进程与前台服务 | `labapp/proc/`：`LabService`、`SessionController`、`MessengerEngineLink`、`LabNotifier`（常驻通知与「立即关闭」）、`SafetyMonitor`（电量 / 热状态 / 通知被关）、`ActiveMarker` |
+| 10 令牌 / K 与输入页 | `labapp/proc/`：`KeystoreSecretStore`、`AndroidKeyProvider`、`LabAdmin`；界面 `ui/RemoteLabSecretsScreen.kt`、`SecretField.kt`、`SecureWindow.kt`（`FLAG_SECURE`） |
+| 11 通道接入 | `LabService` 经 `RunnerLoop` 驱动本目录的 `GithubChannel` / `LabRunner`；`labapp/client/LabClient`（界面侧）、`LabControl`、`LabWire`、`UiWire`（进程间编解码） |
+| 12–14 T0 / T1 / T2 动作 | `labapp/engine/handlers/`：`ReadHandlers`、`RunHandlers`、`HeavyHandlers`、`GpuCommon`；`HandlerCatalog`、`RealEngineFacade`、`ReasonCodes`、`ResultParsers`；文字回传开关与预览在 `ui/RemoteLabScreen.kt` |
+| 15 TR root 只读 | `labapp/proc/RootProbe.java`（编译期常量命令表，`su` 只在这个文件里） |
+| 16 文档 | 用户文档 `android/docs/remote-lab.md`；最终规格副本 `android/docs/remote-lab-spec.md` |
 
-另有几项只能在真机 / 真 GitHub 上确认：`java.util.Base64` 在 minSdk 23 上不可用（`Hmac` / `Redactor` / `GithubChannel` 要换成可注入的编解码器）；
-真实 GitHub 对 `git/ref` 与目录是否返回 ETag、创建已存在文件返回 422 还是 409（两种都按「已存在」处理）、
-细粒度令牌调 `GET /user/repos` 的行为；Android 17 的前台服务 / Doze / 后台起 Activity 规则；Keystore 导入 HMAC 密钥在这台机上的行为。
+界面入口：设置 → 更多 → 开发者选项 → 远程测试（`ui/RemoteLabScreen.kt`、`RemoteLabParts.kt`、`LabUi.kt`）。
+Android 侧攻击面检查：`tools/check-labapp-surface.sh`（L1–L16，`check-lab.sh` 的 2d / 2e 步调用并在副本里植入违规自检）。
+
+**这些 App 侧代码在云端只做过编译 + JVM / Robolectric 单测，从来没有在真机和真 GitHub 上跑过。仍然只能在真机 / 真 GitHub 上确认的：**
+
+- Android 17 的 specialUse 前台服务能否按时起、`onTimeout` 是否真会被调、通知被划掉后的行为、Doze 下前台服务的网络；
+- Keystore（AES-GCM 包装密钥、StrongBox 回退、不得由调用方给 IV 的限制）、`FLAG_SECURE`、剪贴板清除；
+- root 管理器的授权弹窗与 `su` 行为（`RootProbe` 全用假进程测的）；
+- 真 GitHub：`git/ref` 与目录是否带 ETag、304 是否不扣限额、创建已存在文件返回 422 还是 409、按提交 sha 读 contents 刚提交时是否 404、细粒度令牌调 `GET /user/repos` 的行为；
+- 无头开机（`vm.boot` 在息屏下能否到 `boot_completed`）、`gpu.*` 后台起 Activity、各处理器对真 `VmEngine` 时序的假设（只对假引擎测过）、空闲耗电。
+
+**已知不一致（需要二选一修一边）**：App 的 `LabSettings.defaults()` 分支名是 `lab-cmd` / `lab-res`，而 `tools/vmlab.py`（`init` 与所有读写）写死 `cmd` / `res`。
+现在靠用户在页面「分支 → 高级」里改成 `cmd` / `res` 对齐（见 `android/docs/remote-lab.md` 4.4）。
+
+真机首测清单见 `android/docs/remote-lab.md` 第 10 节。
+
+另外，早先列的「`java.util.Base64` 在 minSdk 23 上不可用」已按另一种方式处理：`SessionController.MIN_SDK = 26`，低于 26 的设备开启时返回 `sdk_too_old`。
 
 ## 审查之后的行为约定（安全 / 质量两轮审查的修复，摘要）
 
@@ -117,7 +133,7 @@ LAB_REDACT_N=600 LAB_REDACT_SEED=7 bash bench/android/lab/check-lab.sh      # �
 - 连接不复用（每个请求一次 TLS 握手）；`delivered` 以文件名为键（有人先放同名垃圾可让真命令不再投递，id 里有 24 位随机，只构成 DoS）。
 - `FileReplayLedger` 读文件失败时（IOException）现在会把账本标成不可用、拒绝一切登记（不再拿半份内存覆盖原文件），这条路径没有自动化测试（沙箱里 root 读得了任何文件）。
 
-## 用户要做的事（SPEC §5）
+## 用户要做的事（SPEC §5；完整的逐步说明以 `android/docs/remote-lab.md` 为准）
 
 1. 新建**私有**仓库（如 `vmlab-channel`）：关 Issues / Wiki / Projects / Discussions / **Actions** / Pages，无协作者，不 fork；账号开 2FA。
 2. 让助手会话能 push 该仓库：给该仓库安装 Claude GitHub App，并在新会话里选上它（或同意 `add_repo` push）。授权范围只限这一个仓库。

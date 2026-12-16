@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.dp
 fun DeveloperScreen() {
   var rev by remember { mutableIntStateOf(0) }
   AppPage(header = { BackHeader("开发者选项") }) {
+    item("remotelab") { Column(Modifier.fillMaxWidth()) { RemoteLabEntry() } }
     item("boot") { Column(Modifier.fillMaxWidth()) { LiveTick { rev; BootSection { rev++ } } } }
     item("warn") { Box(Modifier.padding(top = 10.dp)) { PhantomLimitCallout() } }
     item("gfx") { Column(Modifier.fillMaxWidth()) { LiveTick { rev; GfxSection { rev++ } } } }

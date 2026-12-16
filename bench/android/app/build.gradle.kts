@@ -110,8 +110,8 @@ android {
     applicationId = "com.xycs.vmbench"
     minSdk = 23
     targetSdk = 36
-    versionCode = 122
-    versionName = "122"
+    versionCode = 123
+    versionName = "123"
     ndk { abiFilters += "arm64-v8a" }
   }
 
@@ -121,6 +121,8 @@ android {
       jniLibs.directories.add(jniOut.get().asFile.path)
       jniLibs.directories.add("src/uml/jniLibs")
       assets.directories.add("src/uml/assets")
+      // 远程实验室核心（纯 JDK，package com.xycs.vmbench.lab）：和 bench/android/lab/check-lab.sh 编的是同一份源码
+      java.srcDir("../lab/src")
     }
   }
 

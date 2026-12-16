@@ -40,6 +40,10 @@ sealed interface Route {
   data object Developer : Route
   data object Bench : Route
   data object Help : Route
+  /** 开发者选项 → 远程测试（默认关闭，开关不存盘） */
+  data object RemoteLab : Route
+  /** 远程测试 → 令牌与密钥 */
+  data object RemoteLabSecrets : Route
 }
 
 /** 手机这边的事（选文件、分享、重开 App……），VmActivity 实现 */

@@ -103,19 +103,7 @@ private val sysPropGet: java.lang.reflect.Method? by lazy {
   }
 }
 
-fun phantomLimitOff(): Boolean? {
-  // 安卓 14「停用子进程限制」= 特性开关 settings_enable_monitor_phantom_procs 设成 false
-  val v = try {
-    sysPropGet!!.invoke(null, "persist.sys.fflag.override.settings_enable_monitor_phantom_procs") as String
-  } catch (e: Exception) {
-    ""
-  }
-  return when (v) {
-    "false" -> true
-    "true" -> false
-    else -> null
-  }
-}
+fun phantomLimitOff(): Boolean? = HostFacts.phantomLimitOff()
 
 fun onWifi(): Boolean = try {
   val cm = store.ctx.getSystemService(android.net.ConnectivityManager::class.java)

@@ -14,6 +14,9 @@
     android:label="虚拟安卓"
     android:extractNativeLibs="true"
     android:largeHeap="true"
+    android:allowBackup="false"
+    android:dataExtractionRules="@xml/data_extraction_rules"
+    android:networkSecurityConfig="@xml/network_security_config"
     android:theme="@style/Theme.VmBench">
     <!-- 虚拟机管理器（v83 起只有这一个入口；以前的「虚拟机机制测试」在 开发者选项 → 机制测试） -->
     <activity android:name=".VmActivity" android:exported="true" android:launchMode="singleTask"
@@ -37,5 +40,13 @@
       android:screenOrientation="portrait" android:launchMode="singleTop"
       android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|density|fontScale|uiMode"
       android:theme="@style/Theme.VmBench" />
+    <!-- 远程测试通道（默认关，用户手动开启才会跑）：独立进程，会话开着时是前台服务；只有本 App 能绑 -->
+    <service android:name=".labapp.proc.LabService" android:process=":lab" android:exported="false"
+      android:foregroundServiceType="specialUse">
+      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+        android:value="用户手动开启的远程测试会话（最长 60 分钟）：定时读自己的私有 GitHub 仓库里的测试命令，并把摘要写回" />
+    </service>
+    <!-- 远程测试在主进程里的引擎命令入口：只收白名单动作，只有本 App 能绑 -->
+    <service android:name=".labapp.engine.EngineCommandService" android:exported="false" />
   </application>
 </manifest>

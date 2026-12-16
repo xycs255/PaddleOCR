@@ -44,6 +44,8 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     CrashLog.install(this)
     enableEdgeToEdge()
     super.onCreate(state)
+    // 上次被杀时远程实验室没还原的三个选项在这里回滚（没有日志就什么也不做）
+    com.xycs.vmbench.labapp.engine.PrefGuard.recover(applicationContext)
     engine = VmEngine.get(this)
     // 记下这部手机的屏幕（客户机尺寸跟着它走）：必须在 startRoute 之前，那里可能马上开机
     VmStore.recordDisplay(this)
@@ -123,8 +125,8 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
 
   /** 虚拟机开着（且设置里没关）就保持亮屏；GPU 探路在跑时也保持（G0B 要一两分钟，中途灭屏会让后面的全屏出图环路拿不到 Surface）。
    *  窗口重建（改字体大小、语言等）后新窗口没有这个标志，所以 onCreate / onResume 也要调 */
-  private fun applyKeepOn() {
-    val keep = (engine.running() && engine.store.prefs().getBoolean("keepOn", true)) || engine.gpuBusy
+  internal fun applyKeepOn() {
+    val keep = (engine.running() && engine.store.prefs().getBoolean("keepOn", true)) || engine.gpuBusy || com.xycs.vmbench.labapp.engine.LabFg.keepScreenOn
     if (keep) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
   }

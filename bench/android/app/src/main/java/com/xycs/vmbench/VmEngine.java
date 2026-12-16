@@ -95,6 +95,11 @@ public final class VmEngine {
 
   private static VmEngine inst;
 
+  /** 远程实验室（labapp）用：引擎单例建好了没（只读，不创建；无头拉起主进程时不该为了看状态就把引擎建出来）。 */
+  public static synchronized boolean exists() {
+    return inst != null;
+  }
+
   public static synchronized VmEngine get(Context c) {
     if (inst == null) inst = new VmEngine(c.getApplicationContext());
     return inst;
@@ -750,7 +755,7 @@ public final class VmEngine {
     if (!store.image.ready()) return "还没下载系统";
     if (c.isGsi() && store.gsiOf(c) == null) return "它用的导入系统已经删了，在设置里换一个系统或重新导入";
     if (job != null) return job + "，等它做完";
-    if (wantsCohostAll() && Boolean.FALSE.equals(PagesKt.phantomLimitOff()))
+    if (wantsCohostAll() && Boolean.FALSE.equals(HostFacts.phantomLimitOff()))
       return "同址模式（cohost=all）要先在系统「开发者选项」里停用子进程限制（不然进程一多就被杀）；也可以把运行模式改回安全模式，并把附加内核参数里的 cohost=all 去掉";
     return null;
   }
@@ -1999,6 +2004,25 @@ public final class VmEngine {
     return (int) Math.max(0, PERF_SETTLE_SEC - (SystemClock.elapsedRealtime() - t) / 1000);
   }
 
+  /** 远程实验室（labapp）用的只读包装：距离「开机后静置够了」还要等几秒。 */
+  public int perfWaitRemainingSec() {
+    return perfWaitSec();
+  }
+
+  /** 远程实验室（labapp）用的只读包装：最近一次开机的内核命令行标签（seccomp / cohost=…）。 */
+  public String bootTag() {
+    return bootTag;
+  }
+
+  /**
+   * 远程实验室（labapp）用的只读包装：两种模式对比计划是否还在进行（未过期）。
+   * 不能直接问 activePlan()：它遇到过期计划会当场 abortPlan（改回运行模式），查询不该有这个副作用。
+   */
+  public boolean perfPlanActive() {
+    PerfCompare.Plan pl = loadPlan();
+    return pl != null && !pl.expired(System.currentTimeMillis());
+  }
+
   /** 开始测速；没开始（没开完机、有别的活、刚开完机）返回 false，已经弹过提示 */
   public boolean perfRun() {
     if (!booted()) {
@@ -2321,7 +2345,7 @@ public final class VmEngine {
       toast("附加内核参数里写了 cohost=，运行模式选项不起作用，对比不了；先把它清掉");
       return;
     }
-    if (Boolean.FALSE.equals(PagesKt.phantomLimitOff())) {
+    if (Boolean.FALSE.equals(HostFacts.phantomLimitOff())) {
       toast("同址模式要先在系统「开发者选项」里停用子进程限制，才能对比");
       return;
     }

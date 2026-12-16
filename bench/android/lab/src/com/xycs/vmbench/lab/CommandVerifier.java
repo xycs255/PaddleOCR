@@ -85,6 +85,17 @@ public final class CommandVerifier {
             this.created = created;
             this.expires = expires;
         }
+
+        /**
+         * 本机试跑专用：绕过验签 / 会话 / 账本（只能由本机界面触发，攻击面脚本把调用点限制在 LocalRun.java）。
+         * 字段用固定占位：nonce 32 个 '0'、session s-000000、kid k0、created 0、expires 取很大但加减不溢出的值。
+         * 这样造出来的命令不会被 verify 接受（verify 只认带签名的文件）。
+         */
+        public static Command local(String id, ActionSpec spec, Params params) {
+            if (id == null || !ActionRegistry.ID_RE.matcher(id).matches()) throw new IllegalArgumentException("id 格式不对");
+            if (spec == null || params == null) throw new IllegalArgumentException("spec/params 不能为空");
+            return new Command(id, "00000000000000000000000000000000", "s-000000", "k0", spec, params, 0L, Long.MAX_VALUE / 4);
+        }
     }
 
     /** 拒绝。stage 是失败的步骤号（1..12），state 是结果里的 state（rejected/expired/blocked）。 */

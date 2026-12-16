@@ -33,5 +33,7 @@ fun RouteHost(r: Route) {
     Route.Developer -> DeveloperScreen()
     Route.Bench -> BenchScreen()
     Route.Help -> HelpScreen()
+    Route.RemoteLab -> RemoteLabScreen()
+    Route.RemoteLabSecrets -> RemoteLabSecretsScreen()
   }
 }
