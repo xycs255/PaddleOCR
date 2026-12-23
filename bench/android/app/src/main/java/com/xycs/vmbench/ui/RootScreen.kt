@@ -48,6 +48,7 @@ fun RootScreen(c: VmConfig) {
   val busyKey by remember(c.id) {
     derivedStateOf { AppState.tick; "${engine.job}|${engine.ksuBusy}|${engine.isRunning(c)}|${engine.booted()}" }
   }
+  val running by remember(c.id) { derivedStateOf { AppState.tick; engine.isRunning(c) } }
   // 读 init_boot（要解开 ramdisk）放后台，不卡界面
   val facts by produceState(RootFacts(false, null, emptyList()), c.id, busyKey) {
     value = RootFacts(false, null, emptyList())  // 先清掉旧结果，免得修补 / 还原刚做完时还显示上一个状态
@@ -105,8 +106,10 @@ fun RootScreen(c: VmConfig) {
 
     item("safe") {
       Callout(
-        "模块装坏了开不了机？开机时连按三下音量下进入 KernelSU 安全模式，这次开机所有模块都不加载",
-        Tone.Warn, Ic.Info, CalloutStyle.NoteCard, highlight = "连按三下音量下", modifier = Modifier.padding(top = 12.dp),
+        "模块装坏了开不了机？用 KernelSU 安全模式开一次：所有模块停用，修好后到管理器里逐个重新打开。KernelSU 本身和 root 照常可用",
+        Tone.Warn, Ic.Info, CalloutStyle.NoteCard, highlight = "KernelSU 安全模式",
+        action = if (facts.patched != null) (if (running) "重启进安全模式" else "安全模式开机") to { safeBootVm(c) } else null,
+        modifier = Modifier.padding(top = 12.dp),
       )
     }
     item("tip") { TipText(c) }
@@ -125,8 +128,9 @@ private fun StatusCard(c: VmConfig, f: RootFacts) {
   val mgr = e.ksuManager
   val patched = f.patched
   val (word, tone, sub) = when {
+    booted && e.ksuSafeActive() -> Triple("安全模式", Tone.Warn, "这次开机停用了所有模块，以后开机也停着，要用哪个到管理器里重新打开。root 照常可用")
     booted && loaded == true -> Triple("工作中", Tone.Success, "开机就是 root")
-    booted && loaded == false -> Triple("未生效", Tone.Warn, "init_boot 里没有 KernelSU，或开机时进了安全模式；装好管理器后可点下方提示里的按钮刷入（开机时连按过三下音量下的话，是安全模式，正常重启即可）")
+    booted && loaded == false -> Triple("未生效", Tone.Warn, "开机后没找到 KernelSU：init_boot 里没有它，或者它没加载成。装好管理器后可点下方提示里的按钮刷入")
     booted -> Triple("检测中", Tone.Neutral, "等虚拟机里的检测结果……")
     !f.ready -> Triple("检测中", Tone.Neutral, "正在看 init_boot……")
     patched != null -> Triple("已安装", Tone.Success, "开机就加载 ${VmStore.rootName(patched)}")
@@ -168,7 +172,7 @@ private fun StatusCard(c: VmConfig, f: RootFacts) {
 /**
  * 开机后的两种管理器提示：
  * 1 KernelSU 已生效但虚拟机里没装管理器：提示怎么装（已经生效，不提刷 init_boot）；
- * 2 管理器已装但 KernelSU 没生效（init_boot 里没有，或开机时进了安全模式）：主推 App 的按钮（用 App 自带、按家族选好的 kernelsu.ko，云端验证过的路径）；
+ * 2 管理器已装但 KernelSU 没生效（init_boot 里没有，或没加载成；安全模式不影响它本身）：主推 App 的按钮（用 App 自带、按家族选好的 kernelsu.ko，云端验证过的路径）；
  *   管理器自己的「安装 → 直接安装」只写成「可以试，没验证过」（它按 KMI 匹配 LKM，这个内核版本串没有小版本号，匹配得上没人看过；界面叫法也没在手机上核对过）。
  * 按钮和文字用检测到的管理器所属的家族（装的是 Nova 管理器就用 Nova 的 .ko），认不出才用这里选的家族。
  */
@@ -189,7 +193,7 @@ private fun ManagerHint(c: VmConfig, fam: Int) {
     val who = if (det >= 0) "检测到装的是 ${VmEngine.KSU_FAMILIES[det][1]} 的管理器" else "没认出装的是哪家的管理器，按这里选的家族（${VmEngine.KSU_FAMILIES[fam][1]}）"
     Callout(
       "管理器已装（$who），但 KernelSU 还没生效。点右边的按钮：用 App 自带的 ${VmEngine.KSU_FAMILIES[use][1]} kernelsu.ko 修补并刷入 init_boot，然后重启虚拟机。"
-        + "管理器里自己的「安装 → 直接安装」也可以试，但没验证过。如果开机时连按过三下音量下，那是安全模式，正常重启即可，不用刷",
+        + "管理器里自己的「安装 → 直接安装」也可以试，但没验证过",
       Tone.Accent, Ic.Info, CalloutStyle.Box, action = "用管理器修补并刷入" to { e.ksuOneClick(use) }, modifier = Modifier.padding(top = 10.dp),
     )
   }

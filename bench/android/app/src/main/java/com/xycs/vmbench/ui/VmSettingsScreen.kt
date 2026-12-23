@@ -66,7 +66,8 @@ fun VmSettingsScreen(c: VmConfig) {
           rev.intValue++
         })
         ToggleRow("开机完成后进入画面", null, c.autoEnter, { saveCfg(c, rev) { c.autoEnter = it } })
-        ToggleRow("上网", if (running) "通过手机上网；下次开机生效" else null, c.net, { saveCfg(c, rev) { c.net = it } }, divider = false)
+        ToggleRow("上网", if (running) "通过手机上网；下次开机生效" else null, c.net, { saveCfg(c, rev) { c.net = it } })
+        AdbForwardRows(c) { saveCfg(c, rev) { c.adbForward = it } }
       }
     }
 

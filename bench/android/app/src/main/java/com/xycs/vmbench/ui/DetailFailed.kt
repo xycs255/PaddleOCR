@@ -34,7 +34,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 // 详情 · 开机失败（样稿 S05）：结果卡 + 诊断（停在第几步）+ 可能的原因（只列能从真实数据判断的）+ 建议 + 失败记录。
-// 样稿里没有后端的东西不做：「不加载模块再开一次」「换成兼容图形」；KernelSU 安全模式只写成文字说明。
+// 样稿里没有后端的东西不做：「换成兼容图形」。「不加载模块再开一次」就是 KernelSU 安全模式（safeBootVm）。
 
 private class FailedCause(val icon: ImageVector, val title: String, val body: String)
 
@@ -197,7 +197,7 @@ private fun FailedCauses(c: VmConfig) {
   }
 }
 
-/** 建议：再开一次（主按钮）+ 安全模式的文字说明 + 看日志 / 分享日志 */
+/** 建议：再开一次（主按钮）+ 用 KernelSU 安全模式开一次 + 看日志 / 分享日志 */
 @Composable
 private fun FailedAdvice(c: VmConfig) {
   AppState.tick
@@ -208,10 +208,10 @@ private fun FailedAdvice(c: VmConfig) {
   Column(Modifier.padding(horizontal = Dim.Gutter), verticalArrangement = Arrangement.spacedBy(10.dp)) {
     PillButton("再开一次", { startVm(c) }, Modifier.fillMaxWidth(), icon = Ic.Refresh, enabled = why == null)
     if (why != null) T(why, 12, p.warn, align = TextAlign.Center, lineHeight = 18, modifier = Modifier.fillMaxWidth())
-    // KernelSU 安全模式是真的（开机时连按三下音量下），但没有按钮可以一键触发，只写出来
     if (c.hasRoot()) {
+      PillButton("用 KernelSU 安全模式开一次", { safeBootVm(c) }, Modifier.fillMaxWidth(), PillKind.Secondary, Ic.Shield, enabled = why == null)
       T(
-        "KernelSU 安全模式：开机时连按三下音量下，这次所有模块都不加载，先排除模块的影响",
+        "停用所有模块，看是不是模块装坏了。模块以后也停着，要到管理器里重新打开；root 照常可用",
         12, p.text3, align = TextAlign.Center, lineHeight = 18, modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
       )
     }

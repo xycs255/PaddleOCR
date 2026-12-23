@@ -336,6 +336,7 @@ public final class VmStore {
     c.dpi = src.dpi;
     c.root = src.root;
     c.net = src.net;
+    c.adbForward = src.adbForward;
     c.autoEnter = src.autoEnter;
     c.save();
     try {
