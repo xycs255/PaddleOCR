@@ -70,6 +70,47 @@ public final class GuestGeometry {
     return Math.round(f * TOUCH_MAX);
   }
 
+  /**
+   * 视图内坐标 → 虚拟机面板的触摸坐标 {x, y}（0..32767）。面板永远是竖的：虚拟机横过来（ROTATION_90）时它自己会把面板坐标
+   * 再转成横屏坐标，所以这里要先换回面板上的位置。横屏时视图左上角是面板右上角，和渲染器转画面的方向
+   * （android/gfx/vmgfx.cpp applyWindowLocked 的 270 度）互逆，两边要一起改。
+   */
+  public static int[] panelTouch(float px, float py, int w, int h, boolean land) {
+    if (!land) return new int[] {touch(px, w), touch(py, h)};
+    return new int[] {TOUCH_MAX - touch(py, h), touch(px, w)};
+  }
+
+  /** 画中画窗口的宽高比 {宽, 高}：系统只收 1:2.39 到 2.39:1，超长的屏夹到边上（两边留一点黑） */
+  public static int[] pipRatio(int w, int h) {
+    if (w <= 0 || h <= 0) return new int[] {9, 16};
+    double r = (double) w / h;
+    if (r < 0.42) return new int[] {42, 100};
+    if (r > 2.38) return new int[] {238, 100};
+    return new int[] {w, h};
+  }
+
+  /** 录像的尺寸：编码器按 16×16 的块算，取最近的 16 的倍数（最多差 8 像素，看不出拉伸） */
+  public static int[] recordSize(int w, int h) {
+    return new int[] {Math.max(16, (w + 8) / 16 * 16), Math.max(16, (h + 8) / 16 * 16)};
+  }
+
+  /**
+   * 编码器实际给的尺寸和要的不一样（这台手机的上限更小，系统会单独砍掉一边，画面就变形了）：
+   * 返回按原比例缩到放得下的尺寸，用它重新开一次；一样（或者只是大一点）就返回 null。
+   */
+  public static int[] recordRetry(int[] want, int[] got) {
+    if (got[0] == want[0] && got[1] == want[1]) return null;
+    double k = Math.min((double) got[0] / want[0], (double) got[1] / want[1]);
+    if (k >= 1) return null;
+    int w = (int) (want[0] * k) / 16 * 16, h = (int) (want[1] * k) / 16 * 16;
+    return new int[] {Math.max(16, w), Math.max(16, h)};
+  }
+
+  /** 录像码率（比特 / 秒）：约每像素 4 比特，夹在 4–16 Mbps */
+  public static int recordBitrate(int w, int h) {
+    return (int) Math.max(4_000_000L, Math.min(16_000_000L, 4L * w * h));
+  }
+
   public static int clampQ(int q) {
     return Math.max(0, Math.min(Q_COUNT - 1, q));
   }

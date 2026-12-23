@@ -86,9 +86,9 @@ internal fun DetailHeader(c: VmConfig) {
   BackHeader(c.name, trailing = { CircleIconButton(Ic.MoreV, "更多操作", { showDetailMenu(c) }, 44.dp) })
 }
 
-/** 更多操作：重命名 / 去设置 / 小窗（以后）/ 删除这台 */
+/** 更多操作：重命名 / 去设置 / 小窗 / 删除这台 */
 internal fun showDetailMenu(c: VmConfig) {
-  AppState.choose(c.name, listOf("重命名", "去设置", "小窗（以后）", "删除这台"), -1) { i ->
+  AppState.choose(c.name, listOf("重命名", "去设置", "小窗", "删除这台"), -1) { i ->
     when (i) {
       0 -> renameVm(c) { AppState.refresh() }
       1 -> AppState.go(Route.VmSettings(c.id))

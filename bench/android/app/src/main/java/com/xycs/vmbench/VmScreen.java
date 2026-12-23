@@ -33,6 +33,8 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
   private int nev;
   private int nextTrackingId;
   private int down;  // 正按着的手指数
+  /** 虚拟机现在是横屏（ROTATION_90）：视图按横的比例摆，触摸换回竖的面板坐标 */
+  private boolean land;
 
   public VmScreen(Context context, int guestWidth, int guestHeight) {
     this(context, guestWidth, guestHeight, false);
@@ -53,6 +55,52 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
     getHolder().addCallback(this);
   }
 
+  /** 跟着虚拟机转（界面线程）。surface 换成横的缓冲，渲染器看窗口横竖来决定转不转画面；不重建视图 */
+  public void setLandscape(boolean on) {
+    if (land == on) return;
+    land = on;
+    if (screenPage) getHolder().setFixedSize(shownWidth(), shownHeight());
+    requestLayout();
+  }
+
+  /** 画面现在显示出来的尺寸（虚拟机的全分辨率，横屏时宽高对调） */
+  public int shownWidth() {
+    return land ? guestHeight : guestWidth;
+  }
+
+  public int shownHeight() {
+    return land ? guestWidth : guestHeight;
+  }
+
+  private Runnable fullReady;
+
+  /**
+   * 截图用：缩略图的 surface 只有缩略图那么大，先临时换成虚拟机的全分辨率，渲染器重画一帧后调 ready（界面线程）。
+   * 画面页本来就是全分辨率，直接调。1 秒没换好也调（那就截到放大的缩略图，总比没有强）。用完调 {@link #endFullSize}。
+   */
+  void fullSize(Runnable ready) {
+    android.graphics.Rect f = getHolder().getSurfaceFrame();
+    if (screenPage || (f != null && f.width() == shownWidth() && f.height() == shownHeight())) {
+      ready.run();
+      return;
+    }
+    Runnable once = new Runnable() {
+      @Override
+      public void run() {
+        if (fullReady != this) return;
+        fullReady = null;
+        ready.run();
+      }
+    };
+    fullReady = once;
+    getHolder().setFixedSize(shownWidth(), shownHeight());
+    postDelayed(once, 1000);
+  }
+
+  void endFullSize() {
+    if (!screenPage) getHolder().setSizeFromLayout();
+  }
+
   /**
    * 放得下的最大尺寸，保持客户机的宽高比（GuestGeometry.fitView）。画面页里比例差 1.5% 以内就铺满（消除 dp 取整的 1px 黑边，
    * 最多 1.5% 的线性拉伸）；缩略图容差 0，行为和以前一样。这个尺寸就是画面矩形本身，触摸按它归一化，所以映射是精确的。
@@ -60,7 +108,7 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
   @Override
   protected void onMeasure(int widthSpec, int heightSpec) {
     int[] s = GuestGeometry.fitView(
-        MeasureSpec.getSize(widthSpec), MeasureSpec.getSize(heightSpec), guestWidth, guestHeight, screenPage ? 0.015 : 0.0);
+        MeasureSpec.getSize(widthSpec), MeasureSpec.getSize(heightSpec), shownWidth(), shownHeight(), screenPage ? 0.015 : 0.0);
     setMeasuredDimension(s[0], s[1]);
   }
 
@@ -99,8 +147,9 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
 
   private void position(float px, float py) {
     // 视图 == 画面矩形（onMeasure 取的就是画面比例的最大尺寸），所以按视图宽高归一化就是客户机的绝对位置
-    add(EV_ABS, ABS_MT_POSITION_X, GuestGeometry.touch(px, getWidth()));
-    add(EV_ABS, ABS_MT_POSITION_Y, GuestGeometry.touch(py, getHeight()));
+    int[] t = GuestGeometry.panelTouch(px, py, getWidth(), getHeight(), land);
+    add(EV_ABS, ABS_MT_POSITION_X, t[0]);
+    add(EV_ABS, ABS_MT_POSITION_Y, t[1]);
   }
 
   /** 触摸事件在界面线程里只拼出 evdev 事件，交给 {@link Sender} 的线程送进虚拟机：送出去时 JNI 可能阻塞，不能占着界面线程 */
@@ -302,6 +351,7 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
   public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
     VmGfx.setSurface(holder.getSurface(), width, height);
     hintFrameRate(holder.getSurface());
+    if (fullReady != null && width == shownWidth() && height == shownHeight()) post(fullReady);
   }
 
   private static String lastHint;
@@ -342,6 +392,8 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
 
   @Override
   public void surfaceDestroyed(SurfaceHolder holder) {
+    // 没有显示窗口渲染器就不画帧，录不到东西：先停录屏并保存（切到后台、关掉小窗、息屏）
+    if (screenPage) VmRecorder.stopActive("画面关了");
     // 返回之前渲染器必须已经放开这个 surface
     VmGfx.releaseSurface(holder.getSurface());
   }

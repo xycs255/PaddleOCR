@@ -29,6 +29,18 @@ extern "C" JNIEXPORT void JNICALL Java_com_xycs_vmbench_VmGfx_setSurfaceNative(J
     if (win) ANativeWindow_release(win);  // vmgfx_set_window 自己 acquire 了一份
 }
 
+extern "C" JNIEXPORT jlong JNICALL Java_com_xycs_vmbench_VmGfx_setRecordSurfaceNative(JNIEnv* env, jclass,
+                                                                                 jobject surface, jint width,
+                                                                                 jint height) {
+    ANativeWindow* win = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
+    if (surface && !win) return -2;
+    jlong r = vmgfx_set_record_window(win, width, height);
+    if (win) ANativeWindow_release(win);  // vmgfx_set_record_window 自己 acquire 了一份
+    return r;
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_capsNative(JNIEnv*, jclass) { return vmgfx_caps(); }
+
 // events：每个事件 3 个 int（type, code, value）
 extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_inputNative(JNIEnv* env, jclass, jintArray events,
                                                                          jint count) {

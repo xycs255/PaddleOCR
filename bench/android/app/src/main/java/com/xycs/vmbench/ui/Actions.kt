@@ -2,7 +2,6 @@
 
 package com.xycs.vmbench
 
-import android.view.SurfaceView
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -132,8 +131,8 @@ val CPU_CHOICES = listOf(2, 4, 6, 8)
 
 // ---------------- 往虚拟机里送东西 / 截图 ----------------
 
-/** 正在显示画面的 SurfaceView（截图用） */
-var liveScreen: WeakReference<SurfaceView>? = null
+/** 正在显示画面的 VmScreen：画面页的，或者详情页 / 首页的实时缩略图。可能是已经离开屏幕的旧的，用 [liveView] 取 */
+var liveScreen: WeakReference<VmScreen>? = null
 
 fun screenshot() = AppState.host.screenshot(liveScreen?.get())
 

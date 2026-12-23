@@ -22,6 +22,13 @@ final class VmGfx {
 
   private static native String statsNative();
 
+  // 下面两个是后加的：libvmgfx.so 可能比界面旧（只重编了 App），没有它们时抛 UnsatisfiedLinkError，当作不支持
+  private static native int capsNative();
+
+  private static native long setRecordSurfaceNative(Surface surface, int width, int height);
+
+  private static final int CAP_RECORD = 1, CAP_ROTATE = 2;
+
   private static Thread thread;
   private static String error;
   private static boolean loaded;
@@ -103,6 +110,38 @@ final class VmGfx {
   /** 只在当前用的还是这个 surface 时断开（换页时新画面可能已经先接上了） */
   static synchronized void releaseSurface(Surface s) {
     if (surface == s) setSurface(null, 0, 0);
+  }
+
+  private static int caps() {
+    if (!loaded) return 0;
+    try {
+      return capsNative();
+    } catch (UnsatisfiedLinkError e) {
+      return 0;
+    }
+  }
+
+  /** 渲染器会在横的窗口里把画面转正（老的库不会：那时不能让虚拟机转，画面会是歪的） */
+  static boolean canRotate() {
+    return (caps() & CAP_ROTATE) != 0;
+  }
+
+  static boolean canRecord() {
+    return (caps() & CAP_RECORD) != 0;
+  }
+
+  /** 每一帧再画一份到编码器的 surface；返回它真实的尺寸 {宽, 高}（编码器可能改小）。接不上抛异常，消息能直接给人看 */
+  static synchronized int[] startRecord(Surface s, int width, int height) throws java.io.IOException {
+    if (!canRecord()) throw new java.io.IOException("这个安装包里的图形渲染器太旧，不支持录屏");
+    if (surface == null) throw new java.io.IOException("画面没开着");
+    long r = setRecordSurfaceNative(s, width, height);
+    if (r <= 0) throw new java.io.IOException(r == -1 ? "渲染器还没起来" : "这台手机的图形驱动不支持边显示边录");
+    return new int[] {(int) (r >>> 32), (int) r};
+  }
+
+  /** 停止往编码器画；返回时渲染器已不再用它的 surface。没在录也可以调 */
+  static synchronized void stopRecord() {
+    if (canRecord()) setRecordSurfaceNative(null, 0, 0);
   }
 
   /** 往虚拟机触摸屏送 count 个 evdev 事件（每个 3 个 int：type, code, value）。没连上时返回 false。 */

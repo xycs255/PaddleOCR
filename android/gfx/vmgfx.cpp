@@ -62,6 +62,12 @@
 
 #include "vmgfx.h"
 
+namespace gfxstream {
+namespace host {
+bool vmgfxSetRecordWindow(void* window, int width, int height);  // gfxstream-android.patch 加在 frame_buffer.cpp 里
+}
+}  // namespace gfxstream
+
 namespace {
 
 enum : uint32_t { kOpen = 1, kData = 2, kClose = 3, kSyncWait = 4, kSyncInc = 5, kVsock = 6, kInput = 7 };
@@ -343,10 +349,13 @@ void applyWindowLocked() {
     if (gWin) {
         // fbw/fbh 不是客户机画面尺寸，而是画面在窗口里显示的大小（PostWorker 的 GL 视口），
         // 客户机的帧会拉伸到这个大小。SurfaceView 已经按客户机宽高比摆好，直接铺满整个窗口
+        // 窗口横竖和客户机面板不一样 = 客户机转到了 ROTATION_90（面板上的内容顺时针转了 90°），这里转回来。
+        // 270 对应 texture_draw 顶点表的「窗口左上角取面板右上角」；触摸的反向换算在 GuestGeometry.panelTouch，两边要一起改
+        float rot = (gWinW > gWinH) != (g->fbWidth > g->fbHeight) ? 270.0f : 0.0f;
         bool ok = g->renderer->showOpenGLSubwindow(static_cast<ANativeWindow*>(gWin), 0, 0, gWinW, gWinH,
-                                                   gWinW, gWinH, 1.0f, 0.0f, true, false);
-        logf("显示窗口 %dx%d（客户机画面 %dx%d 拉伸铺满）：%s%s", gWinW, gWinH, g->fbWidth, g->fbHeight,
-             ok ? "已接上" : "失败", sinceConnect().c_str());
+                                                   gWinW, gWinH, 1.0f, rot, true, false);
+        logf("显示窗口 %dx%d（客户机画面 %dx%d 拉伸铺满，转 %d 度）：%s%s", gWinW, gWinH, g->fbWidth, g->fbHeight,
+             (int)rot, ok ? "已接上" : "失败", sinceConnect().c_str());
         if (ok) g->renderer->repaintOpenGLDisplay();
     } else {
         g->renderer->destroyOpenGLSubwindow();
@@ -1139,6 +1148,46 @@ extern "C" void vmgfx_set_window(void* window, int width, int height) {
     (void)window, (void)width, (void)height;
 #endif
 }
+
+extern "C" long long vmgfx_set_record_window(void* window, int width, int height) {
+#ifdef __ANDROID__
+    static ANativeWindow* rec = nullptr;  // 正在录的窗口（已 acquire），归 gWinLock 管
+    std::lock_guard<std::mutex> lock(gWinLock);
+    if (!g || !g->renderer) return window ? -1 : 0;
+    if (rec) {
+        // 停之前把最后一帧再画一遍：画面一直没动时客户机不出帧，不补这一帧，录像会停在最后一次变化的时刻
+        g->renderer->repaintOpenGLDisplay();
+        gfxstream::host::vmgfxSetRecordWindow(nullptr, 0, 0);
+        ANativeWindow_release(rec);
+        rec = nullptr;
+        logf("录屏窗口已断开");
+    }
+    if (!window) return 0;
+    auto* win = static_cast<ANativeWindow*>(window);
+    // 编码器可能把尺寸改小了（各家的上限不一样），按它真实的缓冲尺寸画，不然画面会被裁掉一块
+    int w = ANativeWindow_getWidth(win), h = ANativeWindow_getHeight(win);
+    if (w <= 1 || h <= 1) {
+        w = width;
+        h = height;
+        ANativeWindow_setBuffersGeometry(win, w, h, 0);
+    }
+    ANativeWindow_acquire(win);
+    bool ok = gfxstream::host::vmgfxSetRecordWindow(win, w, h);
+    logf("录屏窗口 %dx%d（要的是 %dx%d）：%s", w, h, width, height, ok ? "已接上" : "失败");
+    if (!ok) {
+        ANativeWindow_release(win);
+        return -2;
+    }
+    rec = win;
+    g->renderer->repaintOpenGLDisplay();  // 画面静止时也马上有第一帧
+    return ((long long)w << 32) | (unsigned)h;
+#else
+    (void)window, (void)width, (void)height;
+    return window ? -2 : 0;
+#endif
+}
+
+extern "C" int vmgfx_caps(void) { return 1 | 2; }
 
 extern "C" void vmgfx_log_file(const char* path) {
     std::lock_guard<std::mutex> lock(gLogLock);
