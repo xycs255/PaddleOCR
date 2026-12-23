@@ -23,7 +23,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-// 这台的「设置」（S13）：名字 / 系统 / 开关、硬件、引擎入口、数据（复制 / 恢复出厂 / 删除）。
+// 这台的「设置」（S13）：名字 / 系统 / 开关、硬件、引擎入口、数据（快照 / 导出 / 复制 / 恢复出厂 / 删除）。
 // 开着时只能改名字和开关，硬件和系统关机后再改。c 的字段是普通变量，改完用 rev 通知界面重画。
 
 @Composable
@@ -33,7 +33,7 @@ fun VmSettingsScreen(c: VmConfig) {
   val running by remember(c.id) { derivedStateOf { AppState.tick; engine.isRunning(c) } }
   val rev = remember { mutableIntStateOf(0) }
   // 删除能释放多少：后台数（稀疏的 /data 要逐个 stat），数完才显示
-  val freed by produceState<Long?>(null, c.id, running) {
+  val freed by produceState<Long?>(null, c.id, running, snapRev) {
     value = null
     if (!running) value = withContext(Dispatchers.IO) { VmStore.usedBytes(c.dir) }
   }
@@ -108,8 +108,15 @@ fun VmSettingsScreen(c: VmConfig) {
     }
 
     item("data-label") { SectionLabel("数据") }
+    item("job") { JobCard(Modifier.padding(bottom = 10.dp)) }
     item("data") {
+      val snaps by rememberSnapCount(c)
       ListGroup {
+        ListRow("快照", value = snapCountText(snaps), chevron = true, onClick = { AppState.go(Route.Snapshots(c.id)) })
+        ListRow(
+          "导出备份", sub = "存成手机上的一个文件，换手机、重装 App 后能再导入", value = if (running) "关机后可用" else null,
+          chevron = !running, enabled = !running, onClick = { exportBackup(c) },
+        )
         ListRow(
           "复制一台", value = if (running) "关机后可用" else null, chevron = !running, enabled = !running,
           onClick = { cloneVmFlow(c) },
@@ -183,17 +190,15 @@ private fun chooseSystem(c: VmConfig, onDone: () -> Unit) {
 
 /** 复制一台：问个名字，然后走新建的「创建」流程（草稿里记着从哪台复制），和新建页里选「复制一台」一样 */
 private fun cloneVmFlow(c: VmConfig) {
-  if (engine.isRunning(c)) {
-    AppState.host.toast("先关机再复制")
-    return
-  }
-  if (engine.job != null || engine.importingSys) {
-    AppState.host.toast("正在忙，等做完再复制")
+  if (refuseModify(c)) return
+  val full = VmStore.noSpace(c.dir, SnapshotStore.need(c.dir))
+  if (full != null) {
+    AppState.alert("复制不了", full)
     return
   }
   val def = store.freeName(c.name + " 副本")
   AppState.dialog = DialogSpec(
-    "复制一台", "新的一台和「${c.name}」一样：系统、设置、装好的 App 和数据都带着；要一点时间。",
+    "复制一台", "新的一台和「${c.name}」一样：系统、设置、装好的 App 和数据都带着（快照不带）；要一点时间。",
     "复制", input = def, inputHint = "虚拟手机",
     onConfirm = { s ->
       val d = AppState.draft

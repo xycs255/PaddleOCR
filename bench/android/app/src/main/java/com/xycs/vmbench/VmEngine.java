@@ -268,6 +268,15 @@ public final class VmEngine {
    * 会改 /data 或 init_boot 的入口都先问它：点了开机、进程还没起来的那一两秒 isRunning 还是 false。
    */
   public String cannotModify(VmConfig c) {
+    String why = cannotDelete(c);
+    if (why == null && c != null && SnapshotStore.pending(c)) why = RESTORE_PENDING;
+    return why;
+  }
+
+  private static final String RESTORE_PENDING = "上次恢复快照没做完，先到「快照」页接着做完";
+
+  /** 同上，但删除整台不管「恢复快照做到一半」：要删掉的东西不用先恢复完 */
+  public String cannotDelete(VmConfig c) {
     if (isRunning(c)) return "先关机";
     if (busy && current != null && c != null && current.id.equals(c.id)) return "正在准备开机，稍后再试";
     if (job != null) return job + "，等它做完";
@@ -903,6 +912,7 @@ public final class VmEngine {
     if (!store.image.ready()) return "还没下载系统";
     if (c.isGsi() && store.gsiOf(c) == null) return "它用的导入系统已经删了，在设置里换一个系统或重新导入";
     if (job != null) return job + "，等它做完";
+    if (SnapshotStore.pending(c)) return RESTORE_PENDING;
     if (wantsCohostAll() && Boolean.FALSE.equals(HostFacts.phantomLimitOff()))
       return "同址模式（cohost=all）要先在系统「开发者选项」里停用子进程限制（不然进程一多就被杀）；也可以把运行模式改回安全模式，并把附加内核参数里的 cohost=all 去掉";
     return null;
@@ -1997,6 +2007,10 @@ public final class VmEngine {
       toast("关机后才能修补");
       return;
     }
+    if (SnapshotStore.pending(c)) {
+      toast(RESTORE_PENDING);
+      return;
+    }
     runJob("修补 init_boot", () -> {
       BootLoader.patchKsu(ctx, c.dir, family);
       c.root = family;
@@ -2011,6 +2025,10 @@ public final class VmEngine {
   public void ksuRestoreStock(VmConfig c, Runnable done) {
     if (isRunning(c)) {
       toast("关机后才能还原");
+      return;
+    }
+    if (SnapshotStore.pending(c)) {
+      toast(RESTORE_PENDING);
       return;
     }
     runJob("还原 init_boot", () -> {

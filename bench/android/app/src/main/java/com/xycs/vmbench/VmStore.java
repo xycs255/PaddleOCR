@@ -4,7 +4,6 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileDescriptor;
 import java.io.FileReader;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -32,6 +31,9 @@ public final class VmStore {
   public static final long USERDATA_BYTES = 8L << 30;
   public static final String PREFS = "vm";
 
+  /** 点开头的都不是虚拟手机：正在建的、正在删的 */
+  private static final String NEW = ".new-", DEL = ".del-";
+
   private static VmStore inst;
   /** 手机竖屏像素和密度（归一化：宽 < 高）。没记录过 = 0；渲染器起来后不再变（同一进程里尺寸要稳定） */
   private static volatile int[] host;
@@ -58,6 +60,7 @@ public final class VmStore {
     loadHost();
     migrate();
     reload();
+    cleanUp();
     migrate86();
     migrateFollow();
   }
@@ -249,13 +252,32 @@ public final class VmStore {
     File[] ds = root.listFiles();
     if (ds != null)
       for (File d : ds) {
-        if (!d.isDirectory() || !new File(d, "config.json").exists()) continue;
+        if (!d.isDirectory() || d.getName().startsWith(".") || !new File(d, "config.json").exists()) continue;
         try {
           vms.add(VmConfig.load(d));
         } catch (IOException ignored) {
         }
       }
     Collections.sort(vms, (a, b) -> Long.compare(a.created, b.created));
+  }
+
+  /** 上次 App 被杀时没做完的：建到一半的、删到一半的清掉，恢复到一半的快照接着换完。只在进程刚起来、还没有后台活时调 */
+  private void cleanUp() {
+    File[] ds = root.listFiles((d, n) -> n.startsWith(NEW) || n.startsWith(DEL));
+    if (ds != null) for (File d : ds) deleteTree(d);
+    for (VmConfig c : list()) SnapshotStore.recover(c);
+  }
+
+  /** 下一台的目录（还没建）。编号只增不减：新的一台不会沿用删掉那台的失败记录、序列号 */
+  private synchronized File nextDir() {
+    SharedPreferences p = prefs();
+    int n = Math.max(1, p.getInt("vmNext", 1));
+    File[] ds = root.listFiles();
+    if (ds != null)
+      for (File d : ds)
+        if (d.getName().matches("vm\\d{1,8}")) n = Math.max(n, Integer.parseInt(d.getName().substring(2)) + 1);
+    p.edit().putInt("vmNext", n + 1).apply();
+    return new File(root, "vm" + n);
   }
 
   public synchronized List<VmConfig> list() {
@@ -270,9 +292,7 @@ public final class VmStore {
   /** 新建一台（只建目录和 config.json；/data 第一次开机时建，init_boot 由调用方按 Root 准备） */
   public synchronized VmConfig create(String name) {
     root.mkdirs();
-    int n = 1;
-    while (new File(root, "vm" + n).exists()) n++;
-    File d = new File(root, "vm" + n);
+    File d = nextDir();
     d.mkdirs();
     VmConfig c = new VmConfig(d.getName(), d);
     c.name = name;
@@ -282,8 +302,11 @@ public final class VmStore {
     return c;
   }
 
+  /** 连快照一起删。先改名（一下子就从列表里没了，删到一半被杀也不会留下缺文件的一台），再在后台慢慢删文件 */
   public synchronized void delete(VmConfig c) {
-    deleteTree(c.dir);
+    File d = new File(root, DEL + c.id);
+    if (c.dir.renameTo(d)) new Thread(() -> deleteTree(d), "vm-delete").start();
+    else deleteTree(c.dir);
     vms.remove(c);
   }
 
@@ -326,71 +349,142 @@ public final class VmStore {
     prepareInitBoot(c);
   }
 
-  /** 复制一台：配置、/data（只拷有数据的部分，保持稀疏）、init_boot */
-  public VmConfig cloneVm(VmConfig src, String name, Progress pr) throws IOException {
-    VmConfig c = create(name);
-    c.system = src.system;
-    c.cpus = src.cpus;
-    c.memMb = src.memMb;
-    c.res = src.res;
-    c.dpi = src.dpi;
-    c.root = src.root;
-    c.net = src.net;
-    c.autoEnter = src.autoEnter;
-    c.save();
-    try {
-      File ib = BootLoader.initBoot(src.dir);
-      if (ib.exists()) sparseCopy(ib, BootLoader.initBoot(c.dir), null);
-      else prepareInitBoot(c);
-      if (src.userdata().exists()) sparseCopy(src.userdata(), c.userdata(), pr);
-    } catch (IOException e) {
-      delete(c);
-      throw e;
-    }
+  // ---- 做好了才算数的新虚拟手机（复制一台、从备份导入） ----
+
+  /**
+   * 还没做好的一台：放在 vms/.new-N/，没有 config.json，也不在列表里。往里写完镜像、填好字段后 {@link #adopt}；
+   * 中途出错由调用方 deleteTree(t.dir)，被杀了下次打开 App 清掉。
+   */
+  synchronized VmConfig newDraft(String name) throws IOException {
+    root.mkdirs();
+    int n = 1;
+    while (new File(root, NEW + n).exists()) n++;
+    File d = new File(root, NEW + n);
+    if (!d.mkdirs()) throw new IOException("建不了目录 " + d.getName());
+    VmConfig t = new VmConfig(d.getName(), d);
+    t.name = name;
+    return t;
+  }
+
+  /** 做好了：写 config.json，整个目录改名成正式的 vmN（这一步是原子的），放进列表 */
+  synchronized VmConfig adopt(VmConfig t) throws IOException {
+    t.created = System.currentTimeMillis();
+    t.saveOrThrow();
+    SparseFiles.syncDir(t.dir);
+    File d = nextDir();
+    SparseFiles.move(t.dir, d);
+    SparseFiles.syncDir(root);
+    VmConfig c = VmConfig.load(d);
+    vms.add(c);
     return c;
   }
 
-  public interface Progress {
-    void step(long done, long total);
+  /** 复制一台：配置、/data（只拷有数据的部分，保持稀疏）、init_boot。拷完才出现在列表里 */
+  VmConfig cloneVm(VmConfig src, String name, SparseFiles.Progress pr) throws IOException {
+    String why = SnapshotStore.blocked(src);
+    if (why != null) throw new IOException(why);
+    requireSpace(root, SnapshotStore.need(src.dir));
+    VmConfig t = newDraft(name);
+    t.system = src.system;
+    t.cpus = src.cpus;
+    t.memMb = src.memMb;
+    t.res = src.res;
+    t.dpi = src.dpi;
+    t.root = src.root;
+    t.net = src.net;
+    t.autoEnter = src.autoEnter;
+    try {
+      File ib = BootLoader.initBoot(src.dir);
+      if (ib.exists()) SparseFiles.copy(ib, BootLoader.initBoot(t.dir), null);
+      else prepareInitBoot(t);
+      if (src.userdata().exists()) SparseFiles.copy(src.userdata(), t.userdata(), pr);
+      return adopt(t);
+    } catch (IOException | RuntimeException | Error e) {
+      deleteTree(t.dir);
+      if (String.valueOf(e.getMessage()).contains("ENOSPC")) throw new IOException("手机空间不够");
+      throw e;
+    }
   }
 
-  /** 拷稀疏文件：用 SEEK_DATA / SEEK_HOLE 只拷有数据的区段，再把全零的 64 KB 块跳过 */
-  static void sparseCopy(File from, File to, Progress pr) throws IOException {
-    long len = from.length();
-    try (java.io.RandomAccessFile in = new java.io.RandomAccessFile(from, "r");
-         java.io.RandomAccessFile out = new java.io.RandomAccessFile(to, "rw")) {
-      out.setLength(0);
-      out.setLength(len);
-      FileDescriptor fd = in.getFD();
-      byte[] buf = new byte[1 << 16];
-      long pos = 0, done = 0, used = Math.max(1, usedBytes(from));
-      while (pos < len) {
-        long data, hole;
-        try {
-          data = android.system.Os.lseek(fd, pos, 3 /* SEEK_DATA */);
-          hole = android.system.Os.lseek(fd, data, 4 /* SEEK_HOLE */);
-        } catch (Throwable e) {  // 不支持（或已经没有数据了：ENXIO）
-          if (e instanceof android.system.ErrnoException && ((android.system.ErrnoException) e).errno == 6) break;
-          data = pos;
-          hole = len;
-        }
-        in.seek(data);
-        for (long p = data; p < hole; ) {
-          int n = (int) Math.min(buf.length, hole - p);
-          in.readFully(buf, 0, n);
-          boolean zero = true;
-          for (int i = 0; i < n && zero; i++) zero = buf[i] == 0;
-          if (!zero) {
-            out.seek(p);
-            out.write(buf, 0, n);
-          }
-          p += n;
-          done += n;
-          if (pr != null) pr.step(Math.min(done, used), used);
-        }
-        pos = hole;
+  /**
+   * 从备份文件建一台新的（现有的都不动）。读到末尾、校验都对了才出现在列表里。
+   * 备份用的系统这台手机上没有就抛 {@link VmBackup.NeedSystem}（在写 /data 之前）。
+   */
+  VmConfig importBackup(java.io.InputStream in, SparseFiles.Progress pr) throws IOException {
+    root.mkdirs();
+    VmConfig t = newDraft("");
+    try {
+      VmBackup.Head h = VmBackup.read(in, t.dir, x -> {
+        String s = findSystem(x.gsi ? "gsi" : VmConfig.STOCK, x.systemInfo);
+        if (s == null) throw new VmBackup.NeedSystem(x.systemTitle());
+        requireSpace(root, x.used);
+        t.system = s;
+      }, (done, all) -> {
+        // used 是备份里自己写的，不能全信：真快写满时停下来，别把手机塞满
+        if (disk.free(root) < RESERVE / 4) throw new IOException("手机空间不够");
+        if (pr != null) pr.step(done, all);
+      });
+      h.fill(t, maxCpus(), totalRamMb());
+      t.name = freeName(h.name);
+      return adopt(t);
+    } catch (IOException | RuntimeException | Error e) {
+      deleteTree(t.dir);
+      throw e;
+    }
+  }
+
+  /**
+   * 快照 / 备份里记的系统，在这台手机上是哪一个。GSI 编号还在就是它；删了以后重新导入过、或者换了手机，编号会变，
+   * 就按导入时记的说明（文件名去掉扩展名 + 文件系统和大小）找同一个。找不到返回 null
+   */
+  String findSystem(String system, String info) {
+    if (!system.startsWith("gsi")) return VmConfig.STOCK;
+    for (SystemImport s : gsis()) if (VmConfig.gsi(s.id()).equals(system)) return system;
+    String want = SystemImport.sameKey(info);
+    if (!want.isEmpty()) for (SystemImport s : gsis()) if (SystemImport.sameKey(s.info()).equals(want)) return VmConfig.gsi(s.id());
+    return null;
+  }
+
+  /** 有几份快照用这个导入的系统 */
+  int snapshotsOf(SystemImport s) {
+    int n = 0;
+    for (VmConfig c : list()) for (SnapshotStore.Snap x : SnapshotStore.list(c)) if (VmConfig.gsi(s.id()).equals(findSystem(x.system, x.info))) n++;
+    return n;
+  }
+
+  // ---- 空间 ----
+
+  /** 拷大文件以后手机至少还要剩这么多（虚拟机开着时 /data 还会长，手机自己也要用） */
+  static final long RESERVE = 1L << 30;
+
+  /** 问文件系统的两件事。单测里换掉：Robolectric 的 Os.stat 恒返回 0，也没法真的把盘写满 */
+  static class Disk {
+    /** 一个文件实际占多少（稀疏文件只算有数据的块） */
+    long used(File f) {
+      try {
+        return android.system.Os.stat(f.getPath()).st_blocks * 512;
+      } catch (Throwable e) {
+        return f.length();
       }
     }
+
+    long free(File d) {
+      return d.getUsableSpace();
+    }
+  }
+
+  static volatile Disk disk = new Disk();
+
+  /** 再写 need 字节放不放得下；放不下返回给人看的原因 */
+  static String noSpace(File dir, long need) {
+    long free = disk.free(dir);
+    return free >= need + RESERVE ? null
+        : "手机空间不够：要 " + sizeText(need) + "，另外留 " + sizeText(RESERVE) + "，现在只剩 " + sizeText(free);
+  }
+
+  static void requireSpace(File dir, long need) throws IOException {
+    String why = noSpace(dir, need);
+    if (why != null) throw new IOException(why);
   }
 
   /** 文件实际占的空间（稀疏文件只算有数据的块） */
@@ -402,11 +496,7 @@ public final class VmStore {
       if (fs != null) for (File x : fs) s += usedBytes(x);
       return s;
     }
-    try {
-      return android.system.Os.stat(f.getPath()).st_blocks * 512;
-    } catch (Throwable e) {
-      return f.length();
-    }
+    return disk.used(f);
   }
 
   static void deleteTree(File f) {
@@ -460,13 +550,11 @@ public final class VmStore {
   }
 
   private VmConfig newFromPrefs(String name, SharedPreferences p) {
-    int n = 1;
-    while (new File(root, "vm" + n).exists()) n++;
-    File d = new File(root, "vm" + n);
+    File d = nextDir();
     d.mkdirs();
     VmConfig c = new VmConfig(d.getName(), d);
     c.name = name;
-    c.created = System.currentTimeMillis() + n;
+    c.created = System.currentTimeMillis() + Integer.parseInt(c.id.substring(2));
     c.cpus = p.getInt("ncpus", 4);
     c.memMb = p.getInt("memMb", 0);
     c.res = p.getInt("res", RES_FOLLOW);
@@ -492,7 +580,7 @@ public final class VmStore {
   }
 
   public long freeBytes() {
-    return ctx.getFilesDir().getUsableSpace();
+    return disk.free(ctx.getFilesDir());
   }
 
   /** 自动档：手机内存的 1/3，2–8 GB，按 512 MB 取整 */

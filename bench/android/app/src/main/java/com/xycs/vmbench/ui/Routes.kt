@@ -28,6 +28,7 @@ fun RouteHost(r: Route) {
     is Route.Log -> withVm(r.id) { LogsScreen(it) }
     is Route.LogFile -> withVm(r.id) { LogFileScreen(it, r.path) }
     Route.ImportGsi -> ImportGsiScreen()
+    Route.ImportBackup -> ImportBackupScreen()
     Route.Kernel -> KernelScreen()
     Route.Storage -> StorageScreen()
     Route.Developer -> DeveloperScreen()

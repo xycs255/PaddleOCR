@@ -50,12 +50,13 @@ internal fun createFromDraft(done: (VmConfig) -> Unit) {
   val src = d.cloneFrom?.let { store.find(it) }
   var made: VmConfig? = null
   Setup.createError = null
-  val began = engine.runJob(if (src != null) "复制「${src.name}」" else "创建「${d.name}」", {
+  val began = engine.runJob(if (src != null) "复制「${src.name}」" else "创建「${d.name}」", src != null, {
     try {
       made = if (src != null) {
         store.cloneVm(src, d.name) { done, all ->
           Setup.copyDone = done
           Setup.copyAll = all
+          engine.jobStep(done, all)
         }
       } else {
         val c = store.create(d.name.ifBlank { store.freeName("虚拟手机") })
@@ -79,6 +80,6 @@ internal fun createFromDraft(done: (VmConfig) -> Unit) {
       Setup.createError = e.message ?: e.javaClass.simpleName
       throw e
     }
-  }) { made?.let(done) }
+  }, { made?.let(done) }, null)
   if (!began) Setup.createError = "有别的操作在进行：${engine.job ?: "稍后再试"}"  // 不写的话准备页会一直空等
 }

@@ -1,0 +1,166 @@
+package com.xycs.vmbench
+
+import android.net.Uri
+import android.os.Looper
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+import java.time.Duration
+
+/** 快照、备份的界面流程（点了以后真的做没做、拦没拦） */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+class SnapshotUiTest {
+  private lateinit var act: VmActivity
+
+  private fun open(): VmStore {
+    StoreFixture.fresh()
+    act = Robolectric.buildActivity(VmActivity::class.java).setup().get()
+    AppState.dialog = null
+    return store
+  }
+
+  private fun idle(ms: Long = 600) {
+    for (i in 0 until 6) {
+      androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms / 6))
+      Thread.sleep(20)  // 读列表在 IO 线程
+    }
+  }
+
+  private fun waitJob() {
+    var n = 0
+    while (engine.job != null && n++ < 500) Thread.sleep(10)
+    assertNull(engine.job)
+    Thread.sleep(50)
+    idle()
+  }
+
+  private fun fakeProcess() = object : Process() {
+    override fun getOutputStream() = null
+    override fun getInputStream() = null
+    override fun getErrorStream() = null
+    override fun waitFor() = 0
+    override fun exitValue() = 0
+    override fun destroy() {}
+  }
+
+  private fun setVm(p: Process?) = VmEngine::class.java.getDeclaredField("vm").apply { isAccessible = true }.set(engine, p)
+
+  @Test fun takeThenRestoreThroughTheDialogs() {
+    val st = open()
+    val c = StoreFixture.vm(st, "主力机", 1)
+    takeSnapshot(c)
+    val ask = AppState.dialog!!
+    assertEquals("拍", ask.confirm)
+    AppState.dialog = null
+    ask.onConfirm("  装模块之前 ")
+    waitJob()
+    val s = SnapshotStore.list(c).single()
+    assertEquals("装模块之前", s.name)
+    StoreFixture.img(c.userdata(), 2, false)
+    // 默认的那项：先留住现在的
+    restoreSnapshot(c, s)
+    AppState.dialog!!.onPick(0)
+    waitJob()
+    assertEquals(1, StoreFixture.mark(c.userdata()))
+    assertEquals(2, SnapshotStore.list(c).size)
+    // 丢掉现在的：还要再问一次才做
+    AppState.dialog = null
+    restoreSnapshot(c, SnapshotStore.list(c)[0])
+    AppState.dialog!!.onPick(1)
+    assertNull(engine.job)
+    val sure = AppState.dialog!!
+    assertTrue(sure.danger)
+    sure.onConfirm("")
+    waitJob()
+    assertEquals(2, StoreFixture.mark(c.userdata()))
+    assertEquals(2, SnapshotStore.list(c).size)
+  }
+
+  @Test fun runningVmIsLeftAlone() {
+    val st = open()
+    val c = StoreFixture.vm(st, "主力机", 1)
+    val s = SnapshotStore.take(st, c, "a", null)
+    engine.current = c
+    setVm(fakeProcess())
+    takeSnapshot(c)
+    restoreSnapshot(c, s)
+    exportBackup(c)
+    deleteVmConfirm(c)
+    assertNull(AppState.dialog)
+    exportBackup(c, s)  // 快照可以在开着时导出
+    assertNotNull(AppState.dialog)
+    AppState.dialog = null
+    setVm(null)
+    engine.current = null
+    // 弹窗开着的时候开了机：点确认时再拦一次
+    restoreSnapshot(c, s)
+    val d = AppState.dialog!!
+    engine.current = c
+    setVm(fakeProcess())
+    d.onPick(0)
+    assertNull(engine.job)
+    setVm(null)
+    engine.current = null
+    assertEquals(1, SnapshotStore.list(c).size)
+  }
+
+  @Test fun pendingRestoreBlocksEverythingButDelete() {
+    val st = open()
+    val c = StoreFixture.vm(st, "主力机", 1)
+    StoreFixture.put(File(c.dir, "restore.json"), *"""{"system":"stock","root":"none","files":["userdata.img"]}""".toByteArray())
+    val why = engine.cannotStart(c)
+    assertNotNull(why)
+    factoryResetConfirm(c)
+    takeSnapshot(c)
+    assertNull(AppState.dialog)
+    engine.ksuPatch(c, "nova", null)
+    engine.ksuRestoreStock(c, null)
+    assertNull("init_boot 也还没换完，不能改", engine.job)
+    continueRestore(c)  // userdata.img 已经换好了：把剩下的做完
+    waitJob()
+    assertFalse(SnapshotStore.pending(c))
+    assertEquals("none", c.root)
+    factoryResetConfirm(c)
+    assertNotNull(AppState.dialog)
+  }
+
+  @Test fun exportIsReadBackAndRemovedOnFailure() {
+    val st = open()
+    val c = StoreFixture.vm(st, "主力机", 1)
+    val f = File(RuntimeEnvironment.getApplication().cacheDir, "a.vmbak.zip")
+    val cr = RuntimeEnvironment.getApplication().contentResolver
+    val uri = Uri.fromFile(f)
+    val seen = ArrayList<String?>()
+    assertTrue(exportTo(cr, uri, c, null) { _, _ -> if (seen.lastOrNull() != jobNote) seen.add(jobNote) })
+    assertEquals("先写、再读回来检查", 2, seen.size)
+    assertNull(jobNote)
+    assertEquals(1, StoreFixture.mark(st.importBackup(f.inputStream(), null).userdata()))
+    val bad = StoreFixture.why { exportTo(cr, Uri.parse("content://nobody/私密文件名"), c, null) { _, _ -> } }
+    assertFalse("原因会进日志，不能带文件名", bad.contains("私密"))
+    try {
+      exportTo(cr, uri, c, null) { _, _ -> throw GuestShell.Cancelled() }
+      org.junit.Assert.fail()
+    } catch (e: GuestShell.Cancelled) {
+    }
+    assertNull(jobNote)
+  }
+
+  @Test fun storageSplit() {
+    assertEquals(5L, metaBytes(100, 60, 35))
+    assertEquals("几个数先后量的，差成负数当 0", 0L, metaBytes(90, 60, 35))
+  }
+}

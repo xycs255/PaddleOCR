@@ -112,6 +112,14 @@ public final class VmConfig {
 
   public synchronized void save() {
     try {
+      saveOrThrow();
+    } catch (IOException ignored) {
+    }
+  }
+
+  /** 写不进去要让调用方知道的地方用（恢复快照、导入备份）：/data 换了、设置没换，系统就对不上了 */
+  synchronized void saveOrThrow() throws IOException {
+    try {
       JSONObject o = new JSONObject();
       o.put("name", name).put("system", system).put("cpus", cpus).put("memMb", memMb).put("res", res).put("dpi", dpi)
           .put("root", root).put("net", net).put("autoBoot", autoBoot).put("autoEnter", autoEnter)
@@ -121,8 +129,12 @@ public final class VmConfig {
         out.write(o.toString(2).getBytes(StandardCharsets.UTF_8));
         out.getFD().sync();
       }
-      if (!tmp.renameTo(new File(dir, "config.json"))) tmp.delete();
-    } catch (Exception ignored) {
+      if (!tmp.renameTo(new File(dir, "config.json"))) {
+        tmp.delete();
+        throw new IOException("写不了 config.json");
+      }
+    } catch (JSONException e) {
+      throw new IOException(e);
     }
   }
 }

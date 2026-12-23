@@ -41,9 +41,9 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-// 存储（样稿 S24）：占用总览（堆叠条 + 图例）、每台虚拟手机占多少、系统和其他（系统镜像、导入的 GSI、快照（以后）、缓存）、删除全部数据。
+// 存储（样稿 S24）：占用总览（堆叠条 + 图例）、每台虚拟手机占多少、系统和其他（系统镜像、导入的 GSI、快照、缓存）、删除全部数据。
 // 大小都在后台线程算（稀疏文件按实际占用，目录要走一遍），算好之前显示「—」。
-// 堆叠条的颜色是样稿定死的（两个主题都用同一组）；快照还没有，只留一行「以后」，不给大小也不进条。
+// 堆叠条的颜色是样稿定死的（两个主题都用同一组）。快照在每台自己的目录里，单独算、单独一段。
 
 private val C_VM = Color(0xFF9B8CFF)
 private val C_IMAGE = Color(0xFFDCD6FF)
@@ -54,7 +54,7 @@ private val C_CACHE = Color(0xFF5C6270)
 /** 「删除全部数据」正在后台删：删完前整页盖住不让点（删的时候 store 的锁被占着，这时进别的页或开机会卡住界面线程） */
 private var deletingAll by mutableStateOf(false)
 
-private class VmRow(val id: String, val name: String, val dataBytes: Long, val metaBytes: Long, val fails: Int, val failed: Boolean)
+private class VmRow(val id: String, val name: String, val dataBytes: Long, val metaBytes: Long, val snapBytes: Long, val snaps: Int, val fails: Int, val failed: Boolean)
 
 private class StoreData(
   val vms: List<VmRow>,
@@ -65,15 +65,20 @@ private class StoreData(
   val free: Long,
 ) {
   val vmBytes get() = vms.sumOf { it.dataBytes + it.metaBytes }
-  val total get() = vmBytes + imageBytes + gsiBytes + cacheBytes
+  val snapBytes get() = vms.sumOf { it.snapBytes }
+  val total get() = vmBytes + snapBytes + imageBytes + gsiBytes + cacheBytes
 }
+
+/** 整个目录减去 /data 和快照，剩下的是设置和日志。几个数不是同一瞬间量的，差成负数就当 0 */
+internal fun metaBytes(all: Long, data: Long, snap: Long): Long = maxOf(0L, all - data - snap)
 
 /** 后台线程调：各项占多大。缓存 = 共享目录 + App 缓存目录（渲染器自己的 gfx 文件不算，清理时也不动） */
 private fun loadStorage(): StoreData {
   val rows = store.list().map { c ->
     val data = VmStore.usedBytes(c.userdata())
     val all = VmStore.usedBytes(c.dir)
-    VmRow(c.id, c.name, data, maxOf(0L, all - data), failedHistory(c).size, lastBootFailed(c))
+    val snap = VmStore.usedBytes(SnapshotStore.dir(c))
+    VmRow(c.id, c.name, data, metaBytes(all, data, snap), snap, SnapshotStore.list(c).size, failedHistory(c).size, lastBootFailed(c))
   }
   val gsis = store.gsis()
   val cache = VmStore.usedBytes(engine.shareDir()) +
@@ -110,7 +115,7 @@ private fun StorageBody() {
   val p = LocalPal.current
   var rev by remember { mutableIntStateOf(0) }
   var busy by remember { mutableStateOf(false) }
-  val data by produceState<StoreData?>(null, rev, engine.downloading) { value = withContext(Dispatchers.IO) { loadStorage() } }
+  val data by produceState<StoreData?>(null, rev, engine.downloading, engine.job == null) { value = withContext(Dispatchers.IO) { loadStorage() } }
   val d = data
   fun s(b: Long?) = if (b == null) "—" else VmStore.sizeText(b)
 
@@ -134,17 +139,17 @@ private fun StorageBody() {
       }
       Spacer(Modifier.height(18.dp))
       // 浅色主题下堆叠条的浅色段（系统镜像）和卡片底色差不多，加一圈细边
-      val segs = if (d == null) emptyList() else listOf(d.vmBytes to C_VM, d.imageBytes to C_IMAGE, d.gsiBytes to C_GSI, d.cacheBytes to C_CACHE)
+      val segs = if (d == null) emptyList() else listOf(d.vmBytes to C_VM, d.imageBytes to C_IMAGE, d.gsiBytes to C_GSI, d.snapBytes to C_SNAP, d.cacheBytes to C_CACHE)
       StackedBar(
         segs,
         if (d == null) "占用比例：计算中"
-        else "占用比例：虚拟手机 ${s(d.vmBytes)}，系统镜像 ${s(d.imageBytes)}，导入的 GSI ${s(d.gsiBytes)}，缓存 ${s(d.cacheBytes)}",
+        else "占用比例：虚拟手机 ${s(d.vmBytes)}，系统镜像 ${s(d.imageBytes)}，导入的 GSI ${s(d.gsiBytes)}，快照 ${s(d.snapBytes)}，缓存 ${s(d.cacheBytes)}",
       )
       Spacer(Modifier.height(8.dp))
       LegendRow(C_VM, "虚拟手机", d?.let { s(it.vmBytes) } ?: "—")
       LegendRow(C_IMAGE, "系统镜像", d?.let { s(it.imageBytes) } ?: "—")
       LegendRow(C_GSI, "导入的 GSI", d?.let { s(it.gsiBytes) } ?: "—")
-      LegendRow(C_SNAP, "快照", null, badge = "以后")
+      LegendRow(C_SNAP, "快照", d?.let { s(it.snapBytes) } ?: "—")
       LegendRow(C_CACHE, "缓存", d?.let { s(it.cacheBytes) } ?: "—")
     }
 
@@ -161,11 +166,11 @@ private fun StorageBody() {
             r.failed -> "/data ${s(r.dataBytes)} · 开机失败日志 ${r.fails} 份"
             r.fails > 0 -> "/data ${s(r.dataBytes)} · 设置和日志 ${s(r.metaBytes)} · 失败日志 ${r.fails} 份"
             else -> "/data ${s(r.dataBytes)} · 设置和日志 ${s(r.metaBytes)}"
-          }
+          } + if (r.snaps > 0) " · 快照 ${r.snaps} 份 ${s(r.snapBytes)}" else ""
           ListRow(
             r.name, sub,
             leading = { PhoneGlyph(r.failed) },
-            trailing = { T(s(r.dataBytes + r.metaBytes), 14, p.text, mono = true, maxLines = 1) },
+            trailing = { T(s(r.dataBytes + r.metaBytes + r.snapBytes), 14, p.text, mono = true, maxLines = 1) },
             chevron = true, onClick = { AppState.go(Route.Detail(r.id)) }, minHeight = 60.dp,
             divider = i < d.vms.lastIndex,
           )
@@ -194,10 +199,14 @@ private fun StorageBody() {
         trailing = { T(s(d?.gsiBytes), 14, p.text, mono = true, maxLines = 1) },
         chevron = true, onClick = { AppState.go(Route.Library) }, minHeight = 60.dp,
       )
-      // 快照还没做：只留行和「以后」，不给大小，也不能点
+      val withSnaps = d?.vms?.filter { it.snaps > 0 } ?: emptyList()
       ListRow(
-        "快照", "给每台虚拟手机存下某一刻的状态",
-        leading = { Marker(C_SNAP) }, titleBadge = "以后", enabled = false, minHeight = 60.dp,
+        "快照",
+        if (d == null) null else if (withSnaps.isEmpty()) "还没有快照；在每台的详情页里拍"
+        else "${withSnaps.sumOf { it.snaps }} 份" + if (withSnaps.size > 1) "，分在 ${withSnaps.size} 台里" else "，「${withSnaps[0].name}」的",
+        leading = { Marker(C_SNAP) },
+        trailing = { T(s(d?.snapBytes), 14, p.text, mono = true, maxLines = 1) },
+        chevron = withSnaps.isNotEmpty(), onClick = if (withSnaps.isEmpty()) null else ({ openSnapshots(withSnaps) }), minHeight = 60.dp,
       )
       ListRow(
         "重新下载系统镜像", "删掉现在的，重新下载 ${AndroidImage.ZIP_SIZE / 1000000} MB；各台的 /data 不动",
@@ -223,6 +232,12 @@ private fun StorageBody() {
       T("删掉所有虚拟手机和系统镜像，回到刚装好的样子", 12, p.text3, align = TextAlign.Center, modifier = Modifier.padding(top = 4.dp))
     }
   }
+}
+
+/** 只有一台有快照就直接进它的快照页，好几台就先选 */
+private fun openSnapshots(l: List<VmRow>) {
+  if (l.size == 1) AppState.go(Route.Snapshots(l[0].id))
+  else AppState.choose("哪一台的快照", l.map { "${it.name}（${it.snaps} 份 · ${VmStore.sizeText(it.snapBytes)}）" }, -1) { AppState.go(Route.Snapshots(l[it].id)) }
 }
 
 /** 堆叠条（高 16、圆角 8，段间隔 2，最窄 4dp）。只在组合变了才重画，画的时候不新建对象 */
@@ -259,21 +274,15 @@ private fun StackedBar(segs: List<Pair<Long, Color>>, desc: String) {
   }
 }
 
-/** 图例一行：色块 + 名字（+「以后」）+ 右边的大小（没有就不画） */
+/** 图例一行：色块 + 名字 + 右边的大小 */
 @Composable
-private fun LegendRow(color: Color, label: String, value: String?, badge: String? = null) {
+private fun LegendRow(color: Color, label: String, value: String) {
   val p = LocalPal.current
   Row(Modifier.fillMaxWidth().heightIn(min = 36.dp), verticalAlignment = Alignment.CenterVertically) {
     Marker(color, padded = false)
     Spacer(Modifier.width(12.dp))
-    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-      T(label, 14, p.text, maxLines = 1)
-      if (badge != null) {
-        Spacer(Modifier.width(8.dp))
-        Badge(badge)
-      }
-    }
-    if (value != null) T(value, 14, p.text, mono = true, maxLines = 1)
+    T(label, 14, p.text, maxLines = 1, modifier = Modifier.weight(1f))
+    T(value, 14, p.text, mono = true, maxLines = 1)
   }
 }
 
@@ -324,7 +333,7 @@ private fun confirmDeleteAll(busy: Boolean) {
     AppState.host.toast(why)
     return
   }
-  AppState.confirm("删除全部数据？", "所有虚拟手机、系统镜像、导入的 GSI 都删掉，回到第一次打开的样子。", "继续", danger = true) {
+  AppState.confirm("删除全部数据？", "所有虚拟手机（连同快照）、系统镜像、导入的 GSI 都删掉，回到第一次打开的样子。", "继续", danger = true) {
     AppState.confirm("真的全部删掉？", "删掉之后不能恢复：虚拟手机里装的 App 和数据、系统镜像、导入的系统都没了。", "全部删除", danger = true) {
       deletingAll = true
       Thread({

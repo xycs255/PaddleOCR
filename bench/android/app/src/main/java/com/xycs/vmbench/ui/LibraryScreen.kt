@@ -33,14 +33,14 @@ import kotlinx.coroutines.withContext
 // 系统库（样稿 S17，导航页）：内置的 Android 14 原版 + 导入的各个 GSI + 内核入口 + 扩展（以后）。
 // 大小、导入的列表都在后台线程算（目录要走一遍），算好之前先显示「—」；随引擎变的（下载进度、在用台数）放在 LiveTick 里。
 
-private class GsiEntry(val id: String, val title: String, val info: String, val bytes: Long, val users: Int)
+private class GsiEntry(val id: String, val title: String, val info: String, val bytes: Long, val users: Int, val snaps: Int)
 
 private class LibData(val imageBytes: Long, val gsis: List<GsiEntry>)
 
 /** 后台线程调：系统镜像和每个导入系统占多大、几台在用 */
 private fun loadLib(): LibData {
   val img = VmStore.usedBytes(store.image.dir)
-  val list = store.gsis().map { g -> GsiEntry(g.id(), g.title(), g.info(), VmStore.usedBytes(g.dir), store.usersOf(g)) }
+  val list = store.gsis().map { g -> GsiEntry(g.id(), g.title(), g.info(), VmStore.usedBytes(g.dir), store.usersOf(g), store.snapshotsOf(g)) }
   return LibData(img, list)
 }
 
@@ -250,7 +250,8 @@ private fun confirmDeleteGsi(entry: GsiEntry, done: () -> Unit) {
   }
   val n = entry.users
   AppState.confirm("删除「$title」？",
-    if (n > 0) "有 $n 台虚拟手机在用它，删了它们就开不了机（可以在设置里换一个系统）。" else "没有虚拟手机在用它。",
+    (if (n > 0) "有 $n 台虚拟手机在用它，删了它们就开不了机（可以在设置里换一个系统）。" else "没有虚拟手机在用它。") +
+      if (entry.snaps > 0) "还有 ${entry.snaps} 份快照用它：删了以后要重新导入同一个系统才能恢复。" else "",
     "删除", danger = true) {
     Thread({
       store.gsis().firstOrNull { it.id() == id }?.delete()
