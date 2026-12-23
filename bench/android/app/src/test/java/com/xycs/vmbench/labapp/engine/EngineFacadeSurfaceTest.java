@@ -19,7 +19,7 @@ public class EngineFacadeSurfaceTest {
     "crashText", "deviceFacts", "deviceLine", "digestNow", "errorLines", "failedLogs", "findVm", "forceStop", "gfxModeStale",
     "gfxStatsAndReset", "gpuProbeRun", "gpuProbeRunC", "gpuProbeRunCQti", "gpuRamp", "gpuSelftestPref", "guardPrefs", "guestVsyncHz",
     "listen", "m1Run", "measureSmoothness", "needsRelaunch", "netDiagnose", "newestLog", "perfBoth", "perfHostOnly", "perfMetrics",
-    "perfRun", "perfWaitRemainingSec", "phantomLimitOff", "restart", "restorePrefs", "runBench", "runMode", "sceneRun", "setAutoSwipe",
+    "perfRun", "perfWaitRemainingSec", "phantomLimitOff", "restart", "restorePrefs", "runBench", "runMode", "sceneRun", "selfCheckCancel", "selfCheckResult", "selfCheckRun", "setAutoSwipe",
     "setCohostTestPref", "setGpuRamp", "setGpuSelftestPref", "setRunMode", "shutdown", "snap", "start", "stopBench"
   };
   private static final Pattern FORBIDDEN = Pattern.compile(

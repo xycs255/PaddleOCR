@@ -96,7 +96,7 @@ public final class LabActionsTableTest {
         }
         // 快照
         check("T0 动作", names(doc, "T0").equals("lab.ping,lab.selftest,lab.off,device.facts,engine.status,digest.collect,log.tail,frame.stats,history.list,cancel"));
-        check("T1 动作", names(doc, "T1").equals("vm.boot,vm.stop,vm.restart,bench.m0,bench.m0.both,bench.mech,cohost.m1,cohost.c0,gpu.g0a,gpu.g2,vm.netdiag,vm.scene,vm.smooth"));
+        check("T1 动作", names(doc, "T1").equals("vm.boot,vm.stop,vm.restart,bench.m0,bench.m0.both,bench.mech,cohost.m1,cohost.c0,gpu.g0a,gpu.g2,vm.netdiag,vm.scene,vm.check,vm.smooth"));
         check("T2 动作", names(doc, "T2").equals("gpu.g0b,gpu.g0c,gpu.qti"));
         check("TR 动作", names(doc, "TR").equals("root.virt,root.cpufreq,root.thermal,root.selinux,root.sample"));
         StringBuilder any = new StringBuilder(), fg = new StringBuilder();
@@ -107,7 +107,7 @@ public final class LabActionsTableTest {
         }
         check("只有 lab.ping / device.facts 可用 session=*", any.toString().equals("lab.ping device.facts "));
         check("前台动作", fg.toString().equals("vm.smooth gpu.g0b "));
-        check("动作总数 31", seen.size() == 31);
+        check("动作总数 32", seen.size() == 32);
         // 永不进白名单的名字
         String[] never = {"shell", "exec", "send", "sendCommand", "importApk", "install", "cloneVm", "factoryReset", "setGfxMode", "extraArgs", "shareDir"};
         boolean clean = true;

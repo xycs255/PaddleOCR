@@ -252,6 +252,22 @@ public final class RealEngineFacade implements EngineFacade {
   }
 
   @Override
+  public boolean selfCheckRun() {
+    return eng().selfCheckRun();
+  }
+
+  @Override
+  public void selfCheckCancel() {
+    if (eng().checkBusy) eng().cancelJob();
+  }
+
+  @Override
+  public Map<String, String> selfCheckResult(VmRef vm) {
+    VmConfig c = vm == null ? null : eng().store.find(vm.id);
+    return c == null ? null : LabEngineAccess.selfCheck(c);
+  }
+
+  @Override
   public void netDiagnose() {
     eng().netDiagnose();
   }

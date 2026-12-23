@@ -174,6 +174,15 @@ public interface EngineFacade {
 
   boolean sceneRun();
 
+  /** 开始一键自检；没开始返回 false */
+  boolean selfCheckRun();
+
+  /** 自检在跑就让它停（别的活不动） */
+  void selfCheckCancel();
+
+  /** 这台上次自检：{"time", "ok", "warn", "fail", "skip"（计数）, "bad"（没过的短名字）, "text"}；没测过返回 null */
+  Map<String, String> selfCheckResult(VmRef vm);
+
   void netDiagnose();
 
   void measureSmoothness();

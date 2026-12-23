@@ -344,6 +344,25 @@ final class FakeEngineFacade implements EngineFacade {
     return sceneRunResult;
   }
 
+  boolean checkRunResult = true;
+  java.util.Map<String, String> checkResult;
+
+  @Override
+  public boolean selfCheckRun() {
+    rec("selfCheckRun");
+    return checkRunResult;
+  }
+
+  @Override
+  public void selfCheckCancel() {
+    rec("selfCheckCancel");
+  }
+
+  @Override
+  public java.util.Map<String, String> selfCheckResult(VmRef vm) {
+    return checkResult;
+  }
+
   @Override
   public void netDiagnose() {
     rec("netDiagnose");

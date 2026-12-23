@@ -200,6 +200,10 @@ public final class VmEngine {
   /** 「测流畅度」在跑着（脚本在虚拟机里、App 在合成手势） */
   public volatile boolean smoothBusy;
   public volatile String smoothLabel;
+  /** 一键自检在跑（同时也占着 job） */
+  public volatile boolean checkBusy;
+  /** 自检现在做到哪一项 */
+  public volatile String checkLabel;
   public final StringBuilder benchLog = new StringBuilder();
 
   private final ArrayDeque<String> lines = new ArrayDeque<>();
@@ -597,15 +601,17 @@ public final class VmEngine {
     // 画面流畅度（「测流畅度」收到的）接在现场后面；没测过就不放。有流畅度这一段时现场只留头几段，总长才放得下
     String sm = c != null && c.id.equals(smoothVm) ? smooth.section(LogDigest.SMOOTH_BUDGET) : null;
     String sc = c != null && c.id.equals(sceneVm) ? scene.section(sm != null ? LogDigest.SCENE_BUDGET_WITH_SMOOTH : LogDigest.SCENE_BUDGET) : null;
+    SelfCheck.Report cr = c != null ? selfCheckReport(c) : null;
+    String ck = cr != null ? cr.section() : null;
     String gp = gpuSection(LogDigest.GPU_BUDGET);
     String gc = gpuCSection(LogDigest.GPU_C_BUDGET);
     {
       // 可选段合起来不能把基础摘要（至少 8000 字）挤掉：现场 + 流畅度之外剩下的字数分给两个 GPU 段
-      int[] bud = LogDigest.gpuBudgets(sc != null ? sc.length() : 0, sm != null ? sm.length() : 0, gp != null ? gp.length() : 0, gc != null ? gc.length() : 0);
+      int[] bud = LogDigest.gpuBudgets((sc != null ? sc.length() : 0) + (ck != null ? ck.length() : 0), sm != null ? sm.length() : 0, gp != null ? gp.length() : 0, gc != null ? gc.length() : 0);
       if (gc != null && bud[1] < LogDigest.GPU_C_BUDGET) gc = gpuCSection(bud[1]);
       if (gp != null && bud[0] < LogDigest.GPU_BUDGET) gp = gpuSection(bud[0]);
     }
-    int reserve = DIGEST_RESERVE + (sc != null ? sc.length() : 0) + (sm != null ? sm.length() : 0) + (gp != null ? gp.length() : 0) + (gc != null ? gc.length() : 0);
+    int reserve = DIGEST_RESERVE + (ck != null ? ck.length() : 0) + (sc != null ? sc.length() : 0) + (sm != null ? sm.length() : 0) + (gp != null ? gp.length() : 0) + (gc != null ? gc.length() : 0);
     File last = c != null ? new File(c.logs(), "last.log") : null;
     String d = last != null && last.length() > 0 ? LogDigest.digest(last, DIGEST_TAIL_BYTES, dev, ERR_LINE, reserve)
         : LogDigest.digest(mine ? lines() : new ArrayList<String>(), dev, ERR_LINE, reserve);
@@ -625,6 +631,7 @@ public final class VmEngine {
       int at = d.indexOf("==里程碑==");
       d = at < 0 ? d + "\n" + m0 : d.substring(0, at) + m0 + d.substring(at);
     }
+    d = LogDigest.insertTop(d, ck);
     d = LogDigest.insertTop(d, sc);
     d = LogDigest.insertTop(d, sm);  // 都插在「启动信息」前面，后插的在后面：现场 → 画面流畅度 → GPU 直通探路 → G0C → 启动信息
     d = LogDigest.insertTop(d, gp);
@@ -2068,7 +2075,7 @@ public final class VmEngine {
       toast("虚拟机正在关机，不抓了");
       return false;
     }
-    if (sceneBusy || perfBusy || ksuBusy || importing || smoothBusy) {
+    if (sceneBusy || perfBusy || ksuBusy || importing || smoothBusy || checkBusy) {
       toast("有别的操作在进行，等它结束");
       return false;
     }
@@ -2135,6 +2142,148 @@ public final class VmEngine {
         + "dumpsys connectivity 2>/dev/null | grep -m1 \"NetworkAgentInfo{\" | grep -oE \"Capabilities: [A-Z_&]*\"; "
         + "logcat -d | grep -E \"NetworkMonitor/\" | grep -E \"PROBE|isCaptivePortal\" | cut -c1-200 | tail -6; "
         + "echo ==网络诊断结束==");
+  }
+
+  // ---- 一键自检 ----
+
+  /** 这台上次自检的结果；没测过返回 null。要读文件，别在界面线程的重组里反复调 */
+  static SelfCheck.Report selfCheckReport(VmConfig c) {
+    return SelfCheck.Report.load(new File(c.logs(), SelfCheck.FILE));
+  }
+
+  /** 开始自检；没开始（没开完机、有别的活）返回 false，已经弹过提示 */
+  public boolean selfCheckRun() {
+    String no = guestBusy();
+    if (no == null && importing) no = "正在装应用，等它装完";
+    VmConfig c = current;
+    if (no != null || c == null) {
+      toast(no != null ? no : "虚拟机没在运行");
+      return false;
+    }
+    final boolean started;
+    synchronized (this) {
+      if (checkBusy) return false;
+      checkBusy = true;
+    }
+    checkLabel = "准备中";
+    started = runJob("自检", true, () -> {
+      try {
+        File old = new File(c.logs(), SelfCheck.FILE);
+        SelfCheck.Report r = new SelfCheck(checkHost(c)).run(appVersion());
+        r.save(old);
+        for (SelfCheck.Item i : r.items) post("自检 " + SelfCheck.MARK[i.state] + " " + i.name + "：" + i.detail);
+        writeLog("自检：" + r.summary());
+        toast("自检做完了：" + r.summary());
+      } finally {
+        checkBusy = false;
+        checkLabel = null;
+      }
+    }, null, null);
+    if (!started) {
+      checkBusy = false;
+      checkLabel = null;
+    }
+    return started;
+  }
+
+  private String appVersion() {
+    try {
+      return ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).versionName;
+    } catch (Exception e) {
+      return "?";
+    }
+  }
+
+  private SelfCheck.Host checkHost(VmConfig c) {
+    return new SelfCheck.Host() {
+      private int at, all;
+
+      @Override
+      public Object session() {
+        return stopping || shuttingDown ? null : vm;
+      }
+
+      @Override
+      public GuestShell guest() {
+        return guest;
+      }
+
+      @Override
+      public boolean clip(String text) throws IOException {
+        return clip.paste(text, () -> {});
+      }
+
+      @Override
+      public void pressBack() {
+        VmScreen.pressKey(VmScreen.KEY_BACK);
+      }
+
+      @Override
+      public String gfxStats() {
+        return LabEngineAccess.gfxStatsAndReset();
+      }
+
+      @Override
+      public void helper(File dst) throws IOException {
+        BootLoader.copyAsset(ctx, "vmclip.jar", dst);
+      }
+
+      @Override
+      public VmSound.Stats sound() {
+        return VmSound.current();
+      }
+
+      @Override
+      public String cannotRotate() {
+        if (!VmGfx.canRotate()) return "这个渲染器转不了屏";
+        if (rotation.landscape() || rotation.busy()) return "现在是横屏：切回竖屏再测";
+        return VmRecorder.active() ? "正在录屏" : null;
+      }
+
+      @Override
+      public String rotate(boolean land) throws IOException {
+        java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        String[] why = new String[1];
+        rotation.set(c.id, land, w -> {
+          why[0] = w;
+          done.countDown();
+        });
+        try {
+          for (int i = 0; i < 350; i++) {
+            if (done.await(200, java.util.concurrent.TimeUnit.MILLISECONDS)) return why[0];
+            if (land) step(-1, 0, null);  // 转回来的时候不管取消，一定等它做完
+          }
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+        return "等了太久没反应";
+      }
+
+      @Override
+      public boolean net() {
+        return c.net;
+      }
+
+      @Override
+      public File disk() {
+        return c.dir;
+      }
+
+      @Override
+      public long now() {
+        return System.currentTimeMillis();
+      }
+
+      @Override
+      public void step(int done, int n, String what) throws IOException {
+        if (done >= 0) {
+          at = done;
+          all = n;
+          checkLabel = what;
+        }
+        jobStep(at, all);
+      }
+    };
   }
 
   // ---- 关机、重启、控制台 ----
@@ -2315,6 +2464,10 @@ public final class VmEngine {
   private boolean ksuReady() {
     if (!booted()) {
       toast("等安卓启动完成");
+      return false;
+    }
+    if (checkBusy) {
+      toast("正在自检，等它做完");
       return false;
     }
     if (ksuBusy || sceneBusy || smoothBusy) {
@@ -2558,7 +2711,7 @@ public final class VmEngine {
       toast("等安卓启动完成再测");
       return false;
     }
-    if (perfBusy || ksuBusy || importing || sceneBusy || smoothBusy) {
+    if (perfBusy || ksuBusy || importing || sceneBusy || smoothBusy || checkBusy) {
       toast("有别的操作在进行，等它结束");
       return false;
     }
@@ -2645,7 +2798,7 @@ public final class VmEngine {
    * 之后「M0 基准」在虚拟机里测完，摘要里的 ==M0 对比== 就能给出 虚拟机/手机 的倍数；没测虚拟机时摘要里只有手机一列。和 perfRun 互斥（perfBusy）。
    */
   public boolean perfHostRun() {
-    if (perfBusy || ksuBusy || importing || sceneBusy || smoothBusy) {
+    if (perfBusy || ksuBusy || importing || sceneBusy || smoothBusy || checkBusy) {
       toast("有别的操作在进行，等它结束");
       return false;
     }
@@ -2866,7 +3019,7 @@ public final class VmEngine {
       toast("两种模式对比正在进行");
       return;
     }
-    if (perfBusy || ksuBusy || importing || sceneBusy || smoothBusy) {
+    if (perfBusy || ksuBusy || importing || sceneBusy || smoothBusy || checkBusy) {
       toast("有别的操作在进行，等它结束");
       return;
     }
@@ -3039,7 +3192,7 @@ public final class VmEngine {
       toast("流畅度正在测，等它结束");
       return;
     }
-    if (perfBusy || ksuBusy || importing || sceneBusy) {
+    if (perfBusy || ksuBusy || importing || sceneBusy || checkBusy) {
       toast("有别的操作在进行，等它结束");
       return;
     }
@@ -3643,7 +3796,7 @@ public final class VmEngine {
     if (GpuProbe.busy()) return gpuBusy ? "探路正在跑" : "上次探路卡住了，先重启 App 再测";
     if (gpuBusy) return "探路正在跑";
     if (job != null) return job + "，等它做完";
-    if (m1Busy || benchBusy || perfBusy || ksuBusy || importing || importingSys || sceneBusy || smoothBusy) return "别的测试或安装还在跑，等它做完";
+    if (m1Busy || benchBusy || perfBusy || ksuBusy || importing || importingSys || sceneBusy || smoothBusy || checkBusy) return "别的测试或安装还在跑，等它做完";
     return null;
   }
 

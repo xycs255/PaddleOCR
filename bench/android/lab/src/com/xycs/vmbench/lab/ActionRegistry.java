@@ -56,6 +56,7 @@ public final class ActionRegistry {
         add("gpu.g2", "T1", false, false, "gpu", 330, i("waitSec", 30, 300, 120));
         add("vm.netdiag", "T1", false, false, "vm", 60);
         add("vm.scene", "T1", false, false, "vm", 360);
+        add("vm.check", "T1", false, false, "vm", 420);
         add("vm.smooth", "T1", false, true, "vm", 360, b("autoSwipe", false));
         // ---- T2 ----
         add("gpu.g0b", "T2", false, true, "gpu", 150, b("ramp", false));

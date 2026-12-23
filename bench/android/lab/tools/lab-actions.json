@@ -50,6 +50,7 @@
     "waitSec": {"t": "int", "min": 30, "max": 300, "def": 120}}},
   {"name": "vm.netdiag", "tier": "T1", "any_session": false, "fg": false, "mutex": "vm", "timeout_s": 60, "params": {}},
   {"name": "vm.scene", "tier": "T1", "any_session": false, "fg": false, "mutex": "vm", "timeout_s": 360, "params": {}},
+  {"name": "vm.check", "tier": "T1", "any_session": false, "fg": false, "mutex": "vm", "timeout_s": 420, "params": {}},
   {"name": "vm.smooth", "tier": "T1", "any_session": false, "fg": true, "mutex": "vm", "timeout_s": 360, "params": {
     "autoSwipe": {"t": "bool", "def": false}}},
 

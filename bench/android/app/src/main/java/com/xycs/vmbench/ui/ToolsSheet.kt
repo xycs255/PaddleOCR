@@ -119,6 +119,7 @@ private fun ToolsSheet(c: VmConfig, landscape: Boolean, close: () -> Unit) {
       add(ToolItem(Ic.Document, "传文件") { close(); AppState.go(Route.Transfer(c.id)) })
       add(ToolItem(Ic.Clipboard, "剪贴板") { close(); AppState.go(Route.Transfer(c.id)) })
       add(ToolItem(Ic.SnapshotArrow, "快照") { AppState.host.toast("快照要关机后才能拍：关机后在详情页点「快照」") })
+      add(ToolItem(Ic.Pulse, "自检") { close(); AppState.go(Route.SelfCheck(c.id)) })
       if (showSmooth) add(ToolItem(Ic.Gauge, "测流畅度", SMOOTH))
     }
   }

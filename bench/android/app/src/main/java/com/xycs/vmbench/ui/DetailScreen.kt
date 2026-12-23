@@ -399,6 +399,7 @@ private fun DetailQuick(c: VmConfig) {
       DetailQuickTile(Ic.SnapshotArrow, "快照", { AppState.go(Route.Snapshots(c.id)) }, Modifier.weight(1f))
       DetailQuickTile(Ic.Clipboard, "剪贴板", { AppState.go(Route.Transfer(c.id)) }, Modifier.weight(1f))
     }
+    PillButton("一键自检", { AppState.go(Route.SelfCheck(c.id)) }, Modifier.fillMaxWidth(), PillKind.Tint, Ic.Pulse, height = 48.dp)
   }
 }
 

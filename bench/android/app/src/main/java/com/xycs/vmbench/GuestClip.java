@@ -489,15 +489,20 @@ public final class GuestClip implements PhoneClip.Sink {
   }
 
   /**
-   * 起助手的脚本，经 GuestShell 跑（它会 nsenter 进 pid 1 的挂载空间，那里才有完整的 /apex）。
    * 控制台的环境里没有 BOOTCLASSPATH（它起得比 init 的 load_exports 早），没有它 app_process 起不来，所以从系统生成的文件里补。
    * 那个文件每行是「export 名 值」，不是 sh 语法，不能直接 source。
    */
+  static final String BOOTCP = "F=/data/system/environ/classpath\n"
+      + "if [ -r $F ]; then while read -r e k v; do [ \"$e\" = export ] && export \"$k=$v\"; done <$F; fi\n"
+      + "[ -n \"$BOOTCLASSPATH\" ] || { echo 找不到 BOOTCLASSPATH >&2; exit 1; }\n";
+
+  /**
+   * 起助手的脚本，经 GuestShell 跑（它会 nsenter 进 pid 1 的挂载空间，那里才有完整的 /apex）。
+   */
   static String script(String id) {
-    return GuestShell.raw("S=" + GuestShell.GUEST_SHARE + "/" + DIR + "; J=/data/local/tmp/vmclip.jar; F=/data/system/environ/classpath\n"
+    return GuestShell.raw("S=" + GuestShell.GUEST_SHARE + "/" + DIR + "; J=/data/local/tmp/vmclip.jar\n"
         + "cat $S/vmclip.jar >$J.n && chmod 644 $J.n && mv $J.n $J || exit 1\n"
-        + "if [ -r $F ]; then while read -r e k v; do [ \"$e\" = export ] && export \"$k=$v\"; done <$F; fi\n"
-        + "[ -n \"$BOOTCLASSPATH\" ] || { echo 找不到 BOOTCLASSPATH >&2; exit 1; }\n"
+        + BOOTCP
         + "cd /\n"
         + "CLASSPATH=$J setsid app_process /system/bin --nice-name=vmclip com.xycs.vmclip.Main $S " + id + " </dev/null >$S/log 2>&1 &\n");
   }

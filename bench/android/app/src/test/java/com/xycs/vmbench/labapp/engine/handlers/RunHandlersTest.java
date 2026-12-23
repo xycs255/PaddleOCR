@@ -877,6 +877,70 @@ public class RunHandlersTest {
     assertNull(d.run("vm.scene").digestText);
   }
 
+  private static java.util.Map<String, String> checkResult(String time) {
+    java.util.Map<String, String> m = new java.util.HashMap<String, String>();
+    String[] kv = {"time", time, "ok", "9", "warn", "1", "fail", "2", "skip", "0", "bad", "sound,clip", "text", "==一键自检==\n没过 声音：没收到\n"};
+    for (int i = 0; i < kv.length; i += 2) m.put(kv[i], kv[i + 1]);
+    return m;
+  }
+
+  /** 自检：跑起来之后占着 job，secs 秒后放开；ok = 有没有写下新的结果 */
+  private static TestCtx checking(final int secs, final boolean ok) {
+    final TestCtx d = new TestCtx();
+    d.fake.s.booted = true;
+    d.fake.s.currentVmId = d.fake.vm.id;
+    d.fake.checkResult = checkResult("100");
+    d.fake.hooks.put("selfCheckRun", new Runnable() {
+      @Override
+      public void run() {
+        d.fake.s.job = "自检";
+        d.world.at(secs * 1000, new Runnable() {
+          @Override
+          public void run() {
+            d.fake.s.job = null;
+            if (ok) d.fake.checkResult = checkResult("200");
+          }
+        });
+      }
+    });
+    return d;
+  }
+
+  @Test
+  public void checkReturnsCountsAndGatesTheText() throws Exception {
+    TestCtx c = new TestCtx();
+    assertEquals("blocked:not_booted", c.run("vm.check").code);
+    c.fake.s.booted = true;
+    c.fake.s.job = "自检";
+    assertEquals("blocked:engine_busy", c.run("vm.check").code);
+    assertTrue(c.fake.untouched());
+
+    EngineLink.Result r = checking(60, true).run("vm.check");
+    TestCtx.assertShape(r);
+    assertEquals("done", r.state);
+    assertEquals(2, r.metrics.get("fail"));
+    assertEquals("sound,clip", r.metrics.get("bad"));
+    assertTrue(r.digestText.contains("没收到"));
+    TestCtx d = checking(60, true);
+    d.text = false;
+    r = d.run("vm.check");
+    assertNull(r.digestText);
+    assertEquals(9, r.metrics.get("ok"));
+  }
+
+  @Test
+  public void checkCancelledOnThePhoneIsNotReportedAsTheOldResult() throws Exception {
+    assertEquals("check_incomplete", checking(5, false).run("vm.check").code);
+  }
+
+  @Test
+  public void checkIsStoppedWhenTheCommandIsCancelled() throws Exception {
+    TestCtx d = checking(100, true);
+    d.cancelAt = d.world.now + 6000;
+    assertEquals("cancelled", d.run("vm.check").state);
+    assertTrue(d.fake.calls.contains("selfCheckCancel"));
+  }
+
   @Test
   public void smoothRefusals() throws Exception {
     TestCtx c = new TestCtx();

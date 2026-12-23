@@ -100,6 +100,12 @@ public final class RunHandlers {
         return scene(ctx);
       }
     });
+    m.put("vm.check", new ActionHandler() {
+      @Override
+      public EngineLink.Result run(Params p, ActionCtx ctx) throws InterruptedException {
+        return check(ctx);
+      }
+    });
     m.put("vm.smooth", new ActionHandler() {
       @Override
       public EngineLink.Result run(Params p, ActionCtx ctx) throws InterruptedException {
@@ -642,6 +648,38 @@ public final class RunHandlers {
     String d = f.digestNow(ref);  // 「现场」在摘要最前面
     String text = H.cleanText(d.length() > 12_000 ? d.substring(0, 12_000) : d, 400, 12_000);
     return H.done(new H.M().i("chars", text.length()), text);
+  }
+
+  // ================================================================ vm.check
+
+  /** 一键自检。计数和没过的短名字总是回；原因那些字要用户开了「允许回传日志文字」 */
+  static EngineLink.Result check(ActionCtx ctx) throws InterruptedException {
+    final EngineFacade f = ctx.engine();
+    Waits w = ctx.waits();
+    EngineFacade.Snap s = f.snap();
+    if (!s.booted) return H.blocked(LabProtocol.B_NOT_BOOTED);
+    if (H.engineBusy(s)) return H.blocked(LabProtocol.B_BUSY);
+    EngineFacade.VmRef ref = s.currentVmId.isEmpty() ? null : f.findVm(s.currentVmId);
+    if (ref == null) return H.blocked(LabProtocol.B_NO_VM);
+    Map<String, String> old = f.selfCheckResult(ref);
+    if (!f.selfCheckRun()) return H.failed("check_refused");
+    Waits.Outcome o = w.until(ctx, 400_000, 500, new Waits.Cond() {
+      @Override
+      public boolean met() {
+        return f.snap().job == null;
+      }
+    });
+    if (o != Waits.Outcome.MET) {
+      f.selfCheckCancel();
+      return H.notMet(o, ctx, "check_timeout");
+    }
+    Map<String, String> r = f.selfCheckResult(ref);
+    if (r == null || old != null && r.get("time").equals(old.get("time"))) return H.failed("check_incomplete");  // 手机上点了取消
+    H.M m = new H.M();
+    for (String k : new String[] {"ok", "warn", "fail", "skip"}) m.i(k, Long.parseLong(r.get(k)));
+    m.s("bad", r.get("bad"));
+    if (!ctx.textReturnAllowed()) return H.done(m.i("text_off", 1), null);
+    return H.done(m, H.cleanText(r.get("text"), 300, 4000));
   }
 
   // ================================================================ vm.smooth

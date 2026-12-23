@@ -98,6 +98,11 @@ public final class VmSound {
     }
   }
 
+  /** 这次开机的统计；没有声卡返回 null */
+  static Stats current() {
+    return live ? stats : null;
+  }
+
   static String error() {
     return error;
   }

@@ -25,6 +25,7 @@ fun RouteHost(r: Route) {
     is Route.Snapshots -> withVm(r.id) { SnapshotsScreen(it) }
     is Route.Transfer -> withVm(r.id) { TransferScreen(it) }
     is Route.GuestFiles -> withVm(r.id) { GuestFilesScreen(it) }
+    is Route.SelfCheck -> withVm(r.id) { SelfCheckScreen(it) }
     is Route.Floating -> withVm(r.id) { FloatingScreen(it) }
     is Route.Log -> withVm(r.id) { LogsScreen(it) }
     is Route.LogFile -> withVm(r.id) { LogFileScreen(it, r.path) }

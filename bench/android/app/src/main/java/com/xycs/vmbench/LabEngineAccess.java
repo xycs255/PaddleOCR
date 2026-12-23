@@ -70,6 +70,21 @@ public final class LabEngineAccess {
     }
   }
 
+  /** 上次自检的结果，见 EngineFacade.selfCheckResult */
+  public static java.util.Map<String, String> selfCheck(VmConfig c) {
+    SelfCheck.Report r = VmEngine.selfCheckReport(c);
+    if (r == null) return null;
+    java.util.Map<String, String> m = new java.util.LinkedHashMap<>();
+    m.put("time", String.valueOf(r.time));
+    m.put("ok", String.valueOf(r.count(SelfCheck.OK)));
+    m.put("warn", String.valueOf(r.count(SelfCheck.WARN)));
+    m.put("fail", String.valueOf(r.count(SelfCheck.FAIL)));
+    m.put("skip", String.valueOf(r.count(SelfCheck.SKIP)));
+    m.put("bad", r.ids(SelfCheck.FAIL));
+    m.put("text", r.section());
+    return m;
+  }
+
   /** 系统镜像已准备好（AndroidImage.ready 只在本包可见） */
   public static boolean imageReady(VmEngine e) {
     try {
