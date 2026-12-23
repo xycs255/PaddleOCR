@@ -149,6 +149,13 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     applyKeepOn()
   }
 
+  /** 手机剪贴板只有这个窗口有焦点时才读得到；远程测试那几页除外（人正把令牌贴进来） */
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    val lab = AppState.top == Route.RemoteLab || AppState.top == Route.RemoteLabSecrets
+    engine.phoneClip.focus(hasFocus && !lab)
+  }
+
   override fun onToast(msg: String) = toast(msg)
 
   override fun onResult(title: String, text: String) {

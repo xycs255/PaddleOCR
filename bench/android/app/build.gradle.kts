@@ -101,6 +101,38 @@ val buildGpuqti =
     commandLine(ndkClang(29), "-O2", "-Wall", "-Wextra", "-shared", "-fPIC", "-fvisibility=hidden", "-s", "-o", out.path, src.path, "-llog", "-ldl")
   }
 
+// 虚拟机里的剪贴板助手（../vmclip，跑在客户机的 app_process 里，不是 App 的一部分）：javac → d8 → assets/vmclip.jar
+val androidJar = "$sdkDir/platforms/android-36/android.jar"
+val vmclipOut = layout.buildDirectory.dir("generated/vmclip-assets")
+
+val compileVmclip =
+  tasks.register<JavaCompile>("compileVmclip") {
+    source(rootProject.fileTree("vmclip/src") { include("**/*.java") })
+    classpath = files(androidJar)
+    destinationDirectory.set(layout.buildDirectory.dir("vmclip/classes"))
+    sourceCompatibility = "11"
+    targetCompatibility = "11"
+    options.encoding = "UTF-8"
+    options.compilerArgs.add("-Xlint:-options")
+  }
+
+val buildVmclip =
+  tasks.register<JavaExec>("buildVmclip") {
+    // 直接跑 d8.jar，不用 build-tools 里的 d8 脚本：那个要 PATH 里有 java
+    val tools = File(sdkDir, "build-tools").listFiles().orEmpty().filter { File(it, "lib/d8.jar").exists() && it.name.substringBefore('.').toIntOrNull() != null }
+    val d8 = tools.maxByOrNull { it.name.substringBefore('.').toInt() }
+    val classes = files(compileVmclip.flatMap { it.destinationDirectory }).asFileTree.matching { include("**/*.class") }
+    val out = vmclipOut.get().file("vmclip.jar").asFile
+    inputs.files(classes)
+    outputs.file(out)
+    classpath = files(listOfNotNull(d8).map { File(it, "lib/d8.jar") })
+    mainClass.set("com.android.tools.r8.D8")
+    argumentProviders.add(CommandLineArgumentProvider {
+      listOf("--release", "--min-api", "26", "--lib", androidJar, "--output", out.path) + classes.files.map { it.path }.sorted()
+    })
+    doFirst { out.parentFile.mkdirs() }
+  }
+
 android {
   namespace = "com.xycs.vmbench"
   compileSdk = 36
@@ -121,9 +153,12 @@ android {
       jniLibs.directories.add(jniOut.get().asFile.path)
       jniLibs.directories.add("src/uml/jniLibs")
       assets.directories.add("src/uml/assets")
+      assets.directories.add(vmclipOut.get().asFile.path)
       // 远程实验室核心（纯 JDK，package com.xycs.vmbench.lab）：和 bench/android/lab/check-lab.sh 编的是同一份源码
       java.srcDir("../lab/src")
     }
+    // 剪贴板助手的逻辑在 JVM 里测（不进 APK）
+    getByName("test") { java.srcDir("../vmclip/src") }
   }
 
   // 解压到 nativeLibraryDir，才能当程序执行
@@ -151,4 +186,4 @@ dependencies {
   testImplementation("org.robolectric:robolectric:4.16.1")
 }
 
-tasks.named("preBuild") { dependsOn(buildVmbench, buildKgslprobe, buildGpuprobe, buildGputrace, buildGpuabi, buildGpuqti) }
+tasks.named("preBuild") { dependsOn(buildVmbench, buildKgslprobe, buildGpuprobe, buildGputrace, buildGpuabi, buildGpuqti, buildVmclip) }

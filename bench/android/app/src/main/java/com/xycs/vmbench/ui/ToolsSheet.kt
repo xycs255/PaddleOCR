@@ -107,7 +107,7 @@ private fun ToolsSheet(c: VmConfig, landscape: Boolean, close: () -> Unit) {
       add(ToolItem(VolDown, "音量 −") { VmScreen.pressKey(VmScreen.KEY_VOLUMEDOWN) })
       add(ToolItem(Ic.Download, "装 APK") { close(); importApk() })
       add(ToolItem(Ic.Document, "发文件") { close(); sendFileToVm() })
-      add(ToolItem(Ic.Clipboard, "剪贴板", null))
+      add(ToolItem(Ic.Clipboard, "剪贴板") { close(); AppState.go(Route.Transfer(c.id)) })
       add(ToolItem(Ic.SnapshotArrow, "快照", null))
       if (showSmooth) add(ToolItem(Ic.Gauge, "测流畅度", SMOOTH))
     }

@@ -24,14 +24,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 
-// 文件与剪贴板（样稿 S22，整页是「以后」）：只有「发到虚拟机」是真的（sendFileToVm，放进虚拟机的 Download）；
+// 文件与剪贴板（样稿 S22，整页是「以后」）：「发到虚拟机」是真的（sendFileToVm，放进虚拟机的 Download），剪贴板同步是真的（ClipboardCard.kt）；
 // 其余全是不能点的占位，没有示例文件、没有同步状态、没有路径和个数。
 
 @Composable
 fun TransferScreen(c: VmConfig) {
   AppPage(header = { BackHeader("文件与剪贴板", badge = "以后") }) {
     item("tiles") { TransferTiles() }
-    item("clip") { ClipboardCard() }
+    item("clip") { ClipboardCard(c) }
     item("share") { SharedFolderCard() }
     item("recent-h") { SectionLabel("最近") }
     item("recent") {
@@ -85,28 +85,6 @@ private fun TransferTiles() {
 private fun LiveBooted(): Boolean {
   AppState.tick
   return engine.booted()
-}
-
-/** 剪贴板同步：以后（开关不能动，没有「上次同步」） */
-@Composable
-private fun ClipboardCard() {
-  val p = LocalPal.current
-  AppCard(modifier = Modifier.padding(top = 12.dp), radius = Dim.R28) {
-    Row(Modifier.fillMaxWidth().alpha(0.75f).semantics { disabled() }, verticalAlignment = Alignment.CenterVertically) {
-      IconTile(Ic.Clipboard, Tone.Neutral, 40.dp, 13.dp)
-      Spacer(Modifier.width(12.dp))
-      Column(Modifier.weight(1f)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-          T("剪贴板同步", 16, p.text, FontWeight.SemiBold, maxLines = 1, lineHeight = 22, modifier = Modifier.weight(1f, fill = false))
-          Spacer(Modifier.width(8.dp))
-          Badge("以后")
-        }
-        T("两边复制的文字自动互通", 12, p.text2, lineHeight = 16)
-      }
-      Spacer(Modifier.width(12.dp))
-      AppSwitch(false, null, enabled = false)
-    }
-  }
 }
 
 /** 共享文件夹：以后（没有路径、个数、「打开」按钮） */

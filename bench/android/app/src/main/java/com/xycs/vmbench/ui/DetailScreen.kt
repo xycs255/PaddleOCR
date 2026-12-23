@@ -384,9 +384,9 @@ private fun DetailQuick(c: VmConfig) {
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
       DetailQuickTile(Ic.Terminal, "终端", { AppState.go(Route.Log(c.id)) }, Modifier.weight(1f))
-      // 快照、剪贴板还没有：带「以后」，点进去是各自的说明页
+      // 快照还没有：带「以后」，点进去是说明页
       DetailQuickTile(Ic.SnapshotArrow, "快照", { AppState.go(Route.Snapshots(c.id)) }, Modifier.weight(1f), future = true)
-      DetailQuickTile(Ic.Clipboard, "剪贴板", { AppState.go(Route.Transfer(c.id)) }, Modifier.weight(1f), future = true)
+      DetailQuickTile(Ic.Clipboard, "剪贴板", { AppState.go(Route.Transfer(c.id)) }, Modifier.weight(1f))
     }
   }
 }

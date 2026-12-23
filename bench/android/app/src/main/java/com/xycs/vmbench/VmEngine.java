@@ -148,6 +148,10 @@ public final class VmEngine {
   private volatile boolean jobCancel;
   /** 在虚拟机里跑脚本拿结果（发文件、取文件、装 APK……） */
   public final GuestShell guest;
+  /** 剪贴板同步（和「输入文字」借道） */
+  public final GuestClip clip;
+  /** 剪贴板的手机这一头，界面线程用 */
+  public final PhoneClip phoneClip;
 
   public volatile boolean importing, ksuBusy, perfBusy, benchBusy, m1Busy;
   /** 「GPU 直通 G0 探路」在跑着（不开虚拟机，只读手机 GPU 驱动） */
@@ -202,6 +206,43 @@ public final class VmEngine {
         return vm;
       }
     });
+    clip = new GuestClip(shareDir(), new GuestClip.Io() {
+      @Override
+      public Object session() {
+        return vm;
+      }
+
+      @Override
+      public String busy() {
+        return guestBusy();
+      }
+
+      @Override
+      public GuestShell.Res run(String script, long timeoutMs) throws IOException {
+        return guest.run(script, timeoutMs);
+      }
+
+      @Override
+      public void helper(File dst) throws IOException {
+        BootLoader.copyAsset(ctx, "vmclip.jar", dst);
+      }
+
+      @Override
+      public void toPhone(String text, boolean secret) {
+        ui.post(() -> phoneClip.set(text, secret));
+      }
+
+      @Override
+      public void ready() {
+        ui.post(() -> phoneClip.fresh());
+      }
+
+      @Override
+      public void changed() {
+        VmEngine.this.changed();
+      }
+    });
+    phoneClip = new PhoneClip(c, clip);
     // App 被杀时「两种模式对比」可能做到一半：运行模式选项还停在对比换过去的那个，这里还原
     PerfCompare.Plan left = loadPlan();
     if (left != null) {
@@ -942,6 +983,7 @@ public final class VmEngine {
     lastExit = -1;
     sawPowerDown = false;
     guest.clear();
+    clip.gone();
     startedAt = 0;
     bootedAfter = 0;
     cpuPct = -1;
@@ -970,6 +1012,7 @@ public final class VmEngine {
       vm = null;
       vmPid = 0;
       console = null;
+      clip.gone();
       boolean again = restartPending;
       restartPending = false;
       shuttingDown = false;
@@ -1426,6 +1469,7 @@ public final class VmEngine {
     }
     int code = p.waitFor();
     lastExit = code;
+    clip.gone();
     if (code == REBOOT_EXIT) return String.format(Locale.ROOT, "（虚拟机重启，这次运行了 %.1f 秒）", (System.nanoTime() - t0) / 1e9);
     String took = String.format(Locale.ROOT, "（虚拟机结束，运行 %.1f 秒，退出码 %d", (System.nanoTime() - t0) / 1e9, code);
     if (code == 137 || code == 9) took += "：被系统杀掉了，可能是子进程限制没关，或者手机内存不够";
@@ -1478,6 +1522,7 @@ public final class VmEngine {
           c.save();
           setStatus("运行中", OK);
           send(probeCmd());
+          if (c.clipSync) clip.start();
           // 通知在这里发，不靠界面：App 从最近任务划掉以后界面监听就没了
           VmService.update(ctx);
           if (store.prefs().getBoolean("notifyBoot", true)) VmService.notifyBooted(ctx, c);
@@ -2119,12 +2164,45 @@ public final class VmEngine {
 
   /** 在虚拟机里打开管理器 */
   public void openManager() {
-    String p = ksuManager;
-    if (p == null) {
-      toast("虚拟机里还没装管理器");
+    String p = ksuManager, busy = guestBusy();
+    if (p == null || busy != null) {
+      toast(p == null ? "虚拟机里还没装管理器" : busy);
       return;
     }
-    send("monkey -p " + p + " -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1");
+    new Thread(() -> {
+      try {
+        GuestShell.Res r = guest.run(launchScript(p), 60_000);
+        if (r.rc != 0) toast("管理器没打开：" + (r.errText().isEmpty() ? "代码 " + r.rc : r.errText()));
+      } catch (IOException e) {
+        toast("管理器没打开：" + e.getMessage());
+      }
+    }, "open-manager").start();
+  }
+
+  /**
+   * 打开一个应用的脚本。以前用 monkey：它是 app_process 起的 Java 程序，控制台环境里多半起不来，输出又丢掉了看不出来。
+   * cmd / am 直接找系统服务，不用起 Java。resolve-activity 有时给的是「选哪个应用打开」那个窗口，所以要核对包名，不对就在全部入口里挑。
+   */
+  static String launchScript(String pkg) {
+    return GuestShell.raw("p=" + GuestShell.sq(pkg) + "\n"
+        + "c=$(cmd package resolve-activity --brief \"$p\" 2>/dev/null | tail -n 1)\n"
+        + "case \"$c\" in \"$p\"/*) ;; *) c=$(cmd package query-activities --brief \"$p\" 2>/dev/null | sed 's/^ *//' | grep -m1 \"^$p/\");; esac\n"
+        + "[ -n \"$c\" ] || { echo 它没有能打开的界面，或者已经卸载了 >&2; exit 2; }\n"
+        + "o=$(am start -n \"$c\" 2>&1); r=$?\n"
+        + "case \"$o\" in *Error*|*Exception*) r=3;; esac\n"
+        + "[ $r = 0 ] || printf '%s\\n' \"$o\" | grep -E 'Error|Exception' | head -n 1 | cut -c1-200 >&2\n"
+        + "exit $r");
+  }
+
+  /** 剪贴板同步的开关：马上生效（虚拟机开好了的话），也记进这台的设置 */
+  public void setClipSync(VmConfig c, boolean on) {
+    c.clipSync = on;
+    c.save();
+    if (isRunning(c) && booted()) {
+      if (on) clip.start();
+      else clip.stop();
+    }
+    changed();
   }
 
   private void checkKsu(String line) {
