@@ -3,6 +3,7 @@
 # 用 NDK 编成安卓 arm64 可执行文件（cgo：域名解析走手机系统的解析器）→ ../.work/vmnet
 # build.sh linux：编成 Linux arm64 静态程序（不用 cgo，Go 自己的解析器）→ ../.work/vmnet-linux，
 # 云端测试的外层系统里用（qemu-test.sh NIC=1，R3）
+# build.sh test：在本机跑 args_test.go（参数）和 forward_test.go（转发真的通：假客户机，不启动虚拟机）
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$HERE/../.work/net/gvisor-tap-vsock"
@@ -17,9 +18,16 @@ if [ "$(git -C "$SRC" rev-parse HEAD 2>/dev/null)" != "$COMMIT" ]; then
   git -C "$SRC" checkout -q --detach FETCH_HEAD
 fi
 mkdir -p "$SRC/cmd/vmnet"
-cp "$HERE/main.go" "$HERE/framelog.go" "$SRC/cmd/vmnet/"
+cp "$HERE/main.go" "$HERE/args.go" "$HERE/framelog.go" "$SRC/cmd/vmnet/"
 cp "$HERE/stats_patch.go" "$SRC/pkg/virtualnetwork/vmnet_stats.go"
+cp "$HERE/forward_patch.go" "$SRC/pkg/virtualnetwork/vmnet_forward.go"
 cd "$SRC"
+if [ "${1:-}" = test ]; then
+  cp "$HERE/args_test.go" "$SRC/cmd/vmnet/"
+  cp "$HERE/forward_test.go" "$SRC/pkg/virtualnetwork/vmnet_forward_test.go"
+  GOTOOLCHAIN=auto go test -mod=vendor -count=1 -v -run 'TestVmnet' ./cmd/vmnet ./pkg/virtualnetwork
+  exit 0
+fi
 # go.mod 要求较新的 Go，GOTOOLCHAIN=auto 时会自动下载
 if [ "${1:-}" = linux ]; then
   GOTOOLCHAIN=auto GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
