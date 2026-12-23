@@ -37,7 +37,7 @@ public class SelfCheckTest {
     int cancelAt = -1;
     IOException clipErr;
     String sndErr;
-    boolean muted, turned, cancelNow;
+    boolean muted, turned, cancelNow, asked;
     int settled;
 
     @Override public Object session() { return ses; }
@@ -70,6 +70,7 @@ public class SelfCheckTest {
 
     @Override public VmSound.Stats sound() { return snd; }
     @Override public String soundError() { return sndErr; }
+    @Override public boolean asked() { return asked; }
     @Override public boolean soundMuted() { return muted; }
     @Override public void settle() { settled++; }
     @Override public boolean turnedBack() { return turned; }
@@ -267,6 +268,7 @@ public class SelfCheckTest {
     assertEquals("不用虚拟机的那项照做", best(item(r, "sparse")), item(r, "sparse").state);
     assertEquals("shell", r.ids(SelfCheck.FAIL));
     k.dead = false;
+    h.asked = true;
     h.clipErr = new IOException("助手没有回应") {
       @Override public String getMessage() {
         h.ses = "boot2";  // 做到剪贴板时虚拟机重启了
@@ -278,6 +280,12 @@ public class SelfCheckTest {
     assertEquals("", r.ids(SelfCheck.FAIL));
     assertEquals(SelfCheck.OK, item(r, "screen").state);
     assertTrue(item(r, "files").detail, item(r, "files").detail.contains("中途停了"));
+    h.ses = "boot3";
+    h.asked = false;  // 没人要它停：是这一项把虚拟机弄崩的
+    r = check().run("127");
+    assertEquals("clip", r.ids(SelfCheck.FAIL));
+    assertTrue(item(r, "clip").detail, item(r, "clip").detail.contains("自己停了"));
+    assertEquals(SelfCheck.SKIP, item(r, "files").state);
   }
 
   @Test public void cancelStopsAtOnce() throws Exception {
@@ -294,7 +302,8 @@ public class SelfCheckTest {
   }
 
   @Test public void cancelDoesNotWaitForAStuckCommand() throws Exception {
-    k.fake("pm", "touch " + k.base + "/stuck; while :; do sleep 1; done");
+    k.fake("pm", "echo \"pm $*\" >>" + k.calls + "\ncase $1 in install-create) echo 'Success: created install session [777]'; exit;; esac\n"
+        + "[ -e " + k.base + "/stuck ] && exit; touch " + k.base + "/stuck; while :; do sleep 1; done");
     Thread t = new Thread(() -> {
       while (!new File(k.base, "stuck").exists()) Thread.yield();
       h.cancelNow = true;
@@ -306,6 +315,7 @@ public class SelfCheckTest {
     assertEquals(SelfCheck.SKIP, item(r, "install").state);
     assertEquals(SelfCheck.OK, item(r, "files").state);
     assertEquals("", r.ids(SelfCheck.FAIL));
+    assertEquals("被打断的那次撤销要补上", 3, k.calls().split("install-abandon 777", -1).length);
   }
 
   @Test public void consoleBusyRightAfterBootIsWaitedFor() throws Exception {

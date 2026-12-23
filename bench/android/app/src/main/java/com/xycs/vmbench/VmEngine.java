@@ -2226,7 +2226,19 @@ public final class VmEngine {
     return new SelfCheck.Host() {
       @Override
       public Object session() {
-        return stopping || shuttingDown || rebootReqAt != 0 && SystemClock.elapsedRealtime() - rebootReqAt < 90000 ? null : vm;
+        Process p = vm;
+        if (p == null || asked()) return null;
+        try {
+          p.exitValue();
+          return null;  // 进程已经没了，只是 vm 还没换（虚拟机自己重启时有几秒是这样）
+        } catch (IllegalThreadStateException e) {
+          return p;
+        }
+      }
+
+      @Override
+      public boolean asked() {
+        return stopping || shuttingDown || rebootReqAt != 0 && SystemClock.elapsedRealtime() - rebootReqAt < 90000;
       }
 
       @Override
@@ -2269,7 +2281,7 @@ public final class VmEngine {
 
       @Override
       public boolean clip(String text) throws IOException {
-        return clip.paste(text, () -> {});
+        return clip.paste(text, () -> {}, () -> step(-1, 0, null));
       }
 
       @Override

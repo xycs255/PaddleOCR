@@ -303,4 +303,18 @@ public class GuestClipTest {
     assertEquals("/apex/a.jar:/system/b.jar|" + jar + "|/system/bin --nice-name=vmclip com.xycs.vmclip.Main " + dir.getPath() + " abc123|JAR",
         new String(Files.readAllBytes(log.toPath()), StandardCharsets.UTF_8).trim());
   }
+
+  @Test public void waitingForTheHelperCanBeCancelled() throws Exception {
+    long t0 = System.nanoTime();
+    int[] n = new int[1];
+    clip.helloMs = 60_000;
+    try {
+      clip.paste("你", () -> fail(), () -> {
+        if (++n[0] > 1) throw new GuestShell.Cancelled();
+      });
+      fail();
+    } catch (GuestShell.Cancelled e) {
+      assertTrue(System.nanoTime() - t0 < 10_000_000_000L);
+    }
+  }
 }

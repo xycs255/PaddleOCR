@@ -58,6 +58,9 @@ final class SelfCheck {
     /** 这次开机的声音统计；没有声卡返回 null */
     VmSound.Stats sound();
 
+    /** 是从 App 里要求关机、重启的（不是虚拟机自己崩了、自己重启了） */
+    boolean asked();
+
     /** 手机的播放器打不开的原因；null = 没有问题 */
     String soundError();
 
@@ -266,8 +269,12 @@ final class SelfCheck {
       } catch (IOException | RuntimeException e) {
         r = item(FAIL, e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
       }
-      // 做到一半虚拟机没了：这一项的失败说明不了什么
-      if (r.state != OK && !c.local && ses != null && h.session() != ses) r = item(SKIP, stop = STOPPED);
+      if (!c.local && stop == null && h.session() != ses) {
+        // 是我们要它停的，这一项的失败说明不了什么；不是的话，很可能就是这一项把虚拟机弄崩的，一定要算没过
+        stop = STOPPED;
+        if (!h.asked()) r = item(FAIL, "测这一项时虚拟机自己停了或重启了（不是从 App 里关的）");
+        else if (r.state != OK) r = item(SKIP, STOPPED);
+      }
       items.add(r);
       if (c.id.equals("shell") && r.state == FAIL) stop = "命令通道不通，做不了";
     }
@@ -558,8 +565,23 @@ final class SelfCheck {
   }
 
   private Item install() throws IOException {
-    String o = sh("o=$(pm install-create -S 1 2>&1)\necho \"o=$o\" | head -n 1\ni=${o##*\\[}; i=${i%%\\]*}\n"
-        + "case $i in ''|*[!0-9]*) exit 1;; esac\npm install-abandon $i >/dev/null 2>&1 || exit 2\necho n=$(pm list packages 2>/dev/null | wc -l)", 60_000, "装应用的服务没答应");
+    String o;
+    try (GuestShell.Task t = h.guest().open()) {
+      File sid = t.file("sid");
+      boolean clean = false;
+      try {
+        GuestShell.Res r = t.exec("o=$(pm install-create -S 1 2>&1)\necho \"o=$o\" | head -n 1\ni=${o##*\\[}; i=${i%%\\]*}\n"
+            + "case $i in ''|*[!0-9]*) exit 1;; esac\necho $i >sid\npm install-abandon $i >/dev/null 2>&1 || exit 2\nrm -f sid\necho n=$(pm list packages 2>/dev/null | wc -l)", 60_000, tick);
+        if (r.rc != 0) throw new IOException("装应用的服务没答应（代码 " + r.rc + "）" + tail(r));
+        o = r.outText();
+        clean = true;
+      } finally {
+        if (!clean && sid.isFile()) {  // 取消、超时：开始了还没撤销的那次安装补着撤掉
+          String i = new String(Files.readAllBytes(sid.toPath()), StandardCharsets.UTF_8).trim();
+          if (i.matches("[0-9]{1,12}")) quiet("pm install-abandon " + i);
+        }
+      }
+    }
     return item(OK, "能开始安装也能撤销，现在有 " + val(o, "n") + " 个应用");
   }
 

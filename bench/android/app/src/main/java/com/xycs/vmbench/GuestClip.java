@@ -133,6 +133,11 @@ public final class GuestClip implements PhoneClip.Sink {
    * 助手没在跑就临时起一个。没输进去抛 IOException，消息能直接给人看；返回 false = 输了，但原来的剪贴板没能放回去。
    */
   public boolean paste(String text, Paste press) throws IOException {
+    return paste(text, press, null);
+  }
+
+  /** wait 在等助手起来的时候反复调，抛出来就不等了；文字放进去以后不再调（一定要把原来的放回去） */
+  boolean paste(String text, Paste press, GuestShell.Tick wait) throws IOException {
     if (text.length() > MAX) throw new IOException("太长了，一次最多 " + MAX / 1024 + "K 字");
     Run r;
     synchronized (this) {
@@ -141,7 +146,7 @@ public final class GuestClip implements PhoneClip.Sink {
       r.users++;
     }
     try {
-      r.await();
+      r.await(wait);
       synchronized (r.sendLock) {
         // 虚拟机那边敏感标志由助手自己加，这里的标志没用
         boolean ok = false;
@@ -241,10 +246,11 @@ public final class GuestClip implements PhoneClip.Sink {
     }
 
     /** 等助手连通 */
-    void await() throws IOException {
+    void await(GuestShell.Tick tick) throws IOException {
       long end = System.nanoTime() + (30_000 + helloMs) * 1_000_000;
       synchronized (this) {
         while (!up) {
+          if (tick != null) tick.tick();
           if (dead != null) throw new IOException(dead);
           // 先设 dead 再摘 cur，所以这里要再看一次 dead
           if (!alive()) throw dead != null ? new IOException(dead) : new Gone();

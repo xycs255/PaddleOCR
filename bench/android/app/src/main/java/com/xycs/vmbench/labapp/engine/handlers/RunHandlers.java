@@ -672,7 +672,8 @@ public final class RunHandlers {
     Waits.Outcome o = w.until(ctx, 400_000, 500, idle);
     if (o != Waits.Outcome.MET) {
       f.selfCheckCancel();
-      w.settle(ctx, 10_000, 200, idle);  // 等它收完尾：不然紧接着的下一条动作会碰上「忙」
+      // 等它收完尾：不然紧接着的下一条动作会碰上「忙」。取消时执行器只给 5 秒，超过会被当成引擎卡住
+      w.settle(ctx, o == Waits.Outcome.CANCELLED ? 3000 : 10_000, 200, idle);
       if (o != Waits.Outcome.TIMEOUT) return H.notMet(o, ctx, "check_timeout");
     }
     String bad = o == Waits.Outcome.TIMEOUT ? "check_timeout" : "check_incomplete";
