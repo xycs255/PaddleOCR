@@ -142,6 +142,7 @@ private fun GeneralGroup() {
     PrefToggle("notifyBoot", true, "开机完成时通知我", null, Ic.Bell) {
       if (it) AppState.host.requestNotifications()
     }
+    PrefToggle("sound", true, "声音", "从手机放出来，还不能录音；下次开机生效", Ic.Music)
     PrefToggle("volKeys", true, "音量键给虚拟机", "虚拟机开着时手机的音量键调虚拟机的音量", Ic.Speaker, divider = false)
   }
 }

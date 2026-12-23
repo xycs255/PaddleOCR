@@ -147,6 +147,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
   override fun onResume() {
     super.onResume()
     applyKeepOn()
+    VmSound.onForeground()
   }
 
   override fun onToast(msg: String) = toast(msg)
