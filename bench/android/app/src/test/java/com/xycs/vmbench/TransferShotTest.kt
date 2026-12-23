@@ -25,6 +25,8 @@ import java.time.Duration
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
 class TransferShotTest {
+  @org.junit.Before fun compose() = freshCompose()
+
   private fun idle() {
     for (i in 0 until 8) {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()

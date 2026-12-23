@@ -21,6 +21,8 @@ import java.time.Duration
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
 class UiShotTest {
+  @org.junit.Before fun compose() = freshCompose()
+
   private val out = File("build/ui-shots")
 
   private fun idle(ms: Long = 1200) {
@@ -123,7 +125,7 @@ class UiShotTest {
     e.level = VmEngine.OK
     go(a, "${prefix}05-home-running")
     go(a, "${prefix}06-detail-running", Route.Detail(main.id))
-    go(a, "${prefix}07-screen", Route.Detail(main.id), Route.Screen(main.id))
+    // 画面页不出图：全屏窗口重新布局时 Robolectric 自己会空指针（没有 displayInfo）。它的浮层在 ScreenUiTest 里看
     go(a, "${prefix}08-ksu", Route.Detail(main.id), Route.Ksu(main.id))
     go(a, "${prefix}09-log", Route.Detail(main.id), Route.Log(main.id))
     go(a, "${prefix}10-detail-stopped", Route.Detail(gsi.id))
@@ -144,6 +146,8 @@ class UiShotTest {
     go(a, "${prefix}17-help", Route.AppSettings, Route.Help)
     set(e, "vm", null)
     e.current = null
+    c0.pause().stop().destroy()
+    idle()
   }
 
   @Test fun light() = all("")

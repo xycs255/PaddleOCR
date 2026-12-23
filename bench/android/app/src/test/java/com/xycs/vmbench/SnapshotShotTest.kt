@@ -25,6 +25,8 @@ import java.util.concurrent.CountDownLatch
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
 class SnapshotShotTest {
+  @org.junit.Before fun compose() = freshCompose()
+
   private lateinit var act: VmActivity
 
   private fun open(): VmStore {

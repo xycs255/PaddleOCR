@@ -23,6 +23,8 @@ import java.time.Duration
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
 class ClipShotTest {
+  @org.junit.Before fun compose() = freshCompose()
+
   private fun set(o: Any, f: String, v: Any?) {
     val fl = o.javaClass.getDeclaredField(f)
     fl.isAccessible = true

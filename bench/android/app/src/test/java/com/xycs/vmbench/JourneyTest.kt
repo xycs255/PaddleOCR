@@ -51,6 +51,7 @@ class JourneyTest {
   }
 
   @Before fun setUp() {
+    freshCompose()
     // 循环动画每画一帧都把假时钟往前推，idle 永远等不到头：当成用户关了系统动画
     android.provider.Settings.Global.putFloat(app.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
     ShadowStatFs.reset()

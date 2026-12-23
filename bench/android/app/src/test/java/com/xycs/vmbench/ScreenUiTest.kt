@@ -52,20 +52,8 @@ class ScreenUiTest {
     f.set(engine, p)
   }
 
-  /**
-   * Compose 的帧调度整个进程只有一个，抓着第一个测试的 Choreographer；Robolectric 每个测试换一个新的，旧的那个「已经排了一帧」的
-   * 标记还在，之后就再也不重组了。换成现在这个，标记清掉。
-   */
-  private fun freshComposeDispatcher() {
-    val d = androidx.compose.ui.platform.AndroidUiDispatcher.Main[kotlin.coroutines.ContinuationInterceptor]!!
-    fun put(n: String, v: Any) = d.javaClass.getDeclaredField(n).let { it.isAccessible = true; it.set(d, v) }
-    put("choreographer", android.view.Choreographer.getInstance())
-    put("scheduledTrampolineDispatch", false)
-    put("scheduledFrameDispatch", false)
-  }
-
   @Before fun setUp() {
-    freshComposeDispatcher()
+    freshCompose()
     for (k in listOf(VmEngine::class.java, VmStore::class.java, VmRecorder::class.java))
       for (f in k.declaredFields)
         if (java.lang.reflect.Modifier.isStatic(f.modifiers) && f.type == k) {

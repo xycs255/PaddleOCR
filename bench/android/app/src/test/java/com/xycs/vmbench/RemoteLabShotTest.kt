@@ -113,6 +113,7 @@ class RemoteLabShotTest {
   private val local = FakeLocal()
 
   @Before fun setUp() {
+    freshCompose()
     resetSingletons()
     AppState.dialog = null
     LabUi.install({ fake }, { local })

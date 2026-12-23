@@ -27,6 +27,8 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
 class BootOptsShotTest {
+  @org.junit.Before fun compose() = freshCompose()
+
   private var ctl: ActivityController<VmActivity>? = null
 
   private fun open(): VmActivity {
