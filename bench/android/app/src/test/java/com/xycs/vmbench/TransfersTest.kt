@@ -109,6 +109,8 @@ class TransfersTest {
 
     override fun shareFile(uri: Uri, title: String, mime: String) {}
     override fun toast(msg: String) {}
+    override fun pipBlocked(): String? = null
+    override fun enterPip(w: Int, h: Int) = false
     override fun relaunch(bootId: String?) {}
     override fun openUrl(url: String) {}
     override fun requestNotifications() {}

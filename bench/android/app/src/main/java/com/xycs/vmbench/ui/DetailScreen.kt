@@ -30,7 +30,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -39,7 +38,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import java.util.Calendar
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
@@ -399,8 +397,7 @@ private fun DetailQuick(c: VmConfig) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
       DetailQuickTile(Ic.Terminal, "终端", { AppState.go(Route.Log(c.id)) }, Modifier.weight(1f))
       DetailQuickTile(Ic.SnapshotArrow, "快照", { AppState.go(Route.Snapshots(c.id)) }, Modifier.weight(1f))
-      // 剪贴板还没有：带「以后」，点进去是说明页
-      DetailQuickTile(Ic.Clipboard, "剪贴板", { AppState.go(Route.Transfer(c.id)) }, Modifier.weight(1f), future = true)
+      DetailQuickTile(Ic.Clipboard, "剪贴板", { AppState.go(Route.Transfer(c.id)) }, Modifier.weight(1f))
     }
   }
 }

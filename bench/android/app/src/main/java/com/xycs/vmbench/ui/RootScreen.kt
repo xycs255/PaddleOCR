@@ -300,7 +300,9 @@ private fun OpsGroup(c: VmConfig, fam: Int, f: RootFacts, onFam: (Int) -> Unit, 
 }
 
 private fun importInitBoot(c: VmConfig) {
+  if (refuseModify(c)) return
   AppState.host.pick(arrayOf("*/*")) { uri ->
+    if (refuseModify(c)) return@pick
     engine.runJob("导入 init_boot", {
       val b = store.ctx.contentResolver.openInputStream(uri).use { it!!.readBytes() }
       if (b.size < 4096 || String(b, 0, 8, Charsets.ISO_8859_1) != "ANDROID!") throw Exception("不是安卓 boot 镜像")

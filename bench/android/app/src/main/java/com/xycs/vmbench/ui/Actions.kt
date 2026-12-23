@@ -156,12 +156,30 @@ fun refuseGuest(): Boolean {
   return true
 }
 
+/** 上次没发成的文字：再打开时还在，不用重打（只在内存里） */
+@Volatile private var unsentText = ""
+
 fun typeText() {
-  AppState.ask("输入文字", "", "要输入的文字", "发到虚拟机里当前的输入框（只支持英文、数字和符号；中文请在虚拟机里用输入法）") { s ->
-    if (s.isNotEmpty()) {
-      val esc = s.replace("'", "'\\''").replace(" ", "%s")
-      engine.send("input text '$esc'")
-    }
+  val e = engine
+  e.guestBusy()?.let {
+    AppState.host.toast(it)
+    return
+  }
+  val msg = "发到虚拟机当前的输入框，先在虚拟机里点一下要输入的地方。中文、表情会借用虚拟机的剪贴板粘贴，用完放回原来的内容；" +
+    "剪贴板同步没开着时，第一次要多等几秒。"
+  AppState.ask("输入文字", unsentText, "要输入的文字", msg, confirm = "发送") { s ->
+    unsentText = ""
+    if (s.isEmpty()) return@ask
+    Thread({
+      val r = try {
+        e.guestBusy()?.let { throw java.io.IOException(it) }
+        VmInput.type(e.guest, e.clip, s)
+      } catch (x: Exception) {
+        unsentText = s
+        "没输进去：" + (x.message ?: x.javaClass.simpleName)
+      }
+      android.os.Handler(android.os.Looper.getMainLooper()).post { AppState.host.toast(r) }
+    }, "type-text").start()
   }
 }
 

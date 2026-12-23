@@ -29,7 +29,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 运行虚拟机的部分（v83 从界面里拆出来）：开机、关机、重启，控制台和日志，下载 / 导入系统，导入 APK，
+ * 运行虚拟机的部分（v83 从界面里拆出来）：开机、关机、重启，控制台和日志，下载 / 导入系统，
  * KernelSU，测速和各种测试。一个 App 进程一份，同时只开一台虚拟手机；界面通过 {@link Listener} 看状态变化。
  *
  * <p>虚拟机是用户态内核（libumlandroid.so）作为子进程跑，控制台接在它的标准输入输出上；
@@ -181,6 +181,10 @@ public final class VmEngine {
   });
   /** 虚拟机的横竖屏 */
   public final GuestRotation rotation;
+  /** 剪贴板同步（和「输入文字」借道） */
+  public final GuestClip clip;
+  /** 剪贴板的手机这一头，界面线程用 */
+  public final PhoneClip phoneClip;
 
   public volatile boolean importing, ksuBusy, perfBusy, benchBusy, m1Busy;
   /** 「GPU 直通 G0 探路」在跑着（不开虚拟机，只读手机 GPU 驱动） */
@@ -275,6 +279,43 @@ public final class VmEngine {
         store.prefs().edit().putString("land." + vm, was).commit();
       }
     }, this::changed);
+    clip = new GuestClip(shareDir(), new GuestClip.Io() {
+      @Override
+      public Object session() {
+        return vm;
+      }
+
+      @Override
+      public String busy() {
+        return guestBusy();
+      }
+
+      @Override
+      public GuestShell.Res run(String script, long timeoutMs) throws IOException {
+        return guest.run(script, timeoutMs);
+      }
+
+      @Override
+      public void helper(File dst) throws IOException {
+        BootLoader.copyAsset(ctx, "vmclip.jar", dst);
+      }
+
+      @Override
+      public void toPhone(String text, boolean secret) {
+        ui.post(() -> phoneClip.set(text, secret));
+      }
+
+      @Override
+      public void ready() {
+        ui.post(() -> phoneClip.fresh());
+      }
+
+      @Override
+      public void changed() {
+        VmEngine.this.changed();
+      }
+    });
+    phoneClip = new PhoneClip(c, clip);
     // App 被杀时「两种模式对比」可能做到一半：运行模式选项还停在对比换过去的那个，这里还原
     PerfCompare.Plan left = loadPlan();
     if (left != null) {
@@ -1155,6 +1196,7 @@ public final class VmEngine {
     sawPowerDown = false;
     startNext = null;
     guest.clear();
+    clip.gone();
     startedAt = 0;
     bootedAfter = 0;
     cpuPct = -1;
@@ -1184,6 +1226,7 @@ public final class VmEngine {
       vm = null;
       vmPid = 0;
       console = null;
+      clip.gone();
       boolean again = restartPending;
       restartPending = false;
       shuttingDown = false;
@@ -1712,6 +1755,7 @@ public final class VmEngine {
     }
     int code = p.waitFor();
     lastExit = code;
+    clip.gone();
     if (code == REBOOT_EXIT) return String.format(Locale.ROOT, "（虚拟机重启，这次运行了 %.1f 秒）", (System.nanoTime() - t0) / 1e9);
     String took = String.format(Locale.ROOT, "（虚拟机结束，运行 %.1f 秒，退出码 %d", (System.nanoTime() - t0) / 1e9, code);
     if (code == 137 || code == 9) took += "：被系统杀掉了，可能是子进程限制没关，或者手机内存不够";
@@ -1772,6 +1816,7 @@ public final class VmEngine {
           rotation.onBooted(c.id);
           ksuSafe.booted();
           phone.booted();
+          if (c.clipSync) clip.start();
           // 通知在这里发，不靠界面：App 从最近任务划掉以后界面监听就没了
           VmService.update(ctx);
           if (store.prefs().getBoolean("notifyBoot", true)) VmService.notifyBooted(ctx, c);
@@ -2338,7 +2383,7 @@ public final class VmEngine {
     ksuRun("用 " + f[1] + " 管理器自带的 ksud 修补 init_boot 并刷入", true,
         "p=; for c in " + f[2] + "; do p=$(pm path $c 2>/dev/null | head -n 1 | sed s/^package://); "
         + "[ -n \"$p\" ] && { echo 找到管理器 $c; break; }; done; "
-        + "if [ -z \"$p\" ]; then echo 虚拟机里没装 " + f[1] + " 管理器（找的包名：" + f[2] + "），先用「导入 APK」装上。"
+        + "if [ -z \"$p\" ]; then echo 虚拟机里没装 " + f[1] + " 管理器（找的包名：" + f[2] + "），先用「装 APK」装上。"
         + "虚拟机里像 KernelSU 管理器的应用：; pm list packages | grep -iE \"ksu|kernelsu|sukisu|weishu\" || echo （没有）; "
         + "else k=$(ls ${p%/*}/lib/*/libksud.so 2>/dev/null | head -n 1); "
         + "if [ -z \"$k\" ]; then for f in ${p%/*}/lib/*/lib*.so; do case ${f##*/} in libkptools.so|libadbroot.so) continue;; esac; "
@@ -2356,12 +2401,45 @@ public final class VmEngine {
 
   /** 在虚拟机里打开管理器 */
   public void openManager() {
-    String p = ksuManager;
-    if (p == null) {
-      toast("虚拟机里还没装管理器");
+    String p = ksuManager, busy = guestBusy();
+    if (p == null || busy != null) {
+      toast(p == null ? "虚拟机里还没装管理器" : busy);
       return;
     }
-    send("monkey -p " + p + " -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1");
+    new Thread(() -> {
+      try {
+        GuestShell.Res r = guest.run(launchScript(p), 60_000);
+        if (r.rc != 0) toast("管理器没打开：" + (r.errText().isEmpty() ? "代码 " + r.rc : r.errText()));
+      } catch (IOException e) {
+        toast("管理器没打开：" + e.getMessage());
+      }
+    }, "open-manager").start();
+  }
+
+  /**
+   * 打开一个应用的脚本。以前用 monkey：它是 app_process 起的 Java 程序，控制台环境里多半起不来，输出又丢掉了看不出来。
+   * cmd / am 直接找系统服务，不用起 Java。resolve-activity 有时给的是「选哪个应用打开」那个窗口，所以要核对包名，不对就在全部入口里挑。
+   */
+  static String launchScript(String pkg) {
+    return GuestShell.raw("p=" + GuestShell.sq(pkg) + "\n"
+        + "c=$(cmd package resolve-activity --brief \"$p\" 2>/dev/null | tail -n 1)\n"
+        + "case \"$c\" in \"$p\"/*) ;; *) c=$(cmd package query-activities --brief \"$p\" 2>/dev/null | sed 's/^ *//' | grep -m1 \"^$p/\");; esac\n"
+        + "[ -n \"$c\" ] || { echo 它没有能打开的界面，或者已经卸载了 >&2; exit 2; }\n"
+        + "o=$(am start -n \"$c\" 2>&1); r=$?\n"
+        + "case \"$o\" in *Error*|*Exception*) r=3;; esac\n"
+        + "[ $r = 0 ] || printf '%s\\n' \"$o\" | grep -E 'Error|Exception' | head -n 1 | cut -c1-200 >&2\n"
+        + "exit $r");
+  }
+
+  /** 剪贴板同步的开关：马上生效（虚拟机开好了的话），也记进这台的设置 */
+  public void setClipSync(VmConfig c, boolean on) {
+    c.clipSync = on;
+    c.save();
+    if (isRunning(c) && booted()) {
+      if (on) clip.start();
+      else clip.stop();
+    }
+    changed();
   }
 
   private void checkKsu(String line) {

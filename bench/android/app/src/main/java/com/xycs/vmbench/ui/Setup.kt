@@ -145,6 +145,7 @@ internal fun createFromDraft(done: (VmConfig) -> Unit) {
           engine.jobStep(done, all)
         }
       } else {
+        VmStore.requireSpace(store.root, 0)
         val c = store.create(d.name.ifBlank { store.freeName("虚拟手机") })
         c.system = d.system
         c.cpus = d.cpus

@@ -7,11 +7,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -21,7 +19,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -35,7 +32,7 @@ fun TransferScreen(c: VmConfig) {
     item("tiles") { TransferTiles(c) }
     item("apk") { InstallRow(c) }
     item("run") { TransferRunning() }
-    item("clip") { ClipboardCard() }
+    item("clip") { ClipboardCard(c) }
     item("share") {
       Callout(
         "两边没有共用的文件夹：发过去、取回来都是各存一份，之后改了一边，另一边不会跟着变。",
@@ -98,27 +95,5 @@ private fun InstallRow(c: VmConfig) {
       leading = { IconTile(Ic.Apk, Tone.Accent, 40.dp, 13.dp) }, chevron = true, divider = false, minHeight = 68.dp,
       onClick = { whenLive(c) { importApk() } },
     )
-  }
-}
-
-/** 剪贴板同步：以后（开关不能动，没有「上次同步」） */
-@Composable
-private fun ClipboardCard() {
-  val p = LocalPal.current
-  AppCard(modifier = Modifier.padding(top = 12.dp), radius = Dim.R28) {
-    Row(Modifier.fillMaxWidth().alpha(0.75f).semantics { disabled() }, verticalAlignment = Alignment.CenterVertically) {
-      IconTile(Ic.Clipboard, Tone.Neutral, 40.dp, 13.dp)
-      Spacer(Modifier.width(12.dp))
-      Column(Modifier.weight(1f)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-          T("剪贴板同步", 16, p.text, FontWeight.SemiBold, maxLines = 1, lineHeight = 22, modifier = Modifier.weight(1f, fill = false))
-          Spacer(Modifier.width(8.dp))
-          Badge("以后")
-        }
-        T("两边复制的文字自动互通", 12, p.text2, lineHeight = 16)
-      }
-      Spacer(Modifier.width(12.dp))
-      AppSwitch(false, null, enabled = false)
-    }
   }
 }

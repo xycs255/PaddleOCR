@@ -417,6 +417,9 @@ private fun CreateActions() {
           }
         }, Modifier.weight(1f), PillKind.Danger)
       }
+    } else if (step == 1 && e.job != null && e.jobCancelable) {
+      // 复制 /data 要几分钟：能取消，拷了一半的会删掉
+      PillButton("取消复制", { e.cancelJob() }, Modifier.fillMaxWidth(), PillKind.Danger)
     } else if (step == 1 && Setup.createError != null) {
       // 创建 / 复制抛了错：回到「还没建」，CreateDriver 会再来一次
       PillButton("重试", {

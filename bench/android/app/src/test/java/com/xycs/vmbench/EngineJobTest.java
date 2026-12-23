@@ -157,6 +157,8 @@ public class EngineJobTest {
     e.restart();
     shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(50));
     assertFalse(p.killed);
+    // 控制台由另一个线程写：机器忙时要等它写完
+    for (int i = 0; i < 200 && p.console.size() == 0; i++) Thread.sleep(10);
     assertTrue(p.console.toString("UTF-8").contains("su 0 reboot\n"));
     shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(15));
     assertTrue(p.killed);

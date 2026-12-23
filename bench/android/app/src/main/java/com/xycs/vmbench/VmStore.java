@@ -394,6 +394,7 @@ public final class VmStore {
     t.net = src.net;
     t.adbForward = src.adbForward;
     t.autoEnter = src.autoEnter;
+    t.clipSync = src.clipSync;
     try {
       File ib = BootLoader.initBoot(src.dir);
       if (ib.exists()) SparseFiles.copy(ib, BootLoader.initBoot(t.dir), null);

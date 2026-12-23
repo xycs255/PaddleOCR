@@ -38,6 +38,8 @@ public final class VmConfig {
   public boolean autoBoot;
   /** 开机完成后自动进入画面 */
   public boolean autoEnter = true;
+  /** 剪贴板双向同步：默认关（手机上复制的密码也会进虚拟机） */
+  public boolean clipSync;
   public long created;
   public long lastRun;
   /** 上次开机到完成用了几秒（0 = 还没开完过） */
@@ -104,6 +106,7 @@ public final class VmConfig {
       c.adbForward = o.optBoolean("adbForward", false);
       c.autoBoot = o.optBoolean("autoBoot", false);
       c.autoEnter = o.optBoolean("autoEnter", true);
+      c.clipSync = o.optBoolean("clipSync", false);
       c.created = o.optLong("created", dir.lastModified());
       c.lastRun = o.optLong("lastRun", 0);
       c.bootSec = o.optInt("bootSec", 0);
@@ -126,6 +129,7 @@ public final class VmConfig {
       JSONObject o = new JSONObject();
       o.put("name", name).put("system", system).put("cpus", cpus).put("memMb", memMb).put("res", res).put("dpi", dpi)
           .put("root", root).put("net", net).put("adbForward", adbForward).put("autoBoot", autoBoot).put("autoEnter", autoEnter)
+          .put("clipSync", clipSync)
           .put("created", created).put("lastRun", lastRun).put("bootSec", bootSec);
       File tmp = new File(dir, "config.json.tmp");
       try (FileOutputStream out = new FileOutputStream(tmp)) {
