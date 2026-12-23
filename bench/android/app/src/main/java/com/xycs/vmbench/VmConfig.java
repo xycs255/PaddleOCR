@@ -32,6 +32,8 @@ public final class VmConfig {
   public int dpi;
   public String root = ROOT_OFFICIAL;
   public boolean net = true;
+  /** 手机本机的端口能用 adb 连进虚拟机（VmEngine.ADB_PORT）；虚拟机的 adbd 不要授权，默认关 */
+  public boolean adbForward;
   /** 打开 App 时自动开机（只能有一台开着） */
   public boolean autoBoot;
   /** 开机完成后自动进入画面 */
@@ -99,6 +101,7 @@ public final class VmConfig {
       c.dpi = o.optInt("dpi", 0);
       c.root = o.optString("root", ROOT_OFFICIAL);
       c.net = o.optBoolean("net", true);
+      c.adbForward = o.optBoolean("adbForward", false);
       c.autoBoot = o.optBoolean("autoBoot", false);
       c.autoEnter = o.optBoolean("autoEnter", true);
       c.created = o.optLong("created", dir.lastModified());
@@ -114,7 +117,7 @@ public final class VmConfig {
     try {
       JSONObject o = new JSONObject();
       o.put("name", name).put("system", system).put("cpus", cpus).put("memMb", memMb).put("res", res).put("dpi", dpi)
-          .put("root", root).put("net", net).put("autoBoot", autoBoot).put("autoEnter", autoEnter)
+          .put("root", root).put("net", net).put("adbForward", adbForward).put("autoBoot", autoBoot).put("autoEnter", autoEnter)
           .put("created", created).put("lastRun", lastRun).put("bootSec", bootSec);
       File tmp = new File(dir, "config.json.tmp");
       try (FileOutputStream out = new FileOutputStream(tmp)) {

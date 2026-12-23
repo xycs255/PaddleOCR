@@ -36,7 +36,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
 // 内核与启动（样稿 S19）：当前内核（只写真的）、启动参数（和开发者选项里的「附加内核参数」是同一个设置 extraArgs）、
-// 开机选项（引擎里没有对应的开关，三个都是「以后」，不可点）、自定义内核（以后）。
+// 开机选项（KernelSU 安全模式一次性、详细日志、SELinux 只读）、自定义内核（做不到，写明原因）。
 
 /** 内核版本文字：开过机才有引擎报的版本；没开过机不编，显示「—」（系统库和这一页共用） */
 internal fun kernelVersionText(): String = kernelShort()?.removePrefix("Linux ") ?: "—"
@@ -149,35 +149,39 @@ private fun KernelArgs() {
   }
 }
 
-/** 开机选项：引擎里还没有对应的开关，三个都显示成不可用的「以后」，不假装能点 */
+/** 开机选项：所有虚拟手机共用，下次开机生效。安全模式那个开关开机时由引擎取走写回关，所以跟着 tick 重读 */
 @Composable
 private fun KernelBootOptions() {
+  AppState.tick
+  fun set(key: String, on: Boolean) {
+    store.prefs().edit().putBoolean(key, on).apply()
+    AppState.refresh()
+  }
   SectionTitle("开机选项")
   ListGroup {
-    ToggleRow("开机进 KernelSU 安全模式", "不加载 KernelSU 模块。也可以开机时连按三下音量下", false, {}, enabled = false, badge = "以后")
-    ToggleRow("详细开机日志", "内核和 init 的日志全部记下来，开机会慢 1–2 秒", false, {}, enabled = false, badge = "以后")
-    ToggleRow("SELinux 宽容模式", "只用来排查问题：安全策略不再拦截，部分 App 会检测到并拒绝运行", false, {}, enabled = false, badge = "以后",
-      divider = false, subTone = Tone.Danger)
+    ToggleRow("下次开机进 KernelSU 安全模式", "停用所有 KernelSU 模块，只触发一次；但模块以后也停着，要到管理器里重新打开。KernelSU 本身和 root 照常可用。没装 KernelSU 的用不上",
+      store.prefs().getBoolean(KsuSafeBoot.PREF, false), { set(KsuSafeBoot.PREF, it) })
+    ToggleRow("详细开机日志", "多记内核和 init 的调试信息，日志会长很多，开机可能变慢。平时的日志已经够用，排查完记得关",
+      store.prefs().getBoolean("verboseBoot", false), { set("verboseBoot", it) })
+    ListRow("SELinux", "虚拟机一直是宽容模式：策略照常加载，只记录、不拦截。少数 App 会检测到并拒绝运行", value = "宽容（固定）", divider = false)
   }
 }
 
-/** 自定义内核：以后。虚线卡，不能点 */
+/** 自定义内核：安卓 10 起不让 App 运行放在自己数据目录里的程序，内核只能装在 APK 里，所以没有「导入」。只写怎么换 */
 @Composable
 private fun KernelCustom() {
   val p = LocalPal.current
   SectionTitle("自定义内核")
   DashedCard(onClick = null, enabled = false) {
     Box(Modifier.size(44.dp).clip(CircleShape).background(p.card2), contentAlignment = Alignment.Center) {
-      AppIcon(Ic.Download, null, p.text2, 22.dp)
+      AppIcon(Ic.Info, null, p.text2, 22.dp)
     }
     Spacer(Modifier.width(14.dp))
     Column(Modifier.weight(1f)) {
       Row(verticalAlignment = Alignment.CenterVertically) {
-        T("导入你自己编的 UML 内核", 15, p.text, FontWeight.SemiBold, modifier = Modifier.weight(1f, fill = false))
-        Spacer(Modifier.width(8.dp))
-        Badge("以后")
+        T("不能在 App 里导入", 15, p.text, FontWeight.SemiBold)
       }
-      T("需要 Linux 7.x、ARCH=um，打开 binder 和 4K 页；导入后会先试开一次机", 12, p.text2, lineHeight = 18, modifier = Modifier.padding(top = 2.dp))
+      T("安卓不让 App 运行后来放进去的程序，内核必须装在安装包里。想换成自己编的，要用源码重新编一个安装包（android/build-app.sh）", 12, p.text2, lineHeight = 18, modifier = Modifier.padding(top = 2.dp))
     }
   }
 }

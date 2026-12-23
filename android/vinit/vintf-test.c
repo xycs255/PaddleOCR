@@ -444,6 +444,37 @@ static void test_usb(const char *outdir) {
     free(b1); free(b2); free(b3);
 }
 
+// 相机功能声明（cover_camera）：盖住的是一个 XML，别的相机 XML 不动；文件没有、副本写不了都不停机（die 会让测试退出）。
+// 「镜像里声明过的每一个都盖到了」由 vintf-test.sh 拿全部真实 XML 核对
+static void test_camera(const char *outdir) {
+    printf("== 相机功能声明（NEWROOT=%s）\n", NEWROOT);
+    static const char P[] = "/vendor/etc/permissions/android.hardware.camera.flash-autofocus.xml";
+    static const char REAL[] = NEWROOT "/vendor/etc/permissions/android.hardware.camera.flash-autofocus.xml";
+    static const char AWAY[] = NEWROOT "/vendor/etc/permissions/away.xml";
+    char *a = slurp_root(P), *front = slurp_root("/vendor/etc/permissions/android.hardware.camera.front.xml");
+    CHECK(count(a, "<feature name=\"android.hardware.camera\" />") == 1 && count(a, "unavailable") == 0, "起始状态不对");
+
+    CHECK(rename(REAL, AWAY) == 0, "挪不走目标");
+    cover_camera();
+    CHECK(access(REAL, F_OK) != 0, "目标缺失时不该产生文件");
+    CHECK(rename(AWAY, REAL) == 0, "挪不回目标");
+    CHECK(rename(NEWROOT "/debug_ramdisk", NEWROOT "/debug_ramdisk.away") == 0, "挪不走副本目录");
+    cover_camera();
+    char *b = slurp_root(P);
+    CHECK(!strcmp(a, b), "写不了副本时原文件被改了");
+    free(b);
+    CHECK(rename(NEWROOT "/debug_ramdisk.away", NEWROOT "/debug_ramdisk") == 0, "挪不回副本目录");
+
+    cover_camera();
+    cover_camera();
+    b = slurp_root(P);
+    char *front2 = slurp_root("/vendor/etc/permissions/android.hardware.camera.front.xml");
+    CHECK(count(b, "<unavailable-feature name=\"android.hardware.camera") == 10 && count(b, "<feature ") == 0, "盖住后内容不对：%s", b);
+    CHECK(!strcmp(front, front2), "别的相机 XML 被动了");
+    save(outdir, "no-camera.xml", b, strlen(b));
+    free(a); free(b); free(front); free(front2);
+}
+
 // vm.bpf_skip（bpf_skip_on / bpf_skip_rc）：假根里放 A16 写法（hw/init.rc，4 格缩进）和 A14 写法（bpfloader.rc）的 exec_start bpfloader，
 // 默认和 =0 不动文件；=1 两处都换成 setprop bpf.progs_loaded 1，缩进原样；换完再来一次找不到原文，不动也不崩
 static void test_bpf_skip(void) {
@@ -509,7 +540,7 @@ int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) { fprintf(stderr, "用法：%s <输入目录> <输出目录> [假 NEWROOT]\n", argv[0]); return 2; }
     test_manifest(argv[1], argv[2]);
     test_matrix(argv[1], argv[2]);
-    if (argc == 4) { test_glue(); test_usb(argv[2]); test_bpf_skip(); }
+    if (argc == 4) { test_glue(); test_usb(argv[2]); test_camera(argv[2]); test_bpf_skip(); }
     printf(fails ? "\n失败 %d 项\n" : "\n全部通过\n", fails);
     return fails ? 1 : 0;
 }

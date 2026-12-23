@@ -73,6 +73,12 @@ final class RunMode {
   static final List<String> TLB_BATCH_ARGS = Arrays.asList("um_tlb_batch=1");
 
   /**
+   * 「详细开机日志」：内核的调试级也打到控制台、dmesg 缓冲从 16 KB 加到 1 MB、init 的调试级（镜像的 init.rc 看 sys.init_log_level）。
+   * 不加 printk.time=1：它在每行前面加时间，VmEngine 有几处按行首认内核的话（reboot: …、Linux version），会认不出来。
+   */
+  static final List<String> VERBOSE_LOG_ARGS = Arrays.asList("loglevel=8", "log_buf_len=1M", "vm.prop.sys.init_log_level=7");
+
+  /**
    * 开发者选项里的 fork 实验开关：开着就把 args 里 cmd 和附加内核参数都没写的 key 补上（附加参数优先：
    * 写 cohost_spawn_spin=0 就是关）。返回补了几个。
    */

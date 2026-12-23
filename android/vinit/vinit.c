@@ -635,6 +635,26 @@ static void cover_bt_eth_usb(int usb) {
     else say("USB：没有 %s，没法声明 usb.accessory（设置可能因没有 usb 服务而崩）", P);
 }
 
+// 相机：HAL 在 main 里停用了（空转占 86% CPU），可是 vendor 的好几个 XML 还声明着有相机，扫码页、自带相机照常去开，然后报错或闪退。
+// 这里盖住其中一个 XML，把镜像里声明过的相机功能逐个声明成不可用（和蓝牙一样，SystemConfig 读完所有文件才删，和顺序无关），
+// App 就走「这台设备没有相机」的分支。GSI 用的也是这个 vendor。只是少报几个错，盖不上也照常开机，所以失败只记日志。
+// 名字列表要和镜像对得上：vintf-test.sh 会拿镜像里的真实 XML 逐个核对
+static void cover_camera(void) {
+    static const char NO_CAMERA[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
+        "    <unavailable-feature name=\"android.hardware.camera\" />\n"
+        "    <unavailable-feature name=\"android.hardware.camera.any\" />\n"
+        "    <unavailable-feature name=\"android.hardware.camera.front\" />\n"
+        "    <unavailable-feature name=\"android.hardware.camera.autofocus\" />\n"
+        "    <unavailable-feature name=\"android.hardware.camera.flash\" />\n"
+        "    <unavailable-feature name=\"android.hardware.camera.concurrent\" />\n"
+        "    <unavailable-feature name=\"android.hardware.camera.level.full\" />\n"
+        "    <unavailable-feature name=\"android.hardware.camera.capability.manual_sensor\" />\n"
+        "    <unavailable-feature name=\"android.hardware.camera.capability.manual_post_processing\" />\n"
+        "    <unavailable-feature name=\"android.hardware.camera.capability.raw\" />\n"
+        "</permissions>\n";
+    cover_file_try("/vendor/etc/permissions/android.hardware.camera.flash-autofocus.xml", "no-camera.xml", NO_CAMERA);
+}
+
 // 看超级块认文件系统：GSI 和各家 ROM 的 system 可能是 ext4，也可能是 erofs（安卓 13 起越来越多）
 static const char *detect_fs(const char *dev) {
     unsigned char sb[2048];
@@ -852,6 +872,7 @@ int main(void) {
     // android.hardware.ethernet（或 usb.host）功能时才启动，模拟器镜像两个都没有，顺带在这里声明
     // USB 服务同理（原因见 usb_feature_on）：一起在同一个文件里声明 usb.accessory
     cover_bt_eth_usb(usb_feature_on());
+    cover_camera();
 
     // 4. 切换根目录（initramfs 不能 pivot_root，用 MS_MOVE + chroot，和 switch_root 一样）
     umount2("/proc", MNT_DETACH);

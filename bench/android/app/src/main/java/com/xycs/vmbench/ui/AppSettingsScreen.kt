@@ -143,7 +143,9 @@ private fun GeneralGroup() {
       if (it) AppState.host.requestNotifications()
     }
     PrefToggle("sound", true, "声音", "从手机放出来，还不能录音；下次开机生效", Ic.Music)
-    PrefToggle("volKeys", true, "音量键给虚拟机", "虚拟机开着时手机的音量键调虚拟机的音量", Ic.Speaker, divider = false)
+    PrefToggle("volKeys", true, "音量键给虚拟机", "虚拟机开着时手机的音量键调虚拟机的音量", Ic.Speaker)
+    PrefToggle(GuestDefaults.PREF_LOCALE, true, "语言和时区跟随手机", "下次开机生效。在虚拟机里自己改过的不动", Ic.Globe)
+    PrefToggle(GuestDefaults.PREF_BATTERY, true, "电量跟随手机", "关掉后虚拟机当作没有电池", Ic.Bolt, divider = false) { engine.phone.batterySwitched() }
   }
 }
 

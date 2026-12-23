@@ -129,6 +129,8 @@ public final class VmEngine {
   /** 虚拟机里装了哪家的管理器（包名），null = 没装或不知道 */
   public volatile String ksuManager;
   public volatile String kernelVersion;
+  /** 这次开机的日志里见过 kernelsu.ko 自己打的招呼：确实加载了，别的检测再说没有也不算 */
+  private volatile boolean ksuGreeted;
 
   // 下载系统
   public volatile boolean downloading;
@@ -148,6 +150,22 @@ public final class VmEngine {
   private volatile boolean jobCancel;
   /** 在虚拟机里跑脚本拿结果（发文件、取文件、装 APK……） */
   public final GuestShell guest;
+  /** 开机后把手机的时区、电量送进虚拟机 */
+  final PhoneSync phone;
+  /** KernelSU 安全模式（一次性，开机时替用户按音量下） */
+  private final KsuSafeBoot ksuSafe = new KsuSafeBoot(new KsuSafeBoot.Io() {
+    @Override
+    public boolean input(int[] ev, int count) {
+      return VmGfx.input(ev, count);
+    }
+
+    @Override
+    public void say(String msg) {
+      note(msg);
+      toast(msg);
+      changed();
+    }
+  });
 
   public volatile boolean importing, ksuBusy, perfBusy, benchBusy, m1Busy;
   /** 「GPU 直通 G0 探路」在跑着（不开虚拟机，只读手机 GPU 驱动） */
@@ -200,6 +218,22 @@ public final class VmEngine {
       @Override
       public Object session() {
         return vm;
+      }
+    });
+    phone = new PhoneSync(ctx, store.prefs(), new PhoneSync.Io() {
+      @Override
+      public String busy() {
+        return guestBusy();
+      }
+
+      @Override
+      public GuestShell.Res run(String script) throws IOException {
+        return guest.run(script, 60_000);
+      }
+
+      @Override
+      public void note(String msg) {
+        VmEngine.this.note(msg);
       }
     });
     // App 被杀时「两种模式对比」可能做到一半：运行模式选项还停在对比换过去的那个，这里还原
@@ -969,6 +1003,7 @@ public final class VmEngine {
         end = "（运行出错：" + e + "）";
       } finally {
         HostWatch.stop();
+        phone.stop();
       }
       String e = end;
       boolean failed = !stopping && stage < DONE;
@@ -1098,7 +1133,7 @@ public final class VmEngine {
     else if (sndSock == null) post("注意：" + VmSound.error() + "，虚拟机没有声音");
     File netSock = new File(ctx.getCacheDir(), "vmnet.sock");
     Process net = null;
-    if (c.net) net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock);
+    if (c.net) net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock, c.adbForward);
     else post("网络：这台关了网络");
     try {
       // 「bootloader」：每次开机从 init_boot 取 ramdisk，拼上 APK 里的 vinit 交给内核。
@@ -1157,15 +1192,25 @@ public final class VmEngine {
     return m.find() ? Integer.parseInt(m.group(1)) : 0;
   }
 
+  /** 「允许 adb 连接」时手机本机的端口（转到虚拟机的 5555） */
+  public static final int ADB_PORT = 15555;
+
+  static List<String> netCommand(File exe, File sock, boolean adb) {
+    List<String> l = new ArrayList<>(Arrays.asList(exe.getPath(), sock.getPath()));
+    // 只听 127.0.0.1（网络程序也不认别的地址）：虚拟机里的 adbd 不要授权
+    if (adb) l.addAll(Arrays.asList("-L", "127.0.0.1:" + ADB_PORT + "=192.168.127.2:5555"));
+    return l;
+  }
+
   /** 启动网络程序，等它建好 socket；没有或失败时返回 null（虚拟机照样启动，只是没网）。 */
-  private Process startNet(File exe, File sock) {
+  private Process startNet(File exe, File sock, boolean adb) {
     if (!exe.exists()) {
       post("注意：这个 APK 里没有网络程序（libvmnet.so），虚拟机没有网");
       return null;
     }
     sock.delete();
     try {
-      ProcessBuilder pb = new ProcessBuilder(exe.getPath(), sock.getPath());
+      ProcessBuilder pb = new ProcessBuilder(netCommand(exe, sock, adb));
       pb.redirectErrorStream(true);
       Process p = pb.start();
       Thread t = new Thread(() -> {
@@ -1177,6 +1222,7 @@ public final class VmEngine {
             String l = "vmnet: " + line;
             writeLog(l);
             post(l);
+            if (line.contains("端口转发失败")) toast("adb 连接没开成：多半是手机的端口 " + ADB_PORT + " 被别的 App 占着。虚拟机照常上网");
           }
         } catch (IOException ignored) {
         }
@@ -1235,10 +1281,23 @@ public final class VmEngine {
     return RunMode.wantsCohostAll(runMode(), Arrays.asList(extraArgs().split("\\s+")));
   }
 
+  /** 这次开机要不要进 KernelSU 安全模式：开关取走就写回关掉，哪怕这次用不上（不然哪天忽然生效，模块全停了） */
+  private boolean takeKsuSafe(File dir, boolean gfx) {
+    if (!store.prefs().getBoolean(KsuSafeBoot.PREF, false)) return false;
+    store.prefs().edit().putBoolean(KsuSafeBoot.PREF, false).apply();
+    String why = BootLoader.patchedFamily(dir) == null ? "这台的 init_boot 里没有 KernelSU" : !gfx ? "渲染器没起来，按键送不进去" : null;
+    note(why == null ? "KernelSU 安全模式：这次开机会替你按三下音量下（只这一次，开关已自动关掉）" : "这次不进 KernelSU 安全模式：" + why);
+    if (why != null) toast("这次不进 KernelSU 安全模式：" + why);
+    return why == null;
+  }
+
   private String bootKernel(VmConfig c, File kernel, File initrd, File userdata, String gfxSock, File netSock,
       String sndSock, boolean gsiBoot, int guestW) throws Exception {
     AndroidImage image = store.image;
     File dir = c.dir;
+    phone.stop();  // 虚拟机里重启时也走到这：等这次开完机再重新送
+    ksuGreeted = false;
+    ksuSafe.arm(takeKsuSafe(dir, gfxSock != null));
     List<String> cmd = new ArrayList<>(Arrays.asList(
         kernel.getPath(),
         "mem=" + store.memMb(c) + "M",
@@ -1312,6 +1371,7 @@ public final class VmEngine {
     RunMode.injectKnobs(store.prefs().getBoolean("forkTune", false), RunMode.FORK_SPIN_ARGS, cmd, ex);
     RunMode.injectKnobs(store.prefs().getBoolean("forkPin", false), RunMode.FORK_PIN_ARGS, cmd, ex);
     RunMode.injectKnobs(store.prefs().getBoolean("tlbBatch", false), RunMode.TLB_BATCH_ARGS, cmd, ex);
+    RunMode.injectKnobs(store.prefs().getBoolean("verboseBoot", false), RunMode.VERBOSE_LOG_ARGS, cmd, ex);
     // 内核默认把 stub 写进 memfd 再 exec；有的系统（例如更新后的 Android 16）会拒绝 exec memfd，
     // 日志里就是「stub is gone」。stub 的副本随 APK 装在原生库目录，内核直接从文件 exec 它，两边都能走。
     // 想退回 memfd 方式：在「附加内核参数」里写 stub_exe=memfd（这个词只给 App 看，不会传给内核）
@@ -1323,6 +1383,13 @@ public final class VmEngine {
     boolean wdGiven = false;
     for (String a : extraArgs().split("\\s+")) if (a.startsWith("cohost_watchdog=")) wdGiven = true;
     if (!wdGiven) cmd.add("cohost_watchdog=30");
+    List<String> opt = new ArrayList<>();
+    if (netSock != null && c.adbForward) opt.add("vm.prop.service.adb.tcp.port=5555");
+    if (store.prefs().getBoolean(GuestDefaults.PREF_LOCALE, true)) {
+      opt.addAll(GuestDefaults.localeProps(android.content.res.Resources.getSystem().getConfiguration().locale, java.util.TimeZone.getDefault().getID()));
+    }
+    List<String> noRoom = GuestDefaults.addOptional(opt, cmd, ex);
+    if (!noRoom.isEmpty()) note("注意：启动参数太长，这几个没放进去：" + TextUtils.join(" ", noRoom));
     // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
     for (String a : extraArgs().split("\\s+"))
       if (!a.isEmpty() && !cmd.contains(a) && !a.equals("stub_exe=memfd")) cmd.add(a);
@@ -1444,6 +1511,11 @@ public final class VmEngine {
   }
 
   private void checkStage(VmConfig c, String line, double sec) {
+    ksuSafe.line(line);
+    if (!ksuGreeted && line.contains("KernelSU: welcome to KernelSU version")) {
+      ksuGreeted = true;
+      ksuLoaded = true;
+    }
     if (expectCohostAll && line.startsWith("cohost: policy ")) {
       expectCohostAll = false;
       if (!line.startsWith("cohost: policy all")) post("注意：要的是同址模式，内核报的是「" + line + "」，这次实际按安全模式在跑");
@@ -1489,6 +1561,8 @@ public final class VmEngine {
           c.save();
           setStatus("运行中", OK);
           send(probeCmd());
+          ksuSafe.booted();
+          phone.booted();
           // 通知在这里发，不靠界面：App 从最近任务划掉以后界面监听就没了
           VmService.update(ctx);
           if (store.prefs().getBoolean("notifyBoot", true)) VmService.notifyBooted(ctx, c);
@@ -1521,11 +1595,19 @@ public final class VmEngine {
     }
   }
 
-  /** 开机完成后问一下：KernelSU 加载了没有、装的是哪家的管理器 */
-  private String probeCmd() {
+  /** 这次开机进了 KernelSU 安全模式（模块全停用了） */
+  public boolean ksuSafeActive() {
+    return running() && ksuSafe.state() == KsuSafeBoot.ACTIVE;
+  }
+
+  /**
+   * 开机完成后问一下：KernelSU 加载了没有、装的是哪家的管理器。
+   * kernelsu.ko 加载完会把自己从 /sys/module 里删掉（藏起来，没开 CONFIG_KSU_DEBUG 时都这样），所以还要看 /proc/modules。
+   */
+  static String probeCmd() {
     StringBuilder pk = new StringBuilder();
     for (String[] f : KSU_FAMILIES) pk.append(f[2]).append(' ');
-    return "if [ -d /sys/module/kernelsu ]; then echo KSU_LOADED$(echo =1); else echo KSU_LOADED$(echo =0); fi; "
+    return "if [ -d /sys/module/kernelsu ] || grep -q '^kernelsu ' /proc/modules; then echo KSU_LOADED$(echo =1); else echo KSU_LOADED$(echo =0); fi; "
         + "for p in " + pk.toString().trim() + "; do pm path $p >/dev/null 2>&1 && echo KSU_MGR$(echo =)$p && break; done";
   }
 
@@ -1533,7 +1615,7 @@ public final class VmEngine {
     String l = line.trim();
     if (l.contains("$(")) return;
     if (l.equals("KSU_LOADED=1")) ksuLoaded = true;
-    else if (l.equals("KSU_LOADED=0")) ksuLoaded = false;
+    else if (l.equals("KSU_LOADED=0")) ksuLoaded = ksuGreeted;
     else if (l.startsWith("KSU_MGR=")) ksuManager = l.substring(8);
     else return;
     changed();

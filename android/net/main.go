@@ -8,7 +8,8 @@
 //	192.168.127.2    虚拟机（DHCP 按 MAC 5a:94:ef:e4:0c:ee 固定分配）
 //	192.168.127.254  转到手机本机的 127.0.0.1
 //
-// 用法：libvmnet.so <socket 路径>。标准输入关闭（App 退出或停止虚拟机）时自己退出。
+// 用法：libvmnet.so <socket 路径> [-L [udp:]127.0.0.1:15555=192.168.127.2:5555]…（-L 可以写多条：
+// 手机本机的端口转进虚拟机，只能监听本机地址；开不了的只记日志，不影响上网）。标准输入关闭（App 退出或停止虚拟机）时自己退出。
 package main
 
 import (
@@ -29,17 +30,18 @@ const guestMAC = "5a:94:ef:e4:0c:ee"
 func main() {
 	log.SetOutput(os.Stdout)
 	log.SetFormatter(&log.TextFormatter{DisableTimestamp: true, DisableQuote: true})
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "用法：vmnet <socket 路径>")
+	path, forwards, err := parseArgs(os.Args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n用法：vmnet <socket 路径> [-L [udp:]127.0.0.1:端口=地址:端口]…\n", err)
 		os.Exit(2)
 	}
-	if err := run(os.Args[1]); err != nil {
+	if err := run(path, forwards); err != nil {
 		log.Errorf("vmnet 退出：%v", err)
 		os.Exit(1)
 	}
 }
 
-func run(path string) error {
+func run(path string, forwards []forward) error {
 	config := &types.Configuration{
 		MTU:               1500,
 		Subnet:            "192.168.127.0/24",
@@ -54,6 +56,13 @@ func run(path string) error {
 	vn, err := virtualnetwork.New(config)
 	if err != nil {
 		return err
+	}
+	for _, f := range forwards {
+		if err := vn.Expose(f.proto, f.local, f.remote); err != nil {
+			log.Errorf("端口转发失败：%s → %s：%v", f.local, f.remote, err)
+		} else {
+			log.Infof("端口转发：%s → %s（%s）", f.local, f.remote, f.proto)
+		}
 	}
 
 	_ = os.Remove(path)
