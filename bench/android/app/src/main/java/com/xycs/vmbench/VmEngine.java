@@ -1454,7 +1454,8 @@ public final class VmEngine {
     if (full) {
       c.add("echo ==自动诊断==; uname -r; getprop sys.boot_completed");
       c.add("echo 崩溃次数：$(K|grep -c \"Process: \")，缓冲行数 $(K|grep -c .)");
-      c.add("logcat -d -b crash -v brief|grep -E \"Abort message|>>> |#0[0-9] \"|tail -24");
+      // 「signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr …」那行要留着：没有它分不清是没映射还是权限不对（v123 备用机 zygote 反复段错误就缺这行）
+      c.add("logcat -d -b crash -v brief|grep -E \"Abort message|>>> |signal [0-9]+ |#0[0-9] \"|tail -30");
       c.add("I=\"Could not create image space|imageless|Failed to mmap at expected\"");
       c.add("echo 启动镜像：; logcat -d|grep -E \"$I\"|cut -c1-200|head -4");
       c.add("echo 开机动画结束：$(getprop service.bootanim.exit); ls /dev/input");

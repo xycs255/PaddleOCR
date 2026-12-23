@@ -883,3 +883,22 @@ v120 手机：创建进程 7.27 ms（原生 289 us），`/proc/umlstat` 里 coho
 6. **没做**：模板 borrower / 进程池，只写了设计和风险（`docs/cohost-fork-pool.md`）。
 
 **请你这样测（手机）**：全关先开机跑一次 M0，看摘要里「同址 fork 拆分」哪一段最大，再按文档的决策表挑开关；每个设置至少三次开机，数字每次差 15–25%。
+
+### v125：备用机（骁龙 8 Gen 2）zygote 反复段错误、卡在开机动画——补丁 0079（只编译，没开过机）
+
+v123 备用机日志（2026-12-16，安全模式，8 核）：`zygote64` 的「Jit thread pool」线程在 `__clear_cache+120 ← art::FlushCpuCaches ← art::jit::JitMemoryRegion…`
+段错误，25–513 秒之间 79 次，init 每次都重启 zygote，永远到不了桌面。
+
+1. **根因**：官方 A14 镜像里的 `libartbase.so` 反汇编，崩溃地址 `0x5f2c0` 就是 `ic ivau, x9`（让指令缓存失效）。这条指令缺页时 CPU 总是把 `ESR.WnR` 报成 1（「写」），
+   另用 `ESR.CM` = 1 表明「这是缓存维护，不是写」；arm64 原版内核用 `WnR && !CM` 判断，UML 只看 `WnR`。JIT 从可写映射写代码、再对**只读可执行**的那份映射做缓存维护，
+   那一页宿主还没映射 → 缺页 → 被当成「写只读页」→ `SIGSEGV`。ART 自己有绕开这个缺陷的办法，但只在内核低于 3.12 时用，我们报的是 7.2。
+   主力机没事，推测是它的 CPU 不需要 `ic ivau`（`CTR_EL0.DIC` = 1，`__clear_cache` 会跳过），**还没有核对**（下面第 2 条的自检会打印）。崩溃的 `si_code` 当时没抓到。
+2. **补丁 0079**：判断集中成一个宏 `UM_ESR_IS_WRITE()`，seccomp / ptrace 模式和同址模式的两个缺页入口都用它，**两种模式都修**。没有开关：只把误判的「写」改回「读」。
+   自检：`cohost-hello` 新增 `icache` 项（没碰过的、变旧的只读可执行页上做 `dc cvau` / `ic ivau` / `__clear_cache`，再执行刚写的代码；真的写、`PROT_NONE` 页仍然要段错误）。
+3. **App**：自动诊断抓崩溃时多留 `signal 11 (SIGSEGV), code …, fault addr …` 那一行。
+
+**请你这样测（备用机）**：
+- 照常开机（附加内核参数留空）。`init: Service 'zygote' … received signal 11` 没有了、能到桌面 → 修好了；
+- 仍然段错误 → 复制诊断摘要，看「崩溃线索」里的 `code`：`SEGV_ACCERR` 是权限判断还有问题，`SEGV_MAPERR` 是别的原因；
+- 想单独看自检：附加内核参数写 `vm.cohost_selftest=/cohost-hello,icache`，日志里应有 `cohost-hello: icache: all ok` 和 `selftest exit 42`，第一行还会打印 `CTR_EL0`（IDC / DIC）；
+- 主力机也开一次机，确认照常。

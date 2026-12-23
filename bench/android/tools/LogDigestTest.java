@@ -434,6 +434,9 @@ public final class LogDigestTest {
     ok(LogDigest.crashLevel("cohost reaper registered 0 reaped 0 died 0 foreign 0 died 3") == 1, "有一处 died 不是 0 就算");
     ok(LogDigest.crashLevel("x died") == 1 && LogDigest.crashLevel("x died 05") == 1 && LogDigest.crashLevel("died 0.5s") == 1, "别的 died 照旧");
     ok(LogDigest.crashLevel("died 0 but Fatal signal 11 (SIGSEGV)") == 2, "明确的崩溃字样不受计数器影响");
+    // v125：自动诊断开始抓 tombstone 的 signal 行（VmEngine.autoDiagnose 的 grep）；命令行回显里的「signal [0-9]+ 」不能算崩溃
+    ok(LogDigest.crashLevel("F/DEBUG   (  560): signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr 0x0000007f5a3c1000") == 2, "tombstone 的 signal 行");
+    ok(LogDigest.crashLevel("logcat -d -b crash -v brief|grep -E \"signal [0-9]+ |#0[0-9] \"|tail -30") == 0, "抓 signal 行的命令回显不算崩溃");
     ok(LogDigest.crashLevel("Binder: process died 0x1234") == 1 && LogDigest.crashLevel("x died 0:") == 1 && LogDigest.crashLevel("died 0 (foo)") == 0
         && LogDigest.crashLevel("died 0, foreign 0") == 0 && LogDigest.crashLevel("x died 0") == 0, "died 0x1 / died 0: 不是计数器，died 0 后面跟分隔符才是");
     for (String n : V106_NOISE) {

@@ -90,7 +90,8 @@ SPEC §4 第 1–7 步（本目录，纯 JDK + 标准库 Python）：共享规�
 界面入口：设置 → 更多 → 开发者选项 → 远程测试（`ui/RemoteLabScreen.kt`、`RemoteLabParts.kt`、`LabUi.kt`）。
 Android 侧攻击面检查：`tools/check-labapp-surface.sh`（L1–L16，`check-lab.sh` 的 2d / 2e 步调用并在副本里植入违规自检）。
 
-**这些 App 侧代码在云端只做过编译 + JVM / Robolectric 单测，从来没有在真机和真 GitHub 上跑过。仍然只能在真机 / 真 GitHub 上确认的：**
+**首测（2026-12-16，备用机，App v123，真 GitHub）只覆盖了一部分**：领命令、验签、回签名结果、日志回传、`lab.selftest`、`vm.boot` 的拦截与超时都走通了；
+`bench.m0`、`gpu.*` 没跑成。**下面这些没有逐条核对过，仍然要在真机 / 真 GitHub 上确认：**
 
 - Android 17 的 specialUse 前台服务能否按时起、`onTimeout` 是否真会被调、通知被划掉后的行为、Doze 下前台服务的网络；
 - Keystore（AES-GCM 包装密钥、StrongBox 回退、不得由调用方给 IV 的限制）、`FLAG_SECURE`、剪贴板清除；

@@ -2759,6 +2759,125 @@ static int gfpipe_tests(void)
 	return bad;
 }
 
+/*
+ * 0079: cache maintenance on a page the host has not mapped yet. DC CVAU and
+ * IC IVAU report WnR = 1 when they fault, but they are not writes; taking them
+ * for writes gives SIGSEGV on a read-only or executable mapping. That is what
+ * a JIT does all the time: write through one mapping of a memfd, then
+ * __clear_cache() the executable one, which nothing has touched before.
+ * The instructions are spelled out: __clear_cache() skips them on a CPU whose
+ * CTR_EL0 has IDC and DIC, and would test nothing there.
+ */
+static sigjmp_buf ic_jmp;
+static volatile int ic_code;
+
+static void ic_segv(int sig, siginfo_t *si, void *uc)
+{
+	ic_code = si->si_code;
+	siglongjmp(ic_jmp, 1);
+}
+
+enum { IC_CVAU, IC_IVAU, IC_CLEAR, IC_STORE };
+
+/* 0: went through; else the SIGSEGV's si_code */
+static int ic_try(int op, char *p)
+{
+	ic_code = 0;
+	if (sigsetjmp(ic_jmp, 1))
+		return ic_code ? ic_code : -1;
+	switch (op) {
+	case IC_CVAU:
+		asm volatile("dc cvau, %0; dsb ish" : : "r" (p) : "memory");
+		break;
+	case IC_IVAU:
+		asm volatile("ic ivau, %0; dsb ish; isb" : : "r" (p) : "memory");
+		break;
+	case IC_CLEAR:
+		__builtin___clear_cache(p, p + 8);
+		break;
+	case IC_STORE:
+		*(volatile int *) p = 0;
+		break;
+	}
+	return 0;
+}
+
+static int icache_tests(void)
+{
+	static const unsigned int code[2] = { 0x528000e0, 0xd65f03c0 };	/* mov w0, #7; ret */
+	static const char *const op[] = { "dc cvau", "ic ivau", "clear_cache", "store" };
+	struct sigaction sa, old;
+	unsigned long ctr;
+	int bad = 0, fd, k, r, v;
+	char *rw, *rx[3] = { NULL, NULL, NULL };
+
+	asm volatile("mrs %0, ctr_el0" : "=r" (ctr));
+	printf("cohost-hello: icache: CTR_EL0 %#lx, IDC %lu, DIC %lu (0 = the CPU needs that maintenance)\n",
+	       ctr, (ctr >> 28) & 1, (ctr >> 29) & 1);
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = ic_segv;
+	sa.sa_flags = SA_SIGINFO;
+	sigaction(SIGSEGV, &sa, &old);
+
+	/*
+	 * A memfd per item: with one for all, the fault-around of the first
+	 * item's fault would map the others' pages too.
+	 */
+	for (k = IC_CVAU; k <= IC_CLEAR; k++) {
+		fd = syscall(__NR_memfd_create, "icache", 0);
+		if (fd < 0 || ftruncate(fd, 4096)) {
+			printf("cohost-hello: icache: memfd: %s\n", strerror(errno));
+			bad = 1;
+			goto out;
+		}
+		rw = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		rx[k] = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+		close(fd);
+		if (rw == MAP_FAILED || rx[k] == MAP_FAILED) {
+			printf("cohost-hello: icache: mmap: %s\n", strerror(errno));
+			bad = 1;
+			goto out;
+		}
+		memcpy(rw, code, sizeof(code));
+		r = ic_try(k, rx[k]);
+		v = 0;
+		if (!r) {
+			/* whichever item this is, make the code visible before running it */
+			__builtin___clear_cache(rx[k], rx[k] + 8);
+			v = ((int (*)(void)) rx[k])();
+		}
+		printf("cohost-hello: icache: %s on an untouched r-x page: %s (si_code %d), code returns %d: %s\n",
+		       op[k], r ? "SIGSEGV" : "ok", r, v, !r && v == 7 ? "ok" : "WRONG");
+		bad |= r || v != 7;
+		munmap(rw, 4096);
+	}
+	/* a page that was mapped and then aged: the host has it execute-only */
+	madvise(rx[0], 4096, 20 /* MADV_COLD */);
+	r = ic_try(IC_CVAU, rx[0]);
+	printf("cohost-hello: icache: dc cvau on an aged r-x page: %s (si_code %d)\n",
+	       r ? "SIGSEGV, WRONG" : "ok", r);
+	bad |= !!r;
+	/* and what must still fault: a real store, and no access at all */
+	r = ic_try(IC_STORE, rx[0]);
+	printf("cohost-hello: icache: store to an r-x page: si_code %d: %s\n", r,
+	       r == SEGV_ACCERR ? "ok" : "WRONG");
+	bad |= r != SEGV_ACCERR;
+	mprotect(rx[1], 4096, PROT_NONE);
+	r = ic_try(IC_CVAU, rx[1]);
+	printf("cohost-hello: icache: dc cvau on a PROT_NONE page: si_code %d: %s\n", r,
+	       r == SEGV_ACCERR ? "ok" : "WRONG");
+	bad |= r != SEGV_ACCERR;
+out:
+	for (k = IC_CVAU; k <= IC_CLEAR; k++)
+		if (rx[k] && rx[k] != MAP_FAILED)
+			munmap(rx[k], 4096);
+	sigaction(SIGSEGV, &old, NULL);
+	printf("cohost-hello: icache: %s\n", bad ? "FAILED" : "all ok");
+	fflush(stdout);
+	return bad;
+}
+
 int main(int argc, char **argv)
 {
 	struct utsname u;
@@ -2793,6 +2912,8 @@ int main(int argc, char **argv)
 	if (argc > 1 && !strcmp(argv[1], "irq"))	/* 0055's item alone; "irq echo [MiB]" */
 		return irq_tests(argc > 2 && !strcmp(argv[2], "echo"),
 				 argc > 3 ? atoi(argv[3]) : 200, 1) ? 43 : 42;
+	if (argc > 1 && !strcmp(argv[1], "icache"))
+		return icache_tests() ? 43 : 42;	/* 0079's item alone */
 	if (argc > 1 && !strcmp(argv[1], "gfpipe"))
 		return gfpipe_tests() ? 43 : 42;	/* 0066's item alone, needs the renderer */
 	if (argc > 1 && !strcmp(argv[1], "android"))
@@ -2866,8 +2987,8 @@ int main(int argc, char **argv)
 		int f = fork_tests(), t = thread_tests(), sd = shootdown_tests(), p = ptrace_tests(),
 		    fp = fp_tests(), hy = hyg_tests(), po = po_tests(), kv = kv_tests(),
 		    fd = fd_tests(), iq = irq_tests(0, 32, 0), cl = clone_tests(),
-		    an = android_tests(), b = busybox_tests();
+		    an = android_tests(), ic = icache_tests(), b = busybox_tests();
 
-		return f || t || sd || p || fp || hy || po || kv || fd || iq || cl || an || b ? 43 : 42;
+		return f || t || sd || p || fp || hy || po || kv || fd || iq || cl || an || ic || b ? 43 : 42;
 	}
 }

@@ -1,0 +1,102 @@
+Subject: [PATCH] um: arm64: a cache maintenance fault is not a write
+
+DC CVAU and IC IVAU from EL0 can take a data abort like any access. For all
+cache maintenance the CPU reports ESR.WnR = 1 whatever the instruction does,
+and sets ESR.CM so that software can tell; arm64's own is_write_abort() is
+"WnR && !CM". UML looked at WnR alone, so the fault went to
+handle_page_fault() as a write, and on a VMA without VM_WRITE that is
+SIGSEGV / SEGV_ACCERR instead of a page brought in.
+
+UML maps guest pages into the host lazily, and maps a page that is not young
+without read permission, so an executable page can take this fault at any
+time. ART's JIT does it all day: it writes code through the rw mapping of a
+memfd and runs __clear_cache() on the r-x mapping, which nothing has touched
+yet. On a phone (SM8550) zygote64's "Jit thread pool" died with SIGSEGV in
+__clear_cache() <- art::FlushCpuCaches() 79 times and the guest never got past
+the boot animation; the pc, libartbase.so+0x5f2c0, is the "ic ivau, x9" of
+that function. ART has a workaround for kernels that take such faults for
+writes (CacheOperationsMaySegFault()), but only below 3.12, and we say 7.2.
+A CPU whose CTR_EL0 has DIC set skips the IC IVAU and does not show it.
+(The si_code of the crash was not in the log we have.)
+
+Put the test in one macro, UM_ESR_IS_WRITE(), and use it in all three places
+that had it open-coded: GET_FAULTINFO_FROM_MC() (seccomp and ptrace mode) and
+the two co-hosted fault entries. A read fault marks the page young, which maps
+it readable, and the instruction is retried. A cache maintenance fault on a
+writable private page is now a read as well, so it no longer breaks COW.
+
+Test: cohost-hello "icache" (dc cvau, ic ivau and __clear_cache on untouched
+and aged r-x pages; a store and a PROT_NONE page must still fault).
+diff --git a/arch/arm64/um/shared/sysdep/faultinfo.h b/arch/arm64/um/shared/sysdep/faultinfo.h
+index 21522b461..fa186a7b1 100644
+--- a/arch/arm64/um/shared/sysdep/faultinfo.h
++++ b/arch/arm64/um/shared/sysdep/faultinfo.h
+@@ -23,6 +23,17 @@
+ #define UM_ESR_EC_DABT_LOW	0x24
+ #define UM_ESR_EC_DABT_CUR	0x25
+ #define UM_ESR_WNR		(1UL << 6)
++#define UM_ESR_CM		(1UL << 8)
++
++/*
++ * Was the access a write? Cache maintenance (DC CVAU, IC IVAU, ...) faults
++ * with WnR = 1 whatever it does, and CM = 1 to tell it apart. It needs read
++ * permission only, so it counts as a read, as in arm64's is_write_abort().
++ */
++#define UM_ESR_IS_WRITE(esr)						\
++	(((esr) & UM_ESR_WNR) && !((esr) & UM_ESR_CM) &&		\
++	 (UM_ESR_EC(esr) == UM_ESR_EC_DABT_LOW ||			\
++	  UM_ESR_EC(esr) == UM_ESR_EC_DABT_CUR))
+ 
+ struct faultinfo {
+ 	int is_write;
+diff --git a/arch/arm64/um/shared/sysdep/mcontext.h b/arch/arm64/um/shared/sysdep/mcontext.h
+index ffeb25662..b71da7c1b 100644
+--- a/arch/arm64/um/shared/sysdep/mcontext.h
++++ b/arch/arm64/um/shared/sysdep/mcontext.h
+@@ -71,7 +71,8 @@ static inline unsigned long um_mc_find_esr(mcontext_t *mc)
+ 
+ /*
+  * arm64 puts the faulting address directly in mcontext_t, so unlike x86 there
+- * is nothing to dig out of a gregs[] array. The write flag comes from ESR.WnR.
++ * is nothing to dig out of a gregs[] array. The write flag comes from ESR.WnR,
++ * except for cache maintenance (ESR.CM), see UM_ESR_IS_WRITE().
+  */
+ #define GET_FAULTINFO_FROM_MC(fi, mc)					\
+ 	do {								\
+@@ -79,9 +80,7 @@ static inline unsigned long um_mc_find_esr(mcontext_t *mc)
+ 									\
+ 		(fi).addr = (unsigned long)(mc)->fault_address;		\
+ 		(fi).esr = (unsigned int)__esr;				\
+-		(fi).is_write = !!(__esr & UM_ESR_WNR) &&		\
+-			(UM_ESR_EC(__esr) == UM_ESR_EC_DABT_LOW ||	\
+-			 UM_ESR_EC(__esr) == UM_ESR_EC_DABT_CUR);	\
++		(fi).is_write = UM_ESR_IS_WRITE(__esr);			\
+ 	} while (0)
+ 
+ #endif /* __SYS_SIGCONTEXT_ARM64_H */
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index 9c5a6f15e..7623ac81b 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -1152,9 +1152,7 @@ static void cohost_segv_handler(int sig, siginfo_t *si, void *ctx)
+ {
+ 	ucontext_t *uc = ctx;
+ 	unsigned long esr = um_mc_find_esr(&uc->uc_mcontext);
+-	int is_write = !!(esr & UM_ESR_WNR) &&
+-		(UM_ESR_EC(esr) == UM_ESR_EC_DABT_LOW ||
+-		 UM_ESR_EC(esr) == UM_ESR_EC_DABT_CUR);
++	int is_write = UM_ESR_IS_WRITE(esr);
+ 
+ 	__atomic_add_fetch(&fault_count, 1, __ATOMIC_RELAXED);
+ 	if (fault_kernel((unsigned long) si->si_addr, uc->uc_mcontext.pc, is_write))
+@@ -1607,9 +1605,7 @@ cohost_fault_entry(int sig, siginfo_t *si, void *ctx)
+ 		return;		/* TLS was the host's already */
+ 	}
+ 	esr = um_mc_find_esr(&uc->uc_mcontext);
+-	is_write = !!(esr & UM_ESR_WNR) &&
+-		(UM_ESR_EC(esr) == UM_ESR_EC_DABT_LOW ||
+-		 UM_ESR_EC(esr) == UM_ESR_EC_DABT_CUR);
++	is_write = UM_ESR_IS_WRITE(esr);
+ 	pp->faults++;
+ 	if (!pp->user_exit) {
+ 		/* the C1.6-C1.9a prototypes: resolve and retry, nothing more */

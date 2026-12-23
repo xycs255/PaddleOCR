@@ -3,8 +3,11 @@
 > 给用户看的文档。设计依据见 [remote-lab-spec.md](remote-lab-spec.md)（设计阶段的最终规格，部分细节已被实现取代，以本文和代码为准）。
 > App 里的名字叫「远程测试」（设置 → 更多 → 开发者选项 → 远程测试），代码和仓库里叫 lab / vmlab，是同一个东西。
 >
-> **状态说明**：核心（`bench/android/lab/`）和 App 一侧（`app/.../labapp/`、`ui/RemoteLab*.kt`）都已写完并通过了云端能跑的全部检查，
-> 但**从来没有在真机和真 GitHub 上跑过**。第 10 节是第一次上真机要核对的清单；在那之前请把它当作「待验证」的功能。
+> **状态说明**：核心（`bench/android/lab/`）和 App 一侧（`app/.../labapp/`、`ui/RemoteLab*.kt`）都已写完并通过了云端能跑的全部检查。
+> **第一次真机 + 真 GitHub 首测做过一部分**（2026-12-16，备用机，App v123）：`lab.ping`、`device.facts`、`engine.status`、`log.tail`、`digest.collect`
+> 都返回了签名正确的结果，`lab.selftest` 13 条坏夹具全部拒绝，`blocked:not_booted` / `blocked:guest_net_on` 这类拦截也按预期工作；
+> `vm.boot` 跑到了启动动画阶段，因为虚拟机自己反复重启而 `boot_timeout`（原因见 `android/README.md` 的 v125）。
+> `bench.m0`、`gpu.*` 和第 10 节其余各项**还没有跑通过**，仍当作「待验证」。
 
 ## 1. 这是什么
 
