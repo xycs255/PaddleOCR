@@ -30,7 +30,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-// 系统库（样稿 S17，导航页）：内置的 Android 14 原版 + 导入的各个 GSI + 内核入口 + 扩展（以后）。
+// 系统库（样稿 S17，导航页）：内置的 Android 14 原版 + 导入的各个 GSI + 内核入口。
 // 大小、导入的列表都在后台线程算（目录要走一遍），算好之前先显示「—」；随引擎变的（下载进度、在用台数）放在 LiveTick 里。
 
 private class GsiEntry(val id: String, val title: String, val info: String, val bytes: Long, val users: Int)
@@ -39,7 +39,7 @@ private class LibData(val imageBytes: Long, val gsis: List<GsiEntry>)
 
 /** 后台线程调：系统镜像和每个导入系统占多大、几台在用 */
 private fun loadLib(): LibData {
-  val img = VmStore.usedBytes(store.image.dir)
+  val img = store.image.usedBytes()
   val list = store.gsis().map { g -> GsiEntry(g.id(), g.title(), g.info(), VmStore.usedBytes(g.dir), store.usersOf(g)) }
   return LibData(img, list)
 }
@@ -121,22 +121,6 @@ private fun LibraryBody() {
         AppIcon(Ic.Chevron, null, p.text3, 18.dp)
       }
     }
-
-    SectionTitle("扩展")
-    AppCard(radius = Dim.R24, padding = androidx.compose.foundation.layout.PaddingValues(horizontal = 18.dp, vertical = 16.dp)) {
-      Row {
-        IconTile(Ic.HexBox, Tone.Neutral, 44.dp, 14.dp)
-        Spacer(Modifier.width(14.dp))
-        Column(Modifier.weight(1f)) {
-          Row(verticalAlignment = Alignment.CenterVertically) {
-            T("ROM 适配包", 15, p.text, FontWeight.SemiBold)
-            Spacer(Modifier.width(8.dp))
-            Badge("以后")
-          }
-          T("让厂商 ROM 也能开机。适配包补齐 vendor 和开机配置，装好后在上面的系统里出现", 13, p.text2, lineHeight = 20, modifier = Modifier.padding(top = 4.dp))
-        }
-      }
-    }
   } }
 }
 
@@ -169,6 +153,7 @@ private fun StockCard(ready: Boolean, bytes: Long?, users: Int, onMore: () -> Un
         MetricTile("下载大小", (AndroidImage.ZIP_SIZE / 1000000).toString(), " MB", variant = TileVariant.Inset, modifier = Modifier.weight(1f).fillMaxHeight())
       }
       when {
+        ready && downloading -> StatusStat("状态", "更新中", Tone.Accent, Modifier.weight(1f).fillMaxHeight())
         ready -> StatusStat("状态", "已下载", Tone.Success, Modifier.weight(1f).fillMaxHeight())
         downloading -> StatusStat("状态", "下载中", Tone.Accent, Modifier.weight(1f).fillMaxHeight())
         else -> StatusStat("状态", "未下载", Tone.Warn, Modifier.weight(1f).fillMaxHeight())
@@ -180,18 +165,25 @@ private fun StockCard(ready: Boolean, bytes: Long?, users: Int, onMore: () -> Un
       Row(verticalAlignment = Alignment.CenterVertically) {
         T(dlText(), 12, p.text2, mono = true, lineHeight = 17, modifier = Modifier.weight(1f))
         Spacer(Modifier.width(8.dp))
-        ChipButton("暂停", { e.pauseDownload() })
+        if (e.canPause()) ChipButton("暂停", { e.pauseDownload() })
       }
       Spacer(Modifier.height(4.dp))
       ProgressBar(if (e.dlTotal > 0) e.dlDone.toFloat() / e.dlTotal else null, desc = "系统镜像下载进度")
-    } else if (!ready) {
+    } else if (store.image.pending()) {
+      Spacer(Modifier.height(14.dp))
+      Callout("新的镜像已经下好，虚拟机关机后自动换上", Tone.Accent, Ic.Info, CalloutStyle.Strip)
+    } else if (!ready || e.dlDone > 0) {
       val err = e.dlError
+      val paused = err == DownloadRetry.PAUSED
       if (err != null) {
         Spacer(Modifier.height(14.dp))
-        Callout(err, if (err.startsWith("下载不完整")) Tone.Warn else Tone.Danger, Ic.Warn, CalloutStyle.Strip)
+        Callout(
+          if (!paused) err else if (ready) "重新下载暂停了，现在用的还是旧镜像" else "下载暂停了，点「继续下载」接着下",
+          if (paused) Tone.Warn else Tone.Danger, Ic.Warn, CalloutStyle.Strip,
+        )
       }
       Spacer(Modifier.height(14.dp))
-      val have = store.image.downloaded()
+      val have = e.dlDone
       PillButton(if (have > 0) "继续下载 · 已下 ${VmStore.sizeText(have)}" else "下载", { e.install() }, Modifier.fillMaxWidth(), PillKind.Primary, Ic.Download, height = 48.dp)
     }
   }
@@ -262,25 +254,54 @@ private fun confirmDeleteGsi(entry: GsiEntry, done: () -> Unit) {
   }
 }
 
-/** 重新下载系统镜像（系统库的更多操作、存储页都从这里进）：删掉现在的，回到「准备」页重新下。bytes = 现在占的大小，只用在说明里 */
+/** 重新下载系统镜像（系统库的更多操作、存储页都从这里进）：进「准备」页重新下，新的全好了才换掉现在的。bytes = 现在占的大小 */
 internal fun redownloadImageConfirm(bytes: Long) {
-  if (engine.running()) {
-    AppState.host.toast("先关机再重新下载")
-    return
-  }
   if (engine.downloading) {
     AppState.host.toast("正在下载，等一下")
     return
   }
-  val now = if (bytes > 0) "（约 ${VmStore.sizeText(bytes)}）" else ""
-  AppState.confirm("重新下载系统镜像？", "删掉现在的$now，重新下载 ${AndroidImage.ZIP_SIZE / 1000000} MB。各台的 /data 不动。", "重新下载") {
-    Thread({
-      VmStore.deleteTree(store.image.dir)
-      store.image.dir.mkdirs()
-      android.os.Handler(android.os.Looper.getMainLooper()).post {
-        Setup.beginDownloadOnly()
-        AppState.go(Route.Preparing)
+  if (store.image.pending()) {
+    AppState.host.toast("新的已经下好了，虚拟机关机后自动换上")
+    return
+  }
+  val mb = AndroidImage.ZIP_SIZE / 1000000
+  val go = {
+    // 上次断网 / 暂停留下的不清掉，准备页不会自己开始下
+    engine.dlError = null
+    Setup.beginDownloadOnly()
+    AppState.go(Route.Preparing)
+  }
+  val free = engine.imageFree()
+  val have = store.image.downloaded()
+  val short = VmEngine.imageSpace(free, have)
+  when {
+    short == null -> AppState.confirm(
+      "重新下载系统镜像？",
+      "要下 $mb MB，下载期间手机上会多占约 ${VmStore.sizeText(VmEngine.imageNeed(have))}。现在的镜像照常能用，新的全下好才换上" +
+        (if (engine.running()) "（虚拟机开着，等它关机再换）" else "") + "。各台的 /data 不动。",
+      "重新下载", onYes = go,
+    )
+    // 空间放不下两份：只能先删旧的，说清楚后果
+    bytes > 0 && VmEngine.imageSpace(free + bytes, have) == null -> {
+      if (engine.running() || engine.busy) {
+        AppState.host.toast("$short。要先删掉旧的才够，请先关机")
+        return
       }
-    }, "image-reset").start()
+      AppState.confirm(
+        "空间不够，先删旧的再下？",
+        "$short。先删掉现在的镜像（约 ${VmStore.sizeText(bytes)}）就够了，但下好之前所有虚拟手机都开不了机，断网了也开不了。各台的 /data 不动。",
+        "删掉再下", danger = true,
+      ) {
+        if (engine.running() || engine.busy) {
+          AppState.host.toast("先关机")
+          return@confirm
+        }
+        Thread({
+          store.image.deleteAll()
+          android.os.Handler(android.os.Looper.getMainLooper()).post { go() }
+        }, "image-reset").start()
+      }
+    }
+    else -> AppState.host.toast(short)
   }
 }

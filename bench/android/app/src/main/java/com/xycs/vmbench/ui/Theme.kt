@@ -2,7 +2,10 @@ package com.xycs.vmbench
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -14,8 +17,34 @@ import top.yukonga.miuix.kmp.theme.lightColorScheme
 
 // ---------------- 配色（样稿 §1.1：深色是基准，浅色来自 HomeLight，标「推算」的是照深色推出来的） ----------------
 
-class Pal(val dark: Boolean) {
+/** 主题色：名字、设置里的色块、深浅两套各四个颜色（强调色 / 压在它上面的字 / 淡底 / 强调字）。对比度由 AccentTest 盯着 */
+class AccentColors(val name: String, val swatch: Long, val dark: LongArray, val light: LongArray)
+
+val ACCENTS = listOf(
+  AccentColors("紫", 0xFF9B8CFF, longArrayOf(0xFF9B8CFF, 0xFF0B0C0F, 0xFF221F3A, 0xFFB4A9FF), longArrayOf(0xFF5B47E0, 0xFFFFFFFF, 0xFFECE9FF, 0xFF4B38D1)),
+  AccentColors("薄荷绿", 0xFF4ADE9B, longArrayOf(0xFF4ADE9B, 0xFF0B0C0F, 0xFF12291F, 0xFF7BE8B6), longArrayOf(0xFF0E7A4B, 0xFFFFFFFF, 0xFFDDF5E9, 0xFF0B6B41)),
+  AccentColors("琥珀", 0xFFFFB84D, longArrayOf(0xFFFFB84D, 0xFF0B0C0F, 0xFF2E2412, 0xFFFFC971), longArrayOf(0xFF8F5600, 0xFFFFFFFF, 0xFFFFF1D6, 0xFF7C4A00)),
+  AccentColors("蓝", 0xFF6C9BFF, longArrayOf(0xFF6C9BFF, 0xFF0B0C0F, 0xFF18233F, 0xFF9DBDFF), longArrayOf(0xFF2B62D9, 0xFFFFFFFF, 0xFFE3ECFF, 0xFF2253BF)),
+)
+
+/** 选的主题色（ACCENTS 的下标，存在 prefs 的 accent；VmActivity.onCreate 里读进来） */
+object AccentState {
+  var index by mutableIntStateOf(0)
+    private set
+
+  fun load(i: Int) {
+    index = i.coerceIn(0, ACCENTS.lastIndex)
+  }
+
+  fun set(i: Int) {
+    load(i)
+    store.prefs().edit().putInt("accent", index).apply()
+  }
+}
+
+class Pal(val dark: Boolean, accentIdx: Int = 0) {
   private fun c(d: Long, l: Long) = Color(if (dark) d else l)
+  private val ac = ACCENTS[accentIdx].let { if (dark) it.dark else it.light }
 
   val bg = c(0xFF0B0C0F, 0xFFF3F3F6)
   val card = c(0xFF15171C, 0xFFFFFFFF)
@@ -27,11 +56,11 @@ class Pal(val dark: Boolean) {
   val text = c(0xFFF2F3F5, 0xFF121318)
   val text2 = c(0xFFA4AAB6, 0xFF5B606C)
   val text3 = c(0xFF8A909C, 0xFF7A808C)
-  val accent = c(0xFF9B8CFF, 0xFF5B47E0)
-  val onAccent = c(0xFF0B0C0F, 0xFFFFFFFF)
+  val accent = Color(ac[0])
+  val onAccent = Color(ac[1])
   /** 强调色的淡底（徽章、图标块、模式标签） */
-  val accentSoft = c(0xFF221F3A, 0xFFECE9FF)
-  val accentText = c(0xFFB4A9FF, 0xFF4B38D1)
+  val accentSoft = Color(ac[2])
+  val accentText = Color(ac[3])
   val success = c(0xFF4ADE9B, 0xFF137A4B)
   val successBg = c(0xFF10291F, 0xFFDDF5E9)
   val successHalo = c(0xFF1A4733, 0xFFB9EBD2)
@@ -74,14 +103,19 @@ class Pal(val dark: Boolean) {
 
 val LocalPal = staticCompositionLocalOf { Pal(true) }
 
-private val PalDark = Pal(true)
-private val PalLight = Pal(false)
+private val PALS = HashMap<Int, Pal>()
+
+/** 现在选的主题色的配色（每种只建一份）；不分主题、永远用深色的地方写 palOf(true) */
+fun palOf(dark: Boolean): Pal {
+  val i = AccentState.index
+  return PALS.getOrPut(i * 2 + if (dark) 1 else 0) { Pal(dark, i) }
+}
 
 @Composable
 fun AppTheme(dark: Boolean, content: @Composable () -> Unit) {
-  val pal = if (dark) PalDark else PalLight
+  val pal = palOf(dark)
   // 旧页面里的 miuix 控件（下拉、滑块、输入框）跟着换成我们的色；新组件不用 miuix，不受影响
-  val colors = remember(dark) {
+  val colors = remember(pal) {
     if (dark) darkColorScheme(
       primary = pal.accent, onPrimary = pal.onAccent, primaryVariant = pal.accent, onPrimaryVariant = pal.accentText,
       background = pal.card, onBackground = pal.text, onBackgroundVariant = pal.text2,

@@ -34,7 +34,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 // 这台的 Root（S15，KernelSU）：状态、操作、更多修补方式。
-// 超级用户列表 / 模块列表 / KPM 引擎读不到（要进虚拟机里才有），所以只放「以后」的占位，不编数据，也不放假的 App 和模块。
+// 超级用户列表 / 模块列表 / KPM 引擎读不到（要进虚拟机里才有），所以只写去哪看，不编数据。
 // 旧页面（KsuPage）的每个动作都还在：主操作区 + 「更多修补方式」折叠组 + 顶栏「更多操作」。
 
 /** 后台读出来的 init_boot 事实：改过没有（哪一家）、两家的修补文件带没带 */
@@ -73,29 +73,13 @@ fun RootScreen(c: VmConfig) {
     item("status") { StatusCard(c, facts) }
     item("manager") { ManagerHint(c, fam) }
 
-    // 超级用户 / 模块 / KPM：读不到，先放「—」
-    item("counters") {
-      Row(Modifier.padding(horizontal = Dim.Gutter).padding(top = 10.dp).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        MiniCounter("超级用户", Modifier.weight(1f))
-        MiniCounter("模块", Modifier.weight(1f))
-        MiniCounter("KPM", Modifier.weight(1f))
-      }
-    }
-    item("su") {
-      SoonHeader("超级用户", "现在可在管理器里改")
+    // 超级用户 / 模块 / KPM 在虚拟机里才有，这里读不到：只说清楚去哪看
+    item("inside") {
+      SectionLabel("超级用户和模块")
       ListGroup {
         ListRow(
-          "这里还看不到哪些 App 在用 root", "授权的 App 现在请在 KernelSU 管理器里看和改",
+          "在虚拟机里的管理器里看和改", "哪些 App 能用 root、装了哪些模块，这里读不到。模块改了要重启虚拟机才生效",
           leading = { IconTile(Ic.ShieldCheck, Tone.Neutral, 38.dp, 12.dp) }, minHeight = 64.dp, divider = false,
-        )
-      }
-    }
-    item("mod") {
-      SoonHeader("模块", "改了重启生效")
-      ListGroup {
-        ListRow(
-          "这里还看不到装了哪些模块", "模块现在请在管理器里装、开、关",
-          leading = { IconTile(Ic.HexBox, Tone.Neutral, 38.dp, 12.dp) }, minHeight = 64.dp, divider = false,
         )
       }
     }
@@ -179,8 +163,8 @@ private fun ManagerHint(c: VmConfig, fam: Int) {
   if (!(e.isRunning(c) && e.booted())) return
   if (e.ksuLoaded == true && e.ksuManager == null)
     Callout(
-      "虚拟机里还没装管理器 App：先在手机上下载管理器 APK，再用「导入 APK」装进去",
-      Tone.Warn, Ic.Info, CalloutStyle.Box, action = "导入 APK" to { importApk() }, modifier = Modifier.padding(top = 10.dp),
+      "虚拟机里还没装管理器 App：先在手机上下载管理器 APK，再用「装 APK」装进去",
+      Tone.Warn, Ic.Info, CalloutStyle.Box, action = "装 APK" to { importApk() }, modifier = Modifier.padding(top = 10.dp),
     )
   else if (e.ksuLoaded == false && e.ksuManager != null) {
     val mgr = e.ksuManager ?: ""
@@ -204,36 +188,6 @@ private fun InfoChip(label: String, value: String, modifier: Modifier, color: Co
   ) {
     T(label, 11, p.text2, maxLines = 1)
     T(value, 13, color, weight, mono = mono, maxLines = 1)
-  }
-}
-
-/** 计数块：读不到，数字是「—」，旁边挂「以后」 */
-@Composable
-private fun MiniCounter(label: String, modifier: Modifier) {
-  val p = LocalPal.current
-  Column(
-    modifier.clip(RoundedCornerShape(Dim.R22)).background(p.card).padding(horizontal = 12.dp, vertical = 14.dp),
-    verticalArrangement = Arrangement.spacedBy(6.dp),
-  ) {
-    Row(Modifier.height(20.dp), verticalAlignment = Alignment.CenterVertically) {
-      T(label, 12, p.text2, maxLines = 1, modifier = Modifier.weight(1f, fill = false))
-      Spacer(Modifier.width(4.dp))
-      Badge("以后", height = 16.dp)
-    }
-    T("—", 26, p.text3, FontWeight.Medium, mono = true, maxLines = 1, lineHeight = 32)
-  }
-}
-
-/** 小标题 + 「以后」徽章 + 右边的小字 */
-@Composable
-private fun SoonHeader(title: String, hint: String) {
-  val p = LocalPal.current
-  Row(Modifier.fillMaxWidth().padding(start = Dim.TextGutter, end = Dim.TextGutter, top = 22.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-    T(title, 13, p.text2, FontWeight.Medium, maxLines = 1)
-    Spacer(Modifier.width(8.dp))
-    Badge("以后")
-    Spacer(Modifier.weight(1f))
-    T(hint, 12, p.text3, maxLines = 1)
   }
 }
 

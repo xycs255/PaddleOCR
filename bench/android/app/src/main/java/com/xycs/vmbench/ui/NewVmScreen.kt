@@ -256,7 +256,7 @@ private fun EngineChoice(
 private val ROOT_KEYS = listOf(VmConfig.ROOT_OFFICIAL, VmConfig.ROOT_NOVA, VmConfig.ROOT_NONE)
 private val ROOT_TITLES = listOf("KernelSU", "SukiSU-Nova", "不装")
 private val ROOT_HELP = listOf(
-  "官方 KernelSU，开机就加载；管理器 App（me.weishu.kernelsu）用「导入 APK」装",
+  "官方 KernelSU，开机就加载；管理器 App（me.weishu.kernelsu）用「装 APK」装",
   "SukiSU 的分支，带 KPM；配 SukiSU 管理器",
   "不装 Root：用原版 init_boot，之后也能在 Root 页装",
 )

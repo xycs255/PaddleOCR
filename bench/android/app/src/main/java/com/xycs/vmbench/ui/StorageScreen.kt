@@ -78,7 +78,7 @@ private fun loadStorage(): StoreData {
   val gsis = store.gsis()
   val cache = VmStore.usedBytes(engine.shareDir()) +
     (store.ctx.cacheDir.listFiles()?.filter { !it.name.contains("gfx") }?.sumOf { VmStore.usedBytes(it) } ?: 0L)
-  return StoreData(rows, VmStore.usedBytes(store.image.dir), gsis.sumOf { VmStore.usedBytes(it.dir) }, gsis.map { it.title() }, cache, store.freeBytes())
+  return StoreData(rows, store.image.usedBytes(), gsis.sumOf { VmStore.usedBytes(it.dir) }, gsis.map { it.title() }, cache, store.freeBytes())
 }
 
 @Composable
@@ -158,7 +158,7 @@ private fun StorageBody() {
       } else {
         d.vms.forEachIndexed { i, r ->
           val sub = when {
-            r.failed -> "/data ${s(r.dataBytes)} · 开机失败日志 ${r.fails} 份"
+            r.failed -> "/data ${s(r.dataBytes)} · 失败日志 ${r.fails} 份"
             r.fails > 0 -> "/data ${s(r.dataBytes)} · 设置和日志 ${s(r.metaBytes)} · 失败日志 ${r.fails} 份"
             else -> "/data ${s(r.dataBytes)} · 设置和日志 ${s(r.metaBytes)}"
           }
@@ -200,7 +200,7 @@ private fun StorageBody() {
         leading = { Marker(C_SNAP) }, titleBadge = "以后", enabled = false, minHeight = 60.dp,
       )
       ListRow(
-        "重新下载系统镜像", "删掉现在的，重新下载 ${AndroidImage.ZIP_SIZE / 1000000} MB；各台的 /data 不动",
+        "重新下载系统镜像", "下好才换掉现在的，要下 ${AndroidImage.ZIP_SIZE / 1000000} MB；各台的 /data 不动",
         leading = { Box(Modifier.size(22.dp)) },
         chevron = true, onClick = { redownloadImageConfirm(d?.imageBytes ?: 0L) }, minHeight = 60.dp,
       )

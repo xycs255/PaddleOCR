@@ -159,11 +159,11 @@ private class HistData(val digests: List<HistItem>, val fails: List<HistItem>) {
 private val NO_HIST = HistData(emptyList(), emptyList())
 private val DIGEST_NAME = Regex("boot-(\\d{4})(\\d{2})(\\d{2})-(\\d{2})(\\d{2})(\\d{2})")
 
-/** 「开机摘要 12-09 11:48」「开机失败 12-09 11:48」；认不出就用文件名 */
+/** 「开机摘要 12-09 11:48」「开机失败 12-09 11:48」「意外停止 …」；认不出就用文件名 */
 private fun prettyLogName(name: String): String {
   DIGEST_NAME.find(name)?.let { return "开机摘要 ${it.groupValues[2]}-${it.groupValues[3]} ${it.groupValues[4]}:${it.groupValues[5]}" }
-  Regex("fail-(\\d{4})(\\d{2})(\\d{2})-(\\d{2})(\\d{2})(\\d{2})").find(name)
-    ?.let { return "开机失败 ${it.groupValues[2]}-${it.groupValues[3]} ${it.groupValues[4]}:${it.groupValues[5]}" }
+  Regex("fail-(\\d{4})(\\d{2})(\\d{2})-(\\d{2})(\\d{2})(\\d{2})(?:-s(\\d+))?").find(name)
+    ?.let { return "${failWord(it.groupValues[7].toIntOrNull())} ${it.groupValues[2]}-${it.groupValues[3]} ${it.groupValues[4]}:${it.groupValues[5]}" }
   return name.removeSuffix(".log").removeSuffix(".txt")
 }
 
@@ -175,7 +175,7 @@ private fun loadHistory(c: VmConfig): HistData {
   val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.ROOT)
   val fails = failedHistory(c).map { fi ->
     val step = STEP_SHORT.getOrNull(fi.stage)
-    HistItem(fi.file, fmt.format(Date(fi.atMs)), if (step != null) "停在「$step」" else null, VmStore.sizeText(fi.bytes))
+    HistItem(fi.file, fmt.format(Date(fi.atMs)), if (fi.stage >= VmEngine.DONE) "开完机之后意外停止" else if (step != null) "停在「$step」" else null, VmStore.sizeText(fi.bytes))
   }
   return HistData(digests, fails)
 }
@@ -221,12 +221,12 @@ fun LogsScreen(c: VmConfig) {
   }
 }
 
-/** 顶栏：返回 + 标题 + 复制全部日志 / 分享日志 / 更多（老的几个导出动作都在「更多」里） */
+/** 顶栏：返回 + 标题 + 复制诊断摘要 / 分享日志 / 更多（老的几个导出动作都在「更多」里） */
 @Composable
 private fun LogsHeader(c: VmConfig) {
   val busy = logBusy
   BackHeader("日志与终端", trailing = {
-    CircleIconButton(Ic.Copy, "复制全部日志", { copyDigest(c) }, enabled = !busy, iconSize = 20.dp)
+    CircleIconButton(Ic.Copy, "复制诊断摘要", { copyDigest(c) }, enabled = !busy, iconSize = 20.dp)
     Spacer(Modifier.width(8.dp))
     CircleIconButton(Ic.Share, "分享日志", { shareDigest(c) }, enabled = !busy, iconSize = 20.dp)
     Spacer(Modifier.width(8.dp))
@@ -285,7 +285,7 @@ private fun SummaryCard(c: VmConfig, mine: Boolean) {
         append(" / $n 步")
       }
       phase == VmPhase.ShuttingDown -> append("正在关机")
-      phase == VmPhase.Failed -> append("开机失败")
+      phase == VmPhase.Failed -> append(failWord(failStage))
       c.bootSec > 0 -> {
         append("上次开机用了 ")
         mono("${c.bootSec}")
@@ -298,6 +298,7 @@ private fun SummaryCard(c: VmConfig, mine: Boolean) {
     phase == VmPhase.Running -> "$n/$n 步$errText"
     phase == VmPhase.Booting -> STEP_SHORT[e.stage.coerceIn(0, n - 1)] + errText
     phase == VmPhase.ShuttingDown -> "正在关机"
+    phase == VmPhase.Failed && failStage >= VmEngine.DONE -> "开完机之后自己停的$errText"
     phase == VmPhase.Failed -> "停在第 ${failStage.coerceIn(0, n - 1) + 1}/$n 步「${STEP_SHORT[failStage.coerceIn(0, n - 1)]}」$errText"
     else -> "已关机"
   }
@@ -322,14 +323,14 @@ private fun SummaryCard(c: VmConfig, mine: Boolean) {
   }
 }
 
-/** 上次开机失败的提示（只在这台是当前台、没在跑、而且存下了失败记录时） */
+/** 上次开机失败 / 意外停止的提示（只在这台是当前台、没在跑、而且存下了失败记录时） */
 @Composable
 private fun FailedNote(c: VmConfig, mine: Boolean, hasFails: Boolean) {
   val e = engine
   if (mine && hasFails && !e.isRunning(c) && e.level == VmEngine.ERR) {
     Box(Modifier.padding(top = 10.dp)) {
       Callout(
-        "上次开机失败：${e.status.removePrefix("开机失败：")}。日志已存进「历史」",
+        "上次${lastFailWord(c)}：${failReason(e.status)}。日志已存进「历史」",
         Tone.Danger, Ic.Warn, CalloutStyle.Box, action = "分享" to { shareDigest(c) },
       )
     }
@@ -506,9 +507,9 @@ private fun androidx.compose.foundation.layout.ColumnScope.HistoryList(hist: His
         }
       }
     }
-    item("fh") { SectionLabel("开机失败记录", hint = if (hist.fails.isEmpty()) null else "最多 10 份") }
+    item("fh") { SectionLabel("开机失败、意外停止的记录", hint = if (hist.fails.isEmpty()) null else "最多 10 份") }
     if (hist.fails.isEmpty()) item("nof") {
-      NoteCardPlain("没有开机失败的记录。开机没完成就停了会自动存一份（最多 10 份）。")
+      NoteCardPlain("没有失败记录。开机没完成就停了、或者开完机后意外停止，会自动存一份（最多 10 份）。")
     } else item("fails") {
       ListGroup {
         hist.fails.forEachIndexed { i, h ->

@@ -27,9 +27,14 @@
         <category android:name="android.intent.category.LAUNCHER" />
       </intent-filter>
     </activity>
+    <!-- 「重开 App」的跳板：单独的进程，结束主进程、等虚拟机进程退干净，再打开 VmActivity（主进程自己退了没人能拉它起来） -->
+    <activity android:name=".RelaunchActivity" android:process=":relaunch" android:exported="false"
+      android:excludeFromRecents="true" android:noHistory="true"
+      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboardHidden|keyboard|density|fontScale|locale|layoutDirection|colorMode|navigation"
+      android:theme="@android:style/Theme.Translucent.NoTitleBar" />
     <service android:name=".VmService" android:exported="false" android:foregroundServiceType="specialUse">
       <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-        android:value="在 App 里运行一台虚拟安卓手机（用户态内核是这个 App 的子进程），切到后台时保持运行" />
+        android:value="在 App 里运行一台虚拟安卓手机（用户态内核是这个 App 的子进程），切到后台时保持运行；下载、导入系统镜像和复制虚拟手机时也用它，做完就停" />
     </service>
     <!-- GPU 直通 G0B：真实 ioctl 追踪放在独立进程（seccomp 过滤器装上卸不掉，崩了也只丢这一次）；只有本 App 能绑 -->
     <service android:name=".GpuTraceService" android:process=":gputrace" android:exported="false" />

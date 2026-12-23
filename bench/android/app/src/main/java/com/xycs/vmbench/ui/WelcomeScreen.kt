@@ -44,7 +44,7 @@ import androidx.compose.ui.unit.dp
 // 没有底部导航；底下的按钮固定在屏幕底，内容可以滚。
 
 /** 插画里的手机屏幕不分主题，永远用深色那一套 */
-private val Dk = Pal(true)
+private val Dk: Pal get() = palOf(true)
 
 @Composable
 fun WelcomeScreen() {
@@ -61,7 +61,7 @@ fun WelcomeScreen() {
         LiveTick {
           // 手机剩下的空间连「需要 − 1 GB」都不到就别开始了（和旧页面一样的门槛）
           val needGb = if (store.image.ready()) 2 else 4
-          val ok = store.freeBytes() > (needGb.toLong() shl 30) - (1L shl 30)
+          val ok = store.freeBytes() > (needGb.toLong() shl 30) - (1L shl 30) - store.image.downloaded()
           PillButton("一键创建", { Setup.begin(true) }, Modifier.fillMaxWidth(), icon = Ic.Bolt, enabled = ok)
         }
         LinkButton("我有自己的系统镜像（GSI）", {

@@ -36,7 +36,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
 // 内核与启动（样稿 S19）：当前内核（只写真的）、启动参数（和开发者选项里的「附加内核参数」是同一个设置 extraArgs）、
-// 开机选项（引擎里没有对应的开关，三个都是「以后」，不可点）、自定义内核（以后）。
+// 开机选项（引擎里没有对应的开关，三个都是「以后」，不可点）。
 
 /** 内核版本文字：开过机才有引擎报的版本；没开过机不编，显示「—」（系统库和这一页共用） */
 internal fun kernelVersionText(): String = kernelShort()?.removePrefix("Linux ") ?: "—"
@@ -65,7 +65,6 @@ fun KernelScreen() {
     item("cur") { KernelCurrent() }
     item("args") { Column(Modifier.fillMaxWidth()) { KernelArgs() } }
     item("opts") { Column(Modifier.fillMaxWidth()) { KernelBootOptions() } }
-    item("custom") { Column(Modifier.fillMaxWidth()) { KernelCustom() } }
   }
 }
 
@@ -158,26 +157,5 @@ private fun KernelBootOptions() {
     ToggleRow("详细开机日志", "内核和 init 的日志全部记下来，开机会慢 1–2 秒", false, {}, enabled = false, badge = "以后")
     ToggleRow("SELinux 宽容模式", "只用来排查问题：安全策略不再拦截，部分 App 会检测到并拒绝运行", false, {}, enabled = false, badge = "以后",
       divider = false, subTone = Tone.Danger)
-  }
-}
-
-/** 自定义内核：以后。虚线卡，不能点 */
-@Composable
-private fun KernelCustom() {
-  val p = LocalPal.current
-  SectionTitle("自定义内核")
-  DashedCard(onClick = null, enabled = false) {
-    Box(Modifier.size(44.dp).clip(CircleShape).background(p.card2), contentAlignment = Alignment.Center) {
-      AppIcon(Ic.Download, null, p.text2, 22.dp)
-    }
-    Spacer(Modifier.width(14.dp))
-    Column(Modifier.weight(1f)) {
-      Row(verticalAlignment = Alignment.CenterVertically) {
-        T("导入你自己编的 UML 内核", 15, p.text, FontWeight.SemiBold, modifier = Modifier.weight(1f, fill = false))
-        Spacer(Modifier.width(8.dp))
-        Badge("以后")
-      }
-      T("需要 Linux 7.x、ARCH=um，打开 binder 和 4K 页；导入后会先试开一次机", 12, p.text2, lineHeight = 18, modifier = Modifier.padding(top = 2.dp))
-    }
   }
 }

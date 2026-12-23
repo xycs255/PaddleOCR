@@ -418,7 +418,7 @@ public final class VmStore {
   /** 删除全部虚拟手机和系统镜像（回到第一次使用） */
   public synchronized void deleteAll() {
     deleteTree(root);
-    deleteTree(image.dir);
+    image.deleteAll();
     deleteTree(gsiRoot);
     vms.clear();
   }

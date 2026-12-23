@@ -47,6 +47,9 @@ public final class VmEngine {
 
     /** 安卓启动完成 */
     void onBooted(VmConfig c);
+
+    /** 该开这台了，但分辨率 / 渲染方式和这个进程里用过的不一样，要重开 App 再开它 */
+    default void onNeedRelaunch(VmConfig c) {}
   }
 
   public static final int IDLE = 0, WORK = 1, OK = 2, ERR = 3;
@@ -136,10 +139,20 @@ public final class VmEngine {
   public volatile long dlDone, dlTotal;
   public volatile String dlError;
   public volatile long dlStartedAt;
+  /** 这次（这一段连接）开始时已经有多少：速度只算之后下的 */
+  public volatile long dlStartBytes;
+  /** 网络断了、正在等着自动重试：「网络断了，12 秒后重试（第 2 次）」；没在等是 null */
+  public volatile String dlNote;
+  /** 下好（装好）一次加一：准备页靠它认出「重新下载」做完了（旧镜像一直在，看 ready() 看不出来） */
+  public volatile int dlOkSeq;
+  private volatile boolean dlCancelling;
   // 导入系统镜像
   public volatile boolean importingSys;
   public volatile String sysWhat = "";
   public volatile long sysDone, sysAll;
+  /** 上次导入没成的原因（中文）；留到下次开始导入，页面一直能看到 */
+  public volatile String sysError;
+  private volatile SystemImport sysSlot;
   // 复制 / 修补等后台活：同时只有一件（runJob）。jobAll > 0 时有进度；jobCancel 由做事的代码在循环里看
   public volatile String job;
   public volatile long jobDone, jobAll;
@@ -175,6 +188,8 @@ public final class VmEngine {
   private volatile Process vm;
   private volatile Writer console;
   private volatile boolean stopping, restartPending;
+  /** 「关掉这台并开那台」：正在关机，关好以后接着开这台（编号） */
+  private volatile String startNext;
   private volatile int vmPid;
   private volatile int lastExit;
   /** 内核打过「reboot: Power down」：虚拟机自己关的机（安卓里点关机），不是意外停止 */
@@ -209,6 +224,9 @@ public final class VmEngine {
       setRunMode(left.restore);
     }
     perfTable = compareText();
+    dlDone = store.image.downloaded();
+    dlTotal = AndroidImage.ZIP_SIZE;
+    if (dlDone > 0) dlError = DownloadRetry.PAUSED;  // 上次下到一半 App 没了：当成暂停，别一打开就自己用流量接着下
   }
 
   public void addListener(Listener l) {
@@ -640,20 +658,43 @@ public final class VmEngine {
 
   // ---- 下载系统 ----
 
+  /** 下载 + 拆包要多少空间（已经下好的那部分不用再算）：下载包 0.7 GB，拆完 1.5 GB，留点余量 */
+  static long imageNeed(long have) {
+    return Math.max(2L << 30, (3L << 30) - have);
+  }
+
+  /** 空间不够返回原因，够返回 null */
+  static String imageSpace(long free, long have) {
+    long need = imageNeed(have);
+    return free >= need ? null : String.format(Locale.ROOT, "手机剩余空间 %.1f GB，下载和拆包还要约 %.1f GB", free / 1e9, need / 1e9);
+  }
+
+  public long imageFree() {
+    return new android.os.StatFs(ctx.getFilesDir().getPath()).getAvailableBytes();
+  }
+
+  /** 下载（或重新下载）系统镜像。旧的留着照常能用，新的全好了才换上（见 {@link AndroidImage}） */
   public void install() {
-    if (downloading) return;
-    long free = new android.os.StatFs(ctx.getFilesDir().getPath()).getAvailableBytes();
-    if (free < (3L << 30)) {
-      dlError = String.format(Locale.ROOT, "手机剩余空间 %.1f GB，下载和拆包需要约 3 GB", free / 1e9);
+    if (downloading || dlCancelling) return;
+    if (store.image.pending()) {  // 已经下好，只差换上
+      swapImage();
+      if (dlError == null) dlOkSeq++;
+      return;
+    }
+    String why = imageSpace(imageFree(), store.image.downloaded());
+    if (why != null) {
+      dlError = why;
       changed();
       return;
     }
     downloading = true;
     AndroidImage.pause = false;
     dlError = null;
+    dlNote = null;
     dlWhat = "下载";
     dlDone = store.image.downloaded();
-    dlTotal = AndroidImage.ZIP_SIZE;
+    dlTotal = store.image.zipSize;
+    dlStartBytes = dlDone;
     dlStartedAt = SystemClock.elapsedRealtime();
     changed();
     VmService.update(ctx);
@@ -663,36 +704,115 @@ public final class VmEngine {
       android.os.PowerManager.WakeLock wl = workLock(2 * 3600_000L);
       try {
         store.image.install((what, done, total) -> {
+          dlNote = null;
           dlWhat = what;
           dlDone = done;
           dlTotal = total;
           changed();
-        });
-        post("系统下载完成");
-      } catch (Exception e) {
-        end = e.getMessage();
-        post("下载失败：" + end);
+          VmService.progress(ctx);
+        }, dlEnv);
+      } catch (Throwable e) {
+        end = FriendlyError.of(e);
+        post("下载没做完：" + end);
       }
-      dlError = end;
-      downloading = false;
-      unlock(wl);
-      VmService.update(ctx);
-      changed();
+      String err = end;
+      // 换上镜像和「开机」都在界面线程，不会撞在一起
+      ui.post(() -> {
+        dlError = err;
+        dlNote = null;
+        dlWhat = "下载";  // 停在校验 / 拆包时，显示的还是下载包下了多少
+        dlDone = store.image.downloaded();
+        dlTotal = store.image.zipSize;
+        downloading = false;
+        if (err == null) {
+          post("系统下载完成");
+          dlOkSeq++;
+          swapImage();
+          VmService.notifyDone(ctx, "系统下好了", store.image.pending() ? "虚拟机关机后换上新的" : "点这里回到虚拟安卓");
+        }
+        unlock(wl);
+        VmService.update(ctx);
+        changed();
+      });
     }, "download").start();
   }
 
-  public void pauseDownload() {
-    AndroidImage.pause = true;
+  private final DownloadRetry.Env dlEnv = new DownloadRetry.Env() {
+    @Override
+    public boolean stopped() {
+      return AndroidImage.pause;
+    }
+
+    @Override
+    public long have() {
+      return store.image.downloaded();
+    }
+
+    @Override
+    public void broke(String why, int secs) {
+      post("下载断了：" + why + "，" + secs + " 秒后重试");
+    }
+
+    @Override
+    public void waiting(String why, int secs, int tryNo) {
+      dlNote = secs > 0 ? why + "，" + secs + " 秒后自动重试（第 " + tryNo + " 次）" : "正在重新连接……";
+      // 速度从接上那一刻重新算，等的时间不算进去
+      dlStartBytes = have();
+      dlStartedAt = SystemClock.elapsedRealtime();
+      changed();
+    }
+
+    @Override
+    public void sleepSecond() throws InterruptedException {
+      Thread.sleep(1000);
+    }
+  };
+
+  /** 把下好的新镜像换上；有虚拟机开着就等它关机（那时再调一次）。界面线程调 */
+  private void swapImage() {
+    if (!store.image.pending()) return;
+    if (vm != null || busy) {
+      toast("新的系统镜像下好了，虚拟机关机后换上");
+      return;
+    }
+    try {
+      store.image.commit();
+      dlError = null;
+      dlDone = 0;
+      post("系统镜像换好了");
+      new Thread(store.image::dropOld, "image-old").start();
+    } catch (IOException e) {
+      dlError = e.getMessage();
+      post("系统镜像没换上：" + e.getMessage());
+    }
+    changed();
   }
 
+  /** 现在能不能暂停：校验和拆包只有一两分钟，停了还得从头来 */
+  public boolean canPause() {
+    return downloading && "下载".equals(dlWhat);
+  }
+
+  public void pauseDownload() {
+    if (canPause()) store.image.stop();
+  }
+
+  /** 取消：下了一半的删掉（正在用的旧镜像不动），状态回到「没下载过」 */
   public void cancelDownload() {
-    AndroidImage.pause = true;
+    if (dlCancelling) return;
+    dlCancelling = true;
+    store.image.stop();
     new Thread(() -> {
-      while (downloading) SystemClock.sleep(100);
+      while (downloading) SystemClock.sleep(50);
       store.image.discardPartial();
-      dlDone = 0;
-      changed();
-    }).start();
+      ui.post(() -> {
+        dlDone = 0;
+        dlError = null;
+        dlNote = null;
+        dlCancelling = false;
+        changed();
+      });
+    }, "download-cancel").start();
   }
 
   // ---- 导入系统镜像（GSI） ----
@@ -723,8 +843,11 @@ public final class VmEngine {
       if (c != null && c.moveToFirst() && !c.isNull(0)) size = c.getLong(0);
     } catch (Exception ignored) {
     }
+    sysError = null;
     if (ctx.getFilesDir().getUsableSpace() < (4L << 30)) {
-      toast("手机剩余空间不到 4 GB，导入不了");
+      sysError = "手机剩余空间不到 4 GB，导入不了";
+      toast(sysError);
+      changed();
       return;
     }
     importingSys = true;
@@ -735,6 +858,7 @@ public final class VmEngine {
     VmService.update(ctx);
     long total = size;
     SystemImport slot = store.newGsiSlot();
+    sysSlot = slot;
     new Thread(() -> {
       android.os.PowerManager.WakeLock wl = workLock(2 * 3600_000L);
       // 7z 要随机读：能拿到文件描述符就顺便给一个通道（拿不到也照样能导别的格式）
@@ -747,6 +871,7 @@ public final class VmEngine {
           sysDone = d;
           sysAll = all;
           changed();
+          VmService.progress(ctx);
         }, seekIn == null ? null : seekIn.getChannel());
         post("导入系统完成：" + line);
         importingSys = false;
@@ -757,17 +882,26 @@ public final class VmEngine {
         // 不接住的话整个 App 闪退
         String why = e instanceof OutOfMemoryError
             ? "压缩包用的字典太大，手机给 App 的内存不够解（7z 极限压缩常见），请在电脑上解压成 .img 或重新压成 .img.xz 再导入"
-            : e.getMessage();
-        slot.delete();
+            : FriendlyError.of(e);
+        slot.delete();  // 只删这次新建的位置，以前导入的都不动
+        boolean canceled = slot.cancel;
+        sysError = canceled ? new GuestShell.Cancelled().getMessage() : why;
         importingSys = false;
-        post("导入系统失败：" + why);
-        toast("导入失败：" + why);
+        post(canceled ? "导入系统：已取消" : "导入系统失败：" + why);
+        toast(canceled ? "已取消导入" : "导入失败：" + why);
         changed();
       } finally {
+        sysSlot = null;
         unlock(wl);
         VmService.update(ctx);
       }
     }, "import-system").start();
+  }
+
+  /** 取消正在做的导入（读到下一块时停，删掉没做完的这份） */
+  public void cancelImport() {
+    SystemImport s = sysSlot;
+    if (s != null) s.cancel = true;
   }
 
   public String displayName(Uri uri) {
@@ -897,6 +1031,11 @@ public final class VmEngine {
   public String cannotStart(VmConfig c) {
     if (vm != null) return current != null && current.id.equals(c.id) ? "已经在运行" : "「" + current.name + "」还开着，先关掉它";
     if (busy) return "正在启动";
+    return notReady(c);
+  }
+
+  /** 除了「另一台还开着」，这台自己开不了的原因（null = 能开） */
+  private String notReady(VmConfig c) {
     if (GpuProbe.busy()) return gpuBusy ? "GPU 探路在跑，等它做完" : "上次 GPU 探路卡住了，请先重启 App";
     if (!new File(ctx.getApplicationInfo().nativeLibraryDir, "libumlandroid.so").exists())
       return "这个 APK 里没有安卓版内核（编译时没运行 android/build-app.sh）";
@@ -941,6 +1080,7 @@ public final class VmEngine {
     shuttingDown = false;
     lastExit = -1;
     sawPowerDown = false;
+    startNext = null;
     guest.clear();
     startedAt = 0;
     bootedAfter = 0;
@@ -1007,8 +1147,44 @@ public final class VmEngine {
       // 虚拟机自己退出的（开机失败，或者开完机后才崩）：存一份诊断摘要进「历史」。这里已经在后台线程；
       // 要在下面重新开机之前做完（重新开机会清空 last.log）
       if (!stopping || failed) saveBootDigest(c);
-      if (again) ui.post(() -> start(c));
+      ui.post(this::swapImage);  // 新镜像下好了在等关机：要排在下面重新开机之前
+      String next = startNext;
+      if (next != null) ui.post(() -> {
+        startNext = null;
+        startNextVm(next);
+      });
+      else if (again) ui.post(() -> start(c));
     }, "vm").start();
+  }
+
+  /**
+   * 关掉正在开的那台，关好以后开这台。返回做不了的原因（null = 已经开始关）。
+   * 那台走安卓正常关机（和点「关机」一样，30 秒没关掉就强制停）。
+   */
+  public String switchTo(VmConfig c) {
+    String why = isRunning(c) ? "已经在运行" : vm == null && busy ? "正在启动" : notReady(c);
+    if (why != null) return why;
+    if (vm == null) {
+      startNextVm(c.id);
+      return null;
+    }
+    startNext = c.id;
+    if (!shuttingDown) shutdown();
+    changed();
+    return null;
+  }
+
+  /** 正等着那台关机、接下来要开的（编号）；没有是 null */
+  public String startNext() {
+    return startNext;
+  }
+
+  private void startNextVm(String id) {
+    VmConfig c = store.find(id);
+    if (c == null || current == c && (busy || vm != null)) return;  // 准备页可能抢先开了
+    if (needsRelaunch(c) || gfxModeStale()) {  // 要换进程才行，只有界面能做
+      for (Listener l : listeners) l.onNeedRelaunch(c);
+    } else start(c);
   }
 
   static final int END_OFF = 0, END_BOOT_FAILED = 1, END_CRASHED = 2;
@@ -1841,6 +2017,7 @@ public final class VmEngine {
     }
     stopping = true;
     setStatus("正在关机……", WORK);
+    VmService.update(ctx);  // 通知上也写成正在关机
     send(smoothInterrupt() + "su 0 reboot -p");
     Process p = vm;
     ui.postDelayed(() -> {

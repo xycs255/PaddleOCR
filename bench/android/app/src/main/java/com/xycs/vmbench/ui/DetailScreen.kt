@@ -299,11 +299,11 @@ private fun DetailStatusCard(c: VmConfig) {
       }
     } else {
       val why = e.cannotStart(c)
-      val other = e.current
-      PillButton("开机", { startVm(c) }, Modifier.fillMaxWidth(), icon = Ic.Play, enabled = why == null)
+      val other = otherRunning(c)
+      PillButton(startLabel(c, "开机"), { startVm(c) }, Modifier.fillMaxWidth(), icon = Ic.Play, enabled = canPressStart(c))
       if (why != null) {
         T(
-          if (e.running() && other != null) "「${other.name}」开着，先关掉它才能开这台" else why,
+          if (other == null) why else if (waitingToStart(c)) "「${other.name}」关好后自动开这台" else "同时只能开一台，「${other.name}」现在开着",
           12, p.warn, modifier = Modifier.padding(top = 10.dp), lineHeight = 18,
         )
       }

@@ -24,8 +24,8 @@ import androidx.compose.ui.unit.dp
 import kotlin.math.cos
 import kotlin.math.sin
 
-// 这台的「引擎与性能」（S14）：运行方式（全局的）、图形、磁盘。
-// 运行方式是全局设置（engine.runMode），所有虚拟手机共用，下次开机生效；GPU 直通 / I/O 直通是以后的功能，只显示、点不动。
+// 这台的「引擎与性能」（S14）：运行方式（全局的）、图形。
+// 运行方式是全局设置（engine.runMode），所有虚拟手机共用，下次开机生效。图形现在只有一种（gfxstream），没得选。
 
 @Composable
 fun EngineScreen(c: VmConfig) {
@@ -46,27 +46,13 @@ fun EngineScreen(c: VmConfig) {
     item("gfx-label") { SectionLabel("图形") }
     item("gfx") {
       Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        // GPU 直通：以后的功能，不能选，也没有对比数据
-        ChoiceCard(
-          "GPU 直通", "手机自己的 GPU 驱动", false, {}, enabled = false, icon = Ic.Chip, badge = "以后", radius = Dim.R28,
-          content = {
-            T("用手机自己的 GPU 驱动，接近原生帧率；要求虚拟机系统不低于手机的 Android 版本", 13, p.text2, lineHeight = 20, modifier = Modifier.padding(top = 12.dp))
-          },
-        )
         // 兼容：现在用的就是它（gfxstream）
         ChoiceCard(
           "兼容", "gfxstream", true, {}, icon = Ic.Screen, iconTone = Tone.Accent, badge = "正在用", radius = Dim.R28,
           content = {
-            T("画面转给手机的 GPU 来画，哪台手机都能用，帧率比直通低一些", 13, p.text2, lineHeight = 20, modifier = Modifier.padding(top = 12.dp))
+            T("画面转给手机的 GPU 来画，现在只有这一种，没得选", 13, p.text2, lineHeight = 20, modifier = Modifier.padding(top = 12.dp))
           },
         )
-      }
-    }
-
-    item("disk-label") { SectionLabel("磁盘") }
-    item("disk") {
-      ListGroup(radius = Dim.R24) {
-        ToggleRow("I/O 直通", "读写绕过一层缓存，装大 App、拷文件更快", false, {}, enabled = false, badge = "以后", divider = false)
       }
     }
 

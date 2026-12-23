@@ -3,6 +3,7 @@ package com.xycs.vmbench
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import org.json.JSONObject
 
 /** 新建的进行中状态（下载系统 → 建虚拟手机 → 第一次开机） */
 object Setup {
@@ -15,6 +16,83 @@ object Setup {
   var startedAt = 0L
   /** 这次走完（开机完成 / 失败）的时刻，「已用时」停在这；还没走完是 0 */
   var endedAt = 0L
+  /** 这次只下载（重新下载）系统镜像，不建虚拟手机：准备页下好就回首页 */
+  var downloadOnly by mutableStateOf(false)
+    private set
+  /** 只下载时：进来那一刻引擎下好过几次，变多了就是这次下好了 */
+  private var okSeq = 0
+
+  /**
+   * 没做完的「创建」：草稿的内容（JSON），也存在 prefs 里。离开准备页、App 被杀以后，首页靠它显示「继续创建」；
+   * 建出来了或者不要了就清掉。单独存一份，是因为中途点「新建」会把 AppState.draft 换成别的。
+   */
+  private var plan by mutableStateOf<String?>(null)
+
+  /** 有没做完的创建（系统还没下好，或者下好了还没建） */
+  val pending: Boolean get() = plan != null
+
+  /** 没做完的那台的名字 */
+  val pendingName: String get() = plan?.let { runCatching { JSONObject(it).getString("name") }.getOrNull() } ?: ""
+
+  /** 只下载的那一次下好了没有 */
+  fun downloadDone(): Boolean = engine.dlOkSeq != okSeq
+
+  /** 打开 App 时：把上次没做完的读回来 */
+  fun load() {
+    plan = store.prefs().getString("setupPlan", null)?.takeIf { runCatching { JSONObject(it) }.isSuccess }
+  }
+
+  private fun savePlan(s: String?) {
+    plan = s
+    store.prefs().edit().putString("setupPlan", s).apply()
+  }
+
+  /** 建好了，或者不要了 */
+  fun clearPending() = savePlan(null)
+
+  /** 接着做没做完的那台：草稿换回当时的，进准备页 */
+  fun resume() {
+    val s = plan ?: return
+    val creating = vmId == "" && createError == null && engine.job != null
+    if (!creating) {
+      val o = JSONObject(s)
+      // 隔了一阵再来，要复制的那台、要用的导入系统可能已经删了：别悄悄建成另一种
+      val from = o.optString("cloneFrom")
+      val sys = o.optString("system", VmConfig.STOCK)
+      val gone = when {
+        from.isNotEmpty() -> if (store.find(from) == null) "要复制的那台已经删了" else null
+        sys != VmConfig.STOCK && store.gsis().none { VmConfig.gsi(it.id()) == sys } -> "它要用的导入系统已经删了"
+        else -> null
+      }
+      if (gone != null) {
+        clearPending()
+        AppState.host.toast("$gone，请重新新建")
+        return
+      }
+      AppState.draft.apply {
+        name = o.optString("name")
+        system = o.optString("system", VmConfig.STOCK)
+        cloneFrom = o.optString("cloneFrom").ifEmpty { null }
+        cpus = o.optInt("cpus", 4)
+        memMb = o.optInt("memMb")
+        res = o.optInt("res", VmStore.RES_FOLLOW)
+        dpi = o.optInt("dpi")
+        root = o.optString("root", VmConfig.ROOT_OFFICIAL)
+        net = o.optBoolean("net", true)
+      }
+      vmId = null
+      createError = null
+      welcome = o.optBoolean("welcome")
+      started = false
+      copyDone = 0
+      copyAll = 0
+      if (startedAt == 0L || endedAt != 0L || !engine.downloading) startedAt = android.os.SystemClock.elapsedRealtime()
+      endedAt = 0L
+    }
+    downloadOnly = false
+    AppState.go(Route.Preparing)
+  }
+
   /** 创建 / 复制这一步抛了错（磁盘满等）：写错误原因，页面据此显示「创建失败」和「重试」；没出错是 null */
   var createError by mutableStateOf<String?>(null)
 
@@ -27,12 +105,20 @@ object Setup {
     createError = null
     startedAt = android.os.SystemClock.elapsedRealtime()
     endedAt = 0L
+    downloadOnly = false
+    if (!engine.downloading) engine.dlError = null  // 上次断网 / 暂停留下的，不清掉就不会自己开始下
+    val d = AppState.draft
+    savePlan(JSONObject().put("name", d.name).put("system", d.system).put("cloneFrom", d.cloneFrom ?: "")
+      .put("cpus", d.cpus).put("memMb", d.memMb).put("res", d.res).put("dpi", d.dpi).put("root", d.root).put("net", d.net)
+      .put("welcome", fromWelcome).toString())
     AppState.go(Route.Preparing)
   }
 
   /** 只是进「准备」页下载 / 重新下载系统镜像（首页的下载卡、系统库、存储页）：清掉上一次留下的状态，不跳转（调用方自己 go） */
   fun beginDownloadOnly() {
     vmId = null
+    downloadOnly = true
+    okSeq = engine.dlOkSeq
     welcome = true
     started = true
     copyDone = 0
@@ -79,6 +165,9 @@ internal fun createFromDraft(done: (VmConfig) -> Unit) {
       Setup.createError = e.message ?: e.javaClass.simpleName
       throw e
     }
-  }) { made?.let(done) }
+  }) {
+    Setup.clearPending()
+    made?.let(done)
+  }
   if (!began) Setup.createError = "有别的操作在进行：${engine.job ?: "稍后再试"}"  // 不写的话准备页会一直空等
 }

@@ -78,8 +78,10 @@ private fun HomeTop() {
   val vms = store.list()
   val run = homeRunning()
   Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-    // 系统镜像在下载 / 暂停：进度、暂停 / 继续；点卡片去下载页
-    if (e.downloading || (!store.image.ready() && e.dlDone > 0)) HomeDownload()
+    // 系统镜像在下载 / 暂停：进度、暂停 / 继续；点卡片去下载页。没做完的创建：下好了就给「继续创建」
+    val creating = Setup.pending && (Setup.vmId != "" || e.job == null)  // 正在建 / 复制时不用提醒
+    if (creating && store.image.ready() && e.job == null) HomeResume()
+    if (e.downloading || e.dlDone > 0 || (creating && !store.image.ready())) HomeDownload(creating)
     else if (!store.image.ready() && vms.isNotEmpty()) {
       Callout(
         "还没下载系统镜像（Android 14，${AndroidImage.ZIP_SIZE / 1000000} MB），下载完才能开机", Tone.Warn, Ic.Download, CalloutStyle.Box,
@@ -94,18 +96,39 @@ private fun HomeTop() {
   }
 }
 
+/** 一键创建走到一半离开了（或者 App 被关过）：系统已经下好，点了接着建那一台 */
 @Composable
-private fun HomeDownload() {
+private fun HomeResume() {
+  val p = LocalPal.current
+  AppCard(radius = Dim.R24, padding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 12.dp)) {
+    T("系统下好了，继续创建「${Setup.pendingName}」", 15, p.text, FontWeight.SemiBold, lineHeight = 21)
+    T("上次离开时还没建。点继续就建好并开机", 13, p.text2, lineHeight = 19, modifier = Modifier.padding(top = 4.dp))
+    Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+      PillButton("继续创建", { Setup.resume() }, Modifier.weight(1f), icon = Ic.Play, height = 48.dp)
+      LinkButton("不建了", {
+        AppState.confirm("不建「${Setup.pendingName}」了？", "下好的系统镜像留着，以后随时能新建。", "不建了") { Setup.clearPending() }
+      }, tint = p.text2)
+    }
+  }
+}
+
+@Composable
+private fun HomeDownload(creating: Boolean) {
   AppState.tick
   val p = LocalPal.current
   val e = engine
-  AppCard(radius = Dim.R24, padding = PaddingValues(16.dp), onClick = { Setup.beginDownloadOnly(); AppState.go(Route.Preparing) }) {
-    T("系统镜像", 15, p.text, FontWeight.SemiBold)
+  AppCard(radius = Dim.R24, padding = PaddingValues(16.dp), onClick = {
+    if (creating) Setup.resume() else {
+      Setup.beginDownloadOnly()
+      AppState.go(Route.Preparing)
+    }
+  }) {
+    T(if (creating) "系统镜像 · 下好后创建「${Setup.pendingName}」" else if (store.image.ready()) "重新下载系统镜像" else "系统镜像", 15, p.text, FontWeight.SemiBold, lineHeight = 21)
     Spacer(Modifier.height(10.dp))
     ProgressBar(if (e.dlTotal > 0) e.dlDone.toFloat() / e.dlTotal else null)
     Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-      T(if (e.downloading) dlText() else (e.dlError ?: "已暂停"), 13, p.text2, lineHeight = 19, modifier = Modifier.weight(1f))
-      if (e.downloading) ChipButton("暂停", { e.pauseDownload() }) else ChipButton("继续", { e.install() })
+      T(if (e.downloading) dlText() else (pausedText()), 13, p.text2, lineHeight = 19, modifier = Modifier.weight(1f))
+      if (e.canPause()) ChipButton("暂停", { e.pauseDownload() }) else if (!e.downloading) ChipButton("继续", { e.install() })
     }
   }
 }
@@ -208,12 +231,11 @@ private fun HomeLast(c: VmConfig) {
   val phase = vmPhase(c)
   val failed = phase == VmPhase.Failed
   val why = e.cannotStart(c)
-  val other = e.current
   AppCard(radius = Dim.R32, padding = PaddingValues(20.dp), elevated = true) {
     Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
       PhoneThumb(c, 88.dp, phase, allowLive = false, desc = "${c.name}的详情", onClick = { AppState.go(Route.Detail(c.id)) })
       Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        StatusPill(if (failed) PillKind2.Failed else PillKind2.Stopped, if (failed) "上次开机失败" else "已关机")
+        StatusPill(if (failed) PillKind2.Failed else PillKind2.Stopped, if (failed) "上次" + lastFailWord(c) else "已关机")
         T(c.name, 22, p.text, FontWeight.Bold, maxLines = 2, ls = -0.3f, lineHeight = 28)
         T(systemLine(c), 13, p.text2, maxLines = 2, lineHeight = 19)
         T(ago(c.lastRun), 12, p.text3)
@@ -225,7 +247,7 @@ private fun HomeLast(c: VmConfig) {
       CircleIconButton(Ic.Settings, "详情", { AppState.go(Route.Detail(c.id)) }, 54.dp, p.card2, iconSize = 22.dp)
     }
     if (why != null) {
-      T(if (e.running() && other != null) "「${other.name}」开着，先关掉它才能开这台" else why, 12, p.warn, lineHeight = 18, modifier = Modifier.padding(top = 10.dp))
+      T(why, 12, p.warn, lineHeight = 18, modifier = Modifier.padding(top = 10.dp))
     }
   }
 }
@@ -270,7 +292,7 @@ private fun HomeMini(c: VmConfig) {
   val phase = vmPhase(c)
   val failed = phase == VmPhase.Failed
   val line = when (phase) {
-    VmPhase.Failed -> "上次开机失败"
+    VmPhase.Failed -> "上次" + lastFailWord(c)
     VmPhase.Stopped -> {
       val day = relTime(c.lastRun).substringBefore(' ')
       if (c.lastRun > 0) "已关机 · $day" else "还没开过机"

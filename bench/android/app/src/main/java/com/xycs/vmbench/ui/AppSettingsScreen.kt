@@ -20,7 +20,6 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
@@ -28,8 +27,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.disabled
-import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -37,7 +34,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-// 设置（样稿 S23）：四个底部导航页之一。外观（深色模式、主题色以后）、通用开关、准备情况、存储入口、更多（使用说明 / 开发者选项 / 关于）。
+// 设置（样稿 S23）：四个底部导航页之一。外观（深色模式、主题色）、通用开关、准备情况、存储入口、更多（使用说明 / 开发者选项 / 关于）。
 // 开关都存在 prefs 里（和旧页面同名同默认值）；存储总量在后台线程算。
 
 @Composable
@@ -89,7 +86,6 @@ private fun AppearanceCard() {
     // 0 跟随系统 / 1 浅色 / 2 深色：AppState 里改完立刻换主题，并存进 prefs
     SegTabs(listOf("跟随系统", "浅色", "深色"), AppState.theme, { AppState.setTheme(it) })
     Spacer(Modifier.size(16.dp))
-    // 主题色：还没做，四个色块只是摆着（紫是现在的固定色）
     Row(
       Modifier.fillMaxWidth().heightIn(min = 60.dp)
         .drawBehind { drawLine(line, Offset(0f, 0.5f), Offset(size.width, 0.5f), 1.dp.toPx()) },
@@ -98,27 +94,20 @@ private fun AppearanceCard() {
       AppIcon(Ic.Palette, null, p.text2, 20.dp)
       Spacer(Modifier.width(14.dp))
       T("主题色", 15, p.text, FontWeight.SemiBold)
-      Spacer(Modifier.width(8.dp))
-      Badge("以后")
       Spacer(Modifier.weight(1f))
-      Swatch(Color(0xFF9B8CFF), "紫", true)
-      Swatch(Color(0xFF4ADE9B), "薄荷绿", false)
-      Swatch(Color(0xFFFFB84D), "琥珀", false)
-      Swatch(Color(0xFF5B8DEF), "蓝", false)
+      ACCENTS.forEachIndexed { i, a -> Swatch(Color(a.swatch), a.name, i == AccentState.index) { AccentState.set(i) } }
     }
   }
 }
 
-/** 主题色色块（以后）：点不动，读屏读成「不可用」；选中的紫色外面一圈环 */
+/** 主题色色块：点了立刻换；选中的外面一圈环 */
 @Composable
-private fun Swatch(color: Color, name: String, selected: Boolean) {
+private fun Swatch(color: Color, name: String, selected: Boolean, onClick: () -> Unit) {
   val p = LocalPal.current
   Box(
-    Modifier.size(40.dp, 44.dp).alpha(if (selected) 1f else 0.6f).semantics {
-      contentDescription = "$name（以后）"
-      role = Role.RadioButton
+    Modifier.size(44.dp, 44.dp).tap(onClick, true, Role.RadioButton).semantics {
+      contentDescription = name
       this.selected = selected
-      disabled()
     },
     contentAlignment = Alignment.Center,
   ) {
@@ -142,7 +131,7 @@ private fun GeneralGroup() {
     PrefToggle("notifyBoot", true, "开机完成时通知我", null, Ic.Bell) {
       if (it) AppState.host.requestNotifications()
     }
-    PrefToggle("volKeys", true, "音量键给虚拟机", "虚拟机开着时手机的音量键调虚拟机的音量", Ic.Speaker, divider = false)
+    PrefToggle("volKeys", true, "音量键给虚拟机", "只在虚拟机画面里和开机过程中有效：开机时连按三下音量下 = KernelSU 安全模式。虚拟机现在还没有声音", Ic.Speaker, divider = false)
   }
 }
 
@@ -217,7 +206,7 @@ private fun StorageLink() {
 private fun storageTotal(): Long {
   var s = 0L
   for (c in store.list()) s += VmStore.usedBytes(c.dir)
-  s += VmStore.usedBytes(store.image.dir)
+  s += store.image.usedBytes()
   for (g in store.gsis()) s += VmStore.usedBytes(g.dir)
   s += VmStore.usedBytes(engine.shareDir())
   store.ctx.cacheDir.listFiles()?.filter { !it.name.contains("gfx") }?.forEach { s += VmStore.usedBytes(it) }

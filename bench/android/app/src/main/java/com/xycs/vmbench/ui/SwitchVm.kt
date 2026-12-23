@@ -1,0 +1,52 @@
+package com.xycs.vmbench
+
+// 同时只能开一台：想开另一台时，一步「关掉那台并开这台」。真正的活在 VmEngine.switchTo（那台正常关机，关好了再开这台）。
+
+/** 挡着这台、正开着的另一台；没有就 null */
+fun otherRunning(c: VmConfig): VmConfig? = engine.current?.takeIf { engine.running() && it.id != c.id }
+
+/** 正等着别的那台关机，关好自动开这台 */
+fun waitingToStart(c: VmConfig): Boolean = engine.startNext() == c.id
+
+/** 开机按钮上的字：plain 是平时的（「开机」「再开一次」） */
+fun startLabel(c: VmConfig, plain: String): String {
+  val o = otherRunning(c) ?: return plain
+  if (waitingToStart(c)) return "正在关「${shortName(o)}」…"
+  return "关掉「${shortName(o)}」并开这台"
+}
+
+private fun shortName(c: VmConfig) = if (c.name.length > 8) c.name.take(7) + "…" else c.name
+
+/** 开机按钮能不能点：另一台开着时也能点（点了走 switchVmConfirm） */
+fun canPressStart(c: VmConfig): Boolean =
+  if (otherRunning(c) != null) !waitingToStart(c) else engine.cannotStart(c) == null
+
+/** 关掉 other，关好了开 c（先确认） */
+fun switchVmConfirm(other: VmConfig, c: VmConfig, onYes: () -> Unit = {}) {
+  val reopen = engine.needsRelaunch(c) || engine.gfxModeStale()
+  if (reopen && relaunchBlocked()) return
+  AppState.confirm(
+    "关掉「${other.name}」，开「${c.name}」？",
+    "同时只能开一台。「${other.name}」会正常关机（没保存的内容会丢），关好后自动开「${c.name}」。" +
+      if (reopen) "两台的分辨率或渲染方式不一样，中间 App 会自己重开一次。" + relaunchNote() else "",
+    "关掉并开机",
+  ) {
+    val why = engine.switchTo(c)
+    if (why != null) AppState.host.toast(why)
+    else {
+      AppState.autoEnterOnce = null
+      onYes()
+    }
+  }
+}
+
+/** 重开 App 会把正在导入的系统打断、白做：拦下来 */
+fun relaunchBlocked(): Boolean {
+  if (!engine.importingSys) return false
+  AppState.host.toast("开这台要重开 App，正在导入系统，等它做完")
+  return true
+}
+
+/** 正在下载时重开 App：下载会停，已下的留着 */
+fun relaunchNote(): String =
+  if (engine.downloading) "正在下的系统镜像会停下，已下的部分留着，重开后在首页点「继续」。" else ""

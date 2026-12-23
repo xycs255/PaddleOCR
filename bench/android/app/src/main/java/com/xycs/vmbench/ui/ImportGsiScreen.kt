@@ -25,7 +25,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 // 导入 GSI（样稿 S18，只做真的那一段）：选文件 → engine.importSystem → 进度一行 → 导入好了显示它的说明 → 完成。
@@ -41,20 +40,18 @@ private object GsiUi {
   var started by mutableStateOf(false)
   /** 导入好了的新系统编号 */
   var doneId by mutableStateOf<String?>(null)
-  var failed by mutableStateOf(false)
 
   fun clear() {
     name = null
     started = false
     doneId = null
-    failed = false
   }
 }
 
 @Composable
 fun ImportGsiScreen() {
-  // 进来时上一次的结果（做完了的、失败了的）是旧的，清掉；正在导入的不动
-  LaunchedEffect(Unit) { if (!engine.importingSys) GsiUi.clear() }
+  // 进来时上一次导入好了的是旧的，清掉；正在导入的不动；没成的留着原因（可能是在别的页时失败的）
+  LaunchedEffect(Unit) { if (!engine.importingSys && GsiUi.doneId != null) GsiUi.clear() }
   AppPage(header = { BackHeader("导入 GSI", badge = "Beta") }) {
     item("body") { LiveTick { ImportBody() } }
   }
@@ -71,8 +68,8 @@ private fun pickAndImport() {
       cb?.invoke(id)
       if (GsiImportFlow.onDone === cb) GsiImportFlow.onDone = null
     }
-    // 没开始（比如手机剩余空间不够，引擎已经提示了）就回到最初的样子
-    if (engine.importingSys) GsiUi.started = true else GsiUi.clear()
+    // 没开始（GPU 探路在跑，引擎已经提示了）就回到最初的样子；空间不够有 sysError，页面上写着
+    if (engine.importingSys || engine.sysError != null) GsiUi.started = true else GsiUi.clear()
   }
 }
 
@@ -82,13 +79,9 @@ private fun ImportBody() {
   val e = engine
   val importing = e.importingSys
   val doneId = GsiUi.doneId
-  // 导入结束：引擎先把 importingSys 清掉再回调完成，所以等一小会儿还没有结果才算没成功（引擎已经弹过原因）
-  LaunchedEffect(importing, GsiUi.started) {
-    if (!importing && GsiUi.started && GsiUi.doneId == null) {
-      delay(800)
-      if (!engine.importingSys && GsiUi.doneId == null) GsiUi.failed = true
-    }
-  }
+  // 没成的原因：引擎在清掉 importingSys 之前就写好了，一直留到下次导入
+  val err = if (importing || doneId != null) null else e.sysError
+  val failed = err != null
   val name = GsiUi.name
   Column(Modifier.fillMaxWidth()) {
     // 文件卡：没选时说明要选什么，选了就是文件名
@@ -105,7 +98,7 @@ private fun ImportBody() {
             lineHeight = 17, modifier = Modifier.padding(top = 2.dp),
           )
         }
-        if (!importing && doneId == null && name != null && (!GsiUi.started || GsiUi.failed)) {
+        if (!importing && doneId == null && name != null && (!GsiUi.started || failed)) {
           Spacer(Modifier.width(10.dp))
           ChipButton("换一个", { pickAndImport() })
         }
@@ -123,20 +116,25 @@ private fun ImportBody() {
           Spacer(Modifier.height(12.dp))
           ProgressBar(if (e.sysAll > 0) (e.sysDone.toFloat() / e.sysAll).coerceIn(0f, 1f) else null, desc = "导入进度")
           T(e.sysWhat, 12, p.text2, lineHeight = 17, modifier = Modifier.padding(top = 10.dp))
+          Spacer(Modifier.height(14.dp))
+          PillButton("取消导入", {
+            AppState.confirm("取消导入？", "已经解出来的部分会删掉，手机上的原文件和以前导入的系统都不动。", "取消导入", danger = true) { e.cancelImport() }
+          }, Modifier.fillMaxWidth(), PillKind.Danger, height = 48.dp)
         }
       }
       doneId != null -> DoneCard(doneId)
-      GsiUi.failed -> {
-        Callout("没导入成功。原因的提示只显示几秒，没看清可以再选一次；文件没被改动，可以换一个再试。", Tone.Danger, Ic.Warn, CalloutStyle.Box, modifier = Modifier.padding(top = 12.dp))
-      }
+      err == GuestShell.Cancelled().message ->
+        Callout("已取消，没做完的部分删掉了。原文件没被改动。", Tone.Accent, Ic.Info, CalloutStyle.Box, modifier = Modifier.padding(top = 12.dp))
+      err != null ->
+        Callout("没导入成功：$err。原文件没被改动，可以换一个再试。", Tone.Danger, Ic.Warn, CalloutStyle.Box, modifier = Modifier.padding(top = 12.dp))
       // 引擎已经导完、结果还没送到：先不画选文件那一块，免得闪一下又能点
       GsiUi.started -> T("正在收尾……", 13, p.text2, modifier = Modifier.padding(start = 4.dp, top = 16.dp))
     }
 
-    if (!importing && doneId == null && (!GsiUi.started || GsiUi.failed)) {
+    if (!importing && doneId == null && (!GsiUi.started || failed)) {
       Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Callout("只换 system：vendor 和内核用原版的；以前导入的都留着。", Tone.Accent, Ic.Info, CalloutStyle.InfoBox, modifier = Modifier.padding(bottom = 16.dp))
-        PillButton(if (GsiUi.failed) "重新选择" else "选择系统文件", { pickAndImport() }, Modifier.fillMaxWidth(), PillKind.Primary, Ic.Download)
+        PillButton(if (failed) "重新选择" else "选择系统文件", { pickAndImport() }, Modifier.fillMaxWidth(), PillKind.Primary, Ic.Download)
         T("检查完就能用 · 原文件不会被改动", 12, p.text3, modifier = Modifier.padding(top = 10.dp))
       }
     }

@@ -102,8 +102,6 @@ private fun FailedResultCard(c: VmConfig, hist: List<FailInfo>?) {
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
           DetailModeChip()
-          // 样稿里的「GPU 直通」是以后的功能：只画出来，带「以后」，不代表这台用着它
-          ModeChip("GPU 直通", null, neutral = true, trailingBadge = "以后")
         }
         Column(Modifier.padding(top = 4.dp)) {
           T("最后一次尝试", 12, p.text3)
@@ -133,7 +131,7 @@ private fun FailedDiag(c: VmConfig, hist: List<FailInfo>?) {
   // 引擎报的原因（去掉「开机失败：」前缀）；换过 App 之后没有，就只说有日志
   // 引擎的「停在「zygote（Java 层）」」和上面的标题重复、步骤名也不一样，这种就换成一句话
   val body = if (e.current?.id == c.id && e.level == VmEngine.ERR) {
-    val s = e.status.removePrefix("开机失败：").removePrefix("意外停止：")
+    val s = failReason(e.status)
     if (s.startsWith("停在")) "没有开完，已停止。" else s
   } else if (stage != null && stage >= last) "上次开完机以后自己停了，那一次的日志已经存下来了。"
   else "上次开机没有开完就停了，那一次的日志已经存下来了。"
@@ -206,8 +204,8 @@ private fun FailedAdvice(c: VmConfig) {
   val busy = logBusy
   Column {
   Column(Modifier.padding(horizontal = Dim.Gutter), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-    PillButton("再开一次", { startVm(c) }, Modifier.fillMaxWidth(), icon = Ic.Refresh, enabled = why == null)
-    if (why != null) T(why, 12, p.warn, align = TextAlign.Center, lineHeight = 18, modifier = Modifier.fillMaxWidth())
+    PillButton(startLabel(c, "再开一次"), { startVm(c) }, Modifier.fillMaxWidth(), icon = Ic.Refresh, enabled = canPressStart(c))
+    if (why != null && otherRunning(c) == null) T(why, 12, p.warn, align = TextAlign.Center, lineHeight = 18, modifier = Modifier.fillMaxWidth())
     // KernelSU 安全模式是真的（开机时连按三下音量下），但没有按钮可以一键触发，只写出来
     if (c.hasRoot()) {
       T(
