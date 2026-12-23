@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,6 +71,7 @@ private fun vec(vararg paths: String): ImageVector =
 /** 音量 + / −：喇叭 + 加号 / 减号（样稿的图标） */
 private val VolUp = vec("M3 9.5h3.5L11 6v12l-4.5-3.5H3z", "M15 12h6M18 9v6")
 private val VolDown = vec("M3 9.5h3.5L11 6v12l-4.5-3.5H3z", "M15 12h6")
+private val VolMute = vec("M3 9.5h3.5L11 6v12l-4.5-3.5H3z", "M15.5 9.5l5 5M20.5 9.5l-5 5")
 
 /** 面板入口：state 为 false 时什么都不画。landscape = 手机现在是不是横着的（决定「横屏 / 竖屏」那格写什么、格子几列） */
 @Composable
@@ -96,7 +98,9 @@ private fun ToolsSheet(c: VmConfig, landscape: Boolean, close: () -> Unit) {
     AppState.host.setLandscape(!landscape)
   }
   // 每一格：图标、字、点了做什么；onClick = null 的是「以后」，不能点
-  val items = remember(landscape, showSmooth) {
+  // 静音只管手机放不放出来，立刻生效；这次开机没有声卡就不放这一格
+  val muted = remember { mutableStateOf(VmSound.muted()) }
+  val items = remember(landscape, showSmooth, muted.value) {
     buildList {
       add(ToolItem(Ic.Keyboard, "输入文字") { close(); typeText() })
       add(ToolItem(Ic.ScanCamera, "截图") { close(); screenshot() })
@@ -105,6 +109,10 @@ private fun ToolsSheet(c: VmConfig, landscape: Boolean, close: () -> Unit) {
       add(ToolItem(Ic.Power, "电源键") { VmScreen.pressKey(VmScreen.KEY_POWER) })
       add(ToolItem(VolUp, "音量 +") { VmScreen.pressKey(VmScreen.KEY_VOLUMEUP) })
       add(ToolItem(VolDown, "音量 −") { VmScreen.pressKey(VmScreen.KEY_VOLUMEDOWN) })
+      if (VmSound.live()) add(ToolItem(if (muted.value) Ic.Speaker else VolMute, if (muted.value) "取消静音" else "静音") {
+        muted.value = !muted.value
+        VmSound.setMuted(muted.value)
+      })
       add(ToolItem(Ic.Download, "装 APK") { close(); importApk() })
       add(ToolItem(Ic.Document, "发文件") { close(); sendFileToVm() })
       add(ToolItem(Ic.Clipboard, "剪贴板", null))

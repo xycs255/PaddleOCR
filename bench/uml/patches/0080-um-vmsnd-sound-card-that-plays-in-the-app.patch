@@ -1,0 +1,578 @@
+Subject: [PATCH] um: vmsnd, a sound card that plays in the App
+
+The guest had no sound card, so the emulator image's audio HAL
+(android.hardware.audio.service, ranchu, on tinyalsa) opened its silent
+fallback sink: players ran, nothing was heard.
+
+vmsnd is ALSA card 0, device 0 -- the only one that HAL looks for -- with one
+playback stream and one mixer switch. The samples go over a unix socket to the
+App, which plays them. Boot parameter vmsnd=<socket path>; without it, or
+with an empty path, no card is registered and nothing changes. A failure to
+register is logged and booting goes on.
+
+The guest never waits for the App. An hrtimer is the period clock and the
+hardware pointer is computed from ktime, because AudioFlinger and the HAL run
+by the guest's clock anyway; with back-pressure from the socket instead, an
+App that stops reading would hang pcm_writei() and, through the HAL's
+thread.join(), audioserver. ->copy() sends each piece at once and without
+blocking; a full queue drops it, any other error closes the connection and a
+later write connects again, at most once a second. The App absorbs the
+difference between the two clocks.
+
+Host I/O is only done in process context and never under the stream lock.
+What host syscalls read is kmalloc memory or the kernel image, never the
+stack, which is vmalloc memory (see 0065). One SOCK_SEQPACKET connection per
+open stream, not the goldfish_pipe connection: that one makes senders sleep
+while graphics fill it, and there a message can not be cut in half. The
+syscalls (socket, connect, sendto, shutdown, close) are all in the seccomp
+filter Android puts on Apps.
+
+CONFIG_SOUND depended on HAS_IOMEM || INDIRECT_IOMEM. The core does not need
+either; allow UML, rather than turn on UML_IOMEM_EMULATION and with it the
+defaults of many drivers.
+
+/proc/asound/card0/stats counts opens, connection failures and dropped
+messages. Recording is not done: the protocol has a field for it, the card has
+no capture stream, and the HAL keeps making up a tone as before.
+
+Test: android/tools/check-vmsnd.sh runs vmsnd_user.c against a socket server
+on the build machine. The card itself has not run on a phone yet.
+diff --git a/arch/um/drivers/Kconfig b/arch/um/drivers/Kconfig
+index 6888ff6..800813c 100644
+--- a/arch/um/drivers/Kconfig
++++ b/arch/um/drivers/Kconfig
+@@ -176,6 +176,14 @@ config UML_GOLDFISH_PIPE
+ 	  /dev/goldfish_sync, /dev/goldfish_address_space and (with VSOCKETS)
+ 	  an AF_VSOCK transport to the same host process.
+ 
++config UML_VMSND
++	bool "Sound card that plays in the host App"
++	depends on SND=y
++	select SND_PCM
++	help
++	  ALSA card 0 whose PCM goes to a unix socket (boot parameter
++	  vmsnd=<path>). Without the parameter there is no card.
++
+ config UML_KGSLPT
+ 	bool "GPU (kgsl) passthrough to the host, co-hosted mode only"
+ 	depends on 64BIT
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+index 240642d..40829f7 100644
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -46,11 +46,12 @@ obj-$(CONFIG_UML_PCI) += virt-pci.o
+ obj-$(CONFIG_UML_PCI_OVER_VIRTIO) += virtio_pcidev.o
+ obj-$(CONFIG_UML_PCI_OVER_VFIO) += vfio_uml.o
+ obj-$(CONFIG_UML_GOLDFISH_PIPE) += goldfish_pipe_kern.o goldfish_pipe_user.o
++obj-$(CONFIG_UML_VMSND) += vmsnd_kern.o vmsnd_user.o
+ obj-$(CONFIG_UML_KGSLPT) += kgslpt_kern.o kgslpt_marshal.o kgslpt_rules.o
+ obj-$(CONFIG_UML_KGSLPT_SELFTEST) += kgslpt_test.o
+ 
+ # pcap_user.o must be added explicitly.
+-USER_OBJS := fd.o null.o pty.o tty.o xterm.o vector_user.o goldfish_pipe_user.o
++USER_OBJS := fd.o null.o pty.o tty.o xterm.o vector_user.o goldfish_pipe_user.o vmsnd_user.o
+ CFLAGS_null.o = -DDEV_NULL=$(DEV_NULL_PATH)
+ 
+ CFLAGS_xterm.o += '-DCONFIG_XTERM_CHAN_DEFAULT_EMULATOR="$(CONFIG_XTERM_CHAN_DEFAULT_EMULATOR)"'
+diff --git a/arch/um/drivers/vmsnd.h b/arch/um/drivers/vmsnd.h
+new file mode 100644
+index 0000000..55d56f3
+--- /dev/null
++++ b/arch/um/drivers/vmsnd.h
+@@ -0,0 +1,37 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __UM_VMSND_H
++#define __UM_VMSND_H
++/*
++ * Guest PCM -> App. One AF_UNIX SOCK_SEQPACKET connection per open PCM stream,
++ * so every send() is one whole message or nothing. Little endian.
++ *
++ * The first message of a connection is VMSND_CONFIG; it comes again after every
++ * prepare (with new parameters, or after an underrun in the guest).
++ */
++#define VMSND_MAGIC	0x31444e53	/* "SND1" */
++#define VMSND_CONFIG	1		/* struct vmsnd_config */
++#define VMSND_DATA	2		/* PCM, S16_LE, interleaved */
++
++struct vmsnd_hdr {
++	unsigned int magic;
++	unsigned int type;
++	unsigned int len;		/* bytes after this header */
++	unsigned int seq;		/* counts dropped messages too: a gap is a loss */
++};
++
++/* header and data are one 8 KB kmalloc(); whole frames */
++#define VMSND_MAX_DATA	(8192 - (int) sizeof(struct vmsnd_hdr))
++
++struct vmsnd_config {
++	struct vmsnd_hdr h;
++	unsigned int capture;		/* 0; 1 is reserved for recording */
++	unsigned int rate, channels;
++	unsigned int period, buffer;	/* frames */
++};
++
++/* all of them return -errno on failure and never wait for the App */
++int vmsnd_user_init(const char *path);
++int vmsnd_user_connect(void);
++int vmsnd_user_send(int fd, const void *buf, int len);
++void vmsnd_user_close(int fd);
++#endif
+diff --git a/arch/um/drivers/vmsnd_kern.c b/arch/um/drivers/vmsnd_kern.c
+new file mode 100644
+index 0000000..93aac19
+--- /dev/null
++++ b/arch/um/drivers/vmsnd_kern.c
+@@ -0,0 +1,369 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Sound card for UML: PCM written by the guest's audio HAL goes to the App
++ * over a unix socket (boot parameter vmsnd=<path>, protocol in vmsnd.h).
++ *
++ * The guest never depends on the App: an hrtimer drives the period clock and
++ * the hardware pointer, and all socket I/O is non-blocking and done in process
++ * context from ->open(), ->prepare(), ->copy() and ->close(). No App, a full
++ * socket or a dead connection means silence, never a stuck pcm_writei().
++ * Without vmsnd= there is no card.
++ *
++ * Playback only. The audio HAL wants card 0, device 0, and a control device it
++ * can open; it falls back to a silent sink when one of them is missing.
++ */
++#include <linux/hrtimer.h>
++#include <linux/init.h>
++#include <linux/jiffies.h>
++#include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/uio.h>
++#include <sound/control.h>
++#include <sound/core.h>
++#include <sound/info.h>
++#include <sound/initval.h>
++#include <sound/pcm.h>
++#include "vmsnd.h"
++
++static char *vmsnd_addr;
++
++static int __init vmsnd_setup(char *str)
++{
++	vmsnd_addr = str;
++	return 1;
++}
++__setup("vmsnd=", vmsnd_setup);
++
++struct vmsnd_msg {
++	struct vmsnd_hdr h;
++	char data[VMSND_MAX_DATA];
++};
++
++/*
++ * cfg and *msg are handed to host syscalls, so they live in kmalloc() memory,
++ * which every host process maps; not on the (vmalloc) stack.
++ */
++struct vmsnd_stream {
++	struct snd_pcm_substream *ss;
++	struct hrtimer timer;
++	ktime_t base, period;
++	atomic_t running;
++
++	struct mutex lock;		/* everything below */
++	int fd;				/* -1: not connected */
++	bool configured;		/* the App has cfg */
++	unsigned long retry;		/* jiffies: do not connect before */
++	u32 seq;
++	struct vmsnd_config cfg;
++	struct vmsnd_msg *msg;
++};
++
++static atomic64_t st_opens, st_prepares, st_noconn, st_msgs, st_drops;
++static bool vmsnd_unmuted = true;
++
++/* s->lock held, s->fd open */
++static bool vmsnd_send(struct vmsnd_stream *s, struct vmsnd_hdr *h, u32 type, u32 len)
++{
++	int n;
++
++	h->magic = VMSND_MAGIC;
++	h->type = type;
++	h->len = len;
++	h->seq = s->seq++;
++	n = vmsnd_user_send(s->fd, h, sizeof(*h) + len);
++	atomic64_inc(&st_msgs);
++	if (n == sizeof(*h) + len)
++		return true;
++	atomic64_inc(&st_drops);
++	/* anything but a full queue: the App is gone, vmsnd_ready() connects again */
++	if (n != -EAGAIN && n != -ENOBUFS && n != -ENOMEM) {
++		vmsnd_user_close(s->fd);
++		s->fd = -1;
++	}
++	return false;
++}
++
++/* s->lock held. Connected, and the App knows the format? At most one connect() a second. */
++static bool vmsnd_ready(struct vmsnd_stream *s)
++{
++	if (s->fd < 0) {
++		if (time_before(jiffies, s->retry))
++			return false;
++		s->retry = jiffies + HZ;
++		s->configured = false;
++		s->seq = 0;
++		s->fd = vmsnd_user_connect();
++		if (s->fd < 0) {
++			atomic64_inc(&st_noconn);
++			pr_warn_once("vmsnd: cannot connect to %s: %d, playing silence\n",
++				     vmsnd_addr, s->fd);
++			s->fd = -1;
++			return false;
++		}
++	}
++	if (!s->configured)
++		s->configured = vmsnd_send(s, &s->cfg.h, VMSND_CONFIG,
++					   sizeof(s->cfg) - sizeof(s->cfg.h));
++	return s->configured;
++}
++
++static enum hrtimer_restart vmsnd_tick(struct hrtimer *t)
++{
++	struct vmsnd_stream *s = container_of(t, struct vmsnd_stream, timer);
++
++	if (!atomic_read(&s->running))
++		return HRTIMER_NORESTART;
++	snd_pcm_period_elapsed(s->ss);		/* may call ->trigger(STOP) */
++	if (!atomic_read(&s->running))
++		return HRTIMER_NORESTART;
++	hrtimer_forward_now(t, s->period);
++	return HRTIMER_RESTART;
++}
++
++/* No MMAP: there is no buffer, ->copy() sends the samples on. */
++static const struct snd_pcm_hardware vmsnd_hw = {
++	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
++	.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	.rates = SNDRV_PCM_RATE_CONTINUOUS | SNDRV_PCM_RATE_8000_48000,
++	.rate_min = 8000,
++	.rate_max = 48000,
++	.channels_min = 1,
++	.channels_max = 2,
++	.buffer_bytes_max = 64 * 1024,
++	.period_bytes_min = 64,
++	.period_bytes_max = 32 * 1024,
++	.periods_min = 2,
++	.periods_max = 64,
++};
++
++static int vmsnd_open(struct snd_pcm_substream *ss)
++{
++	struct snd_pcm_runtime *r = ss->runtime;
++	struct vmsnd_stream *s;
++	int err;
++
++	r->hw = vmsnd_hw;
++	err = snd_pcm_hw_constraint_integer(r, SNDRV_PCM_HW_PARAM_PERIODS);
++	if (err < 0)
++		return err;
++	s = kzalloc_obj(*s);
++	if (!s)
++		return -ENOMEM;
++	s->msg = kmalloc_obj(*s->msg);
++	if (!s->msg) {
++		kfree(s);
++		return -ENOMEM;
++	}
++	hrtimer_setup(&s->timer, vmsnd_tick, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
++	mutex_init(&s->lock);
++	s->ss = ss;
++	s->fd = -1;
++	s->retry = jiffies;
++	r->private_data = s;
++	atomic64_inc(&st_opens);
++	return 0;
++}
++
++static int vmsnd_close(struct snd_pcm_substream *ss)
++{
++	struct vmsnd_stream *s = ss->runtime->private_data;
++
++	hrtimer_cancel(&s->timer);
++	if (s->fd >= 0)
++		vmsnd_user_close(s->fd);	/* the App sees end of file */
++	mutex_destroy(&s->lock);
++	kfree(s->msg);
++	kfree(s);
++	return 0;
++}
++
++/* before ->prepare(), ->hw_params() and ->hw_free(): wait for a tick still running */
++static int vmsnd_sync_stop(struct snd_pcm_substream *ss)
++{
++	struct vmsnd_stream *s = ss->runtime->private_data;
++
++	hrtimer_cancel(&s->timer);
++	return 0;
++}
++
++static int vmsnd_prepare(struct snd_pcm_substream *ss)
++{
++	struct snd_pcm_runtime *r = ss->runtime;
++	struct vmsnd_stream *s = r->private_data;
++
++	hrtimer_cancel(&s->timer);
++	/* rounded up: at the n-th tick the pointer is past n periods, not just short of it */
++	s->period = ns_to_ktime(DIV_ROUND_UP_ULL((u64) r->period_size * NSEC_PER_SEC, r->rate));
++	atomic64_inc(&st_prepares);
++	mutex_lock(&s->lock);
++	s->cfg.capture = 0;
++	s->cfg.rate = r->rate;
++	s->cfg.channels = r->channels;
++	s->cfg.period = r->period_size;
++	s->cfg.buffer = r->buffer_size;
++	s->configured = false;
++	vmsnd_ready(s);
++	mutex_unlock(&s->lock);
++	return 0;
++}
++
++/* stream lock held, interrupts off: no host I/O here */
++static int vmsnd_trigger(struct snd_pcm_substream *ss, int cmd)
++{
++	struct vmsnd_stream *s = ss->runtime->private_data;
++
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++		s->base = ktime_get();
++		atomic_set(&s->running, 1);
++		hrtimer_start(&s->timer, s->period, HRTIMER_MODE_REL_SOFT);
++		return 0;
++	case SNDRV_PCM_TRIGGER_STOP:
++		atomic_set(&s->running, 0);
++		/* not hrtimer_cancel(): vmsnd_tick() itself can be the caller */
++		hrtimer_try_to_cancel(&s->timer);
++		return 0;
++	}
++	return -EINVAL;
++}
++
++static snd_pcm_uframes_t vmsnd_pointer(struct snd_pcm_substream *ss)
++{
++	struct snd_pcm_runtime *r = ss->runtime;
++	struct vmsnd_stream *s = r->private_data;
++	u64 ns = ktime_to_ns(ktime_sub(ktime_get(), s->base));
++	u32 pos;
++
++	div_u64_rem(mul_u64_u32_div(ns, r->rate, NSEC_PER_SEC), r->buffer_size, &pos);
++	return pos;
++}
++
++/*
++ * The PCM core has dropped the stream lock: this may sleep. The samples go out
++ * as soon as the guest writes them, so the guest's own buffer (45 ms with the
++ * Android HAL) is a head start for the App.
++ */
++static int vmsnd_copy(struct snd_pcm_substream *ss, int channel, unsigned long pos,
++		      struct iov_iter *iter, unsigned long bytes)
++{
++	struct vmsnd_stream *s = ss->runtime->private_data;
++	int err = 0;
++
++	mutex_lock(&s->lock);
++	while (bytes) {
++		u32 n = min_t(unsigned long, bytes, VMSND_MAX_DATA);
++
++		if (copy_from_iter(s->msg->data, n, iter) != n) {
++			err = -EFAULT;
++			break;
++		}
++		if (vmsnd_ready(s)) {
++			if (!READ_ONCE(vmsnd_unmuted))
++				memset(s->msg->data, 0, n);
++			vmsnd_send(s, &s->msg->h, VMSND_DATA, n);
++		}
++		bytes -= n;
++	}
++	mutex_unlock(&s->lock);
++	return err;
++}
++
++/* the App pads with silence by itself when nothing comes */
++static int vmsnd_silence(struct snd_pcm_substream *ss, int channel, unsigned long pos,
++			 unsigned long bytes)
++{
++	return 0;
++}
++
++static const struct snd_pcm_ops vmsnd_ops = {
++	.open = vmsnd_open,
++	.close = vmsnd_close,
++	.prepare = vmsnd_prepare,
++	.trigger = vmsnd_trigger,
++	.sync_stop = vmsnd_sync_stop,
++	.pointer = vmsnd_pointer,
++	.copy = vmsnd_copy,
++	.fill_silence = vmsnd_silence,
++};
++
++/* the audio HAL turns this on every time it opens the mixer */
++static int vmsnd_sw_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
++{
++	v->value.integer.value[0] = READ_ONCE(vmsnd_unmuted);
++	return 0;
++}
++
++static int vmsnd_sw_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
++{
++	bool on = !!v->value.integer.value[0];
++
++	return xchg(&vmsnd_unmuted, on) != on;
++}
++
++static const struct snd_kcontrol_new vmsnd_sw = {
++	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
++	.name = "Master Playback Switch",
++	.info = snd_ctl_boolean_mono_info,
++	.get = vmsnd_sw_get,
++	.put = vmsnd_sw_put,
++};
++
++static void vmsnd_proc(struct snd_info_entry *e, struct snd_info_buffer *b)
++{
++	snd_iprintf(b, "opens %lld, prepares %lld, no connection %lld, messages %lld, dropped %lld\n",
++		    atomic64_read(&st_opens), atomic64_read(&st_prepares),
++		    atomic64_read(&st_noconn), atomic64_read(&st_msgs),
++		    atomic64_read(&st_drops));
++}
++
++/* booting goes on without sound whatever happens here */
++static int __init vmsnd_init(void)
++{
++	struct platform_device *pdev;
++	struct snd_card *card;
++	struct snd_pcm *pcm;
++	int err;
++
++	if (!vmsnd_addr || !*vmsnd_addr)
++		return 0;
++	err = vmsnd_user_init(vmsnd_addr);
++	if (err)
++		goto out;
++	pdev = platform_device_register_simple("vmsnd", -1, NULL, 0);
++	if (IS_ERR(pdev)) {
++		err = PTR_ERR(pdev);
++		goto out;
++	}
++	err = snd_card_new(&pdev->dev, 0, "vmsnd", THIS_MODULE, 0, &card);
++	if (err)
++		goto unreg;
++	strscpy(card->driver, "vmsnd");
++	strscpy(card->shortname, "UML sound");
++	strscpy(card->longname, "UML sound to the host App");
++	strscpy(card->mixername, "vmsnd");
++	err = snd_pcm_new(card, "vmsnd", 0, 1, 0, &pcm);
++	if (err)
++		goto free;
++	strscpy(pcm->name, "vmsnd");
++	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &vmsnd_ops);
++	err = snd_ctl_add(card, snd_ctl_new1(&vmsnd_sw, NULL));
++	if (!err)
++		err = snd_card_ro_proc_new(card, "stats", NULL, vmsnd_proc);
++	if (!err)
++		err = snd_card_register(card);
++	if (err)
++		goto free;
++	pr_info("vmsnd: card 0, PCM to %s\n", vmsnd_addr);
++	return 0;
++free:
++	snd_card_free(card);
++unreg:
++	platform_device_unregister(pdev);
++out:
++	pr_err("vmsnd: no sound card: %d\n", err);
++	return 0;
++}
++late_initcall(vmsnd_init);
+diff --git a/arch/um/drivers/vmsnd_user.c b/arch/um/drivers/vmsnd_user.c
+new file mode 100644
+index 0000000..94ef836
+--- /dev/null
++++ b/arch/um/drivers/vmsnd_user.c
+@@ -0,0 +1,65 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Host side of the UML sound card: never blocks, never raises SIGPIPE. */
++#include <errno.h>
++#include <stddef.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++#include "vmsnd.h"
++
++/*
++ * Not on the stack: kernel stacks are vmalloc memory, and in co-hosted mode a
++ * host syscall on such a page can fail with EFAULT (see gfpipe_user_write()).
++ */
++static struct sockaddr_un vmsnd_sun = { .sun_family = AF_UNIX };
++static socklen_t vmsnd_sun_len;
++
++int vmsnd_user_init(const char *path)
++{
++	size_t n = strlen(path);
++
++	if (n == 0 || n >= sizeof(vmsnd_sun.sun_path))
++		return -EINVAL;
++	memcpy(vmsnd_sun.sun_path, path, n);
++	if (path[0] == '@')
++		vmsnd_sun.sun_path[0] = '\0';
++	vmsnd_sun_len = offsetof(struct sockaddr_un, sun_path) + n;
++	return 0;
++}
++
++int vmsnd_user_connect(void)
++{
++	int fd, err;
++
++	/* non-blocking: a full accept queue is EAGAIN, not a stuck audio HAL */
++	fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
++	if (fd < 0)
++		return -errno;
++	do {
++		err = connect(fd, (struct sockaddr *) &vmsnd_sun, vmsnd_sun_len) ? -errno : 0;
++	} while (err == -EINTR);
++	if (err) {
++		close(fd);
++		return err;
++	}
++	return fd;
++}
++
++/* buf: kmalloc() memory, see above */
++int vmsnd_user_send(int fd, const void *buf, int len)
++{
++	int n;
++
++	do {
++		n = send(fd, buf, len, MSG_NOSIGNAL | MSG_DONTWAIT);
++	} while (n < 0 && errno == EINTR);
++	return n < 0 ? -errno : n;
++}
++
++void vmsnd_user_close(int fd)
++{
++	/* end of file for the App even if a host child still has a copy of fd */
++	shutdown(fd, SHUT_RDWR);
++	close(fd);
++}
+diff --git a/sound/Kconfig b/sound/Kconfig
+index 8b40205..cb01a9b 100644
+--- a/sound/Kconfig
++++ b/sound/Kconfig
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ menuconfig SOUND
+ 	tristate "Sound card support"
+-	depends on HAS_IOMEM || INDIRECT_IOMEM
++	depends on HAS_IOMEM || INDIRECT_IOMEM || UML
+ 	help
+ 	  If you have a sound card in your computer, i.e. if it can say more
+ 	  than an occasional beep, say Y.

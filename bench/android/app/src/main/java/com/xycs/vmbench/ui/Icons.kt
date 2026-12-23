@@ -88,6 +88,7 @@ object Ic {
     "M7.5 11h.01M11 7.5h.01M16 8h.01", width = 2.4f)
   val Pulse = icon("M3 12h4l3-8 4 16 3-8h4")
   val Speaker = icon("M4 9h4l5-4v14l-5-4H4z", "M16.5 9a4 4 0 0 1 0 6M19 6.5a8 8 0 0 1 0 11")
+  val Music = icon("M9 18V6l11-2v12", circle(6.5f, 18f, 2.5f), circle(17.5f, 16f, 2.5f))
   val Globe = icon(circle(12f, 12f, 9f), "M3 12h18", "M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18")
   val ExternalLink = icon("M14 4h6v6M20 4l-9 9", "M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5")
   val Search = icon(circle(11f, 11f, 7f), "M20 20l-4-4")

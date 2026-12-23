@@ -88,7 +88,7 @@ public final class VmEngine {
   private static final int MAX_LOG_CHARS = 300_000;
   private static final int BOOT_HEAD_CHARS = 40_000;
   private static final java.util.regex.Pattern KEY_LINE = java.util.regex.Pattern.compile(
-      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/system/etc/init/hw|Co-hosted layout|Address space|Kernel image shared|Kernel command line|Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done");
+      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/system/etc/init/hw|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done");
   /** 日志页「出错」里列的行 */
   public static final java.util.regex.Pattern ERR_LINE = java.util.regex.Pattern.compile(
       "Kernel panic|BUG:|Oops|FATAL|InitFatalReboot|received signal|exited with status [1-9]|失败|出错|崩溃|注意：|Segmentation fault|Unable to|cannot |Failed to mount|G2 [a-z0-9_.]+ FAIL");
@@ -484,6 +484,11 @@ public final class VmEngine {
     String d = last != null && last.length() > 0 ? LogDigest.digest(last, DIGEST_TAIL_BYTES, dev, ERR_LINE, reserve)
         : LogDigest.digest(mine ? lines() : new ArrayList<String>(), dev, ERR_LINE, reserve);
     d = withWindowTimeline(d);
+    if (mine) {
+      int at = d.indexOf("==里程碑==");
+      String snd = VmSound.section();
+      d = at < 0 ? d + "\n" + snd : d.substring(0, at) + snd + d.substring(at);
+    }
     String hw = HostWatch.section();
     if (hw != null) {
       int at = d.indexOf("==里程碑==");
@@ -1087,6 +1092,10 @@ public final class VmEngine {
     for (int m = 0; m < 3; m++) if (gfxFeatures(m).equals(applied)) am = m;
     post("渲染器：" + GFX_MODE_DESC[am] + (gfxModeStale() ? "（和开发者选项里选的不一样：要把 App 划掉重开）" : ""));
     post(gfxSock != null ? "图形渲染器已就绪" : "注意：" + VmGfx.error() + "，图形服务会起不来");
+    boolean sound = store.prefs().getBoolean("sound", true);
+    String sndSock = VmSound.prepare(ctx, sound);
+    if (!sound) post("声音：设置里关了");
+    else if (sndSock == null) post("注意：" + VmSound.error() + "，虚拟机没有声音");
     File netSock = new File(ctx.getCacheDir(), "vmnet.sock");
     Process net = null;
     if (c.net) net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock);
@@ -1102,7 +1111,7 @@ public final class VmEngine {
         koReplaced = desc.contains("换成 APK 里的");
         post(desc);
         long t0 = System.nanoTime();
-        String end = bootKernel(c, kernel, initrd, userdata, gfxSock, net != null ? netSock : null, gsiBoot, gw);
+        String end = bootKernel(c, kernel, initrd, userdata, gfxSock, net != null ? netSock : null, sndSock, gsiBoot, gw);
         if (lastExit != REBOOT_EXIT || stopping) return end;
         writeLog(end);
         post(end);
@@ -1123,6 +1132,7 @@ public final class VmEngine {
         setStatus("重启中：内核", WORK);
       }
     } finally {
+      VmSound.vmStopped();
       if (net != null) net.destroy();
     }
   }
@@ -1226,7 +1236,7 @@ public final class VmEngine {
   }
 
   private String bootKernel(VmConfig c, File kernel, File initrd, File userdata, String gfxSock, File netSock,
-      boolean gsiBoot, int guestW) throws Exception {
+      String sndSock, boolean gsiBoot, int guestW) throws Exception {
     AndroidImage image = store.image;
     File dir = c.dir;
     List<String> cmd = new ArrayList<>(Arrays.asList(
@@ -1276,6 +1286,7 @@ public final class VmEngine {
       cmd.add("androidboot.opengles.version=196608");
     }
     if (netSock != null) cmd.add("vec0:transport=bess,dst=" + netSock.getPath() + ",mac=" + GUEST_MAC);
+    cmd.addAll(VmSound.args(sndSock, Arrays.asList(extraArgs().split("\\s+"))));  // 声卡 vmsnd（补丁 0080）
     if (store.prefs().getBoolean("cohostTest", false)) cmd.addAll(Arrays.asList(COHOST_TEST_ARGS.split(" ")));
     // GPU 转发自检（G2，开发者选项里的一次性开关）：本次开机用同址模式、vinit 跑 /kgslpt-selftest、跑完关机；开关立刻写回关掉，
     // 所以哪怕这次开机失败，下次也是正常开机。附加内核参数里自己写了 cohost= 的照旧按它走（那时自检会得到 SKIP）
