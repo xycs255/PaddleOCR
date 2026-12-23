@@ -141,6 +141,7 @@ private fun SystemSection() {
         // 复制已有的一台（开着的不能复制：灰着，写明原因）
         for (v in store.list()) CloneChoice(v)
         ImportGsiCard(gsis.isEmpty())
+        ImportBackupCard()
       }
     }
   }
@@ -151,8 +152,8 @@ private fun SystemSection() {
 private fun CloneChoice(v: VmConfig) {
   val d = AppState.draft
   val busy = engine.isRunning(v)
-  // 约占多大：目录要走一遍，后台算
-  val size by produceState<Long?>(null, v.id) { value = withContext(Dispatchers.IO) { VmStore.usedBytes(v.dir) } }
+  // 约占多大：只算 /data 和 init_boot（快照、日志不复制）
+  val size by produceState<Long?>(null, v.id) { value = withContext(Dispatchers.IO) { SnapshotStore.need(v.dir) } }
   val on = d.cloneFrom == v.id
   ChoiceCard(
     "复制「${v.name}」",
@@ -194,6 +195,22 @@ private fun ImportGsiCard(first: Boolean) {
         else "从文件选 system.img（.zip / .xz / .gz 也行），vendor 和内核用原版的",
         12, p.text2, lineHeight = 17,
       )
+    }
+    Spacer(Modifier.width(8.dp))
+    AppIcon(Ic.Chevron, null, p.text3, 18.dp)
+  }
+}
+
+/** 「从备份文件导入」：不用填这一页，直接建出一台新的 */
+@Composable
+private fun ImportBackupCard() {
+  val p = LocalPal.current
+  DashedCard(onClick = { AppState.go(Route.ImportBackup) }, modifier = Modifier.heightIn(min = 64.dp)) {
+    Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { AppIcon(Ic.Document, null, p.accentText, 22.dp) }
+    Spacer(Modifier.width(14.dp))
+    Column(Modifier.weight(1f)) {
+      T("从备份文件导入", 15, p.accentText, FontWeight.SemiBold)
+      T("用「导出备份」存下来的 .vmbak.zip 再建一台", 12, p.text2, lineHeight = 17)
     }
     Spacer(Modifier.width(8.dp))
     AppIcon(Ic.Chevron, null, p.text3, 18.dp)

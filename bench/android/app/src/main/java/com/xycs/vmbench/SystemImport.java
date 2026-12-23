@@ -59,11 +59,20 @@ final class SystemImport {
 
   /** 短名字：导入时的文件名（不带扩展名） */
   String title() {
-    String s = info();
+    String s = titleOf(info());
+    return s.isEmpty() ? "导入的系统 " + id() : s;
+  }
+
+  static String titleOf(String s) {
     int i = s.indexOf('（');
     if (i > 0) s = s.substring(0, i);
-    s = s.replaceAll("(?i)(\\.(img|zip|7z|tar|xz|gz|lz4|bz2|sparse))+$", "");
-    return s.isEmpty() ? "导入的系统 " + id() : s;
+    return s.replaceAll("(?i)(\\.(img|zip|7z|tar|xz|gz|lz4|bz2|sparse))+$", "");
+  }
+
+  /** 认「是不是同一个系统」用的：文件名去掉扩展名 + 文件系统和大小（.img 和 .img.xz 导进来是一样的） */
+  static String sameKey(String info) {
+    int i = info.indexOf('（');
+    return i <= 0 ? info.trim() : titleOf(info) + info.substring(i).trim();
   }
 
   boolean ready() {
@@ -332,7 +341,7 @@ final class SystemImport {
   private static final int CHUNK_RAW = 0xcac1, CHUNK_FILL = 0xcac2, CHUNK_DONT_CARE = 0xcac3, CHUNK_CRC32 = 0xcac4;
   private static final int LP_GEOMETRY_MAGIC = 0x616c4467;
 
-  private static void writeSparse(InputStream in0, File out) throws IOException {
+  static void writeSparse(InputStream in0, File out) throws IOException {
     DataInputStream in = new DataInputStream(in0);
     byte[] hb = new byte[28];
     in.readFully(hb);
@@ -361,6 +370,7 @@ final class SystemImport {
         long total = cb.getInt() & 0xffffffffL;
         long data = total - chunkHdr;
         long pos = blk * blkSz;
+        if (type != CHUNK_CRC32 && blk + blocks > totalBlks) throw new IOException("稀疏镜像第 " + c + " 段超出了总大小");
         switch (type) {
           case CHUNK_RAW: {
             if (data != blocks * blkSz) throw new IOException("稀疏镜像第 " + c + " 段长度不对");

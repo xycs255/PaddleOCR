@@ -257,6 +257,12 @@ fun renameVm(c: VmConfig, onDone: () -> Unit = {}) {
   }
 }
 
+/** 确认框里关于快照的那句；没有快照是空串 */
+private fun snapWords(c: VmConfig, f: (Int, String) -> String): String {
+  val n = SnapshotStore.list(c).size
+  return if (n == 0) "" else f(n, VmStore.sizeText(VmStore.usedBytes(SnapshotStore.dir(c))))
+}
+
 /** 现在不能动这台的磁盘就提示原因并返回 true（弹确认框之前和点了确认之后各查一次：中间可能开了机） */
 fun refuseModify(c: VmConfig): Boolean {
   val why = engine.cannotModify(c) ?: return false
@@ -266,9 +272,11 @@ fun refuseModify(c: VmConfig): Boolean {
 
 /** 删除这台（先确认）；开着的不让删。删完回首页 */
 fun deleteVmConfirm(c: VmConfig) {
-  if (refuseModify(c)) return
-  AppState.confirm("删除「${c.name}」？", "这台的 /data、设置和日志全删掉，不能恢复。系统镜像留着。", "删除", danger = true) {
-    if (refuseModify(c)) return@confirm
+  fun refuse(): Boolean = engine.cannotDelete(c)?.also { AppState.host.toast(it) } != null
+  if (refuse()) return
+  val snaps = snapWords(c) { n, size -> "$n 份快照（$size）、" }
+  AppState.confirm("删除「${c.name}」？", "这台的 /data、${snaps}设置和日志全删掉，不能恢复。系统镜像留着。", "删除", danger = true) {
+    if (refuse()) return@confirm
     store.delete(c)
     AppState.reset()
   }
@@ -277,7 +285,7 @@ fun deleteVmConfirm(c: VmConfig) {
 /** 恢复出厂（先确认）：清空 /data，系统和设置保留；开着的不让做 */
 fun factoryResetConfirm(c: VmConfig) {
   if (refuseModify(c)) return
-  AppState.confirm("恢复出厂「${c.name}」？", "清空 /data，装的 App 和数据都没了，系统和设置保留。", "恢复出厂", danger = true) {
+  AppState.confirm("恢复出厂「${c.name}」？", "清空 /data，装的 App 和数据都没了，系统和设置保留。" + snapWords(c) { n, _ -> "$n 份快照不删，之后还能恢复回来。" }, "恢复出厂", danger = true) {
     if (refuseModify(c)) return@confirm
     engine.runJob("恢复出厂", { store.factoryReset(c) }) { AppState.host.toast("已恢复出厂") }
   }
@@ -287,7 +295,7 @@ fun factoryResetConfirm(c: VmConfig) {
 fun switchSystemConfirm(c: VmConfig, want: String, onDone: () -> Unit = {}) {
   if (want == c.system) return
   if (refuseModify(c)) return
-  AppState.confirm("换系统？", "要清空这台的 /data（装的 App 和数据都没了）。", "清空并换", danger = true) {
+  AppState.confirm("换系统？", "要清空这台的 /data（装的 App 和数据都没了）。" + snapWords(c) { n, _ -> "$n 份快照不删，恢复时系统会一起换回去。" }, "清空并换", danger = true) {
     if (refuseModify(c)) return@confirm
     engine.runJob("换系统", {
       c.system = want

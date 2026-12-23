@@ -226,6 +226,7 @@ private fun DetailBlocks(c: VmConfig) {
       PhantomLimitCallout()
       DetailLabel("存储")
       Box(Modifier.padding(horizontal = Dim.Gutter)) { DetailDiskTile(c) }
+      DetailSnapshots(c)
     }
     DetailLabel("配置", trailing = { LinkButton("改硬件", { AppState.go(Route.VmSettings(c.id)) }) })
     DetailConfigCard(c)
@@ -371,6 +372,19 @@ private fun DetailDiskTile(c: VmConfig) {
   )
 }
 
+/** 关着时的快照入口（快照只有关机才能拍、能恢复）+ 正在做的后台活 */
+@Composable
+private fun DetailSnapshots(c: VmConfig) {
+  val n by rememberSnapCount(c)
+  JobCard(Modifier.padding(top = 8.dp))
+  ListGroup(Modifier.padding(top = 8.dp), radius = Dim.R24) {
+    ListRow(
+      "快照", "存下现在的样子，装坏了能回来", value = snapCountText(n), chevron = true, divider = false,
+      onClick = { AppState.go(Route.Snapshots(c.id)) },
+    )
+  }
+}
+
 // ---------------- 快捷操作 ----------------
 
 @Composable
@@ -384,8 +398,8 @@ private fun DetailQuick(c: VmConfig) {
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
       DetailQuickTile(Ic.Terminal, "终端", { AppState.go(Route.Log(c.id)) }, Modifier.weight(1f))
-      // 快照、剪贴板还没有：带「以后」，点进去是各自的说明页
-      DetailQuickTile(Ic.SnapshotArrow, "快照", { AppState.go(Route.Snapshots(c.id)) }, Modifier.weight(1f), future = true)
+      DetailQuickTile(Ic.SnapshotArrow, "快照", { AppState.go(Route.Snapshots(c.id)) }, Modifier.weight(1f))
+      // 剪贴板还没有：带「以后」，点进去是说明页
       DetailQuickTile(Ic.Clipboard, "剪贴板", { AppState.go(Route.Transfer(c.id)) }, Modifier.weight(1f), future = true)
     }
   }

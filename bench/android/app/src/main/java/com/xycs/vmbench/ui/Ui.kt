@@ -35,6 +35,7 @@ sealed interface Route {
   data class Log(val id: String) : Route
   data class LogFile(val id: String, val path: String) : Route
   data object ImportGsi : Route
+  data object ImportBackup : Route
   data object Kernel : Route
   data object Storage : Route
   data object Developer : Route
