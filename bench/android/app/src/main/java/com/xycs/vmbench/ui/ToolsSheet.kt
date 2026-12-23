@@ -91,17 +91,20 @@ private fun ToolsSheet(c: VmConfig, landscape: Boolean, close: () -> Unit) {
   val showSmooth = remember { store.prefs().getBoolean("smoothBtn", false) }
   val cols = if (landscape) 6 else 4
   val tileH = if (landscape) 84.dp else 96.dp
+  // 虚拟机横着就是「竖屏」；老的渲染器转不了虚拟机，只转手机，看手机的方向
+  val turned = if (VmGfx.canRotate()) e.rotation.landscape() else landscape
   val rotate = {
     close()
-    AppState.host.setLandscape(!landscape)
+    rotateVm(c, !turned)
   }
   // 每一格：图标、字、点了做什么；onClick = null 的是「以后」，不能点
-  val items = remember(landscape, showSmooth) {
+  val items = remember(landscape, showSmooth, turned) {
     buildList {
       add(ToolItem(Ic.Keyboard, "输入文字") { close(); typeText() })
       add(ToolItem(Ic.ScanCamera, "截图") { close(); screenshot() })
-      add(ToolItem(Ic.Record, "录屏", null))
-      add(ToolItem(Ic.Rotate, if (landscape) "竖屏" else "横屏") { rotate() })
+      add(ToolItem(Ic.Record, "录屏", RECORD))
+      add(ToolItem(Ic.Rotate, if (turned) "竖屏" else "横屏") { rotate() })
+      add(ToolItem(Ic.Window, "小窗") { close(); enterPipNow() })
       add(ToolItem(Ic.Power, "电源键") { VmScreen.pressKey(VmScreen.KEY_POWER) })
       add(ToolItem(VolUp, "音量 +") { VmScreen.pressKey(VmScreen.KEY_VOLUMEUP) })
       add(ToolItem(VolDown, "音量 −") { VmScreen.pressKey(VmScreen.KEY_VOLUMEDOWN) })
@@ -151,6 +154,7 @@ private fun ToolsSheet(c: VmConfig, landscape: Boolean, close: () -> Unit) {
             for (t in row) {
               val m = Modifier.weight(1f)
               if (t.onClick === SMOOTH) SmoothTile(t, tileH, m, close)
+              else if (t.onClick === RECORD) RecordTile(t, tileH, m, close)
               else ToolTile(t.icon, t.label, tileH, m, t.onClick)
             }
             repeat(cols - row.size) { Spacer(Modifier.weight(1f)) }
@@ -167,6 +171,14 @@ private class ToolItem(val icon: ImageVector, val label: String, val onClick: ((
 
 /** 测流畅度那一格的标记（不真的调用：SmoothTile 自己处理点击） */
 private val SMOOTH: () -> Unit = {}
+private val RECORD: () -> Unit = {}
+
+/** 录屏那一格：录着的时候是「停止 + 时长」。只有画面、没有声音，开始时的提示里会说 */
+@Composable
+private fun RecordTile(t: ToolItem, h: Dp, modifier: Modifier, close: () -> Unit) {
+  val on = ScreenRec.state != VmRecorder.IDLE
+  ToolTile(t.icon, recordLabel(), h, modifier, { close(); toggleRecord() }, tone = if (on) LocalPal.current.danger else null)
+}
 
 @Composable
 private fun ToolTile(icon: ImageVector, label: String, h: Dp, modifier: Modifier, onClick: (() -> Unit)?, tone: Color? = null) {

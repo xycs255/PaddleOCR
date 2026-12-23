@@ -13,10 +13,18 @@ index 639baeb..ac582a5 100644
      # Use X11 version of EGL platform specific definitions.
      add_compile_definitions(USE_X11)
 diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
-index 01959d3..3cb82bf 100644
+index 01959d3..ea3a9d6 100644
 --- a/host/frame_buffer.cpp
 +++ b/host/frame_buffer.cpp
-@@ -2119,9 +2119,10 @@ bool FrameBuffer::Impl::removeSubWindow() {
+@@ -384,6 +384,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+                         int fbh, float dpr, float zRot, bool deleteExisting, bool hideWindow);
+ 
+     bool removeSubWindow();
++    bool setRecordWindow(FBNativeWindowType window, int width, int height);
+ 
+     int getWidth() const { return m_framebufferWidth; }
+     int getHeight() const { return m_framebufferHeight; }
+@@ -2119,9 +2120,10 @@ bool FrameBuffer::Impl::removeSubWindow() {
          return false;
      }
  
@@ -30,6 +38,143 @@ index 01959d3..3cb82bf 100644
  
      std::unique_ptr<ScopedPromise> postWorkerContinueSignal;
      std::future<void> postWorkerContinueSignalFuture;
+@@ -2137,6 +2139,25 @@ bool FrameBuffer::Impl::removeSubWindow() {
+     return removeSubWindow_locked();
+ }
+ 
++bool FrameBuffer::Impl::setRecordWindow(FBNativeWindowType window, int width, int height) {
++#if GFXSTREAM_ENABLE_HOST_GLES
++    if (!m_emulationGl || !m_displayGl) return false;
++    std::unique_ptr<ScopedPromise> done;
++    std::future<void> doneFuture;
++    std::tie(done, doneFuture) = ScopedPromise::create();
++    blockPostWorker(std::move(doneFuture)).wait();
++    AutoLock mutex(m_lock);
++    m_displayGl->setRecordSurface(nullptr, 0, 0);
++    if (!window) return true;
++    auto surface = m_emulationGl->createWindowSurface(width, height, window);
++    if (!surface) return false;
++    m_displayGl->setRecordSurface(std::move(surface), width, height);
++    return true;
++#else
++    return false;
++#endif
++}
++
+ bool FrameBuffer::Impl::removeSubWindow_locked() {
+     if (!m_useSubWindow) {
+         GFXSTREAM_ERROR("Cannot remove native sub-window in this configuration");
+@@ -5154,6 +5175,10 @@ bool FrameBuffer::setupSubWindow(FBNativeWindowType p_window, int wx, int wy, in
+ 
+ bool FrameBuffer::removeSubWindow() { return mImpl->removeSubWindow(); }
+ 
++bool FrameBuffer::setRecordWindow(FBNativeWindowType window, int width, int height) {
++    return mImpl->setRecordWindow(window, width, height);
++}
++
+ int FrameBuffer::getWidth() const { return mImpl->getWidth(); }
+ 
+ int FrameBuffer::getHeight() const { return mImpl->getHeight(); }
+@@ -5737,5 +5762,11 @@ void FrameBuffer::applyScreenshotBackground(const int width, const int height,
+     return mImpl->applyScreenshotBackground(width, height, numChannels, pixelDataInOut);
+ }
+ 
++// vmgfx: 录屏开关给 android/gfx/vmgfx.cpp 用（FrameBuffer 不在 Renderer 接口里）。window 为空 = 停。
++bool vmgfxSetRecordWindow(void* window, int width, int height) {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    return fb && fb->setRecordWindow((FBNativeWindowType)window, width, height);
++}
++
+ }  // namespace host
+ }  // namespace gfxstream
+diff --git a/host/frame_buffer.h b/host/frame_buffer.h
+index b845f07..bae9d31 100644
+--- a/host/frame_buffer.h
++++ b/host/frame_buffer.h
+@@ -114,6 +114,8 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
+     // Remove the sub-window created by setupSubWindow(), if any.
+     // Return true on success, false otherwise.
+     bool removeSubWindow();
++    // vmgfx: also draw every posted frame into |window| (nullptr stops it).
++    bool setRecordWindow(FBNativeWindowType window, int width, int height);
+ 
+     // Return a pointer to the global instance. initialize() must be called
+     // previously, or this will return NULL.
+diff --git a/host/gl/display_gl.cpp b/host/gl/display_gl.cpp
+index fe04628..8ba26cb 100644
+--- a/host/gl/display_gl.cpp
++++ b/host/gl/display_gl.cpp
+@@ -47,6 +47,29 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
+     }
+     const auto* surfaceGl = static_cast<const DisplaySurfaceGl*>(surface->getImpl());
+ 
++    drawLayers(post);
++
++    s_egl.eglSwapBuffers(surfaceGl->mDisplay, surfaceGl->mSurface);
++
++    // vmgfx 录屏：同一帧再画一份到编码器的窗口。它有自己的 context（和主窗口共享纹理），画完换回来；
++    // 不录的时候这里只是一次空指针判断。
++    if (mRecordSurface) {
++        const auto* rec = static_cast<const DisplaySurfaceGl*>(mRecordSurface->getImpl());
++        ContextHelper* ctx = rec->getContextHelper();
++        if (ctx->setupContext()) {
++            s_gles2.glViewport(0, 0, mRecordWidth, mRecordHeight);
++            drawLayers(post);
++            if (!s_egl.eglSwapBuffers(rec->mDisplay, rec->mSurface)) {
++                GFXSTREAM_ERROR("record surface swap failed: 0x%x", s_egl.eglGetError());
++            }
++            ctx->teardownContext();
++        }
++    }
++
++    return getCompletedFuture();
++}
++
++void DisplayGl::drawLayers(const Post& post) {
+     bool hasDrawLayer = false;
+     for (const PostLayer& layer : post.layers) {
+         if (!layer.colorBuffer) continue;
+@@ -73,10 +96,12 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
+     if (hasDrawLayer) {
+         mTextureDraw->cleanupForDrawLayer();
+     }
++}
+ 
+-    s_egl.eglSwapBuffers(surfaceGl->mDisplay, surfaceGl->mSurface);
+-
+-    return getCompletedFuture();
++void DisplayGl::setRecordSurface(std::unique_ptr<DisplaySurface> surface, int width, int height) {
++    mRecordSurface = std::move(surface);
++    mRecordWidth = width;
++    mRecordHeight = height;
+ }
+ 
+ void DisplayGl::viewport(int width, int height) {
+diff --git a/host/gl/display_gl.h b/host/gl/display_gl.h
+index c0afd1f..66bd9e0 100644
+--- a/host/gl/display_gl.h
++++ b/host/gl/display_gl.h
+@@ -73,6 +73,9 @@ class DisplayGl : public Display {
+     void exit();
+ 
+     void setupContext();
++
++    // vmgfx: second output (screen recording), only touched while the PostWorker is blocked.
++    void setRecordSurface(std::unique_ptr<DisplaySurface> surface, int width, int height);
+   protected:
+     void bindToSurfaceImpl(DisplaySurface* surface) override {}
+     void surfaceUpdated(DisplaySurface* surface) override {}
+@@ -81,6 +84,10 @@ class DisplayGl : public Display {
+   private:
+     int mViewportWidth = 0;
+     int mViewportHeight = 0;
++    void drawLayers(const Post& post);
++    std::unique_ptr<DisplaySurface> mRecordSurface;
++    int mRecordWidth = 0;
++    int mRecordHeight = 0;
+ 
+     TextureDraw* mTextureDraw = nullptr;
+ };
 diff --git a/host/gl/glestranslator/egl/CMakeLists.txt b/host/gl/glestranslator/egl/CMakeLists.txt
 index 103b18e..6466fa6 100644
 --- a/host/gl/glestranslator/egl/CMakeLists.txt

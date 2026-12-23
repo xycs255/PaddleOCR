@@ -68,6 +68,10 @@ interface Host {
   fun openDevSettings()
   fun screenshot(view: android.view.View?)
   fun setLandscape(on: Boolean?)
+  /** 这台手机开不了画中画小窗的原因；null = 可以 */
+  fun pipBlocked(): String?
+  /** 缩成画中画小窗，画面 w×h；没开成返回 false */
+  fun enterPip(w: Int, h: Int): Boolean
 }
 
 /**
@@ -101,6 +105,9 @@ object AppState {
 
   /** 开机中页的「开好后自动进入画面」开关：null = 用这台自己的设置（c.autoEnter），只管这一次开机 */
   var autoEnterOnce by mutableStateOf<Boolean?>(null)
+
+  /** 现在缩成画中画小窗了（VmActivity 里改）：画面页只留画面 */
+  var inPip by mutableStateOf(false)
 
   /** 底部导航的四页：显示导航条，返回键回首页 */
   val tabs: Set<Route> = setOf(Route.Home, Route.Library, Route.Lab, Route.AppSettings)

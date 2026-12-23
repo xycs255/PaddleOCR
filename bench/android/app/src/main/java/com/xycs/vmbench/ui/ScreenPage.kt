@@ -58,7 +58,9 @@ import kotlinx.coroutines.delay
 // - 系统栏（状态栏 + 导航栏 / 手势条）整个藏掉，从边上滑一下才临时露出；画面铺在整块屏幕上，包括刘海和手势条下面。
 // - 画面是一个 VmScreen（SurfaceView），自己在 onMeasure 里按客户机的宽高比取最大尺寸（客户机尺寸 = 手机屏幕等比缩小时正好铺满，
 //   不拉伸；预设分辨率在这台手机上会留黑边但也不失真）。触摸按这个视图归一化，所以映射是精确的。
-// - 旋转手机不重建 Activity（manifest 的 configChanges），也不重建 SurfaceView：画面只有这一处，客户机始终是竖屏，横屏时居中、两边黑。
+// - 旋转手机不重建 Activity（manifest 的 configChanges），也不重建 SurfaceView：画面只有这一处。只是把手机横过来，虚拟机还是竖屏、
+//   居中、两边黑；工具里点「横屏」才让虚拟机跟着转（RotationFollower），离开这一页自动转回竖屏，缩略图就一直是正的。
+// - 缩成画中画小窗时只留画面（AppState.inPip）。
 // - 画面页上唯一常驻的东西是右边缘一个半透明小把手（EdgeRail），点开才是按键条；「工具」面板盖在画面上，里面的东西都放在安全区里。
 // - 性能：页面根和装 SurfaceView 的那一块不读 AppState.tick、也不读任何会变的状态；工具面板开关、边上小条开关都是 remember 的
 //   MutableState，只在各自的叶子组合里读。
@@ -107,6 +109,9 @@ fun VmScreenRoute(c: VmConfig) {
         w.decorView.viewTreeObserver.removeOnWindowFocusChangeListener(focus)
       } catch (_: Exception) {
       }
+      // 离开画面就没有帧了：录屏先停并保存；虚拟机转回竖屏（本来就是竖的什么也不做）
+      VmRecorder.stopActive("离开了画面")
+      engine.rotation.set(c.id, false, null)
       // 先还方向再还系统栏：方向变化和栏的 insets 变化别挤在同一帧
       AppState.host.setLandscape(null)
       ic.systemBarsBehavior = oldBehavior
@@ -123,6 +128,14 @@ fun VmScreenRoute(c: VmConfig) {
     return
   }
   RunningGuard(c)
+  RotationFollower { liveScreen?.get() }  // 这时 surface 可能还没建好，不能用 liveView
+  LaunchedEffect(Unit) {
+    if (pipPending) {
+      pipPending = false
+      delay(500)  // 等画面接上，不然缩小动画是黑的
+      enterPipNow()
+    }
+  }
   val r = engine.screenSize(c)
   val exit = { AppState.back() }
   val openTools = {
@@ -141,14 +154,22 @@ fun VmScreenRoute(c: VmConfig) {
     ) {
       AndroidView(factory = { VmScreen(it, r[0], r[1], true).also { v -> liveScreen = WeakReference(v) } })
     }
-    EdgeRail(
-      rail, exit, openTools, landscape,
-      Modifier.align(Alignment.CenterEnd)
-        // 竖屏下往里缩出右边的返回手势区，横屏避开刘海和手势条
-        .windowInsetsPadding(safe.union(WindowInsets.systemGestures).only(WindowInsetsSides.End + WindowInsetsSides.Vertical)),
-    )
-    ToolsSheetHost(c, sheet, landscape)
+    ScreenOverlays {
+      EdgeRail(
+        rail, exit, openTools, landscape,
+        Modifier.align(Alignment.CenterEnd)
+          // 竖屏下往里缩出右边的返回手势区，横屏避开刘海和手势条
+          .windowInsetsPadding(safe.union(WindowInsets.systemGestures).only(WindowInsetsSides.End + WindowInsetsSides.Vertical)),
+      )
+      ToolsSheetHost(c, sheet, landscape)
+    }
   }
+}
+
+/** 盖在画面上的东西：小窗里收不到触摸，全都不画 */
+@Composable
+private fun ScreenOverlays(content: @Composable () -> Unit) {
+  if (!AppState.inPip) content()
 }
 
 /** 虚拟机停了就回详情。读 tick 的只有这个叶子，页面根不读 */
@@ -188,7 +209,9 @@ private fun EdgeRail(open: MutableState<Boolean>, onExit: () -> Unit, onTools: (
       modifier.offset(y = if (landscape) 0.dp else (-150).dp).size(36.dp, 72.dp).tap({ open.value = true }, true, Role.Button).semantics { contentDescription = "展开按键条" },
       contentAlignment = Alignment.CenterEnd,
     ) {
-      Box(Modifier.padding(end = 3.dp).size(5.dp, 48.dp).clip(RoundedCornerShape(3.dp)).background(Color.White.copy(alpha = 0.55f)))
+      Box(Modifier.padding(end = 3.dp).size(5.dp, 48.dp).clip(RoundedCornerShape(3.dp)).background(
+        if (ScreenRec.state == VmRecorder.IDLE) Color.White.copy(alpha = 0.55f) else p.danger,  // 录屏时小把手是红的
+      ))
     }
     return
   }

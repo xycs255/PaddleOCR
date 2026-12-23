@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
-import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -13,8 +12,6 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.view.KeyEvent
-import android.view.PixelCopy
-import android.view.SurfaceView
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -301,35 +298,31 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     }
   }
 
-  /** 截虚拟机画面（PixelCopy 读 SurfaceView），存到相册的 Pictures/虚拟安卓 */
-  override fun screenshot(view: android.view.View?) {
-    val sv = view as? SurfaceView
-    if (sv == null || sv.width == 0 || Build.VERSION.SDK_INT < 24) {
-      toast("现在截不了：先进入画面")
-      return
+  override fun screenshot(view: android.view.View?) = Shots.take(this, view, ::toast)
+
+  override fun pipBlocked(): String? = when {
+    Build.VERSION.SDK_INT < 26 -> "安卓 8 以下没有画中画"
+    !packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE) -> "这台手机的系统没有画中画"
+    else -> null
+  }
+
+  override fun enterPip(w: Int, h: Int): Boolean {
+    if (Build.VERSION.SDK_INT < 26 || pipBlocked() != null) return false
+    val r = GuestGeometry.pipRatio(w, h)
+    val b = android.app.PictureInPictureParams.Builder().setAspectRatio(android.util.Rational(r[0], r[1]))
+    val from = android.graphics.Rect()
+    if (liveView()?.getGlobalVisibleRect(from) == true) b.setSourceRectHint(from)  // 缩小动画从画面那块开始
+    return try {
+      enterPictureInPictureMode(b.build())
+    } catch (e: RuntimeException) {  // 已经不在前台、比例不收
+      false
     }
-    val bmp = Bitmap.createBitmap(sv.width, sv.height, Bitmap.Config.ARGB_8888)
-    PixelCopy.request(sv, bmp, { r ->
-      if (r != PixelCopy.SUCCESS) {
-        toast("截图失败（$r）")
-        return@request
-      }
-      Thread {
-        try {
-          val name = "vm-" + java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.ROOT).format(java.util.Date()) + ".png"
-          val v = android.content.ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, name)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-            if (Build.VERSION.SDK_INT >= 29) put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/虚拟安卓")
-          }
-          val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v) ?: throw Exception("相册不让写")
-          contentResolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
-          runOnUiThread { toast("已存到相册：Pictures/虚拟安卓/$name") }
-        } catch (e: Exception) {
-          runOnUiThread { toast("截图保存失败：${e.message}") }
-        }
-      }.start()
-    }, Handler(Looper.getMainLooper()))
+  }
+
+  @androidx.annotation.RequiresApi(26)
+  override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
+    super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+    AppState.inPip = isInPictureInPictureMode
   }
 
   override fun setLandscape(on: Boolean?) {

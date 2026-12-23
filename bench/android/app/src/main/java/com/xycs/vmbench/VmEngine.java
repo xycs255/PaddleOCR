@@ -148,6 +148,8 @@ public final class VmEngine {
   private volatile boolean jobCancel;
   /** 在虚拟机里跑脚本拿结果（发文件、取文件、装 APK……） */
   public final GuestShell guest;
+  /** 虚拟机的横竖屏 */
+  public final GuestRotation rotation;
 
   public volatile boolean importing, ksuBusy, perfBusy, benchBusy, m1Busy;
   /** 「GPU 直通 G0 探路」在跑着（不开虚拟机，只读手机 GPU 驱动） */
@@ -202,6 +204,28 @@ public final class VmEngine {
         return vm;
       }
     });
+    rotation = new GuestRotation(new GuestRotation.Guest() {
+      @Override
+      public Object session() {
+        return vm;
+      }
+
+      @Override
+      public GuestShell.Res run(String script, long timeoutMs) throws IOException {
+        return guest.run(script, timeoutMs);
+      }
+    }, new GuestRotation.Marks() {
+      @Override
+      public String get(String vm) {
+        return store.prefs().getString("land." + vm, null);
+      }
+
+      @Override
+      @android.annotation.SuppressLint("ApplySharedPref")  // 要赶在命令发出去之前落盘
+      public void put(String vm, String was) {
+        store.prefs().edit().putString("land." + vm, was).commit();
+      }
+    }, this::changed);
     // App 被杀时「两种模式对比」可能做到一半：运行模式选项还停在对比换过去的那个，这里还原
     PerfCompare.Plan left = loadPlan();
     if (left != null) {
@@ -1478,6 +1502,7 @@ public final class VmEngine {
           c.save();
           setStatus("运行中", OK);
           send(probeCmd());
+          rotation.onBooted(c.id);
           // 通知在这里发，不靠界面：App 从最近任务划掉以后界面监听就没了
           VmService.update(ctx);
           if (store.prefs().getBoolean("notifyBoot", true)) VmService.notifyBooted(ctx, c);
@@ -1841,7 +1866,7 @@ public final class VmEngine {
     }
     stopping = true;
     setStatus("正在关机……", WORK);
-    send(smoothInterrupt() + "su 0 reboot -p");
+    send(smoothInterrupt() + rotation.beforePowerOff() + "su 0 reboot -p");
     Process p = vm;
     ui.postDelayed(() -> {
       if (vm != null && vm == p) {
@@ -1866,7 +1891,7 @@ public final class VmEngine {
       setStatus("重启中……", WORK);
       remodeOnReboot = true;  // 重启也重新读「运行模式」选项（和附加内核参数一样），不只是两种模式对比那一次
       rebootReqAt = SystemClock.elapsedRealtime();
-      send(smoothInterrupt() + "su 0 reboot");
+      send(smoothInterrupt() + rotation.beforePowerOff() + "su 0 reboot");
       // 控制台卡住或安卓不响应：和关机一样有个兜底，停掉再开（正常重启时循环接手后会把 rebootReqAt 清 0、vm 也换了）
       Process p = vm;
       long at = rebootReqAt;
@@ -2723,6 +2748,14 @@ public final class VmEngine {
     }
     if (rebootReqAt != 0 && SystemClock.elapsedRealtime() - rebootReqAt < 90000) {
       toast("虚拟机正在重启，等它开完机再测");
+      return;
+    }
+    if (rotation.landscape() || rotation.busy()) {  // 合成的手指按竖屏的坐标滑
+      toast("横屏时测不了流畅度：先切回竖屏");
+      return;
+    }
+    if (VmRecorder.active()) {
+      toast("正在录屏，会拖慢画面：停了再测");
       return;
     }
     if (!VmGfx.hasSurface()) {

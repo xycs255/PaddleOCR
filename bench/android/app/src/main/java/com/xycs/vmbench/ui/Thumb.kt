@@ -89,6 +89,7 @@ fun PhoneThumb(
       live -> AndroidView(
         factory = { ctx ->
           VmScreen(ctx, r[0], r[1]).apply {
+            liveScreen = java.lang.ref.WeakReference(this)
             setOnTouchListener { v, e ->
               if (e.action == MotionEvent.ACTION_UP) v.performClick()
               true

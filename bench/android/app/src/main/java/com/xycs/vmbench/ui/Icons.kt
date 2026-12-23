@@ -108,6 +108,8 @@ object Ic {
   val Mic = icon("M12 3a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z", "M5 11a7 7 0 0 0 14 0M12 18v3")
   val Image = icon("M4 5h16v14H4z", circle(9f, 10f, 1.8f), "M20 16l-5-5-8 8")
   val Minimize = icon("M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7")
+  /** 画中画：大框里一个小框 */
+  val Window = icon("M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z", "M12 12h6v4h-6z")
   val Pause = icon("M8 5v14M16 5v14")
   val Up = icon("M6 15l6-6 6 6")
 }
