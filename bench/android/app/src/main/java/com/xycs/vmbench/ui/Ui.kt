@@ -31,6 +31,8 @@ sealed interface Route {
   data class Ksu(val id: String) : Route
   data class Snapshots(val id: String) : Route
   data class Transfer(val id: String) : Route
+  /** 从虚拟机取回文件：看虚拟机里的目录、多选 */
+  data class GuestFiles(val id: String) : Route
   data class Floating(val id: String) : Route
   data class Log(val id: String) : Route
   data class LogFile(val id: String, val path: String) : Route

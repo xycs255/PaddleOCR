@@ -282,7 +282,7 @@ public final class VmEngine {
     }, 200);
   }
 
-  private void toast(String msg) {
+  void toast(String msg) {
     ui.post(() -> {
       for (Listener l : listeners) l.onToast(msg);
     });
@@ -1163,7 +1163,6 @@ public final class VmEngine {
       boolean again = restartPending;
       restartPending = false;
       shuttingDown = false;
-      if (importing) importDone("导入 APK：虚拟机已停止，没装完");
       if (ksuBusy) ksuDone("KSU：虚拟机已停止");
       if (!perfHostRunning) perfBusy = false;  // 只测手机的那个进程和虚拟机无关，别因为虚拟机退出就放开互斥（会同时起第二个测速互相污染）
       if (sceneBusy) {
@@ -1680,7 +1679,6 @@ public final class VmEngine {
         writeLog(l);
         checkStage(c, line, s);
         checkProbe(line);
-        if (importing) checkImport(line);
         if (ksuBusy) checkKsu(line);
         if (perfBusy) checkPerf(line);
         // SELinux 的 avc 拒绝（permissive 下只是记录）刷屏太多，界面上不显示，日志文件里有
@@ -2021,7 +2019,7 @@ public final class VmEngine {
         return;
       }
       if (!sceneBusy || sceneSeq.get() != seq) return;
-      // 一行发完（挂载的判断和导入 APK、测速一样用 MOUNT_SHARE）；这一行的回显在脚本开始跑之前就打完了，不会混进现场
+      // 一行发完（挂载的判断和测速一样用 MOUNT_SHARE）；这一行的回显在脚本开始跑之前就打完了，不会混进现场
       send("su 0 sh -c '" + MOUNT_SHARE + "sh /mnt/vmshare/" + SCENE_ASSET + "'");
       ui.postDelayed(() -> {
         if (sceneBusy && sceneSeq.get() == seq) {
@@ -2169,85 +2167,11 @@ public final class VmEngine {
     return d;
   }
 
-  // ---- 导入 APK ----
+  // ---- 装 APK ----
 
-  private static final String IMPORT_NAME = "import.apk";
-  private static final String IMPORT_MARK = "==导入结束==";
-  private volatile int importSeq;
-  private volatile Runnable importAfter;
-
+  /** 装一个 APK 或拆分包（实现在 Transfers.kt，走 GuestShell）；装上了回界面线程调 after。{@link #importing} 从头到尾为 true */
   public void importApk(Uri uri, Runnable after) {
-    if (!booted()) {
-      toast("等安卓启动完成再导入");
-      return;
-    }
-    if (importing || sceneBusy || smoothBusy) {
-      toast(importing ? "上一个还在安装" : smoothBusy ? "正在测流畅度，等它结束" : "正在抓 Settings 崩溃现场，等它结束");
-      return;
-    }
-    String name = displayName(uri);
-    importing = true;
-    importAfter = after;
-    changed();
-    new Thread(() -> {
-      File dst = new File(shareDir(), IMPORT_NAME);
-      long n = 0;
-      byte[] head = new byte[4];
-      try (InputStream in = ctx.getContentResolver().openInputStream(uri); OutputStream o = new FileOutputStream(dst)) {
-        if (in == null) throw new IOException("读不到文件");
-        byte[] buf = new byte[1 << 16];
-        int r;
-        while ((r = in.read(buf)) > 0) {
-          if (n < 4) System.arraycopy(buf, 0, head, (int) n, (int) Math.min(4 - n, r));
-          o.write(buf, 0, r);
-          n += r;
-        }
-      } catch (Exception e) {
-        dst.delete();
-        importDone("导入失败：拷贝文件出错（" + e.getMessage() + "）");
-        return;
-      }
-      // APK 就是 zip（PK\3\4）；.xapk/.apks 这类拆分包也是 zip，但 pm install 装不了
-      if (head[0] != 'P' || head[1] != 'K') {
-        dst.delete();
-        importDone("导入失败：「" + name + "」不是 APK");
-        return;
-      }
-      dst.setReadable(true, false);
-      post(String.format(Locale.ROOT, "导入 APK：%s（%.1f MB），在虚拟机里安装……", name, n / 1048576.0));
-      send("su 0 sh -c '" + MOUNT_SHARE + "pm install -r /mnt/vmshare/" + IMPORT_NAME + "; rm -f /mnt/vmshare/" + IMPORT_NAME
-          + "'; echo ==导入$(echo 结束)==");
-      int seq = importSeq;
-      ui.postDelayed(() -> {
-        if (importing && importSeq == seq) importDone("导入：3 分钟没等到结果，看日志里 pm install 的输出");
-      }, 180000);
-    }, "import-apk").start();
-  }
-
-  private void checkImport(String line) {
-    String l = line.trim();
-    if (l.startsWith("Success")) {
-      Runnable a = importAfter;
-      importDone("导入 APK：安装成功");
-      if (a != null) ui.post(a);
-    } else if (l.contains("Can't find service: package")) {
-      importDone("导入 APK：虚拟机里的系统服务还没起来，等开机完成再试");
-    } else if (l.startsWith("Failure") || l.startsWith("Error:") || l.contains("Exception occurred")) {
-      importDone("导入 APK：安装失败（" + l + "）");
-    } else if (l.contains(IMPORT_MARK) && !l.contains("$(echo")) {
-      importDone("导入 APK：结束，没看到 pm install 的结果，看日志");
-    }
-  }
-
-  private void importDone(String msg) {
-    if (!importing) return;
-    importing = false;
-    importAfter = null;
-    importSeq++;
-    post(msg);
-    writeLog(msg);
-    toast(msg);
-    changed();
+    Transfers.install(this, java.util.Collections.singletonList(uri), after);
   }
 
   // ---- KernelSU（LKM 模式）----

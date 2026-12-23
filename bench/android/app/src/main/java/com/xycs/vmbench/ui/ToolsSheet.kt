@@ -114,7 +114,7 @@ private fun ToolsSheet(c: VmConfig, landscape: Boolean, close: () -> Unit) {
         VmSound.setMuted(muted.value)
       })
       add(ToolItem(Ic.Download, "装 APK") { close(); importApk() })
-      add(ToolItem(Ic.Document, "发文件") { close(); sendFileToVm() })
+      add(ToolItem(Ic.Document, "传文件") { close(); AppState.go(Route.Transfer(c.id)) })
       add(ToolItem(Ic.Clipboard, "剪贴板", null))
       add(ToolItem(Ic.SnapshotArrow, "快照") { AppState.host.toast("快照要关机后才能拍：关机后在详情页点「快照」") })
       if (showSmooth) add(ToolItem(Ic.Gauge, "测流畅度", SMOOTH))

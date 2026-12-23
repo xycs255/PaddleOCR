@@ -394,7 +394,7 @@ private fun DetailQuick(c: VmConfig) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
       DetailQuickTile(Ic.Apk, if (engine.importing) "安装中…" else "装 APK", { importApk() }, Modifier.weight(1f))
       DetailQuickTile(Ic.Camera, "截图", { screenshot() }, Modifier.weight(1f))
-      DetailQuickTile(Ic.Document, "发文件", { sendFileToVm() }, Modifier.weight(1f))
+      DetailQuickTile(Ic.Document, "传文件", { AppState.go(Route.Transfer(c.id)) }, Modifier.weight(1f))
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
       DetailQuickTile(Ic.Terminal, "终端", { AppState.go(Route.Log(c.id)) }, Modifier.weight(1f))

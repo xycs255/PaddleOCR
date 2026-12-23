@@ -137,34 +137,24 @@ var liveScreen: WeakReference<SurfaceView>? = null
 
 fun screenshot() = AppState.host.screenshot(liveScreen?.get())
 
-/** 手机上选一个文件放进虚拟机的 Download（经共享目录 /mnt/vmshare） */
+/** 手机上选文件（可以多选）放进虚拟机的 Download；同名的不覆盖 */
 fun sendFileToVm() {
-  if (!engine.booted()) {
-    AppState.host.toast("等安卓启动完成")
-    return
-  }
-  AppState.host.pick(arrayOf("*/*")) { uri ->
-    val name = engine.displayName(uri).replace(Regex("[^\\w.\\-\\u4e00-\\u9fa5]"), "_")
-    engine.runJob("拷文件", {
-      val f = File(engine.shareDir(), name)
-      store.ctx.contentResolver.openInputStream(uri).use { i -> f.outputStream().use { o -> i!!.copyTo(o) } }
-      f.setReadable(true, false)
-    }) {
-      engine.send("su 0 sh -c 'mkdir -p /mnt/vmshare; grep -q \" /mnt/vmshare hostfs \" /proc/mounts || mount -t hostfs none /mnt/vmshare; " +
-        "cp \"/mnt/vmshare/$name\" /sdcard/Download/ && rm -f \"/mnt/vmshare/$name\" && echo 已放进 Download：$name'")
-      AppState.host.toast("已放进虚拟机的 Download：$name")
-    }
-  }
+  if (refuseGuest()) return
+  AppState.host.pickMany(arrayOf("*/*")) { uris -> Transfers.send(engine, uris) }
 }
 
+/** 装 APK：可以多选，也认 .apks / .xapk / .apkm。类型不限：文件管理器给拆分包报的类型五花八门，按内容认 */
 fun importApk() {
-  if (!engine.booted()) {
-    AppState.host.toast("等安卓启动完成再导入")
-    return
-  }
-  AppState.host.pick(arrayOf("application/vnd.android.package-archive", "application/octet-stream")) { uri ->
-    engine.importApk(uri, null)
-  }
+  if (engine.importing) return AppState.host.toast("上一个还在安装")
+  if (refuseGuest()) return
+  AppState.host.pickMany(arrayOf("*/*")) { uris -> Transfers.install(engine, uris, null) }
+}
+
+/** 现在不能往虚拟机里送东西就提示原因并返回 true */
+fun refuseGuest(): Boolean {
+  val why = engine.guestBusy() ?: return false
+  AppState.host.toast(why)
+  return true
 }
 
 fun typeText() {
