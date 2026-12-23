@@ -236,17 +236,25 @@ private fun StatusStat(label: String, text: String, tone: Tone, modifier: Modifi
 private fun confirmDeleteGsi(entry: GsiEntry, done: () -> Unit) {
   val id = entry.id
   val title = entry.title
-  if (engine.running()) {
-    AppState.host.toast("先关机再删除")
-    return
+  fun refuse(): Boolean {
+    // 复制、恢复快照、导入备份做到一半时可能正要用它
+    val why = when {
+      engine.running() || engine.busy -> "先关机再删除"
+      engine.job != null -> "正在${engine.job}，等它做完再删"
+      else -> return false
+    }
+    AppState.host.toast(why)
+    return true
   }
+  if (refuse()) return
   val n = entry.users
   AppState.confirm("删除「$title」？",
-    (if (n > 0) "有 $n 台虚拟手机在用它，删了它们就开不了机（可以在设置里换一个系统）。" else "没有虚拟手机在用它。") +
+    (if (n > 0) "有 $n 台虚拟手机在用它，删了它们就开不了机。重新导入同一个系统能接着用，数据还在。" else "没有虚拟手机在用它。") +
       if (entry.snaps > 0) "还有 ${entry.snaps} 份快照用它：删了以后要重新导入同一个系统才能恢复。" else "",
     "删除", danger = true) {
+    if (refuse()) return@confirm
     Thread({
-      store.gsis().firstOrNull { it.id() == id }?.delete()
+      store.deleteGsi(id)
       android.os.Handler(android.os.Looper.getMainLooper()).post {
         AppState.refresh()
         done()
@@ -283,7 +291,7 @@ internal fun redownloadImageConfirm(bytes: Long) {
       "重新下载", onYes = go,
     )
     // 空间放不下两份：只能先删旧的，说清楚后果
-    bytes > 0 && VmEngine.imageSpace(free + bytes, have) == null -> {
+    bytes > 0 && VmEngine.imageSpace(free + bytes, 0) == null -> {
       if (engine.running() || engine.busy) {
         AppState.host.toast("$short。要先删掉旧的才够，请先关机")
         return

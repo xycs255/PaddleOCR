@@ -150,12 +150,11 @@ final class SnapshotStore {
 
   private static Snap meta(VmStore st, VmConfig c, String name, int fs) {
     Snap s = new Snap();
-    SystemImport g = st.gsiOf(c);
     s.name = name;
     s.created = System.currentTimeMillis();
     s.system = c.system;
     s.systemTitle = st.systemName(c);
-    s.info = g != null ? g.info() : "";
+    s.info = st.infoOf(c);
     s.root = c.root;
     s.len = c.userdata().length();
     s.fs = fs;

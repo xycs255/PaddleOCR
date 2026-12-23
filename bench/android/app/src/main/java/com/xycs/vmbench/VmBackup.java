@@ -88,13 +88,14 @@ final class VmBackup {
     } else {
       String why = SnapshotStore.blocked(c);
       if (why != null) throw new IOException(why);
-      SystemImport g = st.gsiOf(c);
-      info = g != null ? g.info() : "";
+      info = st.infoOf(c);
     }
     boolean gsi = system.startsWith("gsi");
     if (gsi && info.isEmpty()) throw new IOException("它用的导入系统已经删了，导出来也没法恢复；先重新导入那个系统");
     File ud = new File(src, "userdata.img"), ib = new File(src, BOOT);
     if (SparseFiles.ext4State(ud) < 0) throw new IOException("还没开过机，没有东西可以导出");
+    if (ib.length() > BootLoader.INIT_BOOT_BYTES)
+      throw new IOException("这台的 init_boot 太大，备份装不下；先到 Root 页修补一次或还原原版，再导出");
     ZipOutputStream z = new ZipOutputStream(new BufferedOutputStream(raw, 1 << 18));
     z.setLevel(Deflater.BEST_SPEED);
     try {
@@ -185,7 +186,7 @@ final class VmBackup {
       return;
     }
     File f = new File(dst, "userdata.img");
-    SystemImport.writeSparse(in, f);
+    SystemImport.writeSparse(in, f, h.dataLen);
     if (f.length() != h.dataLen) throw new IOException("备份里 /data 的大小对不上");
     if (SparseFiles.ext4State(f) < 0) throw new IOException("备份里的 /data 不是 ext4");
     SparseFiles.syncFile(f);

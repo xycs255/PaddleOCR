@@ -304,14 +304,32 @@ private fun importInitBoot(c: VmConfig) {
   AppState.host.pick(arrayOf("*/*")) { uri ->
     if (refuseModify(c)) return@pick
     engine.runJob("导入 init_boot", {
-      val b = store.ctx.contentResolver.openInputStream(uri).use { it!!.readBytes() }
+      val max = BootLoader.INIT_BOOT_BYTES
+      val b = store.ctx.contentResolver.openInputStream(uri).use { x ->
+        // 边读边数：选成几个 GB 的文件时不能整个读进内存
+        val o = java.io.ByteArrayOutputStream()
+        val t = ByteArray(1 shl 16)
+        while (true) {
+          val n = x!!.read(t)
+          if (n < 0) break
+          o.write(t, 0, n)
+          if (o.size() > max) throw Exception("这个文件超过 ${max shr 20} MB，不像 init_boot（一般是 8 MB），是不是选成了 boot.img")
+        }
+        o.toByteArray()
+      }
       if (b.size < 4096 || String(b, 0, 8, Charsets.ISO_8859_1) != "ANDROID!") throw Exception("不是安卓 boot 镜像")
       val ib = BootLoader.initBoot(c.dir)
       val tmp = File(c.dir, "init_boot.img.tmp")
       java.io.RandomAccessFile(tmp, "rw").use { f ->
         f.setLength(0)
         f.write(b)
-        f.setLength(maxOf(b.size.toLong(), 32L shl 20))
+        f.setLength(max)
+      }
+      try {
+        BootLoader.cpioEntries(BootLoader.unpackRamdisk(BootLoader.ramdisk(tmp)))
+      } catch (e: Throwable) {
+        tmp.delete()
+        throw Exception("这个 init_boot 是坏的，没有换")
       }
       if (!tmp.renameTo(ib)) throw Exception("换不了文件")
       c.root = BootLoader.patchedFamily(c.dir) ?: VmConfig.ROOT_NONE

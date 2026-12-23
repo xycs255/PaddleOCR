@@ -193,7 +193,7 @@ public final class GuestShell {
           begun = pid.exists();
           if (!begun && ms > startTimeoutMs) {
             // 那一行还在控制台排队：close 会删掉目录，轮到它时找不到 go.sh 就自己结束，不会迟到地执行
-            throw new IOException("虚拟机的控制台没有响应（可能有命令占着前台：去日志页发 Ctrl-C 或重启虚拟机）");
+            throw new IOException("虚拟机的控制台没有响应：刚开机时可能还在做自动诊断，过一会儿再试；一直这样就去日志页发 Ctrl-C");
           }
         }
         if (ms > timeoutMs) {

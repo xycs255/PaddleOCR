@@ -114,6 +114,14 @@ object Setup {
     AppState.go(Route.Preparing)
   }
 
+  /** 新建 / 复制一台。前一台还在排队（等系统下好）时先问：一次只排一台，不能悄悄换掉 */
+  fun beginNew() {
+    if (!pending) return begin(false)
+    AppState.confirm(
+      "不建「$pendingName」了？", "「$pendingName」还没建。一次只能排一台，继续就改成建「${AppState.draft.name}」。", "改建这台",
+    ) { begin(false) }
+  }
+
   /** 只是进「准备」页下载 / 重新下载系统镜像（首页的下载卡、系统库、存储页）：清掉上一次留下的状态，不跳转（调用方自己 go） */
   fun beginDownloadOnly() {
     vmId = null

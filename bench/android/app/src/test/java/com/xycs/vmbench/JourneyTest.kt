@@ -198,6 +198,41 @@ class JourneyTest {
     assertNull(store.prefs().getString("setupPlan", null))
   }
 
+  /** 在后台被系统杀掉、从最近任务回来：onCreate 带着保存的状态，计划也要读回来 */
+  @Test fun planSurvivesProcessDeathWithSavedState() {
+    val c = open()
+    AppState.draft.reset(store)
+    AppState.draft.name = "测试一号"
+    net().hangAfter = 1000
+    Setup.begin(true)
+    val b = android.os.Bundle()
+    c.saveInstanceState(b)
+    engine.pauseDownload()
+    until("暂停") { !engine.downloading }
+    reset()
+    Setup.javaClass.getDeclaredField("plan${'$'}delegate").apply { isAccessible = true }.get(Setup)
+      .let { @Suppress("UNCHECKED_CAST") (it as androidx.compose.runtime.MutableState<String?>).value = null }
+    assertFalse(Setup.pending)
+    opened += Robolectric.buildActivity(VmActivity::class.java).setup(b)
+    assertTrue(Setup.pending)
+    assertEquals("测试一号", Setup.pendingName)
+    // 还排着一台时再新建：先问，不能悄悄换掉
+    AppState.draft.name = "第二台"
+    Setup.beginNew()
+    assertTrue(AppState.dialog!!.title.contains("测试一号"))
+    assertEquals("测试一号", Setup.pendingName)
+  }
+
+  /** 重开 App 会杀掉主进程：有活在做时，哪条路来的都要挡住 */
+  @Test fun relaunchIsRefusedWhileSomethingIsBeingDone() {
+    val c = open()
+    engine.importingSys = true
+    c.get().relaunch("vm1")
+    idle(1200)
+    assertNull(shadowOf(c.get()).nextStartedActivity)
+    engine.importingSys = false
+  }
+
   private fun assertNotEquals(r: Route) = assertTrue("停在 $r", AppState.top != r)
 
   @Test fun resumeRefusesWhenTheSourceIsGone() {

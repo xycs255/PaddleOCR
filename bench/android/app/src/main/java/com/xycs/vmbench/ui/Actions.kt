@@ -316,7 +316,10 @@ fun factoryResetConfirm(c: VmConfig) {
 
 /** 换系统（先确认，会清空 /data）：want = VmConfig.STOCK 或 VmConfig.gsi(id)；换完回调 onDone */
 fun switchSystemConfirm(c: VmConfig, want: String, onDone: () -> Unit = {}) {
-  if (want == c.system) return
+  if (want == c.system) {  // 重新导入了原来那个系统，已经自动接上
+    onDone()
+    return
+  }
   if (refuseModify(c)) return
   AppState.confirm("换系统？", "要清空这台的 /data（装的 App 和数据都没了）。" + snapWords(c) { n, _ -> "$n 份快照不删，恢复时系统会一起换回去。" }, "清空并换", danger = true) {
     if (refuseModify(c)) return@confirm

@@ -109,7 +109,7 @@ public class EngineRotationTest {
 
     e.shutdown();
     for (int i = 0; i < 200 && !console.toString("UTF-8").contains("reboot"); i++) Thread.sleep(10);
-    assertEquals("cmd window user-rotation lock 0; cmd window fixed-to-user-rotation default; su 0 reboot -p\n", console.toString("UTF-8"));
+    assertEquals("timeout 3 cmd window user-rotation lock 0; timeout 3 cmd window fixed-to-user-rotation default; su 0 reboot -p\n", console.toString("UTF-8"));
     assertFalse(e.rotation.landscape());
 
     // 下次开机完成：还记着，再转一次，成功才忘掉

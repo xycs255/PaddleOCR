@@ -47,4 +47,31 @@ public class BootLoaderPatchTest {
     String out = System.getenv("KSU_PATCH_OUT");
     if (out != null) Files.write(new File(out).toPath(), img);
   }
+
+  /** 坏的 init_boot（备份里来的、自己选错的）：认成没修补，不能抛别的异常，也不能死循环 */
+  @Test(timeout = 60_000)
+  public void brokenImageNeverCrashes() throws Exception {
+    byte[] stock = read("src/uml/assets/init_boot.img");
+    File dir = Files.createTempDirectory("initboot").toFile();
+    java.util.Random r = new java.util.Random(1);
+    for (int i = 0; i < 2000; i++) {
+      byte[] b = stock.clone();
+      b[4096 + r.nextInt(112)] = (byte) r.nextInt(256);
+      Files.write(BootLoader.initBoot(dir).toPath(), b);
+      BootLoader.patchedFamily(dir);
+    }
+    // 大小写成负数：以前指针往回走，原地打转
+    StringBuilder h = new StringBuilder("070701");
+    for (int i = 0; i < 13; i++) h.append(i == 6 ? "ffffff8c" : i == 11 ? "00000002" : "00000000");
+    byte[] evil = java.util.Arrays.copyOf(h.append("a").toString().getBytes("US-ASCII"), 400);
+    for (int k = 0; k < 2; k++) {
+      try {
+        if (k == 0) BootLoader.cpioFile(evil, "x");
+        else BootLoader.cpioEntries(evil);
+        org.junit.Assert.fail("要拒绝");
+      } catch (java.io.IOException e) {
+        assertTrue(e.getMessage(), e.getMessage().contains("cpio"));
+      }
+    }
+  }
 }

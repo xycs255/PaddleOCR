@@ -987,6 +987,7 @@ public final class VmEngine {
           VmService.progress(ctx);
         }, seekIn == null ? null : seekIn.getChannel());
         post("导入系统完成：" + line);
+        store.relinkGsis();  // 删掉过又导回来的：原来用它的虚拟手机接着用，/data 不动
         importingSys = false;
         changed();
         if (done != null) ui.post(() -> done.done(slot.id()));
@@ -1112,6 +1113,7 @@ public final class VmEngine {
     jobDone = done;
     jobAll = all;
     changed();
+    VmService.progress(ctx);
   }
 
   public void cancelJob() {
@@ -1258,18 +1260,23 @@ public final class VmEngine {
         toast("「" + c.name + "」" + status);
         VmService.notifyStopped(ctx, c, status);
       }
-      VmService.update(ctx);
+      String next = startNext;
+      // 马上要接着开下一台：前台服务留着别停。停了再请求时 App 可能已经在后台，安卓 12 起会被拒绝
+      if (next == null && !again) VmService.update(ctx);
       changed();
       // 虚拟机自己退出的（开机失败，或者开完机后才崩）：存一份诊断摘要进「历史」。这里已经在后台线程；
       // 要在下面重新开机之前做完（重新开机会清空 last.log）
       if (!stopping || failed) saveBootDigest(c);
       ui.post(this::swapImage);  // 新镜像下好了在等关机：要排在下面重新开机之前
-      String next = startNext;
       if (next != null) ui.post(() -> {
         startNext = null;
         startNextVm(next);
+        VmService.update(ctx);  // 没开成（被挡下、要重开 App）时在这里停掉
       });
-      else if (again) ui.post(() -> start(c));
+      else if (again) ui.post(() -> {
+        start(c);
+        VmService.update(ctx);
+      });
     }, "vm").start();
   }
 

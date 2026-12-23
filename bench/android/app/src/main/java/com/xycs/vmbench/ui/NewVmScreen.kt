@@ -371,7 +371,7 @@ private fun CreateBar() {
         if (src != null) "复制并开机" else "创建并开机",
         {
           if (d.name.isBlank()) d.name = store.freeName("虚拟手机")
-          Setup.begin(false)
+          Setup.beginNew()
         },
         Modifier.fillMaxWidth(), icon = Ic.Play, enabled = enabled,
       )

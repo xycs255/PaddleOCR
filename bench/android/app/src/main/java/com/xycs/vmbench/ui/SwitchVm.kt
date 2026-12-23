@@ -42,8 +42,8 @@ fun switchVmConfirm(other: VmConfig, c: VmConfig, onYes: () -> Unit = {}) {
 
 /** 重开 App 会把正在导入的系统打断、白做：拦下来 */
 fun relaunchBlocked(): Boolean {
-  if (!engine.importingSys) return false
-  AppState.host.toast("开这台要重开 App，正在导入系统，等它做完")
+  val what = engine.job ?: if (engine.importingSys) "导入系统" else return false
+  AppState.host.toast("这一步要重开 App，正在$what，等它做完再来")
   return true
 }
 

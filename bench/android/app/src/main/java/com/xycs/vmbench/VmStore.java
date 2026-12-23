@@ -62,6 +62,7 @@ public final class VmStore {
     reload();
     cleanUp();
     migrate86();
+    relinkGsis();
     migrateFollow();
   }
 
@@ -189,6 +190,29 @@ public final class VmStore {
     return s.ready() ? s : null;
   }
 
+  /** 这台用的导入系统的说明（INFO）；系统删掉以后也读得到。原版或者没有记录是 "" */
+  String infoOf(VmConfig c) {
+    String id = c.gsiId();
+    return id == null || id.isEmpty() || id.contains("/") ? "" : new SystemImport(new File(gsiRoot, id)).info();
+  }
+
+  /** 删导入的系统：说明（INFO）留着，重新导入同一个时靠它把原来用它的虚拟手机接回来 */
+  void deleteGsi(String id) {
+    File[] fs = new File(gsiRoot, id).listFiles();
+    if (fs != null) for (File f : fs) if (!f.getName().equals("INFO")) deleteTree(f);
+  }
+
+  /** 系统删掉又重新导入（编号变了）的：认出是同一个就指过去，/data 不动 */
+  synchronized void relinkGsis() {
+    for (VmConfig c : vms) {
+      if (!c.isGsi() || gsiOf(c) != null) continue;
+      String s = findSystem(c.system, infoOf(c));
+      if (s == null) continue;
+      c.system = s;
+      c.save();
+    }
+  }
+
   /** 新导入一个用的空位置（g1、g2……，删过的编号不再用，免得还指着它的虚拟手机认错系统） */
   public synchronized SystemImport newGsiSlot() {
     gsiRoot.mkdirs();
@@ -265,6 +289,9 @@ public final class VmStore {
   private void cleanUp() {
     File[] ds = root.listFiles((d, n) -> n.startsWith(NEW) || n.startsWith(DEL));
     if (ds != null) for (File d : ds) deleteTree(d);
+    // 导入系统做到一半的：INFO 最后才写，没有它就是没做完（只剩 INFO 的是删掉的系统，要留）
+    File[] gs = gsiRoot.listFiles();
+    if (gs != null) for (File d : gs) if (!new File(d, "INFO").exists()) deleteTree(d);
     for (VmConfig c : list()) SnapshotStore.recover(c);
   }
 

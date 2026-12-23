@@ -28,8 +28,9 @@ final class PcmPacer {
    *
    * @param queued 已写进 AudioTrack、还没播出去的帧数
    * @param underruns AudioTrack.getUnderrunCount()（拿不到就一直给 0，靠 queued 判断）
+   * @param need 积到多少帧系统才开始出声。比上限大时（蓝牙耳机、安卓 11 及以前）要让它积够，不然永远不出声
    */
-  int onPacket(int frames, long queued, long underruns) {
+  int onPacket(int frames, long queued, long underruns, int need) {
     boolean dry = !primed || underruns != lastUnderruns || queued <= 0;
     lastUnderruns = underruns;
     if (dry) {
@@ -39,7 +40,7 @@ final class PcmPacer {
       silenceFrames += pad;
       return pad;
     }
-    long over = queued + frames - max;
+    long over = queued + frames - Math.max(max, need);
     if (over <= 0) return 0;
     int drop = (int) Math.min(frames, over);
     droppedFrames += drop;

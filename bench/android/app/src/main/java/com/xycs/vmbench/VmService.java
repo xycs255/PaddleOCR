@@ -165,7 +165,7 @@ public class VmService extends Service {
         .setSmallIcon(android.R.drawable.ic_menu_manage)
         .setContentTitle(title)
         .setContentText(vm ? (booted && !closing ? "点这里进入画面" : "点这里回到虚拟手机")
-            : e.downloading && e.dlNote != null ? e.dlNote : "做完会自动消失，点这里看进度")
+            : e.downloading && e.dlNote != null ? e.dlNote : e.downloading ? "做完会自动消失，点这里看进度" : "做完会自动消失，点这里回到 App")
         .setContentIntent(open(x, booted && !closing))
         .setOnlyAlertOnce(true)
         .setOngoing(true);

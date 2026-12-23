@@ -32,7 +32,7 @@ public class VmSoundTest {
   private static final class FakeSink implements VmSound.Sink {
     final int rate, ch;
     final ByteArrayOutputStream out = new ByteArrayOutputStream();
-    int head, underruns, space = Integer.MAX_VALUE, fail;
+    int head, underruns, start, space = Integer.MAX_VALUE, fail;
     float vol = 1f;
     boolean playing, released;
 
@@ -51,6 +51,7 @@ public class VmSoundTest {
 
     @Override public int head() { return head; }
     @Override public int underruns() { return underruns; }
+    @Override public int startFrames() { return start; }
     @Override public void volume(float v) { vol = v; }
     @Override public void play() { playing = true; }
     @Override public void release() { released = true; }
@@ -328,5 +329,22 @@ public class VmSoundTest {
     audio().setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
     f.played(3000, true);
     assertEquals("打完电话，三秒内恢复", 1f, f.volume(), 0);
+  }
+
+  /** 蓝牙耳机、安卓 11 及以前：系统要积够整个缓冲才出声，缓冲可能比积压上限大。要能积够，不然永远没有声音 */
+  @Test public void bigOutputBufferStillStarts() {
+    config(48000, 2);
+    FakeSink s = sinks.get(0);
+    s.start = 48000 / 4;  // 250 毫秒
+    for (int i = 0; i < 100; i++) send(pcm(544, 2, 1), false, i * 11);
+    assertEquals("刚好积够，不多积", s.start, s.frames());
+    // 放着放着换了输出设备，门槛变大、播放头停住
+    s.head = s.frames();
+    s.start = 48000 * VmSound.MAX_MS / 1000;
+    for (int i = 0; i < 100; i++) send(pcm(544, 2, 1), false, i * 11);
+    assertEquals(s.start, s.frames() - s.head);
+    s.start = 48000 / 4;
+    for (int i = 0; i < 100; i++) send(pcm(544, 2, 1), false, i * 11);
+    assertEquals(s.start, s.frames() - s.head);
   }
 }

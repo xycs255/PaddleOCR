@@ -155,6 +155,10 @@ public class VmBackupTest {
       if (n.equals("userdata.simg")) d[16] = 1;
       if (n.equals("userdata.simg")) d[17] = d[18] = d[19] = 0;
       return d;
+    })).contains("对不上"));
+    assertTrue(refused(repack(z, (n, d) -> {
+      if (n.equals("userdata.simg")) d[28 + 7] = 0x7f;  // 第一段的块数
+      return d;
     })).contains("超出"));
     assertTrue(refused(repack(z, (n, d) -> {
       if (n.equals("userdata.simg")) for (int i = 28; i < d.length; i++) if (d[i] == 0x53 && d[i + 1] == (byte) 0xef) d[i] = 0;
@@ -240,5 +244,27 @@ public class VmBackupTest {
       r.setLength(0);
     }
     assertTrue(why(() -> export(null)).contains("还没开过机"));
+  }
+
+  /** 填充段几个字节就能写出几 GB，空间检查和取消都管不到：App 自己不写这种段，见到就拒绝 */
+  @Test public void fillChunksAreRefused() throws Exception {
+    java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(28 + 16).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    b.putInt(0xed26ff3a).putShort((short) 1).putShort((short) 0).putShort((short) 28).putShort((short) 12)
+        .putInt(4096).putInt(StoreFixture.LEN / 4096).putInt(1).putInt(0)
+        .putShort((short) 0xcac2).putShort((short) 0).putInt(StoreFixture.LEN / 4096).putInt(16).putInt(0x01010101);
+    java.io.File out = new java.io.File(StoreFixture.files(), "fill.img");
+    SystemImport.writeSparse(new ByteArrayInputStream(b.array()), out);  // 导入系统照旧认
+    assertEquals(1, StoreFixture.mark(out));
+    java.io.File bad = new java.io.File(StoreFixture.files(), "bad.img");
+    assertTrue(why(() -> SystemImport.writeSparse(new ByteArrayInputStream(b.array()), bad, StoreFixture.LEN)).contains("坏了"));
+    assertEquals(0, bad.length());
+    assertTrue(why(() -> SystemImport.writeSparse(new ByteArrayInputStream(b.array()), bad, 4096)).contains("大小对不上"));
+  }
+
+  @Test public void oversizedInitBootIsRefusedUpFront() throws Exception {
+    try (java.io.RandomAccessFile r = new java.io.RandomAccessFile(BootLoader.initBoot(c.dir), "rw")) {
+      r.setLength(BootLoader.INIT_BOOT_BYTES + 1);
+    }
+    assertTrue(why(() -> export(null)).contains("init_boot 太大"));
   }
 }

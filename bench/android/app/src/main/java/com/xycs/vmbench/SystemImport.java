@@ -344,6 +344,14 @@ final class SystemImport {
   private static final int LP_GEOMETRY_MAGIC = 0x616c4467;
 
   static void writeSparse(InputStream in0, File out) throws IOException {
+    writeSparse(in0, out, -1);
+  }
+
+  /**
+   * want >= 0：读备份里的 /data。大小必须正好是它；不许有填充段（App 自己从不写）——那种段几个字节就能写出几 GB，
+   * 空间检查和取消都挂在读上，管不到。
+   */
+  static void writeSparse(InputStream in0, File out, long want) throws IOException {
     DataInputStream in = new DataInputStream(in0);
     byte[] hb = new byte[28];
     in.readFully(hb);
@@ -358,6 +366,7 @@ final class SystemImport {
     long totalChunks = hdr.getInt() & 0xffffffffL;
     if (major != 1 || fileHdr < 28 || chunkHdr < 12 || blkSz == 0 || blkSz % 4 != 0 || blkSz > (1 << 20))
       throw new IOException("稀疏镜像的文件头不对");
+    if (want >= 0 && totalBlks * blkSz != want) throw new IOException("备份里 /data 的大小对不上");
     skipFully(in, fileHdr - 28);
     byte[] ch = new byte[chunkHdr];
     byte[] buf = new byte[1 << 20];
@@ -388,6 +397,7 @@ final class SystemImport {
             break;
           }
           case CHUNK_FILL: {
+            if (want >= 0) throw new IOException("备份文件坏了或者不完整");
             if (data != 4) throw new IOException("稀疏镜像第 " + c + " 段填充长度不对");
             byte[] v = new byte[4];
             in.readFully(v);

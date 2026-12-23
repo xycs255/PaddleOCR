@@ -332,4 +332,37 @@ public class SnapshotStoreTest {
     assertEquals(VmConfig.gsi(again.id()), VmConfig.load(c.dir).system);
     assertEquals(1, mark(c.userdata()));
   }
+
+  /** 删掉导入的系统、再导入同一个（编号变了）：这台、它的快照都要接得回来，/data 一个字节不动 */
+  @Test public void reimportedSystemIsPickedUpAgain() throws Exception {
+    SystemImport g = gsi(st, "lineage-21.img.xz（ext4，1200 MB）");
+    c.system = VmConfig.gsi(g.id());
+    c.save();
+    st.deleteGsi(g.id());
+    assertNull(st.gsiOf(c));
+    assertEquals(0, st.gsis().size());
+    // 删了以后才拍的快照也要认得
+    SnapshotStore.Snap s = SnapshotStore.take(st, c, "删了以后", null);
+    st = StoreFixture.reopen();  // 重开 App 不能把留下的说明清掉
+    c = st.find(c.id);
+    gsi(st, "别的.img（ext4，900 MB）");
+    st.relinkGsis();
+    assertNull("不是同一个，不能乱接", st.gsiOf(c));
+    SystemImport again = gsi(st, "lineage-21.img（ext4，1200 MB）");
+    byte[] data = all(c.userdata());
+    st.relinkGsis();
+    assertEquals(VmConfig.gsi(again.id()), VmConfig.load(c.dir).system);
+    assertArrayEquals(data, all(c.userdata()));
+    SnapshotStore.restore(st, c, SnapshotStore.list(c).get(0), null, false, null);
+    assertEquals(VmConfig.gsi(again.id()), c.system);
+  }
+
+  @Test public void halfImportedSystemIsCleanedUp() throws Exception {
+    SystemImport half = st.newGsiSlot();
+    put(new java.io.File(half.dir, "system.img.part"), (byte) 1);
+    SystemImport ok = gsi(st, "a.img（ext4，1 MB）");
+    st = StoreFixture.reopen();
+    assertFalse(half.dir.exists());
+    assertTrue(ok.ready());
+  }
 }

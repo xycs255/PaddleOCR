@@ -206,7 +206,7 @@ private fun cloneVmFlow(c: VmConfig) {
       d.reset(store)
       d.cloneFrom = c.id
       d.name = s.trim().take(24).ifBlank { def }
-      Setup.begin(false)
+      Setup.beginNew()
     },
   )
 }

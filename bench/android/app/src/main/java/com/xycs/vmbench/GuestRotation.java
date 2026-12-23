@@ -105,7 +105,8 @@ public final class GuestRotation {
     if (!landscape()) return "";
     land = null;
     changed.run();
-    return "cmd window user-rotation lock 0; cmd window fixed-to-user-rotation default; ";
+    // 有时限：system_server 卡死时 cmd 会一直等，后面的 reboot 就轮不到了
+    return "timeout 3 cmd window user-rotation lock 0; timeout 3 cmd window fixed-to-user-rotation default; ";
   }
 
   private String toLandscape(String vm) {

@@ -46,7 +46,14 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
   private val creator = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
     val cb = createCb
     createCb = null
-    if (uri != null && cb != null) cb(uri)
+    if (uri == null || cb == null) return@registerForActivityResult
+    // 选了一个已有的文件：不碰它。没做成时会删掉目标文件，不能把别人的好备份删了
+    val size = try {
+      contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)?.use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else 0L } ?: 0L
+    } catch (e: Exception) {
+      0L
+    }
+    if (size > 0) AppState.alert("那个文件里已经有东西", "没有动它。请换一个名字或位置再存。") else cb(uri)
   }
   private val notifPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
@@ -62,7 +69,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     AppState.host = this
     AppState.loadTheme(engine.store.prefs().getInt("theme", 0))
     AccentState.load(engine.store.prefs().getInt("accent", 0))
-    if (state == null) Setup.load()
+    Setup.load()  // 被系统杀掉后从最近任务回来时 state 不为空，也要读
     engine.addListener(this)
     if (state == null) startRoute(intent)
     applyKeepOn()
@@ -125,11 +132,10 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
       else -> isSystemInDarkTheme()
     }
     LaunchedEffect(dark) {
-      val c = window.insetsController ?: return@LaunchedEffect
-      if (Build.VERSION.SDK_INT >= 30) {
-        val light = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-          android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-        c.setSystemBarsAppearance(if (dark) 0 else light, light)
+      // 用兼容库：window.insetsController 安卓 11 才有，以前写在版本判断前面，安卓 6–10 一打开就闪退
+      androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).run {
+        isAppearanceLightStatusBars = !dark
+        isAppearanceLightNavigationBars = !dark
       }
     }
     AppTheme(dark) {
@@ -161,6 +167,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     super.onResume()
     front = true
     applyKeepOn()
+    VmService.update(this)  // 在后台没能起来的前台服务，回来时补上
     VmSound.onForeground()
     pendingRelaunch?.let {
       pendingRelaunch = null
@@ -340,7 +347,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
    * bootId 不为空就让那台开机。等虚拟机停好再走，不然失败记录、摘要来不及存。
    */
   override fun relaunch(bootId: String?) {
-    if (relaunching) return
+    if (relaunching || relaunchBlocked()) return
     relaunching = true
     toast("正在重开 App……")
     if (engine.running() || engine.busy) engine.forceStop()
@@ -348,6 +355,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     val t0 = android.os.SystemClock.elapsedRealtime()
     val go = Runnable {
       relaunching = false
+      if (relaunchBlocked()) return@Runnable  // 等的时候又开始了别的活
       // 等的时候切走了：后台不让开界面，回到前台再来一次
       if (front) startActivity(RelaunchActivity.intent(this, android.os.Process.myPid(), bootId))
       else {

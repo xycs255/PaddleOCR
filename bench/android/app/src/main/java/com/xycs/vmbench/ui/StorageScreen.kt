@@ -345,7 +345,11 @@ private fun confirmDeleteAll(busy: Boolean) {
           android.util.Log.w("VmStorage", "delete all failed", e)
         }
         android.os.Handler(android.os.Looper.getMainLooper()).post {
-          if (ok) AppState.reset(Route.Welcome) else AppState.host.toast("没删干净，可以再试一次")
+          if (ok) {
+            Setup.clearPending()
+            engine.cancelDownload()  // 把「已下 N MB」清掉
+            AppState.reset(Route.Welcome)
+          } else AppState.host.toast("没删干净，可以再试一次")
           deletingAll = false
         }
       }, "delete-all").start()

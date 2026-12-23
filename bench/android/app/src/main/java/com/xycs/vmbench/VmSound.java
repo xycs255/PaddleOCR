@@ -252,6 +252,9 @@ public final class VmSound {
 
     int underruns();
 
+    /** 积到多少帧系统才开始出声 */
+    int startFrames();
+
     void volume(float v);
 
     void play();
@@ -385,7 +388,7 @@ public final class VmSound {
       int queued = written - sink.head();  // 两个都会绕回，差是对的
       long silence0 = pace.silenceFrames, dropped0 = pace.droppedFrames;
       int under0 = pace.underrunEvents;
-      int act = pace.onPacket(frames, queued, sink.underruns());
+      int act = pace.onPacket(frames, queued, sink.underruns(), sink.startFrames());
       st.silence += us(pace.silenceFrames - silence0);
       st.dropped += us(pace.droppedFrames - dropped0);
       st.underruns += pace.underrunEvents - under0;
@@ -454,8 +457,15 @@ public final class VmSound {
         t.release();
         throw new IllegalStateException("AudioTrack 没初始化好");
       }
-      // 默认要把整个缓冲（120 毫秒）填满才出声，改成垫够那一小段就开始；安卓 12 以前没有这个方法，就多晚几十毫秒
+      // 默认要把整个缓冲（至少 120 毫秒，蓝牙耳机会更大）填满才出声，改成垫够那一小段就开始。安卓 12 以前没有这个方法：
+      // 把缓冲压到 120 毫秒；压不下去或者中途换了输出设备，由 startFrames 让积压跟着放宽
       if (Build.VERSION.SDK_INT >= 31) t.setStartThresholdInFrames(Math.max(1, rate * CUSHION_MS / 1000));
+      else if (Build.VERSION.SDK_INT >= 24) t.setBufferSizeInFrames(rate * MAX_MS / 1000);
+    }
+
+    /** 每包现查：换输出设备时系统会重建音轨，值会变 */
+    @Override public int startFrames() {
+      return Build.VERSION.SDK_INT >= 31 ? t.getStartThresholdInFrames() : t.getBufferSizeInFrames();
     }
 
     @Override public int write(byte[] b, int off, int len) {

@@ -11,24 +11,24 @@ public class PcmPacerTest {
 
   @Test public void padsAtStartAndAfterAnUnderrunOnly() {
     PcmPacer p = new PcmPacer(RATE, 40, 120);
-    assertEquals(CUSHION, p.onPacket(PKT, 0, 0));
+    assertEquals(CUSHION, p.onPacket(PKT, 0, 0, 0));
     assertEquals("开头不算断流", 0, p.underrunEvents);
-    assertEquals(0, p.onPacket(PKT, CUSHION, 0));
-    assertEquals("系统报了断流，里面还剩一点：只垫差的那些", CUSHION - 100, p.onPacket(PKT, 100, 1));
+    assertEquals(0, p.onPacket(PKT, CUSHION, 0, 0));
+    assertEquals("系统报了断流，里面还剩一点：只垫差的那些", CUSHION - 100, p.onPacket(PKT, 100, 1, 0));
     assertEquals(1, p.underrunEvents);
-    assertEquals("同一次断流不重复垫", 0, p.onPacket(PKT, CUSHION, 1));
-    assertEquals("计数拿不到时看空没空", CUSHION, p.onPacket(PKT, 0, 1));
+    assertEquals("同一次断流不重复垫", 0, p.onPacket(PKT, CUSHION, 1, 0));
+    assertEquals("计数拿不到时看空没空", CUSHION, p.onPacket(PKT, 0, 1, 0));
     p.reset();
-    assertEquals(CUSHION, p.onPacket(PKT, 0, 0));
+    assertEquals(CUSHION, p.onPacket(PKT, 0, 0, 0));
     assertEquals("换了播放器不算断流", 2, p.underrunEvents);
   }
 
   @Test public void dropsOnlyWhatDoesNotFit() {
     PcmPacer p = new PcmPacer(RATE, 40, 120);
-    p.onPacket(PKT, 0, 0);
-    assertEquals(0, p.onPacket(PKT, MAX - PKT, 0));
-    assertEquals(-1, p.onPacket(PKT, MAX - PKT + 1, 0));
-    assertEquals("最多丢掉整包", -PKT, p.onPacket(PKT, MAX * 5L, 0));
+    p.onPacket(PKT, 0, 0, 0);
+    assertEquals(0, p.onPacket(PKT, MAX - PKT, 0, 0));
+    assertEquals(-1, p.onPacket(PKT, MAX - PKT + 1, 0, 0));
+    assertEquals("最多丢掉整包", -PKT, p.onPacket(PKT, MAX * 5L, 0, 0));
     assertEquals(PKT + 1, p.droppedFrames);
   }
 
@@ -48,7 +48,7 @@ public class PcmPacerTest {
         if (written > 0) underruns++;
         played = written;
       }
-      int act = p.onPacket(PKT, (long) (written - played), underruns);
+      int act = p.onPacket(PKT, (long) (written - played), underruns, 0);
       written += act >= 0 ? act + PKT : PKT + act;
       maxQueued[0] = Math.max(maxQueued[0], (long) (written - played));
     }

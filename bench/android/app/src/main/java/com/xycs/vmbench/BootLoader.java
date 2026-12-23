@@ -132,11 +132,11 @@ final class BootLoader {
                   + "这次开机换成 APK 里的 kernelsu-" + fam + ".ko（分区不改）";
             }
           }
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
           desc += "\n没能检查 init_boot 里的 kernelsu.ko（" + e.getMessage() + "），照原样开机";
         }
       }
-    } catch (IOException e) {
+    } catch (IOException | RuntimeException e) {
       File stock = new File(out.getPath() + ".stock");
       copyAsset(c, "init_boot.img", stock);
       rd = ramdisk(stock);
@@ -240,6 +240,7 @@ final class BootLoader {
       if (cpio[p] != '0' || cpio[p + 1] != '7' || cpio[p + 2] != '0' || cpio[p + 3] != '7')
         throw new IOException("cpio 格式不对");
       int mode = hex(cpio, p + 14), size = hex(cpio, p + 54), nameSize = hex(cpio, p + 94);
+      if (nameSize < 1 || size < 0 || nameSize > cpio.length - p - 110 || size > cpio.length) throw new IOException("cpio 头不对");
       String name = new String(cpio, p + 110, Math.max(0, nameSize - 1), StandardCharsets.UTF_8);
       int data = (p + 110 + nameSize + 3) & ~3;
       if (name.equals("TRAILER!!!")) {
@@ -337,7 +338,7 @@ final class BootLoader {
       byte[] ko = cpioFile(unpackRamdisk(ramdisk(initBoot(dir))), "kernelsu.ko");
       if (ko == null) return null;
       return indexOf(ko, "com.sukisu.nova".getBytes(StandardCharsets.US_ASCII)) >= 0 ? "nova" : "official";
-    } catch (IOException e) {
+    } catch (IOException | RuntimeException | OutOfMemoryError e) {  // 坏文件解到一半可能数组越界：当成没修补，别闪退
       return null;
     }
   }
@@ -350,6 +351,7 @@ final class BootLoader {
       if (cpio[p] != '0' || cpio[p + 1] != '7' || cpio[p + 2] != '0' || cpio[p + 3] != '7')
         throw new IOException("cpio 格式不对");
       int mode = hex(cpio, p + 14), size = hex(cpio, p + 54), nameSize = hex(cpio, p + 94);
+      if (nameSize < 1 || size < 0 || nameSize > cpio.length - p - 110 || size > cpio.length) throw new IOException("cpio 头不对");
       String name = new String(cpio, p + 110, Math.max(0, nameSize - 1), StandardCharsets.UTF_8);
       int data = (p + 110 + nameSize + 3) & ~3;
       if (name.equals("TRAILER!!!")) break;
