@@ -255,6 +255,7 @@ private fun confirmDeleteGsi(entry: GsiEntry, done: () -> Unit) {
     if (refuse()) return@confirm
     Thread({
       store.deleteGsi(id)
+      store.relinkGsis()  // 同一个系统导入过两份的，直接改用另一份
       android.os.Handler(android.os.Looper.getMainLooper()).post {
         AppState.refresh()
         done()

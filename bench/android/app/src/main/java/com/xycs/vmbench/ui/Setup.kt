@@ -118,7 +118,8 @@ object Setup {
   fun beginNew() {
     if (!pending) return begin(false)
     AppState.confirm(
-      "不建「$pendingName」了？", "「$pendingName」还没建。一次只能排一台，继续就改成建「${AppState.draft.name}」。", "改建这台",
+      "不建「$pendingName」了？", "「$pendingName」还没建。一次只能排一台，" +
+        if (pendingName == AppState.draft.name) "继续就按新的设置建。" else "继续就改成建「${AppState.draft.name}」。", "改建这台",
     ) { begin(false) }
   }
 

@@ -95,7 +95,8 @@ final class VmBackup {
     File ud = new File(src, "userdata.img"), ib = new File(src, BOOT);
     if (SparseFiles.ext4State(ud) < 0) throw new IOException("还没开过机，没有东西可以导出");
     if (ib.length() > BootLoader.INIT_BOOT_BYTES)
-      throw new IOException("这台的 init_boot 太大，备份装不下；先到 Root 页修补一次或还原原版，再导出");
+      throw new IOException(snap != null ? "这份快照的 init_boot 太大，备份装不下；先恢复这份快照，到 Root 页修补一次，再导出这台"
+          : "这台的 init_boot 太大，备份装不下；先到 Root 页修补一次或还原原版，再导出");
     ZipOutputStream z = new ZipOutputStream(new BufferedOutputStream(raw, 1 << 18));
     z.setLevel(Deflater.BEST_SPEED);
     try {

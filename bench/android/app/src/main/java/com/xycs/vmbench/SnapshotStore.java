@@ -153,8 +153,9 @@ final class SnapshotStore {
     s.name = name;
     s.created = System.currentTimeMillis();
     s.system = c.system;
-    s.systemTitle = st.systemName(c);
     s.info = st.infoOf(c);
+    // 系统删掉以后也写得出原来的名字：恢复时要告诉用户重新导入哪一个
+    s.systemTitle = c.isGsi() && !s.info.isEmpty() ? SystemImport.titleOf(s.info) : st.systemName(c);
     s.root = c.root;
     s.len = c.userdata().length();
     s.fs = fs;

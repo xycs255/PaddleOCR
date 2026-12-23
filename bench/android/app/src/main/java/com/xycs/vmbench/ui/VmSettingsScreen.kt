@@ -55,7 +55,7 @@ fun VmSettingsScreen(c: VmConfig) {
         ListRow("名字", value = c.name, chevron = true, onClick = { renameVm(c) { rev.intValue++ } })
         ListRow(
           "系统",
-          sub = if (c.isGsi() && store.gsiOf(c) == null) "它用的导入系统已经删了，换一个" else null,
+          sub = if (c.isGsi() && store.gsiOf(c) == null) "它用的导入系统已经删了。重新导入同一个能接着用；换别的要清空数据" else null,
           value = store.systemName(c),
           trailing = if (running) ({ AppIcon(Ic.Lock, "关机后可换", p.text3, 16.dp) }) else null,
           chevron = !running,
