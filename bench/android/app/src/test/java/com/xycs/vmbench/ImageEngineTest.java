@@ -122,7 +122,7 @@ public class ImageEngineTest {
     assertEquals(65_536, e.dlDone);
     e.install();
     until(() -> !e.downloading);
-    assertTrue(e.store.image.ready());
+    assertTrue("错误：" + e.dlError + "，提示：" + toasts, e.store.image.ready());
     assertEquals(65_536, (long) net.asked.get(0));
   }
 

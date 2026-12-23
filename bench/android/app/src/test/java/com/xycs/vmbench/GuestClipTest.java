@@ -33,6 +33,8 @@ public class GuestClipTest {
   private volatile String busy;
   /** 助手起不来 / 起的次数 */
   private volatile boolean broken;
+  /** 助手起不来，也不说为什么 */
+  private volatile boolean silent;
   private volatile int boots;
   private Thread helper;
   private final List<String> phone = java.util.Collections.synchronizedList(new ArrayList<>());
@@ -49,7 +51,7 @@ public class GuestClipTest {
         if (!m.find()) throw new AssertionError(script);
         boots++;
         if (broken) Files.write(new File(dir, "log").toPath(), "Exception\n\tat x\nError: could not find class\n".getBytes(StandardCharsets.UTF_8));
-        else helper = FakeGuest.boot(dir, m.group(1));
+        else if (!silent) helper = FakeGuest.boot(dir, m.group(1));
         return new GuestShell.Res(0, new byte[0], new byte[0]);
       }
       @Override public void helper(File dst) throws IOException { Files.write(dst.toPath(), new byte[] {1}); }
@@ -308,9 +310,10 @@ public class GuestClipTest {
     long t0 = System.nanoTime();
     int[] n = new int[1];
     clip.helloMs = 60_000;
+    silent = true;
     try {
       clip.paste("你", () -> fail(), () -> {
-        if (++n[0] > 1) throw new GuestShell.Cancelled();
+        if (++n[0] > 3) throw new GuestShell.Cancelled();
       });
       fail();
     } catch (GuestShell.Cancelled e) {

@@ -67,7 +67,9 @@ final class FakeImage implements AndroidImage.Net {
     }
     ByteArrayOutputStream bo = new ByteArrayOutputStream();
     try (ZipOutputStream z = new ZipOutputStream(bo)) {
-      z.putNextEntry(new ZipEntry("arm64-v8a/system.img"));
+      ZipEntry ze = new ZipEntry("arm64-v8a/system.img");
+      ze.setTime(1_700_000_000_000L);  // 不写就是当前时间：同一个 seed 编两次会不一样，「暂停后接着下」就偶尔校验不过
+      z.putNextEntry(ze);
       z.write(d.array());
     }
     zip = bo.toByteArray();

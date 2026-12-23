@@ -45,7 +45,7 @@
 - **签名**：release 用的是 AGP 的 debug 签名（`build.gradle.kts` 第 138 行），而 `~/.android/debug.keystore` 只存在于当时的容器里。换了容器签名就变了，手机上不能覆盖安装。v125 起用的密钥证书 SHA-256 开头是 `ae02e2ee7ae27ab1`；密钥文件由用户自己备份（`vmbench-signing.keystore`），没有存进任何仓库。新容器编包前先请用户把它发来，放到 `~/.android/debug.keystore`，编完核对证书；没拿到就先告诉用户新包不能覆盖安装。密钥绝不进这个仓库。
 
 ## 测试
-- 单元测试：`cd bench/android && ./gradlew testDebugUnitTest`（JUnit + Robolectric，v126 时 648 个；界面图在 `app/build/ui-shots`，Compose 测试开头要调 `freshCompose()`）。
+- 单元测试：`cd bench/android && ./gradlew testDebugUnitTest`（JUnit + Robolectric，v127 时 668 个；界面图在 `app/build/ui-shots`，Compose 测试开头要调 `freshCompose()`）。
 - 声音收发离线检查：`bash android/tools/check-vmsnd.sh`。
 - 远程实验室离线全套：`bash bench/android/lab/check-lab.sh`。`vmlab.py --selftest` 应该是 331 项通过、0 项失败。
 - 纯 Java 测试在 `bench/android/tools/*Test.java`，用 javac 单独编译运行，写法见各文件头部。原生代码：`bash bench/native/check-gpuprobe.sh`。
