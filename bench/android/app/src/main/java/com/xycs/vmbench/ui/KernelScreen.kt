@@ -36,7 +36,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
 // 内核与启动（样稿 S19）：当前内核（只写真的）、启动参数（和开发者选项里的「附加内核参数」是同一个设置 extraArgs）、
-// 开机选项（KernelSU 安全模式一次性、详细日志、SELinux 只读）、自定义内核（做不到，写明原因）。
+// 开机选项（KernelSU 安全模式一次性、详细日志、SELinux 只读）。
 
 /** 内核版本文字：开过机才有引擎报的版本；没开过机不编，显示「—」（系统库和这一页共用） */
 internal fun kernelVersionText(): String = kernelShort()?.removePrefix("Linux ") ?: "—"
@@ -65,7 +65,6 @@ fun KernelScreen() {
     item("cur") { KernelCurrent() }
     item("args") { Column(Modifier.fillMaxWidth()) { KernelArgs() } }
     item("opts") { Column(Modifier.fillMaxWidth()) { KernelBootOptions() } }
-    item("custom") { Column(Modifier.fillMaxWidth()) { KernelCustom() } }
   }
 }
 
@@ -164,24 +163,5 @@ private fun KernelBootOptions() {
     ToggleRow("详细开机日志", "多记内核和 init 的调试信息，日志会长很多，开机可能变慢。平时的日志已经够用，排查完记得关",
       store.prefs().getBoolean("verboseBoot", false), { set("verboseBoot", it) })
     ListRow("SELinux", "虚拟机一直是宽容模式：策略照常加载，只记录、不拦截。少数 App 会检测到并拒绝运行", value = "宽容（固定）", divider = false)
-  }
-}
-
-/** 自定义内核：安卓 10 起不让 App 运行放在自己数据目录里的程序，内核只能装在 APK 里，所以没有「导入」。只写怎么换 */
-@Composable
-private fun KernelCustom() {
-  val p = LocalPal.current
-  SectionTitle("自定义内核")
-  DashedCard(onClick = null, enabled = false) {
-    Box(Modifier.size(44.dp).clip(CircleShape).background(p.card2), contentAlignment = Alignment.Center) {
-      AppIcon(Ic.Info, null, p.text2, 22.dp)
-    }
-    Spacer(Modifier.width(14.dp))
-    Column(Modifier.weight(1f)) {
-      Row(verticalAlignment = Alignment.CenterVertically) {
-        T("不能在 App 里导入", 15, p.text, FontWeight.SemiBold)
-      }
-      T("安卓不让 App 运行后来放进去的程序，内核必须装在安装包里。想换成自己编的，要用源码重新编一个安装包（android/build-app.sh）", 12, p.text2, lineHeight = 18, modifier = Modifier.padding(top = 2.dp))
-    }
   }
 }

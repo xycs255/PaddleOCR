@@ -18,14 +18,19 @@ import java.util.Locale
 
 /** 开机：检查能不能开、要不要重开 App（换了分辨率 / 渲染方式），然后进详情页看开机过程 */
 fun startVm(c: VmConfig, openDetail: Boolean = true) {
+  otherRunning(c)?.let {
+    switchVmConfirm(it, c) { if (openDetail && AppState.top != Route.Detail(c.id)) AppState.go(Route.Detail(c.id)) }
+    return
+  }
   val why = engine.cannotStart(c)
   if (why != null) {
     AppState.host.toast(why)
     return
   }
   if (engine.needsRelaunch(c) || engine.gfxModeStale()) {
+    if (relaunchBlocked()) return
     AppState.confirm("要重开 App",
-      "画面的分辨率（或渲染方式）在 App 打开期间定死了，这台和刚才开过的不一样。重开 App 后自动开这台。", "重开并开机") {
+      "画面的分辨率（或渲染方式）在 App 打开期间定死了，这台和刚才开过的不一样。重开 App 后自动开这台。" + relaunchNote(), "重开并开机") {
       AppState.host.relaunch(c.id)
     }
     return
@@ -72,10 +77,21 @@ fun stateText(c: VmConfig): String = when {
 /** 下载 / 导入的进度文字 */
 fun dlText(): String {
   val e = engine
+  e.dlNote?.let { return "$it · 已下 ${VmStore.sizeText(e.dlDone)}" }
   val pct = if (e.dlTotal > 0) e.dlDone * 100 / e.dlTotal else 0
+  if (!e.canPause()) return "正在${e.dlWhat} $pct%"
+  // 速度只算这次连上以后下的，以前下好的不算进去
   val secs = (android.os.SystemClock.elapsedRealtime() - e.dlStartedAt) / 1000.0
-  val speed = if (e.dlWhat == "下载" && secs > 1) String.format(Locale.ROOT, " · %.1f MB/s", e.dlDone / 1048576.0 / secs) else ""
-  return "${e.dlWhat} $pct%（${VmStore.sizeText(e.dlDone)} / ${VmStore.sizeText(e.dlTotal)}）$speed"
+  val speed = if (secs > 1) String.format(Locale.ROOT, " · %.1f MB/s", (e.dlDone - e.dlStartBytes).coerceAtLeast(0) / 1048576.0 / secs) else ""
+  return "下载 $pct%（${VmStore.sizeText(e.dlDone)} / ${VmStore.sizeText(e.dlTotal)}）$speed"
+}
+
+/** 没在下载时那一行：停在哪、为什么 */
+fun pausedText(): String {
+  val e = engine
+  val have = if (e.dlDone > 0) "已下 ${VmStore.sizeText(e.dlDone)}" else ""
+  val why = e.dlError ?: return have.ifEmpty { "还没开始下载" }
+  return if (have.isEmpty()) why else "$why · $have"
 }
 
 fun newVm() {

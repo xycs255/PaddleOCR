@@ -86,6 +86,9 @@ fun HardwareCard(
     Spacer(Modifier.height(22.dp))
     Row(verticalAlignment = Alignment.CenterVertically) {
       T("内存", 15, p.text, FontWeight.SemiBold, modifier = Modifier.weight(1f))
+      // 拖过滑块就成了固定值，要有回到自动的路
+      if (memMb != 0 && enabled) LinkButton("恢复自动", { onMem(0) }, size = 13)
+      if (memMb == 0) T("自动 · ", 13, p.text2)
       T(VmStore.memText(mem.toLong()), 15, if (heavy) p.warn else p.accentText, FontWeight.Medium, mono = true)
     }
     Spacer(Modifier.height(4.dp))

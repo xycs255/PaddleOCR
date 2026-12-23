@@ -41,10 +41,23 @@ public final class AndroidImage {
     void step(String what, long done, long total);
   }
 
+  /** 正在用的镜像。换新的时先在旁边的 {@link #fresh} 里下好、拆好，再整个目录改名换上：中途断网、被杀，旧的一直能用 */
   final File dir;
+  /** 新的一份：下载包和拆出来的分区都在这里，全好了才有 READY */
+  final File fresh;
+  /** 换上的那一瞬间旧的放这里，换完就删 */
+  private final File old;
+
+  // 测试里换成小文件和假网络
+  long zipSize = ZIP_SIZE;
+  String zipSha1 = ZIP_SHA1;
+  Net net = AndroidImage::http;
 
   AndroidImage(File dir) {
     this.dir = dir;
+    fresh = new File(dir.getPath() + ".new");
+    old = new File(dir.getPath() + ".old");
+    recover();
   }
 
   File part(String name) {
@@ -52,90 +65,252 @@ public final class AndroidImage {
   }
 
   boolean ready() {
-    File mark = new File(dir, "READY");
-    if (!mark.exists()) return false;
-    for (String p : PARTS) if (!part(p).exists()) return false;
+    return ready(dir);
+  }
+
+  private static boolean ready(File d) {
+    if (!new File(d, "READY").exists()) return false;
+    for (String p : PARTS) if (!new File(d, p + ".img").exists()) return false;
     return true;
   }
 
-  /** 下载（已下好的部分接着下）并拆包。完成后删掉 zip。 */
-  void install(Progress pr) throws Exception {
-    if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("建不了目录 " + dir);
-    File zip = new File(dir, "image.zip");
-    download(zip, pr);
-    pr.step("校验", 0, ZIP_SIZE);
-    String sha = sha1(zip, pr);
-    if (!sha.equals(ZIP_SHA1)) {
-      if (!zip.delete()) zip.deleteOnExit();
-      throw new IOException("校验不对（" + sha + "），已删掉，请重新下载");
-    }
-    unpack(zip, pr);
-    try (FileOutputStream o = new FileOutputStream(new File(dir, "READY"))) {
-      o.write(VERSION.getBytes(StandardCharsets.UTF_8));
-    }
-    if (!zip.delete()) zip.deleteOnExit();
+  private File zip() {
+    return new File(fresh, "image.zip");
   }
 
-  /** 「暂停」：下载循环看到就停（已下的部分留着，下次接着下） */
+  /** 上次停在换目录的半路、或者 v125 以前下了一半：收拾好。App 刚打开、还没有虚拟机在跑时调（构造函数里） */
+  private void recover() {
+    if (!ready(dir) && ready(old) && !ready(fresh)) {
+      VmStore.deleteTree(dir);
+      old.renameTo(dir);
+    }
+    if (ready(fresh)) {  // 下好了但没来得及换（当时有虚拟机开着，或者正换到一半）
+      try {
+        commit();
+      } catch (IOException ignored) {  // 换不了就留着，下次再换
+      }
+    }
+    if (ready(dir)) VmStore.deleteTree(old);
+    // 以前的版本把下载包直接放在正式目录里：挪过来接着下
+    File legacy = new File(dir, "image.zip");
+    if (legacy.exists()) {
+      if (ready(dir) || zip().exists()) legacy.delete();
+      else if (fresh.isDirectory() || fresh.mkdirs()) legacy.renameTo(zip());
+    }
+    // 以前拆到一半的分区（没有 READY，用不了）白占 1 GB 多
+    if (dir.isDirectory() && !new File(dir, "READY").exists()) for (String p : PARTS) part(p).delete();
+  }
+
+  /** 新的一份已经下好、还没换上（在等虚拟机关机） */
+  boolean pending() {
+    return ready(fresh);
+  }
+
+  /** 把下好的新镜像换上。有虚拟机开着时不能调（它正用着旧的）。旧的只改名，由 {@link #dropOld} 去删（删 1 GB 多要一会儿） */
+  synchronized void commit() throws IOException {
+    if (!ready(fresh)) throw new IOException("新的镜像还没下好");
+    zip().delete();
+    if (dir.exists()) {
+      VmStore.deleteTree(old);
+      if (!dir.renameTo(old)) throw new IOException("旧的系统镜像挪不开");
+    }
+    if (!fresh.renameTo(dir)) {
+      old.renameTo(dir);
+      throw new IOException("新的系统镜像换不上");
+    }
+  }
+
+  void dropOld() {
+    if (ready(dir)) VmStore.deleteTree(old);
+  }
+
+  /** 正在用的 + 下到一半的，一共占多少 */
+  long usedBytes() {
+    return VmStore.usedBytes(dir) + VmStore.usedBytes(fresh) + VmStore.usedBytes(old);
+  }
+
+  void deleteAll() {
+    VmStore.deleteTree(fresh);
+    VmStore.deleteTree(dir);
+    VmStore.deleteTree(old);
+  }
+
+  /** 下载（已下好的部分接着下）并拆包，放在 {@link #fresh}；换上去是 {@link #commit} 的事 */
+  void install(Progress pr, DownloadRetry.Env env) throws Exception {
+    if (pending()) return;
+    if (!fresh.isDirectory() && !fresh.mkdirs()) throw new IOException("建不了目录 " + fresh);
+    File zip = zip();
+    DownloadRetry.run(() -> download(zip, pr), env);
+    pr.step("校验", 0, zipSize);
+    String sha = sha1(zip, pr);
+    if (!sha.equals(zipSha1)) {
+      if (!zip.delete()) zip.deleteOnExit();
+      throw new IOException("下载的文件不完整或被改过（校验对不上），已经删掉，请重新下载");
+    }
+    pr.step("拆包", 0, 1);
+    unpack(zip, pr);
+    try (FileOutputStream o = new FileOutputStream(new File(fresh, "READY"))) {
+      o.write(VERSION.getBytes(StandardCharsets.UTF_8));
+      o.getFD().sync();
+    }
+    zip.delete();
+  }
+
+  /** 「暂停」/「取消」：下载、校验、拆包的循环看到就停（已下的部分留着，下次接着下） */
   static volatile boolean pause;
+  private volatile Conn conn;
+
+  /** 停下来。网络卡住时读会一直等到超时，所以把连接也断掉（断开可能要收发数据，不能在界面线程做） */
+  void stop() {
+    pause = true;
+    Conn c = conn;
+    if (c != null) new Thread(c::close, "download-stop").start();
+  }
+
+  private static void checkStop() throws IOException {
+    if (pause) throw new DownloadRetry.Stopped();
+  }
 
   /** 已经下了多少（暂停后显示用） */
   long downloaded() {
-    File zip = new File(dir, "image.zip");
-    return zip.exists() ? zip.length() : 0;
+    return zip().length();
   }
 
-  /** 取消：删掉下了一半的 zip */
+  /** 取消：下了一半的（或者下好了还没换上的）新镜像删掉，正在用的不动 */
   void discardPartial() {
-    new File(dir, "image.zip").delete();
+    VmStore.deleteTree(fresh);
   }
 
-  private static void download(File zip, Progress pr) throws IOException {
-    long have = zip.length();
-    if (have == ZIP_SIZE) return;
-    if (have > ZIP_SIZE) {
-      zip.delete();
-      have = 0;
-    }
+  /** 一次下载连接 */
+  interface Conn {
+    int code() throws IOException;
+
+    /** 这次会收到多少字节；不知道是 -1 */
+    long length();
+
+    InputStream in() throws IOException;
+
+    void close();
+  }
+
+  interface Net {
+    /** 从第 from 个字节开始下（0 = 从头） */
+    Conn open(long from) throws IOException;
+  }
+
+  private static Conn http(long from) throws IOException {
     HttpURLConnection c = (HttpURLConnection) new URL(URL).openConnection();
     c.setConnectTimeout(20000);
     c.setReadTimeout(60000);
-    if (have > 0) c.setRequestProperty("Range", "bytes=" + have + "-");
-    int code = c.getResponseCode();
-    boolean append = code == 206;
-    if (code != 200 && code != 206) throw new IOException("下载失败：HTTP " + code);
-    if (!append) have = 0;
-    try (InputStream in = new BufferedInputStream(c.getInputStream(), 1 << 16);
-        FileOutputStream out = new FileOutputStream(zip, append)) {
-      byte[] buf = new byte[1 << 16];
-      int n;
-      long last = 0;
-      while ((n = in.read(buf)) > 0) {
-        if (pause) throw new IOException("已暂停");
-        out.write(buf, 0, n);
-        have += n;
-        if (have - last > (4 << 20)) {
-          pr.step("下载", have, ZIP_SIZE);
-          last = have;
+    if (from > 0) c.setRequestProperty("Range", "bytes=" + from + "-");
+    return new Conn() {
+      @Override
+      public int code() throws IOException {
+        return c.getResponseCode();
+      }
+
+      @Override
+      public long length() {
+        try {
+          return Long.parseLong(c.getHeaderField("Content-Length"));  // getContentLengthLong 是 API 24
+        } catch (RuntimeException e) {
+          return -1;
+        }
+      }
+
+      @Override
+      public InputStream in() throws IOException {
+        return c.getInputStream();
+      }
+
+      @Override
+      public void close() {
+        c.disconnect();
+      }
+    };
+  }
+
+  private void download(File zip, Progress pr) throws IOException {
+    checkStop();
+    long have = zip.length();
+    if (have == zipSize) return;
+    if (have > zipSize) {
+      zip.delete();
+      have = 0;
+    }
+    Conn c = null;
+    try {
+      InputStream in;
+      boolean append;
+      try {
+        c = net.open(have);
+        conn = c;
+        int code = c.code();
+        if (code == 408 || code == 429 || code >= 500) throw new DownloadRetry.NetError("下载服务器现在忙（HTTP " + code + "）", null);
+        if (code != 200 && code != 206) throw new Refused("下载服务器不给这个文件（HTTP " + code + "）");
+        append = code == 206;
+        // 公共 Wi-Fi 的登录页也是 200：长度对不上就别把已经下好的部分冲掉
+        long len = c.length();
+        if (len >= 0 && len != (append ? zipSize - have : zipSize)) throw new Refused("网络返回的不是系统镜像，公共 Wi-Fi 可能要先登录");
+        in = new BufferedInputStream(c.in(), 1 << 16);
+      } catch (Refused | DownloadRetry.NetError e) {
+        throw e;
+      } catch (IOException e) {
+        throw netError(e);
+      }
+      if (!append) have = 0;
+      pr.step("下载", have, zipSize);
+      try (FileOutputStream out = new FileOutputStream(zip, append)) {
+        byte[] buf = new byte[1 << 16];
+        long last = have;
+        while (true) {
+          int n;
+          try {
+            n = in.read(buf);
+          } catch (IOException e) {
+            throw netError(e);
+          }
+          if (n <= 0) break;
+          checkStop();
+          out.write(buf, 0, n);  // 这里出错是手机空间的事，不重试
+          have += n;
+          if (have - last > (1 << 20)) {
+            pr.step("下载", have, zipSize);
+            last = have;
+          }
         }
       }
     } finally {
-      c.disconnect();
+      conn = null;
+      if (c != null) c.close();
     }
-    if (have != ZIP_SIZE) throw new IOException("下载不完整（" + have + " / " + ZIP_SIZE + "），再点一次会接着下");
+    if (have < zipSize) throw new DownloadRetry.NetError("网络断了", null);
+    pr.step("下载", have, zipSize);
   }
 
-  private static String sha1(File f, Progress pr) throws Exception {
+  /** 服务器明确拒绝：重试没用 */
+  private static final class Refused extends IOException {
+    Refused(String m) {
+      super(m);
+    }
+  }
+
+  private static IOException netError(IOException e) {
+    return pause ? new DownloadRetry.Stopped() : new DownloadRetry.NetError("网络断了（" + e.getMessage() + "）", e);
+  }
+
+  private String sha1(File f, Progress pr) throws Exception {
     MessageDigest md = MessageDigest.getInstance("SHA-1");
     try (InputStream in = new FileInputStream(f)) {
       byte[] buf = new byte[1 << 20];
       int n;
       long done = 0, last = 0;
       while ((n = in.read(buf)) > 0) {
+        checkStop();
         md.update(buf, 0, n);
         done += n;
         if (done - last > (32 << 20)) {
-          pr.step("校验", done, ZIP_SIZE);
+          pr.step("校验", done, zipSize);
           last = done;
         }
       }
@@ -267,7 +442,7 @@ public final class AndroidImage {
           if (type == 0) todo.add(new Extent(superOff + data * SECTOR, sectors * SECTOR, name, logical));
           logical += sectors * SECTOR;
         }
-        File out = part(name);
+        File out = new File(fresh, name + ".img");
         RandomAccessFile f = new RandomAccessFile(out, "rw");
         open.add(f);
         f.setLength(0);
@@ -283,6 +458,7 @@ public final class AndroidImage {
         f.seek(x.dst);
         long left = x.len;
         while (left > 0) {
+          checkStop();
           int r = c.in.read(buf, 0, (int) Math.min(buf.length, left));
           if (r < 0) throw new EOFException("镜像提前结束");
           f.write(buf, 0, r);
@@ -294,6 +470,8 @@ public final class AndroidImage {
           }
         }
       }
+      // 写 READY 之前数据要真的落盘：手机这时断电，不能留下看着好、其实残缺的镜像
+      for (RandomAccessFile f : open) f.getFD().sync();
     } finally {
       for (RandomAccessFile f : open) f.close();
     }

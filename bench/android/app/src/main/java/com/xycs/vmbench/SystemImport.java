@@ -39,6 +39,8 @@ final class SystemImport {
   }
 
   final File dir;
+  /** 用户点了取消：下一次读文件时抛 {@link GuestShell.Cancelled} */
+  volatile boolean cancel;
 
   SystemImport(File dir) {
     this.dir = dir;
@@ -471,7 +473,7 @@ final class SystemImport {
   }
 
   /** 数读了多少字节（原始文件，压缩前），报进度 */
-  private static final class Counting extends java.io.FilterInputStream {
+  private final class Counting extends java.io.FilterInputStream {
     private final long total;
     private final Progress pr;
     private long done, lastReport;
@@ -482,7 +484,8 @@ final class SystemImport {
       this.pr = pr;
     }
 
-    private void count(long n) {
+    private void count(long n) throws IOException {
+      if (cancel) throw new GuestShell.Cancelled();
       if (n <= 0) return;
       done += n;
       if (done - lastReport >= (8 << 20)) {

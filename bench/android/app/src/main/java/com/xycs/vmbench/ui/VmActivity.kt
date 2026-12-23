@@ -64,6 +64,8 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     VmStore.recordDisplay(this)
     AppState.host = this
     AppState.loadTheme(engine.store.prefs().getInt("theme", 0))
+    AccentState.load(engine.store.prefs().getInt("accent", 0))
+    if (state == null) Setup.load()
     engine.addListener(this)
     if (state == null) startRoute(intent)
     applyKeepOn()
@@ -80,14 +82,20 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
   /** 第一次打开（没有虚拟手机）→ 欢迎页；重开 App 带着要开机的那台；设了「打开时自动开机」的那台 */
   private fun startRoute(i: Intent?) {
     val store = engine.store
-    val boot = i?.getStringExtra("boot")
+    // 只认一次：不拿掉的话，以后从最近任务回来、旋转重建会又开一次机。从最近任务打开时系统给的是旧 intent，也不认
+    val old = i != null && i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+    val boot = if (old) null else i?.getStringExtra("boot")
+    val toScreen = !old && i?.getStringExtra(VmService.EXTRA_OPEN) == VmService.OPEN_SCREEN
+    i?.removeExtra("boot")
+    i?.removeExtra(VmService.EXTRA_OPEN)
     when {
+      toScreen && engine.running() && engine.current != null -> openScreen(engine.current)
       boot != null -> store.find(boot)?.let { c ->
         AppState.reset(Route.Detail(c.id))
         AppState.autoEnterOnce = null
         engine.start(c)
       }
-      store.list().isEmpty() && !engine.running() -> AppState.reset(Route.Welcome)
+      store.list().isEmpty() && !engine.running() && !Setup.pending && !engine.downloading -> AppState.reset(Route.Welcome)
       engine.running() && engine.current != null -> AppState.reset(Route.Detail(engine.current.id))
       else -> store.autoBootVm()?.let { c ->
         if (engine.cannotStart(c) == null && !engine.needsRelaunch(c)) {
@@ -101,7 +109,15 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
 
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
-    if (intent.getStringExtra("boot") != null) startRoute(intent)
+    val open = intent.getStringExtra(VmService.EXTRA_OPEN) != null
+    // 通知是旧的、虚拟机已经关了：留在当前页就好
+    if (intent.getStringExtra("boot") != null || (open && engine.running())) startRoute(intent)
+  }
+
+  /** 通知上的「进入画面」：开好了进画面，没开好到详情页看进度 */
+  private fun openScreen(c: VmConfig) {
+    if (!engine.booted()) AppState.reset(Route.Detail(c.id))
+    else if (AppState.top != Route.Screen(c.id)) AppState.reset(Route.Detail(c.id), Route.Screen(c.id))
   }
 
   @Composable
@@ -146,8 +162,18 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
 
   override fun onResume() {
     super.onResume()
+    front = true
     applyKeepOn()
     VmSound.onForeground()
+    pendingRelaunch?.let {
+      pendingRelaunch = null
+      relaunch(it)
+    }
+  }
+
+  override fun onPause() {
+    front = false
+    super.onPause()
   }
 
   override fun onToast(msg: String) = toast(msg)
@@ -164,17 +190,32 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     if (enter && (top == Route.Detail(c.id) || top == Route.Preparing)) AppState.reset(Route.Detail(c.id), Route.Screen(c.id))
   }
 
-  /** 虚拟机开着时手机的音量键给虚拟机（调虚拟机音量；开机时连按三下音量下 = KernelSU 安全模式） */
+  private var front = false
+  /** 「关掉并开这台」要换进程，但 App 正好在后台（后台不让开界面）：等回到前台再重开 */
+  private var pendingRelaunch: String? = null
+
+  override fun onNeedRelaunch(c: VmConfig) {
+    if (front) relaunch(c.id) else pendingRelaunch = c.id
+  }
+
+  /** 按下时给了虚拟机的音量键：抬起也要给它，哪怕中间换了页，不然虚拟机里一直按着 */
+  private val volDown = HashSet<Int>()
+
+  /** 手机的音量键给虚拟机：只在画面页，和开机中的详情页（那时连按三下音量下 = KernelSU 安全模式）；别的页照常调手机 */
   override fun dispatchKeyEvent(e: KeyEvent): Boolean {
     val code = e.keyCode
-    if (engine.running() && (code == KeyEvent.KEYCODE_VOLUME_DOWN || code == KeyEvent.KEYCODE_VOLUME_UP) &&
-      engine.store.prefs().getBoolean("volKeys", true)) {
-      val k = if (code == KeyEvent.KEYCODE_VOLUME_DOWN) VmScreen.KEY_VOLUMEDOWN else VmScreen.KEY_VOLUMEUP
-      if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) VmScreen.key(k, true)
-      else if (e.action == KeyEvent.ACTION_UP) VmScreen.key(k, false)
+    if (code != KeyEvent.KEYCODE_VOLUME_DOWN && code != KeyEvent.KEYCODE_VOLUME_UP) return super.dispatchKeyEvent(e)
+    val k = if (code == KeyEvent.KEYCODE_VOLUME_DOWN) VmScreen.KEY_VOLUMEDOWN else VmScreen.KEY_VOLUMEUP
+    if (e.action == KeyEvent.ACTION_UP) {
+      if (!volDown.remove(code)) return super.dispatchKeyEvent(e)
+      VmScreen.key(k, false)
       return true
     }
-    return super.dispatchKeyEvent(e)
+    if (code in volDown) return true  // 按住不放的重复
+    if (e.repeatCount > 0 || !volKeysToVm()) return super.dispatchKeyEvent(e)
+    volDown += code
+    VmScreen.key(k, true)
+    return true
   }
 
   override fun onDestroy() {
@@ -212,13 +253,32 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
   }
 
   override fun share(text: String, title: String) {
-    val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
-    startActivity(Intent.createChooser(i, title))
+    // 跨进程传的东西有 1 MB 上限，整段日志塞进去会直接闪退：太长就存成文件再分享
+    if (text.length > MAX_TEXT && Build.VERSION.SDK_INT >= 29) {
+      toast("内容太长，正在存成文件再分享……")
+      Thread({
+        val name = "vmlab-" + java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.ROOT).format(java.util.Date()) + ".txt"
+        val uri = saveText(name, text) ?: return@Thread  // 存不了的原因已经提示了
+        runOnUiThread { shareFile(uri, title, "text/plain") }
+      }, "share-text").start()
+      return
+    }
+    if (text.length > MAX_TEXT) toast("内容太长，只分享最后一段")
+    try {
+      val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, textTail(text))
+      startActivity(Intent.createChooser(i, title))
+    } catch (e: Exception) {
+      toast("分享不了：${e.message}")
+    }
   }
 
   override fun copy(text: String) {
-    (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("vm", text))
-    toast("已复制")
+    try {
+      (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("vm", textTail(text)))
+      toast(if (text.length > MAX_TEXT) "太长，只复制了最后一段；要完整的请用「分享」" else "已复制")
+    } catch (e: Exception) {
+      toast("复制不了：${e.message}")
+    }
   }
 
   override fun saveText(name: String, text: String): Uri? = saveFile(name) { it.write(text.toByteArray(Charsets.UTF_8)) }
@@ -269,17 +329,35 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     Toast.makeText(this, msg, if (msg.length > 20) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
   }
 
-  /** 重开 App（换分辨率、换渲染方式要重开渲染器）：先停虚拟机，再拉起新的进程；bootId 不为空就让那台开机 */
+  private var relaunching = false
+
+  /**
+   * 重开 App（换分辨率、换渲染方式要重开渲染器）：先停虚拟机，再交给跳板页（RelaunchActivity）换进程；
+   * bootId 不为空就让那台开机。等虚拟机停好再走，不然失败记录、摘要来不及存。
+   */
   override fun relaunch(bootId: String?) {
-    engine.forceStop()
-    val i = Intent(this, VmActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-    if (bootId != null) i.putExtra("boot", bootId)
-    val pi = android.app.PendingIntent.getActivity(this, 0, i,
-      android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_CANCEL_CURRENT)
-    val am = getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
-    am.set(android.app.AlarmManager.RTC, System.currentTimeMillis() + 600, pi)
-    finishAffinity()
-    Handler(Looper.getMainLooper()).postDelayed({ System.exit(0) }, 300)
+    if (relaunching) return
+    relaunching = true
+    toast("正在重开 App……")
+    if (engine.running() || engine.busy) engine.forceStop()
+    val h = Handler(Looper.getMainLooper())
+    val t0 = android.os.SystemClock.elapsedRealtime()
+    val go = Runnable {
+      relaunching = false
+      // 等的时候切走了：后台不让开界面，回到前台再来一次
+      if (front) startActivity(RelaunchActivity.intent(this, android.os.Process.myPid(), bootId))
+      else {
+        pendingRelaunch = bootId
+        if (bootId == null) toast("回到虚拟安卓后再点一次重开")
+      }
+    }
+    h.post(object : Runnable {
+      override fun run() {
+        val waited = android.os.SystemClock.elapsedRealtime() - t0
+        if ((engine.running() || engine.busy) && waited < 8000) h.postDelayed(this, 100)
+        else h.postDelayed(go, 300)
+      }
+    })
   }
 
   override fun openUrl(url: String) {
@@ -291,7 +369,8 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
   }
 
   override fun requestNotifications() {
-    if (Build.VERSION.SDK_INT >= 33) notifPerm.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+    if (Build.VERSION.SDK_INT < 33 || isDestroyed) return  // 后台建好时这一页可能已经关了，再弹会闪退；下次再问
+    notifPerm.launch(android.Manifest.permission.POST_NOTIFICATIONS)
   }
 
   override fun openDevSettings() {
@@ -340,4 +419,22 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
       null -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
   }
+}
+
+/** 分享 / 复制的文字最多这么长（每个字 2 字节，离 1 MB 的上限留足余量） */
+internal const val MAX_TEXT = 100_000
+
+/** 太长就只留最后一段（日志有用的在后面），从整行开始 */
+internal fun textTail(s: String): String {
+  if (s.length <= MAX_TEXT) return s
+  val t = s.substring(s.length - MAX_TEXT)
+  return "（太长，前面的省略了）\n" + t.substring(t.indexOf('\n') + 1)
+}
+
+/** 现在按音量键该给虚拟机吗 */
+internal fun volKeysToVm(): Boolean {
+  val e = engine
+  if (!e.running() || !store.prefs().getBoolean("volKeys", true)) return false
+  val id = e.current?.id ?: return false
+  return AppState.top == Route.Screen(id) || (AppState.top == Route.Detail(id) && !e.booted())
 }

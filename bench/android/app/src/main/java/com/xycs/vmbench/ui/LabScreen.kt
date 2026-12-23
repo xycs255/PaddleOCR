@@ -354,9 +354,6 @@ private fun BetaCard() {
       fast, { setRunModeUi(if (it) 1 else 0); rev++ }, badge = "Beta",
     )
     ToggleRow(
-      "GPU 直通", "用手机自己的 Adreno 驱动画画面", false, {}, enabled = false, badge = "以后",
-    )
-    ToggleRow(
       "在画面工具里显示测流畅度", "画面的「工具」里多一个「测流畅度」",
       prefs.getBoolean("smoothBtn", false),
       { prefs.edit().putBoolean("smoothBtn", it).apply(); rev++ },

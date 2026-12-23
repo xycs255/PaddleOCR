@@ -64,7 +64,7 @@ import kotlinx.coroutines.delay
 //   MutableState，只在各自的叶子组合里读。
 
 /** 画面页的底是纯黑（两个主题一样），上面的按键条、侧栏固定用深色配色 */
-private val ScreenPal = Pal(true)
+private val ScreenPal: Pal get() = palOf(true)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

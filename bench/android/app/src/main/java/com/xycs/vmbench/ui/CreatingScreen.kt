@@ -51,7 +51,7 @@ import kotlinx.coroutines.withContext
 // 推进的逻辑（CreateDriver）和旧页面一模一样，只换了界面；数字都来自引擎（下载量、复制量、开机第几步），没有预估时间。
 
 /** 手机缩略图里的颜色不分主题 */
-private val Dk = Pal(true)
+private val Dk: Pal get() = palOf(true)
 
 /** 现在走到哪一步：0 下载 / 1 创建 / 2 第一次开机 */
 private fun createStep(imgReady: Boolean, c: VmConfig?) = when {
@@ -68,12 +68,12 @@ fun CreatingScreen() {
   CreateDriver()
   val p = LocalPal.current
   AppPage(
-    header = { BackHeader("正在创建", onBack = { AppState.reset() }) },
+    header = { BackHeader(if (Setup.downloadOnly) "下载系统" else "正在创建", onBack = { AppState.reset() }) },
     bottomBar = { LiveTick { CreateActions() } },
   ) {
     item("card") { LiveTick { ProgressCard() } }
     item("steps") { LiveTick { StepsCard() } }
-    item("notify") { NotifyRow() }
+    if (!Setup.downloadOnly) item("notify") { NotifyRow() }
     item("tip") {
       Row(Modifier.padding(start = Dim.TextGutter, end = Dim.TextGutter, top = 16.dp)) {
         AppIcon(Ic.Plug, null, p.text3, 18.dp, Modifier.padding(top = 1.dp))
@@ -84,20 +84,27 @@ fun CreatingScreen() {
   }
 }
 
-/** 推进：下载 → 创建 → 开机（原样搬自旧页面）。只读 tick 的这一小块会重画，页面其他地方不跟着动 */
+/** 推进：下载 → 创建 → 开机；只下载时下好就回首页。只读 tick 的这一小块会重画，页面其他地方不跟着动 */
 @Composable
 private fun CreateDriver() {
   val t = AppState.tick
   val e = engine
   val imgReady = store.image.ready()
   val c = Setup.vmId?.let { store.find(it) }
-  LaunchedEffect(t, imgReady, Setup.vmId) {
+  LaunchedEffect(t, imgReady, Setup.vmId, Setup.downloadOnly) {
+    if (Setup.downloadOnly) {
+      if (Setup.downloadDone()) {
+        AppState.host.toast(if (store.image.pending()) "系统下好了，虚拟机关机后换上" else "系统下好了")
+        AppState.reset()
+      } else if (!e.downloading && e.dlError == null) e.install()
+      return@LaunchedEffect
+    }
     if (!imgReady) {
       if (!e.downloading && e.dlError == null) e.install()
       return@LaunchedEffect
     }
     if (Setup.vmId == null) {
-      if (e.job == null) {
+      if (e.job == null && Setup.pending) {
         Setup.vmId = ""  // 正在建
         createFromDraft { made ->
           Setup.vmId = made.id
@@ -106,7 +113,9 @@ private fun CreateDriver() {
       }
       return@LaunchedEffect
     }
-    if (c != null && !Setup.started && e.job == null && !e.running()) {
+    // 「关掉那台并开这台」是引擎接着开的：认出来就不再管，不然它之后关机会被这里又开起来
+    if (c != null && !Setup.started && e.current?.id == c.id && (e.busy || e.running())) Setup.started = true
+    if (c != null && !Setup.started && e.job == null && !e.running() && !e.busy && !waitingToStart(c)) {
       Setup.started = true
       startVm(c, openDetail = false)
       if (!Setup.welcome) AppState.reset(Route.Detail(c.id))
@@ -115,13 +124,21 @@ private fun CreateDriver() {
 }
 
 /**
- * 总进度 0..1：下载占 0–50%，创建 50–55%，第一次开机 55–100%。
+ * 总进度 0..1：下载系统占 0–50%（下 35、校验 3、拆包 12），创建 50–55%，第一次开机 55–100%。只下载时就是下载那一段放大到整条。
  * 每一段里的比例都是真实读数，但各段的权重是估的（不是真的「完成了百分之几」），所以只当个大致的量。
  */
 private fun overall(step: Int, c: VmConfig?): Float {
   val e = engine
   val f = when (step) {
-    0 -> if (e.dlTotal > 0) 0.5f * e.dlDone / e.dlTotal else 0f
+    0 -> {
+      val r = if (e.dlTotal > 0) (e.dlDone.toFloat() / e.dlTotal).coerceIn(0f, 1f) else 0f
+      val x = when (e.dlWhat) {
+        "校验" -> 0.35f + 0.03f * r
+        "拆包" -> 0.38f + 0.12f * r
+        else -> 0.35f * r
+      }
+      if (Setup.downloadOnly) x * 2 else x
+    }
     1 -> 0.5f + (if (Setup.copyAll > 0) 0.05f * Setup.copyDone / Setup.copyAll else 0f)
     else -> when {
       c == null -> 0.55f
@@ -149,18 +166,20 @@ private fun ProgressCard() {
   val p = LocalPal.current
   val e = engine
   val c = Setup.vmId?.let { store.find(it) }
-  val step = createStep(store.image.ready(), c)
+  val only = Setup.downloadOnly
+  val step = if (only) 0 else createStep(store.image.ready(), c)
   val pct = (overall(step, c) * 100).toInt()
   val d = AppState.draft
   val src = d.cloneFrom?.let { store.find(it) }
-  val name = c?.name ?: d.name
-  val sys = if (c != null) systemLine(c) else draftSystemLine()
+  val name = if (only) "系统镜像" else c?.name ?: d.name
+  val sys = if (only) "Android 14 原版 · Google 官方镜像" else if (c != null) systemLine(c) else draftSystemLine()
   val hw = when {
+    only -> if (store.image.ready()) "旧的一直能用，新的全下好才换上" else "下好以后就能新建、开机"
     c != null -> newVmHwLine(c.cpus, c.memMb, c.res)
     src != null -> newVmHwLine(src.cpus, src.memMb, src.res)
     else -> newVmHwLine(d.cpus, d.memMb, d.res)
   }
-  val failed = c != null && !e.isRunning(c) && e.level == VmEngine.ERR
+  val failed = c != null && !e.isRunning(c) && e.current?.id == c.id && e.level == VmEngine.ERR
   val createFailed = step == 1 && Setup.createError != null
   val booted = c != null && e.isRunning(c) && e.booted()
   AppCard(radius = Dim.R32, padding = PaddingValues(20.dp)) {
@@ -174,10 +193,11 @@ private fun ProgressCard() {
           step == 0 && dlPaused() -> StatusPill(PillKind2.Stopped, "已暂停")
           step == 0 && e.dlError != null -> StatusPill(PillKind2.Failed, "下载中断")
           createFailed -> StatusPill(PillKind2.Failed, "创建失败")
-          step == 0 -> StatusPill(PillKind2.Booting, if (e.downloading) "下载中" else "准备中")
+          step == 0 && e.dlNote != null -> StatusPill(PillKind2.Booting, "等网络")
+          step == 0 -> StatusPill(PillKind2.Booting, if (e.canPause()) "下载中" else if (e.downloading) "${e.dlWhat}中" else "准备中")
           step == 1 -> StatusPill(PillKind2.Booting, if (src != null) "复制中" else "创建中")
           c != null && e.isRunning(c) && e.booted() -> StatusPill(PillKind2.Running, "开机完成")
-          failed -> StatusPill(PillKind2.Failed, "开机失败")
+          failed -> StatusPill(PillKind2.Failed, failWord(e.stage))
           else -> StatusPill(PillKind2.Booting, "开机中")
         }
         Spacer(Modifier.height(10.dp))
@@ -263,7 +283,8 @@ private fun StepsCard() {
   val e = engine
   val imgReady = store.image.ready()
   val c = Setup.vmId?.let { store.find(it) }
-  val step = createStep(imgReady, c)
+  val only = Setup.downloadOnly
+  val step = if (only) 0 else createStep(imgReady, c)
   val cloning = AppState.draft.cloneFrom != null
   // 建好后 /data 实占多大：后台算，算好前不写
   val used by produceState<Long?>(null, c?.id, step) {
@@ -288,12 +309,13 @@ private fun StepsCard() {
         e.dlError != null -> e.dlError
         else -> "准备中"
       },
-      first = true, gutter = 32.dp,
+      first = true, last = only, gutter = 32.dp,
       content = if (step == 0 && (e.dlError == null || dlPaused())) ({
         Spacer(Modifier.height(8.dp))
         ProgressBar(if (e.dlTotal > 0) e.dlDone.toFloat() / e.dlTotal else null)
       }) else null,
     )
+    if (only) return@AppCard
     // ② 创建（或复制）虚拟手机
     StepItem(
       state = when {
@@ -319,7 +341,8 @@ private fun StepsCard() {
     )
     // ③ 第一次开机
     val stage = e.stage.coerceIn(0, VmEngine.STAGES.size - 1)
-    val bootFail = c != null && !running && e.level == VmEngine.ERR
+    val bootFail = c != null && !running && e.current?.id == c.id && e.level == VmEngine.ERR
+    val other = c?.let { otherRunning(it) }
     StepItem(
       state = when {
         step < 2 -> StepState.Pending
@@ -332,6 +355,7 @@ private fun StepsCard() {
         booted -> "完成"
         running -> "第 ${stage + 1}/${VmEngine.STAGES.size} 步 · ${STEP_SHORT[stage]}"
         bootFail -> null
+        other != null -> if (waitingToStart(c!!)) "正在关「${other.name}」，关好自动开这台" else "「${other.name}」开着，关掉它才能开这台"
         else -> "准备中"
       },
       last = true, gutter = 32.dp,
@@ -373,16 +397,23 @@ private fun CreateActions() {
   val p = LocalPal.current
   val e = engine
   val c = Setup.vmId?.let { store.find(it) }
-  val step = createStep(store.image.ready(), c)
+  val only = Setup.downloadOnly
+  val step = if (only) 0 else createStep(store.image.ready(), c)
   Column(Modifier.fillMaxWidth().padding(start = Dim.Gutter, end = Dim.Gutter, top = 12.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
     if (step == 0) {
       Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (e.downloading) PillButton("暂停", { e.pauseDownload() }, Modifier.weight(1f), PillKind.Secondary, Ic.Pause)
-        else PillButton("继续下载", { e.install() }, Modifier.weight(1f), PillKind.Secondary, Ic.Play)
+        // 校验、拆包不能暂停（停了也是从头来），只留取消
+        if (e.canPause()) PillButton("暂停", { e.pauseDownload() }, Modifier.weight(1f), PillKind.Secondary, Ic.Pause)
+        else if (!e.downloading) PillButton("继续下载", { e.install() }, Modifier.weight(1f), PillKind.Secondary, Ic.Play)
         PillButton("取消", {
-          AppState.confirm("取消下载？", "已经下载的部分会删掉。", "取消下载", danger = true) {
+          AppState.confirm(
+            "取消下载？", if (store.image.ready()) "已经下载的部分会删掉，现在的系统镜像不受影响。" else "已经下载的部分会删掉，要用时得重新下。",
+            "取消下载", danger = true,
+          ) {
+            if (!only) Setup.clearPending()
             e.cancelDownload()
-            AppState.reset(Route.Welcome)
+            // 已经有虚拟手机的人不该被带回第一次打开的欢迎页
+            if (store.list().isEmpty()) AppState.reset(Route.Welcome) else AppState.reset()
           }
         }, Modifier.weight(1f), PillKind.Danger)
       }
@@ -394,11 +425,20 @@ private fun CreateActions() {
         Setup.createError = null
         Setup.vmId = null
       }, Modifier.fillMaxWidth(), PillKind.Secondary, Ic.Play)
+    } else if (step == 2 && c != null && otherRunning(c) != null) {
+      // 同时只能开一台：建好了，等那台关掉才能开
+      PillButton(startLabel(c, "开机"), { startVm(c, openDetail = false) }, Modifier.fillMaxWidth(), PillKind.Primary, Ic.Play, enabled = canPressStart(c))
     } else if (step == 2 && c != null) {
       PillButton("看开机过程", { AppState.reset(Route.Detail(c.id)) }, Modifier.fillMaxWidth(), PillKind.Secondary, Ic.ListLines)
     }
     T(
-      if (step == 2) "可以离开这页，开机会在后台接着做" else "可以先离开这页：下载在后台接着做，回到这页才会继续创建",
+      when {
+        step == 2 -> "可以离开这页，开机会在后台接着做"
+        !store.prefs().getBoolean("fgService", true) -> "「后台常驻通知」关着：下载时请别切走，系统可能把它停掉"
+        only -> "可以先离开这页，下载在后台接着做"
+        step == 0 -> "可以先离开：下载在后台接着做，下好后回首页点「继续创建」"
+        else -> "可以先离开这页，做完在首页能看到"
+      },
       12, p.text3, align = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.fillMaxWidth(),
     )
   }

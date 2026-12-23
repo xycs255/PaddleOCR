@@ -13,16 +13,22 @@ import android.os.IBinder;
 
 /**
  * 「后台常驻通知」：虚拟手机开着时跑一个前台服务，切到别的 App 时系统不轻易杀这个进程（虚拟机是它的子进程）。
- * 设置里可以关。另外负责「开机完成」的通知。
+ * 设置里可以关。下载、导入系统、复制时也用它。另外负责「开机完成」「系统下好了」这些做完了的提醒。
  */
 public class VmService extends Service {
   private static final String CH_RUN = "vm-run", CH_DONE = "vm-done";
   private static final int ID_RUN = 1, ID_DONE = 2;
+  static final String ACTION_STOP = "com.xycs.vmbench.STOP_VM";
+  /** VmActivity 认的去向：直接进虚拟机画面 */
+  static final String EXTRA_OPEN = "open", OPEN_SCREEN = "screen";
 
   /** 前台服务现在是什么情况（给诊断摘要的「宿主状态」用：进程在后台被判成「缓存」就是这个服务没起来） */
   static volatile String note = "还没请求过";
   /** 请求过启动、onStartCommand 还没走完 startForeground */
   private static volatile boolean starting;
+  /** 服务已经在前台：之后只换通知内容，不再请求启动（App 在后台时安卓 12 起会拒绝） */
+  private static volatile boolean up;
+  private static volatile long lastProgress;
 
   /** 按虚拟机的状态和设置开 / 关前台服务 */
   public static void update(Context c) {
@@ -33,14 +39,19 @@ public class VmService extends Service {
     want &= pref;
     Intent i = new Intent(c, VmService.class);
     try {
-      if (want) {
+      if (want && up) {
+        c.getSystemService(NotificationManager.class).notify(ID_RUN, running(c));
+      } else if (want) {
         starting = true;
         if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i);
         else c.startService(i);
         if (note.startsWith("还没") || note.startsWith("已停") || note.startsWith("设置里")) note = "已请求启动，等 startForeground";
       } else {
         // 刚请求启动、还没走到 startForeground 就 stopService，系统会判违规让 App 崩溃：这种交给 onStartCommand 自己停
-        if (!starting) c.stopService(i);
+        if (!starting) {
+          up = false;
+          c.stopService(i);
+        }
         if (!note.startsWith("设置里")) note = "已停（虚拟机没在跑）";
       }
     } catch (Exception ex) {
@@ -49,16 +60,33 @@ public class VmService extends Service {
     }
   }
 
+  /** 下载 / 导入有了新进度：换通知上的百分比，最多 2 秒一次。哪个线程调都行 */
+  static void progress(Context c) {
+    long now = android.os.SystemClock.elapsedRealtime();
+    if (!up || now - lastProgress < 2000) return;
+    lastProgress = now;
+    try {
+      c.getSystemService(NotificationManager.class).notify(ID_RUN, running(c));
+    } catch (Exception ignored) {
+    }
+  }
+
   private static void channels(Context c) {
     if (Build.VERSION.SDK_INT < 26) return;
     NotificationManager nm = c.getSystemService(NotificationManager.class);
     nm.createNotificationChannel(new NotificationChannel(CH_RUN, "虚拟手机运行中", NotificationManager.IMPORTANCE_LOW));
-    nm.createNotificationChannel(new NotificationChannel(CH_DONE, "开机完成", NotificationManager.IMPORTANCE_DEFAULT));
+    nm.createNotificationChannel(new NotificationChannel(CH_DONE, "开机完成、下载完成", NotificationManager.IMPORTANCE_DEFAULT));
   }
 
-  private static PendingIntent open(Context c) {
+  /** 打开 App；toScreen = 直接进虚拟机画面（两种用不同的 requestCode，不然系统当成同一个） */
+  private static PendingIntent open(Context c, boolean toScreen) {
     Intent i = new Intent(c, VmActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
-    return PendingIntent.getActivity(c, 0, i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    if (toScreen) i.putExtra(EXTRA_OPEN, OPEN_SCREEN);
+    return PendingIntent.getActivity(c, toScreen ? 1 : 0, i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+  }
+
+  private static Notification.Action action(Context c, int icon, String text, PendingIntent pi) {
+    return new Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(c, icon), text, pi).build();
   }
 
   @SuppressWarnings("deprecation")
@@ -75,8 +103,27 @@ public class VmService extends Service {
     Notification n = builder(c, CH_DONE)
         .setSmallIcon(android.R.drawable.stat_sys_download_done)
         .setContentTitle("「" + vm.name + "」开机完成")
-        .setContentText("点这里进入")
-        .setContentIntent(open(c))
+        .setContentText("点这里进入画面")
+        .setContentIntent(open(c, true))
+        .setAutoCancel(true)
+        .build();
+    c.getSystemService(NotificationManager.class).notify(ID_DONE, n);
+  }
+
+  /** 下载这种长活做完了：人在 App 里自己看得到，只有在别处时才发 */
+  static void notifyDone(Context c, String title, String text) {
+    android.app.ActivityManager.RunningAppProcessInfo me = new android.app.ActivityManager.RunningAppProcessInfo();
+    android.app.ActivityManager.getMyMemoryState(me);
+    if (me.importance == android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND) return;
+    channels(c);
+    if (Build.VERSION.SDK_INT >= 33
+        && c.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+      return;
+    Notification n = builder(c, CH_DONE)
+        .setSmallIcon(android.R.drawable.stat_sys_download_done)
+        .setContentTitle(title)
+        .setContentText(text)
+        .setContentIntent(open(c, false))
         .setAutoCancel(true)
         .build();
     c.getSystemService(NotificationManager.class).notify(ID_DONE, n);
@@ -93,43 +140,70 @@ public class VmService extends Service {
         .setContentTitle("「" + vm.name + "」意外停止了")
         .setContentText(why)
         .setStyle(new Notification.BigTextStyle().bigText(why))
-        .setContentIntent(open(c))
+        .setContentIntent(open(c, false))
         .setAutoCancel(true)
         .build();
     c.getSystemService(NotificationManager.class).notify(ID_DONE, n);
   }
 
-  @Override
-  public int onStartCommand(Intent intent, int flags, int startId) {
-    channels(this);
-    VmEngine e = VmEngine.get(this);
+  private static String pct(long done, long all) {
+    return all > 0 && done >= 0 ? " " + Math.min(100, done * 100 / all) + "%" : "";
+  }
+
+  /** 常驻通知现在该是什么样：虚拟机开着时带「进入画面」「关机」；没开着就写在忙什么、到百分之几 */
+  static Notification running(Context x) {
+    channels(x);
+    VmEngine e = VmEngine.get(x);
     VmConfig c = e.current;
     String name = c != null ? c.name : "虚拟手机";
-    boolean vm = e.running() || e.busy;
-    String title = vm ? "「" + name + "」" + (e.booted() ? "运行中" : "开机中")
-        : e.downloading ? "正在下载系统" : e.importingSys ? "正在导入系统" : e.job != null ? "正在" + e.job : "正在收尾";
-    Notification n = builder(this, CH_RUN)
+    boolean vm = e.running() || e.busy, booted = e.booted(), closing = e.running() && e.shuttingDown;
+    String title = vm ? "「" + name + "」" + (closing ? "正在关机" : booted ? "运行中" : "开机中")
+        : e.downloading ? (e.canPause() ? "正在下载系统" : "正在" + e.dlWhat + "系统镜像") + pct(e.dlDone, e.dlTotal)
+        : e.importingSys ? "正在导入系统" + pct(e.sysDone, e.sysAll)
+        : e.job != null ? "正在" + e.job + pct(e.jobDone, e.jobAll) : "正在收尾";
+    Notification.Builder b = builder(x, CH_RUN)
         .setSmallIcon(android.R.drawable.ic_menu_manage)
         .setContentTitle(title)
-        .setContentText(vm ? "点这里回到虚拟手机" : "做完会自动消失，点这里看进度")
-        .setContentIntent(open(this))
-        .setOngoing(true)
-        .build();
+        .setContentText(vm ? (booted && !closing ? "点这里进入画面" : "点这里回到虚拟手机")
+            : e.downloading && e.dlNote != null ? e.dlNote : "做完会自动消失，点这里看进度")
+        .setContentIntent(open(x, booted && !closing))
+        .setOnlyAlertOnce(true)
+        .setOngoing(true);
+    if (booted && !closing) b.addAction(action(x, android.R.drawable.ic_menu_view, "进入画面", open(x, true)));
+    if (e.running() && !closing) {
+      Intent stop = new Intent(x, VmService.class).setAction(ACTION_STOP);
+      b.addAction(action(x, android.R.drawable.ic_lock_power_off, "关机",
+          PendingIntent.getService(x, 2, stop, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT)));
+    }
+    return b.build();
+  }
+
+  @Override
+  public int onStartCommand(Intent intent, int flags, int startId) {
+    VmEngine e = VmEngine.get(this);
+    // 通知上的「关机」：正常关机。已经在关了就不理（再调一次 shutdown 是强制停止，手抖连点两下不该拔电源）
+    if (intent != null && ACTION_STOP.equals(intent.getAction()) && e.running() && !e.shuttingDown) e.shutdown();
+    Notification n = running(this);
     try {
       if (Build.VERSION.SDK_INT >= 34) startForeground(ID_RUN, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
       else startForeground(ID_RUN, n);
+      up = true;
       note = "前台服务在运行（startForeground 成功"
           + (getSystemService(NotificationManager.class).areNotificationsEnabled() ? "）" : "，但通知被关了）");
     } catch (Throwable t) {
       note = "startForeground 失败：" + t;
     }
     starting = false;
-    if (!e.working()) stopSelf(startId);  // 请求之后活已经做完了
+    if (!e.working()) {  // 请求之后活已经做完了
+      up = false;
+      stopSelf(startId);
+    }
     return START_NOT_STICKY;
   }
 
   @Override
   public void onDestroy() {
+    up = false;
     note = "前台服务被停掉了（onDestroy）";
   }
 

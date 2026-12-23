@@ -65,6 +65,19 @@ fun lastBootFailed(c: VmConfig): Boolean {
   return c.lastRun > 0 && newest.atMs >= c.lastRun - 60_000
 }
 
+/** 上次没成时停在第几步（0 起）：引擎当前台是这台就取引擎的，否则取最新一份失败记录里的；不知道是 null */
+fun lastFailStage(c: VmConfig): Int? {
+  val e = engine
+  if (e.current?.id == c.id && e.level == VmEngine.ERR) return e.stage.coerceIn(0, VmEngine.STAGES.size - 1)
+  return failedHistory(c).firstOrNull()?.stage?.coerceIn(0, VmEngine.STAGES.size - 1)
+}
+
+/** 「开机失败」还是「意外停止」（开完机以后才停的） */
+fun lastFailWord(c: VmConfig): String = failWord(lastFailStage(c))
+
+/** 引擎报的原因，去掉前面的「开机失败：」「意外停止：」 */
+fun failReason(status: String): String = status.removePrefix("开机失败：").removePrefix("意外停止：")
+
 /** 开机 10 步的短名（下标 = VmEngine 的 stage） */
 val STEP_SHORT = arrayOf("内核", "挂载分区", "安卓 init 启动", "servicemanager", "/data 已挂载", "APEX", "zygote 启动", "图形服务", "开机动画", "启动完成")
 
