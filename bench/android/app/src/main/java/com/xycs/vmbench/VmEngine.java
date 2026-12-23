@@ -140,8 +140,14 @@ public final class VmEngine {
   public volatile boolean importingSys;
   public volatile String sysWhat = "";
   public volatile long sysDone, sysAll;
-  // 复制 / 修补等后台活
+  // 复制 / 修补等后台活：同时只有一件（runJob）。jobAll > 0 时有进度；jobCancel 由做事的代码在循环里看
   public volatile String job;
+  public volatile long jobDone, jobAll;
+  /** 这件活支持取消（界面据此画「取消」） */
+  public volatile boolean jobCancelable;
+  private volatile boolean jobCancel;
+  /** 在虚拟机里跑脚本拿结果（发文件、取文件、装 APK……） */
+  public final GuestShell guest;
 
   public volatile boolean importing, ksuBusy, perfBusy, benchBusy, m1Busy;
   /** 「GPU 直通 G0 探路」在跑着（不开虚拟机，只读手机 GPU 驱动） */
@@ -171,6 +177,8 @@ public final class VmEngine {
   private volatile boolean stopping, restartPending;
   private volatile int vmPid;
   private volatile int lastExit;
+  /** 内核打过「reboot: Power down」：虚拟机自己关的机（安卓里点关机），不是意外停止 */
+  private volatile boolean sawPowerDown;
   private volatile int zygoteDeaths, sfDeaths;
   private Writer logFile;
 
@@ -183,6 +191,17 @@ public final class VmEngine {
     ctx = c;
     store = VmStore.get(c);
     gfxMode = store.prefs().getInt("gfxMode", 0);
+    guest = new GuestShell(shareDir(), new GuestShell.Io() {
+      @Override
+      public void send(String line) {
+        VmEngine.this.send(line);
+      }
+
+      @Override
+      public Object session() {
+        return vm;
+      }
+    });
     // App 被杀时「两种模式对比」可能做到一半：运行模式选项还停在对比换过去的那个，这里还原
     PerfCompare.Plan left = loadPlan();
     if (left != null) {
@@ -237,6 +256,38 @@ public final class VmEngine {
 
   public boolean hasConsole() {
     return console != null;
+  }
+
+  /** 有活要在后台接着做：前台服务和通知看它（虚拟机开着、下载、导入系统、复制 / 备份……） */
+  public boolean working() {
+    return running() || busy || downloading || importingSys || job != null;
+  }
+
+  /**
+   * 现在不能动这台的磁盘（删除、恢复出厂、换系统、快照、复制、修补 init_boot……）的原因；null = 可以。
+   * 会改 /data 或 init_boot 的入口都先问它：点了开机、进程还没起来的那一两秒 isRunning 还是 false。
+   */
+  public String cannotModify(VmConfig c) {
+    if (isRunning(c)) return "先关机";
+    if (busy && current != null && c != null && current.id.equals(c.id)) return "正在准备开机，稍后再试";
+    if (job != null) return job + "，等它做完";
+    if (importingSys) return "正在导入系统，等导入完";
+    return null;
+  }
+
+  /**
+   * 现在不能往虚拟机里送命令（发文件、取文件、装 APK、输入文字……）的原因；null = 可以。
+   * 抓现场、测流畅度、测速、KSU 的脚本在控制台前台跑着，这时发的命令会排在后面，还会混进它们的输出。
+   */
+  public String guestBusy() {
+    if (!booted()) return "等安卓启动完成";
+    if (stopping || shuttingDown) return "虚拟机正在关机";
+    if (rebootReqAt != 0 && SystemClock.elapsedRealtime() - rebootReqAt < 90000) return "虚拟机正在重启";
+    if (sceneBusy) return "正在抓 Settings 崩溃现场，等它结束";
+    if (smoothBusy) return "正在测流畅度，等它结束";
+    if (perfBusy && !perfHostRunning) return "正在测速，等它结束";
+    if (ksuBusy) return "KernelSU 操作还没完，等它结束";
+    return null;
   }
 
   private void setStatus(String text, int lv) {
@@ -605,9 +656,11 @@ public final class VmEngine {
     dlTotal = AndroidImage.ZIP_SIZE;
     dlStartedAt = SystemClock.elapsedRealtime();
     changed();
+    VmService.update(ctx);
     post("开始下载：" + AndroidImage.URL);
     new Thread(() -> {
       String end = null;
+      android.os.PowerManager.WakeLock wl = workLock(2 * 3600_000L);
       try {
         store.image.install((what, done, total) -> {
           dlWhat = what;
@@ -622,6 +675,8 @@ public final class VmEngine {
       }
       dlError = end;
       downloading = false;
+      unlock(wl);
+      VmService.update(ctx);
       changed();
     }, "download").start();
   }
@@ -677,9 +732,11 @@ public final class VmEngine {
     sysDone = 0;
     sysAll = size;
     changed();
+    VmService.update(ctx);
     long total = size;
     SystemImport slot = store.newGsiSlot();
     new Thread(() -> {
+      android.os.PowerManager.WakeLock wl = workLock(2 * 3600_000L);
       // 7z 要随机读：能拿到文件描述符就顺便给一个通道（拿不到也照样能导别的格式）
       // （AutoCloseInputStream 管着描述符，只关一次：两边各关一次会被 fdsan 当成错误直接杀掉）
       try (java.io.FileInputStream seekIn = openForSeek(uri);
@@ -706,6 +763,9 @@ public final class VmEngine {
         post("导入系统失败：" + why);
         toast("导入失败：" + why);
         changed();
+      } finally {
+        unlock(wl);
+        VmService.update(ctx);
       }
     }, "import-system").start();
   }
@@ -726,21 +786,109 @@ public final class VmEngine {
     void run() throws Exception;
   }
 
-  public void runJob(String what, Job j, Runnable done) {
-    job = what;
+  public interface Failed {
+    /** 界面线程；why 是给人看的原因（取消时是「已取消」） */
+    void on(String why);
+  }
+
+  /** 后台活超过这么久还没完才起前台服务（很快做完的不闪一下通知） */
+  static final long JOB_FG_DELAY_MS = 1500;
+
+  /**
+   * 在后台做一件活，做完回界面线程调 done。同时只做一件：已经有别的在做就提示并返回 false，什么也不做。
+   * 做的过程中不能开机（见 cannotStart）。抛 {@link GuestShell.Cancelled} 算取消，不算失败。
+   */
+  public boolean runJob(String what, Job j, Runnable done) {
+    return runJob(what, false, j, done, null);
+  }
+
+  /** cancelable = true：界面上给「取消」，j 要在循环里调 {@link #jobStep}；failed 在失败 / 取消时回界面线程调，参数是原因 */
+  public boolean runJob(String what, boolean cancelable, Job j, Runnable done, Failed failed) {
+    String other;
+    synchronized (this) {
+      other = job;
+      if (other == null) {
+        jobDone = 0;
+        jobAll = 0;
+        jobCancel = false;
+        jobCancelable = cancelable;
+        job = what;
+      }
+    }
+    if (other != null) {
+      toast(other + "，等它做完");
+      return false;
+    }
     changed();
+    ui.postDelayed(fgLater, JOB_FG_DELAY_MS);
     new Thread(() -> {
+      String why = null;
+      android.os.PowerManager.WakeLock wl = workLock(3600_000L);
       try {
         j.run();
+      } catch (GuestShell.Cancelled e) {
+        why = "已取消";
+        toast(what + "：已取消");
+      } catch (Throwable e) {  // 也接 OutOfMemoryError 之类：不然 job 一直不清，之后再也开不了机
+        why = e instanceof OutOfMemoryError ? "手机内存不够" : e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+        if (why.contains("ENOSPC")) why = "手机空间不够";
+        toast(what + "失败：" + why);
+        post(what + "失败：" + why);
+      } finally {
+        unlock(wl);
+        ui.removeCallbacks(fgLater);  // 要在 job 清空之前：清空之后别的活可能已经开始、排了它自己的
+        jobCancelable = false;
         job = null;
-        changed();
-        if (done != null) ui.post(done);
-      } catch (Exception e) {
-        job = null;
-        toast(what + "失败：" + e.getMessage());
+        VmService.update(ctx);
         changed();
       }
+      String w = why;
+      if (w == null) {
+        if (done != null) ui.post(done);
+      } else if (failed != null) {
+        ui.post(() -> failed.on(w));
+      }
     }, "job").start();
+    return true;
+  }
+
+  private final Runnable fgLater = new Runnable() {
+    @Override
+    public void run() {
+      if (job != null) VmService.update(ctx);
+    }
+  };
+
+  /** 后台活报进度；用户点了取消就抛 {@link GuestShell.Cancelled} */
+  public void jobStep(long done, long all) throws IOException {
+    if (jobCancel) throw new GuestShell.Cancelled();
+    jobDone = done;
+    jobAll = all;
+    changed();
+  }
+
+  public void cancelJob() {
+    if (job != null && jobCancelable) jobCancel = true;
+  }
+
+  /** 下载、导入、复制时息屏也别让 CPU 睡（带超时，进程死了系统会放）；拿不到返回 null */
+  private android.os.PowerManager.WakeLock workLock(long ms) {
+    try {
+      android.os.PowerManager.WakeLock w = ctx.getSystemService(android.os.PowerManager.class)
+          .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "vmbench:work");
+      w.setReferenceCounted(false);
+      w.acquire(ms);
+      return w;
+    } catch (Exception e) {
+      return null;
+    }
+  }
+
+  private static void unlock(android.os.PowerManager.WakeLock w) {
+    try {
+      if (w != null && w.isHeld()) w.release();
+    } catch (Exception ignored) {
+    }
   }
 
   // ---- 开机 ----
@@ -791,6 +939,9 @@ public final class VmEngine {
     sfDeaths = 0;
     stopping = false;
     shuttingDown = false;
+    lastExit = -1;
+    sawPowerDown = false;
+    guest.clear();
     startedAt = 0;
     bootedAfter = 0;
     cpuPct = -1;
@@ -837,15 +988,20 @@ public final class VmEngine {
       VmScreen.flushInput();
       abortPlan("测速：虚拟机停了，两种模式对比没做完");
       busy = false;
-      if (stopping) setStatus("已关机", IDLE);
-      else if (stage < DONE) setStatus("开机失败：停在「" + STAGES[stage][1] + "」", ERR);
-      else setStatus("已关机", IDLE);
+      int kind = endKind(stage, stopping, lastExit, sawPowerDown);
+      if (kind == END_OFF) setStatus("已关机", IDLE);
+      else if (kind == END_BOOT_FAILED) setStatus("开机失败：" + (e.startsWith("（连续") ? e.substring(1, e.length() - 1) : "停在「" + STAGES[stage][1] + "」"), ERR);
+      else setStatus("意外停止：" + exitReason(lastExit), ERR);
       writeLog(e);
       post(e);
       appendGfxLog();
       post(deviceLine());
       closeLogFile();
-      if (failed) saveFailedLog(c);
+      if (failed || kind == END_CRASHED) saveFailedLog(c);
+      if (kind == END_CRASHED) {
+        toast("「" + c.name + "」" + status);
+        VmService.notifyStopped(ctx, c, status);
+      }
       VmService.update(ctx);
       changed();
       // 虚拟机自己退出的（开机失败，或者开完机后才崩）：存一份诊断摘要进「历史」。这里已经在后台线程；
@@ -853,6 +1009,28 @@ public final class VmEngine {
       if (!stopping || failed) saveBootDigest(c);
       if (again) ui.post(() -> start(c));
     }, "vm").start();
+  }
+
+  static final int END_OFF = 0, END_BOOT_FAILED = 1, END_CRASHED = 2;
+
+  /**
+   * 虚拟机进程结束了，算哪一种：App 让它停的、安卓里自己关机的（内核打过 Power down，或者退出码 0）= 已关机；
+   * 没开完机就停 = 开机失败；开完机以后被系统杀掉、内核崩溃 = 意外停止（以前也写「已关机」，看不出问题）。
+   */
+  static int endKind(int stage, boolean stopping, int exit, boolean sawPowerDown) {
+    if (stopping) return END_OFF;
+    if (stage < DONE) return END_BOOT_FAILED;
+    return exit == 0 || sawPowerDown ? END_OFF : END_CRASHED;
+  }
+
+  static String exitReason(int exit) {
+    if (exit == 137 || exit == 9) return "被手机系统杀掉了（多半是子进程数超限，或者手机内存不够）";
+    return exit < 0 ? "没能运行" : "内核退出码 " + exit;
+  }
+
+  /** 连续几次「还没开完机就重启」：开完过机的重启是用户或模块要的，不算，并且把计数清零 */
+  static int nextQuickReboots(int prev, double sec, boolean booted) {
+    return sec < 120 && !booted ? prev + 1 : 0;
   }
 
   private String gfxFeatures(int mode) {
@@ -920,6 +1098,7 @@ public final class VmEngine {
       int quickReboots = 0;
       while (true) {
         String desc = BootLoader.prepareInitrd(ctx, dir, initrd);
+        if (stopping) return "（重启途中按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
         post(desc);
         long t0 = System.nanoTime();
@@ -927,8 +1106,8 @@ public final class VmEngine {
         if (lastExit != REBOOT_EXIT || stopping) return end;
         writeLog(end);
         post(end);
-        if ((System.nanoTime() - t0) / 1e9 < 120 && ++quickReboots >= 3)
-          return "（连续 3 次开机不到 2 分钟就重启，停下了。可以在「KernelSU」里还原原版 init_boot 再启动）";
+        quickReboots = nextQuickReboots(quickReboots, (System.nanoTime() - t0) / 1e9, bootDoneAt != 0);
+        if (quickReboots >= 3) return "（连续 3 次没开完机就重启，停下了。可以在「KernelSU」里还原原版 init_boot 再启动）";
         post("—— 虚拟机里要求重启：重新读 init_boot，再开机 ——");
         bootDoneAt = 0;
         rebootReqAt = 0;
@@ -1199,6 +1378,7 @@ public final class VmEngine {
     } catch (Exception e) {
       post("注意：调不了虚拟机进程优先级（" + e.getMessage() + "）");
     }
+    if (stopping) throw new IOException("按了停止");
     Process p;
     try {
       p = pb.start();
@@ -1210,6 +1390,7 @@ public final class VmEngine {
     }
     vm = p;
     vmPid = pidOf(p);
+    if (stopping) p.destroy();  // 按停止和进程起来撞在一起：forceStop 那时 vm 还是空的
     HostWatch.start(ctx, t0, vmPid);
     post("宿主调度优先级：虚拟机进程 nice " + hostNice(vmPid) + "（目标 " + VM_HOST_NICE + "）");
     console = new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8);
@@ -1276,6 +1457,10 @@ public final class VmEngine {
       setStatus("重启中……", WORK);
       return;
     }
+    if (line.startsWith("reboot: Power down")) {
+      sawPowerDown = true;
+      if (stage >= DONE) return;
+    }
     if (line.contains("InitFatalReboot") || line.startsWith("reboot: ")) {
       if (!shuttingDown) setStatus("安卓 init 出错要求重启（停在：" + STAGES[stage][1] + "），请分享日志", ERR);
       return;
@@ -1293,6 +1478,9 @@ public final class VmEngine {
           c.save();
           setStatus("运行中", OK);
           send(probeCmd());
+          // 通知在这里发，不靠界面：App 从最近任务划掉以后界面监听就没了
+          VmService.update(ctx);
+          if (store.prefs().getBoolean("notifyBoot", true)) VmService.notifyBooted(ctx, c);
           ui.post(() -> {
             for (Listener l : listeners) l.onBooted(c);
           });
@@ -1597,17 +1785,25 @@ public final class VmEngine {
 
   // ---- 关机、重启、控制台 ----
 
+  /** 一个线程按顺序写（以前每条一个线程，连着发两条不保证先后） */
+  private final java.util.concurrent.ExecutorService sender = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+    Thread t = new Thread(r, "console-send");
+    t.setDaemon(true);
+    return t;
+  });
+
   public void send(String cmd) {
     Writer w = console;
     if (w == null) return;
-    new Thread(() -> {
+    sender.execute(() -> {
+      if (console != w) return;  // 排队期间虚拟机停了或重启了：这一条是发给上一次开机的
       try {
         w.write(cmd + "\n");
         w.flush();
       } catch (Exception e) {
         post("（发送失败：" + e.getMessage() + "）");
       }
-    }).start();
+    });
   }
 
   /** 控制台里敲的命令（日志页下面的输入框） */
@@ -1671,6 +1867,16 @@ public final class VmEngine {
       remodeOnReboot = true;  // 重启也重新读「运行模式」选项（和附加内核参数一样），不只是两种模式对比那一次
       rebootReqAt = SystemClock.elapsedRealtime();
       send(smoothInterrupt() + "su 0 reboot");
+      // 控制台卡住或安卓不响应：和关机一样有个兜底，停掉再开（正常重启时循环接手后会把 rebootReqAt 清 0、vm 也换了）
+      Process p = vm;
+      long at = rebootReqAt;
+      ui.postDelayed(() -> {
+        if (vm != null && vm == p && !stopping && rebootReqAt == at) {
+          post("（60 秒没重启，停掉再开）");
+          restartPending = true;
+          forceStop();
+        }
+      }, 60000);
       return;
     }
     restartPending = true;

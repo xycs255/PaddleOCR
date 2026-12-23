@@ -257,17 +257,18 @@ fun renameVm(c: VmConfig, onDone: () -> Unit = {}) {
   }
 }
 
+/** 现在不能动这台的磁盘就提示原因并返回 true（弹确认框之前和点了确认之后各查一次：中间可能开了机） */
+fun refuseModify(c: VmConfig): Boolean {
+  val why = engine.cannotModify(c) ?: return false
+  AppState.host.toast(why)
+  return true
+}
+
 /** 删除这台（先确认）；开着的不让删。删完回首页 */
 fun deleteVmConfirm(c: VmConfig) {
-  if (engine.isRunning(c)) {
-    AppState.host.toast("先关机再删除")
-    return
-  }
-  if (engine.busy && engine.current?.id == c.id) {  // 点了开机、进程还没起来
-    AppState.host.toast("正在准备开机，稍后再删除")
-    return
-  }
+  if (refuseModify(c)) return
   AppState.confirm("删除「${c.name}」？", "这台的 /data、设置和日志全删掉，不能恢复。系统镜像留着。", "删除", danger = true) {
+    if (refuseModify(c)) return@confirm
     store.delete(c)
     AppState.reset()
   }
@@ -275,11 +276,9 @@ fun deleteVmConfirm(c: VmConfig) {
 
 /** 恢复出厂（先确认）：清空 /data，系统和设置保留；开着的不让做 */
 fun factoryResetConfirm(c: VmConfig) {
-  if (engine.isRunning(c)) {
-    AppState.host.toast("先关机再恢复出厂")
-    return
-  }
+  if (refuseModify(c)) return
   AppState.confirm("恢复出厂「${c.name}」？", "清空 /data，装的 App 和数据都没了，系统和设置保留。", "恢复出厂", danger = true) {
+    if (refuseModify(c)) return@confirm
     engine.runJob("恢复出厂", { store.factoryReset(c) }) { AppState.host.toast("已恢复出厂") }
   }
 }
@@ -287,15 +286,9 @@ fun factoryResetConfirm(c: VmConfig) {
 /** 换系统（先确认，会清空 /data）：want = VmConfig.STOCK 或 VmConfig.gsi(id)；换完回调 onDone */
 fun switchSystemConfirm(c: VmConfig, want: String, onDone: () -> Unit = {}) {
   if (want == c.system) return
-  if (engine.isRunning(c)) {
-    AppState.host.toast("开着时不能换系统，先关机")
-    return
-  }
+  if (refuseModify(c)) return
   AppState.confirm("换系统？", "要清空这台的 /data（装的 App 和数据都没了）。", "清空并换", danger = true) {
-    if (engine.isRunning(c)) {
-      AppState.host.toast("开着时不能换系统，先关机")
-      return@confirm
-    }
+    if (refuseModify(c)) return@confirm
     engine.runJob("换系统", {
       c.system = want
       c.save()

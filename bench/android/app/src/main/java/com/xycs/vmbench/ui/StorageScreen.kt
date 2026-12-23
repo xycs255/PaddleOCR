@@ -299,7 +299,8 @@ private fun PhoneGlyph(failed: Boolean) {
 /** 清理缓存：共享目录清空，App 缓存目录里除渲染器 gfx 文件以外的删掉。在后台做，做完回界面线程 */
 private fun cleanCache(done: () -> Unit) {
   Thread({
-    engine.shareDir().listFiles()?.forEach { VmStore.deleteTree(it) }
+    // 点开头的是正在用的（.run = 往虚拟机里送的命令，.clip = 剪贴板）：虚拟机开着时不能动，没开时开机会自己清
+    engine.shareDir().listFiles()?.forEach { if (!(engine.running() && it.name.startsWith("."))) VmStore.deleteTree(it) }
     store.ctx.cacheDir.listFiles()?.forEach { if (!it.name.contains("gfx")) VmStore.deleteTree(it) }
     android.os.Handler(android.os.Looper.getMainLooper()).post {
       AppState.host.toast("已清理缓存")
@@ -314,6 +315,8 @@ private fun confirmDeleteAll(busy: Boolean) {
     engine.running() -> "先关机再删除全部数据"
     engine.downloading -> "正在下载，等下载停了再删"
     engine.importingSys -> "正在导入系统，等导入完再删"
+    engine.busy -> "正在准备开机，稍后再删"
+    engine.job != null -> engine.job + "，等它做完再删"
     busy -> "正在清理，稍等"
     else -> null
   }

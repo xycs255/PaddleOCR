@@ -49,14 +49,18 @@ sealed interface Route {
 /** 手机这边的事（选文件、分享、重开 App……），VmActivity 实现 */
 interface Host {
   fun pick(mimes: Array<String>, cb: (android.net.Uri) -> Unit)
+  /** 一次选多个文件；什么都没选不回调 */
+  fun pickMany(mimes: Array<String>, cb: (List<android.net.Uri>) -> Unit)
+  /** 让人选一个位置新建文件（备份导出、安卓 10 以下存文件），回调它的 Uri */
+  fun createDoc(name: String, cb: (android.net.Uri) -> Unit)
   fun share(text: String, title: String)
   fun copy(text: String)
   /** 把文字存成手机 Download 里的一个文件，返回它的 Uri；存不了（安卓 10 以下、不让写）返回 null 并提示。哪个线程调都行。 */
   fun saveText(name: String, text: String): android.net.Uri?
-  /** 同上，内容由 write 往流里写（大文件用，放后台线程调） */
-  fun saveFile(name: String, write: (java.io.OutputStream) -> Unit): android.net.Uri?
+  /** 同上，内容由 write 往流里写（大文件用，放后台线程调）。subDir 不为空就放进 Download/subDir */
+  fun saveFile(name: String, mime: String = "text/plain", subDir: String? = null, write: (java.io.OutputStream) -> Unit): android.net.Uri?
   /** 用系统分享把 saveText / saveFile 存的文件发出去 */
-  fun shareFile(uri: android.net.Uri, title: String)
+  fun shareFile(uri: android.net.Uri, title: String, mime: String = "text/plain")
   fun toast(msg: String)
   fun relaunch(bootId: String?)
   fun openUrl(url: String)
@@ -156,8 +160,8 @@ object AppState {
     dialog = DialogSpec(title, message, "知道了", cancel = null)
   }
 
-  fun ask(title: String, initial: String, hint: String = "", message: String? = null, onOk: (String) -> Unit) {
-    dialog = DialogSpec(title, message, "保存", input = initial, inputHint = hint, onConfirm = onOk)
+  fun ask(title: String, initial: String, hint: String = "", message: String? = null, confirm: String = "保存", onOk: (String) -> Unit) {
+    dialog = DialogSpec(title, message, confirm, input = initial, inputHint = hint, onConfirm = onOk)
   }
 
   /** 从一列选项里选一个（选中就关；没有确认按钮） */

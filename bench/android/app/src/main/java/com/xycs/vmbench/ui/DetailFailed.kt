@@ -63,7 +63,8 @@ fun DetailFailed(c: VmConfig) {
           h.forEachIndexed { i, f ->
             val sp = sizeParts(f.bytes)
             ListRow(
-              title = fmtDateTime(f.atMs), sub = "停在第 ${f.stage + 1} 步 · ${STEP_SHORT[f.stage.coerceIn(0, STEP_SHORT.size - 1)]}",
+              title = fmtDateTime(f.atMs), sub = if (f.stage >= STEP_SHORT.size - 1) "开完机之后意外停止"
+                else "停在第 ${f.stage + 1} 步 · ${STEP_SHORT[f.stage.coerceIn(0, STEP_SHORT.size - 1)]}",
               value = sp.first + " " + sp.second, chevron = true, divider = i < h.size - 1, minHeight = 58.dp,
               onClick = { AppState.go(Route.LogFile(c.id, f.file.path)) },
             )
@@ -81,6 +82,9 @@ private fun failedStage(c: VmConfig, hist: List<FailInfo>?): Int? {
   return hist?.firstOrNull()?.stage?.coerceIn(0, VmEngine.STAGES.size - 1)
 }
 
+/** 开完机以后才停的叫「意外停止」，没开完的叫「开机失败」 */
+internal fun failWord(stage: Int?): String = if (stage != null && stage >= VmEngine.DONE) "意外停止" else "开机失败"
+
 /** 结果卡：失败的缩略图 + 状态 + 系统 / 硬件 + 运行方式 + 最后一次尝试；下面是诊断框 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -89,9 +93,9 @@ private fun FailedResultCard(c: VmConfig, hist: List<FailInfo>?) {
   val p = LocalPal.current
   AppCard(radius = Dim.R32, padding = PaddingValues(20.dp), elevated = true) {
     Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-      PhoneThumb(c, 88.dp, VmPhase.Failed, allowLive = false, desc = "${c.name}开机失败，没有画面", onClick = null)
+      PhoneThumb(c, 88.dp, VmPhase.Failed, allowLive = false, desc = "${c.name}${failWord(failedStage(c, hist))}，没有画面", onClick = null)
       Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        StatusPill(PillKind2.Failed, "开机失败")
+        StatusPill(PillKind2.Failed, failWord(failedStage(c, hist)))
         Column {
           T(store.systemName(c), 15, p.text, FontWeight.SemiBold, lineHeight = 21)
           T(store.summary(c), 13, p.text2, lineHeight = 20)
@@ -129,9 +133,10 @@ private fun FailedDiag(c: VmConfig, hist: List<FailInfo>?) {
   // 引擎报的原因（去掉「开机失败：」前缀）；换过 App 之后没有，就只说有日志
   // 引擎的「停在「zygote（Java 层）」」和上面的标题重复、步骤名也不一样，这种就换成一句话
   val body = if (e.current?.id == c.id && e.level == VmEngine.ERR) {
-    val s = e.status.removePrefix("开机失败：")
+    val s = e.status.removePrefix("开机失败：").removePrefix("意外停止：")
     if (s.startsWith("停在")) "没有开完，已停止。" else s
-  } else "上次开机没有开完就停了，那一次的日志已经存下来了。"
+  } else if (stage != null && stage >= last) "上次开完机以后自己停了，那一次的日志已经存下来了。"
+  else "上次开机没有开完就停了，那一次的日志已经存下来了。"
   Column(
     Modifier.fillMaxWidth().clip(RoundedCornerShape(Dim.R22)).background(p.card2).padding(16.dp),
     verticalArrangement = Arrangement.spacedBy(14.dp),

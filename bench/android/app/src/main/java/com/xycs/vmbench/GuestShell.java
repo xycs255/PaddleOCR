@@ -1,0 +1,261 @@
+package com.xycs.vmbench;
+
+import java.io.Closeable;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+
+/**
+ * 在虚拟机里跑一段脚本并拿到真实结果（退出码、标准输出、标准错误）。
+ *
+ * <p>原来的办法是往控制台敲一行、再在日志里等某个字样：命令会回显、和内核日志混在一起、整行写进 last.log（输的密码也会），
+ * 前台有别的命令时还要排队。这里换成经共享目录（宿主 files/vmshare = 客户机 /mnt/vmshare）走文件：
+ * <ol>
+ *   <li>宿主建 {@code .run/<8 位十六进制>/}，放脚本正文 {@code cmd}、固定的 {@code go.sh} 和要带进去的文件；
+ *   <li>控制台只敲一行纯 ASCII，让它在后台跑 go.sh（setsid 新会话，控制台立刻空出来；nsenter 进 pid 1 的挂载空间，
+ *       控制台 shell 起得早，它自己那个空间里看不全 /apex）；
+ *   <li>go.sh 写 pid、out、err，最后把 rc.tmp 改名成 rc，宿主看到 rc 就是跑完了。
+ * </ol>
+ * 文件名、正文、输出都不经过控制台，所以没有转义和泄密问题。
+ *
+ * <p>都是阻塞调用，在后台线程用：
+ * <pre>
+ * try (GuestShell.Task t = engine.guest.open()) {
+ *   copy(in, t.file("f0"));
+ *   GuestShell.Res r = t.exec("cat f0 &gt; " + GuestShell.sq(path), 60_000, null);
+ *   if (r.rc != 0) throw new IOException(r.errText());
+ * }
+ * </pre>
+ * 脚本的当前目录就是这次的目录，以 root 运行，标准输入是 /dev/null。
+ */
+public final class GuestShell {
+  /** 控制台和虚拟机状态（VmEngine 实现；测试里换成假的） */
+  public interface Io {
+    /** 往控制台敲一行 */
+    void send(String line);
+
+    /** 这次开机的标识：没在跑返回 null。跑的过程中变了 = 虚拟机停了或重启了 */
+    Object session();
+  }
+
+  /** 约每 200 毫秒调一次：更新进度，或者抛 {@link Cancelled} 取消 */
+  public interface Tick {
+    void tick() throws IOException;
+  }
+
+  /** 用户取消了（不当成出错） */
+  public static class Cancelled extends IOException {
+    public Cancelled() {
+      super("已取消");
+    }
+  }
+
+  public static final class Res {
+    public final int rc;
+    public final byte[] out, err;
+
+    Res(int rc, byte[] out, byte[] err) {
+      this.rc = rc;
+      this.out = out;
+      this.err = err;
+    }
+
+    public String outText() {
+      return new String(out, StandardCharsets.UTF_8).trim();
+    }
+
+    public String errText() {
+      return new String(err, StandardCharsets.UTF_8).trim();
+    }
+  }
+
+  public static final String GUEST_SHARE = "/mnt/vmshare";
+  static final String RUN_DIR = ".run";
+  /** 输出最多读回这么多（列目录、pm 的输出都远小于它；大内容让脚本自己写文件） */
+  private static final int MAX_OUT = 4 << 20;
+  /** 文件名在客户机里是任意字节：路径全程用 ISO_8859_1 的字符串来回（一个字节一个字符），只在显示时按 UTF-8 解 */
+  private static final Charset RAW = StandardCharsets.ISO_8859_1;
+
+  /** 括号里再跑一层：脚本里写 exit 也不会跳过后面写 rc */
+  static final String GO_SH = "cd \"${0%/*}\" || exit 1\n"
+      + "echo $$ >pid.tmp\nmv pid.tmp pid\n"
+      + "(. ./cmd) </dev/null >out 2>err\n"
+      + "echo $? >rc.tmp\nmv rc.tmp rc\n";
+
+  private final File share;
+  private final Io io;
+  private final SecureRandom rnd = new SecureRandom();
+  /** 等脚本开始跑的时间（毫秒）：过了还没有 pid 文件，多半是控制台被前台命令占着。测试里调小 */
+  long startTimeoutMs = 20_000;
+  long pollMs = 200;
+
+  public GuestShell(File share, Io io) {
+    this.share = share;
+    this.io = io;
+  }
+
+  // ---- 转义 ----
+
+  /** 单引号包起来，给 sh 用。参数是「原始字节」字符串（见 {@link #raw}）或纯 ASCII */
+  public static String sq(String s) {
+    if (s.indexOf('\0') >= 0) throw new IllegalArgumentException("有空字符");
+    return "'" + s.replace("'", "'\\''") + "'";
+  }
+
+  /** 普通文字 → 原始字节字符串（写进脚本时每个字符正好一个字节） */
+  public static String raw(String s) {
+    return new String(s.getBytes(StandardCharsets.UTF_8), RAW);
+  }
+
+  /** 原始字节字符串 → 给人看的文字 */
+  public static String show(String raw) {
+    return new String(raw.getBytes(RAW), StandardCharsets.UTF_8);
+  }
+
+  // ---- 跑 ----
+
+  /** 开机前 / 虚拟机停了以后：清掉上次剩下的 */
+  public void clear() {
+    VmStore.deleteTree(new File(share, RUN_DIR));
+  }
+
+  /** 控制台上敲的那一行（只有固定文字和十六进制编号） */
+  static String line(String id) {
+    // su 0 在 user 版 GSI 上是 vinit 定义的函数，会直接执行后面的 sh；没有 nsenter 就留在现在的挂载空间，文件类命令照样能用
+    return "su 0 sh -c 'mkdir -p /mnt/vmshare; N=\"nsenter -t 1 -m --\"; command -v nsenter >/dev/null || N=; "
+        + "setsid $N sh -c \"grep -q \\\" /mnt/vmshare hostfs \\\" /proc/mounts || mount -t hostfs none /mnt/vmshare; "
+        + "exec sh /mnt/vmshare/" + RUN_DIR + "/" + id + "/go.sh\" </dev/null >/dev/null 2>&1 &'";
+  }
+
+  /** 开一次：建好目录，之后往里放文件、跑脚本；用完 close 会把目录删掉 */
+  public Task open() throws IOException {
+    if (io.session() == null) throw new IOException("虚拟机没在运行");
+    byte[] b = new byte[4];
+    for (int i = 0; i < 5; i++) {
+      rnd.nextBytes(b);
+      StringBuilder id = new StringBuilder();
+      for (byte x : b) id.append(String.format(java.util.Locale.ROOT, "%02x", x & 0xff));
+      File d = new File(new File(share, RUN_DIR), id.toString());
+      if (d.mkdirs()) return new Task(id.toString(), d);
+    }
+    throw new IOException("共享目录写不了（手机空间满了？）");
+  }
+
+  /** 只跑一段脚本，不带文件 */
+  public Res run(String script, long timeoutMs) throws IOException {
+    try (Task t = open()) {
+      return t.exec(script, timeoutMs, null);
+    }
+  }
+
+  public final class Task implements Closeable {
+    private final String id;
+    private final File dir;
+
+    Task(String id, File dir) {
+      this.id = id;
+      this.dir = dir;
+    }
+
+    /** 这次目录里的一个文件（宿主这边）；脚本里用同样的名字就能读写 */
+    public File file(String name) {
+      if (name.indexOf('/') >= 0 || name.startsWith(".")) throw new IllegalArgumentException(name);
+      return new File(dir, name);
+    }
+
+    /** 这次目录在客户机里的路径（给不看当前目录的命令用，比如 pm） */
+    public String guestDir() {
+      return GUEST_SHARE + "/" + RUN_DIR + "/" + id;
+    }
+
+    /**
+     * 跑脚本，等它结束。script 是「原始字节」字符串：里面的路径用 sq(raw 路径)。
+     * 没能开始、超时、虚拟机停了、被取消都抛 IOException（消息是能直接给人看的中文）；脚本自己失败看 {@link Res#rc}。
+     */
+    public Res exec(String script, long timeoutMs, Tick tick) throws IOException {
+      Object ses = io.session();
+      if (ses == null) throw new IOException("虚拟机没在运行");
+      for (String n : new String[] {"pid", "rc", "rc.tmp", "out", "err"}) new File(dir, n).delete();
+      write(new File(dir, "cmd"), (script + "\n").getBytes(RAW));
+      write(new File(dir, "go.sh"), GO_SH.getBytes(RAW));
+      File rc = new File(dir, "rc"), pid = new File(dir, "pid");
+      io.send(line(id));
+      long t0 = System.nanoTime();
+      boolean begun = false;
+      while (!rc.exists()) {
+        long ms = (System.nanoTime() - t0) / 1_000_000;
+        if (io.session() != ses) throw new IOException("虚拟机停了，没做完");
+        if (!begun) {
+          begun = pid.exists();
+          if (!begun && ms > startTimeoutMs) {
+            // 那一行还在控制台排队：close 会删掉目录，轮到它时找不到 go.sh 就自己结束，不会迟到地执行
+            throw new IOException("虚拟机的控制台没有响应（可能有命令占着前台：去日志页发 Ctrl-C 或重启虚拟机）");
+          }
+        }
+        if (ms > timeoutMs) {
+          kill();
+          throw new IOException("等了 " + Math.max(1, timeoutMs / 1000) + " 秒还没做完，已停止");
+        }
+        try {
+          if (tick != null) tick.tick();
+          Thread.sleep(pollMs);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          kill();
+          throw new Cancelled();
+        } catch (IOException | RuntimeException e) {
+          kill();
+          throw e;
+        }
+      }
+      int code;
+      try {
+        code = Integer.parseInt(new String(read(rc, 32), RAW).trim());
+      } catch (NumberFormatException e) {
+        throw new IOException("虚拟机里的脚本没有正常结束");
+      }
+      return new Res(code, read(new File(dir, "out"), MAX_OUT), read(new File(dir, "err"), 64 << 10));
+    }
+
+    /** 结束整个会话（setsid 之后 go.sh 的 pid 就是进程组号）；还没开始就让它开始时读不到脚本 */
+    private void kill() {
+      new File(dir, "go.sh").delete();
+      String p;
+      try {
+        p = new String(read(new File(dir, "pid"), 32), RAW).trim();
+      } catch (IOException e) {
+        return;
+      }
+      if (p.matches("[1-9][0-9]{0,9}")) io.send("su 0 sh -c 'kill -9 -" + p + "' 2>/dev/null");  // 不写 --：有的 sh 不认
+    }
+
+    @Override
+    public void close() {
+      VmStore.deleteTree(dir);
+    }
+  }
+
+  private static void write(File f, byte[] b) throws IOException {
+    try (FileOutputStream o = new FileOutputStream(f)) {
+      o.write(b);
+    }
+  }
+
+  private static byte[] read(File f, int max) throws IOException {
+    if (!f.exists()) return new byte[0];
+    try (FileInputStream in = new FileInputStream(f)) {
+      byte[] b = new byte[(int) Math.min(max, Math.max(0, in.getChannel().size()))];
+      int n = 0;
+      while (n < b.length) {
+        int k = in.read(b, n, b.length - n);
+        if (k < 0) break;
+        n += k;
+      }
+      return n == b.length ? b : java.util.Arrays.copyOf(b, n);
+    }
+  }
+}

@@ -38,6 +38,19 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     pickCb = null
     if (uri != null && cb != null) cb(uri)
   }
+  private var pickManyCb: ((List<Uri>) -> Unit)? = null
+  private val pickerMany = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+    val cb = pickManyCb
+    pickManyCb = null
+    if (uris.isNotEmpty() && cb != null) cb(uris)
+  }
+  private var createCb: ((Uri) -> Unit)? = null
+  // 类型写死 octet-stream：写成 zip 之类，有的文件管理器会自作主张给名字补后缀
+  private val creator = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+    val cb = createCb
+    createCb = null
+    if (uri != null && cb != null) cb(uri)
+  }
   private val notifPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
   override fun onCreate(state: Bundle?) {
@@ -143,8 +156,6 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
   }
 
   override fun onBooted(c: VmConfig) {
-    VmService.update(this)
-    if (engine.store.prefs().getBoolean("notifyBoot", true)) VmService.notifyBooted(this, c)
     val top = AppState.top
     // 开机中页的「开好后自动进入画面」只管这一次；没碰过就用这台自己的设置
     val enter = AppState.autoEnterOnce ?: c.autoEnter
@@ -181,6 +192,24 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     }
   }
 
+  override fun pickMany(mimes: Array<String>, cb: (List<Uri>) -> Unit) {
+    pickManyCb = cb
+    try {
+      pickerMany.launch(mimes)
+    } catch (e: Exception) {
+      toast("打不开文件选择器：${e.message}")
+    }
+  }
+
+  override fun createDoc(name: String, cb: (Uri) -> Unit) {
+    createCb = cb
+    try {
+      creator.launch(name)
+    } catch (e: Exception) {
+      toast("打不开文件选择器：${e.message}")
+    }
+  }
+
   override fun share(text: String, title: String) {
     val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
     startActivity(Intent.createChooser(i, title))
@@ -194,7 +223,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
   override fun saveText(name: String, text: String): Uri? = saveFile(name) { it.write(text.toByteArray(Charsets.UTF_8)) }
 
   /** 存到 Download（MediaStore，不用存储权限）。可以在后台线程调：提示都切回界面线程 */
-  override fun saveFile(name: String, write: (java.io.OutputStream) -> Unit): Uri? {
+  override fun saveFile(name: String, mime: String, subDir: String?, write: (java.io.OutputStream) -> Unit): Uri? {
     if (Build.VERSION.SDK_INT < 29) {
       runOnUiThread { toast("安卓 10 以下存不了文件，请用「复制摘要」") }
       return null
@@ -203,7 +232,8 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     return try {
       val v = android.content.ContentValues().apply {
         put(MediaStore.Downloads.DISPLAY_NAME, name)
-        put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+        put(MediaStore.Downloads.MIME_TYPE, mime)
+        if (subDir != null) put(MediaStore.Downloads.RELATIVE_PATH, "Download/$subDir")
         put(MediaStore.Downloads.IS_PENDING, 1)
       }
       uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: throw Exception("Download 不让写")
@@ -217,14 +247,15 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
         if (uri != null) contentResolver.delete(uri, null, null)
       } catch (ignored: Exception) {
       }
+      if (e is GuestShell.Cancelled) throw e  // 取消不是出错，让调用方去说
       runOnUiThread { toast("存文件失败：${e.message}") }
       null
     }
   }
 
-  override fun shareFile(uri: Uri, title: String) {
+  override fun shareFile(uri: Uri, title: String, mime: String) {
     try {
-      val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_STREAM, uri)
+      val i = Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM, uri)
         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
       i.clipData = ClipData.newRawUri(title, uri)
       startActivity(Intent.createChooser(i, title).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
