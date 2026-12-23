@@ -62,7 +62,7 @@ public final class LabProtocol {
   public static final Set<String> PROC_LOCAL = set("lab.ping", "lab.selftest", "lab.off", "cancel", "history.list",
       "root.virt", "root.cpufreq", "root.thermal", "root.selinux", "root.sample");
   /** 文字回传开关管的动作：输出里有开机摘要 / 控制台 / 日志文字（另外 vm.boot 且 digest=true 也算，见 {@link #isTextGated}） */
-  public static final Set<String> TEXT_GATED = set("digest.collect", "log.tail", "vm.netdiag", "vm.scene");
+  public static final Set<String> TEXT_GATED = set("digest.collect", "log.tail", "vm.netdiag", "vm.scene", "vm.check");
 
   /** 这条动作的输出文字是否受「文字回传」开关管（vm.boot 要看 digest 参数）。 */
   public static boolean isTextGated(String action, boolean digestParam) {

@@ -107,6 +107,12 @@ public final class VmSound {
     return error;
   }
 
+  /** 手机的播放器现在打不开的原因；能打开就是 null（别的出错、已经过去的不算） */
+  static String openError() {
+    String e = error;
+    return e != null && e.startsWith(Player.OPEN_FAILED) ? e : null;
+  }
+
   /** 这次开机有没有声音通道：没有的话「静音」没有意义，工具面板不放那一格 */
   public static boolean live() {
     return live;
@@ -284,6 +290,8 @@ public final class VmSound {
     volatile int opens, rate, channels, underruns, reopens;
     /** 微秒：几次放音的采样率可能不一样，不能直接加帧数 */
     volatile long played, silence, dropped;
+    /** played 里不是全零的部分 */
+    volatile long heard;
     volatile long lost, lastMs;
     volatile int peak;
 
@@ -382,6 +390,7 @@ public final class VmSound {
       if (frames == 0) return;
       int peak = peak(buf, n);
       if (peak > st.peak) st.peak = peak;
+      if (peak > 0) st.heard += us(frames);
       st.played += us(frames);
       st.lastMs = nowMs;
       gate.played((int) (frames * 1000L / rate), peak > 0 && !muted);

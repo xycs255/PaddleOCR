@@ -158,7 +158,7 @@ public class LabEngineLinkTest {
     @Test
     public void textGateDropsGatedText() throws Exception {
         LabEngineLink l = make(false);
-        for (String a : new String[] {"digest.collect", "log.tail", "vm.netdiag", "vm.scene"}) {
+        for (String a : new String[] {"digest.collect", "log.tail", "vm.netdiag", "vm.scene", "vm.check"}) {
             EngineLink.Result r = l.run(req(a), new EngineLink.Cancel());
             assertNull(a, r.digestText);
             assertEquals(a, Integer.valueOf(1), r.metrics.get("text_off"));

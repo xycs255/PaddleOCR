@@ -58,6 +58,18 @@ final class SelfCheck {
     /** 这次开机的声音统计；没有声卡返回 null */
     VmSound.Stats sound();
 
+    /** 手机的播放器打不开的原因；null = 没有问题 */
+    String soundError();
+
+    /** 手机这边点了静音 */
+    boolean soundMuted();
+
+    /** 等开机后自动跑的诊断都发出去（它们占着控制台）；开机早就过了就马上返回 */
+    void settle() throws IOException;
+
+    /** 转成横屏以后又被别人转回去了（或者正在转） */
+    boolean turnedBack();
+
     /** 现在不能试横屏的原因；null = 可以 */
     String cannotRotate();
 
@@ -94,8 +106,15 @@ final class SelfCheck {
     final long time;
     final String version;
     final List<Item> items;
+    /** 没做完就取消了，后面的都是「没测」 */
+    final boolean partial;
 
     Report(long time, String version, List<Item> items) {
+      this(time, version, items, false);
+    }
+
+    Report(long time, String version, List<Item> items, boolean partial) {
+      this.partial = partial;
       this.time = time;
       this.version = version;
       this.items = Collections.unmodifiableList(new ArrayList<>(items));
@@ -119,6 +138,7 @@ final class SelfCheck {
       if (count(FAIL) > 0) b.append("，没过 ").append(count(FAIL)).append(" 项");
       if (count(WARN) > 0) b.append("，留意 ").append(count(WARN)).append(" 项");
       if (count(SKIP) > 0) b.append("，没测 ").append(count(SKIP)).append(" 项");
+      if (partial) b.append("（中途取消，没做完）");
       return b.toString();
     }
 
@@ -141,7 +161,7 @@ final class SelfCheck {
     }
 
     void save(File f) throws IOException {
-      StringBuilder b = new StringBuilder("v1\t" + time + "\t" + version + "\n");
+      StringBuilder b = new StringBuilder("v1\t" + time + "\t" + version + (partial ? "\tpartial" : "") + "\n");
       for (Item i : items) b.append(i.id).append('\t').append(i.state).append('\t').append(i.name).append('\t').append(i.detail).append('\n');
       File t = new File(f.getPath() + ".tmp");
       try (FileOutputStream o = new FileOutputStream(t)) {
@@ -168,7 +188,7 @@ final class SelfCheck {
           if (st < OK || st > SKIP) return null;
           items.add(new Item(p[0], p[2], st, p[3]));
         }
-        return new Report(Long.parseLong(h[1]), h[2], items);
+        return new Report(Long.parseLong(h[1]), h[2], items, h.length > 3);
       } catch (IOException | RuntimeException e) {
         return null;
       }
@@ -196,8 +216,9 @@ final class SelfCheck {
 
   private final Host h;
   private String id, name;
+  private int total;
   // 测试里调小
-  long toneWaitMs = 5000;
+  long toneWaitMs = 5000, settleMs = 90_000;
   String tmp = "/data/local/tmp", bootcp = GuestClip.BOOTCP;
   int payload = 1 << 20;
 
@@ -205,7 +226,8 @@ final class SelfCheck {
     this.h = h;
   }
 
-  Report run(String version) throws IOException {
+  /** 取消了也返回（partial = true）：已经测出来的留着，没做的标「没测」 */
+  Report run(String version) {
     Check[] all = {
       new Check("shell", "命令通道", false, this::shell),
       new Check("system", "系统服务和时间", false, this::system),
@@ -223,29 +245,58 @@ final class SelfCheck {
     List<Item> items = new ArrayList<>();
     Object ses = h.session();
     String stop = ses == null ? "虚拟机没在运行" : null;
+    boolean cancelled = false;
+    total = all.length;
     for (int i = 0; i < all.length; i++) {
       Check c = all[i];
       id = c.id;
       name = c.name;
-      h.step(i, all.length, c.name);
-      if (stop == null && h.session() != ses) stop = "虚拟机中途停了或重启了";
-      if (stop != null && !c.local) {
-        items.add(item(SKIP, stop));
+      if (stop == null && h.session() != ses) stop = STOPPED;
+      if (cancelled || stop != null && !c.local) {
+        items.add(item(SKIP, stop != null ? stop : "取消了"));
         continue;
       }
       Item r;
       try {
+        h.step(i, all.length, c.name);
         r = c.body.run();
       } catch (GuestShell.Cancelled e) {
-        throw e;
+        cancelled = true;
+        r = item(SKIP, "取消了");
       } catch (IOException | RuntimeException e) {
         r = item(FAIL, e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
       }
+      // 做到一半虚拟机没了：这一项的失败说明不了什么
+      if (r.state != OK && !c.local && ses != null && h.session() != ses) r = item(SKIP, stop = STOPPED);
       items.add(r);
       if (c.id.equals("shell") && r.state == FAIL) stop = "命令通道不通，做不了";
     }
-    h.step(all.length, all.length, "");
-    return new Report(h.now(), version, items);
+    return new Report(h.now(), version, items, cancelled);
+  }
+
+  private static final String STOPPED = "虚拟机中途停了或重启了";
+
+  /** 每条命令都带着它跑：点了取消马上停，不用等命令自己结束 */
+  private final GuestShell.Tick tick = this::tick;
+
+  private void tick() throws IOException {
+    h.step(-1, 0, null);
+  }
+
+  private GuestShell.Res guest(String script, long ms) throws IOException {
+    try (GuestShell.Task t = h.guest().open()) {
+      return t.exec(script, ms, tick);
+    }
+  }
+
+  private void nap(long ms) throws IOException {
+    tick();
+    try {
+      Thread.sleep(ms);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new GuestShell.Cancelled();
+    }
   }
 
   private Item item(int state, String detail) {
@@ -259,7 +310,7 @@ final class SelfCheck {
 
   /** 跑一段脚本，非 0 就抛 */
   private String sh(String script, long ms, String what) throws IOException {
-    GuestShell.Res r = h.guest().run(GuestShell.raw(script), ms);
+    GuestShell.Res r = guest(GuestShell.raw(script), ms);
     if (r.rc != 0) throw new IOException(what + "（代码 " + r.rc + "）" + tail(r));
     return r.outText();
   }
@@ -286,7 +337,27 @@ final class SelfCheck {
 
   // ---- 各项 ----
 
+  /** 刚开完机时自动诊断占着控制台，命令要排队：等到有一条能跑为止，免得把好的虚拟机说成不通 */
+  private void waitConsole() throws IOException {
+    h.settle();
+    Object ses = h.session();
+    long end = h.now() + settleMs;
+    while (true) {
+      try {
+        guest("exit 0", 30_000);
+        break;
+      } catch (GuestShell.Cancelled e) {
+        throw e;
+      } catch (IOException e) {
+        if (h.session() != ses || h.now() >= end) throw e;
+        nap(300);
+      }
+    }
+    h.step(0, total, name);
+  }
+
   private Item shell() throws IOException {
+    waitConsole();
     long t = h.now();
     String o = sh("echo uid=$(id -u); echo rel=$(getprop ro.build.version.release); echo boot=$(getprop sys.boot_completed)", 30_000, "命令没跑成");
     String took = sec(t);
@@ -323,24 +394,53 @@ final class SelfCheck {
   private Item space() throws IOException {
     String o = sh("echo mem=$(sed -n 's/^MemAvailable: *\\([0-9]*\\).*/\\1/p' /proc/meminfo)\necho all=$(sed -n 's/^MemTotal: *\\([0-9]*\\).*/\\1/p' /proc/meminfo)\n"
         + "set -- $(df -k /data | tail -n 1)\necho free=$4", 20_000, "查不了内存和空间");
-    long mem = num(val(o, "mem"), -1) / 1024, all = num(val(o, "all"), -1) / 1024, free = num(val(o, "free"), -1) / 1024;
+    long mem = num(val(o, "mem"), -1), all = num(val(o, "all"), -1), free = num(val(o, "free"), -1);
+    if (mem < 0 || all < 0 || free < 0) return item(WARN, "没查全：" + o.trim().replace('\n', '，'));
+    mem /= 1024;
+    all /= 1024;
+    free /= 1024;
     String s = "可用内存 " + mem + " / " + all + " MB，/data 剩 " + free + " MB";
-    if (all <= 0 || free < 0) return item(WARN, "没查到：" + s);
     return item(mem < 150 || free < 500 ? WARN : OK, s + (mem < 150 ? "，内存很紧" : "") + (free < 500 ? "，空间快满了" : ""));
   }
 
-  private static final Pattern POSTS = Pattern.compile("rcFBPost (\\d+) 次，平均 ([0-9.]+) ms");
+  private static final Pattern POSTS = Pattern.compile("(rcFBPost|rcCompose|rcComposeAsync|rcComposeWithoutPost) (\\d+) 次，平均 ([0-9.]+) ms");
+
+  /**
+   * 渲染器收到的帧数和平均间隔（毫秒）。合成器每帧走哪条指令看有没有要客户机自己合成的层（模糊、省电模式都会变），
+   * 所以几条都算；rcComposeWithoutPost 可能和送显成对出现，只在没有别的时才算。
+   */
+  static String[] frames(String gfx) {
+    Matcher m = POSTS.matcher(gfx);
+    int sum = 0, best = 0, alone = 0;
+    String gap = "0", aloneGap = "0";
+    while (m.find()) {
+      int n = Integer.parseInt(m.group(2));
+      if (m.group(1).equals("rcComposeWithoutPost")) {
+        alone = n;
+        aloneGap = m.group(3);
+        continue;
+      }
+      sum += n;
+      if (n > best) {
+        best = n;
+        gap = m.group(3);
+      }
+    }
+    return sum > 0 ? new String[] {"" + sum, gap} : new String[] {"" + alone, aloneGap};
+  }
 
   /** 拉下通知栏，用返回键收起：按键走的是和手指一样的触摸屏设备，动画期间渲染器应该收到很多帧 */
   private Item keys() throws IOException {
     String o;
     String gfx;
+    boolean closed = false;
     try (GuestShell.Task t = h.guest().open()) {
       h.gfxStats();  // 清零
       File ready = t.file("ready");
       boolean[] sent = new boolean[1];
       GuestShell.Res r = t.exec("timeout 8 getevent -l -c 4 >ev 2>&1 &\np=$!\ncmd statusbar expand-notifications\nsleep 1.5\necho 1 >ready\nwait $p\n"
           + "sleep 0.7\ncmd statusbar collapse\ncat ev", 40_000, () -> {
+        tick();
         if (!sent[0] && ready.exists()) {
           sent[0] = true;
           h.pressBack();
@@ -349,11 +449,14 @@ final class SelfCheck {
       o = r.outText();
       gfx = String.valueOf(h.gfxStats());
       if (r.rc != 0) throw new IOException("脚本没跑成" + tail(r));
+      closed = true;
+    } finally {
+      if (!closed) quiet("cmd statusbar collapse");  // 取消、超时：别让通知栏一直挂着
     }
     boolean key = o.contains("KEY_BACK") || o.contains("009e");
-    Matcher m = POSTS.matcher(gfx);
-    int frames = m.find() ? Integer.parseInt(m.group(1)) : 0;
-    String f = frames > 0 ? "通知栏动画出了 " + frames + " 帧，平均间隔 " + m.group(2) + " 毫秒" : "通知栏动画期间渲染器没收到画面";
+    String[] fr = frames(gfx);
+    int frames = Integer.parseInt(fr[0]);
+    String f = frames > 0 ? "通知栏动画出了 " + frames + " 帧，平均间隔 " + fr[1] + " 毫秒" : "通知栏动画期间渲染器没收到画面";
     if (!key && o.contains("ABS_MT")) return item(WARN, "测的时候有人碰了虚拟机的画面，按键没看清：别碰再测一次；" + f);
     if (!key) return item(FAIL, "手机按了返回，虚拟机没收到按键；" + f);
     return item(frames < 5 ? WARN : OK, "返回键收到了；" + f);
@@ -362,7 +465,7 @@ final class SelfCheck {
   /** 截一张虚拟机自己的屏幕，看是不是只有一种颜色（全黑） */
   private Item screen() throws IOException {
     try (GuestShell.Task t = h.guest().open()) {
-      GuestShell.Res r = t.exec("screencap f0 || exit 1\ndumpsys power | grep -m1 -o 'mWakefulness=[A-Za-z]*'\nexit 0", 40_000, null);
+      GuestShell.Res r = t.exec("screencap f0 || exit 1\ndumpsys power | grep -m1 -o 'mWakefulness=[A-Za-z]*'\nexit 0", 40_000, tick);
       if (r.rc != 0) throw new IOException("虚拟机里截不了屏" + tail(r));
       boolean asleep = r.outText().contains("Asleep") || r.outText().contains("Dozing");
       int[] s = pixels(t.file("f0"));
@@ -407,6 +510,12 @@ final class SelfCheck {
 
   private static final String NAME = "自检 ~vmcheck.bin";
 
+  /** 上次测到一半断了留在 Download 里的（重名时会加 (1)） */
+  private static String oldFiles(String dir) {
+    String d = GuestShell.sq(GuestShell.raw(dir + "/自检 ~vmcheck"));
+    return "rm -f " + d + ".bin " + d + "' ('[0-9]*').bin'\n";
+  }
+
   /** 发一个随机内容的文件过去、列目录找到它、取回来逐字节比 */
   private Item files() throws IOException {
     byte[] data = new byte[payload];
@@ -418,25 +527,25 @@ final class SelfCheck {
         try (FileOutputStream o = new FileOutputStream(k.file("f0"))) {
           o.write(data);
         }
-        GuestShell.Res r = k.exec(GuestFiles.sendScript(NAME, data.length), 60_000, null);
+        GuestShell.Res r = k.exec(oldFiles(dir) + GuestFiles.sendScript(NAME, data.length), 60_000, tick);
         if (r.rc != 0) throw new IOException("发过去没成：" + GuestFiles.why(r.rc, r.errText(), true));
         got = new String(r.out, StandardCharsets.UTF_8);
       }
       sent = h.now();
-      GuestShell.Res l = h.guest().run(GuestFiles.listScript(GuestShell.raw(dir)), 30_000);
+      GuestShell.Res l = guest(GuestFiles.listScript(GuestShell.raw(dir)), 30_000);
       if (l.rc != 0) throw new IOException("列不出虚拟机的 Download（代码 " + l.rc + "）");
       GuestFiles.Entry e = null;
       for (GuestFiles.Entry x : GuestFiles.parse(GuestShell.raw(dir), l.out).items) if (x.name.equals(got)) e = x;
       if (e == null) throw new IOException("发过去了，但目录里没列出来");
       if (e.size != data.length) throw new IOException("虚拟机里的大小不对：" + e.size);
       try (GuestShell.Task k = h.guest().open()) {
-        GuestShell.Res r = k.exec(GuestFiles.fetchScript(e, 1L << 30), 60_000, null);
+        GuestShell.Res r = k.exec(GuestFiles.fetchScript(e, 1L << 30), 60_000, tick);
         if (r.rc != 0) throw new IOException("取回来没成：" + GuestFiles.why(r.rc, r.errText(), false));
         if (!Arrays.equals(data, Files.readAllBytes(k.file("f0").toPath()))) throw new IOException("取回来的内容和发过去的不一样");
       }
       back = h.now();
     } finally {
-      if (got != null) quiet("rm -f " + GuestShell.sq(GuestShell.raw(dir + "/" + got)));
+      quiet(got != null ? "rm -f " + GuestShell.sq(GuestShell.raw(dir + "/" + got)) : oldFiles(dir) + GuestFiles.cleanSendScript());
     }
     return item(OK, String.format(Locale.ROOT, "%.1f MB 来回一致，发 %.1f 秒，列目录加取回 %.1f 秒", data.length / 1048576.0, (sent - t) / 1000.0, (back - sent) / 1000.0));
   }
@@ -462,35 +571,34 @@ final class SelfCheck {
     VmSound.Stats s = h.sound();
     if (s == null) return item(SKIP, "这次开机没有声卡（设置里关了声音，或者附加参数里去掉了）");
     int opens = s.opens, under = s.underruns;
-    long played = s.played, lost = s.lost;
+    long played = s.played, heard = s.heard, lost = s.lost;
+    boolean clean = false;
     try (GuestShell.Task t = h.guest().open()) {
       h.helper(t.file("j.jar"));
-      GuestShell.Res r = t.exec(toneScript(), 60_000, null);
+      GuestShell.Res r = t.exec(toneScript(), 60_000, tick);
+      clean = true;  // 脚本自己删掉了
       if (r.rc != 0) {
-        String dev = h.guest().run("ls /dev/snd 2>/dev/null | tr '\\n' ' '", 20_000).outText();
+        String dev = guest("ls /dev/snd 2>/dev/null | tr '\\n' ' '", 20_000).outText();
         return item(FAIL, "虚拟机里放不出声音" + tail(r) + (dev.contains("pcm") ? "" : "；内核里没有声卡设备"));
       }
+    } finally {
+      if (!clean) quiet("rm -f " + tmp + "/vmcheck.jar");
     }
     long end = h.now() + toneWaitMs;
-    while (s.played - played < TONE_US * 3 / 4 && h.now() < end) {
-      h.step(-1, 0, name);
-      try {
-        Thread.sleep(100);
-      } catch (InterruptedException e) {
-        throw new GuestShell.Cancelled();
-      }
-    }
+    while (s.played - played < TONE_US * 3 / 4 && h.now() < end) nap(100);
     if (s.opens == opens && s.played == played) {
       return item(FAIL, "虚拟机里放了，手机这边没收到（虚拟机的声音服务没用上这张声卡？）");
     }
     String d = String.format(Locale.ROOT, "放了一声「滴」，手机收到 %.1f 秒，断流 %d 次，路上丢 %d 包", (s.played - played) / 1e6, s.underruns - under, s.lost - lost);
-    if (s.peak == 0) return item(WARN, d + "；但全是静音，虚拟机的媒体音量是 0？");
+    if (h.soundError() != null) return item(FAIL, "虚拟机的声音送到了，但" + h.soundError());
+    if (h.soundMuted()) return item(WARN, d + "；但手机这边点了静音，你听不到");
+    if (s.heard == heard) return item(WARN, d + "；但全是静音，虚拟机的媒体音量是 0？");
     return item(s.played - played < TONE_US / 2 ? WARN : OK, d);
   }
 
   private String toneScript() {
-    return GuestShell.raw("J=" + tmp + "/vmcheck.jar\ncat j.jar >$J && chmod 444 $J || exit 1\n" + bootcp
-        + "cd /\nCLASSPATH=$J timeout 30 app_process /system/bin --nice-name=vmtone com.xycs.vmclip.Tone\nr=$?\nrm -f $J\nexit $r");
+    return GuestShell.raw("J=" + tmp + "/vmcheck.jar\ntrap 'rm -f $J' EXIT\n" + bootcp
+        + "cat j.jar >$J && chmod 444 $J || exit 1\ncd /\nCLASSPATH=$J timeout 30 app_process /system/bin --nice-name=vmtone com.xycs.vmclip.Tone\nexit $?");
   }
 
   /** 和安卓自己的联网检测连同一个地址 */
@@ -498,7 +606,7 @@ final class SelfCheck {
     if (!h.net()) return item(SKIP, "这台没开网络");
     String o = sh("H=connectivitycheck.gstatic.cn\necho ip=$(ping -c 1 -W 3 $H 2>/dev/null | sed -n '1s/^[^(]*(\\([^)]*\\)).*/\\1/p')\n"
         + "echo http=$(printf 'GET /generate_204 HTTP/1.1\\r\\nHost: %s\\r\\nConnection: close\\r\\n\\r\\n' $H | timeout 10 sh -c \"exec nc -w 8 $H 80\" 2>/dev/null | head -n 1)\n"
-        + "echo ok=$(dumpsys connectivity 2>/dev/null | grep 'NetworkAgentInfo{' | grep -c VALIDATED)\nexit 0", 60_000, "查不了网络");
+        + "echo ok=$(dumpsys connectivity 2>/dev/null | grep 'NetworkAgentInfo{' | grep -cE '(IS_|[&: ])VALIDATED')\nexit 0", 60_000, "查不了网络");
     boolean http = val(o, "http").startsWith("HTTP/"), ip = !val(o, "ip").isEmpty(), valid = num(val(o, "ok"), 0) > 0;
     if (http) return item(valid ? OK : WARN, "连得上外网" + (valid ? "，安卓也认为网络正常" : "，但安卓还没把网络标成可用（刚开机要等一会儿）"));
     return item(FAIL, ip ? "域名能解析，但连不上外网" : "域名解析不了（手机现在有网吗？）");
@@ -507,23 +615,29 @@ final class SelfCheck {
   private Item rotate() throws IOException {
     String no = h.cannotRotate();
     if (no != null) return item(SKIP, no);
+    // 前台的应用自己要横屏时，「转回」只是把方向还给它，还是横的：不是转屏坏了
+    String was = rotation(0);
+    if (!was.isEmpty() && !was.equals("0")) return item(SKIP, "虚拟机里现在就是横的（前台的应用要横屏？）：回到桌面再测");
     String why, back, at = "";
+    boolean other = false;
     try {
       why = h.rotate(true);
-      if (why == null) at = rotation();
+      if (why == null) at = rotation(1);
+      other = h.turnedBack();
     } finally {
       back = h.rotate(false);  // 不管上面怎么出来的（取消、超时）都要转回来
     }
     if (back != null) return item(FAIL, "转不回竖屏：" + back);
     if (why != null) return item(FAIL, "转不成横屏：" + why);
-    String now = rotation();
+    if (other && at.equals("0")) return item(WARN, "转过去以后又被转回来了（测的时候离开了画面页？）：别碰再测一次");
+    String now = rotation(1);
     if (at.isEmpty() || now.isEmpty()) return item(WARN, "转屏命令都成功了，但查不到虚拟机现在的方向");
     if (at.equals("0") || !now.equals("0")) return item(FAIL, "命令成功了，方向却不对（横屏时是 " + at + "°，转回后是 " + now + "°）");
     return item(OK, "转成横屏（" + at + "°）又转回来了");
   }
 
-  private String rotation() throws IOException {
-    return h.guest().run("sleep 1; dumpsys window displays | grep -m1 -o 'mDisplayRotation=ROTATION_[0-9]*' | head -n 1 | sed 's/.*_//'", 30_000).outText();
+  private String rotation(int wait) throws IOException {
+    return guest("sleep " + wait + "; dumpsys window displays | grep -m1 -o 'mDisplayRotation=ROTATION_[0-9]*' | head -n 1 | sed 's/.*_//'", 30_000).outText();
   }
 
   /** 快照和备份靠它省空间：建一个中间空着的小文件，拷一份，看内容一样、空的地方没占空间 */

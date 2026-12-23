@@ -43,7 +43,7 @@ private fun CheckCard(c: VmConfig) {
     }
     T("把功能挨个试一遍", 16, p.text, FontWeight.SemiBold)
     T(
-      "传文件、剪贴板、声音、网络、横屏、按键和画面、安装服务，一共 12 项，约 1 到 2 分钟。用完会恢复原样，不留文件，也不动你的数据。",
+      "传文件、剪贴板、声音、网络、横屏、按键和画面、安装服务，一共 12 项，约 1 到 2 分钟（刚开完机会先等开机诊断做完）。用完会恢复原样，不留文件，也不动你的数据。",
       13, p.text2, lineHeight = 20, modifier = Modifier.padding(top = 6.dp),
     )
     PillButton(if (live) "开始自检" else "先开机，等安卓启动完成", { e.selfCheckRun() }, Modifier.fillMaxWidth().padding(top = 16.dp), icon = if (live) Ic.Play else null, enabled = live)

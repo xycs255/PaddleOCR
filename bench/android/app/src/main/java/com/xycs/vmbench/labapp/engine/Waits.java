@@ -89,6 +89,16 @@ public class Waits {
     }
   }
 
+  /** 收尾用：已经取消了也接着等 cond，最多 maxMs，也不超过期限。等到了返回 true。 */
+  public boolean settle(ActionCtx ctx, long maxMs, long pollMs, Cond cond) throws InterruptedException {
+    long end = Math.min(clock.nowMs() + maxMs, ctx.deadlineElapsedMs());
+    while (!cond.met()) {
+      if (clock.nowMs() >= end) return false;
+      clock.sleepMs(Math.max(1, Math.min(pollMs, end - clock.nowMs())));
+    }
+    return true;
+  }
+
   /** 纯等：满 ms 后返回 TIMEOUT（等够了）；中途被取消 / 到期限就提前返回对应的结局。 */
   public Outcome pause(ActionCtx ctx, long ms) throws InterruptedException {
     return until(ctx, ms, MAX_SLICE_MS, null);

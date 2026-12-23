@@ -81,6 +81,7 @@ public final class LabEngineAccess {
     m.put("fail", String.valueOf(r.count(SelfCheck.FAIL)));
     m.put("skip", String.valueOf(r.count(SelfCheck.SKIP)));
     m.put("bad", r.ids(SelfCheck.FAIL));
+    if (r.partial) m.put("partial", "1");
     m.put("text", r.section());
     return m;
   }

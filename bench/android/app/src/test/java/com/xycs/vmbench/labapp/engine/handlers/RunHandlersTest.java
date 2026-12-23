@@ -941,6 +941,42 @@ public class RunHandlersTest {
     assertTrue(d.fake.calls.contains("selfCheckCancel"));
   }
 
+  /** 超时、手机上取消：测出来的几项也带回来，但不说成做完了 */
+  @Test
+  public void unfinishedCheckStillReturnsWhatItFound() throws Exception {
+    final TestCtx d = checking(100_000, false);
+    d.fake.hooks.put("selfCheckCancel", new Runnable() {
+      @Override
+      public void run() {
+        d.world.at(1500, new Runnable() {  // 收尾要一会儿
+          @Override
+          public void run() {
+            d.fake.s.job = null;
+            d.fake.checkResult = checkResult("200");
+            d.fake.checkResult.put("partial", "1");
+          }
+        });
+      }
+    });
+    EngineLink.Result r = d.run("vm.check");
+    assertEquals("failed", r.state);
+    assertEquals("check_timeout", r.code);
+    assertEquals("sound,clip", r.metrics.get("bad"));
+    assertNull(d.fake.s.job);
+
+    final TestCtx e = checking(5, false);
+    e.fake.hooks.put("selfCheckRun", new Runnable() {
+      @Override
+      public void run() {
+        e.fake.checkResult = checkResult("200");
+        e.fake.checkResult.put("partial", "1");
+      }
+    });
+    r = e.run("vm.check");
+    assertEquals("check_incomplete", r.code);
+    assertEquals(2, r.metrics.get("fail"));
+  }
+
   @Test
   public void smoothRefusals() throws Exception {
     TestCtx c = new TestCtx();

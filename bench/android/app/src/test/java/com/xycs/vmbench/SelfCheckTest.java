@@ -4,7 +4,6 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
 
 import java.io.File;
 import java.io.IOException;
@@ -32,11 +31,14 @@ public class SelfCheckTest {
     Object ses = "boot1";
     final GuestShell sh = k.sh();
     String gfx = "3.0 秒：……：rcFBPost 42 次，平均 16.9 ms，最长 30.0 ms，分档 0/1", noRotate, rotateWhy;
-    boolean backOk = true, net = true, tone = true;
+    boolean backOk = true, net = true, tone = true, loud = true;
     VmSound.Stats snd = new VmSound.Stats();
     final List<String> did = new ArrayList<>();
     int cancelAt = -1;
     IOException clipErr;
+    String sndErr;
+    boolean muted, turned, cancelNow;
+    int settled;
 
     @Override public Object session() { return ses; }
     @Override public GuestShell guest() { return sh; }
@@ -62,10 +64,15 @@ public class SelfCheckTest {
       if (!tone) return;
       snd.opens++;
       snd.played += 600_000;
+      snd.heard += loud ? 600_000 : 0;
       snd.peak = 6000;
     }
 
     @Override public VmSound.Stats sound() { return snd; }
+    @Override public String soundError() { return sndErr; }
+    @Override public boolean soundMuted() { return muted; }
+    @Override public void settle() { settled++; }
+    @Override public boolean turnedBack() { return turned; }
     @Override public String cannotRotate() { return noRotate; }
 
     @Override public String rotate(boolean land) throws IOException {
@@ -80,7 +87,7 @@ public class SelfCheckTest {
     @Override public long now() { return System.currentTimeMillis(); }
 
     @Override public void step(int done, int all, String what) throws IOException {
-      if (done >= 0 && done == cancelAt) throw new GuestShell.Cancelled();
+      if (cancelNow || done >= 0 && done == cancelAt) throw new GuestShell.Cancelled();
     }
   }
 
@@ -113,6 +120,7 @@ public class SelfCheckTest {
     s.tmp = k.base.getPath();
     s.bootcp = "";
     s.toneWaitMs = 300;
+    s.settleMs = 0;
     s.payload = 100_000;
     return s;
   }
@@ -151,6 +159,8 @@ public class SelfCheckTest {
   }
 
   @Test public void everythingPassesAndNothingIsLeftBehind() throws Exception {
+    File dl = new File(GuestFiles.downloadDir());
+    k.guest("mkdir -p '" + dl + "'; cd '" + dl + "'; echo x >'自检 ~vmcheck.bin'; echo x >'自检 ~vmcheck (2).bin'");  // 上次测到一半断了留下的
     SelfCheck.Report r = sc.run("127");
     for (SelfCheck.Item i : r.items) assertEquals(i.id + "：" + i.detail, best(i), i.state);
     assertEquals(12, r.items.size());
@@ -162,6 +172,8 @@ public class SelfCheckTest {
     assertEquals(0, disk.list().length);
     assertFalse(new File(k.base, "vmcheck.jar").exists());
     assertEquals(java.util.Arrays.asList("back", "land", "port"), h.did);
+    assertEquals(1, h.settled);
+    assertFalse(r.partial);
   }
 
   @Test public void systemTroubleIsNamed() throws Exception {
@@ -191,6 +203,22 @@ public class SelfCheckTest {
     only(sc.run("127"), "sound", SelfCheck.FAIL, "手机这边没收到");
     k.fake("app_process", "echo 'UnsupportedOperationException Cannot create AudioTrack' >&2; exit 1");
     only(check().run("127"), "sound", SelfCheck.FAIL, "Cannot create AudioTrack");
+    assertFalse("放不出来也不留助手", new File(k.base, "vmcheck.jar").exists());
+    SelfCheck c = check();
+    c.bootcp = "echo no classpath >&2; exit 1\n";
+    only(c.run("127"), "sound", SelfCheck.FAIL, "no classpath");
+    assertFalse(new File(k.base, "vmcheck.jar").exists());
+    k.fake("app_process", "exit 0");
+    h.tone = true;
+    h.loud = false;  // 以前响过（peak 不是 0），这一声却是静音
+    only(check().run("127"), "sound", SelfCheck.WARN, "全是静音");
+    h.loud = true;
+    h.muted = true;
+    only(check().run("127"), "sound", SelfCheck.WARN, "点了静音");
+    h.sndErr = "手机的播放器开不了：x";
+    only(check().run("127"), "sound", SelfCheck.FAIL, "播放器开不了");
+    h.sndErr = null;
+    h.muted = false;
     h.snd = null;
     only(check().run("127"), "sound", SelfCheck.SKIP, "没有声卡");
   }
@@ -198,6 +226,12 @@ public class SelfCheckTest {
   @Test public void networkTellsDnsFromConnection() throws Exception {
     k.fake("nc", "exit 1");
     only(sc.run("127"), "net", SelfCheck.FAIL, "连不上外网");
+    k.fake("nc", "cat >/dev/null; printf 'HTTP/1.1 204 No Content\\r\\n\\r\\n'");
+    String dumpsys = "case \"$1\" in power) echo mWakefulness=Awake;; connectivity) echo '%s';; window) echo mDisplayRotation=ROTATION_$(cat " + k.base + "/rot);; esac";
+    k.fake("dumpsys", String.format(dumpsys, " NetworkAgentInfo{ Score(Policies : EVER_VALIDATED&ACCEPT_UNVALIDATED) Capabilities: INTERNET&TRUSTED }"));
+    only(check().run("127"), "net", SelfCheck.WARN, "还没把网络标成可用");
+    k.fake("dumpsys", String.format(dumpsys, " NetworkAgentInfo{ Score(Policies : EVER_VALIDATED&IS_VALIDATED) }"));
+    k.fake("nc", "exit 1");
     k.fake("ping", "echo 'ping: unknown host' >&2; exit 1");
     only(check().run("127"), "net", SelfCheck.FAIL, "域名解析不了");
     h.net = false;
@@ -211,6 +245,13 @@ public class SelfCheckTest {
     h.rotateWhy = null;
     k.fake("dumpsys", "case \"$1\" in power) echo mWakefulness=Awake;; connectivity) echo 'NetworkAgentInfo{ VALIDATED';; window) echo mDisplayRotation=ROTATION_0;; esac");
     only(check().run("127"), "rotate", SelfCheck.FAIL, "方向却不对");
+    h.turned = true;
+    only(check().run("127"), "rotate", SelfCheck.WARN, "又被转回来");
+    h.turned = false;
+    k.fake("dumpsys", "case \"$1\" in power) echo mWakefulness=Awake;; connectivity) echo 'NetworkAgentInfo{ VALIDATED';; window) echo mDisplayRotation=ROTATION_90;; esac");
+    h.did.clear();
+    only(check().run("127"), "rotate", SelfCheck.SKIP, "现在就是横的");
+    assertEquals("前台应用要横屏时不去动它", java.util.Arrays.asList("back"), h.did);
     h.noRotate = "正在录屏";
     h.did.clear();
     only(check().run("127"), "rotate", SelfCheck.SKIP, "正在录屏");
@@ -233,19 +274,67 @@ public class SelfCheckTest {
       }
     };
     r = check().run("127");
-    assertEquals(SelfCheck.FAIL, item(r, "clip").state);
+    assertEquals("虚拟机没了，失败说明不了什么", SelfCheck.SKIP, item(r, "clip").state);
+    assertEquals("", r.ids(SelfCheck.FAIL));
     assertEquals(SelfCheck.OK, item(r, "screen").state);
     assertTrue(item(r, "files").detail, item(r, "files").detail.contains("中途停了"));
   }
 
   @Test public void cancelStopsAtOnce() throws Exception {
     h.cancelAt = 3;
-    try {
-      sc.run("127");
-      fail();
-    } catch (GuestShell.Cancelled e) {
-      assertTrue(h.did.isEmpty());
-    }
+    SelfCheck.Report r = sc.run("127");
+    assertTrue(h.did.isEmpty());
+    assertTrue(r.partial);
+    assertEquals("测出来的留着", 3, r.count(SelfCheck.OK));
+    assertEquals(9, r.count(SelfCheck.SKIP));
+    assertTrue(r.summary(), r.summary().contains("没做完"));
+    File f = new File(k.base, "r.txt");
+    r.save(f);
+    assertTrue(SelfCheck.Report.load(f).partial);
+  }
+
+  @Test public void cancelDoesNotWaitForAStuckCommand() throws Exception {
+    k.fake("pm", "touch " + k.base + "/stuck; while :; do sleep 1; done");
+    Thread t = new Thread(() -> {
+      while (!new File(k.base, "stuck").exists()) Thread.yield();
+      h.cancelNow = true;
+    });
+    t.start();
+    long t0 = System.nanoTime();
+    SelfCheck.Report r = sc.run("127");
+    assertTrue((System.nanoTime() - t0) / 1e9 + " 秒", System.nanoTime() - t0 < 30_000_000_000L);
+    assertEquals(SelfCheck.SKIP, item(r, "install").state);
+    assertEquals(SelfCheck.OK, item(r, "files").state);
+    assertEquals("", r.ids(SelfCheck.FAIL));
+  }
+
+  @Test public void consoleBusyRightAfterBootIsWaitedFor() throws Exception {
+    k.dead = true;
+    h.sh.startTimeoutMs = 200;
+    SelfCheck s = check();
+    s.settleMs = 60_000;
+    new Thread(() -> {
+      try {
+        Thread.sleep(700);
+      } catch (InterruptedException ignored) {
+      }
+      k.dead = false;
+    }).start();
+    assertEquals(SelfCheck.OK, item(s.run("127"), "shell").state);
+  }
+
+  @Test public void framesAreCountedWhicheverWayTheyAreComposed() {
+    assertEquals("12", SelfCheck.frames("往返 5 次；rcComposeAsync 12 次，平均 16.8 ms，最长 30.0 ms，分档 0")[0]);
+    String[] f = SelfCheck.frames("rcFBPost 4 次，平均 40.0 ms，最长 1 ms；rcComposeAsync 30 次，平均 17.0 ms，最长 1 ms；rcComposeWithoutPost 4 次，平均 9.0 ms");
+    assertEquals("34", f[0]);
+    assertEquals("17.0", f[1]);
+    assertEquals("6", SelfCheck.frames("rcComposeWithoutPost 6 次，平均 9.0 ms")[0]);
+    assertEquals("0", SelfCheck.frames("这段时间没有送显/合成指令")[0]);
+  }
+
+  @Test public void missingNumbersAreNotCalledFull() throws Exception {
+    k.fake("df", "echo");
+    only(sc.run("127"), "space", SelfCheck.WARN, "没查全");
   }
 
   @Test public void reportSurvivesSavingAndFitsTheDigest() throws Exception {

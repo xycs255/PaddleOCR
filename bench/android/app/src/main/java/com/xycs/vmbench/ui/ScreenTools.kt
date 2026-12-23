@@ -25,6 +25,7 @@ fun rotateVm(c: VmConfig, on: Boolean) {
   val why = engine.guestBusy()
   when {
     why != null -> host.toast(why)
+    engine.checkBusy -> host.toast("正在自检，等它做完再转")
     engine.rotation.busy() -> host.toast("上一次转屏还没做完")
     ScreenRec.state == VmRecorder.STARTING -> host.toast("录屏正在开始，稍后再转")
     else -> {
@@ -83,6 +84,7 @@ fun toggleRecord() {
         !VmGfx.canRecord() -> host.toast("这个安装包里的图形渲染器太旧，不支持录屏")
         v == null -> host.toast("现在没有画面，录不了")
         engine.smoothBusy -> host.toast("正在测流畅度，等它结束")
+        engine.checkBusy -> host.toast("正在自检，等它做完再录")
         engine.rotation.busy() -> host.toast("正在转屏，等转好再录")
         else -> recorder().start(v.shownWidth(), v.shownHeight())
       }

@@ -202,6 +202,8 @@ public final class VmEngine {
   public volatile String smoothLabel;
   /** 一键自检在跑（同时也占着 job） */
   public volatile boolean checkBusy;
+  /** 自检已经占了位子，但还在等开机后自动跑的那两次诊断发出去 */
+  private volatile boolean checkSettling;
   /** 自检现在做到哪一项 */
   public volatile String checkLabel;
   public final StringBuilder benchLog = new StringBuilder();
@@ -1275,12 +1277,12 @@ public final class VmEngine {
       // 要在下面重新开机之前做完（重新开机会清空 last.log）
       if (!stopping || failed) saveBootDigest(c);
       ui.post(this::swapImage);  // 新镜像下好了在等关机：要排在下面重新开机之前
-      if (next != null) ui.post(() -> {
+      if (next != null) afterCheck(() -> {
         startNext = null;
         startNextVm(next);
         VmService.update(ctx);  // 没开成（被挡下、要重开 App）时在这里停掉
       });
-      else if (again) ui.post(() -> {
+      else if (again) afterCheck(() -> {
         start(c);
         VmService.update(ctx);
       });
@@ -1841,7 +1843,7 @@ public final class VmEngine {
           ui.postDelayed(this::autoDiagnose, 5000);
           // 再来一次：第一次那会儿 logd 里的东西可能还没出来，也方便对照（有别的操作在跑就算了，免得抢 CPU、扰乱它们的输出）
           ui.postDelayed(() -> {
-            if (vm == bootedVm && bootedVm != null && !stopping && !sceneBusy && !perfBusy && !ksuBusy && !importing && !smoothBusy) autoDiagnose(false);
+            if (vm == bootedVm && bootedVm != null && !stopping && !sceneBusy && !perfBusy && !ksuBusy && !importing && !smoothBusy && !checkBusy) autoDiagnose(false);
           }, 55000);
           ui.postDelayed(this::netDiagnose, 30000);
           planBooted();
@@ -2137,6 +2139,10 @@ public final class VmEngine {
       toast(smoothBusy ? "正在测流畅度，等它结束再做网络诊断" : "正在抓现场，等它结束再做网络诊断");
       return;
     }
+    if (checkBusy && !checkSettling) {
+      toast("正在自检，等它结束再做网络诊断");
+      return;
+    }
     send("echo ==网络诊断==; ip -4 addr show eth1 | grep inet; "
         + "dumpsys connectivity | grep -E \"Active default network\"; "
         + "dumpsys connectivity 2>/dev/null | grep -m1 \"NetworkAgentInfo{\" | grep -oE \"Capabilities: [A-Z_&]*\"; "
@@ -2145,6 +2151,24 @@ public final class VmEngine {
   }
 
   // ---- 一键自检 ----
+
+  private static final String CHECK_JOB = "自检";
+
+  /** 要关机、重启了：自检马上收尾，别占着位子挡住重新开机 */
+  private void stopCheck() {
+    if (checkBusy) cancelJob();
+  }
+
+  /** 在界面线程做 r；自检还在收尾就等它（最多几秒），不然开机会被它挡下 */
+  private void afterCheck(Runnable r) {
+    ui.post(new Runnable() {
+      @Override
+      public void run() {
+        if (checkBusy || CHECK_JOB.equals(job)) ui.postDelayed(this, 100);
+        else r.run();
+      }
+    });
+  }
 
   /** 这台上次自检的结果；没测过返回 null。要读文件，别在界面线程的重组里反复调 */
   static SelfCheck.Report selfCheckReport(VmConfig c) {
@@ -2166,13 +2190,17 @@ public final class VmEngine {
       checkBusy = true;
     }
     checkLabel = "准备中";
-    started = runJob("自检", true, () -> {
+    started = runJob(CHECK_JOB, true, () -> {
       try {
         File old = new File(c.logs(), SelfCheck.FILE);
         SelfCheck.Report r = new SelfCheck(checkHost(c)).run(appVersion());
+        // 一项都没做就取消了：上次的结果留着
+        if (r.partial && r.count(SelfCheck.SKIP) == r.items.size()) throw new GuestShell.Cancelled();
         r.save(old);
-        for (SelfCheck.Item i : r.items) post("自检 " + SelfCheck.MARK[i.state] + " " + i.name + "：" + i.detail);
+        // 通过的不往日志里写：说明里带「没有崩溃」这样的字，会被当成出错的行数进去
+        for (SelfCheck.Item i : r.items) if (i.state == SelfCheck.FAIL || i.state == SelfCheck.WARN) post("自检 " + SelfCheck.MARK[i.state] + " " + i.name + "：" + i.detail);
         writeLog("自检：" + r.summary());
+        if (r.partial) throw new GuestShell.Cancelled();
         toast("自检做完了：" + r.summary());
       } finally {
         checkBusy = false;
@@ -2196,11 +2224,42 @@ public final class VmEngine {
 
   private SelfCheck.Host checkHost(VmConfig c) {
     return new SelfCheck.Host() {
-      private int at, all;
-
       @Override
       public Object session() {
-        return stopping || shuttingDown ? null : vm;
+        return stopping || shuttingDown || rebootReqAt != 0 && SystemClock.elapsedRealtime() - rebootReqAt < 90000 ? null : vm;
+      }
+
+      @Override
+      public String soundError() {
+        return VmSound.openError();
+      }
+
+      @Override
+      public boolean soundMuted() {
+        return VmSound.muted();
+      }
+
+      /** 开完机 +5 秒是自动诊断，+30 秒是网络诊断：让它们先发，自检的命令排在后面 */
+      @Override
+      public void settle() throws IOException {
+        checkSettling = true;
+        try {
+          while (bootDoneAt != 0 && SystemClock.elapsedRealtime() - bootDoneAt < 32_000 && session() != null) {
+            checkLabel = "等开机后的诊断做完";
+            step(-1, 0, null);
+            Thread.sleep(200);
+          }
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new GuestShell.Cancelled();
+        } finally {
+          checkSettling = false;
+        }
+      }
+
+      @Override
+      public boolean turnedBack() {
+        return !rotation.landscape() || rotation.busy();
       }
 
       @Override
@@ -2276,12 +2335,12 @@ public final class VmEngine {
 
       @Override
       public void step(int done, int n, String what) throws IOException {
-        if (done >= 0) {
-          at = done;
-          all = n;
-          checkLabel = what;
+        if (done < 0) {  // 每条命令跑着的时候一秒问好几次，别每次都刷新界面和通知
+          if (jobCancel) throw new GuestShell.Cancelled();
+          return;
         }
-        jobStep(at, all);
+        checkLabel = what;
+        jobStep(done, n);
       }
     };
   }
@@ -2323,6 +2382,7 @@ public final class VmEngine {
   /** 强制停止：直接结束虚拟机进程（相当于拔电源） */
   public void forceStop() {
     stopping = true;
+    stopCheck();
     Process p = vm;
     if (p != null) p.destroy();
   }
@@ -2338,6 +2398,7 @@ public final class VmEngine {
       return;
     }
     shuttingDown = true;
+    stopCheck();
     if (console == null || stage < SHELL_STAGE) {
       forceStop();
       return;
@@ -2370,6 +2431,7 @@ public final class VmEngine {
       setStatus("重启中……", WORK);
       remodeOnReboot = true;  // 重启也重新读「运行模式」选项（和附加内核参数一样），不只是两种模式对比那一次
       rebootReqAt = SystemClock.elapsedRealtime();
+      stopCheck();
       send(smoothInterrupt() + rotation.beforePowerOff() + "su 0 reboot");
       // 控制台卡住或安卓不响应：和关机一样有个兜底，停掉再开（正常重启时循环接手后会把 rebootReqAt 清 0、vm 也换了）
       Process p = vm;

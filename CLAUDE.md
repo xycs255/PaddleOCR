@@ -14,7 +14,7 @@
 - `bench/android/lab/`：远程实验室协议和云端工具 `tools/vmlab.py`，离线自检脚本 `check-lab.sh`。
 - `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0080（0056a、0056b 有；0061、0062、0068、0069、0071 没有），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
 - `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v126）。
-- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 126。每发一个给手机的包加 1。
+- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 127。每发一个给手机的包加 1。
 
 ## 设备
 - 主力机：一加 PJZ110，骁龙 8 Elite（SM8750，Adreno 830），Android 16，内核 6.6.89，**没有 root**。官方 A14 虚拟机在这台上开机成功过。**绝不能远程控制这台。**
@@ -56,6 +56,7 @@
   - 根因：反汇编官方镜像的 `libartbase.so`，崩溃地址 `0x5f2c0` 就是 `ic ivau, x9`；UML 判断写操作只看 ESR.WnR，没排除 ESR.CM（缓存维护）。
   - 临时办法（未验证）：在开发者选项的"附加内核参数"里填 `vm.prop.dalvik.vm.usejit=false`。
   - 还没核对的：主力机没出现，推测是 CTR_EL0.DIC = 1（`cohost-hello` 的 `icache` 自检会打印）。
+- **v127 的「一键自检」（`SelfCheck.java`，远程动作 `vm.check`）就是用来在真机上验证 v126 那些功能的**，它自己也还没在真机跑过：先看它的结果，再决定修什么。加新功能时顺手给它加一项。
 - **v126 全部新功能没在真机验证过**（传文件、剪贴板、快照、声音、横屏、录屏、adb、安全模式等），测法见 `android/README.md` 的 v126。最没把握的：剪贴板助手能不能用 app_process 起来、声卡和音频 HAL 能不能协商、转屏方向、国产系统上重开 App。
 - **v121 的改动没在真机验证过**：补丁 0074（A16 GSI 在约 27 秒时因为 netbpfload 重启）、`vm.bpf_skip` 开关、0075–0078 的 fork 相关开关。
 - **v122 novmap 实验内核**：从没开过机，APK 已经丢了；要重测得用 `VMAP_STACK=0 bash android/build-app.sh` 重新编。

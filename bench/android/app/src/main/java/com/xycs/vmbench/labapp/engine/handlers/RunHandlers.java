@@ -663,23 +663,30 @@ public final class RunHandlers {
     if (ref == null) return H.blocked(LabProtocol.B_NO_VM);
     Map<String, String> old = f.selfCheckResult(ref);
     if (!f.selfCheckRun()) return H.failed("check_refused");
-    Waits.Outcome o = w.until(ctx, 400_000, 500, new Waits.Cond() {
+    Waits.Cond idle = new Waits.Cond() {
       @Override
       public boolean met() {
         return f.snap().job == null;
       }
-    });
+    };
+    Waits.Outcome o = w.until(ctx, 400_000, 500, idle);
     if (o != Waits.Outcome.MET) {
       f.selfCheckCancel();
-      return H.notMet(o, ctx, "check_timeout");
+      w.settle(ctx, 10_000, 200, idle);  // 等它收完尾：不然紧接着的下一条动作会碰上「忙」
+      if (o != Waits.Outcome.TIMEOUT) return H.notMet(o, ctx, "check_timeout");
     }
+    String bad = o == Waits.Outcome.TIMEOUT ? "check_timeout" : "check_incomplete";
     Map<String, String> r = f.selfCheckResult(ref);
-    if (r == null || old != null && r.get("time").equals(old.get("time"))) return H.failed("check_incomplete");  // 手机上点了取消
+    if (r == null || old != null && r.get("time").equals(old.get("time"))) return H.failed(bad);  // 一项都没做成就取消了
     H.M m = new H.M();
     for (String k : new String[] {"ok", "warn", "fail", "skip"}) m.i(k, Long.parseLong(r.get(k)));
     m.s("bad", r.get("bad"));
-    if (!ctx.textReturnAllowed()) return H.done(m.i("text_off", 1), null);
-    return H.done(m, H.cleanText(r.get("text"), 300, 4000));
+    String text = null;
+    if (ctx.textReturnAllowed()) text = H.cleanText(r.get("text"), 300, 4000);
+    else m.i("text_off", 1);
+    // 没做完（超时、手机上点了取消、关机）：测出来的几项也带回去
+    if (o != Waits.Outcome.MET || r.get("partial") != null) return H.failed(bad, "", m, text);
+    return H.done(m, text);
   }
 
   // ================================================================ vm.smooth
