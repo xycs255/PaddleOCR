@@ -60,11 +60,7 @@ private fun HomeHeader() {
 }
 
 /** 开着（或正在开机）的那台；没有就 null */
-private fun homeRunning(): VmConfig? {
-  val e = engine
-  val cur = e.current ?: return null
-  return if (e.isRunning(cur) || e.busy) cur else null
-}
+private fun homeRunning(): VmConfig? = engine.active()
 
 /** 首页上放大卡的那台：开着的，没开着就最近开过的 */
 private fun homeFeatured(vms: List<VmConfig>): VmConfig? = homeRunning() ?: vms.maxByOrNull { it.lastRun }
@@ -144,8 +140,6 @@ private fun HomeHero(c: VmConfig) {
   val running = e.isRunning(c)
   val booted = running && e.booted()
   val shutting = running && e.shuttingDown
-  // 点了开机、进程还没起来：关机 / 强制停止这时没有进程可停，按钮先灰着
-  val preparing = e.busy && !running
   val phase = if (!running) VmPhase.Booting else vmPhase(c)
   // 开着的这台正在关机时画面还在，缩略图保持真画面
   val thumbPhase = if (booted) VmPhase.Running else phase
@@ -188,10 +182,8 @@ private fun HomeHero(c: VmConfig) {
       CircleIconButton(Ic.Settings, "详情", { AppState.go(Route.Detail(c.id)) }, 54.dp, p.card2, iconSize = 22.dp)
       CircleIconButton(
         Ic.Power, if (shutting) "强制停止" else "关机", { stopVm(c) }, 54.dp, if (p.dark) p.card2 else p.dangerBg, p.danger, iconSize = 22.dp,
-        enabled = !preparing,
       )
     }
-    if (preparing) T("正在准备，稍后才能停止", 12, p.text3, modifier = Modifier.padding(top = 10.dp))
   }
 }
 

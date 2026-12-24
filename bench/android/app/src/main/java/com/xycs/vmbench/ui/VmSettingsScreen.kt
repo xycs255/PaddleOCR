@@ -181,7 +181,7 @@ private fun engineSub(c: VmConfig): String {
   val mode = if (engine.runMode() == 1) "快速模式" else "安全模式"
   val gpu = c.gpuPass() && engine.gpuBlockedWhy(c) == null
   val stale = engine.runModeStale() || engine.isRunning(c) && gpu != engine.gpuPassNow(c)
-  return mode + (if (gpu) " · GPU 直通" else if (c.gpuPass()) " · 兼容图形（GPU 直通没用上）" else " · 兼容图形") + if (stale) " · 下次开机生效" else ""
+  return mode + (if (gpu) " · GPU 直通" else if (c.gpuPass()) " · 兼容图形（GPU 直通没用上）" else " · 兼容图形") + if (engine.recoverySafe(c)) " · 自动恢复先用安全模式" else if (stale) " · 下次开机生效" else ""
 }
 
 /** 顶栏的「更多操作」 */

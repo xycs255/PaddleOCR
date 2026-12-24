@@ -214,13 +214,13 @@ private fun StorageBody() {
         chevron = true, onClick = { redownloadImageConfirm(d?.imageBytes ?: 0L) }, minHeight = 60.dp,
       )
       ListRow(
-        "缓存", (if (d != null) s(d.cacheBytes) + " · " else "") + if (engine.running()) "开着虚拟机时不能清理" else "共享目录和临时文件",
+        "缓存", (if (d != null) s(d.cacheBytes) + " · " else "") + if (engine.running() || engine.busy) "开着虚拟机时不能清理" else "共享目录和临时文件",
         leading = { Marker(C_CACHE) },
         trailing = {
           ChipButton("清理缓存", {
             busy = true
             cleanCache { busy = false; rev++ }
-          }, enabled = !engine.running() && !busy)
+          }, enabled = !engine.running() && !engine.busy && !busy)
         },
         minHeight = 64.dp, divider = false,
       )
@@ -309,7 +309,7 @@ private fun PhoneGlyph(failed: Boolean) {
 private fun cleanCache(done: () -> Unit) {
   Thread({
     // 点开头的是正在用的（.run = 往虚拟机里送的命令，.clip = 剪贴板）：虚拟机开着时不能动，没开时开机会自己清
-    engine.shareDir().listFiles()?.forEach { if (!(engine.running() && it.name.startsWith("."))) VmStore.deleteTree(it) }
+    engine.shareDir().listFiles()?.forEach { if (!((engine.running() || engine.busy) && it.name.startsWith("."))) VmStore.deleteTree(it) }
     store.ctx.cacheDir.listFiles()?.forEach { if (!it.name.contains("gfx")) VmStore.deleteTree(it) }
     android.os.Handler(android.os.Looper.getMainLooper()).post {
       AppState.host.toast("已清理缓存")

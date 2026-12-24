@@ -177,8 +177,8 @@ final class CohostCheck {
     return null;
   }
 
-  /** 逐行喂控制台，最后给出这一步的结果。读的线程喂、等的线程问，所以都同步 */
-  static final class Judge {
+  /** 逐行喂控制台，最后给出这一步的结果。读的线程喂、等的线程问，所以都同步。{@link KernelCheck} 换成自己的 */
+  static class Judge {
     private final Step step;
     /** 基础那两步说过的话（数字抹掉）；加速的步骤多说的，就是加速自己的提示，比如退回旧路 */
     private final Set<String> baseline;
@@ -669,7 +669,7 @@ final class CohostCheck {
     return rep;
   }
 
-  private Result one(int i, Step s, Judge j) throws IOException, InterruptedException {
+  Result one(int i, Step s, Judge j) throws IOException, InterruptedException {
     long t0 = h.now();
     Process p = h.start(s);
     Thread reader = new Thread(() -> {

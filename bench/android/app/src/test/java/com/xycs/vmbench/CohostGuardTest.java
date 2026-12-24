@@ -20,79 +20,54 @@ public class CohostGuardTest {
     return new ArrayList<>(Arrays.asList(s.trim().split("\\s+")));
   }
 
-  @Test public void anAcceleratedBootThatBreaksTurnsThemOffOnce() {
+  @Test public void afterTheDesktopAFaultTurnsThemOffOnce() {
     for (String line : new String[] {PANIC, "[   33.1] " + PANIC, "cohost: lost pid 88 (zygote64): step=spawn err=-11",
         "[   13.4] cohost: lost pid 812 (RenderThread): step=thread err=-1011, see fault #1",
         "cohost: borrower 4242 (pid 9 comm init cpu 0) died: signal 11", "cohost: borrower host pid 1 of pid 2 died: wait status 0x9"}) {
-      CohostGuard g = new CohostGuard(true, SVC);
+      CohostGuard g = new CohostGuard(SVC);
+      assertEquals(CohostGuard.NONE, g.booted());
       assertEquals(line, CohostGuard.ACCEL_OFF, g.line(line, false));
       assertEquals("一次开机只做一次", CohostGuard.NONE, g.line(PANIC, false));
-      assertEquals(CohostGuard.NONE, g.ended(false, "内核"));
+      // 没到桌面：先记着；到了桌面才关开关，到不了就归 BootDoctor
+      g = new CohostGuard(SVC);
+      assertEquals(line, CohostGuard.NONE, g.line(line, false));
+      assertEquals(CohostGuard.ACCEL_OFF, g.booted());
+      assertEquals(CohostGuard.NONE, g.booted());
     }
-    // 开完机以后才崩也算
-    CohostGuard g = new CohostGuard(true, SVC);
-    g.booted();
-    assertEquals(CohostGuard.ACCEL_OFF, g.line(PANIC, false));
-    // 没开完进程就没了 / 太久没开完
-    assertEquals(CohostGuard.ACCEL_OFF, new CohostGuard(true, SVC).ended(false, "内核"));
-    assertEquals(CohostGuard.ACCEL_OFF, new CohostGuard(true, SVC).slow());
-    // 附加参数里手写的 cohost=all：选项管不了它，但开关带进来的加速照样要关
-    assertEquals(CohostGuard.ACCEL_OFF, new CohostGuard(false, SVC).ended(false, "内核"));
   }
 
   @Test public void whatTheUserDidIsNotAFailure() {
-    CohostGuard g = new CohostGuard(true, SVC);
+    CohostGuard g = new CohostGuard(SVC);
     assertEquals(CohostGuard.NONE, g.line(PANIC, true));
-    assertEquals(CohostGuard.NONE, g.ended(true, "内核"));
-    assertEquals(CohostGuard.NONE, new CohostGuard(true, NONE).ended(true, "内核"));
-    g = new CohostGuard(true, SVC);
+    assertEquals(CohostGuard.NONE, g.booted());
+    g = new CohostGuard(NONE);
     g.booted();
-    assertEquals("开完机以后正常停", CohostGuard.NONE, g.ended(false, "启动完成"));
-    assertEquals(CohostGuard.NONE, g.slow());
+    assertEquals("没带加速就没有开关要关", CohostGuard.NONE, g.line(PANIC, false));
   }
 
   /** 控制台回显自动诊断的命令、系统里提到这些字的行都不算 */
   @Test public void echoesAndHarmlessLinesDoNotCount() {
-    CohostGuard g = new CohostGuard(true, SVC);
+    CohostGuard g = new CohostGuard(SVC);
+    g.booted();
     for (String line : new String[] {"echo 内核警告：; dmesg|grep -E \"to user space \\(|stale|cohost: lost\"|cut -c1-200|tail -5",
         "cohost: watchdog: host paused 9s", "[   13.4] cohost: fault #1: lost: signal 11 code 1 addr 0x0 pc 0x0", "cohost: heartbeat lost 0 died 0", "cohost: policy all, spawner tid 3", "W/x: Kernel panic text", ""})
       assertEquals(line, CohostGuard.NONE, g.line(line, false));
   }
 
-  @Test public void twoUnfinishedCohostBootsInARowMeanSafeModeOnce() {
-    int n = 0;
-    CohostGuard g = new CohostGuard(true, NONE);
-    assertEquals("不带加速时一行日志不下结论", CohostGuard.NONE, g.line(PANIC, false));
-    n = CohostGuard.nextFails(n, g.ended(false, "内核"));
-    assertFalse(CohostGuard.safeNow(n));
-    n = CohostGuard.nextFails(n, new CohostGuard(true, NONE).ended(false, "内核"));
-    assertTrue(CohostGuard.safeNow(n));
-    // 中间开成过一次就从头数；太久没开完、后来又开完了也清零
-    assertEquals(0, CohostGuard.nextFails(1, new CohostGuard(true, NONE).booted()));
-    g = new CohostGuard(true, NONE);
-    n = CohostGuard.nextFails(0, g.slow());
-    assertEquals(1, n);
-    assertEquals("同一次开机不数两遍", CohostGuard.NONE, g.ended(false, "内核"));
-    assertEquals(0, CohostGuard.nextFails(n, g.booted()));
-    // 安全模式的开机不影响次数
-    assertEquals(1, CohostGuard.nextFails(1, new CohostGuard(false, NONE).ended(false, "内核")));
-    assertEquals(1, CohostGuard.nextFails(1, new CohostGuard(false, NONE).booted()));
-    // 带着加速没开完：怪加速，不算同址模式的
-    assertEquals(1, CohostGuard.nextFails(1, new CohostGuard(true, SVC).ended(false, "内核")));
-  }
-
   @Test public void bootsThatOnlyTestAreNotWatched() {
     assertTrue(CohostGuard.testBoot(l("cohost=all vm.cohost_selftest=/cohost-hello vm.cohost_selftest_poweroff")));
     assertTrue(CohostGuard.testBoot(l("cohost=all vm.gpu.selftest=only")));
+    assertTrue(CohostGuard.testBoot(l("cohost=all vm.kcheck=only")));
+    assertFalse("vinit 只认 only", CohostGuard.testBoot(l("vm.kcheck=1")));
     assertFalse(CohostGuard.testBoot(l("cohost=all vm.gpu.selftest=1 cohost_test=20")));
   }
 
   /** 这些话会写进 last.log：不能被诊断摘要当成崩溃 */
   @Test public void ourOwnWordsAreNotCrashes() {
-    CohostGuard g = new CohostGuard(true, SVC);
+    CohostGuard g = new CohostGuard(SVC);
     g.line("cohost: borrower 4242 (pid 9 comm init cpu 0) died: signal 11", false);
     for (String t : new String[] {CohostGuard.accelText("主力机", g.why(), SVC), CohostGuard.accelText("主力机", CohostCheck.fatal(PANIC), SVC),
-        CohostGuard.failText("主力机", "还没开完机虚拟机就停了，停在「内核」", 2), CohostGuard.safeText("主力机"), CohostGuard.killedText("x")}) {
+        CohostGuard.killedText("x")}) {
       assertFalse(t, LogDigest.isCrash(CohostGuard.TAG + t));
       assertFalse(t, t.contains("同址加速："));  // 那是「这次开着哪些」那一行的开头
       CohostGuard.Note n = CohostGuard.Note.parse(new CohostGuard.Note(5, "a", t).toText());

@@ -1135,6 +1135,8 @@ public final class LogDigest {
       int count, lastBoot;
       /** name 只是重启前刚好没能启动的服务，不一定有关 */
       boolean unsure;
+      /** 日志里明说是服务失败（不是 init 自己要重启）；是反复退出的 critical 服务 */
+      boolean blamed, critical;
       Run run;
     }
 
@@ -1153,6 +1155,8 @@ public final class LogDigest {
     private double nowAt;
     private int boot;
     private boolean down, seenInit, holes;
+    /** 这次开机 init 说的重启原因，和写 sys.powerctl 要求重启 / 关机的程序（不是 init 自己要的）；没有是 null */
+    private String said, asker;
 
     void newBoot() {
       commit();
@@ -1160,6 +1164,7 @@ public final class LogDigest {
       waiting = ended = null;
       noStart = noStartLine = null;
       noStartAt = Double.NaN;
+      said = asker = null;
       down = seenInit = holes = false;
       boot++;
     }
@@ -1207,6 +1212,8 @@ public final class LogDigest {
     private void blame(String name, boolean critical, double at) {
       if (down || now != null) return;
       Group g = new Group();
+      g.blamed = true;
+      g.critical = critical;
       boolean same = ended != null && (name == null || name.equals(ended.name));
       g.name = name != null ? name : same ? ended.name : null;
       if (critical) g.how = "它反复退出，最后一次" + (same ? endedHow : "怎么结束的没看到");
@@ -1216,7 +1223,32 @@ public final class LogDigest {
       nowAt = same ? endedAt : at;
     }
 
+    // 下面四个给 BootVerdict 用：开机时一行行喂，问的都是现在这一次开机
+
+    /** 有服务失败让 init 重启 */
+    boolean blamed() {
+      return now != null && now.blamed;
+    }
+
+    boolean critical() {
+      return now != null && now.critical;
+    }
+
+    /** 那个服务的名字；没看到是空串 */
+    String service() {
+      return blamed() && now.name != null ? now.name : "";
+    }
+
+    String said() {
+      return said == null ? "" : said;
+    }
+
+    String asker() {
+      return asker;
+    }
+
     private void reason(String r) {
+      if (said == null && !r.isEmpty()) said = cut(r, 100);
       if (now != null && now.reason == null && !r.isEmpty()) now.reason = cut(r, 100);
     }
 
@@ -1318,6 +1350,10 @@ public final class LogDigest {
       } else if (raw.startsWith("Received sys.powerctl='", i)) {
         int e = raw.indexOf('\'', i + 23);
         if (e < 0 || !raw.startsWith("reboot", i + 23) && !raw.startsWith("shutdown", i + 23)) return;
+        if (!down && now == null) {
+          int a = raw.indexOf('(', e), b = raw.lastIndexOf(')');
+          asker = a > 0 && b > a ? raw.substring(a + 1, b) : "";
+        }
         reason(raw.substring(i + 23, e));
         down = true;
       } else if (raw.startsWith("Got shutdown_command '", i)) {
@@ -3271,7 +3307,7 @@ public final class LogDigest {
     return "（×" + count + "，" + t(t1) + "–" + t(t2) + " 秒）";
   }
 
-  private static String cut(String s, int max) {
+  static String cut(String s, int max) {
     return s.length() <= max ? s : s.substring(0, max) + "…";
   }
 

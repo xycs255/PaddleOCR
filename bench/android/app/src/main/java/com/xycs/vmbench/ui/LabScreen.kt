@@ -347,10 +347,11 @@ private fun BetaCard() {
   val prefs = store.prefs()
   val fast = e.runMode() == 1
   val stale = e.runModeStale()
+  val held = e.current?.takeIf { e.isRunning(it) && e.recoverySafe(it) }
   ListGroup {
     ToggleRow(
       "快速模式（同址内核）",
-      "系统调用快很多；理论上虚拟机里的恶意 App 能改内核内存" + if (stale) "。现在跑的是${modeLabel(e.bootMode())}，下次开机生效" else "",
+      "系统调用快很多；理论上虚拟机里的恶意 App 能改内核内存" + if (stale) "。现在跑的是${modeLabel(e.bootMode())}，下次开机生效" else if (held != null) "。" + recoverySafeText(held) else "",
       fast, { setRunModeUi(if (it) 1 else 0); rev++ }, badge = "Beta",
     )
     ToggleRow(

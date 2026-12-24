@@ -36,6 +36,7 @@ fun DetailBooting(c: VmConfig) {
     item("card") { BootCard(c) }
     item("tabs") { VmTabs(c, VmTab.Overview) }
     item("err") { DetailErrNote(c) }
+    item("recovery") { RecoveryCallout(c) }
     item("steps-h") { DetailLabel("开机步骤", "耗时 · 秒") }
     item("steps") { BootSteps() }
     item("auto") { BootAutoEnter(c) }
@@ -56,8 +57,6 @@ private fun BootCard(c: VmConfig) {
   val th = tw * r[1] / r[0]
   val phase = if (shutting) VmPhase.ShuttingDown else VmPhase.Booting
   val live = e.isRunning(c) && e.stage >= 8
-  // 点了开机、进程还没起来的那一小段：引擎还没有可停的进程，停止按钮先灰着
-  val preparing = e.busy && !e.isRunning(c)
   AppCard(radius = Dim.R32, padding = PaddingValues(20.dp), elevated = true) {
     Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
       PhoneThumb(
@@ -101,10 +100,11 @@ private fun BootCard(c: VmConfig) {
       PillButton(
         "强制停止",
         { AppState.confirm("强制停止？", "开机还没完成，直接结束虚拟机。", "强制停止", danger = true) { engine.forceStop() } },
-        Modifier.weight(1f), kind = PillKind.Danger, icon = Ic.Stop, enabled = !preparing,
+        Modifier.weight(1f), kind = PillKind.Danger, icon = Ic.Stop,
       )
     }
-    if (preparing) T("正在准备，稍后才能停止", 12, p.text3, modifier = Modifier.padding(top = 10.dp))
+    // 进程还没起来：两次开机之间说清楚刚才怎么了，按了停止说正在停（开机线程走到下一步才停）
+    if (e.busy && !e.isRunning(c)) T(e.status, 12, if (e.retrying()) p.warn else p.text3, lineHeight = 18, modifier = Modifier.padding(top = 10.dp))
   }
 }
 

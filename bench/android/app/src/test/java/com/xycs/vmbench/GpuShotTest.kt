@@ -28,6 +28,7 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
 class GpuShotTest {
+  @get:org.junit.Rule val close = CloseScreens()
   @org.junit.Before fun compose() = freshCompose()
 
   @org.junit.After fun done() = VmGfx.setForTest(null, null)

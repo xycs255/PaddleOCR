@@ -187,7 +187,7 @@ fun ksuState(c: VmConfig): String {
   val e = engine
   if (e.isRunning(c) && e.booted()) return when (e.ksuLoaded) {
     true -> "工作中"
-    false -> "没加载"
+    false -> if (e.ksuLeftOut(c)) "这次没带" else "没加载"
     null -> "检测中"
   }
   val fam = BootLoader.patchedFamily(c.dir)

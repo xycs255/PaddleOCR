@@ -65,7 +65,7 @@ private enum class DetailMode { Running, Stopped, Booting, Failed }
 private fun detailMode(c: VmConfig): DetailMode {
   val e = engine
   // 点了开机、进程还没起来的那一小段也算开机中
-  if (e.busy && !e.isRunning(c) && e.current?.id == c.id) return DetailMode.Booting
+  if (e.busy && !e.isRunning(c) && e.active()?.id == c.id) return DetailMode.Booting
   return when (vmPhase(c)) {
     VmPhase.Running -> DetailMode.Running
     VmPhase.Booting -> DetailMode.Booting
@@ -192,6 +192,7 @@ private fun DetailRunning(c: VmConfig) {
     item("status") { DetailStatusCard(c) }
     item("tabs") { VmTabs(c, VmTab.Overview) }
     item("err") { DetailErrNote(c) }
+    item("recovery") { RecoveryCallout(c) }
     item("body") { DetailBlocks(c) }
   }
 }
@@ -207,6 +208,31 @@ internal fun DetailErrNote(c: VmConfig) {
     }
   }
 }
+
+/** 自动换过开机方式：说清楚换了什么，点一下按原来的再试。开机途中只说一句，按钮等到桌面或者关机以后才给 */
+@Composable
+internal fun RecoveryCallout(c: VmConfig) {
+  AppState.tick
+  val e = engine
+  val running = e.isRunning(c)
+  val way = e.recoveryWay(c)
+  Column(Modifier.padding(top = if (way != null || e.bootSlow(c)) 12.dp else 0.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    if (e.bootSlow(c)) Callout(BootDoctor.slowText(), Tone.Warn, Ic.Info, CalloutStyle.Box)
+    if (way != null) Callout(
+      (if (running) "这次自动换了方式：" else "下次开机自动换方式：") + way + "。你的设置没改", Tone.Warn, Ic.Info, CalloutStyle.Box,
+      action = if (e.busy && e.active()?.id == c.id || running && !e.booted()) null else recoveryRetry(c),
+    )
+  }
+}
+
+/** 「按原来的方式再试」按钮 */
+internal fun recoveryRetry(c: VmConfig): Pair<String, () -> Unit> = "按原来的方式再试" to {
+  engine.recoveryForget(c)
+  AppState.host.toast(if (engine.isRunning(c)) "下次开机按原来的方式" else "再开机就按原来的方式")
+}
+
+/** 选的快速模式没生效，是因为自动恢复：给有运行模式选项的几页 */
+internal fun recoverySafeText(c: VmConfig) = "自动恢复：「${c.name}」先用安全模式。想用快速模式，到它的概览里点「按原来的方式再试」"
 
 /** 状态卡之后的内容：开着 = 实时状态 + 快捷操作 + 配置；关着 = 存储 + 配置 */
 @Composable

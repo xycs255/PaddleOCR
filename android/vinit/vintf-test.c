@@ -28,6 +28,7 @@ static int fake_uname(struct utsname *u) {
 // GPU 直通（test_gpu）：驱动目录、设备目录放在假根旁边，关机换成退出，两个 ioctl 换成假的（行为由 /mnt/gpu-fake 里的一个词定）
 #define GPU_DIR "/mnt/gpu-src"
 #define DEV_DIR "/mnt/gpu-dev"
+#define KCHECK "/mnt/kcheck"
 #define POWER_OFF() _exit(77)
 #include <errno.h>
 #include <sys/ioctl.h>
@@ -629,6 +630,7 @@ static int gpu_run(void (*fn)(void), char *out, size_t cap) {
 static void do_check(void) { printf("ret=%d\n", gpu_turnip_check()); }
 static void do_install(void) { gpu_turnip_install(); }
 static void do_selftest(void) { gpu_selftest(); printf("继续\n"); }
+static void do_kcheck(void) { kernel_check(); printf("继续\n"); }
 
 static void cdev(const char *path) {
     unlink(path);
@@ -747,6 +749,29 @@ static void test_gpu(void) {
     puts("（下面两行应当是 kgslpt: gate=on、kgslpt: opens=3）");
     gpu_dump("/mnt/gpu-proc", "kgslpt");
     gpu_dump("/mnt/no-such", "x");
+    unlink(CMDLINE_PATH);
+}
+
+// kernel_check：只有 only 才跑；跑完、崩了、没带来都要说清楚并且关机，绝不能往下开机；别的命令行什么都不做
+static void test_kcheck(void) {
+    static const char *const no[] = {"", "vm.kcheck", "vm.kcheck=1", "vm.kcheck=only2", "xvm.kcheck=only", "vm.disks=system,vendor vm.gpu=std"};
+    char out[4096];
+    puts("== 内核能力自测");
+    unlink(CMDLINE_PATH);
+    CHECK(gpu_run(do_kcheck, out, sizeof out) == 0 && !strcmp(out, "继续\n"), "没有命令行：%s", out);
+    for (size_t i = 0; i < sizeof no / sizeof no[0]; i++) {
+        put(CMDLINE_PATH, no[i]);
+        CHECK(gpu_run(do_kcheck, out, sizeof out) == 0 && !strcmp(out, "继续\n"), "「%s」不该跑：%s", no[i], out);
+    }
+    put(CMDLINE_PATH, "mem=1024M vm.kcheck=only con=null");
+    unlink(KCHECK);
+    CHECK(gpu_run(do_kcheck, out, sizeof out) == 77 && strstr(out, "vinit: kcheck exit 127\n") && strstr(out, "vinit: kcheck 完，关机\n") && !strstr(out, "继续"), "%s", out);
+    put(KCHECK, "#!/bin/sh\necho \"KC begin api=$1 n=$#\"; [ -d /sys/kernel ] && echo sys\n");
+    chmod(KCHECK, 0755);
+    CHECK(gpu_run(do_kcheck, out, sizeof out) == 77 && strstr(out, "vinit: kcheck 开始\n") && strstr(out, "KC begin api=0 n=1\nsys\nvinit: kcheck exit 0\n") && !strstr(out, "挂 /sys 失败"), "%s", out);
+    put(KCHECK, "#!/bin/sh\necho KC run a.b; kill -SEGV $$\n");
+    CHECK(gpu_run(do_kcheck, out, sizeof out) == 77 && strstr(out, "KC run a.b\nvinit: kcheck signal 11\n") && strstr(out, "关机"), "%s", out);
+    unlink(KCHECK);
     unlink(CMDLINE_PATH);
 }
 
@@ -903,7 +928,7 @@ int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) { fprintf(stderr, "用法：%s <输入目录> <输出目录> [假 NEWROOT]\n", argv[0]); return 2; }
     test_manifest(argv[1], argv[2]);
     test_matrix(argv[1], argv[2]);
-    if (argc == 4) { test_glue(); test_usb(argv[2]); test_camera(argv[2]); test_bpf_skip(); test_extractor_policy(); test_gpu(); test_hwc(argv[2]); }
+    if (argc == 4) { test_glue(); test_usb(argv[2]); test_camera(argv[2]); test_bpf_skip(); test_extractor_policy(); test_gpu(); test_kcheck(); test_hwc(argv[2]); }
     printf(fails ? "\n失败 %d 项\n" : "\n全部通过\n", fails);
     return fails ? 1 : 0;
 }

@@ -40,7 +40,8 @@ private fun BootSection(changed: () -> Unit) {
   val p = store.prefs()
   SectionLabel("开机参数")
   ListGroup {
-    val stale = if (e.runModeStale()) "（现在跑的是${RunMode.NAME[e.bootMode()]}，下次开机生效）" else ""
+    val held = e.current?.takeIf { e.isRunning(it) && e.recoverySafe(it) }
+    val stale = if (e.runModeStale()) "（现在跑的是${RunMode.NAME[e.bootMode()]}，下次开机生效）" else if (held != null) "（" + recoverySafeText(held) + "）" else ""
     ListRow("运行模式", RunMode.DESC[e.runMode()] + stale, value = RunMode.NAME[e.runMode()], chevron = true, onClick = {
       AppState.choose("运行模式", RunMode.NAME.toList(), e.runMode()) {
         e.setRunMode(it)
@@ -189,6 +190,8 @@ private fun TestSection() {
     val c = e.current ?: remember { store.list().maxByOrNull { it.lastRun } }
     ListRow(GpuCheck.TITLE, if (e.gpuCheckBusy) "测着……" + GpuCheck.NAME[e.gpuCheckPart] else if (c == null) "先建一台虚拟手机" else "手机上和虚拟机里各画一遍，看这台手机能不能用 GPU 直通",
       leading = icon(Ic.Chip), enabled = c != null, chevron = true, onClick = { if (c != null) AppState.go(Route.GpuCheck(c.id)) })
+    ListRow(KernelCheck.TITLE, if (e.kernelCheckBusy) "测着……" else if (c == null) "先建一台虚拟手机" else "开一次很短的虚拟机，看内核缺哪些安卓 10–17 要用的东西",
+      leading = icon(Ic.Chip), enabled = c != null, chevron = true, onClick = { if (c != null) AppState.go(Route.KernelCheck(c.id)) })
     ListRow("机制测试", "宿主和虚拟机内核的系统调用、缺页、进程切换", leading = icon(Ic.Gauge), chevron = true, onClick = { AppState.go(Route.Bench) })
     ListRow("M0 基准", if (e.perfBusy) "测着……" else "开机后在虚拟机里测并和手机对比（约 25 秒）", leading = icon(Ic.Gauge),
       enabled = e.booted() && !e.perfBusy, chevron = true, onClick = { e.perfRun() })

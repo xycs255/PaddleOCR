@@ -134,5 +134,21 @@ class BootOptsShotTest {
     engine.status = "开机失败：停在「zygote（Java 层）」"
     AppState.reset(Route.Detail(c.id))
     shot(a, "failed", 1100)
+    // 自动恢复：都试过了停下的；换了方式才到桌面、关机以后还记着的
+    val doc = BootDoctor(null)
+    val on = java.util.EnumSet.of(BootDoctor.Remedy.SAFE)
+    val v = BootVerdict().apply { line("init: critical process 'zygote' exited 4 times before boot completed", 9.0) }.end(99, 6, false)
+    doc.next(v, false, true, on, "zygote（Java 层）")
+    doc.next(v, false, true, on, "zygote（Java 层）")
+    engine.setRunMode(1)
+    val mem = File(c.dir, BootDoctor.Memory.FILE)
+    engine.status = "开机失败：" + doc.next(v, false, true, on, "zygote（Java 层）").text
+    BootDoctor.Memory(engine.recoveryKey(c), BootDoctor.Memory.FAILED, doc, "", null, System.currentTimeMillis()).save(mem)
+    shot(a, "failed-tried", 1100)
+    engine.current = null
+    engine.level = VmEngine.IDLE
+    BootDoctor.Memory(engine.recoveryKey(c), BootDoctor.Memory.WORKS, doc, "", null, System.currentTimeMillis()).save(mem)
+    assertEquals("安全模式", engine.recoveryWay(c))
+    shot(a, "other-way", 1100)
   }
 }

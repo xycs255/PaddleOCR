@@ -186,7 +186,7 @@ public final class RealEngineFacade implements EngineFacade {
   @Override
   public void start(VmRef vm) {
     VmConfig c = cfg(vm);
-    if (c != null) eng().start(c);
+    if (c != null) eng().startByLab(c);
   }
 
   @Override
@@ -201,7 +201,7 @@ public final class RealEngineFacade implements EngineFacade {
 
   @Override
   public void restart() {
-    eng().restart();
+    eng().restartByLab();
   }
 
   // ------------------------------------------------------------------ 测试

@@ -105,18 +105,21 @@ final class BootLoader {
    * （按这个内核编的）。分区本身不改。
    */
   static String prepareInitrd(Context c, File dir, File out) throws IOException {
-    return prepareInitrd(c, dir, out, null, null);
+    return prepareInitrd(c, dir, out, null, null, false);
   }
 
   /**
    * driver / hello 不为空时，中间再拼一段：/gpu/libvulkan_vm.so、/gpu/gpu-hello（vinit.c 的 GPU_DIR）。驱动有十几 MB，
-   * 会一直占着虚拟机的内存，所以只有 GPU 直通的开机和测试才带。
+   * 会一直占着虚拟机的内存，所以只有 GPU 直通的开机和测试才带。stock：这一次用原厂的 ramdisk（不带 KernelSU），分区不动。
    */
-  static String prepareInitrd(Context c, File dir, File out, File driver, File hello) throws IOException {
+  static String prepareInitrd(Context c, File dir, File out, File driver, File hello, boolean stock) throws IOException {
     byte[] rd;
     String desc;
     byte[] tail = null;  // 不为空：init_boot 的 ramdisk 解压后的样子，加上换 kernelsu.ko 的那一段
-    try {
+    if (stock) {
+      rd = stockRamdisk(c, out);
+      desc = "init_boot：这次用原厂的 ramdisk，不带 KernelSU（分区没动）";
+    } else try {
       rd = ramdisk(initBoot(dir));
       // 原厂 ramdisk 只有一个链接，压缩后几十字节；修补过的带 ksuinit + kernelsu.ko，几百 KB 以上
       desc = rd.length > 65536
@@ -145,10 +148,7 @@ final class BootLoader {
         }
       }
     } catch (IOException | RuntimeException e) {
-      File stock = new File(out.getPath() + ".stock");
-      copyAsset(c, "init_boot.img", stock);
-      rd = ramdisk(stock);
-      stock.delete();
+      rd = stockRamdisk(c, out);
       desc = "注意：init_boot 分区读不出来（" + e.getMessage() + "），这次用原厂 ramdisk 开机；"
           + "可以在「KSU」里恢复原厂 init_boot";
     }
@@ -174,6 +174,17 @@ final class BootLoader {
       os.write(tail != null ? tail : rd);
     }
     return desc;
+  }
+
+  /** APK 里原厂镜像的 ramdisk；经过一个临时文件，不碰虚拟机的分区 */
+  private static byte[] stockRamdisk(Context c, File out) throws IOException {
+    File t = new File(out.getPath() + ".stock");
+    copyAsset(c, "init_boot.img", t);
+    try {
+      return ramdisk(t);
+    } finally {
+      t.delete();
+    }
   }
 
   private static byte[] readFile(File f) throws IOException {

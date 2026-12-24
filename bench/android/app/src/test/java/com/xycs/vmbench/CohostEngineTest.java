@@ -61,14 +61,14 @@ public class CohostEngineTest {
   }
 
   private void idle() throws Exception {
-    for (int i = 0; i < 3000 && (e.job != null || e.busy || e.running()); i++) {
+    int quiet = 0;
+    for (int i = 0; i < 3000 && quiet < 40; i++) {
       Thread.sleep(10);
       shadowOf(Looper.getMainLooper()).idle();
+      quiet = e.job != null || e.busy || e.running() ? 0 : quiet + 1;  // 收尾（存摘要）在 vm 线程里，自动再开一次之间也有空档
     }
     assertNull(e.job);
     assertFalse(e.busy || e.running());
-    Thread.sleep(300);  // 收尾（存摘要）在 vm 线程里
-    shadowOf(Looper.getMainLooper()).idle();
   }
 
   private void boot() throws Exception {
@@ -180,12 +180,78 @@ public class CohostEngineTest {
     assertEquals(9, r.count(CohostCheck.SKIP));
   }
 
+  // ---- 内核能力：同一种不带磁盘的测试内核 ----
+
+  @Test public void kernelCheckLeavesNoTrace() throws Exception {
+    kernelIs("case \"$*\" in *vm.kcheck=only*) ;; *) exit 1;; esac\necho 'KC begin api=0 rows=1'; echo 'KC run a.b'\n"
+        + "echo 'KC miss fatal a.b api=36-99 errno=1 | 说明'; echo 'KC done api=0 ok=0 fatal=1 part=0 skip=0 stuck=0 ms=1'; echo 'vinit: kcheck exit 0'\n");
+    ed().putString("extraArgs", "loglevel=7").commit();
+    e.setRunMode(1);
+    Files.write(new File(c.logs(), "last.log").toPath(), "上一次正常开机\n".getBytes(StandardCharsets.UTF_8));
+    Map<String, Object> before = prefs();
+    assertNull(VmEngine.kernelCheckReport(c));
+    assertTrue(e.kernelCheckRun(c));
+    assertEquals("内核能力，等它做完", e.cannotStart(c));
+    assertFalse(e.kernelCheckRun(c));
+    idle();
+    assertFalse(e.kernelCheckBusy);
+    KernelCheck.Report r = VmEngine.kernelCheckReport(c);
+    assertEquals(r.full(), "安卓 16、17 缺开机必需的内核能力，多半开不了机", r.summary());
+    assertFalse(r.old || r.running);
+    assertTrue(r.env, r.env.startsWith("同址模式"));
+    String l = new String(Files.readAllBytes(VmEngine.kernelCheckLog(c).toPath()), StandardCharsets.UTF_8);
+    assertTrue(l, l.contains(" cohost=all vm.kcheck=only\n"));
+    assertFalse(l, l.contains("ubd") || l.contains("loglevel=7"));
+    assertEquals(before, prefs());
+    assertEquals("上一次正常开机\n", log());
+    assertEquals(VmEngine.IDLE, e.level);
+    assertFalse(c.userdata().exists());
+    assertTrue(e.digestNow(c).contains("==内核能力=="));
+  }
+
+  /** 自动恢复让这台用安全模式：测的也是安全模式。快速模式本来就走不通，拿它测只会怪错别的 */
+  @Test public void kernelCheckUsesTheModeThatBoots() throws Exception {
+    kernelIs("echo \"$*\"; echo 'KC begin api=0 rows=1'; echo 'KC run a.b'; echo 'KC done api=0 ok=1 fatal=0 part=0 skip=0 stuck=0 ms=1'\n");
+    e.setRunMode(1);
+    BootDoctor d = new BootDoctor(null);
+    d.off.add(BootDoctor.Remedy.SAFE);
+    new BootDoctor.Memory(e.recoveryKey(c), BootDoctor.Memory.WORKS, d, "", null, 1).save(new File(c.dir, BootDoctor.Memory.FILE));
+    assertTrue(e.kernelCheckRun(c));
+    idle();
+    assertTrue(VmEngine.kernelCheckReport(c).env, VmEngine.kernelCheckReport(c).env.startsWith("安全模式"));
+    String l = new String(Files.readAllBytes(VmEngine.kernelCheckLog(c).toPath()), StandardCharsets.UTF_8);
+    assertTrue(l, l.contains("vm.kcheck=only") && !l.contains("cohost=all"));
+  }
+
+  /** 内核刷屏超过日志上限：后面自测的话和 panic 还要在盘上，不然页面说的和当时的提示不一样，还怪错那一项 */
+  @Test public void kernelCheckLogKeepsTheResultAfterAFlood() throws Exception {
+    kernelIs("echo 'KC begin api=0 rows=2'; echo 'KC run a.b'\nyes 'WARNING: CPU: 0 PID: 9 at kernel/x.c:1' | head -n 40000\n"
+        + "echo 'KC miss fatal a.b api=36-99 errno=1 | 说明'; echo 'KC run c.d'; echo 'Kernel panic - not syncing: z'\n");
+    assertTrue(e.kernelCheckRun(c));
+    idle();
+    assertEquals("[没测完：内核停了（panic），停在 c.d（第 2 项，共 2 项）, 安卓 16、17 缺开机必需的内核能力，多半开不了机]", VmEngine.kernelCheckReport(c).lines().toString());
+    assertTrue(VmEngine.kernelCheckLog(c).length() < KernelCheck.LOG_MAX + 4096);
+  }
+
+  @Test public void kernelCheckCanBeCancelled() throws Exception {
+    kernelIs("echo 'KC begin api=0 rows=2'; echo 'KC run a.b'; exec sleep 20\n");
+    assertTrue(e.kernelCheckRun(c));
+    for (int i = 0; i < 1000 && e.jobAll != 2; i++) Thread.sleep(10);
+    // App 这时没了的话，盘上已经有停在哪一项
+    KernelCheck.Report r = VmEngine.kernelCheckReport(c);
+    assertTrue(r.running && "a.b".equals(r.last));
+    e.cancelJob();
+    idle();
+    assertEquals("没测完：中途取消了，停在 a.b（第 1 项，共 2 项）", VmEngine.kernelCheckReport(c).summary());
+  }
+
   // ---- 正式开机的保护 ----
 
   private static final String BOOT = "sys.boot_completed=1";
 
+  /** 到了桌面内核才停：开关全关掉（没到桌面的见 RecoveryEngineTest，那边不动开关） */
   @Test public void aBrokenAcceleratedBootTurnsThemAllOff() throws Exception {
-    kernelIs("echo 'cohost: policy all, x'; echo 'Kernel panic - not syncing: z'; exit 134\n");
+    kernelIs("echo 'cohost: policy all, x'; echo '" + BOOT + "'; echo 'Kernel panic - not syncing: z'; exit 134\n");
     e.setRunMode(1);
     ed().putBoolean("accelSvc", true).putBoolean("accelWait", true).putBoolean("tlbBatch", true).putBoolean("forkPin", true).commit();
     boot();
@@ -198,15 +264,16 @@ public class CohostEngineTest {
     assertTrue(n.text, n.text.contains("内核停了（panic）") && n.text.contains("系统调用直达、少睡多等、宿主 mmap 批量"));
     String d = e.digestNow(c);
     assertTrue(d, d.contains("==同址保护==") && d.contains("同址保护：「主力机」"));
-    // 下次开机命令行里就没有了；这次的失败怪加速，同址模式的次数还是从 0 数
+    assertEquals("到过桌面以后停的不自动再开", VmEngine.ERR, e.level);
+    // 下次开机命令行里就没有了
     boot();
     assertFalse(log(), log().contains("cohost_svc") || log().contains("um_tlb_batch"));
-    assertTrue(log(), log().contains("（第 1 次）"));
+    assertTrue(log(), log().contains("cohost=all"));
   }
 
   /** 「只同步改过的页」关着：同址模式带 cohost_sync=0，安全模式不带；带加速开机出了问题也不动它 */
   @Test public void theSyncSwitchIsNotAnAcceleration() throws Exception {
-    kernelIs("echo 'cohost: policy all, x'; echo 'Kernel panic - not syncing: z'; exit 134\n");
+    kernelIs("echo 'cohost: policy all, x'; echo '" + BOOT + "'; echo 'Kernel panic - not syncing: z'; exit 134\n");
     e.setRunMode(1);
     boot();
     assertFalse("默认开：什么都不带", log().contains("cohost_sync"));
@@ -221,57 +288,18 @@ public class CohostEngineTest {
     assertFalse(log(), log().contains("cohost_sync"));
   }
 
-  @Test public void secondFailedCohostBootIsFollowedByOneSafeBoot() throws Exception {
-    kernelIs("echo 'cohost: policy all, x'; exit 1\n");
+  /** 逐项测试都过了、点「用这些加速正常开机」：以前换过的开机方式不能让它变成安全模式 */
+  @Test public void theAcceleratedStartIsNotASafeBoot() throws Exception {
+    kernelIs("case \"$*\" in *cohost=all*) exit 1;; esac; echo '" + BOOT + "'; exit 0\n");
     e.setRunMode(1);
-    boot();
-    boot();
-    assertTrue(log(), log().contains("（第 2 次）") && log().contains("下次开机先用安全模式开一次"));
-    open();  // 重开 App 也记得
-    boot();
-    assertTrue(log(), log().contains("运行模式：安全模式") && log().contains("这一次先用安全模式开"));
-    assertFalse(log(), log().contains("cohost=all"));
-    assertEquals("选项没改", 1, e.runMode());
-    boot();
-    assertTrue("只这一次", log().contains("cohost=all"));
-  }
-
-  /** 用安全模式开的那一次里，虚拟机自己要求重启：回到选项里的同址模式 */
-  @Test public void rebootInsideTheSafeBootGoesBackToCohost() throws Exception {
-    kernelIs("exit 1\n");
-    e.setRunMode(1);
-    boot();
-    boot();
-    kernelIs("case \"$*\" in *cohost=all*) echo '" + BOOT + "'; exit 0;; esac\necho '" + BOOT + "'; exit 99\n");
     boot();
     assertTrue(log(), log().contains("运行模式：安全模式"));
-    assertTrue(log(), log().indexOf("cohost=all", log().indexOf("运行模式：安全模式")) > 0);
-    assertEquals(1, e.bootMode());
-  }
-
-  /** 逐项测试都过了、点「用这些加速正常开机」：以前攒的失败次数不能让它变成安全模式 */
-  @Test public void theAcceleratedStartIsNotASafeBoot() throws Exception {
-    kernelIs("exit 1\n");
-    e.setRunMode(1);
-    boot();
-    boot();
     e.setAccel(true, java.util.Collections.singletonList("accelWait"));
     e.clearGuard(c);
     assertNull(e.guardNote());
     kernelIs("echo '" + BOOT + "'; exit 0\n");
     boot();
     assertTrue(log(), log().contains("cohost=all") && log().contains("cohost_park_us=150") && !log().contains("运行模式：安全模式"));
-  }
-
-  @Test public void aFinishedCohostBootClearsTheCount() throws Exception {
-    e.setRunMode(1);
-    kernelIs("exit 1\n");
-    boot();
-    kernelIs("echo '" + BOOT + "'; exit 0\n");
-    boot();
-    kernelIs("exit 1\n");
-    boot();
-    assertTrue(log(), log().contains("（第 1 次）"));
   }
 
   @Test public void whatTheUserStopsDoesNotCount() throws Exception {

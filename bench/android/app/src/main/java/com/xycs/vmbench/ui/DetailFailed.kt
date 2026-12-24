@@ -53,6 +53,7 @@ fun DetailFailed(c: VmConfig) {
     item("result") { FailedResultCard(c, hist) }
     item("tabs") { VmTabs(c, VmTab.Overview) }
     item("cause") { FailedCauses(c) }
+    item("recovery") { RecoveryCallout(c) }
     item("advice-h") { DetailLabel("建议你这样做") }
     item("advice") { FailedAdvice(c) }
     val h = hist
@@ -128,12 +129,15 @@ private fun FailedDiag(c: VmConfig, hist: List<FailInfo>?) {
     stage >= last -> "开完机之后又停了"
     else -> "停在第 ${stage + 1} 步 · ${STEP_SHORT[stage]}"
   }
+  // 换过 App 以后引擎不记得了，看这台自己存的那份
+  val known = remember(c.id, c.lastRun) { e.recovery(c)?.takeIf { it.state != BootDoctor.Memory.WORKS && it.state != BootDoctor.Memory.TRYING && it.time >= c.lastRun } }
   // 引擎报的原因（去掉「开机失败：」前缀）；换过 App 之后没有，就只说有日志
   // 引擎的「停在「zygote（Java 层）」」和上面的标题重复、步骤名也不一样，这种就换成一句话
   val body = if (e.current?.id == c.id && e.level == VmEngine.ERR) {
     val s = failReason(e.status)
     if (s.startsWith("停在")) "没有开完，已停止。" else s
-  } else if (stage != null && stage >= last) "上次开完机以后自己停了，那一次的日志已经存下来了。"
+  } else if (known != null) known.text
+  else if (stage != null && stage >= last) "上次开完机以后自己停了，那一次的日志已经存下来了。"
   else "上次开机没有开完就停了，那一次的日志已经存下来了。"
   Column(
     Modifier.fillMaxWidth().clip(RoundedCornerShape(Dim.R22)).background(p.card2).padding(16.dp),
@@ -181,7 +185,7 @@ private fun FailedCauses(c: VmConfig) {
   if (e.runMode() == 1 && phantomLimitOff() == false) {
     list.add(FailedCause(Ic.Chip, "快速模式要先停用子进程限制", "系统的「开发者选项」里还没停用，进程一多就会被系统杀掉。"))
   }
-  // 同址保护刚为这台做过事（关了加速、下次先用安全模式）：说清楚，再开一次时才不奇怪
+  // 同址保护刚为这台关了加速：说清楚，再开一次时才不奇怪
   e.guardNote()?.let { if (it.vm == c.id && it.time >= c.lastRun) list.add(0, FailedCause(Ic.Bolt, "开机方式有变化", it.text)) }
   // 这次是 GPU 直通没成：最要紧的一条，放最前面
   e.gpuFailure(c)?.let { if (c.gpuPass() && it.time >= c.lastRun) list.add(0, FailedCause(Ic.Chip, "GPU 直通没成，再开会用兼容图形", it.text)) }

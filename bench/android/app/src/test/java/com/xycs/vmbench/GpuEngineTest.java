@@ -196,7 +196,10 @@ public class GpuEngineTest {
   @Test public void neverLoops() throws Exception {
     kernelIs(BAD + "exit 0", BAD + "exit 1");
     boot();
-    assertEquals(2, boots().length);
+    String[] b = boots();
+    assertEquals("直通、兼容图形、不带 KernelSU、安全模式，各一次", 4, b.length);
+    assertTrue(b[1].contains("cohost=all") && !b[3].contains("cohost=all"));
+    for (int i = 1; i < 4; i++) assertFalse(b[i], b[i].contains("vm.gpu=turnip"));
     assertEquals(VmEngine.ERR, e.level);
   }
 
@@ -204,12 +207,17 @@ public class GpuEngineTest {
     kernelIs("echo 'cohost: policy all, x'; exit 1", "echo '" + BOOT + "'; exit 0");
     store.prefs().edit().putBoolean("accelSvc", true).commit();
     boot();
-    assertEquals("这种不自己重开", 1, boots().length);
+    assertEquals("换成兼容图形再开一次就好了", 2, boots().length);
+    assertTrue(boots()[1], boots()[1].contains("cohost_svc=1"));
     assertTrue(e.gpuFailure(c).text, e.gpuFailure(c).text.contains("还没开完机虚拟机就停了"));
     assertTrue("加速和同址模式不背这个锅", store.prefs().getBoolean("accelSvc", false));
     assertNull(e.guardNote());
+    assertEquals("兼容图形", e.recoveryWay(c));
     boot();
-    assertFalse(boots()[1].contains("vm.gpu=turnip"));
+    assertFalse(boots()[2].contains("vm.gpu=turnip"));
+    // 按原来的方式再试：直通也放开
+    e.recoveryForget(c);
+    assertNull(e.gpuBlockedWhy(c));
     // 只是这台的事
     VmConfig o = store.create("另一台");
     assertNull(e.gpuFailure(o));
@@ -223,6 +231,63 @@ public class GpuEngineTest {
     assertFalse(boots()[1].contains("vm.gpu=turnip"));
     assertFalse(inInitrd("DRIVER-BYTES"));
     assertTrue(e.gpuFailure(c).text.contains("图形服务在开机途中连着退出了 2 次"));
+  }
+
+  /** 系统自检没过、程序自己要求重启：和图形没关系，不怪直通，也不关它 */
+  @Test public void notEveryStopIsItsFault() throws Exception {
+    String no = "init: Service netd1shot has '\"'\"'reboot_on_failure'\"'\"' option and failed, shutting down system.";
+    kernelIs("echo '" + no + "'; exit 99", "exit 1");
+    boot();
+    assertEquals(1, boots().length);
+    assertNull(e.gpuFailure(c));
+    assertNull(e.gpuBlockedWhy(c));
+    kernelIs("echo \"init: Received sys.powerctl='reboot,shell' from pid: 50 (reboot)\"; exit 99", "exit 1");
+    boot();
+    assertEquals(4, boots().length);
+    assertTrue(boots()[3].contains("vm.gpu=turnip"));
+    assertNull(e.gpuFailure(c));
+  }
+
+  /** 实验室开的没成：什么都不记，用户下次开还是直通；等很久停掉的也不提 */
+  @Test public void aLabBootRecordsNothing() throws Exception {
+    for (String how : new String[] {"exit 1", "echo 'vinit: VMGPU FAIL nokgsl x'; exit 0"}) {
+      kernelIs(how, "echo '" + BOOT + "'; exit 0");
+      e.startByLab(c);
+      idle();
+      assertEquals(1, boots().length);
+      assertNull(e.gpuFailure(c));
+      assertTrue(log(), log().contains("这次是测试开的机，不记下来"));
+      assertFalse(log(), log().contains("下次开机用兼容图形"));
+    }
+    kernelIs("exec sleep 20", "exit 1");
+    e.startByLab(c);
+    until("起来了", e::running);
+    until("看护上了", () -> store.prefs().getString("gpuBooting", null) != null);
+    org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(100));
+    e.forceStop();
+    idle();
+    assertNull(e.gpuSoft(c));
+    kernelIs("echo '" + BOOT + "'; exit 0", "exit 1");
+    boot();
+    assertTrue(boots()[0].contains("vm.gpu=turnip"));
+    assertNull(e.gpuFailure(c));
+  }
+
+  /** 换了 App 版本：那时一起关掉的直通也按原来的再试 */
+  @Test public void aNewAppVersionTriesAgain() throws Exception {
+    kernelIs("exit 1", "echo '" + BOOT + "'; exit 0");
+    boot();
+    assertNotNull(e.gpuFailure(c));
+    File f = new File(c.dir, BootDoctor.Memory.FILE);
+    String s = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+    open();
+    assertNotNull("同一个版本：记着", e.gpuFailure(c));
+    String old = s.replaceFirst("\\|(\\d+)\"", "|9$1\"");
+    assertFalse(s, s.equals(old));
+    Files.write(f.toPath(), old.getBytes(StandardCharsets.UTF_8));
+    open();
+    assertNull(e.gpuFailure(c));
+    assertFalse(f.exists());
   }
 
   @Test public void theUserStopsIt() throws Exception {
@@ -373,8 +438,13 @@ public class GpuEngineTest {
     boot();
     assertTrue(log(), log().contains("渲染器太旧"));
     VmGfx.setForTest(0, null);
-    // 同址模式连着两次没开成、这次先用安全模式：直通也不带
-    store.prefs().edit().putInt("cohostFails." + c.id, 2).commit();
+    // 自动恢复记着这台要用安全模式：直通也不带
+    java.util.EnumSet<BootDoctor.Remedy> on = java.util.EnumSet.of(BootDoctor.Remedy.SAFE);
+    BootDoctor d = new BootDoctor(null);
+    BootVerdict v = new BootVerdict().end(1, 8, false);
+    d.next(v, false, false, on, "x");
+    d.next(v, false, false, on, "x");
+    new BootDoctor.Memory(e.recoveryKey(c), BootDoctor.Memory.WORKS, d, "", null, 1).save(new File(c.dir, BootDoctor.Memory.FILE));
     boot();
     assertTrue(log(), log().contains("运行模式：安全模式") && log().contains("但没在用同址模式"));
     store.prefs().edit().putString("extraArgs", "cohost=off").commit();

@@ -1,0 +1,645 @@
+// kcheck：把各版本安卓要用的内核能力逐项试一遍，一次说清缺哪几样。静态程序，只用系统调用。
+// 只在 App 的「内核能力」那次很短的测试开机里跑（vinit 的 vm.kcheck=only，见 kernel_check），平时开机不跑它。
+// 用法：kcheck <API 级别，0 = 全部版本> [--all]。检查表在 kcheck_table.h、kcheck_fn.h，离线测试 kcheck-test.sh。
+// 输出（App 的 KernelCheck.java 照着认，改格式要一起改）：
+//   KC begin api=N rows=N                                      第一行：一共多少项
+//   KC run <id>                                                每项做之前先说：内核停了、卡住了，最后这行就是正在试的那项。
+//                                                              末尾多一个空格：控制台把换行分开写，别的 CPU 上内核的话可能插在它前面，不隔开就和名字连上了
+//   KC miss <fatal|part> <id> api=<从>-<到> <错误> | <说明>    缺的才打（--all 时 ok 也打）；到 = 99 是「以后的版本也要」
+//   KC skip <fatal|part> <id> api=<从>-<到> <原因> | <说明>    没法判断，不算缺
+//   KC stuck <fatal|part> <id> api=<从>-<到> <多久> | <说明>   试了两次都卡住，不算缺（手机把 App 冻住一会儿也会超时，所以再试一次）
+//   KC crash <fatal|part> <id> api=<从>-<到> signal N | <说明> 试了两次，子进程都被信号打死，不算缺（可能是内存不够、内核出错，不等于没有这个能力）
+//   KC stop <id> <错误>                                        自测程序自己开不了子进程，后面的没试，没有 done
+//   KC done api=N ok=A fatal=B part=C skip=D stuck=E crash=F ms=T  最后一行；没有它 = 没跑完。B、C 只数 miss
+// fatal = 缺了 init 会重启或到不了桌面。要有依据（反汇编、rc、手机日志）；只是照代码推的，说明里写「推断」。
+// 安卓 14 在我们的内核上能开机，所以包含 34 的 fatal 要是在手机上报缺，就是标错了。part = 只少一部分功能，或者说不准。
+// 每一项在自己的子进程里做（自己的挂载和网络命名空间），3 秒没做完就杀掉，崩了也不影响后面的。
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/bpf.h>
+#include <linux/dm-ioctl.h>
+#include <linux/futex.h>
+#include <linux/loop.h>
+#include <linux/membarrier.h>
+#include <linux/netlink.h>
+#include <linux/pkt_sched.h>
+#include <linux/rtnetlink.h>
+#include <linux/seccomp.h>
+#include <linux/android/binder.h>
+#include <linux/userfaultfd.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sched.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef KC_TMP
+#define KC_TMP "/mnt"  // 每项检查在自己的挂载命名空间里往这挂一个 tmpfs
+#endif
+enum { OK = 0, MISS = 1, SKIP = 2, STUCK = 3, CRASH = 4 };
+static int own_net;    // 这项检查有自己的网络命名空间
+static char why[160];  // 子进程里写，经管道交回去
+static int miss(const char *fmt, ...) { va_list a; va_start(a, fmt); vsnprintf(why, sizeof why, fmt, a); va_end(a); return MISS; }
+static int skip(const char *fmt, ...) { va_list a; va_start(a, fmt); vsnprintf(why, sizeof why, fmt, a); va_end(a); return SKIP; }
+static int err(const char *w) { return miss("%s errno=%d", w, errno); }
+
+// ---- BPF ----
+static long bpf(int cmd, union bpf_attr *a) { return syscall(__NR_bpf, cmd, a, sizeof *a); }
+#define I(c, d, s, o, i) ((struct bpf_insn){.code = (c), .dst_reg = (d), .src_reg = (s), .off = (o), .imm = (i)})
+#define MOVI(d, i) I(BPF_ALU64 | BPF_MOV | BPF_K, d, 0, 0, i)
+#define MOVR(d, s) I(BPF_ALU64 | BPF_MOV | BPF_X, d, s, 0, 0)
+#define CALL(f) I(BPF_JMP | BPF_CALL, 0, 0, 0, f)
+#define EXIT() I(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)
+#define LDMAP(d, fd) I(BPF_LD | BPF_DW | BPF_IMM, d, BPF_PSEUDO_MAP_FD, 0, fd), I(0, 0, 0, 0, 0)
+#define SK BPF_PROG_TYPE_CGROUP_SKB
+#define SO BPF_PROG_TYPE_CGROUP_SOCK
+#define SA BPF_PROG_TYPE_CGROUP_SOCK_ADDR
+#define OPT BPF_PROG_TYPE_CGROUP_SOCKOPT
+#define CLS BPF_PROG_TYPE_SCHED_CLS
+static char vlog[8192];
+static int load(int type, int att, const struct bpf_insn *in, int n) {
+    union bpf_attr a = {0};
+    a.prog_type = type;
+    a.expected_attach_type = att;
+    a.insns = (uintptr_t)in;
+    a.insn_cnt = n;
+    a.license = (uintptr_t)"GPL";
+    a.log_buf = (uintptr_t)vlog;
+    a.log_size = sizeof vlog;
+    a.log_level = 1;
+    if (type == BPF_PROG_TYPE_SYSCALL) a.prog_flags = BPF_F_SLEEPABLE;  // 这一类只收可以睡眠的
+    vlog[0] = 0;
+    return bpf(BPF_PROG_LOAD, &a);
+}
+static int map_new(int type, int k, int v, int n, unsigned fl) {
+    union bpf_attr a = {0};
+    a.map_type = type; a.key_size = k; a.value_size = v; a.max_entries = n; a.map_flags = fl;
+    return bpf(BPF_MAP_CREATE, &a);
+}
+static int t_map(long type) {
+    int fd;
+    switch (type) {
+        case BPF_MAP_TYPE_RINGBUF: fd = map_new(type, 0, 0, 4096, 0); break;
+        case BPF_MAP_TYPE_LPM_TRIE: fd = map_new(type, 8, 4, 4, BPF_F_NO_PREALLOC); break;
+        case BPF_MAP_TYPE_DEVMAP_HASH: case BPF_MAP_TYPE_PERF_EVENT_ARRAY: case BPF_MAP_TYPE_PROG_ARRAY: fd = map_new(type, 4, 4, 4, 0); break;
+        case BPF_MAP_TYPE_STACK_TRACE: fd = map_new(type, 4, 80, 4, 0); break;
+        default: fd = map_new(type, 4, 8, 4, 0);
+    }
+    return fd < 0 ? err("BPF_MAP_CREATE") : OK;
+}
+#define PT(t, a) ((long)(t) << 16 | (a))
+static int t_prog(long pa) {
+    struct bpf_insn in[] = {MOVI(0, 1), EXIT()};
+    if (load(pa >> 16, pa & 0xffff, in, 2) >= 0) return OK;
+    // 跟踪类要指明挂在哪个内核函数上，这里没给：校验器说的是这个，就是有这一类（分不出 tp_btf 和 iter）
+    return pa >> 16 == BPF_PROG_TYPE_TRACING && strstr(vlog, "must provide btf_id") ? OK : err("BPF_PROG_LOAD");
+}
+// 和 bpftool feature probe 一样：参数乱给，只看校验器是「没有这个函数」还是「参数不对」
+static int t_helper(long v) {
+    int type = v >> 32, att = v >> 16 & 0xffff, f = v & 0xffff;
+    struct bpf_insn in[] = {CALL(f), MOVI(0, 1), EXIT()};
+    struct bpf_insn plain[] = {MOVI(0, 1), EXIT()};
+    int fd = load(type, att, in, 3);
+    if (fd >= 0) return OK;
+    if (strstr(vlog, "invalid func ") || strstr(vlog, "unknown func ") || strstr(vlog, "cannot use helper")) return miss("no helper");
+    if (!vlog[0]) return load(type, att, plain, 2) < 0 ? skip("prog type itself missing") : err("no verifier log");
+    return OK;
+}
+#define H(t, a, f) ((long)(t) << 32 | (long)(a) << 16 | (f))
+static int cg2(void) {  // 自己的 cgroup2 挂载点；不建子组、不开控制器，免得妨碍后面 cgroup v1 要走它们
+    static int fd = -2;
+    if (fd != -2) return fd;
+    mkdir(KC_TMP "/g", 0700);
+    if (mount("none", KC_TMP "/g", "cgroup2", 0, NULL) < 0) return fd = -1;
+    return fd = open(KC_TMP "/g", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+}
+static int attach(int prog, int type) {
+    union bpf_attr a = {0};
+    a.target_fd = cg2(); a.attach_bpf_fd = prog; a.attach_type = type; a.attach_flags = BPF_F_ALLOW_MULTI;
+    return bpf(BPF_PROG_ATTACH, &a);
+}
+static void detach(int prog, int type) {
+    union bpf_attr a = {0};
+    a.target_fd = cg2(); a.attach_bpf_fd = prog; a.attach_type = type;
+    bpf(BPF_PROG_DETACH, &a);
+}
+static int t_attach(long pa) {
+    struct bpf_insn in[] = {MOVI(0, 1), EXIT()};
+    if (cg2() < 0) return err("mount cgroup2");
+    int p = load(pa >> 16, pa & 0xffff, in, 2);
+    if (p < 0) return err("BPF_PROG_LOAD");
+    if (attach(p, pa & 0xffff) < 0) return err("BPF_PROG_ATTACH");
+    detach(p, pa & 0xffff);
+    return OK;
+}
+static int sk_map(void) {  // 存储类 map 必须带 BTF：int 键、int 值
+    static const struct { struct btf_h { uint16_t magic; uint8_t ver, fl; uint32_t hl, to, tl, so, sl; } h; uint32_t t[4]; char s[5]; } __attribute__((packed)) B =
+        {{0xeb9f, 1, 0, 24, 0, 16, 16, 5}, {1, 1 << 24, 4, 1 << 24 | 32}, "\0int"};
+    union bpf_attr a = {0};
+    a.btf = (uintptr_t)&B; a.btf_size = sizeof B;
+    int btf = bpf(BPF_BTF_LOAD, &a);
+    if (btf < 0) return -1;
+    memset(&a, 0, sizeof a);
+    a.map_type = BPF_MAP_TYPE_SK_STORAGE; a.key_size = 4; a.value_size = 4; a.map_flags = BPF_F_NO_PREALLOC;
+    a.btf_fd = btf; a.btf_key_type_id = 1; a.btf_value_type_id = 1;
+    return bpf(BPF_MAP_CREATE, &a);
+}
+static int t_sk_map(long x) { (void)x; return sk_map() < 0 ? err("sk_storage map") : OK; }
+// 安卓 17 的 netd 开机时照着做的事：inet_create 上挂程序，给新 socket 建一份存储，再从用户态读出来（v138 以前永远建不出来，补丁 0119）
+// 参数 1 只给离线测试用：不要求新建，应当报「没建出来」
+static int t_sk_storage(long nocreate) {
+    union bpf_attr a = {0};
+    int m = sk_map();
+    if (m < 0) return err("sk_storage map");
+    struct bpf_insn in[] = {
+        MOVR(2, 1), LDMAP(1, m),
+        MOVI(3, 0), MOVI(4, nocreate ? 0 : BPF_SK_STORAGE_GET_F_CREATE), CALL(BPF_FUNC_sk_storage_get),
+        I(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1, 0), I(BPF_ST | BPF_MEM | BPF_W, 0, 0, 0, 42), MOVI(0, 1), EXIT()};
+    int p = load(BPF_PROG_TYPE_CGROUP_SOCK, BPF_CGROUP_INET_SOCK_CREATE, in, sizeof in / sizeof in[0]);
+    if (p < 0) return miss("prog errno=%d %.60s", errno, vlog);
+    if (cg2() < 0 || attach(p, BPF_CGROUP_INET_SOCK_CREATE) < 0) return err("attach");
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), v = 0, e = 0;
+    detach(p, BPF_CGROUP_INET_SOCK_CREATE);
+    memset(&a, 0, sizeof a);
+    a.map_fd = m; a.key = (uintptr_t)&s; a.value = (uintptr_t)&v;
+    if (bpf(BPF_MAP_LOOKUP_ELEM, &a) < 0) e = errno;
+    return e || v != 42 ? miss("storage not created errno=%d", e) : OK;
+}
+static int t_jited_len(long x) {  // 安卓 16 QPR2 起的 netbpfload：jited_prog_len 是 0 就整个失败（补丁 0074）
+    (void)x;
+    struct bpf_insn in[] = {MOVI(0, 1), EXIT()};
+    int p = load(BPF_PROG_TYPE_SOCKET_FILTER, 0, in, 2);
+    if (p < 0) return err("BPF_PROG_LOAD");
+    struct bpf_prog_info pi = {0};
+    union bpf_attr a = {0};
+    a.info.bpf_fd = p; a.info.info_len = sizeof pi; a.info.info = (uintptr_t)&pi;
+    if (bpf(BPF_OBJ_GET_INFO_BY_FD, &a) < 0) return err("GET_INFO");
+    return pi.jited_prog_len ? OK : miss("jited_prog_len=0");
+}
+static int t_callback(long x) {  // 回调要 JIT。没有时靠 um_bpf_uname（补丁 0118）让 17 不用它；QPR2 以后离了它就不行
+    (void)x;
+    struct bpf_insn in[] = {MOVI(1, 1), I(BPF_LD | BPF_DW | BPF_IMM, 2, BPF_PSEUDO_FUNC, 0, 6), I(0, 0, 0, 0, 0), MOVI(3, 0), MOVI(4, 0),
+        CALL(BPF_FUNC_loop), MOVI(0, 1), EXIT(), MOVI(0, 0), EXIT()};
+    // 回调函数必须有 BTF：1 = int，2 = int(void)，3 = 主程序，4 = 回调
+    static const struct { uint16_t magic; uint8_t ver, fl; uint32_t hl, to, tl, so, sl; uint32_t t[13]; char s[9]; } __attribute__((packed)) B =
+        {0xeb9f, 1, 0, 24, 0, 52, 52, 9, {1, 1 << 24, 4, 1 << 24 | 32, 0, 13 << 24, 1, 5, 12 << 24, 2, 7, 12 << 24, 2}, "\0int\0m\0c"};
+    union bpf_attr a = {0};
+    a.btf = (uintptr_t)&B; a.btf_size = sizeof B;
+    int btf = bpf(BPF_BTF_LOAD, &a);
+    if (btf < 0) return err("BPF_BTF_LOAD");
+    static const uint32_t FI[4] = {0, 3, 8, 4};
+    memset(&a, 0, sizeof a);
+    a.prog_type = BPF_PROG_TYPE_SCHED_CLS; a.insns = (uintptr_t)in; a.insn_cnt = 10; a.license = (uintptr_t)"GPL";
+    a.log_buf = (uintptr_t)vlog; a.log_size = sizeof vlog; a.log_level = 1;
+    a.prog_btf_fd = btf; a.func_info = (uintptr_t)FI; a.func_info_rec_size = 8; a.func_info_cnt = 2;
+    int p = bpf(BPF_PROG_LOAD, &a);
+    if (p >= 0) return OK;
+    int e = errno;
+    // 校验器最后说的那句话在倒数第二行（最后一行是 processed N insns）
+    char *l = strstr(vlog, "processed ");
+    if (l) *l = 0;
+    size_t n = strlen(vlog);
+    while (n && vlog[n - 1] == '\n') vlog[--n] = 0;
+    l = strrchr(vlog, '\n');
+    return miss("errno=%d %.70s", e, l ? l + 1 : vlog);
+}
+static int t_pin(long x) {
+    (void)x;
+    mkdir(KC_TMP "/b", 0700);
+    if (mount("bpf", KC_TMP "/b", "bpf", 0, NULL) < 0) return err("mount bpf");
+    int m = map_new(BPF_MAP_TYPE_ARRAY, 4, 4, 1, 0);
+    union bpf_attr a = {0};
+    a.pathname = (uintptr_t)KC_TMP "/b/m"; a.bpf_fd = m;
+    return bpf(BPF_OBJ_PIN, &a) < 0 ? err("BPF_OBJ_PIN") : OK;
+}
+
+// ---- 文件、文件系统、设备 ----
+static int t_file(long p) { return access((const char *)p, F_OK) < 0 ? err((const char *)p) : OK; }
+// "路径\0要写的值"：init / bpfloader 真的会写的值
+static int t_sysctl(long pv) {
+    const char *p = (const char *)pv, *v = p + strlen(p) + 1;
+    char old[64] = {0};
+    int fd = open(p, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return err("open");
+    ssize_t n = read(fd, old, sizeof old - 1);
+    if (pwrite(fd, v, strlen(v), 0) < 0) return miss("write %s errno=%d", v, errno);
+    if (n > 0 && pwrite(fd, old, n, 0) < 0) return miss("restore errno=%d", errno);
+    return OK;
+}
+// "路径\0最大 最小"：init 的 SetHighestAvailableOptionValue，从最大的往下写，读回来一样才算；一个都不行就重启
+static int t_highest(long pv) {
+    const char *p = (const char *)pv;
+    int hi, lo, got = -1;
+    char b[32], old[32] = {0};
+    if (sscanf(p + strlen(p) + 1, "%d %d", &hi, &lo) != 2) return skip("bad table row");
+    int fd = open(p, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return err("open");
+    ssize_t on = read(fd, old, sizeof old - 1);
+    for (; hi >= lo; hi--) {
+        int n = snprintf(b, sizeof b, "%d", hi);
+        if (pwrite(fd, b, n, 0) != n || (n = pread(fd, b, sizeof b - 1, 0)) <= 0) continue;
+        b[n] = 0;
+        if ((got = atoi(b)) == hi) break;
+    }
+    if (on > 0 && pwrite(fd, old, on, 0) < 0) return miss("restore errno=%d", errno);
+    return hi >= lo ? OK : miss("nothing down to %d accepted", lo);
+}
+static int t_fs(long name) {
+    char b[8192] = {0}, want[40];
+    int fd = open("/proc/filesystems", O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || read(fd, b, sizeof b - 1) <= 0) return skip("no /proc/filesystems");
+    snprintf(want, sizeof want, "\t%s\n", (const char *)name);
+    return strstr(b, want) ? OK : miss("not registered");
+}
+static int t_dm(long name) {
+    static union { struct dm_ioctl d; char b[16384]; } u;
+    int fd = open("/dev/device-mapper", O_RDWR | O_CLOEXEC);
+    if (fd < 0) fd = open("/dev/mapper/control", O_RDWR | O_CLOEXEC);
+    if (fd < 0) return err("open device-mapper");
+    u.d.version[0] = 4; u.d.data_size = sizeof u; u.d.data_start = sizeof u.d;
+    if (ioctl(fd, DM_LIST_VERSIONS, &u) < 0) return err("DM_LIST_VERSIONS");
+    for (struct dm_target_versions *t = (void *)(u.b + u.d.data_start);; t = (void *)((char *)t + t->next)) {
+        if (!strcmp(t->name, (const char *)name)) return OK;
+        if (!t->next) return miss("no target");
+    }
+}
+static int t_loop(long x) {
+    (void)x;
+    int fd = open("/dev/loop-control", O_RDWR | O_CLOEXEC);
+    if (fd < 0) return err("open");
+    return ioctl(fd, LOOP_CTL_GET_FREE) < 0 ? err("LOOP_CTL_GET_FREE") : OK;
+}
+static int t_mount(long name) {
+    mkdir(KC_TMP "/m", 0700);
+    return mount("none", KC_TMP "/m", (const char *)name, 0, NULL) < 0 ? err("mount") : OK;
+}
+static int t_binder(long x) {  // 照 init.rc 的写法挂，三个设备都要打得开、版本对
+    static const char *const N[] = {"binder", "hwbinder", "vndbinder"};
+    (void)x;
+    mkdir(KC_TMP "/m", 0700);
+    if (mount("binder", KC_TMP "/m", "binder", 0, "stats=global") < 0) return err("mount");
+    for (int i = 0; i < 3; i++) {
+        char p[64];
+        struct binder_version v = {0};
+        snprintf(p, sizeof p, KC_TMP "/m/%s", N[i]);
+        int fd = open(p, O_RDWR | O_CLOEXEC);
+        if (fd < 0) return err(N[i]);
+        if (ioctl(fd, BINDER_VERSION, &v) < 0) return err("BINDER_VERSION");
+        if (v.protocol_version != 8) return miss("%s protocol=%d", N[i], (int)v.protocol_version);
+        if (mmap(NULL, 1 << 20, PROT_READ, MAP_PRIVATE | MAP_NORESERVE, fd, 0) == MAP_FAILED) return err("binder mmap");
+    }
+    return OK;
+}
+static int t_checkreqprot(long x) {
+    (void)x;
+    mkdir(KC_TMP "/m", 0700);
+    if (mount("selinuxfs", KC_TMP "/m", "selinuxfs", 0, NULL) < 0) return err("mount selinuxfs");
+    int fd = open(KC_TMP "/m/checkreqprot", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return err("open");
+    return write(fd, "0", 1) != 1 ? err("write") : OK;
+}
+static int t_psi(long x) {
+    (void)x;
+    int fd = open("/proc/pressure/memory", O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return err("open");
+    static const char T[] = "some 70000 1000000";
+    return write(fd, T, sizeof T) < 0 ? err("trigger") : OK;
+}
+static int t_cgroup(long name) {
+    char b[4096] = {0}, want[40];
+    int fd = open("/proc/cgroups", O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || read(fd, b, sizeof b - 1) <= 0) return err("/proc/cgroups");
+    snprintf(want, sizeof want, "\n%s\t", (const char *)name);
+    return strstr(b, want) ? OK : miss("no controller");
+}
+
+// ---- 系统调用 ----
+static int t_ns(long f) { return unshare(f) < 0 ? err("unshare") : OK; }
+static int t_sys(long nr) {  // 只看有没有这个系统调用：参数全错，ENOSYS 才算没有
+    syscall(nr, -1L, -1L, -1L, -1L, -1L, -1L);
+    return errno == ENOSYS ? miss("ENOSYS") : OK;
+}
+static int t_memfd(long x) {
+    (void)x;
+    int fd = syscall(__NR_memfd_create, "kc", 3u);
+    if (fd < 0) return err("memfd_create");
+    if (ftruncate(fd, 4096) < 0) return err("ftruncate");
+    return fcntl(fd, 1033 /* F_ADD_SEALS */, 0x10 /* F_SEAL_FUTURE_WRITE */) < 0 ? err("F_SEAL_FUTURE_WRITE") : OK;
+}
+static int t_ashmem_size(long x) {  // 安卓 16 的 libcutils 用它认 memfd，答不出就去开 /dev/ashmem（补丁 0121）
+    (void)x;
+    int fd = syscall(__NR_memfd_create, "kc", 3u);
+    if (fd < 0 || ftruncate(fd, 8192) < 0) return err("memfd");
+    int n = ioctl(fd, _IO(0x77, 4) /* ASHMEM_GET_SIZE */);
+    return n < 0 ? err("ASHMEM_GET_SIZE") : n == 8192 ? OK : miss("size=%d", n);
+}
+static int t_uffd(long feat) {
+    int fd = syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK | 1);
+    if (fd < 0) return err("userfaultfd");
+    struct uffdio_api a = {.api = UFFD_API, .features = 0};
+    if (ioctl(fd, UFFDIO_API, &a) < 0) return err("UFFDIO_API");
+    return ((long)a.features & feat) == feat ? OK : miss("features=%llx", (unsigned long long)a.features);
+}
+// ART（安卓 15 起）的用法：不开线程等，缺页直接给自己一个 SIGBUS，在信号处理里把那一页补上，回去接着读。
+// 参数 1 只给离线测试用：处理函数不补，应当报出来
+static int ufd, nofill;
+static char *upage, *usrc;
+static size_t upsz;
+static sigjmp_buf ujmp;
+static void on_bus(int sig, siginfo_t *si, void *uc) {
+    struct uffdio_copy c = {.dst = (uintptr_t)upage, .src = (uintptr_t)usrc, .len = upsz};
+    (void)sig, (void)uc;
+    if ((char *)si->si_addr < upage || (char *)si->si_addr >= upage + upsz) siglongjmp(ujmp, 1);
+    if (nofill || ioctl(ufd, UFFDIO_COPY, &c) < 0) siglongjmp(ujmp, 2);
+}
+static int t_uffd_sigbus(long broken) {
+    nofill = broken;
+    ufd = syscall(__NR_userfaultfd, O_CLOEXEC | 1 /* UFFD_USER_MODE_ONLY */);
+    if (ufd < 0) return OK;  // 内核说没有，ART 就不用它，没有「说有却不好使」；没有这件事另有一项报
+    struct uffdio_api a = {.api = UFFD_API, .features = UFFD_FEATURE_SIGBUS};
+    if (ioctl(ufd, UFFDIO_API, &a) < 0) return OK;  // 同上
+    upsz = sysconf(_SC_PAGESIZE);
+    char *m = mmap(NULL, 2 * upsz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return err("mmap");
+    usrc = m;
+    upage = m + upsz;
+    memset(usrc, 0x5a, upsz);
+    struct uffdio_register r = {.range = {(uintptr_t)upage, upsz}, .mode = UFFDIO_REGISTER_MODE_MISSING};
+    if (ioctl(ufd, UFFDIO_REGISTER, &r) < 0) return err("UFFDIO_REGISTER");
+    struct sigaction sa = {.sa_sigaction = on_bus, .sa_flags = SA_SIGINFO};
+    sigaction(SIGBUS, &sa, NULL);
+    int j = sigsetjmp(ujmp, 1);
+    if (j) return j == 1 ? miss("SIGBUS with a wrong address") : err("UFFDIO_COPY");
+    char v = *(volatile char *)(upage + 100);
+    return v == 0x5a ? OK : miss("read %#x, no SIGBUS", v);
+}
+static int t_membarrier(long x) {
+    (void)x;
+    long c = syscall(__NR_membarrier, 0, 0, 0);
+    if (c < 0) return err("membarrier");
+    return c & MEMBARRIER_CMD_PRIVATE_EXPEDITED ? OK : miss("cmds=%lx", c);
+}
+static int t_vmaname(long x) {
+    (void)x;
+    void *p = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return prctl(0x53564d41, 0, p, 4096, "kc") < 0 ? err("PR_SET_VMA") : OK;
+}
+static int t_mremap(long x) {  // ART 的并发压缩 GC：MREMAP_DONTUNMAP
+    (void)x;
+    void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return mremap(p, 4096, 4096, MREMAP_MAYMOVE | 4) == MAP_FAILED ? err("MREMAP_DONTUNMAP") : OK;
+}
+static int t_seccomp(long x) {
+    (void)x;
+    unsigned act = SECCOMP_RET_TRAP;
+    return syscall(__NR_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &act) < 0 ? err("seccomp") : OK;
+}
+static int t_futex_pi(long x) {
+    (void)x;
+    static uint32_t f;
+    f = 0;
+    if (syscall(__NR_futex, &f, FUTEX_LOCK_PI | FUTEX_PRIVATE_FLAG, 0, NULL, NULL, 0) < 0) return err("FUTEX_LOCK_PI");
+    return syscall(__NR_futex, &f, FUTEX_UNLOCK_PI | FUTEX_PRIVATE_FLAG, 0, NULL, NULL, 0) < 0 ? err("FUTEX_UNLOCK_PI") : OK;
+}
+static int t_alarm(long clk) {
+    int fd = syscall(__NR_timerfd_create, clk, O_CLOEXEC);
+    return fd < 0 ? err("timerfd_create") : OK;
+}
+static int t_perf(long x) {
+    (void)x;
+    struct { uint32_t type, size; uint64_t cfg, r[14]; } a = {1, sizeof a, 1, {0}};
+    return syscall(__NR_perf_event_open, &a, 0, -1, -1, 0) < 0 && (errno == ENOSYS || errno == ENOENT) ? err("perf_event_open") : OK;
+}
+static int t_uclamp(long x) {
+    (void)x;
+    struct { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t prio; uint64_t rt, dl, per; uint32_t umin, umax; } a = {56, 0, 0x20, 0, 0, 0, 0, 0, 0, 1024};
+    return syscall(__NR_sched_setattr, 0, &a, 0) < 0 ? err("sched_setattr uclamp") : OK;
+}
+
+// ---- 网络 ----
+struct xt_rev { char name[29]; uint8_t rev; };
+// "4owner/1"：v4 的 owner 第 1 版。iptables 只会用固定的那一版，所以只有别的版本也算没有
+static int xt(int target, const char *spec) {
+    int v6 = spec[0] == '6', s = socket(v6 ? AF_INET6 : AF_INET, SOCK_RAW | SOCK_CLOEXEC, v6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP);
+    if (s < 0) return err("raw socket");
+    struct xt_rev r = {{0}, 0};
+    const char *sl = strchr(spec, '/');
+    snprintf(r.name, sizeof r.name, "%.*s", (int)(sl - spec - 1), spec + 1);
+    r.rev = atoi(sl + 1);
+    socklen_t n = sizeof r;
+    int opt = (v6 ? 68 : 66) + target;  // GET_REVISION_{MATCH,TARGET}
+    return getsockopt(s, v6 ? IPPROTO_IPV6 : IPPROTO_IP, opt, &r, &n) < 0 ? err("xtables") : OK;
+}
+static int t_match(long n) { return xt(0, (const char *)n); }
+static int t_target(long n) { return xt(1, (const char *)n); }
+static int t_table(long nv) {  // "4filter" / "6nat"
+    const char *n = (const char *)nv;
+    int v6 = n[0] == '6';
+    struct { char name[32]; unsigned r[1 + 5 + 5 + 2]; } i = {{0}, {0}};
+    snprintf(i.name, sizeof i.name, "%s", n + 1);
+    int s = socket(v6 ? AF_INET6 : AF_INET, SOCK_RAW | SOCK_CLOEXEC, v6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP);
+    socklen_t l = sizeof i;
+    if (s < 0) return err("raw socket");
+    return getsockopt(s, v6 ? IPPROTO_IPV6 : IPPROTO_IP, 64, &i, &l) < 0 ? err("GET_INFO") : OK;
+}
+// netd 的用法：先把程序挂在 cgroup 上，再开 socket 收发。真走一遍本机的 UDP 和 TCP：数据要到，挂上的每个程序都要跑过
+#define NEW 0x100  // 加上安卓 15 起才挂的那几种
+static const struct { int v6, neu, type, att; const char *name; } HOOKS[] = {  // v6：0 = 都要，4、6 = 只那一种
+    {0, 0, SO, BPF_CGROUP_INET_SOCK_CREATE, "sock_create"}, {0, 0, SK, BPF_CGROUP_INET_INGRESS, "ingress"}, {0, 0, SK, BPF_CGROUP_INET_EGRESS, "egress"},
+    {0, 1, SO, BPF_CGROUP_INET_SOCK_RELEASE, "sock_release"}, {0, 1, OPT, BPF_CGROUP_GETSOCKOPT, "getsockopt"}, {0, 1, OPT, BPF_CGROUP_SETSOCKOPT, "setsockopt"},
+    {4, 1, SA, BPF_CGROUP_INET4_BIND, "bind4"}, {4, 1, SA, BPF_CGROUP_INET4_CONNECT, "connect4"}, {4, 1, SA, BPF_CGROUP_UDP4_SENDMSG, "sendmsg4"}, {4, 1, SA, BPF_CGROUP_UDP4_RECVMSG, "recvmsg4"},
+    {6, 1, SA, BPF_CGROUP_INET6_BIND, "bind6"}, {6, 1, SA, BPF_CGROUP_INET6_CONNECT, "connect6"}, {6, 1, SA, BPF_CGROUP_UDP6_SENDMSG, "sendmsg6"}, {6, 1, SA, BPF_CGROUP_UDP6_RECVMSG, "recvmsg6"},
+};
+#define NHOOK (int)(sizeof HOOKS / sizeof HOOKS[0])
+static int loop_sock(int af, int type, struct sockaddr_storage *a, socklen_t *l) {  // l 不是 NULL：绑到本机地址，写回端口
+    struct timeval t = {1, 0};
+    int s = socket(af, type | SOCK_CLOEXEC, 0);
+    if (s < 0 || setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t) < 0 || setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t) < 0) return -1;
+    if (!l) return s;
+    memset(a, 0, sizeof *a);
+    a->ss_family = af;
+    if (af == AF_INET6) ((struct sockaddr_in6 *)a)->sin6_addr = in6addr_loopback;
+    else ((struct sockaddr_in *)a)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    *l = af == AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+    return bind(s, (void *)a, *l) < 0 || getsockname(s, (void *)a, l) < 0 ? -1 : s;
+}
+static int traffic(int af) {
+    struct sockaddr_storage a, from;
+    socklen_t l, fl = sizeof from;
+    char b[8] = {0};
+    int v = 0, s = loop_sock(af, SOCK_DGRAM, &a, &l), c = loop_sock(af, SOCK_DGRAM, NULL, NULL);
+    if (s < 0 || c < 0) return err("udp socket");
+    if (sendto(c, "kc-udp", 6, 0, (void *)&a, l) != 6) return err("udp sendto");
+    if (recvfrom(s, b, sizeof b, 0, (void *)&from, &fl) != 6 || memcmp(b, "kc-udp", 6)) return err("udp recvfrom");
+    close(s);
+    close(c);
+    s = loop_sock(af, SOCK_STREAM, &a, &l);
+    c = loop_sock(af, SOCK_STREAM, NULL, NULL);
+    if (s < 0 || c < 0 || listen(s, 1) < 0) return err("tcp socket");
+    if (connect(c, (void *)&a, l) < 0) return err("tcp connect");
+    int d = accept4(s, NULL, NULL, SOCK_CLOEXEC);
+    if (d < 0) return err("tcp accept");
+    if (write(c, "kc-tcp", 6) != 6 || read(d, b, sizeof b) != 6 || memcmp(b, "kc-tcp", 6)) return err("tcp data");
+    l = sizeof v;
+    if (getsockopt(c, SOL_SOCKET, SO_TYPE, &v, &l) < 0 || v != SOCK_STREAM) return err("getsockopt");
+    close(d);
+    close(c);
+    close(s);
+    return OK;
+}
+static int t_net(long v) {
+    int fam = v & 0xf, p[NHOOK], res = OK;
+    struct ifreq ifr = {.ifr_name = "lo"};
+    if (!own_net) return skip("no private network");  // 不能把计数程序的流量和虚拟机的混在一起
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0 || ioctl(s, SIOCGIFFLAGS, &ifr) < 0) return err("lo");
+    ifr.ifr_flags |= IFF_UP;
+    if (ioctl(s, SIOCSIFFLAGS, &ifr) < 0) return err("lo up");
+    int m = map_new(BPF_MAP_TYPE_ARRAY, 4, 8, NHOOK, 0);
+    if (m < 0) return err("map");
+    if (cg2() < 0) return err("mount cgroup2");
+    for (int i = 0; i < NHOOK; i++) {
+        p[i] = -1;
+        if ((HOOKS[i].v6 && HOOKS[i].v6 != fam) || (HOOKS[i].neu && !(v & NEW)) || res != OK) continue;
+        // 计数加一，放行
+        struct bpf_insn in[] = {I(BPF_ST | BPF_MEM | BPF_W, 10, 0, -4, i), MOVR(2, 10), I(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4), LDMAP(1, m),
+            CALL(BPF_FUNC_map_lookup_elem), I(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2, 0), MOVI(1, 1), I(BPF_STX | BPF_ATOMIC | BPF_DW, 0, 1, 0, BPF_ADD), MOVI(0, 1), EXIT()};
+        p[i] = load(HOOKS[i].type, HOOKS[i].att, in, sizeof in / sizeof in[0]);
+        if (p[i] < 0 || attach(p[i], HOOKS[i].att) < 0) res = miss("%s %s errno=%d", p[i] < 0 ? "load" : "attach", HOOKS[i].name, errno);
+    }
+    if (res == OK) res = traffic(fam == 6 ? AF_INET6 : AF_INET);
+    for (int i = 0; i < NHOOK; i++) {
+        uint64_t n = 0;
+        union bpf_attr a = {0};
+        if (p[i] < 0) continue;
+        detach(p[i], HOOKS[i].att);
+        a.map_fd = m; a.key = (uintptr_t)&i; a.value = (uintptr_t)&n;
+        if (res == OK && (bpf(BPF_MAP_LOOKUP_ELEM, &a) < 0 || !n)) res = miss("%s never ran", HOOKS[i].name);
+    }
+    return res;
+}
+static int nl(void *req, size_t len) {
+    int s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    char b[4096];
+    if (s < 0 || send(s, req, len, 0) < 0) return -errno;
+    ssize_t n = recv(s, b, sizeof b, 0);
+    struct nlmsghdr *h = (void *)b;
+    if (n < (ssize_t)sizeof *h) return -EIO;
+    return h->nlmsg_type == NLMSG_ERROR ? ((struct nlmsgerr *)NLMSG_DATA(h))->error : 0;
+}
+static int t_clsact(long x) {
+    (void)x;
+    struct { struct nlmsghdr h; struct tcmsg t; struct rtattr a; char k[8]; } r = {
+        {sizeof r, RTM_NEWQDISC, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, 1, 0},
+        {.tcm_family = AF_UNSPEC, .tcm_ifindex = 1, .tcm_handle = 0xffff0000, .tcm_parent = TC_H_CLSACT}, {RTA_LENGTH(7), TCA_KIND}, "clsact"};
+    int e = nl(&r, sizeof r);
+    return e < 0 ? miss("clsact errno=%d", -e) : OK;
+}
+static int t_tun(long x) {
+    (void)x;
+    int fd = open("/dev/tun", O_RDWR | O_CLOEXEC);
+    if (fd < 0) fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC);
+    return fd < 0 ? err("open tun") : OK;
+}
+static int t_sock(long fp) { int s = socket(fp >> 16, SOCK_RAW | SOCK_CLOEXEC, fp & 0xffff); return s < 0 ? err("socket") : OK; }
+
+struct check { const char *id; short from, to; char fatal; int (*fn)(long); long arg; const char *zh; };
+#define ANY 29, 99
+#define S(x) ((long)(x))
+#include "kcheck_table.h"
+
+static long ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000L + t.tv_nsec / 1000000; }
+
+// 返回 -1 = 连子进程都开不了：不是这一项的事，后面的也不用试了
+static int once(const struct check *c, char *out, size_t cap) {
+    int p[2];
+    out[0] = 0;
+    if (pipe2(p, O_CLOEXEC) < 0) { snprintf(out, cap, "pipe errno=%d", errno); return -1; }
+    pid_t pid = fork();
+    if (pid < 0) { snprintf(out, cap, "fork errno=%d", errno); close(p[0]); close(p[1]); return -1; }
+    if (!pid) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        signal(SIGPIPE, SIG_IGN);
+        // 没有挂载命名空间就不做会挂东西的检查：绝不能在根上留下挂载点
+        int own = unshare(CLONE_NEWNS) == 0 && mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == 0 && mount("tmpfs", KC_TMP, "tmpfs", 0, NULL) == 0;
+        // net/core 的 sysctl 只有最初的网络命名空间里有；真碰网络的检查才换一个新的，不留东西在虚拟机的网络里
+        if (c->fn != t_sysctl && c->fn != t_file) own_net = unshare(CLONE_NEWNET) == 0;
+        int st = SKIP;
+        if (!own && (c->fn == t_attach || c->fn == t_sk_storage || c->fn == t_pin || c->fn == t_mount || c->fn == t_binder || c->fn == t_checkreqprot || c->fn == t_net))
+            skip("no private mount");
+        else st = c->fn(c->arg);
+        if (write(p[1], why, strlen(why)) < 0) {}
+        _exit(st);
+    }
+    close(p[1]);
+    long end = ms() + 3000;
+    int st, r = -1, killed = 0;
+    while (waitpid(pid, &st, WNOHANG) == 0) {
+        if (ms() > end) {
+            // 卡在内核里的杀不掉：再等一秒就不管它了，后面的还要试
+            if (killed++) break;
+            kill(pid, SIGKILL);
+            end = ms() + 1000;
+        }
+        usleep(200);
+    }
+    int hung = killed > 1 || (killed && WIFSIGNALED(st));  // 杀之前刚好做完了的，结果照算
+    if (!hung) {
+        ssize_t n = read(p[0], out, cap - 1);
+        out[n > 0 ? n : 0] = 0;
+    }
+    close(p[0]);
+    if (hung) { snprintf(out, cap, killed > 1 ? "hung, cannot be killed" : "hung 3s"); r = STUCK; }
+    else if (WIFSIGNALED(st)) { snprintf(out, cap, "signal %d", WTERMSIG(st)); r = CRASH; }
+    else r = WEXITSTATUS(st);
+    for (char *q = out; *q; q++) if (*q == '\n') *q = ' ';
+    return r;
+}
+static int run(const struct check *c, char *out, size_t cap) {
+    int r = once(c, out, cap);
+    return r == STUCK || r == CRASH ? once(c, out, cap) : r;  // 可能只是碰巧，再试一次
+}
+
+int main(int argc, char **argv) {
+    static const char *const WORD[] = {"ok", "miss", "skip", "stuck", "crash"};
+    int api = argc > 1 ? atoi(argv[1]) : 0, all = argc > 2 && !strcmp(argv[2], "--all"), n[5] = {0}, fatal = 0, rows = 0;
+    struct rlimit rl = {RLIM_INFINITY, RLIM_INFINITY};
+    setrlimit(RLIMIT_MEMLOCK, &rl);
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    long t0 = ms();
+#define EACH(c) for (const struct check *c = CHECKS; c < CHECKS + sizeof CHECKS / sizeof CHECKS[0]; c++) if (!api || (api >= c->from && api <= c->to))
+    EACH(c) rows++;
+    printf("KC begin api=%d rows=%d\n", api, rows);
+    EACH(c) {
+        printf("KC run %s \n", c->id);
+        char out[200];
+        long t = ms();
+        int r = run(c, out, sizeof out);
+        if (r < 0) { printf("KC stop %s %s\n", c->id, out); return 1; }
+        if (r > CRASH) { snprintf(out, sizeof out, "exit %d", r); r = SKIP; }
+        n[r]++;
+        fatal += r == MISS && c->fatal;
+        if (r != OK) printf("KC %s %s %s api=%d-%d %s | %s\n", WORD[r], c->fatal ? "fatal" : "part", c->id, c->from, c->to, out, c->zh);
+        else if (all) printf("KC ok %s %ldms\n", c->id, ms() - t);
+    }
+    printf("KC done api=%d ok=%d fatal=%d part=%d skip=%d stuck=%d crash=%d ms=%ld\n", api, n[OK], fatal, n[MISS] - fatal, n[SKIP], n[STUCK], n[CRASH], ms() - t0);
+    return 0;
+}

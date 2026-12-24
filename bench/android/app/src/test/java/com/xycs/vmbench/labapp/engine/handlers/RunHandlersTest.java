@@ -298,8 +298,26 @@ public class RunHandlersTest {
     assertEquals("done", r.state);
     assertEquals(Boolean.FALSE, r.metrics.get("was_running"));
     assertTrue(c.fake.untouched());
-    c.fake.s.booting = true;
-    assertEquals("blocked:engine_busy", c.run("vm.stop").code);
+  }
+
+  /** 进程还没起来、或者两次开机之间：停也算数，等到真的不开了才报完 */
+  @Test
+  public void stopWhileBootingCancelsIt() throws Exception {
+    for (final String how : new String[] {"shutdown", "force"}) {
+      final TestCtx c = new TestCtx();
+      final String call = how.equals("force") ? "forceStop" : how;
+      c.fake.s.booting = true;
+      c.fake.hooks.put(call, new Runnable() {
+        @Override
+        public void run() {
+          c.fake.s.booting = false;
+        }
+      });
+      EngineLink.Result r = c.run("vm.stop", "how", how);
+      assertEquals("done", r.state);
+      assertEquals(Boolean.TRUE, r.metrics.get("was_running"));
+      assertEquals(1, c.fake.count(call));
+    }
   }
 
   @Test
@@ -372,6 +390,35 @@ public class RunHandlersTest {
     EngineLink.Result r = d.run("vm.restart");
     assertEquals("done", r.state);
     assertEquals(1, d.fake.count("restart"));
+  }
+
+  /** 重启以后没开成、停下了：马上报没开成，不等满 5 分钟 */
+  @Test
+  public void restartThatDoesNotBootSaysSo() throws Exception {
+    final TestCtx d = new TestCtx();
+    d.fake.s.running = true;
+    d.fake.s.booted = true;
+    long t0 = d.world.now;
+    d.fake.hooks.put("restart", new Runnable() {
+      @Override
+      public void run() {
+        d.world.at(2000, new Runnable() {
+          @Override
+          public void run() {
+            d.fake.s.booted = false;
+          }
+        });
+        d.world.at(9000, new Runnable() {
+          @Override
+          public void run() {
+            d.fake.s.running = false;
+          }
+        });
+      }
+    });
+    EngineLink.Result r = d.run("vm.restart");
+    assertEquals("boot_failed", r.code);
+    assertTrue(d.world.now - t0 < 30_000);
   }
 
   // ---------------------------------------------------------------- bench.m0 / both

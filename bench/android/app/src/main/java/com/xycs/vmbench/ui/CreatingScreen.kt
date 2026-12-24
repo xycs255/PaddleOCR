@@ -114,7 +114,7 @@ private fun CreateDriver() {
       return@LaunchedEffect
     }
     // 「关掉那台并开这台」是引擎接着开的：认出来就不再管，不然它之后关机会被这里又开起来
-    if (c != null && !Setup.started && e.current?.id == c.id && (e.busy || e.running())) Setup.started = true
+    if (c != null && !Setup.started && e.active()?.id == c.id) Setup.started = true
     if (c != null && !Setup.started && e.job == null && !e.running() && !e.busy && !waitingToStart(c)) {
       Setup.started = true
       startVm(c, openDetail = false)

@@ -22,6 +22,7 @@
 // 见 selftest()。
 // GPU 直通（docs/gpu-turnip.md）：vm.gpu=turnip 时把 App 拼在 initramfs 里的 Turnip 驱动盖到 vulkan.ranchu.so 上，不通就打
 // 「VMGPU FAIL <原因>」然后关机，见 gpu_turnip_check()；vm.gpu.selftest=1|only 时跑 GPU 自检（only 跑完关机），见 gpu_selftest()。
+// 内核能力：vm.kcheck=only 时只跑 /kcheck 就关机，见 kernel_check()。
 // 屏幕刷新率（docs/refresh-rate.md）：vm.fps.modes=1 时给 vendor 的 hwc3 换上改了六条指令的副本；GPU 直通时也要改它（等栅栏），见 hwc_patch()。
 //
 // 编译：静态链接（它运行在虚拟机里，用什么 C 库都行）。
@@ -65,6 +66,9 @@
 #endif
 #ifndef DEV_DIR     // 切换根目录之前的 devtmpfs
 #define DEV_DIR "/dev"
+#endif
+#ifndef KCHECK      // 内核能力自测程序
+#define KCHECK "/kcheck"
 #endif
 #define UBD_MAJOR 98
 
@@ -1130,6 +1134,24 @@ static void gpu_selftest(void) {
     die("关机");
 }
 
+// vm.kcheck=only：把各版本安卓要用的内核能力逐项试一遍（kcheck.c，0 = 全部版本），关机。App 的「内核能力」传它，没有磁盘。
+// 只认 only：平时开机不跑。它要 /sys（看 BTF）和一个能挂 tmpfs 的 /mnt，反正不往下开机，直接在 initramfs 里建。
+static void kernel_check(void) {
+    char val[16];
+    if (!cmdline_get("vm.kcheck", val, sizeof val) || strcmp(val, "only")) return;
+    mkdir("/mnt", 0755);
+    mkdir("/sys", 0555);
+    if (mount("sysfs", "/sys", "sysfs", 0, NULL) < 0 && errno != EBUSY) say("kcheck：挂 /sys 失败（%s）", strerror(errno));
+    char *argv[] = {KCHECK, "0", NULL};
+    char *envp[] = {"HOME=/", "COHOST=vinit", NULL};
+    say("kcheck 开始");
+    gpu_said("kcheck", run_limited(argv, envp, NULL, 120000, NULL, 0));
+    say("kcheck 完，关机");
+    sync();
+    POWER_OFF();
+    die("关机");
+}
+
 // vm.bpf_skip=1（内核命令行，默认关）：GSI 应急开关，不是修复。
 // 背景：Android 16 QPR2 以后的 init 在 load-bpf-programs 里 `exec_start bpfloader`（实际跑 tethering APEX 里的 netbpfload），
 // 它失败（日志里是 exit status 38，先 sleep 20 秒）后 bpfloader 服务的 reboot_on_failure 会让 init 重启整机，
@@ -1575,6 +1597,7 @@ int main(int argc, char **argv) {
     say("第一阶段开始");
     selftest();
     gpu_selftest();
+    kernel_check();
     int turnip = gpu_turnip_check();
 
     char disks[512] = "system,vendor,product,system_ext,system_dlkm,userdata";

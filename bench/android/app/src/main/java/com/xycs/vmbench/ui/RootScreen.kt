@@ -114,9 +114,11 @@ private fun StatusCard(c: VmConfig, f: RootFacts) {
   val (word, tone, sub) = when {
     booted && e.ksuSafeActive() -> Triple("安全模式", Tone.Warn, "这次开机停用了所有模块，以后开机也停着，要用哪个到管理器里重新打开。root 照常可用")
     booted && loaded == true -> Triple("工作中", Tone.Success, "开机就是 root")
+    booted && loaded == false && e.ksuLeftOut(c) -> Triple("这次没带", Tone.Warn, "自动恢复：原来的方式开不到桌面，这次没带 KernelSU。init_boot 没动")
     booted && loaded == false -> Triple("未生效", Tone.Warn, "开机后没找到 KernelSU：init_boot 里没有它，或者它没加载成。装好管理器后可点下方提示里的按钮刷入")
     booted -> Triple("检测中", Tone.Neutral, "等虚拟机里的检测结果……")
     !f.ready -> Triple("检测中", Tone.Neutral, "正在看 init_boot……")
+    patched != null && e.ksuLeftOut(c) -> Triple("已安装", Tone.Warn, if (running) "自动恢复：这次开机没带它" else "自动恢复：原来的方式开不到桌面，下次开机不带它")
     patched != null -> Triple("已安装", Tone.Success, "开机就加载 ${VmStore.rootName(patched)}")
     else -> Triple("未安装", Tone.Neutral, "init_boot 是原版，不加载 KernelSU")
   }
@@ -158,12 +160,24 @@ private fun StatusCard(c: VmConfig, f: RootFacts) {
  * 1 KernelSU 已生效但虚拟机里没装管理器：提示怎么装（已经生效，不提刷 init_boot）；
  * 2 管理器已装但 KernelSU 没生效（init_boot 里没有，或没加载成；安全模式不影响它本身）：主推 App 的按钮（用 App 自带、按家族选好的 kernelsu.ko，云端验证过的路径）；
  *   管理器自己的「安装 → 直接安装」只写成「可以试，没验证过」（它按 KMI 匹配 LKM，这个内核版本串没有小版本号，匹配得上没人看过；界面叫法也没在手机上核对过）。
+ * 自动恢复这次没带 KernelSU 的先说这个，上面两种都不提。
  * 按钮和文字用检测到的管理器所属的家族（装的是 Nova 管理器就用 Nova 的 .ko），认不出才用这里选的家族。
  */
 @Composable
 private fun ManagerHint(c: VmConfig, fam: Int) {
   AppState.tick
   val e = engine
+  if (e.ksuLeftOut(c)) {  // 不是没装好：去重刷 init_boot 只会又开不了机
+    val running = e.isRunning(c)
+    if (running && !e.booted()) return
+    val again = e.recoveryWay(c) != null  // 开着时点过「按原来的方式再试」的，就等重启了
+    Callout(
+      if (!again) "自动恢复：这次没带 KernelSU，下次开机按原来的方式带上"
+      else (if (running) "自动恢复：原来的方式开不到桌面，这次没带 KernelSU。" else "自动恢复：原来的方式开不到桌面，下次开机不带 KernelSU。") + "不用重刷 init_boot。模块装坏了的，用下面的安全模式开一次",
+      Tone.Warn, Ic.Info, CalloutStyle.Box, action = if (again) recoveryRetry(c) else null, modifier = Modifier.padding(top = 10.dp),
+    )
+    return
+  }
   if (!(e.isRunning(c) && e.booted())) return
   if (e.ksuLoaded == true && e.ksuManager == null)
     Callout(

@@ -270,9 +270,9 @@ $V ls ; $V gc                     # 收尾
 
 | 动作 | 作用 | 备注 |
 |---|---|---|
-| `vm.boot` | 开机并等开好（`vm`=first/名字，`mode`=safe/fast，`cohostTest`，`waitSec` 30–600 默认 300，`digest`） | 互斥 vm；遇到开着联网的虚拟机、息屏无头、快速模式没停用子进程限制等会被拒；`digest=true` 受文字开关管 |
-| `vm.stop` | 关机或强制停（`how`=shutdown/force） | 只在「实验室自己开的」虚拟机上做会话结束清理 |
-| `vm.restart` | 重启虚拟机 | |
+| `vm.boot` | 开机并等开好（`vm`=first/名字，`mode`=safe/fast，`cohostTest`，`waitSec` 30–600 默认 300，`digest`） | 互斥 vm；遇到开着联网的虚拟机、息屏无头、快速模式没停用子进程限制等会被拒；`digest=true` 受文字开关管；没开成不会自动换方式再开 |
+| `vm.stop` | 关机或强制停（`how`=shutdown/force）；正在开机、或者这就要自动再开的，也停掉 | 只在「实验室自己开的」虚拟机上做会话结束清理 |
+| `vm.restart` | 重启虚拟机 | 没开成就报 `boot_failed`，不会自动换方式再开，也不写进这台的记录 |
 | `bench.m0` | M0 基准（`settleMaxSec` 0–120，默认 60） | |
 | `bench.m0.both` | 两种运行模式各测一遍 | 约 5–10 分钟 |
 | `bench.mech` | 机制测试（`target`=host/uml） | |

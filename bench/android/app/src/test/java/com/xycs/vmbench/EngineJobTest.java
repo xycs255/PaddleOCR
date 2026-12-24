@@ -128,16 +128,6 @@ public class EngineJobTest {
     assertTrue(VmEngine.exitReason(134).contains("134"));
   }
 
-  @Test public void quickRebootsCountOnlyUnfinishedBootsInARow() {
-    int n = 0;
-    n = VmEngine.nextQuickReboots(n, 30, false);
-    n = VmEngine.nextQuickReboots(n, 30, false);
-    assertEquals(2, n);
-    assertEquals(0, VmEngine.nextQuickReboots(n, 90, true));
-    assertEquals(0, VmEngine.nextQuickReboots(n, 300, false));
-    assertEquals(3, VmEngine.nextQuickReboots(n, 30, false));
-  }
-
   private static final class FakeVm extends Process {
     boolean killed;
     final java.io.ByteArrayOutputStream console = new java.io.ByteArrayOutputStream();

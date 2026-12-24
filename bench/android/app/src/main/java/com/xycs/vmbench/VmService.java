@@ -154,7 +154,7 @@ public class VmService extends Service {
   static Notification running(Context x) {
     channels(x);
     VmEngine e = VmEngine.get(x);
-    VmConfig c = e.current;
+    VmConfig c = e.active();
     String name = c != null ? c.name : "虚拟手机";
     boolean vm = e.running() || e.busy, booted = e.booted(), closing = e.running() && e.shuttingDown;
     String title = vm ? "「" + name + "」" + (closing ? "正在关机" : booted ? "运行中" : "开机中")
@@ -171,7 +171,7 @@ public class VmService extends Service {
         .setOnlyAlertOnce(true)
         .setOngoing(true);
     if (booted && !closing) b.addAction(action(x, android.R.drawable.ic_menu_view, "进入画面", open(x, true)));
-    if (e.running() && !closing) {
+    if (e.stoppable()) {
       Intent stop = new Intent(x, VmService.class).setAction(ACTION_STOP);
       b.addAction(action(x, android.R.drawable.ic_lock_power_off, "关机",
           PendingIntent.getService(x, 2, stop, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT)));
@@ -183,7 +183,7 @@ public class VmService extends Service {
   public int onStartCommand(Intent intent, int flags, int startId) {
     VmEngine e = VmEngine.get(this);
     // 通知上的「关机」：正常关机。已经在关了就不理（再调一次 shutdown 是强制停止，手抖连点两下不该拔电源）
-    if (intent != null && ACTION_STOP.equals(intent.getAction()) && e.running() && !e.shuttingDown) e.shutdown();
+    if (intent != null && ACTION_STOP.equals(intent.getAction()) && e.stoppable()) e.shutdown();
     Notification n = running(this);
     try {
       if (Build.VERSION.SDK_INT >= 34) startForeground(ID_RUN, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);

@@ -1,0 +1,354 @@
+package com.xycs.vmbench;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Set;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/**
+ * 没到桌面以后怎么办：看原因（{@link BootVerdict}）决定再开一次时先不带哪一样，还是停下来说清楚。用户点一次开机一个对象，只有纯逻辑。
+ * 第一次总是原样再开：碰巧失败一次，不能就把 KernelSU 之类的去掉、还一直记着。
+ *
+ * <p>只会少带 App 自己加上去的东西（{@link Remedy}），而且只管那一次的命令行和临时的 ramdisk：不写 /data、init_boot 和用户的设置，
+ * 不格式化，不听系统的「清空数据」。所以每一样不用它就退回去了。
+ *
+ * <p>和另外两个看护的分工：GPU 直通开着时总是先怪它（{@link GpuGuard} 自己记，之后一直用兼容图形）；{@link CohostGuard} 只管
+ * 到过桌面的那次；其余没到桌面的都归这里。
+ */
+final class BootDoctor {
+  /** 能少带的东西。AGAIN 是什么都不变再开一次，看是不是碰巧；BACK 是什么都带上，只在平时用的是记着的办法时才有 */
+  enum Remedy {
+    GPU("兼容图形"), ACCEL("不带同址加速"), AGAIN("原样再开"), SAFE("安全模式"), RAMDISK("不带 KernelSU"), ARGS("不带附加内核参数"), BACK("原来的方式");
+
+    final String title;
+
+    Remedy(String title) {
+      this.title = title;
+    }
+  }
+
+  /** 用户点一次开机，最多自动再开这么多次，不管每次开了多久 */
+  static final int MAX = 3;
+  static final String TAG = "自动恢复：", ASK = "请复制诊断摘要发给开发者";
+
+  /** 接着怎么办。again = 再开一次；remedy = 换哪一样（again 是 false 时：还没轮到试的下一样）；text 给人看 */
+  static final class Plan {
+    final boolean again;
+    final Remedy remedy;
+    final String text;
+
+    Plan(boolean again, Remedy remedy, String text) {
+      this.again = again;
+      this.remedy = remedy;
+      this.text = text;
+    }
+  }
+
+  /** 这次先不带的 */
+  final Set<Remedy> off = EnumSet.noneOf(Remedy.class);
+  final Set<Remedy> tried = EnumSet.noneOf(Remedy.class);
+  /** 每次没开成的情况，一次一行 */
+  final List<String> steps = new ArrayList<>();
+  String evidence = "";
+  private int boots;
+  /** 实验室、测速对比开的：要的就是这种开法，不自动换方式再开，也不往记录里写 */
+  boolean measured;
+  /** 这一路用的附加内核参数；已经不带参数的，是被去掉的那些 */
+  String args = "";
+  /** 用户点开机时要的一次性选项（KernelSU 安全模式、跳过 bpf 加载）：到桌面之前，自动再开的也照样带 */
+  boolean ksuSafe, bpfSkip;
+  /** 还什么都没换过 */
+  private boolean fresh = true;
+  /** 原来的方式不用再试了：平时用的就是它，或者这一路已经开过 */
+  private boolean plain = true;
+  /** 上次没试完的：这一次先按平时的方式开，不行才从那里接着试（不然碰巧连着失败几次，就把好好的 KernelSU 去掉了） */
+  private Memory later;
+  /** 换上最近这一样之前的 off、tried */
+  private Set<Remedy> offWas, triedWas;
+
+  /** m = 这台记着的办法，没有是 null */
+  BootDoctor(Memory m) {
+    if (m == null) return;
+    off.addAll(m.way());
+    tried.addAll(off);
+    args = m.wayArgs();
+    plain = m.good.isEmpty();
+    if (Memory.MORE.equals(m.state)) later = m;
+    if (!Memory.NEXT.equals(m.state)) return;
+    tried.addAll(m.tried);
+    steps.addAll(m.steps);
+    evidence = m.evidence;
+    fresh = false;
+  }
+
+  /** 这一样照原来的带上（用户改过它了） */
+  void allow(Remedy r) {
+    off.remove(r);
+    tried.remove(r);
+    if (later == null) return;
+    later.off.remove(r);
+    later.tried.remove(r);
+  }
+
+  /** 定了要换一样再开，却没开得起来：那一样不算试过 */
+  void undo() {
+    if (offWas == null) return;
+    set(off, offWas);
+    set(tried, triedWas);
+    offWas = null;
+  }
+
+  private static void set(Set<Remedy> to, Set<Remedy> from) {
+    to.clear();
+    to.addAll(from);
+  }
+
+  /** 平时的方式也没成：从上次没试完的地方接着 */
+  private void resume() {
+    Memory m = later;
+    later = null;
+    if (m == null) return;
+    if (!m.args.equals(args)) {  // 附加参数改过了：没试过的
+      m.off.remove(Remedy.ARGS);
+      m.tried.remove(Remedy.ARGS);
+    }
+    set(off, m.off);
+    set(tried, m.tried);
+    steps.addAll(0, m.steps);
+    if (!m.evidence.isEmpty()) evidence = m.evidence;
+    fresh = false;
+  }
+
+  /**
+   * 一次开机结束，不是用户让它停的。reached = 到过桌面，restart = 虚拟机要求重启（不是停了），on = 这次带着哪些能不带的，
+   * at = 停在哪一步。
+   */
+  Plan next(BootVerdict v, boolean reached, boolean restart, Set<Remedy> on, String at) {
+    offWas = null;
+    if (v.kind == BootVerdict.Kind.DATA_ERROR)
+      return stop(v, at, v.cause() + "。没有再开，免得更糟。可以恢复快照或备份，或者" + ASK);
+    if (reached) {
+      if (boots >= MAX) return new Plan(false, null, v.cause() + "，已经自动重启过 " + MAX + " 次，停下了。" + ASK);
+      boots++;
+      return new Plan(true, null, v.cause() + "，照原样再开");
+    }
+    switch (v.kind) {
+      case WIPE_REQUEST:
+        return stop(v, at, v.cause() + "，App 没有照做，数据没动。可以恢复快照或备份，或者" + ASK);
+      case HOST_KILLED:
+        return stop(v, at, v.cause() + "，多半是内存不够，或者没停用子进程限制。关掉别的 App 再开");
+      case ASKED:
+        if (!restart) return new Plan(false, null, v.cause());
+        if (boots >= MAX) return stop(v, at, v.cause() + "，没到桌面就重启了 " + (MAX + 1) + " 次，停下了。" + ASK);
+        boots++;
+        return new Plan(true, null, v.cause() + "，照原样再开");
+      default:
+    }
+    note(v, at);
+    Remedy r = measured ? null : pick(v, on, at);
+    if (r != null && boots < MAX) {
+      use(r);
+      boots++;
+      return new Plan(true, r, v.cause() + "。这就再开一次：" + r.title);
+    }
+    String t = fresh ? "" : "试过" + String.join("、", names(tried)) + "，还是不行。";
+    if (measured) t += "这次是测试开的机，不自动换方式再开。";
+    else if (boots >= MAX) t += "已经自动再开过 " + MAX + " 次，停下了。" + (r != null ? "再点开机先按平时的方式开一次，还不行就接着试：" + r.title + "。" : "");
+    else if (fresh) t = pointless(v) ? "换开机方式没有用，没有再试。" : "没有可换的开机方式。";
+    return new Plan(false, r, v.cause() + "。" + t + ASK);
+  }
+
+  /** 原因很清楚，换开机方式多半没有用 */
+  private static boolean pointless(BootVerdict v) {
+    return v.selfTest() || v.stuck();
+  }
+
+  /** 开了很久没到桌面、被用户停掉的：不自动再开，只定下次先换哪一样。没有可换的是 null */
+  Remedy stalled(BootVerdict v, Set<Remedy> on, String at) {
+    boolean data = v.kind == BootVerdict.Kind.DATA_ERROR || v.kind == BootVerdict.Kind.WIPE_REQUEST;
+    note(v, at);
+    Remedy r = data ? null : pick(v, on, at);
+    if (r != null) use(r);
+    return r;
+  }
+
+  private static final Remedy[] USUAL = {Remedy.GPU, Remedy.AGAIN, Remedy.ACCEL, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
+      // 安卓的 init 都没起来：先看改过启动过程的两样
+      EARLY = {Remedy.GPU, Remedy.AGAIN, Remedy.RAMDISK, Remedy.ARGS, Remedy.ACCEL, Remedy.SAFE, Remedy.BACK},
+      // 等了十分钟才停掉的，不像是碰巧：先不带加速
+      SLOW = {Remedy.GPU, Remedy.ACCEL, Remedy.AGAIN, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
+      SELF_TEST = {Remedy.ACCEL};
+
+  private Remedy pick(BootVerdict v, Set<Remedy> on, String at) {
+    if (v.stuck()) return null;
+    if (!v.selfTest()) resume();
+    boolean early = at.equals(VmEngine.STAGES[0][1]) || at.equals(VmEngine.STAGES[1][1]);
+    for (Remedy r : v.selfTest() ? SELF_TEST : v.kind == BootVerdict.Kind.STALLED ? SLOW : early ? EARLY : USUAL)
+      if (!tried.contains(r) && (r == Remedy.AGAIN ? fresh : r == Remedy.BACK ? !plain : on.contains(r))) return r;
+    return null;
+  }
+
+  private void use(Remedy r) {
+    offWas = EnumSet.noneOf(Remedy.class);
+    offWas.addAll(off);
+    triedWas = EnumSet.noneOf(Remedy.class);
+    triedWas.addAll(tried);
+    tried.add(r);
+    if (r == Remedy.BACK) off.clear();
+    else if (r != Remedy.AGAIN) off.add(r);
+    fresh = false;
+  }
+
+  private Plan stop(BootVerdict v, String at, String text) {
+    note(v, at);
+    return new Plan(false, null, text);
+  }
+
+  private void note(BootVerdict v, String at) {
+    plain |= off.isEmpty();
+    steps.add((off.isEmpty() ? "原来的方式" : String.join("、", names(off))) + "：" + v.cause() + "，停在「" + at + "」");
+    while (steps.size() > 2 * (MAX + 1)) steps.remove(0);
+    if (evidence.isEmpty()) evidence = v.evidence;
+  }
+
+  static List<String> names(Collection<Remedy> rs) {
+    List<String> l = new ArrayList<>();
+    for (Remedy r : Remedy.values()) if (rs.contains(r)) l.add(r.title);
+    return l;
+  }
+
+  static String stuckText(BootVerdict v) {
+    return v.cause() + "。它停在这里不会再往下走，关机就行。" + ASK;
+  }
+
+  static String slowText() {
+    return "开了 " + CohostGuard.SLOW_MS / 60_000 + " 分钟还没到桌面。第一次开机可能更久，App 不会停它；不想等就关机再开";
+  }
+
+  /**
+   * 这台记着的事：vms/编号/recovery.json。复制和备份都不带它，/data 换过（恢复出厂、恢复快照）就删掉。
+   * 最近一次的经过和「能到桌面的办法」分开记：后来又失败多少次都不忘，只有别的方式到了桌面才换掉它（全试过还不行会再试一次原来的方式）。
+   */
+  static final class Memory {
+    static final String FILE = "recovery.json";
+    /** 正在试；这样能到桌面，以后都这样开；开得太慢被用户停掉的，下次先这样开；次数用完了还没试完，下次先按平时的开；都试过了 */
+    static final String TRYING = "trying", WORKS = "works", NEXT = "next", MORE = "more", FAILED = "failed";
+    /** 系统和它的版本、App 的版本：变了就当没记过 */
+    final String key;
+    final String state, text, evidence, args;
+    final Set<Remedy> off = EnumSet.noneOf(Remedy.class), tried = EnumSet.noneOf(Remedy.class);
+    final List<String> steps = new ArrayList<>();
+    final long time;
+    /** 上次这样能到桌面，和那时去掉的附加内核参数；没有是空的 */
+    private final Set<Remedy> good = EnumSet.noneOf(Remedy.class);
+    private String goodArgs = "";
+
+    /** before = 之前的记录，没有是 null：能到桌面的办法从它那里接过来 */
+    Memory(String key, String state, BootDoctor d, String text, Memory before, long time) {
+      this(key, state, text, d.evidence, d.args, time);
+      off.addAll(d.off);
+      tried.addAll(d.tried);
+      steps.addAll(d.steps);
+      if (state.equals(WORKS)) keep(off, args);
+      else if (before != null) keep(before.good, before.goodArgs);
+    }
+
+    private void keep(Set<Remedy> g, String a) {
+      good.addAll(g);
+      goodArgs = a;
+    }
+
+    private Memory(String key, String state, String text, String evidence, String args, long time) {
+      this.key = key;
+      this.state = state;
+      this.text = text;
+      this.evidence = evidence;
+      this.args = args;
+      this.time = time;
+    }
+
+    /** 这一次的就是下次要用的；不然用以前能到桌面的 */
+    boolean usable() {
+      return state.equals(WORKS) || state.equals(NEXT);
+    }
+
+    /** 下次开机不带哪些 */
+    Set<Remedy> way() {
+      return usable() ? off : good;
+    }
+
+    /** 那时的附加内核参数：用户改过了就照新的带 */
+    String wayArgs() {
+      return usable() ? args : goodArgs;
+    }
+
+    boolean has(Remedy r) {
+      return off.contains(r) || good.contains(r);
+    }
+
+    void save(File f) throws IOException {
+      try {
+        JSONObject j = new JSONObject().put("key", key).put("state", state).put("text", text).put("evidence", evidence).put("args", args).put("time", time)
+            .put("off", ids(off)).put("tried", ids(tried)).put("steps", new JSONArray(steps)).put("good", ids(good)).put("goodArgs", goodArgs);
+        SparseFiles.writeAtomic(f, j.toString().getBytes(StandardCharsets.UTF_8));
+      } catch (JSONException e) {
+        throw new IOException(e);
+      }
+    }
+
+    /** /data 换过了：以前开不开得了（比如装坏了一个模块）和现在的没有关系 */
+    static void forget(File vmDir) {
+      new File(vmDir, FILE).delete();
+    }
+
+    private static JSONArray ids(Set<Remedy> s) {
+      JSONArray a = new JSONArray();
+      for (Remedy r : s) a.put(r.name());
+      return a;
+    }
+
+    /** 没有、读不出来都是 null：照原来的方式开 */
+    static Memory load(File f) {
+      if (!f.isFile()) return null;
+      try {
+        JSONObject j = new JSONObject(new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
+        Memory m = new Memory(j.getString("key"), j.getString("state"), j.optString("text"), j.optString("evidence"), j.optString("args"), j.optLong("time"));
+        for (Remedy r : Remedy.values()) {
+          if (has(j.optJSONArray("off"), r)) m.off.add(r);
+          if (has(j.optJSONArray("tried"), r)) m.tried.add(r);
+          if (has(j.optJSONArray("good"), r)) m.good.add(r);
+        }
+        m.goodArgs = j.optString("goodArgs");
+        JSONArray s = j.optJSONArray("steps");
+        for (int i = 0; s != null && i < s.length(); i++) m.steps.add(s.getString(i));
+        return m;
+      } catch (IOException | JSONException | RuntimeException e) {
+        return null;
+      }
+    }
+
+    private static boolean has(JSONArray a, Remedy r) {
+      for (int i = 0; a != null && i < a.length(); i++) if (r.name().equals(a.optString(i))) return true;
+      return false;
+    }
+
+    /** 诊断摘要里的一节。trying = 现在就在试：用户停掉、App 被杀以后，记着的还是「正在试」 */
+    String section(boolean trying) {
+      StringBuilder b = new StringBuilder("==自动恢复==\n").append(new java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.ROOT).format(new java.util.Date(time))).append(' ');
+      String way = off.isEmpty() ? "原来的方式" : String.join("、", names(off));
+      b.append(state.equals(WORKS) ? "到桌面了，用的是：" + way : state.equals(NEXT) ? "下次开机用：" + way : state.equals(MORE) ? "没试完，下次开机先按平时的方式，不行再接着试。最后用的是：" + way : state.equals(TRYING) ? (trying ? "正在试：" : "试到一半就停了：") + way : "停下了：" + text).append('\n');
+      if (!usable() && !good.isEmpty()) b.append("  以前能到桌面的：").append(String.join("、", names(good))).append("，下次开机还用它\n");
+      for (int i = 0; i < steps.size(); i++) b.append("  ").append(i + 1).append(". ").append(LogDigest.cut(steps.get(i), 200)).append('\n');
+      if (!evidence.isEmpty()) b.append("  第一次的日志：").append(evidence).append('\n');
+      return b.toString();
+    }
+  }
+}

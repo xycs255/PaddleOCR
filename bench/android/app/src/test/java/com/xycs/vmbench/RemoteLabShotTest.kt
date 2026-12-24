@@ -108,6 +108,7 @@ class FakeLocal : LabLocalPort {
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
 class RemoteLabShotTest {
+  @get:org.junit.Rule val close = CloseScreens()
   private val out = File("build/ui-shots")
   private val fake = FakeLabControl()
   private val local = FakeLocal()

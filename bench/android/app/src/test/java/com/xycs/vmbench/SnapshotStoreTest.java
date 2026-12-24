@@ -77,6 +77,18 @@ public class SnapshotStoreTest {
     assertEquals(VmConfig.gsi(g.id()), c.system);
   }
 
+  /** /data 换过了：以前记着的开机方式（比如「不带 KernelSU」）不算了 */
+  @Test public void aNewDataForgetsHowItUsedToBoot() throws Exception {
+    File rec = new File(c.dir, BootDoctor.Memory.FILE);
+    SnapshotStore.Snap s = take("好的");
+    put(rec, (byte) '{');
+    SnapshotStore.restore(st, c, s, null, false, null);
+    assertFalse(rec.exists());
+    put(rec, (byte) '{');
+    st.factoryReset(c);
+    assertFalse(rec.exists());
+  }
+
   @Test public void cancelOrFullDiskLeavesNothing() throws Exception {
     for (IOException e : new IOException[] {new GuestShell.Cancelled(), new IOException("write failed: ENOSPC (No space left on device)")}) {
       assertEquals(e.getMessage(), why(() -> SnapshotStore.take(st, c, "x", failAt(2, e))));

@@ -13,8 +13,8 @@
 - `bench/android/vmclip/`：剪贴板的客户机助手，Gradle 编成 assets 里的 `vmclip.jar`。
 - `bench/android/lab/`：远程实验室协议和云端工具 `tools/vmlab.py`，离线自检脚本 `check-lab.sh`。
 - `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0121（0056a、0056b 有；0061、0062、0068、0069、0071 没有；0081–0084 是 v128 的四项同址加速，0085–0089 是它们的修正和内存、空闲方面老问题的修正；0090 是采样诊断，0091 是 v129 的同步修正；0092–0106 是 v134 的 GPU 直通，0107–0112 是 v135 的 fdsan 崩溃修正和出错现场，0113–0117 是 v136 的直通诊断，0118 是 v137 给 Android 17 的，0119 是 v138 让 kmalloc_nolock 和 BPF 的 socket 存储能用，0120 是给 Android 10–13 的 init 的，0121 是 v139 让 memfd 回答 ashmem 的请求，给 Android 16 的），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
-- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v140）。
-- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 140。每发一个给手机的包加 1。
+- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v141）。
+- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 141。每发一个给手机的包加 1。
 
 ## 设备
 - 主力机：一加 PJZ110，骁龙 8 Elite（SM8750，Adreno 830），Android 16，内核 6.6.89，**没有 root**。官方 A14 虚拟机在这台上开机成功过。**绝不能远程控制这台。**
@@ -48,6 +48,7 @@
 - 单元测试：`cd bench/android && ./gradlew testDebugUnitTest`（JUnit + Robolectric，v134 时 818 个；界面图在 `app/build/ui-shots`，Compose 测试开头要调 `freshCompose()`）。
 - 声音收发离线检查：`bash android/tools/check-vmsnd.sh`。
 - 同址测试程序 `cohost-speed` 的编译和本机逻辑检查（不开虚拟机，一分钟以内）：`bash android/cohost/check-cohost-speed.sh`。arm64 专有的检查只能在手机上跑。
+- 内核能力自测（`android/vinit/kcheck.c`）的离线检查：`bash android/vinit/kcheck-test.sh`（要 root，不开虚拟机，半分钟）。改 `KC` 开头那几种行时，`KernelCheck.java` 要一起改。
 - 远程实验室离线全套：`bash bench/android/lab/check-lab.sh`。`vmlab.py --selftest` 应该是 331 项通过、0 项失败。
 - 纯 Java 测试在 `bench/android/tools/*Test.java`，用 javac 单独编译运行，写法见各文件头部。原生代码：`bash bench/native/check-gpuprobe.sh`。
 - 真机测试有两条路：用户自己装 APK，把"诊断摘要"贴回来；或者在备用机上用远程实验室。首测清单在 `android/docs/remote-lab.md` 第 10 节。
@@ -61,6 +62,7 @@
   - 临时办法（未验证）：在开发者选项的"附加内核参数"里填 `vm.prop.dalvik.vm.usejit=false`。
   - 还没核对的：主力机没出现，推测是 CTR_EL0.DIC = 1（`cohost-hello` 的 `icache` 自检会打印）。
 - **v127 的「一键自检」（`SelfCheck.java`，远程动作 `vm.check`）就是用来在真机上验证 v126 那些功能的**。v131 在主力机上 12 项过了 11 项，media.extractor 崩溃已修好。没过的「网络」是写死的联网检测域名在用户的网络里解析不了，v132 改成手机现试现挑（`NetProbe`），域名能解析了，浏览器也能上网；自检还误报「连不上外网」，v133 修了自检，待真机验证。加新功能时顺手给它加一项。
+- **开不到桌面时的自动恢复（`BootVerdict` 看原因，`BootDoctor` 定怎么再开）没在真机试过**，规则见 `android/README.md` 的 v141。它只改那一次怎么开：不能写 userdata、init_boot 和用户的设置，不能自己停掉开得慢的虚拟机。加了新的「App 自己打开的东西」，要不要能去掉也在 `BootDoctor.Remedy` 里定。
 - **`GuestShell` 在官方 A14 上从 v126 到 v129 一直不通**（toybox 0.8.9 的 `nsenter -t` 有错），v130 改了写法，主力机上已确认能用。所以 v126、v127 的功能以前就算点过也不会成功。客户机命令别只用假工具测：`VMBENCH_GUEST_TOOLS` 指到真的 mksh + toybox 0.8.9。
 - **v126 全部新功能没在真机验证过**（传文件、剪贴板、快照、声音、横屏、录屏、adb、安全模式等），测法见 `android/README.md` 的 v126。最没把握的：剪贴板助手能不能用 app_process 起来、声卡和音频 HAL 能不能协商、转屏方向、国产系统上重开 App。
 - **v121 的改动没在真机验证过**：补丁 0074（A16 GSI 在约 27 秒时因为 netbpfload 重启）、`vm.bpf_skip` 开关、0075–0078 的 fork 相关开关。

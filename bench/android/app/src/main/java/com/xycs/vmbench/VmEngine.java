@@ -89,7 +89,8 @@ public final class VmEngine {
 
   // 开发者选项里「同址模式测试」打开时加的开机参数
   public static final String COHOST_TEST_ARGS = "kimage=shared cohost_layout=1 cohost_test=20 cohost_exec=2";
-  private volatile int bootMode;  // start() 时定下的运行模式，reboot_exit 循环里不变
+  private volatile int bootMode;  // 这次开机的运行模式：选的那种，自动恢复要用安全模式时是 0
+  private volatile int wantMode;  // start() 时选着的运行模式：reboot_exit 循环里不变，自动再开也不变（不然不知道是哪一样起了作用）
   private volatile String bootModeLabel, bootModeVm;
   private volatile boolean expectCohostAll;
   /** 这次开机实际用的模式（按最终命令行）：seccomp / cohost=<值>；测速记录按它打标签 */
@@ -236,6 +237,8 @@ public final class VmEngine {
   public volatile String cohostLabel;
   /** 这一轮的结果存过几次；0 = 还在准备，盘上的是上一轮的 */
   public volatile int cohostSeq;
+  /** 内核能力自测在跑（同时也占着 job） */
+  volatile boolean kernelCheckBusy;
   /** 这次开机的看护（CohostGuard）：每次起内核进程换一个；没起来时是 null */
   private volatile CohostGuard guard;
   public final StringBuilder benchLog = new StringBuilder();
@@ -409,6 +412,7 @@ public final class VmEngine {
     if (gpuKilled()) store.prefs().edit().remove(ACCEL_BOOT).apply();  // 一次只怪一样：先不带直通试，还不行再轮到加速
     gpuLeft();
     accelKilled();
+    for (VmConfig v : store.list()) recoveryExpire(v);  // 换了 App 版本：以前换过开机方式的，按原来的再试
     perfTable = compareText();
     dlDone = store.image.downloaded();
     dlTotal = AndroidImage.ZIP_SIZE;
@@ -463,6 +467,54 @@ public final class VmEngine {
     return console != null;
   }
 
+  /**
+   * 已经定了要接着开、还没开始的那一次：自动再开、用户要的重启、关掉这台换另一台，都是它。上一个进程一结束（vm 变空的同时）就有，到 {@link #start} 接手或者放弃才没有；
+   * 这中间 {@link #busy} 一直是 true，所以开机、删除、后台活、实验室、前台服务都当它正在开机。按停止就是把它清掉。
+   */
+  private static final class Retry {
+    final VmConfig c;
+    /** 接着用的那个；用户要的重启是 null（从头数，运行模式也重新读） */
+    final BootDoctor doctor;
+    final int mode;
+    final boolean lab;
+    /** 上一次为什么没开成；用户要的重启、换一台是空串 */
+    final String cause;
+    /** {@link #switchTo}、{@link #reopen} 要的：可能得换进程（重开 App）才能开 */
+    final boolean next;
+    /** 上一次开机的唤醒锁已经放了，下一次的还没拿 */
+    final android.os.PowerManager.WakeLock lock;
+
+    Retry(VmConfig c, BootDoctor doctor, int mode, boolean lab, String cause, boolean next, android.os.PowerManager.WakeLock lock) {
+      this.c = c;
+      this.doctor = doctor;
+      this.mode = mode;
+      this.lab = lab;
+      this.cause = cause;
+      this.next = next;
+      this.lock = lock;
+    }
+  }
+
+  private volatile Retry retry;
+
+  /** 这就要接着开（还没开始，按停止就不开了） */
+  public boolean retrying() {
+    return retry != null;
+  }
+
+  /** 开着的、正在开的、这就要开的那台；没有是 null。换一台时它比 {@link #current} 早变 */
+  public VmConfig active() {
+    Retry r = retry;
+    return r != null ? r.c : vm != null || busy ? current : null;
+  }
+
+  /** 按「关机」有用：开着还没在关，或者正在开机（进程起没起来都行） */
+  boolean stoppable() {
+    return vm != null ? !shuttingDown : busy;
+  }
+
+  private static final String RETRYING = "正在启动：刚才停了，这就接着开";
+
   /** 有活要在后台接着做：前台服务和通知看它（虚拟机开着、下载、导入系统、复制 / 备份……） */
   public boolean working() {
     return running() || busy || downloading || importingSys || job != null || gsi.active;
@@ -483,7 +535,8 @@ public final class VmEngine {
   /** 同上，但删除整台不管「恢复快照做到一半」：要删掉的东西不用先恢复完 */
   public String cannotDelete(VmConfig c) {
     if (isRunning(c)) return "先关机";
-    if (busy && current != null && c != null && current.id.equals(c.id)) return "正在准备开机，稍后再试";
+    VmConfig a = active();
+    if (busy && a != null && c != null && a.id.equals(c.id)) return "正在准备开机，稍后再试";
     if (job != null) return job + "，等它做完";
     if (importingSys) return "正在导入系统，等导入完";
     return null;
@@ -704,11 +757,15 @@ public final class VmEngine {
     // 原生崩溃放最前面，这次开机的刷新率、直通、加速设置就写在它里面
     Tombstones.Record tr = crashRecord(c);
     String cs = tr != null ? tr.section(sm != null ? Tombstones.BUDGET_WITH_SMOOTH : Tombstones.BUDGET, isRunning(c)) : "";
+    BootDoctor.Memory rm = c != null ? BootDoctor.Memory.load(recoveryFile(c)) : null;
+    if (rm != null) cs = rm.section(mine && trying()) + cs;
     // 同址逐项测试（它有自己的日志，不在 last.log 里）和同址保护的说明；别的段多时逐项测试少放一点
     CohostCheck.Report cor = c != null ? cohostCheckReport(c) : null;
     CohostGuard.Note gn = guardNote();
     String co = (gn != null ? gn.section() : "")
         + (cor != null ? cor.section(LogDigest.MAX_CHARS - 8000 - cs.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0)) : "");
+    KernelCheck.Report kr = c != null ? kernelCheckReport(c) : null;
+    if (kr != null && !kr.running) co += kr.section();
     String gs = gpuPassSection(c, LogDigest.MAX_CHARS - 9000 - cs.length() - co.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0));
     if (gs != null) co = gs + co;
     if (mine && c.id.equals(refreshVm)) co = RefreshRate.digest(refresh.view(vm != null)) + co;
@@ -1167,7 +1224,7 @@ public final class VmEngine {
   /** 把下好的新镜像换上；有虚拟机开着就等它关机（那时再调一次）。界面线程调 */
   private void swapImage() {
     if (!store.image.pending()) return;
-    if (vm != null || busy) {
+    if (vm != null || busy && !retrying()) {  // 两次开机之间没人用着镜像
       toast("新的系统镜像下好了，虚拟机关机后换上");
       return;
     }
@@ -1363,7 +1420,7 @@ public final class VmEngine {
   public boolean runJob(String what, boolean cancelable, Job j, Runnable done, Failed failed) {
     String other;
     synchronized (this) {
-      other = job == null && gsiImport ? "导入系统" : job;
+      other = retry != null ? "正在开机" : job == null && gsiImport ? "导入系统" : job;
       if (other == null) {
         jobDone = 0;
         jobAll = 0;
@@ -1454,7 +1511,7 @@ public final class VmEngine {
   /** 开不了机的原因（null = 能开） */
   public String cannotStart(VmConfig c) {
     if (vm != null) return current != null && current.id.equals(c.id) ? "已经在运行" : "「" + current.name + "」还开着，先关掉它";
-    if (busy) return "正在启动";
+    if (busy) return retrying() ? RETRYING : "正在启动";
     return notReady(c);
   }
 
@@ -1488,19 +1545,79 @@ public final class VmEngine {
   }
 
   public void start(VmConfig c) {
-    start(c, false);
+    String why = cannotStart(c);
+    if (why != null) toast(why);
+    else start(c, null, false);
   }
 
-  private void start(VmConfig c, boolean again) {
+  /** 远程实验室开的：没成就是没成，不自动换方式再开，也不记成这台的办法 */
+  public void startByLab(VmConfig c) {
     String why = cannotStart(c);
-    if (why != null) {
-      toast(why);
+    if (why != null) toast(why);
+    else start(c, null, true);
+  }
+
+  /** 界面线程上开始那一次。以前就在做的后台活（比如正在复制别的一台）等它做完：新的在这期间开始不了 */
+  private void retryRun(Retry r) {
+    if (retry != r) return;  // 按了停止
+    if (job != null || checkBusy) {
+      ui.postDelayed(() -> retryRun(r), 100);
       return;
+    }
+    boolean gone = store.find(r.c.id) != r.c;
+    String why = gone ? "这台已经删了" : notReady(r.c);
+    if (r.next && (why != null || relaunchFirst(r.c))) {  // 状态说的还是关掉的那台，它没出错
+      if (!dropRetry(OFF, IDLE)) return;
+      if (why != null) toast("「" + r.c.name + "」没有开：" + why);
+      else needRelaunch(r.c);
+    } else if (why == null) start(r.c, r, r.lab);
+    else if (dropRetry((r.cause.isEmpty() ? "" : "开机失败：" + r.cause + "。") + "没有再开：" + why, ERR)) {
+      toast(why);
+      if (gone || r.doctor == null || r.doctor.steps.isEmpty()) return;
+      r.doctor.undo();
+      recoverySave(r.c, r.doctor, BootDoctor.Memory.MORE, r.cause);
+    }
+  }
+
+  /** 要换进程才开得了（渲染器在一个进程里只能起一次） */
+  private boolean relaunchFirst(VmConfig c) {
+    return needsRelaunch(c) || gfxModeStale();
+  }
+
+  /** 换进程只有界面能做 */
+  private void needRelaunch(VmConfig c) {
+    for (Listener l : listeners) l.onNeedRelaunch(c);
+  }
+
+  /** 不再开了。返回本来有没有要开的 */
+  private boolean dropRetry(String text, int lv) {
+    Retry r;
+    synchronized (this) {
+      r = retry;
+      if (r == null) return false;
+      retry = null;
+      busy = false;
+      setStatus(text, lv);
+    }
+    unlock(r.lock);
+    VmService.update(ctx);
+    return true;
+  }
+
+  /** r = 自动再开的这一次，用户点的是 null。能不能开，调用的先问过了 */
+  private void start(VmConfig c, Retry r, boolean lab) {
+    synchronized (this) {
+      if (retry != r || r == null && (busy || vm != null)) return;  // 刚好按了停止；或者两处同时点了开机
+      retry = null;
+      busy = true;
+      stopping = false;
+      restartPending = false;
     }
     File kernel = new File(ctx.getApplicationInfo().nativeLibraryDir, "libumlandroid.so");
     current = c;
-    busy = true;
-    bootMode = runMode();
+    labBoot = lab;
+    wantMode = r != null && r.doctor != null ? r.mode : runMode();
+    bootMode = wantMode;
     remodeOnReboot = false;
     rebootReqAt = 0;
     bootDoneAt = 0;
@@ -1509,11 +1626,12 @@ public final class VmEngine {
     Arrays.fill(stageAt, 0);
     zygoteDeaths = 0;
     sfDeaths = 0;
-    stopping = false;
     shuttingDown = false;
     lastExit = -1;
     sawPowerDown = false;
     guard = null;
+    doctor = r != null ? r.doctor : null;
+    plan = null;
     startNext = null;
     guest.clear();
     clip.gone();
@@ -1532,24 +1650,50 @@ public final class VmEngine {
     new Thread(() -> {
       String end;
       try {
-        end = runVm(c, kernel, again);
+        end = runVm(c, kernel, r);
       } catch (Exception e) {
         end = stopping ? "（已停止）" : "（运行失败：" + e + "）";
       } catch (Error e) {
         end = "（运行出错：" + e + "）";
-      } finally {
-        HostWatch.stop();
-        phone.stop();
       }
+      // 收尾和自动再开之前的空档也别让 CPU 睡
+      android.os.PowerManager.WakeLock lock = workLock(STEADY_MS);
+      if (r != null) unlock(r.lock);  // 还没轮到 bootKernel 放就停了
+      HostWatch.stop();
+      phone.stop();
       String e = end;
-      boolean failed = !stopping && stage < DONE;
-      vm = null;
+      writeLog(e);
+      post(e);
+      boolean asked = stopping;
+      boolean failed = !asked && stage < DONE;
+      int kind = endKind(stage, asked, lastExit, sawPowerDown);
+      guardEnded(c, asked);
+      abortPlan("测速：虚拟机停了，两种模式对比没做完");
+      BootDoctor.Plan pl = plan;
+      Retry nr = null;
+      synchronized (this) {  // 接不接着开和「虚拟机没了」要一起定：中间不能有一刻看着像闲着
+        boolean restart = restartPending;
+        restartPending = false;
+        // 退出码 99 的在 runVm 的循环里已经接着开了，这里只管停掉的：换个方式再开一次
+        boolean again = pl != null && pl.again && kind == END_BOOT_FAILED && lastExit != REBOOT_EXIT;
+        boolean late = again && stopping != asked;  // 定下来的这一小会儿里按了停止
+        VmConfig next = startNext != null ? store.find(startNext) : null;
+        startNext = null;
+        if (next != null) nr = new Retry(next, null, 0, false, "", true, lock);
+        else if (restart || again && !late) nr = new Retry(c, restart ? null : doctor, wantMode, labBoot, restart ? "" : verdict.cause(), false, lock);
+        if (next != null && next != c && kind == END_OFF) setStatus("已关机，接着开「" + next.name + "」……", WORK);
+        else if (nr != null && (restart || next != null)) setStatus("重启中……", WORK);
+        else if (kind == END_OFF || late) setStatus(late ? STOPPED : OFF, IDLE);
+        else if (kind == END_BOOT_FAILED) setStatus("开机失败：" + (pl != null ? pl.text : "停在「" + STAGES[stage][1] + "」"), ERR);
+        else setStatus("意外停止：" + (pl != null ? pl.text : exitReason(lastExit)), ERR);
+        retry = nr;
+        busy = nr != null;
+        shuttingDown = false;
+        vm = null;
+      }
       vmPid = 0;
       console = null;
       clip.gone();
-      boolean restart = restartPending;
-      restartPending = false;
-      shuttingDown = false;
       if (ksuBusy) ksuDone("KSU：虚拟机已停止");
       if (!perfHostRunning) perfBusy = false;  // 只测手机的那个进程和虚拟机无关，别因为虚拟机退出就放开互斥（会同时起第二个测速互相污染）
       if (sceneBusy) {
@@ -1562,17 +1706,6 @@ public final class VmEngine {
         smoothEnd(null);
       }
       VmScreen.flushInput();
-      abortPlan("测速：虚拟机停了，两种模式对比没做完");
-      busy = false;
-      int kind = endKind(stage, stopping, lastExit, sawPowerDown);
-      if (kind == END_OFF) setStatus("已关机", IDLE);
-      else if (kind == END_BOOT_FAILED) setStatus("开机失败：" + (e.startsWith("（连续") ? e.substring(1, e.length() - 1) : "停在「" + STAGES[stage][1] + "」"), ERR);
-      else setStatus("意外停止：" + exitReason(lastExit), ERR);
-      writeLog(e);
-      post(e);
-      gpuRetry = false;
-      guardEnded(c, stopping);
-      boolean reboot = restart || gpuRetry;  // 虚拟机自己说 GPU 直通走不通：原因已经记下，马上用兼容图形再开一次（那次没有直通，不会再走到这）
       appendGfxLog();
       post(deviceLine());
       closeLogFile();
@@ -1581,23 +1714,17 @@ public final class VmEngine {
         toast("「" + c.name + "」" + status);
         VmService.notifyStopped(ctx, c, status);
       }
-      String next = startNext;
-      // 马上要接着开下一台：前台服务留着别停。停了再请求时 App 可能已经在后台，安卓 12 起会被拒绝
-      if (next == null && !reboot) VmService.update(ctx);
+      VmService.update(ctx);  // 要接着开的也算有活，前台服务不会停（停了再请求时 App 可能在后台，安卓 12 起会被拒绝）
       changed();
       // 虚拟机自己退出的（开机失败，或者开完机后才崩）：存一份诊断摘要进「历史」。这里已经在后台线程；
       // 要在下面重新开机之前做完（重新开机会清空 last.log）
       if (!stopping || failed) saveBootDigest(c);
       ui.post(this::swapImage);  // 新镜像下好了在等关机：要排在下面重新开机之前
-      if (next != null) afterCheck(() -> {
-        startNext = null;
-        startNextVm(next);
-        VmService.update(ctx);  // 没开成（被挡下、要重开 App）时在这里停掉
-      });
-      else if (reboot) afterCheck(() -> {
-        start(c, true);
-        VmService.update(ctx);
-      });
+      if (nr != null) {
+        Retry go = nr;
+        ui.post(() -> retryRun(go));
+      }
+      if (nr == null) unlock(lock);
     }, "vm").start();
   }
 
@@ -1606,16 +1733,23 @@ public final class VmEngine {
    * 那台走安卓正常关机（和点「关机」一样，30 秒没关掉就强制停）。
    */
   public String switchTo(VmConfig c) {
-    String why = isRunning(c) ? "已经在运行" : vm == null && busy ? "正在启动" : notReady(c);
+    String why = isRunning(c) ? "已经在运行" : vm == null && busy ? cannotStart(c) : notReady(c);
     if (why != null) return why;
-    if (vm == null) {
-      startNextVm(c.id);
-      return null;
+    if (queueNext(c)) return null;
+    if (relaunchFirst(c)) needRelaunch(c);
+    else start(c);
+    return null;
+  }
+
+  /** 关掉正在开的，关好了接着开 c；已经没有开着的了返回 false */
+  private boolean queueNext(VmConfig c) {
+    synchronized (this) {  // 虚拟机线程也在锁里看它：不会刚好错过
+      if (vm == null) return false;
+      startNext = c.id;
     }
-    startNext = c.id;
     if (!shuttingDown) shutdown();
     changed();
-    return null;
+    return true;
   }
 
   /**
@@ -1623,11 +1757,7 @@ public final class VmEngine {
    * 普通的重启不换进程，渲染器还是老样子，改的不会生效。返回做不了的原因（null = 已经开始关）。
    */
   public String reopen(VmConfig c) {
-    if (vm == null || !isRunning(c)) return "已经关机了";
-    startNext = c.id;
-    if (!shuttingDown) shutdown();
-    changed();
-    return null;
+    return isRunning(c) && queueNext(c) ? null : "已经关机了";
   }
 
   /** 正等着那台关机、接下来要开的（编号）；没有是 null */
@@ -1635,13 +1765,7 @@ public final class VmEngine {
     return startNext;
   }
 
-  private void startNextVm(String id) {
-    VmConfig c = store.find(id);
-    if (c == null || current == c && (busy || vm != null)) return;  // 准备页可能抢先开了
-    if (needsRelaunch(c) || gfxModeStale()) {  // 要换进程才行，只有界面能做
-      for (Listener l : listeners) l.onNeedRelaunch(c);
-    } else start(c);
-  }
+  private static final String STOPPED = "已停止，没有再开", OFF = "已关机";
 
   static final int END_OFF = 0, END_BOOT_FAILED = 1, END_CRASHED = 2;
 
@@ -1660,11 +1784,6 @@ public final class VmEngine {
     return exit < 0 ? "没能运行" : "内核退出码 " + exit;
   }
 
-  /** 连续几次「还没开完机就重启」：开完过机的重启是用户或模块要的，不算，并且把计数清零 */
-  static int nextQuickReboots(int prev, double sec, boolean booted) {
-    return sec < 120 && !booted ? prev + 1 : 0;
-  }
-
   private String gfxFeatures(int mode) {
     return mode == 0 ? "GlAsyncSwap:enabled,AsyncComposeSupport:enabled,SyncBufferData:disabled"
         : mode == 1 ? "GlAsyncSwap:enabled,AsyncComposeSupport:enabled" : "";
@@ -1681,11 +1800,11 @@ public final class VmEngine {
     store.prefs().edit().putInt("gfxMode", m).apply();
   }
 
-  /** again = 停掉马上再开（重启没反应、换回兼容图形）：上一次的崩溃要带到这一次的记录里 */
-  private String runVm(VmConfig c, File kernel, boolean again) throws Exception {
+  /** r 是停掉马上再开的（重启没反应、换个方式再开）：上一次的崩溃要带到这一次的记录里。换一台的（next）不用 */
+  private String runVm(VmConfig c, File kernel, Retry r) throws Exception {
     File dir = c.dir;
     openLogFile(c);
-    if (!again) synchronized (crashSync) {  // 和 last.log 一起换：上一次开机的崩溃不能留到这一次
+    if (r == null || r.next) synchronized (crashSync) {  // 和 last.log 一起换：上一次开机的崩溃不能留到这一次
       crashBoot++;
       crashes = null;
       crashFile(c).delete();
@@ -1738,33 +1857,41 @@ public final class VmEngine {
       // 「bootloader」：每次开机从 init_boot 取 ramdisk，拼上 APK 里的 vinit 交给内核。
       // 安卓里重启（比如 KernelSU 刷完要重启）时内核退出码 99（内核参数 reboot_exit），重新取一遍再开机
       File initrd = new File(ctx.getFilesDir(), "boot-ramdisk.img");
-      int quickReboots = 0;
       while (true) {
+        lastExit = -1;  // 上一次的退出码不能算到这一次头上（准备、读日志时出了错的）
         if (net != null) pickProbe();
+        if (doctor == null) doctor = newDoctor(c);
+        final BootDoctor d = doctor;
+        d.measured = labBoot || comparing();
+        boolean noArgs = d.off.contains(BootDoctor.Remedy.ARGS);
+        if (!noArgs) d.args = extraArgs();
+        bootExtra = noArgs ? "" : d.args;
+        bootMode = d.off.contains(BootDoctor.Remedy.SAFE) ? 0 : wantMode;
+        if (!d.off.isEmpty()) note(BootDoctor.TAG + "这次开机：" + String.join("、", BootDoctor.names(d.off)));
         final boolean gpu = gpuPrepare(c, gfxSock != null);
         // 虚拟机里自己点的重启也走到这：换不了渲染器，至少说一声，不然看着像打开了却没用
         if (GPU_STALE.equals(gpuWhy)) {
           note(GpuGuard.TAG + "这次没用上，" + gpuWhy);
           toast("GPU 直通这次没用上：关机，重开 App 以后再开机才生效");
         }
-        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null);
-        if (stopping) return "（重启途中按了停止）";
+        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK));
+        if (stopping) return "（准备开机时按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
         post(desc);
-        long t0 = System.nanoTime();
-        String end = bootKernel(c, kernel, initrd, userdata, gfxSock, net != null ? netSock : null, sndSock, gsi, gw, gh, gpu);
+        String end = bootKernel(c, kernel, initrd, userdata, gfxSock, net != null ? netSock : null, sndSock, gsi, gw, gh, gpu, d, r);
         if (lastExit != REBOOT_EXIT || stopping) return end;
         writeLog(end);
         post(end);
-        guardEnded(c, rebootReqAt != 0);  // 用户点的重启不算；没开完机就自己重启的，下面这次开机就不带加速了
-        quickReboots = nextQuickReboots(quickReboots, (System.nanoTime() - t0) / 1e9, bootDoneAt != 0);
-        if (quickReboots >= 3) return "（连续 3 次没开完机就重启，停下了。可以在「KernelSU」里还原原版 init_boot 再启动）";
+        guardEnded(c, rebootReqAt != 0);
+        BootDoctor.Plan pl = plan;
+        if (pl != null && !pl.again) return "（" + pl.text + "）";
+        plan = null;
         post("—— 虚拟机里要求重启：重新读 init_boot，再开机 ——");
         bootDoneAt = 0;
         rebootReqAt = 0;
         if (remodeOnReboot) {  // 两种模式对比的第二步：这次重启换成运行模式选项里现在的值
           remodeOnReboot = false;
-          bootMode = runMode();
+          wantMode = runMode();
         }
         stage = 0;
         Arrays.fill(stageAt, 0);
@@ -2001,7 +2128,12 @@ public final class VmEngine {
 
   /** 现在跑的这次开机用的模式和选项不一样（选项下次开机才生效） */
   public boolean runModeStale() {
-    return vm != null && runMode() != bootMode;
+    return vm != null && runMode() != bootMode && !recoverySafe(current);
+  }
+
+  /** 选的是快速模式，自动恢复却让这台先用安全模式：以后每次都这样，不是等下次开机就生效 */
+  boolean recoverySafe(VmConfig c) {
+    return c != null && runMode() == 1 && RunMode.policy(Arrays.asList(extraArgs().split("\\s+"))) == null && recoveryNow(c).contains(BootDoctor.Remedy.SAFE);
   }
 
   private boolean wantsCohostAll() {
@@ -2043,12 +2175,14 @@ public final class VmEngine {
   }
 
   private String bootKernel(VmConfig c, File kernel, File initrd, File userdata, String gfxSock, File netSock,
-      String sndSock, SystemImport gsi, int guestW, int guestH, boolean gpu) throws Exception {
+      String sndSock, SystemImport gsi, int guestW, int guestH, boolean gpu, BootDoctor doctor, Retry r) throws Exception {
     AndroidImage image = store.image;
     File dir = c.dir;
     phone.stop();  // 虚拟机里重启时也走到这：等这次开完机再重新送
     ksuGreeted = false;
-    ksuSafe.arm(takeKsuSafe(dir, gfxSock != null));
+    // 两个一次性的选项（另一个是下面的 bpfSkip）记在 doctor 上：没到桌面自动再开时还要带，不然就不是用户要的那次开机了
+    doctor.ksuSafe |= takeKsuSafe(dir, gfxSock != null);
+    ksuSafe.arm(doctor.ksuSafe && !doctor.off.contains(BootDoctor.Remedy.RAMDISK));
     List<String> cmd = new ArrayList<>(Arrays.asList(
         kernel.getPath(),
         "mem=" + store.memMb(c) + "M",
@@ -2075,7 +2209,7 @@ public final class VmEngine {
       cmd.add("androidboot.opengles.version=196608");
     }
     if (netSock != null) cmd.add("vec0:transport=bess,dst=" + netSock.getPath() + ",mac=" + GUEST_MAC);
-    cmd.addAll(VmSound.args(sndSock, Arrays.asList(extraArgs().split("\\s+"))));  // 声卡 vmsnd（补丁 0080）
+    cmd.addAll(VmSound.args(sndSock, Arrays.asList(bootExtra.split("\\s+"))));  // 声卡 vmsnd（补丁 0080）
     if (store.prefs().getBoolean("cohostTest", false)) cmd.addAll(Arrays.asList(COHOST_TEST_ARGS.split(" ")));
     // GPU 转发自检（G2，开发者选项里的一次性开关）：本次开机用同址模式、vinit 跑 /kgslpt-selftest、跑完关机；开关立刻写回关掉，
     // 所以哪怕这次开机失败，下次也是正常开机。附加内核参数里自己写了 cohost= 的照旧按它走（那时自检会得到 SKIP）
@@ -2086,8 +2220,7 @@ public final class VmEngine {
       cmd.add("kgslpt=1");  // 内核侧开关（默认关）：只有自检 / 直通模式才让 /dev/kgsl-3d0 转发和 /proc/kgslpt-test 出现
     }
     // 运行模式：安全模式什么都不加；同址模式补 kimage/cohost_layout/cohost，附加内核参数里写了的 key 不补
-    List<String> ex = Arrays.asList(extraArgs().split("\\s+"));
-    if (!gpuSelftest) takeSafeOnce(c, ex);
+    List<String> ex = Arrays.asList(bootExtra.split("\\s+"));
     final int bm = gpuSelftest ? 1 : bootMode;  // 本次开机实际用的运行模式（字段 bootMode 不动）
     int n0 = cmd.size();
     RunMode.inject(bm, cmd, ex);
@@ -2095,17 +2228,20 @@ public final class VmEngine {
     // GSI 应急（开发者选项，默认关，不会自动打开）：跳过 init 里的 exec_start bpfloader。不是修复：没有 bpf map / prog，联网多半不可用
     // 一次性：只管这一次开机，取走就写回关掉（和 gpuSelftest 一样）。它对所有虚拟机生效，A14 的 bpfloader 也会被跳过，不能留着；
     // GSI 要连续几次都跳过，在附加内核参数里写 vm.bpf_skip=1（那个是这台机器自己的、一直有效）
-    boolean bpfSkipOnce = store.prefs().getBoolean("bpfSkip", false);
-    if (bpfSkipOnce) store.prefs().edit().putBoolean("bpfSkip", false).apply();
-    RunMode.injectBpfSkip(bpfSkipOnce, cmd, ex);
+    if (store.prefs().getBoolean("bpfSkip", false)) {
+      store.prefs().edit().putBoolean("bpfSkip", false).apply();
+      doctor.bpfSkip = true;
+    }
+    RunMode.injectBpfSkip(doctor.bpfSkip, cmd, ex);
+    boolean noAccel = gpuSelftest || doctor.off.contains(BootDoctor.Remedy.ACCEL);
     // fork 实验（开发者选项，默认关，内核命令行，不用重编）：spawn 握手自旋 + spawner 绑最快核（补丁 0076）、同址 mm 宿主 mmap 批量（补丁 0077）
     RunMode.injectKnobs(store.prefs().getBoolean("forkTune", false), RunMode.FORK_SPIN_ARGS, cmd, ex);
     RunMode.injectKnobs(store.prefs().getBoolean("forkPin", false), RunMode.FORK_PIN_ARGS, cmd, ex);
-    RunMode.injectKnobs(store.prefs().getBoolean("tlbBatch", false), RunMode.TLB_BATCH_ARGS, cmd, ex);
+    RunMode.injectKnobs(!noAccel && store.prefs().getBoolean("tlbBatch", false), RunMode.TLB_BATCH_ARGS, cmd, ex);
     // 只同步改过的页（v129 的修复，默认开）：关掉时告诉内核照旧整段同步；不是同址模式就不带。它不是加速，出问题时不会自动关
     RunMode.injectSyncOff(store.prefs().getBoolean(RunMode.SYNC_PREF, true), cmd, ex);
     // 同址加速（开发者选项，默认关）：最后真是 cohost=all 才补。GPU 转发自检那次不带，免得结果说不清是谁的
-    List<String> accel = gpuSelftest ? new ArrayList<>() : RunMode.injectAccel(k -> store.prefs().getBoolean(k, false), cmd, ex);
+    List<String> accel = noAccel ? new ArrayList<>() : RunMode.injectAccel(k -> store.prefs().getBoolean(k, false), cmd, ex);
     refreshBoot(c, cmd, ex, gfxSock != null, guestW, guestH);
     if (gpu) RunMode.injectKnobs(true, GpuPass.args(vmbufSock().getPath(), c.gpuSkiaVk), cmd, ex);
     RunMode.injectKnobs(store.prefs().getBoolean("verboseBoot", false), RunMode.VERBOSE_LOG_ARGS, cmd, ex);
@@ -2114,11 +2250,11 @@ public final class VmEngine {
     // 想退回 memfd 方式：在「附加内核参数」里写 stub_exe=memfd（这个词只给 App 看，不会传给内核）
     File stubExe = new File(ctx.getApplicationInfo().nativeLibraryDir, "libstubexe.so");
     boolean stubArgGiven = false;
-    for (String a : extraArgs().split("\\s+")) if (a.startsWith("stub_exe=")) stubArgGiven = true;
+    for (String a : bootExtra.split("\\s+")) if (a.startsWith("stub_exe=")) stubArgGiven = true;
     if (stubExe.isFile() && !stubArgGiven) cmd.add("stub_exe=" + stubExe.getPath());
     // 宿主看门狗：进程被冻结/限速时内核会打 "cohost: watchdog: host paused N s"，分清是宿主晾着还是客户机自己卡住
     boolean wdGiven = false;
-    for (String a : extraArgs().split("\\s+")) if (a.startsWith("cohost_watchdog=")) wdGiven = true;
+    for (String a : bootExtra.split("\\s+")) if (a.startsWith("cohost_watchdog=")) wdGiven = true;
     if (!wdGiven) cmd.add("cohost_watchdog=30");
     List<String> opt = new ArrayList<>();
     if (gpu && !gpuDebug().isEmpty()) opt.add(GpuPass.DEBUG_KEY + "=" + gpuDebug());
@@ -2129,7 +2265,7 @@ public final class VmEngine {
     List<String> noRoom = GuestDefaults.addOptional(opt, cmd, ex);
     if (!noRoom.isEmpty()) note("注意：启动参数太长，这几个没放进去：" + TextUtils.join(" ", noRoom));
     // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
-    for (String a : extraArgs().split("\\s+"))
+    for (String a : bootExtra.split("\\s+"))
       if (!a.isEmpty() && !cmd.contains(a) && !a.equals("stub_exe=memfd")) cmd.add(a);
     // 模式名按最终命令行算（不是按选项），日志里写的就是实际跑的
     bootModeLabel = RunMode.label(cmd, ex);
@@ -2155,7 +2291,7 @@ public final class VmEngine {
       if (!co) post("注意：GPU 转发自检需要同址模式，本次会得到 SKIP");
     }
     // 实际生效的附加内核参数：用户写的 + 运行模式补的（诊断摘要放在运行模式后面）
-    String xs = extraArgs().trim();
+    String xs = bootExtra.trim();
     String exLine = "附加内核参数：" + (xs.isEmpty() ? "（无）" : xs) + (injected.isEmpty() ? "" : "；运行模式补的：" + TextUtils.join(" ", injected));
     writeLog(exLine);
     post(exLine);
@@ -2210,44 +2346,53 @@ public final class VmEngine {
     // 宿主状态记录（前后台、亮灭屏、心跳）+ WakeLock；虚拟机线程结束时在 start() 里 stop
     if (stopping) throw new IOException("按了停止");
     Process p = startNice(pb);
-    guardArm(c, bm, cmd, ex, accel, p, gpu);
-    vm = p;
-    vmPid = pidOf(p);
-    if (stopping) p.destroy();  // 按停止和进程起来撞在一起：forceStop 那时 vm 还是空的
-    HostWatch.start(ctx, t0, vmPid, this::writeLog);
-    post("宿主调度优先级：虚拟机进程 nice " + hostNice(vmPid) + "（目标 " + VM_HOST_NICE + "）");
-    console = new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8);
-    busy = false;
-    if (startedAt == 0) startedAt = SystemClock.elapsedRealtime();
-    ui.removeCallbacks(tick);
-    ui.post(tick);
-    startCpuSampler();
-    changed();
-    try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-      String line;
-      while ((line = r.readLine()) != null) {
-        double s = (System.nanoTime() - t0) / 1e9;
-        String l = String.format(Locale.ROOT, "[%6.1f] %s", s, line);
-        if (checkScene(line)) {  // 现场的输出收进缓冲，不写 last.log（界面上照常显示）
+    try {
+      guardArm(c, bm, cmd, ex, accel, p, gpu);
+      vm = p;
+      vmPid = pidOf(p);
+      if (stopping) p.destroy();  // 按停止和进程起来撞在一起：forceStop 那时 vm 还是空的
+      HostWatch.start(ctx, t0, vmPid, this::writeLog);
+      if (r != null) unlock(r.lock);
+      post("宿主调度优先级：虚拟机进程 nice " + hostNice(vmPid) + "（目标 " + VM_HOST_NICE + "）");
+      console = new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8);
+      busy = false;
+      if (startedAt == 0) startedAt = SystemClock.elapsedRealtime();
+      ui.removeCallbacks(tick);
+      ui.post(tick);
+      startCpuSampler();
+      changed();
+      try (BufferedReader in = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+        String line;
+        while ((line = in.readLine()) != null) {
+          double s = (System.nanoTime() - t0) / 1e9;
+          String l = String.format(Locale.ROOT, "[%6.1f] %s", s, line);
+          if (checkScene(line)) {  // 现场的输出收进缓冲，不写 last.log（界面上照常显示）
+            post(l);
+            continue;
+          }
+          if (checkSmooth(line)) {  // 流畅度的输出同样收进缓冲，不写 last.log
+            post(l);
+            continue;
+          }
+          writeLog(l);
+          checkStage(c, line, s);
+          checkProbe(line);
+          if (ksuBusy) checkKsu(line);
+          if (perfBusy) checkPerf(line);
+          // SELinux 的 avc 拒绝（permissive 下只是记录）刷屏太多，界面上不显示，日志文件里有
+          if (line.contains("avc:  denied")) continue;
           post(l);
-          continue;
         }
-        if (checkSmooth(line)) {  // 流畅度的输出同样收进缓冲，不写 last.log
-          post(l);
-          continue;
-        }
-        writeLog(l);
-        checkStage(c, line, s);
-        checkProbe(line);
-        if (ksuBusy) checkKsu(line);
-        if (perfBusy) checkPerf(line);
-        // SELinux 的 avc 拒绝（permissive 下只是记录）刷屏太多，界面上不显示，日志文件里有
-        if (line.contains("avc:  denied")) continue;
-        post(l);
+      }
+      lastExit = p.waitFor();
+    } finally {
+      // 中途出错（比如内存不够）：不能留着它，自动再开的会和它同时用一个 /data
+      if (p.isAlive()) {
+        p.destroyForcibly();
+        p.waitFor();
       }
     }
-    int code = p.waitFor();
-    lastExit = code;
+    int code = lastExit;
     clip.gone();
     if (code == REBOOT_EXIT) return String.format(Locale.ROOT, "（虚拟机重启，这次运行了 %.1f 秒）", (System.nanoTime() - t0) / 1e9);
     String took = String.format(Locale.ROOT, "（虚拟机结束，运行 %.1f 秒，退出码 %d", (System.nanoTime() - t0) / 1e9, code);
@@ -2274,9 +2419,9 @@ public final class VmEngine {
     }
   }
 
-  // ---- 同址保护（CohostGuard）：带加速开机出问题就关掉加速；同址模式连着两次没开完机就用一次安全模式 ----
+  // ---- 同址保护（CohostGuard）：带加速开到桌面、内核却停过或丢过同址进程，就关掉加速 ----
 
-  private static final String GUARD_NOTE = "cohostGuardNote", ACCEL_BOOT = "accelBooting", FAILS_KEY = "cohostFails.";
+  private static final String GUARD_NOTE = "cohostGuardNote", ACCEL_BOOT = "accelBooting";
 
   /** 最近一次同址保护做了什么；没有返回 null */
   CohostGuard.Note guardNote() {
@@ -2288,9 +2433,9 @@ public final class VmEngine {
     changed();
   }
 
-  /** 测试都过了、用户点了带加速开机：以前没开完机的次数也清掉，不然这次会先用安全模式 */
+  /** 测试都过了、用户点了带加速开机：以前换过的开机方式也不要了，不然加速带不上 */
   void clearGuard(VmConfig c) {
-    store.prefs().edit().remove(FAILS_KEY + c.id).apply();
+    recoveryForget(c);
     clearGuardNote();
   }
 
@@ -2318,15 +2463,6 @@ public final class VmEngine {
         .putString(GUARD_NOTE, new CohostGuard.Note(System.currentTimeMillis(), "", CohostGuard.killedText(names)).toText()).apply();
   }
 
-  /** 同址模式连着两次没开完机：这一次改用安全模式（选项不动，只这一次）。附加内核参数里手写了 cohost= 的不管 */
-  private void takeSafeOnce(VmConfig c, List<String> ex) {
-    if (bootMode != 1 || RunMode.policy(ex) != null || !CohostGuard.safeNow(store.prefs().getInt(FAILS_KEY + c.id, 0))) return;
-    store.prefs().edit().remove(FAILS_KEY + c.id).apply();
-    bootMode = 0;
-    remodeOnReboot = true;  // 虚拟机自己重启时也回到选项里的模式
-    guardSay(c, CohostGuard.safeText(c.name));
-  }
-
   private void guardSay(VmConfig c, String text) {
     store.prefs().edit().putString(GUARD_NOTE, new CohostGuard.Note(System.currentTimeMillis(), c.id, text).toText()).apply();
     note(CohostGuard.TAG + text);
@@ -2337,7 +2473,7 @@ public final class VmEngine {
   /** 内核进程起来了：开始看护这次开机 */
   private void guardArm(VmConfig c, int mode, List<String> cmd, List<String> ex, List<String> accel, Process p, boolean gpu) {
     boolean test = CohostGuard.testBoot(cmd);
-    CohostGuard g = new CohostGuard(!test && mode == 1 && RunMode.policy(ex) == null, test ? new ArrayList<>() : accel);
+    CohostGuard g = new CohostGuard(test ? new ArrayList<>() : accel);
     guard = g;
     if (!g.accel.isEmpty()) store.prefs().edit().putString(ACCEL_BOOT, CohostGuard.join(g.accel)).apply();
     GpuGuard gg = gpu && !test ? new GpuGuard() : null;
@@ -2345,51 +2481,254 @@ public final class VmEngine {
     // 手机可能跟着 GPU 一起重启，apply 的那一点点延迟也不留
     if (gg != null) store.prefs().edit().putString(GPU_BOOT, c.id).commit();
     gpuArmedAt = SystemClock.elapsedRealtime();
+    java.util.EnumSet<BootDoctor.Remedy> on = java.util.EnumSet.noneOf(BootDoctor.Remedy.class);
+    if (gg != null) on.add(BootDoctor.Remedy.GPU);
+    if (!accel.isEmpty()) on.add(BootDoctor.Remedy.ACCEL);
+    if (mode == 1 && RunMode.policy(ex) == null) on.add(BootDoctor.Remedy.SAFE);  // 手写了 cohost= 的，改模式管不了它
+    if (!bootExtra.isEmpty()) on.add(BootDoctor.Remedy.ARGS);
+    bootOn = on;
+    bootTest = test;
+    bootMeasured = doctor.measured;
+    bootSlow = false;
+    verdict = new BootVerdict();
     ui.postDelayed(() -> {
-      if (vm != p || guard != g || stopping || shuttingDown) return;
-      if (gg != null && (gpuAct(c, gg, gg.slow()) || gg.failed())) return;
-      guardAct(c, g, g.slow());
+      if (vm != p || guard != g || test || stopping || shuttingDown || stage >= DONE || verdict.stuck()) return;
+      bootSlow = true;
+      note(BootDoctor.TAG + BootDoctor.slowText());
+      toast(BootDoctor.slowText());
+      if (gg != null) gpuAct(c, gg, gg.slow(), false);
     }, CohostGuard.SLOW_MS);
   }
 
-  private void guardLine(VmConfig c, String line) {
+  private void guardLine(VmConfig c, String line, double sec) {
+    BootVerdict v = verdict;
+    if (v != null && !v.stuck()) {
+      v.line(line, sec);
+      if (v.stuck() && !bootTest) {  // 进程还在，等多久都没用：马上说，但不替用户停
+        note(BootDoctor.TAG + BootDoctor.stuckText(v));
+        setStatus("开机失败：" + BootDoctor.stuckText(v), ERR);
+      }
+    }
     GpuGuard gg = gpuGuard;
-    if (gg != null) gpuAct(c, gg, gg.line(line, stopping || shuttingDown || rebootReqAt != 0));
+    if (gg != null) gpuAct(c, gg, gg.line(line, stopping || shuttingDown || rebootReqAt != 0), gg.retry());
     CohostGuard g = guard;
     if (g != null) guardAct(c, g, g.line(line, stopping || shuttingDown || rebootReqAt != 0));
   }
 
+  /**
+   * 一次开机结束了，接着怎么办放在 {@link #plan}（null = 不归这里管）。先看原因，再问 {@link BootDoctor}；GPU 直通开着又说不清是谁的错时，
+   * 由 {@link GpuGuard} 记下来，一次只怪一样。asked = 用户让它停 / 重启的：不算没成，也不用什么办法。
+   */
   private void guardEnded(VmConfig c, boolean asked) {
     CohostGuard g = guard;
     guard = null;
     GpuGuard gg = gpuGuard;
     gpuGuard = null;
-    if (gg != null) {
-      gpuAct(c, gg, gg.ended(asked, STAGES[stage][1]));
-      gpuRetry = gg.retry() && !asked;
-      android.content.SharedPreferences.Editor ed = store.prefs().edit().remove(GPU_BOOT).remove(GPU_RUN);
-      long ms = SystemClock.elapsedRealtime() - gpuArmedAt;
-      if (gg.reached()) ed.remove(GPU_SOFT + c.id);  // 开完了、也好好停了：以前那点疑问不用再提
-      else if (gg.hung(asked, ms)) ed.putString(GPU_SOFT + c.id, new CohostGuard.Note(System.currentTimeMillis(), c.id, GpuGuard.hungText(ms, STAGES[stage][1])).toText());
-      ed.apply();
+    if (g == null) {
+      if (asked) doctor = null;  // 两次开机之间按了停止
+      return;
     }
-    if (g == null) return;
-    // 直通没成：下次开机已经不带它了，这次就不再算到同址模式和加速头上
-    if (gg == null || !gg.failed()) guardAct(c, g, g.ended(asked, STAGES[stage][1]));
     if (!g.accel.isEmpty()) store.prefs().edit().remove(ACCEL_BOOT).apply();
+    boolean reached = stage >= DONE, restart = lastExit == REBOOT_EXIT;
+    if (reached && restart && SystemClock.elapsedRealtime() - bootDoneAt >= STEADY_MS) doctor = newDoctor(c);  // 好好用了一阵：以前自动重启过几次不算了
+    BootDoctor d = doctor;
+    BootVerdict v = verdict.end(lastExit, stage, asked && bootSlow);
+    if (bootTest) v.kind = BootVerdict.Kind.ASKED;  // 测完就关机，没到桌面是对的
+    String at = STAGES[stage][1];
+    BootDoctor.Plan pl = null;
+    // 要解开整个 ramdisk 才知道，没到桌面时才看
+    if (!reached && !d.off.contains(BootDoctor.Remedy.RAMDISK) && BootLoader.patchedFamily(c.dir) != null) bootOn.add(BootDoctor.Remedy.RAMDISK);
+    if (asked) {
+      if ((bootSlow || v.stuck() && !bootTest) && !reached && !d.measured) {
+        BootDoctor.Remedy r = d.stalled(v, bootOn, at);
+        recoverySave(c, d, r != null ? BootDoctor.Memory.NEXT : BootDoctor.Memory.FAILED, v.cause());
+        if (r != null && r != BootDoctor.Remedy.AGAIN) note(BootDoctor.TAG + v.cause() + "，下次开机先用：" + r.title);
+      }
+      doctor = null;  // 下一次是新的一次，从头数
+    } else if (reached && (!restart || v.kind == BootVerdict.Kind.ASKED)) {
+      doctor = null;  // 到过桌面以后有人要的重启不是没开成；停了的不自动再开。说不清谁要的、出了事的、想清数据的都接着数
+    } else if (!bootTest || restart) {
+      pl = d.next(v, reached, restart, bootOn, at);
+      note(BootDoctor.TAG + pl.text);
+      if (!reached && !d.measured) recoveryNote(c, d, v, pl);
+      if (pl.again && !reached) toast("「" + c.name + "」" + pl.text);
+    }
+    plan = pl;
+    if (gg == null) return;
+    gpuAct(c, gg, gg.ended(asked || v.notGpu(), at), pl != null && pl.again && pl.remedy == BootDoctor.Remedy.GPU);
+    android.content.SharedPreferences.Editor ed = store.prefs().edit().remove(GPU_BOOT).remove(GPU_RUN);
+    long ms = SystemClock.elapsedRealtime() - gpuArmedAt;
+    if (gg.reached()) ed.remove(GPU_SOFT + c.id);  // 开完了、也好好停了：以前那点疑问不用再提
+    else if (!bootMeasured && !v.stuck() && gg.hung(asked, ms)) ed.putString(GPU_SOFT + c.id, new CohostGuard.Note(System.currentTimeMillis(), c.id, GpuGuard.hungText(ms, at)).toText());
+    ed.apply();
   }
 
   private void guardAct(VmConfig c, CohostGuard g, int act) {
     if (act == CohostGuard.NONE) return;
-    if (act == CohostGuard.ACCEL_OFF) {
-      accelOff();
-      store.prefs().edit().remove(ACCEL_BOOT).apply();
-      guardSay(c, CohostGuard.accelText(c.name, g.why(), g.accel));
+    accelOff();
+    store.prefs().edit().remove(ACCEL_BOOT).apply();
+    guardSay(c, CohostGuard.accelText(c.name, g.why(), g.accel));
+  }
+
+  // ---- 自动恢复（BootVerdict / BootDoctor）：没到桌面就看原因，少带一样再开一次；能到桌面的办法按虚拟机记着 ----
+
+  private volatile BootVerdict verdict;
+  /**
+   * 用户点一次开机一个；一路自动再开都是它，两次之间由 {@link Retry} 带着。只有 start() 接了的那次、和它的虚拟机线程（到 vm 变空为止）会换它，
+   * 别处只读：没开成的请求碰不到别人的。
+   */
+  private volatile BootDoctor doctor;
+  /** 在桌面上好好用了这么久，再出事就从头数 */
+  static final long STEADY_MS = 10 * 60_000L;
+  private volatile BootDoctor.Plan plan;
+  /** 这次开机带着哪些能不带的 */
+  private volatile java.util.Set<BootDoctor.Remedy> bootOn;
+  private volatile boolean bootTest, bootSlow;
+  /** 实验室、两种模式对比开的这一次：没成也不记成这台以后怎么开 */
+  private volatile boolean bootMeasured;
+  /** 实验室要的那次开机（或重启），和它后面接着开的 */
+  private volatile boolean labBoot;
+  /** 这次开机用的附加内核参数 */
+  private volatile String bootExtra = "";
+
+  private static File recoveryFile(VmConfig c) {
+    return new File(c.dir, BootDoctor.Memory.FILE);
+  }
+
+  /** 换了系统、换了 App 版本就不一样 */
+  String recoveryKey(VmConfig c) {
+    int app = 0;
+    try {
+      app = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).versionCode;
+    } catch (Exception ignored) {
+    }
+    return c.system + "|" + store.infoOf(c) + "|" + app;
+  }
+
+  private void recoverySave(VmConfig c, BootDoctor d, String state, String text) {
+    try {
+      new BootDoctor.Memory(recoveryKey(c), state, d, text, recovery(c), System.currentTimeMillis()).save(recoveryFile(c));
+    } catch (IOException e) {
+      note("注意：记不下这次的开机情况（" + e.getMessage() + "）");
+    }
+  }
+
+  /** 没到桌面：记下经过。被手机杀掉的、自己要求关机的说明不了开机方式，已经有办法就不动它 */
+  private void recoveryNote(VmConfig c, BootDoctor d, BootVerdict v, BootDoctor.Plan pl) {
+    if (v.kind == BootVerdict.Kind.ASKED && pl.again) return;
+    BootDoctor.Memory m = recovery(c);
+    if ((v.kind == BootVerdict.Kind.ASKED || v.kind == BootVerdict.Kind.HOST_KILLED) && m != null && (m.usable() || BootDoctor.Memory.MORE.equals(m.state))) return;
+    recoverySave(c, d, pl.again ? BootDoctor.Memory.TRYING : pl.remedy != null ? BootDoctor.Memory.MORE : BootDoctor.Memory.FAILED, pl.text);
+  }
+
+  /** 这台上次没开成、或者换了方式才开成的记录；没有是 null */
+  BootDoctor.Memory recovery(VmConfig c) {
+    BootDoctor.Memory m = BootDoctor.Memory.load(recoveryFile(c));
+    return m != null && m.key.equals(recoveryKey(c)) ? m : null;
+  }
+
+  /** 系统或 App 换过了：以前记的不算，按原来的方式再试。直通是那时一起关的，也放开 */
+  private void recoveryExpire(VmConfig c) {
+    BootDoctor.Memory m = BootDoctor.Memory.load(recoveryFile(c));
+    if (m == null || m.key.equals(recoveryKey(c))) return;
+    if (m.has(BootDoctor.Remedy.GPU)) store.prefs().edit().remove(GPU_FAIL + c.id).apply();
+    recoveryFile(c).delete();
+  }
+
+  /** 用户点了「按原来的方式再试一次」 */
+  void recoveryForget(VmConfig c) {
+    BootDoctor.Memory m = recovery(c);
+    recoveryFile(c).delete();
+    if (m != null && m.has(BootDoctor.Remedy.GPU)) gpuTryAgain(c);
+    changed();
+  }
+
+  /** init_boot 换过了：以前记着「不带 KernelSU」的，按原来的方式再试，不然新装的加载不上 */
+  private void recoveryRamdisk(VmConfig c) {
+    BootDoctor.Memory m = recovery(c);
+    if (m != null && m.has(BootDoctor.Remedy.RAMDISK)) recoveryForget(c);
+  }
+
+  /** 下次开机照记着的办法开时，哪些不带 */
+  private java.util.Set<BootDoctor.Remedy> recoveryOff(VmConfig c) {
+    BootDoctor.Memory m = recovery(c);
+    java.util.EnumSet<BootDoctor.Remedy> off = java.util.EnumSet.noneOf(BootDoctor.Remedy.class);
+    if (m == null) return off;
+    off.addAll(m.way());
+    if (!m.wayArgs().equals(extraArgs())) off.remove(BootDoctor.Remedy.ARGS);  // 参数改过了：就是要试新的
+    if (gpuFailure(c) == null) off.remove(BootDoctor.Remedy.GPU);
+    return off;
+  }
+
+  private BootDoctor newDoctor(VmConfig c) {
+    recoveryExpire(c);
+    BootDoctor.Memory m = recovery(c);
+    BootDoctor d = new BootDoctor(m);
+    java.util.Set<BootDoctor.Remedy> off = recoveryOff(c);
+    for (BootDoctor.Remedy r : BootDoctor.Remedy.values()) if (d.off.contains(r) && !off.contains(r)) d.allow(r);
+    if (gpuFailure(c) == null) d.allow(BootDoctor.Remedy.GPU);
+    // 用户点了用 KernelSU 安全模式开：得把 KernelSU 带上
+    if (store.prefs().getBoolean(KsuSafeBoot.PREF, false)) d.allow(BootDoctor.Remedy.RAMDISK);
+    return d;
+  }
+
+  /** 到桌面了：换过方式的记下来，以后都这样开；按原来的方式开成的，把旧记录删掉 */
+  private void doctorBooted(VmConfig c) {
+    BootDoctor d = doctor;
+    if (d == null) return;
+    d.ksuSafe = d.bpfSkip = false;  // 一次性的用过了
+    if (bootTest || d.measured) return;
+    if (d.steps.isEmpty() && d.off.isEmpty()) {
+      recoveryFile(c).delete();
       return;
     }
-    int was = store.prefs().getInt(FAILS_KEY + c.id, 0), now = CohostGuard.nextFails(was, act);
-    if (now != was) store.prefs().edit().putInt(FAILS_KEY + c.id, now).apply();
-    if (act == CohostGuard.MODE_FAIL) guardSay(c, CohostGuard.failText(c.name, g.why(), now));
+    BootDoctor.Memory m = recovery(c);
+    if (!d.steps.isEmpty() || m != null && !BootDoctor.Memory.WORKS.equals(m.state)) recoverySave(c, d, BootDoctor.Memory.WORKS, "");
+  }
+
+  /** 换着方式再开的过程还没完 */
+  private boolean trying() {
+    BootDoctor d = doctor;
+    return (running() || busy) && d != null && !d.steps.isEmpty();
+  }
+
+  /** 这台正开着、或者这就要自动再开的那次用的；没有是 null */
+  private BootDoctor doctorOf(VmConfig c) {
+    Retry r = retry;
+    return isRunning(c) ? doctor : r != null && r.c == c ? r.doctor : null;
+  }
+
+  /** 这台现在（没开着就是下次）不带哪些；用户点过「按原来的方式再试」的，开着时也不算了 */
+  private java.util.Set<BootDoctor.Remedy> recoveryNow(VmConfig c) {
+    BootDoctor d = doctorOf(c);
+    java.util.Set<BootDoctor.Remedy> off = java.util.EnumSet.noneOf(BootDoctor.Remedy.class);
+    off.addAll(d != null ? recovery(c) != null ? d.off : off : recoveryOff(c));
+    return off;
+  }
+
+  /** 这台装了 KernelSU，但这次（没开着就是下次）自动恢复没带它：不是没装好，别让用户去重刷 init_boot */
+  boolean ksuLeftOut(VmConfig c) {
+    BootDoctor d = doctorOf(c);
+    return c.hasRoot() && (d != null ? d.off : recoveryOff(c)).contains(BootDoctor.Remedy.RAMDISK);
+  }
+
+  /** 这台现在（没开着就是下次）换了什么方式开机，给界面；和现在的设置比没差别、按原来的方式开的是 null */
+  String recoveryWay(VmConfig c) {
+    java.util.Set<BootDoctor.Remedy> off = recoveryNow(c);
+    List<String> ex = Arrays.asList(extraArgs().split("\\s+"));
+    boolean accel = store.prefs().getBoolean(RunMode.TLB_BATCH_PREF, false);
+    for (RunMode.Accel a : RunMode.ACCEL) accel |= store.prefs().getBoolean(a.pref, false);
+    if (!c.gpuPass()) off.remove(BootDoctor.Remedy.GPU);
+    if (!accel || !wantsCohostAll()) off.remove(BootDoctor.Remedy.ACCEL);
+    if (runMode() != 1 || RunMode.policy(ex) != null) off.remove(BootDoctor.Remedy.SAFE);
+    if (!c.hasRoot()) off.remove(BootDoctor.Remedy.RAMDISK);
+    if (extraArgs().isEmpty()) off.remove(BootDoctor.Remedy.ARGS);
+    return off.isEmpty() ? null : String.join("、", BootDoctor.names(off));
+  }
+
+  /** 开了很久还没到桌面 */
+  boolean bootSlow(VmConfig c) {
+    return bootSlow && isRunning(c) && !booted();
   }
 
   // ---- GPU 直通（GpuPass / GpuGuard，android/docs/gpu-turnip.md）：每台自己选；没成就记下原因，之后自动用兼容图形，直到用户点「再试一次」 ----
@@ -2407,7 +2746,7 @@ public final class VmEngine {
   /** 这次直通开机，hwc3 的栅栏补丁没打上的原因；打上了、不是直通是 null */
   private volatile String gpuFence;
   /** 这次开机走没走直通、是哪台；选了却没走是为什么 */
-  private volatile boolean gpuNow, gpuRetry;
+  private volatile boolean gpuNow;
   private volatile String gpuVm, gpuWhy;
 
   private File nativeLib(String name) {
@@ -2479,17 +2818,16 @@ public final class VmEngine {
 
   /** 选了直通、下次开机却会用兼容图形的原因；没选直通、或者会走直通，返回 null */
   String gpuBlockedWhy(VmConfig c) {
-    return gpuBlockedWhy(c, runMode());
+    java.util.Set<BootDoctor.Remedy> off = recoveryOff(c);
+    return gpuBlockedWhy(c, off.contains(BootDoctor.Remedy.SAFE) ? 0 : runMode(), off.contains(BootDoctor.Remedy.ARGS) ? "" : extraArgs());
   }
 
-  private String gpuBlockedWhy(VmConfig c, int mode) {
+  private String gpuBlockedWhy(VmConfig c, int mode, String extra) {
     if (!c.gpuPass()) return null;
     if (store.apiOf(c) > 0) return GpuPass.OLD_SYSTEM;
     CohostGuard.Note n = gpuFailure(c);
-    List<String> ex = Arrays.asList(extraArgs().split("\\s+"));
-    // 同址模式连着没开完机，这次要先用一次安全模式（takeSafeOnce）
-    boolean safe = RunMode.policy(ex) == null && CohostGuard.safeNow(store.prefs().getInt(FAILS_KEY + c.id, 0));
-    return GpuPass.blocked(!safe && RunMode.wantsCohostAll(mode, ex), nativeLib(GpuPass.DRIVER).isFile(), n != null ? n.text : null);
+    List<String> ex = Arrays.asList(extra.split("\\s+"));
+    return GpuPass.blocked(RunMode.wantsCohostAll(mode, ex), nativeLib(GpuPass.DRIVER).isFile(), n != null ? n.text : null);
   }
 
   private boolean gpuWanted(VmConfig c) {
@@ -2506,7 +2844,7 @@ public final class VmEngine {
     gpuWhy = null;
     gpuFence = null;
     if (!c.gpuPass() || store.prefs().getBoolean("gpuSelftest", false)) return false;
-    gpuWhy = gpuBlockedWhy(c, bootMode);
+    gpuWhy = gpuBlockedWhy(c, bootMode, bootExtra);
     if (gpuWhy == null && !renderer) gpuWhy = "渲染器没起来";
     if (gpuWhy == null && !GpuPass.hasFeature(VmGfx.appliedFeatures())) gpuWhy = GPU_STALE;
     if (gpuWhy == null) {
@@ -2516,15 +2854,18 @@ public final class VmEngine {
     return gpuWhy == null;
   }
 
-  /** 看护说这次直通没成：记下来，告诉用户。做了返回 true */
-  private boolean gpuAct(VmConfig c, GpuGuard g, int act) {
-    if (act != GpuGuard.FAIL) return false;
+  /** 看护说这次直通没成：记下来，告诉用户。again = 马上就用兼容图形再开 */
+  private void gpuAct(VmConfig c, GpuGuard g, int act, boolean again) {
+    if (act != GpuGuard.FAIL) return;
+    if (bootMeasured) {
+      note(GpuGuard.TAG + "没成：" + g.why() + "。这次是测试开的机，不记下来，下次还用直通");
+      return;
+    }
     gpuFail(c.id, g.why());
-    String t = GpuGuard.failText(c.name, g.why(), g.retry());
+    String t = GpuGuard.failText(c.name, g.why(), again);
     note(GpuGuard.TAG + t);
     toast(t);
     changed();
-    return true;
   }
 
   private void gpuFail(String id, String why) {
@@ -2695,7 +3036,7 @@ public final class VmEngine {
           VmGfx.logTo(gl);
           int r = VmGfx.vmbufListen(vmbufSock().getPath());
           if (r != 0) line(part, "渲染器的缓冲服务没起来（" + r + "），画面缓冲那几项会没过");
-          BootLoader.prepareInitrd(ctx, c.dir, rd, nativeLib(GpuPass.DRIVER), nativeLib(GpuPass.HELLO));
+          BootLoader.prepareInitrd(ctx, c.dir, rd, nativeLib(GpuPass.DRIVER), nativeLib(GpuPass.HELLO), false);
           SystemImport gsi = store.gsiOf(c);
           cmd = checkCmd(rd, cpus, mem);
           cmd.addAll(GpuCheck.vmArgs((gsi != null ? gsi.system() : store.image.part("system")).getPath(), store.image.part("vendor").getPath(),
@@ -2789,7 +3130,7 @@ public final class VmEngine {
   }
 
   private void checkStage(VmConfig c, String line, double sec) {
-    guardLine(c, line);
+    guardLine(c, line, sec);
     ksuSafe.line(line);
     refreshLine(line);
     if (gpuNow) gpuFenceLine(line);
@@ -2850,6 +3191,7 @@ public final class VmEngine {
           guardAct(c, g, g.booted());
           if (!g.accel.isEmpty()) store.prefs().edit().remove(ACCEL_BOOT).apply();
         }
+        doctorBooted(c);
         c.bootSec = (int) sec;
         c.save();
         setStatus("运行中", OK);
@@ -3230,17 +3572,6 @@ public final class VmEngine {
     if (checkBusy) cancelJob();
   }
 
-  /** 在界面线程做 r；自检还在收尾就等它（最多几秒），不然开机会被它挡下 */
-  private void afterCheck(Runnable r) {
-    ui.post(new Runnable() {
-      @Override
-      public void run() {
-        if (checkBusy || CHECK_JOB.equals(job)) ui.postDelayed(this, 100);
-        else r.run();
-      }
-    });
-  }
-
   /** 这台上次自检的结果；没测过返回 null。要读文件，别在界面线程的重组里反复调 */
   static SelfCheck.Report selfCheckReport(VmConfig c) {
     return SelfCheck.Report.load(new File(c.logs(), SelfCheck.FILE));
@@ -3368,6 +3699,116 @@ public final class VmEngine {
       cohostLabel = null;
     }
     return started;
+  }
+
+  // ---- 内核能力（KernelCheck）：和同址逐项测试一样，单独起进程，占着 job，只开一次 ----
+
+  /** 那次的日志，也是结果（下一次测试覆盖） */
+  static File kernelCheckLog(VmConfig c) {
+    return new File(c.logs(), KernelCheck.FILE);
+  }
+
+  /** 这台上次的结果；没测过返回 null。要读文件，别在界面线程的重组里反复调 */
+  static KernelCheck.Report kernelCheckReport(VmConfig c) {
+    KernelCheck.Report r = KernelCheck.Report.load(kernelCheckLog(c));
+    VmEngine e;
+    synchronized (VmEngine.class) {
+      e = inst;
+    }
+    if (r == null) return null;
+    r.old = e != null && e.testOld(r.app, r.time);
+    r.running = r.end == null && e != null && e.kernelCheckBusy;
+    return r;
+  }
+
+  /** 开始；没开始返回 false，已经弹过提示 */
+  public boolean kernelCheckRun(VmConfig c) {
+    String why = cannotCohostCheck(c);
+    if (why != null) {
+      toast(why);
+      return false;
+    }
+    synchronized (this) {
+      if (kernelCheckBusy) return false;
+      kernelCheckBusy = true;
+    }
+    boolean started = runJob(KernelCheck.TITLE, true, () -> {
+      int cpus = Math.max(1, Math.min(c.cpus, VmStore.KERNEL_MAX_CPUS));
+      long mem = store.memMb(c);
+      File rd = new File(ctx.getFilesDir(), "kcheck-ramdisk.img");
+      int mode = recoverySafe(c) ? 0 : runMode();  // 这台实际用哪种开机就测哪种：自动恢复让它用安全模式的，快速模式本来就走不通
+      KernelCheck.Report r = new KernelCheck.Report(System.currentTimeMillis(), appVersion(), RunMode.NAME[mode] + "，" + cpus + " 核 " + mem + " MB");
+      try (Writer out = new OutputStreamWriter(new FileOutputStream(kernelCheckLog(c)), StandardCharsets.UTF_8)) {
+        out.write(r.headLine() + "\n");
+        out.flush();
+        KernelCheck.Judge j = new KernelCheck.Judge(r);
+        KernelCheck.run(KernelCheck.runner(kernelCheckHost(c, out, j, rd, cpus, mem, mode)), j);
+        synchronized (out) {
+          out.write(r.tailLine() + "\n");
+        }
+      } finally {
+        rd.delete();
+        kernelCheckBusy = false;
+      }
+      if (KernelCheck.Report.CANCEL.equals(r.end)) throw new GuestShell.Cancelled();
+      toast(KernelCheck.TITLE + "测完了：" + r.summary());
+      VmService.notifyDone(ctx, KernelCheck.TITLE + "测完了", r.summary());
+    }, null, null);
+    if (!started) kernelCheckBusy = false;
+    return started;
+  }
+
+  private CohostCheck.Host kernelCheckHost(VmConfig c, Writer out, KernelCheck.Judge j, File rd, int cpus, long mem, int mode) {
+    return new CohostCheck.Host() {
+      private long left = KernelCheck.LOG_MAX;
+      private final KernelCheck.Keep keep = new KernelCheck.Keep();
+
+      @Override
+      public Process start(CohostCheck.Step s) throws IOException {
+        BootLoader.prepareInitrd(ctx, c.dir, rd);
+        List<String> cmd = checkCmd(rd, cpus, mem);
+        if (mode == 1) cmd.addAll(RunMode.COHOST_ARGS);
+        cmd.addAll(s.args);
+        line(0, s, "启动：" + TextUtils.join(" ", cmd.subList(1, cmd.size())));
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectErrorStream(true);
+        pb.environment().put("TMPDIR", ctx.getCacheDir().getPath());
+        return startNice(pb);
+      }
+
+      @Override
+      public void kill(Process p, boolean hard) {
+        killCheck(p, hard);
+      }
+
+      @Override
+      public void progress(int i, CohostCheck.Step s) throws IOException {
+        jobStep(j.tried(), j.rows());
+      }
+
+      @Override
+      public void save(CohostCheck.Report r) {
+      }
+
+      @Override
+      public void line(int i, CohostCheck.Step s, String line) {
+        synchronized (out) {
+          if ((left -= line.length() + 1) < 0 && !keep.keep(line)) return;
+          try {
+            out.write(line);
+            out.write('\n');
+            out.flush();
+          } catch (IOException ignored) {
+            // 存不了完整日志不耽误测；收尾以后才来的行也走这里
+          }
+        }
+      }
+
+      @Override
+      public long now() {
+        return SystemClock.elapsedRealtime();
+      }
+    };
   }
 
   /** 公共参数和正式开机一样，只是没有磁盘、画面、网络、声音；也不带用户写的附加内核参数，免得比出来的不是这一项 */
@@ -3689,18 +4130,31 @@ public final class VmEngine {
 
   /** 强制停止：直接结束虚拟机进程（相当于拔电源） */
   public void forceStop() {
-    stopping = true;
+    stop(false);
+  }
+
+  /** again = 停好了再开。每次停都重新定：先点重启再点停止，就是不开了 */
+  private void stop(boolean again) {
+    synchronized (this) {
+      stopping = true;
+      restartPending = again;
+      if (vm == null && busy) setStatus("正在停止……", WORK);  // 进程还没起来：开机线程走到下一步就停
+    }
+    if (dropRetry(STOPPED, IDLE)) return;
     stopCheck();
     Process p = vm;
     if (p != null) p.destroy();
   }
 
   /**
-   * 关机：安卓的控制台 shell 起来以后让它自己关（reboot -p，/data 不会坏）；
+   * 关机（两次开机之间、进程还没起来的，就是不开了）：安卓的控制台 shell 起来以后让它自己关（reboot -p，/data 不会坏）；
    * 还没到那一步或者 30 秒没关掉，就直接停。之后再按一次就是强制停止。
    */
   public void shutdown() {
-    if (vm == null) return;
+    if (vm == null) {
+      if (busy) forceStop();
+      return;
+    }
     if (shuttingDown) {
       forceStop();
       return;
@@ -3711,7 +4165,10 @@ public final class VmEngine {
       forceStop();
       return;
     }
-    stopping = true;
+    synchronized (this) {
+      stopping = true;
+      restartPending = false;
+    }
     setStatus("正在关机……", WORK);
     VmService.update(ctx);  // 通知上也写成正在关机
     boolean measuring = smoothBusy;
@@ -3736,7 +4193,17 @@ public final class VmEngine {
 
   /** 重启：安卓起来了就让它自己重启（内核以退出码 99 结束，App 重新读 init_boot 再开机）；否则停掉再开 */
   public void restart() {
+    restart(false);
+  }
+
+  /** 远程实验室要的重启：同 {@link #startByLab}，没成就是没成 */
+  public void restartByLab() {
+    restart(true);
+  }
+
+  private void restart(boolean lab) {
     if (vm == null) return;
+    labBoot = lab;
     if (console != null && stage >= SHELL_STAGE) {
       setStatus("重启中……", WORK);
       remodeOnReboot = true;  // 重启也重新读「运行模式」选项（和附加内核参数一样），不只是两种模式对比那一次
@@ -3751,14 +4218,12 @@ public final class VmEngine {
       ui.postDelayed(() -> {
         if (vm != null && vm == p && !stopping && rebootReqAt == at) {
           post("（60 秒没重启，停掉再开）");
-          restartPending = true;
-          forceStop();
+          stop(true);
         }
       }, 60000);
       return;
     }
-    restartPending = true;
-    forceStop();
+    stop(true);
   }
 
   public File shareDir() {
@@ -3807,6 +4272,7 @@ public final class VmEngine {
     }
     runJob("修补 init_boot", () -> {
       BootLoader.patchKsu(ctx, c.dir, family);
+      recoveryRamdisk(c);
       c.root = family;
       c.save();
     }, () -> {
@@ -3986,6 +4452,7 @@ public final class VmEngine {
         ksuDone("KSU：init_boot 已刷入，正在重启虚拟机");
         VmConfig c = current;
         if (c != null) {
+          recoveryRamdisk(c);
           String fam = BootLoader.patchedFamily(c.dir);
           c.root = fam != null ? fam : VmConfig.ROOT_NONE;
           c.save();
@@ -4077,6 +4544,12 @@ public final class VmEngine {
   public boolean perfPlanActive() {
     PerfCompare.Plan pl = loadPlan();
     return pl != null && !pl.expired(System.currentTimeMillis());
+  }
+
+  /** 两种模式对比的第二次开机：要测的就是那种模式，自动恢复不插手 */
+  private boolean comparing() {
+    PerfCompare.Plan pl = loadPlan();
+    return pl != null && pl.step == 2 && !pl.expired(System.currentTimeMillis());
   }
 
   /** 开始测速；没开始（没开完机、有别的活、刚开完机）返回 false，已经弹过提示 */
@@ -4176,7 +4649,7 @@ public final class VmEngine {
       toast("有别的操作在进行，等它结束");
       return false;
     }
-    if (running()) {  // 虚拟机开着时手机核被它占着，基线会偏慢、倍数偏小
+    if (running() || busy) {  // 虚拟机开着时手机核被它占着，基线会偏慢、倍数偏小
       toast("先把虚拟机关机再测手机基线，免得被虚拟机抢 CPU");
       return false;
     }
@@ -4434,7 +4907,7 @@ public final class VmEngine {
     setRunMode(pl.next);
     remodeOnReboot = true;
     post("测速：第一种模式测完，重启进「" + RunMode.NAME[pl.next] + "」再测一次（约 3 分钟）");
-    restart();
+    restart(labBoot);
   }
 
   /** 开完机（checkStage）：计划在第二步就等 62 秒后在新模式里测；开出来的模式不对就取消 */
@@ -4901,7 +5374,7 @@ public final class VmEngine {
       toast((gpuBusy ? "GPU 探路" : CohostCheck.TITLE) + "在跑，等它做完");
       return;
     }
-    if (uml && vm != null) {
+    if (uml && (vm != null || busy)) {
       toast("先关掉正在运行的虚拟手机");
       return;
     }

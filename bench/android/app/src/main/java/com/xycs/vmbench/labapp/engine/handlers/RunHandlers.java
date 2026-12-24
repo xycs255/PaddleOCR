@@ -243,17 +243,16 @@ public final class RunHandlers {
     Waits w = ctx.waits();
     boolean force = "force".equals(p.getStr("how"));
     EngineFacade.Snap s = f.snap();
-    if (!s.running) {
-      if (s.booting) return H.blocked(LabProtocol.B_BUSY, "booting");
-      return H.done(new H.M().b("was_running", false).i("stop_s", 0), null);
-    }
+    // booting：进程还没起来，或者两次开机之间。这时停也算数，不然它过一会儿自己又开了
+    if (!s.running && !s.booting) return H.done(new H.M().b("was_running", false).i("stop_s", 0), null);
     long t0 = w.now();
     if (force) f.forceStop();
     else if (!s.shuttingDown) f.shutdown();  // 已经在关机时再调一次 shutdown 会变成强停：不重复
     Waits.Outcome o = w.until(ctx, force ? 20_000 : 60_000, 500, new Waits.Cond() {
       @Override
       public boolean met() {
-        return !f.snap().running;
+        EngineFacade.Snap x = f.snap();
+        return !x.running && !x.booting;
       }
     });
     if (o != Waits.Outcome.MET) return H.notMet(o, ctx, "stop_timeout");
@@ -281,11 +280,13 @@ public final class RunHandlers {
     o = w.until(ctx, 300_000, 500, new Waits.Cond() {
       @Override
       public boolean met() {
-        return f.snap().booted;
+        EngineFacade.Snap x = f.snap();
+        return x.booted || (!x.booting && !x.running);
       }
     });
     if (o != Waits.Outcome.MET) return H.notMet(o, ctx, "restart_timeout");
     EngineFacade.Snap e = f.snap();
+    if (!e.booted) return H.failed("boot_failed", "stage=" + e.stage);  // 没开成，也不会自动换方式再开
     return H.done(new H.M().i("restart_s", (w.now() - t0) / 1000).s("tag", e.bootTag).i("stage", e.stage), null);
   }
 

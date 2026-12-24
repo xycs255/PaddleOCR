@@ -396,6 +396,7 @@ public final class VmStore {
   /** 恢复出厂：清 /data，init_boot 按 Root 选项重新准备 */
   public void factoryReset(VmConfig c) throws IOException {
     if (c.userdata().exists() && !c.userdata().delete()) throw new IOException("删不掉 /data");
+    BootDoctor.Memory.forget(c.dir);
     prepareInitBoot(c);
   }
 

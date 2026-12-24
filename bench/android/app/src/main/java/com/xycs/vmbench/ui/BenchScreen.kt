@@ -60,8 +60,8 @@ private fun BenchRunCard() {
       onClick = { e.runBench(false) },
     )
     ListRow(
-      "虚拟机内核里", if (e.running()) "先关掉正在运行的虚拟手机" else "起一个只有测试程序的小内核", value = "开始", chevron = true,
-      enabled = !busy && !e.running(),
+      "虚拟机内核里", if (e.running() || e.busy) "先关掉正在运行的虚拟手机" else "起一个只有测试程序的小内核", value = "开始", chevron = true,
+      enabled = !busy && !e.running() && !e.busy,
       leading = { IconTile(Ic.Chip, Tone.Neutral, 40.dp, 13.dp) },
       divider = busy, dividerInset = 72.dp, minHeight = 64.dp,
       onClick = { e.runBench(true) },

@@ -41,7 +41,7 @@ fun EngineScreen(c: VmConfig) {
     }
 
     item("run-label") { SectionLabel("运行方式", hint = "对所有虚拟手机生效") }
-    item("run") { RunModeCards() }
+    item("run") { RunModeCards(c) }
 
     item("gfx-label") { SectionLabel("图形", hint = "只管这台") }
     item("gfx") { GpuModeCards(c) }
@@ -69,7 +69,7 @@ fun EngineScreen(c: VmConfig) {
 
 /** 两张运行方式卡（全局设置）+ 「这次开机用的和选的不一样」提示 + 子进程限制提示 */
 @Composable
-private fun RunModeCards() {
+private fun RunModeCards(c: VmConfig) {
   val p = LocalPal.current
   AppState.tick  // 叶子自己读 tick：选了别的模式 / 开机状态变了都重画这一块
   val mode = engine.runMode()
@@ -103,6 +103,7 @@ private fun RunModeCards() {
       val sel = if (mode == 1) "快速模式" else "安全模式"
       Callout("这次开机用的是「$boot」，选的「$sel」要等下次开机才生效", Tone.Warn, Ic.Info, CalloutStyle.Box)
     }
+    if (engine.recoverySafe(c)) Callout(recoverySafeText(c), Tone.Warn, Ic.Info, CalloutStyle.Box)
     // 换模式后重新建这条提示（它里面按当时的模式判断要不要显示）
     key(mode) { PhantomLimitCallout() }
   }

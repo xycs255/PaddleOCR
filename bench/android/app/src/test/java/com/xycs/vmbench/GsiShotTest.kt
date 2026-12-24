@@ -30,6 +30,7 @@ import org.robolectric.shadows.ShadowNetworkCapabilities
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
 class GsiShotTest {
+  @get:org.junit.Rule val close = CloseScreens()
   private lateinit var root: View
 
   @org.junit.Before fun setUp() {
