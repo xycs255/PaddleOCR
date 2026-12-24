@@ -71,4 +71,4 @@ fun relaunchBlocked(): Boolean {
 
 /** 正在下载时重开 App：下载会停，已下的留着 */
 fun relaunchNote(): String =
-  if (engine.downloading) "正在下的系统镜像会停下，已下的部分留着，重开后在首页点「继续」。" else ""
+  if (engine.downloading || engine.gsi.active) "正在下的系统镜像会停下，已下的部分留着，重开后在首页点「继续」。" else ""

@@ -1,0 +1,273 @@
+package com.xycs.vmbench
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Looper
+import android.view.View
+import java.io.File
+import java.io.FileOutputStream
+import java.time.Duration
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowNetworkCapabilities
+
+/** 「下载系统」几页的截图（app/build/ui-shots，gsi- 开头），和开始下载前该说的话、下好以后去哪 */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+class GsiShotTest {
+  private lateinit var root: View
+
+  @org.junit.Before fun setUp() {
+    freshCompose()
+    StoreFixture.fresh()
+    GsiCatalog.inst = null
+    AppState.dialog = null
+    root = Robolectric.buildActivity(VmActivity::class.java).setup().get().window.decorView
+    // 一个连上就不动的假网络：不会真的下东西
+    engine.gsi.net = GsiDownloads.Net { _, _ -> FakeImage(ByteArray(1000)).apply { hangAfter = 0 }.open(0) }
+  }
+
+  @After fun tearDown() {
+    engine.gsi.pause()
+    pump { !engine.gsi.active }
+    engine.gsi.clearDone()
+    VmStore.disk = VmStore.Disk()
+    GsiCatalog.inst = null
+  }
+
+  private fun pump(ok: () -> Boolean) {
+    for (i in 0 until 400) {
+      if (ok()) return
+      Thread.sleep(5)
+      shadowOf(Looper.getMainLooper()).idle()
+    }
+    assertTrue("等不到", ok())
+  }
+
+  private fun wifi(on: Boolean) {
+    val cm = RuntimeEnvironment.getApplication().getSystemService(ConnectivityManager::class.java)
+    val nc = ShadowNetworkCapabilities.newInstance()
+    if (on) shadowOf(nc).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    shadowOf(cm).setNetworkCapabilities(cm.activeNetwork, nc)
+    assertEquals(on, onWifi())
+  }
+
+  private fun shot(name: String, h: Int = 2673) {
+    AppState.refresh()
+    for (i in 0 until 8) {
+      androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+      Thread.sleep(20)
+      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+    }
+    root.measure(View.MeasureSpec.makeMeasureSpec(1233, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+    root.layout(0, 0, 1233, h)
+    val bmp = Bitmap.createBitmap(1233, h, Bitmap.Config.ARGB_8888)
+    root.draw(Canvas(bmp))
+    File("build/ui-shots").mkdirs()
+    FileOutputStream(File("build/ui-shots/gsi-$name.png")).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+  }
+
+  private fun go(name: String, vararg r: Route, h: Int = 2673) {
+    AppState.reset(Route.Kernel)
+    shot("0")  // 真的离开一次
+    AppState.reset(*r)
+    shot(name, h)
+  }
+
+  private fun entry(id: String) = GsiCatalog.get(RuntimeEnvironment.getApplication()).find(id)!!
+
+  private val a17 get() = entry("google-CP4A.261205.010-aosp")
+  private val a13 get() = entry("google-TQ3A.230805.001.A3-aosp")
+  private val a14 get() = entry("google-UQ1A.231205.015-aosp")
+  private val td get() = entry("trebledroid-16-ci-20250617-plain")
+
+  /** 摆成「正在做 / 停着」的样子，不真的下 */
+  private fun fake(x: GsiCatalog.Entry?, active: Boolean, done: Long = 0, what: String = GsiDownloads.GET, note: String? = null, error: String? = null) = engine.gsi.let {
+    it.entry = x
+    it.active = active
+    it.done = done
+    it.total = x?.size ?: 0
+    it.what = what
+    it.note = note
+    it.error = error
+    it.startedAt = android.os.SystemClock.elapsedRealtime() - 30_000
+    it.startBytes = 0
+  }
+
+  private fun shots(pre: String) {
+    wifi(true)
+    AppState.reset(Route.Library, Route.DownloadSystem)
+    shot("${pre}1-list", 5200)
+    go("${pre}2-info-17", Route.Library, Route.DownloadSystem, Route.SystemInfo(a17.id), h = 3600)
+    go("${pre}3-info-third", Route.Library, Route.DownloadSystem, Route.SystemInfo(td.id), h = 3300)
+    fake(a14, true, 380L shl 20)
+    go("${pre}4-running", Route.Library, Route.DownloadSystem)
+    go("${pre}5-info-running", Route.Library, Route.DownloadSystem, Route.SystemInfo(a14.id), h = 3300)
+    go("${pre}6-library", Route.Library)
+    go("${pre}7-new-vm", Route.NewSystem)
+    go("${pre}8-import", Route.Library, Route.ImportGsi)
+    fake(a14, true, 380L shl 20, note = "网络断了，12 秒后自动重试（第 2 次）")
+    go("${pre}9-home")
+    fake(a14, false, 0, error = "下载的文件和清单里的对不上（校验不一致），已经删掉，没有导入。请重新下载")
+    go("${pre}10-failed", Route.Library, Route.DownloadSystem)
+    fake(null, false)
+    engine.gsi.doneEntry = a13
+    engine.gsi.doneId = "g1"
+    go("${pre}11-done", Route.Library, Route.DownloadSystem)
+    engine.gsi.clearDone()
+  }
+
+  @Test fun light() = shots("")
+
+  @Test @Config(qualifiers = "+night") fun dark() = shots("dark-")
+
+  /** 开不了机的、没连 Wi-Fi 的：先说清楚，点了确认才开始 */
+  @Test fun saysSoBeforeItStarts() {
+    wifi(false)
+    engine.gsi.agree(a13)
+    startGsi(a13)
+    val d = AppState.dialog!!
+    assertTrue(d.title, d.title.contains("还开不了机"))
+    assertTrue(d.message, d.message!!.contains("对不上") && d.message!!.contains("流量"))
+    assertFalse("没确认就开始了", engine.gsi.active)
+    AppState.dialog = null
+    d.onConfirm("")
+    assertTrue(engine.gsi.active)
+    engine.gsi.pause()
+    pump { !engine.gsi.active }
+    // 换一份：会删掉下到一半的那份，也要先问
+    wifi(true)
+    startGsi(td)
+    assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.contains("一次只能留一份"))
+    assertFalse(engine.gsi.active)
+    AppState.dialog = null
+  }
+
+  @Test fun nothingToSayMeansNoDialog() {
+    wifi(true)
+    startGsi(a14)  // 没同意条款
+    assertFalse(engine.gsi.active)
+    engine.gsi.agree(a14)
+    startGsi(a14)
+    assertNull(AppState.dialog)
+    assertTrue(engine.gsi.active)
+    // 通知、重开 App 的说明都知道它在下
+    val n = VmService.running(RuntimeEnvironment.getApplication())
+    assertEquals("正在下载「Android 14 QPR1 GSI」 0%", n.extras.getCharSequence(android.app.Notification.EXTRA_TITLE).toString())
+    assertFalse(relaunchBlocked())
+    assertTrue(relaunchNote().isNotEmpty())
+  }
+
+  @Test fun newPhoneWithItKeepsWhatWasFilledIn() {
+    val g = store.newGsiSlot()
+    File(g.dir, "system.img").writeText("x")
+    File(g.dir, "INFO").writeText("${a14.title()}（ext4，1964 MB，${a14.origin()}）")
+    assertNotNull(engine.gsi.installed(a14))
+    // 从新建页来的：回到那一页，填过的留着
+    AppState.draft.reset(store)
+    AppState.draft.name = "我的"
+    AppState.draft.cpus = 3
+    AppState.reset(Route.NewSystem, Route.DownloadSystem, Route.SystemInfo(a14.id))
+    shot("13-installed", 3300)
+    newVmWith(g.id())
+    assertEquals(listOf(Route.Home, Route.NewSystem), AppState.stack.toList())
+    assertEquals("我的", AppState.draft.name)
+    assertEquals(3, AppState.draft.cpus)
+    assertEquals(VmConfig.gsi(g.id()), AppState.draft.system)
+    shot("14-new-vm-picked")
+    // 从系统库来的：开一份新的
+    AppState.reset(Route.Library, Route.DownloadSystem)
+    newVmWith(g.id())
+    assertEquals(Route.NewSystem, AppState.top)
+    assertEquals(VmConfig.gsi(g.id()), AppState.draft.system)
+    assertTrue(AppState.draft.name != "我的")
+  }
+
+  /** 页面上现在写着的字 */
+  private fun labels(): String {
+    shot("0", 3600)
+    val r = StringBuilder()
+    fun walk(n: androidx.compose.ui.semantics.SemanticsNode) {
+      for (e in n.config) (e.value as? List<*>)?.forEach { r.append(it).append('\n') }
+      n.children.forEach(::walk)
+    }
+    fun views(v: View) {
+      if (v is androidx.compose.ui.node.RootForTest) walk(v.semanticsOwner.unmergedRootSemanticsNode)
+      if (v is android.view.ViewGroup) for (i in 0 until v.childCount) views(v.getChildAt(i))
+    }
+    views(root)
+    return r.toString()
+  }
+
+  /** 手动导入失败 → 下载一份 → 回到导入页：还能再选文件；下好的那份删掉以后，「下好了」的卡片也没了 */
+  @Test fun downloadLeavesTheImportPageUsable() {
+    val img = ByteArray(600_000)
+    java.util.Random(4).nextBytes(img)
+    img[1080] = 0x53
+    img[1081] = 0xef.toByte()
+    val zip = java.io.ByteArrayOutputStream().also { o ->
+      java.util.zip.ZipOutputStream(o).use { it.putNextEntry(java.util.zip.ZipEntry("system.img")); it.write(img) }
+    }.toByteArray()
+    val x = a14
+    x.size = zip.size.toLong()
+    x.unpacked = img.size.toLong()
+    x.sha256 = java.security.MessageDigest.getInstance("SHA-256").digest(zip).joinToString("") { "%02x".format(it) }
+    engine.gsi.net = GsiDownloads.Net { _, from -> FakeImage(zip).open(from) }
+    val uri = android.net.Uri.parse("content://x/y")
+    shadowOf(RuntimeEnvironment.getApplication().contentResolver).registerInputStreamSupplier(uri) { java.io.ByteArrayInputStream(ByteArray(9000) { 7 }) }
+    val h = AppState.host
+    AppState.host = object : Host by h {
+      override fun pick(mimes: Array<String>, cb: (android.net.Uri) -> Unit) = cb(uri)
+    }
+    try {
+      AppState.reset(Route.Library, Route.ImportGsi)
+      assertTrue(labels().contains("选择系统文件"))
+      Class.forName("com.xycs.vmbench.ImportGsiScreenKt").getDeclaredMethod("pickAndImport").apply { isAccessible = true }.invoke(null)
+      pump { !engine.importingSys }
+      assertTrue(labels().contains("没导入成功"))
+      engine.gsi.agree(x)
+      assertNull(engine.gsi.start(x))
+      pump { !engine.gsi.active }
+      assertNull(engine.gsi.error)
+      AppState.reset(Route.Library)
+      labels()
+      AppState.reset(Route.Library, Route.ImportGsi)
+      val t = labels()
+      assertTrue(t, t.contains("重新选择") && !t.contains("正在收尾"))
+      // 原因被别的地方清掉了，也不能卡住
+      AppState.reset(Route.Library)
+      labels()
+      engine.sysError = null
+      AppState.reset(Route.Library, Route.ImportGsi)
+      labels()
+      assertTrue(labels().contains("选择系统文件"))
+    } finally {
+      AppState.host = h
+    }
+    val id = engine.gsi.doneId!!
+    AppState.reset(Route.Library, Route.DownloadSystem)
+    assertTrue(labels().contains("下好了"))
+    AppState.reset(Route.Library)
+    confirmDeleteGsi(GsiEntry(id, "x", "", 0, 0, 0)) {}
+    AppState.dialog!!.onConfirm("")
+    AppState.dialog = null
+    pump { store.gsis().isEmpty() && engine.gsi.doneId == null }
+    AppState.reset(Route.Library, Route.DownloadSystem)
+    assertFalse(labels().contains("下好了"))
+  }
+}

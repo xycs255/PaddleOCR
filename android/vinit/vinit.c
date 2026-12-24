@@ -1006,8 +1006,9 @@ static void gpu_selftest(void) {
 // 代价：/sys/fs/bpf 里没有任何 map / prog，netd 和 system_server 里的 BpfNetMaps 找不到它们，多半崩溃循环，联网、流量统计都不可用。
 // 所以默认关，也不自动打开；打开后和 0074 不要同时指望：开着它，bpfloader 根本没跑，0074 得不到验证。
 // 取值：1 / on / true 或只写 vm.bpf_skip 开；其他值（0 / off / 空 / 不认识的）和没写都是关。
-// 要改的行在哪个 rc 里随版本变：Android 14 在 /system/etc/init/bpfloader.rc，Android 16 在 /system/etc/init/hw/init.rc
-// （写法都是一行 `exec_start bpfloader`，缩进不同：只认「行首只有空白、后面是行尾」的那一行，注释里提到的同样字串不算，换成同一行的 setprop，缩进原样留着）；两个文件都试，找不到的那个只记一行日志。
+// 要改的行在哪个 rc 里随版本变：Android 14 在 /system/etc/init/bpfloader.rc，Android 16 在 /system/etc/init/hw/init.rc，
+// Android 17 在 /system/etc/init/netbpfload.rc
+// （写法都是一行 `exec_start bpfloader`，缩进不同：只认「行首只有空白、后面是行尾」的那一行，注释里提到的同样字串不算，换成同一行的 setprop，缩进原样留着）；三个文件都试，找不到的那个只记一行日志。
 // 服务本身（bpfloader.rc / tethering APEX 里的 netbpfload.rc）这个阶段碰不到，只能改调用点。
 static int bpf_skip_on(void) {
     char v[16];
@@ -1023,8 +1024,9 @@ static void bpf_skip_rc(void) {
     static const char FROM[] = "exec_start bpfloader", TO[] = "setprop bpf.progs_loaded 1";
     int n = replace_in_rc_x("/system/etc/init/hw/init.rc", "bpf-init.rc", FROM, TO, 1);
     n += replace_in_rc_x("/system/etc/init/bpfloader.rc", "bpf-bpfloader.rc", FROM, TO, 1);
+    n += replace_in_rc_x("/system/etc/init/netbpfload.rc", "bpf-netbpfload.rc", FROM, TO, 1);
     if (n > 0) say("bpf：vm.bpf_skip=1，已跳过 exec_start bpfloader（%d 处）。应急，不是修复：没有 bpf map / prog，联网多半不可用", n);
-    else say("bpf：vm.bpf_skip=1，但两个 rc 里都没找到「exec_start bpfloader」，没有跳过（init 的写法变了，看上面的日志）");
+    else say("bpf：vm.bpf_skip=1，但三个 rc 里都没找到「exec_start bpfloader」，没有跳过（init 的写法变了，看上面的日志）");
 }
 
 // 我们的 fstab：只有 /data（不加密）；system 等已经由 vinit 挂好。

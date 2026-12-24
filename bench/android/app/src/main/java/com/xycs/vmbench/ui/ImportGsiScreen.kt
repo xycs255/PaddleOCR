@@ -51,7 +51,8 @@ private object GsiUi {
 @Composable
 fun ImportGsiScreen() {
   // 进来时上一次导入好了的是旧的，清掉；正在导入的不动；没成的留着原因（可能是在别的页时失败的）
-  LaunchedEffect(Unit) { if (!engine.importingSys && GsiUi.doneId != null) GsiUi.clear() }
+  // 既没成、也没有原因的，是下载系统时顺带冲掉的：不清就一直停在「正在收尾」
+  LaunchedEffect(Unit) { if (!engine.importingSys && (GsiUi.doneId != null || GsiUi.started && engine.sysError == null)) GsiUi.clear() }
   AppPage(header = { BackHeader("导入 GSI", badge = "Beta") }) {
     item("body") { LiveTick { ImportBody() } }
   }
@@ -137,6 +138,8 @@ private fun ImportBody() {
         PillButton(if (failed) "重新选择" else "选择系统文件", { pickAndImport() }, Modifier.fillMaxWidth(), PillKind.Primary, Ic.Download)
         T("检查完就能用 · 原文件不会被改动", 12, p.text3, modifier = Modifier.padding(top = 10.dp))
       }
+      T("手机上没有文件？", 13, p.text2, modifier = Modifier.padding(start = Dim.TextGutter, top = 28.dp, bottom = 8.dp))
+      DownloadSystemCard()
     }
   }
 }

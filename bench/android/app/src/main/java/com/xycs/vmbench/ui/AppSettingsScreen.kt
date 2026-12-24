@@ -211,6 +211,7 @@ private fun storageTotal(): Long {
   for (c in store.list()) s += VmStore.usedBytes(c.dir)
   s += store.image.usedBytes()
   for (g in store.gsis()) s += VmStore.usedBytes(g.dir)
+  s += GsiDownloads.usedBytes(store)
   s += VmStore.usedBytes(engine.shareDir())
   store.ctx.cacheDir.listFiles()?.filter { !it.name.contains("gfx") }?.forEach { s += VmStore.usedBytes(it) }
   return s

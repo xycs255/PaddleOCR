@@ -159,13 +159,14 @@ public class VmService extends Service {
     boolean vm = e.running() || e.busy, booted = e.booted(), closing = e.running() && e.shuttingDown;
     String title = vm ? "「" + name + "」" + (closing ? "正在关机" : booted ? "运行中" : "开机中")
         : e.downloading ? (e.canPause() ? "正在下载系统" : "正在" + e.dlWhat + "系统镜像") + pct(e.dlDone, e.dlTotal)
+        : e.gsi.active ? "正在" + e.gsi.what + "「" + e.gsi.name() + "」" + pct(e.gsi.done, e.gsi.total)
         : e.importingSys ? "正在导入系统" + pct(e.sysDone, e.sysAll)
         : e.job != null ? "正在" + e.job + pct(e.jobDone, e.jobAll) : "正在收尾";
     Notification.Builder b = builder(x, CH_RUN)
         .setSmallIcon(android.R.drawable.ic_menu_manage)
         .setContentTitle(title)
         .setContentText(vm ? (booted && !closing ? "点这里进入画面" : "点这里回到虚拟手机")
-            : e.downloading && e.dlNote != null ? e.dlNote : e.downloading ? "做完会自动消失，点这里看进度" : "做完会自动消失，点这里回到 App")
+            : e.downloading && e.dlNote != null ? e.dlNote : e.gsi.active && e.gsi.note != null ? e.gsi.note : e.downloading ? "做完会自动消失，点这里看进度" : "做完会自动消失，点这里回到 App")
         .setContentIntent(open(x, booted && !closing))
         .setOnlyAlertOnce(true)
         .setOngoing(true);

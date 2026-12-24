@@ -1734,7 +1734,7 @@ public final class LogDigestTest {
     // vm.bpf_skip=1 但 rc 里找不到
     List<String> f = new ArrayList<>();
     f.add("[   0.0] Kernel command line: mem=3000M vm.bpf_skip=1");
-    f.add("[   5.0] vinit: bpf：vm.bpf_skip=1，但两个 rc 里都没找到「exec_start bpfloader」，没有跳过（init 的写法变了，看上面的日志）");
+    f.add("[   5.0] vinit: bpf：vm.bpf_skip=1，但三个 rc 里都没找到「exec_start bpfloader」，没有跳过（init 的写法变了，看上面的日志）");
     String bf = sec(LogDigest.digest(f, DEVICE, ERR), "bpf 加载");
     ok(bf.contains("没有跳过（init 的写法变了）"), "开着但没跳成：\n" + bf);
     // vm.bpf_skip 没开时 vinit 的那一行

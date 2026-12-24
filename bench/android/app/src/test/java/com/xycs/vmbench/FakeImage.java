@@ -29,6 +29,11 @@ final class FakeImage implements AndroidImage.Net {
   /** 发到这么多以后卡住，直到连接被断开（网络没断但不来数据） */
   int hangAfter = -1;
 
+  /** 同一个假服务器，发别的文件（下载 GSI 的测试） */
+  FakeImage(byte[] body) {
+    zip = body;
+  }
+
   FakeImage(int seed) throws IOException {
     java.util.Random rnd = new java.util.Random(seed);
     int n = AndroidImage.PARTS.length, data = 512;  // super 里从第 512 扇区开始放数据

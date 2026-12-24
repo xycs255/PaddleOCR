@@ -43,6 +43,10 @@ sealed interface Route {
   data class Log(val id: String) : Route
   data class LogFile(val id: String, val path: String) : Route
   data object ImportGsi : Route
+  /** 下载系统：官方 GSI 的清单 */
+  data object DownloadSystem : Route
+  /** 清单里一份系统的说明，id 是 GsiCatalog 的 */
+  data class SystemInfo(val id: String) : Route
   data object ImportBackup : Route
   data object Kernel : Route
   data object Storage : Route

@@ -1,0 +1,62 @@
+Subject: [PATCH] um: tell netbpfload an older kernel version, so Android 17 loads BPF objects without callbacks
+
+From Android 17 on (26Q2), netbpfload loads the "*@funcs.o" variant of its
+objects when uname() says the kernel is newer than 6.6.117. The programs in
+them (set_dscp_ether, and find_accecn_opt from QPR2 on) call BPF callbacks.
+The verifier refuses callbacks in programs that are not JITed, UML has no eBPF
+JIT, and a refused program is critical: init reboots the virtual phone about
+27 s into the boot, over and over. The plain objects lie next to them, do the
+same work and have no callbacks.
+
+So newuname() reports 6.6.100 to a process named netbpfload, and only to it.
+init, netd, KernelSU and the VINTF check keep seeing the real release.
+Android 14 has no netbpfload in the boot path. Android 15 and 16 do, but have
+no "@funcs" objects, and no object of theirs starts or stops between 6.6 and
+this kernel.
+
+Found by reading Google's 17, 17 QPR1 and 17 QPR2 images; not booted yet.
+
+Run-time switch, no rebuild: kernel command line um_bpf_uname=0 (default 1).
+
+diff --git a/kernel/sys.c b/kernel/sys.c
+index df69bd71d..d2f873985 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -1348,6 +1348,29 @@ static int override_release(char __user *release, size_t len)
+ 	return ret;
+ }
+ 
++#if defined(CONFIG_UML) && !defined(CONFIG_BPF_JIT)
++/*
++ * Android 17 netbpfload loads other BPF objects ("*@funcs.o") when uname()
++ * says the kernel is newer than 6.6.117. Their programs use callbacks, which
++ * the verifier refuses without a JIT, and UML has none; init then reboots.
++ * The plain objects next to them do the same work without callbacks.
++ *
++ * So this one process is told an older release. Everybody else, netd and
++ * init included, sees the real one. um_bpf_uname=0 turns it off.
++ */
++static bool um_bpf_uname = true;
++core_param(um_bpf_uname, um_bpf_uname, bool, 0644);
++
++static void um_bpf_release(struct new_utsname *u)
++{
++	if (um_bpf_uname && LINUX_VERSION_CODE > KERNEL_VERSION(6, 6, 117) &&
++	    !strcmp(current->comm, "netbpfload"))
++		strscpy_pad(u->release, "6.6.100", sizeof(u->release));
++}
++#else
++static inline void um_bpf_release(struct new_utsname *u) { }
++#endif
++
+ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
+ {
+ 	struct new_utsname tmp;
+@@ -1355,6 +1378,7 @@ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
+ 	down_read(&uts_sem);
+ 	memcpy(&tmp, utsname(), sizeof(tmp));
+ 	up_read(&uts_sem);
++	um_bpf_release(&tmp);
+ 	if (copy_to_user(name, &tmp, sizeof(tmp)))
+ 		return -EFAULT;
+ 

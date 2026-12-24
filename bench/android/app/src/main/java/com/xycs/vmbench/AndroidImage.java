@@ -8,16 +8,12 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Locale;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -37,9 +33,7 @@ public final class AndroidImage {
   static final String[] PARTS = {"system", "vendor", "product", "system_ext", "system_dlkm"};
   private static final String VERSION = "android-34-r04";
 
-  interface Progress {
-    void step(String what, long done, long total);
-  }
+  interface Progress extends Downloader.Progress {}
 
   /** 正在用的镜像。换新的时先在旁边的 {@link #fresh} 里下好、拆好，再整个目录改名换上：中途断网、被杀，旧的一直能用 */
   final File dir;
@@ -51,7 +45,7 @@ public final class AndroidImage {
   // 测试里换成小文件和假网络
   long zipSize = ZIP_SIZE;
   String zipSha1 = ZIP_SHA1;
-  Net net = AndroidImage::http;
+  Net net = from -> Downloader.http(URL, from);
 
   AndroidImage(File dir) {
     this.dir = dir;
@@ -140,9 +134,9 @@ public final class AndroidImage {
     if (pending()) return;
     if (!fresh.isDirectory() && !fresh.mkdirs()) throw new IOException("建不了目录 " + fresh);
     File zip = zip();
-    DownloadRetry.run(() -> download(zip, pr), env);
+    DownloadRetry.run(() -> dl.fetch(zip, zipSize, net, pr), env);
     pr.step("校验", 0, zipSize);
-    String sha = sha1(zip, pr);
+    String sha = dl.digest(zip, "SHA-1", zipSize, pr);
     if (!sha.equals(zipSha1)) {
       if (!zip.delete()) zip.deleteOnExit();
       throw new IOException("下载的文件不完整或被改过（校验对不上），已经删掉，请重新下载");
@@ -158,17 +152,12 @@ public final class AndroidImage {
 
   /** 「暂停」/「取消」：下载、校验、拆包的循环看到就停（已下的部分留着，下次接着下） */
   static volatile boolean pause;
-  private volatile Conn conn;
+  private final Downloader dl = new Downloader(() -> pause);
 
-  /** 停下来。网络卡住时读会一直等到超时，所以把连接也断掉（断开可能要收发数据，不能在界面线程做） */
+  /** 停下来 */
   void stop() {
     pause = true;
-    Conn c = conn;
-    if (c != null) new Thread(c::close, "download-stop").start();
-  }
-
-  private static void checkStop() throws IOException {
-    if (pause) throw new DownloadRetry.Stopped();
+    dl.disconnect();
   }
 
   /** 已经下了多少（暂停后显示用） */
@@ -181,144 +170,10 @@ public final class AndroidImage {
     VmStore.deleteTree(fresh);
   }
 
-  /** 一次下载连接 */
-  interface Conn {
-    int code() throws IOException;
+  // 下载本身在 Downloader（和 GSI 共用）；这两个名字留着给测试里的假网络用
+  interface Conn extends Downloader.Conn {}
 
-    /** 这次会收到多少字节；不知道是 -1 */
-    long length();
-
-    InputStream in() throws IOException;
-
-    void close();
-  }
-
-  interface Net {
-    /** 从第 from 个字节开始下（0 = 从头） */
-    Conn open(long from) throws IOException;
-  }
-
-  private static Conn http(long from) throws IOException {
-    HttpURLConnection c = (HttpURLConnection) new URL(URL).openConnection();
-    c.setConnectTimeout(20000);
-    c.setReadTimeout(60000);
-    if (from > 0) c.setRequestProperty("Range", "bytes=" + from + "-");
-    return new Conn() {
-      @Override
-      public int code() throws IOException {
-        return c.getResponseCode();
-      }
-
-      @Override
-      public long length() {
-        try {
-          return Long.parseLong(c.getHeaderField("Content-Length"));  // getContentLengthLong 是 API 24
-        } catch (RuntimeException e) {
-          return -1;
-        }
-      }
-
-      @Override
-      public InputStream in() throws IOException {
-        return c.getInputStream();
-      }
-
-      @Override
-      public void close() {
-        c.disconnect();
-      }
-    };
-  }
-
-  private void download(File zip, Progress pr) throws IOException {
-    checkStop();
-    long have = zip.length();
-    if (have == zipSize) return;
-    if (have > zipSize) {
-      zip.delete();
-      have = 0;
-    }
-    Conn c = null;
-    try {
-      InputStream in;
-      boolean append;
-      try {
-        c = net.open(have);
-        conn = c;
-        int code = c.code();
-        if (code == 408 || code == 429 || code >= 500) throw new DownloadRetry.NetError("下载服务器现在忙（HTTP " + code + "）", null);
-        if (code != 200 && code != 206) throw new Refused("下载服务器不给这个文件（HTTP " + code + "）");
-        append = code == 206;
-        // 公共 Wi-Fi 的登录页也是 200：长度对不上就别把已经下好的部分冲掉
-        long len = c.length();
-        if (len >= 0 && len != (append ? zipSize - have : zipSize)) throw new Refused("网络返回的不是系统镜像，公共 Wi-Fi 可能要先登录");
-        in = new BufferedInputStream(c.in(), 1 << 16);
-      } catch (Refused | DownloadRetry.NetError e) {
-        throw e;
-      } catch (IOException e) {
-        throw netError(e);
-      }
-      if (!append) have = 0;
-      pr.step("下载", have, zipSize);
-      try (FileOutputStream out = new FileOutputStream(zip, append)) {
-        byte[] buf = new byte[1 << 16];
-        long last = have;
-        while (true) {
-          int n;
-          try {
-            n = in.read(buf);
-          } catch (IOException e) {
-            throw netError(e);
-          }
-          if (n <= 0) break;
-          checkStop();
-          out.write(buf, 0, n);  // 这里出错是手机空间的事，不重试
-          have += n;
-          if (have - last > (1 << 20)) {
-            pr.step("下载", have, zipSize);
-            last = have;
-          }
-        }
-      }
-    } finally {
-      conn = null;
-      if (c != null) c.close();
-    }
-    if (have < zipSize) throw new DownloadRetry.NetError("网络断了", null);
-    pr.step("下载", have, zipSize);
-  }
-
-  /** 服务器明确拒绝：重试没用 */
-  private static final class Refused extends IOException {
-    Refused(String m) {
-      super(m);
-    }
-  }
-
-  private static IOException netError(IOException e) {
-    return pause ? new DownloadRetry.Stopped() : new DownloadRetry.NetError("网络断了（" + e.getMessage() + "）", e);
-  }
-
-  private String sha1(File f, Progress pr) throws Exception {
-    MessageDigest md = MessageDigest.getInstance("SHA-1");
-    try (InputStream in = new FileInputStream(f)) {
-      byte[] buf = new byte[1 << 20];
-      int n;
-      long done = 0, last = 0;
-      while ((n = in.read(buf)) > 0) {
-        checkStop();
-        md.update(buf, 0, n);
-        done += n;
-        if (done - last > (32 << 20)) {
-          pr.step("校验", done, zipSize);
-          last = done;
-        }
-      }
-    }
-    StringBuilder sb = new StringBuilder();
-    for (byte b : md.digest()) sb.append(String.format(Locale.ROOT, "%02x", b));
-    return sb.toString();
-  }
+  interface Net extends Downloader.Net {}
 
   // ---- 边解压边拆 super ----
 
@@ -458,7 +313,7 @@ public final class AndroidImage {
         f.seek(x.dst);
         long left = x.len;
         while (left > 0) {
-          checkStop();
+          dl.checkStop();
           int r = c.in.read(buf, 0, (int) Math.min(buf.length, left));
           if (r < 0) throw new EOFException("镜像提前结束");
           f.write(buf, 0, r);

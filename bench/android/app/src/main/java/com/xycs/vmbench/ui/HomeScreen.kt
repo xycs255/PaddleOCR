@@ -79,6 +79,7 @@ private fun HomeTop() {
   val run = homeRunning()
   Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
     JobCard()  // 复制、备份这类活在做：从通知点回来能看到进度、能取消
+    GsiNowCard { AppState.go(Route.DownloadSystem) }  // 正在下的 / 刚下好的 GSI
     // 系统镜像在下载 / 暂停：进度、暂停 / 继续；点卡片去下载页。没做完的创建：下好了就给「继续创建」
     val creating = Setup.pending && (Setup.vmId != "" || e.job == null)  // 正在建 / 复制时不用提醒
     if (creating && store.image.ready() && e.job == null) HomeResume()

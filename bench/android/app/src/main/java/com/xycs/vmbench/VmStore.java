@@ -542,6 +542,7 @@ public final class VmStore {
     deleteTree(root);
     image.deleteAll();
     deleteTree(gsiRoot);
+    deleteTree(new File(ctx.getFilesDir(), GsiDownloads.DIR));
     vms.clear();
   }
 

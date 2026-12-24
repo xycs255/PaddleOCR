@@ -99,7 +99,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
         AppState.autoEnterOnce = null
         engine.start(c)
       }
-      store.list().isEmpty() && !engine.running() && !Setup.pending && !engine.downloading -> AppState.reset(Route.Welcome)
+      store.list().isEmpty() && !engine.running() && !Setup.pending && !engine.downloading && engine.gsi.entry == null -> AppState.reset(Route.Welcome)
       engine.running() && engine.current != null -> AppState.reset(Route.Detail(engine.current.id))
       else -> store.autoBootVm()?.let { c ->
         if (engine.takeGpuHold(c)) {  // 手机可能刚因为它重启过：别一打开 App 又来一次

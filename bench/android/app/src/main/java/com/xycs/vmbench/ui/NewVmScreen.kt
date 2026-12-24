@@ -140,6 +140,7 @@ private fun SystemSection() {
         }
         // 复制已有的一台（开着的不能复制：灰着，写明原因）
         for (v in store.list()) CloneChoice(v)
+        DownloadSystemCard()
         ImportGsiCard(gsis.isEmpty())
         ImportBackupCard()
       }

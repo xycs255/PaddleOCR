@@ -72,7 +72,7 @@ public final class RealEngineFacade implements EngineFacade {
     b.ksuBusy = e.ksuBusy;
     b.importing = e.importing;
     b.importingSys = e.importingSys;
-    b.downloading = e.downloading;
+    b.downloading = e.downloading || e.gsi.active;
     b.perfPlan = e.perfPlanActive();
     b.stage = e.stage;
     b.level = e.level;

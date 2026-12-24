@@ -158,7 +158,11 @@ public final class VmEngine {
   public volatile long sysDone, sysAll;
   /** 上次导入没成的原因（中文）；留到下次开始导入，页面一直能看到 */
   public volatile String sysError;
-  private volatile SystemImport sysSlot;
+  volatile SystemImport sysSlot;
+  /** 下载好的系统正在导入（{@link #claimImport}）：后台活先别开始 */
+  private boolean gsiImport;
+  /** 下载 GSI */
+  public final GsiDownloads gsi;
   // 复制 / 修补等后台活：同时只有一件（runJob）。jobAll > 0 时有进度；jobCancel 由做事的代码在循环里看
   public volatile String job;
   public volatile long jobDone, jobAll;
@@ -390,6 +394,7 @@ public final class VmEngine {
     dlDone = store.image.downloaded();
     dlTotal = AndroidImage.ZIP_SIZE;
     if (dlDone > 0) dlError = DownloadRetry.PAUSED;  // 上次下到一半 App 没了：当成暂停，别一打开就自己用流量接着下
+    gsi = new GsiDownloads(this);
   }
 
   public void addListener(Listener l) {
@@ -402,7 +407,7 @@ public final class VmEngine {
 
   private volatile boolean changePosted;
 
-  private void changed() {
+  void changed() {
     if (changePosted) return;
     changePosted = true;
     ui.postDelayed(() -> {
@@ -441,7 +446,7 @@ public final class VmEngine {
 
   /** 有活要在后台接着做：前台服务和通知看它（虚拟机开着、下载、导入系统、复制 / 备份……） */
   public boolean working() {
-    return running() || busy || downloading || importingSys || job != null;
+    return running() || busy || downloading || importingSys || job != null || gsi.active;
   }
 
   /**
@@ -1053,7 +1058,7 @@ public final class VmEngine {
       if (dlError == null) dlOkSeq++;
       return;
     }
-    String why = imageSpace(imageFree(), store.image.downloaded());
+    String why = gsi.active ? "正在下载「" + gsi.name() + "」，等它下完或者先暂停它" : imageSpace(imageFree(), store.image.downloaded());
     if (why != null) {
       dlError = why;
       changed();
@@ -1208,6 +1213,10 @@ public final class VmEngine {
       toast("GPU 探路在跑，等它做完再导入");
       return;
     }
+    if (gsi.active) {  // 都要占好几 GB，空间是各算各的
+      toast("正在下载「" + gsi.name() + "」，等它做完或者先暂停它");
+      return;
+    }
     String name = displayName(uri);
     long size = -1;
     try (android.database.Cursor c = ctx.getContentResolver().query(uri,
@@ -1271,6 +1280,28 @@ public final class VmEngine {
     }, "import-system").start();
   }
 
+  /**
+   * 下载好的系统要导入了：和后台活、别的导入错开。占到了返回 null（之后要 {@link #releaseImport}），没占到返回正在做的那件。
+   * 哪个线程调都行。
+   */
+  synchronized String claimImport(String name) {
+    if (job != null) return job;
+    if (importingSys) return "导入系统";
+    if (GpuProbe.busy()) return "GPU 探路";
+    gsiImport = true;  // sysError 不动：那是手动导入的，下载的错误在 GsiDownloads.error
+    sysWhat = "导入 " + name;
+    sysDone = 0;
+    sysAll = 0;
+    importingSys = true;
+    return null;
+  }
+
+  synchronized void releaseImport() {
+    gsiImport = false;
+    sysSlot = null;
+    importingSys = false;
+  }
+
   /** 取消正在做的导入（读到下一块时停，删掉没做完的这份） */
   public void cancelImport() {
     SystemImport s = sysSlot;
@@ -1313,7 +1344,7 @@ public final class VmEngine {
   public boolean runJob(String what, boolean cancelable, Job j, Runnable done, Failed failed) {
     String other;
     synchronized (this) {
-      other = job;
+      other = job == null && gsiImport ? "导入系统" : job;
       if (other == null) {
         jobDone = 0;
         jobAll = 0;
@@ -1380,7 +1411,7 @@ public final class VmEngine {
   }
 
   /** 下载、导入、复制时息屏也别让 CPU 睡（带超时，进程死了系统会放）；拿不到返回 null */
-  private android.os.PowerManager.WakeLock workLock(long ms) {
+  android.os.PowerManager.WakeLock workLock(long ms) {
     try {
       android.os.PowerManager.WakeLock w = ctx.getSystemService(android.os.PowerManager.class)
           .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "vmbench:work");
@@ -1392,7 +1423,7 @@ public final class VmEngine {
     }
   }
 
-  private static void unlock(android.os.PowerManager.WakeLock w) {
+  static void unlock(android.os.PowerManager.WakeLock w) {
     try {
       if (w != null && w.isHeld()) w.release();
     } catch (Exception ignored) {

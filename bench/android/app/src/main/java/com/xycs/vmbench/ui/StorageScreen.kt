@@ -83,7 +83,7 @@ private fun loadStorage(): StoreData {
   val gsis = store.gsis()
   val cache = VmStore.usedBytes(engine.shareDir()) +
     (store.ctx.cacheDir.listFiles()?.filter { !it.name.contains("gfx") }?.sumOf { VmStore.usedBytes(it) } ?: 0L)
-  return StoreData(rows, store.image.usedBytes(), gsis.sumOf { VmStore.usedBytes(it.dir) }, gsis.map { it.title() }, cache, store.freeBytes())
+  return StoreData(rows, store.image.usedBytes(), gsis.sumOf { VmStore.usedBytes(it.dir) } + GsiDownloads.usedBytes(store), gsis.map { it.title() }, cache, store.freeBytes())
 }
 
 @Composable
@@ -322,7 +322,7 @@ private fun cleanCache(done: () -> Unit) {
 private fun confirmDeleteAll(busy: Boolean) {
   val why = when {
     engine.running() -> "先关机再删除全部数据"
-    engine.downloading -> "正在下载，等下载停了再删"
+    engine.downloading || engine.gsi.active -> "正在下载，等下载停了再删"
     engine.importingSys -> "正在导入系统，等导入完再删"
     engine.busy -> "正在准备开机，稍后再删"
     engine.job != null -> engine.job + "，等它做完再删"
@@ -348,6 +348,7 @@ private fun confirmDeleteAll(busy: Boolean) {
           if (ok) {
             Setup.clearPending()
             engine.cancelDownload()  // 把「已下 N MB」清掉
+            engine.gsi.forget()
             AppState.reset(Route.Welcome)
           } else AppState.host.toast("没删干净，可以再试一次")
           deletingAll = false

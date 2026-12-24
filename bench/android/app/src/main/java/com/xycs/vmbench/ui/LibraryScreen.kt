@@ -33,7 +33,7 @@ import kotlinx.coroutines.withContext
 // 系统库（样稿 S17，导航页）：内置的 Android 14 原版 + 导入的各个 GSI + 内核入口。
 // 大小、导入的列表都在后台线程算（目录要走一遍），算好之前先显示「—」；随引擎变的（下载进度、在用台数）放在 LiveTick 里。
 
-private class GsiEntry(val id: String, val title: String, val info: String, val bytes: Long, val users: Int, val snaps: Int)
+internal class GsiEntry(val id: String, val title: String, val info: String, val bytes: Long, val users: Int, val snaps: Int)
 
 private class LibData(val imageBytes: Long, val gsis: List<GsiEntry>)
 
@@ -71,7 +71,7 @@ private fun LibraryBody() {
   val argCount = remember { engine.extraArgs().split(Regex("\\s+")).count { it.isNotEmpty() } }
   Column(Modifier.fillMaxWidth()) { LiveTick {
     val ready = store.image.ready()
-    val data by produceState<LibData?>(null, rev, engine.downloading, engine.importingSys, ready) {
+    val data by produceState<LibData?>(null, rev, engine.downloading, engine.importingSys, engine.gsi.doneId, ready) {
       value = withContext(Dispatchers.IO) { loadLib() }
     }
     val d = data
@@ -85,6 +85,7 @@ private fun LibraryBody() {
         AppState.choose(g.title, listOf("删除"), -1) { confirmDeleteGsi(g) { rev++ } }
       }
     }
+    DownloadSystemCard(Modifier.padding(top = 10.dp))
     // 导入 GSI（Beta）：正在导入时换成进度提示，点进去看
     DashedCard(onClick = {
       GsiImportFlow.onDone = null
@@ -233,7 +234,7 @@ private fun StatusStat(label: String, text: String, tone: Tone, modifier: Modifi
 }
 
 /** 删除导入的系统：开着虚拟机时不让删；有几台在用要说清楚（删了它们就开不了机）。在用台数用列表里已经算好的，查找和删文件都在后台做 */
-private fun confirmDeleteGsi(entry: GsiEntry, done: () -> Unit) {
+internal fun confirmDeleteGsi(entry: GsiEntry, done: () -> Unit) {
   val id = entry.id
   val title = entry.title
   fun refuse(): Boolean {
@@ -257,6 +258,7 @@ private fun confirmDeleteGsi(entry: GsiEntry, done: () -> Unit) {
       store.deleteGsi(id)
       store.relinkGsis()  // 同一个系统导入过两份的，直接改用另一份
       android.os.Handler(android.os.Looper.getMainLooper()).post {
+        if (engine.gsi.doneId == id) engine.gsi.clearDone()
         AppState.refresh()
         done()
       }
@@ -266,7 +268,7 @@ private fun confirmDeleteGsi(entry: GsiEntry, done: () -> Unit) {
 
 /** 重新下载系统镜像（系统库的更多操作、存储页都从这里进）：进「准备」页重新下，新的全好了才换掉现在的。bytes = 现在占的大小 */
 internal fun redownloadImageConfirm(bytes: Long) {
-  if (engine.downloading) {
+  if (engine.downloading || engine.gsi.active) {
     AppState.host.toast("正在下载，等一下")
     return
   }

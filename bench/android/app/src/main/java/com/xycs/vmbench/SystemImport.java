@@ -41,6 +41,8 @@ final class SystemImport {
   final File dir;
   /** 用户点了取消：下一次读文件时抛 {@link GuestShell.Cancelled} */
   volatile boolean cancel;
+  /** 从哪来的（下载的系统：谁发布的、哪个构建），写在说明的括号里；手动导入的是空的 */
+  String origin = "";
 
   SystemImport(File dir) {
     this.dir = dir;
@@ -131,7 +133,8 @@ final class SystemImport {
     File[] old = dir.listFiles();
     if (old != null) for (File f : old) if (!f.equals(tmp)) f.delete();
     if (!tmp.renameTo(system())) throw new IOException("改不了名 " + tmp);
-    String line = String.format(Locale.ROOT, "%s（%s，%.0f MB）", name, fs, system().length() / 1048576.0);
+    String line = String.format(Locale.ROOT, "%s（%s，%.0f MB%s）", name, fs, system().length() / 1048576.0,
+        origin.isEmpty() ? "" : "，" + origin);
     try (FileOutputStream o = new FileOutputStream(new File(dir, "INFO"))) {
       o.write(line.getBytes(StandardCharsets.UTF_8));
     }
