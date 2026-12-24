@@ -182,6 +182,8 @@ App 侧：vmperf 在 `fork_exit_wait` / `fork_exec_wait` 前后读 `/proc/umlsta
 App：开发者选项两个**分开**的开关：「fork 实验：spawn 自旋」= 补 `cohost_spawn_spin=2000`，「fork 实验：spawner 绑大核」= 补 `cohost_spawn_cpus=-1`（`RunMode.injectKnobs`，附加内核参数里写了同 key 的优先，写 `=0` 就是关；日志里有「fork 实验开关：…」一行）。默认都关。分开是因为 spawner 钉到大核后，请求方线程也常在大核上，自旋会和它抢同一个核（审查 R2），先各量各的。
 
 ### 7.3 补丁 0077：`um_tlb_batch=1` 把连续物理页合成一次宿主 mmap（默认关）
+（v128 起有三处变了，见 [cohost.md](cohost.md) 第 15 节：连续的卸载也合成一次 `munmap`（0082）；同步失败时标记保留、整个进程的映射卸掉重来，不再是只清第一页（0086）；下面「没做的两项」里的第一项做了。都没在设备上跑过。）
+
 `update_pte_range()` 现在每个 PTE 一次 `mmap()`。`um_tlb_batch=1` 时，在**同址用户 mm**（不是 `init_mm`，不是经典 mm）里，一段最多 32 个 PTE：都是 needsync、都 present、物理页依次相邻、宿主保护位相同，就用**一次** mmap 映射整段（同一个 fd，`offset + n 页`），
 然后仍然**逐个** PTE 用 cmpxchg 按各自的快照清标记。计数在 `tlb_mmaps … batched B saved S`。
 
@@ -195,7 +197,7 @@ App：开发者选项两个**分开**的开关：「fork 实验：spawn 自旋�
 App：开发者选项「fork 实验：宿主 mmap 批量」（`um_tlb_batch=1`，开之前有确认框，说明没在手机上验证过）。默认关。
 
 **没做的两项（读代码后的结论，不是疏忽）**：
-- 「新 borrower 同步时跳过 `!young` 的 PTE」（fork.md 的 D 项，最大的白功）：`!young` 的页现在被映射成没有访问权限，碰到时 SIGSEGV 的 `si_code` 是 `SEGV_ACCERR`；不映射就变成 `SEGV_MAPERR`。
+- （**v128 已做**：`cohost_lazy=1`，补丁 0082，默认关。子进程起步时什么都不映射，同步遇到 `!young` 的页卸掉）「新 borrower 同步时跳过 `!young` 的 PTE」（fork.md 的 D 项，最大的白功）：`!young` 的页现在被映射成没有访问权限，碰到时 SIGSEGV 的 `si_code` 是 `SEGV_ACCERR`；不映射就变成 `SEGV_MAPERR`。
   同址的 fault 路径对两者是否一视同仁、以及宿主那段地址在同步时是否一定是干净的（刚 `munmap(NULL, guest_range_top)` 之后才成立），我没有读完所有调用点，不能证明，所以不做。7.1 的 `tlb_mmaps old` 会告诉你这笔白功有多大，值不值得去证明。
 - 「父进程写保护改用一次 `mprotect`」：需要按 VMA 而不是按 PTE 知道哪些页只改权限，而同步是按 PTE 标记走的；改它要动标记的语义，风险大于收益。
 
@@ -209,7 +211,7 @@ App：开发者选项「fork 实验：宿主 mmap 批量」（`um_tlb_batch=1`�
 `VMAP_STACK=0` 时 KSU/KP 模块输出到 `android/.work/ksu-<flavor>-novmap/`，不会覆盖默认的 `ksu-<flavor>/`（第一次试编时曾覆盖过，已改并用默认构建重新生成）。编译结果记录在 v121/fork.md：默认与 novmap 两个配置都是打完 0001–0077 后 0 个新警告，`check-module-reloc.sh` PASS。
 
 ### 7.5 没做：模板 borrower / 进程池
-设计和风险写在 `android/docs/cohost-fork-pool.md`，这一轮不实现。
+设计和风险写在 `android/docs/cohost-fork-pool.md`，这一轮不实现。（v128：模板做了，补丁 0083 `cohost_tmpl=1`，默认关、没在设备上跑过；进程池仍没做。）
 
 ### 7.6 检查结果（原样记录在 v121/fork.md）与手机上才能验证的点
 1. 先用默认（所有开关关）开一次机、跑 M0，看摘要里的「同址 fork 拆分」：`clone` / `wake` / `ack` / `child` / `sync` 各占多少，`kproc vmas` 是多少。这一步决定后面该试哪个开关（7.1 的决策表）。

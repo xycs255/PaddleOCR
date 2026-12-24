@@ -39,7 +39,7 @@
 按价值排序。「已核」指本会话读过原页；其余为调研文件摘要，动手前要自己读源码和许可。
 
 1. **同机 A/B 基线：`zalexdev/linux-um-arm64`（GPL-2.0，已核）。** 我们的内核本来就是 GPL-2.0，补丁可以对照甚至合并。具体可看的坑（已核）：无 `PTRACE_SYSEMU` 宿主的回退路径、16K 页下 rss-counter `BUG`、vDSO 时间「写了没合并」、无 cpuset（UML 单处理器）。对应我们 C0/C1 清单里的同类项。
-2. **SIGSYS / seccomp 作为兜底、svc 改写作为快路径：nommu UML + zpoline（GPL-2.0 内核补丁；zpoline 本体许可未核实）与 lazypoline（许可未核实）。** zpoline 是 x86_64 专用，我们要做的是 arm64 的 `svc` 改写，思路已在 native-parity.md §2.2。借的是蹦床页设计与「改写后的失败回退」，不是代码。
+2. **SIGSYS / seccomp 作为兜底、svc 改写作为快路径：nommu UML + zpoline（GPL-2.0 内核补丁；zpoline 本体许可未核实）与 lazypoline（许可未核实）。** zpoline 是 x86_64 专用，我们要做的是 arm64 的 `svc` 改写，思路已在 native-parity.md §2.2（v128 已写成补丁 0081，默认关，没在设备上跑过）。借的是蹦床页设计与「改写后的失败回退」，不是代码。
 3. **Starnix restricted mode（RFC-0261，许可凭记忆为 BSD 风格，未核实，且 fuchsia.dev 本会话打不开）：** 同进程内「私有下半地址空间 + 共享上半」「syscall / 异常时切回内核」「kick」。与 cohost.md 同构，用来对照信号、跨线程 kick、地址空间切分的设计。只借设计，不借代码。
 4. **gVisor systrap（Apache-2.0，已核）：** 桩进程交接、共享上下文页、futex 唤醒链。对应我们 syscall 路径里 52 µs 除交接外的 50 µs 排查（任务 #67）。只读设计，Apache-2.0 允许借代码，但语言是 Go，实际只能借思路。
 5. **Linaro 的 TCG 调参（QEMU GPL-2.0，原文未读，摘要）：** `pauth=off`、`thread=multi`、`-cpu max`、4 vCPU。仅在做 TCG 兜底时用。
@@ -73,7 +73,7 @@ QEMU TCG 兜底不建议现在做原型：没有手机上的数据，值得做�
 
 1. **在 untrusted_app 里拿到硬件虚拟化**：没有 `/dev/kvm`；骁龙 8 Elite 固件只放行受保护 VM，受保护 VM 只接受系统签名内核（已复核的证据来自一加 15 与红魔 9 Pro+，不是 PJZ110 本机）。受保护 VM + 自带内核（polygraphene）需要 root 和解锁，且 virtio-gpu 不工作（已读调研原页）。
 2. **用宿主内核的 binder、namespace、cgroup 来跑客户机 Android**：untrusted_app 里拿不到，不能做 redroid / Waydroid。
-3. **同时拿到「真 Linux 内核语义」和「原生速度」**：UML 的 syscall 必须经过内核入口，cohost 把代价压到进程内交接，但不可能回到 1.0x；要等到 svc 改写 + 内联快路径才有机会，仍是倍数级而不是原生。
+3. **同时拿到「真 Linux 内核语义」和「原生速度」**：UML 的 syscall 必须经过内核入口，cohost 把代价压到进程内交接，但不可能回到 1.0x；要等到 svc 改写（v128 写了，默认关，没实测）+ 内联快路径才有机会，仍是倍数级而不是原生。
 4. **VirtualApp 式拿到 Android 14/15/16 版本维度、客户机 SELinux、eBPF、KSU**：没有内核，物理上不存在。
 5. **gVisor / Starnix / LKL 起 Android init**：缺必要的内核接口，或运行前提不满足。
 6. **在本机直接调用真实 Adreno 驱动做客户机 GPU**：只能 gfxstream（API 转发）或 kgsl 转发；Winlator 说明应用能打开 `/dev/kgsl-3d0` 跑 Turnip（调研记录，我没有独立验证）。

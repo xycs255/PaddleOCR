@@ -593,6 +593,8 @@ The host-side probe sums VmPTE, RssShmem, Threads, maps-line count and fd count 
 
 Each boot is classified ok, WRONG, FAIL or HANG. The failure patterns are widened beyond cohost-stress.sh:30: 'WARNING:', 'cohost: lost', 'died:', 'blocked for more than', 'soft lockup', 'rcu.*stall', InitFatalReboot, 'to user space (', and the watchdog dump.
 
+Correction (v128): c3-patterns.txt had 'WARNING: CPU' until then, which this kernel never prints (it says 'WARNING: file:line at symbol, CPU#n: comm/pid'), and 'rcu.*detected stall' missed 'detected expedited stalls'. So c3-run.sh and cohost-stress.sh could not see a kernel WARNING in any run recorded in this file: where a result says 'No WARNING line', the scripts' verdict is no evidence for it. The patterns are fixed; no boot has been repeated with them.
+
 Each run is compared with a stored classic run of the same kernel (by md5), ncpus and 'kimage=shared cohost_layout=1 cohost=off'. Pass means:
 - the same init.svc states
 - the same crash-process set
@@ -1483,8 +1485,8 @@ After that, in the cloud: the overnight long stress run deferred by cohost.md:28
 
 - Co-hosted to classic at exec (the other half of entry#2). A one-way classic-to-co-hosted switch, plus inheritance through fork, is enough for a per-process rollout. Widening the list step by step already shows which step breaks. The reverse direction needs an 'abandon home' flow in os_cohost_switch.
 - Real vfork, where the child shares the parent's borrower until exec (the rest of syscalls#2, and entry#10). 0058 fixes the seccomp/ptrace ordering. bionic posix_spawn reports exec errors through the exit status, which is correct under fork semantics; the ENOENT item in 0058 checks this. The remaining cost is performance: a full mm sync per vfork. Revisit if R3-R5 show a failing posix_spawn, system() or popen caller, or a measurable boot cost.
-- Spawner pool, waiting for the spawn ack with IRQs on, and lazy per-fault mm sync for fork children (entry#9, entry#10, minor, performance only). 0044 records spawn waits, so prioritise after C3 from R4/R5 data. cohost.md section 12 says to do C3 first and optimise afterwards.
-- Fixes for host page tables, inherited vmalloc VMAs and VMA count per borrower (memory#4, memory#5, syscalls#12, all unknown). T2 and 0060 measure them first. Fix only on ENOMEM, a high VmPTE sum or slow forks, by coalescing physmem maps or using a small template borrower.
+- Spawner pool, waiting for the spawn ack with IRQs on, and lazy per-fault mm sync for fork children (entry#9, entry#10, minor, performance only). The lazy sync exists since v128: cohost_lazy=1 (0082), off by default, not run on any device; the pool and the ack wait are not done. 0044 records spawn waits, so prioritise after C3 from R4/R5 data. cohost.md section 12 says to do C3 first and optimise afterwards.
+- Fixes for host page tables, inherited vmalloc VMAs and VMA count per borrower (memory#4, memory#5, syscalls#12, all unknown). T2 and 0060 measure them first. Fix only on ENOMEM, a high VmPTE sum or slow forks, by coalescing physmem maps or using a small template borrower. The template exists since v128: cohost_tmpl=1 (0083), off by default, not run on any device. A host mapping that fails at vm.max_map_count no longer leaves half a sync behind (0085): the mm is unmapped and mapped again on demand.
 - A boot-reserved entry-stack pool (plan B's 0055). It takes about mem/32 from the guest up front. 0059's retry, canary and accounting come first. Add the pool only if R4 shows order-4 failures.
 - A dedicated I/O host thread for SIGIO (cohost.md section 3). 0055's forward to CPU 0's holder is the minimal fix. Revisit if the R3/R4 latency counter stays high.
 - PAC keys (syscalls#8, minor). This works because every borrower descends from the kernel process without exec. Document that invariant. Call PR_PAC_SET_ENABLED_KEYS only if a pac-ret fork test fails on the phone in R5.
