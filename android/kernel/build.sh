@@ -80,16 +80,21 @@ kmake olddefconfig >/dev/null
 # 少了它，kmalloc_nolock() 每次都返回空，Android 17 的 netd 开机自检过不去，5 秒重启一次（补丁 0119）
 grep -qx CONFIG_HAVE_ALIGNED_STRUCT_PAGE=y "$B/.config" || { echo "缺 CONFIG_HAVE_ALIGNED_STRUCT_PAGE" >&2; exit 1; }
 
-# 片段里要的选项，olddefconfig 之后还在不在（依赖不满足会被悄悄丢掉）
+# 片段里要的选项，olddefconfig 之后还在不在（依赖不满足会被悄悄丢掉）。少了就停：安卓少一样能力，往往要到手机上开机才看得出来。
+# 已知在 UML 上没有的五个：调度的 uclamp、rseq 要体系结构支持；perf 和跟踪类 BPF 只影响耗电、CPU、GPU 统计，不影响开机
+KNOWN_OFF=" CONFIG_UCLAMP_TASK=y CONFIG_UCLAMP_TASK_GROUP=y CONFIG_RSEQ=y CONFIG_PERF_EVENTS=y CONFIG_BPF_EVENTS=y "
 missing=0
 if [ "${VMAP_STACK:-1}" = 0 ] && ! grep -qx '# CONFIG_VMAP_STACK is not set' "$B/.config"; then
   echo "未生效：# CONFIG_VMAP_STACK is not set"; missing=1
 fi
 while IFS= read -r line; do
   case "$line" in CONFIG_*=*) ;; *) continue ;; esac
-  grep -qxF "$line" "$B/.config" || { echo "未生效：$line"; missing=1; }
+  grep -qxF "$line" "$B/.config" || case "$KNOWN_OFF" in
+    *" $line "*) echo "没有（已知）：$line" ;;
+    *) echo "未生效：$line"; missing=1 ;;
+  esac
 done < <(cat $frags)
-[ $missing = 0 ] || echo "（以上选项在 UML 上不可用或依赖不满足，见 android.config 注释）"
+[ $missing = 0 ] || { echo "以上选项被 olddefconfig 丢掉了：依赖不满足，或者内核里没有。补上依赖，或者写进 KNOWN_OFF 并说明原因" >&2; exit 1; }
 
 kmake -j"$(nproc)"
 "$strip" -o "$OUT/linux-android-$flavor$sfx" "$B/linux"

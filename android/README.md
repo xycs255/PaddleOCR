@@ -903,6 +903,16 @@ v123 备用机日志（2026-12-16，安全模式，8 核）：`zygote64` 的「J
 - 想单独看自检：附加内核参数写 `vm.cohost_selftest=/cohost-hello,icache`，日志里应有 `cohost-hello: icache: all ok` 和 `selftest exit 42`，第一行还会打印 `CTR_EL0`（IDC / DIC）；
 - 主力机也开一次机，确认照常。
 
+### v139：Android 16、17 各再去掉一处开不了机的原因（没在手机上试过）
+
+v138 之后把 15、16、17 的镜像从 init 到桌面又读了一遍，16、17 各有一处一定会挡住开机。都是读镜像和反汇编得出的，没有开机日志。
+
+- **16（补丁 0121）**：16 的 `libcutils` 用 memfd 做共享内存之前，会先问 `ioctl(ASHMEM_GET_SIZE)`，答不出就去开 `/dev/ashmem`，主线内核没有这个设备；`SystemServer.run()` 一开头就要建共享内存，于是 system_server 每次都起不来。现在内核让 memfd 回答 ashmem 的那几个请求（大小、名字、权限、pin），别的文件照旧答 ENOTTY。QPR0、QPR1、QPR2 三份镜像都是这样。测试：`bench/uml/tests/ashmem/check-ashmem.sh`。
+- **17（vinit 的 `libui_patch()`）**：17 的 `libui` 看到系统版本大于 35 就不认 gralloc 2、3，直接断言「gralloc-mapper is missing」；我们的 vendor 是 Android 14 的，只有 gralloc 3，SurfaceFlinger 会一直起不来，画面是黑的。gralloc 3 的代码还在 libui 里，vinit 开机时把这几处判断改掉，4、5 仍然先试。按指令的样子找，有一处不认识就一处也不改；17 的首个正式版、QPR1、QPR2 都核对过（首个正式版有三处，后两个各两处）；14 和更老的 libui 里没有这个判断。日志：`libui patch ok (改了几处)` 或 `libui patch skipped (原因)`。测试：`vinit/libui-test.sh <libui.so…>`。
+- 17 的媒体模块（`com.android.media.swcodec`）里另有一份同样的 libui，在 APEX 里，这次没改：不影响进桌面，但软件解码视频时 media.swcodec 会崩溃。另外 17 的缓冲队列不再替调用者去掉 gralloc 3 不收的两个老用途位（`Gralloc3 … invalid usage bits`），只见于老的 OMX 和软件渲染路径，看到这行日志再处理。
+- **15** 没找到挡路的。15 以上默认用 userfaultfd 的垃圾回收，在我们的内核上没跑过；zygote 或 system_server 要是在回收内存时崩溃，先看这里。
+- `android/kernel/build.sh`：`android.config` 里要的选项没生效就停止编译，以前只提示一行。已知在 UML 上没有的五个列在 `KNOWN_OFF`。
+
 ### v138：Android 17 不再 5 秒重启一次（没在手机上试过）
 
 手机日志（v137，Android 17 QPR2 的 GSI，2026-12-25）：netbpfload 这一关过了（内核版本报的是 6.6.100），接着 `netd1shot` 收到 SIGABRT，init 以 `netd1shot-fail` 重启，连着三次后 App 停下。

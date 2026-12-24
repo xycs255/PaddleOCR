@@ -1190,6 +1190,86 @@ static int hwc_patch(int gpu) {
     return 1;
 }
 
+// ---- 安卓 17 起的 libui 不认老的显存分配程序 ----
+// 17 的 libui 按 ro.build.version.sdk 判断：大于 35 就只认 gralloc 4、5，找不到就断言「gralloc-mapper is missing」。
+// 我们用的安卓 14 模拟器 vendor 只有 gralloc 3，所以 SurfaceFlinger 一用缓冲就中止，画面永远是黑的。
+// gralloc 3 的代码还完整地留在 libui 里，只是被这个判断跳过，所以把跳转改成 nop：4、5 仍然先试，都没有才用 3。
+//   GraphicBufferMapper 的构造函数：bl android_get_device_api_level / cmp w0, #35 / b.gt <断言> / mov w0, #16（给
+//     Gralloc3Mapper 分配内存）。必须改。首个正式版把它内联进了 GraphicBuffer，那里还有一份一样的，漏一处就照旧中止
+//   preloadHal：bl android_get_device_api_level / cmp w0, #35 / b.gt / bl。只影响预加载，一起改
+// 按这几条指令的样子找，不认具体版本：调的都得是同一个函数，有一处不认识就一处也不改，在日志里说一声。
+// 核对过 17 的首个正式版、QPR1、QPR2。老系统里没有这个判断，什么也不做。
+// vendor 自己有 gralloc 4、5 的也不动。标签的道理和 hwc3 一样：策略加载后再恢复。
+// 媒体用的 com.android.media.swcodec 里另有一份同样的 libui，它在 APEX 里，这里够不着：不影响进桌面，软件解码视频会崩溃。
+#define LIBUI "/system/lib64/libui.so"
+#define LIBUI_MAX 6
+static int old_gralloc_only(void) {
+    DIR *d = opendir(NEWROOT "/vendor/lib64/hw");
+    if (!d) return 0;
+    int v3 = 0, newer = 0;
+    for (struct dirent *e; (e = readdir(d));) {
+        if (!strncmp(e->d_name, "android.hardware.graphics.mapper@3.", 35)) v3 = 1;
+        if (!strncmp(e->d_name, "android.hardware.graphics.mapper@4.", 35) || !strncmp(e->d_name, "mapper.", 7)) newer = 1;
+    }
+    closedir(d);
+    return v3 && !newer;
+}
+
+// 在 libui 里找那些跳转并改成 nop。返回改了几处，0 = 没有这个判断，-1 = 有，但样子和认识的不一样（没改）
+static int libui_fix(unsigned char *b, size_t n) {
+    const uint32_t CMP = 0x71008c1f, NOP = 0xd503201f, MOV16 = 0x52800200;
+    size_t at[LIBUI_MAX], callee = 0;
+    int hits = 0, ctors = 0, pres = 0;
+    for (size_t i = 4; i + 12 <= n; i += 4) {
+        uint32_t w[4];
+        memcpy(w, b + i - 4, sizeof w);  // 两边都是小端
+        if (w[1] != CMP || w[0] >> 26 != 0x25 || (w[2] & 0xff00001f) != 0x5400000c) continue;
+        size_t to = i - 4 + (size_t)((int64_t)((uint64_t)w[0] << 38) >> 36);  // bl 的目标：都得是同一个函数
+        if (hits == LIBUI_MAX || (hits && to != callee)) return -1;
+        callee = to;
+        if (w[3] == MOV16) ctors++;
+        else if (w[3] >> 26 == 0x25) pres++;
+        else return -1;
+        at[hits++] = i + 4;
+    }
+    if (!hits) return 0;
+    if (!ctors || pres > 1) return -1;
+    for (int k = 0; k < hits; k++) memcpy(b + at[k], &NOP, 4);
+    return hits;
+}
+
+static int libui_patch(void) {
+    static const char LIB[] = NEWROOT LIBUI, DIR_[] = NEWROOT "/debug_ramdisk/libui", COPY[] = NEWROOT "/debug_ramdisk/libui/libui.so";
+    struct stat st;
+    if (!old_gralloc_only() || stat(LIB, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size < 16 || st.st_size > 8 << 20) return 0;
+    unsigned char *b = malloc(st.st_size + 2);
+    if (!b) return 0;
+    ssize_t n = slurp(LIB, (char *)b, st.st_size + 2);
+    int r = n == st.st_size ? libui_fix(b, n) : 0;
+    // 有这个开关的名字却没找到判断：编译出来的样子变了，画面多半起不来，说一声
+    if (r == 0 && n == st.st_size && memmem(b, n, "require_gralloc4_or_newer", 25)) r = -1;
+    if (r < 0) say("libui patch skipped (unknown code)");
+    if (r <= 0) { free(b); return 0; }
+
+    int ok = 0;
+    mkdir(DIR_, 0755);
+    if (mount("tmpfs", DIR_, "tmpfs", MS_NODEV, "mode=0755,size=9m") == 0) {
+        ok = write_file(COPY, b, n) == 0 && chown(COPY, st.st_uid, st.st_gid) == 0 && chmod(COPY, st.st_mode & 07777) == 0 &&
+             mount(COPY, LIB, NULL, MS_BIND, NULL) == 0;
+        int e = errno;
+        umount2(DIR_, MNT_DETACH);
+        errno = e;
+    }
+    free(b);
+    if (!ok) say("libui patch skipped (errno %d)", errno);
+    rmdir(DIR_);
+    if (!ok) return 0;
+    static const char RC[] = "on early-init\n    restorecon " LIBUI "\n";
+    append_file("/system/etc/init/hw/init.rc", "init-libui.rc", RC, sizeof RC - 1);
+    say("libui patch ok (%d)", r);
+    return 1;
+}
+
 static const char FSTAB[] =
     "# 虚拟机用的 fstab（vinit 生成），system/vendor/product/system_ext/system_dlkm/metadata 已在第一阶段挂好\n"
     "/dev/block/by-name/userdata /data ext4 noatime,nosuid,nodev,errors=panic wait,quota,latemount,formattable\n";
@@ -1364,6 +1444,7 @@ int main(int argc, char **argv) {
     // USB 服务同理（原因见 usb_feature_on）：一起在同一个文件里声明 usb.accessory
     cover_bt_eth_usb(usb_feature_on());
     cover_camera();
+    libui_patch();
 
     // 4. 切换根目录（initramfs 不能 pivot_root，用 MS_MOVE + chroot，和 switch_root 一样）
     umount2("/proc", MNT_DETACH);
