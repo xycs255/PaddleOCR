@@ -92,7 +92,8 @@ public class TombstonesTest {
     }
     String[] t = all.split("(?m)^== tombstone_");
     assertEquals(4, t.length);
-    for (int i = 1; i < 4; i++) put("tombstone_" + t[i].substring(0, 2), t[i].substring(3), "" + (now() + 10 - i));
+    long at = now();
+    for (int i = 1; i < 4; i++) put("tombstone_" + t[i].substring(0, 2), t[i].substring(3), "" + (at + 10 - i));
     Tombstones.Found f = look();
     assertEquals(3, f.count);
     int[] frames = {10, 16, 20};

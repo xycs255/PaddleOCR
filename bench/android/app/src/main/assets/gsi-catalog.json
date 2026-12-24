@@ -1,7 +1,7 @@
 {
  "checked": "2026-12-24",
  "compat": [
-  {"android": "17", "boot": "untested", "why": "检查过这个安卓版本的一份镜像：原来开机约半分钟会自己重启，App 已经改过，还没在手机上确认。先用 Android 16 的试，那个能开再试这个。", "otherBoot": "untested", "otherWhy": "检查过这个安卓版本的一份 Google 镜像：原来开机约半分钟会自己重启，App 已经改过，还没在手机上确认；这个系统自己没检查过。"},
+  {"android": "17", "boot": "untested", "why": "在手机上试过（v137）：开机 5 秒左右反复重启。原因找到了，v138 已经改过，还没在手机上确认。", "otherBoot": "untested", "otherWhy": "Google 的 Android 17 在手机上试过（v137）：开机 5 秒左右反复重启，v138 已经改过，还没确认；这个系统自己没检查过。"},
   {"android": "16", "boot": "untested", "why": "检查过这个安卓版本的一份镜像，没发现会挡住开机的问题，但还没在手机上开过。Android 16 以前会在开机约半分钟时自己重启，App 已经改过，也还没在手机上确认。", "otherBoot": "untested", "otherWhy": "检查过这个安卓版本的一份 Google 镜像，没发现会挡住开机的问题；这个系统自己没检查过，也没在手机上开过。"},
   {"android": "15", "boot": "untested", "why": "检查过这个安卓版本的一份镜像，没发现会挡住开机的问题，但还没在手机上开过。", "otherBoot": "untested", "otherWhy": "检查过这个安卓版本的一份 Google 镜像，没发现会挡住开机的问题；这个系统自己没检查过，也没在手机上开过。"},
   {"android": "14", "boot": "ok", "why": "Android 14 的 GSI 以前在电脑上测试时开完过机，手机上还没有记录。", "otherBoot": "untested", "otherWhy": "Android 14 的 GSI 以前在电脑上测试时开完过机；这个系统还没试过。"},

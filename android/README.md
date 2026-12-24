@@ -903,6 +903,16 @@ v123 备用机日志（2026-12-16，安全模式，8 核）：`zygote64` 的「J
 - 想单独看自检：附加内核参数写 `vm.cohost_selftest=/cohost-hello,icache`，日志里应有 `cohost-hello: icache: all ok` 和 `selftest exit 42`，第一行还会打印 `CTR_EL0`（IDC / DIC）；
 - 主力机也开一次机，确认照常。
 
+### v138：Android 17 不再 5 秒重启一次（没在手机上试过）
+
+手机日志（v137，Android 17 QPR2 的 GSI，2026-12-25）：netbpfload 这一关过了（内核版本报的是 6.6.100），接着 `netd1shot` 收到 SIGABRT，init 以 `netd1shot-fail` 重启，连着三次后 App 停下。
+
+- 原因在我们的内核。17 的 `libnetd_updatable` 开机自检会新开一个 socket，用 `getsockopt(SOL_SOCKET, 0x0AD01D01)` 去读自己的 BPF 程序在建 socket 时存下的数据；读不到就 `abort()`。这份数据放在 BPF 的 socket 存储里，内核只用 `kmalloc_nolock()` 给它分配内存；而这个函数要求 SLUB 能用 128 位的比较交换，条件是 `struct page` 按 16 字节对齐（`HAVE_ALIGNED_STRUCT_PAGE`）。arm64 的真内核选了，UML 的 arm64 没选，于是 `kmalloc_nolock()` 每次都返回空。发出去的 v137 内核反汇编里就是这样。
+- 补丁 0119 把它选上。128 位比较交换用的是 arm64 自己的 LDXP/STXP 写法，不需要新指令。`android/kernel/build.sh` 生成配置后会检查这一项还在不在。
+- 同样受益的还有别的靠 `kmalloc_nolock()` 的地方：BPF 的任务、inode、cgroup 存储和 BPF 定时器，以前也都用不了。
+- 15 和 16 的 netd 里没有这项自检。
+- 补丁 0120：加上 `vm.mmap_rnd_compat_bits`。Android 10–13 的 init 一定要写它，没有这个文件就重启；对 14 以上没有影响。整套的 10–13 镜像还没放进 App。
+
 ### v137：下载系统（GSI），Android 17 不再半分钟重启一次（没在手机上试过），联网检测换地址
 
 - **下载系统**：系统库、导入页、新建页都有入口。42 份：谷歌官方 GSI 30 份（Android 10 到 17，带和不带谷歌套件），第三方类原生 12 份（TrebleDroid、phhusson、Infinity X、DerpFest、RisingOS、Havoc-OS，都是项目自己发布的）。App 直接从发布的地方下，大小和 SHA-256 写死在 `gsi-catalog.json`，对不上就删；能断点续传，下完自动导入。谷歌的要先同意许可条款。LineageOS 不发布官方 GSI，所以没有；iodéOS、/e/OS、LeafOS 的网站在开发机上打不开，没核实，没收。

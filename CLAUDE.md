@@ -12,9 +12,9 @@
   - `labapp/`：远程实验室的手机端，运行在单独的 `:lab` 进程里。
 - `bench/android/vmclip/`：剪贴板的客户机助手，Gradle 编成 assets 里的 `vmclip.jar`。
 - `bench/android/lab/`：远程实验室协议和云端工具 `tools/vmlab.py`，离线自检脚本 `check-lab.sh`。
-- `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0118（0056a、0056b 有；0061、0062、0068、0069、0071 没有；0081–0084 是 v128 的四项同址加速，0085–0089 是它们的修正和内存、空闲方面老问题的修正；0090 是采样诊断，0091 是 v129 的同步修正；0092–0106 是 v134 的 GPU 直通，0107–0112 是 v135 的 fdsan 崩溃修正和出错现场，0113–0117 是 v136 的直通诊断，0118 是 v137 给 Android 17 的），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
-- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v137）。
-- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 137。每发一个给手机的包加 1。
+- `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0120（0056a、0056b 有；0061、0062、0068、0069、0071 没有；0081–0084 是 v128 的四项同址加速，0085–0089 是它们的修正和内存、空闲方面老问题的修正；0090 是采样诊断，0091 是 v129 的同步修正；0092–0106 是 v134 的 GPU 直通，0107–0112 是 v135 的 fdsan 崩溃修正和出错现场，0113–0117 是 v136 的直通诊断，0118 是 v137 给 Android 17 的，0119 是 v138 让 kmalloc_nolock 和 BPF 的 socket 存储能用，0120 是给 Android 10–13 的 init 的），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
+- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v138）。
+- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 138。每发一个给手机的包加 1。
 
 ## 设备
 - 主力机：一加 PJZ110，骁龙 8 Elite（SM8750，Adreno 830），Android 16，内核 6.6.89，**没有 root**。官方 A14 虚拟机在这台上开机成功过。**绝不能远程控制这台。**
@@ -76,6 +76,6 @@
   - `gpu-turnip.md` 和旧的 `gpu-passthrough.md`、`gpu-all-versions.md` 不一致时以它为准。
   - 改 vinit 里 `VMGPU FAIL`、`hwc3 fence patch`、`fps patch`、`gpu-hello`、`kgslpt:`、`vmbuf:` 这些行时，App 的解析要一起改。驱动、渲染器、内核、vinit 必须同一次打包。
 - **屏幕刷新率切换（v134）**：主力机自检里 120 ↔ 60 切换通过（一次），别的手机没试过。见 `android/docs/refresh-rate.md`；自检里有一项。
-- **GSI 哪些版本能开机**（v137，都是读镜像得出的，除了 14 都没开过机）：14 在云端开完过机；15、16 没发现挡路的（16 靠补丁 0074）；17 靠补丁 0118（只对 netbpfload 报 6.6.100，它就不加载用回调的 `*@funcs.o`，解释器跑不了回调；退路 `um_bpf_uname=0`、`vm.bpf_skip=1`）；10–13 配 API 34 的 vendor 开不了（没有 34.0 的策略映射、没有 VNDK 34），打算改用谷歌同版本的整套模拟器镜像。手机上有了结果，改 `gsi-catalog.json` 的 compat 一节。清单里发出去的名字、构建号不能改（靠它们认已经装好的系统）；第三方的只收项目自己发布、或者项目自己点名的维护者发布的。
+- **GSI 哪些版本能开机**（多数是读镜像得出的，只有 14 真的开完过机）：14 在云端开完过机；15、16 没发现挡路的（16 靠补丁 0074）；17 靠补丁 0118（只对 netbpfload 报 6.6.100，它就不加载用回调的 `*@funcs.o`，解释器跑不了回调；退路 `um_bpf_uname=0`、`vm.bpf_skip=1`），v137 在手机上过了这一关，又停在 netd1shot（自检要 BPF 的 socket 存储，我们的内核以前分配不出来），v138 用补丁 0119 改了，等手机结果；10–13 配 API 34 的 vendor 开不了（没有 34.0 的策略映射、没有 VNDK 34），打算改用谷歌同版本的整套模拟器镜像。手机上有了结果，改 `gsi-catalog.json` 的 compat 一节。清单里发出去的名字、构建号不能改（靠它们认已经装好的系统）；第三方的只收项目自己发布、或者项目自己点名的维护者发布的。
 - 其他还开着的：zygote 偶发 "poll failed"（#64）、A13 及以下的 GSI。
 - v126 有意没做：录音、两边共用的文件夹、能点的悬浮小窗、手机输入法直接打进虚拟机、定位、传感器、录屏带声音、开着机拍快照。

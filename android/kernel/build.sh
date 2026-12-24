@@ -77,6 +77,8 @@ kmake defconfig >/dev/null
 "$SRC/scripts/config" --file "$B/.config" -d LOCALVERSION_AUTO --set-str LOCALVERSION "-android14-vm"
 [ "$flavor" = bionic ] && "$SRC/scripts/config" --file "$B/.config" -e STATIC_LINK
 kmake olddefconfig >/dev/null
+# 少了它，kmalloc_nolock() 每次都返回空，Android 17 的 netd 开机自检过不去，5 秒重启一次（补丁 0119）
+grep -qx CONFIG_HAVE_ALIGNED_STRUCT_PAGE=y "$B/.config" || { echo "缺 CONFIG_HAVE_ALIGNED_STRUCT_PAGE" >&2; exit 1; }
 
 # 片段里要的选项，olddefconfig 之后还在不在（依赖不满足会被悄悄丢掉）
 missing=0

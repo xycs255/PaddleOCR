@@ -1,0 +1,42 @@
+Subject: [PATCH] um: arm64: align struct page, so kmalloc_nolock() and BPF local storage work
+
+mm/slab.h only lets SLUB use the 128-bit cmpxchg when struct page is aligned to
+16 bytes. The subarch had arm64's cmpxchg128 but did not select the alignment,
+so no cache had __CMPXCHG_DOUBLE, and kmalloc_nolock() refuses such caches: it
+returned NULL every time (in the shipped binary the check even compiled down to
+'debug flags or NULL'). bpf_local_storage has no other allocator, so socket
+storage could never be created.
+
+Android 17 (QPR2 seen) needs it to boot. netd attaches its cgroup programs,
+opens a socket and asks through getsockopt() for the storage inet_create should
+have made. It got an error, called abort(), and init rebooted with
+'netd1shot-fail' about 5 s into every boot. Older versions do not test it.
+
+Only a select, as arch/arm64/Kconfig has it. struct page keeps its size.
+
+diff --git a/arch/arm64/um/Kconfig b/arch/arm64/um/Kconfig
+index aed2f6d80..9b61bf4df 100644
+--- a/arch/arm64/um/Kconfig
++++ b/arch/arm64/um/Kconfig
+@@ -22,6 +22,21 @@ config UML_ARM64
+ 	select ARCH_USE_QUEUED_SPINLOCKS
+ 	select HAVE_EFFICIENT_UNALIGNED_ACCESS
+ 	#
++	# struct page aligned to 16 bytes, as arch/arm64/Kconfig selects it.
++	#
++	# Not only a faster allocator. Without it mm/slab.h drops
++	# system_has_freelist_aba(), no kmem_cache gets __CMPXCHG_DOUBLE, and
++	# kmalloc_nolock() returns NULL every time, whatever the size: it does
++	# not use caches that fall back to slab_lock(). BPF local storage has no
++	# other allocator, so bpf_sk_storage_get(..., CREATE) never made an
++	# element. Android 17's netd tests exactly that at boot (it opens a
++	# socket and asks for the storage its own program attached to it) and
++	# calls abort(); init then reboots with "netd1shot-fail", forever.
++	#
++	# The 128-bit cmpxchg itself is arm64's, in its LDXP/STXP form (see
++	# asm/lse.h here), which every aarch64 host runs in user space.
++	select HAVE_ALIGNED_STRUCT_PAGE
++	#
+ 	# Loadable modules. aarch64 modules are RELA, and the relocation
+ 	# processing is arch/arm64/kernel/module.c reused verbatim -- the same
+ 	# arrangement x86 UML has used for its own module.c for years
