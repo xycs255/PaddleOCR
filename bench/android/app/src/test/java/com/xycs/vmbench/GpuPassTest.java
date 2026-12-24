@@ -71,21 +71,117 @@ public class GpuPassTest {
     assertTrue(t, t.contains("GLES: Google") && t.contains("missed frame count: 3") && t.contains("渲染器：gets=5"));
     assertFalse("不能冒充标题", t.contains("==启动信息=="));
     assertTrue(GpuPass.turnipLine("GLES: ANGLE (Turnip Adreno)"));
-    assertTrue(GpuPass.live("aaaaaaaaaa\nbbbbbbbbbb\nc", null, 15).endsWith("（还有 2 行略）\n"));
+    // 放不下的一行行跳过，后面短的照样放
+    assertEquals("aaaaaaaaaa\nc\n（还有 1 行略）\n", GpuPass.live("aaaaaaaaaa\nbbbbbbbbbb\nc", null, 15));
     assertEquals("", GpuPass.live(null, "", 100));
+  }
+
+  /** 12-24 的几份日志：命令一多，渲染器的计数、出错的命令和被拒的调用全被「还有 N 行略」吞了 */
+  @Test public void liveKeepsWhatMatters() {
+    StringBuilder o = new StringBuilder("GLES: Google, ANGLE (Turnip)\n  Total missed frame count: 236\negl=angle hwui=skiavk\nkgslpt: kgslpt v1\n");
+    for (String s : new String[] {"state gate=ok", "calls total=35968 ok=35967 host_err=1", "hosterrs kinds=1 again=7", "fence live=433 made=7466 live_max=440", "wait n=45", "mem used=129482752"})
+      o.append("kgslpt: ").append(s).append(" x".repeat(60)).append('\n');
+    String pf = " pf=5 pf0=0x4000100000/0x5 pf1=0x4000101000/0x5 pf2=0x4000102000/0x5 pf3=0x4000103000/0x5";
+    String he = "kgslpt: hosterr 0 cmd=GPU_COMMAND err=-35 ctx=12 stat=0 n=1 pid=940 comm=RenderThread tgid=805 proc=ndroid.systemui first_ms=22001 last_ms=22003" + " ".repeat(30).replace(" ", "x") + pf;
+    assertTrue(he.length() > 240);
+    o.append(he).append('\n');
+    for (int i = 0; i < 18; i++) o.append("kgslpt: cmd CMD").append(i).append(" cmd=0xc0180902 n=").append(100 + i).append(" err=0 ovh_p50_ns=2000 ovh_p99_ns=32000 host_p50_ns=1500 host_p99_ns=4500\n");
+    o.append("kgslpt: cmd GPU_COMMAND cmd=0xc040094a n=341 err=1 ovh_p50_ns=1000\nkgslpt: cmd ALLOC cmd=0xc0300945 n=9 err=0 refused=1212 ovh_p50_ns=1000\n");
+    for (int i = 0; i < 32; i++) o.append("kgslpt: unknown ").append(i).append(" cmd=0xc0300945 kind=einval seq=").append(i).append(" pid=700 comm=RenderEngine n=1\n");
+    String t = GpuPass.live(o.toString(), "AHB 缓冲：made=3", GpuPass.LIVE_BUDGET);
+    assertTrue(t, t.length() < GpuPass.LIVE_BUDGET + 30);
+    for (String want : new String[] {"missed frame count: 236", "渲染器：AHB 缓冲：made=3", he + "\n", "live_max=440", "cmd GPU_COMMAND cmd=0xc040094a n=341 err=1", "refused=1212", "CMD0 100、CMD1 101", "CMD17 117\n", "unknown cmd=0xc0300945 kind=einval comm=RenderEngine 次数=32 线程=32\n"})
+      assertTrue(want + "\n----\n" + t, t.contains(want));
+    assertTrue("要紧的在前", t.indexOf("hosterr 0") < t.indexOf("渲染器：") && t.indexOf("渲染器：") < t.indexOf("CMD0"));
+  }
+
+  /** 总数、最近 6 种 hosterr、出了错的命令、被拒的调用，budget 再小也在；其余的照旧受 budget 管 */
+  @Test public void liveNeverCutsErrors() {
+    StringBuilder o = new StringBuilder("GLES: Google, ANGLE (Turnip)\nkgslpt: state gate=ok\nkgslpt: calls total=9 ok=8 host_err=0 einval=1212\nkgslpt: fence live=1 live_max=440\nkgslpt: mem used=5 errs=0\nkgslpt: hosterrs kinds=48 again=7\n");
+    for (int i = 0; i < 16; i++) o.append("kgslpt: hosterr ").append(i).append(" cmd=GPU_COMMAND err=-35 ctx=").append(i).append(" x".repeat(180)).append(" end").append(i).append('\n');
+    o.append("kgslpt: cmd GETPROPERTY cmd=0xc0180902 n=7 err=0 refused=0 ovh_p50_ns=1\nkgslpt: cmd GPUOBJ_ALLOC cmd=0xc0300945 n=0 err=0 refused=1212 ovh_p50_ns=0\n");
+    for (int i = 0; i < 64; i++) o.append("kgslpt: hostfd ").append(i).append(" type=dmabuf inode=").append(i).append('\n');
+    for (int i = 0; i < 31; i++) o.append("kgslpt: unknown ").append(i).append(" cmd=0xc0300945 kind=einval seq=").append(i).append(" pid=").append(700 + i % 3).append(" comm=").append(i % 2 == 0 ? "RenderThread" : "GPU_completion").append(i < 10 ? " n=100" : "").append('\n');
+    o.append("kgslpt: unknown 31 cmd=0xc0000999 kind=unknown seq=0 pid=1 comm=\n");
+    for (int budget : new int[] {0, 300, 100000}) {
+      String t = GpuPass.live(o.toString(), "AHB 缓冲：made=3", budget);
+      for (int i = 0; i < 16; i++) assertEquals("内核先打新的\n" + t, i < 6, t.contains(" end" + i + "\n"));
+      assertTrue(t.length() + "", t.length() <= budget + GpuPass.ERR_BUDGET + 40);
+      for (String want : new String[] {"kgslpt: state gate=ok\n", "live_max=440\n", "hosterrs kinds=48 again=7\nkgslpt: hosterr 0 ", "hosterr 共 16 种，只列最近 6 种\n", "calls total=9 ok=8 host_err=0 einval=1212\n", "refused=1212", "kind=einval comm=RenderThread 次数=511 线程=16\n", "comm=GPU_completion 次数=510 线程=15\n", "cmd=0xc0000999 kind=unknown comm= 次数=1 线程=1\n"})
+        assertTrue(want + "\n----\n" + t, t.contains(want));
+      assertTrue("错在最前面", t.startsWith("kgslpt: state "));
+      assertEquals(budget > 1000, t.contains("GLES:") && t.contains("hostfd 63 ") && !t.contains("行略"));
+    }
+    assertTrue(GpuPass.LIVE_SCRIPT.contains("head -n 200"));
+  }
+
+  /** 每一种行都来到最多、最长：总长还是有数的，总数那几行一行不少 */
+  @Test public void liveIsBounded() {
+    String x = "x".repeat(600);
+    StringBuilder o = new StringBuilder();
+    for (int i = 0; i < 16; i++) o.append("kgslpt: hosterr ").append(i).append(" cmd=GPU_COMMAND ").append(x).append('\n');
+    for (int i = 0; i < 60; i++) o.append("kgslpt: cmd C").append(i).append(" cmd=0x1 n=9 err=5 ").append(x).append('\n');
+    for (int i = 0; i < 32; i++) o.append("kgslpt: unknown ").append(i).append(" cmd=0x").append(i).append(" kind=einval seq=1 pid=1 comm=T").append(i).append(" n=1\n");
+    for (String s : new String[] {"state", "calls", "hosterrs", "fence"}) for (int i = 0; i < 5; i++) o.append("kgslpt: ").append(s).append(" no=").append(i).append(' ').append(x).append('\n');
+    String t = GpuPass.live(o.toString(), x, GpuPass.LIVE_BUDGET);
+    assertTrue(t.length() + "", t.length() <= GpuPass.LIVE_BUDGET + GpuPass.ERR_BUDGET + 40);
+    for (String s : new String[] {"state no=0", "calls no=0", "hosterrs no=0", "fence no=0", "hosterr 5 ", "行略）"}) assertTrue(s, t.contains(s));
+  }
+
+  /** hosterr 和驱动的说明再多，也不能把丢进程、现场的行挤掉 */
+  @Test public void hostErrorsDoNotPushFaultsOut() {
+    LogDigest.Faults f = new LogDigest.Faults();
+    for (int i = 0; i < 40; i++) {
+      f.add("kgslpt: hosterr cmd=GPU_COMMAND err=-35 ctx=" + i + " " + "y".repeat(500), 0, 20 + i);
+      f.add("kgslpt: note of pid 9 (R) of 8: device lost " + i, 0, 20 + i);
+    }
+    f.add("cohost: lost pid 812 (RenderThread): step=thread err=-1011, see fault #1", 0, 70);
+    f.add("cohost: fault #1: sig 11", 0, 70);
+    f.add("kgslpt: lost pid 812", 0, 70);
+    List<String> l = f.lines();
+    String all = String.join("\n", l);
+    assertTrue(l.get(1), l.get(1).contains("cohost: lost pid 812") && l.get(2).contains("kgslpt: lost pid 812"));
+    assertTrue(all, all.contains("#1 sig 11") && all.contains("device lost 0") && !all.contains("device lost 3\n") && all.length() < 4500);
+    assertTrue(l.get(0), l.get(0).contains("手机 GPU 驱动没答应的共 40 行，只列前 5 行") && l.get(0).contains("驱动的说明共 40 行，只列前 3 行") && !l.get(0).contains("丢进程"));
+    f.clear();
+    assertTrue(f.lines().isEmpty());
+  }
+
+  /** 控制台上的 hosterr 行进「内核错误现场」：虚拟机自己已经没了、问不到 /proc 时只剩这个 */
+  @Test public void hostErrorOnTheConsole() {
+    LogDigest.Faults f = new LogDigest.Faults();
+    String l = "kgslpt: hosterr cmd=GPU_COMMAND err=-35 ctx=12 stat=0 n=1 pid=940 comm=RenderThread tgid=805 proc=ndroid.systemui first_ms=22001 last_ms=22001 pf=0";
+    assertFalse("「最后 N 行」里也要有", f.add(l, 0, 22.0));
+    assertTrue(f.lines().toString(), f.lines().size() == 2 && f.lines().get(1).endsWith(l));
+    String why = "kgslpt: note of pid 940 (RenderThread) of 805: device lost: GPU_COMMAND failed: Resource deadlock avoided (errno 35) (tu_kgsl_sync.h:189); ctx 12 sent 90 done 88 reset now guilty (1)";
+    assertFalse(f.add(why, 0, 22.0));
+    assertTrue(f.lines().toString(), f.lines().get(2).endsWith(why));
+  }
+
+  /** 累计的漏帧数按时间记，才分得清是开机时漏的 */
+  @Test public void missedByTime() {
+    GpuPass.Missed m = new GpuPass.Missed();
+    assertEquals("", m.add("Total missed frame count: 40\nHWC missed frame count: 1\nuptime=22\n"));
+    assertEquals("", m.add("（问不到虚拟机：超时）"));
+    assertEquals("漏帧累计（开机后几秒、多少）：22 秒 40，101 秒 153\n", m.add("Total missed frame count: 153\nHWC missed frame count: 1\nuptime=101\n"));
+    String t = "";
+    for (int i = 0; i < 30; i++) t = m.add("  Total missed frame count: " + (200 + i) + "\nuptime=" + (300 + i));
+    assertTrue(t, t.contains("：22 秒 40，") && t.endsWith("329 秒 229\n") && t.split("，").length == 12);
+    m.clear();
+    assertEquals("", m.add("Total missed frame count: 1\nuptime=5"));
   }
 
   /** 问虚拟机的脚本：换成假的 dumpsys / getprop 真跑一遍；没有 /proc/kgslpt 也不能算出错 */
   @Test public void liveScript() throws Exception {
     File f = File.createTempFile("live", ".sh");
-    Files.write(f.toPath(), ("dumpsys() { printf 'x\\nGLES: Google, ANGLE (Turnip)\\n  Total missed frame count: 2\\n'; }\ngetprop() { echo \"<$1>\"; }\n"
+    Files.write(f.toPath(), ("dumpsys() { printf 'x\\nGLES: Google, ANGLE (Turnip)\\n  Total missed frame count: 2\\n'; }\ngetprop() { echo \"<$1>\"; }\ncut() { echo 101; }\n"
         + GpuPass.LIVE_SCRIPT + "\n").getBytes(StandardCharsets.UTF_8));
     Process p = new ProcessBuilder("sh", f.getPath()).redirectErrorStream(true).start();
     byte[] b = new byte[4096];
     int n = 0, k;
     while ((k = p.getInputStream().read(b, n, b.length - n)) > 0) n += k;
     assertEquals(0, p.waitFor());
-    assertEquals("GLES: Google, ANGLE (Turnip)\n  Total missed frame count: 2\negl=<ro.hardware.egl> hwui=<debug.hwui.renderer>\n", new String(b, 0, n, StandardCharsets.UTF_8));
+    assertEquals("GLES: Google, ANGLE (Turnip)\n  Total missed frame count: 2\negl=<ro.hardware.egl> hwui=<debug.hwui.renderer>\nuptime=101\n", new String(b, 0, n, StandardCharsets.UTF_8));
     f.delete();
   }
 

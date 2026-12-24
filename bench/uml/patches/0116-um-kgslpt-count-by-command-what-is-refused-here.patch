@@ -1,0 +1,100 @@
+Subject: [PATCH] um: kgslpt: count by command what is refused here
+
+/proc/kgslpt had the refusals in all (einval= and the like) and a line for each
+command that had reached the host. GPUOBJ_ALLOC, refused 1212 times in one
+boot, had none: only the log of refusals named it, and that says nothing about
+how often once its place is taken.
+
+"cmd" lines have refused= after err=, the calls that were given up before the
+host was asked, and a command with nothing but those has a line too. A call is
+now in exactly one of: n of its command, refused of its command, unknown,
+mismatch, e2big (but for a wait that a signal ended).
+
+diff --git a/arch/um/drivers/kgslpt_kern.c b/arch/um/drivers/kgslpt_kern.c
+index 0e1df51cf..08897cf41 100644
+--- a/arch/um/drivers/kgslpt_kern.c
++++ b/arch/um/drivers/kgslpt_kern.c
+@@ -682,10 +682,12 @@ static int kgslpt_show(struct seq_file *m, void *v)
+ 		const struct kp_rule *r = &kp_g2_table.r[i];
+ 		struct kp_cmdstat *c = &s->cmd[i];
+ 
+-		if (!KGSLPT_ULL(READ_ONCE(c->n)))
++		if (!READ_ONCE(c->n) && !READ_ONCE(c->refused))
+ 			continue;
+-		seq_printf(m, "cmd %s cmd=0x%08x n=%llu err=%llu ovh_p50_ns=%llu ovh_p99_ns=%llu host_p50_ns=%llu host_p99_ns=%llu\n",
++		/* err: of the n that the host was asked for; refused: not asked */
++		seq_printf(m, "cmd %s cmd=0x%08x n=%llu err=%llu refused=%llu ovh_p50_ns=%llu ovh_p99_ns=%llu host_p50_ns=%llu host_p99_ns=%llu\n",
+ 			   r->name, r->cmd, KGSLPT_ULL(READ_ONCE(c->n)), KGSLPT_ULL(READ_ONCE(c->err)),
++			   KGSLPT_ULL(READ_ONCE(c->refused)),
+ 			   KGSLPT_ULL(kp_hist_pct(c->ovh, 50)), KGSLPT_ULL(kp_hist_pct(c->ovh, 99)),
+ 			   KGSLPT_ULL(kp_hist_pct(c->host, 50)), KGSLPT_ULL(kp_hist_pct(c->host, 99)));
+ 	}
+@@ -750,6 +752,7 @@ static ssize_t kgslpt_proc_write(struct file *file, const char __user *ubuf, siz
+ 
+ 		WRITE_ONCE(c->n, 0);
+ 		WRITE_ONCE(c->err, 0);
++		WRITE_ONCE(c->refused, 0);
+ 		for (j = 0; j < KP_HB; j++) {
+ 			WRITE_ONCE(c->ovh[j], 0);
+ 			WRITE_ONCE(c->host[j], 0);
+@@ -772,6 +775,7 @@ static int __init kgslpt_init(void)
+ 	int err;
+ 
+ 	BUILD_BUG_ON(KP_BOUNCE_MAX > KMALLOC_MAX_SIZE);
++	BUILD_BUG_ON(KP_ERESTARTSYS != ERESTARTSYS);
+ 	if (kp_selfcheck(&kp_g2_table, &why)) {
+ 		pr_err("kgslpt: rule table rejected: %s\n", why);
+ 		return -EINVAL;
+diff --git a/arch/um/drivers/kgslpt_marshal.c b/arch/um/drivers/kgslpt_marshal.c
+index fa863d2d8..6b326326d 100644
+--- a/arch/um/drivers/kgslpt_marshal.c
++++ b/arch/um/drivers/kgslpt_marshal.c
+@@ -673,6 +673,7 @@ long kp_forward(const struct kp_ops *ops, const struct kp_table *tab, struct kp_
+ 	c.top = ops->alloc(ops->ctx, r->size);
+ 	if (!c.top) {
+ 		KP_ADD(st->enomem, 1);
++		KP_ADD(st->cmd[ri].refused, 1);
+ 		return -KP_ENOMEM;
+ 	}
+ 	if (KP_IOC_DIR(cmd) & KP_IOC_W) {
+@@ -774,6 +775,8 @@ long kp_forward(const struct kp_ops *ops, const struct kp_table *tab, struct kp_
+ 			kp_hist_add(st->cmd[ri].host, host);
+ 			kp_hist_add(st->cmd[ri].ovh, all > host ? all - host : 0);
+ 		}
++	} else if (ret != -KP_ERESTARTSYS) {
++		KP_ADD(st->cmd[ri].refused, 1);
+ 	}
+ 	return ret;
+ }
+diff --git a/arch/um/drivers/kgslpt_marshal.h b/arch/um/drivers/kgslpt_marshal.h
+index 57854a9c3..389b4f343 100644
+--- a/arch/um/drivers/kgslpt_marshal.h
++++ b/arch/um/drivers/kgslpt_marshal.h
+@@ -32,6 +32,7 @@ typedef __UINTPTR_TYPE__ kp_uptr;
+ #define KP_EINVAL 22
+ #define KP_ENOTTY 25
+ #define KP_ENOSYS 38
++#define KP_ERESTARTSYS 512	/* the kernel's own: a signal ended a wait */
+ 
+ /* ioctl cmd layout (asm-generic) */
+ #define KP_IOC_NR(c)   ((kp_u32)(c) & 0xffu)
+@@ -192,7 +193,7 @@ struct kp_ops {
+ 	void   (*fd_out_abort)(void *ctx, void *tok);
+ };
+ 
+-struct kp_cmdstat { kp_u64 n, err; kp_u32 ovh[KP_HB], host[KP_HB]; };
++struct kp_cmdstat { kp_u64 n, err, refused; kp_u32 ovh[KP_HB], host[KP_HB]; };
+ struct kp_stats {
+ 	kp_u64 calls, ok, host_err, unknown, mismatch, e2big, einval, enomem;
+ 	kp_u64 efault_pre, efault_post, rollback, rollback_fail, bounce_max, refused;
+@@ -206,7 +207,9 @@ struct kp_stats {
+  * __atomic_fetch_add(..., __ATOMIC_RELAXED).
+  *
+  * cmdstat[i].n counts the calls of rule i that reached the host (the histograms are of those
+- * only); .err those of them that did not end well (host error, or copy-out failure).
++ * only); .err those of them that did not end well (host error, or copy-out failure); .refused
++ * the calls that did not reach it, for whatever reason but a signal. A cmd that no rule has is
++ * in unknown, mismatch or e2big only.
+  */
+ long kp_forward(const struct kp_ops *ops, const struct kp_table *tab, struct kp_stats *st,
+ 		kp_u32 cmd, kp_u64 uarg);

@@ -26,7 +26,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 运行虚拟机的部分（v83 从界面里拆出来）：开机、关机、重启，控制台和日志，下载 / 导入系统，
@@ -70,6 +72,8 @@ public final class VmEngine {
   public static final int DONE = STAGES.length - 1;
   /** 到这一步安卓 init 第二阶段已经在跑，控制台 shell（vinit 让它 on init 就起）能收 reboot 命令；/data 在这之后才挂 */
   private static final int SHELL_STAGE = 3;
+  /** 到这一步 /data 挂好了、APEX 都激活了：GuestShell 的脚本跑得起来，也有墓碑可看 */
+  private static final int ZYGOTE_STAGE = 6;
 
   // 开发者选项里「同址模式测试」打开时加的开机参数
   public static final String COHOST_TEST_ARGS = "kimage=shared cohost_layout=1 cohost_test=20 cohost_exec=2";
@@ -616,8 +620,6 @@ public final class VmEngine {
   /** 做摘要 / 存成文件时，日志文件只看最后这么多 */
   public static final long DIGEST_TAIL_BYTES = 40L << 20;
   private static final int MAX_BOOT_DIGESTS = 10;
-  /** 摘要里之后要插的段落（M0 对比、画面窗口、宿主状态）留的字数；真超了由 LogDigest.fit 去掉「最后 N 行」前面的旧行 */
-  private static final int DIGEST_RESERVE = LogDigest.MAX_CHARS / 2 - LogDigest.SCENE_BUDGET - 200;
   /** 现场段（LogDigest.Scene）：控制台里收进缓冲、不写 last.log，摘要里按 LogDigest.SCENE_BUDGET 放最前面 */
   private final LogDigest.Scene scene = new LogDigest.Scene();
   private volatile String sceneVm;
@@ -635,6 +637,21 @@ public final class VmEngine {
   private volatile boolean gpucLoaded;
   /** gpuc 里现在放的原始文本（G0C 全量，可能已经并进了 QTI 单项的行）；QTI 单项跑完要在它上面换 qti.* 行 */
   private volatile String gpucRaw = "";
+  /** 这次开机（或刚停的那次）的原生崩溃和设置（{@link Tombstones}）；不属于 crashVm 的那几台从它们自己的文件里读 */
+  private volatile Tombstones.Record crashes;
+  private volatile String crashVm;
+  /** 换 crashes、crashBoot、crashDue 时拿着它；crashBoot 每次开机加 1，取到的东西只存进它自己那次开机 */
+  private final Object crashSync = new Object();
+  private int crashBoot;
+  /** 排好的下一次自动去取的时间（elapsedRealtime），0 = 没排 */
+  private long crashDue;
+  /** 同时只取一次；拿不到就用现有的 */
+  private final ReentrantLock crashLock = new ReentrantLock();
+  /** 这次开机因为控制台里的崩溃字样自动取过几次 */
+  private final AtomicInteger crashAuto = new AtomicInteger();
+  private static final int CRASH_AUTO_MAX = 10;
+  /** 这次开机的加速（没开是 null）和图形方式后面的说明，崩溃记录里用 */
+  private volatile String bootAccel, bootGpuNote;
   private final Object digestLock = new Object();
   /** 开机后存的那份摘要和它属于哪个虚拟机进程（digestLock 保护）：晚一点那次要换掉早的那份 */
   private File lastDigest;
@@ -649,6 +666,7 @@ public final class VmEngine {
   public String digestNow(VmConfig c) {
     VmConfig cur = current;
     boolean mine = c != null && cur != null && cur.id.equals(c.id);
+    crashCollect(c, 8_000);
     if (mine) flushLogFile();
     // 这里写「内核用户态」（seccomp / cohost=…），不写「安全模式」：那是运行模式的名字，两个说法放一起容易看混
     String dev = deviceLine() + (c != null ? "，虚拟机 " + c.id : "")
@@ -659,14 +677,18 @@ public final class VmEngine {
     String sc = c != null && c.id.equals(sceneVm) ? scene.section(sm != null ? LogDigest.SCENE_BUDGET_WITH_SMOOTH : LogDigest.SCENE_BUDGET) : null;
     SelfCheck.Report cr = c != null ? selfCheckReport(c) : null;
     String ck = cr != null ? cr.section() : null;
+    // 原生崩溃放最前面，这次开机的刷新率、直通、加速设置就写在它里面
+    Tombstones.Record tr = crashRecord(c);
+    String cs = tr != null ? tr.section(sm != null ? Tombstones.BUDGET_WITH_SMOOTH : Tombstones.BUDGET, isRunning(c)) : "";
     // 同址逐项测试（它有自己的日志，不在 last.log 里）和同址保护的说明；别的段多时逐项测试少放一点
     CohostCheck.Report cor = c != null ? cohostCheckReport(c) : null;
     CohostGuard.Note gn = guardNote();
     String co = (gn != null ? gn.section() : "")
-        + (cor != null ? cor.section(LogDigest.MAX_CHARS - 8000 - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0)) : "");
-    String gs = gpuPassSection(c, LogDigest.MAX_CHARS - 9000 - co.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0));
+        + (cor != null ? cor.section(LogDigest.MAX_CHARS - 8000 - cs.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0)) : "");
+    String gs = gpuPassSection(c, LogDigest.MAX_CHARS - 9000 - cs.length() - co.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0));
     if (gs != null) co = gs + co;
     if (mine && c.id.equals(refreshVm)) co = RefreshRate.digest(refresh.view(vm != null)) + co;
+    co = cs + co;
     String gp = gpuSection(LogDigest.GPU_BUDGET);
     String gc = gpuCSection(LogDigest.GPU_C_BUDGET);
     {
@@ -675,7 +697,12 @@ public final class VmEngine {
       if (gc != null && bud[1] < LogDigest.GPU_C_BUDGET) gc = gpuCSection(bud[1]);
       if (gp != null && bud[0] < LogDigest.GPU_BUDGET) gp = gpuSection(bud[0]);
     }
-    int reserve = DIGEST_RESERVE + co.length() + (ck != null ? ck.length() : 0) + (sc != null ? sc.length() : 0) + (sm != null ? sm.length() : 0) + (gp != null ? gp.length() : 0) + (gc != null ? gc.length() : 0);
+    // 后面要插的几段先写好，按真的长度给基础摘要留地方。宿主状态带不带进程扫描要看摘要里有没有「开机慢在哪」，先按带的算
+    String wt = windowTimeline();
+    String snd = mine ? VmSound.section() : "";
+    String hw = HostWatch.section(mine);
+    String m0 = PerfCompare.section(loadRec("seccomp"), loadRec("cohost"), loadRec("partial"), loadRec("host"), System.currentTimeMillis());
+    int reserve = 100 + wt.length() + snd.length() + (hw != null ? hw.length() : 0) + (m0 != null ? m0.length() : 0) + co.length() + (ck != null ? ck.length() : 0) + (sc != null ? sc.length() : 0) + (sm != null ? sm.length() : 0) + (gp != null ? gp.length() : 0) + (gc != null ? gc.length() : 0);
     File last = c != null ? new File(c.logs(), "last.log") : null;
     // 开机慢的话摘要里有「开机慢在哪」，宿主进程的扫描放那里。HostWatch 里的是正在跑 / 刚跑过的那台的，别台的从它自己的日志里读
     List<String> scans = mine ? HostWatch.procScans() : null;
@@ -683,21 +710,11 @@ public final class VmEngine {
     String d = last != null && last.length() > 0 ? LogDigest.digest(last, DIGEST_TAIL_BYTES, dev, ERR_LINE, reserve, scans, scanTotal)
         : LogDigest.digest(mine ? lines() : new ArrayList<String>(), dev, ERR_LINE, reserve, scans, scanTotal);
     boolean slow = d.contains(LogDigest.SLOW_TITLE);
-    d = withWindowTimeline(d);
-    if (mine) {
+    if (mine && slow) hw = HostWatch.section(false);
+    String mid = wt + snd + (hw != null ? hw : "") + (m0 != null ? m0 : "");
+    if (!mid.isEmpty()) {
       int at = d.indexOf("==里程碑==");
-      String snd = VmSound.section();
-      d = at < 0 ? d + "\n" + snd : d.substring(0, at) + snd + d.substring(at);
-    }
-    String hw = HostWatch.section(mine && !slow);
-    if (hw != null) {
-      int at = d.indexOf("==里程碑==");
-      d = at < 0 ? d + "\n" + hw : d.substring(0, at) + hw + d.substring(at);
-    }
-    String m0 = PerfCompare.section(loadRec("seccomp"), loadRec("cohost"), loadRec("partial"), loadRec("host"), System.currentTimeMillis());
-    if (m0 != null) {
-      int at = d.indexOf("==里程碑==");
-      d = at < 0 ? d + "\n" + m0 : d.substring(0, at) + m0 + d.substring(at);
+      d = at < 0 ? d + "\n" + mid : d.substring(0, at) + mid + d.substring(at);
     }
     d = LogDigest.insertTop(d, co);
     d = LogDigest.insertTop(d, ck);
@@ -709,13 +726,13 @@ public final class VmEngine {
   }
 
   /**
-   * 在「里程碑」前面插一段「画面窗口」：渲染器日志里的窗口接上/断开，带「虚拟机连上渲染器后第几秒」。
+   * 摘要里「里程碑」前面的「画面窗口」（没有就是空串）：渲染器日志里的窗口接上/断开，带「虚拟机连上渲染器后第几秒」。
    * 开机被卡住和窗口有没有接上有关，没有这段就没法对照。
    */
-  private String withWindowTimeline(String digest) {
+  private String windowTimeline() {
     try {
       File f = new File(ctx.getFilesDir(), "vmgfx.log");
-      if (!f.isFile() || f.length() == 0) return digest;
+      if (!f.isFile() || f.length() == 0) return "";
       ArrayList<String> keep = new ArrayList<>();
       try (BufferedReader r = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(f), StandardCharsets.UTF_8))) {
         String l;
@@ -725,15 +742,14 @@ public final class VmEngine {
           }
         }
       }
-      if (keep.isEmpty()) return digest;
+      if (keep.isEmpty()) return "";
       StringBuilder sb = new StringBuilder("==画面窗口==\n（虚拟机连上渲染器大约在开机的第 5 秒；没有「连上后」字样说明那时还没连）\n");
       int from = Math.max(0, keep.size() - 40);
       if (from > 0) sb.append("（前面 ").append(from).append(" 行没放）\n");
       for (int i = from; i < keep.size(); i++) sb.append(keep.get(i)).append('\n');
-      int at = digest.indexOf("==里程碑==");
-      return at < 0 ? digest + "\n" + sb : digest.substring(0, at) + sb + digest.substring(at);
+      return sb.toString();
     } catch (Exception | OutOfMemoryError e) {
-      return digest;
+      return "";
     }
   }
 
@@ -781,6 +797,173 @@ public final class VmEngine {
   /** 开机结束（开完了，或者虚拟机自己退出了）：存一份诊断摘要到 logs/boot-时间.txt，最多留 10 份。在后台线程调。 */
   private void saveBootDigest(VmConfig c) {
     saveBootDigest(c, null, false);
+  }
+
+  // ---- 原生崩溃（Tombstones）----
+
+  private static File crashFile(VmConfig c) {
+    return new File(c.logs(), Tombstones.FILE);
+  }
+
+  /** 新的一次开机：先记下这次的设置（没来得及取就停了，摘要里也有）。是重启的话，重启前崩过的带过来 */
+  private void crashBoot(VmConfig c) {
+    String set = crashSettings(c);
+    synchronized (crashSync) {
+      crashBoot++;
+      crashDue = 0;
+      crashAuto.set(0);
+      Tombstones.Record old = c.id.equals(crashVm) ? crashes : null;
+      crashVm = c.id;
+      crashes = old != null ? old.next(set) : new Tombstones.Record(0, set, null, null);
+      crashSave(c);
+    }
+  }
+
+  private interface CrashChange {
+    Tombstones.Record apply(Tombstones.Record now);
+  }
+
+  /** 换一份新的，存盘。boot 那次开机已经过去了就算了 */
+  private void crashPut(VmConfig c, int boot, CrashChange change) {
+    synchronized (crashSync) {
+      Tombstones.Record r = crashes;
+      if (boot != crashBoot || r == null || !c.id.equals(crashVm)) return;
+      crashes = change.apply(r);
+      if (crashes != r) crashSave(c);
+    }
+  }
+
+  private void crashSave(VmConfig c) {
+    try {
+      crashes.save(crashFile(c));
+    } catch (IOException ignored) {
+      // 手机空间满了：内存里还有
+    }
+  }
+
+  /** 崩溃旁边放这次开机实际用的设置（不是现在选着的） */
+  private String crashSettings(VmConfig c) {
+    StringBuilder b = new StringBuilder("运行模式：" + bootModeLabel + "\n图形方式：" + (gpuNow ? "GPU 直通" : "兼容图形") + (bootGpuNote == null ? "" : bootGpuNote)
+        + "\n同址加速：" + (bootAccel == null ? "都没开" : bootAccel) + "\n");
+    if (c.id.equals(refreshVm)) b.append("屏幕刷新率：").append(RefreshRate.digest(refresh.view(vm != null)).split("\n")[1]).append('\n');
+    return b.toString();
+  }
+
+  /** 现在不能去虚拟机里取崩溃记录的原因；null = 可以。没开完机也能取（zygote 起来以后），开机时的崩溃才最要紧 */
+  private String crashBusy() {
+    if (vm == null) return "虚拟机没在运行";
+    if (booted()) return guestBusy();
+    return stopping || shuttingDown ? "虚拟机正在关机" : stage < ZYGOTE_STAGE ? "还没开到能查的那一步" : null;
+  }
+
+  /** 取一次，存起来。阻塞（一般不到一秒，最多 timeoutMs）；取不成记下原因，原来取到的留着 */
+  private void crashCollect(VmConfig c, long timeoutMs) {
+    if (c == null || vm == null || !c.id.equals(crashVm) || !isRunning(c)) return;
+    final int boot;
+    final Tombstones.Found had;
+    synchronized (crashSync) {
+      boot = crashBoot;
+      had = crashes != null ? crashes.found : null;
+    }
+    String busy = crashBusy();
+    if (busy == null) {
+      try {
+        crashRun(c, timeoutMs, null);
+        return;
+      } catch (IOException e) {
+        busy = e.getMessage();
+      }
+    }
+    final String why = busy;
+    crashPut(c, boot, r -> r.failed(why, had));
+  }
+
+  /** 在虚拟机里跑脚本，结果存起来 */
+  private Tombstones.Found crashRun(VmConfig c, long timeoutMs, GuestShell.Tick tick) throws IOException {
+    boolean mine = false;
+    try {
+      mine = crashLock.tryLock(timeoutMs, TimeUnit.MILLISECONDS);
+      if (!mine) throw new IOException("上一次还没查完");
+      final int boot;
+      synchronized (crashSync) {
+        boot = crashBoot;
+      }
+      final Tombstones.Found f;
+      try (GuestShell.Task t = guest.open()) {
+        GuestShell.Res r = t.exec(Tombstones.script(), timeoutMs, tick);
+        f = Tombstones.parse(r.outText());
+      }
+      String set = crashSettings(c);
+      crashPut(c, boot, r -> r.got(System.currentTimeMillis(), set, f));
+      return f;
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new GuestShell.Cancelled();
+    } finally {
+      if (mine) crashLock.unlock();
+    }
+  }
+
+  /**
+   * 控制台里看到有进程崩了：等墓碑写完去取一次，不等用户来复制（那时虚拟机可能已经停了）。正忙就晚点再来；
+   * 已经排了更早的就不再排，排的是更晚的（忙的时候那种）就提前。
+   */
+  private void crashSoon(VmConfig c, long delayMs) {
+    final int boot;
+    final long due = SystemClock.elapsedRealtime() + delayMs;
+    synchronized (crashSync) {
+      if (crashAuto.get() >= CRASH_AUTO_MAX || crashDue != 0 && crashDue <= due) return;
+      crashDue = due;
+      boot = crashBoot;
+    }
+    ui.postDelayed(() -> {
+      synchronized (crashSync) {
+        if (boot != crashBoot || crashDue != due) return;  // 又开了一次机，或者改到别的时间了
+        crashDue = 0;
+      }
+      if (vm == null) return;
+      if (crashBusy() != null) {
+        crashSoon(c, 30_000);
+        return;
+      }
+      crashAuto.incrementAndGet();
+      new Thread(() -> crashCollect(c, 30_000), "crash-look").start();
+    }, delayMs);
+  }
+
+  /**
+   * 关机、重启前最后取一次：脚本那一行先敲进控制台（在后台跑，不拖慢关机），紧接着就发关机（重启）命令 off。
+   * 返回 false = 没有取，off 要调用的人自己发。
+   */
+  private boolean crashLast(VmConfig c, String off) {
+    if (c == null || !booted() || !c.id.equals(crashVm) || sceneBusy || smoothBusy || perfBusy || ksuBusy || crashLock.isLocked()) return false;
+    new Thread(() -> {
+      boolean[] sent = new boolean[1];
+      try {
+        crashRun(c, 8_000, () -> {
+          if (!sent[0]) send(off);
+          sent[0] = true;
+        });
+      } catch (IOException | RuntimeException ignored) {
+        // 关机比它快：用上一次取到的
+      } finally {
+        if (!sent[0]) send(off);
+      }
+    }, "crash-last").start();
+    return true;
+  }
+
+  private Tombstones.Record crashRecord(VmConfig c) {
+    if (c == null) return null;
+    Tombstones.Record r = crashes;
+    return r != null && c.id.equals(crashVm) ? r : Tombstones.Record.load(crashFile(c));
+  }
+
+  /** 分享日志时放在最前面的一段：先去取一次新的。没有记录是空串。别在界面线程调 */
+  public String crashText(VmConfig c) {
+    crashCollect(c, 8_000);
+    Tombstones.Record r = crashRecord(c);
+    return r == null ? "" : r.section(Tombstones.BUDGET, isRunning(c)) + "\n";
   }
 
   /**
@@ -1255,6 +1438,10 @@ public final class VmEngine {
   }
 
   public void start(VmConfig c) {
+    start(c, false);
+  }
+
+  private void start(VmConfig c, boolean again) {
     String why = cannotStart(c);
     if (why != null) {
       toast(why);
@@ -1295,7 +1482,7 @@ public final class VmEngine {
     new Thread(() -> {
       String end;
       try {
-        end = runVm(c, kernel);
+        end = runVm(c, kernel, again);
       } catch (Exception e) {
         end = stopping ? "（已停止）" : "（运行失败：" + e + "）";
       } catch (Error e) {
@@ -1335,7 +1522,7 @@ public final class VmEngine {
       post(e);
       gpuRetry = false;
       guardEnded(c, stopping);
-      boolean again = restart || gpuRetry;  // 虚拟机自己说 GPU 直通走不通：原因已经记下，马上用兼容图形再开一次（那次没有直通，不会再走到这）
+      boolean reboot = restart || gpuRetry;  // 虚拟机自己说 GPU 直通走不通：原因已经记下，马上用兼容图形再开一次（那次没有直通，不会再走到这）
       appendGfxLog();
       post(deviceLine());
       closeLogFile();
@@ -1346,7 +1533,7 @@ public final class VmEngine {
       }
       String next = startNext;
       // 马上要接着开下一台：前台服务留着别停。停了再请求时 App 可能已经在后台，安卓 12 起会被拒绝
-      if (next == null && !again) VmService.update(ctx);
+      if (next == null && !reboot) VmService.update(ctx);
       changed();
       // 虚拟机自己退出的（开机失败，或者开完机后才崩）：存一份诊断摘要进「历史」。这里已经在后台线程；
       // 要在下面重新开机之前做完（重新开机会清空 last.log）
@@ -1357,8 +1544,8 @@ public final class VmEngine {
         startNextVm(next);
         VmService.update(ctx);  // 没开成（被挡下、要重开 App）时在这里停掉
       });
-      else if (again) afterCheck(() -> {
-        start(c);
+      else if (reboot) afterCheck(() -> {
+        start(c, true);
         VmService.update(ctx);
       });
     }, "vm").start();
@@ -1444,9 +1631,15 @@ public final class VmEngine {
     store.prefs().edit().putInt("gfxMode", m).apply();
   }
 
-  private String runVm(VmConfig c, File kernel) throws Exception {
+  /** again = 停掉马上再开（重启没反应、换回兼容图形）：上一次的崩溃要带到这一次的记录里 */
+  private String runVm(VmConfig c, File kernel, boolean again) throws Exception {
     File dir = c.dir;
     openLogFile(c);
+    if (!again) synchronized (crashSync) {  // 和 last.log 一起换：上一次开机的崩溃不能留到这一次
+      crashBoot++;
+      crashes = null;
+      crashFile(c).delete();
+    }
     // init_boot 分区：没有就按 Root 选项准备（修补好 KernelSU 或原厂）
     File ib = BootLoader.initBoot(dir);
     if (!ib.exists() || ib.length() < 4096) {
@@ -1893,8 +2086,9 @@ public final class VmEngine {
     post(modeLine);
     gpuNow = gpu;
     gpuVm = c.id;
-    String gpuLine = "图形方式：" + (gpu ? "GPU 直通" + (c.gpuSkiaVk ? "，界面用 Vulkan 画" : "") + (gpuDebug().isEmpty() ? "" : "，驱动调试选项 " + gpuDebug())
-        : "兼容图形" + (gpuWhy != null ? "（选了 GPU 直通，但" + gpuWhy + "）" : ""));
+    bootGpuNote = gpu ? (c.gpuSkiaVk ? "，界面用 Vulkan 画" : "") + (gpuDebug().isEmpty() ? "" : "，驱动调试选项 " + gpuDebug())
+        : gpuWhy != null ? "（选了 GPU 直通，但" + gpuWhy + "）" : "";
+    String gpuLine = "图形方式：" + (gpu ? "GPU 直通" : "兼容图形") + bootGpuNote;
     if (c.gpuPass()) {
       writeLog(gpuLine);
       post(gpuLine);
@@ -1915,8 +2109,9 @@ public final class VmEngine {
       post(fl);
     }
     String an = RunMode.accelNote(cmd);
+    bootAccel = an == null ? null : an + (co ? "" : "；注意：这次不是同址模式，这些参数不起作用");
     if (an != null) {
-      String al = "同址加速：" + an + (co ? "" : "；注意：这次不是同址模式，这些参数不起作用");
+      String al = "同址加速：" + bootAccel;
       writeLog(al);
       post(al);
     }
@@ -1931,6 +2126,7 @@ public final class VmEngine {
       writeLog(bl);
       post(bl);
     }
+    crashBoot(c);
     scene.clear();  // 新的一次开机，上一次的现场作废
     sceneVm = c.id;
     sceneBusy = false;
@@ -2304,6 +2500,7 @@ public final class VmEngine {
   private String gpuLiveText;
   private long gpuLiveAt;
   private Process gpuLiveOwner;
+  private final GpuPass.Missed gpuMissed = new GpuPass.Missed();  // 归 this 锁管
 
   /** 正在跑的直通虚拟机：图形服务用的驱动、漏帧、内核和渲染器的计数。半分钟内问过就用那次的；虚拟机正忙就不打扰 */
   private String gpuLive(VmConfig c) {
@@ -2321,6 +2518,8 @@ public final class VmEngine {
     }
     String t = GpuPass.live(out, VmGfx.vmbufStats(), GpuPass.LIVE_BUDGET);
     synchronized (this) {
+      if (gpuLiveOwner != p) gpuMissed.clear();  // 换了一次开机
+      t = gpuMissed.add(out) + t;
       gpuLiveText = t;
       gpuLiveAt = SystemClock.elapsedRealtime();
       gpuLiveOwner = p;
@@ -2535,6 +2734,8 @@ public final class VmEngine {
     ksuSafe.line(line);
     refreshLine(line);
     if (gpuNow) gpuFenceLine(line);
+    // 开到 zygote（/data 早挂好了）以前没有墓碑可看，脚本也不该往里送
+    if (stage >= ZYGOTE_STAGE && Tombstones.sign(line)) crashSoon(c, 4000);
     if (!ksuGreeted && line.contains("KernelSU: welcome to KernelSU version")) {
       ksuGreeted = true;
       ksuLoaded = true;
@@ -2771,7 +2972,8 @@ public final class VmEngine {
       c.add("echo ==自动诊断==; uname -r; getprop sys.boot_completed");
       c.add("echo 崩溃次数：$(K|grep -c \"Process: \")，缓冲行数 $(K|grep -c .)");
       // 「signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr …」那行要留着：没有它分不清是没映射还是权限不对（v123 备用机 zygote 反复段错误就缺这行）
-      c.add("logcat -d -b crash -v brief|grep -E \"Abort message|>>> |signal [0-9]+ |#0[0-9] \"|tail -30");
+      // 「Abort message」是应用自己写的，里面可能有网址、文件名：不在这里打印，由「原生崩溃」（Tombstones）抹过再给。进程名后面的参数也去掉
+      c.add("logcat -d -b crash -v brief|grep -E \">>> |signal [0-9]+ |#0[0-9] \"|sed \"s/\\(>>> [^ ]*\\) .*/\\1 <<</\"|tail -30");
       c.add("I=\"Could not create image space|imageless|Failed to mmap at expected\"");
       c.add("echo 启动镜像：; logcat -d|grep -E \"$I\"|cut -c1-200|head -4");
       c.add("echo 开机动画结束：$(getprop service.bootanim.exit); ls /dev/input");
@@ -3213,6 +3415,11 @@ public final class VmEngine {
       }
 
       @Override
+      public Tombstones.Found crashes(GuestShell.Tick tick) throws IOException {
+        return crashRun(c, 30_000, tick);
+      }
+
+      @Override
       public boolean asked() {
         return stopping || shuttingDown || rebootReqAt != 0 && SystemClock.elapsedRealtime() - rebootReqAt < 90000;
       }
@@ -3437,7 +3644,9 @@ public final class VmEngine {
     stopping = true;
     setStatus("正在关机……", WORK);
     VmService.update(ctx);  // 通知上也写成正在关机
-    send(smoothInterrupt() + rotation.beforePowerOff() + refresh.beforePowerOff() + "su 0 reboot -p");
+    boolean measuring = smoothBusy;
+    String off = smoothInterrupt() + rotation.beforePowerOff() + refresh.beforePowerOff() + "su 0 reboot -p";
+    if (measuring || !crashLast(current, off)) send(off);  // 最后看一眼有没有崩过
     Process p = vm;
     ui.postDelayed(() -> {
       if (vm != null && vm == p) {
@@ -3463,7 +3672,9 @@ public final class VmEngine {
       remodeOnReboot = true;  // 重启也重新读「运行模式」选项（和附加内核参数一样），不只是两种模式对比那一次
       rebootReqAt = SystemClock.elapsedRealtime();
       stopCheck();
-      send(smoothInterrupt() + rotation.beforePowerOff() + refresh.beforePowerOff() + "su 0 reboot");
+      boolean measuring = smoothBusy;
+      String off = smoothInterrupt() + rotation.beforePowerOff() + refresh.beforePowerOff() + "su 0 reboot";
+      if (measuring || !crashLast(current, off)) send(off);
       // 控制台卡住或安卓不响应：和关机一样有个兜底，停掉再开（正常重启时循环接手后会把 rebootReqAt 清 0、vm 也换了）
       Process p = vm;
       long at = rebootReqAt;

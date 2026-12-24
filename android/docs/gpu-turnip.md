@@ -106,6 +106,12 @@ op：1 GET、0x10 TEST_ALLOC、0x11 TEST_CHECK、0x12 TEST_FREE。GET 成功时�
 
 同类的坑：libc 里凡是「第一次用时私有 mmap、指针放全局变量」的东西，在借用进程里都不能碰。
 
+### 3.11 出错时能看到什么（v136，补丁 0113–0117）
+- `hosterr`（`/proc/kgslpt` 和控制台）：手机的 kgsl 拒绝的调用、错误码、上下文、线程和进程。上下文已经被手机放弃时，附最多 4 个 GPU 出错地址（`pf0=地址/类型`）；`pf=` 是负数表示手机没答。为此每个上下文都带 `KGSL_CONTEXT_FAULT_INFO` 建，主力机的驱动认不认还没验证。
+- `cmd` 行的 `err=` 是手机拒绝的，`refused=` 是没问手机、在这里就拒绝的。
+- `fence` 行的 `live_max=`：同时存在的栅栏最多多少。几百个不算泄漏：主力机四次开机是 312–433 个，同期建了 2709–11836 个，和 SurfaceFlinger 每层保留一段历史对得上。
+- 客户机的驱动可以往 `/dev/kgsl-3d0` 写一行字，控制台上是 `kgslpt: note of pid …`。每个 open 最多 4 行，全部 10 秒最多 8 行。Turnip 用它说明设备为什么丢失。手机自己的 kgsl 没有 `write()`，写了只会得到 `EINVAL`。
+
 ## 4. 渲染器（`android/gfx`）
 - 特性名 `AhbColorBuffer`（`VMGFX_FEATURES`）。开时 `ColorBufferGl::create` 先分配 AHB（`GPU_SAMPLED | GPU_FRAMEBUFFER | CPU_READ_OFTEN | CPU_WRITE_OFTEN` → 线性），用 `EGL_NATIVE_BUFFER_ANDROID` 建 EGLImage，再绑到 `m_tex`。失败就退回原来的 `glTexImage2D`，记一次。格式：RGBA8888、RGBX8888、RGB565、RGBA1010102、RGBA16F、YUV（存 RGBA8888）。BGRA 和其他格式照旧不用 AHB。
 - CPU 写进 ColorBuffer 的路径（`rcUpdateColorBuffer*`）返回前 `glFinish`，因为客户机 GPU 会直接读这块内存。
@@ -119,13 +125,19 @@ op：1 GET、0x10 TEST_ALLOC、0x11 TEST_CHECK、0x12 TEST_FREE。GET 成功时�
 
 ## 5. Turnip（`android/gpu/turnip`）
 - 源码：Mesa 26.2.8 上游原始包，从 `archive.ubuntu.com/ubuntu/pool/main/m/mesa/mesa_26.2.8.orig.tar.xz` 下载，SHA-256 `58878dbad3a4bf7ec29639f5db8e2905631a52169729282a2f2614adf3cecbcf`。源码不进仓库，只存补丁和 `build.sh`。
-- 补丁：`u_gralloc_vm`（认 ranchu 的 `cb_handle_30`，经 `/dev/vmbuf` 换成 dma-buf）；kgsl 同步对象合并和等待的错误修正。
+- 补丁：`u_gralloc_vm`（认 ranchu 的 `cb_handle_30`，经 `/dev/vmbuf` 换成 dma-buf）；kgsl 同步对象合并和等待的错误修正。v136 加了 0004–0007，见 `gpu/turnip/README.md`。
+- **A830 默认不走分块渲染（v136，补丁 0004）**：主力机上带直通开机，画面在 OpenGL 和 Vulkan 两种界面下都错位，`TU_DEBUG=sysmem` 后都正常。从截图量出来：分块是 1152×1216，竖着两块，下面一块贴到第 0 行；32 像素的竖条里，序号除以 3 余 2 的那些取自左边 96 像素处。寄存器层面的原因没找到。条件是 A8xx 而且 `tile_align_w > 32`（多片）；`TU_DEBUG=gmem` 优先于它，留给测试用。
+- **按需显存（补丁 0006）**：kgsl 转发层不提供稀疏的虚拟缓冲，`GPUOBJ_ALLOC` 带这个标志会回 `EINVAL`。每个用 GPU 的进程启动时探测一次，被拒绝一次是正常的；0006 之前，MSRTSS 的每个颜色临时缓冲都会再被拒绝一次。
 - 产物 `libvulkan_vm.so`，随 APK 的 jniLibs 走；同时放进客户机。
 
 ## 6. `gpu-hello`
-同一份源码编一个动态 bionic 程序，手机上由 App 直接跑，虚拟机里由 vinit 用 `/system/bin/bootstrap/linker64` 跑。参数：`gpu-hello <libvulkan.so 路径> [--vmbuf] [--frames N]`。
+同一份源码编一个动态 bionic 程序，手机上由 App 直接跑，虚拟机里由 vinit 用 `/system/bin/bootstrap/linker64` 跑。参数：`gpu-hello <libvulkan.so 路径> [--vmbuf] [--frames N] [--no-gmem]`。
 
-输出行（两边一样）：`GPU <步骤> PASS|FAIL|SKIP <键=值…>`，末行 `GPU done pass=<n> fail=<n> skip=<n>`。步骤：`load instance device info clear triangle compute fence syncmerge stress`，有 `--vmbuf` 时加 `cb.import cb.render cb.check`（渲染到测试缓冲，再让宿主按 CPU 读出来算 CRC 对账）。
+输出行（两边一样）：`GPU <步骤> PASS|FAIL|SKIP <键=值…>`，末行 `GPU done pass=<n> fail=<n> skip=<n>`。步骤：`load instance device info clear triangle compute fence syncmerge stress tiles tiles.gmem`，有 `--vmbuf` 时在 `tiles.gmem` 前面加 `cb.import cb.render cb.check`（渲染到测试缓冲，再让宿主按 CPU 读出来算 CRC 对账）。
+
+`tiles`：整屏线性图，每个像素的颜色就是自己的坐标，清屏画一遍、留着内容再画两遍（其中一遍渲染区域不对齐），逐个像素核对，连着 4 帧（Turnip 要看过前面几帧才会自己挑分块渲染）。不对时写：`strip` 条宽、`period` 隔几条重复一次、`move1..3=dx:dy` 错位最多的三种（这里显示的内容本来在 x+dx, y+dy）、`n1..3` 各多少像素、`rows` 坏的行范围、`first` 第一个坏像素的 x、`blank` 认不出来的、`layer` 位置对但盖错层的。
+
+`tiles.gmem`：最后另起一个进程，用 `TU_DEBUG=gmem` 强制分块渲染再测一遍。驱动平时可以不走分块，所以这行只报情况，不算失败：`PASS info=clean`、`SKIP info=corrupt …`（字段同上）、`SKIP info=failed step=…`、`SKIP info=hang`。
 
 ## 7. App
 - 每台虚拟机的 `gpuMode`：`std`（默认，gfxstream）、`turnip`。

@@ -1,0 +1,57 @@
+Subject: [PATCH] um: kgslpt: the most fences at a time, in /proc/kgslpt
+
+live= alone does not tell fences that are kept for a while from a leak:
+live_max= next to it does, when the log has both a minute apart.
+
+diff --git a/arch/um/drivers/kgslpt_fence.c b/arch/um/drivers/kgslpt_fence.c
+index f91c8320d..bddc5e926 100644
+--- a/arch/um/drivers/kgslpt_fence.c
++++ b/arch/um/drivers/kgslpt_fence.c
+@@ -302,10 +302,13 @@ static void kgslpt_check_work(struct work_struct *work)
+ struct dma_fence *kgslpt_fence_create(int host_fd)
+ {
+ 	struct kgslpt_fence *kf;
+-	int err = -ENFILE;
++	int live, err = -ENFILE;
+ 
+ 	hostfd_seen(host_fd);
+-	if (atomic_inc_return(&kgslpt_fence_stats.live) > KGSLPT_MAX_FENCES)
++	live = atomic_inc_return(&kgslpt_fence_stats.live);
++	if (live > READ_ONCE(kgslpt_fence_stats.live_max))
++		WRITE_ONCE(kgslpt_fence_stats.live_max, live);
++	if (live > KGSLPT_MAX_FENCES)
+ 		goto fail;
+ 	err = -ENOMEM;
+ 	kf = kzalloc_obj(*kf);
+diff --git a/arch/um/drivers/kgslpt_fence.h b/arch/um/drivers/kgslpt_fence.h
+index 482ded513..4926a9fd8 100644
+--- a/arch/um/drivers/kgslpt_fence.h
++++ b/arch/um/drivers/kgslpt_fence.h
+@@ -22,6 +22,7 @@
+ 
+ struct kgslpt_fence_stats {
+ 	atomic_t live;			/* host sync fds in use */
++	int live_max;			/* the most at a time, roughly: two CPUs may miss one */
+ 	atomic_long_t made, refused;	/* refused: at the limit, or no memory */
+ 	atomic_long_t irqs, signaled;	/* interrupts, and fences they ended */
+ 	atomic_long_t slow;		/* fences the host's epoll did not take: polled */
+diff --git a/arch/um/drivers/kgslpt_kern.c b/arch/um/drivers/kgslpt_kern.c
+index 693c8e4d2..e47faeca9 100644
+--- a/arch/um/drivers/kgslpt_kern.c
++++ b/arch/um/drivers/kgslpt_kern.c
+@@ -562,12 +562,13 @@ static void kgslpt_show_more(struct seq_file *m, const struct um_hostdev_stats *
+ 
+ 	kgslpt_mem_get_totals(&t);
+ 	gpu_mem_get_stats(&ms);
+-	seq_printf(m, "fence live=%d made=%ld refused=%ld irqs=%ld signaled=%ld slow=%ld merges=%ld foreign_waits=%ld sync_drop=%llu fd_err=%llu late=%ld\n",
++	seq_printf(m, "fence live=%d made=%ld refused=%ld irqs=%ld signaled=%ld slow=%ld merges=%ld foreign_waits=%ld sync_drop=%llu fd_err=%llu late=%ld live_max=%d\n",
+ 		   atomic_read(&f->live), atomic_long_read(&f->made), atomic_long_read(&f->refused),
+ 		   atomic_long_read(&f->irqs), atomic_long_read(&f->signaled),
+ 		   atomic_long_read(&f->slow), atomic_long_read(&f->merges),
+ 		   atomic_long_read(&f->foreign), KGSLPT_ULL(READ_ONCE(s->sync_drop)),
+-		   KGSLPT_ULL(READ_ONCE(s->fd_err)), atomic_long_read(&f->late));
++		   KGSLPT_ULL(READ_ONCE(s->fd_err)), atomic_long_read(&f->late),
++		   READ_ONCE(f->live_max));
+ 	seq_printf(m, "wait n=%ld done=%ld spun=%ld slept=%ld polled=%ld timeouts=%ld intr=%ld\n",
+ 		   atomic_long_read(&w->n), atomic_long_read(&w->done), atomic_long_read(&w->spun),
+ 		   atomic_long_read(&w->slept), atomic_long_read(&w->polled),

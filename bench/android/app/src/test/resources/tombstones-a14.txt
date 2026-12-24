@@ -1,0 +1,125 @@
+== tombstone_05
+*** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***
+Build fingerprint: 'Android/sdk_phone64_arm64/emu64a:14/UE1A.230829.036.A1/11228894:userdebug/test-keys'
+Revision: '0'
+ABI: 'arm64'
+Timestamp: 2026-12-24 21:02:57.948353544+0800
+Process uptime: 13s
+Cmdline: com.android.systemui
+pid: 805, tid: 940, name: RenderThread  >>> com.android.systemui <<<
+uid: 10118
+signal 6 (SIGABRT), code -1 (SI_QUEUE), fault addr --------
+Abort message: 'GrContext is abandoned/device lost at start of CanvasContext::draw'
+    x0  0000000000000000  x1  00000000000003ac  x2  0000000000000006  x3  000000491cb3a0d0
+    x4  00000000676f6c62  x5  00000000676f6c62  x6  00000000676f6c62  x7  0000004b0c5c8ce6
+    x8  00000000000000f0  x9  0000004c3caa9090  x10 0000000000000000  x11 0000000000000000
+    x12 000000000000c835  x13 0000000000000015  x14 0000000034155555  x15 0000000000000018
+    x16 0000000000000000  x17 0000004c3ca82018  x18 000000491bc4e000  x19 0000000000000325
+    x20 00000000000003ac  x21 00000000ffffffff  x22 0000004a1c5e6670  x23 0000000000000000
+    x24 000000499a306a2a  x25 0000000000000001  x26 0000000000000000  x27 000000000000000b
+    x28 000000499ae5d000  x29 000000491cb3a150
+    lr  0000004c3caed9b8  sp  000000491cb3a0b0  pc  0000004c3caed9e4  pst 0000000000001000
+
+10 total frames
+backtrace:
+      #00 pc 00000000000669e4  /apex/com.android.runtime/lib64/bionic/libc.so (abort+164) (BuildId: a87908b48b368e6282bcc9f34bcfc28c)
+      #01 pc 0000000000784e80  /apex/com.android.art/lib64/libart.so (art::Runtime::Abort(char const*)+904) (BuildId: d22b3b69a6db691fdd84720465c7a214)
+      #02 pc 00000000000417d0  /apex/com.android.art/lib64/libbase.so (android::base::SetAborter(std::__1::function<void (char const*)>&&)::$_0::__invoke(char const*)+80) (BuildId: 86bef7ce19ab410597d5aa825f150404)
+      #03 pc 0000000000012360  /system/lib64/liblog.so (__android_log_assert+256) (BuildId: e930db2fe39e163137e5bb0c456a8953)
+      #04 pc 0000000000203974  /system/lib64/libhwui.so (android::uirenderer::renderthread::CanvasContext::draw(bool)+4548) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #05 pc 0000000000201a48  /system/lib64/libhwui.so (android::uirenderer::renderthread::DrawFrameTask::run()+1408) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #06 pc 00000000002aab44  /system/lib64/libhwui.so (android::uirenderer::renderthread::RenderThread::threadLoop()+716) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #07 pc 0000000000010e28  /system/lib64/libutils.so (android::Thread::_threadLoop(void*)+584) (BuildId: 4ad4af87e8ab16b872cdbdaf84188131)
+      #08 pc 00000000000cb6a8  /apex/com.android.runtime/lib64/bionic/libc.so (__pthread_start(void*)+208) (BuildId: a87908b48b368e6282bcc9f34bcfc28c)
+      #09 pc 000000000006821c  /apex/com.android.runtime/lib64/bionic/libc.so (__start_thread+64) (BuildId: a87908b48b368e6282bcc9f34bcfc28c)
+
+memory near x3 ([anon:stack_and_tls:940]):
+    0000000000001000 0000000000000000 0000000000000000  SECRET..........
+== tombstone_04
+*** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***
+Build fingerprint: 'Android/sdk_phone64_arm64/emu64a:14/UE1A.230829.036.A1/11228894:userdebug/test-keys'
+Revision: '0'
+ABI: 'arm64'
+Timestamp: 2026-12-24 17:24:42.346686456+0800
+Process uptime: 31s
+Cmdline: com.sukisu.nova
+pid: 2767, tid: 2794, name: RenderThread  >>> com.sukisu.nova <<<
+uid: 10144
+signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0xffffffffffffffe8
+    x0  0000000000000001  x1  0000000000000de1  x2  0000000000000001  x3  ffffffffffffffff
+    x4  0000004311059004  x5  00000042ab505f48  x6  0000000000000001  x7  0000000000000000
+    x8  ffffffffffffffe8  x9  0000000000000001  x10 0000000000000018  x11 0000000000000000
+    x12 0000000000000015  x13 0000000000000001  x14 0000000000000026  x15 00000042ab5062e0
+    x16 00000043060e2718  x17 00000045c5b00b38  x18 00000042aaa54000  x19 000000444dd4f110
+    x20 00000044adc93890  x21 0000000000000de1  x22 0000000000000002  x23 0000000000000002
+    x24 00000042ab507000  x25 00000042ab506000  x26 0000000000000000  x27 0000000000000001
+    x28 000000000000002c  x29 00000042ab505f50
+    lr  00000045d586da0c  sp  00000042ab505f10  pc  00000045d586dab8  pst 0000000060001000
+
+16 total frames
+backtrace:
+      #00 pc 00000000007cbab8  /system/lib64/libhwui.so (GrGLGpu::createTexture(SkISize, GrGLFormat, unsigned int, GrRenderable, GrGLTextureParameters::SamplerOverriddenState*, int, GrProtected, std::__1::basic_string_view<char, std::__1::char_traits<char> >)+280) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #01 pc 00000000007cb534  /system/lib64/libhwui.so (GrGLGpu::onCreateTexture(SkISize, GrBackendFormat const&, GrRenderable, int, skgpu::Budgeted, GrProtected, int, unsigned int, std::__1::basic_string_view<char, std::__1::char_traits<char> >)+324) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #02 pc 0000000000235d9c  /system/lib64/libhwui.so (GrGpu::createTextureCommon(SkISize, GrBackendFormat const&, GrTextureType, GrRenderable, int, skgpu::Budgeted, GrProtected, int, unsigned int, std::__1::basic_string_view<char, std::__1::char_traits<char> >)+364) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #03 pc 000000000023592c  /system/lib64/libhwui.so (GrGpu::createTexture(SkISize, GrBackendFormat const&, GrTextureType, GrRenderable, int, skgpu::Budgeted, GrProtected, GrColorType, GrColorType, GrMipLevel const*, int, std::__1::basic_string_view<char, std::__1::char_traits<char> >)+188) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #04 pc 000000000023560c  /system/lib64/libhwui.so (GrResourceProvider::createTexture(SkISize, GrBackendFormat const&, GrTextureType, GrColorType, GrRenderable, int, skgpu::Budgeted, skgpu::Mipmapped, GrProtected, GrMipLevel const*, std::__1::basic_string_view<char, std::__1::char_traits<char> >)+464) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #05 pc 0000000000235164  /system/lib64/libhwui.so (std::__1::__function::__func<GrProxyProvider::createNonMippedProxyFromBitmap(SkBitmap const&, SkBackingFit, skgpu::Budgeted)::$_0, std::__1::allocator<GrProxyProvider::createNonMippedProxyFromBitmap(SkBitmap const&, SkBackingFit, skgpu::Budgeted)::$_0>, GrSurfaceProxy::LazyCallbackResult (GrResourceProvider*, GrSurfaceProxy::LazySurfaceDesc const&)>::operator()(GrResourceProvider*&&, GrSurfaceProxy::LazySurfaceDesc const&) (.__uniq.252253999279826135392268071311710482442.f093fb2a0342157f17cf4044ddc72a99)+144) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #06 pc 000000000020c600  /system/lib64/libhwui.so (GrSurfaceProxyPriv::doLazyInstantiation(GrResourceProvider*)+132) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #07 pc 000000000026dc50  /system/lib64/libhwui.so (GrProxyProvider::createProxyFromBitmap(SkBitmap const&, skgpu::Mipmapped, SkBackingFit, skgpu::Budgeted)+760) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #08 pc 000000000026d660  /system/lib64/libhwui.so (make_bmp_proxy(GrProxyProvider*, SkBitmap const&, GrColorType, skgpu::Mipmapped, SkBackingFit, skgpu::Budgeted) (.__uniq.200737704020540266365245535337625923746.llvm.13513509474483814489)+156) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #09 pc 0000000000587370  /system/lib64/libhwui.so (SkImage_Raster::onPinAsTexture(GrRecordingContext*) const+1424) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #10 pc 0000000000554b28  /system/lib64/libhwui.so (android::uirenderer::skiapipeline::SkiaPipeline::prepareToDraw(android::uirenderer::renderthread::RenderThread const&, android::Bitmap*)+972) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #11 pc 000000000055471c  /system/lib64/libhwui.so (std::__1::__function::__func<android::uirenderer::renderthread::RenderProxy::prepareToDraw(android::Bitmap&)::$_0, std::__1::allocator<android::uirenderer::renderthread::RenderProxy::prepareToDraw(android::Bitmap&)::$_0>, void ()>::operator()() (.__uniq.110435125376433984577876079601927332169.4eca6ff6b78b03eba315b7d3290f6c8c)+24) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #12 pc 00000000002aab44  /system/lib64/libhwui.so (android::uirenderer::renderthread::RenderThread::threadLoop()+716) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #13 pc 0000000000010e28  /system/lib64/libutils.so (android::Thread::_threadLoop(void*)+584) (BuildId: 4ad4af87e8ab16b872cdbdaf84188131)
+      #14 pc 00000000000cb6a8  /apex/com.android.runtime/lib64/bionic/libc.so (__pthread_start(void*)+208) (BuildId: a87908b48b368e6282bcc9f34bcfc28c)
+      #15 pc 000000000006821c  /apex/com.android.runtime/lib64/bionic/libc.so (__start_thread+64) (BuildId: a87908b48b368e6282bcc9f34bcfc28c)
+
+memory near x3 ([anon:stack_and_tls:940]):
+    0000000000001000 0000000000000000 0000000000000000  SECRET..........
+== tombstone_03
+*** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***
+Build fingerprint: 'Android/sdk_phone64_arm64/emu64a:14/UE1A.230829.036.A1/11228894:userdebug/test-keys'
+Revision: '0'
+ABI: 'arm64'
+Timestamp: 2026-12-24 17:24:36.951717604+0800
+Process uptime: 2s
+Cmdline: com.example.player
+pid: 3127, tid: 3149, name: RenderThread  >>> com.example.player <<<
+uid: 10143
+signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0xffffffffffffffe8
+    x0  0000000000000001  x1  0000000000000de1  x2  0000000000000001  x3  ffffffffffffffff
+    x4  00000042a7fec004  x5  00000042b161ed18  x6  0000000000000001  x7  0000000000000000
+    x8  ffffffffffffffe8  x9  0000000000000001  x10 0000000000000018  x11 0000000000000000
+    x12 00000000a759e80b  x13 00000044bdc5ab18  x14 00000000000000c5  x15 00000000b831c993
+    x16 00000043060e2718  x17 00000045c5b00b38  x18 00000042b0f6c000  x19 000000444dc6a220
+    x20 000000442dc82969  x21 0000000000000de1  x22 0000000000000002  x23 0000000000000002
+    x24 00000042b1622000  x25 00000042b161edd0  x26 0000000000000000  x27 0000000000000001
+    x28 0000000000000009  x29 00000042b161ed20
+    lr  00000045d586da0c  sp  00000042b161ece0  pc  00000045d586dab8  pst 0000000060001000
+
+20 total frames
+backtrace:
+      #00 pc 00000000007cbab8  /system/lib64/libhwui.so (GrGLGpu::createTexture(SkISize, GrGLFormat, unsigned int, GrRenderable, GrGLTextureParameters::SamplerOverriddenState*, int, GrProtected, std::__1::basic_string_view<char, std::__1::char_traits<char> >)+280) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #01 pc 00000000007cb534  /system/lib64/libhwui.so (GrGLGpu::onCreateTexture(SkISize, GrBackendFormat const&, GrRenderable, int, skgpu::Budgeted, GrProtected, int, unsigned int, std::__1::basic_string_view<char, std::__1::char_traits<char> >)+324) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #02 pc 0000000000235d9c  /system/lib64/libhwui.so (GrGpu::createTextureCommon(SkISize, GrBackendFormat const&, GrTextureType, GrRenderable, int, skgpu::Budgeted, GrProtected, int, unsigned int, std::__1::basic_string_view<char, std::__1::char_traits<char> >)+364) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #03 pc 0000000000355658  /system/lib64/libhwui.so (GrResourceProvider::createTexture(SkISize, GrBackendFormat const&, GrTextureType, GrRenderable, int, skgpu::Mipmapped, skgpu::Budgeted, GrProtected, std::__1::basic_string_view<char, std::__1::char_traits<char> >)+496) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #04 pc 00000000003553cc  /system/lib64/libhwui.so (GrSurfaceProxy::createSurfaceImpl(GrResourceProvider*, int, GrRenderable, skgpu::Mipmapped) const+132) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #05 pc 00000000003e4f3c  /system/lib64/libhwui.so (GrSurfaceProxy::instantiateImpl(GrResourceProvider*, int, GrRenderable, skgpu::Mipmapped, skgpu::UniqueKey const*)+120) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #06 pc 0000000000278260  /system/lib64/libhwui.so (GrDrawOpAtlas::addToAtlas(GrResourceProvider*, GrDeferredUploadTarget*, int, int, void const*, skgpu::AtlasLocator*)+1584) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #07 pc 0000000000276d18  /system/lib64/libhwui.so (sktext::gpu::GlyphVector::regenerateAtlas(int, int, skgpu::MaskFormat, int, GrMeshDrawTarget*)+2988) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #08 pc 00000000004e055c  /system/lib64/libhwui.so (skgpu::ganesh::AtlasTextOp::onPrepareDraws(GrMeshDrawTarget*)+1324) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #09 pc 0000000000801794  /system/lib64/libhwui.so (skgpu::v1::OpsTask::onPrepare(GrOpFlushState*)+464) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #10 pc 000000000020e628  /system/lib64/libhwui.so (GrDrawingManager::executeRenderTasks(GrOpFlushState*)+2384) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #11 pc 00000000002095b4  /system/lib64/libhwui.so (GrDrawingManager::flush(SkSpan<GrSurfaceProxy*>, SkSurface::BackendSurfaceAccess, GrFlushInfo const&, skgpu::MutableTextureState const*)+7432) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #12 pc 00000000005accf4  /system/lib64/libhwui.so (SkSurface_Gpu::onFlush(SkSurface::BackendSurfaceAccess, GrFlushInfo const&, skgpu::MutableTextureState const*)+304) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #13 pc 00000000005f36b4  /system/lib64/libhwui.so (android::uirenderer::skiapipeline::SkiaOpenGLPipeline::draw(android::uirenderer::renderthread::Frame const&, SkRect const&, SkRect const&, android::uirenderer::LightGeometry const&, android::uirenderer::LayerUpdateQueue*, android::uirenderer::Rect const&, bool, android::uirenderer::LightInfo const&, std::__1::vector<android::sp<android::uirenderer::RenderNode>, std::__1::allocator<android::sp<android::uirenderer::RenderNode> > > const&, android::uirenderer::FrameInfoVisualizer*, android::uirenderer::renderthread::HardwareBufferRenderParams const&)+868) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #14 pc 0000000000202aa0  /system/lib64/libhwui.so (android::uirenderer::renderthread::CanvasContext::draw(bool)+752) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #15 pc 0000000000201a48  /system/lib64/libhwui.so (android::uirenderer::renderthread::DrawFrameTask::run()+1408) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #16 pc 00000000002aab44  /system/lib64/libhwui.so (android::uirenderer::renderthread::RenderThread::threadLoop()+716) (BuildId: 6bd1b9b08d6388b09e9b42a7d0d3f776)
+      #17 pc 0000000000010e28  /system/lib64/libutils.so (android::Thread::_threadLoop(void*)+584) (BuildId: 4ad4af87e8ab16b872cdbdaf84188131)
+      #18 pc 00000000000cb6a8  /apex/com.android.runtime/lib64/bionic/libc.so (__pthread_start(void*)+208) (BuildId: a87908b48b368e6282bcc9f34bcfc28c)
+      #19 pc 000000000006821c  /apex/com.android.runtime/lib64/bionic/libc.so (__start_thread+64) (BuildId: a87908b48b368e6282bcc9f34bcfc28c)
+
+memory near x3 ([anon:stack_and_tls:940]):
+    0000000000001000 0000000000000000 0000000000000000  SECRET..........

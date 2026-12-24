@@ -3,14 +3,14 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
-for s in tri.vert tri.frag copy.frag fill.comp; do
+for s in tri.vert tri.frag tile.frag copy.frag fill.comp; do
   glslang -V --target-env vulkan1.1 -g0 -o "$T/$s.spv" "shaders/$s" >/dev/null
   if command -v spirv-val >/dev/null; then spirv-val --target-env vulkan1.1 "$T/$s.spv"; fi
 done
 python3 -I - "$T" > shaders.h <<'PY'
 import struct, sys
 print("/* gen-shaders.sh 从 shaders/ 生成，不要手改 */")
-for s in ("tri.vert", "tri.frag", "copy.frag", "fill.comp"):
+for s in ("tri.vert", "tri.frag", "tile.frag", "copy.frag", "fill.comp"):
     b = open(f"{sys.argv[1]}/{s}.spv", "rb").read()
     w = struct.unpack(f"<{len(b) // 4}I", b)
     print(f"static const uint32_t spv_{s.replace('.', '_')}[] = {{")

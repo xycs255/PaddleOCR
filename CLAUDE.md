@@ -12,9 +12,9 @@
   - `labapp/`：远程实验室的手机端，运行在单独的 `:lab` 进程里。
 - `bench/android/vmclip/`：剪贴板的客户机助手，Gradle 编成 assets 里的 `vmclip.jar`。
 - `bench/android/lab/`：远程实验室协议和云端工具 `tools/vmlab.py`，离线自检脚本 `check-lab.sh`。
-- `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0112（0056a、0056b 有；0061、0062、0068、0069、0071 没有；0081–0084 是 v128 的四项同址加速，0085–0089 是它们的修正和内存、空闲方面老问题的修正；0090 是采样诊断，0091 是 v129 的同步修正；0092–0106 是 v134 的 GPU 直通，0107–0112 是 v135 的 fdsan 崩溃修正和出错现场），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
-- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v135）。
-- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 135。每发一个给手机的包加 1。
+- `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0117（0056a、0056b 有；0061、0062、0068、0069、0071 没有；0081–0084 是 v128 的四项同址加速，0085–0089 是它们的修正和内存、空闲方面老问题的修正；0090 是采样诊断，0091 是 v129 的同步修正；0092–0106 是 v134 的 GPU 直通，0107–0112 是 v135 的 fdsan 崩溃修正和出错现场，0113–0117 是 v136 的直通诊断），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
+- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v136）。
+- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 136。每发一个给手机的包加 1。
 
 ## 设备
 - 主力机：一加 PJZ110，骁龙 8 Elite（SM8750，Adreno 830），Android 16，内核 6.6.89，**没有 root**。官方 A14 虚拟机在这台上开机成功过。**绝不能远程控制这台。**
@@ -67,7 +67,14 @@
 - **v122 novmap 实验内核**：从没开过机，APK 已经丢了；要重测得用 `VMAP_STACK=0 bash android/build-app.sh` 重新编。
 - **fork 太慢**：cohost 模式下创建进程比手机原生慢约 24 倍，宿主 clone 要拷贝约 1935 个 VMA。v128 写了两个默认关的开关（模板进程 `cohost_tmpl`、按需映射 `cohost_lazy`），效果没测过；进程池仍只有设计，见 `android/docs/cohost-fork-pool.md`。
 - **画面卡顿（#82）**：说好要做的 gfxinfo / SurfaceFlinger 帧统计还没做。
-- **GPU 直通（v134 起，Turnip 路线）还没成功开过一次安卓**：v134 在主力机上 GPU 直通测试全过（Turnip 认出 Adreno 830），带直通开机时用 GPU 的进程陆续被杀，30 秒后内核退出 139。v135 修了 bionic fdsan 的问题（`gpu-turnip.md` §3.10），手机上还没验证。再出事先看日志里最早的 `cohost: fault #`。改 `cohost: fault #`、`cohost: lost`、`kgslpt: lost/all` 这些行时 `LogDigest.Faults` 要一起改。默认关，每台单独开，只能在同址模式用。设计和接口见 `android/docs/gpu-turnip.md`，它和旧的 `gpu-passthrough.md`、`gpu-all-versions.md` 不一致时以它为准。先看「开发者选项 → GPU 直通测试」的结果。改 vinit 里 `VMGPU FAIL`、`hwc3 fence patch`、`fps patch`、`gpu-hello`、`kgslpt:`、`vmbuf:` 这些行时，App 的解析要一起改。驱动、渲染器、内核、vinit 必须同一次打包。
+- **GPU 直通（v134 起，Turnip 路线）能开进安卓了**：v135 在主力机上 2026-12-24 开了四次，都到桌面（第一次 13.1 秒）。默认关，每台单独开，只能在同址模式用。设计和接口见 `android/docs/gpu-turnip.md`。
+  - A830 上分块渲染（GMEM）画出来是错位的，`TU_DEBUG=sysmem` 就正常；v136 起驱动默认这样（Turnip 补丁 0004），**v136 还没在手机上验证**。根因没找到，别写成「GMEM 修好了」。`tiles.gmem` 报 `info=clean` 才能考虑去掉。
+  - 系统界面崩过一次（Vulkan 界面 + 分块渲染，HWUI「device lost」），原因没查到。再出现先看摘要的「原生崩溃」、`kgslpt: hosterr` 和 `kgslpt: note of pid`。
+  - 改 `cohost: fault #`、`cohost: lost`、`kgslpt: lost/all/hosterr/note` 这些行时，`LogDigest.Faults` 和 `GpuPass.java` 要一起改。
+  - 只在主力机（A830）上开过；备用机的 A740 没试过。
+  - 带直通开不了机时，先看日志里最早的 `cohost: fault #`，再看「开发者选项 → GPU 直通测试」的结果。
+  - `gpu-turnip.md` 和旧的 `gpu-passthrough.md`、`gpu-all-versions.md` 不一致时以它为准。
+  - 改 vinit 里 `VMGPU FAIL`、`hwc3 fence patch`、`fps patch`、`gpu-hello`、`kgslpt:`、`vmbuf:` 这些行时，App 的解析要一起改。驱动、渲染器、内核、vinit 必须同一次打包。
 - **屏幕刷新率切换（v134）**：主力机自检里 120 ↔ 60 切换通过（一次），别的手机没试过。见 `android/docs/refresh-rate.md`；自检里有一项。
 - 其他还开着的：zygote 偶发 "poll failed"（#64）、A13 及以下的 GSI。
 - v126 有意没做：录音、两边共用的文件夹、能点的悬浮小窗、手机输入法直接打进虚拟机、定位、传感器、录屏带声音、开着机拍快照。

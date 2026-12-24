@@ -1,0 +1,454 @@
+Subject: [PATCH] um: kgslpt: which calls the host refused, and where the GPU faulted
+
+/proc/kgslpt counted the errors of the host's kgsl, by command. One of them
+is enough to end a guest process: a Vulkan driver takes an error of a
+submission or a wait for a lost device, and Android's UI library aborts when
+its device is lost. That happened once on the phone, and the count did not
+say which error it was, of what context, or whose.
+
+Keep the last 16 kinds with all of that ("hosterr" lines), count what is
+repeated, and put the first of each on the console, which outlives the guest.
+Errors that the caller retries (-EINTR and the like) are only counted.
+
+For a context that the host gave up, ask it for the page faults
+(GET_FAULT_REPORT). It keeps them for contexts made with
+KGSL_CONTEXT_FAULT_INFO, so that flag goes to the host with every context;
+the guest's struct does not show it. No address means the GPU hung. A
+GPU_RESET_STAT that finds a reset is noted too: that call goes well, and the
+host tells it once.
+
+What the guest gets back is as before.
+
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+index b5cb8e8fa..8aaffdc0f 100644
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -48,7 +48,7 @@ obj-$(CONFIG_UML_PCI_OVER_VFIO) += vfio_uml.o
+ obj-$(CONFIG_UML_GOLDFISH_PIPE) += goldfish_pipe_kern.o goldfish_pipe_user.o
+ obj-$(CONFIG_UML_VMSND) += vmsnd_kern.o vmsnd_user.o
+ obj-$(CONFIG_UML_KGSLPT) += kgslpt_kern.o kgslpt_marshal.o kgslpt_rules.o
+-obj-$(CONFIG_UML_KGSLPT) += kgslpt_fence.o kgslpt_fence_user.o kgslpt_wait.o kgslpt_mem.o
++obj-$(CONFIG_UML_KGSLPT) += kgslpt_fence.o kgslpt_fence_user.o kgslpt_wait.o kgslpt_mem.o kgslpt_err.o
+ obj-$(CONFIG_UML_KGSLPT) += hostfd_kern.o hostfd_user.o vmbuf_kern.o vmbuf_user.o dmaheap_kern.o
+ obj-$(CONFIG_UML_KGSLPT_SELFTEST) += kgslpt_test.o
+ 
+diff --git a/arch/um/drivers/kgslpt_err.c b/arch/um/drivers/kgslpt_err.c
+new file mode 100644
+index 000000000..1386f5404
+--- /dev/null
++++ b/arch/um/drivers/kgslpt_err.c
+@@ -0,0 +1,254 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * What the host's kgsl refused, for /proc/kgslpt ("hosterr") and the console
++ * (android/docs/gpu-turnip.md, section 3).
++ *
++ * One such answer can end a guest process: a Vulkan driver takes an error from
++ * a submission or a wait for a lost device, and Android's UI library aborts
++ * when it has lost its own. The counters say that there was an error, not
++ * which. So each kind is kept with the call, the error, the context and who
++ * asked, the last ones of them, and what comes again is only counted.
++ *
++ * A context that the host has given up (-EDEADLK: the GPU hung in it, or
++ * faulted several times in a row) answers one question more: at which GPU
++ * addresses it faulted. The host keeps those for contexts that were made with
++ * KGSL_CONTEXT_FAULT_INFO, so kgslpt_kern.c asks for that; a host that is too
++ * old for the flag leaves it out. No address means a hang, not a page fault.
++ *
++ * GPU_RESET_STAT is the other way a driver finds out. That call goes well, and
++ * the host forgets the answer with it, so it is looked at as it passes by.
++ */
++#include <linux/atomic.h>
++#include <linux/ctype.h>
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/printk.h>
++#include <linux/ratelimit.h>
++#include <linux/sched.h>
++#include <linux/sched/clock.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <os.h>
++#include "kgslpt_err.h"
++#include "kgslpt_marshal.h"
++#include "kgslpt_uapi.h"
++
++#define KGSLPT_ERRS	16
++#define KGSLPT_PFS	4	/* fault addresses kept of one context */
++
++struct kgslpt_err {
++	u32 cmd, ctx, stat, n;
++	int err;
++	pid_t pid, tgid;
++	char comm[TASK_COMM_LEN], proc[TASK_COMM_LEN];
++	u64 first, last;		/* ns, as in the kernel log */
++	int npf;			/* page faults the host knows of, -errno: it did not say */
++	struct { u64 addr; u32 type; } pf[KGSLPT_PFS];
++};
++
++/* for the host: kmalloc() memory, which every host process maps */
++struct kgslpt_err_buf {
++	struct kgslpt_fault_report rep;
++	struct kgslpt_fault list[2];
++	struct kgslpt_pagefault pf[KGSLPT_PFS];
++};
++
++static struct kgslpt_err kgslpt_errs[KGSLPT_ERRS];
++static u32 kgslpt_nerr;			/* ever: the next one's place */
++static DEFINE_SPINLOCK(kgslpt_err_lock);
++static atomic_long_t kgslpt_err_again;	/* -EINTR and the like, which the caller repeats */
++
++static const char *err_cmd_name(u32 cmd)
++{
++	u32 i;
++
++	for (i = 0; i < kp_g2_table.n; i++)
++		if (kp_g2_table.r[i].cmd == cmd)
++			return kp_g2_table.r[i].name;
++	return "?";
++}
++
++/* the context a call is about, 0: none (kgsl numbers them from 1) */
++static u32 err_ctx(u32 cmd, const void *top)
++{
++	switch (cmd) {
++	case KGSLPT_IOCTL_GPU_COMMAND:
++		return ((const struct kgslpt_gpu_command *)top)->context_id;
++	case KGSLPT_IOCTL_WAITTIMESTAMP_CTXTID:
++		return ((const struct kgslpt_waittimestamp_ctxtid *)top)->context_id;
++	case KGSLPT_IOCTL_READTIMESTAMP_CTXTID:
++		return ((const struct kgslpt_readtimestamp_ctxtid *)top)->context_id;
++	case KGSLPT_IOCTL_TIMESTAMP_EVENT:
++		return ((const struct kgslpt_timestamp_event *)top)->context_id;
++	case KGSLPT_IOCTL_DRAWCTXT_DESTROY:
++		return ((const struct kgslpt_drawctxt_destroy *)top)->drawctxt_id;
++	}
++	return 0;
++}
++
++/* where the GPU faulted, by the host's list; it has one for a context that it gave up only */
++static void err_page_faults(int host_fd, struct kgslpt_err *e)
++{
++	struct kgslpt_err_buf *b = kzalloc_obj(*b);
++	long ret;
++	int i, n;
++
++	e->npf = -ENOMEM;
++	if (!b)
++		return;
++	b->rep.faultlist = (unsigned long)b->list;
++	b->rep.faultnents = ARRAY_SIZE(b->list);
++	b->rep.faultsize = sizeof(b->list[0]);
++	b->rep.context_id = e->ctx;
++	/* first how many of which type, then, with a place for them, the faults */
++	ret = os_ioctl_generic(host_fd, KGSLPT_IOCTL_GET_FAULT_REPORT, (unsigned long)&b->rep);
++	if (ret < 0) {
++		e->npf = ret;
++		goto out;
++	}
++	e->npf = 0;
++	if (b->list[0].type != KGSLPT_FAULT_TYPE_PAGEFAULT || !b->list[0].count)
++		goto out;
++	e->npf = min_t(u32, b->list[0].count, INT_MAX);
++	n = min(e->npf, KGSLPT_PFS);
++	b->list[0].fault = (unsigned long)b->pf;
++	b->list[0].count = n;
++	b->list[0].size = sizeof(b->pf[0]);
++	if (os_ioctl_generic(host_fd, KGSLPT_IOCTL_GET_FAULT_REPORT, (unsigned long)&b->rep) < 0)
++		goto out;
++	for (i = 0; i < n; i++) {
++		e->pf[i].addr = b->pf[i].fault_addr;
++		e->pf[i].type = b->pf[i].fault_type;
++	}
++out:
++	kfree(b);
++}
++
++/* a guest program's name on a line of ours: nothing that could pass for a field or a line */
++static void err_comm(char *to, const char *from)
++{
++	int k;
++
++	for (k = 0; k < TASK_COMM_LEN - 1 && from[k]; k++)
++		to[k] = isascii(from[k]) && (isalnum(from[k]) || from[k] == '.' || from[k] == '-') ?
++			from[k] : '_';
++	to[k] = 0;
++}
++
++/* at most KGSLPT_ERR_LINE, which vinit and the App read as one line */
++static void err_line(char *buf, size_t size, const struct kgslpt_err *e)
++{
++	int i, n;
++
++	n = scnprintf(buf, size, "cmd=%s err=%d ctx=%u stat=%u n=%u pid=%d comm=%s tgid=%d proc=%s first_ms=%llu last_ms=%llu pf=%d",
++		      err_cmd_name(e->cmd), e->err, e->ctx, e->stat, e->n, e->pid, e->comm,
++		      e->tgid, e->proc, e->first / 1000000, e->last / 1000000, e->npf);
++	for (i = 0; i < KGSLPT_PFS && i < e->npf; i++)
++		n += scnprintf(buf + n, size - n, " pf%d=%#llx/%#x", i, e->pf[i].addr, e->pf[i].type);
++}
++
++static void err_note(int host_fd, u32 cmd, u32 ctx, int err, u32 stat)
++{
++	static DEFINE_RATELIMIT_STATE(rs, 10 * HZ, 8);
++	const u64 now = local_clock();
++	const pid_t tgid = task_tgid_nr(current);
++	char line[KGSLPT_ERR_LINE];
++	struct kgslpt_err e, *o;
++	unsigned long flags;
++	u32 i;
++
++	spin_lock_irqsave(&kgslpt_err_lock, flags);
++	for (i = 0; i < min_t(u32, kgslpt_nerr, KGSLPT_ERRS); i++) {
++		o = &kgslpt_errs[i];
++		if (o->cmd != cmd || o->ctx != ctx || o->err != err || o->stat != stat || o->tgid != tgid)
++			continue;
++		o->n++;
++		o->last = now;
++		spin_unlock_irqrestore(&kgslpt_err_lock, flags);
++		return;
++	}
++	spin_unlock_irqrestore(&kgslpt_err_lock, flags);
++
++	e = (struct kgslpt_err) {
++		.cmd = cmd, .ctx = ctx, .stat = stat, .err = err, .n = 1,
++		.pid = task_pid_nr(current), .tgid = tgid, .first = now, .last = now,
++	};
++	err_comm(e.comm, current->comm);
++	err_comm(e.proc, current->group_leader->comm);
++	if (ctx && (stat || err == -EDEADLK || err == -EPROTO))
++		err_page_faults(host_fd, &e);
++
++	/* two threads may each have come here with the same: two lines then, not a wrong one */
++	spin_lock_irqsave(&kgslpt_err_lock, flags);
++	kgslpt_errs[kgslpt_nerr++ % KGSLPT_ERRS] = e;
++	spin_unlock_irqrestore(&kgslpt_err_lock, flags);
++
++	if (__ratelimit(&rs)) {
++		err_line(line, sizeof(line), &e);
++		pr_err("kgslpt: hosterr %s\n", line);
++	}
++}
++
++/*
++ * After every host call, with its struct as the host left it (which is as the
++ * guest's was, if the call failed) and the context a GETPROPERTY was asked
++ * about, which the answer has overwritten.
++ */
++void kgslpt_err_check(int host_fd, u32 cmd, const void *top, u32 asked, long ret)
++{
++	const struct kgslpt_device_getproperty *p = top;
++	u32 stat;
++
++	if (likely(ret >= 0)) {
++		if (likely(cmd != KGSLPT_IOCTL_GETPROPERTY) ||
++		    p->type != KGSLPT_PROP_GPU_RESET_STAT || p->sizebytes < sizeof(stat) || !p->value)
++			return;
++		stat = *(const u32 *)(unsigned long)p->value;
++		if (stat)
++			err_note(host_fd, cmd, asked, 0, stat);
++		return;
++	}
++	switch (ret) {
++	case -EINTR:
++	case -EAGAIN:
++	case -ETIMEDOUT:
++	case -ERESTARTSYS:
++		atomic_long_inc(&kgslpt_err_again);
++		return;
++	}
++	err_note(host_fd, cmd, err_ctx(cmd, top), ret, 0);
++}
++
++/* the context id in the buffer of a GPU_RESET_STAT, before the host puts the answer there */
++u32 kgslpt_err_asked(u32 cmd, const void *top)
++{
++	const struct kgslpt_device_getproperty *p = top;
++
++	if (likely(cmd != KGSLPT_IOCTL_GETPROPERTY) || p->type != KGSLPT_PROP_GPU_RESET_STAT ||
++	    p->sizebytes < sizeof(u32) || !p->value)
++		return 0;
++	return *(const u32 *)(unsigned long)p->value;
++}
++
++/* the newest first */
++void kgslpt_err_show(struct seq_file *m)
++{
++	char line[KGSLPT_ERR_LINE];
++	struct kgslpt_err e;
++	unsigned long flags;
++	u32 i, n;
++
++	spin_lock_irqsave(&kgslpt_err_lock, flags);
++	n = kgslpt_nerr;
++	spin_unlock_irqrestore(&kgslpt_err_lock, flags);
++	seq_printf(m, "hosterrs kinds=%u again=%ld\n", n, atomic_long_read(&kgslpt_err_again));
++	for (i = 0; i < min_t(u32, n, KGSLPT_ERRS); i++) {
++		spin_lock_irqsave(&kgslpt_err_lock, flags);
++		e = kgslpt_errs[(n - 1 - i) % KGSLPT_ERRS];
++		spin_unlock_irqrestore(&kgslpt_err_lock, flags);
++		err_line(line, sizeof(line), &e);
++		seq_printf(m, "hosterr %u %s\n", i, line);
++	}
++}
+diff --git a/arch/um/drivers/kgslpt_err.h b/arch/um/drivers/kgslpt_err.h
+new file mode 100644
+index 000000000..8828e3afa
+--- /dev/null
++++ b/arch/um/drivers/kgslpt_err.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* kgsl passthrough: which calls the host's kgsl refused, and why (kgslpt_err.c) */
++#ifndef KGSLPT_ERR_H
++#define KGSLPT_ERR_H
++
++#include <linux/types.h>
++
++/* with "kgslpt: hosterr " or a number before it, a line stays below the 400 that vinit reads */
++#define KGSLPT_ERR_LINE		360
++
++struct seq_file;
++
++/* before the host call, and what it says is kgslpt_err_check()'s @asked after it */
++u32 kgslpt_err_asked(u32 cmd, const void *top);
++void kgslpt_err_check(int host_fd, u32 cmd, const void *top, u32 asked, long ret);
++void kgslpt_err_show(struct seq_file *m);
++
++#endif
+diff --git a/arch/um/drivers/kgslpt_kern.c b/arch/um/drivers/kgslpt_kern.c
+index 11a5414c0..693c8e4d2 100644
+--- a/arch/um/drivers/kgslpt_kern.c
++++ b/arch/um/drivers/kgslpt_kern.c
+@@ -24,7 +24,8 @@
+  *    dma-bufs hostfd_kern.c, sync files kgslpt_fence.c;
+  *  - the one ioctl that waits for the GPU does not go to the host as it is,
+  *    that would hold a virtual CPU for as long: kgslpt_wait.c;
+- *  - GPU memory is counted by process and in all: kgslpt_mem.c.
++ *  - GPU memory is counted by process and in all: kgslpt_mem.c;
++ *  - what the host refused, and who had asked: kgslpt_err.c.
+  *
+  * Off by default. The device exists, and the host driver is reachable, only
+  * with "kgslpt=1" on the kernel command line (the App adds it for the
+@@ -61,6 +62,7 @@
+ #include <asm/hostdev.h>
+ #include <os.h>
+ #include "hostfd.h"
++#include "kgslpt_err.h"
+ #include "kgslpt_fence.h"
+ #include "kgslpt_marshal.h"
+ 
+@@ -284,11 +286,25 @@ static void kgslpt_op_fd_out_abort(void *ctx, void *tok)
+ static long kgslpt_op_host_ioctl(void *ctx, kp_u32 cmd, void *kbuf)
+ {
+ 	struct kgslpt_file *kf = ((struct kgslpt_call *)ctx)->kf;
+-
+-	if (cmd == KGSLPT_IOCTL_WAITTIMESTAMP_CTXTID)
+-		return kgslpt_wait(kf->hostfd, kbuf);
+-	/* -EINTR and the like go back to the guest as they are: no loop here */
+-	return os_ioctl_generic(kf->hostfd, cmd, (unsigned long)kbuf);
++	const u32 asked = kgslpt_err_asked(cmd, kbuf);
++	struct kgslpt_drawctxt_create *cc = kbuf;
++	long ret;
++
++	if (cmd == KGSLPT_IOCTL_WAITTIMESTAMP_CTXTID) {
++		ret = kgslpt_wait(kf->hostfd, kbuf);
++	} else if (cmd == KGSLPT_IOCTL_DRAWCTXT_CREATE) {
++		const u32 flags = cc->flags;
++
++		/* only for kgslpt_err.c: the guest is not told */
++		cc->flags |= KGSLPT_CTX_FAULT_INFO;
++		ret = os_ioctl_generic(kf->hostfd, cmd, (unsigned long)kbuf);
++		cc->flags = (cc->flags & ~KGSLPT_CTX_FAULT_INFO) | (flags & KGSLPT_CTX_FAULT_INFO);
++	} else {
++		/* -EINTR and the like go back to the guest as they are: no loop here */
++		ret = os_ioctl_generic(kf->hostfd, cmd, (unsigned long)kbuf);
++	}
++	kgslpt_err_check(kf->hostfd, cmd, kbuf, asked, ret);
++	return ret;
+ }
+ 
+ static kp_u64 kgslpt_op_now_ns(void *ctx)
+@@ -648,6 +664,7 @@ static int kgslpt_show(struct seq_file *m, void *v)
+ 		   KGSLPT_ULL(READ_ONCE(s->rollback_fail)), atomic_long_read(&kgslpt_acl_denied),
+ 		   KGSLPT_ULL(READ_ONCE(s->bounce_max)), KGSLPT_ULL(READ_ONCE(s->refused)),
+ 		   atomic_long_read(&kgslpt_quota_refused));
++	kgslpt_err_show(m);
+ 	kgslpt_show_more(m, &hs);
+ 	for (i = 0; i < kp_g2_table.n; i++) {
+ 		const struct kp_rule *r = &kp_g2_table.r[i];
+diff --git a/arch/um/drivers/kgslpt_uapi.h b/arch/um/drivers/kgslpt_uapi.h
+index 75c15e036..5b13d0925 100644
+--- a/arch/um/drivers/kgslpt_uapi.h
++++ b/arch/um/drivers/kgslpt_uapi.h
+@@ -25,6 +25,7 @@ _Static_assert(sizeof(void *) == 8, "kgslpt: LP64 only");
+ #define KGSLPT_IOC_R 2u
+ 
+ #define KGSLPT_PROP_DEVICE_INFO   0x1u
++#define KGSLPT_PROP_GPU_RESET_STAT 0x9u	/* in: a context id, out: KGSL_CTX_STAT_*, 0 = nothing happened to it */
+ #define KGSLPT_PROP_SECOND_PTR_A  0x27u	/* GETPROPERTY types whose value holds a pointer: never forwarded (and not in the allowlist) */
+ #define KGSLPT_PROP_SECOND_PTR_B  0x28u
+ #define KGSLPT_PROP_GPU_VA64_SIZE 0x2Cu	/* exactly 8 bytes */
+@@ -42,6 +43,7 @@ _Static_assert(sizeof(void *) == 8, "kgslpt: LP64 only");
+ #define KGSLPT_CTX_TYPE_ANY       0u
+ #define KGSLPT_CTX_TYPE_GL        1u
+ #define KGSLPT_CTX_TYPE_VK        5u
++#define KGSLPT_CTX_FAULT_INFO     0x40000000u	/* keep the addresses of its page faults (GET_FAULT_REPORT) */
+ #define KGSLPT_CTX_FLAGS_OK \
+ 	(0x00000001u | 0x00000002u | 0x00000004u | 0x00000008u | 0x00000010u | 0x00000020u | \
+ 	 0x00000040u | 0x00000080u | 0x00000100u | 0x00000200u | 0x00000400u | 0x00000800u | \
+@@ -299,6 +301,37 @@ struct kgslpt_gpu_command {
+ #define KGSLPT_IOCTL_GPUOBJ_SYNC       KGSLPT_IOC(KGSLPT_IOC_W, 0x49, sizeof(struct kgslpt_gpuobj_sync))
+ #define KGSLPT_IOCTL_GPU_COMMAND       KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x4A, sizeof(struct kgslpt_gpu_command))
+ 
++/*
++ * Not for the guest, there is no rule for it: kgslpt_err.c asks it about a
++ * context that the host has given up. The first call, with every fault 0, says
++ * how many there are of which type; the second, with places for them, which.
++ */
++struct kgslpt_fault_report {
++	kgslpt_u64 faultlist;		/* struct kgslpt_fault * */
++	kgslpt_u32 faultnents;
++	kgslpt_u32 faultsize;
++	kgslpt_u32 context_id;
++	kgslpt_u32 pad_;
++};
++
++struct kgslpt_fault {
++	kgslpt_u64 fault;		/* struct kgslpt_pagefault * */
++	kgslpt_u32 type;
++	kgslpt_u32 count;
++	kgslpt_u32 size;
++	kgslpt_u32 pad_;
++};
++
++struct kgslpt_pagefault {
++	kgslpt_u64 fault_addr;
++	kgslpt_u64 reserved[2];
++	kgslpt_u32 fault_type;		/* 1 read, 2 write, 4 not mapped, 8 no permission, 0x10 external, 0x20 stalled */
++	kgslpt_u32 pad_;
++};
++
++#define KGSLPT_FAULT_TYPE_PAGEFAULT 1u
++#define KGSLPT_IOCTL_GET_FAULT_REPORT  KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x5E, sizeof(struct kgslpt_fault_report))
++
+ /* the numbers the phone's kgsl uses (G0A/G0B logs, kgsl_uapi_min.h) */
+ _Static_assert(KGSLPT_IOCTL_GETPROPERTY == 0xc0180902u, "GETPROPERTY");
+ _Static_assert(KGSLPT_IOCTL_DRAWCTXT_CREATE == 0xc0080913u, "DRAWCTXT_CREATE");
+@@ -319,6 +352,7 @@ _Static_assert(KGSLPT_IOCTL_GPUOBJ_FREE == 0x40200946u, "GPUOBJ_FREE");
+ _Static_assert(KGSLPT_IOCTL_GPUOBJ_IMPORT == 0xc0200948u, "GPUOBJ_IMPORT");
+ _Static_assert(KGSLPT_IOCTL_GPUOBJ_SYNC == 0x40100949u, "GPUOBJ_SYNC");
+ _Static_assert(KGSLPT_IOCTL_GPU_COMMAND == 0xc040094au, "GPU_COMMAND");
++_Static_assert(KGSLPT_IOCTL_GET_FAULT_REPORT == 0xc018095eu, "GET_FAULT_REPORT");
+ 
+ _Static_assert((KGSLPT_CTX_FLAGS_OK & KGSLPT_CTX_REFUSED_FLAGS) == 0, "ctx flags overlap");
+ _Static_assert((KGSLPT_CTX_FLAGS_OK & KGSLPT_CTX_TYPE_MASK) == 0, "ctx type is checked apart");
+@@ -333,6 +367,8 @@ _Static_assert(__builtin_offsetof(struct kgslpt_device_getproperty, sizebytes) =
+ _Static_assert(sizeof(struct kgslpt_drawctxt_create) == 8, "drawctxt_create");
+ _Static_assert(__builtin_offsetof(struct kgslpt_drawctxt_create, drawctxt_id) == 4, "drawctxt_create.id");
+ _Static_assert(sizeof(struct kgslpt_drawctxt_destroy) == 4, "drawctxt_destroy");
++_Static_assert(sizeof(struct kgslpt_fault) == 24, "fault");
++_Static_assert(sizeof(struct kgslpt_pagefault) == 32, "pagefault");
+ _Static_assert(sizeof(struct kgslpt_gpumem_alloc_id) == 48, "alloc_id");
+ _Static_assert(__builtin_offsetof(struct kgslpt_gpumem_alloc_id, size) == 8, "alloc_id.size");
+ _Static_assert(__builtin_offsetof(struct kgslpt_gpumem_alloc_id, mmapsize) == 16, "alloc_id.mmapsize");

@@ -242,6 +242,12 @@ public final class LogDigestTest {
       has(d, "==" + t + "==", "小标题");
     has(d, DEVICE, "设备行");
     has(d, "日志：" + s.lines.size() + " 行", "行数");
+    // 别的段把篇幅占满时（reserve 的上限是 16000），这几节也要在
+    for (int reserve : new int[] {6300, 11_500, 16_000}) {
+      String r = LogDigest.digest(s.lines, DEVICE, ERR, reserve);
+      ok(r.length() <= LogDigest.MAX_CHARS - reserve + 3000 && !r.contains("超长截断"), "留 " + reserve + " 时基础摘要 " + r.length());
+      for (String t : new String[] {"启动信息", "里程碑", "崩溃线索", "最后 120 行", "出错行"}) ok(sec(r, t).length() >= Math.min(sec(d, t).length(), 150), "留 " + reserve + " 时「" + t + "」有内容，实际 " + sec(r, t).length() + " / " + sec(d, t).length());
+    }
 
     String info = sec(d, "启动信息");
     has(info, "启动：mem=2048M", "App 的启动行");

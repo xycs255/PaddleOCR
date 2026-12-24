@@ -35,7 +35,8 @@ final class SelfCheck {
   static final String FILE = "selfcheck.txt", TITLE = "一键自检";
   /** 摘要里这一节最多这么多字 */
   static final int BUDGET = 1800;
-  private static final int DETAIL_MAX = 150;
+  /** 崩溃的调用栈最多这么多字 */
+  private static final int DETAIL_MAX = 150, CRASH_BUDGET = 6000;
 
   /** 引擎和手机那边 */
   interface Host {
@@ -76,6 +77,9 @@ final class SelfCheck {
     /** 换一档屏幕刷新率再换回来：{状态, 说明} */
     Object[] refresh() throws IOException;
 
+    /** 这次开机的原生崩溃（{@link Tombstones#script}），顺便记下来给诊断摘要用 */
+    Tombstones.Found crashes(GuestShell.Tick tick) throws IOException;
+
     /** 现在不能试横屏的原因；null = 可以 */
     String cannotRotate();
 
@@ -105,12 +109,19 @@ final class SelfCheck {
     final String name;
     final int state;
     final String detail;
+    /** 很多行的详情（崩溃的调用栈）；没有是空的。诊断摘要里另有一节，所以 {@link Report#section} 不带它 */
+    final String more;
 
     Item(String id, String name, int state, String detail) {
+      this(id, name, state, detail, "");
+    }
+
+    Item(String id, String name, int state, String detail, String more) {
       this.id = id;
       this.name = name;
       this.state = state;
       this.detail = detail;
+      this.more = more;
     }
   }
 
@@ -172,9 +183,17 @@ final class SelfCheck {
       return b.toString();
     }
 
+    /** 单独复制自检结果时用：后面带上详情 */
+    String full() {
+      StringBuilder b = new StringBuilder(section());
+      for (Item i : items) if (!i.more.isEmpty()) b.append("--").append(i.name).append("--\n").append(i.more);
+      return b.toString();
+    }
+
     void save(File f) throws IOException {
       StringBuilder b = new StringBuilder("v1\t" + time + "\t" + version + (partial ? "\tpartial" : "") + "\n");
-      for (Item i : items) b.append(i.id).append('\t').append(i.state).append('\t').append(i.name).append('\t').append(i.detail).append('\n');
+      for (Item i : items) b.append(i.id).append('\t').append(i.state).append('\t').append(i.name).append('\t').append(i.detail)
+          .append(i.more.isEmpty() ? "" : "\t" + i.more.replace('\t', ' ').replace('\n', '\u0001')).append('\n');
       File t = new File(f.getPath() + ".tmp");
       try (FileOutputStream o = new FileOutputStream(t)) {
         o.write(b.toString().getBytes(StandardCharsets.UTF_8));
@@ -198,7 +217,7 @@ final class SelfCheck {
           String[] p = l[i].split("\t", -1);
           int st = Integer.parseInt(p[1]);
           if (st < OK || st > SKIP) return null;
-          items.add(new Item(p[0], p[2], st, p[3]));
+          items.add(new Item(p[0], p[2], st, p[3], p.length > 4 ? p[4].replace('\u0001', '\n') : ""));
         }
         return new Report(Long.parseLong(h[1]), h[2], items, h.length > 3);
       } catch (IOException | RuntimeException e) {
@@ -238,9 +257,8 @@ final class SelfCheck {
     this.h = h;
   }
 
-  /** 取消了也返回（partial = true）：已经测出来的留着，没做的标「没测」 */
-  Report run(String version) {
-    Check[] all = {
+  private Check[] checks() {
+    return new Check[] {
       new Check("shell", "命令通道", false, this::shell),
       new Check("system", "系统服务和时间", false, this::system),
       new Check("space", "内存和空间", false, this::space),
@@ -255,6 +273,14 @@ final class SelfCheck {
       new Check("refresh", "屏幕刷新率", false, this::refresh),
       new Check("sparse", "快照用的磁盘拷贝", true, this::sparse),
     };
+  }
+
+  /** 一共几项（界面上写的数） */
+  static final int COUNT = new SelfCheck(null).checks().length;
+
+  /** 取消了也返回（partial = true）：已经测出来的留着，没做的标「没测」 */
+  Report run(String version) {
+    Check[] all = checks();
     List<Item> items = new ArrayList<>();
     Object ses = h.session();
     String stop = ses == null ? "虚拟机没在运行" : null;
@@ -384,21 +410,31 @@ final class SelfCheck {
   }
 
   private Item system() throws IOException {
-    // 墓碑只算这次开机以后的；崩的是谁在「Cmdline:」那一行
     String o = sh("u=$(cut -d. -f1 /proc/uptime)\necho now=$(date +%s)\necho up=$u\n"
         + "echo bad=$(getprop | sed -n 's/^\\[init\\.svc\\.\\(.*\\)\\]: \\[restarting\\]$/\\1/p' | head -n 8)\n"
-        + "m=; for p in system_server surfaceflinger; do pidof $p >/dev/null || m=\"$m $p\"; done; echo gone=$m\n"
-        + "f=$(find /data/tombstones -name 'tombstone_??' -mmin -$((u / 60 + 1)) 2>/dev/null)\nset -- $f\necho crash=$#\n"
-        + "[ $# = 0 ] || echo who=$(grep -h -m1 '^Cmdline:' $f | sed 's/^Cmdline: *//; s/ .*//; s|.*/||' | sort | uniq -c | sort -rn | head -n 3)\nexit 0",
-        30_000, "查不了系统状态");
+        + "m=; for p in system_server surfaceflinger; do pidof $p >/dev/null || m=\"$m $p\"; done; echo gone=$m\nexit 0", 30_000, "查不了系统状态");
     if (!val(o, "gone").isEmpty()) return item(FAIL, "没在跑：" + val(o, "gone"));
-    String bad = val(o, "bad"), crash = val(o, "crash");
+    String bad = val(o, "bad");
     long off = num(val(o, "now"), 0) - h.now() / 1000;
     List<String> w = new ArrayList<>();
     if (!bad.isEmpty()) w.add("反复重启的服务：" + bad);
     if (Math.abs(off) > 30) w.add("虚拟机的时间" + (off > 0 ? "快" : "慢") + " " + Math.abs(off) + " 秒");
-    if (num(crash, 0) > 0) w.add("这次开机崩过 " + crash + " 个原生进程：" + val(o, "who"));
-    if (!w.isEmpty()) return item(WARN, join(w));
+    String more = "";
+    try {
+      Tombstones.Found f = h.crashes(tick);
+      if (f.count > 0) {
+        w.add(f.brief());
+        more = f.details(CRASH_BUDGET);
+      }
+    } catch (GuestShell.Cancelled e) {
+      throw e;
+    } catch (IOException e) {
+      w.add("没查成有没有原生进程崩溃：" + e.getMessage());
+    }
+    if (!w.isEmpty()) {
+      Item i = item(WARN, join(w));
+      return new Item(i.id, i.name, i.state, i.detail, more);
+    }
     return item(OK, "服务都在，时间差 " + Math.abs(off) + " 秒，开机 " + num(val(o, "up"), 0) / 60 + " 分钟没有原生进程崩溃");
   }
 
@@ -487,7 +523,7 @@ final class SelfCheck {
       boolean asleep = r.outText().contains("Asleep") || r.outText().contains("Dozing");
       int[] s = pixels(t.file("f0"));
       String size = s[0] + "×" + s[1];
-      if (s[2] > 1) return item(OK, size + "，画面正常（抽样有 " + (s[2] >= MANY ? "很多" : s[2] + " ") + "种颜色）");
+      if (s[2] > 1) return item(OK, size + "，画面正常（抽样有" + (s[2] >= MANY ? "很多" : " " + s[2] + " ") + "种颜色）");
       return asleep ? item(WARN, size + "，虚拟机的屏幕是关着的：点亮后再测一次") : item(FAIL, size + "，整个画面只有一种颜色（黑屏？）");
     }
   }

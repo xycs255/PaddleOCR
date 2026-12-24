@@ -1,0 +1,330 @@
+vulkan, tu: say why a device was lost, in every build
+
+vk_device_set_lost() uses vk_errorf(), which prints nothing in a release build
+unless the app has asked for messages. HWUI and most apps abort on a lost
+device, so nothing told which call had failed.
+
+The first loss of a device is now logged by the runtime, whoever finds it (the
+device or a queue), with file and line; the reasons have the errno, or the
+VkResult of the submission. On kgsl the line also has, for each context, the
+last time stamp sent and done, and what GPU_RESET_STAT says. It goes to logcat
+and, by a write() on /dev/kgsl-3d0, to the console of the VM (kernel patch
+"um: kgslpt: a driver in the guest can say on the console why it gave up").
+The kgsl of a phone has no write(): the call fails there and nothing else
+happens.
+
+--- a/src/vulkan/runtime/vk_device.h
++++ b/src/vulkan/runtime/vk_device.h
+@@ -213,6 +213,14 @@
+     */
+    VkResult (*check_status)(struct vk_device *device);
+ 
++   /** Called once when the device is lost, with the reason, a single line
++    *
++    * For a driver that has more to say about it, or somewhere else to say it:
++    * it does the logging then. NULL: the reason goes to mesa_loge(). It may be called from any thread, with locks of the queue or the driver
++    * held, and must neither wait nor use the queues.
++    */
++   void (*report_lost)(struct vk_device *device, const char *reason);
++
+    /* Get the device timestamp in the VK_TIME_DOMAIN_DEVICE_KHR domain */
+    VkResult (*get_timestamp)(struct vk_device *device, uint64_t *timestamp);
+ 
+@@ -396,6 +404,10 @@
+ 
+ void _vk_device_report_lost(struct vk_device *device);
+ 
++/* Counts a loss, and logs the first one of the device in every build. */
++void _vk_device_count_lost(struct vk_device *device,
++                           const char *file, int line, const char *msg);
++
+ static inline bool
+ vk_device_is_lost_no_report(struct vk_device *device)
+ {
+--- a/src/vulkan/runtime/vk_device.c
++++ b/src/vulkan/runtime/vk_device.c
+@@ -38,6 +38,7 @@
+ #include "util/detect_os.h"
+ #include "util/u_debug.h"
+ #include "util/hash_table.h"
++#include "util/log.h"
+ #include "util/perf/cpu_trace.h"
+ #include "util/ralloc.h"
+ #include "util/timespec.h"
+@@ -419,6 +420,31 @@
+            timeline_mode_str(device));
+ }
+ 
++void
++_vk_device_count_lost(struct vk_device *device,
++                      const char *file, int line, const char *msg)
++{
++   if (p_atomic_inc_return(&device->_lost.lost) != 1)
++      return;
++
++   const char *base = strrchr(file, '/');
++   char reason[256];
++   int len = snprintf(reason, sizeof(reason), "%s (%s:%d)", msg,
++                      base ? base + 1 : file, line);
++   for (int i = 0; i < MIN2(len, (int) sizeof(reason) - 1); i++) {
++      if (reason[i] == '\n')
++         reason[i] = ' ';
++   }
++
++   /* vk_errorf() is silent in a release build unless the app has asked for
++    * messages, and most apps abort on a lost device without a reason.
++    */
++   if (device->report_lost)
++      device->report_lost(device, reason);
++   else
++      mesa_loge("device lost: %s", reason);
++}
++
+ VkResult
+ _vk_device_set_lost(struct vk_device *device,
+                     const char *file, int line,
+@@ -428,14 +454,17 @@
+    if (vk_device_is_lost(device))
+       return VK_ERROR_DEVICE_LOST;
+ 
+-   p_atomic_inc(&device->_lost.lost);
+-   device->_lost.reported = true;
+-
+    va_list ap;
++   char text[200];
+    va_start(ap, msg);
+-   __vk_errorv(device, VK_ERROR_DEVICE_LOST, file, line, msg, ap);
++   vsnprintf(text, sizeof(text), msg, ap);
+    va_end(ap);
+ 
++   _vk_device_count_lost(device, file, line, text);
++   device->_lost.reported = true;
++
++   __vk_errorf(device, VK_ERROR_DEVICE_LOST, file, line, "%s", text);
++
+    vk_logd(VK_LOG_OBJS(device), "Timeline mode is %s.",
+            timeline_mode_str(device));
+ 
+--- a/src/vulkan/runtime/vk_queue.c
++++ b/src/vulkan/runtime/vk_queue.c
+@@ -32,6 +32,7 @@
+ #include "vk_command_pool.h"
+ #include "vk_common_entrypoints.h"
+ #include "vk_device.h"
++#include "vk_enum_to_str.h"
+ #include "vk_fence.h"
+ #include "vk_log.h"
+ #include "vk_physical_device.h"
+@@ -128,7 +129,8 @@
+    vsnprintf(queue->_lost.error_msg, sizeof(queue->_lost.error_msg), msg, ap);
+    va_end(ap);
+ 
+-   p_atomic_inc(&queue->base.device->_lost.lost);
++   _vk_device_count_lost(queue->base.device, file, line,
++                         queue->_lost.error_msg);
+ 
+    if (debug_get_bool_option("MESA_VK_ABORT_ON_DEVICE_LOSS", false)) {
+       _vk_device_report_lost(queue->base.device);
+@@ -594,7 +596,8 @@
+       if (wait_point != NULL)
+          submit->_wait_points[i] = wait_point;
+       if (unlikely(result != VK_SUCCESS))
+-         result = vk_queue_set_lost(queue, "Failed to unwrap sync wait");
++         result = vk_queue_set_lost(queue, "Failed to unwrap sync wait: %s",
++                                    vk_Result_to_str(result));
+ 
+       if (submit->waits[i].sync == NULL) {
+          /* We are about to lose track of this wait, if it has a temporary
+@@ -629,7 +632,8 @@
+       if (signal_point != NULL)
+          submit->_signal_points[i] = signal_point;
+       if (unlikely(result != VK_SUCCESS))
+-         result = vk_queue_set_lost(queue, "Failed to unwrap sync signal");
++         result = vk_queue_set_lost(queue, "Failed to unwrap sync signal: %s",
++                                    vk_Result_to_str(result));
+    }
+ 
+    /* For queues participating in emulation, redirect the submission to the
+@@ -699,14 +703,16 @@
+             result = VK_SUCCESS;
+             goto done;
+          } else if (result != VK_SUCCESS) {
+-            result = vk_queue_set_lost(queue, "Wait for time points failed");
++            result = vk_queue_set_lost(queue, "Wait for time points failed: %s",
++                              vk_Result_to_str(result));
+             goto done;
+          }
+       }
+ 
+       result = vk_queue_submit_final(queue, submit);
+       if (unlikely(result != VK_SUCCESS)) {
+-         result = vk_queue_set_lost(queue, "queue::driver_submit failed");
++         result = vk_queue_set_lost(queue, "driver_submit failed: %s",
++                           vk_Result_to_str(result));
+          goto done;
+       }
+ 
+@@ -759,13 +765,15 @@
+                                  submit->wait_count, submit->waits,
+                                  VK_SYNC_WAIT_PENDING, UINT64_MAX);
+       if (unlikely(result != VK_SUCCESS)) {
+-         vk_queue_set_lost(queue, "Wait for time points failed");
++         vk_queue_set_lost(queue, "Wait for time points failed: %s",
++                              vk_Result_to_str(result));
+          return 1;
+       }
+ 
+       result = vk_queue_submit_final(queue, submit);
+       if (unlikely(result != VK_SUCCESS)) {
+-         vk_queue_set_lost(queue, "queue::driver_submit failed");
++         vk_queue_set_lost(queue, "driver_submit failed: %s",
++                           vk_Result_to_str(result));
+          return 1;
+       }
+ 
+--- a/src/freedreno/vulkan/tu_kgsl_sync.h
++++ b/src/freedreno/vulkan/tu_kgsl_sync.h
+@@ -186,8 +186,8 @@
+ static VkResult
+ kgsl_lost(struct tu_device *device, const char *what, int err)
+ {
+-   return vk_device_set_lost(&device->vk, "%s failed: %s", what,
+-                             strerror(err));
++   return vk_device_set_lost(&device->vk, "%s failed: %s (errno %d)", what,
++                             strerror(err), err);
+ }
+ 
+ /* safe_ioctl is not enough as restarted waits would not adjust the timeout
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -10,6 +10,7 @@
+ #include <stdint.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
++#include <unistd.h>
+ 
+ #define __user
+ #include "ion/ion.h"
+@@ -1149,9 +1150,7 @@
+                           IOCTL_KGSL_GPU_AUX_COMMAND, &req);
+ 
+          if (ret) {
+-            result = vk_device_set_lost(&queue->device->vk,
+-                                        "bind submit failed: %s\n",
+-                                        strerror(errno));
++            result = kgsl_lost(queue->device, "GPU_AUX_COMMAND", errno);
+             kgsl_syncobj_destroy(&wait_sync);
+             goto fail_submit;
+          }
+@@ -1204,8 +1203,7 @@
+    kgsl_syncobj_destroy(&wait_sync);
+ 
+    if (ret) {
+-      result = vk_device_set_lost(&queue->device->vk, "submit failed: %s\n",
+-                                  strerror(submit_errno));
++      result = kgsl_lost(queue->device, "GPU_COMMAND", submit_errno);
+       goto fail_submit;
+    }
+ 
+@@ -1239,10 +1237,83 @@
+    return result;
+ }
+ 
++static const char *
++kgsl_reset_name(uint32_t stat)
++{
++   switch (stat) {
++   case KGSL_CTX_STAT_NO_ERROR: return "none";
++   case KGSL_CTX_STAT_GUILTY_CONTEXT_RESET_EXT: return "guilty";
++   case KGSL_CTX_STAT_INNOCENT_CONTEXT_RESET_EXT: return "innocent";
++   default: return "unknown";
++   }
++}
++
++/* Why the device is lost, and where its contexts are, for the console of the
++ * VM: /dev/kgsl-3d0 has a write() there that prints a line. It has none on a
++ * phone, the note is refused then and only logcat has it.
++ */
++static void
++kgsl_report_lost(struct vk_device *vk, const char *reason)
++{
++   struct tu_device *dev = container_of(vk, struct tu_device, vk);
++   char note[300];
++   int len = snprintf(note, sizeof(note), "device lost: %s", reason);
++
++   for (unsigned i = 0; i < TU_MAX_QUEUE_FAMILIES; i++) {
++      for (unsigned q = 0; q < dev->queue_count[i]; q++) {
++         struct tu_queue *queue = &dev->queues[i][q];
++         if (vk_queue_is_emulated(&queue->vk) || len >= (int) sizeof(note))
++            continue;
++
++         len += snprintf(note + len, sizeof(note) - len, "; ctx %u sent %d",
++                         queue->msm_queue_id, p_atomic_read(&queue->fence));
++
++         struct kgsl_cmdstream_readtimestamp_ctxtid read = {
++            .context_id = queue->msm_queue_id,
++            .type = KGSL_TIMESTAMP_RETIRED,
++         };
++         if (len < (int) sizeof(note)) {
++            if (safe_ioctl(dev->fd, IOCTL_KGSL_CMDSTREAM_READTIMESTAMP_CTXTID,
++                           &read))
++               len += snprintf(note + len, sizeof(note) - len,
++                               " done ? (errno %d)", errno);
++            else
++               len += snprintf(note + len, sizeof(note) - len, " done %u",
++                               read.timestamp);
++         }
++
++         /* The kernel forgets the status when it has told it, so after
++          * "GPU_RESET_STAT says guilty" this one is "none".
++          */
++         uint32_t stat = queue->msm_queue_id;
++         struct kgsl_device_getproperty prop = {
++            .type = KGSL_PROP_GPU_RESET_STAT,
++            .value = &stat,
++            .sizebytes = sizeof(stat),
++         };
++         if (len < (int) sizeof(note)) {
++            if (safe_ioctl(dev->fd, IOCTL_KGSL_DEVICE_GETPROPERTY, &prop))
++               len += snprintf(note + len, sizeof(note) - len,
++                               " reset ? (errno %d)", errno);
++            else
++               len += snprintf(note + len, sizeof(note) - len,
++                               " reset now %s (%u)", kgsl_reset_name(stat),
++                               stat);
++         }
++      }
++   }
++
++   mesa_loge("%s", note);
++   if (write(dev->fd, note, MIN2(len, (int) sizeof(note) - 1)) < 0) {
++      /* A phone, or an older VM: logcat has it. */
++   }
++}
++
+ static VkResult
+ kgsl_device_init(struct tu_device *dev)
+ {
+    dev->fd = dev->physical_device->local_fd;
++   dev->vk.report_lost = kgsl_report_lost;
+    return VK_SUCCESS;
+ }
+ 
+@@ -1286,11 +1357,15 @@
+          VkResult status = get_kgsl_prop(device->fd, KGSL_PROP_GPU_RESET_STAT,
+                                        &value, sizeof(value));
+          if (status != VK_SUCCESS)
+-            return vk_device_set_lost(&device->vk, "Failed to get GPU reset status");
++            return kgsl_lost(device, "GPU_RESET_STAT", errno);
+ 
+          if (value != KGSL_CTX_STAT_NO_ERROR &&
+             value != KGSL_CTX_STAT_INNOCENT_CONTEXT_RESET_EXT) {
+-            return vk_device_set_lost(&device->vk, "GPU faulted or hung");
++            return vk_device_set_lost(&device->vk,
++                                      "GPU faulted or hung: GPU_RESET_STAT "
++                                      "says %s (%u) for context %u",
++                                      kgsl_reset_name(value), value,
++                                      device->queues[i][q].msm_queue_id);
+          }
+       }
+    }

@@ -137,6 +137,62 @@ static VkResult VKAPI_CALL f_QueueSubmit(VkQueue q, uint32_t n, const VkSubmitIn
 		return VK_ERROR_DEVICE_LOST;
 	return NEXT(QueueSubmit)(q, n, s, f);
 }
+/* 分块渲染画错地方（照手机截图的样子）：第 2、5、8… 条 32 像素宽的显示左边 3 条的内容；608 行往下的内容整个高了 1216 行。
+   strips = 恒有；gmemstrips = 只在 TU_DEBUG 里有 gmem 时有，并且自称 Turnip。只动线性图 */
+static VkImage lin;
+static VkDeviceMemory lin_mem;
+static uint32_t *lin_px, lin_w, lin_h;
+static int strips(void) { return fault("strips") || (fault("gmemstrips") && strstr(getenv("TU_DEBUG") ? getenv("TU_DEBUG") : "", "gmem")); }
+static VkResult VKAPI_CALL f_CreateImage(VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *i)
+{
+	VkResult r = NEXT(CreateImage)(d, ci, a, i);
+	if (ci->tiling == VK_IMAGE_TILING_LINEAR)
+		lin = *i, lin_w = ci->extent.width, lin_h = ci->extent.height;
+	return r;
+}
+static VkResult VKAPI_CALL f_BindImageMemory(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize o)
+{
+	if (i == lin)
+		lin_mem = m;
+	return NEXT(BindImageMemory)(d, i, m, o);
+}
+static VkResult VKAPI_CALL f_MapMemory(VkDevice d, VkDeviceMemory m, VkDeviceSize o, VkDeviceSize n, VkMemoryMapFlags f, void **p)
+{
+	VkResult r = NEXT(MapMemory)(d, m, o, n, f, p);
+	if (lin_mem && m == lin_mem)
+		lin_px = *p;
+	return r;
+}
+static void VKAPI_CALL f_DestroyImage(VkDevice d, VkImage i, const VkAllocationCallbacks *a)
+{
+	if (i == lin)
+		lin = VK_NULL_HANDLE, lin_mem = VK_NULL_HANDLE, lin_px = NULL;
+	NEXT(DestroyImage)(d, i, a);
+}
+static void VKAPI_CALL f_GetPhysicalDeviceProperties2(VkPhysicalDevice p, VkPhysicalDeviceProperties2 *o)
+{
+	NEXT_I(GetPhysicalDeviceProperties2)(p, o);
+	for (VkBaseOutStructure *x = o->pNext; x; x = x->pNext)
+		if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES && getenv("GH_TURNIP"))
+			((VkPhysicalDeviceDriverProperties *)x)->driverID = VK_DRIVER_ID_MESA_TURNIP;
+}
+static void spoil(void)
+{
+	VkImageSubresource sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+	VkSubresourceLayout l;
+	uint32_t *old;
+	size_t pitch;
+	NEXT(GetImageSubresourceLayout)(dev, lin, &sr, &l);
+	pitch = l.rowPitch / 4;
+	old = malloc(l.rowPitch * lin_h);
+	memcpy(old, lin_px, l.rowPitch * lin_h);
+	for (size_t y = 0; y < lin_h; y++)
+		for (size_t x = 0; x < lin_w; x++) {
+			size_t sx = x / 32 % 3 == 2 && x >= 96 ? x - 96 : x, sy = y >= 608 && y + 1216 < lin_h ? y + 1216 : y;
+			lin_px[y * pitch + x] = old[sy * pitch + sx];
+		}
+	free(old);
+}
 static VkResult VKAPI_CALL f_GetFenceStatus(VkDevice d, VkFence f)
 {
 	if (fault("pollblocks"))
@@ -149,6 +205,14 @@ static VkResult VKAPI_CALL f_WaitForFences(VkDevice d, uint32_t n, const VkFence
 		return VK_TIMEOUT;
 	if (fault("earlywait") && t == UINT64_MAX)
 		return VK_SUCCESS; /* 谎报完成 */
+	if (lin_px && strips()) {
+		VkResult r = NEXT(WaitForFences)(d, n, f, all, t);
+		spoil();
+		return r;
+	}
+	if (lin_px && fault("gmemhang") && strstr(getenv("TU_DEBUG") ? getenv("TU_DEBUG") : "", "gmem"))
+		for (;;)
+			pause();
 	return NEXT(WaitForFences)(d, n, f, all, t);
 }
 static void VKAPI_CALL f_CmdClearColorImage(VkCommandBuffer c, VkImage i, VkImageLayout l, const VkClearColorValue *v, uint32_t n, const VkImageSubresourceRange *r)
@@ -189,7 +253,7 @@ static PFN_vkVoidFunction hook(const char *n)
 #define H(x) if (!strcmp(n, "vk" #x)) return (PFN_vkVoidFunction)f_##x;
 	H(EnumerateDeviceExtensionProperties) H(GetPhysicalDeviceExternalSemaphoreProperties) H(CreateDevice) H(GetDeviceProcAddr) H(GetDeviceQueue)
 	H(CreateSemaphore) H(GetSemaphoreFdKHR) H(ImportSemaphoreFdKHR) H(GetFenceFdKHR) H(ImportFenceFdKHR) H(QueueSubmit) H(GetFenceStatus)
-	H(WaitForFences) H(CmdClearColorImage) H(CmdPushConstants) H(CmdDispatch) H(AllocateMemory)
+	H(CreateImage) H(DestroyImage) H(BindImageMemory) H(MapMemory) H(GetPhysicalDeviceProperties2) H(WaitForFences) H(CmdClearColorImage) H(CmdPushConstants) H(CmdDispatch) H(AllocateMemory)
 #undef H
 	return NULL;
 }

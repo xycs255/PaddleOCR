@@ -532,6 +532,8 @@ static void t_many(void)
 	for (i = 0; i < 200; i++)
 		dma_fence_put(f[i]);
 	idle("many");
+	/* the peak stays: live= alone does not tell a leak from what is kept for a while */
+	T(kgslpt_fence_stats.live_max >= 200 && kgslpt_fence_stats.live_max < 300, "peak %d", kgslpt_fence_stats.live_max);
 }
 
 /* a count goes up just after the fence it counts has signalled */

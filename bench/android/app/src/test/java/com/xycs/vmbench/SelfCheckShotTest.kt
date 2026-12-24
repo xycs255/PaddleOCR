@@ -39,6 +39,20 @@ class SelfCheckShotTest {
     FileOutputStream(File("build/ui-shots/check-$name.png")).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
   }
 
+  private fun texts(v: View): String {
+    val b = StringBuilder()
+    fun walk(n: androidx.compose.ui.semantics.SemanticsNode) {
+      for (t in n.config.getOrElse(androidx.compose.ui.semantics.SemanticsProperties.Text) { emptyList() }) b.append(t.text).append('\n')
+      n.children.forEach(::walk)
+    }
+    fun find(x: View) {
+      if (x is androidx.compose.ui.node.RootForTest) walk(x.semanticsOwner.unmergedRootSemanticsNode)
+      if (x is android.view.ViewGroup) for (k in 0 until x.childCount) find(x.getChildAt(k))
+    }
+    find(v)
+    return b.toString()
+  }
+
   @Test fun shotsAndGates() {
     for (k in listOf(VmEngine::class.java, VmStore::class.java)) k.getDeclaredField("inst").apply { isAccessible = true }.set(null, null)
     val a = Robolectric.buildActivity(VmActivity::class.java).setup().get()
@@ -47,9 +61,11 @@ class SelfCheckShotTest {
     assertFalse(e.selfCheckRun())
     AppState.reset(Route.Detail(c.id), Route.SelfCheck(c.id))
     shot(a.window.decorView, "1-off")
+    assertTrue("写着一共几项", texts(a.window.decorView).contains("一共 ${SelfCheck.COUNT} 项"))
     val items = listOf(
       SelfCheck.Item("shell", "命令通道", SelfCheck.OK, "root 身份，安卓 14，来回 0.4 秒"),
-      SelfCheck.Item("system", "系统服务和时间", SelfCheck.WARN, "这次开机崩过 2 个原生进程：2 media.swcodec"),
+      SelfCheck.Item("system", "系统服务和时间", SelfCheck.WARN, "这次开机崩过 1 个原生进程：com.android.systemui（线程 RenderThread，SIGSEGV，开机第 22 秒）",
+        Tombstones.parse("@@ 1000\n@ 1022\n" + TombstonesTest.text("com.android.systemui", "RenderThread", "21:02:58", 20, "tu_fence_finish").substringBefore("memory near") + "\n@@@ 1").details(6000)),
       SelfCheck.Item("files", "传文件", SelfCheck.OK, "1.0 MB 来回一致，发 1.2 秒，列目录加取回 1.6 秒"),
       SelfCheck.Item("sound", "声音", SelfCheck.FAIL, "虚拟机里放了，手机这边没收到（虚拟机的声音服务没用上这张声卡？）"),
       SelfCheck.Item("net", "网络", SelfCheck.SKIP, "这台没开网络"),

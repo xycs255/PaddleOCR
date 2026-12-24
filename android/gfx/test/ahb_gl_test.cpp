@@ -366,6 +366,7 @@ static void testCompose(Cli& c) {
     CHECK(expect(red, blue));
     say("合成", readCb(target, w, h, F::R8G8B8A8_UNORM, 4));
     if (gOn) {
+        CHECK(has("swap=0") && has("swap_max_ms=0.0"));  // 没有窗口就没有送显
         CHECK(has("compose_wait=0"));  // 没交出去过的缓冲不用等
         Guest ga(c, a), gb(c, b);
         CHECK(ga.ok() && gb.ok());

@@ -43,7 +43,7 @@ private fun CheckCard(c: VmConfig) {
     }
     T("把功能挨个试一遍", 16, p.text, FontWeight.SemiBold)
     T(
-      "传文件、剪贴板、声音、网络、横屏、按键和画面、安装服务，一共 12 项，约 1 到 2 分钟（刚开完机会先等开机诊断做完）。用完会恢复原样，不留文件，也不动你的数据。",
+      "传文件、剪贴板、声音、网络、横屏、按键和画面、安装服务，一共 ${SelfCheck.COUNT} 项，约 1 到 2 分钟（刚开完机会先等开机诊断做完）。用完会恢复原样，不留文件，也不动你的数据。",
       13, p.text2, lineHeight = 20, modifier = Modifier.padding(top = 6.dp),
     )
     PillButton(if (live) "开始自检" else "先开机，等安卓启动完成", { e.selfCheckRun() }, Modifier.fillMaxWidth().padding(top = 16.dp), icon = if (live) Ic.Play else null, enabled = live)
@@ -58,7 +58,7 @@ private fun CheckResult(c: VmConfig) {
   val r by produceState<SelfCheck.Report?>(null, c.id, busy) { value = withContext(Dispatchers.IO) { VmEngine.selfCheckReport(c) } }
   val rep = r ?: return
   if (busy && engine.current?.id == c.id) return  // 正在重测：上次的先收起来，免得看混
-  SectionLabel("结果") { LinkButton("复制结果", { AppState.host.copy(rep.section()) }, size = 13) }
+  SectionLabel("结果") { LinkButton("复制结果", { AppState.host.copy(rep.full()) }, size = 13) }
   AppCard(radius = Dim.R24, padding = PaddingValues(horizontal = 18.dp, vertical = 14.dp)) {
     T(rep.summary(), 15, if (rep.count(SelfCheck.FAIL) > 0) p.danger else p.text, FontWeight.SemiBold)
     T("${relTime(rep.time)}，App ${rep.version}", 12, p.text2, modifier = Modifier.padding(top = 2.dp, bottom = 6.dp))
@@ -83,6 +83,7 @@ private fun CheckRow(i: SelfCheck.Item) {
     Column(Modifier.weight(1f)) {
       T(i.name, 14, p.text, FontWeight.Medium, lineHeight = 20)
       T(i.detail, 12, p.text2, lineHeight = 18)
+      if (i.more.isNotEmpty()) T(i.more.trimEnd(), 10, p.text2, mono = true, lineHeight = 15, modifier = Modifier.padding(top = 6.dp))
     }
   }
 }

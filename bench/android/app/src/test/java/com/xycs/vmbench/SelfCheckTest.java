@@ -26,7 +26,7 @@ public class SelfCheckTest {
   private GuestKit k;
   private Fake h;
   private SelfCheck sc;
-  private File disk;
+  private File disk, tombs;
 
   private final class Fake implements SelfCheck.Host {
     Object ses = "boot1";
@@ -36,7 +36,7 @@ public class SelfCheckTest {
     VmSound.Stats snd = new VmSound.Stats();
     final List<String> did = new ArrayList<>();
     int cancelAt = -1;
-    IOException clipErr;
+    IOException clipErr, crashErr;
     String sndErr;
     boolean muted, turned, cancelNow, asked;
     int settled, rateState = SelfCheck.OK;
@@ -85,6 +85,11 @@ public class SelfCheckTest {
     }
 
     @Override public Object[] refresh() { return new Object[] {rateState, "60 Hz 换到 120 Hz"}; }
+    @Override public Tombstones.Found crashes(GuestShell.Tick tick) throws IOException {
+      if (crashErr != null) throw crashErr;
+      return Tombstones.parse(sh.run(Tombstones.script(), 30_000).outText());
+    }
+
     @Override public boolean net() { return net; }
     @Override public String netDetail(List<String> names) { return "手机：" + names; }
     @Override public List<String> netHosts() { return Arrays.asList("a.example", "b.example"); }
@@ -116,6 +121,9 @@ public class SelfCheckTest {
     k.fake("app_process", "[ -s \"$CLASSPATH\" ] && echo \"app_process $*\" >>" + k.calls);
     image(4, 6, true);
     k.fake("pm", "echo \"pm $*\" >>" + k.calls + "\ncase $1 in install-create) echo 'Success: created install session [12345]';; install-abandon) [ $2 = 12345 ];; list) echo package:a; echo package:b;; esac");
+    tombs = new File(k.base, "tombstones");
+    tombs.mkdirs();
+    Tombstones.dir = tombs.getPath();
     h = new Fake();
     sc = check();
   }
@@ -131,6 +139,7 @@ public class SelfCheckTest {
   }
 
   @After public void tearDown() {
+    Tombstones.dir = "/data/tombstones";
     k.close();
   }
 
@@ -191,6 +200,36 @@ public class SelfCheckTest {
     only(sc.run("127"), "system", SelfCheck.WARN, "vendor.audio-hal");
     k.put("gone", "surfaceflinger");
     only(check().run("127"), "system", SelfCheck.FAIL, "surfaceflinger");
+  }
+
+  @Test public void nativeCrashesComeWithTheirStack() throws Exception {
+    TombstonesTest.put(tombs, "tombstone_00", TombstonesTest.text("com.android.systemui", "RenderThread", "21:02:58", 30, "tu_fence_finish"));
+    SelfCheck.Report r = sc.run("127");
+    only(r, "system", SelfCheck.WARN, "这次开机崩过 1 个原生进程：com.android.systemui（线程 RenderThread，SIGSEGV");
+    File f = new File(k.base, "r.txt");
+    r.save(f);
+    SelfCheck.Report b = SelfCheck.Report.load(f);
+    assertEquals(r.full(), b.full());
+    assertTrue(b.full(), b.full().startsWith(b.section()) && b.full().contains("\n--系统服务和时间--\n[1] 21:02:58") && b.full().contains("\n#19 pc") && !b.full().contains("SECRET"));
+    assertFalse("诊断摘要里另有一节，不重复放", b.section().contains("#00 pc"));
+    h.crashErr = new IOException("上一次还没查完");
+    only(check().run("127"), "system", SelfCheck.WARN, "没查成有没有原生进程崩溃：上一次还没查完");
+  }
+
+  @Test public void theNumberOnThePageIsTheNumberOfChecks() throws Exception {
+    assertEquals(SelfCheck.COUNT, sc.run("127").items.size());
+  }
+
+  @Test public void colorCountReadsRight() throws Exception {
+    assertTrue(sc.run("127").items.get(4).detail.contains("（抽样有 "));
+    image(40, 60, true);
+    byte[] b = Files.readAllBytes(new File(k.base, "shot").toPath());
+    new java.util.Random(1).nextBytes(b);
+    b[0] = 40;
+    b[1] = b[2] = b[3] = b[5] = b[6] = b[7] = 0;
+    b[4] = 60;
+    Files.write(new File(k.base, "shot").toPath(), b);
+    only(check().run("127"), "screen", SelfCheck.OK, "（抽样有很多种颜色）");
   }
 
   @Test public void blackScreenFailsButASleepingOneOnlyWarns() throws Exception {

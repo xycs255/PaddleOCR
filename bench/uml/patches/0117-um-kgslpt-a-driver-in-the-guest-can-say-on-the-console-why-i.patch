@@ -1,0 +1,76 @@
+Subject: [PATCH] um: kgslpt: a driver in the guest can say on the console why it gave up
+
+Turnip in an app has no way to the console: /dev/kmsg is root's, and what goes
+to logcat is not in the log that people send. write() on /dev/kgsl-3d0 prints
+one line, "kgslpt: note of pid ...: ...", printable ASCII only, at most 300
+bytes, four for each open file, eight in 10 s in all. The phone's own kgsl has
+no write(), so a driver that tries it there gets -EINVAL and nothing else.
+
+diff --git a/arch/um/drivers/kgslpt_kern.c b/arch/um/drivers/kgslpt_kern.c
+index 08897cf41..df42af7b5 100644
+--- a/arch/um/drivers/kgslpt_kern.c
++++ b/arch/um/drivers/kgslpt_kern.c
+@@ -74,6 +74,8 @@
+ #define KGSLPT_MAX_CTX		16
+ #define KGSLPT_MAX_PERF		64
+ #define KGSLPT_PROC_FDS		64		/* "hostfd" lines in /proc/kgslpt */
++#define KGSLPT_NOTE_MAX		300		/* bytes of a note, see kgslpt_write() */
++#define KGSLPT_NOTES		4		/* ... and how many of them an open file has */
+ 
+ struct kgslpt_file {
+ 	int hostfd;
+@@ -81,6 +83,7 @@ struct kgslpt_file {
+ 	struct list_head node;
+ 	spinlock_t qlock;		/* the two below */
+ 	u32 nctx, nperf;
++	atomic_t notes;
+ 	struct xarray maps;		/* page number -> the object that is mapped there */
+ };
+ 
+@@ -451,6 +454,38 @@ static long kgslpt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	return err;
+ }
+ 
++/*
++ * A note of the driver in the guest for the console: why it gave up its
++ * device. An app cannot write to /dev/kmsg, and logcat is not in the log that
++ * people send. The host's own driver has no write(): there it is -EINVAL.
++ * Anyone who may open the device can say anything here, so it is one line of
++ * printable ASCII that names who said it, few for each open file, and not many
++ * in all. More than that is dropped without an error: nobody would handle it.
++ */
++static ssize_t kgslpt_write(struct file *file, const char __user *ubuf, size_t count, loff_t *ppos)
++{
++	static DEFINE_RATELIMIT_STATE(rs, 10 * HZ, 8);
++	struct kgslpt_file *kf = file->private_data;
++	char buf[KGSLPT_NOTE_MAX + 1];
++	size_t i;
++	int err = kgslpt_check(kf);
++
++	if (err)
++		return err;
++	if (!count || count > KGSLPT_NOTE_MAX)
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	for (i = 0; i < count; i++)
++		if (buf[i] < 0x20 || buf[i] > 0x7e)
++			buf[i] = ' ';
++	buf[count] = 0;
++	if (atomic_add_unless(&kf->notes, 1, KGSLPT_NOTES) && __ratelimit(&rs))
++		pr_err("kgslpt: note of pid %d (%s) of %d: %s\n", task_pid_nr(current),
++		       current->comm, task_tgid_nr(current), strim(buf));
++	return count;
++}
++
+ /*
+  * The host kgsl gives a CPU-mapped (SVM) object the same address for the GPU
+  * and the CPU, in [64 GB, 256 GB) only; the device window is in there.
+@@ -529,6 +564,7 @@ static const struct file_operations kgslpt_fops = {
+ 	.open = kgslpt_open,
+ 	.release = kgslpt_release,
+ 	.unlocked_ioctl = kgslpt_ioctl,
++	.write = kgslpt_write,
+ 	.mmap = kgslpt_mmap,
+ 	.get_unmapped_area = kgslpt_get_unmapped_area,
+ };

@@ -1,0 +1,32 @@
+tu: a8xx with sliced GMEM renders straight to memory
+
+On the Adreno 830 with the phone's kgsl a render pass of two bins comes out
+wrong: what belongs to the second bin is stored over the first one, and of the
+32 pixel columns every third one comes from 96 pixels further left. Clears and
+passes with less than five draws were right, the autotuner gives them sysmem.
+The register that is to blame is not known. TU_DEBUG=sysmem made both the GL
+and the Vulkan path right on the phone; this makes it the default for parts
+with more than one slice. TU_DEBUG=gmem still forces GMEM, for gpu-hello.
+
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -1431,6 +1431,19 @@
+       return false;
+    }
+ 
++   /* a8xx parts that split GMEM over several slices (tile_align_w is 32 pixels
++    * per slice): on A830 with kgsl a window that takes two bins comes out with
++    * the second bin on top of the first one, and every third 32 pixel column
++    * from the wrong place. Until that is understood render straight to memory.
++    * Everything below only weighs speed, so nothing after this may pick GMEM.
++    * TU_DEBUG=gmem, above, still does, for the test (gpu-hello, tiles.gmem).
++    */
++   if (fd_dev_gen(&cmd->device->physical_device->dev_id) == 8 &&
++       cmd->device->physical_device->info->tile_align_w > 32) {
++      cmd->state.rp.gmem_disable_reason = "GMEM is broken on multi-slice a8xx";
++      return true;
++   }
++
+    /* This is a case where it's better to avoid GMEM, too many tiles but no HW binning possible. */
+    if (!vsc->binning_possible && vsc->binning_useful) {
+       cmd->state.rp.gmem_disable_reason = "Too many tiles and HW binning is not possible";

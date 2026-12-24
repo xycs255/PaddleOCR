@@ -1,0 +1,43 @@
+tu: MSRTSS without lazily allocated memory
+
+VK_EXT_multisampled_render_to_single_sampled is always offered, and for its
+colour attachments tu_get_msrtss_temporary() always asked for lazily allocated
+memory. That is a sparse VMA; a kgsl without virtual BOs (has_lazy_bos false),
+as in the VM, refuses it, and with it every framebuffer and every dynamic
+rendering that uses the extension: VK_ERROR_OUT_OF_DEVICE_MEMORY each time,
+for all that ANGLE draws through GL_EXT_multisampled_render_to_texture.
+
+Take ordinary memory there, as for depth. It costs the size of the attachment
+for as long as the device or a framebuffer holds it. And forget the old
+temporary once it is destroyed: creating the new one can fail, and the next
+user would have taken freed memory.
+
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -3999,14 +3999,23 @@
+       return VK_SUCCESS;
+    }
+ 
+-   if (*msrtss_temporary)
++   if (*msrtss_temporary) {
+       tu_destroy_memory(dev, *msrtss_temporary);
++      /* Creating the new one may fail. */
++      *msrtss_temporary = NULL;
++   }
++
++   /* Without lazy BOs (kgsl that has no virtual BOs) asking for lazy memory
++    * always fails, and with it every framebuffer or dynamic render pass that
++    * uses MSRTSS. Ordinary memory does the same, it only takes up space.
++    */
++   const bool lazy = !depth && dev->physical_device->has_lazy_bos;
+ 
+    struct tu_device_memory *mem;
+    VkResult result =
+       tu_create_memory(dev, &mem,
+-                       depth ? (VkMemoryPropertyFlags)0 :
+-                       VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,
++                       lazy ? VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT :
++                       (VkMemoryPropertyFlags)0,
+                        TU_BO_ALLOC_INTERNAL_RESOURCE,
+                        size, depth ? "MSRTSS depth" : "MSRTSS color");
+    if (result != VK_SUCCESS) {

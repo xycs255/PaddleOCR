@@ -254,7 +254,7 @@ fun copyDigest(c: VmConfig) = logJob({ engine.digestNow(c) }) { AppState.host.co
 /** 分享日志文字（这台是当前台就分享控制台日志，否则分享上次开机日志的末尾）；后台做 */
 fun shareDigest(c: VmConfig) {
   val mine = engine.current?.id == c.id
-  logJob({ if (mine) engine.exportLog() else tailLines(File(c.logs(), "last.log")).takeLast(6000).joinToString("\n") }) {
+  logJob({ engine.crashText(c) + if (mine) engine.exportLog() else tailLines(File(c.logs(), "last.log")).takeLast(6000).joinToString("\n") }) {
     AppState.host.share(it, "分享日志")
   }
 }

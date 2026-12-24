@@ -234,7 +234,7 @@ public class Redactor {
             new Det("url", "[a-z][a-z0-9+.-]{1,15}://[^\\s<>\"'`]+", 0),
             new Det("email", "[a-z0-9._%+-]{1,64}@[a-z0-9.-]{1,255}\\.[a-z]{2,24}", 0),
             new Det("token", "AIza[0-9a-z_-]{20,}", 0),
-            new Det("path", "/(?:data/(?:user(?:_de)?/[0-9]+|data|media/[0-9]+|app|local|misc|vendor|system)|storage/emulated/[0-9]+|sdcard|mnt/(?:[a-z_]+/)?[0-9]+|proc/[0-9]+)/[^\\s\"'<>`]+", 0),
+            new Det("path", "/(?:data/(?:user(?:_de)?/[0-9]+|data|media/[0-9]+|app|local|misc|vendor|system)|storage/(?:emulated/[0-9]+|self/primary|[0-9a-f]{4}-[0-9a-f]{4})|sdcard|mnt/(?:[a-z_]+/)?(?:[0-9a-f]{4}-[0-9a-f]{4}|[0-9]+)|data_mirror/[a-z_]+/[^/\\s]+/[0-9]+|proc/[0-9]+)/[^\\s\"'<>`]+", 0),
             new Det("serial", "(?:androidboot\\.serialno|ro\\.boot\\.serialno|ro\\.serialno|serial(?:[_ ]?(?:no|number))?)\\]?\\s{0,8}[=:]\\s{0,8}" + OPEN + "(" + VAL + "{1,64})", 1),
             new Det("host", "(?:hostname|dhcp-?host(?:name)?|device[_ ]?name|account(?:[_ ]?name)?|user[_ ]?name)\\]?\\s{0,8}[=:]\\s{0,8}" + OPEN + "(" + VAL + "{1,64})", 1),
             new Det("host", "hostname\\s{1,8}(" + VAL + "{2,64})", 1),

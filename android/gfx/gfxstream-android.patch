@@ -625,10 +625,10 @@ index 0000000..56721b9
 +}  // namespace gfxstream
 diff --git a/host/gl/ahb_storage.h b/host/gl/ahb_storage.h
 new file mode 100644
-index 0000000..f24ffa9
+index 0000000..8034982
 --- /dev/null
 +++ b/host/gl/ahb_storage.h
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,110 @@
 +// vmgfx：用一块 AHardwareBuffer（AHB）做 ColorBuffer 的底（特性 AhbColorBuffer）。
 +//
 +// 客户机里的 GPU 驱动（Turnip）要直接读写 ColorBuffer 的内存，普通 GL 纹理的内存拿不出来，AHB 可以：
@@ -722,6 +722,9 @@ index 0000000..f24ffa9
 +    std::atomic<uint64_t> liveBytes{0};
 +    // 合成读了客户机 GPU 的缓冲以后要等宿主 GPU 画完才能放行
 +    std::atomic<uint64_t> composeWaits{0}, composeWaitNs{0};
++    // 往手机的窗口送显（eglSwapBuffers）花的时间：窗口的缓冲都在排队时会堵在这里，客户机的合成要等它回来。
++    // 只有送显的线程写
++    std::atomic<uint64_t> swaps{0}, swapNs{0}, swapMaxNs{0};
 +    // 客户机 GPU 拿走过缓冲（拿过一次就一直是真）
 +    std::atomic<bool> guestGpuActive{false};
 +
@@ -1415,16 +1418,35 @@ index c6ef5f7..5485c30 100644
      // complete but is currently only returning a future when all CPU work is completed.
      // In the future, CompositionFinishedWaitable should be replaced with something that
 diff --git a/host/gl/display_gl.cpp b/host/gl/display_gl.cpp
-index fe04628..45a6f58 100644
+index fe04628..09de1fc 100644
 --- a/host/gl/display_gl.cpp
 +++ b/host/gl/display_gl.cpp
-@@ -47,11 +47,37 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
+@@ -14,8 +14,11 @@
+ 
+ #include "display_gl.h"
+ 
++#include <chrono>
++
+ #include "OpenGLESDispatch/DispatchTables.h"
+ #include "OpenGLESDispatch/EGLDispatch.h"
++#include "ahb_storage.h"
+ #include "color_buffer_gl.h"
+ #include "display_surface_gl.h"
+ #include "gfxstream/common/logging.h"
+@@ -47,11 +50,44 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
      }
      const auto* surfaceGl = static_cast<const DisplaySurfaceGl*>(surface->getImpl());
  
 +    drawLayers(post);
 +
++    const auto start = std::chrono::steady_clock::now();
 +    s_egl.eglSwapBuffers(surfaceGl->mDisplay, surfaceGl->mSurface);
++    const uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                            std::chrono::steady_clock::now() - start)
++                            .count();
++    ahbStats().swaps++;
++    ahbStats().swapNs += ns;
++    if (ns > ahbStats().swapMaxNs) ahbStats().swapMaxNs = ns;
 +
 +    // vmgfx 录屏：同一帧再画一份到编码器的窗口。它有自己的 context（和主窗口共享纹理），画完换回来；
 +    // 不录的时候这里只是一次空指针判断。
@@ -1456,7 +1478,7 @@ index fe04628..45a6f58 100644
  
          if (layer.layerOptions) {
              if (!hasDrawLayer) {
-@@ -73,10 +99,14 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
+@@ -73,10 +109,14 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
      if (hasDrawLayer) {
          mTextureDraw->cleanupForDrawLayer();
      }

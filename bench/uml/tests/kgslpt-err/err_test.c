@@ -1,0 +1,212 @@
+/*
+ * err_test.c - which calls the host's kgsl refused: kgslpt_err.c, unchanged, against a host that
+ * answers GET_FAULT_REPORT the way the phone's driver does (kgsl_ioctl_get_fault_report(): only
+ * for a context that it has given up; counts first, then as many faults as there is a place for).
+ */
+#include "kshim.h"
+#include "kgslpt_uapi.h"
+#include "kgslpt_err.h"
+
+static struct task_struct leader = { .pid = 805, .comm = "ndroid.systemui" }, render = { .pid = 940, .comm = "RenderThread" };
+__thread struct task_struct *current;
+__thread int locked;
+int fail_alloc;
+char console[8192];
+static int fails, checks, asked;
+#define T(c) do { __atomic_add_fetch(&checks, 1, __ATOMIC_SEQ_CST); if (!(c)) { __atomic_add_fetch(&fails, 1, __ATOMIC_SEQ_CST); printf("  FAIL %s:%d %s\n", __func__, __LINE__, #c); } } while (0)
+
+u64 local_clock(void)
+{
+	static u64 t = 22000000000ull;
+
+	return __atomic_add_fetch(&t, 1000000, __ATOMIC_SEQ_CST);
+}
+
+static pthread_mutex_t out = PTHREAD_MUTEX_INITIALIZER;
+void say(const char *fmt, ...)
+{
+	va_list va;
+	size_t n;
+
+	pthread_mutex_lock(&out);
+	n = strlen(console);
+	va_start(va, fmt);
+	vsnprintf(console + n, sizeof(console) - n, fmt, va);
+	va_end(va);
+	pthread_mutex_unlock(&out);
+}
+
+void seq_printf(struct seq_file *m, const char *fmt, ...)
+{
+	va_list va;
+
+	va_start(va, fmt);
+	m->n += vsnprintf(m->b + m->n, sizeof(m->b) - m->n, fmt, va);
+	va_end(va);
+}
+
+/* the host: context 12 is gone and had 6 page faults, 13 hung, 14 is alive, the rest is nobody's */
+int os_ioctl_generic(int fd, unsigned int cmd, unsigned long arg)
+{
+	struct kgslpt_fault_report *r = (void *)arg;
+	struct kgslpt_fault *l = (void *)(unsigned long)r->faultlist;
+	const int faults = r->context_id == 12 ? 6 : 0;
+	u32 i, k;
+
+	T(fd == 77 && cmd == 0xc018095eu && !locked);
+	__atomic_add_fetch(&asked, 1, __ATOMIC_SEQ_CST);
+	if (r->context_id < 12 || r->context_id > 13)
+		return -EINVAL;
+	T(r->faultsize == sizeof(*l) && r->faultnents == 2);
+	for (i = 0; i < r->faultnents && !l[i].fault; i++)
+		;
+	if (i == r->faultnents) {
+		if (faults)
+			l[0] = (struct kgslpt_fault) { .type = 1, .count = faults };
+		return 0;
+	}
+	for (i = 0; i < r->faultnents; i++)
+		for (k = 0; l[i].type == 1 && k < l[i].count && k < (u32)faults; k++) {
+			struct kgslpt_pagefault f = { .fault_addr = 0x4000100000ull + 0x1000 * k, .fault_type = 5 + k % 2 };
+
+			memcpy((void *)(unsigned long)(l[i].fault + k * l[i].size), &f, min(sizeof(f), (size_t)l[i].size));
+		}
+	return 0;
+}
+
+static const char *show(void)
+{
+	static struct seq_file m;
+
+	m = (struct seq_file) { .n = 0 };
+	kgslpt_err_show(&m);
+	return m.b;
+}
+
+static void submit(u32 ctx, long ret)
+{
+	struct kgslpt_gpu_command g = { .context_id = ctx };
+
+	kgslpt_err_check(77, KGSLPT_IOCTL_GPU_COMMAND, &g, kgslpt_err_asked(KGSLPT_IOCTL_GPU_COMMAND, &g), ret);
+}
+
+static void reset_stat(u32 ctx, u32 stat)
+{
+	u32 v = ctx, a;
+	struct kgslpt_device_getproperty p = { .type = 9, .value = (unsigned long)&v, .sizebytes = 4 };
+
+	a = kgslpt_err_asked(KGSLPT_IOCTL_GETPROPERTY, &p);
+	T(a == ctx);
+	v = stat;		/* the host puts the answer where the question was */
+	kgslpt_err_check(77, KGSLPT_IOCTL_GETPROPERTY, &p, a, 0);
+}
+
+static int count(const char *s, const char *what)
+{
+	int n = 0;
+
+	for (; (s = strstr(s, what)); s++)
+		n++;
+	return n;
+}
+
+static void *thread(void *arg)
+{
+	struct task_struct me = { .pid = 5000 + (int)(long)arg, .comm = "t" };
+	int i;
+
+	me.group_leader = &me;
+	current = &me;
+	for (i = 0; i < 20000; i++) {
+		submit(12 + i % 3, i % 7 ? -EDEADLK : -EINVAL);
+		if (!(i % 100)) {
+			struct seq_file *m = calloc(1, sizeof(*m));
+
+			kgslpt_err_show(m);
+			free(m);
+		}
+	}
+	current = NULL;
+	return NULL;
+}
+
+int main(void)
+{
+	struct kgslpt_waittimestamp_ctxtid w = { 13, 5, 0 };
+	struct kgslpt_device_getproperty none = { .type = 1, .value = 0, .sizebytes = 40 };
+	char big[TASK_COMM_LEN];
+	pthread_t t[4];
+	const char *s, *e;
+	long i;
+
+	leader.group_leader = render.group_leader = &leader;
+	current = &render;
+	T(!strcmp(show(), "hosterrs kinds=0 again=0\n"));
+
+	/* what goes well, and what is only repeated, leaves no line, and the host is asked nothing */
+	submit(14, 0);
+	submit(14, -EINTR); submit(14, -EAGAIN); submit(14, -ETIMEDOUT); submit(14, -ERESTARTSYS);
+	reset_stat(14, 0);
+	kgslpt_err_check(77, KGSLPT_IOCTL_GETPROPERTY, &none, kgslpt_err_asked(KGSLPT_IOCTL_GETPROPERTY, &none), 0);
+	T(!strcmp(show(), "hosterrs kinds=0 again=4\n") && !asked && !*console);
+
+	/* a lost context: who, with what, and where the GPU faulted; the next ones are counted */
+	submit(12, -EDEADLK);
+	submit(12, -EDEADLK);
+	submit(12, -EDEADLK);
+	s = show();
+	T(strstr(s, "hosterr 0 cmd=GPU_COMMAND err=-35 ctx=12 stat=0 n=3 pid=940 comm=RenderThread tgid=805 proc=ndroid.systemui first_ms=22001 last_ms=22003 pf=6 "
+		    "pf0=0x4000100000/0x5 pf1=0x4000101000/0x6 pf2=0x4000102000/0x5 pf3=0x4000103000/0x6\n"));
+	T(asked == 2 && count(console, "kgslpt: hosterr cmd=GPU_COMMAND err=-35 ctx=12") == 1);
+
+	/* a hang: it is gone, and there is no address */
+	kgslpt_err_check(77, KGSLPT_IOCTL_WAITTIMESTAMP_CTXTID, &w, 0, -EDEADLK);
+	T(strstr(show(), "hosterr 0 cmd=WAITTIMESTAMP_CTXTID err=-35 ctx=13 stat=0 n=1 ") && strstr(show(), " pf=0\n"));
+	/* the driver hears it from GPU_RESET_STAT, a call that went well: a line all the same */
+	reset_stat(12, 1);
+	T(strstr(show(), "hosterr 0 cmd=GETPROPERTY err=0 ctx=12 stat=1 n=1 ") && strstr(show(), "pf0=0x4000100000/0x5"));
+	/* a submission that is refused for itself: no question about the context */
+	asked = 0;
+	submit(14, -EINVAL);
+	T(!asked && strstr(show(), "hosterr 0 cmd=GPU_COMMAND err=-22 ctx=14 stat=0 n=1 ") && strstr(show(), " pf=0\n"));
+	/* the host does not know the question, or there is no memory for it: a line without the answer */
+	submit(99, -EDEADLK);
+	T(strstr(show(), "ctx=99 stat=0 n=1 ") && strstr(show(), " pf=-22\n"));
+	fail_alloc = 1;
+	submit(98, -EDEADLK);
+	fail_alloc = 0;
+	T(strstr(show(), "ctx=98 ") && strstr(show(), " pf=-12\n"));
+
+	/* a name cannot make a line or a field */
+	memcpy(render.comm, "a\nb c=1 \xff" "zzzzzz", 16);
+	render.comm[15] = 0;
+	submit(14, -EIO);
+	s = show();
+	T(strstr(s, "comm=a_b_c_1__zzzzzz ") && count(s, "\n") == 1 + 7);
+
+	/* no more than so many are kept, the newest; a line stays below what vinit reads (400) */
+	memset(big, 'W', 15);
+	big[15] = 0;
+	memcpy(render.comm, big, 16);
+	memcpy(leader.comm, big, 16);
+	leader.pid = render.pid = INT_MAX;
+	for (i = 0; i < 40; i++)
+		submit(4000000000u + i, -EIO);
+	submit(12, -EDEADLK);
+	s = show();
+	T(count(s, "\n") == 1 + 16 && strstr(s, "kinds=48 ") && strstr(s, "hosterr 1 cmd=GPU_COMMAND err=-5 ctx=4000000039 "));
+	T(strstr(s, "pf3=0x4000103000/0x6\n"));
+	for (; *s; s = e + 1) {
+		e = strchr(s, '\n');
+		T(e - s + strlen("kgslpt: ") < 399);
+	}
+	T(count(console, "\n") <= 8);
+
+	for (i = 0; i < 4; i++)
+		pthread_create(&t[i], NULL, thread, (void *)i);
+	for (i = 0; i < 4; i++)
+		pthread_join(t[i], NULL);
+	T(count(show(), "\n") == 1 + 16);
+	printf("err_test: %d checks, %d failed\n", checks, fails);
+	return fails ? 1 : 0;
+}

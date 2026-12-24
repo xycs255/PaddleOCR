@@ -153,6 +153,9 @@ public final class LabRedactorTest {
         gone("/data/user 路径", "open /data/user/0/com.xycs.vmbench/files/secret.db failed", "com.xycs.vmbench/files");
         gone("/data/data 路径", "stat /data/data/com.foo.bar/shared_prefs/x.xml", "com.foo.bar");
         gone("/storage/emulated 路径", "read /storage/emulated/0/Download/passwords.txt", "passwords.txt");
+        gone("外置存储卡路径", "read /storage/1A2B-3C4D/DCIM/passwords.txt", "passwords.txt");
+        gone("外置存储卡的挂载路径", "read /mnt/media_rw/1A2B-3C4D/DCIM/passwords.txt", "passwords.txt");
+        gone("/data_mirror 路径", "read /data_mirror/data_ce/null/0/com.a/passwords.txt", "passwords.txt");
         gone("password=", "login password=hunter2hunter2 ok", "hunter2hunter2");
         gone("api_key", "api_key: abcDEF123456xyz", "abcDEF123456xyz");
 

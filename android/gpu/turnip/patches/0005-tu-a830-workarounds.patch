@@ -1,0 +1,41 @@
+tu: two A830 workarounds from upstream
+
+791d6d0fafe9: twice the private memory for wave128. e9532f4a05d0: degenerate
+indexed primitives without a visibility stream, which is what sysmem is, can
+end in a GPU fault. Both only for chip 0x44050001.
+
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -3531,8 +3531,17 @@
+ 
+    tu_cs_emit_regs(cs, VPC_RAST_CNTL(CHIP, polygon_mode));
+ 
++   /* QCTDD11454083: with kgsl on A830 many degenerate indexed primitives
++    * without a visibility stream (sysmem) end in a GPU fault unless PC passes
++    * them down the pipeline (upstream e9532f4a05d0).
++    */
++   enum a6xx_polygon_mode pc_polygon_mode = polygon_mode;
++   if (CHIP == A8XX && pc_polygon_mode == POLYMODE6_TRIANGLES &&
++       cs->device->physical_device->dev_id.chip_id == 0x44050001)
++      pc_polygon_mode = POLYMODE6_LINES;
++
+    tu_cs_emit_regs(cs,
+-                   PC_DGEN_RAST_CNTL(CHIP, polygon_mode));
++                   PC_DGEN_RAST_CNTL(CHIP, pc_polygon_mode));
+ 
+    if (CHIP >= A8XX)
+       tu_cs_emit_regs(cs, GRAS_RAST_CNTL(CHIP, polygon_mode));
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -2874,6 +2874,11 @@
+          align(pvtmem_bo->per_fiber_size *
+                   dev->physical_device->info->fibers_per_sp,
+                1 << 12);
++      /* QCTDD10982019: first generation a8xx computes per-wave addresses with
++       * wave128, so the buffer has to be twice as big (upstream 791d6d0fafe9).
++       */
++      if (per_wave && dev->physical_device->dev_id.chip_id == 0x44050001)
++         pvtmem_bo->per_sp_size *= 2;
+       uint32_t total_size =
+          dev->physical_device->info->num_sp_cores * pvtmem_bo->per_sp_size;
+ 

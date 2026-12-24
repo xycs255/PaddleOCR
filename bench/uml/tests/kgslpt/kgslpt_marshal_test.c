@@ -1301,7 +1301,7 @@ static void c_host_error_passthrough(void)
 		gp = get_gp(e);
 		CHECK(gp.value == ubuf(e));
 		CHECK(e->host_calls == 1 && e->st->host_err == 1 && e->st->rollback == 0);
-		CHECK(e->st->cmd[0].n == 1 && e->st->cmd[0].err == 1);
+		CHECK(e->st->cmd[0].n == 1 && e->st->cmd[0].err == 1 && e->st->cmd[0].refused == 0);
 		clean(e);
 
 		env_reset(e);
@@ -2060,11 +2060,15 @@ static void c_concurrency(void)
 	CHECK(st.unknown + st.mismatch + st.e2big + st.einval + st.enomem + st.efault_pre + st.host_err +
 	      st.ok + st.efault_post + st.refused >= calls);
 	{
-		uint64_t n = 0;
+		uint64_t n = 0, refused = 0;
 
-		for (unsigned i = 0; i < kp_g2_table.n; i++)
+		for (unsigned i = 0; i < kp_g2_table.n; i++) {
 			n += st.cmd[i].n;
+			refused += st.cmd[i].refused;
+		}
 		CHECK(n == st.ok + st.efault_post + st.host_err);
+		/* every call is one that the host saw, one that its cmd counts as refused, or of no known cmd */
+		CHECK(n + refused + st.unknown + st.mismatch + st.e2big == calls);
 	}
 }
 
@@ -2251,6 +2255,9 @@ static void c_flags_policy(void)
 	}
 	CHECK(e->host_calls == 0 && e->st->einval == n && e->st->unknown == 0 && e->st->refused == 0);
 	CHECK(log_has(e, KP_L_EINVAL, KGSLPT_IOCTL_DRAWCTXT_CREATE));
+	for (unsigned i = 0; i < kp_g2_table.n; i++)	/* counted with its cmd, and with no other */
+		CHECK(e->st->cmd[i].n == 0 &&
+		      e->st->cmd[i].refused == (kp_g2_table.r[i].cmd == KGSLPT_IOCTL_DRAWCTXT_CREATE ? n : 0));
 	clean(e);
 
 	env_reset(e);

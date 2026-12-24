@@ -47,20 +47,23 @@ class GpuShotTest {
     FileOutputStream(File("build/ui-shots/gpu-$name.png")).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
   }
 
+  /** 界面上的字。顺着语义树走，不能按编号去找节点：编号整个进程一直往上加，前面跑过别的界面测试时早就过了几千 */
   private fun texts(root: View): String {
     val b = StringBuilder()
-    fun walk(n: android.view.accessibility.AccessibilityNodeInfo?, v: android.view.accessibility.AccessibilityNodeProvider, id: Int) {
-      val i = v.createAccessibilityNodeInfo(id) ?: return
-      i.text?.let { b.append(it).append('\n') }
-      i.contentDescription?.let { b.append(it).append('\n') }
+    fun walk(n: SemanticsNode) {
+      for (s in texts(n)) b.append(s).append('\n')
+      n.children.forEach(::walk)
     }
     fun find(v: View) {
-      v.accessibilityNodeProvider?.let { p -> for (id in -1..3000) runCatching { walk(null, p, id) } }
+      if (v is androidx.compose.ui.node.RootForTest) walk(v.semanticsOwner.unmergedRootSemanticsNode)
       if (v is android.view.ViewGroup) for (k in 0 until v.childCount) find(v.getChildAt(k))
     }
     find(root)
     return b.toString()
   }
+
+  private fun texts(n: SemanticsNode) = n.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text } +
+    n.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
 
   private class FakeVm : Process() {
     override fun getOutputStream() = java.io.ByteArrayOutputStream()
@@ -75,8 +78,6 @@ class GpuShotTest {
 
   /** 点有这几个字的那一块：从里往外找第一层能点的 */
   private fun tapText(root: View, s: String) {
-    fun texts(n: SemanticsNode) = n.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text } +
-      n.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
     fun find(n: SemanticsNode): SemanticsNode? {
       n.children.firstNotNullOfOrNull(::find)?.let { return it }
       return if (texts(n).any { it.contains(s) }) generateSequence(n) { it.parent }.firstOrNull { it.config.contains(SemanticsActions.OnClick) } else null

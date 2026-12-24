@@ -1,7 +1,7 @@
 // gpu-hello：Vulkan 驱动自检程序。手机上由 App 直接跑，虚拟机里由 vinit 用 bootstrap linker64 跑，两边同一个文件
 // （设计和输出格式：android/docs/gpu-turnip.md §6）。
 //
-//   gpu-hello <libvulkan.so 路径> [--vmbuf] [--frames N] [--size 宽x高] [--tu-debug 选项] [--timeout 秒]
+//   gpu-hello <libvulkan.so 路径> [--vmbuf] [--frames N] [--size 宽x高] [--tu-debug 选项] [--timeout 秒] [--no-gmem]
 //
 // 不经过 Vulkan 加载器：直接 dlopen 给的那个驱动。入口依次认安卓 HAL 模块 HMI、ICD 的 vk_icdGetInstanceProcAddr、
 // 加载器的 vkGetInstanceProcAddr（给系统的 libvulkan.so 也能跑，可以拿来跟原厂驱动对比）。
@@ -11,6 +11,7 @@
 //   GPU done pass=<n> fail=<n> skip=<n>        （最后一行，缺它 = 被杀）
 // 驱动自己的日志走 stderr。每一步都核对真实的像素 / 内存内容，不只看返回值。
 // 卡死或崩溃：看门狗线程 / 信号处理器替当前步骤打 FAIL（hang=1 或 signal=N）和 done 行再退出。
+// 分块渲染（GMEM）另外强制打开测一遍，见 st_gmem：只报情况（tiles.gmem 那行恒为 PASS 或 SKIP），--no-gmem 不测。
 // 退出码：没有 FAIL → 0；有 → 1；卡死或崩溃 → 2；参数不对 → 64。
 //
 // 构建见 ../turnip/build.sh，云端测试（lavapipe）见 ../turnip/check.sh
@@ -33,7 +34,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <linux/dma-buf.h>
@@ -53,17 +56,22 @@
 /* 输出、看门狗                                                          */
 /* ------------------------------------------------------------------ */
 static const char *const steps[] = { "load", "instance", "device", "info", "clear", "triangle", "compute", "fence", "syncmerge",
-				     "stress", "cb.import", "cb.render", "cb.check" };
-enum { S_LOAD, S_INSTANCE, S_DEVICE, S_INFO, S_CLEAR, S_TRIANGLE, S_COMPUTE, S_FENCE, S_SYNCMERGE, S_STRESS, S_IMPORT, S_RENDER,
-       S_CHECK, S_COUNT };
+				     "stress", "tiles", "cb.import", "cb.render", "cb.check", "tiles.gmem" };
+enum { S_LOAD, S_INSTANCE, S_DEVICE, S_INFO, S_CLEAR, S_TRIANGLE, S_COMPUTE, S_FENCE, S_SYNCMERGE, S_STRESS, S_TILES, S_IMPORT,
+       S_RENDER, S_CHECK, S_GMEM, S_COUNT };
 
-static int opt_vmbuf, opt_frames = 300, opt_timeout = 20;
+static int opt_vmbuf, opt_frames = 300, opt_timeout = 20, opt_gmem = 1;
 static unsigned opt_w = 1080, opt_h = 2400;
 
 static atomic_int cur_step;          /* 正在跑的步骤，-1 = 没有 */
 static _Atomic int64_t deadline_ns;  /* 看门狗：过了这个时刻就算卡死，0 = 不看 */
 static atomic_flag finished = ATOMIC_FLAG_INIT; /* 谁先拿到谁打 done 行 */
 static atomic_int n_pass, n_fail, n_skip;
+
+static int out_fd = 1; /* 强制分块的子进程把它换成管道 */
+
+/* 下一步：没有 --vmbuf 就跳过 cb.* */
+static int after(int s) { return ++s == S_IMPORT && !opt_vmbuf ? S_GMEM : s; }
 
 static int64_t now_ns(void)
 {
@@ -80,7 +88,7 @@ static void emit(char *s, size_t n)
 		n = 199;
 	s[n++] = '\n';
 	do
-		r = write(1, s, n);
+		r = write(out_fd, s, n);
 	while (r < 0 && errno == EINTR);
 }
 
@@ -116,7 +124,7 @@ static void die_line(const char *why, int v)
 	if (atomic_flag_test_and_set(&finished))
 		return;
 	report(s < 0 ? S_LOAD : s, "FAIL", "%s=%d", why, v);
-	for (int i = s + 1; i < (opt_vmbuf ? S_COUNT : S_IMPORT); i++)
+	for (int i = after(s); i < S_COUNT; i = after(i))
 		report(i, "SKIP", "reason=aborted");
 	done_line();
 	_exit(2);
@@ -206,7 +214,7 @@ static int count_fds(void)
 	X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) X(CreateDescriptorPool) X(DestroyDescriptorPool) \
 	X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreateSampler) X(DestroySampler) X(CmdPipelineBarrier) X(CmdClearColorImage) \
 	X(CmdCopyImageToBuffer) X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) \
-	X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) X(CmdDispatch)
+	X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) X(CmdDispatch) X(GetImageSubresourceLayout)
 /* 有扩展才取，没有就是 NULL */
 #define EXT_FNS(X) X(GetSemaphoreFdKHR) X(ImportSemaphoreFdKHR) X(GetFenceFdKHR) X(ImportFenceFdKHR) X(GetMemoryFdPropertiesKHR)
 
@@ -282,16 +290,17 @@ static struct {
 	bool dmabuf, modifier, semfd, fencefd, foreign, api11;
 	VkCommandPool pool;
 	VkRenderPass rp; /* 清屏 → 画 → GENERAL */
+	VkRenderPass rp_load; /* 同上，但留着原来的内容（GENERAL）接着画 */
 	VkDescriptorSetLayout dsl_tex, dsl_buf;
 	VkPipelineLayout pl_draw, pl_copy, pl_comp;
-	VkPipeline p_tri, p_copy, p_fill;
+	VkPipeline p_tri, p_tile, p_copy, p_fill;
 	VkDescriptorPool dpool;
 	VkSampler sampler;
 	bool lost;
 } g;
 
 /* 当前步骤的失败原因，TRY / WANT 填，步骤函数负责打出来 */
-static char why[160];
+static char why[200];
 #define FAILF(...) do { if (!why[0]) snprintf(why, sizeof(why), __VA_ARGS__); goto out; } while (0)
 #define TRY(call) do { VkResult r_ = (call); if (r_ != VK_SUCCESS) { if (r_ == VK_ERROR_DEVICE_LOST) g.lost = true; \
 	FAILF("at=%s:%d err=%s", __func__, __LINE__, vkerr(r_)); } } while (0)
@@ -658,9 +667,10 @@ out:
 static int make_pipelines(void)
 {
 	VkShaderModule vs = shader(spv_tri_vert, sizeof(spv_tri_vert)), fs = shader(spv_tri_frag, sizeof(spv_tri_frag)),
+		       ft = shader(spv_tile_frag, sizeof(spv_tile_frag)),
 		       fc = shader(spv_copy_frag, sizeof(spv_copy_frag)), cs = shader(spv_fill_comp, sizeof(spv_fill_comp));
 	int ret = -1;
-	if (!vs || !fs || !fc || !cs)
+	if (!vs || !fs || !ft || !fc || !cs)
 		goto out;
 	{
 		VkAttachmentDescription ad = { .format = VK_FORMAT_R8G8B8A8_UNORM, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
@@ -686,6 +696,9 @@ static int make_pipelines(void)
 		VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16 } };
 		VkDescriptorPoolCreateInfo dp = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 32, .poolSizeCount = 2, .pPoolSizes = ps };
 		TRY(vkCreateRenderPass(g.dev, &ri, NULL, &g.rp));
+		ad.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, ad.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+		dep[0].dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+		TRY(vkCreateRenderPass(g.dev, &ri, NULL, &g.rp_load));
 		TRY(vkCreateDescriptorSetLayout(g.dev, &di, NULL, &g.dsl_tex));
 		di.pBindings = &bb;
 		TRY(vkCreateDescriptorSetLayout(g.dev, &di, NULL, &g.dsl_buf));
@@ -718,6 +731,8 @@ static int make_pipelines(void)
 		VkComputePipelineCreateInfo co = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = g.pl_comp,
 			.stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = cs, .pName = "main" } };
 		TRY(vkCreateGraphicsPipelines(g.dev, VK_NULL_HANDLE, 1, &gi, NULL, &g.p_tri));
+		ss[1].module = ft;
+		TRY(vkCreateGraphicsPipelines(g.dev, VK_NULL_HANDLE, 1, &gi, NULL, &g.p_tile));
 		ss[1].module = fc, gi.layout = g.pl_copy;
 		TRY(vkCreateGraphicsPipelines(g.dev, VK_NULL_HANDLE, 1, &gi, NULL, &g.p_copy));
 		TRY(vkCreateComputePipelines(g.dev, VK_NULL_HANDLE, 1, &co, NULL, &g.p_fill));
@@ -726,6 +741,7 @@ static int make_pipelines(void)
 out:
 	vkDestroyShaderModule(g.dev, vs, NULL);
 	vkDestroyShaderModule(g.dev, fs, NULL);
+	vkDestroyShaderModule(g.dev, ft, NULL);
 	vkDestroyShaderModule(g.dev, fc, NULL);
 	vkDestroyShaderModule(g.dev, cs, NULL);
 	return ret;
@@ -1563,25 +1579,362 @@ static void vmbuf_done(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* 分块渲染画错地方：整屏的线性图，每个像素带着自己的坐标                       */
+/* ------------------------------------------------------------------ */
+/* 三层。0：清屏，几遍整屏；1：留着原内容（整张读回分块内存），画 8 块；2：同样，但渲染区域只是中间一块，不对齐任何边界。
+   1、2 层每块重复画几遍：Turnip 按上几帧的重复绘制量挑分块还是直接画，少了它不挑分块，这一步就测不到 */
+enum { TILE_FRAMES = 4, TILE_FULL = 6, TILE_RECTS = 8, TILE_REP = 6, TILE_JUNK = 3 };
+#define TILE_TAG(frame, layer) (0x40u + (unsigned)(frame) * 4 + (unsigned)(layer))
+
+/* 第 l 层的渲染区域 / 其中第 i 块 */
+static VkRect2D tile_area(uint32_t w, uint32_t h, int l)
+{
+	if (l < 2)
+		return (VkRect2D){ { 0, 0 }, { w, h } };
+	return (VkRect2D){ { (int32_t)(w / 7 | 1), (int32_t)(h / 4 | 1) }, { w / 2 | 1, h / 2 | 1 } };
+}
+static VkRect2D tile_rect(uint32_t w, uint32_t h, int l, uint32_t i)
+{
+	VkRect2D a = tile_area(w, h, l);
+	uint32_t rw = a.extent.width / 3, rh = a.extent.height / 3, k = l == 1 ? i : TILE_RECTS - 1 - i; /* 两层的对角线方向相反 */
+	a.offset.x += (int32_t)((a.extent.width - rw) * k / (TILE_RECTS - 1));
+	a.offset.y += (int32_t)((a.extent.height - rh) * i / (TILE_RECTS - 1));
+	a.extent = (VkExtent2D){ rw, rh };
+	return a;
+}
+
+static void tile_pass(VkCommandBuffer cb, struct img *im, int frame, int l)
+{
+	VkClearValue cv = { .color.float32 = { 0, 0, 0, 0 } };
+	VkRenderPassBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = l ? g.rp_load : g.rp, .framebuffer = im->fb,
+		.renderArea = tile_area(im->w, im->h, l), .clearValueCount = 1, .pClearValues = &cv };
+	VkViewport vp = { 0, 0, (float)im->w, (float)im->h, 0, 1 };
+	struct push pc = { (float)im->w, (float)im->h, 0, 0 };
+	vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+	vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.p_tile);
+	vkCmdSetViewport(cb, 0, 1, &vp);
+	for (uint32_t i = 0; i < (l ? TILE_RECTS * TILE_REP : TILE_FULL); i++) {
+		VkRect2D sc = l ? tile_rect(im->w, im->h, l, i % TILE_RECTS) : bi.renderArea;
+		/* 最后一遍才是对的层号：绘制顺序乱了也看得出来 */
+		pc.seed = TILE_TAG(frame, l ? (i / TILE_RECTS == TILE_REP - 1 ? l : TILE_JUNK) : (i == TILE_FULL - 1 ? 0 : TILE_JUNK));
+		vkCmdSetScissor(cb, 0, 1, &sc);
+		vkCmdPushConstants(cb, g.pl_draw, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+		vkCmdDraw(cb, 3, 1, 0, 0);
+	}
+	vkCmdEndRenderPass(cb);
+}
+
+static int gcd_ish(const uint32_t *b, uint32_t n, uint32_t w)
+{
+	/* 条宽：至少 7/8 的交界处都是它的倍数的最大宽度。交界太少说明不了什么 */
+	if (n >= 4)
+		for (uint32_t s = w / 3; s >= 2; s--) {
+			uint32_t k = 0;
+			for (uint32_t i = 0; i < n; i++)
+				k += b[i] % s == 0;
+			if (k * 8 >= n * 7)
+				return (int)s;
+		}
+	return 0;
+}
+
+/* 核对一帧。对 → 0；不对 → why 里写：条宽、隔几条重复一次、错位最多的三种（dx:dy = 这里显示的内容本来在 x+dx, y+dy）、
+   坏的行范围、认不出来的（blank：没画到、别的帧）、位置对但层不对的（layer） */
+static int look_tiles(const uint8_t *p, size_t pitch, uint32_t w, uint32_t h, int frame, const uint8_t *want)
+{
+	enum { NMOVE = 32, NONE = 0x7fff };
+	struct { int dx, dy; uint32_t n; } mv[NMOVE], t;
+	uint32_t nmv = 0, bad = 0, blank = 0, layer = 0, y0 = 0, y1 = 0, fx = 0, best = 0, nb = 0;
+	uint32_t *row = malloc(w * 4), *edge = malloc(w * 4);
+	int *mx = malloc(w * sizeof(int)), *my = malloc(w * sizeof(int)), *bmx = malloc(w * sizeof(int)), *bmy = malloc(w * sizeof(int));
+	int strip, period = 0, ret = -1, n;
+	if (!row || !edge || !mx || !my || !bmx || !bmy)
+		FAILF("err=host_oom");
+	for (uint32_t y = 0; y < h; y++) {
+		uint32_t ch = 0;
+		memcpy(row, p + y * pitch, w * 4); /* 这块内存可能不带缓存，一次搬一行 */
+		for (uint32_t x = 0; x < w; x++) {
+			uint32_t v = row[x], vx = v & 4095, vy = v >> 12 & 4095, tag = v >> 24;
+			bool ok = tag - TILE_TAG(frame, 0) < 4 && vx < w && vy < h;
+			mx[x] = ok ? (int)vx - (int)x : NONE, my[x] = ok ? (int)vy - (int)y : NONE;
+			ch += x && (mx[x] != mx[x - 1] || my[x] != my[x - 1]);
+			if (ok && !mx[x] && !my[x] && tag == TILE_TAG(frame, want[(size_t)y * w + x]))
+				continue;
+			if (!bad++)
+				y0 = y, fx = x;
+			y1 = y;
+			if (!ok) {
+				blank++;
+			} else if (!mx[x] && !my[x]) {
+				layer++;
+			} else {
+				uint32_t i = 0;
+				while (i < nmv && (mv[i].dx != mx[x] || mv[i].dy != my[x]))
+					i++;
+				if (i == nmv && nmv < NMOVE)
+					mv[nmv].dx = mx[x], mv[nmv].dy = my[x], mv[nmv++].n = 0;
+				if (i < nmv)
+					mv[i].n++;
+			}
+		}
+		if (ch > best) {
+			best = ch;
+			memcpy(bmx, mx, w * sizeof(int));
+			memcpy(bmy, my, w * sizeof(int));
+		}
+	}
+	ret = 0;
+	if (!bad)
+		goto out;
+	ret = -1;
+	/* 变化最多的那一行：交界在哪、隔几条重复 */
+	for (uint32_t x = 1; x < w; x++)
+		if (bmx[x] != bmx[x - 1] || bmy[x] != bmy[x - 1])
+			edge[nb++] = x;
+	strip = gcd_ish(edge, nb, w);
+	for (int k = 1; strip && k <= 16 && !period; k++) {
+		uint32_t same = 0, all = 0;
+		for (uint32_t x = (uint32_t)strip / 2; x + (uint32_t)(k * strip) < w; x += (uint32_t)strip, all++)
+			same += bmx[x] == bmx[x + (uint32_t)(k * strip)] && bmy[x] == bmy[x + (uint32_t)(k * strip)];
+		if (all >= 4 && same * 8 >= all * 7)
+			period = k;
+	}
+	for (uint32_t i = 0; i < nmv && i < 3; i++)
+		for (uint32_t j = i + 1; j < nmv; j++)
+			if (mv[j].n > mv[i].n)
+				t = mv[i], mv[i] = mv[j], mv[j] = t;
+	n = snprintf(why, sizeof(why), "bad=%u/%u frame=%d strip=%d period=%d", bad, w * h, frame, strip, period);
+	/* 每个数最多十来位，三种写完也到不了 200 */
+	for (uint32_t i = 0; i < nmv && i < 3; i++)
+		n += snprintf(why + n, sizeof(why) - (size_t)n, " move%u=%+d:%+d n%u=%u", i + 1, mv[i].dx, mv[i].dy, i + 1, mv[i].n);
+	snprintf(why + n, sizeof(why) - (size_t)n, " rows=%u-%u first=%u blank=%u layer=%u", y0, y1, fx, blank, layer);
+out:
+	free(row), free(edge), free(mx), free(my), free(bmx), free(bmy);
+	return ret;
+}
+
+/* 屏幕缓冲就是线性图，所以测线性图，直接看它的内存，不经过另一次复制 */
+static int st_tiles(void)
+{
+	VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+		.extent = { opt_w, opt_h, 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR,
+		.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT };
+	VkPhysicalDeviceImageFormatInfo2 fi = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .format = ci.format, .type = ci.imageType,
+		.tiling = ci.tiling, .usage = ci.usage };
+	VkImageFormatProperties2 fp = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
+	VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+	VkImageSubresource sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+	VkSubresourceLayout sl;
+	VkMemoryRequirements mr;
+	struct img im = { .w = opt_w, .h = opt_h };
+	struct buf b = { 0 }; /* 只借它的映射和作废 */
+	VkCommandBuffer cb;
+	uint8_t *want = NULL;
+	double ms = 0, sum = 0;
+	int ok = 0, t;
+	if (vkGetPhysicalDeviceImageFormatProperties2(g.pdev, &fi, &fp) != VK_SUCCESS || fp.imageFormatProperties.maxExtent.width < opt_w ||
+	    fp.imageFormatProperties.maxExtent.height < opt_h) {
+		report(S_TILES, "SKIP", "reason=no_linear_target");
+		return 0;
+	}
+	if (!(want = calloc(opt_w, opt_h)))
+		FAILF("err=host_oom");
+	for (int l = 1; l <= 2; l++)
+		for (uint32_t i = 0; i < TILE_RECTS; i++) {
+			VkRect2D r = tile_rect(opt_w, opt_h, l, i);
+			for (uint32_t y = 0; y < r.extent.height; y++)
+				memset(want + ((size_t)r.offset.y + y) * opt_w + r.offset.x, l, r.extent.width);
+		}
+	TRY(vkCreateImage(g.dev, &ci, NULL, &im.i));
+	vkGetImageMemoryRequirements(g.dev, im.i, &mr);
+	t = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
+	if (t < 0)
+		t = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
+	if (t < 0)
+		FAILF("err=no_host_visible_memory");
+	b.coherent = g.mem.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	ai.allocationSize = mr.size, ai.memoryTypeIndex = (uint32_t)t;
+	TRY(vkAllocateMemory(g.dev, &ai, NULL, &im.m));
+	TRY(vkBindImageMemory(g.dev, im.i, im.m, 0));
+	TRY(vkMapMemory(g.dev, im.m, 0, VK_WHOLE_SIZE, 0, &b.p));
+	b.m = im.m;
+	vkGetImageSubresourceLayout(g.dev, im.i, &sr, &sl);
+	if (img_views(&im) || new_cmds(&cb, 1))
+		goto out;
+	for (int f = 0; f < TILE_FRAMES; f++) {
+		if (begin(cb))
+			goto out;
+		for (int l = 0; l < 3; l++)
+			tile_pass(cb, &im, f, l);
+		to_host(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+		if (run(cb, &ms) || for_cpu(&b))
+			goto out;
+		sum += ms;
+		if (look_tiles((const uint8_t *)b.p + sl.offset, (size_t)sl.rowPitch, opt_w, opt_h, f, want))
+			goto out;
+	}
+	ok = 1;
+out:
+	free(want);
+	if (!g.lost)
+		free_img(&im);
+	if (ok)
+		PASS(S_TILES, "size=%ux%u stride=%u frames=%d ms=%.2f", opt_w, opt_h, (unsigned)sl.rowPitch, TILE_FRAMES, sum / TILE_FRAMES);
+	report(S_TILES, "FAIL", "%s", why);
+	return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* 强制分块再测一遍                                                      */
+/* ------------------------------------------------------------------ */
+/* TU_DEBUG 驱动只读一次，所以要另一个进程；在加载驱动、开线程之前 fork 好，让它等着，别的步骤都完了才放行：
+   分块在有的芯片上会让 GPU 报错，放最后就碰不到前面的结果。不用 exec：虚拟机里 /proc/self/exe 是链接器 */
+static struct { pid_t pid; int go, out; } kid = { -1, -1, -1 };
+
+static void guard(void)
+{
+	static char stack[65536];
+	stack_t ss = { .ss_sp = stack, .ss_size = sizeof(stack) };
+	struct sigaction sa = { .sa_handler = on_signal, .sa_flags = SA_ONSTACK };
+	const int sigs[] = { SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGSYS, SIGTERM };
+	pthread_t th;
+	sigaltstack(&ss, NULL);
+	for (size_t i = 0; i < ARRAY(sigs); i++)
+		sigaction(sigs[i], &sa, NULL);
+	signal(SIGPIPE, SIG_IGN);
+	step_begin(S_LOAD, 0);
+	if (pthread_create(&th, NULL, watchdog, NULL) == 0)
+		pthread_detach(th);
+}
+
+/* 别的选项照旧；sysmem 比 gmem 优先，去掉 */
+static void force_gmem(void)
+{
+	char in[256], out[300] = "gmem", *p = in, *w;
+	snprintf(in, sizeof(in), "%s", getenv("TU_DEBUG") ? getenv("TU_DEBUG") : "");
+	while ((w = strsep(&p, ", ")))
+		if (*w && strcmp(w, "sysmem") && strcmp(w, "gmem"))
+			strcat(strcat(out, ","), w);
+	setenv("TU_DEBUG", out, 1);
+}
+
+static void kid_main(const char *path, int go, int out) __attribute__((noreturn));
+static void kid_main(const char *path, int go, int out)
+{
+	char c;
+	ssize_t r;
+	prctl(PR_SET_PDEATHSIG, SIGKILL);
+	do
+		r = read(go, &c, 1);
+	while (r < 0 && errno == EINTR);
+	if (r != 1)
+		_exit(0); /* 父进程不测了 */
+	out_fd = out, opt_vmbuf = 0;
+	force_gmem();
+	guard();
+	if (!st_load(path)) {
+		step_begin(S_INSTANCE, 0);
+		if (!st_instance()) {
+			step_begin(S_DEVICE, 0);
+			if (!st_device()) {
+				step_begin(S_TILES, 0);
+				st_tiles();
+			}
+		}
+	}
+	_exit(0);
+}
+
+static void kid_fork(const char *path)
+{
+	int a[2], b[2];
+	if (pipe2(a, O_CLOEXEC))
+		return;
+	if (pipe2(b, O_CLOEXEC)) {
+		close(a[0]), close(a[1]);
+		return;
+	}
+	kid.pid = fork();
+	if (!kid.pid) {
+		close(a[1]), close(b[0]);
+		kid_main(path, a[0], b[1]);
+	}
+	close(a[0]), close(b[1]);
+	kid.go = a[1], kid.out = b[0];
+}
+
+/* 不管结果怎样都不算失败：驱动平时可以不走分块，这里只是说这块 GPU 上分块好不好用 */
+static int st_gmem(void)
+{
+	static char t[4096];
+	size_t n = 0;
+	int64_t end = now_ns() + (int64_t)(opt_timeout + 5) * 1000000000;
+	char *f, *e, step[24] = "?";
+	bool eof = false;
+	if (!opt_gmem || kid.pid < 0) {
+		report(S_GMEM, "SKIP", "reason=%s", opt_gmem ? "no_fork" : "not_asked");
+		return 0;
+	}
+	if (g.drv.driverID != VK_DRIVER_ID_MESA_TURNIP) {
+		report(S_GMEM, "SKIP", "reason=not_turnip");
+		return 0;
+	}
+	(void)!write(kid.go, "g", 1);
+	while (n < sizeof(t) - 1 && !eof && now_ns() < end) {
+		struct pollfd p = { kid.out, POLLIN, 0 };
+		ssize_t r;
+		if (poll(&p, 1, 100) <= 0)
+			continue;
+		r = read(kid.out, t + n, sizeof(t) - 1 - n);
+		if (r > 0)
+			n += (size_t)r;
+		else
+			eof = !r || errno != EINTR;
+	}
+	t[n] = 0;
+	kill(kid.pid, SIGKILL);
+	waitpid(kid.pid, NULL, WNOHANG); /* 可能卡在内核里，不等 */
+	if ((f = strstr(t, " FAIL ")) || (f = strstr(t, "GPU tiles PASS ")) || (f = strstr(t, "GPU tiles SKIP "))) {
+		char *l = f;
+		while (l > t && l[-1] != '\n')
+			l--;
+		if ((e = strchr(l, '\n')))
+			*e = 0;
+		sscanf(l, "GPU %23s", step);
+		f = strchr(strchr(l + 4, ' ') + 1, ' ');
+		f = f ? f + 1 : t + n;
+		if (strstr(l, " PASS "))
+			report(S_GMEM, "PASS", "info=clean %s", f);
+		else if (!strncmp(f, "bad=", 4) && !strcmp(step, "tiles"))
+			report(S_GMEM, "SKIP", "info=corrupt %s", f);
+		else
+			report(S_GMEM, "SKIP", "info=failed step=%s %s", step, f);
+	} else {
+		report(S_GMEM, "SKIP", "info=%s", eof ? "no_answer" : "hang");
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
 static int usage(void)
 {
-	fprintf(stderr, "用法：gpu-hello <libvulkan.so 路径> [--vmbuf] [--frames N] [--size 宽x高] [--tu-debug 选项] [--timeout 秒]\n");
+	fprintf(stderr, "用法：gpu-hello <libvulkan.so 路径> [--vmbuf] [--frames N] [--size 宽x高] [--tu-debug 选项] [--timeout 秒] [--no-gmem]\n");
 	return 64;
 }
 
 int main(int argc, char **argv)
 {
 	const char *path = NULL;
-	int (*const fn[S_COUNT])(void) = { NULL, st_instance, st_device, st_info, st_clear, st_triangle, st_compute, st_fence, st_syncmerge, st_stress, st_import,
-					   st_render, st_check };
+	int (*const fn[S_COUNT])(void) = { NULL, st_instance, st_device, st_info, st_clear, st_triangle, st_compute, st_fence, st_syncmerge, st_stress, st_tiles, st_import,
+					   st_render, st_check, st_gmem };
 	const char *skip = NULL;
-	pthread_t th;
-	int last;
 	for (int i = 1; i < argc; i++) {
 		const char *a = argv[i], *val = i + 1 < argc ? argv[i + 1] : NULL;
 		char *e;
 		if (!strcmp(a, "--vmbuf")) {
 			opt_vmbuf = 1;
+		} else if (!strcmp(a, "--no-gmem")) {
+			opt_gmem = 0;
 		} else if (!strcmp(a, "--frames") && val) {
 			opt_frames = (int)strtol(val, &e, 10), i++;
 			if (*e || e == val || opt_frames < 1 || opt_frames > 1000000)
@@ -1606,30 +1959,19 @@ int main(int argc, char **argv)
 	if (!path)
 		return usage();
 	setenv("MESA_LOG", "file", 0); /* 驱动报错写到 stderr，跟结果一起收走；安卓上默认只进 logcat */
-	{
-		static char stack[65536];
-		stack_t ss = { .ss_sp = stack, .ss_size = sizeof(stack) };
-		struct sigaction sa = { .sa_handler = on_signal, .sa_flags = SA_ONSTACK };
-		const int sigs[] = { SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGSYS, SIGTERM };
-		sigaltstack(&ss, NULL);
-		for (size_t i = 0; i < ARRAY(sigs); i++)
-			sigaction(sigs[i], &sa, NULL);
-		signal(SIGPIPE, SIG_IGN);
-	}
 	v.i.fd = -1;
-	last = opt_vmbuf ? S_COUNT : S_IMPORT;
-	step_begin(S_LOAD, 0);
-	if (pthread_create(&th, NULL, watchdog, NULL) == 0)
-		pthread_detach(th);
+	if (opt_gmem)
+		kid_fork(path);
+	guard();
 	if (st_load(path))
 		skip = "load_failed";
-	for (int s = S_INSTANCE; s < last; s++) {
+	for (int s = S_INSTANCE; s < S_COUNT; s = after(s)) {
 		why[0] = 0;
-		if (skip) {
+		if (skip && !(s == S_GMEM && !strcmp(skip, "cb_failed"))) {
 			report(s, "SKIP", "reason=%s", skip);
 			continue;
 		}
-		step_begin(s, s == S_STRESS ? opt_frames / 20 : 0);
+		step_begin(s, s == S_STRESS ? opt_frames / 20 : s == S_GMEM ? 10 : 0);
 		if (fn[s]()) {
 			/* 没设备、丢了设备，后面都没法做；别的步骤互不依赖，接着跑 */
 			if (s <= S_DEVICE)

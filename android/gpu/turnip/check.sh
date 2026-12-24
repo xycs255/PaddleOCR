@@ -49,7 +49,7 @@ gcc "${HC[@]}" -o "$OUT/gpu-hello" "$HELLO/gpu-hello.c" -ldl -lpthread
 gcc "${HC[@]}" -fPIC -shared -I"$M/include/android_stub" -o "$OUT/fake.so" "$HELLO/test/fake-hal.c" -ldl
 echo 'int x;' | gcc -shared -fPIC -xc - -o "$OUT/empty.so"
 
-LINE='^GPU (load|instance|device|info|clear|triangle|compute|fence|syncmerge|stress|cb\.import|cb\.render|cb\.check) (PASS|FAIL|SKIP)( [a-z_0-9.]+=[A-Za-z0-9_.:/+-]*)+$'
+LINE='^GPU (load|instance|device|info|clear|triangle|compute|fence|syncmerge|stress|tiles|cb\.import|cb\.render|cb\.check|tiles\.gmem) (PASS|FAIL|SKIP)( [a-z_0-9.]+=[A-Za-z0-9_.:/+-]*)+$'
 # 每行格式、长度，末行 done 且计数对得上
 check_format() { # <输出> <标签> <步骤数>
   local bad p f s
@@ -75,15 +75,15 @@ run() {
   ok "$tag：$(grep -E "${re:-^GPU done}" "$o" | head -1)"
 }
 FULL=(env LD_PRELOAD="$OUT/fake.so" GH_REAL="$LAVAPIPE" "$OUT/gpu-hello" "$OUT/fake.so" --vmbuf --frames 30 --timeout 10)
-fault() { local f="$1"; shift; run "fault-$f" "$1" "$2" 13 env GH_FAKE="$f" "${FULL[@]}"; }
+fault() { local f="$1"; shift; run "fault-$f" "$1" "$2" 15 env GH_FAKE="$f" "${FULL[@]}"; }
 
-run lavapipe 0 "" 10 env ASAN_OPTIONS=detect_leaks=0 "$OUT/gpu-hello.asan" "$LAVAPIPE" --frames 30
-run full 0 "" 13 "${FULL[@]}"
+run lavapipe 0 "" 12 env ASAN_OPTIONS=detect_leaks=0 "$OUT/gpu-hello.asan" "$LAVAPIPE" --frames 30
+run full 0 "" 15 "${FULL[@]}"
 grep -q '^GPU cb.import PASS .*as=image' "$OUT/full.txt" || fail "full：没走线性图导入"
 fault nomodifier 0 '^GPU cb.import PASS .*as=buffer'
-run no-such-file 1 '^GPU load FAIL err=.*' 10 "$OUT/gpu-hello" "$OUT/nothere.so"
-run not-a-driver 1 '^GPU load FAIL err=no_entry_point' 13 "$OUT/gpu-hello" "$OUT/empty.so" --vmbuf
-run not-elf 1 '^GPU load FAIL err=.*' 10 "$OUT/gpu-hello" "$HERE/check.sh"
+run no-such-file 1 '^GPU load FAIL err=.*' 12 "$OUT/gpu-hello" "$OUT/nothere.so"
+run not-a-driver 1 '^GPU load FAIL err=no_entry_point' 15 "$OUT/gpu-hello" "$OUT/empty.so" --vmbuf
+run not-elf 1 '^GPU load FAIL err=.*' 12 "$OUT/gpu-hello" "$HERE/check.sh"
 fault nodevice 1 '^GPU device FAIL .*init_failed'
 fault badclear 1 '^GPU clear FAIL bad=33153/33153 .*got=ffa25612 want=ffa25512'
 fault badpush 1 '^GPU triangle FAIL .*what=sample'
@@ -99,6 +99,16 @@ fault novmbuf 1 '^GPU cb.import FAIL err=open_vmbuf errno=2'
 fault noalloc 1 '^GPU cb.import FAIL err=TEST_ALLOC errno=5'
 fault smallbuf 1 '^GPU cb.import FAIL err=bad_reply'
 fault stalehost 1 '^GPU cb.check FAIL bad=crc'
+# 分块渲染画错地方：平时就这样 → 失败；只在强制分块时这样 → 只报情况，退出码 0
+WRONG='strip=32 period=3 move1=[-+0-9]+:[-+0-9]+ .*rows=0-2399 '
+fault strips 1 "^GPU tiles FAIL bad=[0-9]+/2592000 frame=0 $WRONG"
+export GH_TURNIP=1
+fault gmemstrips 0 "^GPU tiles.gmem SKIP info=corrupt bad=[0-9]+/2592000 frame=0 $WRONG"
+fault gmemclean 0 '^GPU tiles.gmem PASS info=clean size=1080x2400'
+fault gmemhang 0 '^GPU tiles.gmem SKIP info=(failed step=tiles hang=1|hang)$'
+run gmem-over-sysmem 0 "^GPU tiles.gmem SKIP info=corrupt .*$WRONG" 15 env GH_FAKE=gmemstrips TU_DEBUG=sysmem,noubwc "${FULL[@]}"
+run no-gmem 0 '^GPU tiles.gmem SKIP reason=not_asked' 15 env GH_FAKE=gmemstrips "${FULL[@]}" --no-gmem
+unset GH_TURNIP
 for a in "" "--frames 0 x.so" "x.so --frames" "x.so y.so" "x.so --what" "x.so --size 10x10"; do
   rc=0
   # shellcheck disable=SC2086

@@ -1,0 +1,59 @@
+Subject: [PATCH] um: kgslpt: a refused call that is repeated takes one place in the log
+
+One driver asked for the same refused thing 1212 times in a minute and a
+half, and the ring of the last 32 refusals had nothing else in it. Count what
+the same thread repeats (n=) instead.
+
+diff --git a/arch/um/drivers/kgslpt_kern.c b/arch/um/drivers/kgslpt_kern.c
+index e47faeca9..0e1df51cf 100644
+--- a/arch/um/drivers/kgslpt_kern.c
++++ b/arch/um/drivers/kgslpt_kern.c
+@@ -91,7 +91,7 @@ struct kgslpt_call {
+ };
+ 
+ struct kgslpt_ring_ent {
+-	u32 cmd, kind, seq;
++	u32 cmd, kind, seq, n;
+ 	pid_t pid;
+ 	char comm[TASK_COMM_LEN];
+ };
+@@ -316,17 +316,28 @@ static void kgslpt_op_log(void *ctx, const struct kp_log *rec)
+ {
+ 	struct kgslpt_ring_ent *e;
+ 	unsigned long flags;
++	u32 i;
+ 
+ 	if (rec->kind == KP_L_FD && rec->err == -ERESTARTSYS)
+ 		return;			/* a wait for a fence that a signal ended: nothing was refused */
+ 	spin_lock_irqsave(&kgslpt_ring_lock, flags);
++	/* a driver that does it for each frame would leave no room for anybody else */
++	for (i = 0; i < min_t(u32, kgslpt_ring_seq, KGSLPT_RING); i++) {
++		e = &kgslpt_ring[i];
++		if (e->cmd == rec->cmd && e->kind == rec->kind && e->pid == current->pid) {
++			e->n++;
++			goto out;
++		}
++	}
+ 	e = &kgslpt_ring[kgslpt_ring_seq % KGSLPT_RING];
+ 	e->cmd = rec->cmd;
+ 	e->kind = rec->kind;
+ 	e->seq = kgslpt_ring_seq;
++	e->n = 1;
+ 	e->pid = current->pid;
+ 	memcpy(e->comm, current->comm, sizeof(e->comm));
+ 	kgslpt_ring_seq++;
++out:
+ 	spin_unlock_irqrestore(&kgslpt_ring_lock, flags);
+ }
+ 
+@@ -691,8 +702,8 @@ static int kgslpt_show(struct seq_file *m, void *v)
+ 			comm[k] = (isalnum(e->comm[k]) || e->comm[k] == '.' || e->comm[k] == '-') ?
+ 				  e->comm[k] : (e->comm[k] ? '_' : 0);
+ 		comm[TASK_COMM_LEN - 1] = 0;
+-		seq_printf(m, "unknown %u cmd=0x%x kind=%s seq=%u pid=%d comm=%s\n",
+-			   i, e->cmd, kgslpt_kind_name(e->kind), e->seq, e->pid, comm);
++		seq_printf(m, "unknown %u cmd=0x%x kind=%s seq=%u pid=%d comm=%s n=%u\n",
++			   i, e->cmd, kgslpt_kind_name(e->kind), e->seq, e->pid, comm, e->n);
+ 	}
+ 	spin_unlock_irqrestore(&kgslpt_ring_lock, flags);
+ 

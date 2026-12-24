@@ -755,17 +755,21 @@ public final class LogDigest {
       section(out, "内核错误现场", fl, Faults.MAX);
       cap += out.length() - before;  // 只有真出了事才有，别的节不用为它让
       section(out, "里程碑", milestoneLines(), 2300);
-      section(out, "bpf 加载", bpf.lines(), tight ? 900 : 2200);
+      // 调用方要插的段很长时（直通时崩溃：调用链加 /proc/kgslpt）留给这里的只有 8000 字：前面几节让一让，「最后」和「出错行」总要有
+      boolean lean = cap < 12_000;
+      section(out, "bpf 加载", bpf.lines(), lean ? 600 : tight ? 900 : 2200);
       section(out, "同址统计", cohostLines(), 900);
-      section(out, "崩溃线索", crashLines(tight ? 3500 : 6000), tight ? 3700 : 6200);
-      section(out, "时间空档", gapLines(), tight ? 1800 : 3000);
-      section(out, "重复最多的行", repLines(), tight ? 1200 : 2000);
       List<String> errSec = errLines();
-      int errLen = Math.min(2400, len(errSec) + 60);
+      int errMax = lean ? 1000 : 2400, tailMin = lean ? 1000 : 1600;
+      int errLen = Math.min(errMax, len(errSec) + 60), end = cap - errLen - tailMin - 200;
+      int crash = Math.min(tight ? 3500 : 6000, Math.max(1200, end - out.length() - 600));
+      section(out, "崩溃线索", crashLines(crash), crash + 200);
+      section(out, "时间空档", gapLines(), Math.min(tight ? 1800 : 3000, Math.max(300, end - out.length() - 300)));
+      section(out, "重复最多的行", repLines(), Math.min(tight ? 1200 : 2000, Math.max(200, end - out.length())));
       // 最后 120 行放在出错行前面，篇幅用剩下的
       int room = cap - out.length() - errLen - 200;
-      section(out, "最后 " + TAIL_SHOW + " 行", tailLines(Math.max(1500, room - 80)), Math.max(1600, room));
-      section(out, "出错行", errSec, 2400);
+      section(out, "最后 " + TAIL_SHOW + " 行", tailLines(Math.max(tailMin - 100, room - 80)), Math.max(tailMin, room));
+      section(out, "出错行", errSec, errMax);
       if (out.length() > cap) {
         out.setLength(cap - 12);
         out.append("\n…（超长截断）\n");
@@ -967,27 +971,32 @@ public final class LogDigest {
   /**
    * 内核里有 arch/um/os-Linux/crash.c 起：进程丢了（cohost: lost … err=-1011 这种）或者内核自己要死之前，先把现场写到控制台，
    * 每行开头是 {@code cohost: fault #编号: }，一次十来行，第一行有信号、地址和 pc。后面跟着 {@code cohost: lost pid …}
-   * 和 {@code kgslpt: lost pid … / kgslpt: all: …}（开着 GPU 直通时）。照抄，不解释。
+   * 和 {@code kgslpt: lost pid … / kgslpt: all: …}（开着 GPU 直通时）。{@code kgslpt: hosterr …} 是手机的 GPU 驱动没答应的调用
+   * （哪个上下文、谁调的、GPU 访问哪个地址出的错），后面多半跟着界面程序退出。{@code kgslpt: note of pid …} 是虚拟机里的驱动自己说的为什么丢了设备。照抄，不解释。
+   *
+   * <p>手机驱动报的错和虚拟机驱动的说明一次能来几十行，另外算，各有各的名额，不能把丢进程的行挤掉。
    *
    * <p>最早的几次和最后一次给全（最早的是起因，最后的多半是致命的），别的只给第一行。
    */
   static final class Faults {
     static final String FAULT = "cohost: fault #";
     static final int MAX = 9000;
-    private static final int FULL = 3, HEADS = 12, OTHERS = 12, LINES = 16;
+    private static final int FULL = 3, HEADS = 12, OTHERS = 12, LINES = 16, HOSTERRS = 5, NOTES = 3, GPU_WIDTH = 420;
     /** 编号 → 它的行（第一次的时间放在第一行前面） */
     private final LinkedHashMap<Integer, List<String>> first = new LinkedHashMap<>();
     private int lastNo;
     private List<String> last = new ArrayList<>();
-    private final List<String> heads = new ArrayList<>(), others = new ArrayList<>();
-    private int count, otherCount;
+    private final List<String> heads = new ArrayList<>(), others = new ArrayList<>(), hosterrs = new ArrayList<>(), notes = new ArrayList<>();
+    private int count, otherCount, hosterrCount, noteCount;
 
     void clear() {
       first.clear();
       last = new ArrayList<>();
       heads.clear();
       others.clear();
-      lastNo = count = otherCount = 0;
+      hosterrs.clear();
+      notes.clear();
+      lastNo = count = otherCount = hosterrCount = noteCount = 0;
     }
 
     /** 是不是现场报告的行（「最后 N 行」里就不再放一遍）；丢进程和 GPU 的行两边都放 */
@@ -996,6 +1005,16 @@ public final class LogDigest {
           || raw.startsWith("kgslpt: all: ", body) || raw.startsWith("cohost: fault: ", body)) {
         otherCount++;
         if (others.size() < OTHERS) others.add(t(at) + " " + cut(raw.substring(body), 500));
+        return false;
+      }
+      if (raw.startsWith("kgslpt: hosterr ", body)) {
+        hosterrCount++;
+        if (hosterrs.size() < HOSTERRS) hosterrs.add(t(at) + " " + cut(raw.substring(body), GPU_WIDTH));
+        return false;
+      }
+      if (raw.startsWith("kgslpt: note of pid ", body)) {
+        noteCount++;
+        if (notes.size() < NOTES) notes.add(t(at) + " " + cut(raw.substring(body), GPU_WIDTH));
         return false;
       }
       if (!raw.startsWith(FAULT, body)) return false;
@@ -1022,12 +1041,16 @@ public final class LogDigest {
 
     List<String> lines() {
       List<String> l = new ArrayList<>();
-      if (count == 0 && otherCount == 0) return l;
+      if (count + otherCount + hosterrCount + noteCount == 0) return l;
       l.add("现场报告 " + count + " 次" + (count > FULL + 1 ? "，最早 " + FULL + " 次和最后一次给全" : "")
-          + (otherCount > others.size() ? "；丢进程 / GPU 的行共 " + otherCount + " 行，只列前 " + others.size() + " 行" : ""));
+          + (otherCount > others.size() ? "；丢进程 / GPU 的行共 " + otherCount + " 行，只列前 " + others.size() + " 行" : "")
+          + (hosterrCount > hosterrs.size() ? "；手机 GPU 驱动没答应的共 " + hosterrCount + " 行，只列前 " + hosterrs.size() + " 行" : "")
+          + (noteCount > notes.size() ? "；虚拟机里 GPU 驱动的说明共 " + noteCount + " 行，只列前 " + notes.size() + " 行" : ""));
       l.addAll(others);
       // 最后一次先放：超长时是从后面去的
       l.addAll(last);
+      l.addAll(hosterrs);
+      l.addAll(notes);
       for (List<String> f : first.values()) l.addAll(f);
       l.addAll(heads);
       return l;
