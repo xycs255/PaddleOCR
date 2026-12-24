@@ -496,10 +496,10 @@ public final class GuestClip implements PhoneClip.Sink {
 
   /**
    * 控制台的环境里没有 BOOTCLASSPATH（它起得比 init 的 load_exports 早），没有它 app_process 起不来，所以从系统生成的文件里补。
-   * 那个文件每行是「export 名 值」，不是 sh 语法，不能直接 source。
+   * 那个文件每行是「export 名 值」，不是 sh 语法，不能直接 source。安卓 10、11 没有这个文件，同样的行写在 /init.environ.rc 里。
    */
-  static final String BOOTCP = "F=/data/system/environ/classpath\n"
-      + "if [ -r $F ]; then while read -r e k v; do [ \"$e\" = export ] && export \"$k=$v\"; done <$F; fi\n"
+  static final String BOOTCP = "for F in /data/system/environ/classpath /init.environ.rc; do\n"
+      + "[ -z \"$BOOTCLASSPATH\" ] && [ -r $F ] && while read -r e k v; do [ \"$e\" = export ] && export \"$k=$v\"; done <$F\ndone\n"
       + "[ -n \"$BOOTCLASSPATH\" ] || { echo 找不到 BOOTCLASSPATH >&2; exit 1; }\n";
 
   /**

@@ -158,6 +158,20 @@ public class GpuPassTest {
     assertTrue(f.lines().toString(), f.lines().get(2).endsWith(why));
   }
 
+  /** 调试选项 rpnote 说的渲染通道不是出错：另外列，不占「驱动的说明」的名额 */
+  @Test public void renderPassNotesAreNotFaults() {
+    LogDigest.Faults f = new LogDigest.Faults();
+    for (int i = 0; i < 9; i++)
+      f.add("kgslpt: note of pid 940 (RenderThread) of 805: rp mode=gmem bins=1x2 tile=1152x1216 layout=full fb=1080x2376 area=0:0+1080x2376 hwbin=0 sub=1 att=37x1ucs," + i, 0, 30 + i);
+    List<String> l = f.lines();
+    assertTrue(l.toString(), l.size() == 9 && l.get(0).contains("不是出错") && l.get(0).contains("共 9 行，只列前 8 行") && l.get(1).endsWith("att=37x1ucs,0"));
+    f.add("kgslpt: note of pid 940 (RenderThread) of 805: device lost: x", 0, 60);
+    l = f.lines();
+    assertTrue(l.toString(), l.get(0).startsWith("现场报告 0 次") && l.get(1).endsWith("device lost: x") && l.get(2).contains("rpnote"));
+    f.clear();
+    assertTrue(f.lines().isEmpty());
+  }
+
   /** 累计的漏帧数按时间记，才分得清是开机时漏的 */
   @Test public void missedByTime() {
     GpuPass.Missed m = new GpuPass.Missed();
@@ -304,6 +318,92 @@ public class GpuPassTest {
     bad(judge(GpuCheck.PHONE, CohostCheck.ENDED, 1, "GPU load PASS", "GPU done pass=1 fail=2 skip=0"), GpuCheck.FAIL, "2 项没过");
     // 都过了但退出时崩：也要说
     bad(judge(GpuCheck.PHONE, CohostCheck.ENDED, 139, PHONE_OK), GpuCheck.FAIL, "信号 11");
+  }
+
+  /** 主力机上一次真的测试（v135）里内核的计数，一字没改：行数和长度都是真的 */
+  private static final String[] KERNEL = {
+      "vinit: kgslpt: kgslpt v1",
+      "vinit: kgslpt: state gate=ok opens=23 releases=23 live=0 hostfds=0 hostmaps=0 hostmaps_total=263 hostmap_closes=263 mmap_err=1 fault_sigbus=0 enabled=1 open_refused=1 fault_uaccess=0 closes_dead=47 protect_refused=0",
+      "vinit: kgslpt: calls total=11442 ok=11428 host_err=6 unknown=1 mismatch=1 e2big=1 einval=2 enomem=0 efault_pre=2 efault_post=0 rollback=0 rollback_fail=0 acl_denied=2 bounce_max=128 refused=1 quota_refused=1",
+      "vinit: kgslpt: fence live=0 made=8909 refused=0 irqs=165 signaled=165 slow=0 merges=3 foreign_waits=0 sync_drop=0 fd_err=0 late=0",
+      "vinit: kgslpt: wait n=392 done=205 spun=17 slept=166 polled=0 timeouts=1 intr=3",
+      "vinit: kgslpt: mem used=0 limit=2147483648 kgsl_bytes=0 objs=0 imports=0 imports_total=2 procs=0 opens=0 dmabufs=0 host_fd_max=217",
+      "vinit: kgslpt: heap allocs=650 errs=0 bytes_total=2785280 vmbuf_gets=1 vmbuf_errs=1 vmbuf_tests=0",
+      "vinit: kgslpt: window start=0x1000000000 end=0x2000000000 closes_foreign=0 close_err=0 protects=4",
+      "vinit: kgslpt: cmd GETPROPERTY cmd=0xc0180902 n=1398 err=0 ovh_p50_ns=500 ovh_p99_ns=4000 host_p50_ns=500 host_p99_ns=3000",
+      "vinit: kgslpt: cmd DRAWCTXT_CREATE cmd=0xc0080913 n=25 err=0 ovh_p50_ns=2000 ovh_p99_ns=14000 host_p50_ns=32000 host_p99_ns=32000",
+      "vinit: kgslpt: cmd DRAWCTXT_DESTROY cmd=0x40040914 n=21 err=0 ovh_p50_ns=1500 ovh_p99_ns=7500 host_p50_ns=32000 host_p99_ns=32000",
+      "vinit: kgslpt: cmd GPUMEM_ALLOC_ID cmd=0xc0300934 n=267 err=0 ovh_p50_ns=500 ovh_p99_ns=4500 host_p50_ns=28000 host_p99_ns=32000",
+      "vinit: kgslpt: cmd GPUMEM_FREE_ID cmd=0xc0080935 n=224 err=0 ovh_p50_ns=500 ovh_p99_ns=3000 host_p50_ns=20000 host_p99_ns=32000",
+      "vinit: kgslpt: cmd GPUOBJ_INFO cmd=0xc0300947 n=2 err=0 ovh_p50_ns=500 ovh_p99_ns=1000 host_p50_ns=1000 host_p99_ns=1000",
+      "vinit: kgslpt: cmd GPUOBJ_FREE cmd=0x40200946 n=1 err=0 ovh_p50_ns=1000 ovh_p99_ns=1000 host_p50_ns=11000 host_p99_ns=11000",
+      "vinit: kgslpt: cmd GPUOBJ_IMPORT cmd=0xc0200948 n=2 err=0 ovh_p50_ns=2000 ovh_p99_ns=5500 host_p50_ns=32000 host_p99_ns=32000",
+      "vinit: kgslpt: cmd GPU_COMMAND cmd=0xc040094a n=341 err=0 ovh_p50_ns=1000 ovh_p99_ns=10000 host_p50_ns=2500 host_p99_ns=32000",
+      "vinit: kgslpt: cmd TIMESTAMP_EVENT cmd=0xc0200933 n=8740 err=1 ovh_p50_ns=4000 ovh_p99_ns=25500 host_p50_ns=2500 host_p99_ns=12500",
+      "vinit: kgslpt: cmd WAITTIMESTAMP_CTXTID cmd=0x400c0907 n=392 err=5 ovh_p50_ns=500 ovh_p99_ns=4000 host_p50_ns=21500 host_p99_ns=32000",
+      "vinit: kgslpt: cmd READTIMESTAMP_CTXTID cmd=0xc00c0916 n=12 err=0 ovh_p50_ns=1500 ovh_p99_ns=4000 host_p50_ns=1500 host_p99_ns=5000",
+      "vinit: kgslpt: unknown 0 cmd=0xc0300945 kind=einval seq=7 pid=183 comm=linker64",
+      "vinit: kgslpt: unknown 1 cmd=0xc0080913 kind=refused seq=6 pid=113 comm=kgslpt-selftest",
+      "vinit: kgslpt: unknown 2 cmd=0xc0180902 kind=efault_pre seq=5 pid=113 comm=kgslpt-selftest",
+      "vinit: kgslpt: unknown 3 cmd=0xc0180902 kind=efault_pre seq=4 pid=113 comm=kgslpt-selftest",
+      "vinit: kgslpt: unknown 4 cmd=0xc0180902 kind=einval seq=3 pid=113 comm=kgslpt-selftest",
+      "vinit: kgslpt: unknown 5 cmd=0xd3880902 kind=e2big seq=2 pid=113 comm=kgslpt-selftest",
+      "vinit: kgslpt: unknown 6 cmd=0x80180902 kind=mismatch seq=1 pid=113 comm=kgslpt-selftest",
+      "vinit: kgslpt: unknown 7 cmd=0xc020093a kind=unknown seq=0 pid=113 comm=kgslpt-selftest",
+      "vinit: kgslpt: end"};
+
+  /** 分块对照表的输出。照 check.sh 里 store0 那次的样子和长度；修好它的是 resolvecntl，fixes 里的都没用 */
+  private static List<String> matrix(String sum) {
+    String w = "bins=1x2 sig=store0 bad=2477760 rows=0-2375 move=+32:+1216 n=816640 blank=1252800 frames=1 ms=31";
+    List<String> l = new ArrayList<>(Arrays.asList("GPU tiles.gmem PASS info=clean size=1080x2400 stride=4352 frames=4 ms=5.55", "GPU tiles.proof PASS info=clean bins=1x2 store=skipped ms=26"));
+    for (String c : "base mixed tall load dontcare clearatt burst s8 s8keep d24s8 msaa blend".split(" ")) l.add("GPU tiles." + c + " SKIP info=corrupt " + w);
+    for (String c : "tex pre second twin other".split(" ")) l.add("GPU tiles." + c + " SKIP info=skip reason=time");
+    l.add("GPU tiles.again SKIP info=corrupt cell=base " + w);
+    l.add("GPU tiles.fix.resolvecntl PASS info=clean cell=base after=corrupt bins=1x2 frames=3 ms=100");
+    for (String c : "plainstore storesync rewindow unaligned foveat0 resolvedim".split(" ")) l.add("GPU tiles.fix." + c + " SKIP info=corrupt cell=base " + w);
+    l.addAll(Arrays.asList("GPU tiles.fix.all SKIP info=skip cell=base reason=time", "GPU tiles.full SKIP info=corrupt " + w, sum));
+    return l;
+  }
+
+  /** 分块对照表（gpu-hello 的 matrix.h）全画错了：不算没过，项数不虚高；内核的计数也在、字数不够时，先保住结论、有用的修法，再是画错的格 */
+  @Test public void tileMatrixOnlyInforms() {
+    String sum = "GPU tiles.matrix SKIP info=corrupt mode=gmem ok=1/13 ms=4127 full=store0 again=corrupt sig=store0 bad=base/mixed/tall/load/+8 left=tex/pre/second/+2 fix=resolvecntl untried=all";
+    List<String> phone = new ArrayList<>(Arrays.asList("GPU load PASS entry=HMI ms=23.3")), vm = new ArrayList<>(Arrays.asList(
+        "Unknown kernel command line parameters \"reboot_exit cohost_layout=1\", will be passed to user space.", "cohost: policy all, spawner tid 27118",
+        "kgslpt: /dev/kgsl-3d0 -> host, 19 rules, cohost only, limits 256 open / 16 per process, 2048 MiB",
+        "vmbuf: /dev/vmbuf, the renderer is at /data/user/0/com.xycs.vmbench/cache/vmbuf.sock", "vinit: gpu-selftest 开始（only）"));
+    for (int i = 0; i < 51; i++) vm.add("G2 step" + i + " PASS n=1");
+    vm.addAll(Arrays.asList("G2 done pass=51 fail=0 skip=0", "vinit: gpu-selftest exit 0", "vinit: gpu-hello 开始", "GPU load PASS entry=HMI ms=23.3"));
+    List<String> m = matrix(sum);
+    for (List<String> l : Arrays.asList(phone, vm)) {
+      l.addAll(m);
+      l.add("GPU done pass=5 fail=0 skip=27");
+    }
+    vm.add("vinit: gpu-hello exit 0");
+    vm.addAll(Arrays.asList(KERNEL));
+    vm.add("vinit: gpu-selftest 完，关机");
+    GpuCheck.Part p = judge(GpuCheck.PHONE, CohostCheck.ENDED, 0, phone.toArray(new String[0])), v = judge(GpuCheck.VM, CohostCheck.ENDED, 0, vm.toArray(new String[0]));
+    assertEquals(p.why, GpuCheck.OK, p.state);
+    assertEquals("通过 2 项，跳过 1 项", p.why);
+    assertEquals(v.why, GpuCheck.OK, v.state);
+    GpuCheck.Report r = report(p, v);
+    r.stats = "AHB 缓冲：feature=? made=0 live=0 live_mb=0.0 fallback=0 unsupported=0 converted=0 bgra=0 compose_wait=0 compose_wait_avg_ms=0.00；vmbuf：listen=1 conn=0 conns=1 get=1 enoent=1 notahb=0 einval=0 eio=0 enospc=0 test_alloc=1 test_check=4 test_free=1";
+    String all = r.full(), cut = r.section(GpuCheck.BUDGET);
+    for (String s : phone) assertTrue(s, all.contains("手机 " + s));
+    for (String s : vm) assertTrue(s, all.contains("虚拟机 " + s));
+    assertTrue(cut, cut.length() <= GpuCheck.BUDGET && cut.contains("行略"));
+    for (String who : Arrays.asList("手机 ", "虚拟机 "))
+      for (String s : Arrays.asList(sum, "GPU tiles.again SKIP info=corrupt cell=base bins=1x2 sig=store0 ", "GPU tiles.fix.resolvecntl PASS info=clean cell=base after=corrupt "))
+        assertTrue(who + s + "\n" + cut, cut.contains(who + s));
+    // 手机上画错的格一个不少；两边一样时虚拟机里的只剩前几个
+    for (String s : m) if (s.contains(" info=corrupt bins=")) assertTrue(s + "\n" + cut, cut.contains("手机 " + s));
+    assertTrue(cut, cut.indexOf("tiles.matrix") < cut.indexOf("tiles.fix.resolvecntl") && cut.indexOf("tiles.fix.resolvecntl PASS") < cut.indexOf("tiles.base "));
+    assertTrue(cut, cut.contains("kgslpt: calls total=") && !cut.contains("kgslpt: cmd ") && !cut.contains("reason=time"));
+    // 没有画错的格时，计数照旧排在通过的前面
+    phone.removeIf(s -> s.startsWith("GPU tiles."));
+    vm.removeIf(s -> s.startsWith("GPU tiles."));
+    cut = report(judge(GpuCheck.PHONE, CohostCheck.ENDED, 0, phone.toArray(new String[0])), judge(GpuCheck.VM, CohostCheck.ENDED, 0, vm.toArray(new String[0]))).section(GpuCheck.BUDGET);
+    assertTrue(cut, cut.contains("kgslpt: cmd GPU_COMMAND ") && cut.contains("kgslpt: unknown 7 "));
   }
 
   @Test public void theVm() {

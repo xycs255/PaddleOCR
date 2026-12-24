@@ -16,6 +16,7 @@
 | `gfx/` | 图形通道的主机端：`vmgfx` 把官方渲染器 gfxstream 包起来，提供客户机 pipe 服务（见下面「图形」） |
 | `net/` | 网络：`vmnet`（gvisor-tap-vsock 的用户态网络栈）当带 NAT 的路由器，见下面「网络」 |
 | `kernel/ksu/` | KernelSU 的 UML 移植：`setup.sh` 编进内核（`ksu.config`，默认）；`KSU=lkm build.sh …` 编成各家的 `kernelsu.ko`（`family.sh`、`lkm.config`）；`KSU=0` 不要 |
+| `vinit/sdcard.c` | 安卓 10 的 `/system/bin/sdcard` 的替身：用标准 FUSE 做 /sdcard（只在安卓 10 上用） |
 | `vinit/mkstock.sh`、`tools/mkinitboot.py` | 原厂 init_boot 镜像（boot 镜像头 v4，ramdisk 里只有 `/init → vinit`） |
 | `build-app.sh` | 把手机版内核（`libumlandroid.so`，LKM 版）、渲染器（`libvmgfx.so`）、网络（`libvmnet.so`）、`vinit.cpio`、原厂 `init_boot.img` 和各家 `kernelsu.ko` 放进测试 App（`bench/android`） |
 
@@ -903,6 +904,48 @@ v123 备用机日志（2026-12-16，安全模式，8 核）：`zygote64` 的「J
 - 想单独看自检：附加内核参数写 `vm.cohost_selftest=/cohost-hello,icache`，日志里应有 `cohost-hello: icache: all ok` 和 `selftest exit 42`，第一行还会打印 `CTR_EL0`（IDC / DIC）；
 - 主力机也开一次机，确认照常。
 
+### v140：直通错位的测试矩阵（没在手机上跑过）
+
+- 填 `gmem` 时画面会错位，原因还没有定论，所以默认一直是 `sysmem`，这一版也没变。「GPU 直通测试」的最后一步多了 `tiles.matrix`：在手机上用小画面挨个试十几种画法，看哪一种会错，错了再逐个试候选的修法，最后给一行结论。读法见 `docs/gpu-turnip.md`。
+- 候选修法在 Turnip 补丁 0008 里，都要用 `TU_DEBUG` 的词打开，平时不生效。
+
+### v140：安卓 10 到 13，官方模拟器镜像（没开过机）
+
+- 这几版的 GSI 配不上 Android 14 的 vendor（没有 34.0 的策略映射和 VNDK 34，合成服务是 HIDL 的，还要 32 位的 mediaserver），所以换个办法：「下载系统」里加一组「Google 官方模拟器镜像」，5 份（API 29 r08、30 r02、31 r03、32 r02、33 r02，`default` arm64-v8a），system 和 vendor 是同一套。来源、许可和 A14 原版一样；SHA-1 取自谷歌的清单，SHA-256 是自己算的，两个都核对。
+- **App**：导入的系统目录里多了 `vendor.img`、`product.img`、`system_ext.img`（有的才有）和 `API`（安卓的 API 级别）。有 `API` 就是自带 vendor：开机、新建都不要 Android 14 原版，`vm.disks` 按有的分区列。
+- **vinit** 从 vendor 的 build.prop 认出 API 29 到 33，按版本处理：没有的目录跳过，10 的 `/init.rc`，fstab（10、11 不能带 latemount），要停的服务、清单、沙箱策略、VINTF 等级。14 和 GSI 走原来的路：新旧两份 vinit 对同一个 A14 镜像跑出来的文件和挂载逐字节一样。
+- **安卓 10 的 /sdcard** 靠厂商内核的 sdcardfs，我们没有。`vinit/sdcard.c` 是用标准 FUSE 写的替身，只在 10 上盖掉 `/system/bin/sdcard`。
+- **用不了的**：GPU 直通、改刷新率（固定 60 Hz），App 里直接说「这个系统用不了」。转屏、剪贴板、联网检测、自检按老版本的命令做了分支；安卓 12 起读剪贴板可能会弹「已粘贴」。
+- **开机路上会直接重启的地方**逐个查过（读源码，关键处反汇编或查过真镜像里的程序；没开过机）。查到四处，都已改：
+  - 10 到 13 的 init 要往 `/proc/sys/vm/mmap_rnd_compat_bits` 写 16，没有这个文件就重启：内核补丁 0120。
+  - 10 的 init 直接用环境变量 `INIT_STARTED_AT`，没有就崩溃：vinit 给它。
+  - 10 的 init 要内核直接给出 `/dev/binder`，我们的内核用 binderfs，不给：vinit 照 11 的做法先挂好，建三个链接。
+  - 11 的 apexd 和 ueventd 抢跑，`/dev/block/loopN` 出来得慢就失败重启（12 起会等）：vinit 先建好 8 个。
+- **没查出问题的**：这五版的 BPF 程序和表，在开发机的内核（6.18，不是我们这个）上全部能加载，只有跟踪类的在我们的内核上加载不了，它们不是必需的；vold（不加密的 /data）、lmkd、servicemanager、healthd 也没看到会退出的地方。10 的 init 最多等 ueventd 60 秒，特别慢的机器会超时重启，这个没有改。
+- 离线测试：`KCONFIG=内核的.config vinit/old-test.sh 镜像目录…`（真镜像；给了 KCONFIG 还核对 init 写不成就重启的那几个文件）、`vinit/sdcard-test.sh`（真的挂 FUSE）。
+- **最没把握的是画面**：老的 hwcomposer（29：composer 2.1 + gralloc 2.0；30、31：2.3；32、33：2.4）没和我们的渲染器一起跑过。
+
+手机上要看的：先下 Android 13 新建一台开机；停住的话复制诊断摘要，看停在哪一步、有没有 hwcomposer 或 gralloc 的崩溃。13 能开再依次试 12L、11、10；10 还要看「传文件」（/sdcard）。内核要带补丁 0120，旧内核开不了这几版。
+
+### v140：装了 KernelSU 的虚拟机关机时卸不掉 /data——编译和单元测试通过，没开过机
+
+- **现象**：v136 主力机上关机，init 对 /data 报了 19 次「Cannot umount … Device or resource busy」，白等约 2 秒，最后带着没卸掉的 /data 断电；下次开机「EXT4-fs (ubdf): recovery complete」。
+- **原因**（读代码得出）：`kernelsu.ko` 的 `manager/pkg_observer.c` 在 post-fs-data 时监视 `/data/system`，把查到的 `struct path` 一直留着，等于内核一直拿着 /data 的挂载。杀掉多少进程都没用，两家都一样。它是不是唯一占着的，不知道。
+- **修法**：`uml.patch` / `uml-nova.patch` 里加好标记就放掉路径和 inode（标记自己会拿住 inode，卸载时由 fsnotify 放掉）。App 开机时会把 init_boot 里旧的 `kernelsu.ko` 换成新的，不用重新修补。
+- **对数据的影响**：init 在卸载前后各 sync 一次，写进文件的东西都在盘上，下次开机重放日志就好；没卸掉不等于丢数据。拷 `userdata.img` 做快照、备份也一样，日志在镜像里；只是快照会一直标着「当时没正常关机」。
+- **还不知道的**：有没有别的东西也占着 /data。摘要多了「==关机==」一节：试了几次、杀完进程以后行不行、哪些进程开着 /data 里的文件（init 自己跑的 lsof）、哪些 APEX 没卸掉。看的时候注意：
+  - **只有调试版安卓的 init 才列谁占着**：官方的安卓 14 镜像、安卓 10 到 13 的模拟器镜像有这一步；安卓 16、17 的 GSI 是正式版，没有，摘要会直接写「不知道是谁占着」。SELinux 是强制模式时，调试版也只列挂载，不跑 lsof。
+  - **列出来的也不全**：init 只把 lsof 输出的头 4 KB 和末 4 KB 写进日志，各四十来行，中间是一行「...」。平常只看得到 1 号进程和 lsof 自己。所以没看到进程不说明没有，看到的个数也只是「至少」；摘要会写明。
+  - init 发完 SIGKILL 不等进程退完，马上只再试一次；第二遍 lsof 是那以后才跑的。所以「杀掉以后没看到进程」不能说明是内核占着，先看杀掉以前那一遍。两遍都完整、都什么也没看到，摘要才说「有可能是内核」，也只是猜测。
+  - 解压过或更新过的 APEX，文件在 `/data/apex` 里，用循环设备挂在 `/apex` 下。有进程还用着里面的库，APEX 就卸不掉，/data 也跟着卸不掉。安卓 14 的 apexd 会报「Failed to unmount」，挂载留着；摘要会列出来。安卓 17 的 apexd 是直接摘掉（MNT_DETACH），不报错；17 的 init 又不列谁占着，所以这种情况在 17 的 GSI 上看不出来（反汇编两个镜像里的 apexd 和 init 看的）。
+- **怎么验证**：装了 KernelSU 的那台正常关机，再开机，复制诊断摘要。「==关机==」里不该再有「重放了 /data 的日志」。装新版以后的第一次开机还会有，那是上一次关机留下的。手上有一份没有 KernelSU 的安卓 17 真实日志，/data 正常卸掉了；但那几次开机 5 秒就重启，系统还没起来，只能算旁证。
+
+### v140：摘要最前面说清楚是谁让虚拟机重启的——单元测试通过，用一份真实日志核对过
+
+- **起因**：安卓 17 每次开机 5 秒就重启，日志里写着 `Service 'netd1shot' (pid 512) received SIGABRT` 和 `Service netd1shot has 'reboot_on_failure' option and failed`，摘要的「bpf 加载」一节却写「没看到 reboot_on_failure / bpfloader-failed 的行」：它只认 bpfloader。
+- **现在**：不管哪个服务，摘要最前面多一节「==谁引起的重启==」：服务名、被哪个信号结束或者退出码多少、各次开机的第几秒、几次、init 记的原因，再加它写进内核日志的最后几行（没有就说没看到）。那份日志上的结果是「服务 netd1shot 失败，让虚拟机重启了 3 次（各次开机的第 5.9、13.3、5.3 秒）：它被信号 SIGABRT 结束…；init 记的原因是 reboot,netd1shot-fail」。
+- 也认 critical 服务反复退出，写法照 AOSP 源码，没有真实日志。init 自己重启、又没说是哪个服务时，摘要只写「重启前 1 秒内服务 X 没能启动，可能有关，不一定」：init 也会为 /data 挂不上之类的事重启，而安卓 17 每次开机都有一行无关的「Could not start」（`init_dev_config`）。安卓 10 到 13 的写法不一样（那一行里没有服务名），也认。关机时 init 自己杀 vold 也会打一行 reboot_on_failure，那是结果，不算。
+
 ### v139：Android 16、17 各再去掉一处开不了机的原因（没在手机上试过）
 
 v138 之后把 15、16、17 的镜像从 init 到桌面又读了一遍，16、17 各有一处一定会挡住开机。都是读镜像和反汇编得出的，没有开机日志。
@@ -951,7 +994,7 @@ v135 在主力机上（2026-12-24）：
 
 **原因**
 
-- 错位：Turnip 在 A830 上的分块渲染（GMEM）有问题。从截图量出来：整屏窗口要分上下两块画，下面一块（从第 1216 行起）贴到了最上面；每三条 32 像素的竖条里有一条来自左边 96 像素处。只有这条路错，具体是哪个寄存器没查到。以前的测试画得太简单，驱动自己就选了直接画到内存，所以测不出来。
+- 错位：Turnip 在 A830 上的分块渲染（GMEM）有问题。从截图量出来：整屏窗口要分上下两块画，下面一块（从第 1216 行起）贴到了最上面；32 像素的竖条三条一组，次序转了一格。只有这条路错，具体是哪个寄存器没查到。以前的测试画得太简单，驱动自己就选了直接画到内存，所以测不出来。
 - 系统界面崩溃：HWUI 发现 Vulkan 设备丢失后主动退出。设备为什么丢，那次的日志里没有，**没有查到底**；很可能和分块渲染有关。
 - 被拒绝的调用：OpenGL 界面画抗锯齿图形时，驱动每次都要一种我们不提供的「按需显存」，失败了又不记住。设备不会因此丢失，但那一笔画不出来。
 

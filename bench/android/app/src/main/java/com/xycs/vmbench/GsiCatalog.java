@@ -18,12 +18,13 @@ import org.json.JSONObject;
 
 /**
  * 能下载的 GSI（assets/gsi-catalog.json）：谷歌官方的在前，后面是「第三方类原生」——只收 ROM 项目自己发布的、或者项目自己
- * 点名的维护者发布的，个人移植的不收。
+ * 点名的维护者发布的，个人移植的不收。另有一组不是 GSI：官方模拟器镜像（安卓 10 到 13），system 和 vendor 都用包里的。
  *
  * <p>地址、大小、SHA-256 都写死在 App 里：下到的东西对不上就删掉，绝不导入。读的时候每一项都查，有一处不对整份都不用。
  */
 final class GsiCatalog {
-  static final String GOOGLE = "google";
+  static final String GOOGLE = "google", EMULATOR = "emulator";
+  static final String EMULATOR_URL = "https://dl.google.com/android/repository/sys-img/android/arm64-v8a-";
   static final String ASSET = "gsi-catalog.json";
 
   /** 能不能开机：开完过机 / 没试过 / 按检查结果开不了 */
@@ -40,6 +41,8 @@ final class GsiCatalog {
 
   static final class Entry {
     String id, android, name, build, date, patch, url, sha256, terms;
+    /** 只有官方模拟器镜像有：Google 的 SDK 仓库清单里写的那个 */
+    String sha1;
     int api;
     boolean gms;
     long size, unpacked;
@@ -49,8 +52,14 @@ final class GsiCatalog {
     /** boot 的说明，给人看的 */
     String why;
 
+    /** Google 官方 GSI（不算模拟器镜像） */
     boolean google() {
       return source.id.equals(GOOGLE);
+    }
+
+    /** 官方模拟器镜像：自带 vendor，开机不用 Android 14 原版 */
+    boolean image() {
+      return sha1 != null;
     }
 
     /**
@@ -77,15 +86,25 @@ final class GsiCatalog {
   final List<Source> sources;
   /** 按显示的顺序：Google 的在前，安卓版本从新到旧 */
   final List<Entry> entries;
+  /** 官方模拟器镜像，安卓版本从新到旧 */
+  final List<Entry> images;
 
-  private GsiCatalog(String checked, List<Source> sources, List<Entry> entries) {
+  private GsiCatalog(String checked, List<Source> sources, List<Entry> entries, List<Entry> images) {
     this.checked = checked;
     this.sources = Collections.unmodifiableList(sources);
     this.entries = Collections.unmodifiableList(entries);
+    this.images = Collections.unmodifiableList(images);
   }
 
   Entry find(String id) {
     for (Entry e : entries) if (e.id.equals(id)) return e;
+    for (Entry e : images) if (e.id.equals(id)) return e;
+    return null;
+  }
+
+  /** 开不了机的这一份，同一个安卓版本换成哪个模拟器镜像；没有是 null */
+  Entry instead(Entry x) {
+    if (x.boot == Boot.NO) for (Entry e : images) if (e.android.equals(x.android)) return e;
     return null;
   }
 
@@ -102,7 +121,7 @@ final class GsiCatalog {
         inst = parse(new String(o.toByteArray(), StandardCharsets.UTF_8));
       } catch (IOException e) {
         android.util.Log.e("GsiCatalog", "bad catalog", e);
-        inst = new GsiCatalog("", new ArrayList<>(), new ArrayList<>());
+        inst = new GsiCatalog("", new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
       }
     }
     return inst;
@@ -112,7 +131,7 @@ final class GsiCatalog {
 
   static GsiCatalog parse(String json) throws IOException {
     try {
-      JSONObject o = keys(new JSONObject(json), "checked", "compat", "sources", "entries");
+      JSONObject o = keys(new JSONObject(json), "checked", "compat", "sources", "entries", "images");
       java.util.Map<String, Compat> compat = new java.util.HashMap<>();
       JSONArray a = o.getJSONArray("compat");
       for (int i = 0; i < a.length(); i++) {
@@ -142,23 +161,12 @@ final class GsiCatalog {
       for (int i = 0; i < a.length(); i++) {
         JSONObject x = keys(a.getJSONObject(i), "id", "source", "android", "api", "name", "build", "date", "patch", "gms", "url",
             "size", "sha256", "unpacked", "hosts", "terms");
-        Entry e = new Entry();
-        e.id = match(x, "id", "[A-Za-z0-9._-]+");
+        Entry e = entry(x);
         e.source = sources.get(text(x, "source"));
-        e.android = match(x, "android", "\\d\\dL?");
         Compat c = compat.get(e.android);
-        if (e.source == null || c == null) throw bad(e.id);
-        e.api = (int) number(x, "api", 29, 40);
-        e.name = name(x);
-        e.build = match(x, "build", "[A-Z0-9.]+");
-        e.date = match(x, "date", "20\\d\\d-[01]\\d-[0-3]\\d");
-        e.patch = match(x, "patch", "20\\d\\d-[01]\\d-[0-3]\\d");
+        if (e.source == null || c == null || e.source.id.equals(EMULATOR)) throw bad(e.id);
         if (!(x.get("gms") instanceof Boolean)) throw bad(e.id + " gms");
         e.gms = x.getBoolean("gms");
-        e.url = https(x, "url");
-        e.size = number(x, "size", 100L << 20, 8L << 30);
-        e.sha256 = match(x, "sha256", "[0-9a-f]{64}");
-        e.unpacked = number(x, "unpacked", 500L << 20, 8L << 30);
         JSONArray h = x.getJSONArray("hosts");
         List<String> hosts = new ArrayList<>();
         for (int k = 0; k < h.length(); k++) {
@@ -180,10 +188,43 @@ final class GsiCatalog {
         if (!ids.add(e.id) || !sums.add(e.sha256) || !titles.add(e.title())) throw bad(e.id + " twice");
         es.add(e);
       }
-      return new GsiCatalog(match(o, "checked", "20\\d\\d-[01]\\d-[0-3]\\d"), new ArrayList<>(sources.values()), es);
+      List<Entry> images = new ArrayList<>();
+      a = o.getJSONArray("images");
+      for (int i = 0; i < a.length(); i++) {
+        JSONObject x = keys(a.getJSONObject(i), "id", "android", "api", "name", "build", "date", "patch", "url", "size", "sha1", "sha256",
+            "unpacked", "boot", "why");
+        Entry e = entry(x);
+        e.source = sources.get(EMULATOR);
+        // 许可是 android-sdk-license，和 App 本来就下载的 Android 14 原版一样，不另外要人同意
+        if (e.source == null || !e.url.startsWith(EMULATOR_URL)) throw bad(e.id);
+        e.sha1 = match(x, "sha1", "[0-9a-f]{40}");
+        e.hosts = Collections.emptyList();
+        e.boot = boot(x, "boot");
+        e.why = text(x, "why");
+        if (!ids.add(e.id) || !sums.add(e.sha256) || !titles.add(e.title())) throw bad(e.id + " twice");
+        images.add(e);
+      }
+      return new GsiCatalog(match(o, "checked", "20\\d\\d-[01]\\d-[0-3]\\d"), new ArrayList<>(sources.values()), es, images);
     } catch (JSONException | IllegalArgumentException e) {
       throw new IOException("系统清单读不出来：" + e.getMessage(), e);
     }
+  }
+
+  /** 两种都有的字段 */
+  private static Entry entry(JSONObject x) throws IOException, JSONException {
+    Entry e = new Entry();
+    e.id = match(x, "id", "[A-Za-z0-9._-]+");
+    e.android = match(x, "android", "\\d\\dL?");
+    e.api = (int) number(x, "api", 29, 40);
+    e.name = name(x);
+    e.build = match(x, "build", "[A-Z0-9.]+");
+    e.date = match(x, "date", "20\\d\\d-[01]\\d-[0-3]\\d");
+    e.patch = match(x, "patch", "20\\d\\d-[01]\\d-[0-3]\\d");
+    e.url = https(x, "url");
+    e.size = number(x, "size", 100L << 20, 8L << 30);
+    e.sha256 = match(x, "sha256", "[0-9a-f]{64}");
+    e.unpacked = number(x, "unpacked", 500L << 20, 8L << 30);
+    return e;
   }
 
   private static IOException bad(String what) {

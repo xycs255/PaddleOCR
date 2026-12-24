@@ -27,7 +27,7 @@ public class GuestRotationTest {
   private volatile Runnable before;
   private final Map<String, String> marks = new HashMap<>();
   private GuestRotation r;
-  private int runs;
+  private int runs, api;
 
   @Before public void setUp() throws Exception {
     base = Files.createTempDirectory("rot").toFile();
@@ -36,13 +36,22 @@ public class GuestRotationTest {
         + "if [ -f bad ]; then echo 'Unknown command: '$2; exit 255; fi\n"
         + "case \"$2\" in\n fixed-to-user-rotation) echo $3 >fixed;;\n"
         + " user-rotation) if [ -z \"$3\" ]; then cat mode; elif [ -f nolock ] && [ \"$3 $4\" = 'lock 1' ]; then echo no >&2; exit 1; else shift 2; echo \"$@\" >mode; fi;;\n"
+        // 安卓 10、11 的写法：没有 default，也问不了
+        + " set-fix-to-user-rotation) case $3 in enabled) echo $3 >fixed;; disabled) echo default >fixed;; *) exit 8;; esac;;\n"
+        + " set-user-rotation) shift 2; case \"$1\" in free) echo free >mode;; lock) echo \"$@\" >mode;; *) exit 8;; esac;;\n"
         + " *) exit 9;; esac\n");
+    write("settings", "#!/bin/sh\n[ \"$*\" = 'get --user 0 system accelerometer_rotation' ] || exit 9\ngrep -q free " + base.getPath() + "/mode && echo 1 || echo 0\n");
+    new File(base, "settings").setExecutable(true);
     new File(base, "cmd").setExecutable(true);
     write("mode", "free\n");
     write("fixed", "default\n");
     r = new GuestRotation(new GuestRotation.Guest() {
       @Override public Object session() {
         return session;
+      }
+
+      @Override public int api() {
+        return api;
       }
 
       @Override public GuestShell.Res run(String script, long timeoutMs) throws IOException {
@@ -114,6 +123,23 @@ public class GuestRotationTest {
       assertEquals("default", read("fixed"));
       assertTrue(marks.isEmpty());
     }
+  }
+
+  /** 安卓 10、11：命令名不一样，别的都一样 */
+  @Test public void oldCommandNames() throws Exception {
+    write("cmd", read("cmd").replace("case \"$2\" in\n fixed-to", "case \"$2\" in\n new-fixed-to").replace("\n user-rotation)", "\n new-user-rotation)") + "\n");
+    api = 30;
+    for (String mode : new String[] {"free", "lock 0"}) {
+      write("mode", mode + "\n");
+      assertNull(set(true));
+      assertEquals("lock 1", read("mode"));
+      assertEquals("enabled", read("fixed"));
+      assertNull(set(false));
+      assertEquals(mode, read("mode"));
+      assertEquals("default", read("fixed"));
+    }
+    api = 31;
+    assertNotNull("12 起是新名字", set(true));
   }
 
   @Test public void portraitWhenAlreadyPortraitDoesNotTouchTheGuest() throws Exception {

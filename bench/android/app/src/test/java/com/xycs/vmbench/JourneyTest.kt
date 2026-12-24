@@ -253,6 +253,24 @@ class JourneyTest {
     assertTrue(store.list().none { it.name == "副本" })
   }
 
+  /** 用自带 vendor 的系统新建：不等 Android 14 原版，也不去下它 */
+  @Test fun anImageWithItsOwnVendorNeedsNoDownload() {
+    open()
+    val g = store.newGsiSlot()
+    for (n in listOf("system.img", "vendor.img")) File(g.dir, n).writeText("x")
+    File(g.dir, "API").writeText("29")
+    File(g.dir, "INFO").writeText("Android 10 模拟器镜像（ext4，1075 MB）")
+    val n = net()
+    AppState.draft.reset(store)
+    AppState.draft.name = "老的"
+    AppState.draft.system = VmConfig.gsi(g.id())
+    Setup.begin(false)
+    until("建好") { store.list().isNotEmpty() && !Setup.pending }
+    assertEquals(VmConfig.gsi(g.id()), store.list()[0].system)
+    assertTrue("没去下原版", n.asked.isEmpty() && !engine.downloading && !store.image.ready())
+    assertNull(Setup.createError)
+  }
+
   @Test fun oldErrorDoesNotBlockANewCreate() {
     open()
     net()

@@ -16,7 +16,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * 下载 GSI（{@link GsiCatalog}）：下载 → 校验 → 导入 → 删掉下载包。一次一个；下到一半的放在 files/gsi-download/，
+ * 下载 GSI 和官方模拟器镜像（{@link GsiCatalog}）：下载 → 校验 → 导入 → 删掉下载包。一次一个；下到一半的放在 files/gsi-download/，
  * App 被杀、换网络都接着下。
  *
  * <p>和别的活怎么错开：下载官方镜像、手动导入、后台活（runJob）在做时不开始；自己在下载时，前两样不让开始，后台活可以做
@@ -190,7 +190,8 @@ public final class GsiDownloads {
       File f = archive();
       DownloadRetry.run(() -> dl.fetch(f, x.size, from -> net.open(x, from), this::got), retry);
       step(CHECK, 0, x.size);
-      if (!dl.digest(f, "SHA-256", x.size, this::step).equals(x.sha256)) {
+      if (!dl.digest(f, "SHA-256", x.size, this::step).equals(x.sha256)
+          || x.sha1 != null && !dl.digest(f, "SHA-1", x.size, this::step).equals(x.sha1)) {
         if (!f.delete()) f.deleteOnExit();
         throw new IOException("下载的文件和清单里的对不上（校验不一致），已经删掉，没有导入。请重新下载");
       }
@@ -241,12 +242,12 @@ public final class GsiDownloads {
       engine.sysSlot = s;
       dl.checkStop();  // 在 slot 放好之前点的停
       step(IMPORT, 0, x.size);
-      try (InputStream in = new FileInputStream(f)) {
+      if (x.image()) s.importImage(f, x.title(), x.api, (w, d, t) -> step(IMPORT, d, t));
+      else try (InputStream in = new FileInputStream(f)) {
         s.importFrom(in, x.title(), x.size, (w, d, t) -> step(IMPORT, d, t));
       }
-      // 下面就要删下载包了：先让系统真的落盘，手机这时断电也不能两头都没有
+      // 下面就要删下载包了：先让系统真的落盘，手机这时断电也不能两头都没有（别的分区和 INFO 写完时已经落盘）
       sync(s.system());
-      sync(new File(s.dir, "INFO"));
       SparseFiles.syncDir(s.dir);
       store.relinkGsis();  // 删掉过又下回来的：原来用它的虚拟手机接着用，/data 不动
       return s.id();

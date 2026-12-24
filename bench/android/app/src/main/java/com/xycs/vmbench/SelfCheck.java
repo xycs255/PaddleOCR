@@ -730,7 +730,9 @@ final class SelfCheck {
   }
 
   private String rotation(int wait) throws IOException {
-    return guest("sleep " + wait + "; dumpsys window displays | grep -m1 -o 'mDisplayRotation=ROTATION_[0-9]*' | head -n 1 | sed 's/.*_//'", 30_000).outText();
+    return guest("sleep " + wait + "; r=$(dumpsys window displays | grep -m1 -o 'mDisplayRotation=ROTATION_[0-9]*' | head -n 1 | sed 's/.*_//')\n"
+        // 老版本里没有上面那个，屏幕信息里写的是转了几个 90 度
+        + "[ -n \"$r\" ] || { r=$(dumpsys display | sed -n 's/.*mOverrideDisplayInfo=.*, rotation \\([0-3]\\).*/\\1/p' | head -n 1); [ -n \"$r\" ] && r=$((r * 90)); }\necho $r", 30_000).outText();
   }
 
   /** 快照和备份靠它省空间：建一个中间空着的小文件，拷一份，看内容一样、空的地方没占空间 */

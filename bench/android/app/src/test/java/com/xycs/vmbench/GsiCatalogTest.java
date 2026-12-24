@@ -54,10 +54,42 @@ public class GsiCatalogTest {
     Set<String> all = new HashSet<>(Arrays.asList("10", "11", "12L", "13", "14", "15", "16", "17"));
     assertEquals(all, plain);
     assertEquals(all, gms);
+    for (GsiCatalog.Entry e : c.images) used.add(e.source.id);
     assertEquals(c.sources.size(), used.size());
     assertTrue(c.entries.get(0).google());
     // 手动导入的同名文件不能被当成下载来的
     assertFalse(c.entries.get(0).is(c.entries.get(0).title() + "（ext4，1900 MB）"));
+  }
+
+  /** 官方模拟器镜像：安卓 10 到 13 各一份，都没试过；同版本开不了机的 GSI 指过去 */
+  @Test public void emulatorImages() throws Exception {
+    GsiCatalog c = GsiCatalog.parse(shipped());
+    List<String> versions = new java.util.ArrayList<>();
+    for (GsiCatalog.Entry e : c.images) {
+      versions.add(e.api + " " + e.android);
+      assertTrue(e.id, e.image() && !e.google() && !e.gms && e.api < 34 && e.boot == GsiCatalog.Boot.UNTESTED);
+      assertTrue(e.url, e.url.startsWith(GsiCatalog.EMULATOR_URL) && e.url.endsWith(".zip") && e.hosts.isEmpty());
+      assertTrue(e.sha1.matches("[0-9a-f]{40}") && e.sha256.matches("[0-9a-f]{64}"));
+      assertEquals(e, c.find(e.id));
+      String info = e.title() + "（ext4，1900 MB，" + e.origin() + "）";
+      assertEquals(e.title(), SystemImport.titleOf(info));
+      for (GsiCatalog.Entry o : c.images) assertEquals(o == e, o.is(info));
+      for (GsiCatalog.Entry o : c.entries) assertFalse(o.is(info));
+    }
+    assertEquals(Arrays.asList("33 13", "32 12L", "31 12", "30 11", "29 10"), versions);
+    for (GsiCatalog.Entry e : c.entries) {
+      assertFalse(e.image());
+      GsiCatalog.Entry i = c.instead(e);
+      assertEquals(e.id, e.boot == GsiCatalog.Boot.NO, i != null);
+      if (i != null) assertEquals(e.android, i.android);
+    }
+    String s = shipped();
+    GsiCatalog.Entry e = c.images.get(0);
+    for (String[] w : new String[][] {{e.sha1, e.sha1.substring(1)}, {e.sha1, e.sha1.toUpperCase()}, {e.sha256, "x"}, {e.url, e.url.replace("sys-img/android", "elsewhere")},
+        {"\"sha1\": \"" + e.sha1 + "\", ", ""}, {"\"images\"", "\"imagez\""}, {"\"source\": \"google\"", "\"source\": \"emulator\""}}) {
+      assertTrue(w[0], s.contains(w[0]));
+      refuse(s.replaceFirst(java.util.regex.Pattern.quote(w[0]), java.util.regex.Matcher.quoteReplacement(w[1])), w[0] + " -> " + w[1]);
+    }
   }
 
   private static void refuse(String json, String what) {

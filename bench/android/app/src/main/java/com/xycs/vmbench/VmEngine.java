@@ -69,7 +69,19 @@ public final class VmEngine {
     {"starting service 'bootanim'", "开机动画"},
     {"sys.boot_completed=1", "启动完成"},
   };
+  /** 安卓 10 到 13 的 init 只说「starting」，不说「started … has pid」；10、11 也不报 /data 挂好，用挂完后的下一个动作 */
+  static final String[] OLD_STAGES = {
+    null, null, null, "starting service 'servicemanager'", "processing action (post-fs-data)", null, "starting service 'zygote'", null, null, null,
+  };
   public static final int DONE = STAGES.length - 1;
+
+  /** 看到这一行以后走到哪一步，不倒退；api = 0 时只认新的说法 */
+  static int stageAt(String line, int stage, int api) {
+    for (int i = STAGES.length - 1; i > stage; i--)
+      if (line.contains(STAGES[i][0]) || api > 0 && OLD_STAGES[i] != null && line.contains(OLD_STAGES[i])) return i;
+    return stage;
+  }
+
   /** 到这一步安卓 init 第二阶段已经在跑，控制台 shell（vinit 让它 on init 就起）能收 reboot 命令；/data 在这之后才挂 */
   private static final int SHELL_STAGE = 3;
   /** 到这一步 /data 挂好了、APEX 都激活了：GuestShell 的脚本跑得起来，也有墓碑可看 */
@@ -95,7 +107,7 @@ public final class VmEngine {
   private static final int MAX_LOG_CHARS = 300_000;
   private static final int BOOT_HEAD_CHARS = 40_000;
   private static final java.util.regex.Pattern KEY_LINE = java.util.regex.Pattern.compile(
-      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/system/etc/init/hw|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done|VMGPU |图形方式：|vinit: GPU 直通|kgslpt: |vinit: (?:fps|hwc3) |屏幕刷新率：");
+      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/(?:system/etc/init/hw|init\\.rc)|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done|VMGPU |图形方式：|vinit: GPU 直通|kgslpt: |vinit: (?:fps|hwc3) |屏幕刷新率：");
   /** 日志页「出错」里列的行 */
   public static final java.util.regex.Pattern ERR_LINE = java.util.regex.Pattern.compile(
       "Kernel panic|BUG:|Oops|FATAL|InitFatalReboot|received signal|exited with status [1-9]|失败|出错|崩溃|注意：|Segmentation fault|Unable to|cannot |Failed to mount|G2 [a-z0-9_.]+ FAIL|VMGPU FAIL");
@@ -114,6 +126,8 @@ public final class VmEngine {
 
   private final Context ctx;
   public final VmStore store;
+  /** 这次开的安卓是哪个 API 级别；只有自带 vendor 的老系统（安卓 10 到 13）知道，别的是 0 */
+  private volatile int guestApi;
   private final Handler ui = new Handler(Looper.getMainLooper());
   private final List<Listener> listeners = new CopyOnWriteArrayList<>();
 
@@ -290,6 +304,11 @@ public final class VmEngine {
       @Override
       public GuestShell.Res run(String script, long timeoutMs) throws IOException {
         return guest.run(script, timeoutMs);
+      }
+
+      @Override
+      public int api() {
+        return guestApi;
       }
     }, new GuestRotation.Marks() {
       @Override
@@ -1444,7 +1463,7 @@ public final class VmEngine {
     if (GpuProbe.busy()) return gpuBusy ? "GPU 探路在跑，等它做完" : "上次 GPU 探路卡住了，请先重启 App";
     if (!new File(ctx.getApplicationInfo().nativeLibraryDir, "libumlandroid.so").exists())
       return "这个 APK 里没有安卓版内核（编译时没运行 android/build-app.sh）";
-    if (!store.image.ready()) return "还没下载系统";
+    if (!store.image.ready() && store.needsStock(c.system)) return "还没下载系统";
     if (c.isGsi() && store.gsiOf(c) == null) return "它用的导入系统已经删了，在设置里换一个系统或重新导入";
     if (job != null) return job + "，等它做完";
     if (SnapshotStore.pending(c)) return RESTORE_PENDING;
@@ -1678,10 +1697,10 @@ public final class VmEngine {
       post("新建 init_boot 分区（" + (BootLoader.patchedFamily(dir) != null ? "已装 " + VmStore.rootName(c.root) : "原厂") + "）");
     }
     SystemImport gsi = store.gsiOf(c);
-    boolean gsiBoot = gsi != null;
+    guestApi = gsi == null ? 0 : gsi.api();
     File userdata = c.userdata();
     post("「" + c.name + "」：" + store.systemName(c) + " · " + store.summary(c));
-    if (gsiBoot) post("系统：导入的 " + gsi.info() + "（vendor、内核用原版的）");
+    if (gsi != null) post("系统：导入的 " + gsi.info() + (gsi.ownVendor() ? "（安卓 API " + gsi.api() + "，自带 vendor，内核用 App 的）" : "（vendor、内核用原版的）"));
     if (!userdata.exists()) {
       try (RandomAccessFile f = new RandomAccessFile(userdata, "rw")) {
         f.setLength(VmStore.USERDATA_BYTES);
@@ -1733,7 +1752,7 @@ public final class VmEngine {
         koReplaced = desc.contains("换成 APK 里的");
         post(desc);
         long t0 = System.nanoTime();
-        String end = bootKernel(c, kernel, initrd, userdata, gfxSock, net != null ? netSock : null, sndSock, gsiBoot, gw, gh, gpu);
+        String end = bootKernel(c, kernel, initrd, userdata, gfxSock, net != null ? netSock : null, sndSock, gsi, gw, gh, gpu);
         if (lastExit != REBOOT_EXIT || stopping) return end;
         writeLog(end);
         post(end);
@@ -1895,6 +1914,9 @@ public final class VmEngine {
     } else if (!gfx || !VmGfx.canModes()) {
       how = RefreshRate.OLD;
       give = table = new int[] {hz};
+    } else if (guestApi > 0) {
+      how = RefreshRate.GUEST;
+      give = table = new int[] {hz};
     } else if (vendorKey().equals(store.prefs().getString(FPS_NOPATCH, null))) {
       how = RefreshRate.REBOOT;
       hz = RefreshRate.pick(table, c.refresh != 0 ? c.refresh : store.prefs().getInt(FPS_NEXT + c.id, RefreshRate.MAX));
@@ -1955,6 +1977,7 @@ public final class VmEngine {
     v.want = r.want();
     v.choices = r.choices();
     if (fpsFixed(Arrays.asList(extraArgs().split("\\s+")))) v.how = RefreshRate.FIXED;
+    else if (store.apiOf(c) > 0) v.how = RefreshRate.GUEST;
     else if (vendorKey().equals(store.prefs().getString(FPS_NOPATCH, null))) v.how = RefreshRate.REBOOT;
     return v;
   }
@@ -1995,8 +2018,32 @@ public final class VmEngine {
     return why == null;
   }
 
+  /**
+   * 挂哪些盘：有哪些分区就挂哪些（只读），最后是 /data 和 init_boot；vinit 按 vm.disks 里的名字认，不看第几个。
+   * GSI 的 system 里自带 product 和 system_ext，不挂这两个盘。user 版 GSI 的 init 会强制打开 SELinux，
+   * 内核参数 selinux_permissive=1 让它保持宽容模式（内核补丁 0018），和原版一样；老系统也带着，多一道保险。
+   */
+  static List<String> diskArgs(AndroidImage image, SystemImport gsi, File userdata, File initBoot) {
+    List<File> ro = new ArrayList<>();
+    if (gsi == null) for (String p : AndroidImage.PARTS) ro.add(image.part(p));
+    else if (gsi.ownVendor()) for (String p : gsi.parts()) ro.add(gsi.part(p));
+    else ro.addAll(Arrays.asList(gsi.system(), image.part("vendor"), image.part("system_dlkm")));
+    List<String> l = new ArrayList<>();
+    StringBuilder names = new StringBuilder("vm.disks=");
+    int n = 0;
+    for (File f : ro) {
+      l.add("ubd" + n++ + "r=" + f.getPath());
+      names.append(f.getName().replace(".img", "")).append(',');
+    }
+    l.add("ubd" + n++ + "=" + userdata.getPath());
+    l.add("ubd" + n + "=" + initBoot.getPath());
+    l.add(names + "userdata,init_boot");
+    if (gsi != null) l.add("selinux_permissive=1");
+    return l;
+  }
+
   private String bootKernel(VmConfig c, File kernel, File initrd, File userdata, String gfxSock, File netSock,
-      String sndSock, boolean gsiBoot, int guestW, int guestH, boolean gpu) throws Exception {
+      String sndSock, SystemImport gsi, int guestW, int guestH, boolean gpu) throws Exception {
     AndroidImage image = store.image;
     File dir = c.dir;
     phone.stop();  // 虚拟机里重启时也走到这：等这次开完机再重新送
@@ -2008,28 +2055,7 @@ public final class VmEngine {
         "ncpus=" + Math.max(1, Math.min(c.cpus, VmStore.KERNEL_MAX_CPUS)),
         "initrd=" + initrd.getPath(),
         "reboot_exit"));
-    if (gsiBoot) {
-      // GSI 的 system 里自带 product 和 system_ext，不挂这两个盘。user 版 GSI 的 init 会强制打开 SELinux，
-      // 内核参数 selinux_permissive=1 让它保持宽容模式（内核补丁 0018），和原版一样
-      cmd.addAll(Arrays.asList(
-          "ubd0r=" + store.gsiOf(c).system().getPath(),
-          "ubd1r=" + image.part("vendor").getPath(),
-          "ubd2r=" + image.part("system_dlkm").getPath(),
-          "ubd3=" + userdata.getPath(),
-          "ubd4=" + BootLoader.initBoot(dir).getPath(),
-          "vm.disks=system,vendor,system_dlkm,userdata,init_boot",
-          "selinux_permissive=1"));
-    } else {
-      cmd.addAll(Arrays.asList(
-          "ubd0r=" + image.part("system").getPath(),
-          "ubd1r=" + image.part("vendor").getPath(),
-          "ubd2r=" + image.part("product").getPath(),
-          "ubd3r=" + image.part("system_ext").getPath(),
-          "ubd4r=" + image.part("system_dlkm").getPath(),
-          "ubd5=" + userdata.getPath(),
-          "ubd6=" + BootLoader.initBoot(dir).getPath(),
-          "vm.disks=system,vendor,product,system_ext,system_dlkm,userdata,init_boot"));
-    }
+    cmd.addAll(diskArgs(image, gsi, userdata, BootLoader.initBoot(dir)));
     cmd.addAll(Arrays.asList(
         "androidboot.hardware=ranchu",
         "androidboot.selinux=permissive",
@@ -2458,6 +2484,7 @@ public final class VmEngine {
 
   private String gpuBlockedWhy(VmConfig c, int mode) {
     if (!c.gpuPass()) return null;
+    if (store.apiOf(c) > 0) return GpuPass.OLD_SYSTEM;
     CohostGuard.Note n = gpuFailure(c);
     List<String> ex = Arrays.asList(extraArgs().split("\\s+"));
     // 同址模式连着没开完机，这次要先用一次安全模式（takeSafeOnce）
@@ -2587,6 +2614,7 @@ public final class VmEngine {
   /** 现在不能做 GPU 直通测试的原因；null = 可以 */
   public String cannotGpuCheck(VmConfig c) {
     if (!nativeLib(GpuPass.DRIVER).isFile() || !nativeLib(GpuPass.HELLO).isFile()) return GpuPass.NO_DRIVER;
+    if (store.apiOf(c) > 0) return GpuPass.OLD_SYSTEM;
     return cannotCohostCheck(c);
   }
 
@@ -2804,61 +2832,59 @@ public final class VmEngine {
       if (!shuttingDown) setStatus("安卓 init 出错要求重启（停在：" + STAGES[stage][1] + "），请分享日志", ERR);
       return;
     }
-    for (int i = STAGES.length - 1; i > stage; i--) {
-      if (line.contains(STAGES[i][0])) {
-        for (int j = stage + 1; j <= i; j++) if (stageAt[j] == 0) stageAt[j] = sec;
-        stage = i;
-        if (STAGES[i][0].contains("bootanim")) probeDue();
-        if (i == DONE) {
-          bootedAfter = (int) sec;
-          bootDoneAt = SystemClock.elapsedRealtime();
-          GpuGuard gg = gpuGuard;
-          if (gg != null) {
-            gg.booted();
-            store.prefs().edit().remove(GPU_BOOT).putString(GPU_RUN, c.id + " " + System.currentTimeMillis()).commit();
-          }
-          CohostGuard g = guard;
-          if (g != null) {
-            guardAct(c, g, g.booted());
-            if (!g.accel.isEmpty()) store.prefs().edit().remove(ACCEL_BOOT).apply();
-          }
-          c.bootSec = (int) sec;
-          c.save();
-          setStatus("运行中", OK);
-          send(probeCmd());
-          rotation.onBooted(c.id);
-          ksuSafe.booted();
-          phone.booted();
-          refresh.booted();
-          if (c.clipSync) clip.start();
-          // 通知在这里发，不靠界面：App 从最近任务划掉以后界面监听就没了
-          VmService.update(ctx);
-          if (store.prefs().getBoolean("notifyBoot", true)) VmService.notifyBooted(ctx, c);
-          ui.post(() -> {
-            for (Listener l : listeners) l.onBooted(c);
-          });
-          final Process bootedVm = vm;
-          ui.postDelayed(this::autoDiagnose, 5000);
-          // 再来一次：第一次那会儿 logd 里的东西可能还没出来，也方便对照（有别的操作在跑就算了，免得抢 CPU、扰乱它们的输出）
-          ui.postDelayed(() -> {
-            if (vm == bootedVm && bootedVm != null && !stopping && !sceneBusy && !perfBusy && !ksuBusy && !importing && !smoothBusy && !checkBusy) autoDiagnose(false);
-          }, 55000);
-          ui.postDelayed(this::netDiagnose, 30000);
-          planBooted();
-          // 开完机：等自动诊断的结果进了日志，在后台存一份诊断摘要进「历史」；第二次自动诊断（+55 秒）收完后再存一次换掉它，
-          // 这样历史里那份带着完整的「现场」（VINTF 原因、焦点），而不是只有第一次没收完的
-          ui.postDelayed(() -> {
-            if (vm != bootedVm || bootedVm == null || stopping || stage < DONE) return;
-            new Thread(() -> saveBootDigest(c, bootedVm, false), "boot-digest").start();
-          }, 20000);
-          ui.postDelayed(() -> {
-            if (vm != bootedVm || bootedVm == null || stopping || stage < DONE) return;
-            new Thread(() -> saveBootDigest(c, bootedVm, true), "boot-digest").start();
-          }, 100000);
-        } else {
-          setStatus("启动中", WORK);
+    int i = stageAt(line, stage, guestApi);
+    if (i > stage) {
+      for (int j = stage + 1; j <= i; j++) if (stageAt[j] == 0) stageAt[j] = sec;
+      stage = i;
+      if (STAGES[i][0].contains("bootanim")) probeDue();
+      if (i == DONE) {
+        bootedAfter = (int) sec;
+        bootDoneAt = SystemClock.elapsedRealtime();
+        GpuGuard gg = gpuGuard;
+        if (gg != null) {
+          gg.booted();
+          store.prefs().edit().remove(GPU_BOOT).putString(GPU_RUN, c.id + " " + System.currentTimeMillis()).commit();
         }
-        return;
+        CohostGuard g = guard;
+        if (g != null) {
+          guardAct(c, g, g.booted());
+          if (!g.accel.isEmpty()) store.prefs().edit().remove(ACCEL_BOOT).apply();
+        }
+        c.bootSec = (int) sec;
+        c.save();
+        setStatus("运行中", OK);
+        send(probeCmd());
+        rotation.onBooted(c.id);
+        ksuSafe.booted();
+        phone.booted();
+        refresh.booted();
+        if (c.clipSync) clip.start();
+        // 通知在这里发，不靠界面：App 从最近任务划掉以后界面监听就没了
+        VmService.update(ctx);
+        if (store.prefs().getBoolean("notifyBoot", true)) VmService.notifyBooted(ctx, c);
+        ui.post(() -> {
+          for (Listener l : listeners) l.onBooted(c);
+        });
+        final Process bootedVm = vm;
+        ui.postDelayed(this::autoDiagnose, 5000);
+        // 再来一次：第一次那会儿 logd 里的东西可能还没出来，也方便对照（有别的操作在跑就算了，免得抢 CPU、扰乱它们的输出）
+        ui.postDelayed(() -> {
+          if (vm == bootedVm && bootedVm != null && !stopping && !sceneBusy && !perfBusy && !ksuBusy && !importing && !smoothBusy && !checkBusy) autoDiagnose(false);
+        }, 55000);
+        ui.postDelayed(this::netDiagnose, 30000);
+        planBooted();
+        // 开完机：等自动诊断的结果进了日志，在后台存一份诊断摘要进「历史」；第二次自动诊断（+55 秒）收完后再存一次换掉它，
+        // 这样历史里那份带着完整的「现场」（VINTF 原因、焦点），而不是只有第一次没收完的
+        ui.postDelayed(() -> {
+          if (vm != bootedVm || bootedVm == null || stopping || stage < DONE) return;
+          new Thread(() -> saveBootDigest(c, bootedVm, false), "boot-digest").start();
+        }, 20000);
+        ui.postDelayed(() -> {
+          if (vm != bootedVm || bootedVm == null || stopping || stage < DONE) return;
+          new Thread(() -> saveBootDigest(c, bootedVm, true), "boot-digest").start();
+        }, 100000);
+      } else {
+        setStatus("启动中", WORK);
       }
     }
   }
@@ -3147,7 +3173,7 @@ public final class VmEngine {
         if (seq != probeSeq) return;
         if (p != null && (last == null || !p.text().equals(last.text()))) store.prefs().edit().putString(PROBE_PREF, p.text()).apply();
         probeReady = true;
-        if (probeDue) send(NetProbe.command(netProbe()));
+        if (probeDue) send(NetProbe.command(netProbe(), guestApi));
       }
       note(p == null ? "网络：联网检测的地址一个都连不上（手机现在有网吗？）"
           : "网络：联网检测用 " + p.http + (p.https == null ? "（没有一个 HTTPS 的能通，只看 HTTP）" : p.https.equals(p.http) ? "" : "、" + p.https + "（HTTPS）"));
@@ -3160,7 +3186,7 @@ public final class VmEngine {
   private void probeDue() {
     synchronized (probeLock) {
       probeDue = true;
-      if (probeReady) send(NetProbe.command(netProbe()));
+      if (probeReady) send(NetProbe.command(netProbe(), guestApi));
     }
   }
 

@@ -82,9 +82,9 @@ private fun HomeTop() {
     GsiNowCard { AppState.go(Route.DownloadSystem) }  // 正在下的 / 刚下好的 GSI
     // 系统镜像在下载 / 暂停：进度、暂停 / 继续；点卡片去下载页。没做完的创建：下好了就给「继续创建」
     val creating = Setup.pending && (Setup.vmId != "" || e.job == null)  // 正在建 / 复制时不用提醒
-    if (creating && store.image.ready() && e.job == null) HomeResume()
-    if (e.downloading || e.dlDone > 0 || (creating && !store.image.ready())) HomeDownload(creating)
-    else if (!store.image.ready() && vms.isNotEmpty()) {
+    if (creating && Setup.ready() && e.job == null) HomeResume()
+    if (e.downloading || e.dlDone > 0 || (creating && !Setup.ready())) HomeDownload(creating)
+    else if (!store.image.ready() && vms.any { store.needsStock(it.system) }) {
       Callout(
         "还没下载系统镜像（Android 14，${AndroidImage.ZIP_SIZE / 1000000} MB），下载完才能开机", Tone.Warn, Ic.Download, CalloutStyle.Box,
         action = "下载" to { e.install() },

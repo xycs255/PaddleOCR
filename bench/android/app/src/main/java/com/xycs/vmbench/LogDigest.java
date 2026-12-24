@@ -439,6 +439,12 @@ public final class LogDigest {
 
     /** 内核没救回来的错误：现场报告、丢掉的进程、它们用着的 GPU；摘要里的「内核错误现场」一节 */
     private final Faults faults = new Faults();
+
+    /** init 卸 /data 的结果、谁占着；摘要里的「关机」一节 */
+    private final Shut shut = new Shut();
+
+    /** 哪个服务失败让 init 重启的；放在摘要最前面 */
+    private final Reboots reboots = new Reboots();
     List<String> hostScans;
     int scanTotal;
 
@@ -525,6 +531,7 @@ public final class LogDigest {
     /** 中间跳过了一段没读：前后不算时间空档，上下文也不跨过去 */
     void skip(long bytes) {
       skipped += Math.max(0, bytes);
+      reboots.skip();
       prevTs = seenTs = Double.NaN;
       last3.clear();
       pending.clear();
@@ -566,6 +573,8 @@ public final class LogDigest {
           restarts++;
           slow.clear();  // 中途重启过：说的是最后一次开机
           faults.clear();
+          shut.newBoot();
+          reboots.newBoot();
           prevTs = Double.NaN;
         } else if (!timed && ts - prevTs > GAP_SEC) {
           addGap(prevTs, ts, line);
@@ -580,6 +589,7 @@ public final class LogDigest {
       if (!echoed && raw.startsWith("G2 ", body)) g2.add(raw.substring(body));
       if (!echoed) slow.add(raw, body, ts, at);
       boolean fault = !echoed && faults.add(raw, body, at);
+      boolean dump = !echoed && shut.add(raw, body, at);
 
       if (!echoed) {
         for (int i = 0; i < info.length; i++) {
@@ -631,6 +641,7 @@ public final class LogDigest {
       boolean avc = raw.contains("avc:  denied");
       if (avc) avcLines++;
       if (!echoed && !avc && !profile) bpf.add(raw, body);
+      if (!echoed && !avc && !timed) reboots.add(raw, body, at);
 
       boolean noise = perfNoise(raw, body);
       int crash = echoed || avc || profile || raw.contains("Kernel command line:") ? 0 : crashLevel(raw);  // 采样行里有函数名（watchdog 之类），不是崩溃
@@ -684,7 +695,7 @@ public final class LogDigest {
         last3.addLast(line);
         if (last3.size() > 3) last3.removeFirst();
       }
-      if (!avc && !quiet && !echoed && !fault) ring[(int) (ringN++ % TAIL_RING)] = line;
+      if (!avc && !quiet && !echoed && !fault && !dump) ring[(int) (ringN++ % TAIL_RING)] = line;
     }
 
     private void unpend(List<String> l) {
@@ -738,6 +749,7 @@ public final class LogDigest {
       if (readError != null) out.append("（读日志出错：").append(cut(readError, 200)).append("）\n");
       if (n == 0) out.append("（没有日志）\n");
 
+      section(out, "谁引起的重启", reboots.lines(skipped > 0), Reboots.MAX);
       String g2sec = g2.section();
       if (g2sec != null) out.append(g2sec);
       section(out, "启动信息", infoLines(), 2400);
@@ -753,11 +765,12 @@ public final class LogDigest {
       List<String> fl = faults.lines();
       int before = out.length();
       section(out, "内核错误现场", fl, Faults.MAX);
+      section(out, "关机", shut.lines(), Shut.MAX);
       cap += out.length() - before;  // 只有真出了事才有，别的节不用为它让
       section(out, "里程碑", milestoneLines(), 2300);
       // 调用方要插的段很长时（直通时崩溃：调用链加 /proc/kgslpt）留给这里的只有 8000 字：前面几节让一让，「最后」和「出错行」总要有
       boolean lean = cap < 12_000;
-      section(out, "bpf 加载", bpf.lines(), lean ? 600 : tight ? 900 : 2200);
+      section(out, "bpf 加载", bpf.lines(reboots.culprit()), lean ? 600 : tight ? 900 : 2200);
       section(out, "同址统计", cohostLines(), 900);
       List<String> errSec = errLines();
       int errMax = lean ? 1000 : 2400, tailMin = lean ? 1000 : 1600;
@@ -973,6 +986,7 @@ public final class LogDigest {
    * 每行开头是 {@code cohost: fault #编号: }，一次十来行，第一行有信号、地址和 pc。后面跟着 {@code cohost: lost pid …}
    * 和 {@code kgslpt: lost pid … / kgslpt: all: …}（开着 GPU 直通时）。{@code kgslpt: hosterr …} 是手机的 GPU 驱动没答应的调用
    * （哪个上下文、谁调的、GPU 访问哪个地址出的错），后面多半跟着界面程序退出。{@code kgslpt: note of pid …} 是虚拟机里的驱动自己说的为什么丢了设备。照抄，不解释。
+   * 开了调试选项 rpnote 时，同一种行还说每种要分几块画的渲染通道（{@code … rp mode=gmem bins=…}），不是出错，另外列。
    *
    * <p>手机驱动报的错和虚拟机驱动的说明一次能来几十行，另外算，各有各的名额，不能把丢进程的行挤掉。
    *
@@ -981,13 +995,14 @@ public final class LogDigest {
   static final class Faults {
     static final String FAULT = "cohost: fault #";
     static final int MAX = 9000;
-    private static final int FULL = 3, HEADS = 12, OTHERS = 12, LINES = 16, HOSTERRS = 5, NOTES = 3, GPU_WIDTH = 420;
+    private static final int FULL = 3, HEADS = 12, OTHERS = 12, LINES = 16, HOSTERRS = 5, NOTES = 3, PASSES = 8, GPU_WIDTH = 420;
     /** 编号 → 它的行（第一次的时间放在第一行前面） */
     private final LinkedHashMap<Integer, List<String>> first = new LinkedHashMap<>();
     private int lastNo;
     private List<String> last = new ArrayList<>();
-    private final List<String> heads = new ArrayList<>(), others = new ArrayList<>(), hosterrs = new ArrayList<>(), notes = new ArrayList<>();
-    private int count, otherCount, hosterrCount, noteCount;
+    private final List<String> heads = new ArrayList<>(), others = new ArrayList<>(), hosterrs = new ArrayList<>(), notes = new ArrayList<>(),
+        passes = new ArrayList<>();
+    private int count, otherCount, hosterrCount, noteCount, passCount;
 
     void clear() {
       first.clear();
@@ -996,7 +1011,8 @@ public final class LogDigest {
       others.clear();
       hosterrs.clear();
       notes.clear();
-      lastNo = count = otherCount = hosterrCount = noteCount = 0;
+      passes.clear();
+      lastNo = count = otherCount = hosterrCount = noteCount = passCount = 0;
     }
 
     /** 是不是现场报告的行（「最后 N 行」里就不再放一遍）；丢进程和 GPU 的行两边都放 */
@@ -1013,6 +1029,11 @@ public final class LogDigest {
         return false;
       }
       if (raw.startsWith("kgslpt: note of pid ", body)) {
+        if (raw.indexOf(": rp mode=", body) >= 0) {
+          passCount++;
+          if (passes.size() < PASSES) passes.add(t(at) + " " + cut(raw.substring(body), GPU_WIDTH));
+          return false;
+        }
         noteCount++;
         if (notes.size() < NOTES) notes.add(t(at) + " " + cut(raw.substring(body), GPU_WIDTH));
         return false;
@@ -1041,7 +1062,7 @@ public final class LogDigest {
 
     List<String> lines() {
       List<String> l = new ArrayList<>();
-      if (count + otherCount + hosterrCount + noteCount == 0) return l;
+      if (count + otherCount + hosterrCount + noteCount == 0) return passes(l);
       l.add("现场报告 " + count + " 次" + (count > FULL + 1 ? "，最早 " + FULL + " 次和最后一次给全" : "")
           + (otherCount > others.size() ? "；丢进程 / GPU 的行共 " + otherCount + " 行，只列前 " + others.size() + " 行" : "")
           + (hosterrCount > hosterrs.size() ? "；手机 GPU 驱动没答应的共 " + hosterrCount + " 行，只列前 " + hosterrs.size() + " 行" : "")
@@ -1053,6 +1074,591 @@ public final class LogDigest {
       l.addAll(notes);
       for (List<String> f : first.values()) l.addAll(f);
       l.addAll(heads);
+      return passes(l);
+    }
+
+    private List<String> passes(List<String> l) {
+      if (passCount > 0) l.add("分几块画的渲染通道（调试选项 rpnote，不是出错）" + (passCount > passes.size() ? "共 " + passCount + " 行，只列前 " + passes.size() + " 行" : "") + "：");
+      l.addAll(passes);
+      return l;
+    }
+  }
+
+  // ---------------------------------------------------------------- 谁引起的重启
+
+  /**
+   * 服务失败让 init 重启整机：带 reboot_on_failure 的服务没有正常退出，或者带 critical 的服务反复退出。说清楚是哪个服务、
+   * 怎么结束的、在第几秒、几次、init 记的原因，再给它自己写进内核日志的最后几行。
+   *
+   * <p>行的写法：安卓 14 起是 {@code init: Service X has 'reboot_on_failure' option and failed}（17 的日志里也是），11 到 13 是
+   * {@code init: Service with 'reboot_on_failure' option failed}，没有名字，紧跟在它的「Service 'X' (pid N) …」后面。
+   * 14 写 {@code received signal 6}，17 写 {@code received SIGABRT}。
+   *
+   * <p>开始关机以后不再算：关机时 init 自己杀掉 vold，也会打一行 reboot_on_failure，那是结果，不是原因。
+   *
+   * <p>服务没能启动只当线索，不说是它引起的：init 只记「Could not start」，不记是不是因为它才重启；它自己也会为别的事重启
+   * （/data 挂不上是 reboot,mount_userdata_failed，进恢复模式是 reboot,recovery），而无关的「Could not start」每次开机都有
+   * （安卓 17 的 init_dev_config）。
+   */
+  static final class Reboots {
+    static final int MAX = 1800;
+    private static final int GROUPS = 3, TIMES = 6, KEEP = 4, MAX_RUNS = 500, WIDTH = 170;
+    private static final Pattern ENDED = Pattern.compile("Service '([^']+)' \\(pid (\\d+)\\) (?:exited with status (\\d+)|(?:received|killed by) (?:signal )?(\\w+))");
+    private static final Pattern STARTED = Pattern.compile("\\.\\.\\. started service '([^']+)' has pid (\\d+)");
+    private static final Pattern EXEC = Pattern.compile("SVC_EXEC service '([^']+)' pid (\\d+)");
+    private static final Pattern NAMED = Pattern.compile("Service (.+?) has 'reboot_on_failure' option and failed");
+    private static final Pattern CRITICAL = Pattern.compile("critical process '([^']+)' exited");
+    private static final Pattern NO_START = Pattern.compile("(?:Command '(?:exec_)?start ([^' ]+)'|Could not start service '([^']+)').*");
+    private static final Pattern PROGRAM = Pattern.compile("cohost: pid (\\d+) \\((.+)\\) runs co-hosted");
+    /** init 正等着某个服务时，这些开头的行一定不是那个服务写的 */
+    private static final HashSet<String> OTHERS = new HashSet<>(java.util.Arrays.asList("init", "libprocessgroup", "cohost", "cohost_exec_flush", "vinit",
+        "KernelSU", "KP", "ueventd", "audit", "SELinux", "selinux", "servicemanager", "hwservicemanager", "logd", "kgslpt", "printk", "binder", "vmnet"));
+
+    /** 服务的一次运行 */
+    private static final class Run {
+      final String name;
+      String pid;
+      /** 看到了它启动：没看到的话，不能说它什么都没写 */
+      boolean tracked = true;
+      /** 开头的名字对得上的行；init 等着它的那段时间里别的行（可能是它的，说不准） */
+      final ArrayDeque<String> own = new ArrayDeque<>(), near = new ArrayDeque<>();
+
+      Run(String name) {
+        this.name = name;
+      }
+    }
+
+    /** 同一个服务、同一种结局、同一个原因的几次 */
+    private static final class Group {
+      String name, how, reason, detail;
+      final List<Double> at = new ArrayList<>();
+      int count, lastBoot;
+      /** name 只是重启前刚好没能启动的服务，不一定有关 */
+      boolean unsure;
+      Run run;
+    }
+
+    private final LinkedHashMap<String, Group> groups = new LinkedHashMap<>();
+    /** 正在跑的服务，按服务名、按 pid；行开头的名字（服务名、程序名）→ 服务 */
+    private final HashMap<String, Run> runs = new HashMap<>(), pids = new HashMap<>(), tags = new HashMap<>();
+    private Run waiting;
+    /** 最后结束的服务 */
+    private Run ended;
+    private String endedHow;
+    private double endedAt;
+    private String noStart, noStartLine;
+    private double noStartAt = Double.NaN;
+    /** 这次开机里的那一次；还没定原因 */
+    private Group now;
+    private double nowAt;
+    private int boot;
+    private boolean down, seenInit, holes;
+
+    void newBoot() {
+      commit();
+      forget();
+      waiting = ended = null;
+      noStart = noStartLine = null;
+      noStartAt = Double.NaN;
+      down = seenInit = holes = false;
+      boot++;
+    }
+
+    private void forget() {
+      runs.clear();
+      pids.clear();
+      tags.clear();
+    }
+
+    private Run start(String name, String pid) {
+      Run r = runs.get(name);
+      if (r == null || pid == null) {
+        if (runs.size() >= MAX_RUNS) forget();
+        r = new Run(name);
+        runs.put(name, r);
+        tags.put(name, r);
+      }
+      if (pid != null) pids.put(r.pid = pid, r);
+      return r;
+    }
+
+    /** 中间有一段没读：接着的可能是关机的后半截 */
+    void skip() {
+      newBoot();
+      holes = true;
+    }
+
+    private void commit() {
+      Group g = now;
+      now = null;
+      if (g == null || holes && g.reason == null) return;
+      Group o = groups.remove(g.name + "|" + g.how + "|" + g.reason);
+      if (o != null) {
+        g.at.addAll(0, o.at);
+        g.count = o.count;
+      }
+      g.count++;
+      g.at.add(nowAt);
+      if (g.at.size() > TIMES) g.at.remove(0);
+      g.lastBoot = boot;
+      groups.put(g.name + "|" + g.how + "|" + g.reason, g);  // 最近的排最后
+    }
+
+    private void blame(String name, boolean critical, double at) {
+      if (down || now != null) return;
+      Group g = new Group();
+      boolean same = ended != null && (name == null || name.equals(ended.name));
+      g.name = name != null ? name : same ? ended.name : null;
+      if (critical) g.how = "它反复退出，最后一次" + (same ? endedHow : "怎么结束的没看到");
+      else g.how = same ? "它" + endedHow : "它怎么结束的没看到";
+      g.run = same ? ended : null;
+      now = g;
+      nowAt = same ? endedAt : at;
+    }
+
+    private void reason(String r) {
+      if (now != null && now.reason == null && !r.isEmpty()) now.reason = cut(r, 100);
+    }
+
+    private static String signal(String s) {
+      switch (s) {
+        case "6": case "SIGABRT": return "被信号 SIGABRT 结束（程序自己发现出错，中止了）";
+        case "11": case "SIGSEGV": return "被信号 SIGSEGV 结束（段错误，访问了不该访问的内存）";
+        case "7": case "SIGBUS": return "被信号 SIGBUS 结束（总线错误）";
+        case "4": case "SIGILL": return "被信号 SIGILL 结束（非法指令）";
+        case "5": case "SIGTRAP": return "被信号 SIGTRAP 结束";
+        case "31": case "SIGSYS": return "被信号 SIGSYS 结束（用了不许用的系统调用）";
+        case "9": case "SIGKILL": return "被信号 SIGKILL 结束（别人杀的）";
+        case "15": case "SIGTERM": return "被信号 SIGTERM 结束（别人让它退出）";
+        default: return "被信号 " + s + " 结束";
+      }
+    }
+
+    private static void keep(ArrayDeque<String> q, String s) {
+      q.addLast(cut(s, WIDTH));
+      if (q.size() > KEEP) q.removeFirst();
+    }
+
+    void add(String raw, int body, double at) {
+      if (raw.startsWith("init: ", body)) {
+        seenInit = true;
+        init(raw, body + 6, at);
+        return;
+      }
+      if (raw.startsWith("Linux version ", body)) {
+        if (seenInit) newBoot();
+        return;
+      }
+      if (raw.startsWith("reboot: ", body)) {
+        int c = raw.indexOf("with command '", body);
+        if (c > 0 && raw.endsWith("'")) reason(raw.substring(c + 14, raw.length() - 1));
+        down = true;
+        return;
+      }
+      if (runs.isEmpty() || down) return;
+      if (raw.startsWith("cohost: pid ", body)) {
+        Matcher m = PROGRAM.matcher(raw);
+        if (m.find()) {
+          Run r = pids.get(m.group(1));
+          if (r != null) tags.put(m.group(2), r);
+        }
+        return;
+      }
+      int from = body;
+      if (raw.startsWith("<", from) && from + 2 < raw.length() && raw.charAt(from + 2) == '>') from += 3;
+      int c = raw.indexOf(": ", from);
+      String tag = c > from && c - from <= 60 ? raw.substring(from, c) : "";
+      Run r = tag.isEmpty() ? null : tags.get(tag);
+      if (r == null && tag.length() > 15) r = tags.get(tag.substring(0, 15));  // 内核里的程序名最多 15 个字
+      if (r != null) keep(r.own, raw.substring(from));
+      else if (waiting != null && raw.length() - from >= 8 && !OTHERS.contains(tag)) keep(waiting.near, raw.substring(from));
+    }
+
+    private void init(String raw, int i, double at) {
+      Matcher m;
+      if (raw.startsWith("starting service '", i)) {
+        int e = raw.indexOf('\'', i + 18);
+        if (e > 0) start(raw.substring(i + 18, e), null);
+      } else if (raw.startsWith("... started service '", i)) {  // 安卓 14 起才有这一行
+        m = STARTED.matcher(raw).region(i, raw.length());
+        if (m.lookingAt()) start(m.group(1), m.group(2));
+      } else if (raw.startsWith("SVC_EXEC service '", i)) {
+        m = EXEC.matcher(raw).region(i, raw.length());
+        if (m.lookingAt()) waiting = start(m.group(1), m.group(2));
+      } else if (raw.startsWith("Service ", i)) {
+        m = ENDED.matcher(raw).region(i, raw.length());
+        if (m.lookingAt()) {
+          Run r = runs.remove(m.group(1));
+          if (r == null) {
+            r = new Run(m.group(1));
+            r.tracked = false;
+          }
+          pids.remove(m.group(2));
+          if (r == waiting) waiting = null;
+          for (Iterator<Run> it = tags.values().iterator(); it.hasNext(); ) if (it.next() == r) it.remove();
+          ended = r;
+          endedAt = at;
+          endedHow = m.group(3) != null ? "退出了，退出码 " + m.group(3) : signal(m.group(4));
+        } else if (raw.startsWith("Service with 'reboot_on_failure' option failed", i)) {
+          blame(null, false, at);
+        } else {
+          m = NAMED.matcher(raw).region(i, raw.length());
+          if (m.lookingAt()) blame(m.group(1), false, at);
+        }
+      } else if (raw.startsWith("critical process '", i)) {
+        m = CRITICAL.matcher(raw).region(i, raw.length());
+        if (m.lookingAt()) blame(m.group(1), true, at);
+      } else if (raw.startsWith("Command '", i) || raw.startsWith("Could not start service '", i)) {
+        if (raw.indexOf("Could not start", i) < 0) return;
+        m = NO_START.matcher(raw).region(i, raw.length());
+        if (!m.lookingAt()) return;
+        noStart = m.group(1) != null ? m.group(1) : m.group(2);
+        noStartLine = cut(raw.substring(i), 240);
+        noStartAt = at;
+      } else if (raw.startsWith("Received sys.powerctl='", i)) {
+        int e = raw.indexOf('\'', i + 23);
+        if (e < 0 || !raw.startsWith("reboot", i + 23) && !raw.startsWith("shutdown", i + 23)) return;
+        reason(raw.substring(i + 23, e));
+        down = true;
+      } else if (raw.startsWith("Got shutdown_command '", i)) {
+        int e = raw.indexOf('\'', i + 22);
+        String why = e > 0 ? raw.substring(i + 22, e) : "";
+        // init 自己要重启，又没说哪个服务失败：带 reboot_on_failure 的服务没能启动时是这样（service.cpp 的 ExecStart / Start），
+        // 为别的事重启时也是这样，分不出来
+        if (now == null && !down && !holes && why.startsWith("reboot")) {
+          now = new Group();
+          nowAt = at;
+          if (at - noStartAt <= 1) {
+            now.name = noStart;
+            now.unsure = true;
+            now.how = "它没能启动";
+            now.detail = noStartLine;
+          }
+        }
+        reason(why);
+        down = true;
+      } else if (raw.startsWith("Reboot start, reason: ", i)) {
+        int e = raw.indexOf(", reboot", i + 22);
+        reason(raw.substring(i + 22, e > 0 ? e : raw.length()));
+        down = true;
+      } else if (raw.startsWith("Entering shutdown mode", i)) {
+        down = true;
+      } else if (raw.startsWith("Leaving shutdown mode", i)) {
+        down = false;
+      }
+    }
+
+    /** 最近一次让 init 重启的服务；没有（没看到名字，或者不能肯定是它）是 null */
+    String culprit() {
+      commit();
+      String n = null;
+      for (Group g : groups.values()) n = g.unsure ? null : g.name;
+      return n;
+    }
+
+    List<String> lines(boolean partial) {
+      commit();
+      List<String> l = new ArrayList<>();
+      List<Group> gs = new ArrayList<>(groups.values());
+      Collections.reverse(gs);
+      for (int i = 0; i < gs.size() && i < GROUPS; i++) {
+        Group g = gs.get(i);
+        StringBuilder b = new StringBuilder();
+        String verb = g.reason != null && g.reason.startsWith("shutdown") ? "关机" : "重启";
+        boolean sure = g.name != null && !g.unsure;
+        b.append(sure ? "服务 " + cut(g.name, 80) + " 失败，让虚拟机" : "init 自己让虚拟机").append(verb).append("了 ").append(g.count).append(" 次");
+        b.append(g.count > 1 ? "（各次开机的第 " : "（开机第 ");
+        if (g.count > g.at.size()) b.append("…、");
+        for (int k = 0; k < g.at.size(); k++) b.append(k > 0 ? "、" : "").append(t(g.at.get(k)));
+        b.append(" 秒）：").append(sure ? g.how : "没看到是哪个服务");
+        if (g.unsure) b.append("；重启前 1 秒内服务 ").append(cut(g.name, 80)).append(" 没能启动，可能有关，不一定");
+        b.append(g.reason != null ? "；init 记的原因是 " + g.reason : "；没看到 init 记的原因");
+        if (g.lastBoot < boot && i == 0) b.append("。最后一次开机里没再出现");
+        l.add(b.toString());
+        if (g.detail != null) l.add("  " + g.detail);
+        if (g.run == null || i > 0) continue;
+        if (!g.run.own.isEmpty()) {
+          l.add("  它在内核日志里写的最后几行：");
+          for (String s : g.run.own) l.add("    " + s);
+        } else if (!g.run.near.isEmpty()) {
+          l.add("  init 等它的那段时间里内核日志的最后几行（多半是它写的，不一定）：");
+          for (String s : g.run.near) l.add("    " + s);
+        } else if (g.run.tracked) {
+          l.add("  没看到它往内核日志里写东西；为什么失败要看" + (g.how.contains("信号") ? "它的崩溃记录（「原生崩溃」一节，或者虚拟机里的 /data/tombstones）" : "安卓的 logcat"));
+        }
+      }
+      if (gs.size() > GROUPS) l.add("（还有 " + (gs.size() - GROUPS) + " 种更早的没列）");
+      if (partial && !l.isEmpty()) l.add("（日志中间有一段没看，实际次数可能更多）");
+      return l;
+    }
+  }
+
+  // ---------------------------------------------------------------- 关机
+
+  /**
+   * 关机时 /data 卸掉没有。安卓的 init（AOSP init/reboot.cpp）每 0.1 秒试一次，到时限（从关机算起 6 秒）还不行就跑 lsof、列挂载，
+   * 发 SIGKILL 杀掉全部进程，不等它们退完就再试一次，还不行就再跑一遍 lsof，然后照样关机。
+   *
+   * <p>没看到进程，不等于是内核占着，有两个原因：
+   * <ul>
+   * <li>第二遍 lsof 时，进程可能是在最后那次尝试之后才退完的；
+   * <li>init 只把 lsof 输出的头 4 KB 和末 4 KB 写进日志（logwrap 的 abbreviated），各四十来行，中间换成一行「...」。
+   * 一个进程就有三十行以上，所以平常只看得到 1 号进程和 lsof 自己，真占着 /data 的多半在丢掉的那段里。
+   * </ul>
+   *
+   * <p>跑 lsof、列挂载只有调试版（userdebug / eng）的 init 才有，SELinux 是强制模式时又只列挂载、不跑 lsof。安卓 14 的官方镜像有；
+   * App 里能下载的安卓 16、17 GSI 是正式版（user），没有这一步，看不出是谁占着。
+   *
+   * <p>占着 /data 的还可能是 APEX：解压过的、更新过的 APEX 文件在 /data/apex 里，用循环设备挂在 /apex 下，有进程还用着里面的库
+   * 就卸不掉。安卓 14 的 apexd 这时报「Failed to unmount」，挂载留着。17 的 apexd 直接摘掉（MNT_DETACH），不报错也不留在挂载表里；
+   * 要是有带这种 apexd 的调试版，lsof 里会是没有 /apex 开头的路径（/lib64/libart.so），这种也认，但没有真的见过。
+   * 这些是反汇编 init、liblogwrap 和两个版本的 apexd 看的。
+   *
+   * <p>「Still running: N」不收：init 给每个等过的服务都打一行，已经退出的也打。
+   */
+  static final class Shut {
+    static final int MAX = 3400;
+    private static final int PROCS = 8, PATHS = 3, MOUNTS = 6, FAILS = 4, APEXES = 500;
+    private static final Pattern LSOF = Pattern.compile("lsof: (.+?)\\s+(\\d+)\\s+\\S+\\s+(\\S+)\\s.*?\\s(/(?:data|apex|lib64|lib|javalib)(?:/.*)?)");
+    /** apexd 说的「哪个挂载点的文件在哪」：开机时 Successfully mounted，关机时 Found / Unmounting */
+    private static final Pattern BACKED = Pattern.compile("(?:package (/\\S+) on (/apex/\\S+)|Found \"(/apex/[^\"]+)\" backed by file (/\\S+)|Unmounting (/\\S+) mounted on (/apex/\\S+))");
+
+    /** 一次 lsof（连同后面列的挂载）里和 /data 有关的 */
+    private static final class Dump {
+      final LinkedHashMap<String, List<String>> procs = new LinkedHashMap<>(), apexProcs = new LinkedHashMap<>();
+      final List<String> mounts = new ArrayList<>();
+      /** 还挂着的 APEX（名字，不带版本）→ 文件在 /data 里没有，null = 不知道 */
+      final LinkedHashMap<String, Boolean> apexes = new LinkedHashMap<>();
+      int rows, mountCount;
+      /** 跑了 lsof（没跑的话只有挂载）；中间的行没进日志；下一行是末 4 KB 的第一行 */
+      boolean lsof, cut, torn;
+
+      /** lsof 从头到尾都看到了：只有这时「没看到进程」才算数 */
+      boolean complete() {
+        return lsof && rows > 0 && !cut;
+      }
+
+      /** 看到了可能占着 /data 的东西 */
+      boolean any() {
+        if (!procs.isEmpty() || !apexProcs.isEmpty() || mountCount > 0) return true;
+        for (Boolean b : apexes.values()) if (b == null || b) return true;
+        return false;
+      }
+    }
+
+    private int fails, failsAfterKill, apexFailCount;
+    private double t1, t2;
+    private String why, time;
+    /** listing：正在列谁占着，后面的挂载属于 last */
+    private boolean on, killed, done, synced, recovered, listing;
+    private Dump first, last;
+    private final List<String> apexFails = new ArrayList<>();
+    /** APEX 名字 → 文件在不在 /data 里 */
+    private final HashMap<String, Boolean> backed = new HashMap<>();
+
+    /** 又开了一次机：上一次是怎么关的留着（重启时最想看的就是它），开机时有没有重放日志重新看 */
+    void newBoot() {
+      recovered = on = false;
+      backed.clear();
+    }
+
+    private void clear() {
+      fails = failsAfterKill = apexFailCount = 0;
+      why = time = null;
+      killed = done = synced = listing = false;
+      first = last = null;
+      apexFails.clear();
+      on = true;
+    }
+
+    /** /apex/com.android.art@341/lib64/x → com.android.art；不是 APEX 是 null */
+    private static String apexOf(String path) {
+      if (!path.startsWith("/apex/")) return null;
+      int e = 6;
+      while (e < path.length() && path.charAt(e) != '/' && path.charAt(e) != '@') e++;
+      return e > 6 ? path.substring(6, e) : null;
+    }
+
+    /** 文件在不在 /data 里，null = 不知道。com.android.runtime 不能更新、也不压缩，总在系统分区里（每个进程都用着它的 libc） */
+    private Boolean inData(String apex) {
+      Boolean b = backed.get(apex);
+      return b == null && apex.equals("com.android.runtime") ? Boolean.FALSE : b;
+    }
+
+    private void apexd(String raw, int body) {
+      int f = raw.indexOf("Failed to unmount ", body);
+      if (f < 0) f = raw.indexOf("Could not unmount ", body);
+      if (f >= 0) {
+        if (on && apexFailCount++ < FAILS) apexFails.add(cut(raw.substring(f), 200));
+        return;
+      }
+      if (backed.size() >= APEXES || raw.indexOf("/apex/", body) < 0) return;
+      Matcher m = BACKED.matcher(raw);
+      if (!m.find(body)) return;
+      String file = m.group(1) != null ? m.group(1) : m.group(4) != null ? m.group(4) : m.group(5);
+      String at = m.group(2) != null ? m.group(2) : m.group(3) != null ? m.group(3) : m.group(6), n = apexOf(at);
+      if (n == null) return;
+      boolean data = file.startsWith("/data/");
+      if (data || !Boolean.TRUE.equals(backed.get(n))) backed.put(n, data);
+    }
+
+    private void lsof(String raw, int body) {
+      if (last == null) return;
+      if (raw.startsWith("...", body + 6) && raw.trim().length() == body + 9) {
+        last.cut = last.torn = true;
+        return;
+      }
+      last.rows++;
+      if (last.torn) {  // 末 4 KB 是按字节截的，头一行缺了前面，进程名和号都可能不对
+        last.torn = false;
+        return;
+      }
+      Matcher m = LSOF.matcher(raw).region(body, raw.length());
+      if (!m.matches()) return;
+      String path = m.group(4), row = m.group(3) + " " + path;
+      boolean data = path.startsWith("/data");
+      if (!data) {
+        if (m.group(1).equals("lsof")) return;
+        String n = apexOf(path);
+        if (n != null ? Boolean.FALSE.equals(inData(n)) : path.contains("/bionic/")) return;  // 摘掉的 com.android.runtime：/lib64/bionic/libc.so
+        if (n == null) row += "（挂载点已经摘掉）";
+      }
+      (data ? last.procs : last.apexProcs).computeIfAbsent(m.group(1) + " " + m.group(2), k -> new ArrayList<>()).add(row);
+    }
+
+    private void list(boolean lsof) {
+      last = new Dump();
+      last.lsof = lsof;
+      if (first == null) first = last;
+      listing = true;
+    }
+
+    private void mount(String raw, int i) {
+      if (!listing) list(false);
+      int o = raw.indexOf(" opts ", i), c = raw.indexOf(":/", i);
+      if (c < 0 || o < c) return;
+      String dev = raw.substring(i, c), dir = raw.substring(c + 1, o), n = apexOf(dir);
+      if (n != null) {
+        if (dev.startsWith("/dev/block/")) last.apexes.put(n, inData(n));
+      } else if (dir.startsWith("/data/") || dev.startsWith("/data/") || dev.startsWith("/dev/block/loop")) {
+        if (last.mountCount++ < MOUNTS) last.mounts.add(cut(dir, 100) + "（" + cut(dev, 60) + "）");
+      }
+    }
+
+    /** 是不是 lsof / 列挂载的行：成百上千行，不进「最后 N 行」 */
+    boolean add(String raw, int body, double at) {
+      if (raw.startsWith("lsof: ", body)) {
+        lsof(raw, body);
+        return true;
+      }
+      if (raw.startsWith("apexd", body)) {
+        apexd(raw, body);
+        return false;
+      }
+      if (raw.startsWith("EXT4-fs (ubd", body)) {
+        if (raw.endsWith("): recovery complete")) recovered = true;
+        return false;
+      }
+      if (!raw.startsWith("init: ", body)) return false;
+      int i = body + 6;
+      if (raw.startsWith("Reboot start, reason: ", i)) {
+        clear();
+      } else if (raw.startsWith("Cannot umount ", i) && raw.contains(":/data opts ")) {
+        if (fails++ == 0) t1 = at;
+        t2 = at;
+        if (killed) failsAfterKill++;
+        listing = false;
+        why = cut(raw.substring(raw.lastIndexOf(": ") + 2), 80);
+      } else if (raw.startsWith("Umounted ", i) && raw.contains(":/data opts ")) {
+        done = true;
+      } else if (raw.startsWith("Run lsof", i)) {
+        list(true);
+      } else if (raw.startsWith("umount timeout, last resort, kill all", i)) {
+        killed = true;
+        listing = false;
+      } else if (raw.startsWith("sync() after umount took", i)) {
+        synced = true;
+      } else if (raw.startsWith("powerctl_shutdown_time_ms:", i)) {
+        time = cut(raw.substring(raw.indexOf(':', i) + 1), 40);
+      } else if (raw.startsWith("mount entry ", i)) {
+        mount(raw, i + 12);
+        return true;
+      }
+      return false;
+    }
+
+    private static void procs(List<String> l, Map<String, List<String>> procs) {
+      int n = 0;
+      for (Map.Entry<String, List<String>> e : procs.entrySet()) {
+        if (n++ >= PROCS) break;
+        StringBuilder b = new StringBuilder("    " + e.getKey() + "：");
+        List<String> p = e.getValue();
+        for (int i = 0; i < p.size() && i < PATHS; i++) b.append(i > 0 ? "；" : "").append(cut(p.get(i), 90));
+        if (p.size() > PATHS) b.append("；共 ").append(p.size()).append(" 个");
+        l.add(b.toString());
+      }
+    }
+
+    private static void holders(List<String> l, String when, Dump d) {
+      String least = d.cut ? "至少有 " : "有 ", part = "init 只记 lsof 输出的头尾各 4 KB，中间的没进日志";
+      if (!d.lsof) {
+        l.add(when + "：init 只列了挂载，没跑 lsof（SELinux 是强制模式时不跑），不知道是哪个进程");
+      } else if (d.rows == 0) {
+        l.add(when + "：lsof 没有输出（没跑起来，或者什么都没看到）");
+      } else if (d.procs.isEmpty() && d.cut) {
+        l.add(when + "：记下来的行里没有进程开着 /data 里的文件，但这不说明没有（" + part + "）");
+      } else if (d.procs.isEmpty()) {
+        l.add(when + "：没看到有进程开着 /data 里的文件");
+      } else {
+        l.add(when + "，开着 /data 里文件的进程" + least + d.procs.size() + " 个" + (d.cut ? "（" + part + "）：" : "："));
+        procs(l, d.procs);
+      }
+      if (!d.apexProcs.isEmpty()) {
+        l.add("  " + when + "，还用着 APEX 里文件的进程" + least + d.apexProcs.size() + " 个（APEX 的文件在 /data/apex 里的话，也会占住 /data）：");
+        procs(l, d.apexProcs);
+      }
+      if (d.mountCount > 0) l.add("    可能连着 /data 的挂载还有 " + d.mountCount + " 个：" + String.join("；", d.mounts));
+      List<String> data = new ArrayList<>(), maybe = new ArrayList<>();
+      for (Map.Entry<String, Boolean> e : d.apexes.entrySet()) {
+        if (e.getValue() == null) maybe.add(e.getKey());
+        else if (e.getValue()) data.add(e.getKey());
+      }
+      if (!data.isEmpty()) l.add("    还挂着的 APEX 有 " + data.size() + " 个，文件在 /data/apex 里，会占住 /data：" + names(data));
+      if (!maybe.isEmpty()) l.add("    还挂着的 APEX 有 " + maybe.size() + " 个，文件可能在 /data/apex 里（那样就会占住 /data）：" + names(maybe));
+    }
+
+    private static String names(List<String> l) {
+      return cut(String.join("、", l.subList(0, Math.min(MOUNTS, l.size()))), 300) + (l.size() > MOUNTS ? "……" : "");
+    }
+
+    List<String> lines() {
+      List<String> l = new ArrayList<>();
+      if (fails > 0) {
+        l.add("/data " + (done ? "后来才卸掉" : "没有卸掉") + "：" + t(t1) + "–" + t(t2) + " 秒试了 " + fails + " 次不行（" + why + "）"
+            + (!killed ? "" : done ? "，杀掉全部进程以后卸掉了" : "，其中 " + failsAfterKill + " 次是杀掉全部进程以后")
+            + (synced ? "。卸载前后各 sync 过一次" : ""));
+        if (first != null) holders(l, "杀掉全部进程以前", first);
+        else if (killed) l.add("不知道是谁占着：这个系统的 init 不列（调试版安卓才有这一步，正式版没有）");
+        else if (!done) l.add("不知道是谁占着：日志里没看到 init 走到列出来的那一步");
+        if (last != first) {
+          holders(l, "杀掉全部进程以后", last);
+          if (last.any()) {
+            // 上面已经写了是谁
+          } else if (first.any() || apexFailCount > 0) {
+            l.add("    杀掉以后只马上试了一次，那时进程可能还没退完，不能说明是内核占着；先看上面杀掉以前的" + (apexFailCount > 0 ? "，还有下面 apexd 没卸掉的" : ""));
+          } else if (first.complete() && last.complete()) {
+            l.add("    两次都没看到进程，也没看到别的挂载：有可能是内核里拿着（模块、循环设备），只是猜测");
+          }
+        }
+        if (apexFailCount > 0) {
+          l.add("apexd 没卸掉的 APEX，" + apexFailCount + " 行（文件在 /data/apex 里的会占住 /data）：");
+          for (String s : apexFails) l.add("    " + s);
+        }
+      } else if (done) {
+        l.add("/data 正常卸掉了");
+      }
+      if (time != null) l.add("init 报的用时和结果（毫秒:结果，0 = 卸掉，2 = 到时限没卸掉）：" + time);
+      if (recovered) l.add("这次开机重放了 /data 的日志：上次没有正常卸掉（卸不掉，或者是强制停止）");
       return l;
     }
   }
@@ -1480,7 +2086,8 @@ public final class LogDigest {
       }
     }
 
-    List<String> lines() {
+    /** culprit：让 init 重启的服务（{@link Reboots#culprit}），没有是 null */
+    List<String> lines(String culprit) {
       List<String> l = new ArrayList<>();
       if (total == 0) {
         l.add("（日志里没有 bpfloader / NetBpfLoad / sys.powerctl 的行：这次开机没走到 load-bpf-programs，或日志里没有 init 写的 kmsg）");
@@ -1521,6 +2128,8 @@ public final class LogDigest {
       // 重启
       if (rebootBpf > 0) {
         l.add("init 因 bpfloader 重启：是（reboot_on_failure / bpfloader-failed 共 " + rebootBpf + " 行；sys.powerctl 共 " + powerctl + " 行）");
+      } else if (culprit != null) {
+        l.add("init 因 bpfloader 重启：不是，是服务 " + culprit + " 失败引起的（见最前面的「谁引起的重启」）");
       } else {
         l.add("init 因 bpfloader 重启：没看到 reboot_on_failure / bpfloader-failed 的行" + (powerctl > 0 ? "（有 " + powerctl + " 行 sys.powerctl，看下面是不是别的原因的关机 / 重启）" : ""));
       }

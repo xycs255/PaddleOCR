@@ -142,7 +142,7 @@ public final class AndroidImage {
       throw new IOException("下载的文件不完整或被改过（校验对不上），已经删掉，请重新下载");
     }
     pr.step("拆包", 0, 1);
-    unpack(zip, pr);
+    unpack(zip, fresh, dl, pr);
     try (FileOutputStream o = new FileOutputStream(new File(fresh, "READY"))) {
       o.write(VERSION.getBytes(StandardCharsets.UTF_8));
       o.getFD().sync();
@@ -231,20 +231,23 @@ public final class AndroidImage {
     return ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN);
   }
 
-  private void unpack(File zip, Progress pr) throws IOException {
+  /**
+   * zip 里的 system.img（整块磁盘）拆成一个分区一个文件，放进 into，返回拆出了哪些分区。
+   * 老版本的官方模拟器镜像（{@link SystemImport#importImage}）是一样的格式，只是分区少几个。
+   */
+  static List<String> unpack(File zip, File into, Downloader dl, Downloader.Progress pr) throws IOException {
     try (ZipInputStream z = new ZipInputStream(new BufferedInputStream(new FileInputStream(zip), 1 << 16))) {
       ZipEntry e;
       while ((e = z.getNextEntry()) != null) {
         if (e.getName().endsWith("/system.img")) {
-          unpackDisk(new Cursor(z), e.getSize(), pr);
-          return;
+          return unpackDisk(new Cursor(z), e.getSize(), into, dl, pr);
         }
       }
     }
     throw new IOException("zip 里没有 system.img");
   }
 
-  private void unpackDisk(Cursor c, long total, Progress pr) throws IOException {
+  private static List<String> unpackDisk(Cursor c, long total, File into, Downloader dl, Downloader.Progress pr) throws IOException {
     final int SECTOR = 512;
     // GPT：第 1 扇区是表头，分区表从 entries_lba 开始
     byte[] head = c.read(2 * SECTOR);
@@ -278,6 +281,7 @@ public final class AndroidImage {
     int eOff = hdr.getInt(92), eSz = hdr.getInt(100);
 
     List<Extent> todo = new ArrayList<>();
+    List<String> parts = new ArrayList<>();
     List<RandomAccessFile> open = new ArrayList<>();
     try {
       java.util.Map<String, RandomAccessFile> files = new java.util.HashMap<>();
@@ -297,12 +301,13 @@ public final class AndroidImage {
           if (type == 0) todo.add(new Extent(superOff + data * SECTOR, sectors * SECTOR, name, logical));
           logical += sectors * SECTOR;
         }
-        File out = new File(fresh, name + ".img");
+        File out = new File(into, name + ".img");
         RandomAccessFile f = new RandomAccessFile(out, "rw");
         open.add(f);
         f.setLength(0);
         f.setLength(logical); // 零填充的段留成文件空洞
         files.put(name, f);
+        parts.add(name);
       }
       Collections.sort(todo);
       byte[] buf = new byte[1 << 20];
@@ -327,6 +332,7 @@ public final class AndroidImage {
       }
       // 写 READY 之前数据要真的落盘：手机这时断电，不能留下看着好、其实残缺的镜像
       for (RandomAccessFile f : open) f.getFD().sync();
+      return parts;
     } finally {
       for (RandomAccessFile f : open) f.close();
     }

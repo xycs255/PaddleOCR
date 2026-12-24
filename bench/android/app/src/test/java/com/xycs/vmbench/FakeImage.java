@@ -35,8 +35,13 @@ final class FakeImage implements AndroidImage.Net {
   }
 
   FakeImage(int seed) throws IOException {
+    this(seed, AndroidImage.PARTS, false);
+  }
+
+  /** 只有这几个分区的镜像（老版本没有 system_dlkm，安卓 10 连 product、system_ext 都没有）；ext4 = 每个分区带上 ext4 的标记 */
+  FakeImage(int seed, String[] parts, boolean ext4) throws IOException {
     java.util.Random rnd = new java.util.Random(seed);
-    int n = AndroidImage.PARTS.length, data = 512;  // super 里从第 512 扇区开始放数据
+    int n = parts.length, data = 512;  // super 里从第 512 扇区开始放数据
     ByteBuffer d = ByteBuffer.allocate((SUPER_LBA + data + n * PART_SECTORS) * SECTOR).order(ByteOrder.LITTLE_ENDIAN);
     put(d, SECTOR, "EFI PART");
     d.putLong(SECTOR + 72, 2);
@@ -57,7 +62,7 @@ final class FakeImage implements AndroidImage.Net {
     d.putInt(h + 92, n * 52);
     d.putInt(h + 100, 24);
     for (int i = 0; i < n; i++) {  // 每个分区两段：一段数据、一段零填充
-      put(d, tables + i * 52, AndroidImage.PARTS[i]);
+      put(d, tables + i * 52, parts[i]);
       d.putInt(tables + i * 52 + 40, 2 * i);
       d.putInt(tables + i * 52 + 44, 2);
       int e = tables + n * 52 + 2 * i * 24;
@@ -68,6 +73,10 @@ final class FakeImage implements AndroidImage.Net {
       byte[] b = new byte[PART_SECTORS * SECTOR];
       rnd.nextBytes(b);
       b[0] = (byte) (seed + i);
+      if (ext4) {
+        b[1080] = 0x53;
+        b[1081] = (byte) 0xef;
+      }
       System.arraycopy(b, 0, d.array(), s + (data + i * PART_SECTORS) * SECTOR, b.length);
     }
     ByteArrayOutputStream bo = new ByteArrayOutputStream();

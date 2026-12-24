@@ -41,7 +41,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-// 存储（样稿 S24）：占用总览（堆叠条 + 图例）、每台虚拟手机占多少、系统和其他（系统镜像、导入的 GSI、快照、缓存）、删除全部数据。
+// 存储（样稿 S24）：占用总览（堆叠条 + 图例）、每台虚拟手机占多少、系统和其他（系统镜像、导入的系统、快照、缓存）、删除全部数据。
 // 大小都在后台线程算（稀疏文件按实际占用，目录要走一遍），算好之前显示「—」。
 // 堆叠条的颜色是样稿定死的（两个主题都用同一组）。快照在每台自己的目录里，单独算、单独一段。
 
@@ -143,12 +143,12 @@ private fun StorageBody() {
       StackedBar(
         segs,
         if (d == null) "占用比例：计算中"
-        else "占用比例：虚拟手机 ${s(d.vmBytes)}，系统镜像 ${s(d.imageBytes)}，导入的 GSI ${s(d.gsiBytes)}，快照 ${s(d.snapBytes)}，缓存 ${s(d.cacheBytes)}",
+        else "占用比例：虚拟手机 ${s(d.vmBytes)}，系统镜像 ${s(d.imageBytes)}，导入的系统 ${s(d.gsiBytes)}，快照 ${s(d.snapBytes)}，缓存 ${s(d.cacheBytes)}",
       )
       Spacer(Modifier.height(8.dp))
       LegendRow(C_VM, "虚拟手机", d?.let { s(it.vmBytes) } ?: "—")
       LegendRow(C_IMAGE, "系统镜像", d?.let { s(it.imageBytes) } ?: "—")
-      LegendRow(C_GSI, "导入的 GSI", d?.let { s(it.gsiBytes) } ?: "—")
+      LegendRow(C_GSI, "导入的系统", d?.let { s(it.gsiBytes) } ?: "—")
       LegendRow(C_SNAP, "快照", d?.let { s(it.snapBytes) } ?: "—")
       LegendRow(C_CACHE, "缓存", d?.let { s(it.cacheBytes) } ?: "—")
     }
@@ -193,7 +193,7 @@ private fun StorageBody() {
         chevron = true, onClick = { AppState.go(Route.Library) }, minHeight = 60.dp,
       )
       ListRow(
-        "导入的 GSI",
+        "导入的系统",
         if (d == null) null else if (d.gsiNames.isEmpty()) "还没有导入" else d.gsiNames.take(2).joinToString("、") + if (d.gsiNames.size > 2) " 等 ${d.gsiNames.size} 个" else "",
         leading = { Marker(C_GSI) },
         trailing = { T(s(d?.gsiBytes), 14, p.text, mono = true, maxLines = 1) },
@@ -333,7 +333,7 @@ private fun confirmDeleteAll(busy: Boolean) {
     AppState.host.toast(why)
     return
   }
-  AppState.confirm("删除全部数据？", "所有虚拟手机（连同快照）、系统镜像、导入的 GSI 都删掉，回到第一次打开的样子。", "继续", danger = true) {
+  AppState.confirm("删除全部数据？", "所有虚拟手机（连同快照）、系统镜像、导入的系统 都删掉，回到第一次打开的样子。", "继续", danger = true) {
     AppState.confirm("真的全部删掉？", "删掉之后不能恢复：虚拟手机里装的 App 和数据、系统镜像、导入的系统都没了。", "全部删除", danger = true) {
       deletingAll = true
       Thread({

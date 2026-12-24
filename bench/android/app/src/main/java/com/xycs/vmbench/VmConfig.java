@@ -21,7 +21,7 @@ public final class VmConfig {
   public final String id;
   public final File dir;
   public String name = "虚拟手机";
-  /** stock = 原版 Android 14；gsi:<编号> = 导入的系统（只换 system，vendor 用原版的） */
+  /** stock = 原版 Android 14；gsi:<编号> = 导入的系统（GSI 只换 system，vendor 用原版的；官方模拟器镜像自带 vendor） */
   public String system = STOCK;
   public int cpus = 4;
   /** 0 = 自动（手机内存的 1/3，2–8 GB） */

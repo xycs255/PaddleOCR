@@ -145,13 +145,19 @@ final class NetProbe {
    * 后台任务碰终端会被 SIGTTOU 停住，所以用 setsid 放进新会话。
    */
   static String command(NetProbe p) {
+    return command(p, 0);
+  }
+
+  /** api：安卓的 API 级别，0 = 新的。安卓 10 的「用不用 HTTPS」还在普通设置里，不看 device_config */
+  static String command(NetProbe p, int api) {
     String http = p != null ? p.http : HOSTS.get(0), https = p != null && p.https != null ? p.https : http;
     String set = "settings put global captive_portal_";
     return "setsid sh -c 'until " + set + "http_url http://" + http + "/generate_204; do sleep 1; done; "
         + set + "https_url https://" + https + "/generate_204; "
         + set + "fallback_url http://" + http + "/generate_204; "
         + set + "other_fallback_urls http://" + http + "/generate_204; "
-        + "device_config put connectivity captive_portal_use_https " + (p != null && p.https == null ? 0 : 1) + "' </dev/null >/dev/null 2>&1 &";
+        + "device_config put connectivity captive_portal_use_https " + (p != null && p.https == null ? 0 : 1)
+        + (api == 29 ? "; " + set + "use_https " + (p != null && p.https == null ? 0 : 1) : "") + "' </dev/null >/dev/null 2>&1 &";
   }
 
   static boolean connect(String host, boolean https) {

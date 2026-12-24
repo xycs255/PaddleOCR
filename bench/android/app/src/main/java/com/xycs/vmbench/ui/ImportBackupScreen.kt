@@ -114,7 +114,7 @@ private fun DoneCard(c: VmConfig) {
       Column(Modifier.weight(1f)) {
         T("导入好了", 16, p.success, FontWeight.SemiBold)
         T(c.name + " · " + systemLine(c), 12, p.text2, lineHeight = 17, modifier = Modifier.padding(top = 3.dp))
-        if (!store.image.ready()) T("还没下载系统镜像，到首页下载完才能开机", 12, p.warn, lineHeight = 17, modifier = Modifier.padding(top = 3.dp))
+        if (!store.image.ready() && store.needsStock(c.system)) T("还没下载系统镜像，到首页下载完才能开机", 12, p.warn, lineHeight = 17, modifier = Modifier.padding(top = 3.dp))
       }
     }
     Spacer(Modifier.height(16.dp))

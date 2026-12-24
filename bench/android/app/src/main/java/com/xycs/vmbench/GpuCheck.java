@@ -8,7 +8,6 @@ import java.io.InputStreamReader;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -32,7 +31,7 @@ final class GpuCheck {
   static final String[] NAME = {"手机上", "虚拟机里"};
   /** 摘要里最多这么多字 */
   static final int BUDGET = 5000, MIN_BUDGET = 1200;
-  private static final int MAX_LINES = 160, MAX_LAST = 8;
+  private static final int MAX_LINES = 200, MAX_LAST = 8;
 
   /** 手机上那步 / 虚拟机那步最多这么久；虚拟机说测完以后再等这么久就停掉它。虚拟机里两个程序自己各有 60、120 秒的限制（vinit.c） */
   static final long PHONE_MS = 120_000, VM_MS = 5 * 60_000L, OFF_MS = 20_000;
@@ -50,6 +49,14 @@ final class GpuCheck {
   private static final Pattern STEP = Pattern.compile("^(GPU|G2) (\\S+) (PASS|FAIL|SKIP)(?: (.*))?$");
   private static final Pattern DONE = Pattern.compile("^(GPU|G2) done pass=(\\d+) fail=(\\d+) skip=(\\d+)");
   private static final Pattern KEEP = Pattern.compile("^(?:vinit: (?:gpu|VMGPU|kgslpt: |没有 /dev/dma_heap)|kgslpt|vmbuf|cohost: policy|WARNING: |CANNOT LINK|linker64?: |Unknown kernel command line)");
+
+  /** 内核按命令、按失败种类一行行列的计数：行多，都通过时没什么可看 */
+  private static final Pattern COUNTER = Pattern.compile("^vinit: kgslpt: (?:cmd|unknown|window) ");
+
+  /** 分块渲染对照表里的一格（gpu-hello 的 matrix.h） */
+  private static boolean cell(String step) {
+    return step.startsWith("tiles.") && !step.equals("tiles.gmem") && !step.equals("tiles.matrix");
+  }
 
   /** 一个测试程序说的话：几项过、第一项没过的是谁 */
   private static final class Prog {
@@ -97,7 +104,8 @@ final class GpuCheck {
       if (last.size() > MAX_LAST) last.remove(0);
       Matcher m = STEP.matcher(l);
       if (m.find()) {
-        (m.group(1).equals("GPU") ? gpu : g2).add(m.group(2), m.group(3), m.group(4));
+        // 分块对照表的每一格只报情况，不算项数；它的结论是 tiles.matrix 那行
+        if (!cell(m.group(2))) (m.group(1).equals("GPU") ? gpu : g2).add(m.group(2), m.group(3), m.group(4));
         keep(l);
         return;
       }
@@ -255,11 +263,10 @@ final class GpuCheck {
         b.append(NAME[i]).append("：").append(MARK[parts[i].state]).append(parts[i].why.isEmpty() ? "" : "，" + parts[i].why)
             .append(parts[i].ms > 0 ? String.format(Locale.ROOT, "（%.1f 秒）", parts[i].ms / 1000.0) : "").append('\n');
       if (!stats.isEmpty()) b.append("渲染器：").append(stats).append('\n');
-      // 字数不够时先丢通过的行：没过的、内核的计数更要紧
+      // 字数不够时从后面丢
       int left = 0;
-      List<List<String>> want = Arrays.asList(pick(true), pick(false));
-      for (List<String> g : want) {
-        for (String l : g) {
+      for (int rank = 0; rank <= LAST_RANK; rank++) {
+        for (String l : pick(rank)) {
           if (left > 0 || b.length() + l.length() + 1 > budget - 30) left++;
           else b.append(l).append('\n');
         }
@@ -268,13 +275,28 @@ final class GpuCheck {
       return b.toString();
     }
 
-    private List<String> pick(boolean important) {
+    private static final int LAST_RANK = 6;
+
+    /**
+     * 先后：0 没过的、内核的总数、分块渲染的结论；1 分块对照表里原样再跑的、有用的修法；2 画错的格；3 没用的修法；4 内核一行行列的计数；
+     * 5 通过的；6 没轮到的格（结论里有名单）。计数有二十几行，两千多字，放在格子前面就一格也留不下
+     */
+    private static int rank(String s) {
+      if (COUNTER.matcher(s).find()) return 4;
+      Matcher m = STEP.matcher(s);
+      if (!m.find() || m.group(2).equals("tiles.matrix")) return 0;
+      boolean pass = m.group(3).equals("PASS");
+      if (!cell(m.group(2))) return pass ? 5 : 0;
+      if (s.contains(" info=skip ")) return 6;
+      if (m.group(2).startsWith("tiles.fix.")) return pass ? 1 : 3;
+      return m.group(2).equals("tiles.again") ? 1 : pass ? 5 : 2;
+    }
+
+    private List<String> pick(int rank) {
       List<String> l = new ArrayList<>();
       for (int i = 0; i < parts.length; i++)
-        for (String s : parts[i].lines) {
-          Matcher m = STEP.matcher(s);
-          if (important != (m.find() && m.group(3).equals("PASS"))) l.add((i == PHONE ? "手机 " : "虚拟机 ") + s);
-        }
+        for (String s : parts[i].lines)
+          if (rank(s) == rank) l.add((i == PHONE ? "手机 " : "虚拟机 ") + s);
       return l;
     }
 

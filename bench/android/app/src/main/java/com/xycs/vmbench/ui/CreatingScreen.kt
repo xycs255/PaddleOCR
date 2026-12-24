@@ -89,7 +89,7 @@ fun CreatingScreen() {
 private fun CreateDriver() {
   val t = AppState.tick
   val e = engine
-  val imgReady = store.image.ready()
+  val imgReady = Setup.ready()
   val c = Setup.vmId?.let { store.find(it) }
   LaunchedEffect(t, imgReady, Setup.vmId, Setup.downloadOnly) {
     if (Setup.downloadOnly) {
@@ -99,7 +99,7 @@ private fun CreateDriver() {
       } else if (!e.downloading && e.dlError == null) e.install()
       return@LaunchedEffect
     }
-    if (!store.image.ready()) {  // 现查：画这一帧以后刚好下完的话 imgReady 还是旧的，会把整个镜像再下一遍
+    if (!Setup.ready()) {  // 现查：画这一帧以后刚好下完的话 imgReady 还是旧的，会把整个镜像再下一遍
       if (!e.downloading && e.dlError == null) e.install()
       return@LaunchedEffect
     }
@@ -167,7 +167,7 @@ private fun ProgressCard() {
   val e = engine
   val c = Setup.vmId?.let { store.find(it) }
   val only = Setup.downloadOnly
-  val step = if (only) 0 else createStep(store.image.ready(), c)
+  val step = if (only) 0 else createStep(Setup.ready(), c)
   val pct = (overall(step, c) * 100).toInt()
   val d = AppState.draft
   val src = d.cloneFrom?.let { store.find(it) }
@@ -281,7 +281,7 @@ private fun Gauge(pct: Int) {
 private fun StepsCard() {
   val p = LocalPal.current
   val e = engine
-  val imgReady = store.image.ready()
+  val imgReady = Setup.ready()
   val c = Setup.vmId?.let { store.find(it) }
   val only = Setup.downloadOnly
   val step = if (only) 0 else createStep(imgReady, c)
@@ -298,7 +298,7 @@ private fun StepsCard() {
     StepItem(
       state = if (step > 0) StepState.Done else StepState.Current, number = 1, title = "下载系统",
       trailing = when {
-        step > 0 -> "${AndroidImage.ZIP_SIZE / 1000000} MB"
+        step > 0 -> if (store.image.ready()) "${AndroidImage.ZIP_SIZE / 1000000} MB" else null
         e.dlTotal > 0 -> "${e.dlDone * 100 / e.dlTotal}%"
         else -> null
       },
@@ -398,7 +398,7 @@ private fun CreateActions() {
   val e = engine
   val c = Setup.vmId?.let { store.find(it) }
   val only = Setup.downloadOnly
-  val step = if (only) 0 else createStep(store.image.ready(), c)
+  val step = if (only) 0 else createStep(Setup.ready(), c)
   Column(Modifier.fillMaxWidth().padding(start = Dim.Gutter, end = Dim.Gutter, top = 12.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
     if (step == 0) {
       Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {

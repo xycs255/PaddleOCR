@@ -86,6 +86,8 @@ public class NetProbeTest {
     assertTrue(c, c.contains("captive_portal_use_https 1'"));
     assertTrue(NetProbe.command(new NetProbe(C, null)).contains("captive_portal_use_https 0'"));
     assertTrue(NetProbe.command(null).contains(A) && NetProbe.command(null).contains("use_https 1"));
+    assertEquals("安卓 11 以上不变", c, NetProbe.command(new NetProbe(C, D), 30));
+    assertTrue(NetProbe.command(new NetProbe(C, null), 29).contains("captive_portal_use_https 0; settings put global captive_portal_use_https 0'"));
     assertEquals(Arrays.asList(D, A, NetProbe.HOSTS.get(1), C), NetProbe.checkHosts(new NetProbe(D, C)));
     assertEquals(NetProbe.HOSTS.subList(0, 4), NetProbe.checkHosts(null));
   }

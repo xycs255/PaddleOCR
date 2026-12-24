@@ -171,7 +171,7 @@ private fun FailedCauses(c: VmConfig) {
   val e = engine
   val list = ArrayList<FailedCause>(3)
   val mem = remember(c.id, c.memMb) { store.memMb(c) }
-  if (c.isGsi() && mem < 4096) {
+  if (c.isGsi() && store.needsStock(c.system) && mem < 4096) {
     list.add(FailedCause(Ic.MemoryBars, "内存不够", "只给了 ${VmStore.memText(mem)}，导入的系统一般比原版吃内存，建议至少 4 GB。"))
   }
   val avail = rememberAvailRamMb().value ?: 0L

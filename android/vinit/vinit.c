@@ -14,6 +14,9 @@
 //      控制台以 root 运行，并在 mkshrc 末尾加一个 su 函数（只在这个控制台里定义），让 App 发的「su 0 …」照常工作
 //   5. 切换根目录，清空环境变量，exec /system/bin/init selinux_setup
 //
+// 也能开谷歌官方的安卓 10–13 模拟器镜像（system 和 vendor 是同一套，见 old_api 一段）：缺的目录、服务名、文件位置都不一样，
+// 差别只在 vendor 的版本低于 34 时生效，14 起的开机过程不变。
+//
 // GSI 应急（默认关）：命令行 vm.bpf_skip=1 时，把 init 里的 `exec_start bpfloader` 换成 `setprop bpf.progs_loaded 1`（不是修复，见 bpf_skip_on）。
 // 调试用（C3 同址模式测试，App 不传）：vm.cohost_selftest=<程序>[,参数…] 在第 1 步之前先跑一个测试程序，
 // 见 selftest()。
@@ -90,6 +93,32 @@ static void die(const char *fmt, ...) {
     va_end(ap);
     say("失败：%s（errno %d %s）", buf, errno, strerror(errno));
     for (;;) pause();
+}
+
+// ---- 安卓 10–13 ----
+// 这几个版本只能开官方模拟器的整套镜像，和 14 起的差别按 vendor 的 API 版本分：29–33 时是这个数，其余（14 起、认不出）是 0。
+// 所有「旧版才做」的事都要先看它，这样 14 起走的路和以前完全一样。
+static int old_api;
+
+// 从 build.prop 文本里取 ro.vendor.build.version.sdk，没有返回 0
+static int prop_sdk(const char *text) {
+    static const char KEY[] = "ro.vendor.build.version.sdk=";
+    for (const char *p = text; (p = strstr(p, KEY)); p += sizeof KEY - 1)
+        if (p == text || p[-1] == '\n') return atoi(p + sizeof KEY - 1);
+    return 0;
+}
+
+static int old_api_of(int sdk) { return sdk >= 29 && sdk <= 33 ? sdk : 0; }
+
+static int exists(const char *path) {
+    char p[256];
+    snprintf(p, sizeof p, NEWROOT "%s", path);
+    return access(p, F_OK) == 0;
+}
+
+// 安卓 11 起在 /system/etc/init/hw，10 在根目录
+static const char *init_rc(void) {
+    return old_api && !exists("/system/etc/init/hw/init.rc") ? "/init.rc" : "/system/etc/init/hw/init.rc";
 }
 
 static void must_mount(const char *src, const char *dst, const char *type, unsigned long flags, const char *data) {
@@ -189,11 +218,25 @@ static void append_props(const char *file, const char *copy, const char *extra, 
     say("属性追加到 %s", file);
 }
 
+// 安卓 10、11 的 vendor 读的是 ro.kernel.qemu.*（12 起改成 ro.boot.*，由 androidboot.* 来）。官方模拟器靠内核参数 qemu=1 让 init
+// 把整条命令行都变成 ro.kernel.*，我们只给要用的两个：GLES 版本，和「用主机的 GPU」。
+// 不设 ro.kernel.qemu 本身：adbd 见到它就改走模拟器的管道，用网络连 adb 就不通了；App 也会因此认成模拟器
+static size_t old_props(char *out, size_t sz, size_t used) {
+    char gl[32];
+    if (old_api >= 31) return used;
+    int w = snprintf(out + used, sz - used, "ro.kernel.qemu.gles=1\n");
+    if (w > 0 && (size_t)w < sz - used) used += w;
+    if (!cmdline_get("androidboot.opengles.version", gl, sizeof gl)) return used;
+    w = snprintf(out + used, sz - used, "ro.kernel.qemu.opengles.version=%s\n", gl);
+    if (w > 0 && (size_t)w < sz - used) used += w;
+    return used;
+}
+
 // 内核命令行里的 vm.prop.<名字>=<值>：追加到 vendor 的 build.prop（拷到 tmpfs 再绑定，镜像不改）。
 // 用来按运行环境调参数，例如云端软件模拟太慢时放宽 apexd 等 dm 设备的超时。
 static void prop_overrides(void) {
     char cmd[4096];
-    int fd = open("/proc/cmdline", O_RDONLY);
+    int fd = open(CMDLINE_PATH, O_RDONLY);
     if (fd < 0) return;
     ssize_t n = read(fd, cmd, sizeof cmd - 1);
     close(fd);
@@ -217,6 +260,8 @@ static void prop_overrides(void) {
         used += w;
         say("属性 %s", p + 8);
     }
+
+    if (old_api) used = old_props(extra, sizeof extra, used);
 
     // 写进 system 和 vendor 两份 build.prop：vendor 里的属性 init 按 vendor_init 的权限检查，
     // 万一哪个属性不让 vendor 设，system 那份（按 init 的权限）也能生效
@@ -444,7 +489,7 @@ static void vintf_cover_matrix(int level) {
     char path[96], src[128], dst[128], ver[32];
     struct utsname u;
     if (level < 0) { say("VINTF：厂商清单读不到 target-level，不补矩阵"); return; }
-    if (level < VINTF_MIN_LEVEL) { say("VINTF：target-level %d 低于 %d，不补矩阵", level, VINTF_MIN_LEVEL); return; }
+    if (level < VINTF_MIN_LEVEL && !old_api) { say("VINTF：target-level %d 低于 %d，不补矩阵", level, VINTF_MIN_LEVEL); return; }
     if (uname(&u) < 0 || !kernel_min_ver(u.release, ver, sizeof ver)) { say("VINTF：认不出内核版本，不补矩阵"); return; }
     snprintf(path, sizeof path, "/system/etc/vintf/compatibility_matrix.%d.xml", level);
     snprintf(src, sizeof src, NEWROOT "%s", path);
@@ -466,6 +511,13 @@ static void vintf_cover_matrix(int level) {
     if (!e && mount(dst, src, NULL, MS_BIND, NULL) < 0) e = errno;
     if (e) { say("VINTF：写或绑定 %s 失败（errno %d），不补矩阵", path, e); return; }
     say("VINTF：%s 加了 <kernel version=\"%s\" level=\"%d\"/>（内核 %s）", path, ver, level, u.release);
+}
+
+// 安卓 10–13 的清单：内核等级写在 <kernel target-level> 里（11 起的官方镜像是 5，和根标签的 3 / 4 不同），没写就是根标签的
+static int manifest_kernel_level(const char *xml) {
+    const char *k = xml_elem(xml, "kernel");
+    int l = k ? tag_int(k, "target-level") : -1;
+    return l >= 0 ? l : manifest_target_level(xml);
 }
 
 // 从 VINTF 清单里删掉名字含 |needle| 的整段 <hal>…</hal>；|add_kernel| 非 0 时再补一个
@@ -564,6 +616,12 @@ static void cover_file(const char *path, const char *copy, const char *content) 
     if (cover_file_try(path, copy, content) < 0) die("盖住 %s", path);
 }
 
+// 盖第一个存在的（写不进去只记日志）
+static void cover_first(const char *const *paths, const char *copy, const char *content) {
+    for (; *paths; paths++)
+        if (cover_file_try(*paths, copy, content)) return;
+}
+
 static int write_policy(const char *path, const char *data, size_t n) {
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return -1;
@@ -571,6 +629,23 @@ static int write_policy(const char *path, const char *data, size_t n) {
     fchmod(fd, 0644);  // 媒体服务不是 root，要读得到
     close(fd);
     return bad ? -1 : 0;
+}
+
+// 安卓 11 的 vendor 连 seccomp_policy 这个目录都没有，没有地方可绑：用只读的 overlayfs 给 /vendor/etc 垫一层，里面只多这个目录。
+// 要在往 /vendor/etc 里绑别的文件之前做，不然会把它们盖住（main 里的顺序）
+static void old_seccomp_dir(const char *more, size_t n) {
+    static const char *const D[] = { NEWROOT "/debug_ramdisk/vendor_etc", NEWROOT "/debug_ramdisk/vendor_etc/seccomp_policy" };
+    for (size_t i = 0; i < sizeof D / sizeof D[0]; i++) {
+        if (mkdir(D[i], 0755) < 0 && errno != EEXIST) { say("建 %s 失败（errno %d）", D[i], errno); return; }
+        chmod(D[i], 0755);
+    }
+    if (write_policy(NEWROOT "/debug_ramdisk/vendor_etc/seccomp_policy/mediaextractor.policy", more, n) < 0 ||
+        mount("overlay", NEWROOT "/vendor/etc", "overlay", MS_RDONLY,
+              "lowerdir=" NEWROOT "/debug_ramdisk/vendor_etc:" NEWROOT "/vendor/etc") < 0) {
+        say("给 /vendor/etc 加 seccomp_policy 失败（errno %d），media.extractor 的沙箱没改", errno);
+        return;
+    }
+    say("media.extractor 的沙箱放行 memfd_create、ftruncate、fcntl（/vendor/etc 垫了一层）");
 }
 
 // ---- 媒体解析服务的沙箱 ----
@@ -589,6 +664,7 @@ static void allow_extractor_memfd(void) {
     static char buf[64 * 1024];
     char a[512], b[512];
     DIR *d = opendir(from);
+    if (!d && old_api) { old_seccomp_dir(MORE, sizeof MORE - 1); return; }
     if (!d) { say("没有 %s，media.extractor 的沙箱没法放行 memfd", DIR_); return; }
     if (mkdir(to, 0755) < 0 && errno != EEXIST) { say("建 %s 失败（errno %d）", to, errno); closedir(d); return; }
     chmod(to, 0755);
@@ -652,13 +728,14 @@ static int usb_feature_on(void) {
 // 写副本或绑定失败就停机，和以前直接用 cover_file 一样；不为 USB 另做退路（写不出带 USB 的副本，
 // 同一个目录下写不带 USB 的副本多半也会失败，退路几乎走不到）。
 // 重复调用没有副作用：绑定到同一路径，后一次盖住前一次，内容一样
+#define BT_ETH_HEAD "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n" \
+        "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n" \
+        "    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n" \
+        "    <feature name=\"android.hardware.ethernet\" />\n"
+#define BT_ETH_USB "    <feature name=\"android.hardware.usb.accessory\" />\n"
+#define BT_ETH_TAIL "</permissions>\n"
 static void cover_bt_eth_usb(int usb) {
-    static const char HEAD[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
-        "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n"
-        "    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n"
-        "    <feature name=\"android.hardware.ethernet\" />\n";
-    static const char USB_FEAT[] = "    <feature name=\"android.hardware.usb.accessory\" />\n";
-    static const char TAIL[] = "</permissions>\n";
+    static const char HEAD[] = BT_ETH_HEAD, USB_FEAT[] = BT_ETH_USB, TAIL[] = BT_ETH_TAIL;
     static const char P[] = "/vendor/etc/permissions/android.hardware.bluetooth_le.xml";
     char buf[sizeof HEAD + sizeof USB_FEAT + sizeof TAIL];
     snprintf(buf, sizeof buf, "%s%s%s", HEAD, usb ? USB_FEAT : "", TAIL);
@@ -673,20 +750,76 @@ static void cover_bt_eth_usb(int usb) {
 // 这里盖住其中一个 XML，把镜像里声明过的相机功能逐个声明成不可用（和蓝牙一样，SystemConfig 读完所有文件才删，和顺序无关），
 // App 就走「这台设备没有相机」的分支。GSI 用的也是这个 vendor。只是少报几个错，盖不上也照常开机，所以失败只记日志。
 // 名字列表要和镜像对得上：vintf-test.sh 会拿镜像里的真实 XML 逐个核对
-static void cover_camera(void) {
-    static const char NO_CAMERA[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
-        "    <unavailable-feature name=\"android.hardware.camera\" />\n"
-        "    <unavailable-feature name=\"android.hardware.camera.any\" />\n"
-        "    <unavailable-feature name=\"android.hardware.camera.front\" />\n"
-        "    <unavailable-feature name=\"android.hardware.camera.autofocus\" />\n"
-        "    <unavailable-feature name=\"android.hardware.camera.flash\" />\n"
-        "    <unavailable-feature name=\"android.hardware.camera.concurrent\" />\n"
-        "    <unavailable-feature name=\"android.hardware.camera.level.full\" />\n"
-        "    <unavailable-feature name=\"android.hardware.camera.capability.manual_sensor\" />\n"
-        "    <unavailable-feature name=\"android.hardware.camera.capability.manual_post_processing\" />\n"
+#define NO_CAMERA_HEAD "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n" \
+        "    <unavailable-feature name=\"android.hardware.camera\" />\n" \
+        "    <unavailable-feature name=\"android.hardware.camera.any\" />\n" \
+        "    <unavailable-feature name=\"android.hardware.camera.front\" />\n" \
+        "    <unavailable-feature name=\"android.hardware.camera.autofocus\" />\n" \
+        "    <unavailable-feature name=\"android.hardware.camera.flash\" />\n" \
+        "    <unavailable-feature name=\"android.hardware.camera.concurrent\" />\n" \
+        "    <unavailable-feature name=\"android.hardware.camera.level.full\" />\n" \
+        "    <unavailable-feature name=\"android.hardware.camera.capability.manual_sensor\" />\n" \
+        "    <unavailable-feature name=\"android.hardware.camera.capability.manual_post_processing\" />\n" \
         "    <unavailable-feature name=\"android.hardware.camera.capability.raw\" />\n"
-        "</permissions>\n";
-    cover_file_try("/vendor/etc/permissions/android.hardware.camera.flash-autofocus.xml", "no-camera.xml", NO_CAMERA);
+#define NO_CAMERA_TAIL "</permissions>\n"
+static void cover_camera(void) {
+    cover_file_try("/vendor/etc/permissions/android.hardware.camera.flash-autofocus.xml", "no-camera.xml",
+                   NO_CAMERA_HEAD NO_CAMERA_TAIL);
+}
+
+// ---- 安卓 10–13 的 vendor ----
+// 要停的服务和 main 里 14 的那几个是同一批（摄像头、基带、指纹、往 hvc1 写日志的 logcat），名字和文件随版本不同；没有的那个只记一行日志。
+// 指纹的 HAL 在这几版是开机就起的普通服务，光声明「没有指纹」拦不住它在后台空转；bt_vhci_forwarder 也一样，等一个不存在的蓝牙口。
+static void old_services(void) {
+    static const char RC[] = "/vendor/etc/init/hw/init.ranchu.rc";
+    static const struct { int from, to; const char *rc, *name; } S[] = {
+        { 29, 33, RC, "goldfish-logcat" },
+        { 31, 33, RC, "bt_vhci_forwarder" },
+        { 29, 29, "/vendor/etc/init/android.hardware.camera.provider@2.4-service_64.rc", "vendor.camera-provider-2-4" },
+        { 30, 30, "/vendor/etc/init/android.hardware.camera.provider@2.6-service-google.rc", "vendor.camera-provider-2-6-google" },
+        { 31, 33, "/vendor/etc/init/android.hardware.camera.provider@2.4-service_64.rc", "vendor.camera-provider-2-4" },
+        { 31, 33, "/vendor/etc/init/android.hardware.camera.provider@2.7-service-google.rc", "vendor.camera-provider-2-7-google" },
+        { 29, 29, "/vendor/etc/init/rild.rc", "vendor.ril-daemon" },
+        { 30, 33, "/vendor/etc/init/rild_goldfish.rc", "vendor.ril-daemon" },
+        { 29, 33, "/vendor/etc/init/android.hardware.biometrics.fingerprint@2.1-service.rc", "vendor.fps_hal" },
+    };
+    for (size_t i = 0; i < sizeof S / sizeof S[0]; i++)
+        if (old_api >= S[i].from && old_api <= S[i].to) disable_service(S[i].rc, S[i].name);
+    // 10、11 的 vendor 自己有个 DHCP 客户端管 eth0，地址又要系统的以太网服务来配，两边会抢；让系统那边管
+    if (old_api <= 30) replace_in_rc_x(RC, "init-net.rc", "start ranchu-net", "# vinit", 1);
+}
+
+// 安卓 10 的 /sdcard 靠厂商内核的 sdcardfs，我们的内核没有：换成用标准 FUSE 的替身（sdcard.c，在 initramfs 里）。
+// 和 GPU 驱动一样直接绑 initramfs 里的文件：/debug_ramdisk 是 noexec
+#ifndef SDCARD_BIN
+#define SDCARD_BIN "/sdcard-fuse"
+#endif
+static void old_sdcard(void) {
+    if (old_api != 29) return;
+    int bad = access(SDCARD_BIN, X_OK) < 0 || mount(SDCARD_BIN, NEWROOT "/system/bin/sdcard", NULL, MS_BIND, NULL) < 0;
+    say(bad ? "没换上 /system/bin/sdcard（errno %d），安卓里会没有内部存储" : "已把 /system/bin/sdcard 换成 FUSE 版", errno);
+}
+
+// 停掉的 HAL 也要从清单里去掉：HIDL 的 getService 会一直等清单里声明过的服务。返回内核等级（读不到 -1）
+static int old_manifest(void) {
+    const char *path = exists("/vendor/etc/vintf/manifest.xml") ? "/vendor/etc/vintf/manifest.xml" : "/vendor/manifest.xml";
+    static char buf[256 * 1024];
+    char src[256];
+    strip_hals(path, "manifest-no-radio.xml", "android.hardware.radio", 0);
+    strip_hals(path, "manifest-no-camera.xml", "android.hardware.camera.provider", 0);
+    snprintf(src, sizeof src, NEWROOT "%s", path);
+    return slurp(src, buf, sizeof buf) < 0 ? -1 : manifest_kernel_level(buf);
+}
+
+// 功能声明：和 14 说的是同一件事（没有蓝牙和相机、有以太网和 USB 配件），10 的 vendor 里没有那两个文件，换一个现成的来盖。
+// Wi-Fi 直连本来就用不了，10 盖它的那个
+static void old_features(int usb) {
+    cover_first((const char *const[]){ "/vendor/etc/permissions/android.hardware.bluetooth_le.xml",
+                                       "/vendor/etc/permissions/android.hardware.wifi.direct.xml", NULL },
+                "no-bluetooth-le.xml", usb ? BT_ETH_HEAD BT_ETH_USB BT_ETH_TAIL : BT_ETH_HEAD BT_ETH_TAIL);
+    cover_first((const char *const[]){ "/vendor/etc/permissions/android.hardware.camera.flash-autofocus.xml",
+                                       "/vendor/etc/permissions/android.hardware.camera.autofocus.xml", NULL },
+                "no-camera.xml", NO_CAMERA_HEAD "    <unavailable-feature name=\"android.hardware.camera.ar\" />\n" NO_CAMERA_TAIL);
 }
 
 // 看超级块认文件系统：GSI 和各家 ROM 的 system 可能是 ext4，也可能是 erofs（安卓 13 起越来越多）
@@ -1022,6 +1155,12 @@ static void bpf_skip_rc(void) {
         return;
     }
     static const char FROM[] = "exec_start bpfloader", TO[] = "setprop bpf.progs_loaded 1";
+    if (old_api && old_api <= 30) {
+        // 10 的 bpfloader 失败了也照样往下走，不用跳；11 是不等结果的 start
+        int r = replace_in_rc_x("/system/etc/init/bpfloader.rc", "bpf-bpfloader.rc", "start bpfloader", TO, 1);
+        say(r ? "bpf：vm.bpf_skip=1，已跳过 start bpfloader" : "bpf：vm.bpf_skip=1，这个版本没有可跳的地方");
+        return;
+    }
     int n = replace_in_rc_x("/system/etc/init/hw/init.rc", "bpf-init.rc", FROM, TO, 1);
     n += replace_in_rc_x("/system/etc/init/bpfloader.rc", "bpf-bpfloader.rc", FROM, TO, 1);
     n += replace_in_rc_x("/system/etc/init/netbpfload.rc", "bpf-netbpfload.rc", FROM, TO, 1);
@@ -1270,9 +1409,161 @@ static int libui_patch(void) {
     return 1;
 }
 
+// 老系统开机时要、但第二阶段自己来不及建或者根本不建的设备。
+//   binder：11 起 init.rc 自己挂 binderfs；10 指望内核直接给出 /dev/binder 这三个设备，我们的内核开了 binderfs 就不给了。
+//     10 的 init 打不开 /dev/binder 会直接退出，整个虚拟机重启。照 11 的 init.rc 做：挂上，放开权限，留老名字的链接。
+//   loop：11 的 apexd 开机时和 ueventd 抢跑，/dev/block/loopN 还没出现就只等 3 次 50 毫秒（12 起会等到 ueventd 做完），
+//     等不到就让虚拟机重启。先建好，ueventd 之后见到已有的只改标签。开机用 6 个，内核一开始就有 8 个。
+#ifndef BINDER_FS
+#define BINDER_FS "binder"
+#endif
+static void old_dev(void) {
+    static const char *const B[] = { "binder", "hwbinder", "vndbinder" };
+    char p[64], l[64];
+    for (int i = 0; i < 8; i++) {
+        snprintf(p, sizeof p, NEWROOT "/dev/block/loop%d", i);
+        node(p, S_IFBLK | 0600, 7, i);
+    }
+    if (old_api != 29) return;
+    mkdir(NEWROOT "/dev/binderfs", 0755);
+    must_mount(BINDER_FS, NEWROOT "/dev/binderfs", BINDER_FS, 0, NULL);
+    for (int i = 0; i < 3; i++) {
+        snprintf(p, sizeof p, NEWROOT "/dev/binderfs/%s", B[i]);
+        if (chmod(p, 0666) < 0) say("chmod %s：%s", p, strerror(errno));
+        snprintf(p, sizeof p, "/dev/binderfs/%s", B[i]);
+        snprintf(l, sizeof l, NEWROOT "/dev/%s", B[i]);
+        if (symlink(p, l) < 0) die("symlink %s", l);
+    }
+    say("已挂 binderfs，/dev/binder 等三个是链接");
+}
+
+// 10 的第二阶段 init 直接拿 INIT_STARTED_AT（第一阶段开始的时刻，毫秒）去设属性，没有就是空指针，当场崩溃、反复重启。
+// 11 起改了名字，没有也不要紧
+static void old_env(void) {
+    if (old_api != 29) return;
+    struct timespec t = { 0 };
+    char ms[32];
+    clock_gettime(CLOCK_BOOTTIME, &t);
+    snprintf(ms, sizeof ms, "%lld", t.tv_sec * 1000LL + t.tv_nsec / 1000000);
+    setenv("INIT_STARTED_AT", ms, 1);
+}
+
 static const char FSTAB[] =
     "# 虚拟机用的 fstab（vinit 生成），system/vendor/product/system_ext/system_dlkm/metadata 已在第一阶段挂好\n"
     "/dev/block/by-name/userdata /data ext4 noatime,nosuid,nodev,errors=panic wait,quota,latemount,formattable\n";
+// 安卓 10、11 的 vendor 在 on fs 里不分早晚全挂一遍，11 后面还有一次 mount_all --late：带 latemount 会挂两遍
+static const char OLD_FSTAB[] =
+    "# 虚拟机用的 fstab（vinit 生成）\n"
+    "/dev/block/by-name/userdata /data ext4 noatime,nosuid,nodev,errors=panic wait,quota,formattable\n";
+
+// 分区和 /debug_ramdisk 都挂好以后，把要改的文件换成 tmpfs 里的副本（镜像不改）。离线测试 old-test.sh 直接调它
+static void setup_root(int turnip) {
+    static char props[256 * 1024];
+    if (slurp(NEWROOT "/vendor/build.prop", props, sizeof props) > 0) old_api = old_api_of(prop_sdk(props));
+    if (old_api) say("vendor 是 API %d：按安卓 10–13 的官方模拟器镜像处理", old_api);
+    // 10、11 没有 /second_stage_resources（12 才有）；10 的 /apex 要第一阶段挂好，11 起第二阶段自己挂
+    if (!old_api || exists("/second_stage_resources"))
+        must_mount("tmpfs", NEWROOT "/second_stage_resources", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=0755,uid=0,gid=0");
+    if (old_api == 29)
+        must_mount("tmpfs", NEWROOT "/apex", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=0755,uid=0,gid=0");
+
+    if (old_api) old_dev();
+    int late_policy = !old_api || exists("/vendor/etc/seccomp_policy");
+    if (!late_policy) allow_extractor_memfd();   // 会盖住整个 /vendor/etc，要在绑别的文件之前做
+
+    // 3. 替换 fstab：写到 /debug_ramdisk（tmpfs）再绑定到 vendor 的 fstab 上
+    char hw[64] = "ranchu";
+    cmdline_get("androidboot.hardware", hw, sizeof hw);
+    char ours[128], theirs[160];
+    snprintf(ours, sizeof ours, NEWROOT "/debug_ramdisk/fstab.%s", hw);
+    snprintf(theirs, sizeof theirs, NEWROOT "/vendor/etc/fstab.%s", hw);
+    int fd = open(ours, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    const char *tab = old_api && old_api <= 30 ? OLD_FSTAB : FSTAB;
+    if (fd < 0 || write(fd, tab, strlen(tab)) != (ssize_t)strlen(tab)) die("写 fstab");
+    close(fd);
+    if (mount(ours, theirs, NULL, MS_BIND, NULL) < 0) die("替换 fstab（%s）", theirs);
+    say("已替换 /vendor/etc/fstab.%s", hw);
+    prop_overrides();
+    if (turnip) gpu_turnip_install();
+    hwc_patch(turnip);
+    old_sdcard();
+    if (old_api) old_services();
+    else disable_service("/vendor/etc/init/hw/init.ranchu.rc", "goldfish-logcat");
+    // 下面几个模拟器服务要连主机上的摄像头、基带（modem）、指纹模拟，我们的主机端没有这些服务，
+    // 它们连不上后不睡眠地重试，在手机上实测（v31，6 核，按线程的 top）：
+    //   摄像头 HAL camera.provider.ranchu 86%、指纹 HAL 的 binder 线程 96%、libgoldfish-rild 52%，
+    // 加起来白白占掉两个多核（4 核时更是占了一大半，桌面每帧要多等 20 多 ms 才轮到主线程）。
+    // 摄像头和基带直接禁用（cameraserver、电话服务找不到 HAL 只是没有摄像头和信号）；
+    // 指纹 HAL 是按需启动的（servicemanager 收到请求就拉起，disabled 拦不住），
+    // 所以把指纹功能声明成不可用，system_server 就不启动指纹服务，也就没人去要这个 HAL
+    if (!old_api) {
+        disable_service("/vendor/etc/init/android.hardware.camera.provider.ranchu.rc", "vendor.camera-provider-ranchu");
+        disable_service("/vendor/etc/init/rild_goldfish.rc", "vendor.ril-daemon");
+    }
+    static const char NO_FP[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
+        "    <unavailable-feature name=\"android.hardware.fingerprint\" />\n</permissions>\n";
+    cover_file("/vendor/etc/permissions/android.hardware.fingerprint.xml", "no-fingerprint.xml", NO_FP);
+    // 基带 HAL 停掉以后，vendor 的 VINTF 清单里还声明着 IRadioModem/slot1 等 9 个基带接口。
+    // 电话服务等声明过的服务会一直等（libbinder 每秒重问一次，servicemanager 每次都去拉起，init 每次都找不到），
+    // v32 实测日志每秒刷 3 行、两个进程各被唤醒一次。删掉这些声明，电话服务一问就知道没有基带，不再等
+    // 同一份副本里再补 <kernel target-level>，并给框架矩阵补一条内核条目，让 libvintf 的内核比对过得去，
+    // 系统就不会开机弹「设备出现内部问题」（原因和做法见 vintf_cover_matrix 上面的注释；vm.vintf_kernel=0 关掉）
+    int vintf_k = vintf_kernel_on();
+    int tlevel = old_api ? old_manifest()
+        : strip_hals("/vendor/etc/vintf/manifest.xml", "vendor-manifest.xml", "android.hardware.radio", vintf_k);
+    if (vintf_k) vintf_cover_matrix(tlevel);
+    // 安卓 14 的 init.rc 在 post-fs-data 阶段写死 setprop sys.use_memfd false，会盖掉 build.prop 里的 true。
+    // 不用 memfd 就得有 /dev/ashmem，主线内核没有，system_server 起传感器服务时 FMQ 建不出来直接崩
+    replace_in_rc(init_rc(), "init.rc", "setprop sys.use_memfd false",
+                  "setprop sys.use_memfd true");
+    if (late_policy) allow_extractor_memfd();
+    // GSI 应急（默认关）：vm.bpf_skip=1 时不跑 bpfloader，见 bpf_skip_on 上面的说明
+    bpf_skip_rc();
+    // 控制台 shell（App 里的输入框、自动诊断都靠它）：init.rc 只在 ro.debuggable=1 时启动。
+    // 谷歌官方 GSI 等 user 版系统是 0，这里改成总是启动。不动 ro.debuggable 本身：
+    // 很多 App 拿它判断是不是调试环境
+    replace_in_rc(init_rc(), "init-console.rc",
+                  "on init && property:ro.debuggable=1\n    start console", "on init\n    start console");
+    // user 版系统没有调试用的 /system/xbin/su，App 往控制台敲的「su 0 …」（装 APK、KSU、测速）就用不了。
+    // 这时控制台改用 root 身份，并在 mksh 启动时读的 /system/etc/mkshrc 末尾加一个同名函数：
+    // su 0 命令… 直接执行后面的命令。只在带 VM_CONSOLE=1 的这个控制台（虚拟机的串口，只有 App 能用）里定义，
+    // adb shell 等别的 shell 看不到。
+    // 不能像以前那样放在 /debug_ramdisk 再用 $ENV 指过去：第二阶段 init 会把 /debug_ramdisk 卸掉
+    // （UmountDebugRamdisk），控制台启动时那个文件已经没了；绑定到 mkshrc 上的副本不受影响
+    if (access(NEWROOT "/system/xbin/su", F_OK) < 0) {
+        static const char RC[] =
+            "if [ \"$VM_CONSOLE\" = 1 ] && ! command -v su >/dev/null; then\n"
+            "su() { [ \"$1\" = 0 ] && shift; [ \"$1\" = -c ] && { shift; set -- sh -c \"$1\"; }; [ $# = 0 ] && set -- sh; \"$@\"; }\n"
+            "fi\n";
+        if (access(NEWROOT "/system/etc/mkshrc", F_OK) < 0) {
+            say("没有 /system/etc/mkshrc，控制台里的 su 0 … 用不了");
+        } else {
+            append_file("/system/etc/mkshrc", "mkshrc", RC, sizeof RC - 1);
+            replace_in_rc(init_rc(), "init-console-root.rc",
+                          "service console /system/bin/sh\n    class core\n    console\n    disabled\n    user shell\n",
+                          "service console /system/bin/sh\n    class core\n    console\n    disabled\n    user root\n"
+                          "    setenv VM_CONSOLE 1\n");
+            say("系统没有 su：控制台用 root，su 0 … 直接执行");
+        }
+    }
+    // 虚拟机里没有蓝牙（官方模拟器靠宿主的 rootcanal），蓝牙 HAL 起不来，com.android.bluetooth
+    // 断言失败后每 40 秒左右崩一次再重启。把蓝牙功能声明成不可用（handheld_core_hardware.xml 里也声明了，
+    // unavailable-feature 在 SystemConfig 读完所有文件后才删，和顺序无关），system_server 就不启动蓝牙
+    static const char NO_BT[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
+        "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n"
+        "    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n</permissions>\n";
+    cover_file("/vendor/etc/permissions/android.hardware.bluetooth.xml", "no-bluetooth.xml", NO_BT);
+    // 网络：内核的 vector 网卡（eth0）经 App 里的 vmnet 出去。安卓的 EthernetService 只在声明了
+    // android.hardware.ethernet（或 usb.host）功能时才启动，模拟器镜像两个都没有，顺带在这里声明
+    // USB 服务同理（原因见 usb_feature_on）：一起在同一个文件里声明 usb.accessory
+    if (old_api) {
+        old_features(usb_feature_on());
+    } else {
+        cover_bt_eth_usb(usb_feature_on());
+        cover_camera();
+        libui_patch();
+    }
+}
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--gpu-probe")) return gpu_probe();
@@ -1361,90 +1652,7 @@ int main(int argc, char **argv) {
     mkdir(NEWROOT "/mnt/vendor", 0755);
     mkdir(NEWROOT "/mnt/product", 0755);
     must_mount("tmpfs", NEWROOT "/debug_ramdisk", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=0755,uid=0,gid=0");
-    must_mount("tmpfs", NEWROOT "/second_stage_resources", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=0755,uid=0,gid=0");
-
-    // 3. 替换 fstab：写到 /debug_ramdisk（tmpfs）再绑定到 vendor 的 fstab 上
-    char hw[64] = "ranchu";
-    cmdline_get("androidboot.hardware", hw, sizeof hw);
-    char ours[128], theirs[160];
-    snprintf(ours, sizeof ours, NEWROOT "/debug_ramdisk/fstab.%s", hw);
-    snprintf(theirs, sizeof theirs, NEWROOT "/vendor/etc/fstab.%s", hw);
-    int fd = open(ours, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0 || write(fd, FSTAB, sizeof FSTAB - 1) != (ssize_t)(sizeof FSTAB - 1)) die("写 fstab");
-    close(fd);
-    if (mount(ours, theirs, NULL, MS_BIND, NULL) < 0) die("替换 fstab（%s）", theirs);
-    say("已替换 /vendor/etc/fstab.%s", hw);
-    prop_overrides();
-    if (turnip) gpu_turnip_install();
-    hwc_patch(turnip);
-    disable_service("/vendor/etc/init/hw/init.ranchu.rc", "goldfish-logcat");
-    // 下面几个模拟器服务要连主机上的摄像头、基带（modem）、指纹模拟，我们的主机端没有这些服务，
-    // 它们连不上后不睡眠地重试，在手机上实测（v31，6 核，按线程的 top）：
-    //   摄像头 HAL camera.provider.ranchu 86%、指纹 HAL 的 binder 线程 96%、libgoldfish-rild 52%，
-    // 加起来白白占掉两个多核（4 核时更是占了一大半，桌面每帧要多等 20 多 ms 才轮到主线程）。
-    // 摄像头和基带直接禁用（cameraserver、电话服务找不到 HAL 只是没有摄像头和信号）；
-    // 指纹 HAL 是按需启动的（servicemanager 收到请求就拉起，disabled 拦不住），
-    // 所以把指纹功能声明成不可用，system_server 就不启动指纹服务，也就没人去要这个 HAL
-    disable_service("/vendor/etc/init/android.hardware.camera.provider.ranchu.rc", "vendor.camera-provider-ranchu");
-    disable_service("/vendor/etc/init/rild_goldfish.rc", "vendor.ril-daemon");
-    static const char NO_FP[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
-        "    <unavailable-feature name=\"android.hardware.fingerprint\" />\n</permissions>\n";
-    cover_file("/vendor/etc/permissions/android.hardware.fingerprint.xml", "no-fingerprint.xml", NO_FP);
-    // 基带 HAL 停掉以后，vendor 的 VINTF 清单里还声明着 IRadioModem/slot1 等 9 个基带接口。
-    // 电话服务等声明过的服务会一直等（libbinder 每秒重问一次，servicemanager 每次都去拉起，init 每次都找不到），
-    // v32 实测日志每秒刷 3 行、两个进程各被唤醒一次。删掉这些声明，电话服务一问就知道没有基带，不再等
-    // 同一份副本里再补 <kernel target-level>，并给框架矩阵补一条内核条目，让 libvintf 的内核比对过得去，
-    // 系统就不会开机弹「设备出现内部问题」（原因和做法见 vintf_cover_matrix 上面的注释；vm.vintf_kernel=0 关掉）
-    int vintf_k = vintf_kernel_on();
-    int tlevel = strip_hals("/vendor/etc/vintf/manifest.xml", "vendor-manifest.xml", "android.hardware.radio", vintf_k);
-    if (vintf_k) vintf_cover_matrix(tlevel);
-    // 安卓 14 的 init.rc 在 post-fs-data 阶段写死 setprop sys.use_memfd false，会盖掉 build.prop 里的 true。
-    // 不用 memfd 就得有 /dev/ashmem，主线内核没有，system_server 起传感器服务时 FMQ 建不出来直接崩
-    replace_in_rc("/system/etc/init/hw/init.rc", "init.rc", "setprop sys.use_memfd false",
-                  "setprop sys.use_memfd true");
-    allow_extractor_memfd();
-    // GSI 应急（默认关）：vm.bpf_skip=1 时不跑 bpfloader，见 bpf_skip_on 上面的说明
-    bpf_skip_rc();
-    // 控制台 shell（App 里的输入框、自动诊断都靠它）：init.rc 只在 ro.debuggable=1 时启动。
-    // 谷歌官方 GSI 等 user 版系统是 0，这里改成总是启动。不动 ro.debuggable 本身：
-    // 很多 App 拿它判断是不是调试环境
-    replace_in_rc("/system/etc/init/hw/init.rc", "init-console.rc",
-                  "on init && property:ro.debuggable=1\n    start console", "on init\n    start console");
-    // user 版系统没有调试用的 /system/xbin/su，App 往控制台敲的「su 0 …」（装 APK、KSU、测速）就用不了。
-    // 这时控制台改用 root 身份，并在 mksh 启动时读的 /system/etc/mkshrc 末尾加一个同名函数：
-    // su 0 命令… 直接执行后面的命令。只在带 VM_CONSOLE=1 的这个控制台（虚拟机的串口，只有 App 能用）里定义，
-    // adb shell 等别的 shell 看不到。
-    // 不能像以前那样放在 /debug_ramdisk 再用 $ENV 指过去：第二阶段 init 会把 /debug_ramdisk 卸掉
-    // （UmountDebugRamdisk），控制台启动时那个文件已经没了；绑定到 mkshrc 上的副本不受影响
-    if (access(NEWROOT "/system/xbin/su", F_OK) < 0) {
-        static const char RC[] =
-            "if [ \"$VM_CONSOLE\" = 1 ] && ! command -v su >/dev/null; then\n"
-            "su() { [ \"$1\" = 0 ] && shift; [ \"$1\" = -c ] && { shift; set -- sh -c \"$1\"; }; [ $# = 0 ] && set -- sh; \"$@\"; }\n"
-            "fi\n";
-        if (access(NEWROOT "/system/etc/mkshrc", F_OK) < 0) {
-            say("没有 /system/etc/mkshrc，控制台里的 su 0 … 用不了");
-        } else {
-            append_file("/system/etc/mkshrc", "mkshrc", RC, sizeof RC - 1);
-            replace_in_rc("/system/etc/init/hw/init.rc", "init-console-root.rc",
-                          "service console /system/bin/sh\n    class core\n    console\n    disabled\n    user shell\n",
-                          "service console /system/bin/sh\n    class core\n    console\n    disabled\n    user root\n"
-                          "    setenv VM_CONSOLE 1\n");
-            say("系统没有 su：控制台用 root，su 0 … 直接执行");
-        }
-    }
-    // 虚拟机里没有蓝牙（官方模拟器靠宿主的 rootcanal），蓝牙 HAL 起不来，com.android.bluetooth
-    // 断言失败后每 40 秒左右崩一次再重启。把蓝牙功能声明成不可用（handheld_core_hardware.xml 里也声明了，
-    // unavailable-feature 在 SystemConfig 读完所有文件后才删，和顺序无关），system_server 就不启动蓝牙
-    static const char NO_BT[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
-        "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n"
-        "    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n</permissions>\n";
-    cover_file("/vendor/etc/permissions/android.hardware.bluetooth.xml", "no-bluetooth.xml", NO_BT);
-    // 网络：内核的 vector 网卡（eth0）经 App 里的 vmnet 出去。安卓的 EthernetService 只在声明了
-    // android.hardware.ethernet（或 usb.host）功能时才启动，模拟器镜像两个都没有，顺带在这里声明
-    // USB 服务同理（原因见 usb_feature_on）：一起在同一个文件里声明 usb.accessory
-    cover_bt_eth_usb(usb_feature_on());
-    cover_camera();
-    libui_patch();
+    setup_root(turnip);
 
     // 4. 切换根目录（initramfs 不能 pivot_root，用 MS_MOVE + chroot，和 switch_root 一样）
     umount2("/proc", MNT_DETACH);
@@ -1457,6 +1665,7 @@ int main(int argc, char **argv) {
     say("交给 /system/bin/init selinux_setup");
     clearenv();
     setenv("PATH", "/system/bin:/system/xbin", 1);
+    old_env();
     char *iargv[] = {"/system/bin/init", "selinux_setup", NULL};
     execv(iargv[0], iargv);
     die("exec /system/bin/init");

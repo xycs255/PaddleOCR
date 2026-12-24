@@ -94,6 +94,7 @@ class GsiShotTest {
   private val a17 get() = entry("google-CP4A.261205.010-aosp")
   private val a13 get() = entry("google-TQ3A.230805.001.A3-aosp")
   private val a14 get() = entry("google-UQ1A.231205.015-aosp")
+  private val old get() = entry("emulator-30-r02")
   private val td get() = entry("trebledroid-16-ci-20250617-plain")
 
   /** 摆成「正在做 / 停着」的样子，不真的下 */
@@ -112,9 +113,11 @@ class GsiShotTest {
   private fun shots(pre: String) {
     wifi(true)
     AppState.reset(Route.Library, Route.DownloadSystem)
-    shot("${pre}1-list", 5200)
+    shot("${pre}1-list", 6400)
     go("${pre}2-info-17", Route.Library, Route.DownloadSystem, Route.SystemInfo(a17.id), h = 3600)
     go("${pre}3-info-third", Route.Library, Route.DownloadSystem, Route.SystemInfo(td.id), h = 3300)
+    go("${pre}15-info-image", Route.Library, Route.DownloadSystem, Route.SystemInfo(old.id), h = 3300)
+    go("${pre}16-info-13", Route.Library, Route.DownloadSystem, Route.SystemInfo(a13.id), h = 3600)
     fake(a14, true, 380L shl 20)
     go("${pre}4-running", Route.Library, Route.DownloadSystem)
     go("${pre}5-info-running", Route.Library, Route.DownloadSystem, Route.SystemInfo(a14.id), h = 3300)
@@ -143,7 +146,7 @@ class GsiShotTest {
     startGsi(a13)
     val d = AppState.dialog!!
     assertTrue(d.title, d.title.contains("还开不了机"))
-    assertTrue(d.message, d.message!!.contains("对不上") && d.message!!.contains("流量"))
+    assertTrue(d.message, d.message!!.contains("对不上") && d.message!!.contains("Android 13 模拟器镜像") && d.message!!.contains("流量"))
     assertFalse("没确认就开始了", engine.gsi.active)
     AppState.dialog = null
     d.onConfirm("")
@@ -156,6 +159,18 @@ class GsiShotTest {
     assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.contains("一次只能留一份"))
     assertFalse(engine.gsi.active)
     AppState.dialog = null
+  }
+
+  /** 官方模拟器镜像：不提 Android 14 原版；同版本的 GSI 页上指到它 */
+  @Test fun emulatorImagePages() {
+    AppState.reset(Route.Library, Route.DownloadSystem, Route.SystemInfo(old.id))
+    val t = labels()
+    assertTrue(t, t.contains("Android 11 模拟器镜像") && t.contains("没试过"))
+    assertFalse(t, t.contains("还开不了机") || t.contains("开机还要用"))
+    AppState.reset(Route.Library, Route.DownloadSystem, Route.SystemInfo(a13.id))
+    assertTrue(labels(), labels().contains("下载「Android 13 模拟器镜像」"))
+    AppState.reset(Route.Library, Route.DownloadSystem)
+    assertTrue(labels().contains("Google 官方模拟器镜像"))
   }
 
   @Test fun nothingToSayMeansNoDialog() {

@@ -1,0 +1,281 @@
+tu: debug options to find out why GMEM rendering is wrong on a sliced a8xx
+
+On an Adreno 830 a window that takes two bins comes out with the second bin at
+the place of the first one and its 32 pixel columns in the order that the
+slices have at row 0: the store looks as if it did not know the offset of the
+bin. A small test with the same bins is right, so something else matters. These
+TU_DEBUG options are for that test (gpu-hello, tiles.*) and for a boot with
+TU_DEBUG=gmem. All are off by default; nothing changes without them.
+
+To see what happens:
+
+  rplog        a line in the log for every render pass: GMEM or not, bins,
+               layout, attachments
+  rpnote       the same for passes of more than one bin, each kind once; also
+               by write() on the kgsl device, for the console of a VM
+
+Things that could be the cure, one at a time. This driver never writes the
+registers of the first three, so they hold what the last context left there:
+
+  resolvecntl  RB_RESOLVE_GMEM_BUFFER_CNTL = 0, that is, FULL_IN_GMEM off: the
+               counterpart, for resolves, of the bits in RB_BUFFER_CNTL
+  resolvedim   RB_RESOLVE_GMEM_DIMENSION = size of the bin,
+               RB_RESOLVE_GMEM_PARTITION = 0, RB_RESOLVE_CNTL_4 = 0
+  foveat0      the offsets of the bins for foveated rendering = 0
+  rewindow     the window offset again, right before the stores
+  storesync    wait for the stores of a bin before the next bin draws
+  plainstore   no BLIT_EVENT_STORE_AND_CLEAR
+
+And the opposite, to see if that looks like the fault:
+
+  resolvefull  FULL_IN_GMEM on for the pass, off again after it
+
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -5284,7 +5284,7 @@
+     * BLIT_EVENT_CLEAR at the start of a renderpass, and be more efficient.
+     */
+    if (blit_event_type == BLIT_EVENT_STORE && clear_value &&
+-       attachment->clear_mask &&
++       attachment->clear_mask && !TU_DEBUG(PLAIN_STORE) &&
+        use_generic_clear_for_image_clear(cmd, iview->image)) {
+       blit_event_type = BLIT_EVENT_STORE_AND_CLEAR;
+ 
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -14,6 +14,10 @@
+ #include "vk_render_pass.h"
+ #include "vk_util.h"
+ 
++#include <unistd.h>
++#include "util/hash_table.h"
++#include "util/simple_mtx.h"
++
+ #include "common/freedreno_gpu_event.h"
+ #include "common/freedreno_lrz.h"
+ #include "common/freedreno_vrs.h"
+@@ -932,6 +936,45 @@
+    bool force_lrz_dis;
+ };
+ 
++/* Registers of the a8xx resolve engine and of the bin offsets that nothing
++ * else in this driver writes: it runs with what the previous context left.
++ * Each group is a separate debug option, to find out which one matters.
++ */
++static void
++tu8_emit_leftover_regs(struct tu_cs *cs, uint32_t bin_w, uint32_t bin_h)
++{
++   if (TU_DEBUG(RESOLVE_CNTL)) {
++      tu_cs_emit_pkt4(cs, 0x88e6, 1); /* RB_RESOLVE_GMEM_BUFFER_CNTL */
++      tu_cs_emit(cs, 0);
++   } else if (TU_DEBUG(RESOLVE_FULL)) {
++      tu_cs_emit_pkt4(cs, 0x88e6, 1);
++      tu_cs_emit(cs, bin_w ? 1 : 0); /* FULL_IN_GMEM */
++   }
++
++   if (TU_DEBUG(RESOLVE_DIM)) {
++      tu_cs_emit_pkt4(cs, 0x8815, 1); /* RB_RESOLVE_GMEM_DIMENSION */
++      tu_cs_emit(cs, bin_w | (bin_h << 16));
++      tu_cs_emit_pkt4(cs, 0x88af, 1); /* RB_RESOLVE_GMEM_PARTITION */
++      tu_cs_emit(cs, 0);
++      tu_cs_emit_pkt4(cs, 0x88f0, 1); /* RB_RESOLVE_CNTL_4 */
++      tu_cs_emit(cs, 0);
++   }
++
++   if (TU_DEBUG(FOVEAT0)) {
++      static const uint16_t regs[] = {
++         0x8220, /* GRAS_BIN_FOVEAT_XY */
++         0x8228, /* GRAS_BIN_FOVEAT_XY_FDM */
++         0x8950, /* RB_BIN_FOVEAT_XY */
++         0x8960, /* RB_BIN_FOVEAT_XY_FDM */
++      };
++      for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) {
++         tu_cs_emit_pkt4(cs, regs[i], MAX_HW_SCALED_VIEWS);
++         for (unsigned j = 0; j < MAX_HW_SCALED_VIEWS; j++)
++            tu_cs_emit(cs, 0);
++      }
++   }
++}
++
+ template <chip CHIP>
+ static void
+ tu6_emit_bin_size(struct tu_cs *cs,
+@@ -984,6 +1027,9 @@
+ 
+    /* no flag for RB_RESOLVE_CNTL_3... */
+    tu_cs_emit_regs(cs, RB_RESOLVE_CNTL_3(CHIP, .binw = bin_w, .binh = bin_h));
++
++   if (CHIP >= A8XX)
++      tu8_emit_leftover_regs(cs, bin_w, bin_h);
+ }
+ 
+ template <chip CHIP>
+@@ -3731,8 +3777,23 @@
+       tu_cs_emit(cs, 0x0);
+    }
+ 
++   if (TU_DEBUG(REWINDOW)) {
++      const VkExtent2D tile0 = cmd->state.tiling->tile0;
++      tu6_emit_window_offset<CHIP>(cs, tile0.width * tile->pos.x,
++                                   tile0.height * tile->pos.y);
++   }
++
+    tu_cs_emit_call(cs, &cmd->tile_store_cs);
+ 
++   /* This bin has to have left GMEM before the next one draws. */
++   if (TU_DEBUG(STORE_SYNC)) {
++      tu_cs_emit_wfi(cs);
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_BLIT_CACHE);
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_COLOR);
++      tu_cs_emit_wfi(cs);
++      tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
++   }
++
+    tu_clone_trace_range<CHIP>(cmd, cs, &cmd->trace, cmd->trace_renderpass_start, u_trace_end_iterator(&cmd->rp_trace));
+    tu_cs_emit_wfi(cs);
+ 
+@@ -3998,6 +4059,10 @@
+ 
+    tu6_tile_render_end<CHIP>(cmd, &cmd->cs, rp_ctx);
+ 
++   /* Not for the next context to find. */
++   if (CHIP >= A8XX && TU_DEBUG(RESOLVE_FULL))
++      tu8_emit_leftover_regs(&cmd->cs, 0, 0);
++
+    /* Outside of renderpasses we assume all draw states are disabled. We do
+     * this outside the draw CS for the normal case where 3d gmem stores aren't
+     * used. Do this before emitting subsampled blits.
+@@ -4064,6 +4129,83 @@
+    tu_trace_end_render_pass<CHIP>(cmd, false, NULL);
+ }
+ 
++/* TU_DEBUG=rplog: a line for every render pass. TU_DEBUG=rpnote: only those
++ * that take more than one bin, each kind once, a few for each process; also by
++ * write() on the kgsl device, which gets it to the console of a VM.
++ */
++static void
++tu_log_render_pass(struct tu_cmd_buffer *cmd, bool sysmem)
++{
++   const struct tu_render_pass *pass = cmd->state.pass;
++   const struct tu_framebuffer *fb = cmd->state.framebuffer;
++   const struct tu_tiling_config *tiling = cmd->state.tiling;
++   const struct tu_vsc_config *vsc = tu_vsc_config(cmd, tiling);
++   const VkRect2D *area = &cmd->state.render_areas[0];
++   const uint32_t bins =
++      sysmem ? 0 : vsc->tile_count.width * vsc->tile_count.height;
++   char s[260];
++   int n;
++
++   if (!TU_DEBUG(RPLOG) && bins < 2)
++      return;
++
++   n = snprintf(s, sizeof(s),
++                "rp mode=%s bins=%ux%u tile=%ux%u layout=%s fb=%ux%u "
++                "area=%d:%d+%ux%u hwbin=%d sub=%u att=",
++                sysmem ? "sysmem" : "gmem", sysmem ? 0 : vsc->tile_count.width,
++                sysmem ? 0 : vsc->tile_count.height, tiling->tile0.width,
++                tiling->tile0.height,
++                cmd->state.gmem_layout == TU_GMEM_LAYOUT_FULL ? "full"
++                                                              : "avoid_ccu",
++                fb->width, fb->height, area->offset.x, area->offset.y,
++                area->extent.width, area->extent.height,
++                !sysmem && use_hw_binning(cmd), pass->subpass_count);
++
++   /* format, samples; tiling: linear, tiled or ubwc; load: clear, load or
++    * neither; store or not
++    */
++   for (uint32_t i = 0; i < pass->attachment_count && n < (int) sizeof(s); i++) {
++      const struct tu_render_pass_attachment *att = &pass->attachments[i];
++      const struct tu_image_view *iview = cmd->state.attachments[i];
++      const struct fdl_layout *layout =
++         iview ? &iview->image->layout[0] : NULL;
++      n += snprintf(s + n, sizeof(s) - n, "%s%ux%u%c%c%c", i ? "," : "",
++                    att->format, att->samples,
++                    !layout ? '?' : layout->ubwc ? 'u' :
++                    layout->tile_mode ? 't' : 'l',
++                    att->clear_mask ? 'c' : att->load || att->load_stencil ?
++                    'l' : '-',
++                    att->store || att->store_stencil ? 's' : '-');
++   }
++   n = MIN2(n, (int) sizeof(s) - 1);
++
++   if (TU_DEBUG(RPLOG))
++      mesa_logw("%s", s);
++
++   if (TU_DEBUG(RPNOTE) && bins > 1) {
++      static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
++      static uint32_t seen[3];
++      static unsigned count;
++      const uint32_t hash = _mesa_hash_string(s);
++      bool fresh = true;
++
++      simple_mtx_lock(&lock);
++      for (unsigned i = 0; i < count; i++)
++         fresh &= seen[i] != hash;
++      fresh &= count < ARRAY_SIZE(seen);
++      if (fresh)
++         seen[count++] = hash;
++      simple_mtx_unlock(&lock);
++
++      if (fresh) {
++         mesa_logw("%s", s);
++         if (write(cmd->device->fd, s, n) < 0) {
++            /* A phone, or an older VM: logcat has it. */
++         }
++      }
++   }
++}
++
+ template <chip CHIP>
+ void
+ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
+@@ -4075,7 +4217,12 @@
+    tu_autotune::rp_key_opt rp_key = cmd_buffer->device->autotune->emit_preempt_latency_tracking_rp_hash(cmd_buffer);
+ 
+    tu_autotune::rp_ctx_t rp_ctx = NULL;
+-   if (use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key))
++   const bool sysmem = use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key);
++
++   if (TU_DEBUG(RPLOG) || TU_DEBUG(RPNOTE))
++      tu_log_render_pass(cmd_buffer, sysmem);
++
++   if (sysmem)
+       tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
+    else
+       tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -57,6 +57,15 @@
+    { "nocb", TU_DEBUG_NO_CONCURRENT_BINNING },
+    { "forcecb", TU_DEBUG_FORCE_CONCURRENT_BINNING },
+    { "computeroundrobin", TU_DEBUG_COMPUTE_ROUND_ROBIN },
++   { "rplog", TU_DEBUG_RPLOG },
++   { "rpnote", TU_DEBUG_RPNOTE },
++   { "resolvecntl", TU_DEBUG_RESOLVE_CNTL },
++   { "resolvedim", TU_DEBUG_RESOLVE_DIM },
++   { "foveat0", TU_DEBUG_FOVEAT0 },
++   { "rewindow", TU_DEBUG_REWINDOW },
++   { "storesync", TU_DEBUG_STORE_SYNC },
++   { "plainstore", TU_DEBUG_PLAIN_STORE },
++   { "resolvefull", TU_DEBUG_RESOLVE_FULL },
+    { NULL, 0 }
+ };
+ 
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -75,6 +75,15 @@
+    TU_DEBUG_NO_CONCURRENT_BINNING    = BITFIELD64_BIT(35),
+    TU_DEBUG_FORCE_CONCURRENT_BINNING = BITFIELD64_BIT(36),
+    TU_DEBUG_COMPUTE_ROUND_ROBIN      = BITFIELD64_BIT(37),
++   TU_DEBUG_RPLOG                    = BITFIELD64_BIT(38),
++   TU_DEBUG_RPNOTE                   = BITFIELD64_BIT(39),
++   TU_DEBUG_RESOLVE_CNTL             = BITFIELD64_BIT(40),
++   TU_DEBUG_RESOLVE_DIM              = BITFIELD64_BIT(41),
++   TU_DEBUG_FOVEAT0                  = BITFIELD64_BIT(42),
++   TU_DEBUG_REWINDOW                 = BITFIELD64_BIT(43),
++   TU_DEBUG_STORE_SYNC               = BITFIELD64_BIT(44),
++   TU_DEBUG_PLAIN_STORE              = BITFIELD64_BIT(45),
++   TU_DEBUG_RESOLVE_FULL             = BITFIELD64_BIT(46),
+ };
+ 
+ struct tu_env {

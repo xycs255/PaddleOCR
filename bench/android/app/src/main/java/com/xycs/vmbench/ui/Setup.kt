@@ -34,6 +34,17 @@ object Setup {
   /** 没做完的那台的名字 */
   val pendingName: String get() = plan?.let { runCatching { JSONObject(it).getString("name") }.getOrNull() } ?: ""
 
+  /** 这次要建的（或者刚建好的）那台用哪个系统；说不准时当成原版 */
+  private fun system(): String {
+    vmId?.let { store.find(it) }?.let { return it.system }
+    val o = plan?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return VmConfig.STOCK
+    val from = o.optString("cloneFrom")
+    return if (from.isNotEmpty()) store.find(from)?.system ?: VmConfig.STOCK else o.optString("system", VmConfig.STOCK)
+  }
+
+  /** 系统齐了，可以建了：自带 vendor 的（官方模拟器镜像）不用等 Android 14 原版 */
+  fun ready(): Boolean = store.image.ready() || !downloadOnly && !store.needsStock(system())
+
   /** 只下载的那一次下好了没有 */
   fun downloadDone(): Boolean = engine.dlOkSeq != okSeq
 

@@ -190,16 +190,35 @@ public final class VmStore {
     return s.ready() ? s : null;
   }
 
+  /** 开机要不要 Android 14 原版：GSI 用它的 vendor；自带 vendor 的模拟器镜像不用。系统已经删了的当成要 */
+  public boolean needsStock(String system) {
+    for (SystemImport s : gsis()) if (VmConfig.gsi(s.id()).equals(system)) return !s.ownVendor();
+    return true;
+  }
+
+  /** 这台的安卓是哪个 API 级别；只有自带 vendor 的老系统知道，别的是 0（按安卓 14 以上待它） */
+  int apiOf(VmConfig c) {
+    SystemImport s = gsiOf(c);
+    return s == null ? 0 : s.api();
+  }
+
   /** 这台用的导入系统的说明（INFO）；系统删掉以后也读得到。原版或者没有记录是 "" */
   String infoOf(VmConfig c) {
     String id = c.gsiId();
     return id == null || id.isEmpty() || id.contains("/") ? "" : new SystemImport(new File(gsiRoot, id)).info();
   }
 
-  /** 删导入的系统：说明（INFO）留着，重新导入同一个时靠它把原来用它的虚拟手机接回来 */
+  /**
+   * 删导入的系统：说明（INFO）留着，重新导入同一个时靠它把原来用它的虚拟手机接回来。
+   * 先删 system.img，最后删 API：中途被杀也不会留下「有 system、没有 API」的目录，那样会被当成普通 GSI，配着安卓 14 的 vendor 去开。
+   */
   void deleteGsi(String id) {
-    File[] fs = new File(gsiRoot, id).listFiles();
-    if (fs != null) for (File f : fs) if (!f.getName().equals("INFO")) deleteTree(f);
+    File d = new File(gsiRoot, id), sys = new File(d, "system.img"), api = new File(d, "API");
+    sys.delete();
+    if (sys.exists()) return;  // 删不掉就都留着
+    File[] fs = d.listFiles();
+    if (fs != null) for (File f : fs) if (!f.getName().equals("INFO") && !f.equals(api)) deleteTree(f);
+    api.delete();
   }
 
   /** 系统删掉又重新导入（编号变了）的：认出是同一个就指过去，/data 不动 */
@@ -290,8 +309,12 @@ public final class VmStore {
     File[] ds = root.listFiles((d, n) -> n.startsWith(NEW) || n.startsWith(DEL));
     if (ds != null) for (File d : ds) deleteTree(d);
     // 导入系统做到一半的：INFO 最后才写，没有它就是没做完（只剩 INFO 的是删掉的系统，要留）
+    // 有 INFO、没有 system.img 的是 deleteGsi 删到一半：列表里已经看不到它，剩下的分区（几百 MB）不在这里接着删就再也删不掉
     File[] gs = gsiRoot.listFiles();
-    if (gs != null) for (File d : gs) if (!new File(d, "INFO").exists()) deleteTree(d);
+    if (gs != null)
+      for (File d : gs)
+        if (!new File(d, "INFO").exists()) deleteTree(d);
+        else if (!new File(d, "system.img").exists()) deleteGsi(d.getName());
     for (VmConfig c : list()) SnapshotStore.recover(c);
   }
 
@@ -678,6 +701,6 @@ public final class VmStore {
 
   /** 系统镜像能不能开机 */
   public boolean systemReady(VmConfig c) {
-    return image.ready() && (!c.isGsi() || gsiOf(c) != null);
+    return (image.ready() || !needsStock(c.system)) && (!c.isGsi() || gsiOf(c) != null);
   }
 }

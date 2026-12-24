@@ -285,18 +285,24 @@ public class GuestClipTest {
     dir.mkdirs();
     Files.write(new File(dir, "vmclip.jar").toPath(), "JAR".getBytes(StandardCharsets.UTF_8));
     Files.write(new File(base, "classpath").toPath(), "export BOOTCLASSPATH /apex/a.jar:/system/b.jar\nexport SYSTEMSERVERCLASSPATH /x.jar\n".getBytes(StandardCharsets.UTF_8));
+    // 安卓 10、11：没有上面那个文件，在 /init.environ.rc 里
+    File rc = new File(base, "init.environ.rc");
     File x = new File(bin, "app_process");
     Files.write(x.toPath(), "#!/bin/sh\necho \"$BOOTCLASSPATH|$CLASSPATH|$*|$(cat $CLASSPATH)\"\n".getBytes(StandardCharsets.UTF_8));
     x.setExecutable(true);
     String s = GuestClip.script("abc123").replace("/mnt/vmshare", base.getPath()).replace("/data/local/tmp", base.getPath())
-        .replace("/data/system/environ", base.getPath());
-    for (boolean env : new boolean[] {true, false}) {
-      if (!env) new File(base, "classpath").delete();
+        .replace("/data/system/environ", base.getPath()).replace("/init.environ.rc", rc.getPath());
+    for (int i = 0; i < 3; i++) {
+      boolean env = i < 2;
+      if (i == 1) {
+        assertTrue(new File(base, "classpath").delete());
+        Files.write(rc.toPath(), "on early-init\n    export ANDROID_ROOT /system\n    export BOOTCLASSPATH /apex/a.jar:/system/b.jar\n".getBytes(StandardCharsets.UTF_8));
+      }
+      if (i == 2) assertTrue(rc.delete());
       ProcessBuilder pb = new ProcessBuilder("sh", "-c", new String(s.getBytes(StandardCharsets.ISO_8859_1), StandardCharsets.UTF_8));
       pb.environment().put("PATH", bin.getPath() + ":" + System.getenv("PATH"));
       pb.environment().remove("BOOTCLASSPATH");
-      int rc = pb.start().waitFor();
-      assertEquals(env ? 0 : 1, rc);
+      assertEquals(env ? 0 : 1, pb.start().waitFor());
     }
     File log = new File(dir, "log");
     until("起来了", () -> log.length() > 0);

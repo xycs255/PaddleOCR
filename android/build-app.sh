@@ -59,6 +59,8 @@ install -m 0755 "$HERE/.work/turnip/gpu-hello" "$APP/jniLibs/arm64-v8a/libgpuhel
 
 R="$HERE/.work/vinitroot-bionic"; rm -rf "$R" && mkdir -p "$R"
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -s -o "$R/vinit" "$HERE/vinit/vinit.c"
+# 安卓 10 的内部存储（见 vinit/sdcard.c）
+"$NB/aarch64-linux-android30-clang" -static -O2 -Wall -Wextra -s -o "$R/sdcard-fuse" "$HERE/vinit/sdcard.c"
 # GPU 转发自检（见 gpu/kgslpt-selftest.c）：vinit 在 vm.gpu.selftest=1|only 时起它
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -s -I"$HERE/../bench/native" -o "$R/kgslpt-selftest" "$HERE/gpu/kgslpt-selftest.c"
 # 同址模式整程序测试用的小程序（cohost_test 的 C1.9a / C1.10 段，启动参数 cohost_exec=2 时才运行）。

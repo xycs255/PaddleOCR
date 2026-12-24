@@ -61,6 +61,15 @@ public class MainTest {
     assertTrue(g.calls.toString(), g.calls.contains("getPrimaryClip 2000 com.android.shell"));
   }
 
+  /** 安卓 10 到 12L 的系统界面没有后台读的权限：用 shell */
+  @Test public void olderSystemsReadAsShell() throws Exception {
+    Main.sdk = 32;
+    g.copy(text("x"));
+    g.settle();
+    assertEquals("s1 1 -\nx", Main.read("g2h", 1000));
+    assertTrue(g.calls.toString(), g.calls.contains("getPrimaryClip 2000 com.android.shell") && !g.calls.toString().contains(FakeGuest.SYSTEMUI + " "));
+  }
+
   @Test public void sensitiveFlagIsKeptBothWays() throws Exception {
     Main.handle("s1 1 c s\npw");
     assertTrue(g.clip.getDescription().getExtras().getBoolean(Main.SENSITIVE));

@@ -26,6 +26,9 @@ import java.util.zip.ZipInputStream;
  * 一个通用的 system 配各家设备自己的 vendor）。GSI 的 system 里已经包含 product 和 system_ext
  * （根目录下 /product → /system/product 的链接），所以不再挂这两个盘。
  *
+ * <p>另一种是下载的官方模拟器镜像（安卓 10 到 13，{@link #importImage}）：system 和它自己的 vendor 都从同一个包里来，
+ * 有 product、system_ext 的也在，只有内核用 App 的，和 Android 14 原版没有关系。
+ *
  * <p>认得的格式（可以套着来，比如 zip 里的 system.img.xz）：zip / tar / 7z（取 system.img）、gzip、xz、
  * lz4、bzip2、安卓稀疏镜像（img2simg 的格式），最里面要是 ext4 / erofs / f2fs 文件系统。全零的 4 KB 块不写，
  * 输出是稀疏文件，实际占用接近镜像里的数据量。
@@ -56,6 +59,38 @@ final class SystemImport {
     return new File(dir, "userdata.img");
   }
 
+  File part(String name) {
+    return new File(dir, name + ".img");
+  }
+
+  /** 整套的模拟器镜像才有：安卓的 API 级别。删掉系统后只剩 INFO，那时也没有它 */
+  private File apiFile() {
+    return new File(dir, "API");
+  }
+
+  /** 自带 vendor（官方模拟器镜像），开机用不着 Android 14 原版 */
+  boolean ownVendor() {
+    return apiFile().exists();
+  }
+
+  /** 自带 vendor 的系统是哪个 API 级别；手动导入的、GSI 不知道，是 0 */
+  int api() {
+    try (FileInputStream in = new FileInputStream(apiFile())) {
+      byte[] b = new byte[8];
+      int n = in.read(b);
+      return Integer.parseInt(new String(b, 0, Math.max(n, 0), StandardCharsets.UTF_8).trim());
+    } catch (IOException | NumberFormatException e) {
+      return 0;
+    }
+  }
+
+  /** 自带的分区，按挂盘的顺序；GSI 只有 system */
+  List<String> parts() {
+    List<String> l = new ArrayList<>();
+    for (String p : AndroidImage.PARTS) if (part(p).exists()) l.add(p);
+    return l;
+  }
+
   /** 导入的编号（目录名，g1、g2……） */
   String id() {
     return dir.getName();
@@ -80,7 +115,7 @@ final class SystemImport {
   }
 
   boolean ready() {
-    return system().exists() && new File(dir, "INFO").exists();
+    return system().exists() && new File(dir, "INFO").exists() && (!ownVendor() || part("vendor").exists());
   }
 
   /** 导入时记下的说明：原文件名、文件系统、大小 */
@@ -133,12 +168,38 @@ final class SystemImport {
     File[] old = dir.listFiles();
     if (old != null) for (File f : old) if (!f.equals(tmp)) f.delete();
     if (!tmp.renameTo(system())) throw new IOException("改不了名 " + tmp);
-    String line = String.format(Locale.ROOT, "%s（%s，%.0f MB%s）", name, fs, system().length() / 1048576.0,
-        origin.isEmpty() ? "" : "，" + origin);
-    try (FileOutputStream o = new FileOutputStream(new File(dir, "INFO"))) {
-      o.write(line.getBytes(StandardCharsets.UTF_8));
-    }
+    String line = line(name, fs, system().length());
+    write(new File(dir, "INFO"), line);
     return line;
+  }
+
+  /**
+   * 官方模拟器镜像的 zip：按 {@link AndroidImage#unpack} 拆成 system、vendor 等几个分区，都放在这个目录里。
+   * dir 必须是新的空位置。返回写进 INFO 的那一行。
+   */
+  String importImage(File zip, String name, int api, Progress pr) throws IOException {
+    if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("建不了目录 " + dir);
+    List<String> got = AndroidImage.unpack(zip, dir, new Downloader(() -> cancel), (w, d, t) -> pr.step("导入系统镜像", d, t));
+    if (!got.contains("system") || !got.contains("vendor")) throw new IOException("镜像里缺 system 或 vendor 分区（有：" + String.join("、", got) + "）");
+    String fs = checkFs(system());
+    checkFs(part("vendor"));
+    long size = 0;
+    for (String p : parts()) size += part(p).length();
+    write(apiFile(), "" + api);
+    String line = line(name, fs, size);
+    write(new File(dir, "INFO"), line);  // 最后写：有它才算导入完
+    return line;
+  }
+
+  private String line(String name, String fs, long size) {
+    return String.format(Locale.ROOT, "%s（%s，%.0f MB%s）", name, fs, size / 1048576.0, origin.isEmpty() ? "" : "，" + origin);
+  }
+
+  private static void write(File f, String s) throws IOException {
+    try (FileOutputStream o = new FileOutputStream(f)) {
+      o.write(s.getBytes(StandardCharsets.UTF_8));
+      o.getFD().sync();
+    }
   }
 
   // ---- 按文件头一层层拆 ----

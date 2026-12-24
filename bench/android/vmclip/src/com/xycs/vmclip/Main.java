@@ -38,7 +38,7 @@ import java.nio.charset.StandardCharsets;
 public final class Main {
   /** 一次最多传这么多字：再多会碰到 binder 一次 1 MB 的上限 */
   static final int MAX = 128 * 1024;
-  /** 读用它：有后台读剪贴板的权限，而且读了不弹「已粘贴」提示 */
+  /** 读用它：有后台读剪贴板的权限，而且读了不弹「已粘贴」提示。安卓 13 起才有这个权限，见 {@link #reader} */
   static final String READER = "com.android.systemui";
   /** 写用它：来源是 shell 并带着下面那个 extra 时，系统界面不弹左下角的剪贴板预览 */
   static final String SHELL = "com.android.shell";
@@ -53,6 +53,7 @@ public final class Main {
     void set(int uid) throws Exception;
   }
 
+  static int sdk = Build.VERSION.SDK_INT;
   static Euid euid = android.system.Os::seteuid;
   static File packages = new File("/data/system/packages.list");
 
@@ -114,7 +115,7 @@ public final class Main {
       if (b == null) return false;
       clip = Class.forName("android.content.IClipboard$Stub").getMethod("asInterface", IBinder.class).invoke(null, b);
       Object l = Class.forName(LISTENER + "$Stub").getMethod("asInterface", IBinder.class).invoke(null, new Listener());
-      int uid = uidOf(READER);
+      int uid = reader();
       if (uid > 0) call(uid, "addPrimaryClipChangedListener", l, READER);
       else call(SHELL_UID, "addPrimaryClipChangedListener", l, SHELL);
       binder = b;
@@ -235,7 +236,7 @@ public final class Main {
 
   private static ClipData get() throws Exception {
     Exception first = null;
-    int uid = uidOf(READER);
+    int uid = reader();
     if (uid > 0) {
       try {
         return (ClipData) call(uid, "getPrimaryClip", null, READER);
@@ -248,6 +249,11 @@ public final class Main {
     } catch (Exception e) {
       throw first != null ? first : e;
     }
+  }
+
+  /** 用系统界面的身份读时它的 uid；0 = 用 shell。安卓 10 到 12L 的系统界面没有后台读的权限，读到的只会是空的，也不报错 */
+  static int reader() {
+    return sdk < 33 ? 0 : uidOf(READER);
   }
 
   /** 包的 uid，从系统的 packages.list 查（「包名 uid …」一行一个）；没有返回 0 */

@@ -98,6 +98,10 @@ private fun cohostPinned() = RunMode.policy(engine.extraArgs().split(" ")) != nu
 /** 打开直通：先说清楚风险；不是快速模式就一起换，说明白那是对所有虚拟手机的。last = 最近一次测试，这个版本测过没过就放在最前面 */
 internal fun gpuPassOn(c: VmConfig, last: GpuCheck.Report? = null) {
   val e = engine
+  if (store.apiOf(c) > 0) {
+    AppState.alert("这台用不了 GPU 直通", GpuPass.OLD_SYSTEM + "。继续用兼容图形就好。")
+    return
+  }
   val cohost = RunMode.wantsCohostAll(e.runMode(), e.extraArgs().split(" "))
   if (!cohost && cohostPinned()) {
     AppState.alert("要先改附加内核参数", "GPU 直通只能在同址模式下用，但「附加内核参数」里写了别的 cohost=。到「设置 → 开发者选项」里把它去掉再来。")

@@ -505,6 +505,21 @@ diff -ruN a/include/util.h b/include/util.h
  
  // https://elixir.bootlin.com/musl/v1.2.6/source/src/internal/syscall.h#L45
  #define ksyscall_0(name) __ksyscall(name, 0, 0, 0, 0, 0, 0)
+diff -ruN a/manager/pkg_observer.c b/manager/pkg_observer.c
+--- a/manager/pkg_observer.c
++++ b/manager/pkg_observer.c
+@@ -109,6 +109,11 @@
+         wd->inode = NULL;
+         return ret;
+     }
++    // 标记自己会拿住 inode，卸载时由 fsnotify 放掉；这里一直拿着路径，/data 到关机都卸不掉（EBUSY）
++    iput(wd->inode);
++    wd->inode = NULL;
++    path_put(&wd->kpath);
++    memset(&wd->kpath, 0, sizeof(wd->kpath));
+     pr_info("watching %s\n", wd->path);
+     return 0;
+ }
 diff -ruN a/runtime/ksud_integration.c b/runtime/ksud_integration.c
 --- a/runtime/ksud_integration.c
 +++ b/runtime/ksud_integration.c

@@ -321,6 +321,14 @@ public class SelfCheckTest {
     assertEquals(java.util.Arrays.asList("back"), h.did);
   }
 
+  /** 老安卓的窗口信息里没有方向，从屏幕信息里认 */
+  @Test public void rotationOnOlderSystems() throws Exception {
+    k.fake("dumpsys", "case \"$1\" in power) echo mWakefulness=Awake;; connectivity) echo 'NetworkAgentInfo{ VALIDATED';; window) echo mCurrentRotation;;\n"
+        + "display) echo \"    mBaseDisplayInfo=DisplayInfo{x, rotation 3, density 420}\"; echo \"    mOverrideDisplayInfo=DisplayInfo{x, displayId 0, real 1080 x 2400, "
+        + "rotation $(($(cat " + k.base + "/rot 2>/dev/null || echo 0) / 90)), density 420 (420.0 x 420.0) dpi}\";; esac");
+    only(sc.run("127"), "rotate", SelfCheck.OK, "转成横屏（90°）又转回来了");
+  }
+
   @Test public void brokenChannelAndRebootSkipTheRest() throws Exception {
     k.dead = true;
     h.sh.startTimeoutMs = 300;

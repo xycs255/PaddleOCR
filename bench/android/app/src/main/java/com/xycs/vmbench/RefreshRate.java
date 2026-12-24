@@ -216,8 +216,8 @@ final class RefreshRate {
 
   // ---- 给人看的 ----
 
-  /** 虚拟机能不能边开边换 */
-  static final int LIVE = 0, REBOOT = 1, FIXED = 2, OLD = 3;
+  /** 虚拟机能不能边开边换；GUEST = 安卓 10 到 13，合成服务是老的，固定 60 */
+  static final int LIVE = 0, REBOOT = 1, FIXED = 2, OLD = 3, GUEST = 4;
 
   /** 界面和摘要用的一份快照 */
   static final class View {
@@ -245,6 +245,7 @@ final class RefreshRate {
   static String text(View v) {
     if (v.guest == 0) {
       if (v.how == OLD) return "这个安装包里的图形渲染器太旧，只有 60 Hz";
+      if (v.how == GUEST) return "这个系统只有 60 Hz，这里选的不起作用（安卓 14 以上才能换）";
       if (v.how == FIXED) return "附加内核参数里写死了刷新率，这里选的不起作用";
       if (v.choices.length < 2) return "手机现在只有 60 Hz";
       return "开机先用 60 Hz，到桌面、看着画面时再切。刷新率越高越费电";
@@ -252,6 +253,7 @@ final class RefreshRate {
     String now = "虚拟机现在 " + v.guest + " Hz";
     if (v.how == FIXED) return now + "，是附加内核参数里写死的，这里选的不起作用";
     if (v.how == OLD) return now + "；这个安装包里的图形渲染器太旧，换不了";
+    if (v.how == GUEST) return now + "；这个系统换不了（安卓 14 以上才能换）";
     if (v.how == REBOOT) return now + (v.want != v.guest ? "；这个系统不能边开边换，重启虚拟机后生效" : "；这个系统要重启虚拟机才能换");
     if (!v.booted) return "开机先用 60 Hz，到桌面后再切";
     if (v.problem != null) return now + "；没换成：" + v.problem;
@@ -268,7 +270,7 @@ final class RefreshRate {
     StringBuilder b = new StringBuilder("==屏幕刷新率==\n设置 ").append(v.setting == 0 ? "自动" : v.setting + "").append("，想要 ").append(v.want)
         .append("，手机给 ").append(v.granted > 0 ? String.format(Locale.ROOT, "%.2f", v.granted) : "?").append(v.visible ? "" : "（画面不在前台）")
         .append("，虚拟机 ").append(v.guest == 0 ? "没开着" : v.guest + "").append("；模式表 ").append(join(v.table)).append("，")
-        .append(v.how == LIVE ? v.table.length < 2 ? "手机只有一种，没打 hwc3 补丁" : v.patched == null ? "没看到 hwc3 补丁的结果" : "hwc3 补丁已打上" : v.how == REBOOT ? "hwc3 没打补丁（重启才能换）" : v.how == FIXED ? "附加内核参数写死" : "渲染器太旧")
+        .append(v.how == LIVE ? v.table.length < 2 ? "手机只有一种，没打 hwc3 补丁" : v.patched == null ? "没看到 hwc3 补丁的结果" : "hwc3 补丁已打上" : v.how == REBOOT ? "hwc3 没打补丁（重启才能换）" : v.how == FIXED ? "附加内核参数写死" : v.how == GUEST ? "系统太老，固定 60" : "渲染器太旧")
         .append("，切过 ").append(v.switches).append(" 次");
     if (v.problem != null) b.append("；没换成：").append(v.problem);
     return b.append('\n').toString();

@@ -68,7 +68,8 @@ final class GpuPass {
     return b.toString();
   }
 
-  static final String NO_COHOST = "没在用同址模式", NO_DRIVER = "这个安装包里没有直通用的驱动";
+  static final String NO_COHOST = "没在用同址模式", NO_DRIVER = "这个安装包里没有直通用的驱动",
+      OLD_SYSTEM = "这个系统用不了 GPU 直通（要安卓 14 以上的）";
 
   /** 选了直通、开机前就知道走不了的原因；null = 可以试 */
   static String blocked(boolean cohostAll, boolean driver, String failure) {

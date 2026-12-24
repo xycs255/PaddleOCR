@@ -27,7 +27,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import java.util.Locale
 
-// 下载系统：官方 GSI 的清单（GsiCatalog）→ 一份的说明页（能不能开机、条款、大小）→ 下载 + 导入（GsiDownloads）→ 「用它新建虚拟手机」。
+// 下载系统：官方 GSI、老安卓的官方模拟器镜像和第三方的清单（GsiCatalog）→ 一份的说明页（能不能开机、条款、大小）→ 下载 + 导入（GsiDownloads）→ 「用它新建虚拟手机」。
 // 入口：系统库、导入 GSI 页、新建页、首页（有下载时）。
 
 private val gsi: GsiDownloads get() = engine.gsi
@@ -76,7 +76,7 @@ private fun CatalogList() {
   val newest = google.distinctBy { it.android }
   val third = shown.filter { !it.google() }
   Column(Modifier.fillMaxWidth()) {
-    Callout("只换 system，底层（vendor）和内核还用 App 自带的，所以不是每个版本都开得了机，每一份都写明了。", Tone.Accent, Ic.Info, CalloutStyle.NoteCard)
+    Callout("GSI 只换 system，底层（vendor）和内核还用 App 自带的，所以不是每个版本都开得了机，每一份都写明了。", Tone.Accent, Ic.Info, CalloutStyle.NoteCard)
     Box(Modifier.padding(start = Dim.Gutter, end = Dim.Gutter, top = 14.dp)) {
       SegTabs(listOf("不带谷歌套件", "带谷歌套件"), if (GsiListUi.gms) 1 else 0, { GsiListUi.gms = it == 1 })
     }
@@ -90,6 +90,15 @@ private fun CatalogList() {
       if (GsiListUi.older) "只看每个版本最新的" else "还有 $more 个更早的构建", { GsiListUi.older = !GsiListUi.older }, size = 13,
       modifier = Modifier.padding(start = Dim.Gutter),
     )
+    if (!GsiListUi.gms) {
+      SectionTitle("Google 官方模拟器镜像")
+      T(
+        "安卓 10 到 13 用这个：它们的 GSI 配不上 App 的底层，这里的自带底层，也不用先下载 Android 14 原版。", 12, p.text2, lineHeight = 18,
+        modifier = Modifier.padding(start = Dim.TextGutter, end = Dim.TextGutter, bottom = 10.dp),
+      )
+      val images = catalog().images
+      ListGroup { images.forEachIndexed { i, x -> EntryRow(x, i < images.lastIndex) } }
+    }
     SectionTitle("第三方类原生")
     if (third.isEmpty()) {
       T("只收了不带谷歌套件的。", 13, p.text2, modifier = Modifier.padding(horizontal = Dim.TextGutter))
@@ -112,7 +121,7 @@ private fun EntryRow(x: GsiCatalog.Entry, divider: Boolean) {
   val here = remember(x.id, gsi.doneId, engine.importingSys) { gsi.installed(x) != null }
   ListRow(
     x.name,
-    (if (x.google()) "" else "Android ${x.android} · ") + x.date + if (here) " · 已下载" else " · ${VmStore.sizeText(x.size)}",
+    (if (x.google() || x.image()) "" else "Android ${x.android} · ") + x.date + if (here) " · 已下载" else " · ${VmStore.sizeText(x.size)}",
     trailing = { Badge(bootLabel(x.boot), bootTone(x.boot)) },
     chevron = true, divider = divider, onClick = { AppState.go(Route.SystemInfo(x.id)) },
   )
@@ -201,7 +210,7 @@ internal fun startGsi(x: GsiCatalog.Entry) {
   val again = old?.id == x.id
   val left = x.size - if (again) gsi.done else 0
   val warn = listOfNotNull(
-    if (x.boot == GsiCatalog.Boot.NO && !again) x.why + "可以先下下来留着。" else null,
+    if (x.boot == GsiCatalog.Boot.NO && !again) x.why + (catalog().instead(x)?.let { "想用安卓 ${x.android} 就下载「${it.name}」。" } ?: "可以先下下来留着。") else null,
     if (left > 0 && !onWifi()) "没连 Wi‑Fi，会用掉约 ${VmStore.sizeText(left)} 流量。" else null,
     if (old != null && !again) "「${old.title()}」下到一半（${VmStore.sizeText(gsi.done)}），一次只能留一份，会删掉它。" else null,
   )
@@ -236,7 +245,7 @@ private fun InfoHead(x: GsiCatalog.Entry) {
   Column(Modifier.fillMaxWidth()) {
     AppCard(modifier = Modifier.padding(top = 4.dp)) {
       Row(verticalAlignment = Alignment.CenterVertically) {
-        IconTile(Ic.Database, if (x.google()) Tone.Accent else Tone.Neutral, 48.dp, 15.dp)
+        IconTile(Ic.Database, if (x.google() || x.image()) Tone.Accent else Tone.Neutral, 48.dp, 15.dp)
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
           T(x.title(), 17, p.text, FontWeight.SemiBold, lineHeight = 23)
@@ -249,7 +258,13 @@ private fun InfoHead(x: GsiCatalog.Entry) {
       bootLabel(x.boot) + "。" + x.why, bootTone(x.boot), if (x.boot == GsiCatalog.Boot.OK) Ic.Check else Ic.Warn, CalloutStyle.Box,
       modifier = Modifier.padding(top = 10.dp),
     )
-    if (!store.image.ready()) Callout(
+    catalog().instead(x)?.let {
+      Callout(
+        "想用安卓 ${x.android}，下载「${it.name}」：底层是它自己的，不受这个限制（也还没在手机上试过）。", Tone.Accent, Ic.Info, CalloutStyle.NoteCard,
+        action = "去看看" to { AppState.go(Route.SystemInfo(it.id)) }, modifier = Modifier.padding(top = 10.dp),
+      )
+    }
+    if (!store.image.ready() && !x.image()) Callout(
       "开机还要用 Android 14 原版里的底层文件，新建虚拟手机时会一起下载（${AndroidImage.ZIP_SIZE / 1000000} MB）。", Tone.Accent, Ic.Info, CalloutStyle.NoteCard,
       modifier = Modifier.padding(top = 10.dp),
     )
@@ -294,7 +309,8 @@ private fun PublisherCard(x: GsiCatalog.Entry) {
     SectionLabel("谁发布的")
     AppCard(padding = PaddingValues(top = 16.dp, bottom = 4.dp), radius = Dim.R24) {
       T(
-        "这个系统由 ${x.source.name} 项目自己发布，不是 Google 的，也不是我们做的。App 直接从项目给的地址下载。",
+        if (x.image()) "Google 随 Android SDK 发布的，许可是 Android SDK 的那份，和 App 用的 Android 14 原版一样。App 直接从 Google 的地址下载。"
+        else "这个系统由 ${x.source.name} 项目自己发布，不是 Google 的，也不是我们做的。App 直接从项目给的地址下载。",
         13, p.text2, lineHeight = 20, modifier = Modifier.padding(horizontal = 18.dp),
       )
       LinkButton(x.source.site.removePrefix("https://").trimEnd('/'), { AppState.host.openUrl(x.source.site) }, Ic.ExternalLink, size = 13, modifier = Modifier.padding(horizontal = 6.dp))
@@ -363,7 +379,7 @@ internal fun DownloadSystemCard(modifier: Modifier = Modifier) {
         Badge("Beta")
       }
       T(
-        if (g.entry != null) "${g.name()}：${gsiText()}" else "Google 官方 GSI（Android 10 到 17）和第三方类原生", 12, p.text2, lineHeight = 17,
+        if (g.entry != null) "${g.name()}：${gsiText()}" else "Google 官方的（Android 10 到 17）和第三方类原生", 12, p.text2, lineHeight = 17,
         modifier = Modifier.padding(top = 2.dp),
       )
     }

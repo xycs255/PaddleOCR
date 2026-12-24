@@ -380,6 +380,7 @@ final class GuestRefresh {
     int from;
     synchronized (this) {
       if (how == RefreshRate.OLD) return new Object[] {SelfCheck.SKIP, "这个安装包里的图形渲染器太旧，换不了"};
+      if (how == RefreshRate.GUEST) return new Object[] {SelfCheck.SKIP, "这个系统只有 60 Hz（安卓 14 以上才能换）"};
       if (how == RefreshRate.FIXED) return new Object[] {SelfCheck.SKIP, "附加内核参数里写死了 " + hz() + " Hz"};
       if (table.length < 2) return new Object[] {SelfCheck.SKIP, "手机只有 60 Hz，不用换"};
       if (how == RefreshRate.REBOOT) return new Object[] {SelfCheck.WARN, "这个系统不能边开边换（合成服务没打上补丁），要重启虚拟机才能换；现在 " + hz() + " Hz"};

@@ -2,7 +2,7 @@
 //  - 当「驱动」：导出安卓的 HAL 模块 HMI（用 Mesa 带的安卓头，顺便核对 gpu-hello 自己写的那份布局），转给真的 lavapipe；
 //    lavapipe 在这里没有 sync fd，用 eventfd 补一层：导出时先等干完，所以拿到的 fd 恒已信号。
 //  - LD_PRELOAD：假的 /dev/vmbuf（memfd 当 dma-buf，宿主侧 CRC 用 zlib 的算法重新写一遍）、DMA_BUF_IOCTL_SYNC、SYNC_IOC_MERGE。
-// 环境变量 GH_FAKE = 要注入的错误名（一次一个），用来看 gpu-hello 会不会真的报 FAIL。
+// 环境变量 GH_FAKE = 要注入的错误名（可以几个，逗号隔开），用来看 gpu-hello 会不会真的报 FAIL。
 
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -16,7 +16,9 @@
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 #include <linux/dma-buf.h>
 #include <linux/sync_file.h>
@@ -30,7 +32,11 @@
 static int fault(const char *n)
 {
 	const char *e = getenv("GH_FAKE");
-	return e && !strcmp(e, n);
+	const size_t k = strlen(n);
+	for (const char *p = e; p && (p = strstr(p, n)); p += k)
+		if ((p == e || p[-1] == ',') && (!p[k] || p[k] == ','))
+			return 1;
+	return 0;
 }
 
 /* ---- Vulkan 一侧 ---- */
@@ -126,10 +132,69 @@ static VkResult VKAPI_CALL f_ImportFenceFdKHR(VkDevice d, const VkImportFenceFdI
 		close(i->fd);
 	return NEXT(QueueSubmit)(queue, 0, NULL, i->fence);
 }
+/* 分块渲染画错地方：第 2、5、8… 条 32 像素宽的显示左边 3 条的内容；608 行往下的内容整个高了 1216 行。
+   strips = 恒有；gmemstrips = 只在 TU_DEBUG 里有 gmem 时有，并且自称 Turnip。只动线性图 */
+static VkImage lin;
+static VkDeviceMemory lin_mem;
+static uint32_t *lin_px, lin_w, lin_h;
+static int tu(const char *w) { return strstr(getenv("TU_DEBUG") ? getenv("TU_DEBUG") : "", w) != NULL; }
+/* 最近开始的渲染通道是什么样的。th = 一块多高：A830 上带深度模板分三块、四倍采样分五块（照驱动的算法算的，没在手机上看过） */
+static struct pass { VkRenderPass rp; VkAttachmentLoadOp load; VkAttachmentStoreOp store; int stencil, ms; uint32_t th; } passes[32], *now;
+/* 手机照片上的样子：每一块都写回到第 0 行，最后一块盖在上面，第一块以下的内存没人写；32 像素一条按第 0 行的分片次序打乱。
+   store0 = 恒有；row0 = 同上，但竖条不乱；dcstore0 = 只在颜色的 loadOp 是 DONT_CARE 时；binsstore0 = 只在分三块以上时；
+   texstore0 = 只有离屏的（不是线性的）图这样；fullstore0 = 平时好的，TU_DEBUG 里有 resolvefull 才坏；
+   mixstore0 = 只在又带模板、loadOp 又是 DONT_CARE 时（对照表里只有 mixed）；
+   latestore0 = 对照表开跑 GH_LATE_MS 毫秒以后才坏，不管哪一格。每格是另外的进程，开跑的时刻记在 GH_LATE 这个文件的修改时间里。
+   GH_FIX = TU_DEBUG 里有这个词就好了；GH_CURE = 再加一个文件名：好过一次就一直好（寄存器里留着的值改掉了）；
+   GH_SLOW = 每次等画完都再慢这么多毫秒 */
+static int late(void)
+{
+	const char *f = getenv("GH_LATE"), *ms = getenv("GH_LATE_MS");
+	struct stat st;
+	struct timespec t;
+	if (!f || !ms || !tu("rplog"))
+		return 0;
+	if (stat(f, &st)) {
+		close((int)syscall(SYS_openat, AT_FDCWD, f, O_CREAT | O_CLOEXEC, 0600));
+		return 0;
+	}
+	clock_gettime(CLOCK_REALTIME, &t);
+	return (t.tv_sec - st.st_mtim.tv_sec) * 1000 + (t.tv_nsec - st.st_mtim.tv_nsec) / 1000000 >= atoi(ms);
+}
+static int store0(int tex)
+{
+	const char *fix = getenv("GH_FIX"), *cure = getenv("GH_CURE");
+	if (!tu("gmem"))
+		return 0;
+	if (fix && tu(fix)) {
+		if (cure)
+			close((int)syscall(SYS_openat, AT_FDCWD, cure, O_CREAT | O_CLOEXEC, 0600));
+		return 0;
+	}
+	if (cure && !access(cure, F_OK))
+		return 0;
+	return fault("store0") || fault("row0") || (tex && fault("texstore0")) || (fault("dcstore0") && now && now->load == VK_ATTACHMENT_LOAD_OP_DONT_CARE) ||
+	       (fault("mixstore0") && now && now->stencil && now->load == VK_ATTACHMENT_LOAD_OP_DONT_CARE) || (fault("latestore0") && late()) ||
+	       (fault("binsstore0") && now && now->th < 1216) || (fault("fullstore0") && tu("resolvefull"));
+}
+static int strips(void) { return fault("strips") || (fault("gmemstrips") && tu("gmem")) || store0(0); }
+/* 离屏的图抄进了哪个缓冲：不是线性的，改不了它的内存，改抄出来的那份 */
+static struct { VkBuffer b; VkDeviceMemory m; uint32_t *p; } bufs[64];
+static unsigned nbufs;
+static uint32_t *grab, grab_w, grab_h;
+/* 第一次画之前内存里的样子（没人写的地方就还是它） */
+static uint32_t *before;
 static VkResult VKAPI_CALL f_QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f)
 {
 	static int count;
 	count++;
+	if (lin_px && !before && tu("rplog")) {
+		VkSubresourceLayout l;
+		VkImageSubresource sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+		NEXT(GetImageSubresourceLayout)(dev, lin, &sr, &l);
+		before = malloc(l.rowPitch * lin_h);
+		memcpy(before, lin_px, l.rowPitch * lin_h);
+	}
 	if (fault("hang") && count == 7)
 		for (;;)
 			pause();
@@ -137,12 +202,38 @@ static VkResult VKAPI_CALL f_QueueSubmit(VkQueue q, uint32_t n, const VkSubmitIn
 		return VK_ERROR_DEVICE_LOST;
 	return NEXT(QueueSubmit)(q, n, s, f);
 }
-/* 分块渲染画错地方（照手机截图的样子）：第 2、5、8… 条 32 像素宽的显示左边 3 条的内容；608 行往下的内容整个高了 1216 行。
-   strips = 恒有；gmemstrips = 只在 TU_DEBUG 里有 gmem 时有，并且自称 Turnip。只动线性图 */
-static VkImage lin;
-static VkDeviceMemory lin_mem;
-static uint32_t *lin_px, lin_w, lin_h;
-static int strips(void) { return fault("strips") || (fault("gmemstrips") && strstr(getenv("TU_DEBUG") ? getenv("TU_DEBUG") : "", "gmem")); }
+static VkResult VKAPI_CALL f_CreateRenderPass(VkDevice d, const VkRenderPassCreateInfo *ci, const VkAllocationCallbacks *a, VkRenderPass *rp)
+{
+	VkResult r = NEXT(CreateRenderPass)(d, ci, a, rp);
+	const VkAttachmentReference *zs = ci->pSubpasses[0].pDepthStencilAttachment;
+	const int ms = ci->pAttachments[0].samples > 1;
+	for (unsigned i = 0; i < 32; i++)
+		if (!passes[i].rp) {
+			passes[i] = (struct pass){ *rp, ci->pAttachments[0].loadOp, ci->pAttachments[0].storeOp, zs != NULL, ms,
+						   ms ? 480 : zs && ci->pAttachments[zs->attachment].format == VK_FORMAT_D24_UNORM_S8_UINT ? 800 : 1216 };
+			break;
+		}
+	return r;
+}
+static void VKAPI_CALL f_CmdBeginRenderPass(VkCommandBuffer c, const VkRenderPassBeginInfo *bi, VkSubpassContents sc)
+{
+	const VkExtent2D e = bi->renderArea.extent;
+	for (unsigned i = 0; i < 32; i++)
+		if (passes[i].rp == bi->renderPass)
+			now = &passes[i];
+	if (tu("rplog"))
+		fprintf(stderr, "MESA: warning: rp mode=%s bins=1x%u tile=1152x%u layout=full fb=%ux%u area=0:0+%ux%u hwbin=0 sub=1 att=37x1lcs\n",
+			fault("nogmem") ? "sysmem" : "gmem", (e.height + now->th - 1) / now->th, now->th, e.width, e.height, e.width, e.height);
+	if (fault("stcrash") && tu("rplog") && now->stencil)
+		*(volatile int *)(uintptr_t)16 = 1;
+	NEXT(CmdBeginRenderPass)(c, bi, sc);
+}
+static void VKAPI_CALL f_CmdClearAttachments(VkCommandBuffer c, uint32_t n, const VkClearAttachment *a, uint32_t m, const VkClearRect *r)
+{
+	if (fault("mxcrash"))
+		*(volatile int *)(uintptr_t)16 = 1;
+	NEXT(CmdClearAttachments)(c, n, a, m, r);
+}
 static VkResult VKAPI_CALL f_CreateImage(VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *i)
 {
 	VkResult r = NEXT(CreateImage)(d, ci, a, i);
@@ -161,12 +252,30 @@ static VkResult VKAPI_CALL f_MapMemory(VkDevice d, VkDeviceMemory m, VkDeviceSiz
 	VkResult r = NEXT(MapMemory)(d, m, o, n, f, p);
 	if (lin_mem && m == lin_mem)
 		lin_px = *p;
+	for (unsigned i = 0; i < 64; i++)
+		if (bufs[i].m == m)
+			bufs[i].p = *p;
 	return r;
+}
+static VkResult VKAPI_CALL f_BindBufferMemory(VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSize o)
+{
+	bufs[nbufs % 64].b = b, bufs[nbufs % 64].p = NULL, bufs[nbufs++ % 64].m = m;
+	return NEXT(BindBufferMemory)(d, b, m, o);
+}
+static void VKAPI_CALL f_CmdCopyImageToBuffer(VkCommandBuffer c, VkImage i, VkImageLayout l, VkBuffer b, uint32_t n, const VkBufferImageCopy *r)
+{
+	for (unsigned k = 0; k < 64 && tu("rplog"); k++)
+		if (bufs[k].b == b)
+			grab = bufs[k].p, grab_w = r->imageExtent.width, grab_h = r->imageExtent.height;
+	NEXT(CmdCopyImageToBuffer)(c, i, l, b, n, r);
 }
 static void VKAPI_CALL f_DestroyImage(VkDevice d, VkImage i, const VkAllocationCallbacks *a)
 {
-	if (i == lin)
+	if (i == lin) {
 		lin = VK_NULL_HANDLE, lin_mem = VK_NULL_HANDLE, lin_px = NULL;
+		free(before);
+		before = NULL;
+	}
 	NEXT(DestroyImage)(d, i, a);
 }
 static void VKAPI_CALL f_GetPhysicalDeviceProperties2(VkPhysicalDevice p, VkPhysicalDeviceProperties2 *o)
@@ -176,6 +285,28 @@ static void VKAPI_CALL f_GetPhysicalDeviceProperties2(VkPhysicalDevice p, VkPhys
 		if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES && getenv("GH_TURNIP"))
 			((VkPhysicalDeviceDriverProperties *)x)->driverID = VK_DRIVER_ID_MESA_TURNIP;
 }
+/* 按 store0 的样子改一张图。was = 画之前的内容，NULL = 全 0。已经改过的（左上角不是自己的坐标）不再改 */
+static void misplace(uint32_t *px, size_t pitch, uint32_t w, uint32_t h, uint32_t th, const uint32_t *was)
+{
+	const size_t size = pitch * h * 4;
+	uint32_t *old;
+	if (px[0] & 0xFFFFFF)
+		return;
+	old = malloc(size);
+	memcpy(old, px, size);
+	for (size_t y = th; y < h; y++)
+		for (size_t x = 0; x < w; x++)
+			px[y * pitch + x] = was ? was[y * pitch + x] : 0;
+	for (size_t y0 = th; y0 < h; y0 += th)
+		for (size_t y = 0; y < th && y0 + y < h; y++)
+			for (size_t x = 0; x < w; x++) {
+				/* 片 = (x/32 + y/32) % 3，片里的列号不变 */
+				const size_t k = x / 32, from = fault("row0") ? k : k / 3 * 3 + (k % 3 + 3 - y0 / 32 % 3) % 3;
+				if (from * 32 + x % 32 < w)
+					px[y * pitch + x] = old[(y0 + y) * pitch + from * 32 + x % 32];
+			}
+	free(old);
+}
 static void spoil(void)
 {
 	VkImageSubresource sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
@@ -184,11 +315,17 @@ static void spoil(void)
 	size_t pitch;
 	NEXT(GetImageSubresourceLayout)(dev, lin, &sr, &l);
 	pitch = l.rowPitch / 4;
+	if (store0(0)) {
+		misplace(lin_px, pitch, lin_w, lin_h, now ? now->th : 1216, before);
+		return;
+	}
 	old = malloc(l.rowPitch * lin_h);
 	memcpy(old, lin_px, l.rowPitch * lin_h);
 	for (size_t y = 0; y < lin_h; y++)
 		for (size_t x = 0; x < lin_w; x++) {
 			size_t sx = x / 32 % 3 == 2 && x >= 96 ? x - 96 : x, sy = y >= 608 && y + 1216 < lin_h ? y + 1216 : y;
+			if (sx >= lin_w)
+				continue;
 			lin_px[y * pitch + x] = old[sy * pitch + sx];
 		}
 	free(old);
@@ -201,16 +338,39 @@ static VkResult VKAPI_CALL f_GetFenceStatus(VkDevice d, VkFence f)
 }
 static VkResult VKAPI_CALL f_WaitForFences(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t t)
 {
+	late(); /* 第一次等画完就记下开跑的时刻 */
+	if (getenv("GH_SLOW") && tu("rplog"))
+		usleep((useconds_t)atoi(getenv("GH_SLOW")) * 1000);
+	if (grab) {
+		VkResult r = NEXT(WaitForFences)(d, n, f, all, t);
+		if (store0(1))
+			misplace(grab, grab_w, grab_w, grab_h, 1216, NULL);
+		grab = NULL;
+		return r;
+	}
+	if (lin_px && fault("mxhang") && tu("rplog") && now && now->stencil)
+		for (;;)
+			pause();
+	if (fault("mxtimeout") && tu("rplog") && now && now->ms)
+		return VK_TIMEOUT;
+	/* 不写回的通道：分块内存里画的，内存看不出来 */
+	if (lin_px && tu("rplog") && !fault("nogmem") && now && now->store == VK_ATTACHMENT_STORE_OP_DONT_CARE && !now->ms) {
+		VkResult r = NEXT(WaitForFences)(d, n, f, all, t);
+		memset(lin_px, 0x5A, lin_w * 4 * lin_h);
+		return r;
+	}
 	if (fault("anytimeout") && !all)
 		return VK_TIMEOUT;
 	if (fault("earlywait") && t == UINT64_MAX)
 		return VK_SUCCESS; /* 谎报完成 */
 	if (lin_px && strips()) {
 		VkResult r = NEXT(WaitForFences)(d, n, f, all, t);
+		if (tu("rplog"))
+			NEXT(QueueWaitIdle)(queue); /* 几张图轮着提交时，别的可能还在画 */
 		spoil();
 		return r;
 	}
-	if (lin_px && fault("gmemhang") && strstr(getenv("TU_DEBUG") ? getenv("TU_DEBUG") : "", "gmem"))
+	if (lin_px && fault("gmemhang") && tu("gmem"))
 		for (;;)
 			pause();
 	return NEXT(WaitForFences)(d, n, f, all, t);
@@ -254,6 +414,7 @@ static PFN_vkVoidFunction hook(const char *n)
 	H(EnumerateDeviceExtensionProperties) H(GetPhysicalDeviceExternalSemaphoreProperties) H(CreateDevice) H(GetDeviceProcAddr) H(GetDeviceQueue)
 	H(CreateSemaphore) H(GetSemaphoreFdKHR) H(ImportSemaphoreFdKHR) H(GetFenceFdKHR) H(ImportFenceFdKHR) H(QueueSubmit) H(GetFenceStatus)
 	H(CreateImage) H(DestroyImage) H(BindImageMemory) H(MapMemory) H(GetPhysicalDeviceProperties2) H(WaitForFences) H(CmdClearColorImage) H(CmdPushConstants) H(CmdDispatch) H(AllocateMemory)
+	H(CreateRenderPass) H(CmdBeginRenderPass) H(CmdClearAttachments) H(BindBufferMemory) H(CmdCopyImageToBuffer)
 #undef H
 	return NULL;
 }

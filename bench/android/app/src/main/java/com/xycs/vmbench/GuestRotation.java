@@ -25,6 +25,11 @@ public final class GuestRotation {
     Object session();
 
     GuestShell.Res run(String script, long timeoutMs) throws IOException;
+
+    /** 安卓的 API 级别；0 = 不知道，按新的来 */
+    default int api() {
+      return 0;
+    }
   }
 
   /** 「这台横着」的记号，存盘；值是转之前的方式（free / lock），没有返回 null，写 null 是擦掉 */
@@ -43,6 +48,10 @@ public final class GuestRotation {
       + "cmd window fixed-to-user-rotation enabled && cmd window user-rotation lock 1 && exit 0\n"
       + "cmd window fixed-to-user-rotation default\nexit 1";
   private static final String TO_PORT = "cmd window user-rotation lock 0; r=$?; cmd window fixed-to-user-rotation default || r=1";
+  /** 安卓 10、11 的命令名不一样，也不能问现在是哪种方式（改看设置） */
+  private static final String OLD_FIX = "cmd window set-fix-to-user-rotation ", OLD_USER = "cmd window set-user-rotation ";
+  static final String OLD_TO_LAND = "[ \"$(settings get --user 0 system accelerometer_rotation)\" = 1 ] && echo free || echo lock\n"
+      + OLD_FIX + "enabled && " + OLD_USER + "lock 1 && exit 0\n" + OLD_FIX + "disabled\nexit 1";
   private static final long TIMEOUT_MS = 20_000;
 
   private final Guest guest;
@@ -64,6 +73,11 @@ public final class GuestRotation {
     this.marks = marks;
     this.changed = changed;
     ex.allowCoreThreadTimeOut(true);
+  }
+
+  private boolean old() {
+    int a = guest.api();
+    return a > 0 && a <= 30;
   }
 
   /** 虚拟机现在是横的 */
@@ -106,6 +120,7 @@ public final class GuestRotation {
     land = null;
     changed.run();
     // 有时限：system_server 卡死时 cmd 会一直等，后面的 reboot 就轮不到了
+    if (old()) return "timeout 3 " + OLD_USER + "lock 0; timeout 3 " + OLD_FIX + "disabled; ";
     return "timeout 3 cmd window user-rotation lock 0; timeout 3 cmd window fixed-to-user-rotation default; ";
   }
 
@@ -117,7 +132,7 @@ public final class GuestRotation {
     if (fresh) marks.put(vm, "lock");  // 先记再动手：命令发出去之后随时可能断
     GuestShell.Res r;
     try {
-      r = guest.run(TO_LAND, TIMEOUT_MS);
+      r = guest.run(old() ? OLD_TO_LAND : TO_LAND, TIMEOUT_MS);
     } catch (IOException e) {
       set(vm, false, null);  // 不知道做到哪一步了（可能只是回得慢）：排一次转回，保证虚拟机和手机这边一致
       return e.getMessage();
@@ -134,7 +149,9 @@ public final class GuestRotation {
   private String toPortrait(String vm) {
     String was = marks.get(vm);
     if (was == null && !landscape()) return null;  // 本来就是竖的，不去打扰虚拟机
-    String script = TO_PORT + ("free".equals(was) ? "; cmd window user-rotation free" : "") + "; exit $r";
+    boolean free = "free".equals(was);
+    String script = (old() ? OLD_USER + "lock 0; r=$?; " + OLD_FIX + "disabled || r=1" + (free ? "; " + OLD_USER + "free" : "")
+        : TO_PORT + (free ? "; cmd window user-rotation free" : "")) + "; exit $r";
     String why = null;
     for (int i = 0; i < 2; i++) {
       Object ses = guest.session();

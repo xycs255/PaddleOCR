@@ -47,6 +47,7 @@ public final class FakeGuest {
     Class<?> k = Class.forName("android.content.IClipboard");
     Main.clip = Proxy.newProxyInstance(k.getClassLoader(), new Class<?>[] {k}, (p, m, a) -> invoke(m, a));
     Main.binder = new Binder();
+    Main.sdk = 34;
   }
 
   private synchronized Object invoke(Method m, Object[] a) {

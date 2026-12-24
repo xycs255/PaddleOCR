@@ -1,7 +1,7 @@
 // gpu-hello：Vulkan 驱动自检程序。手机上由 App 直接跑，虚拟机里由 vinit 用 bootstrap linker64 跑，两边同一个文件
 // （设计和输出格式：android/docs/gpu-turnip.md §6）。
 //
-//   gpu-hello <libvulkan.so 路径> [--vmbuf] [--frames N] [--size 宽x高] [--tu-debug 选项] [--timeout 秒] [--no-gmem]
+//   gpu-hello <libvulkan.so 路径> [--vmbuf] [--frames N] [--size 宽x高] [--tu-debug 选项] [--timeout 秒] [--no-gmem] [--matrix-ms 毫秒] [--other 库]
 //
 // 不经过 Vulkan 加载器：直接 dlopen 给的那个驱动。入口依次认安卓 HAL 模块 HMI、ICD 的 vk_icdGetInstanceProcAddr、
 // 加载器的 vkGetInstanceProcAddr（给系统的 libvulkan.so 也能跑，可以拿来跟原厂驱动对比）。
@@ -11,7 +11,7 @@
 //   GPU done pass=<n> fail=<n> skip=<n>        （最后一行，缺它 = 被杀）
 // 驱动自己的日志走 stderr。每一步都核对真实的像素 / 内存内容，不只看返回值。
 // 卡死或崩溃：看门狗线程 / 信号处理器替当前步骤打 FAIL（hang=1 或 signal=N）和 done 行再退出。
-// 分块渲染（GMEM）另外强制打开测一遍，见 st_gmem：只报情况（tiles.gmem 那行恒为 PASS 或 SKIP），--no-gmem 不测。
+// 分块渲染（GMEM）另外强制打开测一遍，见 st_gmem：只报情况（tiles.gmem 和 matrix.h 的 tiles.* 恒为 PASS 或 SKIP），--no-gmem 不测。
 // 退出码：没有 FAIL → 0；有 → 1；卡死或崩溃 → 2；参数不对 → 64。
 //
 // 构建见 ../turnip/build.sh，云端测试（lavapipe）见 ../turnip/check.sh
@@ -56,9 +56,9 @@
 /* 输出、看门狗                                                          */
 /* ------------------------------------------------------------------ */
 static const char *const steps[] = { "load", "instance", "device", "info", "clear", "triangle", "compute", "fence", "syncmerge",
-				     "stress", "tiles", "cb.import", "cb.render", "cb.check", "tiles.gmem" };
+				     "stress", "tiles", "cb.import", "cb.render", "cb.check", "tiles.gmem", "tiles.matrix" };
 enum { S_LOAD, S_INSTANCE, S_DEVICE, S_INFO, S_CLEAR, S_TRIANGLE, S_COMPUTE, S_FENCE, S_SYNCMERGE, S_STRESS, S_TILES, S_IMPORT,
-       S_RENDER, S_CHECK, S_GMEM, S_COUNT };
+       S_RENDER, S_CHECK, S_GMEM, S_MATRIX, S_COUNT };
 
 static int opt_vmbuf, opt_frames = 300, opt_timeout = 20, opt_gmem = 1;
 static unsigned opt_w = 1080, opt_h = 2400;
@@ -92,11 +92,11 @@ static void emit(char *s, size_t n)
 	while (r < 0 && errno == EINTR);
 }
 
-static void report(int step, const char *st, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
-static void report(int step, const char *st, const char *fmt, ...)
+static void say(const char *name, const char *st, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void say(const char *name, const char *st, const char *fmt, ...)
 {
 	char b[256];
-	int n = snprintf(b, sizeof(b), "GPU %s %s ", steps[step], st), m;
+	int n = snprintf(b, sizeof(b), "GPU %s %s ", name, st), m;
 	va_list ap;
 	va_start(ap, fmt);
 	m = vsnprintf(b + n, sizeof(b) - (size_t)n, fmt, ap);
@@ -109,6 +109,7 @@ static void report(int step, const char *st, const char *fmt, ...)
 	atomic_fetch_add(*st == 'P' ? &n_pass : *st == 'F' ? &n_fail : &n_skip, 1);
 	emit(b, (size_t)n);
 }
+#define report(step, ...) say(steps[step], __VA_ARGS__)
 
 static void done_line(void)
 {
@@ -214,7 +215,8 @@ static int count_fds(void)
 	X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) X(CreateDescriptorPool) X(DestroyDescriptorPool) \
 	X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreateSampler) X(DestroySampler) X(CmdPipelineBarrier) X(CmdClearColorImage) \
 	X(CmdCopyImageToBuffer) X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) \
-	X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) X(CmdDispatch) X(GetImageSubresourceLayout)
+	X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) X(CmdDispatch) X(GetImageSubresourceLayout) X(CmdClearAttachments) X(CmdExecuteCommands) \
+	X(CmdCopyBufferToImage) X(FlushMappedMemoryRanges)
 /* 有扩展才取，没有就是 NULL */
 #define EXT_FNS(X) X(GetSemaphoreFdKHR) X(ImportSemaphoreFdKHR) X(GetFenceFdKHR) X(ImportFenceFdKHR) X(GetMemoryFdPropertiesKHR)
 
@@ -664,6 +666,34 @@ out:
 	return m;
 }
 
+struct pipe_opt { VkSampleCountFlagBits samples; bool stencil, blend; };
+static int gfx_pipe(VkRenderPass rp, VkPipelineLayout l, VkShaderModule vs, VkShaderModule fs, const struct pipe_opt *o, VkPipeline *p)
+{
+	VkPipelineShaderStageCreateInfo ss[2] = {
+		{ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "main" },
+		{ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main" },
+	};
+	VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+	VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+	VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1 };
+	VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1 };
+	VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = o->samples };
+	/* 混合：源乘 0、底下的乘 1 */
+	VkPipelineColorBlendAttachmentState ba = { .blendEnable = o->blend, .dstColorBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .colorWriteMask = 15 };
+	VkStencilOpState so = { VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_COMPARE_OP_ALWAYS, 255, 255, 1 };
+	VkPipelineDepthStencilStateCreateInfo zs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .stencilTestEnable = VK_TRUE, .front = so, .back = so };
+	VkPipelineColorBlendStateCreateInfo bs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ba };
+	VkDynamicState dy[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+	VkPipelineDynamicStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dy };
+	VkGraphicsPipelineCreateInfo gi = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2, .pStages = ss, .pVertexInputState = &vi,
+		.pInputAssemblyState = &ia, .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &bs,
+		.pDepthStencilState = o->stencil ? &zs : NULL, .pDynamicState = &ds, .layout = l, .renderPass = rp };
+	TRY(vkCreateGraphicsPipelines(g.dev, VK_NULL_HANDLE, 1, &gi, NULL, p));
+	return 0;
+out:
+	return -1;
+}
+
 static int make_pipelines(void)
 {
 	VkShaderModule vs = shader(spv_tri_vert, sizeof(spv_tri_vert)), fs = shader(spv_tri_frag, sizeof(spv_tri_frag)),
@@ -712,29 +742,12 @@ static int make_pipelines(void)
 		TRY(vkCreateDescriptorPool(g.dev, &dp, NULL, &g.dpool));
 	}
 	{
-		VkPipelineShaderStageCreateInfo ss[2] = {
-			{ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "main" },
-			{ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main" },
-		};
-		VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
-		VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
-		VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1 };
-		VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1 };
-		VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
-		VkPipelineColorBlendAttachmentState ba = { .colorWriteMask = 15 };
-		VkPipelineColorBlendStateCreateInfo bs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ba };
-		VkDynamicState dy[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
-		VkPipelineDynamicStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dy };
-		VkGraphicsPipelineCreateInfo gi = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2, .pStages = ss, .pVertexInputState = &vi,
-			.pInputAssemblyState = &ia, .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &bs,
-			.pDynamicState = &ds, .layout = g.pl_draw, .renderPass = g.rp };
+		const struct pipe_opt po = { .samples = VK_SAMPLE_COUNT_1_BIT };
 		VkComputePipelineCreateInfo co = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = g.pl_comp,
 			.stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = cs, .pName = "main" } };
-		TRY(vkCreateGraphicsPipelines(g.dev, VK_NULL_HANDLE, 1, &gi, NULL, &g.p_tri));
-		ss[1].module = ft;
-		TRY(vkCreateGraphicsPipelines(g.dev, VK_NULL_HANDLE, 1, &gi, NULL, &g.p_tile));
-		ss[1].module = fc, gi.layout = g.pl_copy;
-		TRY(vkCreateGraphicsPipelines(g.dev, VK_NULL_HANDLE, 1, &gi, NULL, &g.p_copy));
+		if (gfx_pipe(g.rp, g.pl_draw, vs, fs, &po, &g.p_tri) || gfx_pipe(g.rp, g.pl_draw, vs, ft, &po, &g.p_tile) ||
+		    gfx_pipe(g.rp, g.pl_copy, vs, fc, &po, &g.p_copy))
+			goto out;
 		TRY(vkCreateComputePipelines(g.dev, VK_NULL_HANDLE, 1, &co, NULL, &g.p_fill));
 	}
 	ret = 0;
@@ -1713,27 +1726,55 @@ out:
 	return ret;
 }
 
-/* 屏幕缓冲就是线性图，所以测线性图，直接看它的内存，不经过另一次复制 */
-static int st_tiles(void)
+/* 屏幕缓冲就是线性图，所以测线性图，直接看它的内存，不经过另一次复制。b 只借它的映射和作废 */
+#define LINEAR_USAGE (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+static bool linear_ok(uint32_t w, uint32_t h)
+{
+	VkPhysicalDeviceImageFormatInfo2 fi = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .format = VK_FORMAT_R8G8B8A8_UNORM, .type = VK_IMAGE_TYPE_2D,
+		.tiling = VK_IMAGE_TILING_LINEAR, .usage = LINEAR_USAGE };
+	VkImageFormatProperties2 fp = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
+	return vkGetPhysicalDeviceImageFormatProperties2(g.pdev, &fi, &fp) == VK_SUCCESS && fp.imageFormatProperties.maxExtent.width >= w &&
+	       fp.imageFormatProperties.maxExtent.height >= h;
+}
+static int new_linear(struct img *im, struct buf *b, VkSubresourceLayout *sl, uint32_t w, uint32_t h, VkImageLayout first)
 {
 	VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
-		.extent = { opt_w, opt_h, 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR,
-		.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT };
-	VkPhysicalDeviceImageFormatInfo2 fi = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .format = ci.format, .type = ci.imageType,
-		.tiling = ci.tiling, .usage = ci.usage };
-	VkImageFormatProperties2 fp = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
+		.extent = { w, h, 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR,
+		.usage = LINEAR_USAGE, .initialLayout = first };
 	VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
 	VkImageSubresource sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
-	VkSubresourceLayout sl;
 	VkMemoryRequirements mr;
-	struct img im = { .w = opt_w, .h = opt_h };
-	struct buf b = { 0 }; /* 只借它的映射和作废 */
+	int t;
+	im->w = w, im->h = h;
+	TRY(vkCreateImage(g.dev, &ci, NULL, &im->i));
+	vkGetImageMemoryRequirements(g.dev, im->i, &mr);
+	t = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
+	if (t < 0)
+		t = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
+	if (t < 0)
+		FAILF("err=no_host_visible_memory");
+	b->coherent = g.mem.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	ai.allocationSize = mr.size, ai.memoryTypeIndex = (uint32_t)t;
+	TRY(vkAllocateMemory(g.dev, &ai, NULL, &im->m));
+	TRY(vkBindImageMemory(g.dev, im->i, im->m, 0));
+	TRY(vkMapMemory(g.dev, im->m, 0, VK_WHOLE_SIZE, 0, &b->p));
+	b->m = im->m;
+	vkGetImageSubresourceLayout(g.dev, im->i, &sr, sl);
+	return img_views(im);
+out:
+	return -1;
+}
+
+static int st_tiles(void)
+{
+	VkSubresourceLayout sl;
+	struct img im = { 0 };
+	struct buf b = { 0 };
 	VkCommandBuffer cb;
 	uint8_t *want = NULL;
 	double ms = 0, sum = 0;
-	int ok = 0, t;
-	if (vkGetPhysicalDeviceImageFormatProperties2(g.pdev, &fi, &fp) != VK_SUCCESS || fp.imageFormatProperties.maxExtent.width < opt_w ||
-	    fp.imageFormatProperties.maxExtent.height < opt_h) {
+	int ok = 0;
+	if (!linear_ok(opt_w, opt_h)) {
 		report(S_TILES, "SKIP", "reason=no_linear_target");
 		return 0;
 	}
@@ -1745,21 +1786,7 @@ static int st_tiles(void)
 			for (uint32_t y = 0; y < r.extent.height; y++)
 				memset(want + ((size_t)r.offset.y + y) * opt_w + r.offset.x, l, r.extent.width);
 		}
-	TRY(vkCreateImage(g.dev, &ci, NULL, &im.i));
-	vkGetImageMemoryRequirements(g.dev, im.i, &mr);
-	t = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
-	if (t < 0)
-		t = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
-	if (t < 0)
-		FAILF("err=no_host_visible_memory");
-	b.coherent = g.mem.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-	ai.allocationSize = mr.size, ai.memoryTypeIndex = (uint32_t)t;
-	TRY(vkAllocateMemory(g.dev, &ai, NULL, &im.m));
-	TRY(vkBindImageMemory(g.dev, im.i, im.m, 0));
-	TRY(vkMapMemory(g.dev, im.m, 0, VK_WHOLE_SIZE, 0, &b.p));
-	b.m = im.m;
-	vkGetImageSubresourceLayout(g.dev, im.i, &sr, &sl);
-	if (img_views(&im) || new_cmds(&cb, 1))
+	if (new_linear(&im, &b, &sl, opt_w, opt_h, VK_IMAGE_LAYOUT_UNDEFINED) || new_cmds(&cb, 1))
 		goto out;
 	for (int f = 0; f < TILE_FRAMES; f++) {
 		if (begin(cb))
@@ -1916,9 +1943,12 @@ static int st_gmem(void)
 }
 
 /* ------------------------------------------------------------------ */
+#include "matrix.h"
+
+/* ------------------------------------------------------------------ */
 static int usage(void)
 {
-	fprintf(stderr, "用法：gpu-hello <libvulkan.so 路径> [--vmbuf] [--frames N] [--size 宽x高] [--tu-debug 选项] [--timeout 秒] [--no-gmem]\n");
+	fprintf(stderr, "用法：gpu-hello <libvulkan.so 路径> [--vmbuf] [--frames N] [--size 宽x高] [--tu-debug 选项] [--timeout 秒] [--no-gmem] [--matrix-ms 毫秒] [--other 库]\n");
 	return 64;
 }
 
@@ -1926,7 +1956,7 @@ int main(int argc, char **argv)
 {
 	const char *path = NULL;
 	int (*const fn[S_COUNT])(void) = { NULL, st_instance, st_device, st_info, st_clear, st_triangle, st_compute, st_fence, st_syncmerge, st_stress, st_tiles, st_import,
-					   st_render, st_check, st_gmem };
+					   st_render, st_check, st_gmem, st_matrix };
 	const char *skip = NULL;
 	for (int i = 1; i < argc; i++) {
 		const char *a = argv[i], *val = i + 1 < argc ? argv[i + 1] : NULL;
@@ -1943,6 +1973,12 @@ int main(int argc, char **argv)
 			opt_timeout = (int)strtol(val, &e, 10), i++;
 			if (*e || e == val || opt_timeout < 1 || opt_timeout > 3600)
 				return usage();
+		} else if (!strcmp(a, "--matrix-ms") && val) {
+			opt_matrix_ms = (int)strtol(val, &e, 10), i++;
+			if (*e || e == val || opt_matrix_ms < 100 || opt_matrix_ms > 600000)
+				return usage();
+		} else if (!strcmp(a, "--other") && val) {
+			opt_other = val, i++;
 		} else if (!strcmp(a, "--size") && val) {
 			char end;
 			i++;
@@ -1961,17 +1997,17 @@ int main(int argc, char **argv)
 	setenv("MESA_LOG", "file", 0); /* 驱动报错写到 stderr，跟结果一起收走；安卓上默认只进 logcat */
 	v.i.fd = -1;
 	if (opt_gmem)
-		kid_fork(path);
+		kid_fork(path), mx_fork(path);
 	guard();
 	if (st_load(path))
 		skip = "load_failed";
 	for (int s = S_INSTANCE; s < S_COUNT; s = after(s)) {
 		why[0] = 0;
-		if (skip && !(s == S_GMEM && !strcmp(skip, "cb_failed"))) {
+		if (skip && !(s >= S_GMEM && !strcmp(skip, "cb_failed"))) {
 			report(s, "SKIP", "reason=%s", skip);
 			continue;
 		}
-		step_begin(s, s == S_STRESS ? opt_frames / 20 : s == S_GMEM ? 10 : 0);
+		step_begin(s, s == S_STRESS ? opt_frames / 20 : s == S_GMEM ? 10 : s == S_MATRIX ? opt_matrix_ms / 1000 + 1 : 0);
 		if (fn[s]()) {
 			/* 没设备、丢了设备，后面都没法做；别的步骤互不依赖，接着跑 */
 			if (s <= S_DEVICE)
