@@ -14,32 +14,61 @@ import java.util.Arrays;
 import org.junit.Test;
 
 public class NetProbeTest {
-  private static final String A = NetProbe.HOSTS.get(0), C = NetProbe.HOSTS.get(2), D = NetProbe.HOSTS.get(3);
+  private static final String A = NetProbe.HOSTS.get(0), B = NetProbe.HOSTS.get(1), C = NetProbe.HOSTS.get(2), D = NetProbe.HOSTS.get(3);
+
+  private static NetProbe pick(NetProbe last, String bad, NetProbe.Try t) {
+    return NetProbe.pick(last, bad, t, 3000, 50, 200);
+  }
+
+  private static boolean after(long ms) {
+    try {
+      Thread.sleep(ms);
+    } catch (InterruptedException ignored) {
+    }
+    return true;
+  }
 
   @Test public void picksTheFirstThatWorks() {
-    NetProbe p = NetProbe.pick(null, (h, s) -> h.equals(D) || h.equals(C) && !s, 3000, 50);
-    assertEquals(C + " " + D, p.text());
-    assertEquals("只有 HTTP 通", D + " -", NetProbe.pick(null, (h, s) -> h.equals(D) && !s, 3000, 50).text());
-    assertEquals("只有 HTTPS 通：两样都用它", D + " " + D, NetProbe.pick(null, (h, s) -> h.equals(D) && s, 3000, 50).text());
+    assertEquals("只在不同的主机上通", C + " " + D, pick(null, null, (h, s) -> h.equals(s ? D : C)).text());
+    assertEquals("同一个主机两样都通的优先", D + " " + D, pick(null, null, (h, s) -> h.equals(D) || h.equals(C) && !s).text());
+    assertEquals("只有 HTTP 通", D + " -", pick(null, null, (h, s) -> h.equals(D) && !s).text());
+    assertEquals("只有 HTTPS 通：两样都用它", D + " " + D, pick(null, null, (h, s) -> h.equals(D) && s).text());
+  }
+
+  @Test public void waitsForTheSameHost() {
+    // 主力机：第一个的 HTTPS 要一秒多，第二个只有 HTTPS 通而且快得多
+    NetProbe.Try t = (h, s) -> h.equals(A) ? !s || after(1200) : h.equals(B) && s;
+    assertEquals(A + " " + A, NetProbe.pick(null, null, t, 6000, 700, 3500).text());
+    assertEquals("记着的是分开的两个：不再马上用它", A + " " + A, NetProbe.pick(new NetProbe(A, B), null, t, 6000, 700, 3500).text());
+  }
+
+  @Test public void theOneTheGuestCouldNotReachComesLast() {
+    assertEquals(B + " " + B, pick(new NetProbe(A, A), A, (h, s) -> true).text());
+    assertEquals("别的都不行才用它", A + " " + A, pick(null, A, (h, s) -> h.equals(A)).text());
+    assertEquals(B + " " + C, pick(null, A, (h, s) -> h.equals(A) || h.equals(s ? C : B)).text());
+    assertEquals(A + " " + A, pick(null, "不认识的", (h, s) -> true).text());
+  }
+
+  @Test public void readsWhatTheGuestSays() {
+    String l = "12-24 21:13:23.392   892  1100 D NetworkMonitor/100: PROBE_HTTPS https://www.google.cn/generate_204 Probe failed with exception java.net.UnknownHostException: Unable to resolve host";
+    assertEquals(B, NetProbe.failed(l));
+    assertEquals(B, NetProbe.failed("D/NetworkMonitor/100(  876): PROBE_DNS www.google.cn 8024ms FAIL in type ADDRCONFIG android.net.DnsResolver$DnsException"));
+    assertNull(NetProbe.failed("D NetworkMonitor/100: PROBE_DNS connectivitycheck.gstatic.com 20ms OK 198.18.0.17"));
+    assertNull(NetProbe.failed("D NetworkMonitor/100: PROBE_HTTPS https://connectivitycheck.gstatic.com/generate_204 time=1187ms ret=204 request={"));
+    assertNull(NetProbe.failed(l.replace("www.google.cn", "example.com")));
+    assertNull(NetProbe.failed(null));
   }
 
   @Test public void keepsTheLastOneWhileItWorks() {
-    NetProbe last = new NetProbe(C, D);
-    assertSame(last, NetProbe.pick(last, (h, s) -> true, 3000, 50000));
-    assertNull(NetProbe.pick(last, (h, s) -> false, 3000, 50));
-    assertEquals(A + " " + A, NetProbe.pick(last, (h, s) -> h.equals(A), 3000, 50).text());
+    NetProbe last = new NetProbe(C, C);
+    assertSame(last, NetProbe.pick(last, null, (h, s) -> h.equals(C) || after(2000), 3000, 50000, 50000));
+    assertNull(pick(last, null, (h, s) -> false));
+    assertEquals(A + " " + A, pick(last, null, (h, s) -> h.equals(A)).text());
   }
 
   @Test public void stuckHostsDoNotHoldItUp() {
     long t = System.nanoTime();
-    NetProbe p = NetProbe.pick(null, (h, s) -> {
-      if (h.equals(C)) return true;
-      try {
-        Thread.sleep(20_000);
-      } catch (InterruptedException ignored) {
-      }
-      return true;
-    }, 3000, 100);
+    NetProbe p = NetProbe.pick(null, null, (h, s) -> h.equals(C) || after(20_000), 3000, 100, 2500);
     assertEquals(C + " " + C, p.text());
     assertTrue((System.nanoTime() - t) / 1_000_000 < 2000);
   }

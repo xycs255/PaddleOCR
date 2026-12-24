@@ -13,12 +13,17 @@ import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 给虚拟机挑联网检测的地址。安卓默认连 www.google.com，国内不通，网络会被标成「没有互联网」；换成固定的两个谷歌中国域名也不行，
  * 有的网络照样解析不了（v131 主力机）。所以每次开机由手机挨个试，挑真的答 204 的，写进虚拟机的设置；一键自检也先连它。
  * HTTP 和 HTTPS 分开挑：安卓要 HTTPS 那个答 204 才算网络正常，只有 HTTP 通的算「部分连接」；所以 HTTPS 一个都不通时，
  * 告诉虚拟机只看 HTTP。
+ *
+ * HTTPS 尽量和 HTTP 用同一个主机，宁可多等一会儿：主力机上 www.google.cn 答得比排第一的快，手机上能通，虚拟机里却一直
+ * 解析不了，网络就停在「部分连接」（2026-12-24，v135、v136）。虚拟机里没连成的那个（{@link #failed}）下次排到最后。
  *
  * 虚拟机只在网络连上时（主力机上开机约 23 秒）读一次这些地址，之后再写要到下次连上才有用：挑的时候不能等慢的。
  */
@@ -57,10 +62,11 @@ final class NetProbe {
   }
 
   /**
-   * 所有主机的 HTTP 和 HTTPS 一起试。上次挑中的两样都通就马上用它；不然两样都有通的以后再等 graceMs，用排在最前的。
-   * 最多等 waitMs，到时候有什么用什么。一个都不通（手机没网）返回 null
+   * 所有主机的 HTTP 和 HTTPS 一起试。上次挑中的是同一个主机、两样都通就马上用它；不然有一个主机两样都通以后再等 graceMs，用排在最前的。
+   * 两样只在不同的主机上通：等满 pairMs 还没有成对的才分开用。最多等 waitMs，到时候有什么用什么。
+   * bad = 上次虚拟机里没连成的主机（可以是 null），别的都不行才用它。一个都不通（手机没网）返回 null
    */
-  static NetProbe pick(NetProbe last, Try t, long waitMs, long graceMs) {
+  static NetProbe pick(NetProbe last, String bad, Try t, long waitMs, long graceMs, long pairMs) {
     int n = HOSTS.size();
     boolean[] ok = new boolean[2 * n];
     int[] left = {2 * n};
@@ -77,16 +83,22 @@ final class NetProbe {
       th.setDaemon(true);
       th.start();
     }
-    int lh = last == null ? -1 : HOSTS.indexOf(last.http), ls = last == null || last.https == null ? -1 : HOSTS.indexOf(last.https);
+    int b = HOSTS.indexOf(bad), l = last == null || !last.http.equals(last.https) || last.http.equals(bad) ? -1 : HOSTS.indexOf(last.http);
     long end = System.nanoTime() + waitMs * 1_000_000;
-    boolean both = false;
+    boolean both = false, paired = false;
     synchronized (ok) {
       while (true) {
-        if (lh >= 0 && ls >= 0 && ok[lh] && ok[n + ls]) return last;
-        int http = first(ok, 0, n), https = first(ok, n, n);
+        if (l >= 0 && ok[l] && ok[n + l]) return last;
+        int pair = -1;
+        for (int i = 0; i < n && pair < 0; i++) if (i != b && ok[i] && ok[n + i]) pair = i;
+        int http = pair >= 0 ? pair : first(ok, 0, n, b), https = pair >= 0 ? pair : first(ok, n, n, b);
         long now = System.nanoTime();
         if (!both && http >= 0 && https >= 0) {
           both = true;
+          end = Math.min(end, now + pairMs * 1_000_000);
+        }
+        if (!paired && pair >= 0) {
+          paired = true;
           end = Math.min(end, now + graceMs * 1_000_000);
         }
         if (left[0] == 0 || now >= end) {
@@ -103,9 +115,21 @@ final class NetProbe {
     }
   }
 
-  private static int first(boolean[] ok, int from, int n) {
-    for (int i = 0; i < n; i++) if (ok[from + i]) return i;
-    return -1;
+  /** 最前面一个通的，bad 排最后 */
+  private static int first(boolean[] ok, int from, int n, int bad) {
+    for (int i = 0; i < n; i++) if (i != bad && ok[from + i]) return i;
+    return bad >= 0 && ok[from + bad] ? bad : -1;
+  }
+
+  private static final Pattern FAILED = Pattern.compile("(?:PROBE_DNS (\\S+) \\d+ms FAIL\\b|https://([^/\\s]+)/generate_204 Probe failed\\b)");
+
+  /** 虚拟机的 NetworkMonitor 说没连成的主机；不是这种行、不是列表里的返回 null */
+  static String failed(String line) {
+    if (line == null || !line.contains("PROBE_DNS ") && !line.contains(" Probe failed")) return null;
+    Matcher m = FAILED.matcher(line);
+    if (!m.find()) return null;
+    String h = m.group(1) != null ? m.group(1) : m.group(2);
+    return HOSTS.contains(h) ? h : null;
   }
 
   /** 自检要连的主机：挑中的在最前 */

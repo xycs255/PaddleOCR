@@ -2734,6 +2734,7 @@ public final class VmEngine {
     ksuSafe.line(line);
     refreshLine(line);
     if (gpuNow) gpuFenceLine(line);
+    if (stage >= DONE) probeLine(line);
     // 开到 zygote（/data 早挂好了）以前没有墓碑可看，脚本也不该往里送
     if (stage >= ZYGOTE_STAGE && Tombstones.sign(line)) crashSoon(c, 4000);
     if (!ksuGreeted && line.contains("KernelSU: welcome to KernelSU version")) {
@@ -3091,6 +3092,8 @@ public final class VmEngine {
   }
 
   private static final String PROBE_PREF = "netProbe";
+  /** 虚拟机里没连成的检测地址，下次挑的时候排最后 */
+  private static final String PROBE_BAD_PREF = "netProbeBad";
 
   private final Object probeLock = new Object();
   /** 第几次开机挑的；挑完了；虚拟机已经能收设置了 */
@@ -3108,7 +3111,7 @@ public final class VmEngine {
       probeReady = probeDue = false;
     }
     Thread t = new Thread(() -> {
-      NetProbe last = netProbe(), p = NetProbe.pick(last, NetProbe::connect, 6000, 700);
+      NetProbe last = netProbe(), p = NetProbe.pick(last, store.prefs().getString(PROBE_BAD_PREF, null), NetProbe::connect, 6000, 700, 3500);
       synchronized (probeLock) {
         if (seq != probeSeq) return;
         if (p != null && (last == null || !p.text().equals(last.text()))) store.prefs().edit().putString(PROBE_PREF, p.text()).apply();
@@ -3132,6 +3135,16 @@ public final class VmEngine {
 
   private NetProbe netProbe() {
     return NetProbe.parse(store.prefs().getString(PROBE_PREF, null));
+  }
+
+  /** 控制台的一行（网络诊断、自动诊断）或自检的说明：虚拟机说现在用的检测地址没连成，记下来 */
+  private void probeLine(String line) {
+    String h = NetProbe.failed(line);
+    if (h == null || h.equals(store.prefs().getString(PROBE_BAD_PREF, null))) return;
+    NetProbe p = netProbe();
+    if (p == null || !h.equals(p.http) && !h.equals(p.https)) return;
+    store.prefs().edit().putString(PROBE_BAD_PREF, h).apply();
+    note("网络：虚拟机里连不上检测地址 " + h + "，下次开机换一个");
   }
 
   public void netDiagnose() {

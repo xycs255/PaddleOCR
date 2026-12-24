@@ -693,7 +693,7 @@ final class SelfCheck {
     if (valid) return item(OK, "安卓确认能上网" + (http.isEmpty() ? "；不过自检自己没连上（" + err + "）" : "，自检也连得上外网") + more);
     String android = "安卓还没确认能上网（检测地址 " + val(o, "url") + (probe.isEmpty() ? "" : "，最近一次：" + probe) + "）";
     if (!http.isEmpty()) {
-      return item(WARN, "连得上外网，但" + android + "：刚开机的话等一分钟再测，还这样就重启虚拟机"
+      return item(WARN, "连得上外网，但" + android + "：刚开机的话等一分钟再测；还这样就重启虚拟机，会换一个检测地址"
           + (http.matches("HTTP/1\\.\\d 204.*") ? "" : "；检测地址答的不是 204（" + http + "），这个网络可能要先登录") + more);
     }
     if (!val(o, "tls").isEmpty()) return item(WARN, "网页用的 443 端口连得上，检测用的 80 端口不行（" + err + "）；" + android + more);
