@@ -1,0 +1,1649 @@
+Subject: [PATCH] um: say what a fault was before it is fatal
+
+A co-hosted task whose kernel code took a fault nobody could resolve left
+"cohost: lost ... err=-1011" and nothing else, and the kernel process could
+end with SIGSEGV (exit status 139) without a word: the watchdog, the reaper
+and the spawner run with every signal blocked, and a fault of a thread that
+blocks SIGSEGV is the host's to end, with the whole process.
+
+os-Linux/crash.c writes a report straight to the host's stderr, from the
+signal handler, "cohost: fault #N: ...": signal, address and what it is, pc,
+lr, the stack and what is left of it, the task, its syscall, preempt and irq
+state, the callers, the host's mapping there, the registers. It takes no
+locks and no libc, reads through process_vm_readv(), and a fault of its own
+costs it one line. The first 16 are always said, then one in 10 s; those the
+kernel dies of always.
+
+ - borrowers: every way to -1000, -2000 and -3000 reports first, and the
+   "lost" line names the report. A fault that comes again and again in one
+   syscall, or 8 deep in its own handler, is one of them now, and no hang.
+ - guest code that jumps out of its range gets SIGSEGV. It was the loss of
+   the process, or a fault without end.
+ - copy_from_kernel_nofault() of a bad address in a borrower returns an
+   error, as it does in the kernel process, where one in vmalloc space
+   without a page no longer faults for ever.
+ - the kernel process: a report before each panic of segv() and
+   relay_signal(), and when its fault handler has filled its stack.
+ - the three host threads take their own faults. The watchdog's stops the
+   watchdog alone; the others report and die with the signal.
+ - kgslpt: two lines of what the lost process had of the GPU.
+
+Not run in a VM yet: compiled, linked, and crash.c and the decisions tested
+on a host (bench/uml/tests/crash).
+
+diff --git a/arch/um/drivers/kgslpt_kern.c b/arch/um/drivers/kgslpt_kern.c
+index f461bc22a..a8fef5857 100644
+--- a/arch/um/drivers/kgslpt_kern.c
++++ b/arch/um/drivers/kgslpt_kern.c
+@@ -50,6 +50,7 @@
+ #include <linux/mm.h>
+ #include <linux/moduleparam.h>
+ #include <linux/proc_fs.h>
++#include <linux/ratelimit.h>
+ #include <linux/sched.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+@@ -565,6 +566,50 @@ static void kgslpt_show_more(struct seq_file *m, const struct um_hostdev_stats *
+ 		   um_devwin_start, um_devwin_end, hs->closes_foreign, hs->close_err, hs->protects);
+ }
+ 
++/*
++ * The kernel gave up a co-hosted task (cohost_lost()): what it had of the GPU,
++ * and the counters that may tell why, on the console: nobody gets to read
++ * /proc/kgslpt after it. That it had nothing open is worth a line as well. The
++ * task may have been lost with any lock held, so none is waited for.
++ */
++void kgslpt_lost(struct task_struct *p)
++{
++	static DEFINE_RATELIMIT_STATE(rs, 10 * HZ, 8);
++	const struct kp_stats *s = &kgslpt_stats;
++	struct um_hostdev_stats hs;
++	unsigned int files = 0, nctx = 0, objs = 0, live = 0;
++	unsigned long long bytes = 0;
++	struct kgslpt_file *kf;
++	bool locked;
++
++	if (!atomic_long_read(&kgslpt_opens) || !__ratelimit(&rs))
++		return;
++	locked = spin_trylock(&kgslpt_lock);
++	if (locked) {
++		list_for_each_entry(kf, &kgslpt_files, node) {
++			live++;
++			if (kf->proc->tgid != task_tgid(p))
++				continue;
++			files++;
++			nctx += READ_ONCE(kf->nctx);
++			objs = READ_ONCE(kf->proc->nobj);
++			bytes = READ_ONCE(kf->proc->bytes);
++		}
++		spin_unlock(&kgslpt_lock);
++	}
++	um_hostdev_get_stats(&hs);
++	pr_err("kgslpt: lost pid %d (%s) of %d: gpu files %u ctx %u objs %u bytes %llu%s\n",
++	       task_pid_nr(p), p->comm, task_tgid_nr(p), files, nctx, objs, bytes,
++	       locked ? "" : " (unknown, the lock is taken)");
++	pr_err("kgslpt: all: files %u calls %llu host_err %llu efault %llu/%llu rollback_fail %llu mmap_err %ld maps %lu closes %lu close_err %lu faults %lu/%lu fences %d late %ld waits %ld slept %ld\n",
++	       live, KGSLPT_ULL(READ_ONCE(s->calls)), KGSLPT_ULL(READ_ONCE(s->host_err)),
++	       KGSLPT_ULL(READ_ONCE(s->efault_pre)), KGSLPT_ULL(READ_ONCE(s->efault_post)),
++	       KGSLPT_ULL(READ_ONCE(s->rollback_fail)), atomic_long_read(&kgslpt_mmap_err),
++	       hs.maps, hs.closes, hs.close_err, hs.faults, hs.faults_kernel,
++	       atomic_read(&kgslpt_fence_stats.live), atomic_long_read(&kgslpt_fence_stats.late),
++	       atomic_long_read(&kgslpt_wait_stats.n), atomic_long_read(&kgslpt_wait_stats.slept));
++}
++
+ static int kgslpt_show(struct seq_file *m, void *v)
+ {
+ 	struct kp_stats *s = &kgslpt_stats;
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+index 9e1e54295..3c3a51824 100644
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -226,4 +226,7 @@ extern void __noreturn cohost_reboot_forward(int mode);
+ /* 0056: user faults that gave up for a signal and went back to user (trap.c) */
+ extern atomic_long_t um_fault_signal_returns;
+ 
++/* the entry stack of a co-hosted task, 0: it has none; from any context */
++unsigned long cohost_entry_stack(struct task_struct *p);
++
+ #endif
+diff --git a/arch/um/include/asm/hostdev.h b/arch/um/include/asm/hostdev.h
+index 56a3915a1..0ba525722 100644
+--- a/arch/um/include/asm/hostdev.h
++++ b/arch/um/include/asm/hostdev.h
+@@ -72,4 +72,12 @@ int um_hostdev_mmap(struct file *file, struct vm_area_struct *vma, int host_fd,
+ extern const struct vm_operations_struct um_hostdev_vm_ops;
+ void um_hostdev_get_stats(struct um_hostdev_stats *s);
+ 
++/* drivers/kgslpt_kern.c: @p is given up (cohost_lost()): say what it had of the GPU */
++struct task_struct;
++#ifdef CONFIG_UML_KGSLPT
++void kgslpt_lost(struct task_struct *p);
++#else
++static inline void kgslpt_lost(struct task_struct *p) { }
++#endif
++
+ #endif
+diff --git a/arch/um/include/shared/cohost_prof.h b/arch/um/include/shared/cohost_prof.h
+index 35bbe851c..65a7b0a4b 100644
+--- a/arch/um/include/shared/cohost_prof.h
++++ b/arch/um/include/shared/cohost_prof.h
+@@ -34,6 +34,7 @@ extern unsigned long long os_prof_ns(unsigned long long ticks);
+ /* two words of this process's memory, or 0 if they are not there; 0 always without the setup */
+ extern int os_prof_peek_setup(void);
+ extern int os_prof_peek(unsigned long addr, unsigned long v[2]);
++extern int os_prof_can_peek(void);
+ /* the lowest address of the libc linked into the kernel; it ends at end; end: none */
+ extern unsigned long os_prof_libc(unsigned long start, unsigned long end);
+ /* the function in which ticks hit that an interrupt of guest code has held back */
+diff --git a/arch/um/include/shared/crash.h b/arch/um/include/shared/crash.h
+new file mode 100644
+index 000000000..12e35e8ce
+--- /dev/null
++++ b/arch/um/include/shared/crash.h
+@@ -0,0 +1,56 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Reports of faults nobody can take (os-Linux/crash.c), and what the kernel
++ * adds to them (kernel/crash.c).
++ */
++#ifndef __UM_CRASH_H
++#define __UM_CRASH_H
++
++enum {
++	OS_CRASH_LOST,		/* a co-hosted task is given up */
++	OS_CRASH_JUMP,		/* guest code went where no guest code is */
++	OS_CRASH_DEAD,		/* the kernel itself: panic() or death follows. Never left out */
++	OS_CRASH_KINDS
++};
++
++struct os_crash {
++	int kind, sig, code;		/* of the siginfo; code 0: not known */
++	const char *what;		/* a few words */
++	unsigned long addr, esr;	/* esr 0: not known */
++	long err;			/* what the kernel's own try to take the fault said */
++	const unsigned long *r;		/* x0-x30, sp, pc, pstate, as in an mcontext_t */
++};
++
++/*
++ * Say it on the host's stderr, with write(2) alone. From any signal handler
++ * with the host's TLS in place. The report's number, 0 if it was left out
++ * (too many). Does not return if this thread was at a report already: then
++ * the fault is the report's own, and that one goes on with its next line.
++ */
++int os_crash_report(const struct os_crash *c);
++/* the same from a host signal frame (an mcontext_t *); addr and esr are read there */
++int os_crash_mc(int kind, const char *what, int sig, int code, long err, const void *mc);
++
++/*
++ * A host thread of the kernel process that runs with every signal blocked: let
++ * it have the signals of its own faults, on a stack of their own. Blocked, one
++ * is the silent death of the whole process. keep: only the thread stops.
++ */
++void os_crash_thread(const char *name, int keep);
++/* around a clone(): the child is to have the mask it always had */
++void os_crash_thread_mask(int block);
++/* the alternate stack of this CPU's thread */
++void os_crash_sigstack(void *base, unsigned long size);
++/* first thing in the kernel process's handler of a fault: those that can only be reported */
++void os_crash_hard(int sig, int code, const void *mc);
++
++/* ---- kernel/crash.c: no locks, no printk, but they may fault. The length written, as scnprintf() ---- */
++int um_crash_symbol(char *b, int len, unsigned long addr);
++int um_crash_addr(char *b, int len, unsigned long addr);	/* what is there */
++int um_crash_task(char *b, int len);				/* who */
++int um_crash_state(char *b, int len);				/* doing what */
++int um_crash_is_text(unsigned long addr);
++/* the stack sp is on, and its lowest usable address; NULL: none that is known */
++const char *um_crash_stack(unsigned long sp, unsigned long *lo);
++
++#endif
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index c3e785a11..0f1c3de99 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -267,6 +267,8 @@ extern int os_cohost_exec_setup(unsigned long guest_top,
+ 					      struct uml_pt_regs *r));
+ extern long os_cohost_run_guest(void);
+ extern void os_cohost_leave(long code) __attribute__((noreturn));
++extern int os_cohost_crash_no(void);
++extern unsigned long cohost_nofault_target(void);	/* kernel/cohost.c */
+ extern unsigned long os_cohost_faults(void);
+ extern void os_cohost_trace(const char *what, unsigned long a, unsigned long b);
+ extern int os_cohost_irq_setup(unsigned long (*kernel)(unsigned long pc));
+diff --git a/arch/um/kernel/Makefile b/arch/um/kernel/Makefile
+index 90e4bf48d..a1dedb467 100644
+--- a/arch/um/kernel/Makefile
++++ b/arch/um/kernel/Makefile
+@@ -19,7 +19,7 @@ obj-y = config.o exec.o exitcode.o irq.o ksyms.o mem.o \
+ 	signal.o sysrq.o time.o tlb.o trap.o \
+ 	um_arch.o umid.o kmsg_dump.o skas/
+ obj-y += cohost.o cohost_prof.o cohost_svc.o cohost_test.o load_file.o umlstat.o
+-obj-y += hostdev.o
++obj-y += hostdev.o crash.o
+ 
+ obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
+ obj-$(CONFIG_GPROF)	+= gprof_syms.o
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 6927f1cdc..318994fdd 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -324,9 +324,17 @@ static void cohost_entry_account(struct page *entry, int host_pid, int task_pid)
+  */
+ static void cohost_lost(const char *step, long err)
+ {
++	/* -1000 and below: a fault, and all about it was on the console first */
++	int no = err <= -1000 ? os_cohost_crash_no() : 0;
++
+ 	atomic_inc(&cohost_stat_lost);
+-	pr_err_ratelimited("cohost: lost pid %d (%s): step=%s err=%ld\n",
+-			   task_pid_nr(current), current->comm, step, err);
++	if (no)
++		pr_err_ratelimited("cohost: lost pid %d (%s): step=%s err=%ld, see fault #%d\n",
++				   task_pid_nr(current), current->comm, step, err, no);
++	else
++		pr_err_ratelimited("cohost: lost pid %d (%s): step=%s err=%ld\n",
++				   task_pid_nr(current), current->comm, step, err);
++	kgslpt_lost(current);
+ }
+ 
+ /*
+@@ -755,8 +763,25 @@ int cohost_exec_kfault(unsigned long addr, unsigned long ip)
+ }
+ 
+ /*
+- * SIGILL, SIGTRAP, SIGFPE from guest code, and a SIGBUS no page fault can
+- * cure (cohost_fault_entry): the guest's, as relay_signal()
++ * A fault of kernel code that nothing can resolve: does the code expect it
++ * (copy_from_kernel_nofault())? Then where to go on, as segv() does it in the
++ * kernel process. 0: no.
++ */
++unsigned long cohost_nofault_target(void)
++{
++	unsigned long to = 0;
++
++	if (current->pagefault_disabled) {
++		to = (unsigned long) current->thread.segv_continue;
++		current->thread.segv_continue = NULL;
++	}
++	return to;
++}
++
++/*
++ * SIGILL, SIGTRAP, SIGFPE from guest code, a SIGBUS no page fault can cure
++ * and a SIGSEGV of code that left the guest's range (cohost_fault_entry): the
++ * guest's, as relay_signal()
+  */
+ void cohost_exec_relay(int sig, int code, unsigned long addr, struct uml_pt_regs *r)
+ {
+@@ -772,10 +797,10 @@ void cohost_exec_relay(int sig, int code, unsigned long addr, struct uml_pt_regs
+ 		send_sig_mceerr(code, (void __user *) addr, PAGE_SHIFT, current);
+ 		return;
+ 	}
+-	if (sig == SIGBUS) {
+-		/* a fault: the entry filled the faultinfo, as for SIGSEGV */
++	if (sig == SIGBUS || sig == SIGSEGV) {
++		/* a fault: the entry filled the faultinfo */
+ 		current->thread.arch.faultinfo = *UPT_FAULTINFO(r);
+-		if (code == BUS_MCEERR_AR) {
++		if (sig == SIGBUS && code == BUS_MCEERR_AR) {
+ 			atomic_inc(&cohost_stat_sigs);
+ 			force_sig_mceerr(code, (void __user *) addr, PAGE_SHIFT);
+ 			return;
+@@ -820,6 +845,13 @@ struct cohost_child {
+ 	unsigned int tls_order;
+ };
+ 
++unsigned long cohost_entry_stack(struct task_struct *p)
++{
++	struct cohost_child *c = READ_ONCE(p->thread.cohost_child);
++
++	return c && c->entry ? (unsigned long) page_address(c->entry) : 0;
++}
++
+ static int cohost_child_main(void *p)
+ {
+ 	struct cohost_child *c = p;
+diff --git a/arch/um/kernel/crash.c b/arch/um/kernel/crash.c
+new file mode 100644
+index 000000000..34422d5c3
+--- /dev/null
++++ b/arch/um/kernel/crash.c
+@@ -0,0 +1,232 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * What the kernel knows about a fault nobody can take, for the host side's
++ * report (os-Linux/crash.c, where the rules are).
++ *
++ * All of this runs in a signal handler of a task that may be damaged, with
++ * whatever locks it has. So: no locks, no printk, nothing that sleeps, not
++ * even a trylock (its unlock may have to wake somebody). What is read without
++ * the lock it needs may be wrong, once in a long while, in a line that only a
++ * human reads. It may also not be there: that fault ends the line, no more.
++ */
++#include <linux/dcache.h>
++#include <linux/fs.h>
++#include <linux/hardirq.h>
++#include <linux/irqflags.h>
++#include <linux/kallsyms.h>
++#include <linux/kernel.h>
++#include <linux/maple_tree.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/pgtable.h>
++#include <linux/rcupdate.h>
++#include <linux/sched.h>
++#include <linux/sched/task_stack.h>
++#include <linux/smp-internal.h>
++#include <linux/string.h>
++#include <asm/cohost.h>
++#include <asm/hostdev.h>
++#include <asm/sections.h>
++#include <as-layout.h>
++#include <crash.h>
++#include <os.h>
++
++/* a name from the guest: one word, and nothing that would start a line */
++static int crash_name(char *b, int len, const char *name, int max)
++{
++	int i;
++
++	for (i = 0; i < max && i < len - 1 && name[i]; i++)
++		b[i] = name[i] > ' ' && name[i] < 0x7f ? name[i] : '_';
++	b[i] = 0;
++	return i;
++}
++
++/* guest code or memory: which file, and where in it */
++static int crash_guest(char *b, int len, unsigned long addr)
++{
++	struct mm_struct *mm = current->mm;
++	struct vm_area_struct *vma;
++	int n;
++
++	if (!mm)
++		return 0;
++	guard(rcu)();
++	vma = mtree_load(&mm->mm_mt, addr);
++	if (!vma)
++		return scnprintf(b, len, "(not mapped)");
++	n = scnprintf(b, len, "(");
++	if (vma->vm_file)
++		n += crash_name(b + n, len - n, vma->vm_file->f_path.dentry->d_name.name, 48);
++	else
++		n += scnprintf(b + n, len - n, "anon");
++	return n + scnprintf(b + n, len - n, "+%#lx %c%c%c%s)",
++			     addr - vma->vm_start + (vma->vm_file ? vma->vm_pgoff << PAGE_SHIFT : 0),
++			     vma->vm_flags & VM_READ ? 'r' : '-',
++			     vma->vm_flags & VM_WRITE ? 'w' : '-',
++			     vma->vm_flags & VM_EXEC ? 'x' : '-',
++			     vma->vm_flags & VM_PFNMAP ? " device" : "");
++}
++
++static int crash_module(char *b, int len, unsigned long addr)
++{
++#ifdef CONFIG_MODULES
++	struct module *mod;
++
++	guard(rcu)();
++	mod = __module_address(addr);
++	if (mod)
++		return scnprintf(b, len, "[%s+%#lx]", mod->name,
++				 addr - (unsigned long) mod->mem[MOD_TEXT].base);
++#endif
++	return 0;
++}
++
++int um_crash_symbol(char *b, int len, unsigned long addr)
++{
++	char sym[KSYM_SYMBOL_LEN];
++	int n;
++
++	/* in this range alone the lookup needs no lock */
++	if (__is_kernel(addr) && (is_kernel_text(addr) || is_kernel_inittext(addr))) {
++		sprint_symbol(sym, addr);
++		return scnprintf(b, len, "%s", sym);
++	}
++	n = scnprintf(b, len, "%#lx", addr);
++	if (um_in_kernel_vm(addr))
++		return n + crash_module(b + n, len - n, addr);
++	if (addr >= PAGE_SIZE && addr < cohost_guest_top())
++		return n + crash_guest(b + n, len - n, addr);
++	return n;
++}
++
++int um_crash_is_text(unsigned long addr)
++{
++	char b[8];
++
++	return is_kernel_text(addr) || is_kernel_inittext(addr) ||
++	       (um_in_kernel_vm(addr) && crash_module(b, sizeof(b), addr));
++}
++
++/* a page of vmalloc space or the module window: does init_mm have it? */
++static int crash_pte(char *b, int len, unsigned long addr)
++{
++	pgd_t *pgd = pgd_offset_k(addr);
++	p4d_t *p4d;
++	pud_t *pud;
++	pmd_t *pmd;
++	pte_t pte;
++
++	if (!pgd_present(*pgd))
++		return scnprintf(b, len, ", no pgd");
++	p4d = p4d_offset(pgd, addr);
++	if (!p4d_present(*p4d))
++		return scnprintf(b, len, ", no p4d");
++	pud = pud_offset(p4d, addr);
++	if (!pud_present(*pud))
++		return scnprintf(b, len, ", no pud");
++	pmd = pmd_offset(pud, addr);
++	if (!pmd_present(*pmd))
++		return scnprintf(b, len, ", no page table");
++	pte = *pte_offset_kernel(pmd, addr);
++	return scnprintf(b, len, ", pte %#llx%s", (unsigned long long) pte_val(pte),
++			 pte_present(pte) ? "" : " not present");
++}
++
++int um_crash_addr(char *b, int len, unsigned long addr)
++{
++	unsigned long top = cohost_guest_top();
++	char sym[KSYM_SYMBOL_LEN];
++	int n;
++
++	if (addr < PAGE_SIZE)
++		return scnprintf(b, len, "%#lx: a null pointer", addr);
++	if (um_hits_devwin(addr, addr + 1)) {
++		n = scnprintf(b, len, "%#lx: the device window ", addr);
++		return n + crash_guest(b + n, len - n, addr);
++	}
++	if (addr < top) {
++		n = scnprintf(b, len, "%#lx: guest memory ", addr);
++		return n + crash_guest(b + n, len - n, addr);
++	}
++	if (um_in_kernel_vm(addr)) {
++		n = scnprintf(b, len, "%#lx: %s", addr,
++			      addr >= start_vm && addr < end_vm ? "vmalloc" : "the module window");
++		n += crash_module(b + n, len - n, addr);
++		return n + crash_pte(b + n, len - n, addr);
++	}
++	if (__is_kernel(addr)) {
++		sprint_symbol(sym, addr);
++		return scnprintf(b, len, "%#lx: the kernel's %s %s", addr,
++				 is_kernel_text(addr) ? "text" :
++				 is_kernel_rodata(addr) ? "rodata" : "image", sym);
++	}
++	if (addr >= uml_physmem && addr < high_physmem) {
++		struct page *page = virt_to_page((void *) addr);
++
++		return scnprintf(b, len, "%#lx: the direct map, pfn %#lx refs %d flags %#lx",
++				 addr, page_to_pfn(page), page_ref_count(page),
++				 page->flags.f);
++	}
++	if (addr >= (1UL << 48))
++		return scnprintf(b, len, "%#lx: no address at all", addr);
++	return scnprintf(b, len, "%#lx: outside the guest and the kernel (the host's?)", addr);
++}
++
++int um_crash_task(char *b, int len)
++{
++	struct task_struct *p = current;
++	int n;
++
++	n = scnprintf(b, len, "pid %d (", READ_ONCE(p->pid));
++	n += crash_name(b + n, len - n, p->comm, TASK_COMM_LEN);
++	n += scnprintf(b + n, len - n, ") of %d (", READ_ONCE(p->tgid));
++	n += crash_name(b + n, len - n, p->group_leader->comm, TASK_COMM_LEN);
++	return n + scnprintf(b + n, len - n, ") on cpu %d, %s", raw_smp_processor_id(),
++			     os_cohost_is_borrower() ? "in its borrower" :
++			     "in the kernel process");
++}
++
++int um_crash_state(char *b, int len)
++{
++	struct task_struct *p = current;
++	struct uml_pt_regs *r = &p->thread.regs.regs;
++	struct os_cohost_home *h = READ_ONCE(p->thread.cohost_home);
++	int n;
++
++	n = scnprintf(b, len, "syscall %ld, number %lu of its task, preempt %#x irqs %s pagefault_disabled %d nofault %#lx",
++		      (long) UPT_SYSCALL_NR(r), h ? h->nsys : 0UL, preempt_count(),
++		      um_get_signals() ? "on" : "off", p->pagefault_disabled,
++		      (unsigned long) p->thread.segv_continue);
++	if (!p->mm)
++		return n;
++	n += scnprintf(b + n, len - n, ", the guest was at pc ");
++	n += um_crash_symbol(b + n, len - n, UPT_IP(r));
++	return n + scnprintf(b + n, len - n, " sp %#lx tls %#lx", UPT_SP(r), UPT_TLS(r));
++}
++
++const char *um_crash_stack(unsigned long sp, unsigned long *lo)
++{
++	unsigned long base = cohost_entry_stack(current);
++	int cpu;
++
++	if (sp >= PAGE_SIZE && sp < cohost_guest_top()) {
++		*lo = 0;
++		return "a guest stack";
++	}
++	/* the lowest page is the host side's (COHOST_PP_SPACE) */
++	if (base && sp >= base && sp < base + (PAGE_SIZE << COHOST_ENTRY_ORDER)) {
++		*lo = base + PAGE_SIZE;
++		return "its entry stack";
++	}
++	for (cpu = 0; cpu < NR_CPUS; cpu++) {
++		*lo = (unsigned long) cpu_irqstacks[cpu];
++		if (sp >= *lo && sp < *lo + THREAD_SIZE)
++			return cpu == raw_smp_processor_id() ? "the cpu's signal stack" :
++							       "another cpu's signal stack";
++	}
++	*lo = (unsigned long) task_stack_page(current);
++	if (sp >= *lo && sp < *lo + THREAD_SIZE)
++		return "its kernel stack";
++	return NULL;
++}
+diff --git a/arch/um/kernel/trap.c b/arch/um/kernel/trap.c
+index 2a25cf255..da4a1564f 100644
+--- a/arch/um/kernel/trap.c
++++ b/arch/um/kernel/trap.c
+@@ -16,6 +16,7 @@
+ #include <asm/cohost.h>
+ #include <arch.h>
+ #include <as-layout.h>
++#include <crash.h>
+ #include <kern_util.h>
+ #include <os.h>
+ #include <skas.h>
+@@ -603,6 +604,40 @@ void segv_handler(int sig, struct siginfo *unused_si, struct uml_pt_regs *regs,
+ 	segv(*fi, UPT_IP(regs), UPT_IS_USER(regs), regs, mc);
+ }
+ 
++/*
++ * panic() is next: say the fault on the host's stderr first. A panic takes
++ * locks and works long before anything of it is out.
++ */
++static void segv_dead(const char *what, long err, void *mc)
++{
++	if (mc)
++		os_crash_mc(OS_CRASH_DEAD, what, SIGSEGV, 0, err, mc);
++}
++
++/*
++ * A kernel address that init_mm has no page for: another CPU may be about to
++ * set the PTE, or to be done with one, so the access is tried again. Has this
++ * been going on for the same address for too long?
++ */
++#define KVM_FAULT_AGAIN	1000
++
++static DEFINE_PER_CPU(struct kvm_fault { unsigned long addr; int n; u64 since; }, kvm_fault);
++
++static bool kvm_fault_stuck(unsigned long address)
++{
++	struct kvm_fault *f = raw_cpu_ptr(&kvm_fault);
++
++	if (f->addr != address || !f->n || os_cohost_now_ns() - f->since > 10 * NSEC_PER_SEC) {
++		f->addr = address;
++		f->n = 0;
++		f->since = os_cohost_now_ns();
++	}
++	if (++f->n < KVM_FAULT_AGAIN)
++		return false;
++	f->n = 0;
++	return true;
++}
++
+ /*
+  * We give a *copy* of the faultinfo in the regs to segv.
+  * This must be done, since nesting SEGVs could overwrite
+@@ -624,9 +659,11 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
+ 	    um_tlb_kernel_syncing()) {
+ 		/* faulted while syncing init_mm: map the page, see um_tlb_sync() */
+ 		err = um_tlb_map_kernel_page(address);
+-		if (err)
++		if (err) {
++			segv_dead("kernel fault while syncing", err, mc);
+ 			panic("Kernel fault at 0x%lx while syncing kernel TLBs: %d",
+ 			      address, err);
++		}
+ 		goto out;
+ 	}
+ 	if (!is_user && um_in_kernel_vm(address)) {
+@@ -646,7 +683,18 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
+ 		 */
+ 		if (os_cohost_kvm_tracking()) {
+ 			os_cohost_kvm_catch_up();
+-			um_tlb_map_kernel_page(address);
++			err = um_tlb_map_kernel_page(address);
++			if (unlikely(err == -EFAULT) && mc && current->pagefault_disabled &&
++			    current->thread.segv_continue) {
++				/* copy_from_kernel_nofault(): it asked, and this is the answer */
++				mc_set_rip(mc, current->thread.segv_continue);
++				current->thread.segv_continue = NULL;
++			} else if (unlikely(err) && kvm_fault_stuck(address)) {
++				segv_dead("kernel fault, there is no such page", err, mc);
++				show_regs(container_of(regs, struct pt_regs, regs));
++				panic("Kernel fault at 0x%lx, ip 0x%lx: no such page: %d",
++				      address, ip, err);
++			}
+ 		}
+ 		goto out;
+ 	}
+@@ -657,6 +705,7 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
+ 			      address, ip, is_write ? "write" : "read");
+ 		}
+ 		if (!current->thread.segv_continue) {
++			segv_dead("kernel fault with page faults disabled", 0, mc);
+ 			show_regs(container_of(regs, struct pt_regs, regs));
+ 			panic("Segfault without recovery target: addr 0x%lx, ip 0x%lx, %s",
+ 			      address, ip, is_write ? "write" : "read");
+@@ -666,11 +715,13 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
+ 		goto out;
+ 	}
+ 	else if (current->mm == NULL) {
++		segv_dead("kernel fault in a kernel thread", 0, mc);
+ 		show_regs(container_of(regs, struct pt_regs, regs));
+ 		panic("Segfault with no mm: addr 0x%lx, ip 0x%lx, %s",
+ 			      address, ip, is_write ? "write" : "read");
+ 	}
+ 	else if (!is_user && address > PAGE_SIZE && address < TASK_SIZE) {
++		segv_dead("kernel fault, a guest address", 0, mc);
+ 		show_regs(container_of(regs, struct pt_regs, regs));
+ 		panic("Kernel tried to access user memory at addr 0x%lx, ip 0x%lx",
+ 		       address, ip);
+@@ -695,6 +746,7 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
+ 		goto out;
+ 
+ 	if (!is_user) {
++		segv_dead("kernel fault", err, mc);
+ 		show_regs(container_of(regs, struct pt_regs, regs));
+ 		panic("Kernel mode fault at addr 0x%lx, ip 0x%lx",
+ 		      address, ip);
+@@ -723,6 +775,8 @@ void relay_signal(int sig, struct siginfo *si, struct uml_pt_regs *regs,
+ {
+ 	int code, err;
+ 	if (!UPT_IS_USER(regs)) {
++		if (mc)
++			os_crash_mc(OS_CRASH_DEAD, "a signal in kernel code", sig, si->si_code, 0, mc);
+ 		if (sig == SIGBUS)
+ 			printk(KERN_ERR "Bus error - the host /dev/shm or /tmp "
+ 			       "mount likely just ran out of space\n");
+diff --git a/arch/um/os-Linux/Makefile b/arch/um/os-Linux/Makefile
+index 4d2b4146a..fef4289be 100644
+--- a/arch/um/os-Linux/Makefile
++++ b/arch/um/os-Linux/Makefile
+@@ -6,17 +6,20 @@
+ # Don't instrument UML-specific code
+ KCOV_INSTRUMENT                := n
+ 
+-obj-y = cohost.o elf_aux.o execvp.o file.o helper.o irq.o main.o mem.o process.o \
++obj-y = cohost.o crash.o elf_aux.o execvp.o file.o helper.o irq.o main.o mem.o process.o \
+ 	registers.o sigio.o signal.o start_up.o time.o tty.o \
+ 	umid.o user_syms.o util.o skas/
+ 
+ CFLAGS_signal.o += -Wframe-larger-than=4096
+ 
++# it runs where the thread's own data may be anything
++CFLAGS_crash.o += -fno-stack-protector
++
+ CFLAGS_main.o += -Wno-frame-larger-than
+ 
+ obj-$(CONFIG_SMP) += smp.o
+ 
+-USER_OBJS := $(user-objs-y) cohost.o elf_aux.o execvp.o file.o helper.o irq.o \
++USER_OBJS := $(user-objs-y) cohost.o crash.o elf_aux.o execvp.o file.o helper.o irq.o \
+ 	main.o mem.o process.o registers.o sigio.o signal.o start_up.o time.o \
+ 	tty.o umid.o util.o smp.o
+ 
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index 12bc7646d..18c7f6670 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -91,6 +91,7 @@
+ #include <longjmp.h>
+ #include <smp.h>
+ #include <cohost_prof.h>
++#include <crash.h>
+ #include <devwin.h>
+ #include "internal.h"
+ 
+@@ -374,6 +375,7 @@ static void *spawner_main(void *unused)
+ 	sigfillset(&all);
+ 	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, NULL, _NSIG / 8);
+ 	__atomic_store_n(&spawner_tid, syscall(__NR_gettid), __ATOMIC_RELEASE);
++	os_crash_thread("the spawner", 0);
+ 	sp_tune_pin();		/* cohost_spawn_cpus= on the command line: from the start */
+ 	for (;;) {
+ 		unsigned long spin = sp_spin_us();
+@@ -410,8 +412,11 @@ static void *spawner_main(void *unused)
+ 			/* 0075: the child reads it (borrower_start()): the registry is shared */
+ 			sp.t_clone0 = mono_ns();
+ 			__atomic_store_n(&reg[sp.slot].t_clone0, sp.t_clone0, __ATOMIC_RELEASE);
++			/* blocked in the child from its first instruction, as ever */
++			os_crash_thread_mask(1);
+ 			sp.pid = cohost_raw_clone(CLONE_FILES, sp.stack, NULL, sp.fn, sp.arg);
+ 			sp.t_clone1 = mono_ns();
++			os_crash_thread_mask(0);
+ 		}
+ #else
+ 		sp.pid = -ENOSYS;
+@@ -469,6 +474,7 @@ int os_cohost_init(void)
+ 	os_cohost_thread_tls_size();
+ 	/* the tick profile; before the reaper, which would count its child as foreign */
+ 	cohost_prof_start();
++	os_prof_peek_setup();
+ 	/* 0053: before any borrower: nothing may exit unwaited for */
+ 	err = reaper_start();
+ 	if (err)
+@@ -1317,6 +1323,10 @@ struct cohost_perproc {
+ 	unsigned long irqs;
+ 	/* C1.8b: SIGILL, SIGTRAP, SIGFPE from guest code go to the guest */
+ 	void (*relay)(int sig, int code, unsigned long addr, struct uml_pt_regs *r);
++	/* faults of kernel code: how deep they are nested, and the same one again */
++	int kdepth, kf_n;
++	unsigned long kf_addr, kf_pc, kf_entries;
++	int crash;		/* the report of why its task is given up, 0: none */
+ };
+ 
+ static __thread struct cohost_perproc *self_pp;
+@@ -2260,6 +2270,75 @@ static int cohost_bus_is_guests(int code)
+ 	return code == BUS_ADRALN || code == BUS_MCEERR_AR || code == BUS_MCEERR_AO;
+ }
+ 
++/*
++ * Did guest code jump out of the guest's range, to a pc >= guest_top? Kernel
++ * code has the host's TLS, but for the first and last instructions of the
++ * entry handlers, on their own stack, and for the stub of cohost_svc=.
++ * Handed to kfault that would be the end of the whole process, or, where the
++ * kernel has a page there that may not be executed, a fault without end. It
++ * is the guest's bug, and an ordinary one: a SIGSEGV, as on a real machine.
++ */
++static inline __attribute__((always_inline)) int
++cohost_guest_jumped(struct cohost_perproc *pp, const mcontext_t *mc, unsigned long guest_tp)
++{
++	return guest_tp != pp->host_tp && pp->user_exit && pp->relay &&
++	       mc->sp - (unsigned long) pp >= COHOST_ENTRY_SIZE &&
++	       !(cohost_svc_on && mc->pc >= (unsigned long) cohost_svc_lo &&
++		 mc->pc <= (unsigned long) cohost_svc_restart + 8);
++}
++
++#define KF_AGAIN	100000	/* the same fault in one syscall */
++#define KF_DEEP		8	/* one in the other: 2 have been seen */
++
++/*
++ * A fault of kernel code. 0: go on. Not 0: nothing can be done about it, and
++ * it has been said (os-Linux/crash.c).
++ */
++static __attribute__((__noinline__)) int
++cohost_kernel_fault(struct cohost_perproc *pp, int sig, siginfo_t *si, mcontext_t *mc)
++{
++	unsigned long addr = (unsigned long) si->si_addr, to;
++	const char *what = "lost";
++	int err;
++
++	if (pp->kdepth >= KF_DEEP) {
++		what = "lost, faults in the fault handler";
++		err = -EOVERFLOW;
++	} else if (!pp->kfault) {
++		err = -ENOSYS;
++	} else {
++		pp->kdepth++;
++		err = pp->kfault(addr, mc->pc);
++		pp->kdepth--;
++	}
++	if (!err) {
++		if (pp->kf_addr != addr || pp->kf_pc != mc->pc || pp->kf_entries != pp->entries) {
++			pp->kf_addr = addr;
++			pp->kf_pc = mc->pc;
++			pp->kf_entries = pp->entries;
++			pp->kf_n = 0;
++		}
++		if (__builtin_expect(++pp->kf_n < KF_AGAIN, 1))
++			return 0;
++		what = "lost, the page is there but the fault comes again";
++		err = -ELOOP;
++	}
++	/* copy_from_kernel_nofault() and the like: it was a question */
++	to = sig == SIGSEGV && err == -EFAULT ? cohost_nofault_target() : 0;
++	if (to) {
++		mc->pc = to;
++		return 0;
++	}
++	pp->crash = os_crash_mc(OS_CRASH_LOST, what, sig, si->si_code, err, mc);
++	return err;
++}
++
++/* cohost_lost(): the number of the report that belongs to it, 0: none */
++int os_cohost_crash_no(void)
++{
++	return self_pp ? self_pp->crash : 0;
++}
++
+ /*
+  * C1.9a: run a whole guest program in this process. Three more entries,
+  * all on the sigaltstack and all switching TLS first:
+@@ -2278,16 +2357,17 @@ cohost_fault_entry(int sig, siginfo_t *si, void *ctx)
+ 	ucontext_t *uc = ctx;
+ 	struct uml_pt_regs *r;
+ 	unsigned long guest_tp, esr, ip = uc->uc_mcontext.pc;
+-	int is_write, err;
++	int is_write, err, jumped = 0;
+ 
+ 	asm volatile("mrs %0, tpidr_el0" : "=r" (guest_tp));
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (pp->host_tp) : "memory");
+-	if (uc->uc_mcontext.pc >= pp->guest_top) {
++	if (uc->uc_mcontext.pc >= pp->guest_top)
++		jumped = cohost_guest_jumped(pp, &uc->uc_mcontext, guest_tp);
++	if (uc->uc_mcontext.pc >= pp->guest_top && !jumped) {
+ 		if (sig == SIGBUS && si->si_code == BUS_MCEERR_AO)
+ 			return;		/* see cohost_bus_is_guests() */
+ 		/* Kernel code: kernel memory not mapped here yet. */
+-		if (!pp->kfault ||
+-		    pp->kfault((unsigned long) si->si_addr, uc->uc_mcontext.pc))
++		if (cohost_kernel_fault(pp, sig, si, &uc->uc_mcontext))
+ 			os_cohost_leave(-1000 - sig);
+ 		/* or, in the syscall stub, the guest's (cohost_svc=): as it was */
+ 		if (__builtin_expect(cohost_svc_on, 0))
+@@ -2300,8 +2380,11 @@ cohost_fault_entry(int sig, siginfo_t *si, void *ctx)
+ 	if (!pp->user_exit) {
+ 		/* the C1.6-C1.9a prototypes: resolve and retry, nothing more */
+ 		err = pp->fault((unsigned long) si->si_addr, uc->uc_mcontext.pc, is_write);
+-		if (err)
++		if (err) {
++			pp->crash = os_crash_mc(OS_CRASH_LOST, "lost, a guest fault", sig,
++						si->si_code, err, &uc->uc_mcontext);
+ 			os_cohost_leave(-2000 + err);
++		}
+ 		cohost_canary_check(pp);
+ 		asm volatile("msr tpidr_el0, %0" : : "r" (guest_tp) : "memory");
+ 		return;
+@@ -2321,12 +2404,20 @@ cohost_fault_entry(int sig, siginfo_t *si, void *ctx)
+ 	REGS_TLS(r->gp) = guest_tp;
+ 	UPT_SYSCALL_NR(r) = -1;		/* as cohost_async_handler() */
+ 	cohost_async(SIG_UNBLOCK);
+-	if (sig == SIGBUS && pp->relay && cohost_bus_is_guests(si->si_code)) {
++	if (__builtin_expect(jumped, 0)) {
++		os_crash_mc(OS_CRASH_JUMP, "guest jump out of its range, a signal for it", sig,
++			    si->si_code, 0, &uc->uc_mcontext);
++		pp->relay(sig, si->si_code > 0 && si->si_code < SI_KERNEL ? si->si_code : SEGV_MAPERR,
++			  (unsigned long) si->si_addr, r);
++	} else if (sig == SIGBUS && pp->relay && cohost_bus_is_guests(si->si_code)) {
+ 		pp->relay(sig, si->si_code, (unsigned long) si->si_addr, r);
+ 	} else {
+ 		err = pp->fault((unsigned long) si->si_addr, ip, is_write);
+-		if (err)
++		if (err) {
++			pp->crash = os_crash_mc(OS_CRASH_LOST, "lost, a guest fault", sig,
++						si->si_code, err, &uc->uc_mcontext);
+ 			os_cohost_leave(-2000 + err);
++		}
+ 	}
+ 	pp->user_exit(r);
+ 	cohost_async(SIG_BLOCK);
+@@ -2350,9 +2441,13 @@ cohost_relay_entry(int sig, siginfo_t *si, void *ctx)
+ 	unsigned long guest_tp;
+ 
+ 	asm volatile("mrs %0, tpidr_el0" : "=r" (guest_tp));
+-	if (guest_tp == pp->host_tp || uc->uc_mcontext.pc >= pp->guest_top)
+-		os_cohost_leave(-3000 - sig);
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (pp->host_tp) : "memory");
++	if (__builtin_expect(guest_tp == pp->host_tp || (uc->uc_mcontext.pc >= pp->guest_top &&
++				!cohost_guest_jumped(pp, &uc->uc_mcontext, guest_tp)), 0)) {
++		pp->crash = os_crash_mc(OS_CRASH_LOST, "lost, a trap in kernel code", sig,
++					si->si_code, 0, &uc->uc_mcontext);
++		os_cohost_leave(-3000 - sig);
++	}
+ 	r = pp->regs();
+ 	if (__builtin_expect(cohost_svc_on, 0))
+ 		cohost_svc_undo(svc_of(pp), &uc->uc_mcontext);
+@@ -2671,6 +2766,7 @@ void os_cohost_leave(long code)
+ 	struct cohost_perproc *pp = self_pp;
+ 
+ 	pp->leave_code = code;
++	pp->kdepth = 0;
+ 	longjmp(pp->leave, 1);
+ 	__builtin_unreachable();
+ }
+@@ -5369,16 +5465,26 @@ unsigned long long os_prof_ns(unsigned long long ticks)
+  * let a child of no other use try it first. The stack is the kernel's, so
+  * shared with the child: CLONE_VFORK keeps this thread off it meanwhile.
+  */
+-static int peek_ok;
++static int peek_ok, peek_tried;
++
++int os_prof_can_peek(void)
++{
++	return peek_ok;
++}
+ 
++/* The profile, and os_cohost_init() for os-Linux/crash.c: whoever comes first */
+ int os_prof_peek_setup(void)
+ {
+ #ifdef __aarch64__
+ 	unsigned long from[2] = { 1, 2 }, to[2] = { };
+ 	struct iovec here = { to, sizeof(to) }, there = { from, sizeof(from) };
+ 	int status = -1;
+-	long pid = wd_sys(__NR_clone, CLONE_VFORK, 0, 0, 0, 0);
++	long pid;
+ 
++	if (peek_tried)
++		return peek_ok;
++	peek_tried = 1;
++	pid = wd_sys(__NR_clone, CLONE_VFORK, 0, 0, 0, 0);
+ 	if (!pid)
+ 		for (;;)
+ 			wd_sys(__NR_exit_group,
+@@ -5668,6 +5774,8 @@ static void *wd_main(void *unused)
+ 	struct timespec second = { 1, 0 };
+ 	int cpu, stalled, n, skips = 0;
+ 
++	/* it only looks at the kernel, which can do without it */
++	os_crash_thread("the watchdog", 1);
+ 	for (;;) {
+ 		s0 = mono_ns();
+ 		nanosleep(&second, NULL);
+@@ -6046,6 +6154,7 @@ static void *reaper_main(void *unused)
+ 	sigdelset(&all, COHOST_WD_SIGNAL);	/* the watchdog's dump shows it too */
+ 	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, NULL, _NSIG / 8);
+ 	__atomic_store_n(&reaper_tid, syscall(__NR_gettid), __ATOMIC_RELEASE);
++	os_crash_thread("the reaper", 0);
+ 	for (;;) {
+ 		if (!reaper_nforeign) {
+ 			seen = __atomic_load_n(&reg_spawned, __ATOMIC_ACQUIRE);
+diff --git a/arch/um/os-Linux/crash.c b/arch/um/os-Linux/crash.c
+new file mode 100644
+index 000000000..0c8f1562a
+--- /dev/null
++++ b/arch/um/os-Linux/crash.c
+@@ -0,0 +1,663 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Reports of faults nobody can take.
++ *
++ * A co-hosted task whose kernel code hits a fault the kernel cannot resolve
++ * is given up ("cohost: lost ... err=-1011"), and the kernel process, or one
++ * of its host threads, may die of a signal before anything can be printed.
++ * What is known then -- the address, the pc, the stack -- is gone a moment
++ * later. So it is said here first, from the signal handler, on the host's
++ * stderr, where the watchdog writes too:
++ *
++ *	cohost: fault #1: lost: signal 11 code 1 addr 0x.. pc 0x.. ...
++ *	cohost: fault #1: pid 812 (RenderThread) ...
++ *
++ * The process may be damaged in any way. Hence:
++ *  - only raw system calls and the few functions here: no libc, no errno, no
++ *    locks, no printk, no stack protector (the Makefile);
++ *  - the first line needs nothing but the signal frame;
++ *  - memory a register points to is read with process_vm_readv(), where a bad
++ *    address is an error and not one more fault;
++ *  - the kernel's part (kernel/crash.c) reads kernel data directly and can
++ *    fault. Such a fault comes back to os_crash_report(), by whatever way
++ *    the first one did, finds its thread here already, and gives up only the
++ *    line that was being made;
++ *  - on a stack that is nearly full it is the short form: no symbols.
++ *
++ * Static memory only, in the image's bss and so shared by all processes of
++ * the kernel: a few slots, each its thread's until the report is out.
++ */
++#include <errno.h>
++#include <signal.h>
++#include <stddef.h>
++#include <time.h>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <sys/ucontext.h>
++#include <sys/uio.h>
++#include <longjmp.h>
++#include <crash.h>
++#include <cohost_prof.h>
++#ifdef __aarch64__
++#include <sysdep/faultinfo.h>
++#include <sysdep/mcontext.h>
++#endif
++
++#define CRASH_SLOTS	4
++#define CRASH_FIRST	16	/* these are always said */
++#define CRASH_GAP_NS	10000000000ULL	/* and then one in so long */
++#define CRASH_FRAMES	16
++#define CRASH_SCAN	256	/* words of the stack, if the frame pointer leads nowhere */
++#define CRASH_MAPS_MAX	(16UL << 20)
++#define CRASH_FULL_ROOM	7168UL	/* a host signal frame (4.7 KiB seen) and some */
++#define CRASH_THREAD_STACK	(64UL << 10)
++
++#define R_SP	31
++#define R_PC	32
++#define R_PSTATE	33
++
++struct crash_slot {
++	int tid, pid;		/* whose; 0: free */
++	int no;
++	unsigned int tag;	/* length of the line's head */
++	const struct os_crash *c;
++	volatile int brief;
++	/* the second fault */
++	int sig2;
++	unsigned long addr2, pc2;
++	jmp_buf jb;
++	unsigned long frames[CRASH_SCAN];
++	char line[768];
++	char buf[2048];		/* of /proc/self/maps */
++	char map[256];
++};
++static struct crash_slot slots[CRASH_SLOTS];
++
++static struct {
++	int n;			/* so far */
++	int left;		/* left out since the last one that was not */
++	unsigned long long at;
++} seen[OS_CRASH_KINDS];
++static int crash_no;
++
++/* ---- raw system calls ---- */
++#ifdef __aarch64__
++static long sys5(long nr, long a0, long a1, long a2, long a3, long a4, long a5)
++{
++	register long x8 asm("x8") = nr;
++	register long x0 asm("x0") = a0;
++	register long x1 asm("x1") = a1;
++	register long x2 asm("x2") = a2;
++	register long x3 asm("x3") = a3;
++	register long x4 asm("x4") = a4;
++	register long x5 asm("x5") = a5;
++
++	asm volatile("svc #0" : "+r" (x0) : "r" (x8), "r" (x1), "r" (x2), "r" (x3),
++		     "r" (x4), "r" (x5) : "memory");
++	return x0;
++}
++#elif defined(__x86_64__)
++static long sys5(long nr, long a0, long a1, long a2, long a3, long a4, long a5)
++{
++	register long r10 asm("r10") = a3;
++	register long r8 asm("r8") = a4;
++	register long r9 asm("r9") = a5;
++
++	asm volatile("syscall" : "+a" (nr) : "D" (a0), "S" (a1), "d" (a2), "r" (r10),
++		     "r" (r8), "r" (r9) : "rcx", "r11", "memory");
++	return nr;
++}
++#endif
++#define sys(nr, a, b, c, d) \
++	sys5(nr, (long) (a), (long) (b), (long) (c), (long) (d), 0, 0)
++
++static unsigned long long crash_ns(void)
++{
++	struct timespec t = { 0, 0 };
++
++	sys(__NR_clock_gettime, CLOCK_MONOTONIC, &t, 0, 0);
++	return t.tv_sec * 1000000000ULL + t.tv_nsec;
++}
++
++static void crash_nap(long ns)
++{
++	struct timespec t = { 0, ns };
++
++	sys(__NR_nanosleep, &t, 0, 0, 0);
++}
++
++static void crash_write(const char *b, unsigned int n)
++{
++	int tries = 0;
++
++	while (n) {
++		long k = sys(__NR_write, 2, b, n, 0);
++
++		if (k > 0) {
++			b += k;
++			n -= k;
++		} else if ((k == -EAGAIN || k == -EINTR) && tries++ < 50) {
++			crash_nap(1000000);
++		} else {
++			return;
++		}
++	}
++}
++
++/* ---- text ---- */
++static void put_s(struct crash_slot *s, unsigned int *n, const char *p)
++{
++	while (p && *p && *n < sizeof(s->line) - 2)
++		s->line[(*n)++] = *p++;
++}
++
++static void put_u(struct crash_slot *s, unsigned int *n, unsigned long v, unsigned int base)
++{
++	char b[24];
++	int i = sizeof(b);
++
++	b[--i] = 0;
++	do
++		b[--i] = "0123456789abcdef"[v % base];
++	while (v /= base);
++	if (base == 16)
++		put_s(s, n, "0x");
++	put_s(s, n, b + i);
++}
++
++static void put_d(struct crash_slot *s, unsigned int *n, long v)
++{
++	if (v < 0)
++		put_s(s, n, "-");
++	put_u(s, n, v < 0 ? -(unsigned long) v : v, 10);
++}
++
++/* " name value" */
++static void put_x(struct crash_slot *s, unsigned int *n, const char *name, unsigned long v)
++{
++	put_s(s, n, name);
++	put_u(s, n, v, 16);
++}
++
++/* the head every line has; what a reader greps for */
++static void crash_head(struct crash_slot *s, unsigned int *n)
++{
++	*n = 0;
++	put_s(s, n, "cohost: fault #");
++	put_u(s, n, s->no, 10);
++	put_s(s, n, ": ");
++	s->tag = *n;
++}
++
++static void crash_say(struct crash_slot *s, unsigned int *n)
++{
++	if (*n > s->tag) {
++		s->line[(*n)++] = '\n';
++		crash_write(s->line, *n);
++	}
++	crash_head(s, n);
++}
++
++/* what one of the kernel's functions writes; its return value is not trusted */
++static void put_k(struct crash_slot *s, unsigned int *n, int (*fn)(char *b, int len))
++{
++	int room = sizeof(s->line) - 2 - *n, k = room > 1 ? fn(s->line + *n, room) : 0;
++
++	if (k > 0)
++		*n += k < room ? k : room - 1;
++}
++
++static void put_a(struct crash_slot *s, unsigned int *n,
++		  int (*fn)(char *b, int len, unsigned long addr), unsigned long addr)
++{
++	int room = sizeof(s->line) - 2 - *n, k;
++
++	if (s->brief) {
++		put_u(s, n, addr, 16);
++		return;
++	}
++	k = room > 1 ? fn(s->line + *n, room, addr) : 0;
++	if (k > 0)
++		*n += k < room ? k : room - 1;
++}
++
++/* ---- memory that may not be there ---- */
++static long crash_peek(unsigned long from, void *to, unsigned long len)
++{
++	struct iovec here = { to, len }, there = { (void *) from, len };
++
++	if (!os_prof_can_peek())
++		return -1;
++	return sys5(__NR_process_vm_readv, sys(__NR_getpid, 0, 0, 0, 0), (long) &here, 1,
++		    (long) &there, 1, 0);
++}
++
++/* ---- the lines ---- */
++
++/* 1: nothing but the frame */
++static void line_frame(struct crash_slot *s, unsigned int *n)
++{
++	const struct os_crash *c = s->c;
++
++	put_s(s, n, c->what);
++	put_s(s, n, ": signal ");
++	put_d(s, n, c->sig);
++	put_s(s, n, " code ");
++	put_d(s, n, c->code);
++	put_x(s, n, " addr ", c->addr);
++	put_x(s, n, " pc ", c->r[R_PC]);
++	put_x(s, n, " lr ", c->r[30]);
++	put_x(s, n, " sp ", c->r[R_SP]);
++	put_x(s, n, " esr ", c->esr);
++	put_s(s, n, " err ");
++	put_d(s, n, c->err);
++	put_s(s, n, " host ");
++	put_d(s, n, s->pid);
++	put_s(s, n, "/");
++	put_d(s, n, s->tid);
++	crash_say(s, n);
++}
++
++static void line_task(struct crash_slot *s, unsigned int *n)
++{
++	put_k(s, n, um_crash_task);
++	crash_say(s, n);
++}
++
++static void line_addr(struct crash_slot *s, unsigned int *n)
++{
++	unsigned long esr = s->c->esr, ec = esr >> 26 & 0x3f;
++
++	/* arm64: instruction and data aborts, WnR, CM; as UM_ESR_IS_WRITE() */
++	put_s(s, n, ec == 0x20 || ec == 0x21 ? "jump to " :
++		    ec != 0x24 && ec != 0x25 ? "access to " :
++		    (esr & 1 << 6) && !(esr & 1 << 8) ? "write to " : "read of ");
++	put_a(s, n, um_crash_addr, s->c->addr);
++	crash_say(s, n);
++}
++
++static void line_code(struct crash_slot *s, unsigned int *n)
++{
++	const unsigned long *r = s->c->r;
++	unsigned long lo = 0;
++	const char *stack;
++
++	put_s(s, n, "pc ");
++	put_a(s, n, um_crash_symbol, r[R_PC]);
++	put_s(s, n, " lr ");
++	put_a(s, n, um_crash_symbol, r[30]);
++	stack = um_crash_stack(r[R_SP], &lo);
++	put_s(s, n, ", on ");
++	put_s(s, n, stack ? stack : "no stack that is known");
++	if (stack) {
++		put_s(s, n, ", ");
++		put_d(s, n, r[R_SP] - lo);
++		put_s(s, n, " bytes left");
++	}
++	crash_say(s, n);
++}
++
++static void line_state(struct crash_slot *s, unsigned int *n)
++{
++	put_k(s, n, um_crash_state);
++	crash_say(s, n);
++}
++
++static int hexdig(char c)
++{
++	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
++}
++
++/* the start and the end of a line of /proc/self/maps; 0 if it is none */
++static int map_range(const char *p, unsigned long *lo, unsigned long *hi)
++{
++	unsigned long *v = lo;
++
++	for (*lo = *hi = 0; *p; p++) {
++		if (hexdig(*p) >= 0)
++			*v = *v << 4 | hexdig(*p);
++		else if (*p == '-' && v == lo)
++			v = hi;
++		else
++			return *p == ' ' && v == hi;
++	}
++	return 0;
++}
++
++/* what the host has at addr: the line of its map, or the hole */
++static void line_map(struct crash_slot *s, unsigned int *n, const char *of, unsigned long addr)
++{
++	unsigned long lo, hi, below = 0, total = 0;
++	unsigned int k = 0;
++	long fd, got = 0, i;
++	int found = 0;
++
++	fd = sys(__NR_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
++	if (fd < 0)
++		return;
++	put_s(s, n, "host map at the ");
++	put_s(s, n, of);
++	put_s(s, n, ": ");
++	while (!found && total < CRASH_MAPS_MAX &&
++	       (got = sys(__NR_read, fd, s->buf, sizeof(s->buf), 0)) > 0) {
++		total += got;
++		for (i = 0; i < got && !found; i++) {
++			if (s->buf[i] != '\n') {
++				if (k < sizeof(s->map) - 1)
++					s->map[k++] = s->buf[i];
++				continue;
++			}
++			s->map[k] = 0;
++			k = 0;
++			if (!map_range(s->map, &lo, &hi))
++				continue;
++			if (addr < lo) {
++				put_x(s, n, "none, a hole from ", below);
++				put_x(s, n, " to ", lo);
++				found = 1;
++			} else if (addr < hi) {
++				put_s(s, n, s->map);
++				found = 1;
++			}
++			below = hi;
++		}
++	}
++	sys(__NR_close, fd, 0, 0, 0);
++	if (!found)
++		put_x(s, n, got < 0 ? "cannot be read, up to " : "none, nothing above ", below);
++	crash_say(s, n);
++}
++
++static void line_map_addr(struct crash_slot *s, unsigned int *n)
++{
++	line_map(s, n, "address", s->c->addr);
++}
++
++static void line_map_pc(struct crash_slot *s, unsigned int *n)
++{
++	if (s->c->r[R_PC] != s->c->addr && !um_crash_is_text(s->c->r[R_PC]))
++		line_map(s, n, "pc", s->c->r[R_PC]);
++}
++
++static void line_trace(struct crash_slot *s, unsigned int *n)
++{
++	unsigned long f[2], fp = s->c->r[29];
++	int i, k = 0;
++	long got;
++
++	for (i = 0; i < CRASH_FRAMES && fp && !(fp & 7) &&
++		    crash_peek(fp, f, sizeof(f)) == sizeof(f); i++) {
++		s->frames[k++] = f[1];
++		if (f[0] == fp)		/* not "below": a signal's frames may be on another stack */
++			break;
++		fp = f[0];
++	}
++	put_s(s, n, "called from");
++	if (k < 2) {
++		/* no frames to speak of: whatever on the stack looks like code */
++		got = crash_peek(s->c->r[R_SP] & ~7UL, s->frames, sizeof(s->frames));
++		got = got > 0 ? got / (long) sizeof(long) : 0;
++		for (i = k = 0; i < got && k < CRASH_FRAMES; i++)
++			if (um_crash_is_text(s->frames[i]))
++				s->frames[k++] = s->frames[i];
++		put_s(s, n, k ? " (perhaps, words on the stack)" : " nobody known");
++	}
++	for (i = 0; i < k; i++) {
++		put_s(s, n, " ");
++		put_a(s, n, um_crash_symbol, s->frames[i]);
++	}
++	crash_say(s, n);
++}
++
++static void line_regs(struct crash_slot *s, unsigned int *n)
++{
++	int i;
++
++	for (i = 0; i < 31; i++) {
++		put_s(s, n, i % 11 ? " x" : "x");
++		put_u(s, n, i, 10);
++		put_x(s, n, " ", s->c->r[i]);
++		if (i % 11 == 10)
++			crash_say(s, n);
++	}
++	put_x(s, n, " pstate ", s->c->r[R_PSTATE]);
++	crash_say(s, n);
++}
++
++/* ---- the report ---- */
++static struct crash_slot *crash_mine(int pid, int tid)
++{
++	int i;
++
++	for (i = 0; i < CRASH_SLOTS; i++)
++		if (__atomic_load_n(&slots[i].tid, __ATOMIC_ACQUIRE) == tid && slots[i].pid == pid)
++			return &slots[i];
++	return NULL;
++}
++
++static struct crash_slot *crash_claim(int pid, int tid)
++{
++	int i, t, tries;
++
++	for (tries = 0; tries < 100; tries++) {
++		for (i = 0; i < CRASH_SLOTS; i++) {
++			t = __atomic_load_n(&slots[i].tid, __ATOMIC_ACQUIRE);
++			/* killed at its report: the slot is anyone's */
++			if (t && tries &&
++			    sys(__NR_tgkill, slots[i].pid, t, 0, 0) != -ESRCH)
++				continue;
++			if ((!t || tries) &&
++			    __atomic_compare_exchange_n(&slots[i].tid, &t, tid, 0,
++							__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++				slots[i].pid = pid;
++				return &slots[i];
++			}
++		}
++		crash_nap(10000000);
++	}
++	return NULL;
++}
++
++/* is this one to be said? *left: how many were not, before it */
++static int crash_wanted(int kind, int *left)
++{
++	unsigned long long now = crash_ns(), at;
++
++	*left = 0;
++	if (__atomic_add_fetch(&seen[kind].n, 1, __ATOMIC_ACQ_REL) > CRASH_FIRST &&
++	    kind != OS_CRASH_DEAD) {
++		at = __atomic_load_n(&seen[kind].at, __ATOMIC_ACQUIRE);
++		if (now - at < CRASH_GAP_NS ||
++		    !__atomic_compare_exchange_n(&seen[kind].at, &at, now, 0,
++						 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++			__atomic_add_fetch(&seen[kind].left, 1, __ATOMIC_RELAXED);
++			return 0;
++		}
++		*left = __atomic_exchange_n(&seen[kind].left, 0, __ATOMIC_RELAXED);
++	} else {
++		__atomic_store_n(&seen[kind].at, now, __ATOMIC_RELEASE);
++	}
++	return 1;
++}
++
++int os_crash_report(const struct os_crash *c)
++{
++	static void (*const lines[])(struct crash_slot *s, unsigned int *n) = {
++		line_frame, line_task, line_addr, line_code, line_state, line_trace,
++		line_map_addr, line_map_pc, line_regs,
++	};
++	int pid = sys(__NR_getpid, 0, 0, 0, 0), tid = sys(__NR_gettid, 0, 0, 0, 0), left;
++	unsigned long here = (unsigned long) __builtin_frame_address(0), lo = 0;
++	struct crash_slot *s = crash_mine(pid, tid);
++	volatile unsigned int i;
++	unsigned int n;
++
++	if (s) {
++		s->sig2 = c->sig;
++		s->addr2 = c->addr;
++		s->pc2 = c->r[R_PC];
++		longjmp(s->jb, 1);
++	}
++	if (!crash_wanted(c->kind, &left))
++		return 0;
++	s = crash_claim(pid, tid);
++	if (!s) {
++		static const char no[] = "cohost: fault: no room for one more report\n";
++
++		crash_write(no, sizeof(no) - 1);
++		return 0;
++	}
++	s->no = __atomic_add_fetch(&crash_no, 1, __ATOMIC_RELAXED);
++	s->c = c;
++	s->brief = 1;
++	crash_head(s, &n);
++	if (left) {
++		put_d(s, &n, left);
++		put_s(s, &n, " before this one were left out");
++		crash_say(s, &n);
++	}
++	line_frame(s, &n);
++	/* known only now: is there room for more than numbers? */
++	if (!setjmp(s->jb))
++		s->brief = um_crash_stack(here, &lo) && here - lo < CRASH_FULL_ROOM;
++	for (i = 1; i < sizeof(lines) / sizeof(*lines); i++) {
++		crash_head(s, &n);
++		if (!setjmp(s->jb)) {
++			lines[i](s, &n);
++			continue;
++		}
++		crash_head(s, &n);
++		put_s(s, &n, "a second fault, making line ");
++		put_d(s, &n, i + 1);
++		put_s(s, &n, " of this: signal ");
++		put_d(s, &n, s->sig2);
++		put_x(s, &n, " addr ", s->addr2);
++		put_x(s, &n, " pc ", s->pc2);
++		crash_say(s, &n);
++	}
++	i = s->no;
++	__atomic_store_n(&s->tid, 0, __ATOMIC_RELEASE);
++	return i;
++}
++
++int os_crash_mc(int kind, const char *what, int sig, int code, long err, const void *mc)
++{
++#ifdef __aarch64__
++	const mcontext_t *m = mc;
++	struct os_crash c = {
++		.kind = kind, .sig = sig, .code = code, .what = what,
++		.addr = m->fault_address, .err = err,
++		.esr = um_mc_find_esr((mcontext_t *) m),
++		.r = (const unsigned long *) m->regs,
++	};
++
++	_Static_assert(offsetof(mcontext_t, sp) == offsetof(mcontext_t, regs) + R_SP * 8 &&
++		       offsetof(mcontext_t, pc) == offsetof(mcontext_t, regs) + R_PC * 8 &&
++		       offsetof(mcontext_t, pstate) == offsetof(mcontext_t, regs) + R_PSTATE * 8,
++		       "struct os_crash's r");
++	return os_crash_report(&c);
++#elif defined(__x86_64__)
++	/* gregs[]: R8-R15 RDI RSI RBP RBX RDX RAX RCX RSP RIP EFL CSGSFS ERR TRAPNO OLDMASK CR2 */
++	const greg_t *g = ((const mcontext_t *) mc)->gregs;
++	unsigned long r[R_PSTATE + 1] = { [29] = g[10], [R_SP] = g[15], [R_PC] = g[16],
++					  [R_PSTATE] = g[17] };
++	struct os_crash c = {
++		.kind = kind, .sig = sig, .code = code, .what = what,
++		.addr = sig == SIGSEGV || sig == SIGBUS ? g[22] : g[16], .err = err, .r = r,
++	};
++	int i;
++
++	for (i = 0; i < 16; i++)
++		r[i] = g[i];
++	return os_crash_report(&c);
++#else
++	return 0;
++#endif
++}
++
++/* ---- the kernel process's own threads ---- */
++
++/* A copy of this TLS in a child is not this thread: hence the tid */
++static __thread const char *thread_name;
++static __thread int thread_tid, thread_keep;
++static __thread unsigned long sigstack_lo, sigstack_size;
++
++static const int fault_sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE };
++
++void os_crash_thread_mask(int block)
++{
++	unsigned long set = 0;
++	unsigned int i;
++
++	for (i = 0; i < sizeof(fault_sigs) / sizeof(*fault_sigs); i++)
++		set |= 1UL << (fault_sigs[i] - 1);
++	sys(__NR_rt_sigprocmask, block ? SIG_BLOCK : SIG_UNBLOCK, &set, 0, sizeof(set));
++}
++
++void os_crash_thread(const char *name, int keep)
++{
++	stack_t ss = { .ss_size = CRASH_THREAD_STACK };
++
++	/* its own, never the image's: a borrower has a copy of the spawner's */
++	ss.ss_sp = mmap(NULL, CRASH_THREAD_STACK, PROT_READ | PROT_WRITE,
++			MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++	/* without one: the stack libc gave the thread */
++	if (ss.ss_sp != MAP_FAILED)
++		sigaltstack(&ss, NULL);
++	thread_keep = keep;
++	thread_tid = sys(__NR_gettid, 0, 0, 0, 0);
++	thread_name = name;
++	os_crash_thread_mask(0);
++}
++
++void os_crash_sigstack(void *base, unsigned long size)
++{
++	sigstack_lo = (unsigned long) base;
++	sigstack_size = size;
++}
++
++static __attribute__((noreturn)) void crash_die(int sig)
++{
++	struct sigaction dfl = { .sa_handler = SIG_DFL };
++
++	/* with the signal it was, for whoever waits for this process */
++	sigaction(sig, &dfl, NULL);
++	os_crash_thread_mask(0);
++	sys(__NR_tgkill, sys(__NR_getpid, 0, 0, 0, 0), sys(__NR_gettid, 0, 0, 0, 0), sig, 0);
++	for (;;)
++		sys(__NR_exit_group, 128 + sig, 0, 0, 0);
++}
++
++void os_crash_hard(int sig, int code, const void *mc)
++{
++	unsigned long here = (unsigned long) __builtin_frame_address(0);
++
++	if (__builtin_expect(thread_name != NULL, 0) &&
++	    thread_tid == sys(__NR_gettid, 0, 0, 0, 0)) {
++		os_crash_mc(OS_CRASH_DEAD, thread_name, sig, code, 0, mc);
++		if (!thread_keep)
++			crash_die(sig);
++		{
++			static const char gone[] =
++				"cohost: fault: that thread has stopped, the kernel goes on\n";
++			unsigned long all = ~0UL;
++
++			crash_write(gone, sizeof(gone) - 1);
++			sys(__NR_rt_sigprocmask, SIG_SETMASK, &all, 0, sizeof(all));
++			for (;;)
++				crash_nap(999999999);
++		}
++	}
++	/*
++	 * A CPU's thread takes its faults on its alternate stack. Below that:
++	 * faults of the handler itself, one in the other until the stack was
++	 * full. The next frame would start at its top again, over the first.
++	 */
++	if (__builtin_expect(sigstack_size && here < sigstack_lo &&
++			     sigstack_lo - here < sigstack_size, 0)) {
++		os_crash_mc(OS_CRASH_DEAD, "faults in the fault handler, its stack is full",
++			    sig, code, 0, mc);
++		crash_die(sig);
++	}
++}
+diff --git a/arch/um/os-Linux/signal.c b/arch/um/os-Linux/signal.c
+index d640fa074..6af603994 100644
+--- a/arch/um/os-Linux/signal.c
++++ b/arch/um/os-Linux/signal.c
+@@ -25,6 +25,7 @@
+ #include <timetravel.h>
+ #include <smp.h>
+ #include <cohost_prof.h>
++#include <crash.h>
+ #include "internal.h"
+ 
+ void (*sig_info[NSIG])(int, struct siginfo *, struct uml_pt_regs *, void *mc) = {
+@@ -354,6 +355,7 @@ void set_sigstack(void *sig_stack, int size)
+ 
+ 	if (sigaltstack(&stack, NULL) != 0)
+ 		panic("enabling signal stack failed, errno = %d\n", errno);
++	os_crash_sigstack(sig_stack, size);
+ }
+ 
+ static void sigusr1_handler(int sig, struct siginfo *unused_si, mcontext_t *mc)
+@@ -388,6 +390,9 @@ static void hard_handler(int sig, siginfo_t *si, void *p)
+ 	mcontext_t *mc = &uc->uc_mcontext;
+ 	int save_errno = errno;
+ 
++	/* one that no handler below can do anything about is only said */
++	if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGTRAP || sig == SIGFPE)
++		os_crash_hard(sig, si->si_code, mc);
+ 	if (cohost_wd_on)
+ 		cohost_wd_let_in(uc);
+ 	(*handlers[sig])(sig, (struct siginfo *)si, mc);

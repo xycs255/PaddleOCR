@@ -518,7 +518,7 @@ public final class VmEngine {
   private void keep(String s) {
     if (bootHead.length() < BOOT_HEAD_CHARS)
       bootHead.append(s, 0, Math.min(s.length(), BOOT_HEAD_CHARS - bootHead.length()));
-    if (keyLines.length() > 20_000) return;
+    if (keyLines.length() > 50_000) return;  // 内核的现场报告（cohost: fault #）一次就有两千多字
     for (String l : s.split("\n")) if (KEY_LINE.matcher(l).find()) keyLines.append(l).append('\n');
   }
 
@@ -2778,7 +2778,7 @@ public final class VmEngine {
       c.add("X=\"E/ashmem|GenerationRegistry|lcd_density|RenderEngineType\"");
       c.add("logcat -d -b main,system -v brief|grep -E \"^[EF]/\"|grep -vE \"$X\"|tail -40");
       // #64 zygote poll() 返回 -1：下一次发生时一定带着名字（内核 0035 的警告 + Zygote 的异常）；没有这两类行就只有标题行
-      c.add("echo 内核警告：; dmesg|grep -E \"to user space \\(|stale|cohost: lost\"|cut -c1-200|tail -5");
+      c.add("echo 内核警告：; dmesg|grep -E \"to user space \\(|stale|cohost: lost|kgslpt: (lost|all)\"|cut -c1-300|tail -9");
       c.add("echo zygote poll：; logcat -d -b main,system,crash -v brief|grep -E \"poll failed|Zygote.*(error|abort)|ErrnoException\"|cut -c1-200|tail -6");
       // GSI(A16) 重启的根因（bpfloader 退出码 38 / Kernel eBPF JIT failure / init 因 bpfloader 重启）：LogDigest 的「bpf 加载」一节从内核控制台里收这些行
       // （init 写 /dev/kmsg 的行本来就在控制台里；这里不再 dmesg|grep 一遍：同一行会被数两次，×N 变成假的「重启过」）。只取两个属性；

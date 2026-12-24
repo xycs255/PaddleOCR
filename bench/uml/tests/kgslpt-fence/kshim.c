@@ -448,6 +448,9 @@ void um_free_irq(int irq, void *dev)
 	shim_irq_fd = -1;
 }
 
+/* hostfd_kern.c's */
+void hostfd_seen(int host_fd) { }
+
 void sigio_broken(void)
 {
 	if (shim_sigio_ep < 0)

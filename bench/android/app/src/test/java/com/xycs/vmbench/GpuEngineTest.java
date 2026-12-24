@@ -77,6 +77,11 @@ public class GpuEngineTest {
     return !f.exists() ? new String[0] : new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).trim().split("\n");
   }
 
+  /** 有没有这个文件：条目头最后 8 位（校验和）全是 0，紧跟着名字。只搜名字不行，vinit 程序里本来就写着这些路径 */
+  private boolean hasFile(String name) throws Exception {
+    return inInitrd("00000000" + name + "\0");
+  }
+
   private boolean inInitrd(String s) throws Exception {
     return BootLoader.indexOf(Files.readAllBytes(new File(lib, "rd").toPath()), s.getBytes(StandardCharsets.UTF_8)) >= 0;
   }
@@ -112,11 +117,11 @@ public class GpuEngineTest {
     for (String a : new String[] {"cohost=all", "kgslpt=1", "vmbuf=" + RuntimeEnvironment.getApplication().getCacheDir() + "/vmbuf.sock", "vm.gpu=turnip",
         "androidboot.hardwareegl=angle", "androidboot.debug.hwui.renderer=skiavk", "vm.prop.debug.mesa.tu.debug=nobin"})
       assertTrue(a + "\n" + b[0], Arrays.asList(b[0].split(" ")).contains(a));
-    assertTrue(inInitrd("gpu/libvulkan_vm.so\0") && inInitrd("DRIVER-BYTES"));
-    assertFalse("正式开机不带测试程序", inInitrd("gpu/gpu-hello"));
+    assertTrue(hasFile("gpu/libvulkan_vm.so") && inInitrd("DRIVER-BYTES"));
+    assertFalse("正式开机不带测试程序", hasFile("gpu/gpu-hello"));
     // 中间那一段是一份完整的 cpio，从 4 字节对齐的地方开始
     byte[] rd = Files.readAllBytes(new File(lib, "rd").toPath());
-    int at = BootLoader.indexOf(rd, "gpu\0".getBytes(StandardCharsets.UTF_8)) - 110;
+    int at = BootLoader.indexOf(rd, "00000000gpu\0".getBytes(StandardCharsets.UTF_8)) + 8 - 110;
     assertEquals(0, at % 4);
     java.util.List<Object[]> seg = BootLoader.cpioEntries(Arrays.copyOfRange(rd, at, rd.length));
     assertEquals(2, seg.size());
@@ -150,7 +155,7 @@ public class GpuEngineTest {
     e.setGpuMode(c, GpuPass.STD);
     boot();
     assertFalse(boots()[0], boots()[0].matches(".*(kgslpt|vmbuf|vm\\.gpu|hardwareegl|hwui).*"));
-    assertFalse(inInitrd("gpu/libvulkan_vm.so"));
+    assertFalse(hasFile("gpu/libvulkan_vm.so"));
     assertFalse(GpuPass.hasFeature(VmGfx.appliedFeatures()));
     assertFalse(e.digestNow(c).contains(GpuPass.SECTION));
     // 这时再打开：渲染器得重起
@@ -418,7 +423,7 @@ public class GpuEngineTest {
     for (String a : new String[] {"vm.gpu.selftest=only", "kgslpt=1", "cohost=all", "vm.disks=system,vendor", "vm.prop.debug.mesa.tu.debug=nobin", "vmbuf=" + RuntimeEnvironment.getApplication().getCacheDir() + "/vmbuf.sock"})
       assertTrue(a + "\n" + b, Arrays.asList(b.split(" ")).contains(a));
     assertFalse(b, b.contains("userdata") || b.contains("ubd2"));
-    assertTrue(inInitrd("gpu/gpu-hello\0") && inInitrd("DRIVER-BYTES"));
+    assertTrue(hasFile("gpu/gpu-hello") && inInitrd("DRIVER-BYTES"));
     String phone = new String(Files.readAllBytes(VmEngine.gpuCheckLog(c, GpuCheck.PHONE).toPath()), StandardCharsets.UTF_8);
     assertTrue(phone, phone.contains("arg " + lib + "/libvulkan_vm.so dbg=nobin"));
     // 通过也不替用户打开；没动设置、没碰 /data、没算一次开机

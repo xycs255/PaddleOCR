@@ -44,6 +44,40 @@ public final class LogDigestTest {
     }
   }
 
+  /** 内核错误现场：行的样子和 arch/um/os-Linux/crash.c 写的一样 */
+  static void faults() {
+    List<String> l = new ArrayList<>();
+    l.add("[   1.0] Linux version 7.2.0");
+    l.add("[   9.0] cohost: fault #9: lost: signal 11 code 1 addr 0xdead pc 0x5000000000 lr 0x0");
+    l.add("[   1.1] Linux version 7.2.0");  // 时间倒退：重启过，上一次的不算
+    for (int no = 1; no <= 30; no++) {
+      String h = String.format(Locale.ROOT, "[%6.1f] cohost: fault #%d: ", 13 + no / 10.0, no);
+      l.add(h + "lost: signal 11 code 1 addr 0x5f000" + no + "000 pc 0x5000123456 lr 0x5000123000 sp 0x500100f000 esr 0x92000047 err -14 host 812/812");
+      l.add(h + "pid 812 (RenderThread" + no + ") of 700 (ndroid.systemui) on cpu 3, in its borrower");
+      // 另一个进程同时在报，行交错
+      if (no == 2) l.add("[  13.2] cohost: fault #1: called from kgslpt_ioctl+0x10/0x40");
+      l.add(h + "write to 0x5f000" + no + "000: vmalloc, no page table");
+      l.add("[  16.5] [   16.500000] cohost: lost pid 812 (RenderThread): step=thread err=-1011, see fault #" + no);
+      l.add("[  16.5] [   16.500000] kgslpt: lost pid 812 (RenderThread) of 700: gpu files 1 ctx 2 objs 31 bytes 1048576");
+    }
+    l.add("[  30.4] cohost: fault: that thread has stopped, the kernel goes on");
+    String d = LogDigest.digest(l, DEVICE, ERR);
+    has(d, "==内核错误现场==\n现场报告 30 次", "现场报告有自己的一节");
+    has(d, "13.1 #1 lost: signal 11 code 1 addr 0x5f0001000 pc", "第一次给全：第一行");
+    has(d, "write to 0x5f0001000: vmalloc", "第一次给全：地址");
+    has(d, "called from kgslpt_ioctl", "交错的行归到它的编号");
+    has(d, "write to 0x5f00030000: vmalloc", "最后一次给全");
+    has(d, "16.0 #30 lost", "最后一次的第一行");
+    has(d, " #5 lost: signal 11", "中间的有第一行");
+    ok(!d.contains("write to 0x5f0005000"), "中间的只有第一行");
+    has(d, "step=thread err=-1011, see fault #1\n", "丢进程的行");
+    has(d, "gpu files 1 ctx 2", "GPU 的行");
+    int a = d.indexOf("==内核错误现场=="), b = d.indexOf("==", a + 12);
+    ok(b > a && b - a <= LogDigest.Faults.MAX + 200, "这一节有上限");
+    ok(b > a && !d.substring(a, b).contains("0xdead"), "重启以前的不算");
+    ok(!LogDigest.digest(Arrays.asList("[   1.0] cohost: heartbeat 60s"), DEVICE, ERR).contains("内核错误现场"), "没出事就没有这一节");
+  }
+
   static void has(String d, String needle, String what) {
     ok(d.contains(needle), what + "（摘要里应该有「" + needle + "」）");
   }
@@ -1793,6 +1827,7 @@ public final class LogDigestTest {
       }
     }
     units();
+    faults();
     noise();
     zygotePoll();
     bpfLoad();

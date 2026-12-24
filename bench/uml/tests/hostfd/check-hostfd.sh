@@ -3,6 +3,7 @@
 # 不开虚拟机、不碰设备：
 #   devwin_test   冲刷客户机内存时绕开设备地址窗口（arch/um/include/shared/devwin.h）
 #   gua_test      普通 mmap 选不进窗口、设备的映射只进窗口（arch/um/kernel/hostdev.c 里那一段原样抠出来）
+#   mapmem_test   设备驱动不照 MAP_FIXED 给地址时，os_map_memory() 要报错（arch/um/os-Linux/process.c）
 #   vmbuf_user_test  /dev/vmbuf 和渲染器的协议（arch/um/drivers/vmbuf_user.c），对面是假渲染器
 #   vmbuf_interop_test  同一份 vmbuf_user.c，对面换成真的服务代码（android/gfx/vmbuf_server.cpp）
 # 还比对 vmbuf_uapi.h 的两份（内核里一份、android/gpu/include 一份）是不是逐字相同。
@@ -18,6 +19,7 @@ mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 FILES=(arch/um/drivers/vmbuf.h arch/um/drivers/vmbuf_user.c arch/um/drivers/vmbuf_uapi.h
 	arch/um/include/shared/devwin.h arch/um/kernel/hostdev.c)
+PROC=arch/um/os-Linux/process.c	# 上游就有的文件，单凭补丁拼不出来：要一棵树（KSRC，或 build.sh 的 .work/src）
 echo "输出目录：$OUT"
 
 # 1) 源码
@@ -58,11 +60,21 @@ echo "ok: vmbuf_uapi.h 两份相同，大小和编号对，C 和 C++ 都能用"
 # 3) 跑
 sed -n '/^#ifdef CONFIG_UML_KGSLPT$/,/^#endif$/p' "$S/arch/um/kernel/hostdev.c" | sed '1d;$d' > "$OUT/hostdev_window.inc"
 grep -q devwin_avoid "$OUT/hostdev_window.inc" || { echo "FAIL: hostdev.c 里找不到窗口那一段" >&2; exit 1; }
+PSRC="${KSRC:-$REPO/bench/uml/.work/src}/$PROC"
+MAPMEM=
+if [ -s "$PSRC" ]; then
+	sed -n '/^int os_map_memory(/,/^}$/p' "$PSRC" > "$OUT/mapmem.inc"
+	grep -q MAP_FIXED "$OUT/mapmem.inc" || { echo "FAIL: process.c 里找不到 os_map_memory()" >&2; exit 1; }
+	MAPMEM=1
+else
+	echo "跳过 mapmem_test：没有 $PSRC"
+fi
 CF=(-std=gnu11 -Wall -Wextra -Werror -g -I"$OUT" -I"$S/arch/um/include/shared" -I"$S/arch/um/drivers" -pthread)
 build() { # build <程序名后缀> <选项...>
 	local sfx=$1; shift
 	gcc "${CF[@]}" "$@" -o "$OUT/devwin_test$sfx" "$HERE/devwin_test.c"
 	gcc "${CF[@]}" "$@" -o "$OUT/gua_test$sfx" "$HERE/gua_test.c"
+	[ -z "$MAPMEM" ] || gcc "${CF[@]}" -Wno-unused-parameter "$@" -o "$OUT/mapmem_test$sfx" "$HERE/mapmem_test.c"
 	gcc "${CF[@]}" "$@" -o "$OUT/vmbuf_user_test$sfx" "$HERE/vmbuf_user_test.c" "$S/arch/um/drivers/vmbuf_user.c"
 	gcc "${CF[@]}" "$@" -c -o "$OUT/vmbuf_user$sfx.o" "$S/arch/um/drivers/vmbuf_user.c"
 	g++ -std=c++17 -Wall -Wextra -Werror -g -pthread -I"$S/arch/um/drivers" -I"$REPO/android/gfx" "$@" \
@@ -86,6 +98,7 @@ for sfx in -san -o2; do
 		"$OUT/devwin_test$sfx" "$seed" "${ROUNDS:-300000}" | sed "s/^/[$sfx 种子 $seed] /"
 		"$OUT/gua_test$sfx" "$seed" "${ROUNDS:-300000}" | sed "s/^/[$sfx 种子 $seed] /"
 	done
+	[ -z "$MAPMEM" ] || "$OUT/mapmem_test$sfx" | sed "s/^/[$sfx] /"
 	"$OUT/vmbuf_user_test$sfx" | sed "s/^/[$sfx] /"
 	"$OUT/vmbuf_interop_test$sfx" | sed "s/^/[$sfx] /"
 done

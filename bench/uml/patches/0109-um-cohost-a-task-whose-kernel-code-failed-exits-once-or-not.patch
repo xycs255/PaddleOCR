@@ -1,0 +1,135 @@
+Subject: [PATCH] um: cohost: a task whose kernel code failed exits once, or not at all
+
+After "cohost: lost" the task went into do_group_exit(). If its exit failed
+as well -- it closes the same files -- the way out was a longjmp() to
+os_cohost_run_guest(), which had returned: into a stack frame that something
+else had written over. And a task that was exiting already when it failed
+began a second do_exit(), and counted itself out of its thread group twice.
+
+Give the exit a place of its own to come back to, and leave a task alone that
+fails in it, as make_task_dead() does. Its other rules as well: interrupts and
+preemption are on again before the exit, and code that failed in an interrupt
+ends the kernel, with a text, since it was not the task's.
+
+Test: bench/uml/tests/crash (oops_test).
+
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 0f1c3de99..5f9b60e6c 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -266,6 +266,7 @@ extern int os_cohost_exec_setup(unsigned long guest_top,
+ 				void (*relay)(int sig, int code, unsigned long addr,
+ 					      struct uml_pt_regs *r));
+ extern long os_cohost_run_guest(void);
++extern long os_cohost_guard(void (*fn)(void));
+ extern void os_cohost_leave(long code) __attribute__((noreturn));
+ extern int os_cohost_crash_no(void);
+ extern unsigned long cohost_nofault_target(void);	/* kernel/cohost.c */
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 318994fdd..14b46c8fa 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -320,7 +320,7 @@ static void cohost_entry_account(struct page *entry, int host_pid, int task_pid)
+ 
+ /*
+  * A co-hosted task cannot go on: the kernel failed it at step (spawn,
+- * start, sync, run, thread), with err. The caller kills it.
++ * start, sync, run, thread, exit), with err. The caller kills it.
+  */
+ static void cohost_lost(const char *step, long err)
+ {
+@@ -337,6 +337,44 @@ static void cohost_lost(const char *step, long err)
+ 	kgslpt_lost(current);
+ }
+ 
++static void cohost_group_exit(void)
++{
++	do_group_exit(SIGKILL);
++}
++
++/*
++ * Kernel code failed under this task, at step, and the entries left it where
++ * it was: os_cohost_run_guest() returned err. What it held -- locks,
++ * references -- stays taken; for the rest the rules are those of an oops, see
++ * make_task_dead(). An interrupt cannot be given up: it was not the task's.
++ * And a task that fails on its way out must not start on that way again, it
++ * would leave the thread group, its mm and its files twice: it stays as it is.
++ */
++static void __noreturn cohost_oops(const char *step, long err)
++{
++	bool exiting = false;
++
++	for (;;) {
++		if (in_interrupt())
++			panic("cohost: lost pid %d (%s) in an interrupt: step=%s err=%ld, fault #%d\n",
++			      task_pid_nr(current), current->comm, step, err,
++			      os_cohost_crash_no());
++		if (irqs_disabled())
++			local_irq_enable();
++		if (in_atomic())
++			preempt_count_set(PREEMPT_ENABLED);
++		cohost_lost(step, err);
++		if (exiting || (current->flags & PF_EXITING)) {
++			current->flags |= PF_EXITING;
++			make_task_dead(SIGKILL);
++		}
++		/* os_cohost_run_guest() is over: a fault needs another place to go back to */
++		exiting = true;
++		err = os_cohost_guard(cohost_group_exit);
++		step = "exit";
++	}
++}
++
+ /*
+  * A guest fault or trap the kernel turns into a signal for the guest,
+  * delivered on the way out. Said on the console only if nothing handles
+@@ -900,8 +938,7 @@ static int cohost_child_main(void *p)
+ 	 * -3000 - sig, a trap in kernel code. The task cannot go on.
+ 	 */
+ 	err = os_cohost_run_guest();
+-	cohost_lost("run", err);
+-	do_group_exit(SIGKILL);
++	cohost_oops("run", err);
+ }
+ 
+ /*
+@@ -1129,8 +1166,7 @@ void __noreturn cohost_thread_start(void)
+ 	cohost_svc_new_thread();
+ 	err = os_cohost_run_guest();
+ 	/* kernel code failed in it (as cohost_child_main()): the thread group cannot go on */
+-	cohost_lost("thread", err);
+-	do_group_exit(SIGKILL);
++	cohost_oops("thread", err);
+ }
+ 
+ /*
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index 18c7f6670..600d1346b 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -2742,6 +2742,25 @@ long os_cohost_run_guest(void)
+ 	return -EIO;	/* not reached: the handler returned into the guest */
+ }
+ 
++/*
++ * fn, which does not return, where os_cohost_run_guest() has: its frame, which
++ * pp->leave led to, is gone, and a longjmp() there runs into whatever is on
++ * the stack by now. Returns the leave code of a fault in fn.
++ */
++long os_cohost_guard(void (*fn)(void))
++{
++	struct cohost_perproc *pp = self_pp;
++
++	syscall(__NR_rt_sigprocmask, SIG_SETMASK, NULL, &pp->leave_mask, _NSIG / 8);
++	if (setjmp(pp->leave)) {
++		syscall(__NR_rt_sigprocmask, SIG_SETMASK, &pp->leave_mask, NULL,
++			_NSIG / 8);
++		return pp->leave_code;
++	}
++	fn();
++	return -EIO;
++}
++
+ /*
+  * C1.8b: execve replaced the mm; nothing of the old one may stay mapped, and
+  * that goes for the device window (devwin.h) as well

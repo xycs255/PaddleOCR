@@ -1,0 +1,66 @@
+Subject: [PATCH] um: kgslpt: the highest host fd of a dma-buf, in /proc/kgslpt
+
+host_fd_max= at the end of the "mem" line: whether a boot had host fds of 128
+and more, which is what it took to lose a process in close().
+
+diff --git a/arch/um/drivers/hostfd.h b/arch/um/drivers/hostfd.h
+index 89c018350..b2e222d24 100644
+--- a/arch/um/drivers/hostfd.h
++++ b/arch/um/drivers/hostfd.h
+@@ -49,6 +49,7 @@ int hostfd_from_file(struct file *file);
+ unsigned long long hostfd_size(struct file *file);
+ /* how many of them there are now */
+ unsigned int hostfd_live(void);
++int hostfd_max(void);
+ 
+ /*
+  * What a file of ours was charged with, NULL if with nothing, for someone who
+diff --git a/arch/um/drivers/hostfd_kern.c b/arch/um/drivers/hostfd_kern.c
+index 8e8691d2f..a2fd1744d 100644
+--- a/arch/um/drivers/hostfd_kern.c
++++ b/arch/um/drivers/hostfd_kern.c
+@@ -62,6 +62,7 @@ struct hostfd {
+ static struct vfsmount *hostfd_mnt;
+ static atomic64_t hostfd_ino;
+ static atomic_t hostfd_nr;
++static atomic_t hostfd_top;	/* the highest number the host gave one */
+ 
+ /* ---- the memory count */
+ 
+@@ -259,11 +260,19 @@ static struct file *hostfd_getfile(struct hostfd *h, int flags)
+ 	return file;
+ }
+ 
++/* all co-hosted processes share one fd table: near enough how full it got */
++int hostfd_max(void)
++{
++	return atomic_read(&hostfd_top);
++}
++
+ int hostfd_reserve(int host_fd, u64 size, u64 charge, int flags, struct hostfd_res *res)
+ {
+ 	struct hostfd *h;
+-	int err;
++	int err, top = atomic_read(&hostfd_top);
+ 
++	while (host_fd > top && !atomic_try_cmpxchg(&hostfd_top, &top, host_fd))
++		;
+ 	if (atomic_inc_return(&hostfd_nr) > HOSTFD_MAX) {
+ 		err = -ENFILE;
+ 		goto out;
+diff --git a/arch/um/drivers/kgslpt_kern.c b/arch/um/drivers/kgslpt_kern.c
+index a8fef5857..50c4699cc 100644
+--- a/arch/um/drivers/kgslpt_kern.c
++++ b/arch/um/drivers/kgslpt_kern.c
+@@ -556,9 +556,9 @@ static void kgslpt_show_more(struct seq_file *m, const struct um_hostdev_stats *
+ 		   atomic_long_read(&w->slept), atomic_long_read(&w->polled),
+ 		   atomic_long_read(&w->timeouts), atomic_long_read(&w->intr));
+ 	/* used: kgsl_bytes and what is allocated from the heap and not closed yet */
+-	seq_printf(m, "mem used=%llu limit=%llu kgsl_bytes=%llu objs=%u imports=%u imports_total=%lu procs=%u opens=%u dmabufs=%u\n",
++	seq_printf(m, "mem used=%llu limit=%llu kgsl_bytes=%llu objs=%u imports=%u imports_total=%lu procs=%u opens=%u dmabufs=%u host_fd_max=%d\n",
+ 		   gpu_mem_used(), gpu_mem_limit(), KGSLPT_ULL(t.bytes), t.objs, t.imports,
+-		   t.imported, t.procs, t.users, hostfd_live());
++		   t.imported, t.procs, t.users, hostfd_live(), hostfd_max());
+ 	seq_printf(m, "heap allocs=%lu errs=%lu bytes_total=%llu vmbuf_gets=%lu vmbuf_errs=%lu vmbuf_tests=%u\n",
+ 		   ms.heap_allocs, ms.heap_errs, ms.heap_bytes, ms.vmbuf_gets, ms.vmbuf_errs,
+ 		   ms.vmbuf_tests);

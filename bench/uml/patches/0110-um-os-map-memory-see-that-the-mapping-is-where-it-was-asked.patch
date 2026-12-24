@@ -1,0 +1,23 @@
+Subject: [PATCH] um: os_map_memory(): see that the mapping is where it was asked for
+
+A device's get_unmapped_area() is asked with MAP_FIXED too and may answer with
+another address, and then the mapping is there. It was taken for a success: the
+guest had an address with nothing behind it, and the host a mapping nobody
+would remove. Not seen on the phone. Test: bench/uml/tests/hostfd (mapmem_test).
+
+diff --git a/arch/um/os-Linux/process.c b/arch/um/os-Linux/process.c
+index e5d9ba0b6..e8b3d1111 100644
+--- a/arch/um/os-Linux/process.c
++++ b/arch/um/os-Linux/process.c
+@@ -115,6 +115,11 @@ int os_map_memory(void *virt, int fd, unsigned long long off, unsigned long len,
+ 		     fd, off);
+ 	if (loc == MAP_FAILED)
+ 		return -errno;
++	/* a device's driver has a say in the address, MAP_FIXED or not: kgsl's */
++	if (loc != virt) {
++		munmap(loc, len);
++		return -EADDRNOTAVAIL;
++	}
+ 	return 0;
+ }
+ 

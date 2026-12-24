@@ -5,7 +5,8 @@
 // android/docs/gpu-passthrough.md §13.1，步骤清单与输出格式的契约见同文档 §13.2）。
 // 只做：读 GPU 属性、建一个 GL 上下文再销毁、申请一块 4 KB 内存映射读写再释放、几个故意发错的 ioctl、1000 次 GETPROPERTY 计时；
 // 以及 Turnip 要用、又不用让 GPU 干活就能测的那些（android/docs/gpu-turnip.md §3）：dma-buf 堆的申请 / 映射 / 导入、
-// 时间戳的 fence（导出、合并、一直不到的）和等待、上限、多线程 + fork + mprotect 冲刷下设备映射还在不在。
+// 时间戳的 fence（导出、合并、一直不到的）和等待、上限、多线程 + fork + mprotect 冲刷下设备映射还在不在；
+// 以及安卓里才有的用法：几个进程、每个好几条线程一起用，缓冲和 fence 用 SCM_RIGHTS 传给别的进程、由别的进程最后关掉，用到一半被杀。
 // 不提交任何 GPU 命令。
 //
 // 输出：每步一行 ASCII（0x20-0x7e，每行含换行不超过 200 字节，一次 write(1,…) 写出）
@@ -20,7 +21,7 @@
 //   云端自检：gcc -DKS_HOST（环境变量 KS_DEV / KS_PROC_STAT / KS_PROC_TEST 可改设备和两个 /proc 文件的路径；host 上没有 kgsl，默认 open 会失败）+ ASan/UBSan，见 check-kgslpt-selftest.sh
 //   --format-test：不开设备，每个步骤各打一行 PASS 和一行 FAIL 的样例（给格式回归用）
 //
-// 主进程单线程；acl.fork 和 map.flush 各开一个子进程，map.flush 的子进程里有线程，子进程都不打印 G2 行。静态缓冲，无 VLA、无递归。
+// 主进程单线程；acl.fork、map.flush、multi.* 开子进程，后两类的子进程里有线程，子进程都不打印 G2 行。静态缓冲，无 VLA、无递归。
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -35,6 +36,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -241,7 +243,7 @@ static const char *ename(int e)
 /* /proc/kgslpt 读取                                                     */
 /* ------------------------------------------------------------------ */
 enum { C_OPENS, C_RELEASES, C_LIVE, C_HOSTFDS, C_HOSTMAPS, C_UNKNOWN, C_MISMATCH, C_E2BIG, C_EINVAL, C_EFAULT_PRE, C_EFAULT_POST,
-       C_ACL, C_SIGBUS, C_FENCES, C_USED, C_DMABUFS, C_OBJS, NCTR };
+       C_ACL, C_SIGBUS, C_FENCES, C_USED, C_DMABUFS, C_OBJS, C_FDMAX, NCTR };
 
 struct pt {
 	int gate_ok;
@@ -355,6 +357,7 @@ static int read_pt(struct pt *p)
 			set_u64(s, "used", &p->c[C_USED]);
 			set_u64(s, "dmabufs", &p->c[C_DMABUFS]);
 			set_u64(s, "objs", &p->c[C_OBJS]);
+			set_u64(s, "host_fd_max", &p->c[C_FDMAX]);
 		} else if (!strncmp(s, "cmd GETPROPERTY ", 16)) {
 			p->has_cmd = 1;
 			set_u64(s, "host_p50_ns", &p->host_p50_ns);
@@ -541,7 +544,7 @@ static const char *const STEPS_AFTER_OPEN[] = {
 	"getprop.devinfo", "getprop.model", "getprop.repeat", "ctx", "mem.alloc", "mem.mmap", "mem.identity", "mem.rw",
 	"mem.getinfo", "mem.munmap", "mem.remap", "mem.free", "neg.unknown", "neg.mismatch", "neg.e2big", "neg.sizebytes",
 	"neg.badptr", "neg.tagged", "perf.loop", "heap.alloc", "heap.mmap", "heap.import", "heap.free", "fence.export",
-	"fence.merge", "fence.future", "fence.pending", "quota", "map.flush", "close", "proc.reconcile", "mem.reconcile", "acl.fork",
+	"fence.merge", "fence.future", "fence.pending", "quota", "map.flush", "multi.share", "multi.kill", "close", "proc.reconcile", "mem.reconcile", "acl.fork",
 };
 #define N_AFTER_OPEN ((int)(sizeof(STEPS_AFTER_OPEN) / sizeof(STEPS_AFTER_OPEN[0])))
 
@@ -565,7 +568,7 @@ struct S {
 	struct pt base;
 	int have_base;
 	/* 堆 */
-	int buf;
+	int buf, heap_ok;
 	void *bmap;
 	unsigned bid;
 };
@@ -1022,6 +1025,7 @@ static void st_heap_alloc(void)
 		return;
 	}
 	s.buf = fd;
+	s.heap_ok = 1;
 	line("heap.alloc", "PASS", "size=%u", HEAP_SIZE);
 }
 
@@ -1080,20 +1084,26 @@ static void st_heap_import(void)
 	     p.c[C_USED], s.base.c[C_USED]);
 }
 
-/* 等 /proc/kgslpt 的账回到开始时（fput 可能晚一点）；返回 1 = 平了，0 = 没平，-1 = 读不到 */
-static int settled(struct pt *p, int objs_too)
+/* 等 /proc/kgslpt 的账回到 b 那时（fput 可能晚一点）；返回 1 = 平了，0 = 没平，-1 = 读不到 */
+static int settled_to(const struct pt *b, struct pt *p, int objs_too)
 {
 	int i;
 	for (i = 0; i < 20; i++) {
 		struct timespec ts = {0, 10 * 1000 * 1000};
-		if (read_pt(p) != 0 || !p->has_mem || !p->has_fence || !s.have_base)
+		if (read_pt(p) != 0 || !p->has_mem || !p->has_fence)
 			return -1;
-		if (p->c[C_USED] <= s.base.c[C_USED] && p->c[C_DMABUFS] <= s.base.c[C_DMABUFS] && p->c[C_FENCES] <= s.base.c[C_FENCES] &&
-		    (!objs_too || p->c[C_OBJS] <= s.base.c[C_OBJS]))
+		if (p->c[C_USED] <= b->c[C_USED] && p->c[C_DMABUFS] <= b->c[C_DMABUFS] && p->c[C_FENCES] <= b->c[C_FENCES] &&
+		    (!objs_too || p->c[C_OBJS] <= b->c[C_OBJS]))
 			return 1;
 		nanosleep(&ts, NULL);
 	}
 	return 0;
+}
+
+/* 回到程序开始时 */
+static int settled(struct pt *p, int objs_too)
+{
+	return s.have_base ? settled_to(&s.base, p, objs_too) : -1;
 }
 
 static void st_heap_free(void)
@@ -1433,6 +1443,433 @@ static void st_map_flush(void)
 	     a.c[C_SIGBUS] - b.c[C_SIGBUS]);
 }
 
+/*
+ * 安卓里的用法：几个进程、每个好几条线程同时用 GPU，缓冲和 fence 用 SCM_RIGHTS 传来传去，最后一个引用常常不在申请它的进程里关掉。
+ * 同址模式下所有客户机进程共用一张宿主 fd 表，每个 dma-buf 和 fence 占一个宿主 fd：一次开 MU_BUFS 个，号就一定过了 128。
+ * v134 正是死在这里：bionic 的 close() 对 128 号以上的 fd 要查一张只在第一个用它的进程里才有的表，
+ * 别的进程一关就是内核代码里的段错误（日志里 "cohost: lost … err=-1011"，这里是子进程被 9 号信号杀掉）。
+ */
+#define MU_THREADS 4
+#define MU_BUFS 160
+#define MU_FENCES 16
+#define MU_SEND 64 /* 传给另一个进程的缓冲；fence 全传 */
+#define MU_GC 4 /* 留在没人收的 socket 里的缓冲：由内核自己的线程关掉 */
+#define MU_SIZE 4096u
+#define MU_ROUNDS 3
+#define MU_BATCH 16
+
+enum { MU_MAKER, MU_TAKER, MU_LEFT, MU_NPROC };
+
+struct multi_shared { /* 几个子进程写，主进程读 */
+	volatile int stage[MU_NPROC], err[MU_NPROC];
+	volatile int left_st; /* maker 收的 left 的结局 */
+	volatile int dropped, closed, over, taken, ready; /* 走到哪了：left 放手 / maker 关完 / 上下文没了 / taker 关完 / 可以杀了 */
+	volatile unsigned churns;
+};
+
+static struct multi_shared *mu;
+static int mu_dev, mu_buf[MU_BUFS], mu_fence[MU_FENCES];
+static unsigned mu_ctx;
+static int mu_pending; /* 1 = fence 是一直不到的那种，0 = 宿主不给，用已经到了的 */
+static volatile int mu_stop, mu_made, mu_bad;
+
+static void nap_ms(unsigned ms)
+{
+	struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000};
+	nanosleep(&ts, NULL);
+}
+
+/* 等另一个进程走到；最多 ms 毫秒 */
+static int mu_wait(volatile int *flag, int ms)
+{
+	double end = now_us() + ms * 1000.0;
+	while (!__atomic_load_n(flag, __ATOMIC_ACQUIRE)) {
+		if (now_us() > end)
+			return 0;
+		nap_ms(1);
+	}
+	return 1;
+}
+
+static void mu_set(volatile int *flag)
+{
+	__atomic_store_n(flag, 1, __ATOMIC_RELEASE);
+}
+
+static int send_fds(int sock, const int *fds, int n)
+{
+	union {
+		struct cmsghdr h;
+		char b[CMSG_SPACE(MU_BATCH * sizeof(int))];
+	} c;
+	char one = 'f';
+	struct iovec io = {.iov_base = &one, .iov_len = 1};
+	struct msghdr m;
+	struct cmsghdr *h;
+	ssize_t r;
+	memset(&m, 0, sizeof(m));
+	memset(&c, 0, sizeof(c));
+	m.msg_iov = &io;
+	m.msg_iovlen = 1;
+	m.msg_control = c.b;
+	m.msg_controllen = CMSG_SPACE((size_t)n * sizeof(int));
+	h = CMSG_FIRSTHDR(&m);
+	h->cmsg_level = SOL_SOCKET;
+	h->cmsg_type = SCM_RIGHTS;
+	h->cmsg_len = CMSG_LEN((size_t)n * sizeof(int));
+	memcpy(CMSG_DATA(h), fds, (size_t)n * sizeof(int));
+	do
+		r = sendmsg(sock, &m, MSG_NOSIGNAL);
+	while (r < 0 && errno == EINTR);
+	return r == 1 ? 0 : r < 0 ? -errno : -EIO;
+}
+
+/* 收一批；返回收到几个，失败 -errno */
+static int recv_fds(int sock, int *fds, int max)
+{
+	union {
+		struct cmsghdr h;
+		char b[CMSG_SPACE(MU_BATCH * sizeof(int))];
+	} c;
+	char one;
+	struct iovec io = {.iov_base = &one, .iov_len = 1};
+	struct msghdr m;
+	struct cmsghdr *h;
+	ssize_t r;
+	int n;
+	memset(&m, 0, sizeof(m));
+	memset(&c, 0, sizeof(c));
+	m.msg_iov = &io;
+	m.msg_iovlen = 1;
+	m.msg_control = c.b;
+	m.msg_controllen = sizeof(c.b);
+	do
+		r = recvmsg(sock, &m, MSG_CMSG_CLOEXEC);
+	while (r < 0 && errno == EINTR);
+	if (r != 1)
+		return r < 0 ? -errno : -EIO;
+	h = CMSG_FIRSTHDR(&m);
+	if (!h || h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS || (m.msg_flags & MSG_CTRUNC))
+		return -EPROTO;
+	n = (int)((h->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+	if (n > max)
+		return -EPROTO;
+	memcpy(fds, CMSG_DATA(h), (size_t)n * sizeof(int));
+	return n;
+}
+
+/* 一条线程：先做自己那一份缓冲和 fence，再不停地做 fence、合并、等、关 */
+static void *mu_thread(void *arg)
+{
+	int me = (int)(intptr_t)arg, i;
+	for (i = me; i < MU_BUFS; i += MU_THREADS)
+		if ((mu_buf[i] = heap_alloc(MU_SIZE)) < 0)
+			mu_bad = -mu_buf[i];
+	for (i = me; i < MU_FENCES; i += MU_THREADS)
+		if ((mu_fence[i] = ts_fence(mu_dev, mu_ctx, mu_pending ? 5 : 0)) < 0)
+			mu_bad = -mu_fence[i];
+	__atomic_add_fetch(&mu_made, 1, __ATOMIC_SEQ_CST);
+	while (!mu_stop && !mu_bad) {
+		struct sync_merge_data md;
+		int a = ts_fence(mu_dev, mu_ctx, 0), b = ts_fence(mu_dev, mu_ctx, 0), r = -EBADF;
+		memset(&md, 0, sizeof(md));
+		memcpy(md.name, "multi", 6);
+		md.fd2 = b;
+		if (a >= 0 && b >= 0)
+			r = xioctl(a, SYNC_IOC_MERGE, &md);
+		if (r < 0 || fence_wait(md.fence, 2000) != 1)
+			mu_bad = r < 0 ? -r : ETIMEDOUT;
+		if (r >= 0)
+			close(md.fence);
+		if (a >= 0)
+			close(a);
+		if (b >= 0)
+			close(b);
+		__atomic_add_fetch(&mu->churns, 1, __ATOMIC_RELAXED);
+	}
+	return NULL;
+}
+
+/* 睡在 GPU 上的两条线程（multi.kill）：等 fence、等时间戳 */
+static void *mu_poller(void *arg)
+{
+	(void)arg;
+	fence_wait(mu_fence[0], 60000);
+	return NULL;
+}
+
+static void *mu_waiter(void *arg)
+{
+	(void)arg;
+	ts_wait(mu_dev, mu_ctx, 5, 60000);
+	return NULL;
+}
+
+#define STAGE(n, cond, e) do { mu->stage[role] = (n); if (!(cond)) { mu->err[role] = (e); return 1; } } while (0)
+
+/* 开设备、上下文、线程，等它们把缓冲和 fence 都做好 */
+static int mu_start(int role, pthread_t *t)
+{
+	int i, r;
+	mu_dev = open(dev_path(), O_RDWR | O_CLOEXEC);
+	STAGE(1, mu_dev >= 0, errno);
+	r = ctx_new(mu_dev, CTX_USER_GENERATED_TS, &mu_ctx);
+	if (r == 0) {
+		int f = ts_fence(mu_dev, mu_ctx, 5);
+		mu_pending = f >= 0;
+		if (f >= 0)
+			close(f);
+		else
+			ctx_del(mu_dev, mu_ctx);
+	}
+	if (!mu_pending)
+		r = ctx_new(mu_dev, 0, &mu_ctx);
+	STAGE(2, r == 0, -r);
+	for (i = 0; i < MU_THREADS; i++) {
+		r = pthread_create(&t[i], NULL, mu_thread, (void *)(intptr_t)i);
+		STAGE(3, r == 0, r);
+	}
+	for (i = 0; i < 10000 && mu_made < MU_THREADS; i++)
+		nap_ms(1);
+	STAGE(4, mu_made == MU_THREADS && !mu_bad, mu_bad);
+	return 0;
+}
+
+/* 从有线程的 maker fork 出来的：手里有它全部的 fd。传给 taker 的先放手，其余的在 maker 和 taker 之后、退出时由内核关 */
+static int mu_left(void)
+{
+	const int role = MU_LEFT;
+	int i, bad = 0;
+	for (i = 0; i < MU_SEND; i++)
+		bad |= close(mu_buf[i]);
+	for (i = 0; i < MU_FENCES; i++)
+		bad |= close(mu_fence[i]);
+	STAGE(1, !bad, errno);
+	mu_set(&mu->dropped);
+	mu_wait(&mu->closed, 10000);
+	mu_wait(&mu->taken, 3000);
+	mu->stage[role] = 2;
+	return 0;
+}
+
+static int mu_maker(int sock)
+{
+	const int role = MU_MAKER;
+	pthread_t t[MU_THREADS];
+	int more[8], pair[2], all[2 + MU_GC], i, r, st = -1, bad = 0;
+	pid_t pid, w;
+	if (mu_start(role, t))
+		return 1;
+	/* 线程还在跑的时候 fork */
+	pid = fork();
+	STAGE(5, pid >= 0, errno);
+	if (pid == 0)
+		_exit(mu_left());
+	/* 号最大的几个，自己开自己关：第一个关高号 fd 的就是这个进程 */
+	for (i = 0; i < 8; i++)
+		if ((more[i] = heap_alloc(MU_SIZE)) < 0)
+			bad = -more[i];
+	STAGE(6, !bad, bad);
+	for (i = 7; i >= 0; i--)
+		bad |= close(more[i]);
+	STAGE(7, !bad, errno);
+	for (i = 0, r = 0; i < MU_SEND && !r; i += MU_BATCH)
+		r = send_fds(sock, mu_buf + i, MU_BATCH);
+	if (!r)
+		r = send_fds(sock, mu_fence, MU_FENCES);
+	STAGE(8, r == 0, -r);
+	/* 自己传给自己、两头都关掉的 socket：里面的 fd 由内核的回收线程关 */
+	STAGE(9, socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, errno);
+	all[0] = pair[0];
+	all[1] = pair[1];
+	memcpy(all + 2, mu_buf + MU_SEND, MU_GC * sizeof(int));
+	r = send_fds(pair[0], all, 2 + MU_GC);
+	bad = close(pair[0]) | close(pair[1]);
+	STAGE(10, r == 0 && !bad, r ? -r : errno);
+	STAGE(11, mu_wait(&mu->dropped, 10000), ETIMEDOUT);
+	for (i = 0; i < MU_BUFS; i++)
+		bad |= close(mu_buf[i]);
+	for (i = 0; i < MU_FENCES; i++)
+		bad |= close(mu_fence[i]);
+	STAGE(12, !bad, errno);
+	mu_set(&mu->closed);
+	mu_stop = 1;
+	for (i = 0; i < MU_THREADS; i++)
+		bad |= pthread_join(t[i], NULL);
+	STAGE(13, !bad && !mu_bad, mu_bad);
+	r = ctx_del(mu_dev, mu_ctx); /* taker 手里的 fence 这时要响 */
+	STAGE(14, r == 0, -r);
+	mu_set(&mu->over);
+	while ((w = waitpid(pid, &st, 0)) < 0 && errno == EINTR)
+		;
+	mu->left_st = st;
+	STAGE(15, w == pid && st == 0, 0);
+	STAGE(16, close(mu_dev) == 0, errno);
+	return 0;
+}
+
+/* 另一个进程：收下来，等别人都放手，看缓冲还在、fence 在上下文没了以后会响，再关：每个都是最后一个引用 */
+static int mu_taker(int sock)
+{
+	const int role = MU_TAKER;
+	int fd[MU_SEND + MU_FENCES], n = 0, i, r = 0, bad = 0;
+	while (n < MU_SEND + MU_FENCES && r >= 0) {
+		r = recv_fds(sock, fd + n, MU_SEND + MU_FENCES - n);
+		if (r > 0)
+			n += r;
+		else if (r == 0)
+			r = -EPROTO;
+	}
+	STAGE(1, r > 0 && n == MU_SEND + MU_FENCES, -r);
+	STAGE(2, mu_wait(&mu->closed, 15000), ETIMEDOUT);
+	for (i = 0; i < MU_SEND; i++)
+		bad += lseek(fd[i], 0, SEEK_END) != (off_t)MU_SIZE;
+	STAGE(3, !bad, bad);
+	STAGE(4, mu_wait(&mu->over, 10000), ETIMEDOUT);
+	for (i = 0; i < MU_FENCES; i++)
+		bad += fence_wait(fd[MU_SEND + i], 2000) != 1;
+	STAGE(5, !bad, bad);
+	for (i = 0; i < n; i++)
+		bad |= close(fd[i]);
+	STAGE(6, !bad, errno);
+	mu_set(&mu->taken);
+	return 0;
+}
+
+/* 等着被杀的：fence 没到、缓冲开着、映射着，两条线程睡在 GPU 上，四条在忙 */
+static int mu_victim(void)
+{
+	const int role = MU_MAKER;
+	pthread_t t[MU_THREADS + 2];
+	void *m;
+	if (mu_start(role, t))
+		return 1;
+	m = mmap(NULL, MU_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, mu_buf[0], 0);
+	STAGE(5, m != MAP_FAILED, errno);
+	fill(m, MU_SIZE, 3);
+	if (mu_pending) {
+		int r = pthread_create(&t[MU_THREADS], NULL, mu_poller, NULL);
+		if (!r)
+			r = pthread_create(&t[MU_THREADS + 1], NULL, mu_waiter, NULL);
+		STAGE(6, r == 0, r);
+	}
+	nap_ms(20);
+	mu->stage[role] = 7;
+	mu_set(&mu->ready);
+	for (;;)
+		pause();
+}
+#undef STAGE
+
+/* 子进程的结局写成一个数：退出码，或者 -信号 */
+static int how(int st)
+{
+	return st == -1 ? 999 : WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? -WTERMSIG(st) : 998;
+}
+
+static pid_t mu_fork(int (*fn)(int), int arg, int other)
+{
+	pid_t pid = fork();
+	if (pid == 0) {
+		alarm(40);
+		close(other);
+		_exit(fn(arg));
+	}
+	return pid;
+}
+
+static int mu_shared(void)
+{
+	if (!mu) {
+		void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+		if (m == MAP_FAILED)
+			return 0;
+		mu = m;
+	}
+	memset(mu, 0, sizeof(*mu));
+	mu->left_st = -1;
+	return 1;
+}
+
+static void st_multi_share(void)
+{
+	struct pt b, p;
+	int sv[2], st[2] = {-1, -1}, i, ok;
+	pid_t pid[2];
+	if (!mu_shared() || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
+		line("multi.share", "FAIL", "reason=setup errno=%s", ename(errno));
+		return;
+	}
+	if (read_pt(&b) != 0) {
+		line("multi.share", "FAIL", "reason=no_proc");
+		return;
+	}
+	pid[1] = mu_fork(mu_taker, sv[1], sv[0]);
+	pid[0] = mu_fork(mu_maker, sv[0], sv[1]);
+	close(sv[0]);
+	close(sv[1]);
+	for (i = 0; i < 2; i++)
+		while (pid[i] > 0 && waitpid(pid[i], &st[i], 0) < 0 && errno == EINTR)
+			;
+	ok = settled_to(&b, &p, 1);
+	if (ok < 0) {
+		line("multi.share", "FAIL", "reason=no_proc");
+		return;
+	}
+	line("multi.share", ok && !st[0] && !st[1] && !mu->left_st ? "PASS" : "FAIL",
+	     "maker=%d taker=%d left=%d stage=%d:%d:%d errno=%s:%s:%s churns=%u dmabufs=%llu fences=%llu used=%llu host_fd_max=%llu", how(st[0]), how(st[1]),
+	     how(mu->left_st), mu->stage[0], mu->stage[1], mu->stage[2], ename(mu->err[0]), ename(mu->err[1]), ename(mu->err[2]), mu->churns,
+	     p.c[C_DMABUFS], p.c[C_FENCES], p.c[C_USED], p.c[C_FDMAX]);
+}
+
+static int mu_victim_main(int unused)
+{
+	(void)unused;
+	return mu_victim();
+}
+
+static void st_multi_kill(void)
+{
+	struct pt b, p;
+	int i, st = 0, ok = 0, ready = 0;
+	unsigned churns = 0;
+	if (read_pt(&b) != 0) {
+		line("multi.kill", "FAIL", "reason=no_proc");
+		return;
+	}
+	for (i = 0; i < MU_ROUNDS; i++) {
+		pid_t pid;
+		if (!mu_shared()) {
+			line("multi.kill", "FAIL", "reason=setup errno=%s", ename(errno));
+			return;
+		}
+		st = -1;
+		pid = mu_fork(mu_victim_main, 0, -1);
+		if (pid < 0)
+			break;
+		ready = mu_wait(&mu->ready, 15000);
+		nap_ms((unsigned)(3 * i)); /* 每轮杀在不同的时候 */
+		kill(pid, SIGKILL);
+		while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+			;
+		churns += mu->churns;
+		ok = settled_to(&b, &p, 1);
+		if (ok <= 0 || !ready || how(st) != -SIGKILL)
+			break;
+	}
+	if (ok < 0) {
+		line("multi.kill", "FAIL", "reason=no_proc");
+		return;
+	}
+	if (i == 0 && st == -1) {
+		line("multi.kill", "FAIL", "reason=fork");
+		return;
+	}
+	line("multi.kill", i == MU_ROUNDS ? "PASS" : "FAIL",
+	     "rounds=%d ready=%d end=%d stage=%d errno=%s churns=%u dmabufs=%llu fences=%llu objs=%llu used=%llu", i, ready, how(st), mu->stage[0],
+	     ename(mu->err[0]), churns, p.c[C_DMABUFS], p.c[C_FENCES], p.c[C_OBJS], p.c[C_USED]);
+}
+
 /* 都关掉以后，内存、dma-buf、fence、对象的账都要回到开始时 */
 static void st_mem_reconcile(void)
 {
@@ -1612,6 +2049,8 @@ static const struct sample SAMPLES[] = {
 	{"fence.pending", "poll=0 status=0 wait=ETIMEDOUT ms=41.2 destroy=none after=1"},
 	{"quota", "ctx=16 errno=ENOMEM opens=16 errno2=EMFILE bad=0"},
 	{"map.flush", "exit=0 stage=13 errno=none rounds=900 forks=25 prots=1200 sigbus=0"},
+	{"multi.share", "maker=0 taker=0 left=0 stage=16:6:2 errno=none:none:none churns=200 dmabufs=0 fences=0 used=0 host_fd_max=231"},
+	{"multi.kill", "rounds=3 ready=1 end=-9 stage=7 errno=none churns=90 dmabufs=0 fences=0 objs=0 used=0"},
 	{"close", NULL},
 	{"proc.reconcile", "opens=17 releases=17 hostfds=0 hostmaps=0 efault_pre=1 efault_post=0"},
 	{"mem.reconcile", "used=0 objs=0 dmabufs=0 fences=0 base=0"},
@@ -1746,6 +2185,12 @@ int main(int argc, char **argv)
 	st_fence_pending();
 	st_quota();
 	st_map_flush();
+	if (s.heap_ok) {
+		st_multi_share();
+		st_multi_kill();
+	} else {
+		skip_range(STEPS_AFTER_OPEN, step_idx("multi.share"), step_idx("close"), "no_heap");
+	}
 	st_close();
 	st_reconcile();
 	st_mem_reconcile();

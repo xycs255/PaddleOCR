@@ -1,0 +1,109 @@
+Subject: [PATCH] um: close a host fd without libc's table of owners
+
+bionic's close() asks fdsan who owns the fd. From fd 128 on the answer is in a
+table that the first caller makes with a private mmap(); the pointer to it is
+in libc's data, and with kimage=shared that is every host process's. The table
+is only there in the one that made it, and the borrowers and the kernel process
+share one fd table, so the numbers are high for all of them at once. Whoever
+closes such an fd next reads an address it does not have: a borrower is lost
+in the middle of an fput ("err=-1011"), a thread of the kernel process that
+blocks all signals (the watchdog, for its profile) takes the kernel along.
+
+GPU passthrough gives every dma-buf and fence a host fd, and the last reference
+goes away in any process.
+
+Have the linker send close() and the two calls fclose(), closedir(), fopen()
+and the like use to a bare system call, for libc's own objects as well.
+
+Test: bench/uml/tests/close, a program with the same processes: it dies with
+libc's close(), and lives with this one. Not run on the phone yet.
+
+diff --git a/arch/um/Makefile b/arch/um/Makefile
+index c95b4a838..75a039204 100644
+--- a/arch/um/Makefile
++++ b/arch/um/Makefile
+@@ -145,6 +145,9 @@ export LDS_ELF_FORMAT := $(ELF_FORMAT)
+ 
+ # The wrappers will select whether using "malloc" or the kernel allocator.
+ LINK_WRAPS = -Wl,--wrap,malloc -Wl,--wrap,free -Wl,--wrap,calloc
++# No libc state behind an fd, see arch/um/os-Linux/close.c.
++LINK_WRAPS += -Wl,--wrap,close -Wl,--wrap,android_fdsan_close_with_tag
++LINK_WRAPS += -Wl,--wrap,android_fdsan_exchange_owner_tag
+ 
+ # Avoid binutils 2.39+ warnings by marking the stack non-executable and
+ # ignorning warnings for the kallsyms sections.
+diff --git a/arch/um/os-Linux/Makefile b/arch/um/os-Linux/Makefile
+index fef4289be..8ceebec0a 100644
+--- a/arch/um/os-Linux/Makefile
++++ b/arch/um/os-Linux/Makefile
+@@ -6,7 +6,7 @@
+ # Don't instrument UML-specific code
+ KCOV_INSTRUMENT                := n
+ 
+-obj-y = cohost.o crash.o elf_aux.o execvp.o file.o helper.o irq.o main.o mem.o process.o \
++obj-y = close.o cohost.o crash.o elf_aux.o execvp.o file.o helper.o irq.o main.o mem.o process.o \
+ 	registers.o sigio.o signal.o start_up.o time.o tty.o \
+ 	umid.o user_syms.o util.o skas/
+ 
+@@ -19,7 +19,7 @@ CFLAGS_main.o += -Wno-frame-larger-than
+ 
+ obj-$(CONFIG_SMP) += smp.o
+ 
+-USER_OBJS := $(user-objs-y) cohost.o crash.o elf_aux.o execvp.o file.o helper.o irq.o \
++USER_OBJS := $(user-objs-y) close.o cohost.o crash.o elf_aux.o execvp.o file.o helper.o irq.o \
+ 	main.o mem.o process.o registers.o sigio.o signal.o start_up.o time.o \
+ 	tty.o umid.o util.o smp.o
+ 
+diff --git a/arch/um/os-Linux/close.c b/arch/um/os-Linux/close.c
+new file mode 100644
+index 000000000..ee1cc845f
+--- /dev/null
++++ b/arch/um/os-Linux/close.c
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * close() for all of the kernel, libc's own calls included: the bare system
++ * call. arch/um/Makefile has the linker send every reference here (LINK_WRAPS).
++ *
++ * bionic's close() looks up who owns the fd first (fdsan). For an fd of 128
++ * and above that is in a table made at the first use, with a private mmap(),
++ * and libc keeps the pointer in its data. With kimage=shared that data is
++ * every host process's, but the table is only there in the one that made it.
++ * The borrowers and the kernel process share one fd table (CLONE_FILES), so
++ * as soon as 128 host fds were open, one of them made the table and all the
++ * others read an address they do not have: a borrower was lost in the middle
++ * of an fput ("cohost: lost ... err=-1011"), and a thread of the kernel
++ * process that blocks all signals took the kernel along, without a word.
++ *
++ * Making the table before the first fork would give each process a copy of
++ * its own instead, which soon differ, and fdsan ends the process over an owner
++ * that is not the one it expects. The kernel gives no fd an owner: do without.
++ */
++#include <errno.h>
++#include <stdint.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++/* workaround for -Wmissing-prototypes warnings */
++int __wrap_close(int fd);
++int __wrap_android_fdsan_close_with_tag(int fd, uint64_t tag);
++void __wrap_android_fdsan_exchange_owner_tag(int fd, uint64_t expected, uint64_t tag);
++
++int __wrap_close(int fd)
++{
++	int err = syscall(__NR_close, fd);
++
++	/* the fd is gone all the same, and may be somebody else's by now */
++	return err < 0 && errno == EINTR ? 0 : err;
++}
++
++/* bionic: fclose() and closedir() */
++int __wrap_android_fdsan_close_with_tag(int fd, uint64_t tag)
++{
++	return __wrap_close(fd);
++}
++
++/* bionic: fopen(), fdopen(), opendir() and the like */
++void __wrap_android_fdsan_exchange_owner_tag(int fd, uint64_t expected, uint64_t tag)
++{
++}

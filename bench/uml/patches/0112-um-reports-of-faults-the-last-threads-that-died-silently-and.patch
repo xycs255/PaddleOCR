@@ -1,0 +1,241 @@
+Subject: [PATCH] um: reports of faults: the last threads that died silently, and the highest fd
+
+The SIGIO helper and the disk thread run with every signal blocked as well:
+let them report their own faults.
+
+A report slot has its owner in one word. With the tid set before the pid, a
+second claimer could take the slot of a thread that was still writing.
+
+A guest jump is reported before interrupts are let in: one that fails would
+have left through the report.
+
+host_fd_max= counts the fds of fences and of the GPU device, not only those of
+dma-bufs, and is in the line that is printed when a process is lost.
+
+diff --git a/arch/um/drivers/hostfd.h b/arch/um/drivers/hostfd.h
+index b2e222d24..7d51003cf 100644
+--- a/arch/um/drivers/hostfd.h
++++ b/arch/um/drivers/hostfd.h
+@@ -49,7 +49,9 @@ int hostfd_from_file(struct file *file);
+ unsigned long long hostfd_size(struct file *file);
+ /* how many of them there are now */
+ unsigned int hostfd_live(void);
++/* the highest host fd that hostfd_seen() was told of */
+ int hostfd_max(void);
++void hostfd_seen(int host_fd);
+ 
+ /*
+  * What a file of ours was charged with, NULL if with nothing, for someone who
+diff --git a/arch/um/drivers/hostfd_kern.c b/arch/um/drivers/hostfd_kern.c
+index a2fd1744d..62bb876cd 100644
+--- a/arch/um/drivers/hostfd_kern.c
++++ b/arch/um/drivers/hostfd_kern.c
+@@ -260,7 +260,18 @@ static struct file *hostfd_getfile(struct hostfd *h, int flags)
+ 	return file;
+ }
+ 
+-/* all co-hosted processes share one fd table: near enough how full it got */
++/*
++ * All co-hosted processes share one fd table, so the highest number is near
++ * enough how full it got: of dma-bufs, fences and the GPU device itself.
++ */
++void hostfd_seen(int host_fd)
++{
++	int top = atomic_read(&hostfd_top);
++
++	while (host_fd > top && !atomic_try_cmpxchg(&hostfd_top, &top, host_fd))
++		;
++}
++
+ int hostfd_max(void)
+ {
+ 	return atomic_read(&hostfd_top);
+@@ -269,10 +280,9 @@ int hostfd_max(void)
+ int hostfd_reserve(int host_fd, u64 size, u64 charge, int flags, struct hostfd_res *res)
+ {
+ 	struct hostfd *h;
+-	int err, top = atomic_read(&hostfd_top);
++	int err;
+ 
+-	while (host_fd > top && !atomic_try_cmpxchg(&hostfd_top, &top, host_fd))
+-		;
++	hostfd_seen(host_fd);
+ 	if (atomic_inc_return(&hostfd_nr) > HOSTFD_MAX) {
+ 		err = -ENFILE;
+ 		goto out;
+diff --git a/arch/um/drivers/kgslpt_fence.c b/arch/um/drivers/kgslpt_fence.c
+index 044f2e325..f91c8320d 100644
+--- a/arch/um/drivers/kgslpt_fence.c
++++ b/arch/um/drivers/kgslpt_fence.c
+@@ -304,6 +304,7 @@ struct dma_fence *kgslpt_fence_create(int host_fd)
+ 	struct kgslpt_fence *kf;
+ 	int err = -ENFILE;
+ 
++	hostfd_seen(host_fd);
+ 	if (atomic_inc_return(&kgslpt_fence_stats.live) > KGSLPT_MAX_FENCES)
+ 		goto fail;
+ 	err = -ENOMEM;
+@@ -407,6 +408,7 @@ int kgslpt_fence_get(int fd, int *host_fd, struct kgslpt_tok *tok)
+ 			continue;
+ 		}
+ 		atomic_long_inc(&kgslpt_fence_stats.merges);
++		hostfd_seen(n);
+ 		kgslpt_fence_put(tok);
+ 		tok->merged = n;
+ 		*host_fd = n;
+diff --git a/arch/um/drivers/kgslpt_kern.c b/arch/um/drivers/kgslpt_kern.c
+index 50c4699cc..11a5414c0 100644
+--- a/arch/um/drivers/kgslpt_kern.c
++++ b/arch/um/drivers/kgslpt_kern.c
+@@ -345,6 +345,7 @@ static int kgslpt_open(struct inode *inode, struct file *file)
+ 		kfree(kf);
+ 		return fd;
+ 	}
++	hostfd_seen(fd);
+ 	kf->hostfd = fd;
+ 	kf->proc = p;
+ 	spin_lock_init(&kf->qlock);
+@@ -601,13 +602,14 @@ void kgslpt_lost(struct task_struct *p)
+ 	pr_err("kgslpt: lost pid %d (%s) of %d: gpu files %u ctx %u objs %u bytes %llu%s\n",
+ 	       task_pid_nr(p), p->comm, task_tgid_nr(p), files, nctx, objs, bytes,
+ 	       locked ? "" : " (unknown, the lock is taken)");
+-	pr_err("kgslpt: all: files %u calls %llu host_err %llu efault %llu/%llu rollback_fail %llu mmap_err %ld maps %lu closes %lu close_err %lu faults %lu/%lu fences %d late %ld waits %ld slept %ld\n",
++	pr_err("kgslpt: all: files %u calls %llu host_err %llu efault %llu/%llu rollback_fail %llu mmap_err %ld maps %lu closes %lu close_err %lu faults %lu/%lu fences %d late %ld waits %ld slept %ld host_fd_max %d\n",
+ 	       live, KGSLPT_ULL(READ_ONCE(s->calls)), KGSLPT_ULL(READ_ONCE(s->host_err)),
+ 	       KGSLPT_ULL(READ_ONCE(s->efault_pre)), KGSLPT_ULL(READ_ONCE(s->efault_post)),
+ 	       KGSLPT_ULL(READ_ONCE(s->rollback_fail)), atomic_long_read(&kgslpt_mmap_err),
+ 	       hs.maps, hs.closes, hs.close_err, hs.faults, hs.faults_kernel,
+ 	       atomic_read(&kgslpt_fence_stats.live), atomic_long_read(&kgslpt_fence_stats.late),
+-	       atomic_long_read(&kgslpt_wait_stats.n), atomic_long_read(&kgslpt_wait_stats.slept));
++	       atomic_long_read(&kgslpt_wait_stats.n), atomic_long_read(&kgslpt_wait_stats.slept),
++	       hostfd_max());
+ }
+ 
+ static int kgslpt_show(struct seq_file *m, void *v)
+diff --git a/arch/um/drivers/ubd_kern.c b/arch/um/drivers/ubd_kern.c
+index 20fc33300..2e2ea90f0 100644
+--- a/arch/um/drivers/ubd_kern.c
++++ b/arch/um/drivers/ubd_kern.c
+@@ -42,6 +42,7 @@
+ #include <irq_kern.h>
+ #include "ubd.h"
+ #include <os.h>
++#include <crash.h>
+ #include "cow.h"
+ 
+ /* Max request size is determined by sector mask - 32K */
+@@ -1495,6 +1496,7 @@ void *io_thread(void *arg)
+ 	int n, count, written, res;
+ 
+ 	os_fix_helper_thread_signals();
++	os_crash_thread("the disk thread", 0);
+ 
+ 	while(1){
+ 		n = bulk_req_safe_read(
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index 600d1346b..1715cec19 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -2403,10 +2403,12 @@ cohost_fault_entry(int sig, siginfo_t *si, void *ctx)
+ 	GET_FAULTINFO_FROM_MC(r->faultinfo, &uc->uc_mcontext);
+ 	REGS_TLS(r->gp) = guest_tp;
+ 	UPT_SYSCALL_NR(r) = -1;		/* as cohost_async_handler() */
+-	cohost_async(SIG_UNBLOCK);
+-	if (__builtin_expect(jumped, 0)) {
++	/* before interrupts: one that fails would leave through this report */
++	if (__builtin_expect(jumped, 0))
+ 		os_crash_mc(OS_CRASH_JUMP, "guest jump out of its range, a signal for it", sig,
+ 			    si->si_code, 0, &uc->uc_mcontext);
++	cohost_async(SIG_UNBLOCK);
++	if (__builtin_expect(jumped, 0)) {
+ 		pp->relay(sig, si->si_code > 0 && si->si_code < SI_KERNEL ? si->si_code : SEGV_MAPERR,
+ 			  (unsigned long) si->si_addr, r);
+ 	} else if (sig == SIGBUS && pp->relay && cohost_bus_is_guests(si->si_code)) {
+diff --git a/arch/um/os-Linux/crash.c b/arch/um/os-Linux/crash.c
+index 0c8f1562a..6644ae8d5 100644
+--- a/arch/um/os-Linux/crash.c
++++ b/arch/um/os-Linux/crash.c
+@@ -58,7 +58,8 @@
+ #define R_PSTATE	33
+ 
+ struct crash_slot {
+-	int tid, pid;		/* whose; 0: free */
++	unsigned long long owner;	/* crash_who(); 0: free */
++	int tid, pid;
+ 	int no;
+ 	unsigned int tag;	/* length of the line's head */
+ 	const struct os_crash *c;
+@@ -426,30 +427,39 @@ static void line_regs(struct crash_slot *s, unsigned int *n)
+ }
+ 
+ /* ---- the report ---- */
++/* in one word: a slot with a new tid and yet the old pid would look abandoned */
++static unsigned long long crash_who(int pid, int tid)
++{
++	return (unsigned long long) pid << 32 | (unsigned int) tid;
++}
++
+ static struct crash_slot *crash_mine(int pid, int tid)
+ {
+ 	int i;
+ 
+ 	for (i = 0; i < CRASH_SLOTS; i++)
+-		if (__atomic_load_n(&slots[i].tid, __ATOMIC_ACQUIRE) == tid && slots[i].pid == pid)
++		if (__atomic_load_n(&slots[i].owner, __ATOMIC_ACQUIRE) == crash_who(pid, tid))
+ 			return &slots[i];
+ 	return NULL;
+ }
+ 
+ static struct crash_slot *crash_claim(int pid, int tid)
+ {
+-	int i, t, tries;
++	unsigned long long t;
++	int i, tries;
+ 
+ 	for (tries = 0; tries < 100; tries++) {
+ 		for (i = 0; i < CRASH_SLOTS; i++) {
+-			t = __atomic_load_n(&slots[i].tid, __ATOMIC_ACQUIRE);
++			t = __atomic_load_n(&slots[i].owner, __ATOMIC_ACQUIRE);
+ 			/* killed at its report: the slot is anyone's */
+ 			if (t && tries &&
+-			    sys(__NR_tgkill, slots[i].pid, t, 0, 0) != -ESRCH)
++			    sys(__NR_tgkill, t >> 32, (unsigned int) t, 0, 0) != -ESRCH)
+ 				continue;
+ 			if ((!t || tries) &&
+-			    __atomic_compare_exchange_n(&slots[i].tid, &t, tid, 0,
++			    __atomic_compare_exchange_n(&slots[i].owner, &t,
++							crash_who(pid, tid), 0,
+ 							__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++				slots[i].tid = tid;
+ 				slots[i].pid = pid;
+ 				return &slots[i];
+ 			}
+@@ -537,7 +547,7 @@ int os_crash_report(const struct os_crash *c)
+ 		crash_say(s, &n);
+ 	}
+ 	i = s->no;
+-	__atomic_store_n(&s->tid, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&s->owner, 0, __ATOMIC_RELEASE);
+ 	return i;
+ }
+ 
+diff --git a/arch/um/os-Linux/sigio.c b/arch/um/os-Linux/sigio.c
+index 6de145f8f..8576157c4 100644
+--- a/arch/um/os-Linux/sigio.c
++++ b/arch/um/os-Linux/sigio.c
+@@ -18,6 +18,7 @@
+ #include <os.h>
+ #include <sigio.h>
+ #include <um_malloc.h>
++#include <crash.h>
+ 
+ /*
+  * Protected by sigio_lock(), also used by sigio_cleanup, which is an
+@@ -37,6 +38,7 @@ static void *write_sigio_thread(void *unused)
+ 	int r;
+ 
+ 	os_fix_helper_thread_signals();
++	os_crash_thread("the SIGIO helper", 0);
+ 
+ 	while (1) {
+ 		r = epoll_wait(epollfd, epoll_events, MAX_EPOLL_EVENTS, -1);

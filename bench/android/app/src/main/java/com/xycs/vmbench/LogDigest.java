@@ -436,6 +436,9 @@ public final class LogDigest {
 
     /** 进程扫描、内核心跳、内核采样的行和开完机的时间；摘要里的「开机慢在哪」一节 */
     private final Slow slow = new Slow();
+
+    /** 内核没救回来的错误：现场报告、丢掉的进程、它们用着的 GPU；摘要里的「内核错误现场」一节 */
+    private final Faults faults = new Faults();
     List<String> hostScans;
     int scanTotal;
 
@@ -562,6 +565,7 @@ public final class LogDigest {
           if (seenTs - prevTs > GAP_SEC) addGap(prevTs, seenTs, line);  // 重启前一直没动静
           restarts++;
           slow.clear();  // 中途重启过：说的是最后一次开机
+          faults.clear();
           prevTs = Double.NaN;
         } else if (!timed && ts - prevTs > GAP_SEC) {
           addGap(prevTs, ts, line);
@@ -575,6 +579,7 @@ public final class LogDigest {
 
       if (!echoed && raw.startsWith("G2 ", body)) g2.add(raw.substring(body));
       if (!echoed) slow.add(raw, body, ts, at);
+      boolean fault = !echoed && faults.add(raw, body, at);
 
       if (!echoed) {
         for (int i = 0; i < info.length; i++) {
@@ -679,7 +684,7 @@ public final class LogDigest {
         last3.addLast(line);
         if (last3.size() > 3) last3.removeFirst();
       }
-      if (!avc && !quiet && !echoed) ring[(int) (ringN++ % TAIL_RING)] = line;
+      if (!avc && !quiet && !echoed && !fault) ring[(int) (ringN++ % TAIL_RING)] = line;
     }
 
     private void unpend(List<String> l) {
@@ -745,6 +750,10 @@ public final class LogDigest {
         for (String s : slow.lines(hostScans, scanTotal, skipped > 0, budget)) out.append(s).append('\n');
         cap = Math.min(MAX_CHARS, cap + SLOW_EXTRA);
       }
+      List<String> fl = faults.lines();
+      int before = out.length();
+      section(out, "内核错误现场", fl, Faults.MAX);
+      cap += out.length() - before;  // 只有真出了事才有，别的节不用为它让
       section(out, "里程碑", milestoneLines(), 2300);
       section(out, "bpf 加载", bpf.lines(), tight ? 900 : 2200);
       section(out, "同址统计", cohostLines(), 900);
@@ -949,6 +958,78 @@ public final class LogDigest {
       if (have == 0) l.add("（没有）");
       if (dropped > 0) l.add("（篇幅不够，前面 " + dropped + " 行没放）");
       for (int i = rev.size() - 1; i >= 0; i--) l.add(rev.get(i));
+      return l;
+    }
+  }
+
+  // ---------------------------------------------------------------- 内核错误现场
+
+  /**
+   * 内核里有 arch/um/os-Linux/crash.c 起：进程丢了（cohost: lost … err=-1011 这种）或者内核自己要死之前，先把现场写到控制台，
+   * 每行开头是 {@code cohost: fault #编号: }，一次十来行，第一行有信号、地址和 pc。后面跟着 {@code cohost: lost pid …}
+   * 和 {@code kgslpt: lost pid … / kgslpt: all: …}（开着 GPU 直通时）。照抄，不解释。
+   *
+   * <p>最早的几次和最后一次给全（最早的是起因，最后的多半是致命的），别的只给第一行。
+   */
+  static final class Faults {
+    static final String FAULT = "cohost: fault #";
+    static final int MAX = 9000;
+    private static final int FULL = 3, HEADS = 12, OTHERS = 12, LINES = 16;
+    /** 编号 → 它的行（第一次的时间放在第一行前面） */
+    private final LinkedHashMap<Integer, List<String>> first = new LinkedHashMap<>();
+    private int lastNo;
+    private List<String> last = new ArrayList<>();
+    private final List<String> heads = new ArrayList<>(), others = new ArrayList<>();
+    private int count, otherCount;
+
+    void clear() {
+      first.clear();
+      last = new ArrayList<>();
+      heads.clear();
+      others.clear();
+      lastNo = count = otherCount = 0;
+    }
+
+    /** 是不是现场报告的行（「最后 N 行」里就不再放一遍）；丢进程和 GPU 的行两边都放 */
+    boolean add(String raw, int body, double at) {
+      if (raw.startsWith("cohost: lost pid ", body) || raw.startsWith("kgslpt: lost pid ", body)
+          || raw.startsWith("kgslpt: all: ", body) || raw.startsWith("cohost: fault: ", body)) {
+        otherCount++;
+        if (others.size() < OTHERS) others.add(t(at) + " " + cut(raw.substring(body), 500));
+        return false;
+      }
+      if (!raw.startsWith(FAULT, body)) return false;
+      int i = body + FAULT.length(), no = 0, from = i;
+      while (i < raw.length() && i - from < 8 && raw.charAt(i) >= '0' && raw.charAt(i) <= '9') no = no * 10 + raw.charAt(i++) - '0';
+      if (i == from || !raw.startsWith(": ", i)) return false;
+      String text = cut(raw.substring(i + 2), 700);
+      // 几个进程同时报时行会交错：按编号归到一起。报完很久以前的那次又来一行是不会有的
+      List<String> l = first.get(no);
+      if (l == null && no != lastNo) {
+        count++;
+        if (first.size() < FULL) {
+          first.put(no, l = new ArrayList<>());
+        } else {
+          if (!last.isEmpty() && heads.size() < HEADS) heads.add(last.get(0));
+          last = new ArrayList<>();
+        }
+        lastNo = no;
+      }
+      if (l == null) l = last;
+      if (l.size() < LINES) l.add((l.isEmpty() ? t(at) + " #" + no + " " : "    ") + text);
+      return true;
+    }
+
+    List<String> lines() {
+      List<String> l = new ArrayList<>();
+      if (count == 0 && otherCount == 0) return l;
+      l.add("现场报告 " + count + " 次" + (count > FULL + 1 ? "，最早 " + FULL + " 次和最后一次给全" : "")
+          + (otherCount > others.size() ? "；丢进程 / GPU 的行共 " + otherCount + " 行，只列前 " + others.size() + " 行" : ""));
+      l.addAll(others);
+      // 最后一次先放：超长时是从后面去的
+      l.addAll(last);
+      for (List<String> f : first.values()) l.addAll(f);
+      l.addAll(heads);
       return l;
     }
   }

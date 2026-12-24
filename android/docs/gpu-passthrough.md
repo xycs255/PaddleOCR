@@ -379,6 +379,8 @@
 | `perf.loop` | 1000 次 GETPROPERTY：客户机可见总耗时与 `/proc/kgslpt` 的 `ovh_*` / `host_*`；`review=1` 表示超过 10 µs（review 线，不是 fail 线） |
 | `close` / `proc.reconcile` | 关 fd 后 `hostfds=0 hostmaps=0 opens==releases`，并读出 `efault_pre / efault_post` |
 | `acl.fork` | fork 出的子进程用继承的 fd 发 ioctl 得 `EACCES`；子进程退出、父进程 close 后再对一次账（`hostfds / hostmaps / live` 都为 0） |
+| `multi.share` | v135：几个线程共用一个设备，从多线程进程 fork，160 块 dma-buf 和栅栏用 `SCM_RIGHTS` 传给别的进程、在那里最后关闭；`host_fd_max` 要 ≥ 128 才算测到了 |
+| `multi.kill` | v135：带着没完成的栅栏和等着的线程被杀 3 次，之后账要对得上 |
 | `k.gate` `k.rules` `k.unknown` `k.mismatch` `k.e2big` `k.getprop` `k.efault` `k.rollback` `k.hist` `k.timing` `k.done` | `/proc/kgslpt-test`：同一个引擎在客户机内核里、用假后端跑（门控、规则表自检、未知 / 不全等 / 超大、GETPROPERTY 白名单、拷入拷出失败注入、回滚、直方图、计时）；`k.done` 汇总 `pass=10 fail=0` |
 
 **`/proc/kgslpt`**（0440，一次读完，行都以 `key=value` 空格分隔）：

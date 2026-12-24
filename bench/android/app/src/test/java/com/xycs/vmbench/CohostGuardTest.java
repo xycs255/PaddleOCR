@@ -22,6 +22,7 @@ public class CohostGuardTest {
 
   @Test public void anAcceleratedBootThatBreaksTurnsThemOffOnce() {
     for (String line : new String[] {PANIC, "[   33.1] " + PANIC, "cohost: lost pid 88 (zygote64): step=spawn err=-11",
+        "[   13.4] cohost: lost pid 812 (RenderThread): step=thread err=-1011, see fault #1",
         "cohost: borrower 4242 (pid 9 comm init cpu 0) died: signal 11", "cohost: borrower host pid 1 of pid 2 died: wait status 0x9"}) {
       CohostGuard g = new CohostGuard(true, SVC);
       assertEquals(line, CohostGuard.ACCEL_OFF, g.line(line, false));
@@ -54,7 +55,7 @@ public class CohostGuardTest {
   @Test public void echoesAndHarmlessLinesDoNotCount() {
     CohostGuard g = new CohostGuard(true, SVC);
     for (String line : new String[] {"echo 内核警告：; dmesg|grep -E \"to user space \\(|stale|cohost: lost\"|cut -c1-200|tail -5",
-        "cohost: watchdog: host paused 9s", "cohost: heartbeat lost 0 died 0", "cohost: policy all, spawner tid 3", "W/x: Kernel panic text", ""})
+        "cohost: watchdog: host paused 9s", "[   13.4] cohost: fault #1: lost: signal 11 code 1 addr 0x0 pc 0x0", "cohost: heartbeat lost 0 died 0", "cohost: policy all, spawner tid 3", "W/x: Kernel panic text", ""})
       assertEquals(line, CohostGuard.NONE, g.line(line, false));
   }
 

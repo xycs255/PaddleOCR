@@ -1,7 +1,7 @@
 // kgslpt-selftest-fake：只给云端自检用（check-kgslpt-selftest.sh），不进客户机镜像。
 // 在 host 上把 open / close / ioctl / mmap / munmap 换成「假的 kgslpt 转发层 + 假的宿主 kgsl + 假的 dma-buf 堆」，再把 kgslpt-selftest.c
 // 整个包含进来跑一遍，验证自检程序自己的逻辑（护栏、「恰好 +1」判据、acl.fork、对账……）。假的只实现契约（android/docs/gpu-passthrough.md §13.2、
-// gpu-turnip.md §3）里的语义，数值全是编的。poll / mprotect / 线程 / fork 是 host 内核真的。
+// gpu-turnip.md §3）里的语义，数值全是编的。poll / mprotect / 线程 / fork / socket 是 host 内核真的。
 // 用法：KS_DEV / KS_HEAP 随便设两个路径（假的 open 认它们），KS_PROC_STAT 指向一个可写的临时文件（本文件每次调用后重写它）。
 // KS_FAKE_BUG=<名字>：故意弄坏一处，看自检报不报得出来（名字见 bug() 的各处用法）。
 #define _GNU_SOURCE
@@ -17,6 +17,7 @@
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -30,7 +31,8 @@
 
 #define KS_HOST 1
 
-#define F_NFD 128
+#define F_NFD 1024
+#define F_NQ 64
 #define F_NOBJ 32
 #define F_NCTX 32
 #define F_NMAP 16
@@ -41,11 +43,16 @@ struct f_kernel {
 	unsigned long long opens, releases, unknown, mismatch, e2big, einval, efault_pre, efault_post, gp_n, refused, acl, quota, maps, closes, sigbus;
 	unsigned long long used;
 	int dmabufs, fences, objs;
+	/* 传给别的进程的 fd 是什么；只有一个收的 */
+	int q_in, q_out;
+	struct { int kind; unsigned ctx; size_t size; } q[F_NQ * 2];
+	int high;	/* highclose：开过 128 个以上 */
+	pid_t maker;	/* highclose：第一个关的进程，只有它有那张表 */
 };
 static struct f_kernel *K;
 
 /* 一个 fd 是什么。fd 表各进程各有一份，这些跟着 fork 走 */
-enum { F_NONE, F_KGSL, F_HEAP, F_BUF, F_FENCE };
+enum { F_NONE, F_KGSL, F_HEAP, F_BUF, F_FENCE, F_GONE /* 关了的 fence，别的进程可能还有它：等它的上下文没了才真关 */ };
 struct f_buf { /* dma-buf 的内存：fd、对象、映射里最后一个走了才还 */
 	int refs, memfd;
 	size_t size;
@@ -69,6 +76,17 @@ static struct {
 	struct f_buf *buf;
 	int obj; /* 被它占着的 GPU 对象（编号），0 没有 */
 } M[F_NMAP];
+
+/* 一个进程里几条线程一起进来 */
+static pthread_mutex_t f_lock = PTHREAD_MUTEX_INITIALIZER;
+static void f_enter(void) { pthread_mutex_lock(&f_lock); }
+static int f_leave(int r)
+{
+	int e = errno;
+	pthread_mutex_unlock(&f_lock);
+	errno = e;
+	return r;
+}
 
 static int bug(const char *name)
 {
@@ -97,7 +115,7 @@ static void f_write_stat(void)
 		K->unknown, K->mismatch, K->e2big, K->einval, K->efault_pre, K->efault_post, K->acl, K->refused, K->quota);
 	if (!bug("oldkernel")) {
 		fprintf(f, "fence live=%d made=1 refused=0 irqs=1 signaled=1 slow=0 merges=0 foreign_waits=0 sync_drop=0 fd_err=0 late=0\n", K->fences);
-		fprintf(f, "mem used=%llu limit=2147483648 kgsl_bytes=0 objs=%d imports=0 imports_total=0 procs=1 opens=1 dmabufs=%d\n", K->used,
+		fprintf(f, "mem used=%llu limit=2147483648 kgsl_bytes=0 objs=%d imports=0 imports_total=0 procs=1 opens=1 dmabufs=%d host_fd_max=231\n", K->used,
 			K->objs, K->dmabufs);
 	}
 	if (K->gp_n)
@@ -150,7 +168,7 @@ static int f_live_opens(void)
 	return n;
 }
 
-static int f_open(const char *path, int flags, ...)
+static int f_open1(const char *path, int flags)
 {
 	const char *dev = getenv("KS_DEV"), *heap = getenv("KS_HEAP");
 	int fd;
@@ -184,7 +202,13 @@ static int f_open(const char *path, int flags, ...)
 	return open(path, flags);
 }
 
-static int f_close(int fd)
+static int f_open(const char *path, int flags, ...)
+{
+	f_enter();
+	return f_leave(f_open1(path, flags));
+}
+
+static int f_close1(int fd)
 {
 	int kind = fd >= 0 && fd < F_NFD ? F[fd].kind : F_NONE, i;
 	if (kind == F_KGSL && F[fd].opener == getpid()) {
@@ -194,16 +218,33 @@ static int f_close(int fd)
 				if (O[i].live)
 					f_obj_free(i);
 	} else if (kind == F_BUF) {
+		if (bug("highclose") && K->high) { /* v134：表只在第一个关的进程里有 */
+			if (!K->maker)
+				K->maker = getpid();
+			else if (K->maker != getpid())
+				raise(SIGKILL);
+		}
 		K->dmabufs--;
 		f_buf_put(F[fd].buf);
 	} else if (kind == F_FENCE && !bug("fenceleak")) {
 		K->fences--;
+	}
+	if (kind == F_FENCE && F[fd].ctx) {
+		F[fd].kind = F_GONE;
+		f_write_stat();
+		return 0;
 	}
 	if (kind != F_NONE) {
 		F[fd].kind = F_NONE;
 		f_write_stat();
 	}
 	return close(fd);
+}
+
+static int f_close(int fd)
+{
+	f_enter();
+	return f_leave(f_close1(fd));
 }
 
 static int f_fence_new(unsigned ctx)
@@ -220,14 +261,9 @@ static void f_nap(unsigned ms)
 	nanosleep(&ts, NULL);
 }
 
-static int f_ioctl(int fd, unsigned long cmd, ...)
+static int f_ioctl1(int fd, unsigned long cmd, void *arg)
 {
-	va_list ap;
-	void *arg;
 	unsigned c = (unsigned)cmd, i;
-	va_start(ap, cmd);
-	arg = va_arg(ap, void *);
-	va_end(ap);
 	if (fd < 0 || fd >= F_NFD || !F[fd].kind) {
 		errno = EBADF;
 		return -1;
@@ -250,7 +286,8 @@ static int f_ioctl(int fd, unsigned long cmd, ...)
 			abort();
 		a->fd = (unsigned)f_track(dup(b->memfd), F_BUF);
 		F[a->fd].buf = b;
-		K->dmabufs++;
+		if (++K->dmabufs >= 128)
+			K->high = 1;
 		K->used += b->size;
 		RET(0);
 	}
@@ -341,11 +378,15 @@ static int f_ioctl(int fd, unsigned long cmd, ...)
 			RET(EINVAL);
 		f_ctx[id] = 0;
 		for (i = 0; i < F_NFD; i++) /* 等它的都响 */
-			if (F[i].kind == F_FENCE && F[i].ctx == id && !bug("deadfence")) {
+			if ((F[i].kind == F_FENCE || F[i].kind == F_GONE) && F[i].ctx == id && !bug("deadfence")) {
 				unsigned long long one = 1;
 				if (write((int)i, &one, sizeof(one)) != sizeof(one))
 					abort();
 				F[i].ctx = 0;
+				if (F[i].kind == F_GONE) {
+					F[i].kind = F_NONE;
+					close((int)i);
+				}
 			}
 		RET(0);
 	}
@@ -369,7 +410,9 @@ static int f_ioctl(int fd, unsigned long cmd, ...)
 			RET(0);
 		if (f_ctx[x->context_id] != 2 && !bug("futurefence"))
 			RET(EINVAL);
+		pthread_mutex_unlock(&f_lock);
 		f_nap(x->timeout);
+		f_enter();
 		RET(ETIMEDOUT);
 	}
 	if (c == IOCTL_KGSL_GPUMEM_ALLOC_ID || c == IOCTL_KGSL_GPUOBJ_IMPORT) {
@@ -421,6 +464,60 @@ static int f_ioctl(int fd, unsigned long cmd, ...)
 	}
 	RET(0);
 #undef RET
+}
+
+static int f_ioctl(int fd, unsigned long cmd, ...)
+{
+	va_list ap;
+	void *arg;
+	va_start(ap, cmd);
+	arg = va_arg(ap, void *);
+	va_end(ap);
+	f_enter();
+	return f_leave(f_ioctl1(fd, cmd, arg));
+}
+
+/* fd 传给别的进程：是什么也得告诉它（共享内存里排队，收的只有一个进程）；没人收的那条 socket 里头一个 fd 不是假的，不排 */
+static ssize_t f_sendmsg(int sock, const struct msghdr *m, int flags)
+{
+	struct cmsghdr *h = CMSG_FIRSTHDR(m);
+	int fd[F_NQ], n = (int)((h->cmsg_len - CMSG_LEN(0)) / sizeof(int)), i;
+	if (n > F_NQ)
+		abort();
+	memcpy(fd, CMSG_DATA(h), (size_t)n * sizeof(int));
+	f_enter();
+	for (i = 0; i < n && F[fd[0]].kind; i++) {
+		if (K->q_in >= F_NQ * 2)
+			abort();
+		K->q[K->q_in].kind = F[fd[i]].kind;
+		K->q[K->q_in].ctx = F[fd[i]].ctx;
+		K->q[K->q_in].size = F[fd[i]].buf ? F[fd[i]].buf->size : 0;
+		K->q_in++;
+	}
+	f_leave(0);
+	return sendmsg(sock, m, flags);
+}
+
+static ssize_t f_recvmsg(int sock, struct msghdr *m, int flags)
+{
+	ssize_t r = recvmsg(sock, m, flags);
+	struct cmsghdr *h = r > 0 ? CMSG_FIRSTHDR(m) : NULL;
+	int fd[F_NQ], n, i;
+	if (!h)
+		return r;
+	n = (int)((h->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+	memcpy(fd, CMSG_DATA(h), (size_t)n * sizeof(int));
+	for (i = 0; i < n; i++, K->q_out++) {
+		f_track(fd[i], K->q[K->q_out].kind);
+		F[fd[i]].ctx = K->q[K->q_out].ctx;
+		if (K->q[K->q_out].kind == F_BUF) {
+			F[fd[i]].buf = calloc(1, sizeof(struct f_buf));
+			F[fd[i]].buf->refs = 1;
+			F[fd[i]].buf->memfd = -1;
+			F[fd[i]].buf->size = K->q[K->q_out].size;
+		}
+	}
+	return r;
 }
 
 static void *f_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
@@ -490,7 +587,7 @@ static int f_mprotect(void *p, size_t len, int prot)
 {
 	static int n;
 	int i;
-	if ((bug("lostmap") || bug("staledata")) && __atomic_add_fetch(&n, 1, __ATOMIC_SEQ_CST) == 20) {
+	if ((bug("lostmap") || bug("staledata")) && __atomic_add_fetch(&n, 1, __ATOMIC_SEQ_CST) % 20 == 0) {
 		for (i = 0; i < F_NMAP; i++) {
 			if (M[i].p && bug("lostmap"))
 				munmap(M[i].p, M[i].len);
@@ -503,7 +600,7 @@ static int f_mprotect(void *p, size_t len, int prot)
 
 /* 子进程死了，内核替它关掉所有东西：宿主 fd、映射、内存的账都回到它出生时（主进程自己开着的除外） */
 static struct f_kernel f_before;
-static pid_t f_child;
+static int f_kids;
 
 static pid_t f_fork(void)
 {
@@ -511,12 +608,16 @@ static pid_t f_fork(void)
 	pid_t pid;
 	if (!main_pid)
 		main_pid = getpid();
-	if (getpid() != main_pid)
-		return fork();
-	f_before = *K;
+	if (getpid() != main_pid) { /* 别让孩子继承一把别的线程锁着的锁 */
+		f_enter();
+		pid = fork();
+		return f_leave(pid);
+	}
+	if (!f_kids)
+		f_before = *K;
 	pid = fork();
 	if (pid > 0)
-		f_child = pid;
+		f_kids++;
 	return pid;
 }
 
@@ -524,17 +625,17 @@ static pid_t f_waitpid(pid_t pid, int *st, int opt)
 {
 	pid_t r = waitpid(pid, st, opt);
 	int i, maps = 0;
-	if (r > 0 && r == f_child) {
-		f_child = 0;
+	if (r > 0 && f_kids && !--f_kids) {
 		for (i = 0; i < F_NMAP; i++)
 			maps += !!M[i].p;
 		K->releases = K->opens - (unsigned)f_live_opens();
 		K->closes = K->maps - (unsigned)maps;
 		K->used = f_before.used;
-		K->dmabufs = f_before.dmabufs;
+		if (!bug("killleak") || !WIFSIGNALED(*st))
+			K->dmabufs = f_before.dmabufs;
 		K->fences = f_before.fences;
 		K->objs = f_before.objs;
-		if (WIFSIGNALED(*st))
+		if (WIFSIGNALED(*st) && WTERMSIG(*st) != SIGKILL)
 			K->sigbus++;
 		f_write_stat();
 	}
@@ -549,4 +650,6 @@ static pid_t f_waitpid(pid_t pid, int *st, int opt)
 #define mmap f_mmap
 #define munmap f_munmap
 #define mprotect f_mprotect
+#define sendmsg f_sendmsg
+#define recvmsg f_recvmsg
 #include "kgslpt-selftest.c"

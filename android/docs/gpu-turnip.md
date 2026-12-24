@@ -1,4 +1,4 @@
-# GPU 直通：Turnip 路线的设计和接口（v134）
+# GPU 直通：Turnip 路线的设计和接口（v134 起）
 
 本文是 v134 的实现依据。`gpu-passthrough.md` 和 `gpu-all-versions.md` 是之前的研究，两边不一致时以本文为准。
 
@@ -98,6 +98,13 @@ op：1 GET、0x10 TEST_ALLOC、0x11 TEST_CHECK、0x12 TEST_FREE。GET 成功时�
 
 ### 3.9 栅栏中断丢了怎么办
 宿主上一次事件只叫醒一次，丢了界面就卡死，所以：SIGIO 帮手先拿到栅栏的 epoll fd，内核主 epoll 后拿（补丁 0105）；一批事件处理完之前不跑软中断（0104）；有栅栏在等时每 100 毫秒再看一遍，完成了却没人报的补报，记在 `/proc/kgslpt` 的 `fence` 行的 `late=`（0106）。`late=` 应该一直是 0；偶尔几个只是手机忙，一直涨说明中断在丢。
+
+### 3.10 宿主 fd ≥ 128 和 bionic 的 fdsan（v135）
+每个 dma-buf 包装、栅栏、kgsl open 都占一个宿主 fd，所有借用进程共用一张 fd 表。内核里关 fd 不能走 bionic 的 `close()`：它对 ≥ 128 的 fd 要查一张只存在于某一个进程里的表，指针却在共享的内核镜像里，别的进程一查就是 `err=-1011`。0108 用链接选项 `--wrap` 全部换成直接的系统调用（`arch/um/os-Linux/close.c`），新加的宿主侧代码照常写 `close()` 就行。检查：`bench/uml/tests/close/check-close.sh`（`NO_FIX=1` 重现旧问题，`KBIN=` 查内核里还有没有漏的）。
+
+`/proc/kgslpt` 的 `mem` 行和丢进程时的 `kgslpt: all:` 行有 `host_fd_max=`：到过的最高编号。
+
+同类的坑：libc 里凡是「第一次用时私有 mmap、指针放全局变量」的东西，在借用进程里都不能碰。
 
 ## 4. 渲染器（`android/gfx`）
 - 特性名 `AhbColorBuffer`（`VMGFX_FEATURES`）。开时 `ColorBufferGl::create` 先分配 AHB（`GPU_SAMPLED | GPU_FRAMEBUFFER | CPU_READ_OFTEN | CPU_WRITE_OFTEN` → 线性），用 `EGL_NATIVE_BUFFER_ANDROID` 建 EGLImage，再绑到 `m_tex`。失败就退回原来的 `glTexImage2D`，记一次。格式：RGBA8888、RGBX8888、RGB565、RGBA1010102、RGBA16F、YUV（存 RGBA8888）。BGRA 和其他格式照旧不用 AHB。
