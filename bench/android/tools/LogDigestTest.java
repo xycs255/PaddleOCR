@@ -17,7 +17,7 @@ import java.util.regex.Pattern;
  *
  * <pre>
  * cd bench/android
- * javac -encoding UTF-8 -d /tmp/logdigest app/src/main/java/com/xycs/vmbench/LogDigest.java tools/LogDigestTest.java
+ * javac -encoding UTF-8 -d /tmp/logdigest app/src/main/java/com/xycs/vmbench/{LogDigest,HostProcs,GpuVerdict}.java tools/LogDigestTest.java
  * java -cp /tmp/logdigest com.xycs.vmbench.LogDigestTest                 # 只跑合成日志
  * java -cp /tmp/logdigest com.xycs.vmbench.LogDigestTest ../../android/.work   # 再拿真实日志冒烟（目录里最大的 6 份 *.log，或直接给文件）
  * java -cp /tmp/logdigest com.xycs.vmbench.LogDigestTest --print         # 把合成日志的摘要打出来看

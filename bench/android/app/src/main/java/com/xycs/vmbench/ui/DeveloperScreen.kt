@@ -83,6 +83,11 @@ private fun BootSection(changed: () -> Unit) {
           }
         }
       })
+    ToggleRow(RunMode.SYNC_TITLE, "修复，默认开。宿主进程的内存映射只补改过的那些页，不再每次把中间整段走一遍。关掉会加上 ${RunMode.SYNC_OFF_ARG}，和 v128 一样，只在对比开机快慢、或者怀疑它出错时用。只在同址模式有效，下次开机生效",
+      p.getBoolean(RunMode.SYNC_PREF, true), { on ->
+        p.edit().putBoolean(RunMode.SYNC_PREF, on).apply()
+        changed()
+      })
     ToggleRow("fork 实验：spawn 自旋", "只在同址模式有效（安全模式下开了也没用）。spawn 握手两边在睡 futex 之前先自旋（cohost_spawn_spin=2000 微秒）。不改 fork 的行为，只改等待方式；多烧一点电，默认关。和下一项分开量：两个一起开时请求方和 spawner 可能抢同一个大核",
       p.getBoolean("forkTune", false), { on ->
         p.edit().putBoolean("forkTune", on).apply()

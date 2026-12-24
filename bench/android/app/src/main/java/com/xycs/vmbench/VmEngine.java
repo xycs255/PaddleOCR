@@ -629,15 +629,19 @@ public final class VmEngine {
     }
     int reserve = DIGEST_RESERVE + co.length() + (ck != null ? ck.length() : 0) + (sc != null ? sc.length() : 0) + (sm != null ? sm.length() : 0) + (gp != null ? gp.length() : 0) + (gc != null ? gc.length() : 0);
     File last = c != null ? new File(c.logs(), "last.log") : null;
-    String d = last != null && last.length() > 0 ? LogDigest.digest(last, DIGEST_TAIL_BYTES, dev, ERR_LINE, reserve)
-        : LogDigest.digest(mine ? lines() : new ArrayList<String>(), dev, ERR_LINE, reserve);
+    // 开机慢的话摘要里有「开机慢在哪」，宿主进程的扫描放那里。HostWatch 里的是正在跑 / 刚跑过的那台的，别台的从它自己的日志里读
+    List<String> scans = mine ? HostWatch.procScans() : null;
+    int scanTotal = mine ? HostWatch.scanTotal() : 0;
+    String d = last != null && last.length() > 0 ? LogDigest.digest(last, DIGEST_TAIL_BYTES, dev, ERR_LINE, reserve, scans, scanTotal)
+        : LogDigest.digest(mine ? lines() : new ArrayList<String>(), dev, ERR_LINE, reserve, scans, scanTotal);
+    boolean slow = d.contains(LogDigest.SLOW_TITLE);
     d = withWindowTimeline(d);
     if (mine) {
       int at = d.indexOf("==里程碑==");
       String snd = VmSound.section();
       d = at < 0 ? d + "\n" + snd : d.substring(0, at) + snd + d.substring(at);
     }
-    String hw = HostWatch.section();
+    String hw = HostWatch.section(mine && !slow);
     if (hw != null) {
       int at = d.indexOf("==里程碑==");
       d = at < 0 ? d + "\n" + hw : d.substring(0, at) + hw + d.substring(at);
@@ -1658,6 +1662,8 @@ public final class VmEngine {
     RunMode.injectKnobs(store.prefs().getBoolean("forkTune", false), RunMode.FORK_SPIN_ARGS, cmd, ex);
     RunMode.injectKnobs(store.prefs().getBoolean("forkPin", false), RunMode.FORK_PIN_ARGS, cmd, ex);
     RunMode.injectKnobs(store.prefs().getBoolean("tlbBatch", false), RunMode.TLB_BATCH_ARGS, cmd, ex);
+    // 只同步改过的页（v129 的修复，默认开）：关掉时告诉内核照旧整段同步；不是同址模式就不带。它不是加速，出问题时不会自动关
+    RunMode.injectSyncOff(store.prefs().getBoolean(RunMode.SYNC_PREF, true), cmd, ex);
     // 同址加速（开发者选项，默认关）：最后真是 cohost=all 才补。GPU 转发自检那次不带，免得结果说不清是谁的
     List<String> accel = gpuSelftest ? new ArrayList<>() : RunMode.injectAccel(k -> store.prefs().getBoolean(k, false), cmd, ex);
     RunMode.injectKnobs(store.prefs().getBoolean("verboseBoot", false), RunMode.VERBOSE_LOG_ARGS, cmd, ex);
@@ -1714,6 +1720,12 @@ public final class VmEngine {
       writeLog(al);
       post(al);
     }
+    String sn = RunMode.syncNote(cmd);
+    if (sn != null) {
+      String sl = sn + (co ? "" : "；注意：这次不是同址模式，这个参数不起作用");
+      writeLog(sl);
+      post(sl);
+    }
     if (RunMode.bpfSkipOn(cmd)) {
       String bl = "GSI 应急：vm.bpf_skip=1，vinit 会跳过 init 里的 exec_start bpfloader（不是修复：没有 bpf map / prog，联网多半不可用；开发者选项里的开关只管这一次开机，已自动关掉）";
       writeLog(bl);
@@ -1749,7 +1761,7 @@ public final class VmEngine {
     vm = p;
     vmPid = pidOf(p);
     if (stopping) p.destroy();  // 按停止和进程起来撞在一起：forceStop 那时 vm 还是空的
-    HostWatch.start(ctx, t0, vmPid);
+    HostWatch.start(ctx, t0, vmPid, this::writeLog);
     post("宿主调度优先级：虚拟机进程 nice " + hostNice(vmPid) + "（目标 " + VM_HOST_NICE + "）");
     console = new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8);
     busy = false;

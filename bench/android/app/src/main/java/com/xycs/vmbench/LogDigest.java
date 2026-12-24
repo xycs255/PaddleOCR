@@ -54,7 +54,17 @@ public final class LogDigest {
 
   /** 同上，但给调用方之后要插进去的段落留 reserve 字的余地（摘要本身压到 MAX_CHARS - reserve 以内） */
   public static String digest(File logFile, long maxTailBytes, String deviceLine, Pattern errLine, int reserve) {
+    return digest(logFile, maxTailBytes, deviceLine, errLine, reserve, null, 0);
+  }
+
+  /**
+   * 同上；hostScans 是 HostWatch 内存里留着的进程扫描，开机慢时放进「开机慢在哪」，scanTotal 是一共扫了几次。
+   * 日志里也有（{@link #SCAN}）：null（不是正在跑的那台）或者日志里的更多时用日志里的。
+   */
+  static String digest(File logFile, long maxTailBytes, String deviceLine, Pattern errLine, int reserve, List<String> hostScans, int scanTotal) {
     Builder b = new Builder(errLine);
+    b.hostScans = hostScans;
+    b.scanTotal = scanTotal;
     b.cap = MAX_CHARS - Math.max(0, Math.min(reserve, MAX_CHARS * 2 / 3));
     try {
       long len = logFile.length();
@@ -91,7 +101,13 @@ public final class LogDigest {
   }
 
   public static String digest(List<String> lines, String deviceLine, Pattern errLine, int reserve) {
+    return digest(lines, deviceLine, errLine, reserve, null, 0);
+  }
+
+  static String digest(List<String> lines, String deviceLine, Pattern errLine, int reserve, List<String> hostScans, int scanTotal) {
     Builder b = new Builder(errLine);
+    b.hostScans = hostScans;
+    b.scanTotal = scanTotal;
     b.cap = MAX_CHARS - Math.max(0, Math.min(reserve, MAX_CHARS * 2 / 3));
     if (lines != null) for (String l : lines) if (l != null) b.feed(l);
     return b.finish(deviceLine);
@@ -296,6 +312,9 @@ public final class LogDigest {
     "SurfaceFlingerAIDL 第一次找不到", "sys.boot_completed=1", "开机动画结束：1", "自动诊断：崩溃次数", "UML 退出",
   };
 
+  /** milestone() 里「sys.boot_completed=1」是第几个 */
+  private static final int MS_BOOTED = 7;
+
   private static boolean milestone(int i, String s) {
     switch (i) {
       case 0: return s.contains("cohost: policy");
@@ -324,9 +343,9 @@ public final class LogDigest {
   /** 运行模式和附加内核参数放在最前面；每一项都取最后一次出现的（中途重启换了模式，说的是最后一次开机） */
   private static final String[] INFO_KEYS = {
     "运行模式：", "附加内核参数：", "启动：", "Kernel command line:", "Linux version", "cohost: policy", "Co-hosted layout", "Kernel image shared", "Userspace mode",
-    "同址加速：",
+    "同址加速：", "同址同步：",
   };
-  private static final int[] INFO_MAX = {200, 300, 700, 600, 200, 300, 160, 160, 160, 300};
+  private static final int[] INFO_MAX = {200, 300, 700, 600, 200, 300, 160, 160, 160, 300, 300};
   /** 从这一项起是可有可无的：没出现不写进「没出现」 */
   private static final int INFO_OPTIONAL = 9;
   private static final int INFO_START = 2;
@@ -394,7 +413,9 @@ public final class LogDigest {
     String readError;
     private long skipped;
     private long n, chars;
-    private double firstTs = Double.NaN, prevTs = Double.NaN, lastTs = Double.NaN, maxTs = Double.NaN;
+    private double firstTs = Double.NaN, lastTs = Double.NaN;
+    /** 上一行的时间：prevTs 不算内核定时打的行（算时间空档用），seenTs 算（认重启用） */
+    private double prevTs = Double.NaN, seenTs = Double.NaN;
     private int restarts;
 
     private final String[] info = new String[INFO_KEYS.length];
@@ -412,6 +433,11 @@ public final class LogDigest {
 
     /** bpfloader / NetBpfLoad 相关的行和退出码；摘要里的「bpf 加载」一节（GSI 重启的根因在这里） */
     private final Bpf bpf = new Bpf();
+
+    /** 进程扫描、内核心跳、内核采样的行和开完机的时间；摘要里的「开机慢在哪」一节 */
+    private final Slow slow = new Slow();
+    List<String> hostScans;
+    int scanTotal;
 
     private final ArrayDeque<String> last3 = new ArrayDeque<>(4);
     /** 还在等「后面几行」的上下文：{列表, 要凑够几行} */
@@ -496,7 +522,7 @@ public final class LogDigest {
     /** 中间跳过了一段没读：前后不算时间空档，上下文也不跨过去 */
     void skip(long bytes) {
       skipped += Math.max(0, bytes);
-      prevTs = Double.NaN;
+      prevTs = seenTs = Double.NaN;
       last3.clear();
       pending.clear();
       openEvents.clear();
@@ -510,9 +536,17 @@ public final class LogDigest {
       String line = raw.length() > KEEP_LINE ? raw.substring(0, KEEP_LINE) + "…" : raw;
       double ts = tsOf(raw);
       int body = bodyAt(raw);
+      if (raw.startsWith(SCAN, body)) {  // App 自己写的：不是虚拟机的话，不算时间空档，也不进别的节
+        slow.addScan(raw.substring(body + SCAN.length()), ts);
+        return;
+      }
+
+      boolean profile = raw.startsWith(Slow.PROFILE, body);
+      // 内核的看门狗线程定时打的，客户机卡死了也有：不打断时间空档，也不占事件 / 空档的「前后几行」
+      boolean timed = profile || raw.startsWith(Slow.BEAT, body);
 
       // 前面的事件 / 空档等着的「后面几行」
-      if (!pending.isEmpty()) {
+      if (!timed && !pending.isEmpty()) {
         for (Iterator<Object[]> it = pending.iterator(); it.hasNext(); ) {
           Object[] p = it.next();
           @SuppressWarnings("unchecked")
@@ -524,20 +558,23 @@ public final class LogDigest {
 
       if (!Double.isNaN(ts)) {
         if (Double.isNaN(firstTs)) firstTs = ts;
-        if (!Double.isNaN(prevTs)) {
-          double d = ts - prevTs;
-          if (d > GAP_SEC) addGap(prevTs, ts, line);
-          else if (d < -5) restarts++;
+        if (ts - seenTs < -5) {  // 还没有上一行时是 NaN，比较是 false
+          if (seenTs - prevTs > GAP_SEC) addGap(prevTs, seenTs, line);  // 重启前一直没动静
+          restarts++;
+          slow.clear();  // 中途重启过：说的是最后一次开机
+          prevTs = Double.NaN;
+        } else if (!timed && ts - prevTs > GAP_SEC) {
+          addGap(prevTs, ts, line);
         }
-        prevTs = ts;
-        lastTs = ts;
-        if (Double.isNaN(maxTs) || ts > maxTs) maxTs = ts;
+        if (!timed) prevTs = ts;
+        seenTs = lastTs = ts;
       }
       double at = Double.isNaN(ts) ? lastTs : ts;
       // 控制台回显的命令行（自动诊断那条里什么关键字都有）不算数
       boolean echoed = raw.contains("$(") || raw.contains("grep -");
 
       if (!echoed && raw.startsWith("G2 ", body)) g2.add(raw.substring(body));
+      if (!echoed) slow.add(raw, body, ts, at);
 
       if (!echoed) {
         for (int i = 0; i < info.length; i++) {
@@ -545,7 +582,7 @@ public final class LogDigest {
           if (hit) info[i] = cut(raw, INFO_MAX[i]);
         }
       }
-      if (msLeft > 0 && !echoed) {
+      if (msLeft > 0 && !echoed && !profile) {  // 采样行里有进程名（system_server、bpfloader），不是它们出的事
         for (int i = 0; i < msLine.length; i++) {
           if (msLine[i] != null || !milestone(i, raw)) continue;
           msLine[i] = cut(raw.substring(body), 160);
@@ -588,10 +625,10 @@ public final class LogDigest {
       // SELinux 的 avc 拒绝（宽容模式下只是记录）刷屏太多：只数个数，不进「崩溃线索」「重复最多」和「最后 120 行」
       boolean avc = raw.contains("avc:  denied");
       if (avc) avcLines++;
-      if (!echoed && !avc) bpf.add(raw, body);
+      if (!echoed && !avc && !profile) bpf.add(raw, body);
 
       boolean noise = perfNoise(raw, body);
-      int crash = echoed || avc || raw.contains("Kernel command line:") ? 0 : crashLevel(raw);
+      int crash = echoed || avc || profile || raw.contains("Kernel command line:") ? 0 : crashLevel(raw);  // 采样行里有函数名（watchdog 之类），不是崩溃
       // 测速噪声只管弱线索：测速程序自己段错误（Fatal signal …）是真证据，不能因为行里有 vmperf 就藏起来
       boolean quiet = noise && crash < 2;
       if (quiet) crash = 0;
@@ -620,7 +657,7 @@ public final class LogDigest {
         pending.add(new Object[] {ev.after, 3});
       }
 
-      if (!cohostRun && !avc && !quiet) {
+      if (!cohostRun && !avc && !quiet && !profile) {
         Rep r = reps.get(key);
         if (r == null) {
           if (reps.size() >= MAX_REP_KEYS) pruneReps();
@@ -633,13 +670,15 @@ public final class LogDigest {
         r.t2 = at;
       }
 
-      if (err != null && !echoed && isErr(raw)) {
+      if (err != null && !echoed && !profile && isErr(raw)) {
         errTotal++;
         if (errs.size() < MAX_ERRS && errKeys.size() < 5000 && errKeys.add(key)) errs.add(line);
       }
 
-      last3.addLast(line);
-      if (last3.size() > 3) last3.removeFirst();
+      if (!timed) {
+        last3.addLast(line);
+        if (last3.size() > 3) last3.removeFirst();
+      }
       if (!avc && !quiet && !echoed) ring[(int) (ringN++ % TAIL_RING)] = line;
     }
 
@@ -678,6 +717,10 @@ public final class LogDigest {
     // -------------------------------------------------------------- 输出
 
     String finish(String deviceLine) {
+      if (seenTs - prevTs > GAP_SEC) {  // 卡住以后再没有别的行
+        addGap(prevTs, seenTs, "（到日志结尾都只有内核定时打的心跳 / 采样）");
+        prevTs = seenTs;
+      }
       StringBuilder out = new StringBuilder(MAX_CHARS);
       out.append("==诊断摘要==\n");
       if (deviceLine != null && !deviceLine.isEmpty()) out.append(cut(deviceLine, 300)).append('\n');
@@ -693,12 +736,21 @@ public final class LogDigest {
       String g2sec = g2.section();
       if (g2sec != null) out.append(g2sec);
       section(out, "启动信息", infoLines(), 2400);
+      // 开机慢：这一节紧跟在启动信息后面（fit 和下面的超长截断都是从后面去的，去不到它），后面几节让出篇幅。
+      // 没开完机又有明确的崩溃：崩溃线索更要紧，它们一个字不让，这一节只拿最少的
+      boolean sl = slow.show(), tight = sl && slow.hasContent(hostScans) && !(slow.neverBooted() && evStrong.total > 0);
+      if (sl) {
+        int budget = tight ? Math.max(SLOW_MIN, Math.min(slow.budget(), cap * 55 / 100)) : SLOW_MIN;
+        out.append(SLOW_TITLE).append('\n');
+        for (String s : slow.lines(hostScans, scanTotal, skipped > 0, budget)) out.append(s).append('\n');
+        cap = Math.min(MAX_CHARS, cap + SLOW_EXTRA);
+      }
       section(out, "里程碑", milestoneLines(), 2300);
-      section(out, "bpf 加载", bpf.lines(), 2200);
+      section(out, "bpf 加载", bpf.lines(), tight ? 900 : 2200);
       section(out, "同址统计", cohostLines(), 900);
-      section(out, "崩溃线索", crashLines(6000), 6200);
-      section(out, "时间空档", gapLines(), 3000);
-      section(out, "重复最多的行", repLines(), 2000);
+      section(out, "崩溃线索", crashLines(tight ? 3500 : 6000), tight ? 3700 : 6200);
+      section(out, "时间空档", gapLines(), tight ? 1800 : 3000);
+      section(out, "重复最多的行", repLines(), tight ? 1200 : 2000);
       List<String> errSec = errLines();
       int errLen = Math.min(2400, len(errSec) + 60);
       // 最后 120 行放在出错行前面，篇幅用剩下的
@@ -827,7 +879,7 @@ public final class LogDigest {
         l.add("（没有超过 " + (int) GAP_SEC + " 秒的）");
         return l;
       }
-      l.add("相邻两行相差超过 " + (int) GAP_SEC + " 秒的有 " + gapCount + " 处" + (gapCount > gaps.size() ? "，列最长的 " + gaps.size() + " 处" : "") + "：");
+      l.add("相邻两行相差超过 " + (int) GAP_SEC + " 秒的（内核定时打的心跳、采样不算）有 " + gapCount + " 处" + (gapCount > gaps.size() ? "，列最长的 " + gaps.size() + " 处" : "") + "：");
       List<Gap> gs = new ArrayList<>(gaps);
       if (restarts == 0) Collections.sort(gs, (a, b) -> Double.compare(a.t1, b.t1));
       for (Gap g : gs) {
@@ -868,6 +920,7 @@ public final class LogDigest {
       LinkedHashMap<String, Rep> seen = new LinkedHashMap<>();
       for (int i = 0; i < have; i++) {
         String s = ring[(int) ((ringN - 1 - i) % TAIL_RING)];
+        if (slow.show() && s.startsWith(Slow.PROFILE, bodyAt(s))) continue;  // 「开机慢在哪」里有，没放的那里也写了
         double ts = tsOf(s);
         String key = norm(s, bodyAt(s));
         Rep r = seen.get(key);
@@ -898,6 +951,306 @@ public final class LogDigest {
       for (int i = rev.size() - 1; i >= 0; i--) l.add(rev.get(i));
       return l;
     }
+  }
+
+  // ---------------------------------------------------------------- 开机慢在哪
+
+  static final String SLOW_TITLE = "==开机慢在哪==";
+  /** 进程扫描写进日志时每一行的开头（时间后面），见 {@link #scanLog} */
+  static final String SCAN = "宿主扫描：";
+  /** 开完机超过这么多秒算慢 */
+  static final double SLOW_SEC = 90;
+  /**
+   * 「开机慢在哪」最多 / 最少给多少字：内核有采样时多给一点（一次报告一千多字，最多 10 行、每行 400 字）。
+   * 有这一节时摘要总长多放一点（宿主进程的扫描本来在「宿主状态」里），真超了由 {@link #fit} 去掉「最后 N 行」的旧行。
+   */
+  static final int SLOW_BUDGET = 9000, SLOW_BUDGET_PLAIN = 6000, SLOW_MIN = 3400;
+  private static final int SLOW_EXTRA = 2500;
+
+  /** 一次进程扫描（可以有好几行）写进日志的样子：每行都带时间和 {@link #SCAN} */
+  static String scanLog(double at, String scan) {
+    String head = String.format(Locale.ROOT, "[%6.1f] %s", at, SCAN);
+    return head + scan.replace("\n", "\n" + head);
+  }
+
+  /**
+   * 开机超过 {@link #SLOW_SEC} 秒（或者过了这么久还没开完）时的一节：宿主进程的 CPU 账（App 扫的）、内核心跳、内核采样。
+   *
+   * <p>采样（内核 0090 起）只认开头「cohost: profile」，后面的格式不管，照抄；同一秒的几行是一次报告，要放就整次放。
+   * 放不下时先要慢的那段时间的（{@link #order}），开头 20、30 秒的先不要。
+   */
+  static final class Slow {
+    static final String PROFILE = "cohost: profile", BEAT = "cohost: heartbeat ";
+    /** 每一样最多留多少次（多了丢中间的）；一次报告最多留多少行、一行最多多少字 */
+    private static final int KEEP = 60, KEEP_LINES = 12, WIDTH = 600;
+    /** 这之前的不算慢的那段（秒）；开完机后这么多秒以内的也还要紧 */
+    private static final double EARLY = 45, NEAR = 120;
+
+    /** 一次报告 / 扫描 / 心跳 */
+    static final class Item {
+      final double t;
+      final List<String> lines = new ArrayList<>();
+      int more;
+
+      Item(double t) {
+        this.t = t;
+      }
+
+      void add(String s) {
+        if (lines.size() < KEEP_LINES) lines.add(s);
+        else more++;
+      }
+
+      /** minor = 连次要的行也要 */
+      String text(boolean minor) {
+        StringBuilder sb = new StringBuilder();
+        for (String s : lines) if (minor || !minor(s)) sb.append(sb.length() > 0 ? "\n" : "").append(s);
+        if (more > 0) sb.append("\n    （还有 ").append(more).append(" 行）");
+        return sb.toString();
+      }
+    }
+
+    /** 放不下时先去掉的行：采样里一页一页的（按文件合起来的那行还在）；扫描里第 3、4 个进程、第 2 个进程的线程、核频 */
+    static boolean minor(String s) {
+      return s.startsWith("  profile guest pages") || s.startsWith("    3) ") || s.startsWith("    4) ") || s.startsWith(HostProcs.SECOND) || s.startsWith("    核频");
+    }
+
+    private static final class Items {
+      final ArrayList<Item> l = new ArrayList<>();
+      int total;
+
+      Item start(double t) {
+        total++;
+        if (l.size() >= KEEP) l.remove(KEEP / 2);
+        Item i = new Item(t);
+        l.add(i);
+        return i;
+      }
+
+      Item last() {
+        return l.isEmpty() ? null : l.get(l.size() - 1);
+      }
+    }
+
+    private Items beats = new Items(), profile = new Items(), scans = new Items();
+    /** 采样自己的说明（「cohost: profile: 手机不让用……」），开机时打一次，读数的时候要知道 */
+    private final List<String> notes = new ArrayList<>();
+    private boolean ticks;
+    private double booted = Double.NaN, last = Double.NaN;
+
+    void clear() {
+      beats = new Items();
+      profile = new Items();
+      scans = new Items();
+      notes.clear();
+      booted = last = Double.NaN;
+    }
+
+    void add(String raw, int body, double ts, double at) {
+      if (!Double.isNaN(ts)) last = ts;
+      if (Double.isNaN(booted) && milestone(MS_BOOTED, raw)) booted = at;
+      boolean p = raw.startsWith(PROFILE, body);
+      if (!p && !raw.startsWith(BEAT, body)) return;
+      // 第一行留 App 的时间，内核自己的时间不要；同一次报告后面的行只留「profile …」
+      String first = cut(raw.substring(0, Math.max(0, tsEnd(raw, 0))) + raw.substring(body), WIDTH);
+      if (!p) {
+        beats.start(at).add(first);
+      } else if (raw.startsWith(":", body + PROFILE.length())) {
+        if (notes.size() < 3) notes.add(first);
+      } else {
+        boolean t = raw.startsWith(" ticks ", body + PROFILE.length());
+        Item i = profile.last();
+        // 一次报告的几行可能跨过整秒；两次报告至少隔 10 秒
+        if (i == null || !(Math.abs(at - i.t) < 2) || (t && ticks)) {
+          profile.start(at).add(first);
+          ticks = t;
+        } else {
+          i.add(cut("  " + raw.substring(body + 8), WIDTH));
+          ticks |= t;
+        }
+      }
+    }
+
+    void addScan(String s, double t) {
+      if (Double.isNaN(last) || t > last) last = t;  // 扫得到就是虚拟机还在：客户机早就没话了，也知道开了多久
+      Item i = scans.last();
+      if (i == null || !s.startsWith("    ")) (i = scans.start(t)).add("host " + String.format(Locale.ROOT, "%6.1f", t) + "  " + cut(s, WIDTH));
+      else i.add(cut(s, WIDTH));
+    }
+
+    /** 开得慢，或者过了 {@link #SLOW_SEC} 秒还没开完。开机几秒就崩的、摘要做得早的不算慢 */
+    boolean show() {
+      return (neverBooted() ? last : booted) > SLOW_SEC;  // 没有一行带时间的日志时 last 是 NaN，比较是 false
+    }
+
+    boolean neverBooted() {
+      return Double.isNaN(booted);
+    }
+
+    boolean hasContent(List<String> hostScans) {
+      return beats.total + profile.total + scans.total > 0 || (hostScans != null && !hostScans.isEmpty());
+    }
+
+    int budget() {
+      return profile.total > 0 ? SLOW_BUDGET : SLOW_BUDGET_PLAIN;
+    }
+
+    /** 内存里的扫描（「host 秒数  文字」）→ Item */
+    private static List<Item> parse(List<String> hostScans) {
+      List<Item> l = new ArrayList<>();
+      for (String s : hostScans) {
+        double t = 0;
+        try {
+          t = Double.parseDouble(s.substring(5).trim().split("\\s", 2)[0]);
+        } catch (RuntimeException ignored) {
+        }
+        Item i = new Item(t);
+        for (String x : s.split("\n")) i.add(x);
+        l.add(i);
+      }
+      return l;
+    }
+
+    /** 总字数（带换行）不超过 budget：三部分先各有一份，用不完的让给别的 */
+    List<String> lines(List<String> hostScans, int scanTotal, boolean gap, int budget) {
+      List<Item> host = hostScans != null && hostScans.size() >= scans.l.size() ? parse(hostScans) : scans.l;
+      int total = Math.max(host.size(), Math.max(scanTotal, scans.total));
+      List<String> l = new ArrayList<>();
+      if (!neverBooted()) l.add("sys.boot_completed=1 在第 " + t(booted) + " 秒（超过 " + (int) SLOW_SEC + " 秒就列这一节）");
+      else l.add("sys.boot_completed=1 没出现，日志到第 " + t(last) + " 秒" + (gap ? "（日志中间有一段没看，也可能在那里）" : ""));
+      l.add("（一次报告说的是上一次到这一次之间；放不下时先放慢的那段时间的，全部都在完整日志里）");
+      String h = "宿主进程，共扫了 " + total + " 次" + (total == 0 ? "：没有记录" : HostProcs.LEGEND);
+      String b = "内核心跳，共 " + beats.total + " 次：";
+      String p = "内核采样（cohost: profile），共 " + profile.total + " 次" + (profile.total == 0 ? "（内核没有这个功能或没打开）"
+          : "（guest = 客户机程序，bkern = 借用进程里的客户机内核，kproc = 虚拟机主进程）：");
+      int room = budget - len(l) - len(notes) - h.length() - b.length() - p.length() - 3;
+      int[] get = share(new int[] {want(profile.l), want(host), want(beats.l)}, new int[] {60, 27, 13}, room);
+      // 整次整次地放，每一份都会剩一点：剩的给后面的
+      List<String> ps = choose(profile.l, booted, get[0]);
+      List<String> hs = choose(host, booted, get[0] + get[1] - len(ps));
+      List<String> bs = choose(beats.l, booted, room - len(ps) - len(hs));
+      l.add(h);
+      l.addAll(hs);
+      l.add(b);
+      l.addAll(bs);
+      l.add(p);
+      l.addAll(notes);
+      l.addAll(ps);
+      return l;
+    }
+
+    private static int want(List<Item> l) {
+      int n = 0;
+      for (Item i : l) n += i.text(true).length() + 1;
+      return n;
+    }
+
+    /**
+     * 先要哪几次（返回下标）。慢的那段时间 = 第 {@link #EARLY} 秒以后、开完机以前（开完机后的第一次说的还是开机的时候）：
+     * 先要它的最后一次和第一次，再要整份日志的最后一次（开完机了可能还慢），再从两头往中间；然后是刚开完机的、开头的、更晚的。
+     */
+    static List<Integer> order(double[] t, double booted) {
+      List<Integer> slow = new ArrayList<>(), out = new ArrayList<>();
+      int n = t.length;
+      for (int i = 0; i < n; i++) if (t[i] >= EARLY && !(i > 0 && t[i - 1] >= booted)) slow.add(i);
+      for (int a = 0, z = slow.size() - 1; a <= z; ) {
+        out.add(slow.get(z--));
+        if (a <= z) out.add(slow.get(a++));
+      }
+      if (n > 0 && !out.contains(n - 1)) out.add(Math.min(2, out.size()), n - 1);
+      for (int i = n - 1; i >= 0; i--) if (t[i] >= EARLY && t[i] <= booted + NEAR && !out.contains(i)) out.add(i);
+      for (int i = n - 1; i >= 0; i--) if (!(t[i] >= EARLY) && !out.contains(i)) out.add(i);
+      for (int i = n - 1; i >= 0; i--) if (!out.contains(i)) out.add(i);
+      return out;
+    }
+
+    /** 从 l 里挑总字数不超过 budget 的，整次整次地放，按时间排；放不下时先去掉次要的行，再少放几次。没放的写一行 */
+    static List<String> choose(List<Item> l, double booted, int budget) {
+      List<String> out = new ArrayList<>();
+      if (l.isEmpty()) return out;
+      if (want(l) <= budget) {
+        for (Item i : l) out.add(i.text(true));
+        return out;
+      }
+      int n = l.size(), used = 130;  // 最后那行说明
+      double[] t = new double[n];
+      for (int i = 0; i < n; i++) t[i] = l.get(i).t;
+      List<Integer> order = order(t, booted);
+      String[] put = new String[n];
+      for (int pass = 0; pass < 2; pass++) {
+        for (int i : order) {
+          // 最要紧的那次先整个放；别的先放去掉了次要行的，还有地方再补全
+          String s = l.get(i).text(pass > 0 || i == order.get(0));
+          if (pass == 0 && used + s.length() + 1 > budget) s = l.get(i).text(false);
+          int more = s.length() + 1 - (put[i] == null ? 0 : put[i].length() + 1);
+          if (used + more > budget || (put[i] != null && more <= 0)) continue;
+          used += more;
+          put[i] = s;
+        }
+      }
+      StringBuilder no = new StringBuilder();
+      int left = 0;
+      boolean slim = false;
+      for (int i = 0; i < n; i++) {
+        if (put[i] == null) {
+          if (left++ < 8) no.append(no.length() > 0 ? "、" : "").append(Math.round(t[i]));
+          continue;
+        }
+        slim |= put[i].length() < l.get(i).text(true).length();
+        out.add(put[i]);
+      }
+      if (left == n) {  // 一次都放不下：最要紧的那次，每行放个开头
+        List<String> x = l.get(order.get(0)).lines;
+        int each = Math.max(60, (budget - used) / Math.min(5, x.size()) - 1);
+        for (String s : x) {
+          String c = minor(s) ? "" : cut(s, each - 1);
+          if (c.isEmpty() || used + c.length() + 1 > budget) continue;
+          used += c.length() + 1;
+          out.add(c);
+        }
+        if (!out.isEmpty()) out.add("（篇幅不够，只放了这一次每行的开头，共 " + n + " 次）");
+      } else if (left > 0 || slim) {
+        out.add("（" + (left > 0 ? "没放的 " + left + " 次：第 " + no + (left > 8 ? "……" : "") + " 秒" : "") + (left > 0 && slim ? "；" : "")
+            + (slim ? "有的去掉了次要的行" : "") + "）");
+      }
+      return out;
+    }
+
+    /** 按百分比分 room 个字，要不了那么多的把剩下的按顺序让给还不够的 */
+    static int[] share(int[] want, int[] percent, int room) {
+      int[] get = new int[want.length];
+      int left = Math.max(0, room);
+      for (int i = 0; i < want.length; i++) get[i] = Math.min(want[i], Math.max(0, room) * percent[i] / 100);
+      for (int g : get) left -= g;
+      for (int i = 0; i < want.length; i++) {
+        int k = Math.min(left, want[i] - get[i]);
+        get[i] += k;
+        left -= k;
+      }
+      return get;
+    }
+  }
+
+  /** 从 l 里挑总字数（每条加一个换行）不超过 budget 的：头上两条、尾上一条轮着拿，中间略掉的写一行。一条可以有好几行 */
+  static List<String> pick(List<String> l, int budget) {
+    if (len(l) <= budget) return new ArrayList<>(l);
+    int a = 0, z = l.size(), used = 24;  // 「（中间 N 条略）」
+    for (int k = 0; a < z; k++) {
+      boolean tail = k % 3 == 2;
+      int c = l.get(tail ? z - 1 : a).length() + 1;
+      if (used + c > budget) break;
+      used += c;
+      if (tail) z--;
+      else a++;
+    }
+    List<String> out = new ArrayList<>(l.subList(0, a));
+    if (a == 0 && budget > 80) {  // 一条都放不下：至少放第一条的开头
+      out.add(cut(l.get(0), budget - used - 2));
+      a = 1;
+    }
+    if (z > a) out.add("（中间 " + (z - a) + " 条略）");
+    out.addAll(l.subList(z, l.size()));
+    return out;
   }
 
   // ---------------------------------------------------------------- bpf 加载（GSI 重启）

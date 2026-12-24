@@ -204,6 +204,23 @@ public class CohostEngineTest {
     assertTrue(log(), log().contains("（第 1 次）"));
   }
 
+  /** 「只同步改过的页」关着：同址模式带 cohost_sync=0，安全模式不带；带加速开机出了问题也不动它 */
+  @Test public void theSyncSwitchIsNotAnAcceleration() throws Exception {
+    kernelIs("echo 'cohost: policy all, x'; echo 'Kernel panic - not syncing: z'; exit 134\n");
+    e.setRunMode(1);
+    boot();
+    assertFalse("默认开：什么都不带", log().contains("cohost_sync"));
+    ed().putBoolean(RunMode.SYNC_PREF, false).putBoolean("accelSvc", true).commit();
+    boot();
+    assertTrue(log(), log().contains(" cohost_sync=0") && log().contains("同址同步：「只同步改过的页」关着"));
+    assertFalse(accel("accelSvc"));
+    assertFalse("开关不动", store.prefs().getBoolean(RunMode.SYNC_PREF, true));
+    assertFalse(e.guardNote().text, e.guardNote().text.contains("同步"));
+    e.setRunMode(0);
+    boot();
+    assertFalse(log(), log().contains("cohost_sync"));
+  }
+
   @Test public void secondFailedCohostBootIsFollowedByOneSafeBoot() throws Exception {
     kernelIs("echo 'cohost: policy all, x'; exit 1\n");
     e.setRunMode(1);

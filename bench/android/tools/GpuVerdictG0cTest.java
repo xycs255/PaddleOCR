@@ -12,7 +12,7 @@ import java.util.Map;
  *
  * <pre>
  * cd bench/android
- * javac -encoding UTF-8 -d /tmp/g0ct app/src/main/java/com/xycs/vmbench/{GpuVerdict,LogDigest,RunMode,PerfCompare,GuestGeometry}.java tools/GpuVerdictG0cTest.java
+ * javac -encoding UTF-8 -d /tmp/g0ct app/src/main/java/com/xycs/vmbench/{GpuVerdict,LogDigest,HostProcs,RunMode,PerfCompare,GuestGeometry}.java tools/GpuVerdictTest.java tools/GpuVerdictG0cTest.java
  * java -cp /tmp/g0ct com.xycs.vmbench.GpuVerdictG0cTest
  * </pre>
  * QTI 判决向量读 bench/native/tools/qti-vectors.txt（C 的 host 测试读同一份）；找不到文件算失败。

@@ -8,7 +8,7 @@ import java.util.List;
  *
  * <pre>
  * cd bench/android
- * javac -encoding UTF-8 -d /tmp/g0ct app/src/main/java/com/xycs/vmbench/{GpuVerdict,LogDigest,RunMode,PerfCompare,GuestGeometry}.java tools/GpuVerdictG0cTest.java tools/LogDigestG0cTest.java
+ * javac -encoding UTF-8 -d /tmp/g0ct app/src/main/java/com/xycs/vmbench/{GpuVerdict,LogDigest,HostProcs,RunMode,PerfCompare,GuestGeometry}.java tools/GpuVerdictTest.java tools/GpuVerdictG0cTest.java tools/LogDigestG0cTest.java
  * java -cp /tmp/g0ct com.xycs.vmbench.LogDigestG0cTest
  * </pre>
  */

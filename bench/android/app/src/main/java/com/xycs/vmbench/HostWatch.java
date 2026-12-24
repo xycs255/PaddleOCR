@@ -26,21 +26,38 @@ import java.util.Locale;
  *
  * 同时持有一个 PARTIAL_WAKE_LOCK：防止息屏后 CPU 休眠把整台虚拟机停住。
  * 记录只放内存，不写进 last.log（不然会填平日志里的空档，空档正是要找的东西）。
+ *
+ * 开机后第 20、40、60 秒和之后每分钟，还用 {@link HostProcs} 把虚拟机的全部宿主进程扫一遍：CPU 花在哪个进程、等核等了多久。
+ * 扫描的结果每次都写进完整日志（{@link LogDigest#scanLog}；做摘要时认得出来，不算进空档），内存里只留一部分。
  */
 final class HostWatch {
   private static final int MAX_LINES = 160;
   private static final Object LOCK = new Object();
   private static final ArrayList<String> lines = new ArrayList<>();
+  /** 进程扫描（一次一条，里面有换行）：开机那几分钟的都留着，后面的只留最近几次。和 lines 分开放，免得互相挤掉 */
+  private static final ArrayList<String> scans = new ArrayList<>();
+  private static final int HEAD_SCANS = 10, TAIL_SCANS = 4;
+  /** 一共扫了几次（scans 里中间的可能丢了） */
+  private static int scanTotal;
+  /** 「宿主状态」一段里给进程扫描的字数（开机慢的那次放在「开机慢在哪」里，这里就不放了） */
+  private static final int SCAN_BUDGET = 1800;
   private static Session cur;
 
   private HostWatch() {}
 
-  /** 开始记录。t0 是虚拟机进程启动时的 System.nanoTime()，和日志里 [ 秒数 ] 同一个起点 */
-  static void start(Context ctx, long t0, int vmPid) {
+  /** 往完整日志里写一行 */
+  interface Sink {
+    void line(String l);
+  }
+
+  /** 开始记录。t0 是虚拟机进程启动时的 System.nanoTime()，和日志里 [ 秒数 ] 同一个起点；log 收进程扫描 */
+  static void start(Context ctx, long t0, int vmPid, Sink log) {
     stop();
     synchronized (LOCK) {
       lines.clear();
-      cur = new Session(ctx.getApplicationContext(), t0, vmPid);
+      scans.clear();
+      scanTotal = 0;
+      cur = new Session(ctx.getApplicationContext(), t0, vmPid, log);
       cur.begin();
     }
   }
@@ -54,14 +71,20 @@ final class HostWatch {
     if (s != null) s.end();
   }
 
-  /** 给诊断摘要用：整段文字，没有记录就返回 null */
-  static String section() {
+  /** 给诊断摘要用：整段文字，没有记录就返回 null。withScans = 带上进程扫描（「开机慢在哪」里已经有了就不用再放） */
+  static String section(boolean withScans) {
     synchronized (LOCK) {
       if (lines.isEmpty()) return null;
       StringBuilder sb = new StringBuilder("==宿主状态==\n"
           + "（App 前后台、亮灭屏、省电模式、发热，外加每秒心跳：STALL 表示这个进程有那么久没被调度，"
           + "单调钟和开机钟都涨 = 进程被冻结/限速，只有开机钟涨 = 手机休眠过）\n");
       for (String l : lines) sb.append(l).append('\n');
+      if (withScans && !scans.isEmpty()) {
+        sb.append("进程扫描，共 ").append(scanTotal).append(" 次");
+        if (scanTotal > scans.size()) sb.append("（中间的 ").append(scanTotal - scans.size()).append(" 次只在完整日志里）");
+        sb.append(HostProcs.LEGEND).append('\n');
+        for (String l : LogDigest.pick(scans, SCAN_BUDGET)) sb.append(l).append('\n');
+      }
       return sb.toString();
     }
   }
@@ -79,6 +102,34 @@ final class HostWatch {
     return "?";
   }
 
+  /** 进程扫描的副本，给「开机慢在哪」用 */
+  static List<String> procScans() {
+    synchronized (LOCK) {
+      return new ArrayList<>(scans);
+    }
+  }
+
+  /** 一共扫了几次：{@link #procScans} 里可能少了中间的 */
+  static int scanTotal() {
+    synchronized (LOCK) {
+      return scanTotal;
+    }
+  }
+
+  static void addScan(String l) {
+    synchronized (LOCK) {
+      scanTotal++;
+      if (scans.size() >= HEAD_SCANS + TAIL_SCANS) scans.remove(HEAD_SCANS);
+      scans.add(l);
+    }
+  }
+
+  /** 这一次心跳要不要扫进程：第 20、40 秒各一次（错过了就晚点补一次，不连着扫两次），60 秒起跟着每分钟小结 */
+  static boolean scanDue(double sec, double lastScan, boolean minute) {
+    if (minute) return true;
+    return (sec >= 20 && lastScan < 20) || (sec >= 40 && lastScan < 40);
+  }
+
   private static void add(String l) {
     synchronized (LOCK) {
       if (lines.size() >= MAX_LINES) lines.remove(MAX_LINES / 4); // 开头几行（起始状态）留着，丢中间旧的
@@ -90,6 +141,7 @@ final class HostWatch {
     final Context ctx;
     final long t0;
     final int vmPid;
+    final Sink log;
     volatile boolean running = true;
     int started; // 可见的 Activity 数（> 0 = 前台）
     boolean fg;
@@ -99,7 +151,8 @@ final class HostWatch {
     BroadcastReceiver rx;
     Application.ActivityLifecycleCallbacks cb;
 
-    Session(Context ctx, long t0, int vmPid) {
+    Session(Context ctx, long t0, int vmPid, Sink log) {
+      this.log = log;
       this.ctx = ctx;
       this.t0 = t0;
       this.vmPid = vmPid;
@@ -198,11 +251,15 @@ final class HostWatch {
     }
 
     void loop() {
+      final HostProcs procs = new HostProcs(vmPid, SystemClock::currentThreadTimeMillis);
+      procs.scan((System.nanoTime() - t0) / 1e9);  // 起点；也让第一次正式扫描不用现加载类
       long lastMono = System.nanoTime();
       long lastBoot = SystemClock.elapsedRealtimeNanos();
       double maxLate = 0;
       long lastSummary = lastMono;
       double lastCpu = vmCpuSec();
+      final long begin = lastMono;
+      double lastScan = 0;
       while (running) {
         try {
           Thread.sleep(1000);
@@ -220,13 +277,31 @@ final class HostWatch {
           ev(String.format(Locale.ROOT, "STALL：心跳晚了 %.1f 秒（开机钟晚了 %.1f 秒）；%s；虚拟机进程 %s；App %s；虚拟机 %s；cgroup %s",
               dMono, dBoot, state(), vmState(), cpus(0), cpus(vmPid), cgroup()));
         }
-        if ((mono - lastSummary) / 1e9 >= 60) {
+        boolean minute = (mono - lastSummary) / 1e9 >= 60;
+        if (minute) {
           lastSummary = mono;
           double cpu = vmCpuSec();
           ev(String.format(Locale.ROOT, "每分钟小结：最大心跳延迟 %.2f 秒；虚拟机主进程这一分钟用了 %.1f 秒 CPU；App %s；虚拟机 %s；%s",
               maxLate, cpu >= 0 && lastCpu >= 0 ? cpu - lastCpu : -1.0, cpus(0), cpus(vmPid), state()));
           lastCpu = cpu;
           maxLate = 0;
+        }
+        double sec = (mono - begin) / 1e9;
+        if (scanDue(sec, lastScan, minute)) {
+          lastScan = sec;
+          long s0 = System.nanoTime(), b0 = SystemClock.elapsedRealtimeNanos();
+          double at = (s0 - t0) / 1e9;
+          String sc = procs.scan(at);
+          if (!running) return;  // 扫的时候虚拟机停了：别记到下一次开机的账上
+          addScan(String.format(Locale.ROOT, "host %6.1f  %s", at, sc));
+          log.line(LogDigest.scanLog(at, sc));
+          // 扫描自己的时间不算进下一次心跳的延迟；扫到一半被冻住的那种照样要报
+          lastMono = System.nanoTime();
+          lastBoot = SystemClock.elapsedRealtimeNanos();
+          double sMono = (lastMono - s0) / 1e9, sBoot = (lastBoot - b0) / 1e9;
+          if (sMono > 1.5 || sBoot > 1.5) {
+            ev(String.format(Locale.ROOT, "STALL：扫进程的时候停了 %.1f 秒（开机钟 %.1f 秒）；%s；虚拟机进程 %s", sMono, sBoot, state(), vmState()));
+          }
         }
       }
     }

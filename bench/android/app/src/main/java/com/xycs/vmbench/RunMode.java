@@ -145,6 +145,24 @@ final class RunMode {
     return names;
   }
 
+  // ---- 同址：只同步改过的页（内核 v129 的修复，默认开；不是加速，不进逐项测试，同址保护也不动它） ----
+
+  static final String SYNC_PREF = "cohostSync", SYNC_TITLE = "同址：只同步改过的页（v129）", SYNC_OFF_ARG = "cohost_sync=0";
+
+  /**
+   * 开关关着就补 cohost_sync=0；开着什么都不带（内核默认就是开）。最后不是同址模式（没有 cohost= 或者是 off）不补，附加内核参数里写了
+   * cohost_sync 的以它为准。返回补了没有。
+   */
+  static boolean injectSyncOff(boolean on, List<String> cmd, List<String> extra) {
+    String p = finalPolicy(cmd, extra);
+    return !on && p != null && !p.equals("off") && injectKnobs(true, Arrays.asList(SYNC_OFF_ARG), cmd, extra) > 0;
+  }
+
+  /** 日志里写的一行：最终命令行里关掉了「只同步改过的页」（开关关的或手写的）；没关返回 null */
+  static String syncNote(List<String> cmd) {
+    return "0".equals(knobValue(cmd, argKey(SYNC_OFF_ARG))) ? "同址同步：「只同步改过的页」关着（" + SYNC_OFF_ARG + "），和 v128 一样整段同步" : null;
+  }
+
   /** 日志里写的一行：最终命令行里哪些加速是开着的（值不是 0），不管是开关带的还是手写的；一项都没有返回 null */
   static String accelNote(List<String> cmd) {
     StringBuilder sb = new StringBuilder();

@@ -159,6 +159,14 @@ public final class RunModeTest {
     eq(RunMode.accelNote(l("cohost_svc=1 cohost_tmpl=0 um_idle_poll_us=150")), "系统调用直达（cohost_svc=1）、少睡多等（um_idle_poll_us=150）", "日志里写开着哪些");
     eq(RunMode.accelNote(l("um_tlb_batch=1")), null, "只有旧开关：写在 fork 实验那行");
 
+    // 只同步改过的页（默认开，不是加速）：关掉才带 cohost_sync=0，只在同址模式
+    c = boot(1, "mem=1M", "");
+    eq(RunMode.injectSyncOff(true, c, l("")), false, "开：什么都不带");
+    eq(RunMode.injectSyncOff(false, c, l("")), true, "关：带");
+    eq(c, "[mem=1M, kimage=shared, cohost_layout=1, cohost=all, cohost_sync=0]", "cohost_sync=0");
+    eq(RunMode.injectSyncOff(false, l("mem=1M"), l("")), false, "安全模式不带");
+    eq(RunMode.injectSyncOff(false, l("mem=1M cohost=all"), l("cohost_sync=1")), false, "附加参数优先");
+
     if (fail == 0) System.out.println("RunModeTest: all passed");
     else System.exit(1);
   }

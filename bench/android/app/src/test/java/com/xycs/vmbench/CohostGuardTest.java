@@ -129,6 +129,31 @@ public class CohostGuardTest {
     assertEquals(1, Collections.frequency(cmd, "um_tlb_batch=1"));
   }
 
+  /** 「只同步改过的页」是修复不是加速：默认开、什么都不带；关掉才带 cohost_sync=0，只在同址模式带 */
+  @Test public void syncSwitchOnlyAddsItsArgWhenOffInCohostedMode() {
+    List<String> cmd = l("mem=1M cohost=all");
+    assertFalse(RunMode.injectSyncOff(true, cmd, l("")));
+    assertEquals(l("mem=1M cohost=all"), cmd);
+    assertTrue(RunMode.injectSyncOff(false, cmd, l("")));
+    assertEquals(l("mem=1M cohost=all cohost_sync=0"), cmd);
+    assertFalse("不重复", RunMode.injectSyncOff(false, cmd, l("")));
+    for (String[] x : new String[][] {{"mem=1M", ""}, {"mem=1M cohost=off", ""}, {"mem=1M cohost=all", "cohost=off"}, {"mem=1M cohost=all", "cohost_sync=1"}}) {
+      cmd = l(x[0]);
+      assertFalse(RunMode.injectSyncOff(false, cmd, l(x[1])));
+      assertEquals(l(x[0]), cmd);
+    }
+    cmd = l("mem=1M");
+    assertTrue("手写的同址也算", RunMode.injectSyncOff(false, cmd, l("cohost=/cohost-hello")));
+    for (RunMode.Accel a : RunMode.ACCEL) assertFalse(a.pref.equals(RunMode.SYNC_PREF) || a.args.contains(RunMode.SYNC_OFF_ARG));
+    assertNull(RunMode.syncNote(l("cohost=all")));
+    assertNull(RunMode.syncNote(l("cohost=all cohost_sync=1")));
+    String n = RunMode.syncNote(l("cohost=all cohost_sync=0"));
+    assertNull("不混进加速那行", RunMode.accelNote(l("cohost=all cohost_sync=0")));
+    String d = LogDigest.digest(Arrays.asList(n), "dev", null, 0);
+    assertTrue(d, d.contains("同址同步：「只同步改过的页」关着（cohost_sync=0）"));
+    assertFalse(LogDigest.digest(Arrays.asList("x"), "dev", null, 0).contains("同址同步"));
+  }
+
   @Test public void theLogLineSaysWhichAreOn() {
     assertNull(RunMode.accelNote(l("cohost=all")));
     assertNull("旧开关单独开时写在 fork 实验那行", RunMode.accelNote(l("cohost=all um_tlb_batch=1")));

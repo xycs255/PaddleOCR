@@ -12,7 +12,7 @@ import java.util.List;
  * {@link LogDigest.G2}，看摘要里的结论和程序自己的 done 行对得上。由 android/gpu/check-kgslpt-selftest.sh 调用（不用 JUnit，不用 Android）。
  *
  * <pre>
- * javac -encoding UTF-8 -d /tmp/g2out app/src/main/java/com/xycs/vmbench/LogDigest.java app/src/main/java/com/xycs/vmbench/GpuVerdict.java tools/G2OutputCheck.java
+ * javac -encoding UTF-8 -d /tmp/g2out app/src/main/java/com/xycs/vmbench/{LogDigest,HostProcs}.java app/src/main/java/com/xycs/vmbench/GpuVerdict.java tools/G2OutputCheck.java
  * java -cp /tmp/g2out com.xycs.vmbench.G2OutputCheck PASS 输出1.txt FAIL 输出2.txt SKIP 输出3.txt ...   # 每对：期望的 gate() 和文件
  * </pre>
  * 每个文件都检查：每个 G2 行（加上 App 的 "[ 41.2] " 时间戳之后）都被收进去；done 行的计数 = 收到的步骤行的计数；
