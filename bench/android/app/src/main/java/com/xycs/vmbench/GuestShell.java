@@ -125,10 +125,13 @@ public final class GuestShell {
 
   /** 控制台上敲的那一行（只有固定文字和十六进制编号） */
   static String line(String id) {
-    // su 0 在 user 版 GSI 上是 vinit 定义的函数，会直接执行后面的 sh；没有 nsenter 就留在现在的挂载空间，文件类命令照样能用
-    return "su 0 sh -c 'mkdir -p /mnt/vmshare; N=\"nsenter -t 1 -m --\"; command -v nsenter >/dev/null || N=; "
+    // su 0 在 user 版 GSI 上是 vinit 定义的函数，会直接执行后面的 sh。
+    // 不能写 nsenter -t 1 -m：官方 A14 的 toybox 0.8.9 选项有 7 个命名空间、存参数的数组只有 6 格，-t 的数被放错地方，
+    // 它去开 /proc/0/ns/mnt，马上退出 1，脚本一次也跑不起来（v126–v129 都是这样）。直接给路径各版本都对。
+    // 进不去就留在现在的挂载空间，文件类命令照样能用。标准错误留在控制台：nsenter、mount 出错时日志里看得到。
+    return "su 0 sh -c 'mkdir -p /mnt/vmshare; N=\"nsenter --mount=/proc/1/ns/mnt --\"; $N true || N=; "
         + "setsid $N sh -c \"grep -q \\\" /mnt/vmshare hostfs \\\" /proc/mounts || mount -t hostfs none /mnt/vmshare; "
-        + "exec sh /mnt/vmshare/" + RUN_DIR + "/" + id + "/go.sh\" </dev/null >/dev/null 2>&1 &'";
+        + "exec sh /mnt/vmshare/" + RUN_DIR + "/" + id + "/go.sh 2>/dev/null\" </dev/null >/dev/null &'";
   }
 
   /** 开一次：建好目录，之后往里放文件、跑脚本；用完 close 会把目录删掉 */
@@ -193,7 +196,7 @@ public final class GuestShell {
           begun = pid.exists();
           if (!begun && ms > startTimeoutMs) {
             // 那一行还在控制台排队：close 会删掉目录，轮到它时找不到 go.sh 就自己结束，不会迟到地执行
-            throw new IOException("虚拟机的控制台没有响应：刚开机时可能还在做自动诊断，过一会儿再试；一直这样就去日志页发 Ctrl-C");
+            throw new IOException("虚拟机的控制台没有响应，或者脚本没能跑起来：刚开机时可能还在做自动诊断，过一会儿再试；一直这样就去日志页发 Ctrl-C，还不行就发诊断摘要");
           }
         }
         if (ms > timeoutMs) {

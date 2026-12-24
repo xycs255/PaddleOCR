@@ -81,12 +81,24 @@ public class GuestShellTest {
 
   /** 真的把那一行交给 sh 解析一遍：引号配对、su / nsenter / mount 换成假的 */
   @Test public void consoleLineParses() throws Exception {
+    // 和 toybox 0.8.9 一样：-t 的数取不到，只有直接给路径才行
+    runConsoleLine("[ \"$1 $2\" = '--mount=/proc/1/ns/mnt --' ] || { echo 'nsenter: /proc/0/ns/mnt: No such file or directory' >&2; exit 1; }; echo ns >> "
+        + base.getPath() + "/ns; shift 2; exec \"$@\"");
+    assertEquals(2, Files.readAllLines(new File(base, "ns").toPath()).size());  // 试一次，正式一次
+  }
+
+  /** 进不了 pid 1 的挂载空间（没有 nsenter、被拒绝）：留在现在的空间，脚本照样要跑 */
+  @Test public void consoleLineRunsWithoutNsenter() throws Exception {
+    runConsoleLine("exit 1");
+  }
+
+  private void runConsoleLine(String nsenter) throws Exception {
     File d = new File(base, ".run/0123abcd");
     d.mkdirs();
     Files.write(new File(d, "go.sh").toPath(), ("echo ran > " + base.getPath() + "/mark\n").getBytes(StandardCharsets.UTF_8));
     File bin = new File(base, "bin");
     bin.mkdirs();
-    String[][] fake = {{"su", "shift; exec \"$@\""}, {"nsenter", "[ \"$1 $2 $3 $4\" = '-t 1 -m --' ] || exit 9; shift 4; exec \"$@\""},
+    String[][] fake = {{"su", "shift; exec \"$@\""}, {"nsenter", nsenter},
         {"mkdir", "exit 0"}, {"mount", "exit 0"}, {"grep", "[ \"$2\" = ' /mnt/vmshare hostfs ' ] && echo ok > " + base.getPath() + "/grepok; exit 0"}};
     for (String[] f : fake) {
       File x = new File(bin, f[0]);

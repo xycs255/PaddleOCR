@@ -13,8 +13,8 @@
 - `bench/android/vmclip/`：剪贴板的客户机助手，Gradle 编成 assets 里的 `vmclip.jar`。
 - `bench/android/lab/`：远程实验室协议和云端工具 `tools/vmlab.py`，离线自检脚本 `check-lab.sh`。
 - `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0091（0056a、0056b 有；0061、0062、0068、0069、0071 没有；0081–0084 是 v128 的四项同址加速，0085–0089 是它们的修正和内存、空闲方面老问题的修正；0090 是采样诊断，0091 是 v129 的同步修正），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
-- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v129）。
-- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 129。每发一个给手机的包加 1。
+- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v130）。
+- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 130。每发一个给手机的包加 1。
 
 ## 设备
 - 主力机：一加 PJZ110，骁龙 8 Elite（SM8750，Adreno 830），Android 16，内核 6.6.89，**没有 root**。官方 A14 虚拟机在这台上开机成功过。**绝不能远程控制这台。**
@@ -45,7 +45,7 @@
 - **签名**：release 用的是 AGP 的 debug 签名（`build.gradle.kts` 第 138 行），而 `~/.android/debug.keystore` 只存在于当时的容器里。换了容器签名就变了，手机上不能覆盖安装。v125 起用的密钥证书 SHA-256 开头是 `ae02e2ee7ae27ab1`；密钥文件由用户自己备份（`vmbench-signing.keystore`），没有存进任何仓库。新容器编包前先请用户把它发来，放到 `~/.android/debug.keystore`，编完核对证书；没拿到就先告诉用户新包不能覆盖安装。密钥绝不进这个仓库。
 
 ## 测试
-- 单元测试：`cd bench/android && ./gradlew testDebugUnitTest`（JUnit + Robolectric，v129 时 731 个；界面图在 `app/build/ui-shots`，Compose 测试开头要调 `freshCompose()`）。
+- 单元测试：`cd bench/android && ./gradlew testDebugUnitTest`（JUnit + Robolectric，v130 时 732 个；界面图在 `app/build/ui-shots`，Compose 测试开头要调 `freshCompose()`）。
 - 声音收发离线检查：`bash android/tools/check-vmsnd.sh`。
 - 同址测试程序 `cohost-speed` 的编译和本机逻辑检查（不开虚拟机，一分钟以内）：`bash android/cohost/check-cohost-speed.sh`。arm64 专有的检查只能在手机上跑。
 - 远程实验室离线全套：`bash bench/android/lab/check-lab.sh`。`vmlab.py --selftest` 应该是 331 项通过、0 项失败。
@@ -53,7 +53,7 @@
 - 真机测试有两条路：用户自己装 APK，把"诊断摘要"贴回来；或者在备用机上用远程实验室。首测清单在 `android/docs/remote-lab.md` 第 10 节。
 
 ## 已知问题和待办（截至 2026-12-24）
-- **同址模式开机慢**：主力机 v128（加速全关）2026-12-24 开机 171.7 秒，以前是 35–50 秒，只有经过 system_server 的事慢。原因没定。v129 改了页表锁方面的两处（补丁 0091，`cohost_sync=0` 关掉），加了内核采样（0090）和摘要里的「开机慢在哪」，**都没开过机**。下一步看手机发回的那一节，怎么读见 `android/docs/cohost.md` 第 16.1 节。以前把慢开机归到「窗口断开」和「后台限速」，这次两样都解释不了。
+- **同址模式开机慢**：主力机 v128（加速全关）2026-12-24 开机 171.7 秒，以前是 35–50 秒，只有经过 system_server 的事慢。原因没定。v129 改了页表锁方面的两处（补丁 0091，`cohost_sync=0` 关掉），加了内核采样（0090）和摘要里的「开机慢在哪」，v129 在主力机上开过一次：15.5 秒，崩溃 0 次。只有一次，也没关掉 `cohost_sync` 对比过，**不能写成已经修好**。摘要里的「开机慢在哪」怎么读见 `android/docs/cohost.md` 第 16.1 节。以前把慢开机归到「窗口断开」和「后台限速」，这次两样都解释不了。
 - **v128 的四项同址加速从没开过机**（同一批的内核修正 0086、0087、0089 在主力机上开过一次机，没有崩溃）：四个开关默认关（`cohost_svc`；`cohost_lazy` / `cohost_around` / `um_tlb_batch`；`cohost_tmpl`；`cohost_park_us` / `um_idle_poll_us` / `cohost_prewake`），0086、0087、0089 修的是老问题，不受开关控制、两种模式都有影响。没有任何速度数字，不要写「快了多少」。先看手机上「同址逐项测试」（`CohostCheck`）的结果，测法见 `android/README.md` 的 v128，做法和限制见 `android/docs/cohost.md` 第 15 节。改内核里 `/proc/cohost` 的行名或 `cohost:` 开头的提示时，`CohostCheck.java` 要一起改。
 - **以前脚本判的「没有内核警告」不能作数**：`c3-patterns.txt` 的 WARNING 写法在这个内核上从来匹配不到，v128 才改对，之后没有重跑过。
 - **备用机 A14 开机循环**：zygote 的 "Jit thread pool" 线程在 `__clear_cache` 处段错误，500 秒内 79 次。v125 补丁 0079 修了，**待真机验证**，测法见 `android/README.md` 的 v125。
@@ -61,6 +61,7 @@
   - 临时办法（未验证）：在开发者选项的"附加内核参数"里填 `vm.prop.dalvik.vm.usejit=false`。
   - 还没核对的：主力机没出现，推测是 CTR_EL0.DIC = 1（`cohost-hello` 的 `icache` 自检会打印）。
 - **v127 的「一键自检」（`SelfCheck.java`，远程动作 `vm.check`）就是用来在真机上验证 v126 那些功能的**，它自己也还没在真机跑过：先看它的结果，再决定修什么。加新功能时顺手给它加一项。
+- **`GuestShell` 在官方 A14 上从 v126 到 v129 一直不通**（toybox 0.8.9 的 `nsenter -t` 有错），v130 改了写法，**待真机验证**。所以 v126、v127 的功能以前就算点过也不会成功。客户机命令别只用假工具测：`VMBENCH_GUEST_TOOLS` 指到真的 mksh + toybox 0.8.9。
 - **v126 全部新功能没在真机验证过**（传文件、剪贴板、快照、声音、横屏、录屏、adb、安全模式等），测法见 `android/README.md` 的 v126。最没把握的：剪贴板助手能不能用 app_process 起来、声卡和音频 HAL 能不能协商、转屏方向、国产系统上重开 App。
 - **v121 的改动没在真机验证过**：补丁 0074（A16 GSI 在约 27 秒时因为 netbpfload 重启）、`vm.bpf_skip` 开关、0075–0078 的 fork 相关开关。
 - **v122 novmap 实验内核**：从没开过机，APK 已经丢了；要重测得用 `VMAP_STACK=0 bash android/build-app.sh` 重新编。
