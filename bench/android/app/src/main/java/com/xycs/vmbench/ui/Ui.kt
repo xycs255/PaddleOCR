@@ -35,6 +35,8 @@ sealed interface Route {
   data class GuestFiles(val id: String) : Route
   /** 一键自检 */
   data class SelfCheck(val id: String) : Route
+  /** 开发者选项 → 同址逐项测试 */
+  data class CohostCheck(val id: String) : Route
   data class Floating(val id: String) : Route
   data class Log(val id: String) : Route
   data class LogFile(val id: String, val path: String) : Route

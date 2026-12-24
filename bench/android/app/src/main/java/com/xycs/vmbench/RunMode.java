@@ -1,5 +1,6 @@
 package com.xycs.vmbench;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -92,6 +93,73 @@ final class RunMode {
       n++;
     }
     return n;
+  }
+
+  // ---- 同址加速（开发者选项 → 同址加速）：内核里各自独立的开关，默认都关，只在 cohost=all 时有作用 ----
+
+  /** 一项加速：pref = 开关存在 prefs 里的名字，args = 开着时补的内核参数 */
+  static final class Accel {
+    final String pref, title, shortName, desc;
+    final List<String> args;
+
+    Accel(String pref, String title, String shortName, String desc, String... args) {
+      this.pref = pref;
+      this.title = title;
+      this.shortName = shortName;
+      this.desc = desc;
+      this.args = Arrays.asList(args);
+    }
+  }
+
+  /** 顺序就是界面和逐项测试里的顺序。um_tlb_batch 和「fork 实验：宿主 mmap 批量」是同一个参数，两边都开也只补一份（injectKnobs 按 key 去重） */
+  static final List<Accel> ACCEL = Arrays.asList(
+      new Accel("accelSvc", "系统调用直达", "直达", "把程序里的系统调用指令改成直接跳进内核，少绕一次宿主信号", "cohost_svc=1"),
+      new Accel("accelLazy", "新进程按需映射", "按需", "新进程先不搬整张内存表，用到哪页再补哪页，一次补一小片", "cohost_lazy=1", "cohost_around=16", "um_tlb_batch=1"),
+      new Accel("accelTmpl", "模板进程", "模板", "新进程从一个很小的宿主进程复制，不从装满内存表的进程复制", "cohost_tmpl=1"),
+      new Accel("accelWait", "少睡多等", "多等", "交接前先原地等一小会儿再睡，少等宿主叫醒；会多费一点电", "cohost_park_us=150", "um_idle_poll_us=150", "cohost_prewake=1"));
+
+  /** 旧的「fork 实验：宿主 mmap 批量」开关：它的参数已经包在「新进程按需映射」里，出问题时一起关 */
+  static final String TLB_BATCH_PREF = "tlbBatch", TLB_BATCH_TITLE = "宿主 mmap 批量";
+
+  /** 哪些开关开着（引擎里是 prefs，测试里是假的） */
+  interface Switches {
+    boolean on(String pref);
+  }
+
+  /** 命令行和附加内核参数合起来最后生效的 cohost= 的值（附加参数排在后面，它优先）；没写是 null */
+  static String finalPolicy(List<String> cmd, List<String> extra) {
+    String p = policy(extra);
+    return p != null ? p : policy(cmd);
+  }
+
+  /**
+   * 最后是同址模式（cohost=all）时，把开着的加速补进 cmd；附加内核参数里写了的 key 不补。安全模式、自定义同址一个都不补。
+   * 返回真的由开关带进来的那几项的名字：开机出了问题要关的就是它们（全被附加参数盖掉的不算，关开关没用）。
+   */
+  static List<String> injectAccel(Switches sw, List<String> cmd, List<String> extra) {
+    List<String> names = new ArrayList<>();
+    if (!"all".equals(finalPolicy(cmd, extra))) return names;
+    boolean batch = sw.on(TLB_BATCH_PREF) && !hasKey(extra, argKey(TLB_BATCH_ARGS.get(0)));
+    for (Accel a : ACCEL) if (injectKnobs(sw.on(a.pref), a.args, cmd, extra) > 0) names.add(a.title);
+    if (batch) names.add(TLB_BATCH_TITLE);
+    return names;
+  }
+
+  /** 日志里写的一行：最终命令行里哪些加速是开着的（值不是 0），不管是开关带的还是手写的；一项都没有返回 null */
+  static String accelNote(List<String> cmd) {
+    StringBuilder sb = new StringBuilder();
+    for (Accel a : ACCEL) {
+      StringBuilder on = new StringBuilder();
+      boolean own = false;  // 只有 um_tlb_batch 不算「新进程按需映射」开着：那是旧开关单独开的，写在 fork 实验那行里
+      for (String x : a.args) {
+        String k = argKey(x), v = knobValue(cmd, k);
+        if (v == null || v.isEmpty() || v.equals("0")) continue;
+        if (!TLB_BATCH_ARGS.contains(x)) own = true;
+        on.append(on.length() > 0 ? " " : "").append(k).append('=').append(v);
+      }
+      if (own) sb.append(sb.length() > 0 ? "、" : "").append(a.title).append("（").append(on).append("）");
+    }
+    return sb.length() == 0 ? null : sb.toString();
   }
 
   /** key 在最终命令行里的值（第一个）；没写返回 null，只写 key 返回 "" */

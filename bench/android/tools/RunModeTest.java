@@ -144,6 +144,21 @@ public final class RunModeTest {
     eq(c, "[mem=1M, kimage=shared, cohost_layout=1, cohost=all, vm.bpf_skip=1]", "同址模式 + bpf_skip");
     eq(RunMode.label(c, l("")), "同址模式（cohost=all）", "bpf_skip 不改运行模式名");
 
+    // 同址加速（开发者选项，默认都关）：最后是 cohost=all 才补，附加参数按 key 优先，和旧的 um_tlb_batch 开关不重复
+    c = boot(1, "mem=1M", "");
+    eq(RunMode.injectAccel(k -> false, c, l("")), "[]", "加速都关：没有");
+    eq(c, "[mem=1M, kimage=shared, cohost_layout=1, cohost=all]", "加速都关：命令行不变");
+    RunMode.injectKnobs(true, RunMode.TLB_BATCH_ARGS, c, l(""));
+    eq(RunMode.injectAccel(k -> k.equals("accelLazy"), c, l("cohost_around=4")), "[新进程按需映射]", "开一项");
+    eq(c, "[mem=1M, kimage=shared, cohost_layout=1, cohost=all, um_tlb_batch=1, cohost_lazy=1]", "um_tlb_batch 不重复，附加参数里写的不补");
+    c = l("mem=1M");
+    eq(RunMode.injectAccel(k -> true, c, l("")), "[]", "安全模式不补");
+    c = l("mem=1M cohost=all");
+    eq(RunMode.injectAccel(k -> true, c, l("cohost=off")), "[]", "附加参数关了同址：不补");
+    eq(c, "[mem=1M, cohost=all]", "不补时命令行不变");
+    eq(RunMode.accelNote(l("cohost_svc=1 cohost_tmpl=0 um_idle_poll_us=150")), "系统调用直达（cohost_svc=1）、少睡多等（um_idle_poll_us=150）", "日志里写开着哪些");
+    eq(RunMode.accelNote(l("um_tlb_batch=1")), null, "只有旧开关：写在 fork 实验那行");
+
     if (fail == 0) System.out.println("RunModeTest: all passed");
     else System.exit(1);
   }

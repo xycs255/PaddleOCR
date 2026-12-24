@@ -274,19 +274,19 @@ final class PerfCompare {
     return String.format(Locale.ROOT, "%.2fs", ns / 1e9);
   }
 
-  private static int width(String s) {
+  static int width(String s) {
     int w = 0;
     for (int i = 0; i < s.length(); i++) w += s.charAt(i) > 0x2e80 ? 2 : 1;
     return w;
   }
 
-  private static String padR(String s, int w) {
+  static String padR(String s, int w) {
     StringBuilder sb = new StringBuilder(s);
     for (int n = width(s); n < w; n++) sb.append(' ');
     return sb.toString();
   }
 
-  private static String padL(String s, int w) {
+  static String padL(String s, int w) {
     StringBuilder sb = new StringBuilder();
     for (int n = width(s); n < w; n++) sb.append(' ');
     return sb.append(s).toString();

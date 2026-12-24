@@ -181,6 +181,8 @@ private fun FailedCauses(c: VmConfig) {
   if (e.runMode() == 1 && phantomLimitOff() == false) {
     list.add(FailedCause(Ic.Chip, "快速模式要先停用子进程限制", "系统的「开发者选项」里还没停用，进程一多就会被系统杀掉。"))
   }
+  // 同址保护刚为这台做过事（关了加速、下次先用安全模式）：说清楚，再开一次时才不奇怪
+  e.guardNote()?.let { if (it.vm == c.id && it.time >= c.lastRun) list.add(0, FailedCause(Ic.Bolt, "开机方式有变化", it.text)) }
   if (list.isEmpty()) return
   Column {
     DetailLabel("可能的原因")

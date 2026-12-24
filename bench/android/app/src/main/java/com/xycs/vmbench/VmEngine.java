@@ -206,6 +206,14 @@ public final class VmEngine {
   private volatile boolean checkSettling;
   /** 自检现在做到哪一项 */
   public volatile String checkLabel;
+  /** 同址逐项测试在跑（同时也占着 job） */
+  public volatile boolean cohostBusy;
+  /** 它现在做到哪一步 */
+  public volatile String cohostLabel;
+  /** 这一轮的结果存过几次；0 = 还在准备，盘上的是上一轮的 */
+  public volatile int cohostSeq;
+  /** 这次开机的看护（CohostGuard）：每次起内核进程换一个；没起来时是 null */
+  private volatile CohostGuard guard;
   public final StringBuilder benchLog = new StringBuilder();
 
   private final ArrayDeque<String> lines = new ArrayDeque<>();
@@ -328,6 +336,7 @@ public final class VmEngine {
       clearPlan();
       setRunMode(left.restore);
     }
+    accelKilled();
     perfTable = compareText();
     dlDone = store.image.downloaded();
     dlTotal = AndroidImage.ZIP_SIZE;
@@ -605,15 +614,20 @@ public final class VmEngine {
     String sc = c != null && c.id.equals(sceneVm) ? scene.section(sm != null ? LogDigest.SCENE_BUDGET_WITH_SMOOTH : LogDigest.SCENE_BUDGET) : null;
     SelfCheck.Report cr = c != null ? selfCheckReport(c) : null;
     String ck = cr != null ? cr.section() : null;
+    // 同址逐项测试（它有自己的日志，不在 last.log 里）和同址保护的说明；别的段多时逐项测试少放一点
+    CohostCheck.Report cor = c != null ? cohostCheckReport(c) : null;
+    CohostGuard.Note gn = guardNote();
+    String co = (gn != null ? gn.section() : "")
+        + (cor != null ? cor.section(LogDigest.MAX_CHARS - 8000 - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0)) : "");
     String gp = gpuSection(LogDigest.GPU_BUDGET);
     String gc = gpuCSection(LogDigest.GPU_C_BUDGET);
     {
       // 可选段合起来不能把基础摘要（至少 8000 字）挤掉：现场 + 流畅度之外剩下的字数分给两个 GPU 段
-      int[] bud = LogDigest.gpuBudgets((sc != null ? sc.length() : 0) + (ck != null ? ck.length() : 0), sm != null ? sm.length() : 0, gp != null ? gp.length() : 0, gc != null ? gc.length() : 0);
+      int[] bud = LogDigest.gpuBudgets((sc != null ? sc.length() : 0) + (ck != null ? ck.length() : 0) + co.length(), sm != null ? sm.length() : 0, gp != null ? gp.length() : 0, gc != null ? gc.length() : 0);
       if (gc != null && bud[1] < LogDigest.GPU_C_BUDGET) gc = gpuCSection(bud[1]);
       if (gp != null && bud[0] < LogDigest.GPU_BUDGET) gp = gpuSection(bud[0]);
     }
-    int reserve = DIGEST_RESERVE + (ck != null ? ck.length() : 0) + (sc != null ? sc.length() : 0) + (sm != null ? sm.length() : 0) + (gp != null ? gp.length() : 0) + (gc != null ? gc.length() : 0);
+    int reserve = DIGEST_RESERVE + co.length() + (ck != null ? ck.length() : 0) + (sc != null ? sc.length() : 0) + (sm != null ? sm.length() : 0) + (gp != null ? gp.length() : 0) + (gc != null ? gc.length() : 0);
     File last = c != null ? new File(c.logs(), "last.log") : null;
     String d = last != null && last.length() > 0 ? LogDigest.digest(last, DIGEST_TAIL_BYTES, dev, ERR_LINE, reserve)
         : LogDigest.digest(mine ? lines() : new ArrayList<String>(), dev, ERR_LINE, reserve);
@@ -633,6 +647,7 @@ public final class VmEngine {
       int at = d.indexOf("==里程碑==");
       d = at < 0 ? d + "\n" + m0 : d.substring(0, at) + m0 + d.substring(at);
     }
+    d = LogDigest.insertTop(d, co);
     d = LogDigest.insertTop(d, ck);
     d = LogDigest.insertTop(d, sc);
     d = LogDigest.insertTop(d, sm);  // 都插在「启动信息」前面，后插的在后面：现场 → 画面流畅度 → GPU 直通探路 → G0C → 启动信息
@@ -1205,6 +1220,7 @@ public final class VmEngine {
     shuttingDown = false;
     lastExit = -1;
     sawPowerDown = false;
+    guard = null;
     startNext = null;
     guest.clear();
     clip.gone();
@@ -1261,6 +1277,7 @@ public final class VmEngine {
       else setStatus("意外停止：" + exitReason(lastExit), ERR);
       writeLog(e);
       post(e);
+      guardEnded(c, stopping);
       appendGfxLog();
       post(deviceLine());
       closeLogFile();
@@ -1418,6 +1435,7 @@ public final class VmEngine {
         if (lastExit != REBOOT_EXIT || stopping) return end;
         writeLog(end);
         post(end);
+        guardEnded(c, rebootReqAt != 0);  // 用户点的重启不算；没开完机就自己重启的，下面这次开机就不带加速了
         quickReboots = nextQuickReboots(quickReboots, (System.nanoTime() - t0) / 1e9, bootDoneAt != 0);
         if (quickReboots >= 3) return "（连续 3 次没开完机就重启，停下了。可以在「KernelSU」里还原原版 init_boot 再启动）";
         post("—— 虚拟机里要求重启：重新读 init_boot，再开机 ——");
@@ -1623,9 +1641,10 @@ public final class VmEngine {
       cmd.add("vm.gpu.selftest=only");
       cmd.add("kgslpt=1");  // 内核侧开关（默认关）：只有自检 / 直通模式才让 /dev/kgsl-3d0 转发和 /proc/kgslpt-test 出现
     }
-    final int bm = gpuSelftest ? 1 : bootMode;  // 本次开机实际用的运行模式（字段 bootMode 不动）
     // 运行模式：安全模式什么都不加；同址模式补 kimage/cohost_layout/cohost，附加内核参数里写了的 key 不补
     List<String> ex = Arrays.asList(extraArgs().split("\\s+"));
+    if (!gpuSelftest) takeSafeOnce(c, ex);
+    final int bm = gpuSelftest ? 1 : bootMode;  // 本次开机实际用的运行模式（字段 bootMode 不动）
     int n0 = cmd.size();
     RunMode.inject(bm, cmd, ex);
     List<String> injected = new ArrayList<>(cmd.subList(n0, cmd.size()));
@@ -1639,6 +1658,8 @@ public final class VmEngine {
     RunMode.injectKnobs(store.prefs().getBoolean("forkTune", false), RunMode.FORK_SPIN_ARGS, cmd, ex);
     RunMode.injectKnobs(store.prefs().getBoolean("forkPin", false), RunMode.FORK_PIN_ARGS, cmd, ex);
     RunMode.injectKnobs(store.prefs().getBoolean("tlbBatch", false), RunMode.TLB_BATCH_ARGS, cmd, ex);
+    // 同址加速（开发者选项，默认关）：最后真是 cohost=all 才补。GPU 转发自检那次不带，免得结果说不清是谁的
+    List<String> accel = gpuSelftest ? new ArrayList<>() : RunMode.injectAccel(k -> store.prefs().getBoolean(k, false), cmd, ex);
     RunMode.injectKnobs(store.prefs().getBoolean("verboseBoot", false), RunMode.VERBOSE_LOG_ARGS, cmd, ex);
     // 内核默认把 stub 写进 memfd 再 exec；有的系统（例如更新后的 Android 16）会拒绝 exec memfd，
     // 日志里就是「stub is gone」。stub 的副本随 APK 装在原生库目录，内核直接从文件 exec 它，两边都能走。
@@ -1687,6 +1708,12 @@ public final class VmEngine {
       writeLog(fl);
       post(fl);
     }
+    String an = RunMode.accelNote(cmd);
+    if (an != null) {
+      String al = "同址加速：" + an + (co ? "" : "；注意：这次不是同址模式，这些参数不起作用");
+      writeLog(al);
+      post(al);
+    }
     if (RunMode.bpfSkipOn(cmd)) {
       String bl = "GSI 应急：vm.bpf_skip=1，vinit 会跳过 init 里的 exec_start bpfloader（不是修复：没有 bpf map / prog，联网多半不可用；开发者选项里的开关只管这一次开机，已自动关掉）";
       writeLog(bl);
@@ -1716,24 +1743,9 @@ public final class VmEngine {
     pb.environment().put("TMPDIR", ctx.getCacheDir().getPath());
     long t0 = System.nanoTime();
     // 宿主状态记录（前后台、亮灭屏、心跳）+ WakeLock；虚拟机线程结束时在 start() 里 stop
-    // 宿主调度优先级：子进程都继承 fork 它的线程的 nice 值，所以只在 start() 前后临时把当前线程调高
-    int tid = android.os.Process.myTid();
-    int oldPrio = android.os.Process.getThreadPriority(tid);
-    try {
-      android.os.Process.setThreadPriority(VM_HOST_NICE);
-    } catch (Exception e) {
-      post("注意：调不了虚拟机进程优先级（" + e.getMessage() + "）");
-    }
     if (stopping) throw new IOException("按了停止");
-    Process p;
-    try {
-      p = pb.start();
-    } finally {
-      try {
-        android.os.Process.setThreadPriority(oldPrio);
-      } catch (Exception ignored) {
-      }
-    }
+    Process p = startNice(pb);
+    guardArm(c, bm, cmd, ex, accel, p);
     vm = p;
     vmPid = pidOf(p);
     if (stopping) p.destroy();  // 按停止和进程起来撞在一起：forceStop 那时 vm 还是空的
@@ -1778,7 +1790,124 @@ public final class VmEngine {
     return took + "）";
   }
 
+  /** 起内核进程。宿主调度优先级：子进程都继承 fork 它的线程的 nice 值，所以只在 start() 前后临时把当前线程调高 */
+  private Process startNice(ProcessBuilder pb) throws IOException {
+    int tid = android.os.Process.myTid();
+    int oldPrio = android.os.Process.getThreadPriority(tid);
+    try {
+      android.os.Process.setThreadPriority(VM_HOST_NICE);
+    } catch (Exception e) {
+      post("注意：调不了虚拟机进程优先级（" + e.getMessage() + "）");
+    }
+    try {
+      return pb.start();
+    } finally {
+      try {
+        android.os.Process.setThreadPriority(oldPrio);
+      } catch (Exception ignored) {
+      }
+    }
+  }
+
+  // ---- 同址保护（CohostGuard）：带加速开机出问题就关掉加速；同址模式连着两次没开完机就用一次安全模式 ----
+
+  private static final String GUARD_NOTE = "cohostGuardNote", ACCEL_BOOT = "accelBooting", FAILS_KEY = "cohostFails.";
+
+  /** 最近一次同址保护做了什么；没有返回 null */
+  CohostGuard.Note guardNote() {
+    return CohostGuard.Note.parse(store.prefs().getString(GUARD_NOTE, null));
+  }
+
+  void clearGuardNote() {
+    store.prefs().edit().remove(GUARD_NOTE).apply();
+    changed();
+  }
+
+  /** 测试都过了、用户点了带加速开机：以前没开完机的次数也清掉，不然这次会先用安全模式 */
+  void clearGuard(VmConfig c) {
+    store.prefs().edit().remove(FAILS_KEY + c.id).apply();
+    clearGuardNote();
+  }
+
+  /** 开关几项同址加速（开发者选项、「用这些加速正常开机」） */
+  void setAccel(boolean on, List<String> prefs) {
+    android.content.SharedPreferences.Editor ed = store.prefs().edit();
+    for (String k : prefs) ed.putBoolean(k, on);
+    ed.apply();
+    changed();
+  }
+
+  private void accelOff() {
+    List<String> all = new ArrayList<>();
+    for (RunMode.Accel a : RunMode.ACCEL) all.add(a.pref);
+    all.add(RunMode.TLB_BATCH_PREF);
+    setAccel(false, all);
+  }
+
+  /** App 刚起来：上次带着加速开机，还没开完整个 App 就没了。多半是手机内存被吃光或者手机重启，下次不带加速 */
+  private void accelKilled() {
+    String names = store.prefs().getString(ACCEL_BOOT, null);
+    if (names == null) return;
+    accelOff();
+    store.prefs().edit().remove(ACCEL_BOOT)
+        .putString(GUARD_NOTE, new CohostGuard.Note(System.currentTimeMillis(), "", CohostGuard.killedText(names)).toText()).apply();
+  }
+
+  /** 同址模式连着两次没开完机：这一次改用安全模式（选项不动，只这一次）。附加内核参数里手写了 cohost= 的不管 */
+  private void takeSafeOnce(VmConfig c, List<String> ex) {
+    if (bootMode != 1 || RunMode.policy(ex) != null || !CohostGuard.safeNow(store.prefs().getInt(FAILS_KEY + c.id, 0))) return;
+    store.prefs().edit().remove(FAILS_KEY + c.id).apply();
+    bootMode = 0;
+    remodeOnReboot = true;  // 虚拟机自己重启时也回到选项里的模式
+    guardSay(c, CohostGuard.safeText(c.name));
+  }
+
+  private void guardSay(VmConfig c, String text) {
+    store.prefs().edit().putString(GUARD_NOTE, new CohostGuard.Note(System.currentTimeMillis(), c.id, text).toText()).apply();
+    note(CohostGuard.TAG + text);
+    toast(text);
+    changed();
+  }
+
+  /** 内核进程起来了：开始看护这次开机 */
+  private void guardArm(VmConfig c, int mode, List<String> cmd, List<String> ex, List<String> accel, Process p) {
+    boolean test = CohostGuard.testBoot(cmd);
+    CohostGuard g = new CohostGuard(!test && mode == 1 && RunMode.policy(ex) == null, test ? new ArrayList<>() : accel);
+    guard = g;
+    if (!g.accel.isEmpty()) store.prefs().edit().putString(ACCEL_BOOT, CohostGuard.join(g.accel)).apply();
+    ui.postDelayed(() -> {
+      if (vm == p && guard == g && !stopping && !shuttingDown) guardAct(c, g, g.slow());
+    }, CohostGuard.SLOW_MS);
+  }
+
+  private void guardLine(VmConfig c, String line) {
+    CohostGuard g = guard;
+    if (g != null) guardAct(c, g, g.line(line, stopping || shuttingDown || rebootReqAt != 0));
+  }
+
+  private void guardEnded(VmConfig c, boolean asked) {
+    CohostGuard g = guard;
+    guard = null;
+    if (g == null) return;
+    guardAct(c, g, g.ended(asked, STAGES[stage][1]));
+    if (!g.accel.isEmpty()) store.prefs().edit().remove(ACCEL_BOOT).apply();
+  }
+
+  private void guardAct(VmConfig c, CohostGuard g, int act) {
+    if (act == CohostGuard.NONE) return;
+    if (act == CohostGuard.ACCEL_OFF) {
+      accelOff();
+      store.prefs().edit().remove(ACCEL_BOOT).apply();
+      guardSay(c, CohostGuard.accelText(c.name, g.why(), g.accel));
+      return;
+    }
+    int was = store.prefs().getInt(FAILS_KEY + c.id, 0), now = CohostGuard.nextFails(was, act);
+    if (now != was) store.prefs().edit().putInt(FAILS_KEY + c.id, now).apply();
+    if (act == CohostGuard.MODE_FAIL) guardSay(c, CohostGuard.failText(c.name, g.why(), now));
+  }
+
   private void checkStage(VmConfig c, String line, double sec) {
+    guardLine(c, line);
     ksuSafe.line(line);
     if (!ksuGreeted && line.contains("KernelSU: welcome to KernelSU version")) {
       ksuGreeted = true;
@@ -1825,6 +1954,11 @@ public final class VmEngine {
           send(PROBE_URLS_CMD);
           bootedAfter = (int) sec;
           bootDoneAt = SystemClock.elapsedRealtime();
+          CohostGuard g = guard;
+          if (g != null) {
+            guardAct(c, g, g.booted());
+            if (!g.accel.isEmpty()) store.prefs().edit().remove(ACCEL_BOOT).apply();
+          }
           c.bootSec = (int) sec;
           c.save();
           setStatus("运行中", OK);
@@ -2212,6 +2346,170 @@ public final class VmEngine {
       checkLabel = null;
     }
     return started;
+  }
+
+  // ---- 同址逐项测试（CohostCheck）：每一步单独起一个内核进程，不走 start() / bootKernel() ----
+  // 所以它的输出不进 last.log 和界面上的日志，也碰不到 vm、stage、lastExit：开机步骤、「开机失败」、通知、自动诊断、开机摘要、
+  // 失败记录、上次开机用时、同址保护、重启逻辑一概不知道它。它占着 job，所以期间不能开机、不能动磁盘，前台服务照常有
+
+  /** 现在不能做同址逐项测试的原因；null = 可以 */
+  public String cannotCohostCheck(VmConfig c) {
+    if (vm != null) return "先把「" + (current != null ? current.name : "虚拟机") + "」关掉再测";
+    String why = cannotStart(c);
+    if (why != null) return why;
+    if (importingSys) return "正在导入系统，等导入完";
+    if (perfBusy || benchBusy || m1Busy || gpuBusy) return "别的测试还在跑，等它做完";
+    if (Boolean.FALSE.equals(HostFacts.phantomLimitOff())) return "要先在系统「开发者选项」里停用子进程限制，不然测到一半会被系统杀掉";
+    return null;
+  }
+
+  /** 这台上次的结果；没测过返回 null。要读文件，别在界面线程的重组里反复调 */
+  static CohostCheck.Report cohostCheckReport(VmConfig c) {
+    CohostCheck.Report r = CohostCheck.Report.load(new File(c.logs(), CohostCheck.FILE));
+    VmEngine e;
+    synchronized (VmEngine.class) {
+      e = inst;
+    }
+    if (r == null) return null;
+    r.old = e != null && e.cohostOld(r);
+    return r.settled(e != null && e.cohostBusy);
+  }
+
+  /** 测完以后装过别的版本，或者同一个版本重装过：里面的内核可能换了 */
+  private boolean cohostOld(CohostCheck.Report r) {
+    try {
+      android.content.pm.PackageInfo p = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+      return !r.app.equals(p.versionName) || r.time < p.lastUpdateTime;
+    } catch (Exception e) {
+      return false;
+    }
+  }
+
+  /** 每一步的完整控制台输出存在这（下一次测试覆盖） */
+  static File cohostCheckLog(VmConfig c, int step) {
+    return new File(c.logs(), "cohostcheck-" + (step + 1) + ".log");
+  }
+
+  /** 开始；没开始返回 false，已经弹过提示 */
+  public boolean cohostCheckRun(VmConfig c) {
+    String why = cannotCohostCheck(c);
+    if (why != null) {
+      toast(why);
+      return false;
+    }
+    synchronized (this) {
+      if (cohostBusy) return false;
+      cohostSeq = 0;
+      cohostBusy = true;
+    }
+    cohostLabel = "准备中";
+    File rd = new File(ctx.getFilesDir(), "cohostcheck-ramdisk.img");
+    int cpus = Math.max(1, Math.min(c.cpus, VmStore.KERNEL_MAX_CPUS));
+    long mem = store.memMb(c);
+    boolean started = runJob(CohostCheck.TITLE, true, () -> {
+      CohostCheck.Report r;
+      try {
+        // init_boot 读不出来（这台还没开过机）时它自己用原厂的，不会在这台的目录里新建东西
+        BootLoader.prepareInitrd(ctx, c.dir, rd);
+        for (int i = 0; i < CohostCheck.STEPS.size(); i++) cohostCheckLog(c, i).delete();  // 上一轮的，别当成这一轮的
+        r = new CohostCheck(cohostHost(c, rd, cpus, mem)).run(new CohostCheck.Report(System.currentTimeMillis(), appVersion(), cpus + " 核 " + mem + " MB"));
+      } finally {
+        rd.delete();
+        cohostBusy = false;
+        cohostLabel = null;
+      }
+      if (r.end.equals(CohostCheck.Report.CANCEL)) throw new GuestShell.Cancelled();
+      toast(CohostCheck.TITLE + "做完了：" + r.summary());
+      VmService.notifyDone(ctx, CohostCheck.TITLE + "做完了", r.summary());
+    }, null, null);
+    if (!started) {
+      cohostBusy = false;
+      cohostLabel = null;
+    }
+    return started;
+  }
+
+  /** 公共参数和正式开机一样，只是没有磁盘、画面、网络、声音；也不带用户写的附加内核参数，免得比出来的不是这一项 */
+  private List<String> cohostCheckCmd(CohostCheck.Step s, File rd, int cpus, long mem) {
+    String lib = ctx.getApplicationInfo().nativeLibraryDir;
+    List<String> cmd = new ArrayList<>(Arrays.asList(
+        new File(lib, "libumlandroid.so").getPath(), "mem=" + mem + "M", "ncpus=" + cpus, "initrd=" + rd.getPath(), "reboot_exit",
+        "printk.devkmsg=on", "con=null", "con0=fd:0,fd:1", "seccomp=on", "cohost_watchdog=30"));
+    File stub = new File(lib, "libstubexe.so");
+    if (stub.isFile() && !Arrays.asList(extraArgs().split("\\s+")).contains("stub_exe=memfd")) cmd.add("stub_exe=" + stub.getPath());
+    cmd.addAll(s.cmdline());
+    return cmd;
+  }
+
+  private CohostCheck.Host cohostHost(VmConfig c, File rd, int cpus, long mem) {
+    return new CohostCheck.Host() {
+      private Writer out;
+      private int outStep = -1;
+
+      @Override
+      public Process start(CohostCheck.Step s) throws IOException {
+        List<String> cmd = cohostCheckCmd(s, rd, cpus, mem);
+        int i = CohostCheck.STEPS.indexOf(s);
+        open(i);
+        line(i, s, "启动：" + TextUtils.join(" ", cmd.subList(1, cmd.size())));
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectErrorStream(true);
+        pb.environment().put("TMPDIR", ctx.getCacheDir().getPath());
+        return startNice(pb);
+      }
+
+      private synchronized void open(int i) {
+        try {
+          if (out != null) out.close();
+        } catch (IOException ignored) {
+        }
+        outStep = i;
+        try {
+          out = new OutputStreamWriter(new FileOutputStream(cohostCheckLog(c, i)), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+          out = null;  // 存不了完整日志不耽误测
+        }
+      }
+
+      @Override
+      public void kill(Process p, boolean hard) {
+        if (!hard) p.destroy();
+        else if (Build.VERSION.SDK_INT >= 26) p.destroyForcibly();
+        else if (pidOf(p) > 0) android.os.Process.killProcess(pidOf(p));
+      }
+
+      @Override
+      public void progress(int i, CohostCheck.Step s) throws IOException {
+        cohostLabel = "第 " + (i + 1) + " 步，共 " + CohostCheck.STEPS.size() + " 步：" + s.name;
+        jobStep(i, CohostCheck.STEPS.size());
+      }
+
+      @Override
+      public void save(CohostCheck.Report r) {
+        try {
+          r.save(new File(c.logs(), CohostCheck.FILE));
+        } catch (IOException ignored) {
+        }
+        cohostSeq++;
+        changed();
+      }
+
+      @Override
+      public synchronized void line(int i, CohostCheck.Step s, String line) {
+        if (out == null || i != outStep) return;  // 上一步被杀时拖后腿的行，别写进这一步
+        try {
+          out.write(line);
+          out.write('\n');
+          out.flush();  // App 或手机这时没了，最后几行才是要看的；一步只有几百行
+        } catch (IOException ignored) {
+        }
+      }
+
+      @Override
+      public long now() {
+        return SystemClock.elapsedRealtime();
+      }
+    };
   }
 
   private String appVersion() {
@@ -2872,7 +3170,7 @@ public final class VmEngine {
    * 之后「M0 基准」在虚拟机里测完，摘要里的 ==M0 对比== 就能给出 虚拟机/手机 的倍数；没测虚拟机时摘要里只有手机一列。和 perfRun 互斥（perfBusy）。
    */
   public boolean perfHostRun() {
-    if (perfBusy || ksuBusy || importing || sceneBusy || smoothBusy || checkBusy) {
+    if (cohostBusy || perfBusy || ksuBusy || importing || sceneBusy || smoothBusy || checkBusy) {
       toast("有别的操作在进行，等它结束");
       return false;
     }
@@ -3597,8 +3895,8 @@ public final class VmEngine {
 
   public void runBench(boolean uml) {
     if (benchBusy) return;
-    if (gpuBusy) {
-      toast("GPU 探路在跑，等它做完");
+    if (gpuBusy || cohostBusy) {
+      toast((gpuBusy ? "GPU 探路" : CohostCheck.TITLE) + "在跑，等它做完");
       return;
     }
     if (uml && vm != null) {
@@ -3703,8 +4001,8 @@ public final class VmEngine {
       return;
     }
     if (m1Busy) return;
-    if (gpuBusy) {
-      toast("GPU 探路在跑，等它做完");
+    if (gpuBusy || cohostBusy) {
+      toast((gpuBusy ? "GPU 探路" : CohostCheck.TITLE) + "在跑，等它做完");
       return;
     }
     m1Busy = true;
@@ -3796,8 +4094,8 @@ public final class VmEngine {
       return;
     }
     if (m1Busy) return;
-    if (gpuBusy) {
-      toast("GPU 探路在跑，等它做完");
+    if (gpuBusy || cohostBusy) {
+      toast((gpuBusy ? "GPU 探路" : CohostCheck.TITLE) + "在跑，等它做完");
       return;
     }
     m1Busy = true;

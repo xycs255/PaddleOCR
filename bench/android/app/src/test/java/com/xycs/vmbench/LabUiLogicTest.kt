@@ -222,7 +222,7 @@ class LabUiLogicTest {
   @Test fun developerScreenOrderUnchanged() {
     val t = src("ui/DeveloperScreen.kt")
     val keys = Regex("item\\(\"([a-z]+)\"\\)").findAll(t.substringAfter("fun DeveloperScreen()").substringBefore("/** 开机参数")).map { it.groupValues[1] }.toList()
-    assertEquals(listOf("remotelab", "boot", "warn", "gfx", "tests", "perf"), keys)
+    assertEquals(listOf("remotelab", "boot", "accel", "warn", "gfx", "tests", "perf"), keys)
   }
 
   @Test fun noPersistedSwitch() {

@@ -24,6 +24,7 @@ fun DeveloperScreen() {
   AppPage(header = { BackHeader("开发者选项") }) {
     item("remotelab") { Column(Modifier.fillMaxWidth()) { RemoteLabEntry() } }
     item("boot") { Column(Modifier.fillMaxWidth()) { LiveTick { rev; BootSection { rev++ } } } }
+    item("accel") { Column(Modifier.fillMaxWidth()) { LiveTick { rev; AccelSection { rev++ } } } }
     item("warn") { Box(Modifier.padding(top = 10.dp)) { PhantomLimitCallout() } }
     item("gfx") { Column(Modifier.fillMaxWidth()) { LiveTick { rev; GfxSection { rev++ } } } }
     item("tests") { Column(Modifier.fillMaxWidth()) { LiveTick { rev; TestSection() } } }
@@ -92,7 +93,8 @@ private fun BootSection(changed: () -> Unit) {
         p.edit().putBoolean("forkPin", on).apply()
         changed()
       })
-    ToggleRow("fork 实验：宿主 mmap 批量", "只在同址模式有效。把连续物理页合成一次宿主 mmap（um_tlb_batch=1，减少 fork / exec 时的宿主调用）。还没在手机上验证过，默认关；开了之后先看 M0 的对比和 /proc/umlstat 的 tlb_mmaps 再决定留不留",
+    ToggleRow("fork 实验：宿主 mmap 批量", "只在同址模式有效。把连续物理页合成一次宿主 mmap（um_tlb_batch=1，减少 fork / exec 时的宿主调用）。还没在手机上验证过，默认关；开了之后先看 M0 的对比和 /proc/umlstat 的 tlb_mmaps 再决定留不留" +
+      if (p.getBoolean(RunMode.ACCEL[1].pref, false)) "。「同址加速」里的「${RunMode.ACCEL[1].title}」已经带上它了" else "",
       p.getBoolean("tlbBatch", false), { on ->
         if (!on) {
           p.edit().putBoolean("tlbBatch", false).apply()
@@ -114,6 +116,47 @@ private fun BootSection(changed: () -> Unit) {
       }
     })
   }
+}
+
+/** 同址加速：每项一个开关，全部打开 / 关掉，逐项测试的入口；上次被自动关掉的话，先说为什么 */
+@Composable
+private fun AccelSection(changed: () -> Unit) {
+  AppState.tick  // 开机出了问题时引擎会把开关写回关，界面要跟着关
+  val e = engine
+  val p = store.prefs()
+  val on = RunMode.ACCEL.count { p.getBoolean(it.pref, false) }
+  SectionLabel("同址加速", if (on > 0) "开了 $on 项" else null)
+  e.guardNote()?.let { n ->
+    Callout("${relTime(n.time)}：${n.text}", Tone.Warn, Ic.Warn, CalloutStyle.Box, action = "知道了" to {
+      e.clearGuardNote()
+      changed()
+    }, modifier = Modifier.padding(bottom = 8.dp))
+  }
+  ListGroup {
+    for (a in RunMode.ACCEL) {
+      ToggleRow(a.title, a.desc + "（" + a.args.joinToString(" ") + "）", p.getBoolean(a.pref, false), {
+        e.setAccel(it, listOf(a.pref))
+        changed()
+      })
+    }
+    val all = RunMode.ACCEL.map { it.pref }
+    ListRow(if (on < all.size) "全部打开" else "全部关掉", onClick = {
+      e.setAccel(on < all.size, all)
+      changed()
+    })
+    if (on in 1 until all.size) ListRow("全部关掉", onClick = {
+      e.setAccel(false, all)
+      changed()
+    })
+    val c = e.current ?: remember { store.list().maxByOrNull { it.lastRun } }
+    ListRow(CohostCheck.TITLE, if (e.cohostBusy) "测着……" + (e.cohostLabel ?: "") else if (c == null) "先建一台虚拟手机" else "点一次，每项单独开一次很短的虚拟机，看对不对、快多少；不动这台的数据",
+      enabled = c != null, chevron = true, divider = false, onClick = { if (c != null) AppState.go(Route.CohostCheck(c.id)) })
+  }
+  T(
+    (if (RunMode.finalPolicy(if (e.runMode() == 1) RunMode.COHOST_ARGS else emptyList(), e.extraArgs().split(" ")) != "all") "现在不是同址模式，开了也不起作用。" else "") +
+      "要配合同址模式用，下次开机生效。都还没在手机上验证过，先跑一遍逐项测试再开。带着加速开机出了问题，会自动全部关掉。",
+    12, LocalPal.current.text3, lineHeight = 18, modifier = Modifier.padding(start = Dim.TextGutter, end = Dim.TextGutter, top = 8.dp),
+  )
 }
 
 /** 图形：渲染方式、画面里的测流畅度按钮、自动滑动、atrace */
