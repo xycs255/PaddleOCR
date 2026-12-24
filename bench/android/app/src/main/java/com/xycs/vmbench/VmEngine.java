@@ -1424,6 +1424,7 @@ public final class VmEngine {
     Process net = null;
     if (c.net) net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock, c.adbForward);
     else post("网络：这台关了网络");
+    NetDns dns = net != null ? NetDns.start(ctx, net) : null;
     try {
       // 「bootloader」：每次开机从 init_boot 取 ramdisk，拼上 APK 里的 vinit 交给内核。
       // 安卓里重启（比如 KernelSU 刷完要重启）时内核退出码 99（内核参数 reboot_exit），重新取一遍再开机
@@ -1458,6 +1459,7 @@ public final class VmEngine {
       }
     } finally {
       VmSound.vmStopped();
+      if (dns != null) dns.stop();
       if (net != null) net.destroy();
     }
   }
@@ -1492,6 +1494,13 @@ public final class VmEngine {
     return l;
   }
 
+  /** 网络程序最近一次说的域名解析情况（它只在变了的时候说）；还没解析过是 null。给一键自检用 */
+  private volatile String netDnsState;
+  /** 在跑的网络程序；它退出了就是 null */
+  private volatile Process netProc;
+  /** 改上面两个时拿着：上一个网络程序的日志线程可能还没退出 */
+  private final Object netLock = new Object();
+
   /** 启动网络程序，等它建好 socket；没有或失败时返回 null（虚拟机照样启动，只是没网）。 */
   private Process startNet(File exe, File sock, boolean adb) {
     if (!exe.exists()) {
@@ -1503,6 +1512,10 @@ public final class VmEngine {
       ProcessBuilder pb = new ProcessBuilder(netCommand(exe, sock, adb));
       pb.redirectErrorStream(true);
       Process p = pb.start();
+      synchronized (netLock) {
+        netProc = p;
+        netDnsState = null;
+      }
       Thread t = new Thread(() -> {
         try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
           String line;
@@ -1512,9 +1525,18 @@ public final class VmEngine {
             String l = "vmnet: " + line;
             writeLog(l);
             post(l);
+            int dns = line.indexOf("DNS：");
+            if (dns >= 0 && !line.startsWith("手机网络", dns + 4)) {
+              synchronized (netLock) {
+                if (netProc == p) netDnsState = line.substring(dns + 4);
+              }
+            }
             if (line.contains("端口转发失败")) toast("adb 连接没开成：多半是手机的端口 " + ADB_PORT + " 被别的 App 占着。虚拟机照常上网");
           }
         } catch (IOException ignored) {
+        }
+        synchronized (netLock) {
+          if (netProc == p) netProc = null;
         }
       }, "vmnet-log");
       t.setDaemon(true);
@@ -2643,6 +2665,36 @@ public final class VmEngine {
       @Override
       public boolean net() {
         return c.net;
+      }
+
+      @Override
+      public String netDetail(String name) throws IOException {
+        // 手机的解析器可能卡几十秒又打断不了：放在别的线程里，这边最多等 6 秒，一直能取消
+        String[] phone = {null};
+        java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        Thread t = new Thread(() -> {
+          long t0 = System.nanoTime();
+          boolean ok = true;
+          try {
+            java.net.InetAddress.getAllByName(name);
+          } catch (IOException | RuntimeException e) {
+            ok = false;
+          }
+          phone[0] = "手机上的 App 自己" + (ok ? "能解析" : "也解析不了") + "（" + (System.nanoTime() - t0) / 1_000_000 + " 毫秒）"
+              + (ok ? "" : "，检查手机的网络");
+          done.countDown();
+        }, "check-dns");
+        t.setDaemon(true);
+        t.start();
+        try {
+          for (int i = 0; i < 30 && !done.await(200, java.util.concurrent.TimeUnit.MILLISECONDS); i++) step(-1, 0, null);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IOException("被打断", e);
+        }
+        String s = netDnsState;
+        return (done.getCount() == 0 ? phone[0] : "手机上的 App 自己 6 秒也没解析出来，检查手机的网络") + "；网络程序"
+            + (netProc == null ? "没在运行" : s == null ? "还没说过解析的结果" : "最近一次说：" + s);
       }
 
       @Override

@@ -536,11 +536,36 @@ static void test_bpf_skip(void) {
     unlink(CMDLINE_PATH);
 }
 
+// 媒体解析服务的沙箱（allow_extractor_memfd）：目录里原有的文件要原样在，多出一份追加策略；vendor 自带时接在后面；没有目录不停机
+static void test_extractor_policy(void) {
+    static const char D[] = NEWROOT "/vendor/etc/seccomp_policy", ADD[] = "memfd_create: 1\nftruncate: 1\nfcntl: 1\n";
+    static char a[64 * 1024], b[64 * 1024];
+    char p[256], c2[256];
+    puts("== media.extractor 的沙箱");
+    snprintf(p, sizeof p, "%s/mediaextractor.policy", D);
+    snprintf(c2, sizeof c2, "%s/android.hardware.media.c2@1.2-default-seccomp_policy", D);
+    ssize_t n = slurp(c2, a, sizeof a);
+    CHECK(n > 0 && access(p, F_OK) < 0, "起点：真实的 vendor 里只有 c2 的策略（%zd 字节）", n);
+    allow_extractor_memfd();
+    CHECK(slurp(c2, b, sizeof b) == n && !memcmp(a, b, n), "c2 的策略原样还在");
+    struct stat st;
+    CHECK(slurp(p, b, sizeof b) > 0 && strstr(b, ADD) && !stat(p, &st) && (st.st_mode & 0777) == 0644, "多了一份，别的用户读得到");
+    CHECK(!umount2(D, MNT_DETACH) && access(p, F_OK) < 0, "镜像本身没改");
+    CHECK(!write_policy(p, "ioctl: 1", 8), "造一份 vendor 自带的（末尾没有换行）");
+    allow_extractor_memfd();
+    CHECK(slurp(p, b, sizeof b) > 0 && !strncmp(b, "ioctl: 1\n", 9) && strstr(b, ADD), "接在自带的后面");
+    umount2(D, MNT_DETACH);
+    CHECK(!rename(D, NEWROOT "/vendor/etc/seccomp_gone"), "把目录挪开");
+    allow_extractor_memfd();
+    CHECK(access(D, F_OK) < 0, "没有这个目录：不停机，也不新建");
+    CHECK(!rename(NEWROOT "/vendor/etc/seccomp_gone", D) && !unlink(p), "放回原样，同一个目录能再跑一遍");
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) { fprintf(stderr, "用法：%s <输入目录> <输出目录> [假 NEWROOT]\n", argv[0]); return 2; }
     test_manifest(argv[1], argv[2]);
     test_matrix(argv[1], argv[2]);
-    if (argc == 4) { test_glue(); test_usb(argv[2]); test_camera(argv[2]); test_bpf_skip(); }
+    if (argc == 4) { test_glue(); test_usb(argv[2]); test_camera(argv[2]); test_bpf_skip(); test_extractor_policy(); }
     printf(fails ? "\n失败 %d 项\n" : "\n全部通过\n", fails);
     return fails ? 1 : 0;
 }

@@ -3,7 +3,7 @@
 # 用 NDK 编成安卓 arm64 可执行文件（cgo：域名解析走手机系统的解析器）→ ../.work/vmnet
 # build.sh linux：编成 Linux arm64 静态程序（不用 cgo，Go 自己的解析器）→ ../.work/vmnet-linux，
 # 云端测试的外层系统里用（qemu-test.sh NIC=1，R3）
-# build.sh test：在本机跑 args_test.go（参数）和 forward_test.go（转发真的通：假客户机，不启动虚拟机）
+# build.sh test：在本机跑 args_test.go（参数）、dns_patch_test.go（域名的两条路）和 forward_test.go（转发真的通：假客户机，不启动虚拟机）
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$HERE/../.work/net/gvisor-tap-vsock"
@@ -21,11 +21,17 @@ mkdir -p "$SRC/cmd/vmnet"
 cp "$HERE/main.go" "$HERE/args.go" "$HERE/framelog.go" "$SRC/cmd/vmnet/"
 cp "$HERE/stats_patch.go" "$SRC/pkg/virtualnetwork/vmnet_stats.go"
 cp "$HERE/forward_patch.go" "$SRC/pkg/virtualnetwork/vmnet_forward.go"
+cp "$HERE/dns_patch.go" "$SRC/pkg/services/dns/vmnet_dns.go"
 cd "$SRC"
+# 上游的 DNS 服务只问系统解析器：换成 dns_patch.go 里两条路的那个（改不到就停，免得悄悄退回去）
+git checkout -q -- pkg/services/dns/dns.go
+sed -i 's/return NewWithUpstreamResolver(udpConn, tcpLn, zones, upstream)$/return NewWithUpstreamResolver(udpConn, tcpLn, zones, newVmResolver(upstream))/' pkg/services/dns/dns.go
+[ "$(grep -c 'newVmResolver(upstream)' pkg/services/dns/dns.go)" = 1 ] || { echo "dns.go 和预期的不一样，没接上 dns_patch.go" >&2; exit 1; }
 if [ "${1:-}" = test ]; then
   cp "$HERE/args_test.go" "$SRC/cmd/vmnet/"
   cp "$HERE/forward_test.go" "$SRC/pkg/virtualnetwork/vmnet_forward_test.go"
-  GOTOOLCHAIN=auto go test -mod=vendor -count=1 -v -run 'TestVmnet' ./cmd/vmnet ./pkg/virtualnetwork
+  cp "$HERE/dns_patch_test.go" "$SRC/pkg/services/dns/vmnet_dns_test.go"
+  GOTOOLCHAIN=auto go test -mod=vendor -race -count=1 -v -run 'TestVmnet' ./cmd/vmnet ./pkg/virtualnetwork ./pkg/services/dns
   exit 0
 fi
 # go.mod 要求较新的 Go，GOTOOLCHAIN=auto 时会自动下载

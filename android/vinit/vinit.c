@@ -24,6 +24,7 @@
 // 出错时打印原因并停住，不让内核 panic 刷掉日志。
 
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -583,6 +584,59 @@ static void cover_file(const char *path, const char *copy, const char *content) 
     if (cover_file_try(path, copy, content) < 0) die("盖住 %s", path);
 }
 
+static int write_policy(const char *path, const char *data, size_t n) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return -1;
+    int bad = write(fd, data, n) != (ssize_t)n;
+    fchmod(fd, 0644);  // 媒体服务不是 root，要读得到
+    close(fd);
+    return bad ? -1 : 0;
+}
+
+// ---- 媒体解析服务的沙箱 ----
+// media.extractor 用 minijail 限制自己能用的系统调用，策略是照着 /dev/ashmem 写的。我们没有 ashmem，共享内存改走 memfd
+// （sys.use_memfd=true），它第一次建共享内存（MemoryHeapBase → ashmem_create_region）就因为 memfd_create 被 SIGSYS 杀掉：
+// v130 主力机一次开机崩了 4 次，媒体文件的时长、缩略图都读不出来。
+// 它除了自带的策略还会读 /vendor/etc/seccomp_policy/mediaextractor.policy（厂商追加用），镜像里没有这个文件。
+// 目录在只读镜像里不能新建文件，所以把整个目录拷到 tmpfs、加上这一份，再绑定回去。
+// 别的媒体沙箱（mediaswcodec、vendor 的 c2）自带的策略已经放行 memfd_create 和 ftruncate。
+// 补不上只是媒体解析照旧崩，不停机。
+static void allow_extractor_memfd(void) {
+    static const char DIR_[] = "/vendor/etc/seccomp_policy", NAME[] = "mediaextractor.policy";
+    static const char MORE[] = "# vinit: shared memory is memfd here, there is no /dev/ashmem\n"
+        "memfd_create: 1\nftruncate: 1\nfcntl: 1\n";
+    const char *from = NEWROOT "/vendor/etc/seccomp_policy", *to = NEWROOT "/debug_ramdisk/seccomp_policy";
+    static char buf[64 * 1024];
+    char a[512], b[512];
+    DIR *d = opendir(from);
+    if (!d) { say("没有 %s，media.extractor 的沙箱没法放行 memfd", DIR_); return; }
+    if (mkdir(to, 0755) < 0 && errno != EEXIST) { say("建 %s 失败（errno %d）", to, errno); closedir(d); return; }
+    chmod(to, 0755);
+    int bad = 0, seen = 0;
+    for (struct dirent *e; !bad && (e = readdir(d));) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        snprintf(a, sizeof a, "%s/%s", from, e->d_name);
+        snprintf(b, sizeof b, "%s/%s", to, e->d_name);
+        ssize_t n = slurp(a, buf, sizeof buf - sizeof MORE - 2);
+        if (n < 0) { bad = 1; break; }
+        if (!strcmp(e->d_name, NAME)) {  // 别家的 vendor 自己带了一份：接在后面
+            seen = 1;
+            if (n && buf[n - 1] != '\n') buf[n++] = '\n';
+            memcpy(buf + n, MORE, sizeof MORE - 1);
+            n += sizeof MORE - 1;
+        }
+        bad = write_policy(b, buf, n) < 0;
+    }
+    closedir(d);
+    if (!bad && !seen) {
+        snprintf(b, sizeof b, "%s/%s", to, NAME);
+        bad = write_policy(b, MORE, sizeof MORE - 1) < 0;
+    }
+    if (bad) { say("拷 %s 失败（errno %d），media.extractor 的沙箱没改", DIR_, errno); return; }
+    if (mount(to, from, NULL, MS_BIND, NULL) < 0) { say("绑定 %s 失败（errno %d）", DIR_, errno); return; }
+    say("media.extractor 的沙箱放行 memfd_create、ftruncate、fcntl（%s）", seen ? "接在 vendor 自带的后面" : "新加一份");
+}
+
 // ---- USB 服务 ----
 // 现象：设置（com.android.settings）每次启动都崩：SettingsLib Utils.containsIncompatibleChargers 里
 // context.getSystemService(UsbManager.class) 是 null（getPorts() 对 null 调用）。
@@ -832,6 +886,7 @@ int main(void) {
     // 不用 memfd 就得有 /dev/ashmem，主线内核没有，system_server 起传感器服务时 FMQ 建不出来直接崩
     replace_in_rc("/system/etc/init/hw/init.rc", "init.rc", "setprop sys.use_memfd false",
                   "setprop sys.use_memfd true");
+    allow_extractor_memfd();
     // GSI 应急（默认关）：vm.bpf_skip=1 时不跑 bpfloader，见 bpf_skip_on 上面的说明
     bpf_skip_rc();
     // 控制台 shell（App 里的输入框、自动诊断都靠它）：init.rc 只在 ro.debuggable=1 时启动。

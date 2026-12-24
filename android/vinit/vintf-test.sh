@@ -32,6 +32,8 @@ cp "$T/real/cm.7.xml" "$R/system/etc/vintf/compatibility_matrix.7.xml"
 cp "$T/real/vendor-manifest.xml" "$R/vendor/etc/vintf/manifest.xml"
 cp "$T/real/bluetooth_le.xml" "$R/vendor/etc/permissions/android.hardware.bluetooth_le.xml"
 cp "$T/real/permissions/"*camera*.xml "$R/vendor/etc/permissions/"
+mkdir -p "$R/vendor/etc/seccomp_policy"
+debugfs -R "dump /etc/seccomp_policy/android.hardware.media.c2@1.2-default-seccomp_policy $R/vendor/etc/seccomp_policy/android.hardware.media.c2@1.2-default-seccomp_policy" "$IMG/vendor.img" 2>/dev/null
 # -Wno-return-type：vinit.c 的 main（这里改名成 vinit_main）末尾靠 die() 永不返回收尾，改名后 gcc 不再豁免它
 gcc -Wall -Wextra -Werror -Wno-return-type -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
     -DNEWROOT='"/mnt"' -o "$T/vintf-test" "$HERE/vintf-test.c"

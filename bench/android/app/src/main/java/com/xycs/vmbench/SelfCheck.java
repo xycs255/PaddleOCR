@@ -81,6 +81,9 @@ final class SelfCheck {
 
     boolean net();
 
+    /** 域名解析不了时多说两句：手机自己能不能解析 name，网络程序那边是什么情况。最多等几秒，能取消 */
+    String netDetail(String name) throws IOException;
+
     /** 虚拟机的磁盘所在的目录 */
     File disk();
 
@@ -477,7 +480,7 @@ final class SelfCheck {
       boolean asleep = r.outText().contains("Asleep") || r.outText().contains("Dozing");
       int[] s = pixels(t.file("f0"));
       String size = s[0] + "×" + s[1];
-      if (s[2] > 1) return item(OK, size + "，画面正常（抽样有 " + (s[2] >= MANY ? "很多" : s[2] + "") + " 种颜色）");
+      if (s[2] > 1) return item(OK, size + "，画面正常（抽样有 " + (s[2] >= MANY ? "很多" : s[2] + " ") + "种颜色）");
       return asleep ? item(WARN, size + "，虚拟机的屏幕是关着的：点亮后再测一次") : item(FAIL, size + "，整个画面只有一种颜色（黑屏？）");
     }
   }
@@ -623,15 +626,17 @@ final class SelfCheck {
         + "cat j.jar >$J && chmod 444 $J || exit 1\ncd /\nCLASSPATH=$J timeout 30 app_process /system/bin --nice-name=vmtone com.xycs.vmclip.Tone\nexit $?");
   }
 
+  private static final String NET_HOST = "connectivitycheck.gstatic.cn";
+
   /** 和安卓自己的联网检测连同一个地址 */
   private Item net() throws IOException {
     if (!h.net()) return item(SKIP, "这台没开网络");
-    String o = sh("H=connectivitycheck.gstatic.cn\necho ip=$(ping -c 1 -W 3 $H 2>/dev/null | sed -n '1s/^[^(]*(\\([^)]*\\)).*/\\1/p')\n"
+    String o = sh("H=" + NET_HOST + "\necho ip=$(ping -c 1 -W 3 $H 2>/dev/null | sed -n '1s/^[^(]*(\\([^)]*\\)).*/\\1/p')\n"
         + "echo http=$(printf 'GET /generate_204 HTTP/1.1\\r\\nHost: %s\\r\\nConnection: close\\r\\n\\r\\n' $H | timeout 10 sh -c \"exec nc -w 8 $H 80\" 2>/dev/null | head -n 1)\n"
         + "echo ok=$(dumpsys connectivity 2>/dev/null | grep 'NetworkAgentInfo{' | grep -cE '(IS_|[&: ])VALIDATED')\nexit 0", 60_000, "查不了网络");
     boolean http = val(o, "http").startsWith("HTTP/"), ip = !val(o, "ip").isEmpty(), valid = num(val(o, "ok"), 0) > 0;
     if (http) return item(valid ? OK : WARN, "连得上外网" + (valid ? "，安卓也认为网络正常" : "，但安卓还没把网络标成可用（刚开机要等一会儿）"));
-    return item(FAIL, ip ? "域名能解析，但连不上外网" : "域名解析不了（手机现在有网吗？）");
+    return item(FAIL, ip ? "域名能解析，但连不上外网" : "域名解析不了；" + h.netDetail(NET_HOST));
   }
 
   private Item rotate() throws IOException {

@@ -84,6 +84,7 @@ public class SelfCheckTest {
     }
 
     @Override public boolean net() { return net; }
+    @Override public String netDetail(String name) { return "手机：" + name; }
     @Override public File disk() { return disk; }
     @Override public long now() { return System.currentTimeMillis(); }
 
@@ -234,7 +235,7 @@ public class SelfCheckTest {
     k.fake("dumpsys", String.format(dumpsys, " NetworkAgentInfo{ Score(Policies : EVER_VALIDATED&IS_VALIDATED) }"));
     k.fake("nc", "exit 1");
     k.fake("ping", "echo 'ping: unknown host' >&2; exit 1");
-    only(check().run("127"), "net", SelfCheck.FAIL, "域名解析不了");
+    only(check().run("127"), "net", SelfCheck.FAIL, "域名解析不了；手机：connectivitycheck.gstatic.cn");
     h.net = false;
     only(check().run("127"), "net", SelfCheck.SKIP, "没开网络");
   }

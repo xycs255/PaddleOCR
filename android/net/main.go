@@ -4,22 +4,26 @@
 //
 // 虚拟网段（和 gvproxy 的默认一样）：
 //
-//	192.168.127.1    网关，也是 DHCP 和 DNS 服务器（DNS 查询交给手机的系统解析器）
+//	192.168.127.1    网关，也是 DHCP 和 DNS 服务器（DNS 先问手机的系统解析器，不行再问手机网络的 DNS 服务器，见 dns_patch.go）
 //	192.168.127.2    虚拟机（DHCP 按 MAC 5a:94:ef:e4:0c:ee 固定分配）
 //	192.168.127.254  转到手机本机的 127.0.0.1
 //
 // 用法：libvmnet.so <socket 路径> [-L [udp:]127.0.0.1:15555=192.168.127.2:5555]…（-L 可以写多条：
-// 手机本机的端口转进虚拟机，只能监听本机地址；开不了的只记日志，不影响上网）。标准输入关闭（App 退出或停止虚拟机）时自己退出。
+// 手机本机的端口转进虚拟机，只能监听本机地址；开不了的只记日志，不影响上网）。标准输入每行一条命令，现在只有
+// 「dns 地址,地址…」：手机当前网络的 DNS 服务器（「-」= 没有网络，「private」= 指定了私人 DNS）。标准输入关闭（App 退出或停止虚拟机）时自己退出。
 package main
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"strings"
 	"time"
 
+	"github.com/containers/gvisor-tap-vsock/pkg/services/dns"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
 	log "github.com/sirupsen/logrus"
@@ -39,6 +43,17 @@ func main() {
 		log.Errorf("vmnet 退出：%v", err)
 		os.Exit(1)
 	}
+}
+
+// readCommands 读到标准输入关闭为止；不认识的行跳过
+func readCommands(in io.Reader) {
+	sc := bufio.NewScanner(in)
+	for sc.Scan() {
+		if l, ok := strings.CutPrefix(sc.Text(), "dns "); ok {
+			log.Infof("DNS：手机网络的 DNS 服务器：%s", dns.VmnetSetNetwork(l))
+		}
+	}
+	_, _ = io.Copy(io.Discard, in) // 一行太长时 Scanner 会提前停
 }
 
 func run(path string, forwards []forward) error {
@@ -72,7 +87,7 @@ func run(path string, forwards []forward) error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		_, _ = io.Copy(io.Discard, os.Stdin)
+		readCommands(os.Stdin)
 		cancel()
 		_ = ln.Close()
 	}()
