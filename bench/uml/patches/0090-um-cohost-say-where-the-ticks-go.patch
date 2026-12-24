@@ -1,0 +1,2069 @@
+Subject: [PATCH] um: cohost: say where the ticks go
+
+A boot on a phone that crawls has all CPUs busy with few system calls and
+few switches, and its log does not say with what. No profiler runs there.
+So the kernel now keeps a profile of its own, and the watchdog prints it
+after the heartbeat, at 20, 30, 45 and 60 seconds and then every minute, as
+at most 8 lines "cohost: profile ...". The heartbeat line is as it was.
+/proc/cohost has the totals, the running interval and the last report.
+
+ - Every timer signal is counted by what it hit: idle, the kernel process,
+   a borrower in kernel code, a borrower in guest code, or a CPU on its way
+   to another thread; and by process, kernel function and guest page. That
+   is done in the signal's handler, not where the tick is handled: with
+   interrupts off this is later and somewhere else.
+ - A wait swallows ticks. For the time interrupts stayed off after a tick,
+   and for the time a tick came late, the missing samples are added where
+   it hit, both alike and at most a second's for one wait: "added", and
+   "cut" for what is above that.
+ - In libc, a spin lock function or a module the caller is named: "~" a
+   host system call, "^" other libc code, "!" a spin lock, "+mod" a module,
+   "@k" in the kernel process, ":init" is init text. "[irq_work]" are ticks
+   held back by an interrupt of guest code, so mostly its softirqs.
+ - "lost" says which table had no room: functions, guest pages, processes.
+ - The time CPUs slept and were on their way is measured with the clock: a
+   sample is a timer signal, and high resolution timers send some too.
+ - "cpu" is what the host says a process got, user+system. If that is much
+   less than its ticks, its threads wait in the host.
+ - Counters for user_ptl_lock() (time only if contended), syncs with the
+   PTEs walked and acted on, um_cohost_flush_user(), and extra rounds and
+   sleeps of do_op_one_page().
+
+The handler takes no lock, allocates nothing and writes only to arrays of
+its CPU in the kernel image. Guest pages get their names from a work item,
+which only tries the mmap lock. The callers of libc are found with
+process_vm_readv(), which a child tries first, in case the host's filter
+kills for it. cohost_profile=0 turns all but the counters off; the watchdog
+and /proc/cohost still show those, in stub mode as well.
+
+---
+
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+index 883f20e3d..ec0b24cd2 100644
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -73,6 +73,56 @@ DECLARE_PER_CPU_ALIGNED(struct cohost_hot, cohost_hot);
+ 		__sum += atomic_long_read(&per_cpu_ptr(&cohost_hot, __cpu)->f); \
+ 	__sum;								\
+ })
++
++/*
++ * kernel/cohost_prof.c: what the tick profile cannot see, or only where and
++ * not why. Counted in both modes, per CPU as cohost_hot. TICKS: of
++ * os_prof_clock().
++ */
++enum um_prof_counter {
++	/* user_ptl_lock() that found the lock taken: how often, rounds, time */
++	UM_PTL_WAITS, UM_PTL_ROUNDS, UM_PTL_TICKS,
++	/*
++	 * syncs of a user mm with a range to sync, and without; from then to
++	 * the end, the page table lock held and interrupts off; PTEs in the
++	 * page tables of the range, and those that needed something
++	 */
++	UM_SYNCS, UM_SYNCS_EMPTY, UM_SYNC_TICKS, UM_SYNC_WALKED, UM_SYNC_ACTED,
++	/*
++	 * um_cohost_flush_user() that dropped something: calls, pages of the
++	 * range, calls for a range of 1 GiB and more (not in pages: that is
++	 * all of an mm, flush_tlb_mm() at a fork), those that took a host
++	 * signal to another process, time of all
++	 */
++	UM_FLUSHES, UM_FLUSH_PAGES, UM_FLUSH_WIDE, UM_FLUSH_SHOOT, UM_FLUSH_TICKS,
++	/*
++	 * do_op_one_page(): pages that needed a second round (a fault, as a
++	 * rule), rounds after that, sleeps of a jiffy, pages given up on
++	 */
++	UM_UA_FAULTS, UM_UA_AGAIN, UM_UA_SLEEPS, UM_UA_FAILED,
++	UM_PROF_CNTS
++};
++/* the longest since the last report */
++enum { UM_PTL_MAX, UM_SYNC_MAX, UM_PROF_MAXES };
++struct um_prof_cnt {
++	atomic_long_t cnt[UM_PROF_CNTS];
++};
++DECLARE_PER_CPU_ALIGNED(struct um_prof_cnt, um_prof_cnt);
++extern atomic_long_t um_prof_max[UM_PROF_MAXES];
++
++static inline void um_prof_add(enum um_prof_counter i, long n)
++{
++	atomic_long_add(n, &raw_cpu_ptr(&um_prof_cnt)->cnt[i]);
++}
++
++static inline void um_prof_note_max(int i, long v)
++{
++	long old = atomic_long_read(&um_prof_max[i]);
++
++	while (v > old && !atomic_long_try_cmpxchg_relaxed(&um_prof_max[i], &old, v))
++		;
++}
++
+ extern atomic_t cohost_stat_execs, cohost_stat_sigs, cohost_stat_vforks,
+ 		cohost_stat_refaults;
+ extern atomic_t cohost_stat_children, cohost_stat_reaped, cohost_stat_lost,
+@@ -87,6 +137,8 @@ struct seq_file;
+ /* the counters as /proc/cohost shows them, each line led by prefix */
+ extern void cohost_stat_show(struct seq_file *m, const char *prefix);
+ extern void cohost_stat_reset_max(void);
++/* kernel/cohost_prof.c, for /proc/cohost */
++extern void cohost_prof_show(struct seq_file *m);
+ 
+ extern int cohost_map_range(struct mm_struct *mm, unsigned long start,
+ 			    unsigned long end, int replace, int *mapped);
+diff --git a/arch/um/include/shared/cohost_prof.h b/arch/um/include/shared/cohost_prof.h
+new file mode 100644
+index 000000000..35bbe851c
+--- /dev/null
++++ b/arch/um/include/shared/cohost_prof.h
+@@ -0,0 +1,44 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Co-hosted mode: the tick profile (kernel/cohost_prof.c), as the kernel and
++ * the host side (os-Linux/) see it. Plain types only: both include it.
++ */
++#ifndef __UM_COHOST_PROF_H
++#define __UM_COHOST_PROF_H
++
++/* where a timer signal found its CPU */
++enum {
++	PROF_IDLE,		/* in the idle sleep (or its poll) */
++	PROF_KERN,		/* in the kernel process, not idle */
++	PROF_BKERN,		/* in a borrower, in kernel code */
++	PROF_GUEST,		/* in a borrower, in guest code */
++	PROF_HAND,		/* due while the CPU went from one host thread to another */
++	PROF_CLASSES
++};
++
++extern int cohost_prof_on;
++/* kernel/cohost_prof.c; the first four run in signal handlers, in a switch, or with interrupts off */
++extern void cohost_prof_tick(int cpu, int where, unsigned long pc, unsigned long lr,
++			     unsigned long fp, int irqs_off, unsigned long long late_ns);
++extern void cohost_prof_replay(int cpu);
++extern void cohost_prof_idle(int cpu, int idle);
++extern void cohost_prof_hand(int cpu, unsigned long long ticks);
++extern void cohost_prof_start(void);
++/* on the watchdog's thread: close the interval; how many lines it made, and each */
++extern int cohost_prof_report(unsigned long secs);
++extern const char *cohost_prof_line(int i);
++
++/* os-Linux/cohost.c: the arm64 counter, without a syscall in any host process */
++extern unsigned long long os_prof_clock(void);
++extern unsigned long long os_prof_ns(unsigned long long ticks);
++/* two words of this process's memory, or 0 if they are not there; 0 always without the setup */
++extern int os_prof_peek_setup(void);
++extern int os_prof_peek(unsigned long addr, unsigned long v[2]);
++/* the lowest address of the libc linked into the kernel; it ends at end; end: none */
++extern unsigned long os_prof_libc(unsigned long start, unsigned long end);
++/* the function in which ticks hit that an interrupt of guest code has held back */
++extern unsigned long os_prof_irq_work(void);
++/* a host process's CPU time so far, in ms; 0 or -errno */
++extern int os_prof_cpu_time(int pid, unsigned long *user_ms, unsigned long *sys_ms);
++
++#endif
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index ee9bc13aa..17b143130 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -301,7 +301,7 @@ struct os_cohost_home {
+ 	int pid, tid;		/* borrowers: its host thread, for IPIs */
+ 	volatile int dead;	/* C2: a thread home whose task is gone */
+ 	unsigned long nsys;	/* its task's syscalls, for /proc/cohost */
+-	unsigned long long handed;	/* 0084: when the CPU came, counter ticks (cohost_park_us) */
++	unsigned long long handed;	/* 0084: when the CPU came, counter ticks (cohost_park_us, the profile) */
+ 	/*
+ 	 * 0053: a borrower's first home: its registry slot, and whom to name
+ 	 * if the borrower dies (copies: the task can be freed before its
+diff --git a/arch/um/kernel/Makefile b/arch/um/kernel/Makefile
+index 64ba0e7aa..90e4bf48d 100644
+--- a/arch/um/kernel/Makefile
++++ b/arch/um/kernel/Makefile
+@@ -18,7 +18,7 @@ obj-y = config.o exec.o exitcode.o irq.o ksyms.o mem.o \
+ 	physmem.o process.o ptrace.o reboot.o sigio.o \
+ 	signal.o sysrq.o time.o tlb.o trap.o \
+ 	um_arch.o umid.o kmsg_dump.o skas/
+-obj-y += cohost.o cohost_svc.o cohost_test.o load_file.o umlstat.o
++obj-y += cohost.o cohost_prof.o cohost_svc.o cohost_test.o load_file.o umlstat.o
+ obj-y += hostdev.o
+ 
+ obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 6598ced92..db04282c7 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -1649,6 +1649,7 @@ static int cohost_proc_show(struct seq_file *m, void *v)
+ 
+ 	seq_printf(m, "policy %s\n", cohost_policy_on ? cohost_policy_arg : "off");
+ 	cohost_stat_show(m, "");
++	cohost_prof_show(m);
+ 	/*
+ 	 * 0059: the entry stacks in use now, as "stacks" has it for those
+ 	 * freed: how many, the deepest and whose, and those whose canary is
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+new file mode 100644
+index 000000000..042c2df37
+--- /dev/null
++++ b/arch/um/kernel/cohost_prof.c
+@@ -0,0 +1,1187 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Co-hosted mode: where the CPU time goes, for a log from a phone, where no
++ * profiler runs. Three things, all in the "cohost: profile" lines that the
++ * watchdog (cohost_watchdog=<s>) prints after 20, 30, 45, 60 seconds and
++ * then every minute, and in /proc/cohost:
++ *
++ *  - every timer signal, by what it hit: the class (idle, kernel process,
++ *    borrower in kernel code, borrower in guest code, CPU on its way between
++ *    two host threads), the process, the kernel function or the guest page;
++ *  - by the clock: how long the CPUs slept, and were on their way;
++ *  - counters (struct um_prof_cnt) of what may hide in a host call or in a
++ *    wait: the page table lock, syncs, flushes, uaccess.
++ *
++ * On whenever there are borrowers; cohost_profile=0, or no borrowers, leaves
++ * the counters: the "waits" line.
++ *
++ * How to read it. A sample is a timer signal, not a slice of time: with
++ * high resolution timers a CPU gets one per tick (HZ) while it is busy, and
++ * one more per hrtimer, also when that ends an idle sleep. So compare the
++ * busy classes with each other, and take the idle time from the clock. And a
++ * CPU is busy to the guest while its host thread waits in the host, for a
++ * host CPU or in a host call: "cpu" is what the host says a process really
++ * got, "late" how long ticks had to wait for their thread.
++ *
++ * A wait swallows ticks: the next one is only set when the last is handled.
++ * That is so with interrupts off after a tick ("irqs_off"), and when a tick
++ * comes late, since its thread was in a host call that does not return, had
++ * the signal blocked, or did not run. Both are made up for alike, with a
++ * sample per TICK_NSEC of the wait where the tick hit, in all of the lines:
++ * "added" says how many of the samples are such. At most PROF_WAIT_MAX for one
++ * wait, as the clock goes on while the host has all of us frozen; "cut" is
++ * what that left out.
++ *
++ * "lost" are samples that had no room in a table: they are in the classes,
++ * but not in the kernel (fn), guest (page) or procs (proc) lines.
++ *
++ * Behind a kernel function: see HOW_*. "[irq_work]" is what an interrupt of
++ * guest code did, its softirqs above all: ticks are held back meanwhile.
++ *
++ * The recording side (cohost_prof_tick()) runs in the signal handler, with
++ * interrupts possibly off in what it hit, and with any lock held there: it
++ * takes none, and touches only this file's arrays and the current task, which
++ * every host process maps at all times. Nothing it needs is in vmalloc
++ * space: a fault there would be resolved under init_mm's page_table_lock.
++ * Each CPU writes to its own set, one signal at a time, so plain adds do.
++ */
++#include <linux/cpu.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/hash.h>
++#include <linux/init.h>
++#include <linux/jiffies.h>
++#include <linux/kallsyms.h>
++#include <linux/kernel.h>
++#include <linux/ktime.h>
++#include <linux/mm.h>
++#include <linux/mm_inline.h>
++#include <linux/moduleparam.h>
++#include <linux/percpu.h>
++#include <linux/sched.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/task.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/sort.h>
++#include <linux/spinlock.h>
++#include <linux/vmalloc.h>
++#include <linux/workqueue.h>
++#include <asm/cohost.h>
++#include <asm/pgtable.h>
++#include <asm/sections.h>
++#include <cohost_prof.h>
++#include <os.h>
++
++DEFINE_PER_CPU_ALIGNED(struct um_prof_cnt, um_prof_cnt);
++atomic_long_t um_prof_max[UM_PROF_MAXES];
++
++static int cohost_profile = 1;
++core_param(cohost_profile, cohost_profile, int, 0444);
++int cohost_prof_on;
++
++extern char __cpuidle_text_start[];		/* the linker script's */
++
++#define PROF_FNS	2048	/* 64-byte pieces of kernel text */
++#define PROF_PAGES	4096	/* pages of guest code */
++#define PROF_PROCS	256	/* processes */
++#define PROF_PROBES	16
++#define PROF_NAMES	512	/* names of guest mappings */
++#define PROF_NAME_LEN	28
++#define PROF_WAIT_MAX	HZ	/* samples to make up for one wait: 1 s */
++
++/* how the function in a sample is to be read; the low bits of prof_fn.key */
++enum {
++	HOW_IN,			/* the pc was in it */
++	HOW_HOST,		/* in a host system call it made: '~' */
++	HOW_LIBC,		/* in libc (memcpy(), say) or the vDSO, called from it: '^' */
++	HOW_LOCK,		/* in a spin lock function, called from it: '!' */
++	HOW_MOD,		/* in a module or BPF, called from it: '+mod' */
++	HOW_MASK = 7,
++	HOW_BORROWER = 8,	/* in a borrower; else in the kernel process: '@k' */
++	HOW_BITS = 4
++};
++
++struct prof_fn {
++	u32 key;		/* the first pc seen there, >> 2 from __binary_start, and how */
++	u32 n;
++};
++#define FN_BUCKET(key)	((key) >> (4 + HOW_BITS))
++
++struct prof_page {
++	int tgid;
++	u32 page, n;
++	u32 name, pgoff;	/* prof_names_fn(); name 0: not known yet */
++};
++
++struct prof_proc {
++	int tgid, host_pid;	/* tgid -1: the kernel process */
++	u32 kern, guest;	/* both 0: free */
++	char comm[TASK_COMM_LEN];
++};
++
++/* one CPU, one interval */
++struct prof_cpu {
++	u32 class[PROF_CLASSES];
++	u32 irqs_off;		/* interrupts were off there */
++	u32 off_max_us;		/* and for how long still, at most */
++	u64 off_ns;		/* and all together */
++	u32 late, late_max_us;	/* came 1 ms and more after they were due */
++	u64 late_ns;		/* all of them together */
++	u32 idles, hands, hands_slow;	/* slow: 200 us and more */
++	u64 idle_ticks, hand_ticks;	/* of os_prof_clock() */
++	u32 added, cut;		/* samples made up for waits, and too many to be */
++	u32 lost_fn, lost_page, lost_proc;	/* no room for it (the class has it) */
++	u32 unknown;		/* a kernel pc that leads to no kernel function */
++	struct prof_proc proc[PROF_PROCS];
++	struct prof_page page[PROF_PAGES];
++	struct prof_fn fn[PROF_FNS];
++} ____cacheline_aligned;
++
++/* the interval that runs, and the last one; in the image, like all that borrowers write */
++static struct prof_cpu prof_buf[2][NR_CPUS];
++static int prof_live;
++static unsigned long long prof_since;		/* when it began */
++static char prof_name[2][PROF_NAMES][PROF_NAME_LEN];
++static unsigned long long prof_idle_since[NR_CPUS];	/* 0: not idle */
++static u64 prof_total[PROF_CLASSES], prof_total_added;	/* of the intervals that are over */
++static unsigned long prof_libc;			/* libc's text, up to __cpuidle_text_start */
++
++/* the init text lies apart, and stays */
++static __always_inline bool prof_is_text(unsigned long pc)
++{
++	return __is_kernel_text(pc) || is_kernel_inittext(pc);
++}
++
++/* libc behind the pc returns through pointers that are signed where the CPU can do it */
++#define PAC_MASK	((1UL << 39) - 1)
++
++static __always_inline unsigned long prof_text(unsigned long pc)
++{
++	if (prof_is_text(pc))
++		return pc;
++	pc &= PAC_MASK;
++	return prof_is_text(pc) ? pc : 0;
++}
++
++static __always_inline bool prof_is_libc(unsigned long pc)
++{
++	return pc >= prof_libc && pc < (unsigned long) __cpuidle_text_start;
++}
++
++/* stopped behind a system call, or on it to do it again */
++static bool prof_in_syscall(unsigned long pc)
++{
++#ifdef __aarch64__
++	const u32 svc = 0xd4000001, *insn = (const u32 *) pc;
++
++	return insn[-1] == svc || insn[0] == svc;
++#else
++	return false;
++#endif
++}
++
++/*
++ * The kernel function to blame: the one the pc is in, or, when that is libc,
++ * a spin lock function or a module, the nearest caller that is none. The link
++ * register has it, or the frame records above do: libc has them as well.
++ * 0: not found.
++ */
++static unsigned long prof_site(unsigned long pc, unsigned long lr, unsigned long fp,
++			       u32 *how)
++{
++	unsigned long f[2];
++	int i;
++
++	if (!prof_is_text(pc)) {
++		/* else the host's vDSO */
++		*how = (pc >= MODULES_VADDR && pc < MODULES_END) ||
++		       is_vmalloc_addr((void *) pc) ? HOW_MOD : HOW_LIBC;
++	} else if (prof_is_libc(pc)) {
++		*how = prof_in_syscall(pc) ? HOW_HOST : HOW_LIBC;
++	} else if (in_lock_functions(pc)) {
++		*how = HOW_LOCK;
++	} else {
++		*how = HOW_IN;
++		return pc;
++	}
++	for (i = 0; ; i++) {
++		lr = prof_text(lr);
++		if (lr && !prof_is_libc(lr) && !in_lock_functions(lr))
++			return lr - 4;		/* the call, not what follows it */
++		if (i == 5 || !fp || (fp & 7) || !os_prof_peek(fp, f))
++			return 0;
++		lr = f[1];
++		fp = f[0] > fp ? f[0] : 0;
++	}
++}
++
++static void prof_add_fn(struct prof_cpu *c, unsigned long pc, u32 how, u32 times)
++{
++	u32 key = (u32) ((pc - (unsigned long) __binary_start) >> 2) << HOW_BITS | how;
++	u32 h = hash_32(FN_BUCKET(key), ilog2(PROF_FNS)), i;
++
++	for (i = 0; i < PROF_PROBES; i++) {
++		struct prof_fn *e = &c->fn[(h + i) % PROF_FNS];
++		u32 n = e->n;
++
++		if (!n)
++			WRITE_ONCE(e->key, key);
++		else if (FN_BUCKET(e->key ^ key) || ((e->key ^ key) & ((1 << HOW_BITS) - 1)))
++			continue;
++		smp_store_release(&e->n, n + times);
++		return;
++	}
++	c->lost_fn += times;
++}
++
++static void prof_add_page(struct prof_cpu *c, int tgid, unsigned long pc, u32 times)
++{
++	u32 page = pc >> PAGE_SHIFT, i;
++	u32 h = hash_32(page ^ (u32) tgid << 16, ilog2(PROF_PAGES));
++	struct prof_page *e, *old = NULL;
++
++	for (i = 0; i < PROF_PROBES; i++) {
++		e = &c->page[(h + i) % PROF_PAGES];
++		if (!e->n)
++			break;
++		if (e->page == page && e->tgid == tgid)
++			goto add;
++		/* one with a single sample may go, not always the same */
++		if (e->n == 1 && (!old || i <= c->lost_page % PROF_PROBES))
++			old = e;
++	}
++	if (i == PROF_PROBES) {
++		if (!old) {
++			c->lost_page += times;
++			return;
++		}
++		/* so that pages which get hot late still find room */
++		c->lost_page++;
++		e = old;
++		WRITE_ONCE(e->name, 0);
++		smp_wmb();
++		e->tgid = tgid;
++		WRITE_ONCE(e->page, page);
++		smp_store_release(&e->n, times);
++		return;
++	}
++	e->tgid = tgid;
++	e->page = page;
++add:
++	smp_store_release(&e->n, e->n + times);
++}
++
++static void prof_add_proc(struct prof_cpu *c, int tgid, bool guest, u32 times)
++{
++	u32 h = hash_32(tgid, ilog2(PROF_PROCS)), i;
++
++	for (i = 0; i < PROF_PROCS; i++) {
++		struct prof_proc *e = &c->proc[(h + i) % PROF_PROCS];
++
++		if (!(e->kern | e->guest))
++			e->tgid = tgid;
++		else if (e->tgid != tgid)
++			continue;
++		/*
++		 * Each time: an exec or a zygote's child has a new name. In
++		 * __switch_to() current is the next task, for a moment still
++		 * in the last one's host process.
++		 */
++		if (tgid >= 0 && current->tgid == tgid) {
++			memcpy(e->comm, current->group_leader->comm, sizeof(e->comm));
++			if (guest || current->thread.cohost_home == os_cohost_self())
++				e->host_pid = os_cohost_host_pid();
++		}
++		smp_wmb();
++		if (guest)
++			e->guest += times;
++		else
++			e->kern += times;
++		return;
++	}
++	c->lost_proc += times;
++}
++
++/* what a tick hit */
++struct prof_hit {
++	int where, tgid;
++	unsigned long pc;	/* PROF_GUEST: the guest's; else prof_site()'s */
++	u32 how;
++};
++
++static void prof_add(struct prof_cpu *c, const struct prof_hit *h, u32 times)
++{
++	c->class[h->where] += times;
++	prof_add_proc(c, h->tgid, h->where == PROF_GUEST, times);
++	if (h->where == PROF_GUEST)
++		prof_add_page(c, h->tgid, h->pc, times);
++	else if (h->pc)
++		prof_add_fn(c, h->pc, h->how, times);
++	else
++		c->unknown += times;
++}
++
++/* the samples that a wait of ns has swallowed there: see the top */
++static void prof_add_wait(struct prof_cpu *c, const struct prof_hit *h, u64 ns)
++{
++	u64 all = div_u64(ns, TICK_NSEC);
++	u32 times = min_t(u64, all, PROF_WAIT_MAX);
++
++	if (!times)
++		return;
++	c->added += times;
++	c->cut += min_t(u64, all - times, U32_MAX - c->cut);
++	prof_add(c, h, times);
++}
++
++/* a tick that found interrupts off, until it is handled */
++static struct prof_defer {
++	unsigned long long since;	/* 0: none */
++	struct prof_hit hit;
++} prof_defer[NR_CPUS];
++
++/* From os_prof_tick(), in the signal handler: see the top */
++void cohost_prof_tick(int cpu, int where, unsigned long pc, unsigned long lr,
++		      unsigned long fp, int irqs_off, unsigned long long late_ns)
++{
++	struct prof_hit h = { .where = where, .pc = pc };
++	struct prof_cpu *c;
++
++	if (unlikely((unsigned int) cpu >= NR_CPUS))
++		return;
++	c = &prof_buf[READ_ONCE(prof_live)][cpu];
++	prof_defer[cpu].since = 0;
++	/* its own thread, asleep; the idle task outside of that is work, a softirq mostly */
++	if (where == PROF_KERN && prof_idle_since[cpu])
++		where = PROF_IDLE;
++	if (where == PROF_IDLE || where == PROF_HAND) {
++		c->class[where]++;
++		return;
++	}
++	if (irqs_off)
++		c->irqs_off++;
++	c->late_ns += late_ns;
++	if (late_ns >= NSEC_PER_MSEC) {
++		u32 us = min_t(u64, late_ns / 1000, U32_MAX);
++
++		c->late++;
++		if (us > c->late_max_us)
++			c->late_max_us = us;
++	}
++	h.tgid = where == PROF_KERN ? -1 : current->tgid;
++	if (where != PROF_GUEST) {
++		h.pc = prof_site(pc, lr, fp, &h.how);
++		h.how |= where == PROF_BKERN ? HOW_BORROWER : 0;
++	}
++	prof_add(c, &h, 1);
++	prof_add_wait(c, &h, late_ns);
++	if (irqs_off)
++		prof_defer[cpu] = (struct prof_defer) { os_prof_clock() | 1, h };
++}
++
++/*
++ * From unblock_signals(): interrupts are on again, and that tick is handled
++ * now. Or from timer_give(): the CPU goes to another thread, and that tick
++ * with it; current is the next task already. No other tick came meanwhile,
++ * since handling one is what sets the timer again.
++ */
++void cohost_prof_replay(int cpu)
++{
++	struct prof_defer *d = &prof_defer[cpu];
++	struct prof_cpu *c = &prof_buf[READ_ONCE(prof_live)][cpu];
++	unsigned long long ns;
++
++	if (!d->since)
++		return;
++	ns = os_prof_ns(os_prof_clock() - d->since);
++	d->since = 0;
++	c->off_ns += ns;
++	c->off_max_us = max_t(u64, c->off_max_us, min_t(u64, ns / 1000, U32_MAX));
++	prof_add_wait(c, &d->hit, ns);
++}
++
++/* time.c, on the CPU's own thread, interrupts off: it goes to sleep, or is back */
++void cohost_prof_idle(int cpu, int idle)
++{
++	unsigned long long now = os_prof_clock(), from = prof_idle_since[cpu], since;
++	struct prof_cpu *c;
++
++	if (idle) {
++		WRITE_ONCE(prof_idle_since[cpu], now | 1);
++		return;
++	}
++	c = &prof_buf[READ_ONCE(prof_live)][cpu];
++	/* what lies before this interval was in the last one's report */
++	since = READ_ONCE(prof_since);
++	if (from) {
++		c->idles++;
++		c->idle_ticks += now - max(from, since);
++	}
++	WRITE_ONCE(prof_idle_since[cpu], 0);
++}
++
++/* The new holder of a CPU, that long after the old one let go of it */
++void cohost_prof_hand(int cpu, unsigned long long ticks)
++{
++	struct prof_cpu *c = &prof_buf[READ_ONCE(prof_live)][cpu];
++	unsigned long long ns = os_prof_ns(ticks);
++
++	if (ns > 60 * NSEC_PER_SEC)
++		return;		/* handed over before there was a time to note */
++	c->hands++;
++	c->hand_ticks += ticks;
++	if (ns >= 200 * NSEC_PER_USEC)
++		c->hands_slow++;
++}
++
++/* from os_cohost_init(): there will be borrowers */
++void cohost_prof_start(void)
++{
++	if (cohost_prof_on || !cohost_profile)
++		return;
++	prof_libc = os_prof_libc((unsigned long) _stext, (unsigned long) __cpuidle_text_start);
++	if (!os_prof_peek_setup())
++		pr_info("cohost: profile: the host has no process_vm_readv() for us: callers of libc and of spin locks are often unknown\n");
++	prof_since = os_prof_clock();
++	smp_store_release(&cohost_prof_on, 1);
++}
++
++/*
++ * What a guest page is, in words: the mapping's file, or its name, and the
++ * page's offset in that. An address alone says nothing, the guest picks them
++ * at random. It takes the mmap lock, so it is a work item's, not the
++ * handler's or the watchdog's: every few seconds, for the pages the running
++ * interval has got new, those with most samples first. Only tried, and for a
++ * few pages at a time, to stay out of the way of what is being looked at.
++ *
++ * The interval may end meanwhile: this then stops, or puts a name that is
++ * wrong at a page of the new one, at worst. Names always end in a 0.
++ */
++#define PROF_NAME_PERIOD	(2 * HZ)
++#define PROF_NAME_BATCH		64
++
++static struct prof_todo {
++	int tgid;
++	u32 page;
++	struct prof_page *e;
++} prof_todo[NR_CPUS * PROF_PAGES / 4];
++
++static int prof_todo_cmp(const void *a, const void *b)
++{
++	const struct prof_todo *x = a, *y = b;
++
++	if (x->tgid != y->tgid)
++		return x->tgid - y->tgid;
++	return x->page < y->page ? -1 : x->page > y->page;
++}
++
++static u32 prof_name_id(int buf, const char *s)
++{
++	u32 i;
++
++	for (i = 1; i < PROF_NAMES - 1; i++) {
++		if (!prof_name[buf][i][0])
++			strscpy(prof_name[buf][i], s, PROF_NAME_LEN);
++		if (!strncmp(prof_name[buf][i], s, PROF_NAME_LEN - 1))
++			return i;
++	}
++	strscpy(prof_name[buf][i], "[more]", PROF_NAME_LEN);
++	return i;
++}
++
++/* under the mmap lock; pgoff: without a file from the mapping's start, without that from 0 */
++static u32 prof_name_page(struct mm_struct *mm, int buf, u32 page, u32 *pgoff)
++{
++	unsigned long addr = (unsigned long) page << PAGE_SHIFT;
++	struct vm_area_struct *vma = vma_lookup(mm, addr);
++	struct anon_vma_name *an;
++	char s[PROF_NAME_LEN];
++	const char *special;
++
++	if (!vma) {
++		*pgoff = page;
++		return prof_name_id(buf, "[unmapped]");
++	}
++	*pgoff = (addr - vma->vm_start) >> PAGE_SHIFT;
++	if (vma->vm_file) {
++		*pgoff += vma->vm_pgoff;
++		snprintf(s, sizeof(s), "%pD", vma->vm_file);
++	} else if ((an = anon_vma_name(vma))) {
++		snprintf(s, sizeof(s), "[%s]", an->name);
++	} else {
++		special = vma->vm_ops && vma->vm_ops->name ? vma->vm_ops->name(vma) :
++							     arch_vma_name(vma);
++		strscpy(s, special ?: "[anon]");
++	}
++	return prof_name_id(buf, s);
++}
++
++/* the entries without a name, those with at least so many samples first; returns how many */
++static int prof_todo_find(int buf)
++{
++	static const u32 least[] = { 16, 4, 2, 1 };
++	int n = 0, k, cpu, i;
++
++	for (k = 0; k < ARRAY_SIZE(least); k++) {
++		for_each_possible_cpu(cpu) {
++			for (i = 0; i < PROF_PAGES; i++) {
++				struct prof_page *e = &prof_buf[buf][cpu].page[i];
++				u32 c = smp_load_acquire(&e->n);
++
++				if (c < least[k] || (k && c >= least[k - 1]) || e->name)
++					continue;
++				if (n == ARRAY_SIZE(prof_todo))
++					return n;
++				prof_todo[n++] = (struct prof_todo) { e->tgid, READ_ONCE(e->page), e };
++			}
++		}
++	}
++	return n;
++}
++
++static void prof_names_fn(struct work_struct *work)
++{
++	int buf = READ_ONCE(prof_live), n = prof_todo_find(buf), i, j;
++
++	sort(prof_todo, n, sizeof(*prof_todo), prof_todo_cmp, NULL);
++	for (i = 0; i < n; i = j) {
++		int tgid = prof_todo[i].tgid;
++		struct task_struct *p = find_get_task_by_vpid(tgid);
++		struct mm_struct *mm = p ? get_task_mm(p) : NULL;
++		bool got = mm && mmap_read_trylock(mm);
++		u32 name = 0, pgoff = 0;
++
++		for (j = i; j < n && prof_todo[j].tgid == tgid; j++) {
++			struct prof_todo *t = &prof_todo[j];
++
++			if (READ_ONCE(prof_live) != buf)
++				break;
++			if (got && j > i && !((j - i) % PROF_NAME_BATCH)) {
++				mmap_read_unlock(mm);
++				cond_resched();
++				got = mmap_read_trylock(mm);
++			}
++			if (!got)
++				continue;
++			/* the same page on another CPU has the same name */
++			if (j == i || t->page != t[-1].page)
++				name = prof_name_page(mm, buf, t->page, &pgoff);
++			/* the handler may have given the entry away */
++			if (READ_ONCE(t->e->page) != t->page || t->e->tgid != tgid)
++				continue;
++			t->e->pgoff = pgoff;
++			smp_store_release(&t->e->name, name);
++		}
++		if (got)
++			mmap_read_unlock(mm);
++		if (mm)
++			mmput(mm);
++		if (p)
++			put_task_struct(p);
++		if (READ_ONCE(prof_live) != buf)
++			break;
++	}
++	queue_delayed_work(system_dfl_wq, to_delayed_work(work), PROF_NAME_PERIOD);
++}
++static DECLARE_DELAYED_WORK(prof_names_work, prof_names_fn);
++
++static int __init cohost_prof_init(void)
++{
++	if (cohost_prof_on)
++		queue_delayed_work(system_dfl_wq, &prof_names_work, PROF_NAME_PERIOD);
++	return 0;
++}
++late_initcall_sync(cohost_prof_init);
++
++/*
++ * ---- the report ----
++ *
++ * On the watchdog's host thread, which is no task and no CPU (see
++ * cohost_wd_counters()): it reads and formats, and calls nothing that takes
++ * a lock or looks at current. Or for a reader of /proc/cohost.
++ */
++#define PROF_LINES	8
++#define PROF_COLS	400	/* with the 0 at the end */
++#define PROF_HEAD	"cohost: profile "
++
++struct prof_text {
++	int n;				/* lines */
++	int len;			/* of the last one */
++	int more;			/* lines this section may still begin */
++	const char *what;		/* the section */
++	char line[PROF_LINES][PROF_COLS];
++};
++
++/* one of the samples' three rankings */
++struct prof_rank {
++	unsigned long key;
++	u32 n;
++	u32 name, pgoff;
++};
++
++struct prof_scratch {
++	struct prof_proc proc[NR_CPUS * PROF_PROCS];
++	struct prof_rank rank[NR_CPUS * MAX_T(int, PROF_FNS, PROF_PAGES)];
++	char sym[KSYM_NAME_LEN];
++};
++
++static void prof_begin(struct prof_text *t)
++{
++	if (t->n == PROF_LINES)
++		return;
++	t->len = scnprintf(t->line[t->n++], PROF_COLS, PROF_HEAD "%s", t->what);
++}
++
++/* a section of at most so many lines */
++static void prof_section(struct prof_text *t, const char *what, int lines)
++{
++	t->what = what;
++	t->more = lines - 1;
++	prof_begin(t);
++}
++
++/* add an item whole, on the next line if need be; false: no room */
++static __printf(2, 3) bool prof_item(struct prof_text *t, const char *fmt, ...)
++{
++	char *line;
++	va_list ap;
++	int n;
++
++	for (;;) {
++		line = t->line[t->n - 1];
++		va_start(ap, fmt);
++		n = vsnprintf(line + t->len, PROF_COLS - t->len, fmt, ap);
++		va_end(ap);
++		if (n < PROF_COLS - t->len) {
++			t->len += n;
++			return true;
++		}
++		line[t->len] = 0;
++		if (t->more <= 0 || t->n == PROF_LINES)
++			return false;
++		t->more--;
++		prof_begin(t);
++	}
++}
++
++/* names come from the guest: one word of plain characters */
++static void prof_clean(char *to, const char *from, int size)
++{
++	int i;
++
++	for (i = 0; i < size - 1 && from[i]; i++)
++		to[i] = from[i] > ' ' && from[i] < 127 ? from[i] : '_';
++	to[i] = 0;
++}
++
++static int prof_rank_key(const void *a, const void *b)
++{
++	const struct prof_rank *x = a, *y = b;
++
++	return x->key < y->key ? -1 : x->key > y->key;
++}
++
++static int prof_rank_n(const void *a, const void *b)
++{
++	const struct prof_rank *x = a, *y = b;
++
++	return x->n > y->n ? -1 : x->n < y->n;
++}
++
++/* one entry per key, the biggest first; returns how many */
++static int prof_rank(struct prof_rank *r, int n)
++{
++	int i, out = 0;
++
++	sort(r, n, sizeof(*r), prof_rank_key, NULL);
++	for (i = 0; i < n; i++) {
++		if (out && r[out - 1].key == r[i].key) {
++			r[out - 1].n += r[i].n;
++			if (!r[out - 1].name) {
++				r[out - 1].name = r[i].name;
++				r[out - 1].pgoff = r[i].pgoff;
++			}
++		} else {
++			r[out++] = r[i];
++		}
++	}
++	sort(r, out, sizeof(*r), prof_rank_n, NULL);
++	return out;
++}
++
++static int prof_proc_tgid(const void *a, const void *b)
++{
++	const struct prof_proc *x = a, *y = b;
++	u32 nx = x->kern + x->guest, ny = y->kern + y->guest;
++
++	if (x->tgid != y->tgid)
++		return x->tgid - y->tgid;
++	return nx > ny ? -1 : nx < ny;		/* the name most samples have first */
++}
++
++static int prof_proc_n(const void *a, const void *b)
++{
++	const struct prof_proc *x = a, *y = b;
++	u32 nx = x->kern + x->guest, ny = y->kern + y->guest;
++
++	return nx > ny ? -1 : nx < ny;
++}
++
++/* the processes of an interval into s->proc, the biggest first */
++static int prof_procs(struct prof_scratch *s, const struct prof_cpu *b)
++{
++	int cpu, i, n = 0, out = 0;
++
++	for_each_possible_cpu(cpu) {
++		for (i = 0; i < PROF_PROCS; i++) {
++			const struct prof_proc *e = &b[cpu].proc[i];
++
++			if (READ_ONCE(e->kern) | READ_ONCE(e->guest)) {
++				smp_rmb();
++				s->proc[n++] = *e;
++			}
++		}
++	}
++	sort(s->proc, n, sizeof(*s->proc), prof_proc_tgid, NULL);
++	for (i = 0; i < n; i++) {
++		if (out && s->proc[out - 1].tgid == s->proc[i].tgid) {
++			s->proc[out - 1].kern += s->proc[i].kern;
++			s->proc[out - 1].guest += s->proc[i].guest;
++			if (!s->proc[out - 1].host_pid)
++				s->proc[out - 1].host_pid = s->proc[i].host_pid;
++		} else {
++			s->proc[out++] = s->proc[i];
++		}
++	}
++	sort(s->proc, out, sizeof(*s->proc), prof_proc_n, NULL);
++	return out;
++}
++
++/*
++ * What the host says the processes got of its CPUs, user and system. Known
++ * from one report to the next for the ones that were big in some report.
++ */
++#define PROF_HOSTS	64
++static struct prof_host {
++	int pid;
++	bool new;			/* in no report before: all of its life */
++	unsigned long user, sys;	/* ms, by now */
++	unsigned long d_user, d_sys;	/* and since the last report */
++} prof_host[PROF_HOSTS];
++
++static bool prof_host_read(struct prof_host *h, int pid)
++{
++	unsigned long u, s;
++
++	if (os_prof_cpu_time(pid, &u, &s)) {
++		h->pid = 0;
++		return false;
++	}
++	/* a smaller number: the pid is another process's by now */
++	h->new = h->pid != pid || u < h->user || s < h->sys;
++	h->d_user = h->new ? u : u - h->user;
++	h->d_sys = h->new ? s : s - h->sys;
++	h->pid = pid;
++	h->user = u;
++	h->sys = s;
++	return true;
++}
++
++static_assert(PROF_HOSTS > 16);
++
++static int prof_host_pid(const struct prof_proc *p)
++{
++	return p->tgid < 0 ? os_getpid() : p->host_pid;
++}
++
++static struct prof_host *prof_host_find(int pid)
++{
++	int i;
++
++	for (i = 0; i < PROF_HOSTS; i++)
++		if (prof_host[i].pid == pid)
++			return &prof_host[i];
++	return NULL;
++}
++
++/* a free one, or the one that did least, except those of the first n in p */
++static struct prof_host *prof_host_new(const struct prof_proc *p, int n)
++{
++	struct prof_host *h = prof_host_find(0), *k;
++	int i;
++
++	if (h)
++		return h;
++	for (k = prof_host; k < prof_host + PROF_HOSTS; k++) {
++		for (i = 0; i < n; i++)
++			if (k->pid == prof_host_pid(&p[i]))
++				break;
++		if (i == n && (!h || k->d_user + k->d_sys < h->d_user + h->d_sys))
++			h = k;
++	}
++	return h;
++}
++
++static void prof_hosts(const struct prof_proc *p, int n)
++{
++	int i;
++
++	for (i = 0; i < PROF_HOSTS; i++)
++		if (prof_host[i].pid)
++			prof_host_read(&prof_host[i], prof_host[i].pid);
++	n = min(n, 16);
++	for (i = 0; i < n; i++) {
++		int pid = prof_host_pid(&p[i]);
++
++		if (pid && !prof_host_find(pid))
++			prof_host_read(prof_host_new(p, n), pid);
++	}
++}
++
++static const char *prof_comm(const struct prof_proc *p)
++{
++	return p->tgid < 0 ? "[kernel]" : p->comm[0] ? p->comm : "?";
++}
++
++static void prof_put_procs(struct prof_text *t, struct prof_scratch *s, int n, bool host)
++{
++	char comm[TASK_COMM_LEN];
++	int i;
++
++	prof_section(t, "procs", 1);
++	for (i = 0; i < min(n, 6); i++) {
++		const struct prof_proc *p = &s->proc[i];
++		struct prof_host *h;
++
++		prof_clean(comm, prof_comm(p), sizeof(comm));
++		if (!prof_item(t, "%s %s", i ? "," : "", comm))
++			break;
++		if (p->tgid >= 0 && !prof_item(t, "/%d", p->tgid))
++			break;
++		if (!prof_item(t, " k%u g%u", p->kern, p->guest))
++			break;
++		if (!host)
++			continue;
++		h = prof_host_pid(p) ? prof_host_find(prof_host_pid(p)) : NULL;
++		if (h && !prof_item(t, " %s %lu.%lu+%lu.%lus", h->new ? "cpu_ever" : "cpu",
++				    h->d_user / 1000, h->d_user % 1000 / 100,
++				    h->d_sys / 1000, h->d_sys % 1000 / 100))
++			break;
++	}
++}
++
++static void prof_put_fns(struct prof_text *t, struct prof_scratch *s, const struct prof_cpu *b,
++			 int lines)
++{
++	static const char *const mark[HOW_MASK + 1] = { "", "~", "^", "!", "+mod" };
++	unsigned long pc, off, irq_work = os_prof_irq_work();
++	int cpu, i, n = 0;
++
++	for_each_possible_cpu(cpu) {
++		for (i = 0; i < PROF_FNS; i++) {
++			const struct prof_fn *e = &b[cpu].fn[i];
++			u32 c = smp_load_acquire(&e->n), key = READ_ONCE(e->key);
++
++			pc = (unsigned long) __binary_start +
++			     ((unsigned long) (key >> HOW_BITS) << 2);
++			/* kernel text, for which kallsyms takes no lock, see cohost_wd_symbol() */
++			if (!c || !prof_is_text(pc) ||
++			    !kallsyms_lookup_size_offset(pc, NULL, &off))
++				continue;
++			s->rank[n++] = (struct prof_rank) {
++				.key = (pc - off) << HOW_BITS | (key & ((1 << HOW_BITS) - 1)),
++				.n = c,
++			};
++		}
++	}
++	n = prof_rank(s->rank, n);
++	prof_section(t, "kernel", lines);
++	for (i = 0; i < min(n, 10); i++) {
++		u32 how = s->rank[i].key & ((1 << HOW_BITS) - 1);
++		const char *what = mark[how & HOW_MASK];
++
++		pc = s->rank[i].key >> HOW_BITS;
++		if (pc == irq_work) {
++			strscpy(s->sym, "[irq_work]");
++			what = "";
++		} else if (lookup_symbol_name(pc, s->sym)) {
++			strscpy(s->sym, "?");
++		}
++		if (!prof_item(t, "%s %.48s%s%s%s %u", i ? "," : "", s->sym,
++			       is_kernel_inittext(pc) ? ":init" : "", what,
++			       how & HOW_BORROWER ? "" : "@k", s->rank[i].n))
++			break;
++	}
++}
++
++/* who a guest page is of, from what prof_procs() has left */
++static const char *prof_tgid_comm(const struct prof_scratch *s, int nproc, int tgid)
++{
++	int i;
++
++	for (i = 0; i < nproc; i++)
++		if (s->proc[i].tgid == tgid)
++			return prof_comm(&s->proc[i]);
++	return "?";
++}
++
++static void prof_put_pages(struct prof_text *t, struct prof_scratch *s, const struct prof_cpu *b,
++			   int buf, int nproc)
++{
++	char comm[TASK_COMM_LEN], name[PROF_NAME_LEN];
++	int cpu, i, n = 0, pass;
++
++	for_each_possible_cpu(cpu) {
++		for (i = 0; i < PROF_PAGES; i++) {
++			const struct prof_page *e = &b[cpu].page[i];
++			u32 c = smp_load_acquire(&e->n), page, id;
++
++			if (!c)
++				continue;
++			page = READ_ONCE(e->page);
++			smp_rmb();	/* prof_add_page(): a new page has no name */
++			id = smp_load_acquire(&e->name) % PROF_NAMES;
++			s->rank[n++] = (struct prof_rank) {
++				.key = (unsigned long) (u32) e->tgid << 32 | page,
++				.n = c,
++				.name = id,
++				.pgoff = e->pgoff,
++			};
++		}
++	}
++	/*
++	 * The pages, then what they are in: hot code is often spread over a
++	 * library. In that order, as a page's name on one CPU is good for all.
++	 */
++	for (pass = 0; pass < 2; pass++) {
++		for (i = 0; pass && i < n; i++)
++			s->rank[i].key = s->rank[i].key >> 32 << 32 | s->rank[i].name;
++		n = prof_rank(s->rank, n);
++		prof_section(t, pass ? "guest files" : "guest pages", pass ? 1 : 2);
++		for (i = 0; i < min(n, 6); i++) {
++			const struct prof_rank *r = &s->rank[i];
++			bool ok;
++
++			prof_clean(comm, prof_tgid_comm(s, nproc, r->key >> 32), sizeof(comm));
++			prof_clean(name, prof_name[buf][r->name], sizeof(name));
++			if (pass)
++				ok = prof_item(t, "%s %s:%s %u", i ? "," : "", comm,
++					       r->name ? name : "?", r->n);
++			else if (r->name)
++				ok = prof_item(t, "%s %s:%s+%#lx %u", i ? "," : "", comm, name,
++					       (unsigned long) r->pgoff << PAGE_SHIFT, r->n);
++			else
++				ok = prof_item(t, "%s %s:%#lx %u", i ? "," : "", comm,
++					       (unsigned long) (u32) r->key << PAGE_SHIFT, r->n);
++			if (!ok)
++				break;
++		}
++	}
++}
++
++/* the counters, summed over the CPUs, as in the last report */
++static long prof_cnt_last[UM_PROF_CNTS];
++
++static void prof_cnt_read(long *v)
++{
++	int cpu, i;
++
++	for (i = 0; i < UM_PROF_CNTS; i++) {
++		v[i] = 0;
++		for_each_possible_cpu(cpu)
++			v[i] += atomic_long_read(&per_cpu_ptr(&um_prof_cnt, cpu)->cnt[i]);
++	}
++}
++
++static unsigned long prof_ms(unsigned long long ticks)
++{
++	return os_prof_ns(ticks) / NSEC_PER_MSEC;
++}
++
++/* v: the counters as they are now; since: only what came after the last report; changes v */
++static void prof_put_cnt(struct prof_text *t, long *v, const char *what, bool since)
++{
++	int i;
++
++	for (i = 0; since && i < UM_PROF_CNTS; i++)
++		v[i] -= READ_ONCE(prof_cnt_last[i]);
++	prof_section(t, what, 1);
++	prof_item(t, " ptl contended %ld rounds %ld wait_ms %lu max_us %llu", v[UM_PTL_WAITS],
++		  v[UM_PTL_ROUNDS], prof_ms(v[UM_PTL_TICKS]),
++		  os_prof_ns(atomic_long_read(&um_prof_max[UM_PTL_MAX])) / 1000);
++	prof_item(t, "; sync %ld empty %ld held_ms %lu max_us %llu ptes walked %ld acted %ld",
++		  v[UM_SYNCS], v[UM_SYNCS_EMPTY], prof_ms(v[UM_SYNC_TICKS]),
++		  os_prof_ns(atomic_long_read(&um_prof_max[UM_SYNC_MAX])) / 1000,
++		  v[UM_SYNC_WALKED], v[UM_SYNC_ACTED]);
++	prof_item(t, "; flush %ld pages %ld wide %ld shoot %ld ms %lu", v[UM_FLUSHES],
++		  v[UM_FLUSH_PAGES], v[UM_FLUSH_WIDE], v[UM_FLUSH_SHOOT],
++		  prof_ms(v[UM_FLUSH_TICKS]));
++	prof_item(t, "; uaccess faults %ld again %ld sleeps %ld failed %ld", v[UM_UA_FAULTS],
++		  v[UM_UA_AGAIN], v[UM_UA_SLEEPS], v[UM_UA_FAILED]);
++}
++
++/*
++ * The interval in buffer buf, from since until now, with the counters as they
++ * are now (cnt; changed). host: also look at what the host says of the
++ * processes; the watchdog only.
++ */
++static void prof_format(struct prof_text *t, struct prof_scratch *s, int buf, long *cnt,
++			unsigned long long since, unsigned long secs, bool host)
++{
++	const struct prof_cpu *b = prof_buf[buf];
++	u32 class[PROF_CLASSES] = { }, off = 0, off_max = 0, late = 0, late_max = 0;
++	u32 idles = 0, hands = 0, slow = 0, unknown = 0, added = 0, cut = 0, busy;
++	u32 lost_fn = 0, lost_page = 0, lost_proc = 0;
++	unsigned long long now = os_prof_clock(), len = now - since, from;
++	u64 late_ns = 0, off_ns = 0, idle = 0, hand = 0;
++	int cpu, i, nproc;
++
++	t->n = 0;
++	for_each_online_cpu(cpu) {
++		const struct prof_cpu *c = &b[cpu];
++
++		for (i = 0; i < PROF_CLASSES; i++)
++			class[i] += c->class[i];
++		off += c->irqs_off;
++		off_max = max(off_max, c->off_max_us);
++		off_ns += c->off_ns;
++		late += c->late;
++		late_max = max(late_max, c->late_max_us);
++		late_ns += c->late_ns;
++		idles += c->idles;
++		hands += c->hands;
++		slow += c->hands_slow;
++		idle += c->idle_ticks;
++		hand += c->hand_ticks;
++		lost_fn += c->lost_fn;
++		lost_page += c->lost_page;
++		lost_proc += c->lost_proc;
++		added += c->added;
++		cut += c->cut;
++		unknown += c->unknown;
++		/* asleep right now */
++		from = READ_ONCE(prof_idle_since[cpu]);
++		if (from && now > max(from, since))
++			idle += now - max(from, since);
++	}
++	busy = class[PROF_KERN] + class[PROF_BKERN] + class[PROF_GUEST] - added;
++	prof_section(t, "ticks", 1);
++	prof_item(t, " %lus/%lums cpus %d: idle %u kproc %u bkern %u guest %u hand %u", secs,
++		  prof_ms(len), num_online_cpus(), class[PROF_IDLE], class[PROF_KERN],
++		  class[PROF_BKERN], class[PROF_GUEST], class[PROF_HAND]);
++	prof_item(t, "; added %u cut %u", added, cut);
++	prof_item(t, "; irqs_off %u ms %llu max_us %u; late %u avg_us %llu max_us %u", off,
++		  div_u64(off_ns, NSEC_PER_MSEC), off_max, late,
++		  busy ? div_u64(late_ns, busy) / 1000 : 0ULL, late_max);
++	prof_item(t, "; slept_ms %lu in %u; handed %u ms %lu slow %u", prof_ms(idle), idles,
++		  hands, prof_ms(hand), slow);
++	prof_item(t, "; lost fn %u page %u proc %u; unknown %u", lost_fn, lost_page, lost_proc,
++		  unknown);
++
++	nproc = prof_procs(s, b);
++	if (host)
++		prof_hosts(s->proc, nproc);
++	prof_put_procs(t, s, nproc, host);
++	prof_put_fns(t, s, b, 2);
++	prof_put_pages(t, s, b, buf, nproc);
++	prof_put_cnt(t, cnt, "waits", true);
++}
++
++static struct prof_scratch prof_wd_scratch;
++static struct prof_text prof_wd_text;		/* the last report */
++
++int cohost_prof_report(unsigned long secs)
++{
++	static long now[UM_PROF_CNTS], cnt[UM_PROF_CNTS];
++	unsigned long long since = prof_since;
++	int on = smp_load_acquire(&cohost_prof_on), old = prof_live, new = !old, i, cpu;
++
++	if (on) {
++		memset(prof_buf[new], 0, sizeof(prof_buf[new]));
++		memset(prof_name[new], 0, sizeof(prof_name[new]));
++		/* the time first: an idle CPU cuts its sleep there, maybe still in the old buffer */
++		WRITE_ONCE(prof_since, os_prof_clock());
++		smp_store_release(&prof_live, new);
++		/* a handler may still count in the old one: a sample or two are lost, at most */
++	}
++	prof_cnt_read(now);
++	memcpy(cnt, now, sizeof(cnt));
++	if (on) {
++		prof_format(&prof_wd_text, &prof_wd_scratch, old, cnt, since, secs, true);
++	} else {
++		prof_wd_text.n = 0;
++		prof_put_cnt(&prof_wd_text, cnt, "waits", true);
++	}
++	memcpy(prof_cnt_last, now, sizeof(now));
++
++	for_each_possible_cpu(cpu) {
++		if (!on)
++			break;
++		for (i = 0; i < PROF_CLASSES; i++)
++			prof_total[i] += prof_buf[old][cpu].class[i];
++		prof_total_added += prof_buf[old][cpu].added;
++	}
++	for (i = 0; i < UM_PROF_MAXES; i++)
++		atomic_long_set(&um_prof_max[i], 0);
++	return prof_wd_text.n;
++}
++
++const char *cohost_prof_line(int i)
++{
++	return prof_wd_text.line[i];
++}
++
++/* /proc/cohost: what runs now, and the totals of the classes with it */
++static void prof_show_now(struct seq_file *m, struct prof_text *t, long *cnt)
++{
++	struct prof_scratch *s = kvzalloc(sizeof(*s), GFP_KERNEL);
++	int i, cpu, buf = READ_ONCE(prof_live);
++	u64 class[PROF_CLASSES], added = prof_total_added;
++
++	if (!s)
++		return;
++	for_each_possible_cpu(cpu)
++		added += prof_buf[buf][cpu].added;
++	for (i = 0; i < PROF_CLASSES; i++) {
++		class[i] = prof_total[i];
++		for_each_possible_cpu(cpu)
++			class[i] += prof_buf[buf][cpu].class[i];
++	}
++	seq_printf(m, "profile_total ticks idle %llu kproc %llu bkern %llu guest %llu hand %llu; added %llu\n",
++		   class[PROF_IDLE], class[PROF_KERN], class[PROF_BKERN], class[PROF_GUEST],
++		   class[PROF_HAND], added);
++	prof_format(t, s, buf, cnt, READ_ONCE(prof_since), ktime_get_seconds(), false);
++	kvfree(s);
++}
++
++/* /proc/cohost: all of it since boot, what runs now, and the last report again */
++void cohost_prof_show(struct seq_file *m)
++{
++	struct {
++		struct prof_text t;
++		long cnt[UM_PROF_CNTS];
++	} *w = kvzalloc(sizeof(*w), GFP_KERNEL);
++	int i;
++
++	if (!w)
++		return;
++	prof_cnt_read(w->cnt);
++	prof_put_cnt(&w->t, w->cnt, "total", false);
++	seq_printf(m, "profile_total%s\n", w->t.line[0] + strlen(PROF_HEAD "total"));
++	w->t.n = 0;
++	if (cohost_prof_on)
++		prof_show_now(m, &w->t, w->cnt);
++	else
++		prof_put_cnt(&w->t, w->cnt, "waits", true);
++	for (i = 0; i < w->t.n; i++)
++		seq_printf(m, "profile_now%s\n", w->t.line[i] + strlen(PROF_HEAD) - 1);
++	/* a report being written meanwhile is mixed with the one before, no more */
++	for (i = 0; i < min(READ_ONCE(prof_wd_text.n), PROF_LINES); i++) {
++		memcpy(w->t.line[0], prof_wd_text.line[i], PROF_COLS);
++		w->t.line[0][PROF_COLS - 1] = 0;
++		seq_printf(m, "profile_last%s\n", w->t.line[0] + min(strlen(w->t.line[0]),
++								     strlen(PROF_HEAD) - 1));
++	}
++	kvfree(w);
++}
+diff --git a/arch/um/kernel/skas/uaccess.c b/arch/um/kernel/skas/uaccess.c
+index 6a24df3a4..82ddc62c5 100644
+--- a/arch/um/kernel/skas/uaccess.c
++++ b/arch/um/kernel/skas/uaccess.c
+@@ -11,6 +11,7 @@
+ #include <linux/sched.h>
+ #include <linux/sched/signal.h>
+ #include <linux/uaccess.h>
++#include <asm/cohost.h>
+ #include <asm/current.h>
+ #include <asm/page.h>
+ #include <kern_util.h>
+@@ -234,8 +235,10 @@ static noinline bool uaccess_fault(unsigned long addr, int is_write, int round)
+ 		return false;
+ 	if (handle_page_fault(addr, 0, is_write, 1, &dummy_code))
+ 		return false;
+-	if (round >= UACCESS_FAST_ROUNDS)
++	if (round >= UACCESS_FAST_ROUNDS) {
++		um_prof_add(UM_UA_SLEEPS, 1);
+ 		schedule_timeout_killable(1);
++	}
+ 	return true;
+ }
+ 
+@@ -250,6 +253,8 @@ static int do_op_one_page(unsigned long addr, unsigned long len, int is_write,
+ 	pte_t *ptep, pte;
+ 
+ 	for (round = 0; round < UACCESS_ROUNDS; round++) {
++		if (unlikely(round))
++			um_prof_add(round == 1 ? UM_UA_FAULTS : UM_UA_AGAIN, 1);
+ 		rcu_read_lock();
+ 		ptep = virt_to_pte(mm, addr);
+ 		pte = ptep ? ptep_get(ptep) : __pte(0);
+@@ -326,6 +331,7 @@ static int do_op_one_page(unsigned long addr, unsigned long len, int is_write,
+ 
+ 	if (written)
+ 		folio_put(written);
++	um_prof_add(UM_UA_FAILED, 1);
+ 	return -EFAULT;
+ }
+ 
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 890d8a28c..21db7a63e 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -7,6 +7,7 @@
+ #include <linux/mm.h>
+ #include <linux/module.h>
+ #include <linux/sched/signal.h>
++#include <linux/sizes.h>
+ 
+ #include <asm/tlbflush.h>
+ #include <asm/mmu_context.h>
+@@ -16,6 +17,7 @@
+ #include <os.h>
+ #include <skas.h>
+ #include <kern_util.h>
++#include <cohost_prof.h>
+ 
+ struct vm_ops {
+ 	struct mm_id *mm_idp;
+@@ -24,6 +26,7 @@ struct vm_ops {
+ 	int drop;		/* unmap all that has a PTE or a mark: cohost_drop_mm() */
+ 	struct mm_struct *user;	/* a co-hosted user mm: its pages go through cohost_phys_of() */
+ 	long *forget;		/* only clear the marks, and count the present PTEs here */
++	unsigned long walked, acted;	/* PTEs looked at, and those there was something to do for */
+ 
+ 	int (*mmap)(struct mm_id *mm_idp,
+ 		    unsigned long virt, unsigned long len, int prot,
+@@ -444,6 +447,7 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 		forget_pte_range(pte, addr, end, ops->forget);
+ 		return 0;
+ 	}
++	ops->walked += (end - addr) >> PAGE_SHIFT;
+ 	do {
+ 		unsigned int run = 1;	/* 0077: PTEs this round covers */
+ 		pte_t snap[UM_TLB_BATCH_MAX];
+@@ -514,6 +518,7 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 		/* a user mm's sync that failed is tried again, see cohost_drop_mm() */
+ 		if (unlikely(ret) && ops->user)
+ 			break;
++		ops->acted += run;
+ 		cmpxchg(&pte_val(*pte), pte_val(val),
+ 			pte_val(pte_mkuptodate(val)));
+ 		/* 0077: the rest of a run, each against its own snapshot, after the mmap() (or munmap()) */
+@@ -736,6 +741,7 @@ static int cohost_drop_mm(struct mm_struct *mm, struct vm_ops *ops, int err)
+ static int __um_tlb_sync_locked(struct mm_struct *mm)
+ {
+ 	struct vm_ops ops = { };
++	unsigned long long t;
+ 	int ret;
+ 
+ 	guard(spinlock_irqsave)(&mm->context.sync_tlb_lock);
+@@ -748,8 +754,11 @@ static int __um_tlb_sync_locked(struct mm_struct *mm)
+ 			WRITE_ONCE(mm->context.cohost_home, me);
+ 	}
+ 
+-	if (mm->context.sync_tlb_range_to == 0)
++	if (mm->context.sync_tlb_range_to == 0) {
++		if (mm != &init_mm)
++			um_prof_add(UM_SYNCS_EMPTY, 1);
+ 		return 0;
++	}
+ 
+ 	ops.mm_idp = &mm->context.id;
+ 	if (mm->context.cohost) {
+@@ -771,10 +780,20 @@ static int __um_tlb_sync_locked(struct mm_struct *mm)
+ 		ops.unmap = unmap;
+ 	}
+ 
++	t = os_prof_clock();
+ 	ret = update_range(mm, mm->context.sync_tlb_range_from,
+ 			   mm->context.sync_tlb_range_to, &ops);
+-	if (unlikely(ret) && ops.user) {
++	if (unlikely(ret) && ops.user)
+ 		ret = cohost_drop_mm(mm, &ops, ret);
++	if (mm != &init_mm) {
++		t = os_prof_clock() - t;
++		um_prof_add(UM_SYNCS, 1);
++		um_prof_add(UM_SYNC_TICKS, t);
++		um_prof_add(UM_SYNC_WALKED, ops.walked);
++		um_prof_add(UM_SYNC_ACTED, ops.acted);
++		um_prof_note_max(UM_SYNC_MAX, t);
++	}
++	if (unlikely(ret) && ops.user) {
+ 		if (ret == -ENOTRECOVERABLE)
+ 			return ret;
+ 	} else if (ret == -ENOMEM)
+@@ -813,15 +832,26 @@ static int __um_tlb_sync_locked(struct mm_struct *mm)
+  */
+ static inline unsigned long user_ptl_lock(struct mm_struct *mm)
+ {
++	unsigned long long t;
+ 	unsigned long flags;
++	long rounds = 0;
+ 
+ 	WARN_ON_ONCE(irqs_disabled());
+ 	local_irq_save(flags);
+-	while (!spin_trylock(&mm->page_table_lock)) {
++	if (likely(spin_trylock(&mm->page_table_lock)))
++		return flags;
++	t = os_prof_clock();
++	do {
+ 		local_irq_restore(flags);
+ 		cpu_relax();
+ 		local_irq_save(flags);
+-	}
++		rounds++;
++	} while (!spin_trylock(&mm->page_table_lock));
++	t = os_prof_clock() - t;
++	um_prof_add(UM_PTL_WAITS, 1);
++	um_prof_add(UM_PTL_ROUNDS, rounds);
++	um_prof_add(UM_PTL_TICKS, t);
++	um_prof_note_max(UM_PTL_MAX, t);
+ 	return flags;
+ }
+ 
+@@ -1287,11 +1317,25 @@ unsigned long long um_user_shoot_ns, um_user_shoot_max_ns;
+ static unsigned int cohost_shoot_delay_us;
+ core_param(cohost_shoot_delay_us, cohost_shoot_delay_us, uint, 0444);
+ 
++/* the tick profile's: a flush since t of that many bytes */
++static void flush_note(unsigned long long t, unsigned long len, int shoot)
++{
++	um_prof_add(UM_FLUSHES, 1);
++	if (len >= SZ_1G)
++		um_prof_add(UM_FLUSH_WIDE, 1);
++	else
++		um_prof_add(UM_FLUSH_PAGES, len >> PAGE_SHIFT);
++	if (shoot)
++		um_prof_add(UM_FLUSH_SHOOT, 1);
++	um_prof_add(UM_FLUSH_TICKS, os_prof_clock() - t);
++}
++
+ void um_cohost_flush_user(struct mm_struct *mm, unsigned long start,
+ 			  unsigned long end)
+ {
+ 	unsigned long s = start & PAGE_MASK, e = PAGE_ALIGN(end), flags;
+ 	int home = READ_ONCE(mm->context.cohost_home), err;
++	unsigned long long t0 = os_prof_clock();
+ 	long long t;
+ 
+ 	if (e > TASK_SIZE)
+@@ -1302,6 +1346,7 @@ void um_cohost_flush_user(struct mm_struct *mm, unsigned long start,
+ 		if (atomic_read(&mm->mm_users) > 1) {
+ 			um_user_drops++;
+ 			os_cohost_drop_wide(s, e - s, TASK_SIZE);
++			flush_note(t0, e - s, 0);
+ 		}
+ 		return;
+ 	}
+@@ -1320,6 +1365,7 @@ void um_cohost_flush_user(struct mm_struct *mm, unsigned long start,
+ 	err = os_cohost_shoot(smp_processor_id(), home, s, e - s);
+ 	t = os_nsecs() - t;
+ 	local_irq_restore(flags);
++	flush_note(t0, e - s, 1);
+ 	um_user_shoot_ns += t;
+ 	if (t > um_user_shoot_max_ns)
+ 		um_user_shoot_max_ns = t;
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index 30f19f9e2..570e24b65 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -90,6 +90,7 @@
+ #include <sysdep/ptrace.h>
+ #include <longjmp.h>
+ #include <smp.h>
++#include <cohost_prof.h>
+ #include "internal.h"
+ 
+ #ifdef __aarch64__
+@@ -465,6 +466,8 @@ int os_cohost_init(void)
+ 	}
+ 	/* C2: the static TLS layout, once, here in the kernel process */
+ 	os_cohost_thread_tls_size();
++	/* the tick profile; before the reaper, which would count its child as foreign */
++	cohost_prof_start();
+ 	/* 0053: before any borrower: nothing may exit unwaited for */
+ 	err = reaper_start();
+ 	if (err)
+@@ -1402,7 +1405,7 @@ unsigned long os_cohost_test_thread_start(int delay_ms)
+ 	return __atomic_load_n(&early_irqs, __ATOMIC_RELAXED);
+ }
+ 
+-static void cohost_async(int how)
++static __attribute__((always_inline)) inline void async_mask(int how)
+ {
+ 	sigset_t set;
+ 
+@@ -1412,6 +1415,26 @@ static void cohost_async(int how)
+ 	syscall(__NR_rt_sigprocmask, how, &set, NULL, _NSIG / 8);
+ }
+ 
++static noinline void cohost_async(int how)
++{
++	async_mask(how);
++}
++
++/*
++ * cohost_async(SIG_UNBLOCK) after an interrupt of guest code. A function of
++ * its own for the tick profile: ticks that came during the interrupt and its
++ * softirqs hit in here, and it shows them as "[irq_work]".
++ */
++static noinline void cohost_async_after_irq(void)
++{
++	async_mask(SIG_UNBLOCK);
++}
++
++unsigned long os_prof_irq_work(void)
++{
++	return (unsigned long) cohost_async_after_irq;
++}
++
+ /*
+  * 0049: a SIGSYS that is not this process's own filter trapping a guest
+  * svc -- sent by another host process, or raised in kernel code -- would
+@@ -2123,7 +2146,7 @@ cohost_async_handler(int sig, siginfo_t *si, void *ctx)
+ 	REGS_TLS(r->gp) = tp;
+ 	UPT_SYSCALL_NR(r) = -1;		/* not a syscall */
+ 	cohost_chain[sig].sa_sigaction(sig, si, ctx);
+-	cohost_async(SIG_UNBLOCK);
++	cohost_async_after_irq();
+ 	pp->user_exit(r);
+ 	cohost_async(SIG_BLOCK);
+ 	put_fp_to_mc(r, &uc->uc_mcontext);
+@@ -3061,8 +3084,8 @@ static void cohost_hand(struct os_cohost_home *to, void *resume, int cpu)
+ {
+ 	to->resume = resume;
+ 	to->cpu = cpu;
+-	if (__builtin_expect(cohost_park_us > 0, 0))
+-		to->handed = os_spin_now();	/* 0084: os_spin_learn() */
++	if (cohost_prof_on || __builtin_expect(cohost_park_us > 0, 0))
++		to->handed = os_spin_now();	/* 0084: os_spin_learn(); cohost_prof_hand() */
+ 	__atomic_store_n(&cpu_holder[cpu], to == &cpu_home[cpu] ? NULL : to,
+ 			 __ATOMIC_SEQ_CST);
+ 	if (__atomic_exchange_n(&to->wake, 1, __ATOMIC_ACQ_REL) == 2)
+@@ -3203,6 +3226,8 @@ static void __attribute__((noreturn)) cohost_park(struct os_cohost_home *self)
+ 		syscall(__NR_futex, &self->wake, FUTEX_WAIT, 2, NULL, NULL, 0);
+ 	}
+ taken:
++	if (cohost_prof_on)
++		cohost_prof_hand(self->cpu, os_spin_now() - self->handed);
+ 	self->wake = 0;
+ 	self_cpu = self->cpu;
+ 	os_set_curr_cpu(self->cpu);
+@@ -3311,7 +3336,17 @@ void os_cohost_switch(void *me, struct os_cohost_home *to, void *you, int cpu, i
+  */
+ static struct {
+ 	unsigned long long at, interval;	/* at 0: not armed */
++	int counted;		/* the tick profile has the tick that goes along */
+ } cpu_slot[COHOST_MAX_CPUS];
++/*
++ * What the CPU's next timer signal is to the tick profile: 0 one like any
++ * other. Whoever takes a CPU with a tick overdue gets its signal at once, in
++ * the middle of timer_take(), which is where nothing takes long: that is one
++ * the old holder has counted, or one that came due on the way.
++ */
++enum { TICK_COUNTED = 1, TICK_ON_THE_WAY };
++static int tick_is[COHOST_MAX_CPUS];
++static unsigned long long tick_due[COHOST_MAX_CPUS];	/* when the last one was due */
+ static __thread int own_timer = -1;	/* a borrower's */
+ static __thread unsigned long long own_at, own_iv;	/* when it is due */
+ 
+@@ -3373,6 +3408,7 @@ int os_cohost_timer_set(unsigned long long value, unsigned long long interval)
+ static void timer_give(int cpu)
+ {
+ 	unsigned long long at = 0, iv = 0;
++	int got;
+ 
+ 	if (self_home) {
+ 		at = own_at;
+@@ -3382,8 +3418,11 @@ static void timer_give(int cpu)
+ 	} else {
+ 		os_timer_hand_off(cpu, &at, &iv);
+ 	}
+-	if (os_alarm_take_pending())
++	got = os_alarm_take_pending();
++	if (got)
+ 		at = 1;
++	cpu_slot[cpu].counted = got & 1;
++	cohost_prof_replay(cpu);	/* the time since then is this side's */
+ 	cpu_slot[cpu].interval = iv;
+ 	cpu_slot[cpu].at = at;
+ }
+@@ -3392,10 +3431,13 @@ static void timer_take(int cpu)
+ {
+ 	unsigned long long at = cpu_slot[cpu].at, now, v;
+ 
++	tick_is[cpu] = 0;
+ 	if (!at)
+ 		return;
+ 	now = now_ns();
+ 	v = at > now ? at - now : 1;
++	if (at <= now)
++		tick_is[cpu] = cpu_slot[cpu].counted ? TICK_COUNTED : TICK_ON_THE_WAY;
+ 	if (self_home) {
+ 		if (own_timer >= 0)
+ 			own_settime(v, cpu_slot[cpu].interval);
+@@ -4981,7 +5023,8 @@ int os_cohost_thread_gone(struct os_cohost_home *home, int *ctid)
+  * CPU's holder, once per stall; each notes where it is (its handler only
+  * stores, it runs on whatever TLS the thread had), and the watchdog prints
+  * that with kernel symbols on host stderr. Once a minute it also prints a
+- * heartbeat. This is what found the 0034 spawn hang.
++ * heartbeat, and after it the tick profile ("cohost: profile"). This is
++ * what found the 0034 spawn hang.
+  */
+ #define WD_HEARTBEAT	60	/* seconds */
+ #define WD_PAUSE_SKIPS	3	/* host pauses discounted in a row */
+@@ -5220,6 +5263,158 @@ int os_cohost_shoot(int cpu, int home, unsigned long start, unsigned long len)
+ 	return 0;
+ }
+ 
++/*
++ * The tick profile (kernel/cohost_prof.c): what of it needs the host.
++ *
++ * Every way a timer signal can come ends in timer_alarm_handler(), which
++ * calls this first, on the host's TLS:
++ *  - a CPU thread of the kernel process, idle or not: directly;
++ *  - a borrower in kernel code, a system call or a fault: through
++ *    cohost_async_handler(), which passes the frame on as it is;
++ *  - a borrower in guest code: the same after it switched TLS, with a pc
++ *    below guest_top. In the stub of cohost_svc=, cohost_svc_undo() has put
++ *    the pc back to the guest's by then.
++ * Attributed to the wrong place are:
++ *  - ticks that find SIGALRM blocked, in the handler of a tick, an IPI or a
++ *    device interrupt with all its softirqs: they come when that is over, and
++ *    late_ns shows for how long it went. If it had interrupted kernel code
++ *    they count for that. If it was guest code they come in
++ *    cohost_async_after_irq(), and are shown as "[irq_work]".
++ *  - ticks in a borrower's way into the kernel, blocked as well: they count
++ *    for cohost_async() ("cohost_async~").
++ *  - ticks that go along with a CPU: see tick_is[].
++ */
++void os_prof_tick(siginfo_t *si, mcontext_t *mc, int irqs_off)
++{
++#ifdef __aarch64__
++	int cpu = uml_curr_cpu() & (COHOST_MAX_CPUS - 1), is = tick_is[cpu], where;
++	unsigned long long due, now;
++
++	if (si->si_code != SI_TIMER)
++		return;			/* the reaper's nudge, a test */
++	tick_is[cpu] = 0;
++	if (is == TICK_COUNTED)
++		return;
++	due = self_home ? (own_iv ? 0 : own_at) : os_timer_due(cpu);
++	/* still the last one's: own_settime() sets the timer first, then own_at */
++	if (due == tick_due[cpu])
++		due = 0;
++	else
++		tick_due[cpu] = due;
++	now = due ? os_nsecs() : 0;
++	if (is == TICK_ON_THE_WAY)
++		where = PROF_HAND;
++	else if (!is_borrower)
++		where = PROF_KERN;
++	else if (self_pp && mc->pc < self_pp->guest_top)
++		where = PROF_GUEST;
++	else
++		where = PROF_BKERN;
++	cohost_prof_tick(cpu, where, mc->pc, mc->regs[30], mc->regs[29], irqs_off,
++			 now > due ? now - due : 0);
++#endif
++}
++
++unsigned long long os_prof_clock(void)
++{
++	return os_spin_now();
++}
++
++unsigned long long os_prof_ns(unsigned long long ticks)
++{
++	return spin_ns(ticks);
++}
++
++/*
++ * Android filters an app's system calls, and one it does not know is death.
++ * This one is only used by the watchdog's dump so far, not in every boot. So
++ * let a child of no other use try it first. The stack is the kernel's, so
++ * shared with the child: CLONE_VFORK keeps this thread off it meanwhile.
++ */
++static int peek_ok;
++
++int os_prof_peek_setup(void)
++{
++#ifdef __aarch64__
++	unsigned long from[2] = { 1, 2 }, to[2] = { };
++	struct iovec here = { to, sizeof(to) }, there = { from, sizeof(from) };
++	int status = -1;
++	long pid = wd_sys(__NR_clone, CLONE_VFORK, 0, 0, 0, 0);
++
++	if (!pid)
++		for (;;)
++			wd_sys(__NR_exit_group,
++			       wd_sys(__NR_process_vm_readv, wd_sys(__NR_getpid, 0, 0, 0, 0, 0),
++				      (long) &here, 1, (long) &there, 1) != sizeof(to),
++			       0, 0, 0, 0);
++	if (pid < 0)
++		return 0;
++	while (waitpid(pid, &status, __WCLONE) < 0 && errno == EINTR)
++		;
++	peek_ok = !status;
++#endif
++	return peek_ok;
++}
++
++/* In a signal handler, for a frame pointer that may be anything: no fault, no errno */
++int os_prof_peek(unsigned long addr, unsigned long v[2])
++{
++#ifdef __aarch64__
++	struct iovec here = { v, 2 * sizeof(*v) }, there = { (void *) addr, 2 * sizeof(*v) };
++
++	return peek_ok &&
++	       wd_sys(__NR_process_vm_readv, wd_sys(__NR_getpid, 0, 0, 0, 0, 0), (long) &here,
++		      1, (long) &there, 1) == 2 * sizeof(*v);
++#else
++	return 0;
++#endif
++}
++
++extern void __libc_init(void) __attribute__((weak));
++
++/*
++ * A static link puts libc into the kernel's text, behind the kernel's own.
++ * Nothing marks where it starts; the first of these is near enough.
++ */
++unsigned long os_prof_libc(unsigned long start, unsigned long end)
++{
++	unsigned long f[] = { (unsigned long) __libc_init, (unsigned long) syscall,
++			      (unsigned long) munmap, (unsigned long) sigprocmask,
++			      (unsigned long) clock_gettime, (unsigned long) memcpy };
++	unsigned long lo = end;
++	unsigned int i;
++
++	for (i = 0; i < sizeof(f) / sizeof(*f); i++)
++		if (f[i] >= start && f[i] < lo)
++			lo = f[i];
++	return lo;
++}
++
++/* From /proc/<pid>/stat: all threads, dead ones too. The watchdog's thread only. */
++int os_prof_cpu_time(int pid, unsigned long *user_ms, unsigned long *sys_ms)
++{
++	char path[32], b[512], *p;
++	unsigned long u, s, hz = sysconf(_SC_CLK_TCK);
++	int fd, n;
++
++	snprintf(path, sizeof(path), "/proc/%d/stat", pid);
++	fd = open(path, O_RDONLY | O_CLOEXEC);
++	if (fd < 0)
++		return -errno;
++	n = read(fd, b, sizeof(b) - 1);
++	close(fd);
++	if (n <= 0)
++		return -EIO;
++	b[n] = 0;
++	p = strrchr(b, ')');		/* the name may hold anything */
++	if (!p || !hz || sscanf(p + 1, " %*c %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %lu %lu",
++				&u, &s) != 2)
++		return -EINVAL;
++	*user_ms = u * 1000 / hz;
++	*sys_ms = s * 1000 / hz;
++	return 0;
++}
++
+ /* The watchdog's own output: its own TLS and stack, plain libc is fine. */
+ static int wd_fmt(char *b, int n, int len, const char *fmt, ...)
+ {
+@@ -5409,13 +5604,29 @@ static void wd_heartbeat(unsigned long t)
+ 	wd_say(b, n);
+ }
+ 
++/* the tick profile's lines (without a profile: its counters), each with its newline in one write() as the rest */
++static void wd_profile(unsigned long t)
++{
++	static char b[512];
++	int i, n = cohost_prof_report(t);
++
++	for (i = 0; i < n; i++)
++		wd_say(b, wd_fmt(b, 0, sizeof(b) - 1, "%s", cohost_prof_line(i)));
++}
++
++/* after t seconds: 20, 30, 45, 60, then every minute */
++static unsigned long wd_profile_next(unsigned long t)
++{
++	return t < 20 ? 20 : t < 30 ? 30 : t < 45 ? 45 : (t / 60 + 1) * 60;
++}
++
+ static void *wd_main(void *unused)
+ {
+ 	static unsigned long last[COHOST_MAX_CPUS], since[COHOST_MAX_CPUS];
+ 	static char fired[COHOST_MAX_CPUS];
+ 	static char b[128];
+ 	unsigned long long t0 = mono_ns(), s0, t;
+-	unsigned long now, beat = 0, said = 0, pause;
++	unsigned long now, beat = 0, said = 0, pause, prof = wd_profile_next(0);
+ 	struct timespec second = { 1, 0 };
+ 	int cpu, stalled, n, skips = 0;
+ 
+@@ -5474,6 +5685,10 @@ static void *wd_main(void *unused)
+ 			beat = now;
+ 			wd_heartbeat(now);
+ 		}
++		if (now >= prof) {
++			prof = wd_profile_next(now);
++			wd_profile(now);
++		}
+ 	}
+ 	return NULL;
+ }
+diff --git a/arch/um/os-Linux/internal.h b/arch/um/os-Linux/internal.h
+index 6c09ff947..4618eb3ee 100644
+--- a/arch/um/os-Linux/internal.h
++++ b/arch/um/os-Linux/internal.h
+@@ -5,6 +5,7 @@
+ #include <mm_id.h>
+ #include <stub-data.h>
+ #include <signal.h>
++#include <sys/ucontext.h>
+ 
+ /*
+  * elf_aux.c
+@@ -59,6 +60,11 @@ void cohost_wd_idle(int idle);
+ void cohost_wd_irqoff(unsigned long site);
+ void cohost_wd_let_in(void *ucontext);
+ 
++/* cohost.c: a timer signal, for the tick profile; from its handler, on the host's TLS */
++void os_prof_tick(siginfo_t *si, mcontext_t *mc, int irqs_off);
++/* time.c: when the timer of a CPU of the kernel process is due; 0: periodic, or not set */
++unsigned long long os_timer_due(int cpu);
++
+ /*
+  * cohost.c, 0057: a user shootdown, sent to the home process itself; see
+  * os_cohost_shoot(). Unblocked in every borrower thread at all times.
+diff --git a/arch/um/os-Linux/signal.c b/arch/um/os-Linux/signal.c
+index 450571d3f..d640fa074 100644
+--- a/arch/um/os-Linux/signal.c
++++ b/arch/um/os-Linux/signal.c
+@@ -24,6 +24,7 @@
+ #include <unistd.h>
+ #include <timetravel.h>
+ #include <smp.h>
++#include <cohost_prof.h>
+ #include "internal.h"
+ 
+ void (*sig_info[NSIG])(int, struct siginfo *, struct uml_pt_regs *, void *mc) = {
+@@ -274,11 +275,18 @@ static void timer_real_alarm_handler(mcontext_t *mc)
+ 	timer_handler(SIGALRM, NULL, &regs);
+ }
+ 
+-static void timer_alarm_handler(int sig, struct siginfo *unused_si, mcontext_t *mc)
++static void timer_alarm_handler(int sig, struct siginfo *si, mcontext_t *mc)
+ {
+ 	int enabled;
+ 
+ 	enabled = signals_enabled;
++	/*
++	 * Here, not where the tick is handled: with interrupts off that is
++	 * later, and somewhere else -- in unblock_signals(), or on whoever has
++	 * the CPU by then. What is being asked is where the signal hit.
++	 */
++	if (cohost_prof_on && mc)
++		os_prof_tick((siginfo_t *) si, mc, !enabled);
+ 	if (!signals_enabled) {
+ 		signals_pending |= SIGALRM_MASK;
+ 		return;
+@@ -299,7 +307,9 @@ static void timer_alarm_handler(int sig, struct siginfo *unused_si, mcontext_t *
+  * Co-hosted mode, handing the CPU to another host process: a timer tick
+  * this thread has taken but not handled yet (recorded while interrupts
+  * were off, or still blocked) belongs to the CPU, not to this thread.
+- * Take it back out; the caller passes it on with the CPU.
++ * Take it back out; the caller passes it on with the CPU. Bit 0: there was
++ * one its handler had recorded (and the tick profile counted); bit 1: there
++ * was one still blocked.
+  */
+ int os_alarm_take_pending(void)
+ {
+@@ -311,7 +321,7 @@ int os_alarm_take_pending(void)
+ 	sigemptyset(&set);
+ 	sigaddset(&set, SIGALRM);
+ 	if (syscall(__NR_rt_sigtimedwait, &set, NULL, &zero, _NSIG / 8) == SIGALRM)
+-		got = 1;
++		got |= 2;
+ 	return got;
+ }
+ 
+@@ -550,8 +560,11 @@ void unblock_signals(void)
+ 
+ 		/* Do not reenter the handler */
+ 
+-		if ((save_pending & SIGALRM_MASK) && (!(signals_active & SIGALRM_MASK)))
++		if ((save_pending & SIGALRM_MASK) && (!(signals_active & SIGALRM_MASK))) {
++			if (cohost_prof_on)
++				cohost_prof_replay(uml_curr_cpu());
+ 			timer_real_alarm_handler(NULL);
++		}
+ 
+ 		/* Rerun the loop only if there is still pending SIGIO and not in TIMER handler */
+ 
+diff --git a/arch/um/os-Linux/time.c b/arch/um/os-Linux/time.c
+index f4edb54cc..978df863a 100644
+--- a/arch/um/os-Linux/time.c
++++ b/arch/um/os-Linux/time.c
+@@ -18,6 +18,7 @@
+ #include <os.h>
+ #include <smp.h>
+ #include <string.h>
++#include <cohost_prof.h>
+ #include "internal.h"
+ 
+ static timer_t event_high_res_timer[CONFIG_NR_CPUS] = { 0 };
+@@ -76,6 +77,11 @@ static void timer_note(int cpu, unsigned long long value, unsigned long long int
+ 	timer_iv[cpu] = interval;
+ }
+ 
++unsigned long long os_timer_due(int cpu)
++{
++	return timer_iv[cpu] ? 0 : timer_at[cpu];
++}
++
+ int os_timer_set_interval(int cpu, unsigned long long nsecs)
+ {
+ 	struct itimerspec its;
+@@ -302,8 +308,15 @@ static void idle_poll_sleep(void)
+  */
+ void os_idle_sleep(void)
+ {
++	int prof = cohost_prof_on;
++
++	/* around all of it: the tick that ends the sleep is let in at its end */
++	if (prof)
++		cohost_prof_idle(uml_curr_cpu(), 1);
+ 	if (__builtin_expect(um_idle_poll_us > 0, 0))
+ 		idle_poll_sleep();
+ 	else
+ 		idle_block();
++	if (prof)
++		cohost_prof_idle(uml_curr_cpu(), 0);
+ }

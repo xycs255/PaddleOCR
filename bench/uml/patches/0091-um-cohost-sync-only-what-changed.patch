@@ -1,0 +1,990 @@
+Subject: [PATCH] um: cohost: sync only what changed
+
+All threads of a co-hosted process share one page table lock, and in a big
+one (system_server) several things made each wait for the others:
+
+ - A mm had one range [from, to) to sync. Two threads that faulted far apart
+   made the next sync walk every page table in between, with the lock held
+   and interrupts off. Now there are up to 32 ranges; if there are more, the
+   two nearest become one.
+ - Every return to the guest took that lock, and two host calls, to find that
+   there was nothing to sync. With cohost_svc= it looked first; now it always
+   does. The comment says why that needs nothing of cohost_svc.
+ - Who waited for the lock turned interrupts off and on, two host calls, for
+   every try. Now it reads the lock with interrupts on, and turns them off
+   only when it looks free.
+ - When a gather ended while another was open, tlb_finish_mmu() had the whole
+   mm flushed: munmap() of all the process's mappings, and each page in use
+   faulted again. UML's own tlb_flush() syncs instead. All that any gather has
+   cleared has a mark, and now is in a range as well: ptep_get_and_clear()
+   notes it. The proof is above um_tlb_flush_nested(). In another process
+   than the one that maps the mm everything is unmapped, as before.
+ - A sync unmaps neighbouring cleared PTEs with one munmap(), not one each.
+
+The ranges now have to be right, no wide flush hides a page that a sync has
+missed. munmap() clears the entries above the PTEs without the page table
+lock, and a sync looked at an entry twice: for its mark, and for the table.
+Cleared in between, it was neither unmapped nor walked, and the range was
+gone. Now all three levels go on from one look (sync_table_mark()).
+
+This also mends a hole: flush_tlb_mm() goes from the first VMA to the last.
+When such a nested gather was that of a munmap() beyond them, or that of a
+truncate in another process that met one, pages were freed while siblings in
+the guest could still use them.
+
+Whether these waits are what makes a boot slow is not known: no numbers from a
+phone yet, only a test of this code in user space. To find out, compare a boot
+with cohost_sync=0: ptl contended and wait_ms, sync held_ms, ptes walked per
+sync. (Not rounds: it counts fewer of the failed tries now.)
+
+cohost_sync=0 (also at run time, in /sys/module/kernel/parameters) brings all
+of the old ways back; each mm follows at its next sync. init_mm and mms with a
+stub keep the one range.
+
+In "cohost: profile waits": sync skipped (returns without the lock), ranges
+and merged; flush nested (done with a sync) and all (the whole mm unmapped).
+A second line takes what does not fit into the first.
+
+---
+
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+index ec0b24cd2..9e1e54295 100644
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -88,6 +88,12 @@ enum um_prof_counter {
+ 	 * page tables of the range, and those that needed something
+ 	 */
+ 	UM_SYNCS, UM_SYNCS_EMPTY, UM_SYNC_TICKS, UM_SYNC_WALKED, UM_SYNC_ACTED,
++	/*
++	 * cohost_sync: ranges those syncs had, two ranges made one because
++	 * there were too many, returns to the guest that needed no sync and
++	 * did not take the lock (with cohost_sync=0 only those of cohost_svc=)
++	 */
++	UM_SYNC_RANGE_CNT, UM_SYNC_MERGES, UM_SYNC_SKIPS,
+ 	/*
+ 	 * um_cohost_flush_user() that dropped something: calls, pages of the
+ 	 * range, calls for a range of 1 GiB and more (not in pages: that is
+@@ -95,6 +101,11 @@ enum um_prof_counter {
+ 	 * signal to another process, time of all
+ 	 */
+ 	UM_FLUSHES, UM_FLUSH_PAGES, UM_FLUSH_WIDE, UM_FLUSH_SHOOT, UM_FLUSH_TICKS,
++	/*
++	 * a gather that ended while another was open: done with a sync, or
++	 * by unmapping the whole mm (which counts above as well)
++	 */
++	UM_FLUSH_NESTED, UM_FLUSH_NESTED_ALL,
+ 	/*
+ 	 * do_op_one_page(): pages that needed a second round (a fault, as a
+ 	 * rule), rounds after that, sleeps of a jiffy, pages given up on
+diff --git a/arch/um/include/asm/mmu.h b/arch/um/include/asm/mmu.h
+index b2d735c82..b7d34495d 100644
+--- a/arch/um/include/asm/mmu.h
++++ b/arch/um/include/asm/mmu.h
+@@ -10,6 +10,7 @@
+ #include <linux/mutex.h>
+ #include <linux/spinlock.h>
+ #include <mm_id.h>
++#include <asm/sync_ranges.h>
+ 
+ struct cohost_svc_mm;
+ 
+@@ -19,10 +20,18 @@ typedef struct mm_context {
+ 
+ 	struct list_head list;
+ 
+-	/* Address range in need of a TLB sync */
++	/* Address ranges in need of a TLB sync */
+ 	spinlock_t sync_tlb_lock;
+-	unsigned long sync_tlb_range_from;
+-	unsigned long sync_tlb_range_to;
++	struct um_sync_ranges sync_ranges;
++	/*
++	 * cohost_sync=1, a co-hosted user mm, all under its page_table_lock:
++	 * sync_fine says that the switch is on for this mm (it follows the
++	 * parameter, see sync_mode()). Then sync_cleared is a range with the
++	 * present PTEs that were cleared and not flushed yet; what was in it
++	 * before is in sync_ranges, or synced.
++	 */
++	int sync_fine;
++	struct um_sync_range sync_cleared;
+ 
+ 	/*
+ 	 * Co-hosted (android/docs/cohost.md): this mm is run by a host process
+diff --git a/arch/um/include/asm/pgtable.h b/arch/um/include/asm/pgtable.h
+index 1a3068c5e..0e53cd6c8 100644
+--- a/arch/um/include/asm/pgtable.h
++++ b/arch/um/include/asm/pgtable.h
+@@ -216,21 +216,9 @@ static inline void set_pte(pte_t *pteptr, pte_t pteval)
+ 
+ #define PFN_PTE_SHIFT		PAGE_SHIFT
+ 
+-static inline void um_tlb_mark_sync(struct mm_struct *mm, unsigned long start,
+-				    unsigned long end)
+-{
+-	guard(spinlock_irqsave)(&mm->context.sync_tlb_lock);
+-
+-	if (!mm->context.sync_tlb_range_to) {
+-		mm->context.sync_tlb_range_from = start;
+-		mm->context.sync_tlb_range_to = end;
+-	} else {
+-		if (start < mm->context.sync_tlb_range_from)
+-			mm->context.sync_tlb_range_from = start;
+-		if (end > mm->context.sync_tlb_range_to)
+-			mm->context.sync_tlb_range_to = end;
+-	}
+-}
++/* kernel/tlb.c: the page tables of [start, end) have marks for um_tlb_sync() */
++extern void um_tlb_mark_sync(struct mm_struct *mm, unsigned long start,
++			     unsigned long end);
+ 
+ #define set_ptes set_ptes
+ static inline void set_ptes(struct mm_struct *mm, unsigned long addr,
+@@ -250,6 +238,57 @@ static inline void set_ptes(struct mm_struct *mm, unsigned long addr,
+ 	um_tlb_mark_sync(mm, addr, addr + length);
+ }
+ 
++/*
++ * cohost_sync=1: a present PTE of a co-hosted user mm was cleared, so its page
++ * may still be mapped in the host. The flush that says so to um_tlb_sync()
++ * comes later, after the page table lock was dropped in a gather. A sync that
++ * another thread's flush relies on (um_tlb_flush_nested()) must find it
++ * before, so it is noted here. This runs once per page of a munmap(): the page
++ * table lock, which is held, protects the range, and only one that is far
++ * from the last takes the lock (and host calls) of um_tlb_mark_sync().
++ */
++static inline void um_tlb_mark_cleared(struct mm_struct *mm, unsigned long addr)
++{
++	struct um_sync_range *c = &mm->context.sync_cleared;
++	unsigned long end = addr + PAGE_SIZE;
++
++	if (c->to && addr <= c->to + PMD_SIZE && end + PMD_SIZE >= c->from) {
++		c->from = min(c->from, addr);
++		c->to = max(c->to, end);
++		return;
++	}
++	if (c->to)
++		um_tlb_mark_sync(mm, c->from, c->to);
++	c->from = addr;
++	c->to = end;
++}
++
++#define __HAVE_ARCH_PTEP_GET_AND_CLEAR
++static inline pte_t ptep_get_and_clear(struct mm_struct *mm, unsigned long addr,
++				       pte_t *ptep)
++{
++	pte_t pte = READ_ONCE(*ptep);
++
++	pte_clear(mm, addr, ptep);
++	if (mm->context.sync_fine && pte_present(pte))
++		um_tlb_mark_cleared(mm, addr);
++	return pte;
++}
++
++/* full: the mm has no users any more, nobody syncs it */
++#define __HAVE_ARCH_PTEP_GET_AND_CLEAR_FULL
++static inline pte_t ptep_get_and_clear_full(struct mm_struct *mm, unsigned long addr,
++					    pte_t *ptep, int full)
++{
++	pte_t pte;
++
++	if (!full)
++		return ptep_get_and_clear(mm, addr, ptep);
++	pte = READ_ONCE(*ptep);
++	pte_clear(mm, addr, ptep);
++	return pte;
++}
++
+ #define __HAVE_ARCH_PTE_SAME
+ static inline int pte_same(pte_t pte_a, pte_t pte_b)
+ {
+diff --git a/arch/um/include/asm/sync_ranges.h b/arch/um/include/asm/sync_ranges.h
+new file mode 100644
+index 000000000..af72bc127
+--- /dev/null
++++ b/arch/um/include/asm/sync_ranges.h
+@@ -0,0 +1,112 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * What of an mm's page tables may have sync marks: at most UM_SYNC_RANGES
++ * address ranges [from, to), sorted, none touching the next. Plain C with no
++ * locking, so that a test in user space can include it.
++ */
++#ifndef __UM_SYNC_RANGES_H
++#define __UM_SYNC_RANGES_H
++
++#ifdef __KERNEL__
++#include <linux/compiler.h>
++#include <linux/minmax.h>
++#endif
++
++/*
++ * Adding one looks at all of them, which is little next to the two host calls
++ * of the lock. Too few cost more: a sync walks what lies between two that
++ * became one.
++ */
++#define UM_SYNC_RANGES	32
++
++struct um_sync_range {
++	unsigned long from, to;
++};
++
++struct um_sync_ranges {
++	int nr;		/* 0: nothing marked; never 0 in passing while a range is added */
++	struct um_sync_range r[UM_SYNC_RANGES + 1];	/* one more while adding */
++};
++
++/*
++ * One range over all that was marked, as before cohost_sync. An empty one
++ * counts too, unless it ends at 0.
++ */
++static inline void um_sync_ranges_hull(struct um_sync_ranges *s, unsigned long from,
++				       unsigned long to)
++{
++	int n = READ_ONCE(s->nr);
++
++	if (n) {
++		from = min(from, s->r[0].from);
++		to = max(to, s->r[n - 1].to);
++	}
++	s->r[0].from = from;
++	s->r[0].to = to;
++	WRITE_ONCE(s->nr, to ? 1 : 0);
++}
++
++/*
++ * Add [from, to). If there are too many ranges then, the two with the least
++ * between them become one: what lies between is walked for nothing. Returns
++ * whether that was so.
++ */
++static inline int um_sync_ranges_add(struct um_sync_ranges *s, unsigned long from,
++				     unsigned long to)
++{
++	struct um_sync_range *r = s->r;
++	int n = READ_ONCE(s->nr), i, j, k, full = 0;
++
++	if (from >= to)
++		return 0;
++	for (i = 0; i < n && r[i].to < from; i++)
++		;
++	if (i < n && r[i].from <= from && r[i].to >= to)
++		return 0;
++	/* i..j-1 overlap or touch it */
++	for (j = i; j < n && r[j].from <= to; j++)
++		;
++	if (i < j) {
++		r[i].from = min(from, r[i].from);
++		r[i].to = max(to, r[j - 1].to);
++		if (j > i + 1)
++			for (k = i + 1; j < n; k++, j++)
++				r[k] = r[j];
++		else
++			k = n;
++		n = k;
++	} else {
++		for (k = n; k > i; k--)
++			r[k] = r[k - 1];
++		r[i].from = from;
++		r[i].to = to;
++		n++;
++	}
++	if (n > UM_SYNC_RANGES) {
++		for (k = 0, i = 1; i < n - 1; i++)
++			if (r[i + 1].from - r[i].to < r[k + 1].from - r[k].to)
++				k = i;
++		r[k].to = r[k + 1].to;
++		for (n--, k++; k < n; k++)
++			r[k] = r[k + 1];
++		full = 1;
++	}
++	WRITE_ONCE(s->nr, n);
++	return full;
++}
++
++/*
++ * Without the lock this may be wrong while another range is being added,
++ * either way: only for a caller that comes again.
++ */
++static inline int um_sync_ranges_cover(const struct um_sync_ranges *s, unsigned long addr)
++{
++	int n = READ_ONCE(s->nr), i;
++
++	for (i = 0; i < n; i++)
++		if (addr >= READ_ONCE(s->r[i].from) && addr < READ_ONCE(s->r[i].to))
++			return 1;
++	return 0;
++}
++
++#endif
+diff --git a/arch/um/include/asm/tlb.h b/arch/um/include/asm/tlb.h
+index 0422467bd..f5a3cc61b 100644
+--- a/arch/um/include/asm/tlb.h
++++ b/arch/um/include/asm/tlb.h
+@@ -6,6 +6,27 @@
+ 
+ #include <asm/tlbflush.h>
+ #include <asm/cacheflush.h>
++
++#define tlb_flush tlb_flush
++static inline void tlb_flush(struct mmu_gather *tlb);
++
+ #include <asm-generic/tlb.h>
+ 
++/*
++ * The generic one, but for tlb_finish_mmu() setting fullmm because another
++ * gather of the mm is open: see um_tlb_flush_nested(). (The other fullmm,
++ * tlb_gather_mmu_fullmm(), is for an mm without users.)
++ */
++static inline void tlb_flush(struct mmu_gather *tlb)
++{
++	if (tlb->fullmm || tlb->need_flush_all) {
++		if (!um_tlb_flush_nested(tlb->mm))
++			flush_tlb_mm(tlb->mm);
++	} else if (tlb->end) {
++		struct vm_area_struct vma = { .vm_mm = tlb->mm };
++
++		flush_tlb_range(&vma, tlb->start, tlb->end);
++	}
++}
++
+ #endif
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+index 52a256175..152e2a2f6 100644
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -38,6 +38,8 @@
+  */
+ 
+ extern int um_tlb_sync(struct mm_struct *mm);
++extern bool um_tlb_flush_nested(struct mm_struct *mm);
++extern int cohost_sync;		/* kernel/tlb.c */
+ extern void um_cohost_flush_user(struct mm_struct *mm, unsigned long start,
+ 				 unsigned long end);
+ extern unsigned long um_user_drops, um_user_shootdowns, um_user_shot,
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index db04282c7..bfe8424bd 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -427,23 +427,41 @@ static void cohost_sync_user(struct mm_struct *mm)
+ void cohost_exec_user_exit(struct uml_pt_regs *r)
+ {
+ 	const struct cohost_test_ops *ops = READ_ONCE(cohost_test_ops);
++	struct mm_struct *mm;
++	int home;
+ 
+ 	if (ops)
+ 		ops->user_exit();
+ 	interrupt_end();
+ 	/*
+-	 * cohost_svc=: um_tlb_sync() turns interrupts off and on again, two
+-	 * host calls, which is most of what is left of a short syscall. With
+-	 * no range marked it does nothing else, so look first. What this
+-	 * thread changed it has marked itself, and sees. A sibling syncing the
+-	 * range clears it only after its host mmap()s and munmap()s are done.
+-	 * And what a sibling marks from now on it syncs on its own way out,
+-	 * or has dropped from this process with a flush, as before.
++	 * um_tlb_sync() takes the page table lock, for which it may have to
++	 * wait, and turns interrupts off and on again, two host calls: most of
++	 * what is left of a short syscall. With no range marked it does nothing
++	 * else, so look first (cohost_sync=1, and always with cohost_svc=).
++	 *
++	 * Nothing of cohost_svc is needed for that. What this thread changed
++	 * in the page tables it has marked itself, and sees the mark, or that a
++	 * sibling's sync has dealt with it: that sync says "no range" with a
++	 * release, after its last host mmap() and munmap(), and takes with it
++	 * only marks made before it began (sync_tlb_lock is held all along).
++	 * What a sibling, or another process, has changed and not marked yet,
++	 * or marks from now on, is no different from the same change a moment
++	 * later, with this thread in the guest: whoever makes it drops it from
++	 * this process with a flush before a page is freed or the change is
++	 * relied on. A sync that failed leaves its ranges, so this one tries
++	 * again. cohost_home: the mm has been marked whole and synced (or that
++	 * is going on, and then there is a range) by this process; after an
++	 * execve() it is 0 until then.
+ 	 */
+-	if (cohost_svc_on && READ_ONCE(current->mm->context.cohost_home) &&
+-	    !smp_load_acquire(&current->mm->context.sync_tlb_range_to))
++	mm = current->mm;
++	home = READ_ONCE(mm->context.cohost_home);
++	if (home && (READ_ONCE(mm->context.sync_fine) ? home == os_cohost_host_pid() :
++							cohost_svc_on) &&
++	    !smp_load_acquire(&mm->context.sync_ranges.nr)) {
++		um_prof_add(UM_SYNC_SKIPS, 1);
+ 		return;
+-	cohost_sync_user(current->mm);
++	}
++	cohost_sync_user(mm);
+ }
+ 
+ /*
+@@ -562,11 +580,12 @@ static void cohost_resync_page(struct mm_struct *mm, unsigned long addr)
+ 		um_tlb_mark_sync(mm, page, page + PAGE_SIZE);
+ 		atomic_inc(&cohost_stat_refaults);
+ 	} else if (unlikely(pte_present(*pte) &&
+-			    (page < READ_ONCE(mm->context.sync_tlb_range_from) ||
+-			     page >= READ_ONCE(mm->context.sync_tlb_range_to)))) {
++			    !um_sync_ranges_cover(&mm->context.sync_ranges, page))) {
+ 		/*
+ 		 * A mark no sync would find: the fault would come back for
+-		 * ever. The range only grows while the PTE lock is held.
++		 * ever. The ranges only grow while the PTE lock is held. (A
++		 * flush adding one may make this look wrong once: marking it
++		 * again does no harm, and a fault that comes back looks again.)
+ 		 */
+ 		um_tlb_mark_sync(mm, page, page + PAGE_SIZE);
+ 	}
+@@ -669,8 +688,8 @@ static __always_inline int cohost_fault_full(unsigned long addr, unsigned long i
+ 	 * faults again after its handler. An error here instead would turn
+ 	 * a userfault interrupted by a signal into a SIGSEGV.
+ 	 */
+-	CXT("cx fault resolved", current->mm->context.sync_tlb_range_from,
+-	    current->mm->context.sync_tlb_range_to);
++	CXT("cx fault resolved", current->mm->context.sync_ranges.r[0].from,
++	    current->mm->context.sync_ranges.nr);
+ 	/*
+ 	 * around (cohost_around): the page and its neighbours straight from
+ 	 * their PTEs, as far as the sync would not map them. If that does not
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+index 042c2df37..cd0ae2f14 100644
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -1006,17 +1006,17 @@ static void prof_put_cnt(struct prof_text *t, long *v, const char *what, bool si
+ 
+ 	for (i = 0; since && i < UM_PROF_CNTS; i++)
+ 		v[i] -= READ_ONCE(prof_cnt_last[i]);
+-	prof_section(t, what, 1);
++	prof_section(t, what, 2);	/* the second only for very long numbers */
+ 	prof_item(t, " ptl contended %ld rounds %ld wait_ms %lu max_us %llu", v[UM_PTL_WAITS],
+ 		  v[UM_PTL_ROUNDS], prof_ms(v[UM_PTL_TICKS]),
+ 		  os_prof_ns(atomic_long_read(&um_prof_max[UM_PTL_MAX])) / 1000);
+-	prof_item(t, "; sync %ld empty %ld held_ms %lu max_us %llu ptes walked %ld acted %ld",
+-		  v[UM_SYNCS], v[UM_SYNCS_EMPTY], prof_ms(v[UM_SYNC_TICKS]),
++	prof_item(t, "; sync %ld empty %ld skipped %ld held_ms %lu max_us %llu ranges %ld merged %ld ptes walked %ld acted %ld",
++		  v[UM_SYNCS], v[UM_SYNCS_EMPTY], v[UM_SYNC_SKIPS], prof_ms(v[UM_SYNC_TICKS]),
+ 		  os_prof_ns(atomic_long_read(&um_prof_max[UM_SYNC_MAX])) / 1000,
+-		  v[UM_SYNC_WALKED], v[UM_SYNC_ACTED]);
+-	prof_item(t, "; flush %ld pages %ld wide %ld shoot %ld ms %lu", v[UM_FLUSHES],
+-		  v[UM_FLUSH_PAGES], v[UM_FLUSH_WIDE], v[UM_FLUSH_SHOOT],
+-		  prof_ms(v[UM_FLUSH_TICKS]));
++		  v[UM_SYNC_RANGE_CNT], v[UM_SYNC_MERGES], v[UM_SYNC_WALKED], v[UM_SYNC_ACTED]);
++	prof_item(t, "; flush %ld pages %ld wide %ld shoot %ld ms %lu nested %ld all %ld",
++		  v[UM_FLUSHES], v[UM_FLUSH_PAGES], v[UM_FLUSH_WIDE], v[UM_FLUSH_SHOOT],
++		  prof_ms(v[UM_FLUSH_TICKS]), v[UM_FLUSH_NESTED], v[UM_FLUSH_NESTED_ALL]);
+ 	prof_item(t, "; uaccess faults %ld again %ld sleeps %ld failed %ld", v[UM_UA_FAULTS],
+ 		  v[UM_UA_AGAIN], v[UM_UA_SLEEPS], v[UM_UA_FAILED]);
+ }
+@@ -1168,7 +1168,8 @@ void cohost_prof_show(struct seq_file *m)
+ 		return;
+ 	prof_cnt_read(w->cnt);
+ 	prof_put_cnt(&w->t, w->cnt, "total", false);
+-	seq_printf(m, "profile_total%s\n", w->t.line[0] + strlen(PROF_HEAD "total"));
++	for (i = 0; i < w->t.n; i++)
++		seq_printf(m, "profile_total%s\n", w->t.line[i] + strlen(PROF_HEAD "total"));
+ 	w->t.n = 0;
+ 	if (cohost_prof_on)
+ 		prof_show_now(m, &w->t, w->cnt);
+diff --git a/arch/um/kernel/cohost_test.c b/arch/um/kernel/cohost_test.c
+index e34e35457..3b6ab7522 100644
+--- a/arch/um/kernel/cohost_test.c
++++ b/arch/um/kernel/cohost_test.c
+@@ -1117,7 +1117,7 @@ static int borrowed_exec(void *p)
+ 	mmap_read_lock(t->mm);
+ 	flush_tlb_mm(t->mm);		/* mark every VMA for sync */
+ 	mmap_read_unlock(t->mm);
+-	CXT("cx marked", t->mm->context.sync_tlb_range_from, t->mm->context.sync_tlb_range_to);
++	CXT("cx marked", t->mm->context.sync_ranges.r[0].from, t->mm->context.sync_ranges.nr);
+ 	t->sync_err = um_tlb_sync(t->mm);
+ 	CXT("cx synced", t->sync_err, 0);
+ 	if (t->sync_err)
+diff --git a/arch/um/kernel/skas/mmu.c b/arch/um/kernel/skas/mmu.c
+index 84e431ab7..ffd958ea4 100644
+--- a/arch/um/kernel/skas/mmu.c
++++ b/arch/um/kernel/skas/mmu.c
+@@ -13,6 +13,7 @@
+ #include <asm/sections.h>
+ #include <asm/mmu_context.h>
+ #include <asm/cohost.h>
++#include <asm/tlbflush.h>
+ #include <as-layout.h>
+ #include <os.h>
+ #include <skas.h>
+@@ -70,6 +71,10 @@ int init_new_context(struct task_struct *task, struct mm_struct *mm)
+ 	mm->context.cohost = current->mm && current->mm->context.cohost;
+ 	mm->context.cohost_home = 0;	/* not the parent's: set by its own first sync */
+ 	mm->context.svc = NULL;		/* nor this: arch_dup_mmap() */
++	/* a fork marks all it copies; the parent's ranges mean nothing here */
++	mm->context.sync_ranges.nr = 0;
++	mm->context.sync_cleared.to = 0;
++	mm->context.sync_fine = mm->context.cohost && READ_ONCE(cohost_sync);
+ 	if (mm->context.cohost) {
+ 		new_id->pid = -1;
+ 		new_id->stack = 0;
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 21db7a63e..f8d09f30b 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -5,6 +5,7 @@
+ 
+ #include <linux/log2.h>
+ #include <linux/mm.h>
++#include <linux/mm_inline.h>
+ #include <linux/module.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sizes.h>
+@@ -24,6 +25,7 @@ struct vm_ops {
+ 	int batch;		/* 0077: map runs of contiguous pages with one mmap() */
+ 	int lazy;		/* cohost_lazy: an old PTE is unmapped, not mapped without read access */
+ 	int drop;		/* unmap all that has a PTE or a mark: cohost_drop_mm() */
++	int fine;		/* cohost_sync: cleared PTEs are unmapped in runs */
+ 	struct mm_struct *user;	/* a co-hosted user mm: its pages go through cohost_phys_of() */
+ 	long *forget;		/* only clear the marks, and count the present PTEs here */
+ 	unsigned long walked, acted;	/* PTEs looked at, and those there was something to do for */
+@@ -416,6 +418,21 @@ static unsigned int unmap_run(struct vm_ops *ops, pte_t *pte, unsigned long addr
+ 	return n;
+ }
+ 
++/*
++ * cohost_sync: pte[0] is none and marked, val. How many like it follow, up to
++ * the end of the table: they all are val, so no snapshots are needed. A
++ * MADV_DONTNEED or munmap() leaves them, and with one munmap() each a sync
++ * would hold the page table lock for long.
++ */
++static unsigned int none_run(pte_t *pte, unsigned long addr, unsigned long end, pte_t val)
++{
++	unsigned int n = 1, max = (end - addr + PAGE_SIZE - 1) >> PAGE_SHIFT;
++
++	while (n < max && pte_val(READ_ONCE(pte[n])) == pte_val(val))
++		n++;
++	return n;
++}
++
+ /*
+  * um_cohost_lazy_start(): the marks go, and nothing is done in the host.
+  * Relaxed: the page table lock orders this against every other writer.
+@@ -450,6 +467,7 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 	ops->walked += (end - addr) >> PAGE_SHIFT;
+ 	do {
+ 		unsigned int run = 1;	/* 0077: PTEs this round covers */
++		bool same = false;	/* all of them are val */
+ 		pte_t snap[UM_TLB_BATCH_MAX];
+ 
+ 		/*
+@@ -506,7 +524,10 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 			if (!pte_young(val))
+ 				atomic_long_inc(&um_tlb_old_mmaps);
+ 		} else {
+-			if (ops->batch || ops->lazy) {
++			if (ops->fine && pte_none(val)) {
++				same = true;
++				run = none_run(pte, addr, end, val);
++			} else if (ops->batch || ops->lazy) {
+ 				snap[0] = val;
+ 				run = unmap_run(ops, pte, addr, end, snap);
+ 			}
+@@ -525,9 +546,12 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 		if (run > 1 && !ret) {
+ 			unsigned int i;
+ 
+-			for (i = 1; i < run; i++)
+-				cmpxchg(&pte_val(pte[i]), pte_val(snap[i]),
+-					pte_val(pte_mkuptodate(snap[i])));
++			for (i = 1; i < run; i++) {
++				pte_t was = same ? val : snap[i];
++
++				cmpxchg(&pte_val(pte[i]), pte_val(was),
++					pte_val(pte_mkuptodate(was)));
++			}
+ 			pte += run - 1;
+ 			addr += (run - 1) * PAGE_SIZE;
+ 		}
+@@ -548,25 +572,38 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+  * hostdev.c's is not there yet, see um_hostdev_mmap(). (init_mm frees no
+  * tables, and may share its span with the kernel's image.)
+  *
+- * cmpxchg: munmap() clears these entries without the page table lock. Writing
+- * back what was read before could bring the freed table back.
++ * munmap() clears these entries without the page table lock, any time. So:
++ *  - cmpxchg: writing back what was read before could bring the freed table
++ *    back.
++ *  - *now is the entry as it was in one single look, without a mark, and the
++ *    caller goes on from that and does not read the entry again. If it was
++ *    cleared after the look, the table is still there (interrupts are off, and
++ *    tables are freed by RCU), and in it, marked, the PTEs that were cleared
++ *    before. If the caller saw "no mark" and in a second look "no table", it
++ *    would skip both, and the sync would drop the range with the pages still
++ *    mapped.
++ * The loop ends: each munmap() clears an entry once, and a new table needs the
++ * page table lock.
+  */
+-static int sync_table_mark(struct vm_ops *ops, unsigned long *entry,
+-			   unsigned long addr, unsigned long end, unsigned long size)
++static int sync_table_mark(struct vm_ops *ops, unsigned long *entry, unsigned long addr,
++			   unsigned long end, unsigned long size, unsigned long *now)
+ {
+-	unsigned long old = READ_ONCE(*entry);
++	unsigned long old;
+ 	int ret;
+ 
+-	if (likely(!(old & _PAGE_NEEDSYNC)))
+-		return 0;
+-	if (ops->mm_idp != &init_mm.context.id) {
+-		addr &= ~(size - 1);
+-		end = min(addr + (size - 1), TASK_SIZE - 1) + 1;
++	while (unlikely((old = READ_ONCE(*entry)) & _PAGE_NEEDSYNC)) {
++		if (ops->mm_idp != &init_mm.context.id) {
++			addr &= ~(size - 1);
++			end = min(addr + (size - 1), TASK_SIZE - 1) + 1;
++		}
++		ret = ops->unmap(ops->mm_idp, addr, end - addr);
++		if (!ret || !ops->user)
++			cmpxchg(entry, old, old & ~(unsigned long) _PAGE_NEEDSYNC);
++		if (ret)
++			return ret;
+ 	}
+-	ret = ops->unmap(ops->mm_idp, addr, end - addr);
+-	if (!ret || !ops->user)
+-		cmpxchg(entry, old, old & ~(unsigned long) _PAGE_NEEDSYNC);
+-	return ret;
++	*now = old;
++	return 0;
+ }
+ 
+ static inline int update_pmd_range(pud_t *pud, unsigned long addr,
+@@ -582,12 +619,7 @@ static inline int update_pmd_range(pud_t *pud, unsigned long addr,
+ 		pmd_t now;
+ 
+ 		next = pmd_addr_end(addr, end);
+-		ret = sync_table_mark(ops, &pmd_val(*pmd), addr, next, PMD_SIZE);
+-		/*
+-		 * Read once, after the host call: munmap() may clear it any
+-		 * time. The table itself stays while interrupts are off here.
+-		 */
+-		now = READ_ONCE(*pmd);
++		ret = sync_table_mark(ops, &pmd_val(*pmd), addr, next, PMD_SIZE, &pmd_val(now));
+ 		if (!ret && pmd_present(now))
+ 			ret = update_pte_range(&now, addr, next, ops);
+ 	} while (pmd++, addr = next, ((addr < end) && !ret));
+@@ -604,10 +636,12 @@ static inline int update_pud_range(p4d_t *p4d, unsigned long addr,
+ 
+ 	pud = pud_offset(p4d, addr);
+ 	do {
++		pud_t now;
++
+ 		next = pud_addr_end(addr, end);
+-		ret = sync_table_mark(ops, &pud_val(*pud), addr, next, PUD_SIZE);
+-		if (!ret && pud_present(*pud))
+-			ret = update_pmd_range(pud, addr, next, ops);
++		ret = sync_table_mark(ops, &pud_val(*pud), addr, next, PUD_SIZE, &pud_val(now));
++		if (!ret && pud_present(now))
++			ret = update_pmd_range(&now, addr, next, ops);
+ 	} while (pud++, addr = next, ((addr < end) && !ret));
+ 	return ret;
+ }
+@@ -622,10 +656,12 @@ static inline int update_p4d_range(pgd_t *pgd, unsigned long addr,
+ 
+ 	p4d = p4d_offset(pgd, addr);
+ 	do {
++		p4d_t now;
++
+ 		next = p4d_addr_end(addr, end);
+-		ret = sync_table_mark(ops, &p4d_val(*p4d), addr, next, P4D_SIZE);
+-		if (!ret && p4d_present(*p4d))
+-			ret = update_pud_range(p4d, addr, next, ops);
++		ret = sync_table_mark(ops, &p4d_val(*p4d), addr, next, P4D_SIZE, &p4d_val(now));
++		if (!ret && p4d_present(now))
++			ret = update_pud_range(&now, addr, next, ops);
+ 	} while (p4d++, addr = next, ((addr < end) && !ret));
+ 	return ret;
+ }
+@@ -738,11 +774,71 @@ static int cohost_drop_mm(struct mm_struct *mm, struct vm_ops *ops, int err)
+ 	return ret ? -ENOTRECOVERABLE : err;
+ }
+ 
++/*
++ * cohost_sync=1 (kernel command line, or /sys/module/kernel/parameters at run
++ * time; on by default; 0: all as before): co-hosted user mms sync only what
++ * has changed, and wait less for their one page table lock.
++ *  - What has marks is up to 32 ranges, not one from the lowest to the highest
++ *    (asm/sync_ranges.h). A sync walks all of them, with the lock held and
++ *    interrupts off, and two threads that fault far apart used to make every
++ *    page table in between part of it.
++ *  - The way back to the guest does not take the lock when there is no range:
++ *    cohost_exec_user_exit().
++ *  - Who waits for the lock looks at it first: user_ptl_lock().
++ *  - Two gathers at a time do not unmap the whole mm: um_tlb_flush_nested().
++ * init_mm and mms with a stub keep the single range.
++ */
++int cohost_sync = 1;
++core_param(cohost_sync, cohost_sync, int, 0644);
++
++void um_tlb_mark_sync(struct mm_struct *mm, unsigned long start, unsigned long end)
++{
++	struct um_sync_ranges *s = &mm->context.sync_ranges;
++	int full = 0;
++
++	scoped_guard(spinlock_irqsave, &mm->context.sync_tlb_lock) {
++		if (READ_ONCE(mm->context.sync_fine))
++			full = um_sync_ranges_add(s, start, end);
++		else
++			um_sync_ranges_hull(s, start, end);
++	}
++	if (full)
++		um_prof_add(UM_SYNC_MERGES, 1);
++}
++EXPORT_SYMBOL(um_tlb_mark_sync);
++
++/*
++ * In a sync of a co-hosted user mm, with both locks: what was cleared joins
++ * the ranges, and the mm's mode follows the parameter.
++ *
++ * Off to on only while no gather is open: one that began before has cleared
++ * PTEs without saying where (ptep_get_and_clear()), and um_tlb_flush_nested()
++ * would miss them. It holds the page table lock when it clears one, after it
++ * has counted itself, and the count goes down after its flush. So with the
++ * lock held and the count 0, all that was cleared is flushed, and whatever is
++ * cleared later sees the new mode. Nobody has to stop for the switch.
++ */
++static void sync_mode(struct mm_struct *mm)
++{
++	struct um_sync_range *c = &mm->context.sync_cleared;
++	int want = !!READ_ONCE(cohost_sync);
++
++	if (c->to) {		/* only ever with sync_fine */
++		if (um_sync_ranges_add(&mm->context.sync_ranges, c->from, c->to))
++			um_prof_add(UM_SYNC_MERGES, 1);
++		c->to = 0;
++	}
++	if (unlikely(mm->context.sync_fine != want) &&
++	    (!want || !mm_tlb_flush_pending(mm)))
++		WRITE_ONCE(mm->context.sync_fine, want);
++}
++
+ static int __um_tlb_sync_locked(struct mm_struct *mm)
+ {
++	struct um_sync_ranges *s = &mm->context.sync_ranges;
+ 	struct vm_ops ops = { };
+ 	unsigned long long t;
+-	int ret;
++	int ret, i;
+ 
+ 	guard(spinlock_irqsave)(&mm->context.sync_tlb_lock);
+ 
+@@ -752,9 +848,10 @@ static int __um_tlb_sync_locked(struct mm_struct *mm)
+ 
+ 		if (me && mm->context.cohost_home != me)
+ 			WRITE_ONCE(mm->context.cohost_home, me);
++		sync_mode(mm);
+ 	}
+ 
+-	if (mm->context.sync_tlb_range_to == 0) {
++	if (s->nr == 0) {
+ 		if (mm != &init_mm)
+ 			um_prof_add(UM_SYNCS_EMPTY, 1);
+ 		return 0;
+@@ -771,6 +868,7 @@ static int __um_tlb_sync_locked(struct mm_struct *mm)
+ 			ops.user = mm;
+ 			ops.batch = READ_ONCE(um_tlb_batch);
+ 			ops.lazy = READ_ONCE(cohost_lazy);
++			ops.fine = mm->context.sync_fine;
+ 		}
+ 	} else if (mm == &init_mm) {
+ 		ops.mmap = kern_map;
+@@ -781,13 +879,14 @@ static int __um_tlb_sync_locked(struct mm_struct *mm)
+ 	}
+ 
+ 	t = os_prof_clock();
+-	ret = update_range(mm, mm->context.sync_tlb_range_from,
+-			   mm->context.sync_tlb_range_to, &ops);
++	for (i = 0, ret = 0; i < s->nr && !ret; i++)
++		ret = update_range(mm, s->r[i].from, s->r[i].to, &ops);
+ 	if (unlikely(ret) && ops.user)
+ 		ret = cohost_drop_mm(mm, &ops, ret);
+ 	if (mm != &init_mm) {
+ 		t = os_prof_clock() - t;
+ 		um_prof_add(UM_SYNCS, 1);
++		um_prof_add(UM_SYNC_RANGE_CNT, s->nr);
+ 		um_prof_add(UM_SYNC_TICKS, t);
+ 		um_prof_add(UM_SYNC_WALKED, ops.walked);
+ 		um_prof_add(UM_SYNC_ACTED, ops.acted);
+@@ -799,8 +898,8 @@ static int __um_tlb_sync_locked(struct mm_struct *mm)
+ 	} else if (ret == -ENOMEM)
+ 		report_enomem();
+ 
+-	mm->context.sync_tlb_range_from = 0;
+-	mm->context.sync_tlb_range_to = 0;
++	/* after the last host call: cohost_exec_user_exit() looks without a lock */
++	smp_store_release(&s->nr, 0);
+ 
+ 	return ret;
+ }
+@@ -829,24 +928,40 @@ static int __um_tlb_sync_locked(struct mm_struct *mm)
+  * 0057: a user shootdown is a host signal to the home now, which no home
+  * thread ever blocks, so it no longer needs this CPU to take an IPI. The
+  * loop stays, as defence in depth (kvm_shoot() is still an IPI).
++ *
++ * cohost_sync: turning interrupts off and on is two host calls, and a try
++ * that must fail is not worth them: while the lock is taken, or somebody
++ * queues for it (then a try fails too), wait by reading it. Interrupts are
++ * on meanwhile, so all of the above holds: they are off only for a try, and
++ * after one that worked. (UM_PTL_ROUNDS counts failed tries, so far fewer than
++ * without: compare UM_PTL_WAITS and UM_PTL_TICKS between the two.)
+  */
+ static inline unsigned long user_ptl_lock(struct mm_struct *mm)
+ {
++	bool look = READ_ONCE(mm->context.sync_fine);
+ 	unsigned long long t;
+ 	unsigned long flags;
+-	long rounds = 0;
++	long rounds = 0;		/* tries that failed */
+ 
+ 	WARN_ON_ONCE(irqs_disabled());
+-	local_irq_save(flags);
+-	if (likely(spin_trylock(&mm->page_table_lock)))
+-		return flags;
+-	t = os_prof_clock();
+-	do {
++	if (!look || likely(!spin_is_locked(&mm->page_table_lock))) {
++		local_irq_save(flags);
++		if (likely(spin_trylock(&mm->page_table_lock)))
++			return flags;
+ 		local_irq_restore(flags);
+-		cpu_relax();
++		rounds++;
++	}
++	t = os_prof_clock();
++	for (;;) {
++		do {
++			cpu_relax();
++		} while (look && spin_is_locked(&mm->page_table_lock));
+ 		local_irq_save(flags);
++		if (spin_trylock(&mm->page_table_lock))
++			break;
++		local_irq_restore(flags);
+ 		rounds++;
+-	} while (!spin_trylock(&mm->page_table_lock));
++	}
+ 	t = os_prof_clock() - t;
+ 	um_prof_add(UM_PTL_WAITS, 1);
+ 	um_prof_add(UM_PTL_ROUNDS, rounds);
+@@ -926,8 +1041,8 @@ bool um_cohost_lazy_start(struct mm_struct *mm)
+ 			} else
+ 				update_p4d_range(pgd, addr, next, &ops);
+ 		} while (pgd++, addr = next, addr < TASK_SIZE);
+-		mm->context.sync_tlb_range_from = 0;
+-		mm->context.sync_tlb_range_to = 0;
++		mm->context.sync_cleared.to = 0;
++		smp_store_release(&mm->context.sync_ranges.nr, 0);
+ 	}
+ 	spin_unlock_irqrestore(&mm->page_table_lock, flags);
+ 	atomic_long_inc(&um_lazy.children);
+@@ -1273,6 +1388,111 @@ void flush_tlb_mm(struct mm_struct *mm)
+ 		um_cohost_flush_user(mm, lo, hi);
+ }
+ 
++/*
++ * cohost_sync: tlb_finish_mmu() found another gather of mm open and wants
++ * everything flushed. True: done. False: the caller calls flush_tlb_mm(), as
++ * it always did with cohost_sync=0.
++ *
++ * What it needs. The other gather has cleared PTEs and not flushed them, so
++ * its pages may still be mapped, and it does not say which. This thread may
++ * have found such a PTE none and is about to tell the guest that the page is
++ * gone. And its own pages, about to be freed, and the range they were in was
++ * just thrown away. For flush_tlb_mm() that means the whole mm: munmap() of
++ * all the process's mappings, and each page in use faults again. (And not even
++ * all: only from the first VMA to the last. A munmap() beyond them, whose VMA
++ * is gone already, stayed mapped when its pages were freed.)
++ *
++ * But the page tables say what may be mapped and should not be. For every
++ * address, whenever the page table lock is free:
++ *  1. The host maps nothing there, or what the PTE says and no more access than
++ *     it gives, or else there is a mark, in the PTE or in an entry above it.
++ *     - Generic code writes a user PTE only with set_ptes() and pte_clear(),
++ *       and both mark it (set_pte(), _PAGE_NEEDSYNC as the empty value). The
++ *       lock is held: UML has no split page table locks.
++ *     - Marks go only after the host call that made them untrue, with the lock
++ *       held (update_pte_range(), around_map()), or when nothing is mapped at
++ *       all (um_cohost_lazy_start()).
++ *     - A table that is freed takes its marks along, so its entry is marked,
++ *       which stands for the entry's whole span and survives a new table:
++ *       sync_table_mark(), pmd_populate(). Only this is done without the lock
++ *       (munmap(), with the mmap lock held for reading).
++ *     - "What the PTE says" is the shadow of its page for cohost_svc. Shadows
++ *       are not freed before the mm, and svc_lose() flushes each one itself.
++ *     - A munmap() by a flush, here or by a signal, only takes away.
++ *     - An old PTE is mapped without access, or not at all: less than it gives.
++ *  2. An address the host maps and that has a mark is in sync_ranges, or in
++ *     sync_cleared. set_ptes() and the code that marks a PTE again to have it
++ *     mapped add it themselves, ptep_get_and_clear() does if the PTE was
++ *     present. If it was not, either nothing was mapped, or it had a mark
++ *     and is in there since then. A freed table had only PTEs that were
++ *     cleared before, so the ranges lead to its entry. Both are emptied by a
++ *     sync that has done all of it, or not at all. (All of it: also when a
++ *     munmap() frees the tables under it. sync_table_mark() has the one look
++ *     at an entry that makes it either unmap its span or walk the old table.)
++ * So a sync now, with the lock, unmaps all that any gather has cleared up to
++ * now, or waits for the thread that does. It maps pages on the way that the
++ * next exit would map anyway. A sync by a third thread at any time before is
++ * the same, only earlier. PTEs that a gather clears after this are not in the
++ * way: its own flush comes, and this thread did not see them.
++ *
++ * Host device mappings (hostdev.c) have no PTEs and thus no marks, and stay.
++ * flush_tlb_mm() takes them away for good.
++ *
++ * Only where that is possible: in the process that maps mm, with it still the
++ * task's own (after an execve() the same process maps another), interrupts on
++ * and the page table lock not held -- tlb_finish_mmu() never has it, and the
++ * gathers flush under it only with fullmm clear. And with sync_fine set: then
++ * it was set all the time since this gather began (sync_mode()), so for each
++ * PTE that this thread cleared or found cleared. If it goes off right now,
++ * that sync has done the work, and what others clear after it is not in the
++ * way, as above.
++ *
++ * Elsewhere, in another process above all, everything is unmapped. But not
++ * with flush_tlb_mm(), from the first VMA to the last: unmap_mapping_range()
++ * (a truncate) comes here with only the i_mmap lock held, and what it zaps may
++ * be in a VMA that a munmap() in the home has already taken out of the tree,
++ * with all of the other VMAs on one side of it. There are no ranges to add: a
++ * page dropped while its PTE is good comes back by faulting, and all PTEs that
++ * were cleared are in the ranges, or in sync_cleared.
++ */
++bool um_tlb_flush_nested(struct mm_struct *mm)
++{
++	int home = READ_ONCE(mm->context.cohost_home);
++
++	/* no users: an mm that goes away, tlb_gather_mmu_fullmm() */
++	if (!mm->context.cohost || atomic_read(&mm->mm_users) == 0)
++		return false;
++	if (!READ_ONCE(mm->context.sync_fine)) {
++		um_prof_add(UM_FLUSH_NESTED_ALL, 1);
++		return false;
++	}
++	smp_mb();	/* see asm/tlbflush.h */
++	if (mm != current->mm || irqs_disabled() || !home || home != os_cohost_host_pid()) {
++		/*
++		 * Not seen so far in the home itself. There a flush leaves an mm
++		 * with one user alone, and the next exit syncs only if there is
++		 * a range: sync_cleared alone would not make it.
++		 */
++		if (home && home == os_cohost_host_pid())
++			um_tlb_mark_sync(mm, 0, TASK_SIZE);
++		um_cohost_flush_user(mm, 0, TASK_SIZE);
++		um_prof_add(UM_FLUSH_NESTED_ALL, 1);
++		return true;
++	}
++	/*
++	 * Any other error means that the host refused a mapping, and all that
++	 * has a PTE or a mark is unmapped: cohost_drop_mm(). If it refused that
++	 * as well, try once more, with one munmap() that no limit of the host
++	 * can refuse. It takes the device mappings too, for good, so not
++	 * without need. The ranges are still there, and no thread gets back to
++	 * the guest before they are synced.
++	 */
++	if (um_tlb_sync(mm) == -ENOTRECOVERABLE)
++		um_cohost_flush_user(mm, 0, TASK_SIZE);
++	um_prof_add(UM_FLUSH_NESTED, 1);
++	return true;
++}
++
+ /*
+  * C2.3: user-page shootdown for co-hosted mms.
+  *
