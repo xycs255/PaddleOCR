@@ -68,7 +68,7 @@
 - **fork 太慢**：cohost 模式下创建进程比手机原生慢约 24 倍，宿主 clone 要拷贝约 1935 个 VMA。v128 写了两个默认关的开关（模板进程 `cohost_tmpl`、按需映射 `cohost_lazy`），效果没测过；进程池仍只有设计，见 `android/docs/cohost-fork-pool.md`。
 - **画面卡顿（#82）**：说好要做的 gfxinfo / SurfaceFlinger 帧统计还没做。
 - **GPU 直通（v134 起，Turnip 路线）能开进安卓了**：v135 在主力机上 2026-12-24 开了四次，都到桌面（第一次 13.1 秒）。默认关，每台单独开，只能在同址模式用。设计和接口见 `android/docs/gpu-turnip.md`。
-  - A830 上分块渲染（GMEM）画出来是错位的，`TU_DEBUG=sysmem` 就正常；v136 起驱动默认这样（Turnip 补丁 0004），**v136 还没在手机上验证**。根因没找到，别写成「GMEM 修好了」。`tiles.gmem` 报 `info=clean` 才能考虑去掉。
+  - A830 上分块渲染（GMEM）画出来是错位的，`TU_DEBUG=sysmem` 就正常；v136 起驱动默认这样（Turnip 补丁 0004），**v136 还没在手机上验证**。根因没找到，别写成「GMEM 修好了」。v136 在主力机上 `tiles.gmem` 报的是 `info=clean`，说明这个测试没能重现那种错位（或者补丁 0005 顺带修好了，没证据）：**不能凭它去掉 0004**，要用真的界面填 `gmem` 开机看过才算。
   - 系统界面崩过一次（Vulkan 界面 + 分块渲染，HWUI「device lost」），原因没查到。再出现先看摘要的「原生崩溃」、`kgslpt: hosterr` 和 `kgslpt: note of pid`。
   - 改 `cohost: fault #`、`cohost: lost`、`kgslpt: lost/all/hosterr/note` 这些行时，`LogDigest.Faults` 和 `GpuPass.java` 要一起改。
   - 只在主力机（A830）上开过；备用机的 A740 没试过。
