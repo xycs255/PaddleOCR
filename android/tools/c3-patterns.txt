@@ -3,18 +3,19 @@
 # 一行日志按文件顺序取第一个匹配的类别，所以 HANG 写在 FAIL 前面（"BUG: soft lockup" 算卡住，不算崩）。
 #   IGNORE：不算（写在最前面）。cohost_test 在 late initcall 里跑一两分钟，这期间 pid 1（还是 swapper/0）
 #     在 D 状态等它，hung task 检查（这个内核 20 秒）每 20 秒报一次，不是卡住
-#   HANG：卡住（看门狗、soft lockup、hung task、RCU stall）
+#   HANG：卡住（看门狗、soft lockup、hung task、RCU stall；最后一种有 detected stalls、self-detected stall、detected expedited stalls 三种写法）
 #   FAIL：崩了（panic、Oops、内核 BUG、同址进程丢了、借用进程死了、安卓 init 自己 abort；
 #     0059：入口栈被踩穿；0060：内核进程里客户机地址范围不是空的，「below guest_top: 0」才对；
 #     0065：goldfish pipe 驱动往宿主渲染器收发失败，之后所有 pipe 都作废，画图的程序全崩；
 #     0066：接收线程停下来的每一种原因（连接断了、没内存收大消息、对端关了）都有一行，R5 的 h2 就是它停了却没有一行）
-#   WARN：内核警告和 0035 的系统调用返回值检查。cohost-stress 里算 WRONG；c3-run 里只有参照（经典开机）没有的才算
+#   WARN：内核警告（这个内核打的是「WARNING: 文件:行 at 函数, CPU#n: …」，不是老内核的「WARNING: CPU: n …」）
+#     和 0035 的系统调用返回值检查。cohost-stress 里算 WRONG；c3-run 里只有参照（经典开机）没有的才算
 #     （0059：给新进程 / 新线程要不到栈，clone 返回了 EAGAIN，安卓里多半接着就有进程崩）
 IGNORE	INFO: task swapper/0:1 blocked for more than
 HANG	cohost: watchdog: cpu[0-9]+ stalled
 HANG	soft lockup
 HANG	blocked for more than [0-9]+ seconds
-HANG	rcu.*detected stall
+HANG	rcu.*detected (expedited )?stall
 HANG	workqueue lockup
 FAIL	Kernel panic
 FAIL	Oops
@@ -26,7 +27,7 @@ FAIL	cohost: entry stack overflow
 FAIL	below guest_top: [1-9]
 FAIL	goldfish_pipe: (write to|read from) host failed
 FAIL	goldfish_pipe: (connection to host renderer lost|no memory for|the renderer closed the socket|bad message from host|no interrupt)
-WARN	WARNING: CPU
+WARN	WARNING: 
 WARN	page allocation failure
 WARN	to user space \(
 WARN	cohost: user shootdown .* dropped

@@ -59,6 +59,9 @@ clang --target=aarch64-linux-gnu -static -O2 -fuse-ld=lld -s -o "$R/cohost-hello
 # T3（cohost-hello 的 android 项会 exec 它）：Android 用到的原语。只放静态的一份，动态的那份要 /lib 里的 glibc，
 # 没有它时打印「no cohost-android-dyn, dynamic skipped」
 clang --target=aarch64-linux-gnu -static -O2 -fuse-ld=lld -s -o "$R/cohost-android" "$HERE/cohost/cohost-android.c"
+# 同址快速路径（cohost_svc / cohost_lazy / cohost_tmpl 等开关）的正确性检查 + 测速：vm.cohost_selftest=/cohost-speed[,压力秒数][,检查名…]。
+# 用 NDK 编：要测的就是 bionic 的系统调用桩。编译和本机逻辑检查见 cohost/check-cohost-speed.sh
+"$NB/aarch64-linux-android30-clang" -static -O2 -Wall -Wextra -s -o "$R/cohost-speed" "$HERE/cohost/cohost-speed.c"
 # C1.9：它最后用 busybox sh 跑 cohost/cohost-sh.sh（busybox 是 Debian 的 busybox-static，bench/uml/build.sh 下载的那个）
 mkdir -p "$R/cohost" && cp "${BUSYBOX:-$HERE/../bench/uml/.work/busybox}" "$R/cohost/busybox" && cp "$HERE/cohost/cohost-sh.sh" "$R/cohost/"
 (cd "$R" && find . -mindepth 1 | cpio -o -H newc --owner=0:0 2>/dev/null) > "$APP/assets/vinit.cpio"
