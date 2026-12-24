@@ -229,23 +229,29 @@ public class SelfCheckTest {
 
   @Test public void networkTellsDnsFromConnection() throws Exception {
     k.fake("nc", "exit 1");
-    only(sc.run("127"), "net", SelfCheck.FAIL, "连不上外网");
-    k.fake("nc", "cat >/dev/null; printf 'HTTP/1.1 204 No Content\\r\\n\\r\\n'");
     String dumpsys = "case \"$1\" in power) echo mWakefulness=Awake;; connectivity) echo '%s';; window) echo mDisplayRotation=ROTATION_$(cat " + k.base + "/rot);; esac";
+    only(sc.run("127"), "net", SelfCheck.OK, "不过自检自己没连上");
+    k.fake("dumpsys", String.format(dumpsys, " NetworkAgentInfo{ Capabilities: INTERNET&TRUSTED }"));
+    only(check().run("127"), "net", SelfCheck.FAIL, "连不上外网（b.example 没有答复）");
+    k.fake("nc", "case \"$*\" in *443) exit 0;; esac; echo 'nc: connect: Connection refused' >&2; exit 1");
+    only(check().run("127"), "net", SelfCheck.WARN, "443 端口连得上，检测用的 80 端口不行（b.example nc: connect: Connection refused）");
+    k.fake("nc", "cat >/dev/null; printf 'HTTP/1.1 204 No Content\\r\\n\\r\\n'");
     k.fake("dumpsys", String.format(dumpsys, " NetworkAgentInfo{ Score(Policies : EVER_VALIDATED&ACCEPT_UNVALIDATED) Capabilities: INTERNET&TRUSTED }"));
-    only(check().run("127"), "net", SelfCheck.WARN, "还没把网络标成可用");
-    k.fake("dumpsys", String.format(dumpsys, " NetworkAgentInfo{ Score(Policies : EVER_VALIDATED&IS_VALIDATED) }"));
+    only(check().run("127"), "net", SelfCheck.WARN, "安卓还没确认能上网");
+    assertFalse(item(check().run("127"), "net").detail.contains("登录"));
     k.fake("nc", "exit 1");
     k.fake("ping", "echo 'ping: unknown host' >&2; exit 1");
     only(check().run("127"), "net", SelfCheck.FAIL, "域名解析不了；手机：[a.example, b.example]");
     k.fake("nc", "cat >/dev/null; printf 'HTTP/1.1 204 No Content\\r\\n\\r\\n'");
     k.fake("ping", "case \"$*\" in *b.example) echo 'PING b.example (1.2.3.4) 56(84) bytes of data.';; *) exit 1;; esac");
-    only(check().run("127"), "net", SelfCheck.OK, "这几个域名解析不了：a.example");
+    k.fake("dumpsys", String.format(dumpsys, " NetworkAgentInfo{ Score(Policies : EVER_VALIDATED&IS_VALIDATED) }"));
+    only(check().run("127"), "net", SelfCheck.OK, "安卓确认能上网，自检也连得上外网；这几个域名解析不了：a.example");
+    k.fake("dumpsys", String.format(dumpsys, " NetworkAgentInfo{ Capabilities: INTERNET&TRUSTED }"));
     k.fake("ping", "echo 'PING x (1.2.3.4) 56(84) bytes of data.'");
     k.fake("nc", "cat >/dev/null; case \"$*\" in *a.example*) echo 'HTTP/1.1 302 Found';; *) echo 'HTTP/1.1 204 No Content';; esac");
     assertFalse("第一个要登录就换下一个", item(check().run("127"), "net").detail.contains("登录"));
     k.fake("nc", "cat >/dev/null; case \"$*\" in *a.example*) echo 'HTTP/1.1 302 Found';; *) exit 1;; esac");
-    only(check().run("127"), "net", SelfCheck.OK, "可能要先登录");
+    only(check().run("127"), "net", SelfCheck.WARN, "可能要先登录");
     h.net = false;
     only(check().run("127"), "net", SelfCheck.SKIP, "没开网络");
   }

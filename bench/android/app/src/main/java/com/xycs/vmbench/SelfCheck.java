@@ -629,26 +629,35 @@ final class SelfCheck {
         + "cat j.jar >$J && chmod 444 $J || exit 1\ncd /\nCLASSPATH=$J timeout 30 app_process /system/bin --nice-name=vmtone com.xycs.vmclip.Tone\nexit $?");
   }
 
-  /** 先连安卓自己的联网检测用的那个地址；连不上再换别的：有的网络就是解析不了某一个，不能算虚拟机没网 */
+  /**
+   * 先连安卓自己的联网检测用的那个地址；连不上再换别的：有的网络就是解析不了某一个，不能算虚拟机没网。
+   * 安卓自己已经确认能上网（VALIDATED）的，就以它为准。
+   * toybox 的 nc 一读完标准输入就关掉发送方向，有的服务器见了直接断开、不答；所以发完请求让标准输入多开 3 秒。
+   */
   private Item net() throws IOException {
     if (!h.net()) return item(SKIP, "这台没开网络");
     List<String> hosts = h.netHosts();
-    String o = sh("ip= http= bad= r=\nfor H in " + String.join(" ", hosts) + "; do\n"
+    String o = sh("ip= http= bad= r= err= tls= up=\nfor H in " + String.join(" ", hosts) + "; do\n"
         + "i=$(timeout 6 sh -c \"exec ping -c 1 -W 3 $H\" 2>/dev/null | sed -n '1s/^[^(]*(\\([^)]*\\)).*/\\1/p')\n"
-        + "[ -n \"$i\" ] || { bad=$bad,$H; continue; }\nip=$i\n"
-        + "r=$(printf 'GET /generate_204 HTTP/1.1\\r\\nHost: %s\\r\\nConnection: close\\r\\n\\r\\n' $H | timeout 10 sh -c \"exec nc -w 8 $H 80\" 2>/dev/null | head -n 1)\n"
-        + "[ -n \"$r\" ] && http=$r\ncase $r in HTTP/1.?\" 204\"*) break;; esac\ndone\necho ip=$ip\necho \"http=$http\"\necho bad=${bad#,}\n"
+        + "[ -n \"$i\" ] || { bad=$bad,$H; continue; }\nip=$i up=$H\n"
+        + "r=$({ printf 'GET /generate_204 HTTP/1.1\\r\\nHost: %s\\r\\nConnection: close\\r\\n\\r\\n' $H; sleep 3; } | timeout 10 sh -c \"exec nc -w 8 $H 80\" 2>&1 | head -n 1)\n"
+        + "case $r in HTTP/*) http=$r;; '') err=\"$H 没有答复\";; *) err=\"$H $r\";; esac\ncase $r in HTTP/1.?\" 204\"*) break;; esac\ndone\n"
+        + "[ -z \"$http\" ] && [ -n \"$up\" ] && timeout 8 sh -c \"exec nc -w 6 -q 1 $up 443\" </dev/null >/dev/null 2>&1 && tls=1\n"
+        + "echo tls=$tls\necho ip=$ip\necho \"http=$http\"\necho \"err=$err\"\necho bad=${bad#,}\n"
         + "echo url=$(settings get global captive_portal_https_url 2>/dev/null)\n"
+        + "echo \"probe=$(logcat -d -s NetworkMonitor 2>/dev/null | grep PROBE_HTTPS | tail -n 1 | sed 's/.*PROBE_HTTPS //' | cut -c1-160)\"\n"
         + "echo ok=$(dumpsys connectivity 2>/dev/null | grep 'NetworkAgentInfo{' | grep -cE '(IS_|[&: ])VALIDATED')\nexit 0", 90_000, "查不了网络");
-    boolean http = val(o, "http").startsWith("HTTP/"), ip = !val(o, "ip").isEmpty(), valid = num(val(o, "ok"), 0) > 0;
-    String bad = val(o, "bad");
-    if (http) {
-      return item(valid ? OK : WARN, "连得上外网" + (valid ? "，安卓也认为网络正常"
-              : "，但安卓还没把网络标成可用（检测地址 " + val(o, "url") + "）：刚开机的话等一分钟再测，还这样就重启虚拟机")
-          + (val(o, "http").matches("HTTP/1\\.\\d 204.*") ? "" : "；检测地址答的不是 204（" + val(o, "http") + "），这个网络可能要先登录")
-          + (bad.isEmpty() ? "" : "；这几个域名解析不了：" + bad.replace(",", "、")));
+    String http = val(o, "http"), bad = val(o, "bad"), err = val(o, "err"), probe = val(o, "probe");
+    boolean valid = num(val(o, "ok"), 0) > 0;
+    String more = bad.isEmpty() ? "" : "；这几个域名解析不了：" + bad.replace(",", "、");
+    if (valid) return item(OK, "安卓确认能上网" + (http.isEmpty() ? "；不过自检自己没连上（" + err + "）" : "，自检也连得上外网") + more);
+    String android = "安卓还没确认能上网（检测地址 " + val(o, "url") + (probe.isEmpty() ? "" : "，最近一次：" + probe) + "）";
+    if (!http.isEmpty()) {
+      return item(WARN, "连得上外网，但" + android + "：刚开机的话等一分钟再测，还这样就重启虚拟机"
+          + (http.matches("HTTP/1\\.\\d 204.*") ? "" : "；检测地址答的不是 204（" + http + "），这个网络可能要先登录") + more);
     }
-    return item(FAIL, ip ? "域名能解析，但连不上外网" : "域名解析不了；" + h.netDetail(hosts));
+    if (!val(o, "tls").isEmpty()) return item(WARN, "网页用的 443 端口连得上，检测用的 80 端口不行（" + err + "）；" + android + more);
+    return item(FAIL, (val(o, "ip").isEmpty() ? "域名解析不了；" + h.netDetail(hosts) : "域名能解析，但连不上外网（" + err + "）") + "；" + android + more);
   }
 
   private Item rotate() throws IOException {

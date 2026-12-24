@@ -99,7 +99,7 @@ private fun CreateDriver() {
       } else if (!e.downloading && e.dlError == null) e.install()
       return@LaunchedEffect
     }
-    if (!imgReady) {
+    if (!store.image.ready()) {  // 现查：画这一帧以后刚好下完的话 imgReady 还是旧的，会把整个镜像再下一遍
       if (!e.downloading && e.dlError == null) e.install()
       return@LaunchedEffect
     }
