@@ -1,0 +1,136 @@
+package com.xycs.vmbench;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.robolectric.Shadows.shadowOf;
+
+import android.os.Looper;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.Arrays;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.annotation.Config;
+
+/** 刷新率接进引擎以后：给渲染器的模式表、命令行、补丁没打上时的退路、设置存盘。内核是一个 sh 脚本 */
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 35)
+public class RefreshEngineTest {
+  private VmEngine e;
+  private VmStore store;
+  private VmConfig c;
+  private File lib;
+
+  @Before public void setUp() throws Exception {
+    store = StoreFixture.fresh();
+    File d = new File(StoreFixture.files(), "android14");
+    assertTrue(d.isDirectory() || d.mkdirs());
+    for (String p : new String[] {"READY", "system.img", "vendor.img", "product.img", "system_ext.img", "system_dlkm.img"}) new File(d, p).createNewFile();
+    lib = new File(RuntimeEnvironment.getApplication().getCacheDir(), "fpslib");
+    lib.mkdirs();
+    RuntimeEnvironment.getApplication().getApplicationInfo().nativeLibraryDir = lib.getPath();
+    VmGfx.setForTest(0, null);
+    c = store.create("主力机");
+    StoreFixture.reopen();
+    e = VmEngine.get(RuntimeEnvironment.getApplication());
+    store = e.store;
+    c = store.find(c.id);
+    RefreshShadow.modes(60, 90, 120.00001f);
+  }
+
+  @After public void tearDown() {
+    VmGfx.setForTest(null, null);
+  }
+
+  private void kernel(String body) throws Exception {
+    File f = new File(lib, "libumlandroid.so");
+    Files.write(f.toPath(), ("#!/bin/sh\necho \"$*\" >>" + lib + "/boots\n" + body + "\nexit 0\n").getBytes(StandardCharsets.UTF_8));
+    assertTrue(f.setExecutable(true));
+    new File(lib, "boots").delete();
+  }
+
+  /** 开一次机，返回命令行 */
+  private String boot() throws Exception {
+    new File(lib, "boots").delete();
+    e.start(c);
+    int quiet = 0;
+    for (int i = 0; i < 3000 && quiet < 40; i++) {
+      Thread.sleep(10);
+      shadowOf(Looper.getMainLooper()).idle();
+      quiet = e.job != null || e.busy || e.running() ? 0 : quiet + 1;
+    }
+    return new String(Files.readAllBytes(new File(lib, "boots").toPath()), StandardCharsets.UTF_8);
+  }
+
+  private static boolean has(String cmd, String a) {
+    return Arrays.asList(cmd.trim().split("\\s+")).contains(a);
+  }
+
+  @Test public void aPatchableSystem() throws Exception {
+    kernel("echo 'vinit: fps patch ok'; echo sys.boot_completed=1");
+    String b = boot();
+    assertTrue(b, has(b, "vm.fps.modes=1") && !b.contains("qemu.vsync"));
+    assertTrue(VmGfx.testModes, VmGfx.testModes.endsWith("@60/90/120"));
+    int[] size = c.resolution();
+    assertTrue(VmGfx.testModes, VmGfx.testModes.startsWith(size[0] + "x" + size[1]));
+    String d = e.digestNow(c);
+    assertTrue(d, d.contains("==屏幕刷新率==\n设置 自动，想要 120") && d.contains("模式表 60/90/120，hwc3 补丁已打上"));
+    assertNull(store.prefs().getString("fpsNoPatch", null));
+  }
+
+  @Test public void aSystemThatCannotBePatched() throws Exception {
+    kernel("echo 'vinit: fps patch skipped (unknown hwc3 1234 bytes)'; echo sys.boot_completed=1");
+    assertTrue(has(boot(), "vm.fps.modes=1"));
+    assertTrue(VmGfx.testModes, VmGfx.testModes.endsWith("@60!"));
+    assertTrue(e.digestNow(c).contains("hwc3 没打补丁（重启才能换）"));
+    assertTrue(RefreshRate.text(e.refreshView(c)), e.refreshView(c).how == RefreshRate.REBOOT);
+    // 下一次：不再试，开机就用选的
+    e.setRefresh(c, 90);
+    String b = boot();
+    assertTrue(b, has(b, "androidboot.qemu.vsync=90") && !b.contains("vm.fps.modes"));
+    assertTrue(VmGfx.testModes, VmGfx.testModes.endsWith("@90"));
+    e.setRefresh(c, 0);
+    assertTrue(has(boot(), "androidboot.qemu.vsync=120"));
+    e.setRefresh(c, 60);
+    assertFalse(boot().contains("qemu.vsync"));
+    // vendor 镜像换了：再试一次补丁
+    e.setRefresh(c, 0);
+    Files.write(new File(StoreFixture.files(), "android14/vendor.img").toPath(), new byte[10]);
+    assertTrue(has(boot(), "vm.fps.modes=1"));
+  }
+
+  @Test public void theUsersOwnArgumentWins() throws Exception {
+    store.prefs().edit().putString("extraArgs", "androidboot.qemu.vsync=90").commit();
+    kernel("echo sys.boot_completed=1");
+    String b = boot();
+    assertTrue(b, has(b, "androidboot.qemu.vsync=90") && !b.contains("vm.fps.modes"));
+    assertTrue(VmGfx.testModes, VmGfx.testModes.endsWith("@90"));
+    assertEquals(RefreshRate.FIXED, e.refreshView(c).how);
+    assertEquals(90, e.guestVsyncHz());
+  }
+
+  @Test public void a60HzPhoneChangesNothing() throws Exception {
+    RefreshShadow.modes(60, 60, 60);
+    kernel("echo sys.boot_completed=1");
+    String b = boot();
+    assertFalse(b, b.contains("vm.fps.modes") || b.contains("qemu.vsync"));
+    assertTrue(VmGfx.testModes, VmGfx.testModes.endsWith("@60"));
+  }
+
+  @Test public void theSettingIsSavedAndCloned() throws Exception {
+    e.setRefresh(c, 90);
+    assertEquals(90, VmConfig.load(c.dir).refresh);
+    File f = new File(c.dir, "config.json");
+    String s = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+    Files.write(f.toPath(), s.replace("\"refresh\": 90", "\"refresh\": 7").getBytes(StandardCharsets.UTF_8));
+    assertEquals("乱写的当自动", 0, VmConfig.load(c.dir).refresh);
+    assertEquals(90, e.refreshView(c).want);
+  }
+}

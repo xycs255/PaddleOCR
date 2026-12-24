@@ -73,6 +73,9 @@ final class SelfCheck {
     /** 转成横屏以后又被别人转回去了（或者正在转） */
     boolean turnedBack();
 
+    /** 换一档屏幕刷新率再换回来：{状态, 说明} */
+    Object[] refresh() throws IOException;
+
     /** 现在不能试横屏的原因；null = 可以 */
     String cannotRotate();
 
@@ -249,6 +252,7 @@ final class SelfCheck {
       new Check("sound", "声音", false, this::sound),
       new Check("net", "网络", false, this::net),
       new Check("rotate", "横屏", false, this::rotate),
+      new Check("refresh", "屏幕刷新率", false, this::refresh),
       new Check("sparse", "快照用的磁盘拷贝", true, this::sparse),
     };
     List<Item> items = new ArrayList<>();
@@ -682,6 +686,11 @@ final class SelfCheck {
     if (at.isEmpty() || now.isEmpty()) return item(WARN, "转屏命令都成功了，但查不到虚拟机现在的方向");
     if (at.equals("0") || !now.equals("0")) return item(FAIL, "命令成功了，方向却不对（横屏时是 " + at + "°，转回后是 " + now + "°）");
     return item(OK, "转成横屏（" + at + "°）又转回来了");
+  }
+
+  private Item refresh() throws IOException {
+    Object[] r = h.refresh();
+    return item((Integer) r[0], (String) r[1]);
   }
 
   private String rotation(int wait) throws IOException {

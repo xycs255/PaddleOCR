@@ -1,0 +1,51 @@
+Subject: [PATCH] um: hostdev: let a driver know when its mapping is gone
+
+um_hostdev_vm_ops is what a mapping has; a driver may put a copy with a
+->close() of its own there.
+
+diff --git a/arch/um/include/asm/hostdev.h b/arch/um/include/asm/hostdev.h
+index d19b9eaf1..56a3915a1 100644
+--- a/arch/um/include/asm/hostdev.h
++++ b/arch/um/include/asm/hostdev.h
+@@ -14,6 +14,7 @@
+ 
+ struct file;
+ struct vm_area_struct;
++struct vm_operations_struct;
+ 
+ /*
+  * The device window. With kgslpt=1 on the kernel command line these guest
+@@ -64,6 +65,11 @@ unsigned long um_hostdev_get_unmapped_area(struct file *file, unsigned long addr
+  */
+ int um_hostdev_mmap(struct file *file, struct vm_area_struct *vma, int host_fd,
+ 		    unsigned long long host_off);
++/*
++ * What the VMA has then. A driver that wants to know when the mapping is gone
++ * may put a copy with a ->close() of its own there, which calls this one first.
++ */
++extern const struct vm_operations_struct um_hostdev_vm_ops;
+ void um_hostdev_get_stats(struct um_hostdev_stats *s);
+ 
+ #endif
+diff --git a/arch/um/kernel/hostdev.c b/arch/um/kernel/hostdev.c
+index 58d576e36..2f415b5d6 100644
+--- a/arch/um/kernel/hostdev.c
++++ b/arch/um/kernel/hostdev.c
+@@ -282,7 +282,7 @@ static int hostdev_access(struct vm_area_struct *vma, unsigned long addr, void *
+ 	return -EIO;
+ }
+ 
+-static const struct vm_operations_struct hostdev_vm_ops = {
++const struct vm_operations_struct um_hostdev_vm_ops = {
+ 	.close = hostdev_close,
+ 	.fault = hostdev_fault,
+ 	.may_split = hostdev_may_split,
+@@ -326,7 +326,7 @@ int um_hostdev_mmap(struct file *file, struct vm_area_struct *vma, int host_fd,
+ 	if (err)
+ 		return err;	/* the host kept nothing; no vm_ops yet, so no close() */
+ 
+-	vma->vm_ops = &hostdev_vm_ops;
++	vma->vm_ops = &um_hostdev_vm_ops;
+ 	vma->vm_private_data = (void *)vma->vm_start;	/* marks the original, see hostdev_is_original() */
+ 	atomic_long_inc(&hd_maps);
+ 	return 0;

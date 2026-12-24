@@ -20,10 +20,34 @@ endif()
 add_subdirectory(${GFXSTREAM_SRC} gfxstream EXCLUDE_FROM_ALL)
 
 if(VMGFX_MAIN)
-  add_executable(vmgfx vmgfx.cpp ${GFXSTREAM_SRC}/host/render_api.cpp)
+  add_executable(vmgfx vmgfx.cpp vmbuf_server.cpp vmbuf_ahb.cpp ${GFXSTREAM_SRC}/host/render_api.cpp)
   target_compile_definitions(vmgfx PRIVATE VMGFX_MAIN)
 else()
-  add_library(vmgfx SHARED vmgfx.cpp vmgfx_jni.cpp ${GFXSTREAM_SRC}/host/render_api.cpp)
+  add_library(vmgfx SHARED vmgfx.cpp vmgfx_jni.cpp vmbuf_server.cpp vmbuf_ahb.cpp ${GFXSTREAM_SRC}/host/render_api.cpp)
   target_link_libraries(vmgfx PRIVATE log android)
 endif()
 target_link_libraries(vmgfx PRIVATE gfxstream_backend_static)
+# AhbStorage（补丁加的，只有它的头文件不在 gfxstream 对外的目录里）
+target_include_directories(vmgfx PRIVATE ${GFXSTREAM_SRC}/host/gl)
+
+if(VMGFX_MAIN)
+  # 云端测试（test/check-gfx.sh）：假的 AHardwareBuffer + 真的渲染器
+  add_library(fake_ahb SHARED EXCLUDE_FROM_ALL test/fake_ahb.cpp)
+  target_link_libraries(fake_ahb PRIVATE -Wl,--no-as-needed -l:libEGL.so.1 -l:libGLESv2.so.2 dl)
+  target_include_directories(fake_ahb PRIVATE ${GFXSTREAM_SRC}/third_party/opengl/include)
+  add_executable(ahb_gl_test EXCLUDE_FROM_ALL test/ahb_gl_test.cpp vmgfx.cpp vmbuf_server.cpp vmbuf_ahb.cpp
+                 ${GFXSTREAM_SRC}/host/render_api.cpp)
+  target_link_libraries(ahb_gl_test PRIVATE gfxstream_backend_static z)
+  target_include_directories(ahb_gl_test PRIVATE ${GFXSTREAM_SRC}/host/gl
+    $<TARGET_PROPERTY:gfxstream_backend_static,INCLUDE_DIRECTORIES>
+    $<TARGET_PROPERTY:gfxstream-gl-server,INCLUDE_DIRECTORIES>)
+  target_compile_definitions(ahb_gl_test PRIVATE $<TARGET_PROPERTY:gfxstream_backend_static,COMPILE_DEFINITIONS>)
+  # 显示模式表（刷新率）
+  add_executable(modes_test EXCLUDE_FROM_ALL test/modes_test.cpp vmgfx.cpp vmbuf_server.cpp vmbuf_ahb.cpp
+                 ${GFXSTREAM_SRC}/host/render_api.cpp)
+  target_link_libraries(modes_test PRIVATE gfxstream_backend_static)
+  target_include_directories(modes_test PRIVATE ${GFXSTREAM_SRC}/host/gl ${GFXSTREAM_SRC}/host/renderControl_dec
+    $<TARGET_PROPERTY:gfxstream_backend_static,INCLUDE_DIRECTORIES>
+    $<TARGET_PROPERTY:gfxstream-gl-server,INCLUDE_DIRECTORIES>)
+  target_compile_definitions(modes_test PRIVATE $<TARGET_PROPERTY:gfxstream_backend_static,COMPILE_DEFINITIONS>)
+endif()

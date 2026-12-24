@@ -37,6 +37,8 @@ sealed interface Route {
   data class SelfCheck(val id: String) : Route
   /** 开发者选项 → 同址逐项测试 */
   data class CohostCheck(val id: String) : Route
+  /** 开发者选项 → GPU 直通测试 */
+  data class GpuCheck(val id: String) : Route
   data class Floating(val id: String) : Route
   data class Log(val id: String) : Route
   data class LogFile(val id: String, val path: String) : Route

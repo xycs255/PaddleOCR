@@ -6,6 +6,8 @@
 #   app/src/uml/jniLibs/arm64-v8a/libvmperf.so       测速程序（手机和虚拟机里各跑一遍，见 perf/）
 #   app/src/uml/jniLibs/arm64-v8a/libcohostm1.so     同址内核 M1 原型（见 cohost/）
 #   app/src/uml/jniLibs/arm64-v8a/libcohostc0.so     同址模式 C0 探路（见 cohost/c0.c、docs/cohost.md）
+#   app/src/uml/jniLibs/arm64-v8a/libvulkan_vm.so    GPU 直通：客户机里用的 Turnip 驱动（见 gpu/turnip/、docs/gpu-turnip.md）
+#   app/src/uml/jniLibs/arm64-v8a/libgpuhello.so     GPU 直通测试程序（gpu-hello，手机上跑一遍、虚拟机里跑一遍）
 #   app/src/uml/assets/vinit.cpio                    第一阶段启动程序 vinit（initramfs 的第一段）
 #   app/src/uml/assets/init_boot.img                 原厂 init_boot（ramdisk 里只有 /init → vinit，见 vinit/mkstock.sh）
 #   app/src/uml/assets/ksu/kernelsu-<家族>.ko         各家 KernelSU 的 LKM（官方、SukiSU Nova），按这个内核编的
@@ -49,9 +51,15 @@ cp "$HERE/.work/vmnet" "$APP/jniLibs/arm64-v8a/libvmnet.so"
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -s -o "$APP/jniLibs/arm64-v8a/libcohostm1.so" "$HERE/cohost/m1.c" "$HERE/cohost/m1_entry.S"
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -s -o "$APP/jniLibs/arm64-v8a/libcohostc0.so" "$HERE/cohost/c0.c"
 
+# GPU 直通的驱动和测试程序。两个都不进 vinit.cpio：只有直通开机和「GPU 直通测试」用，由 App 那时才拼进 initramfs
+# （BootLoader.prepareInitrd），平时开机不占虚拟机内存。gpu-hello 是动态的安卓程序，叫 lib*.so 是因为只有原生库目录里的文件能执行
+"$HERE/gpu/turnip/build.sh"
+install -m 0755 "$HERE/.work/turnip/libvulkan_vm.so" "$APP/jniLibs/arm64-v8a/libvulkan_vm.so"
+install -m 0755 "$HERE/.work/turnip/gpu-hello" "$APP/jniLibs/arm64-v8a/libgpuhello.so"
+
 R="$HERE/.work/vinitroot-bionic"; rm -rf "$R" && mkdir -p "$R"
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -s -o "$R/vinit" "$HERE/vinit/vinit.c"
-# GPU 转发自检（G2，见 gpu/kgslpt-selftest.c）：vinit 在 vm.gpu.selftest=1|only 时起它
+# GPU 转发自检（见 gpu/kgslpt-selftest.c）：vinit 在 vm.gpu.selftest=1|only 时起它
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -s -I"$HERE/../bench/native" -o "$R/kgslpt-selftest" "$HERE/gpu/kgslpt-selftest.c"
 # 同址模式整程序测试用的小程序（cohost_test 的 C1.9a / C1.10 段，启动参数 cohost_exec=2 时才运行）。
 # 和云端测试同一个编法：静态 glibc。
@@ -67,4 +75,4 @@ mkdir -p "$R/cohost" && cp "${BUSYBOX:-$HERE/../bench/uml/.work/busybox}" "$R/co
 (cd "$R" && find . -mindepth 1 | cpio -o -H newc --owner=0:0 2>/dev/null) > "$APP/assets/vinit.cpio"
 "$HERE/vinit/mkstock.sh" "$APP/assets/init_boot.img"
 ls -l "$APP/jniLibs/arm64-v8a/libumlandroid.so" "$APP/jniLibs/arm64-v8a/libvmgfx.so" "$APP/jniLibs/arm64-v8a/libvmnet.so" \
-  "$APP/assets/vinit.cpio" "$APP/assets/init_boot.img" "$APP/assets/ksu/"*
+  "$APP/jniLibs/arm64-v8a/libvulkan_vm.so" "$APP/jniLibs/arm64-v8a/libgpuhello.so" "$APP/assets/vinit.cpio" "$APP/assets/init_boot.img" "$APP/assets/ksu/"*

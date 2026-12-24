@@ -1,0 +1,232 @@
+Subject: [PATCH] um: kgslpt: /dev/dma_heap/system from the host's heap
+
+What a GPU driver exports has to be memory that the host's GPU can import. The
+allocation goes to the host's heap of the same name and comes back as a hostfd,
+counted against kgslpt_mem_mb=. The class and the device are named as the real
+ones, for Android's ueventd; CONFIG_DMABUF_HEAPS, whose buffers the host does
+not know, is ruled out.
+
+diff --git a/arch/um/drivers/Kconfig b/arch/um/drivers/Kconfig
+index 800813c80..68352288d 100644
+--- a/arch/um/drivers/Kconfig
++++ b/arch/um/drivers/Kconfig
+@@ -187,11 +187,17 @@ config UML_VMSND
+ config UML_KGSLPT
+ 	bool "GPU (kgsl) passthrough to the host, co-hosted mode only"
+ 	depends on 64BIT
++	depends on !DMABUF_HEAPS	# /dev/dma_heap/system is the host's
++	select SYNC_FILE
+ 	help
+ 	  /dev/kgsl-3d0 forwarded to the host's /dev/kgsl-3d0 for co-hosted
+-	  guest processes (android/docs/gpu-passthrough.md). Off at run time
+-	  unless the kernel command line has kgslpt=1: without it there is no
+-	  /dev/kgsl-3d0. Without co-hosted mode every open fails with ENODEV.
++	  guest processes (android/docs/gpu-passthrough.md, gpu-turnip.md),
++	  /dev/dma_heap/system likewise, and /dev/vmbuf (boot parameter
++	  vmbuf=<unix socket path>), which gives a frame buffer of the host
++	  renderer as a dma-buf. Off at run time unless the kernel command
++	  line has kgslpt=1: without it there are no such devices, and no
++	  guest addresses are set aside for their mappings. Without co-hosted
++	  mode every open fails with ENODEV.
+ 
+ config UML_KGSLPT_SELFTEST
+ 	bool "kgslpt self test (/proc/kgslpt-test)"
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+index 90f4226e4..bd8527c80 100644
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -48,7 +48,7 @@ obj-$(CONFIG_UML_PCI_OVER_VFIO) += vfio_uml.o
+ obj-$(CONFIG_UML_GOLDFISH_PIPE) += goldfish_pipe_kern.o goldfish_pipe_user.o
+ obj-$(CONFIG_UML_VMSND) += vmsnd_kern.o vmsnd_user.o
+ obj-$(CONFIG_UML_KGSLPT) += kgslpt_kern.o kgslpt_marshal.o kgslpt_rules.o
+-obj-$(CONFIG_UML_KGSLPT) += hostfd_kern.o hostfd_user.o vmbuf_kern.o vmbuf_user.o
++obj-$(CONFIG_UML_KGSLPT) += hostfd_kern.o hostfd_user.o vmbuf_kern.o vmbuf_user.o dmaheap_kern.o
+ obj-$(CONFIG_UML_KGSLPT_SELFTEST) += kgslpt_test.o
+ 
+ # pcap_user.o must be added explicitly.
+diff --git a/arch/um/drivers/dmaheap_kern.c b/arch/um/drivers/dmaheap_kern.c
+new file mode 100644
+index 000000000..a6e3a49ad
+--- /dev/null
++++ b/arch/um/drivers/dmaheap_kern.c
+@@ -0,0 +1,180 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * /dev/dma_heap/system: memory from the host's heap of the same name, as a
++ * hostfd (hostfd_kern.c; android/docs/gpu-turnip.md, section 3.7). A GPU
++ * driver takes what it wants to export from here: the host's GPU can import
++ * it, which it cannot do with any memory of the guest's own.
++ *
++ * Only with kgslpt=1, and counted there (kgslpt_mem_mb=). The kernel's own
++ * dma-heaps (CONFIG_DMABUF_HEAPS) make buffers the host knows nothing of, so
++ * they are not built; the device is the same for the guest, class and all:
++ * Android's ueventd makes the node by that.
++ */
++#include <linux/cdev.h>
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/sched/signal.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <uapi/linux/dma-heap.h>
++#include <asm/hostdev.h>
++#include <os.h>
++#include "hostfd.h"
++
++#define DMAHEAP_HOST	"/dev/dma_heap/system"
++
++static DEFINE_MUTEX(dmaheap_lock);
++static int dmaheap_host_fd = -1;	/* opened with the first allocation, and kept */
++
++static int dmaheap_host(void)
++{
++	int fd = READ_ONCE(dmaheap_host_fd);
++
++	if (fd >= 0)
++		return fd;
++	mutex_lock(&dmaheap_lock);
++	fd = dmaheap_host_fd;
++	if (fd < 0) {
++		fd = os_open_file(DMAHEAP_HOST, of_cloexec(of_read(OPENFLAGS())), 0);
++		if (fd >= 0)
++			WRITE_ONCE(dmaheap_host_fd, fd);
++		else
++			pr_warn_ratelimited("dmaheap: the host's " DMAHEAP_HOST ": %d\n", fd);
++	}
++	mutex_unlock(&dmaheap_lock);
++	return fd;
++}
++
++/* a: kmalloc() memory, a host system call writes to it. The host's fd, or -errno */
++static int dmaheap_host_alloc(int heap, struct dma_heap_allocation_data *a, u64 len)
++{
++	int err;
++
++	do {
++		*a = (struct dma_heap_allocation_data) {
++			.len = len,
++			.fd_flags = O_RDWR | O_CLOEXEC,
++		};
++		err = os_ioctl_generic(heap, DMA_HEAP_IOCTL_ALLOC, (unsigned long)a);
++	} while (err == -EINTR && !signal_pending(current));
++	return err < 0 ? err : (int)a->fd;
++}
++
++static long dmaheap_alloc(struct dma_heap_allocation_data __user *arg)
++{
++	struct dma_heap_allocation_data d, *a;
++	struct hostfd_res res;
++	int heap, fd, err;
++
++	if (copy_from_user(&d, arg, sizeof(d)))
++		return -EFAULT;
++	if (d.fd || d.fd_flags & ~DMA_HEAP_VALID_FD_FLAGS ||
++	    d.heap_flags & ~DMA_HEAP_VALID_HEAP_FLAGS)
++		return -EINVAL;
++	if (!d.len || PAGE_ALIGN(d.len) < d.len)
++		return -EINVAL;
++	heap = dmaheap_host();
++	if (heap < 0)
++		return heap;
++	a = kmalloc_obj(*a);
++	if (!a)
++		return -ENOMEM;
++	err = gpu_mem_charge(PAGE_ALIGN(d.len));
++	if (err)
++		goto out;
++	fd = dmaheap_host_alloc(heap, a, PAGE_ALIGN(d.len));
++	if (fd < 0) {
++		gpu_mem_uncharge(PAGE_ALIGN(d.len));
++		err = fd;
++		goto out;
++	}
++	err = hostfd_reserve(fd, PAGE_ALIGN(d.len), PAGE_ALIGN(d.len), d.fd_flags, &res);
++	if (err)
++		goto out;
++	d.fd = res.fd;
++	if (copy_to_user(arg, &d, sizeof(d))) {
++		hostfd_abort(&res);
++		err = -EFAULT;
++		goto out;
++	}
++	hostfd_commit(&res);
++out:
++	kfree(a);
++	return err;
++}
++
++static long dmaheap_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	if (cmd == DMA_HEAP_IOCTL_ALLOC)
++		return dmaheap_alloc((struct dma_heap_allocation_data __user *)arg);
++	return -ENOTTY;
++}
++
++static int dmaheap_open(struct inode *inode, struct file *file)
++{
++	if (!um_hostdev_ready())
++		return -ENODEV;		/* it could not map what it gets */
++	return nonseekable_open(inode, file);
++}
++
++static const struct file_operations dmaheap_fops = {
++	.owner = THIS_MODULE,
++	.open = dmaheap_open,
++	.unlocked_ioctl = dmaheap_ioctl,
++};
++
++static char *dmaheap_devnode(const struct device *dev, umode_t *mode)
++{
++	if (mode)
++		*mode = 0444;
++	return kasprintf(GFP_KERNEL, "dma_heap/%s", dev_name(dev));
++}
++
++static struct cdev dmaheap_cdev;
++
++static int __init dmaheap_init(void)
++{
++	struct class *class;
++	struct device *dev;
++	dev_t devt;
++	int err;
++
++	if (!um_devwin_end)
++		return 0;
++	err = alloc_chrdev_region(&devt, 0, 1, "dma_heap");
++	if (err)
++		goto fail;
++	cdev_init(&dmaheap_cdev, &dmaheap_fops);
++	err = cdev_add(&dmaheap_cdev, devt, 1);
++	if (err)
++		goto fail_region;
++	class = class_create("dma_heap");
++	if (IS_ERR(class)) {
++		err = PTR_ERR(class);
++		goto fail_cdev;
++	}
++	class->devnode = dmaheap_devnode;
++	dev = device_create(class, NULL, devt, NULL, "system");
++	if (IS_ERR(dev)) {
++		err = PTR_ERR(dev);
++		goto fail_class;
++	}
++	pr_info("dmaheap: " DMAHEAP_HOST " -> host, %llu MiB of GPU memory at most\n",
++		gpu_mem_limit() >> 20);
++	return 0;
++fail_class:
++	class_destroy(class);
++fail_cdev:
++	cdev_del(&dmaheap_cdev);
++fail_region:
++	unregister_chrdev_region(devt, 1);
++fail:
++	pr_err("dmaheap: no " DMAHEAP_HOST ": %d\n", err);
++	return err;
++}
++device_initcall(dmaheap_init);

@@ -1,0 +1,710 @@
+u_gralloc: backend for a VM that keeps the stock ranchu gralloc
+
+The guest runs the unmodified Android 14 "ranchu" gralloc: a native handle
+carries the number of a host ColorBuffer and no dma-buf. /dev/vmbuf turns the
+number into a dma-buf of the ColorBuffer's storage.
+
+- u_gralloc_vm: checks the exact cb_handle_30 layout (version, number of fds
+  and ints, magic) before it reads anything, asks /dev/vmbuf, checks what comes
+  back. First in the list, exists only where /dev/vmbuf can be opened.
+- Every VMBUF_GET makes a new fd, while the runtime expects fds that belong to
+  the handle and took handle->data[0]. So there is a new operation that gives
+  the caller an fd of its own (the other backends dup data[0]), used by all
+  three places that imported data[0].
+- Guest YUV buffers are RGBA8888 on the host, so they are reported as an
+  external format that is R8G8B8A8_UNORM.
+- Guest BGRA_8888 buffers are RGBA8888 on the host as well. The request says so,
+  and the renderer swaps red and blue when it shows them. A storage whose channel
+  order is not the one of the handle is refused.
+- BLOBs have no ColorBuffer: do not advertise them for VkBuffer.
+- vkAllocateMemory leaked the BO if the layout of the AHB was refused.
+- libhardware is looked up on use, only the other backends need it. The library
+  then loads in an app's linker namespace too.
+
+--- a/src/util/u_gralloc/meson.build
++++ b/src/util/u_gralloc/meson.build
+@@ -15,6 +15,7 @@
+   'u_gralloc_cros_api.c',
+   'u_gralloc_libdrm.c',
+   'u_gralloc_qcom.c',
++  'u_gralloc_vm.c',
+ )
+ 
+ if dep_android_ui.found()
+--- a/src/util/u_gralloc/u_gralloc.c
++++ b/src/util/u_gralloc/u_gralloc.c
+@@ -13,6 +13,7 @@
+ #include "drm-uapi/drm_fourcc.h"
+ #include "util/log.h"
+ #include "util/macros.h"
++#include "util/os_file.h"
+ #include "util/simple_mtx.h"
+ #include "util/u_atomic.h"
+ #include "util/u_memory.h"
+@@ -23,6 +24,8 @@
+    enum u_gralloc_type type;
+    struct u_gralloc *(*create)();
+ } u_grallocs[] = {
++   /* Its device only exists in the virtual machine whose gralloc it knows */
++   {.type = U_GRALLOC_TYPE_VM, .create = u_gralloc_vm_create},
+    /* Prefer the CrOS API as it is significantly faster than IMapper4 */
+    {.type = U_GRALLOC_TYPE_CROS, .create = u_gralloc_cros_api_create},
+ #ifdef USE_IMAPPER4_METADATA_API
+@@ -140,6 +143,20 @@
+ }
+ 
+ int
++u_gralloc_dup_dmabuf_fd(struct u_gralloc *gralloc,
++                        const native_handle_t *handle)
++{
++   if (gralloc->ops.dup_dmabuf_fd)
++      return gralloc->ops.dup_dmabuf_fd(gralloc, handle);
++
++   if (!handle || handle->numFds < 1)
++      return -EINVAL;
++
++   int fd = os_dupfd_cloexec(handle->data[0]);
++   return fd >= 0 ? fd : -errno;
++}
++
++int
+ u_gralloc_get_front_rendering_usage(struct u_gralloc *gralloc,
+                                     uint64_t *out_usage)
+ {
+--- a/src/util/u_gralloc/u_gralloc.h
++++ b/src/util/u_gralloc/u_gralloc.h
+@@ -53,6 +53,7 @@
+    U_GRALLOC_TYPE_CROS,
+    U_GRALLOC_TYPE_LIBDRM,
+    U_GRALLOC_TYPE_QCOM,
++   U_GRALLOC_TYPE_VM,
+    U_GRALLOC_TYPE_FALLBACK,
+    U_GRALLOC_TYPE_COUNT,
+ };
+@@ -71,6 +72,11 @@
+    struct u_gralloc_buffer_handle *hnd,
+    struct u_gralloc_buffer_color_info *out);
+ 
++/* Returns a new fd of the dma-buf that holds plane 0, or -errno. The caller has
++ * to close it. */
++int u_gralloc_dup_dmabuf_fd(struct u_gralloc *gralloc,
++                            const native_handle_t *handle);
++
+ int u_gralloc_get_front_rendering_usage(struct u_gralloc *gralloc,
+                                         uint64_t *out_usage);
+ 
+--- a/src/util/u_gralloc/u_gralloc_internal.c
++++ b/src/util/u_gralloc/u_gralloc_internal.c
+@@ -9,11 +9,25 @@
+ #include "u_gralloc_internal.h"
+ 
+ #include <hardware/gralloc.h>
++#include <dlfcn.h>
+ #include <errno.h>
+ 
+ #include "drm-uapi/drm_fourcc.h"
+ #include "util/log.h"
+ 
++int
++u_gralloc_hw_get_module(const char *id, const struct hw_module_t **module)
++{
++   int (*get_module)(const char *, const struct hw_module_t **) = NULL;
++
++   /* Never closed: the modules it loads stay in use. */
++   void *lib = dlopen("libhardware.so", RTLD_NOW | RTLD_LOCAL);
++   if (lib)
++      get_module = dlsym(lib, "hw_get_module");
++
++   return get_module ? get_module(id, module) : -ENOENT;
++}
++
+ enum chroma_order {
+    YCbCr,
+    YCrCb,
+--- a/src/util/u_gralloc/u_gralloc_internal.h
++++ b/src/util/u_gralloc/u_gralloc_internal.h
+@@ -23,6 +23,9 @@
+                                 struct u_gralloc_buffer_color_info *out);
+    int (*get_front_rendering_usage)(struct u_gralloc *gralloc,
+                                     uint64_t *out_usage);
++   /* Only for backends whose native handle does not hold the dma-buf itself. */
++   int (*dup_dmabuf_fd)(struct u_gralloc *gralloc,
++                        const native_handle_t *handle);
+    int (*destroy)(struct u_gralloc *gralloc);
+ };
+ 
+@@ -31,6 +34,7 @@
+    int type;
+ };
+ 
++extern struct u_gralloc *u_gralloc_vm_create(void);
+ extern struct u_gralloc *u_gralloc_cros_api_create(void);
+ #ifdef USE_IMAPPER4_METADATA_API
+ extern struct u_gralloc *u_gralloc_imapper_api_create(void);
+@@ -39,6 +43,14 @@
+ extern struct u_gralloc *u_gralloc_libdrm_create(void);
+ extern struct u_gralloc *u_gralloc_fallback_create(void);
+ 
++/* libhardware is not visible to every process that may load the driver (e.g.
++ * an app that brings its own copy), and only the legacy grallocs need it.
++ * Look it up on use instead of linking to it.
++ */
++struct hw_module_t;
++int u_gralloc_hw_get_module(const char *id, const struct hw_module_t **module);
++#define hw_get_module u_gralloc_hw_get_module
++
+ /* Helpers for legacy grallocs */
+ struct android_ycbcr;
+ 
+--- /dev/null
++++ b/src/util/u_gralloc/u_gralloc_vm.c
+@@ -0,0 +1,314 @@
++/*
++ * Mesa 3-D graphics library
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Backend for a virtual machine whose stock "ranchu" gralloc only knows host
++ * ColorBuffer numbers while the GPU is passed through.
++ *
++ * The native handle holds no dma-buf: data[0] is the fd of a goldfish pipe
++ * (host side reference count) or of the goldfish address space. The pixels
++ * live in the host's ColorBuffer. /dev/vmbuf turns the ColorBuffer number into
++ * a dma-buf of that very storage, so guest rendering, host composition and
++ * scan-out share one buffer.
++ */
++
++#include <assert.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#include <hardware/gralloc.h>
++
++#include "drm-uapi/drm_fourcc.h"
++#include "util/log.h"
++#include "util/macros.h"
++#include "util/u_memory.h"
++
++#include "u_gralloc_internal.h"
++
++/* Same layout as include/vmbuf_uapi.h of the kernel driver. */
++struct vmbuf_buf {
++   uint32_t cb; /* in: ColorBuffer number */
++   int32_t fd;  /* out: dma-buf, a new one on every call */
++   uint32_t width, height;
++   uint32_t stride; /* bytes */
++   uint32_t fourcc; /* DRM_FORMAT_* of the storage */
++   uint64_t modifier;
++   uint64_t size; /* bytes */
++};
++static_assert(sizeof(struct vmbuf_buf) == 40, "vmbuf ABI");
++#define VMBUF_GET _IOWR('V', 0x01, struct vmbuf_buf)
++
++/* Added to vmbuf_buf::cb: "the guest takes this buffer for BGRA_8888". The
++ * ranchu gralloc makes an RGBA ColorBuffer for that format too, so the renderer
++ * has to be told that red and blue are the other way round in what we write.
++ * ColorBuffer numbers count up from 1 and do not get this far. The same value
++ * is in the renderer, kVmbufCbBgra in android/gfx/vmbuf_server.h.
++ */
++#define VMBUF_CB_BGRA 0x40000000u
++
++/* struct cb_handle_30_t of the Android 14 ranchu gralloc (allocator service
++ * and mapper 3.0). The numbers of fds and ints always add up to 23. The
++ * layout after the fds does not depend on numFds: both slots always exist.
++ */
++#define CB_HANDLE_VERSION 12
++#define CB_HANDLE_WORDS 23
++#define CB_HANDLE_MAGIC 0xABFABFA2u
++
++enum cb_handle_word { /* index into native_handle::data */
++   CB_MAGIC = 2,
++   CB_HOST_HANDLE = 3,
++   CB_FORMAT = 4,
++   CB_WIDTH = 10,
++   CB_HEIGHT = 11,
++};
++
++struct vm_buffer {
++   uint32_t cb;
++   int hal_format;
++   uint32_t width, height;
++};
++
++struct vm_gralloc {
++   struct u_gralloc base;
++   int fd;
++};
++
++/* The HAL formats of guest video and camera buffers. The host converts them on
++ * upload: the storage of their ColorBuffer is always RGBA8888. */
++static bool
++is_rgba_backed_yuv(int hal_format)
++{
++   switch (hal_format) {
++   case 0x13:       /* YUV420 semi-planar of the goldfish decoder */
++   case 0x23:       /* YCBCR_420_888 */
++   case 0x36:       /* YCBCR_P010 */
++   case 0x32315659: /* YV12 */
++      return true;
++   default:
++      return false;
++   }
++}
++
++static uint32_t
++storage_bpp(uint32_t fourcc)
++{
++   switch (fourcc) {
++   case DRM_FORMAT_ABGR8888:
++   case DRM_FORMAT_XBGR8888:
++   case DRM_FORMAT_ARGB8888:
++   case DRM_FORMAT_XRGB8888:
++   case DRM_FORMAT_ABGR2101010:
++   case DRM_FORMAT_XBGR2101010:
++      return 4;
++   case DRM_FORMAT_ABGR16161616F:
++   case DRM_FORMAT_XBGR16161616F:
++      return 8;
++   case DRM_FORMAT_RGB565:
++   case DRM_FORMAT_BGR565:
++      return 2;
++   default:
++      return 0;
++   }
++}
++
++/* The format in which the guest reads and writes the buffer. */
++static uint32_t
++guest_fourcc(const struct vm_buffer *buf)
++{
++   return is_rgba_backed_yuv(buf->hal_format)
++             ? DRM_FORMAT_XBGR8888
++             : get_fourcc_from_hal_format(buf->hal_format);
++}
++
++/* Whether alpha is stored or ignored makes no difference to the layout. */
++static uint32_t
++opaque_fourcc(uint32_t fourcc)
++{
++   switch (fourcc) {
++   case DRM_FORMAT_ABGR8888:
++      return DRM_FORMAT_XBGR8888;
++   case DRM_FORMAT_ARGB8888:
++      return DRM_FORMAT_XRGB8888;
++   case DRM_FORMAT_ABGR2101010:
++      return DRM_FORMAT_XBGR2101010;
++   case DRM_FORMAT_ABGR16161616F:
++      return DRM_FORMAT_XBGR16161616F;
++   default:
++      return fourcc;
++   }
++}
++
++static int
++parse_handle(const native_handle_t *handle, struct vm_buffer *out)
++{
++   /* The sizes come first, they tell whether the words below exist. */
++   if (!handle || handle->version != CB_HANDLE_VERSION ||
++       handle->numFds < 0 || handle->numFds > 2 ||
++       handle->numFds + handle->numInts != CB_HANDLE_WORDS ||
++       (uint32_t)handle->data[CB_MAGIC] != CB_HANDLE_MAGIC) {
++      mesa_loge("vm gralloc: not a ranchu handle (version %d fds %d ints %d)",
++                handle ? handle->version : -1, handle ? handle->numFds : -1,
++                handle ? handle->numInts : -1);
++      return -EINVAL;
++   }
++
++   *out = (struct vm_buffer) {
++      .cb = (uint32_t)handle->data[CB_HOST_HANDLE],
++      .hal_format = handle->data[CB_FORMAT],
++      .width = (uint32_t)handle->data[CB_WIDTH],
++      .height = (uint32_t)handle->data[CB_HEIGHT],
++   };
++
++   /* CPU-only buffers and BLOBs have no ColorBuffer. */
++   if (out->cb == 0) {
++      mesa_logw("vm gralloc: buffer %ux%u format 0x%x has no ColorBuffer",
++                out->width, out->height, out->hal_format);
++      return -EOPNOTSUPP;
++   }
++
++   return 0;
++}
++
++static int
++validate_storage(const struct vm_buffer *buf, const struct vmbuf_buf *st)
++{
++   const uint32_t bpp = storage_bpp(st->fourcc);
++   const uint32_t want_bpp = is_rgba_backed_yuv(buf->hal_format)
++                                ? 4 : get_hal_format_bpp(buf->hal_format);
++
++   /* The GPU takes a linear pitch in units of 64 bytes and at least 16 pixels. */
++   const uint32_t pitchalign = bpp == 8 ? 128 : 64;
++
++   if (bpp == 0 || bpp != want_bpp ||
++       opaque_fourcc(st->fourcc) != opaque_fourcc(guest_fourcc(buf)) ||
++       st->modifier != DRM_FORMAT_MOD_LINEAR ||
++       st->width < buf->width || st->height < buf->height ||
++       st->stride % pitchalign != 0 || st->stride > INT32_MAX ||
++       st->stride < (uint64_t)st->width * bpp ||
++       st->size < (uint64_t)st->stride * st->height) {
++      mesa_loge("vm gralloc: ColorBuffer %u unusable: want %ux%u hal 0x%x, "
++                "storage %ux%u fourcc 0x%x stride %u size %llu mod 0x%llx",
++                buf->cb, buf->width, buf->height, buf->hal_format, st->width,
++                st->height, st->fourcc, st->stride,
++                (unsigned long long)st->size, (unsigned long long)st->modifier);
++      return -EINVAL;
++   }
++
++   return 0;
++}
++
++/* On success st->fd belongs to the caller. */
++static int
++get_storage(struct u_gralloc *gralloc, const native_handle_t *handle,
++            struct vm_buffer *buf, struct vmbuf_buf *st)
++{
++   struct vm_gralloc *gr = (struct vm_gralloc *)gralloc;
++
++   int ret = parse_handle(handle, buf);
++   if (ret)
++      return ret;
++
++   const uint32_t bgra =
++      buf->hal_format == HAL_PIXEL_FORMAT_BGRA_8888 ? VMBUF_CB_BGRA : 0;
++
++   do {
++      *st = (struct vmbuf_buf) { .cb = buf->cb | bgra, .fd = -1 };
++      ret = ioctl(gr->fd, VMBUF_GET, st);
++   } while (ret == -1 && errno == EINTR);
++
++   if (ret) {
++      ret = -errno;
++      mesa_loge("vm gralloc: VMBUF_GET(%u) failed: %s", buf->cb, strerror(-ret));
++      return ret;
++   }
++
++   if (st->fd < 0)
++      return -EBADF;
++
++   ret = validate_storage(buf, st);
++   if (ret) {
++      close(st->fd);
++      st->fd = -1;
++   }
++
++   return ret;
++}
++
++static int
++vm_get_buffer_basic_info(struct u_gralloc *gralloc,
++                         struct u_gralloc_buffer_handle *hnd,
++                         struct u_gralloc_buffer_basic_info *out)
++{
++   struct vm_buffer buf;
++   struct vmbuf_buf st;
++
++   int ret = get_storage(gralloc, hnd->handle, &buf, &st);
++   if (ret)
++      return ret;
++
++   /* The fds of a basic info are borrowed from the native handle, but this one
++    * would be ours and nobody would close it. Importers ask for their own with
++    * u_gralloc_dup_dmabuf_fd().
++    */
++   close(st.fd);
++
++   out->drm_fourcc = guest_fourcc(&buf);
++   out->modifier = st.modifier;
++   out->num_planes = 1;
++   out->strides[0] = st.stride;
++   for (int i = 0; i < ARRAY_SIZE(out->fds); i++)
++      out->fds[i] = -1;
++
++   return 0;
++}
++
++static int
++vm_dup_dmabuf_fd(struct u_gralloc *gralloc, const native_handle_t *handle)
++{
++   struct vm_buffer buf;
++   struct vmbuf_buf st;
++
++   int ret = get_storage(gralloc, handle, &buf, &st);
++   return ret ? ret : st.fd;
++}
++
++static int
++vm_destroy(struct u_gralloc *gralloc)
++{
++   struct vm_gralloc *gr = (struct vm_gralloc *)gralloc;
++
++   close(gr->fd);
++   FREE(gr);
++
++   return 0;
++}
++
++struct u_gralloc *
++u_gralloc_vm_create(void)
++{
++   /* The device only exists in our virtual machine. */
++   int fd = open("/dev/vmbuf", O_RDWR | O_CLOEXEC);
++   if (fd < 0)
++      return NULL;
++
++   struct vm_gralloc *gr = CALLOC_STRUCT(vm_gralloc);
++   if (!gr) {
++      close(fd);
++      return NULL;
++   }
++
++   gr->fd = fd;
++   gr->base.ops.get_buffer_basic_info = vm_get_buffer_basic_info;
++   gr->base.ops.dup_dmabuf_fd = vm_dup_dmabuf_fd;
++   gr->base.ops.destroy = vm_destroy;
++
++   mesa_logi("Using the vm gralloc backend (/dev/vmbuf)");
++
++   return &gr->base;
++}
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -143,7 +143,8 @@
+ {
+    struct u_gralloc_buffer_basic_info info;
+    struct u_gralloc *u_gralloc = vk_android_get_ugralloc();
+-   assert(u_gralloc);
++   if (!u_gralloc)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+ 
+    if (u_gralloc_get_buffer_basic_info(u_gralloc, in_hnd, &info) != 0)
+       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+@@ -190,14 +191,42 @@
+ }
+ 
+ VkResult
++vk_android_dup_dmabuf_fd(struct vk_device *device,
++                         const struct native_handle *handle, int *out_fd)
++{
++   struct u_gralloc *u_gralloc = vk_android_get_ugralloc();
++   if (!u_gralloc)
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++   int fd = u_gralloc_dup_dmabuf_fd(u_gralloc, handle);
++   if (fd >= 0) {
++      *out_fd = fd;
++      return VK_SUCCESS;
++   }
++
++   switch (fd) {
++   case -EMFILE:
++   case -ENFILE:
++      return vk_error(device, VK_ERROR_TOO_MANY_OBJECTS);
++   case -ENOMEM:
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   default:
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++   }
++}
++
++VkResult
+ vk_android_import_anb_memory(struct vk_device *device,
+                              struct vk_image *image,
+                              const VkNativeBufferANDROID *anb,
+                              const VkAllocationCallbacks *alloc)
+ {
+-   assert(anb && anb->handle && anb->handle->numFds > 0);
++   assert(anb && anb->handle);
+ 
+-   int dma_buf_fd = anb->handle->data[0];
++   int dma_buf_fd;
++   VkResult result = vk_android_dup_dmabuf_fd(device, anb->handle, &dma_buf_fd);
++   if (result != VK_SUCCESS)
++      return result;
+ 
+    /* Query image memory requirements for size and supported memory types */
+    VkMemoryRequirements mem_reqs;
+@@ -207,20 +236,18 @@
+    VkMemoryFdPropertiesKHR fd_props = {
+       .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+    };
+-   VkResult result = device->dispatch_table.GetMemoryFdPropertiesKHR(
++   result = device->dispatch_table.GetMemoryFdPropertiesKHR(
+       (VkDevice)device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+       dma_buf_fd, &fd_props);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      close(dma_buf_fd);
+       return result;
++   }
+ 
+    uint32_t compatible_types = mem_reqs.memoryTypeBits & fd_props.memoryTypeBits;
+-   if (!compatible_types)
++   if (!compatible_types) {
++      close(dma_buf_fd);
+       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-
+-   int dup_fd = os_dupfd_cloexec(dma_buf_fd);
+-   if (dup_fd < 0) {
+-      return (errno == EMFILE) ? VK_ERROR_TOO_MANY_OBJECTS
+-                               : VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+ 
+    const VkMemoryDedicatedAllocateInfo ded_alloc = {
+@@ -233,7 +260,7 @@
+       .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+       .pNext = &ded_alloc,
+       .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+-      .fd = dup_fd,
++      .fd = dma_buf_fd,
+    };
+    const VkMemoryAllocateInfo alloc_info = {
+       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+@@ -244,7 +271,7 @@
+    result = device->dispatch_table.AllocateMemory(
+       (VkDevice)device, &alloc_info, alloc, &image->anb_memory);
+    if (result != VK_SUCCESS) {
+-      close(dup_fd);
++      close(dma_buf_fd);
+       return result;
+    }
+ 
+@@ -928,8 +955,9 @@
+    };
+ 
+    struct u_gralloc_buffer_basic_info info;
+-   if (u_gralloc_get_buffer_basic_info(vk_android_get_ugralloc(), &gr_handle,
+-                                       &info) != 0) {
++   struct u_gralloc *u_gralloc = vk_android_get_ugralloc();
++   if (!u_gralloc ||
++       u_gralloc_get_buffer_basic_info(u_gralloc, &gr_handle, &info) != 0) {
+       mesa_loge("Failed to get u_gralloc_buffer_basic_info");
+       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+@@ -946,7 +974,12 @@
+       external_format = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+       break;
+    case DRM_FORMAT_XBGR8888:
+-      /* This can be resolved from IMPLEMENTATION_DEFINED AHB format */
++      /* This can be resolved from IMPLEMENTATION_DEFINED AHB format, or is a
++       * YUV format of the vm gralloc, whose storage the host already converted
++       * to RGBA. The driver skips the YCbCr conversion for RGB formats, so the
++       * model suggested below does no harm. It must not become RGB_IDENTITY:
++       * users take that for "no conversion" and drop the external format.
++       */
+       external_format = VK_FORMAT_R8G8B8A8_UNORM;
+       break;
+    default:
+@@ -1078,16 +1111,21 @@
+       }
+    }
+ 
+-   const native_handle_t *handle = AHardwareBuffer_getNativeHandle(buffer);
+-   assert(handle && handle->numFds > 0);
+-   pProperties->allocationSize = lseek(handle->data[0], 0, SEEK_END);
++   int dma_buf_fd;
++   result = vk_android_dup_dmabuf_fd(
++      device, AHardwareBuffer_getNativeHandle(buffer), &dma_buf_fd);
++   if (result != VK_SUCCESS)
++      return result;
++
++   pProperties->allocationSize = lseek(dma_buf_fd, 0, SEEK_END);
+ 
+    VkMemoryFdPropertiesKHR fd_props = {
+       .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+    };
+    result = device->dispatch_table.GetMemoryFdPropertiesKHR(
+-      device_h, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, handle->data[0],
++      device_h, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dma_buf_fd,
+       &fd_props);
++   close(dma_buf_fd);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -1180,6 +1218,19 @@
+ {
+    assert(info->handleType ==
+           VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID);
++
++   /* The gralloc of the virtual machine keeps BLOBs in guest memory and cannot
++    * allocate them for the GPU at all, so there is no dma-buf to share.
++    */
++   struct u_gralloc *u_gralloc = vk_android_get_ugralloc();
++   if (u_gralloc && u_gralloc_get_type(u_gralloc) == U_GRALLOC_TYPE_VM) {
++      props->externalMemoryProperties = (VkExternalMemoryProperties){
++         .compatibleHandleTypes =
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
++      };
++      return;
++   }
++
+    props->externalMemoryProperties = (VkExternalMemoryProperties){
+       .externalMemoryFeatures =
+          VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+--- a/src/vulkan/runtime/vk_android.h
++++ b/src/vulkan/runtime/vk_android.h
+@@ -34,6 +34,7 @@
+ extern "C" {
+ #endif
+ 
++struct native_handle;
+ struct u_gralloc;
+ struct vk_device;
+ struct vk_image;
+@@ -42,6 +43,11 @@
+ 
+ struct u_gralloc *vk_android_get_ugralloc(void);
+ 
++/* Gives the caller an own fd of the dma-buf behind a gralloc buffer. */
++VkResult vk_android_dup_dmabuf_fd(struct vk_device *device,
++                                  const struct native_handle *handle,
++                                  int *out_fd);
++
+ VkResult vk_android_import_anb(struct vk_device *device,
+                                const VkImageCreateInfo *pCreateInfo,
+                                const VkAllocationCallbacks *alloc,
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -3717,11 +3717,15 @@
+       }
+    } else if (mem->vk.ahardware_buffer) {
+ #if DETECT_OS_ANDROID
+-      const native_handle_t *handle = AHardwareBuffer_getNativeHandle(mem->vk.ahardware_buffer);
+-      assert(handle->numFds > 0);
+-      size_t size = lseek(handle->data[0], 0, SEEK_END);
+-      result = tu_bo_init_dmabuf(device, &mem->bo, size, alloc_flags,
+-                                 handle->data[0]);
++      int fd;
++      result = vk_android_dup_dmabuf_fd(
++         &device->vk, AHardwareBuffer_getNativeHandle(mem->vk.ahardware_buffer),
++         &fd);
++      if (result == VK_SUCCESS) {
++         size_t size = lseek(fd, 0, SEEK_END);
++         result = tu_bo_init_dmabuf(device, &mem->bo, size, alloc_flags, fd);
++         close(fd);
++      }
+ #else
+       result = VK_ERROR_FEATURE_NOT_PRESENT;
+ #endif
+@@ -3787,6 +3791,7 @@
+       result = vk_android_get_ahb_layout(mem->vk.ahardware_buffer, &eci,
+                                          a_plane_layouts, TU_MAX_PLANE_COUNT);
+       if (result != VK_SUCCESS) {
++         _tu_destroy_memory(device, mem);
+          vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
+          return result;
+       }
+@@ -3806,6 +3811,7 @@
+          device, mem->image, mem->image->vk.android_deferred_create_info,
+          eci.drmFormatModifier, a_plane_layouts);
+       if (result != VK_SUCCESS) {
++         _tu_destroy_memory(device, mem);
+          vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
+          return result;
+       }

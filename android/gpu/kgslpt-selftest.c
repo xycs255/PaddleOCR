@@ -3,7 +3,9 @@
 // 它跑在虚拟安卓的客户机里（vinit 在内核命令行有 vm.gpu.selftest=1|only 时起它），经客户机内核驱动 kgslpt 的
 // /dev/kgsl-3d0 把 open / ioctl / mmap / release 转给宿主真的 /dev/kgsl-3d0（只在同址模式下通；设计见
 // android/docs/gpu-passthrough.md §13.1，步骤清单与输出格式的契约见同文档 §13.2）。
-// 只做：读 GPU 属性、建一个 GL 上下文再销毁、申请一块 4 KB 内存映射读写再释放、几个故意发错的 ioctl、1000 次 GETPROPERTY 计时。
+// 只做：读 GPU 属性、建一个 GL 上下文再销毁、申请一块 4 KB 内存映射读写再释放、几个故意发错的 ioctl、1000 次 GETPROPERTY 计时；
+// 以及 Turnip 要用、又不用让 GPU 干活就能测的那些（android/docs/gpu-turnip.md §3）：dma-buf 堆的申请 / 映射 / 导入、
+// 时间戳的 fence（导出、合并、一直不到的）和等待、上限、多线程 + fork + mprotect 冲刷下设备映射还在不在。
 // 不提交任何 GPU 命令。
 //
 // 输出：每步一行 ASCII（0x20-0x7e，每行含换行不超过 200 字节，一次 write(1,…) 写出）
@@ -18,11 +20,13 @@
 //   云端自检：gcc -DKS_HOST（环境变量 KS_DEV / KS_PROC_STAT / KS_PROC_TEST 可改设备和两个 /proc 文件的路径；host 上没有 kgsl，默认 open 会失败）+ ASan/UBSan，见 check-kgslpt-selftest.sh
 //   --format-test：不开设备，每个步骤各打一行 PASS 和一行 FAIL 的样例（给格式回归用）
 //
-// 单线程（acl.fork 的子进程除外，子进程不打印 G2 行），静态缓冲，无 VLA、无递归。
+// 主进程单线程；acl.fork 和 map.flush 各开一个子进程，map.flush 的子进程里有线程，子进程都不打印 G2 行。静态缓冲，无 VLA、无递归。
 
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -36,6 +40,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <linux/dma-buf.h>
+#include <linux/dma-heap.h>
+#include <linux/sync_file.h>
+
 #include <kgsl_uapi_min.h>
 
 /* 云端自检（-DKS_HOST）可以用环境变量把设备和两个 /proc 文件换成别的路径；手机上的构建没有这些 */
@@ -46,10 +54,12 @@ static const char *env_or(const char *name, const char *dflt)
 	return e && *e ? e : dflt;
 }
 #define dev_path() env_or("KS_DEV", "/dev/kgsl-3d0")
+#define heap_path() env_or("KS_HEAP", "/dev/dma_heap/system")
 #define PROC_STAT env_or("KS_PROC_STAT", "/proc/kgslpt")
 #define PROC_TEST env_or("KS_PROC_TEST", "/proc/kgslpt-test")
 #else
 #define dev_path() "/dev/kgsl-3d0"
+#define heap_path() "/dev/dma_heap/system"
 #define PROC_STAT "/proc/kgslpt"
 #define PROC_TEST "/proc/kgslpt-test"
 #endif
@@ -59,9 +69,27 @@ static const char *env_or(const char *name, const char *dflt)
 #define SVM_END 0x4000000000ULL
 #define MEM_HINT 0x2000000000ULL
 
-/* 契约里「未知」的两个 cmd（G0B 追踪见到、转发层没规则）和一个 5000 字节的超大 cmd */
-#define CMD_PERFCOUNTER_GET 0xc0140938u
+/* 转发层没规则的一个 cmd（查所有计数器，Turnip 不用），和一个 (type,nr) 有规则但整个 cmd 对不上的 */
+#define CMD_NO_RULE IOCTL_KGSL_PERFCOUNTER_QUERY
 #define CMD_GETPROP_NOIN 0x80180902u /* GETPROPERTY 去掉 IOC_IN：(type,nr) 命中但 cmd 不全等 */
+
+/* TIMESTAMP_EVENT：「给我一个这个时间戳到了就响的 fence」（kgsl_uapi_min.h 里没有，照 msm_kgsl.h） */
+struct ts_event {
+	int type;
+	unsigned int timestamp;
+	unsigned int context_id;
+	void *priv; /* int *：fence 的 fd 写到这里 */
+	size_t len;
+};
+#define TS_EVENT_FENCE 2
+#define IOCTL_TS_EVENT _IOWR(KGSL_IOC_TYPE, 0x33, struct ts_event)
+_Static_assert(IOCTL_TS_EVENT == 0xc0200933u, "TIMESTAMP_EVENT");
+#define CTX_USER_GENERATED_TS 0x80u /* 时间戳由用户自己给：还没提交过的也能等 */
+
+/* 内核 kgslpt_fence.h / kgslpt_kern.c 里的上限（gpu-turnip.md §3.8） */
+#define MAX_OPEN_PROC 16
+#define MAX_CTX 16
+#define HEAP_SIZE 65536u
 
 /* ------------------------------------------------------------------ */
 /* 输出：每行一次 write                                                  */
@@ -197,6 +225,11 @@ static const char *ename(int e)
 	case E2BIG: return "E2BIG";
 	case ENOSYS: return "ENOSYS";
 	case EBADF: return "EBADF";
+	case EMFILE: return "EMFILE";
+	case ENFILE: return "ENFILE";
+	case ETIMEDOUT: return "ETIMEDOUT";
+	case EPROTO: return "EPROTO";
+	case EDEADLK: return "EDEADLK";
 	default: break;
 	}
 	b = ring[ri++ & 3u];
@@ -208,12 +241,13 @@ static const char *ename(int e)
 /* /proc/kgslpt 读取                                                     */
 /* ------------------------------------------------------------------ */
 enum { C_OPENS, C_RELEASES, C_LIVE, C_HOSTFDS, C_HOSTMAPS, C_UNKNOWN, C_MISMATCH, C_E2BIG, C_EINVAL, C_EFAULT_PRE, C_EFAULT_POST,
-       C_ACL, NCTR };
+       C_ACL, C_SIGBUS, C_FENCES, C_USED, C_DMABUFS, C_OBJS, NCTR };
 
 struct pt {
 	int gate_ok;
 	int gate_disabled; /* state gate=disabled：内核没带 kgslpt=1 */
 	int has_cmd; /* 有 cmd GETPROPERTY 行 */
+	int has_mem, has_fence; /* 有 mem / fence 行 */
 	unsigned long long c[NCTR];
 	unsigned long long host_p50_ns, ovh_p50_ns, ovh_p99_ns;
 };
@@ -304,6 +338,7 @@ static int read_pt(struct pt *p)
 			set_u64(s, "live", &p->c[C_LIVE]);
 			set_u64(s, "hostfds", &p->c[C_HOSTFDS]);
 			set_u64(s, "hostmaps", &p->c[C_HOSTMAPS]);
+			set_u64(s, "fault_sigbus", &p->c[C_SIGBUS]);
 		} else if (!strncmp(s, "calls ", 6)) {
 			set_u64(s, "unknown", &p->c[C_UNKNOWN]);
 			set_u64(s, "mismatch", &p->c[C_MISMATCH]);
@@ -312,6 +347,14 @@ static int read_pt(struct pt *p)
 			set_u64(s, "efault_pre", &p->c[C_EFAULT_PRE]);
 			set_u64(s, "efault_post", &p->c[C_EFAULT_POST]);
 			set_u64(s, "acl_denied", &p->c[C_ACL]);
+		} else if (!strncmp(s, "fence ", 6)) {
+			p->has_fence = 1;
+			set_u64(s, "live", &p->c[C_FENCES]);
+		} else if (!strncmp(s, "mem ", 4)) {
+			p->has_mem = 1;
+			set_u64(s, "used", &p->c[C_USED]);
+			set_u64(s, "dmabufs", &p->c[C_DMABUFS]);
+			set_u64(s, "objs", &p->c[C_OBJS]);
 		} else if (!strncmp(s, "cmd GETPROPERTY ", 16)) {
 			p->has_cmd = 1;
 			set_u64(s, "host_p50_ns", &p->host_p50_ns);
@@ -361,6 +404,135 @@ static int in_window(unsigned long long a)
 	return a >= SVM_BASE && a < SVM_END;
 }
 
+/* ioctl，EINTR 重来（客户机的时钟节拍会打断宿主调用，Turnip 也是这样重来的）；成功 0（或返回值），失败 -errno */
+static int xioctl(int fd, unsigned long cmd, void *arg)
+{
+	int r, n = 0;
+	do {
+		r = ioctl(fd, cmd, arg);
+	} while (r < 0 && errno == EINTR && ++n < 1000);
+	return r < 0 ? -errno : r;
+}
+
+static void fill(void *m, size_t n, unsigned seed)
+{
+	volatile unsigned char *p = m;
+	size_t i;
+	for (i = 0; i < n; i++)
+		p[i] = (unsigned char)(i * 131 + (i >> 8) + seed);
+}
+
+static int filled(const void *m, size_t n, unsigned seed)
+{
+	const volatile unsigned char *p = m;
+	size_t i;
+	for (i = 0; i < n; i++)
+		if (p[i] != (unsigned char)(i * 131 + (i >> 8) + seed))
+			return 0;
+	return 1;
+}
+
+/* 建上下文；成功 0，失败 -errno */
+static int ctx_new(int fd, unsigned extra, unsigned *id)
+{
+	struct kgsl_drawctxt_create c;
+	int r;
+	memset(&c, 0, sizeof(c));
+	c.flags = (unsigned)((KGSL_CONTEXT_TYPE_GL << KGSL_CONTEXT_TYPE_SHIFT) | KGSL_CONTEXT_NO_GMEM_ALLOC | KGSL_CONTEXT_PREAMBLE) | extra;
+	r = xioctl(fd, IOCTL_KGSL_DRAWCTXT_CREATE, &c);
+	*id = c.drawctxt_id;
+	return r;
+}
+
+static int ctx_del(int fd, unsigned id)
+{
+	struct kgsl_drawctxt_destroy d;
+	memset(&d, 0, sizeof(d));
+	d.drawctxt_id = id;
+	return xioctl(fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &d);
+}
+
+/* 时间戳 ts 的 fence；返回 fd，失败 -errno */
+static int ts_fence(int fd, unsigned ctx, unsigned ts)
+{
+	struct ts_event ev;
+	int fence = -1, r;
+	memset(&ev, 0, sizeof(ev));
+	ev.type = TS_EVENT_FENCE;
+	ev.timestamp = ts;
+	ev.context_id = ctx;
+	ev.priv = &fence;
+	ev.len = sizeof(fence);
+	r = xioctl(fd, IOCTL_TS_EVENT, &ev);
+	if (r < 0)
+		return r;
+	return fence >= 0 ? fence : -EIO;
+}
+
+/* 等 fence 最多 ms 毫秒：1 到了，0 没到，<0 出错。kgsl 对已经到了的时间戳也要过一会儿（工作队列）才让 fence 响 */
+static int fence_wait(int fd, int ms)
+{
+	struct pollfd p = {.fd = fd, .events = POLLIN, .revents = 0};
+	double end = now_us() + ms * 1000.0;
+	int r;
+	for (;;) {
+		r = poll(&p, 1, ms);
+		if (r >= 0 || errno != EINTR)
+			break;
+		ms = (int)((end - now_us()) / 1000.0);
+		if (ms < 0)
+			ms = 0;
+	}
+	if (r < 0)
+		return -errno;
+	if (r > 0 && !(p.revents & POLLIN))
+		return -EIO;
+	return r;
+}
+
+/* SYNC_IOC_FILE_INFO 的 status：1 到了，0 没到，<0 出错 */
+static int fence_status(int fd)
+{
+	struct sync_file_info fi;
+	int r;
+	memset(&fi, 0, sizeof(fi));
+	r = xioctl(fd, SYNC_IOC_FILE_INFO, &fi);
+	return r < 0 ? r : fi.status;
+}
+
+static int ts_wait(int fd, unsigned ctx, unsigned ts, unsigned ms)
+{
+	struct kgsl_device_waittimestamp_ctxtid w;
+	memset(&w, 0, sizeof(w));
+	w.context_id = ctx;
+	w.timestamp = ts;
+	w.timeout = ms;
+	return xioctl(fd, IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, &w);
+}
+
+/* 从堆里申请 n 字节；返回 dma-buf 的 fd，失败 -errno */
+static int heap_alloc(size_t n)
+{
+	struct dma_heap_allocation_data a;
+	int h = open(heap_path(), O_RDWR | O_CLOEXEC), r;
+	if (h < 0)
+		return -errno;
+	memset(&a, 0, sizeof(a));
+	a.len = n;
+	a.fd_flags = O_RDWR | O_CLOEXEC;
+	r = xioctl(h, DMA_HEAP_IOCTL_ALLOC, &a);
+	close(h);
+	return r < 0 ? r : (int)a.fd;
+}
+
+static int buf_sync(int fd, unsigned long long flags)
+{
+	struct dma_buf_sync sy;
+	memset(&sy, 0, sizeof(sy));
+	sy.flags = flags;
+	return xioctl(fd, DMA_BUF_IOCTL_SYNC, &sy);
+}
+
 /* ------------------------------------------------------------------ */
 /* 步骤名表（顺序 = 输出顺序）                                             */
 /* ------------------------------------------------------------------ */
@@ -368,7 +540,8 @@ static int in_window(unsigned long long a)
 static const char *const STEPS_AFTER_OPEN[] = {
 	"getprop.devinfo", "getprop.model", "getprop.repeat", "ctx", "mem.alloc", "mem.mmap", "mem.identity", "mem.rw",
 	"mem.getinfo", "mem.munmap", "mem.remap", "mem.free", "neg.unknown", "neg.mismatch", "neg.e2big", "neg.sizebytes",
-	"neg.badptr", "neg.tagged", "perf.loop", "close", "proc.reconcile", "acl.fork",
+	"neg.badptr", "neg.tagged", "perf.loop", "heap.alloc", "heap.mmap", "heap.import", "heap.free", "fence.export",
+	"fence.merge", "fence.future", "fence.pending", "quota", "map.flush", "close", "proc.reconcile", "mem.reconcile", "acl.fork",
 };
 #define N_AFTER_OPEN ((int)(sizeof(STEPS_AFTER_OPEN) / sizeof(STEPS_AFTER_OPEN[0])))
 
@@ -388,6 +561,13 @@ struct S {
 	void *map;
 	unsigned long long addr;
 	int map_ok;
+	/* 开始时的账，mem.reconcile 要回到这里（这时候可能还有别的进程在用 GPU） */
+	struct pt base;
+	int have_base;
+	/* 堆 */
+	int buf;
+	void *bmap;
+	unsigned bid;
 };
 
 static struct S s;
@@ -395,7 +575,10 @@ static struct S s;
 static void st_begin(void)
 {
 	struct pt p;
-	int cohost = read_pt(&p) == 0 && p.gate_ok;
+	int cohost;
+	s.have_base = read_pt(&p) == 0;
+	s.base = p;
+	cohost = s.have_base && p.gate_ok;
 	line("begin", "PASS", "ver=1 pid=%d uid=%d page=%ld cohost=%d", (int)getpid(), (int)getuid(), (long)sysconf(_SC_PAGESIZE), cohost);
 }
 
@@ -682,7 +865,7 @@ static void st_neg_unknown(void)
 	int r, e;
 	NEG_BEFORE("neg.unknown", b);
 	memset(buf, 0, sizeof(buf));
-	r = ioctl(s.fd, CMD_PERFCOUNTER_GET, buf);
+	r = ioctl(s.fd, CMD_NO_RULE, buf);
 	e = errno;
 	if (read_pt(&a) != 0) {
 		line("neg.unknown", "FAIL", "reason=no_proc");
@@ -821,6 +1004,446 @@ static void st_perf_loop(void)
 		/* 没有 /proc/kgslpt 的分位数：只有整批平均，review 按它判 */
 		line("perf.loop", "PASS", "n=1000 total_us=%.1f host_p50_us=na ovh_p50_us=na ovh_p99_us=na fwd_us=na review=%d", total_us, total_us > 10.0);
 	}
+}
+
+/* 申请一块 dma-buf，大小从 lseek 看（Mesa 就是这么问的） */
+static void st_heap_alloc(void)
+{
+	off_t end;
+	int fd = heap_alloc(HEAP_SIZE);
+	if (fd < 0) {
+		line("heap.alloc", "FAIL", "errno=%s", ename(-fd));
+		return;
+	}
+	end = lseek(fd, 0, SEEK_END);
+	if (end != (off_t)HEAP_SIZE) {
+		line("heap.alloc", "FAIL", "reason=size size=%lld want=%u", (long long)end, HEAP_SIZE);
+		close(fd);
+		return;
+	}
+	s.buf = fd;
+	line("heap.alloc", "PASS", "size=%u", HEAP_SIZE);
+}
+
+static void st_heap_mmap(void)
+{
+	int e1, e2, ok;
+	void *m = mmap(NULL, HEAP_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, s.buf, 0);
+	if (m == MAP_FAILED) {
+		line("heap.mmap", "FAIL", "errno=%s", ename(errno));
+		return;
+	}
+	s.bmap = m;
+	e1 = buf_sync(s.buf, DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW);
+	fill(m, HEAP_SIZE, 1);
+	ok = filled(m, HEAP_SIZE, 1);
+	e2 = buf_sync(s.buf, DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW);
+	line("heap.mmap", ok && !e1 && !e2 && in_window((uintptr_t)m) ? "PASS" : "FAIL", "addr=0x%llx in_window=%d rw=%d sync=%s sync_end=%s",
+	     (unsigned long long)(uintptr_t)m, in_window((uintptr_t)m), ok, ename(-e1), ename(-e2));
+}
+
+/* 导入成 GPU 对象，关掉 fd：映射和对象都还要在，那块内存也还要算在账上 */
+static void st_heap_import(void)
+{
+	struct kgsl_gpuobj_import im;
+	struct kgsl_gpuobj_import_dma_buf db = {.fd = s.buf};
+	struct kgsl_gpuobj_info gi;
+	struct pt p;
+	int r, ok;
+	memset(&im, 0, sizeof(im));
+	im.priv = (uintptr_t)&db;
+	im.priv_len = sizeof(db);
+	im.type = KGSL_USER_MEM_TYPE_DMABUF;
+	r = xioctl(s.fd, IOCTL_KGSL_GPUOBJ_IMPORT, &im);
+	if (r < 0 || im.id == 0) {
+		line("heap.import", "FAIL", "stage=import errno=%s id=%u", ename(r < 0 ? -r : 0), im.id);
+		return;
+	}
+	s.bid = im.id;
+	memset(&gi, 0, sizeof(gi));
+	gi.id = im.id;
+	r = xioctl(s.fd, IOCTL_KGSL_GPUOBJ_INFO, &gi);
+	if (r < 0) {
+		line("heap.import", "FAIL", "stage=info errno=%s id=%u", ename(-r), im.id);
+		return;
+	}
+	close(s.buf);
+	s.buf = -1;
+	ok = filled(s.bmap, HEAP_SIZE, 1);
+	if (read_pt(&p) != 0 || !p.has_mem) {
+		line("heap.import", "FAIL", "reason=no_proc");
+		return;
+	}
+	line("heap.import",
+	     ok && gi.gpuaddr != 0 && gi.size >= HEAP_SIZE && p.c[C_USED] >= s.base.c[C_USED] + HEAP_SIZE ? "PASS" : "FAIL",
+	     "id=%u gpuaddr=0x%llx size=%llu kept=%d used=%llu base=%llu", im.id, (unsigned long long)gi.gpuaddr, (unsigned long long)gi.size, ok,
+	     p.c[C_USED], s.base.c[C_USED]);
+}
+
+/* 等 /proc/kgslpt 的账回到开始时（fput 可能晚一点）；返回 1 = 平了，0 = 没平，-1 = 读不到 */
+static int settled(struct pt *p, int objs_too)
+{
+	int i;
+	for (i = 0; i < 20; i++) {
+		struct timespec ts = {0, 10 * 1000 * 1000};
+		if (read_pt(p) != 0 || !p->has_mem || !p->has_fence || !s.have_base)
+			return -1;
+		if (p->c[C_USED] <= s.base.c[C_USED] && p->c[C_DMABUFS] <= s.base.c[C_DMABUFS] && p->c[C_FENCES] <= s.base.c[C_FENCES] &&
+		    (!objs_too || p->c[C_OBJS] <= s.base.c[C_OBJS]))
+			return 1;
+		nanosleep(&ts, NULL);
+	}
+	return 0;
+}
+
+static void st_heap_free(void)
+{
+	struct kgsl_gpuobj_free f;
+	struct pt p;
+	int r, e = 0, ok;
+	memset(&f, 0, sizeof(f));
+	f.id = s.bid;
+	r = xioctl(s.fd, IOCTL_KGSL_GPUOBJ_FREE, &f);
+	if (munmap(s.bmap, HEAP_SIZE) != 0)
+		e = errno;
+	s.bmap = NULL;
+	ok = settled(&p, 0);
+	if (ok < 0) {
+		line("heap.free", "FAIL", "reason=no_proc");
+		return;
+	}
+	line("heap.free", r == 0 && e == 0 && ok ? "PASS" : "FAIL", "free=%s munmap=%s used=%llu dmabufs=%llu", ename(-r), ename(e), p.c[C_USED],
+	     p.c[C_DMABUFS]);
+}
+
+/* 新上下文的时间戳 0 已经到了：导出的 fence 马上响，直接等也马上回 0 */
+static void st_fence_export(void)
+{
+	unsigned ctx;
+	int r, f, got = 0, stat = 0, w;
+	r = ctx_new(s.fd, 0, &ctx);
+	if (r < 0) {
+		line("fence.export", "FAIL", "stage=ctx errno=%s", ename(-r));
+		return;
+	}
+	f = ts_fence(s.fd, ctx, 0);
+	if (f >= 0) {
+		got = fence_wait(f, 1000);
+		stat = fence_status(f);
+		close(f);
+	}
+	w = ts_wait(s.fd, ctx, 0, 1000);
+	ctx_del(s.fd, ctx);
+	if (f < 0)
+		line("fence.export", "FAIL", "stage=export errno=%s", ename(-f));
+	else
+		line("fence.export", got == 1 && stat == 1 && w == 0 ? "PASS" : "FAIL", "poll=%d status=%d wait=%s", got, stat, ename(-w));
+}
+
+static void st_fence_merge(void)
+{
+	struct sync_merge_data m;
+	unsigned ctx;
+	int r, a, b, got = 0;
+	r = ctx_new(s.fd, 0, &ctx);
+	if (r < 0) {
+		line("fence.merge", "FAIL", "stage=ctx errno=%s", ename(-r));
+		return;
+	}
+	a = ts_fence(s.fd, ctx, 0);
+	b = ts_fence(s.fd, ctx, 0);
+	memset(&m, 0, sizeof(m));
+	snprintf(m.name, sizeof(m.name), "selftest");
+	m.fd2 = b;
+	m.fence = -1;
+	r = a < 0 ? a : b < 0 ? b : xioctl(a, SYNC_IOC_MERGE, &m);
+	/* 合并出来的自己站得住：先关掉原来两个 */
+	if (a >= 0)
+		close(a);
+	if (b >= 0)
+		close(b);
+	ctx_del(s.fd, ctx);
+	if (r < 0 || m.fence < 0) {
+		line("fence.merge", "FAIL", "errno=%s", ename(r < 0 ? -r : 0));
+		return;
+	}
+	got = fence_wait(m.fence, 1000);
+	r = fence_status(m.fence);
+	close(m.fence);
+	line("fence.merge", got == 1 && r == 1 ? "PASS" : "FAIL", "poll=%d status=%d", got, r);
+}
+
+/* 从没提交过的时间戳：导出和等待都要马上报错，不能睡在那里（宿主 kgsl 的回答应该是 EINVAL，打出来看） */
+static void st_fence_future(void)
+{
+	unsigned ctx;
+	double t0;
+	int r, f, w;
+	r = ctx_new(s.fd, 0, &ctx);
+	if (r < 0) {
+		line("fence.future", "FAIL", "stage=ctx errno=%s", ename(-r));
+		return;
+	}
+	f = ts_fence(s.fd, ctx, 1000);
+	if (f >= 0)
+		close(f);
+	t0 = now_us();
+	w = ts_wait(s.fd, ctx, 1000, 2000);
+	t0 = (now_us() - t0) / 1000.0;
+	ctx_del(s.fd, ctx);
+	line("fence.future", f < 0 && w < 0 && w != -ETIMEDOUT && t0 < 1000.0 ? "PASS" : "FAIL", "fence=%s wait=%s ms=%.1f", ename(f < 0 ? -f : 0),
+	     ename(w < 0 ? -w : 0), t0);
+}
+
+/*
+ * 一直不到的 fence：poll 和 WAITTIMESTAMP 都要按时超时（ETIMEDOUT，早不得也晚不得），上下文一销毁就响。
+ * 上下文得是「时间戳由用户自己给」的，宿主才肯为没提交过的时间戳给 fence；宿主不肯就跳过，不是错。
+ */
+static void st_fence_pending(void)
+{
+	unsigned ctx;
+	double t0, ms;
+	int r, f, early, stat, w, late;
+	r = ctx_new(s.fd, CTX_USER_GENERATED_TS, &ctx);
+	if (r < 0) {
+		line("fence.pending", "SKIP", "reason=no_user_ts stage=ctx errno=%s", ename(-r));
+		return;
+	}
+	f = ts_fence(s.fd, ctx, 5);
+	if (f < 0) {
+		ctx_del(s.fd, ctx);
+		line("fence.pending", "SKIP", "reason=no_user_ts stage=export errno=%s", ename(-f));
+		return;
+	}
+	early = fence_wait(f, 20);
+	stat = fence_status(f);
+	t0 = now_us();
+	w = ts_wait(s.fd, ctx, 5, 40);
+	ms = (now_us() - t0) / 1000.0;
+	r = ctx_del(s.fd, ctx);
+	late = fence_wait(f, 2000);
+	close(f);
+	line("fence.pending", early == 0 && stat == 0 && w == -ETIMEDOUT && ms >= 35.0 && ms < 2000.0 && r == 0 && late == 1 ? "PASS" : "FAIL",
+	     "poll=%d status=%d wait=%s ms=%.1f destroy=%s after=%d", early, stat, ename(-w), ms, ename(-r), late);
+}
+
+/* 上限：每次 open 16 个上下文（ENOMEM），每个进程 16 次 open（EMFILE），多的那个不许成，前面的都要还得掉 */
+static void st_quota(void)
+{
+	unsigned ctx[MAX_CTX + 1];
+	int fds[MAX_OPEN_PROC + 1];
+	int nc, nf, ec = 0, ef = 0, i, bad = 0;
+	for (nc = 0; nc < MAX_CTX + 1; nc++) {
+		ec = ctx_new(s.fd, 0, &ctx[nc]);
+		if (ec < 0)
+			break;
+	}
+	for (i = 0; i < nc; i++)
+		if (ctx_del(s.fd, ctx[i]) != 0)
+			bad++;
+	for (nf = 0; nf < MAX_OPEN_PROC + 1; nf++) {
+		fds[nf] = open(dev_path(), O_RDWR | O_CLOEXEC);
+		if (fds[nf] < 0) {
+			ef = -errno;
+			break;
+		}
+	}
+	for (i = 0; i < nf; i++)
+		if (close(fds[i]) != 0)
+			bad++;
+	line("quota", nc == MAX_CTX && ec == -ENOMEM && nf == MAX_OPEN_PROC - 1 && ef == -EMFILE && !bad ? "PASS" : "FAIL",
+	     "ctx=%d errno=%s opens=%d errno2=%s bad=%d", nc, ename(-ec), nf + 1, ename(-ef), bad);
+}
+
+/*
+ * 设备映射（GPU 对象、dma-buf）要经得起客户机内核的冲刷：fork 会把整个地址空间改成写时复制，mprotect / munmap 一段段地冲，
+ * 多线程时还冲到别的虚拟 CPU 上。冲刷要是把设备映射也收走，下次访问就是 SIGBUS。
+ * 在子进程里做：它自己开设备，被信号杀了，主进程照样能报出来。
+ */
+#define FL_PAGES 32
+#define FL_FORKS 25
+#define FL_MIN_US 300000.0
+
+struct flush_shared { /* 子进程写，主进程读 */
+	volatile int stage; /* 走到哪一步，见 flush_child */
+	volatile int err;
+	volatile unsigned rounds, forks, prots;
+};
+
+static struct flush_shared *fl;
+static volatile int fl_stop;
+
+static void *flush_prot(void *arg)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), n = FL_PAGES * pg;
+	int fail = 0;
+	(void)arg;
+	while (!fl_stop && !fail) {
+		unsigned char *m = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		size_t i;
+		if (m == MAP_FAILED)
+			return (void *)1;
+		for (i = 0; i < n; i += pg)
+			m[i] = (unsigned char)i;
+		if (mprotect(m, n, PROT_READ) || mprotect(m + pg, pg, PROT_READ | PROT_WRITE) || mprotect(m, n, PROT_READ | PROT_WRITE) ||
+		    madvise(m, n / 2, MADV_DONTNEED))
+			fail = 1;
+		for (i = 0; i < n; i += pg)
+			m[i]++;
+		if (munmap(m, n))
+			fail = 1;
+		fl->prots++;
+	}
+	return fail ? (void *)1 : NULL;
+}
+
+static void *flush_fork(void *arg)
+{
+	static unsigned char page[4096];
+	int i;
+	(void)arg;
+	for (i = 0; i < FL_FORKS; i++) {
+		int st = 0;
+		pid_t pid = fork(), r;
+		if (pid < 0)
+			return (void *)1;
+		if (pid == 0) {
+			page[0]++;
+			_exit(page[0] == (unsigned char)(i + 1) ? 0 : 1);
+		}
+		page[0]++;
+		while ((r = waitpid(pid, &st, 0)) < 0 && errno == EINTR)
+			;
+		if (r != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+			return (void *)1;
+		fl->forks++;
+	}
+	return NULL;
+}
+
+/* 返回 0 = 好；否则 fl->stage / fl->err 说明在哪里坏的 */
+static int flush_child(void)
+{
+	struct kgsl_gpumem_alloc_id a;
+	struct kgsl_gpumem_free_id fr;
+	pthread_t t[3];
+	void *ret, *dm, *gm;
+	double end;
+	unsigned seed = 0;
+	int fd, buf, i, nt = 0, bad = 0;
+
+#define STAGE(n, cond, e) do { fl->stage = (n); if (!(cond)) { fl->err = (e); return 1; } } while (0)
+	fd = open(dev_path(), O_RDWR | O_CLOEXEC);
+	STAGE(1, fd >= 0, errno);
+	buf = heap_alloc(HEAP_SIZE);
+	STAGE(2, buf >= 0, -buf);
+	dm = mmap(NULL, HEAP_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, buf, 0);
+	STAGE(3, dm != MAP_FAILED, errno);
+	memset(&a, 0, sizeof(a));
+	a.size = HEAP_SIZE;
+	a.flags = (unsigned)(KGSL_MEMFLAGS_USE_CPU_MAP | ((unsigned long long)KGSL_MEMTYPE_OBJECTANY << KGSL_MEMTYPE_SHIFT));
+	i = xioctl(fd, IOCTL_KGSL_GPUMEM_ALLOC_ID, &a);
+	STAGE(4, i == 0 && a.id != 0, -i);
+	gm = mmap(NULL, HEAP_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)((unsigned long long)a.id << 12));
+	STAGE(5, gm != MAP_FAILED, errno);
+	fill(dm, HEAP_SIZE, 200);
+	fill(gm, HEAP_SIZE, 100);
+
+	fl->stage = 6;
+	for (nt = 0; nt < 3; nt++) {
+		i = pthread_create(&t[nt], NULL, nt < 2 ? flush_prot : flush_fork, NULL);
+		if (i) {
+			fl->err = i;
+			fl_stop = 1;
+			bad = 1;
+			break;
+		}
+	}
+	end = now_us() + FL_MIN_US;
+	while (!bad && (now_us() < end || fl->forks < FL_FORKS)) {
+		/* 先看上一轮写的还在，再写新的 */
+		if (!filled(dm, HEAP_SIZE, seed + 200) || !filled(gm, HEAP_SIZE, seed + 100)) {
+			bad = 1;
+			break;
+		}
+		seed++;
+		fill(dm, HEAP_SIZE, seed + 200);
+		fill(gm, HEAP_SIZE, seed + 100);
+		fl->rounds++;
+		if (now_us() > end + 20e6) /* fork 的线程早退了，下面的 join 会说 */
+			break;
+	}
+	fl_stop = 1;
+	for (i = 0; i < nt; i++)
+		if (pthread_join(t[i], &ret) != 0 || ret != NULL)
+			bad = 1;
+	if (bad)
+		return 1;
+
+	/* 设备映射自己的 mprotect（整段才行，拆不开） */
+	STAGE(7, mprotect(dm, HEAP_SIZE, PROT_READ) == 0 && mprotect(gm, HEAP_SIZE, PROT_READ) == 0, errno);
+	STAGE(8, filled(dm, HEAP_SIZE, seed + 200) && filled(gm, HEAP_SIZE, seed + 100), 0);
+	STAGE(9, mprotect(dm, HEAP_SIZE, PROT_READ | PROT_WRITE) == 0 && mprotect(gm, HEAP_SIZE, PROT_READ | PROT_WRITE) == 0, errno);
+	fill(dm, HEAP_SIZE, 7);
+	fill(gm, HEAP_SIZE, 9);
+	STAGE(10, filled(dm, HEAP_SIZE, 7) && filled(gm, HEAP_SIZE, 9), 0);
+	STAGE(11, munmap(dm, HEAP_SIZE) == 0 && munmap(gm, HEAP_SIZE) == 0, errno);
+	memset(&fr, 0, sizeof(fr));
+	fr.id = a.id;
+	i = xioctl(fd, IOCTL_KGSL_GPUMEM_FREE_ID, &fr);
+	STAGE(12, i == 0, -i);
+	STAGE(13, close(buf) == 0 && close(fd) == 0, errno);
+#undef STAGE
+	return 0;
+}
+
+static void st_map_flush(void)
+{
+	struct pt b, a;
+	pid_t pid, r;
+	int st = 0;
+	void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (m == MAP_FAILED) {
+		line("map.flush", "FAIL", "reason=shared errno=%s", ename(errno));
+		return;
+	}
+	fl = m;
+	if (read_pt(&b) != 0) {
+		line("map.flush", "FAIL", "reason=no_proc");
+		return;
+	}
+	pid = fork();
+	if (pid < 0) {
+		line("map.flush", "FAIL", "reason=fork errno=%s", ename(errno));
+		return;
+	}
+	if (pid == 0) {
+		alarm(30);
+		_exit(flush_child());
+	}
+	while ((r = waitpid(pid, &st, 0)) < 0 && errno == EINTR)
+		;
+	if (read_pt(&a) != 0) {
+		line("map.flush", "FAIL", "reason=no_proc");
+		return;
+	}
+	line("map.flush", r == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0 && a.c[C_SIGBUS] == b.c[C_SIGBUS] ? "PASS" : "FAIL",
+	     "%s=%d stage=%d errno=%s rounds=%u forks=%u prots=%u sigbus=%llu", r == pid && WIFEXITED(st) ? "exit" : "sig",
+	     r == pid ? (WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st)) : -1, fl->stage, ename(fl->err), fl->rounds, fl->forks, fl->prots,
+	     a.c[C_SIGBUS] - b.c[C_SIGBUS]);
+}
+
+/* 都关掉以后，内存、dma-buf、fence、对象的账都要回到开始时 */
+static void st_mem_reconcile(void)
+{
+	struct pt p;
+	int ok = settled(&p, 1);
+	if (ok < 0) {
+		line("mem.reconcile", "FAIL", "reason=no_proc");
+		return;
+	}
+	line("mem.reconcile", ok ? "PASS" : "FAIL", "used=%llu objs=%llu dmabufs=%llu fences=%llu base=%llu", p.c[C_USED], p.c[C_OBJS],
+	     p.c[C_DMABUFS], p.c[C_FENCES], s.base.c[C_USED]);
 }
 
 static void st_close(void)
@@ -979,20 +1602,34 @@ static const struct sample SAMPLES[] = {
 	{"neg.badptr", "errno=EFAULT efault_pre=1"},
 	{"neg.tagged", "rc=-14 tag=efault"},
 	{"perf.loop", "n=1000 total_us=6.8 host_p50_us=2.5 ovh_p50_us=3.0 ovh_p99_us=7.5 fwd_us=4.3 review=0"},
+	{"heap.alloc", "size=65536"},
+	{"heap.mmap", "addr=0x1000000000 in_window=1 rw=1 sync=none sync_end=none"},
+	{"heap.import", "id=3 gpuaddr=0x500000000 size=65536 kept=1 used=65536 base=0"},
+	{"heap.free", "free=none munmap=none used=0 dmabufs=0"},
+	{"fence.export", "poll=1 status=1 wait=none"},
+	{"fence.merge", "poll=1 status=1"},
+	{"fence.future", "fence=EINVAL wait=EINVAL ms=0.3"},
+	{"fence.pending", "poll=0 status=0 wait=ETIMEDOUT ms=41.2 destroy=none after=1"},
+	{"quota", "ctx=16 errno=ENOMEM opens=16 errno2=EMFILE bad=0"},
+	{"map.flush", "exit=0 stage=13 errno=none rounds=900 forks=25 prots=1200 sigbus=0"},
 	{"close", NULL},
-	{"proc.reconcile", "opens=1 releases=1 hostfds=0 hostmaps=0 efault_pre=1 efault_post=0"},
+	{"proc.reconcile", "opens=17 releases=17 hostfds=0 hostmaps=0 efault_pre=1 efault_post=0"},
+	{"mem.reconcile", "used=0 objs=0 dmabufs=0 fences=0 base=0"},
 	{"acl.fork", "errno=EACCES acl_denied=2 hostfds=0 live=0"},
 	{"k.gate", "borrower=1 cohost=1"},
-	{"k.rules", "rules=7"},
+	{"k.rules", "rules=19"},
 	{"k.unknown", NULL},
 	{"k.mismatch", NULL},
 	{"k.e2big", NULL},
 	{"k.getprop", NULL},
 	{"k.efault", NULL},
 	{"k.rollback", NULL},
+	{"k.import", NULL},
+	{"k.submit", NULL},
+	{"k.fence", NULL},
 	{"k.hist", NULL},
 	{"k.timing", "ns_per_call=180 distinct=900"},
-	{"k.done", "pass=10 fail=0"},
+	{"k.done", "pass=13 fail=0"},
 };
 
 static void done_line(void)
@@ -1049,7 +1686,7 @@ int main(int argc, char **argv)
 	if (argc > 1 && !strcmp(argv[1], "--format-test"))
 		return format_test();
 	alarm(120); /* 兜底：默认 SIGALRM 杀掉，没有 done 行 = 摘要「不完整」 */
-	s.fd = -1;
+	s.fd = s.buf = -1;
 	st_begin();
 	if (!st_open(&enodev)) {
 		skip_range(STEPS_AFTER_OPEN, 0, N_AFTER_OPEN, "no_open");
@@ -1084,8 +1721,34 @@ int main(int argc, char **argv)
 	st_neg_badptr();
 	st_neg_tagged();
 	st_perf_loop();
+	st_heap_alloc();
+	if (s.buf >= 0)
+		st_heap_mmap();
+	else
+		skip_range(STEPS_AFTER_OPEN, step_idx("heap.mmap"), step_idx("heap.import"), "no_buf");
+	if (s.bmap)
+		st_heap_import();
+	else
+		skip_range(STEPS_AFTER_OPEN, step_idx("heap.import"), step_idx("heap.free"), "no_map");
+	if (s.buf >= 0) { /* 前面有哪步没过：别让它把后面的对账也带坏 */
+		close(s.buf);
+		s.buf = -1;
+	}
+	if (s.bid)
+		st_heap_free();
+	else
+		skip_range(STEPS_AFTER_OPEN, step_idx("heap.free"), step_idx("fence.export"), "no_obj");
+	if (s.bmap)
+		munmap(s.bmap, HEAP_SIZE);
+	st_fence_export();
+	st_fence_merge();
+	st_fence_future();
+	st_fence_pending();
+	st_quota();
+	st_map_flush();
 	st_close();
 	st_reconcile();
+	st_mem_reconcile();
 	st_acl_fork(); /* 放最后（fork 子进程）：前面所有结果都已经打印 */
 	st_kernel_lines();
 	done_line();

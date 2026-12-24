@@ -17,8 +17,9 @@
 // GSI 应急（默认关）：命令行 vm.bpf_skip=1 时，把 init 里的 `exec_start bpfloader` 换成 `setprop bpf.progs_loaded 1`（不是修复，见 bpf_skip_on）。
 // 调试用（C3 同址模式测试，App 不传）：vm.cohost_selftest=<程序>[,参数…] 在第 1 步之前先跑一个测试程序，
 // 见 selftest()。
-// GPU 直通 G2（内核转发最小闭环）：命令行有 vm.gpu.selftest=1|only 时，/dev、/proc 挂好后起 /kgslpt-selftest（gpu/kgslpt-selftest.c），
-// 见 gpu_selftest()。App 的开发者选项里的「GPU 转发自检（G2）」传 only（跑完关机），一次性。
+// GPU 直通（docs/gpu-turnip.md）：vm.gpu=turnip 时把 App 拼在 initramfs 里的 Turnip 驱动盖到 vulkan.ranchu.so 上，不通就打
+// 「VMGPU FAIL <原因>」然后关机，见 gpu_turnip_check()；vm.gpu.selftest=1|only 时跑 GPU 自检（only 跑完关机），见 gpu_selftest()。
+// 屏幕刷新率（docs/refresh-rate.md）：vm.fps.modes=1 时给 vendor 的 hwc3 换上改了六条指令的副本；GPU 直通时也要改它（等栅栏），见 hwc_patch()。
 //
 // 编译：静态链接（它运行在虚拟机里，用什么 C 库都行）。
 // 出错时打印原因并停住，不让内核 panic 刷掉日志。
@@ -27,10 +28,13 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -38,13 +42,26 @@
 #include <sys/types.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+#include "../../bench/native/kgsl_uapi_min.h"
+#include "../gpu/include/vmbuf_uapi.h"
 
 #ifndef NEWROOT   // 离线测试（vintf-test.sh）用 -DNEWROOT 换成临时目录
 #define NEWROOT "/newroot"
 #endif
 #ifndef CMDLINE_PATH   // 离线测试也可以换成临时文件
 #define CMDLINE_PATH "/proc/cmdline"
+#endif
+#ifndef POWER_OFF   // 离线测试换成退出进程
+#define POWER_OFF() reboot(RB_POWER_OFF)
+#endif
+#ifndef GPU_DIR     // App 拼进 initramfs 的目录：libvulkan_vm.so，自检那次还有 gpu-hello
+#define GPU_DIR "/gpu"
+#endif
+#ifndef DEV_DIR     // 切换根目录之前的 devtmpfs
+#define DEV_DIR "/dev"
 #endif
 #define UBD_MAJOR 98
 
@@ -142,43 +159,6 @@ static void selftest(void) {
     }
     if (cmdline_get("vm.cohost_selftest_poweroff", NULL, 0)) {
         say("selftest 完，关机");
-        sync();
-        reboot(RB_POWER_OFF);
-        die("关机");
-    }
-}
-
-// vm.gpu.selftest=1|only：GPU（kgsl）直通 G2 的客户机自检（android/gpu/kgslpt-selftest.c，打成 /kgslpt-selftest 放进 vinit.cpio）。
-// /dev（devtmpfs）和 /proc 此时已挂好，/dev/kgsl-3d0 和 /proc/kgslpt 由内核驱动提供（没编进去时程序自己报 SKIP / FAIL，不影响这里）。
-// 行为和 selftest() 一样：fork + exec（标准输入输出是 pid 1 的 /dev/console，程序打的 "G2 …" 行直接进控制台、进 App 的日志），
-// 等它退出，打印「vinit: gpu-selftest exit N」；值是 only 就测完关机（UML 退出），其它值（比如 1）继续正常开机。
-// 不认识的值当 1。App 传 only 是为了几秒出结果、不用等 Android 开机。
-static void gpu_selftest(void) {
-    char val[32];
-    if (!cmdline_get("vm.gpu.selftest", val, sizeof val)) return;
-    int only = !strcmp(val, "only");
-    char *argv[] = {"/kgslpt-selftest", NULL};
-    char *envp[] = {"HOME=/", "COHOST=vinit", NULL};
-    say("gpu-selftest 开始（%s）", only ? "only" : "继续开机");
-    pid_t pid = fork();
-    if (pid == 0) {
-        execve(argv[0], argv, envp);
-        say("gpu-selftest exec 失败（%s）", strerror(errno));
-        _exit(127);
-    }
-    if (pid < 0) {
-        say("gpu-selftest fork 失败（%s）", strerror(errno));
-    } else {
-        int st;
-        pid_t r;
-        while ((r = waitpid(pid, &st, 0)) < 0 && errno == EINTR)
-            ;
-        if (r != pid) say("gpu-selftest waitpid 失败（%s）", strerror(errno));
-        else if (WIFEXITED(st)) say("gpu-selftest exit %d", WEXITSTATUS(st));
-        else say("gpu-selftest signal %d", WTERMSIG(st));
-    }
-    if (only) {
-        say("gpu-selftest 完，关机");
         sync();
         reboot(RB_POWER_OFF);
         die("关机");
@@ -710,20 +690,311 @@ static void cover_camera(void) {
 }
 
 // 看超级块认文件系统：GSI 和各家 ROM 的 system 可能是 ext4，也可能是 erofs（安卓 13 起越来越多）
-static const char *detect_fs(const char *dev) {
+// 认不出来返回 NULL，原因写进 why（errno 也留着）
+static const char *detect_fs_try(const char *dev, char *why, size_t sz) {
     unsigned char sb[2048];
     int fd = open(dev, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) die("打开 %s", dev);
+    if (fd < 0) { snprintf(why, sz, "打开 %s", dev); return NULL; }
     ssize_t n = pread(fd, sb, sizeof sb, 0);
     close(fd);
-    if (n != (ssize_t)sizeof sb) die("读 %s 的超级块", dev);
+    if (n != (ssize_t)sizeof sb) { snprintf(why, sz, "读 %s 的超级块", dev); return NULL; }
     if (sb[1080] == 0x53 && sb[1081] == 0xef) return "ext4";
     if (sb[1024] == 0xe2 && sb[1025] == 0xe1 && sb[1026] == 0xf5 && sb[1027] == 0xe0) return "erofs";
     if (sb[1024] == 0x10 && sb[1025] == 0x20 && sb[1026] == 0xf5 && sb[1027] == 0xf2) return "f2fs";
     errno = 0;
-    die("%s 不是 ext4、erofs 或 f2fs（开头 %02x%02x%02x%02x，偏移 1024 处 %02x%02x%02x%02x）", dev,
+    snprintf(why, sz, "%s 不是 ext4、erofs 或 f2fs（开头 %02x%02x%02x%02x，偏移 1024 处 %02x%02x%02x%02x）", dev,
         sb[0], sb[1], sb[2], sb[3], sb[1024], sb[1025], sb[1026], sb[1027]);
     return NULL;
+}
+
+static const char *detect_fs(const char *dev) {
+    char why[200];
+    const char *t = detect_fs_try(dev, why, sizeof why);
+    if (!t) die("%s", why);
+    return t;
+}
+
+// ---- GPU 直通（docs/gpu-turnip.md） ----
+// 驱动文件怎么进来：App 只在直通开机和 GPU 自检时，把 libvulkan_vm.so（自检再加 gpu-hello）做成一段 cpio 拼进 initrd，
+// 内核解到 rootfs 的 /gpu。这里直接把那个文件绑定到 vendor 的位置，内存里只有这一份（十几 MB，切换根目录后还由绑定挂载拿着）；
+// 不走 hostfs：不用等共享目录，手机那边改不到正在用的文件。不能放 /debug_ramdisk：它是 noexec，驱动的代码段映射不了。
+//
+// 说「不行」的一行格式固定，App 照着认（GpuGuard）：VMGPU FAIL <代码> <细节>。代码：
+//   nodriver initramfs 里没有驱动    nokgsl / novmbuf 内核没给设备（参数没带上、内核太旧）
+//   open / getprop  打不开手机 GPU、读不到型号    vmbuf 渲染器的缓冲服务没回话
+//   timeout / probe 试探程序卡住、异常退出        nohal / install 镜像里没有 vulkan.ranchu.so、盖不上去
+
+static const char GPU_HAL[] = "/vendor/lib64/hw/vulkan.ranchu.so";
+
+static void gpu_fail(const char *code, const char *detail) {
+    say("VMGPU FAIL %s %s", code, detail);
+    sync();
+    POWER_OFF();
+    die("关机");
+}
+
+static long now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000L + t.tv_nsec / 1000000;
+}
+
+// 起一个程序，最多等 ms 毫秒；root 不为空就先 chroot 进去；out 不为空就把它的标准输出收进来（截断），否则照用 pid 1 的控制台。
+// 返回 waitpid 的状态；-1 = 起不来，-2 = 到时间被杀了。杀不死（卡在宿主的驱动里）也只再等 5 秒，不陪它卡着
+static int run_limited(char *const argv[], char *const envp[], const char *root, long ms, char *out, size_t cap) {
+    int pfd[2] = {-1, -1};
+    size_t got = 0;
+    if (out) {
+        out[0] = 0;
+        if (pipe2(pfd, O_CLOEXEC) < 0) return -1;
+    }
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        setpgid(0, 0);
+        if (out) dup2(pfd[1], 1);
+        if (root && (chroot(root) < 0 || chdir("/") < 0)) {
+            say("chroot %s 失败（%s）", root, strerror(errno));
+            _exit(127);
+        }
+        execve(argv[0], argv, envp);
+        say("exec %s 失败（%s）", argv[0], strerror(errno));
+        _exit(127);
+    }
+    if (out) close(pfd[1]);
+    if (pid < 0) {
+        if (out) close(pfd[0]);
+        return -1;
+    }
+    setpgid(pid, pid);
+    long end = now_ms() + ms;
+    int st = 0, ret = -2, killed = 0;
+    for (;;) {
+        if (out && pfd[0] >= 0) {
+            struct pollfd p = {.fd = pfd[0], .events = POLLIN};
+            if (poll(&p, 1, 0) > 0) {
+                char b[256];
+                ssize_t n = read(pfd[0], b, sizeof b);
+                if (n > 0) {
+                    size_t k = (size_t)n < cap - 1 - got ? (size_t)n : cap - 1 - got;
+                    memcpy(out + got, b, k);
+                    got += k;
+                    out[got] = 0;
+                    if (now_ms() <= end) continue;  // 一直说个不停的也要看时间
+                }
+                if (n <= 0) {
+                    close(pfd[0]);
+                    pfd[0] = -1;
+                }
+            }
+        }
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) {
+            if (!killed) ret = st;
+            if (!out || pfd[0] < 0) break;
+            // 退出和最后几个字一起到：再读一遍管道里剩下的
+            struct pollfd p = {.fd = pfd[0], .events = POLLIN};
+            if (poll(&p, 1, 0) > 0 && (p.revents & POLLIN)) {
+                ssize_t n = read(pfd[0], out + got, cap - 1 - got);
+                if (n > 0) out[got + n] = 0;
+            }
+            break;
+        }
+        if (r < 0 && errno != EINTR) { ret = -1; break; }
+        if (now_ms() > end) {
+            if (killed) break;
+            killed = 1;
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+            end = now_ms() + 5000;
+        }
+        struct timespec t = {0, 20 * 1000000};
+        nanosleep(&t, NULL);
+    }
+    if (out && pfd[0] >= 0) close(pfd[0]);
+    return ret;
+}
+
+// 设备节点从 devtmpfs 照搬进新根：编号由内核定，这里不写死。没有返回 0
+static int gpu_node(const char *name, mode_t mode) {
+    char a[96], b[128];
+    struct stat st;
+    snprintf(a, sizeof a, DEV_DIR "/%s", name);
+    snprintf(b, sizeof b, NEWROOT "/dev/%s", name);
+    if (stat(a, &st) < 0 || !S_ISCHR(st.st_mode)) return 0;
+    char *slash = strrchr(b, '/');
+    *slash = 0;
+    mkdir(b, 0755);
+    *slash = '/';
+    if (mknod(b, S_IFCHR | mode, st.st_rdev) < 0 && errno != EEXIST) return 0;
+    chmod(b, mode);  // mknod 要扣掉 umask
+    return 1;
+}
+
+static void gpu_nodes(void) {
+    int heap;
+    gpu_node("kgsl-3d0", 0666);
+    gpu_node("vmbuf", 0666);
+    heap = gpu_node("dma_heap/system", 0444);
+    if (!heap) say("没有 /dev/dma_heap/system（驱动导不出自己分配的显存，画面缓冲不受影响）");
+}
+
+// 试探：真的向手机 GPU 驱动问一句型号，再问一次渲染器的缓冲服务。在 exec 出来的程序里做：进程是在 exec 时变成同址的，
+// 只有同址进程能碰手机的 GPU，应用也都是这么来的；它卡住了还能杀掉。所以 vinit 用自己的文件再起一个（--gpu-probe），原因写到标准输出
+static int gpu_probe(void) {
+    struct kgsl_devinfo info;
+    struct kgsl_device_getproperty gp;
+    memset(&info, 0, sizeof info);
+    memset(&gp, 0, sizeof gp);
+    gp.type = KGSL_PROP_DEVICE_INFO;
+    gp.value = &info;
+    gp.sizebytes = sizeof info;
+    int fd = open(DEV_DIR "/kgsl-3d0", O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        printf("open errno=%d%s", errno, errno == ENODEV ? "（不是同址模式）" : "");
+        return 1;
+    }
+    if (ioctl(fd, IOCTL_KGSL_DEVICE_GETPROPERTY, &gp) < 0 || !info.chip_id) {
+        printf("getprop errno=%d chip=%#x", errno, info.chip_id);
+        return 1;
+    }
+    close(fd);
+    // 要一个不可能有的编号：渲染器回「没有」（ENOENT）或者别的什么都行，说明它在听；内核收不到回答才是 EIO
+    fd = open(DEV_DIR "/vmbuf", O_RDWR | O_CLOEXEC);
+    struct vmbuf_buf b = {.cb = 0xffffffffu, .fd = -1};
+    if (fd < 0 || (ioctl(fd, VMBUF_GET, &b) < 0 && errno == EIO)) {
+        printf("vmbuf errno=%d", errno);
+        return 1;
+    }
+    printf("ok chip=%#x gpu_id=%u", info.chip_id, info.gpu_id);
+    return 0;
+}
+
+// vm.gpu=turnip：挂分区之前先看这条路通不通。不通就打一行 VMGPU FAIL 关机：选哪个 EGL 是内核命令行定的，
+// 客户机这时已经改不了主意，只能让 App 换成兼容图形重开。返回 1 = 要用 Turnip，过了；0 = 命令行没要
+static int gpu_turnip_check(void) {
+    char v[16];
+    if (!cmdline_get("vm.gpu", v, sizeof v) || strcmp(v, "turnip")) return 0;
+    if (access(GPU_DIR "/libvulkan_vm.so", R_OK) < 0) gpu_fail("nodriver", GPU_DIR "/libvulkan_vm.so");
+    if (access(DEV_DIR "/kgsl-3d0", F_OK) < 0) gpu_fail("nokgsl", DEV_DIR "/kgsl-3d0");
+    if (access(DEV_DIR "/vmbuf", F_OK) < 0) gpu_fail("novmbuf", DEV_DIR "/vmbuf");
+    char *argv[] = {"/proc/self/exe", "--gpu-probe", NULL}, *envp[] = {"HOME=/", NULL}, out[200];
+    int st = run_limited(argv, envp, NULL, 20000, out, sizeof out);
+    if (st == -2) gpu_fail("timeout", "20s");
+    if (st < 0 || !WIFEXITED(st) || (WEXITSTATUS(st) && !out[0])) {
+        snprintf(out, sizeof out, "status=%#x", (unsigned)st);
+        gpu_fail("probe", out);
+    }
+    if (WEXITSTATUS(st)) {
+        char *sp = strchr(out, ' ');
+        if (sp) *sp++ = 0;
+        gpu_fail(out, sp ? sp : "");
+    }
+    say("GPU 直通：%s", out);
+    return 1;
+}
+
+// 分区和新根的 /dev 都好了以后：放设备节点、让 ueventd 别改掉权限、把驱动盖上去
+static void gpu_turnip_install(void) {
+    // ueventd 冷启动会把每个设备重设一遍权限，没写规则的杂项设备是 0600，应用就打不开了；同名的规则以后读到的为准，vendor 的这份排在 system 后面
+    static const char RULES[] = "/dev/kgsl-3d0             0666   system     graphics\n"
+        "/dev/vmbuf                0666   system     graphics\n"
+        "/dev/dma_heap/system      0444   system     system\n";
+    static const char UE[] = "/vendor/etc/ueventd.rc";
+    char dst[128];
+    gpu_nodes();
+    snprintf(dst, sizeof dst, NEWROOT "%s", UE);
+    if (access(dst, F_OK) < 0) gpu_fail("install", UE);
+    append_file(UE, "ueventd.rc", RULES, sizeof RULES - 1);
+    snprintf(dst, sizeof dst, NEWROOT "%s", GPU_HAL);
+    if (access(dst, F_OK) < 0) gpu_fail("nohal", GPU_HAL);
+    chmod(GPU_DIR "/libvulkan_vm.so", 0644);
+    if (mount(GPU_DIR "/libvulkan_vm.so", dst, NULL, MS_BIND, NULL) < 0) gpu_fail("install", strerror(errno));
+    say("GPU 直通：Turnip 盖到 %s", GPU_HAL);
+}
+
+// 把 /proc 里的一个计数文件逐行打出来，App 收进测试结果
+static void gpu_dump(const char *path, const char *tag) {
+    FILE *f = fopen(path, "re");
+    char l[400];
+    if (!f) return;
+    for (int i = 0; i < 120 && fgets(l, sizeof l, f); i++) {
+        l[strcspn(l, "\n")] = 0;
+        if (l[0]) say("%s: %s", tag, l);
+    }
+    fclose(f);
+}
+
+static void gpu_said(const char *name, int st) {
+    if (st == -2) say("%s timeout", name);
+    else if (st < 0) say("%s fork 失败（%s）", name, strerror(errno));
+    else if (WIFEXITED(st)) say("%s exit %d", name, WEXITSTATUS(st));
+    else say("%s signal %d", name, WTERMSIG(st));
+}
+
+// gpu-hello 是普通的安卓动态程序，要 system 里的链接器和库。按 vm.disks 只挂第一个（根）和 vendor，只读。
+// 用 bootstrap 那份链接器和 libc：正式的在 runtime APEX 里，apexd 还没跑。这时也没有 /linkerconfig，链接器会退回自带的默认设置
+// （不隔离，找 /system/lib64、/vendor/lib64），LD_LIBRARY_PATH 照样认；bootstrap 要排在前面，/system/lib64 里的 libc.so 是指向 APEX 的断链接。
+// 这里出什么事都只说一声就往下走（关机），不能像正式开机那样停住等人看
+static void gpu_hello(void) {
+    static const char LINKER[] = "/system/bin/bootstrap/linker64";
+    if (access(GPU_DIR "/gpu-hello", R_OK) < 0) { say("gpu-hello 没带来，跳过"); return; }
+    char disks[512] = "system,vendor";
+    cmdline_get("vm.disks", disks, sizeof disks);
+    mkdir(NEWROOT, 0755);
+    int idx = 0;
+    char *save;
+    for (char *n = strtok_r(disks, ",", &save); n; n = strtok_r(NULL, ",", &save), idx++) {
+        if (idx && strcmp(n, "vendor")) continue;
+        char dev[32], dst[64], why[200];
+        snprintf(dev, sizeof dev, DEV_DIR "/ubd%c", 'a' + idx);
+        snprintf(dst, sizeof dst, NEWROOT "%s", idx ? "/vendor" : "");
+        const char *t = detect_fs_try(dev, why, sizeof why);
+        if (!t) { say("gpu-hello 没跑：%s（%s）", why, strerror(errno)); return; }
+        if (mount(dev, dst, t, MS_RDONLY, NULL) < 0) { say("gpu-hello 没跑：挂载 %s 失败（%s）", n, strerror(errno)); return; }
+    }
+    if (access(NEWROOT "/system/bin/bootstrap/linker64", X_OK) < 0) { say("gpu-hello 没跑：这个系统没有 %s", LINKER); return; }
+    static const char *const FS[][2] = {{"tmpfs", "/dev"}, {"proc", "/proc"}, {"sysfs", "/sys"}, {"tmpfs", "/mnt"}};
+    for (size_t i = 0; i < sizeof FS / sizeof FS[0]; i++) {
+        char dst[64];
+        snprintf(dst, sizeof dst, NEWROOT "%s", FS[i][1]);
+        if (mount(FS[i][0], dst, FS[i][0], 0, NULL) < 0) { say("gpu-hello 没跑：挂 %s 失败（%s）", FS[i][1], strerror(errno)); return; }
+    }
+    static const char *const DEVS[] = {"null", "zero", "random", "urandom"};
+    for (size_t i = 0; i < sizeof DEVS / sizeof DEVS[0]; i++) gpu_node(DEVS[i], 0666);
+    gpu_nodes();
+    if (mkdir(NEWROOT "/mnt/gpu", 0755) < 0 || mount(GPU_DIR, NEWROOT "/mnt/gpu", NULL, MS_BIND, NULL) < 0) {
+        say("gpu-hello 没跑：放不进新根（%s）", strerror(errno));
+        return;
+    }
+    char *argv[] = {(char *)LINKER, "/mnt/gpu/gpu-hello", "/mnt/gpu/libvulkan_vm.so", "--vmbuf", NULL};
+    // 驱动的调试选项（App 的开发者选项）正式开机走属性，这时还没有属性服务，换成环境变量
+    char dbg[96] = "TU_DEBUG=";
+    int has = cmdline_get("vm.prop.debug.mesa.tu.debug", dbg + 9, sizeof dbg - 9);
+    char *envp[] = {"PATH=/system/bin", "HOME=/mnt", "TMPDIR=/mnt", "LD_LIBRARY_PATH=/system/lib64/bootstrap:/system/lib64:/vendor/lib64",
+                    has ? dbg : NULL, NULL};
+    say("gpu-hello 开始");
+    gpu_said("gpu-hello", run_limited(argv, envp, NEWROOT, 120000, NULL, 0));
+}
+
+// vm.gpu.selftest=1|only：挂分区之前跑 /kgslpt-selftest（android/gpu/kgslpt-selftest.c，只测转发，不画东西，不要安卓镜像）。
+// 只有 only 时：接着跑 gpu-hello（真的画图，见 gpu_hello），打出内核的计数（/proc/kgslpt，画面缓冲的在 heap 那行），关机（UML 退出）。App 的「GPU 直通测试」传 only；
+// 别的值（比如 1）测完继续正常开机，不认识的值当 1。程序的标准输出是 pid 1 的 /dev/console，"G2 …"、"GPU …" 行直接进 App 的日志。
+static void gpu_selftest(void) {
+    char val[32];
+    if (!cmdline_get("vm.gpu.selftest", val, sizeof val)) return;
+    int only = !strcmp(val, "only");
+    char *argv[] = {"/kgslpt-selftest", NULL};
+    char *envp[] = {"HOME=/", "COHOST=vinit", NULL};
+    say("gpu-selftest 开始（%s）", only ? "only" : "继续开机");
+    gpu_said("gpu-selftest", run_limited(argv, envp, NULL, 60000, NULL, 0));
+    if (!only) return;
+    gpu_hello();
+    gpu_dump("/proc/kgslpt", "kgslpt");
+    say("gpu-selftest 完，关机");
+    sync();
+    POWER_OFF();
+    die("关机");
 }
 
 // vm.bpf_skip=1（内核命令行，默认关）：GSI 应急开关，不是修复。
@@ -758,11 +1029,171 @@ static void bpf_skip_rc(void) {
 
 // 我们的 fstab：只有 /data（不加密）；system 等已经由 vinit 挂好。
 // formattable：userdata 是全零的空文件时（手机上 App 没法 mkfs），由安卓自己的 fs_mgr 调 /system/bin/mke2fs 格式化
+// ---- 改 vendor 的 hwc3：屏幕刷新率（docs/refresh-rate.md）、GPU 直通的栅栏（docs/gpu-turnip.md） ----
+// 刷新率（HWC_FPS）：vendor 的 hwc3 会问渲染器有几种显示模式，却只拿尺寸和 dpi，周期一律按 ro.boot.qemu.vsync 算，所以虚拟机里只有一种刷新率。
+// 改六条指令，让每种模式用渲染器给的帧率。只在 App 传了 vm.fps.modes=1 时做（它确定渲染器答得出帧率才传：旧渲染器答 -1，算出来是 1 Hz）。
+//
+// 栅栏（HWC_FENCE）：SurfaceFlinger 自己合成的那一帧（client target）带着「画完了」的栅栏，hwc3 直接送显那条路不等它，只当成送显的
+// 栅栏还回去。原来画和送显都走渲染器的 GL，先后不会乱；Turnip 画的是另一个上下文，渲染器会读到没画完的画面。而且送显（rcFBPost）
+// 没有回话，上一帧的缓冲马上被拿去画下一帧，渲染器可能还在读。所以 GPU 直通时改七条指令：先等栅栏（最多 3 秒，和应用图层那条路一样），
+// 不再还栅栏；送显以后问渲染器一句 rcGetFBParam 代替单纯的 flush：渲染器按顺序做，送显要等画完、读完才返回，收到回话就是读完了。
+// 应用图层那条路（rcComposeAsync 后面跟着要回话的 rcCreateSyncKHR）本来就这么等，不用改。
+//
+// 模拟器镜像的 vendor 换了就不是这个文件，按整个文件的 SHA-256 认，认不出就不动。
+// 改过的副本不能放 /debug_ramdisk：那里是 noexec，第二阶段 init 还要把它卸掉，底下不能留挂载点。另挂一个 tmpfs，绑定好以后就摘掉。
+// 不加 nosuid：init 启动服务时要换 SELinux 域，nosuid 的挂载点上可能不让换。
+// 标签：策略还没加载，这时写进 tmpfs 的标签不算数，加载后它是 tmpfs，init 会以「没有域转换」拒绝启动服务。
+// 所以 rc 里写明 seclabel（原本就是从文件标签推出这个域），再在 early-init 把文件的标签恢复成原来的。
+//
+// 结果各一行，App 照着认：fps patch ok / fps patch skipped (原因)，hwc3 fence patch ok / hwc3 fence patch skipped (原因)。
+// 哪一步不行都照常开机：刷新率固定；直通的画面可能闪、缺块。
+#define HWC_BIN "/vendor/bin/hw/android.hardware.graphics.composer3-service.ranchu"
+#define HWC_RC "/vendor/etc/init/hwc3.rc"
+#define HWC_SIZE 348296
+static const unsigned char HWC_SHA[32] = {
+    0x44, 0xd2, 0xc8, 0xa5, 0xec, 0x5e, 0xad, 0x76, 0x0c, 0xa0, 0x53, 0x69, 0xe6, 0x44, 0xd2, 0xcf,
+    0x0f, 0x5c, 0x10, 0x15, 0xa9, 0x10, 0x1c, 0x6c, 0xa7, 0x4c, 0x01, 0x8a, 0xd5, 0x44, 0x70, 0xd3};
+struct hwc_fix { uint32_t off, from, to; };
+static const struct hwc_fix HWC_FPS[] = {
+    {0x326c0, 0x1ad40914, 0x2a0803f4},  // mov  w20, w8         留住 10^9（原来在这里除好了统一的周期）
+    {0x32758, 0x52800062, 0x528000a2},  // mov  w2, #5          第三次问的是 FB_FPS，不是 FB_XDPI
+    {0x32760, 0x2a0003fb, 0x1ac00a9b},  // udiv w27, w20, w0    这个模式的周期
+    {0x32780, 0x29066ffa, 0x290603fa},  // stp  w26, w0, [sp, #0x30]    高、横向 dpi（渲染器里两个方向一样）
+    {0x32784, 0x290753e0, 0x29076fe0},  // stp  w0, w27, [sp, #0x38]    竖向 dpi、周期
+    {0x31d98, 0x54fff76b, 0x54fff760},  // b.eq                 比较两个模式同不同组：最后一项写成了「小于」，尺寸一样反而分成不同组
+}, HWC_FENCE[] = {
+    // HostFrameComposer::presentDisplay：没有应用图层、直接送显的那条路，w0 是 client target 的栅栏（小于 0 的上一条已经跳走了）
+    {0x40674, 0x940023db, 0x52817701},  // mov  w1, #3000       原来是 bl dup
+    {0x40678, 0x12800008, 0x9400256e},  // bl   sync_wait
+    {0x4067c, 0x2a0003e1, 0x1400009e},  // b    0x408f4         原来「没有栅栏」走的地方：还 -1
+    // HostFrameComposer::post：rcFBPost 之后，x21 是编码器，连接的锁还拿着。原来是 stream->flush()，要回话的调用自己会先 flush
+    {0x412b0, 0xf9400ac0, 0xf94022a8},  // ldr  x8, [x21, #0x40]    rcGetFBParam
+    {0x412b4, 0xb4000080, 0xaa1503e0},  // mov  x0, x21
+    {0x412b8, 0xf9400008, 0x52800021},  // mov  w1, #1          FB_WIDTH，问什么都行
+    {0x412bc, 0xf9402d08, 0xd503201f},  // nop                  下一条 blr x8 不变
+};
+
+static void sha256(const unsigned char *p, size_t n, unsigned char out[32]) {
+    // 常数是前 64 个质数立方根、前 8 个质数平方根的小数部分
+    static const uint32_t K[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be,
+        0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa,
+        0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85,
+        0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+        0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f,
+        0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+#define ROR(x, k) ((x) >> (k) | (x) << (32 - (k)))
+    size_t blocks = (n + 8) / 64 + 1;
+    for (size_t b = 0; b < blocks; b++) {
+        unsigned char m[64] = {0};
+        size_t at = b * 64;
+        if (at < n) memcpy(m, p + at, n - at < 64 ? n - at : 64);
+        if (at <= n && n - at < 64) m[n - at] = 0x80;
+        if (b == blocks - 1)
+            for (int i = 0; i < 8; i++) m[63 - i] = (uint64_t)n * 8 >> (8 * i);
+        uint32_t w[64], v[8];
+        for (int i = 0; i < 16; i++) w[i] = (uint32_t)m[4 * i] << 24 | m[4 * i + 1] << 16 | m[4 * i + 2] << 8 | m[4 * i + 3];
+        for (int i = 16; i < 64; i++)
+            w[i] = w[i - 16] + w[i - 7] + (ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ w[i - 15] >> 3) +
+                   (ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ w[i - 2] >> 10);
+        memcpy(v, h, sizeof v);
+        for (int i = 0; i < 64; i++) {
+            uint32_t t1 = v[7] + (ROR(v[4], 6) ^ ROR(v[4], 11) ^ ROR(v[4], 25)) + ((v[4] & v[5]) ^ (~v[4] & v[6])) + K[i] + w[i];
+            uint32_t t2 = (ROR(v[0], 2) ^ ROR(v[0], 13) ^ ROR(v[0], 22)) + ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
+            memmove(v + 1, v, 7 * sizeof v[0]);
+            v[4] += t1;
+            v[0] = t1 + t2;
+        }
+        for (int i = 0; i < 8; i++) h[i] += v[i];
+    }
+#undef ROR
+    for (int i = 0; i < 32; i++) out[i] = h[i / 4] >> (24 - 8 * (i % 4));
+}
+
+static int write_file(const char *path, const void *data, size_t n) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    size_t at = 0;
+    ssize_t r = 0;
+    while (at < n && (r = write(fd, (const char *)data + at, n - at)) > 0) at += r;
+    return close(fd) < 0 || at < n ? -1 : 0;
+}
+
+// 说一声没打上；要了哪几样就说哪几样
+static int hwc_skip(int fps, int gpu, const char *fmt, ...) {
+    char why[120];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(why, sizeof why, fmt, ap);
+    va_end(ap);
+    if (fps) say("fps patch skipped (%s)", why);
+    if (gpu) say("hwc3 fence patch skipped (%s)", why);
+    return 0;
+}
+
+// gpu = 这次是 GPU 直通。1 = 打上了，0 = 没打（原来的文件还在用）
+static int hwc_patch(int gpu) {
+    static const char BIN[] = NEWROOT HWC_BIN, RC[] = NEWROOT HWC_RC, DIR[] = NEWROOT "/debug_ramdisk/fps";
+    static const char COPY[] = NEWROOT "/debug_ramdisk/fps/hwc3", RC_COPY[] = NEWROOT "/debug_ramdisk/hwc3.rc";
+    static const char SERVICE[] = "service vendor.hwcomposer-3 " HWC_BIN "\n";
+    static unsigned char bin[HWC_SIZE + 2];  // slurp 要多两个字节：结尾的 0，和用来看出「文件更大」的一个
+    static char rc[4096], rc2[sizeof rc + 512];
+    char v[8] = "";
+    int fps = cmdline_get("vm.fps.modes", v, sizeof v) && !strcmp(v, "1");
+    if (!fps && !gpu) return 0;
+
+    const char *why = "write";
+    struct stat st;
+    unsigned char sum[32];
+    ssize_t n = stat(BIN, &st) == 0 && S_ISREG(st.st_mode) ? slurp(BIN, (char *)bin, sizeof bin) : -1;
+    if (n == -1) return hwc_skip(fps, gpu, "nohwc");
+    if (n == HWC_SIZE) sha256(bin, n, sum);
+    if (n != HWC_SIZE || memcmp(sum, HWC_SHA, sizeof sum)) return hwc_skip(fps, gpu, "unknown hwc3, %lld bytes", (long long)st.st_size);
+    const struct { const struct hwc_fix *fix; size_t n; } SETS[] = {
+        {HWC_FPS, fps ? sizeof HWC_FPS / sizeof HWC_FPS[0] : 0}, {HWC_FENCE, gpu ? sizeof HWC_FENCE / sizeof HWC_FENCE[0] : 0}};
+    for (size_t k = 0; k < 2; k++)
+        for (const struct hwc_fix *f = SETS[k].fix; f < SETS[k].fix + SETS[k].n; f++) {
+            uint32_t w;
+            memcpy(&w, bin + f->off, 4);  // 两边都是小端
+            if (w != f->from) return hwc_skip(fps, gpu, "word %#x", f->off);  // 走不到：SHA-256 对上了
+            memcpy(bin + f->off, &f->to, 4);
+        }
+
+    char *at = NULL;
+    if (slurp(RC, rc, sizeof rc) > 0 && (at = strstr(rc, SERVICE)) && (at != rc && at[-1] != '\n')) at = NULL;
+    if (!at || strstr(rc, "seclabel")) return hwc_skip(fps, gpu, "hwc3.rc");
+    at += sizeof SERVICE - 1;
+    int len = snprintf(rc2, sizeof rc2, "%.*s    seclabel u:r:hal_graphics_composer_default:s0\n%s\n\non early-init\n    restorecon " HWC_BIN "\n",
+                       (int)(at - rc), rc, at);
+
+    mkdir(DIR, 0755);
+    if (mount("tmpfs", DIR, "tmpfs", MS_NODEV, "mode=0755,size=1m") < 0) return hwc_skip(fps, gpu, "tmpfs errno %d", errno);
+    int ok = 0;
+    if (write_file(COPY, bin, HWC_SIZE) == 0 && chown(COPY, st.st_uid, st.st_gid) == 0 && chmod(COPY, st.st_mode & 07777) == 0 &&
+        write_file(RC_COPY, rc2, len) == 0 && chmod(RC_COPY, 0644) == 0) {
+        why = "bind";
+        // 先 rc 后程序：只换了 rc 也没事（域和标签写的都是它原来的），只换了程序就起不来
+        if (mount(RC_COPY, RC, NULL, MS_BIND, NULL) == 0) {
+            if (mount(COPY, BIN, NULL, MS_BIND, NULL) == 0) ok = 1;
+            else umount2(RC, MNT_DETACH);
+        }
+    }
+    int e = errno;
+    umount2(DIR, MNT_DETACH);
+    rmdir(DIR);
+    if (!ok) return hwc_skip(fps, gpu, "%s errno %d", why, e);
+    if (fps) say("fps patch ok");
+    if (gpu) say("hwc3 fence patch ok");
+    return 1;
+}
+
 static const char FSTAB[] =
     "# 虚拟机用的 fstab（vinit 生成），system/vendor/product/system_ext/system_dlkm/metadata 已在第一阶段挂好\n"
     "/dev/block/by-name/userdata /data ext4 noatime,nosuid,nodev,errors=panic wait,quota,latemount,formattable\n";
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--gpu-probe")) return gpu_probe();
     // initramfs 里的 /dev 是空的：先挂 devtmpfs 拿到 ubd 设备和 kmsg
     mkdir("/dev", 0755);
     mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
@@ -771,6 +1202,7 @@ int main(void) {
     say("第一阶段开始");
     selftest();
     gpu_selftest();
+    int turnip = gpu_turnip_check();
 
     char disks[512] = "system,vendor,product,system_ext,system_dlkm,userdata";
     cmdline_get("vm.disks", disks, sizeof disks);
@@ -861,6 +1293,8 @@ int main(void) {
     if (mount(ours, theirs, NULL, MS_BIND, NULL) < 0) die("替换 fstab（%s）", theirs);
     say("已替换 /vendor/etc/fstab.%s", hw);
     prop_overrides();
+    if (turnip) gpu_turnip_install();
+    hwc_patch(turnip);
     disable_service("/vendor/etc/init/hw/init.ranchu.rc", "goldfish-logcat");
     // 下面几个模拟器服务要连主机上的摄像头、基带（modem）、指纹模拟，我们的主机端没有这些服务，
     // 它们连不上后不睡眠地重试，在手机上实测（v31，6 核，按线程的 top）：
@@ -940,7 +1374,7 @@ int main(void) {
     say("交给 /system/bin/init selinux_setup");
     clearenv();
     setenv("PATH", "/system/bin:/system/xbin", 1);
-    char *argv[] = {"/system/bin/init", "selinux_setup", NULL};
-    execv(argv[0], argv);
+    char *iargv[] = {"/system/bin/init", "selinux_setup", NULL};
+    execv(iargv[0], iargv);
     die("exec /system/bin/init");
 }

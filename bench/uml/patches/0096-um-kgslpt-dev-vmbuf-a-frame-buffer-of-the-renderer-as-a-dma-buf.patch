@@ -1,0 +1,721 @@
+Subject: [PATCH] um: kgslpt: /dev/vmbuf, a frame buffer of the renderer as a dma-buf
+
+vmbuf=<path> is the renderer's socket. One request, one reply, 2 s at most, in
+slices, so that the CPU is somebody else's in between. A reply that is late, or
+is not exactly what was asked for, ends the connection: it cannot be taken for
+the next one's. A connection that was closed meanwhile, as when the renderer
+started anew, is made again once.
+
+The test buffers are those of the open file and are freed with it.
+
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+index bf1ee5c98..90f4226e4 100644
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -48,12 +48,12 @@ obj-$(CONFIG_UML_PCI_OVER_VFIO) += vfio_uml.o
+ obj-$(CONFIG_UML_GOLDFISH_PIPE) += goldfish_pipe_kern.o goldfish_pipe_user.o
+ obj-$(CONFIG_UML_VMSND) += vmsnd_kern.o vmsnd_user.o
+ obj-$(CONFIG_UML_KGSLPT) += kgslpt_kern.o kgslpt_marshal.o kgslpt_rules.o
+-obj-$(CONFIG_UML_KGSLPT) += hostfd_kern.o hostfd_user.o
++obj-$(CONFIG_UML_KGSLPT) += hostfd_kern.o hostfd_user.o vmbuf_kern.o vmbuf_user.o
+ obj-$(CONFIG_UML_KGSLPT_SELFTEST) += kgslpt_test.o
+ 
+ # pcap_user.o must be added explicitly.
+ USER_OBJS := fd.o null.o pty.o tty.o xterm.o vector_user.o goldfish_pipe_user.o vmsnd_user.o \
+-	hostfd_user.o
++	hostfd_user.o vmbuf_user.o
+ CFLAGS_null.o = -DDEV_NULL=$(DEV_NULL_PATH)
+ 
+ CFLAGS_xterm.o += '-DCONFIG_XTERM_CHAN_DEFAULT_EMULATOR="$(CONFIG_XTERM_CHAN_DEFAULT_EMULATOR)"'
+diff --git a/arch/um/drivers/vmbuf.h b/arch/um/drivers/vmbuf.h
+new file mode 100644
+index 000000000..28d149f18
+--- /dev/null
++++ b/arch/um/drivers/vmbuf.h
+@@ -0,0 +1,54 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * /dev/vmbuf to the renderer, vmbuf=<unix socket path> on the kernel command
++ * line (android/docs/gpu-turnip.md, section 3.6): SOCK_SEQPACKET, one message
++ * for a request and one for its reply, one request at a time, little endian.
++ */
++#ifndef __UM_VMBUF_H
++#define __UM_VMBUF_H
++
++#define VMBUF_MAGIC	0x31424d56	/* "VMB1" */
++
++enum vmbuf_op {
++	VMBUF_OP_GET = 1,		/* the reply comes with one fd, a dma-buf (SCM_RIGHTS) */
++	VMBUF_OP_TEST_ALLOC = 0x10,
++	VMBUF_OP_TEST_CHECK = 0x11,
++	VMBUF_OP_TEST_FREE = 0x12,
++};
++
++struct vmbuf_req {
++	unsigned int magic, op, seq, cb, width, height, fourcc, pad;
++};
++
++struct vmbuf_rep {
++	unsigned int magic, op, seq;
++	int err;			/* 0 or -errno; the rest is only good with 0 */
++	unsigned int cb, width, height, stride, fourcc, crc;
++	unsigned long long modifier, size;
++};
++
++_Static_assert(sizeof(struct vmbuf_req) == 32, "vmbuf request");
++_Static_assert(sizeof(struct vmbuf_rep) == 56, "vmbuf reply");
++
++#define VMBUF_MAX_DIM		16384
++#define VMBUF_TIMEOUT_MS	2000	/* for a request, its reply included */
++
++int vmbuf_user_init(const char *path);
++
++/*
++ * Ask the renderer q (op, cb, width, height, fourcc: the rest is filled in
++ * here). Returns 0 with its reply in *p, err in there one of the errors that
++ * /dev/vmbuf may give, and *fd the dma-buf of a good GET, close-on-exec, else
++ * -1. Or -errno: there is no reply to trust, and *fd is -1. The next call makes
++ * a new connection then.
++ *
++ * One call at a time. It waits in the host for a few milliseconds at most and
++ * calls relax() in between, which should sleep.
++ */
++int vmbuf_user_call(const struct vmbuf_req *q, struct vmbuf_rep *p, int *fd,
++		    void (*relax)(void));
++
++/* bytes of a pixel, 0 for a format this does not know */
++unsigned int vmbuf_bpp(unsigned int fourcc);
++
++#endif
+diff --git a/arch/um/drivers/vmbuf_kern.c b/arch/um/drivers/vmbuf_kern.c
+new file mode 100644
+index 000000000..46ddf0380
+--- /dev/null
++++ b/arch/um/drivers/vmbuf_kern.c
+@@ -0,0 +1,286 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * /dev/vmbuf: the host memory behind a frame buffer, by the number that the
++ * guest's gralloc has for it (vmbuf_uapi.h; android/docs/gpu-turnip.md,
++ * sections 3.5 and 3.6).
++ *
++ * The renderer (android/gfx) has the buffers, and is asked for the dma-buf of
++ * one over a socket of our own, vmbuf=<path> on the kernel command line. The
++ * guest gets it as a hostfd (hostfd_kern.c). There is no device without the
++ * parameter, nor without kgslpt=1: nothing could map the buffers then.
++ *
++ * Any program may ask for any buffer. That is no more than the renderer's own
++ * pipe gives it, where a buffer is a number as well.
++ */
++#include <linux/atomic.h>
++#include <linux/errno.h>
++#include <linux/fcntl.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/ktime.h>
++#include <linux/delay.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/printk.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <asm/hostdev.h>
++#include <os.h>
++#include "hostfd.h"
++#include "vmbuf.h"
++#include "vmbuf_uapi.h"
++
++/* test buffers, which the renderer allocates for nobody but us: of an open file, and of all */
++#define VMBUF_FILE_TESTS	4
++#define VMBUF_MAX_TESTS		16	/* the renderer has no more */
++#define VMBUF_TEST_MAX_DIM	4096
++
++struct vmbuf_file {
++	struct mutex lock;
++	unsigned long used;		/* bit i: tests[i] is a buffer */
++	u32 tests[VMBUF_FILE_TESTS];
++};
++
++static char *vmbuf_path;
++static DEFINE_MUTEX(vmbuf_lock);	/* the socket: one request, one reply */
++static atomic_t vmbuf_ntests;
++
++static int __init vmbuf_setup(char *str)
++{
++	vmbuf_path = str;
++	return 1;
++}
++__setup("vmbuf=", vmbuf_setup);
++
++/* the reply is not there yet: give the CPU to someone else for a moment */
++static void vmbuf_relax(void)
++{
++	usleep_range(100, 300);
++}
++
++/*
++ * 0 with *p and, for a GET, *fd; the renderer's error, or -EIO if it did not
++ * answer. must: also for a task that is about to die.
++ */
++static int vmbuf_call(const struct vmbuf_req *q, struct vmbuf_rep *p, int *fd, bool must)
++{
++	int err;
++
++	if (must)
++		mutex_lock(&vmbuf_lock);
++	else if (mutex_lock_killable(&vmbuf_lock))
++		return -EINTR;
++	err = vmbuf_user_call(q, p, fd, vmbuf_relax);
++	mutex_unlock(&vmbuf_lock);
++	if (err) {
++		pr_warn_ratelimited("vmbuf: no good answer from the renderer to request %#x for buffer %u: %d\n",
++				    q->op, q->cb, err);
++		return -EIO;
++	}
++	return p->err;
++}
++
++static long vmbuf_get(struct vmbuf_buf __user *arg)
++{
++	struct vmbuf_req q = { .op = VMBUF_OP_GET };
++	struct hostfd_res res;
++	struct vmbuf_buf b;
++	struct vmbuf_rep p;
++	int err, fd;
++
++	if (copy_from_user(&b, arg, sizeof(b)))
++		return -EFAULT;
++	q.cb = b.cb;
++	err = vmbuf_call(&q, &p, &fd, false);
++	if (err)
++		return err;
++	/* the renderer's memory: it is in no count here */
++	err = hostfd_reserve(fd, 0, 0, O_RDWR | O_CLOEXEC, &res);
++	if (err) {
++		pr_warn_ratelimited("vmbuf: buffer %u: %d\n", q.cb, err);
++		/* the guest's own limits, or else the fd is none that has a size */
++		return err == -EMFILE || err == -ENFILE || err == -ENOMEM ? err : -EIO;
++	}
++	if (hostfd_size(res.file) < p.size) {
++		pr_warn_ratelimited("vmbuf: buffer %u: %llu bytes, but the dma-buf has %llu\n",
++				    q.cb, p.size, hostfd_size(res.file));
++		hostfd_abort(&res);
++		return -EIO;
++	}
++	b.fd = res.fd;
++	b.width = p.width;
++	b.height = p.height;
++	b.stride = p.stride;
++	b.fourcc = p.fourcc;
++	b.modifier = p.modifier;
++	b.size = p.size;
++	if (copy_to_user(arg, &b, sizeof(b))) {
++		hostfd_abort(&res);
++		return -EFAULT;
++	}
++	hostfd_commit(&res);
++	return 0;
++}
++
++/* vf->lock is held */
++static int vmbuf_test_find(struct vmbuf_file *vf, u32 cb)
++{
++	int i;
++
++	for (i = 0; i < VMBUF_FILE_TESTS; i++)
++		if (test_bit(i, &vf->used) && vf->tests[i] == cb)
++			return i;
++	return -ENOENT;
++}
++
++static int vmbuf_test_alloc(struct vmbuf_file *vf, struct vmbuf_test *t)
++{
++	struct vmbuf_req q = { .op = VMBUF_OP_TEST_ALLOC, .width = t->width,
++			       .height = t->height, .fourcc = t->fourcc };
++	struct vmbuf_rep p;
++	int i = find_first_zero_bit(&vf->used, VMBUF_FILE_TESTS), err, fd;
++
++	if (!t->width || t->width > VMBUF_TEST_MAX_DIM || !t->height ||
++	    t->height > VMBUF_TEST_MAX_DIM || !vmbuf_bpp(t->fourcc))
++		return -EINVAL;
++	if (i == VMBUF_FILE_TESTS)
++		return -ENOSPC;
++	if (atomic_inc_return(&vmbuf_ntests) > VMBUF_MAX_TESTS)
++		err = -ENOSPC;
++	else
++		err = vmbuf_call(&q, &p, &fd, false);
++	if (err) {
++		atomic_dec(&vmbuf_ntests);
++		return err;
++	}
++	vf->tests[i] = p.cb;
++	set_bit(i, &vf->used);
++	t->cb = p.cb;
++	return 0;
++}
++
++static int vmbuf_test_free(struct vmbuf_file *vf, int i, bool must)
++{
++	struct vmbuf_req q = { .op = VMBUF_OP_TEST_FREE, .cb = vf->tests[i] };
++	struct vmbuf_rep p;
++	int err, fd;
++
++	err = vmbuf_call(&q, &p, &fd, must);
++	if (err == -EINTR)
++		return err;
++	/* freed, or the renderer does not know it (any more): it is not ours to count */
++	clear_bit(i, &vf->used);
++	atomic_dec(&vmbuf_ntests);
++	return err;
++}
++
++static long vmbuf_test(struct vmbuf_file *vf, unsigned int cmd, struct vmbuf_test __user *arg)
++{
++	struct vmbuf_req q = { .op = VMBUF_OP_TEST_CHECK };
++	struct vmbuf_test t;
++	struct vmbuf_rep p;
++	int i, fd, err;
++
++	if (copy_from_user(&t, arg, sizeof(t)))
++		return -EFAULT;
++	if (mutex_lock_killable(&vf->lock))
++		return -EINTR;
++	if (cmd == VMBUF_TEST_ALLOC) {
++		err = vmbuf_test_alloc(vf, &t);
++		goto out;
++	}
++	i = vmbuf_test_find(vf, t.cb);
++	if (i < 0) {
++		err = i;
++	} else if (cmd == VMBUF_TEST_FREE) {
++		err = vmbuf_test_free(vf, i, false);
++	} else {
++		q.cb = t.cb;
++		err = vmbuf_call(&q, &p, &fd, false);
++		if (!err)
++			t.crc = p.crc;
++	}
++out:
++	mutex_unlock(&vf->lock);
++	/* a buffer whose number did not get through goes with the file */
++	if (!err && copy_to_user(arg, &t, sizeof(t)))
++		err = -EFAULT;
++	return err;
++}
++
++static long vmbuf_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	switch (cmd) {
++	case VMBUF_GET:
++		return vmbuf_get((struct vmbuf_buf __user *)arg);
++	case VMBUF_TEST_ALLOC:
++	case VMBUF_TEST_CHECK:
++	case VMBUF_TEST_FREE:
++		return vmbuf_test(file->private_data, cmd, (struct vmbuf_test __user *)arg);
++	}
++	return -ENOTTY;
++}
++
++static int vmbuf_open(struct inode *inode, struct file *file)
++{
++	struct vmbuf_file *vf;
++
++	if (!um_hostdev_ready())
++		return -ENODEV;		/* it could not map a buffer */
++	vf = kzalloc_obj(*vf);
++	if (!vf)
++		return -ENOMEM;
++	mutex_init(&vf->lock);
++	file->private_data = vf;
++	return nonseekable_open(inode, file);
++}
++
++static int vmbuf_release(struct inode *inode, struct file *file)
++{
++	struct vmbuf_file *vf = file->private_data;
++	int i;
++
++	for (i = 0; i < VMBUF_FILE_TESTS; i++)
++		if (test_bit(i, &vf->used))
++			vmbuf_test_free(vf, i, true);
++	kfree(vf);
++	return 0;
++}
++
++static const struct file_operations vmbuf_fops = {
++	.owner = THIS_MODULE,
++	.open = vmbuf_open,
++	.release = vmbuf_release,
++	.unlocked_ioctl = vmbuf_ioctl,
++};
++
++static struct miscdevice vmbuf_dev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "vmbuf",
++	.fops = &vmbuf_fops,
++	.mode = 0666,
++};
++
++static int __init vmbuf_init(void)
++{
++	int err;
++
++	BUILD_BUG_ON(sizeof(struct vmbuf_buf) != 40 || sizeof(struct vmbuf_test) != 24);
++	if (!vmbuf_path || !*vmbuf_path)
++		return 0;
++	if (!um_devwin_end) {
++		pr_warn("vmbuf: vmbuf= without kgslpt=1: no /dev/vmbuf\n");
++		return 0;
++	}
++	err = vmbuf_user_init(vmbuf_path);
++	if (!err)
++		err = misc_register(&vmbuf_dev);
++	if (err) {
++		pr_err("vmbuf: no /dev/vmbuf (%s): %d\n", vmbuf_path, err);
++		return err;
++	}
++	pr_info("vmbuf: /dev/vmbuf, the renderer is at %s\n", vmbuf_path);
++	return 0;
++}
++device_initcall(vmbuf_init);
+diff --git a/arch/um/drivers/vmbuf_uapi.h b/arch/um/drivers/vmbuf_uapi.h
+new file mode 100644
+index 000000000..82df274ad
+--- /dev/null
++++ b/arch/um/drivers/vmbuf_uapi.h
+@@ -0,0 +1,49 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * /dev/vmbuf: the host memory behind a frame buffer (a ColorBuffer of the
++ * renderer) as a dma-buf, for a GPU driver in the guest
++ * (android/docs/gpu-turnip.md, section 3.5).
++ *
++ * This file is in two places, android/gpu/include/ and, in the kernel,
++ * arch/um/drivers/vmbuf_uapi.h: bench/uml/tests/hostfd/check-hostfd.sh wants
++ * them to be the same.
++ */
++#ifndef _VMBUF_UAPI_H
++#define _VMBUF_UAPI_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++struct vmbuf_buf {
++	__u32 cb;		/* in: number of the ColorBuffer */
++	__s32 fd;		/* out: a dma-buf, close-on-exec */
++	__u32 width, height;
++	__u32 stride;		/* in bytes */
++	__u32 fourcc;		/* DRM_FORMAT_*, what is really stored */
++	__u64 modifier;		/* 0 so far: linear */
++	__u64 size;		/* in bytes */
++};
++
++/*
++ * A buffer to test with: one like a ColorBuffer, but without a ColorBuffer. It
++ * goes with TEST_FREE, or with the last close of the open file that made it;
++ * CHECK and FREE want the same open file. A few at a time per open file.
++ */
++struct vmbuf_test {
++	__u32 width, height, fourcc;	/* ALLOC in */
++	__u32 cb;			/* ALLOC out, CHECK and FREE in; good for VMBUF_GET too */
++	__u32 crc;			/* CHECK out: CRC-32 (zlib's) of the rows, width * bpp bytes each */
++	__u32 pad;
++};
++
++/*
++ * Errors: ENOENT no buffer of that number, EOPNOTSUPP it has no dma-buf (it is
++ * an ordinary texture of the renderer), EIO the renderer did not answer, or
++ * not as it should, EINVAL.
++ */
++#define VMBUF_GET		_IOWR('V', 0x01, struct vmbuf_buf)
++#define VMBUF_TEST_ALLOC	_IOWR('V', 0x10, struct vmbuf_test)
++#define VMBUF_TEST_CHECK	_IOWR('V', 0x11, struct vmbuf_test)
++#define VMBUF_TEST_FREE		_IOWR('V', 0x12, struct vmbuf_test)
++
++#endif
+diff --git a/arch/um/drivers/vmbuf_user.c b/arch/um/drivers/vmbuf_user.c
+new file mode 100644
+index 000000000..320721f02
+--- /dev/null
++++ b/arch/um/drivers/vmbuf_user.c
+@@ -0,0 +1,279 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Host side of /dev/vmbuf: the connection to the renderer, see vmbuf.h.
++ *
++ * The renderer is in another host process that may hang, die and come back,
++ * and what it sends decides what this kernel maps into a guest process. So
++ * every reply is looked at in full, and anything unexpected ends the
++ * connection. That is also how a reply that comes too late can never be taken
++ * for that of the next request: it goes down with its socket, and so do the
++ * fds that nobody received. (The sequence number is there as well.)
++ */
++#include <errno.h>
++#include <stddef.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <time.h>
++#include <unistd.h>
++#include "vmbuf.h"
++
++/* the longest single wait in the host, which keeps the guest's CPU */
++#define SLICE_US	2000
++/* room for more fds than there should be: what does not fit is an error too */
++#define MAX_FDS		8
++
++/*
++ * All that host system calls are given addresses of, and the state. Not on the
++ * stack: kernel stacks are vmalloc memory, and in co-hosted mode a host system
++ * call on such a page can fail with EFAULT (gfpipe_user_write()). The kernel's
++ * image is mapped in every process of this kernel.
++ */
++static struct {
++	struct sockaddr_un sun;
++	socklen_t sun_len;
++	struct timeval slice;
++	struct msghdr mh;
++	struct iovec iov;
++	union {
++		struct cmsghdr align;
++		char buf[CMSG_SPACE(MAX_FDS * sizeof(int))];
++	} ctl;
++	struct vmbuf_req req;
++	struct vmbuf_rep rep;
++	unsigned int seq;
++	int fd;
++} v = { .fd = -1, .slice = { 0, SLICE_US } };
++
++int vmbuf_user_init(const char *path)
++{
++	size_t n = strlen(path);
++
++	if (n == 0 || n >= sizeof(v.sun.sun_path))
++		return -EINVAL;
++	v.sun.sun_family = AF_UNIX;
++	memcpy(v.sun.sun_path, path, n);
++	if (path[0] == '@')
++		v.sun.sun_path[0] = '\0';
++	v.sun_len = offsetof(struct sockaddr_un, sun_path) + n;
++	return 0;
++}
++
++#define FOURCC(a, b, c, d) \
++	((unsigned int) (a) | (unsigned int) (b) << 8 | (unsigned int) (c) << 16 | \
++	 (unsigned int) (d) << 24)
++
++unsigned int vmbuf_bpp(unsigned int fourcc)
++{
++	switch (fourcc) {
++	case FOURCC('A', 'B', '2', '4'):	/* R, G, B, A in memory */
++	case FOURCC('X', 'B', '2', '4'):
++	case FOURCC('A', 'R', '2', '4'):
++	case FOURCC('X', 'R', '2', '4'):
++	case FOURCC('A', 'B', '3', '0'):	/* 10:10:10:2 */
++	case FOURCC('X', 'B', '3', '0'):
++	case FOURCC('A', 'R', '3', '0'):
++	case FOURCC('X', 'R', '3', '0'):
++		return 4;
++	case FOURCC('A', 'B', '4', 'H'):	/* 16-bit floats */
++	case FOURCC('X', 'B', '4', 'H'):
++		return 8;
++	case FOURCC('R', 'G', '1', '6'):
++	case FOURCC('B', 'G', '1', '6'):
++		return 2;
++	}
++	return 0;
++}
++
++static long long now_us(void)
++{
++	struct timespec t;
++
++	clock_gettime(CLOCK_MONOTONIC, &t);
++	return t.tv_sec * 1000000LL + t.tv_nsec / 1000;
++}
++
++static void vmbuf_close(void)
++{
++	close(v.fd);
++	v.fd = -1;
++}
++
++/*
++ * After a call that failed with e: nothing has happened yet, try again? A wait
++ * ends with EAGAIN after a slice, and with EINTR at every tick of the guest's.
++ */
++static int again(int e, long long end, void (*relax)(void))
++{
++	if ((e != EAGAIN && e != EINTR) || now_us() >= end)
++		return 0;
++	relax();
++	return 1;
++}
++
++static int vmbuf_connect(long long end, void (*relax)(void))
++{
++	int fd, e;
++
++	fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
++	if (fd < 0)
++		return -errno;
++	/* the first is for connect() too, which waits when nobody accepts */
++	if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &v.slice, sizeof(v.slice)) ||
++	    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &v.slice, sizeof(v.slice)))
++		goto fail;
++	while (connect(fd, (struct sockaddr *) &v.sun, v.sun_len)) {
++		if (!again(errno, end, relax))
++			goto fail;
++	}
++	v.fd = fd;
++	return 0;
++fail:
++	e = errno;
++	close(fd);
++	return e == EAGAIN || e == EINTR ? -ETIMEDOUT : -e;
++}
++
++/* The errors of the reply that /dev/vmbuf knows; none of any other meaning gets through */
++static int reply_err(int err)
++{
++	switch (err) {
++	case 0:
++	case -ENOENT:
++	case -EOPNOTSUPP:
++	case -EINVAL:
++	case -ENOMEM:
++	case -ENOSPC:
++		return err;
++	}
++	return -EIO;
++}
++
++/* Is a GET's picture inside of its buffer? */
++static int geometry_ok(const struct vmbuf_rep *p)
++{
++	unsigned int bpp = vmbuf_bpp(p->fourcc);
++
++	if (!p->width || p->width > VMBUF_MAX_DIM || !p->height || p->height > VMBUF_MAX_DIM)
++		return 0;
++	/* no overflow: 32 bits times 14, and 14 times 4 */
++	if (!p->fourcc || p->stride < p->width * (bpp ? bpp : 1))
++		return 0;
++	return (unsigned long long) p->stride * p->height <= p->size &&
++	       p->size <= 0x7fffffffffffffffULL;
++}
++
++/*
++ * The message of n bytes in v.rep. *fd: the one that came with it, if that is
++ * right; all others are closed. 0 or -EPROTO.
++ */
++static int vmbuf_reply(long n, int *fd)
++{
++	struct vmbuf_rep *p = &v.rep;
++	struct cmsghdr *c;
++	int first = -1, nfds = 0, ok;
++
++	for (c = CMSG_FIRSTHDR(&v.mh); c; c = CMSG_NXTHDR(&v.mh, c)) {
++		unsigned long i, len;
++
++		if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
++		    c->cmsg_len < CMSG_LEN(0))
++			continue;
++		len = c->cmsg_len - CMSG_LEN(0);
++		for (i = 0; i + sizeof(int) <= len; i += sizeof(int)) {
++			int got;
++
++			memcpy(&got, CMSG_DATA(c) + i, sizeof(got));
++			if (nfds++)
++				close(got);	/* one too many */
++			else
++				first = got;
++		}
++	}
++	ok = n == sizeof(*p) && !(v.mh.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) &&
++	     p->magic == VMBUF_MAGIC && p->op == v.req.op && p->seq == v.req.seq;
++	if (ok)
++		p->err = reply_err(p->err);
++	if (ok && p->op == VMBUF_OP_GET && !p->err) {
++		if (nfds == 1 && geometry_ok(p)) {
++			*fd = first;
++			return 0;
++		}
++		ok = 0;
++	}
++	if (first >= 0)
++		close(first);
++	return ok ? 0 : -EPROTO;
++}
++
++/* 0, -EPIPE: the renderer has gone away, or another error */
++static int vmbuf_ask(int *fd, long long end, void (*relax)(void))
++{
++	long n;
++
++	do {
++		n = send(v.fd, &v.req, sizeof(v.req), MSG_NOSIGNAL);
++	} while (n < 0 && again(errno, end, relax));
++	if (n == sizeof(v.req)) {
++		do {
++			v.iov.iov_base = &v.rep;
++			v.iov.iov_len = sizeof(v.rep);
++			memset(&v.mh, 0, sizeof(v.mh));
++			v.mh.msg_iov = &v.iov;
++			v.mh.msg_iovlen = 1;
++			v.mh.msg_control = v.ctl.buf;
++			v.mh.msg_controllen = sizeof(v.ctl.buf);
++			n = recvmsg(v.fd, &v.mh, MSG_CMSG_CLOEXEC);
++		} while (n < 0 && again(errno, end, relax));
++		if (n >= 0) {
++			/* an empty message can bring fds as well */
++			int err = vmbuf_reply(n, fd);
++
++			return n ? err : -EPIPE;
++		}
++	} else if (n >= 0) {
++		return -EPROTO;
++	}
++	switch (errno) {
++	case EAGAIN:
++	case EINTR:
++		return -ETIMEDOUT;
++	case ECONNRESET:
++	case ENOTCONN:
++		return -EPIPE;
++	}
++	return -errno;
++}
++
++int vmbuf_user_call(const struct vmbuf_req *q, struct vmbuf_rep *p, int *fd,
++		    void (*relax)(void))
++{
++	long long end = now_us() + VMBUF_TIMEOUT_MS * 1000LL;
++	int fresh, err;
++
++	*fd = -1;
++	do {
++		fresh = v.fd < 0;
++		if (fresh) {
++			err = vmbuf_connect(end, relax);
++			if (err)
++				return err;
++		}
++		v.req = *q;
++		v.req.magic = VMBUF_MAGIC;
++		v.req.seq = ++v.seq;
++		v.req.pad = 0;
++		err = vmbuf_ask(fd, end, relax);
++		if (err)
++			vmbuf_close();
++		/*
++		 * The renderer was started again since the last request: once
++		 * more, with the new one. Whatever the old one did about this
++		 * request went with it.
++		 */
++	} while (err == -EPIPE && !fresh);
++	if (!err)
++		*p = v.rep;
++	return err;
++}

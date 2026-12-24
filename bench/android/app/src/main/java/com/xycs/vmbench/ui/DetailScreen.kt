@@ -221,6 +221,7 @@ private fun DetailBlocks(c: VmConfig) {
       DetailQuick(c)
     } else {
       Spacer(Modifier.height(12.dp))
+      GpuSoftCallout(c)
       PhantomLimitCallout()
       DetailLabel("存储")
       Box(Modifier.padding(horizontal = Dim.Gutter)) { DetailDiskTile(c) }
@@ -291,7 +292,7 @@ private fun DetailStatusCard(c: VmConfig) {
       Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
         PillButton("进入画面", { AppState.go(Route.Screen(c.id)) }, Modifier.weight(1f), icon = Ic.Play, enabled = booted)
         CircleIconButton(
-          Ic.Restart, "重启", { AppState.confirm("重启「${c.name}」？", null, "重启") { e.restart() } }, 54.dp, p.card2, iconSize = 22.dp,
+          Ic.Restart, "重启", { restartVm(c) }, 54.dp, p.card2, iconSize = 22.dp,
           enabled = booted && !shutting,
         )
         CircleIconButton(Ic.Power, if (shutting) "强制停止" else "关机", { stopVm(c) }, 54.dp, danger, p.danger, iconSize = 22.dp)

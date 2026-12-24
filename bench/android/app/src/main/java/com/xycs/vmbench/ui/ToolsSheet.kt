@@ -72,6 +72,9 @@ private val VolUp = vec("M3 9.5h3.5L11 6v12l-4.5-3.5H3z", "M15 12h6M18 9v6")
 private val VolDown = vec("M3 9.5h3.5L11 6v12l-4.5-3.5H3z", "M15 12h6")
 private val VolMute = vec("M3 9.5h3.5L11 6v12l-4.5-3.5H3z", "M15.5 9.5l5 5M20.5 9.5l-5 5")
 
+/** 刷新率：屏幕里一条来回的波 */
+private val RateIcon = vec("M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z", "M7 12h2l2-4 2.5 8 2-4H17")
+
 /** 面板入口：state 为 false 时什么都不画。landscape = 手机现在是不是横着的（决定「横屏 / 竖屏」那格写什么、格子几列） */
 @Composable
 internal fun ToolsSheetHost(c: VmConfig, state: MutableState<Boolean>, landscape: Boolean) {
@@ -107,6 +110,7 @@ private fun ToolsSheet(c: VmConfig, landscape: Boolean, close: () -> Unit) {
       add(ToolItem(Ic.ScanCamera, "截图") { close(); screenshot() })
       add(ToolItem(Ic.Record, "录屏", RECORD))
       add(ToolItem(Ic.Rotate, if (turned) "竖屏" else "横屏") { rotate() })
+      add(ToolItem(RateIcon, "刷新率") { close(); chooseRefresh(c) {} })
       add(ToolItem(Ic.Window, "小窗") { close(); enterPipNow() })
       add(ToolItem(Ic.Power, "电源键") { VmScreen.pressKey(VmScreen.KEY_POWER) })
       add(ToolItem(VolUp, "音量 +") { VmScreen.pressKey(VmScreen.KEY_VOLUMEUP) })
@@ -233,7 +237,7 @@ private fun ActionCard(c: VmConfig, close: () -> Unit) {
   Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(p.card2)) {
     ActionRow(Ic.Restart, "重启", "保留数据和装好的 App", false) {
       close()
-      AppState.confirm("重启「${c.name}」？", null, "重启") { engine.restart() }
+      restartVm(c)
     }
     Box(Modifier.fillMaxWidth().padding(start = 66.dp).height(1.dp).background(p.border))
     ActionRow(Ic.Power, if (stopping) "强制停止" else "关机", if (stopping) "正在关机，点这里直接停掉" else "30 秒没关掉就强制停止", true) {

@@ -1,0 +1,1123 @@
+Subject: [PATCH] um: kgslpt: the ioctls that Turnip needs
+
+Twelve more rules: GPUOBJ_ALLOC, GPUOBJ_FREE, GPUOBJ_IMPORT, GPUOBJ_SYNC,
+GPUMEM_SYNC_CACHE and _BULK, GPU_COMMAND, TIMESTAMP_EVENT, WAITTIMESTAMP_
+and READTIMESTAMP_CTXTID, PERFCOUNTER_GET and _PUT. With them Mesa's kgsl
+backend can make a device, allocate, import, submit, wait and export a fence.
+What goes to the phone is what it uses and no more:
+
+ - GPU_COMMAND: command buffer lists, with or without a profiling object, at
+   least one entry, each an IB. No other flag (sync, sparse, recurring, end
+   of frame). Up to 3584 entries, 256 objects, 32 sync points: a timestamp or
+   a sync file. When its result cannot be copied back it is -EFAULT and is
+   not undone, the work is queued; nobody submits it twice for that error.
+ - GPUOBJ_IMPORT: a dma-buf only. The other types are pages of the caller,
+   which are this kernel's to move.
+ - GPUOBJ_ALLOC with a flag for address space without memory is -EINVAL.
+   GPUMEM_BIND_RANGES has no rule, so Turnip finds out here that there is no
+   sparse memory, before the phone has set anything up.
+ - TIMESTAMP_EVENT: a fence, as an fd.
+ - PERFCOUNTER_*: the always-on counter. The others show what the whole GPU
+   does, for other apps too: -EACCES.
+
+A context without a type is allowed, Turnip gives none. One object may have
+1 GB, the least that Vulkan lets a driver promise. Imports count as objects
+of no size; GPUOBJ_FREE and GPUMEM_FREE_ID free either kind.
+
+/proc/kgslpt-test has three new steps: import, submit, fence.
+
+diff --git a/arch/um/drivers/kgslpt_rules.c b/arch/um/drivers/kgslpt_rules.c
+index 3d85691a2..68060d6c1 100644
+--- a/arch/um/drivers/kgslpt_rules.c
++++ b/arch/um/drivers/kgslpt_rules.c
+@@ -1,17 +1,19 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+- * kgsl passthrough: the G2 rule table (android/docs/gpu-passthrough.md,
+- * section 6.2 and 13.1). Seven ioctls, enough for a selftest that makes a
+- * context, an SVM-mapped object and reads the device properties. Anything
+- * else is refused with -ENOTTY and counted (/proc/kgslpt, "unknown").
+- * Only GETPROPERTY has a pointer; its buffer is bounced through kernel
+- * memory, so the host never reads or writes guest memory. The flag words
+- * of DRAWCTXT_CREATE and GPUMEM_ALLOC_ID, the size of one object and the
+- * GETPROPERTY type are checked here (the host driver has bits for secure
+- * and sparse memory, and types that carry pointers, that no guest needs);
+- * the per-open totals are the engine's quota hook. No rule has an fd
+- * field yet: the engine can translate fds (the test tables use that), the
+- * production table starts using it in G3.
++ * kgsl passthrough: the rule table (android/docs/gpu-turnip.md section 3.1,
++ * gpu-passthrough.md section 6.2): the ioctls Turnip needs to make a context,
++ * allocate and import memory, submit with sync points and wait for the
++ * result. Anything else is refused with -ENOTTY and counted (/proc/kgslpt,
++ * "unknown"); among it sparse memory, GPU_AUX_COMMAND and the timelines,
++ * which Turnip does without when it is told so.
++ *
++ * No guest pointer ever reaches the host: every one is bounced through kernel
++ * memory or, where nothing is to be read, replaced by 0. The flag words are
++ * allowlists, checked here: the host driver has bits for secure and sparse
++ * memory, recurring submissions and clock constraints that no guest needs.
++ * The per-open totals are the engine's quota hook. An fd is one the
++ * kernel glue knows (a dma-buf it handed out, a sync file), never a number
++ * the guest made up.
+  *
+  * The order of the rows is the order /proc/kgslpt prints them in.
+  */
+@@ -80,8 +82,8 @@ static int kgslpt_pre_getprop(void *top, kp_size n)
+ }
+ 
+ /*
+- * Context flags: see KGSLPT_CTX_FLAGS_OK. The context type must be GL or
+- * Vulkan (the two the G4 blobs create).
++ * Context flags: see KGSLPT_CTX_FLAGS_OK. The context type is GL or Vulkan
++ * (the phone's own driver) or none (Turnip).
+  */
+ static int kgslpt_pre_ctx_create(void *top, kp_size n)
+ {
+@@ -92,29 +94,32 @@ static int kgslpt_pre_ctx_create(void *top, kp_size n)
+ 		return -KP_EINVAL;
+ 	if (p->flags & ~(KGSLPT_CTX_FLAGS_OK | KGSLPT_CTX_TYPE_MASK))
+ 		return -KP_EINVAL;
+-	if (type != KGSLPT_CTX_TYPE_GL && type != KGSLPT_CTX_TYPE_VK)
++	if (type != KGSLPT_CTX_TYPE_ANY && type != KGSLPT_CTX_TYPE_GL && type != KGSLPT_CTX_TYPE_VK)
+ 		return -KP_EINVAL;
+ 	return 0;
+ }
+ 
++/* a memory object to allocate: only the flags in KGSLPT_MEM_FLAGS_OK, a memtype the UAPI defines, a sane size */
++static int kgslpt_mem_ok(kp_u64 flags, kp_u64 size)
++{
++	if (flags & ~(kp_u64)KGSLPT_MEM_FLAGS_OK)
++		return 0;
++	if (((flags >> KGSLPT_MEM_TYPE_SHIFT) & 0xffu) > KGSLPT_MEM_TYPE_MAX)
++		return 0;
++	return size != 0 && size <= KGSLPT_MEM_MAX_SIZE;
++}
++
+ /*
+- * GPU memory: only the flags in KGSLPT_MEM_FLAGS_OK, a memtype the UAPI
+- * defines, and one object of at most KGSLPT_MEM_MAX_SIZE (the per-open total
+- * and object count are the quota's, kgslpt_kern.c). gpuaddr and pad are
+- * outputs for the host: whatever the guest put there is dropped, so it cannot
+- * be taken for a placement hint.
++ * GPU memory: see kgslpt_mem_ok() (the per-open total and object count are
++ * the quota's, kgslpt_kern.c). gpuaddr and pad are outputs for the host:
++ * whatever the guest put there is dropped, so it cannot be taken for a
++ * placement hint.
+  */
+ static int kgslpt_pre_alloc_id(void *top, kp_size n)
+ {
+ 	struct kgslpt_gpumem_alloc_id *p = top;
+ 
+-	if (n < sizeof(*p))
+-		return -KP_EINVAL;
+-	if (p->flags & ~KGSLPT_MEM_FLAGS_OK)
+-		return -KP_EINVAL;
+-	if (((p->flags >> KGSLPT_MEM_TYPE_SHIFT) & 0xffu) > KGSLPT_MEM_TYPE_MAX)
+-		return -KP_EINVAL;
+-	if (p->size == 0 || p->size > KGSLPT_MEM_MAX_SIZE)
++	if (n < sizeof(*p) || !kgslpt_mem_ok(p->flags, p->size))
+ 		return -KP_EINVAL;
+ 	p->gpuaddr = 0;
+ 	p->pad[0] = 0;
+@@ -122,6 +127,180 @@ static int kgslpt_pre_alloc_id(void *top, kp_size n)
+ 	return 0;
+ }
+ 
++static int kgslpt_pre_obj_alloc(void *top, kp_size n)
++{
++	struct kgslpt_gpuobj_alloc *p = top;
++
++	if (n < sizeof(*p) || !kgslpt_mem_ok(p->flags, p->size))
++		return -KP_EINVAL;
++	p->mmapsize = 0;
++	p->id = 0;
++	return 0;
++}
++
++/*
++ * Free now, not when some event fires: with FREE_ON_EVENT the object would
++ * live on after the quota has forgotten it, and Turnip does not use it.
++ * Without the flag the host ignores priv, type and len; it does not get them.
++ */
++static int kgslpt_pre_obj_free(void *top, kp_size n)
++{
++	struct kgslpt_gpuobj_free *p = top;
++
++	if (n < sizeof(*p) || p->flags != 0)
++		return -KP_EINVAL;
++	p->priv = 0;
++	p->type = 0;
++	p->len = 0;
++	return 0;
++}
++
++/*
++ * A dma-buf and nothing else: the other types are the caller's own pages,
++ * which are the UML kernel's to move and unmap. Turnip passes no flags;
++ * GPU-read-only can only take rights away, so it may.
++ */
++static int kgslpt_pre_import(void *top, kp_size n)
++{
++	struct kgslpt_gpuobj_import *p = top;
++
++	if (n < sizeof(*p) || p->type != KGSLPT_USER_MEM_TYPE_DMABUF)
++		return -KP_EINVAL;
++	if (p->flags & ~(kp_u64)KGSLPT_MEM_FLAG_GPUREADONLY)
++		return -KP_EINVAL;
++	p->id = 0;
++	return 0;
++}
++
++static int kgslpt_cache_op_ok(kp_u32 op)
++{
++	return !(op & ~KGSLPT_CACHE_OPS_OK) && (op & 0x3u);
++}
++
++static int kgslpt_pre_sync_cache(void *top, kp_size n)
++{
++	const struct kgslpt_gpumem_sync_cache *p = top;
++
++	return n < sizeof(*p) || !kgslpt_cache_op_ok(p->op) ? -KP_EINVAL : 0;
++}
++
++static int kgslpt_pre_sync_cache_bulk(void *top, kp_size n)
++{
++	const struct kgslpt_gpumem_sync_cache_bulk *p = top;
++
++	return n < sizeof(*p) || !kgslpt_cache_op_ok(p->op) ? -KP_EINVAL : 0;
++}
++
++static int kgslpt_chk_sync_objs(const void *arr, kp_u32 n)
++{
++	const struct kgslpt_gpuobj_sync_obj *o = arr;
++	kp_u32 i;
++
++	for (i = 0; i < n; i++)
++		if (!kgslpt_cache_op_ok(o[i].op))
++			return -KP_EINVAL;
++	return 0;
++}
++
++static int kgslpt_pre_gpu_command(void *top, kp_size n)
++{
++	const struct kgslpt_gpu_command *p = top;
++
++	return n < sizeof(*p) || (p->flags & ~(kp_u64)KGSLPT_CMDBATCH_FLAGS_OK) ? -KP_EINVAL : 0;
++}
++
++/* the addresses in the lists are the host's to check: it knows whose objects they are in */
++static int kgslpt_chk_cmds(const void *arr, kp_u32 n)
++{
++	const struct kgslpt_command_object *o = arr;
++	kp_u32 i;
++
++	for (i = 0; i < n; i++)
++		if (o[i].flags != KGSLPT_CMDLIST_IB)
++			return -KP_EINVAL;
++	return 0;
++}
++
++static int kgslpt_chk_objs(const void *arr, kp_u32 n)
++{
++	const struct kgslpt_command_object *o = arr;
++	kp_u32 i;
++
++	for (i = 0; i < n; i++)
++		if (o[i].flags == 0 || (o[i].flags & ~(KGSLPT_OBJLIST_MEMOBJ | KGSLPT_OBJLIST_PROFILE)))
++			return -KP_EINVAL;
++	return 0;
++}
++
++/* only "give me a fence for this timestamp" */
++static int kgslpt_pre_timestamp_event(void *top, kp_size n)
++{
++	const struct kgslpt_timestamp_event *p = top;
++
++	return n < sizeof(*p) || p->type != KGSLPT_TIMESTAMP_EVENT_FENCE ? -KP_EINVAL : 0;
++}
++
++static int kgslpt_pre_readtimestamp(void *top, kp_size n)
++{
++	struct kgslpt_readtimestamp_ctxtid *p = top;
++
++	if (n < sizeof(*p) || p->type < KGSLPT_TIMESTAMP_CONSUMED || p->type > KGSLPT_TIMESTAMP_QUEUED)
++		return -KP_EINVAL;
++	p->timestamp = 0;
++	return 0;
++}
++
++/*
++ * The always-on counter is the GPU's clock (its registers, for time stamps in
++ * the command stream). Every other group counts what the whole GPU does, other
++ * apps' work included, and is not for the guest: -EACCES, what a phone that
++ * keeps them from its own apps says.
++ */
++static int kgslpt_pre_perfcounter(void *top, kp_size n)
++{
++	const struct kgslpt_perfcounter_put *p = top;
++
++	if (n < sizeof(*p))
++		return -KP_EINVAL;
++	return p->groupid == KGSLPT_PERFCOUNTER_ALWAYSON && p->countable == 0 ? 0 : -KP_EACCES;
++}
++
++static int kgslpt_pre_perfcounter_get(void *top, kp_size n)
++{
++	struct kgslpt_perfcounter_get *p = top;
++
++	if (n < sizeof(*p))
++		return -KP_EINVAL;
++	p->offset = 0;
++	p->offset_hi = 0;
++	p->pad = 0;
++	return kgslpt_pre_perfcounter(top, n);
++}
++
++/* a submission waits for a timestamp of a context, or for a sync file; a timeline would be a list again */
++static const struct kp_sub kgslpt_syncpoints = {
++	.ptr_off = __builtin_offsetof(struct kgslpt_command_syncpoint, priv),
++	.size_off = __builtin_offsetof(struct kgslpt_command_syncpoint, size),
++	.type_off = __builtin_offsetof(struct kgslpt_command_syncpoint, type),
++	.ncase = 2,
++	.c = {
++		{ .type = KGSLPT_SYNCPOINT_TIMESTAMP, .size = sizeof(struct kgslpt_syncpoint_timestamp) },
++		{ .type = KGSLPT_SYNCPOINT_FENCE, .size = sizeof(struct kgslpt_fd), .fdk = KP_FD_SYNC },
++	},
++};
++
++/*
++ * Counts. 32 sync points is the host's own limit. Turnip merges all it waits
++ * for into one, names one object, and sends one command buffer entry per
++ * chunk of commands: 3584 of them (112 KB) and the rest at its limit stay
++ * under KP_BOUNCE_MAX, so no mix of legal counts is refused for its sum.
++ */
++#define KGSLPT_MAX_CMDS		3584
++#define KGSLPT_MAX_OBJS		256
++#define KGSLPT_MAX_SYNCS	32
++#define KGSLPT_MAX_SYNC_OBJS	4096
++#define KGSLPT_MAX_SYNC_IDS	1024	/* one page of ids: the host's limit too */
++
+ static const struct kp_rule kgslpt_g2_rules[] = {
+ 	{
+ 		.cmd = KGSLPT_IOCTL_GETPROPERTY,
+@@ -184,6 +363,167 @@ static const struct kp_rule kgslpt_g2_rules[] = {
+ 		.size = sizeof(struct kgslpt_gpuobj_info),
+ 		.name = "GPUOBJ_INFO",
+ 	},
++	{
++		.cmd = KGSLPT_IOCTL_GPUOBJ_ALLOC,
++		.size = sizeof(struct kgslpt_gpuobj_alloc),
++		.nfield = 1,
++		.name = "GPUOBJ_ALLOC",
++		.f = { {
++			.off = __builtin_offsetof(struct kgslpt_gpuobj_alloc, metadata),
++			.len_off = __builtin_offsetof(struct kgslpt_gpuobj_alloc, metadata_len),
++			.kind = KP_K_PTR_ARRAY, .len_w = 4, .elem = 1, .esz_off = KP_NO_OFF,
++			.min = 0, .max = KGSLPT_METADATA_MAX,
++		} },
++		/* undone, like an import, with GPUMEM_FREE_ID: it takes any object, and its id is first in the struct */
++		.rb_has = 1,
++		.rb_cmd = KGSLPT_IOCTL_GPUMEM_FREE_ID,
++		.rb_size = sizeof(struct kgslpt_gpumem_free_id),
++		.rb_src_off = __builtin_offsetof(struct kgslpt_gpuobj_alloc, id),
++		.pre = kgslpt_pre_obj_alloc,
++		.acct = KP_A_MEM_ALLOC,
++		.acct_id_off = __builtin_offsetof(struct kgslpt_gpuobj_alloc, id),
++		.acct_size_off = __builtin_offsetof(struct kgslpt_gpuobj_alloc, size),
++	},
++	{
++		.cmd = KGSLPT_IOCTL_GPUOBJ_FREE,
++		.size = sizeof(struct kgslpt_gpuobj_free),
++		.name = "GPUOBJ_FREE",
++		.pre = kgslpt_pre_obj_free,
++		.acct = KP_A_MEM_FREE,
++		.acct_id_off = __builtin_offsetof(struct kgslpt_gpuobj_free, id),
++	},
++	{
++		.cmd = KGSLPT_IOCTL_GPUOBJ_IMPORT,
++		.size = sizeof(struct kgslpt_gpuobj_import),
++		.nfield = 1,
++		.name = "GPUOBJ_IMPORT",
++		.f = { {
++			.off = __builtin_offsetof(struct kgslpt_gpuobj_import, priv),
++			.len_off = __builtin_offsetof(struct kgslpt_gpuobj_import, priv_len),
++			.kind = KP_K_PTR_FD_IN, .len_w = 8, .fdk = KP_FD_DMABUF,
++		} },
++		.rb_has = 1,
++		.rb_cmd = KGSLPT_IOCTL_GPUMEM_FREE_ID,
++		.rb_size = sizeof(struct kgslpt_gpumem_free_id),
++		.rb_src_off = __builtin_offsetof(struct kgslpt_gpuobj_import, id),
++		.pre = kgslpt_pre_import,
++		.acct = KP_A_MEM_IMPORT,
++		.acct_id_off = __builtin_offsetof(struct kgslpt_gpuobj_import, id),
++	},
++	{
++		.cmd = KGSLPT_IOCTL_GPUOBJ_SYNC,
++		.size = sizeof(struct kgslpt_gpuobj_sync),
++		.nfield = 1,
++		.name = "GPUOBJ_SYNC",
++		.f = { {
++			.off = __builtin_offsetof(struct kgslpt_gpuobj_sync, objs),
++			.len_off = __builtin_offsetof(struct kgslpt_gpuobj_sync, count),
++			.kind = KP_K_PTR_ARRAY, .len_w = 4, .elem = sizeof(struct kgslpt_gpuobj_sync_obj),
++			.esz_off = __builtin_offsetof(struct kgslpt_gpuobj_sync, obj_len),
++			.min = 1, .max = KGSLPT_MAX_SYNC_OBJS, .chk = kgslpt_chk_sync_objs,
++		} },
++	},
++	{
++		.cmd = KGSLPT_IOCTL_GPUMEM_SYNC_CACHE,
++		.size = sizeof(struct kgslpt_gpumem_sync_cache),
++		.name = "GPUMEM_SYNC_CACHE",
++		.pre = kgslpt_pre_sync_cache,
++	},
++	{
++		.cmd = KGSLPT_IOCTL_GPUMEM_SYNC_CACHE_BULK,
++		.size = sizeof(struct kgslpt_gpumem_sync_cache_bulk),
++		.nfield = 1,
++		.name = "GPUMEM_SYNC_CACHE_BULK",
++		.f = { {
++			.off = __builtin_offsetof(struct kgslpt_gpumem_sync_cache_bulk, id_list),
++			.len_off = __builtin_offsetof(struct kgslpt_gpumem_sync_cache_bulk, count),
++			.kind = KP_K_PTR_ARRAY, .len_w = 4, .elem = sizeof(kgslpt_u32), .esz_off = KP_NO_OFF,
++			.min = 1, .max = KGSLPT_MAX_SYNC_IDS,
++		} },
++		.pre = kgslpt_pre_sync_cache_bulk,
++	},
++	/*
++	 * No rollback: what is submitted runs. If its timestamp cannot be
++	 * written back, the guest gets -EFAULT for a batch that is queued. That
++	 * is not an error Turnip retries (it is a lost device), so nothing is
++	 * submitted twice, and it takes a thread that unmaps its own stack to
++	 * get there. A batch without commands is refused: Turnip handles it
++	 * itself, and what the host makes of one depends on the sync points,
++	 * some of which may be gone by then.
++	 */
++	{
++		.cmd = KGSLPT_IOCTL_GPU_COMMAND,
++		.size = sizeof(struct kgslpt_gpu_command),
++		.nfield = 3,
++		.name = "GPU_COMMAND",
++		.f = { {
++			.off = __builtin_offsetof(struct kgslpt_gpu_command, cmdlist),
++			.len_off = __builtin_offsetof(struct kgslpt_gpu_command, numcmds),
++			.kind = KP_K_PTR_ARRAY, .len_w = 4, .elem = sizeof(struct kgslpt_command_object),
++			.esz_off = __builtin_offsetof(struct kgslpt_gpu_command, cmdsize),
++			.min = 1, .max = KGSLPT_MAX_CMDS, .chk = kgslpt_chk_cmds,
++		}, {
++			.off = __builtin_offsetof(struct kgslpt_gpu_command, objlist),
++			.len_off = __builtin_offsetof(struct kgslpt_gpu_command, numobjs),
++			.kind = KP_K_PTR_ARRAY, .len_w = 4, .elem = sizeof(struct kgslpt_command_object),
++			.esz_off = __builtin_offsetof(struct kgslpt_gpu_command, objsize),
++			.min = 0, .max = KGSLPT_MAX_OBJS, .chk = kgslpt_chk_objs,
++		}, {
++			/* last: its fds may be waited for, and nothing after it can fail for the guest's fault */
++			.off = __builtin_offsetof(struct kgslpt_gpu_command, synclist),
++			.len_off = __builtin_offsetof(struct kgslpt_gpu_command, numsyncs),
++			.kind = KP_K_PTR_ARRAY, .len_w = 4, .elem = sizeof(struct kgslpt_command_syncpoint),
++			.esz_off = __builtin_offsetof(struct kgslpt_gpu_command, syncsize),
++			.min = 0, .max = KGSLPT_MAX_SYNCS, .sub = &kgslpt_syncpoints,
++		} },
++		.pre = kgslpt_pre_gpu_command,
++	},
++	/* no rollback needed: the fence is the only thing made, and it is closed when the guest cannot have it */
++	{
++		.cmd = KGSLPT_IOCTL_TIMESTAMP_EVENT,
++		.size = sizeof(struct kgslpt_timestamp_event),
++		.nfield = 1,
++		.name = "TIMESTAMP_EVENT",
++		.f = { {
++			.off = __builtin_offsetof(struct kgslpt_timestamp_event, priv),
++			.len_off = __builtin_offsetof(struct kgslpt_timestamp_event, len),
++			.kind = KP_K_PTR_FD_OUT, .len_w = 8, .fdk = KP_FD_SYNC,
++		} },
++		.pre = kgslpt_pre_timestamp_event,
++	},
++	/* blocks for up to timeout ms (0 = for ever): the glue's host_ioctl does not hold the CPU for that long */
++	{
++		.cmd = KGSLPT_IOCTL_WAITTIMESTAMP_CTXTID,
++		.size = sizeof(struct kgslpt_waittimestamp_ctxtid),
++		.name = "WAITTIMESTAMP_CTXTID",
++	},
++	{
++		.cmd = KGSLPT_IOCTL_READTIMESTAMP_CTXTID,
++		.size = sizeof(struct kgslpt_readtimestamp_ctxtid),
++		.name = "READTIMESTAMP_CTXTID",
++		.pre = kgslpt_pre_readtimestamp,
++	},
++	/* counted: the host keeps a record per GET, duplicates too, until the PUT or the close */
++	{
++		.cmd = KGSLPT_IOCTL_PERFCOUNTER_GET,
++		.size = sizeof(struct kgslpt_perfcounter_get),
++		.name = "PERFCOUNTER_GET",
++		.rb_has = 1,
++		.rb_cmd = KGSLPT_IOCTL_PERFCOUNTER_PUT,
++		.rb_size = sizeof(struct kgslpt_perfcounter_put),
++		.rb_src_off = __builtin_offsetof(struct kgslpt_perfcounter_get, groupid),
++		.pre = kgslpt_pre_perfcounter_get,
++		.acct = KP_A_PERF_GET,
++		.acct_id_off = __builtin_offsetof(struct kgslpt_perfcounter_get, groupid),
++	},
++	{
++		.cmd = KGSLPT_IOCTL_PERFCOUNTER_PUT,
++		.size = sizeof(struct kgslpt_perfcounter_put),
++		.name = "PERFCOUNTER_PUT",
++		.pre = kgslpt_pre_perfcounter,
++		.acct = KP_A_PERF_PUT,
++		.acct_id_off = __builtin_offsetof(struct kgslpt_perfcounter_put, groupid),
++	},
+ };
+ 
+ const struct kp_table kp_g2_table = {
+diff --git a/arch/um/drivers/kgslpt_test.c b/arch/um/drivers/kgslpt_test.c
+index 5e0af74a0..15adc4c1c 100644
+--- a/arch/um/drivers/kgslpt_test.c
++++ b/arch/um/drivers/kgslpt_test.c
+@@ -44,10 +44,15 @@ extern bool kgslpt_enabled;	/* kgslpt_kern.c: "kgslpt=1" */
+ #define KT_BUF		256		/* the guest's value buffer inside the fake user memory */
+ #define KT_BUFSZ	4096
+ #define KT_LIVE		8
++#define KT_LIST		0x1000		/* the lists of a submission, and what their entries point to */
++#define KT_SYNC		0x3000
++#define KT_PAY		0x3800
++#define KT_FD_OVER	50		/* a guest sync file that has nothing left to wait for */
++#define KT_FD_HOST	100		/* guest fd n is host fd 100 + n */
+ #define KT_CALLS	4
+ 
+-#define KT_CMD_PERF_GET	0xc0140938u	/* seen in G0B, no rule */
+-#define KT_CMD_PERF_PUT	0x40100939u
++#define KT_CMD_PERF_QUERY 0xc020093au	/* no rule: it holds a pointer and nobody asked for it */
++#define KT_CMD_AUX	0xc0300957u	/* GPU_AUX_COMMAND: Turnip tries it only with sparse memory */
+ #define KT_CMD_OTHER_TYPE 0xc0086201u	/* type 'b' */
+ #define KT_CMD_NO_IN	(KGSLPT_IOCTL_GETPROPERTY & ~(1u << 30))
+ #define KT_CMD_BIG	((3u << 30) | (5000u << 16) | (0x09u << 8) | 0x02u)
+@@ -72,6 +77,14 @@ struct kt {
+ 	u64 host_saw_value;
+ 	int host_bad_ptr;
+ 	int host_saw_in;		/* the first byte of the bounce buffer when the host got it */
++	struct kgslpt_gpu_command host_gc;	/* the submission, and its sync points as the host read them */
++	struct kgslpt_command_syncpoint host_sp[4];
++	u32 host_pay[4][2];
++	u32 host_cmds_sum;
++
++	int toks, commits, aborts;	/* fd references held; numbers given out, taken back */
++	int fd_kind;			/* the kind the last hook was told */
++	int put_early;			/* a reference was dropped before the host call */
+ 
+ 	struct kp_stats st;
+ };
+@@ -139,6 +152,59 @@ static void kt_free(void *ctx, void *p)
+ 	t->bad_free++;			/* not ours, or freed twice: do not pass it to kfree() */
+ }
+ 
++static int kt_fd_in(void *ctx, int gfd, int kind, int *hfd, void **tok)
++{
++	struct kt *t = ctx;
++
++	t->fd_kind = kind;
++	if (gfd == KT_FD_OVER && kind == KP_FD_SYNC) {
++		*hfd = -1;
++		return 0;
++	}
++	if (gfd > KT_FD_OVER)
++		return -EBADF;
++	*hfd = KT_FD_HOST + gfd;
++	*tok = &t->toks;
++	t->toks++;
++	return 0;
++}
++
++static void kt_fd_put(void *ctx, void *tok)
++{
++	struct kt *t = ctx;
++
++	if (!t->host_calls)
++		t->put_early++;
++	t->toks--;
++}
++
++static int kt_fd_reserve(void *ctx, int hfd, int kind, int *gfd, void **tok)
++{
++	struct kt *t = ctx;
++
++	t->fd_kind = kind;
++	*gfd = hfd - 170;
++	*tok = &t->toks;
++	t->toks++;
++	return 0;
++}
++
++static void kt_fd_commit(void *ctx, void *tok)
++{
++	struct kt *t = ctx;
++
++	t->commits++;
++	t->toks--;
++}
++
++static void kt_fd_abort(void *ctx, void *tok)
++{
++	struct kt *t = ctx;
++
++	t->aborts++;
++	t->toks--;
++}
++
+ static bool kt_is_live(struct kt *t, const void *p)
+ {
+ 	int i;
+@@ -149,6 +215,27 @@ static bool kt_is_live(struct kt *t, const void *p)
+ 	return false;
+ }
+ 
++static long kt_host_submit(struct kt *t, struct kgslpt_gpu_command *p)
++{
++	const struct kgslpt_command_object *o = (void *)(unsigned long)p->cmdlist;
++	const struct kgslpt_command_syncpoint *sp = (void *)(unsigned long)p->synclist;
++	u32 i;
++
++	t->host_gc = *p;
++	if (!kt_is_live(t, o) || p->objlist || (p->numsyncs && !kt_is_live(t, sp))) {
++		t->host_bad_ptr++;
++		return -EFAULT;
++	}
++	for (i = 0; i < p->numcmds; i++)
++		t->host_cmds_sum += o[i].id;
++	for (i = 0; i < p->numsyncs && i < ARRAY_SIZE(t->host_sp); i++) {
++		t->host_sp[i] = sp[i];
++		memcpy(t->host_pay[i], (void *)(unsigned long)sp[i].priv, sp[i].size);
++	}
++	p->timestamp = 4711;
++	return 0;
++}
++
+ static long kt_host(void *ctx, kp_u32 cmd, void *kbuf)
+ {
+ 	struct kt *t = ctx;
+@@ -186,6 +273,25 @@ static long kt_host(void *ctx, kp_u32 cmd, void *kbuf)
+ 		struct kgslpt_gpumem_alloc_id *p = kbuf;
+ 
+ 		p->id = 9;
++	} else if (cmd == KGSLPT_IOCTL_GPUOBJ_IMPORT) {
++		struct kgslpt_gpuobj_import *p = kbuf;
++
++		if (!kt_is_live(t, (void *)(unsigned long)p->priv)) {
++			t->host_bad_ptr++;
++			return -EFAULT;
++		}
++		t->host_pay[0][0] = *(u32 *)(unsigned long)p->priv;
++		p->id = 12;
++	} else if (cmd == KGSLPT_IOCTL_TIMESTAMP_EVENT) {
++		struct kgslpt_timestamp_event *p = kbuf;
++
++		if (!kt_is_live(t, (void *)(unsigned long)p->priv)) {
++			t->host_bad_ptr++;
++			return -EFAULT;
++		}
++		*(u32 *)(unsigned long)p->priv = 200;
++	} else if (cmd == KGSLPT_IOCTL_GPU_COMMAND) {
++		return kt_host_submit(t, kbuf);
+ 	}
+ 	return 0;
+ }
+@@ -196,6 +302,11 @@ static const struct kp_ops kt_ops_tmpl = {
+ 	.alloc = kt_alloc,
+ 	.free = kt_free,
+ 	.host_ioctl = kt_host,
++	.fd_in = kt_fd_in,
++	.fd_put = kt_fd_put,
++	.fd_out_reserve = kt_fd_reserve,
++	.fd_out_commit = kt_fd_commit,
++	.fd_out_abort = kt_fd_abort,
+ };
+ 
+ /* a fresh scene: user memory 0xA5 everywhere, no counters, no injection */
+@@ -213,6 +324,17 @@ static void kt_reset(struct kt *t)
+ 	t->host_saw_value = 0;
+ 	t->host_bad_ptr = 0;
+ 	t->host_saw_in = -1;
++	memset(&t->host_gc, 0, sizeof(t->host_gc));
++	memset(t->host_sp, 0, sizeof(t->host_sp));
++	memset(t->host_pay, 0, sizeof(t->host_pay));
++	t->host_cmds_sum = 0;
++	t->toks = t->commits = t->aborts = t->fd_kind = t->put_early = 0;
++}
++
++/* nothing allocated, no fd reference, nothing freed twice */
++static bool kt_clean(struct kt *t)
++{
++	return t->nlive == 0 && t->bad_free == 0 && t->overflow == 0 && t->toks == 0 && t->host_bad_ptr == 0;
+ }
+ 
+ static long kt_call(struct kt *t, u32 cmd, u64 uarg)
+@@ -298,8 +420,8 @@ static void kt_unknown(struct kt *t)
+ 	bool ok = true;
+ 
+ 	kt_reset(t);
+-	ok &= kt_call(t, KT_CMD_PERF_GET, t->base) == -ENOTTY;
+-	ok &= kt_call(t, KT_CMD_PERF_PUT, t->base) == -ENOTTY;
++	ok &= kt_call(t, KT_CMD_PERF_QUERY, t->base) == -ENOTTY;
++	ok &= kt_call(t, KT_CMD_AUX, t->base) == -ENOTTY;
+ 	ok &= kt_call(t, KT_CMD_OTHER_TYPE, t->base) == -ENOTTY;
+ 	ok &= t->st.unknown == 3 && t->st.mismatch == 0 && t->host_calls == 0;
+ 	ok &= t->nlive == 0 && t->bad_free == 0 && !memchr_inv(t->mem, 0xA5, KT_MEM);
+@@ -416,7 +538,7 @@ static void kt_rollback(struct kt *t)
+ 	cc.flags |= 0x20000;				/* SECURE */
+ 	memcpy(t->mem, &cc, sizeof(cc));
+ 	ok &= kt_call(t, KGSLPT_IOCTL_DRAWCTXT_CREATE, t->base) == -EINVAL;
+-	cc.flags = 0x2;					/* no context type */
++	cc.flags = (2u << KGSLPT_CTX_TYPE_SHIFT) | 0x2;	/* a type nobody here makes */
+ 	memcpy(t->mem, &cc, sizeof(cc));
+ 	ok &= kt_call(t, KGSLPT_IOCTL_DRAWCTXT_CREATE, t->base) == -EINVAL;
+ 	cc.flags = (KGSLPT_CTX_TYPE_GL << KGSLPT_CTX_TYPE_SHIFT) | 0x2;
+@@ -462,6 +584,143 @@ static void kt_rollback(struct kt *t)
+ 	kt_res(t, "rollback", ok, "");
+ }
+ 
++/* a dma-buf goes to the host as the host's number, and an import nobody hears of is freed */
++static void kt_import(struct kt *t)
++{
++	struct kgslpt_gpuobj_import im = { .priv = t->base + KT_PAY, .priv_len = 4,
++					   .type = KGSLPT_USER_MEM_TYPE_DMABUF };
++	struct kgslpt_gpuobj_import out;
++	int gfd = 7, i;
++	bool ok = true;
++
++	for (i = 0; i < 2; i++) {
++		kt_reset(t);
++		memcpy(t->mem, &im, sizeof(im));
++		memcpy(t->mem + KT_PAY, &gfd, sizeof(gfd));
++		t->nth_to = i;			/* the 2nd time the id cannot be written back */
++		ok &= kt_call(t, KGSLPT_IOCTL_GPUOBJ_IMPORT, t->base) == (i ? -EFAULT : 0);
++		ok &= t->host_pay[0][0] == KT_FD_HOST + 7 && t->fd_kind == KP_FD_DMABUF && !t->put_early;
++		ok &= !memcmp(t->mem + KT_PAY, &gfd, sizeof(gfd)) && kt_clean(t);
++		memcpy(&out, t->mem, sizeof(out));
++		ok &= out.priv == im.priv && out.id == (i ? 0 : 12);
++	}
++	ok &= t->host_calls == 2 && t->host_cmd[1] == KGSLPT_IOCTL_GPUMEM_FREE_ID && t->host_id[1] == 12;
++
++	kt_reset(t);
++	im.type = 2;				/* the caller's own pages */
++	memcpy(t->mem, &im, sizeof(im));
++	ok &= kt_call(t, KGSLPT_IOCTL_GPUOBJ_IMPORT, t->base) == -EINVAL;
++	ok &= t->host_calls == 0 && kt_clean(t);
++	kt_res(t, "import", ok, "");
++}
++
++static void kt_put_submit(struct kt *t, u32 ncmds, u32 nsyncs, int fence_fd)
++{
++	struct kgslpt_gpu_command gc = {
++		.flags = KGSLPT_CMDBATCH_SUBMIT_IB_LIST, .cmdlist = t->base + KT_LIST,
++		.cmdsize = sizeof(struct kgslpt_command_object), .numcmds = ncmds,
++		.synclist = t->base + KT_SYNC, .syncsize = sizeof(struct kgslpt_command_syncpoint),
++		.numsyncs = nsyncs, .context_id = 77,
++	};
++	struct kgslpt_command_syncpoint sp[2] = {
++		{ .priv = t->base + KT_PAY, .size = 4, .type = KGSLPT_SYNCPOINT_FENCE },
++		{ .priv = t->base + KT_PAY + 8, .size = 8, .type = KGSLPT_SYNCPOINT_TIMESTAMP },
++	};
++	u32 ts[2] = { 77, 4000 };
++	u32 i;
++
++	for (i = 0; i < ncmds; i++) {
++		struct kgslpt_command_object o = { .gpuaddr = 0x4000000000ull + i * 4096ull, .size = 4096,
++						   .flags = KGSLPT_CMDLIST_IB, .id = i + 1 };
++
++		if (KT_LIST + (i + 1) * sizeof(o) <= KT_SYNC)
++			memcpy(t->mem + KT_LIST + i * sizeof(o), &o, sizeof(o));
++	}
++	memcpy(t->mem + KT_SYNC, sp, sizeof(sp));
++	memcpy(t->mem + KT_PAY, &fence_fd, sizeof(fence_fd));
++	memcpy(t->mem + KT_PAY + 8, ts, sizeof(ts));
++	memcpy(t->mem, &gc, sizeof(gc));
++}
++
++static void kt_submit(struct kt *t)
++{
++	struct kgslpt_gpu_command gc;
++	bool ok = true;
++	u32 i;
++
++	/* 200 command buffers (more than a page of them), a fence and a timestamp to wait for */
++	kt_reset(t);
++	kt_put_submit(t, 200, 2, 5);
++	ok &= kt_call(t, KGSLPT_IOCTL_GPU_COMMAND, t->base) == 0;
++	ok &= t->host_gc.numcmds == 200 && t->host_cmds_sum == 200 * 201 / 2 && t->host_gc.numsyncs == 2;
++	ok &= t->host_sp[0].type == KGSLPT_SYNCPOINT_FENCE && t->host_pay[0][0] == KT_FD_HOST + 5;
++	ok &= t->host_sp[1].type == KGSLPT_SYNCPOINT_TIMESTAMP && t->host_pay[1][0] == 77 && t->host_pay[1][1] == 4000;
++	ok &= t->fd_kind == KP_FD_SYNC && !t->put_early && kt_clean(t);
++	memcpy(&gc, t->mem, sizeof(gc));	/* the guest's own pointers and counts, and the timestamp */
++	ok &= gc.timestamp == 4711 && gc.cmdlist == t->base + KT_LIST && gc.synclist == t->base + KT_SYNC;
++	ok &= gc.numcmds == 200 && gc.numsyncs == 2 && gc.objlist == 0;
++
++	/* a fence that is over is not the host's business: one sync point less, then none */
++	for (i = 2; i > 0; i--) {
++		kt_reset(t);
++		kt_put_submit(t, 1, i, KT_FD_OVER);
++		ok &= kt_call(t, KGSLPT_IOCTL_GPU_COMMAND, t->base) == 0;
++		ok &= t->host_gc.numsyncs == i - 1 && t->st.sync_drop == 1 && kt_clean(t);
++		ok &= i == 2 ? t->host_sp[0].type == KGSLPT_SYNCPOINT_TIMESTAMP && t->host_pay[0][1] == 4000 :
++			       t->host_gc.synclist == 0;
++		memcpy(&gc, t->mem, sizeof(gc));
++		ok &= gc.numsyncs == i && gc.synclist == t->base + KT_SYNC;
++	}
++
++	/* the timestamp cannot be written back: said once, not submitted again */
++	kt_reset(t);
++	kt_put_submit(t, 1, 1, 5);
++	t->nth_to = 1;
++	ok &= kt_call(t, KGSLPT_IOCTL_GPU_COMMAND, t->base) == -EFAULT;
++	ok &= t->host_calls == 1 && t->st.rollback == 0 && t->st.rollback_fail == 0 && kt_clean(t);
++
++	/* never to the host: no commands, too many, an fd that is not one, a flag of the host's own */
++	kt_reset(t);
++	kt_put_submit(t, 0, 1, 5);
++	ok &= kt_call(t, KGSLPT_IOCTL_GPU_COMMAND, t->base) == -EINVAL;
++	kt_put_submit(t, 1u << 20, 1, 5);
++	ok &= kt_call(t, KGSLPT_IOCTL_GPU_COMMAND, t->base) == -EINVAL;
++	kt_put_submit(t, 1, 1, KT_FD_OVER + 1);
++	ok &= kt_call(t, KGSLPT_IOCTL_GPU_COMMAND, t->base) == -EBADF;
++	kt_put_submit(t, 1, 1, 5);
++	t->mem[1] = 0x04;			/* flags bit 10: SYNC */
++	ok &= kt_call(t, KGSLPT_IOCTL_GPU_COMMAND, t->base) == -EINVAL;
++	ok &= t->host_calls == 0 && t->st.einval == 3 && t->st.fd_err == 1 && kt_clean(t);
++	kt_res(t, "submit", ok, "");
++}
++
++/* the host's fence becomes a guest number, or is closed when the guest cannot be told */
++static void kt_fence(struct kt *t)
++{
++	struct kgslpt_timestamp_event ev = { .type = KGSLPT_TIMESTAMP_EVENT_FENCE, .timestamp = 4711,
++					     .context_id = 77, .priv = t->base + KT_PAY, .len = 4 };
++	bool ok = true;
++	int i, fd;
++
++	for (i = 0; i < 3; i++) {
++		kt_reset(t);
++		memcpy(t->mem, &ev, sizeof(ev));
++		t->nth_to = i;			/* 1: the fd, 2: the struct */
++		ok &= kt_call(t, KGSLPT_IOCTL_TIMESTAMP_EVENT, t->base) == (i ? -EFAULT : 0);
++		ok &= t->host_calls == 1 && t->fd_kind == KP_FD_SYNC && kt_clean(t);
++		ok &= t->commits == (i ? 0 : 1) && t->aborts == (i ? 1 : 0);
++		memcpy(&fd, t->mem + KT_PAY, sizeof(fd));
++		ok &= i == 1 || fd == 30;
++		ok &= !memcmp(t->mem, &ev, sizeof(ev));
++	}
++	kt_reset(t);
++	memcpy(t->mem, &ev, sizeof(ev));
++	t->fail_cmd = KGSLPT_IOCTL_TIMESTAMP_EVENT;
++	ok &= kt_call(t, KGSLPT_IOCTL_TIMESTAMP_EVENT, t->base) == -EIO;
++	ok &= t->commits == 0 && t->aborts == 0 && kt_clean(t);
++	kt_res(t, "fence", ok, "");
++}
++
+ static void kt_hist(struct kt *t)
+ {
+ 	u32 h[KP_HB];
+@@ -534,6 +793,9 @@ static int kgslpt_test_show(struct seq_file *m, void *v)
+ 	kt_getprop(t);
+ 	kt_efault(t);
+ 	kt_rollback(t);
++	kt_import(t);
++	kt_submit(t);
++	kt_fence(t);
+ 	kt_hist(t);
+ 	kt_timing(t);
+ 	pass = t->pass;
+diff --git a/arch/um/drivers/kgslpt_uapi.h b/arch/um/drivers/kgslpt_uapi.h
+index c15e4dd48..b3ea2318f 100644
+--- a/arch/um/drivers/kgslpt_uapi.h
++++ b/arch/um/drivers/kgslpt_uapi.h
+@@ -34,10 +34,12 @@ _Static_assert(sizeof(void *) == 8, "kgslpt: LP64 only");
+  * ones the passthrough keeps out of the guest's reach: IFH_NOP (debug),
+  * SECURE, SPARSE, LPAC. Anything else (undefined bits, the other context
+  * types) is -EINVAL until a rule table level needs it (the refused flags are
+- * counted, so /proc/kgslpt says what a real blob asked for).
++ * counted, so /proc/kgslpt says what a real blob asked for). Type 0 ("any")
++ * is what Turnip leaves in the field.
+  */
+ #define KGSLPT_CTX_TYPE_MASK      0x01F00000u
+ #define KGSLPT_CTX_TYPE_SHIFT     20
++#define KGSLPT_CTX_TYPE_ANY       0u
+ #define KGSLPT_CTX_TYPE_GL        1u
+ #define KGSLPT_CTX_TYPE_VK        5u
+ #define KGSLPT_CTX_FLAGS_OK \
+@@ -50,11 +52,52 @@ _Static_assert(sizeof(void *) == 8, "kgslpt: LP64 only");
+  * GPUMEM_ALLOC_ID.flags: memtype (<= 20), alignment, GPU read/write-only,
+  * cache mode, USE_CPU_MAP, IO-coherent. Not: SECURE (bit 3), the user-memory
+  * type bits (5-7), SPARSE_PHYS / SPARSE_VIRT (29, 30) and undefined bits.
++ *
++ * GPUOBJ_ALLOC.flags is the same word in 64 bits, and none of the upper bits
++ * is let through: VBO and VBO_NO_MAP_ZERO (34, 35) are address space to bind
++ * memory into with GPUMEM_BIND_RANGES, which has no rule, so refusing them
++ * here is how Turnip learns that there is no sparse memory without the phone
++ * ever setting up such an object; FORCE_32BIT and GUARD_PAGE (32, 33) nobody
++ * asks for.
+  */
+ #define KGSLPT_MEM_FLAGS_OK       0x9FFFFF00u
+ #define KGSLPT_MEM_TYPE_SHIFT     8
+ #define KGSLPT_MEM_TYPE_MAX       20u
+-#define KGSLPT_MEM_MAX_SIZE       (256ULL << 20)	/* per object; the per-open totals are in kgslpt_kern.c */
++#define KGSLPT_MEM_MAX_SIZE       (1ULL << 30)	/* per object: the least a Vulkan driver must allow; the totals are in kgslpt_kern.c */
++#define KGSLPT_MEM_FLAG_GPUREADONLY 0x01000000u
++#define KGSLPT_MEM_FLAG_VBO         (1ULL << 34)
++#define KGSLPT_MEM_FLAG_VBO_NO_MAP_ZERO (1ULL << 35)
++#define KGSLPT_METADATA_MAX       64u	/* GPUOBJ_ALLOC: a label for the phone's debug files */
++
++#define KGSLPT_USER_MEM_TYPE_DMABUF 3u	/* GPUOBJ_IMPORT.type */
++
++/* cache maintenance: clean, invalidate, "offset and length count" */
++#define KGSLPT_CACHE_OPS_OK       (0x1u | 0x2u | 0x80000000u)
++
++/*
++ * GPU_COMMAND. Turnip sets SUBMIT_IB_LIST always and PROFILING when it is
++ * traced (the phone's kernel then writes a few time stamps into an object of
++ * the caller's own). Not let through: MARKER and SYNC (a submission without
++ * commands, whose timestamp means something else), CTX_SWITCH, PWR_CONSTRAINT
++ * (the phone's clocks), SPARSE, the RECURRING bits, END_OF_FRAME (a hint
++ * Turnip never gives) and undefined bits.
++ */
++#define KGSLPT_CMDBATCH_SUBMIT_IB_LIST 0x4u
++#define KGSLPT_CMDBATCH_PROFILING      0x10u
++#define KGSLPT_CMDBATCH_FLAGS_OK  (KGSLPT_CMDBATCH_SUBMIT_IB_LIST | KGSLPT_CMDBATCH_PROFILING)
++#define KGSLPT_CMDLIST_IB         0x1u	/* a plain command buffer; not the preamble kinds */
++#define KGSLPT_OBJLIST_MEMOBJ     0x8u
++#define KGSLPT_OBJLIST_PROFILE    0x10u
++#define KGSLPT_SYNCPOINT_TIMESTAMP 0u
++#define KGSLPT_SYNCPOINT_FENCE     1u
++#define KGSLPT_SYNCPOINT_TIMELINE  2u	/* no rule */
++
++#define KGSLPT_TIMESTAMP_EVENT_FENCE 2u
++#define KGSLPT_TIMESTAMP_CONSUMED  1u	/* READTIMESTAMP_CTXTID.type: consumed, retired, queued */
++#define KGSLPT_TIMESTAMP_RETIRED   2u
++#define KGSLPT_TIMESTAMP_QUEUED    3u
++
++#define KGSLPT_PERFCOUNTER_ALWAYSON 0x1Bu	/* the time base; every other group can see other apps' work */
+ 
+ struct kgslpt_device_getproperty {
+ 	kgslpt_u32 type;
+@@ -106,6 +149,136 @@ struct kgslpt_gpuobj_info {
+ 	kgslpt_u32 pad;
+ };
+ 
++struct kgslpt_waittimestamp_ctxtid {
++	kgslpt_u32 context_id;
++	kgslpt_u32 timestamp;
++	kgslpt_u32 timeout;		/* ms; 0 = for ever */
++};
++
++struct kgslpt_readtimestamp_ctxtid {
++	kgslpt_u32 context_id;
++	kgslpt_u32 type;
++	kgslpt_u32 timestamp;		/* output */
++};
++
++struct kgslpt_timestamp_event {
++	kgslpt_u32 type;
++	kgslpt_u32 timestamp;
++	kgslpt_u32 context_id;
++	kgslpt_u32 pad_;
++	kgslpt_u64 priv;		/* void *: where the fence's fd goes */
++	kgslpt_u64 len;
++};
++
++struct kgslpt_gpumem_sync_cache {
++	kgslpt_u64 gpuaddr;
++	kgslpt_u32 id;
++	kgslpt_u32 op;
++	kgslpt_u64 offset;
++	kgslpt_u64 length;
++};
++
++struct kgslpt_gpumem_sync_cache_bulk {
++	kgslpt_u64 id_list;		/* u32 * */
++	kgslpt_u32 count;
++	kgslpt_u32 op;
++	kgslpt_u32 pad[2];
++};
++
++struct kgslpt_perfcounter_get {
++	kgslpt_u32 groupid;
++	kgslpt_u32 countable;
++	kgslpt_u32 offset;		/* output */
++	kgslpt_u32 offset_hi;		/* output */
++	kgslpt_u32 pad;
++};
++
++struct kgslpt_perfcounter_put {
++	kgslpt_u32 groupid;
++	kgslpt_u32 countable;
++	kgslpt_u32 pad[2];
++};
++
++struct kgslpt_gpuobj_alloc {
++	kgslpt_u64 size;
++	kgslpt_u64 flags;
++	kgslpt_u64 va_len;
++	kgslpt_u64 mmapsize;		/* output */
++	kgslpt_u32 id;			/* output */
++	kgslpt_u32 metadata_len;
++	kgslpt_u64 metadata;
++};
++
++struct kgslpt_gpuobj_free {
++	kgslpt_u64 flags;
++	kgslpt_u64 priv;
++	kgslpt_u32 id;
++	kgslpt_u32 type;
++	kgslpt_u32 len;
++	kgslpt_u32 pad_;
++};
++
++struct kgslpt_gpuobj_import {
++	kgslpt_u64 priv;		/* struct kgslpt_fd * for a dma-buf */
++	kgslpt_u64 priv_len;
++	kgslpt_u64 flags;
++	kgslpt_u32 type;
++	kgslpt_u32 id;			/* output */
++};
++
++/* kgsl_gpuobj_import_dma_buf, kgsl_cmd_syncpoint_fence, kgsl_timestamp_event_fence */
++struct kgslpt_fd {
++	int fd;
++};
++
++struct kgslpt_gpuobj_sync_obj {
++	kgslpt_u64 offset;
++	kgslpt_u64 length;
++	kgslpt_u32 id;
++	kgslpt_u32 op;
++};
++
++struct kgslpt_gpuobj_sync {
++	kgslpt_u64 objs;
++	kgslpt_u32 obj_len;
++	kgslpt_u32 count;
++};
++
++struct kgslpt_command_object {
++	kgslpt_u64 offset;
++	kgslpt_u64 gpuaddr;
++	kgslpt_u64 size;
++	kgslpt_u32 flags;
++	kgslpt_u32 id;
++};
++
++struct kgslpt_command_syncpoint {
++	kgslpt_u64 priv;
++	kgslpt_u64 size;
++	kgslpt_u32 type;
++	kgslpt_u32 pad_;
++};
++
++struct kgslpt_syncpoint_timestamp {
++	kgslpt_u32 context_id;
++	kgslpt_u32 timestamp;
++};
++
++struct kgslpt_gpu_command {
++	kgslpt_u64 flags;
++	kgslpt_u64 cmdlist;
++	kgslpt_u32 cmdsize;
++	kgslpt_u32 numcmds;
++	kgslpt_u64 objlist;
++	kgslpt_u32 objsize;
++	kgslpt_u32 numobjs;
++	kgslpt_u64 synclist;
++	kgslpt_u32 syncsize;
++	kgslpt_u32 numsyncs;
++	kgslpt_u32 context_id;
++	kgslpt_u32 timestamp;		/* output */
++};
++
+ #define KGSLPT_IOCTL_GETPROPERTY       KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x02, sizeof(struct kgslpt_device_getproperty))
+ #define KGSLPT_IOCTL_DRAWCTXT_CREATE   KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x13, sizeof(struct kgslpt_drawctxt_create))
+ #define KGSLPT_IOCTL_DRAWCTXT_DESTROY  KGSLPT_IOC(KGSLPT_IOC_W, 0x14, sizeof(struct kgslpt_drawctxt_destroy))
+@@ -113,6 +286,18 @@ struct kgslpt_gpuobj_info {
+ #define KGSLPT_IOCTL_GPUMEM_FREE_ID    KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x35, sizeof(struct kgslpt_gpumem_free_id))
+ #define KGSLPT_IOCTL_GPUMEM_GET_INFO   KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x36, sizeof(struct kgslpt_gpumem_get_info))
+ #define KGSLPT_IOCTL_GPUOBJ_INFO       KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x47, sizeof(struct kgslpt_gpuobj_info))
++#define KGSLPT_IOCTL_WAITTIMESTAMP_CTXTID KGSLPT_IOC(KGSLPT_IOC_W, 0x07, sizeof(struct kgslpt_waittimestamp_ctxtid))
++#define KGSLPT_IOCTL_READTIMESTAMP_CTXTID KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x16, sizeof(struct kgslpt_readtimestamp_ctxtid))
++#define KGSLPT_IOCTL_TIMESTAMP_EVENT   KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x33, sizeof(struct kgslpt_timestamp_event))
++#define KGSLPT_IOCTL_GPUMEM_SYNC_CACHE KGSLPT_IOC(KGSLPT_IOC_W, 0x37, sizeof(struct kgslpt_gpumem_sync_cache))
++#define KGSLPT_IOCTL_PERFCOUNTER_GET   KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x38, sizeof(struct kgslpt_perfcounter_get))
++#define KGSLPT_IOCTL_PERFCOUNTER_PUT   KGSLPT_IOC(KGSLPT_IOC_W, 0x39, sizeof(struct kgslpt_perfcounter_put))
++#define KGSLPT_IOCTL_GPUMEM_SYNC_CACHE_BULK KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x3C, sizeof(struct kgslpt_gpumem_sync_cache_bulk))
++#define KGSLPT_IOCTL_GPUOBJ_ALLOC      KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x45, sizeof(struct kgslpt_gpuobj_alloc))
++#define KGSLPT_IOCTL_GPUOBJ_FREE       KGSLPT_IOC(KGSLPT_IOC_W, 0x46, sizeof(struct kgslpt_gpuobj_free))
++#define KGSLPT_IOCTL_GPUOBJ_IMPORT     KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x48, sizeof(struct kgslpt_gpuobj_import))
++#define KGSLPT_IOCTL_GPUOBJ_SYNC       KGSLPT_IOC(KGSLPT_IOC_W, 0x49, sizeof(struct kgslpt_gpuobj_sync))
++#define KGSLPT_IOCTL_GPU_COMMAND       KGSLPT_IOC(KGSLPT_IOC_W | KGSLPT_IOC_R, 0x4A, sizeof(struct kgslpt_gpu_command))
+ 
+ /* the numbers the phone's kgsl uses (G0A/G0B logs, kgsl_uapi_min.h) */
+ _Static_assert(KGSLPT_IOCTL_GETPROPERTY == 0xc0180902u, "GETPROPERTY");
+@@ -122,6 +307,18 @@ _Static_assert(KGSLPT_IOCTL_GPUMEM_ALLOC_ID == 0xc0300934u, "GPUMEM_ALLOC_ID");
+ _Static_assert(KGSLPT_IOCTL_GPUMEM_FREE_ID == 0xc0080935u, "GPUMEM_FREE_ID");
+ _Static_assert(KGSLPT_IOCTL_GPUMEM_GET_INFO == 0xc0480936u, "GPUMEM_GET_INFO");
+ _Static_assert(KGSLPT_IOCTL_GPUOBJ_INFO == 0xc0300947u, "GPUOBJ_INFO");
++_Static_assert(KGSLPT_IOCTL_WAITTIMESTAMP_CTXTID == 0x400c0907u, "WAITTIMESTAMP_CTXTID");
++_Static_assert(KGSLPT_IOCTL_READTIMESTAMP_CTXTID == 0xc00c0916u, "READTIMESTAMP_CTXTID");
++_Static_assert(KGSLPT_IOCTL_TIMESTAMP_EVENT == 0xc0200933u, "TIMESTAMP_EVENT");
++_Static_assert(KGSLPT_IOCTL_GPUMEM_SYNC_CACHE == 0x40200937u, "GPUMEM_SYNC_CACHE");
++_Static_assert(KGSLPT_IOCTL_PERFCOUNTER_GET == 0xc0140938u, "PERFCOUNTER_GET");
++_Static_assert(KGSLPT_IOCTL_PERFCOUNTER_PUT == 0x40100939u, "PERFCOUNTER_PUT");
++_Static_assert(KGSLPT_IOCTL_GPUMEM_SYNC_CACHE_BULK == 0xc018093cu, "GPUMEM_SYNC_CACHE_BULK");
++_Static_assert(KGSLPT_IOCTL_GPUOBJ_ALLOC == 0xc0300945u, "GPUOBJ_ALLOC");
++_Static_assert(KGSLPT_IOCTL_GPUOBJ_FREE == 0x40200946u, "GPUOBJ_FREE");
++_Static_assert(KGSLPT_IOCTL_GPUOBJ_IMPORT == 0xc0200948u, "GPUOBJ_IMPORT");
++_Static_assert(KGSLPT_IOCTL_GPUOBJ_SYNC == 0x40100949u, "GPUOBJ_SYNC");
++_Static_assert(KGSLPT_IOCTL_GPU_COMMAND == 0xc040094au, "GPU_COMMAND");
+ 
+ _Static_assert((KGSLPT_CTX_FLAGS_OK & KGSLPT_CTX_REFUSED_FLAGS) == 0, "ctx flags overlap");
+ _Static_assert((KGSLPT_CTX_FLAGS_OK & KGSLPT_CTX_TYPE_MASK) == 0, "ctx type is checked apart");
+@@ -148,5 +345,50 @@ _Static_assert(__builtin_offsetof(struct kgslpt_gpumem_get_info, useraddr) == 32
+ _Static_assert(sizeof(struct kgslpt_gpuobj_info) == 48, "gpuobj_info");
+ _Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_info, va_addr) == 32, "gpuobj_info.va_addr");
+ _Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_info, id) == 40, "gpuobj_info.id");
++_Static_assert(sizeof(struct kgslpt_waittimestamp_ctxtid) == 12, "waittimestamp");
++_Static_assert(__builtin_offsetof(struct kgslpt_waittimestamp_ctxtid, timeout) == 8, "waittimestamp.timeout");
++_Static_assert(sizeof(struct kgslpt_readtimestamp_ctxtid) == 12, "readtimestamp");
++_Static_assert(__builtin_offsetof(struct kgslpt_readtimestamp_ctxtid, timestamp) == 8, "readtimestamp.timestamp");
++_Static_assert(sizeof(struct kgslpt_timestamp_event) == 32, "timestamp_event");
++_Static_assert(__builtin_offsetof(struct kgslpt_timestamp_event, priv) == 16, "timestamp_event.priv");
++_Static_assert(__builtin_offsetof(struct kgslpt_timestamp_event, len) == 24, "timestamp_event.len");
++_Static_assert(sizeof(struct kgslpt_gpumem_sync_cache) == 32, "sync_cache");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpumem_sync_cache, op) == 12, "sync_cache.op");
++_Static_assert(sizeof(struct kgslpt_gpumem_sync_cache_bulk) == 24, "sync_cache_bulk");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpumem_sync_cache_bulk, count) == 8, "sync_cache_bulk.count");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpumem_sync_cache_bulk, op) == 12, "sync_cache_bulk.op");
++_Static_assert(sizeof(struct kgslpt_perfcounter_get) == 20, "perfcounter_get");
++_Static_assert(__builtin_offsetof(struct kgslpt_perfcounter_get, offset) == 8, "perfcounter_get.offset");
++_Static_assert(sizeof(struct kgslpt_perfcounter_put) == 16, "perfcounter_put");
++_Static_assert(sizeof(struct kgslpt_gpuobj_alloc) == 48, "gpuobj_alloc");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_alloc, mmapsize) == 24, "gpuobj_alloc.mmapsize");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_alloc, id) == 32, "gpuobj_alloc.id");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_alloc, metadata_len) == 36, "gpuobj_alloc.metadata_len");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_alloc, metadata) == 40, "gpuobj_alloc.metadata");
++_Static_assert(sizeof(struct kgslpt_gpuobj_free) == 32, "gpuobj_free");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_free, id) == 16, "gpuobj_free.id");
++_Static_assert(sizeof(struct kgslpt_gpuobj_import) == 32, "gpuobj_import");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_import, priv_len) == 8, "gpuobj_import.priv_len");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_import, type) == 24, "gpuobj_import.type");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_import, id) == 28, "gpuobj_import.id");
++_Static_assert(sizeof(struct kgslpt_fd) == 4, "fd");
++_Static_assert(sizeof(struct kgslpt_gpuobj_sync_obj) == 24, "gpuobj_sync_obj");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_sync_obj, op) == 20, "gpuobj_sync_obj.op");
++_Static_assert(sizeof(struct kgslpt_gpuobj_sync) == 16, "gpuobj_sync");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_sync, obj_len) == 8, "gpuobj_sync.obj_len");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpuobj_sync, count) == 12, "gpuobj_sync.count");
++_Static_assert(sizeof(struct kgslpt_command_object) == 32, "command_object");
++_Static_assert(__builtin_offsetof(struct kgslpt_command_object, flags) == 24, "command_object.flags");
++_Static_assert(sizeof(struct kgslpt_command_syncpoint) == 24, "command_syncpoint");
++_Static_assert(__builtin_offsetof(struct kgslpt_command_syncpoint, size) == 8, "command_syncpoint.size");
++_Static_assert(__builtin_offsetof(struct kgslpt_command_syncpoint, type) == 16, "command_syncpoint.type");
++_Static_assert(sizeof(struct kgslpt_syncpoint_timestamp) == 8, "syncpoint_timestamp");
++_Static_assert(sizeof(struct kgslpt_gpu_command) == 64, "gpu_command");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpu_command, cmdlist) == 8, "gpu_command.cmdlist");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpu_command, objlist) == 24, "gpu_command.objlist");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpu_command, synclist) == 40, "gpu_command.synclist");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpu_command, numsyncs) == 52, "gpu_command.numsyncs");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpu_command, context_id) == 56, "gpu_command.context_id");
++_Static_assert(__builtin_offsetof(struct kgslpt_gpu_command, timestamp) == 60, "gpu_command.timestamp");
+ 
+ #endif

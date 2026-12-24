@@ -91,10 +91,10 @@ public final class VmEngine {
   private static final int MAX_LOG_CHARS = 300_000;
   private static final int BOOT_HEAD_CHARS = 40_000;
   private static final java.util.regex.Pattern KEY_LINE = java.util.regex.Pattern.compile(
-      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/system/etc/init/hw|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done");
+      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/system/etc/init/hw|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done|VMGPU |图形方式：|vinit: GPU 直通|kgslpt: |vinit: (?:fps|hwc3) |屏幕刷新率：");
   /** 日志页「出错」里列的行 */
   public static final java.util.regex.Pattern ERR_LINE = java.util.regex.Pattern.compile(
-      "Kernel panic|BUG:|Oops|FATAL|InitFatalReboot|received signal|exited with status [1-9]|失败|出错|崩溃|注意：|Segmentation fault|Unable to|cannot |Failed to mount|G2 [a-z0-9_.]+ FAIL");
+      "Kernel panic|BUG:|Oops|FATAL|InitFatalReboot|received signal|exited with status [1-9]|失败|出错|崩溃|注意：|Segmentation fault|Unable to|cannot |Failed to mount|G2 [a-z0-9_.]+ FAIL|VMGPU FAIL");
 
   private static VmEngine inst;
 
@@ -181,6 +181,8 @@ public final class VmEngine {
   });
   /** 虚拟机的横竖屏 */
   public final GuestRotation rotation;
+  /** 虚拟机的屏幕刷新率 */
+  final GuestRefresh refresh;
   /** 剪贴板同步（和「输入文字」借道） */
   public final GuestClip clip;
   /** 剪贴板的手机这一头，界面线程用 */
@@ -293,6 +295,47 @@ public final class VmEngine {
         store.prefs().edit().putString("land." + vm, was).commit();
       }
     }, this::changed);
+    refresh = new GuestRefresh(new GuestRefresh.Guest() {
+      @Override
+      public Object session() {
+        return vm;
+      }
+
+      @Override
+      public String busy() {
+        return guestBusy();
+      }
+
+      @Override
+      public GuestShell.Res run(String script, long timeoutMs) throws IOException {
+        return guest.run(script, timeoutMs);
+      }
+    }, new GuestRefresh.Host() {
+      @Override
+      public long now() {
+        return SystemClock.elapsedRealtime();
+      }
+
+      @Override
+      public void vsync(int hz) {
+        VmGfx.setVsync(hz);
+      }
+
+      @Override
+      public void note(String msg) {
+        VmEngine.this.note(msg);
+      }
+
+      @Override
+      public void next(String vm, int hz) {
+        if (store.prefs().getInt(FPS_NEXT + vm, 0) != hz) store.prefs().edit().putInt(FPS_NEXT + vm, hz).apply();
+      }
+
+      @Override
+      public void changed() {
+        VmEngine.this.changed();
+      }
+    });
     clip = new GuestClip(shareDir(), new GuestClip.Io() {
       @Override
       public Object session() {
@@ -336,6 +379,8 @@ public final class VmEngine {
       clearPlan();
       setRunMode(left.restore);
     }
+    if (gpuKilled()) store.prefs().edit().remove(ACCEL_BOOT).apply();  // 一次只怪一样：先不带直通试，还不行再轮到加速
+    gpuLeft();
     accelKilled();
     perfTable = compareText();
     dlDone = store.image.downloaded();
@@ -619,6 +664,9 @@ public final class VmEngine {
     CohostGuard.Note gn = guardNote();
     String co = (gn != null ? gn.section() : "")
         + (cor != null ? cor.section(LogDigest.MAX_CHARS - 8000 - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0)) : "");
+    String gs = gpuPassSection(c, LogDigest.MAX_CHARS - 9000 - co.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0));
+    if (gs != null) co = gs + co;
+    if (mine && c.id.equals(refreshVm)) co = RefreshRate.digest(refresh.view(vm != null)) + co;
     String gp = gpuSection(LogDigest.GPU_BUDGET);
     String gc = gpuCSection(LogDigest.GPU_C_BUDGET);
     {
@@ -1191,9 +1239,13 @@ public final class VmEngine {
     return null;
   }
 
-  /** 渲染器已经按别的尺寸起了（这个进程里开过另一种分辨率的机）：要重开 App 才能用这台的分辨率 */
+  /**
+   * 渲染器已经按别的尺寸起了（这个进程里开过另一种分辨率的机）：要重开 App 才能用这台的分辨率。
+   * 这台要走 GPU 直通、渲染器却是按兼容图形起的，也一样；反过来不用：直通的渲染器照样能给兼容图形用。
+   */
   public boolean needsRelaunch(VmConfig c) {
     int[] r = c.resolution();
+    if (VmGfx.appliedFeatures() != null && !GpuPass.hasFeature(VmGfx.appliedFeatures()) && gpuWanted(c)) return true;
     return VmGfx.startedWidth != 0 && (VmGfx.startedWidth != r[0] || VmGfx.startedHeight != r[1]);
   }
 
@@ -1258,7 +1310,7 @@ public final class VmEngine {
       vmPid = 0;
       console = null;
       clip.gone();
-      boolean again = restartPending;
+      boolean restart = restartPending;
       restartPending = false;
       shuttingDown = false;
       if (ksuBusy) ksuDone("KSU：虚拟机已停止");
@@ -1281,7 +1333,9 @@ public final class VmEngine {
       else setStatus("意外停止：" + exitReason(lastExit), ERR);
       writeLog(e);
       post(e);
+      gpuRetry = false;
       guardEnded(c, stopping);
+      boolean again = restart || gpuRetry;  // 虚拟机自己说 GPU 直通走不通：原因已经记下，马上用兼容图形再开一次（那次没有直通，不会再走到这）
       appendGfxLog();
       post(deviceLine());
       closeLogFile();
@@ -1321,6 +1375,18 @@ public final class VmEngine {
       startNextVm(c.id);
       return null;
     }
+    startNext = c.id;
+    if (!shuttingDown) shutdown();
+    changed();
+    return null;
+  }
+
+  /**
+   * 改了要重开 App 才生效的东西（图形方式、分辨率）后的重启：正常关机，关好以后重开 App 再开这台。
+   * 普通的重启不换进程，渲染器还是老样子，改的不会生效。返回做不了的原因（null = 已经开始关）。
+   */
+  public String reopen(VmConfig c) {
+    if (vm == null || !isRunning(c)) return "已经关机了";
     startNext = c.id;
     if (!shuttingDown) shutdown();
     changed();
@@ -1370,7 +1436,7 @@ public final class VmEngine {
   /** 渲染方式和已经起来的渲染器不一样（要重开 App） */
   public boolean gfxModeStale() {
     String applied = VmGfx.appliedFeatures();
-    return applied != null && !applied.equals(gfxFeatures(gfxMode));
+    return applied != null && !GpuPass.base(applied).equals(gfxFeatures(gfxMode));
   }
 
   public void setGfxMode(int m) {
@@ -1404,7 +1470,7 @@ public final class VmEngine {
     VmStore.freezeHost();
     int[] res = c.resolution();
     int gw = VmGfx.startedWidth != 0 ? VmGfx.startedWidth : res[0], gh = VmGfx.startedWidth != 0 ? VmGfx.startedHeight : res[1];
-    String gfxSock = VmGfx.ensureStarted(ctx.getCacheDir(), gfxLog, gw, gh, gfxFeatures(gfxMode));
+    String gfxSock = VmGfx.ensureStarted(ctx.getCacheDir(), gfxLog, gw, gh, GpuPass.withFeature(gfxFeatures(gfxMode), gpuWanted(c)));
     if (gw != res[0] || gh != res[1]) post("注意：这台的分辨率 " + res[0] + "×" + res[1] + " 要重开 App 才生效，这次还是 " + gw + "×" + gh);
     {
       int[] hi = VmStore.hostInfo();
@@ -1413,7 +1479,7 @@ public final class VmEngine {
     }
     String applied = VmGfx.appliedFeatures();
     int am = 2;
-    for (int m = 0; m < 3; m++) if (gfxFeatures(m).equals(applied)) am = m;
+    for (int m = 0; m < 3; m++) if (applied != null && gfxFeatures(m).equals(GpuPass.base(applied))) am = m;
     post("渲染器：" + GFX_MODE_DESC[am] + (gfxModeStale() ? "（和开发者选项里选的不一样：要把 App 划掉重开）" : ""));
     post(gfxSock != null ? "图形渲染器已就绪" : "注意：" + VmGfx.error() + "，图形服务会起不来");
     boolean sound = store.prefs().getBoolean("sound", true);
@@ -1432,12 +1498,18 @@ public final class VmEngine {
       int quickReboots = 0;
       while (true) {
         if (net != null) pickProbe();
-        String desc = BootLoader.prepareInitrd(ctx, dir, initrd);
+        final boolean gpu = gpuPrepare(c, gfxSock != null);
+        // 虚拟机里自己点的重启也走到这：换不了渲染器，至少说一声，不然看着像打开了却没用
+        if (GPU_STALE.equals(gpuWhy)) {
+          note(GpuGuard.TAG + "这次没用上，" + gpuWhy);
+          toast("GPU 直通这次没用上：关机，重开 App 以后再开机才生效");
+        }
+        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null);
         if (stopping) return "（重启途中按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
         post(desc);
         long t0 = System.nanoTime();
-        String end = bootKernel(c, kernel, initrd, userdata, gfxSock, net != null ? netSock : null, sndSock, gsiBoot, gw);
+        String end = bootKernel(c, kernel, initrd, userdata, gfxSock, net != null ? netSock : null, sndSock, gsiBoot, gw, gh, gpu);
         if (lastExit != REBOOT_EXIT || stopping) return end;
         writeLog(end);
         post(end);
@@ -1561,13 +1633,108 @@ public final class VmEngine {
     post(msg);
   }
 
-  /** 客户机的 vsync 频率（Hz）：开着机就按这次开机的最终命令行，没开机按「附加内核参数」；没写 androidboot.qemu.vsync= 就是 60 */
+  /** 客户机的 vsync 频率（Hz）：开着机就是它现在真正的（换刷新率会变），没开机按「附加内核参数」；没写 androidboot.qemu.vsync= 就是 60 */
   public int guestVsyncHz() {
-    int b = bootVsync;
-    return vm != null && b > 0 ? b : RunMode.vsyncHz(Arrays.asList(extraArgs().split("\\s+")));
+    return vm != null && refreshVm != null ? refresh.hz() : RunMode.vsyncHz(Arrays.asList(extraArgs().split("\\s+")));
   }
 
-  private volatile int bootVsync;
+  // ---- 屏幕刷新率（docs/refresh-rate.md）：该多少、怎么换在 RefreshRate / GuestRefresh，这里是开机那一头 ----
+
+  /** 打不上 hwc3 补丁的 vendor 镜像（记的是哪个文件、哪个 App 版本）；这种系统的刷新率只能开机时定 */
+  private static final String FPS_NOPATCH = "fpsNoPatch", FPS_NEXT = "fpsNext.", FPS_ARG = "vm.fps.modes=", VSYNC_ARG = "androidboot.qemu.vsync=";
+  /** 最近一次开机的是哪台、多大（refresh 里的状态属于它） */
+  private volatile String refreshVm;
+  private volatile int refreshW, refreshH;
+
+  private String vendorKey() {
+    File f = store.image.part("vendor");
+    return f.length() + ":" + f.lastModified() + ":" + appVersion();
+  }
+
+  private static boolean fpsFixed(List<String> ex) {
+    for (String a : ex) if (a.startsWith(VSYNC_ARG) || a.startsWith(FPS_ARG) && !a.equals(FPS_ARG + "1")) return true;
+    return false;
+  }
+
+  /** 这次开机的刷新率：把模式表给渲染器，命令行里加上要加的 */
+  private void refreshBoot(VmConfig c, List<String> cmd, List<String> ex, boolean gfx, int w, int h) {
+    android.view.Display d = PhoneScreen.main(ctx);
+    float[] rates = PhoneScreen.rates(d);
+    refresh.screen(rates, d == null ? 0 : d.getRefreshRate());
+    int[] table = RefreshRate.table(rates);
+    int how, hz = RefreshRate.BASE;
+    int[] give = table;
+    if (fpsFixed(ex)) {
+      how = RefreshRate.FIXED;
+      hz = RunMode.vsyncHz(ex);
+      give = table = new int[] {hz};
+    } else if (!gfx || !VmGfx.canModes()) {
+      how = RefreshRate.OLD;
+      give = table = new int[] {hz};
+    } else if (vendorKey().equals(store.prefs().getString(FPS_NOPATCH, null))) {
+      how = RefreshRate.REBOOT;
+      hz = RefreshRate.pick(table, c.refresh != 0 ? c.refresh : store.prefs().getInt(FPS_NEXT + c.id, RefreshRate.MAX));
+      give = new int[] {hz};
+      if (hz != RefreshRate.BASE) cmd.add(VSYNC_ARG + hz);
+    } else {
+      how = RefreshRate.LIVE;
+    }
+    if (gfx && VmGfx.canModes() && !VmGfx.setDisplayModes(w, h, give, false)) {
+      note("注意：渲染器不收这张显示模式表（" + w + "×" + h + "，" + RefreshRate.join(give) + "）");
+      if (how != RefreshRate.FIXED) {
+        if (how == RefreshRate.REBOOT) cmd.remove(VSYNC_ARG + hz);
+        how = RefreshRate.OLD;
+        hz = RefreshRate.BASE;
+        table = new int[] {hz};
+      }
+    }
+    if (how == RefreshRate.LIVE && table.length > 1 && !ex.contains(FPS_ARG + "1")) cmd.add(FPS_ARG + "1");
+    refreshW = w;
+    refreshH = h;
+    refreshVm = c.id;
+    refresh.boot(c.id, c.refresh, table, how, hz);
+  }
+
+  /** vinit 的一行：hwc3 的补丁打上了没有 */
+  private void refreshLine(String line) {
+    int at = line.indexOf("vinit: fps patch ");
+    if (at < 0) return;
+    boolean ok = line.startsWith("ok", at + 17);
+    if (!refresh.patched(ok)) return;
+    // 合成服务还没起来：给它一种就好，不然它会看到几种一样快的
+    VmGfx.setDisplayModes(refreshW, refreshH, new int[] {RefreshRate.BASE}, true);
+    store.prefs().edit().putString(FPS_NOPATCH, vendorKey()).apply();
+    note("屏幕刷新率：这个系统的合成服务打不上补丁（" + line.substring(at + 17).trim() + "），不能边开边换；下次开机按选的来");
+  }
+
+  /** 手机屏幕的情况：画面页在前台时跟着报（界面线程） */
+  void phoneScreen(android.view.Display d, boolean front) {
+    if (d != null) refresh.phone(PhoneScreen.rates(d), d.getRefreshRate(), front);
+  }
+
+  /** 换这台的刷新率；开着就马上生效 */
+  public void setRefresh(VmConfig c, int hz) {
+    c.refresh = hz;
+    c.save();
+    if (c.id.equals(refreshVm)) refresh.setting(hz);
+    else changed();
+  }
+
+  RefreshRate.View refreshView(VmConfig c) {
+    if (c.id.equals(refreshVm) && isRunning(c)) return refresh.view(vm != null);
+    RefreshRate r = new RefreshRate();
+    r.setting(c.refresh);
+    android.view.Display d = PhoneScreen.main(ctx);
+    r.phone(PhoneScreen.rates(d), d == null ? 0 : d.getRefreshRate(), false, 0);
+    RefreshRate.View v = new RefreshRate.View();
+    v.setting = c.refresh;
+    v.want = r.want();
+    v.choices = r.choices();
+    if (fpsFixed(Arrays.asList(extraArgs().split("\\s+")))) v.how = RefreshRate.FIXED;
+    else if (vendorKey().equals(store.prefs().getString(FPS_NOPATCH, null))) v.how = RefreshRate.REBOOT;
+    return v;
+  }
+
 
   public String extraArgs() {
     return store.prefs().getString("extraArgs", "").trim();
@@ -1605,7 +1772,7 @@ public final class VmEngine {
   }
 
   private String bootKernel(VmConfig c, File kernel, File initrd, File userdata, String gfxSock, File netSock,
-      String sndSock, boolean gsiBoot, int guestW) throws Exception {
+      String sndSock, boolean gsiBoot, int guestW, int guestH, boolean gpu) throws Exception {
     AndroidImage image = store.image;
     File dir = c.dir;
     phone.stop();  // 虚拟机里重启时也走到这：等这次开完机再重新送
@@ -1689,6 +1856,8 @@ public final class VmEngine {
     RunMode.injectSyncOff(store.prefs().getBoolean(RunMode.SYNC_PREF, true), cmd, ex);
     // 同址加速（开发者选项，默认关）：最后真是 cohost=all 才补。GPU 转发自检那次不带，免得结果说不清是谁的
     List<String> accel = gpuSelftest ? new ArrayList<>() : RunMode.injectAccel(k -> store.prefs().getBoolean(k, false), cmd, ex);
+    refreshBoot(c, cmd, ex, gfxSock != null, guestW, guestH);
+    if (gpu) RunMode.injectKnobs(true, GpuPass.args(vmbufSock().getPath(), c.gpuSkiaVk), cmd, ex);
     RunMode.injectKnobs(store.prefs().getBoolean("verboseBoot", false), RunMode.VERBOSE_LOG_ARGS, cmd, ex);
     // 内核默认把 stub 写进 memfd 再 exec；有的系统（例如更新后的 Android 16）会拒绝 exec memfd，
     // 日志里就是「stub is gone」。stub 的副本随 APK 装在原生库目录，内核直接从文件 exec 它，两边都能走。
@@ -1702,6 +1871,7 @@ public final class VmEngine {
     for (String a : extraArgs().split("\\s+")) if (a.startsWith("cohost_watchdog=")) wdGiven = true;
     if (!wdGiven) cmd.add("cohost_watchdog=30");
     List<String> opt = new ArrayList<>();
+    if (gpu && !gpuDebug().isEmpty()) opt.add(GpuPass.DEBUG_KEY + "=" + gpuDebug());
     if (netSock != null && c.adbForward) opt.add("vm.prop.service.adb.tcp.port=5555");
     if (store.prefs().getBoolean(GuestDefaults.PREF_LOCALE, true)) {
       opt.addAll(GuestDefaults.localeProps(android.content.res.Resources.getSystem().getConfiguration().locale, java.util.TimeZone.getDefault().getID()));
@@ -1711,7 +1881,6 @@ public final class VmEngine {
     // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
     for (String a : extraArgs().split("\\s+"))
       if (!a.isEmpty() && !cmd.contains(a) && !a.equals("stub_exe=memfd")) cmd.add(a);
-    bootVsync = RunMode.vsyncHz(cmd);
     // 模式名按最终命令行算（不是按选项），日志里写的就是实际跑的
     bootModeLabel = RunMode.label(cmd, ex);
     boolean co = RunMode.policy(cmd) != null && !"off".equals(RunMode.policy(cmd));
@@ -1722,6 +1891,14 @@ public final class VmEngine {
     String modeLine = "运行模式：" + bootModeLabel + "，" + Math.max(1, Math.min(c.cpus, VmStore.KERNEL_MAX_CPUS)) + " 核" + (note != null ? note : "");
     writeLog(modeLine);
     post(modeLine);
+    gpuNow = gpu;
+    gpuVm = c.id;
+    String gpuLine = "图形方式：" + (gpu ? "GPU 直通" + (c.gpuSkiaVk ? "，界面用 Vulkan 画" : "") + (gpuDebug().isEmpty() ? "" : "，驱动调试选项 " + gpuDebug())
+        : "兼容图形" + (gpuWhy != null ? "（选了 GPU 直通，但" + gpuWhy + "）" : ""));
+    if (c.gpuPass()) {
+      writeLog(gpuLine);
+      post(gpuLine);
+    }
     if (gpuSelftest) {
       post("GPU 转发自检（G2）：本次开机用同址模式，只跑自检、跑完自动关机，结果在诊断摘要的「G2 自检」；这个开关已自动关掉");
       if (!co) post("注意：GPU 转发自检需要同址模式，本次会得到 SKIP");
@@ -1780,7 +1957,7 @@ public final class VmEngine {
     // 宿主状态记录（前后台、亮灭屏、心跳）+ WakeLock；虚拟机线程结束时在 start() 里 stop
     if (stopping) throw new IOException("按了停止");
     Process p = startNice(pb);
-    guardArm(c, bm, cmd, ex, accel, p);
+    guardArm(c, bm, cmd, ex, accel, p, gpu);
     vm = p;
     vmPid = pidOf(p);
     if (stopping) p.destroy();  // 按停止和进程起来撞在一起：forceStop 那时 vm 还是空的
@@ -1905,17 +2082,26 @@ public final class VmEngine {
   }
 
   /** 内核进程起来了：开始看护这次开机 */
-  private void guardArm(VmConfig c, int mode, List<String> cmd, List<String> ex, List<String> accel, Process p) {
+  private void guardArm(VmConfig c, int mode, List<String> cmd, List<String> ex, List<String> accel, Process p, boolean gpu) {
     boolean test = CohostGuard.testBoot(cmd);
     CohostGuard g = new CohostGuard(!test && mode == 1 && RunMode.policy(ex) == null, test ? new ArrayList<>() : accel);
     guard = g;
     if (!g.accel.isEmpty()) store.prefs().edit().putString(ACCEL_BOOT, CohostGuard.join(g.accel)).apply();
+    GpuGuard gg = gpu && !test ? new GpuGuard() : null;
+    gpuGuard = gg;
+    // 手机可能跟着 GPU 一起重启，apply 的那一点点延迟也不留
+    if (gg != null) store.prefs().edit().putString(GPU_BOOT, c.id).commit();
+    gpuArmedAt = SystemClock.elapsedRealtime();
     ui.postDelayed(() -> {
-      if (vm == p && guard == g && !stopping && !shuttingDown) guardAct(c, g, g.slow());
+      if (vm != p || guard != g || stopping || shuttingDown) return;
+      if (gg != null && (gpuAct(c, gg, gg.slow()) || gg.failed())) return;
+      guardAct(c, g, g.slow());
     }, CohostGuard.SLOW_MS);
   }
 
   private void guardLine(VmConfig c, String line) {
+    GpuGuard gg = gpuGuard;
+    if (gg != null) gpuAct(c, gg, gg.line(line, stopping || shuttingDown || rebootReqAt != 0));
     CohostGuard g = guard;
     if (g != null) guardAct(c, g, g.line(line, stopping || shuttingDown || rebootReqAt != 0));
   }
@@ -1923,8 +2109,20 @@ public final class VmEngine {
   private void guardEnded(VmConfig c, boolean asked) {
     CohostGuard g = guard;
     guard = null;
+    GpuGuard gg = gpuGuard;
+    gpuGuard = null;
+    if (gg != null) {
+      gpuAct(c, gg, gg.ended(asked, STAGES[stage][1]));
+      gpuRetry = gg.retry() && !asked;
+      android.content.SharedPreferences.Editor ed = store.prefs().edit().remove(GPU_BOOT).remove(GPU_RUN);
+      long ms = SystemClock.elapsedRealtime() - gpuArmedAt;
+      if (gg.reached()) ed.remove(GPU_SOFT + c.id);  // 开完了、也好好停了：以前那点疑问不用再提
+      else if (gg.hung(asked, ms)) ed.putString(GPU_SOFT + c.id, new CohostGuard.Note(System.currentTimeMillis(), c.id, GpuGuard.hungText(ms, STAGES[stage][1])).toText());
+      ed.apply();
+    }
     if (g == null) return;
-    guardAct(c, g, g.ended(asked, STAGES[stage][1]));
+    // 直通没成：下次开机已经不带它了，这次就不再算到同址模式和加速头上
+    if (gg == null || !gg.failed()) guardAct(c, g, g.ended(asked, STAGES[stage][1]));
     if (!g.accel.isEmpty()) store.prefs().edit().remove(ACCEL_BOOT).apply();
   }
 
@@ -1941,9 +2139,402 @@ public final class VmEngine {
     if (act == CohostGuard.MODE_FAIL) guardSay(c, CohostGuard.failText(c.name, g.why(), now));
   }
 
+  // ---- GPU 直通（GpuPass / GpuGuard，android/docs/gpu-turnip.md）：每台自己选；没成就记下原因，之后自动用兼容图形，直到用户点「再试一次」 ----
+
+  private static final String GPU_FAIL = "gpuFail.", GPU_BOOT = "gpuBooting";
+  /** 直通开到桌面以后一直留着（「编号 时刻」），虚拟机停了才删：App 起来时还在 = 开着直通时 App 没了 */
+  private static final String GPU_RUN = "gpuRunning";
+  /** 说不准是不是直通的错：只提一句，不改下次怎么开 */
+  private static final String GPU_SOFT = "gpuSoft.";
+  private static final String GPU_STALE = "渲染器是按兼容图形起的，要重开 App";
+  private volatile GpuGuard gpuGuard;
+  private volatile long gpuArmedAt;
+  /** 上次开着直通时 App 没了的那台：这次打开 App 不自动开它（用掉就清） */
+  private volatile String gpuHold;
+  /** 这次直通开机，hwc3 的栅栏补丁没打上的原因；打上了、不是直通是 null */
+  private volatile String gpuFence;
+  /** 这次开机走没走直通、是哪台；选了却没走是为什么 */
+  private volatile boolean gpuNow, gpuRetry;
+  private volatile String gpuVm, gpuWhy;
+
+  private File nativeLib(String name) {
+    return new File(ctx.getApplicationInfo().nativeLibraryDir, name);
+  }
+
+  private File vmbufSock() {
+    return new File(ctx.getCacheDir(), "vmbuf.sock");
+  }
+
+  /** 驱动的调试选项（开发者选项，对所有虚拟机）；没设是空串 */
+  String gpuDebug() {
+    String s = GpuPass.debug(store.prefs().getString(GpuPass.DEBUG_PREF, ""));
+    return s == null ? "" : s;
+  }
+
+  void setGpuDebug(String s) {
+    store.prefs().edit().putString(GpuPass.DEBUG_PREF, s).apply();
+    changed();
+  }
+
+  /** 这台上次直通没成的原因和时间；没有是 null */
+  CohostGuard.Note gpuFailure(VmConfig c) {
+    return CohostGuard.Note.parse(store.prefs().getString(GPU_FAIL + c.id, null));
+  }
+
+  /** 说不准是不是直通的错的那种记录；没有是 null */
+  CohostGuard.Note gpuSoft(VmConfig c) {
+    return CohostGuard.Note.parse(store.prefs().getString(GPU_SOFT + c.id, null));
+  }
+
+  void gpuSoftClear(VmConfig c) {
+    store.prefs().edit().remove(GPU_SOFT + c.id).apply();
+    changed();
+  }
+
+  /** 打开 App 时这台先别自动开（上次开着直通时 App 没了，手机可能跟着重启过）。只拦一次 */
+  boolean takeGpuHold(VmConfig c) {
+    if (!c.id.equals(gpuHold)) return false;
+    gpuHold = null;
+    return c.gpuPass();
+  }
+
+  /** hwc3 的栅栏补丁没打上的原因（正在跑的这台）；没事是 null */
+  String gpuFence(VmConfig c) {
+    return gpuPassNow(c) ? gpuFence : null;
+  }
+
+  /** vinit 说栅栏补丁打没打上（vinit.c 的 hwc_patch）。没打上照样能开机，但图形服务自己合成的画面可能闪、缺块 */
+  private void gpuFenceLine(String line) {
+    String tag = "vinit: hwc3 fence patch skipped ";
+    int at = line.indexOf(tag);
+    if (at < 0 || gpuFence != null) return;
+    gpuFence = GpuPass.clean(line.substring(at + tag.length()));
+    note(GpuGuard.TAG + "这个系统的合成服务打不上补丁" + gpuFence + "，画面可能闪或缺块");
+  }
+
+  /** 清掉「上次没成」，下次开机再试直通 */
+  void gpuTryAgain(VmConfig c) {
+    store.prefs().edit().remove(GPU_FAIL + c.id).remove(GPU_SOFT + c.id).apply();
+    changed();
+  }
+
+  void setGpuMode(VmConfig c, String mode) {
+    c.gpuMode = GpuPass.mode(mode);
+    c.save();
+    gpuTryAgain(c);  // 重新打开就是想再试；编号给过别的虚拟机的话，那台的记录也在这里清掉
+  }
+
+  /** 选了直通、下次开机却会用兼容图形的原因；没选直通、或者会走直通，返回 null */
+  String gpuBlockedWhy(VmConfig c) {
+    return gpuBlockedWhy(c, runMode());
+  }
+
+  private String gpuBlockedWhy(VmConfig c, int mode) {
+    if (!c.gpuPass()) return null;
+    CohostGuard.Note n = gpuFailure(c);
+    List<String> ex = Arrays.asList(extraArgs().split("\\s+"));
+    // 同址模式连着没开完机，这次要先用一次安全模式（takeSafeOnce）
+    boolean safe = RunMode.policy(ex) == null && CohostGuard.safeNow(store.prefs().getInt(FAILS_KEY + c.id, 0));
+    return GpuPass.blocked(!safe && RunMode.wantsCohostAll(mode, ex), nativeLib(GpuPass.DRIVER).isFile(), n != null ? n.text : null);
+  }
+
+  private boolean gpuWanted(VmConfig c) {
+    return c.gpuPass() && gpuBlockedWhy(c) == null;
+  }
+
+  /** 正在跑的这台是不是 GPU 直通 */
+  public boolean gpuPassNow(VmConfig c) {
+    return gpuNow && c != null && c.id.equals(gpuVm) && isRunning(c);
+  }
+
+  /** 开机前定下这次走不走直通，顺便把渲染器那头的缓冲服务起好。走不了时原因在 gpuWhy */
+  private boolean gpuPrepare(VmConfig c, boolean renderer) {
+    gpuWhy = null;
+    gpuFence = null;
+    if (!c.gpuPass() || store.prefs().getBoolean("gpuSelftest", false)) return false;
+    gpuWhy = gpuBlockedWhy(c, bootMode);
+    if (gpuWhy == null && !renderer) gpuWhy = "渲染器没起来";
+    if (gpuWhy == null && !GpuPass.hasFeature(VmGfx.appliedFeatures())) gpuWhy = GPU_STALE;
+    if (gpuWhy == null) {
+      int r = VmGfx.vmbufListen(vmbufSock().getPath());
+      if (r != 0) gpuWhy = r == VmGfx.VMBUF_OLD_LIB ? "这个安装包里的渲染器太旧" : "渲染器的缓冲服务没起来（" + r + "）";
+    }
+    return gpuWhy == null;
+  }
+
+  /** 看护说这次直通没成：记下来，告诉用户。做了返回 true */
+  private boolean gpuAct(VmConfig c, GpuGuard g, int act) {
+    if (act != GpuGuard.FAIL) return false;
+    gpuFail(c.id, g.why());
+    String t = GpuGuard.failText(c.name, g.why(), g.retry());
+    note(GpuGuard.TAG + t);
+    toast(t);
+    changed();
+    return true;
+  }
+
+  private void gpuFail(String id, String why) {
+    store.prefs().edit().putString(GPU_FAIL + id, new CohostGuard.Note(System.currentTimeMillis(), id, why).toText()).remove(GPU_BOOT).commit();
+  }
+
+  /** App 刚起来：上次直通开机还没开完整个 App 就没了，多半是手机跟着重启了 */
+  private boolean gpuKilled() {
+    String id = store.prefs().getString(GPU_BOOT, null);
+    if (id == null) return false;
+    gpuFail(id, GpuGuard.killedText());
+    return true;
+  }
+
+  /** App 刚起来：上次直通已经开到桌面，开着的时候 App 没了。不一定怪它（手机杀后台也这样），只记一句，这次不自动开 */
+  private void gpuLeft() {
+    String s = store.prefs().getString(GPU_RUN, null);
+    if (s == null) return;
+    String[] p = s.split(" ");
+    long t = 0;
+    try {
+      t = Long.parseLong(p[p.length - 1]);
+    } catch (NumberFormatException ignored) {
+    }
+    long now = System.currentTimeMillis();
+    boolean reboot = t > 0 && now - SystemClock.elapsedRealtime() > t;  // 手机是在那之后才开的机
+    store.prefs().edit().remove(GPU_RUN).putString(GPU_SOFT + p[0], new CohostGuard.Note(now, p[0], GpuGuard.leftText(reboot)).toText()).commit();
+    gpuHold = p[0];
+  }
+
+  private String gpuLiveText;
+  private long gpuLiveAt;
+  private Process gpuLiveOwner;
+
+  /** 正在跑的直通虚拟机：图形服务用的驱动、漏帧、内核和渲染器的计数。半分钟内问过就用那次的；虚拟机正忙就不打扰 */
+  private String gpuLive(VmConfig c) {
+    if (!gpuPassNow(c)) return "";
+    Process p = vm;
+    synchronized (this) {
+      if (gpuLiveText != null && gpuLiveOwner == p && SystemClock.elapsedRealtime() - gpuLiveAt < 30_000) return gpuLiveText;
+    }
+    String busy = guestBusy(), out;
+    if (busy != null) return GpuPass.live("（没问虚拟机：" + busy + "）", VmGfx.vmbufStats(), GpuPass.LIVE_BUDGET);
+    try {
+      out = guest.run(GpuPass.LIVE_SCRIPT, 10_000).outText();
+    } catch (IOException e) {
+      out = "（问不到虚拟机：" + e.getMessage() + "）";
+    }
+    String t = GpuPass.live(out, VmGfx.vmbufStats(), GpuPass.LIVE_BUDGET);
+    synchronized (this) {
+      gpuLiveText = t;
+      gpuLiveAt = SystemClock.elapsedRealtime();
+      gpuLiveOwner = p;
+    }
+    return t;
+  }
+
+  /** 诊断摘要的「GPU 直通」一节：选了什么、这次走没走、没成的原因、现场、最近一次测试。和直通没关系就是 null */
+  String gpuPassSection(VmConfig c, int budget) {
+    if (c == null) return null;
+    CohostGuard.Note n = gpuFailure(c), soft = gpuSoft(c);
+    GpuCheck.Report r = gpuCheckReport(c);
+    boolean booted = c.id.equals(gpuVm);
+    if (!c.gpuPass() && n == null && soft == null && r == null && !(booted && gpuNow)) return null;
+    StringBuilder b = new StringBuilder(GpuPass.SECTION + "\n设置：" + (c.gpuPass() ? "GPU 直通" + (c.gpuSkiaVk ? "，界面用 Vulkan 画" : "") : "兼容图形"));
+    if (booted) b.append("；最近一次开机：").append(gpuNow ? "GPU 直通" : "兼容图形" + (gpuWhy != null ? "（" + gpuWhy + "）" : ""));
+    b.append('\n');
+    if (!gpuDebug().isEmpty()) b.append("驱动调试选项：").append(gpuDebug()).append('\n');
+    if (n != null) b.append("上次没成（").append(stamp(n.time)).append("）：").append(n.text).append('\n');
+    if (soft != null) b.append("没算失败的（").append(stamp(soft.time)).append("）：").append(soft.text).append('\n');
+    if (booted && gpuNow && gpuFence != null) b.append("hwc3 的栅栏补丁没打上").append(gpuFence).append("：画面可能闪、缺块\n");
+    b.append(gpuLive(c));
+    if (r != null) b.append(r.section(budget - b.length()));
+    return b.toString();
+  }
+
+  // ---- GPU 直通测试（GpuCheck）：和同址逐项测试一样，单独起进程，占着 job ----
+
+  volatile boolean gpuCheckBusy;
+  /** 正在做哪一步（给界面） */
+  volatile int gpuCheckPart;
+  volatile int gpuCheckSeq;
+
+  /** 现在不能做 GPU 直通测试的原因；null = 可以 */
+  public String cannotGpuCheck(VmConfig c) {
+    if (!nativeLib(GpuPass.DRIVER).isFile() || !nativeLib(GpuPass.HELLO).isFile()) return GpuPass.NO_DRIVER;
+    return cannotCohostCheck(c);
+  }
+
+  /** 这台上次的结果；没测过返回 null。要读文件，别在界面线程的重组里反复调 */
+  static GpuCheck.Report gpuCheckReport(VmConfig c) {
+    GpuCheck.Report r = GpuCheck.Report.load(new File(c.logs(), GpuCheck.FILE));
+    VmEngine e;
+    synchronized (VmEngine.class) {
+      e = inst;
+    }
+    if (r == null) return null;
+    r.old = e != null && e.testOld(r.app, r.time);
+    return r.settled(e != null && e.gpuCheckBusy);
+  }
+
+  /** 每一步的完整输出存在这（下一次测试覆盖） */
+  static File gpuCheckLog(VmConfig c, int part) {
+    return new File(c.logs(), part == GpuCheck.PHONE ? "gpucheck-phone.log" : "gpucheck-vm.log");
+  }
+
+  private File gpuCheckGfxLog() {
+    return new File(ctx.getFilesDir(), "gpucheck-gfx.log");
+  }
+
+  /** 开始；没开始返回 false，已经弹过提示 */
+  public boolean gpuCheckRun(VmConfig c) {
+    String why = cannotGpuCheck(c);
+    if (why != null) {
+      toast(why);
+      return false;
+    }
+    synchronized (this) {
+      if (gpuCheckBusy) return false;
+      gpuCheckBusy = true;
+      gpuCheckSeq = 0;
+      gpuCheckPart = GpuCheck.PHONE;
+    }
+    File rd = new File(ctx.getFilesDir(), "gpucheck-ramdisk.img");
+    int cpus = Math.max(1, Math.min(c.cpus, VmStore.KERNEL_MAX_CPUS));
+    long mem = store.memMb(c);
+    boolean started = runJob(GpuCheck.TITLE, true, () -> {
+      GpuCheck.Report r;
+      try {
+        for (int i = GpuCheck.PHONE; i <= GpuCheck.VM; i++) gpuCheckLog(c, i).delete();
+        r = new GpuCheck(gpuCheckHost(c, rd, cpus, mem)).run(new GpuCheck.Report(System.currentTimeMillis(), appVersion(), cpus + " 核 " + mem + " MB"));
+      } finally {
+        rd.delete();
+        VmGfx.vmbufStop();
+        VmGfx.logTo(new File(ctx.getFilesDir(), "vmgfx.log"));  // 渲染器线程还活着时开机不会再设一次
+        gpuCheckBusy = false;
+      }
+      if (r.end.equals(CohostCheck.Report.CANCEL)) throw new GuestShell.Cancelled();
+      String s = r.summary() + (r.passed() ? "" : "。" + GpuCheck.DONT);
+      toast(GpuCheck.TITLE + "做完了：" + s);
+      VmService.notifyDone(ctx, GpuCheck.TITLE + "做完了", s);
+    }, null, null);
+    if (!started) gpuCheckBusy = false;
+    return started;
+  }
+
+  private GpuCheck.Host gpuCheckHost(VmConfig c, File rd, int cpus, long mem) {
+    return new GpuCheck.Host() {
+      private Writer out;
+      private int outPart = -1;
+      private long left;
+
+      @Override
+      public Process start(int part) throws IOException {
+        open(part);
+        List<String> cmd;
+        if (part == GpuCheck.PHONE) {
+          // 在 App 自己的数据区里不能执行程序，原生库目录可以：所以它叫 lib*.so
+          cmd = Arrays.asList(nativeLib(GpuPass.HELLO).getPath(), nativeLib(GpuPass.DRIVER).getPath());
+        } else {
+          // 要在 vmbufListen 之前：渲染器这次可能还没起过，它的日志没人开，缓冲分不出来的原因就丢了。另写一份，不动上次开机的
+          File gl = gpuCheckGfxLog();
+          gl.delete();
+          VmGfx.logTo(gl);
+          int r = VmGfx.vmbufListen(vmbufSock().getPath());
+          if (r != 0) line(part, "渲染器的缓冲服务没起来（" + r + "），画面缓冲那几项会没过");
+          BootLoader.prepareInitrd(ctx, c.dir, rd, nativeLib(GpuPass.DRIVER), nativeLib(GpuPass.HELLO));
+          SystemImport gsi = store.gsiOf(c);
+          cmd = checkCmd(rd, cpus, mem);
+          cmd.addAll(GpuCheck.vmArgs((gsi != null ? gsi.system() : store.image.part("system")).getPath(), store.image.part("vendor").getPath(),
+              r == 0 ? vmbufSock().getPath() : null, gpuDebug()));
+        }
+        line(part, "启动：" + TextUtils.join(" ", cmd));
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectErrorStream(true);
+        pb.environment().put("TMPDIR", ctx.getCacheDir().getPath());
+        if (part == GpuCheck.PHONE && !gpuDebug().isEmpty()) pb.environment().put("TU_DEBUG", gpuDebug());
+        return part == GpuCheck.PHONE ? pb.start() : startNice(pb);
+      }
+
+      private synchronized void open(int part) {
+        close();
+        outPart = part;
+        left = 2 << 20;
+        try {
+          out = new OutputStreamWriter(new FileOutputStream(gpuCheckLog(c, part)), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+          out = null;  // 存不了完整日志不耽误测
+        }
+      }
+
+      private void close() {
+        try {
+          if (out != null) out.close();
+        } catch (IOException ignored) {
+        }
+        out = null;
+      }
+
+      @Override
+      public void kill(Process p, boolean hard) {
+        killCheck(p, hard);
+      }
+
+      @Override
+      public void progress(int part) throws IOException {
+        gpuCheckPart = part;
+        jobStep(part, GpuCheck.NAME.length);
+      }
+
+      @Override
+      public void save(GpuCheck.Report r) {
+        try {
+          r.save(new File(c.logs(), GpuCheck.FILE));
+        } catch (IOException ignored) {
+        }
+        gpuCheckSeq++;
+        if (!r.end.equals(CohostCheck.Report.RUN)) synchronized (this) {
+          close();
+        }
+        changed();
+      }
+
+      @Override
+      public synchronized void line(int part, String line) {
+        if (out == null || part != outPart || left <= 0) return;
+        left -= line.length() + 1;
+        try {
+          out.write(line);
+          out.write('\n');
+          out.flush();
+        } catch (IOException ignored) {
+        }
+      }
+
+      @Override
+      public String stats() {
+        return VmGfx.vmbufStats();
+      }
+
+      @Override
+      public List<String> gfxLog() {
+        List<String> l = new ArrayList<>();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(gpuCheckGfxLog()), StandardCharsets.UTF_8))) {
+          String s;
+          while (l.size() < 5000 && (s = r.readLine()) != null) l.add(s);
+        } catch (IOException ignored) {
+          // 渲染器没说过话就没有这个文件
+        }
+        return l;
+      }
+
+      @Override
+      public long now() {
+        return SystemClock.elapsedRealtime();
+      }
+    };
+  }
+
   private void checkStage(VmConfig c, String line, double sec) {
     guardLine(c, line);
     ksuSafe.line(line);
+    refreshLine(line);
+    if (gpuNow) gpuFenceLine(line);
     if (!ksuGreeted && line.contains("KernelSU: welcome to KernelSU version")) {
       ksuGreeted = true;
       ksuLoaded = true;
@@ -1988,6 +2579,11 @@ public final class VmEngine {
         if (i == DONE) {
           bootedAfter = (int) sec;
           bootDoneAt = SystemClock.elapsedRealtime();
+          GpuGuard gg = gpuGuard;
+          if (gg != null) {
+            gg.booted();
+            store.prefs().edit().remove(GPU_BOOT).putString(GPU_RUN, c.id + " " + System.currentTimeMillis()).commit();
+          }
           CohostGuard g = guard;
           if (g != null) {
             guardAct(c, g, g.booted());
@@ -2000,6 +2596,7 @@ public final class VmEngine {
           rotation.onBooted(c.id);
           ksuSafe.booted();
           phone.booted();
+          refresh.booted();
           if (c.clipSync) clip.start();
           // 通知在这里发，不靠界面：App 从最近任务划掉以后界面监听就没了
           VmService.update(ctx);
@@ -2445,9 +3042,13 @@ public final class VmEngine {
 
   /** 测完以后装过别的版本，或者同一个版本重装过：里面的内核可能换了 */
   private boolean cohostOld(CohostCheck.Report r) {
+    return testOld(r.app, r.time);
+  }
+
+  private boolean testOld(String app, long time) {
     try {
       android.content.pm.PackageInfo p = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
-      return !r.app.equals(p.versionName) || r.time < p.lastUpdateTime;
+      return !app.equals(p.versionName) || time < p.lastUpdateTime;
     } catch (Exception e) {
       return false;
     }
@@ -2499,14 +3100,25 @@ public final class VmEngine {
 
   /** 公共参数和正式开机一样，只是没有磁盘、画面、网络、声音；也不带用户写的附加内核参数，免得比出来的不是这一项 */
   private List<String> cohostCheckCmd(CohostCheck.Step s, File rd, int cpus, long mem) {
+    List<String> cmd = checkCmd(rd, cpus, mem);
+    cmd.addAll(s.cmdline());
+    return cmd;
+  }
+
+  private List<String> checkCmd(File rd, int cpus, long mem) {
     String lib = ctx.getApplicationInfo().nativeLibraryDir;
     List<String> cmd = new ArrayList<>(Arrays.asList(
         new File(lib, "libumlandroid.so").getPath(), "mem=" + mem + "M", "ncpus=" + cpus, "initrd=" + rd.getPath(), "reboot_exit",
         "printk.devkmsg=on", "con=null", "con0=fd:0,fd:1", "seccomp=on", "cohost_watchdog=30"));
     File stub = new File(lib, "libstubexe.so");
     if (stub.isFile() && !Arrays.asList(extraArgs().split("\\s+")).contains("stub_exe=memfd")) cmd.add("stub_exe=" + stub.getPath());
-    cmd.addAll(s.cmdline());
     return cmd;
+  }
+
+  private void killCheck(Process p, boolean hard) {
+    if (!hard) p.destroy();
+    else if (Build.VERSION.SDK_INT >= 26) p.destroyForcibly();
+    else if (pidOf(p) > 0) android.os.Process.killProcess(pidOf(p));
   }
 
   private CohostCheck.Host cohostHost(VmConfig c, File rd, int cpus, long mem) {
@@ -2541,9 +3153,7 @@ public final class VmEngine {
 
       @Override
       public void kill(Process p, boolean hard) {
-        if (!hard) p.destroy();
-        else if (Build.VERSION.SDK_INT >= 26) p.destroyForcibly();
-        else if (pidOf(p) > 0) android.os.Process.killProcess(pidOf(p));
+        killCheck(p, hard);
       }
 
       @Override
@@ -2668,6 +3278,11 @@ public final class VmEngine {
       @Override
       public VmSound.Stats sound() {
         return VmSound.current();
+      }
+
+      @Override
+      public Object[] refresh() throws IOException {
+        return refresh.test();
       }
 
       @Override
@@ -2822,7 +3437,7 @@ public final class VmEngine {
     stopping = true;
     setStatus("正在关机……", WORK);
     VmService.update(ctx);  // 通知上也写成正在关机
-    send(smoothInterrupt() + rotation.beforePowerOff() + "su 0 reboot -p");
+    send(smoothInterrupt() + rotation.beforePowerOff() + refresh.beforePowerOff() + "su 0 reboot -p");
     Process p = vm;
     ui.postDelayed(() -> {
       if (vm != null && vm == p) {
@@ -2848,7 +3463,7 @@ public final class VmEngine {
       remodeOnReboot = true;  // 重启也重新读「运行模式」选项（和附加内核参数一样），不只是两种模式对比那一次
       rebootReqAt = SystemClock.elapsedRealtime();
       stopCheck();
-      send(smoothInterrupt() + rotation.beforePowerOff() + "su 0 reboot");
+      send(smoothInterrupt() + rotation.beforePowerOff() + refresh.beforePowerOff() + "su 0 reboot");
       // 控制台卡住或安卓不响应：和关机一样有个兜底，停掉再开（正常重启时循环接手后会把 rebootReqAt 清 0、vm 也换了）
       Process p = vm;
       long at = rebootReqAt;

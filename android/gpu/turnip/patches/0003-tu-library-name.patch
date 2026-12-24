@@ -1,0 +1,27 @@
+tu: call the library libvulkan_vm.so
+
+Own file name and SONAME, so that the linker never takes it for another
+Turnip or for the driver of the vendor in the same process.
+
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -199,8 +199,9 @@
+   tu_cpp_args += cpp.get_supported_arguments(['-Wno-misleading-indentation'])
+ endif
+ 
++# Named after what it is for: it is shipped next to the vendor's driver.
+ libvulkan_freedreno = shared_library(
+-  'vulkan_freedreno',
++  'vulkan_vm',
+   [libtu_files, tu_drirc, tu_entrypoints, tu_tracepoints, freedreno_xml_header_files, sha1_h, u_format_pack_h, bvh_spv],
+   include_directories : libtu_includes,
+   link_with : [
+@@ -244,7 +245,7 @@
+   )
+ endif
+ 
+-icd_file_name = libname_prefix + 'vulkan_freedreno.' + libname_suffix
++icd_file_name = libname_prefix + 'vulkan_vm.' + libname_suffix
+ 
+ freedreno_icd = custom_target(
+   'freedreno_icd',

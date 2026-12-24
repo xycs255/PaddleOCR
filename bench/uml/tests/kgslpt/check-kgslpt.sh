@@ -1,17 +1,17 @@
 #!/bin/bash
-# check-kgslpt.sh - host unit tests of the kgsl passthrough engine (patch 0070), cloud only:
-# compiles the engine sources taken from the patch (the only copy there is) and runs
+# check-kgslpt.sh - host unit tests of the kgsl passthrough engine, cloud only: compiles the
+# engine sources taken from the kernel patches (every one that touches them, in order) and runs
 # kgslpt_marshal_test.c under ASan/UBSan (gcc and clang) and TSan. Never boots anything,
 # never touches a device.
 #
 # usage: bash bench/uml/tests/kgslpt/check-kgslpt.sh [outdir]      (default: a mktemp -d)
 # env:   KGSLPT_FUZZ_ITERS (default 2000000)   KGSLPT_CONC_CALLS (default 100000)
 #        SKIP_CLANG=1 / SKIP_TSAN=1 to leave those out
+#        KGSLPT_SRC=<kernel tree>  take the sources from there: work that is not a patch yet
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../../../.." && pwd)"
 OUT="${1:-$(mktemp -d)}"
-PATCH="$(ls "$REPO"/bench/uml/patches/0070-*.patch | head -n1)"
 mkdir -p "$OUT"
 T="$(mktemp -d "$OUT/src.XXXXXX")"
 FAILED=0
@@ -19,14 +19,25 @@ fail() { echo "FAIL: $*" >&2; FAILED=1; }
 ok() { echo "ok: $*"; }
 echo "out dir: $OUT"
 
-# 1) the engine as it is in the patch
-(cd "$T" && git apply --include='arch/um/drivers/kgslpt_marshal.*' \
-	--include='arch/um/drivers/kgslpt_rules.c' --include='arch/um/drivers/kgslpt_uapi.h' "$PATCH")
+# 1) the engine as the patches leave it, or as it is in a work tree
 D="$T/arch/um/drivers"
-for f in kgslpt_marshal.c kgslpt_marshal.h kgslpt_rules.c kgslpt_uapi.h; do
-	[ -s "$D/$f" ] || { echo "FAIL: $f missing from $PATCH" >&2; exit 1; }
+FILES=(kgslpt_marshal.c kgslpt_marshal.h kgslpt_rules.c kgslpt_uapi.h kgslpt_test.c)
+if [ -n "${KGSLPT_SRC:-}" ]; then
+	mkdir -p "$D"
+	for f in "${FILES[@]}"; do cp "$KGSLPT_SRC/arch/um/drivers/$f" "$D/$f"; done
+	FROM="$KGSLPT_SRC"
+else
+	INC=(); PAT=()
+	for f in "${FILES[@]}"; do INC+=("--include=arch/um/drivers/$f"); PAT+=(-e "^+++ b/arch/um/drivers/$f\$"); done
+	mapfile -t PATCHES < <(grep -l "${PAT[@]}" "$REPO"/bench/uml/patches/*.patch)
+	git -C "$T" init -q	# or git apply looks for the paths in a repository around $T
+	for p in "${PATCHES[@]}"; do (cd "$T" && git apply "${INC[@]}" "$p"); done
+	FROM="${#PATCHES[@]} patches, the last is $(basename "${PATCHES[-1]}")"
+fi
+for f in "${FILES[@]}"; do
+	[ -s "$D/$f" ] || { echo "FAIL: no $f in $FROM" >&2; exit 1; }
 done
-ok "engine sources taken from $(basename "$PATCH")"
+ok "engine sources taken from $FROM"
 
 # 2) no dependency on any header: -nostdinc -ffreestanding, with the kernel's frame limit
 CCS=(gcc)
@@ -79,9 +90,7 @@ if [ -z "${SKIP_TSAN:-}" ]; then
 	done
 fi
 
-# 4) the in-kernel selftest (patch 0072: /proc/kgslpt-test) on the host, through stand-ins for the kernel APIs
-git -C "$T" init -q 2>/dev/null || true
-(cd "$T" && git apply --include='arch/um/drivers/kgslpt_test.c' "$(ls "$REPO"/bench/uml/patches/0072-*.patch | head -n1)")
+# 4) the in-kernel selftest (/proc/kgslpt-test) on the host, through stand-ins for the kernel APIs
 SHIM="$T/shim"; mkdir -p "$SHIM/linux"
 for h in errno init kernel ktime math64 mm proc_fs sched seq_file slab stdarg string; do : > "$SHIM/linux/$h.h"; done
 : > "$SHIM/os.h"
@@ -90,7 +99,7 @@ for cc in "${CCS[@]}"; do
 	can_san "$cc" address,undefined && san=(-fsanitize=address,undefined -fno-sanitize-recover=all)
 	"$cc" -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-format-zero-length -g -O1 "${san[@]}" -idirafter "$SHIM" -I"$D" \
 		-o "$OUT/ktest-$cc" "$HERE/kgslpt_test_host.c" "$D/kgslpt_marshal.c" "$D/kgslpt_rules.c"
-	"$OUT/ktest-$cc" > "$OUT/ktest-$cc.txt"
+	"$OUT/ktest-$cc" > "$OUT/ktest-$cc.txt" || { cat "$OUT/ktest-$cc.txt"; echo "FAIL: $cc: kgslpt_test.c" >&2; exit 1; }
 	tail -n 1 "$OUT/ktest-$cc.txt" | sed "s/^/[$cc] /"
 	ok "$cc: kgslpt_test.c steps all PASS on the host${san:+ (ASan + UBSan)}"
 done

@@ -422,6 +422,9 @@ public final class VmStore {
     t.adbForward = src.adbForward;
     t.autoEnter = src.autoEnter;
     t.clipSync = src.clipSync;
+    t.refresh = src.refresh;
+    t.gpuMode = src.gpuMode;
+    t.gpuSkiaVk = src.gpuSkiaVk;
     try {
       File ib = BootLoader.initBoot(src.dir);
       if (ib.exists()) SparseFiles.copy(ib, BootLoader.initBoot(t.dir), null);

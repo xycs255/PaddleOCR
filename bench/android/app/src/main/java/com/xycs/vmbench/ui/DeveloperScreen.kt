@@ -35,7 +35,7 @@ fun DeveloperScreen() {
 /** 开机参数：运行模式、同址模式测试、附加内核参数（和「内核与启动」里的启动参数是同一个设置） */
 @Composable
 private fun BootSection(changed: () -> Unit) {
-  AppState.tick  // 引擎发进度就重组：「GPU 转发自检」开关被 VmEngine.bootKernel 取走并写回 false 之后，界面要跟着关（不然会一直显示开着）
+  AppState.tick  // 引擎发进度就重组：一次性的开关（跳过 bpf 加载）被 VmEngine.bootKernel 取走并写回 false 之后，界面要跟着关（不然会一直显示开着）
   val e = engine
   val p = store.prefs()
   SectionLabel("开机参数")
@@ -51,22 +51,6 @@ private fun BootSection(changed: () -> Unit) {
       p.edit().putBoolean("cohostTest", it).apply()
       changed()
     })
-    ToggleRow("GPU 转发自检（G2）", "下次开机用同址模式（更快的运行模式）只开一次机跑 kgslpt 自检，跑完自动关机并关掉这个开关；结果在诊断摘要的「G2 自检」",
-      p.getBoolean("gpuSelftest", false), { on ->
-        if (!on) {
-          p.edit().putBoolean("gpuSelftest", false).apply()
-          changed()
-        } else {
-          AppState.confirm("跑一次 GPU 转发自检？",
-            "开启后，下次启动虚拟手机会用同址模式（更快的运行模式）开一次机：这次不进安卓，只在虚拟机里跑一个小程序，试一遍「虚拟机把 GPU 请求转给手机的 GPU 驱动」通不通。" +
-              "它只会向手机的 GPU 驱动要几小块内存、读几项信息，再全部还回去，另外故意发几个错误请求看有没有被正确拒绝；" +
-              "不会让 GPU 干活、不改任何设置、不联网。几秒就结束并自动关机，这个开关也会自动关掉（只管下一次开机）。" +
-              "结果在「诊断摘要」的「G2 自检」一节。如果虚拟手机正开着，要先关机再开才生效。", "开启") {
-            p.edit().putBoolean("gpuSelftest", true).apply()
-            changed()
-          }
-        }
-      })
     ToggleRow("GSI 应急：跳过 bpf 加载（只管下一次开机）", "不是修复：下次开机让 vinit 把 init 里的 exec_start bpfloader 换成直接放行（vm.bpf_skip=1），GSI 不再因 bpfloader 失败而重启，但没有 bpf 程序，联网多半不可用。对所有虚拟机生效（包括安卓 14），所以开机取走后自动关掉；默认关",
       p.getBoolean("bpfSkip", false), { on ->
         if (!on) {
@@ -178,6 +162,7 @@ private fun GfxSection(changed: () -> Unit) {
           changed()
         }
       })
+    ListRow("GPU 直通驱动的调试选项", "只在画面不对时按要求填", value = e.gpuDebug().ifEmpty { "无" }, chevron = true, onClick = { askGpuDebug() })
     ToggleRow("画面里显示测流畅度", "画面的「工具」里多一个「测流畅度」", p.getBoolean("smoothBtn", false), {
       p.edit().putBoolean("smoothBtn", it).apply()
       changed()
@@ -201,6 +186,9 @@ private fun TestSection() {
   fun icon(i: androidx.compose.ui.graphics.vector.ImageVector): @Composable () -> Unit = { AppIcon(i, null, p.text2, 20.dp) }
   SectionLabel("测试")
   ListGroup {
+    val c = e.current ?: remember { store.list().maxByOrNull { it.lastRun } }
+    ListRow(GpuCheck.TITLE, if (e.gpuCheckBusy) "测着……" + GpuCheck.NAME[e.gpuCheckPart] else if (c == null) "先建一台虚拟手机" else "手机上和虚拟机里各画一遍，看这台手机能不能用 GPU 直通",
+      leading = icon(Ic.Chip), enabled = c != null, chevron = true, onClick = { if (c != null) AppState.go(Route.GpuCheck(c.id)) })
     ListRow("机制测试", "宿主和虚拟机内核的系统调用、缺页、进程切换", leading = icon(Ic.Gauge), chevron = true, onClick = { AppState.go(Route.Bench) })
     ListRow("M0 基准", if (e.perfBusy) "测着……" else "开机后在虚拟机里测并和手机对比（约 25 秒）", leading = icon(Ic.Gauge),
       enabled = e.booted() && !e.perfBusy, chevron = true, onClick = { e.perfRun() })

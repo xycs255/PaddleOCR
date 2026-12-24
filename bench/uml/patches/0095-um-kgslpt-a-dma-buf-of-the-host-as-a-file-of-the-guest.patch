@@ -1,0 +1,479 @@
+Subject: [PATCH] um: kgslpt: a dma-buf of the host as a file of the guest
+
+hostfd_reserve() / hostfd_commit() wrap a host fd: a file with an inode of its
+own on a small pseudo file system, as dma-buf has one, so that SELinux looks at
+the descriptor only. It can be mapped in any co-hosted process that it is
+passed to, has its size at its end, knows DMA_BUF_IOCTL_SYNC, and closes the
+host fd with the last reference, wherever that is. There are 8192 at most,
+since the App has one table of fds for everything.
+
+gpu_mem_charge() counts the memory that guests make the host allocate, up to
+kgslpt_mem_mb= (2048).
+
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+index 40829f7a4..bf1ee5c98 100644
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -48,10 +48,12 @@ obj-$(CONFIG_UML_PCI_OVER_VFIO) += vfio_uml.o
+ obj-$(CONFIG_UML_GOLDFISH_PIPE) += goldfish_pipe_kern.o goldfish_pipe_user.o
+ obj-$(CONFIG_UML_VMSND) += vmsnd_kern.o vmsnd_user.o
+ obj-$(CONFIG_UML_KGSLPT) += kgslpt_kern.o kgslpt_marshal.o kgslpt_rules.o
++obj-$(CONFIG_UML_KGSLPT) += hostfd_kern.o hostfd_user.o
+ obj-$(CONFIG_UML_KGSLPT_SELFTEST) += kgslpt_test.o
+ 
+ # pcap_user.o must be added explicitly.
+-USER_OBJS := fd.o null.o pty.o tty.o xterm.o vector_user.o goldfish_pipe_user.o vmsnd_user.o
++USER_OBJS := fd.o null.o pty.o tty.o xterm.o vector_user.o goldfish_pipe_user.o vmsnd_user.o \
++	hostfd_user.o
+ CFLAGS_null.o = -DDEV_NULL=$(DEV_NULL_PATH)
+ 
+ CFLAGS_xterm.o += '-DCONFIG_XTERM_CHAN_DEFAULT_EMULATOR="$(CONFIG_XTERM_CHAN_DEFAULT_EMULATOR)"'
+diff --git a/arch/um/drivers/hostfd.h b/arch/um/drivers/hostfd.h
+new file mode 100644
+index 000000000..378069d9e
+--- /dev/null
++++ b/arch/um/drivers/hostfd.h
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * A host fd as a file of the guest, for host dma-bufs: GPU memory that the
++ * host's kgsl exported, a frame buffer of the renderer (/dev/vmbuf), an
++ * allocation from the host's dma-heap. See hostfd_kern.c.
++ *
++ * gpu_mem_*: one count of all GPU memory the guest has the host allocate,
++ * with a limit (kgslpt_mem_mb=), for every driver that does so.
++ */
++#ifndef __UM_HOSTFD_H
++#define __UM_HOSTFD_H
++
++/* hostfd_user.c: how much a host dma-buf holds, or -errno */
++long long hostfd_user_size(int fd);
++
++struct file;
++
++/*
++ * A guest descriptor that is not visible to the guest yet: the driver tells
++ * the guest its number first (copy_to_user()), and then commits, or aborts.
++ */
++struct hostfd_res {
++	struct file *file;
++	int fd;
++};
++
++/*
++ * Wrap @host_fd, a dma-buf of @size bytes (0: ask the host), in a new guest
++ * file; @flags: O_RDONLY or O_RDWR, O_CLOEXEC. @host_fd and @charge bytes that
++ * the caller has charged with gpu_mem_charge() belong to the file from here
++ * on, and in case of an error they are given back here: do not touch either
++ * again. Returns 0 or -errno; then res->fd is the guest's number, and one of
++ * hostfd_commit() and hostfd_abort() must follow.
++ */
++int hostfd_reserve(int host_fd, unsigned long long size, unsigned long long charge,
++		   int flags, struct hostfd_res *res);
++void hostfd_commit(struct hostfd_res *res);
++void hostfd_abort(struct hostfd_res *res);
++/* both in one, O_RDWR | O_CLOEXEC: the guest's fd, or -errno */
++int hostfd_wrap(int host_fd, unsigned long long size, unsigned long long charge);
++
++/*
++ * The host fd behind the guest's @fd, good until fput(*ref). 0, -EBADF, or
++ * -EINVAL if it is some other file than one of these. hostfd_from_file(): the
++ * same for a file that the caller holds, the host fd or -EINVAL.
++ */
++int hostfd_get(int fd, int *host_fd, struct file **ref);
++int hostfd_from_file(struct file *file);
++unsigned long long hostfd_size(struct file *file);
++/* how many of them there are now */
++unsigned int hostfd_live(void);
++
++/* 0 or -ENOMEM; give back exactly what was taken */
++int gpu_mem_charge(unsigned long long bytes);
++void gpu_mem_uncharge(unsigned long long bytes);
++unsigned long long gpu_mem_used(void);
++unsigned long long gpu_mem_limit(void);
++
++#endif
+diff --git a/arch/um/drivers/hostfd_kern.c b/arch/um/drivers/hostfd_kern.c
+new file mode 100644
+index 000000000..2742fd041
+--- /dev/null
++++ b/arch/um/drivers/hostfd_kern.c
+@@ -0,0 +1,356 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * hostfd: a dma-buf of the host as a file of the guest
++ * (android/docs/gpu-turnip.md, section 3.3).
++ *
++ * The memory is the host's, so there is no guest dma_buf behind it, only what
++ * programs do with a dma-buf fd: mmap() it (straight from the host fd into
++ * the process, um_hostdev_mmap()), seek to its end for its size, tell two of
++ * them apart by the inode number, DMA_BUF_IOCTL_SYNC, pass it on. Every host
++ * process of this kernel has the same table of host fds, so the file works in
++ * whichever guest process it ends up in, over binder or a socket, and the last
++ * close may be in any of them, or in the kernel process.
++ *
++ * As with a real dma-buf the inode is a private one of a small file system:
++ * SELinux checks who may use the descriptor, not the inode, and numbers are
++ * not used twice. Two wrappers of one host dma-buf are two files.
++ *
++ * What does not work, because the guest has no pages of it: kernel uaccess to
++ * such a mapping, write(fd, ptr, n) of it say, is -EFAULT; a fork's child does
++ * not inherit it (asm/hostdev.h).
++ */
++#include <linux/atomic.h>
++#include <linux/cred.h>
++#include <linux/dcache.h>
++#include <linux/err.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mount.h>
++#include <linux/pseudo_fs.h>
++#include <linux/sched/signal.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/uaccess.h>
++#include <uapi/linux/dma-buf.h>
++#include <asm/hostdev.h>
++#include <os.h>
++#include "hostfd.h"
++
++#define HOSTFD_MAGIC	0x48464421	/* "HFD!" */
++/*
++ * Each is a host fd, of which the App has one table for everything, disks and
++ * sockets of this kernel included. The host allows 32768.
++ */
++#define HOSTFD_MAX	8192
++
++struct hostfd {
++	int fd;
++	u64 size;
++	u64 charge;
++};
++
++static struct vfsmount *hostfd_mnt;
++static atomic64_t hostfd_ino;
++static atomic_t hostfd_nr;
++
++/* ---- the memory count */
++
++static unsigned int gpu_mem_mb = 2048;
++core_param(kgslpt_mem_mb, gpu_mem_mb, uint, 0444);
++
++static DEFINE_SPINLOCK(gpu_mem_lock);
++static u64 gpu_mem_bytes;
++
++u64 gpu_mem_limit(void)
++{
++	return (u64)gpu_mem_mb << 20;
++}
++
++u64 gpu_mem_used(void)
++{
++	return READ_ONCE(gpu_mem_bytes);
++}
++
++int gpu_mem_charge(u64 bytes)
++{
++	int err = 0;
++
++	spin_lock(&gpu_mem_lock);
++	/* never more in use than the limit, which does not change */
++	if (bytes > gpu_mem_limit() - gpu_mem_bytes)
++		err = -ENOMEM;
++	else
++		WRITE_ONCE(gpu_mem_bytes, gpu_mem_bytes + bytes);
++	spin_unlock(&gpu_mem_lock);
++	return err;
++}
++
++void gpu_mem_uncharge(u64 bytes)
++{
++	spin_lock(&gpu_mem_lock);
++	if (WARN_ON_ONCE(bytes > gpu_mem_bytes))
++		bytes = gpu_mem_bytes;
++	WRITE_ONCE(gpu_mem_bytes, gpu_mem_bytes - bytes);
++	spin_unlock(&gpu_mem_lock);
++}
++
++/* ---- the file */
++
++/* the last reference, in any process: a mapping has one as well */
++static int hostfd_release(struct inode *inode, struct file *file)
++{
++	struct hostfd *h = file->private_data;
++
++	os_close_file(h->fd);
++	gpu_mem_uncharge(h->charge);
++	atomic_dec(&hostfd_nr);
++	kfree(h);
++	return 0;
++}
++
++static int hostfd_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	struct hostfd *h = file->private_data;
++	u64 off = (u64)vma->vm_pgoff << PAGE_SHIFT, len = vma->vm_end - vma->vm_start;
++
++	if (off >> PAGE_SHIFT != vma->vm_pgoff || off > PAGE_ALIGN(h->size) ||
++	    len > PAGE_ALIGN(h->size) - off)
++		return -EINVAL;
++	return um_hostdev_mmap(file, vma, h->fd, off);
++}
++
++/* as a dma-buf: to the end, which gives the size, and to the start */
++static loff_t hostfd_llseek(struct file *file, loff_t offset, int whence)
++{
++	struct hostfd *h = file->private_data;
++
++	if (offset)
++		return -EINVAL;
++	if (whence == SEEK_END)
++		return h->size;
++	return whence == SEEK_SET ? 0 : -EINVAL;
++}
++
++/*
++ * The host waits for the GPU here if a fence of the buffer is not done. A tick
++ * ends such a wait with EINTR, or the host goes on with it, as SA_RESTART says;
++ * that is no signal of the guest's, so go on as well, but let others run.
++ */
++static long hostfd_sync(struct hostfd *h, void __user *arg)
++{
++	struct dma_buf_sync *s;		/* a host system call reads it: not on the stack */
++	long err;
++
++	s = memdup_user(arg, sizeof(*s));
++	if (IS_ERR(s))
++		return PTR_ERR(s);
++	if (s->flags & ~(u64)DMA_BUF_SYNC_VALID_FLAGS_MASK || !(s->flags & DMA_BUF_SYNC_RW)) {
++		kfree(s);
++		return -EINVAL;
++	}
++	while ((err = os_ioctl_generic(h->fd, DMA_BUF_IOCTL_SYNC, (unsigned long)s)) == -EINTR &&
++	       !signal_pending(current))
++		cond_resched();
++	kfree(s);
++	return err == -EINTR ? -ERESTARTSYS : err;
++}
++
++static long hostfd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	if (cmd == DMA_BUF_IOCTL_SYNC)
++		return hostfd_sync(file->private_data, (void __user *)arg);
++	return -ENOTTY;
++}
++
++static void hostfd_show_fdinfo(struct seq_file *m, struct file *file)
++{
++	struct hostfd *h = file->private_data;
++
++	seq_printf(m, "size:\t%llu\ncount:\t%ld\nexp_name:\thostfd\n", h->size,
++		   file_count(file));
++}
++
++static const struct file_operations hostfd_fops = {
++	.owner = THIS_MODULE,
++	.release = hostfd_release,
++	.mmap = hostfd_mmap,
++	.get_unmapped_area = um_hostdev_get_unmapped_area,
++	.llseek = hostfd_llseek,
++	.unlocked_ioctl = hostfd_ioctl,
++	.show_fdinfo = hostfd_show_fdinfo,
++};
++
++/* what a real one is called, for whoever counts them in /proc/PID/maps and fd */
++static char *hostfd_dname(struct dentry *dentry, char *buffer, int buflen)
++{
++	return dynamic_dname(buffer, buflen, "/dmabuf:hostfd");
++}
++
++static const struct dentry_operations hostfd_dentry_ops = {
++	.d_dname = hostfd_dname,
++};
++
++static int hostfd_init_fs_context(struct fs_context *fc)
++{
++	struct pseudo_fs_context *ctx = init_pseudo(fc, HOSTFD_MAGIC);
++
++	if (!ctx)
++		return -ENOMEM;
++	ctx->dops = &hostfd_dentry_ops;
++	return 0;
++}
++
++static struct file_system_type hostfd_fs_type = {
++	.name = "hostfd",
++	.init_fs_context = hostfd_init_fs_context,
++	.kill_sb = kill_anon_super,
++};
++
++static struct file *hostfd_getfile(struct hostfd *h, int flags)
++{
++	struct inode *inode;
++	struct file *file;
++
++	if (IS_ERR_OR_NULL(hostfd_mnt))
++		return ERR_PTR(-ENODEV);
++	inode = alloc_anon_inode(hostfd_mnt->mnt_sb);
++	if (IS_ERR(inode))
++		return ERR_CAST(inode);
++	/* get_next_ino(), that alloc_anon_inode() took it from, starts over after 2^32 */
++	inode->i_ino = atomic64_inc_return(&hostfd_ino);
++	inode_set_bytes(inode, h->size);
++	i_size_write(inode, h->size);
++	file = alloc_file_pseudo(inode, hostfd_mnt, "hostfd", flags & O_ACCMODE, &hostfd_fops);
++	if (IS_ERR(file)) {
++		iput(inode);
++		return file;
++	}
++	file->private_data = h;
++	return file;
++}
++
++int hostfd_reserve(int host_fd, u64 size, u64 charge, int flags, struct hostfd_res *res)
++{
++	struct hostfd *h;
++	int err;
++
++	if (atomic_inc_return(&hostfd_nr) > HOSTFD_MAX) {
++		err = -ENFILE;
++		goto out;
++	}
++	if (!size) {
++		long long n = hostfd_user_size(host_fd);
++
++		if (n <= 0) {
++			err = n ? n : -EINVAL;
++			goto out;
++		}
++		size = n;
++	}
++	if (size > MAX_LFS_FILESIZE) {
++		err = -EOVERFLOW;
++		goto out;
++	}
++	h = kzalloc_obj(*h);
++	if (!h) {
++		err = -ENOMEM;
++		goto out;
++	}
++	h->fd = host_fd;
++	h->size = size;
++	h->charge = charge;
++	res->fd = get_unused_fd_flags(flags & O_CLOEXEC);
++	if (res->fd < 0) {
++		err = res->fd;
++		goto out_free;
++	}
++	res->file = hostfd_getfile(h, flags);
++	if (IS_ERR(res->file)) {
++		err = PTR_ERR(res->file);
++		goto out_fd;
++	}
++	return 0;			/* the rest is hostfd_release()'s */
++out_fd:
++	put_unused_fd(res->fd);
++out_free:
++	kfree(h);
++out:
++	os_close_file(host_fd);
++	gpu_mem_uncharge(charge);
++	atomic_dec(&hostfd_nr);
++	return err;
++}
++
++void hostfd_commit(struct hostfd_res *res)
++{
++	fd_install(res->fd, res->file);
++}
++
++void hostfd_abort(struct hostfd_res *res)
++{
++	put_unused_fd(res->fd);
++	fput(res->file);
++}
++
++int hostfd_wrap(int host_fd, u64 size, u64 charge)
++{
++	struct hostfd_res res;
++	int err = hostfd_reserve(host_fd, size, charge, O_RDWR | O_CLOEXEC, &res);
++
++	if (err)
++		return err;
++	hostfd_commit(&res);
++	return res.fd;
++}
++
++int hostfd_from_file(struct file *file)
++{
++	return file->f_op == &hostfd_fops ? ((struct hostfd *)file->private_data)->fd : -EINVAL;
++}
++
++u64 hostfd_size(struct file *file)
++{
++	return file->f_op == &hostfd_fops ? ((struct hostfd *)file->private_data)->size : 0;
++}
++
++int hostfd_get(int fd, int *host_fd, struct file **ref)
++{
++	struct file *file = fget(fd);
++	int hfd;
++
++	if (!file)
++		return -EBADF;
++	hfd = hostfd_from_file(file);
++	if (hfd < 0) {
++		fput(file);
++		return hfd;
++	}
++	*host_fd = hfd;
++	*ref = file;
++	return 0;
++}
++
++unsigned int hostfd_live(void)
++{
++	return atomic_read(&hostfd_nr);
++}
++
++static int __init hostfd_init(void)
++{
++	int err;
++
++	if (!um_devwin_end)
++		return 0;		/* no kgslpt=1, no way to map one */
++	hostfd_mnt = kern_mount(&hostfd_fs_type);
++	if (IS_ERR(hostfd_mnt)) {
++		err = PTR_ERR(hostfd_mnt);
++		pr_err("hostfd: %d\n", err);
++		return err;
++	}
++	return 0;
++}
++fs_initcall(hostfd_init);
+diff --git a/arch/um/drivers/hostfd_user.c b/arch/um/drivers/hostfd_user.c
+new file mode 100644
+index 000000000..50901251d
+--- /dev/null
++++ b/arch/um/drivers/hostfd_user.c
+@@ -0,0 +1,16 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Host side of hostfd_kern.c. */
++#include <errno.h>
++#include <unistd.h>
++#include "hostfd.h"
++
++/* A dma-buf knows two places to seek to, its end and 0; nobody else has it to care where it is */
++long long hostfd_user_size(int fd)
++{
++	off64_t n = lseek64(fd, 0, SEEK_END);
++
++	if (n < 0)
++		return -errno;
++	lseek64(fd, 0, SEEK_SET);
++	return n;
++}

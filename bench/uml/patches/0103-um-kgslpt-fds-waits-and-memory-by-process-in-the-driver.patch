@@ -1,0 +1,1062 @@
+Subject: [PATCH] um: kgslpt: fds, waits and memory by process in the driver
+
+The hooks for fds: dma-bufs as hostfd files, sync files as fences.
+
+GPU memory is counted by guest process, as the host's driver keeps it, in a
+tree instead of a table of 64, up to 16384 objects, and in all together with
+the heap's. It stays counted while it is mapped, though it was freed: the host
+keeps it just as long. 16 open files per process, 256 in all; 16 contexts
+and 64 counters per open file.
+
+Mappings go into the window for devices. The offset has to be the id of an
+object that we know.
+
+/proc/kgslpt has new lines: fence, wait, mem, heap, window. The old ones have
+the fields that they had.
+
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+index 770e6503c..b5cb8e8fa 100644
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -48,7 +48,7 @@ obj-$(CONFIG_UML_PCI_OVER_VFIO) += vfio_uml.o
+ obj-$(CONFIG_UML_GOLDFISH_PIPE) += goldfish_pipe_kern.o goldfish_pipe_user.o
+ obj-$(CONFIG_UML_VMSND) += vmsnd_kern.o vmsnd_user.o
+ obj-$(CONFIG_UML_KGSLPT) += kgslpt_kern.o kgslpt_marshal.o kgslpt_rules.o
+-obj-$(CONFIG_UML_KGSLPT) += kgslpt_fence.o kgslpt_fence_user.o kgslpt_wait.o
++obj-$(CONFIG_UML_KGSLPT) += kgslpt_fence.o kgslpt_fence_user.o kgslpt_wait.o kgslpt_mem.o
+ obj-$(CONFIG_UML_KGSLPT) += hostfd_kern.o hostfd_user.o vmbuf_kern.o vmbuf_user.o dmaheap_kern.o
+ obj-$(CONFIG_UML_KGSLPT_SELFTEST) += kgslpt_test.o
+ 
+diff --git a/arch/um/drivers/kgslpt_kern.c b/arch/um/drivers/kgslpt_kern.c
+index 9d54190ba..d31fa9fa7 100644
+--- a/arch/um/drivers/kgslpt_kern.c
++++ b/arch/um/drivers/kgslpt_kern.c
+@@ -2,7 +2,8 @@
+ /*
+  * /dev/kgsl-3d0 for co-hosted guest processes: open / ioctl / mmap /
+  * release forwarded to the host's own /dev/kgsl-3d0 (the phone's Adreno
+- * driver). Design: android/docs/gpu-passthrough.md (sections 5-8, 13.1).
++ * driver). Design: android/docs/gpu-passthrough.md (sections 5-8, 13.1) and
++ * gpu-turnip.md (section 3).
+  *
+  * A co-hosted guest process is a host process (a "borrower") that runs
+  * guest code and, for its system calls, guest kernel code, on its own host
+@@ -13,36 +14,40 @@
+  * opened here is closed here, in release(), whichever process that runs in.
+  *
+  * What is forwarded is decided by the engine and its rule table
+- * (kgslpt_marshal.c, kgslpt_rules.c): full-cmd match, the top-level struct
+- * and one bounced buffer are copied, never a guest pointer handed to the
+- * host. This file is the kernel glue: the device, the gate (no co-host: no
+- * device), the per-open record, mmap through um_hostdev_mmap() (0067), and
+- * /proc/kgslpt (counters, latency histograms, a log of refused cmds, the
+- * open host fds), which is what the G2 selftest reconciles.
+- *
+- * Not here (G3): fd translation (dma-buf, sync fds), GPU command
+- * submission rules, fault injection.
++ * (kgslpt_marshal.c, kgslpt_rules.c): full-cmd match, everything the host
++ * reads or writes is copied, never a guest pointer handed to the host. This
++ * file is the kernel glue: the device, the gate (no co-host: no device), the
++ * per-open record, mmap through um_hostdev_mmap(), and /proc/kgslpt
++ * (counters, latency histograms, a log of refused cmds, the open host fds),
++ * which is what the selftest reconciles. In the other files of the driver:
++ *  - an fd in an ioctl is the guest's in the guest and the host's in the host:
++ *    dma-bufs hostfd_kern.c, sync files kgslpt_fence.c;
++ *  - the one ioctl that waits for the GPU does not go to the host as it is,
++ *    that would hold a virtual CPU for as long: kgslpt_wait.c;
++ *  - GPU memory is counted by process and in all: kgslpt_mem.c.
+  *
+  * Off by default. The device exists, and the host driver is reachable, only
+- * with "kgslpt=1" on the kernel command line (the App adds it for the G2
++ * with "kgslpt=1" on the kernel command line (the App adds it for the
+  * selftest boot, and for a VM whose GPU mode is passthrough): the host's
+  * kgsl is attack surface, and a guest app must not get at it just because
+  * the kernel was built with this driver. Limits that hold even then, against
+- * a guest that opens and allocates in a loop: LIVE open files in all (and per
+- * guest process), and per open file the contexts, objects and bytes of GPU
+- * memory (the host fd table is the App's own, shared by every borrower and
+- * by the kernel's own host files).
++ * a guest that opens and allocates in a loop: open files in all and per guest
++ * process, contexts and counters per open file, objects per guest process, and
++ * all GPU memory together (the host fd table is the App's own, shared by every
++ * borrower and by the kernel's own host files).
+  */
+ #include <linux/atomic.h>
+ #include <linux/ctype.h>
++#include <linux/err.h>
+ #include <linux/errno.h>
++#include <linux/fcntl.h>
++#include <linux/file.h>
+ #include <linux/fs.h>
+ #include <linux/init.h>
+ #include <linux/ktime.h>
+ #include <linux/list.h>
+ #include <linux/miscdevice.h>
+ #include <linux/mm.h>
+-#include <linux/mman.h>
+ #include <linux/moduleparam.h>
+ #include <linux/proc_fs.h>
+ #include <linux/sched.h>
+@@ -51,40 +56,35 @@
+ #include <linux/spinlock.h>
+ #include <linux/string.h>
+ #include <linux/uaccess.h>
++#include <linux/xarray.h>
+ #include <asm/hostdev.h>
+ #include <os.h>
++#include "hostfd.h"
++#include "kgslpt_fence.h"
+ #include "kgslpt_marshal.h"
+ 
+ #define KGSLPT_HOST_DEV		"/dev/kgsl-3d0"
+-/* the window the host kgsl gives SVM addresses in (G0B: [64 GB, 256 GB), out of it ENOMEM) */
+-#define KGSLPT_SVM_LO		0x1000000000UL
+-#define KGSLPT_SVM_HI		0x4000000000UL
+-#define KGSLPT_MAP_MAX		(1UL << 30)
+ #define KGSLPT_RING		32
+ #define KGSLPT_ULL(x)		((unsigned long long)(x))
+ 
+-/* limits (see the header comment) */
+-#define KGSLPT_MAX_OPEN		64		/* live host fds, all guest processes together */
+-#define KGSLPT_MAX_OPEN_TGID	8		/* ... of one guest process */
+-#define KGSLPT_MAX_CTX		16		/* per open file */
+-#define KGSLPT_MAX_OBJS		256		/* ALLOC_ID objects per open file */
+-#define KGSLPT_MAX_BYTES	(1ULL << 30)	/* ... and their sum */
++/* limits per open file, see the header comment; the others are in kgslpt_fence.h */
++#define KGSLPT_MAX_CTX		16
++#define KGSLPT_MAX_PERF		64
+ #define KGSLPT_PROC_FDS		64		/* "hostfd" lines in /proc/kgslpt */
+ 
+-struct kgslpt_obj {
+-	u32 id;
+-	u64 size;			/* 0 = free slot */
+-};
+-
+ struct kgslpt_file {
+-	int hostfd;			/* -1 while the host open is in flight */
+-	int opener_hostpid;		/* host pid of the process that opened it */
+-	pid_t guest_tgid;
++	int hostfd;
++	struct kgslpt_proc *proc;	/* the process that opened it, with what it has allocated */
+ 	struct list_head node;
+-	spinlock_t qlock;		/* the quota below */
+-	u32 nctx, nobj;
+-	u64 bytes;
+-	struct kgslpt_obj obj[KGSLPT_MAX_OBJS];
++	spinlock_t qlock;		/* the two below */
++	u32 nctx, nperf;
++	struct xarray maps;		/* page number -> the object that is mapped there */
++};
++
++/* one ioctl: the engine's ctx */
++struct kgslpt_call {
++	struct kgslpt_file *kf;
++	struct gpu_charge *charge;	/* of the dma-buf that is being imported */
+ };
+ 
+ struct kgslpt_ring_ent {
+@@ -99,7 +99,6 @@ bool kgslpt_enabled;
+ core_param(kgslpt, kgslpt_enabled, bool, 0444);
+ 
+ static LIST_HEAD(kgslpt_files);
+-static unsigned int kgslpt_nfiles;	/* entries in the list, in-flight opens included; under kgslpt_lock */
+ static DEFINE_SPINLOCK(kgslpt_lock);
+ static atomic_long_t kgslpt_opens, kgslpt_releases, kgslpt_open_err, kgslpt_mmap_err, kgslpt_acl_denied,
+ 		     kgslpt_open_refused, kgslpt_quota_refused;
+@@ -112,12 +111,11 @@ static DEFINE_SPINLOCK(kgslpt_ring_lock);
+ /*
+  * Every entry point needs a co-hosted borrower: seccomp-mode ("safe") guest
+  * processes are run by stubs, and a stub-run process has no host process of
+- * its own to open the device in. And kgslpt=1.
++ * its own to open the device in. And kgslpt=1, with a place to map things at.
+  */
+ static bool kgslpt_gate(void)
+ {
+-	return kgslpt_enabled && os_cohost_is_borrower() && current->mm && current->mm->context.cohost &&
+-	       current->thread.cohost_home;
++	return kgslpt_enabled && um_hostdev_ready();
+ }
+ 
+ /* ---- the engine's view of the kernel ---- */
+@@ -140,11 +138,13 @@ static int kgslpt_op_copy_to(void *ctx, kp_u64 uaddr, const void *src, kp_size n
+ /*
+  * kmalloc, not vmalloc: the host process makes the system call on this
+  * buffer, and only the direct map is mapped in every borrower (patch 0065).
+- * At most 4096 bytes (KP_TOP_MAX, KP_PTR_MAX).
++ * At most KP_BOUNCE_MAX. A large submission may need several pages in a row:
++ * try hard, but -ENOMEM is an answer that a Vulkan driver knows, and no reason
++ * to kill something for.
+  */
+ static void *kgslpt_op_alloc(void *ctx, kp_size n)
+ {
+-	return kzalloc(n, GFP_KERNEL);
++	return kzalloc(n, n > PAGE_SIZE ? GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN : GFP_KERNEL);
+ }
+ 
+ static void kgslpt_op_free(void *ctx, void *p)
+@@ -153,17 +153,15 @@ static void kgslpt_op_free(void *ctx, void *p)
+ }
+ 
+ /*
+- * Per-open quota (the engine calls it for the rules that carry .acct).
+- * Reserve before the host call, commit when the call went well, cancel when
+- * it did not; free after a successful FREE_ID / DRAWCTXT_DESTROY. The table
+- * remembers each object's requested size to give it back; an object the host
+- * freed through another open file of the same process is still counted here
+- * until this one is closed (the count can only be too high, never too low).
++ * The limits (the engine calls it for the rules that carry .acct). Reserve
++ * before the host call, commit when the call went well, cancel when it did not;
++ * free after a successful free / destroy call.
+  */
+ static int kgslpt_op_quota(void *ctx, int op, kp_u32 id, kp_u64 size)
+ {
+-	struct kgslpt_file *kf = ctx;
+-	int err = 0, i;
++	struct kgslpt_call *call = ctx;
++	struct kgslpt_file *kf = call->kf;
++	int err = 0;
+ 
+ 	spin_lock(&kf->qlock);
+ 	switch (op) {
+@@ -178,50 +176,116 @@ static int kgslpt_op_quota(void *ctx, int op, kp_u32 id, kp_u64 size)
+ 		if (kf->nctx)
+ 			kf->nctx--;
+ 		break;
+-	case KP_Q_MEM_RESERVE:
+-		if (kf->nobj >= KGSLPT_MAX_OBJS || size > KGSLPT_MAX_BYTES - kf->bytes) {
+-			err = -ENOMEM;
+-		} else {
+-			kf->nobj++;
+-			kf->bytes += size;
+-		}
++	case KP_Q_PERF_RESERVE:
++		if (kf->nperf >= KGSLPT_MAX_PERF)
++			err = -EBUSY;
++		else
++			kf->nperf++;
+ 		break;
+-	case KP_Q_MEM_CANCEL:
+-		if (kf->nobj)
+-			kf->nobj--;
+-		kf->bytes -= min_t(u64, kf->bytes, size);
++	case KP_Q_PERF_CANCEL:
++	case KP_Q_PERF_FREE:
++		if (kf->nperf)
++			kf->nperf--;
++		break;
++	}
++	spin_unlock(&kf->qlock);
++	switch (op) {
++	case KP_Q_MEM_RESERVE:
++		err = kgslpt_mem_reserve(kf->proc, size);
+ 		break;
+ 	case KP_Q_MEM_COMMIT:
+-		for (i = 0; i < KGSLPT_MAX_OBJS; i++) {
+-			if (!kf->obj[i].size) {
+-				kf->obj[i].id = id;
+-				kf->obj[i].size = size ? size : 1;
+-				break;
+-			}
+-		}
++		kgslpt_mem_commit(kf->proc, id, size, call->charge);
++		call->charge = NULL;
++		break;
++	case KP_Q_MEM_CANCEL:
++		kgslpt_mem_cancel(kf->proc, size);
+ 		break;
+ 	case KP_Q_MEM_FREE:
+-		for (i = 0; i < KGSLPT_MAX_OBJS; i++) {
+-			if (kf->obj[i].size && kf->obj[i].id == id) {
+-				if (kf->nobj)
+-					kf->nobj--;
+-				kf->bytes -= min_t(u64, kf->bytes, kf->obj[i].size);
+-				kf->obj[i].size = 0;
+-				break;
+-			}
+-		}
++		kgslpt_mem_free(kf->proc, id);
+ 		break;
+ 	}
+-	spin_unlock(&kf->qlock);
+ 	if (err)
+ 		atomic_long_inc(&kgslpt_quota_refused);
+ 	return err;
+ }
+ 
++/* ---- fds: a token is what the host call has of ours, or a file for the guest ---- */
++
++static int kgslpt_op_fd_in(void *ctx, int guest_fd, int kind, int *host_fd, void **tok)
++{
++	struct kgslpt_tok *t = kzalloc_obj(*t);
++	struct kgslpt_call *call = ctx;
++	int err;
++
++	if (!t)
++		return -ENOMEM;
++	if (kind == KP_FD_SYNC) {
++		err = kgslpt_fence_get(guest_fd, host_fd, t);
++	} else {
++		t->merged = -1;
++		err = hostfd_get(guest_fd, host_fd, &t->file);
++		if (!err && !call->charge)	/* no rule has two */
++			call->charge = hostfd_charge_get(t->file);
++	}
++	if (err || *host_fd < 0) {
++		kfree(t);		/* there is nothing in it */
++		t = NULL;
++	}
++	*tok = t;
++	return err;
++}
++
++static void kgslpt_op_fd_put(void *ctx, void *tok)
++{
++	struct kgslpt_tok *t = tok;
++
++	kgslpt_fence_put(t);
++	if (t->file)
++		fput(t->file);
++	kfree(t);
++}
++
++static int kgslpt_op_fd_out_reserve(void *ctx, int host_fd, int kind, int *guest_fd, void **tok)
++{
++	struct hostfd_res *res = kzalloc_obj(*res);
++	int err;
++
++	if (!res) {
++		os_close_file(host_fd);
++		return -ENOMEM;
++	}
++	if (kind == KP_FD_SYNC)
++		err = kgslpt_fence_reserve(host_fd, res);
++	else		/* somebody else's memory, or an object that is counted already */
++		err = hostfd_reserve(host_fd, 0, 0, O_RDWR | O_CLOEXEC, res);
++	if (err) {
++		kfree(res);
++		return err;
++	}
++	*guest_fd = res->fd;
++	*tok = res;
++	return 0;
++}
++
++/* a reserved number and a file, whichever of the two made it */
++static void kgslpt_op_fd_out_commit(void *ctx, void *tok)
++{
++	hostfd_commit(tok);
++	kfree(tok);
++}
++
++static void kgslpt_op_fd_out_abort(void *ctx, void *tok)
++{
++	hostfd_abort(tok);
++	kfree(tok);
++}
++
+ static long kgslpt_op_host_ioctl(void *ctx, kp_u32 cmd, void *kbuf)
+ {
+-	struct kgslpt_file *kf = ctx;
++	struct kgslpt_file *kf = ((struct kgslpt_call *)ctx)->kf;
+ 
++	if (cmd == KGSLPT_IOCTL_WAITTIMESTAMP_CTXTID)
++		return kgslpt_wait(kf->hostfd, kbuf);
+ 	/* -EINTR and the like go back to the guest as they are: no loop here */
+ 	return os_ioctl_generic(kf->hostfd, cmd, (unsigned long)kbuf);
+ }
+@@ -236,6 +300,8 @@ static void kgslpt_op_log(void *ctx, const struct kp_log *rec)
+ 	struct kgslpt_ring_ent *e;
+ 	unsigned long flags;
+ 
++	if (rec->kind == KP_L_FD && rec->err == -ERESTARTSYS)
++		return;			/* a wait for a fence that a signal ended: nothing was refused */
+ 	spin_lock_irqsave(&kgslpt_ring_lock, flags);
+ 	e = &kgslpt_ring[kgslpt_ring_seq % KGSLPT_RING];
+ 	e->cmd = rec->cmd;
+@@ -251,45 +317,40 @@ static void kgslpt_op_log(void *ctx, const struct kp_log *rec)
+ 
+ static int kgslpt_open(struct inode *inode, struct file *file)
+ {
+-	struct kgslpt_file *kf, *o;
+-	unsigned int same = 0;
++	struct kgslpt_proc *p;
++	struct kgslpt_file *kf;
+ 	int fd;
+ 
+ 	if (!kgslpt_gate())
+ 		return -ENODEV;
+-	kf = kzalloc(sizeof(*kf), GFP_KERNEL);
++	kf = kzalloc_obj(*kf);
+ 	if (!kf)
+ 		return -ENOMEM;
+-	kf->hostfd = -1;
+-	kf->opener_hostpid = os_cohost_host_pid();
+-	kf->guest_tgid = current->tgid;
+-	spin_lock_init(&kf->qlock);
+-	/* the limits: counted and listed under one lock, so that threads racing to open cannot all pass */
+-	spin_lock(&kgslpt_lock);
+-	list_for_each_entry(o, &kgslpt_files, node)
+-		if (o->guest_tgid == kf->guest_tgid)
+-			same++;
+-	if (kgslpt_nfiles >= KGSLPT_MAX_OPEN || same >= KGSLPT_MAX_OPEN_TGID) {
+-		spin_unlock(&kgslpt_lock);
++	p = kgslpt_proc_get(os_cohost_host_pid());
++	if (IS_ERR(p)) {
+ 		atomic_long_inc(&kgslpt_open_refused);
+ 		kfree(kf);
+-		return -EMFILE;
++		return PTR_ERR(p);
+ 	}
+-	list_add_tail(&kf->node, &kgslpt_files);
+-	kgslpt_nfiles++;
+-	spin_unlock(&kgslpt_lock);
+-
++	/* p has to know whether the host had it before, or the last close was first */
++	mutex_lock(&p->open_lock);
+ 	fd = os_open_file(KGSLPT_HOST_DEV, of_cloexec(of_rdwr(OPENFLAGS())), 0);
++	if (fd >= 0)
++		p->nopen++;
++	mutex_unlock(&p->open_lock);
+ 	if (fd < 0) {
+ 		atomic_long_inc(&kgslpt_open_err);
+-		spin_lock(&kgslpt_lock);
+-		list_del(&kf->node);
+-		kgslpt_nfiles--;
+-		spin_unlock(&kgslpt_lock);
++		kgslpt_proc_put(p);
+ 		kfree(kf);
+ 		return fd;
+ 	}
+-	WRITE_ONCE(kf->hostfd, fd);
++	kf->hostfd = fd;
++	kf->proc = p;
++	spin_lock_init(&kf->qlock);
++	xa_init(&kf->maps);
++	spin_lock(&kgslpt_lock);
++	list_add_tail(&kf->node, &kgslpt_files);
++	spin_unlock(&kgslpt_lock);
+ 	atomic_long_inc(&kgslpt_opens);
+ 	file->private_data = kf;
+ 	return nonseekable_open(inode, file);
+@@ -302,15 +363,20 @@ static int kgslpt_open(struct inode *inode, struct file *file)
+ static int kgslpt_release(struct inode *inode, struct file *file)
+ {
+ 	struct kgslpt_file *kf = file->private_data;
++	struct kgslpt_proc *p = kf->proc;
+ 
+-	if (!kf)
+-		return 0;
+-	os_close_file(kf->hostfd);
+ 	spin_lock(&kgslpt_lock);
+ 	list_del(&kf->node);
+-	kgslpt_nfiles--;
+ 	spin_unlock(&kgslpt_lock);
++	mutex_lock(&p->open_lock);
++	os_close_file(kf->hostfd);
++	/* the process's last: the host has freed all of its memory by now */
++	if (!--p->nopen)
++		kgslpt_mem_drop_all(p);
++	mutex_unlock(&p->open_lock);
++	kgslpt_proc_put(p);
+ 	atomic_long_inc(&kgslpt_releases);
++	WARN_ON_ONCE(!xa_empty(&kf->maps));	/* a mapping has the file */
+ 	kfree(kf);
+ 	return 0;
+ }
+@@ -320,7 +386,7 @@ static int kgslpt_check(struct kgslpt_file *kf)
+ {
+ 	if (!kgslpt_gate())
+ 		return -ENODEV;
+-	if (os_cohost_host_pid() != kf->opener_hostpid) {
++	if (os_cohost_host_pid() != kf->proc->hostpid) {
+ 		atomic_long_inc(&kgslpt_acl_denied);
+ 		return -EACCES;
+ 	}
+@@ -329,9 +395,9 @@ static int kgslpt_check(struct kgslpt_file *kf)
+ 
+ static long kgslpt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ {
+-	struct kgslpt_file *kf = file->private_data;
++	struct kgslpt_call call = { .kf = file->private_data };
+ 	struct kp_ops ops = {
+-		.ctx = kf,
++		.ctx = &call,
+ 		.untag = kgslpt_op_untag,
+ 		.copy_from = kgslpt_op_copy_from,
+ 		.copy_to = kgslpt_op_copy_to,
+@@ -341,54 +407,89 @@ static long kgslpt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 		.now_ns = kgslpt_op_now_ns,
+ 		.log = kgslpt_op_log,
+ 		.quota = kgslpt_op_quota,
++		.fd_in = kgslpt_op_fd_in,
++		.fd_put = kgslpt_op_fd_put,
++		.fd_out_reserve = kgslpt_op_fd_out_reserve,
++		.fd_out_commit = kgslpt_op_fd_out_commit,
++		.fd_out_abort = kgslpt_op_fd_out_abort,
+ 	};
+-	int err = kgslpt_check(kf);
++	long err = kgslpt_check(call.kf);
+ 
+ 	if (err)
+ 		return err;
+-	return kp_forward(&ops, &kp_g2_table, &kgslpt_stats, cmd, arg);
++	err = kp_forward(&ops, &kp_g2_table, &kgslpt_stats, cmd, arg);
++	gpu_charge_put(call.charge);	/* nothing came of the import */
++	return err;
+ }
+ 
+ /*
+- * The host kgsl gives a CPU-mapped (SVM) object the same address for the
+- * GPU and the CPU, inside [64 GB, 256 GB): the guest's mmap has to ask for
+- * exactly that kind of address. The hint is used when it is inside the
+- * window and free; MAP_FIXED goes to the host as it is, which decides.
++ * The host kgsl gives a CPU-mapped (SVM) object the same address for the GPU
++ * and the CPU, in [64 GB, 256 GB) only; the device window is in there.
+  */
+ static unsigned long kgslpt_get_unmapped_area(struct file *file, unsigned long addr,
+ 					      unsigned long len, unsigned long pgoff,
+ 					      unsigned long flags)
+ {
+-	struct kgslpt_file *kf = file->private_data;
+-	struct vm_unmapped_area_info info = {};
+-	int err = kgslpt_check(kf);
++	int err = kgslpt_check(file->private_data);
++
++	return err ? err : um_hostdev_get_unmapped_area(file, addr, len, pgoff, flags);
++}
++
++static struct vm_operations_struct kgslpt_vm_ops __ro_after_init;	/* um_hostdev_vm_ops, but for: */
++
++static void kgslpt_vma_close(struct vm_area_struct *vma)
++{
++	struct kgslpt_file *kf = vma->vm_file->private_data;
++	struct kgslpt_obj *o;
++
++	um_hostdev_vm_ops.close(vma);
++	/* a copy that a failed mremap() leaves is at another address: nothing is there */
++	o = xa_erase(&kf->maps, vma->vm_start >> PAGE_SHIFT);
++	if (o)
++		kgslpt_mem_unpin(kf->proc, o);
++}
++
++/*
++ * The mmap offset is the object id << 12; the host takes it as it is. It would
++ * take a GPU address as well, which nobody uses, and which would be a mapping
++ * of memory that we cannot tell to be in use.
++ */
++static int kgslpt_do_mmap(struct kgslpt_file *kf, struct vm_area_struct *vma, struct file *file)
++{
++	struct kgslpt_obj *o;
++	int err;
+ 
++	if (vma->vm_pgoff > U32_MAX)
++		return -EINVAL;
++	o = kgslpt_mem_pin(kf->proc, vma->vm_pgoff);
++	if (!o)
++		return -EINVAL;
++	/*
++	 * -EBUSY: the file has survived an exec(), and the old program's memory,
++	 * which somebody still looks at, has a mapping here.
++	 */
++	err = xa_insert(&kf->maps, vma->vm_start >> PAGE_SHIFT, o, GFP_KERNEL);
+ 	if (err)
+-		return err;
+-	if (flags & MAP_FIXED)
+-		return addr;
+-	if (!len || len > KGSLPT_MAP_MAX)
+-		return -ENOMEM;
+-	if (addr) {
+-		addr = PAGE_ALIGN(addr);
+-		if (addr >= KGSLPT_SVM_LO && addr + len > addr && addr + len <= KGSLPT_SVM_HI &&
+-		    !find_vma_intersection(current->mm, addr, addr + len))
+-			return addr;
+-	}
+-	info.length = len;
+-	info.low_limit = KGSLPT_SVM_LO;
+-	info.high_limit = KGSLPT_SVM_HI;
+-	return vm_unmapped_area(&info);
++		goto unpin;
++	err = um_hostdev_mmap(file, vma, kf->hostfd, (u64)vma->vm_pgoff << PAGE_SHIFT);
++	if (err)
++		goto erase;
++	vma->vm_ops = &kgslpt_vm_ops;
++	return 0;
++erase:
++	xa_erase(&kf->maps, vma->vm_start >> PAGE_SHIFT);
++unpin:
++	kgslpt_mem_unpin(kf->proc, o);
++	return err;
+ }
+ 
+-/* the mmap offset is the object id << 12; the host takes it as it is */
+ static int kgslpt_mmap(struct file *file, struct vm_area_struct *vma)
+ {
+ 	struct kgslpt_file *kf = file->private_data;
+ 	int err = kgslpt_check(kf);
+ 
+ 	if (!err)
+-		err = um_hostdev_mmap(file, vma, kf->hostfd, (u64)vma->vm_pgoff << PAGE_SHIFT);
++		err = kgslpt_do_mmap(kf, vma, file);
+ 	if (err)
+ 		atomic_long_inc(&kgslpt_mmap_err);
+ 	return err;
+@@ -424,10 +525,46 @@ static const char *kgslpt_kind_name(u32 kind)
+ 	case KP_L_ROLLBACK:	return "rollback";
+ 	case KP_L_LEAK:		return "leak";
+ 	case KP_L_REFUSED:	return "refused";
++	case KP_L_FD:		return "fd";
+ 	}
+ 	return "other";
+ }
+ 
++/*
++ * Fences, waits and memory: a line each. A line of this file stays below 400
++ * characters, which is what vinit reads.
++ */
++static void kgslpt_show_more(struct seq_file *m, const struct um_hostdev_stats *hs)
++{
++	struct kgslpt_fence_stats *f = &kgslpt_fence_stats;
++	struct kgslpt_wait_stats *w = &kgslpt_wait_stats;
++	struct kp_stats *s = &kgslpt_stats;
++	struct kgslpt_mem_totals t;
++	struct gpu_mem_stats ms;
++
++	kgslpt_mem_get_totals(&t);
++	gpu_mem_get_stats(&ms);
++	seq_printf(m, "fence live=%d made=%ld refused=%ld irqs=%ld signaled=%ld slow=%ld merges=%ld foreign_waits=%ld sync_drop=%llu fd_err=%llu\n",
++		   atomic_read(&f->live), atomic_long_read(&f->made), atomic_long_read(&f->refused),
++		   atomic_long_read(&f->irqs), atomic_long_read(&f->signaled),
++		   atomic_long_read(&f->slow), atomic_long_read(&f->merges),
++		   atomic_long_read(&f->foreign), KGSLPT_ULL(READ_ONCE(s->sync_drop)),
++		   KGSLPT_ULL(READ_ONCE(s->fd_err)));
++	seq_printf(m, "wait n=%ld done=%ld spun=%ld slept=%ld polled=%ld timeouts=%ld intr=%ld\n",
++		   atomic_long_read(&w->n), atomic_long_read(&w->done), atomic_long_read(&w->spun),
++		   atomic_long_read(&w->slept), atomic_long_read(&w->polled),
++		   atomic_long_read(&w->timeouts), atomic_long_read(&w->intr));
++	/* used: kgsl_bytes and what is allocated from the heap and not closed yet */
++	seq_printf(m, "mem used=%llu limit=%llu kgsl_bytes=%llu objs=%u imports=%u imports_total=%lu procs=%u opens=%u dmabufs=%u\n",
++		   gpu_mem_used(), gpu_mem_limit(), KGSLPT_ULL(t.bytes), t.objs, t.imports,
++		   t.imported, t.procs, t.users, hostfd_live());
++	seq_printf(m, "heap allocs=%lu errs=%lu bytes_total=%llu vmbuf_gets=%lu vmbuf_errs=%lu vmbuf_tests=%u\n",
++		   ms.heap_allocs, ms.heap_errs, ms.heap_bytes, ms.vmbuf_gets, ms.vmbuf_errs,
++		   ms.vmbuf_tests);
++	seq_printf(m, "window start=%#lx end=%#lx closes_foreign=%lu close_err=%lu protects=%lu\n",
++		   um_devwin_start, um_devwin_end, hs->closes_foreign, hs->close_err, hs->protects);
++}
++
+ static int kgslpt_show(struct seq_file *m, void *v)
+ {
+ 	struct kp_stats *s = &kgslpt_stats;
+@@ -443,14 +580,13 @@ static int kgslpt_show(struct seq_file *m, void *v)
+ 	um_hostdev_get_stats(&hs);
+ 	spin_lock(&kgslpt_lock);
+ 	list_for_each_entry(kf, &kgslpt_files, node)
+-		if (READ_ONCE(kf->hostfd) >= 0)
+-			hostfds++;
++		hostfds++;
+ 	spin_unlock(&kgslpt_lock);
+ 
+ 	seq_puts(m, "kgslpt v1\n");
+ 	/*
+-	 * fault_sigbus = guest USER-mode faults on a device VMA = a host mapping that was dropped
+-	 * (0067's known gap, fixed by 0068); fault_uaccess = kernel uaccess into one, expected.
++	 * fault_sigbus = guest USER-mode faults on a device VMA: the host's driver refused the
++	 * access, or a mapping was dropped (a bug); fault_uaccess = kernel uaccess into one, expected.
+ 	 */
+ 	seq_printf(m, "state gate=%s opens=%lu releases=%lu live=%lu hostfds=%lu hostmaps=%lu hostmaps_total=%lu hostmap_closes=%lu mmap_err=%lu fault_sigbus=%lu enabled=%d open_refused=%lu fault_uaccess=%lu closes_dead=%lu protect_refused=%lu\n",
+ 		   !kgslpt_enabled ? "disabled" : kgslpt_gate() ? "ok" : "nocohost", opens, releases,
+@@ -465,6 +601,7 @@ static int kgslpt_show(struct seq_file *m, void *v)
+ 		   KGSLPT_ULL(READ_ONCE(s->rollback_fail)), atomic_long_read(&kgslpt_acl_denied),
+ 		   KGSLPT_ULL(READ_ONCE(s->bounce_max)), KGSLPT_ULL(READ_ONCE(s->refused)),
+ 		   atomic_long_read(&kgslpt_quota_refused));
++	kgslpt_show_more(m, &hs);
+ 	for (i = 0; i < kp_g2_table.n; i++) {
+ 		const struct kp_rule *r = &kp_g2_table.r[i];
+ 		struct kp_cmdstat *c = &s->cmd[i];
+@@ -494,19 +631,15 @@ static int kgslpt_show(struct seq_file *m, void *v)
+ 	}
+ 	spin_unlock_irqrestore(&kgslpt_ring_lock, flags);
+ 
+-	/* at most KGSLPT_PROC_FDS lines (the open limit is no larger, but the file must not depend on it) */
++	/* at most KGSLPT_PROC_FDS lines; objs and bytes are those of the whole process */
+ 	idx = 0;
+ 	spin_lock(&kgslpt_lock);
+ 	list_for_each_entry(kf, &kgslpt_files, node) {
+-		if (READ_ONCE(kf->hostfd) < 0)
+-			continue;
+-		if (idx < KGSLPT_PROC_FDS) {
+-			spin_lock(&kf->qlock);
+-			seq_printf(m, "hostfd %d opener_pid=%d guest_tgid=%d ctx=%u objs=%u bytes=%llu\n", idx,
+-				   kf->opener_hostpid, kf->guest_tgid, kf->nctx, kf->nobj,
+-				   KGSLPT_ULL(kf->bytes));
+-			spin_unlock(&kf->qlock);
+-		}
++		if (idx < KGSLPT_PROC_FDS)
++			seq_printf(m, "hostfd %d opener_pid=%d guest_tgid=%d ctx=%u objs=%u bytes=%llu perf=%u\n",
++				   idx, kf->proc->hostpid, kf->proc->guest_tgid,
++				   READ_ONCE(kf->nctx), READ_ONCE(kf->proc->nobj),
++				   KGSLPT_ULL(READ_ONCE(kf->proc->bytes)), READ_ONCE(kf->nperf));
+ 		idx++;
+ 	}
+ 	spin_unlock(&kgslpt_lock);
+@@ -562,6 +695,7 @@ static int __init kgslpt_init(void)
+ 	const char *why = "";
+ 	int err;
+ 
++	BUILD_BUG_ON(KP_BOUNCE_MAX > KMALLOC_MAX_SIZE);
+ 	if (kp_selfcheck(&kp_g2_table, &why)) {
+ 		pr_err("kgslpt: rule table rejected: %s\n", why);
+ 		return -EINVAL;
+@@ -577,13 +711,15 @@ static int __init kgslpt_init(void)
+ 		pr_info("kgslpt: off (boot with kgslpt=1 to enable /dev/kgsl-3d0)\n");
+ 		return 0;
+ 	}
++	kgslpt_vm_ops = um_hostdev_vm_ops;
++	kgslpt_vm_ops.close = kgslpt_vma_close;
+ 	err = misc_register(&kgslpt_dev);
+ 	if (err) {
+ 		pr_err("kgslpt: cannot register /dev/kgsl-3d0: %d\n", err);
+ 		return err;
+ 	}
+-	pr_info("kgslpt: /dev/kgsl-3d0 -> host, %u rules, cohost only, limits %u open / %u per process\n",
+-		kp_g2_table.n, KGSLPT_MAX_OPEN, KGSLPT_MAX_OPEN_TGID);
++	pr_info("kgslpt: /dev/kgsl-3d0 -> host, %u rules, cohost only, limits %u open / %u per process, %llu MiB\n",
++		kp_g2_table.n, KGSLPT_MAX_OPEN, KGSLPT_MAX_OPEN_PROC, gpu_mem_limit() >> 20);
+ 	return 0;
+ }
+ device_initcall(kgslpt_init);
+diff --git a/arch/um/drivers/kgslpt_mem.c b/arch/um/drivers/kgslpt_mem.c
+new file mode 100644
+index 000000000..4e7a9af8b
+--- /dev/null
++++ b/arch/um/drivers/kgslpt_mem.c
+@@ -0,0 +1,301 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Who has how much of the phone's GPU memory (android/docs/gpu-turnip.md,
++ * section 3.8): the objects of each guest process that has /dev/kgsl-3d0 open,
++ * how many files it has, and what all of them take, gpu_mem_charge().
++ *
++ * By process and not by open file, because so are the host's objects: any file
++ * of the process frees them, and they go when its last one is closed. A process
++ * here is a host process and the guest's process that opened the file in it: a
++ * host pid alone comes back when its process has ended.
++ *
++ * An object is counted before the host makes it and until the host has freed
++ * it. The place in the table is allocated in advance, so nothing can go wrong
++ * once the object is there. Threads that allocate and free at the same time get
++ * in here in another order than into the host, which may have used a number
++ * again: so there can be two of one number for a moment, and the older one is
++ * the one that is freed. The count may be too high for that long, never too low.
++ *
++ * Freed is not gone: the host keeps the memory as long as it is mapped, and so
++ * it stays counted, or a guest could have any amount of it. The memory of an
++ * imported dma-buf from the heap goes with the last of its file and its objects.
++ */
++#include <linux/err.h>
++#include <linux/pid.h>
++#include <linux/sched.h>
++#include <linux/sched/signal.h>
++#include <linux/slab.h>
++#include "kgslpt_fence.h"
++
++struct kgslpt_obj {
++	union {
++		struct rb_node rb;	/* p->objs, by id, the older one of two equals first */
++		struct list_head spare;	/* p->spare */
++	};
++	u32 id;
++	bool import;
++	bool freed;			/* in no tree any more, but maps is not 0 */
++	unsigned int maps;
++	u64 size;
++	struct gpu_charge *charge;	/* import: that of the dma-buf's file */
++};
++
++static LIST_HEAD(kgslpt_procs);
++static DEFINE_SPINLOCK(kgslpt_proc_lock);	/* the list, and ->users */
++static unsigned int kgslpt_users;		/* of all processes */
++static atomic_long_t kgslpt_imported;
++
++struct kgslpt_proc *kgslpt_proc_get(int hostpid)
++{
++	struct kgslpt_proc *new = kzalloc_obj(*new), *p;
++	struct pid *tgid = task_tgid(current);
++
++	if (!new)
++		return ERR_PTR(-ENOMEM);
++	spin_lock(&kgslpt_proc_lock);
++	list_for_each_entry(p, &kgslpt_procs, node)
++		if (p->hostpid == hostpid && p->tgid == tgid)
++			goto found;
++	p = new;
++	new = NULL;
++	p->tgid = get_pid(tgid);
++	p->guest_tgid = current->tgid;
++	p->hostpid = hostpid;
++	mutex_init(&p->open_lock);
++	spin_lock_init(&p->lock);
++	p->objs = RB_ROOT;
++	INIT_LIST_HEAD(&p->spare);
++	list_add_tail(&p->node, &kgslpt_procs);
++found:
++	p->users++;
++	kgslpt_users++;
++	if (kgslpt_users > KGSLPT_MAX_OPEN || p->users > KGSLPT_MAX_OPEN_PROC) {
++		spin_unlock(&kgslpt_proc_lock);
++		kfree(new);
++		kgslpt_proc_put(p);
++		return ERR_PTR(-EMFILE);
++	}
++	spin_unlock(&kgslpt_proc_lock);
++	kfree(new);
++	return p;
++}
++
++void kgslpt_proc_put(struct kgslpt_proc *p)
++{
++	bool last;
++
++	spin_lock(&kgslpt_proc_lock);
++	kgslpt_users--;
++	last = !--p->users;
++	if (last)
++		list_del(&p->node);
++	spin_unlock(&kgslpt_proc_lock);
++	if (!last)
++		return;
++	WARN_ON_ONCE(p->nobj);
++	put_pid(p->tgid);
++	kfree(p);
++}
++
++void kgslpt_mem_drop_all(struct kgslpt_proc *p)
++{
++	struct kgslpt_obj *o, *n;
++	struct rb_root objs;
++	LIST_HEAD(spare);
++	u64 bytes;
++
++	spin_lock(&p->lock);
++	objs = p->objs;
++	p->objs = RB_ROOT;
++	list_splice_init(&p->spare, &spare);
++	bytes = p->bytes;
++	p->bytes = 0;
++	p->nobj = 0;
++	p->nimport = 0;
++	spin_unlock(&p->lock);
++	/* no mapping can be left: each has its file, and with that p */
++	rbtree_postorder_for_each_entry_safe(o, n, &objs, rb) {
++		WARN_ON_ONCE(o->maps);
++		gpu_charge_put(o->charge);
++		kfree(o);
++	}
++	list_for_each_entry_safe(o, n, &spare, spare)
++		kfree(o);
++	gpu_mem_uncharge(bytes);
++}
++
++int kgslpt_mem_reserve(struct kgslpt_proc *p, u64 size)
++{
++	struct kgslpt_obj *o = kzalloc_obj(*o);
++	int err;
++
++	if (!o)
++		return -ENOMEM;
++	err = gpu_mem_charge(size);
++	if (err)
++		goto out;
++	spin_lock(&p->lock);
++	if (p->nobj >= KGSLPT_MAX_OBJS_PROC) {
++		err = -ENOMEM;
++	} else {
++		p->nobj++;
++		p->bytes += size;
++		list_add(&o->spare, &p->spare);
++	}
++	spin_unlock(&p->lock);
++	if (err)
++		gpu_mem_uncharge(size);
++out:
++	if (err)
++		kfree(o);
++	return err;
++}
++
++/* p->lock is held: one of those that kgslpt_mem_reserve() set aside, whichever */
++static struct kgslpt_obj *kgslpt_mem_spare(struct kgslpt_proc *p)
++{
++	struct kgslpt_obj *o = list_first_entry_or_null(&p->spare, struct kgslpt_obj, spare);
++
++	if (!WARN_ON_ONCE(!o))
++		list_del(&o->spare);
++	return o;
++}
++
++void kgslpt_mem_commit(struct kgslpt_proc *p, u32 id, u64 size, struct gpu_charge *c)
++{
++	struct rb_node **link, *parent = NULL;
++	struct kgslpt_obj *o;
++
++	spin_lock(&p->lock);
++	o = kgslpt_mem_spare(p);
++	if (!o)
++		goto out;
++	o->id = id;
++	o->size = size;
++	o->import = !size;
++	o->charge = c;
++	c = NULL;
++	p->nimport += o->import;
++	link = &p->objs.rb_node;
++	while (*link) {
++		parent = *link;
++		/* behind its equals */
++		if (id < rb_entry(parent, struct kgslpt_obj, rb)->id)
++			link = &parent->rb_left;
++		else
++			link = &parent->rb_right;
++	}
++	rb_link_node(&o->rb, parent, link);
++	rb_insert_color(&o->rb, &p->objs);
++	if (o->import)
++		atomic_long_inc(&kgslpt_imported);
++out:
++	spin_unlock(&p->lock);
++	gpu_charge_put(c);
++}
++
++void kgslpt_mem_cancel(struct kgslpt_proc *p, u64 size)
++{
++	struct kgslpt_obj *o;
++
++	spin_lock(&p->lock);
++	o = kgslpt_mem_spare(p);
++	if (o) {
++		p->nobj--;
++		p->bytes -= size;
++	}
++	spin_unlock(&p->lock);
++	if (o)
++		gpu_mem_uncharge(size);
++	kfree(o);
++}
++
++/* p->lock is held. The oldest or the newest of that number, or NULL */
++static struct kgslpt_obj *kgslpt_mem_find(struct kgslpt_proc *p, u32 id, bool oldest)
++{
++	struct kgslpt_obj *o = NULL, *t;
++	struct rb_node *n;
++
++	n = p->objs.rb_node;
++	while (n) {
++		t = rb_entry(n, struct kgslpt_obj, rb);
++		if (t->id == id)
++			o = t;		/* go on: the oldest is the leftmost */
++		n = id < t->id || (id == t->id && oldest) ? n->rb_left : n->rb_right;
++	}
++	return o;
++}
++
++/* o is in no tree and has no mapping: nobody can get at it */
++static void kgslpt_mem_gone(struct kgslpt_obj *o)
++{
++	gpu_mem_uncharge(o->size);
++	gpu_charge_put(o->charge);
++	kfree(o);
++}
++
++void kgslpt_mem_free(struct kgslpt_proc *p, u32 id)
++{
++	struct kgslpt_obj *o;
++	bool gone = false;
++
++	spin_lock(&p->lock);
++	o = kgslpt_mem_find(p, id, true);
++	if (o) {
++		rb_erase(&o->rb, &p->objs);
++		p->nobj--;
++		p->nimport -= o->import;
++		o->freed = true;
++		gone = !o->maps;
++		if (gone)
++			p->bytes -= o->size;
++	}
++	spin_unlock(&p->lock);
++	if (gone)
++		kgslpt_mem_gone(o);
++}
++
++struct kgslpt_obj *kgslpt_mem_pin(struct kgslpt_proc *p, u32 id)
++{
++	struct kgslpt_obj *o;
++
++	spin_lock(&p->lock);
++	/* of two the older one is being freed, or its number would not have been given again */
++	o = kgslpt_mem_find(p, id, false);
++	if (o)
++		o->maps++;
++	spin_unlock(&p->lock);
++	return o;
++}
++
++void kgslpt_mem_unpin(struct kgslpt_proc *p, struct kgslpt_obj *o)
++{
++	bool gone;
++
++	spin_lock(&p->lock);
++	gone = !--o->maps && o->freed;
++	if (gone)
++		p->bytes -= o->size;
++	spin_unlock(&p->lock);
++	if (gone)
++		kgslpt_mem_gone(o);
++}
++
++void kgslpt_mem_get_totals(struct kgslpt_mem_totals *t)
++{
++	struct kgslpt_proc *p;
++
++	memset(t, 0, sizeof(*t));
++	spin_lock(&kgslpt_proc_lock);
++	list_for_each_entry(p, &kgslpt_procs, node) {
++		t->procs++;
++		t->users += p->users;
++		spin_lock(&p->lock);
++		t->objs += p->nobj;
++		t->imports += p->nimport;
++		t->bytes += p->bytes;
++		spin_unlock(&p->lock);
++	}
++	spin_unlock(&kgslpt_proc_lock);
++	t->imported = atomic_long_read(&kgslpt_imported);
++}
+diff --git a/arch/um/drivers/kgslpt_rules.c b/arch/um/drivers/kgslpt_rules.c
+index 68060d6c1..2c202d8f0 100644
+--- a/arch/um/drivers/kgslpt_rules.c
++++ b/arch/um/drivers/kgslpt_rules.c
+@@ -110,8 +110,8 @@ static int kgslpt_mem_ok(kp_u64 flags, kp_u64 size)
+ }
+ 
+ /*
+- * GPU memory: see kgslpt_mem_ok() (the per-open total and object count are
+- * the quota's, kgslpt_kern.c). gpuaddr and pad are outputs for the host:
++ * GPU memory: see kgslpt_mem_ok() (the totals are the quota's,
++ * kgslpt_mem.c). gpuaddr and pad are outputs for the host:
+  * whatever the guest put there is dropped, so it cannot be taken for a
+  * placement hint.
+  */
+diff --git a/arch/um/drivers/kgslpt_uapi.h b/arch/um/drivers/kgslpt_uapi.h
+index b3ea2318f..75c15e036 100644
+--- a/arch/um/drivers/kgslpt_uapi.h
++++ b/arch/um/drivers/kgslpt_uapi.h
+@@ -63,7 +63,7 @@ _Static_assert(sizeof(void *) == 8, "kgslpt: LP64 only");
+ #define KGSLPT_MEM_FLAGS_OK       0x9FFFFF00u
+ #define KGSLPT_MEM_TYPE_SHIFT     8
+ #define KGSLPT_MEM_TYPE_MAX       20u
+-#define KGSLPT_MEM_MAX_SIZE       (1ULL << 30)	/* per object: the least a Vulkan driver must allow; the totals are in kgslpt_kern.c */
++#define KGSLPT_MEM_MAX_SIZE       (1ULL << 30)	/* per object: the least a Vulkan driver must allow; the totals are in kgslpt_mem.c */
+ #define KGSLPT_MEM_FLAG_GPUREADONLY 0x01000000u
+ #define KGSLPT_MEM_FLAG_VBO         (1ULL << 34)
+ #define KGSLPT_MEM_FLAG_VBO_NO_MAP_ZERO (1ULL << 35)

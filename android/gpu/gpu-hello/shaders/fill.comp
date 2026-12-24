@@ -1,0 +1,15 @@
+#version 450
+// 每个元素转 rounds 轮，轮数用来调一次提交要多久。CPU 侧 expect_word() 是同一条公式
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) buffer B { uint d[]; };
+layout(push_constant) uniform P { uint first; uint count; uint seed; uint rounds; } p;
+void main()
+{
+	uint i = gl_GlobalInvocationID.x;
+	if (i >= p.count)
+		return;
+	uint v = i * 2654435761u + p.seed;
+	for (uint r = 0u; r < p.rounds; r++)
+		v = (v ^ (v >> 15)) * 2246822519u + r;
+	d[p.first + i] = v;
+}

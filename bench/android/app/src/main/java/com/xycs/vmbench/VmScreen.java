@@ -361,12 +361,28 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
     lastHint = null;
   }
 
+  /** 缩成小窗了：不为这么小的画面要高刷新率 */
+  private boolean small;
+
+  /** 想要的刷新率变了、进出小窗：再说一次 */
+  void hintAgain(boolean small) {
+    this.small = small;
+    if (getHolder().getSurface() != null) hintFrameRate(getHolder().getSurface());
+  }
+
+  /** 画面页上是想要的（不是虚拟机现在的：说了 60 手机就可能降到 60，虚拟机再也升不回去）；缩略图和小窗最多 60 */
+  private float wantHz() {
+    VmEngine e = VmEngine.get(getContext());
+    int hz = e.guestVsyncHz(), want = e.refresh.hint();
+    return !screenPage || small ? Math.min(hz, RefreshRate.BASE) : want > 0 ? want : hz;
+  }
+
   /**
-   * 告诉系统这个画面是定频的 N 帧/秒（N = 客户机的 vsync，默认 60），让合成服务按整数倍选屏幕刷新率，
+   * 告诉系统这个画面是定频的 N 帧/秒（N 见 {@link #wantHz}），让合成服务按整数倍选屏幕刷新率，
    * 不要让它根据不规则的送图间隔来回跳（渲染器 swapInterval 0，送图时刻不齐）。API 30 起有，31 起能限定「只在无缝切换时才换」。
    */
   private void hintFrameRate(Surface s) {
-    float hz = VmEngine.get(getContext()).guestVsyncHz();
+    float hz = wantHz();
     String msg;
     try {
       if (s == null || !s.isValid()) {

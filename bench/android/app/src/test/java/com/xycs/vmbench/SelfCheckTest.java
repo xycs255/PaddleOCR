@@ -39,7 +39,7 @@ public class SelfCheckTest {
     IOException clipErr;
     String sndErr;
     boolean muted, turned, cancelNow, asked;
-    int settled;
+    int settled, rateState = SelfCheck.OK;
 
     @Override public Object session() { return ses; }
     @Override public GuestShell guest() { return sh; }
@@ -84,6 +84,7 @@ public class SelfCheckTest {
       return null;
     }
 
+    @Override public Object[] refresh() { return new Object[] {rateState, "60 Hz 换到 120 Hz"}; }
     @Override public boolean net() { return net; }
     @Override public String netDetail(List<String> names) { return "手机：" + names; }
     @Override public List<String> netHosts() { return Arrays.asList("a.example", "b.example"); }
@@ -162,13 +163,18 @@ public class SelfCheckTest {
     for (SelfCheck.Item x : r.items) if (x != i) assertEquals(x.id + "：" + x.detail, best(x), x.state);
   }
 
+  @Test public void refreshRateSaysWhatTheEngineSays() {
+    h.rateState = SelfCheck.WARN;
+    only(sc.run("127"), "refresh", SelfCheck.WARN, "60 Hz 换到 120 Hz");
+  }
+
   @Test public void everythingPassesAndNothingIsLeftBehind() throws Exception {
     File dl = new File(GuestFiles.downloadDir());
     k.guest("mkdir -p '" + dl + "'; cd '" + dl + "'; echo x >'自检 ~vmcheck.bin'; echo x >'自检 ~vmcheck (2).bin'");  // 上次测到一半断了留下的
     SelfCheck.Report r = sc.run("127");
     for (SelfCheck.Item i : r.items) assertEquals(i.id + "：" + i.detail, best(i), i.state);
-    assertEquals(12, r.items.size());
-    assertEquals("通过 11 项，留意 1 项", r.summary());
+    assertEquals(13, r.items.size());
+    assertEquals("通过 12 项，留意 1 项", r.summary());
     assertTrue(item(r, "keys").detail, item(r, "keys").detail.contains("42 帧"));
     assertTrue(item(r, "install").detail, item(r, "install").detail.contains("2 个应用"));
     assertTrue(k.calls(), k.calls().contains("pm install-abandon 12345"));
@@ -311,7 +317,7 @@ public class SelfCheckTest {
     assertTrue(h.did.isEmpty());
     assertTrue(r.partial);
     assertEquals("测出来的留着", 3, r.count(SelfCheck.OK));
-    assertEquals(9, r.count(SelfCheck.SKIP));
+    assertEquals(10, r.count(SelfCheck.SKIP));
     assertTrue(r.summary(), r.summary().contains("没做完"));
     File f = new File(k.base, "r.txt");
     r.save(f);

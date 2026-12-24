@@ -1,0 +1,216 @@
+package com.xycs.vmbench
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.os.Looper
+import android.view.View
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import java.io.File
+import java.io.FileOutputStream
+import java.time.Duration
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+/** GPU 直通：「引擎与性能」里的两张图形卡、测试页、开发者选项的截图（app/build/ui-shots，gpu- 开头）；打开时要先确认 */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+class GpuShotTest {
+  @org.junit.Before fun compose() = freshCompose()
+
+  @org.junit.After fun done() = VmGfx.setForTest(null, null)
+
+  private fun shot(root: View, name: String, h: Int = 4200) {
+    AppState.refresh()
+    for (i in 0 until 8) {
+      androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+      Thread.sleep(30)  // 结果在后台线程里读
+      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+    }
+    root.measure(View.MeasureSpec.makeMeasureSpec(1233, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+    root.layout(0, 0, 1233, h)
+    val bmp = Bitmap.createBitmap(1233, h, Bitmap.Config.ARGB_8888)
+    root.draw(Canvas(bmp))
+    File("build/ui-shots").mkdirs()
+    FileOutputStream(File("build/ui-shots/gpu-$name.png")).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+  }
+
+  private fun texts(root: View): String {
+    val b = StringBuilder()
+    fun walk(n: android.view.accessibility.AccessibilityNodeInfo?, v: android.view.accessibility.AccessibilityNodeProvider, id: Int) {
+      val i = v.createAccessibilityNodeInfo(id) ?: return
+      i.text?.let { b.append(it).append('\n') }
+      i.contentDescription?.let { b.append(it).append('\n') }
+    }
+    fun find(v: View) {
+      v.accessibilityNodeProvider?.let { p -> for (id in -1..3000) runCatching { walk(null, p, id) } }
+      if (v is android.view.ViewGroup) for (k in 0 until v.childCount) find(v.getChildAt(k))
+    }
+    find(root)
+    return b.toString()
+  }
+
+  private class FakeVm : Process() {
+    override fun getOutputStream() = java.io.ByteArrayOutputStream()
+    override fun getInputStream() = java.io.ByteArrayInputStream(ByteArray(0))
+    override fun getErrorStream() = java.io.ByteArrayInputStream(ByteArray(0))
+    override fun waitFor() = 0
+    override fun exitValue() = throw IllegalThreadStateException()
+    override fun destroy() {}
+  }
+
+  private fun vm(p: Process?) = VmEngine::class.java.getDeclaredField("vm").apply { isAccessible = true }.set(engine, p)
+
+  /** 点有这几个字的那一块：从里往外找第一层能点的 */
+  private fun tapText(root: View, s: String) {
+    fun texts(n: SemanticsNode) = n.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text } +
+      n.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+    fun find(n: SemanticsNode): SemanticsNode? {
+      n.children.firstNotNullOfOrNull(::find)?.let { return it }
+      return if (texts(n).any { it.contains(s) }) generateSequence(n) { it.parent }.firstOrNull { it.config.contains(SemanticsActions.OnClick) } else null
+    }
+    fun views(v: View): Boolean {
+      if (v is androidx.compose.ui.node.RootForTest) find(v.semanticsOwner.unmergedRootSemanticsNode)?.let {
+        it.config[SemanticsActions.OnClick].action!!()
+        return true
+      }
+      return v is android.view.ViewGroup && (0 until v.childCount).any { views(v.getChildAt(it)) }
+    }
+    assertTrue("点不到「$s」", views(root))
+    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+  }
+
+  @Test fun shots() {
+    val lib = File(RuntimeEnvironment.getApplication().cacheDir, "gpushot").apply { mkdirs() }
+    for (n in listOf(GpuPass.DRIVER, GpuPass.HELLO)) File(lib, n).writeText("x")
+    RuntimeEnvironment.getApplication().applicationInfo.nativeLibraryDir = lib.path
+    for (k in listOf(VmEngine::class.java, VmStore::class.java)) k.getDeclaredField("inst").apply { isAccessible = true }.set(null, null)
+    val a = Robolectric.buildActivity(VmActivity::class.java).setup().get()
+    val root = a.window.decorView
+    val c = store.create("主力机")
+    val e = engine
+    e.setRunMode(0)
+    AppState.reset(Route.VmSettings(c.id), Route.Engine(c.id))
+    shot(root, "1-off")
+    assertFalse(c.gpuPass())
+
+    // 打开：安全模式下要一起换成快速模式，确认框里写明；点了才改
+    gpuPassOn(c)
+    val d = AppState.dialog!!
+    assertTrue(d.message!!, d.message!!.contains("直接访问手机的 GPU") && d.message!!.contains("对所有虚拟手机生效"))
+    assertEquals("打开并换模式", d.confirm)
+    assertFalse(c.gpuPass())
+    shot(root, "2-confirm", 2673)
+    d.onConfirm("")
+    AppState.dialog = null
+    assertTrue(c.gpuPass())
+    assertEquals(1, e.runMode())
+    shot(root, "3-on")
+    assertTrue(texts(root), texts(root).contains("界面用 Vulkan 画"))
+    AppState.reset(Route.VmSettings(c.id))
+    shot(root, "4-settings")
+
+    // 上次没成：原因和「再试一次」
+    store.prefs().edit().putString("gpuFail." + c.id, CohostGuard.Note(System.currentTimeMillis(), c.id, GpuGuard.reason("vmbuf", "errno=5")).toText()).commit()
+    AppState.reset(Route.VmSettings(c.id), Route.Engine(c.id))
+    shot(root, "5-failed")
+    val t = texts(root)
+    assertTrue(t, t.contains("上次没成") && t.contains("再试一次"))
+    e.gpuTryAgain(c)
+    e.setRunMode(0)
+    shot(root, "6-safe-mode")
+    assertTrue(texts(root).contains("换成快速模式"))
+    e.setRunMode(1)
+    // 附加内核参数写死了安全模式：不给「一起换」，说去哪改
+    store.prefs().edit().putString("extraArgs", "cohost=off").commit()
+    e.setGpuMode(c, GpuPass.STD)
+    gpuPassOn(c)
+    assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.contains("附加内核参数"))
+    assertFalse(c.gpuPass())
+    AppState.dialog = null
+    store.prefs().edit().remove("extraArgs").commit()
+
+    // 测试页
+    AppState.reset(Route.Developer, Route.GpuCheck(c.id))
+    shot(root, "7-check")
+    val r = GpuCheck.Report(System.currentTimeMillis(), a.packageManager.getPackageInfo(a.packageName, 0).versionName ?: "", "6 核 4096 MB")
+    r.end = CohostCheck.Report.DONE
+    r.cur = 1
+    val phone = GpuCheck.Judge(GpuCheck.PHONE)
+    for (l in listOf("GPU load PASS lib=libvulkan_vm.so", "GPU device PASS name=Turnip_Adreno_(TM)_830", "GPU triangle PASS crc=9a01", "GPU done pass=3 fail=0 skip=0")) phone.line(l)
+    r.parts[0] = phone.result(CohostCheck.ENDED, 0, 2100)
+    val vm = GpuCheck.Judge(GpuCheck.VM)
+    for (l in listOf("cohost: policy all, x", "G2 begin PASS v=1", "G2 done pass=1 fail=0 skip=0", "GPU load PASS", "GPU cb.import FAIL vk=-1000072003", "GPU done pass=1 fail=1 skip=0", "vinit: kgslpt: opens=3", "vinit: gpu-selftest 完，关机")) vm.line(l)
+    r.parts[1] = vm.result(CohostCheck.ENDED, 0, 9400)
+    r.save(File(c.logs(), GpuCheck.FILE))
+    AppState.reset(Route.Developer)
+    shot(root, "0")  // 真的离开一次，回来才重新读结果
+    AppState.reset(Route.Developer, Route.GpuCheck(c.id))
+    shot(root, "8-result")
+    assertTrue(texts(root), texts(root).contains("先别打开「${GpuPass.TITLE}」；点「复制」把结果发给开发者"))
+    // 测过没过：打开前的确认里先说；旧版本 App 测的、取消的不说
+    val rep = VmEngine.gpuCheckReport(c)
+    gpuPassOn(c, rep)
+    assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.startsWith("今天 ") && AppState.dialog!!.message!!.contains("没过：驱动在手机上能用"))
+    rep.old = true
+    gpuPassOn(c, rep)
+    assertTrue(AppState.dialog!!.message!!.startsWith(GPU_WARN))
+    AppState.dialog = null
+    e.setGpuMode(c, GpuPass.STD)
+    AppState.reset(Route.VmSettings(c.id), Route.Engine(c.id))
+    shot(root, "11-tested-bad")
+    // 真的点那张卡：结果要自己读出来
+    tapText(root, GpuPass.TITLE)
+    assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.contains("没过：驱动在手机上能用"))
+    AppState.dialog = null
+
+    // 兼容图形开着时打开：说清楚普通重启不行；上次的疑问，一点换回
+    e.setGpuMode(c, GpuPass.TURNIP)
+    VmGfx.setForTest(0, "")
+    e.current = c
+    vm(FakeVm())
+    shot(root, "12-needs-reopen")
+    assertTrue(texts(root), texts(root).contains("在虚拟机里点重启不行") && texts(root).contains("关机并重开"))
+    restartVm(c)
+    assertEquals("关机并重开", AppState.dialog!!.confirm)
+    e.importingSys = true
+    restartVm(c)
+    assertTrue(AppState.dialog!!.confirm == "重启" && AppState.dialog!!.message!!.contains("正在导入系统"))
+    e.importingSys = false
+    AppState.dialog = null
+    vm(null)
+    e.current = null
+    VmGfx.setForTest(0, null)
+    restartVm(c)
+    assertTrue(AppState.dialog!!.confirm == "重启" && AppState.dialog!!.message == null)
+    AppState.dialog = null
+    store.prefs().edit().putString("gpuSoft." + c.id, CohostGuard.Note(System.currentTimeMillis(), c.id, GpuGuard.hungText(125_000, "启动动画")).toText()).commit()
+    AppState.reset(Route.Detail(c.id))
+    shot(root, "13-soft")
+    assertTrue(texts(root), texts(root).contains("被你停掉了"))
+    tapText(root, "改用兼容图形")
+    assertFalse(c.gpuPass() || e.gpuSoft(c) != null)
+    AppState.reset(Route.Developer, Route.GpuCheck(c.id))
+    e.gpuCheckBusy = true
+    e.gpuCheckPart = 1
+    e.gpuCheckSeq = 2
+    shot(root, "9-running", 2673)
+    e.gpuCheckBusy = false
+    AppState.reset(Route.AppSettings, Route.Developer)
+    shot(root, "10-developer", 7200)
+    val dev = texts(root)
+    assertTrue(dev, dev.contains(GpuCheck.TITLE) && !dev.contains("GPU 转发自检"))
+  }
+}

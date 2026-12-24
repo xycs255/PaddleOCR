@@ -24,7 +24,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 // 这台的「设置」（S13）：名字 / 系统 / 开关、硬件、引擎入口、数据（快照 / 导出 / 复制 / 恢复出厂 / 删除）。
-// 开着时只能改名字和开关，硬件和系统关机后再改。c 的字段是普通变量，改完用 rev 通知界面重画。
+// 开着时只能改名字、刷新率和开关，硬件和系统关机后再改。c 的字段是普通变量，改完用 rev 通知界面重画。
 
 @Composable
 fun VmSettingsScreen(c: VmConfig) {
@@ -45,7 +45,7 @@ fun VmSettingsScreen(c: VmConfig) {
     item("tabs") { VmTabs(c, VmTab.Settings) }
     // 开着时的锁定提示
     item("lock") {
-      if (running) Callout("开着时只能改名字和开关；\n硬件和系统关机后再改", Tone.Warn, Ic.Lock, CalloutStyle.Box, modifier = Modifier.padding(top = 10.dp).semantics { liveRegion = LiveRegionMode.Polite })
+      if (running) Callout("开着时只能改名字、刷新率和开关；\n硬件和系统关机后再改", Tone.Warn, Ic.Lock, CalloutStyle.Box, modifier = Modifier.padding(top = 10.dp).semantics { liveRegion = LiveRegionMode.Polite })
     }
 
     item("basic-label") { SectionLabel("基本") }
@@ -66,6 +66,7 @@ fun VmSettingsScreen(c: VmConfig) {
           rev.intValue++
         })
         ToggleRow("开机完成后进入画面", null, c.autoEnter, { saveCfg(c, rev) { c.autoEnter = it } })
+        RefreshRow(c) { rev.intValue++ }
         ToggleRow("上网", if (running) "通过手机上网；下次开机生效" else null, c.net, { saveCfg(c, rev) { c.net = it } })
         AdbForwardRows(c) { saveCfg(c, rev) { c.adbForward = it } }
       }
@@ -100,7 +101,7 @@ fun VmSettingsScreen(c: VmConfig) {
           Spacer(Modifier.width(14.dp))
           Column(Modifier.weight(1f)) {
             T("引擎与性能", 15, p.text, FontWeight.SemiBold)
-            EngineSub()
+            EngineSub(c)
           }
           Spacer(Modifier.width(8.dp))
           AppIcon(Ic.Chevron, null, p.text3, 18.dp)
@@ -148,18 +149,39 @@ private fun saveCfg(c: VmConfig, rev: MutableIntState, f: () -> Unit) {
   rev.intValue++
 }
 
-/** 入口卡上的那行小字：自己读 tick（运行方式、开机状态变了就跟着变） */
+/** 屏幕刷新率：开着也能改，马上生效。自己读 tick：手机实际给多少、虚拟机现在多少会变 */
 @Composable
-private fun EngineSub() {
-  val p = LocalPal.current
+private fun RefreshRow(c: VmConfig, onDone: () -> Unit) {
   AppState.tick
-  T(engineSub(), 12, p.text2, lineHeight = 17, modifier = Modifier.padding(top = 2.dp))
+  val v = engine.refreshView(c)
+  ListRow("屏幕刷新率", sub = RefreshRate.text(v), value = if (c.refresh == 0) "自动" else "${c.refresh} Hz", chevron = true, onClick = { chooseRefresh(c, onDone) })
 }
 
-/** 「引擎与性能」入口的说明：现在选的运行方式 · 兼容图形（· 下次开机生效） */
-private fun engineSub(): String {
+/** 选刷新率（设置页、画面工具里都用它）：自动 + 手机这个分辨率下支持的 */
+internal fun chooseRefresh(c: VmConfig, onDone: () -> Unit) {
+  val v = engine.refreshView(c)
+  val hz = listOf(0) + v.choices.toList() + (if (c.refresh != 0 && c.refresh !in v.choices) listOf(c.refresh) else emptyList())
+  val names = hz.map { RefreshRate.name(it) + if (it != 0 && it !in v.choices) "（手机现在不支持，用 ${v.want} Hz）" else "" }
+  AppState.dialog = DialogSpec("屏幕刷新率", RefreshRate.text(v), "取消", cancel = null, items = names, selected = hz.indexOf(c.refresh), onPick = { i ->
+    if (hz[i] != c.refresh) engine.setRefresh(c, hz[i])
+    onDone()
+  })
+}
+
+/** 入口卡上的那行小字：自己读 tick（运行方式、开机状态变了就跟着变） */
+@Composable
+private fun EngineSub(c: VmConfig) {
+  val p = LocalPal.current
+  AppState.tick
+  T(engineSub(c), 12, p.text2, lineHeight = 17, modifier = Modifier.padding(top = 2.dp))
+}
+
+/** 「引擎与性能」入口的说明：现在选的运行方式 · 图形（· 下次开机生效） */
+private fun engineSub(c: VmConfig): String {
   val mode = if (engine.runMode() == 1) "快速模式" else "安全模式"
-  return mode + " · 兼容图形" + if (engine.runModeStale()) " · 下次开机生效" else ""
+  val gpu = c.gpuPass() && engine.gpuBlockedWhy(c) == null
+  val stale = engine.runModeStale() || engine.isRunning(c) && gpu != engine.gpuPassNow(c)
+  return mode + (if (gpu) " · GPU 直通" else if (c.gpuPass()) " · 兼容图形（GPU 直通没用上）" else " · 兼容图形") + if (stale) " · 下次开机生效" else ""
 }
 
 /** 顶栏的「更多操作」 */

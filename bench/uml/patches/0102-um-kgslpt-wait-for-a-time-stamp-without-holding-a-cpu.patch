@@ -1,0 +1,234 @@
+Subject: [PATCH] um: kgslpt: wait for a time stamp without holding a CPU
+
+The host's WAITTIMESTAMP would keep the virtual CPU for as long as the GPU
+works. Look for a moment (kgslpt_spin_us=, 50), then sleep on a fence for the
+time stamp, and ask the host once it is there: the caller gets the host's own
+answer, as Turnip takes a wrong one for a lost device.
+
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+index 41f43002a..770e6503c 100644
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -48,7 +48,7 @@ obj-$(CONFIG_UML_PCI_OVER_VFIO) += vfio_uml.o
+ obj-$(CONFIG_UML_GOLDFISH_PIPE) += goldfish_pipe_kern.o goldfish_pipe_user.o
+ obj-$(CONFIG_UML_VMSND) += vmsnd_kern.o vmsnd_user.o
+ obj-$(CONFIG_UML_KGSLPT) += kgslpt_kern.o kgslpt_marshal.o kgslpt_rules.o
+-obj-$(CONFIG_UML_KGSLPT) += kgslpt_fence.o kgslpt_fence_user.o
++obj-$(CONFIG_UML_KGSLPT) += kgslpt_fence.o kgslpt_fence_user.o kgslpt_wait.o
+ obj-$(CONFIG_UML_KGSLPT) += hostfd_kern.o hostfd_user.o vmbuf_kern.o vmbuf_user.o dmaheap_kern.o
+ obj-$(CONFIG_UML_KGSLPT_SELFTEST) += kgslpt_test.o
+ 
+diff --git a/arch/um/drivers/kgslpt_wait.c b/arch/um/drivers/kgslpt_wait.c
+new file mode 100644
+index 000000000..438418ee3
+--- /dev/null
++++ b/arch/um/drivers/kgslpt_wait.c
+@@ -0,0 +1,208 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID for the guest (android/docs/gpu-turnip.md,
++ * section 3.3).
++ *
++ * In the host this call sleeps until the GPU has reached a time stamp, for a
++ * frame's time or for ever, and with it would sleep the virtual CPU it is made
++ * on. So the guest's task sleeps here instead, on a fence for the time stamp
++ * (kgslpt_fence.c), after a short look whether it is worth it: the GPU is often
++ * done within microseconds, less than it takes to go to sleep.
++ *
++ * What the caller gets is the host's own answer all the same: once the time
++ * stamp is there the host is asked with the same ioctl, which then has nothing
++ * to wait for, and says 0, or what became of the context (-EPROTO after a GPU
++ * fault, -EDEADLK, -ENOENT). Turnip takes a wrong number here for a lost
++ * device. -ETIMEDOUT and -ERESTARTSYS are ours.
++ *
++ * There is no fence for a time stamp that nothing was submitted for yet
++ * (-EINVAL). Nor does the host wait for one, unless the context has time stamps
++ * of its owner's (KGSL_CONTEXT_USER_GENERATED_TS). That it does wait is known
++ * by asking, and then all there is to do is to look now and then.
++ */
++#include <linux/errno.h>
++#include <linux/err.h>
++#include <linux/hrtimer.h>
++#include <linux/jiffies.h>
++#include <linux/ktime.h>
++#include <linux/limits.h>
++#include <linux/math64.h>
++#include <linux/moduleparam.h>
++#include <linux/sched.h>
++#include <linux/sched/signal.h>
++#include <linux/slab.h>
++#include <asm/processor.h>
++#include <os.h>
++#include "kgslpt_fence.h"
++
++/* how long to look before going to sleep */
++static unsigned int kgslpt_spin_us = 50;
++core_param(kgslpt_spin_us, kgslpt_spin_us, uint, 0644);
++
++/* between two looks when there is no fence */
++#define KGSLPT_POLL_NS		(1 * NSEC_PER_MSEC)
++/*
++ * For the host's answer when the time stamp is there. It comes from a work
++ * item of the driver's: that takes a moment, not this long.
++ */
++#define KGSLPT_REAP_MS		100
++
++struct kgslpt_wait_stats kgslpt_wait_stats;
++
++/* for the host: kmalloc() memory, which every host process maps */
++struct kgslpt_wait_buf {
++	struct kgslpt_waittimestamp_ctxtid wait;
++	struct kgslpt_readtimestamp_ctxtid read;
++	struct kgslpt_timestamp_event event;
++	struct kgslpt_fd fd;
++};
++
++/* a tick may end a host call: that is no signal of the guest's */
++static long wait_ioctl(int host_fd, unsigned int cmd, void *arg)
++{
++	long ret;
++
++	while ((ret = os_ioctl_generic(host_fd, cmd, (unsigned long)arg)) == -EINTR &&
++	       !signal_pending(current))
++		cond_resched();
++	return ret;
++}
++
++/* 1: the GPU is past the time stamp, 0: not yet, -errno */
++static int wait_retired(int host_fd, struct kgslpt_wait_buf *b)
++{
++	long ret;
++
++	b->read.context_id = b->wait.context_id;
++	b->read.type = KGSLPT_TIMESTAMP_RETIRED;
++	b->read.timestamp = 0;
++	ret = wait_ioctl(host_fd, KGSLPT_IOCTL_READTIMESTAMP_CTXTID, &b->read);
++	if (ret)
++		return ret < 0 ? ret : -EIO;
++	/* they go round, as timestamp_cmp() in the host's driver has it */
++	return (s32)(b->read.timestamp - b->wait.timestamp) >= 0;
++}
++
++/* the host's own answer, within ms: -ETIMEDOUT if it has none yet */
++static long wait_host(int host_fd, struct kgslpt_wait_buf *b, unsigned int ms)
++{
++	b->wait.timeout = ms;
++	return wait_ioctl(host_fd, KGSLPT_IOCTL_WAITTIMESTAMP_CTXTID, &b->wait);
++}
++
++/* a fence for the time stamp, or ERR_PTR(): -EINVAL if there can be none yet */
++static struct dma_fence *wait_fence(int host_fd, struct kgslpt_wait_buf *b)
++{
++	long ret;
++
++	b->fd.fd = -1;
++	b->event = (struct kgslpt_timestamp_event) {
++		.type = KGSLPT_TIMESTAMP_EVENT_FENCE,
++		.timestamp = b->wait.timestamp,
++		.context_id = b->wait.context_id,
++		.priv = (unsigned long)&b->fd,
++		.len = sizeof(b->fd),
++	};
++	ret = wait_ioctl(host_fd, KGSLPT_IOCTL_TIMESTAMP_EVENT, &b->event);
++	if (ret < 0)
++		return ERR_PTR(ret);
++	if (b->fd.fd < 0)
++		return ERR_PTR(-EIO);
++	return kgslpt_fence_create(b->fd.fd);
++}
++
++static void wait_nap(void)
++{
++	ktime_t t = ns_to_ktime(KGSLPT_POLL_NS / 2);
++
++	set_current_state(TASK_INTERRUPTIBLE);
++	schedule_hrtimeout_range(&t, KGSLPT_POLL_NS / 2, HRTIMER_MODE_REL);
++}
++
++/*
++ * Until the time stamp is there, or the context cannot get there: the host's
++ * answer. ms: as in the ioctl, 0 is for ever, and so is what the host's
++ * msecs_to_jiffies() takes for negative.
++ */
++static long wait_do(int host_fd, struct kgslpt_wait_buf *b, unsigned int ms)
++{
++	const bool forever = !ms || ms > INT_MAX;
++	const u64 start = ktime_get_ns(), end = start + (u64)ms * NSEC_PER_MSEC;
++	const u64 spin = start + (u64)min(READ_ONCE(kgslpt_spin_us), 10000U) * NSEC_PER_USEC;
++	atomic_long_t *how = &kgslpt_wait_stats.done;
++	bool fence = true;		/* try to get one */
++	bool ask = false;		/* the host, although the time stamp is not there */
++	unsigned int naps = 0;
++	struct dma_fence *f;
++	long left, ret;
++	u64 now;
++
++	for (;;) {
++		/* < 0: the host has something against the context, and will say what */
++		ret = wait_retired(host_fd, b);
++		if (ret || ask) {
++			ret = wait_host(host_fd, b, ret > 0 ? KGSLPT_REAP_MS : 1);
++			if (ret != -ETIMEDOUT) {
++				atomic_long_inc(how);
++				return ret;
++			}
++			ask = false;
++		}
++		if (signal_pending(current))
++			return -ERESTARTSYS;	/* as from the wait in the host */
++		now = ktime_get_ns();
++		if (!forever && now >= end)
++			return -ETIMEDOUT;
++		if (now < spin && !need_resched()) {
++			how = &kgslpt_wait_stats.spun;
++			cpu_relax();
++			continue;
++		}
++		if (!fence) {
++			how = &kgslpt_wait_stats.polled;
++			wait_nap();
++			/* a context that was lost to a GPU fault meanwhile never gets there */
++			ask = !(++naps % 128);
++			continue;
++		}
++
++		fence = false;
++		ask = true;
++		f = wait_fence(host_fd, b);
++		if (IS_ERR(f)) {
++			/* no fd left; or nothing submitted: an error, or will the host wait for it? */
++			how = &kgslpt_wait_stats.done;
++			continue;
++		}
++		how = &kgslpt_wait_stats.slept;
++		left = MAX_SCHEDULE_TIMEOUT;
++		if (!forever)
++			left = msecs_to_jiffies(div_u64(end - now, NSEC_PER_MSEC)) + 1;
++		ret = dma_fence_wait_timeout(f, true, left);
++		dma_fence_put(f);
++		if (ret < 0)
++			return ret;
++		/* done, or out of time: the top of the loop finds out which */
++	}
++}
++
++long kgslpt_wait(int host_fd, const struct kgslpt_waittimestamp_ctxtid *w)
++{
++	struct kgslpt_wait_buf *b = kzalloc_obj(*b);
++	long ret;
++
++	if (!b)
++		return -ENOMEM;
++	atomic_long_inc(&kgslpt_wait_stats.n);
++	b->wait = *w;
++	ret = wait_do(host_fd, b, w->timeout);
++	kfree(b);
++	/* the host's own: a host call that was cut short because a signal came */
++	if (ret == -EINTR)
++		ret = -ERESTARTSYS;
++	if (ret == -ETIMEDOUT)
++		atomic_long_inc(&kgslpt_wait_stats.timeouts);
++	else if (ret == -ERESTARTSYS)
++		atomic_long_inc(&kgslpt_wait_stats.intr);
++	return ret;
++}

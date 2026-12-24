@@ -25,7 +25,7 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 // 这台的「引擎与性能」（S14）：运行方式（全局的）、图形。
-// 运行方式是全局设置（engine.runMode），所有虚拟手机共用，下次开机生效。图形现在只有一种（gfxstream），没得选。
+// 运行方式是全局设置（engine.runMode），所有虚拟手机共用，下次开机生效。图形是每台自己的：兼容（gfxstream）或 GPU 直通（GpuPassUi.kt）。
 
 @Composable
 fun EngineScreen(c: VmConfig) {
@@ -43,18 +43,8 @@ fun EngineScreen(c: VmConfig) {
     item("run-label") { SectionLabel("运行方式", hint = "对所有虚拟手机生效") }
     item("run") { RunModeCards() }
 
-    item("gfx-label") { SectionLabel("图形") }
-    item("gfx") {
-      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        // 兼容：现在用的就是它（gfxstream）
-        ChoiceCard(
-          "兼容", "gfxstream", true, {}, icon = Ic.Screen, iconTone = Tone.Accent, badge = "正在用", radius = Dim.R28,
-          content = {
-            T("画面转给手机的 GPU 来画，现在只有这一种，没得选", 13, p.text2, lineHeight = 20, modifier = Modifier.padding(top = 12.dp))
-          },
-        )
-      }
-    }
+    item("gfx-label") { SectionLabel("图形", hint = "只管这台") }
+    item("gfx") { GpuModeCards(c) }
 
     item("lab") {
       AppCard(

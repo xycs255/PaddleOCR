@@ -732,7 +732,7 @@ final class CohostCheck {
     if (again) Thread.currentThread().interrupt();
   }
 
-  private static Integer exitOf(Process p) {
+  static Integer exitOf(Process p) {
     try {
       return p.exitValue();
     } catch (IllegalThreadStateException running) {

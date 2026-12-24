@@ -1,0 +1,94 @@
+Subject: [PATCH] um: kgslpt: /dev/vmbuf: look errno up anew after a pause
+
+relax() lets others have the CPU, and the call may go on in another host
+thread. The C library declares the function that says where errno is const,
+so the compiler may keep the address of the first thread's. It does not today;
+now it cannot.
+
+diff --git a/arch/um/drivers/vmbuf_user.c b/arch/um/drivers/vmbuf_user.c
+index 320721f02..f4d452ee1 100644
+--- a/arch/um/drivers/vmbuf_user.c
++++ b/arch/um/drivers/vmbuf_user.c
+@@ -100,6 +100,16 @@ static void vmbuf_close(void)
+ 	v.fd = -1;
+ }
+ 
++/*
++ * The error of a call that returned n, or 0. A function of its own: relax()
++ * may come back in another host thread, and the C library lets the compiler
++ * keep the address of errno, which is another one there.
++ */
++static __attribute__((__noinline__)) int err_of(long n)
++{
++	return n < 0 ? errno : 0;
++}
++
+ /*
+  * After a call that failed with e: nothing has happened yet, try again? A wait
+  * ends with EAGAIN after a slice, and with EINTR at every tick of the guest's.
+@@ -122,15 +132,15 @@ static int vmbuf_connect(long long end, void (*relax)(void))
+ 	/* the first is for connect() too, which waits when nobody accepts */
+ 	if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &v.slice, sizeof(v.slice)) ||
+ 	    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &v.slice, sizeof(v.slice)))
+-		goto fail;
+-	while (connect(fd, (struct sockaddr *) &v.sun, v.sun_len)) {
+-		if (!again(errno, end, relax))
+-			goto fail;
++		e = err_of(-1);
++	else
++		do {
++			e = err_of(connect(fd, (struct sockaddr *) &v.sun, v.sun_len));
++		} while (e && again(e, end, relax));
++	if (!e) {
++		v.fd = fd;
++		return 0;
+ 	}
+-	v.fd = fd;
+-	return 0;
+-fail:
+-	e = errno;
+ 	close(fd);
+ 	return e == EAGAIN || e == EINTR ? -ETIMEDOUT : -e;
+ }
+@@ -211,10 +221,12 @@ static int vmbuf_reply(long n, int *fd)
+ static int vmbuf_ask(int *fd, long long end, void (*relax)(void))
+ {
+ 	long n;
++	int e;
+ 
+ 	do {
+ 		n = send(v.fd, &v.req, sizeof(v.req), MSG_NOSIGNAL);
+-	} while (n < 0 && again(errno, end, relax));
++		e = err_of(n);
++	} while (e && again(e, end, relax));
+ 	if (n == sizeof(v.req)) {
+ 		do {
+ 			v.iov.iov_base = &v.rep;
+@@ -225,7 +237,8 @@ static int vmbuf_ask(int *fd, long long end, void (*relax)(void))
+ 			v.mh.msg_control = v.ctl.buf;
+ 			v.mh.msg_controllen = sizeof(v.ctl.buf);
+ 			n = recvmsg(v.fd, &v.mh, MSG_CMSG_CLOEXEC);
+-		} while (n < 0 && again(errno, end, relax));
++			e = err_of(n);
++		} while (e && again(e, end, relax));
+ 		if (n >= 0) {
+ 			/* an empty message can bring fds as well */
+ 			int err = vmbuf_reply(n, fd);
+@@ -235,7 +248,7 @@ static int vmbuf_ask(int *fd, long long end, void (*relax)(void))
+ 	} else if (n >= 0) {
+ 		return -EPROTO;
+ 	}
+-	switch (errno) {
++	switch (e) {
+ 	case EAGAIN:
+ 	case EINTR:
+ 		return -ETIMEDOUT;
+@@ -243,7 +256,7 @@ static int vmbuf_ask(int *fd, long long end, void (*relax)(void))
+ 	case ENOTCONN:
+ 		return -EPIPE;
+ 	}
+-	return -errno;
++	return -e;
+ }
+ 
+ int vmbuf_user_call(const struct vmbuf_req *q, struct vmbuf_rep *p, int *fd,

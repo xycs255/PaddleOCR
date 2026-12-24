@@ -23,8 +23,8 @@ ok() { echo "ok: $*"; }
 echo "输出目录：$OUT"
 export ASAN_OPTIONS=detect_leaks=0
 
-# 契约（android/docs/gpu-passthrough.md §13.2）里的全部步骤名；这份是写死的，程序里的表要与它一致
-EXPECTED_STEPS="begin open getprop.devinfo getprop.model getprop.repeat ctx mem.alloc mem.mmap mem.identity mem.rw mem.getinfo mem.munmap mem.remap mem.free neg.unknown neg.mismatch neg.e2big neg.sizebytes neg.badptr neg.tagged perf.loop close proc.reconcile acl.fork k.gate k.rules k.unknown k.mismatch k.e2big k.getprop k.efault k.rollback k.hist k.timing k.done"
+# 契约（android/docs/gpu-passthrough.md §13.2 和 gpu-turnip.md §3 的 heap / fence / 上限）里的全部步骤名；这份是写死的，程序里的表要与它一致
+EXPECTED_STEPS="begin open getprop.devinfo getprop.model getprop.repeat ctx mem.alloc mem.mmap mem.identity mem.rw mem.getinfo mem.munmap mem.remap mem.free neg.unknown neg.mismatch neg.e2big neg.sizebytes neg.badptr neg.tagged perf.loop heap.alloc heap.mmap heap.import heap.free fence.export fence.merge fence.future fence.pending quota map.flush close proc.reconcile mem.reconcile acl.fork k.gate k.rules k.unknown k.mismatch k.e2big k.getprop k.efault k.rollback k.import k.submit k.fence k.hist k.timing k.done"
 LINE_RE='^G2 [a-z0-9_.]+ (PASS|FAIL|SKIP)( [A-Za-z0-9_.=:+-]+)*$'
 DONE_RE='^G2 done pass=[0-9]+ fail=[0-9]+ skip=[0-9]+$'
 
@@ -76,8 +76,8 @@ set -e
 [ -s "$OUT/nodev.err" ] && fail "无设备：stderr 不空（ASan/UBSan 报告？）" || ok "无设备：ASan/UBSan 无报告"
 check_output "$OUT/nodev.txt" "无设备"
 grep -q '^G2 begin PASS ' "$OUT/nodev.txt" && grep -q '^G2 open FAIL errno=ENOENT$' "$OUT/nodev.txt" && ok "无设备：begin PASS、open FAIL errno=ENOENT" || fail "无设备：begin / open 行不对"
-[ "$(grep -c 'SKIP reason=no_open$' "$OUT/nodev.txt")" = 23 ] && ok "无设备：其余 23 个步骤（22 步 + k.done）都是 SKIP reason=no_open" || fail "无设备：SKIP no_open 行数不是 23"
-[ "$(tail -n 1 "$OUT/nodev.txt")" = "G2 done pass=1 fail=1 skip=23" ] && ok "无设备：done pass=1 fail=1 skip=23" || fail "无设备：done 行不对"
+[ "$(grep -c 'SKIP reason=no_open$' "$OUT/nodev.txt")" = 34 ] && ok "无设备：其余 34 个步骤（33 步 + k.done）都是 SKIP reason=no_open" || fail "无设备：SKIP no_open 行数不是 34"
+[ "$(tail -n 1 "$OUT/nodev.txt")" = "G2 done pass=1 fail=1 skip=34" ] && ok "无设备：done pass=1 fail=1 skip=34" || fail "无设备：done 行不对"
 
 # ---------- 5) 假转发层：完整流程 ----------
 gcc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -I"$REPO/bench/native" -I"$HERE" -o "$OUT/ks-fake-asan" "$HERE/kgslpt-selftest-fake.c"
@@ -85,55 +85,86 @@ gcc -std=gnu11 -Wall -Wextra -Werror -O1 -g -I"$REPO/bench/native" -I"$HERE" -o 
 ok "host gcc 编 ks-fake（普通 + ASan/UBSan，-Werror）"
 cat > "$OUT/ktest-good.txt" <<'KT'
 G2 k.gate PASS borrower=1 cohost=1
-G2 k.rules PASS rules=7
+G2 k.rules PASS rules=19
 G2 k.unknown PASS
 G2 k.mismatch PASS
 G2 k.e2big PASS
 G2 k.getprop PASS
 G2 k.efault PASS
 G2 k.rollback PASS
+G2 k.import PASS
+G2 k.submit PASS
+G2 k.fence PASS
 G2 k.hist PASS
 G2 k.timing PASS ns_per_call=180 distinct=900
-G2 k.done PASS pass=10 fail=0
+G2 k.done PASS pass=13 fail=0
 KT
 rm -f "$OUT/fstat.txt"
 set +e
-KS_DEV=/dev/fake-kgsl KS_PROC_STAT="$OUT/fstat.txt" KS_PROC_TEST="$OUT/ktest-good.txt" "$OUT/ks-fake" > "$OUT/fake.txt" 2> "$OUT/fake.err"
+KS_DEV=/dev/fake-kgsl KS_HEAP=/dev/fake-heap KS_PROC_STAT="$OUT/fstat.txt" KS_PROC_TEST="$OUT/ktest-good.txt" "$OUT/ks-fake" > "$OUT/fake.txt" 2> "$OUT/fake.err"
 RC=$?
 set -e
 [ "$RC" = 0 ] && ok "假转发层：退出码 0" || { fail "假转发层：退出码 $RC"; cat "$OUT/fake.txt" >&2; }
 check_output "$OUT/fake.txt" "假转发层"
-[ "$(tail -n 1 "$OUT/fake.txt")" = "G2 done pass=35 fail=0 skip=0" ] && ok "假转发层：done pass=35 fail=0 skip=0（与计划里的黄金样例同一个数）" || fail "假转发层：done 不是 pass=35 fail=0 skip=0（$(tail -n 1 "$OUT/fake.txt")）"
-grep -E '^G2 (mem.identity|mem.mmap|neg.badptr|neg.mismatch|perf.loop|acl.fork|proc.reconcile) ' "$OUT/fake.txt" | sed 's/^/    /'
+[ "$(tail -n 1 "$OUT/fake.txt")" = "G2 done pass=49 fail=0 skip=0" ] && ok "假转发层：done pass=49 fail=0 skip=0" || fail "假转发层：done 不是 pass=49 fail=0 skip=0（$(tail -n 1 "$OUT/fake.txt")）"
+grep -E '^G2 (mem.identity|mem.mmap|neg.badptr|neg.mismatch|perf.loop|heap.import|fence.pending|quota|map.flush|acl.fork|proc.reconcile|mem.reconcile) ' "$OUT/fake.txt" | sed 's/^/    /'
 # 步骤顺序 = 契约顺序
 grep -E '^G2 [a-z0-9_.]+ ' "$OUT/fake.txt" | awk '{print $2}' | grep -v '^done$' | tr '\n' ' ' | sed 's/ $//' > "$OUT/fake.order"
 [ "$(cat "$OUT/fake.order")" = "$EXPECTED_STEPS" ] && ok "假转发层：步骤顺序 = 契约顺序" || { fail "假转发层：步骤顺序不对"; cat "$OUT/fake.order" >&2; }
 # ASan 版：不该有任何报告（mem.identity 在 ASan 下会因为 0x2000000000 是影子内存而 FAIL，那是 host 的限制，不看它）
 rm -f "$OUT/fstat.txt"
 set +e
-KS_DEV=/dev/fake-kgsl KS_PROC_STAT="$OUT/fstat.txt" KS_PROC_TEST="$OUT/ktest-good.txt" "$OUT/ks-fake-asan" > "$OUT/fake-asan.txt" 2> "$OUT/fake-asan.err"
+KS_DEV=/dev/fake-kgsl KS_HEAP=/dev/fake-heap KS_PROC_STAT="$OUT/fstat.txt" KS_PROC_TEST="$OUT/ktest-good.txt" "$OUT/ks-fake-asan" > "$OUT/fake-asan.txt" 2> "$OUT/fake-asan.err"
 set -e
 [ -s "$OUT/fake-asan.err" ] && { fail "假转发层（ASan）：stderr 不空"; head -20 "$OUT/fake-asan.err" >&2; } || ok "假转发层（ASan/UBSan）：无报告"
 check_output "$OUT/fake-asan.txt" "假转发层（ASan）"
+# 故意弄坏假转发层的一处：自检要报得出来，而且是这一步报、只有这几步报（假转发层里 bug("…") 的各处）
+expect_bug() { # expect_bug <名字> <状态> <该是这个状态的步骤，按输出顺序，空格隔开>
+  local got rc=0
+  rm -f "$OUT/fstat.txt"
+  KS_FAKE_BUG="$1" KS_DEV=/dev/fake-kgsl KS_HEAP=/dev/fake-heap KS_PROC_STAT="$OUT/fstat.txt" KS_PROC_TEST="$OUT/ktest-good.txt" \
+    "$OUT/ks-fake" > "$OUT/bug-$1.txt" 2> "$OUT/bug-$1.err" || rc=$?
+  got=$(awk -v s="$2" '$3 == s && $2 != "done" { printf "%s%s", n++ ? " " : "", $2 }' "$OUT/bug-$1.txt")
+  if [ "$got" = "$3" ] && [ "$rc" = "$([ "$2" = FAIL ] && echo 1 || echo 0)" ] && tail -n 1 "$OUT/bug-$1.txt" | grep -Eq "$DONE_RE"; then
+    ok "弄坏 $1：$2 = $3"
+  else
+    fail "弄坏 $1：退出码 $rc，$2 = [$got]，想要 [$3]"; grep -E ' (FAIL|SKIP) ' "$OUT/bug-$1.txt" >&2 || true
+  fi
+}
+expect_bug noheap FAIL "heap.alloc map.flush"          # 堆不让开
+expect_bug noimport FAIL "heap.import"                 # 导入被拒
+expect_bug nowindow FAIL "heap.mmap"                   # 映射不在窗口里
+expect_bug memleak FAIL "heap.free mem.reconcile"      # 内存的账不还
+expect_bug badmerge FAIL "fence.merge"                 # 合并出来的 fence 不响
+expect_bug earlyfence FAIL "fence.pending"             # 没到就说到了
+expect_bug earlywait FAIL "fence.future fence.pending" # 等待不等就回 0
+expect_bug futurefence FAIL "fence.future"             # 没提交过的也睡着等
+expect_bug deadfence FAIL "fence.pending"              # 上下文没了还不响
+expect_bug nouserts SKIP "fence.pending"               # 宿主不给「用户自己的时间戳」：跳过，不算失败
+expect_bug fenceleak FAIL "mem.reconcile"              # fence 不还
+expect_bug noquota FAIL "quota"                        # 上限不管用
+expect_bug lostmap FAIL "map.flush"                    # 冲刷把设备映射收走了
+expect_bug staledata FAIL "map.flush"                  # 冲刷把设备映射换成了别的页
+expect_bug oldkernel FAIL "heap.import heap.free mem.reconcile" # /proc/kgslpt 没有 mem / fence 行
 # 没开同址：open 回 ENODEV
 set +e
-KS_FAKE_ENODEV=1 KS_DEV=/dev/fake-kgsl KS_PROC_STAT="$OUT/fstat.txt" "$OUT/ks-fake" > "$OUT/enodev.txt" 2> "$OUT/enodev.err"
+KS_FAKE_ENODEV=1 KS_DEV=/dev/fake-kgsl KS_HEAP=/dev/fake-heap KS_PROC_STAT="$OUT/fstat.txt" "$OUT/ks-fake" > "$OUT/enodev.txt" 2> "$OUT/enodev.err"
 RC=$?
 set -e
 [ "$RC" = 3 ] && ok "ENODEV：退出码 3" || fail "ENODEV：退出码 $RC（想要 3）"
 check_output "$OUT/enodev.txt" "ENODEV"
 grep -q '^G2 open SKIP reason=not_cohost$' "$OUT/enodev.txt" && ok "ENODEV：open SKIP reason=not_cohost" || fail "ENODEV：open 行不对"
-[ "$(tail -n 1 "$OUT/enodev.txt")" = "G2 done pass=1 fail=0 skip=24" ] && ok "ENODEV：done pass=1 fail=0 skip=24（与摘要测试夹具一致）" || fail "ENODEV：done 行不对"
+[ "$(tail -n 1 "$OUT/enodev.txt")" = "G2 done pass=1 fail=0 skip=35" ] && ok "ENODEV：done pass=1 fail=0 skip=35" || fail "ENODEV：done 行不对"
 
 # 内核没带 kgslpt=1：节点不存在（ENOENT），state 行 gate=disabled -> open SKIP reason=disabled，退出码 3，不是 FAIL
 set +e
-KS_FAKE_DISABLED=1 KS_DEV=/dev/fake-kgsl KS_PROC_STAT="$OUT/fstat-dis.txt" "$OUT/ks-fake" > "$OUT/disabled.txt" 2> "$OUT/disabled.err"
+KS_FAKE_DISABLED=1 KS_DEV=/dev/fake-kgsl KS_HEAP=/dev/fake-heap KS_PROC_STAT="$OUT/fstat-dis.txt" "$OUT/ks-fake" > "$OUT/disabled.txt" 2> "$OUT/disabled.err"
 RC=$?
 set -e
 [ "$RC" = 3 ] && ok "disabled：退出码 3" || fail "disabled：退出码 $RC（想要 3）"
 check_output "$OUT/disabled.txt" "disabled"
 grep -q '^G2 open SKIP reason=disabled$' "$OUT/disabled.txt" && ok "disabled：open SKIP reason=disabled" || fail "disabled：open 行不对"
-[ "$(tail -n 1 "$OUT/disabled.txt")" = "G2 done pass=1 fail=0 skip=24" ] && ok "disabled：done pass=1 fail=0 skip=24" || fail "disabled：done 行不对"
+[ "$(tail -n 1 "$OUT/disabled.txt")" = "G2 done pass=1 fail=0 skip=35" ] && ok "disabled：done pass=1 fail=0 skip=35" || fail "disabled：done 行不对"
 
 # ---------- 6) /proc/kgslpt 解析：用做出来的样本（/dev/null 当设备：open 成功，ioctl 全 ENOTTY）----------
 cat > "$OUT/stat-canned.txt" <<'ST'
@@ -141,7 +172,7 @@ kgslpt v1
 state enabled=1 gate=ok opens=1 releases=1 live=0 hostfds=0 hostmaps=0 hostmaps_total=1 hostmap_closes=1 mmap_err=0 fault_sigbus=0 open_refused=0 fault_uaccess=0 closes_dead=0 protect_refused=0
 calls total=10 ok=5 host_err=0 unknown=1 mismatch=1 e2big=1 einval=1 enomem=0 efault_pre=1 efault_post=0 rollback=0 rollback_fail=0 refused=0 quota_refused=0 acl_denied=2 bounce_max=40
 cmd GETPROPERTY cmd=0xc0180902 n=1000 err=0 ovh_p50_ns=3000 ovh_p99_ns=7500 host_p50_ns=2500 host_p99_ns=4000
-unknown 0 cmd=0xc0140938 kind=unknown seq=1 pid=37 comm=kgslpt-selftest
+unknown 0 cmd=0xc020093a kind=unknown seq=1 pid=37 comm=kgslpt-selftest
 end
 ST
 set +e
@@ -154,7 +185,7 @@ check_output "$OUT/canned.txt" "样本"
 grep -q '^G2 begin PASS .* cohost=1$' "$OUT/canned.txt" && ok "样本：state gate=ok -> begin cohost=1" || fail "样本：begin 没读到 cohost=1"
 grep -q '^G2 proc.reconcile PASS opens=1 releases=1 hostfds=0 hostmaps=0 efault_pre=1 efault_post=0$' "$OUT/canned.txt" && ok "样本：proc.reconcile 读到 state / calls 的键" || fail "样本：proc.reconcile 行不对"
 grep -q '^G2 neg.unknown FAIL ret=-1 errno=ENOTTY before=1 counter=1$' "$OUT/canned.txt" && ok "样本：计数没变 -> neg.unknown FAIL（判「恰好 +1」）" || fail "样本：neg.unknown 行不对"
-grep -q '^G2 k.done PASS pass=10 fail=0$' "$OUT/canned.txt" && [ "$(grep -c '^G2 k\.' "$OUT/canned.txt")" = 11 ] && ok "样本：11 行 k.* 原样转出" || fail "样本：k.* 转出不对"
+grep -q '^G2 k.done PASS pass=13 fail=0$' "$OUT/canned.txt" && [ "$(grep -c '^G2 k\.' "$OUT/canned.txt")" = 14 ] && ok "样本：14 行 k.* 原样转出" || fail "样本：k.* 转出不对"
 # 缺 /proc/kgslpt
 set +e
 KS_DEV=/dev/null KS_PROC_STAT=/nonexistent/stat KS_PROC_TEST=/nonexistent/test "$OUT/ks-host" > "$OUT/noproc.txt" 2> "$OUT/noproc.err"
@@ -183,7 +214,7 @@ grep -q '^G2 k.format FAIL bad_lines=3$' "$OUT/badk.txt" && grep -q '^G2 k.done 
 if command -v javac >/dev/null 2>&1; then
   JD="$OUT/g2out-classes"; rm -rf "$JD"; mkdir -p "$JD"
   JP="$REPO/bench/android"
-  javac -encoding UTF-8 -d "$JD" "$JP/app/src/main/java/com/xycs/vmbench/LogDigest.java" "$JP/app/src/main/java/com/xycs/vmbench/GpuVerdict.java" "$JP/tools/G2OutputCheck.java" 2>&1 | grep -v '^Picked up' || true
+  javac -encoding UTF-8 -d "$JD" "$JP/app/src/main/java/com/xycs/vmbench/LogDigest.java" "$JP/app/src/main/java/com/xycs/vmbench/GpuVerdict.java" "$JP/app/src/main/java/com/xycs/vmbench/HostProcs.java" "$JP/tools/G2OutputCheck.java" 2>&1 | grep -v '^Picked up' || true
   # 期望：假转发层完整跑 = PASS；ENODEV = SKIP；无设备（ENOENT）= FAIL；/dev/null 样本 = FAIL
   if java -cp "$JD" com.xycs.vmbench.G2OutputCheck PASS "$OUT/fake.txt" SKIP "$OUT/enodev.txt" FAIL "$OUT/nodev.txt" FAIL "$OUT/canned.txt" FAIL "$OUT/badk.txt" 2>&1 | grep -v '^Picked up' | tee "$OUT/g2out.txt" | tail -3 | grep -q 'G2OutputCheck PASSED'; then ok "Java 摘要解析（LogDigest.G2）吃真实输出：结论与程序自己的 done 行一致"; else fail "Java 摘要解析对真实输出不一致"; cat "$OUT/g2out.txt" >&2; fi
 else
@@ -191,7 +222,7 @@ else
 fi
 
 # ---------- 7) 源码里不该有的东西 ----------
-grep -nE '\b(pthread_|system\(|popen\(|execv|execl)' "$SRC" > "$OUT/banned.txt" && { fail "源码里有不该用的调用"; cat "$OUT/banned.txt" >&2; } || ok "源码里没有线程 / system / exec"
-grep -nE 'IOCTL_KGSL_(GPU_COMMAND|SUBMIT|GPUOBJ_IMPORT|PERFCOUNTER|SYNCSOURCE|TIMELINE)' "$SRC" > "$OUT/banned2.txt" && { fail "源码里有提交 / 导入 / 计数器 / 同步对象类 ioctl"; cat "$OUT/banned2.txt" >&2; } || ok "源码里没有提交命令 / 导入 / 计数器 / 同步对象类 ioctl"
+grep -nE '\b(system\(|popen\(|execv|execl)' "$SRC" > "$OUT/banned.txt" && { fail "源码里有不该用的调用"; cat "$OUT/banned.txt" >&2; } || ok "源码里没有 system / exec"
+grep -nE 'IOCTL_KGSL_(GPU_COMMAND|SUBMIT|PERFCOUNTER_(GET|PUT|READ)|SYNCSOURCE|TIMELINE)|0x4[aA]\b' "$SRC" > "$OUT/banned2.txt" && { fail "源码里有提交 / 计数器 / 同步对象类 ioctl"; cat "$OUT/banned2.txt" >&2; } || ok "源码里没有提交命令 / 计数器 / 同步对象类 ioctl"
 
 [ "$FAILED" = 0 ] && echo "全部通过" || { echo "有失败" >&2; exit 1; }

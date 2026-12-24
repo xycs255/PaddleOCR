@@ -40,6 +40,12 @@ public final class VmConfig {
   public boolean autoEnter = true;
   /** 剪贴板双向同步：默认关（手机上复制的密码也会进虚拟机） */
   public boolean clipSync;
+  /** 屏幕刷新率：0 = 自动（跟随手机），其余是固定的 Hz（{@link RefreshRate}） */
+  public int refresh;
+  /** 图形：{@link GpuPass#STD} 兼容图形（默认）；{@link GpuPass#TURNIP} GPU 直通（实验，只在同址模式下用得上） */
+  public String gpuMode = GpuPass.STD;
+  /** GPU 直通时安卓界面也用 Vulkan 画（不开就是 OpenGL 经 ANGLE 转成 Vulkan） */
+  public boolean gpuSkiaVk;
   public long created;
   public long lastRun;
   /** 上次开机到完成用了几秒（0 = 还没开完过） */
@@ -77,6 +83,10 @@ public final class VmConfig {
     return !ROOT_NONE.equals(root);
   }
 
+  public boolean gpuPass() {
+    return GpuPass.TURNIP.equals(gpuMode);
+  }
+
   public int[] resolution() {
     return VmStore.sizeOf(res);
   }
@@ -107,6 +117,10 @@ public final class VmConfig {
       c.autoBoot = o.optBoolean("autoBoot", false);
       c.autoEnter = o.optBoolean("autoEnter", true);
       c.clipSync = o.optBoolean("clipSync", false);
+      int hz = o.optInt("refresh", 0);
+      c.refresh = hz >= RefreshRate.BASE && hz <= RefreshRate.MAX ? hz : 0;
+      c.gpuMode = GpuPass.mode(o.optString("gpuMode", GpuPass.STD));
+      c.gpuSkiaVk = o.optBoolean("gpuSkiaVk", false);
       c.created = o.optLong("created", dir.lastModified());
       c.lastRun = o.optLong("lastRun", 0);
       c.bootSec = o.optInt("bootSec", 0);
@@ -129,7 +143,7 @@ public final class VmConfig {
       JSONObject o = new JSONObject();
       o.put("name", name).put("system", system).put("cpus", cpus).put("memMb", memMb).put("res", res).put("dpi", dpi)
           .put("root", root).put("net", net).put("adbForward", adbForward).put("autoBoot", autoBoot).put("autoEnter", autoEnter)
-          .put("clipSync", clipSync)
+          .put("clipSync", clipSync).put("refresh", refresh).put("gpuMode", gpuMode).put("gpuSkiaVk", gpuSkiaVk)
           .put("created", created).put("lastRun", lastRun).put("bootSec", bootSec);
       File tmp = new File(dir, "config.json.tmp");
       try (FileOutputStream out = new FileOutputStream(tmp)) {

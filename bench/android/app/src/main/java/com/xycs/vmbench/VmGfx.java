@@ -27,7 +27,19 @@ final class VmGfx {
 
   private static native long setRecordSurfaceNative(Surface surface, int width, int height);
 
-  private static final int CAP_RECORD = 1, CAP_ROTATE = 2;
+  // GPU 直通的画面缓冲服务（v134）：虚拟机内核连这个 socket 要画面缓冲。同样可能没有
+  private static native int nativeVmbufListen(String path);
+
+  private static native void nativeVmbufStop();
+
+  private static native String nativeVmbufStats();
+
+  // 刷新率（v134）：给虚拟机的显示模式表、虚拟机现在的刷新率。同样可能没有
+  private static native int nativeSetDisplayModes(int width, int height, int[] fps, boolean now);
+
+  private static native void nativeSetVsync(int hz);
+
+  private static final int CAP_RECORD = 1, CAP_ROTATE = 2, CAP_MODES = 4;
 
   private static Thread thread;
   private static String error;
@@ -39,6 +51,23 @@ final class VmGfx {
   private static volatile String applied;
   /** 渲染器按这个尺寸起的（整个进程只起一次）；0 = 还没起 */
   static volatile int startedWidth, startedHeight;
+
+  /** 单测里没有手机的渲染器库：不是 null 就当渲染器总能起来，缓冲服务返回这个数 */
+  private static Integer fake;
+
+  /** 单测看：最后一次给的模式表、说的刷新率；null / 0 = 没给过 */
+  static volatile String testModes;
+  static volatile int testVsync;
+  /** 单测看：现在写哪份日志 */
+  static volatile File testLog;
+
+  static synchronized void setForTest(Integer listen, String features) {
+    fake = listen;
+    applied = features;
+    testModes = null;
+    testVsync = 0;
+    testLog = null;
+  }
 
   private VmGfx() {}
 
@@ -54,6 +83,10 @@ final class VmGfx {
   static synchronized String ensureStarted(File dir, File log, int width, int height, String features) {
     File sock = new File(dir, "vmgfx.sock");
     if (thread != null && thread.isAlive()) return sock.getPath();
+    if (fake != null) {
+      if (applied == null) applied = features;
+      return sock.getPath();
+    }
     // 渲染器在第一次有虚拟机连上时读这个环境变量初始化，之后整个进程都不变
     try {
       android.system.Os.setenv("VMGFX_FEATURES", features, true);
@@ -61,14 +94,7 @@ final class VmGfx {
     } catch (Exception e) {
       applied = "";
     }
-    try {
-      System.loadLibrary("vmgfx");
-      loaded = true;
-      if (surface != null) setSurfaceNative(surface, surfaceWidth, surfaceHeight);
-    } catch (Throwable t) {
-      error = "没有图形渲染器（" + t.getMessage() + "）";
-      return null;
-    }
+    if (!load()) return null;
     logFile(log.getPath());
     sock.delete();
     startedWidth = width;
@@ -94,6 +120,61 @@ final class VmGfx {
     return sock.getPath();
   }
 
+  /** 渲染器（和画面缓冲服务）的日志从现在起接着写这个文件。没有渲染器库时不做事 */
+  static synchronized void logTo(File f) {
+    testLog = f;
+    if (fake == null && load()) logFile(f.getPath());
+  }
+
+  private static boolean load() {
+    if (loaded) return true;
+    try {
+      System.loadLibrary("vmgfx");
+      loaded = true;
+      if (surface != null) setSurfaceNative(surface, surfaceWidth, surfaceHeight);
+      return true;
+    } catch (Throwable t) {
+      error = "没有图形渲染器（" + t.getMessage() + "）";
+      return false;
+    }
+  }
+
+  static final int VMBUF_NO_LIB = -1000, VMBUF_OLD_LIB = -1001;
+
+  /**
+   * 开始等虚拟机内核来要画面缓冲（内核参数 vmbuf= 就是这个路径）。每次开机重新来一遍：上一台留下的连接不能接着用。
+   * 0 = 好了；负数是没起来。渲染器不用先起（GPU 直通测试那次没有画面，只用它分配缓冲）。
+   */
+  static synchronized int vmbufListen(String path) {
+    if (fake != null) return fake;
+    if (!load()) return VMBUF_NO_LIB;
+    try {
+      nativeVmbufStop();
+      return nativeVmbufListen(path);
+    } catch (UnsatisfiedLinkError e) {
+      return VMBUF_OLD_LIB;
+    }
+  }
+
+  static synchronized void vmbufStop() {
+    if (!loaded) return;
+    try {
+      nativeVmbufStop();
+    } catch (UnsatisfiedLinkError ignored) {
+    }
+  }
+
+  /** 画面缓冲服务的统计；没有是空串 */
+  static String vmbufStats() {
+    if (!loaded) return "";
+    try {
+      String s = nativeVmbufStats();
+      return s == null ? "" : s.trim();
+    } catch (UnsatisfiedLinkError e) {
+      return "";
+    }
+  }
+
   /** 设置显示窗口（null 表示断开；返回时渲染器已不再用旧窗口）。UI 线程调用。 */
   static synchronized void setSurface(Surface s, int width, int height) {
     surface = s;
@@ -113,6 +194,7 @@ final class VmGfx {
   }
 
   private static int caps() {
+    if (fake != null) return CAP_MODES;
     if (!loaded) return 0;
     try {
       return capsNative();
@@ -124,6 +206,38 @@ final class VmGfx {
   /** 渲染器会在横的窗口里把画面转正（老的库不会：那时不能让虚拟机转，画面会是歪的） */
   static boolean canRotate() {
     return (caps() & CAP_ROTATE) != 0;
+  }
+
+  /** 渲染器能给虚拟机好几种刷新率 */
+  static boolean canModes() {
+    return (caps() & CAP_MODES) != 0;
+  }
+
+  /**
+   * 给虚拟机的显示模式：都是 width×height，fps[0] 是开机用的。渲染器在下一次有虚拟机连上时换成这张表；
+   * now = 正连着的也马上换（合成服务已经问过了的话它看不到）。false = 渲染器不收
+   */
+  static boolean setDisplayModes(int width, int height, int[] fps, boolean now) {
+    if (!canModes()) return false;
+    if (fake != null) {
+      testModes = width + "x" + height + "@" + RefreshRate.join(fps) + (now ? "!" : "");
+      return true;
+    }
+    try {
+      return nativeSetDisplayModes(width, height, fps, now) >= 0;
+    } catch (UnsatisfiedLinkError e) {
+      return false;
+    }
+  }
+
+  /** 虚拟机现在的刷新率：渲染器按它放行合成的栅栏，不说就一直是 60，虚拟机换到 120 也只有 60 帧 */
+  static void setVsync(int hz) {
+    if (fake != null) testVsync = hz;
+    if (fake != null || !canModes()) return;
+    try {
+      nativeSetVsync(hz);
+    } catch (UnsatisfiedLinkError ignored) {
+    }
   }
 
   static boolean canRecord() {

@@ -65,6 +65,7 @@
 namespace gfxstream {
 namespace host {
 bool vmgfxSetRecordWindow(void* window, int width, int height);  // gfxstream-android.patch 加在 frame_buffer.cpp 里
+bool vmgfxSetDisplayModes(int w, int h, const int* fps, int count);     // 同上
 }
 }  // namespace gfxstream
 
@@ -189,6 +190,8 @@ struct Global {
     int fbWidth = 0, fbHeight = 0;
 };
 Global* g = nullptr;
+// 特性 AhbColorBuffer 的状态，渲染器初始化完才有值（-1 = 还没好）。缓冲服务在别的线程上看它，不能直接看 g
+std::atomic<int> gAhbFeature{-1};
 
 // 统计（App 的「测流畅度」用）：opengles pipe 的收发量和往返时间。
 // 客户机的 GL 调用要返回值时（glGet*、eglSwapBuffers 等）会停下来等主机回话，每等一次就是一个往返：
@@ -364,6 +367,25 @@ void applyWindowLocked() {
 #endif
 }
 
+// 显示模式表（docs/refresh-rate.md）：App 给的，每次有虚拟机连上时才换进渲染器。
+// 开着的虚拟机启动时已经读过一遍，中途换掉它也看不到，还会让渲染器的尺寸和它对不上。
+std::mutex gModeLock;
+int gModeW = 0, gModeH = 0;  // 0 = App 没给（按 vmgfx_run 的尺寸，只有 60 Hz）
+std::vector<int> gModeFps;
+
+void applyModes() {
+    std::lock_guard<std::mutex> lock(gModeLock);
+    if (!gModeW || !gfxstream::host::vmgfxSetDisplayModes(gModeW, gModeH, gModeFps.data(), (int)gModeFps.size())) return;
+    std::string list;
+    for (int f : gModeFps) list += (list.empty() ? "" : "/") + std::to_string(f);
+    logf("显示模式：%dx%d，%s Hz", gModeW, gModeH, list.c_str());
+    std::lock_guard<std::mutex> win(gWinLock);
+    if (g->fbWidth == gModeW && g->fbHeight == gModeH) return;
+    g->fbWidth = gModeW;
+    g->fbHeight = gModeH;
+    if (gWin) applyWindowLocked();  // 转不转要按新尺寸重算
+}
+
 // 一个虚拟机连接：所有 pipe 共用，发送要加锁（每条消息头 + 数据必须连续写）
 class Conn {
   public:
@@ -389,6 +411,12 @@ class Conn {
 // 当前连着的虚拟机（栅栏信号从渲染器的线程发回来，要找到连接）
 std::mutex gConnLock;
 Conn* gConn = nullptr;
+
+// 只看一眼就放锁：拿着 gConnLock 不能进渲染器（它的线程放栅栏时要这把锁）。连上过之后 g 一直在
+bool connected() {
+    std::lock_guard<std::mutex> lock(gConnLock);
+    return gConn != nullptr;
+}
 
 // 每条 timeline 上还没放行的栅栏等待（收到的时间），按先后顺序放行
 std::mutex gFenceLock;
@@ -915,6 +943,8 @@ void serve(int fd) {
         std::lock_guard<std::mutex> lock(gConnLock);
         gConn = &conn;
     }
+    applyModes();
+    g->renderer->setVsyncHz(60);  // 虚拟机开机总是从 0 号模式（60 Hz）开始
     std::map<uint32_t, PendingPipe> pipes;
     Vsock vsock(&conn);
     std::vector<char> buf;
@@ -1027,6 +1057,17 @@ bool initRenderer(int width, int height) {
             start = end + 1;
         }
     }
+    // 每种刷新率一个显示模式。vendor 的 hwc3 要有这个特性才会来问有几种；只有一种时和不开没区别
+    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, HwcMultiConfigs, true);
+    {
+        std::lock_guard<std::mutex> lock(gModeLock);
+        if (gModeW) width = gModeW, height = gModeH;
+    }
+    // AHB 做底的 ColorBuffer 只有 GL 一侧，gfxstream 自己的 Vulkan 直通会给同一个编号另配内存
+    if (features.AhbColorBuffer.enabled() && features.Vulkan.enabled()) {
+        logf("AhbColorBuffer 不能和 Vulkan 特性一起开，已关掉 AhbColorBuffer");
+        GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, AhbColorBuffer, false);
+    }
     setenv("ANDROID_EMU_HEADLESS", "1", 0);
     setenv("ANDROID_EGL_ON_EGL", "1", 0);
 
@@ -1051,6 +1092,7 @@ bool initRenderer(int width, int height) {
         return false;
     }
     g->onLastColorBufferRef = g->lib->getOnLastColorBufferRef();
+    gAhbFeature = features.AhbColorBuffer.enabled() ? 1 : 0;
     auto hw = g->renderer->getHardwareStrings();
     logf("渲染器就绪 %dx%d：%s / %s / %s", width, height, hw.vendor.c_str(), hw.renderer.c_str(),
          hw.version.c_str());
@@ -1090,6 +1132,10 @@ int listenOn(const char* addr) {
 std::atomic<int> gListenFd{-1};
 
 }  // namespace
+
+// 给 vmbuf_ahb.cpp 用
+void vmgfxLogLine(const char* msg) { logf("%s", msg); }
+int vmgfxAhbFeature() { return gAhbFeature.load(); }
 
 extern "C" int vmgfx_run(const char* addr, int width, int height) {
     signal(SIGPIPE, SIG_IGN);
@@ -1187,7 +1233,30 @@ extern "C" long long vmgfx_set_record_window(void* window, int width, int height
 #endif
 }
 
-extern "C" int vmgfx_caps(void) { return 1 | 2; }
+extern "C" int vmgfx_set_display_modes(int width, int height, const int* fps, int count, int now) {
+    if (width <= 0 || height <= 0 || width > 8192 || height > 8192 || !fps || count < 1 || count > 16) return -EINVAL;
+    for (int i = 0; i < count; i++) {
+        if (fps[i] < 1 || fps[i] > 1000) return -EINVAL;  // 客户机拿它当除数
+        for (int j = 0; j < i; j++)
+            if (fps[j] == fps[i]) return -EINVAL;
+    }
+    {
+        std::lock_guard<std::mutex> lock(gModeLock);
+        gModeW = width;
+        gModeH = height;
+        gModeFps.assign(fps, fps + count);
+    }
+    if (!connected()) return 0;
+    if (!now) return 1;
+    applyModes();
+    return 0;
+}
+
+extern "C" void vmgfx_set_vsync(int hz) {
+    if (hz >= 1 && hz <= 1000 && connected()) g->renderer->setVsyncHz(hz);
+}
+
+extern "C" int vmgfx_caps(void) { return 1 | 2 | 4; }
 
 extern "C" void vmgfx_log_file(const char* path) {
     std::lock_guard<std::mutex> lock(gLogLock);

@@ -128,6 +128,7 @@ fun VmScreenRoute(c: VmConfig) {
     return
   }
   RunningGuard(c)
+  RefreshFollower()
   RotationFollower { liveScreen?.get() }  // 这时 surface 可能还没建好，不能用 liveView
   LaunchedEffect(Unit) {
     if (pipPending) {
@@ -164,6 +165,75 @@ fun VmScreenRoute(c: VmConfig) {
       ToolsSheetHost(c, sheet, landscape)
     }
   }
+}
+
+/**
+ * 刷新率（docs/refresh-rate.md §2.5）：画面在前台时向手机要想要的那一档（窗口点名显示模式，画面的 surface 再说一次），
+ * 手机实际给多少随时报给引擎，虚拟机跟着换。小窗、切出去、离开这一页都不再要，窗口原来的偏好还回去。
+ */
+@Composable
+private fun RefreshFollower() {
+  AppState.tick
+  val act = LocalContext.current as Activity
+  val f = remember { RefreshLink(act) }
+  val want = engine.refresh.hint()
+  val pip = AppState.inPip
+  DisposableEffect(Unit) {
+    f.start()
+    onDispose { f.stop() }
+  }
+  LaunchedEffect(want, pip) { f.update(want, pip) }
+}
+
+private class RefreshLink(private val act: Activity) : android.hardware.display.DisplayManager.DisplayListener, LifecycleEventObserver {
+  private val dm = act.getSystemService(android.content.Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
+  private val lifecycle = (act as? LifecycleOwner)?.lifecycle
+  private var old = 0
+  private var want = 0
+  private var pip = false
+  private var on = false
+
+  /** 窗口在哪块屏上；还没挂上去就当是手机自己的 */
+  private fun display() = act.window.decorView.display ?: PhoneScreen.main(act)
+
+  fun start() {
+    old = act.window.attributes.preferredDisplayModeId
+    dm.registerDisplayListener(this, android.os.Handler(android.os.Looper.getMainLooper()))
+    lifecycle?.addObserver(this)
+  }
+
+  fun stop() {
+    on = false
+    dm.unregisterDisplayListener(this)
+    lifecycle?.removeObserver(this)
+    PhoneScreen.ask(act.window, old)
+    engine.phoneScreen(display(), false)
+  }
+
+  fun update(want: Int, pip: Boolean) {
+    on = true
+    this.want = want
+    this.pip = pip
+    liveScreen?.get()?.hintAgain(pip)
+    report()
+  }
+
+  private fun report() {
+    if (!on) return
+    val d = display()
+    val mode = if (pip) 0 else PhoneScreen.mode(d, want)
+    PhoneScreen.ask(act.window, if (mode != 0) mode else old)
+    engine.phoneScreen(d, !pip && lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) != false)
+  }
+
+  override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) = report()
+
+  /** 刷新率、分辨率变了都到这；窗口可能刚挪到别的屏幕上，所以不看是哪一块 */
+  override fun onDisplayChanged(displayId: Int) = report()
+
+  override fun onDisplayAdded(displayId: Int) {}
+
+  override fun onDisplayRemoved(displayId: Int) = report()
 }
 
 /** 盖在画面上的东西：小窗里收不到触摸，全都不画 */

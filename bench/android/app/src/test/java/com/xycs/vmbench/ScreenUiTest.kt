@@ -136,6 +136,86 @@ class ScreenUiTest {
     idle(300)
   }
 
+  // ---- 刷新率 ----
+
+  /** 画面在前台时窗口点名最高的那一档、虚拟机跟着手机走；改设置马上换；小窗、离开画面都还回去 */
+  @Test fun refreshRateFollowsTheScreen() {
+    VmGfx.setForTest(0, null)
+    try {
+      RefreshShadow.modes(60f, 90f, 120.00001f)
+      val f = VmEngine::class.java.getDeclaredField("refreshVm").apply { isAccessible = true }
+      f.set(engine, c.id)
+      engine.refresh.boot(c.id, 0, intArrayOf(60, 90, 120), RefreshRate.LIVE, 60)
+      fun asked() = a.window.attributes.preferredDisplayModeId
+      assertEquals(0, asked())
+      open(Route.Detail(c.id), Route.Screen(c.id))
+      assertEquals("自动：要最高的", 2, asked())
+      var v = engine.refreshView(c)
+      assertTrue(v.visible && v.want == 120 && v.granted == 60f)
+      // 手机给到 120
+      shadowOf(a.window.decorView.display).setRefreshRate(120.00001f)
+      RefreshShadow.modes(60f, 90f, 120.00001f)  // 屏幕变了的通知
+      idle()
+      assertEquals(120.00001f, engine.refreshView(c).granted)
+      engine.setRefresh(c, 90)
+      settle()
+      assertEquals(1, asked())
+      assertEquals(90, VmConfig.load(c.dir).refresh)
+      AppState.inPip = true
+      settle()
+      assertEquals(0, asked())
+      assertFalse(engine.refreshView(c).visible)
+      AppState.inPip = false
+      settle()
+      assertEquals(1, asked())
+      ctl.pause()
+      assertFalse(engine.refreshView(c).visible)
+      ctl.resume()
+      assertTrue(engine.refreshView(c).visible)
+      // 工具面板里能改
+      tapLabel("展开按键条")
+      tapLabel("工具")
+      shot("refresh-1-tools")
+      assertTrue(labels().toString(), labels().contains("刷新率"))
+      chooseRefresh(c) {}
+      settle()
+      val d = AppState.dialog!!
+      assertEquals(listOf("自动（跟随手机）", "60 Hz", "90 Hz", "120 Hz"), d.items)
+      assertEquals(2, d.selected)
+      d.onPick(0)
+      AppState.dialog = null
+      assertEquals(0, c.refresh)
+      // 离开画面：窗口的偏好还回去
+      open(Route.Detail(c.id))
+      assertEquals(0, asked())
+      v = engine.refreshView(c)
+      assertFalse(v.visible)
+      GuestRefresh::class.java.getDeclaredField("booted").apply { isAccessible = true }.set(engine.refresh, true)
+      open(Route.VmSettings(c.id))
+      assertTrue(labels().toString(), labels().contains("屏幕刷新率"))
+      shot("refresh-3-settings")
+      chooseRefresh(c) {}
+      settle()
+      // 弹窗是另一个窗口，单独画
+      val dv = org.robolectric.shadows.ShadowDialog.getLatestDialog().window!!.decorView
+      dv.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(1500, View.MeasureSpec.EXACTLY))
+      dv.layout(0, 0, w, 1500)
+      val db = Bitmap.createBitmap(w, 1500, Bitmap.Config.ARGB_8888)
+      dv.draw(Canvas(db))
+      FileOutputStream(File("build/ui-shots/refresh-2-choose.png")).use { db.compress(Bitmap.CompressFormat.PNG, 100, it) }
+      AppState.dialog = null
+      engine.setRefresh(c, 120)
+      setVm(null)
+      engine.current = null
+      open(Route.VmSettings(c.id))
+      shot("refresh-4-settings-off")
+      setVm(fakeProcess)
+      engine.current = c
+    } finally {
+      VmGfx.setForTest(null, null)
+    }
+  }
+
   // ---- 截图 ----
 
   @Test fun screenshotWithoutALivePictureOnlyTells() {

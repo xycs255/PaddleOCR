@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Host unit test of the kgsl passthrough forwarding engine (arch/um/drivers/
- * kgslpt_marshal.c + kgslpt_rules.c, taken from patch 0070 by check-kgslpt.sh).
+ * kgslpt_marshal.c + kgslpt_rules.c, taken from the patches by check-kgslpt.sh).
  * Never touches a device: "user memory" is a flat block, the "host" is a
  * script, the allocator keeps canaries and a table (so a double free or a
  * leak fails the case). Build and run it with check-kgslpt.sh (ASan, UBSan,
- * clang, TSan).
+ * clang, TSan). The calls Turnip makes, against a host that keeps books, are in
+ * kgslpt_turnip_cases.h.
  *
  *   kgslpt_marshal_test [case ...]      all cases, or just the named ones
  *   KGSLPT_FUZZ_ITERS=<n>               fuzz iterations (default 2000000)
@@ -52,6 +53,8 @@ _Static_assert(KP_IOC_W == _IOC_WRITE && KP_IOC_R == _IOC_READ, "ioc dir");
 #define NCALL	8
 #define TAG	(0x2aULL << 56)
 
+enum hfd_state { H_CLOSED = 0, H_OPEN /* the host's call made it, nobody has it yet */, H_RESERVED, H_GUEST };
+
 struct blk { uint8_t *raw; void *user; size_t n; int live; };
 
 struct env;
@@ -61,6 +64,7 @@ struct hcall { uint32_t cmd; uint8_t top[96]; size_t n; };
 
 struct env {
 	uint8_t *mem;
+	size_t memsz;
 	uint64_t base;
 	int do_untag;			/* untag clears the top byte; else ops.untag = NULL */
 	long inj_from, inj_to, inj_alloc, inj_host;	/* fail the Nth such call (1-based) */
@@ -77,6 +81,13 @@ struct env {
 	uint64_t user_value;		/* the guest pointer the host must not see */
 	int bad_ptr_seen;
 	/* fd hooks */
+	uint8_t held[128];		/* references on host fd 100 + n */
+	uint8_t hfd[64];		/* host fd 200 + n: enum hfd_state */
+	int fd_kind;			/* the kind the last hook was told */
+	int bad_fd;			/* a hook was given an fd or a token it must not get */
+	long inj_fdin, inj_res, inj_q;	/* fail the Nth fd_in / reserve / quota reserve */
+	long n_fdin, n_res, n_q;
+	void *priv;			/* the host of kgslpt_turnip_cases.h */
 	int fd_in_calls, fd_put_calls, res_calls, commit_calls, abort_calls;
 	int fd_in_err;			/* fd_in fails with this */
 	int res_fail_at;		/* the Nth reserve fails (1-based) with -ENOMEM */
@@ -89,8 +100,9 @@ struct env {
 	long q_ctx;			/* live contexts */
 	long q_cap_ctx, q_cap_obj;
 	uint64_t q_bytes, q_cap_bytes;
-	struct { uint32_t id; uint64_t size; } q_obj[16];
+	struct { uint32_t id; uint64_t size; int used; } q_obj[64];
 	long q_nobj;
+	long q_perf;
 	uint64_t now;
 	struct kp_log log[64];
 	int nlog;
@@ -106,7 +118,7 @@ static uint64_t untag_fn(void *c, uint64_t a)
 
 static int in_mem(struct env *e, uint64_t a, size_t n)
 {
-	return a >= e->base && n <= MEMSZ && a - e->base <= MEMSZ - n;
+	return a >= e->base && n <= e->memsz && a - e->base <= e->memsz - n;
 }
 
 static int copy_from_fn(void *c, void *dst, uint64_t a, kp_size n)
@@ -143,6 +155,8 @@ static void *alloc_fn(void *c, kp_size n)
 
 	if (e->inj_alloc && ++e->n_alloc == e->inj_alloc)
 		return NULL;
+	if (e->nblk >= NBLK && e->nlive == 0)
+		e->nblk = 0;				/* a case with many calls: the old ones are done with */
 	if (e->nblk >= NBLK) {
 		e->overflow++;
 		return NULL;
@@ -199,9 +213,111 @@ static struct blk *find_live(struct env *e, const void *p)
 	return NULL;
 }
 
+/* the n bytes at p are the user part of a live block: what the host may touch */
+static int live_range(struct env *e, uint64_t p, uint64_t n)
+{
+	struct blk *b = find_live(e, (void *)(uintptr_t)p);
+
+	return b && n <= b->n - (size_t)((uint8_t *)(uintptr_t)p - (uint8_t *)b->user);
+}
+
+/* the host hands out its lowest free fd, as an open() would */
+static int host_open_fd(struct env *e)
+{
+	for (int i = 0; i < 64; i++)
+		if (e->hfd[i] == H_CLOSED) {
+			e->hfd[i] = H_OPEN;
+			return 200 + i;
+		}
+	abort();
+}
+
+/* a host fd in a list or a struct must be one a reference is held on */
+static int host_fd_ok(struct env *e, uint64_t p)
+{
+	int fd;
+
+	if (!live_range(e, p, 4))
+		return 0;
+	memcpy(&fd, (void *)(uintptr_t)p, 4);
+	return fd >= 100 && fd < 228 && e->held[fd - 100];
+}
+
+/* every pointer a host kgsl would follow, for the calls that have one: 0 or -EFAULT / -EBADF */
+static long host_follow(struct env *e, uint32_t cmd, const void *top)
+{
+	if (cmd == KGSLPT_IOCTL_GPUOBJ_ALLOC) {
+		struct kgslpt_gpuobj_alloc a;
+
+		memcpy(&a, top, sizeof(a));
+		return a.metadata_len ? (live_range(e, a.metadata, a.metadata_len) ? 0 : -EFAULT) : a.metadata ? -EFAULT : 0;
+	}
+	if (cmd == KGSLPT_IOCTL_GPUOBJ_FREE) {
+		struct kgslpt_gpuobj_free f;
+
+		memcpy(&f, top, sizeof(f));
+		return f.priv || f.len || f.flags ? -EFAULT : 0;
+	}
+	if (cmd == KGSLPT_IOCTL_GPUOBJ_IMPORT) {
+		struct kgslpt_gpuobj_import i;
+
+		memcpy(&i, top, sizeof(i));
+		return i.priv_len == 4 && live_range(e, i.priv, 4) ? (host_fd_ok(e, i.priv) ? 0 : -EBADF) : -EFAULT;
+	}
+	if (cmd == KGSLPT_IOCTL_GPUOBJ_SYNC) {
+		struct kgslpt_gpuobj_sync s;
+
+		memcpy(&s, top, sizeof(s));
+		return s.obj_len == 24 && live_range(e, s.objs, (uint64_t)s.count * 24) ? 0 : -EFAULT;
+	}
+	if (cmd == KGSLPT_IOCTL_GPUMEM_SYNC_CACHE_BULK) {
+		struct kgslpt_gpumem_sync_cache_bulk s;
+
+		memcpy(&s, top, sizeof(s));
+		return live_range(e, s.id_list, (uint64_t)s.count * 4) ? 0 : -EFAULT;
+	}
+	if (cmd == KGSLPT_IOCTL_TIMESTAMP_EVENT) {
+		struct kgslpt_timestamp_event t;
+
+		memcpy(&t, top, sizeof(t));
+		return t.len == 4 && live_range(e, t.priv, 4) ? 0 : -EFAULT;
+	}
+	if (cmd == KGSLPT_IOCTL_GPU_COMMAND) {
+		struct kgslpt_gpu_command g;
+		const struct kgslpt_command_syncpoint *sp;
+
+		memcpy(&g, top, sizeof(g));
+		if (g.numcmds == 0 || g.cmdsize != 32 || !live_range(e, g.cmdlist, (uint64_t)g.numcmds * 32))
+			return -EFAULT;
+		if (g.numobjs ? g.objsize != 32 || !live_range(e, g.objlist, (uint64_t)g.numobjs * 32) : g.objlist != 0)
+			return -EFAULT;
+		if (g.numsyncs ? g.syncsize != 24 || !live_range(e, g.synclist, (uint64_t)g.numsyncs * 24) : g.synclist != 0)
+			return -EFAULT;
+		sp = (const void *)(uintptr_t)g.synclist;
+		for (uint32_t i = 0; i < g.numsyncs; i++) {
+			if (sp[i].type == KGSLPT_SYNCPOINT_FENCE) {
+				if (sp[i].size != 4 || !live_range(e, sp[i].priv, 4))
+					return -EFAULT;
+				if (!host_fd_ok(e, sp[i].priv))
+					return -EBADF;
+			} else if (sp[i].type != KGSLPT_SYNCPOINT_TIMESTAMP || sp[i].size != 8 ||
+				   !live_range(e, sp[i].priv, 8)) {
+				return -EFAULT;
+			}
+		}
+	}
+	return 0;
+}
+
 static long host_default(struct env *e, uint32_t cmd, void *top)
 {
 	uint8_t *t = top;
+	long bad = host_follow(e, cmd, top);
+
+	if (bad) {
+		e->bad_ptr_seen++;
+		return bad;
+	}
 
 	if (cmd == KGSLPT_IOCTL_GETPROPERTY) {
 		struct kgslpt_device_getproperty gp;
@@ -227,6 +343,24 @@ static long host_default(struct env *e, uint32_t cmd, void *top)
 
 		memcpy(t, &id, 4);
 		memcpy(t + 16, &mm, 8);
+	} else if (cmd == KGSLPT_IOCTL_GPUOBJ_ALLOC) {
+		uint32_t id = 10;
+
+		memcpy(t + __builtin_offsetof(struct kgslpt_gpuobj_alloc, id), &id, 4);
+	} else if (cmd == KGSLPT_IOCTL_GPUOBJ_IMPORT) {
+		uint32_t id = 11;
+
+		memcpy(t + __builtin_offsetof(struct kgslpt_gpuobj_import, id), &id, 4);
+	} else if (cmd == KGSLPT_IOCTL_GPU_COMMAND) {
+		uint32_t ts = 4711;
+
+		memcpy(t + __builtin_offsetof(struct kgslpt_gpu_command, timestamp), &ts, 4);
+	} else if (cmd == KGSLPT_IOCTL_TIMESTAMP_EVENT) {
+		struct kgslpt_timestamp_event ev;
+		int fd = host_open_fd(e);
+
+		memcpy(&ev, t, sizeof(ev));
+		memcpy((void *)(uintptr_t)ev.priv, &fd, 4);
 	}
 	return 0;
 }
@@ -235,7 +369,10 @@ static long host_fn_run(void *c, uint32_t cmd, void *top)
 {
 	struct env *e = c;
 	int n = e->host_calls++;
+	uint8_t was[64];
 	long r;
+
+	memcpy(was, e->hfd, sizeof(was));
 
 	if (n < NCALL) {
 		e->hc[n].cmd = cmd;
@@ -249,6 +386,8 @@ static long host_fn_run(void *c, uint32_t cmd, void *top)
 		r = (e->fn ? e->fn : host_default)(e, cmd, top);
 	if (n < NCALL && (e->force_mask & (1u << n)))
 		r = e->force[n];
+	if (r < 0)
+		memcpy(e->hfd, was, sizeof(was));	/* a call that failed made no fd */
 	if (n == 0)
 		e->force_first_ret = r;
 	return r;
@@ -270,60 +409,118 @@ static void log_fn(void *c, const struct kp_log *r)
 	e->nlog++;
 }
 
-/* fd hooks: guest fd N <-> host fd 100+N; a reserved host fd becomes guest fd host-170 (200 -> 30) */
-static int fd_in_fn(void *c, int g, int *h, void **tok)
+/*
+ * fd hooks. Guest fd N is host fd 100+N, but for a few with a meaning of their own; a host fd the
+ * host made (200..263) becomes guest fd 30.. The tokens are heap blocks, so that a token put twice
+ * or never is ASan's to find, besides the counts here.
+ */
+enum { G_OVER = 60 /* "already waited for", nothing held */, G_OVER_TOK /* the same, with a token */,
+       G_NEG /* a hook gone wrong: 0 and fd -7, with a token */, G_BAD /* and up: not an fd */ };
+struct ttok { uint32_t magic; int host; };
+#define TOK_IN	0x1a2b3c4du
+#define TOK_OUT	0x5e6f7081u
+
+static void *tok_new(struct env *e, uint32_t magic, int host)
+{
+	struct ttok *t = malloc(sizeof(*t));
+
+	if (!t)
+		abort();
+	t->magic = magic;
+	t->host = host;
+	e->toks++;
+	return t;
+}
+
+static int tok_end(struct env *e, void *tok, uint32_t magic)
+{
+	struct ttok *t = tok;
+	int host = -1;
+
+	if (!t || t->magic != magic)
+		e->bad_fd++;
+	else
+		host = t->host;
+	free(t);
+	e->toks--;
+	return host;
+}
+
+static int fd_in_fn(void *c, int g, int kind, int *h, void **tok)
 {
 	struct env *e = c;
 
 	e->fd_in_calls++;
+	e->fd_kind = kind;
+	if (kind != KP_FD_DMABUF && kind != KP_FD_SYNC)
+		e->bad_fd++;
 	if (e->fd_in_err)
 		return e->fd_in_err;
+	if (e->inj_fdin && ++e->n_fdin == e->inj_fdin)
+		return -EMFILE;
+	if (g >= G_BAD)
+		return -EBADF;
+	if (g >= G_OVER) {
+		*h = g == G_NEG ? -7 : -1;
+		if (g != G_OVER)
+			*tok = tok_new(e, TOK_IN, -1);
+		return 0;
+	}
 	*h = 100 + g;
-	*tok = (void *)(uintptr_t)(0x1000 + g);
-	e->toks++;
+	*tok = tok_new(e, TOK_IN, 100 + g);
+	e->held[g]++;
 	return 0;
 }
 
 static void fd_put_fn(void *c, void *tok)
 {
 	struct env *e = c;
+	int h = tok_end(e, tok, TOK_IN);
 
-	(void)tok;
 	e->fd_put_calls++;
-	e->toks--;
+	if (h >= 100)
+		e->held[h - 100]--;
 }
 
-static int reserve_fn(void *c, int h, int *g, void **tok)
+static int reserve_fn(void *c, int h, int kind, int *g, void **tok)
 {
 	struct env *e = c;
 
 	e->res_calls++;
-	if (e->res_fail_at && e->res_calls == e->res_fail_at) {
+	e->fd_kind = kind;
+	if (h < 200 || h > 263 || e->hfd[h - 200] != H_OPEN) {
+		e->bad_fd++;
+		return -EBADF;
+	}
+	if ((e->res_fail_at && e->res_calls == e->res_fail_at) || (e->inj_res && ++e->n_res == e->inj_res)) {
 		e->res_closed++;
+		e->hfd[h - 200] = H_CLOSED;
 		return -ENOMEM;
 	}
+	e->hfd[h - 200] = H_RESERVED;
 	*g = h - 170;
-	*tok = (void *)(uintptr_t)(0x2000 + h);
-	e->toks++;
+	*tok = tok_new(e, TOK_OUT, h);
 	return 0;
 }
 
 static void commit_fn(void *c, void *tok)
 {
 	struct env *e = c;
+	int h = tok_end(e, tok, TOK_OUT);
 
-	(void)tok;
 	e->commit_calls++;
-	e->toks--;
+	if (h >= 200)
+		e->hfd[h - 200] = H_GUEST;
 }
 
 static void abort_fn(void *c, void *tok)
 {
 	struct env *e = c;
+	int h = tok_end(e, tok, TOK_OUT);
 
-	(void)tok;
 	e->abort_calls++;
-	e->toks--;
+	if (h >= 200)
+		e->hfd[h - 200] = H_CLOSED;
 }
 
 /* the same bookkeeping the kernel glue does: reserve counts, commit records the object, free gives it back */
@@ -331,7 +528,27 @@ static int quota_fn(void *c, int op, uint32_t id, uint64_t size)
 {
 	struct env *e = c;
 
+	if ((op == KP_Q_CTX_RESERVE || op == KP_Q_MEM_RESERVE || op == KP_Q_PERF_RESERVE) &&
+	    e->inj_q && ++e->n_q == e->inj_q)
+		return -ENOMEM;
 	switch (op) {
+	case KP_Q_PERF_RESERVE:
+		if (e->q_perf >= 2)
+			return -EBUSY;
+		e->q_perf++;
+		e->q_res++;
+		return 0;
+	case KP_Q_PERF_COMMIT:
+		e->q_com++;
+		return 0;
+	case KP_Q_PERF_CANCEL:
+		e->q_can++;
+		e->q_perf--;
+		return 0;
+	case KP_Q_PERF_FREE:
+		e->q_free++;
+		e->q_perf -= e->q_perf > 0;
+		return 0;
 	case KP_Q_CTX_RESERVE:
 		if (e->q_ctx >= e->q_cap_ctx)
 			return -ENOMEM;
@@ -359,8 +576,9 @@ static int quota_fn(void *c, int op, uint32_t id, uint64_t size)
 		return 0;
 	case KP_Q_MEM_COMMIT:
 		e->q_com++;
-		for (int i = 0; i < 16; i++)
-			if (!e->q_obj[i].size) {
+		for (int i = 0; i < 64; i++)
+			if (!e->q_obj[i].used) {
+				e->q_obj[i].used = 1;
 				e->q_obj[i].id = id;
 				e->q_obj[i].size = size;
 				break;
@@ -373,11 +591,11 @@ static int quota_fn(void *c, int op, uint32_t id, uint64_t size)
 		return 0;
 	case KP_Q_MEM_FREE:
 		e->q_free++;
-		for (int i = 0; i < 16; i++)
-			if (e->q_obj[i].size && e->q_obj[i].id == id) {
+		for (int i = 0; i < 64; i++)
+			if (e->q_obj[i].used && e->q_obj[i].id == id) {
 				e->q_nobj--;
 				e->q_bytes -= e->q_obj[i].size;
-				e->q_obj[i].size = 0;
+				e->q_obj[i].used = 0;
 				break;
 			}
 		return 0;
@@ -407,21 +625,27 @@ static void ops_of(struct env *e, struct kp_ops *o)
 	}
 }
 
-static struct env *env_new(void)
+static struct env *env_new_sz(size_t memsz)
 {
 	struct env *e = calloc(1, sizeof(*e));
 
 	if (!e)
 		abort();
-	e->mem = malloc(MEMSZ);
+	e->memsz = memsz;
+	e->mem = malloc(memsz);
 	if (!e->mem)
 		abort();
 	e->base = (uint64_t)(uintptr_t)e->mem;
 	e->st = &e->own;
 	e->do_untag = 1;
 	e->have_now = e->have_log = 1;
-	memset(e->mem, 0xA5, MEMSZ);
+	memset(e->mem, 0xA5, memsz);
 	return e;
+}
+
+static struct env *env_new(void)
+{
+	return env_new_sz(MEMSZ);
 }
 
 static void env_reset_x(struct env *e, int keep_stats)
@@ -430,7 +654,7 @@ static void env_reset_x(struct env *e, int keep_stats)
 	for (int i = 0; i < e->nblk; i++)
 		if (e->blks[i].live)
 			free(e->blks[i].raw);
-	memset(e->mem, 0xA5, MEMSZ);
+	memset(e->mem, 0xA5, e->memsz);
 	if (!keep_stats) {
 		memset(&e->own, 0, sizeof(e->own));
 		e->st = &e->own;
@@ -449,12 +673,16 @@ static void env_reset_x(struct env *e, int keep_stats)
 	e->fd_in_calls = e->fd_put_calls = e->res_calls = e->commit_calls = e->abort_calls = 0;
 	e->fd_in_err = e->res_fail_at = e->res_closed = e->toks = 0;
 	e->fd_hooks = 0;
+	memset(e->held, 0, sizeof(e->held));
+	memset(e->hfd, 0, sizeof(e->hfd));
+	e->fd_kind = e->bad_fd = 0;
+	e->inj_fdin = e->inj_res = e->inj_q = e->n_fdin = e->n_res = e->n_q = 0;
 	e->have_now = e->have_log = 1;
 	e->do_untag = 1;
 	e->now = 0;
 	e->nlog = 0;
 	e->q_on = 0;
-	e->q_res = e->q_com = e->q_can = e->q_free = e->q_ctx = e->q_nobj = 0;
+	e->q_res = e->q_com = e->q_can = e->q_free = e->q_ctx = e->q_nobj = e->q_perf = 0;
 	e->q_bytes = 0;
 	e->q_cap_ctx = e->q_cap_obj = 1000;
 	e->q_cap_bytes = 1ull << 40;
@@ -494,6 +722,11 @@ static void clean(struct env *e)
 	CHECK(e->bad_canary == 0);
 	CHECK(e->overflow == 0);
 	CHECK(e->toks == 0);
+	CHECK(e->bad_fd == 0);
+	for (int i = 0; i < 64; i++)
+		CHECK(e->hfd[i] == H_CLOSED || e->hfd[i] == H_GUEST);	/* no host fd that nobody has */
+	for (int i = 0; i < 128; i++)
+		CHECK(e->held[i] == 0);
 	CHECK(e->q_res == e->q_com + e->q_can);		/* a quota reservation is never left hanging */
 }
 
@@ -542,18 +775,131 @@ static void put_alloc(struct env *e, uint32_t flags, uint64_t size)
 
 #define MEM_CPU_WB	0x1c000000u	/* USE_CPU_MAP | write-back: the selftest's allocation */
 
-/* a valid struct for each rule of the G2 table (what a well-behaved guest sends) */
+#define LISTS	1024		/* the lists of a submission: commands, objects, sync points, what those point to */
+#define L_CMDS	(LISTS)
+#define L_OBJS	(LISTS + 1024)
+#define L_SYNCS	(LISTS + 2048)
+#define L_PAY	(LISTS + 3072)
+#define G_DMABUF 5
+#define G_SYNC	6
+
+static void put_cmds(struct env *e, uint32_t off, uint32_t n, uint32_t flags)
+{
+	for (uint32_t i = 0; i < n; i++) {
+		struct kgslpt_command_object o = { .offset = i, .gpuaddr = 0x4000000000ull + i * 4096ull, .size = 256,
+						   .flags = flags, .id = i + 1 };
+
+		memcpy(e->mem + off + i * sizeof(o), &o, sizeof(o));
+	}
+}
+
+static void put_sync(struct env *e, uint32_t i, uint32_t type, uint32_t a, uint32_t b)
+{
+	struct kgslpt_command_syncpoint sp = { .priv = e->base + L_PAY + 8 * i, .type = type,
+					       .size = type == KGSLPT_SYNCPOINT_FENCE ? 4 : 8 };
+
+	memcpy(e->mem + L_SYNCS + i * sizeof(sp), &sp, sizeof(sp));
+	memcpy(e->mem + L_PAY + 8 * i, &a, 4);
+	memcpy(e->mem + L_PAY + 8 * i + 4, &b, 4);
+}
+
+static struct kgslpt_gpu_command gc_of(struct env *e, uint32_t ncmds, uint32_t nobjs, uint32_t nsyncs)
+{
+	/* as Turnip leaves them: no objects = no pointer and no size, no sync points = both still there */
+	struct kgslpt_gpu_command g = {
+		.flags = KGSLPT_CMDBATCH_SUBMIT_IB_LIST, .cmdlist = e->base + L_CMDS, .cmdsize = 32, .numcmds = ncmds,
+		.objlist = nobjs ? e->base + L_OBJS : 0, .objsize = nobjs ? 32 : 0, .numobjs = nobjs,
+		.synclist = e->base + L_SYNCS, .syncsize = 24, .numsyncs = nsyncs, .context_id = 77,
+	};
+
+	return g;
+}
+
+#define PUT(e, v) memcpy((e)->mem, &(v), sizeof(v))
+#define GET(e, v) memcpy(&(v), (e)->mem, sizeof(v))
+
+/* a valid struct for each rule of the table (what a well-behaved guest sends); the fd rules need fd_hooks */
 static void put_sane(struct env *e, const struct kp_rule *r)
 {
-	memset(e->mem, 0xA5, MEMSZ);
-	if (r->cmd == KGSLPT_IOCTL_GETPROPERTY)
+	memset(e->mem, 0xA5, e->memsz);
+	switch (r->cmd) {
+	case KGSLPT_IOCTL_GETPROPERTY:
 		put_gp(e, KGSLPT_PROP_DEVICE_INFO, ubuf_of(e), 40);
-	else if (r->cmd == KGSLPT_IOCTL_DRAWCTXT_CREATE)
+		break;
+	case KGSLPT_IOCTL_DRAWCTXT_CREATE:
 		put_ctx(e, CTX_GL);
-	else if (r->cmd == KGSLPT_IOCTL_GPUMEM_ALLOC_ID)
+		break;
+	case KGSLPT_IOCTL_GPUMEM_ALLOC_ID:
 		put_alloc(e, MEM_CPU_WB, 4096);
-	else
+		break;
+	case KGSLPT_IOCTL_GPUOBJ_ALLOC: {
+		struct kgslpt_gpuobj_alloc a = { .size = 8192, .flags = MEM_CPU_WB, .metadata_len = 5, .metadata = ubuf_of(e) };
+
+		PUT(e, a);
+		break;
+	}
+	case KGSLPT_IOCTL_GPUOBJ_IMPORT: {
+		struct kgslpt_gpuobj_import i = { .priv = ubuf_of(e), .priv_len = 4, .type = KGSLPT_USER_MEM_TYPE_DMABUF };
+		int fd = G_DMABUF;
+
+		PUT(e, i);
+		memcpy(e->mem + BUF, &fd, 4);
+		break;
+	}
+	case KGSLPT_IOCTL_GPUOBJ_SYNC: {
+		struct kgslpt_gpuobj_sync g = { .objs = ubuf_of(e), .obj_len = 24, .count = 3 };
+		struct kgslpt_gpuobj_sync_obj o = { .length = 4096, .id = 9, .op = 1 };
+
+		PUT(e, g);
+		for (int i = 0; i < 3; i++)
+			memcpy(e->mem + BUF + 24 * i, &o, 24);
+		break;
+	}
+	case KGSLPT_IOCTL_GPUMEM_SYNC_CACHE: {
+		struct kgslpt_gpumem_sync_cache g = { .id = 9, .op = 0x80000003u, .length = 64 };
+
+		PUT(e, g);
+		break;
+	}
+	case KGSLPT_IOCTL_GPUMEM_SYNC_CACHE_BULK: {
+		struct kgslpt_gpumem_sync_cache_bulk g = { .id_list = ubuf_of(e), .count = 7, .op = 2 };
+
+		PUT(e, g);
+		break;
+	}
+	case KGSLPT_IOCTL_GPU_COMMAND: {
+		struct kgslpt_gpu_command g = gc_of(e, 3, 1, 3);
+
+		g.flags |= KGSLPT_CMDBATCH_PROFILING;
+		PUT(e, g);
+		put_cmds(e, L_CMDS, 3, KGSLPT_CMDLIST_IB);
+		put_cmds(e, L_OBJS, 1, KGSLPT_OBJLIST_MEMOBJ | KGSLPT_OBJLIST_PROFILE);
+		put_sync(e, 0, KGSLPT_SYNCPOINT_FENCE, G_SYNC, 0);
+		put_sync(e, 1, KGSLPT_SYNCPOINT_TIMESTAMP, 77, 4000);
+		put_sync(e, 2, KGSLPT_SYNCPOINT_FENCE, G_SYNC + 1, 0);
+		break;
+	}
+	case KGSLPT_IOCTL_TIMESTAMP_EVENT: {
+		struct kgslpt_timestamp_event t = { .type = KGSLPT_TIMESTAMP_EVENT_FENCE, .timestamp = 4711, .context_id = 77,
+						    .priv = ubuf_of(e), .len = 4 };
+
+		PUT(e, t);
+		break;
+	}
+	case KGSLPT_IOCTL_READTIMESTAMP_CTXTID: {
+		struct kgslpt_readtimestamp_ctxtid t = { .context_id = 77, .type = KGSLPT_TIMESTAMP_RETIRED };
+
+		PUT(e, t);
+		break;
+	}
+	case KGSLPT_IOCTL_PERFCOUNTER_GET:
+	case KGSLPT_IOCTL_PERFCOUNTER_PUT:
 		memset(e->mem, 0, 128);
+		e->mem[0] = KGSLPT_PERFCOUNTER_ALWAYSON;
+		break;
+	default:
+		memset(e->mem, 0, 128);
+	}
 }
 
 static int untouched(struct env *e, size_t off, size_t n)
@@ -607,11 +953,19 @@ static void c_unknown_cmd(void)
 {
 	struct env *e = env_new();
 
-	CHECK(call(e, 0xc0140938u, e->base) == -ENOTTY);	/* PERFCOUNTER_GET */
-	CHECK(call(e, 0x40100939u, e->base) == -ENOTTY);	/* PERFCOUNTER_PUT */
+	static const uint32_t none[] = {	/* what Turnip tries only with sparse memory or a tracer, and what it never does */
+		0xc0200956u, 0xc0300957u, 0xc018093bu,	/* GPUMEM_BIND_RANGES, GPU_AUX_COMMAND, PERFCOUNTER_READ */
+		0xc020093au, 0x40180932u, 0xc0100958u,	/* PERFCOUNTER_QUERY, SETPROPERTY, TIMELINE_CREATE */
+		0xc0100940u, 0xc0300915u,		/* SYNCSOURCE_CREATE, MAP_USER_MEM */
+	};
+	const unsigned n = sizeof(none) / sizeof(none[0]);
+
+	for (unsigned i = 0; i < n; i++) {
+		CHECK(call(e, none[i], e->base) == -ENOTTY);
+		CHECK(log_has(e, KP_L_UNKNOWN, none[i]));
+	}
 	CHECK(e->host_calls == 0);
-	CHECK(e->st->unknown == 2 && e->st->mismatch == 0);
-	CHECK(log_has(e, KP_L_UNKNOWN, 0xc0140938u) && log_has(e, KP_L_UNKNOWN, 0x40100939u));
+	CHECK(e->st->unknown == n && e->st->mismatch == 0);
 	CHECK(untouched(e, 0, MEMSZ));
 	clean(e);
 	CHECK(e->copy_from_calls == 0 && e->copy_to_calls == 0);
@@ -623,6 +977,7 @@ static void c_mismatch_dir_size(void)
 	struct env *e = env_new();
 	unsigned expect = 0;
 
+	e->fd_hooks = 1;
 	for (uint32_t i = 0; i < kp_g2_table.n; i++) {
 		const struct kp_rule *r = &kp_g2_table.r[i];
 		uint32_t sizes[5] = { 0, 1, (uint32_t)r->size - 1u, (uint32_t)r->size + 1u, 4096 };
@@ -643,8 +998,9 @@ static void c_mismatch_dir_size(void)
 	}
 	CHECK(e->st->mismatch == expect);
 	CHECK(e->st->unknown == 0);
-	CHECK(e->host_calls == 7);
-	CHECK(e->st->ok == 7);
+	CHECK(e->host_calls == (int)kp_g2_table.n);
+	CHECK(e->st->ok == kp_g2_table.n);
+	CHECK(e->bad_ptr_seen == 0);
 	clean(e);
 	env_free(e);
 }
@@ -881,6 +1237,7 @@ static void rollback_case(uint32_t cmd, uint32_t rb_cmd, uint32_t id)
 		if (kp_g2_table.r[i].cmd == cmd)
 			rule = &kp_g2_table.r[i];
 	CHECK(rule);
+	e->fd_hooks = 1;
 	put_sane(e, rule);
 	e->inj_to = 1;				/* the struct copy-out */
 	CHECK(call(e, cmd, e->base) == -EFAULT);
@@ -893,6 +1250,7 @@ static void rollback_case(uint32_t cmd, uint32_t rb_cmd, uint32_t id)
 
 	/* the rollback itself fails with -EIO */
 	env_reset(e);
+	e->fd_hooks = 1;
 	put_sane(e, rule);
 	e->inj_to = 1;
 	e->force_mask = 1u << 1;
@@ -902,14 +1260,15 @@ static void rollback_case(uint32_t cmd, uint32_t rb_cmd, uint32_t id)
 	CHECK(log_has(e, KP_L_LEAK, cmd));
 	clean(e);
 
-	/* no memory for the rollback buffer: counted as a leak, still -EFAULT */
+	/* it needs no memory of its own: with every further allocation failing it is done all the same */
 	env_reset(e);
+	e->fd_hooks = 1;
 	put_sane(e, rule);
 	e->inj_to = 1;
-	e->inj_alloc = 2;			/* 1st alloc: top; 2nd: the rollback buffer */
+	e->inj_alloc = 2 + rule->nfield;
 	CHECK(call(e, cmd, e->base) == -EFAULT);
-	CHECK(e->host_calls == 1 && e->st->rollback_fail == 1);
-	CHECK(log_has(e, KP_L_LEAK, cmd));
+	CHECK(e->host_calls == 2 && e->st->rollback == 1 && e->st->rollback_fail == 0);
+	CHECK(e->n_alloc == 1 + rule->nfield);
 	clean(e);
 	env_free(e);
 }
@@ -918,6 +1277,9 @@ static void c_top_copyout_fault_rollback(void)
 {
 	rollback_case(KGSLPT_IOCTL_DRAWCTXT_CREATE, KGSLPT_IOCTL_DRAWCTXT_DESTROY, 77);
 	rollback_case(KGSLPT_IOCTL_GPUMEM_ALLOC_ID, KGSLPT_IOCTL_GPUMEM_FREE_ID, 9);
+	rollback_case(KGSLPT_IOCTL_GPUOBJ_ALLOC, KGSLPT_IOCTL_GPUMEM_FREE_ID, 10);
+	rollback_case(KGSLPT_IOCTL_GPUOBJ_IMPORT, KGSLPT_IOCTL_GPUMEM_FREE_ID, 11);
+	rollback_case(KGSLPT_IOCTL_PERFCOUNTER_GET, KGSLPT_IOCTL_PERFCOUNTER_PUT, KGSLPT_PERFCOUNTER_ALWAYSON);
 }
 
 static void c_host_error_passthrough(void)
@@ -1061,21 +1423,29 @@ static void c_fail_injection_exhaustive(void)
 	for (uint32_t i = 0; i < kp_g2_table.n; i++) {
 		const struct kp_rule *r = &kp_g2_table.r[i];
 
-		for (int kind = 0; kind < 4; kind++) {
-			for (long n = 1; n <= 6; n++) {
+		for (int kind = 0; kind < 7; kind++) {
+			for (long n = 1; n <= 9; n++) {
 				long ret;
 				int maxhost = 1 + (r->rb_has ? 1 : 0);
 
 				env_reset(e);
+				e->fd_hooks = e->q_on = 1;
 				prepare(e, r);
 				switch (kind) {
 				case 0: e->inj_alloc = n; break;
 				case 1: e->inj_from = n; break;
 				case 2: e->inj_to = n; break;
+				case 3: e->inj_fdin = n; break;
+				case 4: e->inj_res = n; break;
+				case 5: e->inj_q = n; break;
 				default: e->inj_host = n; break;
 				}
 				ret = call(e, r->cmd, e->base);
-				CHECK(ret == 0 || ret == -ENOMEM || ret == -EFAULT || ret == -EIO);
+				CHECK(ret == 0 || ret == -ENOMEM || ret == -EFAULT || ret == -EIO || ret == -EMFILE);
+				CHECK(e->bad_ptr_seen == 0);
+				CHECK(e->q_nobj == (long)(e->q_com && KP_IOC_NR(r->cmd) >= 0x34 && KP_IOC_NR(r->cmd) != 0x38));
+				if (kind == 5 && n == 1 && r->acct && e->n_q)
+					CHECK(ret == -ENOMEM && e->host_calls == 0);
 				CHECK(e->host_calls <= maxhost);
 				if (e->host_calls == 2)
 					CHECK(e->hc[1].cmd == r->rb_cmd);
@@ -1086,6 +1456,7 @@ static void c_fail_injection_exhaustive(void)
 			}
 		}
 		env_reset(e);
+		e->fd_hooks = 1;
 		prepare(e, r);
 		CHECK(call(e, r->cmd, e->base) == 0);
 		clean(e);
@@ -1115,22 +1486,43 @@ static void c_bounce_limit(void)
 	CHECK(e->st->bounce_max == 4096);
 	clean(e);
 
-	/* 2049 + 2048 = 4097 across two fields: refused before the host */
+	/* two of them: the limits are per field, the total is counted */
 	env_reset(e);
 	rr.nfield = 2;
-	t[0] = e->base + 512; t[1] = 2049; t[2] = e->base + 512; t[3] = 2048;
+	t[0] = e->base + 512; t[1] = 4096; t[2] = e->base + 512; t[3] = 2048;
+	memcpy(e->mem, t, 32);
+	CHECK(call_tab(e, &tab, rr.cmd, e->base) == 0);
+	CHECK(e->host_calls == 1 && e->st->bounce_max == 6144);
+	clean(e);
+	env_reset(e);
+	t[3] = 4097;
 	memcpy(e->mem, t, 32);
 	CHECK(call_tab(e, &tab, rr.cmd, e->base) == -EINVAL);
 	CHECK(e->host_calls == 0 && e->st->einval == 1);
 	clean(e);
 
-	/* 2048 + 2048 passes */
-	env_reset(e);
-	t[1] = 2048;
-	memcpy(e->mem, t, 32);
-	CHECK(call_tab(e, &tab, rr.cmd, e->base) == 0);
-	CHECK(e->host_calls == 1 && e->st->bounce_max == 4096);
-	clean(e);
+	/* a table the self check would refuse: the engine still counts the total itself */
+	{
+		struct env *b = env_new_sz(256 * 1024);
+		uint64_t w[4] = { b->base + 64, 100 * 1024 / 8, b->base + 64, 28 * 1024 / 8 + 1 };
+
+		for (int i = 0; i < 2; i++)
+			rr.f[i] = (struct kp_field){ .off = 16 * i, .len_off = 16 * i + 8, .kind = KP_K_PTR_ARRAY, .len_w = 4,
+						     .elem = 8, .esz_off = KP_NO_OFF, .max = 100 * 1024 / 8 };
+		CHECK(kp_selfcheck(&tab, NULL) != 0);
+		memcpy(b->mem, w, 32);
+		CHECK(call_tab(b, &tab, rr.cmd, b->base) == -EINVAL);
+		CHECK(b->host_calls == 0 && b->st->einval == 1);
+		clean(b);
+		w[3]--;						/* 100 KB + 28 KB */
+		memcpy(b->mem, w, 32);
+		CHECK(call_tab(b, &tab, rr.cmd, b->base) == 0);
+		CHECK(b->host_calls == 1 && b->st->bounce_max == KP_BOUNCE_MAX);
+		clean(b);
+		env_free(b);
+	}
+	rr.f[0] = (struct kp_field){ .off = 0, .len_off = 8, .kind = KP_K_PTR_BYTES, .dir = KP_F_IN | KP_F_OUT, .len_w = 8, .max = 4096 };
+	rr.nfield = 1;
 
 	/* the check rejects a table whose limit is above the engine's */
 	rr.f[0].max = 4097;
@@ -1143,7 +1535,7 @@ static void fd_in_rule(struct kp_rule *r, const char *name, uint32_t nr)
 {
 	custom(r, MKCMD(3, 24, nr), name);
 	r->nfield = 2;
-	r->f[0] = (struct kp_field){ .off = 0, .kind = KP_K_FD_IN };
+	r->f[0] = (struct kp_field){ .off = 0, .kind = KP_K_FD_IN, .fdk = KP_FD_DMABUF };
 	r->f[1] = (struct kp_field){ .off = 8, .len_off = 16, .kind = KP_K_PTR_BYTES, .dir = KP_F_IN, .len_w = 8, .max = 4096 };
 }
 
@@ -1237,7 +1629,19 @@ static void c_fd_in(void)
 	put_fdbuf(e, 5, ubuf(e), 64);
 	CHECK(call_tab(e, &tab, rr.cmd, e->base) == -EBADF);
 	CHECK(e->fd_in_calls == 1 && e->fd_put_calls == 0 && e->host_calls == 0);
+	CHECK(e->st->fd_err == 1 && log_has(e, KP_L_FD, rr.cmd));
 	clean(e);
+
+	/* "already over" is for the sync points of a list only: for a dma-buf, or a field that must have an fd, an error */
+	for (int k = 0; k < 6; k++) {
+		env_reset(e);
+		e->fd_hooks = 1;
+		rr.f[0].fdk = k < 3 ? KP_FD_DMABUF : KP_FD_SYNC;
+		put_fdbuf(e, G_OVER + k % 3, ubuf(e), 64);
+		CHECK(call_tab(e, &tab, rr.cmd, e->base) == -EINVAL);
+		CHECK(e->fd_put_calls == (k % 3 ? 1 : 0) && e->host_calls == 0 && e->st->fd_err == 1);
+		clean(e);
+	}
 	env_free(e);
 }
 
@@ -1246,8 +1650,8 @@ static void fd_out_rule(struct kp_rule *r, int nfield)
 {
 	custom(r, MKCMD(3, 8, 0x73), "FD_OUT");
 	r->nfield = nfield;
-	r->f[0] = (struct kp_field){ .off = 0, .kind = KP_K_FD_OUT };
-	r->f[1] = (struct kp_field){ .off = 4, .kind = KP_K_FD_OUT };
+	r->f[0] = (struct kp_field){ .off = 0, .kind = KP_K_FD_OUT, .fdk = KP_FD_SYNC };
+	r->f[1] = (struct kp_field){ .off = 4, .kind = KP_K_FD_OUT, .fdk = KP_FD_DMABUF };
 	r->rb_has = 1;
 	r->rb_cmd = MKCMD(1, 4, 0x74);
 	r->rb_size = 4;
@@ -1256,11 +1660,26 @@ static void fd_out_rule(struct kp_rule *r, int nfield)
 
 static long host_fdout(struct env *e, uint32_t cmd, void *top)
 {
-	int fds[2] = { 200, 201 };
+	if (cmd == MKCMD(3, 8, 0x73)) {
+		int fds[2];
 
-	(void)e;
-	if (cmd == MKCMD(3, 8, 0x73))
+		/* the fields are outputs: whatever the guest had there must not look like an fd */
+		memcpy(fds, top, 8);
+		if (fds[0] != -1 || fds[1] != -1)
+			e->bad_ptr_seen++;
+		fds[0] = host_open_fd(e);
+		fds[1] = host_open_fd(e);
 		memcpy(top, fds, 8);
+	}
+	return 0;
+}
+
+/* says yes and makes no fd: nothing to give a number to, and nobody's fd 0 */
+static long host_fdout_lazy(struct env *e, uint32_t cmd, void *top)
+{
+	(void)e;
+	(void)cmd;
+	(void)top;
 	return 0;
 }
 
@@ -1320,13 +1739,20 @@ static void c_fd_out(void)
 	CHECK(untouched(e, 8, 64));
 	clean(e);
 
-	/* first reserve fails */
+	/* first reserve fails: the second fd exists all the same, and is taken and given back */
 	env_reset(e);
 	e->fd_hooks = 1;
 	e->fn = host_fdout;
 	e->res_fail_at = 1;
 	CHECK(call_tab(e, &tab, rr.cmd, e->base) == -ENOMEM);
-	CHECK(e->res_calls == 1 && e->abort_calls == 0 && e->host_calls == 2);
+	CHECK(e->res_calls == 2 && e->res_closed == 1 && e->abort_calls == 1 && e->host_calls == 2);
+	clean(e);
+
+	env_reset(e);
+	e->fd_hooks = 1;
+	e->fn = host_fdout_lazy;
+	CHECK(call_tab(e, &tab, rr.cmd, e->base) == -EIO);
+	CHECK(e->res_calls == 0 && e->st->fd_err == 1 && e->st->ok == 0);
 	clean(e);
 	env_free(e);
 }
@@ -1348,18 +1774,33 @@ static void c_fd_ops_null(void)
 	env_free(e);
 }
 
+static const struct kp_rule *rule_of(uint32_t cmd)
+{
+	for (uint32_t i = 0; i < kp_g2_table.n; i++)
+		if (kp_g2_table.r[i].cmd == cmd)
+			return &kp_g2_table.r[i];
+	die(__LINE__, "no such rule");
+	return NULL;
+}
+
 static void c_selfcheck_good_bad(void)
 {
 	struct kp_rule rules[KP_MAX_RULES + 1];
 	struct kp_table tab;
+	struct kp_sub sub;
 	const char *why;
 	int n = (int)kp_g2_table.n;
+	const uint32_t SUBMIT = (uint32_t)(rule_of(KGSLPT_IOCTL_GPU_COMMAND) - kp_g2_table.r);
+	const uint32_t IMPORT = (uint32_t)(rule_of(KGSLPT_IOCTL_GPUOBJ_IMPORT) - kp_g2_table.r);
 
 	CHECK(kp_selfcheck(&kp_g2_table, &why) == 0);
 	CHECK(kp_selfcheck(&kp_g2_table, NULL) == 0);
 #define MUT(stmt, desc) do { \
 		memcpy(rules, kp_g2_table.r, sizeof(rules[0]) * n); \
+		sub = *kp_g2_table.r[SUBMIT].f[2].sub; \
+		rules[SUBMIT].f[2].sub = &sub; \
 		tab.r = rules; tab.n = n; \
+		CHECK(kp_selfcheck(&tab, NULL) == 0); \
 		stmt; \
 		why = NULL; \
 		if (kp_selfcheck(&tab, &why) == 0) { fprintf(stderr, "mutation not caught: %s\n", desc); CHECK(0); } \
@@ -1369,19 +1810,35 @@ static void c_selfcheck_good_bad(void)
 	MUT(rules[0].size++, "size != _IOC_SIZE");
 	MUT(rules[0].f[0].off = 20, "pointer field out of the struct");
 	MUT(rules[0].f[0].len_off = 20, "length field out of the struct");
-	MUT(rules[0].nfield = 3, "too many fields");
+	MUT(rules[0].nfield = KP_MAX_FIELDS + 1, "too many fields");
 	MUT(rules[0].f[0].len_w = 3, "bad length width");
 	MUT(rules[0].f[0].max = 4097, "max too large");
 	MUT(rules[0].f[0].max = 0, "max zero");
 	MUT(rules[0].f[0].dir = 0, "dir zero");
 	MUT(rules[0].f[0].dir = 4, "dir too large");
 	MUT(rules[0].f[0].kind = 0, "kind none");
-	MUT(rules[0].f[0].kind = 4, "kind bad");
+	MUT(rules[0].f[0].kind = 7, "kind bad");
 	MUT(rules[1].rb_size = 0, "rollback size 0");
+	MUT(rules[1].rb_size = 12, "rollback larger than the call's own struct");
+	MUT(rules[SUBMIT].f[0].esz_off = 62, "element size field out of the struct");
+	MUT(rules[SUBMIT].f[0].len_w = 8, "a count of 8 bytes");
+	MUT(rules[SUBMIT].f[0].elem = 0, "no element size");
+	MUT(rules[SUBMIT].f[0].min = 5000, "min above max");
+	MUT(rules[SUBMIT].f[0].max = 0; rules[SUBMIT].f[0].min = 0, "no count allowed");
+	MUT(rules[SUBMIT].f[0].max = 4096, "limits that add up to more than the total");
+	MUT(rules[SUBMIT].f[2].elem = 28, "elements with a pointer, not a multiple of 8");
+	MUT(rules[SUBMIT].f[2].elem = 16, "element members out of the element");
+	MUT(sub.ncase = 0, "no element types");
+	MUT(sub.ncase = KP_MAX_CASES + 1, "too many element types");
+	MUT(sub.c[0].size = KP_SUB_PAY + 1, "element pays more than there is room for");
+	MUT(sub.c[1].size = 8, "an fd is 4 bytes");
+	MUT(sub.c[1].fdk = KP_FD_SYNC + 1, "bad fd kind in an element");
+	MUT(rules[IMPORT].f[0].fdk = KP_FD_NONE, "fd without a kind");
+	MUT(rules[IMPORT].f[0].fdk = KP_FD_SYNC + 1, "bad fd kind");
 	MUT(rules[1].rb_src_off = 6, "rollback id out of the struct");
 	MUT(rules[1].rb_cmd = rules[1].cmd, "rollback is the rule's own cmd");
 	MUT(rules[1].rb_cmd = 0xc0086201u, "rollback is not a kgsl cmd");
-	MUT(rules[1].acct = 9, "bad accounting kind");
+	MUT(rules[1].acct = KP_A_PERF_PUT + 1, "bad accounting kind");
 	MUT(rules[1].acct_id_off = 6, "accounting id out of the struct");
 	MUT(rules[3].acct_size_off = 44, "accounting size out of the struct");
 	MUT(rules[0].name = NULL, "no name");
@@ -1410,10 +1867,23 @@ static void c_canonical_values(void)
 		{ IOCTL_KGSL_GPUMEM_FREE_ID, sizeof(struct kgsl_gpumem_free_id), "GPUMEM_FREE_ID" },
 		{ IOCTL_KGSL_GPUMEM_GET_INFO, sizeof(struct kgsl_gpumem_get_info), "GPUMEM_GET_INFO" },
 		{ IOCTL_KGSL_GPUOBJ_INFO, sizeof(struct kgsl_gpuobj_info), "GPUOBJ_INFO" },
+		{ 0xc0300945u, 48, "GPUOBJ_ALLOC" },			/* no struct in the G0 header: the number says it */
+		{ IOCTL_KGSL_GPUOBJ_FREE, sizeof(struct kgsl_gpuobj_free), "GPUOBJ_FREE" },
+		{ IOCTL_KGSL_GPUOBJ_IMPORT, sizeof(struct kgsl_gpuobj_import), "GPUOBJ_IMPORT" },
+		{ IOCTL_KGSL_GPUOBJ_SYNC, sizeof(struct kgsl_gpuobj_sync), "GPUOBJ_SYNC" },
+		{ IOCTL_KGSL_GPUMEM_SYNC_CACHE, sizeof(struct kgsl_gpumem_sync_cache), "GPUMEM_SYNC_CACHE" },
+		{ 0xc018093cu, 24, "GPUMEM_SYNC_CACHE_BULK" },
+		{ 0xc040094au, 64, "GPU_COMMAND" },
+		{ 0xc0200933u, 32, "TIMESTAMP_EVENT" },
+		{ IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, sizeof(struct kgsl_device_waittimestamp_ctxtid), "WAITTIMESTAMP_CTXTID" },
+		{ IOCTL_KGSL_CMDSTREAM_READTIMESTAMP_CTXTID, sizeof(struct kgsl_cmdstream_readtimestamp_ctxtid), "READTIMESTAMP_CTXTID" },
+		{ 0xc0140938u, 20, "PERFCOUNTER_GET" },
+		{ 0x40100939u, 16, "PERFCOUNTER_PUT" },
 	};
+	const unsigned nwant = sizeof(want) / sizeof(want[0]);
 
-	CHECK(kp_g2_table.n == 7);
-	for (int i = 0; i < 7; i++) {
+	CHECK(kp_g2_table.n == nwant);
+	for (unsigned i = 0; i < nwant; i++) {
 		const struct kp_rule *r = &kp_g2_table.r[i];
 
 		CHECK(r->cmd == want[i].cmd && r->size == want[i].size && strcmp(r->name, want[i].name) == 0);
@@ -1450,9 +1920,18 @@ static void c_canonical_values(void)
 	CHECK(KGSLPT_PROP_DEVICE_INFO == KGSL_PROP_DEVICE_INFO && KGSLPT_PROP_GPU_VA64_SIZE == KGSL_PROP_GPU_VA64_SIZE);
 	/* the numbers the real phone gave in G0B */
 	CHECK(kp_g2_table.r[0].cmd == 0xc0180902u && kp_g2_table.r[3].cmd == 0xc0300934u && kp_g2_table.r[6].cmd == 0xc0300947u);
-	/* the two cmds G0B saw that have no rule */
-	for (int i = 0; i < 7; i++)
-		CHECK(kp_g2_table.r[i].cmd != 0xc0140938u && kp_g2_table.r[i].cmd != 0x40100939u);
+#define SAME(st, m) CHECK(offsetof(struct kgsl_##st, m) == offsetof(struct kgslpt_##st, m))
+	SAME(gpuobj_free, flags); SAME(gpuobj_free, priv); SAME(gpuobj_free, id); SAME(gpuobj_free, type); SAME(gpuobj_free, len);
+	SAME(gpuobj_import, priv); SAME(gpuobj_import, priv_len); SAME(gpuobj_import, flags);
+	SAME(gpuobj_import, type); SAME(gpuobj_import, id);
+	SAME(gpuobj_sync, objs); SAME(gpuobj_sync, obj_len); SAME(gpuobj_sync, count);
+	SAME(gpuobj_sync_obj, offset); SAME(gpuobj_sync_obj, length); SAME(gpuobj_sync_obj, id); SAME(gpuobj_sync_obj, op);
+	SAME(gpumem_sync_cache, gpuaddr); SAME(gpumem_sync_cache, id); SAME(gpumem_sync_cache, op);
+	SAME(gpumem_sync_cache, offset); SAME(gpumem_sync_cache, length);
+#undef SAME
+	CHECK(sizeof(struct kgsl_gpuobj_sync_obj) == sizeof(struct kgslpt_gpuobj_sync_obj));
+	CHECK(sizeof(struct kgsl_gpuobj_import_dma_buf) == sizeof(struct kgslpt_fd));
+	CHECK(KGSL_USER_MEM_TYPE_DMABUF == KGSLPT_USER_MEM_TYPE_DMABUF && (KGSL_GPUMEM_CACHE_CLEAN & KGSLPT_CACHE_OPS_OK));
 }
 
 static void c_hist(void)
@@ -1497,7 +1976,7 @@ static void c_optional_ops_null(void)
 	put_gp(e, KGSLPT_PROP_DEVICE_INFO, ubuf(e), 40);
 	CHECK(call(e, KGSLPT_IOCTL_GETPROPERTY, e->base) == 0);
 	CHECK(e->st->cmd[0].n == 1 && kp_hist_pct(e->st->cmd[0].host, 50) == 0);	/* not timed */
-	CHECK(call(e, 0xc0140938u, e->base) == -ENOTTY);	/* logs nowhere */
+	CHECK(call(e, 0xc020093au, e->base) == -ENOTTY);	/* logs nowhere */
 	e->inj_to = 1;
 	put_ctx(e, CTX_GL);
 	CHECK(call(e, KGSLPT_IOCTL_DRAWCTXT_CREATE, e->base) == -EFAULT);	/* rollback logs nowhere */
@@ -1533,13 +2012,18 @@ static void *conc_main(void *p)
 		uint32_t cmd = (r & 0x100) ? rule->cmd : rule->cmd ^ ((r >> 9) & 1 ? 0x40000000u : 0x00010000u);
 		long ret;
 
-		memset(e->mem, 0, 128);
-		put_gp(e, 1, ubuf(e), 1 + (r >> 12) % 64);
+		put_sane(e, rule);
+		if (rule->cmd == KGSLPT_IOCTL_GETPROPERTY)
+			put_gp(e, 1, ubuf(e), 1 + (r >> 12) % 64);
+		memset(e->hfd, 0, sizeof(e->hfd));	/* the guest closes what it got */
+		e->fd_hooks = 1;
+		e->inj_to = (r & 0xf0000) ? 0 : 1;
+		e->n_to = 0;
 		e->nblk = 0;			/* the table is per thread; blocks are all freed each call */
 		ret = call(e, cmd, e->base);
 		if (ret == 0)
 			t->ok++;
-		if (e->nlive || e->bad_free || e->bad_canary)
+		if (e->nlive || e->bad_free || e->bad_canary || e->toks || e->bad_ptr_seen)
 			die(__LINE__, "concurrency: leak or double free");
 	}
 	env_free(e);
@@ -1707,7 +2191,8 @@ static void c_fuzz(void)
 		    e->st->efault_pre - pre.efault_pre || e->st->refused - pre.refused)
 			CHECK(e->host_calls == 0);
 		if (e->host_calls == 0) {
-			CHECK(ret == -ENOTTY || ret == -E2BIG || ret == -EINVAL || ret == -EFAULT || ret == -ENOMEM);
+			CHECK(ret == -ENOTTY || ret == -E2BIG || ret == -EINVAL || ret == -EFAULT || ret == -ENOMEM ||
+			      ret == -EACCES);
 		} else {
 			/* the host was called: the result is its value, or -EFAULT after a copy-out failure */
 			CHECK(ret == host0 || ret == -EFAULT);
@@ -1729,11 +2214,11 @@ static void c_fuzz(void)
 static void c_flags_policy(void)
 {
 	struct env *e = env_new();
-	/* context flags: secure, sparse, LPAC, IFH_NOP, undefined bit 31, types other than GL / VK */
+	/* context flags: secure, sparse, LPAC, IFH_NOP, undefined bit 31, types other than none / GL / VK */
 	static const uint32_t bad_ctx[] = {
 		CTX_GL | 0x00020000u, CTX_GL | 0x00080000u, CTX_GL | 0x20000000u, CTX_GL | 0x00010000u,
-		CTX_GL | 0x80000000u, 0x2u, (2u << 20) | 0x2u, (3u << 20), (4u << 20), (0x1fu << 20) | 0x2u,
-		(0x1eu << 20), 0xffffffffu, 0u,
+		CTX_GL | 0x80000000u, 0x00020002u, (2u << 20) | 0x2u, (3u << 20), (4u << 20), (0x1fu << 20) | 0x2u,
+		(0x1eu << 20), 0xffffffffu,
 	};
 	/* memory flags: secure, user-memory type bits, sparse, an undefined bit, memtype > 20 */
 	static const uint32_t bad_mem[] = {
@@ -1741,7 +2226,7 @@ static void c_flags_policy(void)
 		MEM_CPU_WB | (1u << 29), MEM_CPU_WB | (1u << 30), MEM_CPU_WB | (1u << 0), MEM_CPU_WB | (1u << 1),
 		MEM_CPU_WB | (1u << 2), MEM_CPU_WB | (1u << 4), MEM_CPU_WB | (21u << 8), MEM_CPU_WB | (255u << 8), 0xffffffffu,
 	};
-	static const uint64_t bad_size[] = { 0, KGSLPT_MEM_MAX_SIZE + 1, 1ull << 32, 1ull << 63, ~0ull };
+	static const uint64_t bad_size[] = { 0, KGSLPT_MEM_MAX_SIZE + 1, 1ull << 32 | 4096, 1ull << 63, ~0ull };
 	static const uint32_t ok_mem[] = {
 		MEM_CPU_WB, 1u << 28, 0, (1u << 24) | (1u << 25), 0x0c000000u, 0x80000000u | MEM_CPU_WB, (20u << 8) | MEM_CPU_WB,
 		(21u << 16) | MEM_CPU_WB,
@@ -1753,7 +2238,9 @@ static void c_flags_policy(void)
 	CHECK(call(e, KGSLPT_IOCTL_DRAWCTXT_CREATE, e->base) == 0);
 	put_ctx(e, (KGSLPT_CTX_TYPE_VK << KGSLPT_CTX_TYPE_SHIFT) | 0x40u | 0x10000000u);	/* VK, PER_CONTEXT_TS, INVALIDATE_ON_FAULT */
 	CHECK(call(e, KGSLPT_IOCTL_DRAWCTXT_CREATE, e->base) == 0);
-	CHECK(e->host_calls == 2 && e->st->einval == 0);
+	put_ctx(e, 0x13u);					/* Turnip: SAVE_GMEM, NO_GMEM_ALLOC, PREAMBLE, no type */
+	CHECK(call(e, KGSLPT_IOCTL_DRAWCTXT_CREATE, e->base) == 0);
+	CHECK(e->host_calls == 3 && e->st->einval == 0);
 	clean(e);
 
 	env_reset(e);
@@ -1871,22 +2358,22 @@ static void c_quota(void)
 	env_reset(e);
 	e->q_on = 1;
 	e->q_cap_obj = 3;
-	e->q_cap_bytes = 10000;
+	e->q_cap_bytes = 13000;
 	put_alloc(e, MEM_CPU_WB, 4096);
 	CHECK(call(e, KGSLPT_IOCTL_GPUMEM_ALLOC_ID, e->base) == 0);
 	put_alloc(e, MEM_CPU_WB, 4096);
 	CHECK(call(e, KGSLPT_IOCTL_GPUMEM_ALLOC_ID, e->base) == 0);
 	CHECK(e->q_bytes == 8192 && e->q_nobj == 2 && e->q_obj[0].id == 9);
-	put_alloc(e, MEM_CPU_WB, 4096);					/* 12288 > 10000 */
+	put_alloc(e, MEM_CPU_WB, 4097);					/* two pages: 16384 > 13000 */
 	CHECK(call(e, KGSLPT_IOCTL_GPUMEM_ALLOC_ID, e->base) == -ENOMEM);
 	CHECK(e->host_calls == 2 && e->st->refused == 1 && e->q_bytes == 8192);
 	put_alloc(e, MEM_CPU_WB, 1000);
-	CHECK(call(e, KGSLPT_IOCTL_GPUMEM_ALLOC_ID, e->base) == 0);	/* 9192, third object */
+	CHECK(call(e, KGSLPT_IOCTL_GPUMEM_ALLOC_ID, e->base) == 0);	/* counted as a page: 12288, third object */
 	put_alloc(e, MEM_CPU_WB, 8);					/* 4th object: over the count */
 	CHECK(call(e, KGSLPT_IOCTL_GPUMEM_ALLOC_ID, e->base) == -ENOMEM);
 	put_free(e, 9);
 	CHECK(call(e, KGSLPT_IOCTL_GPUMEM_FREE_ID, e->base) == 0);
-	CHECK(e->q_nobj == 2 && e->q_bytes == 5096);			/* the first 4096 is back */
+	CHECK(e->q_nobj == 2 && e->q_bytes == 8192);			/* the first 4096 is back */
 	clean(e);
 
 	/* a failed free frees nothing; an id we never saw changes nothing */
@@ -1941,6 +2428,8 @@ static void c_quota(void)
 	env_free(e);
 }
 
+#include "kgslpt_turnip_cases.h"
+
 /* ---------------------------------------------------------------- main */
 
 struct tcase { const char *name; void (*fn)(void); };
@@ -1975,6 +2464,19 @@ static const struct tcase cases[] = {
 	{ "optional_ops_null", c_optional_ops_null },
 	{ "concurrency", c_concurrency },
 	{ "fuzz", c_fuzz },
+	{ "tu_replay", c_tu_replay },
+	{ "tu_failures", c_tu_failures },
+	{ "submit_lists", c_submit_lists },
+	{ "submit_syncpoints", c_submit_syncpoints },
+	{ "submit_no_rollback", c_submit_no_rollback },
+	{ "import_policy", c_import_policy },
+	{ "fence_out", c_fence_out },
+	{ "obj_alloc_free", c_obj_alloc_free },
+	{ "sync_cache", c_sync_cache },
+	{ "timestamps", c_timestamps },
+	{ "perfcounter", c_perfcounter },
+	{ "no_pointer_leaks", c_no_pointer_leaks },
+	{ "fuzz_lists", c_fuzz_lists },
 };
 
 int main(int argc, char **argv)

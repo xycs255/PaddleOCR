@@ -29,6 +29,7 @@ typedef unsigned long long u64;		/* the kernel's u64 is not unsigned long */
 #define GFP_KERNEL 0
 #define device_initcall(fn) static int (*shim_initcall_##fn)(void) __attribute__((unused)) = fn
 #define NOT_USED __attribute__((unused))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
 static void *kzalloc(size_t n, int gfp) { (void)gfp; return calloc(1, n); }
 static void *kmalloc(size_t n, int gfp) { (void)gfp; return malloc(n); }
@@ -186,7 +187,8 @@ static int check_lines(const char *buf, int *npass, int *nfail, int *nskip)
 int main(void)
 {
 	static const char *want[] = { "gate", "rules", "unknown", "mismatch", "e2big", "getprop", "efault",
-				      "rollback", "hist", "timing" };
+				      "rollback", "import", "submit", "fence", "hist", "timing" };
+	const int nwant = sizeof(want) / sizeof(want[0]);
 	int rc = 0;
 
 	for (int cohost = 1; cohost >= 0; cohost--) {
@@ -201,14 +203,14 @@ int main(void)
 		}
 		fputs(m.buf, stdout);
 		lines = check_lines(m.buf, &np, &nf, &ns);
-		if (lines != 11) {
-			fprintf(stderr, "expected 11 lines (10 steps + done), got %d\n", lines);
+		if (lines != nwant + 1) {
+			fprintf(stderr, "expected %d lines (the steps + done), got %d\n", nwant + 1, lines);
 			rc = 1;
 		}
 		/* the steps are all there, in order */
 		const char *q = m.buf;
 
-		for (int i = 0; i < 10; i++) {
+		for (int i = 0; i < nwant; i++) {
 			char key[32];
 
 			snprintf(key, sizeof(key), "G2 k.%s ", want[i]);
@@ -223,7 +225,7 @@ int main(void)
 			fprintf(stderr, "bad k.done line: %s (want %s)\n", q, tail);
 			rc = 1;
 		}
-		if (nf || np != (cohost ? 10 : 9) || ns != (cohost ? 0 : 1)) {
+		if (nf || np != (cohost ? nwant : nwant - 1) || ns != (cohost ? 0 : 1)) {
 			fprintf(stderr, "cohost=%d: pass=%d fail=%d skip=%d\n", cohost, np, nf, ns);
 			rc = 1;
 		}

@@ -1,0 +1,472 @@
+package com.xycs.vmbench;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.robolectric.Shadows.shadowOf;
+
+import android.os.Looper;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.Arrays;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.annotation.Config;
+
+/** 引擎里的 GPU 直通：命令行、initrd、没成时退回兼容图形、测试。内核是一个 sh 脚本，渲染器是假的 */
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 35)
+public class GpuEngineTest {
+  private static final String BOOT = "sys.boot_completed=1", BAD = "echo 'vinit: VMGPU FAIL vmbuf errno=5'\n";
+  private VmEngine e;
+  private VmStore store;
+  private VmConfig c;
+  private File lib;
+
+  @Before public void setUp() throws Exception {
+    store = StoreFixture.fresh();
+    File d = new File(StoreFixture.files(), "android14");
+    assertTrue(d.isDirectory() || d.mkdirs());
+    for (String p : new String[] {"READY", "system.img", "vendor.img", "product.img", "system_ext.img", "system_dlkm.img"}) new File(d, p).createNewFile();
+    lib = new File(RuntimeEnvironment.getApplication().getCacheDir(), "gpulib");
+    lib.mkdirs();
+    RuntimeEnvironment.getApplication().getApplicationInfo().nativeLibraryDir = lib.getPath();
+    exe("libvulkan_vm.so", "DRIVER-BYTES");
+    exe("libgpuhello.so", "#!/bin/sh\necho \"arg $1 dbg=$TU_DEBUG\"\necho 'GPU load PASS'\necho 'GPU done pass=1 fail=0 skip=0'\n");
+    VmGfx.setForTest(0, null);
+    c = store.create("主力机");
+    open();
+    e.setRunMode(1);
+    e.setGpuMode(c, GpuPass.TURNIP);
+  }
+
+  @After public void tearDown() {
+    VmGfx.setForTest(null, null);
+    HostFacts.setReaderForTest(null);
+  }
+
+  private void open() throws Exception {
+    StoreFixture.reopen();
+    e = VmEngine.get(RuntimeEnvironment.getApplication());
+    store = e.store;
+    c = store.find(c.id);
+  }
+
+  private void exe(String name, String body) throws Exception {
+    File f = new File(lib, name);
+    Files.write(f.toPath(), body.getBytes(StandardCharsets.UTF_8));
+    assertTrue(f.setExecutable(true));
+  }
+
+  /** 每次开机在 boots 里记一行命令行；std 是没有直通时做什么 */
+  private void kernelIs(String turnip, String std) throws Exception {
+    exe("libumlandroid.so", "#!/bin/sh\necho \"$*\" >>" + lib + "/boots\nfor a; do case \"$a\" in initrd=*) cp \"${a#initrd=}\" " + lib + "/rd;; esac; done\n"
+        + "case \"$*\" in *vm.gpu=turnip*)\n" + turnip + ";;\n*)\n" + std + ";;\nesac\n");
+    new File(lib, "boots").delete();
+  }
+
+  private String[] boots() throws Exception {
+    File f = new File(lib, "boots");
+    return !f.exists() ? new String[0] : new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).trim().split("\n");
+  }
+
+  private boolean inInitrd(String s) throws Exception {
+    return BootLoader.indexOf(Files.readAllBytes(new File(lib, "rd").toPath()), s.getBytes(StandardCharsets.UTF_8)) >= 0;
+  }
+
+  private void idle() throws Exception {
+    int quiet = 0;
+    for (int i = 0; i < 3000 && quiet < 40; i++) {
+      Thread.sleep(10);
+      shadowOf(Looper.getMainLooper()).idle();
+      quiet = e.job != null || e.busy || e.running() ? 0 : quiet + 1;  // 自动再开一次之间有一小段空档
+    }
+    assertNull(e.job);
+    assertFalse(e.busy || e.running());
+  }
+
+  private void boot() throws Exception {
+    e.start(c);
+    idle();
+  }
+
+  private String log() throws Exception {
+    return new String(Files.readAllBytes(new File(c.logs(), "last.log").toPath()), StandardCharsets.UTF_8);
+  }
+
+  @Test public void aGoodBoot() throws Exception {
+    kernelIs("echo '" + BOOT + "'; exit 0", "exit 1");
+    c.gpuSkiaVk = true;
+    c.save();
+    e.setGpuDebug("nobin");
+    boot();
+    String[] b = boots();
+    assertEquals(1, b.length);
+    for (String a : new String[] {"cohost=all", "kgslpt=1", "vmbuf=" + RuntimeEnvironment.getApplication().getCacheDir() + "/vmbuf.sock", "vm.gpu=turnip",
+        "androidboot.hardwareegl=angle", "androidboot.debug.hwui.renderer=skiavk", "vm.prop.debug.mesa.tu.debug=nobin"})
+      assertTrue(a + "\n" + b[0], Arrays.asList(b[0].split(" ")).contains(a));
+    assertTrue(inInitrd("gpu/libvulkan_vm.so\0") && inInitrd("DRIVER-BYTES"));
+    assertFalse("正式开机不带测试程序", inInitrd("gpu/gpu-hello"));
+    // 中间那一段是一份完整的 cpio，从 4 字节对齐的地方开始
+    byte[] rd = Files.readAllBytes(new File(lib, "rd").toPath());
+    int at = BootLoader.indexOf(rd, "gpu\0".getBytes(StandardCharsets.UTF_8)) - 110;
+    assertEquals(0, at % 4);
+    java.util.List<Object[]> seg = BootLoader.cpioEntries(Arrays.copyOfRange(rd, at, rd.length));
+    assertEquals(2, seg.size());
+    assertEquals("gpu:" + 040755, seg.get(0)[0] + ":" + seg.get(0)[1]);
+    assertEquals("gpu/libvulkan_vm.so:" + 0100644 + ":DRIVER-BYTES", seg.get(1)[0] + ":" + seg.get(1)[1] + ":" + new String((byte[]) seg.get(1)[2], StandardCharsets.UTF_8));
+    assertTrue(GpuPass.hasFeature(VmGfx.appliedFeatures()));
+    assertFalse("渲染方式没变，不用重开 App", e.gfxModeStale() || e.needsRelaunch(c));
+    assertTrue(log(), log().contains("图形方式：GPU 直通，界面用 Vulkan 画，驱动调试选项 nobin"));
+    assertNull(e.gpuFailure(c));
+    assertNull(store.prefs().getString("gpuBooting", null));
+    String d = e.digestNow(c);
+    assertTrue(d, d.contains("==GPU 直通==\n设置：GPU 直通，界面用 Vulkan 画；最近一次开机：GPU 直通"));
+    assertTrue(new VmConfigReload(c).again().gpuPass());
+  }
+
+  private static final class VmConfigReload {
+    final VmConfig c;
+
+    VmConfigReload(VmConfig c) {
+      this.c = c;
+    }
+
+    VmConfig again() throws Exception {
+      return VmConfig.load(c.dir);
+    }
+  }
+
+  /** 默认关：命令行、initrd、渲染器特性、摘要里都没有它的影子 */
+  @Test public void offIsReallyOff() throws Exception {
+    kernelIs("exit 1", "echo '" + BOOT + "'; exit 0");
+    e.setGpuMode(c, GpuPass.STD);
+    boot();
+    assertFalse(boots()[0], boots()[0].matches(".*(kgslpt|vmbuf|vm\\.gpu|hardwareegl|hwui).*"));
+    assertFalse(inInitrd("gpu/libvulkan_vm.so"));
+    assertFalse(GpuPass.hasFeature(VmGfx.appliedFeatures()));
+    assertFalse(e.digestNow(c).contains(GpuPass.SECTION));
+    // 这时再打开：渲染器得重起
+    e.setGpuMode(c, GpuPass.TURNIP);
+    assertTrue(e.needsRelaunch(c));
+    boot();  // 硬开（没走重开 App 那条路）：用兼容图形，说明白
+    assertFalse(boots()[1], boots()[1].contains("vm.gpu=turnip"));
+    assertTrue(log(), log().contains("图形方式：兼容图形（选了 GPU 直通，但渲染器是按兼容图形起的，要重开 App）"));
+    assertNull(e.gpuFailure(c));
+  }
+
+  /** 虚拟机说走不通：自动用兼容图形再开一次，只一次；之后一直用兼容图形，直到用户点再试 */
+  @Test public void theGuestSaysNo() throws Exception {
+    kernelIs(BAD + "exit 0", "echo '" + BOOT + "'; exit 0");
+    boot();
+    String[] b = boots();
+    assertEquals(Arrays.toString(b), 2, b.length);
+    assertTrue(b[0].contains("vm.gpu=turnip"));
+    assertFalse(b[1], b[1].contains("vm.gpu=turnip") || b[1].contains("kgslpt=1") || b[1].contains("hardwareegl"));
+    assertTrue(b[1], b[1].contains("cohost=all"));
+    assertTrue(log(), log().contains("图形方式：兼容图形（选了 GPU 直通，但上次没成：渲染器没有回答画面缓冲的请求（vmbuf errno=5）"));
+    assertTrue(e.gpuFailure(c).text.contains("vmbuf errno=5"));
+    assertTrue("选项没被改掉", c.gpuPass());
+    assertNull("不怪同址模式", e.guardNote());
+    String d = e.digestNow(c);
+    assertTrue(d, d.contains("上次没成（") && d.contains("最近一次开机：兼容图形（上次没成"));
+    open();  // 重开 App 也记得
+    boot();
+    assertEquals(3, boots().length);
+    assertFalse(boots()[2].contains("vm.gpu=turnip"));
+    e.gpuTryAgain(c);
+    boot();
+    assertTrue(boots()[3].contains("vm.gpu=turnip"));
+    assertEquals(5, boots().length);
+  }
+
+  /** 兼容图形也开不了：不来回试 */
+  @Test public void neverLoops() throws Exception {
+    kernelIs(BAD + "exit 0", BAD + "exit 1");
+    boot();
+    assertEquals(2, boots().length);
+    assertEquals(VmEngine.ERR, e.level);
+  }
+
+  @Test public void diedBeforeTheDesktop() throws Exception {
+    kernelIs("echo 'cohost: policy all, x'; exit 1", "echo '" + BOOT + "'; exit 0");
+    store.prefs().edit().putBoolean("accelSvc", true).commit();
+    boot();
+    assertEquals("这种不自己重开", 1, boots().length);
+    assertTrue(e.gpuFailure(c).text, e.gpuFailure(c).text.contains("还没开完机虚拟机就停了"));
+    assertTrue("加速和同址模式不背这个锅", store.prefs().getBoolean("accelSvc", false));
+    assertNull(e.guardNote());
+    boot();
+    assertFalse(boots()[1].contains("vm.gpu=turnip"));
+    // 只是这台的事
+    VmConfig o = store.create("另一台");
+    assertNull(e.gpuFailure(o));
+  }
+
+  /** 图形服务连着崩、然后虚拟机里自己重启（退出码 99）：接着的那次就已经是兼容图形 */
+  @Test public void rebootInsideAFailedBoot() throws Exception {
+    kernelIs("echo \"init: Service 'surfaceflinger' (pid 9) received signal 6\"; echo \"init: Service 'surfaceflinger' (pid 10) received signal 6\"; exit 99", "echo '" + BOOT + "'; exit 0");
+    boot();
+    assertEquals(2, boots().length);
+    assertFalse(boots()[1].contains("vm.gpu=turnip"));
+    assertFalse(inInitrd("DRIVER-BYTES"));
+    assertTrue(e.gpuFailure(c).text.contains("图形服务在开机途中连着退出了 2 次"));
+  }
+
+  @Test public void theUserStopsIt() throws Exception {
+    kernelIs("exec sleep 20", "exec sleep 20");
+    e.start(c);
+    for (int i = 0; i < 1000 && !e.running(); i++) Thread.sleep(10);
+    assertEquals(c.id, store.prefs().getString("gpuBooting", null));
+    assertTrue(e.gpuPassNow(c));
+    e.forceStop();
+    idle();
+    assertNull(e.gpuFailure(c));
+    assertNull(store.prefs().getString("gpuBooting", null));
+    assertEquals(1, boots().length);
+  }
+
+  private void until(String what, java.util.function.BooleanSupplier ok) throws Exception {
+    for (int i = 0; i < 1000 && !ok.getAsBoolean(); i++) {
+      Thread.sleep(10);
+      shadowOf(Looper.getMainLooper()).idle();
+    }
+    assertTrue(what, ok.getAsBoolean());
+  }
+
+  /** 等了很久没到桌面，自己停的：不算没成（下次还是直通），但要提一句，点一下能换；开成过一次就不再提 */
+  @Test public void theUserStopsAHungBoot() throws Exception {
+    kernelIs("exec sleep 20", "exit 1");
+    e.start(c);
+    until("起来了", e::running);
+    until("看护上了", () -> store.prefs().getString("gpuBooting", null) != null);
+    org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(100));
+    e.forceStop();
+    idle();
+    assertNull(e.gpuFailure(c));
+    assertNull(e.gpuBlockedWhy(c));
+    assertTrue(e.gpuSoft(c).text, e.gpuSoft(c).text.contains("10") && e.gpuSoft(c).text.contains("被你停掉了"));
+    assertTrue(e.digestNow(c), e.digestNow(c).contains("没算失败的（"));
+    open();
+    assertNotNull("重开 App 还在", e.gpuSoft(c));
+    assertFalse("没到过桌面，不拦自动开机", e.takeGpuHold(c));
+    kernelIs("echo '" + BOOT + "'; exit 0", "exit 1");
+    boot();
+    assertNull(e.gpuSoft(c));
+    // 换回兼容图形也清掉
+    store.prefs().edit().putString("gpuSoft." + c.id, "1\t" + c.id + "\tx").commit();
+    e.setGpuMode(c, GpuPass.STD);
+    assertNull(e.gpuSoft(c));
+  }
+
+  /** 开到桌面以后 App 没了（手机跟着重启也是这样）：记一句，拦一次自动开机，不算没成；好好关机的不留 */
+  @Test public void appGoneAfterTheDesktop() throws Exception {
+    kernelIs("echo '" + BOOT + "'; exec sleep 20", "exit 1");
+    e.start(c);
+    until("到桌面", () -> store.prefs().getString("gpuRunning", null) != null);
+    assertNull(store.prefs().getString("gpuBooting", null));
+    String left = store.prefs().getString("gpuRunning", null);
+    assertTrue(left, left.startsWith(c.id + " "));
+    e.forceStop();
+    idle();
+    assertNull(store.prefs().getString("gpuRunning", null));
+    assertNull(e.gpuSoft(c));
+    open();
+    assertFalse(e.takeGpuHold(c));
+    // 这次没来得及删
+    store.prefs().edit().putString("gpuRunning", left).commit();
+    open();
+    assertNull(store.prefs().getString("gpuRunning", null));
+    assertNull(e.gpuFailure(c));
+    assertNull("下次还是直通", e.gpuBlockedWhy(c));
+    assertTrue(e.gpuSoft(c).text, e.gpuSoft(c).text.contains("开着 GPU 直通时"));
+    assertTrue(e.takeGpuHold(c));
+    assertFalse("只拦一次", e.takeGpuHold(c));
+  }
+
+  /** 兼容图形开着时打开直通：虚拟机里重启不换渲染器，要说；「关机并重开」走重开 App 那条路，不是原地再开 */
+  @Test public void turnedOnWhileRunning() throws Exception {
+    java.util.List<String> toasts = new java.util.ArrayList<>(), relaunch = new java.util.ArrayList<>();
+    e.addListener(new VmEngine.Listener() {
+      @Override public void onChange() {}
+      @Override public void onToast(String msg) { toasts.add(msg); }
+      @Override public void onResult(String title, String text) {}
+      @Override public void onBooted(VmConfig c) {}
+      @Override public void onNeedRelaunch(VmConfig c) { relaunch.add(c.id); }
+    });
+    e.setGpuMode(c, GpuPass.STD);
+    // 第一次：开到桌面，等测试放行后「虚拟机里重启」；第二次一直开着
+    kernelIs("exit 1", "echo '" + BOOT + "'; if [ -e " + lib + "/go ]; then exec sleep 20; fi; while [ ! -e " + lib + "/go ]; do sleep 0.05; done; exit 99");
+    new File(lib, "go").delete();
+    e.start(c);
+    until("到桌面", e::booted);
+    assertFalse(e.needsRelaunch(c));
+    e.setGpuMode(c, GpuPass.TURNIP);
+    assertTrue(e.needsRelaunch(c));
+    assertTrue(new File(lib, "go").createNewFile());
+    until("又开了一次", () -> {
+      try {
+        return boots().length == 2 && e.booted();
+      } catch (Exception x) {
+        return false;
+      }
+    });
+    assertFalse(boots()[1], boots()[1].contains("vm.gpu=turnip"));
+    assertTrue(toasts.toString(), toasts.stream().anyMatch(t -> t.contains("GPU 直通这次没用上") && t.contains("重开 App")));
+    assertTrue(e.needsRelaunch(c));
+    assertNull(e.reopen(c));
+    e.forceStop();  // 假内核没有安卓，不会自己关
+    idle();
+    assertEquals(java.util.Collections.singletonList(c.id), relaunch);
+    assertEquals("没在这个进程里再开", 2, boots().length);
+    assertNotNull("关着就没得重启", e.reopen(c));
+    new File(lib, "go").delete();
+  }
+
+  /** vinit 没打上 hwc3 的补丁：照常开，摘要里写明 */
+  @Test public void theFencePatchIsReported() throws Exception {
+    String no = "echo 'vinit: hwc3 fence patch skipped (unknown hwc3, 1234 bytes)'; ";
+    kernelIs(no + "echo '" + BOOT + "'; exit 0", no + "echo '" + BOOT + "'; exit 0");
+    boot();
+    String d = e.digestNow(c);
+    assertTrue(d, d.contains("hwc3 的栅栏补丁没打上(unknown hwc3, 1234 bytes)"));
+    assertTrue(log(), log().contains("合成服务打不上补丁"));
+    assertNull(e.gpuFailure(c));
+    kernelIs("echo 'vinit: hwc3 fence patch ok'; echo '" + BOOT + "'; exit 0", "exit 1");
+    boot();
+    assertFalse(e.digestNow(c).contains("栅栏补丁没打上"));
+  }
+
+  @Test public void appGoneInTheMiddle() throws Exception {
+    store.prefs().edit().putString("gpuBooting", c.id).putString("accelBooting", "x").putBoolean("accelLazy", true).commit();
+    open();
+    assertTrue(e.gpuFailure(c).text, e.gpuFailure(c).text.contains("App 就没了"));
+    assertTrue("一次只怪一样", store.prefs().getBoolean("accelLazy", false));
+    assertNull(e.guardNote());
+    e.gpuTryAgain(c);
+    open();
+    assertNull("只处理一次", e.gpuFailure(c));
+  }
+
+  @Test public void whatItNeeds() throws Exception {
+    kernelIs("exit 1", "echo '" + BOOT + "'; exit 0");
+    e.setRunMode(0);
+    boot();
+    assertTrue(log(), log().contains("但没在用同址模式"));
+    e.setRunMode(1);
+    VmGfx.setForTest(-7, null);
+    boot();
+    assertTrue(log(), log().contains("渲染器的缓冲服务没起来（-7）"));
+    VmGfx.setForTest(VmGfx.VMBUF_OLD_LIB, null);
+    boot();
+    assertTrue(log(), log().contains("渲染器太旧"));
+    VmGfx.setForTest(0, null);
+    // 同址模式连着两次没开成、这次先用安全模式：直通也不带
+    store.prefs().edit().putInt("cohostFails." + c.id, 2).commit();
+    boot();
+    assertTrue(log(), log().contains("运行模式：安全模式") && log().contains("但没在用同址模式"));
+    store.prefs().edit().putString("extraArgs", "cohost=off").commit();
+    assertEquals(GpuPass.NO_COHOST, e.gpuBlockedWhy(c));
+    store.prefs().edit().remove("extraArgs").commit();
+    assertTrue(new File(lib, "libvulkan_vm.so").delete());
+    assertEquals(GpuPass.NO_DRIVER, e.gpuBlockedWhy(c));
+    for (String b : boots()) assertFalse(b, b.contains("vm.gpu=turnip"));
+    assertNull("这些都不算失败过", e.gpuFailure(c));
+  }
+
+  @Test public void cloneKeepsItBackupDoesNot() throws Exception {
+    c.gpuSkiaVk = true;
+    c.save();
+    VmConfig d = store.cloneVm(c, "副本", null);
+    assertTrue(d.gpuPass() && d.gpuSkiaVk);
+    assertFalse(store.create("新的").gpuPass());
+  }
+
+  // ---- 测试 ----
+
+  private static final String VM_OK = "echo 'cohost: policy all, x'; echo 'G2 begin PASS'; echo 'G2 done pass=1 fail=0 skip=0'; echo 'GPU load PASS'; echo 'GPU done pass=1 fail=0 skip=0'; echo 'vinit: gpu-selftest 完，关机'; exit 0";
+
+  @Test public void theCheck() throws Exception {
+    HostFacts.setReaderForTest(k -> "false");
+    kernelIs("exit 1", VM_OK);
+    e.setGpuDebug("nobin");
+    e.setGpuMode(c, GpuPass.STD);
+    store.prefs().edit().putBoolean("gpuSelftest", true).commit();
+    java.util.Map<String, ?> before = new java.util.TreeMap<>(store.prefs().getAll());
+    assertNull(e.cannotGpuCheck(c));
+    File gl = new File(RuntimeEnvironment.getApplication().getFilesDir(), "gpucheck-gfx.log");
+    Files.write(gl.toPath(), "vmgfx: vmbuf：上一次的\n".getBytes(StandardCharsets.UTF_8));
+    // 假内核顺便当渲染器：往它这时该写的那份日志里写一句
+    kernelIs("exit 1", "echo 'vmgfx: vmbuf：分配缓冲（cb=0）失败：Invalid argument' >>" + gl + "\n" + VM_OK);
+    assertTrue(e.gpuCheckRun(c));
+    until("虚拟机那步的日志有人接", () -> gl.equals(VmGfx.testLog));
+    assertEquals("GPU 直通测试，等它做完", e.cannotStart(c));
+    assertFalse(e.gpuCheckRun(c));
+    idle();
+    GpuCheck.Report r = VmEngine.gpuCheckReport(c);
+    assertTrue(r.full(), r.passed() && !r.old);
+    assertTrue(r.full(), r.full().contains("虚拟机 渲染器：vmbuf：分配缓冲（cb=0）失败：Invalid argument") && !r.full().contains("上一次的"));
+    assertEquals("测完换回开机那份", "vmgfx.log", VmGfx.testLog.getName());
+    String b = boots()[0];
+    for (String a : new String[] {"vm.gpu.selftest=only", "kgslpt=1", "cohost=all", "vm.disks=system,vendor", "vm.prop.debug.mesa.tu.debug=nobin", "vmbuf=" + RuntimeEnvironment.getApplication().getCacheDir() + "/vmbuf.sock"})
+      assertTrue(a + "\n" + b, Arrays.asList(b.split(" ")).contains(a));
+    assertFalse(b, b.contains("userdata") || b.contains("ubd2"));
+    assertTrue(inInitrd("gpu/gpu-hello\0") && inInitrd("DRIVER-BYTES"));
+    String phone = new String(Files.readAllBytes(VmEngine.gpuCheckLog(c, GpuCheck.PHONE).toPath()), StandardCharsets.UTF_8);
+    assertTrue(phone, phone.contains("arg " + lib + "/libvulkan_vm.so dbg=nobin"));
+    // 通过也不替用户打开；没动设置、没碰 /data、没算一次开机
+    assertFalse(c.gpuPass());
+    assertEquals(before, new java.util.TreeMap<>(store.prefs().getAll()));
+    assertFalse(c.userdata().exists() || new File(c.logs(), "last.log").exists());
+    assertNull(e.current);
+    String d = e.digestNow(c);
+    assertTrue(d, d.contains("==GPU 直通==\n设置：兼容图形") && d.contains("两步都通过") && d.contains("虚拟机 G2 done pass=1"));
+  }
+
+  @Test public void theCheckNeedsTheVmOffAndTheFiles() throws Exception {
+    HostFacts.setReaderForTest(k -> "false");
+    kernelIs("exec sleep 20", VM_OK);
+    e.start(c);
+    for (int i = 0; i < 1000 && !e.running(); i++) Thread.sleep(10);
+    assertNotNull(e.cannotGpuCheck(c));
+    assertFalse(e.gpuCheckRun(c));
+    e.forceStop();
+    idle();
+    assertNull(e.cannotGpuCheck(c));
+    HostFacts.setReaderForTest(k -> "true");
+    assertTrue(e.cannotGpuCheck(c).contains("子进程限制"));
+    HostFacts.setReaderForTest(k -> "false");
+    assertTrue(new File(lib, "libgpuhello.so").delete());
+    assertEquals(GpuPass.NO_DRIVER, e.cannotGpuCheck(c));
+  }
+
+  /** 渲染器太旧：不带 vmbuf= 也照样测，结果里写明 */
+  @Test public void theCheckWithoutTheRenderer() throws Exception {
+    HostFacts.setReaderForTest(k -> "false");
+    VmGfx.setForTest(VmGfx.VMBUF_OLD_LIB, null);
+    kernelIs("exit 1", VM_OK);
+    assertTrue(e.gpuCheckRun(c));
+    idle();
+    assertFalse(boots()[0], boots()[0].contains("vmbuf="));
+    String vm = new String(Files.readAllBytes(VmEngine.gpuCheckLog(c, GpuCheck.VM).toPath()), StandardCharsets.UTF_8);
+    assertTrue(vm, vm.contains("渲染器的缓冲服务没起来（-1001）"));
+  }
+
+  /** 原来的一次性自检（远程测试还在用）：和直通开关无关，照旧 */
+  @Test public void theOldSelftestStillWorks() throws Exception {
+    kernelIs("exit 1", "echo 'G2 begin PASS'; echo 'G2 done pass=1 fail=0 skip=0'; echo 'reboot: Power down'; exit 0");
+    store.prefs().edit().putBoolean("gpuSelftest", true).commit();
+    boot();
+    assertTrue(boots()[0], boots()[0].contains("vm.gpu.selftest=only") && !boots()[0].contains("vm.gpu=turnip"));
+    assertFalse(store.prefs().getBoolean("gpuSelftest", false));
+    assertTrue(e.digestNow(c).contains("==G2 自检=="));
+    assertNull(e.gpuFailure(c));
+  }
+}

@@ -299,6 +299,24 @@ class JourneyTest {
     assertEquals(android.os.Process.myPid(), i.getIntExtra("pid", 0))
   }
 
+  /** 上次开着 GPU 直通时 App 没了：打开 App 不自动开那台，停在它的详情页；只拦一次 */
+  @Test fun noAutoBootRightAfterThePassthroughAppDied() {
+    open()
+    fakeImage()
+    val vm = store.create("a")
+    store.setAutoBoot(vm, true)
+    vm.gpuMode = GpuPass.TURNIP
+    vm.save()
+    store.prefs().edit().putString("gpuRunning", vm.id + " " + System.currentTimeMillis()).commit()
+    reset()
+    AppState.reset()
+    open()
+    assertEquals(Route.Detail(vm.id), AppState.top)
+    assertFalse("自己开机了", engine.running() || engine.busy)
+    assertNull(engine.current)
+    assertFalse(engine.takeGpuHold(store.find(vm.id)!!))
+  }
+
   @Test fun relaunchWaitsForForeground() {
     val c = open()
     val vm = store.create("a")

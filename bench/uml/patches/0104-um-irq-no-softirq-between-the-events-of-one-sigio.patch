@@ -1,0 +1,45 @@
+Subject: [PATCH] um: irq: no softirq between the events of one SIGIO
+
+os_waiting_for_events_epoll() puts up to 64 events into one static array, and
+_sigio_handler() calls the devices one after the other. do_IRQ() ends each
+with irq_exit(), which runs softirqs with interrupts on. If the SIGIO came by
+way of unblock_signals(), no signal is blocked there, so another SIGIO gets
+in, and its events overwrite those that are still to be looked at. They are
+edge triggered: the host does not tell them again, and a device waits for ever
+for something it has.
+
+An irq_enter() around each batch keeps the softirqs until its end. A SIGIO
+that a borrower of CPU 0 handles had that already, from the IPI's handler.
+
+diff --git a/arch/um/kernel/irq.c b/arch/um/kernel/irq.c
+index ddfd6e9bd..2880c0119 100644
+--- a/arch/um/kernel/irq.c
++++ b/arch/um/kernel/irq.c
+@@ -224,6 +224,17 @@ static void _sigio_handler(struct uml_pt_regs *regs,
+ 				break;
+ 		}
+ 
++		/*
++		 * The events are in one static array, and each is told only
++		 * once (EPOLLET). A softirq runs with interrupts on: at the
++		 * irq_exit() of one device's handler it let the next SIGIO in,
++		 * whose events went over those not looked at yet, and theirs
++		 * was lost. So one irq_enter() for all n; softirqs run when
++		 * nobody needs the array any more.
++		 */
++		if (!timetravel_handlers_only)
++			irq_enter();
++
+ 		for (i = 0; i < n ; i++) {
+ 			enum um_irq_type t;
+ 
+@@ -233,6 +244,9 @@ static void _sigio_handler(struct uml_pt_regs *regs,
+ 				sigio_reg_handler(i, irq_entry, t, regs,
+ 						  timetravel_handlers_only);
+ 		}
++
++		if (!timetravel_handlers_only)
++			irq_exit();
+ 	}
+ 
+ 	if (!timetravel_handlers_only)

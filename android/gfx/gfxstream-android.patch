@@ -12,11 +12,44 @@ index 639baeb..ac582a5 100644
  elseif(UNIX)
      # Use X11 version of EGL platform specific definitions.
      add_compile_definitions(USE_X11)
+diff --git a/host/features/include/gfxstream/host/features.h b/host/features/include/gfxstream/host/features.h
+index 95e89ad..fc9fea3 100644
+--- a/host/features/include/gfxstream/host/features.h
++++ b/host/features/include/gfxstream/host/features.h
+@@ -128,6 +128,11 @@ struct FeatureSet {
+ 
+     FeatureMap map;
+ 
++    BoolFeatureInfo AhbColorBuffer = {
++        "AhbColorBuffer",
++        "vmgfx：用 AHardwareBuffer 做 ColorBuffer 的内存，虚拟机里的 GPU 驱动可以直接读写它。",
++        &map,
++    };
+     BoolFeatureInfo AsyncComposeSupport = {
+         "AsyncComposeSupport",
+         "If enabled, allows the guest to use asynchronous render control commands "
 diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
-index 01959d3..ea3a9d6 100644
+index 01959d3..731cedf 100644
 --- a/host/frame_buffer.cpp
 +++ b/host/frame_buffer.cpp
-@@ -384,6 +384,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+@@ -16,6 +16,7 @@
+ 
+ #include "frame_buffer.h"
+ 
++#include <errno.h>
+ #include <stdio.h>
+ #include <string.h>
+ #if defined(__linux__)
+@@ -60,6 +61,8 @@
+ #include "gfxstream/shared_library.h"
+ #include "gfxstream/synchronization/Lock.h"
+ #include "gfxstream/system/System.h"
++#include "host/gl/ahb_storage.h"
++#include "host/gl/color_buffer_gl.h"
+ #include "host/gl/context_helper.h"
+ #include "render-utils/MediaNative.h"
+ #include "render-utils/snapshot_operations.h"
+@@ -384,6 +387,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
                          int fbh, float dpr, float zRot, bool deleteExisting, bool hideWindow);
  
      bool removeSubWindow();
@@ -24,7 +57,35 @@ index 01959d3..ea3a9d6 100644
  
      int getWidth() const { return m_framebufferWidth; }
      int getHeight() const { return m_framebufferHeight; }
-@@ -2119,9 +2120,10 @@ bool FrameBuffer::Impl::removeSubWindow() {
+@@ -580,6 +584,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+     void onLastColorBufferRef(uint32_t handle);
+ 
+     IColorBufferRef findColorBuffer(HandleType p_colorbuffer) override;
++    int findAhbStorage(HandleType handle, std::shared_ptr<gl::AhbStorage>* out);
+     void openColorBufferByWindow(uint32_t colorBufferHandle) override;
+     bool closeColorBufferByWindow(uint32_t colorBufferHandle) override;
+     uint32_t genHandleLocked() override;
+@@ -628,6 +633,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+     void setVsyncHz(int vsyncHz);
+     void scheduleVsyncTask(VsyncThread::VsyncTask task);
+     void setDisplayConfigs(int configId, int w, int h, int dpiX, int dpiY);
++    void setDisplayModes(int w, int h, const int* fps, int count);
+     void setDisplayActiveConfig(int configId);
+     int getDisplayConfigsCount();
+     int getDisplayConfigsParam(int configId, EGLint param);
+@@ -1133,8 +1139,10 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+         int h;
+         int dpiX;
+         int dpiY;
++        int fps = 60;
+         DisplayConfig() {}
+-        DisplayConfig(int w, int h, int x, int y) : w(w), h(h), dpiX(x), dpiY(y) {}
++        DisplayConfig(int w, int h, int x, int y, int fps = 60)
++            : w(w), h(h), dpiX(x), dpiY(y), fps(fps) {}
+     };
+     std::map<int, DisplayConfig> mDisplayConfigs;
+     int mDisplayActiveConfigId = -1;
+@@ -2119,9 +2127,10 @@ bool FrameBuffer::Impl::removeSubWindow() {
          return false;
      }
  
@@ -38,7 +99,7 @@ index 01959d3..ea3a9d6 100644
  
      std::unique_ptr<ScopedPromise> postWorkerContinueSignal;
      std::future<void> postWorkerContinueSignalFuture;
-@@ -2137,6 +2139,25 @@ bool FrameBuffer::Impl::removeSubWindow() {
+@@ -2137,6 +2146,25 @@ bool FrameBuffer::Impl::removeSubWindow() {
      return removeSubWindow_locked();
  }
  
@@ -64,7 +125,52 @@ index 01959d3..ea3a9d6 100644
  bool FrameBuffer::Impl::removeSubWindow_locked() {
      if (!m_useSubWindow) {
          GFXSTREAM_ERROR("Cannot remove native sub-window in this configuration");
-@@ -5154,6 +5175,10 @@ bool FrameBuffer::setupSubWindow(FBNativeWindowType p_window, int wx, int wy, in
+@@ -4136,6 +4164,16 @@ void FrameBuffer::Impl::lockGlobalState() { lock(); }
+ 
+ void FrameBuffer::Impl::unlockGlobalState() { unlock(); }
+ 
++int FrameBuffer::Impl::findAhbStorage(HandleType handle, std::shared_ptr<gl::AhbStorage>* out) {
++    AutoLock colorBufferMapLock(m_colorBufferMapLock);
++    auto it = m_colorbuffers.find(handle);
++    if (it == m_colorbuffers.end() || !it->second.cb) return -ENOENT;
++    // 用裸指针：表里的引用在锁内一直在，不多持一份
++    gl::ColorBufferGl* cbGl = it->second.cb->getColorBufferGl();
++    if (cbGl) *out = cbGl->ahbStorage();
++    return *out ? 0 : -EOPNOTSUPP;
++}
++
+ IColorBufferRef FrameBuffer::Impl::findColorBuffer(HandleType p_colorbuffer) {
+     AutoLock colorBufferMapLock(m_colorBufferMapLock);
+     auto it = m_colorbuffers.find(p_colorbuffer);
+@@ -4426,6 +4464,18 @@ void FrameBuffer::Impl::setDisplayActiveConfig(int configId) {
+     GFXSTREAM_INFO("%s: id:%d, %dx%d", __func__, configId, m_framebufferWidth, m_framebufferHeight);
+ }
+ 
++// vmgfx: 整张显示模式表一次换掉（同一个尺寸、不同刷新率），当前模式回到 0 号。
++void FrameBuffer::Impl::setDisplayModes(int w, int h, const int* fps, int count) {
++    AutoLock mutex(m_lock);
++    mDisplayConfigs.clear();
++    for (int i = 0; i < count; i++) mDisplayConfigs[i] = {w, h, 160, 160, fps[i]};
++    mDisplayActiveConfigId = 0;
++    if (m_framebufferWidth == w && m_framebufferHeight == h) return;
++    m_framebufferWidth = w;
++    m_framebufferHeight = h;
++    setDisplayPose(0, 0, 0, getWidth(), getHeight(), 0);
++}
++
+ int FrameBuffer::Impl::getDisplayConfigsCount() {
+     AutoLock mutex(m_lock);
+     return mDisplayConfigs.size();
+@@ -4446,7 +4496,7 @@ int FrameBuffer::Impl::getDisplayConfigsParam(int configId, EGLint param) {
+         case FB_YDPI:
+             return mDisplayConfigs[configId].dpiY;
+         case FB_FPS:
+-            return 60;
++            return mDisplayConfigs[configId].fps;
+         case FB_MIN_SWAP_INTERVAL:
+             return -1;
+         case FB_MAX_SWAP_INTERVAL:
+@@ -5154,6 +5204,10 @@ bool FrameBuffer::setupSubWindow(FBNativeWindowType p_window, int wx, int wy, in
  
  bool FrameBuffer::removeSubWindow() { return mImpl->removeSubWindow(); }
  
@@ -75,23 +181,73 @@ index 01959d3..ea3a9d6 100644
  int FrameBuffer::getWidth() const { return mImpl->getWidth(); }
  
  int FrameBuffer::getHeight() const { return mImpl->getHeight(); }
-@@ -5737,5 +5762,11 @@ void FrameBuffer::applyScreenshotBackground(const int width, const int height,
+@@ -5412,6 +5466,10 @@ int FrameBuffer::getColorBufferScreenshot(
+ 
+ void FrameBuffer::onLastColorBufferRef(uint32_t handle) { mImpl->onLastColorBufferRef(handle); }
+ 
++int FrameBuffer::findAhbStorage(HandleType handle, std::shared_ptr<gl::AhbStorage>* out) {
++    return mImpl->findAhbStorage(handle, out);
++}
++
+ IColorBufferRef FrameBuffer::findColorBuffer(HandleType p_colorbuffer) {
+     return mImpl->findColorBuffer(p_colorbuffer);
+ }
+@@ -5509,6 +5567,10 @@ int FrameBuffer::getDisplayConfigsParam(int configId, EGLint param) {
+ 
+ int FrameBuffer::getDisplayActiveConfig() { return mImpl->getDisplayActiveConfig(); }
+ 
++void FrameBuffer::setDisplayModes(int w, int h, const int* fps, int count) {
++    mImpl->setDisplayModes(w, h, fps, count);
++}
++
+ bool FrameBuffer::flushColorBufferFromVk(HandleType colorBufferHandle) {
+     return mImpl->flushColorBufferFromVk(colorBufferHandle);
+ }
+@@ -5737,5 +5799,29 @@ void FrameBuffer::applyScreenshotBackground(const int width, const int height,
      return mImpl->applyScreenshotBackground(width, height, numChannels, pixelDataInOut);
  }
  
 +// vmgfx: 录屏开关给 android/gfx/vmgfx.cpp 用（FrameBuffer 不在 Renderer 接口里）。window 为空 = 停。
 +bool vmgfxSetRecordWindow(void* window, int width, int height) {
 +    FrameBuffer* fb = FrameBuffer::getFB();
-+    return fb && fb->setRecordWindow((FBNativeWindowType)window, width, height);
++    return fb && fb->setRecordWindow((FBNativeWindowType)(uintptr_t)window, width, height);
++}
++
++// vmgfx: 显示模式表给 android/gfx/vmgfx.cpp 用。渲染器自己的 setDisplayConfigs 一次只能加一项、没有刷新率，
++// 换表时客户机可能读到新旧混着的。
++bool vmgfxSetDisplayModes(int w, int h, const int* fps, int count) {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    if (!fb) return false;
++    fb->setDisplayModes(w, h, fps, count);
++    return true;
++}
++
++// vmgfx：给缓冲服务（android/gfx/vmbuf_ahb.cpp）用，从服务自己的线程调。只拿 ColorBuffer 表的锁
++// （不拿 m_lock，渲染线程可能正拿着它做 GL），只把 AHB 的引用带出锁外：ColorBuffer 的最后一个引用
++// 不能落在这个没有 GL context 的线程上。
++// 返回 0；-ENOENT = 没有这个编号；-EOPNOTSUPP = 有，但底不是 AHB。
++int vmgfxFindAhb(uint32_t handle, std::shared_ptr<gl::AhbStorage>* out) {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    return fb ? fb->findAhbStorage(handle, out) : -ENOENT;
 +}
 +
  }  // namespace host
  }  // namespace gfxstream
 diff --git a/host/frame_buffer.h b/host/frame_buffer.h
-index b845f07..bae9d31 100644
+index b845f07..2b72ff1 100644
 --- a/host/frame_buffer.h
 +++ b/host/frame_buffer.h
-@@ -114,6 +114,8 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
+@@ -65,6 +65,9 @@ struct RenderOpt;
+ namespace host {
+ 
+ class GlobalState;
++namespace gl {
++class AhbStorage;
++}
+ 
+ // The FrameBuffer class holds the global state of the emulation library on
+ // top of the underlying EGL/GLES implementation. It should probably be
+@@ -114,6 +117,8 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
      // Remove the sub-window created by setupSubWindow(), if any.
      // Return true on success, false otherwise.
      bool removeSubWindow();
@@ -100,11 +256,1169 @@ index b845f07..bae9d31 100644
  
      // Return a pointer to the global instance. initialize() must be called
      // previously, or this will return NULL.
+@@ -384,6 +389,8 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
+ 
+     void onLastColorBufferRef(uint32_t handle);
+     IColorBufferRef findColorBuffer(HandleType p_colorbuffer);
++    // vmgfx：见 frame_buffer.cpp 末尾的 vmgfxFindAhb
++    int findAhbStorage(HandleType handle, std::shared_ptr<gl::AhbStorage>* out);
+     BufferPtr findBuffer(HandleType p_buffer);
+ 
+     bool registerProcessCleanupCallback(void* key, uint64_t contextId,
+@@ -435,6 +442,8 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
+     void scheduleVsyncTask(VsyncThread::VsyncTask task);
+     void setDisplayConfigs(int configId, int w, int h, int dpiX, int dpiY);
+     void setDisplayActiveConfig(int configId);
++    // vmgfx: 同一个尺寸的几种刷新率，整张表一次换掉
++    void setDisplayModes(int w, int h, const int* fps, int count);
+     int getDisplayConfigsCount();
+     int getDisplayConfigsParam(int configId, EGLint param);
+     int getDisplayActiveConfig();
+diff --git a/host/gl/CMakeLists.txt b/host/gl/CMakeLists.txt
+index fbb7a3d..4ca12c7 100644
+--- a/host/gl/CMakeLists.txt
++++ b/host/gl/CMakeLists.txt
+@@ -24,6 +24,7 @@ add_subdirectory(glestranslator)
+ add_subdirectory(glsnapshot)
+ 
+ add_library(gfxstream-gl-server
++            ahb_storage.cpp
+             buffer_gl.cpp
+             color_buffer_gl.cpp
+             compositor_gl.cpp
+diff --git a/host/gl/ahb_storage.cpp b/host/gl/ahb_storage.cpp
+new file mode 100644
+index 0000000..56721b9
+--- /dev/null
++++ b/host/gl/ahb_storage.cpp
+@@ -0,0 +1,331 @@
++#include "ahb_storage.h"
++
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/types.h>
++#include <unistd.h>
++
++#include <map>
++
++#ifdef __ANDROID__
++#include <android/hardware_buffer.h>
++#endif
++
++namespace gfxstream {
++namespace host {
++namespace gl {
++namespace {
++
++// AHardwareBuffer_Desc 的镜像：云端没有安卓头文件，也要编同一份代码（用假的 libnativewindow.so 测）
++struct Desc {
++    uint32_t width, height, layers, format;
++    uint64_t usage;
++    uint32_t stride;  // 像素
++    uint32_t rfu0;
++    uint64_t rfu1;
++};
++constexpr uint64_t kCpuReadOften = 3, kCpuWriteOften = 3u << 4;
++constexpr uint64_t kGpuSampled = 1u << 8, kGpuFramebuffer = 1u << 9;
++#ifdef __ANDROID__
++static_assert(sizeof(Desc) == sizeof(AHardwareBuffer_Desc));
++static_assert(offsetof(Desc, usage) == offsetof(AHardwareBuffer_Desc, usage));
++static_assert(offsetof(Desc, stride) == offsetof(AHardwareBuffer_Desc, stride));
++static_assert(kCpuReadOften == AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN);
++static_assert(kCpuWriteOften == AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN);
++static_assert(kGpuSampled == AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE);
++static_assert(kGpuFramebuffer == AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER);
++static_assert(AhbStorage::kRgba8888 == (int)AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM);
++static_assert(AhbStorage::kRgbx8888 == (int)AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM);
++static_assert(AhbStorage::kRgb565 == (int)AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM);
++static_assert(AhbStorage::kRgbaFp16 == (int)AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT);
++static_assert(AhbStorage::kRgba1010102 == (int)AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM);
++#endif
++
++struct Api {
++    int (*allocate)(const Desc*, AHardwareBuffer**) = nullptr;
++    void (*release)(AHardwareBuffer*) = nullptr;
++    void (*describe)(const AHardwareBuffer*, Desc*) = nullptr;
++    int (*lock)(AHardwareBuffer*, uint64_t, int32_t, const void*, void**) = nullptr;
++    int (*unlock)(AHardwareBuffer*, int32_t*) = nullptr;
++    int (*send)(const AHardwareBuffer*, int) = nullptr;
++    void* (*getClientBuffer)(const AHardwareBuffer*) = nullptr;
++    bool ok = false;
++
++    Api() {
++        void* nw = dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL);
++        // API 26 的系统上这些函数也能从 libandroid.so 取到
++        void* an = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
++        auto get = [&](auto& fn, const char* name) {
++            void* p = nw ? dlsym(nw, name) : nullptr;
++            if (!p && an) p = dlsym(an, name);
++            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(p);
++            return p != nullptr;
++        };
++        ok = get(allocate, "AHardwareBuffer_allocate");
++        ok &= get(release, "AHardwareBuffer_release");
++        ok &= get(describe, "AHardwareBuffer_describe");
++        ok &= get(lock, "AHardwareBuffer_lock");
++        ok &= get(unlock, "AHardwareBuffer_unlock");
++        ok &= get(send, "AHardwareBuffer_sendHandleToUnixSocket");
++        if (void* egl = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL)) {
++            using GetProc = void* (*)(const char*);
++            auto proc = reinterpret_cast<GetProc>(dlsym(egl, "eglGetProcAddress"));
++            void* p = proc ? proc("eglGetNativeClientBufferANDROID") : nullptr;
++            if (!p) p = dlsym(egl, "eglGetNativeClientBufferANDROID");
++            getClientBuffer = reinterpret_cast<decltype(getClientBuffer)>(p);
++        }
++    }
++};
++
++const Api& api() {
++    static const Api* a = new Api();  // 不析构：别的线程可能在进程退出时还在用
++    return *a;
++}
++
++constexpr uint32_t fourcc4(char a, char b, char c, char d) {
++    return (uint32_t)a | (uint32_t)b << 8 | (uint32_t)c << 16 | (uint32_t)d << 24;
++}
++
++struct FormatInfo {
++    AhbStorage::Format format;
++    uint32_t bpp, fourcc;
++};
++// fourcc 按小端字节序写，和安卓 HAL 格式的内存排布一致
++constexpr FormatInfo kFormats[] = {
++    {AhbStorage::kRgba8888, 4, fourcc4('A', 'B', '2', '4')},
++    {AhbStorage::kRgbx8888, 4, fourcc4('X', 'B', '2', '4')},
++    {AhbStorage::kRgb565, 2, fourcc4('R', 'G', '1', '6')},
++    {AhbStorage::kRgbaFp16, 8, fourcc4('A', 'B', '4', 'H')},
++    {AhbStorage::kRgba1010102, 4, fourcc4('A', 'B', '3', '0')},
++};
++const FormatInfo* infoOf(AhbStorage::Format f) {
++    for (const auto& i : kFormats)
++        if (i.format == f) return &i;
++    return nullptr;
++}
++
++struct CrcTable {
++    uint32_t t[256];
++    CrcTable() {
++        for (uint32_t i = 0; i < 256; i++) {
++            uint32_t c = i;
++            for (int k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
++            t[i] = c;
++        }
++    }
++};
++
++std::mutex gNotesLock;
++std::map<std::string, uint32_t> gFallbacks;
++std::map<std::string, std::string> gProbes;
++
++}  // namespace
++
++uint32_t AhbStorage::bytesPerPixel(Format format) {
++    const FormatInfo* i = infoOf(format);
++    return i ? i->bpp : 0;
++}
++
++uint32_t AhbStorage::fourccOf(Format format) {
++    const FormatInfo* i = infoOf(format);
++    return i ? i->fourcc : 0;
++}
++
++bool AhbStorage::formatOfFourcc(uint32_t fourcc, Format* out) {
++    for (const auto& i : kFormats)
++        if (i.fourcc == fourcc) {
++            *out = i.format;
++            return true;
++        }
++    return false;
++}
++
++uint32_t AhbStorage::fourcc() const { return guestBgra() ? fourcc4('A', 'R', '2', '4') : mFourcc; }
++
++void AhbStorage::markGuestBgra() {
++    if (mFourcc != fourccOf(kRgba8888)) return;
++    if (!mGuestBgra.exchange(true, std::memory_order_acq_rel)) ahbStats().bgra++;
++}
++
++std::shared_ptr<AhbStorage> AhbStorage::allocate(uint32_t width, uint32_t height, Format format,
++                                                 const char** why) {
++    const FormatInfo* info = infoOf(format);
++    if (!info || !width || !height) {
++        *why = "args";
++        return nullptr;
++    }
++    const Api& a = api();
++    if (!a.ok) {
++        *why = "noapi";
++        return nullptr;
++    }
++    Desc d{};
++    d.width = width;
++    d.height = height;
++    d.layers = 1;
++    d.format = format;
++    d.usage = kGpuSampled | kGpuFramebuffer | kCpuReadOften | kCpuWriteOften;
++    std::shared_ptr<AhbStorage> s(new AhbStorage());
++    if (a.allocate(&d, &s->mBuffer) != 0 || !s->mBuffer) {
++        s->mBuffer = nullptr;
++        *why = "alloc";
++        return nullptr;
++    }
++    Desc got{};
++    a.describe(s->mBuffer, &got);
++    // 行距可能比宽度大（Adreno 按 64 像素对齐）
++    if (got.stride < width || got.width != width || got.height != height) {
++        a.release(s->mBuffer);
++        s->mBuffer = nullptr;
++        *why = "describe";
++        return nullptr;
++    }
++    s->mWidth = width;
++    s->mHeight = height;
++    s->mBpp = info->bpp;
++    s->mFourcc = info->fourcc;
++    s->mStrideBytes = got.stride * info->bpp;
++    ahbStats().live++;
++    ahbStats().liveBytes += (uint64_t)s->mStrideBytes * height;
++    return s;
++}
++
++AhbStorage::~AhbStorage() {
++    if (mFd >= 0) close(mFd);
++    if (!mBuffer) return;
++    api().release(mBuffer);
++    ahbStats().live--;
++    ahbStats().liveBytes -= (uint64_t)mStrideBytes * mHeight;
++}
++
++void* AhbStorage::eglClientBuffer() const {
++    return api().getClientBuffer ? api().getClientBuffer(mBuffer) : nullptr;
++}
++
++int AhbStorage::exportDmabufLocked() {
++    int sv[2];
++    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return -errno;
++    timeval tv = {2, 0};
++    setsockopt(sv[0], SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++    setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++    int err = -EIO;
++    int r = api().send(mBuffer, sv[0]);
++    if (r != 0) {
++        err = r < 0 ? r : -EIO;
++    } else {
++        // 一条消息：句柄的扁平数据（内容不用管）+ SCM_RIGHTS 里的全部 fd。第 0 个是像素，
++        // 第 1 个是高通的元数据（G0A 真机：fds=2，第 0 个 mmap 出来就是像素）
++        char payload[4096];
++        alignas(cmsghdr) char ctl[CMSG_SPACE(16 * sizeof(int))];
++        iovec iov = {payload, sizeof(payload)};
++        msghdr mh{};
++        mh.msg_iov = &iov;
++        mh.msg_iovlen = 1;
++        mh.msg_control = ctl;
++        mh.msg_controllen = sizeof(ctl);
++        ssize_t n;
++        do {
++            n = recvmsg(sv[1], &mh, MSG_CMSG_CLOEXEC);
++        } while (n < 0 && errno == EINTR);
++        if (n < 0) {
++            err = -errno;
++        } else {
++            const uint64_t need = (uint64_t)mStrideBytes * mHeight;
++            int index = 0;
++            for (cmsghdr* cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
++                if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
++                size_t count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
++                for (size_t i = 0; i < count; i++, index++) {
++                    int fd;
++                    memcpy(&fd, CMSG_DATA(cm) + i * sizeof(int), sizeof(int));
++                    if (index == 0) {
++                        off_t size = lseek(fd, 0, SEEK_END);
++                        if (size >= 0 && (uint64_t)size >= need) {
++                            mFd = fd;
++                            mFdSize = (uint64_t)size;
++                            err = 0;
++                            continue;
++                        }
++                    }
++                    close(fd);
++                }
++            }
++        }
++    }
++    close(sv[0]);
++    close(sv[1]);
++    return err;
++}
++
++int AhbStorage::dupDmabuf(uint64_t* size) {
++    std::lock_guard<std::mutex> lock(mFdLock);
++    if (mFd < 0) {
++        int err = exportDmabufLocked();
++        if (err) return err;
++    }
++    int fd = fcntl(mFd, F_DUPFD_CLOEXEC, 3);
++    if (fd < 0) return -errno;
++    *size = mFdSize;
++    return fd;
++}
++
++int AhbStorage::lock(bool forWrite, void** data) {
++    *data = nullptr;
++    int r = api().lock(mBuffer, forWrite ? kCpuWriteOften : kCpuReadOften, -1, nullptr, data);
++    if (r != 0) return r < 0 ? r : -EIO;
++    if (!*data) {
++        unlock();
++        return -EIO;
++    }
++    return 0;
++}
++
++void AhbStorage::unlock() { api().unlock(mBuffer, nullptr); }
++
++int AhbStorage::crc32(uint32_t* out) {
++    static const CrcTable* table = new CrcTable();
++    void* data;
++    int r = lock(false, &data);
++    if (r) return r;
++    uint32_t c = ~0u;
++    const size_t rowBytes = (size_t)mWidth * mBpp;
++    for (uint32_t y = 0; y < mHeight; y++) {
++        const uint8_t* p = static_cast<const uint8_t*>(data) + (size_t)y * mStrideBytes;
++        for (size_t i = 0; i < rowBytes; i++) c = table->t[(c ^ p[i]) & 0xff] ^ (c >> 8);
++    }
++    unlock();
++    *out = ~c;
++    return 0;
++}
++
++uint32_t AhbStats::noteFallback(const char* why) {
++    fallback++;
++    std::lock_guard<std::mutex> lock(gNotesLock);
++    return ++gFallbacks[why];
++}
++
++void AhbStats::noteProbe(const char* format, const char* result) {
++    std::lock_guard<std::mutex> lock(gNotesLock);
++    gProbes[format] = result;
++}
++
++std::string AhbStats::describe() {
++    std::string s;
++    std::lock_guard<std::mutex> lock(gNotesLock);
++    for (const auto& [why, n] : gFallbacks) s += " fallback." + why + "=" + std::to_string(n);
++    for (const auto& [format, result] : gProbes) s += " probe." + format + "=" + result;
++    return s;
++}
++
++AhbStats& ahbStats() {
++    static AhbStats* s = new AhbStats();
++    return *s;
++}
++
++}  // namespace gl
++}  // namespace host
++}  // namespace gfxstream
+diff --git a/host/gl/ahb_storage.h b/host/gl/ahb_storage.h
+new file mode 100644
+index 0000000..f24ffa9
+--- /dev/null
++++ b/host/gl/ahb_storage.h
+@@ -0,0 +1,107 @@
++// vmgfx：用一块 AHardwareBuffer（AHB）做 ColorBuffer 的底（特性 AhbColorBuffer）。
++//
++// 客户机里的 GPU 驱动（Turnip）要直接读写 ColorBuffer 的内存，普通 GL 纹理的内存拿不出来，AHB 可以：
++// 同一块内存一边绑成渲染器的 GL 纹理（ColorBufferGl::m_tex），一边以 dma-buf 的形式交给虚拟机内核。
++//
++// 所有 AHB / EGL 函数都用 dlopen + dlsym 取，库里没有对它们的硬依赖：没有这些函数的系统（云端 Linux、
++// 太老的安卓）上 allocate() 直接失败，ColorBuffer 走原来的 glTexImage2D。
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <atomic>
++#include <memory>
++#include <mutex>
++#include <string>
++
++struct AHardwareBuffer;
++
++namespace gfxstream {
++namespace host {
++namespace gl {
++
++class AhbStorage {
++  public:
++    // 存储格式，值就是 AHARDWAREBUFFER_FORMAT_*
++    enum Format : uint32_t {
++        kRgba8888 = 1,
++        kRgbx8888 = 2,
++        kRgb565 = 4,
++        kRgbaFp16 = 0x16,
++        kRgba1010102 = 0x2b,
++    };
++    static uint32_t bytesPerPixel(Format format);
++    static uint32_t fourccOf(Format format);
++    // DRM fourcc → 存储格式；不认识返回 false
++    static bool formatOfFourcc(uint32_t fourcc, Format* out);
++
++    // GPU 可采样可渲染、CPU 可读写（这组用途位在 Adreno 上得到线性布局）。
++    // 失败返回空，*why 是原因（静态字符串，进统计用）。
++    static std::shared_ptr<AhbStorage> allocate(uint32_t width, uint32_t height, Format format,
++                                                const char** why);
++    // 不碰 GL，任何线程都可以放最后一个引用
++    ~AhbStorage();
++    AhbStorage(const AhbStorage&) = delete;
++    AhbStorage& operator=(const AhbStorage&) = delete;
++
++    uint32_t width() const { return mWidth; }
++    uint32_t height() const { return mHeight; }
++    uint32_t strideBytes() const { return mStrideBytes; }
++    uint32_t bpp() const { return mBpp; }
++    // 内存里真正的格式；客户机当 BGRA 用的（markGuestBgra）是 ARGB8888
++    uint32_t fourcc() const;
++
++    // eglCreateImageKHR(EGL_NATIVE_BUFFER_ANDROID) 要的 EGLClientBuffer；取不到返回空
++    void* eglClientBuffer() const;
++
++    // 返回一份新 dup 的 dma-buf fd（调用方关）和它的字节数；失败返回 -errno。第一次调用时取出来，之后一直缓存。
++    int dupDmabuf(uint64_t* size);
++
++    // CPU 访问。lock 会等 GPU 对这块内存的缓存收拾好；成功返回 0，*data 是第 0 行，行距 strideBytes()
++    int lock(bool forWrite, void** data);
++    void unlock();
++    // 按行（宽 × 每像素字节，不含行尾空隙）的 CRC-32（和 zlib 一样）；成功返回 0，失败 -errno
++    int crc32(uint32_t* out);
++
++    // 客户机的 GPU 驱动拿走过这块内存：从这时起内容可能被渲染器以外的人改，GL 那边不能再相信自己的缓存
++    void markGuestShared() { mGuestShared.store(true, std::memory_order_release); }
++    bool guestShared() const { return mGuestShared.load(std::memory_order_acquire); }
++
++    // 客户机的 BGRA_8888 缓冲：底是 RGBA8888，但客户机按 B、G、R、A 的字节序写，采样时要把红蓝换回来。
++    // 只对 RGBA8888 有效。要在 markGuestShared 之前调。
++    void markGuestBgra();
++    bool guestBgra() const { return mGuestBgra.load(std::memory_order_acquire); }
++
++  private:
++    AhbStorage() = default;
++    int exportDmabufLocked();
++
++    AHardwareBuffer* mBuffer = nullptr;
++    uint32_t mWidth = 0, mHeight = 0, mStrideBytes = 0, mBpp = 0, mFourcc = 0;
++    std::atomic<bool> mGuestShared{false}, mGuestBgra{false};
++    std::mutex mFdLock;
++    int mFd = -1;
++    uint64_t mFdSize = 0;
++};
++
++// ColorBuffer 一侧的统计（进程级，只增；live 两项有增有减）。
++struct AhbStats {
++    std::atomic<uint32_t> made{0}, live{0}, unsupported{0}, fallback{0}, converted{0}, bgra{0};
++    std::atomic<uint64_t> liveBytes{0};
++    // 合成读了客户机 GPU 的缓冲以后要等宿主 GPU 画完才能放行
++    std::atomic<uint64_t> composeWaits{0}, composeWaitNs{0};
++    // 客户机 GPU 拿走过缓冲（拿过一次就一直是真）
++    std::atomic<bool> guestGpuActive{false};
++
++    // 返回这个原因累计了几次
++    uint32_t noteFallback(const char* why);
++    void noteProbe(const char* format, const char* result);
++    // 一行文字，"原因=次数 …" 和 "格式=结果 …"
++    std::string describe();
++};
++AhbStats& ahbStats();
++
++}  // namespace gl
++}  // namespace host
++}  // namespace gfxstream
+diff --git a/host/gl/color_buffer_gl.cpp b/host/gl/color_buffer_gl.cpp
+index 122d0ca..e0fdd89 100644
+--- a/host/gl/color_buffer_gl.cpp
++++ b/host/gl/color_buffer_gl.cpp
+@@ -19,8 +19,12 @@
+ #include <stdio.h>
+ #include <string.h>
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <glm/gtc/type_ptr.hpp>
++#include <mutex>
++#include <unordered_map>
++#include <vector>
+ 
+ #include "OpenGLESDispatch/DispatchTables.h"
+ #include "OpenGLESDispatch/EGLDispatch.h"
+@@ -303,6 +307,212 @@ std::optional<FormatOpenglParams> GetFormatOpenglParameters(GfxstreamFormat form
+     };
+ }
+ 
++// ---- vmgfx：AHardwareBuffer 做底（特性 AhbColorBuffer） ----
++
++struct AhbFormat {
++    AhbStorage::Format storage;
++    GfxstreamFormat layout;  // 这块内存对应的 GL 格式
++    const char* name;
++};
++
++// 哪些 ColorBuffer 能用 AHB。客户机的 RGBX_8888 到这里是 R8G8B8（ranchu 的 gralloc 按 GL_RGB 建）。
++std::optional<AhbFormat> ahbFormatOf(GfxstreamFormat format) {
++    if (IsYuvFormat(format)) format = GfxstreamFormat::R8G8B8A8_UNORM;  // YUV 存的是转换后的 RGBA
++    switch (format) {
++        case GfxstreamFormat::R8G8B8A8_UNORM:
++        case GfxstreamFormat::R8G8B8X8_UNORM:
++            return AhbFormat{AhbStorage::kRgba8888, GfxstreamFormat::R8G8B8A8_UNORM, "rgba8888"};
++        case GfxstreamFormat::R8G8B8_UNORM:
++            return AhbFormat{AhbStorage::kRgbx8888, GfxstreamFormat::R8G8B8_UNORM, "rgbx8888"};
++        case GfxstreamFormat::R5G6B5_UNORM:
++            return AhbFormat{AhbStorage::kRgb565, GfxstreamFormat::R5G6B5_UNORM, "rgb565"};
++        case GfxstreamFormat::R16G16B16A16_FLOAT:
++            return AhbFormat{AhbStorage::kRgbaFp16, GfxstreamFormat::R16G16B16A16_FLOAT, "rgbafp16"};
++        case GfxstreamFormat::R10G10B10A2_UNORM:
++            return AhbFormat{AhbStorage::kRgba1010102, GfxstreamFormat::R10G10B10A2_UNORM,
++                             "rgba1010102"};
++        default:
++            return std::nullopt;
++    }
++}
++
++GLenum drainGlErrors() {
++    GLenum first = GL_NO_ERROR;
++    for (int i = 0; i < 16; i++) {
++        GLenum e = s_gles2.glGetError();
++        if (e == GL_NO_ERROR) break;
++        if (first == GL_NO_ERROR) first = e;
++    }
++    return first;
++}
++
++EGLImageKHR createAhbImage(EGLDisplay display, const AhbStorage& ahb, GLint internalFormat,
++                           const char** why) {
++    void* clientBuffer = ahb.eglClientBuffer();
++    if (!clientBuffer) {
++        *why = "clientbuffer";
++        return EGL_NO_IMAGE_KHR;
++    }
++    const EGLint attribs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
++    EGLImageKHR image = s_egl.eglCreateImageKHR(display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
++                                                (EGLClientBuffer)clientBuffer, attribs);
++    if (image == EGL_NO_IMAGE_KHR) {
++        *why = "eglimage";
++        return EGL_NO_IMAGE_KHR;
++    }
++    // 翻译层不知道外来 EGLImage 的尺寸和格式，要告诉它
++    s_egl.eglSetImageInfoANDROID(display, image, ahb.width(), ahb.height(), internalFormat);
++    return image;
++}
++
++// 绑到当前 GL_TEXTURE_2D 上的纹理 tex；检查能不能当渲染目标
++bool targetAhbImage(GLuint tex, EGLImageKHR image, const char** why) {
++    drainGlErrors();
++    s_gles2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)image);
++    if (drainGlErrors() != GL_NO_ERROR) {
++        *why = "target";
++        return false;
++    }
++    GLuint fbo = 0;
++    s_gles2.glGenFramebuffers(1, &fbo);
++    s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++    s_gles2.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0_OES, GL_TEXTURE_2D, tex, 0);
++    const GLenum status = s_gles2.glCheckFramebufferStatus(GL_FRAMEBUFFER);
++    s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    s_gles2.glDeleteFramebuffers(1, &fbo);
++    if (drainGlErrors() != GL_NO_ERROR || status != GL_FRAMEBUFFER_COMPLETE) {
++        *why = "fbo";
++        return false;
++    }
++    return true;
++}
++
++// 自检：GL 写进去的 CPU 照原样读得到，CPU 改了以后 GL 读得到。整套直通靠的就是这两条，
++// 驱动要是给了个有自己布局的副本，画面会错得莫名其妙，不如一开始就不用。
++// 成功返回空，失败返回原因（静态字符串）。
++const char* probeAhb(EGLDisplay display, const AhbFormat& fmt) {
++    constexpr int kW = 67, kH = 9;  // 宽度不对齐，行距会比宽度大
++    const char* why = nullptr;
++    auto params = GetFormatOpenglParameters(fmt.layout);
++    if (!params) return "args";
++    auto ahb = AhbStorage::allocate(kW, kH, fmt.storage, &why);
++    if (!ahb) return why;
++    EGLImageKHR image = createAhbImage(display, *ahb, params->internalFormat, &why);
++    if (image == EGL_NO_IMAGE_KHR) return why;
++
++    GLuint tex = 0, fbo = 0;
++    GLint prevTex = 0, prevPack = 4, prevUnpack = 4;
++    s_gles2.glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
++    s_gles2.glGetIntegerv(GL_PACK_ALIGNMENT, &prevPack);
++    s_gles2.glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevUnpack);
++    s_gles2.glPixelStorei(GL_PACK_ALIGNMENT, 1);
++    s_gles2.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++    s_gles2.glGenTextures(1, &tex);
++    s_gles2.glBindTexture(GL_TEXTURE_2D, tex);
++
++    const bool isFloat = fmt.storage == AhbStorage::kRgbaFp16;
++    const int srcBpp = params->bpp;               // RGBX 上传时是 3 字节
++    const int memBpp = (int)ahb->bpp();
++    std::vector<uint8_t> src((size_t)kW * kH * srcBpp);
++    auto run = [&]() -> const char* {
++        const char* w = nullptr;
++        if (!targetAhbImage(tex, image, &w)) return w;
++        for (size_t i = 0; i < src.size(); i++) src[i] = (uint8_t)(i * 37 + (i >> 8) * 11 + 5);
++        if (isFloat) {  // 半精度：高字节固定，避开非数和非规格化数
++            for (size_t i = 1; i < src.size(); i += 2) src[i] = 0x38;
++        }
++        s_gles2.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kW, kH, params->pixelDataComponents,
++                                params->pixelDataType, src.data());
++        if (drainGlErrors() != GL_NO_ERROR) return "probe-upload";
++        s_gles2.glFinish();
++        void* data = nullptr;
++        if (ahb->lock(false, &data) != 0) return "probe-lock";
++        bool same = true;
++        const int cmp = std::min(srcBpp, memBpp);
++        for (int y = 0; y < kH && same; y++) {
++            const uint8_t* row = (const uint8_t*)data + (size_t)y * ahb->strideBytes();
++            for (int x = 0; x < kW && same; x++) {
++                same = memcmp(row + x * memBpp, &src[((size_t)y * kW + x) * srcBpp], cmp) == 0;
++            }
++        }
++        ahb->unlock();
++        if (!same) return "probe-gl2cpu";
++
++        // 先让 GL 读一遍（内容进了它的缓存），CPU 再改，重新绑定后 GL 必须看到新的
++        s_gles2.glGenFramebuffers(1, &fbo);
++        s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++        s_gles2.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0_OES, GL_TEXTURE_2D, tex, 0);
++        std::vector<float> outF;
++        std::vector<uint8_t> outB;
++        auto read = [&] {
++            if (isFloat) {
++                outF.assign((size_t)kW * kH * 4, 0);
++                s_gles2.glReadPixels(0, 0, kW, kH, GL_RGBA, GL_FLOAT, outF.data());
++            } else {
++                outB.assign((size_t)kW * kH * 4, 0);
++                s_gles2.glReadPixels(0, 0, kW, kH, GL_RGBA, GL_UNSIGNED_BYTE, outB.data());
++            }
++            return drainGlErrors() == GL_NO_ERROR;
++        };
++        if (!read()) return "probe-read";
++        // 每种格式里的同一个颜色 (0.2, 0.8, 0.4, 1)
++        uint8_t px[8] = {51, 204, 102, 255};
++        if (fmt.storage == AhbStorage::kRgb565) {
++            const uint16_t v = 6 << 11 | 51 << 5 | 12;
++            memcpy(px, &v, 2);
++        } else if (fmt.storage == AhbStorage::kRgba1010102) {
++            const uint32_t v = 205u | 818u << 10 | 409u << 20 | 3u << 30;
++            memcpy(px, &v, 4);
++        } else if (isFloat) {
++            const uint16_t v[4] = {0x3266, 0x3A66, 0x3666, 0x3C00};
++            memcpy(px, v, 8);
++        }
++        if (ahb->lock(true, &data) != 0) return "probe-lock";
++        for (int y = 0; y < kH; y++) {
++            for (int x = 0; x < kW; x++) {
++                memcpy((uint8_t*)data + (size_t)y * ahb->strideBytes() + x * memBpp, px, memBpp);
++            }
++        }
++        ahb->unlock();
++        s_gles2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)image);
++        s_gles2.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0_OES, GL_TEXTURE_2D, tex, 0);
++        if (!read()) return "probe-read";
++        const float want[3] = {0.2f, 0.8f, 0.4f};
++        for (size_t i = 0; i < (size_t)kW * kH; i++) {
++            for (int c = 0; c < 3; c++) {
++                const float v = isFloat ? outF[i * 4 + c] : outB[i * 4 + c] / 255.0f;
++                if (!(std::fabs(v - want[c]) < 0.03f)) return "probe-cpu2gl";
++            }
++        }
++        return nullptr;
++    };
++    const char* result = run();
++
++    s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    if (fbo) s_gles2.glDeleteFramebuffers(1, &fbo);
++    s_gles2.glBindTexture(GL_TEXTURE_2D, prevTex);
++    s_gles2.glDeleteTextures(1, &tex);
++    s_egl.eglDestroyImageKHR(display, image);
++    s_gles2.glPixelStorei(GL_PACK_ALIGNMENT, prevPack);
++    s_gles2.glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpack);
++    drainGlErrors();
++    return result;
++}
++
++// 每种格式只自检一次，结果记住
++const char* probeAhbOnce(EGLDisplay display, const AhbFormat& fmt) {
++    static std::mutex lock;
++    static auto* results = new std::unordered_map<uint32_t, const char*>();
++    std::lock_guard<std::mutex> guard(lock);
++    auto it = results->find(fmt.storage);
++    if (it != results->end()) return it->second;
++    const char* why = probeAhb(display, fmt);
++    (*results)[fmt.storage] = why;
++    ahbStats().noteProbe(fmt.name, why ? why : "ok");
++    if (why) GFXSTREAM_WARNING("AhbColorBuffer: %s not usable: %s", fmt.name, why);
++    return why;
++}
++
+ }  // namespace
+ 
+ // static
+@@ -326,6 +536,7 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
+                                                         textureDraw, pixelReadFormats)};
+ 
+     cb->m_format = format;
++    cb->m_blitTexFormat = format;
+     cb->m_fastBlitSupported = fastBlitSupported;
+     cb->m_numBytes = (size_t)bufsize;
+ 
+@@ -342,15 +553,17 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
+ 
+     s_gles2.glGenTextures(1, &cb->m_tex);
+     s_gles2.glBindTexture(GL_TEXTURE_2D, cb->m_tex);
+-    s_gles2.glTexImage2D(GL_TEXTURE_2D,
+-                         /*level=*/0,
+-                         /*internalFormat=*/formatOpenglParams.internalFormat,
+-                         p_width,
+-                         p_height,
+-                         /*border=*/0,
+-                         formatOpenglParams.pixelDataComponents,
+-                         formatOpenglParams.pixelDataType,
+-                         /*pixel data=*/nullptr);
++    if (!features.AhbColorBuffer.enabled() || !cb->attachAhbStorage()) {
++        s_gles2.glTexImage2D(GL_TEXTURE_2D,
++                             /*level=*/0,
++                             /*internalFormat=*/formatOpenglParams.internalFormat,
++                             p_width,
++                             p_height,
++                             /*border=*/0,
++                             formatOpenglParams.pixelDataComponents,
++                             formatOpenglParams.pixelDataType,
++                             /*pixel data=*/nullptr);
++    }
+     s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+     s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+     s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+@@ -461,6 +674,10 @@ ColorBufferGl::~ColorBufferGl() {
+     GLuint tex[2] = {m_tex, m_blitTex};
+     s_gles2.glDeleteTextures(2, tex);
+ 
++    if (m_ahbImage) {
++        s_egl.eglDestroyImageKHR(m_display, m_ahbImage);
++    }
++
+     if (m_memoryObject) {
+         s_gles2.glDeleteMemoryObjectsEXT(1, &m_memoryObject);
+     }
+@@ -468,6 +685,54 @@ ColorBufferGl::~ColorBufferGl() {
+     delete m_resizer;
+ }
+ 
++bool ColorBufferGl::attachAhbStorage() {
++    auto fmt = ahbFormatOf(m_format);
++    if (!fmt) {
++        ahbStats().unsupported++;
++        return false;
++    }
++    const char* why = probeAhbOnce(m_display, *fmt);
++    std::shared_ptr<AhbStorage> ahb;
++    EGLImageKHR image = EGL_NO_IMAGE_KHR;
++    if (!why) ahb = AhbStorage::allocate(m_width, m_height, fmt->storage, &why);
++    if (ahb) {
++        auto params = GetFormatOpenglParameters(fmt->layout);
++        image = createAhbImage(m_display, *ahb, params->internalFormat, &why);
++    }
++    if (image != EGL_NO_IMAGE_KHR && targetAhbImage(m_tex, image, &why)) {
++        m_ahb = std::move(ahb);
++        m_ahbImage = image;
++        ahbStats().made++;
++        return true;
++    }
++    // 退回普通纹理。绑过 EGLImage 的纹理名不再用，换一个干净的
++    if (image != EGL_NO_IMAGE_KHR) {
++        s_gles2.glDeleteTextures(1, &m_tex);
++        s_egl.eglDestroyImageKHR(m_display, image);
++        s_gles2.glGenTextures(1, &m_tex);
++        s_gles2.glBindTexture(GL_TEXTURE_2D, m_tex);
++    }
++    if (ahbStats().noteFallback(why) <= 3) {
++        GFXSTREAM_WARNING("AhbColorBuffer: %ux%u %s falls back to a GL texture: %s", m_width, m_height,
++                          fmt->name, why);
++    }
++    return false;
++}
++
++void ColorBufferGl::refreshFromGuestGpu() {
++    if (!m_ahb || !m_ahb->guestShared()) return;
++    GLint prevTex = 0;
++    s_gles2.glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
++    s_gles2.glBindTexture(GL_TEXTURE_2D, m_tex);
++    s_gles2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)m_ahbImage);
++    if (m_ahb->guestBgra()) {
++        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
++        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
++        m_BRSwizzle = true;
++    }
++    s_gles2.glBindTexture(GL_TEXTURE_2D, prevTex);
++    m_needFboReattach = true;
++}
+ 
+ static void convertRgbaPixels(void* dst, const void* src, uint32_t w, uint32_t h, GfxstreamFormat format) {
+     const size_t pixelCount = w * h;
+@@ -558,6 +823,7 @@ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFor
+     }
+ 
+     waitSync();
++    refreshFromGuestGpu();
+ 
+     if (!bindFbo(&m_fbo, m_tex, m_needFboReattach)) {
+         return false;
+@@ -569,7 +835,17 @@ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFor
+     s_gles2.glGetIntegerv(GL_PACK_ALIGNMENT, &prevAlignment);
+     s_gles2.glPixelStorei(GL_PACK_ALIGNMENT, 1);
+ 
+-    if (isReadbackToFormatSupported(pixelFormat)) {
++    bool direct = isReadbackToFormatSupported(pixelFormat);
++    if (m_ahb) {
++        // AHB 的格式创建后不变（普通纹理在第一次上传时会改成上传的格式），所以这里会碰到「存的和要的不一样」。
++        // 定点格式都能按 RGBA8 读；其余只有存的就是这个格式时才直接读，不然走下面的软件转换。
++        const auto storage = GetFormatOpenglParameters(m_format);
++        const bool rgba8 = formatParams.pixelDataComponents == GL_RGBA &&
++                           formatParams.pixelDataType == GL_UNSIGNED_BYTE;
++        direct = (rgba8 && storage->pixelDataType != GL_HALF_FLOAT) ||
++                 (direct && storage->internalFormat == formatParams.internalFormat);
++    }
++    if (direct) {
+         s_gles2.glReadPixels(x, y, width, height, formatParams.pixelDataComponents,
+                              formatParams.pixelDataType, pixels);
+     } else {
+@@ -636,6 +912,7 @@ bool ColorBufferGl::readPixelsScaled(int width, int height, int rotation, const
+         GFXSTREAM_ERROR("Failed to readPixelsScaled: m_resizer is null.");
+         return false;
+     }
++    refreshFromGuestGpu();
+     GLuint tex = m_resizer->update(m_tex, width, height, rotation);
+     if (bindFbo(&m_scaleRotationFbo, tex, m_needFboReattach)) {
+         m_needFboReattach = false;
+@@ -823,8 +1100,12 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
+ 
+     const bool isYuvColorBuffer = IsYuvFormat(m_format);
+ 
++    // 可能只改一小块，其余的要留着客户机 GPU 画的
++    refreshFromGuestGpu();
++
+     if (m_needFormatCheck) {
+-        if (!isYuvColorBuffer && m_format != pixelsFormat) {
++        // AHB 做底的不能重新指定（glTexImage2D 会让 m_tex 丢开这块内存），格式不同时在下面转换
++        if (!isYuvColorBuffer && m_format != pixelsFormat && !m_ahb) {
+             reformat(pixelsFormat);
+         }
+         m_needFormatCheck = false;
+@@ -859,11 +1140,22 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
+         }
+         const FormatOpenglParams& formatOpenglParams = *formatOpenglParamsOpt;
+ 
+-        s_gles2.glBindTexture(GL_TEXTURE_2D, m_tex);
+-        s_gles2.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+-        s_gles2.glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, width, height,
+-                                formatOpenglParams.pixelDataComponents,
+-                                formatOpenglParams.pixelDataType, pixels);
++        if (m_ahb && formatOpenglParams.internalFormat !=
++                             GetFormatOpenglParameters(m_format)->internalFormat) {
++            if (!uploadConverted(x, y, width, height, pixelsFormat, pixels)) return false;
++        } else {
++            s_gles2.glBindTexture(GL_TEXTURE_2D, m_tex);
++            s_gles2.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++            s_gles2.glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, width, height,
++                                    formatOpenglParams.pixelDataComponents,
++                                    formatOpenglParams.pixelDataType, pixels);
++        }
++    }
++
++    if (m_ahb) {
++        // 客户机的 CPU 写到这里就算完了，没有栅栏可等：它下一步可能就让自己的 GPU 去读这块内存。
++        // 哪块缓冲将来会被拿去用事先不知道，所以 AHB 做底的都等。
++        s_gles2.glFinish();
+     }
+ 
+     if (m_fastBlitSupported) {
+@@ -874,6 +1166,48 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
+     return true;
+ }
+ 
++bool ColorBufferGl::uploadConverted(int x, int y, int width, int height,
++                                    GfxstreamFormat pixelsFormat, const void* pixels) {
++    const FormatOpenglParams params = *GetFormatOpenglParameters(pixelsFormat);
++    drainGlErrors();
++    s_gles2.glBindTexture(GL_TEXTURE_2D, m_blitTex);
++    s_gles2.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++    if (m_blitTexFormat != pixelsFormat) {
++        s_gles2.glTexImage2D(GL_TEXTURE_2D, 0, params.internalFormat, m_width, m_height, 0,
++                             params.pixelDataComponents, params.pixelDataType, nullptr);
++        // 重新指定过的纹理和旧的 EGLImage 脱开了，见 reformat()
++        s_egl.eglDestroyImageKHR(m_display, m_blitEGLImage);
++        m_blitEGLImage = s_egl.eglCreateImageKHR(
++            m_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
++            (EGLClientBuffer)SafePointerFromUInt(m_blitTex), NULL);
++        m_blitTexFormat = pixelsFormat;
++    }
++    s_gles2.glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, width, height, params.pixelDataComponents,
++                            params.pixelDataType, pixels);
++    s_gles2.glBindTexture(GL_TEXTURE_2D, 0);
++
++    // TextureDraw 会上下翻转，这里要原样搬，用 glBlitFramebuffer（定点和浮点格式之间会转换）
++    GLuint srcFbo = 0;
++    bindFbo(&m_fbo, m_tex, m_needFboReattach);
++    m_needFboReattach = false;
++    s_gles2.glGenFramebuffers(1, &srcFbo);
++    s_gles2.glBindFramebuffer(GL_READ_FRAMEBUFFER, srcFbo);
++    s_gles2.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0_OES, GL_TEXTURE_2D,
++                                   m_blitTex, 0);
++    s_gles2.glBlitFramebuffer(x, y, x + width, y + height, x, y, x + width, y + height,
++                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
++    unbindFbo();
++    s_gles2.glDeleteFramebuffers(1, &srcFbo);
++    const GLenum error = drainGlErrors();
++    if (error != GL_NO_ERROR) {
++        GFXSTREAM_ERROR("AhbColorBuffer: upload of %s into %s failed: 0x%x",
++                        ToString(pixelsFormat).c_str(), ToString(m_format).c_str(), error);
++        return false;
++    }
++    ahbStats().converted++;
++    return true;
++}
++
+ bool ColorBufferGl::replaceContents(const void* newContents, size_t numBytes) {
+     const size_t needed = m_yuv_converter ? m_yuv_converter->getDataSize() : m_numBytes;
+     if (numBytes < needed) {
+@@ -1056,6 +1390,9 @@ bool ColorBufferGl::blitFromCurrentReadBuffer() {
+         // Restore previous viewport.
+         s_gles2.glViewport(vport[0], vport[1], vport[2], vport[3]);
+         unbindFbo();
++
++        // 客户机接下来建的栅栏在它自己的 context 里，管不到这里（m_helper 的 context）的绘制
++        if (m_ahb && ahbStats().guestGpuActive) s_gles2.glFinish();
+     }
+ 
+     return true;
+@@ -1075,6 +1412,12 @@ bool ColorBufferGl::bindToTexture() {
+         return false;
+     }
+ 
++    if (m_ahb && m_ahb->guestShared()) {
++        // m_tex 的名字属于 m_helper 的共享组，要在它的 context 里重新绑
++        RecursiveScopedContextBind context(m_helper);
++        if (context.isOk()) refreshFromGuestGpu();
++    }
++
+     if (tInfo->currContext->clientVersion() > GLESApi_CM) {
+         s_gles2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, m_eglImage);
+     } else {
+@@ -1088,6 +1431,12 @@ bool ColorBufferGl::bindToTexture2() {
+         return false;
+     }
+ 
++    if (m_ahb && m_ahb->guestShared()) {
++        // m_tex 的名字属于 m_helper 的共享组，要在它的 context 里重新绑
++        RecursiveScopedContextBind context(m_helper);
++        if (context.isOk()) refreshFromGuestGpu();
++    }
++
+     s_gles2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, m_eglImage);
+     return true;
+ }
+@@ -1117,6 +1466,7 @@ bool ColorBufferGl::bindToRenderbuffer() {
+ }
+ 
+ GLuint ColorBufferGl::getViewportScaledTexture() {
++    refreshFromGuestGpu();
+     if (!m_resizer) {
+         return m_tex;
+     }
+@@ -1159,6 +1509,7 @@ bool ColorBufferGl::readback(unsigned char* img, bool readbackBgra) {
+     }
+ 
+     waitSync();
++    refreshFromGuestGpu();
+ 
+     if (bindFbo(&m_fbo, m_tex, m_needFboReattach)) {
+         m_needFboReattach = false;
+@@ -1179,6 +1530,7 @@ bool ColorBufferGl::readbackAsync(GLuint buffer, bool readbackBgra) {
+     }
+ 
+     waitSync();
++    refreshFromGuestGpu();
+ 
+     if (bindFbo(&m_fbo, m_tex, m_needFboReattach)) {
+         m_needFboReattach = false;
+@@ -1239,6 +1591,7 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::onLoad(gfxstream::Stream* stream,
+     cb->m_blitEGLImage = blitEGLImage;
+     assert(eglImage && blitEGLImage);
+     cb->m_format = format;
++    cb->m_blitTexFormat = format;
+     cb->m_fastBlitSupported = fastBlitSupported;
+     cb->m_needFormatCheck = needFormatCheck;
+ 
+@@ -1284,6 +1637,10 @@ void ColorBufferGl::postLayer(const ComposeLayer& l, int frameWidth, int frameHe
+ 
+ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t size,
+                                  bool dedicated, bool linearTiling) {
++    if (m_ahb) {
++        GFXSTREAM_ERROR("importMemory on an AHB-backed ColorBuffer");
++        return false;
++    }
+     RecursiveScopedContextBind context(m_helper);
+     if (!context.isOk()) {
+         GFXSTREAM_ERROR("Failed to bind context in ColorBufferGl::importMemory()");
+@@ -1383,6 +1740,10 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t
+ }
+ 
+ bool ColorBufferGl::importEglNativePixmap(void* pixmap, bool preserveContent) {
++    if (m_ahb) {
++        GFXSTREAM_ERROR("importEglNativePixmap on an AHB-backed ColorBuffer");
++        return false;
++    }
+     EGLImageKHR image = s_egl.eglCreateImageKHR(m_display, EGL_NO_CONTEXT, EGL_NATIVE_PIXMAP_KHR, pixmap, nullptr);
+ 
+     if (image == EGL_NO_IMAGE_KHR) {
+diff --git a/host/gl/color_buffer_gl.h b/host/gl/color_buffer_gl.h
+index ac20fac..248b5a3 100644
+--- a/host/gl/color_buffer_gl.h
++++ b/host/gl/color_buffer_gl.h
+@@ -22,11 +22,13 @@
+ #include <GLES3/gl3.h>
+ 
+ #include <array>
++#include <atomic>
+ #include <memory>
+ #include <optional>
+ #include <unordered_map>
+ #include <unordered_set>
+ 
++#include "ahb_storage.h"
+ #include "context_helper.h"
+ #include "gfxstream/ManagedDescriptor.h"
+ #include "gfxstream/host/features.h"
+@@ -217,6 +219,14 @@ class ColorBufferGl {
+     uint32_t getDisplay() { return m_displayId; }
+     GfxstreamFormat getFormat() { return m_format; }
+ 
++    // vmgfx：底是 AHB 时返回它（特性 AhbColorBuffer），否则为空。创建后不再变，任何线程都可以拿。
++    std::shared_ptr<AhbStorage> ahbStorage() const { return m_ahb; }
++    // vmgfx：客户机 GPU 会绕过渲染器改写这块内存。宿主要读它之前把 EGLImage 重新绑一次，告诉驱动
++    // 「内容在外面变过」（安卓系统自己合成别的进程的缓冲也是这么做的）。没交出去过的什么也不做。
++    // 客户机当 BGRA 写的，同时让 m_tex 采样时红蓝对调（回读原始像素不受影响）。
++    // 要求当前 context 和 m_helper 在同一个共享组。
++    void refreshFromGuestGpu();
++
+   public:
+     void restore();
+ 
+@@ -226,6 +236,12 @@ class ColorBufferGl {
+ 
+     bool isReadbackToFormatSupported(GfxstreamFormat outputFormat);
+ 
++    // vmgfx：给 m_tex 换上 AHB 的内存。失败返回 false，m_tex 是一个没有内容的新纹理，照旧 glTexImage2D
++    bool attachAhbStorage();
++    // vmgfx：像素格式和 AHB 的格式不一样时，先传到 m_blitTex 再由 GPU 转换过去
++    bool uploadConverted(int x, int y, int width, int height, GfxstreamFormat pixelsFormat,
++                         const void* pixels);
++
+     const GLuint m_width = 0;
+     const GLuint m_height = 0;
+     GfxstreamFormat m_format;
+@@ -238,7 +254,8 @@ class ColorBufferGl {
+ 
+     // This is helpful for bindFbo which may skip too many steps after the egl
+     // image is replaced.
+-    bool m_needFboReattach = false;
++    // vmgfx：PostWorker 线程（合成）和渲染线程都会置位，所以是原子的
++    std::atomic<bool> m_needFboReattach{false};
+ 
+     // |m_format| and |m_type| are for reformatting purposes only
+     // to work around bugs in the guest. No need to snapshot those.
+@@ -268,7 +285,11 @@ class ColorBufferGl {
+     bool m_isBuffer = false;
+     GLuint m_buf = 0;
+     uint32_t m_displayId = 0;
+-    bool m_BRSwizzle = false;
++    std::atomic<bool> m_BRSwizzle{false};  // vmgfx：和 m_needFboReattach 一样，两个线程都会置位
++
++    std::shared_ptr<AhbStorage> m_ahb;
++    EGLImageKHR m_ahbImage = nullptr;  // m_ahb 的 EGLImage；m_eglImage 仍是「m_tex 这个纹理」的
++    GfxstreamFormat m_blitTexFormat;   // 只有 AHB 路径会让它和 m_format 不同
+ };
+ 
+ typedef std::shared_ptr<ColorBufferGl> ColorBufferGlPtr;
+diff --git a/host/gl/compositor_gl.cpp b/host/gl/compositor_gl.cpp
+index c6ef5f7..5485c30 100644
+--- a/host/gl/compositor_gl.cpp
++++ b/host/gl/compositor_gl.cpp
+@@ -14,6 +14,8 @@
+ 
+ #include "compositor_gl.h"
+ 
++#include <chrono>
++
+ #include "OpenGLESDispatch/DispatchTables.h"
+ #include "color_buffer_gl.h"
+ #include "debug_gl.h"
+@@ -64,6 +66,7 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
+     GLint restoredViewport[4] = {0, 0, 0, 0};
+     s_gles2.glGetIntegerv(GL_VIEWPORT, restoredViewport);
+ 
++    targetCbGl->refreshFromGuestGpu();
+     s_gles2.glViewport(0, 0, targetWidth, targetHeight);
+     if (!m_composeFbo) {
+         s_gles2.glGenFramebuffers(1, &m_composeFbo);
+@@ -73,6 +76,13 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
+                                    targetTexture,
+                                    /*level=*/0);
+ 
++    // 客户机 GPU 拿走过的缓冲（vmgfx 的 AhbColorBuffer），见函数末尾
++    const auto sharedWithGuest = [](ColorBufferGl* cb) {
++        auto ahb = cb->ahbStorage();
++        return ahb && ahb->guestShared();
++    };
++    bool waitForGpu = sharedWithGuest(targetCbGl);
++
+     m_textureDraw->prepareForDrawLayer();
+ 
+     for (const CompositionRequestLayer& layer : composeRequest.layers) {
+@@ -87,6 +97,8 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
+                 continue;
+             }
+ 
++            layerCbGl->refreshFromGuestGpu();
++            waitForGpu |= sharedWithGuest(layerCbGl);
+             const GLuint layerTexture = layerCbGl->getTexture();
+             GL_SCOPED_DEBUG_GROUP("CompositorGl::compose() from layer texture:%d", layerTexture);
+             m_textureDraw->drawLayer(layer.props, targetWidth, targetHeight, layerCbGl->getWidth(),
+@@ -104,6 +116,17 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
+ 
+     targetCbGl->setSync();
+ 
++    if (waitForGpu) {
++        // 客户机紧接着建的释放栅栏在它的渲染线程的 context 里，不包括这里的绘制。栅栏一放行，客户机 GPU
++        // 就会往图层的缓冲里画下一帧，这里还没读完就会撕裂，所以等到真的画完再返回。
++        const auto start = std::chrono::steady_clock::now();
++        s_gles2.glFinish();
++        ahbStats().composeWaits++;
++        ahbStats().composeWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                        std::chrono::steady_clock::now() - start)
++                                        .count();
++    }
++
+     // Note: This should be returning a future when all work, both CPU and GPU, is
+     // complete but is currently only returning a future when all CPU work is completed.
+     // In the future, CompositionFinishedWaitable should be replaced with something that
 diff --git a/host/gl/display_gl.cpp b/host/gl/display_gl.cpp
-index fe04628..8ba26cb 100644
+index fe04628..45a6f58 100644
 --- a/host/gl/display_gl.cpp
 +++ b/host/gl/display_gl.cpp
-@@ -47,6 +47,29 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
+@@ -47,11 +47,37 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
      }
      const auto* surfaceGl = static_cast<const DisplaySurfaceGl*>(surface->getImpl());
  
@@ -132,12 +1446,22 @@ index fe04628..8ba26cb 100644
 +
 +void DisplayGl::drawLayers(const Post& post) {
      bool hasDrawLayer = false;
++    bool waitForGpu = false;
      for (const PostLayer& layer : post.layers) {
          if (!layer.colorBuffer) continue;
-@@ -73,10 +96,12 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
+         auto cbGl = layer.colorBuffer->getColorBufferGl();
+         if (!cbGl) continue;
++        auto ahb = cbGl->ahbStorage();
++        waitForGpu |= ahb && ahb->guestShared();
+ 
+         if (layer.layerOptions) {
+             if (!hasDrawLayer) {
+@@ -73,10 +99,14 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
      if (hasDrawLayer) {
          mTextureDraw->cleanupForDrawLayer();
      }
++    // 直接送显客户机 GPU 画的缓冲：读完才能让客户机再往里画，理由和 CompositorGl::compose 末尾一样
++    if (waitForGpu) s_gles2.glFinish();
 +}
  
 -    s_egl.eglSwapBuffers(surfaceGl->mDisplay, surfaceGl->mSurface);

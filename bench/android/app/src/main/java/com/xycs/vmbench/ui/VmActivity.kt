@@ -102,7 +102,10 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
       store.list().isEmpty() && !engine.running() && !Setup.pending && !engine.downloading -> AppState.reset(Route.Welcome)
       engine.running() && engine.current != null -> AppState.reset(Route.Detail(engine.current.id))
       else -> store.autoBootVm()?.let { c ->
-        if (engine.cannotStart(c) == null && !engine.needsRelaunch(c)) {
+        if (engine.takeGpuHold(c)) {  // 手机可能刚因为它重启过：别一打开 App 又来一次
+          AppState.reset(Route.Detail(c.id))
+          toast("上次开着 GPU 直通时 App 没了，这次没有自动开机")
+        } else if (engine.cannotStart(c) == null && !engine.needsRelaunch(c)) {
           AppState.reset(Route.Detail(c.id))
           AppState.autoEnterOnce = null
           engine.start(c)

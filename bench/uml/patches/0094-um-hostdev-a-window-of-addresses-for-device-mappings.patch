@@ -1,0 +1,849 @@
+Subject: [PATCH] um: hostdev: a window of addresses for device mappings
+
+A host device mapping has no PTEs, so once it is unmapped nothing brings it
+back, and a kgsl SVM object cannot even be mapped a second time (EBUSY). Yet
+what drops guest memory takes more than it must: a fork() of a threaded
+process all from the first VMA to the last, a shootdown at the host's limit of
+mappings whatever comes behind its page, the kernel's own way out of that
+limit everything.
+
+So with kgslpt=1 [64 GiB, 128 GiB) is for device mappings and for nothing
+else. An ordinary mmap() does not find it: the generic search goes first, and
+only if its answer is in the window the places on both sides are searched.
+MAP_FIXED into it is ENOMEM, a stack does not grow into it, and cohost_svc puts
+no trampoline there. All that drops guest memory leaves it out (devwin.h,
+um_devwin_drop()). close() unmaps exactly its own range, in the home or by a
+shootdown that says so, and an execve() everything, as before.
+
+um_hostdev_mmap() now insists on the window: a driver has to use
+um_hostdev_get_unmapped_area() as its get_unmapped_area. It no longer syncs the
+mm when the calling process is known to be its home.
+
+Without kgslpt=1 there is no window, and the same calls are made as before.
+
+diff --git a/arch/um/include/asm/hostdev.h b/arch/um/include/asm/hostdev.h
+index 900691710..d19b9eaf1 100644
+--- a/arch/um/include/asm/hostdev.h
++++ b/arch/um/include/asm/hostdev.h
+@@ -3,35 +3,64 @@
+ #define __UM_ASM_HOSTDEV_H
+ /*
+  * Host-device mappings for co-hosted guest processes
+- * (android/docs/gpu-passthrough.md, section 7, patch 0067): a guest mmap()
+- * of a device that lives on the host, such as the GPU's /dev/kgsl-3d0,
+- * is made by mapping the host fd straight into the borrower host process,
+- * at the address the guest asked for. The guest's own page table never
+- * holds a page of it.
++ * (android/docs/gpu-passthrough.md, section 7, and gpu-turnip.md, section
++ * 3.4): a guest mmap() of a device that lives on the host, such as the GPU's
++ * /dev/kgsl-3d0, or of a host dma-buf (hostfd.h), is made by mapping the host
++ * fd straight into the borrower host process, at the address the guest gets.
++ * The guest's own page table never holds a page of it.
+  */
++#include <linux/types.h>
++#include <devwin.h>
+ 
+ struct file;
+ struct vm_area_struct;
+ 
++/*
++ * The device window. With kgslpt=1 on the kernel command line these guest
++ * addresses are for device mappings only, and flushes of guest memory leave
++ * them alone; without it um_devwin_start and um_devwin_end are 0, and nothing
++ * can be mapped with um_hostdev_mmap(). The host's kgsl gives a CPU-mapped
++ * (SVM) object an address in [64 GiB, 256 GiB) only, and the guest's programs,
++ * libraries and stacks are near the top of TASK_SIZE (319 GiB).
++ */
++#define UM_DEVWIN_START		(64ULL << 30)
++#define UM_DEVWIN_END		(128ULL << 30)
++/* the longest single mapping */
++#define UM_HOSTDEV_MAX		0x7ffff000UL
++
+ struct um_hostdev_stats {
+ 	unsigned long maps;		/* mappings made */
+ 	unsigned long closes;		/* vm_ops->close calls */
+ 	unsigned long closes_foreign;	/* of those, from another host process than the home */
+ 	unsigned long close_err;	/* host munmap / shootdown that failed (not "home gone") */
+ 	unsigned long closes_dead;	/* of those, mm_users == 0 (exit / exec): the host range was left to exit_mmap's unmap_guest */
+-	unsigned long faults;		/* guest USER-mode faults on a device VMA: the host mapping was dropped (SIGBUS) */
++	unsigned long faults;		/* guest USER-mode faults on a device VMA (SIGBUS): the host driver refused the access, or the mapping was dropped (a bug) */
+ 	unsigned long faults_kernel;	/* kernel uaccess into a device VMA (SIGBUS -> -EFAULT); expected, not a bug */
+ 	unsigned long protects;		/* mprotect passed on to the host */
+ 	unsigned long protect_refused;	/* partial-range or executable mprotect, refused before the host */
+ };
+ 
++/*
++ * Can current map host devices? Only a guest process that is a host process of
++ * its own can (cohost=), and only if there is a window. For a driver's open().
++ */
++bool um_hostdev_ready(void);
++
++/*
++ * For a driver's .get_unmapped_area: an address in the window, the hint if
++ * that is free there, MAP_FIXED only if all of it is in the window.
++ */
++unsigned long um_hostdev_get_unmapped_area(struct file *file, unsigned long addr,
++					   unsigned long len, unsigned long pgoff,
++					   unsigned long flags);
++
+ /*
+  * For a driver's .mmap: map the whole VMA to @host_fd at @host_off in the
+  * calling host process (the guest process's home). Returns 0 or -errno;
+- * on failure nothing is left mapped on the host. The VMA must be MAP_SHARED
+- * and not executable; it may not be split, mremap()ed or inherited by fork,
+- * and mprotect() must cover all of it. Known gap until 0068: a flush that
+- * covers it with mm_users > 1 drops the host mapping (see hostdev.c).
++ * on failure nothing is left mapped on the host. The VMA must be in the
++ * window (um_hostdev_get_unmapped_area()), MAP_SHARED and not executable; it
++ * may not be split or mremap()ed, a fork's child does not have it, and
++ * mprotect() must cover all of it.
+  */
+ int um_hostdev_mmap(struct file *file, struct vm_area_struct *vma, int host_fd,
+ 		    unsigned long long host_off);
+diff --git a/arch/um/include/asm/pgtable.h b/arch/um/include/asm/pgtable.h
+index 0e53cd6c8..dbbe1c564 100644
+--- a/arch/um/include/asm/pgtable.h
++++ b/arch/um/include/asm/pgtable.h
+@@ -48,6 +48,18 @@ extern pgd_t swapper_pg_dir[PTRS_PER_PGD];
+ 
+ #define VMALLOC_OFFSET	(__va_space)
+ #define VMALLOC_START	((high_physmem + VMALLOC_OFFSET) & ~(VMALLOC_OFFSET-1))
++/*
++ * The device window (devwin.h, kernel/hostdev.c): no search for a free address
++ * ends there, MAP_FIXED fails (and with it mremap(), brk(), an ELF segment or
++ * shmat() at such an address: all of them ask), and a stack stops above it.
++ */
++#ifdef CONFIG_UML_KGSLPT
++#include <devwin.h>
++#define HAVE_ARCH_UNMAPPED_AREA
++#define HAVE_ARCH_UNMAPPED_AREA_TOPDOWN
++#define arch_vma_may_grow(from, to)	(!um_hits_devwin(from, to))
++#endif
++
+ /* TASK_SIZE - 2 pages, or the end of the kernel region with cohost_layout=1 */
+ extern unsigned long um_vmalloc_end;
+ #define VMALLOC_END	(um_vmalloc_end)
+diff --git a/arch/um/include/shared/devwin.h b/arch/um/include/shared/devwin.h
+new file mode 100644
+index 000000000..8803b2388
+--- /dev/null
++++ b/arch/um/include/shared/devwin.h
+@@ -0,0 +1,83 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * The device address window: guest addresses that only host device mappings
++ * (arch/um/kernel/hostdev.c) use, in every co-hosted process, with kgslpt=1.
++ *
++ * A device mapping has no PTEs, so if a flush unmaps it from the host nothing
++ * brings it back. In a place of their own they are easy to keep: no page of
++ * the guest's memory is ever mapped there (asm/hostdev.h says who makes sure),
++ * so whatever drops guest memory from the host leaves the window out, and only
++ * hostdev_close(), an execve() and the end of the process take a mapping there
++ * away.
++ *
++ * No kernel and no libc headers, no calls: this is for the kernel, for the
++ * host side, for a signal handler that runs on the guest's TLS, and for a test
++ * in user space.
++ */
++#ifndef __UM_DEVWIN_H
++#define __UM_DEVWIN_H
++
++/* [start, end), both 0: there is none, the default. Set once, at boot. */
++extern unsigned long um_devwin_start, um_devwin_end;
++
++/* Is [start, end) in it? Does it reach into it? Neither without one. */
++static inline __attribute__((__always_inline__)) int
++um_in_devwin(unsigned long start, unsigned long end)
++{
++	return start >= um_devwin_start && start < end && end <= um_devwin_end;
++}
++
++static inline __attribute__((__always_inline__)) int
++um_hits_devwin(unsigned long start, unsigned long end)
++{
++	return start < um_devwin_end && end > um_devwin_start;
++}
++
++/*
++ * unmap() [start, start + len), which returns 0 or an error. At its limit of
++ * mappings (vm.max_map_count) the host refuses to make a hole in one, but never
++ * to cut its end off: so take more behind it until the end is reached, but
++ * nothing from top on. (top 0: no more than was asked for.)
++ */
++static inline __attribute__((__always_inline__)) long
++um_drop_wide(unsigned long start, unsigned long len, unsigned long top,
++	     long (*unmap)(unsigned long start, unsigned long len))
++{
++	long err;
++
++	while ((err = unmap(start, len))) {
++		if (start >= top || len >= top - start)
++			return err;
++		len = 2 * len < top - start ? 2 * len : top - start;
++	}
++	return 0;
++}
++
++/*
++ * The same without the window [lo, hi), if there is one (hi not 0). The part
++ * below it is not widened into it, and need not be: no mapping crosses its
++ * ends, so what would be cut there ends before it. The first error.
++ */
++static inline __attribute__((__always_inline__)) long
++um_devwin_drop(unsigned long start, unsigned long len, unsigned long top,
++	       unsigned long lo, unsigned long hi,
++	       long (*unmap)(unsigned long start, unsigned long len))
++{
++	unsigned long end = start + len;
++	long ret = 0, err;
++
++	if (!hi)
++		return um_drop_wide(start, len, top, unmap);
++	if (start < lo)
++		ret = um_drop_wide(start, (end < lo ? end : lo) - start, top < lo ? top : lo, unmap);
++	if (end > hi) {
++		if (start < hi)
++			start = hi;
++		err = um_drop_wide(start, end - start, top, unmap);
++		if (!ret)
++			ret = err;
++	}
++	return ret;
++}
++
++#endif
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 17b143130..c3e785a11 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -318,6 +318,7 @@ extern int os_cohost_host_pid(void);
+ extern int os_cohost_drop(unsigned long addr, unsigned long len);
+ extern int os_cohost_drop_wide(unsigned long addr, unsigned long len, unsigned long top);
+ extern int os_cohost_shoot(int cpu, int home, unsigned long start, unsigned long len);
++extern int os_cohost_shoot_dev(int cpu, int home, unsigned long start, unsigned long len);
+ extern void os_cohost_switch(void *me, struct os_cohost_home *to, void *you,
+ 			     int cpu, int dead);
+ extern int os_cohost_lend_home(int cpu, void *stack_top, int (*fn)(void *), void *arg,
+@@ -466,6 +467,7 @@ extern unsigned long um_kvm_resyncs, um_kvm_resync_pages, um_kvm_resync_races;
+ extern int os_cohost_fd_test_open(void);
+ extern int os_cohost_fd_owner(int fd);
+ extern void os_cohost_unmap_guest(void);
++extern void os_cohost_unmap_guest_mem(void);
+ extern int os_cohost_take_guest_empty(void);
+ /* the host watchdog, cohost_watchdog=<s>; symbol and counters only read and format */
+ extern int os_cohost_watchdog_start(int secs, int skip, int ncpus,
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index bfe8424bd..6927f1cdc 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -53,6 +53,7 @@
+ #include <asm/tlbflush.h>
+ #include <asm/unistd.h>
+ #include <asm/cohost.h>
++#include <asm/hostdev.h>
+ #include <init.h>
+ #include <mem.h>
+ #include <kern_util.h>
+@@ -736,10 +737,19 @@ int cohost_exec_kfault(unsigned long addr, unsigned long ip)
+ 		/*
+ 		 * At the host's limit of mappings, and kernel code cannot stop
+ 		 * here. The guest's can go: it takes no lock, and what was mapped
+-		 * comes back as it is touched (but for hostdev.c's, which are lost).
++		 * comes back as it is touched.
+ 		 */
+-		os_cohost_unmap_guest();
++		os_cohost_unmap_guest_mem();
+ 		err = cohost_map_range(&init_mm, page, page + PAGE_SIZE, 1, &mapped);
++		if (unlikely(err == -ENOMEM) && um_devwin_end) {
++			/*
++			 * Only device mappings (hostdev.c) are left, and still
++			 * too many. Nothing brings them back, the guest gets a
++			 * SIGBUS there, but the kernel goes on.
++			 */
++			os_cohost_unmap_guest();
++			err = cohost_map_range(&init_mm, page, page + PAGE_SIZE, 1, &mapped);
++		}
+ 	}
+ 	return err ? err : (mapped ? 0 : -EFAULT);
+ }
+diff --git a/arch/um/kernel/cohost_svc.c b/arch/um/kernel/cohost_svc.c
+index 6645bd264..3aceeaf0b 100644
+--- a/arch/um/kernel/cohost_svc.c
++++ b/arch/um/kernel/cohost_svc.c
+@@ -88,6 +88,7 @@
+ #include <linux/sizes.h>
+ #include <asm/cacheflush.h>
+ #include <asm/cohost.h>
++#include <asm/hostdev.h>
+ #include <asm/mmu_context.h>
+ #include <asm/tlbflush.h>
+ #include <asm/unistd.h>
+@@ -795,6 +796,11 @@ static unsigned long svc_gap(struct mm_struct *mm, unsigned long va)
+ 		.length = SVC_TRAMP_SIZE,
+ 	};
+ 
++	/* not into the device window, which is on one side of va (no code is in it) */
++	if (um_devwin_end && va >= um_devwin_end)
++		lowest = um_devwin_end;
++	else if (um_devwin_end)
++		top = um_devwin_start;
+ 	info.low_limit = va > lowest + SVC_NEAR ? va - SVC_NEAR + PAGE_SIZE : lowest;
+ 	info.high_limit = va;
+ 	if (info.high_limit > info.low_limit) {
+@@ -804,7 +810,7 @@ static unsigned long svc_gap(struct mm_struct *mm, unsigned long va)
+ 	}
+ 	/* above, clear of where a stack may grow to */
+ 	if (va < mm->start_stack && mm->start_stack - va > SZ_128M)
+-		top = PAGE_ALIGN_DOWN(mm->start_stack) - SZ_128M;
++		top = min(top, PAGE_ALIGN_DOWN(mm->start_stack) - SZ_128M);
+ 	info.low_limit = va + PAGE_SIZE;
+ 	info.high_limit = min(top, va + SVC_NEAR);
+ 	if (info.high_limit <= info.low_limit)
+diff --git a/arch/um/kernel/hostdev.c b/arch/um/kernel/hostdev.c
+index 6e890f4df..58d576e36 100644
+--- a/arch/um/kernel/hostdev.c
++++ b/arch/um/kernel/hostdev.c
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+- * Map a host fd into a co-hosted guest process (patch 0067, see
+- * asm/hostdev.h and android/docs/gpu-passthrough.md section 7).
++ * Map a host fd into a co-hosted guest process (see asm/hostdev.h,
++ * android/docs/gpu-passthrough.md section 7 and gpu-turnip.md section 3.4).
+  *
+  * A co-hosted guest process is a host process that maps the guest's memory
+  * at the guest's own addresses, lazily, from the guest page table
+@@ -13,16 +13,27 @@
+  * which is -EFAULT: the way it should be).
+  *
+  * Rules that keep this safe:
+- *  - um_tlb_sync() first: a stale "needs sync" mark over the range would
+- *    otherwise make the next sync unmap the fresh host mapping.
++ *  - the device window (devwin.h). No PTE means that a host mapping which is
++ *    unmapped is gone for good; a kgsl SVM object cannot even be mapped again
++ *    (EBUSY). And flushes do unmap more than they must: a fork() of a threaded
++ *    process all from the first VMA to the last, a shootdown at the host's
++ *    limit of mappings whatever comes behind its page. So device mappings are
++ *    in a range of addresses that nothing else is in, and that everything
++ *    which drops guest memory leaves out: os_cohost_drop(), _drop_wide(),
++ *    _shoot() and _unmap_guest_mem(). What takes a mapping in it away is
++ *    close(), here, and at an execve() os_cohost_unmap_guest(); a process that
++ *    ends takes its own along. A new borrower starts with nothing at all
++ *    (borrower_start(), tmpl_main()), so a fork's child has none, as its mm
++ *    says (VM_DONTCOPY).
+  *  - the VMA is never split, moved, merged or copied, so one VMA is one
+  *    host mapping, and close() has one range to remove.
+  *  - a guest page fault on it is SIGBUS, never VM_FAULT_NOPAGE: trap.c
+- *    would retry until the PTE is present, forever. A fault from guest
+- *    user code means the host mapping is gone (see "known gap" below) and
+- *    is counted as such; a fault from kernel uaccess (write(fd, gpu_ptr, n),
+- *    process_vm_readv, ...) is the documented limit of a PTE-less VMA and is
+- *    counted apart. Neither prints a stack trace: both are guest-triggerable.
++ *    would retry until the PTE is present, forever. A fault from guest user
++ *    code means that the host's driver refused the access, or that the host
++ *    mapping is gone, which must not happen, and is counted; a fault from
++ *    kernel uaccess (write(fd, gpu_ptr, n), process_vm_readv, ...) is the
++ *    documented limit of a PTE-less VMA and is counted apart. Neither prints a
++ *    stack trace: both are guest-triggerable.
+  *  - close() runs in the home process (munmap) or in any other host process
+  *    that happens to tear the mm down (the kernel's reaper after a
+  *    borrower died): then the home is asked to drop it, as a TLB shootdown
+@@ -30,27 +41,21 @@
+  *  - close() only counts and unmaps for the VMA that was host-mapped: a
+  *    copy made by move_vma() (its ->mremap fails, then it is unmapped) carries
+  *    the same vm_ops but a different vm_start, and was never mapped.
+- *
+- * Known gap (0068, android/docs/gpu-passthrough.md section 7.3): the sync
+- * only maps pages that have a PTE mark, and this VMA has none, so a flush
+- * that covers its range (um_cohost_flush_user() with mm_users > 1: fork() of
+- * a threaded process, a gathered munmap / mprotect / madvise range that spans
+- * it, flush_tlb_batched_pending()) drops the host mapping for good; for a
+- * kgsl SVM object it cannot be mapped again (EBUSY). Nothing here can see the
+- * drop. What it can do is make the next guest access attributable: a user-mode
+- * fault on this VMA is counted as faults_user and logged (rate limited), and
+- * it is SIGBUS. G2's selftest is single-threaded and does not fork, so it
+- * never gets there.
+  */
+ #include <linux/atomic.h>
+ #include <linux/bug.h>
+ #include <linux/errno.h>
++#include <linux/init.h>
+ #include <linux/irqflags.h>
++#include <linux/kstrtox.h>
+ #include <linux/mm.h>
+ #include <linux/mm_types.h>
++#include <linux/mman.h>
+ #include <linux/printk.h>
+ #include <linux/sched.h>
++#include <linux/sched/mm.h>
+ #include <linux/smp.h>
++#include <asm/cohost.h>
+ #include <asm/tlbflush.h>
+ #include <asm/hostdev.h>
+ #include <os.h>
+@@ -58,6 +63,129 @@
+ static atomic_long_t hd_maps, hd_closes, hd_closes_foreign, hd_close_err, hd_closes_dead,
+ 		     hd_faults_user, hd_faults_kernel, hd_protects, hd_protect_refused;
+ 
++unsigned long um_devwin_start, um_devwin_end;
++
++#ifdef CONFIG_UML_KGSLPT
++/*
++ * kgslpt=1, which kgslpt_kern.c reads as well, makes the window. Early: before
++ * there is a guest process, let alone a borrower. TASK_SIZE is known by then
++ * (linux_main()). It must leave the guest its usual places: PIE programs go to
++ * two thirds of TASK_SIZE and up.
++ */
++static int __init devwin_setup(char *str)
++{
++	bool on = true;
++
++	if (str && kstrtobool(str, &on))
++		return 0;		/* the driver's own parameter complains */
++	um_devwin_start = 0;
++	um_devwin_end = 0;
++	if (!on)
++		return 0;
++	if (!cohost_layout_is_on() || TASK_SIZE < 2 * UM_DEVWIN_END) {
++		pr_warn("hostdev: no device window, guest addresses end at %#lx: no GPU passthrough\n",
++			TASK_SIZE);
++		return 0;
++	}
++	um_devwin_start = UM_DEVWIN_START;
++	um_devwin_end = UM_DEVWIN_END;
++	pr_info("hostdev: device window [%#lx, %#lx)\n", um_devwin_start, um_devwin_end);
++	return 0;
++}
++early_param("kgslpt", devwin_setup);
++
++/* the highest free place in [lo, hi), or the lowest */
++static unsigned long devwin_search(unsigned long lo, unsigned long hi, unsigned long len,
++				   bool topdown)
++{
++	struct vm_unmapped_area_info info = {
++		.flags = topdown ? VM_UNMAPPED_AREA_TOPDOWN : 0,
++		.length = len,
++		.low_limit = max(lo, PAGE_SIZE),
++		.high_limit = hi,
++	};
++
++	if (info.low_limit >= hi || hi - info.low_limit < len)
++		return -ENOMEM;
++	return vm_unmapped_area(&info);
++}
++
++/*
++ * The generic search ended at addr. If that reaches into the window, look
++ * again on both sides of it. Where the generic one would be, and in its order:
++ * from mmap_base down, then, as mostly works with anything, all of it from
++ * below. (No alignment and no gap to respect: UML has neither huge pages nor
++ * shadow stacks.) Nothing changes for an address outside, nor for the hint
++ * that gave it, and with no window at all none is inside.
++ */
++static unsigned long devwin_avoid(unsigned long addr, unsigned long len, unsigned long flags,
++				  bool topdown)
++{
++	const unsigned long base = current->mm->mmap_base;
++
++	if (likely(!um_devwin_end) || IS_ERR_VALUE(addr) || !um_hits_devwin(addr, addr + len))
++		return addr;
++	if (flags & MAP_FIXED)
++		return -ENOMEM;
++	if (topdown) {
++		addr = devwin_search(um_devwin_end, base, len, true);
++		if (IS_ERR_VALUE(addr))
++			addr = devwin_search(0, min(base, um_devwin_start), len, true);
++	} else {
++		addr = devwin_search(base, um_devwin_start, len, false);
++		if (IS_ERR_VALUE(addr))
++			addr = devwin_search(max(base, um_devwin_end), TASK_SIZE, len, false);
++	}
++	if (IS_ERR_VALUE(addr) && topdown) {
++		addr = devwin_search(TASK_UNMAPPED_BASE, um_devwin_start, len, false);
++		if (IS_ERR_VALUE(addr))
++			addr = devwin_search(um_devwin_end, TASK_SIZE, len, false);
++	}
++	return addr;
++}
++
++unsigned long arch_get_unmapped_area(struct file *filp, unsigned long addr, unsigned long len,
++				     unsigned long pgoff, unsigned long flags,
++				     vm_flags_t vm_flags)
++{
++	addr = generic_get_unmapped_area(filp, addr, len, pgoff, flags, vm_flags);
++	return devwin_avoid(addr, len, flags, false);
++}
++
++unsigned long arch_get_unmapped_area_topdown(struct file *filp, unsigned long addr,
++					     unsigned long len, unsigned long pgoff,
++					     unsigned long flags, vm_flags_t vm_flags)
++{
++	addr = generic_get_unmapped_area_topdown(filp, addr, len, pgoff, flags, vm_flags);
++	return devwin_avoid(addr, len, flags, true);
++}
++
++unsigned long um_hostdev_get_unmapped_area(struct file *file, unsigned long addr,
++					   unsigned long len, unsigned long pgoff,
++					   unsigned long flags)
++{
++	if (!um_devwin_end)
++		return -ENODEV;
++	if (!len || len > UM_HOSTDEV_MAX)
++		return -ENOMEM;
++	if (flags & MAP_FIXED)
++		return um_in_devwin(addr, addr + len) ? addr : -ENOMEM;
++	if (addr) {
++		addr = PAGE_ALIGN(addr);
++		if (um_in_devwin(addr, addr + len) &&
++		    !find_vma_intersection(current->mm, addr, addr + len))
++			return addr;
++	}
++	return devwin_search(um_devwin_start, um_devwin_end, len, false);
++}
++#endif
++
++bool um_hostdev_ready(void)
++{
++	return um_devwin_end && os_cohost_is_borrower() && current->mm &&
++	       current->mm->context.cohost && current->thread.cohost_home;
++}
++
+ /* the VMA that um_hostdev_mmap() mapped: a copy made by move_vma() has another vm_start */
+ static bool hostdev_is_original(struct vm_area_struct *vma)
+ {
+@@ -94,7 +222,7 @@ static void hostdev_close(struct vm_area_struct *vma)
+ 	atomic_long_inc(&hd_closes_foreign);
+ 	/* this CPU's request slot is its own until the ack, as in um_cohost_flush_user() */
+ 	local_irq_save(flags);
+-	err = os_cohost_shoot(smp_processor_id(), home, start, len);
++	err = os_cohost_shoot_dev(smp_processor_id(), home, start, len);
+ 	local_irq_restore(flags);
+ 	if (err && err != -ESRCH)
+ 		atomic_long_inc(&hd_close_err);
+@@ -103,9 +231,9 @@ static void hostdev_close(struct vm_area_struct *vma)
+ static vm_fault_t hostdev_fault(struct vm_fault *vmf)
+ {
+ 	if (vmf->flags & FAULT_FLAG_USER) {
+-		/* guest user code touched it and the host had no mapping: lost (see "known gap") */
++		/* the host's driver said SIGBUS, or there is no host mapping, which is a bug */
+ 		atomic_long_inc(&hd_faults_user);
+-		pr_warn_ratelimited("hostdev: guest user fault on a host device mapping at %lx (%s[%d]): the host mapping was dropped\n",
++		pr_warn_ratelimited("hostdev: guest user fault on a host device mapping at %lx (%s[%d]): refused by the host, or the mapping is gone\n",
+ 				    vmf->address, current->comm, current->pid);
+ 	} else {
+ 		/* kernel uaccess into the VMA: no PTE to read it through, -EFAULT like a hole */
+@@ -171,27 +299,28 @@ int um_hostdev_mmap(struct file *file, struct vm_area_struct *vma, int host_fd,
+ 	vm_flags_t fl = vma->vm_flags;
+ 	int err;
+ 
+-	if (!mm->context.cohost || !os_cohost_is_borrower())
++	if (!um_devwin_end || !mm->context.cohost || !os_cohost_is_borrower())
+ 		return -ENODEV;
+ 	if (!(fl & VM_SHARED) || (fl & VM_EXEC))
+ 		return -EINVAL;
+-	if (vma->vm_end > TASK_SIZE || len > 0x7fffffffUL)
++	if (!um_in_devwin(vma->vm_start, vma->vm_end) || len > UM_HOSTDEV_MAX)
+ 		return -EINVAL;
+ 
+ 	vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY);
+ 
+ 	/*
+-	 * The range too, not only what is in it already: a page table freed
+-	 * with no page in it, or an entry that was not a page, leaves a mark
+-	 * without one, and a sync that got here later would act on it.
++	 * The host mapping is made in the calling process: it must be the one
++	 * that maps this mm. The first sync says so, and a new mm may not have
++	 * had one. Nothing else is to be synced: whatever the page tables say
++	 * of the window's addresses, they never led to a mapping there.
+ 	 */
+-	um_tlb_mark_sync(mm, vma->vm_start, vma->vm_end);
+-	err = um_tlb_sync(mm);
+-	if (err)
+-		return err;
+-	/* the host mapping is made in the calling process: it must be the one that maps this mm */
+-	if (READ_ONCE(mm->context.cohost_home) != os_cohost_host_pid())
+-		return -EINVAL;
++	if (READ_ONCE(mm->context.cohost_home) != os_cohost_host_pid()) {
++		err = um_tlb_sync(mm);
++		if (err)
++			return err;
++		if (READ_ONCE(mm->context.cohost_home) != os_cohost_host_pid())
++			return -EINVAL;
++	}
+ 	err = os_map_memory((void *)vma->vm_start, host_fd, host_off, len,
+ 			    !!(fl & VM_READ), !!(fl & VM_WRITE), 0);
+ 	if (err)
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index f8d09f30b..819c4cb3a 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -13,6 +13,7 @@
+ #include <asm/tlbflush.h>
+ #include <asm/mmu_context.h>
+ #include <asm/cohost.h>
++#include <asm/hostdev.h>
+ #include <as-layout.h>
+ #include <mem_user.h>
+ #include <os.h>
+@@ -67,7 +68,11 @@ static int cohost_map(struct mm_id *mm_idp,
+ 	return kern_map(mm_idp, virt, len, prot, phys_fd, offset);
+ }
+ 
+-/* a page table's span can be more than os_unmap_memory()'s int takes */
++/*
++ * A page table's span can be more than os_unmap_memory()'s int takes. The
++ * marked entry may be that of all the guest's addresses: the device window
++ * stays out of it (devwin.h).
++ */
+ static int cohost_unmap(struct mm_id *mm_idp,
+ 			unsigned long virt, unsigned long len)
+ {
+@@ -753,8 +758,8 @@ static int update_range(struct mm_struct *mm, unsigned long addr,
+  * at its limit no later sync does better. So unmap all that the page tables
+  * know of, in runs, and all marks go: "present, no mark, not mapped", each
+  * page is mapped again when it is touched (cohost_resync_page()), as after a
+- * TLB flush. Page by page and not the whole range with one munmap(), because
+- * a host device mapping (hostdev.c) has no PTEs and could not come back.
++ * TLB flush. Page by page, as each mark goes: a host device mapping
++ * (hostdev.c) has no PTEs and is not part of this.
+  *
+  * Returns err: the page the caller cares for is not mapped. -ENOTRECOVERABLE:
+  * the host refused that as well, the marks that are left and the range stay.
+@@ -1380,6 +1385,9 @@ void flush_tlb_mm(struct mm_struct *mm)
+ 
+ 	smp_mb();	/* see asm/tlbflush.h */
+ 	for_each_vma(vmi, vma) {
++		/* a device mapping: no PTEs, and it must stay (fork() comes here) */
++		if (um_in_devwin(vma->vm_start, vma->vm_end))
++			continue;
+ 		um_tlb_mark_sync(mm, vma->vm_start, vma->vm_end);
+ 		lo = min(lo, vma->vm_start);
+ 		hi = max(hi, vma->vm_end);
+@@ -1435,8 +1443,8 @@ void flush_tlb_mm(struct mm_struct *mm)
+  * the same, only earlier. PTEs that a gather clears after this are not in the
+  * way: its own flush comes, and this thread did not see them.
+  *
+- * Host device mappings (hostdev.c) have no PTEs and thus no marks, and stay.
+- * flush_tlb_mm() takes them away for good.
++ * Host device mappings (hostdev.c) have no PTEs and thus no marks, and stay,
++ * as they do in all the flushes here: they have the device window (devwin.h).
+  *
+  * Only where that is possible: in the process that maps mm, with it still the
+  * task's own (after an execve() the same process maps another), interrupts on
+@@ -1482,10 +1490,9 @@ bool um_tlb_flush_nested(struct mm_struct *mm)
+ 	/*
+ 	 * Any other error means that the host refused a mapping, and all that
+ 	 * has a PTE or a mark is unmapped: cohost_drop_mm(). If it refused that
+-	 * as well, try once more, with one munmap() that no limit of the host
+-	 * can refuse. It takes the device mappings too, for good, so not
+-	 * without need. The ranges are still there, and no thread gets back to
+-	 * the guest before they are synced.
++	 * as well, try once more, with munmap()s of all there is, which no limit
++	 * of the host can refuse. The ranges are still there, and no thread gets
++	 * back to the guest before they are synced.
+ 	 */
+ 	if (um_tlb_sync(mm) == -ENOTRECOVERABLE)
+ 		um_cohost_flush_user(mm, 0, TASK_SIZE);
+@@ -1562,6 +1569,8 @@ void um_cohost_flush_user(struct mm_struct *mm, unsigned long start,
+ 		e = TASK_SIZE;
+ 	if (!home || s >= e || atomic_read(&mm->mm_users) == 0)
+ 		return;
++	if (um_in_devwin(s, e))
++		return;		/* no page of the guest's memory in there */
+ 	if (home == os_cohost_host_pid()) {
+ 		if (atomic_read(&mm->mm_users) > 1) {
+ 			um_user_drops++;
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index 570e24b65..12bc7646d 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -91,6 +91,7 @@
+ #include <longjmp.h>
+ #include <smp.h>
+ #include <cohost_prof.h>
++#include <devwin.h>
+ #include "internal.h"
+ 
+ #ifdef __aarch64__
+@@ -2646,7 +2647,10 @@ long os_cohost_run_guest(void)
+ 	return -EIO;	/* not reached: the handler returned into the guest */
+ }
+ 
+-/* C1.8b: execve replaced the mm; nothing of the old one may stay mapped */
++/*
++ * C1.8b: execve replaced the mm; nothing of the old one may stay mapped, and
++ * that goes for the device window (devwin.h) as well
++ */
+ void os_cohost_unmap_guest(void)
+ {
+ 	struct cohost_perproc *pp = self_pp;
+@@ -2654,6 +2658,14 @@ void os_cohost_unmap_guest(void)
+ 	munmap(NULL, pp->guest_top);
+ }
+ 
++/* All of the guest that comes back by faulting: not what is in the device window */
++void os_cohost_unmap_guest_mem(void)
++{
++	struct cohost_perproc *pp = self_pp;
++
++	os_cohost_drop(0, pp->guest_top);
++}
++
+ void os_cohost_leave(long code)
+ {
+ 	struct cohost_perproc *pp = self_pp;
+@@ -2781,27 +2793,28 @@ int os_cohost_host_pid(void)
+ 	return self_home ? self_home->pid : 0;
+ }
+ 
+-/* like a TLB invalidate: the next access faults and maps it again from the page tables */
+-int os_cohost_drop(unsigned long addr, unsigned long len)
++static long drop_unmap(unsigned long addr, unsigned long len)
+ {
+ 	return munmap((void *) addr, len) ? -errno : 0;
+ }
+ 
+ /*
+- * For a page that is about to be freed, which must not stay mapped. At its
+- * limit of mappings (vm.max_map_count) the host refuses to make a hole in
+- * one, but never to cut its end off: so take more behind it until the end is
+- * reached. What was still valid there comes back by faulting -- but not a
+- * device mapping (hostdev.c), so no more than needed.
++ * Like a TLB invalidate: the next access faults and maps it again from the
++ * page tables. That is not so for a device mapping, hence nothing that drops
++ * guest memory, here and below, touches the device window (devwin.h).
++ */
++int os_cohost_drop(unsigned long addr, unsigned long len)
++{
++	return um_devwin_drop(addr, len, 0, um_devwin_start, um_devwin_end, drop_unmap);
++}
++
++/*
++ * For a page that is about to be freed, which must not stay mapped, even if
++ * more has to go along with it, below top. That comes back by faulting.
+  */
+ int os_cohost_drop_wide(unsigned long addr, unsigned long len, unsigned long top)
+ {
+-	while (munmap((void *) addr, len)) {
+-		if (addr >= top || len >= top - addr)
+-			return -errno;
+-		len = 2 * len < top - addr ? 2 * len : top - addr;
+-	}
+-	return 0;
++	return um_devwin_drop(addr, len, top, um_devwin_start, um_devwin_end, drop_unmap);
+ }
+ 
+ unsigned long os_cohost_switches(void)
+@@ -5183,13 +5196,23 @@ wd_dump_handler(int sig, siginfo_t *si, void *ctx)
+  * Every borrower thread keeps the signal unblocked at all times
+  * (borrower_start(), cohost_handler_mask(), cohost_exec_unblock()): with
+  * every thread of the home blocking it, the sender would wait for good.
++ *
++ * dev: the range is a device mapping, in the device window (devwin.h), and
++ * goes as it is; err is what the host said. Otherwise the window is left out.
+  */
+ static struct shoot_req {
+ 	unsigned long start, len;
++	int dev, err;
+ 	int seq, ack;
+ } __attribute__((aligned(64))) shoot_req[COHOST_MAX_CPUS];
+ 
+ #ifdef __aarch64__
++static inline __attribute__((always_inline)) long wd_unmap(unsigned long addr,
++							    unsigned long len)
++{
++	return wd_sys(__NR_munmap, addr, len, 0, 0, 0);
++}
++
+ /*
+  * In the home, any thread, any context: on the guest's TLS too (no libc,
+  * no TLS). Full sa_mask, the dump signal too: it ends in two syscalls,
+@@ -5200,17 +5223,16 @@ static __attribute__((no_stack_protector)) void
+ cohost_shoot_handler(int sig, siginfo_t *si, void *ctx)
+ {
+ 	struct shoot_req *q = si->si_value.sival_ptr;
+-	unsigned long s, n, top = guest_range_top;
+ 	int seq;
+ 
+ 	if (si->si_code != SI_QUEUE || q < shoot_req || q >= shoot_req + COHOST_MAX_CPUS)
+ 		return;		/* not a shootdown: someone else's signal */
+ 	seq = __atomic_load_n(&q->seq, __ATOMIC_ACQUIRE);
+-	/* os_cohost_drop_wide(), without errno */
+-	s = q->start;
+-	n = q->len;
+-	while (wd_sys(__NR_munmap, s, n, 0, 0, 0) && s < top && n < top - s)
+-		n = 2 * n < top - s ? 2 * n : top - s;
++	if (q->dev)
++		q->err = wd_unmap(q->start, q->len);
++	else		/* os_cohost_drop_wide(), without errno */
++		um_devwin_drop(q->start, q->len, guest_range_top, um_devwin_start,
++			       um_devwin_end, wd_unmap);
+ 	__atomic_store_n(&q->ack, seq, __ATOMIC_RELEASE);
+ 	wd_sys(__NR_futex, (long) &q->ack, FUTEX_WAKE, 1, 0, 0);
+ }
+@@ -5233,7 +5255,7 @@ static int shoot_handler_install(void)
+  * 0, -ESRCH if home exited first, or -errno if no signal could be queued
+  * for 1 s (RLIMIT_SIGPENDING).
+  */
+-int os_cohost_shoot(int cpu, int home, unsigned long start, unsigned long len)
++static int cohost_shoot(int cpu, int home, unsigned long start, unsigned long len, int dev)
+ {
+ 	struct shoot_req *q = &shoot_req[cpu];
+ 	struct timespec ts = { 0, 10000000 };
+@@ -5243,6 +5265,8 @@ int os_cohost_shoot(int cpu, int home, unsigned long start, unsigned long len)
+ 
+ 	q->start = start;
+ 	q->len = len;
++	q->dev = dev;
++	q->err = 0;
+ 	__atomic_store_n(&q->seq, seq, __ATOMIC_RELEASE);
+ 	memset(&si, 0, sizeof(si));
+ 	si.si_signo = COHOST_SHOOT_SIGNAL;
+@@ -5260,7 +5284,21 @@ int os_cohost_shoot(int cpu, int home, unsigned long start, unsigned long len)
+ 		    errno == ETIMEDOUT && syscall(__NR_kill, home, 0) < 0 && errno == ESRCH)
+ 			return -ESRCH;
+ 	}
+-	return 0;
++	return q->err;
++}
++
++int os_cohost_shoot(int cpu, int home, unsigned long start, unsigned long len)
++{
++	return cohost_shoot(cpu, home, start, len, 0);
++}
++
++/*
++ * The same for one whole device mapping (kernel/hostdev.c): exactly that range,
++ * wherever it is. Also -errno of the host's munmap().
++ */
++int os_cohost_shoot_dev(int cpu, int home, unsigned long start, unsigned long len)
++{
++	return cohost_shoot(cpu, home, start, len, 1);
+ }
+ 
+ /*
+diff --git a/mm/vma.c b/mm/vma.c
+index 9eea28508..bfcd7a263 100644
+--- a/mm/vma.c
++++ b/mm/vma.c
+@@ -3196,6 +3196,11 @@ int expand_upwards(struct vm_area_struct *vma, unsigned long address)
+ }
+ #endif /* CONFIG_STACK_GROWSUP */
+ 
++/* May a stack grow over [from, to)? An arch can have addresses of its own there. */
++#ifndef arch_vma_may_grow
++#define arch_vma_may_grow(from, to)	(true)
++#endif
++
+ /*
+  * vma is the first one with address < vma->vm_start.  Have to extend vma.
+  * mmap_lock held for writing.
+@@ -3215,6 +3220,8 @@ int expand_downwards(struct vm_area_struct *vma, unsigned long address)
+ 	address &= PAGE_MASK;
+ 	if (address < mmap_min_addr || address < FIRST_USER_ADDRESS)
+ 		return -EPERM;
++	if (!arch_vma_may_grow(address, vma->vm_start))
++		return -ENOMEM;
+ 
+ 	/* Enforce stack_guard_gap */
+ 	prev = vma_prev(&vmi);

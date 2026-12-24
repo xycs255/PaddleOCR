@@ -12,9 +12,9 @@
   - `labapp/`：远程实验室的手机端，运行在单独的 `:lab` 进程里。
 - `bench/android/vmclip/`：剪贴板的客户机助手，Gradle 编成 assets 里的 `vmclip.jar`。
 - `bench/android/lab/`：远程实验室协议和云端工具 `tools/vmlab.py`，离线自检脚本 `check-lab.sh`。
-- `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0091（0056a、0056b 有；0061、0062、0068、0069、0071 没有；0081–0084 是 v128 的四项同址加速，0085–0089 是它们的修正和内存、空闲方面老问题的修正；0090 是采样诊断，0091 是 v129 的同步修正），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
-- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v130）。
-- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 133。每发一个给手机的包加 1。
+- `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0106（0056a、0056b 有；0061、0062、0068、0069、0071 没有；0081–0084 是 v128 的四项同址加速，0085–0089 是它们的修正和内存、空闲方面老问题的修正；0090 是采样诊断，0091 是 v129 的同步修正；0092–0106 是 v134 的 GPU 直通），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
+- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v134）。
+- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 134。每发一个给手机的包加 1。
 
 ## 设备
 - 主力机：一加 PJZ110，骁龙 8 Elite（SM8750，Adreno 830），Android 16，内核 6.6.89，**没有 root**。官方 A14 虚拟机在这台上开机成功过。**绝不能远程控制这台。**
@@ -32,7 +32,7 @@
 - 不分发专有 ROM、GSI 或厂商 blob。官方 A14 镜像只当只读输入，不进仓库。
 - APK 放 scratchpad，用文件发送交给用户，**永远不提交**。不提交 `bench/uml/.work`、`android/.work`、`bench/android/app/src/uml`、`out/`、`__pycache__`、`*.pyc`。只按明确路径 `git add`。
 - 提交信息用中文，写清改了什么；提交里不写模型名。
-- 推送：用户同意后，同时推 `main` 和 `ccr-75e39f52-xfk199` 两个分支（快进，不强推），不开新 PR，也不重开 PR #1。
+- 提交和推送：用户 2026-12-24 起交给助手决定，不用每次问。推之前查一遍没有密钥、个人信息和二进制；同时推 `main` 和 `ccr-75e39f52-xfk199` 两个分支（快进，不强推），不开新 PR，也不重开 PR #1。
 - git 命令一律写 `git -C /home/user/paddleocr …`：会话的默认工作目录可能是别的仓库，那里也可能有同名分支。
 
 ## 编译
@@ -45,7 +45,7 @@
 - **签名**：release 用的是 AGP 的 debug 签名（`build.gradle.kts` 第 138 行），而 `~/.android/debug.keystore` 只存在于当时的容器里。换了容器签名就变了，手机上不能覆盖安装。v125 起用的密钥证书 SHA-256 开头是 `ae02e2ee7ae27ab1`；密钥文件由用户自己备份（`vmbench-signing.keystore`），没有存进任何仓库。新容器编包前先请用户把它发来，放到 `~/.android/debug.keystore`，编完核对证书；没拿到就先告诉用户新包不能覆盖安装。密钥绝不进这个仓库。
 
 ## 测试
-- 单元测试：`cd bench/android && ./gradlew testDebugUnitTest`（JUnit + Robolectric，v133 时 739 个；界面图在 `app/build/ui-shots`，Compose 测试开头要调 `freshCompose()`）。
+- 单元测试：`cd bench/android && ./gradlew testDebugUnitTest`（JUnit + Robolectric，v134 时 818 个；界面图在 `app/build/ui-shots`，Compose 测试开头要调 `freshCompose()`）。
 - 声音收发离线检查：`bash android/tools/check-vmsnd.sh`。
 - 同址测试程序 `cohost-speed` 的编译和本机逻辑检查（不开虚拟机，一分钟以内）：`bash android/cohost/check-cohost-speed.sh`。arm64 专有的检查只能在手机上跑。
 - 远程实验室离线全套：`bash bench/android/lab/check-lab.sh`。`vmlab.py --selftest` 应该是 331 项通过、0 项失败。
@@ -67,5 +67,7 @@
 - **v122 novmap 实验内核**：从没开过机，APK 已经丢了；要重测得用 `VMAP_STACK=0 bash android/build-app.sh` 重新编。
 - **fork 太慢**：cohost 模式下创建进程比手机原生慢约 24 倍，宿主 clone 要拷贝约 1935 个 VMA。v128 写了两个默认关的开关（模板进程 `cohost_tmpl`、按需映射 `cohost_lazy`），效果没测过；进程池仍只有设计，见 `android/docs/cohost-fork-pool.md`。
 - **画面卡顿（#82）**：说好要做的 gfxinfo / SurfaceFlinger 帧统计还没做。
-- 其他还开着的：GPU 直通 G3（补丁 0068 还没有）、zygote 偶发 "poll failed"（#64）、A13 及以下的 GSI。
+- **GPU 直通（v134，Turnip 路线）从没在真的 Adreno 上跑过**：默认关，每台单独开，只能在同址模式用。设计和接口见 `android/docs/gpu-turnip.md`，它和旧的 `gpu-passthrough.md`、`gpu-all-versions.md` 不一致时以它为准。先看「开发者选项 → GPU 直通测试」的结果。改 vinit 里 `VMGPU FAIL`、`hwc3 fence patch`、`fps patch`、`gpu-hello`、`kgslpt:`、`vmbuf:` 这些行时，App 的解析要一起改。驱动、渲染器、内核、vinit 必须同一次打包。
+- **屏幕刷新率切换（v134）没在真机验证过**：见 `android/docs/refresh-rate.md`；自检里有一项。
+- 其他还开着的：zygote 偶发 "poll failed"（#64）、A13 及以下的 GSI。
 - v126 有意没做：录音、两边共用的文件夹、能点的悬浮小窗、手机输入法直接打进虚拟机、定位、传感器、录屏带声音、开着机拍快照。

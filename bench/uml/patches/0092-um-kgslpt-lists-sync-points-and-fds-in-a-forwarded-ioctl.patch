@@ -1,0 +1,1078 @@
+Subject: [PATCH] um: kgslpt: lists, sync points and fds in a forwarded ioctl
+
+What a Vulkan driver submits is not a struct with one buffer but lists with
+pointers in them, and fds. The engine that forwards by rule can now do:
+
+ - An array: a pointer, a count of 32 bits, an element size. The count has
+   limits per rule, the size must be the rule's own. A count of 0 gives the
+   host no pointer; the guest gets its pointer and count back as they were.
+ - An array whose elements each point to a small struct of a type that the
+   element names (sync points). What they point to is copied behind the
+   elements, into the same buffer.
+ - An fd behind a pointer, in and out. An fd has a kind, dma-buf or sync
+   file, and the hooks are told which. fd_in may answer "nothing left to
+   wait for": that sync point is taken out of the list.
+ - All buffers of a call together hold 128 KB at most, one that is not a
+   list 4 KB as before. The self check adds up a rule's limits, so no mix of
+   legal counts is refused for its sum.
+
+All the fds a host call has made get a guest number first, and only then can
+the call fail: each is closed by its hook or by the abort, none is forgotten.
+An fd that was to be written starts as -1, not as 0, which is a real one.
+
+The undo of a call whose result the guest cannot be told uses the buffer the
+call has: it needs no memory, so it can no longer fail for want of it. The id
+to free is read before the host has the struct, and what the host has freed
+leaves the quota even when the struct cannot be copied back. Sizes count in
+whole pages, as they cost the phone.
+
+New statistics: fd_err, sync_drop. The rules are the same; the hooks for fds
+are still not set in kgslpt_kern.c, and a rule with an fd is -EINVAL then.
+
+diff --git a/arch/um/drivers/kgslpt_marshal.c b/arch/um/drivers/kgslpt_marshal.c
+index 805c0adbf..fa863d2d8 100644
+--- a/arch/um/drivers/kgslpt_marshal.c
++++ b/arch/um/drivers/kgslpt_marshal.c
+@@ -9,11 +9,16 @@
+  * Order of a call (the order is the semantics):
+  *   type / size / cmd lookup (nothing allocated, host untouched) ->
+  *   top-level copy-in -> rule pre-check -> per-field preparation (bounce
+- *   buffers, fd translation) -> quota reserve -> ONE host call -> on failure: return it as is;
+- *   on success: copy-out, restore the guest's pointers, copy the top-level
+- *   struct back, and if any of that fails after the host call went through,
+- *   undo the host call (rollback) and say -EFAULT. Every allocation is
+- *   released exactly once, on the single exit label.
++ *   buffers, what their elements point to, fd translation) -> quota reserve ->
++ *   ONE host call -> on failure: return it as is; on success: guest numbers
++ *   for the fds the host made, copy-out, restore the guest's pointers and
++ *   counts, copy the top-level struct back, and if any of that fails after
++ *   the host call went through, close those fds, undo the host call if the
++ *   rule knows how (rollback) and say -EFAULT. Every allocation is released
++ *   and every fd reference dropped exactly once, on the single exit label.
++ *
++ * Whatever the guest's memory says is read once: the host gets our copy, so
++ * a guest thread that changes it during the call changes nothing.
+  */
+ #include "kgslpt_marshal.h"
+ 
+@@ -104,11 +109,32 @@ kp_u64 kp_hist_pct(const kp_u32 *h, unsigned pct)
+ 	return 32000;
+ }
+ 
++static int kp_is_fd(const struct kp_field *f)
++{
++	return f->kind == KP_K_FD_IN || f->kind == KP_K_FD_OUT ||
++	       f->kind == KP_K_PTR_FD_IN || f->kind == KP_K_PTR_FD_OUT;
++}
++
++static int kp_is_ptr(const struct kp_field *f)
++{
++	return f->kind != KP_K_FD_IN && f->kind != KP_K_FD_OUT;
++}
++
++/*
++ * Kernel memory one array element takes. An array whose elements point
++ * somewhere is one block: the elements, then KP_SUB_PAY bytes per element for
++ * what they point to, then one fd token per element.
++ */
++static kp_u32 kp_elem_cost(const struct kp_field *f)
++{
++	return f->elem + (f->sub ? KP_SUB_PAY + sizeof(void *) : 0);
++}
++
+ int kp_selfcheck(const struct kp_table *tab, const char **why)
+ {
+ 	const char *w = "";
+ 	kp_u32 i, j;
+-	unsigned k;
++	unsigned k, m;
+ 
+ #define KP_BAD(msg) do { w = (msg); goto bad; } while (0)
+ 	if (!tab || !tab->r)
+@@ -117,6 +143,7 @@ int kp_selfcheck(const struct kp_table *tab, const char **why)
+ 		KP_BAD("too many rules");
+ 	for (i = 0; i < tab->n; i++) {
+ 		const struct kp_rule *r = &tab->r[i];
++		kp_u64 worst = 0;
+ 
+ 		if (!r->name)
+ 			KP_BAD("rule without a name");
+@@ -131,25 +158,59 @@ int kp_selfcheck(const struct kp_table *tab, const char **why)
+ 		for (k = 0; k < r->nfield; k++) {
+ 			const struct kp_field *f = &r->f[k];
+ 
+-			if (f->kind < KP_K_PTR_BYTES || f->kind > KP_K_FD_OUT)
++			if (f->kind < KP_K_PTR_BYTES || f->kind > KP_K_PTR_FD_OUT)
+ 				KP_BAD("bad field kind");
++			if (kp_is_fd(f) && f->fdk != KP_FD_DMABUF && f->fdk != KP_FD_SYNC)
++				KP_BAD("bad fd kind");
++			if (!kp_is_ptr(f)) {
++				if ((kp_u32)f->off + 4 > r->size)
++					KP_BAD("fd field out of the struct");
++				continue;
++			}
++			if ((kp_u32)f->off + 8 > r->size)
++				KP_BAD("pointer field out of the struct");
++			if (f->len_w != 4 && f->len_w != 8)
++				KP_BAD("bad length width");
++			if ((kp_u32)f->len_off + f->len_w > r->size)
++				KP_BAD("length field out of the struct");
+ 			if (f->kind == KP_K_PTR_BYTES) {
+-				if ((kp_u32)f->off + 8 > r->size)
+-					KP_BAD("pointer field out of the struct");
+-				if (f->len_w != 4 && f->len_w != 8)
+-					KP_BAD("bad length width");
+-				if ((kp_u32)f->len_off + f->len_w > r->size)
+-					KP_BAD("length field out of the struct");
+ 				if (f->max == 0 || f->max > KP_PTR_MAX)
+ 					KP_BAD("bad pointer length limit");
+ 				if (f->dir < 1 || f->dir > 3)
+ 					KP_BAD("bad pointer direction");
+-			} else if ((kp_u32)f->off + 4 > r->size) {
+-				KP_BAD("fd field out of the struct");
++				worst += f->max;
++			} else if (f->kind == KP_K_PTR_ARRAY) {
++				if (f->len_w != 4)
++					KP_BAD("a count is 4 bytes");
++				if (f->elem == 0 || f->max == 0 || f->min > f->max || f->max > KP_BOUNCE_MAX)
++					KP_BAD("bad array limits");
++				if (f->esz_off != KP_NO_OFF && (kp_u32)f->esz_off + 4 > r->size)
++					KP_BAD("element size field out of the struct");
++				worst += (kp_u64)f->max * kp_elem_cost(f);
++				if (!f->sub)
++					continue;
++				if (f->elem % 8)
++					KP_BAD("elements with a pointer must be a multiple of 8");
++				if ((kp_u32)f->sub->ptr_off + 8 > f->elem || (kp_u32)f->sub->size_off + 8 > f->elem ||
++				    (kp_u32)f->sub->type_off + 4 > f->elem)
++					KP_BAD("element member out of the element");
++				if (f->sub->ncase == 0 || f->sub->ncase > KP_MAX_CASES)
++					KP_BAD("bad number of element types");
++				for (m = 0; m < f->sub->ncase; m++) {
++					const struct kp_case *c = &f->sub->c[m];
++
++					if (c->size == 0 || c->size > KP_SUB_PAY || c->fdk > KP_FD_SYNC ||
++					    (c->fdk && c->size != 4))
++						KP_BAD("bad element type");
++				}
++			} else {
++				worst += 4;
+ 			}
+ 		}
++		if (worst > KP_BOUNCE_MAX)
++			KP_BAD("the limits add up to more than one call may copy");
+ 		if (r->rb_has) {
+-			if (r->rb_size < 4 || r->rb_size > KP_TOP_MAX)
++			if (r->rb_size < 4 || r->rb_size > r->size)
+ 				KP_BAD("bad rollback size");
+ 			if ((kp_u32)r->rb_src_off + 4 > r->size)
+ 				KP_BAD("rollback id out of the struct");
+@@ -158,7 +219,7 @@ int kp_selfcheck(const struct kp_table *tab, const char **why)
+ 			if (r->rb_cmd == r->cmd)
+ 				KP_BAD("rollback cmd is the rule's own");
+ 		}
+-		if (r->acct > KP_A_MEM_FREE)
++		if (r->acct > KP_A_PERF_PUT)
+ 			KP_BAD("bad accounting kind");
+ 		if (r->acct && (kp_u32)r->acct_id_off + 4 > r->size)
+ 			KP_BAD("accounting id out of the struct");
+@@ -182,45 +243,389 @@ int kp_selfcheck(const struct kp_table *tab, const char **why)
+ #undef KP_BAD
+ }
+ 
+-/* the host call for a rollback; returns what the host returned */
+-static long kp_rollback(const struct kp_ops *ops, const struct kp_rule *r, kp_u32 id,
+-			struct kp_stats *st, kp_u32 cmd)
++/* ---- one call ---- */
++
++/* what became of one field */
++struct kp_fst {
++	void *b;		/* bounce buffer                                      */
++	void *tok;		/* FD kinds: the hook's token                         */
++	kp_u64 orig;		/* the guest's pointer or fd number                   */
++	kp_u32 len;		/* bytes in b that are the guest's                    */
++	kp_u32 cnt;		/* PTR_ARRAY: the guest's count                       */
++	kp_u8 swapped;		/* the struct holds ours: put orig (and cnt) back     */
++	kp_u8 reserved;		/* tok is fd_out_reserve's, not fd_in's               */
++};
++
++struct kp_call {
++	const struct kp_ops *ops;
++	const struct kp_rule *r;
++	struct kp_stats *st;
++	kp_u8 *top;
++	kp_u32 cmd;
++	kp_u32 total;		/* bounce bytes so far */
++	struct kp_fst f[KP_MAX_FIELDS];
++};
++
++/* give the call up: the counter and the log line that go with the reason */
++static int kp_no(struct kp_call *c, kp_u32 kind, int err, kp_u64 aux)
+ {
+-	void *rb = ops->alloc(ops->ctx, r->rb_size);
+-	long e;
++	switch (kind) {
++	case KP_L_EINVAL:	KP_ADD(c->st->einval, 1); break;
++	case KP_L_EFAULT_PRE:	KP_ADD(c->st->efault_pre, 1); break;
++	case KP_L_FD:		KP_ADD(c->st->fd_err, 1); break;
++	default:		KP_ADD(c->st->refused, 1); break;
++	}
++	kp_log(c->ops, c->cmd, kind, err, aux);
++	return err;
++}
+ 
+-	if (!rb) {
+-		KP_ADD(st->rollback_fail, 1);
+-		kp_log(ops, cmd, KP_L_LEAK, -KP_ENOMEM, id);
++static int kp_from(struct kp_call *c, void *dst, kp_u64 uaddr, kp_u32 n)
++{
++	if (c->ops->copy_from(c->ops->ctx, dst, kp_untag(c->ops, uaddr), n))
++		return kp_no(c, KP_L_EFAULT_PRE, -KP_EFAULT, uaddr);
++	return 0;
++}
++
++/* a bounce buffer of n bytes for field s; the budget is per call */
++static int kp_bounce(struct kp_call *c, struct kp_fst *s, kp_u64 n)
++{
++	if (n == 0 || n > KP_BOUNCE_MAX - c->total)
++		return kp_no(c, KP_L_EINVAL, -KP_EINVAL, n);
++	s->b = c->ops->alloc(c->ops->ctx, (kp_size)n);
++	if (!s->b) {
++		KP_ADD(c->st->enomem, 1);
+ 		return -KP_ENOMEM;
+ 	}
+-	kp_st32(rb, id);
+-	e = ops->host_ioctl(ops->ctx, r->rb_cmd, rb);
+-	ops->free(ops->ctx, rb);
++	c->total += (kp_u32)n;
++	kp_max(&c->st->bounce_max, c->total);
++	return 0;
++}
++
++/*
++ * One guest fd. *hfd is a host fd afterwards, or -1 when may_drop and the
++ * hook says that there is nothing left to wait for (no reference is held
++ * then).
++ */
++static int kp_fd_get(struct kp_call *c, int gfd, int kind, int may_drop, int *hfd, void **tok)
++{
++	const struct kp_ops *ops = c->ops;
++	int e;
++
++	*hfd = -1;
++	*tok = 0;
++	if (gfd < 0 || !ops->fd_in || !ops->fd_put)
++		return kp_no(c, KP_L_EINVAL, -KP_EINVAL, (kp_u32)gfd);
++	e = ops->fd_in(ops->ctx, gfd, kind, hfd, tok);
++	if (e) {
++		*tok = 0;
++		return kp_no(c, KP_L_FD, e < 0 ? e : -KP_EINVAL, (kp_u32)gfd);
++	}
++	if (*hfd >= 0)
++		return 0;
++	if (*tok)
++		ops->fd_put(ops->ctx, *tok);
++	*tok = 0;
++	if (*hfd == -1 && may_drop && kind == KP_FD_SYNC)
++		return 0;
++	return kp_no(c, KP_L_FD, -KP_EINVAL, (kp_u32)gfd);
++}
++
++static void **kp_toks(const struct kp_field *f, const struct kp_fst *s)
++{
++	return (void **)((kp_u8 *)s->b + (kp_size)s->cnt * (f->elem + KP_SUB_PAY));
++}
++
++/*
++ * The elements are in our copy: fetch what each points to, translate the fds,
++ * and point the elements at our memory. *n comes back smaller when sync points
++ * turned out to be over already.
++ */
++static int kp_prep_sub(struct kp_call *c, const struct kp_field *f, struct kp_fst *s, kp_u32 *n)
++{
++	const struct kp_sub *sub = f->sub;
++	kp_u8 *pay = (kp_u8 *)s->b + (kp_size)s->cnt * f->elem;
++	void **tok = kp_toks(f, s);
++	kp_u32 i, out = 0;
++
++	for (i = 0; i < s->cnt; i++) {
++		const kp_u8 *in = (kp_u8 *)s->b + (kp_size)i * f->elem;
++		kp_u8 *to = (kp_u8 *)s->b + (kp_size)out * f->elem;
++		kp_u8 *p = pay + (kp_size)out * KP_SUB_PAY;
++		kp_u64 ptr = kp_ld64(in + sub->ptr_off), size = kp_ld64(in + sub->size_off);
++		kp_u32 type = kp_ld32(in + sub->type_off), k;
++		int e;
++
++		for (k = 0; k < sub->ncase && sub->c[k].type != type; k++)
++			;
++		if (k == sub->ncase)
++			return kp_no(c, KP_L_EINVAL, -KP_EINVAL, type);
++		if (size != sub->c[k].size)
++			return kp_no(c, KP_L_EINVAL, -KP_EINVAL, size);
++		if (!ptr)
++			return kp_no(c, KP_L_EFAULT_PRE, -KP_EFAULT, ptr);
++		e = kp_from(c, p, ptr, (kp_u32)size);
++		if (e)
++			return e;
++		if (sub->c[k].fdk) {
++			int hfd;
++
++			e = kp_fd_get(c, (int)kp_ld32(p), sub->c[k].fdk, 1, &hfd, &tok[out]);
++			if (e)
++				return e;
++			if (hfd < 0) {
++				KP_ADD(c->st->sync_drop, 1);
++				continue;
++			}
++			kp_st32(p, (kp_u32)hfd);
++		}
++		kp_st64(to + sub->ptr_off, (kp_u64)(kp_uptr)p);
++		kp_st64(to + sub->size_off, size);
++		kp_st32(to + sub->type_off, type);
++		out++;
++	}
++	*n = out;
++	return 0;
++}
++
++static int kp_prep_array(struct kp_call *c, const struct kp_field *f, struct kp_fst *s)
++{
++	kp_u8 *fp = c->top + f->off;
++	kp_u32 n = kp_ld32(c->top + f->len_off);
++	int e;
++
++	s->orig = kp_ld64(fp);
++	s->cnt = n;
++	s->swapped = 1;
++	if (n < f->min || n > f->max)
++		return kp_no(c, KP_L_EINVAL, -KP_EINVAL, n);
++	if (n == 0) {
++		kp_st64(fp, 0);		/* a pointer to nothing is still a guest address: not for the host */
++		return 0;
++	}
++	if (f->esz_off != KP_NO_OFF && kp_ld32(c->top + f->esz_off) != f->elem)
++		return kp_no(c, KP_L_EINVAL, -KP_EINVAL, kp_ld32(c->top + f->esz_off));
++	if (!s->orig)
++		return kp_no(c, KP_L_EFAULT_PRE, -KP_EFAULT, 0);
++	e = kp_bounce(c, s, (kp_u64)n * kp_elem_cost(f));
++	if (e)
++		return e;
++	s->len = n * f->elem;
++	e = kp_from(c, s->b, s->orig, s->len);
++	if (e)
++		return e;
++	if (f->chk) {
++		e = f->chk(s->b, n);
++		if (e)
++			return kp_no(c, e == -KP_EINVAL ? KP_L_EINVAL : KP_L_REFUSED, e, n);
++	}
++	if (f->sub) {
++		e = kp_prep_sub(c, f, s, &n);
++		if (e)
++			return e;
++		kp_st32(c->top + f->len_off, n);
++	}
++	kp_st64(fp, n ? (kp_u64)(kp_uptr)s->b : 0);
++	return 0;
++}
++
++/* PTR_BYTES and the two pointers to an fd */
++static int kp_prep_ptr(struct kp_call *c, const struct kp_field *f, struct kp_fst *s)
++{
++	kp_u8 *fp = c->top + f->off;
++	kp_u64 len = f->len_w == 8 ? kp_ld64(c->top + f->len_off) : kp_ld32(c->top + f->len_off);
++	int e;
++
++	s->orig = kp_ld64(fp);
++	if (f->kind == KP_K_PTR_BYTES ? len == 0 || len > f->max : len != 4)
++		return kp_no(c, KP_L_EINVAL, -KP_EINVAL, len);
++	if (!s->orig)
++		return kp_no(c, KP_L_EFAULT_PRE, -KP_EFAULT, 0);
++	e = kp_bounce(c, s, len);
++	if (e)
++		return e;
++	s->len = (kp_u32)len;
++	if (f->kind == KP_K_PTR_FD_OUT) {
++		/* not 0, which is a real fd, should the host say yes and write nothing */
++		kp_st32(s->b, (kp_u32)-1);
++	} else if (f->kind == KP_K_PTR_FD_IN || (f->dir & KP_F_IN)) {
++		e = kp_from(c, s->b, s->orig, s->len);
++		if (e)
++			return e;
++	}
++	if (f->kind == KP_K_PTR_FD_IN) {
++		int hfd;
++
++		e = kp_fd_get(c, (int)kp_ld32(s->b), f->fdk, 0, &hfd, &s->tok);
++		if (e)
++			return e;
++		kp_st32(s->b, (kp_u32)hfd);
++	}
++	kp_st64(fp, (kp_u64)(kp_uptr)s->b);
++	s->swapped = 1;
++	return 0;
++}
++
++static int kp_prep(struct kp_call *c, const struct kp_field *f, struct kp_fst *s)
++{
++	const struct kp_ops *ops = c->ops;
++	kp_u8 *fp = c->top + f->off;
++	int hfd, e;
++
++	if ((f->kind == KP_K_FD_OUT || f->kind == KP_K_PTR_FD_OUT) &&
++	    (!ops->fd_out_reserve || !ops->fd_out_commit || !ops->fd_out_abort))
++		return kp_no(c, KP_L_EINVAL, -KP_EINVAL, 0);
++	switch (f->kind) {
++	case KP_K_FD_OUT:
++		kp_st32(fp, (kp_u32)-1);
++		return 0;
++	case KP_K_FD_IN:
++		s->orig = kp_ld32(fp);
++		e = kp_fd_get(c, (int)kp_ld32(fp), f->fdk, 0, &hfd, &s->tok);
++		if (e)
++			return e;
++		kp_st32(fp, (kp_u32)hfd);
++		s->swapped = 1;
++		return 0;
++	case KP_K_PTR_ARRAY:
++		return kp_prep_array(c, f, s);
++	default:
++		return kp_prep_ptr(c, f, s);
++	}
++}
++
++/*
++ * After a host call that went well. All the fds it made are given guest
++ * numbers first, even when one of them fails: each of them is then either
++ * closed by the hook or closed by the abort below, none can be forgotten.
++ */
++static int kp_finish(struct kp_call *c, kp_u64 uarg)
++{
++	const struct kp_ops *ops = c->ops;
++	const struct kp_rule *r = c->r;
++	int err = 0;
++	kp_u32 i;
++
++	for (i = 0; i < r->nfield; i++) {
++		const struct kp_field *f = &r->f[i];
++		struct kp_fst *s = &c->f[i];
++		kp_u8 *at = f->kind == KP_K_PTR_FD_OUT ? s->b : c->top + f->off;
++		int hfd, gfd = -1, e = -KP_EIO;
++
++		if (f->kind != KP_K_FD_OUT && f->kind != KP_K_PTR_FD_OUT)
++			continue;
++		hfd = (int)kp_ld32(at);
++		if (hfd >= 0) {
++			e = ops->fd_out_reserve(ops->ctx, hfd, f->fdk, &gfd, &s->tok);
++			if (!e)
++				s->reserved = 1;
++		}
++		kp_st32(at, (kp_u32)gfd);
++		if (e && !err)
++			err = kp_no(c, KP_L_FD, e < 0 ? e : -KP_EINVAL, (kp_u32)-1);
++	}
++	for (i = 0; i < r->nfield && !err; i++) {
++		const struct kp_field *f = &r->f[i];
++		struct kp_fst *s = &c->f[i];
++
++		if ((f->kind == KP_K_PTR_FD_OUT || (f->kind == KP_K_PTR_BYTES && (f->dir & KP_F_OUT))) &&
++		    ops->copy_to(ops->ctx, kp_untag(ops, s->orig), s->b, s->len))
++			err = -KP_EFAULT;
++	}
++	if (err || !(KP_IOC_DIR(r->cmd) & KP_IOC_R))
++		return err;
++	for (i = 0; i < r->nfield; i++) {
++		const struct kp_field *f = &r->f[i];
++		struct kp_fst *s = &c->f[i];
++
++		if (!s->swapped)
++			continue;
++		if (f->kind == KP_K_FD_IN)
++			kp_st32(c->top + f->off, (kp_u32)s->orig);
++		else
++			kp_st64(c->top + f->off, s->orig);
++		if (f->kind == KP_K_PTR_ARRAY)
++			kp_st32(c->top + f->len_off, s->cnt);
++	}
++	return ops->copy_to(ops->ctx, uarg, c->top, r->size) ? -KP_EFAULT : 0;
++}
++
++/*
++ * Undo a host call whose result the guest never got. In the call's own
++ * struct, which nobody needs any more: an undo must not fail for want of
++ * memory. (volatile: no memset() behind our back, the engine links to nothing.)
++ */
++static void kp_rollback(struct kp_call *c, kp_u32 id)
++{
++	const struct kp_rule *r = c->r;
++	volatile kp_u8 *p = c->top;
++	kp_u32 i;
++	long e;
++
++	for (i = 0; i < r->rb_size; i++)
++		p[i] = 0;
++	kp_st32(c->top, id);
++	e = c->ops->host_ioctl(c->ops->ctx, r->rb_cmd, c->top);
+ 	if (e < 0) {
+-		KP_ADD(st->rollback_fail, 1);
+-		kp_log(ops, cmd, KP_L_LEAK, (int)e, id);
++		KP_ADD(c->st->rollback_fail, 1);
++		kp_log(c->ops, c->cmd, KP_L_LEAK, (int)e, id);
+ 	} else {
+-		KP_ADD(st->rollback, 1);
+-		kp_log(ops, cmd, KP_L_ROLLBACK, 0, id);
++		KP_ADD(c->st->rollback, 1);
++		kp_log(c->ops, c->cmd, KP_L_ROLLBACK, 0, id);
++	}
++}
++
++/* the exit of every call: fd references first, then the memory they were written in */
++static void kp_release(struct kp_call *c)
++{
++	const struct kp_ops *ops = c->ops;
++	kp_u32 i, k;
++
++	for (i = 0; i < KP_MAX_FIELDS; i++) {
++		struct kp_fst *s = &c->f[i];
++
++		if (s->tok && !s->reserved)
++			ops->fd_put(ops->ctx, s->tok);
++		if (s->b && c->r->f[i].kind == KP_K_PTR_ARRAY && c->r->f[i].sub) {
++			void **tok = kp_toks(&c->r->f[i], s);
++
++			for (k = 0; k < s->cnt; k++)
++				if (tok[k])
++					ops->fd_put(ops->ctx, tok[k]);
++		}
++		if (s->b)
++			ops->free(ops->ctx, s->b);
++	}
++	if (c->top)
++		ops->free(ops->ctx, c->top);
++}
++
++/* the quota op that takes one of what the rule makes (base) or gives one back (base + 3) */
++static int kp_qbase(int acct, int *frees)
++{
++	*frees = acct == KP_A_CTX_DESTROY || acct == KP_A_MEM_FREE || acct == KP_A_PERF_PUT;
++	switch (acct) {
++	case KP_A_CTX_CREATE:
++	case KP_A_CTX_DESTROY:
++		return KP_Q_CTX_RESERVE;
++	case KP_A_MEM_ALLOC:
++	case KP_A_MEM_IMPORT:
++	case KP_A_MEM_FREE:
++		return KP_Q_MEM_RESERVE;
++	case KP_A_PERF_GET:
++	case KP_A_PERF_PUT:
++		return KP_Q_PERF_RESERVE;
+ 	}
+-	return e;
++	return 0;
+ }
+ 
+ long kp_forward(const struct kp_ops *ops, const struct kp_table *tab, struct kp_stats *st,
+ 		kp_u32 cmd, kp_u64 uarg)
+ {
+ 	const struct kp_rule *r = 0;
+-	void *top = 0;
+-	void *b[KP_MAX_FIELDS] = { 0, 0 };
+-	void *tok[KP_MAX_FIELDS] = { 0, 0 };
+-	kp_u64 orig[KP_MAX_FIELDS] = { 0, 0 };
+-	kp_u64 blen[KP_MAX_FIELDS] = { 0, 0 };
+-	kp_u64 t0 = 0, t1 = 0, t2 = 0, t3, total = 0, uarg_u;
+-	unsigned inmask = 0, resmask = 0, called = 0;
+-	kp_u64 qsize = 0;
+-	kp_u32 i, ri = 0, rbid = 0;
+-	int fail = 0, ferr = 0, qres = 0;
++	struct kp_call c;
++	kp_u64 t0 = 0, t1 = 0, t2 = 0, t3, qsize = 0;
++	kp_u32 i, ri = 0, qid = 0, rbid = 0;
++	int qop, qfree, qres = 0, called = 0, e;
+ 	long ret;
+ 
+ 	KP_ADD(st->calls, 1);
+@@ -258,232 +663,106 @@ long kp_forward(const struct kp_ops *ops, const struct kp_table *tab, struct kp_
+ 	}
+ 
+ 	/* top-level struct */
+-	uarg_u = kp_untag(ops, uarg);
+-	top = ops->alloc(ops->ctx, r->size);
+-	if (!top) {
++	c.ops = ops;
++	c.r = r;
++	c.st = st;
++	c.cmd = cmd;
++	c.total = 0;
++	for (i = 0; i < KP_MAX_FIELDS; i++)
++		c.f[i] = (struct kp_fst){ 0 };
++	c.top = ops->alloc(ops->ctx, r->size);
++	if (!c.top) {
+ 		KP_ADD(st->enomem, 1);
+-		ret = -KP_ENOMEM;
+-		goto out;
++		return -KP_ENOMEM;
+ 	}
+ 	if (KP_IOC_DIR(cmd) & KP_IOC_W) {
+-		if (ops->copy_from(ops->ctx, top, uarg_u, r->size)) {
+-			KP_ADD(st->efault_pre, 1);
+-			kp_log(ops, cmd, KP_L_EFAULT_PRE, -KP_EFAULT, uarg);
+-			ret = -KP_EFAULT;
++		ret = kp_from(&c, c.top, uarg, r->size);
++		if (ret)
+ 			goto out;
+-		}
+ 	}
+ 	if (r->pre) {
+-		int e = r->pre(top, r->size);
+-
++		e = r->pre(c.top, r->size);
+ 		if (e) {
+-			if (e == -KP_EINVAL) {
+-				KP_ADD(st->einval, 1);
+-				kp_log(ops, cmd, KP_L_EINVAL, e, 0);
+-			} else {
+-				KP_ADD(st->refused, 1);	/* -ENOTTY / -EACCES: not forwarded by policy */
+-				kp_log(ops, cmd, KP_L_REFUSED, e, r->size >= 4 ? kp_ld32(top) : 0);
+-			}
++			if (e == -KP_EINVAL)
++				kp_no(&c, KP_L_EINVAL, e, 0);
++			else	/* -ENOTTY / -EACCES: not forwarded by policy */
++				kp_no(&c, KP_L_REFUSED, e, r->size >= 4 ? kp_ld32(c.top) : 0);
+ 			ret = e;
+ 			goto out;
+ 		}
+ 	}
+-
+-	/* fields, in table order */
+ 	for (i = 0; i < r->nfield; i++) {
+-		const struct kp_field *f = &r->f[i];
+-		kp_u8 *fp = (kp_u8 *)top + f->off;
+-
+-		if (f->kind == KP_K_PTR_BYTES) {
+-			kp_u64 ptr = kp_ld64(fp);
+-			kp_u64 len = f->len_w == 8 ? kp_ld64((kp_u8 *)top + f->len_off)
+-						   : kp_ld32((kp_u8 *)top + f->len_off);
+-
+-			if (len == 0 || len > f->max || len > KP_PTR_MAX - total) {
+-				KP_ADD(st->einval, 1);
+-				kp_log(ops, cmd, KP_L_EINVAL, -KP_EINVAL, len);
+-				ret = -KP_EINVAL;
+-				goto out;
+-			}
+-			if (ptr == 0) {
+-				KP_ADD(st->efault_pre, 1);
+-				kp_log(ops, cmd, KP_L_EFAULT_PRE, -KP_EFAULT, ptr);
+-				ret = -KP_EFAULT;
+-				goto out;
+-			}
+-			orig[i] = ptr;
+-			blen[i] = len;
+-			b[i] = ops->alloc(ops->ctx, (kp_size)len);
+-			if (!b[i]) {
+-				KP_ADD(st->enomem, 1);
+-				ret = -KP_ENOMEM;
+-				goto out;
+-			}
+-			total += len;
+-			kp_max(&st->bounce_max, total);
+-			if ((f->dir & KP_F_IN) &&
+-			    ops->copy_from(ops->ctx, b[i], kp_untag(ops, ptr), (kp_size)len)) {
+-				KP_ADD(st->efault_pre, 1);
+-				kp_log(ops, cmd, KP_L_EFAULT_PRE, -KP_EFAULT, ptr);
+-				ret = -KP_EFAULT;
+-				goto out;
+-			}
+-			kp_st64(fp, (kp_u64)(kp_uptr)b[i]);
+-		} else if (f->kind == KP_K_FD_IN) {
+-			int gfd = (int)kp_ld32(fp), hfd = -1, e;
+-			void *t = 0;
+-
+-			if (gfd < 0 || !ops->fd_in || !ops->fd_put) {
+-				KP_ADD(st->einval, 1);
+-				kp_log(ops, cmd, KP_L_EINVAL, -KP_EINVAL, (kp_u32)gfd);
+-				ret = -KP_EINVAL;
+-				goto out;
+-			}
+-			e = ops->fd_in(ops->ctx, gfd, &hfd, &t);
+-			if (e) {
+-				ret = e < 0 ? e : -KP_EINVAL;
+-				goto out;
+-			}
+-			orig[i] = (kp_u32)gfd;
+-			tok[i] = t;
+-			inmask |= 1u << i;
+-			kp_st32(fp, (kp_u32)hfd);
+-		} else if (f->kind == KP_K_FD_OUT) {
+-			if (!ops->fd_out_reserve || !ops->fd_out_commit || !ops->fd_out_abort) {
+-				KP_ADD(st->einval, 1);
+-				kp_log(ops, cmd, KP_L_EINVAL, -KP_EINVAL, 0);
+-				ret = -KP_EINVAL;
+-				goto out;
+-			}
+-		}
++		ret = kp_prep(&c, &r->f[i], &c.f[i]);
++		if (ret)
++			goto out;
+ 	}
+ 
+ 	/* per-open quota: reserved here, so a refusal costs the host nothing */
+-	if (r->acct == KP_A_CTX_CREATE || r->acct == KP_A_MEM_ALLOC) {
+-		if (ops->quota) {
+-			int e;
+-
+-			qsize = r->acct == KP_A_MEM_ALLOC ? kp_ld64((kp_u8 *)top + r->acct_size_off) : 0;
+-			e = ops->quota(ops->ctx, r->acct == KP_A_CTX_CREATE ? KP_Q_CTX_RESERVE : KP_Q_MEM_RESERVE, 0, qsize);
+-			if (e) {
+-				KP_ADD(st->refused, 1);
+-				kp_log(ops, cmd, KP_L_REFUSED, e, qsize);
+-				ret = e < 0 ? e : -KP_ENOMEM;
+-				goto out;
+-			}
+-			qres = 1;
++	qop = ops->quota ? kp_qbase(r->acct, &qfree) : 0;
++	if (qop && qfree) {
++		qid = kp_ld32(c.top + r->acct_id_off);	/* now: the struct is the host's to write from here on */
++	} else if (qop) {
++		if (r->acct == KP_A_MEM_ALLOC) {
++			qsize = kp_ld64(c.top + r->acct_size_off);
++			if (qsize < ~0ull - 4095)
++				qsize = (qsize + 4095) & ~4095ull;	/* what it costs the phone */
+ 		}
++		e = ops->quota(ops->ctx, qop, 0, qsize);
++		if (e) {
++			ret = kp_no(&c, KP_L_REFUSED, e < 0 ? e : -KP_ENOMEM, qsize);
++			goto out;
++		}
++		qres = 1;
+ 	}
+ 
+ 	/* the one host call; never retried */
+ 	if (ops->now_ns)
+ 		t1 = ops->now_ns(ops->ctx);
+-	ret = ops->host_ioctl(ops->ctx, r->cmd, top);
++	ret = ops->host_ioctl(ops->ctx, r->cmd, c.top);
+ 	if (ops->now_ns)
+ 		t2 = ops->now_ns(ops->ctx);
+ 	called = 1;
+ 	if (ret < 0) {
+ 		KP_ADD(st->host_err, 1);
+ 		KP_ADD(st->cmd[ri].err, 1);
+-		if (qres) {
+-			ops->quota(ops->ctx, r->acct == KP_A_CTX_CREATE ? KP_Q_CTX_CANCEL : KP_Q_MEM_CANCEL, 0, qsize);
+-			qres = 0;
+-		}
++		if (qres)
++			ops->quota(ops->ctx, qop + 2, 0, qsize);
+ 		goto out;		/* not copied back, not rolled back */
+ 	}
+ 	if (r->rb_has)
+-		rbid = kp_ld32((kp_u8 *)top + r->rb_src_off);
++		rbid = kp_ld32(c.top + r->rb_src_off);
++	if (qres)
++		qid = kp_ld32(c.top + r->acct_id_off);
++	else if (qop)	/* freed is freed, whether or not the guest's struct can be written back */
++		ops->quota(ops->ctx, qop + 3, qid, 0);
+ 
+-	/* copy-out: bounce buffers, then fd numbers, then the guest's own pointers, then the struct */
+-	for (i = 0; i < r->nfield && !fail; i++) {
+-		if (r->f[i].kind == KP_K_PTR_BYTES && (r->f[i].dir & KP_F_OUT) &&
+-		    ops->copy_to(ops->ctx, kp_untag(ops, orig[i]), b[i], (kp_size)blen[i]))
+-			fail = 1;
+-	}
+-	for (i = 0; i < r->nfield && !fail; i++) {
+-		if (r->f[i].kind == KP_K_FD_OUT) {
+-			kp_u8 *fp = (kp_u8 *)top + r->f[i].off;
+-			int gfd = -1, e;
+-			void *t = 0;
+-
+-			e = ops->fd_out_reserve(ops->ctx, (int)kp_ld32(fp), &gfd, &t);
+-			if (e) {
+-				fail = 1;
+-				ferr = e < 0 ? e : -KP_EINVAL;
+-				break;
+-			}
+-			tok[i] = t;
+-			resmask |= 1u << i;
+-			kp_st32(fp, (kp_u32)gfd);
+-		}
+-	}
+-	if (!fail) {
+-		for (i = 0; i < r->nfield; i++) {
+-			if (r->f[i].kind == KP_K_PTR_BYTES)
+-				kp_st64((kp_u8 *)top + r->f[i].off, orig[i]);
+-			else if (r->f[i].kind == KP_K_FD_IN)
+-				kp_st32((kp_u8 *)top + r->f[i].off, (kp_u32)orig[i]);
+-		}
+-		if ((KP_IOC_DIR(cmd) & KP_IOC_R) && ops->copy_to(ops->ctx, uarg_u, top, r->size))
+-			fail = 1;
++	e = kp_finish(&c, kp_untag(ops, uarg));
++	for (i = 0; i < r->nfield; i++) {
++		if (!c.f[i].reserved)
++			continue;
++		if (e)
++			ops->fd_out_abort(ops->ctx, c.f[i].tok);
++		else
++			ops->fd_out_commit(ops->ctx, c.f[i].tok);
+ 	}
+-	if (fail) {
+-		for (i = 0; i < r->nfield; i++) {
+-			if (resmask & (1u << i))
+-				ops->fd_out_abort(ops->ctx, tok[i]);
+-		}
+-		resmask = 0;
+-		if (!ferr)
++	if (e) {
++		if (e == -KP_EFAULT)
+ 			KP_ADD(st->efault_post, 1);
+-		kp_log(ops, cmd, KP_L_EFAULT_POST, ferr ? ferr : -KP_EFAULT, uarg);
++		kp_log(ops, cmd, KP_L_EFAULT_POST, e, uarg);
+ 		if (r->rb_has)
+-			kp_rollback(ops, r, rbid, st, cmd);
+-		if (qres) {
+-			ops->quota(ops->ctx, r->acct == KP_A_CTX_CREATE ? KP_Q_CTX_CANCEL : KP_Q_MEM_CANCEL, 0, qsize);
+-			qres = 0;
+-		}
++			kp_rollback(&c, rbid);
++		if (qres)
++			ops->quota(ops->ctx, qop + 2, 0, qsize);
+ 		KP_ADD(st->cmd[ri].err, 1);
+-		ret = ferr ? ferr : -KP_EFAULT;
++		ret = e;
+ 		goto out;
+ 	}
+-	for (i = 0; i < r->nfield; i++) {
+-		if (resmask & (1u << i))
+-			ops->fd_out_commit(ops->ctx, tok[i]);
+-	}
+-	if (ops->quota && r->acct) {
+-		kp_u32 qid = kp_ld32((kp_u8 *)top + r->acct_id_off);
+-
+-		switch (r->acct) {
+-		case KP_A_CTX_CREATE:
+-			ops->quota(ops->ctx, KP_Q_CTX_COMMIT, qid, 0);
+-			break;
+-		case KP_A_MEM_ALLOC:
+-			ops->quota(ops->ctx, KP_Q_MEM_COMMIT, qid, qsize);
+-			break;
+-		case KP_A_CTX_DESTROY:
+-			ops->quota(ops->ctx, KP_Q_CTX_FREE, qid, 0);
+-			break;
+-		case KP_A_MEM_FREE:
+-			ops->quota(ops->ctx, KP_Q_MEM_FREE, qid, 0);
+-			break;
+-		default:
+-			break;
+-		}
+-		qres = 0;
+-	}
++	if (qres)
++		ops->quota(ops->ctx, qop + 1, qid, qsize);
+ 	KP_ADD(st->ok, 1);
+ 
+ out:
+-	for (i = 0; i < KP_MAX_FIELDS; i++) {
+-		if (inmask & (1u << i))
+-			ops->fd_put(ops->ctx, tok[i]);
+-	}
+-	for (i = 0; i < KP_MAX_FIELDS; i++) {
+-		if (b[i])
+-			ops->free(ops->ctx, b[i]);
+-	}
+-	if (top)
+-		ops->free(ops->ctx, top);
++	kp_release(&c);
+ 	if (called) {
+ 		KP_ADD(st->cmd[ri].n, 1);
+ 		if (ops->now_ns) {
+diff --git a/arch/um/drivers/kgslpt_marshal.h b/arch/um/drivers/kgslpt_marshal.h
+index c16c2d5a2..57854a9c3 100644
+--- a/arch/um/drivers/kgslpt_marshal.h
++++ b/arch/um/drivers/kgslpt_marshal.h
+@@ -7,10 +7,11 @@
+  * host gcc/clang for the unit test (bench/uml/tests/kgslpt), from this one file.
+  *
+  * The engine owns the policy: which cmds are forwarded (a rule table, full
+- * cmd match), what is copied (the top-level struct and at most one bounced
+- * pointer buffer), what happens when a copy-out fails after the host call
+- * went through (a rollback call). It talks to the outside only through
+- * struct kp_ops, so the kernel wrapper (kgslpt_kern.c), the in-kernel
++ * cmd match), what is copied (the top-level struct, the buffers and arrays its
++ * pointers name, and the small structs the elements of one such array point
++ * to), how fd numbers are translated, what happens when a copy-out fails after
++ * the host call went through (a rollback call). It talks to the outside only
++ * through struct kp_ops, so the kernel wrapper (kgslpt_kern.c), the in-kernel
+  * selftest (kgslpt_test.c) and the host test all drive the same code.
+  */
+ 
+@@ -42,35 +43,92 @@ typedef __UINTPTR_TYPE__ kp_uptr;
+ 
+ #define KP_TYPE_KGSL  0x09
+ #define KP_TOP_MAX    4096     /* larger _IOC_SIZE -> -E2BIG                      */
+-#define KP_PTR_MAX    4096     /* G2: one PTR_BYTES field, and the sum per call    */
+-#define KP_MAX_FIELDS 2
+-#define KP_MAX_RULES  16
++#define KP_PTR_MAX    4096     /* one PTR_BYTES field                              */
++/*
++ * All bounce buffers of one call. They are kmalloc memory (the host has to see
++ * them, and only the direct map is mapped in every borrower), so one array may
++ * need as many contiguous pages: 128 KB is order 5, what a busy guest can
++ * still be expected to find, and holds a submission of 3584 command buffers
++ * next to its sync points, ten times what a frame needs. The self check
++ * refuses a table whose rule could go over it with every count at its limit.
++ */
++#define KP_BOUNCE_MAX (128 * 1024)
++#define KP_MAX_FIELDS 3
++#define KP_MAX_RULES  24
++#define KP_MAX_CASES  2        /* struct kp_sub: pointer types a list element may have */
++#define KP_SUB_PAY    8        /* ... and the room for what one of them points to  */
+ #define KP_HB         65       /* histogram bins: 64 x 500 ns, last = overflow      */
+ #define KP_HBIN_NS    500
+ 
+-enum kp_kind { KP_K_NONE = 0, KP_K_PTR_BYTES = 1, KP_K_FD_IN = 2, KP_K_FD_OUT = 3 };
++enum kp_kind {
++	KP_K_NONE = 0,
++	KP_K_PTR_BYTES,		/* pointer to a plain buffer whose length is in the struct                */
++	KP_K_FD_IN,		/* int in the struct: a guest fd the host gets as one of its own          */
++	KP_K_FD_OUT,		/* int in the struct: a host fd the guest gets as one of its own          */
++	KP_K_PTR_ARRAY,		/* pointer to an array (IN) whose count and element size are in the struct */
++	KP_K_PTR_FD_IN,		/* pointer to a struct that is one int, a guest fd                        */
++	KP_K_PTR_FD_OUT,	/* pointer to a struct that is one int, where the host puts an fd         */
++};
+ enum { KP_F_IN = 1, KP_F_OUT = 2 };   /* PTR_BYTES: IN = copy user->bounce before the call; OUT = bounce->user after success */
+ 
++/* what an fd is, for the hooks that translate it */
++enum kp_fdkind { KP_FD_NONE = 0, KP_FD_DMABUF, KP_FD_SYNC };
++
++/*
++ * The elements of a PTR_ARRAY that hold a pointer of their own, whose meaning
++ * depends on a type word next to it (the sync points of a submission). A type
++ * that is not listed is refused, and so is a size other than the listed one.
++ * An fd the hook says is already waited for (host_fd == -1, KP_FD_SYNC only)
++ * takes its element out of the list the host gets.
++ */
++struct kp_case {
++	kp_u32 type;
++	kp_u16 size;		/* bytes the element's pointer names; 4 if they are an fd */
++	kp_u16 fdk;		/* enum kp_fdkind; NONE = plain bytes                     */
++};
++struct kp_sub {
++	kp_u16 ptr_off, size_off, type_off;	/* in the element: u64, u64, u32 */
++	kp_u16 ncase;
++	struct kp_case c[KP_MAX_CASES];
++};
++
++#define KP_NO_OFF 0xffffu
++
+ struct kp_field {
+-	kp_u16 off;      /* offset in the top-level struct of the pointer (PTR_BYTES, 8 bytes) or the int (FD_*) */
+-	kp_u16 len_off;  /* PTR_BYTES: offset of the length field                                               */
++	kp_u16 off;      /* offset in the top-level struct of the pointer (PTR_*, 8 bytes) or the int (FD_*)     */
++	kp_u16 len_off;  /* PTR_*: offset of the length field; PTR_ARRAY: of the element count                   */
+ 	kp_u8  kind;     /* enum kp_kind                                                                        */
+ 	kp_u8  dir;      /* PTR_BYTES: KP_F_IN | KP_F_OUT                                                       */
+-	kp_u8  len_w;    /* PTR_BYTES: width of the length field, 4 or 8                                        */
+-	kp_u8  pad;
+-	kp_u32 max;      /* PTR_BYTES: largest accepted length (<= KP_PTR_MAX)                                  */
++	kp_u8  len_w;    /* PTR_*: width of the length field, 4 or 8 (a count: 4)                               */
++	kp_u8  fdk;      /* *FD_*: enum kp_fdkind                                                               */
++	kp_u32 max;      /* PTR_BYTES: largest accepted length (<= KP_PTR_MAX); PTR_ARRAY: largest count        */
++	/* PTR_ARRAY only */
++	kp_u32 min;      /* smallest count; 0 = the array may be missing (the host then gets a NULL pointer)     */
++	kp_u16 elem;     /* bytes per element: exactly what the guest must say too (when the count is not 0)     */
++	kp_u16 esz_off;  /* offset of the u32 with the guest's element size; KP_NO_OFF = the struct has none     */
++	const struct kp_sub *sub;                       /* NULL = the elements hold no pointer                 */
++	int (*chk)(const void *arr, kp_u32 n);          /* NULL or a policy on the copied elements: 0 or -errno  */
+ };
+ 
+ /*
+- * Per-open resource accounting a rule can ask for (ops->quota; NULL = none): contexts and GPU
+- * memory objects are reserved before the host call, committed when the whole call went well
+- * (cancelled when it did not: host error, copy-out failure and its rollback), and released when
+- * the matching free / destroy call succeeded.
++ * Per-open resource accounting a rule can ask for (ops->quota; NULL = none): contexts, GPU
++ * memory objects and performance counters are reserved before the host call, committed when the
++ * whole call went well (cancelled when it did not: host error, copy-out failure and its
++ * rollback), and released when the host has done the matching free / destroy call.
++ *
++ * The size of a KP_Q_MEM_* op is what the guest asked for, rounded up to 4 KB, the same value in
++ * RESERVE and in the COMMIT or CANCEL that ends it. It is 0 for an imported object: that one
++ * takes an object slot and no bytes, and any of the free calls releases it (Turnip frees its
++ * imports with GPUMEM_FREE_ID), so a 0 must not be read as "slot not used".
+  */
+-enum kp_acct { KP_A_NONE = 0, KP_A_CTX_CREATE, KP_A_CTX_DESTROY, KP_A_MEM_ALLOC, KP_A_MEM_FREE };
+-enum kp_qop {
++enum kp_acct {
++	KP_A_NONE = 0, KP_A_CTX_CREATE, KP_A_CTX_DESTROY, KP_A_MEM_ALLOC, KP_A_MEM_IMPORT, KP_A_MEM_FREE,
++	KP_A_PERF_GET, KP_A_PERF_PUT,
++};
++enum kp_qop {	/* four per resource, in this order: the engine adds 0..3 to the RESERVE one */
+ 	KP_Q_CTX_RESERVE = 1, KP_Q_CTX_COMMIT, KP_Q_CTX_CANCEL, KP_Q_CTX_FREE,
+ 	KP_Q_MEM_RESERVE, KP_Q_MEM_COMMIT, KP_Q_MEM_CANCEL, KP_Q_MEM_FREE,
++	KP_Q_PERF_RESERVE, KP_Q_PERF_COMMIT, KP_Q_PERF_CANCEL, KP_Q_PERF_FREE,
+ };
+ 
+ struct kp_rule {
+@@ -87,18 +145,19 @@ struct kp_rule {
+ 	 */
+ 	int (*pre)(void *top, kp_size n);
+ 	kp_u32 rb_cmd;              /* rollback cmd (canonical), e.g. DRAWCTXT_DESTROY                    */
+-	kp_u16 rb_size;             /* rollback struct size (zeroed, one u32 id at offset 0)             */
++	kp_u16 rb_size;             /* rollback struct size, <= size (zeroed, one u32 id at offset 0)    */
+ 	kp_u16 rb_src_off;          /* offset in the call's top-level struct (after the host call) of the id */
+ 	kp_u8  acct;                /* enum kp_acct                                                      */
+-	kp_u16 acct_id_off;         /* u32 id: CTX_CREATE / MEM_ALLOC output, CTX_DESTROY / MEM_FREE input */
++	kp_u16 acct_id_off;         /* u32 id: an output of the CREATE / ALLOC / IMPORT calls, an input of the others */
+ 	kp_u16 acct_size_off;       /* MEM_ALLOC: u64 requested size                                     */
+ };
+ 
+ struct kp_table { const struct kp_rule *r; kp_u32 n; };   /* n <= KP_MAX_RULES */
+-extern const struct kp_table kp_g2_table;                 /* kgslpt_rules.c: the 7 G2 rules */
++extern const struct kp_table kp_g2_table;                 /* kgslpt_rules.c: what Turnip needs */
+ 
+ enum { KP_L_UNKNOWN = 1, KP_L_MISMATCH, KP_L_E2BIG, KP_L_EINVAL, KP_L_EFAULT_PRE, KP_L_EFAULT_POST,
+-       KP_L_ROLLBACK, KP_L_LEAK, KP_L_REFUSED };
++       KP_L_ROLLBACK, KP_L_LEAK, KP_L_REFUSED,
++       KP_L_FD };		/* a guest fd that could not be translated: aux = its number, err = what the hook said */
+ struct kp_log { kp_u32 cmd; kp_u32 kind; int err; int pad; kp_u64 aux; };
+ 
+ struct kp_ops {
+@@ -113,19 +172,32 @@ struct kp_ops {
+ 	void   (*log)(void *ctx, const struct kp_log *rec);                    /* NULL = no log                 */
+ 	/* per-open quota for rules with .acct; 0 or -errno from a reserve (the call is then refused, host untouched) */
+ 	int    (*quota)(void *ctx, int op, kp_u32 id, kp_u64 size);
+-	/* fd translation (G3 fills these; G2's kernel ops leave them NULL = any fd rule gives -KP_EINVAL) */
+-	int    (*fd_in)(void *ctx, int guest_fd, int *host_fd, void **tok);    /* take a reference; 0 or -errno  */
+-	void   (*fd_put)(void *ctx, void *tok);                                /* drop it, after the host call   */
+-	/* On failure fd_out_reserve itself closes host_fd (nothing is left to abort for it). */
+-	int    (*fd_out_reserve)(void *ctx, int host_fd, int *guest_fd, void **tok);
++	/*
++	 * fd translation, kind = enum kp_fdkind; all NULL = every rule with an fd says -KP_EINVAL.
++	 *
++	 * fd_in: 0 with *host_fd and *tok set, or -errno with nothing taken. It runs before the
++	 * host call and may sleep, and say -ERESTARTSYS: nothing has happened yet. 0 with
++	 * *host_fd == -1 is for KP_FD_SYNC only: already waited for, nothing for the host. A token
++	 * is given to fd_put exactly once, after the host call (or when the call is given up);
++	 * *tok == NULL: there is nothing to put, fd_put is not called.
++	 *
++	 * fd_out_reserve: the host call made host_fd. 0: *guest_fd is set aside, and exactly one of
++	 * commit (install it) or abort (release the number and close host_fd) follows. -errno:
++	 * fd_out_reserve has closed host_fd itself, nothing is left to abort.
++	 */
++	int    (*fd_in)(void *ctx, int guest_fd, int kind, int *host_fd, void **tok);
++	void   (*fd_put)(void *ctx, void *tok);
++	int    (*fd_out_reserve)(void *ctx, int host_fd, int kind, int *guest_fd, void **tok);
+ 	void   (*fd_out_commit)(void *ctx, void *tok);
+-	void   (*fd_out_abort)(void *ctx, void *tok);                          /* release the number and close host_fd */
++	void   (*fd_out_abort)(void *ctx, void *tok);
+ };
+ 
+ struct kp_cmdstat { kp_u64 n, err; kp_u32 ovh[KP_HB], host[KP_HB]; };
+ struct kp_stats {
+ 	kp_u64 calls, ok, host_err, unknown, mismatch, e2big, einval, enomem;
+ 	kp_u64 efault_pre, efault_post, rollback, rollback_fail, bounce_max, refused;
++	kp_u64 fd_err;		/* calls given up because of an fd: not translated, or not handed out     */
++	kp_u64 sync_drop;	/* sync points the host never saw: the fd was already waited for          */
+ 	struct kp_cmdstat cmd[KP_MAX_RULES];
+ };
+ 

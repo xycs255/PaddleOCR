@@ -183,6 +183,8 @@ private fun FailedCauses(c: VmConfig) {
   }
   // 同址保护刚为这台做过事（关了加速、下次先用安全模式）：说清楚，再开一次时才不奇怪
   e.guardNote()?.let { if (it.vm == c.id && it.time >= c.lastRun) list.add(0, FailedCause(Ic.Bolt, "开机方式有变化", it.text)) }
+  // 这次是 GPU 直通没成：最要紧的一条，放最前面
+  e.gpuFailure(c)?.let { if (c.gpuPass() && it.time >= c.lastRun) list.add(0, FailedCause(Ic.Chip, "GPU 直通没成，再开会用兼容图形", it.text)) }
   if (list.isEmpty()) return
   Column {
     DetailLabel("可能的原因")

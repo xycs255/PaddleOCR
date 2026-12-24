@@ -29,7 +29,7 @@ fun startVm(c: VmConfig, openDetail: Boolean = true) {
   if (engine.needsRelaunch(c) || engine.gfxModeStale()) {
     if (relaunchBlocked()) return
     AppState.confirm("要重开 App",
-      "画面的分辨率（或渲染方式）在 App 打开期间定死了，这台和刚才开过的不一样。重开 App 后自动开这台。" + relaunchNote(), "重开并开机") {
+      "画面的分辨率、图形方式和渲染方式在 App 打开期间定死了，这台和刚才开过的不一样。重开 App 后自动开这台。" + relaunchNote(), "重开并开机") {
       AppState.host.relaunch(c.id)
     }
     return

@@ -1,0 +1,42 @@
+Subject: [PATCH] um: kgslpt: the SIGIO helper gets the fences' epoll fd first
+
+The host wakes the one that came last first. With the kernel's own epoll fd
+added before the helper's, the helper could send its SIGIO and the kernel
+look, find nothing and go back to sleep before the event was in the fd it
+looks at. Nothing sends another SIGIO, so the fence stayed open until some
+other device had one. The other way round the event is there before the helper
+wakes up.
+
+diff --git a/arch/um/drivers/kgslpt_fence.c b/arch/um/drivers/kgslpt_fence.c
+index 16f4be4fb..bf86f1917 100644
+--- a/arch/um/drivers/kgslpt_fence.c
++++ b/arch/um/drivers/kgslpt_fence.c
+@@ -376,16 +376,23 @@ static int __init kgslpt_fence_init(void)
+ 	}
+ 	sigio_broken();
+ 	kgslpt_ep = fd;
++	/*
++	 * The helper first: the host wakes the last one to come first. The
++	 * other way round the helper's SIGIO can be over, with nothing found,
++	 * before the kernel's own epoll fd has the event, and no other follows.
++	 */
++	err = add_sigio_fd(fd);
++	if (err)
++		goto fail_close;
+ 	irq = um_request_irq(UM_IRQ_ALLOC, fd, IRQ_READ, kgslpt_fence_irq, 0, "kgslpt-fence",
+ 			     &kgslpt_ep);
+ 	if (irq < 0) {
+ 		err = irq;
+-		goto fail_close;
++		goto fail_sigio;
+ 	}
+-	err = add_sigio_fd(fd);
+-	if (!err)
+-		return 0;
+-	um_free_irq(irq, &kgslpt_ep);
++	return 0;
++fail_sigio:
++	ignore_sigio_fd(fd);
+ fail_close:
+ 	kgslpt_ep = -1;			/* there is no fence yet that could be in it */
+ 	os_close_file(fd);

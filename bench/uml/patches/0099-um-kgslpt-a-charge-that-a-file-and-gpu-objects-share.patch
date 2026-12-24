@@ -1,0 +1,241 @@
+Subject: [PATCH] um: kgslpt: a charge that a file and GPU objects share
+
+A dma-buf from the heap that was imported lives on in the host when its file
+is closed. hostfd_charge_get() lets the object keep what the file was charged
+with, and the last of them gives it back.
+
+Also count what the heap and /dev/vmbuf did, for /proc/kgslpt.
+
+diff --git a/arch/um/drivers/dmaheap_kern.c b/arch/um/drivers/dmaheap_kern.c
+index a6e3a49ad..1e03286d2 100644
+--- a/arch/um/drivers/dmaheap_kern.c
++++ b/arch/um/drivers/dmaheap_kern.c
+@@ -10,6 +10,7 @@
+  * they are not built; the device is the same for the guest, class and all:
+  * Android's ueventd makes the node by that.
+  */
++#include <linux/atomic.h>
+ #include <linux/cdev.h>
+ #include <linux/device.h>
+ #include <linux/err.h>
+@@ -30,6 +31,15 @@
+ 
+ static DEFINE_MUTEX(dmaheap_lock);
+ static int dmaheap_host_fd = -1;	/* opened with the first allocation, and kept */
++static atomic_long_t dmaheap_allocs, dmaheap_errs;
++static atomic64_t dmaheap_bytes;
++
++void dmaheap_get_stats(struct gpu_mem_stats *s)
++{
++	s->heap_allocs = atomic_long_read(&dmaheap_allocs);
++	s->heap_errs = atomic_long_read(&dmaheap_errs);
++	s->heap_bytes = atomic64_read(&dmaheap_bytes);
++}
+ 
+ static int dmaheap_host(void)
+ {
+@@ -103,6 +113,7 @@ static long dmaheap_alloc(struct dma_heap_allocation_data __user *arg)
+ 		goto out;
+ 	}
+ 	hostfd_commit(&res);
++	atomic64_add(PAGE_ALIGN(d.len), &dmaheap_bytes);
+ out:
+ 	kfree(a);
+ 	return err;
+@@ -110,9 +121,13 @@ static long dmaheap_alloc(struct dma_heap_allocation_data __user *arg)
+ 
+ static long dmaheap_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ {
+-	if (cmd == DMA_HEAP_IOCTL_ALLOC)
+-		return dmaheap_alloc((struct dma_heap_allocation_data __user *)arg);
+-	return -ENOTTY;
++	long err;
++
++	if (cmd != DMA_HEAP_IOCTL_ALLOC)
++		return -ENOTTY;
++	err = dmaheap_alloc((struct dma_heap_allocation_data __user *)arg);
++	atomic_long_inc(err ? &dmaheap_errs : &dmaheap_allocs);
++	return err;
+ }
+ 
+ static int dmaheap_open(struct inode *inode, struct file *file)
+diff --git a/arch/um/drivers/hostfd.h b/arch/um/drivers/hostfd.h
+index 378069d9e..89c018350 100644
+--- a/arch/um/drivers/hostfd.h
++++ b/arch/um/drivers/hostfd.h
+@@ -50,10 +50,35 @@ unsigned long long hostfd_size(struct file *file);
+ /* how many of them there are now */
+ unsigned int hostfd_live(void);
+ 
++/*
++ * What a file of ours was charged with, NULL if with nothing, for someone who
++ * keeps the memory although the file may be closed: a GPU object that the
++ * dma-buf was imported as. The last one to put it gives the bytes back.
++ */
++struct gpu_charge;
++struct gpu_charge *hostfd_charge_get(struct file *file);
++void gpu_charge_put(struct gpu_charge *c);
++
+ /* 0 or -ENOMEM; give back exactly what was taken */
+ int gpu_mem_charge(unsigned long long bytes);
+ void gpu_mem_uncharge(unsigned long long bytes);
+ unsigned long long gpu_mem_used(void);
+ unsigned long long gpu_mem_limit(void);
+ 
++/* for /proc/kgslpt: what the other two drivers of host memory did (0 without the device) */
++struct gpu_mem_stats {
++	unsigned long heap_allocs, heap_errs;		/* dmaheap_kern.c */
++	unsigned long long heap_bytes;			/* of all allocations ever */
++	unsigned long vmbuf_gets, vmbuf_errs;		/* vmbuf_kern.c */
++	unsigned int vmbuf_tests;			/* there are now */
++};
++void dmaheap_get_stats(struct gpu_mem_stats *s);
++void vmbuf_get_stats(struct gpu_mem_stats *s);
++
++static inline void gpu_mem_get_stats(struct gpu_mem_stats *s)
++{
++	dmaheap_get_stats(s);
++	vmbuf_get_stats(s);
++}
++
+ #endif
+diff --git a/arch/um/drivers/hostfd_kern.c b/arch/um/drivers/hostfd_kern.c
+index 2742fd041..8e8691d2f 100644
+--- a/arch/um/drivers/hostfd_kern.c
++++ b/arch/um/drivers/hostfd_kern.c
+@@ -30,6 +30,7 @@
+ #include <linux/module.h>
+ #include <linux/mount.h>
+ #include <linux/pseudo_fs.h>
++#include <linux/refcount.h>
+ #include <linux/sched/signal.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+@@ -47,10 +48,15 @@
+  */
+ #define HOSTFD_MAX	8192
+ 
++struct gpu_charge {
++	refcount_t refs;
++	u64 bytes;
++};
++
+ struct hostfd {
+ 	int fd;
+ 	u64 size;
+-	u64 charge;
++	struct gpu_charge *charge;
+ };
+ 
+ static struct vfsmount *hostfd_mnt;
+@@ -98,6 +104,26 @@ void gpu_mem_uncharge(u64 bytes)
+ 	spin_unlock(&gpu_mem_lock);
+ }
+ 
++/* takes over what the caller has charged; NULL: no memory, and it is the caller's still */
++static struct gpu_charge *gpu_charge_new(u64 bytes)
++{
++	struct gpu_charge *c = kmalloc_obj(*c);
++
++	if (c) {
++		refcount_set(&c->refs, 1);
++		c->bytes = bytes;
++	}
++	return c;
++}
++
++void gpu_charge_put(struct gpu_charge *c)
++{
++	if (!c || !refcount_dec_and_test(&c->refs))
++		return;
++	gpu_mem_uncharge(c->bytes);
++	kfree(c);
++}
++
+ /* ---- the file */
+ 
+ /* the last reference, in any process: a mapping has one as well */
+@@ -106,7 +132,7 @@ static int hostfd_release(struct inode *inode, struct file *file)
+ 	struct hostfd *h = file->private_data;
+ 
+ 	os_close_file(h->fd);
+-	gpu_mem_uncharge(h->charge);
++	gpu_charge_put(h->charge);
+ 	atomic_dec(&hostfd_nr);
+ 	kfree(h);
+ 	return 0;
+@@ -262,7 +288,13 @@ int hostfd_reserve(int host_fd, u64 size, u64 charge, int flags, struct hostfd_r
+ 	}
+ 	h->fd = host_fd;
+ 	h->size = size;
+-	h->charge = charge;
++	if (charge) {
++		h->charge = gpu_charge_new(charge);
++		if (!h->charge) {
++			err = -ENOMEM;
++			goto out_free;
++		}
++	}
+ 	res->fd = get_unused_fd_flags(flags & O_CLOEXEC);
+ 	if (res->fd < 0) {
+ 		err = res->fd;
+@@ -277,6 +309,7 @@ int hostfd_reserve(int host_fd, u64 size, u64 charge, int flags, struct hostfd_r
+ out_fd:
+ 	put_unused_fd(res->fd);
+ out_free:
++	kfree(h->charge);		/* not put: the bytes are given back below */
+ 	kfree(h);
+ out:
+ 	os_close_file(host_fd);
+@@ -312,6 +345,17 @@ int hostfd_from_file(struct file *file)
+ 	return file->f_op == &hostfd_fops ? ((struct hostfd *)file->private_data)->fd : -EINVAL;
+ }
+ 
++struct gpu_charge *hostfd_charge_get(struct file *file)
++{
++	struct gpu_charge *c = NULL;
++
++	if (file->f_op == &hostfd_fops)
++		c = ((struct hostfd *)file->private_data)->charge;
++	if (c)
++		refcount_inc(&c->refs);
++	return c;
++}
++
+ u64 hostfd_size(struct file *file)
+ {
+ 	return file->f_op == &hostfd_fops ? ((struct hostfd *)file->private_data)->size : 0;
+diff --git a/arch/um/drivers/vmbuf_kern.c b/arch/um/drivers/vmbuf_kern.c
+index 46ddf0380..ec50e230b 100644
+--- a/arch/um/drivers/vmbuf_kern.c
++++ b/arch/um/drivers/vmbuf_kern.c
+@@ -45,6 +45,14 @@ struct vmbuf_file {
+ static char *vmbuf_path;
+ static DEFINE_MUTEX(vmbuf_lock);	/* the socket: one request, one reply */
+ static atomic_t vmbuf_ntests;
++static atomic_long_t vmbuf_gets, vmbuf_errs;
++
++void vmbuf_get_stats(struct gpu_mem_stats *s)
++{
++	s->vmbuf_gets = atomic_long_read(&vmbuf_gets);
++	s->vmbuf_errs = atomic_long_read(&vmbuf_errs);
++	s->vmbuf_tests = atomic_read(&vmbuf_ntests);
++}
+ 
+ static int __init vmbuf_setup(char *str)
+ {
+@@ -211,9 +219,13 @@ static long vmbuf_test(struct vmbuf_file *vf, unsigned int cmd, struct vmbuf_tes
+ 
+ static long vmbuf_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ {
++	long err;
++
+ 	switch (cmd) {
+ 	case VMBUF_GET:
+-		return vmbuf_get((struct vmbuf_buf __user *)arg);
++		err = vmbuf_get((struct vmbuf_buf __user *)arg);
++		atomic_long_inc(err ? &vmbuf_errs : &vmbuf_gets);
++		return err;
+ 	case VMBUF_TEST_ALLOC:
+ 	case VMBUF_TEST_CHECK:
+ 	case VMBUF_TEST_FREE:

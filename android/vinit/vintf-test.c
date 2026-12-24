@@ -9,9 +9,11 @@
 // 里面放好 system/etc/vintf/compatibility_matrix.7.xml、vendor/etc/vintf/manifest.xml、debug_ramdisk/，
 // 再跑一遍真正的 strip_hals + vintf_cover_matrix（含读文件、写副本、绑定挂载），看绑定后的文件内容；
 // 假根里还要有 vendor/etc/permissions/android.hardware.bluetooth_le.xml，用来测 USB 声明（test_usb）。
+// GPU 直通那几个函数（test_gpu）也在假根里测；真的挂分区、真的向 GPU 驱动发请求这里做不到，只能在手机上看。
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>
+#include <sys/statvfs.h>
 #include <sys/utsname.h>
 // 让 vinit.c 里的 uname() 报 UML 内核的发行号（测试里可以改），不管跑在哪台主机上
 static const char *fake_release = "7.2.99-rc4-android14-vm";
@@ -23,10 +25,19 @@ static int fake_uname(struct utsname *u) {
 #define uname fake_uname
 // 命令行也换成临时文件（跑在 unshare 里，NEWROOT 绑到了临时目录）
 #define CMDLINE_PATH "/mnt/cmdline"
+// GPU 直通（test_gpu）：驱动目录、设备目录放在假根旁边，关机换成退出，两个 ioctl 换成假的（行为由 /mnt/gpu-fake 里的一个词定）
+#define GPU_DIR "/mnt/gpu-src"
+#define DEV_DIR "/mnt/gpu-dev"
+#define POWER_OFF() _exit(77)
+#include <errno.h>
+#include <sys/ioctl.h>
+static int fake_ioctl(int fd, unsigned long cmd, void *arg);
+#define ioctl(fd, cmd, arg) fake_ioctl(fd, cmd, arg)
 #define main vinit_main
 #include "vinit.c"
 #undef main
 #undef uname
+#undef ioctl
 
 static int fails;
 #define CHECK(cond, ...)                                                          \
@@ -561,11 +572,338 @@ static void test_extractor_policy(void) {
     CHECK(!rename(NEWROOT "/vendor/etc/seccomp_gone", D) && !unlink(p), "放回原样，同一个目录能再跑一遍");
 }
 
+// ---- GPU 直通 ----
+
+static void put(const char *path, const char *text) {
+    FILE *f = fopen(path, "w");
+    if (!f || fputs(text, f) < 0) { perror(path); exit(2); }
+    fclose(f);
+}
+
+static int fake_ioctl(int fd, unsigned long cmd, void *arg) {
+    char how[32] = "";
+    int f = open("/mnt/gpu-fake", O_RDONLY);
+    (void)fd;
+    if (f >= 0) { if (read(f, how, sizeof how - 1) < 0) how[0] = 0; close(f); }
+    if (!strcmp(how, "hang")) for (;;) pause();
+    if (!strcmp(how, "crash")) abort();
+    if (cmd == IOCTL_KGSL_DEVICE_GETPROPERTY) {
+        struct kgsl_device_getproperty *g = arg;
+        if (g->type != KGSL_PROP_DEVICE_INFO || g->sizebytes != sizeof(struct kgsl_devinfo)) { errno = EINVAL; return -1; }
+        if (!strcmp(how, "noprop")) { errno = ENOTTY; return -1; }
+        if (strcmp(how, "nochip")) ((struct kgsl_devinfo *)g->value)->chip_id = 0x44050001;
+        return 0;
+    }
+    if (cmd == VMBUF_GET) {
+        errno = !strcmp(how, "deaf") ? EIO : ENOENT;
+        return -1;
+    }
+    errno = ENOTTY;
+    return -1;
+}
+
+// 在子进程里跑（失败会「关机」= 退出 77），收它打的字
+static int gpu_run(void (*fn)(void), char *out, size_t cap) {
+    int p[2], st;
+    if (pipe(p)) exit(2);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (!pid) {
+        dup2(p[1], 1);
+        close(p[0]);
+        close(p[1]);
+        fn();
+        fflush(stdout);
+        _exit(0);
+    }
+    close(p[1]);
+    size_t n = 0;
+    ssize_t r;
+    while (n < cap - 1 && (r = read(p[0], out + n, cap - 1 - n)) > 0) n += r;
+    out[n] = 0;
+    close(p[0]);
+    waitpid(pid, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
+}
+
+static void do_check(void) { printf("ret=%d\n", gpu_turnip_check()); }
+static void do_install(void) { gpu_turnip_install(); }
+static void do_selftest(void) { gpu_selftest(); printf("继续\n"); }
+
+static void cdev(const char *path) {
+    unlink(path);
+    if (mknod(path, S_IFCHR | 0600, makedev(1, 3)) < 0) { perror(path); exit(2); }
+}
+
+static void test_run_limited(void) {
+    char out[64], *envp[] = {"A=b", NULL};
+    char *ok[] = {"/bin/sh", "-c", "echo hi $A; exit 3", NULL}, *sig[] = {"/bin/sh", "-c", "kill -9 $$", NULL};
+    char *slow[] = {"/bin/sh", "-c", "trap '' TERM INT; echo start; while :; do sleep 1; done", NULL};
+    char *flood[] = {"/bin/sh", "-c", "while :; do echo xxxxxxxxxxxxxxxxxxxxxxxx; done", NULL};
+    char *orphan[] = {"/bin/sh", "-c", "sleep 30 & echo bye", NULL}, *none[] = {"/no/such", NULL};
+    puts("== run_limited");
+    int st = run_limited(ok, envp, NULL, 5000, out, sizeof out);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 3 && !strcmp(out, "hi b\n"), "st=%#x out=%s", st, out);
+    st = run_limited(sig, envp, NULL, 5000, NULL, 0);
+    CHECK(st >= 0 && WIFSIGNALED(st) && WTERMSIG(st) == 9, "st=%#x", st);
+    long t = now_ms();
+    CHECK(run_limited(slow, envp, NULL, 300, out, sizeof out) == -2 && !strcmp(out, "start\n") && now_ms() - t < 3000, "到时间没杀掉：%s", out);
+    t = now_ms();
+    CHECK(run_limited(flood, envp, NULL, 300, out, sizeof out) == -2 && strlen(out) == sizeof out - 1 && now_ms() - t < 3000, "一直输出的没杀掉");
+    t = now_ms();
+    st = run_limited(orphan, envp, NULL, 5000, out, sizeof out);
+    CHECK(st == 0 && !strcmp(out, "bye\n") && now_ms() - t < 3000, "孤儿进程握着管道：st=%#x", st);
+    st = run_limited(none, envp, NULL, 5000, NULL, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 127, "st=%#x", st);
+    st = run_limited(ok, envp, "/no/such/root", 5000, NULL, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 127, "st=%#x", st);
+}
+
+// gpu_turnip_check / gpu_turnip_install / gpu_selftest：每一种不通都要说对代码并且「关机」，通的要把驱动、节点、规则都放好
+static void test_gpu(void) {
+    static char out[8192];
+    static const char DRV[] = GPU_DIR "/libvulkan_vm.so", HAL[] = NEWROOT "/vendor/lib64/hw/vulkan.ranchu.so", UE[] = NEWROOT "/vendor/etc/ueventd.rc";
+    test_run_limited();
+    puts("== GPU 直通");
+    mkdir(GPU_DIR, 0755); mkdir(DEV_DIR, 0755); mkdir(DEV_DIR "/dma_heap", 0755);
+    mkdir(NEWROOT "/dev", 0755); mkdir(NEWROOT "/vendor/lib64", 0755); mkdir(NEWROOT "/vendor/lib64/hw", 0755);
+    unlink(DRV); unlink(DEV_DIR "/kgsl-3d0"); unlink(DEV_DIR "/vmbuf"); unlink(GPU_DIR "/gpu-hello"); unlink("/mnt/gpu-fake");
+    unlink(CMDLINE_PATH);
+    // 没要直通：什么都不看
+    CHECK(gpu_run(do_check, out, sizeof out) == 0 && !strcmp(out, "ret=0\n"), "没要也动手了：%s", out);
+    put(CMDLINE_PATH, "vm.gpu=std");
+    CHECK(gpu_run(do_check, out, sizeof out) == 0 && !strcmp(out, "ret=0\n"), "%s", out);
+    put(CMDLINE_PATH, "a=1 vm.gpu=turnip b=2");
+#define FAILS(code) (gpu_run(do_check, out, sizeof out) == 77 && strstr(out, "vinit: VMGPU FAIL " code " ") && !strstr(out, "ret="))
+    CHECK(FAILS("nodriver"), "%s", out);
+    put(DRV, "turnip");
+    CHECK(FAILS("nokgsl"), "%s", out);
+    cdev(DEV_DIR "/kgsl-3d0");
+    CHECK(FAILS("novmbuf"), "%s", out);
+    cdev(DEV_DIR "/vmbuf");
+    put("/mnt/gpu-fake", "noprop");
+    CHECK(FAILS("getprop"), "%s", out);
+    put("/mnt/gpu-fake", "nochip");
+    CHECK(FAILS("getprop"), "%s", out);
+    put("/mnt/gpu-fake", "deaf");
+    CHECK(FAILS("vmbuf"), "%s", out);
+    put("/mnt/gpu-fake", "crash");
+    CHECK(FAILS("probe"), "%s", out);
+    unlink("/mnt/gpu-fake");
+    CHECK(!unlink(DEV_DIR "/kgsl-3d0") && !symlink("/no/such", DEV_DIR "/kgsl-3d0"), "造一个打不开的");
+    CHECK(FAILS("nokgsl"), "%s", out);
+    unlink(DEV_DIR "/kgsl-3d0");
+    CHECK(!mkdir(DEV_DIR "/kgsl-3d0", 0755) && FAILS("open") && strstr(out, "errno="), "%s", out);  // 目录不能读写打开
+    rmdir(DEV_DIR "/kgsl-3d0");
+    cdev(DEV_DIR "/kgsl-3d0");
+    CHECK(gpu_run(do_check, out, sizeof out) == 0 && strstr(out, "ret=1\n") && strstr(out, "chip=0x44050001"), "通的没过：%s", out);
+
+    // 装：缺目标要关机说清楚
+    unlink(HAL);
+    put(UE, "/dev/ion                  0664   system     system");
+    CHECK(gpu_run(do_install, out, sizeof out) == 77 && strstr(out, "VMGPU FAIL nohal "), "%s", out);
+    umount2(UE, MNT_DETACH);
+    CHECK(!rename(UE, NEWROOT "/vendor/etc/ue.away") && gpu_run(do_install, out, sizeof out) == 77 && strstr(out, "VMGPU FAIL install /vendor/etc/ueventd.rc"), "%s", out);
+    CHECK(!rename(NEWROOT "/vendor/etc/ue.away", UE), "放回去");
+    put(HAL, "ranchu");
+    cdev(DEV_DIR "/dma_heap/system");
+    unlink(NEWROOT "/dev/kgsl-3d0");
+    mode_t um = umask(022);
+    CHECK(gpu_run(do_install, out, sizeof out) == 0, "%s", out);
+    umask(um);
+    char *d = slurp_root("/vendor/lib64/hw/vulkan.ranchu.so"), *u = slurp_root("/vendor/etc/ueventd.rc");
+    CHECK(!strcmp(d, "turnip"), "驱动没盖上：%s", d);
+    CHECK(!strncmp(u, "/dev/ion", 8) && count(u, "\n/dev/kgsl-3d0             0666   system     graphics\n") == 1 && count(u, "/dev/vmbuf  ") == 1, "规则没接上：%s", u);
+    struct stat a, b, h;
+    CHECK(!stat(NEWROOT "/dev/kgsl-3d0", &a) && !stat(NEWROOT "/dev/vmbuf", &b) && !stat(NEWROOT "/dev/dma_heap/system", &h), "节点不在");
+    CHECK(S_ISCHR(a.st_mode) && (a.st_mode & 0777) == 0666 && (b.st_mode & 0777) == 0666 && (h.st_mode & 0777) == 0444 && a.st_rdev == makedev(1, 3), "节点的权限或编号不对");
+    free(d); free(u);
+    umount2(HAL, MNT_DETACH); umount2(UE, MNT_DETACH);
+    d = slurp_root("/vendor/lib64/hw/vulkan.ranchu.so");
+    CHECK(!strcmp(d, "ranchu"), "镜像本身被改了");
+    free(d);
+
+    // 自检：没要就不跑；1 接着开机；only 关机，每一处不成都说原因、照样走到关机，不会停住
+    put(CMDLINE_PATH, "vm.gpu=turnip");
+    CHECK(gpu_run(do_selftest, out, sizeof out) == 0 && !strcmp(out, "继续\n"), "%s", out);
+    put(CMDLINE_PATH, "vm.gpu.selftest=1");
+    CHECK(gpu_run(do_selftest, out, sizeof out) == 0 && strstr(out, "gpu-selftest exit 127") && strstr(out, "继续\n"), "%s", out);
+    put(CMDLINE_PATH, "vm.gpu.selftest=only vm.disks=system,vendor");
+    CHECK(gpu_run(do_selftest, out, sizeof out) == 77 && strstr(out, "gpu-hello 没带来") && strstr(out, "gpu-selftest 完，关机"), "%s", out);
+    put(GPU_DIR "/gpu-hello", "x");
+    unlink(DEV_DIR "/ubda");
+    CHECK(gpu_run(do_selftest, out, sizeof out) == 77 && strstr(out, "gpu-hello 没跑：打开 /mnt/gpu-dev/ubda") && strstr(out, "关机"), "%s", out);
+    static char junk[4097];
+    memset(junk, 'x', sizeof junk - 1);
+    put(DEV_DIR "/ubda", junk);
+    CHECK(gpu_run(do_selftest, out, sizeof out) == 77 && strstr(out, "不是 ext4、erofs 或 f2fs"), "%s", out);
+    memcpy(junk + 1080, "\x53\xef", 2);
+    put(DEV_DIR "/ubda", junk);
+    CHECK(gpu_run(do_selftest, out, sizeof out) == 77 && strstr(out, "gpu-hello 没跑：挂载 system 失败"), "%s", out);
+
+    // 计数文件：一行行带前缀打出来，空行不要；没有这个文件就不打
+    put("/mnt/gpu-proc", "gate=on\n\nopens=3\n");
+    fflush(stdout);
+    puts("（下面两行应当是 kgslpt: gate=on、kgslpt: opens=3）");
+    gpu_dump("/mnt/gpu-proc", "kgslpt");
+    gpu_dump("/mnt/no-such", "x");
+    unlink(CMDLINE_PATH);
+}
+
+// 改 hwc3（hwc_patch：刷新率六条、GPU 直通的栅栏七条）：假根里放镜像里真的 hwc3 和 hwc3.rc。认不出、缺东西都要原样不动、不留挂载点；
+// 打上以后只差要的那几条指令，权限、属主不变，能执行。反汇编由 vintf-test.sh 接着查
+static char *slurp_bin(const char *path, size_t *n) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { *n = 0; return NULL; }
+    char *b = malloc(1 << 20);
+    *n = fread(b, 1, 1 << 20, f);
+    fclose(f);
+    return b;
+}
+
+static int fps_mounts0;  // 前面几个测试留下的绑定
+static int fps_mounts(void) {  // 多了几个挂载点
+    FILE *f = fopen("/proc/self/mountinfo", "r");
+    char line[4096];
+    int n = 0;
+    while (f && fgets(line, sizeof line, f)) n++;
+    if (f) fclose(f);
+    return n - fps_mounts0;
+}
+
+static void put_bin(const char *path, const void *d, size_t n) {
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(d, 1, n, f) != n) { perror(path); exit(2); }
+    fclose(f);
+}
+
+static char hwc_out[600];
+static int hwc_go(int gpu) {  // 跑一次，把它说的话收进 hwc_out
+    fflush(stdout);
+    int keep = dup(1), f = open(NEWROOT "/hwc.out", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    dup2(f, 1);
+    int r = hwc_patch(gpu);
+    fflush(stdout);
+    dup2(keep, 1);
+    close(keep);
+    ssize_t k = pread(f, hwc_out, sizeof hwc_out - 1, 0);
+    hwc_out[k > 0 ? k : 0] = 0;
+    close(f);
+    unlink(NEWROOT "/hwc.out");
+    return r;
+}
+
+static void test_hwc(const char *outdir) {
+    printf("== 改 hwc3：刷新率、GPU 直通的栅栏（NEWROOT=%s）\n", NEWROOT);
+    static const char BIN[] = NEWROOT HWC_BIN, RC[] = NEWROOT HWC_RC;
+    static const struct { const char *in, *hex; } SHA[] = {
+        {"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+        {"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+        {"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"},
+    };
+    for (size_t i = 0; i < sizeof SHA / sizeof SHA[0]; i++) {
+        unsigned char h[32];
+        char hex[65];
+        sha256((const unsigned char *)SHA[i].in, strlen(SHA[i].in), h);
+        for (int k = 0; k < 32; k++) sprintf(hex + 2 * k, "%02x", h[k]);
+        CHECK(!strcmp(hex, SHA[i].hex), "SHA-256(%s) = %s", SHA[i].in, hex);
+    }
+    fps_mounts0 = fps_mounts();
+    size_t n, rn, m;
+    char *bin = slurp_bin(BIN, &n), *rc = slurp_bin(RC, &rn);
+    CHECK(n == HWC_SIZE && rn > 100, "镜像里的 hwc3 大小 %zu", n);
+    CHECK(chown(BIN, 0, 2000) == 0 && chmod(BIN, 0755) == 0, "chown");
+    mkdir(NEWROOT "/debug_ramdisk", 0755);
+#define CMD(s) put_bin(CMDLINE_PATH, s, strlen(s))
+#define SAME(what) do { \
+        char *b = slurp_bin(BIN, &m); CHECK(m == n && !memcmp(b, bin, n), "%s：hwc3 不该变", what); free(b); \
+        CHECK(fps_mounts() == 0 && access(NEWROOT "/debug_ramdisk/fps", F_OK) < 0, "%s：留下了东西", what); } while (0)
+    unlink(CMDLINE_PATH);
+    CHECK(hwc_go(0) == 0, "没有参数"); SAME("没有参数");
+    static const char *const OFF[] = {"vm.fps.modes=0", "vm.fps.modes", "vm.fps.modes=", "vm.fps.modes=11", "xvm.fps.modes=1"};
+    for (size_t i = 0; i < sizeof OFF / sizeof OFF[0]; i++) { CMD(OFF[i]); CHECK(hwc_go(0) == 0, "%s", OFF[i]); SAME(OFF[i]); }
+    CMD("a=1 vm.fps.modes=1 b=2\n");
+
+    // 不认识的文件：多一个字节、少一个字节、改一个字节、空文件、没有
+    char *bad = malloc(n + 1);
+    memcpy(bad, bin, n);
+    bad[n] = 0;
+    static const char *const BAD[] = {"多一个字节", "少一个字节", "改一个字节", "空文件"};
+    for (int i = 0; i < 4; i++) {
+        bad[n / 2] = bin[n / 2] ^ (i == 2);
+        size_t len = i == 0 ? n + 1 : i == 1 ? n - 1 : i == 2 ? n : 0;
+        put_bin(BIN, bad, len);
+        CHECK(hwc_go(0) == 0, "%s", BAD[i]);
+        char *b = slurp_bin(BIN, &m);
+        CHECK(m == len && !memcmp(b, bad, len) && fps_mounts() == 0, "%s：文件变了", BAD[i]);
+        free(b);
+        CHECK(count(hwc_out, "vinit: fps patch skipped (") == 1 && !strstr(hwc_out, "fence"), "%s", hwc_out);
+        CHECK(hwc_go(1) == 0 && count(hwc_out, "vinit: fps patch skipped (") == 1 && count(hwc_out, "vinit: hwc3 fence patch skipped (") == 1, "%s", hwc_out);
+    }
+    free(bad);
+    unlink(BIN);
+    CHECK(hwc_go(0) == 0 && access(BIN, F_OK) < 0, "没有 hwc3");
+    put_bin(BIN, bin, n);
+    CHECK(chown(BIN, 0, 2000) == 0 && chmod(BIN, 0755) == 0, "chown");
+
+    // rc 不是想的那样：没有、服务名不同、已经写了 seclabel
+    unlink(RC);
+    CHECK(hwc_go(0) == 0, "没有 rc"); SAME("没有 rc");
+    static const char *const RCS[] = {"service vendor.hwcomposer-4 " HWC_BIN "\n    user system\n",
+        "service vendor.hwcomposer-3 " HWC_BIN " --x\n", "# service vendor.hwcomposer-3 " HWC_BIN "\n",
+        "service vendor.hwcomposer-3 " HWC_BIN "\n    seclabel u:r:su:s0\n"};
+    for (size_t i = 0; i < sizeof RCS / sizeof RCS[0]; i++) { put_bin(RC, RCS[i], strlen(RCS[i])); CHECK(hwc_go(0) == 0, "rc：%s", RCS[i]); SAME(RCS[i]); }
+    put_bin(RC, rc, rn);
+    // 副本没处放
+    CHECK(rename(NEWROOT "/debug_ramdisk", NEWROOT "/debug_ramdisk.away") == 0, "rename");
+    CHECK(hwc_go(0) == 0, "没有 debug_ramdisk"); SAME("没有 debug_ramdisk");
+    CHECK(rename(NEWROOT "/debug_ramdisk.away", NEWROOT "/debug_ramdisk") == 0, "rename");
+
+    // 真的打，三种组合：只要刷新率、只要栅栏、都要。debug_ramdisk 照开机时的样子挂 noexec 的 tmpfs，完了要卸得掉（第二阶段 init 会卸）
+    for (int set = 1; set <= 3; set++) {
+        int fps = set & 1, gpu = set >> 1;
+        if (fps) CMD("a=1 vm.fps.modes=1 b=2\n");
+        else unlink(CMDLINE_PATH);
+        CHECK(mount("tmpfs", NEWROOT "/debug_ramdisk", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, NULL) == 0, "mount");
+        CHECK(hwc_go(gpu) == 1, "应当打上：%s", hwc_out);
+        CHECK(count(hwc_out, "vinit: fps patch ok\n") == fps && count(hwc_out, "vinit: hwc3 fence patch ok\n") == gpu && !strstr(hwc_out, "skipped"), "%s", hwc_out);
+        CHECK(umount2(NEWROOT "/debug_ramdisk", 0) == 0, "debug_ramdisk 卸不掉（errno %d）", errno);
+        char *b = slurp_bin(BIN, &m), *r2 = slurp_root(HWC_RC);
+        int words = 0;
+        for (size_t i = 0; m == n && i < n; i += 4) words += memcmp(b + i, bin + i, 4) != 0;
+        CHECK(m == n && words == 6 * fps + 7 * gpu, "应当差 %d 条指令，差了 %d", 6 * fps + 7 * gpu, words);
+        for (size_t i = 0; fps && i < sizeof HWC_FPS / sizeof HWC_FPS[0]; i++) CHECK(!memcmp(b + HWC_FPS[i].off, &HWC_FPS[i].to, 4), "%#x", HWC_FPS[i].off);
+        for (size_t i = 0; gpu && i < sizeof HWC_FENCE / sizeof HWC_FENCE[0]; i++) CHECK(!memcmp(b + HWC_FENCE[i].off, &HWC_FENCE[i].to, 4), "%#x", HWC_FENCE[i].off);
+        struct stat st;
+        struct statvfs vf;
+        CHECK(stat(BIN, &st) == 0 && (st.st_mode & 07777) == 0755 && st.st_uid == 0 && st.st_gid == 2000, "权限 %o %d:%d", st.st_mode, st.st_uid, st.st_gid);
+        CHECK(statvfs(BIN, &vf) == 0 && !(vf.f_flag & (ST_NOEXEC | ST_NOSUID)), "挂载点不能是 noexec / nosuid");
+        CHECK(stat(RC, &st) == 0 && (st.st_mode & 07777) == 0644, "rc 的权限 %o", st.st_mode);  // init 不读组和别人可写的 rc
+        CHECK(count(r2, "service vendor.hwcomposer-3 " HWC_BIN "\n    seclabel u:r:hal_graphics_composer_default:s0\n    class hal animation\n") == 1 &&
+              count(r2, "\non early-init\n    restorecon " HWC_BIN "\n") == 1 && count(r2, "service ") == 1 && strlen(r2) > rn, "rc：%s", r2);
+        save(outdir, set == 1 ? "hwc3.fps" : set == 2 ? "hwc3.fence" : "hwc3.both", b, m);
+        save(outdir, "hwc3.patched.rc", r2, strlen(r2));
+        // 已经打过的不再认识，也不会叠一层
+        int mounts = fps_mounts();
+        CHECK(mounts == 2, "挂载点 %d 个", mounts);
+        CHECK(hwc_go(gpu) == 0 && fps_mounts() == mounts, "重复打");
+        umount2(BIN, 0);
+        umount2(RC, 0);
+        unlink(CMDLINE_PATH);
+        SAME("卸掉以后");
+        free(b); free(r2);
+    }
+    free(bin); free(rc);
+#undef CMD
+#undef SAME
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--gpu-probe")) return gpu_probe();
     if (argc != 3 && argc != 4) { fprintf(stderr, "用法：%s <输入目录> <输出目录> [假 NEWROOT]\n", argv[0]); return 2; }
     test_manifest(argv[1], argv[2]);
     test_matrix(argv[1], argv[2]);
-    if (argc == 4) { test_glue(); test_usb(argv[2]); test_camera(argv[2]); test_bpf_skip(); test_extractor_policy(); }
+    if (argc == 4) { test_glue(); test_usb(argv[2]); test_camera(argv[2]); test_bpf_skip(); test_extractor_policy(); test_gpu(); test_hwc(argv[2]); }
     printf(fails ? "\n失败 %d 项\n" : "\n全部通过\n", fails);
     return fails ? 1 : 0;
 }

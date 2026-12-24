@@ -1,0 +1,663 @@
+Subject: [PATCH] um: kgslpt: sync fences of the host as fences of the guest
+
+A sync file of the host's GPU driver becomes a sync file of the guest's, with
+a dma_fence that has the host's fd, so that poll, merge and whoever takes one
+work as they always do. All host fds are in one epoll fd, one interrupt; each
+is added when somebody wants to know, for one event, which has a number that is
+never used again and no reference. Without the epoll fd, or if the host has no
+more watches, the fences are polled.
+
+The other way round the host fds in a guest sync file are merged on the host.
+Fences that the host does not know are waited for here, interruptibly.
+
+At most 8192: each is an fd of the App's.
+
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+index bd8527c80..41f43002a 100644
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -48,12 +48,13 @@ obj-$(CONFIG_UML_PCI_OVER_VFIO) += vfio_uml.o
+ obj-$(CONFIG_UML_GOLDFISH_PIPE) += goldfish_pipe_kern.o goldfish_pipe_user.o
+ obj-$(CONFIG_UML_VMSND) += vmsnd_kern.o vmsnd_user.o
+ obj-$(CONFIG_UML_KGSLPT) += kgslpt_kern.o kgslpt_marshal.o kgslpt_rules.o
++obj-$(CONFIG_UML_KGSLPT) += kgslpt_fence.o kgslpt_fence_user.o
+ obj-$(CONFIG_UML_KGSLPT) += hostfd_kern.o hostfd_user.o vmbuf_kern.o vmbuf_user.o dmaheap_kern.o
+ obj-$(CONFIG_UML_KGSLPT_SELFTEST) += kgslpt_test.o
+ 
+ # pcap_user.o must be added explicitly.
+ USER_OBJS := fd.o null.o pty.o tty.o xterm.o vector_user.o goldfish_pipe_user.o vmsnd_user.o \
+-	hostfd_user.o vmbuf_user.o
++	hostfd_user.o vmbuf_user.o kgslpt_fence_user.o
+ CFLAGS_null.o = -DDEV_NULL=$(DEV_NULL_PATH)
+ 
+ CFLAGS_xterm.o += '-DCONFIG_XTERM_CHAN_DEFAULT_EMULATOR="$(CONFIG_XTERM_CHAN_DEFAULT_EMULATOR)"'
+diff --git a/arch/um/drivers/kgslpt_fence.c b/arch/um/drivers/kgslpt_fence.c
+new file mode 100644
+index 000000000..16f4be4fb
+--- /dev/null
++++ b/arch/um/drivers/kgslpt_fence.c
+@@ -0,0 +1,396 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Sync fences of the host's GPU driver as fences of the guest
++ * (android/docs/gpu-turnip.md, section 3.3).
++ *
++ * The host's kgsl gives a sync file for a time stamp. The guest gets a sync
++ * file of its own kernel, so poll(), SYNC_IOC_MERGE, SYNC_IOC_FILE_INFO and
++ * whoever takes such a file in the guest work as they always do, and in it is
++ * a dma_fence that has the host's fd. The other way round, a submission that
++ * is to wait for a guest sync file gets the host fds that are in it, so that
++ * the GPU waits, not the guest; only fences that the host does not know
++ * (goldfish_sync, sw_sync) are waited for here first.
++ *
++ * Who says that a fence is done: all host fds are in one host epoll fd, which
++ * is one interrupt. They are added when someone wants to know
++ * (enable_signaling), for one event each. That event has a number, not a
++ * pointer, and the number is never used again: a fence may be gone by the time
++ * its event is looked at. Nothing in that holds a reference, so a fence that
++ * never signals (its process was killed with work queued) lives as long as
++ * somebody has it, no longer.
++ *
++ * enable_signaling() is called with the fence's lock held and interrupts off,
++ * release() maybe in an interrupt. What they do on the host, epoll_ctl(),
++ * poll() without a wait and close() of a sync file, waits for nothing: a
++ * system call of a few hundred nanoseconds, as arch/um/kernel/irq.c makes
++ * under its own lock. A work item instead would add a scheduling delay to each
++ * fence, which is what a frame has to spare least.
++ *
++ * The host fd is closed with the fence and not when it signals: kgslpt_fence_get()
++ * may just be giving it to the host, and the number could be another file by
++ * then.
++ *
++ * Not passed on: an error in the host's fence (kgsl sets none), and the time it
++ * signalled at. The guest's fence has the time that the guest heard of it.
++ */
++#include <linux/atomic.h>
++#include <linux/dma-fence.h>
++#include <linux/dma-fence-unwrap.h>
++#include <linux/err.h>
++#include <linux/fcntl.h>
++#include <linux/file.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/printk.h>
++#include <linux/rcupdate.h>
++#include <linux/sched.h>
++#include <linux/sched/signal.h>
++#include <linux/slab.h>
++#include <linux/sync_file.h>
++#include <linux/workqueue.h>
++#include <linux/xarray.h>
++#include <uapi/linux/sync_file.h>
++#include <asm/hostdev.h>
++#include <irq_kern.h>
++#include <irq_user.h>
++#include <os.h>
++#include "kgslpt_fence.h"
++#include "kgslpt_fence_user.h"
++
++/* each is a host fd: see HOSTFD_MAX in hostfd_kern.c */
++#define KGSLPT_MAX_FENCES	8192
++/* how often to look at fences that epoll does not have */
++#define KGSLPT_SLOW_POLL	msecs_to_jiffies(8)
++
++struct kgslpt_fence {
++	struct dma_fence base;		/* first: dma_fence_free() frees it all */
++	int host_fd;
++	bool armed;			/* in the epoll fd; base's lock */
++	unsigned long id;
++	u64 pollbuf[KGSLPT_EP_BUF / 8];	/* for host system calls, which may not see a stack */
++	u64 epbuf[KGSLPT_EP_BUF / 8];
++};
++
++struct kgslpt_fence_stats kgslpt_fence_stats;
++
++/* every fence, by id. XA_MARK_0: not in the epoll fd */
++static DEFINE_XARRAY_FLAGS(kgslpt_fences, XA_FLAGS_LOCK_IRQ);
++#define KGSLPT_SLOW	XA_MARK_0
++static atomic_long_t kgslpt_fence_id;
++static int kgslpt_ep = -1;
++
++static void kgslpt_slow_work(struct work_struct *work);
++static DECLARE_DELAYED_WORK(kgslpt_slow, kgslpt_slow_work);
++
++static const struct dma_fence_ops kgslpt_fence_ops;
++
++static struct kgslpt_fence *to_kgslpt(struct dma_fence *f)
++{
++	return container_of(f, struct kgslpt_fence, base);
++}
++
++static const char *kgslpt_fence_driver(struct dma_fence *f)
++{
++	return "kgslpt";
++}
++
++static const char *kgslpt_fence_timeline(struct dma_fence *f)
++{
++	return "host-gpu";
++}
++
++/* the fence's lock may be held or not */
++static bool kgslpt_fence_signaled(struct dma_fence *f)
++{
++	struct kgslpt_fence *kf = to_kgslpt(f);
++
++	return kgslpt_fd_ready(kf->host_fd, kf->pollbuf);
++}
++
++/* the fence's lock is held, interrupts are off. false: it is done */
++static bool kgslpt_fence_enable(struct dma_fence *f)
++{
++	struct kgslpt_fence *kf = to_kgslpt(f);
++	unsigned long flags;
++
++	if (kgslpt_fd_ready(kf->host_fd, kf->pollbuf))
++		return false;
++	/* if it is done by now, the event comes at once */
++	if (kgslpt_ep >= 0 && !kgslpt_ep_add(kgslpt_ep, kf->host_fd, kf->id, kf->epbuf)) {
++		kf->armed = true;
++		return true;
++	}
++	/*
++	 * The host is out of memory or at its limit of watches, or there is no
++	 * epoll fd. To say "done" would let someone at a buffer that the GPU
++	 * is still writing, so look at the fence now and then.
++	 */
++	atomic_long_inc(&kgslpt_fence_stats.slow);
++	xa_lock_irqsave(&kgslpt_fences, flags);
++	__xa_set_mark(&kgslpt_fences, kf->id, KGSLPT_SLOW);
++	xa_unlock_irqrestore(&kgslpt_fences, flags);
++	schedule_delayed_work(&kgslpt_slow, KGSLPT_SLOW_POLL);
++	return true;
++}
++
++/* the last reference is gone, in any context: nobody finds it by its id any more */
++static void kgslpt_fence_release(struct dma_fence *f)
++{
++	struct kgslpt_fence *kf = to_kgslpt(f);
++	unsigned long flags;
++
++	xa_lock_irqsave(&kgslpt_fences, flags);
++	__xa_erase(&kgslpt_fences, kf->id);
++	xa_unlock_irqrestore(&kgslpt_fences, flags);
++	/* close() alone does not do it while a host call in flight has the file */
++	if (kf->armed)
++		kgslpt_ep_del(kgslpt_ep, kf->host_fd);
++	os_close_file(kf->host_fd);
++	atomic_dec(&kgslpt_fence_stats.live);
++	dma_fence_free(f);		/* after a grace period, see kgslpt_fence_find() */
++}
++
++static const struct dma_fence_ops kgslpt_fence_ops = {
++	.get_driver_name = kgslpt_fence_driver,
++	.get_timeline_name = kgslpt_fence_timeline,
++	.enable_signaling = kgslpt_fence_enable,
++	.signaled = kgslpt_fence_signaled,
++	/* with a release(), ->ops stays after the fence has signalled: is_ours() */
++	.release = kgslpt_fence_release,
++};
++
++static bool is_ours(struct dma_fence *f)
++{
++	return rcu_access_pointer(f->ops) == &kgslpt_fence_ops;
++}
++
++/* the fence with a reference, or NULL if it is gone, or about to go */
++static struct dma_fence *kgslpt_fence_find(unsigned long id)
++{
++	struct kgslpt_fence *kf;
++	struct dma_fence *f = NULL;
++
++	rcu_read_lock();
++	kf = xa_load(&kgslpt_fences, id);
++	if (kf)
++		f = dma_fence_get_rcu(&kf->base);
++	rcu_read_unlock();
++	return f;
++}
++
++static irqreturn_t kgslpt_fence_irq(int irq, void *dev)
++{
++	static unsigned long long ids[KGSLPT_EP_MAX];	/* one CPU at a time is in here */
++	struct dma_fence *f;
++	int i, n;
++
++	atomic_long_inc(&kgslpt_fence_stats.irqs);
++	/* to the end: the interrupt is for a change, not for what is still there */
++	while ((n = kgslpt_ep_take(kgslpt_ep, ids)) > 0) {
++		for (i = 0; i < n; i++) {
++			f = kgslpt_fence_find(ids[i]);
++			if (!f)
++				continue;
++			dma_fence_signal(f);
++			atomic_long_inc(&kgslpt_fence_stats.signaled);
++			dma_fence_put(f);
++		}
++	}
++	return IRQ_HANDLED;
++}
++
++static void kgslpt_slow_work(struct work_struct *work)
++{
++	struct kgslpt_fence *kf;
++	unsigned long id, flags;
++	bool more = false;
++
++	rcu_read_lock();
++	xa_for_each_marked(&kgslpt_fences, id, kf, KGSLPT_SLOW) {
++		struct dma_fence *f = dma_fence_get_rcu(&kf->base);
++
++		if (!f)
++			continue;
++		rcu_read_unlock();
++		if (dma_fence_is_signaled(f)) {
++			xa_lock_irqsave(&kgslpt_fences, flags);
++			__xa_clear_mark(&kgslpt_fences, id, KGSLPT_SLOW);
++			xa_unlock_irqrestore(&kgslpt_fences, flags);
++		} else {
++			more = true;
++		}
++		dma_fence_put(f);
++		cond_resched();
++		rcu_read_lock();
++	}
++	rcu_read_unlock();
++	if (more)
++		schedule_delayed_work(&kgslpt_slow, KGSLPT_SLOW_POLL);
++}
++
++struct dma_fence *kgslpt_fence_create(int host_fd)
++{
++	struct kgslpt_fence *kf;
++	int err = -ENFILE;
++
++	if (atomic_inc_return(&kgslpt_fence_stats.live) > KGSLPT_MAX_FENCES)
++		goto fail;
++	err = -ENOMEM;
++	kf = kzalloc_obj(*kf);
++	if (!kf)
++		goto fail;
++	kf->host_fd = host_fd;
++	kf->id = atomic_long_inc_return(&kgslpt_fence_id);
++	/* each on a time line of its own: what is known of their order, the host's merge knows */
++	dma_fence_init(&kf->base, &kgslpt_fence_ops, NULL, dma_fence_context_alloc(1), 1);
++	err = xa_err(xa_store_irq(&kgslpt_fences, kf->id, kf, GFP_KERNEL));
++	if (err) {
++		atomic_long_inc(&kgslpt_fence_stats.refused);
++		dma_fence_put(&kf->base);	/* closes host_fd */
++		return ERR_PTR(err);
++	}
++	atomic_long_inc(&kgslpt_fence_stats.made);
++	return &kf->base;
++fail:
++	os_close_file(host_fd);
++	atomic_dec(&kgslpt_fence_stats.live);
++	atomic_long_inc(&kgslpt_fence_stats.refused);
++	return ERR_PTR(err);
++}
++
++int kgslpt_fence_reserve(int host_fd, struct hostfd_res *res)
++{
++	struct dma_fence *f = kgslpt_fence_create(host_fd);
++	struct sync_file *sf;
++
++	if (IS_ERR(f))
++		return PTR_ERR(f);
++	sf = sync_file_create(f);
++	dma_fence_put(f);
++	if (!sf)
++		return -ENOMEM;
++	/* kgsl's own is without O_CLOEXEC, which nobody needs and an exec() would leak */
++	res->fd = get_unused_fd_flags(O_CLOEXEC);
++	if (res->fd < 0) {
++		fput(sf->file);
++		return res->fd;
++	}
++	res->file = sf->file;
++	return 0;
++}
++
++/* a new host sync file for both, or -errno */
++static int kgslpt_merge(int a, int b)
++{
++	struct sync_merge_data *d = kzalloc_obj(*d);	/* the host reads it: not on the stack */
++	int ret;
++
++	if (!d)
++		return -ENOMEM;
++	strscpy(d->name, "kgslpt");
++	d->fd2 = b;
++	ret = os_ioctl_generic(a, SYNC_IOC_MERGE, (unsigned long)d);
++	if (ret >= 0)
++		ret = d->fence;
++	kfree(d);
++	return ret;
++}
++
++int kgslpt_fence_get(int fd, int *host_fd, struct kgslpt_tok *tok)
++{
++	struct dma_fence *all = sync_file_get_fence(fd), *f;
++	struct dma_fence_unwrap iter;
++	int err = 0, n;
++
++	tok->file = NULL;
++	tok->fence = NULL;
++	tok->merged = -1;
++	*host_fd = -1;
++	if (!all)
++		return -EINVAL;
++
++	/* the others first: while they last, ours may get done as well */
++	dma_fence_unwrap_for_each(f, &iter, all) {
++		if (is_ours(f) || dma_fence_is_signaled(f))
++			continue;
++		atomic_long_inc(&kgslpt_fence_stats.foreign);
++		err = dma_fence_wait(f, true);
++		if (err)
++			goto stop;
++	}
++	dma_fence_unwrap_for_each(f, &iter, all) {
++		if (!is_ours(f) || dma_fence_is_signaled(f))
++			continue;
++		if (*host_fd < 0) {
++			/* f itself: a chain lets go of its links as they signal */
++			tok->fence = dma_fence_get(f);
++			*host_fd = to_kgslpt(f)->host_fd;
++			continue;
++		}
++		n = kgslpt_merge(*host_fd, to_kgslpt(f)->host_fd);
++		if (n < 0) {
++			/* no fd or no memory left on the host: then this one here */
++			err = dma_fence_wait(f, true);
++			if (err)
++				goto stop;
++			continue;
++		}
++		atomic_long_inc(&kgslpt_fence_stats.merges);
++		kgslpt_fence_put(tok);
++		tok->merged = n;
++		*host_fd = n;
++	}
++	dma_fence_put(all);
++	return 0;
++stop:
++	dma_fence_put(iter.chain);	/* what the iterator holds until its end */
++	kgslpt_fence_put(tok);
++	*host_fd = -1;
++	dma_fence_put(all);
++	return err;
++}
++
++void kgslpt_fence_put(struct kgslpt_tok *tok)
++{
++	dma_fence_put(tok->fence);
++	tok->fence = NULL;
++	if (tok->merged >= 0)
++		os_close_file(tok->merged);
++	tok->merged = -1;
++}
++
++/*
++ * An epoll fd cannot send SIGIO, so it needs the helper thread that watches
++ * such fds (sigio.c). It is started here, in the kernel's own process.
++ */
++static int __init kgslpt_fence_init(void)
++{
++	int err, fd, irq;
++
++	if (!um_devwin_end)
++		return 0;		/* no kgslpt=1 */
++	fd = kgslpt_ep_create();
++	if (fd < 0) {
++		err = fd;
++		goto fail;
++	}
++	sigio_broken();
++	kgslpt_ep = fd;
++	irq = um_request_irq(UM_IRQ_ALLOC, fd, IRQ_READ, kgslpt_fence_irq, 0, "kgslpt-fence",
++			     &kgslpt_ep);
++	if (irq < 0) {
++		err = irq;
++		goto fail_close;
++	}
++	err = add_sigio_fd(fd);
++	if (!err)
++		return 0;
++	um_free_irq(irq, &kgslpt_ep);
++fail_close:
++	kgslpt_ep = -1;			/* there is no fence yet that could be in it */
++	os_close_file(fd);
++fail:
++	pr_err("kgslpt: no interrupt for the host's fences: %d; they are polled\n", err);
++	return 0;
++}
++device_initcall(kgslpt_fence_init);
+diff --git a/arch/um/drivers/kgslpt_fence.h b/arch/um/drivers/kgslpt_fence.h
+new file mode 100644
+index 000000000..ad7178270
+--- /dev/null
++++ b/arch/um/drivers/kgslpt_fence.h
+@@ -0,0 +1,124 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * kgsl passthrough, what /dev/kgsl-3d0 (kgslpt_kern.c) needs besides the
++ * engine: sync fences of the host as fences of the guest (kgslpt_fence.c),
++ * the wait for a time stamp (kgslpt_wait.c), and who holds how much of the
++ * phone's GPU memory (kgslpt_mem.c). android/docs/gpu-turnip.md, 3.3 and 3.8.
++ */
++#ifndef KGSLPT_FENCE_H
++#define KGSLPT_FENCE_H
++
++#include <linux/atomic.h>
++#include <linux/dma-fence.h>
++#include <linux/list.h>
++#include <linux/mutex.h>
++#include <linux/rbtree.h>
++#include <linux/spinlock.h>
++#include <linux/types.h>
++#include "hostfd.h"
++#include "kgslpt_uapi.h"
++
++/* ---- kgslpt_fence.c ---- */
++
++struct kgslpt_fence_stats {
++	atomic_t live;			/* host sync fds in use */
++	atomic_long_t made, refused;	/* refused: at the limit, or no memory */
++	atomic_long_t irqs, signaled;	/* interrupts, and fences they ended */
++	atomic_long_t slow;		/* fences the host's epoll did not take: polled */
++	atomic_long_t merges;		/* for a sync point with several of our fences */
++	atomic_long_t foreign;		/* sync points' fences that are not the GPU's, waited for here */
++};
++extern struct kgslpt_fence_stats kgslpt_fence_stats;
++
++/* a new fence for @host_fd, which is its own from here on, also on failure: then ERR_PTR() */
++struct dma_fence *kgslpt_fence_create(int host_fd);
++
++/* the same, as a sync file; what must follow is as for hostfd_reserve() */
++int kgslpt_fence_reserve(int host_fd, struct hostfd_res *res);
++
++/* what the host has been given for one fd of the guest, until the host call is over */
++struct kgslpt_tok {
++	struct file *file;		/* a dma-buf */
++	struct dma_fence *fence;	/* whose host fd it is, or */
++	int merged;			/* the host's merge of several, -1: none */
++};
++
++/*
++ * The host fd that is ready when all of the guest's sync file @fd is, once
++ * the host call made with it is over: kgslpt_fence_put() what is in @tok.
++ * *host_fd == -1: there is nothing to wait for (any more), and nothing to put.
++ * Sleeps. 0, -EINVAL (not a sync file) or -ERESTARTSYS.
++ */
++int kgslpt_fence_get(int fd, int *host_fd, struct kgslpt_tok *tok);
++void kgslpt_fence_put(struct kgslpt_tok *tok);
++
++/* ---- kgslpt_wait.c ---- */
++
++struct kgslpt_wait_stats {
++	atomic_long_t n;
++	atomic_long_t done;		/* there was nothing to wait for */
++	atomic_long_t spun;		/* over within the first few microseconds */
++	atomic_long_t slept;		/* a fence was waited for */
++	atomic_long_t polled;		/* no fence to be had: looked now and then */
++	atomic_long_t timeouts, intr;
++};
++extern struct kgslpt_wait_stats kgslpt_wait_stats;
++
++/* IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID: what the host's kgsl would say, but no CPU is held */
++long kgslpt_wait(int host_fd, const struct kgslpt_waittimestamp_ctxtid *w);
++
++/* ---- kgslpt_mem.c ---- */
++
++#define KGSLPT_MAX_OPEN		256	/* files of all guest processes */
++#define KGSLPT_MAX_OPEN_PROC	16	/* ... of one */
++#define KGSLPT_MAX_OBJS_PROC	16384	/* GPU memory objects of one */
++
++/*
++ * The GPU memory objects of one guest process. The host's kgsl has them by
++ * process as well, whichever open file made them, and frees what is left when
++ * the last one of the process is closed.
++ */
++struct kgslpt_proc {
++	struct list_head node;
++	struct pid *tgid;		/* a reference: the number alone may come back */
++	pid_t guest_tgid;
++	int hostpid;
++	unsigned int users;		/* files, those being opened included; kgslpt_proc_lock */
++	struct mutex open_lock;		/* open() and close() on the host, and nopen */
++	unsigned int nopen;
++	spinlock_t lock;		/* the rest */
++	struct rb_root objs;
++	struct list_head spare;		/* objects reserved, not made yet */
++	unsigned int nobj;		/* both */
++	unsigned int nimport;		/* of them, somebody else's memory: only the finished ones */
++	u64 bytes;			/* also of those that are freed, but mapped somewhere */
++};
++
++/* that of current, with one more file; ERR_PTR(-EMFILE) at a limit */
++struct kgslpt_proc *kgslpt_proc_get(int hostpid);
++void kgslpt_proc_put(struct kgslpt_proc *p);
++/* the host has nothing of the process any more: p->open_lock is held */
++void kgslpt_mem_drop_all(struct kgslpt_proc *p);
++
++/*
++ * An object of @size bytes, 0 for one that is imported: a place for it before
++ * the host makes it (0, -ENOMEM), then its number, or that it came to nothing.
++ */
++int kgslpt_mem_reserve(struct kgslpt_proc *p, u64 size);
++/* c: whose charge an imported one shares, or NULL; it is the object's from here on */
++void kgslpt_mem_commit(struct kgslpt_proc *p, u32 id, u64 size, struct gpu_charge *c);
++void kgslpt_mem_cancel(struct kgslpt_proc *p, u64 size);
++void kgslpt_mem_free(struct kgslpt_proc *p, u32 id);
++/* a mapping of the object, NULL if there is none of the number: it takes its memory until the unpin */
++struct kgslpt_obj;
++struct kgslpt_obj *kgslpt_mem_pin(struct kgslpt_proc *p, u32 id);
++void kgslpt_mem_unpin(struct kgslpt_proc *p, struct kgslpt_obj *o);
++
++struct kgslpt_mem_totals {
++	unsigned int procs, users, objs, imports;
++	u64 bytes;
++	unsigned long imported;		/* imports ever */
++};
++void kgslpt_mem_get_totals(struct kgslpt_mem_totals *t);
++
++#endif
+diff --git a/arch/um/drivers/kgslpt_fence_user.c b/arch/um/drivers/kgslpt_fence_user.c
+new file mode 100644
+index 000000000..c812c3283
+--- /dev/null
++++ b/arch/um/drivers/kgslpt_fence_user.c
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Host side of kgslpt_fence.c: an epoll fd that says which sync fds of the
++ * host are done. The epoll fd is one interrupt of the kernel.
++ */
++#include <errno.h>
++#include <poll.h>
++#include <sys/epoll.h>
++#include "kgslpt_fence_user.h"
++
++_Static_assert(sizeof(struct epoll_event) <= KGSLPT_EP_BUF, "buf");
++_Static_assert(sizeof(struct pollfd) <= KGSLPT_EP_BUF, "buf");
++
++int kgslpt_ep_create(void)
++{
++	int fd = epoll_create1(EPOLL_CLOEXEC);
++
++	return fd < 0 ? -errno : fd;
++}
++
++int kgslpt_ep_add(int ep, int fd, unsigned long long data, void *buf)
++{
++	struct epoll_event *ev = buf;
++
++	ev->events = EPOLLIN | EPOLLONESHOT;	/* and EPOLLERR, EPOLLHUP */
++	ev->data.u64 = data;
++	return epoll_ctl(ep, EPOLL_CTL_ADD, fd, ev) ? -errno : 0;
++}
++
++void kgslpt_ep_del(int ep, int fd)
++{
++	epoll_ctl(ep, EPOLL_CTL_DEL, fd, 0);
++}
++
++int kgslpt_ep_take(int ep, unsigned long long *data)
++{
++	static struct epoll_event evs[KGSLPT_EP_MAX];
++	int i, n;
++
++	do {
++		n = epoll_wait(ep, evs, KGSLPT_EP_MAX, 0);
++	} while (n < 0 && errno == EINTR);
++	if (n < 0)
++		return -errno;
++	for (i = 0; i < n; i++)
++		data[i] = evs[i].data.u64;
++	return n;
++}
++
++int kgslpt_fd_ready(int fd, void *buf)
++{
++	struct pollfd *p = buf;
++	int n;
++
++	/* several may ask for one fence at the same time: they write the same here */
++	p->fd = fd;
++	p->events = POLLIN;
++	do {
++		n = poll(p, 1, 0);
++	} while (n < 0 && errno == EINTR);
++	/* the count, not p->revents, which someone else's call may have cleared */
++	return n > 0;
++}
+diff --git a/arch/um/drivers/kgslpt_fence_user.h b/arch/um/drivers/kgslpt_fence_user.h
+new file mode 100644
+index 000000000..b75dbdc03
+--- /dev/null
++++ b/arch/um/drivers/kgslpt_fence_user.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * The host side of kgslpt_fence.c (kgslpt_fence_user.c), for both: no #include.
++ *
++ * The buffers of 16 bytes and the numbers must be memory that every host
++ * process maps: not on a stack. Nothing here sleeps.
++ */
++#ifndef KGSLPT_FENCE_USER_H
++#define KGSLPT_FENCE_USER_H
++
++#define KGSLPT_EP_BUF	16
++
++int kgslpt_ep_create(void);
++/* once, when fd is ready, @ep has @data; 0 or -errno */
++int kgslpt_ep_add(int ep, int fd, unsigned long long data, void *buf);
++void kgslpt_ep_del(int ep, int fd);
++/* the data of at most KGSLPT_EP_MAX that are ready: how many, or -errno. One caller at a time. */
++#define KGSLPT_EP_MAX	64
++int kgslpt_ep_take(int ep, unsigned long long *data);
++/* is a sync fd ready (or is it no longer one)? */
++int kgslpt_fd_ready(int fd, void *buf);
++
++#endif

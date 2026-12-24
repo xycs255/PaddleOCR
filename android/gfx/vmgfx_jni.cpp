@@ -1,5 +1,6 @@
 // App 里调 vmgfx 的 JNI 接口（com.xycs.vmbench.VmGfx）。
 #include <android/native_window_jni.h>
+#include <errno.h>
 #include <jni.h>
 #include <stdint.h>
 #include <string.h>
@@ -41,6 +42,20 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_xycs_vmbench_VmGfx_setRecordSurfaceN
 
 extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_capsNative(JNIEnv*, jclass) { return vmgfx_caps(); }
 
+extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_nativeSetDisplayModes(JNIEnv* env, jclass, jint width,
+                                                                                    jint height, jintArray fps,
+                                                                                    jboolean now) {
+    jint list[17];
+    jsize n = fps ? env->GetArrayLength(fps) : 0;
+    if (n < 1 || n > 16) return -EINVAL;
+    env->GetIntArrayRegion(fps, 0, n, list);
+    return vmgfx_set_display_modes(width, height, list, n, now ? 1 : 0);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_xycs_vmbench_VmGfx_nativeSetVsync(JNIEnv*, jclass, jint hz) {
+    vmgfx_set_vsync(hz);
+}
+
 // events：每个事件 3 个 int（type, code, value）
 extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_inputNative(JNIEnv* env, jclass, jintArray events,
                                                                          jint count) {
@@ -53,6 +68,26 @@ extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_inputNative(JNIEnv
     for (int i = 0; i < count; i++) buf[i] = {(uint16_t)e[i * 3], (uint16_t)e[i * 3 + 1], e[i * 3 + 2]};
     env->ReleaseIntArrayElements(events, e, JNI_ABORT);
     return vmgfx_input(buf, count);
+}
+
+// 缓冲服务（/dev/vmbuf 的宿主一端），见 vmgfx.h
+extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_nativeVmbufListen(JNIEnv* env, jclass, jstring path) {
+    if (!path) return -EINVAL;
+    const char* p = env->GetStringUTFChars(path, nullptr);
+    if (!p) return -ENOMEM;
+    int r = vmgfx_vmbuf_listen(p);
+    env->ReleaseStringUTFChars(path, p);
+    return r;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_xycs_vmbench_VmGfx_nativeVmbufStop(JNIEnv*, jclass) { vmgfx_vmbuf_stop(); }
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_xycs_vmbench_VmGfx_nativeVmbufStats(JNIEnv* env, jclass) {
+    // 最长约 1 KB（计数各 20 位、自检和退回原因各几项），放得下，不会截断在半个汉字上
+    char buf[4096];
+    buf[0] = 0;
+    vmgfx_vmbuf_stats(buf, sizeof(buf));
+    return env->NewStringUTF(buf);
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_xycs_vmbench_VmGfx_statsNative(JNIEnv* env, jclass) {

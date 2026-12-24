@@ -1,0 +1,497 @@
+package com.xycs.vmbench;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * GPU 直通测试：一次点击，两步。先在手机上直接跑 gpu-hello（驱动本身能不能用这块 GPU），再开一次只跑自检就关的同址虚拟机
+ * （kgslpt-selftest 测转发，gpu-hello 在虚拟机里再画一遍）。两步用的是同一个程序、同一个驱动，对着看就知道问题出在驱动还是转发。
+ *
+ * <p>和 {@link CohostCheck} 一样：单独起进程，不走正式开机，不碰这台的 /data，不写 last.log，不动任何设置。**通过也不会自动打开直通**，
+ * 虚拟机里打印的字只当参考。这里只有流程、读输出、判定和存盘，不依赖 Android；单测里换成假的 {@link Host}。
+ */
+final class GpuCheck {
+  static final String TITLE = "GPU 直通测试", FILE = "gpucheck.txt";
+  /** 没过时接下来怎么办：提示、通知、结果页、打开直通的确认框里都用它 */
+  static final String DONT = "先别打开「" + GpuPass.TITLE + "」";
+  static final int OK = 0, FAIL = 1, TIMEOUT = 2, SKIP = 3;
+  static final String[] MARK = CohostCheck.MARK;
+  static final int PHONE = 0, VM = 1;
+  static final String[] NAME = {"手机上", "虚拟机里"};
+  /** 摘要里最多这么多字 */
+  static final int BUDGET = 5000, MIN_BUDGET = 1200;
+  private static final int MAX_LINES = 160, MAX_LAST = 8;
+
+  /** 手机上那步 / 虚拟机那步最多这么久；虚拟机说测完以后再等这么久就停掉它。虚拟机里两个程序自己各有 60、120 秒的限制（vinit.c） */
+  static final long PHONE_MS = 120_000, VM_MS = 5 * 60_000L, OFF_MS = 20_000;
+
+  // ---------------------------------------------------------------- 一步的结果
+
+  static final class Part {
+    int state = SKIP;
+    String why = "";
+    long ms;
+    /** 测试程序和内核说的、值得留下的行（清洗过） */
+    final List<String> lines = new ArrayList<>();
+  }
+
+  private static final Pattern STEP = Pattern.compile("^(GPU|G2) (\\S+) (PASS|FAIL|SKIP)(?: (.*))?$");
+  private static final Pattern DONE = Pattern.compile("^(GPU|G2) done pass=(\\d+) fail=(\\d+) skip=(\\d+)");
+  private static final Pattern KEEP = Pattern.compile("^(?:vinit: (?:gpu|VMGPU|kgslpt: |没有 /dev/dma_heap)|kgslpt|vmbuf|cohost: policy|WARNING: |CANNOT LINK|linker64?: |Unknown kernel command line)");
+
+  /** 一个测试程序说的话：几项过、第一项没过的是谁 */
+  private static final class Prog {
+    int pass, fail, skip;
+    boolean done;
+    String first;
+
+    void add(String step, String st, String rest) {
+      if (st.equals("PASS")) pass++;
+      else if (st.equals("SKIP")) skip++;
+      else {
+        fail++;
+        if (first == null) first = step + (rest == null || rest.isEmpty() ? "" : "（" + rest + "）");
+      }
+    }
+
+    /** 结论里的一句；没问题返回 null */
+    String problem(String name) {
+      if (pass + fail + skip == 0) return done ? name + "一项也没测" : name + "没有结果";
+      if (fail > 0) return name + (name.endsWith(" ") ? "" : " ") + fail + " 项没过，第一项是 " + (first != null ? first : "?");
+      if (!done) return name + "没跑完，最后停在第 " + (pass + skip) + " 项后面";
+      return pass == 0 ? name + "全都跳过了" : null;
+    }
+  }
+
+  /** 逐行喂，最后给出这一步的结果。读的线程喂、等的线程问，所以都同步 */
+  static final class Judge {
+    private final int part;
+    private final Part r = new Part();
+    private final Prog gpu = new Prog(), g2 = new Prog();
+    private final List<String> last = new ArrayList<>();
+    private String fatal, notRun, policy;
+    private boolean closed, over, panic;
+    private int dropped;
+
+    Judge(int part) {
+      this.part = part;
+    }
+
+    synchronized void line(String raw) {
+      if (closed) return;
+      String l = GpuPass.clean(part == VM ? CohostCheck.strip(raw.trim()) : raw);
+      if (l.isEmpty()) return;
+      last.add(l);
+      if (last.size() > MAX_LAST) last.remove(0);
+      Matcher m = STEP.matcher(l);
+      if (m.find()) {
+        (m.group(1).equals("GPU") ? gpu : g2).add(m.group(2), m.group(3), m.group(4));
+        keep(l);
+        return;
+      }
+      m = DONE.matcher(l);
+      if (m.find()) {
+        Prog p = m.group(1).equals("GPU") ? gpu : g2;
+        p.done = true;
+        // 总数以程序自己的为准：控制台丢了一行，也不能把「有失败」看成没有
+        p.fail = Math.max(p.fail, num(m.group(3)));
+        keep(l);
+        return;
+      }
+      if (part == VM) {
+        String f = CohostCheck.fatal(l);
+        if (f == null && (l.startsWith("BUG: ") || l.startsWith("Internal error: Oops"))) f = "虚拟机的内核出错（BUG / Oops）";
+        if (f == null) f = CohostCheck.stuck(l);
+        if (f != null) {
+          if (fatal == null) fatal = f;
+          if (l.startsWith("Kernel panic")) panic = true;
+          keep(l);
+          return;
+        }
+        if (l.startsWith("cohost: policy ")) policy = l.substring(15);
+        if (l.startsWith("vinit: gpu-hello 没") && notRun == null) notRun = l.substring(7);
+        if (l.startsWith("vinit: gpu-selftest 完")) over = true;
+      }
+      if (KEEP.matcher(l).find()) keep(l);
+    }
+
+    private void keep(String l) {
+      if (r.lines.size() < MAX_LINES) r.lines.add(l);
+      else dropped++;
+    }
+
+    /** 说测完了，或者内核已经停了：接下来只等它退出 */
+    synchronized boolean over() {
+      return over || panic;
+    }
+
+    synchronized Part result(int end, int code, long ms) {
+      closed = true;
+      r.ms = ms;
+      List<String> w = new ArrayList<>();
+      if (fatal != null) w.add(fatal);
+      if (part == VM) {
+        if (policy == null || !policy.startsWith("all")) w.add("没进同址模式" + (policy != null ? "（内核报的是 " + policy + "）" : ""));
+        String p = g2.problem("转发自检");
+        if (p != null) w.add(p);
+      }
+      if (notRun != null) w.add(notRun);
+      else {
+        String p = gpu.problem("gpu-hello ");
+        if (p != null) w.add(p);
+      }
+      if (end == CohostCheck.LATE) {
+        r.state = TIMEOUT;
+        w.add(0, (part == PHONE ? PHONE_MS : VM_MS) / 1000 + " 秒没测完");
+      } else {
+        if (end == CohostCheck.STUCK) w.add("测完了但关不了机");
+        else if (part == PHONE && code != 0 && (w.isEmpty() || !gpu.done)) w.add(exit(code));
+        else if (part == VM && !over && fatal == null) w.add("没等到测完就停了，" + exit(code));
+        r.state = w.isEmpty() ? OK : FAIL;
+      }
+      r.why = w.isEmpty() ? "通过 " + (gpu.pass + g2.pass) + " 项" + (gpu.skip + g2.skip > 0 ? "，跳过 " + (gpu.skip + g2.skip) + " 项" : "") : String.join("；", w);
+      if (dropped > 0) r.lines.add("（还有 " + dropped + " 行略）");
+      // 没跑起来时上面那几种行一行也没有，最后几行才说得清（比如链接器说缺哪个库）
+      if (r.state != OK) for (String l : last) if (!r.lines.contains(l)) r.lines.add("| " + l);
+      return r;
+    }
+  }
+
+  private static String exit(int code) {
+    if (code == 137 || code == 9) return "被手机系统杀掉了";
+    return code > 128 && code < 160 ? "程序被信号 " + (code - 128) + " 结束了" : "退出码 " + code;
+  }
+
+  private static int num(String s) {
+    try {
+      return Integer.parseInt(s);
+    } catch (NumberFormatException e) {
+      return Integer.MAX_VALUE;
+    }
+  }
+
+  // ---------------------------------------------------------------- 整份结果
+
+  static final class Report {
+    final long time;
+    final String app, vm;
+    /** 和 {@link CohostCheck.Report} 同样的几个值 */
+    String end = CohostCheck.Report.RUN;
+    /** 测到第几步 */
+    int cur;
+    final Part[] parts = {new Part(), new Part()};
+    /** 测完那时渲染器的缓冲统计 */
+    String stats = "";
+    /** 旧版本 App 测的；不存盘，读出来时由引擎填 */
+    boolean old;
+
+    Report(long time, String app, String vm) {
+      this.time = time;
+      this.app = app;
+      this.vm = vm;
+    }
+
+    boolean passed() {
+      return end.equals(CohostCheck.Report.DONE) && parts[PHONE].state == OK && parts[VM].state == OK;
+    }
+
+    Report settled(boolean running) {
+      if (running || !end.equals(CohostCheck.Report.RUN)) return this;
+      end = CohostCheck.Report.KILLED;
+      if (cur >= 0 && cur < parts.length && parts[cur].state == SKIP) parts[cur].why = "测到这一步时 App 没了（被系统杀掉，或者手机重启了）";
+      return this;
+    }
+
+    /** 一句话结论：对着两步看问题在哪 */
+    String summary() {
+      if (end.equals(CohostCheck.Report.RUN)) return "还在测";
+      if (end.equals(CohostCheck.Report.CANCEL)) return "中途取消了，没做完";
+      if (end.equals(CohostCheck.Report.KILLED)) return "中途 App 没了，没做完";
+      boolean p = parts[PHONE].state == OK, v = parts[VM].state == OK;
+      return p && v ? "两步都通过，可以到这台的设置里试「" + GpuPass.TITLE + "」"
+          : p ? "驱动在手机上能用，虚拟机里没过：问题在转发或画面缓冲"
+          : v ? "虚拟机里过了，手机上没过：多半是 App 自己碰不到某样东西，看下面的原因"
+          : parts[VM].state == SKIP ? "手机上没过，虚拟机里没测" : "手机上就没过：先看驱动能不能用这台手机的 GPU";
+    }
+
+    /** 做到头了、没过，或者测到一半 App / 手机没了。没做完、取消的不算 */
+    boolean bad() {
+      return !passed() && (end.equals(CohostCheck.Report.DONE) || end.equals(CohostCheck.Report.KILLED));
+    }
+
+    /** 没过时给用户的下一步；不用说就是 null */
+    String advice() {
+      if (!bad()) return null;
+      return DONT + (end.equals(CohostCheck.Report.KILLED) ? "。再测一次，还是这样就" : "；") + "点「复制」把结果发给开发者";
+    }
+
+    /** 摘要里的内容（不带标题） */
+    String section(int budget) {
+      return text(Math.max(MIN_BUDGET, Math.min(BUDGET, budget)));
+    }
+
+    /** 「复制 / 分享」的内容：不限字数 */
+    String full() {
+      return GpuPass.SECTION + "\n" + text(Integer.MAX_VALUE);
+    }
+
+    private String text(int budget) {
+      StringBuilder b = new StringBuilder(TITLE + " " + new java.text.SimpleDateFormat("MM-dd HH:mm", Locale.ROOT).format(new java.util.Date(time)))
+          .append("，App ").append(app).append(vm.isEmpty() ? "" : "，" + vm).append("：").append(summary()).append('\n');
+      if (old) b.append(CohostCheck.OLD).append('\n');
+      for (int i = 0; i < parts.length; i++)
+        b.append(NAME[i]).append("：").append(MARK[parts[i].state]).append(parts[i].why.isEmpty() ? "" : "，" + parts[i].why)
+            .append(parts[i].ms > 0 ? String.format(Locale.ROOT, "（%.1f 秒）", parts[i].ms / 1000.0) : "").append('\n');
+      if (!stats.isEmpty()) b.append("渲染器：").append(stats).append('\n');
+      // 字数不够时先丢通过的行：没过的、内核的计数更要紧
+      int left = 0;
+      List<List<String>> want = Arrays.asList(pick(true), pick(false));
+      for (List<String> g : want) {
+        for (String l : g) {
+          if (left > 0 || b.length() + l.length() + 1 > budget - 30) left++;
+          else b.append(l).append('\n');
+        }
+      }
+      if (left > 0) b.append("（字数不够，还有 ").append(left).append(" 行略）\n");
+      return b.toString();
+    }
+
+    private List<String> pick(boolean important) {
+      List<String> l = new ArrayList<>();
+      for (int i = 0; i < parts.length; i++)
+        for (String s : parts[i].lines) {
+          Matcher m = STEP.matcher(s);
+          if (important != (m.find() && m.group(3).equals("PASS"))) l.add((i == PHONE ? "手机 " : "虚拟机 ") + s);
+        }
+      return l;
+    }
+
+    String toText() {
+      StringBuilder b = new StringBuilder("v1\t" + time + "\t" + one(app) + "\t" + one(vm) + "\t" + end + "\t" + cur + "\t" + one(stats) + "\n");
+      for (Part p : parts) {
+        b.append("P\t").append(p.state).append('\t').append(p.ms).append('\t').append(one(p.why)).append('\n');
+        for (String l : p.lines) b.append("L\t").append(one(l)).append('\n');
+      }
+      return b.toString();
+    }
+
+    private static String one(String s) {
+      return s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ');
+    }
+
+    static Report parse(String text) {
+      try {
+        String[] l = text.split("\n");
+        String[] h = l[0].split("\t", -1);
+        if (!h[0].equals("v1")) return null;
+        Report r = new Report(Long.parseLong(h[1]), h[2], h[3]);
+        r.end = h[4];
+        r.cur = Integer.parseInt(h[5]);
+        r.stats = h[6];
+        int n = -1;
+        for (int i = 1; i < l.length; i++) {
+          String[] p = l[i].split("\t", -1);
+          if (p[0].equals("P")) {
+            Part q = r.parts[++n];
+            q.state = Integer.parseInt(p[1]);
+            if (q.state < OK || q.state > SKIP) return null;
+            q.ms = Long.parseLong(p[2]);
+            q.why = p[3];
+          } else if (p[0].equals("L") && n >= 0) r.parts[n].lines.add(p[1]);
+        }
+        return n == r.parts.length - 1 ? r : null;
+      } catch (RuntimeException e) {
+        return null;
+      }
+    }
+
+    void save(File f) throws IOException {
+      File t = new File(f.getPath() + ".tmp");
+      try (FileOutputStream o = new FileOutputStream(t)) {
+        o.write(toText().getBytes(StandardCharsets.UTF_8));
+        o.getFD().sync();  // GPU 出事时整个手机都可能重启，要知道是哪一步
+      }
+      if (!t.renameTo(f)) throw new IOException("结果没存成");
+    }
+
+    static Report load(File f) {
+      try {
+        if (!f.isFile() || f.length() > 256 << 10) return null;
+        byte[] raw = new byte[(int) f.length()];
+        try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
+          r.readFully(raw);
+        }
+        return parse(new String(raw, StandardCharsets.UTF_8));
+      } catch (IOException e) {
+        return null;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- 跑
+
+  /** 引擎那边 */
+  interface Host {
+    /** 起这一步的进程，标准错误并进标准输出。起不来抛异常，消息给人看 */
+    Process start(int part) throws IOException;
+
+    void kill(Process p, boolean hard);
+
+    /** 约每 200 毫秒一次；用户取消了就抛 {@link GuestShell.Cancelled} */
+    void progress(int part) throws IOException;
+
+    void save(Report r);
+
+    /** 一行原始输出，存进这一步自己的日志；读的线程调 */
+    void line(int part, String line);
+
+    /** 虚拟机那步做完时渲染器日志里的行（画面缓冲为什么分不出来写在那里） */
+    default List<String> gfxLog() {
+      return Collections.emptyList();
+    }
+
+    /** 虚拟机那步做完时渲染器的缓冲统计；没有是空串 */
+    String stats();
+
+    long now();
+  }
+
+  private final Host h;
+  // 测试里调小
+  long phoneMs = PHONE_MS, vmMs = VM_MS, offMs = OFF_MS, softMs = 3000, hardMs = 5000, tick = 200;
+
+  GpuCheck(Host h) {
+    this.h = h;
+  }
+
+  /** 两步都跑：手机上没过也照样测虚拟机，两边对着看才知道问题在哪。取消时 end = CANCEL，不抛异常 */
+  Report run(Report rep) {
+    for (int i = PHONE; i <= VM; i++) {
+      rep.cur = i;
+      h.save(rep);
+      Judge j = new Judge(i);
+      try {
+        h.progress(i);
+        rep.parts[i] = one(i, j);
+      } catch (GuestShell.Cancelled | InterruptedException e) {
+        rep.parts[i].why = "取消了";
+        rep.end = CohostCheck.Report.CANCEL;
+        h.save(rep);
+        return rep;
+      } catch (IOException | RuntimeException e) {
+        rep.parts[i].state = FAIL;
+        rep.parts[i].why = "起不来：" + GpuPass.clean(String.valueOf(e.getMessage() != null ? e.getMessage() : e));
+      }
+      if (i == VM) {
+        rep.stats = GpuPass.clean(h.stats());
+        rep.parts[i].lines.addAll(gfxLines(h.gfxLog()));
+      }
+    }
+    rep.end = CohostCheck.Report.DONE;
+    h.save(rep);
+    return rep;
+  }
+
+  static final int MAX_GFX = 16;
+
+  /** 渲染器日志里关于画面缓冲的行：失败、拒绝的先要，再多就只留头尾；连上、断开的只在没有别的时放几行 */
+  static List<String> gfxLines(List<String> log) {
+    List<String> bad = new ArrayList<>(), rest = new ArrayList<>();
+    for (String l : log) {
+      int at = l.indexOf("vmbuf：");
+      if (at < 0) continue;
+      String s = "渲染器：" + GpuPass.clean(l.substring(at));
+      (l.contains("失败") || l.contains("拒绝") || l.contains("发不出去") ? bad : rest).add(s);
+    }
+    List<String> all = bad.isEmpty() ? rest : bad;
+    int max = bad.isEmpty() ? 4 : MAX_GFX;
+    if (all.size() <= max) return all;
+    List<String> r = new ArrayList<>(all.subList(0, max / 2));
+    r.add("渲染器：（中间 " + (all.size() - max) + " 行略）");
+    r.addAll(all.subList(all.size() - max / 2, all.size()));
+    return r;
+  }
+
+  private Part one(int i, Judge j) throws IOException, InterruptedException {
+    long t0 = h.now(), max = i == PHONE ? phoneMs : vmMs;
+    Process p = h.start(i);
+    Thread reader = new Thread(() -> {
+      try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+        String line;
+        while ((line = r.readLine()) != null) {
+          h.line(i, line);
+          j.line(line);
+        }
+      } catch (IOException ignored) {
+        // 进程被杀时管道会断
+      }
+    }, "gpucheck-log");
+    reader.setDaemon(true);
+    reader.start();
+    int end = CohostCheck.ENDED;
+    long offAt = -1;
+    try {
+      Integer code;
+      while ((code = CohostCheck.exitOf(p)) == null) {
+        long now = h.now();
+        if (offAt < 0 && j.over()) offAt = now;
+        if (offAt >= 0 && now - offAt > offMs) {
+          end = CohostCheck.STUCK;
+          break;
+        }
+        if (offAt < 0 && now - t0 > max) {
+          end = CohostCheck.LATE;
+          break;
+        }
+        h.progress(i);
+        Thread.sleep(tick);
+      }
+      long ms = h.now() - t0;
+      if (code == null) stop(p);
+      reader.join(2000);  // 被杀的那种可能还有借来的宿主进程握着管道，等两秒就算了
+      return j.result(end, code == null ? -1 : code, ms);
+    } finally {
+      if (CohostCheck.exitOf(p) == null) stop(p);
+    }
+  }
+
+  /** 先客气后硬来，等它真的退出。卡在 GPU 驱动里的进程可能杀不掉：等满就算了，别陪它卡着 */
+  private void stop(Process p) {
+    boolean again = false;
+    for (int k = 0; k < 2 && CohostCheck.exitOf(p) == null; k++) {
+      h.kill(p, k == 1);
+      long t = h.now();
+      while (CohostCheck.exitOf(p) == null && h.now() - t < (k == 0 ? softMs : hardMs)) {
+        try {
+          Thread.sleep(50);
+        } catch (InterruptedException e) {
+          again = true;
+          break;
+        }
+      }
+    }
+    if (again) Thread.currentThread().interrupt();
+  }
+
+  /** 虚拟机那步接在公共参数后面的那一段。只挂 system 和 vendor，都是只读的，/data 根本不在命令行里 */
+  static List<String> vmArgs(String system, String vendor, String vmbufSock, String debug) {
+    List<String> l = new ArrayList<>(RunMode.COHOST_ARGS);
+    Collections.addAll(l, "ubd0r=" + system, "ubd1r=" + vendor, "vm.disks=system,vendor", "kgslpt=1");
+    if (vmbufSock != null) l.add("vmbuf=" + vmbufSock);
+    if (!debug.isEmpty()) l.add(GpuPass.DEBUG_KEY + "=" + debug);
+    l.add("vm.gpu.selftest=only");
+    return l;
+  }
+}
