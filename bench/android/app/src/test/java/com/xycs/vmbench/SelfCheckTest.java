@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.junit.After;
 import org.junit.Before;
@@ -84,7 +85,8 @@ public class SelfCheckTest {
     }
 
     @Override public boolean net() { return net; }
-    @Override public String netDetail(String name) { return "手机：" + name; }
+    @Override public String netDetail(List<String> names) { return "手机：" + names; }
+    @Override public List<String> netHosts() { return Arrays.asList("a.example", "b.example"); }
     @Override public File disk() { return disk; }
     @Override public long now() { return System.currentTimeMillis(); }
 
@@ -106,7 +108,7 @@ public class SelfCheckTest {
     k.fake("getevent", "echo 'add device 1: /dev/input/event0'; while [ ! -f " + k.base + "/key ]; do sleep 0.05; done; cat " + k.base + "/key");
     k.fake("cmd", "echo \"cmd $*\" >>" + k.calls);
     k.fake("input", "echo \"input $*\" >>" + k.calls);
-    k.fake("ping", "echo 'PING connectivitycheck.gstatic.cn (1.2.3.4) 56(84) bytes of data.'");
+    k.fake("ping", "echo 'PING a.example (1.2.3.4) 56(84) bytes of data.'");
     k.fake("nc", "cat >/dev/null; printf 'HTTP/1.1 204 No Content\\r\\n\\r\\n'");
     k.fake("dumpsys", "case \"$1\" in power) echo '  mWakefulness=Awake';; connectivity) echo ' NetworkAgentInfo{ [ETHERNET] VALIDATED }';;\n"
         + "window) r=$(cat " + k.base + "/rot 2>/dev/null || echo 0); echo ' mDisplayRotation=undefined'; echo \" mDisplayRotation=ROTATION_$r mDisplayRotation=ROTATION_$r x\";; esac");
@@ -235,7 +237,15 @@ public class SelfCheckTest {
     k.fake("dumpsys", String.format(dumpsys, " NetworkAgentInfo{ Score(Policies : EVER_VALIDATED&IS_VALIDATED) }"));
     k.fake("nc", "exit 1");
     k.fake("ping", "echo 'ping: unknown host' >&2; exit 1");
-    only(check().run("127"), "net", SelfCheck.FAIL, "域名解析不了；手机：connectivitycheck.gstatic.cn");
+    only(check().run("127"), "net", SelfCheck.FAIL, "域名解析不了；手机：[a.example, b.example]");
+    k.fake("nc", "cat >/dev/null; printf 'HTTP/1.1 204 No Content\\r\\n\\r\\n'");
+    k.fake("ping", "case \"$*\" in *b.example) echo 'PING b.example (1.2.3.4) 56(84) bytes of data.';; *) exit 1;; esac");
+    only(check().run("127"), "net", SelfCheck.OK, "这几个域名解析不了：a.example");
+    k.fake("ping", "echo 'PING x (1.2.3.4) 56(84) bytes of data.'");
+    k.fake("nc", "cat >/dev/null; case \"$*\" in *a.example*) echo 'HTTP/1.1 302 Found';; *) echo 'HTTP/1.1 204 No Content';; esac");
+    assertFalse("第一个要登录就换下一个", item(check().run("127"), "net").detail.contains("登录"));
+    k.fake("nc", "cat >/dev/null; case \"$*\" in *a.example*) echo 'HTTP/1.1 302 Found';; *) exit 1;; esac");
+    only(check().run("127"), "net", SelfCheck.OK, "可能要先登录");
     h.net = false;
     only(check().run("127"), "net", SelfCheck.SKIP, "没开网络");
   }

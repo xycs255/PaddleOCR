@@ -1431,6 +1431,7 @@ public final class VmEngine {
       File initrd = new File(ctx.getFilesDir(), "boot-ramdisk.img");
       int quickReboots = 0;
       while (true) {
+        if (net != null) pickProbe();
         String desc = BootLoader.prepareInitrd(ctx, dir, initrd);
         if (stopping) return "（重启途中按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
@@ -1983,9 +1984,8 @@ public final class VmEngine {
       if (line.contains(STAGES[i][0])) {
         for (int j = stage + 1; j <= i; j++) if (stageAt[j] == 0) stageAt[j] = sec;
         stage = i;
-        if (STAGES[i][0].contains("bootanim")) send(PROBE_URLS_CMD);
+        if (STAGES[i][0].contains("bootanim")) probeDue();
         if (i == DONE) {
-          send(PROBE_URLS_CMD);
           bootedAfter = (int) sec;
           bootDoneAt = SystemClock.elapsedRealtime();
           CohostGuard g = guard;
@@ -2291,15 +2291,49 @@ public final class VmEngine {
     return true;
   }
 
+  private static final String PROBE_PREF = "netProbe";
+
+  private final Object probeLock = new Object();
+  /** 第几次开机挑的；挑完了；虚拟机已经能收设置了 */
+  private int probeSeq;
+  private boolean probeReady, probeDue;
+
   /**
-   * 安卓默认的联网检测要连 www.google.com，国内连不上，网络会被标成「部分连接」。换成国内能访问的地址。
-   * 后台任务碰终端会被 SIGTTOU 停住，所以用 setsid 放进新会话。
+   * 每次开机手机挑一遍联网检测的地址（见 NetProbe），和开机同时进行。虚拟机只在网络连上时读一次，所以挑好了、
+   * 虚拟机也收得了，两样齐了就马上写进去，不先写一份旧的：两条命令都在等设置服务，谁后写说不准。
    */
-  private static final String PROBE_URLS_CMD =
-      "setsid sh -c 'until settings put global captive_portal_http_url http://connectivitycheck.gstatic.cn/generate_204; do sleep 1; done; "
-          + "settings put global captive_portal_https_url https://www.google.cn/generate_204; "
-          + "settings put global captive_portal_fallback_url http://www.google.cn/generate_204; "
-          + "settings put global captive_portal_other_fallback_urls http://connectivitycheck.gstatic.cn/generate_204' </dev/null >/dev/null 2>&1 &";
+  private void pickProbe() {
+    final int seq;
+    synchronized (probeLock) {
+      seq = ++probeSeq;
+      probeReady = probeDue = false;
+    }
+    Thread t = new Thread(() -> {
+      NetProbe last = netProbe(), p = NetProbe.pick(last, NetProbe::connect, 6000, 700);
+      synchronized (probeLock) {
+        if (seq != probeSeq) return;
+        if (p != null && (last == null || !p.text().equals(last.text()))) store.prefs().edit().putString(PROBE_PREF, p.text()).apply();
+        probeReady = true;
+        if (probeDue) send(NetProbe.command(netProbe()));
+      }
+      note(p == null ? "网络：联网检测的地址一个都连不上（手机现在有网吗？）"
+          : "网络：联网检测用 " + p.http + (p.https == null ? "（没有一个 HTTPS 的能通，只看 HTTP）" : p.https.equals(p.http) ? "" : "、" + p.https + "（HTTPS）"));
+    }, "net-pick");
+    t.setDaemon(true);
+    t.start();
+  }
+
+  /** 开机动画出来了：控制台能用，设置服务快好了 */
+  private void probeDue() {
+    synchronized (probeLock) {
+      probeDue = true;
+      if (probeReady) send(NetProbe.command(netProbe()));
+    }
+  }
+
+  private NetProbe netProbe() {
+    return NetProbe.parse(store.prefs().getString(PROBE_PREF, null));
+  }
 
   public void netDiagnose() {
     // 抓现场的两三分钟里别往控制台敲东西：命令的回显和输出会混进正在收的那一段
@@ -2668,32 +2702,40 @@ public final class VmEngine {
       }
 
       @Override
-      public String netDetail(String name) throws IOException {
-        // 手机的解析器可能卡几十秒又打断不了：放在别的线程里，这边最多等 6 秒，一直能取消
-        String[] phone = {null};
-        java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
-        Thread t = new Thread(() -> {
-          long t0 = System.nanoTime();
-          boolean ok = true;
-          try {
-            java.net.InetAddress.getAllByName(name);
-          } catch (IOException | RuntimeException e) {
-            ok = false;
-          }
-          phone[0] = "手机上的 App 自己" + (ok ? "能解析" : "也解析不了") + "（" + (System.nanoTime() - t0) / 1_000_000 + " 毫秒）"
-              + (ok ? "" : "，检查手机的网络");
-          done.countDown();
-        }, "check-dns");
-        t.setDaemon(true);
-        t.start();
+      public List<String> netHosts() {
+        return NetProbe.checkHosts(netProbe());
+      }
+
+      @Override
+      public String netDetail(List<String> names) throws IOException {
+        // 手机的解析器可能卡几十秒又打断不了：每个名字一条线程，有一个解析出来就够，这边最多等 6 秒，一直能取消
+        java.util.concurrent.CountDownLatch hit = new java.util.concurrent.CountDownLatch(1);
+        AtomicInteger left = new AtomicInteger(names.size());
+        java.util.concurrent.atomic.AtomicBoolean ok = new java.util.concurrent.atomic.AtomicBoolean();
+        long t0 = System.nanoTime();
+        for (String name : names) {
+          Thread t = new Thread(() -> {
+            boolean r = false;
+            try {
+              r = java.net.InetAddress.getAllByName(name).length > 0;
+            } catch (IOException | RuntimeException ignored) {
+            }
+            if (r) ok.set(true);
+            if (left.decrementAndGet() == 0 || r) hit.countDown();
+          }, "check-dns");
+          t.setDaemon(true);
+          t.start();
+        }
         try {
-          for (int i = 0; i < 30 && !done.await(200, java.util.concurrent.TimeUnit.MILLISECONDS); i++) step(-1, 0, null);
+          for (int i = 0; i < 30 && !hit.await(200, java.util.concurrent.TimeUnit.MILLISECONDS); i++) step(-1, 0, null);
         } catch (InterruptedException e) {
           Thread.currentThread().interrupt();
           throw new IOException("被打断", e);
         }
+        String phone = "手机上的 App 自己" + (ok.get() ? "能解析" : "也解析不了") + "（" + (System.nanoTime() - t0) / 1_000_000 + " 毫秒）"
+            + (ok.get() ? "" : "，检查手机的网络");
         String s = netDnsState;
-        return (done.getCount() == 0 ? phone[0] : "手机上的 App 自己 6 秒也没解析出来，检查手机的网络") + "；网络程序"
+        return phone + "；网络程序"
             + (netProc == null ? "没在运行" : s == null ? "还没说过解析的结果" : "最近一次说：" + s);
       }
 
