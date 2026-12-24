@@ -1,0 +1,1075 @@
+Subject: [PATCH] um: uaccess: hold the page while the kernel reads or writes it
+
+copy_to_user() and the rest, and the futex operations, looked a PTE up
+without a lock and then went to the page through the linear map, with
+nothing to keep the page. With more than one CPU a munmap(), reclaim or
+another process's process_madvise() could free it in between, and the
+kernel wrote into, or read from, a page that was somebody else's by then.
+
+Do it like gup_fast(): inside rcu_read_lock(), which keeps the page
+tables, read the PTE, take a reference with folio_try_get() and look at
+the PTE again. Pages without a count of their own (remap_pfn_range()),
+and PTEs that have changed, are accessed under the page table lock.
+
+Writes need more, since they do not go through the PTE:
+
+ - Write only if the PTE is writable and dirty, after a fault too. It was
+   only checked for being present then, so a page that a fork had just
+   write-protected again was written to, for the child to see. Fault again
+   instead, up to a limit, or until a fatal signal.
+
+ - Look at the PTE once more after the write. If the page was cleaned or
+   unmapped meanwhile, the write may have missed the disk or a copy: fault
+   the page in again, and repeat the write if it is another page now. The
+   flushes of a user mm get the barrier that this relies on.
+
+A fault that ended early for a signal that is not fatal, or for want of
+memory, is no -EFAULT any more, but tried again as well.
+
+The futex operations can not be repeated. They are done under the page
+table lock, atomically for the guest's own threads too (they were a read
+and a write), and the cmpxchg reports what it found itself and not what a
+read before it did, which could be taken for success.
+
+virt_to_pte() reads each table entry once, since another CPU may clear it.
+The other callers without a lock: svc_patched(), which is on the way of
+every system call, reads its one word and then checks that the PTE still
+maps the page, with no reference; handle_page_fault() takes the RCU read
+lock for its look at the PTE, because MADV_DONTNEED frees page tables with
+the mmap lock held for reading.
+
+An access that starts at a page boundary no longer looks the page up twice.
+
+Also: um: a tick taken in the kernel says so
+
+timer_real_alarm_handler() takes the registers from the signal frame, and
+get_regs_from_mc() does not set is_user. It was 0 only because the compiler
+is told to clear the stack. Anything else there has the tick report a
+quiescent state for RCU out of the middle of a read side, which uaccess and
+its page table walk rely on. Set it, as sig_handler_common() does.
+
+Also: um: put_user() writes once; unmap more when the host refuses to split a mapping
+
+ - A write of up to 8 bytes is made with the page table lock held, and as
+   one store. It could be done again when the PTE changed meanwhile, over
+   what another thread had stored there since: a thread exit clears a word
+   that way that its joiner reuses at once.
+ - At vm.max_map_count the host refuses an munmap() in the middle of a
+   mapping. The flush of a freed page ignored that, here and in the
+   shootdown, and the page stayed mapped. Unmap more behind it until the end
+   of the mapping is reached. A borrower that can not drop a vmalloc page
+   drops all of vmalloc space.
+---
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+index 96762ee38..52a256175 100644
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -28,6 +28,13 @@
+  *  - flush_tlb_page(vma, vmaddr) flushes one page
+  *  - flush_tlb_range(vma, start, end) flushes a range of pages
+  *  - flush_tlb_kernel_range(start, end) flushes a range of kernel pages
++ *
++ * The kernel's own accesses to user memory do not go through the PTE they
++ * have looked up. One that writes looks at the PTE again after the write, so
++ * whoever has changed it must not read the page (to write it to disk, or to
++ * copy it) before the change can be seen. The flush of a user mm is where
++ * other architectures make sure of that, and so do these, with an smp_mb();
++ * see do_op_one_page() in skas/uaccess.c.
+  */
+ 
+ extern int um_tlb_sync(struct mm_struct *mm);
+@@ -56,6 +63,7 @@ extern void flush_tlb_mm(struct mm_struct *mm);
+ static inline void flush_tlb_page(struct vm_area_struct *vma,
+ 				  unsigned long address)
+ {
++	smp_mb();	/* see above */
+ 	um_tlb_mark_sync(vma->vm_mm, address, address + PAGE_SIZE);
+ 	if (vma->vm_mm->context.cohost)
+ 		um_cohost_flush_user(vma->vm_mm, address, address + PAGE_SIZE);
+@@ -64,6 +72,7 @@ static inline void flush_tlb_page(struct vm_area_struct *vma,
+ static inline void flush_tlb_range(struct vm_area_struct *vma,
+ 				   unsigned long start, unsigned long end)
+ {
++	smp_mb();	/* see above */
+ 	um_tlb_mark_sync(vma->vm_mm, start, end);
+ 	if (vma->vm_mm->context.cohost)
+ 		um_cohost_flush_user(vma->vm_mm, start, end);
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index fbd73eacc..ee9bc13aa 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -316,6 +316,7 @@ extern struct os_cohost_home *os_cohost_self(void);
+ /* C2.3: this host process's pid if it is a borrower with a home, else 0; drop guest mappings */
+ extern int os_cohost_host_pid(void);
+ extern int os_cohost_drop(unsigned long addr, unsigned long len);
++extern int os_cohost_drop_wide(unsigned long addr, unsigned long len, unsigned long top);
+ extern int os_cohost_shoot(int cpu, int home, unsigned long start, unsigned long len);
+ extern void os_cohost_switch(void *me, struct os_cohost_home *to, void *you,
+ 			     int cpu, int dead);
+diff --git a/arch/um/kernel/cohost_svc.c b/arch/um/kernel/cohost_svc.c
+index 9a089ae08..6645bd264 100644
+--- a/arch/um/kernel/cohost_svc.c
++++ b/arch/um/kernel/cohost_svc.c
+@@ -287,20 +287,33 @@ static unsigned long insn_bcond_target(u32 insn, unsigned long from)
+  * page counts as not written, one that is swapped out as written: it is a
+  * private copy, and the slot is right for either. Asked on every syscall that
+  * comes by a slot, from the handlers too: it must not sleep, and be short.
++ *
++ * So no reference is taken on the page, whose count every process with the
++ * same libc would share. The page is only read, one word of it, and a page
++ * that the PTE still maps after that was not anybody else's when it was read.
++ * If the PTE has changed, look again.
+  */
+ static bool svc_patched(unsigned long site, unsigned long slot)
+ {
+-	pte_t *ptep = virt_to_pte(current->mm, site), pte;
++	pte_t *ptep, pte, now;
+ 	u32 insn;
+ 
++	guard(rcu)();
++	ptep = virt_to_pte(current->mm, site);
+ 	if (!ptep)
+ 		return false;
+-	pte = READ_ONCE(*ptep);
+-	if (!pte_present(pte))
+-		return !pte_none(pte);
+-	if (!pfn_valid(pte_pfn(pte)))
+-		return false;
+-	insn = READ_ONCE(*(u32 *) (page_address(pte_page(pte)) + offset_in_page(site)));
++	for (now = ptep_get(ptep);;) {
++		pte = now;
++		if (!pte_present(pte))
++			return !pte_none(pte);
++		if (!pfn_valid(pte_pfn(pte)))
++			return false;
++		insn = READ_ONCE(*(u32 *) (page_address(pte_page(pte)) + offset_in_page(site)));
++		smp_rmb();	/* the word, then the PTE again */
++		now = ptep_get(ptep);
++		if (likely(pte_present(now) && pte_pfn(now) == pte_pfn(pte)))
++			break;
++	}
+ 	return insn != INSN_SVC0 && insn != insn_b(site, slot);
+ }
+ 
+diff --git a/arch/um/kernel/skas/uaccess.c b/arch/um/kernel/skas/uaccess.c
+index 657f3f00a..6a24df3a4 100644
+--- a/arch/um/kernel/skas/uaccess.c
++++ b/arch/um/kernel/skas/uaccess.c
+@@ -3,206 +3,440 @@
+  * Copyright (C) 2002 - 2007 Jeff Dike (jdike@{addtoit,linux.intel}.com)
+  */
+ 
++#include <linux/atomic.h>
+ #include <linux/err.h>
+-#include <linux/highmem.h>
+ #include <linux/mm.h>
+ #include <linux/module.h>
++#include <linux/rcupdate.h>
+ #include <linux/sched.h>
++#include <linux/sched/signal.h>
++#include <linux/uaccess.h>
+ #include <asm/current.h>
+ #include <asm/page.h>
+ #include <kern_util.h>
+ #include <asm/futex.h>
+ #include <os.h>
+ 
++/*
++ * The PTE of addr, or NULL if there is no table for it. Without the page
++ * table lock only inside rcu_read_lock(): then another thread may take any of
++ * the tables away while this walks them, or after. So every entry is read
++ * once, and the tables stay what they are, with no page in them, until the
++ * RCU read side ends: all levels are freed through tlb_remove_table(), which
++ * waits for that (MMU_GATHER_RCU_TABLE_FREE), an emptied one under a live VMA
++ * (PT_RECLAIM) like the rest. A table is never moved to another address
++ * either (no HAVE_MOVE_PMD), so a PTE that is present belongs to addr.
++ */
+ pte_t *virt_to_pte(struct mm_struct *mm, unsigned long addr)
+ {
+-	pgd_t *pgd;
+-	p4d_t *p4d;
+-	pud_t *pud;
+-	pmd_t *pmd;
++	pgd_t *pgdp, pgd;
++	p4d_t *p4dp, p4d;
++	pud_t *pudp, pud;
++	pmd_t *pmdp, pmd;
+ 
+ 	if (mm == NULL)
+ 		return NULL;
+ 
+-	pgd = pgd_offset(mm, addr);
+-	if (!pgd_present(*pgd))
++	pgdp = pgd_offset(mm, addr);
++	pgd = READ_ONCE(*pgdp);
++	if (!pgd_present(pgd))
+ 		return NULL;
+ 
+-	p4d = p4d_offset(pgd, addr);
+-	if (!p4d_present(*p4d))
++	p4dp = p4d_offset_lockless(pgdp, pgd, addr);
++	p4d = READ_ONCE(*p4dp);
++	if (!p4d_present(p4d))
+ 		return NULL;
+ 
+-	pud = pud_offset(p4d, addr);
+-	if (!pud_present(*pud))
++	pudp = pud_offset_lockless(p4dp, p4d, addr);
++	pud = READ_ONCE(*pudp);
++	if (!pud_present(pud))
+ 		return NULL;
+ 
+-	pmd = pmd_offset(pud, addr);
+-	if (!pmd_present(*pmd))
++	pmdp = pmd_offset_lockless(pudp, pud, addr);
++	pmd = READ_ONCE(*pmdp);
++	if (!pmd_present(pmd))
+ 		return NULL;
+ 
+-	return pte_offset_kernel(pmd, addr);
++	return pte_offset_kernel(&pmd, addr);
+ }
+ 
+-static pte_t *maybe_map(unsigned long virt, int is_write)
++/*
++ * Access to user memory: find the page in the page table, then read or write
++ * it through the linear map. The page can be unmapped any time by another CPU
++ * -- munmap(), reclaim, another process's process_madvise() -- and be
++ * somebody else's right after. So, like gup_fast():
++ *
++ *  - read the PTE, take a reference on its page, and look at the PTE again.
++ *    If it still maps the page, the page was mapped while we had the
++ *    reference, and stays what it is until we drop that. (Who unmaps a page
++ *    clears the PTE first and drops the PTE's reference after that, and a
++ *    successful folio_try_get() is a full barrier.)
++ *
++ * A reference is not all that a write needs. The write does not go through
++ * the PTE, so nothing stops it once the PTE has become read-only or clean:
++ *
++ *  - Only a PTE that is writable and dirty is written through. Anything else
++ *    is a fault as for the guest's own write; after handle_page_fault() the
++ *    PTE is looked at like any other. It is not good yet if, say, a fork has
++ *    just write-protected the page again, and a write then would show up in
++ *    the child.
++ *
++ *  - After the write the PTE is looked at once more. If it still maps the
++ *    page writable and dirty, the write came before whatever happens to the
++ *    page next, and that will see it: smp_mb() here pairs with the one in
++ *    flush_tlb_page() and the like, between the change of the PTE and the
++ *    reading of the page. If it does not, the page may have been cleaned and
++ *    written to disk, or copied, before our data were in it. So have it
++ *    faulted in for writing again. If that brings back the same page, which
++ *    our reference has kept from being freed or reused, then our data are in
++ *    it and it is dirty: done. If it is another page, write again.
++ *
++ * That "write again" can overwrite what another thread stored to the same
++ * place after it saw our first write. It takes a fork or the like that has
++ * the page replaced in the few instructions between a write and the look at
++ * the PTE, and both of those stores in there too. The other choice is to lose
++ * our write.
++ *
++ * A page without a reference count of its own (a driver's, mapped by
++ * remap_pfn_range(): beyond the end of the page array, or with a count of 0),
++ * and a PTE that changed under us, are left to op_locked().
++ *
++ * The reference can be the last one when it is dropped. That frees the page,
++ * which is fine from any context that may access user memory, with locks held
++ * or interrupts off: the lru lock is taken with interrupts saved, and the
++ * page allocator does not wait for a lock it may have interrupted. gup_fast()
++ * and its put_page() are used the same way.
++ */
++
++/* more would mean that this can not be resolved at all */
++#define UACCESS_ROUNDS		100
++/* and so many without waiting in between */
++#define UACCESS_FAST_ROUNDS	8
++
++/*
++ * May the kernel access the page through the linear map for this PTE? The
++ * write sets no dirty bit, so a clean page, writable or not, is a fault, or
++ * reclaim would drop it as unchanged. (Reading a PROT_NONE page works.)
++ */
++static inline bool pte_usable(pte_t pte, int is_write)
+ {
+-	pte_t *pte = virt_to_pte(current->mm, virt);
+-	int err, dummy_code;
++	return pte_present(pte) &&
++	       (!is_write || (pte_write(pte) && pte_dirty(pte)));
++}
+ 
+-	/*
+-	 * The write goes through the linear map, so nothing else sets the dirty
+-	 * bit: a clean page, writable or not, is a fault as for the guest's own
+-	 * write, or reclaim would drop it as unchanged.
+-	 */
+-	if ((pte == NULL) || !pte_present(*pte) ||
+-	    (is_write && (!pte_write(*pte) || !pte_dirty(*pte)))) {
+-		err = handle_page_fault(virt, 0, is_write, 1, &dummy_code);
+-		if (err)
+-			return NULL;
+-		pte = virt_to_pte(current->mm, virt);
+-	}
+-	/* no table at all: the fault gave up for a signal, or for lack of memory */
+-	if (pte && !pte_present(*pte))
+-		pte = NULL;
++/* Does it still, and is it the same page? The other bits do not matter. */
++static inline bool pte_still(pte_t *ptep, unsigned long pfn, int is_write)
++{
++	pte_t pte = ptep_get(ptep);
++
++	return pte_usable(pte, is_write) && pte_pfn(pte) == pfn;
++}
+ 
+-	return pte;
++static inline void *pfn_kaddr(unsigned long pfn, unsigned long addr)
++{
++	return __va(PFN_PHYS(pfn)) + offset_in_page(addr);
+ }
+ 
+-static int do_op_one_page(unsigned long addr, int len, int is_write,
+-		 int (*op)(unsigned long addr, int len, void *arg), void *arg)
++/* A reference on the page, or NULL if it has no count, or one of 0 */
++static struct folio *get_pfn_folio(unsigned long pfn)
+ {
++	struct folio *folio;
+ 	struct page *page;
+-	pte_t *pte;
+-	int n;
+ 
+-	pte = maybe_map(addr, is_write);
+-	if (pte == NULL)
+-		return -1;
++	if (unlikely(!pfn_valid(pfn)))
++		return NULL;
++	page = pfn_to_page(pfn);
++	for (;;) {
++		folio = page_folio(page);
++		if (unlikely(!folio_try_get(folio)))
++			return NULL;
++		/* it can have been freed and be part of another one by now */
++		if (likely(page_folio(page) == folio))
++			return folio;
++		folio_put(folio);
++	}
++}
++
++/*
++ * One step of an access: len bytes at the kernel address kaddr, which are
++ * those from off on in all of it. It does not sleep. 0: go on, 1: done.
++ */
++typedef int (*uaccess_op)(void *kaddr, unsigned long len, unsigned long off, void *arg);
++
++static int run_op(unsigned long pfn, unsigned long addr, unsigned long len,
++		  uaccess_op op, unsigned long off, void *arg)
++{
++	int n;
+ 
+-	page = pte_page(*pte);
+-#ifdef CONFIG_64BIT
+ 	pagefault_disable();
+-	addr = (unsigned long) page_address(page) +
+-		(addr & ~PAGE_MASK);
+-#else
+-	addr = (unsigned long) kmap_atomic(page) +
+-		(addr & ~PAGE_MASK);
+-#endif
+-	n = (*op)(addr, len, arg);
+-
+-#ifdef CONFIG_64BIT
++	n = op(pfn_kaddr(pfn, addr), len, off, arg);
+ 	pagefault_enable();
+-#else
+-	kunmap_atomic((void *)addr);
+-#endif
++	return n;
++}
+ 
++/*
++ * The access with the page table lock held, which every change of a user PTE
++ * is made under: as long as it is held the page stays mapped, and nothing is
++ * needed from the page itself. -EAGAIN: the PTE does not allow the access.
++ *
++ * Where faults are disabled this may be an interrupt, or a probe, on top of
++ * somebody who holds the lock. So the lock is only tried there, and the
++ * access fails as it does for a page that is not there.
++ *
++ * op_unlock(): the part with the lock held; drops it.
++ */
++static int op_unlock(struct mm_struct *mm, unsigned long addr,
++		     unsigned long len, int is_write, uaccess_op op,
++		     unsigned long off, void *arg)
++{
++	pte_t *ptep, pte;
++	int n = -EAGAIN;
++
++	rcu_read_lock();
++	ptep = virt_to_pte(mm, addr);
++	if (ptep) {
++		pte = ptep_get(ptep);
++		if (pte_usable(pte, is_write))
++			n = run_op(pte_pfn(pte), addr, len, op, off, arg);
++	}
++	rcu_read_unlock();
++	spin_unlock(&mm->page_table_lock);
+ 	return n;
+ }
+ 
+-static long buffer_op(unsigned long addr, int len, int is_write,
+-		      int (*op)(unsigned long, int, void *), void *arg)
++static noinline int op_locked(struct mm_struct *mm, unsigned long addr,
++			      unsigned long len, int is_write, uaccess_op op,
++			      unsigned long off, void *arg)
+ {
+-	long size, remain, n;
++	if (!faulthandler_disabled())
++		spin_lock(&mm->page_table_lock);
++	else if (!spin_trylock(&mm->page_table_lock))
++		return -EFAULT;
++	return op_unlock(mm, addr, len, is_write, op, off, arg);
++}
+ 
+-	size = min(PAGE_ALIGN(addr) - addr, (unsigned long) len);
+-	remain = len;
++/*
++ * The PTE does not allow the access: have the page faulted in. False: that
++ * failed, or faults are disabled, or it is time to give up.
++ *
++ * It may take more than one fault, since the page can be gone or write-
++ * protected again at once, and handle_page_fault() also returns 0 with
++ * nothing mapped, for a signal or for lack of memory. A signal that is not
++ * fatal does not end a system call's access to user memory, so go on, but
++ * with a pause: the page may be one a userfaultfd handler has yet to fill in,
++ * and the wait for that does not sleep with a signal pending.
++ */
++static noinline bool uaccess_fault(unsigned long addr, int is_write, int round)
++{
++	int dummy_code;
++
++	if (round && fatal_signal_pending(current))
++		return false;
++	if (handle_page_fault(addr, 0, is_write, 1, &dummy_code))
++		return false;
++	if (round >= UACCESS_FAST_ROUNDS)
++		schedule_timeout_killable(1);
++	return true;
++}
+ 
+-	n = do_op_one_page(addr, size, is_write, op, arg);
+-	if (n != 0) {
+-		remain = (n < 0 ? remain : 0);
+-		goto out;
+-	}
++/* What op says, or a negative number if the page can not be accessed */
++static int do_op_one_page(unsigned long addr, unsigned long len, int is_write,
++			  uaccess_op op, unsigned long off, void *arg)
++{
++	struct mm_struct *mm = current->mm;
++	struct folio *folio, *written = NULL;
++	unsigned long pfn, written_pfn = 0;
++	int round, n;
++	pte_t *ptep, pte;
++
++	for (round = 0; round < UACCESS_ROUNDS; round++) {
++		rcu_read_lock();
++		ptep = virt_to_pte(mm, addr);
++		pte = ptep ? ptep_get(ptep) : __pte(0);
++		if (unlikely(!pte_usable(pte, is_write))) {
++			rcu_read_unlock();
++			if (!uaccess_fault(addr, is_write, round))
++				break;
++			continue;
++		}
++		pfn = pte_pfn(pte);
++
++		if (unlikely(written)) {
++			folio_put(written);
++			written = NULL;
++			if (pfn == written_pfn) {
++				/* our data are in it, and it is dirty */
++				rcu_read_unlock();
++				return 0;
++			}
++		}
+ 
+-	addr += size;
+-	remain -= size;
+-	if (remain == 0)
+-		goto out;
++		if (!is_write && is_zero_pfn(pfn)) {
++			/* never freed, and one count for everybody */
++			n = run_op(pfn, addr, len, op, off, arg);
++			rcu_read_unlock();
++			return n;
++		}
+ 
+-	while (addr < ((addr + remain) & PAGE_MASK)) {
+-		n = do_op_one_page(addr, PAGE_SIZE, is_write, op, arg);
+-		if (n != 0) {
+-			remain = (n < 0 ? remain : 0);
+-			goto out;
++		/*
++		 * put_user(): with the lock, which costs no more than a
++		 * reference. That write is not done twice: a word is what
++		 * other threads wait for (clear_child_tid), and may have a new
++		 * value by the second time. Whoever changes the PTE has the
++		 * lock, so wait for it; where that is not allowed and it is
++		 * taken, go on as for any other write.
++		 */
++		if (is_write && len <= sizeof(u64) &&
++		    (faulthandler_disabled() ? spin_trylock(&mm->page_table_lock) :
++		     (spin_lock(&mm->page_table_lock), 1))) {
++			n = op_unlock(mm, addr, len, is_write, op, off, arg);
++			if (n != -EAGAIN) {
++				rcu_read_unlock();
++				return n;
++			}
+ 		}
+ 
+-		addr += PAGE_SIZE;
+-		remain -= PAGE_SIZE;
+-	}
+-	if (remain == 0)
+-		goto out;
++		folio = get_pfn_folio(pfn);
++		if (unlikely(!folio || !pte_still(ptep, pfn, is_write))) {
++			rcu_read_unlock();
++			if (folio)
++				folio_put(folio);
++			n = op_locked(mm, addr, len, is_write, op, off, arg);
++			if (n != -EAGAIN)
++				return n;
++			if (!uaccess_fault(addr, is_write, round))
++				break;
++			continue;
++		}
+ 
+-	n = do_op_one_page(addr, remain, is_write, op, arg);
+-	if (n != 0) {
+-		remain = (n < 0 ? remain : 0);
+-		goto out;
++		n = run_op(pfn, addr, len, op, off, arg);
++		if (is_write) {
++			smp_mb();	/* our data, then the PTE */
++			if (unlikely(!pte_still(ptep, pfn, is_write))) {
++				rcu_read_unlock();
++				written = folio;
++				written_pfn = pfn;
++				continue;
++			}
++		}
++		rcu_read_unlock();
++		folio_put(folio);
++		return n;
+ 	}
+ 
+-	return 0;
+- out:
+-	return remain;
++	if (written)
++		folio_put(written);
++	return -EFAULT;
+ }
+ 
+-static int copy_chunk_from_user(unsigned long from, int len, void *arg)
++/*
++ * op on each page of the range. Returns how many bytes are left from the
++ * start of the page that could not be accessed, 0 if there was none.
++ */
++static long buffer_op(unsigned long addr, long len, int is_write,
++		      uaccess_op op, void *arg)
+ {
+-	unsigned long *to_ptr = arg, to = *to_ptr;
++	unsigned long off = 0, size;
++	long remain = len;
++	int n;
+ 
+-	memcpy((void *) to, (void *) from, len);
+-	*to_ptr += len;
++	while (remain) {
++		size = min(PAGE_SIZE - offset_in_page(addr), (unsigned long) remain);
++		n = do_op_one_page(addr, size, is_write, op, off, arg);
++		if (n != 0)
++			return n < 0 ? remain : 0;
++		addr += size;
++		off += size;
++		remain -= size;
++	}
++	return 0;
++}
++
++static int copy_chunk_from_user(void *from, unsigned long len, unsigned long off, void *to)
++{
++	memcpy(to + off, from, len);
+ 	return 0;
+ }
+ 
+ unsigned long raw_copy_from_user(void *to, const void __user *from, unsigned long n)
+ {
+-	return buffer_op((unsigned long) from, n, 0, copy_chunk_from_user, &to);
++	return buffer_op((unsigned long) from, n, 0, copy_chunk_from_user, to);
+ }
+ EXPORT_SYMBOL(raw_copy_from_user);
+ 
+-static int copy_chunk_to_user(unsigned long to, int len, void *arg)
++/*
++ * A word is one store. memcpy() and memset() of a few bytes may store them
++ * twice, and another thread can have put a new value there in between.
++ */
++static __always_inline bool store_word(void *to, const void *from, unsigned long len)
+ {
+-	unsigned long *from_ptr = arg, from = *from_ptr;
++	union { u8 b; u16 h; u32 w; u64 d; } v;
++
++	if (!is_power_of_2(len) || len > sizeof(v) || !IS_ALIGNED((unsigned long) to, len))
++		return false;
++	switch (len) {
++	case 1:
++		memcpy(&v.b, from, 1);
++		WRITE_ONCE(*(u8 *) to, v.b);
++		break;
++	case 2:
++		memcpy(&v.h, from, 2);
++		WRITE_ONCE(*(u16 *) to, v.h);
++		break;
++	case 4:
++		memcpy(&v.w, from, 4);
++		WRITE_ONCE(*(u32 *) to, v.w);
++		break;
++	case 8:
++		memcpy(&v.d, from, 8);
++		WRITE_ONCE(*(u64 *) to, v.d);
++		break;
++	}
++	return true;
++}
+ 
+-	memcpy((void *) to, (void *) from, len);
+-	*from_ptr += len;
++/* a write: more than a word may be done twice, see do_op_one_page() */
++static int copy_chunk_to_user(void *to, unsigned long len, unsigned long off, void *from)
++{
++	if (!store_word(to, from + off, len))
++		memcpy(to, from + off, len);
+ 	return 0;
+ }
+ 
+ unsigned long raw_copy_to_user(void __user *to, const void *from, unsigned long n)
+ {
+-	return buffer_op((unsigned long) to, n, 1, copy_chunk_to_user, &from);
++	return buffer_op((unsigned long) to, n, 1, copy_chunk_to_user, (void *) from);
+ }
+ EXPORT_SYMBOL(raw_copy_to_user);
+ 
+-static int strncpy_chunk_from_user(unsigned long from, int len, void *arg)
++static int strncpy_chunk_from_user(void *from, unsigned long len, unsigned long off, void *to)
+ {
+-	char **to_ptr = arg, *to = *to_ptr;
+-	int n;
++	unsigned long n = strnlen(from, len);
+ 
+-	n = strnlen((void *) from, len);
+-	memcpy_and_pad(to, len, (void *) from, n, 0);
+-	*to_ptr += n;
+-
+-	if (n < len)
+-	        return 1;
+-	return 0;
++	memcpy_and_pad(to + off, len, from, n, 0);
++	return n < len;
+ }
+ 
+ long strncpy_from_user(char *dst, const char __user *src, long count)
+ {
+ 	long n;
+-	char *ptr = dst;
+ 
+ 	if (!access_ok(src, 1))
+ 		return -EFAULT;
+-	n = buffer_op((unsigned long) src, count, 0, strncpy_chunk_from_user,
+-		      &ptr);
++	n = buffer_op((unsigned long) src, count, 0, strncpy_chunk_from_user, dst);
+ 	if (n != 0)
+ 		return -EFAULT;
+ 	return strnlen(dst, count);
+ }
+ EXPORT_SYMBOL(strncpy_from_user);
+ 
+-static int clear_chunk(unsigned long addr, int len, void *unused)
++/* a write: more than a word may be done twice, see do_op_one_page() */
++static int clear_chunk(void *to, unsigned long len, unsigned long off, void *unused)
+ {
+-	memset((void *) addr, 0, len);
++	static const u64 zero;
++
++	if (!store_word(to, &zero, len))
++		memset(to, 0, len);
+ 	return 0;
+ }
+ 
+@@ -212,21 +446,17 @@ unsigned long __clear_user(void __user *mem, unsigned long len)
+ }
+ EXPORT_SYMBOL(__clear_user);
+ 
+-static int strnlen_chunk(unsigned long str, int len, void *arg)
++static int strnlen_chunk(void *str, unsigned long len, unsigned long off, void *arg)
+ {
+-	int *len_ptr = arg, n;
++	unsigned long n = strnlen(str, len);
+ 
+-	n = strnlen((void *) str, len);
+-	*len_ptr += n;
+-
+-	if (n < len)
+-		return 1;
+-	return 0;
++	*(long *) arg += n;
++	return n < len;
+ }
+ 
+ long strnlen_user(const char __user *str, long len)
+ {
+-	int count = 0, n;
++	long count = 0, n;
+ 
+ 	if (!access_ok(str, 1))
+ 		return -EFAULT;
+@@ -237,6 +467,51 @@ long strnlen_user(const char __user *str, long len)
+ }
+ EXPORT_SYMBOL(strnlen_user);
+ 
++/*
++ * The futex word at uaddr, with the page table lock held, or NULL: then the
++ * lock is not held, and the caller says -EFAULT, on which the futex code
++ * drops its locks and has the page faulted in for writing.
++ *
++ * These operations can not be done as do_op_one_page() writes, since they can
++ * not be repeated when the PTE turns out to have changed. Under the lock it
++ * does not, and one lock costs no more than a reference taken and dropped.
++ * They are not the common futex calls either: FUTEX_WAKE_OP, the PI ones, and
++ * the robust list of a dying thread. FUTEX_WAIT reads with get_user().
++ *
++ * The callers have faults disabled and hold a hash bucket lock, some also a
++ * PI mutex's wait_lock with interrupts off. Nobody who holds a page table
++ * lock takes either of these, or waits for an IPI. (A shootdown under it is
++ * a host signal, see um_cohost_flush_user().)
++ */
++static u32 *futex_word_lock(u32 __user *uaddr)
++{
++	struct mm_struct *mm = current->mm;
++	unsigned long addr = (unsigned long) uaddr;
++	pte_t *ptep, pte;
++	u32 *word = NULL;
++
++	if (!access_ok(uaddr, sizeof(*uaddr)) || !mm)
++		return NULL;
++
++	spin_lock(&mm->page_table_lock);
++	rcu_read_lock();
++	ptep = virt_to_pte(mm, addr);
++	if (ptep) {
++		pte = ptep_get(ptep);
++		if (pte_usable(pte, 1))
++			word = pfn_kaddr(pte_pfn(pte), addr);
++	}
++	rcu_read_unlock();
++	if (!word)
++		spin_unlock(&mm->page_table_lock);
++	return word;
++}
++
++static void futex_word_unlock(void)
++{
++	spin_unlock(&current->mm->page_table_lock);
++}
++
+ /**
+  * arch_futex_atomic_op_inuser() - Atomic arithmetic operation with constant
+  *			  argument and comparison of the previous
+@@ -256,60 +531,33 @@ EXPORT_SYMBOL(strnlen_user);
+ 
+ int arch_futex_atomic_op_inuser(int op, u32 oparg, int *oval, u32 __user *uaddr)
+ {
+-	int oldval, ret;
+-	struct page *page;
+-	unsigned long addr = (unsigned long) uaddr;
+-	pte_t *pte;
++	int oldval = 0, ret = 0;
++	u32 *word = futex_word_lock(uaddr);
+ 
+-	ret = -EFAULT;
+-	if (!access_ok(uaddr, sizeof(*uaddr)))
++	if (!word)
+ 		return -EFAULT;
+-	preempt_disable();
+-	pte = maybe_map(addr, 1);
+-	if (pte == NULL)
+-		goto out_inuser;
+-
+-	page = pte_page(*pte);
+-#ifdef CONFIG_64BIT
+-	pagefault_disable();
+-	addr = (unsigned long) page_address(page) +
+-			(((unsigned long) addr) & ~PAGE_MASK);
+-#else
+-	addr = (unsigned long) kmap_atomic(page) +
+-		((unsigned long) addr & ~PAGE_MASK);
+-#endif
+-	uaddr = (u32 *) addr;
+-	oldval = *uaddr;
+-
+-	ret = 0;
+ 
++	/* atomic also for the guest's own threads, which take no lock */
+ 	switch (op) {
+ 	case FUTEX_OP_SET:
+-		*uaddr = oparg;
++		oldval = xchg(word, oparg);
+ 		break;
+ 	case FUTEX_OP_ADD:
+-		*uaddr += oparg;
++		oldval = atomic_fetch_add(oparg, (atomic_t *) word);
+ 		break;
+ 	case FUTEX_OP_OR:
+-		*uaddr |= oparg;
++		oldval = atomic_fetch_or(oparg, (atomic_t *) word);
+ 		break;
+ 	case FUTEX_OP_ANDN:
+-		*uaddr &= ~oparg;
++		oldval = atomic_fetch_andnot(oparg, (atomic_t *) word);
+ 		break;
+ 	case FUTEX_OP_XOR:
+-		*uaddr ^= oparg;
++		oldval = atomic_fetch_xor(oparg, (atomic_t *) word);
+ 		break;
+ 	default:
+ 		ret = -ENOSYS;
+ 	}
+-#ifdef CONFIG_64BIT
+-	pagefault_enable();
+-#else
+-	kunmap_atomic((void *)addr);
+-#endif
+-
+-out_inuser:
+-	preempt_enable();
++	futex_word_unlock();
+ 
+ 	if (ret == 0)
+ 		*oval = oldval;
+@@ -336,39 +584,19 @@ EXPORT_SYMBOL(arch_futex_atomic_op_inuser);
+ int futex_atomic_cmpxchg_inatomic(u32 *uval, u32 __user *uaddr,
+ 			      u32 oldval, u32 newval)
+ {
+-	struct page *page;
+-	pte_t *pte;
+-	int ret = -EFAULT;
++	u32 *word = futex_word_lock(uaddr), val;
+ 
+-	if (!access_ok(uaddr, sizeof(*uaddr)))
++	if (!word)
+ 		return -EFAULT;
+ 
+-	preempt_disable();
+-	pte = maybe_map((unsigned long) uaddr, 1);
+-	if (pte == NULL)
+-		goto out_inatomic;
+-
+-	page = pte_page(*pte);
+-#ifdef CONFIG_64BIT
+-	pagefault_disable();
+-	uaddr = page_address(page) + (((unsigned long) uaddr) & ~PAGE_MASK);
+-#else
+-	uaddr = kmap_atomic(page) + ((unsigned long) uaddr & ~PAGE_MASK);
+-#endif
+-
+-	*uval = *uaddr;
+-
+-	ret = cmpxchg(uaddr, oldval, newval);
+-
+-#ifdef CONFIG_64BIT
+-	pagefault_enable();
+-#else
+-	kunmap_atomic(uaddr);
+-#endif
+-	ret = 0;
+-
+-out_inatomic:
+-	preempt_enable();
+-	return ret;
++	/*
++	 * *uval is what the cmpxchg() itself found, not a read before it: that
++	 * could say oldval, which the caller takes for success, when a guest
++	 * thread has changed the word in between.
++	 */
++	val = cmpxchg(word, oldval, newval);
++	futex_word_unlock();
++	*uval = val;
++	return 0;
+ }
+ EXPORT_SYMBOL(futex_atomic_cmpxchg_inatomic);
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index a109bfe53..890d8a28c 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -1233,6 +1233,7 @@ void flush_tlb_mm(struct mm_struct *mm)
+ 	unsigned long lo = ULONG_MAX, hi = 0;
+ 	VMA_ITERATOR(vmi, mm, 0);
+ 
++	smp_mb();	/* see asm/tlbflush.h */
+ 	for_each_vma(vmi, vma) {
+ 		um_tlb_mark_sync(mm, vma->vm_start, vma->vm_end);
+ 		lo = min(lo, vma->vm_start);
+@@ -1300,7 +1301,7 @@ void um_cohost_flush_user(struct mm_struct *mm, unsigned long start,
+ 	if (home == os_cohost_host_pid()) {
+ 		if (atomic_read(&mm->mm_users) > 1) {
+ 			um_user_drops++;
+-			os_cohost_drop(s, e - s);
++			os_cohost_drop_wide(s, e - s, TASK_SIZE);
+ 		}
+ 		return;
+ 	}
+diff --git a/arch/um/kernel/trap.c b/arch/um/kernel/trap.c
+index b453d5343..2a25cf255 100644
+--- a/arch/um/kernel/trap.c
++++ b/arch/um/kernel/trap.c
+@@ -408,8 +408,8 @@ int handle_page_fault(unsigned long address, unsigned long ip,
+ {
+ 	struct mm_struct *mm = current->mm;
+ 	struct vm_area_struct *vma;
+-	pmd_t *pmd;
+ 	pte_t *pte;
++	bool present;
+ 	int err = -EFAULT;
+ 	unsigned int flags = FAULT_FLAG_DEFAULT;
+ 
+@@ -489,9 +489,16 @@ int handle_page_fault(unsigned long address, unsigned long ip,
+ 			goto retry;
+ 		}
+ 
+-		pmd = pmd_off(mm, address);
+-		pte = pte_offset_kernel(pmd, address);
+-	} while (!pte_present(*pte));
++		/*
++		 * The mmap lock does not keep the page there, nor even the
++		 * table: MADV_DONTNEED takes both with the lock held for
++		 * reading, as we do.
++		 */
++		rcu_read_lock();
++		pte = virt_to_pte(mm, address);
++		present = pte && pte_present(ptep_get(pte));
++		rcu_read_unlock();
++	} while (!present);
+ 	err = 0;
+ 
+ 	/*
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index 284177bc7..30f19f9e2 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -2764,6 +2764,23 @@ int os_cohost_drop(unsigned long addr, unsigned long len)
+ 	return munmap((void *) addr, len) ? -errno : 0;
+ }
+ 
++/*
++ * For a page that is about to be freed, which must not stay mapped. At its
++ * limit of mappings (vm.max_map_count) the host refuses to make a hole in
++ * one, but never to cut its end off: so take more behind it until the end is
++ * reached. What was still valid there comes back by faulting -- but not a
++ * device mapping (hostdev.c), so no more than needed.
++ */
++int os_cohost_drop_wide(unsigned long addr, unsigned long len, unsigned long top)
++{
++	while (munmap((void *) addr, len)) {
++		if (addr >= top || len >= top - addr)
++			return -errno;
++		len = 2 * len < top - addr ? 2 * len : top - addr;
++	}
++	return 0;
++}
++
+ unsigned long os_cohost_switches(void)
+ {
+ 	return cohost_switch_count;
+@@ -3778,15 +3795,16 @@ static void kvm_catch_up(void)
+ 		head = kvm_drop_all(head);
+ 	} else {
+ 		unsigned long h2;
+-		int unmapped = 0;
++		int unmapped = 0, failed = 0;
+ 
+ 		dropped = 0;
+ 		if (test && kvm_test_lap_at)
+ 			kvm_test_lap();
+ 		for (; s != head; s++)
+ 			if (kvm_log[s % KVM_LOG].tag != kvm_tag) {
+-				syscall(__NR_munmap, kvm_log[s % KVM_LOG].start,
+-					kvm_log[s % KVM_LOG].end - kvm_log[s % KVM_LOG].start);
++				if (syscall(__NR_munmap, kvm_log[s % KVM_LOG].start,
++					    kvm_log[s % KVM_LOG].end - kvm_log[s % KVM_LOG].start))
++					failed = 1;
+ 				unmapped = 1;
+ 			}
+ 		/*
+@@ -3812,6 +3830,10 @@ static void kvm_catch_up(void)
+ 			__atomic_add_fetch(&kvm_laps, 1, __ATOMIC_RELAXED);
+ 			head = kvm_drop_all(h2);
+ 			unmapped = 1;
++		} else if (failed && is_borrower) {
++			/* too many mappings to split one: whole regions need no split */
++			__atomic_add_fetch(&kvm_full_drops, 1, __ATOMIC_RELAXED);
++			head = kvm_drop_all(head);
+ 		}
+ 		if (unmapped)
+ 			__atomic_add_fetch(&kvm_replays, 1, __ATOMIC_RELAXED);
+@@ -3896,11 +3918,10 @@ void os_cohost_kvm_catch_up(void)
+  * Shootdowns: the child holds its CPU with interrupts off, as before, and a
+  * flusher waits for that CPU.
+  *
+- * Faults early on. A borrower cloned from the kernel process relies on
+- * every vmalloc page it touches before cohost_setup_entries() being mapped
+- * by the fork: until then SIGSEGV is blocked (the spawner's mask), and a
+- * fault there kills it. Here none is mapped. What runs before the handlers
+- * are in:
++ * Faults early on. In a borrower cloned from the kernel process nearly
++ * every vmalloc page it touches before cohost_setup_entries() was mapped by
++ * the fork, and home_borrower() lets SIGSEGV in for the rest. Here none is
++ * mapped. What runs before the handlers are in:
+  *  - tmpl_child(), home_borrower(), borrower_start(): the shared image,
+  *    host TLS, T's private memory, the borrower's own stack and struct home
+  *    (physmem). struct lend_home was the exception: it sat on the forking
+@@ -5136,12 +5157,17 @@ static __attribute__((no_stack_protector)) void
+ cohost_shoot_handler(int sig, siginfo_t *si, void *ctx)
+ {
+ 	struct shoot_req *q = si->si_value.sival_ptr;
++	unsigned long s, n, top = guest_range_top;
+ 	int seq;
+ 
+ 	if (si->si_code != SI_QUEUE || q < shoot_req || q >= shoot_req + COHOST_MAX_CPUS)
+ 		return;		/* not a shootdown: someone else's signal */
+ 	seq = __atomic_load_n(&q->seq, __ATOMIC_ACQUIRE);
+-	wd_sys(__NR_munmap, q->start, q->len, 0, 0, 0);
++	/* os_cohost_drop_wide(), without errno */
++	s = q->start;
++	n = q->len;
++	while (wd_sys(__NR_munmap, s, n, 0, 0, 0) && s < top && n < top - s)
++		n = 2 * n < top - s ? 2 * n : top - s;
+ 	__atomic_store_n(&q->ack, seq, __ATOMIC_RELEASE);
+ 	wd_sys(__NR_futex, (long) &q->ack, FUTEX_WAKE, 1, 0, 0);
+ }
+diff --git a/arch/um/os-Linux/signal.c b/arch/um/os-Linux/signal.c
+index 0668a7ed9..450571d3f 100644
+--- a/arch/um/os-Linux/signal.c
++++ b/arch/um/os-Linux/signal.c
+@@ -262,9 +262,10 @@ static void timer_real_alarm_handler(mcontext_t *mc)
+ {
+ 	struct uml_pt_regs regs;
+ 
+-	if (mc != NULL)
++	if (mc != NULL) {
+ 		get_regs_from_mc(&regs, mc);
+-	else
++		regs.is_user = 0;	/* a quiescent state for RCU otherwise */
++	} else
+ 		memset(&regs, 0, sizeof(regs));
+ 	if (__builtin_expect(cohost_dead_borrower, 0))
+ 		cohost_death_panic();

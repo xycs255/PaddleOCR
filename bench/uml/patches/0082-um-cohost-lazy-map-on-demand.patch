@@ -1,0 +1,944 @@
+Subject: [PATCH] um: cohost: map a co-hosted mm on demand, with neighbours
+
+A fork child's first sync makes one host mmap() (about 2.7 us on the
+phone) for each present PTE, 8 to 25 thousand for a child of zygote. Most
+are useless: fork makes the child's PTEs old, an old page is mapped without
+read access, and the first touch faults all the same.
+
+Two switches on the kernel command line, both off by default, and
+writable at run time under /sys/module/kernel/parameters:
+
+cohost_lazy=1
+ - A fork child starts with nothing mapped. Its borrower has just unmapped
+   the guest's range, so the marks of all levels are cleared under the
+   page_table_lock, the home is set, and no host call is made. Only
+   borrower_start()'s own successful munmap() allows that; otherwise the
+   child is synced in full as before (counted, said once). A program that
+   just exec'd is still synced at once: few pages, all about to be used.
+ - A sync unmaps an old or PROT_NONE page rather than mapping it without
+   read access, runs of adjacent ones with one munmap().
+ - A guest fault whose PTE already allows the access sets the young (and
+   dirty) bit and maps the page under the PTE lock, without
+   handle_page_fault(). The same fault right again (address, pc, no
+   syscall in between) takes the full path, so a fault that mapping does
+   not cure is no worse off than before.
+
+cohost_around=N (pages, up to 32)
+ - A guest fault also maps neighbours in the aligned N-page window of the
+   same VMA whose PTEs are present but, as far as the PTE tells, not
+   mapped. Those that fit into the fault's own mmap() are free; at most 3
+   more mmap()s are made, about the cost of the one fault they must save.
+   Old neighbours become young, clean ones stay read-only.
+
+um_tlb_batch=1 now also unmaps runs of marked PTEs with one munmap().
+Which physical page is mapped for a user PTE is decided in one function,
+cohost_phys_of().
+
+Races: user PTEs change only under mm->page_table_lock, which is held here
+from the read of the PTE until the mmap() is done and the mark cleared. A
+later change flushes after it, and that munmap() takes our mapping away; an
+earlier one has left the new PTE for us to read, and its late flush only
+makes the page fault once more. The comment at um_cohost_map_fault() has
+the cases. With both switches off, a fault takes one extra branch, and a
+sync a few predictable tests per PTE.
+
+Counters: the "lazy" line in /proc/cohost and /proc/umlstat.
+
+Compiled for bionic and glibc. Not verified: nothing was booted, neither
+the gain nor the correctness has been seen on a phone.
+---
+diff --git a/arch/um/include/asm/processor-generic.h b/arch/um/include/asm/processor-generic.h
+index 599c118bb..c5deb8e8e 100644
+--- a/arch/um/include/asm/processor-generic.h
++++ b/arch/um/include/asm/processor-generic.h
+@@ -49,6 +49,13 @@ struct thread_struct {
+ 	 */
+ 	int cohost_test_exec;
+ 
++	/*
++	 * cohost_lazy: the last guest fault that was resolved without
++	 * handle_page_fault(), and the task's syscall count then: the same
++	 * one again is not (cohost_refault()). Only the task uses it.
++	 */
++	unsigned long refault_addr, refault_pc, refault_nsys;
++
+ 	/* Contains variable sized FP registers */
+ 	struct pt_regs regs;
+ };
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+index dbd406d48..96762ee38 100644
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -39,6 +39,17 @@ extern unsigned long long um_user_shoot_ns, um_user_shoot_max_ns;
+ extern int um_tlb_map_kernel_page(unsigned long addr);
+ extern int um_tlb_kernel_syncing(void);
+ 
++/* cohost_lazy=, cohost_around= (kernel/tlb.c); both 0: off */
++extern int cohost_lazy, cohost_around;
++/* counters for /proc/cohost "lazy", see cohost_stat_show() */
++struct um_lazy_stats {
++	atomic_long_t children, skipped, fast, slow, around_pages, around_mmaps, loops;
++	atomic_long_t fails, fallbacks, unmap_saved;
++};
++extern struct um_lazy_stats um_lazy;
++extern bool um_cohost_lazy_start(struct mm_struct *mm);
++extern bool um_cohost_map_fault(struct mm_struct *mm, unsigned long addr, int is_write);
++
+ extern void flush_tlb_all(void);
+ extern void flush_tlb_mm(struct mm_struct *mm);
+ 
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 155e8a24f..fdea191e0 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -411,6 +411,7 @@ extern unsigned long um_kvm_resyncs, um_kvm_resync_pages, um_kvm_resync_races;
+ extern int os_cohost_fd_test_open(void);
+ extern int os_cohost_fd_owner(int fd);
+ extern void os_cohost_unmap_guest(void);
++extern int os_cohost_take_guest_empty(void);
+ /* the host watchdog, cohost_watchdog=<s>; symbol and counters only read and format */
+ extern int os_cohost_watchdog_start(int secs, int skip, int ncpus,
+ 				    int (*counters)(char *buf, int len),
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 8ae510b59..38f90b873 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -484,13 +484,51 @@ static void cohost_resync_page(struct mm_struct *mm, unsigned long addr)
+ 	mmap_read_unlock(mm);
+ }
+ 
+-int cohost_exec_fault(unsigned long addr, unsigned long ip, int is_write)
++/*
++ * cohost_lazy: a guest fault that needs no handle_page_fault(), because the
++ * PTE allows the access already and only the host mapping is missing. True:
++ * mapped, the guest can go on.
++ *
++ * If the host refuses the access for some other reason, with the page mapped
++ * (nothing known does that; a host page it cannot allocate comes close, a
++ * SIGBUS that ends up here), mapping it again changes nothing, and this would
++ * say "done" for ever. So the very same fault again -- address and pc, with
++ * no syscall of this task in between -- takes the full path, as often as it
++ * comes: then the task is exactly where it would be with cohost_lazy=0. A
++ * page that a sibling's flush drops before the instruction ran again looks
++ * the same, and only pays for the full path; so does an instruction in a loop
++ * whose page is dropped once per round. The full path leaves the record
++ * alone; another fault through here replaces it. (A new task has none:
++ * copy_thread() starts from INIT_THREAD.)
++ *
++ * The fault does not count as a minor fault of the task (maj_flt/min_flt,
++ * PGFAULT), as a TLB refill in hardware does not.
++ */
++static bool cohost_refault(struct mm_struct *mm, unsigned long addr,
++			   unsigned long ip, int is_write)
++{
++	struct thread_struct *t = &current->thread;
++	unsigned long nsys = t->cohost_home ? t->cohost_home->nsys : 0;
++
++	if (t->refault_pc == ip && t->refault_addr == addr && t->refault_nsys == nsys) {
++		atomic_long_inc(&um_lazy.loops);
++	} else if (um_cohost_map_fault(mm, addr, is_write)) {
++		t->refault_addr = addr;
++		t->refault_pc = ip;
++		t->refault_nsys = nsys;
++		atomic_long_inc(&um_lazy.fast);
++		return true;
++	}
++	atomic_long_inc(&um_lazy.slow);
++	return false;
++}
++
++static __always_inline int cohost_fault_full(unsigned long addr, unsigned long ip,
++					     int is_write, bool around)
+ {
+ 	const struct cohost_test_ops *ops = READ_ONCE(cohost_test_ops);
+ 	int code, err;
+ 
+-	CXT("cx fault", addr, ip);
+-	cohost_hot_inc(faults);
+ 	err = handle_page_fault(addr, ip, is_write, 1, &code);
+ 	if (err) {
+ 		/* in a trampoline of ours that is gone: back to the svc */
+@@ -520,12 +558,31 @@ int cohost_exec_fault(unsigned long addr, unsigned long ip, int is_write)
+ 	 */
+ 	CXT("cx fault resolved", current->mm->context.sync_tlb_range_from,
+ 	    current->mm->context.sync_tlb_range_to);
+-	cohost_resync_page(current->mm, addr);
++	/*
++	 * around (cohost_lazy, cohost_around): the page and its neighbours
++	 * straight from their PTEs, as far as the sync would not map them. If
++	 * that does not work -- the PTE does not allow the access yet, the
++	 * host refused -- the old way does it.
++	 */
++	if (!around || !um_cohost_map_fault(current->mm, addr, is_write))
++		cohost_resync_page(current->mm, addr);
+ 	err = um_tlb_sync(current->mm);
+ 	CXT("cx fault synced", err, 0);
+ 	return err;
+ }
+ 
++int cohost_exec_fault(unsigned long addr, unsigned long ip, int is_write)
++{
++	CXT("cx fault", addr, ip);
++	cohost_hot_inc(faults);
++	if (likely(!(READ_ONCE(cohost_lazy) | READ_ONCE(cohost_around))))
++		return cohost_fault_full(addr, ip, is_write, false);
++	/* what is still marked is synced on the way out, cohost_exec_user_exit() */
++	if (READ_ONCE(cohost_lazy) && cohost_refault(current->mm, addr, ip, is_write))
++		return 0;
++	return cohost_fault_full(addr, ip, is_write, true);
++}
++
+ /*
+  * Kernel code in the borrower touched kernel memory this process never
+  * mapped: what the kernel process gets from um_tlb_sync(&init_mm) on a
+@@ -615,6 +672,7 @@ static int cohost_child_main(void *p)
+ 	struct mm_struct *mm = current->mm;
+ 	long err;
+ 	u64 t0 = os_cohost_now_ns(), t1, t2;
++	bool forked = !current->thread.cohost_pending;
+ 
+ 	local_irq_enable();
+ 	cohost_kill_arm();
+@@ -633,8 +691,16 @@ static int cohost_child_main(void *p)
+ 			task_pid_nr(current), current->comm, os_cohost_host_pid());
+ 	}
+ 	t1 = os_cohost_now_ns();
++	/*
++	 * cohost_lazy: a fork child maps nothing yet (um_cohost_lazy_start()),
++	 * and the sync finds nothing to do. Not a program that just exec'd,
++	 * here or in cohost_exec_flush(): its mm holds a handful of pages, the
++	 * stack and data the exec wrote, all about to be used. Mapping each
++	 * now is cheaper than a fault for it.
++	 */
+ 	mmap_read_lock(mm);
+-	flush_tlb_mm(mm);
++	if (!READ_ONCE(cohost_lazy) || !forked || !um_cohost_lazy_start(mm))
++		flush_tlb_mm(mm);
+ 	mmap_read_unlock(mm);
+ 	err = um_tlb_sync(mm);
+ 	if (err) {
+@@ -1028,6 +1094,25 @@ void cohost_stat_show(struct seq_file *m, const char *prefix)
+ 			   atomic_long_read(&um_tlb_mmaps), atomic_long_read(&um_tlb_old_mmaps),
+ 			   atomic_long_read(&um_tlb_batched), atomic_long_read(&um_tlb_batched_saved));
+ 	}
++	/*
++	 * cohost_lazy=, cohost_around=: fork children that started with
++	 * nothing mapped, and the present PTEs that saved an mmap() each;
++	 * guest faults resolved from the PTE alone, and those that took the
++	 * full path; pages mapped beside a faulting one, and the mmap() calls
++	 * that took beyond the fault's own; loops, the same fault right
++	 * again (part of slow; see cohost_refault()). fails: host mmap()s
++	 * refused; fallbacks: children synced in full after all; unmap_saved:
++	 * munmap() calls saved by runs, um_tlb_batch=1's too.
++	 */
++	seq_printf(m, "%slazy mode %d around %d children %ld ptes_skipped %ld refault_fast %ld "
++		   "refault_slow %ld around_pages %ld around_mmaps %ld loops %ld fails %ld "
++		   "fallbacks %ld unmap_saved %ld\n", prefix,
++		   READ_ONCE(cohost_lazy), READ_ONCE(cohost_around),
++		   atomic_long_read(&um_lazy.children), atomic_long_read(&um_lazy.skipped),
++		   atomic_long_read(&um_lazy.fast), atomic_long_read(&um_lazy.slow),
++		   atomic_long_read(&um_lazy.around_pages), atomic_long_read(&um_lazy.around_mmaps),
++		   atomic_long_read(&um_lazy.loops), atomic_long_read(&um_lazy.fails),
++		   atomic_long_read(&um_lazy.fallbacks), atomic_long_read(&um_lazy.unmap_saved));
+ 	/*
+ 	 * 0057: irqoff counts the shootdowns sent with interrupts off (sent
+ 	 * like the rest now); gone, a home that exited first; lost, none
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 2a023848f..0ffaa5316 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2000 - 2007 Jeff Dike (jdike@{addtoit,linux.intel}.com)
+  */
+ 
++#include <linux/log2.h>
+ #include <linux/mm.h>
+ #include <linux/module.h>
+ #include <linux/sched/signal.h>
+@@ -19,7 +20,9 @@
+ struct vm_ops {
+ 	struct mm_id *mm_idp;
+ 	int batch;		/* 0077: map runs of contiguous pages with one mmap() */
+-	struct mm_struct *svc;	/* cohost_svc=: the mm, if it has shadow pages, or NULL */
++	int lazy;		/* cohost_lazy: an old PTE is unmapped, not mapped without read access */
++	struct mm_struct *user;	/* a co-hosted user mm: its pages go through cohost_phys_of() */
++	long *forget;		/* only clear the marks, and count the present PTEs here */
+ 
+ 	int (*mmap)(struct mm_id *mm_idp,
+ 		    unsigned long virt, unsigned long len, int prot,
+@@ -228,6 +231,8 @@ atomic_long_t um_tlb_mmaps, um_tlb_old_mmaps;
+  * init_mm (kernel space is synced without the page table lock, see
+  * update_pte_range()) and not for a classic mm (its mappings are stub
+  * commands, already batched there). Counted: tlb_batch calls / pages saved.
++ * Since cohost_lazy (either switch does it): so is a run of marked PTEs that
++ * map nothing any more, with one munmap(); "lazy ... unmap_saved".
+  */
+ static int um_tlb_batch;
+ core_param(um_tlb_batch, um_tlb_batch, int, 0644);
+@@ -247,6 +252,81 @@ static int pte_host_prot(pte_t val)
+ 	return (r ? UM_PROT_READ : 0) | (w ? UM_PROT_WRITE : 0) | (x ? UM_PROT_EXEC : 0);
+ }
+ 
++/*
++ * cohost_lazy=1 (kernel command line, or /sys/module/kernel/parameters at run
++ * time; 0, off, by default): co-hosted user mms map less ahead of use.
++ *  - A fork child's borrower starts with an empty guest range, and the whole
++ *    mm counts as synced: um_cohost_lazy_start() clears the marks and maps
++ *    nothing. It used to be one mmap() per present page.
++ *  - A sync unmaps a page whose PTE is old instead of mapping it without read
++ *    access, adjacent ones with one munmap(): lazy_unmaps().
++ *  - A guest fault on a page whose PTE allows the access already (never
++ *    mapped, dropped by a flush, or old) maps it without the whole of
++ *    handle_page_fault(): um_cohost_map_fault().
++ * cohost_around=N (pages, a power of two or rounded down to one, at most 32;
++ * 0, off, by default; works with or without cohost_lazy=1): a guest fault
++ * also maps neighbours of its page that have a PTE but, as far as known, no
++ * mapping in the host.
++ *
++ * All of it rests on one state that co-hosted mode has had since C2.3: "PTE
++ * present, no mark, not mapped in the host". The guest's touch faults, and
++ * the fault path maps the page. What must never exist is the opposite, a
++ * host mapping its PTE no longer allows, with nothing on its way to remove
++ * it; see um_cohost_map_fault() for why the code here cannot make one.
++ *
++ * Nothing in the kernel needs a guest page mapped in the host: uaccess
++ * (raw_copy_from_user() and everything built on it, strncpy_from_user(),
++ * strnlen_user(), clear_user(), the futex operations: skas/uaccess.c) walks
++ * the page tables and goes through the linear map, signal frames
++ * (arch/arm64/um/signal.c) and ptrace go through those or get_user_pages(),
++ * and no host system call is given a guest address (kgslpt bounces its
++ * buffers). The host's own signal frames are on the entry stack. The one
++ * reader is the watchdog's backtrace of guest code, with process_vm_readv():
++ * it ends at a page that is not mapped.
++ */
++int cohost_lazy, cohost_around;
++core_param(cohost_lazy, cohost_lazy, int, 0644);
++core_param(cohost_around, cohost_around, int, 0644);
++struct um_lazy_stats um_lazy;
++
++/*
++ * The physical page (an address, as phys_mapping() takes it) that the host
++ * maps at addr of a co-hosted user mm for this present PTE: the only place
++ * that decides it, for syncs and faults alike. The page table lock is held.
++ *
++ * cohost_svc=: code whose svc instructions are branches is mapped from a
++ * page of its own, its shadow; the PTE says nothing of it.
++ */
++static unsigned long cohost_phys_of(struct mm_struct *mm, unsigned long addr, pte_t pte)
++{
++	unsigned long phys = pte_val(pte) & PAGE_MASK, shadow;
++
++	if (READ_ONCE(mm->context.svc) && pte_exec(pte) && !pte_write(pte)) {
++		shadow = cohost_svc_phys(mm, addr, phys);
++		if (shadow)
++			return shadow;
++	}
++	return phys;
++}
++
++/*
++ * cohost_lazy: this present PTE gets no mapping at all. That is one the guest
++ * cannot read: PROT_NONE, or old. (Execute alone does not count: every UML
++ * PTE but a PROT_NONE one is executable, so pte_host_prot() of any old page,
++ * data as well, is PROT_EXEC, and "nothing to map" would never be true.) The
++ * difference for the guest: running code in an old page faults once, and the
++ * page is young then, as it is after a read. It used to run on without the
++ * kernel ever seeing it, so reclaim took code in use for idle. For the host,
++ * a munmap() is cheaper than an mmap(), and leaves no VMA behind.
++ *
++ * It must be a munmap(), not nothing: a page that was mapped while young and
++ * was made old by something that does not flush is still mapped.
++ */
++static inline bool lazy_unmaps(struct vm_ops *ops, pte_t val)
++{
++	return unlikely(ops->lazy) && !(pte_host_prot(val) & UM_PROT_READ);
++}
++
+ /*
+  * pte[0] is present, needs a sync, and is snap[0]; it maps phys with prot.
+  * How many PTEs from there (at most UM_TLB_BATCH_MAX, none at or past end)
+@@ -258,9 +338,9 @@ static int pte_host_prot(pte_t val)
+  * the compare-and-swap that clears the mark would fail for that page alone
+  * and leave it marked, exactly as for a single page.
+  */
+-static unsigned int pte_run(pte_t *pte, unsigned long addr, unsigned long end,
+-			    unsigned long phys, int fd, int prot, pte_t *snap,
+-			    struct mm_struct *svc)
++static unsigned int pte_run(struct mm_struct *mm, pte_t *pte, unsigned long addr,
++			    unsigned long end, unsigned long phys, int fd, int prot,
++			    pte_t *snap)
+ {
+ 	unsigned int n = 1;
+ 
+@@ -271,19 +351,56 @@ static unsigned int pte_run(pte_t *pte, unsigned long addr, unsigned long end,
+ 
+ 		if (!pte_needsync(next) || !pte_present(next))
+ 			break;
+-		nphys = pte_val(next) & PAGE_MASK;
++		nphys = cohost_phys_of(mm, addr + n * PAGE_SIZE, next);
+ 		if (nphys != phys + n * PAGE_SIZE || phys_mapping(nphys, &off) != fd ||
+ 		    pte_host_prot(next) != prot)
+ 			break;
+-		/* cohost_svc=: this one is not mapped from nphys */
+-		if (svc && pte_exec(next) && !pte_write(next) &&
+-		    cohost_svc_phys(svc, addr + n * PAGE_SIZE, nphys))
++		snap[n++] = next;
++	}
++	return n;
++}
++
++/*
++ * The same for the PTEs that need their page unmapped: how many from pte[0]
++ * (snap[0]) on can one munmap() cover. Only PTEs with a mark of their own:
++ * an unmarked one in between is usually unmapped too, but it may also be a
++ * mapping this walk must not touch (a host device mapping, hostdev.c, has
++ * no PTEs at all, so nothing here would ever map it again).
++ */
++static unsigned int unmap_run(struct vm_ops *ops, pte_t *pte, unsigned long addr,
++			      unsigned long end, pte_t *snap)
++{
++	unsigned int n = 1;
++
++	while (n < UM_TLB_BATCH_MAX && addr + n * PAGE_SIZE < end) {
++		pte_t next = READ_ONCE(pte[n]);
++
++		if (!pte_needsync(next) || (pte_present(next) && !lazy_unmaps(ops, next)))
+ 			break;
+ 		snap[n++] = next;
+ 	}
+ 	return n;
+ }
+ 
++/*
++ * um_cohost_lazy_start(): the marks go, and nothing is done in the host.
++ * Relaxed: the page table lock orders this against every other writer.
++ */
++static void forget_pte_range(pte_t *pte, unsigned long addr, unsigned long end,
++			     long *present)
++{
++	for (; addr < end; pte++, addr += PAGE_SIZE) {
++		pte_t val = READ_ONCE(*pte);
++
++		if (!pte_needsync(val))
++			continue;
++		cmpxchg_relaxed(&pte_val(*pte), pte_val(val),
++				pte_val(pte_mkuptodate(val)));
++		if (pte_present(val))
++			(*present)++;
++	}
++}
++
+ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 				   unsigned long end,
+ 				   struct vm_ops *ops)
+@@ -292,6 +409,10 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 	int ret = 0;
+ 
+ 	pte = pte_offset_kernel(pmd, addr);
++	if (unlikely(ops->forget)) {
++		forget_pte_range(pte, addr, end, ops->forget);
++		return 0;
++	}
+ 	do {
+ 		unsigned int run = 1;	/* 0077: PTEs this round covers */
+ 		pte_t snap[UM_TLB_BATCH_MAX];
+@@ -316,22 +437,16 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 		if (!pte_needsync(val))
+ 			continue;
+ 
+-		if (pte_present(val)) {
++		if (pte_present(val) && !lazy_unmaps(ops, val)) {
+ 			__u64 offset;
+-			unsigned long phys = pte_val(val) & PAGE_MASK, shadow = 0;
+-			int r, w, x, prot, fd;
++			unsigned long phys = ops->user ? cohost_phys_of(ops->user, addr, val) :
++							 pte_val(val) & PAGE_MASK;
++			int fd = phys_mapping(phys, &offset);
++			int r, w, x, prot;
+ 
+ 			r = pte_read(val);
+ 			w = pte_write(val);
+ 			x = pte_exec(val);
+-			/*
+-			 * cohost_svc=: code whose svc instructions are branches
+-			 * is mapped from a page of its own; the PTE says nothing
+-			 * of it. Mapped alone, never as part of a run.
+-			 */
+-			if (ops->svc && x && !w)
+-				shadow = cohost_svc_phys(ops->svc, addr, phys);
+-			fd = phys_mapping(shadow ? shadow : phys, &offset);
+ 			if (!pte_young(val)) {
+ 				r = 0;
+ 				w = 0;
+@@ -342,10 +457,9 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 			       (w ? UM_PROT_WRITE : 0) |
+ 			       (x ? UM_PROT_EXEC : 0);
+ 
+-			if (ops->batch && fd >= 0 && !shadow) {
++			if (ops->batch && fd >= 0) {
+ 				snap[0] = val;
+-				run = pte_run(pte, addr, end, phys, fd, prot, snap,
+-					      ops->svc);
++				run = pte_run(ops->user, pte, addr, end, phys, fd, prot, snap);
+ 			}
+ 			ret = ops->mmap(ops->mm_idp, addr, run * PAGE_SIZE,
+ 					prot, fd, offset);
+@@ -356,12 +470,19 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 			atomic_long_inc(&um_tlb_mmaps);
+ 			if (!pte_young(val))
+ 				atomic_long_inc(&um_tlb_old_mmaps);
+-		} else
+-			ret = ops->unmap(ops->mm_idp, addr, PAGE_SIZE);
++		} else {
++			if (ops->batch || ops->lazy) {
++				snap[0] = val;
++				run = unmap_run(ops, pte, addr, end, snap);
++			}
++			ret = ops->unmap(ops->mm_idp, addr, run * PAGE_SIZE);
++			if (run > 1 && !ret)
++				atomic_long_add(run - 1, &um_lazy.unmap_saved);
++		}
+ 
+ 		cmpxchg(&pte_val(*pte), pte_val(val),
+ 			pte_val(pte_mkuptodate(val)));
+-		/* 0077: the rest of a run, each against its own snapshot, after the mmap() */
++		/* 0077: the rest of a run, each against its own snapshot, after the mmap() (or munmap()) */
+ 		if (run > 1 && !ret) {
+ 			unsigned int i;
+ 
+@@ -505,7 +626,7 @@ void um_flush_tlb_kernel_range(unsigned long start, unsigned long end)
+ static int __um_tlb_sync_locked(struct mm_struct *mm)
+ {
+ 	pgd_t *pgd;
+-	struct vm_ops ops;
++	struct vm_ops ops = { };
+ 	unsigned long addr, next;
+ 	int ret = 0;
+ 
+@@ -523,16 +644,17 @@ static int __um_tlb_sync_locked(struct mm_struct *mm)
+ 		return 0;
+ 
+ 	ops.mm_idp = &mm->context.id;
+-	ops.batch = 0;
+-	ops.svc = NULL;
+ 	if (mm->context.cohost) {
+ 		/* Leave the range marked until its own process syncs it. */
+ 		if (!os_cohost_is_borrower())
+ 			return 0;
+ 		ops.mmap = kern_map;
+ 		ops.unmap = kern_unmap;
+-		ops.batch = READ_ONCE(um_tlb_batch) && mm != &init_mm;
+-		ops.svc = READ_ONCE(mm->context.svc) ? mm : NULL;
++		if (mm != &init_mm) {
++			ops.user = mm;
++			ops.batch = READ_ONCE(um_tlb_batch);
++			ops.lazy = READ_ONCE(cohost_lazy);
++		}
+ 	} else if (mm == &init_mm) {
+ 		ops.mmap = kern_map;
+ 		ops.unmap = kern_unmap_logged;
+@@ -590,15 +712,10 @@ static int __um_tlb_sync_locked(struct mm_struct *mm)
+  * thread ever blocks, so it no longer needs this CPU to take an IPI. The
+  * loop stays, as defence in depth (kvm_shoot() is still an IPI).
+  */
+-static int __um_tlb_sync(struct mm_struct *mm)
++static inline unsigned long user_ptl_lock(struct mm_struct *mm)
+ {
+ 	unsigned long flags;
+-	int ret;
+ 
+-	if (mm == &init_mm) {
+-		guard(spinlock_irqsave)(&mm->page_table_lock);
+-		return __um_tlb_sync_locked(mm);
+-	}
+ 	WARN_ON_ONCE(irqs_disabled());
+ 	local_irq_save(flags);
+ 	while (!spin_trylock(&mm->page_table_lock)) {
+@@ -606,11 +723,347 @@ static int __um_tlb_sync(struct mm_struct *mm)
+ 		cpu_relax();
+ 		local_irq_save(flags);
+ 	}
++	return flags;
++}
++
++static int __um_tlb_sync(struct mm_struct *mm)
++{
++	unsigned long flags;
++	int ret;
++
++	if (mm == &init_mm) {
++		guard(spinlock_irqsave)(&mm->page_table_lock);
++		return __um_tlb_sync_locked(mm);
++	}
++	flags = user_ptl_lock(mm);
+ 	ret = __um_tlb_sync_locked(mm);
+ 	spin_unlock_irqrestore(&mm->page_table_lock, flags);
+ 	return ret;
+ }
+ 
++/* um_cohost_lazy_start(): nothing is mapped, so there is nothing to unmap */
++static int forget_unmap(struct mm_id *mm_idp, unsigned long virt, unsigned long len)
++{
++	return 0;
++}
++
++/*
++ * cohost_lazy: a fork child's first sync, in its new borrower, before it
++ * first runs guest code: the mm is synced as it is, with nothing mapped.
++ * Every mark goes -- in the PTEs and in the tables above them -- and so does
++ * the range; no host call is made. True: done. False: it cannot be done, the
++ * caller marks the mm whole and syncs it as before.
++ *
++ * That is right because this process maps nothing in the guest's range
++ * (os_cohost_take_guest_empty()), so every PTE is in the state "no mark, not
++ * mapped", whatever it says. And clearing only the range would not be enough:
++ * the next um_tlb_mark_sync() far away would stretch the range over all the
++ * marks left, and a sync would map them after all.
++ *
++ * Nobody else can sync the mm meanwhile: only its own process does, and its
++ * only task is current (a thread, which shares its creator's borrower, never
++ * comes here, and a CLONE_VM child that is no thread is made a fork, 0058).
++ * But others may change it: reclaim, another process's process_madvise() or
++ * ptrace. They hold the page_table_lock when they change a PTE. One that did
++ * so before us found no home and sent no shootdown, and there was nothing to
++ * shoot down; one that comes after us finds the home that is set here, before
++ * the lock is dropped, and marks what it changes for a later sync.
++ */
++bool um_cohost_lazy_start(struct mm_struct *mm)
++{
++	unsigned long addr = 0, next, flags;
++	long present = 0;
++	struct vm_ops ops = { .mm_idp = &mm->context.id, .unmap = forget_unmap,
++			      .user = mm, .forget = &present };
++	int me = os_cohost_host_pid();
++	pgd_t *pgd;
++
++	if (!os_cohost_take_guest_empty() || !me || !mm->context.cohost ||
++	    !os_cohost_is_borrower() || mm->context.cohost_home) {
++		atomic_long_inc(&um_lazy.fallbacks);
++		pr_info_once("cohost: cohost_lazy: a new borrower's guest range is not known to be empty: full sync\n");
++		return false;
++	}
++
++	flags = user_ptl_lock(mm);
++	scoped_guard(spinlock, &mm->context.sync_tlb_lock) {
++		WRITE_ONCE(mm->context.cohost_home, me);
++		pgd = pgd_offset(mm, addr);
++		do {
++			next = pgd_addr_end(addr, TASK_SIZE);
++			if (!pgd_present(*pgd)) {
++				if (pgd_needsync(*pgd))
++					pgd_mkuptodate(*pgd);
++			} else
++				update_p4d_range(pgd, addr, next, &ops);
++		} while (pgd++, addr = next, addr < TASK_SIZE);
++		mm->context.sync_tlb_range_from = 0;
++		mm->context.sync_tlb_range_to = 0;
++	}
++	spin_unlock_irqrestore(&mm->page_table_lock, flags);
++	atomic_long_inc(&um_lazy.children);
++	atomic_long_add(present, &um_lazy.skipped);
++	return true;
++}
++
++/*
++ * cohost_around: how many mmap() calls one fault may make beyond its own.
++ * On the phone an mmap() of a page is about 2.7 us; a fault is a host signal
++ * and its return (5 to 8 us), plus the same mmap(). So three of them cost
++ * about what one fault does: they pay for themselves if they save one. A
++ * neighbour that fits into the faulting page's own mmap() -- the next
++ * physical page, the same protection -- costs nothing and is not counted.
++ */
++#define COHOST_AROUND_MMAPS	3
++#define COHOST_AROUND_MAX	32
++
++/* the pages around a fault, inside one VMA and one page table */
++struct around {
++	struct mm_struct *mm;
++	unsigned long addr;		/* of page 0 */
++	pte_t *ptep;			/* its PTE */
++	unsigned int nr;
++	pte_t snap[COHOST_AROUND_MAX];	/* the PTEs, read once */
++	pte_t want[COHOST_AROUND_MAX];	/* what each becomes when mapped; 0: leave it alone */
++};
++
++static unsigned int around_window(void)
++{
++	int n = READ_ONCE(cohost_around);
++
++	return n < 2 ? 1 : rounddown_pow_of_two(min(n, COHOST_AROUND_MAX));
++}
++
++static unsigned long around_phys(struct around *a, unsigned int i)
++{
++	return cohost_phys_of(a->mm, a->addr + i * PAGE_SIZE, a->want[i]);
++}
++
++/* can one mmap() take pages i and i + 1? */
++static bool around_joins(struct around *a, unsigned int i)
++{
++	return pte_present(a->want[i]) && pte_present(a->want[i + 1]) &&
++	       pte_host_prot(a->want[i]) == pte_host_prot(a->want[i + 1]) &&
++	       around_phys(a, i) + PAGE_SIZE == around_phys(a, i + 1);
++}
++
++/*
++ * What a neighbour's PTE becomes if it is mapped along with the fault, or 0.
++ *  - It must be present, and not PROT_NONE.
++ *  - Nothing records what the host maps, but the PTE tells a lot. Old: no
++ *    mapping the guest can read (cohost_lazy: none at all). Marked: the host
++ *    does not have what the PTE says. Young and unmarked: mapped, unless a
++ *    flush dropped it -- to be assumed only if that has just happened to the
++ *    faulting page (dropped), since a flush mostly takes a whole range.
++ *    Mapping one that is mapped is harmless, but costs an mmap() and the
++ *    host's page faults on it, so it is not done on a mere guess.
++ *  - It must come out good for the access that faulted. After a write that
++ *    broke copy-on-write in a fork child, the neighbours are still
++ *    write-protected: a stream of writes would fault on them all the same.
++ * It becomes young: the young bit is only a hint to reclaim, and an old page
++ * would have to stay unreadable. It never becomes dirty, so a clean page is
++ * mapped read-only, as ever, and the first write to it is seen.
++ */
++static pte_t around_want(pte_t val, int need, bool dropped)
++{
++	pte_t new = pte_mkuptodate(pte_mkyoung(val));
++
++	if (!pte_present(val) || !pte_read(val) ||
++	    (pte_young(val) && !pte_needsync(val) && !dropped) ||
++	    !(pte_host_prot(new) & need))
++		return __pte(0);
++	return new;
++}
++
++/*
++ * Pages first..last with one mmap(), and then their PTEs, each only if it
++ * still is its snapshot, as in update_pte_range(). On an error no PTE has
++ * changed, and MAP_FIXED has left the old mapping where it was.
++ */
++static int around_map(struct around *a, unsigned int first, unsigned int last)
++{
++	unsigned long phys = around_phys(a, first);
++	unsigned long long off, last_off;
++	int fd = phys_mapping(phys, &off), err = -EFAULT;
++	unsigned int i;
++
++	if (fd >= 0 && phys_mapping(phys + (last - first) * PAGE_SIZE, &last_off) == fd) {
++		atomic_long_inc(&um_tlb_mmaps);
++		err = kern_map(&a->mm->context.id, a->addr + first * PAGE_SIZE,
++			       (last - first + 1) * PAGE_SIZE, pte_host_prot(a->want[first]),
++			       fd, off);
++	}
++	if (err) {
++		atomic_long_inc(&um_lazy.fails);
++		pr_warn_once("cohost: cohost_lazy/cohost_around: host mmap of %u page(s) failed: %d: left to the full path\n",
++			     last - first + 1, err);
++		return err;
++	}
++	for (i = first; i <= last; i++)
++		cmpxchg(&pte_val(a->ptep[i]), pte_val(a->snap[i]), pte_val(a->want[i]));
++	return 0;
++}
++
++/*
++ * cohost_lazy, cohost_around: a guest fault at addr in current's borrower.
++ * If the PTE as it stands allows the access, map the page from it, and with
++ * cohost_around=N pages of the aligned N-page window around it. True: the
++ * page is mapped for this access, or will be by the um_tlb_sync() that the
++ * caller must do before the guest runs. False: nothing done, take the full
++ * path. Called before handle_page_fault() (cohost_lazy: a refault), and
++ * after it, for the neighbours mostly.
++ *
++ * It is left to that sync if its PTE has a mark: the PTEs a fault has just
++ * put there are all marked, and the sync maps them in runs (um_tlb_batch=1),
++ * out of which one page mapped here would only cut a piece.
++ *
++ * "Allows": present, not PROT_NONE, for a write also writable, and the VMA
++ * agrees. Then handle_pte_fault() would do no more than set the young bit,
++ * and the dirty bit for a write, under the PTE lock, and so does this. (A
++ * write to a page that must be told about it, copy-on-write or a file's
++ * page_mkwrite(), finds the PTE write-protected.) userfaultfd's missing and
++ * minor faults, swap and migration entries have no present PTE; UML has no
++ * userfaultfd write-protect, soft-dirty or NUMA-hinting PTEs. Whether an
++ * instruction fetch is allowed is not asked, as handle_page_fault() does not:
++ * UML has no execute bit.
++ *
++ * Why this never leaves a stale mapping behind. Every change of a user PTE is
++ * made under mm->page_table_lock: UML has no split page table locks. (So is
++ * the freeing of an empty page table under a live VMA, MADV_DONTNEED with
++ * PT_RECLAIM, which holds the mmap lock for reading only; munmap() frees
++ * tables without it, but none that a VMA still found by vma_lookup() needs.)
++ * Here it is held from the first look at the tables until the mmap() is done
++ * and the PTEs are written. So for any change -- munmap, mprotect, fork's
++ * write-protect, copy-on-write, and reclaim, migration, a collapse to a huge
++ * page (not built for UML), process_madvise() or ptrace in another host
++ * process -- there are two cases:
++ *  - It took the lock after us. Then its PTE change is after our mmap(), and
++ *    its flush after its PTE change (under the lock or later): the munmap()
++ *    of that flush, here or by signal (um_cohost_flush_user() reads the home,
++ *    set long before), removes what we mapped, before the page is freed.
++ *    Where that function does not unmap, the change is one this mm's only
++ *    task made itself: that marked the PTE, and its own sync comes before it
++ *    is back in the guest.
++ *  - It took the lock before us. Then we read the new PTE. Its flush may still
++ *    come, and drop our mapping of the new page: the state "not mapped, no
++ *    mark", which the next touch cures.
++ * The order "PTE changed and marked -> we map the new page and clear the mark
++ * -> the old change's munmap()" is thus safe with nothing marked. The mark
++ * may go because the mmap() replaced whatever was mapped at the address. No
++ * page outside [first..last] of a mapped run loses its mark, and the range to
++ * sync stays: the way out of the kernel syncs the rest.
++ *
++ * Holding the lock during the host calls is what a sync does as well. A
++ * shootdown sent meanwhile is answered by a signal handler that takes no
++ * lock (0057). The mmap lock is only tried, for the VMA: whoever holds it for
++ * writing is changing the mm, and the full path knows how to wait for that.
++ */
++bool um_cohost_map_fault(struct mm_struct *mm, unsigned long addr, int is_write)
++{
++	unsigned long page = addr & PAGE_MASK, lo, hi, flags;
++	unsigned int n = around_window(), at, first, last, i, j;
++	unsigned int mmaps = 0, extra;
++	int need = is_write ? UM_PROT_WRITE : UM_PROT_READ;
++	struct vm_area_struct *vma;
++	bool ok = false, dropped;
++	struct around a;
++	pte_t val;
++
++	if (!mmap_read_trylock(mm))
++		return false;
++	vma = vma_lookup(mm, page);
++	if (!vma || !(vma->vm_flags & (is_write ? VM_WRITE : VM_READ | VM_EXEC)))
++		goto out;
++	/* aligned, and smaller than what one page table maps: within one */
++	BUILD_BUG_ON(COHOST_AROUND_MAX > PTRS_PER_PTE);
++	lo = ALIGN_DOWN(page, n * PAGE_SIZE);
++	hi = min(lo + n * PAGE_SIZE, vma->vm_end);
++	lo = max(lo, vma->vm_start);
++
++	flags = user_ptl_lock(mm);
++	/* set by the first sync, before the guest ran; a flush looks for it */
++	if (!mm->context.cohost || !mm->context.cohost_home ||
++	    mm->context.cohost_home != os_cohost_host_pid())
++		goto unlock;
++	a.mm = mm;
++	a.addr = lo;
++	a.nr = (hi - lo) >> PAGE_SHIFT;
++	a.ptep = virt_to_pte(mm, lo);
++	if (!a.ptep)
++		goto unlock;
++	at = (page - lo) >> PAGE_SHIFT;
++	val = READ_ONCE(a.ptep[at]);
++	if (!pte_present(val) || !pte_read(val) || (is_write && !pte_write(val)))
++		goto unlock;
++	/* mapped for this very access once, by the PTE, and yet it faulted */
++	dropped = !pte_needsync(val) && (pte_host_prot(val) & need);
++	for (i = 0; i < a.nr; i++) {
++		if (i == at)
++			continue;
++		a.snap[i] = READ_ONCE(a.ptep[i]);
++		a.want[i] = around_want(a.snap[i], need, dropped);
++	}
++	a.snap[at] = val;
++	val = pte_mkuptodate(pte_mkyoung(val));
++	a.want[at] = is_write ? pte_mkdirty(val) : val;
++
++	first = last = at;
++	if (pte_needsync(a.snap[at])) {
++		/* the sync's; it only has to see that the page is in use */
++		cmpxchg(&pte_val(a.ptep[at]), pte_val(a.snap[at]),
++			pte_val(pte_mkneedsync(a.want[at])));
++		um_tlb_mark_sync(mm, page, page + PAGE_SIZE);
++	} else {
++		/* the page, and all that fits into its mmap() */
++		while (first > 0 && around_joins(&a, first - 1))
++			first--;
++		while (last + 1 < a.nr && around_joins(&a, last))
++			last++;
++		if (around_map(&a, first, last))
++			goto unlock;
++	}
++	ok = true;
++	extra = last - first;
++
++	/*
++	 * Then runs that need an mmap() of their own, a few: the nearest ones
++	 * above, where a stream goes next, then below. One that starts with a
++	 * mark is left to the sync, which is about to come and maps it anyway.
++	 */
++	for (i = last + 1; i < a.nr && mmaps < COHOST_AROUND_MMAPS; i = j + 1) {
++		j = i;
++		if (!pte_present(a.want[i]) || pte_needsync(a.snap[i]))
++			continue;
++		while (j + 1 < a.nr && around_joins(&a, j))
++			j++;
++		if (around_map(&a, i, j))
++			goto count;
++		mmaps++;
++		extra += j - i + 1;
++	}
++	for (i = first; i > 0 && mmaps < COHOST_AROUND_MMAPS; i = j) {
++		j = i - 1;
++		if (!pte_present(a.want[j]) || pte_needsync(a.snap[j]))
++			continue;
++		while (j > 0 && around_joins(&a, j - 1))
++			j--;
++		if (around_map(&a, j, i - 1))
++			goto count;
++		mmaps++;
++		extra += i - j;
++	}
++count:
++	if (extra) {
++		atomic_long_add(extra, &um_lazy.around_pages);
++		atomic_long_add(mmaps, &um_lazy.around_mmaps);
++	}
++unlock:
++	spin_unlock_irqrestore(&mm->page_table_lock, flags);
++out:
++	mmap_read_unlock(mm);
++	return ok;
++}
++
+ /*
+  * Co-hosted mode maps kernel vmalloc pages on first touch, so syncing
+  * init_mm can itself fault -- on a page of this task's own stack not
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index d5438a31f..2c1ade6ab 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -812,6 +812,8 @@ int os_cohost_is_borrower(void)
+ 	return is_borrower;
+ }
+ 
++static __thread int guest_empty;	/* see os_cohost_take_guest_empty() */
++
+ /*
+  * 0053: first thing in every borrower. Its parent is the spawner thread,
+  * which lives as long as the kernel process: SIGKILL when that is gone --
+@@ -852,10 +854,25 @@ static void borrower_start(void)
+ 	 * crash to here.
+ 	 */
+ 	if (guest_range_top)
+-		munmap(NULL, guest_range_top);
++		guest_empty = !munmap(NULL, guest_range_top);
+ 	kvm_new_tag();
+ }
+ 
++/*
++ * cohost_lazy: does this process, a new borrower, map nothing at all in the
++ * guest's range? Only borrower_start()'s own successful munmap() says so,
++ * and only once: whoever asks is about to fill the range. A borrower made
++ * any other way, or on a host whose range was not empty (guest_range_top 0),
++ * says 0, and its task gets the full sync.
++ */
++int os_cohost_take_guest_empty(void)
++{
++	int empty = guest_empty;
++
++	guest_empty = 0;
++	return empty;
++}
++
+ /* This borrower is meant to go now (the end of a test lend). */
+ static void reg_expect_self(void)
+ {

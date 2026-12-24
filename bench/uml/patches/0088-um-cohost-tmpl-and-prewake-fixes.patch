@@ -1,0 +1,429 @@
+Subject: [PATCH] um: cohost_tmpl: look at cgroups before the lock, name lost children, no dump
+
+The check whether the host moved the app reads two cgroup files, which may
+wait for the host's global cgroup lock. It ran under sp_lock with interrupts
+off. Do it before the fork's request, in process context.
+
+A child of the template killed before it ran, together with the template,
+was a zombie nobody knew, and kept the reaper polling. The host now stores
+the child's pid during the clone, and the requester that takes the request
+back passes it to the reaper.
+
+The template blocks every signal: the watchdog does not ask it any more, and
+it is not counted among the registered borrowers.
+
+Also: um: cohost_prewake: no wake-up without a free spin slot
+
+A host thread woken ahead of its CPU that finds no spin slot goes back to
+sleep after a microsecond or two and has to be woken again. Look for a slot
+first, and count it as refused if there is none.
+
+Also say in the comment what the wake-up under pi_lock may cost.
+---
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index e56a05ee5..fbd73eacc 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -429,6 +429,8 @@ extern void os_cohost_tmpl_stats(struct os_cohost_tmpl *o, int want_vmas);
+ extern void os_cohost_tmpl_allow(int shared);
+ /* something of the kernel process's own changed that borrowers inherit: a new template, please */
+ extern void os_cohost_tmpl_stale(void);
++/* did the host's process manager change something? Process context, interrupts on */
++extern void os_cohost_tmpl_check_env(void);
+ /*
+  * 0084: cheaper wake-ups, all off (0) by default; os-Linux/cohost.c, "waking up".
+  * cohost_park_us, um_idle_poll_us: microseconds, at most OS_SPIN_MAX_US.
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 86637cd47..6598ced92 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -152,7 +152,7 @@ static int __init cohost_wake_init(void)
+ 		pr_info("cohost: wake-ups: cohost_park_us=%ld um_idle_poll_us=%ld cohost_prewake=%d, at most %d host threads spin at once\n",
+ 			cohost_park_us, um_idle_poll_us, cohost_prewake, os_spin_limit());
+ 	else
+-		pr_warn("cohost: wake-ups: fewer than two host CPUs to run on: cohost_park_us and um_idle_poll_us do nothing\n");
++		pr_warn("cohost: wake-ups: fewer than two host CPUs to run on: these switches do nothing\n");
+ 	return 0;
+ }
+ late_initcall(cohost_wake_init);
+@@ -923,6 +923,7 @@ static void cohost_tmpl_report(void)
+ 	unsigned long said;
+ 
+ 	os_cohost_tmpl_allow(kimage_is_shared());
++	os_cohost_tmpl_check_env();
+ 	os_cohost_tmpl_stats(&t, 0);
+ 	if (t.clones)
+ 		pr_info_once("cohost: template process %d, made in %llu us: borrowers are cloned from it\n",
+@@ -1284,7 +1285,8 @@ void cohost_stat_show(struct seq_file *m, const char *prefix)
+ 	 * slept after all (M); short: those that did not (the old short spin).
+ 	 * idle_poll: the same for idle CPUs, ns spent polling. prewake: host
+ 	 * threads woken ahead of their CPU; of those, hits got it while still
+-	 * spinning. refused: too many host threads (limit) spun already.
++	 * spinning. refused: too many host threads (limit) spun already, so
++	 * a waiter did not spin, or a host thread was not woken ahead.
+ 	 * park_ns, prewake_ns: spent spinning.
+ 	 */
+ 	{
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index 1dfcd4379..284177bc7 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -93,17 +93,16 @@
+ #include "internal.h"
+ 
+ #ifdef __aarch64__
+-/* x0 flags, x1 stack top, x2 tls (unused without CLONE_SETTLS), x3 fn, x4 arg.
+- * The child calls fn(arg) on the new stack, then exits. */
+-long cohost_raw_clone(unsigned long flags, void *stack, void *tls,
++/* x0 flags, x1 stack top, x2 where the child's pid goes (CLONE_PARENT_SETTID),
++ * x3 fn, x4 arg. The child calls fn(arg) on the new stack, then exits. */
++long cohost_raw_clone(unsigned long flags, void *stack, int *pid,
+ 		      void (*fn)(void *), void *arg);
+ __asm__(
+ 	".text\n.global cohost_raw_clone\n.type cohost_raw_clone,%function\n"
+ 	"cohost_raw_clone:\n"
+ 	"	sub	x1, x1, #16\n"
+ 	"	stp	x3, x4, [x1]\n"
+-	"	mov	x3, x2\n"
+-	"	mov	x2, xzr\n"
++	"	mov	x3, xzr\n"
+ 	"	mov	x4, xzr\n"
+ 	"	mov	x8, #220\n"		/* clone */
+ 	"	svc	#0\n"
+@@ -2896,6 +2895,11 @@ int os_spin_limit(void)
+ 	return __atomic_load_n(&limit, __ATOMIC_RELAXED);
+ }
+ 
++static inline int spin_slot_free(unsigned long long v, unsigned long long now)
++{
++	return !v || (long long) (v - now) <= 0;
++}
++
+ /* A slot to spin in until then, or -1. until is past every time a slot held before. */
+ int os_spin_lease(unsigned long long now, unsigned long long until)
+ {
+@@ -2904,7 +2908,7 @@ int os_spin_lease(unsigned long long now, unsigned long long until)
+ 	for (i = 0; i < n; i++) {
+ 		unsigned long long v = __atomic_load_n(&spin_slot[i], __ATOMIC_RELAXED);
+ 
+-		if ((!v || (long long) (v - now) <= 0) &&
++		if (spin_slot_free(v, now) &&
+ 		    __atomic_compare_exchange_n(&spin_slot[i], &v, until, 0,
+ 						__ATOMIC_RELAXED, __ATOMIC_RELAXED))
+ 			return i;
+@@ -2982,11 +2986,32 @@ void os_idle_polled(int cpu, int hit, unsigned long long ticks)
+  * it as ever, one after that finds it looking. And a FUTEX_WAKE that comes
+  * too early (home has set 2 but does not sleep yet) or too late (it has had
+  * its CPU and is parked again) loses nothing but the time it was to save.
++ *
++ * Not when every spin slot is taken: home could not wait for its CPU then, it
++ * would go back to sleep and have to be woken again.
++ *
++ * A limit, not measured: the waker holds p->pi_lock, and what its caller
++ * holds, with interrupts off. If the host puts home on the waker's own host
++ * CPU and lets it preempt the waker, home spins there in the waker's place,
++ * for up to PREWAKE_US, and other CPUs may wait for those locks. Compare the
++ * long wake-ups with this off and on.
+  */
+ void os_cohost_prewake(struct os_cohost_home *home)
+ {
++	unsigned long long now;
++	int i, n;
++
+ 	if (__atomic_load_n(&home->wake, __ATOMIC_RELAXED) != 2)
+ 		return;
++	n = os_spin_limit();
++	now = os_spin_now();
++	for (i = 0; i < n; i++)
++		if (spin_slot_free(__atomic_load_n(&spin_slot[i], __ATOMIC_RELAXED), now))
++			break;
++	if (i == n) {
++		wake_add(uml_curr_cpu(), refused, 1);
++		return;
++	}
+ 	syscall(__NR_futex, &home->wake, FUTEX_WAKE, 1, NULL, NULL, 0);
+ 	wake_add(uml_curr_cpu(), prewakes, 1);
+ }
+@@ -3850,8 +3875,11 @@ void os_cohost_kvm_catch_up(void)
+  * number, so a child that wakes up long after its slot went to someone else
+  * loses as well. A T that is alive and acks needs none of this: nobody
+  * takes that claim back, and the child claims when it gets to run.
+- * A child that lost has no slot: it leaves its pid in tm.orphan for the
+- * reaper, which else takes it for someone else's and polls for it.
++ * A child that lost has no slot: its pid goes to tm.orphan for the reaper,
++ * which else takes it for someone else's and polls for it. The requester
++ * puts it there if T is dead: the child may have been killed too, before it
++ * ran, and tm.kid, which the host sets inside T's clone(), has its pid. If
++ * T is not dead yet the child does it itself.
+  *
+  * What the child has of vmalloc space, against 0037-0051. It starts with
+  * nothing of it mapped. Its position in the unmap log is set, in
+@@ -3909,8 +3937,8 @@ void os_cohost_kvm_catch_up(void)
+  *  - cgroups (cpuset, freezer), oom_score_adj and nice value: Android
+  *    changes them on the kernel process's threads as the app goes to the
+  *    background and back, not on T, and a new borrower should start with
+- *    what the spawner has now. Compared at most once a second
+- *    (tmpl_env_changed()).
++ *    what the spawner has now. Compared at most once a second, before a
++ *    fork (os_cohost_tmpl_check_env()).
+  *
+  * Failure. Whatever goes wrong before the claim is decided ends in the
+  * spawner's own clone for that request, counted ("fallback"). T dead or
+@@ -3928,7 +3956,8 @@ void os_cohost_kvm_catch_up(void)
+ #define TMPL_DEATHS	3
+ #define TMPL_ORPHANS	4
+ #define CLAIM(req)	((unsigned long long) (unsigned int) (req) << 32)
+-#define CLAIM_LOST	0xffffffffULL
++#define CLAIM_LOST	0xffffffffULL	/* the child tells the reaper */
++#define CLAIM_LOST_KID	0xfffffffeULL	/* the requester does */
+ 
+ long cohost_tmpl;
+ 
+@@ -3950,6 +3979,7 @@ static struct {
+ 	struct tmpl_req r;
+ 	long result;			/* pid or -errno */
+ 	unsigned long long t_woke, t_clone0, t_clone1, t_ack;
++	int kid;			/* the host: this request's child, 0: none yet */
+ 	int pid, gen, seen0;		/* the T in use (0: none); its generation */
+ 	int gone;			/* the reaper: the last generation it reaped */
+ 	int gone_status;
+@@ -3958,7 +3988,8 @@ static struct {
+ 	int allowed;
+ 	long cpus;			/* cohost_spawn_cpus when T was made */
+ 	unsigned long made;		/* clones of this T */
+-	unsigned long long env_at;	/* tmpl_env_changed() last looked */
++	unsigned long long env_at;	/* os_cohost_tmpl_check_env() last looked */
++	int env_busy;
+ 	char *region;			/* private memory, the same in every process */
+ 	int orphan[TMPL_ORPHANS];
+ 	/* counters */
+@@ -4008,23 +4039,32 @@ static void __attribute__((noreturn)) tmpl_run(void *fn, void *arg, long unused,
+ 	__builtin_unreachable();
+ }
+ 
++/* pid lost its claim: for the reaper (tmpl_orphan_reap()) */
++static void tmpl_orphan(int pid)
++{
++	int i;
++
++	for (i = 0; i < TMPL_ORPHANS; i++) {
++		int none = 0;
++
++		if (__atomic_compare_exchange_n(&tm.orphan[i], &none, pid, 0,
++						__ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++			break;
++	}
++}
++
+ /* A clone of T, on its own copy of the upper half of tm.region */
+ static void tmpl_child(void *p)
+ {
+ 	struct tmpl_req r = *(struct tmpl_req *) p;
+ 	unsigned long long c = CLAIM(r.req);
+-	int me = syscall(__NR_getpid), i;
++	int me = syscall(__NR_getpid);
+ 
+ 	if (!__atomic_compare_exchange_n(&reg[r.slot].claim, &c, c | (unsigned int) me, 0,
+ 					 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+ 		/* given up: someone else runs this task, on that stack */
+-		for (i = 0; i < TMPL_ORPHANS; i++) {
+-			int none = 0;
+-
+-			if (__atomic_compare_exchange_n(&tm.orphan[i], &none, me, 0,
+-							__ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+-				break;
+-		}
++		if (c != (CLAIM(r.req) | CLAIM_LOST_KID))
++			tmpl_orphan(me);
+ 		syscall(__NR_exit_group, 0);
+ 	}
+ 	/* the requester stores it too, later: here before this can exit */
+@@ -4089,10 +4129,11 @@ static void tmpl_main(void *p)
+ 		/* none after os_cohost_kill_borrowers(), as in spawner_main() */
+ 		if (!__atomic_load_n(&reg_shutdown, __ATOMIC_SEQ_CST)) {
+ 			self_reg = r.slot;	/* the child's copy of it */
++			tm.kid = 0;	/* it is; this maps the page for the host's store */
+ 			tm.t_clone0 = mono_ns();
+ 			__atomic_store_n(&reg[r.slot].t_clone0, tm.t_clone0, __ATOMIC_RELEASE);
+-			pid = cohost_raw_clone(CLONE_FILES | CLONE_PARENT,
+-					       tm.region + TMPL_REGION, NULL, tmpl_child, &r);
++			pid = cohost_raw_clone(CLONE_FILES | CLONE_PARENT | CLONE_PARENT_SETTID,
++					       tm.region + TMPL_REGION, &tm.kid, tmpl_child, &r);
+ 			tm.t_clone1 = mono_ns();
+ 		}
+ 		tm.result = pid;
+@@ -4118,17 +4159,20 @@ static void tmpl_reaped(struct reg *r, int status)
+ static int tmpl_orphan_reap(int pid)
+ {
+ 	siginfo_t si;
+-	int i;
++	int i, found = 0;
+ 
++	/* all of them: it can be there twice, if its slot had a new request already */
+ 	for (i = 0; i < TMPL_ORPHANS; i++) {
+ 		if (__atomic_load_n(&tm.orphan[i], __ATOMIC_ACQUIRE) != pid)
+ 			continue;
++		found = 1;
++		__atomic_store_n(&tm.orphan[i], 0, __ATOMIC_RELEASE);
++	}
++	if (found) {
+ 		memset(&si, 0, sizeof(si));
+ 		syscall(__NR_waitid, P_PID, pid, &si, WEXITED | __WCLONE | WNOHANG, NULL);
+-		__atomic_store_n(&tm.orphan[i], 0, __ATOMIC_RELEASE);
+-		return 1;
+ 	}
+-	return 0;
++	return found;
+ }
+ 
+ /*
+@@ -4169,7 +4213,7 @@ static void tmpl_died(const char *why, long err)
+ 
+ /*
+  * What the host's process manager sets on the kernel process's threads, not
+- * on T: T's against the spawner's, as text. 1: they differ. Under sp_lock.
++ * on T: T's against the spawner's, as text.
+  */
+ static int tmpl_env_read(int pid, int tid, char *b, int len)
+ {
+@@ -4193,23 +4237,35 @@ static int tmpl_env_read(int pid, int tid, char *b, int len)
+ 	return n;
+ }
+ 
+-static int tmpl_env_changed(void)
++/*
++ * Before a fork's request, in process context with interrupts on and without
++ * sp_lock: the host may take its global cgroup lock for the read, and whoever
++ * holds that while it moves an app between cgroups can take milliseconds.
++ * One caller looks, others go on. If T was replaced meanwhile, the new one is
++ * too, for nothing.
++ */
++void os_cohost_tmpl_check_env(void)
+ {
+ 	/* not on the stack: snprintf() and two of these are a lot for a kernel stack */
+ 	static char ours[768], its[768];
++	int pid = __atomic_load_n(&tm.pid, __ATOMIC_RELAXED), n, m;
+ 	unsigned long long now = mono_ns();
+-	int kpid = os_kernel_pid(), n, m;
+ 
+-	if (now - tm.env_at < 1000000000ULL)
+-		return 0;
+-	tm.env_at = now;
++	if (!pid || now - __atomic_load_n(&tm.env_at, __ATOMIC_RELAXED) < 1000000000ULL ||
++	    __atomic_exchange_n(&tm.env_busy, 1, __ATOMIC_ACQUIRE))
++		return;
++	__atomic_store_n(&tm.env_at, now, __ATOMIC_RELAXED);
+ 	if (syscall(__NR_getpriority, PRIO_PROCESS, spawner_tid) !=
+-	    syscall(__NR_getpriority, PRIO_PROCESS, tm.pid))
+-		return 1;
+-	n = tmpl_env_read(kpid, spawner_tid, ours, sizeof(ours));
+-	m = tmpl_env_read(tm.pid, tm.pid, its, sizeof(its));
+-	/* not readable: nothing to go by */
+-	return n > 0 && m > 0 && (n != m || memcmp(ours, its, n));
++	    syscall(__NR_getpriority, PRIO_PROCESS, pid)) {
++		os_cohost_tmpl_stale();
++	} else {
++		n = tmpl_env_read(os_kernel_pid(), spawner_tid, ours, sizeof(ours));
++		m = tmpl_env_read(pid, pid, its, sizeof(its));
++		/* not readable: nothing to go by */
++		if (n > 0 && m > 0 && (n != m || memcmp(ours, its, n)))
++			os_cohost_tmpl_stale();
++	}
++	__atomic_store_n(&tm.env_busy, 0, __ATOMIC_RELEASE);
+ }
+ 
+ /* A new T, through the spawner. 0, or -errno. Under sp_lock. */
+@@ -4242,7 +4298,7 @@ static long tmpl_make(void)
+ 	tm.seen0 = tm.req;
+ 	tm.cpus = __atomic_load_n(&cohost_spawn_cpus, __ATOMIC_RELAXED);
+ 	tm.made = 0;
+-	tm.env_at = t0;
++	__atomic_store_n(&tm.env_at, t0, __ATOMIC_RELAXED);
+ 	/* and before the clone, so that a change after this is not lost */
+ 	__atomic_store_n(&tm.stale, 0, __ATOMIC_SEQ_CST);
+ 	pid = sp_call(i, tm.region + TMPL_STACK, tmpl_main, (void *) (long) tm.gen);
+@@ -4267,7 +4323,7 @@ static long tmpl_give_up(int slot, int req, int dead)
+ {
+ 	struct timespec ms = { 0, 1000000 };
+ 	unsigned long long c = CLAIM(req);
+-	int i;
++	int i, kid;
+ 
+ 	if (!dead) {
+ 		syscall(__NR_kill, tm.pid, SIGKILL);
+@@ -4286,9 +4342,14 @@ static long tmpl_give_up(int slot, int req, int dead)
+ 	/* its last words: it may have acked between the look at ack and its death */
+ 	if (__atomic_load_n(&tm.ack, __ATOMIC_ACQUIRE) == req && tm.result > 0)
+ 		return tm.result;
+-	if (__atomic_compare_exchange_n(&reg[slot].claim, &c, c | CLAIM_LOST, 0,
+-					__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++	if (__atomic_compare_exchange_n(&reg[slot].claim, &c,
++					c | (dead ? CLAIM_LOST_KID : CLAIM_LOST), 0,
++					__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++		kid = __atomic_load_n(&tm.kid, __ATOMIC_ACQUIRE);
++		if (dead && kid > 0)
++			tmpl_orphan(kid);
+ 		return 0;
++	}
+ 	return (long) (c & 0xffffffffULL);	/* the child was first */
+ }
+ 
+@@ -4308,8 +4369,7 @@ static long tmpl_spawn(int slot, void *stack_top, void (*fn)(void *), void *arg)
+ 		tmpl_died("died idle", tm.gone_status);
+ 	if (tm.pid && (knob <= 0 || (knob > 1 && tm.made >= (unsigned long) knob) ||
+ 		       __atomic_load_n(&tm.stale, __ATOMIC_ACQUIRE) ||
+-		       tm.cpus != __atomic_load_n(&cohost_spawn_cpus, __ATOMIC_RELAXED) ||
+-		       tmpl_env_changed())) {
++		       tm.cpus != __atomic_load_n(&cohost_spawn_cpus, __ATOMIC_RELAXED))) {
+ 		/*
+ 		 * It is idle: it dies in its futex wait, or, spinning, sees
+ 		 * the next T's generation with the next T's request.
+@@ -4338,6 +4398,7 @@ static long tmpl_spawn(int slot, void *stack_top, void (*fn)(void *), void *arg)
+ 	tm.r.stack = stack_top;
+ 	tm.r.fn = fn;
+ 	tm.r.arg = arg;
++	tm.kid = 0;
+ 	__atomic_store_n(&reg[slot].claim, CLAIM(req), __ATOMIC_RELAXED);
+ 	t0 = last = mono_ns();
+ 	__atomic_store_n(&tm.req, req, __ATOMIC_RELEASE);
+@@ -5247,6 +5308,12 @@ static void wd_dump(int stalled, unsigned long secs)
+ 
+ 		if (__atomic_load_n(&reg[i].state, __ATOMIC_ACQUIRE) != REG_LIVE || pid <= 0)
+ 			continue;
++		if (reg[i].tmpl) {	/* every signal blocked, runs no kernel code */
++			n = wd_fmt(b, 0, sizeof(b),
++				   "cohost: watchdog: %d is the template process, not asked", pid);
++			wd_say(b, n);
++			continue;
++		}
+ 		for (j = 0; j < nsent && !dup; j++)
+ 			dup = sent[2 * j] == pid && sent[2 * j + 1] == pid;
+ 		if (!dup)
+@@ -5489,7 +5556,7 @@ void os_cohost_reaper_stats(unsigned long *reaped, unsigned long *died,
+ 	int i, top = __atomic_load_n(&reg_top, __ATOMIC_ACQUIRE), n = 0;
+ 
+ 	for (i = 0; i < top; i++)
+-		n += __atomic_load_n(&reg[i].state, __ATOMIC_RELAXED) == REG_LIVE;
++		n += __atomic_load_n(&reg[i].state, __ATOMIC_RELAXED) == REG_LIVE && !reg[i].tmpl;
+ 	*reaped = __atomic_load_n(&reg_reaped, __ATOMIC_RELAXED);
+ 	*died = __atomic_load_n(&reg_died, __ATOMIC_RELAXED);
+ 	*foreign = __atomic_load_n(&reg_foreign, __ATOMIC_RELAXED);
+@@ -5670,7 +5737,7 @@ static void reaper_foreign_add(int pid)
+ 		reaper_foreign[reaper_nforeign++] = pid;
+ }
+ 
+-/* forget the foreign zombies that their owners have reaped */
++/* forget the foreign zombies that their owners have reaped, or tmpl_orphan() named since */
+ static void reaper_foreign_prune(void)
+ {
+ 	siginfo_t si;
+@@ -5678,7 +5745,8 @@ static void reaper_foreign_prune(void)
+ 
+ 	for (k = 0; k < reaper_nforeign; ) {
+ 		memset(&si, 0, sizeof(si));
+-		if (syscall(__NR_waitid, P_PID, reaper_foreign[k], &si,
++		if (tmpl_orphan_reap(reaper_foreign[k]) ||
++		    syscall(__NR_waitid, P_PID, reaper_foreign[k], &si,
+ 			    WEXITED | __WCLONE | WNOWAIT | WNOHANG, NULL) < 0 ||
+ 		    si.si_pid != reaper_foreign[k])
+ 			reaper_foreign[k] = reaper_foreign[--reaper_nforeign];

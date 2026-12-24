@@ -1,0 +1,725 @@
+Subject: [PATCH] um: cohost: svc: a slot does the rest of its stub, and never returns to the site
+
+The slot's way back was a branch behind the svc it stands for. An inline
+hook on a libc stub reads the branch to the slot, moves it correctly into its
+own copy of the prologue and writes over the stub: the slot then returned
+into the middle of the patch, an endless loop or SIGILL.
+
+ - A slot carries the stub's tail itself: error check, ret, and a branch to
+   the errno target. The stub returns there, or to the slot's start for a
+   restart. The guest is still shown the site's pc, tail words included.
+ - If the svc at the site has been written over, the guest's pc is the
+   slot's: an interrupt, a first fault on the trampoline or a signal frame
+   must not lead to the patched site either. That is a page table look per
+   syscall by a slot.
+ - For a tracer the syscall resumes at the pc it sees: it may have put a
+   breakpoint there.
+
+A trampoline the guest unmapped is no longer looked for in what is mapped at
+its address later: pcs there were taken for slots, and became a libc svc.
+
+The slots of a shadow start on a new trampoline page. Pages that may have
+run get no new code: the flush through the kernel's alias need not reach
+instruction caches indexed by the virtual address. Slots are 64 bytes,
+trampolines 8 pages: a libc's four pages of stubs take six.
+
+Also: um: cohost: svc: refuse a thread table inside the kernel's region
+
+It was only checked to be above the guests' range. In a hole of the kernel's
+region a later vmalloc or module mapping would replace it.
+
+Also: um: cohost: svc: a swapped out patch, and a new trampoline at a lost one's address
+
+ - A site whose page is swapped out counted as not written over. But only a
+   private copy goes to swap, and that is what a patched page is: a signal,
+   or a syscall that trapped, sent a moved call into the patch. The slot is
+   right for either, so take it as written over.
+ - A syscall that blocks may come back after the guest unmapped its
+   trampoline and another one took the address: the stub resumed in whatever
+   is in that place now. Once an mm has lost a trampoline, resume at the
+   task's own pc.
+ - svc_tramp_at() read "mapped" and "lost" in no certain order, and could
+   miss a trampoline in between.
+---
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 8ff5b795e..e56a05ee5 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -239,7 +239,7 @@ extern void os_cohost_set_tick(unsigned long ns);
+ struct uml_pt_regs;
+ /* cohost_svc=1|2: syscalls by a branch into the kernel (kernel/cohost_svc.c) */
+ extern int cohost_svc_on;
+-extern int os_cohost_svc_setup(unsigned long guest_top);
++extern int os_cohost_svc_setup(unsigned long kern_end);
+ extern unsigned long os_cohost_svc_stub(void);
+ extern int os_cohost_svc_is_slow(long nr);
+ extern void os_cohost_svc_drop(void);
+@@ -250,7 +250,8 @@ extern void cohost_svc_slow(struct uml_pt_regs *r);
+ extern unsigned long cohost_svc_pc(unsigned long pc);
+ extern void cohost_svc_drop(void);
+ extern unsigned long cohost_svc_begin(struct uml_pt_regs *r, unsigned long slot);
+-extern int cohost_svc_ready(struct uml_pt_regs *r, unsigned long ret);
++extern int cohost_svc_ready(struct uml_pt_regs *r, unsigned long ret, unsigned long slot,
++			    unsigned long *resume);
+ extern int os_cohost_entry_setup(unsigned long guest_top,
+ 				 struct uml_pt_regs *(*regs)(void),
+ 				 void (*syscall_fn)(struct uml_pt_regs *r));
+diff --git a/arch/um/kernel/cohost_svc.c b/arch/um/kernel/cohost_svc.c
+index 7364195d3..9a089ae08 100644
+--- a/arch/um/kernel/cohost_svc.c
++++ b/arch/um/kernel/cohost_svc.c
+@@ -22,8 +22,10 @@
+  * Which pages. Only the host mapping of a page changes: a shadow, a copy
+  * with its svcs rewritten, is mapped in its place by um_tlb_sync(). The
+  * guest's page tables, the page cache, ptrace, /proc/pid/mem and a
+- * copy-on-write all have the original. (What reads the code through its
+- * own mapping, in the guest, sees the branch.) The copy is taken once, so
++ * copy-on-write all have the original. What reads the code through its
++ * own mapping, in the guest, sees the branch: a check of the text against
++ * the file finds a difference, and a raw copy of the branch leads nowhere,
++ * but one relocated by its target works (below). The copy is taken once, so
+  * the original must never change: a page of a file on a read-only
+  * superblock, or of the mm's own executable, which nobody can open for
+  * writing while it runs; not mapped writable. cohost_svc=2 takes any file, for
+@@ -40,6 +42,17 @@
+  * it goes to a slot of its own in a trampoline, a special mapping of the
+  * mm ("[cohost-tramp]" in its maps) near the page. The slot loads the
+  * kernel's address and its own, from which the kernel knows the site.
++ * Behind that it has a copy of what follows the svc, up to the ret: a
++ * syscall comes back into the slot, never into the site. So a slot stands
++ * for the svc wherever a branch to it is: an inline hook moves the first
++ * instructions of a stub somewhere else, writes over them, and calls the
++ * moved ones for the original.
++ *
++ * What the guest sees. A thread in a slot is shown as being at the site, at
++ * the same instruction: to a tracer, a seccomp filter, in a signal frame. If
++ * the svc there has been written over, the thread came by a moved branch and
++ * must not go back to the site: then its pc is the slot's, as it would be
++ * the moved svc's (svc_patched()).
+  *
+  * Families. Shadows and trampolines are shared by an mm and its fork
+  * children (zygote's: their libc is at the same addresses), and dropped at
+@@ -51,7 +64,8 @@
+  * The guest can unmap a trampoline: it is a mapping like any other. Then
+  * the mm goes back to the original pages (svc_lose()), and a thread that
+  * was in a slot, or about to branch there, faults on it and goes on at the
+- * svc it came from (cohost_svc_fault()).
++ * svc it came from (cohost_svc_fault()). If something else is mapped there
++ * by then, the thread runs into that: nobody can tell the two apart.
+  *
+  * If anything fails -- no memory, no gap near enough, a limit reached --
+  * the site keeps trapping, and is counted ("refused").
+@@ -88,24 +102,31 @@ core_param(cohost_svc, cohost_svc_mode, int, 0444);
+ #define SVC_COUNTERS	256		/* per mm, by site; must be a power of 2 */
+ #define SVC_REFUSED	0xff
+ #define SVC_NEAR	(120UL << 20)	/* a b's reach, less some room */
+-#define SVC_SLOT_SIZE	32
+-#define SVC_TRAMP_PAGES	4
++#define SVC_SLOT_SIZE	64
++#define SVC_TRAMP_PAGES	8		/* a libc's four pages of stubs take six */
+ #define SVC_TRAMP_SIZE	(SVC_TRAMP_PAGES * PAGE_SIZE)
+-#define SVC_TRAMP_SLOTS	(SVC_TRAMP_SIZE / SVC_SLOT_SIZE)
++#define SVC_PAGE_SLOTS	(PAGE_SIZE / SVC_SLOT_SIZE)
+ #define SVC_TRAMPS	16		/* per family */
+ #define SVC_SHADOWS	256		/* per family */
+ #define SVC_HASH_BITS	9		/* twice that: there is always an empty bucket */
+ #define SVC_ALL_SHADOWS	8192		/* in all: 32 MiB with 4 KiB pages */
+ #define SVC_LOST_MAX	4		/* trampolines the guest unmapped before we give up */
+ 
+-/* A slot; its svc and what follows are what os-Linux/cohost.c describes */
+-#define SLOT_SVC_NEXT	0x18		/* the pc behind the svc: the way back */
+-#define SLOT_B_WORD	(SLOT_SVC_NEXT / 4)
++/* A slot, as os-Linux/cohost.c describes it */
++#define SLOT_SVC	0x14
++#define SLOT_TAIL	0x18		/* what is behind the site's svc: the way back */
++#define SLOT_ERRNO	0x28		/* where the tail's b.cond leads: a b to its target */
++#define SLOT_SITE	0x30		/* not code: the address of the site's svc */
+ 
+ #define INSN_SVC0	0xd4000001U
+-#define INSN_B		0x14000000U
+-#define INSN_B_MASK	0xfc000000U
+ #define INSN_BRK	0xd4200000U
++#define INSN_RET	0xd65f03c0U
++#define INSN_CMN_4096	0xb140041fU	/* cmn x0, #1, lsl #12 */
++#define INSN_CNEG_HI	0xda809400U	/* cneg x0, x0, hi */
++#define INSN_CMN_4095	0xb13ffc1fU	/* cmn x0, #0xfff */
++#define INSN_BCOND_MASK	0xff00001fU
++#define INSN_B_HI	0x54000008U
++#define INSN_B_HS	0x54000002U
+ 
+ struct svc_family;
+ 
+@@ -113,7 +134,8 @@ struct svc_tramp {
+ 	struct vm_special_mapping sm;
+ 	struct svc_family *fam;
+ 	unsigned long va;
+-	unsigned int idx, used;		/* used: under the family's lock */
++	unsigned int idx;
++	unsigned int full, used;	/* pages, slots taken: under the family's lock */
+ 	struct page *pages[SVC_TRAMP_PAGES + 1];
+ };
+ 
+@@ -137,7 +159,8 @@ struct svc_family {
+ struct cohost_svc_mm {
+ 	struct svc_family *fam;
+ 	unsigned long tramps;		/* bit i: this mm maps fam->tramp[i] */
+-	unsigned long lost;		/* bit i: it did, and the guest unmapped it */
++	unsigned long lost;		/* bit i: it did, and can not use it any more */
++	unsigned long gone;		/* bit i: lost, and off this mm's tree as well */
+ 	/* trapped sites: 24 bits of the address, 8 of a count. Racy, only a hint */
+ 	u32 count[SVC_COUNTERS];
+ };
+@@ -206,12 +229,18 @@ unsigned long cohost_svc_phys(struct mm_struct *mm, unsigned long va, unsigned l
+ 	return sh ? page_to_phys(sh->page) : 0;
+ }
+ 
+-/* The trampoline of this mm that has pc in it; one the guest unmapped, too */
++/*
++ * The trampoline of the current mm that has pc in it. One it lost, too, for
++ * a thread that is still in it, but not when something else is mapped there
++ * now. (mtree_load() takes no lock but RCU's, and the VMA is not looked at:
++ * without a lock it may be freed.)
++ */
+ static struct svc_tramp *svc_tramp_at(struct cohost_svc_mm *svc, unsigned long pc)
+ {
+ 	struct svc_family *fam = svc->fam;
+ 	unsigned int n = smp_load_acquire(&fam->nr_tramps), i;
+-	unsigned long tramps = READ_ONCE(svc->tramps), lost = READ_ONCE(svc->lost);
++	unsigned long tramps = smp_load_acquire(&svc->tramps);	/* before lost: svc_lose() */
++	unsigned long lost = READ_ONCE(svc->lost);
+ 	struct svc_tramp *t, *was = NULL;
+ 
+ 	for (i = 0; i < n; i++) {
+@@ -224,37 +253,93 @@ static struct svc_tramp *svc_tramp_at(struct cohost_svc_mm *svc, unsigned long p
+ 			return t;
+ 		was = t;	/* unless there is a new one at the same place */
+ 	}
++	if (!was)
++		return NULL;
++	smp_rmb();		/* svc_tramp_close() */
++	if ((READ_ONCE(svc->gone) & BIT(was->idx)) && mtree_load(&current->mm->mm_mt, pc))
++		return NULL;
+ 	return was;
+ }
+ 
++/* b, from one address to another within its reach */
++static u32 insn_b(unsigned long from, unsigned long to)
++{
++	return 0x14000000U | (((long) (to - from) >> 2) & 0x03ffffff);
++}
++
++/* Where the b at from leads */
++static unsigned long insn_b_target(u32 insn, unsigned long from)
++{
++	return from + ((long) (s32) (insn << 6) >> 4);
++}
++
++/* Where the b.cond at from leads */
++static unsigned long insn_bcond_target(u32 insn, unsigned long from)
++{
++	return from + ((long) (s32) (insn << 8) >> 13) * 4;
++}
++
+ /*
+- * pc is in a slot: where is that for the guest? At the site's svc up to
+- * and including the slot's own, behind it after that. Read from the slot's
+- * branch back, through the kernel's mapping: the guest's may be gone.
++ * Has the guest written over the svc at site, or mapped something else
++ * there? As uaccess does it: the page table without a lock, then the kernel's
++ * mapping of the page, which is the original, never the shadow. But a guest
++ * that puts back what it once read there puts the branch to the slot. No
++ * page counts as not written, one that is swapped out as written: it is a
++ * private copy, and the slot is right for either. Asked on every syscall that
++ * comes by a slot, from the handlers too: it must not sleep, and be short.
+  */
+-static bool svc_site(struct cohost_svc_mm *svc, unsigned long pc, unsigned long *site)
++static bool svc_patched(unsigned long site, unsigned long slot)
+ {
+-	struct svc_tramp *t = svc_tramp_at(svc, pc);
+-	unsigned long off, slot;
++	pte_t *ptep = virt_to_pte(current->mm, site), pte;
+ 	u32 insn;
+ 
++	if (!ptep)
++		return false;
++	pte = READ_ONCE(*ptep);
++	if (!pte_present(pte))
++		return !pte_none(pte);
++	if (!pfn_valid(pte_pfn(pte)))
++		return false;
++	insn = READ_ONCE(*(u32 *) (page_address(pte_page(pte)) + offset_in_page(site)));
++	return insn != INSN_SVC0 && insn != insn_b(site, slot);
++}
++
++/*
++ * pc is in a slot: what is that for the guest? Up to and including the
++ * slot's svc it is the site's, in the tail the same word behind it, at the
++ * branch behind the tail that one's target. If the site is not there any
++ * more, the slot itself: from its start, since the caller clears the
++ * registers it sets up, or as far as the tail has come. All of it is read
++ * through the kernel's mapping: the guest's may be gone.
++ */
++static bool svc_site(struct cohost_svc_mm *svc, unsigned long pc, unsigned long *to)
++{
++	struct svc_tramp *t = svc_tramp_at(svc, pc);
++	unsigned long off, slot, site;
++	void *p;
++
+ 	if (!t)
+ 		return false;
+-	off = pc - t->va;
+-	slot = off & ~(SVC_SLOT_SIZE - 1UL);
+-	insn = ((u32 *) (page_address(t->pages[slot >> PAGE_SHIFT]) +
+-			 offset_in_page(slot)))[SLOT_B_WORD];
+-	if ((insn & INSN_B_MASK) != INSN_B)
+-		return false;		/* no slot there (yet) */
+-	*site = t->va + slot + SLOT_SVC_NEXT + ((long) (s32) (insn << 6) >> 4);
+-	if (off - slot < SLOT_SVC_NEXT)
+-		*site -= 4;
++	slot = pc & ~(SVC_SLOT_SIZE - 1UL);
++	off = pc - slot;
++	p = page_address(t->pages[(slot - t->va) >> PAGE_SHIFT]) + offset_in_page(slot);
++	site = READ_ONCE(*(unsigned long *) (p + SLOT_SITE));
++	if (!site || off > SLOT_ERRNO)
++		return false;		/* no slot there (yet), or none of its code */
++	if ((READ_ONCE(svc->tramps) & BIT(t->idx)) && svc_patched(site, slot))
++		*to = off < SLOT_TAIL ? slot : pc;
++	else if (off < SLOT_TAIL)
++		*to = site;
++	else if (off < SLOT_ERRNO)
++		*to = site + 4 + (off - SLOT_TAIL);
++	else
++		*to = insn_b_target(*(u32 *) (p + SLOT_ERRNO), pc);
+ 	return true;
+ }
+ 
+ /* ---- The entries, called from os-Linux/cohost.c */
+ 
+-/* The guest was stopped at pc: its site if that is in a slot, else pc */
++/* The guest was stopped at pc: what it is shown for that, see the top */
+ unsigned long cohost_svc_pc(unsigned long pc)
+ {
+ 	struct cohost_svc_mm *svc = current->mm ? READ_ONCE(current->mm->context.svc) : NULL;
+@@ -297,15 +382,15 @@ void cohost_svc_new_thread(void)
+ /*
+  * The stub saved the guest for the syscall at slot but could not know its
+  * pc: returns the one behind the site's svc, as SIGSYS has it, also in r.
+- * A slot nobody knows (guest code that jumped to the stub by itself)
+- * returns behind that slot's svc, which is where the stub would have
+- * trapped. The flags are dead at a site; the rest of PSTATE is what the
+- * last signal frame had.
++ * A slot nobody knows (guest code that jumped to the stub by itself), or
++ * whose site was written over, returns behind that slot's svc, which is
++ * where the stub would have trapped. The flags are dead at a site; the rest
++ * of PSTATE is what the last signal frame had.
+  */
+ unsigned long cohost_svc_begin(struct uml_pt_regs *r, unsigned long slot)
+ {
+ 	struct cohost_svc_mm *svc = READ_ONCE(current->mm->context.svc);
+-	unsigned long pc = slot + SLOT_SVC_NEXT;
++	unsigned long pc = slot + SLOT_TAIL;
+ 
+ 	cohost_hot_inc(svc_fast);
+ 	if (likely(svc))
+@@ -316,21 +401,32 @@ unsigned long cohost_svc_begin(struct uml_pt_regs *r, unsigned long slot)
+ }
+ 
+ /*
+- * On the way out of a syscall that came through the stub; ret is what
+- * cohost_svc_begin() said. 0: there is work, cohost_exec_user_exit() first.
+- * 1: r goes on at the site, at or behind the svc (a restart), and the stub
+- * can load it. 2: r goes elsewhere: a signal handler, a tracer's pc.
++ * On the way out of a syscall that came through the stub by slot; ret is
++ * what cohost_svc_begin() said. 0: there is work, cohost_exec_user_exit()
++ * first. 1: r goes on behind the svc, or at it (a restart), and the stub can
++ * load it: to *resume, which is in the slot. But at r's own pc if the mm has
++ * lost a trampoline (maybe this one, and has a new one at its address by
++ * now), or for a tracer, which may have put a breakpoint there. 2: r goes
++ * elsewhere: a signal handler, a tracer's pc.
+  */
+-int cohost_svc_ready(struct uml_pt_regs *r, unsigned long ret)
++int cohost_svc_ready(struct uml_pt_regs *r, unsigned long ret, unsigned long slot,
++		     unsigned long *resume)
+ {
++	struct cohost_svc_mm *svc = READ_ONCE(current->mm->context.svc);
+ 	unsigned long pc = r->gp[HOST_PC];
++	struct svc_tramp *t;
+ 
+ 	if (read_thread_flags() & _TIF_WORK_MASK)
+ 		return 0;
+ 	/* the way out uses x16 and x17 */
+-	if ((pc == ret || pc == ret - 4) && !r->gp[HOST_X0 + 16] && !r->gp[HOST_X0 + 17])
+-		return 1;
+-	return 2;
++	if ((pc != ret && pc != ret - 4) || r->gp[HOST_X0 + 16] || r->gp[HOST_X0 + 17])
++		return 2;
++	t = svc && likely(!current->ptrace) ? svc_tramp_at(svc, slot) : NULL;
++	if (t && likely(!READ_ONCE(svc->lost)))
++		*resume = pc == ret ? slot + SLOT_TAIL : slot;
++	else
++		*resume = cohost_svc_pc(pc);
++	return 1;
+ }
+ 
+ /* Is another thread of this process running, or going to run, with this TLS? */
+@@ -372,7 +468,7 @@ void cohost_svc_slow(struct uml_pt_regs *r)
+ 	/* gone before anyone can learn that this thread is */
+ 	if (nr == __NR_exit || nr == __NR_exit_group)
+ 		cohost_svc_drop();
+-	if (svc && svc_site(svc, pc, &site)) {
++	if (svc && pc % SVC_SLOT_SIZE == SLOT_TAIL && svc_site(svc, pc, &site)) {
+ 		/* at the slot's svc: the stub did not know this thread, or the number */
+ 		cohost_hot_inc(svc_fallback);
+ 		r->gp[HOST_PC] = site;
+@@ -464,9 +560,9 @@ static void svc_lose(struct mm_struct *mm, struct cohost_svc_mm *svc, struct svc
+ }
+ 
+ /*
+- * munmap() of a trampoline, or an mmap() over it, once it is off the mm's
+- * tree. munmap() may have gone down to holding mmap_lock for reading by now:
+- * still nobody can map anything at the address before this is done.
++ * munmap() of a trampoline, or an mmap() over it. munmap() may have gone down
++ * to holding mmap_lock for reading by now: still nobody can map anything at
++ * the address before this is done.
+  */
+ static void svc_tramp_close(const struct vm_special_mapping *sm, struct vm_area_struct *vma)
+ {
+@@ -480,6 +576,8 @@ static void svc_tramp_close(const struct vm_special_mapping *sm, struct vm_area_
+ 	 */
+ 	if (!svc || !atomic_read(&mm->mm_users) || svc->fam != t->fam || vma->vm_start != t->va)
+ 		return;
++	set_bit(t->idx, &svc->gone);
++	smp_mb__after_atomic();		/* svc_tramp_at(): before lost */
+ 	svc_lose(mm, svc, t);
+ }
+ 
+@@ -625,11 +723,11 @@ static bool svc_match(const u32 *p, unsigned int i, unsigned int n)
+ 	if (p[i] != INSN_SVC0 || !i || i + 4 > n)
+ 		return false;
+ 	/* cmn x0, #1, lsl #12; cneg x0, x0, hi; b.hi <errno>; ret */
+-	if (!(i + 5 <= n && p[i + 1] == 0xb140041f && p[i + 2] == 0xda809400 &&
+-	      (p[i + 3] & 0xff00001f) == 0x54000008 && p[i + 4] == 0xd65f03c0) &&
++	if (!(i + 5 <= n && p[i + 1] == INSN_CMN_4096 && p[i + 2] == INSN_CNEG_HI &&
++	      (p[i + 3] & INSN_BCOND_MASK) == INSN_B_HI && p[i + 4] == INSN_RET) &&
+ 	    /* cmn x0, #0xfff; b.hs <errno>; ret */
+-	    !(p[i + 1] == 0xb13ffc1f && (p[i + 2] & 0xff00001f) == 0x54000002 &&
+-	      p[i + 3] == 0xd65f03c0))
++	    !(p[i + 1] == INSN_CMN_4095 && (p[i + 2] & INSN_BCOND_MASK) == INSN_B_HS &&
++	      p[i + 3] == INSN_RET))
+ 		return false;
+ 	prev = p[i - 1];
+ 	/* movz x8 or w8, #nr */
+@@ -661,7 +759,10 @@ static bool svc_vma_ok(struct mm_struct *mm, struct vm_area_struct *vma)
+ 	return ok;
+ }
+ 
+-/* Can a b in the page at va reach all of [tramp, + SVC_TRAMP_SIZE), and back? */
++/*
++ * Can a b in the page at va reach all of [tramp, + SVC_TRAMP_SIZE)? And a b
++ * there whatever a b.cond in the page does, 1 MiB further at most?
++ */
+ static bool svc_near(unsigned long va, unsigned long tramp)
+ {
+ 	return tramp < va ? va + PAGE_SIZE - tramp <= SVC_NEAR :
+@@ -753,32 +854,57 @@ static struct svc_tramp *svc_tramp_make(struct mm_struct *mm, struct cohost_svc_
+ }
+ 
+ /*
+- * Slot i of t, for the svc at site. Written through the kernel's mapping;
+- * nobody runs it before a shadow with a branch to it is mapped. The slots
+- * next to it, in the same page and cache line, keep their bytes.
++ * The slot at p, which the guest has at slot, for the svc at site, which
++ * matched; src: what is there in the original. The errno target is reached
++ * by a b, so it needs no bti, as for the b.cond.
+  */
+-static void svc_slot_write(struct svc_tramp *t, unsigned int i, unsigned long site)
++static void svc_slot_encode(u32 *p, unsigned long slot, unsigned long stub,
++			    unsigned long site, const u32 *src)
+ {
+-	unsigned long off = i * SVC_SLOT_SIZE, stub = os_cohost_svc_stub();
+-	u32 *p = page_address(t->pages[off >> PAGE_SHIFT]) + offset_in_page(off);
+-	long back = (long) (site + 4) - (long) (t->va + off + SLOT_SVC_NEXT);
++	const unsigned int tail = SLOT_TAIL / 4, last = SLOT_ERRNO / 4;
++	unsigned int cond = src[1] == INSN_CMN_4096 ? 2 : 1, i;	/* the b.cond, in the tail */
+ 
++	for (i = 0; i < SVC_SLOT_SIZE / 4; i++)
++		p[i] = INSN_BRK;
+ 	p[0] = 0xd2800010 | ((stub & 0xffff) << 5);		/* movz x16, #.. */
+ 	p[1] = 0xf2a00010 | (((stub >> 16) & 0xffff) << 5);	/* movk .., lsl #16 */
+ 	p[2] = 0xf2c00010 | (((stub >> 32) & 0xffff) << 5);	/* movk .., lsl #32 */
+ 	p[3] = 0x10ffffb1;					/* adr x17, p[0] */
+ 	p[4] = 0xd61f0200;					/* br x16 */
+-	p[5] = INSN_SVC0;
+-	p[SLOT_B_WORD] = INSN_B | ((back >> 2) & 0x03ffffff);
+-	p[7] = INSN_BRK;
++	p[SLOT_SVC / 4] = INSN_SVC0;
++	for (i = 0; i < cond; i++)
++		p[tail + i] = src[1 + i];
++	p[tail + cond] = (src[1 + cond] & INSN_BCOND_MASK) | ((last - (tail + cond)) << 5);
++	p[tail + cond + 1] = INSN_RET;
++	p[last] = insn_b(slot + SLOT_ERRNO,
++			 insn_bcond_target(src[1 + cond], site + 4 * (1 + cond)));
++	*(unsigned long *) &p[SLOT_SITE / 4] = site;
++}
++
++/*
++ * Slot i of t. Written through the kernel's mapping; nobody runs it before a
++ * shadow with a branch to it is mapped.
++ */
++static void svc_slot_write(struct svc_tramp *t, unsigned int i, unsigned long site,
++			   const u32 *src)
++{
++	unsigned long off = i * SVC_SLOT_SIZE;
++	u32 *p = page_address(t->pages[off >> PAGE_SHIFT]) + offset_in_page(off);
++
++	svc_slot_encode(p, t->va + off, os_cohost_svc_stub(), site, src);
+ 	/* clean to the point of unification: see asm/cacheflush.h on aliases */
+-	flush_icache_range((unsigned long) p, (unsigned long) (p + 8));
++	flush_icache_range((unsigned long) p, (unsigned long) p + SVC_SLOT_SIZE);
+ }
+ 
+ /*
+  * The shadow of page, the guest's at va, with every svc of it that matches
+  * rewritten. Both locks held. If it returns one, that has taken over the
+  * caller's reference to page.
++ *
++ * Its slots start on a new page of the trampoline. The pages before it may
++ * have run, and where instruction caches are indexed by the virtual address,
++ * the flush through the kernel's alias need not find what they hold of the
++ * unused end of such a page.
+  */
+ static struct svc_shadow *svc_shadow_make(struct mm_struct *mm, struct cohost_svc_mm *svc,
+ 					  struct page *page, unsigned long va)
+@@ -788,18 +914,19 @@ static struct svc_shadow *svc_shadow_make(struct mm_struct *mm, struct cohost_sv
+ 	const u32 *src = page_address(page);
+ 	struct svc_tramp *t = NULL;
+ 	struct svc_shadow *sh;
+-	unsigned int i, n = 0, h;
++	unsigned int i, n = 0, pages, next, h;
+ 	u32 *dst;
+ 
+ 	for (i = 0; i < words; i++)
+ 		n += svc_match(src, i, words);
+-	if (n > SVC_TRAMP_SLOTS || fam->nr_shadows == SVC_SHADOWS)
++	pages = DIV_ROUND_UP(n, SVC_PAGE_SLOTS);
++	if (pages > SVC_TRAMP_PAGES || fam->nr_shadows == SVC_SHADOWS)
+ 		return NULL;
+ 	if (atomic_long_inc_return(&svc_nshadows) > SVC_ALL_SHADOWS)
+ 		goto fail;
+ 	for (i = 0; i < fam->nr_tramps; i++) {
+ 		if ((READ_ONCE(svc->tramps) & BIT(i)) && svc_near(va, fam->tramp[i]->va) &&
+-		    fam->tramp[i]->used + n <= SVC_TRAMP_SLOTS) {
++		    fam->tramp[i]->full + pages <= SVC_TRAMP_PAGES) {
+ 			t = fam->tramp[i];
+ 			break;
+ 		}
+@@ -817,18 +944,20 @@ static struct svc_shadow *svc_shadow_make(struct mm_struct *mm, struct cohost_sv
+ 
+ 	dst = page_address(sh->page);
+ 	memcpy(dst, src, PAGE_SIZE);
++	next = t->full * SVC_PAGE_SLOTS;
++	t->full += pages;
+ 	for (i = 0; i < words; i++) {
+ 		unsigned long site = va + i * 4UL, slot;
+ 
+ 		/* the source again: a match looks at words before it */
+ 		if (!svc_match(src, i, words))
+ 			continue;
+-		if (WARN_ON_ONCE(t->used == SVC_TRAMP_SLOTS))
++		if (WARN_ON_ONCE(next == t->full * SVC_PAGE_SLOTS))
+ 			break;		/* it changed; what is rewritten so far is right */
+-		slot = t->va + t->used * SVC_SLOT_SIZE;
+-		svc_slot_write(t, t->used, site);
++		slot = t->va + next * SVC_SLOT_SIZE;
++		svc_slot_write(t, next++, site, &src[i]);
+ 		t->used++;
+-		dst[i] = INSN_B | (((long) (slot - site) >> 2) & 0x03ffffff);
++		dst[i] = insn_b(site, slot);
+ 		atomic_long_inc(&svc_nslots);
+ 		atomic_long_inc(&svc_sites);
+ 	}
+@@ -990,7 +1119,7 @@ void __init cohost_svc_init(void)
+ 	if (os_cohost_svc_stub() >> 48 || host_fp_size < 32 * 16 + 2 * 4)
+ 		err = -EINVAL;
+ 	else
+-		err = os_cohost_svc_setup(cohost_guest_top());
++		err = os_cohost_svc_setup(VMALLOC_END + 2 * PAGE_SIZE);
+ 	if (err) {
+ 		pr_warn("cohost: cohost_svc=%d: not possible here (%d), every syscall traps\n",
+ 			cohost_svc_mode, err);
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index 89923f5b2..f08b440f3 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -1437,7 +1437,12 @@ static void cohost_bad_sigsys(siginfo_t *si, ucontext_t *uc, unsigned long guest
+  *	+0x0c	adr  x17, slot
+  *	+0x10	br   x16
+  *	+0x14	svc  #0			the way out: the trap, as ever
+- *	+0x18	b    site + 4
++ *	+0x18	cmn, cneg, b.hi, ret	what is behind the site's svc, or
++ *		cmn, b.hs, ret		in this form, with the branch to
++ *	+0x28	b    <errno>		its target
++ *	+0x30	.quad site		for the kernel
++ *
++ * and nobody comes back to the site: a slot does the whole rest of the stub.
+  *
+  * cohost_svc_stub, below, is kernel text, which every borrower maps. It
+  * runs in the guest's place, on the guest's stack pointer and the guest's
+@@ -1494,13 +1499,13 @@ static void cohost_bad_sigsys(siginfo_t *si, ucontext_t *uc, unsigned long guest
+  *	the guest is in r->gp and r->fp
+  *  C cohost_svc_exit .. exit_guest	host	entry, then guest: as B; the
+  *	registers are partly the guest's again
+- *  D cohost_svc_exit_guest .. end	guest	guest	all of the guest's; r is x16
+- *	until its last use
++ *  D cohost_svc_exit_guest .. end	guest	guest	all of the guest's; the state
++ *	is x17 until its last use
+  *
+  *  signal		A, D			B, C
+  *  SIGALRM, IPI	guest code: A goes	kernel code: UML's handler,
+  *			back to the slot, D	as in the SIGSYS path. C is
+- *			on to r's pc, and the	started over (cohost_svc_
++ *			on to s->resume, the	started over (cohost_svc_
+  *			interrupt is taken	again) so that a reschedule
+  *			there as in any guest	or signal the interrupt left
+  *			code			is seen before the guest runs
+@@ -1542,7 +1547,9 @@ struct os_cohost_svc {
+ 	unsigned long kirqs;		/* interrupts taken on the host's TLS */
+ 	unsigned int in;		/* this thread is in a syscall */
+ 	unsigned int skip;		/* fallbacks to let pass before registering again */
+-	unsigned long ret;		/* where the current one returns to: site + 4 */
++	/* the current syscall: the slot it came by, what r's pc is behind the svc ... */
++	unsigned long slot, ret;
++	unsigned long resume;		/* ... and where the stub really goes on */
+ };
+ /* the same for the stub; checked below */
+ #define SVC_TP		0x00
+@@ -1552,6 +1559,7 @@ struct os_cohost_svc {
+ #define SVC_TOP		0x20
+ #define SVC_KIRQS	0x28
+ #define SVC_IN		0x30
++#define SVC_RESUME	0x48
+ #define SVC_TABLE_BITS	12
+ #define SVC_TABLE_SIZE	(1UL << SVC_TABLE_BITS)
+ #define SVC_NR		512	/* cohost_svc_slow_nr's size */
+@@ -1561,7 +1569,8 @@ _Static_assert(offsetof(struct os_cohost_svc, tp) == SVC_TP &&
+ 	       offsetof(struct os_cohost_svc, fp) == SVC_FP &&
+ 	       offsetof(struct os_cohost_svc, top) == SVC_TOP &&
+ 	       offsetof(struct os_cohost_svc, kirqs) == SVC_KIRQS &&
+-	       offsetof(struct os_cohost_svc, in) == SVC_IN, "os_cohost_svc and the stub");
++	       offsetof(struct os_cohost_svc, in) == SVC_IN &&
++	       offsetof(struct os_cohost_svc, resume) == SVC_RESUME, "os_cohost_svc and the stub");
+ _Static_assert(offsetof(struct uml_pt_regs, gp) == 0 && HOST_X0 == 0 && HOST_X8 == 8 &&
+ 	       HOST_X29 == 29 && HOST_X30 == 30 && HOST_SP == 31 && HOST_PC == 32 &&
+ 	       HOST_ORIG_X0 == 34 && HOST_SYSCALL_NR == 35 && HOST_TLS == 36,
+@@ -1704,6 +1713,7 @@ __asm__(
+ 	"	str	wzr, [x19, #" SVC_STR(SVC_IN) "]\n"
+ 	"	ldr	x9, [x19, #" SVC_STR(SVC_FP) "]\n"
+ 	"	ldr	x16, [x19, #" SVC_STR(SVC_REGS) "]\n"
++	"	mov	x17, x19\n"
+ 	/* as put_fp_to_mc(); FPCR writes can be slow, and it hardly ever differs */
+ 	"	ldr	w10, [x9, #512]\n"
+ 	"	ldr	w11, [x9, #516]\n"
+@@ -1747,11 +1757,11 @@ __asm__(
+ 	"	ldp	x24, x25, [x16, #192]\n"
+ 	"	ldp	x26, x27, [x16, #208]\n"
+ 	"	ldp	x28, x29, [x16, #224]\n"
+-	"	ldr	x17, [x16, #288]\n"
+-	"	msr	tpidr_el0, x17\n"
++	"	ldr	x16, [x16, #288]\n"
++	"	msr	tpidr_el0, x16\n"
+ 	/* D */
+ 	"cohost_svc_exit_guest:\n"
+-	"	ldr	x17, [x16, #256]\n"
++	"	ldr	x17, [x17, #" SVC_STR(SVC_RESUME) "]\n"
+ 	"	mov	x16, #0\n"
+ 	"	br	x17\n"
+ 	"cohost_svc_end:\n"
+@@ -1778,9 +1788,11 @@ int os_cohost_svc_is_slow(long nr)
+  * The table, in the kernel process, before the spawner makes a borrower:
+  * every borrower inherits the address, and pages of its own. The kernel
+  * process never writes to it. Zero pages, taken when first written: four
+- * at most for the threads of most programs.
++ * at most for the threads of most programs. It must be above kern_end, the
++ * end of the kernel's region (kern_range_end, which is not set yet): below
++ * are the guests, or a vmalloc area mapped later could replace it.
+  */
+-int os_cohost_svc_setup(unsigned long guest_top)
++int os_cohost_svc_setup(unsigned long kern_end)
+ {
+ 	unsigned long size = SVC_TABLE_SIZE * sizeof(*cohost_svc_table) + getpagesize();
+ 	void *p = mmap(NULL, size, PROT_READ | PROT_WRITE,
+@@ -1788,7 +1800,7 @@ int os_cohost_svc_setup(unsigned long guest_top)
+ 
+ 	if (p == MAP_FAILED)
+ 		return -errno;
+-	if ((unsigned long) p < guest_top) {	/* the guests' range has to stay empty */
++	if ((unsigned long) p < kern_end) {
+ 		munmap(p, size);
+ 		return -EEXIST;
+ 	}
+@@ -1933,7 +1945,7 @@ static unsigned long cohost_svc_finish(struct os_cohost_svc *s)
+ 	for (;;) {
+ 		n = __atomic_load_n(&s->kirqs, __ATOMIC_RELAXED);
+ 		__atomic_signal_fence(__ATOMIC_SEQ_CST);
+-		how = cohost_svc_ready(r, s->ret);
++		how = cohost_svc_ready(r, s->ret, s->slot, &s->resume);
+ 		if (how)
+ 			break;
+ 		pp->user_exit(r);
+@@ -1958,6 +1970,7 @@ unsigned long __attribute__((used)) cohost_svc_enter(struct os_cohost_svc *s, un
+ 
+ 	s->in = 1;
+ 	pp->entries++;
++	s->slot = slot;
+ 	s->ret = cohost_svc_begin(s->regs, slot);
+ 	pp->syscall(s->regs);
+ 	return cohost_svc_finish(s);
+@@ -2000,17 +2013,18 @@ cohost_svc_redo(struct cohost_perproc *pp, mcontext_t *mc)
+  * put the guest where it was before the stub, or where the stub was about
+  * to put it. Then, there or anywhere else, a pc in a slot becomes its
+  * site's: nothing outside this path is to see a slot -- not a signal
+- * frame, a tracer, a restart. All in the frame, before the handler copies
++ * frame, a tracer, a restart --, unless the guest has written over the
++ * site (cohost_svc_pc()). All in the frame, before the handler copies
+  * it. x16 and x17 are the slot's own, and dead at the site.
+  */
+ static inline __attribute__((always_inline)) void
+-cohost_svc_undo(struct uml_pt_regs *r, mcontext_t *mc)
++cohost_svc_undo(struct os_cohost_svc *s, mcontext_t *mc)
+ {
+ 	unsigned long pc = mc->pc;
+ 
+ 	if (pc >= (unsigned long) cohost_svc_lo && pc < (unsigned long) cohost_svc_end) {
+ 		if (pc >= (unsigned long) cohost_svc_exit_guest)
+-			mc->pc = r->gp[HOST_PC];
++			mc->pc = s->resume;
+ 		else
+ 			mc->pc = mc->regs[17];	/* the slot has all it needs */
+ 		mc->regs[16] = mc->regs[17] = 0;
+@@ -2104,7 +2118,7 @@ cohost_async_handler(int sig, siginfo_t *si, void *ctx)
+ 	pp->irqs++;
+ 	r = pp->regs();
+ 	if (__builtin_expect(cohost_svc_on, 0))
+-		cohost_svc_undo(r, &uc->uc_mcontext);
++		cohost_svc_undo(svc_of(pp), &uc->uc_mcontext);
+ 	get_regs_from_mc(r, &uc->uc_mcontext);
+ 	get_fp_from_mc(r, &uc->uc_mcontext);
+ 	REGS_TLS(r->gp) = tp;
+@@ -2276,7 +2290,7 @@ cohost_fault_entry(int sig, siginfo_t *si, void *ctx)
+ 	 */
+ 	r = pp->regs();
+ 	if (__builtin_expect(cohost_svc_on, 0))
+-		cohost_svc_undo(r, &uc->uc_mcontext);
++		cohost_svc_undo(svc_of(pp), &uc->uc_mcontext);
+ 	get_regs_from_mc(r, &uc->uc_mcontext);
+ 	get_fp_from_mc(r, &uc->uc_mcontext);
+ 	/* the guest's sigcontext.fault_address, if this ends in a signal */
+@@ -2318,7 +2332,7 @@ cohost_relay_entry(int sig, siginfo_t *si, void *ctx)
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (pp->host_tp) : "memory");
+ 	r = pp->regs();
+ 	if (__builtin_expect(cohost_svc_on, 0))
+-		cohost_svc_undo(r, &uc->uc_mcontext);
++		cohost_svc_undo(svc_of(pp), &uc->uc_mcontext);
+ 	get_regs_from_mc(r, &uc->uc_mcontext);
+ 	get_fp_from_mc(r, &uc->uc_mcontext);
+ 	REGS_TLS(r->gp) = guest_tp;

@@ -1,0 +1,130 @@
+Subject: [PATCH] um: idle: do not sleep through a SIGIO recorded on the way in
+
+An idle CPU looked for a recorded SIGALRM only before it slept in the host.
+A SIGIO or SIGCHLD that arrived after the idle loop turned interrupts off
+and before the poll() was recorded by its handler and then waited for the
+next timer or IPI, which without a tick can be long.
+
+Block both along with SIGALRM, look for all three, and let them in for the
+sleep with ppoll(), on the threads that had them unblocked. The same number
+of host calls as before. poll() already is the ppoll system call on arm64.
+---
+diff --git a/arch/um/os-Linux/internal.h b/arch/um/os-Linux/internal.h
+index 8616f08c5..6c09ff947 100644
+--- a/arch/um/os-Linux/internal.h
++++ b/arch/um/os-Linux/internal.h
+@@ -20,7 +20,6 @@ void check_tmpexec(void);
+  * signal.c
+  */
+ extern __thread int signals_enabled;
+-int timer_alarm_pending(void);
+ int irq_signals_pending(void);
+ 
+ /*
+diff --git a/arch/um/os-Linux/signal.c b/arch/um/os-Linux/signal.c
+index 73ce2ce09..0668a7ed9 100644
+--- a/arch/um/os-Linux/signal.c
++++ b/arch/um/os-Linux/signal.c
+@@ -323,14 +323,9 @@ void timer_set_signal_handler(void)
+ 	set_handler(SIGALRM);
+ }
+ 
+-int timer_alarm_pending(void)
+-{
+-	return !!(signals_pending & SIGALRM_MASK);
+-}
+-
+ /*
+- * 0084: any signal recorded while interrupts are off, for the idle poll,
+- * which leaves SIGALRM unblocked: a handler in this very thread sets the
++ * Any signal recorded while interrupts are off, for the idle sleep and the
++ * idle poll, which leaves them unblocked: a handler in this very thread sets the
+  * word, so the load must be a real one each time.
+  */
+ int irq_signals_pending(void)
+diff --git a/arch/um/os-Linux/time.c b/arch/um/os-Linux/time.c
+index 2451ad850..f4edb54cc 100644
+--- a/arch/um/os-Linux/time.c
++++ b/arch/um/os-Linux/time.c
+@@ -9,6 +9,7 @@
+ #include <stddef.h>
+ #include <unistd.h>
+ #include <errno.h>
++#include <poll.h>
+ #include <signal.h>
+ #include <time.h>
+ #include <sys/signalfd.h>
+@@ -188,31 +189,48 @@ void os_idle_prepare(void)
+ 
+ static void idle_block(void)
+ {
+-	sigset_t set;
++	struct pollfd pfd = { .fd = wake_signals, .events = POLLIN };
++	sigset_t set, old;
+ 
+ 	/*
+-	 * Block SIGALRM while performing the need_resched check.
+-	 * Note that, because IRQs are disabled, the IPI signal is
+-	 * already blocked.
++	 * Block SIGALRM, SIGIO and SIGCHLD while performing the
++	 * need_resched check. Note that, because IRQs are disabled, the
++	 * IPI signal is already blocked.
+ 	 */
+ 	sigemptyset(&set);
+ 	sigaddset(&set, SIGALRM);
+-	sigprocmask(SIG_BLOCK, &set, NULL);
++	sigaddset(&set, SIGIO);
++	sigaddset(&set, SIGCHLD);
++	sigprocmask(SIG_BLOCK, &set, &old);
+ 
+ 	/*
+-	 * Because disabling IRQs does not block SIGALRM, it is also
+-	 * necessary to check for any pending timer alarms.
++	 * Because disabling IRQs does not block these three, it is also
++	 * necessary to check for any that were recorded since: their
++	 * handlers run only once the idle loop has enabled IRQs.
++	 *
++	 * SIGALRM and the IPI wake the sleep through the signalfd. SIGIO
++	 * and SIGCHLD go to the whole process, so another CPU's signalfd
++	 * would see them too: they are let in for the sleep instead, where
++	 * this thread had them on (SIGIO: CPU 0's only), and end it with
++	 * EINTR, also if they came before it.
+ 	 */
+-	if (!uml_need_resched() && !timer_alarm_pending()) {
++	if (!uml_need_resched() && !irq_signals_pending()) {
++		sigset_t asleep = old;
++
++		sigaddset(&asleep, SIGALRM);
+ 		/* no ticks while it sleeps here: the watchdog must not call it stuck */
+ 		if (cohost_wd_on)
+ 			cohost_wd_idle(1);
+-		os_poll(1, &wake_signals);
++		ppoll(&pfd, 1, NULL, &asleep);
+ 		if (cohost_wd_on)
+ 			cohost_wd_idle(0);
+ 	}
+ 
+-	/* Restore the signal mask. */
++	/* Restore the signal mask: only what was not blocked before. */
++	if (sigismember(&old, SIGIO))
++		sigdelset(&set, SIGIO);
++	if (sigismember(&old, SIGCHLD))
++		sigdelset(&set, SIGCHLD);
+ 	sigprocmask(SIG_UNBLOCK, &set, NULL);
+ }
+ 
+@@ -232,11 +250,9 @@ static void idle_block(void)
+  *    sender does not even signal (ipi_polling[] in smp.c).
+  *  - TIF_NEED_RESCHED, which a remote CPU sets before its IPI.
+  * When it finds nothing it falls into idle_block(), the old sleep, whole: it
+- * blocks SIGALRM first and looks again, so what came after the last look
+- * here is caught there, or by the signalfd. An IPI cannot fall in between:
+- * see os_ipi_poll_end(). (A SIGIO between idle_block()'s look and its poll()
+- * waits for the next wake-up, with or without this; the look here only makes
+- * sure that the time spent polling does not add to that.)
++ * blocks the signals first and looks again, so what came after the last look
++ * here is caught there, or ends the sleep. An IPI cannot fall in between:
++ * see os_ipi_poll_end().
+  *
+  * The idle task stays in the idle loop's accounting (tick_nohz_idle_enter()
+  * to _exit()), so the time counts as idle in the guest, and the watchdog is

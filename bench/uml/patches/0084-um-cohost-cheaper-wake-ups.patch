@@ -1,0 +1,953 @@
+Subject: [PATCH] um: cohost: cheaper wake-ups: spin by time, poll in idle, pre-wake
+
+A guest wake-up on an idle CPU costs two host wake-ups in a row, 30-60 us
+each on a phone: the CPU's thread in the kernel process out of
+os_idle_sleep(), then the woken task's host thread out of the futex it is
+parked on. A 50 us guest sleep takes 220-330 us, a condvar round trip
+between two guest threads 220 us. Three switches, all off by default and
+writable at run time (/sys/module/kernel/parameters/), try to have fewer of
+those sleeps, or to have them end together:
+
+cohost_park_us=N (0-200): a home waiting for its CPU spins up to N us, by
+cntvct_el0, instead of 2000 looks (1-2 us). The futex word keeps its
+protocol (0 spinning, 2 asleep, 1 take it).
+
+um_idle_poll_us=N (0-200): an idle CPU looks for work up to N us before it
+sleeps: need_resched, recorded host signals, its pending IPI word. While it
+polls, os_send_ipi() to it makes no host signal, and a reschedule or a
+remote call ends the idle loop with TIF_NEED_RESCHED, without a signal
+frame: do_idle() runs the call queue on its way out. That is the promise
+of TIF_POLLING_NRFLAG, kept inside arch/um: the generic flag is a
+compile-time choice that would change the idle loop with the switch off.
+
+cohost_prewake=1: when try_to_wake_up() has queued a co-hosted task on an
+idle CPU, the waker also wakes the task's host thread, which then spins up
+to 100 us for its CPU: the two host wake-ups overlap. This needs the task,
+which no IPI carries, so it is a one-line hook in kernel/sched/core.c after
+ttwu_queue() (arch_ttwu_queued(), nothing on other architectures).
+
+Who spins, and how many. Each home and each idle CPU remembers its last
+eight waits and spins if at least three were short enough. With fewer it
+tries now and then, only when the last wait was within 4 N: four tries,
+then one in 8 up to one in 256 waits. At most half of the host CPUs in
+the process's affinity mask have a thread that spins by time, parked,
+polling and pre-woken together. That is not a count, which a killed
+spinner would stay in, but slots that hold the time their spin ends: a
+slot in the past is free.
+
+Races:
+- An IPI to a CPU that stops polling: the sender sets the bit, then reads
+  the polling flag; the CPU clears the flag, then takes the bits, all
+  SEQ_CST. The sender signals or the CPU sees the bit. A second sender that
+  finds the bit set relies on the same.
+- Timer and IRQ signals while polling are not blocked in the host; their
+  handlers record them (interrupts are off) and the poll looks at the
+  record. After a poll that found nothing the old sleep runs whole, its
+  own checks included.
+- The pre-wake does not touch the futex word, only the home takes it from 2
+  back to 0. Otherwise a hand-over that found 0 would depend on the waker
+  getting to its FUTEX_WAKE. A pre-wake too early or too late is lost or
+  causes one spin for nothing.
+
+With all three off: one untaken branch each in cohost_park(),
+cohost_hand(), os_idle_sleep(), os_send_ipi() and try_to_wake_up().
+
+What it can burn, in host CPU time, worst case:
+- any mix: half the host CPUs (4 s per second on 8), with waits that all
+  end just before the limit. That is the cap, not a forecast.
+- cohost_park_us: N us per wait it spins in. With 3 short waits in 8 that
+  is up to 5 N/3 burnt in vain per wake-up saved; below that, N per 256
+  waits in the long run. A task that sleeps for longer than 4 N each time
+  does not spin after the first.
+- um_idle_poll_us: the same per idle CPU. An idle guest, whose waits are
+  milliseconds, sleeps: at most one poll of N after a wait below 4 N.
+- cohost_prewake: 100 us and one futex call per wake-up of a co-hosted
+  task on an idle CPU, 1% of a CPU per 100 wake-ups a second. If the CPU
+  does not come in that time, one more host wake-up as well.
+On a full host a spinner can also be in the way of the thread it waits for.
+
+/proc/cohost and /proc/umlstat: a line "park us ...". Idle polling counts
+as idle for the guest's accounting and for the watchdog.
+
+Compiled only, with the NDK toolchain; the os-Linux files also pass a
+syntax check against glibc. Nothing was booted: no timing here is measured
+with this patch, and the races are argued, not tested.
+---
+diff --git a/arch/um/include/asm/thread_info.h b/arch/um/include/asm/thread_info.h
+index dda89cd73..85014d08d 100644
+--- a/arch/um/include/asm/thread_info.h
++++ b/arch/um/include/asm/thread_info.h
+@@ -33,6 +33,16 @@ struct thread_info {
+ #define arch_setup_new_exec arch_setup_new_exec
+ extern void arch_setup_new_exec(void);
+ 
++/* kernel/sched/core.c: a woken task was queued on cpu (cohost_prewake=1, 0084) */
++struct task_struct;
++extern int cohost_prewake;
++extern void cohost_prewake_task(struct task_struct *p, int cpu);
++#define arch_ttwu_queued(p, cpu)			\
++do {							\
++	if (unlikely(cohost_prewake))			\
++		cohost_prewake_task(p, cpu);		\
++} while (0)
++
+ #endif
+ 
+ #define TIF_SYSCALL_TRACE	0	/* syscall trace active */
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 6852b927f..8ff5b795e 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -281,6 +281,17 @@ extern int os_cohost_lend(int cpu, void *stack_top, int (*fn)(void *), void *arg
+ 			  volatile int *done, int *host_pid,
+ 			  unsigned long long *t_start, unsigned long long *t_entry,
+ 			  unsigned long long *t_back, unsigned long *errno_at);
++/*
++ * 0084: whether a wait is worth spinning for: what this waiter's last waits
++ * were like (os_spin_worth(), os_spin_learn() in os-Linux/cohost.c). Only the
++ * waiter touches it. All zero is a good start.
++ */
++struct os_spin_hist {
++	unsigned char past;	/* the last 8 waits, 1 = short enough to spin for */
++	unsigned char far;	/* the last one was far longer than any spin */
++	unsigned char miss;	/* spins in a row that found nothing */
++	int skip;		/* waits to go before the next try after misses */
++};
+ /* C1.10: a host process that runs tasks ("home"); lives in kernel memory */
+ struct os_cohost_home {
+ 	volatile int wake;
+@@ -289,6 +300,7 @@ struct os_cohost_home {
+ 	int pid, tid;		/* borrowers: its host thread, for IPIs */
+ 	volatile int dead;	/* C2: a thread home whose task is gone */
+ 	unsigned long nsys;	/* its task's syscalls, for /proc/cohost */
++	unsigned long long handed;	/* 0084: when the CPU came, counter ticks (cohost_park_us) */
+ 	/*
+ 	 * 0053: a borrower's first home: its registry slot, and whom to name
+ 	 * if the borrower dies (copies: the task can be freed before its
+@@ -297,6 +309,7 @@ struct os_cohost_home {
+ 	int reg;
+ 	int task_pid;
+ 	char task_comm[16];
++	struct os_spin_hist spin;	/* 0084: its waits for a CPU */
+ };
+ extern struct os_cohost_home *os_cohost_self(void);
+ /* C2.3: this host process's pid if it is a borrower with a home, else 0; drop guest mappings */
+@@ -415,6 +428,22 @@ extern void os_cohost_tmpl_stats(struct os_cohost_tmpl *o, int want_vmas);
+ extern void os_cohost_tmpl_allow(int shared);
+ /* something of the kernel process's own changed that borrowers inherit: a new template, please */
+ extern void os_cohost_tmpl_stale(void);
++/*
++ * 0084: cheaper wake-ups, all off (0) by default; os-Linux/cohost.c, "waking up".
++ * cohost_park_us, um_idle_poll_us: microseconds, at most OS_SPIN_MAX_US.
++ */
++#define OS_SPIN_MAX_US	200
++extern long cohost_park_us, um_idle_poll_us;
++extern int cohost_prewake;
++extern void os_cohost_prewake(struct os_cohost_home *home);
++extern int os_spin_limit(void);
++struct os_wake_stats {
++	unsigned long park, park_hits, park_misses, park_short;
++	unsigned long idle, idle_hits, idle_misses;
++	unsigned long prewakes, prewake_hits, refused;
++	unsigned long long park_ns, idle_ns, prewake_ns;
++};
++extern void os_cohost_wake_stats(struct os_wake_stats *o);
+ extern void os_cohost_kvm_stats(unsigned long *replays, unsigned long *full_drops,
+ 				unsigned long *laps);
+ /* cohost_kvm_test: laps and reused pids in the vmalloc unmap log (0051) */
+diff --git a/arch/um/include/shared/smp.h b/arch/um/include/shared/smp.h
+index 9612faebe..865ff580f 100644
+--- a/arch/um/include/shared/smp.h
++++ b/arch/um/include/shared/smp.h
+@@ -25,6 +25,7 @@ static inline void um_ncpus_force_up(void) { uml_ncpus = 1; }
+ int uml_curr_cpu(void);
+ void uml_start_secondary(void *opaque);
+ void uml_ipi_handler(int vector);
++int uml_ipi_idle(unsigned int vectors);
+ 
+ #else /* !CONFIG_SMP */
+ 
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 3ce948a7d..9f99c8eff 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -111,6 +111,52 @@ core_param(cohost_kproc_stats, cohost_kproc_stats, long, 0644);	/* 0078 */
+  */
+ core_param(cohost_tmpl, cohost_tmpl, long, 0644);
+ 
++/*
++ * 0084: cheaper wake-ups, all off by default; what each does and costs is in
++ * os-Linux/cohost.c ("waking up") and os-Linux/time.c. Writable at run time.
++ *   cohost_park_us=<us>    a host thread waiting for a CPU spins up to that long
++ *   um_idle_poll_us=<us>   an idle CPU looks for work up to that long before it sleeps
++ *   cohost_prewake=1       a task woken for an idle CPU: wake its host thread at once
++ * The first two are cut to OS_SPIN_MAX_US (200).
++ */
++core_param(cohost_park_us, cohost_park_us, long, 0644);
++core_param(um_idle_poll_us, um_idle_poll_us, long, 0644);
++core_param(cohost_prewake, cohost_prewake, int, 0644);
++
++/*
++ * From try_to_wake_up(), in whatever host process the waker runs in: p was
++ * just queued on cpu. If that CPU is idle, what comes next is its own thread
++ * in the kernel process waking up, only to hand the CPU to p's host thread,
++ * asleep too. Let the second wake up along with the first.
++ *
++ * Only a hint: the CPU may have p running already, or be busy again.
++ * cpu_tasks[] is compared, never followed. The home is safe to look at: the
++ * caller holds p->pi_lock, so p is there, and with it its home, which goes
++ * with the task (arch_release_task_struct()); the one other place that frees
++ * one, a failed cohost_move_current(), waits for RCU first, and interrupts
++ * are off here.
++ */
++void cohost_prewake_task(struct task_struct *p, int cpu)
++{
++	struct os_cohost_home *home = READ_ONCE(p->thread.cohost_home);
++
++	if (home && READ_ONCE(cpu_tasks[cpu]) == idle_task(cpu))
++		os_cohost_prewake(home);
++}
++
++static int __init cohost_wake_init(void)
++{
++	if (cohost_park_us <= 0 && um_idle_poll_us <= 0 && !cohost_prewake)
++		return 0;
++	if (os_spin_limit())
++		pr_info("cohost: wake-ups: cohost_park_us=%ld um_idle_poll_us=%ld cohost_prewake=%d, at most %d host threads spin at once\n",
++			cohost_park_us, um_idle_poll_us, cohost_prewake, os_spin_limit());
++	else
++		pr_warn("cohost: wake-ups: fewer than two host CPUs to run on: cohost_park_us and um_idle_poll_us do nothing\n");
++	return 0;
++}
++late_initcall(cohost_wake_init);
++
+ static int cohost_kill_test;
+ core_param(cohost_kill_test, cohost_kill_test, int, 0444);
+ static int cohost_kill_test_ms = 200;
+@@ -1165,6 +1211,27 @@ void cohost_stat_show(struct seq_file *m, const char *prefix)
+ 		   atomic_long_read(&um_lazy.around_pages), atomic_long_read(&um_lazy.around_mmaps),
+ 		   atomic_long_read(&um_lazy.loops), atomic_long_read(&um_lazy.fails),
+ 		   atomic_long_read(&um_lazy.fallbacks), atomic_long_read(&um_lazy.unmap_saved));
++	/*
++	 * 0084: park: waits for a CPU that spun by time (N), found it (H), or
++	 * slept after all (M); short: those that did not (the old short spin).
++	 * idle_poll: the same for idle CPUs, ns spent polling. prewake: host
++	 * threads woken ahead of their CPU; of those, hits got it while still
++	 * spinning. refused: too many host threads (limit) spun already.
++	 * park_ns, prewake_ns: spent spinning.
++	 */
++	{
++		struct os_wake_stats w;
++
++		os_cohost_wake_stats(&w);
++		seq_printf(m, "%spark us %ld hits %lu misses %lu short %lu; "
++			   "idle_poll us %ld hits %lu misses %lu ns %llu; prewake %lu "
++			   "hits %lu; spins park %lu idle %lu refused %lu limit %d "
++			   "park_ns %llu prewake_ns %llu\n", prefix,
++			   READ_ONCE(cohost_park_us), w.park_hits, w.park_misses, w.park_short,
++			   READ_ONCE(um_idle_poll_us), w.idle_hits, w.idle_misses, w.idle_ns,
++			   w.prewakes, w.prewake_hits, w.park, w.idle, w.refused,
++			   os_spin_limit(), w.park_ns, w.prewake_ns);
++	}
+ 	/*
+ 	 * 0057: irqoff counts the shootdowns sent with interrupts off (sent
+ 	 * like the rest now); gone, a home that exited first; lost, none
+diff --git a/arch/um/kernel/smp.c b/arch/um/kernel/smp.c
+index 2aa6d34be..866270444 100644
+--- a/arch/um/kernel/smp.c
++++ b/arch/um/kernel/smp.c
+@@ -115,6 +115,37 @@ void uml_ipi_handler(int vector)
+ 	preempt_enable();
+ }
+ 
++/*
++ * 0084: this CPU polled in its idle loop (um_idle_poll_us) and found these
++ * vectors in its pending word. 1: they need no handler, 0: they do.
++ *
++ * It is the promise an architecture with TIF_POLLING_NRFLAG makes for its
++ * idle task, kept to the arch code: a reschedule only has to end the idle
++ * loop, which it does by TIF_NEED_RESCHED (the sender set it first), and
++ * do_idle() runs what is on the call_single_queue on its way out
++ * (flush_smp_call_function_queue()) and then schedules. So for the calls,
++ * set the flag ourselves, as set_nr_if_polling() would have from the other
++ * side. set_thread_flag(), not set_tsk_need_resched(): RCU does not watch
++ * this CPU here, so no tracepoint. Not the generic flag itself, as that is
++ * a compile-time choice that would change the idle loop with the switch off.
++ *
++ * Only the idle task gets here, inside arch_cpu_idle(), interrupts off.
++ */
++int uml_ipi_idle(unsigned int vectors)
++{
++	const unsigned int calls = BIT(UML_IPI_CALL_SINGLE) | BIT(UML_IPI_CALL);
++
++	if (vectors & ~(calls | BIT(UML_IPI_RES)))
++		return 0;
++	if (vectors & BIT(UML_IPI_RES))
++		inc_irq_stat(irq_resched_count);
++	if (vectors & calls) {
++		inc_irq_stat(irq_call_count);
++		set_thread_flag(TIF_NEED_RESCHED);
++	}
++	return 1;
++}
++
+ /* AP states used only during CPU startup */
+ enum {
+ 	UML_CPU_PAUSED = 0,
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index 5be4f3f41..89923f5b2 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -2785,10 +2785,228 @@ int os_cohost_cpu_lent(int cpu)
+ 	return __atomic_load_n(&cpu_holder[cpu], __ATOMIC_SEQ_CST) != NULL;
+ }
+ 
++/*
++ * ---- 0084: waking up, all off (0) by default ----
++ *
++ * A host thread that has gone to sleep in a futex costs 30-60 us to wake on
++ * a phone, one that still spins well under 1. A guest wake-up on an idle CPU
++ * takes two of those in a row: the CPU's thread in the kernel process, out
++ * of its idle sleep, and then the woken task's own host thread, to which
++ * the first hands the CPU.
++ *
++ * cohost_park_us=<us>: a home that waits for a CPU spins up to that long,
++ * by the clock, instead of COHOST_SPINS looks (1-2 us).
++ * um_idle_poll_us=<us>: an idle CPU looks for work up to that long before
++ * it sleeps (time.c).
++ * cohost_prewake=1: when a task is woken for an idle CPU, its host thread
++ * is woken too, by the waker, and spins for its CPU up to PREWAKE_US: the
++ * two wake-ups overlap (os_cohost_prewake()).
++ *
++ * Spinning burns a host CPU that something else may need: the very thread
++ * being waited for, when the host is full. Two things bound it:
++ *
++ * os_spin_worth(): each waiter -- a home, an idle CPU -- remembers its last
++ * eight waits and spins only if at least three were short enough to be
++ * worth it. That is known without having spun: whoever hands over a CPU
++ * notes the time (home->handed). When fewer were, it still tries now and
++ * then: a chain of threads that wake each other runs slowly only because
++ * each of them sleeps, and all have to spin before any wait gets short. The
++ * first four tries are free, then they get rarer up to one in 256 waits,
++ * and there are none after a wait of more than SPIN_FAR times the limit: a
++ * CPU with nothing to do, a task asleep for milliseconds.
++ *
++ * os_spin_lease(): at most half of the host CPUs this process may use have
++ * a thread spinning. Not a count of spinners: one that is killed while it
++ * spins would never be taken off it. Each spinner leaves the time it stops
++ * at in a slot, and a slot whose time is past is free, whoever left it. (A
++ * spinner the host had preempted may look once more after that.) A waiter
++ * that finds no slot does as before: the short spin, then sleep.
++ */
++long cohost_park_us;
++int cohost_prewake;
++#define PREWAKE_US	100
++#define SPIN_FAR	4
++#define SPIN_SLOTS	16
++static unsigned long long spin_slot[SPIN_SLOTS] __attribute__((aligned(64)));
++
++/* written by whoever holds the CPU, or is about to idle on it */
++static struct wake_cpu {
++	unsigned long park, park_hits, park_misses, park_short;
++	unsigned long idle, idle_hits, idle_misses;
++	unsigned long prewakes, prewake_hits, refused;
++	unsigned long long park_ns, idle_ns, prewake_ns;
++} __attribute__((aligned(64))) wake_cpu[COHOST_MAX_CPUS];
++
++#define wake_add(cpu, field, n) \
++	__atomic_fetch_add(&wake_cpu[(cpu) & (COHOST_MAX_CPUS - 1)].field, n, __ATOMIC_RELAXED)
++
++/* a knob in counter ticks, cut to its range; 0: off, or no counter here */
++unsigned long long os_spin_ticks(long us)
++{
++	if (us <= 0)
++		return 0;
++	return (us < OS_SPIN_MAX_US ? us : OS_SPIN_MAX_US) * os_spin_freq() / 1000000;
++}
++
++static unsigned long long spin_ns(unsigned long long ticks)
++{
++	unsigned long long f = os_spin_freq();
++
++	return f ? ticks / f * 1000000000ULL + ticks % f * 1000000000ULL / f : 0;
++}
++
++/*
++ * How many may spin at once. Android moves the app between sets of CPUs, so
++ * look again once a second -- a raw syscall, good in any host process. Who
++ * comes while the first one looks uses the old number, 0 at first.
++ */
++int os_spin_limit(void)
++{
++	static unsigned long long looked;
++	static int limit;
++	unsigned long long now = os_spin_now(), last = __atomic_load_n(&looked, __ATOMIC_RELAXED);
++
++	if ((!last || (long long) (now - last) > (long long) os_spin_freq()) &&
++	    __atomic_compare_exchange_n(&looked, &last, now, 0, __ATOMIC_RELAXED,
++					__ATOMIC_RELAXED)) {
++		unsigned long mask[16] = { };	/* 1024 CPUs */
++		long got = syscall(__NR_sched_getaffinity, 0, sizeof(mask), mask);
++		int i, n = 0;
++
++		for (i = 0; got > 0 && i < 16; i++)
++			for (; mask[i]; mask[i] &= mask[i] - 1)
++				n++;
++		n /= 2;
++		__atomic_store_n(&limit, n < SPIN_SLOTS ? n : SPIN_SLOTS, __ATOMIC_RELAXED);
++	}
++	return __atomic_load_n(&limit, __ATOMIC_RELAXED);
++}
++
++/* A slot to spin in until then, or -1. until is past every time a slot held before. */
++int os_spin_lease(unsigned long long now, unsigned long long until)
++{
++	int i, n = os_spin_limit();
++
++	for (i = 0; i < n; i++) {
++		unsigned long long v = __atomic_load_n(&spin_slot[i], __ATOMIC_RELAXED);
++
++		if ((!v || (long long) (v - now) <= 0) &&
++		    __atomic_compare_exchange_n(&spin_slot[i], &v, until, 0,
++						__ATOMIC_RELAXED, __ATOMIC_RELAXED))
++			return i;
++	}
++	wake_add(uml_curr_cpu(), refused, 1);
++	return -1;
++}
++
++/*
++ * Done early. If the time was up another may have the slot by now, with a
++ * later time in it, and keeps it.
++ */
++void os_spin_unlease(int lease, unsigned long long until)
++{
++	__atomic_compare_exchange_n(&spin_slot[lease], &until, 0, 0,
++				    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++}
++
++int os_spin_worth(struct os_spin_hist *h)
++{
++	unsigned int past = h->past, n;
++
++	for (n = 0; past; past &= past - 1)
++		n++;
++	if (n >= 3)
++		return 1;
++	if (h->far)
++		return 0;
++	if (h->skip > 0) {
++		h->skip--;
++		return 0;
++	}
++	return 1;
++}
++
++/* A wait is over: it spun or not, it was this long, and limit is as long as it may spin. */
++void os_spin_learn(struct os_spin_hist *h, int spun, long long waited, long long limit)
++{
++	int is_short = waited <= limit;
++
++	h->past = h->past << 1 | is_short;
++	h->far = waited > SPIN_FAR * limit;
++	if (!spun)
++		return;
++	if (is_short) {
++		h->miss = 0;
++		h->skip = 0;
++	} else {
++		if (h->miss < 9)
++			h->miss++;
++		h->skip = h->miss < 4 ? 0 : 8 << (h->miss - 4);
++	}
++}
++
++/* time.c: an idle CPU polled */
++void os_idle_polled(int cpu, int hit, unsigned long long ticks)
++{
++	wake_add(cpu, idle, 1);
++	if (hit)
++		wake_add(cpu, idle_hits, 1);
++	else
++		wake_add(cpu, idle_misses, 1);
++	wake_add(cpu, idle_ns, spin_ns(ticks));
++}
++
++/*
++ * The waker of home's task, which is about to be given an idle CPU: if home
++ * sleeps, wake it, so that it spins by the time its CPU comes.
++ *
++ * The wake word stays as it is, 2. Making it 0 here would leave the hand-over
++ * to this thread: a cohost_hand() that finds 0 makes no syscall, and home
++ * would sleep on until this one gets to its FUTEX_WAKE, which the host may
++ * put off for as long as it likes. This way only home itself goes from 2 to
++ * 0, once it runs (park_wait()); a hand-over before that finds 2 and wakes
++ * it as ever, one after that finds it looking. And a FUTEX_WAKE that comes
++ * too early (home has set 2 but does not sleep yet) or too late (it has had
++ * its CPU and is parked again) loses nothing but the time it was to save.
++ */
++void os_cohost_prewake(struct os_cohost_home *home)
++{
++	if (__atomic_load_n(&home->wake, __ATOMIC_RELAXED) != 2)
++		return;
++	syscall(__NR_futex, &home->wake, FUTEX_WAKE, 1, NULL, NULL, 0);
++	wake_add(uml_curr_cpu(), prewakes, 1);
++}
++
++void os_cohost_wake_stats(struct os_wake_stats *o)
++{
++	int i;
++
++	memset(o, 0, sizeof(*o));
++	for (i = 0; i < COHOST_MAX_CPUS; i++) {
++#define SUM(f)	o->f += __atomic_load_n(&wake_cpu[i].f, __ATOMIC_RELAXED)
++		SUM(park);
++		SUM(park_hits);
++		SUM(park_misses);
++		SUM(park_short);
++		SUM(idle);
++		SUM(idle_hits);
++		SUM(idle_misses);
++		SUM(prewakes);
++		SUM(prewake_hits);
++		SUM(refused);
++		SUM(park_ns);
++		SUM(idle_ns);
++		SUM(prewake_ns);
++#undef SUM
++	}
++}
++
+ static void cohost_hand(struct os_cohost_home *to, void *resume, int cpu)
+ {
+ 	to->resume = resume;
+ 	to->cpu = cpu;
++	if (__builtin_expect(cohost_park_us > 0, 0))
++		to->handed = os_spin_now();	/* 0084: os_spin_learn() */
+ 	__atomic_store_n(&cpu_holder[cpu], to == &cpu_home[cpu] ? NULL : to,
+ 			 __ATOMIC_SEQ_CST);
+ 	if (__atomic_exchange_n(&to->wake, 1, __ATOMIC_ACQ_REL) == 2)
+@@ -2801,10 +3019,115 @@ static void kvm_catch_up(void);
+ static void __attribute__((noreturn)) cohost_thread_exit(void);
+ static void __attribute__((noreturn)) reaper_take_cpu(void);
+ 
++/*
++ * 0084: cohost_park()'s wait with cohost_park_us or cohost_prewake on. The
++ * wake word means what it always did, and nobody but home itself takes it
++ * from 0 to 2 and, new here, back:
++ *
++ *  - While it spins the word is 0: a hand-over needs no syscall. Before it
++ *    sleeps it goes to 2 by a compare-and-swap that fails if the CPU came.
++ *  - A FUTEX_WAIT that returns 0 with the word still 2 was ended by
++ *    os_cohost_prewake() (or by a wake meant for an earlier wait, or for
++ *    nothing: the host allows that): the CPU should be here soon. The word
++ *    goes to 0 by a compare-and-swap, which fails if the CPU came first, and
++ *    it spins again. A hand-over that saw the 2 just before that makes a
++ *    FUTEX_WAKE that finds nobody, or ends some later wait: the same case.
++ *  - EINTR and EAGAIN are not a pre-wake: a host signal for a parked thread
++ *    says nothing about its CPU. The loop looks again and sleeps on.
++ *
++ * Which counter set: the CPU it waited for, which it has once this returns.
++ */
++static void park_wait(struct os_cohost_home *self)
++{
++	unsigned long long n = os_spin_ticks(__atomic_load_n(&cohost_park_us, __ATOMIC_RELAXED));
++	unsigned long long t0 = os_spin_now(), from = t0, until = t0 + n;
++	unsigned long long ns = 0, pre_ns = 0;
++	int lease = -1, spun = 0, slept = 0, pre = 0, spins = 0, looks = 0, w, two;
++
++	if (n && os_spin_worth(&self->spin)) {
++		lease = os_spin_lease(t0, until);
++		spun = lease >= 0;
++	}
++	for (;;) {
++		/* C2: a thread's task went away before it ever ran here */
++		if (__atomic_load_n(&self->dead, __ATOMIC_ACQUIRE)) {
++			if (lease >= 0)
++				os_spin_unlease(lease, until);
++			cohost_thread_exit();
++		}
++		w = __atomic_load_n(&self->wake, __ATOMIC_ACQUIRE);
++		if (w == 1)
++			break;
++		if (lease >= 0) {
++			/* the time every 16 looks: a tenth of a microsecond or so */
++			if ((++looks & 15) || (long long) (os_spin_now() - until) < 0) {
++				os_spin_relax();
++				continue;
++			}
++			os_spin_unlease(lease, until);
++			lease = -1;
++			*(pre ? &pre_ns : &ns) += spin_ns(os_spin_now() - from);
++		} else if (++spins < COHOST_SPINS) {
++			os_spin_relax();
++			continue;
++		}
++		if (w == 0 && !__atomic_compare_exchange_n(&self->wake, &w, 2, 0,
++				__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++			continue;
++		spins = COHOST_SPINS;	/* slept once: no more short spins */
++		slept = 1;
++		pre = 0;
++		if (syscall(__NR_futex, &self->wake, FUTEX_WAIT, 2, NULL, NULL, 0) ||
++		    !__atomic_load_n(&cohost_prewake, __ATOMIC_RELAXED))
++			continue;
++		two = 2;
++		if (!__atomic_compare_exchange_n(&self->wake, &two, 0, 0,
++				__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++			continue;
++		pre = 1;
++		from = os_spin_now();
++		until = from + os_spin_ticks(PREWAKE_US);
++		lease = os_spin_lease(from, until);
++		if (lease < 0)
++			spins = 0;
++	}
++	if (lease >= 0) {
++		os_spin_unlease(lease, until);
++		*(pre ? &pre_ns : &ns) += spin_ns(os_spin_now() - from);
++	}
++	/* the CPU is this thread's from here on */
++	if (spun) {
++		wake_add(self->cpu, park, 1);
++		if (slept)
++			wake_add(self->cpu, park_misses, 1);
++		else
++			wake_add(self->cpu, park_hits, 1);
++		wake_add(self->cpu, park_ns, ns);
++	} else {
++		wake_add(self->cpu, park_short, 1);
++	}
++	if (pre)
++		wake_add(self->cpu, prewake_hits, 1);
++	if (pre_ns)
++		wake_add(self->cpu, prewake_ns, pre_ns);
++	/*
++	 * When the CPU came, not when this thread noticed: that is what a
++	 * longer spin would have had to reach. It can be before t0: whoever
++	 * got the CPU from this thread was quicker to give it back.
++	 */
++	if (n)
++		os_spin_learn(&self->spin, spun, self->handed - t0, n);
++}
++
+ static void __attribute__((noreturn)) cohost_park(struct os_cohost_home *self)
+ {
+ 	int spins = 0, w;
+ 
++	/* 0084: both off, the default: the loop below, as ever */
++	if (__builtin_expect(cohost_park_us > 0 || cohost_prewake, 0)) {
++		park_wait(self);
++		goto taken;
++	}
+ 	for (;;) {
+ 		/* C2: a thread's task went away before it ever ran here */
+ 		if (__atomic_load_n(&self->dead, __ATOMIC_ACQUIRE))
+@@ -2823,6 +3146,7 @@ static void __attribute__((noreturn)) cohost_park(struct os_cohost_home *self)
+ 		 * records it while interrupts are off, as they are here. */
+ 		syscall(__NR_futex, &self->wake, FUTEX_WAIT, 2, NULL, NULL, 0);
+ 	}
++taken:
+ 	self->wake = 0;
+ 	self_cpu = self->cpu;
+ 	os_set_curr_cpu(self->cpu);
+diff --git a/arch/um/os-Linux/internal.h b/arch/um/os-Linux/internal.h
+index 103c4bf5e..8616f08c5 100644
+--- a/arch/um/os-Linux/internal.h
++++ b/arch/um/os-Linux/internal.h
+@@ -21,6 +21,7 @@ void check_tmpexec(void);
+  */
+ extern __thread int signals_enabled;
+ int timer_alarm_pending(void);
++int irq_signals_pending(void);
+ 
+ /*
+  * skas/process.c
+@@ -33,6 +34,16 @@ void wait_stub_done_seccomp(struct mm_id *mm_idp, int running, int wait_sigsys);
+  */
+ #define IPI_SIGNAL	SIGRTMIN
+ int os_cpu_tid(int cpu);
++#if IS_ENABLED(CONFIG_SMP)
++/* 0084: a CPU polls in its idle loop, and IPIs to it need no host signal */
++void os_ipi_poll_start(int cpu);
++int os_ipi_poll_end(int cpu);
++int os_ipi_waiting(int cpu);
++#else
++static inline void os_ipi_poll_start(int cpu) { }
++static inline int os_ipi_poll_end(int cpu) { return 0; }
++static inline int os_ipi_waiting(int cpu) { return 0; }
++#endif
+ 
+ /*
+  * cohost.c: the host watchdog (cohost_watchdog=<s>). While it is off its
+@@ -62,4 +73,46 @@ void cohost_wd_let_in(void *ucontext);
+ extern int cohost_dead_borrower;
+ void cohost_death_panic(void);
+ 
++/*
++ * cohost.c, 0084: spinning by time instead of a host sleep. Times are ticks
++ * of the arm64 virtual counter: the same on every host CPU, and read without
++ * a syscall. No isb: a read that is early by a pipeline's worth is nothing
++ * next to a spin of microseconds.
++ */
++struct os_spin_hist;
++unsigned long long os_spin_ticks(long us);
++int os_spin_worth(struct os_spin_hist *h);
++void os_spin_learn(struct os_spin_hist *h, int spun, long long waited, long long limit);
++int os_spin_lease(unsigned long long now, unsigned long long until);
++void os_spin_unlease(int lease, unsigned long long until);
++void os_idle_polled(int cpu, int hit, unsigned long long ticks);
++
++#ifdef __aarch64__
++static inline unsigned long long os_spin_now(void)
++{
++	unsigned long long v;
++
++	__asm__ volatile("mrs %0, cntvct_el0" : "=r" (v) : : "memory");
++	return v;
++}
++
++static inline unsigned long long os_spin_freq(void)
++{
++	unsigned long long v;
++
++	__asm__ volatile("mrs %0, cntfrq_el0" : "=r" (v));
++	return v;
++}
++
++static inline void os_spin_relax(void)
++{
++	__asm__ volatile("yield" ::: "memory");
++}
++#else
++/* no counter known here: os_spin_ticks() is 0 and nothing spins by time */
++static inline unsigned long long os_spin_now(void) { return 0; }
++static inline unsigned long long os_spin_freq(void) { return 0; }
++static inline void os_spin_relax(void) { __asm__ volatile("" ::: "memory"); }
++#endif
++
+ #endif /* __UM_OS_LINUX_INTERNAL_H */
+diff --git a/arch/um/os-Linux/signal.c b/arch/um/os-Linux/signal.c
+index 6630508fd..73ce2ce09 100644
+--- a/arch/um/os-Linux/signal.c
++++ b/arch/um/os-Linux/signal.c
+@@ -328,6 +328,16 @@ int timer_alarm_pending(void)
+ 	return !!(signals_pending & SIGALRM_MASK);
+ }
+ 
++/*
++ * 0084: any signal recorded while interrupts are off, for the idle poll,
++ * which leaves SIGALRM unblocked: a handler in this very thread sets the
++ * word, so the load must be a real one each time.
++ */
++int irq_signals_pending(void)
++{
++	return __atomic_load_n(&signals_pending, __ATOMIC_RELAXED) != 0;
++}
++
+ void set_sigstack(void *sig_stack, int size)
+ {
+ 	stack_t stack = {
+diff --git a/arch/um/os-Linux/smp.c b/arch/um/os-Linux/smp.c
+index a0d29447f..51cf09f3c 100644
+--- a/arch/um/os-Linux/smp.c
++++ b/arch/um/os-Linux/smp.c
+@@ -46,6 +46,20 @@ static int cpu_tids[CONFIG_NR_CPUS];
+  * next holder of a CPU looks once when it takes it (os_ipi_recheck()).
+  */
+ static unsigned int ipi_pending[CONFIG_NR_CPUS];
++/*
++ * 0084, um_idle_poll_us: 1 while the CPU's thread polls in its idle loop
++ * (idle_poll_sleep() in time.c), looking at ipi_pending itself: no signal is
++ * needed to make it look. Set only there, by the CPU's own thread with
++ * interrupts off, and cleared before it does anything else, so never while
++ * a borrower holds the CPU.
++ *
++ * No IPI is lost when it stops polling. The sender sets the bit, then reads
++ * this flag; the CPU clears the flag, then reads the bits
++ * (os_ipi_poll_end()); all four are SEQ_CST. So either the sender sees the
++ * flag clear and signals as ever, or the CPU sees the bit. That covers a
++ * second sender too, which finds the bit set by the first and relies on it.
++ */
++static int ipi_polling[CONFIG_NR_CPUS];
+ 
+ static void *cpu_thread(void *arg)
+ {
+@@ -132,6 +146,10 @@ int os_send_ipi(int cpu, int vector)
+ 
+ 	if (__atomic_fetch_or(&ipi_pending[cpu], bit, __ATOMIC_SEQ_CST) & bit)
+ 		return 0;	/* not drained yet: a signal is on its way */
++	/* 0084: it looks by itself. The knob is only to keep this off the old path */
++	if (__builtin_expect(um_idle_poll_us > 0, 0) &&
++	    __atomic_load_n(&ipi_polling[cpu], __ATOMIC_SEQ_CST))
++		return 0;
+ 	if (!tid)
+ 		err = pthread_sigqueue(cpu_threads[cpu], IPI_SIGNAL, value);
+ 	else {
+@@ -156,6 +174,42 @@ void os_ipi_recheck(int cpu)
+ 		ipi_signal(syscall(__NR_getpid), syscall(__NR_gettid), 0);
+ }
+ 
++/* 0084: the idle poll of time.c, on the CPU's own thread, interrupts off */
++void os_ipi_poll_start(int cpu)
++{
++	__atomic_store_n(&ipi_polling[cpu], 1, __ATOMIC_SEQ_CST);
++}
++
++int os_ipi_waiting(int cpu)
++{
++	return __atomic_load_n(&ipi_pending[cpu], __ATOMIC_ACQUIRE) != 0;
++}
++
++/*
++ * Stop polling. 1: there were IPIs, and the idle loop must go round instead
++ * of sleeping. What the idle loop does by itself on its way out needs no
++ * handler (uml_ipi_idle()); for anything else the bits go back and this
++ * thread signals itself, as a new holder does (os_ipi_recheck()): the
++ * handler drains them as soon as interrupts are on. A sender that found one
++ * of the bits set before they were taken out has its work seen all the same:
++ * it queued it before it looked. A signal sent before the flag was up, or
++ * for a bit taken out here, finds an empty word later, which is harmless.
++ */
++int os_ipi_poll_end(int cpu)
++{
++	unsigned int m;
++
++	__atomic_store_n(&ipi_polling[cpu], 0, __ATOMIC_SEQ_CST);
++	m = __atomic_exchange_n(&ipi_pending[cpu], 0, __ATOMIC_SEQ_CST);
++	if (!m)
++		return 0;
++	if (!uml_ipi_idle(m)) {
++		__atomic_fetch_or(&ipi_pending[cpu], m, __ATOMIC_SEQ_CST);
++		os_ipi_recheck(cpu);
++	}
++	return 1;
++}
++
+ static void __local_ipi_set(int enable)
+ {
+ 	sigset_t sigset;
+diff --git a/arch/um/os-Linux/time.c b/arch/um/os-Linux/time.c
+index 445fe1882..2451ad850 100644
+--- a/arch/um/os-Linux/time.c
++++ b/arch/um/os-Linux/time.c
+@@ -186,10 +186,7 @@ void os_idle_prepare(void)
+ 		panic("Failed to create signal FD, errno = %d", errno);
+ }
+ 
+-/**
+- * os_idle_sleep() - sleep until interrupted
+- */
+-void os_idle_sleep(void)
++static void idle_block(void)
+ {
+ 	sigset_t set;
+ 
+@@ -218,3 +215,79 @@ void os_idle_sleep(void)
+ 	/* Restore the signal mask. */
+ 	sigprocmask(SIG_UNBLOCK, &set, NULL);
+ }
++
++/*
++ * 0084: um_idle_poll_us=N, 0 (off) by default: before an idle CPU sleeps in
++ * the host, it looks for work for up to N us. A host sleep costs whoever
++ * wakes it a signal and this CPU some 30-60 us on a phone until it runs.
++ * Whether it polls at all is learned per CPU (os_spin_worth()): only when
++ * its last waits were about that short, so an idle guest sleeps.
++ *
++ * Interrupts are off, as in all of arch_cpu_idle(). What can come:
++ *  - SIGALRM and, on CPU 0's thread, SIGIO and SIGCHLD: not blocked in the
++ *    host while polling. Their handlers only record them (signals_enabled is
++ *    0), and the poll sees that: irq_signals_pending(). They run when the
++ *    idle loop turns interrupts on, right after this returns.
++ *  - an IPI: its signal is blocked, its bit is seen, and while polling a
++ *    sender does not even signal (ipi_polling[] in smp.c).
++ *  - TIF_NEED_RESCHED, which a remote CPU sets before its IPI.
++ * When it finds nothing it falls into idle_block(), the old sleep, whole: it
++ * blocks SIGALRM first and looks again, so what came after the last look
++ * here is caught there, or by the signalfd. An IPI cannot fall in between:
++ * see os_ipi_poll_end(). (A SIGIO between idle_block()'s look and its poll()
++ * waits for the next wake-up, with or without this; the look here only makes
++ * sure that the time spent polling does not add to that.)
++ *
++ * The idle task stays in the idle loop's accounting (tick_nohz_idle_enter()
++ * to _exit()), so the time counts as idle in the guest, and the watchdog is
++ * told it is idle, as for the sleep.
++ */
++long um_idle_poll_us;
++#define IDLE_WAKE_US	40	/* of a sleep's length, about what waking up took */
++static __thread struct os_spin_hist idle_hist;
++
++static void idle_poll_sleep(void)
++{
++	unsigned long long n = os_spin_ticks(um_idle_poll_us), t0 = os_spin_now();
++	int cpu = uml_curr_cpu(), spun = 0, work = 0, looks = 0, lease;
++	long long waited = 0;
++
++	if (n && os_spin_worth(&idle_hist) && (lease = os_spin_lease(t0, t0 + n)) >= 0) {
++		spun = 1;
++		if (cohost_wd_on)
++			cohost_wd_idle(1);
++		os_ipi_poll_start(cpu);
++		for (;;) {
++			if (uml_need_resched() || irq_signals_pending() || os_ipi_waiting(cpu)) {
++				work = 1;
++				break;
++			}
++			if (!(++looks & 7) && os_spin_now() - t0 >= n)
++				break;
++			os_spin_relax();
++		}
++		if (os_ipi_poll_end(cpu))
++			work = 1;
++		os_spin_unlease(lease, t0 + n);
++		if (cohost_wd_on)
++			cohost_wd_idle(0);
++		os_idle_polled(cpu, work, os_spin_now() - t0);
++	}
++	if (!work) {
++		idle_block();
++		waited = os_spin_now() - t0 - os_spin_ticks(IDLE_WAKE_US);
++	}
++	if (n)
++		os_spin_learn(&idle_hist, spun, waited, n);
++}
++
++/**
++ * os_idle_sleep() - sleep until interrupted
++ */
++void os_idle_sleep(void)
++{
++	if (__builtin_expect(um_idle_poll_us > 0, 0))
++		idle_poll_sleep();
++	else
++		idle_block();
++}
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 96226707c..61bd16cb8 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -4064,6 +4064,15 @@ static bool ttwu_queue_wakelist(struct task_struct *p, int cpu, int wake_flags)
+ 	return false;
+ }
+ 
++/*
++ * An architecture where a task needs more than its CPU to run (UML's co-hosted
++ * mode: a host thread that may be asleep) can get that started here, while the
++ * CPU is still on its way out of idle. Under p->pi_lock, interrupts off.
++ */
++#ifndef arch_ttwu_queued
++#define arch_ttwu_queued(p, cpu)	do { } while (0)
++#endif
++
+ static void ttwu_queue(struct task_struct *p, int cpu, int wake_flags)
+ {
+ 	struct rq *rq = cpu_rq(cpu);
+@@ -4413,6 +4422,7 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
+ 		}
+ 
+ 		ttwu_queue(p, cpu, wake_flags);
++		arch_ttwu_queued(p, cpu);
+ 	}
+ out:
+ 	if (success)
