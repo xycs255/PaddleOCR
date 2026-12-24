@@ -12,9 +12,9 @@
   - `labapp/`：远程实验室的手机端，运行在单独的 `:lab` 进程里。
 - `bench/android/vmclip/`：剪贴板的客户机助手，Gradle 编成 assets 里的 `vmclip.jar`。
 - `bench/android/lab/`：远程实验室协议和云端工具 `tools/vmlab.py`，离线自检脚本 `check-lab.sh`。
-- `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0089（0056a、0056b 有；0061、0062、0068、0069、0071 没有；0081–0084 是 v128 的四项同址加速，0085–0089 是它们的修正和内存、空闲方面老问题的修正），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
-- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v128）。
-- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 128。每发一个给手机的包加 1。
+- `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0091（0056a、0056b 有；0061、0062、0068、0069、0071 没有；0081–0084 是 v128 的四项同址加速，0085–0089 是它们的修正和内存、空闲方面老问题的修正；0090 是采样诊断，0091 是 v129 的同步修正），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
+- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v129）。
+- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 129。每发一个给手机的包加 1。
 
 ## 设备
 - 主力机：一加 PJZ110，骁龙 8 Elite（SM8750，Adreno 830），Android 16，内核 6.6.89，**没有 root**。官方 A14 虚拟机在这台上开机成功过。**绝不能远程控制这台。**
@@ -45,7 +45,7 @@
 - **签名**：release 用的是 AGP 的 debug 签名（`build.gradle.kts` 第 138 行），而 `~/.android/debug.keystore` 只存在于当时的容器里。换了容器签名就变了，手机上不能覆盖安装。v125 起用的密钥证书 SHA-256 开头是 `ae02e2ee7ae27ab1`；密钥文件由用户自己备份（`vmbench-signing.keystore`），没有存进任何仓库。新容器编包前先请用户把它发来，放到 `~/.android/debug.keystore`，编完核对证书；没拿到就先告诉用户新包不能覆盖安装。密钥绝不进这个仓库。
 
 ## 测试
-- 单元测试：`cd bench/android && ./gradlew testDebugUnitTest`（JUnit + Robolectric，v128 时 702 个；界面图在 `app/build/ui-shots`，Compose 测试开头要调 `freshCompose()`）。
+- 单元测试：`cd bench/android && ./gradlew testDebugUnitTest`（JUnit + Robolectric，v129 时 731 个；界面图在 `app/build/ui-shots`，Compose 测试开头要调 `freshCompose()`）。
 - 声音收发离线检查：`bash android/tools/check-vmsnd.sh`。
 - 同址测试程序 `cohost-speed` 的编译和本机逻辑检查（不开虚拟机，一分钟以内）：`bash android/cohost/check-cohost-speed.sh`。arm64 专有的检查只能在手机上跑。
 - 远程实验室离线全套：`bash bench/android/lab/check-lab.sh`。`vmlab.py --selftest` 应该是 331 项通过、0 项失败。
@@ -53,7 +53,8 @@
 - 真机测试有两条路：用户自己装 APK，把"诊断摘要"贴回来；或者在备用机上用远程实验室。首测清单在 `android/docs/remote-lab.md` 第 10 节。
 
 ## 已知问题和待办（截至 2026-12-24）
-- **v128 的四项同址加速和内核修正（补丁 0081–0089）从没开过机**：四个开关默认关（`cohost_svc`；`cohost_lazy` / `cohost_around` / `um_tlb_batch`；`cohost_tmpl`；`cohost_park_us` / `um_idle_poll_us` / `cohost_prewake`），0086、0087、0089 修的是老问题，不受开关控制、两种模式都有影响。没有任何速度数字，不要写「快了多少」。先看手机上「同址逐项测试」（`CohostCheck`）的结果，测法见 `android/README.md` 的 v128，做法和限制见 `android/docs/cohost.md` 第 15 节。改内核里 `/proc/cohost` 的行名或 `cohost:` 开头的提示时，`CohostCheck.java` 要一起改。
+- **同址模式开机慢**：主力机 v128（加速全关）2026-12-24 开机 171.7 秒，以前是 35–50 秒，只有经过 system_server 的事慢。原因没定。v129 改了页表锁方面的两处（补丁 0091，`cohost_sync=0` 关掉），加了内核采样（0090）和摘要里的「开机慢在哪」，**都没开过机**。下一步看手机发回的那一节，怎么读见 `android/docs/cohost.md` 第 16.1 节。以前把慢开机归到「窗口断开」和「后台限速」，这次两样都解释不了。
+- **v128 的四项同址加速从没开过机**（同一批的内核修正 0086、0087、0089 在主力机上开过一次机，没有崩溃）：四个开关默认关（`cohost_svc`；`cohost_lazy` / `cohost_around` / `um_tlb_batch`；`cohost_tmpl`；`cohost_park_us` / `um_idle_poll_us` / `cohost_prewake`），0086、0087、0089 修的是老问题，不受开关控制、两种模式都有影响。没有任何速度数字，不要写「快了多少」。先看手机上「同址逐项测试」（`CohostCheck`）的结果，测法见 `android/README.md` 的 v128，做法和限制见 `android/docs/cohost.md` 第 15 节。改内核里 `/proc/cohost` 的行名或 `cohost:` 开头的提示时，`CohostCheck.java` 要一起改。
 - **以前脚本判的「没有内核警告」不能作数**：`c3-patterns.txt` 的 WARNING 写法在这个内核上从来匹配不到，v128 才改对，之后没有重跑过。
 - **备用机 A14 开机循环**：zygote 的 "Jit thread pool" 线程在 `__clear_cache` 处段错误，500 秒内 79 次。v125 补丁 0079 修了，**待真机验证**，测法见 `android/README.md` 的 v125。
   - 根因：反汇编官方镜像的 `libartbase.so`，崩溃地址 `0x5f2c0` 就是 `ic ivau, x9`；UML 判断写操作只看 ESR.WnR，没排除 ESR.CM（缓存维护）。
