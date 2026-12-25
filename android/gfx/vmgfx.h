@@ -46,7 +46,8 @@ struct vmgfx_picture {
 };
 int vmgfx_cam_frame(int id, unsigned long long offset, int w, int h, int rgba, const struct vmgfx_picture* pic);
 // 一行文字（UTF-8，不带换行）：「缓冲更新 N 次：有内容 N，没有内容 N，大小不对 N；送进虚拟机 N 帧 N MB」。
-// 缓冲更新 = 虚拟机的 CPU 画完一块图形缓冲、要这边显示的次数；这边只有相机的画面，别的都算「没有内容」。
+// 缓冲更新 = 虚拟机的 CPU 画完一块图形缓冲、要这边显示的次数。相机的画面这边有；别的请虚拟机内核送来，后面接着
+// 「；取回 N 次 N MB，平均 N.N ms，最长 N ms，没等到 N」（老内核不会送：「；内核不会送回」，那时别的都算「没有内容」）。
 // 从最近一台虚拟机连上起累计，取了不清零。返回写入长度，放不下返回 -1
 int vmgfx_cam_stats(char* out, int size);
 // 往虚拟机的触摸屏（内核 vmgfx-touch 设备）送 count 个输入事件，每个 8 字节：

@@ -3,7 +3,7 @@
 //
 // 一块假 AHB = 隐藏 context 里的一张 GL 纹理（渲染器经 EGLImage 用的就是它）+ 一块 memfd（当 dma-buf，
 // 也是 CPU 和「客户机 GPU」看到的内存）。两边故意不自动一致，按最懒的驱动来：
-//   - 渲染器画的东西，glFinish 之后才出现在 memfd 里；
+//   - 渲染器画的东西，glFinish 或者等过 EGL 栅栏之后才出现在 memfd 里；
 //   - memfd 里的改动（fake_guest_wrote 报告），渲染器重新 glEGLImageTargetTexture2DOES 之后才看得到。
 // 这样渲染器少等一次、少重新绑一次，测试就会读到旧内容。行距总比宽度大，行尾填 0xEE。
 //
@@ -56,7 +56,7 @@ static std::set<AHardwareBuffer*> gAll;
 static std::map<EGLImage, AHardwareBuffer*> gImages;
 static EGLDisplay gDpy = EGL_NO_DISPLAY;
 static EGLContext gCtx = EGL_NO_CONTEXT;
-static std::atomic<int> gRetargets{0}, gFinishes{0};
+static std::atomic<int> gRetargets{0}, gFinishes{0}, gSlow{0};
 
 static bool failing(const char* what) {
     const char* e = getenv("FAKE_AHB_FAIL");
@@ -292,8 +292,9 @@ static void hookTarget(GLenum t, GLeglImageOES i) {
     REAL("libEGL.so.1", "glEGLImageTargetTexture2DOES", PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)(t, i);
 }
 EXPORT void glEGLImageTargetTexture2DOES(GLenum t, GLeglImageOES i) { hookTarget(t, i); }
-static void hookFinish() {
-    REAL("libGLESv2.so.2", "glFinish", void (*)())();
+// GPU 画完了：结果出现在内存里
+static void drawn() {
+    if (gSlow) usleep(gSlow * 1000);
     gFinishes++;
     std::lock_guard<std::recursive_mutex> l(gLock);
     if (gDpy == EGL_NO_DISPLAY || gAll.empty() || failing("gl2cpu")) return;
@@ -301,9 +302,19 @@ static void hookFinish() {
     for (AHardwareBuffer* b : gAll)
         if (!b->guestDirty) texToMem(b);
 }
+static void hookFinish() {
+    REAL("libGLESv2.so.2", "glFinish", void (*)())();
+    drawn();
+}
 EXPORT void glFinish() { hookFinish(); }
+EXPORT EGLint eglClientWaitSyncKHR(EGLDisplay d, EGLSync s, EGLint flags, EGLTime ns) {
+    const EGLint r = REAL("libEGL.so.1", "eglClientWaitSyncKHR", PFNEGLCLIENTWAITSYNCKHRPROC)(d, s, flags, ns);
+    if (r == EGL_CONDITION_SATISFIED) drawn();
+    return r;
+}
 EXPORT __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* n) {
     if (!strcmp(n, "glFinish")) return (__eglMustCastToProperFunctionPointerType)hookFinish;
+    if (!strcmp(n, "eglClientWaitSyncKHR")) return (__eglMustCastToProperFunctionPointerType)eglClientWaitSyncKHR;
     if (!strcmp(n, "glEGLImageTargetTexture2DOES")) return (__eglMustCastToProperFunctionPointerType)hookTarget;
     if (!strcmp(n, "eglGetNativeClientBufferANDROID"))
         return (__eglMustCastToProperFunctionPointerType)eglGetNativeClientBufferANDROID;
@@ -328,3 +339,5 @@ EXPORT int fake_live() {
 }
 EXPORT int fake_retargets() { return gRetargets; }
 EXPORT int fake_finishes() { return gFinishes; }
+// GPU 每次多画这么久
+EXPORT void fake_slow(int ms) { gSlow = ms; }

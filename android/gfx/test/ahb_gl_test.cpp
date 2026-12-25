@@ -576,7 +576,8 @@ static void testService(Cli& c) {
             }
         });
     Bytes px = solid(64, 64, 1, 2, 3);
-    for (int i = 0; i < 300; i++) {
+    // 至少 300 次；服务的线程要是一直没赶上一块还在的，就多建一会儿
+    for (int i = 0; i < 300 || (gOn && !served && i < 30000); i++) {
         uint32_t h = fb->createColorBuffer(64, 64, F::R8G8B8A8_UNORM);
         last = h;
         CHECK(fb->updateColorBuffer(h, 0, 0, 64, 64, F::R8G8B8A8_UNORM, px.data()));

@@ -13,14 +13,16 @@ index 639baeb..ac582a5 100644
      # Use X11 version of EGL platform specific definitions.
      add_compile_definitions(USE_X11)
 diff --git a/host/common/dma_device.cpp b/host/common/dma_device.cpp
-index ccab982..073894c 100644
+index ccab982..244c0ff 100644
 --- a/host/common/dma_device.cpp
 +++ b/host/common/dma_device.cpp
-@@ -24,10 +24,13 @@ static void* DefaultGfxstreamGetHostAddr(uint64_t) {
+@@ -24,10 +24,15 @@ static void* DefaultGfxstreamGetHostAddr(uint64_t) {
  
  static void DefaultGfxstreamDmaUnlock(uint64_t) { }
  
-+static bool DefaultVmgfxDmaFits(uint32_t, int, int, const VmgfxUpload&) { return false; }
++static bool DefaultVmgfxDmaFits(uint32_t, int, int, const VmgfxUpload&, void**, uint32_t) {
++    return false;
++}
 +
  }  // namespace
  
@@ -31,7 +33,7 @@ index ccab982..073894c 100644
  void set_gfxstream_dma_get_host_addr(gfxstream_dma_get_host_addr_t f) {
      g_gfxstream_dma_get_host_addr = f;
 diff --git a/host/common/include/gfxstream/host/dma_device.h b/host/common/include/gfxstream/host/dma_device.h
-index 3b0a5ef..466c842 100644
+index 3b0a5ef..a72406e 100644
 --- a/host/common/include/gfxstream/host/dma_device.h
 +++ b/host/common/include/gfxstream/host/dma_device.h
 @@ -14,6 +14,9 @@
@@ -44,7 +46,7 @@ index 3b0a5ef..466c842 100644
  #include "render-utils/dma_device.h"
  
  namespace gfxstream {
-@@ -25,5 +28,16 @@ extern gfxstream_dma_unlock_t g_gfxstream_dma_unlock;
+@@ -25,5 +28,22 @@ extern gfxstream_dma_unlock_t g_gfxstream_dma_unlock;
  void set_gfxstream_dma_get_host_addr(gfxstream_dma_get_host_addr_t);
  void set_gfxstream_dma_unlock(gfxstream_dma_unlock_t);
  
@@ -54,10 +56,16 @@ index 3b0a5ef..466c842 100644
 +    bool rgba = false;  // 每点 4 字节，紧挨着放
 +    bool i420 = false;  // Y、U、V 三个平面，紧挨着放
 +};
-+// vmgfx：get_host_addr 不知道大小，也不知道是给谁的。rcUpdateColorBufferDMA 拿到内存以后、用之前先问这个
-+// （在 get_host_addr 和 unlock 之间，同一个线程；没拿到也问，它要计数）。答 false 就不上传。没设过 = 都不行
-+typedef bool (*vmgfx_dma_fits_t)(uint32_t colorBuffer, int width, int height, const VmgfxUpload& need);
++// vmgfx：get_host_addr 不知道大小，也不知道是给谁的。rcUpdateColorBufferDMA 上传以前先问这个（在 get_host_addr 和
++// unlock 之间，同一个线程，不拿着 FrameBuffer 的锁）。pixels 是 get_host_addr 给的，可以是空的，这里也可以换成别的
++// （到 unlock 为止有效）；size 是客户机说的字节数。答 false 就不上传。没设过 = 都不行。它可能要等客户机，最多几秒
++typedef bool (*vmgfx_dma_fits_t)(uint32_t colorBuffer, int width, int height, const VmgfxUpload& need, void** pixels,
++                                 uint32_t size);
 +extern vmgfx_dma_fits_t g_vmgfx_dma_fits;
++
++// vmgfx：核少的机器上渲染线程一次只跑一个。跑着的这个要等客户机时先让开（false），等完再排队（true）：
++// 不然别的线程都不动，它们的指令堆满，收数据的线程也停下，等的东西就来不了。在 render_thread.cpp 里
++void vmgfxRunLimit(bool on);
 +
  }  // namespace host
  }  // namespace gfxstream
@@ -78,7 +86,7 @@ index 95e89ad..fc9fea3 100644
          "AsyncComposeSupport",
          "If enabled, allows the guest to use asynchronous render control commands "
 diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
-index 01959d3..06031f2 100644
+index 01959d3..5b52afc 100644
 --- a/host/frame_buffer.cpp
 +++ b/host/frame_buffer.cpp
 @@ -16,6 +16,7 @@
@@ -192,7 +200,25 @@ index 01959d3..06031f2 100644
  bool FrameBuffer::Impl::removeSubWindow_locked() {
      if (!m_useSubWindow) {
          GFXSTREAM_ERROR("Cannot remove native sub-window in this configuration");
-@@ -4136,6 +4166,26 @@ void FrameBuffer::Impl::lockGlobalState() { lock(); }
+@@ -2738,6 +2768,7 @@ void FrameBuffer::Impl::readColorBufferYUV(HandleType p_colorbuffer, int x, int
+     auto colorBuffer = findColorBuffer(p_colorbuffer);
+     if (!colorBuffer) {
+         // bad colorbuffer handle
++        memset(outPixels, 0, outPixelsSize);  // vmgfx：这块内存会原样送给客户机
+         return;
+     }
+ 
+@@ -2766,6 +2797,9 @@ bool FrameBuffer::Impl::updateColorBuffer(HandleType p_colorbuffer, int x, int y
+         return false;
+     }
+ 
++#if GFXSTREAM_ENABLE_HOST_GLES
++    gl::ColorBufferGl::WaitLater waitLater;  // vmgfx：最后析构，那时 m_lock 已经放开
++#endif
+     AutoLock mutex(m_lock);
+ 
+     auto colorBuffer = findColorBuffer(p_colorbuffer);
+@@ -4136,6 +4170,26 @@ void FrameBuffer::Impl::lockGlobalState() { lock(); }
  
  void FrameBuffer::Impl::unlockGlobalState() { unlock(); }
  
@@ -219,7 +245,7 @@ index 01959d3..06031f2 100644
  IColorBufferRef FrameBuffer::Impl::findColorBuffer(HandleType p_colorbuffer) {
      AutoLock colorBufferMapLock(m_colorBufferMapLock);
      auto it = m_colorbuffers.find(p_colorbuffer);
-@@ -4426,6 +4476,18 @@ void FrameBuffer::Impl::setDisplayActiveConfig(int configId) {
+@@ -4426,6 +4480,18 @@ void FrameBuffer::Impl::setDisplayActiveConfig(int configId) {
      GFXSTREAM_INFO("%s: id:%d, %dx%d", __func__, configId, m_framebufferWidth, m_framebufferHeight);
  }
  
@@ -238,7 +264,7 @@ index 01959d3..06031f2 100644
  int FrameBuffer::Impl::getDisplayConfigsCount() {
      AutoLock mutex(m_lock);
      return mDisplayConfigs.size();
-@@ -4446,7 +4508,7 @@ int FrameBuffer::Impl::getDisplayConfigsParam(int configId, EGLint param) {
+@@ -4446,7 +4512,7 @@ int FrameBuffer::Impl::getDisplayConfigsParam(int configId, EGLint param) {
          case FB_YDPI:
              return mDisplayConfigs[configId].dpiY;
          case FB_FPS:
@@ -247,7 +273,7 @@ index 01959d3..06031f2 100644
          case FB_MIN_SWAP_INTERVAL:
              return -1;
          case FB_MAX_SWAP_INTERVAL:
-@@ -5154,6 +5216,10 @@ bool FrameBuffer::setupSubWindow(FBNativeWindowType p_window, int wx, int wy, in
+@@ -5154,6 +5220,10 @@ bool FrameBuffer::setupSubWindow(FBNativeWindowType p_window, int wx, int wy, in
  
  bool FrameBuffer::removeSubWindow() { return mImpl->removeSubWindow(); }
  
@@ -258,7 +284,7 @@ index 01959d3..06031f2 100644
  int FrameBuffer::getWidth() const { return mImpl->getWidth(); }
  
  int FrameBuffer::getHeight() const { return mImpl->getHeight(); }
-@@ -5412,6 +5478,15 @@ int FrameBuffer::getColorBufferScreenshot(
+@@ -5412,6 +5482,15 @@ int FrameBuffer::getColorBufferScreenshot(
  
  void FrameBuffer::onLastColorBufferRef(uint32_t handle) { mImpl->onLastColorBufferRef(handle); }
  
@@ -274,7 +300,7 @@ index 01959d3..06031f2 100644
  IColorBufferRef FrameBuffer::findColorBuffer(HandleType p_colorbuffer) {
      return mImpl->findColorBuffer(p_colorbuffer);
  }
-@@ -5509,6 +5584,10 @@ int FrameBuffer::getDisplayConfigsParam(int configId, EGLint param) {
+@@ -5509,6 +5588,10 @@ int FrameBuffer::getDisplayConfigsParam(int configId, EGLint param) {
  
  int FrameBuffer::getDisplayActiveConfig() { return mImpl->getDisplayActiveConfig(); }
  
@@ -285,7 +311,7 @@ index 01959d3..06031f2 100644
  bool FrameBuffer::flushColorBufferFromVk(HandleType colorBufferHandle) {
      return mImpl->flushColorBufferFromVk(colorBufferHandle);
  }
-@@ -5737,5 +5816,32 @@ void FrameBuffer::applyScreenshotBackground(const int width, const int height,
+@@ -5737,5 +5820,32 @@ void FrameBuffer::applyScreenshotBackground(const int width, const int height,
      return mImpl->applyScreenshotBackground(width, height, numChannels, pixelDataInOut);
  }
  
@@ -383,10 +409,10 @@ index fbb7a3d..4ca12c7 100644
              compositor_gl.cpp
 diff --git a/host/gl/ahb_storage.cpp b/host/gl/ahb_storage.cpp
 new file mode 100644
-index 0000000..56721b9
+index 0000000..1b4fae0
 --- /dev/null
 +++ b/host/gl/ahb_storage.cpp
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,358 @@
 +#include "ahb_storage.h"
 +
 +#include <dlfcn.h>
@@ -442,6 +468,10 @@ index 0000000..56721b9
 +    int (*unlock)(AHardwareBuffer*, int32_t*) = nullptr;
 +    int (*send)(const AHardwareBuffer*, int) = nullptr;
 +    void* (*getClientBuffer)(const AHardwareBuffer*) = nullptr;
++    void* (*getDisplay)() = nullptr;
++    void* (*createSync)(void*, uint32_t, const int32_t*) = nullptr;
++    int32_t (*clientWaitSync)(void*, void*, int32_t, uint64_t) = nullptr;
++    uint32_t (*destroySync)(void*, void*) = nullptr;
 +    bool ok = false;
 +
 +    Api() {
@@ -463,9 +493,16 @@ index 0000000..56721b9
 +        if (void* egl = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL)) {
 +            using GetProc = void* (*)(const char*);
 +            auto proc = reinterpret_cast<GetProc>(dlsym(egl, "eglGetProcAddress"));
-+            void* p = proc ? proc("eglGetNativeClientBufferANDROID") : nullptr;
-+            if (!p) p = dlsym(egl, "eglGetNativeClientBufferANDROID");
-+            getClientBuffer = reinterpret_cast<decltype(getClientBuffer)>(p);
++            auto getEgl = [&](auto& fn, const char* name) {
++                void* p = proc ? proc(name) : nullptr;
++                if (!p) p = dlsym(egl, name);
++                fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(p);
++            };
++            getEgl(getClientBuffer, "eglGetNativeClientBufferANDROID");
++            getEgl(getDisplay, "eglGetCurrentDisplay");
++            getEgl(createSync, "eglCreateSyncKHR");
++            getEgl(clientWaitSync, "eglClientWaitSyncKHR");
++            getEgl(destroySync, "eglDestroySyncKHR");
 +        }
 +    }
 +};
@@ -691,6 +728,22 @@ index 0000000..56721b9
 +    return 0;
 +}
 +
++bool GpuFence::set() {
++    wait();
++    const Api& a = api();
++    if (!a.getDisplay || !a.createSync || !a.clientWaitSync || !a.destroySync) return false;
++    mDisplay = a.getDisplay();
++    mSync = mDisplay ? a.createSync(mDisplay, 0x30F9 /* EGL_SYNC_FENCE_KHR */, nullptr) : nullptr;
++    return mSync != nullptr;
++}
++
++void GpuFence::wait() {
++    if (!mSync) return;
++    api().clientWaitSync(mDisplay, mSync, 0, ~0ull /* EGL_FOREVER_KHR，和 glFinish 一样 */);
++    api().destroySync(mDisplay, mSync);
++    mSync = nullptr;
++}
++
 +uint32_t AhbStats::noteFallback(const char* why) {
 +    fallback++;
 +    std::lock_guard<std::mutex> lock(gNotesLock);
@@ -720,10 +773,10 @@ index 0000000..56721b9
 +}  // namespace gfxstream
 diff --git a/host/gl/ahb_storage.h b/host/gl/ahb_storage.h
 new file mode 100644
-index 0000000..8034982
+index 0000000..683ca22
 --- /dev/null
 +++ b/host/gl/ahb_storage.h
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,124 @@
 +// vmgfx：用一块 AHardwareBuffer（AHB）做 ColorBuffer 的底（特性 AhbColorBuffer）。
 +//
 +// 客户机里的 GPU 驱动（Turnip）要直接读写 ColorBuffer 的内存，普通 GL 纹理的内存拿不出来，AHB 可以：
@@ -811,6 +864,20 @@ index 0000000..8034982
 +    uint64_t mFdSize = 0;
 +};
 +
++// 等 GPU 画完，等的时候不要 context、不拿锁：直接用系统的 EGL（gfxstream 自己那层的等要当前有 context，
++// 等的时候还拿着 graphicsDriverLock）。
++class GpuFence {
++  public:
++    ~GpuFence() { wait(); }
++    // 当前 context 里到现在为止的命令。失败返回 false，什么也没记
++    bool set();
++    // 等到它们都画完；没有 set 过的什么也不做。任何线程都可以
++    void wait();
++
++  private:
++    void *mDisplay = nullptr, *mSync = nullptr;
++};
++
 +// ColorBuffer 一侧的统计（进程级，只增；live 两项有增有减）。
 +struct AhbStats {
 +    std::atomic<uint32_t> made{0}, live{0}, unsupported{0}, fallback{0}, converted{0}, bgra{0};
@@ -835,7 +902,7 @@ index 0000000..8034982
 +}  // namespace host
 +}  // namespace gfxstream
 diff --git a/host/gl/color_buffer_gl.cpp b/host/gl/color_buffer_gl.cpp
-index 122d0ca..9d27669 100644
+index 122d0ca..e9b3a52 100644
 --- a/host/gl/color_buffer_gl.cpp
 +++ b/host/gl/color_buffer_gl.cpp
 @@ -19,8 +19,12 @@
@@ -1192,7 +1259,15 @@ index 122d0ca..9d27669 100644
          s_gles2.glReadPixels(x, y, width, height, formatParams.pixelDataComponents,
                               formatParams.pixelDataType, pixels);
      } else {
-@@ -636,6 +912,7 @@ bool ColorBufferGl::readPixelsScaled(int width, int height, int rotation, const
+@@ -588,6 +864,7 @@ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFor
+                 "UNIMPLEMENTED: GLES driver doesn't support readback for "
+                 "(components=0x%x type=0x%x) and no software conversion implemented.",
+                 formatParams.pixelDataComponents, formatParams.pixelDataType);
++            memset(pixels, 0, sizeNeeded);  // vmgfx：这块内存会原样送给客户机
+             res = false;
+         }
+     }
+@@ -636,6 +913,7 @@ bool ColorBufferGl::readPixelsScaled(int width, int height, int rotation, const
          GFXSTREAM_ERROR("Failed to readPixelsScaled: m_resizer is null.");
          return false;
      }
@@ -1200,7 +1275,44 @@ index 122d0ca..9d27669 100644
      GLuint tex = m_resizer->update(m_tex, width, height, rotation);
      if (bindFbo(&m_scaleRotationFbo, tex, m_needFboReattach)) {
          m_needFboReattach = false;
-@@ -823,8 +1100,12 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
+@@ -754,13 +1032,19 @@ bool ColorBufferGl::readPixelsYUVCached(int x, int y, int width, int height, voi
+ 
+     waitSync();
+ 
+-    if (!m_yuv_converter) {
++    if (!m_yuv_converter || x || y || width != (int)m_width || height != (int)m_height ||
++        pixels_size < m_yuv_converter->getDataSize()) {
++        memset(pixels, 0, pixels_size);  // vmgfx：这块内存会原样送给客户机
+         return false;
+     }
+ 
+-    m_yuv_converter->readPixels((uint8_t*)pixels, pixels_size);
+-
+-    return true;
++    // vmgfx：CPU 上传的三个平面还在，一个字节都不差；GPU 画过的只有 RGB，变回 YUV
++    const bool gpu = m_yuvRenderbuffer || (m_ahb && m_ahb->guestShared());
++    if (m_yuvPlanes && !gpu && m_yuv_converter->readPixels((uint8_t*)pixels, pixels_size)) return true;
++    memset(pixels, 0, pixels_size);
++    std::vector<uint8_t> rgba((size_t)m_width * m_height * 4);
++    return readPixels(0, 0, m_width, m_height, GfxstreamFormat::R8G8B8A8_UNORM, rgba.data(), rgba.size()) &&
++           m_yuv_converter->fromRgba(rgba.data(), (uint8_t*)pixels);
+ }
+ 
+ void ColorBufferGl::reformat(GfxstreamFormat format) {
+@@ -813,6 +1097,12 @@ void ColorBufferGl::swapYUVTextures(GfxstreamFormat format, uint32_t* textures)
+     GFXSTREAM_ERROR("Unsupported format %s", formatString.c_str());
+ }
+ 
++static thread_local ColorBufferGl::WaitLater* tWaitLater = nullptr;
++
++ColorBufferGl::WaitLater::WaitLater() { tWaitLater = this; }
++
++ColorBufferGl::WaitLater::~WaitLater() { tWaitLater = nullptr; }  // m_fence 跟着析构，在那里等
++
+ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
+                               GfxstreamFormat pixelsFormat, const void* pixels,
+                               void* metadata) {
+@@ -823,8 +1113,12 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
  
      const bool isYuvColorBuffer = IsYuvFormat(m_format);
  
@@ -1214,7 +1326,15 @@ index 122d0ca..9d27669 100644
              reformat(pixelsFormat);
          }
          m_needFormatCheck = false;
-@@ -859,11 +1140,22 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
+@@ -845,6 +1139,7 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
+         // tests which seem to sometimes upload RGB data and sometimes upload
+         // YUV data.
+         m_yuv_converter->drawConvertFromFormat(m_format, x, y, width, height, (char*)pixels, metadata);
++        m_yuvPlanes = pixels != nullptr;
+ 
+         unbindFbo();
+ 
+@@ -859,11 +1154,26 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
          }
          const FormatOpenglParams& formatOpenglParams = *formatOpenglParamsOpt;
  
@@ -1238,16 +1358,20 @@ index 122d0ca..9d27669 100644
 +    if (m_ahb) {
 +        // 客户机的 CPU 写到这里就算完了，没有栅栏可等：它下一步可能就让自己的 GPU 去读这块内存。
 +        // 哪块缓冲将来会被拿去用事先不知道，所以 AHB 做底的都等。
-+        s_gles2.glFinish();
++        if (tWaitLater && tWaitLater->m_fence.set()) {
++            s_gles2.glFlush();
++        } else {
++            s_gles2.glFinish();
++        }
      }
  
      if (m_fastBlitSupported) {
-@@ -874,6 +1166,58 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
+@@ -874,6 +1184,58 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
      return true;
  }
  
 +VmgfxUpload ColorBufferGl::uploadLayout(int width, int height, GfxstreamFormat pixelsFormat) const {
-+    if (width <= 0 || height <= 0) return {};
++    if (width <= 0 || height <= 0 || width != (int)m_width || height != (int)m_height) return {};  // 总是整张
 +    if (IsYuvFormat(m_format)) {
 +        return {YUVConverter::dataSize(width, height, m_format), false, m_format == GfxstreamFormat::YV21};
 +    }
@@ -1301,7 +1425,24 @@ index 122d0ca..9d27669 100644
  bool ColorBufferGl::replaceContents(const void* newContents, size_t numBytes) {
      const size_t needed = m_yuv_converter ? m_yuv_converter->getDataSize() : m_numBytes;
      if (numBytes < needed) {
-@@ -1056,6 +1400,9 @@ bool ColorBufferGl::blitFromCurrentReadBuffer() {
+@@ -892,7 +1254,7 @@ bool ColorBufferGl::readContents(std::vector<uint8_t>* outContents) {
+         // common code path for vk & gles
+         size_t needed = m_yuv_converter->getDataSize();
+         outContents->resize(needed);
+-        return readPixelsYUVCached(0, 0, 0, 0, outContents->data(), outContents->size());
++        return readPixelsYUVCached(0, 0, m_width, m_height, outContents->data(), outContents->size());
+     } else {
+         outContents->resize(m_numBytes);
+         return readPixels(0, 0, m_width, m_height, m_format, outContents->data(),
+@@ -910,6 +1272,7 @@ bool ColorBufferGl::blitFromCurrentReadBuffer() {
+         // no Current context
+         return false;
+     }
++    m_yuvPlanes = false;
+ 
+     if (m_fastBlitSupported) {
+         s_egl.eglBlitFromCurrentReadBufferANDROID(m_display, m_eglImage);
+@@ -1056,6 +1419,9 @@ bool ColorBufferGl::blitFromCurrentReadBuffer() {
          // Restore previous viewport.
          s_gles2.glViewport(vport[0], vport[1], vport[2], vport[3]);
          unbindFbo();
@@ -1311,7 +1452,7 @@ index 122d0ca..9d27669 100644
      }
  
      return true;
-@@ -1075,6 +1422,12 @@ bool ColorBufferGl::bindToTexture() {
+@@ -1075,6 +1441,12 @@ bool ColorBufferGl::bindToTexture() {
          return false;
      }
  
@@ -1324,7 +1465,7 @@ index 122d0ca..9d27669 100644
      if (tInfo->currContext->clientVersion() > GLESApi_CM) {
          s_gles2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, m_eglImage);
      } else {
-@@ -1088,6 +1441,12 @@ bool ColorBufferGl::bindToTexture2() {
+@@ -1088,6 +1460,12 @@ bool ColorBufferGl::bindToTexture2() {
          return false;
      }
  
@@ -1337,7 +1478,15 @@ index 122d0ca..9d27669 100644
      s_gles2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, m_eglImage);
      return true;
  }
-@@ -1117,6 +1476,7 @@ bool ColorBufferGl::bindToRenderbuffer() {
+@@ -1096,6 +1474,7 @@ bool ColorBufferGl::bindToRenderbuffer() {
+     if (!m_eglImage) {
+         return false;
+     }
++    m_yuvRenderbuffer = true;
+ 
+     RenderThreadInfoGl* const tInfo = RenderThreadInfoGl::get();
+     if (!tInfo) {
+@@ -1117,6 +1496,7 @@ bool ColorBufferGl::bindToRenderbuffer() {
  }
  
  GLuint ColorBufferGl::getViewportScaledTexture() {
@@ -1345,7 +1494,7 @@ index 122d0ca..9d27669 100644
      if (!m_resizer) {
          return m_tex;
      }
-@@ -1159,6 +1519,7 @@ bool ColorBufferGl::readback(unsigned char* img, bool readbackBgra) {
+@@ -1159,6 +1539,7 @@ bool ColorBufferGl::readback(unsigned char* img, bool readbackBgra) {
      }
  
      waitSync();
@@ -1353,7 +1502,7 @@ index 122d0ca..9d27669 100644
  
      if (bindFbo(&m_fbo, m_tex, m_needFboReattach)) {
          m_needFboReattach = false;
-@@ -1179,6 +1540,7 @@ bool ColorBufferGl::readbackAsync(GLuint buffer, bool readbackBgra) {
+@@ -1179,6 +1560,7 @@ bool ColorBufferGl::readbackAsync(GLuint buffer, bool readbackBgra) {
      }
  
      waitSync();
@@ -1361,7 +1510,7 @@ index 122d0ca..9d27669 100644
  
      if (bindFbo(&m_fbo, m_tex, m_needFboReattach)) {
          m_needFboReattach = false;
-@@ -1239,6 +1601,7 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::onLoad(gfxstream::Stream* stream,
+@@ -1239,6 +1621,7 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::onLoad(gfxstream::Stream* stream,
      cb->m_blitEGLImage = blitEGLImage;
      assert(eglImage && blitEGLImage);
      cb->m_format = format;
@@ -1369,7 +1518,7 @@ index 122d0ca..9d27669 100644
      cb->m_fastBlitSupported = fastBlitSupported;
      cb->m_needFormatCheck = needFormatCheck;
  
-@@ -1284,6 +1647,10 @@ void ColorBufferGl::postLayer(const ComposeLayer& l, int frameWidth, int frameHe
+@@ -1284,6 +1667,10 @@ void ColorBufferGl::postLayer(const ComposeLayer& l, int frameWidth, int frameHe
  
  bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t size,
                                   bool dedicated, bool linearTiling) {
@@ -1380,7 +1529,7 @@ index 122d0ca..9d27669 100644
      RecursiveScopedContextBind context(m_helper);
      if (!context.isOk()) {
          GFXSTREAM_ERROR("Failed to bind context in ColorBufferGl::importMemory()");
-@@ -1383,6 +1750,10 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t
+@@ -1383,6 +1770,10 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t
  }
  
  bool ColorBufferGl::importEglNativePixmap(void* pixmap, bool preserveContent) {
@@ -1392,7 +1541,7 @@ index 122d0ca..9d27669 100644
  
      if (image == EGL_NO_IMAGE_KHR) {
 diff --git a/host/gl/color_buffer_gl.h b/host/gl/color_buffer_gl.h
-index ac20fac..608e88a 100644
+index ac20fac..071cd54 100644
 --- a/host/gl/color_buffer_gl.h
 +++ b/host/gl/color_buffer_gl.h
 @@ -22,13 +22,16 @@
@@ -1412,7 +1561,26 @@ index ac20fac..608e88a 100644
  #include "gfxstream/host/features.h"
  #include "gfxstream/host/gfxstream_format.h"
  #include "gfxstream/host/hwc2.h"
-@@ -217,6 +220,16 @@ class ColorBufferGl {
+@@ -135,6 +138,18 @@ class ColorBufferGl {
+                    GfxstreamFormat pixelsFormat,
+                    const void* pixels, void* metadata = nullptr);
+ 
++    // vmgfx：它活着的时候，这个线程往 AHB 做底的里面 subUpdate 不当场等 GPU 画完，等到它析构再等。
++    // 放在拿 FrameBuffer 的锁之前：等的时候锁已经放开，别的渲染线程和合成不用陪着
++    class WaitLater {
++      public:
++        WaitLater();
++        ~WaitLater();
++
++      private:
++        GpuFence m_fence;
++        friend class ColorBufferGl;
++    };
++
+     // Completely replaces contents, assuming that |pixels| is a buffer
+     // that is allocated and filled with the same format.
+     bool replaceContents(const void* pixels, size_t numBytes);
+@@ -217,6 +232,16 @@ class ColorBufferGl {
      uint32_t getDisplay() { return m_displayId; }
      GfxstreamFormat getFormat() { return m_format; }
  
@@ -1429,7 +1597,7 @@ index ac20fac..608e88a 100644
    public:
      void restore();
  
-@@ -226,6 +239,12 @@ class ColorBufferGl {
+@@ -226,6 +251,12 @@ class ColorBufferGl {
  
      bool isReadbackToFormatSupported(GfxstreamFormat outputFormat);
  
@@ -1442,7 +1610,7 @@ index ac20fac..608e88a 100644
      const GLuint m_width = 0;
      const GLuint m_height = 0;
      GfxstreamFormat m_format;
-@@ -238,7 +257,8 @@ class ColorBufferGl {
+@@ -238,11 +269,16 @@ class ColorBufferGl {
  
      // This is helpful for bindFbo which may skip too many steps after the egl
      // image is replaced.
@@ -1452,7 +1620,15 @@ index ac20fac..608e88a 100644
  
      // |m_format| and |m_type| are for reformatting purposes only
      // to work around bugs in the guest. No need to snapshot those.
-@@ -268,7 +288,11 @@ class ColorBufferGl {
+     bool m_needFormatCheck = true;
++    // vmgfx：m_yuv_converter 里的三个平面就是现在的画面。有一种看不出来：客户机的 GPU 把这块当纹理（bindToTexture）
++    // 再挂到 FBO 上画。那以后读 YUV 得到的是上一次 CPU 画的（读 RGB 是对的）。不能一当纹理就算画过：放视频时每一帧都会
++    bool m_yuvPlanes = false;
++    bool m_yuvRenderbuffer = false;  // vmgfx：客户机的 GPU 能往里画，什么时候画不知道
+ 
+     EGLDisplay m_display = nullptr;
+     ContextHelper* m_helper = nullptr;
+@@ -268,7 +304,11 @@ class ColorBufferGl {
      bool m_isBuffer = false;
      GLuint m_buf = 0;
      uint32_t m_displayId = 0;
@@ -1709,10 +1885,77 @@ index 103b18e..6466fa6 100644
      egl_os_api_egl.cpp)
  if (WIN32)
 diff --git a/host/gl/yuv_converter.cpp b/host/gl/yuv_converter.cpp
-index 30a6e90..3d0d72c 100644
+index 30a6e90..37ef79d 100644
 --- a/host/gl/yuv_converter.cpp
 +++ b/host/gl/yuv_converter.cpp
-@@ -784,11 +784,13 @@ void YUVConverter::restoreGLState() {
+@@ -331,8 +331,48 @@ void YUVConverter::createYUVGLTex(GLenum textureUnit,
+     s_gles2.glActiveTexture(GL_TEXTURE0);
+ }
+ 
+-static void readYUVTex(GLuint tex, GfxstreamFormat format,
+-                       YuvPlane plane, void* pixels, uint32_t pixelsStride) {
++// vmgfx：GLES 没有 glGetTexImage，从 FBO 里读（P010 的整数纹理不做）。纹理的宽就是步长（对齐补的也在里面），紧挨着读出来就是客户机的排法
++static bool readYUVTexFbo(GLuint tex, GfxstreamFormat format, YuvPlane plane, uint8_t* pixels,
++                          uint32_t width, uint32_t height) {
++    const GLenum pixelFormat = getGlPixelFormat(format, plane);
++    if (!tex || getGlPixelType(format, plane) != GL_UNSIGNED_BYTE) return false;
++    const size_t channels = pixelFormat == GL_RG ? 2 : 1;
++    GLuint fbo = 0;
++    GLint prevFbo = 0, prevAlignment = 0, prevStride = 0, readFormat = 0, readType = 0;
++    s_gles2.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevFbo);
++    s_gles2.glGetIntegerv(GL_PACK_ALIGNMENT, &prevAlignment);
++    s_gles2.glGetIntegerv(GL_PACK_ROW_LENGTH, &prevStride);
++    s_gles2.glGenFramebuffers(1, &fbo);
++    s_gles2.glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
++    s_gles2.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
++    s_gles2.glPixelStorei(GL_PACK_ALIGNMENT, 1);
++    s_gles2.glPixelStorei(GL_PACK_ROW_LENGTH, 0);
++    const bool ok = s_gles2.glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
++    if (ok) {
++        // 一定能用的只有 RGBA；大多数驱动也让直接读 GL_RED
++        s_gles2.glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_FORMAT, &readFormat);
++        s_gles2.glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_TYPE, &readType);
++        if ((GLenum)readFormat == pixelFormat && readType == GL_UNSIGNED_BYTE) {
++            s_gles2.glReadPixels(0, 0, width, height, pixelFormat, GL_UNSIGNED_BYTE, pixels);
++        } else {
++            std::vector<uint8_t> rgba((size_t)width * height * 4);
++            s_gles2.glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
++            for (size_t i = 0; i < (size_t)width * height; i++)
++                for (size_t c = 0; c < channels; c++) pixels[i * channels + c] = rgba[i * 4 + c];
++        }
++    }
++    s_gles2.glPixelStorei(GL_PACK_ROW_LENGTH, prevStride);
++    s_gles2.glPixelStorei(GL_PACK_ALIGNMENT, prevAlignment);
++    s_gles2.glBindFramebuffer(GL_READ_FRAMEBUFFER, prevFbo);
++    s_gles2.glDeleteFramebuffers(1, &fbo);
++    return ok;
++}
++
++static bool readYUVTex(GLuint tex, GfxstreamFormat format, YuvPlane plane, void* pixels,
++                       uint32_t pixelsStride, uint32_t height) {
++    // 有这个函数指针不等于能用（GLES 的驱动也可能给一个），所以它排在后面
++    if (readYUVTexFbo(tex, format, plane, static_cast<uint8_t*>(pixels), pixelsStride, height)) return true;
++    if (!tex || !s_gles2.glGetTexImage) return false;
+     GLuint prevTexture = 0;
+     s_gles2.glGetIntegerv(GL_TEXTURE_BINDING_2D, (GLint*)&prevTexture);
+     s_gles2.glBindTexture(GL_TEXTURE_2D, tex);
+@@ -345,13 +385,12 @@ static void readYUVTex(GLuint tex, GfxstreamFormat format,
+ 
+     const GLenum pixelFormat = getGlPixelFormat(format, plane);
+     const GLenum pixelType = getGlPixelType(format,plane);
+-    if (s_gles2.glGetTexImage) {
+-        s_gles2.glGetTexImage(GL_TEXTURE_2D, 0, pixelFormat, pixelType, pixels);
+-    }
++    s_gles2.glGetTexImage(GL_TEXTURE_2D, 0, pixelFormat, pixelType, pixels);
+ 
+     s_gles2.glPixelStorei(GL_PACK_ROW_LENGTH, prevStride);
+     s_gles2.glPixelStorei(GL_PACK_ALIGNMENT, prevAlignment);
+     s_gles2.glBindTexture(GL_TEXTURE_2D, prevTexture);
++    return true;
+ }
+ 
+ // Updates a given YUV buffer's plane texture at the coordinates
+@@ -784,11 +823,13 @@ void YUVConverter::restoreGLState() {
      s_gles2.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mCurrIbo);
  }
  
@@ -1728,18 +1971,99 @@ index 30a6e90..3d0d72c 100644
                    &yWidth, &yHeight, &yOffsetBytes, &yStridePixels, &yStrideBytes,
                    &uWidth, &uHeight, &uOffsetBytes, &uStridePixels, &uStrideBytes,
                    &vWidth, &vHeight, &vOffsetBytes, &vStridePixels, &vStrideBytes);
+@@ -796,7 +837,7 @@ uint32_t YUVConverter::getDataSize() {
+     return yStrideBytes * yHeight + uStrideBytes * uHeight + vStrideBytes * vHeight;
+ }
+ 
+-void YUVConverter::readPixels(uint8_t* pixels, uint32_t pixels_size) {
++bool YUVConverter::readPixels(uint8_t* pixels, uint32_t pixels_size) {
+     const uint32_t needed = getDataSize();
+     if (pixels_size < needed) {
+         const std::string formatString = ToString(mFormat);
+@@ -804,7 +845,7 @@ void YUVConverter::readPixels(uint8_t* pixels, uint32_t pixels_size) {
+             "YUVConverter::readPixels failed for %dx%d (%s): output buffer size %u bytes is "
+             "smaller than required %u bytes.",
+             mWidth, mHeight, formatString.c_str(), pixels_size, needed);
+-        return;
++        return false;
+     }
+ 
+     uint32_t yWidth, yHeight, yOffsetBytes, yStridePixels, yStrideBytes;
+@@ -815,12 +856,13 @@ void YUVConverter::readPixels(uint8_t* pixels, uint32_t pixels_size) {
+                   &uWidth, &uHeight, &uOffsetBytes, &uStridePixels, &uStrideBytes,
+                   &vWidth, &vHeight, &vOffsetBytes, &vStridePixels, &vStrideBytes);
+ 
++    bool ok;
+     if (IsInterleavedChromaYuvFormat(mFormat)) {
+-        readYUVTex(mTextureV, mFormat, YuvPlane::UV, pixels + std::min(uOffsetBytes, vOffsetBytes),
+-                   uStridePixels);
++        ok = readYUVTex(mTextureV, mFormat, YuvPlane::UV,
++                        pixels + std::min(uOffsetBytes, vOffsetBytes), uStridePixels, uHeight);
+     } else {
+-        readYUVTex(mTextureU, mFormat, YuvPlane::U, pixels + uOffsetBytes, uStridePixels);
+-        readYUVTex(mTextureV, mFormat, YuvPlane::V, pixels + vOffsetBytes, vStridePixels);
++        ok = readYUVTex(mTextureU, mFormat, YuvPlane::U, pixels + uOffsetBytes, uStridePixels, uHeight) &&
++             readYUVTex(mTextureV, mFormat, YuvPlane::V, pixels + vOffsetBytes, vStridePixels, vHeight);
+     }
+ 
+     if (mFormat == GfxstreamFormat::NV12 && mColorBufferFormat == GfxstreamFormat::YV21) {
+@@ -828,7 +870,37 @@ void YUVConverter::readPixels(uint8_t* pixels, uint32_t pixels_size) {
+     }
+ 
+     // Read the Y plane last because so that we can use it as a scratch space.
+-    readYUVTex(mTextureY, mFormat, YuvPlane::Y, pixels + yOffsetBytes, yStridePixels);
++    return ok && readYUVTex(mTextureY, mFormat, YuvPlane::Y, pixels + yOffsetBytes, yStridePixels, yHeight);
++}
++
++bool YUVConverter::fromRgba(const uint8_t* rgba, uint8_t* pixels) {
++    if (mFormat != GfxstreamFormat::YV12 && mFormat != GfxstreamFormat::YV21) return false;
++    uint32_t yWidth, yHeight, yOffsetBytes, yStridePixels, yStrideBytes;
++    uint32_t uWidth, uHeight, uOffsetBytes, uStridePixels, uStrideBytes;
++    uint32_t vWidth, vHeight, vOffsetBytes, vStridePixels, vStrideBytes;
++    getYUVOffsets(mWidth, mHeight, mFormat,
++                  &yWidth, &yHeight, &yOffsetBytes, &yStridePixels, &yStrideBytes,
++                  &uWidth, &uHeight, &uOffsetBytes, &uStridePixels, &uStrideBytes,
++                  &vWidth, &vHeight, &vOffsetBytes, &vStridePixels, &vStrideBytes);
++    const size_t stride = (size_t)mWidth * 4;
++    for (uint32_t j = 0; j < yHeight; j++) {
++        const uint8_t* p = rgba + j * stride;
++        uint8_t* y = pixels + yOffsetBytes + (size_t)j * yStrideBytes;
++        for (uint32_t i = 0; i < yWidth; i++, p += 4) y[i] = (66 * p[0] + 129 * p[1] + 25 * p[2] + 4224) >> 8;
++    }
++    for (uint32_t j = 0; j < uHeight; j++) {
++        const uint8_t* p = rgba + 2 * j * stride;
++        uint8_t* u = pixels + uOffsetBytes + (size_t)j * uStrideBytes;
++        uint8_t* v = pixels + vOffsetBytes + (size_t)j * vStrideBytes;
++        for (uint32_t i = 0; i < uWidth; i++, p += 8) {  // 四个点的和，所以多右移两位
++            const int r = p[0] + p[4] + p[stride] + p[stride + 4];
++            const int g = p[1] + p[5] + p[stride + 1] + p[stride + 5];
++            const int b = p[2] + p[6] + p[stride + 2] + p[stride + 6];
++            u[i] = (-38 * r - 74 * g + 112 * b + 131584) >> 10;
++            v[i] = (112 * r - 94 * g - 18 * b + 131584) >> 10;
++        }
++    }
++    return true;
+ }
+ 
+ void YUVConverter::swapTextures(GfxstreamFormat format, GLuint* textures, void* metadata) {
 diff --git a/host/gl/yuv_converter.h b/host/gl/yuv_converter.h
-index b1d8d3c..06827da 100644
+index b1d8d3c..b3ed588 100644
 --- a/host/gl/yuv_converter.h
 +++ b/host/gl/yuv_converter.h
-@@ -64,6 +64,7 @@ class YUVConverter {
+@@ -64,9 +64,12 @@ class YUVConverter {
                                 const char* pixels, void* metadata = nullptr);
  
      uint32_t getDataSize();
 +    static uint32_t dataSize(int width, int height, GfxstreamFormat format);  // vmgfx：不用先有一张
      // read YUV data into pixels, exactly pixels_size bytes;
      // if size mismatches, will read nothing.
-     void readPixels(uint8_t* pixels, uint32_t pixels_size);
+-    void readPixels(uint8_t* pixels, uint32_t pixels_size);
++    bool readPixels(uint8_t* pixels, uint32_t pixels_size);
++    // vmgfx：把 RGBA（mWidth x mHeight）变成这个格式的三个平面（BT.601 limited，和着色器相反）。只做 YV12、YV21
++    bool fromRgba(const uint8_t* rgba, uint8_t* pixels);
+ 
+     void swapTextures(GfxstreamFormat format, GLuint* textures, void* metadata = nullptr);
+ 
 diff --git a/host/native_window/CMakeLists.txt b/host/native_window/CMakeLists.txt
 index c31cab6..d92eec1 100644
 --- a/host/native_window/CMakeLists.txt
@@ -1754,8 +2078,22 @@ index c31cab6..d92eec1 100644
  else()
      set(gfxstream_host_native_window_platform_sources
          native_sub_window_x11.cpp)
+diff --git a/host/renderControl_dec/renderControl_dec.cpp b/host/renderControl_dec/renderControl_dec.cpp
+index 6985c40..26b371a 100644
+--- a/host/renderControl_dec/renderControl_dec.cpp
++++ b/host/renderControl_dec/renderControl_dec.cpp
+@@ -1056,7 +1056,8 @@ size_t renderControl_decoder_context_t::decode(void *buf, size_t len, IOStream *
+ 			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+ 			OutputBuffer outptr_pixels(&tmpBuf[0], size_pixels);
+ 			DECODER_DEBUG_LOG("renderControl(%p): rcReadColorBufferYUV(colorbuffer:0x%08x x:0x%08x y:0x%08x width:0x%08x height:0x%08x pixels:%p(%u) pixels_size:0x%08x )", stream, var_colorbuffer, var_x, var_y, var_width, var_height, (void*)(outptr_pixels.get()), size_pixels, var_pixels_size);
+-			this->rcReadColorBufferYUV(var_colorbuffer, var_x, var_y, var_width, var_height, (void*)(outptr_pixels.get()), var_pixels_size);
++			// vmgfx：分配的是 size_pixels 字节。客户机另外说的 var_pixels_size 不能信，按它写会写出界
++			this->rcReadColorBufferYUV(var_colorbuffer, var_x, var_y, var_width, var_height, (void*)(outptr_pixels.get()), size_pixels);
+ 			outptr_pixels.flush();
+ 			if (useChecksum) {
+ 				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
 diff --git a/host/render_control.cpp b/host/render_control.cpp
-index aca4512..bde9477 100644
+index aca4512..78a74ea 100644
 --- a/host/render_control.cpp
 +++ b/host/render_control.cpp
 @@ -35,6 +35,7 @@
@@ -1777,23 +2115,26 @@ index aca4512..bde9477 100644
      bool vulkanAsyncQsri = shouldEnableVulkanAsyncQsri(features);
      bool readColorBufferDma = directMemEnabled && hasSharedSlotsHostMemoryAllocatorEnabled;
      bool hwcMultiConfigs = features.HwcMultiConfigs.enabled();
-@@ -1044,8 +1047,13 @@ static int rcUpdateColorBufferDMA(uint32_t colorBuffer,
+@@ -1044,8 +1047,16 @@ static int rcUpdateColorBufferDMA(uint32_t colorBuffer,
          return -1;
      }
  
 -    fb->updateColorBufferDeprecated(colorBuffer, x, y, width, height,
 -                                    format, type, pixels);
-+    // vmgfx：客户机只给了一个地址。取不到内存、大小或排法对不上就不上传（ColorBuffer 留着原来的画面），
++    // vmgfx：客户机只给了一个地址。取不到内容、大小或排法对不上就不上传（ColorBuffer 留着原来的画面），
 +    // 返回值照旧：客户机的 gralloc 不看它
-+    if (g_vmgfx_dma_fits(colorBuffer, width, height,
-+                         pixels ? fb->uploadLayout(colorBuffer, width, height, format, type) : VmgfxUpload{})) {
++    const VmgfxUpload need = x || y ? VmgfxUpload{} : fb->uploadLayout(colorBuffer, width, height, format, type);
++    vmgfxRunLimit(false);
++    const bool fits = g_vmgfx_dma_fits(colorBuffer, width, height, need, &pixels, pixels_size);
++    vmgfxRunLimit(true);
++    if (fits) {
 +        fb->updateColorBufferDeprecated(colorBuffer, x, y, width, height,
 +                                        format, type, pixels);
 +    }
  
      GRSYNC_DPRINT("unlock gralloc cb lock");
      sGrallocSync()->unlockColorBufferPrepare();
-@@ -1625,9 +1633,8 @@ static int rcReadColorBufferDMA(uint32_t colorBuffer,
+@@ -1625,9 +1636,8 @@ static int rcReadColorBufferDMA(uint32_t colorBuffer,
          return -1;
      }
  
@@ -1805,6 +2146,40 @@ index aca4512..bde9477 100644
  }
  
  static int rcGetFBDisplayConfigsCount() {
+diff --git a/host/render_thread.cpp b/host/render_thread.cpp
+index e799b05..001cfe7 100644
+--- a/host/render_thread.cpp
++++ b/host/render_thread.cpp
+@@ -31,6 +31,7 @@
+ #include "render_control.h"
+ #endif
+ #include "gfxstream/common/logging.h"
++#include "gfxstream/host/dma_device.h"
+ #include "gfxstream/host/ChecksumCalculatorThreadInfo.h"
+ #include "gfxstream/host/stream_utils.h"
+ #include "gfxstream/synchronization/Lock.h"
+@@ -69,6 +70,13 @@ static constexpr int kMinThreadsToRunUnlimited = 5;
+ 
+ // A thread run limiter that limits render threads to run one slice at a time.
+ static gfxstream::base::Lock sThreadRunLimiter;
++static thread_local AutoLock* tRunLimit = nullptr;  // vmgfx：这个线程现在拿着的 sThreadRunLimiter
++
++void vmgfxRunLimit(bool on) {
++    if (!tRunLimit) return;
++    if (on) tRunLimit->lock();
++    else tRunLimit->unlock();
++}
+ 
+ static std::atomic<uint32_t> sActiveRenderThreads{0};
+ static const uint32_t kWarnMaxRenderThreads = 1000;
+@@ -596,6 +604,7 @@ intptr_t RenderThread::main() {
+             std::optional<gfxstream::base::AutoLock> limitedModeLock;
+             if (mRunInLimitedMode) {
+                 limitedModeLock.emplace(sThreadRunLimiter);
++                tRunLimit = &*limitedModeLock;
+             }
+ 
+             // try to process some of the command buffer using the GLESv1
 diff --git a/host/vulkan/CMakeLists.txt b/host/vulkan/CMakeLists.txt
 index 575f568..20c5155 100644
 --- a/host/vulkan/CMakeLists.txt

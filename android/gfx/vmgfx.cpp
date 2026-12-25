@@ -37,12 +37,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <cstdarg>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -75,7 +77,7 @@ uint32_t vmgfxNewestHandle();                                           // 同�
 
 namespace {
 
-enum : uint32_t { kOpen = 1, kData = 2, kClose = 3, kSyncWait = 4, kSyncInc = 5, kVsock = 6, kInput = 7, kBlock = 8 };
+enum : uint32_t { kOpen = 1, kData = 2, kClose = 3, kSyncWait = 4, kSyncInc = 5, kVsock = 6, kInput = 7, kBlock = 8, kFetch = 9 };
 
 // 和内核 goldfish_pipe.h 里的 struct gfsync_wait / gfsync_inc 一致
 struct SyncWait {
@@ -84,6 +86,11 @@ struct SyncWait {
 struct SyncInc {
     uint64_t timeline;
     uint32_t count, pad;
+};
+// 同上，struct gfpipe_fetch：请虚拟机送来一块共享内存（/dev/goldfish_address_space）里的内容
+struct FetchReq {
+    uint64_t offset;
+    uint32_t len, pad;
 };
 constexpr uint32_t kMaxPayload = 1 << 20;
 
@@ -684,9 +691,181 @@ std::atomic<int> gDevMask{0};
 std::atomic<vmgfx_dev_fn> gDevFn{nullptr};
 constexpr size_t kDevBacklog = 16 * 1024;  // 客户机不收就丢新的：传感器数据过时了没有用
 
-// ---- 相机的画面除了写进虚拟机，这边也留一份 ----
+// ---- 客户机的 CPU 画的缓冲：请虚拟机内核把内容送来 ----
 // 客户机的 CPU 画完一块图形缓冲，gralloc 只发来一个地址（rcUpdateColorBufferDMA：(1<<40)+块的位置），渲染器要自己去取内容。
-// 虚拟机的内存这边看不到，别的缓冲取不到；相机的画面是这边写进去的，留着的这份正好给它。规矩：
+// 虚拟机的内存这边看不到，所以问内核要（GFPIPE_FETCH，补丁 0140）：渲染线程发一条请求就睡，收数据的线程（serve）把字节
+// 直接读进它的缓冲，齐了叫醒它。规矩：
+//   等的时候不拿任何锁：收数据的线程可能正等着别的渲染线程腾地方，那个线程要的锁这边不能占着。
+//   总会等完：1 秒没有新的字节、一共 3 秒、虚拟机断开都算没取到。连着 3 次等不到就歇 5 秒再问，不让每一帧都卡住。
+//   迟到的字节照样要从 socket 里读掉。它说明虚拟机还活着，第一次歇的时候可以马上再试一次；这次又没等到，就歇满 5 秒：
+//   总是晚一点的虚拟机，每一帧都等 1 秒也画不出来。
+//   几个线程在同一次卡顿里都没等到，只算一次。
+//   没等到的不再问第二遍：画的那个线程要多卡 1 秒，虚拟机要把没人要的那份也送完。
+//   内核先说过它会答才问（老内核不会，和以前一样留着原来的画面）。
+//   位置是发指令的客户机进程说的，内核不知道是谁在问：自己拼指令的进程能取到别人的块，包括相机给分析用的 YUV
+//   （这种块没有 ColorBuffer，以前不出虚拟机内核）。gfxstream 本来就让它按编号读任何 ColorBuffer，所以没有另外挡。
+struct Fetch {
+    std::unique_ptr<uint8_t[]> buf;
+    size_t cap = 0, want = 0, got = 0;
+    enum { kWait, kDone, kNone, kGone } state = kWait;  // kNone = 内核说没有这一块，kGone = 虚拟机断开了
+    uint64_t moved = 0;                                 // 最近一次来字节的时刻
+    std::condition_variable cv;
+};
+using FetchPtr = std::shared_ptr<Fetch>;
+constexpr uint64_t kFetchStallNs = 1000000000ull, kFetchMaxNs = 3000000000ull, kFetchRestNs = 5000000000ull;
+constexpr uint64_t kFetchIdleNs = 2000000000ull;
+constexpr int kFetchMisses = 3;
+constexpr size_t kFetchSpare = 3;                 // 用完的内存留几块（一帧 8 MB，每帧重新要一次很慢）
+constexpr size_t kFetchMax = 256u << 20;          // 一块缓冲不会有这么大
+std::mutex gFetchLock;                            // 只在找、放、看状态时拿一下，不拿着它读 socket、发请求
+std::map<uint32_t, FetchPtr> gFetches;            // 编号 → 在等的
+std::vector<FetchPtr> gFetchSpare;
+std::atomic<bool> gFetchOn{false};                // 连着的虚拟机会答
+uint32_t gFetchNext = 0;
+int gFetchMissed = 0;
+uint64_t gFetchRest = 0, gFetchTouch = 0;         // 歇到什么时候（gFetchMissed 够了才算）；最近一次用到内存的时刻
+uint64_t gFetchMissAt = 0;                        // 最近算进 gFetchMissed 的一次
+bool gFetchIdling = false;
+thread_local FetchPtr tFetch;                     // 渲染线程正在上传的（到 dmaDone）
+struct FetchStats {
+    std::atomic<uint64_t> n{0}, bytes{0}, ns{0}, max{0}, late{0};
+};
+FetchStats gFetchStats;                           // 这台虚拟机连上以后的
+
+// 取过才有的线程：两秒没人用就把内存还掉，自己也结束
+void fetchIdle() {
+    pthread_setname_np(pthread_self(), "vmgfx-fetch");
+    std::vector<FetchPtr> gone;
+    while (true) {
+        usleep(500000);
+        std::lock_guard<std::mutex> lock(gFetchLock);
+        if (nowNs() - gFetchTouch < kFetchIdleNs) continue;
+        gone.swap(gFetchSpare);
+        gFetchIdling = false;
+        return;
+    }
+}
+
+// 用完的收着。收数据的线程还在往里读的（等不及先走了）不能收，它读完自己会放手
+void fetchGive(FetchPtr f) {
+    std::lock_guard<std::mutex> lock(gFetchLock);
+    gFetchTouch = nowNs();
+    if (!gFetchIdling) {
+        try {
+            std::thread(fetchIdle).detach();
+            gFetchIdling = true;
+        } catch (...) {
+        }
+    }
+    if (gFetchIdling && f.use_count() == 1 && gFetchSpare.size() < kFetchSpare) gFetchSpare.push_back(std::move(f));
+}
+
+// 渲染线程：取 offset 起的 len 字节。没取到返回空的
+FetchPtr fetchGet(uint64_t offset, size_t len) {
+    if (!gFetchOn.load() || !len || len > kFetchMax) return nullptr;
+    FetchPtr f;
+    uint32_t id;
+    {
+        std::lock_guard<std::mutex> lock(gFetchLock);
+        if (gFetchMissed >= kFetchMisses && nowNs() < gFetchRest) return nullptr;
+        if (!gFetchSpare.empty()) f = std::move(gFetchSpare.back()), gFetchSpare.pop_back();
+    }
+    if (!f) f = std::make_shared<Fetch>();
+    if (f->cap < len) {
+        f->buf.reset();
+        f->buf.reset(new (std::nothrow) uint8_t[len]);  // 不清零：马上就写满
+        f->cap = f->buf ? len : 0;
+        if (!f->buf) return nullptr;
+    }
+    f->want = len, f->got = 0, f->state = Fetch::kWait;
+    const uint64_t t0 = f->moved = nowNs();
+    {
+        std::lock_guard<std::mutex> lock(gFetchLock);
+        if (!gFetchOn.load()) return nullptr;
+        while (!(id = ++gFetchNext) || gFetches.count(id)) {}
+        gFetches[id] = f;
+    }
+    const FetchReq req{offset, (uint32_t)len, 0};
+    bool sent;
+    {
+        std::lock_guard<std::mutex> lock(gConnLock);
+        sent = gConn && gConn->send(id, kFetch, &req, sizeof(req));
+    }
+    std::unique_lock<std::mutex> lock(gFetchLock);
+    while (sent && f->state == Fetch::kWait) {
+        const uint64_t until = std::min(f->moved + kFetchStallNs, t0 + kFetchMaxNs), now = nowNs();
+        if (now >= until) break;
+        f->cv.wait_for(lock, std::chrono::nanoseconds(until - now));
+    }
+    gFetches.erase(id);
+    if (f->state == Fetch::kDone) {
+        const uint64_t ns = nowNs() - t0;
+        gFetchStats.n++, gFetchStats.bytes += len, gFetchStats.ns += ns;
+        atomicMax(gFetchStats.max, ns);
+        return f;
+    }
+    if (sent && f->state == Fetch::kWait) {
+        gFetchStats.late++;
+        if (t0 < gFetchMissAt) return nullptr;  // 上一次算的时候它已经在等了：同一次卡顿
+        gFetchMissAt = nowNs();
+        gFetchRest = gFetchMissAt + kFetchRestNs;
+        if (++gFetchMissed == kFetchMisses) logf("虚拟机内核一直没有送来缓冲的内容，歇 5 秒再问");
+    }
+    return nullptr;
+}
+
+// 收数据的线程：一条 kFetch 的头已经读了。返回 false = 连接断了
+bool fetchData(int fd, uint32_t id, uint32_t len, std::vector<char>& skip) {
+    if (!id) {  // 刚连上时说一次：这个内核会答
+        std::lock_guard<std::mutex> lock(gFetchLock);
+        if (!gFetchOn.exchange(true)) logf("虚拟机内核会送来 CPU 画的缓冲");
+    }
+    FetchPtr f;
+    {
+        std::lock_guard<std::mutex> lock(gFetchLock);
+        auto it = gFetches.find(id);
+        if (it == gFetches.end()) {
+            if (id && gFetchMissed == kFetchMisses) gFetchRest = 0;  // 迟到的
+        } else if (len && len <= it->second->want - it->second->got) {
+            f = it->second;
+        } else {  // 没有这一块（或者多送了，不会有）
+            gFetchMissed = 0;
+            it->second->state = Fetch::kNone;
+            it->second->cv.notify_one();
+            gFetches.erase(it);
+        }
+    }
+    if (!f) {
+        skip.resize(len);
+        return !len || readAll(fd, skip.data(), len);
+    }
+    // 不拿锁读。got 只有这个线程改；等的那边要是先走了，内存还有这里这一份指着
+    if (!readAll(fd, f->buf.get() + f->got, len)) return false;
+    std::lock_guard<std::mutex> lock(gFetchLock);
+    f->got += len;
+    f->moved = nowNs();
+    if (f->got == f->want && gFetches.erase(id)) {  // 等的人还在
+        gFetchMissed = 0;
+        f->state = Fetch::kDone;
+        f->cv.notify_one();
+    }
+    f.reset();  // 在锁里放手，见 fetchGive
+    return true;
+}
+
+// 虚拟机断开：在等的都别等了，之后的也不问
+void fetchStop() {
+    std::vector<FetchPtr> gone;
+    std::lock_guard<std::mutex> lock(gFetchLock);
+    gFetchOn = false;
+    for (auto& [id, f] : gFetches) f->state = Fetch::kGone, f->cv.notify_one();
+    gFetches.clear();
+    gFetchMissed = 0;
+    gone.swap(gFetchSpare);
+}
+
+// ---- 相机的画面除了写进虚拟机，这边也留一份 ----
+// 相机的画面是这边写进去的，留着的这份正好给它，不用再从虚拟机里取回来（老内核也取不回来）。规矩：
 //   一张只用一次；驱动问下一句话（它是一问一答、放开缓冲也要等回话，那时上一张要么用了，要么是 CPU 自己读的、不会来取）、
 //   关掉相机、虚拟机断开、两秒没人要，都会丢掉。所以每个相机最多留一张。
 //   缓冲要是驱动问这张之前就有的：同一个位置后来给了别的 App 的缓冲，绝不能显示出旧的相机画面。
@@ -706,14 +885,14 @@ std::vector<CamKeptPtr> gCamKept, gCamSpare;     // 留着的；用完的内存�
 uint64_t gCamTouch = 0;                          // 最近一次用到它们的时刻
 bool gCamIdling = false;                         // 有线程在等它们闲下来
 std::atomic<int> gCamCount{0};                   // gCamKept 有几张：没有相机时（几乎总是）不用拿锁
-thread_local CamKeptPtr tCam;                    // 渲染线程正在用的（从 camDmaGet 到 camDmaDone）
+thread_local CamKeptPtr tCam;                    // 渲染线程正在用的（从 dmaGet 到 dmaDone）
 thread_local uint64_t tCamAt;
 struct CamStats {
     std::atomic<uint64_t> has{0}, none{0}, wrong{0}, frames{0}, bytes{0};
 };
 CamStats gCamStats;  // 这台虚拟机连上以后的
 
-// 用完的收着，下一张接着用。有渲染线程还在读的不能收（那边用完时 camDmaDone 会收）。拿着 gCamLock 调
+// 用完的收着，下一张接着用。有渲染线程还在读的不能收（那边用完时 dmaDone 会收）。拿着 gCamLock 调
 bool camSpare(CamKeptPtr& k) {
     if (k.use_count() != 1 || gCamSpare.size() >= kCamSpare) return false;
     gCamSpare.push_back(std::move(k));
@@ -778,7 +957,7 @@ void camKeep(CamKeptPtr k) {
 
 // 下面三个由 rcUpdateColorBufferDMA 在渲染线程里按 get、fits、done 的顺序叫，中间不会提前返回。
 // rcReadColorBufferDMA 只叫 get 和 done：get 不把画面拿走，它就偷不走别人的
-void* camDmaGet(uint64_t addr) {
+void* dmaGet(uint64_t addr) {
     tCamAt = addr - kCamBase;
     tCam.reset();
     if (!gCamCount.load()) return nullptr;
@@ -788,35 +967,49 @@ void* camDmaGet(uint64_t addr) {
     return nullptr;
 }
 
-// 每 1000 次记一行：CPU 画的缓冲现在都取不到，可能很多
+// 每 1000 次记一行：老内核上 CPU 画的缓冲都取不到，可能很多
 bool camLogNow(std::atomic<uint64_t>& count, unsigned long long* n) { return (*n = ++count) % 1000 == 1; }
 
-bool camDmaFits(uint32_t colorBuffer, int w, int h, const gfxstream::host::VmgfxUpload& need) {
-    bool mine = false;
-    if (tCam) {
+// 相机留着的那张能不能用。能不能都把它拿走：一张只用一次
+bool camFits(uint32_t colorBuffer, int w, int h, const gfxstream::host::VmgfxUpload& need, bool* mine) {
+    if (!tCam) return false;
+    {
         std::lock_guard<std::mutex> lock(gCamLock);
         auto it = std::find(gCamKept.begin(), gCamKept.end(), tCam);
-        if (it != gCamKept.end()) {
-            gCamKept.erase(it);
-            gCamCount = (int)gCamKept.size();
-            mine = (int32_t)(colorBuffer - tCam->newest) <= 0;
-        }
+        if (it == gCamKept.end()) return false;
+        gCamKept.erase(it);
+        gCamCount = (int)gCamKept.size();
     }
+    *mine = (int32_t)(colorBuffer - tCam->newest) <= 0;
+    return *mine && w == tCam->w && h == tCam->h && need.bytes == tCam->px.size() && (tCam->rgba ? need.rgba : need.i420);
+}
+
+bool dmaFits(uint32_t colorBuffer, int w, int h, const gfxstream::host::VmgfxUpload& need, void** pixels, uint32_t size) {
+    bool mine = false;
+    if (camFits(colorBuffer, w, h, need, &mine)) return ++gCamStats.has;
     unsigned long long n;
-    if (!mine) {
-        if (camLogNow(gCamStats.none, &n)) logf("CPU 写的缓冲没有内容可取：偏移 %llu（第 %llu 次）", (unsigned long long)tCamAt, n);
-        return false;
-    }
-    if (w != tCam->w || h != tCam->h || need.bytes != tCam->px.size() || !(tCam->rgba ? need.rgba : need.i420)) {
+    if (gFetchOn.load()) {
+        // 客户机算的大小和上传要读的必须一样多：不一样就是排法对不上，取来也是花的
+        if (!need.bytes || need.bytes != size) {
+            if (camLogNow(gCamStats.wrong, &n))
+                logf("CPU 写的缓冲大小不对：%dx%d 要 %zu 字节，客户机说 %u 字节（第 %llu 次）", w, h, need.bytes, size, n);
+            return false;
+        }
+        if ((tFetch = fetchGet(tCamAt, size))) {
+            *pixels = tFetch->buf.get();
+            return ++gCamStats.has;
+        }
+    } else if (mine) {
         if (camLogNow(gCamStats.wrong, &n))
             logf("相机画面的大小不对：缓冲要 %dx%d %zu 字节，有 %dx%d %zu 字节（第 %llu 次）", w, h, need.bytes, tCam->w, tCam->h, tCam->px.size(), n);
         return false;
     }
-    gCamStats.has++;
-    return true;
+    if (camLogNow(gCamStats.none, &n)) logf("CPU 写的缓冲没有内容可取：偏移 %llu（第 %llu 次）", (unsigned long long)tCamAt, n);
+    return false;
 }
 
-void camDmaDone(uint64_t) {
+void dmaDone(uint64_t) {
+    if (tFetch) fetchGive(std::move(tFetch));
     if (!tCam) return;
     CamKeptPtr k = std::move(tCam);
     std::lock_guard<std::mutex> lock(gCamLock);
@@ -1154,6 +1347,7 @@ void serve(int fd) {
     std::vector<char> buf;
     camForget(0, true);
     for (auto* n : {&gCamStats.has, &gCamStats.none, &gCamStats.wrong, &gCamStats.frames, &gCamStats.bytes}) *n = 0;
+    for (auto* n : {&gFetchStats.n, &gFetchStats.bytes, &gFetchStats.ns, &gFetchStats.max, &gFetchStats.late}) *n = 0;
     gConnectMs.store(monoMs());
     logf("虚拟机已连接（serve 线程 tid %ld）", (long)syscall(SYS_gettid));
     while (true) {
@@ -1163,6 +1357,10 @@ void serve(int fd) {
         if (len > kMaxPayload) {
             logf("消息太长（%u），断开", len);
             break;
+        }
+        if (type == kFetch) {  // 直接读进要它的那块内存，不经过 buf
+            if (!fetchData(fd, id, len, buf)) break;
+            continue;
         }
         buf.resize(len);
         if (len && !readAll(fd, buf.data(), len)) break;
@@ -1219,6 +1417,7 @@ void serve(int fd) {
         std::lock_guard<std::mutex> lock(gConnLock);
         gConn = nullptr;
     }
+    fetchStop();  // 关 pipe 以前：在等的渲染线程要先醒
     logf("虚拟机断开，清理 %zu 个 pipe", pipes.size());
     vsock.closeAll();
     for (auto& [id, p] : pipes)
@@ -1243,6 +1442,9 @@ bool initRenderer(int width, int height) {
     // （手机上 surfaceflinger 刷屏 bad color buffer handle）。官方模拟器 API 26 以上都开着。
     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, RefCountPipe, true);
     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, Vulkan, false);
+    // 客户机的 CPU 锁 YUV 缓冲时（解码器、照相）先读一遍旧内容。不报 ANDROID_EMU_YUV_Cache，gralloc 走另一条路：
+    // 按宽×高×3 分配、按 RGBA（×4）来读，写坏自己的堆。报了就由这边给三个平面，大小正好。官方模拟器也开着
+    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, YuvCache, true);
     // App 的「异步」开关经这个环境变量传进来（v44）：
     //   GlAsyncSwap：客户机 eglSwapBuffers 用 GPU 栅栏（goldfish_sync）代替 eglWaitClient，
     //     不用每帧等主机 GPU 画完才把缓冲交给合成服务；
@@ -1284,8 +1486,9 @@ bool initRenderer(int width, int height) {
     g->lib->setGuestAndroidApiLevel(34);
     g->lib->setSyncDevice(syncCreateTimeline, syncCreateFence, syncTimelineInc, syncDestroyTimeline,
                           syncRegisterTriggerWait, syncDeviceExists);
-    g->lib->setDmaOps({camDmaGet, camDmaDone});
-    gfxstream::host::g_vmgfx_dma_fits = camDmaFits;
+    g->lib->setDmaOps({dmaGet, dmaDone});
+    g->lib->setGrallocImplementation(GOLDFISH_GRALLOC);  // 不说的话 YV12 的步长按 32 对齐，客户机是 16
+    gfxstream::host::g_vmgfx_dma_fits = dmaFits;
 #ifdef __ANDROID__
     const bool useSubWindow = true;  // 画到 App 的 SurfaceView 上
 #else
@@ -1521,9 +1724,16 @@ extern "C" int vmgfx_cam_frame(int id, unsigned long long offset, int w, int h, 
 
 extern "C" int vmgfx_cam_stats(char* out, int size) {
     if (!out || size <= 0) return -1;
-    const unsigned long long has = gCamStats.has, none = gCamStats.none, wrong = gCamStats.wrong;
-    const int n = snprintf(out, size, "缓冲更新 %llu 次：有内容 %llu，没有内容 %llu，大小不对 %llu；送进虚拟机 %llu 帧 %llu MB", has + none + wrong,
-                           has, none, wrong, (unsigned long long)gCamStats.frames, (unsigned long long)gCamStats.bytes >> 20);
+    const unsigned long long has = gCamStats.has, none = gCamStats.none, wrong = gCamStats.wrong, got = gFetchStats.n;
+    int n = snprintf(out, size, "缓冲更新 %llu 次：有内容 %llu，没有内容 %llu，大小不对 %llu；送进虚拟机 %llu 帧 %llu MB", has + none + wrong,
+                     has, none, wrong, (unsigned long long)gCamStats.frames, (unsigned long long)gCamStats.bytes >> 20);
+    if (n < 0 || n >= size) return -1;
+    if (!got && !gFetchOn.load())
+        n += snprintf(out + n, size - n, "；内核不会送回");
+    else
+        n += snprintf(out + n, size - n, "；取回 %llu 次 %llu MB，平均 %.1f ms，最长 %.0f ms，没等到 %llu", got,
+                      (unsigned long long)gFetchStats.bytes >> 20, got ? gFetchStats.ns / 1e6 / got : 0.0, gFetchStats.max / 1e6,
+                      (unsigned long long)gFetchStats.late);
     return n < size ? n : -1;
 }
 
