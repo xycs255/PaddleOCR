@@ -39,38 +39,23 @@ fun startVm(c: VmConfig, openDetail: Boolean = true) {
   if (openDetail && AppState.top != Route.Detail(c.id)) AppState.go(Route.Detail(c.id))
 }
 
+/** 关机（先确认）。正在关 = 强制停止；还没开完 = 停止开机 */
 fun stopVm(c: VmConfig) {
   if (engine.shuttingDown) {
-    AppState.confirm("强制停止？", "相当于拔电源，没保存的数据会丢，/data 一般不会坏。", "强制停止", danger = true) { engine.forceStop() }
+    AppState.confirm("强制停止？", "相当于拔电源，没保存的内容会丢，已经存好的一般不会坏。", "强制停止", danger = true) { engine.forceStop() }
     return
   }
-  AppState.confirm("关机「${c.name}」？", "让安卓自己关机（30 秒没关掉就直接停）。", "关机") { engine.shutdown() }
+  if (!engine.booted()) {
+    AppState.dialog = DialogSpec("停止开机？", "下次要从头开。", "停止", danger = true, cancel = "继续开机", onConfirm = { engine.shutdown() })
+    return
+  }
+  AppState.confirm("关掉${c.name}？", "没保存的内容会丢。", "关机") { engine.shutdown() }
 }
 
 fun uptime(): String {
   val s = if (engine.startedAt > 0) (android.os.SystemClock.elapsedRealtime() - engine.startedAt) / 1000 else 0
   return if (s >= 3600) String.format(Locale.ROOT, "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
   else String.format(Locale.ROOT, "%d:%02d", s / 60, s % 60)
-}
-
-fun ago(t: Long): String {
-  if (t <= 0) return "还没开过机"
-  val m = (System.currentTimeMillis() - t) / 60000
-  return when {
-    m < 1 -> "刚刚开过"
-    m < 60 -> "$m 分钟前开过"
-    m < 60 * 24 -> "${m / 60} 小时前开过"
-    else -> "${m / 60 / 24} 天前开过"
-  }
-}
-
-/** 状态一行：运行中 · 12:03 / 启动中 第 3/9 步 / 已关机 */
-fun stateText(c: VmConfig): String = when {
-  engine.isRunning(c) && engine.shuttingDown -> "正在关机……"
-  engine.isRunning(c) && engine.booted() -> "运行中 · ${uptime()}"
-  engine.isRunning(c) -> "启动中 · 第 ${engine.stage + 1}/${VmEngine.STAGES.size} 步 ${VmEngine.STAGES[engine.stage][1]}"
-  engine.current?.id == c.id && engine.level == VmEngine.ERR -> engine.status
-  else -> "已关机 · " + ago(c.lastRun)
 }
 
 /** 下载 / 导入的进度文字 */
@@ -109,15 +94,6 @@ fun defaultDraft() {
   d.memMb = VmStore.autoMemMb(store.totalRamMb()).toInt()
 }
 
-/** SystemProperties.get 的反射句柄：查一次留着（界面每次重组都会问，别每次 Class.forName） */
-private val sysPropGet: java.lang.reflect.Method? by lazy {
-  try {
-    Class.forName("android.os.SystemProperties").getMethod("get", String::class.java)
-  } catch (e: Exception) {
-    null
-  }
-}
-
 fun phantomLimitOff(): Boolean? = HostFacts.phantomLimitOff()
 
 fun onWifi(): Boolean = try {
@@ -142,7 +118,7 @@ fun sendFileToVm() {
   AppState.host.pickMany(arrayOf("*/*")) { uris -> Transfers.send(engine, uris) }
 }
 
-/** 装 APK：可以多选，也认 .apks / .xapk / .apkm。类型不限：文件管理器给拆分包报的类型五花八门，按内容认 */
+/** 装应用：可以多选，也认 .apks / .xapk / .apkm。类型不限：文件管理器给拆分包报的类型五花八门，按内容认 */
 fun importApk() {
   if (engine.importing) return AppState.host.toast("上一个还在安装")
   if (refuseGuest()) return
@@ -182,6 +158,9 @@ fun typeText() {
     }, "type-text").start()
   }
 }
+
+/** [ksuState] 会因为什么变：拿它当重新读的理由，不要用 tick（没开着时每读一次都要解开 init_boot） */
+internal fun ksuKey(c: VmConfig): String = engine.let { "${it.job}|${it.ksuBusy}|${it.isRunning(c)}|${it.booted()}|${it.ksuLoaded}|${c.root}" }
 
 fun ksuState(c: VmConfig): String {
   val e = engine
@@ -297,8 +276,8 @@ fun refuseModify(c: VmConfig): Boolean {
 fun deleteVmConfirm(c: VmConfig) {
   fun refuse(): Boolean = engine.cannotDelete(c)?.also { AppState.host.toast(it) } != null
   if (refuse()) return
-  val snaps = snapWords(c) { n, size -> "$n 份快照（$size）、" }
-  AppState.confirm("删除「${c.name}」？", "这台的 /data、${snaps}设置和日志全删掉，不能恢复。系统镜像留着。", "删除", danger = true) {
+  val snaps = snapWords(c) { n, size -> "和 $n 份快照（$size）" }
+  AppState.confirm("删除「${c.name}」？", "应用、文件${snaps}都会删掉，找不回来。导出的备份还在。", "删除", danger = true) {
     if (refuse()) return@confirm
     store.delete(c)
     AppState.reset()
@@ -308,7 +287,7 @@ fun deleteVmConfirm(c: VmConfig) {
 /** 恢复出厂（先确认）：清空 /data，系统和设置保留；开着的不让做 */
 fun factoryResetConfirm(c: VmConfig) {
   if (refuseModify(c)) return
-  AppState.confirm("恢复出厂「${c.name}」？", "清空 /data，装的 App 和数据都没了，系统和设置保留。" + snapWords(c) { n, _ -> "$n 份快照不删，之后还能恢复回来。" }, "恢复出厂", danger = true) {
+  AppState.confirm("恢复出厂「${c.name}」？", "应用和文件都会清空，系统和设置不变。" + (snapWords(c) { n, _ -> "$n 份快照不删，以后还能恢复回来。" }.ifEmpty { "还没有快照，清空了就找不回来。" }), "恢复出厂", danger = true) {
     if (refuseModify(c)) return@confirm
     engine.runJob("恢复出厂", { store.factoryReset(c) }) { AppState.host.toast("已恢复出厂") }
   }
@@ -321,7 +300,7 @@ fun switchSystemConfirm(c: VmConfig, want: String, onDone: () -> Unit = {}) {
     return
   }
   if (refuseModify(c)) return
-  AppState.confirm("换系统？", "要清空这台的 /data（装的 App 和数据都没了）。" + snapWords(c) { n, _ -> "$n 份快照不删，恢复时系统会一起换回去。" }, "清空并换", danger = true) {
+  AppState.confirm("换系统会清空应用和文件", snapWords(c) { n, _ -> "$n 份快照不删，恢复时系统会一起换回来。" }.ifEmpty { "还没有快照，换了就回不来。" }, "清空并换", danger = true) {
     if (refuseModify(c)) return@confirm
     engine.runJob("换系统", {
       c.system = want
@@ -333,23 +312,23 @@ fun switchSystemConfirm(c: VmConfig, want: String, onDone: () -> Unit = {}) {
 
 // ---------------- 运行方式 ----------------
 
-/** 选运行方式（0 安全模式 / 1 快速模式）：全局的，所有虚拟手机共用，下次开机生效；警告条见 PhantomLimitCallout */
+/** 选运行方式（0 安全模式 / 1 快速模式）：全局的，所有虚拟手机共用，下次开机生效 */
 fun setRunModeUi(mode: Int) {
   engine.setRunMode(mode)
   AppState.refresh()
 }
 
-// ---------------- 导入 GSI ----------------
+// ---------------- 导入系统文件 ----------------
 
 /**
- * 导入 GSI 的交接：调用方（新建页、这台的设置）先 importGsi{ id -> … }，再由「导入 GSI」页选文件导入，
+ * 导入系统文件的交接：调用方（新建页、这台的设置）先 importGsi{ id -> … }，再由「导入系统文件」页选文件导入，
  * 导入成功后那一页调 GsiImportFlow.onDone?.invoke(新系统的编号)；从系统库进去的没有回调（null）。
  */
 object GsiImportFlow {
   var onDone: ((String) -> Unit)? = null
 }
 
-/** 去「导入 GSI」页；导入成功后回调新系统的编号 */
+/** 去「导入系统文件」页；导入成功后回调新系统的编号 */
 fun importGsi(done: (String) -> Unit) {
   GsiImportFlow.onDone = done
   AppState.go(Route.ImportGsi)

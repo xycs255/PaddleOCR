@@ -13,10 +13,10 @@ fun safeBootVm(c: VmConfig) {
   val relaunch = restartNeedsReopen(c)
   if (relaunch && !again && relaunchBlocked()) return
   AppState.confirm(
-    if (again) "重启进 KernelSU 安全模式？" else "用 KernelSU 安全模式开机？",
-    "开机时 App 替你连按三下音量下。进去以后所有模块都会停用，而且以后开机也停着，要用哪个得到管理器里重新打开。KernelSU 本身和 root 照常可用。" +
-      if (relaunch) "\n\n这台的分辨率、图形方式或渲染方式和刚才开过的不一样，会先重开 App，再自动开机。" + relaunchNote() else "",
-    if (again) "重启" else "开机",
+    if (again) "停用所有模块再重启？" else "停用所有模块再开？",
+    "模块以后也停着，要用哪个再到管理器里逐个打开。Root 还能用。\n用的是 KernelSU 安全模式：开机时 App 替你连按三下音量下。" +
+      if (relaunch) "\n这台的分辨率、图形方式或渲染方式和刚才开过的不一样，会先重开 App，再自动开机。" + relaunchNote() else "",
+    if (again) "停用并重启" else "停用并开机",
   ) {
     val running = engine.isRunning(c)  // 弹着框的时候可能已经开了或停了
     val why = if (running) null else engine.cannotStart(c)

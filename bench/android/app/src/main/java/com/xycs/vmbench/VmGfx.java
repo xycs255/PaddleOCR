@@ -105,6 +105,10 @@ final class VmGfx {
   // 当前的显示窗口：渲染器库可能还没加载，先记下，加载后再交过去
   private static Surface surface;
   private static int surfaceWidth, surfaceHeight;
+  /** 接着的是 {@link #borrowSurface} 借的，不是人看的画面 */
+  private static boolean borrowed;
+  /** 借过的尺寸（「宽x高」），摘要里的窗口记录要跳过它们 */
+  private static final java.util.Set<String> borrowedSizes = new java.util.HashSet<>();
 
   private static volatile String applied;
   /** 渲染器按这个尺寸起的（整个进程只起一次）；0 = 还没起 */
@@ -236,6 +240,7 @@ final class VmGfx {
   /** 设置显示窗口（null 表示断开；返回时渲染器已不再用旧窗口）。UI 线程调用。 */
   static synchronized void setSurface(Surface s, int width, int height) {
     surface = s;
+    borrowed = false;
     surfaceWidth = width;
     surfaceHeight = height;
     if (loaded) setSurfaceNative(s, width, height);
@@ -243,7 +248,25 @@ final class VmGfx {
 
   /** 画面窗口现在接着没有（详情页的 SurfaceView 在屏幕上）；测流畅度要它为真，不然渲染器没有地方送帧 */
   static synchronized boolean hasSurface() {
-    return surface != null && loaded;
+    return surface != null && !borrowed && loaded;
+  }
+
+  /** 现在能不能 {@link #borrowSurface} */
+  static synchronized boolean canBorrow() {
+    return loaded && fake == null && surface == null;
+  }
+
+  /** 首页的静态小图：没有别的窗口接着时接上 s，渲染器马上画一帧；已经有窗口、或渲染器没起来就不接，返回 false。用完 {@link #releaseSurface} */
+  static synchronized boolean borrowSurface(Surface s, int width, int height) {
+    if (!canBorrow()) return false;
+    borrowedSizes.add(width + "x" + height);
+    setSurface(s, width, height);
+    borrowed = true;
+    return true;
+  }
+
+  static synchronized java.util.Set<String> borrowedSizes() {
+    return new java.util.HashSet<>(borrowedSizes);
   }
 
   /** 只在当前用的还是这个 surface 时断开（换页时新画面可能已经先接上了） */

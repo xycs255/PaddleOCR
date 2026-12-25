@@ -81,9 +81,18 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     VmStore.recordDisplay(this)
     AppState.host = this
     AppState.loadTheme(engine.store.prefs().getInt("theme", 0))
-    AccentState.load(engine.store.prefs().getInt("accent", 0))
+    AccentState.load(AccentState.saved(engine.store.prefs()))
     Setup.load()  // 被系统杀掉后从最近任务回来时 state 不为空，也要读
     engine.addListener(this)
+    Readings.sample()
+    val list = engine.store.list()
+    Thread({  // 首页要读文件才知道的先算好，第一眼就有
+      try {
+        val f = HomeFacts.load(list)
+        runOnUiThread { HomeFacts.set(f) }
+      } catch (e: Exception) {  // 首页自己还会再算
+      }
+    }, "home-facts").start()
     if (state == null) startRoute(intent)
     applyKeepOn()
     setContent { Root() }
@@ -297,7 +306,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
   override fun share(text: String, title: String) {
     // 跨进程传的东西有 1 MB 上限，整段日志塞进去会直接闪退：太长就存成文件再分享
     if (text.length > MAX_TEXT && Build.VERSION.SDK_INT >= 29) {
-      toast("内容太长，正在存成文件再分享……")
+      toast("内容太长，正在存成文件再分享…")
       Thread({
         val name = "vmlab-" + java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.ROOT).format(java.util.Date()) + ".txt"
         val uri = saveText(name, text) ?: return@Thread  // 存不了的原因已经提示了
@@ -380,7 +389,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
   override fun relaunch(bootId: String?) {
     if (relaunching || relaunchBlocked()) return
     relaunching = true
-    toast("正在重开 App……")
+    toast("正在重开 App…")
     if (engine.running() || engine.busy) engine.forceStop()
     val h = Handler(Looper.getMainLooper())
     val t0 = android.os.SystemClock.elapsedRealtime()

@@ -1,7 +1,7 @@
 package com.xycs.vmbench
 
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
@@ -49,14 +49,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.io.File
@@ -88,7 +84,7 @@ private fun classify(src: List<String>): List<ConsoleLine> {
   return out
 }
 
-/** 控制台文字的三种样子（等宽 11.5/17） */
+/** 控制台文字的三种样子（等宽 12/17） */
 @Immutable
 private class ConsoleStyles(val normal: TextStyle, val err: TextStyle, val prompt: TextStyle, val errBg: Color)
 
@@ -96,8 +92,8 @@ private class ConsoleStyles(val normal: TextStyle, val err: TextStyle, val promp
 private fun rememberConsoleStyles(): ConsoleStyles {
   val p = LocalPal.current
   return remember(p) {
-    val base = TextStyle(color = p.consoleText, fontSize = 11.5.sp, lineHeight = 17.sp, fontFamily = FontFamily.Monospace)
-    ConsoleStyles(base, base.copy(color = p.danger), base.copy(color = p.accentText), p.dangerBg)
+    val base = TextStyle(color = p.ink, fontSize = 12.sp, lineHeight = 17.sp, fontFamily = FontFamily.Monospace)
+    ConsoleStyles(base, base.copy(color = p.red), base.copy(color = p.violetText), p.tonal)
   }
 }
 
@@ -121,14 +117,13 @@ private fun LogPageFrame(header: @Composable () -> Unit, bottom: @Composable () 
   }
 }
 
-/** 控制台那张卡：深底、圆角 24、1dp 边；header 一行，body 占满剩下的高度 */
+/** 控制台那块：自己的底色、圆角 20；header 一行，body 占满剩下的高度 */
 @Composable
 private fun ConsoleFrame(modifier: Modifier, header: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit, body: @Composable BoxScope.() -> Unit) {
   val p = LocalPal.current
-  val shape = RoundedCornerShape(Dim.R24)
   Column(
-    modifier.padding(start = Dim.Gutter, end = Dim.Gutter, top = 12.dp, bottom = 12.dp).fillMaxWidth()
-      .clip(shape).background(p.console).border(1.dp, p.consoleBorder, shape).padding(16.dp),
+    modifier.padding(start = Dim.Edge, end = Dim.Edge, top = 12.dp, bottom = 12.dp).fillMaxWidth()
+      .clip(RoundedCornerShape(Dim.RCard)).background(p.console).padding(16.dp),
   ) {
     Row(Modifier.fillMaxWidth().heightIn(min = 20.dp), verticalAlignment = Alignment.CenterVertically, content = header)
     Spacer(Modifier.height(12.dp))
@@ -141,7 +136,7 @@ private fun ConsoleList(lines: List<ConsoleLine>, state: LazyListState, empty: S
   val p = LocalPal.current
   val st = rememberConsoleStyles()
   if (lines.isEmpty()) {
-    T(empty, 12, p.text3, lineHeight = 18)
+    Txt(empty, Ty.Small, p.grey)
     return
   }
   LazyColumn(Modifier.fillMaxSize(), state = state) {
@@ -159,7 +154,7 @@ private class HistData(val digests: List<HistItem>, val fails: List<HistItem>) {
 private val NO_HIST = HistData(emptyList(), emptyList())
 private val DIGEST_NAME = Regex("boot-(\\d{4})(\\d{2})(\\d{2})-(\\d{2})(\\d{2})(\\d{2})")
 
-/** 「开机摘要 12-09 11:48」「开机失败 12-09 11:48」「意外停止 …」；认不出就用文件名 */
+/** 「开机摘要 12-09 11:48」「没开起来 12-09 11:48」「意外停止 …」；认不出就用文件名 */
 private fun prettyLogName(name: String): String {
   DIGEST_NAME.find(name)?.let { return "开机摘要 ${it.groupValues[2]}-${it.groupValues[3]} ${it.groupValues[4]}:${it.groupValues[5]}" }
   Regex("fail-(\\d{4})(\\d{2})(\\d{2})-(\\d{2})(\\d{2})(\\d{2})(?:-s(\\d+))?").find(name)
@@ -193,7 +188,10 @@ fun LogsScreen(c: VmConfig) {
   val setTab = { t: Int -> tabState = t; logTabs[c.id] = t }
   // 引擎当前台是不是这台（只在变的时候才重画整页）
   val mine by remember { derivedStateOf { AppState.tick; engine.current?.id == c.id } }
-  val phase by remember { derivedStateOf { AppState.tick; vmPhase(c) } }
+  // 要看失败记录的文件，放后台
+  val phase by produceState(VmPhase.Stopped, c.id) {
+    snapshotFlow { AppState.tick }.conflate().collect { value = withContext(UiIo.dispatcher) { vmPhase(c) } }
+  }
   val errs by remember { derivedStateOf { AppState.tick; if (engine.current?.id == c.id) engine.errorCount() else 0 } }
   val hist by produceState(NO_HIST, c.id, phase, tab == 3) { value = withContext(Dispatchers.IO) { loadHistory(c) } }
   LogPageFrame(
@@ -208,12 +206,12 @@ fun LogsScreen(c: VmConfig) {
     LiveTick { FailedNote(c, mine, hist.fails.isNotEmpty()) }
     when (tab) {
       1 -> LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(bottom = 16.dp)) {
-        item("sum") { LiveTick { SummaryCard(c, mine) } }
-        item("steps") { if (mine) BootStepsCard() else NoteCard("这台还没在这次打开 App 后开过机。上次开机：${if (c.bootSec > 0) "${c.bootSec} 秒" else "没开完"}") }
+        item("sum") { LiveTick { SummaryCard(c, mine, phase) } }
+        item("steps") { if (mine) BootStepsCard() else FootNote("这台还没在这次打开 App 后开过机。上次开机：${if (c.bootSec > 0) "${c.bootSec} 秒" else "没开完"}") }
       }
       3 -> HistoryList(hist, c.id)
       else -> {
-        LiveTick { SummaryCard(c, mine) }
+        LiveTick { SummaryCard(c, mine, phase) }
         // 换来源（全部 / 出错、换台、引擎当前台变了）就整张卡重来：跟随、暂停的那份、滚动位置都不留
         key(tab == 2, mine, c.id) { ConsoleCard(c, mine, errorsOnly = tab == 2, Modifier.weight(1f)) }
       }
@@ -225,11 +223,9 @@ fun LogsScreen(c: VmConfig) {
 @Composable
 private fun LogsHeader(c: VmConfig) {
   val busy = logBusy
-  BackHeader("日志与终端", trailing = {
-    CircleIconButton(Ic.Copy, "复制诊断摘要", { copyDigest(c) }, enabled = !busy, iconSize = 20.dp)
-    Spacer(Modifier.width(8.dp))
-    CircleIconButton(Ic.Share, "分享日志", { shareDigest(c) }, enabled = !busy, iconSize = 20.dp)
-    Spacer(Modifier.width(8.dp))
+  BackHeader("日志与终端", sub = c.name, trailing = {
+    CircleIconButton(Ic.Copy, "复制诊断摘要", { copyDigest(c) }, enabled = !busy)
+    CircleIconButton(Ic.Share, "分享日志", { shareDigest(c) }, enabled = !busy)
     CircleIconButton(Ic.MoreV, "更多操作", {
       AppState.choose("日志", listOf("复制摘要", "存成文件", "分享文件", "分享"), -1) { i ->
         when (i) {
@@ -247,7 +243,7 @@ private fun LogsHeader(c: VmConfig) {
 @Composable
 private fun Filters(tab: Int, onTab: (Int) -> Unit, errs: Int, history: Int) {
   Row(
-    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = Dim.Gutter).padding(bottom = 4.dp)
+    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = Dim.Edge).padding(bottom = 4.dp)
       .semantics { contentDescription = "筛选" },
     horizontalArrangement = Arrangement.spacedBy(8.dp),
   ) {
@@ -260,39 +256,21 @@ private fun Filters(tab: Int, onTab: (Int) -> Unit, errs: Int, history: Int) {
 
 /** 这次开机的小结（真数据：用时、第几步、出错条数）+ 右边 10 段的小条 */
 @Composable
-private fun SummaryCard(c: VmConfig, mine: Boolean) {
+private fun SummaryCard(c: VmConfig, mine: Boolean, phase: VmPhase) {
   val p = LocalPal.current
   val e = engine
-  val phase = vmPhase(c)
   val n = VmEngine.STAGES.size
   val errs = if (mine) e.errorCount() else 0
   val errText = if (errs > 0) " · $errs 条出错" else ""
-  val failStage = if (mine) e.stage else (failedHistory(c).firstOrNull()?.stage ?: 0)
-  val head = buildAnnotatedString {
-    fun mono(s: String) = withStyle(SpanStyle(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium)) { append(s) }
-    when {
-      phase == VmPhase.Running -> {
-        append("开机完成")
-        if (e.bootedAfter > 0) {
-          append(" · 用时 ")
-          mono("${e.bootedAfter}")
-          append(" 秒")
-        }
-      }
-      phase == VmPhase.Booting -> {
-        append("开机中 · 第 ")
-        mono("${e.stage.coerceIn(0, n - 1) + 1}")
-        append(" / $n 步")
-      }
-      phase == VmPhase.ShuttingDown -> append("正在关机")
-      phase == VmPhase.Failed -> append(failWord(failStage))
-      c.bootSec > 0 -> {
-        append("上次开机用了 ")
-        mono("${c.bootSec}")
-        append(" 秒")
-      }
-      else -> append("还没有开机记录")
-    }
+  val old = rememberOff(0, c.id, phase) { failedHistory(c).firstOrNull()?.stage ?: 0 }
+  val failStage = if (mine) e.stage else old
+  val head = when {
+    phase == VmPhase.Running -> "开机完成" + if (e.bootedAfter > 0) "，用了 ${e.bootedAfter} 秒" else ""
+    phase == VmPhase.Booting -> "开机中 · 第 ${e.stage.coerceIn(0, n - 1) + 1} / $n 步"
+    phase == VmPhase.ShuttingDown -> "正在关机"
+    phase == VmPhase.Failed -> failWord(failStage)
+    c.bootSec > 0 -> "上次开机用了 ${c.bootSec} 秒"
+    else -> "还没有开机记录"
   }
   val sub = when {
     phase == VmPhase.Running -> "$n/$n 步$errText"
@@ -302,28 +280,19 @@ private fun SummaryCard(c: VmConfig, mine: Boolean) {
     phase == VmPhase.Failed -> "停在第 ${failStage.coerceIn(0, n - 1) + 1}/$n 步「${STEP_SHORT[failStage.coerceIn(0, n - 1)]}」$errText"
     else -> "已关机"
   }
-  AppCard(
-    modifier = Modifier.heightIn(min = 64.dp), radius = Dim.R20, padding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-  ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-      Column(Modifier.weight(1f)) {
-        TRich(head, 14, p.text, lineHeight = 1.35f)
-        T(sub, 12, p.text2, lineHeight = 16, maxLines = 2, modifier = Modifier.padding(top = 2.dp))
-      }
-      Spacer(Modifier.width(14.dp))
-      val strip = Modifier.width(92.dp)
-      when {
-        phase == VmPhase.Booting -> SegmentBar(n, done = e.stage, current = e.stage, height = 6.dp, gap = 2.dp, modifier = strip)
-        phase == VmPhase.Failed -> SegmentBar(n, done = failStage, failedAt = failStage.coerceIn(0, n - 1), doneColor = p.success, height = 6.dp, gap = 2.dp, modifier = strip)
-        phase == VmPhase.Running || (phase == VmPhase.Stopped && c.bootSec > 0) ->
-          SegmentBar(n, done = n, doneColor = p.success, height = 6.dp, gap = 2.dp, modifier = strip)
-        else -> SegmentBar(n, done = 0, height = 6.dp, gap = 2.dp, modifier = strip)
-      }
+  Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp).semantics(mergeDescendants = true) {}) {
+    Txt(head, Ty.Note)
+    Txt(sub, Ty.Small, p.grey)
+    val strip = Modifier.padding(top = 8.dp)
+    when {
+      phase == VmPhase.Booting -> SegmentBar(n, done = e.stage, current = e.stage, modifier = strip)
+      phase == VmPhase.Failed -> SegmentBar(n, done = failStage, failedAt = failStage.coerceIn(0, n - 1), modifier = strip)
+      phase == VmPhase.Running || (phase == VmPhase.Stopped && c.bootSec > 0) -> SegmentBar(n, done = n, modifier = strip)
     }
   }
 }
 
-/** 上次开机失败 / 意外停止的提示（只在这台是当前台、没在跑、而且存下了失败记录时） */
+/** 上次没开起来 / 意外停止的提示（只在这台是当前台、没在跑、而且存下了失败记录时） */
 @Composable
 private fun FailedNote(c: VmConfig, mine: Boolean, hasFails: Boolean) {
   val e = engine
@@ -334,13 +303,6 @@ private fun FailedNote(c: VmConfig, mine: Boolean, hasFails: Boolean) {
         Tone.Danger, Ic.Warn, CalloutStyle.Box, action = "分享" to { shareDigest(c) },
       )
     }
-  }
-}
-
-@Composable
-private fun NoteCard(text: String) {
-  AppCard(modifier = Modifier.padding(top = 10.dp), radius = Dim.R22) {
-    T(text, 13, LocalPal.current.text2, lineHeight = 20)
   }
 }
 
@@ -385,27 +347,18 @@ private fun ConsoleCard(c: VmConfig, mine: Boolean, errorsOnly: Boolean, modifie
     header = {
       LiveTick {
         val running = mine && engine.isRunning(c)
-        Box(
-          Modifier.size(7.dp).drawBehind {
-            val col = if (running) p.success else p.text3
-            if (running) drawCircle(p.successHalo, radius = size.minDimension / 2 + 3.dp.toPx())
-            drawCircle(col)
-          },
-        )
-        Spacer(Modifier.width(10.dp))
-        T(
-          c.name + if (errorsOnly) " · 出错的行" else if (mine) " · 控制台" else " · 上次开机日志", 12, p.text2,
-          maxLines = 1, modifier = Modifier.weight(1f),
-        )
+        Box(Modifier.size(8.dp).clip(CircleShape).background(if (running) p.green else p.grey))
         Spacer(Modifier.width(8.dp))
-        T(
+        Txt(if (errorsOnly) "出错的行" else if (mine) "控制台" else "上次开机日志", Ty.Sub, p.grey, Modifier.weight(1f), maxLines = 1)
+        Spacer(Modifier.width(8.dp))
+        Txt(
           when {
             !mine -> "只读 · 最后 $CONSOLE_CAP 行"
             !running -> "已停止"
             follow -> "实时 · 自动滚动"
             else -> "已暂停滚动"
           },
-          12, p.text3, maxLines = 1,
+          Ty.Sub, p.grey, maxLines = 1,
         )
       }
     },
@@ -416,7 +369,7 @@ private fun ConsoleCard(c: VmConfig, mine: Boolean, errorsOnly: Boolean, modifie
       )
       if (!follow) {
         Box(Modifier.align(Alignment.BottomEnd)) {
-          ChipButton("回到最新", { follow = true; frozen = null }, p.onAccent, p.accent, icon = Ic.Down)
+          PillButton("回到最新", { follow = true; frozen = null }, kind = PillKind.Secondary, icon = Ic.Down, height = Dim.ButtonSmall)
         }
       }
     },
@@ -470,7 +423,7 @@ private fun BootStepsCard() {
   val running = e.running()
   Column {
     SectionLabel("开机步骤", hint = "耗时 · 秒")
-    AppCard(radius = Dim.R24, padding = PaddingValues(horizontal = 18.dp, vertical = 8.dp)) {
+    Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp)) {
       for (i in 0 until n) {
         val done = i < stage || stage >= VmEngine.DONE
         val on = !done && i == stage && running
@@ -482,7 +435,7 @@ private fun BootStepsCard() {
           i == stage && !running -> "停在这"
           else -> "—"
         }
-        StepItem(st, i + 1, STEP_SHORT[i], trailing, first = i == 0, last = i == n - 1)
+        StepItem(st, i + 1, STEP_SHORT[i], trailing, last = i == n - 1)
       }
     }
   }
@@ -492,42 +445,27 @@ private fun BootStepsCard() {
 
 @Composable
 private fun androidx.compose.foundation.layout.ColumnScope.HistoryList(hist: HistData, vmId: String) {
-  LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(bottom = 16.dp)) {
+  LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(bottom = 24.dp)) {
     item("dh") { SectionLabel("开机摘要", hint = if (hist.digests.isEmpty()) null else "最多 10 份") }
     if (hist.digests.isEmpty()) item("nod") {
-      NoteCardPlain("还没有开机摘要。开机结束（开完了，或者虚拟机自己退出了）会自动存一份诊断摘要（最多 10 份）。")
-    } else item("digests") {
-      ListGroup {
-        hist.digests.forEachIndexed { i, h ->
-          ListRow(
-            h.title, h.sub, h.size, leading = { IconTile(Ic.Document, Tone.Neutral, 40.dp, 13.dp) }, chevron = true,
-            divider = i < hist.digests.size - 1, dividerInset = 70.dp, minHeight = 64.dp,
-            onClick = { AppState.go(Route.LogFile(vmId, h.file.path)) },
-          )
-        }
-      }
-    }
-    item("fh") { SectionLabel("开机失败、意外停止的记录", hint = if (hist.fails.isEmpty()) null else "最多 10 份") }
+      HistNone("还没有开机摘要。开机结束（开完了，或者虚拟机自己退出了）会自动存一份诊断摘要（最多 10 份）。")
+    } else item("digests") { HistRows(hist.digests, Ic.Document, vmId) }
+    item("fh") { SectionLabel("没开起来、意外停止的记录", hint = if (hist.fails.isEmpty()) null else "最多 10 份") }
     if (hist.fails.isEmpty()) item("nof") {
-      NoteCardPlain("没有失败记录。开机没完成就停了、或者开完机后意外停止，会自动存一份（最多 10 份）。")
-    } else item("fails") {
-      ListGroup {
-        hist.fails.forEachIndexed { i, h ->
-          ListRow(
-            h.title, h.sub, h.size, leading = { IconTile(Ic.AlertTriangle, Tone.Danger, 40.dp, 13.dp) }, chevron = true,
-            divider = i < hist.fails.size - 1, dividerInset = 70.dp, minHeight = 64.dp,
-            onClick = { AppState.go(Route.LogFile(vmId, h.file.path)) },
-          )
-        }
-      }
-    }
+      HistNone("没有失败记录。开机没完成就停了、或者开完机后意外停止，会自动存一份（最多 10 份）。")
+    } else item("fails") { HistRows(hist.fails, Ic.Warn, vmId) }
   }
 }
 
 @Composable
-private fun NoteCardPlain(text: String) {
-  AppCard(radius = Dim.R22) { T(text, 13, LocalPal.current.text2, lineHeight = 20) }
+private fun HistRows(l: List<HistItem>, icon: androidx.compose.ui.graphics.vector.ImageVector, vmId: String) = ListGroup {
+  l.forEachIndexed { i, h ->
+    ListRow(h.title, h.sub, h.size, icon = icon, chevron = true, divider = i < l.lastIndex, onClick = { AppState.go(Route.LogFile(vmId, h.file.path)) })
+  }
 }
+
+@Composable
+private fun HistNone(text: String) = Txt(text, Ty.Body, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge))
 
 // ---------------- 底部的命令输入 ----------------
 
@@ -543,11 +481,11 @@ private fun CommandDock(onSent: () -> Unit) {
     if (s.isNotEmpty() && engine.sendCommand(s)) cmd = ""
     onSent()
   }
-  val line = p.divider
+  val line = p.line
   Column(
     Modifier.fillMaxWidth().background(p.bg)
       .drawBehind { drawLine(line, Offset(0f, 0.5f), Offset(size.width, 0.5f), 1.dp.toPx()) }
-      .navigationBarsPadding().padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 10.dp),
+      .navigationBarsPadding().padding(start = Dim.Edge, end = Dim.Edge, top = 4.dp, bottom = 12.dp),
   ) {
     Row(
       Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).semantics { contentDescription = "常用命令" },
@@ -557,11 +495,11 @@ private fun CommandDock(onSent: () -> Unit) {
     }
     Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
       AppTextField(
-        cmd, { cmd = it }, "输入命令，比如 uname -r", mono = true, radius = 27.dp,
+        cmd, { cmd = it }, "输入命令，比如 uname -r", mono = true, radius = Dim.ButtonBig / 2,
         keyboard = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Ascii),
         onDone = send, modifier = Modifier.weight(1f),
       )
-      CircleIconButton(Ic.ArrowUpSend, "执行命令", send, size = 52.dp, bg = p.accent, tint = p.onAccent, iconSize = 22.dp)
+      CircleIconButton(Ic.ArrowUpSend, "执行命令", send, size = 56.dp, bg = p.violet, tint = p.onViolet)
     }
   }
 }
@@ -577,36 +515,33 @@ fun LogFileScreen(c: VmConfig, path: String) {
   LogPageFrame(
     header = {
       BackHeader(prettyLogName(f.name), trailing = {
-        CircleIconButton(Ic.Copy, "复制", { logJob({ tailLines(f).joinToString("\n") }) { AppState.host.copy(it) } }, enabled = !logBusy, iconSize = 20.dp)
-        Spacer(Modifier.width(8.dp))
-        CircleIconButton(Ic.Share, "分享", { logJob({ tailLines(f).joinToString("\n") }) { AppState.host.share(it, "分享日志") } }, enabled = !logBusy, iconSize = 20.dp)
+        CircleIconButton(Ic.Copy, "复制", { logJob({ tailLines(f).joinToString("\n") }) { AppState.host.copy(it) } }, enabled = !logBusy)
+        CircleIconButton(Ic.Share, "分享", { logJob({ tailLines(f).joinToString("\n") }) { AppState.host.share(it, "分享日志") } }, enabled = !logBusy)
       })
     },
     bottom = { Spacer(Modifier.navigationBarsPadding()) },
   ) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = Dim.Gutter).padding(bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = Dim.Edge).padding(bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
       PillButton("存成文件", {
         // 整份文件原样存到 Download（失败日志可能很大，后台写）
         val name = "vm-日志-${c.id}-" + f.name.removeSuffix(".log").removeSuffix(".txt") + ".txt"
         logJob({ AppState.host.saveFile(name) { o -> f.inputStream().use { it.copyTo(o, 1 shl 16) } } }) { uri ->
           if (uri != null) AppState.host.toast("已存到 Download：$name")
         }
-      }, Modifier.weight(1f), PillKind.Secondary, enabled = !logBusy, height = 48.dp)
+      }, Modifier.weight(1f), PillKind.Secondary, enabled = !logBusy)
       PillButton("删除这份", {
         AppState.confirm("删除这份日志？", "删除后找不回来。", "删除", danger = true) {
           f.delete()
           AppState.back()
         }
-      }, Modifier.weight(1f), PillKind.Danger, height = 48.dp)
+      }, Modifier.weight(1f), PillKind.Quit)
     }
     ConsoleFrame(
       Modifier.weight(1f),
       header = {
-        AppIcon(Ic.Document, null, p.text2, 14.dp)
+        Txt(f.name, Ty.Sub, p.grey, Modifier.weight(1f), maxLines = 1)
         Spacer(Modifier.width(8.dp))
-        T(f.name, 12, p.text2, maxLines = 1, modifier = Modifier.weight(1f))
-        Spacer(Modifier.width(8.dp))
-        T(lines?.let { "${it.size} 行" } ?: "读取中…", 12, p.text3, maxLines = 1)
+        Txt(lines?.let { "${it.size} 行" } ?: "读取中…", Ty.Sub, p.grey, maxLines = 1)
       },
       body = { ConsoleList(lines ?: emptyList(), state, if (lines == null) "读取中…" else "这份日志是空的。") },
     )

@@ -12,7 +12,7 @@ import android.os.Build;
 import android.os.IBinder;
 
 /**
- * 「后台常驻通知」：虚拟手机开着时跑一个前台服务，切到别的 App 时系统不轻易杀这个进程（虚拟机是它的子进程）。
+ * 「留在后台」：虚拟手机开着时跑一个前台服务，切到别的 App 时系统不轻易杀这个进程（虚拟机是它的子进程）。
  * 设置里可以关。下载、导入系统、复制时也用它。另外负责「开机完成」「系统下好了」这些做完了的提醒。
  */
 public class VmService extends Service {
@@ -39,7 +39,7 @@ public class VmService extends Service {
     VmEngine e = VmEngine.get(c);
     boolean want = e.working();
     boolean pref = VmStore.get(c).prefs().getBoolean("fgService", true);
-    if (want && !pref) note = "设置里关了「后台常驻通知」，没有前台服务";
+    if (want && !pref) note = "设置里关了「留在后台」，没有前台服务";
     want &= pref;
     Intent i = new Intent(c, VmService.class);
     try {

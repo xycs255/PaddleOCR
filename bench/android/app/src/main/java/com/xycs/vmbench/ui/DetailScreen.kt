@@ -1,92 +1,95 @@
 package com.xycs.vmbench
 
 import android.os.SystemClock
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import java.util.Calendar
 import java.util.Locale
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.withContext
 
-// 详情页（样稿 S03 运行中 + 派生的已关机）。开机中 S04 在 DetailBooting.kt，开机失败 S05 在 DetailFailed.kt。
-// 数据都来自引擎 / 存储；样稿里的帧率、磁盘读写没有对应的真实数据，整块不画。
-// 约定：随虚拟机状态变的块，函数一开头读 AppState.tick（自己重组，不靠父级；子组件参数不变时会被跳过）。
+// 一台手机的页面（v147 样稿 FPhone，和派生的已关机）。开机中在 DetailBooting.kt，没开起来在 DetailFailed.kt。
+// 流畅：放真画面的那一层（PhoneHead）只跟着 PhoneTop 变，不读 AppState.tick；会变的数字各在自己的小块里。
+// 要读文件、问系统的都在后台（rememberFact、rememberOff）。
 
 @Composable
 fun DetailScreen(c: VmConfig) {
-  // 按这台现在的阶段分页；只有阶段变了才重组，随时间变的内容由各块自己读 tick
-  val mode by remember(c.id) { derivedStateOf { AppState.tick; detailMode(c) } }
+  val fact = rememberFact(c)
+  // 按这台现在的阶段分页；只有阶段变了才重组
+  val mode by remember(c.id) { derivedStateOf { AppState.tick; detailMode(c, fact.value.failed) } }
   when (mode) {
-    DetailMode.Running -> DetailRunning(c)
-    DetailMode.Stopped -> DetailRunning(c)
-    DetailMode.Booting -> DetailBooting(c)
-    DetailMode.Failed -> DetailFailed(c)
+    DetailMode.On, DetailMode.Off -> DetailPhone(c, fact)
+    DetailMode.Booting -> DetailBooting(c, fact)
+    DetailMode.Failed -> DetailFailed(c, fact)
   }
 }
 
-private enum class DetailMode { Running, Stopped, Booting, Failed }
+private enum class DetailMode { On, Off, Booting, Failed }
 
-private fun detailMode(c: VmConfig): DetailMode {
+/** failed = 后台读出来的「上一次没开成」；引擎刚报的错不用等它 */
+private fun detailMode(c: VmConfig, failed: Boolean): DetailMode {
   val e = engine
-  // 点了开机、进程还没起来的那一小段也算开机中
-  if (e.busy && !e.isRunning(c) && e.active()?.id == c.id) return DetailMode.Booting
-  return when (vmPhase(c)) {
-    VmPhase.Running -> DetailMode.Running
-    VmPhase.Booting -> DetailMode.Booting
-    VmPhase.ShuttingDown -> if (e.booted()) DetailMode.Running else DetailMode.Booting
-    VmPhase.Failed -> DetailMode.Failed
-    VmPhase.Stopped -> DetailMode.Stopped
+  return when {
+    e.isRunning(c) -> if (e.booted()) DetailMode.On else DetailMode.Booting
+    // 点了开机、进程还没起来的那一小段也算开机中
+    e.busy && e.active()?.id == c.id -> DetailMode.Booting
+    failed || e.current?.id == c.id && e.level == VmEngine.ERR -> DetailMode.Failed
+    else -> DetailMode.Off
   }
+}
+
+/** 这台要读文件才知道的（系统名、为什么开不了、上次开成没有）：后台读，内容没变就不重画。刚进来先用首页算好的 */
+@Composable
+internal fun rememberFact(c: VmConfig): State<VmFact> {
+  val s = remember(c.id) { mutableStateOf(HomeFacts.now.vms[c.id] ?: VmFact("", 0, null, false, "")) }
+  LaunchedEffect(c.id) {
+    snapshotFlow { AppState.tick }.conflate().collect {
+      s.value = withContext(UiIo.dispatcher) {
+        try {
+          VmFact(store.systemName(c), store.gsiOf(c)?.api() ?: 0, engine.cannotStart(c), lastBootFailed(c), lastFailWord(c))
+        } catch (e: Exception) {  // 正好在删、换系统：留着上一次的
+          s.value
+        }
+      }
+    }
+  }
+  return s
 }
 
 // ---------------- 几个页共用的小东西 ----------------
 
-/** 顶栏：返回 + 这台的名字 + 「更多操作」 */
+/** 顶栏：返回 + 「更多操作」，名字写在手机图旁边 */
 @Composable
-internal fun DetailHeader(c: VmConfig) {
-  AppState.tick  // 改名后标题跟着变
-  BackHeader(c.name, trailing = { CircleIconButton(Ic.MoreV, "更多操作", { showDetailMenu(c) }, 44.dp) })
-}
+internal fun DetailHeader(c: VmConfig) = PhoneBar { CircleIconButton(Ic.MoreV, "更多操作", { showDetailMenu(c) }) }
 
-/** 更多操作：重命名 / 去设置 / 小窗 / 删除这台 */
-internal fun showDetailMenu(c: VmConfig) {
-  AppState.choose(c.name, listOf("重命名", "去设置", "小窗", "删除这台"), -1) { i ->
+private fun showDetailMenu(c: VmConfig) {
+  AppState.choose(c.name, listOf("改名", "设置", "小窗", "删除这台"), -1) { i ->
     when (i) {
       0 -> renameVm(c) { AppState.refresh() }
       1 -> AppState.go(Route.VmSettings(c.id))
@@ -96,49 +99,19 @@ internal fun showDetailMenu(c: VmConfig) {
   }
 }
 
-/** 小节标题：左边说明字，右边一小句（hint）或者一个按钮（trailing）。样稿 13/500 说明色 */
-@Composable
-internal fun DetailLabel(text: String, right: String? = null, trailing: (@Composable () -> Unit)? = null) {
-  val p = LocalPal.current
-  Row(
-    Modifier.fillMaxWidth().padding(
-      start = Dim.TextGutter, end = if (trailing != null) 8.dp else Dim.TextGutter,
-      top = if (trailing != null) 8.dp else 18.dp, bottom = if (trailing != null) 0.dp else 8.dp,
-    ),
-    verticalAlignment = Alignment.CenterVertically,
-  ) {
-    T(text, 13, p.text2, FontWeight.Medium, maxLines = 1, modifier = Modifier.weight(1f))
-    if (right != null) T(right, 12, p.text3, maxLines = 1)
-    if (trailing != null) trailing()
-  }
-}
-
-/** 卡片里的 1dp 分隔线 */
-@Composable
-internal fun DetailDivider() {
-  Box(Modifier.fillMaxWidth().height(1.dp).background(LocalPal.current.divider))
-}
-
-private fun detailElapsedNow(): Long =
-  if (engine.startedAt > 0) (SystemClock.elapsedRealtime() - engine.startedAt) / 1000 else 0L
+private fun elapsedNow(): Long = if (engine.startedAt > 0) (SystemClock.elapsedRealtime() - engine.startedAt) / 1000 else 0L
 
 /** 开机后经过的秒数，每秒更新一次。只在读它的那一小块里重组，别在页面根上读 */
 @Composable
-internal fun rememberElapsedSec(): State<Long> {
-  val s = remember { mutableLongStateOf(detailElapsedNow()) }
-  LaunchedEffect(Unit) {
+internal fun rememberElapsedSec(everyMs: Long = 1000): State<Long> {
+  val s = remember { mutableLongStateOf(elapsedNow()) }
+  LaunchedEffect(everyMs) {
     while (true) {
-      s.longValue = detailElapsedNow()
-      delay(1000)
+      s.longValue = elapsedNow()
+      delay(everyMs)
     }
   }
   return s
-}
-
-/** 01:12:03 */
-internal fun fmtClock(sec: Long): String {
-  val s = maxOf(0L, sec)
-  return String.format(Locale.ROOT, "%02d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
 }
 
 /** 12月9日 11:48 */
@@ -147,80 +120,164 @@ internal fun fmtDateTime(ms: Long): String {
   return String.format(Locale.ROOT, "%d月%d日 %02d:%02d", t.get(Calendar.MONTH) + 1, t.get(Calendar.DAY_OF_MONTH), t.get(Calendar.HOUR_OF_DAY), t.get(Calendar.MINUTE))
 }
 
-/** 已运行 + 等宽的时钟（每秒走一次） */
-@Composable
-internal fun DetailUptime(size: Int = 26) {
-  val s by rememberElapsedSec()
-  T(fmtClock(s), size, LocalPal.current.text, FontWeight.Medium, mono = true, ls = -0.5f, maxLines = 1)
-}
-
-/** 「开机用了 92 秒」：数字用等宽、白字 */
-@Composable
-internal fun DetailNumLine(before: String, num: String, after: String) {
-  val p = LocalPal.current
-  val s = buildAnnotatedString {
-    append(before)
-    withStyle(SpanStyle(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium, color = p.text)) { append(num) }
-    append(after)
-  }
-  TRich(s, 12, p.text2)
-}
-
-/** 现在选的运行方式的标签：快速模式 ⚡ / 安全模式 🛡 */
-@Composable
-internal fun DetailModeChip() {
-  ModeChip(runModeLabel(), if (runModeIsBeta()) Ic.Bolt else Ic.ShieldCheck)
+/** 已开机 2 小时 14 分 */
+internal fun uptimeText(sec: Long): String = when {
+  sec < 60 -> "刚开好"
+  sec < 3600 -> "已开机 ${sec / 60} 分钟"
+  sec < 86400 -> "已开机 ${sec / 3600} 小时 ${sec / 60 % 60} 分"
+  else -> "已开机 ${sec / 86400} 天 ${sec / 3600 % 24} 小时"
 }
 
 /** 手机现在可用的内存（MB）：后台每 3 秒问一次系统（binder），没问到前是 null。别在重组里直接调 store.availRamMb() */
 @Composable
 internal fun rememberAvailRamMb(): State<Long?> = produceState<Long?>(null) {
   while (true) {
-    value = withContext(Dispatchers.IO) { store.availRamMb() }
+    value = withContext(UiIo.dispatcher) { store.availRamMb() }
     delay(3000)
   }
 }
 
-private fun fmtGb(mb: Long): String = String.format(Locale.ROOT, "%.1f GB", mb / 1024.0)
-
-// ---------------- 运行中 / 已关机 ----------------
-
+/** 手机图 + 右边的字（+ 按钮）。大字时图缩小，按钮挪到下面排成整行 */
 @Composable
-private fun DetailRunning(c: VmConfig) {
-  // 运行中和已关机共用这一页；哪些块出现由 DetailBlocks 里按引擎状态定
-  AppPage(header = { DetailHeader(c) }) {
-    item("status") { DetailStatusCard(c) }
-    item("tabs") { VmTabs(c, VmTab.Overview) }
-    item("err") { DetailErrNote(c) }
-    item("recovery") { RecoveryCallout(c) }
-    item("mem-hint") { MemHintCard(c, Modifier.padding(top = 12.dp)) }
-    item("body") { DetailBlocks(c) }
+internal fun PhoneHead(width: Dp, gap: Dp, right: Dp, picture: @Composable (Dp) -> Unit, info: @Composable (Modifier) -> Unit) {
+  val fs = LocalDensity.current.fontScale
+  BoxWithConstraints(Modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp).fillMaxWidth()) {
+    val pw = (maxWidth - gap - right * fs).coerceIn(minOf(96.dp, width), width)
+    Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+      picture(pw)
+      info(Modifier.weight(1f).heightIn(min = pw * 446 / 216))
+    }
   }
 }
 
-/** 没有开机完成的状态下引擎报错（比如 zygote 反复退出）：提示 + 看日志 */
+// ---------------- 开着 / 关着 ----------------
+
+/** 头上那一块要的：都是内存里的东西。算出来一样就不重画，放真画面的那层靠它不跟着 tick 动 */
+private data class PhoneTop(val name: String, val on: Boolean, val stopping: Boolean, val other: String?, val waiting: Boolean, val lastRun: Long)
+
+@Composable
+private fun DetailPhone(c: VmConfig, fact: State<VmFact>) {
+  val top by remember(c.id) {
+    derivedStateOf {
+      AppState.tick
+      val on = engine.isRunning(c)
+      PhoneTop(c.name, on, on && engine.shuttingDown, otherRunning(c)?.name, waitingToStart(c), c.lastRun)
+    }
+  }
+  AppPage(header = { DetailHeader(c) }) {
+    item("top") { PhoneTopBlock(c, top, fact) }
+    item("notes") { PhoneNotes(c, top.on) }
+    item("rows") { PhoneRows(c, fact) }
+    if (top.on) item("tools") { PhoneTools(c) }
+    item("stats") { PhoneStats(c, top.on) }
+  }
+}
+
+@Composable
+private fun PhoneTopBlock(c: VmConfig, t: PhoneTop, fact: State<VmFact>) {
+  val p = LocalPal.current
+  val stack = bigText()
+  val why = if (t.on || t.other != null) null else fact.value.why
+  Column {
+    PhoneHead(160.dp, 20.dp, 150.dp, { w ->
+      // 正在关机时画面还在，接着放
+      PhoneThumb(
+        c, w, if (t.on) VmPhase.Running else VmPhase.Stopped, allowLive = true,
+        desc = if (t.on) "进入${t.name}的画面" else "${t.name}已关机",
+        onClick = if (t.on) ({ AppState.go(Route.Screen(c.id)) }) else null,
+      )
+    }) { m ->
+      Column(m.padding(top = 8.dp), verticalArrangement = Arrangement.SpaceBetween) {
+        Column(Modifier.padding(bottom = if (stack) 0.dp else 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          when {
+            t.stopping -> StatusPill(PillKind2.ShuttingDown, "正在关机")
+            t.on -> StatusPill(PillKind2.Running, "运行中")
+            else -> StatusPill(PillKind2.Stopped, "已关机")
+          }
+          Txt(t.name, Ty.PhoneName, modifier = Modifier.semantics { heading() }, maxLines = 3)
+          if (t.on) Uptime() else Txt(if (t.lastRun > 0) "上次开机 " + relTime(t.lastRun) else "还没开过机", Ty.Value, p.grey)
+        }
+        if (!stack) PhoneButtons(c, t, why == null)
+      }
+    }
+    if (stack) Box(Modifier.padding(horizontal = Dim.Edge).padding(top = 20.dp)) { PhoneButtons(c, t, why == null) }
+    val note = when {
+      why != null -> why
+      t.waiting -> "「${t.other}」关好后自动开这台"
+      t.other != null -> "同时只能开一台，「${t.other}」现在开着"
+      else -> null
+    }
+    if (note != null) Txt(note, Ty.Small, p.grey, Modifier.padding(start = Dim.Edge, end = Dim.Edge, top = 12.dp))
+  }
+}
+
+@Composable
+private fun Uptime() {
+  val s by rememberElapsedSec(10_000)
+  Txt(uptimeText(s), Ty.Value, LocalPal.current.grey)
+}
+
+@Composable
+private fun PhoneButtons(c: VmConfig, t: PhoneTop, canStart: Boolean) {
+  val wide = Modifier.fillMaxWidth()
+  Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    when {
+      t.stopping -> {
+        PillButton("正在关机", {}, wide, busy = "正在关机…")
+        PillButton("强制停止", { stopVm(c) }, wide, PillKind.Quit)
+      }
+      t.on -> {
+        PillButton("进入手机", { AppState.go(Route.Screen(c.id)) }, wide)
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+          PillButton("重启", { restartVm(c) }, Modifier.weight(1f), PillKind.Secondary)
+          PillButton("关机", { stopVm(c) }, Modifier.weight(1f), PillKind.Quit)
+        }
+      }
+      t.other != null -> SwitchHereButton(t.name, t.other, t.waiting, wide) { startVm(c) }
+      else -> PillButton("开机", { startVm(c) }, wide, enabled = canStart)
+    }
+  }
+}
+
+/** 要人知道的事：报错、自动换过方式、内存不够、直通停过、在做的后台活。没有就不占地方 */
+@Composable
+private fun PhoneNotes(c: VmConfig, on: Boolean) {
+  Column {
+    JobCard(Modifier.padding(top = 12.dp))
+    DetailErrNote(c)
+    RecoveryCallout(c)
+    MemHintCard(c, Modifier.padding(top = 12.dp))
+    if (!on) PhoneOffNotes(c)
+  }
+}
+
+@Composable
+private fun PhoneOffNotes(c: VmConfig) {
+  Column(Modifier.padding(top = 12.dp)) {
+    GpuSoftCallout(c)
+    LimitNote()
+  }
+}
+
+/** 开着却报错（比如系统服务反复退出）：说一句 + 看日志 */
 @Composable
 internal fun DetailErrNote(c: VmConfig) {
   AppState.tick
   val e = engine
-  if (e.isRunning(c) && e.level == VmEngine.ERR) {
-    Column(Modifier.padding(top = 12.dp)) {
-      Callout(e.status, Tone.Danger, Ic.Warn, CalloutStyle.Box, action = "看日志" to { AppState.go(Route.Log(c.id)) })
-    }
-  }
+  if (e.isRunning(c) && e.level == VmEngine.ERR)
+    Callout(e.status, Tone.Danger, Ic.Warn, CalloutStyle.Box, action = "看日志" to { AppState.go(Route.Log(c.id)) }, modifier = Modifier.padding(top = 12.dp))
 }
 
 /** 上次开着这台时手机内存不够、App 被关了：说一句，点一下改小内存。不点就什么也不改 */
 @Composable
 internal fun MemHintCard(c: VmConfig, modifier: Modifier = Modifier) {
-  AppState.tick
-  val p = LocalPal.current
-  val m = engine.memHint(c) ?: return
-  val total = remember { store.totalRamMb() }
+  // 自动内存要问系统（binder），放后台
+  val (m, total) = rememberOff<Pair<MemHint?, Long>>(null to 0L, c.id, AppState.tick) { engine.memHint(c) to store.totalRamMb() }
+  if (m == null) return
   val to = MemHint.advice(m.mem, total)
-  AppCard(modifier, radius = Dim.R24, padding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 10.dp)) {
-    T("${m.text(c.name, total)}（${relTime(m.at)}）", 13, p.text, lineHeight = 20)
-    Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+  AppCard(modifier) {
+    Txt("${m.text(c.name, total)}（${relTime(m.at)}）", Ty.Body)
+    Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
       if (to >= 0) PillButton(MemHint.button(to, total), {
         if (!refuseModify(c)) {
           c.memMb = to
@@ -228,8 +285,8 @@ internal fun MemHintCard(c: VmConfig, modifier: Modifier = Modifier) {
           engine.memHintClear(c)
           AppState.host.toast("「${c.name}」下次开机用 ${VmStore.memText(store.memMb(c))} 内存")
         }
-      }, Modifier.weight(1f), height = 44.dp) else Spacer(Modifier.weight(1f))
-      LinkButton("知道了", { engine.memHintClear(c) }, tint = p.text2)
+      }, Modifier.weight(1f), PillKind.Secondary) else Spacer(Modifier.weight(1f))
+      LinkButton("知道了", { engine.memHintClear(c) })
     }
   }
 }
@@ -240,11 +297,12 @@ internal fun RecoveryCallout(c: VmConfig) {
   AppState.tick
   val e = engine
   val running = e.isRunning(c)
-  val way = e.recoveryWay(c)
-  Column(Modifier.padding(top = if (way != null || e.bootSlow(c)) 12.dp else 0.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-    if (e.bootSlow(c)) Callout(BootDoctor.slowText(), Tone.Warn, Ic.Info, CalloutStyle.Box)
+  // 记着的办法存在文件里
+  val (way, slow) = rememberOff<Pair<String?, Boolean>>(null to false, c.id, AppState.tick) { e.recoveryWay(c) to e.bootSlow(c) }
+  Column(Modifier.padding(top = if (way != null || slow) 12.dp else 0.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    if (slow) Callout(BootDoctor.slowText(), Tone.Neutral, Ic.Clock, CalloutStyle.Box)
     if (way != null) Callout(
-      (if (running) "这次自动换了方式：" else "下次开机自动换方式：") + way + "。你的设置没改", Tone.Warn, Ic.Info, CalloutStyle.Box,
+      (if (running) "这次自动换了方式：" else "下次开机自动换方式：") + way + "。你的设置没改", Tone.Neutral, Ic.Info, CalloutStyle.Box,
       action = if (e.busy && e.active()?.id == c.id || running && !e.booted()) null else recoveryRetry(c),
     )
   }
@@ -257,276 +315,154 @@ internal fun recoveryRetry(c: VmConfig): Pair<String, () -> Unit> = "按原来�
 }
 
 /** 选的快速模式没生效，是因为自动恢复：给有运行模式选项的几页 */
-internal fun recoverySafeText(c: VmConfig) = "自动恢复：「${c.name}」先用安全模式。想用快速模式，到它的概览里点「按原来的方式再试」"
+internal fun recoverySafeText(c: VmConfig) = "自动恢复：「${c.name}」先用安全模式。想用快速模式，到它的页面里点「按原来的方式再试」"
 
-/** 状态卡之后的内容：开着 = 实时状态 + 快捷操作 + 配置；关着 = 存储 + 配置 */
+// ---------------- 列表、工具 ----------------
+
 @Composable
-private fun DetailBlocks(c: VmConfig) {
+private fun PhoneRows(c: VmConfig, fact: State<VmFact>) {
+  AppState.tick  // 权限、系统、快照在别的页改了要跟着变
+  val f = fact.value
+  val snaps by rememberSnapCount(c)
+  // 引擎和配置的值先取出来再给行用：ListGroup 的内容只有用到的值变了才重画
+  val line = privacyLine(c, f.api)
+  val tag = if (engine.isRunning(c)) inUseTag(Readings.now) else null
+  ListGroup(Modifier.padding(top = 16.dp)) {
+    ListRow(
+      "隐私权限", line, icon = Ic.Eye, chevron = true, minHeight = 76.dp, inUse = tag,
+      onClick = { AppState.go(Route.Privacy(c.id)) },
+    )
+    ListRow("系统", value = f.system, icon = Ic.Layers, chevron = true, onClick = { chooseSystem(c) { AppState.refresh() } })
+    ListRow("快照", value = snapCountText(snaps), icon = Ic.History, chevron = true, onClick = { AppState.go(Route.Snapshots(c.id)) })
+    ListRow("设置", value = "硬件、Root、日志", icon = Ic.Gear, chevron = true, divider = false, onClick = { AppState.go(Route.VmSettings(c.id)) })
+  }
+}
+
+/** 「定位使用中」；用着几样就写几样 */
+internal fun inUseTag(r: Reading): String? {
+  val l = listOfNotNull(if (r.loc != LocRead.None) "定位" else null, if (r.camera) "相机" else null, if (r.sensors) "传感器" else null)
+  return if (l.isEmpty()) null else l.joinToString("、") + "使用中"
+}
+
+/** 四个常用的；图标的中心和文字边对齐，所以整行往外放一点 */
+@Composable
+private fun PhoneTools(c: VmConfig) {
+  Column(Modifier.padding(top = 14.dp)) {
+    Txt("工具", Ty.Note, modifier = Modifier.padding(horizontal = Dim.Edge).semantics { heading() })
+    Row(Modifier.padding(horizontal = 8.dp)) {
+      val m = Modifier.weight(1f)
+      InstallTool(m)
+      ToolButton(Ic.Document, "传文件", { AppState.go(Route.Transfer(c.id)) }, m)
+      ToolButton(Ic.ScanCamera, "截图", { screenshot() }, m)
+      ToolButton(Ic.More, "全部", { allTools(c) }, m)
+    }
+  }
+}
+
+@Composable
+private fun InstallTool(m: Modifier) {
   AppState.tick
-  val live = engine.isRunning(c) && engine.booted()
+  ToolButton(Ic.Download, if (engine.importing) "正在装…" else "装应用", { importApk() }, m)
+}
+
+private fun allTools(c: VmConfig) {
+  val l = listOf<Pair<String, () -> Unit>>(
+    "装应用" to { importApk() },
+    "传文件、剪贴板" to { AppState.go(Route.Transfer(c.id)) },
+    "截图" to { screenshot() },
+    "输入文字" to { typeText() },
+    "日志和命令行" to { AppState.go(Route.Log(c.id)) },
+    "自检" to { AppState.go(Route.SelfCheck(c.id)) },
+    "小窗" to { AppState.go(Route.Floating(c.id)) },
+  )
+  AppState.dialog = DialogSpec(
+    "工具", "录屏、音量和转屏在手机画面里的「工具」中。", "取消", cancel = null, items = l.map { it.first }, onPick = { l[it].second() },
+  )
+}
+
+// ---------------- 运行情况 ----------------
+
+@Composable
+private fun PhoneStats(c: VmConfig, on: Boolean) {
   Column {
-    if (live) {
-      val using = privacyNow(c)
-      if (using.isNotEmpty()) Callout("虚拟机正在用：$using", Tone.Accent, Ic.ShieldCheck, CalloutStyle.Box, action = "查看" to { AppState.go(Route.Privacy(c.id)) }, modifier = Modifier.padding(top = 12.dp))
-      DetailLabel("实时状态", "每几秒刷新")
-      DetailTiles(c)
-      DetailLabel("快捷操作")
-      DetailQuick(c)
-    } else {
-      Spacer(Modifier.height(12.dp))
-      GpuSoftCallout(c)
-      PhantomLimitCallout()
-      DetailLabel("存储")
-      Box(Modifier.padding(horizontal = Dim.Gutter)) { DetailDiskTile(c) }
-      DetailSnapshots(c)
-    }
-    DetailLabel("配置", trailing = { LinkButton("改硬件", { AppState.go(Route.VmSettings(c.id)) }) })
-    DetailConfigCard(c)
+    SectionTitle(if (on) "运行情况" else "这台")
+    if (on) LiveTiles(c)
+    DiskTile(c, Modifier.padding(horizontal = Dim.Edge).padding(top = if (on) 8.dp else 4.dp))
+    StatRows(c)
   }
 }
 
-/** S03 状态卡：画面缩略图 + 状态 + 系统 / 内核 + 运行方式 + 已运行；下面是按钮 */
+/** 处理器、内存两块并排。没有的数（采样还没出来）显示「—」，不画假的 */
 @Composable
-private fun DetailStatusCard(c: VmConfig) {
+private fun LiveTiles(c: VmConfig) {
   AppState.tick
   val p = LocalPal.current
   val e = engine
-  val phase = vmPhase(c)
-  val running = e.isRunning(c)
-  val booted = running && e.booted()
-  val shutting = running && e.shuttingDown
-  val r = e.screenSize(c)
-  val tw = 140.dp
-  val th = tw * r[1] / r[0]
-  // 开着的这台正在关机时画面还在，缩略图继续显示；只有没开完的才画开机占位
-  val thumbPhase = if (booted) VmPhase.Running else phase
-  AppCard(radius = Dim.R32, padding = PaddingValues(20.dp), elevated = true) {
-    Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-      PhoneThumb(
-        c, tw, thumbPhase, bootStep = e.stage + 1, allowLive = true,
-        desc = if (booted) "进入${c.name}的画面" else "${c.name}的画面",
-        onClick = if (booted) ({ AppState.go(Route.Screen(c.id)) }) else null,
-      )
-      Column(Modifier.weight(1f).heightIn(min = th), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        StatusPill(
-          when { shutting -> PillKind2.ShuttingDown; running -> PillKind2.Running; else -> PillKind2.Stopped },
-          when { shutting -> "正在关机"; running -> "运行中"; else -> "已关机" },
-        )
-        T(store.systemName(c), 13, p.text2, lineHeight = 20)
-        val line2 = if (running) {
-          listOfNotNull(kernelShort(), if (c.hasRoot()) VmStore.rootName(c.root).replace("官方 ", "") else null).joinToString(" · ")
-        } else store.summary(c)
-        if (line2.isNotEmpty()) T(line2, 13, p.text2, lineHeight = 20)
-        DetailModeChip()
-        Spacer(Modifier.weight(1f))
-        if (running) {
-          T("已运行", 12, p.text3)
-          DetailUptime(26)
-          if (e.bootedAfter > 0) {
-            DetailDivider()
-            DetailNumLine("开机用了 ", "${e.bootedAfter}", " 秒")
-          } else if (c.bootSec > 0) {
-            DetailDivider()
-            DetailNumLine("上次开机用了 ", "${c.bootSec}", " 秒")
-          }
-        } else {
-          T("最后一次开机", 12, p.text3)
-          T(if (c.lastRun > 0) relTime(c.lastRun) else "还没开过机", 18, p.text, FontWeight.Medium, mono = c.lastRun > 0, maxLines = 1)
-          if (c.bootSec > 0) {
-            DetailDivider()
-            DetailNumLine("上次开机用了 ", "${c.bootSec}", " 秒")
-          }
-        }
-      }
-    }
-    Spacer(Modifier.height(20.dp))
-    val danger = if (p.dark) p.card2 else p.dangerBg
-    if (running) {
-      Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        PillButton("进入画面", { AppState.go(Route.Screen(c.id)) }, Modifier.weight(1f), icon = Ic.Play, enabled = booted)
-        CircleIconButton(
-          Ic.Restart, "重启", { restartVm(c) }, 54.dp, p.card2, iconSize = 22.dp,
-          enabled = booted && !shutting,
-        )
-        CircleIconButton(Ic.Power, if (shutting) "强制停止" else "关机", { stopVm(c) }, 54.dp, danger, p.danger, iconSize = 22.dp)
-      }
-    } else {
-      val why = e.cannotStart(c)
-      val other = otherRunning(c)
-      PillButton(startLabel(c, "开机"), { startVm(c) }, Modifier.fillMaxWidth(), icon = Ic.Play, enabled = canPressStart(c))
-      if (why != null) {
-        T(
-          if (other == null) why else if (waitingToStart(c)) "「${other.name}」关好后自动开这台" else "同时只能开一台，「${other.name}」现在开着",
-          12, p.warn, modifier = Modifier.padding(top = 10.dp), lineHeight = 18,
-        )
-      }
-    }
-  }
-}
-
-// ---------------- 实时状态 ----------------
-
-/** 处理器 / 内存两块并排，/data 已用一整行。没有的数（采样还没出来、没开）显示「—」，不画假的 */
-@Composable
-private fun DetailTiles(c: VmConfig) {
-  AppState.tick
-  val p = LocalPal.current
-  val e = engine
-  val memCfg = remember(c.id, c.memMb) { store.memMb(c) }  // 自动内存要问系统，设置不变就不重复问
+  val memCfg = rememberOff(c.memMb.toLong(), c.id, c.memMb) { store.memMb(c) }  // 自动内存要问系统
   val avail by rememberAvailRamMb()
   val rss = e.rssMb
   // 处理器每 5 秒测一次（引擎的采样线程），折线也每 5 秒记一点
   val series = rememberSeries(5000L, 40) { engine.cpuPct.let { if (it >= 0) it.toFloat() else null } }
   val cpu = e.cpuPct
-  Column(Modifier.padding(horizontal = Dim.Gutter), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-      MetricTile(
-        "处理器", if (cpu >= 0) "$cpu%" else "—", hint = "${c.cpus} 核", variant = TileVariant.Card,
-        viz = { if (cpu >= 0) Sparkline(series, p.accent, p.accentSoft, 28.dp, yMax = 100f) else Spacer(Modifier.height(28.dp)) },
-        modifier = Modifier.weight(1f),
-      )
-      val frac = if (rss > 0 && memCfg > 0) (rss.toFloat() / memCfg).coerceIn(0f, 1f) else 0f
-      MetricTile(
-        "内存", if (rss > 0) String.format(Locale.ROOT, "%.1f", rss / 1024.0) else "—", unit = "/" + VmStore.memText(memCfg),
-        hint = if (rss > 0 && memCfg > 0) "${(rss * 100 / memCfg).coerceAtMost(100)}%" else null, variant = TileVariant.Card,
-        viz = {
-          // 固定 28dp 高，和左边处理器块的折线一样高，两块底边对齐
-          Box(Modifier.height(28.dp), contentAlignment = Alignment.CenterStart) {
-            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-              ProgressBar(frac, height = 6.dp)
-              T("手机可用 " + (avail?.let { fmtGb(it) } ?: "—"), 11, p.text3, maxLines = 1)
-            }
-          }
-        },
-        modifier = Modifier.weight(1f),
-      )
-    }
-    DetailDiskTile(c)
+  val cpuTile = @Composable { m: Modifier ->
+    MetricTile(
+      "处理器", if (cpu >= 0) "$cpu%" else "—", hint = "${c.cpus} 核",
+      viz = { if (cpu >= 0) Sparkline(series, p.violet, null, 28.dp, yMax = 100f) else Spacer(Modifier.height(28.dp)) }, modifier = m,
+    )
+  }
+  val memTile = @Composable { m: Modifier ->
+    MetricTile(
+      "内存", if (rss > 0) String.format(Locale.ROOT, "%.1f", rss / 1024.0) else "—", unit = if (memCfg > 0) " / " + VmStore.memText(memCfg) else null,
+      hint = if (rss > 0 && memCfg > 0) "${(rss * 100 / memCfg).coerceAtMost(100)}%" else null,
+      viz = {
+        // 和左边折线一样高，两块底边对齐
+        Column(Modifier.heightIn(min = 28.dp), verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically)) {
+          ProgressBar(if (rss > 0 && memCfg > 0) (rss.toFloat() / memCfg).coerceIn(0f, 1f) else 0f, height = 6.dp)
+          Txt("手机还有 " + (avail?.let { VmStore.sizeText(it shl 20) } ?: "—"), Ty.Tab, p.grey, maxLines = 1)
+        }
+      }, modifier = m,
+    )
+  }
+  if (bigText()) Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    cpuTile(Modifier.fillMaxWidth())
+    memTile(Modifier.fillMaxWidth())
+  } else Row(Modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    cpuTile(Modifier.weight(1f))
+    memTile(Modifier.weight(1f))
   }
 }
 
-/** 这台的 /data 实际占了多少（后台算，每 10 秒一次；文件是稀疏的，只算有数据的块） */
+/** 这台的应用和数据实际占了多少（后台算，每 10 秒一次；文件是稀疏的，只算有数据的块） */
 @Composable
-private fun DetailDiskTile(c: VmConfig) {
+private fun DiskTile(c: VmConfig, modifier: Modifier) {
   val used by produceState<Long?>(null, c.id) {
     while (true) {
-      value = withContext(Dispatchers.IO) { VmStore.usedBytes(c.userdata()) }
+      value = withContext(UiIo.dispatcher) { VmStore.usedBytes(c.userdata()) }
       delay(10_000)
     }
   }
   val u = used
   val parts = if (u != null) sizeParts(u) else null
   MetricTile(
-    "/data 已用", parts?.first ?: "—", unit = parts?.let { " " + it.second }, hint = "共 ${VmStore.USERDATA_BYTES shr 30} GB",
-    variant = TileVariant.Card,
+    "应用和数据", parts?.first ?: "—", unit = parts?.let { " " + it.second }, hint = "最多 ${VmStore.USERDATA_BYTES shr 30} GB",
     viz = { ProgressBar(if (u != null) (u.toFloat() / VmStore.USERDATA_BYTES).coerceIn(0f, 1f) else 0f, height = 6.dp) },
-    modifier = Modifier.fillMaxWidth(),
+    modifier = modifier.fillMaxWidth(),
   )
 }
 
-/** 关着时的快照入口（快照只有关机才能拍、能恢复）+ 正在做的后台活 */
 @Composable
-private fun DetailSnapshots(c: VmConfig) {
-  val n by rememberSnapCount(c)
-  JobCard(Modifier.padding(top = 8.dp))
-  ListGroup(Modifier.padding(top = 8.dp), radius = Dim.R24) {
-    ListRow(
-      "快照", "存下现在的样子，装坏了能回来", value = snapCountText(n), chevron = true, divider = false,
-      onClick = { AppState.go(Route.Snapshots(c.id)) },
-    )
-  }
-}
-
-// ---------------- 快捷操作 ----------------
-
-@Composable
-private fun DetailQuick(c: VmConfig) {
+private fun StatRows(c: VmConfig) {
   AppState.tick
-  Column(Modifier.padding(horizontal = Dim.Gutter), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-      DetailQuickTile(Ic.Apk, if (engine.importing) "安装中…" else "装 APK", { importApk() }, Modifier.weight(1f))
-      DetailQuickTile(Ic.Camera, "截图", { screenshot() }, Modifier.weight(1f))
-      DetailQuickTile(Ic.Document, "传文件", { AppState.go(Route.Transfer(c.id)) }, Modifier.weight(1f))
-    }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-      DetailQuickTile(Ic.Terminal, "终端", { AppState.go(Route.Log(c.id)) }, Modifier.weight(1f))
-      DetailQuickTile(Ic.SnapshotArrow, "快照", { AppState.go(Route.Snapshots(c.id)) }, Modifier.weight(1f))
-      DetailQuickTile(Ic.Clipboard, "剪贴板", { AppState.go(Route.Transfer(c.id)) }, Modifier.weight(1f))
-    }
-    PillButton("一键自检", { AppState.go(Route.SelfCheck(c.id)) }, Modifier.fillMaxWidth(), PillKind.Tint, Ic.Pulse, height = 48.dp)
-  }
-}
-
-@Composable
-private fun DetailQuickTile(icon: ImageVector, label: String, onClick: () -> Unit, modifier: Modifier, future: Boolean = false) {
-  val p = LocalPal.current
-  Box(
-    modifier.height(100.dp).tap(onClick, true, Role.Button).clip(RoundedCornerShape(Dim.R22)).background(p.card)
-      .semantics(mergeDescendants = true) { contentDescription = if (future) "$label，以后" else label },
-    contentAlignment = Alignment.Center,
-  ) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-      IconTile(icon, if (future) Tone.Neutral else Tone.Accent, 44.dp, 15.dp)
-      T(label, 13, if (future) p.text2 else p.text, maxLines = 1, align = TextAlign.Center)
-    }
-    if (future) Box(Modifier.align(Alignment.TopEnd).padding(8.dp)) { Badge("以后", Tone.Accent, 18.dp) }
-  }
-}
-
-// ---------------- 配置 ----------------
-
-@Composable
-private fun DetailConfigCard(c: VmConfig) {
-  AppState.tick
-  val p = LocalPal.current
   val e = engine
-  // 开着且开完：直接读引擎（便宜）；没开 / 没开完：要读 init_boot 解包，放后台，换了这台或开关机才重算
-  val live = e.isRunning(c) && e.booted()
-  val stoppedKsu by produceState("", c.id, live, c.root) { if (!live) value = withContext(Dispatchers.IO) { ksuState(c) } }
-  ListGroup(radius = Dim.R24) {
-    DetailCfgRow("系统", null, true) { T(store.systemName(c), 14, p.text, maxLines = 2, align = TextAlign.End) }
-    DetailCfgRow("硬件", null, true) { T(store.summary(c), 13, p.text, mono = true, maxLines = 2, align = TextAlign.End) }
-    DetailCfgRow("引擎", { AppState.go(Route.Engine(c.id)) }, true) {
-      val g = VmEngine.GFX_MODE_NAME[e.gfxMode.coerceIn(0, VmEngine.GFX_MODE_NAME.size - 1)]
-      T(runModeLabel() + " · " + g, 14, p.text, maxLines = 2, align = TextAlign.End)
-    }
-    DetailCfgRow("隐私", { AppState.go(Route.Privacy(c.id)) }, true) {
-      T(privacySub(c), 14, if (privacyNow(c).isEmpty()) p.text else p.accentText, maxLines = 2, align = TextAlign.End)
-    }
-    DetailCfgRow("Root", { AppState.go(Route.Ksu(c.id)) }, false) {
-      val st = if (live) ksuState(c) else stoppedKsu
-      when {
-        // 没开着：init_boot 里装了就只写「已装 …」（它自己就带名字），不再重复写一遍
-        !live && st.startsWith("已装") -> T(st, 14, p.text, maxLines = 1)
-        !c.hasRoot() -> T("无 Root", 14, p.text2)
-        else -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-          T(VmStore.rootName(c.root).replace("官方 ", ""), 14, p.text, maxLines = 1)
-          if (st == "工作中") StatusPill(PillKind2.Running, "工作中", mini = true) else if (st.isNotEmpty()) T(st, 12, p.text3, maxLines = 1)
-        }
-      }
-    }
-  }
-}
-
-/** 配置里的一行：左 40dp 宽的说明字，右边值靠右；可点的带 › */
-@Composable
-private fun DetailCfgRow(label: String, onClick: (() -> Unit)?, divider: Boolean, value: @Composable () -> Unit) {
-  val p = LocalPal.current
-  val line = p.divider
-  Row(
-    Modifier.fillMaxWidth().heightIn(min = 56.dp).tap(onClick, true, Role.Button)
-      .drawBehind {
-        if (divider) drawLine(line, Offset(70.dp.toPx(), size.height - 0.5f), Offset(size.width, size.height - 0.5f), 1.dp.toPx())
-      }
-      .padding(horizontal = 18.dp, vertical = 8.dp),
-    verticalAlignment = Alignment.CenterVertically,
-  ) {
-    T(label, 14, p.text2, modifier = Modifier.width(40.dp), maxLines = 1)
-    Spacer(Modifier.width(12.dp))
-    Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) { value() }
-    if (onClick != null) {
-      Spacer(Modifier.width(6.dp))
-      AppIcon(Ic.Chevron, null, p.text3, 18.dp)
-    } else Spacer(Modifier.width(24.dp))
+  val on = e.isRunning(c)
+  val hw = rememberOff("", c.id, c.cpus, c.memMb, c.res) { store.summary(c) }
+  val boot = if (on && e.bootedAfter > 0) "这次开机用了" to e.bootedAfter else "上次开机用了" to c.bootSec
+  val mode = runModeLabel()
+  val kernel = if (on) kernelShort() else null
+  ListGroup(Modifier.padding(top = 4.dp)) {
+    ListRow("硬件", value = hw, icon = Ic.Chip, chevron = true, onClick = { AppState.go(Route.VmSettings(c.id)) })
+    ListRow("引擎与性能", value = mode, icon = Ic.Bolt, chevron = true, divider = kernel != null || boot.second > 0, onClick = { AppState.go(Route.Engine(c.id)) })
+    kernel?.let { ListRow("内核", value = it, icon = Ic.Terminal, divider = boot.second > 0) }
+    if (boot.second > 0) ListRow(boot.first, value = "${boot.second} 秒", icon = Ic.Clock, divider = false)
   }
 }

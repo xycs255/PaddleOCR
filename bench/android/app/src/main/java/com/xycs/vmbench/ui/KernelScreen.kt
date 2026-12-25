@@ -1,20 +1,11 @@
 package com.xycs.vmbench
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -23,14 +14,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
@@ -39,17 +23,6 @@ import kotlinx.coroutines.delay
 
 /** 内核版本文字：开过机才有引擎报的版本；没开过机不编，显示「—」（系统库和这一页共用） */
 internal fun kernelVersionText(): String = kernelShort()?.removePrefix("Linux ") ?: "—"
-
-/** 「UML · Linux 7.2」：版本号用等宽字（系统库和这一页共用） */
-@Composable
-internal fun KernelTitle(version: String, size: Int) {
-  val p = LocalPal.current
-  val s = buildAnnotatedString {
-    withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append("UML · Linux ") }
-    withStyle(SpanStyle(fontFamily = Mono, fontWeight = FontWeight.Medium)) { append(version) }
-  }
-  TRich(s, size, p.text, lineHeight = 1.4f)
-}
 
 /** 启动参数写进 prefs 的 extraArgs（和开发者选项同一个，引擎开机时读它）；没变就不写 */
 private fun saveExtraArgs(text: String) {
@@ -60,7 +33,7 @@ private fun saveExtraArgs(text: String) {
 @Composable
 fun KernelScreen() {
   // 启动参数是多行输入框：键盘弹出时整页上移，别把输入框和下面的小标签盖住
-  AppPage(header = { BackHeader("内核与启动") }, imeSafe = true) {
+  AppPage(header = { BackHeader("内核与启动", sub = "所有虚拟手机共用，下次开机生效") }, imeSafe = true) {
     item("cur") { KernelCurrent() }
     item("args") { Column(Modifier.fillMaxWidth()) { KernelArgs() } }
     item("opts") { Column(Modifier.fillMaxWidth()) { KernelBootOptions() } }
@@ -70,48 +43,22 @@ fun KernelScreen() {
 /** 当前内核：只列真的——内置、跟着 App 更新；KernelSU 是 LKM（APK 里带着 kernelsu.ko 才写已带上）；开过机才有内核版本 */
 @Composable
 private fun KernelCurrent() {
-  val p = LocalPal.current
-  val hasKsu = remember { BootLoader.canPatch(store.ctx, VmConfig.ROOT_OFFICIAL) }
-  AppCard(modifier = Modifier.padding(top = 4.dp)) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-      IconTile(Ic.Chip, Tone.Accent, 48.dp, 15.dp)
-      Spacer(Modifier.width(14.dp))
-      Column(Modifier.weight(1f)) {
-        LiveTick { KernelTitle(kernelVersionText(), 17) }
-        T("内置 · 跟着 App 一起更新", 12, p.text2, modifier = Modifier.padding(top = 2.dp))
-      }
-      Spacer(Modifier.width(10.dp))
-      StatusPill(PillKind2.InUse, "在用")
-    }
-    Spacer(Modifier.size(12.dp))
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(Dim.R20)).background(p.card2).padding(horizontal = 16.dp, vertical = 2.dp)) {
-      DefRow("KernelSU", first = true) {
-        T("LKM", 13, p.text, mono = true)
-        Spacer(Modifier.width(8.dp))
-        if (hasKsu) T("已带上", 13, p.success) else T("没带上", 13, p.text3)
-      }
-      DefRow("内置参数") { T("由 App 按硬件自动生成", 13, p.text2, align = TextAlign.End) }
-      LiveTick {
-        val v = engine.kernelVersion
-        if (v != null) DefRow("当前内核") { T(v, 13, p.text, mono = true, align = TextAlign.End, modifier = Modifier.weight(1f, fill = false)) }
+  val hasKsu = rememberOff<Boolean?>(null) { BootLoader.canPatch(store.ctx, VmConfig.ROOT_OFFICIAL) }
+  Column(Modifier.fillMaxWidth()) {
+    SectionTitle("内核", top = 0.dp)
+    LiveTick {
+      val v = engine.kernelVersion
+      ListGroup {
+        ListRow(kernelTitle(kernelVersionText()), "内置，跟着 App 一起更新" + if (v != null) "\n$v" else "", value = "在用", valueColor = LocalPal.current.green, icon = Ic.Chip)
+        ListRow("KernelSU", "以模块的形式加载（LKM）", value = when (hasKsu) { true -> "已带上"; false -> "没带上"; null -> null }, icon = Ic.Key)
+        ListRow("内置参数", value = "按硬件自动生成", icon = Ic.Settings, divider = false)
       }
     }
   }
 }
 
-/** 键值行（样稿的 dl：左边说明色，右边内容，行间 1px 线） */
-@Composable
-private fun DefRow(label: String, first: Boolean = false, value: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit) {
-  val p = LocalPal.current
-  Column {
-    if (!first) Box(Modifier.fillMaxWidth().height(1.dp).background(p.border))
-    Row(Modifier.fillMaxWidth().heightIn(min = 46.dp).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-      T(label, 13, p.text2, maxLines = 1)
-      Spacer(Modifier.width(16.dp))
-      Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically, content = value)
-    }
-  }
-}
+/** 开过机才知道版本；没开过机就只写「UML 内核」 */
+private fun kernelTitle(version: String) = if (version == "—") "UML 内核" else "UML · Linux $version"
 
 /** 启动参数：一个多行等宽输入框，停手 400 毫秒就写进设置；离开这一页也会写。小标签点一下往后面加一个参数（已经有就不重复） */
 @OptIn(ExperimentalLayoutApi::class)
@@ -133,17 +80,14 @@ private fun KernelArgs() {
     LinkButton("恢复默认", {
       text = ""
       saveExtraArgs("")
-    }, Ic.Refresh)
+    }, pad = 0.dp)
   })
-  AppCard(padding = androidx.compose.foundation.layout.PaddingValues(16.dp)) {
-    AppTextField(text, { text = it }, "比如 loglevel=7", mono = true, console = true, minLines = 3)
+  Column(Modifier.padding(horizontal = Dim.Edge)) {
+    AppTextField(text, { text = it }, "比如 loglevel=7", console = true, minLines = 3)
     FlowRow(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-      CommandChip("panic=10", { addToken("panic=10") }, accentPlus = true)
-      CommandChip("debug", { addToken("debug") }, accentPlus = true)
-      CommandChip("nokaslr", { addToken("nokaslr") }, accentPlus = true)
+      for (k in listOf("panic=10", "debug", "nokaslr")) CommandChip(k, { addToken(k) }, accentPlus = true)
     }
-    T("加在内置参数后面，空格分开。下次开机生效，所有虚拟手机共用。里面写了的参数比运行模式优先（例如写了 cohost= 就按它的）。",
-      12, p.text2, lineHeight = 18, modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp))
+    Txt("加在内置参数后面，空格分开。下次开机生效，所有虚拟手机共用。里面写了的参数比运行模式优先（例如写了 cohost= 就按它的）。", Ty.Small, p.grey, Modifier.padding(top = 4.dp))
   }
 }
 

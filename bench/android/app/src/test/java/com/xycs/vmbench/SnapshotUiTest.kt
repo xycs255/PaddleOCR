@@ -74,20 +74,20 @@ class SnapshotUiTest {
     val s = SnapshotStore.list(c).single()
     assertEquals("装模块之前", s.name)
     StoreFixture.img(c.userdata(), 2, false)
-    // 默认的那项：先留住现在的
+    // 主按钮：先留住现在的
     restoreSnapshot(c, s)
-    AppState.dialog!!.onPick(0)
+    assertEquals("先存一份再恢复", AppState.dialog!!.confirm)
+    AppState.dialog!!.onConfirm("")
     waitJob()
     assertEquals(1, StoreFixture.mark(c.userdata()))
     assertEquals(2, SnapshotStore.list(c).size)
-    // 丢掉现在的：还要再问一次才做
+    // 丢掉现在的：红的那个，说清楚找不回来
     AppState.dialog = null
     restoreSnapshot(c, SnapshotStore.list(c)[0])
-    AppState.dialog!!.onPick(1)
-    assertNull(engine.job)
+    assertNull("点之前什么也不做", engine.job)
     val sure = AppState.dialog!!
-    assertTrue(sure.danger)
-    sure.onConfirm("")
+    assertTrue(sure.extraDanger && sure.message!!.contains("都找不回来"))
+    sure.onExtra!!()
     waitJob()
     assertEquals(2, StoreFixture.mark(c.userdata()))
     assertEquals(2, SnapshotStore.list(c).size)
@@ -99,11 +99,17 @@ class SnapshotUiTest {
     val s = SnapshotStore.take(st, c, "a", null)
     engine.current = c
     setVm(fakeProcess())
-    takeSnapshot(c)
-    restoreSnapshot(c, s)
     exportBackup(c)
     deleteVmConfirm(c)
     assertNull(AppState.dialog)
+    // 拍、恢复：先说清楚会关机，点确定之前不动它
+    takeSnapshot(c)
+    AppState.dialog!!.let { assertTrue(it.confirm == "关机并拍" && it.message!!.contains("会先正常关机")) }
+    AppState.dialog = null
+    restoreSnapshot(c, s)
+    assertTrue(AppState.dialog!!.message!!.contains("会先正常关机"))
+    AppState.dialog = null
+    assertFalse(engine.shuttingDown)
     exportBackup(c, s)  // 快照可以在开着时导出
     assertNotNull(AppState.dialog)
     AppState.dialog = null
@@ -114,11 +120,59 @@ class SnapshotUiTest {
     val d = AppState.dialog!!
     engine.current = c
     setVm(fakeProcess())
-    d.onPick(0)
+    d.onConfirm("")
+    d.onExtra!!()
     assertNull(engine.job)
+    assertNull("没说过会关机，不能自己去关", AfterOff.what)
+    assertFalse(engine.shuttingDown)
     setVm(null)
     engine.current = null
     assertEquals(1, SnapshotStore.list(c).size)
+  }
+
+  /** 数据盘记着有错误：开着、关着都要先说；「没正常关机」只在关着时说 */
+  @Test fun aDamagedDiskIsSaidEvenWhileRunning() {
+    val st = open()
+    val c = StoreFixture.vm(st, "主力机", 1)
+    fun asked(): String {
+      takeSnapshot(c)
+      return AppState.dialog!!.message!!.also { AppState.dialog = null }
+    }
+    fun state(at: Long, b: Int) = java.io.RandomAccessFile(c.userdata(), "rw").use { it.seek(1024 + at); it.write(b) }
+    for (on in listOf(false, true)) {
+      engine.current = if (on) c else null
+      setVm(if (on) fakeProcess() else null)
+      state(0x3a, 1)
+      state(0x60, 0x46)
+      assertEquals(!on, asked().contains("上次没有正常关机"))
+      state(0x3a, 3)
+      assertTrue(asked().contains("数据盘记录着有错误"))
+    }
+    setVm(null)
+    engine.current = null
+  }
+
+  /** 开着时「关机并拍快照」：关好了才拍，关好以前只等着 */
+  @Test fun takesAfterTheVmIsOff() {
+    val st = open()
+    val c = StoreFixture.vm(st, "主力机", 1)
+    engine.current = c
+    setVm(fakeProcess())
+    takeSnapshot(c)
+    val d = AppState.dialog!!
+    AppState.dialog = null
+    d.onConfirm("开着拍的")
+    idle(3000)
+    assertEquals("拍快照", AfterOff.what)
+    assertNull("还没关好", engine.job)
+    assertTrue(SnapshotStore.list(c).isEmpty())
+    setVm(null)
+    engine.shuttingDown = false
+    idle(3000)
+    assertNull(AfterOff.what)
+    waitJob()
+    assertEquals("开着拍的", SnapshotStore.list(c).single().name)
+    engine.current = null
   }
 
   @Test fun pendingRestoreBlocksEverythingButDelete() {

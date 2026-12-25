@@ -37,24 +37,24 @@ fun SecretField(value: String, onChange: (String) -> Unit, hint: String = "", en
   val p = LocalPal.current
   val src = remember { MutableInteractionSource() }
   val focused by src.collectIsFocusedAsState()
-  val shape = RoundedCornerShape(Dim.R18)
+  val shape = RoundedCornerShape(Dim.RGroup)
   BasicTextField(
     value = value, onValueChange = onChange, enabled = enabled, singleLine = true,
-    textStyle = TextStyle(color = p.text, fontSize = 16.sp, lineHeight = 22.sp, fontFamily = Mono),
+    textStyle = TextStyle(color = p.ink, fontSize = 16.sp, lineHeight = 22.sp, fontFamily = Mono),
     visualTransformation = PasswordVisualTransformation(),
     keyboardOptions = KeyboardOptions(
       capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Password,
     ),
-    cursorBrush = SolidColor(p.accent), interactionSource = src,
+    cursorBrush = SolidColor(p.violet), interactionSource = src,
     modifier = modifier.fillMaxWidth().semantics { password() },
     decorationBox = { inner ->
       Row(
-        Modifier.fillMaxWidth().heightIn(min = 54.dp).clip(shape).background(p.card)
-          .border(1.5.dp, if (focused) p.accent else p.border, shape).padding(horizontal = 18.dp, vertical = 10.dp),
+        Modifier.fillMaxWidth().heightIn(min = Dim.ButtonBig).clip(shape).background(p.surface)
+          .border(if (focused) 2.dp else 1.dp, if (focused) p.violet else p.edge, shape).padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
         Box(Modifier.weight(1f)) {
-          if (value.isEmpty() && hint.isNotEmpty()) T(hint, 16, p.text3, maxLines = 1)
+          if (value.isEmpty() && hint.isNotEmpty()) Txt(hint, Ty.Row, p.grey, maxLines = 1)
           inner()
         }
       }

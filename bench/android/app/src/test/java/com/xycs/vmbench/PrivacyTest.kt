@@ -155,7 +155,18 @@ class PrivacyTest {
     shot("3-using")
     AppState.reset(Route.Detail(c.id))
     shot("6-detail")
-    assertTrue(labels(), labels().contains("虚拟机正在用：加速度计 50 次/秒、真实位置"))
+    assertTrue(labels(), labels().contains("定位、传感器使用中"))
+    AppState.reset(Route.Privacy(c.id))
+    shot("6-reading")
+    labels().let { t -> for (w in listOf("正在读取你的准确位置", "关掉定位", "正在读取你的晃动", "加速度计 50 次/秒", "关掉传感器")) assertTrue(w + t, t.contains(w)) }
+    // 又多用一样：条上马上写出来
+    d.on(1, DevHub.MSG, "on:1:20")
+    devLooper().idle()
+    AppState.refresh()
+    idle()
+    assertTrue(d.sensorsNow().contains("、"))
+    assertTrue(labels(), labels().contains(d.sensorsNow()))
+    d.on(1, DevHub.MSG, "off:1")
     d.on(1, DevHub.MSG, "off:0")
     d.on(5, DevHub.CLOSE, "gps")
     devLooper().idle()
@@ -258,7 +269,7 @@ class PrivacyTest {
     done()
   }
 
-  /** 去打开：带到真能解决的那一页，解决不了的没有按钮 */
+  /** 去设置：带到真能解决的那一页，解决不了的没有按钮 */
   @Test fun theButtonGoesWhereItHelps() {
     val to = DevHub.Trouble.values().associateWith { t ->
       wayOut(t)?.let { it(); shadowOf(a).nextStartedActivity.action }
@@ -271,28 +282,24 @@ class PrivacyTest {
 
   /** 选之前就说清楚会怎样 */
   @Test fun theConsequencesAreSaid() {
-    fun call(f: String, vararg x: Any) = Class.forName("com.xycs.vmbench.PrivacyScreenKt").declaredMethods.first { it.name == f }.apply { isAccessible = true }.invoke(null, *x)
-    for (f in listOf("chooseCamera", "chooseLocation")) {
-      call(f, c)
-      assertTrue(f, AppState.dialog!!.message!!.contains("在手机设置里收回权限，手机会把虚拟机一起关掉"))
-    }
-    AppState.dialog = null
-    call("turnSensors", c, true)
+    shot("0-foot")
+    assertTrue(labels(), labels().contains("在手机设置里收回权限，手机会把虚拟机一起关掉"))
+    turnSensors(c, true)
     assertEquals(DevHub.REAL, c.sensors)
     assertTrue(AppState.dialog!!.message!!.contains("自动旋转"))
     AppState.dialog = null
-    call("turnSensors", c, false)
+    turnSensors(c, false)
     assertNull(AppState.dialog)
     running()
     engine.dev.mask = 1
-    call("turnSensors", c, true)
+    turnSensors(c, true)
     assertNull("开机时就带着：早关过了", AppState.dialog)
     for ((how, say) in listOf(DevHub.REAL to "手机在哪，虚拟机就在哪", DevHub.FUZZY to "只说在哪一片（约 3 公里见方），不给准确位置；有时会离得很近")) {
       engine.setLocation(c, how, 0.0, 0.0)
       for (on in listOf(true, false)) {
         store.prefs().edit().putBoolean("fgService", on).commit()
         shot("7-$how-$on")
-        assertTrue(labels(), labels().lines().contains(say + if (on) "" else "。切到别的 App 时会停（后台常驻通知关着）"))
+        assertTrue(labels(), labels().lines().contains(say + if (on) "" else "。切到别的 App 时会停（设置里的「留在后台」关着）"))
       }
     }
     store.prefs().edit().remove("fgService").commit()
@@ -320,7 +327,8 @@ class PrivacyTest {
       shadowOf(cm).addCamera(id, ch)
     }
     // 选「真实」：先问手机，不允许就不变
-    chooseItem("相机", 1)
+    chooseCamera(c, CamHub.REAL)
+    idle()
     val r = shadowOf(a).lastRequestedPermission
     assertEquals(listOf(Manifest.permission.CAMERA), r.requestedPermissions.toList())
     a.onRequestPermissionsResult(r.requestCode, r.requestedPermissions, IntArray(1) { -1 })
@@ -332,10 +340,11 @@ class PrivacyTest {
     org.robolectric.util.ReflectionHelpers.setField(android.app.Activity::class.java, a, "mHasCurrentPermissionsRequest", false)
     running()
     shadowOf(app).grantPermissions(Manifest.permission.CAMERA)
-    chooseItem("相机", 1)
+    chooseCamera(c, CamHub.REAL)
+    idle()
     assertEquals(CamHub.REAL, c.camera)
     assertTrue("开机时没带上", engine.cameraStale(c))
-    assertEquals("给了：相机", privacySub(c))
+    assertEquals("定位 关闭 · 相机 真实 · 传感器 关闭", privacyLine(c, 34))
     shot("c2-restart")
     startCamera()
     assertEquals(3, engine.cam.lens)
@@ -375,7 +384,8 @@ class PrivacyTest {
     assertEquals("", privacyNow(c))
     shot("c5-problem")
     // 换成图片：马上生效
-    chooseItem("相机", 2)
+    chooseCamera(c, CamHub.PICTURE)
+    idle()
     assertEquals("用哪张图片", AppState.dialog!!.title)
     AppState.dialog!!.onPick(1)
     AppState.dialog = null
@@ -386,12 +396,15 @@ class PrivacyTest {
     assertEquals("图片代替相机", privacyNow(c))
     AppState.reset(Route.Detail(c.id))
     shot("c8-detail-picture")
-    assertTrue(labels(), labels().contains("虚拟机正在用：图片代替相机"))
-    assertFalse("没在用手机的相机", labels().contains("用手机的"))
+    assertFalse("没在用手机的相机", labels().contains("使用中"))
     AppState.reset(Route.Privacy(c.id))
+    shot("c9-picture-now")
+    assertTrue(labels(), labels().contains("给它的是：图片代替相机"))
+    assertFalse("没在用手机的相机", labels().contains("正在读取你的镜头"))
     assertEquals(CamHub.PICTURE, VmConfig.load(c.dir).camera)
     shot("c6-picture")
-    chooseItem("相机", 0)
+    chooseCamera(c, CamHub.OFF)
+    idle()
     assertTrue("虚拟机里还有相机", engine.cameraStale(c))
     shot("c7-off")
     cam.gone()
@@ -400,24 +413,15 @@ class PrivacyTest {
     done()
   }
 
-  /** 点开那一项，选第几个 */
-  private fun chooseItem(@Suppress("SameParameterValue") title: String, i: Int) {
-    Class.forName("com.xycs.vmbench.PrivacyScreenKt").getDeclaredMethod("chooseCamera", VmConfig::class.java).apply { isAccessible = true }.invoke(null, c)
-    val d = AppState.dialog!!
-    assertEquals(title, d.title)
-    AppState.dialog = null
-    d.onPick(i)
-    idle()
-  }
-
   @Test fun pages() {
     shot("1-default")
-    assertEquals("都没给", privacySub(c))
+    assertEquals("定位 关闭 · 相机 关闭 · 传感器 关闭", privacyLine(c, 34))
     running()
     engine.setSensors(c, true)
     engine.setLocation(c, DevHub.FIXED, 39.90872, 116.39748)
     assertTrue("开机时没带上", engine.sensorsStale(c))
-    assertEquals("给了：传感器、指定位置", privacySub(c))
+    assertEquals("定位 指定位置 · 相机 关闭 · 传感器 真实", privacyLine(c, 34))
+    assertEquals("旧系统给不了的不写成给了", "定位 关闭 · 相机 关闭 · 传感器 真实", privacyLine(c, 33))
     shot("2-restart")
     AppState.reset(Route.VmSettings(c.id))
     shot("5-settings")

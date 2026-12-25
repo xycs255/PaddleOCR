@@ -1025,6 +1025,7 @@ public final class VmEngine {
           }
         }
       }
+      keep = realWindows(keep, VmGfx.borrowedSizes());
       if (keep.isEmpty()) return "";
       StringBuilder sb = new StringBuilder("==画面窗口==\n（虚拟机连上渲染器大约在开机的第 5 秒；没有「连上后」字样说明那时还没连）\n");
       int from = Math.max(0, keep.size() - 40);
@@ -1034,6 +1035,24 @@ public final class VmEngine {
     } catch (Exception | OutOfMemoryError e) {
       return "";
     }
+  }
+
+  /** 去掉首页小图借窗口的那几行（接上、断开各一行，20 秒一次，会把开机那段挤掉）；borrowed = 借过的「宽x高」 */
+  static ArrayList<String> realWindows(java.util.List<String> lines, java.util.Set<String> borrowed) {
+    ArrayList<String> out = new ArrayList<>();
+    boolean still = false;  // 现在接着的是小图
+    for (String l : lines) {
+      int i = l.indexOf("显示窗口 "), j = i < 0 ? -1 : l.indexOf('（', i);
+      if (j > 0) {
+        still = borrowed.contains(l.substring(i + 5, j));
+        if (still) continue;
+      } else if (still && l.contains("显示窗口已断开")) {
+        still = false;
+        continue;
+      }
+      out.add(l);
+    }
+    return out;
   }
 
   /** 把这台的完整日志（最后约 40MB）写到 out：给「存成文件」用，摘要由调用的人先写。别在界面线程调。 */

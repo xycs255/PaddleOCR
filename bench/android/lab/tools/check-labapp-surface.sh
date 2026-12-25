@@ -54,8 +54,9 @@ rule() {
 count() { grep -oE -e "$2" "$1" 2>/dev/null | wc -l | tr -d ' '; }  # 出现次数（不是行数）
 
 # L1 进程边界：:lab 进程、界面客户端和共享层不得引用引擎类，也不得 import labapp.engine（用类名字符串绑服务不算 import）。
-# 引擎类都在 com.xycs.vmbench 根包（首字母大写的类名），所以按包整体挡，不靠类名黑名单（新增的引擎类也挡得住）
-rule L1 "进程边界(:lab/客户端/共享层 不得碰引擎)" '\b(VmEngine|VmStore|VmConfig|VmGfx|VmService|VmScreen|HostWatch|HostFacts|LabEngineAccess|PerfCompare|GpuProbe[A-Za-z]*|LogDigest|PagesKt|RunMode|CrashLog)\b|import[^;]*labapp\.engine|com\.xycs\.vmbench\.[A-Z]' "" ${PROC[@]+"${PROC[@]}"} ${CLIENT[@]+"${CLIENT[@]}"} ${SHARED[@]+"${SHARED[@]}"}
+# 引擎类都在 com.xycs.vmbench 根包（首字母大写的类名），所以按包整体挡，不靠类名黑名单（新增的引擎类也挡得住）。
+# 只放过资源类 R（通知图标）
+rule L1 "进程边界(:lab/客户端/共享层 不得碰引擎)" '\b(VmEngine|VmStore|VmConfig|VmGfx|VmService|VmScreen|HostWatch|HostFacts|LabEngineAccess|PerfCompare|GpuProbe[A-Za-z]*|LogDigest|PagesKt|RunMode|CrashLog)\b|import[^;]*labapp\.engine|com\.xycs\.vmbench\.([A-QS-Z]|R[A-Za-z0-9_])' "" ${PROC[@]+"${PROC[@]}"} ${CLIENT[@]+"${CLIENT[@]}"} ${SHARED[@]+"${SHARED[@]}"}
 
 # L2 主进程无密钥无网络：engine/、HostFacts、LabEngineAccess 里没有令牌/密钥库/网络类，不 import :lab 一侧，不绑 :lab
 rule L2 "主进程无密钥无网络" 'GithubApi|GithubChannel|SecretStore|KeyStore|javax\.crypto|HttpURLConnection|URLConnection|java\.net\.|javax\.net\.|okhttp|Socket|labapp\.proc|labapp\.client|bindService\(' "" ${ENGINE[@]+"${ENGINE[@]}"} "$J/HostFacts.java" "$J/LabEngineAccess.java"
@@ -99,7 +100,8 @@ import sys, xml.etree.ElementTree as ET
 A = "{http://schemas.android.com/apk/res/android}"
 t = ET.parse(sys.argv[1]).getroot()
 errs = []
-want = {"INTERNET", "ACCESS_NETWORK_STATE", "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_SPECIAL_USE", "POST_NOTIFICATIONS", "WAKE_LOCK"}
+want = {"INTERNET", "ACCESS_NETWORK_STATE", "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_SPECIAL_USE", "POST_NOTIFICATIONS", "WAKE_LOCK",
+        "ACCESS_COARSE_LOCATION", "ACCESS_FINE_LOCATION", "FOREGROUND_SERVICE_LOCATION", "CAMERA"}  # 后四个是隐私权限用的（v146），实验室不碰
 got = set()
 for p in t.findall("uses-permission"):
     got.add(p.get(A + "name", "").replace("android.permission.", ""))

@@ -1,18 +1,13 @@
 package com.xycs.vmbench
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -20,7 +15,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.xycs.vmbench.lab.ActionSpec
@@ -50,7 +44,7 @@ internal fun LabSessionCard(info: SessionInfo, onStop: () -> Unit) {
   val live = info.phase != SessionInfo.Phase.OFF
   AppCard(Modifier.padding(top = 4.dp)) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-      T("远程测试", 17, p.text, FontWeight.Bold, modifier = Modifier.weight(1f))
+      Txt("远程测试", Ty.Section, modifier = Modifier.weight(1f))
       StatusPill(kind, LabText.phase(info.phase))
     }
     if (live) {
@@ -62,32 +56,27 @@ internal fun LabSessionCard(info: SessionInfo, onStop: () -> Unit) {
       if (info.durationMs > 0) {
         Spacer(Modifier.height(12.dp))
         val frac = (info.remainingMs.toFloat() / info.durationMs.toFloat()).coerceIn(0f, 1f)
-        Box(Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(p.track)) {
-          Box(Modifier.fillMaxWidth(frac).fillMaxHeight().background(p.accent))
-        }
-        Spacer(Modifier.height(6.dp))
+        ProgressBar(frac, desc = "剩余时间")
+        Spacer(Modifier.height(8.dp))
         Row {
-          T("剩余 ${LabLogic.remaining(info.remainingMs)}", 13, p.text2, modifier = Modifier.weight(1f))
-          T("已执行 ${info.handled} 条", 13, p.text2)
+          Txt("剩余 ${LabLogic.remaining(info.remainingMs)}", Ty.Small, p.grey, Modifier.weight(1f))
+          Txt("已执行 ${info.handled} 条", Ty.Small, p.grey)
         }
       }
       Spacer(Modifier.height(6.dp))
-      T(
-        if (info.currentAction.isEmpty()) "空闲" else "正在跑 ${info.currentAction}",
-        13, p.text2, mono = info.currentAction.isNotEmpty(),
-      )
-      if (info.queued > 0) T("排队 ${info.queued} 条", 13, p.text2)
-      T("档位：" + info.tiers.joinToString("、") { LabText.tier(it) } + if (info.rampOk) "（含内存斜坡）" else "", 13, p.text2)
+      if (info.currentAction.isEmpty()) Txt("空闲", Ty.Small, p.grey) else CodeText("正在跑 ${info.currentAction}", 13, p.grey)
+      if (info.queued > 0) Txt("排队 ${info.queued} 条", Ty.Small, p.grey)
+      Txt("档位：" + info.tiers.joinToString("、") { LabText.tier(it) } + if (info.rampOk) "（含内存斜坡）" else "", Ty.Small, p.grey)
       if (!info.engineLinked) {
         Spacer(Modifier.height(10.dp))
         Callout("还没连上手机上的测试引擎，命令会失败；等几秒或重新开启。", Tone.Warn, Ic.Warn, CalloutStyle.Strip)
       }
     } else if (info.endReason.isNotEmpty()) {
       Spacer(Modifier.height(8.dp))
-      T("上次结束：" + LabText.endReason(info.endReason), 13, p.text2)
+      Txt("上次结束：" + LabText.endReason(info.endReason), Ty.Body, p.grey)
     } else {
       Spacer(Modifier.height(8.dp))
-      T("默认关闭。只在你点「开启」之后才会工作；App 重开、手机重启后都是关着的。", 13, p.text2, lineHeight = 19)
+      Txt("默认关闭。只在你点「开启」之后才会工作；App 重开、手机重启后都是关着的。", Ty.Body, p.grey)
     }
     if (info.lastError.isNotEmpty()) {
       Spacer(Modifier.height(10.dp))
@@ -96,7 +85,7 @@ internal fun LabSessionCard(info: SessionInfo, onStop: () -> Unit) {
     if (live) {
       Spacer(Modifier.height(14.dp))
       PillButton(
-        if (info.phase == SessionInfo.Phase.ENDING) "正在关闭……" else "立即关闭", onStop, Modifier.fillMaxWidth(), PillKind.Danger,
+        if (info.phase == SessionInfo.Phase.ENDING) "正在关闭…" else "立即关闭", onStop, Modifier.fillMaxWidth(), PillKind.Quit,
         enabled = info.phase != SessionInfo.Phase.ENDING,
       )
     }
@@ -135,7 +124,7 @@ internal fun LabStartPanel(ctl: LabControl, onClose: () -> Unit) {
   }
 
   SectionLabel("开启远程测试")
-  Box(Modifier.padding(horizontal = Dim.Gutter)) {
+  Box(Modifier.padding(horizontal = Dim.Edge)) {
     SegTabs(LabLogic.MINUTES.map { "$it 分钟" }, LabLogic.MINUTES.indexOf(choice.minutes).coerceAtLeast(0), {
       choice = choice.copy(minutes = LabLogic.MINUTES[it])
     }, enabled = !busy)
@@ -146,7 +135,6 @@ internal fun LabStartPanel(ctl: LabControl, onClose: () -> Unit) {
     ToggleRow("运行测试", "开机、M0 基准、机制测试、GPU 只读探路等", choice.t1, { choice = choice.copy(t1 = it) }, enabled = !busy)
     ToggleRow(
       "重型测试", "会让 GPU 满载发热；每次开启都要重新勾", choice.t2, { choice = choice.withT2(it) }, enabled = !busy,
-      subTone = Tone.Warn,
     )
     if (choice.t2) {
       ToggleRow(
@@ -171,14 +159,12 @@ internal fun LabStartPanel(ctl: LabControl, onClose: () -> Unit) {
     }
   }
   Spacer(Modifier.height(14.dp))
-  Row(Modifier.padding(horizontal = Dim.Gutter), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+  Row(Modifier.padding(horizontal = Dim.Edge), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
     PillButton("取消", onClose, Modifier.weight(1f), PillKind.Secondary, enabled = !busy)
-    PillButton(if (busy) "检查中……" else "开启", { go() }, Modifier.weight(1f), enabled = !busy)
+    PillButton("开启", { go() }, Modifier.weight(1f), enabled = !busy, height = Dim.Button, busy = if (busy) "检查中…" else null)
   }
-  Spacer(Modifier.height(6.dp))
-  T(
+  FootNote(
     "开启前会先检查通知、令牌、密钥、仓库、电量和温度。最长 ${choice.minutes} 分钟，到点自动关闭。",
-    12, p.text3, lineHeight = 17, modifier = Modifier.padding(horizontal = Dim.TextGutter),
   )
 }
 
@@ -188,7 +174,7 @@ internal fun LabReportList(r: LabControl.TestReport) {
   for (c in r.checks) {
     val tone = if (c.ok) Tone.Success else if (c.name == "token_scope") Tone.Warn else Tone.Danger
     val text = LabText.check(c.name) + "：" + if (c.ok) "通过" else LabText.reason(c.code)
-    Callout(text, tone, if (c.ok) Ic.Check else Ic.Warn, CalloutStyle.Strip, modifier = Modifier.padding(horizontal = Dim.Gutter, vertical = 3.dp))
+    Callout(text, tone, if (c.ok) Ic.Check else Ic.Warn, CalloutStyle.Strip, modifier = Modifier.padding(horizontal = Dim.Edge, vertical = 4.dp))
   }
 }
 
@@ -222,10 +208,8 @@ internal fun LabLocalSection(
         }
       }
     }
-    Spacer(Modifier.height(8.dp))
-    T(
+    FootNote(
       "root 只读的动作只能在远程会话里跑（su 只在测试进程里用），这里不列。",
-      12, p.text3, lineHeight = 17, modifier = Modifier.padding(horizontal = Dim.TextGutter),
     )
   }
   if (rows.isNotEmpty()) {
@@ -239,33 +223,29 @@ private fun LabLocalCard(r: LabLocalRow, settings: LabSettings, onCancel: (Strin
   val p = LocalPal.current
   val done = r.state == "done"
   val running = r.state == "running"
-  AppCard(Modifier.padding(bottom = 8.dp), radius = Dim.R24, padding = PaddingValues(16.dp)) {
+  AppCard(Modifier.padding(bottom = 12.dp)) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-      T(r.action, 15, p.text, FontWeight.SemiBold, mono = true, modifier = Modifier.weight(1f))
-      T(
-        LabText.state(r.state), 13, if (done) p.success else if (running) p.text2 else p.danger, FontWeight.SemiBold,
-      )
+      CodeText(r.action, 15, p.ink, Modifier.weight(1f), weight = FontWeight.SemiBold)
+      Txt(LabText.state(r.state), Ty.Link, if (done) p.green else if (running) p.grey else p.red)
     }
-    T(timeOf(r.startedWall) + if (!running) " · " + LabLogic.duration(r.ms) else "", 12, p.text3, mono = true)
+    Txt(timeOf(r.startedWall) + if (!running) " · " + LabLogic.duration(r.ms) else "", Ty.Small, p.grey)
     if (!done && !running && r.code.isNotEmpty()) {
       Spacer(Modifier.height(6.dp))
-      T(LabText.blocked(r.code).ifEmpty { r.code }, 13, p.danger, lineHeight = 19)
+      Txt(LabText.blocked(r.code).ifEmpty { r.code }, Ty.Small, p.red)
     }
     val ml = LabLogic.metricsLine(r.metrics)
     if (ml.isNotEmpty()) {
       Spacer(Modifier.height(6.dp))
-      T(ml, 12, p.text2, mono = true, lineHeight = 17)
+      CodeText(ml, 12, p.grey)
     }
     val txt = r.previewText ?: r.rawText
     if (!txt.isNullOrEmpty()) {
       Spacer(Modifier.height(8.dp))
-      T(
-        txt.take(700) + if (txt.length > 700) "\n……（共 ${txt.length} 字，复制可看全部）" else "",
-        11, p.consoleText, mono = true, lineHeight = 15,
-        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.console).padding(10.dp),
+      RawBox(
+        txt.take(700) + if (txt.length > 700) "\n…（共 ${txt.length} 字，复制可看全部）" else "",
       )
       if (r.redactions > 0) {
-        T("已抹掉 ${r.redactions} 处敏感内容（${r.redactKinds.joinToString("、")}）", 12, p.text3, modifier = Modifier.padding(top = 4.dp))
+        Txt("已抹掉 ${r.redactions} 处敏感内容（${r.redactKinds.joinToString("、")}）", Ty.Small, p.grey, Modifier.padding(top = 4.dp))
       }
       if (r.textGatedOff && !settings.textReturn) {
         Spacer(Modifier.height(6.dp))
@@ -290,11 +270,11 @@ internal fun LabHistorySection(rows: List<LabControl.HistoryRow>?, onClear: () -
   val p = LocalPal.current
   SectionLabel("历史", rows?.let { "最近 ${it.size} 条" })
   if (rows == null) {
-    T("读取中……", 13, p.text3, modifier = Modifier.padding(horizontal = Dim.TextGutter))
+    Txt("读取中…", Ty.Body, p.grey, Modifier.padding(horizontal = Dim.Edge))
     return
   }
   if (rows.isEmpty()) {
-    T("还没有执行过命令。", 13, p.text3, modifier = Modifier.padding(horizontal = Dim.TextGutter))
+    Txt("还没有执行过命令。", Ty.Body, p.grey, Modifier.padding(horizontal = Dim.Edge))
     return
   }
   ListGroup {
@@ -306,7 +286,7 @@ internal fun LabHistorySection(rows: List<LabControl.HistoryRow>?, onClear: () -
       })
     }
   }
-  LinkButton("清除历史", onClear, Ic.Trash, p.danger, modifier = Modifier.padding(horizontal = Dim.Gutter))
+  LinkButton("清除历史", onClear, Ic.Trash, p.red, modifier = Modifier.padding(horizontal = Dim.Edge), pad = 0.dp)
 }
 
 /** 参数的中文说明（本机试跑逐项问参数时用） */

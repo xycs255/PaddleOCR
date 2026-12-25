@@ -17,7 +17,7 @@ sealed interface Route {
   data object AppSettings : Route
 
   data object Welcome : Route
-  /** 一键创建 · 进度 */
+  /** 建第一台、新建时的进度 */
   data object Preparing : Route
   /** 新建虚拟手机（名字、系统、引擎、Root、硬件摘要合在一页） */
   data object NewSystem : Route
@@ -35,7 +35,7 @@ sealed interface Route {
   data class Transfer(val id: String) : Route
   /** 从虚拟机取回文件：看虚拟机里的目录、多选 */
   data class GuestFiles(val id: String) : Route
-  /** 一键自检 */
+  /** 自检 */
   data class SelfCheck(val id: String) : Route
   /** 开发者选项 → 同址逐项测试 */
   data class CohostCheck(val id: String) : Route
@@ -57,6 +57,10 @@ sealed interface Route {
   data object Developer : Route
   data object Bench : Route
   data object Help : Route
+  /** 设置 → 更多：声音、音量键、语言、电量 */
+  data object MoreSettings : Route
+  /** 设置 → 关于：使用说明、版本 */
+  data object About : Route
   /** 开发者选项 → 远程测试（默认关闭，开关不存盘） */
   data object RemoteLab : Route
   /** 远程测试 → 令牌与密钥 */
@@ -100,7 +104,8 @@ interface Host {
 }
 
 /**
- * 弹窗：确认 / 提示 / 输入；items 不为空时是「选一项」列表（选中即关，回调 onPick）
+ * 弹窗：确认 / 提示 / 输入；items 不为空时是「选一项」列表（选中即关，回调 onPick）。
+ * extra = 第三个按钮（「直接恢复」），这时竖着排：confirm 一行，cancel 和 extra 一行
  */
 class DialogSpec(
   val title: String,
@@ -114,6 +119,9 @@ class DialogSpec(
   val items: List<String>? = null,
   val selected: Int = -1,
   val onPick: (Int) -> Unit = {},
+  val extra: String? = null,
+  val extraDanger: Boolean = false,
+  val onExtra: () -> Unit = {},
 )
 
 /** 全局的界面状态：页面栈、弹窗；tick 每次虚拟机状态变化 +1（读它的界面会跟着重画） */
@@ -180,8 +188,11 @@ object AppState {
     themeState = v.coerceIn(0, 2)
   }
 
+  /** 引擎说有东西变了（界面线程，引擎那边已经攒过 200 毫秒） */
   fun refresh() {
     tick++
+    Readings.sample()
+    PhoneStill.keep(stillKey(engine.current))
   }
 
   fun confirm(title: String, message: String?, confirm: String = "确定", danger: Boolean = false, onYes: () -> Unit) {

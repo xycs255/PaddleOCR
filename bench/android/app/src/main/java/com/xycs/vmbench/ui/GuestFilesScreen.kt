@@ -1,5 +1,7 @@
 package com.xycs.vmbench
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.layout.offset
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -8,17 +10,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -29,13 +28,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import java.io.IOException
@@ -77,14 +74,14 @@ fun GuestFilesScreen(c: VmConfig) {
   AppPage(
     header = {
       Column {
-        BackHeader("从虚拟机取回", onBack = back) { CircleIconButton(Ic.Refresh, "重新读", { again++ }, iconSize = 20.dp) }
-        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = Dim.Gutter), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        BackHeader("从虚拟机取回", onBack = back) { CircleIconButton(Ic.Refresh, "重新读", { again++ }) }
+        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = Dim.Edge), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
           for ((name, path) in GuestFiles.shortcuts()) FilterChipBtn(name, dir == GuestShell.raw(path), { enter(GuestShell.raw(path)) })
         }
-        Row(Modifier.fillMaxWidth().padding(start = Dim.TextGutter, end = Dim.Gutter).heightIn(min = Dim.Touch), verticalAlignment = Alignment.CenterVertically) {
-          T(GuestShell.show(dir), 12, p.text2, mono = true, maxLines = 2, modifier = Modifier.weight(1f))
+        Row(Modifier.fillMaxWidth().padding(start = Dim.Edge, end = Dim.Edge).heightIn(min = Dim.Touch), verticalAlignment = Alignment.CenterVertically) {
+          CodeText(GuestShell.show(dir), 12, p.grey, maxLines = 2, modifier = Modifier.weight(1f))
           if (dir != GuestShell.raw(GuestFiles.root) && dir.startsWith(GuestShell.raw(GuestFiles.root) + "/"))
-            LinkButton("上一级", { enter(dir.substring(0, dir.lastIndexOf('/'))) }, Ic.Up, size = 13)
+            LinkButton("上一级", { enter(dir.substring(0, dir.lastIndexOf('/'))) }, Ic.Up, pad = 0.dp)
         }
       }
     },
@@ -93,17 +90,17 @@ fun GuestFilesScreen(c: VmConfig) {
   ) {
     val got = now.got
     if (got == null) {
-      item("wait") { Hint(now.why ?: "正在读……", if (now.why != null) "再试一次" to { again++ } else null) }
+      item("wait") { Hint(now.why ?: "正在读…", if (now.why != null) "再试一次" to { again++ } else null) }
       return@AppPage
     }
     if (got.items.isEmpty()) item("none") { Hint("这个文件夹是空的", null) }
     itemsIndexed(got.items, key = { _, f -> f.path }) { i, f ->
       val on = picked.any { it.path == f.path }
       val flip = { if (on) picked.removeAll { it.path == f.path } else picked.add(f) }
-      FileRow(f, on, i == 0, i == got.items.lastIndex, { if (f.dir()) enter(f.path) else flip() }, { flip() })
+      FileRow(f, on, i < got.items.lastIndex, { if (f.dir()) enter(f.path) else flip() }, { flip() })
     }
     if (got.truncated) item("more") {
-      T("东西太多，只列出了一部分", 12, p.text3, modifier = Modifier.fillMaxWidth().padding(top = 10.dp), align = TextAlign.Center)
+      FootNote("东西太多，只列出了一部分")
     }
   }
 }
@@ -126,43 +123,40 @@ private fun readDir(c: VmConfig, dir: String): Listed {
 
 @Composable
 private fun Hint(text: String, action: Pair<String, () -> Unit>?) {
-  AppCard(radius = Dim.R24) {
-    T(text, 14, LocalPal.current.text2, modifier = Modifier.fillMaxWidth(), align = TextAlign.Center, lineHeight = 22)
-    if (action != null) ChipButton(action.first, action.second, modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 8.dp))
+  Column(Modifier.fillMaxWidth().padding(horizontal = Dim.Edge, vertical = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+    Txt(text, Ty.Body, LocalPal.current.grey, align = TextAlign.Center)
+    if (action != null) PillButton(action.first, action.second, Modifier.padding(top = 12.dp), PillKind.Outline)
   }
 }
 
 /** 点一行：文件夹是进去，文件是勾上；右边的圈两种都能勾 */
 @Composable
-private fun FileRow(f: GuestFiles.Entry, on: Boolean, first: Boolean, last: Boolean, onOpen: () -> Unit, onPick: () -> Unit) {
-  val p = LocalPal.current
+private fun FileRow(f: GuestFiles.Entry, on: Boolean, divider: Boolean, onOpen: () -> Unit, onPick: () -> Unit) {
   val ok = f.dir() || f.file()
-  val shape = RoundedCornerShape(if (first) Dim.R24 else 0.dp, if (first) Dim.R24 else 0.dp, if (last) Dim.R24 else 0.dp, if (last) Dim.R24 else 0.dp)
-  Row(
-    Modifier.padding(horizontal = Dim.Gutter).fillMaxWidth().heightIn(min = 60.dp).clip(shape).background(p.card)
-      .tap(if (ok) onOpen else null, true, Role.Button).then(if (ok) Modifier else Modifier.alpha(0.5f))
-      .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
-    verticalAlignment = Alignment.CenterVertically,
+  val size = if (f.dir()) "文件夹" else if (ok) sizeWords(f.size) else "不是普通文件，取不了"
+  ListGroup {
+    ListRow(
+      shortName(f.name.replace(Regex("\\p{Cntrl}"), "␣")), size + (if (f.time > 0) " · " + clock(f.time) else ""),
+      icon = if (f.dir()) Ic.Folder else iconOf(f.name), enabled = ok, onClick = onOpen, divider = divider, trailing = if (ok) ({ PickMark(f.name, on, onPick) }) else null,
+    )
+  }
+}
+
+/** 圆的勾选框，点击区 48 */
+@Composable
+private fun PickMark(name: String, on: Boolean, onPick: () -> Unit) {
+  val p = LocalPal.current
+  Box(
+    Modifier.offset(x = 12.dp).size(48.dp).tap(onPick, true, Role.Checkbox).semantics {
+      contentDescription = "选中 $name"
+      selected = on
+    },
+    contentAlignment = Alignment.Center,
   ) {
-    IconTile(if (f.dir()) Ic.Folder else iconOf(f.name), if (f.dir()) Tone.Warn else Tone.Neutral, 36.dp, 12.dp)
-    Spacer(Modifier.width(12.dp))
-    Column(Modifier.weight(1f)) {
-      T(shortName(f.name.replace(Regex("\\p{Cntrl}"), "␣")), 14, p.text, FontWeight.Medium, maxLines = 2, lineHeight = 19)
-      val size = if (f.dir()) "文件夹" else if (ok) sizeWords(f.size) else "不是普通文件，取不了"
-      T(size + (if (f.time > 0) " · " + clock(f.time) else ""), 12, p.text2, maxLines = 1, lineHeight = 16, modifier = Modifier.padding(top = 1.dp))
-    }
-    if (ok) Box(
-      Modifier.size(Dim.Touch).tap(onPick, true, Role.Checkbox).semantics {
-        contentDescription = "选中 ${f.name}"
-        selected = on
-      },
+    Box(
+      Modifier.size(24.dp).clip(CircleShape).background(if (on) p.violet else Color.Transparent).border(2.dp, if (on) p.violet else p.edge, CircleShape),
       contentAlignment = Alignment.Center,
-    ) {
-      Box(
-        Modifier.size(24.dp).clip(CircleShape).background(if (on) p.accent else p.card).border(2.dp, if (on) p.accent else p.dashed, CircleShape),
-        contentAlignment = Alignment.Center,
-      ) { if (on) AppIcon(Ic.Check, null, p.onAccent, 16.dp) }
-    }
+    ) { if (on) AppIcon(Ic.Check, null, p.onViolet, 16.dp) }
   }
 }
 
@@ -176,19 +170,18 @@ private fun iconOf(name: String) = when (Transfers.mimeOf(name).substringBefore(
 /** 底栏：取回几个、放到哪；有文件夹时说清楚会变成 .tar */
 @Composable
 private fun FetchBar(picked: MutableList<GuestFiles.Entry>) {
-  val p = LocalPal.current
-  Column(Modifier.padding(start = Dim.Gutter, end = Dim.Gutter, top = 8.dp, bottom = 10.dp)) {
+  Column(Modifier.padding(start = Dim.Edge, end = Dim.Edge, top = 8.dp, bottom = Dim.Bottom)) {
     val dirs = picked.count { it.dir() }
     val note = when {
       dirs > 0 -> "文件夹会打成一个 .tar 文件，手机自带的文件管理不一定打得开"
       Transfers.canSaveDirect() -> "存到手机的 Download/${Transfers.PHONE_DIR}"
       else -> "安卓 10 以下要自己选存哪，一次只能取一个"
     }
-    T(note, 12, p.text2, modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp), align = TextAlign.Center, lineHeight = 17)
+    Txt(note, Ty.Small, LocalPal.current.grey, Modifier.fillMaxWidth().padding(bottom = 8.dp), align = TextAlign.Center)
     val size = picked.sumOf { if (it.dir()) 0L else it.size }
     PillButton(
       if (picked.isEmpty()) "勾上要取回的" else "取回 ${picked.size} 个" + (if (dirs == 0) "（${sizeWords(size)}）" else ""),
-      { fetchPicked(picked.toList()) }, Modifier.fillMaxWidth(), icon = Ic.Download, enabled = picked.isNotEmpty(),
+      { fetchPicked(picked.toList()) }, Modifier.fillMaxWidth(), enabled = picked.isNotEmpty(),
     )
   }
 }

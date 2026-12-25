@@ -86,9 +86,9 @@ class RecoveryUiTest {
     e.busy = true
     var t = page(Route.Detail(c.id))
     assertTrue(t, t.contains("开机中"))
-    tap("强制停止")
+    tap("停止开机")
     page(Route.Home)
-    tap("关机")
+    tap("停止开机")
     e.status = "开机失败：虚拟机的内核停了。这就再开一次：原样再开"
     val k = Class.forName("com.xycs.vmbench.VmEngine\$Retry").declaredConstructors[0].apply { isAccessible = true }
     set("retry", k.newInstance(c, null, 0, false, "", false, null))
@@ -101,7 +101,7 @@ class RecoveryUiTest {
     assertTrue(page(Route.Detail(o.id)).contains("开机中"))
     assertFalse(page(Route.Detail(c.id)).contains("开机中"))
     t = page(Route.Home)
-    assertTrue(t, t.contains("看开机过程") && t.contains("开机中"))
+    assertTrue(t, t.contains("看进度") && t.contains("另一台正在开机") && t.contains("开机中"))
     e.shutdown()
     assertFalse(e.busy || e.retrying())
     e.current = null
