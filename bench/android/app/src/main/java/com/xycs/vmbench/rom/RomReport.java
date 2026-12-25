@@ -1,0 +1,238 @@
+package com.xycs.vmbench.rom;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+
+/** 「ROM 检查」的结果。做好以后不再变，可以在别的线程上读 */
+public final class RomReport {
+  public enum Result {
+    /** 没查到明显缺的。不等于能开机 */
+    GREEN("绿"),
+    /** 有要处理的，有办法试 */
+    YELLOW("黄"),
+    /** 有现在补不了的（包括要等另一个底座的） */
+    RED("红"),
+    /** 关键的地方没读出来或者没找到，不下结论 */
+    UNKNOWN("没有结论");
+
+    public final String label;
+
+    Result(String label) {
+      this.label = label;
+    }
+  }
+
+  public enum State {
+    HAVE("没问题"),
+    /** 每个厂商包都要做的那几样 */
+    ADAPT("要适配"),
+    /** 缺了的、多出来会坏事的都算，有办法试 */
+    FIX("要处理"),
+    CANNOT("现在补不了"),
+    UNSURE("不确定"),
+    INFO("说明");
+
+    public final String label;
+
+    State(String label) {
+      this.label = label;
+    }
+  }
+
+  public enum Group {
+    PACKAGE("这个包"),
+    /** 不要写成「能不能开机」：下面一排「没问题」会被当成回答 */
+    BOOT("开机时要用的"),
+    SCREEN("画面和系统库"),
+    MAKER("厂商接口"),
+    DEVICE("机型和硬件");
+
+    public final String label;
+
+    Group(String label) {
+      this.label = label;
+    }
+  }
+
+  public static final class Item {
+    /** 规则的编号，不会改，比如 sel.map */
+    public final String id;
+    public final Group group;
+    public final String title;
+    public final State state;
+    /** 一句说明 */
+    public final String text;
+    /** 依据：路径、名字、属性值 */
+    public final List<String> evidence;
+    /** 「不确定」是因为没读出来，不是查过了没找到 */
+    public final boolean unread;
+
+    Item(String id, Group group, String title, State state, String text, List<String> evidence) {
+      this(id, group, title, state, text, evidence, false);
+    }
+
+    Item(String id, Group group, String title, State state, String text, List<String> evidence, boolean unread) {
+      this.id = id;
+      this.group = group;
+      this.title = title;
+      this.state = state;
+      this.text = plain(text);
+      List<String> l = new ArrayList<>(evidence.size());
+      for (String s : evidence) l.add(plain(s));
+      this.evidence = Collections.unmodifiableList(l);
+      this.unread = unread;
+    }
+  }
+
+  public static final class Part {
+    public final String name;
+    public final long size;
+    /** ext4、erofs…… 不是装文件的分区是空的 */
+    public final String fs;
+    /** 开机用得着的（系统这一边）；不然就是芯片、内核、固件那边的，不用它 */
+    public final boolean used;
+    /** 认得这个名字。不认得又装着文件的，里面没有查 */
+    public final boolean known;
+
+    Part(String name, long size, String fs, boolean used, boolean known) {
+      this.known = known;
+      this.name = name;
+      this.size = size;
+      this.fs = fs;
+      this.used = used;
+    }
+  }
+
+  /** 有没读出来的地方时要带上的一句 */
+  public static final String NOT_MISSING = "没读出来不等于没有。";
+
+  /** 页面上必须一直看得到的几句 */
+  public static final String NOT_PROMISE = "这里只读了包，没有开过机。绿也不等于一定能开机。";
+  public static final String ONLY_CHECK = "现在只能检查，还不能导入厂商的包。";
+  public static final String DONT_FLASH = "不要把这个包刷进真手机：版本不对可能刷坏，资料也会丢。";
+  public static final String MAKER_DATA = "厂商的系统自带厂商的数据收集，装进虚拟机也会一起带进来。";
+  public static final List<String> NOTICES =
+      Collections.unmodifiableList(Arrays.asList(NOT_PROMISE, ONLY_CHECK, DONT_FLASH, MAKER_DATA));
+
+  public final Result result;
+  /** 一句结论 */
+  public final String headline;
+  /** 哪家的系统和版本，比如「ColorOS / OxygenOS / realme UI 14.0.0」；认不出是空的 */
+  public final String system;
+  /** 包是给哪个机型的；认不出是空的 */
+  public final String model;
+  /** 「安卓 14（API 34）」；认不出是「不确定」 */
+  public final String android;
+  public final int sdk;
+  /** 包的格式 */
+  public final String format;
+  /** 开机要用的分区解开后一共多大 */
+  public final long bytes;
+  public final List<Part> parts;
+  /** 按规则表的顺序 */
+  public final List<Item> items;
+  public final long tookMs;
+
+  RomReport(Result result, String headline, String system, String model, String android, int sdk, String format, long bytes, List<Part> parts,
+      List<Item> items, long tookMs) {
+    this.result = result;
+    this.headline = headline;
+    this.system = system;
+    this.model = model;
+    this.android = android;
+    this.sdk = sdk;
+    this.format = format;
+    this.bytes = bytes;
+    this.parts = Collections.unmodifiableList(parts);
+    this.items = Collections.unmodifiableList(items);
+    this.tookMs = tookMs;
+  }
+
+  public List<Item> of(Group g) {
+    List<Item> l = new ArrayList<>();
+    for (Item i : items) if (i.group == g) l.add(i);
+    return l;
+  }
+
+  public int count(State s) {
+    int n = 0;
+    for (Item i : items) if (i.state == s) n++;
+    return n;
+  }
+
+  /** 有没有哪一条是没读出来的 */
+  public boolean unread() {
+    for (Item i : items) if (i.unread) return true;
+    return false;
+  }
+
+  /**
+   * 包里来的名字、属性值，和带着它们的话，都要过这里：换行会在复制的文字里多出一行假结论，
+   * 控制方向的字符能把字倒过来显示。换行、控制字符、看不见的格式字符、落单的半个字都换成问号。
+   */
+  static String plain(String s) {
+    StringBuilder b = null;
+    for (int i = 0; i < s.length(); ) {
+      int c = s.codePointAt(i), n = Character.charCount(c), t = Character.getType(c);
+      if (t == Character.CONTROL || t == Character.FORMAT || t == Character.LINE_SEPARATOR || t == Character.PARAGRAPH_SEPARATOR
+          || t == Character.SURROGATE || t == Character.PRIVATE_USE || t == Character.UNASSIGNED) {
+        if (b == null) b = new StringBuilder(s);
+        for (int k = 0; k < n; k++) b.setCharAt(i + k, '?');
+      }
+      i += n;
+    }
+    return b == null ? s : b.toString();
+  }
+
+  static String size(long b) {
+    return b >= 1L << 30 ? String.format(Locale.ROOT, "%.1f GB", b / 1073741824.0) : String.format(Locale.ROOT, "%.0f MB", b / 1048576.0);
+  }
+
+  /** 每条依据最多写几个、整段最长多少字 */
+  private static final int EVIDENCE = 8, MAX = 6000;
+
+  /** 复制到聊天里的短文字：没有文件名，没有个人信息，只有包里的名字和属性值 */
+  public String toText() {
+    StringBuilder b = new StringBuilder("==ROM 检查==\n");
+    b.append("结果：").append(result.label).append("。").append(headline).append('\n');
+    b.append(NOT_PROMISE).append('\n');
+    if (unread()) b.append(NOT_MISSING).append('\n');
+    if (!system.isEmpty()) b.append("系统：").append(system).append('\n');
+    if (!model.isEmpty()) b.append("机型：").append(model).append('\n');
+    b.append("安卓：").append(android).append('\n');
+    b.append("格式：").append(format).append("，要用的分区解开后 ").append(size(bytes)).append('\n');
+    for (State s : new State[] {State.CANNOT, State.FIX, State.UNSURE, State.ADAPT, State.INFO}) {
+      if (count(s) == 0) continue;
+      b.append("— ").append(s.label).append(" ").append(count(s)).append(" 项\n");
+      for (Item i : items) {
+        if (i.state != s) continue;
+        b.append("[").append(i.id).append("] ").append(i.title).append("：").append(i.text).append('\n');
+        int n = Math.min(EVIDENCE, i.evidence.size());
+        for (int k = 0; k < n; k++) b.append("  · ").append(cut(i.evidence.get(k))).append('\n');
+        if (n < i.evidence.size()) b.append("  · 等 ").append(i.evidence.size()).append(" 个\n");
+      }
+    }
+    if (count(State.HAVE) > 0) {
+      b.append("— ").append(State.HAVE.label).append(" ").append(count(State.HAVE)).append(" 项：");
+      boolean first = true;
+      for (Item i : items) {
+        if (i.state != State.HAVE) continue;
+        b.append(first ? "" : "、").append(i.title);
+        first = false;
+      }
+      b.append('\n');
+    }
+    if (b.length() > MAX) {
+      b.setLength(MAX);
+      b.append("…（太长，后面的省略了）\n");
+    }
+    return b.toString();
+  }
+
+  private static String cut(String s) {
+    return s.length() <= 120 ? s : s.substring(0, 117) + "…";
+  }
+}

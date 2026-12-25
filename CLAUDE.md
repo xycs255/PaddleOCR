@@ -86,7 +86,11 @@
   - 过了测速（每项不慢于 10 %）才做设密码的界面。
   - `bench/native/vmxts.c` 是唯一的源，内核补丁里那份是抄的，要一起改；改了跑 `KSRC=<内核树> bash bench/uml/tests/ubdcrypt/check-ubdcrypt.sh`（约 16 分钟）。
   - 虚拟机里的 FLUSH 现在什么都不做：手机死机或断电时可能丢数据，和加密无关，真加密 /data 之前要先解决。
-- **厂商 ROM**（调研过，还没写代码）：要做「一批选定的、逐个适配」，不能说「任意 ROM」。第一步是不开机的「ROM 检查」；首选一加 12 的 ColorOS 14（配现在的安卓 14 vendor）；16、17 的厂商包要另配安卓 16 的模拟器 vendor。不绕过设备认证、账号锁、加密包，不分发厂商文件，提醒用户别把包刷进真手机。厂商 ROM 的虚拟机默认断网、单独一台。
+- **厂商 ROM**（v153 只有「ROM 检查」，还不能导入）：要做「一批选定的、逐个适配」，不能说「任意 ROM」。第一步是不开机的「ROM 检查」；首选一加 12 的 ColorOS 14（配现在的安卓 14 vendor）；16、17 的厂商包要另配安卓 16 的模拟器 vendor。不绕过设备认证、账号锁、加密包，不分发厂商文件，提醒用户别把包刷进真手机。厂商 ROM 的虚拟机默认断网、单独一台。
+  - 「ROM 检查」：核心在 `rom/`（不能用安卓的类，电脑上用 `bench/android/tools/romcheck.sh` 跑同一份），App 这边是 `RomScan` 和 `RomCheckScreen`。规则都在 `RomRules.TABLE`，认得的名字在 `RomKnow`。
+  - 系统这一边的内容从哪些目录来，只看 `RomRoots` 那一张单子（分区、里面套着的目录、fstab 里叠加和绑定的来源）；加新的检查也从它找，别自己拼路径。
+  - 没读出来的写「不确定」，不能当成没有；文字里不能保证能开机。改了规则要重跑对照：Android 14 原版和能开机的 GSI 不能变红。
+  - 还没查过真的厂商包。换了 vendor、改了内核的 BPF 或文件系统选项，`RomKnow`、`RomPolicy` 要一起改。
 - **新界面**（v149）没在真机试过。样稿数值都在 `ui/` 的 `Kit.kt`、`Components.kt`、`Theme.kt` 里，页面里不要再写颜色值、字号、圆角；琥珀色只表示「正在读、正在用」。没做的功能（Bootloader 等）不要放进界面。
   - 读文件、问系统的放 `rememberOff`；跟着引擎走的值用 `derivedStateOf`，算出来一样就不重画。
   - 首页小图（`PhoneStill`）借渲染器的显示窗口取一帧：`VmGfx.hasSurface()` 不算它，摘要的「画面窗口」也跳过它（`VmEngine.realWindows`）。改 `vmgfx.cpp` 里「显示窗口」那两行日志时这里要一起改。

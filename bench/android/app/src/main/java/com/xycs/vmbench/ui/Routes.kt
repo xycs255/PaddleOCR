@@ -37,6 +37,7 @@ fun RouteHost(r: Route) {
     Route.ImportGsi -> ImportGsiScreen()
     Route.DownloadSystem -> DownloadSystemScreen()
     is Route.SystemInfo -> SystemInfoScreen(r.id)
+    Route.RomCheck -> RomCheckScreen()
     Route.ImportBackup -> ImportBackupScreen()
     Route.Kernel -> KernelScreen()
     Route.Storage -> StorageScreen()

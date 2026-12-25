@@ -178,7 +178,9 @@ public class VmService extends Service {
         : e.downloading ? (e.canPause() ? "正在下载系统" : "正在" + e.dlWhat + "系统镜像") + pct(e.dlDone, e.dlTotal)
         : e.gsi.active ? "正在" + e.gsi.what + "「" + e.gsi.name() + "」" + pct(e.gsi.done, e.gsi.total)
         : e.importingSys ? "正在导入系统" + pct(e.sysDone, e.sysAll)
-        : e.job != null ? "正在" + e.job + pct(e.jobDone, e.jobAll) : "正在收尾";
+        : e.job != null ? "正在" + e.job + pct(e.jobDone, e.jobAll)
+        : e.rom.busy() ? (e.rom.phase == RomScan.Phase.COPY ? "正在复制要检查的文件" + pct(e.rom.done, e.rom.all) : "正在做 " + RomScan.TITLE + pct(e.rom.percent, 100))
+        : "正在收尾";
     Notification.Builder b = builder(x, CH_RUN)
         .setSmallIcon(R.drawable.ic_stat_vm)
         .setContentTitle(title)

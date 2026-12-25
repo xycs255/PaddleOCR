@@ -178,6 +178,8 @@ public final class VmEngine {
   private boolean gsiImport;
   /** 下载 GSI */
   public final GsiDownloads gsi;
+  /** 「ROM 检查」：只读一个文件，和虚拟机、后台活都不冲突，只和测速错开 */
+  public final RomScan rom;
   // 复制 / 修补等后台活：同时只有一件（runJob）。jobAll > 0 时有进度；jobCancel 由做事的代码在循环里看
   public volatile String job;
   public volatile long jobDone, jobAll;
@@ -478,6 +480,7 @@ public final class VmEngine {
     dlTotal = AndroidImage.ZIP_SIZE;
     if (dlDone > 0) dlError = DownloadRetry.PAUSED;  // 上次下到一半 App 没了：当成暂停，别一打开就自己用流量接着下
     gsi = new GsiDownloads(this);
+    rom = new RomScan(this);
     if (gone != null) {
       memHintKeep(gone);
       appGoneKeep(gone);
@@ -679,7 +682,7 @@ public final class VmEngine {
 
   /** 有活要在后台接着做：前台服务和通知看它（虚拟机开着、下载、导入系统、复制 / 备份……） */
   public boolean working() {
-    return running() || busy || downloading || importingSys || job != null || gsi.active;
+    return running() || busy || downloading || importingSys || job != null || gsi.active || rom.busy();
   }
 
   /**
@@ -1709,9 +1712,19 @@ public final class VmEngine {
 
   /** 直接在手机上跑的测速不能和后台活（别的测试、复制、快照）一起跑：抢 CPU 和存储，两边都不准。有就提示并返回 true */
   private boolean jobInTheWay() {
-    String j = job;
+    String j = job != null ? job : romInTheWay();
     if (j != null) toast(j + "，等它做完");
     return j != null;
+  }
+
+  /** 「ROM 检查」在跑时，测速的数字不准：正在做的那件；没在跑是 null */
+  private String romInTheWay() {
+    return rom.busy() ? "正在做 " + RomScan.TITLE : null;
+  }
+
+  /** 正在测速、测画面，或者做别的怕打扰的测试 */
+  boolean measuring() {
+    return perfBusy || benchBusy || m1Busy || gpuBusy || smoothBusy || checkBusy || cohostBusy || diskCheckBusy || gpuCheckBusy || perfPlanActive();
   }
 
   /** 后台活报进度；用户点了取消就抛 {@link GuestShell.Cancelled} */
@@ -4042,6 +4055,7 @@ public final class VmEngine {
     if (why != null) return why;
     if (importingSys) return "正在导入系统，等导入完";
     if (perfBusy || benchBusy || m1Busy || gpuBusy) return "别的测试还在跑，等它做完";
+    if (rom.busy()) return romInTheWay() + "，等它做完";
     if (Boolean.FALSE.equals(HostFacts.phantomLimitOff())) return "要先在系统「开发者选项」里停用子进程限制，不然测到一半会被系统杀掉";
     return null;
   }
@@ -5357,8 +5371,8 @@ public final class VmEngine {
       toast("等安卓启动完成再测");
       return false;
     }
-    if (perfBusy || ksuBusy || importing || sceneBusy || smoothBusy || checkBusy) {
-      toast("有别的操作在进行，等它结束");
+    if (perfBusy || ksuBusy || importing || sceneBusy || smoothBusy || checkBusy || rom.busy()) {
+      toast(rom.busy() ? romInTheWay() + "，等它做完" : "有别的操作在进行，等它结束");
       return false;
     }
     if (rebootReqAt != 0 && SystemClock.elapsedRealtime() - rebootReqAt < 90000) {  // 超过 90 秒还没重启就不拦了
@@ -5884,6 +5898,10 @@ public final class VmEngine {
     }
     if (smoothBusy) {
       toast("流畅度正在测，等它结束");
+      return;
+    }
+    if (rom.busy()) {
+      toast(romInTheWay() + "，等它做完");
       return;
     }
     if (perfBusy || ksuBusy || importing || sceneBusy || checkBusy) {
@@ -6490,6 +6508,7 @@ public final class VmEngine {
     if (GpuProbe.busy()) return gpuBusy ? "探路正在跑" : "上次探路卡住了，先重启 App 再测";
     if (gpuBusy) return "探路正在跑";
     if (job != null) return job + "，等它做完";
+    if (rom.busy()) return romInTheWay() + "，等它做完";
     if (m1Busy || benchBusy || perfBusy || ksuBusy || importing || importingSys || sceneBusy || smoothBusy || checkBusy) return "别的测试或安装还在跑，等它做完";
     return null;
   }

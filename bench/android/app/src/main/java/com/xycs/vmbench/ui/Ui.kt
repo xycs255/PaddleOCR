@@ -53,6 +53,8 @@ sealed interface Route {
   data object DownloadSystem : Route
   /** 清单里一份系统的说明，id 是 GsiCatalog 的 */
   data class SystemInfo(val id: String) : Route
+  /** 系统库、开发者选项 → ROM 检查：读一个厂商的包，不开机 */
+  data object RomCheck : Route
   data object ImportBackup : Route
   data object Kernel : Route
   data object Storage : Route

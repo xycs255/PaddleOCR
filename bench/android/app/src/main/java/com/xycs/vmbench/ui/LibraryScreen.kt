@@ -274,9 +274,16 @@ private fun ImportAndKernel() {
   Column {
     PillButton(importLabel(), ::importFile, Modifier.padding(horizontal = Dim.Edge).padding(top = 16.dp, bottom = 12.dp).fillMaxWidth(), PillKind.Secondary, Ic.Document)
     ListGroup {
+      ListRow(RomScan.TITLE, romSub(), icon = Ic.Help, chevron = true, onClick = { AppState.go(Route.RomCheck) })
       ListRow("内核", value = kernelShort() ?: "内置", icon = Ic.Chip, chevron = true, onClick = { AppState.go(Route.Kernel) }, divider = false)
     }
   }
+}
+
+/** 「ROM 检查」那一行下面的字；正在查时是进度 */
+internal fun romSub(): String {
+  val r = engine.rom
+  return if (!r.busy()) "看手机厂商的包缺什么，只读不开机" else if (r.phase == RomScan.Phase.CHECK) "正在查 ${r.percent}%" else "正在查…"
 }
 
 /** 「导入系统文件」；正在导入时是进度，点进去看 */
