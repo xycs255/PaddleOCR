@@ -259,11 +259,6 @@ private val KEYS = listOf(
   ScreenKey(Ic.Recents, "多任务", VmScreen.KEY_APPSELECT),
 )
 
-@Composable
-private fun KeyButton(k: ScreenKey, tint: Color) {
-  CircleIconButton(k.icon, k.desc, { VmScreen.pressKey(k.code) }, 44.dp, Color.Transparent, tint, iconSize = 20.dp)
-}
-
 /**
  * 画面页右边缘唯一常驻的东西：平时一个半透明小把手，点一下展开成竖条（收起 / 返回 / 主页 / 多任务 / 工具），4 秒没动自己收起。
  * 只在这个叶子里读 open，页面根不重组。
@@ -280,7 +275,7 @@ private fun EdgeRail(open: MutableState<Boolean>, onExit: () -> Unit, onTools: (
       contentAlignment = Alignment.CenterEnd,
     ) {
       Box(Modifier.padding(end = 3.dp).size(5.dp, 48.dp).clip(RoundedCornerShape(3.dp)).background(
-        if (ScreenRec.state == VmRecorder.IDLE) Color.White.copy(alpha = 0.55f) else p.danger,  // 录屏时小把手是红的
+        if (ScreenRec.state == VmRecorder.IDLE) Color.White.copy(alpha = 0.55f) else p.amber,  // 正在录屏
       ))
     }
     return
@@ -290,17 +285,17 @@ private fun EdgeRail(open: MutableState<Boolean>, onExit: () -> Unit, onTools: (
     open.value = false
   }
   Column(
-    modifier.padding(end = 8.dp).clip(RoundedCornerShape(26.dp)).background(p.card.copy(alpha = 0.92f)).border(1.dp, p.border, RoundedCornerShape(26.dp))
+    modifier.padding(end = 8.dp).clip(RoundedCornerShape(26.dp)).background(p.surface.copy(alpha = 0.92f)).border(1.dp, p.line, RoundedCornerShape(26.dp))
       .padding(vertical = 6.dp, horizontal = 4.dp),
     horizontalAlignment = Alignment.CenterHorizontally,
   ) {
-    CircleIconButton(Ic.Down, "收起", onExit, 44.dp, Color.Transparent, p.text, iconSize = 22.dp)
+    CircleIconButton(Ic.Down, "收起", onExit, 44.dp, tint = p.ink)
     for (k in KEYS) {
       CircleIconButton(k.icon, k.desc, {
         poke++
         VmScreen.pressKey(k.code)
-      }, 44.dp, Color.Transparent, p.text2, iconSize = 20.dp)
+      }, 44.dp, tint = p.ink)
     }
-    CircleIconButton(Ic.Grid, "工具", onTools, 44.dp, p.accentSoft, p.accentText, iconSize = 20.dp)
+    CircleIconButton(Ic.Grid, "工具", onTools, 44.dp, p.violetWash, p.violetText)
   }
 }

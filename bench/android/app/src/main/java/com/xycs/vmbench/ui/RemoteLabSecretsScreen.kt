@@ -27,7 +27,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -132,18 +131,16 @@ fun RemoteLabSecretsScreen() {
     item("token") {
       Column(Modifier.fillMaxWidth()) {
         SectionLabel("GitHub 令牌", LabLogic.tokenLine(info))
-        Box(Modifier.padding(horizontal = Dim.Gutter)) {
+        Box(Modifier.padding(horizontal = Dim.Edge)) {
           SecretField(input, { input = it }, "粘贴 github_pat_ 开头的令牌", enabled = !busy && !live)
         }
         Spacer(Modifier.height(10.dp))
-        Row(Modifier.padding(horizontal = Dim.Gutter), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(Modifier.padding(horizontal = Dim.Edge), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
           PillButton("粘贴", { paste() }, Modifier.weight(1f), PillKind.Secondary, enabled = !busy && !live)
-          PillButton("保存", { saveToken() }, Modifier.weight(1f), enabled = !busy && !live && input.isNotEmpty())
+          PillButton("保存", { saveToken() }, Modifier.weight(1f), enabled = !busy && !live && input.isNotEmpty(), height = Dim.Button)
         }
-        Spacer(Modifier.height(6.dp))
-        T(
+        FootNote(
           "只接受细粒度令牌，并且只授权给上一页填的那一个私有仓库（权限：Contents 读写）。保存后不会再显示，只留末 4 位。",
-          12, p.text3, lineHeight = 17, modifier = Modifier.padding(horizontal = Dim.TextGutter),
         )
         if (msg.isNotEmpty()) {
           Spacer(Modifier.height(10.dp))
@@ -160,30 +157,30 @@ fun RemoteLabSecretsScreen() {
         SectionLabel("签名密钥", LabLogic.keyLine(info))
         val k = shown
         if (k != null) {
-          AppCard(padding = androidx.compose.foundation.layout.PaddingValues(16.dp), borderColor = p.warnBorder) {
-            T("只显示这一次", 15, p.text, FontWeight.Bold)
+          AppCard {
+            Txt("只显示这一次", Ty.Note)
             Spacer(Modifier.height(4.dp))
-            T("先复制，填到云端环境的变量里（不要发到聊天里）。点「我已复制，关闭」后就再也看不到，只能重新生成（剪贴板里的这份也会同时清掉）。", 12, p.text2, lineHeight = 17)
+            Txt("先复制，填到云端环境的变量里（不要发到聊天里）。点「我已复制，关闭」后就再也看不到，只能重新生成（剪贴板里的这份也会同时清掉）。", Ty.Body, p.grey)
             Spacer(Modifier.height(10.dp))
             T(
               k, 14, p.consoleText, mono = true, lineHeight = 21,
-              modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.console).padding(12.dp),
+              modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(Dim.ROption)).background(p.console).padding(12.dp),
             )
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
               PillButton("复制", {
                 copySecret(app, k)
                 copied++
-              }, Modifier.weight(1f), PillKind.Tint, icon = Ic.Copy, height = 48.dp)
+              }, Modifier.weight(1f), PillKind.Secondary, icon = Ic.Copy)
               PillButton("我已复制，关闭", {
                 shown = null
                 clearOurClip(app)
-              }, Modifier.weight(1f), height = 48.dp)
+              }, Modifier.weight(1f), PillKind.Secondary)
             }
           }
           Spacer(Modifier.height(8.dp))
         }
-        Box(Modifier.padding(horizontal = Dim.Gutter)) {
+        Box(Modifier.padding(horizontal = Dim.Edge)) {
           PillButton(
             if (info.keySet) "重新生成密钥" else "生成密钥", {
               if (info.keySet) {
@@ -217,14 +214,13 @@ fun RemoteLabSecretsScreen() {
       }
     }
     item("howto") {
-      Column(Modifier.fillMaxWidth().padding(horizontal = Dim.TextGutter, vertical = 16.dp)) {
-        T("云端设置（3 步）", 13, p.text2, FontWeight.Medium)
-        Spacer(Modifier.height(6.dp))
-        T(
+      Column(Modifier.fillMaxWidth()) {
+        SectionLabel("云端设置（3 步）")
+        Txt(
           "1. 在 GitHub 上建一个私有仓库，名字和上一页填的一致。\n" +
             "2. 建一个只授权给这个仓库、权限是 Contents 读写的细粒度令牌，粘贴到上面保存。\n" +
             "3. 把上面生成的密钥填进云端环境变量 VMLAB_KEY（不要发到聊天里）。",
-          12, p.text3, lineHeight = 18,
+          Ty.Body, p.grey, Modifier.padding(horizontal = Dim.Edge),
         )
       }
     }

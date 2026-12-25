@@ -4,141 +4,121 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
-// 设置（样稿 S23）：四个底部导航页之一。外观（深色模式、主题色）、通用开关、准备情况、存储入口、更多（使用说明 / 开发者选项 / 关于）。
-// 开关都存在 prefs 里（和旧页面同名同默认值）；存储总量在后台线程算。
+// 设置（样稿 FSettings，底部导航的一页）：外观、虚拟手机开着时、存储、开发者选项、关于。声音、音量键、语言、电量在「更多」里。
+// 开关都存在 prefs 里；存储总量、子进程限制在后台读。
 
 @Composable
 fun AppSettingsScreen() {
   AppPage(header = { TopHeader("设置") }, reserveNav = true) {
     item("look") {
       Column {
-        SectionLabel("外观")
-        AppearanceCard()
+        SectionTitle("外观", top = 0.dp)
+        Appearance()
       }
     }
-    item("general") {
+    item("on") {
       Column {
-        SectionLabel("通用")
-        GeneralGroup()
+        SectionLabel("虚拟手机开着时")
+        WhileOn()
       }
     }
-    item("ready") {
-      Column {
-        SectionLabel("准备情况")
-        LiveTick { ReadyGroup() }
-        LiveTick { StorageLink() }
-      }
-    }
-    item("more") {
-      Column {
-        SectionLabel("更多")
-        MoreGroup()
-      }
-    }
+    item("rest") { Rest() }
   }
 }
-
-private fun lead(icon: ImageVector): @Composable () -> Unit = { AppIcon(icon, null, LocalPal.current.text2, 20.dp) }
 
 // ---------------- 外观 ----------------
 
 @Composable
-private fun AppearanceCard() {
-  val p = LocalPal.current
-  val line = p.divider
-  AppCard(radius = Dim.R28, padding = PaddingValues(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 8.dp)) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-      AppIcon(Ic.Moon, null, p.text2, 20.dp)
-      Spacer(Modifier.width(14.dp))
-      T("深色模式", 15, p.text, FontWeight.SemiBold)
-    }
-    Spacer(Modifier.size(12.dp))
-    // 0 跟随系统 / 1 浅色 / 2 深色：AppState 里改完立刻换主题，并存进 prefs
-    SegTabs(listOf("跟随系统", "浅色", "深色"), AppState.theme, { AppState.setTheme(it) })
-    Spacer(Modifier.size(16.dp))
-    Row(
-      Modifier.fillMaxWidth().heightIn(min = 60.dp)
-        .drawBehind { drawLine(line, Offset(0f, 0.5f), Offset(size.width, 0.5f), 1.dp.toPx()) },
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      AppIcon(Ic.Palette, null, p.text2, 20.dp)
-      Spacer(Modifier.width(14.dp))
-      T("主题色", 15, p.text, FontWeight.SemiBold)
-      Spacer(Modifier.weight(1f))
-      ACCENTS.forEachIndexed { i, a -> Swatch(Color(a.swatch), a.name, i == AccentState.index) { AccentState.set(i) } }
-    }
+private fun Appearance() {
+  Column(Modifier.padding(horizontal = Dim.Edge)) {
+    // 0 跟随手机 / 1 浅色 / 2 深色：AppState 里改完立刻换主题，并存进 prefs
+    SegTabs(listOf("跟随手机", "浅色", "深色"), AppState.theme, { AppState.setTheme(it) }, modifier = Modifier.padding(top = 4.dp, bottom = 4.dp))
+  }
+  ListGroup {
+    if (bigText()) {
+      ListRow("主题色", icon = Ic.Theme, divider = false)
+      Swatches(Modifier.padding(start = Dim.IconRow + 8.dp))
+    } else ListRow("主题色", icon = Ic.Theme, divider = false, trailing = { Swatches(Modifier.offset(x = 6.dp)) })
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun Swatches(modifier: Modifier = Modifier) {
+  FlowRow(modifier.selectableGroup()) {
+    ACCENTS.forEachIndexed { i, a -> Swatch(Color(a.swatch), a.name, i == AccentState.index) { AccentState.set(i) } }
   }
 }
 
 /** 主题色色块：点了立刻换；选中的外面一圈环 */
 @Composable
 private fun Swatch(color: Color, name: String, selected: Boolean, onClick: () -> Unit) {
-  val p = LocalPal.current
+  val src = remember { MutableInteractionSource() }
   Box(
-    Modifier.size(44.dp, 44.dp).tap(onClick, true, Role.RadioButton).semantics {
-      contentDescription = name
-      this.selected = selected
-    },
+    Modifier.size(48.dp, 44.dp).feel(src, ring = 22.dp).selectable(selected, src, null, true, Role.RadioButton, onClick).semantics { contentDescription = name },
     contentAlignment = Alignment.Center,
   ) {
     Box(
-      Modifier.size(34.dp).then(if (selected) Modifier.border(2.dp, p.text, CircleShape) else Modifier),
+      Modifier.size(36.dp).then(if (selected) Modifier.border(2.dp, LocalPal.current.ink, CircleShape) else Modifier),
       contentAlignment = Alignment.Center,
-    ) { Box(Modifier.size(24.dp).clip(CircleShape).background(color)) }
+    ) { Box(Modifier.size(26.dp).clip(CircleShape).background(color)) }
   }
 }
 
-// ---------------- 通用 ----------------
+// ---------------- 虚拟手机开着时 ----------------
 
 @Composable
-private fun GeneralGroup() {
+private fun WhileOn() {
   ListGroup {
-    PrefToggle("keepOn", true, "运行时屏幕常亮", "虚拟手机开着时手机不自动锁屏", Ic.Sun)
-    PrefToggle("fgService", true, "后台常驻通知", "切到别的 App 时系统不容易把虚拟机杀掉", Ic.Pulse) {
+    PrefToggle("keepOn", true, "屏幕常亮", null, Ic.Sun)
+    PrefToggle("fgService", true, "留在后台", "切走以后不容易被关掉", Ic.KeepAlive) {
       if (it) AppState.host.requestNotifications()
       VmService.update(store.ctx)
     }
-    PrefToggle("notifyBoot", true, "开机完成时通知我", null, Ic.Bell) {
+    ChildLimitRow()
+    PrefToggle("notifyBoot", true, "开机好了通知我", null, Ic.Bell) {
       if (it) AppState.host.requestNotifications()
     }
-    PrefToggle("sound", true, "声音", "从手机放出来，还不能录音；下次开机生效", Ic.Music)
-    PrefToggle("volKeys", true, "音量键给虚拟机", "只在虚拟机画面里和开机过程中有效，别的页面照常调手机音量。开机时连按三下音量下 = KernelSU 安全模式", Ic.Speaker)
-    PrefToggle(GuestDefaults.PREF_LOCALE, true, "语言和时区跟随手机", "下次开机生效。在虚拟机里自己改过的不动", Ic.Globe)
-    PrefToggle(GuestDefaults.PREF_BATTERY, true, "电量跟随手机", "关掉后虚拟机当作没有电池", Ic.Bolt, divider = false) { engine.phone.batterySwitched() }
+    ListRow("更多", value = "声音、音量键、电量", icon = Ic.Settings, chevron = true, divider = false, onClick = { AppState.go(Route.MoreSettings) })
   }
 }
 
-/** 一行存在 prefs 里的开关（键名和默认值跟旧页面一样）；onSet 在存好以后调 */
+/** 停用子进程限制：在手机的开发者选项里做，这里只看得到做了没有。从那边回来会跟着变 */
+@Composable
+private fun ChildLimitRow() {
+  val off = rememberOff<String?>(null, AppState.tick) { when (phantomLimitOff()) { true -> "已停用"; false -> NOT_OFF; null -> "读不到" } }
+  val open = { AppState.host.openDevSettings() }
+  if (off == NOT_OFF) ListRow("停用子进程限制", "不然可能在后台被关掉", icon = Ic.ShieldCheck, trailing = { PillButton("去设置", open, kind = PillKind.Outline) })
+  else ListRow("停用子进程限制", "不然可能在后台被关掉", value = off, icon = Ic.ShieldCheck, chevron = true, onClick = open)
+}
+
+private const val NOT_OFF = "没停用"
+
+/** 一行存在 prefs 里的开关；onSet 在存好以后调 */
 @Composable
 private fun PrefToggle(
   key: String, def: Boolean, title: String, sub: String?, icon: ImageVector, divider: Boolean = true, onSet: (Boolean) -> Unit = {},
@@ -151,57 +131,20 @@ private fun PrefToggle(
   }, leading = icon, divider = divider)
 }
 
-// ---------------- 准备情况 ----------------
+// ---------------- 存储、开发者选项、关于 ----------------
 
 @Composable
-private fun ReadyGroup() {
-  val p = LocalPal.current
-  val ph = phantomLimitOff()
-  ListGroup {
-    ListRow(
-      "系统镜像", leading = lead(Ic.Database),
-      trailing = {
-        when {
-          store.image.ready() -> StatusDot("已下载", p.success)
-          engine.downloading -> StatusDot("下载中", p.warn)
-          else -> StatusDot("没下载", p.warn)
-        }
-      },
-    )
-    ListRow(
-      "子进程限制",
-      when (ph) {
-        true -> "系统的「幻影进程」限制会杀掉虚拟机"
-        false -> "要处理：系统的「幻影进程」限制会杀掉虚拟机"
-        null -> "读不到这项设置：系统的「幻影进程」限制会杀掉虚拟机"
-      },
-      leading = lead(Ic.Terminal), divider = false,
-      trailing = {
-        if (ph == true) StatusDot("已停用", p.success)
-        else ChipButton("去打开", { AppState.host.openDevSettings() }, p.accentText, p.accentSoft)
-      },
-    )
-  }
-}
-
-@Composable
-private fun StatusDot(text: String, color: Color) {
-  Row(verticalAlignment = Alignment.CenterVertically) {
-    Box(Modifier.size(7.dp).clip(CircleShape).background(color))
-    Spacer(Modifier.width(6.dp))
-    T(text, 13, color, maxLines = 1)
-  }
-}
-
-/** 一行「存储 · 已用 8.6 GB」，点进存储页。总量要走一遍文件，放后台算 */
-@Composable
-private fun StorageLink() {
-  val used by produceState<Long?>(null, engine.downloading) { value = withContext(Dispatchers.IO) { storageTotal() } }
-  ListGroup(Modifier.padding(top = 12.dp), Dim.R24) {
-    ListRow(
-      "存储", leading = lead(Ic.Disk), value = used?.let { "已用 " + VmStore.sizeText(it) } ?: "—",
-      chevron = true, onClick = { AppState.go(Route.Storage) }, divider = false, minHeight = 60.dp,
-    )
+private fun Rest() {
+  AppState.tick
+  // 总量要走一遍文件；下载、开关机前后才变
+  val used = rememberOff<String?>(null, engine.downloading, engine.importingSys, engine.running()) { "已用 " + VmStore.sizeText(storageTotal()) }
+  Column {
+    Box(Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp, bottom = 4.dp).fillMaxWidth().height(1.dp).background(LocalPal.current.line))
+    ListGroup {
+      ListRow("存储", value = used, icon = Ic.Disk, chevron = true, onClick = { AppState.go(Route.Storage) })
+      ListRow("开发者选项", icon = Ic.Code, chevron = true, onClick = { AppState.go(Route.Developer) })
+      ListRow("关于", value = "使用说明、版本", icon = Ic.Info, chevron = true, divider = false, onClick = { AppState.go(Route.About) })
+    }
   }
 }
 
@@ -220,22 +163,39 @@ private fun storageTotal(): Long {
 // ---------------- 更多 ----------------
 
 @Composable
-private fun MoreGroup() {
-  ListGroup {
-    ListRow("使用说明", leading = lead(Ic.Book), chevron = true, onClick = { AppState.go(Route.Help) })
-    ListRow(
-      "开发者选项", "同址测试、渲染方式、附加内核参数", leading = lead(Ic.Code), chevron = true, minHeight = 64.dp,
-      onClick = { AppState.go(Route.Developer) },
-    )
-    ListRow(
-      "关于", "版本 ${engine.version()} · 开源", leading = lead(Ic.Info), chevron = true, minHeight = 64.dp, divider = false,
-      onClick = {
-        AppState.alert(
-          "虚拟安卓",
-          "版本 ${engine.version()}\n\n在手机里用用户态 Linux 内核跑一台 Android 14（Google 官方镜像），" +
-            "画面走 gfxstream，用手机 GPU。内核、KernelSU 补丁和这个 App 都是开源的。\n\n${engine.deviceLine()}",
+fun MoreSettingsScreen() {
+  AppPage(header = { BackHeader("更多", sub = "虚拟手机开着时") }) {
+    item("list") {
+      ListGroup {
+        PrefToggle("sound", true, "声音", "从手机放出来，还不能录音。下次开机生效", Ic.Speaker)
+        PrefToggle("volKeys", true, "音量键给虚拟手机", "只在它的画面里和开机过程中有效，别的页面照常调手机音量。开机时连按三下音量下是 KernelSU 安全模式", Ic.VolumeUp)
+        PrefToggle(GuestDefaults.PREF_LOCALE, true, "语言和时区跟随手机", "下次开机生效。在虚拟手机里自己改过的不动", Ic.Globe)
+        PrefToggle(GuestDefaults.PREF_BATTERY, true, "电量跟随手机", "关掉后虚拟手机当作没有电池", Ic.Bolt, divider = false) { engine.phone.batterySwitched() }
+      }
+    }
+  }
+}
+
+// ---------------- 关于 ----------------
+
+@Composable
+fun AboutScreen() {
+  AppPage(header = { BackHeader("关于") }) {
+    item("list") {
+      val version = rememberOff("") { engine.version() }
+      val phone = rememberOff("") { engine.deviceLine() }
+      Column {
+        ListGroup {
+          ListRow("使用说明", icon = Ic.Help, chevron = true, onClick = { AppState.go(Route.Help) })
+          ListRow("版本", value = version, icon = Ic.Info)
+          ListRow("这部手机", phone, icon = Ic.Phone, divider = false)
+        }
+        SectionLabel("它是什么")
+        Txt(
+          "在手机里用用户态 Linux 内核跑一台完整的安卓，画面走 gfxstream，用手机的 GPU 画。内核、KernelSU 补丁和这个 App 都是开源的。",
+          Ty.Body, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge),
         )
-      },
-    )
+      }
+    }
   }
 }
