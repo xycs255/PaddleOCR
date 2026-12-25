@@ -214,7 +214,10 @@ public final class RomScan {
     InputStream in = source;
     new Thread(() -> {  // 会问到提供文件的那个 App
       shut(in);
-      if (s != null) s.cancel();
+      try {
+        if (s != null) s.cancel();
+      } catch (RuntimeException ignored) {  // 那个 App 出的错，不能把我们和虚拟机带崩
+      }
     }, "rom-cancel").start();
     RomCheck c = check;
     if (c != null) c.cancel();
@@ -227,7 +230,7 @@ public final class RomScan {
     source = null;
     try {
       in.close();
-    } catch (IOException ignored) {
+    } catch (IOException | RuntimeException ignored) {
     }
   }
 
@@ -255,7 +258,7 @@ public final class RomScan {
       }
       try {
         ((InputStream) v).close();
-      } catch (IOException ignored) {
+      } catch (IOException | RuntimeException ignored) {
       }
     }, "rom-ask").start();
     synchronized (lock) {

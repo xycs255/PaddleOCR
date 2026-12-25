@@ -86,6 +86,7 @@
   - 过了测速（每项不慢于 10 %）才做设密码的界面。
   - `bench/native/vmxts.c` 是唯一的源，内核补丁里那份是抄的，要一起改；改了跑 `KSRC=<内核树> bash bench/uml/tests/ubdcrypt/check-ubdcrypt.sh`（约 16 分钟）。
   - 虚拟机里的 FLUSH 现在什么都不做：手机死机或断电时可能丢数据，和加密无关，真加密 /data 之前要先解决。
+- **测试进程偶尔退出，原因没找到**（2026-12-25，十几遍完整测试出过一次）：`MemGiveTest.aKnockDuringBootWaits` 平时 0.03 秒，那次卡了 114 秒，随后进程以退出码 10 结束。10 是 `CrashLog` 在电脑上接到没人接的异常时用的，现在会把原因打印出来。发布前要看 Gradle 的返回值和测试总数，不能只看「失败 0 项」。
 - **厂商 ROM**（v153 只有「ROM 检查」，还不能导入）：要做「一批选定的、逐个适配」，不能说「任意 ROM」。第一步是不开机的「ROM 检查」；首选一加 12 的 ColorOS 14（配现在的安卓 14 vendor）；16、17 的厂商包要另配安卓 16 的模拟器 vendor。不绕过设备认证、账号锁、加密包，不分发厂商文件，提醒用户别把包刷进真手机。厂商 ROM 的虚拟机默认断网、单独一台。
   - 「ROM 检查」：核心在 `rom/`（不能用安卓的类，电脑上用 `bench/android/tools/romcheck.sh` 跑同一份），App 这边是 `RomScan` 和 `RomCheckScreen`。规则都在 `RomRules.TABLE`，认得的名字在 `RomKnow`。
   - 系统这一边的内容从哪些目录来，只看 `RomRoots` 那一张单子（分区、里面套着的目录、fstab 里叠加和绑定的来源）；加新的检查也从它找，别自己拼路径。

@@ -45,7 +45,10 @@ final class CrashLog {
       } catch (Throwable ignored) {
       }
       if (prev != null) prev.uncaughtException(t, e);
-      else System.exit(10);
+      else {  // 只有电脑上的单元测试会走到这里：不写出来，就只剩一句「退出码 10」
+        e.printStackTrace(new java.io.PrintStream(new FileOutputStream(java.io.FileDescriptor.err), true));
+        System.exit(10);
+      }
     });
   }
 

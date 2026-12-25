@@ -352,6 +352,54 @@ public class RomScanTest {
     assertEquals(0, temps());
   }
 
+  /** 取消、关流时那个 App 抛异常：没人接的话我们会闪退，开着的虚拟机也没了 */
+  @Test
+  public void providerErrorsOnCancelDoNotCrashUs() throws Exception {
+    java.util.List<Throwable> died = new java.util.concurrent.CopyOnWriteArrayList<>();
+    Thread.UncaughtExceptionHandler was = Thread.getDefaultUncaughtExceptionHandler();
+    Thread.setDefaultUncaughtExceptionHandler((t, x) -> died.add(x));
+    try {
+      java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1), cancelled = new java.util.concurrent.CountDownLatch(1);
+      java.util.concurrent.atomic.AtomicBoolean reading = new java.util.concurrent.atomic.AtomicBoolean();
+      s.files = new Fake() {
+        @Override
+        public InputStream stream(Uri u, CancellationSignal c) {
+          c.setOnCancelListener(() -> {
+            cancelled.countDown();
+            throw new IllegalStateException("cancel");
+          });
+          return new InputStream() {
+            @Override public int read() throws IOException {
+              reading.set(true);
+              try {
+                closed.await();
+              } catch (InterruptedException ignored) {
+              }
+              throw new IOException("closed");
+            }
+            @Override public int read(byte[] b, int o, int n) throws IOException { return read(); }
+            @Override public void close() {
+              closed.countDown();
+              throw new IllegalStateException("close");
+            }
+          };
+        }
+      };
+      s.start(uri);
+      finish();
+      s.copyFirst();
+      until(reading::get);
+      s.cancel();
+      finish();
+      assertEquals("已取消", s.error);
+      assertTrue("关流出错也要告诉那个 App", cancelled.await(10, java.util.concurrent.TimeUnit.SECONDS));
+      Thread.sleep(200);
+      assertTrue(died.toString(), died.isEmpty());
+    } finally {
+      Thread.setDefaultUncaughtExceptionHandler(was);
+    }
+  }
+
   /** 提供文件的 App 在下载，也不理会取消：不等它了，晚打开的流要关掉 */
   @Test
   public void cancelDoesNotWaitForTheProvider() throws Exception {
