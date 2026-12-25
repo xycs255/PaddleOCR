@@ -142,8 +142,7 @@ private fun FailedStart(c: VmConfig, f: FailFacts, fact: State<VmFact>) {
     JobCard(Modifier.padding(top = 12.dp))
     Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 16.dp)) {
       when {
-        waitingToStart(c) -> PillButton("换到这台", {}, wide, busy = "正在换…")
-        other != null -> PillButton("换到这台", { startVm(c) }, wide, desc = "关掉${other.name}，换到${c.name}")
+        other != null || waitingToStart(c) -> SwitchHereButton(c.name, other?.name.orEmpty(), waitingToStart(c), wide) { startVm(c) }
         else -> PillButton(if (f.change) "换个方式再开" else "再开一次", { startVm(c) }, wide, enabled = why == null)
       }
       if (why != null) Txt(why, Ty.Small, p.grey, Modifier.padding(top = 8.dp))

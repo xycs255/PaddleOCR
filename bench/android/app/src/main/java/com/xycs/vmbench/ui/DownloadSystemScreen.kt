@@ -273,7 +273,7 @@ private fun InfoHead(c: GsiCatalog, x: GsiCatalog.Entry) {
       LinkButton("去看看", { AppState.go(Route.SystemInfo(it.id)) }, arrow = true, pad = 0.dp, modifier = Modifier.padding(start = Dim.IconRow + Dim.IconGap))
     }
     if (!stock && !x.image()) Consequence(
-      "还要下载 Android 14 原版", "开机要用它里面的底层文件，新建虚拟手机时会一起下载（${AndroidImage.ZIP_SIZE / 1000000} MB）。", icon = Ic.Info,
+      "还要下载 Android 14 原版", "开机要用它里面的底层文件，新建虚拟手机时会一起下载（${VmStore.sizeText(AndroidImage.ZIP_SIZE)}）。", icon = Ic.Info,
       modifier = Modifier.padding(top = 16.dp),
     )
   }

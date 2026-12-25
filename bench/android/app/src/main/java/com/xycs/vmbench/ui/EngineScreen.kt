@@ -28,21 +28,18 @@ fun EngineScreen(c: VmConfig) {
 /** 两张运行方式卡（全局设置；新建的「更多设置」里 c = null）+ 「这次开机用的和选的不一样」提示 + 子进程限制提示 */
 @Composable
 internal fun RunModeCards(c: VmConfig?) {
-  val p = LocalPal.current
   AppState.tick  // 叶子自己读 tick：选了别的模式 / 开机状态变了都重画这一块
   val mode = engine.runMode()
   Column {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
       ChoiceCard(
         "快速模式", "系统调用不再绕道，App 打开更快", mode == 1, { setRunModeUi(1) }, icon = Ic.Bolt, badge = "Beta",
         content = {
-          Txt(RunMode.DESC[1], Ty.Small, p.grey, Modifier.padding(top = 10.dp))
           Callout("虚拟机里的恶意 App 理论上能改内核内存", Tone.Warn, Ic.Warn, CalloutStyle.Strip, modifier = Modifier.padding(top = 12.dp))
         },
       )
       ChoiceCard(
         "安全模式", "功能一样，慢一些，隔离更好", mode == 0, { setRunModeUi(0) }, icon = Ic.ShieldCheck,
-        content = { Txt(RunMode.DESC[0], Ty.Small, p.grey, Modifier.padding(top = 10.dp)) },
       )
       // 开着的这次和现在选的不一样：选的下次开机才生效
       if (engine.runModeStale()) {

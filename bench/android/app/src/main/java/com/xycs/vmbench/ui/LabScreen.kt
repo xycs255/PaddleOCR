@@ -337,67 +337,13 @@ private fun BetaCard() {
 
 // ---------------- 开发者 ----------------
 
+/** 单项测试都在开发者选项的「测试」里，这里只留和上面的结果有关的那个 */
 @Composable
 private fun DevCard() {
   AppState.tick
-  val e = engine
-  val booted = e.booted()
   ListGroup {
-    ListRow(
-      "机制测试", "手机和虚拟机内核的系统调用、缺页、进程切换", icon = Ic.Gauge, chevron = true,
-      onClick = { AppState.go(Route.Bench) },
-    )
-    ListRow(
-      "网络诊断", "开机后看虚拟机的网卡和联网检测，结果在日志里", icon = Ic.Globe, chevron = true,
-      enabled = booted && !e.sceneBusy,
-      onClick = {
-        e.netDiagnose()
-        e.current?.let { AppState.go(Route.Log(it.id)) }
-      },
-    )
-    ListRow(
-      "两种模式对比", if (e.perfBusy) "测着…" else e.compareSubtitle(), icon = Ic.Gauge, chevron = true,
-      enabled = booted && !e.perfBusy,
-      onClick = {
-        AppState.confirm(
-          "对比两种模式？",
-          "先测一次现在的模式，再重启进另一个模式测一次，约 5 分钟，期间别操作（虚拟机里的应用会被关掉，文件不动）。" +
-            "测完运行模式选项还原成你原来选的，下次开机生效。",
-          "开始",
-        ) { e.perfBoth() }
-      },
-    )
-    ListRow(
-      "Settings 复现并抓崩溃",
-      if (e.sceneBusy) "抓着…通常 1 到 3 分钟，别操作虚拟机" else "开 Settings 和时钟、抓崩溃堆栈，结果在诊断摘要最前面",
-      icon = Ic.Info, chevron = true,
-      enabled = booted && !e.sceneBusy && !e.perfBusy,
-      onClick = { if (e.sceneRun()) e.current?.let { AppState.go(Route.Log(it.id)) } },
-    )
-    ListRow(
-      "同址模式 M1", if (e.m1Busy) "测着…" else "入口往返耗时（不用开虚拟机）", icon = Ic.Chip, chevron = true,
-      enabled = !e.m1Busy && !e.gpuBusy, onClick = { e.m1Run() },
-    )
-    ListRow(
-      "同址模式 C0", "四个未知数的探路测试", icon = Ic.Chip, chevron = true,
-      enabled = !e.m1Busy && !e.gpuBusy, onClick = { e.c0Run() },
-    )
-    ListRow(
-      "GPU 直通 G0B", if (e.gpuBusy) (when (e.gpuRunKind) { 3 -> "QTI 单项在跑（通常 30 到 60 秒）…"; 2 -> "G0C 在跑（约 1 到 3 分钟）…"; 1 -> "测着…约 1 到 2 分钟"; else -> "G0 探路在跑（约 20 秒）…" }) else "真实 GL / Vulkan 的 ioctl 追踪和出图环路，会弹全屏测试画面，结果进诊断摘要",
-      icon = Ic.Chip, chevron = true, enabled = e.gpuBlocked() == null, onClick = { confirmGpuG0b() },
-    )
-    ListRow(
-      "GPU 直通 G0C", if (e.gpuBusy && e.gpuRunKind == 2) "G0C 在跑（约 1 到 3 分钟）…" else if (e.gpuBusy) "别的 GPU 探路在跑…" else "五项测量：库 ABI、Vulkan 能力、每帧调用数、显存对象、句柄改写，约 1 到 3 分钟，结果进诊断摘要",
-      icon = Ic.Chip, chevron = true, enabled = e.gpuBlocked() == null, onClick = { confirmGpuG0c() },
-    )
-    ListRow(
-      "QTI 句柄单项测试", if (e.gpuBusy && e.gpuRunKind == 3) "QTI 单项在跑（通常 30 到 60 秒）…" else if (e.gpuBusy) "别的 GPU 探路在跑…" else "只测句柄这一项，和 G0C 里的第 5 项是同一份代码，通常 30 到 60 秒",
-      icon = Ic.Chip, chevron = true, enabled = e.gpuBlocked() == null, onClick = { confirmGpuQti() },
-    )
-    ListRow(
-      "更多开发者选项", "同址测试、渲染方式、附加内核参数", icon = Ic.Code, chevron = true,
-      divider = false, onClick = { AppState.go(Route.Developer) },
-    )
+    CompareRow()
+    ListRow("开发者选项", "机制测试、网络诊断、渲染方式、内核参数", icon = Ic.Code, chevron = true, divider = false, onClick = { AppState.go(Route.Developer) })
   }
 }
 

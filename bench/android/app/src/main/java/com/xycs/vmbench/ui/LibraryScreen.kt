@@ -248,7 +248,7 @@ private fun CanDownload(d: LibData) {
   Column {
     // 链接高 44，标题行 32：上下各多出 6
     SectionTitle("可以下载", top = 14.dp, trailing = { LinkButton("全部", { AppState.go(Route.DownloadSystem) }, arrow = true, pad = 0.dp) })
-    if (stock) SystemRow("14", "Android 14 原版", "官方 · ${AndroidImage.ZIP_SIZE / 1000000} MB · 推荐", "能开机", LocalPal.current.green, d.more.isNotEmpty()) { downloadImageConfirm() }
+    if (stock) SystemRow("14", "Android 14 原版", "官方 · ${VmStore.sizeText(AndroidImage.ZIP_SIZE)} · 推荐", "能开机", LocalPal.current.green, d.more.isNotEmpty()) { downloadImageConfirm() }
     d.more.forEachIndexed { i, x ->
       SystemRow(x.version, x.title, x.sub, bootLabel(x.boot), bootColor(x.boot), i < d.more.lastIndex) { AppState.go(Route.SystemInfo(x.id)) }
     }
@@ -257,9 +257,9 @@ private fun CanDownload(d: LibData) {
 
 /** 第一次下载 Android 14 原版 */
 private fun downloadImageConfirm() {
-  val mb = AndroidImage.ZIP_SIZE / 1000000
+  val size = VmStore.sizeText(AndroidImage.ZIP_SIZE)
   AppState.confirm(
-    "下载 Android 14 原版？", "要下 $mb MB，断了会接着下。" + if (onWifi()) "" else "没连 Wi‑Fi，会用流量。", "下载",
+    "下载 Android 14 原版？", "要下 $size，断了会接着下。" + if (onWifi()) "" else "没连 Wi‑Fi，会用流量。", "下载",
   ) { engine.install() }
 }
 
@@ -364,7 +364,7 @@ internal fun redownloadImageConfirm(bytes: Long) {
     AppState.host.toast("新的已经下好了，虚拟机关机后自动换上")
     return
   }
-  val mb = AndroidImage.ZIP_SIZE / 1000000
+  val size = VmStore.sizeText(AndroidImage.ZIP_SIZE)
   val go = {
     // 上次断网 / 暂停留下的不清掉，准备页不会自己开始下
     engine.dlError = null
@@ -377,7 +377,7 @@ internal fun redownloadImageConfirm(bytes: Long) {
   when {
     short == null -> AppState.confirm(
       "重新下载系统镜像？",
-      "要下 $mb MB，下载期间手机上会多占约 ${VmStore.sizeText(VmEngine.imageNeed(have))}。现在的镜像照常能用，新的全下好才换上" +
+      "要下 $size，下载期间手机上会多占约 ${VmStore.sizeText(VmEngine.imageNeed(have))}。现在的镜像照常能用，新的全下好才换上" +
         (if (engine.running()) "（虚拟机开着，等它关机再换）" else "") + "。虚拟手机里的应用和文件不动。",
       "重新下载", onYes = go,
     )

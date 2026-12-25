@@ -114,7 +114,7 @@ private fun Preparation(f: Prep) {
         valueColor = if (f.enough) p.green else p.red, minHeight = 60.dp,
       )
       if (!f.image) ListRow(
-        "下载 ${AndroidImage.ZIP_SIZE / 1000000} MB", "Android 14 原版", if (f.wifi) "Wi‑Fi 已连接" else "没有 Wi‑Fi", icon = Ic.Wifi,
+        "下载 ${VmStore.sizeText(AndroidImage.ZIP_SIZE)}", "Android 14 原版", if (f.wifi) "Wi‑Fi 已连接" else "没有 Wi‑Fi", icon = Ic.Wifi,
         valueColor = if (f.wifi) p.green else p.red, minHeight = 60.dp,
       )
       val off = f.phantomOff == true

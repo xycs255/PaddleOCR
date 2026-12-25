@@ -409,9 +409,9 @@ class LibraryShotTest {
     open(image = false)
     wifi(false)
     AppState.reset(Route.Library)
-    has(page(), "还没有装好的系统", "官方 · 705 MB · 推荐")
+    has(page(), "还没有装好的系统", "官方 · 672 MB · 推荐")
     tap("Android 14 原版")
-    has(AppState.dialog!!.message!!, "705 MB", "流量")
+    has(AppState.dialog!!.message!!, "672 MB", "流量")
     assertFalse(engine.downloading)
     AppState.dialog = null
     engine.downloading = true
@@ -519,7 +519,7 @@ class LibraryShotTest {
     open(image = false)
     AppState.reset(Route.Welcome)
     var t = page()
-    has(t, "手机里再开一台手机，\n这台你说了算", "留出约 4 GB", "你的手机还剩 57.0 GB", "够用", "下载 705 MB", "Wi‑Fi 已连接", "停用子进程限制", "我有备份", "自己选系统和设置", "建第一台虚拟手机")
+    has(t, "手机里再开一台手机，\n这台你说了算", "留出约 4 GB", "你的手机还剩 57.0 GB", "够用", "下载 672 MB", "Wi‑Fi 已连接", "停用子进程限制", "我有备份", "自己选系统和设置", "建第一台虚拟手机")
     not(t, "Bootloader", "厂商")
     wifi(false)
     has(page(), "没有 Wi‑Fi")

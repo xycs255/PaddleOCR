@@ -212,11 +212,7 @@ private fun TestSection() {
       enabled = e.booted() && !e.perfBusy, chevron = true, onClick = { e.perfRun() })
     ListRow("M0 基准（仅手机）", if (e.perfBusy) "测着…" else "不用开虚拟机，先量手机基线（虚拟机要先关机）", icon = Ic.Gauge,
       enabled = !e.perfBusy, chevron = true, onClick = { e.perfHostRun() })
-    ListRow("两种模式对比", if (e.perfBusy) "测着…" else e.compareSubtitle(), icon = Ic.Gauge,
-      enabled = e.booted() && !e.perfBusy, chevron = true, onClick = {
-        AppState.confirm("对比两种模式？", "先测一次现在的模式，再重启进另一个模式测一次，约 5 分钟，期间别操作（虚拟机里的应用会被关掉，/data 不动）。" +
-          "测完运行模式选项还原成你原来选的，下次开机生效。", "开始") { e.perfBoth() }
-      })
+    CompareRow()
     ListRow("网络诊断", "开机后看虚拟机的网卡和联网检测", icon = Ic.Globe,
       enabled = e.booted() && !e.sceneBusy, chevron = true, onClick = {
         e.netDiagnose()
@@ -252,8 +248,19 @@ private fun TestSection() {
   }
 }
 
-/** G0B 的确认框（开发者选项和实验室页共用）：写明做什么、不做什么、要多久、会弹全屏画面 */
-internal fun confirmGpuG0b() {
+/** 快速、安全各测一遍（实验室页也有） */
+@Composable
+internal fun CompareRow() {
+  AppState.tick
+  val e = engine
+  ListRow("两种模式对比", if (e.perfBusy) "测着…" else e.compareSubtitle(), icon = Ic.Gauge, enabled = e.booted() && !e.perfBusy, chevron = true, onClick = {
+    AppState.confirm("对比两种模式？", "先测一次现在的模式，再重启进另一个模式测一次，约 5 分钟，期间别操作（虚拟机里的应用会被关掉，文件不动）。" +
+      "测完运行模式选项还原成你原来选的，下次开机生效。", "开始") { e.perfBoth() }
+  })
+}
+
+/** G0B 的确认框：写明做什么、不做什么、要多久、会弹全屏画面 */
+private fun confirmGpuG0b() {
   val e = engine
   val ramp = e.gpuRamp
   AppState.confirm("运行 GPU 直通 G0B？",
@@ -265,8 +272,8 @@ internal fun confirmGpuG0b() {
       "\n结果存在 logs/gpu-probe-*.txt 和 logs/gpu-trace-*.txt，并出现在诊断摘要里。", "开始") { e.gpuProbeRun(true) }
 }
 
-/** G0C 的确认框（开发者选项和实验室页共用）：写明做什么、不做什么、要多久、会不会弹窗、改坏句柄的试验会让独立进程崩溃 */
-internal fun confirmGpuG0c() {
+/** G0C 的确认框：写明做什么、不做什么、要多久、会不会弹窗、改坏句柄的试验会让独立进程崩溃 */
+private fun confirmGpuG0c() {
   val e = engine
   AppState.confirm("运行 GPU 直通 G0C 测量？",
     "约 1 到 3 分钟。请保持屏幕亮着、App 留在前台：切走会中止，后面几项就不测了。不开虚拟机、不装任何东西、不联网，数据不会离开手机。" +
@@ -280,8 +287,8 @@ internal fun confirmGpuG0c() {
       "\n\n结果存在 App 私有目录 logs/gpu-g0c-*.txt，并出现在诊断摘要里。", "开始") { e.gpuProbeRunC() }
 }
 
-/** QTI 句柄单项测试的确认框（开发者选项和实验室页共用）：同一份代码，只是不跑 G0C 的另外四项 */
-internal fun confirmGpuQti() {
+/** QTI 句柄单项测试的确认框：同一份代码，只是不跑 G0C 的另外四项 */
+private fun confirmGpuQti() {
   val e = engine
   AppState.confirm("运行 QTI 句柄单项测试？",
     "只测 G0C 里的第 5 项「句柄测试」，和完整 G0C 用的是同一份代码，所以结果可以直接对比；省掉另外四项（库 ABI、Vulkan 能力、每帧调用数、显存对象），通常 30 到 60 秒。" +

@@ -60,6 +60,7 @@ class PagesShotTest {
     set("smoothLabel", null)
     set("shuttingDown", false)
     set("vm", null)
+    set("console", null)
     engine.current = null
     engine.level = 0
     AppState.dialog = null
@@ -176,7 +177,11 @@ class PagesShotTest {
     has("发到虚拟机", "从虚拟机取回", "装应用", "先开机", "剪贴板同步")
     run(4)
     go("$tag-logs-booting", Route.Detail(c.id), Route.Log(c.id))
+    tap("全部")  // 停在哪个标签是记着的，上一遍停在「历史」
+    set("console", java.io.OutputStreamWriter(java.io.ByteArrayOutputStream()))
     shot("$tag-logs-screen", 844)
+    has("控制台", "logcat -d", "执行命令")
+    set("console", null)
     tap("开机步骤")
     shot("$tag-logs-steps")
     File(c.logs().apply { mkdirs() }, "digest-20261225-093000.txt").writeText("==开机==\n编的摘要\n")

@@ -42,7 +42,7 @@ private val ROOT_HELP = listOf(
 private fun loadFacts(): NewFacts {
   val vms = store.list()
   fun used(key: String) = vms.filter { it.system == key }.map { it.name }.let { if (it.isEmpty()) "" else " · " + usedBy(it) }
-  val stock = SystemPick(VmConfig.STOCK, "Android 14 原版", "推荐 · " + (if (store.image.ready()) "已下载" else "要下载 ${AndroidImage.ZIP_SIZE / 1000000} MB") + used(VmConfig.STOCK))
+  val stock = SystemPick(VmConfig.STOCK, "Android 14 原版", "推荐 · " + (if (store.image.ready()) "已下载" else "要下载 ${VmStore.sizeText(AndroidImage.ZIP_SIZE)}") + used(VmConfig.STOCK))
   val gsis = store.gsis().map { SystemPick(VmConfig.gsi(it.id()), it.title(), "已下载" + used(VmConfig.gsi(it.id()))) }
   return NewFacts(
     listOf(stock) + gsis,

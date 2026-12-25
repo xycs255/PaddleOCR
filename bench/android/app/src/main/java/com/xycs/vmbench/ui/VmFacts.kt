@@ -147,7 +147,7 @@ fun relTime(ms: Long): String {
   }
 }
 
-/** 大小拆成数字和单位，数字用等宽字、单位用小字：("2.4","GB") / ("705","MB") */
+/** 大小拆成数字和单位，数字用等宽字、单位用小字：("2.4","GB") / ("672","MB") */
 fun sizeParts(bytes: Long): Pair<String, String> = when {
   bytes >= 1L shl 30 -> String.format(Locale.ROOT, "%.1f", bytes / 1073741824.0) to "GB"
   bytes >= 1L shl 20 -> String.format(Locale.ROOT, "%d", bytes shr 20) to "MB"

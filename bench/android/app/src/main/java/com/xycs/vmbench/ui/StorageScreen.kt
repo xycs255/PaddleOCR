@@ -197,7 +197,7 @@ private fun Rest(d: StoreData?, changed: () -> Unit) {
         },
       )
       ListRow(
-        "重新下载 Android 14 原版", "下好才换掉现在的，要下 ${AndroidImage.ZIP_SIZE / 1000000} MB；应用和文件不动",
+        "重新下载 Android 14 原版", "下好才换掉现在的，要下 ${VmStore.sizeText(AndroidImage.ZIP_SIZE)}；应用和文件不动",
         icon = Ic.Download, chevron = true, onClick = { redownloadImageConfirm(d?.imageBytes ?: 0L) }, divider = false,
       )
     }

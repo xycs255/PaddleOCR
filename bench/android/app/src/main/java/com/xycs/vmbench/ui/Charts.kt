@@ -118,9 +118,9 @@ fun SegmentBar(
 
 enum class StepState { Done, Current, Pending }
 
-/** 步骤圆点：完成 = 绿底对勾，进行中 = 橙环（会呼吸）+ 数字，还没到 = 灰环 + 数字 */
+/** 步骤圆点：完成 = 绿底对勾，进行中 = 紫底数字，还没到 = 灰环 + 数字 */
 @Composable
-fun StepNode(state: StepState, number: Int, size: Dp = 22.dp, pulse: Boolean = true) {
+fun StepNode(state: StepState, number: Int, size: Dp = 22.dp) {
   val p = LocalPal.current
   Box(
     Modifier.size(size).clip(CircleShape).then(

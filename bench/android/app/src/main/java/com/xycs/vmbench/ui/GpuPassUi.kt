@@ -29,7 +29,7 @@ internal fun GpuModeCards(c: VmConfig) {
   val why = rememberOff<String?>(null, c.id, AppState.tick) { e.gpuBlockedWhy(c) }
   // 打开前要拿来提醒的：最近一次测试
   val last by produceState<GpuCheck.Report?>(null, c.id, e.gpuCheckBusy, e.gpuCheckSeq) { value = withContext(UiIo.dispatcher) { VmEngine.gpuCheckReport(c) } }
-  Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+  Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
     ChoiceCard(
       "兼容", "画面转给手机的 GPU 来画（gfxstream）。最稳，默认用它", !on, { if (on) e.setGpuMode(c, GpuPass.STD) }, icon = Ic.Screen,
       badge = if (running && !now) "正在用" else null,

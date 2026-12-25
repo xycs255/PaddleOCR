@@ -315,7 +315,7 @@ private fun HomeNotices() {
     if (e.downloading || e.dlDone > 0 || (creating && !f.createReady)) HomeDownload(creating, f.imageReady)
     else if (!f.imageReady && f.needImage) {
       Callout(
-        "还没下载系统镜像（Android 14，${AndroidImage.ZIP_SIZE / 1000000} MB），下载完才能开机", Tone.Neutral, Ic.Download, CalloutStyle.Box,
+        "还没下载系统镜像（Android 14，${VmStore.sizeText(AndroidImage.ZIP_SIZE)}），下载完才能开机", Tone.Neutral, Ic.Download, CalloutStyle.Box,
         action = "下载" to { e.install() }, modifier = gap,
       )
     }
