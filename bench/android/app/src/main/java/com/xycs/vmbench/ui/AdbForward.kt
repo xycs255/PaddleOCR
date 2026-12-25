@@ -36,10 +36,10 @@ fun AdbForwardRows(c: VmConfig, onChange: (Boolean) -> Unit) {
           "只开在手机自己的 $ADDR 上，同一个 Wi-Fi 的别的设备连不进来。用完建议关掉。", "打开", danger = true,
       ) { onChange(true) }
     },
-    enabled = c.net, divider = false,
+    enabled = c.net, leading = Ic.Plug, divider = false,
   )
   if (c.adbForward && c.net) Column(
-    Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
+    Modifier.fillMaxWidth().padding(start = 38.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
   ) {
     T("在手机的 Termux 里连（先 pkg install android-tools）：", 12, p.text2, lineHeight = 18)
     CopyLine("adb connect $ADDR")

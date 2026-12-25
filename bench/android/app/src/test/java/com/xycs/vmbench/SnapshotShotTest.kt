@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Looper
 import android.view.View
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -96,8 +97,7 @@ class SnapshotShotTest {
     snapRev++
     shot("2-list", 2673, Route.Detail(c.id), Route.Snapshots(c.id))
     SnapshotStore.list(c).first { it.name == "刚装好" }.let { restoreSnapshot(c, it) }
-    val msg = AppState.dialog!!.message!!
-    assertTrue(msg, msg.contains("刚装好"))
+    assertEquals("恢复到「刚装好」？", AppState.dialog!!.title)
     AppState.dialog = null
     val go = CountDownLatch(1)
     engine.runJob("拍快照", true, {

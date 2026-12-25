@@ -3,56 +3,45 @@ package com.xycs.vmbench
 import android.content.ContentValues
 import android.os.Build
 import android.provider.MediaStore
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import java.io.File
 import java.util.Locale
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-// 这台的 Root（S15，KernelSU）：状态、操作、更多修补方式。
-// 超级用户列表 / 模块列表 / KPM 引擎读不到（要进虚拟机里才有），所以只写去哪看，不编数据。
-// 旧页面（KsuPage）的每个动作都还在：主操作区 + 「更多修补方式」折叠组 + 顶栏「更多操作」。
+// 这台的 Root（KernelSU，样子按 v147 样稿的组件）：现在怎么样、装上 / 打开管理器、修补和还原、别的办法。
+// 哪些应用能用 Root、装了哪些模块，引擎读不到（要进虚拟机里才有），所以只写去哪看，不编数据。
 
 /** 后台读出来的 init_boot 事实：改过没有（哪一家）、两家的修补文件带没带 */
-private class RootFacts(val ready: Boolean, val patched: String?, val canPatch: List<Boolean>)
+private data class RootFacts(val ready: Boolean, val patched: String?, val canPatch: List<Boolean>)
 
 @Composable
 fun RootScreen(c: VmConfig) {
   var fam by remember { mutableIntStateOf(if (c.root == VmConfig.ROOT_NOVA) 1 else 0) }
-  var more by remember { mutableStateOf(false) }
   // 这些变了就重新读 init_boot（修补 / 还原做完、开机、关机）：只在值变了才让读它的地方重画
   val busyKey by remember(c.id) {
     derivedStateOf { AppState.tick; "${engine.job}|${engine.ksuBusy}|${engine.isRunning(c)}|${engine.booted()}" }
   }
-  val running by remember(c.id) { derivedStateOf { AppState.tick; engine.isRunning(c) } }
   // 读 init_boot（要解开 ramdisk）放后台，不卡界面
   val facts by produceState(RootFacts(false, null, emptyList()), c.id, busyKey) {
     value = RootFacts(false, null, emptyList())  // 先清掉旧结果，免得修补 / 还原刚做完时还显示上一个状态
-    value = withContext(Dispatchers.IO) {
+    value = withContext(UiIo.dispatcher) {
       val patched = try {
         BootLoader.patchedFamily(c.dir)
       } catch (e: Throwable) {  // 读不了就当原版
@@ -61,97 +50,54 @@ fun RootScreen(c: VmConfig) {
       RootFacts(true, patched, VmEngine.KSU_FAMILIES.map { BootLoader.canPatch(store.ctx, it[0]) })
     }
   }
-  AppPage(header = {
-    BackHeader(c.name, trailing = {
-      CircleIconButton(Ic.MoreV, "更多操作", {
-        AppState.choose("更多操作", listOf("导入管理器 APK", "导出 init_boot"), -1) { i ->
-          if (i == 0) importApk() else exportInitBoot(c)
-        }
-      })
-    })
-  }) {
-    item("tabs") { VmTabs(c, VmTab.Root) }
-    item("status") { StatusCard(c, facts) }
+  AppPage(header = { BackHeader("Root", sub = "用 KernelSU，装在 init_boot 里", who = c.name) }) {
+    item("status") { RootStatus(c, facts) }
+    item("job") { JobCard(Modifier.padding(top = 12.dp)) }
     item("manager") { ManagerHint(c, fam) }
-
-    // 超级用户 / 模块 / KPM 在虚拟机里才有，这里读不到：只说清楚去哪看
-    item("inside") {
-      SectionLabel("超级用户和模块")
-      ListGroup {
-        ListRow(
-          "在虚拟机里的管理器里看和改", "哪些 App 能用 root、装了哪些模块，这里读不到。模块改了要重启虚拟机才生效",
-          leading = { IconTile(Ic.ShieldCheck, Tone.Neutral, 38.dp, 12.dp) }, minHeight = 64.dp, divider = false,
-        )
-      }
-    }
-
-    item("ops-label") { SectionLabel("操作") }
-    item("ops") { OpsGroup(c, fam, facts, { fam = it }, more) { more = it } }
-
-    item("safe") {
-      Callout(
-        "模块装坏了开不了机？用 KernelSU 安全模式开一次：所有模块停用，修好后到管理器里逐个重新打开。KernelSU 本身和 root 照常可用",
-        Tone.Warn, Ic.Info, CalloutStyle.NoteCard, highlight = "KernelSU 安全模式",
-        action = if (facts.patched != null) (if (running) "重启进安全模式" else "安全模式开机") to { safeBootVm(c) } else null,
-        modifier = Modifier.padding(top = 12.dp),
-      )
-    }
-    item("tip") { TipText(c) }
+    item("main") { RootMain(c, fam, facts) }
+    item("ops") { RootRows(c, fam, facts) { fam = it } }
+    item("more") { RootMore(c) }
+    item("tip") { RootTips(c) }
   }
 }
 
-/** 状态卡：盾牌 + KernelSU + 状态字；下面三块信息（家族 / 内核 / 管理器）。自己读 tick */
+/** 现在怎么样：状态字 + 一句话，下面是读得到的几样。自己读 tick */
 @Composable
-private fun StatusCard(c: VmConfig, f: RootFacts) {
+private fun RootStatus(c: VmConfig, f: RootFacts) {
   val p = LocalPal.current
   AppState.tick
   val e = engine
   val running = e.isRunning(c)
   val booted = running && e.booted()
   val loaded = e.ksuLoaded
-  val mgr = e.ksuManager
   val patched = f.patched
-  val (word, tone, sub) = when {
-    booted && e.ksuSafeActive() -> Triple("安全模式", Tone.Warn, "这次开机停用了所有模块，以后开机也停着，要用哪个到管理器里重新打开。root 照常可用")
-    booted && loaded == true -> Triple("工作中", Tone.Success, "开机就是 root")
-    booted && loaded == false && e.ksuLeftOut(c) -> Triple("这次没带", Tone.Warn, "自动恢复：原来的方式开不到桌面，这次没带 KernelSU。init_boot 没动")
-    booted && loaded == false -> Triple("未生效", Tone.Warn, "开机后没找到 KernelSU：init_boot 里没有它，或者它没加载成。装好管理器后可点下方提示里的按钮刷入")
-    booted -> Triple("检测中", Tone.Neutral, "等虚拟机里的检测结果……")
-    !f.ready -> Triple("检测中", Tone.Neutral, "正在看 init_boot……")
-    patched != null && e.ksuLeftOut(c) -> Triple("已安装", Tone.Warn, if (running) "自动恢复：这次开机没带它" else "自动恢复：原来的方式开不到桌面，下次开机不带它")
-    patched != null -> Triple("已安装", Tone.Success, "开机就加载 ${VmStore.rootName(patched)}")
-    else -> Triple("未安装", Tone.Neutral, "init_boot 是原版，不加载 KernelSU")
+  val (word, good, sub) = when {
+    booted && e.ksuSafeActive() -> Triple("安全模式", false, "这次开机停用了所有模块，以后开机也停着，要用哪个到管理器里重新打开。Root 照常可用")
+    booted && loaded == true -> Triple("工作中", true, "开机就是 root")
+    booted && loaded == false && e.ksuLeftOut(c) -> Triple("这次没带", false, "自动恢复：原来的方式开不到桌面，这次没带 KernelSU。init_boot 没动")
+    booted && loaded == false -> Triple("未生效", false, "开机后没找到 KernelSU：init_boot 里没有它，或者它没加载成")
+    booted -> Triple("检测中", false, "等虚拟机里的检测结果……")
+    !f.ready -> Triple("检测中", false, "正在看 init_boot……")
+    patched != null && e.ksuLeftOut(c) -> Triple("已安装", false, if (running) "自动恢复：这次开机没带它" else "自动恢复：原来的方式开不到桌面，下次开机不带它")
+    patched != null -> Triple("已安装", true, "开机就加载 ${VmStore.rootName(patched)}")
+    else -> Triple("没装", false, "init_boot 是原版，不加载 KernelSU")
   }
-  AppCard(modifier = Modifier.padding(top = 10.dp), radius = Dim.R32, padding = PaddingValues(20.dp)) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-      IconTile(if (tone == Tone.Success) Ic.ShieldCheck else Ic.Shield, tone, 56.dp, 18.dp)
-      Spacer(Modifier.width(16.dp))
+  val manager = if (!booted) "开机后才能查" else if (e.ksuManager != null) "已装" else "没装"
+  val kernel = kernelShort() ?: "—"
+  Column {
+    Row(Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(Dim.IconGap)) {
+      AppIcon(if (good) Ic.ShieldCheck else Ic.Key, null, if (good) p.green else p.ink, 28.dp, Modifier.padding(top = 4.dp))
       Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-          T("KernelSU", 20, p.text, FontWeight.Bold, ls = -0.2f, lineHeight = 26)
-          Spacer(Modifier.width(8.dp))
-          T(word, 20, tone.fg(p), FontWeight.Bold, ls = -0.2f, lineHeight = 26, maxLines = 1)
-        }
-        T(sub, 12, p.text2, lineHeight = 17)
+        Txt(word, Ty.PhoneName, if (good) p.green else p.ink, Modifier.semantics { heading(); liveRegion = LiveRegionMode.Polite })
+        Txt(sub, Ty.Body, p.grey)
       }
     }
-    Spacer(Modifier.height(16.dp))
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-      InfoChip("家族", if (patched != null) VmStore.rootName(patched) else "—", Modifier.weight(1.4f))
-      InfoChip("内核", kernelShort() ?: "—", Modifier.weight(1.3f), mono = true, weight = FontWeight.Medium)
+    ListGroup(Modifier.padding(top = 8.dp)) {
+      ListRow("init_boot", value = if (patched != null) "已修补，${VmStore.rootName(patched)}" else if (f.ready) "原版" else "—", icon = Ic.Chip)
       // 管理器是不是装在虚拟机里：只有开机后能查
-      when {
-        !booted -> InfoChip("管理器", "—", Modifier.weight(0.8f), color = p.text3)
-        mgr != null -> InfoChip("管理器", "已装", Modifier.weight(0.8f), color = p.success)
-        else -> InfoChip("管理器", "没装", Modifier.weight(0.8f), color = p.text2)
-      }
+      ListRow("管理器", value = manager, icon = Ic.Apk)
+      ListRow("内核", "kernelsu.ko 随 App 带着，和这个内核配套编译", value = kernel, icon = Ic.Terminal, divider = false)
     }
-    T(
-      if (patched != null) "init_boot：已修补（${VmStore.rootName(patched)}）· kernelsu.ko 随 App 带着，和这个内核配套编译"
-      else if (f.ready) "init_boot：原版 · kernelsu.ko 随 App 带着，和这个内核配套编译"
-      else "kernelsu.ko 随 App 带着，和这个内核配套编译",
-      12, p.text3, lineHeight = 17, modifier = Modifier.padding(top = 12.dp),
-    )
   }
 }
 
@@ -170,147 +116,135 @@ private fun ManagerHint(c: VmConfig, fam: Int) {
   if (e.ksuLeftOut(c)) {  // 不是没装好：去重刷 init_boot 只会又开不了机
     val running = e.isRunning(c)
     if (running && !e.booted()) return
-    val again = e.recoveryWay(c) != null  // 开着时点过「按原来的方式再试」的，就等重启了
+    val again = rememberOff(true, c.id, AppState.tick) { e.recoveryWay(c) != null }  // 开着时点过「按原来的方式再试」的，就等重启了
     Callout(
       if (!again) "自动恢复：这次没带 KernelSU，下次开机按原来的方式带上"
-      else (if (running) "自动恢复：原来的方式开不到桌面，这次没带 KernelSU。" else "自动恢复：原来的方式开不到桌面，下次开机不带 KernelSU。") + "不用重刷 init_boot。模块装坏了的，用下面的安全模式开一次",
-      Tone.Warn, Ic.Info, CalloutStyle.Box, action = if (again) recoveryRetry(c) else null, modifier = Modifier.padding(top = 10.dp),
+      else (if (running) "自动恢复：原来的方式开不到桌面，这次没带 KernelSU。" else "自动恢复：原来的方式开不到桌面，下次开机不带 KernelSU。") + "不用重刷 init_boot。模块装坏了的，用下面的「停用模块再开」",
+      Tone.Neutral, Ic.Info, CalloutStyle.Box, action = if (again) recoveryRetry(c) else null, modifier = Modifier.padding(top = 12.dp),
     )
     return
   }
   if (!(e.isRunning(c) && e.booted())) return
   if (e.ksuLoaded == true && e.ksuManager == null)
     Callout(
-      "虚拟机里还没装管理器 App：先在手机上下载管理器 APK，再用「装 APK」装进去",
-      Tone.Warn, Ic.Info, CalloutStyle.Box, action = "装 APK" to { importApk() }, modifier = Modifier.padding(top = 10.dp),
+      "虚拟机里还没装管理器：先在你的手机上下载管理器的 APK，再用「装应用」装进去",
+      Tone.Neutral, Ic.Info, CalloutStyle.Box, action = "装应用" to { importApk() }, modifier = Modifier.padding(top = 12.dp),
     )
   else if (e.ksuLoaded == false && e.ksuManager != null) {
     val mgr = e.ksuManager ?: ""
     val det = VmEngine.KSU_FAMILIES.indexOfFirst { f -> f[2].split(" ").contains(mgr) }
     val use = if (det >= 0) det else fam
     val who = if (det >= 0) "检测到装的是 ${VmEngine.KSU_FAMILIES[det][1]} 的管理器" else "没认出装的是哪家的管理器，按这里选的家族（${VmEngine.KSU_FAMILIES[fam][1]}）"
-    Callout(
-      "管理器已装（$who），但 KernelSU 还没生效。点右边的按钮：用 App 自带的 ${VmEngine.KSU_FAMILIES[use][1]} kernelsu.ko 修补并刷入 init_boot，然后重启虚拟机。"
-        + "管理器里自己的「安装 → 直接安装」也可以试，但没验证过",
-      Tone.Accent, Ic.Info, CalloutStyle.Box, action = "用管理器修补并刷入" to { e.ksuOneClick(use) }, modifier = Modifier.padding(top = 10.dp),
-    )
+    val free = !e.ksuBusy
+    AppCard(Modifier.padding(top = 12.dp)) {
+      Txt("管理器装了，KernelSU 还没生效", Ty.Note)
+      Txt(
+        "$who。用 App 自带的 ${VmEngine.KSU_FAMILIES[use][1]} kernelsu.ko 修补并刷入 init_boot，然后重启虚拟机。管理器里自己的「安装 → 直接安装」也可以试，但没验证过。",
+        Ty.Body, LocalPal.current.grey, Modifier.padding(top = 4.dp, bottom = 12.dp),
+      )
+      PillButton("用管理器修补并刷入", { e.ksuOneClick(use) }, Modifier.fillMaxWidth(), PillKind.Secondary, enabled = free)
+    }
   }
 }
 
+/** 主按钮：开着装了管理器的 = 打开管理器；关着没装的 = 装上 Root。别的时候没有 */
 @Composable
-private fun InfoChip(label: String, value: String, modifier: Modifier, color: Color = LocalPal.current.text, mono: Boolean = false, weight: FontWeight = FontWeight.SemiBold) {
-  val p = LocalPal.current
-  Column(
-    modifier.clip(RoundedCornerShape(Dim.R16)).background(p.card2).padding(horizontal = 12.dp, vertical = 10.dp),
-    verticalArrangement = Arrangement.spacedBy(2.dp),
-  ) {
-    T(label, 11, p.text2, maxLines = 1)
-    T(value, 13, color, weight, mono = mono, maxLines = 1)
-  }
-}
-
-/** 页脚小字：什么时候能改、模块设置存在哪（旧页面的说明） */
-@Composable
-private fun TipText(c: VmConfig) {
-  val p = LocalPal.current
+private fun RootMain(c: VmConfig, fam: Int, f: RootFacts) {
   AppState.tick
-  val running = engine.isRunning(c)
-  T(
-    if (running) "开着时修补要在虚拟机里用管理器做；一键修补、还原、导入要先关机（关机时 App 自己改 init_boot，不用进虚拟机）。"
-    else "KernelSU 的模块、超级用户设置存在这台的 /data 里。",
-    12, p.text3, lineHeight = 18, modifier = Modifier.padding(horizontal = Dim.TextGutter, vertical = 12.dp),
-  )
+  val e = engine
+  val running = e.isRunning(c)
+  val m = Modifier.fillMaxWidth().padding(horizontal = Dim.Edge).padding(top = 16.dp)
+  when {
+    running && e.booted() && e.ksuManager != null -> PillButton("打开管理器", { e.openManager(); AppState.go(Route.Screen(c.id)) }, m)
+    !running && f.ready && f.patched == null && f.canPatch.getOrElse(fam) { false } -> Column {
+      PillButton("装上 Root", { e.ksuPatch(c, VmEngine.KSU_FAMILIES[fam][0]) { AppState.refresh() } }, m, enabled = e.job == null)
+      Txt("把${VmEngine.KSU_FAMILIES[fam][1]} 修补进 init_boot，下次开机加载。随时能还原。", Ty.Small, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp))
+    }
+  }
 }
 
 /**
- * 操作区：打开管理器 / 家族 / 修补 / 导出 / 还原；下面折叠一组「更多修补方式」。
- * 开关逻辑照旧页面：关机时 App 自己改 init_boot（ksuPatch / ksuRestoreStock / 导入）；开机后用虚拟机里的管理器（ksuOneClick 等）。
+ * 常用的几样：家族、修补、停用模块再开、导出、还原。
+ * 关机时 App 自己改 init_boot（ksuPatch / ksuRestoreStock / 导入）；开机后用虚拟机里的管理器（ksuOneClick 等）。
  */
 @Composable
-private fun OpsGroup(c: VmConfig, fam: Int, f: RootFacts, onFam: (Int) -> Unit, more: Boolean, onMore: (Boolean) -> Unit) {
-  val p = LocalPal.current
+private fun RootRows(c: VmConfig, fam: Int, f: RootFacts, onFam: (Int) -> Unit) {
   AppState.tick
   val e = engine
   val running = e.isRunning(c)
   val booted = running && e.booted()
   val patched = f.patched
   val fams = VmEngine.KSU_FAMILIES
-  val famKey = fams[fam][0]
-  val famName = fams[fam][1]
-  val canOpen = booted && e.ksuManager != null
   val idle = e.job == null
-  ListGroup {
-    PillButton(
-      "打开管理器", { e.openManager(); AppState.go(Route.Screen(c.id)) },
-      Modifier.padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 6.dp).fillMaxWidth(),
-      icon = Ic.ExternalLink, enabled = canOpen,
-    )
-    if (!canOpen) T(
-      if (!booted) "开机完成后才能打开管理器" else "虚拟机里还没装管理器：用下面「更多修补方式」里的「导入管理器 APK」装",
-      12, p.text3, lineHeight = 17, modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 8.dp),
-    )
-
+  val free = !e.ksuBusy
+  ListGroup(Modifier.padding(top = 12.dp)) {
     ListRow(
-      "家族", "修补时用哪一家的 kernelsu.ko；管理器要配同一家的", value = famName, chevron = true,
+      "家族", "管理器要配同一家的", value = fams[fam][1], icon = Ic.Layers, chevron = true,
       onClick = { AppState.choose("家族", fams.map { it[1] }, fam) { onFam(it) } },
     )
-
-    // 修补：关机 = App 自己修补；开机后 = 用虚拟机里管理器自带的 ksud 修补并刷入（然后重启）
     if (booted) ListRow(
-      "用管理器修补并刷入", "虚拟机里的 $famName 管理器自带的 ksud 修补，然后重启",
-      enabled = !e.ksuBusy, onClick = { e.ksuOneClick(fam) },
-    ) else ListRow(
-      "修补 init_boot",
-      if (running) null else "把 $famName 装进 init_boot，下次开机加载",
-      value = if (running) "开机完成后" else null,
-      enabled = !running && f.canPatch.getOrElse(fam) { false } && idle,
-      onClick = { e.ksuPatch(c, famKey) { AppState.refresh() } },
+      "修补并刷入，然后重启", "用虚拟机里${fams[fam][1]} 管理器自带的 ksud", icon = Ic.Bolt, chevron = true, enabled = free, onClick = { e.ksuOneClick(fam) },
+    ) else if (running || patched != null || !f.ready || !f.canPatch.getOrElse(fam) { false }) ListRow(  // 不然就是上面的「装上 Root」
+      if (patched != null) "重新修补 init_boot" else "修补 init_boot", if (running) null else "把${fams[fam][1]} 装进 init_boot，下次开机加载",
+      value = if (running) "开机完成后" else null, icon = Ic.Bolt, chevron = true, enabled = !running && f.canPatch.getOrElse(fam) { false } && idle,
+      onClick = { e.ksuPatch(c, fams[fam][0]) { AppState.refresh() } },
     )
-
-    ListRow(
-      "导出 init_boot", "存到手机的 Download",
-      trailing = { AppIcon(Ic.Download, null, p.text2, 18.dp) }, onClick = { exportInitBoot(c) },
+    if (patched != null) ListRow(
+      if (running) "停用模块，然后重启" else "停用模块再开", "模块装坏了开不了机时用。模块以后也停着，到管理器里逐个打开；KernelSU 和 root 照常可用",
+      icon = Ic.Puzzle, chevron = true, onClick = { safeBootVm(c) },
     )
-
-    // 还原原版：关机 = App 自己换回原厂；开机后 = 刷回原厂并重启
+    ListRow("导出 init_boot", "存到你手机的 Download", icon = Ic.Upload, chevron = true, onClick = { exportInitBoot(c) })
     if (booted) ListRow(
-      "还原原版（重启）", "把原厂 init_boot 刷回去", danger = true, enabled = !e.ksuBusy,
-      onClick = { AppState.confirm("还原原版 init_boot 并重启？", null, "还原") { e.ksuRestoreRunning() } },
+      "还原原版，然后重启", "把原厂 init_boot 刷回去", icon = Ic.Refresh, chevron = true, danger = true, enabled = free, divider = false,
+      onClick = { AppState.confirm("还原原版 init_boot 并重启？", "以后开机不加载 KernelSU；模块和设置还在这台里。", "还原") { e.ksuRestoreRunning() } },
     ) else ListRow(
-      "还原原版", value = if (running) "开机完成后" else "去掉 KernelSU", danger = true,
+      "还原原版", value = if (running) "开机完成后" else if (patched == null) "已经是原版" else "去掉 KernelSU", icon = Ic.Refresh, chevron = true, danger = true, divider = false,
       enabled = !running && patched != null && idle,
       onClick = {
-        AppState.confirm("还原原版 init_boot？", "下次开机不加载 KernelSU；/data 里的模块和设置还在。", "还原") {
-          e.ksuRestoreStock(c) { AppState.refresh() }
-        }
+        AppState.confirm("还原原版 init_boot？", "下次开机不加载 KernelSU；模块和设置还在这台里。", "还原") { e.ksuRestoreStock(c) { AppState.refresh() } }
       },
     )
+  }
+}
 
-    // 更多修补方式（折叠）：旧页面里其余的动作都在这里
-    ListRow(
-      "更多修补方式", "导入 init_boot、把文件放进虚拟机、刷入修补好的镜像、导入管理器 APK",
-      trailing = { AppIcon(if (more) Ic.Up else Ic.Down, if (more) "收起" else "展开", p.text3, 18.dp) },
-      divider = more, onClick = { onMore(!more) },
-    )
-    if (more) {
+/** 别的修补方式：导入改好的 init_boot、在管理器里自己修补 */
+@Composable
+private fun RootMore(c: VmConfig) {
+  AppState.tick
+  val e = engine
+  val running = e.isRunning(c)
+  val booted = running && e.booted()
+  val idle = e.job == null
+  val free = !e.ksuBusy
+  val late = if (!booted) "开机后可用" else null
+  Column {
+    SectionTitle("别的办法")
+    ListGroup {
       ListRow(
-        "导入 init_boot", "用别处修补好的 init_boot.img（关机时）",
-        value = if (running) "关机后可用" else null, enabled = !running && idle, onClick = { importInitBoot(c) },
+        "导入 init_boot", "用别处修补好的 init_boot.img", value = if (running) "先关机" else null, icon = Ic.Download, chevron = true, enabled = !running && idle,
+        onClick = { importInitBoot(c) },
+      )
+      ListRow("导入管理器 APK", "你手机上的 APK 装进虚拟机", value = late, icon = Ic.Apk, chevron = true, enabled = booted, onClick = { importApk() })
+      ListRow(
+        "把文件放进虚拟机", "kernelsu.ko 和原厂 init_boot.img 放到 Download/KernelSU，在管理器里自己修补", value = late, icon = Ic.Folder, chevron = true,
+        enabled = booted && free, onClick = { e.ksuPrepare() },
       )
       ListRow(
-        "把文件放进虚拟机", "kernelsu.ko 和原厂 init_boot.img → Download/KernelSU（在管理器里自己修补）",
-        value = if (!booted) "开机后可用" else null, enabled = booted && !e.ksuBusy, onClick = { e.ksuPrepare() },
-      )
-      ListRow(
-        "刷入修补好的镜像", "刷 Download 里最新的 kernelsu_patched_*.img，然后重启",
-        value = if (!booted) "开机后可用" else null, enabled = booted && !e.ksuBusy, onClick = { e.ksuFlashPatched() },
-      )
-      ListRow(
-        "导入管理器 APK", "手机上的 APK 装进虚拟机",
-        value = if (!booted) "开机后可用" else null, enabled = booted, divider = false, onClick = { importApk() },
+        "刷入修补好的镜像", "刷 Download 里最新的 kernelsu_patched_*.img，然后重启", value = late, icon = Ic.Send, chevron = true, divider = false,
+        enabled = booted && free, onClick = { e.ksuFlashPatched() },
       )
     }
   }
+}
+
+@Composable
+private fun RootTips(c: VmConfig) {
+  val running by remember(c.id) { derivedStateOf { AppState.tick; engine.isRunning(c) } }
+  Consequence(
+    "哪些应用能用 Root、装了哪些模块", "在虚拟机里的管理器里看和改，这里读不到。模块改了要重启虚拟机才生效。\n" +
+      if (running) "开着时修补要在虚拟机里用管理器做；还原到原版、导入改好的可以先关机，App 自己改 init_boot，不用进虚拟机。" else "模块和授权存在这台的数据里，恢复出厂会清掉。",
+    icon = Ic.Info, modifier = Modifier.padding(horizontal = Dim.Edge).padding(top = 20.dp),
+  )
 }
 
 private fun importInitBoot(c: VmConfig) {

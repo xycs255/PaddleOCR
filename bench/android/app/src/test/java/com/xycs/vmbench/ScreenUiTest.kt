@@ -87,7 +87,7 @@ class ScreenUiTest {
   }
 
   private val w = 1233
-  private val h = 2673  // 411×891dp @3x
+  private var h = 2673  // 411×891dp @3x；设置页很长，看它时放高
 
   private fun layout(): View {
     val root: View = a.window.decorView
@@ -191,6 +191,7 @@ class ScreenUiTest {
       v = engine.refreshView(c)
       assertFalse(v.visible)
       GuestRefresh::class.java.getDeclaredField("booted").apply { isAccessible = true }.set(engine.refresh, true)
+      h = 7200
       open(Route.VmSettings(c.id))
       assertTrue(labels().toString(), labels().contains("屏幕刷新率"))
       shot("refresh-3-settings")
@@ -209,6 +210,7 @@ class ScreenUiTest {
       engine.current = null
       open(Route.VmSettings(c.id))
       shot("refresh-4-settings-off")
+      h = 2673
       setVm(fakeProcess)
       engine.current = c
     } finally {

@@ -5,10 +5,15 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 // 快照（拍、恢复、改名、删除）和导出备份的流程：先查能不能做、说清楚会怎样，再交给 engine.runJob 在后台做。
 // 任务名里不带虚拟手机和快照的名字：出错时任务名会写进日志。
@@ -33,61 +38,96 @@ private fun fsNote(fs: Int): String = when (fs) {
   else -> ""
 }
 
+/**
+ * 先关机、关好了接着做：「关机并拍快照」「关机并恢复」。同一时间只等一件；what 不为空时页面上写「正在关机…」。
+ * 等的时候隔半秒看一眼（不在组合里），离开这一页也照样做；3 分钟还没关好就算了。
+ */
+object AfterOff {
+  var what by mutableStateOf<String?>(null)
+    private set
+  private val main = MainScope()
+
+  /** said = 问的时候说过会关机；没说过的（问的时候关着，点确定前被开起来了）不能自己去关 */
+  fun run(c: VmConfig, name: String, said: Boolean, act: () -> Unit) {
+    if (!engine.isRunning(c)) return act()
+    if (!said) {
+      refuseModify(c)
+      return
+    }
+    if (what != null) return AppState.host.toast("正在关机，等它关好")
+    what = name
+    if (!engine.shuttingDown) engine.shutdown()
+    main.launch {
+      val off = withTimeoutOrNull(180_000) {
+        while (engine.isRunning(c) || engine.shuttingDown) delay(500)
+        true
+      }
+      what = null
+      val why = if (off == null) "还没关好机" else engine.cannotModify(c)
+      if (why == null) act() else AppState.alert("没有$name", why)
+    }
+  }
+}
+
+/** 开着的要先关机：能不能做，先不管「开着」这一条 */
+private fun refuseUnlessRunning(c: VmConfig): Boolean = !engine.isRunning(c) && refuseModify(c)
+
+private const val OFF_NOTE = "会先正常关机，没保存的内容会丢；做完不会自己开机。"
+
 fun takeSnapshot(c: VmConfig) {
-  if (refuseModify(c)) return
+  if (refuseUnlessRunning(c)) return
+  val on = engine.isRunning(c)
   val fs = SparseFiles.ext4State(c.userdata())
   if (fs < 0) {
     AppState.host.toast("这台还没开过机，没有东西可以存")
     return
   }
   val need = SnapshotStore.need(c.dir)
-  val why = VmStore.noSpace(c.dir, need)
-  if (why != null) {
-    AppState.alert("拍不了", why)
-    return
-  }
+  VmStore.noSpace(c.dir, need)?.let { return AppState.alert("拍不了", it) }
   val def = fmtDateTime(System.currentTimeMillis())
   AppState.ask(
-    "拍个快照", def, "快照的名字",
-    "存下这台现在的样子：装好的 App、数据、Root。约占 ${VmStore.sizeText(need)}，要一点时间，中途可以取消。" + fsNote(fs), "拍",
+    if (on) "关机并拍快照" else "拍快照", def, "快照的名字",
+    (if (on) OFF_NOTE + "\n" else "") + "存下这台现在的样子：装好的应用、文件和 Root。约占 ${VmStore.sizeText(need)}，要一点时间，中途可以取消。" + if (on) "" else fsNote(fs),
+    if (on) "关机并拍" else "拍",
   ) { s ->
-    if (refuseModify(c)) return@ask
     val name = s.trim().take(24).ifBlank { def }
-    engine.runJob("拍快照", true, { SnapshotStore.take(store, c, name, jobStep) }, {
-      snapRev++
-      AppState.host.toast("快照拍好了")
-    }, jobFailed("快照没拍成"))
+    AfterOff.run(c, "拍快照", on) {
+      if (!refuseModify(c)) engine.runJob("拍快照", true, { SnapshotStore.take(store, c, name, jobStep) }, {
+        snapRev++
+        AppState.host.toast("快照拍好了")
+      }, jobFailed("快照没拍成"))
+    }
   }
 }
 
 internal fun restoreSnapshot(c: VmConfig, s: SnapshotStore.Snap) {
-  if (refuseModify(c)) return
+  if (refuseUnlessRunning(c)) return
+  val on = engine.isRunning(c)
   if (store.findSystem(s.system, s.info) == null) {
     AppState.alert("它的系统已经删了", "这份快照用的是「${s.systemTitle}」。重新导入同一个系统以后就能恢复，快照留着不用删。")
     return
   }
   // 放不下再拷一份：直接把这份快照换上去，不占新空间（代价是恢复完它就不在列表里了）
   val consume = VmStore.noSpace(c.dir, SnapshotStore.need(s.dir)) != null
-  val what = "这台会回到「${s.name}」（${fmtDateTime(s.created)}）的样子。系统会是 ${s.systemTitle}，Root 会是 ${rootShort(s.root)}；" +
-    "名字、CPU、内存、分辨率、上网不变。" +
-    if (consume) "\n\n手机空间不够再拷一份，所以会直接用掉这份快照：恢复以后列表里就没有它了。" else ""
-  fun go(keep: String?) {
-    if (refuseModify(c)) return
-    engine.runJob("恢复快照", true, { SnapshotStore.restore(store, c, s, keep, consume, jobStep) }, {
+  val what = "现在的应用和文件会被换掉。系统会是 ${s.systemTitle}，Root 会是 ${rootShort(s.root)}；名字、处理器、内存、分辨率、上网不变。" +
+    (if (on) "\n$OFF_NOTE" else "") +
+    if (consume) "\n手机空间不够再拷一份，所以会直接用掉这份快照：恢复以后列表里就没有它了。" else ""
+  fun go(keep: Boolean) = AfterOff.run(c, "恢复快照", on) {
+    if (!refuseModify(c)) engine.runJob("恢复快照", true, {
+      SnapshotStore.restore(store, c, s, if (keep) "恢复前 " + fmtDateTime(System.currentTimeMillis()) else null, consume, jobStep)
+    }, {
       snapRev++
       AppState.host.toast("已恢复，可以开机了")
     }, jobFailed("没有恢复完"))
   }
+  val title = "恢复到「${s.name}」？"
   if (!c.userdata().exists()) {  // 恢复出厂以后还没开过机：没有现在的数据要留
-    AppState.confirm("恢复这份快照？", what, "恢复") { go(null) }
+    AppState.confirm(title, what, "恢复") { go(false) }
     return
   }
   AppState.dialog = DialogSpec(
-    "恢复这份快照？", what, "取消", cancel = null, items = listOf("先把现在的也存成快照，再恢复（推荐）", "直接恢复，现在的数据丢掉"),
-    onPick = { i ->
-      if (i == 0) go("恢复前 " + fmtDateTime(System.currentTimeMillis()))
-      else AppState.confirm("现在的数据不要了？", "从拍这份快照到现在，这台里新装的 App 和新的数据都会没有，找不回来。", "丢掉并恢复", danger = true) { go(null) }
-    },
+    title, "$what\n直接恢复的话，拍这份以后新装的应用和新的文件都找不回来。", "先存一份再恢复", onConfirm = { go(true) },
+    extra = "直接恢复", extraDanger = true, onExtra = { go(false) },
   )
 }
 
@@ -109,7 +149,7 @@ internal fun renameSnapshot(s: SnapshotStore.Snap) {
 }
 
 internal fun deleteSnapshotConfirm(s: SnapshotStore.Snap) {
-  AppState.confirm("删除快照「${s.name}」？", "删掉以后就不能再回到那个时候了。这台现在的数据不受影响。", "删除", danger = true) {
+  AppState.confirm("删除「${s.name}」？", "删掉就回不到那时候了，这台现在的内容不受影响。", "删除", danger = true) {
     engine.runJob("删快照", { SnapshotStore.delete(s) }) { snapRev++ }
   }
 }
@@ -127,7 +167,7 @@ internal fun exportBackup(c: VmConfig, s: SnapshotStore.Snap? = null) {
   }
   AppState.confirm(
     "导出备份", "把" + (if (s == null) "这台现在的样子" else "快照「${s.name}」") + "存成一个文件，换手机、重装 App 以后能用「从备份文件导入」再建出来。\n\n" +
-      "文件没有加密，里面有这台的全部数据和登录的账号，请放好。压缩和检查要几分钟以上，中途可以取消。" + if (s == null) fsNote(fs) else "",
+      "备份没有加密，里面有这台的全部内容和登录的账号，请放好。压缩和检查要几分钟以上，中途可以取消。" + if (s == null) fsNote(fs) else "",
     "选位置",
   ) {
     AppState.host.createDoc(VmBackup.fileName(c.name)) { uri ->
