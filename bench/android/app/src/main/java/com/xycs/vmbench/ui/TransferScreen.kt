@@ -1,99 +1,41 @@
 package com.xycs.vmbench
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.RowScope
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
 
-// 文件与剪贴板（样稿 S22）：发到虚拟机、从虚拟机取回（GuestFilesScreen）、装 APK、传输记录（TransferParts）。
+// 文件与剪贴板：发到虚拟机、从虚拟机取回（GuestFilesScreen）、装应用、传输记录（TransferParts）、剪贴板同步（ClipboardCard）。
 // 做事的部分在 Transfers。两边共用的文件夹没有做，页面上直说。
 
 @Composable
 fun TransferScreen(c: VmConfig) {
-  AppPage(header = { BackHeader("文件与剪贴板") }) {
-    item("tiles") { TransferTiles(c) }
-    item("apk") { InstallRow(c) }
+  AppPage(header = { BackHeader("文件与剪贴板", who = c.name) }) {
+    item("send") { TransferRows(c) }
     item("run") { TransferRunning() }
     item("clip") { ClipboardCard(c) }
-    item("share") {
-      Callout(
-        "两边没有共用的文件夹：发过去、取回来都是各存一份，之后改了一边，另一边不会跟着变。",
-        Tone.Neutral, Ic.Info, CalloutStyle.NoteCard, highlight = "没有共用的文件夹", modifier = Modifier.padding(top = 12.dp),
-      )
-    }
-    item("recent") { TransferRecords(c) }
+    item("recent") { Column(Modifier.fillMaxWidth()) { TransferRecords(c) } }
   }
 }
 
-/** 这台开好了没（读 tick，只重画用到它的那一小块） */
-@Composable
-private fun liveNow(c: VmConfig): Boolean {
-  AppState.tick
-  return engine.isRunning(c) && engine.booted()
-}
-
-/** 这台没开好就提示，开好了才做 */
+/** 这台开好了才做；没开好就提示（按钮已经是灰的，这里再拦一次：可能刚关机，页面还没跟上） */
 private fun whenLive(c: VmConfig, act: () -> Unit) {
   if (engine.isRunning(c) && engine.booted()) act() else AppState.host.toast("先把这台开机，等安卓启动完成")
 }
 
-/** 两个大块：发到虚拟机 / 从虚拟机取回 */
+/** 发过去、取回来、装应用；没开机时变灰，写「先开机」 */
 @Composable
-private fun TransferTiles(c: VmConfig) {
-  val p = LocalPal.current
-  val live = liveNow(c)
-  Row(Modifier.padding(start = Dim.Gutter, end = Dim.Gutter, top = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-    BigTile(Ic.Upload, "发到虚拟机", if (live) "放进它的 Download" else "先开机", p.accent, p.onAccent, p.onAccent, if (p.dark) p.accentText else p.accent) {
-      whenLive(c) { sendFileToVm() }
-    }
-    BigTile(Ic.Download, "从虚拟机取回", if (live) "存到手机的 Download" else "先开机", p.card, p.text, p.card2, p.text) {
-      whenLive(c) { AppState.go(Route.GuestFiles(c.id)) }
-    }
-  }
-}
-
-@Composable
-private fun RowScope.BigTile(icon: ImageVector, title: String, sub: String, bg: Color, fg: Color, iconBg: Color, iconFg: Color, onClick: () -> Unit) {
-  Column(
-    Modifier.weight(1f).height(140.dp).tap(onClick, true, Role.Button)
-      .clip(RoundedCornerShape(Dim.R28)).background(bg).padding(18.dp),
-  ) {
-    Box(Modifier.size(48.dp).clip(RoundedCornerShape(16.dp)).background(iconBg), contentAlignment = Alignment.Center) {
-      AppIcon(icon, null, iconFg, 24.dp)
-    }
-    Spacer(Modifier.weight(1f))
-    T(title, 16, fg, FontWeight.Bold, maxLines = 1, lineHeight = 22)
-    T(sub, 12, fg.copy(alpha = 0.8f), maxLines = 1, lineHeight = 16, modifier = Modifier.padding(top = 4.dp))
-  }
-}
-
-@Composable
-private fun InstallRow(c: VmConfig) {
+private fun TransferRows(c: VmConfig) {
   AppState.tick
-  ListGroup(Modifier.padding(top = 12.dp)) {
+  val live = engine.isRunning(c) && engine.booted()
+  val off = if (live) null else "先开机"
+  ListGroup {
+    ListRow("发到虚拟机", "放进它的 Download", value = off, icon = Ic.Upload, chevron = true, enabled = live, onClick = { whenLive(c) { sendFileToVm() } })
+    ListRow("从虚拟机取回", "存到手机的 Download", value = off, icon = Ic.Download, chevron = true, enabled = live, onClick = { whenLive(c) { AppState.go(Route.GuestFiles(c.id)) } })
     ListRow(
-      "装 APK", sub = "可以多选，也认 .apks、.xapk、.apkm",
-      value = if (engine.importing && engine.isRunning(c)) "安装中" else null,
-      leading = { IconTile(Ic.Apk, Tone.Accent, 40.dp, 13.dp) }, chevron = true, divider = false, minHeight = 68.dp,
-      onClick = { whenLive(c) { importApk() } },
+      "装应用", "可以多选，也认 .apks、.xapk、.apkm", value = off ?: if (engine.importing) "安装中" else null,
+      icon = Ic.Apk, chevron = true, enabled = live, divider = false, onClick = { whenLive(c) { importApk() } },
     )
   }
+  FootNote("两边没有共用的文件夹：发过去、取回来都是各存一份，之后改了一边，另一边不会跟着变。")
 }

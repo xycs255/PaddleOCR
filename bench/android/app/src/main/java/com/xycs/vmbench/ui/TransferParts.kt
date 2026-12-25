@@ -1,10 +1,10 @@
 package com.xycs.vmbench
 
+import androidx.compose.foundation.layout.Column
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
@@ -14,8 +14,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -32,18 +30,19 @@ internal fun TransferRunning() {
   val all = engine.jobAll
   val frac = if (all > 0) (engine.jobDone.toFloat() / all).coerceIn(0f, 1f) else null
   var asked by remember(n.id) { mutableStateOf(false) }
-  AppCard(Modifier.padding(top = 12.dp), radius = Dim.R24, padding = androidx.compose.foundation.layout.PaddingValues(start = 18.dp, end = 8.dp, top = 12.dp, bottom = 16.dp)) {
+  AppCard(Modifier.padding(top = 16.dp)) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-      androidx.compose.foundation.layout.Column(Modifier.weight(1f)) {
-        T((if (n.total > 1) "第 ${n.index + 1}/${n.total} 个：" else "") + shortName(n.name), 15, p.text, FontWeight.SemiBold, maxLines = 2)
-        T(if (asked) "正在取消…" else n.phase + (if (frac != null) " ${(frac * 100).toInt()}%" else ""), 12, p.text2, lineHeight = 17, modifier = Modifier.padding(top = 2.dp))
+      Column(Modifier.weight(1f)) {
+        Txt((if (n.total > 1) "第 ${n.index + 1}/${n.total} 个：" else "") + shortName(n.name), Ty.Row)
+        Txt(if (asked) "正在取消…" else n.phase + (if (frac != null) " ${(frac * 100).toInt()}%" else ""), Ty.Small, p.grey)
       }
-      LinkButton("取消", {
+      Spacer(Modifier.width(12.dp))
+      PillButton("取消", {
         asked = true
         engine.cancelJob()
-      }, enabled = !asked && engine.jobCancelable)
+      }, kind = PillKind.Outline, enabled = !asked && engine.jobCancelable)
     }
-    ProgressBar(frac, modifier = Modifier.padding(top = 8.dp, end = 10.dp), desc = n.phase)
+    ProgressBar(frac, modifier = Modifier.padding(top = 12.dp), desc = n.phase)
   }
 }
 
@@ -51,21 +50,17 @@ internal fun TransferRunning() {
 internal fun TransferRecords(c: VmConfig) {
   AppState.tick
   var cleared by remember { mutableStateOf(0) }  // 清空不经过引擎，自己触发重画
-  val log = TransferLog.of(c.dir)
-  val list = remember(AppState.tick, cleared) { log.list() }
+  val list = rememberOff<List<TransferLog.Item>?>(null, c.id, AppState.tick, cleared) { TransferLog.of(c.dir).list() } ?: return
   SectionLabel("最近") {
     if (list.any { it.state != TransferLog.RUN }) LinkButton("清空", {
       AppState.confirm("清空传输记录？", "只删记录，传过的文件都留着。", "清空") {
-        log.clear()
+        TransferLog.of(c.dir).clear()
         cleared++
       }
-    }, size = 13)
+    }, pad = 0.dp)
   }
   if (list.isEmpty()) {
-    AppCard(radius = Dim.R28) {
-      T("还没有传输记录", 14, LocalPal.current.text2, modifier = Modifier.fillMaxWidth(), align = TextAlign.Center, lineHeight = 22)
-      T("传输的文件会出现在这里", 12, LocalPal.current.text3, modifier = Modifier.fillMaxWidth().padding(top = 2.dp), align = TextAlign.Center)
-    }
+    Txt("还没有传过东西。传过的文件、装过的应用会出现在这里", Ty.Body, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge))
     return
   }
   ListGroup { list.forEachIndexed { i, it -> RecordRow(it, i < list.lastIndex) } }
@@ -76,21 +71,20 @@ private fun RecordRow(i: TransferLog.Item, divider: Boolean) {
   val (icon, what) = when (i.kind) {
     TransferLog.SEND -> Ic.Upload to "发到虚拟机"
     TransferLog.FETCH -> Ic.Download to "取回手机"
-    else -> Ic.Apk to "装 APK"
+    else -> Ic.Apk to "装应用"
   }
+  val p = LocalPal.current
   val mark = when (i.state) {
-    TransferLog.RUN -> (if (Transfers.now?.id == i.id) "进行中" else "排队") to Tone.Accent
-    TransferLog.FAIL -> "失败" to Tone.Danger
-    TransferLog.CANCEL -> "已取消" to Tone.Neutral
-    TransferLog.BROKEN -> "中断" to Tone.Warn
+    TransferLog.RUN -> if (Transfers.now?.id == i.id) "进行中" else "排队"
+    TransferLog.FAIL -> "失败"
+    TransferLog.CANCEL -> "已取消"
+    TransferLog.BROKEN -> "中断"
     else -> null
   }
   val sub = what + (if (i.size >= 0) " · " + sizeWords(i.size) else "") + " · " + clock(i.time)
   ListRow(
-    shortName(i.name), sub = if (i.state == TransferLog.FAIL) sub + "\n" + i.note else sub,
-    leading = { IconTile(icon, if (i.state == TransferLog.OK) Tone.Success else Tone.Neutral, 36.dp, 12.dp) },
-    trailing = if (mark == null) null else ({ Badge(mark.first, mark.second) }),
-    divider = divider, dividerInset = 68.dp, minHeight = 64.dp, onClick = { openRecord(i) },
+    shortName(i.name), sub = if (i.state == TransferLog.FAIL) sub + "\n" + i.note else sub, icon = icon,
+    value = mark, valueColor = if (i.state == TransferLog.FAIL) p.red else null, divider = divider, onClick = { openRecord(i) },
   )
 }
 

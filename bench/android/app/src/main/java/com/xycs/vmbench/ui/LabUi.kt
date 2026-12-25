@@ -423,7 +423,7 @@ object LabText {
     "gpu.g2" to "GPU 转发自检 G2：开一次机跑自检",
     "vm.netdiag" to "虚拟机网络诊断",
     "vm.scene" to "复现 Settings 并抓崩溃",
-    "vm.check" to "一键自检：传文件、剪贴板、声音、横屏挨个试",
+    "vm.check" to "自检：传文件、剪贴板、声音、横屏挨个试",
     "vm.smooth" to "测流畅度（要停在虚拟机画面页）",
     "gpu.g0b" to "GPU G0B 追踪和出图环路（弹全屏画面，GPU 会满载）",
     "gpu.g0c" to "GPU G0C 五项测量（GPU 会满载，约 1 到 3 分钟）",

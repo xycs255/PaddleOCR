@@ -57,6 +57,10 @@ sealed interface Route {
   data object Developer : Route
   data object Bench : Route
   data object Help : Route
+  /** 设置 → 更多：声音、音量键、语言、电量 */
+  data object MoreSettings : Route
+  /** 设置 → 关于：使用说明、版本 */
+  data object About : Route
   /** 开发者选项 → 远程测试（默认关闭，开关不存盘） */
   data object RemoteLab : Route
   /** 远程测试 → 令牌与密钥 */
