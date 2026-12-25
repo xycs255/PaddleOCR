@@ -197,7 +197,7 @@ private fun LabChannelSection(
     ListRow("清除密钥", danger = true, enabled = info.keySet && !live, divider = false, onClick = { confirmClearKey() })
   }
   Box(Modifier.padding(horizontal = Dim.Edge).padding(top = 12.dp)) {
-    PillButton("测试连接", onTest, Modifier.fillMaxWidth(), PillKind.Secondary, enabled = !testing, busy = if (testing) "测试中……" else null)
+    PillButton("测试连接", onTest, Modifier.fillMaxWidth(), PillKind.Secondary, enabled = !testing, busy = if (testing) "测试中…" else null)
   }
   Box(Modifier.padding(top = 8.dp)) {
     if (report != null) Column { LabReportList(report) }
@@ -253,7 +253,7 @@ private fun showTextPreview(row: LabLocalRow, s: LabSettings, ctl: LabControl, c
   val t = row.previewText ?: ""
   val kinds = if (row.redactKinds.isEmpty()) "" else "（" + row.redactKinds.joinToString("、") + "）"
   val msg = "已抹掉 ${row.redactions} 处$kinds。下面是远程回传时会发出去的文字（最多显示 6000 字）：\n\n" +
-    (t.take(6000).ifEmpty { "（没有文字）" }) + if (t.length > 6000) "\n……（后面还有 ${t.length - 6000} 字）" else ""
+    (t.take(6000).ifEmpty { "（没有文字）" }) + if (t.length > 6000) "\n…（后面还有 ${t.length - 6000} 字）" else ""
   AppState.confirm("将回传的文字（已脱敏）", msg, "我看过了") {
     ctl.saveSettings(s.withTextPreviewed(true)) { _, _ -> changed() }
   }

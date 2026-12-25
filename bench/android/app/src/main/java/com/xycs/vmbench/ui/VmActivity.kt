@@ -306,7 +306,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
   override fun share(text: String, title: String) {
     // 跨进程传的东西有 1 MB 上限，整段日志塞进去会直接闪退：太长就存成文件再分享
     if (text.length > MAX_TEXT && Build.VERSION.SDK_INT >= 29) {
-      toast("内容太长，正在存成文件再分享……")
+      toast("内容太长，正在存成文件再分享…")
       Thread({
         val name = "vmlab-" + java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.ROOT).format(java.util.Date()) + ".txt"
         val uri = saveText(name, text) ?: return@Thread  // 存不了的原因已经提示了
@@ -389,7 +389,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
   override fun relaunch(bootId: String?) {
     if (relaunching || relaunchBlocked()) return
     relaunching = true
-    toast("正在重开 App……")
+    toast("正在重开 App…")
     if (engine.running() || engine.busy) engine.forceStop()
     val h = Handler(Looper.getMainLooper())
     val t0 = android.os.SystemClock.elapsedRealtime()

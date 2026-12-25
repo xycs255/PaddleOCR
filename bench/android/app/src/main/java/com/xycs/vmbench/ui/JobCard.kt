@@ -12,7 +12,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
 /** 正在做的后台活现在到哪一步了（比如「正在读回来检查」）；做活的代码自己设、做完自己清 */
@@ -33,16 +32,16 @@ fun JobCard(modifier: Modifier = Modifier) {
   var canceling by remember(what) { mutableStateOf(false) }
   AppCard(modifier = modifier) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-      T("正在$what", 16, p.text, FontWeight.SemiBold, modifier = Modifier.weight(1f))
+      Txt("正在$what", Ty.Note, p.ink, modifier = Modifier.weight(1f))
       if (f != null) {
         Spacer(Modifier.width(10.dp))
-        T("${(f * 100).toInt()}%", 13, p.accentText, mono = true, maxLines = 1)
+        Txt("${(f * 100).toInt()}%", Ty.Link, p.violetText, maxLines = 1)
       }
     }
     Spacer(Modifier.height(12.dp))
     ProgressBar(f, desc = "${what}进度")
     Row(Modifier.heightIn(min = Dim.Touch), verticalAlignment = Alignment.CenterVertically) {
-      T(if (canceling) "正在取消……" else jobNote ?: "可以切到别的 App；做完之前不能开机", 12, p.text2, lineHeight = 17, modifier = Modifier.weight(1f))
+      Txt(if (canceling) "正在取消…" else jobNote ?: "可以切到别的 App；做完之前不能开机", Ty.Small, p.grey, modifier = Modifier.weight(1f))
       if (e.jobCancelable && !canceling) {
         Spacer(Modifier.width(10.dp))
         ChipButton("取消", {

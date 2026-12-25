@@ -41,11 +41,11 @@ fun AdbForwardRows(c: VmConfig, onChange: (Boolean) -> Unit) {
   if (c.adbForward && c.net) Column(
     Modifier.fillMaxWidth().padding(start = 38.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
   ) {
-    T("在手机的 Termux 里连（先 pkg install android-tools）：", 12, p.text2, lineHeight = 18)
+    Txt("在手机的 Termux 里连（先 pkg install android-tools）：", Ty.Small, p.grey)
     CopyLine("adb connect $ADDR")
-    T("从电脑连：手机插上 USB，先敲下面这条，再敲上面那条：", 12, p.text2, lineHeight = 18)
+    Txt("从电脑连：手机插上 USB，先敲下面这条，再敲上面那条：", Ty.Small, p.grey)
     CopyLine("adb forward tcp:${VmEngine.ADB_PORT} tcp:${VmEngine.ADB_PORT}")
-    T("手机上别的 App 也能连，用完关掉。导入的系统（GSI）里 adb 可能没开或要授权，不一定连得上。", 12, p.text3, lineHeight = 18)
+    Txt("手机上别的 App 也能连，用完关掉。导入的系统（GSI）里 adb 可能没开或要授权，不一定连得上。", Ty.Small, p.grey)
   }
 }
 
@@ -54,12 +54,12 @@ fun AdbForwardRows(c: VmConfig, onChange: (Boolean) -> Unit) {
 private fun CopyLine(cmd: String) {
   val p = LocalPal.current
   Row(
-    Modifier.fillMaxWidth().clip(RoundedCornerShape(Dim.R16)).background(p.card2)
+    Modifier.fillMaxWidth().clip(RoundedCornerShape(Dim.RGroup)).background(p.tonal)
       .tap({ AppState.host.copy(cmd) }, true, Role.Button).heightIn(min = Dim.Touch).padding(horizontal = 14.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
-    T(cmd, 13, p.text, mono = true, modifier = Modifier.weight(1f))
+    CodeText(cmd, 13, p.ink, modifier = Modifier.weight(1f))
     Spacer(Modifier.width(8.dp))
-    AppIcon(Ic.Copy, "复制", p.text2, 18.dp)
+    AppIcon(Ic.Copy, "复制", p.grey, 18.dp)
   }
 }

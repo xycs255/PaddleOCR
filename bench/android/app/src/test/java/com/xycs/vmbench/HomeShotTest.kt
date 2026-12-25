@@ -338,7 +338,7 @@ class HomeShotTest {
       ListGroup {
         ListRow("隐私权限", "定位 大概 · 相机 图片代替", icon = Ic.Eye, chevron = true, onClick = {}, inUse = "定位使用中")
         ListRow("系统", value = "Android 17 原版", icon = Ic.Layers, chevron = true, onClick = {})
-        ListRow("快照", value = "先关机", icon = Ic.SnapshotArrow, chevron = true, onClick = {}, enabled = false)
+        ListRow("快照", value = "先关机", icon = Ic.History, chevron = true, onClick = {}, enabled = false)
         ToggleRow("剪贴板", checked = false, onChange = {}, leading = Ic.Copy, on = "共享", off = "不共享")
         ToggleRow("防截屏", "开着时截不到这个 App", true, {}, leading = Ic.NoCapture, divider = false)
       }

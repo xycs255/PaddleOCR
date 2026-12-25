@@ -31,7 +31,7 @@ internal fun ClipboardCard(c: VmConfig) {
       when {
         !here -> "虚拟机开好后自动连上。"
         clip.state == GuestClip.ON -> "已连通。手机只让前台的 App 读剪贴板：在手机上复制后，回到这个 App 才会传进虚拟机。"
-        else -> "正在虚拟机里启动助手……" + (clip.why?.let { "（$it）" } ?: "")
+        else -> "正在虚拟机里启动助手…" + (clip.why?.let { "（$it）" } ?: "")
       },
       Ty.Small, p.grey, Modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp),
     )

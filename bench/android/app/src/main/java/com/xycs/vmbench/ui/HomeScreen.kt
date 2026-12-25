@@ -322,7 +322,7 @@ private fun HomeNotices() {
   }
 }
 
-/** 一键创建走到一半离开了（或者 App 被关过）：系统已经下好，点了接着建那一台 */
+/** 新建走到一半离开了（或者 App 被关过）：系统已经下好，点了接着建那一台 */
 @Composable
 private fun HomeResume() {
   val p = LocalPal.current

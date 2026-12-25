@@ -83,7 +83,7 @@ private fun ImportBackupBody() {
     else if (err != null) Callout("没导入成：$err。什么都没有改动。", Tone.Danger, Ic.Warn, CalloutStyle.Box, modifier = Modifier.padding(top = 4.dp, bottom = 12.dp))
     Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp)) {
       Consequence("选一个 .vmbak.zip 文件", "在这个 App 里用「导出备份」存下来的那种。", icon = Ic.Document)
-      Consequence("会另建一台", "装好的应用、数据、Root 都和导出时一样；现有的虚拟手机不受影响。", icon = Ic.PhoneHome, modifier = Modifier.padding(top = 20.dp))
+      Consequence("会另建一台", "装好的应用、数据、Root 都和导出时一样；现有的虚拟手机不受影响。", icon = Ic.Phone, modifier = Modifier.padding(top = 20.dp))
       Consequence(
         "只导入信得过的备份", "备份没有加密，别人也可能改过它。换了手机以后，锁屏密码和个别应用的登录可能要重新来（还没在两台手机之间试过）。",
         modifier = Modifier.padding(top = 20.dp),

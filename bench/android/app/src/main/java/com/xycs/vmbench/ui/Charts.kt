@@ -7,10 +7,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -54,7 +52,7 @@ import kotlinx.coroutines.delay
 
 /** 进度条（高 6、圆角 3）。fraction = null 是「不知道多久」：一小段来回扫（移除动画时是静态的一小段） */
 @Composable
-fun ProgressBar(fraction: Float?, color: Color = LocalPal.current.accent, height: Dp = 6.dp, track: Color = LocalPal.current.track, modifier: Modifier = Modifier, desc: String? = null) {
+fun ProgressBar(fraction: Float?, color: Color = LocalPal.current.violet, height: Dp = 6.dp, track: Color = LocalPal.current.tonal, modifier: Modifier = Modifier, desc: String? = null) {
   val sweep: State<Float>? = if (fraction == null) rememberPulse(1400) else null
   Box(
     modifier.fillMaxWidth().height(height).clip(RoundedCornerShape(height / 2)).background(track)
@@ -105,29 +103,14 @@ fun SegmentBar(
     val r = CornerRadius(minOf(3.dp.toPx(), size.height / 2))
     for (i in 0 until total) {
       val col = when {
-        failedAt != null && i == failedAt -> p.danger
+        failedAt != null && i == failedAt -> p.red
         i == current && failedAt == null -> currentColor.copy(alpha = blink?.value ?: 1f)
         i < done -> doneColor
         failedAt != null -> p.edge
-        else -> p.track
+        else -> p.tonal
       }
       drawRoundRect(col, Offset(i * (w + g), 0f), Size(w, size.height), r)
     }
-  }
-}
-
-/** 圆环进度（开机缩略图里的 n/10）：起点在正上方，圆头 */
-@Composable
-fun ProgressRing(fraction: Float, size: Dp = 76.dp, stroke: Dp = 5.dp, color: Color = LocalPal.current.violet, modifier: Modifier = Modifier) {
-  val p = LocalPal.current
-  val d = LocalDensity.current
-  val st = remember(stroke, d) { Stroke(width = with(d) { stroke.toPx() }, cap = StrokeCap.Round) }
-  Canvas(modifier.size(size)) {
-    val half = st.width / 2
-    val s = Size(this.size.width - st.width, this.size.height - st.width)
-    drawArc(p.track, 0f, 360f, false, Offset(half, half), s, style = st)
-    val f = fraction.coerceIn(0f, 1f)
-    if (f > 0f) drawArc(color, -90f, 360f * f, false, Offset(half, half), s, style = st)
   }
 }
 
@@ -236,7 +219,7 @@ fun rememberSeries(periodMs: Long = 1000L, cap: Int = 40, sample: () -> Float?):
 @Composable
 fun Sparkline(
   series: Series,
-  color: Color = LocalPal.current.accent,
+  color: Color = LocalPal.current.violet,
   fill: Color? = null,
   height: Dp = 20.dp,
   modifier: Modifier = Modifier,
@@ -281,74 +264,22 @@ fun Sparkline(
 
 // ---------------- 指标块 ----------------
 
-enum class TileVariant {
-  /** 首页三个并排的小块（灰底，18 圆角） */
-  Compact,
-  /** 详情页 2×2 的块（卡片色，22 圆角，标题行带提示字） */
-  Card,
-  /** 卡片里的信息小块（灰底，16 圆角，小字标题 + 一个值） */
-  Inset,
-}
-
-/** 指标块：label + 数值（+ 单位）+ 可选的图（折线 / 进度条放 viz）。mono = false 时数值用普通字（文字值，比如系统名） */
+/** 数字块（运行中的处理器、内存、空间）：名字、右边的说明、大数字（+ 单位）、可选的图（折线 / 进度条放 viz） */
 @Composable
-fun MetricTile(
-  label: String,
-  value: String,
-  unit: String? = null,
-  hint: String? = null,
-  variant: TileVariant = TileVariant.Compact,
-  viz: (@Composable () -> Unit)? = null,
-  mono: Boolean = true,
-  modifier: Modifier = Modifier,
-) {
-  val p = LocalPal.current
-  val (bg, radius, pad) = when (variant) {
-    TileVariant.Compact -> Triple(p.tonal, Dim.RGroup, 12.dp)
-    TileVariant.Card -> Triple(p.surface, Dim.RCard, 16.dp)
-    TileVariant.Inset -> Triple(p.tonal, Dim.RGroup, 12.dp)
-  }
-  Column(
-    modifier.clip(RoundedCornerShape(radius)).background(bg).padding(horizontal = pad, vertical = if (variant == TileVariant.Card) 14.dp else if (variant == TileVariant.Inset) 10.dp else 12.dp),
-    verticalArrangement = Arrangement.spacedBy(if (variant == TileVariant.Card) 6.dp else if (variant == TileVariant.Inset) 2.dp else 4.dp),
-  ) {
-    if (variant == TileVariant.Card) {
-      Row(verticalAlignment = Alignment.CenterVertically) {
-        Txt(label, Ty.Sub, p.grey, maxLines = 1, modifier = Modifier.weight(1f, fill = hint == null))
-        if (hint != null) {
-          Spacer(Modifier.width(6.dp))
-          Txt(hint, Ty.Tab, p.grey, maxLines = 1)
-        }
-      }
-    } else {
-      Txt(label, Ty.Sub, p.grey, maxLines = 1)
-    }
-    when {
-      variant == TileVariant.Inset && !mono -> T(value, 14, p.text, FontWeight.Medium, maxLines = 1)
-      variant == TileVariant.Inset -> MonoUnit(value, unit, 15, 12)
-      !mono -> T(value, if (variant == TileVariant.Card) 22 else 18, p.text, FontWeight.Medium, maxLines = 1)
-      else -> MonoUnit(value, unit, if (variant == TileVariant.Card) 22 else 18, 12)
-    }
-    if (hint != null && variant == TileVariant.Compact) Txt(hint, Ty.Tab, p.grey, maxLines = 1)
-    if (viz != null) viz()
-  }
-}
-
-/** 计数块（Root 页：超级用户 / 模块 / KPM）：小标题 + 大数字；badge 是标题右边的徽章；dim = 数字变灰（没有数据时的「—」） */
-@Composable
-fun CounterTile(label: String, value: String, badge: String? = null, dim: Boolean = false, modifier: Modifier = Modifier) {
+fun MetricTile(label: String, value: String, unit: String? = null, hint: String? = null, viz: (@Composable () -> Unit)? = null, modifier: Modifier = Modifier) {
   val p = LocalPal.current
   Column(
-    modifier.clip(RoundedCornerShape(Dim.RCard)).background(p.card).padding(horizontal = 16.dp, vertical = 14.dp),
+    modifier.clip(RoundedCornerShape(Dim.RCard)).background(p.surface).padding(horizontal = 16.dp, vertical = 14.dp),
     verticalArrangement = Arrangement.spacedBy(6.dp),
   ) {
-    Row(Modifier.height(20.dp), verticalAlignment = Alignment.CenterVertically) {
-      Txt(label, Ty.Sub, p.grey, maxLines = 1, modifier = Modifier.weight(1f, fill = badge == null))
-      if (badge != null) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      Txt(label, Ty.Sub, p.grey, maxLines = 1, modifier = Modifier.weight(1f, fill = hint == null))
+      if (hint != null) {
         Spacer(Modifier.width(6.dp))
-        Badge(badge, height = 18.dp)
+        Txt(hint, Ty.Tab, p.grey, maxLines = 1)
       }
     }
-    T(value, 26, if (dim) p.text3 else p.text, FontWeight.SemiBold, maxLines = 1, lineHeight = 32)
+    MonoUnit(value, unit, 22, 12)
+    if (viz != null) viz()
   }
 }

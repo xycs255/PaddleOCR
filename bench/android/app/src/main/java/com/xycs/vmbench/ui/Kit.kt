@@ -169,6 +169,25 @@ fun ReadingBar(title: String, sub: String?, icon: ImageVector = Ic.Eye, action: 
   }
 }
 
+/**
+ * 现在真的在读手机的什么：定位、相机、传感器一样一条，点右边马上关掉那一样。没在读就什么都不画。
+ * 权限页和画面工具共用；只读 Readings.now（引擎推来的状态），不用读 tick。副标题写在用的那几样和开始的时间
+ */
+@Composable
+fun ReadingBars(c: VmConfig, modifier: Modifier = Modifier) {
+  val r = Readings.now
+  if (!r.any) return
+  fun sub(what: String, since: Long) = listOfNotNull(what.ifEmpty { null }, if (since > 0) clock(since) + " 开始" else null).joinToString("，").ifEmpty { null }
+  Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    if (r.loc != LocRead.None) ReadingBar(
+      if (r.loc == LocRead.Fine) "正在读取你的准确位置" else "正在读取你的大概位置", sub("", r.locSince), Ic.Location,
+      "关掉定位" to { engine.setLocation(c, DevHub.OFF, c.lat, c.lng) },
+    )
+    if (r.camera) ReadingBar("正在读取你的镜头", sub(engine.cam.now(), r.cameraSince), Ic.Camera, "关掉相机" to { engine.setCamera(c, CamHub.OFF) })
+    if (r.sensors) ReadingBar("正在读取你的晃动", sub(engine.dev.sensorsNow(), r.sensorsSince), Ic.Sensors, "关掉传感器" to { engine.setSensors(c, false) })
+  }
+}
+
 @Composable
 private fun AmberButton(action: Pair<String, () -> Unit>, modifier: Modifier = Modifier) {
   val p = LocalPal.current

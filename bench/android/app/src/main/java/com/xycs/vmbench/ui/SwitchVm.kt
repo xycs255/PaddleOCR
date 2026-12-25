@@ -1,5 +1,8 @@
 package com.xycs.vmbench
 
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+
 // 同时只能开一台：想开另一台时，一步「关掉那台并开这台」。真正的活在 VmEngine.switchTo（那台正常关机，关好了再开这台）。
 
 /** 挡着这台、正开着的另一台；没有就 null */
@@ -8,18 +11,10 @@ fun otherRunning(c: VmConfig): VmConfig? = engine.current?.takeIf { engine.runni
 /** 正等着别的那台关机，关好自动开这台 */
 fun waitingToStart(c: VmConfig): Boolean = engine.startNext() == c.id
 
-/** 开机按钮上的字：plain 是平时的（「开机」「再开一次」） */
-fun startLabel(c: VmConfig, plain: String): String {
-  val o = otherRunning(c) ?: return plain
-  if (waitingToStart(c)) return "正在关「${shortName(o)}」…"
-  return "关掉「${shortName(o)}」并开这台"
-}
-
-private fun shortName(c: VmConfig) = if (c.name.length > 8) c.name.take(7) + "…" else c.name
-
-/** 开机按钮能不能点：另一台开着时也能点（点了走 switchVmConfirm） */
-fun canPressStart(c: VmConfig): Boolean =
-  if (otherRunning(c) != null) !waitingToStart(c) else engine.cannotStart(c) == null
+/** 另一台开着时，这台的开机按钮（这台的页面、没开起来、刚建好都用它）。other 是开着那台的名字；waiting = 已经点过了，在等它关 */
+@Composable
+fun SwitchHereButton(name: String, other: String, waiting: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) =
+  PillButton("换到这台", onClick, modifier, busy = if (waiting) "正在换…" else null, desc = if (waiting) null else "关掉$other，换到$name")
 
 /** 关掉 other，关好了开 c（先确认） */
 fun switchVmConfirm(other: VmConfig, c: VmConfig, onYes: () -> Unit = {}) {

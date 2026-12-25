@@ -34,14 +34,17 @@ fun VmSettingsScreen(c: VmConfig) {
     item("basic") { BasicRows(c, running, rev) }
     item("hw") {
       rev.intValue
-      HardwareCard(
-        c.cpus, c.memMb, c.res, c.dpi, !running,
-        onCpus = { v -> if (c.cpus != v) saveCfg(c, rev) { c.cpus = v } },
-        onMem = { v -> if (c.memMb != v) saveCfg(c, rev) { c.memMb = v; engine.memHintClear(c) } },
-        // 手动 DPI 是按 720 宽设计的：在「固定预设」和「跟随手机」之间切换时改回自动，免得宽度变了密度还停在旧值
-        onRes = { v -> if (c.res != v) saveCfg(c, rev) { if (VmStore.isFollow(c.res) != VmStore.isFollow(v)) c.dpi = 0; c.res = v } },
-        onDpi = { v -> if (c.dpi != v) saveCfg(c, rev) { c.dpi = v } },
-      )
+      val on = !running
+      Column {
+        CpuPart(c.cpus, on) { v -> if (c.cpus != v) saveCfg(c, rev) { c.cpus = v } }
+        MemPart(c.memMb, on) { v -> if (c.memMb != v) saveCfg(c, rev) { c.memMb = v; engine.memHintClear(c) } }
+        ScreenParts(
+          c.res, c.dpi, on,
+          // 手动 DPI 是按 720 宽设计的：在「固定预设」和「跟随手机」之间切换时改回自动，免得宽度变了密度还停在旧值
+          onRes = { v -> if (c.res != v) saveCfg(c, rev) { if (VmStore.isFollow(c.res) != VmStore.isFollow(v)) c.dpi = 0; c.res = v } },
+          onDpi = { v -> if (c.dpi != v) saveCfg(c, rev) { c.dpi = v } },
+        )
+      }
     }
     item("in") { InsideRows(c, running) }
     item("boot") { BootRows(c, running, rev) }
@@ -78,7 +81,7 @@ private fun InsideRows(c: VmConfig, running: Boolean) {
       ListRow("Root", value = st, icon = Ic.Key, chevron = true, onClick = { AppState.go(Route.Ksu(c.id)) })
       ListRow("引擎与性能", run, icon = Ic.Bolt, chevron = true, onClick = { AppState.go(Route.Engine(c.id)) })
       ListRow("日志", value = if (errs > 0) "$errs 处出错" else null, icon = Ic.Terminal, chevron = true, onClick = { AppState.go(Route.Log(c.id)) })
-      ListRow("一键自检", value = if (live) null else "开机后可用", icon = Ic.Pulse, chevron = true, divider = false, onClick = { AppState.go(Route.SelfCheck(c.id)) })
+      ListRow("自检", value = if (live) null else "开机后可用", icon = Ic.Pulse, chevron = true, divider = false, onClick = { AppState.go(Route.SelfCheck(c.id)) })
     }
   }
 }
@@ -173,7 +176,7 @@ internal fun chooseSystem(c: VmConfig, onDone: () -> Unit) {
   }
   val gsis = store.gsis()
   val keys = listOf(VmConfig.STOCK) + gsis.map { VmConfig.gsi(it.id()) }
-  val names = listOf("Android 14 原版") + gsis.map { it.title() } + (if (engine.importingSys) "正在导入……" else "导入别的系统…")
+  val names = listOf("Android 14 原版") + gsis.map { it.title() } + (if (engine.importingSys) "正在导入…" else "导入别的系统…")
   val gone = c.isGsi() && store.gsiOf(c) == null
   AppState.dialog = DialogSpec(
     "系统", "换系统会清空应用和文件，快照不删。", "取消", cancel = null, items = names, selected = if (gone) -1 else keys.indexOf(c.system),

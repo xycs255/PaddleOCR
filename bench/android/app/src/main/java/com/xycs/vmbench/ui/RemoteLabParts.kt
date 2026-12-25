@@ -64,10 +64,7 @@ internal fun LabSessionCard(info: SessionInfo, onStop: () -> Unit) {
         }
       }
       Spacer(Modifier.height(6.dp))
-      T(
-        if (info.currentAction.isEmpty()) "空闲" else "正在跑 ${info.currentAction}",
-        13, p.grey, mono = info.currentAction.isNotEmpty(),
-      )
+      if (info.currentAction.isEmpty()) Txt("空闲", Ty.Small, p.grey) else CodeText("正在跑 ${info.currentAction}", 13, p.grey)
       if (info.queued > 0) Txt("排队 ${info.queued} 条", Ty.Small, p.grey)
       Txt("档位：" + info.tiers.joinToString("、") { LabText.tier(it) } + if (info.rampOk) "（含内存斜坡）" else "", Ty.Small, p.grey)
       if (!info.engineLinked) {
@@ -88,7 +85,7 @@ internal fun LabSessionCard(info: SessionInfo, onStop: () -> Unit) {
     if (live) {
       Spacer(Modifier.height(14.dp))
       PillButton(
-        if (info.phase == SessionInfo.Phase.ENDING) "正在关闭……" else "立即关闭", onStop, Modifier.fillMaxWidth(), PillKind.Quit,
+        if (info.phase == SessionInfo.Phase.ENDING) "正在关闭…" else "立即关闭", onStop, Modifier.fillMaxWidth(), PillKind.Quit,
         enabled = info.phase != SessionInfo.Phase.ENDING,
       )
     }
@@ -164,7 +161,7 @@ internal fun LabStartPanel(ctl: LabControl, onClose: () -> Unit) {
   Spacer(Modifier.height(14.dp))
   Row(Modifier.padding(horizontal = Dim.Edge), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
     PillButton("取消", onClose, Modifier.weight(1f), PillKind.Secondary, enabled = !busy)
-    PillButton("开启", { go() }, Modifier.weight(1f), enabled = !busy, height = Dim.Button, busy = if (busy) "检查中……" else null)
+    PillButton("开启", { go() }, Modifier.weight(1f), enabled = !busy, height = Dim.Button, busy = if (busy) "检查中…" else null)
   }
   FootNote(
     "开启前会先检查通知、令牌、密钥、仓库、电量和温度。最长 ${choice.minutes} 分钟，到点自动关闭。",
@@ -228,10 +225,10 @@ private fun LabLocalCard(r: LabLocalRow, settings: LabSettings, onCancel: (Strin
   val running = r.state == "running"
   AppCard(Modifier.padding(bottom = 12.dp)) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-      T(r.action, 15, p.ink, FontWeight.SemiBold, mono = true, modifier = Modifier.weight(1f))
+      CodeText(r.action, 15, p.ink, Modifier.weight(1f), weight = FontWeight.SemiBold)
       Txt(LabText.state(r.state), Ty.Link, if (done) p.green else if (running) p.grey else p.red)
     }
-    T(timeOf(r.startedWall) + if (!running) " · " + LabLogic.duration(r.ms) else "", 12, p.grey, mono = true)
+    Txt(timeOf(r.startedWall) + if (!running) " · " + LabLogic.duration(r.ms) else "", Ty.Small, p.grey)
     if (!done && !running && r.code.isNotEmpty()) {
       Spacer(Modifier.height(6.dp))
       Txt(LabText.blocked(r.code).ifEmpty { r.code }, Ty.Small, p.red)
@@ -239,13 +236,13 @@ private fun LabLocalCard(r: LabLocalRow, settings: LabSettings, onCancel: (Strin
     val ml = LabLogic.metricsLine(r.metrics)
     if (ml.isNotEmpty()) {
       Spacer(Modifier.height(6.dp))
-      T(ml, 12, p.grey, mono = true, lineHeight = 17)
+      CodeText(ml, 12, p.grey)
     }
     val txt = r.previewText ?: r.rawText
     if (!txt.isNullOrEmpty()) {
       Spacer(Modifier.height(8.dp))
       RawBox(
-        txt.take(700) + if (txt.length > 700) "\n……（共 ${txt.length} 字，复制可看全部）" else "",
+        txt.take(700) + if (txt.length > 700) "\n…（共 ${txt.length} 字，复制可看全部）" else "",
       )
       if (r.redactions > 0) {
         Txt("已抹掉 ${r.redactions} 处敏感内容（${r.redactKinds.joinToString("、")}）", Ty.Small, p.grey, Modifier.padding(top = 4.dp))
@@ -273,7 +270,7 @@ internal fun LabHistorySection(rows: List<LabControl.HistoryRow>?, onClear: () -
   val p = LocalPal.current
   SectionLabel("历史", rows?.let { "最近 ${it.size} 条" })
   if (rows == null) {
-    Txt("读取中……", Ty.Body, p.grey, Modifier.padding(horizontal = Dim.Edge))
+    Txt("读取中…", Ty.Body, p.grey, Modifier.padding(horizontal = Dim.Edge))
     return
   }
   if (rows.isEmpty()) {

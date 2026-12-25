@@ -17,7 +17,7 @@ sealed interface Route {
   data object AppSettings : Route
 
   data object Welcome : Route
-  /** 一键创建 · 进度 */
+  /** 建第一台、新建时的进度 */
   data object Preparing : Route
   /** 新建虚拟手机（名字、系统、引擎、Root、硬件摘要合在一页） */
   data object NewSystem : Route
@@ -35,7 +35,7 @@ sealed interface Route {
   data class Transfer(val id: String) : Route
   /** 从虚拟机取回文件：看虚拟机里的目录、多选 */
   data class GuestFiles(val id: String) : Route
-  /** 一键自检 */
+  /** 自检 */
   data class SelfCheck(val id: String) : Route
   /** 开发者选项 → 同址逐项测试 */
   data class CohostCheck(val id: String) : Route

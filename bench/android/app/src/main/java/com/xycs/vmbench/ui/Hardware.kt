@@ -18,6 +18,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -38,86 +39,106 @@ import kotlin.math.roundToInt
 /** 固定的分辨率（和 VmStore.RES 的下标一样） */
 private val RES_LABEL = arrayOf("720p", "1080p", "1080 长屏")
 
-private class HostMem(val total: Long, val auto: Int, val avail: Long)
+private val EDGE = Modifier.padding(horizontal = Dim.Edge)
+private val UNDER = EDGE.padding(top = 10.dp)
 
-/**
- * 四组选项，直接放在页面上（没有卡片底）：核数；内存自动或者自己定（拖滑块，太大了会提醒）；屏幕跟随手机（四档清晰度）或者固定的；显示大小一行。
- * enabled = false 时全部不可改（开着的虚拟手机）；lockedHint = 在最上面说一句为什么（页面自己说了就传 false）。
- */
-@Composable
-fun HardwareCard(
-  cpus: Int,
-  memMb: Int,
-  res: Int,
-  dpi: Int,
-  enabled: Boolean,
-  onCpus: (Int) -> Unit,
-  onMem: (Int) -> Unit,
-  onRes: (Int) -> Unit,
-  onDpi: (Int) -> Unit,
-  lockedHint: Boolean = false,
-) {
-  val p = LocalPal.current
-  val edge = Modifier.padding(horizontal = Dim.Edge).padding(top = 10.dp)
-  Column {
-    if (lockedHint) Txt("开着时硬件不能改，先关机。", Ty.Body, p.grey, Modifier.padding(horizontal = Dim.Edge))
-
-    // 处理器
-    // 准确的核数要读一个系统文件，放后台；读出来前先用进程看到的
-    val seen = remember { Runtime.getRuntime().availableProcessors().let { minOf(it, VmStore.KERNEL_MAX_CPUS) to it } }
-    val (maxC, cores) = rememberOff(seen) { VmStore.maxCpus() to VmStore.hostCores() }
-    val list = CPU_CHOICES.filter { it <= maxC }.ifEmpty { listOf(maxC) }
-    HwTitle(Ic.Chip, "处理器", "你的手机有 $cores 核")
-    OptionGroup(
-      list.map { Option("$it 核", when { it == list.first() && list.size > 1 -> "省电"; it >= cores -> "全部核心"; it >= 6 -> "多开应用"; else -> "平时够用" }) },
-      list.indexOf(cpus), { onCpus(list[it]) }, edge, enabled, "处理器",
-    )
-
-    MemoryPart(memMb, enabled, onMem, edge)
-    ScreenPart(res, enabled, onRes, edge)
-
-    val items = VmStore.DPIS.map { if (it == 0) "自动（${VmStore.autoDpiForRes(res)}）" else "$it" }
-    val at = VmStore.DPIS.indexOf(dpi).coerceAtLeast(0)
-    ListGroup(Modifier.padding(top = 8.dp)) {
-      ListRow(
-        "显示大小（DPI）", "越大，字和图标越大", value = if (enabled) items[at] else "先关机", icon = Ic.Gauge, chevron = true, enabled = enabled, divider = false,
-        onClick = { AppState.choose("显示大小（DPI）", items, at) { onDpi(VmStore.DPIS[it]) } },
-      )
+/** 能选几核：手机有的才列。现在选着的不在里面也列出来 */
+internal fun cpuPicks(maxCpus: Int, cores: Int, now: Int): List<Pair<Int, String>> {
+  val l = CPU_CHOICES.filter { it <= maxCpus } + now
+  return l.distinct().sorted().map {
+    it to when {
+      it == 4 -> "推荐"
+      it == 2 -> "省电"
+      it == cores -> "全部核心"
+      it == 6 -> "多开应用"
+      else -> "$it 个核心"
     }
   }
 }
 
-@Composable
-private fun HwTitle(icon: ImageVector, text: String, hint: String?) = SectionTitle(text, icon = icon, hint = hint, top = 18.dp)
+/** 能选多少内存：自动、2 GB，和手机放得下的两档大的；说明按占手机内存的多少写。现在选着的不在里面也列出来 */
+internal fun memPicks(totalMb: Long, now: Int): List<Pair<Int, String>> {
+  val auto = VmStore.autoMemMb(totalMb).toInt()
+  val more = listOf(3072, 4096, 6144, 8192, 12288, 16384).filter { it > auto + 512 && it <= maxMem(totalMb) }.take(2)
+  val l = ((if (auto > VmStore.MIN_MEM_MB) listOf(VmStore.MIN_MEM_MB) else emptyList()) + more + now).filter { it > 0 }.distinct().sorted()
+  return listOf(0 to "${VmStore.memText(auto.toLong())}，推荐") + l.map {
+    it to when {
+      it > totalMb * 0.55 -> "容易被关掉"
+      it > totalMb * 0.45 -> "手机会偏紧"
+      it == VmStore.MIN_MEM_MB -> "最省"
+      it > auto -> "多一些"
+      else -> "省一些"
+    }
+  }
+}
 
+private fun maxMem(totalMb: Long) = maxOf(3072L, (totalMb - 3072) / 512 * 512).toInt()
+
+/** 处理器：新建页和这台的设置是同一个 */
 @Composable
-private fun MemoryPart(memMb: Int, enabled: Boolean, onMem: (Int) -> Unit, edge: Modifier) {
+internal fun CpuPart(cpus: Int, enabled: Boolean, onCpus: (Int) -> Unit) {
+  // 准确的核数要读一个系统文件，放后台；读出来前先用进程看到的
+  val seen = remember { Runtime.getRuntime().availableProcessors().let { minOf(it, VmStore.KERNEL_MAX_CPUS) to it } }
+  val (max, cores) = rememberOff(seen) { VmStore.maxCpus() to VmStore.hostCores() }
+  val l = cpuPicks(max, cores, cpus)
+  Column {
+    HwTitle(Ic.Chip, "处理器", "你的手机有 $cores 核")
+    OptionGroup(l.map { Option("${it.first} 核", it.second) }, l.indexOfFirst { it.first == cpus }, { onCpus(l[it].first) }, UNDER, enabled, "处理器")
+  }
+}
+
+private class HostMem(val total: Long, val avail: Long)
+
+private var lastMem: HostMem? = null  // 再进来时先用上次问到的，不闪
+
+/** 内存：几档常用的，要别的数点「自己定」拖滑块；太大了会提醒。新建页和这台的设置是同一个 */
+@Composable
+internal fun MemPart(memMb: Int, enabled: Boolean, onMem: (Int) -> Unit) {
   val p = LocalPal.current
   // 有虚拟机开着（不一定是这一台）：手机可用的内存被它占了一大块，换开这一台前它要先关，不拿来比
   val idle by remember { derivedStateOf { AppState.tick; !engine.running() && !engine.busy } }
   // 手机一共多少、现在可用多少都要问系统（binder）
-  val h = rememberOff<HostMem?>(null, idle) { store.totalRamMb().let { HostMem(it, VmStore.autoMemMb(it).toInt(), if (idle) store.availRamMb() else 0L) } } ?: run {
-    HwTitle(Ic.MemoryBars, "内存", null)
-    return
+  val h = rememberOff(lastMem, idle) { HostMem(store.totalRamMb(), if (idle) store.availRamMb() else 0L).also { lastMem = it } }
+  Column {
+    HwTitle(Ic.MemoryBars, "内存", h?.let { "你的手机有 " + VmStore.memText(it.total / 512 * 512) })
+    if (h == null) return@Column
+    var fine by remember { mutableStateOf(false) }
+    val l = memPicks(h.total, if (fine) 0 else memMb)  // 正在拖的数写在滑块上面，不跟着加一格
+    OptionGroup(
+      l.map { Option(if (it.first == 0) "自动" else VmStore.memText(it.first.toLong()), it.second) }, l.indexOfFirst { it.first == memMb }, { onMem(l[it].first) }, UNDER, enabled, "内存",
+    )
+    val mem = if (memMb > 0) memMb.toLong() else VmStore.autoMemMb(h.total)
+    if (fine) {
+      Txt("自己定：" + VmStore.memText(mem), Ty.Link, modifier = UNDER)
+      MemorySlider(mem.toInt().coerceIn(VmStore.MIN_MEM_MB, maxMem(h.total)), VmStore.MIN_MEM_MB, maxMem(h.total), 512, enabled, onMem, EDGE)
+    }
+    val warn = MemGive.warn(mem, h.total, h.avail, memMb == 0)
+    Row(EDGE.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+      Txt(warn ?: "用到才真正占用", Ty.Small, if (warn != null) p.ink else p.grey, Modifier.weight(1f).padding(top = 8.dp, bottom = 4.dp))
+      if (enabled && !fine) {
+        Spacer(Modifier.width(12.dp))
+        LinkButton("自己定", { fine = true }, pad = 0.dp)
+      }
+    }
   }
-  val min = VmStore.MIN_MEM_MB
-  val max = maxOf(3072L, (h.total - 3072) / 512 * 512).toInt()
-  val mem = (if (memMb > 0) memMb else h.auto).coerceIn(min, max)
-  var last by remember { mutableStateOf(mem) }  // 在「自动」和「自己定」之间切换，回来还是刚才那个数
-  if (memMb > 0) last = mem
-  HwTitle(Ic.MemoryBars, "内存", "你的手机有 " + VmStore.memText(h.total / 512 * 512))
-  OptionGroup(
-    listOf(Option("自动", VmStore.memText(h.auto.toLong()) + "，推荐"), Option("自己定", if (memMb > 0) VmStore.memText(mem.toLong()) else "拖着选")),
-    if (memMb > 0) 1 else 0, { onMem(if (it == 0) 0 else last) }, edge, enabled, "内存",
-  )
-  if (memMb > 0) MemorySlider(mem, min, max, 512, enabled, onMem, Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp))
-  val warn = MemGive.warn(mem.toLong(), h.total, h.avail, memMb == 0)
-  if (warn != null) Row(Modifier.padding(horizontal = Dim.Edge).padding(top = 10.dp)) {
-    AppIcon(Ic.Warn, null, p.ink, Dim.IconRow)
-    Spacer(Modifier.width(Dim.IconGap))
-    Txt(warn, Ty.Body, p.ink, Modifier.weight(1f))
-  } else Txt("用到才真正占用", Ty.Small, p.grey, Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp))
 }
+
+/** 屏幕：跟随手机（四档清晰度）或者固定的；下面一行显示大小。新建的「更多设置」和这台的设置是同一个 */
+@Composable
+internal fun ScreenParts(res: Int, dpi: Int, enabled: Boolean, onRes: (Int) -> Unit, onDpi: (Int) -> Unit) = Column {
+  ScreenPart(res, enabled, onRes, UNDER)
+  val items = VmStore.DPIS.map { if (it == 0) "自动（${VmStore.autoDpiForRes(res)}）" else "$it" }
+  val at = VmStore.DPIS.indexOf(dpi).coerceAtLeast(0)
+  ListGroup(Modifier.padding(top = 8.dp)) {
+    ListRow(
+      "显示大小（DPI）", "越大，字和图标越大", value = if (enabled) items[at] else "先关机", icon = Ic.Gauge, chevron = true, enabled = enabled, divider = false,
+      onClick = { AppState.choose("显示大小（DPI）", items, at) { onDpi(VmStore.DPIS[it]) } },
+    )
+  }
+}
+
+@Composable
+private fun HwTitle(icon: ImageVector, text: String, hint: String?) = SectionTitle(text, icon = icon, hint = hint, top = 22.dp)
 
 @Composable
 private fun ScreenPart(res: Int, enabled: Boolean, onRes: (Int) -> Unit, edge: Modifier) {

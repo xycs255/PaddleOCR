@@ -285,17 +285,19 @@ class JourneyTest {
     fakeImage()
     val x = store.create("主力机")
     val y = store.create("名字特别长的那一台")
-    assertEquals("开机", startLabel(y, "开机"))
+    assertNull(otherRunning(y))
     val p = running(x, true)
-    assertEquals("关掉「主力机」并开这台", startLabel(y, "开机"))
-    assertEquals("再开一次", startLabel(x, "再开一次"))
-    assertTrue(canPressStart(y))
+    assertEquals("主力机", otherRunning(y)!!.name)
+    assertNull("它自己开着，不算挡着自己", otherRunning(x))
+    assertFalse(waitingToStart(y))
     startVm(y)
     assertFalse("没确认就关了", p.killed || engine.shuttingDown)
     val d = AppState.dialog!!
+    assertEquals("关掉主力机，开名字特别长的那一台？", d.title)
+    assertEquals("关掉并开机", d.confirm)
     assertTrue(d.message, d.message!!.contains("没保存的内容会丢"))
     engine.current = y
-    assertEquals("关掉「名字特别长的那…」并开这台", startLabel(x, "开机"))
+    assertEquals("名字特别长的那一台", otherRunning(x)!!.name)
   }
 
   // ---- 重开 App ----
@@ -508,9 +510,9 @@ class JourneyTest {
     for (i in ACCENTS.indices) for (dark in listOf(false, true)) {
       val p = Pal(dark, i)
       val n = "${ACCENTS[i].name}${if (dark) "深" else "浅"}"
-      assertTrue("$n 按钮", contrast(p.accent, p.onAccent) >= 4.5f)
-      for ((w, bg) in listOf("底" to p.bg, "卡片" to p.card, "二级卡片" to p.card2, "淡底" to p.accentSoft))
-        assertTrue("$n 字在$w 上", contrast(p.accentText, bg) >= 4.5f)
+      assertTrue("$n 按钮", contrast(p.violet, p.onViolet) >= 4.5f)
+      for ((w, bg) in listOf("底" to p.bg, "卡片" to p.surface, "二级卡片" to p.tonal, "淡底" to p.violetWash))
+        assertTrue("$n 字在$w 上", contrast(p.violetText, bg) >= 4.5f)
     }
   }
 

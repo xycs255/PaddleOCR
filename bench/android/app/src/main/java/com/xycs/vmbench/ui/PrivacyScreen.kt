@@ -2,7 +2,6 @@ package com.xycs.vmbench
 
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -69,7 +68,7 @@ fun PrivacyScreen(c: VmConfig) {
       Txt(
         "这里只管${c.name}，管不到你手机自带的系统。它里面的应用真的在用时才去读，不用了马上停。\n" +
           "剪贴板共享后，复制的文字两边互通，密码也会过去。\n" +
-          "防截屏打开后，它开着时手机截不到、录不到这个 App，投屏和最近任务里也没有；「工具」里自己的截图和录屏照常能用。\n" +
+          "防截屏打开后，它开着时手机的截图、录屏、投屏和最近任务里都没有这个 App；「工具」里自己的截图和录屏照常能用。\n" +
           "以后不想给了，在这里改成关闭；在手机设置里收回权限，手机会把虚拟机一起关掉。",
         Ty.Small, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge).padding(top = 14.dp),
       )
@@ -77,29 +76,19 @@ fun PrivacyScreen(c: VmConfig) {
   }
 }
 
-/** 现在正在读什么：一样一条，能当场关掉。没在读是安静的一条；这台关着、还没开好就不放 */
+/** 现在正在读什么（[ReadingBars]）。没在读是安静的一条；这台关着、还没开好就不放 */
 @Composable
 private fun NowBars(c: VmConfig) {
   AppState.tick
-  val e = engine
-  if (!e.isRunning(c) || !e.booted()) return
-  val r = Readings.now
-  fun since(ms: Long) = if (ms > 0) fmtTime(ms) + " 开始" else null
-  Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-    if (r.loc != LocRead.None) ReadingBar(
-      if (r.loc == LocRead.Fine) "正在读取你的准确位置" else "正在读取你的大概位置", since(r.locSince), Ic.Location, "关掉定位" to { e.setLocation(c, DevHub.OFF, 0.0, 0.0) },
-    )
-    if (r.camera) ReadingBar("正在读取你的镜头", listOfNotNull(e.cam.now().ifEmpty { null }, since(r.cameraSince)).joinToString("，"), Ic.Camera, "关掉相机" to { e.setCamera(c, CamHub.OFF) })
-    if (r.sensors) ReadingBar("正在读取你的晃动", listOfNotNull(e.dev.sensorsNow().ifEmpty { null }, since(r.sensorsSince)).joinToString("，"), Ic.Sensors, "关掉传感器" to { turnSensors(c, false) })
-    if (!r.any) {
-      if (!VmGfx.canDevices()) ReadingBar("暂时看不到它在读什么", null)
-      else ReadingBar("现在没在读你的位置", privacyNow(c).let { if (it.isEmpty()) null else "给它的是：$it" } ?: when (c.location) {
-        DevHub.OFF -> "问起定位，什么都拿不到"
-        DevHub.FIXED -> "问起定位，只会拿到你选的地方"
-        else -> "一开始读，这里就会写出来"
-      })
-    }
-  }
+  if (!engine.isRunning(c) || !engine.booted()) return
+  val m = Modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp)
+  if (Readings.now.any) ReadingBars(c, m)
+  else if (!VmGfx.canDevices()) ReadingBar("暂时看不到它在读什么", null, modifier = m)
+  else ReadingBar("现在没在读你的位置", privacyNow(c).let { if (it.isEmpty()) null else "给它的是：$it" } ?: when (c.location) {
+    DevHub.OFF -> "问起定位，什么都拿不到"
+    DevHub.FIXED -> "问起定位，只会拿到你选的地方"
+    else -> "一开始读，这里就会写出来"
+  }, modifier = m)
 }
 
 @Composable
@@ -175,7 +164,7 @@ private fun LocationPart(c: VmConfig, f: PermFacts) {
   val refused = Refused.location && f.location == DevHub.NONE
   val coarse = Refused.exact && f.location != DevHub.FINE
   // 没有前台服务，手机不让后台的 App 用定位
-  val away = if (f.away) "。切到别的 App 时会停（后台常驻通知关着）" else ""
+  val away = if (f.away) "。切到别的 App 时会停（设置里的「留在后台」关着）" else ""
   PermPart(
     Ic.Location, "定位",
     listOf(
@@ -198,7 +187,7 @@ private fun LocationPart(c: VmConfig, f: PermFacts) {
       c.location == DevHub.FUZZY -> PermNote("只说在哪一片（约 3 公里见方），不给准确位置；有时会离得很近$away")
       c.location == DevHub.REAL -> PermNote("手机在哪，虚拟机就在哪$away")
     }
-    if (problem != null) PermNote("${problem.say}，虚拟机收不到位置", true, wayOut(problem)?.let { "去打开" to it })
+    if (problem != null) PermNote("${problem.say}，虚拟机收不到位置", true, wayOut(problem)?.let { "去设置" to it })
   }
 }
 
@@ -234,7 +223,7 @@ private fun CameraPart(c: VmConfig, f: PermFacts) {
       dead -> PermNote("这个系统里没接上，虚拟机用不了相机", true)
       c.camera == CamHub.REAL -> PermNote("手机的前后相机。切到别的 App 时先停")
     }
-    if (problem != null) PermNote("$problem，虚拟机里是黑的画面", true, if (f.camera) null else "去打开" to { AppState.host.openAppInfo() })
+    if (problem != null) PermNote("$problem，虚拟机里是黑的画面", true, if (f.camera) null else "去设置" to { AppState.host.openAppInfo() })
   }
 }
 

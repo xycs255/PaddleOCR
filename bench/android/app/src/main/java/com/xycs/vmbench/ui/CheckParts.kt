@@ -49,12 +49,18 @@ internal fun RunCard(title: String, text: String, button: String, why: String?, 
   }
 }
 
-/** 开很短的虚拟机也受子进程限制管：没停用就先说 */
+/**
+ * 「要先停用子进程限制」：没停用、又用得到（show，默认是选了快速模式）时才出现，没有就不占地方。
+ * 开很短的虚拟机也受它管。自己读 tick：从开发者选项回来、换了模式都重新判断
+ */
 @Composable
-internal fun LimitNote(show: Boolean) {
+internal fun LimitNote(show: Boolean? = null, modifier: Modifier = Modifier) {
   val off = rememberOff<Boolean?>(null, AppState.tick) { phantomLimitOff() }
-  if (show && off == false)
-    Callout("要先停用子进程限制", Tone.Warn, Ic.Warn, CalloutStyle.Box, action = "去设置" to { AppState.host.openDevSettings() }, modifier = Modifier.padding(top = 12.dp))
+  if (off == false && (show ?: (engine.runMode() == 1)))
+    Callout(
+      "要先停用子进程限制，不然" + if (show == null) "快速模式开不了机" else "测不了", Tone.Warn, Ic.Warn, CalloutStyle.Box,
+      action = "去设置" to { AppState.host.openDevSettings() }, modifier = modifier.padding(top = 12.dp),
+    )
 }
 
 /** 结果最上面那几行：结论、什么时候测的、是不是旧版本测的 */
@@ -99,7 +105,7 @@ internal fun ResultRow(
 internal fun RawBox(text: String, modifier: Modifier = Modifier) {
   val p = LocalPal.current
   Box(modifier.fillMaxWidth().clip(RoundedCornerShape(Dim.ROption)).background(p.console).horizontalScroll(rememberScrollState()).padding(12.dp)) {
-    T(text, 12, p.consoleText, mono = true, lineHeight = 17)
+    CodeText(text, 12, p.ink)
   }
 }
 

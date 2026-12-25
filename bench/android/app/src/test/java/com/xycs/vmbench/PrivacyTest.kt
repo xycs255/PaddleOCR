@@ -261,7 +261,7 @@ class PrivacyTest {
     done()
   }
 
-  /** 去打开：带到真能解决的那一页，解决不了的没有按钮 */
+  /** 去设置：带到真能解决的那一页，解决不了的没有按钮 */
   @Test fun theButtonGoesWhereItHelps() {
     val to = DevHub.Trouble.values().associateWith { t ->
       wayOut(t)?.let { it(); shadowOf(a).nextStartedActivity.action }
@@ -291,7 +291,7 @@ class PrivacyTest {
       for (on in listOf(true, false)) {
         store.prefs().edit().putBoolean("fgService", on).commit()
         shot("7-$how-$on")
-        assertTrue(labels(), labels().lines().contains(say + if (on) "" else "。切到别的 App 时会停（后台常驻通知关着）"))
+        assertTrue(labels(), labels().lines().contains(say + if (on) "" else "。切到别的 App 时会停（设置里的「留在后台」关着）"))
       }
     }
     store.prefs().edit().remove("fgService").commit()

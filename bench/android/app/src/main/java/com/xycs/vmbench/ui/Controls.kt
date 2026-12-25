@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -29,9 +28,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -62,8 +59,8 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -149,39 +146,18 @@ fun ToggleRow(
   }
 }
 
-// ---------------- 分段标签 / 这台的标签页 ----------------
+// ---------------- 分段标签 ----------------
 
-/** 没有说明的选项组（核数、分辨率、深浅）：整体当单选组读；放不下就竖着排。badges 给某一项后面挂东西；height 不再用 */
+/** 没有说明的选项组（核数、分辨率、深浅）：整体当单选组读；放不下就竖着排。badges 给某一项后面挂东西 */
 @Composable
 fun SegTabs(
   items: List<String>,
   selected: Int,
   onSelect: (Int) -> Unit,
   enabled: Boolean = true,
-  height: Dp = Dim.Touch,
   badges: Map<Int, @Composable () -> Unit> = emptyMap(),
   modifier: Modifier = Modifier,
 ) = OptionGroup(items.map { Option(it) }, selected, onSelect, modifier, enabled = enabled, badges = badges)
-
-enum class VmTab { Overview, Settings, Root, Logs }
-
-/** 这台虚拟手机的标签：概览 / 设置 / Root / 日志（出错条数挂在「日志」上）。切换是换掉栈顶，返回键不会一层层退 */
-@Composable
-fun VmTabs(c: VmConfig, current: VmTab) {
-  val badge: @Composable () -> Unit = { LiveTick { val n = errorBadge(c); if (n > 0) CountBadge(n) } }
-  Box(Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp, bottom = 4.dp)) {
-    SegTabs(listOf("概览", "设置", "Root", "日志"), current.ordinal, { i ->
-      if (i != current.ordinal) AppState.replaceTop(
-        when (i) {
-          0 -> Route.Detail(c.id)
-          1 -> Route.VmSettings(c.id)
-          2 -> Route.Ksu(c.id)
-          else -> Route.Log(c.id)
-        },
-      )
-    }, badges = mapOf(3 to badge))
-  }
-}
 
 // ---------------- 筛选 / 命令小标签 ----------------
 
@@ -214,15 +190,15 @@ fun CommandChip(text: String, onClick: () -> Unit, accentPlus: Boolean = false) 
       verticalAlignment = Alignment.CenterVertically,
     ) {
       if (accentPlus) {
-        T("+", 12, p.accentText, FontWeight.SemiBold, mono = true)
+        CodeText("+", 12, p.violetText, weight = FontWeight.SemiBold)
         Spacer(Modifier.width(4.dp))
       }
-      T(text, 12, p.text2, mono = true, maxLines = 1)
+      CodeText(text, 12, p.grey, maxLines = 1)
     }
   }
 }
 
-// ---------------- 选项卡 / 虚线卡 ----------------
+// ---------------- 选项卡 ----------------
 
 /** 单选卡片（引擎、要复制哪台）：选中 2 的 violet 边、名字变色、右边打勾；content 放卡片下半部分（比如对比块） */
 @Composable
@@ -233,10 +209,8 @@ fun ChoiceCard(
   onClick: () -> Unit,
   enabled: Boolean = true,
   icon: ImageVector? = null,
-  iconTone: Tone = Tone.Neutral,
   badge: String? = null,
   badgeTone: Tone? = null,
-  radius: Dp = Dim.RCard,
   subTone: Tone? = null,
   content: (@Composable ColumnScope.() -> Unit)? = null,
   modifier: Modifier = Modifier,
@@ -274,28 +248,6 @@ fun ChoiceCard(
     }
     if (content != null) content()
   }
-}
-
-/** 「加一个」的块（新建、导入系统文件、自定义内核）：灰底，和灰按钮一个意思。inset = 左右留 20（放进横向列表时传 false 并自己定宽） */
-@Composable
-fun DashedCard(
-  onClick: (() -> Unit)?,
-  radius: Dp = Dim.RCard,
-  enabled: Boolean = true,
-  modifier: Modifier = Modifier,
-  inset: Boolean = true,
-  content: @Composable RowScope.() -> Unit,
-) {
-  val p = LocalPal.current
-  Row(
-    modifier.then(if (inset) Modifier.padding(horizontal = Dim.Edge).fillMaxWidth() else Modifier)
-      .then(if (!enabled) Modifier.semantics { disabled() } else Modifier)
-      .tap(onClick, enabled, Role.Button, ring = Dim.RCard)
-      .clip(RoundedCornerShape(Dim.RCard)).background(p.tonal)
-      .heightIn(min = Dim.Button).padding(horizontal = 16.dp, vertical = 12.dp),
-    verticalAlignment = Alignment.CenterVertically,
-    content = content,
-  )
 }
 
 // ---------------- 提示条 ----------------
@@ -357,15 +309,6 @@ fun Callout(
   }
 }
 
-/** 同址模式要先停用「子进程限制」：选了同址模式又没停用时才出现 */
-@Composable
-fun PhantomLimitCallout() {
-  AppState.tick  // 自己读 tick：从开发者选项回来、换了模式都重新判断
-  if (engine.runMode() == 1 && phantomLimitOff() == false)
-    Callout("同址模式要先停用子进程限制，不然开不了机", Tone.Warn, Ic.Warn, CalloutStyle.Box,
-      action = "去打开" to { AppState.host.openDevSettings() })
-}
-
 // ---------------- 输入框 ----------------
 
 /**
@@ -394,7 +337,7 @@ fun AppTextField(
   val shape = RoundedCornerShape(radius)
   val useMono = mono || console
   val style = TextStyle(
-    color = if (console) p.consoleText else p.text, fontSize = if (console) 13.sp else 16.sp, fontWeight = FontWeight.Normal,
+    color = p.ink, fontSize = if (console) 13.sp else 16.sp, fontWeight = FontWeight.Normal,
     fontFamily = if (useMono) Mono else androidx.compose.ui.text.font.FontFamily.Default,
     lineHeight = if (console) 21.sp else 22.sp,
   )
@@ -403,23 +346,25 @@ fun AppTextField(
   BasicTextField(
     value = value, onValueChange = onChange, enabled = enabled, textStyle = style,
     keyboardOptions = kb, keyboardActions = KeyboardActions(onDone = { onDone?.invoke() }),
-    singleLine = single, minLines = minLines, cursorBrush = SolidColor(p.accent), interactionSource = src,
+    singleLine = single, minLines = minLines, cursorBrush = SolidColor(p.violet), interactionSource = src,
     modifier = modifier.fillMaxWidth().then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
     decorationBox = { inner ->
       Row(
         Modifier.fillMaxWidth().heightIn(min = Dim.ButtonBig).clip(shape)
-          .background(if (console) p.console else p.card)
+          .background(if (console) p.console else p.surface)
           .border(if (focused) 2.dp else 1.dp, if (focused) p.violet else if (console) p.line else p.edge, shape)
           .padding(horizontal = 16.dp, vertical = if (console) 14.dp else 10.dp),
         verticalAlignment = if (single) Alignment.CenterVertically else Alignment.Top,
       ) {
         Box(Modifier.weight(1f)) {
-          if (value.isEmpty() && hint.isNotEmpty()) T(hint, if (console) 13 else 16, p.text3, mono = useMono, maxLines = 1)
+          if (value.isEmpty() && hint.isNotEmpty()) {
+            if (useMono) CodeText(hint, if (console) 13 else 16, p.grey, maxLines = 1) else BasicText(hint, style = style.copy(color = p.grey), maxLines = 1, overflow = TextOverflow.Ellipsis)
+          }
           inner()
         }
         if (counter != null) {
           Spacer(Modifier.width(10.dp))
-          T(counter, 12, p.text3, mono = true, maxLines = 1)
+          Txt(counter, Ty.Tiny, p.grey, maxLines = 1)
         }
       }
     },

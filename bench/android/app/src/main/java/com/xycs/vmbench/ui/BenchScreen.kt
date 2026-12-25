@@ -40,7 +40,7 @@ private fun BenchRun() {
   val vmOn = e.running() || e.busy
   ListGroup {
     ListRow(
-      "手机上", if (busy) "测着……" else "直接在手机上跑", value = if (busy) null else "开始", chevron = true, enabled = !busy,
+      "手机上", if (busy) "测着…" else "直接在手机上跑", value = if (busy) null else "开始", chevron = true, enabled = !busy,
       icon = Ic.Phone, onClick = { e.runBench(false) },
     )
     ListRow(

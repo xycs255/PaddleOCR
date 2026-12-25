@@ -79,7 +79,7 @@ fun GuestFilesScreen(c: VmConfig) {
           for ((name, path) in GuestFiles.shortcuts()) FilterChipBtn(name, dir == GuestShell.raw(path), { enter(GuestShell.raw(path)) })
         }
         Row(Modifier.fillMaxWidth().padding(start = Dim.Edge, end = Dim.Edge).heightIn(min = Dim.Touch), verticalAlignment = Alignment.CenterVertically) {
-          T(GuestShell.show(dir), 12, p.grey, mono = true, maxLines = 2, modifier = Modifier.weight(1f))
+          CodeText(GuestShell.show(dir), 12, p.grey, maxLines = 2, modifier = Modifier.weight(1f))
           if (dir != GuestShell.raw(GuestFiles.root) && dir.startsWith(GuestShell.raw(GuestFiles.root) + "/"))
             LinkButton("上一级", { enter(dir.substring(0, dir.lastIndexOf('/'))) }, Ic.Up, pad = 0.dp)
         }
@@ -90,7 +90,7 @@ fun GuestFilesScreen(c: VmConfig) {
   ) {
     val got = now.got
     if (got == null) {
-      item("wait") { Hint(now.why ?: "正在读……", if (now.why != null) "再试一次" to { again++ } else null) }
+      item("wait") { Hint(now.why ?: "正在读…", if (now.why != null) "再试一次" to { again++ } else null) }
       return@AppPage
     }
     if (got.items.isEmpty()) item("none") { Hint("这个文件夹是空的", null) }

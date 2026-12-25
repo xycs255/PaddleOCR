@@ -86,64 +86,35 @@ internal fun Ts.style(color: Color, align: TextAlign? = null) = TextStyle(
   textAlign = align ?: TextAlign.Unspecified, lineHeightStyle = MidLine, fontFeatureSettings = "tnum",
 )
 
-/** 一段文字，字号、行高、字重用 [Ty] 里的一种。新页面用它，不用 [T] */
+/** 一段文字，字号、行高、字重用 [Ty] 里的一种 */
 @Composable
 fun Txt(text: String, ts: Ts, color: Color = LocalPal.current.ink, modifier: Modifier = Modifier, maxLines: Int = Int.MAX_VALUE, align: TextAlign? = null) {
   BasicText(text, modifier, style = ts.style(color, align), maxLines = maxLines, overflow = if (maxLines == Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis)
 }
 
-/** 以前的写法：自己给字号。代码、命令、日志 mono = true */
+/** 等宽字：代码、命令、日志、参数。别的文字一律用 [Txt] */
 @Composable
-fun T(
-  text: String,
-  size: Int = 15,
-  color: Color = LocalPal.current.text,
-  weight: FontWeight = FontWeight.Normal,
-  mono: Boolean = false,
-  modifier: Modifier = Modifier,
-  maxLines: Int = Int.MAX_VALUE,
-  align: TextAlign? = null,
-  lineHeight: Int? = null,
-  ls: Float = 0f,
-) {
+fun CodeText(text: String, size: Int = 13, color: Color = LocalPal.current.ink, modifier: Modifier = Modifier, maxLines: Int = Int.MAX_VALUE, weight: FontWeight = FontWeight.Normal) {
   BasicText(
-    text, modifier,
-    style = TextStyle(
-      color = color, fontSize = size.sp, fontWeight = weight, fontFamily = if (mono) Mono else FontFamily.Default,
-      textAlign = align ?: TextAlign.Unspecified, lineHeight = (lineHeight?.toFloat() ?: (size * 1.4f)).sp, letterSpacing = ls.sp,
-      fontFeatureSettings = if (mono) null else "tnum",
-    ),
-    maxLines = maxLines,
-    overflow = if (maxLines == Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis,
+    text, modifier, style = TextStyle(color = color, fontSize = size.sp, fontWeight = weight, fontFamily = Mono, lineHeight = (size * 1.45f).sp),
+    maxLines = maxLines, overflow = if (maxLines == Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis,
   )
-}
-
-/** 带样式片段的文字（高亮一小段用） */
-@Composable
-internal fun TRich(
-  text: androidx.compose.ui.text.AnnotatedString,
-  size: Int = 13,
-  color: Color = LocalPal.current.text2,
-  modifier: Modifier = Modifier,
-  lineHeight: Float = 1.5f,
-) {
-  BasicText(text, modifier, style = TextStyle(color = color, fontSize = size.sp, lineHeight = (size * lineHeight).sp))
 }
 
 /** 数字 + 小一点的单位，比如 「3.2」+「/5 GB」：单位用说明色 */
 @Composable
-fun MonoUnit(value: String, unit: String?, valueSize: Int = 18, unitSize: Int = 12, color: Color = LocalPal.current.text, modifier: Modifier = Modifier) {
+fun MonoUnit(value: String, unit: String?, valueSize: Int = 18, unitSize: Int = 12, color: Color = LocalPal.current.ink, modifier: Modifier = Modifier) {
   val p = LocalPal.current
   val s = buildAnnotatedString {
     withStyle(SpanStyle(fontFeatureSettings = "tnum", fontSize = valueSize.sp, fontWeight = FontWeight.SemiBold, color = color)) { append(value) }
-    if (unit != null) withStyle(SpanStyle(fontSize = unitSize.sp, fontWeight = FontWeight.Normal, color = p.text2)) { append(unit) }
+    if (unit != null) withStyle(SpanStyle(fontSize = unitSize.sp, fontWeight = FontWeight.Normal, color = p.grey)) { append(unit) }
   }
   BasicText(s, modifier, style = TextStyle(lineHeight = (valueSize * 1.3f).sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
 /** 线性图标（Ic.*）按颜色染色；纯装饰 desc = null，单独当按钮用的要给 desc */
 @Composable
-fun AppIcon(icon: ImageVector, desc: String?, tint: Color = LocalPal.current.text, size: Dp = 20.dp, modifier: Modifier = Modifier) {
+fun AppIcon(icon: ImageVector, desc: String?, tint: Color = LocalPal.current.ink, size: Dp = 20.dp, modifier: Modifier = Modifier) {
   Image(
     rememberVectorPainter(icon), contentDescription = desc, colorFilter = ColorFilter.tint(tint),
     modifier = modifier.size(size),
@@ -253,9 +224,9 @@ fun CircleIconButton(
 
 /**
  * 按钮的种类：Primary 主按钮（每页最多一个）；Secondary 灰按钮；Quit 灰底红字（关机、删除）；Danger 危险按钮（红边，会删东西的）；
- * Outline 描边按钮（高 44）；Tint 是以前的名字，和 Secondary 一样
+ * Outline 描边按钮（高 44）
  */
-enum class PillKind { Primary, Secondary, Danger, Tint, Quit, Outline }
+enum class PillKind { Primary, Secondary, Danger, Quit, Outline }
 
 /**
  * 按钮。height 默认按种类：主按钮、危险按钮 56，灰按钮 48，描边 44；对话框里的写 48.dp。字多了会换行，按钮跟着长高。
@@ -361,23 +332,20 @@ fun ChipButton(
 
 // ---------------- 卡片 ----------------
 
-/** 卡片：左右离屏幕边 20（已含），圆角 20（radius 再大也按 20），内边距 16，没有阴影。onClick 不为空时整张卡可点 */
+/** 卡片：左右离屏幕边 20（已含），圆角 20，内边距 16，没有阴影。onClick 不为空时整张卡可点 */
 @Composable
 fun AppCard(
   modifier: Modifier = Modifier,
-  radius: Dp = Dim.RCard,
   color: Color = LocalPal.current.surface,
   padding: PaddingValues = PaddingValues(16.dp),
   borderColor: Color? = null,
   onClick: (() -> Unit)? = null,
-  elevated: Boolean = false,
   content: @Composable ColumnScope.() -> Unit,
 ) {
-  val r = minOf(radius, Dim.RCard)
-  val shape = RoundedCornerShape(r)
+  val shape = RoundedCornerShape(Dim.RCard)
   Column(
     modifier.padding(horizontal = Dim.Edge).fillMaxWidth()
-      .tap(onClick, true, Role.Button, ring = r)
+      .tap(onClick, true, Role.Button, ring = Dim.RCard)
       .clip(shape).background(color)
       .then(if (borderColor != null) Modifier.border(1.dp, borderColor, shape) else Modifier)
       .padding(padding),
@@ -423,20 +391,10 @@ internal val LocalRowInset = staticCompositionLocalOf { 16.dp }
 
 /** 一组列表行：直接放在页面底色上，左右离边 20，没有卡片底（分隔线由行自己画） */
 @Composable
-fun ListGroup(modifier: Modifier = Modifier, radius: Dp = Dim.RCard, content: @Composable ColumnScope.() -> Unit) {
+fun ListGroup(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
   Column(modifier.padding(horizontal = Dim.Edge).fillMaxWidth()) {
     val me = this
     CompositionLocalProvider(LocalRowInset provides 0.dp) { me.content() }
-  }
-}
-
-/** 灰圆里一个图标（圆 36、图标 20）；tone 只管图标的颜色。「正在用」的写 [Disc] 的 inUse */
-@Composable
-fun IconTile(icon: ImageVector, tone: Tone = Tone.Neutral, size: Dp = 36.dp, radius: Dp = 18.dp, desc: String? = null) {
-  val p = LocalPal.current
-  val d = minOf(size, 44.dp)
-  Box(Modifier.size(d).clip(CircleShape).background(p.tonal), contentAlignment = Alignment.Center) {
-    AppIcon(icon, desc, if (tone == Tone.Danger || tone == Tone.Success) tone.fg(p) else p.ink, minOf(d * 0.56f, 22.dp))
   }
 }
 
@@ -488,7 +446,7 @@ internal fun RowScope.RowTitle(title: String, sub: String?, color: Color, subCol
 /**
  * 列表行：[图标] 标题（+副标题） [值] [trailing] [›]。最小高 56，有副标题 64；最后一行 divider = false。
  * icon 是行首的线性图标（22）；要圆底图标、缩略图用 leading。inUse = 标题后面的琥珀小标签（「定位使用中」）。
- * enabled = false：字变灰、点不动，箭头换成锁，value 写原因（「先关机」）。danger = 标题用红色。dividerInset 不再用（线总是从文字开始）。
+ * enabled = false：字变灰、点不动，箭头换成锁，value 写原因（「先关机」）。danger = 标题用红色。（线总是从文字开始）。
  */
 @Composable
 fun ListRow(
@@ -501,7 +459,6 @@ fun ListRow(
   onClick: (() -> Unit)? = null,
   danger: Boolean = false,
   divider: Boolean = true,
-  dividerInset: Dp = 0.dp,
   minHeight: Dp = if (sub != null) 64.dp else 56.dp,
   enabled: Boolean = true,
   titleBadge: String? = null,
@@ -538,9 +495,9 @@ fun ListRow(
 /** 状态字的几种（按钮的样子叫 PillKind） */
 enum class PillKind2 { Running, Booting, Failed, Stopped, ShuttingDown, InUse }
 
-/** 状态字：8 的圆点 + 14/600。运行中绿实心，已关机灰空心，开机中、正在关机紫实心，没开起来红实心。mini、halo 不再用 */
+/** 状态字：8 的圆点 + 14/600。运行中绿实心，已关机灰空心，开机中、正在关机紫实心，没开起来红实心 */
 @Composable
-fun StatusPill(kind: PillKind2, text: String, mini: Boolean = false, halo: Boolean = true) {
+fun StatusPill(kind: PillKind2, text: String) {
   val p = LocalPal.current
   val c = when (kind) {
     PillKind2.Running, PillKind2.InUse -> p.green
@@ -563,27 +520,6 @@ fun AmberTag(text: String) {
   val p = LocalPal.current
   Box(Modifier.heightIn(min = 20.dp).clip(RoundedCornerShape(Dim.RAmber)).background(p.amber).padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
     Txt(text, Ty.Tag, p.onAmber, maxLines = 1)
-  }
-}
-
-/** 模式标签（「快速模式」，前面可带 12dp 图标）；neutral = 灰底（GPU 直通那种） */
-@Composable
-fun ModeChip(text: String, icon: ImageVector?, neutral: Boolean = false, trailingBadge: String? = null) {
-  val p = LocalPal.current
-  val fg = if (neutral) p.text else p.accentText
-  Row(
-    Modifier.heightIn(min = 24.dp).clip(RoundedCornerShape(12.dp)).background(if (neutral) p.tonal else p.violetWash).padding(horizontal = 10.dp),
-    verticalAlignment = Alignment.CenterVertically,
-  ) {
-    if (icon != null) {
-      AppIcon(icon, null, fg, 12.dp)
-      Spacer(Modifier.width(5.dp))
-    }
-    T(text, 12, fg, FontWeight.Medium, maxLines = 1)
-    if (trailingBadge != null) {
-      Spacer(Modifier.width(6.dp))
-      Badge(trailingBadge, if (neutral) Tone.Accent else Tone.Neutral, height = 16.dp)
-    }
   }
 }
 

@@ -467,7 +467,7 @@ class LibraryShotTest {
     // 更多设置里：Root、屏幕、上网、运行方式都在
     tap("更多设置")
     t = page()
-    has(t, "KernelSU", "SukiSU-Nova", "不装", "跟随手机", "DPI", "上网", "快速模式（Beta）", "安全模式")
+    has(t, "KernelSU", "SukiSU-Nova", "不装", "跟随手机", "DPI", "上网", "快速模式", "Beta", "安全模式")
     tap("不装")
     assertEquals(VmConfig.ROOT_NONE, AppState.draft.root)
     // 从这里去别的系统、导入：回来替他选上

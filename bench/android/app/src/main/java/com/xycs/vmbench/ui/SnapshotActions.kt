@@ -34,7 +34,7 @@ internal fun rootShort(root: String): String = VmStore.rootName(root).replace("�
 /** 上次怎么关的，要不要提醒（拍快照、导出前说一声） */
 private fun fsNote(fs: Int): String = when (fs) {
   1 -> "\n\n上次没有正常关机，存下来的等于拔电源那一刻的样子；下次开机时系统会自己整理好。"
-  2 -> "\n\n注意：这台的 /data 记录着有错误，存下来的也一样带着错误。"
+  2 -> "\n\n注意：这台的数据盘记录着有错误，存下来的也一样带着错误。"
   else -> ""
 }
 
@@ -166,7 +166,7 @@ internal fun exportBackup(c: VmConfig, s: SnapshotStore.Snap? = null) {
     return
   }
   AppState.confirm(
-    "导出备份", "把" + (if (s == null) "这台现在的样子" else "快照「${s.name}」") + "存成一个文件，换手机、重装 App 以后能用「从备份文件导入」再建出来。\n\n" +
+    "导出备份", "把" + (if (s == null) "这台现在的样子" else "快照「${s.name}」") + "存成一个文件，换手机、重装 App 以后能用「从备份导入」再建出来。\n\n" +
       "备份没有加密，里面有这台的全部内容和登录的账号，请放好。压缩和检查要几分钟以上，中途可以取消。" + if (s == null) fsNote(fs) else "",
     "选位置",
   ) {

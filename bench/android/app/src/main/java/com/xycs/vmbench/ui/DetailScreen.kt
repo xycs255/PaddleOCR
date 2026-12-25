@@ -120,12 +120,6 @@ internal fun fmtDateTime(ms: Long): String {
   return String.format(Locale.ROOT, "%d月%d日 %02d:%02d", t.get(Calendar.MONTH) + 1, t.get(Calendar.DAY_OF_MONTH), t.get(Calendar.HOUR_OF_DAY), t.get(Calendar.MINUTE))
 }
 
-/** 10:21 */
-internal fun fmtTime(ms: Long): String {
-  val t = Calendar.getInstance().apply { timeInMillis = ms }
-  return String.format(Locale.ROOT, "%d:%02d", t.get(Calendar.HOUR_OF_DAY), t.get(Calendar.MINUTE))
-}
-
 /** 已开机 2 小时 14 分 */
 internal fun uptimeText(sec: Long): String = when {
   sec < 60 -> "刚开好"
@@ -239,8 +233,7 @@ private fun PhoneButtons(c: VmConfig, t: PhoneTop, canStart: Boolean) {
           PillButton("关机", { stopVm(c) }, Modifier.weight(1f), PillKind.Quit)
         }
       }
-      t.waiting -> PillButton("换到这台", {}, wide, busy = "正在换…")
-      t.other != null -> PillButton("换到这台", { startVm(c) }, wide, desc = "关掉${t.other}，换到${t.name}")
+      t.other != null -> SwitchHereButton(t.name, t.other, t.waiting, wide) { startVm(c) }
       else -> PillButton("开机", { startVm(c) }, wide, enabled = canStart)
     }
   }
@@ -260,9 +253,9 @@ private fun PhoneNotes(c: VmConfig, on: Boolean) {
 
 @Composable
 private fun PhoneOffNotes(c: VmConfig) {
-  Column(Modifier.padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+  Column(Modifier.padding(top = 12.dp)) {
     GpuSoftCallout(c)
-    PhantomLimitCallout()
+    LimitNote()
   }
 }
 
@@ -379,7 +372,7 @@ private fun allTools(c: VmConfig) {
     "截图" to { screenshot() },
     "输入文字" to { typeText() },
     "日志和命令行" to { AppState.go(Route.Log(c.id)) },
-    "一键自检" to { AppState.go(Route.SelfCheck(c.id)) },
+    "自检" to { AppState.go(Route.SelfCheck(c.id)) },
     "小窗" to { AppState.go(Route.Floating(c.id)) },
   )
   AppState.dialog = DialogSpec(
@@ -413,14 +406,14 @@ private fun LiveTiles(c: VmConfig) {
   val cpu = e.cpuPct
   val cpuTile = @Composable { m: Modifier ->
     MetricTile(
-      "处理器", if (cpu >= 0) "$cpu%" else "—", hint = "${c.cpus} 核", variant = TileVariant.Card,
+      "处理器", if (cpu >= 0) "$cpu%" else "—", hint = "${c.cpus} 核",
       viz = { if (cpu >= 0) Sparkline(series, p.violet, null, 28.dp, yMax = 100f) else Spacer(Modifier.height(28.dp)) }, modifier = m,
     )
   }
   val memTile = @Composable { m: Modifier ->
     MetricTile(
       "内存", if (rss > 0) String.format(Locale.ROOT, "%.1f", rss / 1024.0) else "—", unit = if (memCfg > 0) " / " + VmStore.memText(memCfg) else null,
-      hint = if (rss > 0 && memCfg > 0) "${(rss * 100 / memCfg).coerceAtMost(100)}%" else null, variant = TileVariant.Card,
+      hint = if (rss > 0 && memCfg > 0) "${(rss * 100 / memCfg).coerceAtMost(100)}%" else null,
       viz = {
         // 和左边折线一样高，两块底边对齐
         Column(Modifier.heightIn(min = 28.dp), verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically)) {
@@ -452,7 +445,6 @@ private fun DiskTile(c: VmConfig, modifier: Modifier) {
   val parts = if (u != null) sizeParts(u) else null
   MetricTile(
     "应用和数据", parts?.first ?: "—", unit = parts?.let { " " + it.second }, hint = "最多 ${VmStore.USERDATA_BYTES shr 30} GB",
-    variant = TileVariant.Card,
     viz = { ProgressBar(if (u != null) (u.toFloat() / VmStore.USERDATA_BYTES).coerceIn(0f, 1f) else 0f, height = 6.dp) },
     modifier = modifier.fillMaxWidth(),
   )

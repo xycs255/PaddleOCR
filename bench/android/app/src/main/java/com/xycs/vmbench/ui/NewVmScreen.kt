@@ -12,7 +12,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
 // 新建虚拟手机（v147 样稿 FNew）：系统、处理器、内存三个选项组，下面是名字、更多设置（Root、屏幕、上网、运行方式）、复制已有的一台，底部固定「创建」。
-// 创建走 Setup.beginNew()，状态机在 CreatingScreen。要读文件、问系统的（有哪些系统、手机内存、空间）都在后台算好（NewFacts）。
+// 创建走 Setup.beginNew()，状态机在 CreatingScreen。要读文件、问系统的（有哪些系统、带了哪些 Root、空间）都在后台算好（NewFacts）。
 
 /** 「4 核 · 3 GB · 720p」；memMb = 0 是自动档（按手机内存算） */
 internal fun newVmHwLine(cpus: Int, memMb: Int, res: Int): String {
@@ -25,7 +25,7 @@ internal class SystemPick(val key: String, val title: String, val sub: String)
 
 /** 这一页要读文件、问系统才知道的 */
 internal class NewFacts(
-  val systems: List<SystemPick>, val cores: Int, val maxCpus: Int, val totalMb: Long, val availMb: Long, val roots: List<Boolean>, val sizes: Map<String, Long>,
+  val systems: List<SystemPick>, val roots: List<Boolean>, val sizes: Map<String, Long>,
 )
 
 private var lastFacts: NewFacts? = null
@@ -33,19 +33,19 @@ private var lastFacts: NewFacts? = null
 private val ROOT_KEYS = listOf(VmConfig.ROOT_OFFICIAL, VmConfig.ROOT_NOVA, VmConfig.ROOT_NONE)
 private val ROOT_TITLES = listOf("KernelSU", "SukiSU-Nova", "不装")
 private val ROOT_HELP = listOf(
-  "官方的，开机就加载；管理器用「装 APK」装",
+  "官方的，开机就加载；管理器用「装应用」装",
   "SukiSU 的分支，带 KPM；配 SukiSU 管理器",
   "以后也能在这台的 Root 页装",
 )
 
-/** 后台线程调。idle = 没有虚拟机开着：这时才拿手机现在的可用内存来比（开着的那台换过去以前要先关，它占的不算） */
-private fun loadFacts(idle: Boolean): NewFacts {
+/** 后台线程调 */
+private fun loadFacts(): NewFacts {
   val vms = store.list()
   fun used(key: String) = vms.filter { it.system == key }.map { it.name }.let { if (it.isEmpty()) "" else " · " + usedBy(it) }
   val stock = SystemPick(VmConfig.STOCK, "Android 14 原版", "推荐 · " + (if (store.image.ready()) "已下载" else "要下载 ${AndroidImage.ZIP_SIZE / 1000000} MB") + used(VmConfig.STOCK))
   val gsis = store.gsis().map { SystemPick(VmConfig.gsi(it.id()), it.title(), "已下载" + used(VmConfig.gsi(it.id()))) }
   return NewFacts(
-    listOf(stock) + gsis, VmStore.hostCores(), VmStore.maxCpus(), store.totalRamMb(), if (idle) store.availRamMb() else 0L,
+    listOf(stock) + gsis,
     ROOT_KEYS.map { it == VmConfig.ROOT_NONE || BootLoader.canPatch(store.ctx, it) }, vms.associate { it.id to SnapshotStore.need(it.dir) },
   ).also { lastFacts = it }
 }
@@ -56,10 +56,10 @@ private fun rememberNewFacts(): NewFacts? {
     derivedStateOf {
       AppState.tick
       val e = engine
-      listOf(e.downloading, e.importingSys, e.gsi.doneId, e.job == null, !e.running() && !e.busy, store.list().size)
+      listOf(e.downloading, e.importingSys, e.gsi.doneId, e.job == null, store.list().size)
     }
   }
-  return rememberOff(lastFacts, key) { loadFacts(!engine.running() && !engine.busy) }
+  return rememberOff(lastFacts, key) { loadFacts() }
 }
 
 @Composable
@@ -78,8 +78,8 @@ fun NewVmScreen() {
       item("system") { SystemSection(f) }
       item("now") { LiveTick { OtherSystemNow() } }
       if (d.cloneFrom == null) {
-        item("cpu") { CpuSection(f) }
-        item("mem") { MemSection(f) }
+        item("cpu") { CpuPart(d.cpus, true) { d.cpus = it } }
+        item("mem") { MemPart(d.memMb, true) { d.memMb = it } }
       }
       item("rest") { RestSection(f) }
     }
@@ -119,63 +119,6 @@ private fun OtherSystemNow() {
     if (engine.importingSys && !engine.gsi.active) ListGroup {
       ListRow(importLabel(), icon = Ic.Document, chevron = true, divider = false, onClick = ::importFile)
     }
-  }
-}
-
-// ---------------- 处理器、内存 ----------------
-
-/** 能选几核：手机有的才列。现在选着的不在里面也列出来 */
-internal fun cpuPicks(maxCpus: Int, cores: Int, now: Int): List<Pair<Int, String>> {
-  val l = CPU_CHOICES.filter { it <= maxCpus } + now
-  return l.distinct().sorted().map {
-    it to when {
-      it == 4 -> "推荐"
-      it == 2 -> "省电"
-      it == cores -> "全部核心"
-      it == 6 -> "多开应用"
-      else -> "$it 个核心"
-    }
-  }
-}
-
-/** 能选多少内存：自动、2 GB，和手机放得下的两档大的；说明按占手机内存的多少写。现在选着的不在里面也列出来 */
-internal fun memPicks(totalMb: Long, now: Int): List<Pair<Int, String>> {
-  val auto = VmStore.autoMemMb(totalMb).toInt()
-  val max = maxOf(3072L, (totalMb - 3072) / 512 * 512).toInt()
-  val more = listOf(3072, 4096, 6144, 8192, 12288, 16384).filter { it > auto + 512 && it <= max }.take(2)
-  val l = ((if (auto > VmStore.MIN_MEM_MB) listOf(VmStore.MIN_MEM_MB) else emptyList()) + more + now).filter { it > 0 }.distinct().sorted()
-  return listOf(0 to "${VmStore.memText(auto.toLong())}，推荐") + l.map {
-    it to when {
-      it > totalMb * 0.55 -> "容易被关掉"
-      it > totalMb * 0.45 -> "手机会偏紧"
-      it == VmStore.MIN_MEM_MB -> "最省"
-      it > auto -> "多一些"
-      else -> "省一些"
-    }
-  }
-}
-
-@Composable
-private fun CpuSection(f: NewFacts) {
-  val d = AppState.draft
-  val l = cpuPicks(f.maxCpus, f.cores, d.cpus)
-  Column {
-    SectionTitle("处理器", icon = Ic.Chip, top = 22.dp, hint = "你的手机有 ${f.cores} 核")
-    OptionGroup(l.map { Option("${it.first} 核", it.second) }, l.indexOfFirst { it.first == d.cpus }, { d.cpus = l[it].first },
-      Modifier.padding(horizontal = Dim.Edge).padding(top = 10.dp), label = "处理器")
-  }
-}
-
-@Composable
-private fun MemSection(f: NewFacts) {
-  val d = AppState.draft
-  val l = memPicks(f.totalMb, d.memMb)
-  val warn = MemGive.warn(if (d.memMb > 0) d.memMb.toLong() else VmStore.autoMemMb(f.totalMb), f.totalMb, f.availMb, d.memMb == 0)
-  Column {
-    SectionTitle("内存", icon = Ic.MemoryBars, top = 22.dp, hint = "你的手机有 ${VmStore.memText(f.totalMb / 512 * 512)}")
-    OptionGroup(l.map { Option(if (it.first == 0) "自动" else VmStore.memText(it.first.toLong()), it.second) }, l.indexOfFirst { it.first == d.memMb }, { d.memMb = l[it].first },
-      Modifier.padding(horizontal = Dim.Edge).padding(top = 10.dp), label = "内存")
-    if (warn != null) Txt(warn, Ty.Small, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp))
   }
 }
 
@@ -233,12 +176,9 @@ fun NewVmHardwareScreen() {
   val f = rememberNewFacts()
   AppPage(header = { BackHeader("更多设置", sub = "建好以后都能再改") }) {
     if (f != null) item("root") { RootSection(f) }
-    item("hw") {
+    item("screen") {
       val d = AppState.draft
-      Column {
-        SectionTitle("硬件和屏幕")
-        HardwareCard(d.cpus, d.memMb, d.res, d.dpi, true, { d.cpus = it }, { d.memMb = it }, { if (VmStore.isFollow(d.res) != VmStore.isFollow(it)) d.dpi = 0; d.res = it }, { d.dpi = it })
-      }
+      ScreenParts(d.res, d.dpi, true, { if (VmStore.isFollow(d.res) != VmStore.isFollow(it)) d.dpi = 0; d.res = it }, { d.dpi = it })
     }
     item("net") {
       val d = AppState.draft
@@ -265,20 +205,11 @@ private fun RootSection(f: NewFacts) {
   }
 }
 
-/** 运行方式是整个 App 一份，不是这台自己的 */
+/** 运行方式是整个 App 一份，不是这台自己的；和「引擎与性能」里是同一个 */
 @Composable
-private fun EngineSection() {
-  Column {
-    SectionTitle("运行方式", hint = "所有虚拟手机共用")
-    OptionGroup(
-      listOf(
-        Option("快速模式（Beta）", "快一些，但虚拟手机里的应用理论上能改内核的内存"),
-        Option("安全模式", "功能一样，慢一些；内核单独跑在另一个进程"),
-      ),
-      if (engine.runMode() == 1) 0 else 1, { setRunModeUi(if (it == 0) 1 else 0) }, Modifier.padding(horizontal = Dim.Edge).padding(bottom = 10.dp), label = "运行方式", vertical = true,
-    )
-    PhantomLimitCallout()
-  }
+private fun EngineSection() = Column {
+  SectionTitle("运行方式", hint = "所有虚拟手机共用")
+  RunModeCards(null)
 }
 
 // ---------------- 底栏：创建 ----------------

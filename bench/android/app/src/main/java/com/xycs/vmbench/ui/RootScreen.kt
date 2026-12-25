@@ -76,8 +76,8 @@ private fun RootStatus(c: VmConfig, f: RootFacts) {
     booted && loaded == true -> Triple("工作中", true, "开机就是 root")
     booted && loaded == false && e.ksuLeftOut(c) -> Triple("这次没带", false, "自动恢复：原来的方式开不到桌面，这次没带 KernelSU。init_boot 没动")
     booted && loaded == false -> Triple("未生效", false, "开机后没找到 KernelSU：init_boot 里没有它，或者它没加载成")
-    booted -> Triple("检测中", false, "等虚拟机里的检测结果……")
-    !f.ready -> Triple("检测中", false, "正在看 init_boot……")
+    booted -> Triple("检测中", false, "等虚拟机里的检测结果…")
+    !f.ready -> Triple("检测中", false, "正在看 init_boot…")
     patched != null && e.ksuLeftOut(c) -> Triple("已安装", false, if (running) "自动恢复：这次开机没带它" else "自动恢复：原来的方式开不到桌面，下次开机不带它")
     patched != null -> Triple("已安装", true, "开机就加载 ${VmStore.rootName(patched)}")
     else -> Triple("没装", false, "init_boot 是原版，不加载 KernelSU")
@@ -224,7 +224,7 @@ private fun RootMore(c: VmConfig) {
         "导入 init_boot", "用别处修补好的 init_boot.img", value = if (running) "先关机" else null, icon = Ic.Download, chevron = true, enabled = !running && idle,
         onClick = { importInitBoot(c) },
       )
-      ListRow("导入管理器 APK", "你手机上的 APK 装进虚拟机", value = late, icon = Ic.Apk, chevron = true, enabled = booted, onClick = { importApk() })
+      ListRow("装管理器", "把你手机上的管理器 APK 装进去", value = late, icon = Ic.Apk, chevron = true, enabled = booted, onClick = { importApk() })
       ListRow(
         "把文件放进虚拟机", "kernelsu.ko 和原厂 init_boot.img 放到 Download/KernelSU，在管理器里自己修补", value = late, icon = Ic.Folder, chevron = true,
         enabled = booted && free, onClick = { e.ksuPrepare() },

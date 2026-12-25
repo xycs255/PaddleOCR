@@ -110,7 +110,7 @@ private fun ToolsSheet(c: VmConfig, landscape: Boolean, close: () -> Unit) {
         Txt("工具", Ty.Title, modifier = Modifier.weight(1f).semantics { heading() })
         CircleIconButton(Ic.Close, "收起", close, modifier = Modifier.offset(x = 12.dp))
       }
-      NowReading(c)
+      ReadingBars(c, Modifier.padding(top = 4.dp, bottom = 8.dp))
       Tools(c, landscape, close)
       Line()
       Keys()
@@ -123,21 +123,6 @@ private fun ToolsSheet(c: VmConfig, landscape: Boolean, close: () -> Unit) {
 
 @Composable
 private fun Line() = Box(Modifier.padding(vertical = 4.dp).fillMaxWidth().height(1.dp).background(LocalPal.current.line))
-
-/** 正在读取条：真的在读手机的位置、相机、传感器时才有；点了那一项马上改成关闭。Readings.now 是引擎推来的状态，不用读 tick */
-@Composable
-private fun NowReading(c: VmConfig) {
-  val r = Readings.now
-  if (!r.any) return
-  Column(Modifier.padding(top = 4.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-    if (r.loc != LocRead.None) ReadingBar("正在读取你的${if (r.loc == LocRead.Fine) "准确" else "大概"}位置", since(r.locSince), Ic.Location,
-      "关掉定位" to { engine.setLocation(c, DevHub.OFF, c.lat, c.lng) })
-    if (r.camera) ReadingBar("正在读取你的镜头", since(r.cameraSince), Ic.Camera, "关掉相机" to { engine.setCamera(c, CamHub.OFF) })
-    if (r.sensors) ReadingBar("正在读取你的晃动", since(r.sensorsSince), Ic.Sensors, "关掉传感器" to { engine.setSensors(c, false) })
-  }
-}
-
-private fun since(t: Long): String? = if (t > 0) clock(t) + " 开始" else null
 
 private class Tool(val icon: ImageVector, val label: String, val onClick: () -> Unit)
 

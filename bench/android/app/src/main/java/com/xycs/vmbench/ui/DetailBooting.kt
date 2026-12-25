@@ -84,7 +84,7 @@ private fun BootTimes(c: VmConfig) {
   val p = LocalPal.current
   val s by rememberElapsedSec()
   val at = remember(engine.startedAt) { System.currentTimeMillis() - (SystemClock.elapsedRealtime() - engine.startedAt) }
-  Txt("${fmtTime(at)} 开始，已用 $s 秒", Ty.Value, p.grey)
+  Txt("${clock(at)} 开始，已用 $s 秒", Ty.Value, p.grey)
   if (c.bootSec > 0) Txt("上次用了 ${c.bootSec} 秒", Ty.Value, p.grey)
 }
 

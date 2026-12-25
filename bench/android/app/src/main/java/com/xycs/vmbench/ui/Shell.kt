@@ -117,7 +117,7 @@ fun BackHeader(
     Modifier.fillMaxWidth().heightIn(min = 68.dp).padding(start = 8.dp, end = if (who != null) 20.dp else 8.dp, top = 6.dp, bottom = 6.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
-    if (onBack != null) CircleIconButton(Ic.ChevronLeft, "返回", onBack) else Spacer(Modifier.width(8.dp))
+    if (onBack != null) CircleIconButton(Ic.Back, "返回", onBack) else Spacer(Modifier.width(8.dp))
     Spacer(Modifier.width(4.dp))
     Column(Modifier.weight(1f)) {
       Row(verticalAlignment = Alignment.CenterVertically) {
@@ -139,7 +139,7 @@ fun BackHeader(
 @Composable
 fun PhoneBar(onBack: () -> Unit = { AppState.back() }, trailing: @Composable RowScope.() -> Unit = {}) {
   Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-    CircleIconButton(Ic.ChevronLeft, "返回", onBack)
+    CircleIconButton(Ic.Back, "返回", onBack)
     Spacer(Modifier.weight(1f))
     trailing()
   }
@@ -176,11 +176,10 @@ fun AppMark(size: Dp) {
   }
 }
 
-/** 四个导航页的标题栏（系统库、实验室、设置）：标题 20/600 + 右边的按钮，高 60。titleSize 不再用 */
+/** 四个导航页的标题栏（系统库、实验室、设置）：标题 20/600 + 右边的按钮，高 60 */
 @Composable
 fun TopHeader(
   title: String,
-  titleSize: Int = 20,
   trailing: @Composable RowScope.() -> Unit = {},
   leading: (@Composable () -> Unit)? = null,
 ) {
@@ -197,7 +196,7 @@ fun TopHeader(
 private class NavItem(val route: Route, val label: String, val icon: ImageVector)
 
 private val NAV_ITEMS = listOf(
-  NavItem(Route.Home, "设备", Ic.PhoneHome),
+  NavItem(Route.Home, "设备", Ic.Phone),
   NavItem(Route.Library, "系统库", Ic.Layers),
   NavItem(Route.Lab, "实验室", Ic.Flask),
   NavItem(Route.AppSettings, "设置", Ic.Gear),
@@ -262,21 +261,4 @@ fun withVm(id: String, content: @Composable (VmConfig) -> Unit) {
     return
   }
   content(c)
-}
-
-/** 还没做的页：标题 + 一张「这一页正在做」的卡。tab = true 用于导航页（大标题、下面是底部导航） */
-@Composable
-fun PlaceholderScreen(title: String, tab: Boolean = false) {
-  val p = LocalPal.current
-  AppPage(
-    header = { if (tab) TopHeader(title) else BackHeader(title) },
-    reserveNav = tab,
-  ) {
-    item("ph") {
-      AppCard(modifier = Modifier.padding(top = 8.dp)) {
-        Txt("这一页正在做", Ty.Section)
-        Txt("新样稿的「$title」还没接上，先用别的入口。", Ty.Small, p.grey, modifier = Modifier.padding(top = 6.dp))
-      }
-    }
-  }
 }

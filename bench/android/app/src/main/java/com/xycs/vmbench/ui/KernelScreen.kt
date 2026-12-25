@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -16,10 +15,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
@@ -28,17 +23,6 @@ import kotlinx.coroutines.delay
 
 /** 内核版本文字：开过机才有引擎报的版本；没开过机不编，显示「—」（系统库和这一页共用） */
 internal fun kernelVersionText(): String = kernelShort()?.removePrefix("Linux ") ?: "—"
-
-/** 「UML · Linux 7.2」：版本号用等宽字（系统库和这一页共用） */
-@Composable
-internal fun KernelTitle(version: String, size: Int) {
-  val p = LocalPal.current
-  val s = buildAnnotatedString {
-    withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append("UML · Linux ") }
-    withStyle(SpanStyle(fontFamily = Mono, fontWeight = FontWeight.Medium)) { append(version) }
-  }
-  TRich(s, size, p.text, lineHeight = 1.4f)
-}
 
 /** 启动参数写进 prefs 的 extraArgs（和开发者选项同一个，引擎开机时读它）；没变就不写 */
 private fun saveExtraArgs(text: String) {

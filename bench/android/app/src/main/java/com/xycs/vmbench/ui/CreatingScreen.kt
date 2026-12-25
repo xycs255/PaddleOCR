@@ -322,7 +322,7 @@ private fun CreateActions(f: CreateFacts) {
         if (e.canPause()) PillButton("暂停", { e.pauseDownload() }, w, PillKind.Secondary, height = Dim.ButtonBig)
         else if (!e.downloading) PillButton(if (dlPaused() || e.dlError == null) "继续下载" else "重试", { e.install() }, w)
       }
-      // 复制 /data 要几分钟：能取消，拷了一半的会删掉
+      // 复制应用和文件要几分钟：能取消，拷了一半的会删掉
       step == 1 && e.job != null && e.jobCancelable -> PillButton("取消复制", { e.cancelJob() }, w, PillKind.Quit, height = Dim.ButtonBig)
       // 创建 / 复制抛了错：回到「还没建」，CreateDriver 会再来一次
       step == 1 && Setup.createError != null -> PillButton("重试", {
@@ -332,7 +332,7 @@ private fun CreateActions(f: CreateFacts) {
         Setup.vmId = null
       }, w)
       // 同时只能开一台：建好了，等那台关掉才能开
-      step == 2 && c != null && otherRunning(c) != null -> PillButton(startLabel(c, "开机"), { startVm(c, openDetail = false) }, w, enabled = canPressStart(c))
+      step == 2 && c != null && otherRunning(c) != null -> SwitchHereButton(c.name, otherRunning(c)!!.name, waitingToStart(c), w) { startVm(c, openDetail = false) }
       step == 2 && c != null && e.isRunning(c) && e.booted() -> PillButton("进入手机", { AppState.reset(Route.Screen(c.id)) }, w)
       step == 2 && c != null -> PillButton(
         if (e.current?.id == c.id && e.level == VmEngine.ERR && !e.isRunning(c)) "看原因" else "看进度", { AppState.reset(Route.Detail(c.id)) }, w, PillKind.Secondary, height = Dim.ButtonBig,

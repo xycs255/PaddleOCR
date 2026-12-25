@@ -356,7 +356,7 @@ object LabText {
     LabProtocol.B_NO_RENDERER to "图形渲染器没有加载",
     LabProtocol.B_GUEST_NET to "这台虚拟机开着联网，没有允许远程开机",
     LabProtocol.B_RAMP_OFF to "本次没有允许内存斜坡",
-    LabProtocol.B_PHANTOM to "同址模式要先停用子进程限制",
+    LabProtocol.B_PHANTOM to "快速模式要先停用子进程限制",
     LabProtocol.B_BUSY to "别的测试正在占用",
     LabProtocol.B_SMOOTH to "流畅度测量正在进行",
   )

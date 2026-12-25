@@ -135,7 +135,7 @@ internal fun gsiText(): String {
   val g = gsi
   val have = "已下 ${VmStore.sizeText(g.done)}"
   if (!g.active) return g.error.let { if (it == null) have else if (g.done > 0) "$it · $have" else it }
-  if (g.cancelling()) return "正在取消……"
+  if (g.cancelling()) return "正在取消…"
   g.note?.let { return it }
   if (g.what == GsiDownloads.WAIT) return "已经下好，准备导入"
   val pct = if (g.total > 0) g.done * 100 / g.total else 0

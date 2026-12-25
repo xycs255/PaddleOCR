@@ -162,8 +162,8 @@ fun RemoteLabSecretsScreen() {
             Spacer(Modifier.height(4.dp))
             Txt("先复制，填到云端环境的变量里（不要发到聊天里）。点「我已复制，关闭」后就再也看不到，只能重新生成（剪贴板里的这份也会同时清掉）。", Ty.Body, p.grey)
             Spacer(Modifier.height(10.dp))
-            T(
-              k, 14, p.consoleText, mono = true, lineHeight = 21,
+            CodeText(
+              k, 14, p.ink,
               modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(Dim.ROption)).background(p.console).padding(12.dp),
             )
             Spacer(Modifier.height(12.dp))

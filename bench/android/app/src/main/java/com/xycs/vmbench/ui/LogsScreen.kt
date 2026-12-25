@@ -92,7 +92,7 @@ private class ConsoleStyles(val normal: TextStyle, val err: TextStyle, val promp
 private fun rememberConsoleStyles(): ConsoleStyles {
   val p = LocalPal.current
   return remember(p) {
-    val base = TextStyle(color = p.consoleText, fontSize = 12.sp, lineHeight = 17.sp, fontFamily = FontFamily.Monospace)
+    val base = TextStyle(color = p.ink, fontSize = 12.sp, lineHeight = 17.sp, fontFamily = FontFamily.Monospace)
     ConsoleStyles(base, base.copy(color = p.red), base.copy(color = p.violetText), p.tonal)
   }
 }

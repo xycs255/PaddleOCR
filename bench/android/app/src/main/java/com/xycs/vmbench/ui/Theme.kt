@@ -56,7 +56,6 @@ class Pal(val dark: Boolean, accentIdx: Int = 0) {
   private fun c(d: Long, l: Long) = Color(if (dark) d else l)
   private val ac = ACCENTS[accentIdx].let { if (dark) it.dark else it.light }
 
-  // ---- 样稿里的颜色，新页面用这些名字 ----
   /** 页面底色 */
   val bg = c(0xFF0B0C0F, 0xFFF3F3F6)
   /** 卡片、底部导航、对话框 */
@@ -92,54 +91,13 @@ class Pal(val dark: Boolean, accentIdx: Int = 0) {
   /** 对话框和工具面板后面 */
   val scrim = Color(0x800B0C0F)
 
-  // ---- 以前的名字：还没换的页面照旧编译，颜色跟着上面走 ----
-  val card get() = surface
-  val card2 get() = tonal
-  val border get() = line
-  val divider get() = line
-  val dashed get() = edge
-  val text get() = ink
-  val text2 get() = grey
-  val text3 get() = grey
-  val accent get() = violet
-  val onAccent get() = onViolet
-  val accentSoft get() = violetWash
-  val accentText get() = violetText
-  val success get() = green
-  val successBg get() = tonal
-  val successHalo get() = tonal
-  val danger get() = red
-  val dangerBg get() = tonal
-  val dangerBorder get() = red
-  /** 以前警告是橙色的；现在警告用正文色加图标，会删东西的才用 red */
-  val warn get() = ink
-  val warnBg get() = tonal
-  val warnHalo get() = tonal
-  val warnBorder get() = line
-  /** 终端 / 内核参数输入框 */
+  // ---- 不跟着主题走的几种底 ----
+  /** 日志、命令输入框的底 */
   val console = c(0xFF08090B, 0xFFE9E9EF)
-  val consoleBorder get() = line
-  val consoleText get() = ink
-  val navBg get() = surface
   /** 手机图里黑着的屏幕：两个主题都是深底 */
   val thumbBg = Color(0xFF10131A)
-  /** 黑屏上的图标（不跟主题） */
+  /** 黑屏上的图标 */
   val onScreen = Color(0xFF8A90A0)
-  val thumbBorder get() = frame
-  /** 进度条底、滑块底 */
-  val track get() = tonal
-
-  // ---- 更早的名字（LegacyUi 里的老页面） ----
-  val primary get() = violet
-  val primaryText get() = violetText
-  val primarySoft get() = violetWash
-  val btn2 get() = tonal
-  val dangerSoft get() = tonal
-  val greenSoft get() = tonal
-  val orange get() = ink
-  val orangeSoft get() = tonal
-  val term get() = console
-  val termText get() = consoleText
 }
 
 val LocalPal = staticCompositionLocalOf { Pal(true) }
@@ -158,17 +116,17 @@ fun AppTheme(dark: Boolean, content: @Composable () -> Unit) {
   // 旧页面里的 miuix 控件（下拉、滑块、输入框）跟着换成我们的色；新组件不用 miuix，不受影响
   val colors = remember(pal) {
     if (dark) darkColorScheme(
-      primary = pal.accent, onPrimary = pal.onAccent, primaryVariant = pal.accent, onPrimaryVariant = pal.accentText,
-      background = pal.card, onBackground = pal.text, onBackgroundVariant = pal.text2,
-      surface = pal.bg, onSurface = pal.text, surfaceVariant = pal.card, surfaceContainer = pal.card,
-      surfaceContainerHigh = pal.card2, surfaceContainerHighest = pal.card2, outline = pal.border, dividerLine = pal.divider,
-      secondary = pal.card2, secondaryVariant = pal.card2, secondaryContainer = pal.card2, sliderKeyPointForeground = pal.accent,
+      primary = pal.violet, onPrimary = pal.onViolet, primaryVariant = pal.violet, onPrimaryVariant = pal.violetText,
+      background = pal.surface, onBackground = pal.ink, onBackgroundVariant = pal.grey,
+      surface = pal.bg, onSurface = pal.ink, surfaceVariant = pal.surface, surfaceContainer = pal.surface,
+      surfaceContainerHigh = pal.tonal, surfaceContainerHighest = pal.tonal, outline = pal.line, dividerLine = pal.line,
+      secondary = pal.tonal, secondaryVariant = pal.tonal, secondaryContainer = pal.tonal, sliderKeyPointForeground = pal.violet,
     ) else lightColorScheme(
-      primary = pal.accent, onPrimary = pal.onAccent, primaryVariant = pal.accent, onPrimaryVariant = pal.accentText,
-      background = pal.card, onBackground = pal.text, onBackgroundVariant = pal.text2,
-      surface = pal.bg, onSurface = pal.text, surfaceVariant = pal.card, surfaceContainer = pal.card,
-      surfaceContainerHigh = pal.card2, surfaceContainerHighest = pal.card2, outline = pal.border, dividerLine = pal.divider,
-      secondary = pal.card2, secondaryVariant = pal.card2, secondaryContainer = pal.card2, sliderKeyPointForeground = pal.accent,
+      primary = pal.violet, onPrimary = pal.onViolet, primaryVariant = pal.violet, onPrimaryVariant = pal.violetText,
+      background = pal.surface, onBackground = pal.ink, onBackgroundVariant = pal.grey,
+      surface = pal.bg, onSurface = pal.ink, surfaceVariant = pal.surface, surfaceContainer = pal.surface,
+      surfaceContainerHigh = pal.tonal, surfaceContainerHighest = pal.tonal, outline = pal.line, dividerLine = pal.line,
+      secondary = pal.tonal, secondaryVariant = pal.tonal, secondaryContainer = pal.tonal, sliderKeyPointForeground = pal.violet,
     )
   }
   MiuixTheme(colors = colors) {
@@ -202,22 +160,6 @@ object Dim {
   val IconDisc = 20.dp
   val IconLink = 18.dp
   val IconGap = 16.dp
-
-  // ---- 以前的名字：还没换的页面用。卡片圆角一律按 RCard 画（AppCard 里收住） ----
-  val R32 = 32.dp
-  val R28 = 28.dp
-  val R24 = 24.dp
-  val R22 = 22.dp
-  val R20 = 20.dp
-  val R18 = 18.dp
-  val R16 = 16.dp
-  val R14 = 14.dp
-  val R10 = 10.dp
-  /** 卡片离屏幕边 */
-  val Gutter = Edge
-  /** 小标题、正文离屏幕边 */
-  val TextGutter = Edge
-  val Pill = ButtonBig
 }
 
 /** 一种字：字号 / 行高（sp）/ 字重。用 [Txt] 画 */
@@ -264,19 +206,19 @@ val Mono = FontFamily.Monospace
 enum class Tone { Neutral, Accent, Success, Warn, Danger }
 
 fun Tone.fg(p: Pal): Color = when (this) {
-  Tone.Neutral -> p.text2
-  Tone.Accent -> p.accentText
-  Tone.Success -> p.success
-  Tone.Warn -> p.warn
-  Tone.Danger -> p.danger
+  Tone.Neutral -> p.grey
+  Tone.Accent -> p.violetText
+  Tone.Success -> p.green
+  Tone.Warn -> p.ink
+  Tone.Danger -> p.red
 }
 
 fun Tone.bg(p: Pal): Color = when (this) {
-  Tone.Neutral -> p.card2
-  Tone.Accent -> p.accentSoft
-  Tone.Success -> p.successBg
-  Tone.Warn -> p.warnBg
-  Tone.Danger -> p.dangerBg
+  Tone.Neutral -> p.tonal
+  Tone.Accent -> p.violetWash
+  Tone.Success -> p.tonal
+  Tone.Warn -> p.tonal
+  Tone.Danger -> p.tonal
 }
 
 /** 系统「移除动画」打开（动画时长倍率 0）时，脉冲 / 闪烁都改成静态 */

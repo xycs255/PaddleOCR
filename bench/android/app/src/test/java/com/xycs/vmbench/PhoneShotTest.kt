@@ -193,7 +193,7 @@ class PhoneShotTest {
     has(t, "运行中", "已开机 2 小时 14 分", "进入手机", "重启", "关机", "装应用", "传文件", "截图", "全部", "处理器", "内存", "应用和数据", "Linux 7.2", "48 秒", "安全模式")
     tap("全部")
     draw("$tag-tools")
-    assertEquals(listOf("装应用", "传文件、剪贴板", "截图", "输入文字", "日志和命令行", "一键自检", "小窗"), AppState.dialog!!.items)
+    assertEquals(listOf("装应用", "传文件、剪贴板", "截图", "输入文字", "日志和命令行", "自检", "小窗"), AppState.dialog!!.items)
     AppState.dialog = null
 
     // ---- 隐私权限 ----
@@ -251,7 +251,7 @@ class PhoneShotTest {
     // ---- 设置 ----
     AppState.reset(Route.VmSettings(c.id))
     t = page()
-    has(t, "开着时硬件和系统不能改，先关机", "先关机", "处理器", "内存", "屏幕", "Root 和日志", "引擎与性能", "日志", "一键自检", "打开 App 时自动开机", "屏幕刷新率", "上网", "允许 adb 连接", "导出备份", "复制一台", "恢复出厂", "删除这台")
+    has(t, "开着时硬件和系统不能改，先关机", "先关机", "处理器", "内存", "屏幕", "Root 和日志", "引擎与性能", "日志", "自检", "打开 App 时自动开机", "屏幕刷新率", "上网", "允许 adb 连接", "导出备份", "复制一台", "恢复出厂", "删除这台")
     draw("$tag-set-on")
     off()
     c.memMb = 4096
@@ -308,7 +308,7 @@ class PhoneShotTest {
     AppState.reset(Route.Ksu(c.id))
     t = page()
     draw("$tag-root")
-    has(t, "没装", "init_boot 是原版", "家族", "装上 Root", "导出 init_boot", "还原原版", "导入 init_boot", "导入管理器 APK", "把文件放进虚拟机", "刷入修补好的镜像")
+    has(t, "没装", "init_boot 是原版", "家族", "装上 Root", "导出 init_boot", "还原原版", "导入 init_boot", "装管理器", "把文件放进虚拟机", "刷入修补好的镜像")
     run(c)
     engine.ksuLoaded = true
     engine.ksuManager = VmEngine.KSU_FAMILIES[0][2].split(" ")[0]
