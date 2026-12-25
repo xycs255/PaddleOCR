@@ -1,0 +1,566 @@
+package com.xycs.vmbench
+
+import android.app.ActivityManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Looper
+import android.view.View
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
+import org.robolectric.shadows.ShadowNetworkCapabilities
+import org.robolectric.shadows.ShadowStatFs
+import java.io.File
+import java.io.FileOutputStream
+import java.time.Duration
+
+/** 系统库、新建、正在创建、导入、下载、欢迎、存储（v147 样稿 FLibrary、FNew、FWelcome）。图在 app/build/ui-shots/lib-*.png，和样稿一样 390×844；字放大时看整页 */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], qualifiers = "w390dp-h844dp-xhdpi")
+class LibraryShotTest {
+  @get:org.junit.Rule val close = CloseScreens()
+  private val app get() = RuntimeEnvironment.getApplication()
+  private lateinit var a: VmActivity
+  private val root: View get() = a.window.decorView
+
+  @Before fun setUp() {
+    freshCompose()
+    StoreFixture.fresh()
+    GsiCatalog.inst = null
+    AppState.dialog = null
+    Setup.vmId = null
+    Setup.createError = null
+    BackupUi.clear()
+    // 大小按样稿编
+    VmStore.disk = object : VmStore.Disk() {
+      override fun used(f: File) = when {
+        f.path.contains("android14") && f.name == "system.img" -> 2662L shl 20
+        f.path.contains("gsis") && f.name == "system.img" -> 3276L shl 20
+        f.path.contains("snaps") && f.name == "userdata.img" -> 2100L shl 20
+        f.name == "userdata.img" -> 5400L shl 20
+        else -> f.length()
+      }
+      override fun free(d: File) = 57L shl 30
+    }
+    val am = app.getSystemService(ActivityManager::class.java)
+    shadowOf(am).setMemoryInfo(ActivityManager.MemoryInfo().apply { totalMem = 12L shl 30; availMem = 7L shl 30 })
+    val blocks = ((57L shl 30) / 4096).toInt()
+    ShadowStatFs.registerStats(app.filesDir, blocks, blocks, blocks)
+    wifi(true)
+  }
+
+  @After fun tearDown() {
+    AppState.dialog = null
+    engine.apply {
+      downloading = false
+      dlDone = 0
+      dlError = null
+      dlNote = null
+      importingSys = false
+      level = 0
+      current = null
+      busy = false
+    }
+    set("vm", null)
+    set("job", null)
+    fake(null, false)
+    engine.gsi.clearDone()
+    Setup.clearPending()
+    Setup.vmId = null
+    Setup.createError = null
+    BackupUi.clear()
+    VmStore.disk = VmStore.Disk()
+    ShadowStatFs.reset()
+    GsiCatalog.inst = null
+  }
+
+  private fun set(f: String, v: Any?) = VmEngine::class.java.getDeclaredField(f).apply { isAccessible = true }.set(engine, v)
+
+  private fun wifi(on: Boolean) {
+    val cm = app.getSystemService(ConnectivityManager::class.java)
+    val nc = ShadowNetworkCapabilities.newInstance()
+    if (on) shadowOf(nc).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    shadowOf(cm).setNetworkCapabilities(cm.activeNetwork, nc)
+  }
+
+  private fun open(image: Boolean = true) {
+    if (image) {
+      val d = File(app.filesDir, "android14").apply { mkdirs() }
+      for (p in listOf("READY", "system.img", "vendor.img", "product.img", "system_ext.img", "system_dlkm.img")) File(d, p).createNewFile()
+    }
+    a = Robolectric.buildActivity(VmActivity::class.java).setup().get()
+    // 不真的联网
+    engine.gsi.net = GsiDownloads.Net { _, _ -> FakeImage(ByteArray(1000)).apply { hangAfter = 0 }.open(0) }
+  }
+
+  private fun entry(id: String) = GsiCatalog.get(app).find(id)!!
+  private val a17 get() = entry("google-CP4A.261205.010-aosp")
+  private val a16 get() = entry("google-BP4A.251205.006-aosp")
+
+  private fun installed(x: GsiCatalog.Entry): SystemImport =
+    StoreFixture.gsi(store, "${x.title()}（ext4，3276 MB，${x.origin()}）")
+
+  private fun vm(name: String, sys: String = VmConfig.STOCK): VmConfig = store.create(name).apply {
+    system = sys
+    lastRun = System.currentTimeMillis() - 3_600_000
+    save()
+    userdata().createNewFile()
+  }
+
+  private val process = object : Process() {
+    override fun getOutputStream() = null
+    override fun getInputStream() = null
+    override fun getErrorStream() = null
+    override fun waitFor() = 0
+    override fun exitValue() = 0
+    override fun destroy() {}
+  }
+
+  private fun run(c: VmConfig, stage: Int = VmEngine.DONE) {
+    set("vm", process)
+    engine.current = c
+    engine.stage = stage
+    engine.startedAt = android.os.SystemClock.elapsedRealtime() - 48_000
+    engine.level = if (stage == VmEngine.DONE) VmEngine.OK else VmEngine.WORK
+  }
+
+  private fun fake(x: GsiCatalog.Entry?, active: Boolean, done: Long = 0, what: String = GsiDownloads.GET, note: String? = null, error: String? = null) = engine.gsi.let {
+    it.entry = x
+    it.active = active
+    it.done = done
+    it.total = x?.size ?: 0
+    it.what = what
+    it.note = note
+    it.error = error
+    it.startedAt = android.os.SystemClock.elapsedRealtime() - 30_000
+    it.startBytes = 0
+  }
+
+  private fun idle() = repeat(4) {
+    androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+  }
+
+  private fun lay(v: View, h: Int, mode: Int = View.MeasureSpec.EXACTLY) {
+    v.measure(View.MeasureSpec.makeMeasureSpec(780, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, mode))
+    v.layout(0, 0, 780, v.measuredHeight)
+  }
+
+  private fun draw(name: String, tall: Int = 844) {
+    val h = tall * 2
+    AppState.refresh()
+    lay(root, h)
+    idle()
+    lay(root, h)
+    val b = Bitmap.createBitmap(780, h, Bitmap.Config.ARGB_8888)
+    val k = Canvas(b)
+    root.draw(k)
+    if (AppState.dialog != null) {
+      val v = ShadowDialog.getLatestDialog().window!!.decorView
+      lay(v, h, View.MeasureSpec.AT_MOST)
+      k.drawColor(0x800B0C0F.toInt())
+      k.translate(0f, (h - v.height) / 2f)
+      v.draw(k)
+    }
+    File("build/ui-shots").mkdirs()
+    FileOutputStream(File("build/ui-shots", "lib-$name.png")).use { b.compress(Bitmap.CompressFormat.PNG, 100, it) }
+  }
+
+  private fun nodes(): List<SemanticsNode> {
+    AppState.refresh()
+    lay(root, 9000)  // 按一张很高的纸排，窗口外的行也读得到
+    idle()
+    lay(root, 9000)
+    val out = ArrayList<SemanticsNode>()
+    fun walk(n: SemanticsNode) {
+      out += n
+      n.children.forEach(::walk)
+    }
+    fun roots(v: View) {
+      if (v is androidx.compose.ui.node.RootForTest) walk(v.semanticsOwner.unmergedRootSemanticsNode)
+      if (v is android.view.ViewGroup) for (i in 0 until v.childCount) roots(v.getChildAt(i))
+    }
+    roots(root)
+    ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }?.window?.decorView?.let(::roots)
+    return out
+  }
+
+  private fun words(n: SemanticsNode): String =
+    ((n.config.getOrElseNullable(SemanticsProperties.Text) { null }?.map { it.text } ?: emptyList()) +
+      (n.config.getOrElseNullable(SemanticsProperties.ContentDescription) { null } ?: emptyList())).joinToString(" ")
+
+  private fun page() = nodes().map(::words).filter { it.isNotEmpty() }.joinToString("\n")
+
+  private fun button(text: String): SemanticsNode {
+    val all = nodes()
+    var n: SemanticsNode? = all.lastOrNull { words(it) == text } ?: throw AssertionError("没有「$text」：\n" + all.map(::words).filter { it.isNotEmpty() }.joinToString("\n"))
+    while (n != null && SemanticsActions.OnClick !in n.config) n = n.parent
+    return n!!
+  }
+
+  private fun off(text: String) = SemanticsProperties.Disabled in button(text).config
+
+  private fun tap(text: String) {
+    button(text).config[SemanticsActions.OnClick].action!!()
+    idle()
+  }
+
+  private fun has(t: String, vararg w: String) = w.forEach { assertTrue("少了「$it」：\n$t", t.contains(it)) }
+  private fun not(t: String, vararg w: String) = w.forEach { assertFalse("不该有「$it」：\n$t", t.contains(it)) }
+
+  /** 每一页、每一种样子都画一张。big = 字放大一半，画长一点看整页 */
+  private fun shots(tag: String, big: Boolean = false) {
+    val h = if (big) 1700 else 844
+    open(image = false)
+    // 欢迎
+    AppState.reset(Route.Welcome)
+    draw("$tag-welcome", if (big) 1500 else 844)
+    engine.downloading = true
+    engine.dlWhat = "下载"
+    engine.dlDone = 312L shl 20
+    engine.dlTotal = AndroidImage.ZIP_SIZE
+    engine.dlStartedAt = android.os.SystemClock.elapsedRealtime() - 60_000
+    AppState.draft.reset(store)
+    AppState.draft.name = "我的虚拟手机"
+    Setup.begin(true)
+    Setup.startedAt = android.os.SystemClock.elapsedRealtime() - 65_000
+    draw("$tag-creating-download", h)
+    engine.dlNote = "网络断了，12 秒后自动重试（第 2 次）"
+    draw("$tag-creating-wait", h)
+    engine.dlNote = null
+    engine.downloading = false
+    engine.dlError = "校验不对，下载的文件坏了"
+    draw("$tag-creating-failed", h)
+    AppState.reset(Route.Library)
+    draw("$tag-library-empty", h)
+    engine.dlDone = 0
+    engine.dlError = null
+    AppState.reset(Route.NewSystem)
+    draw("$tag-new-noimage", h)
+    Setup.clearPending()
+    // 装好了几个
+    open()
+    val main = vm("主力机", VmConfig.gsi(installed(a17).id()))
+    val test = vm("测试机")
+    fake(a16, true, 362L shl 20)
+    AppState.reset(Route.Library)
+    draw("$tag-library", if (big) 1900 else 844)
+    fake(a16, true, 362L shl 20, note = "网络断了，12 秒后自动重试（第 2 次）")
+    draw("$tag-library-wait", h)
+    fake(a16, false, 362L shl 20, error = "下载的文件和清单里的对不上（校验不一致），已经删掉，没有导入。请重新下载")
+    draw("$tag-library-failed", h)
+    AppState.reset(Route.Library, Route.DownloadSystem)
+    fake(a16, true, 362L shl 20)
+    draw("$tag-catalog", if (big) 3600 else 2700)
+    AppState.reset(Route.Library, Route.DownloadSystem, Route.SystemInfo(a16.id))
+    draw("$tag-info-running", if (big) 2400 else 1300)
+    fake(null, false)
+    AppState.reset(Route.Library, Route.DownloadSystem, Route.SystemInfo("google-TQ3A.230805.001.A3-aosp"))
+    draw("$tag-info", if (big) 2700 else 1500)
+    engine.gsi.doneEntry = a17
+    engine.gsi.doneId = "g1"
+    AppState.reset(Route.Library)
+    draw("$tag-library-done", h)
+    engine.gsi.clearDone()
+    // 新建
+    run(main)
+    AppState.reset()
+    newVm()
+    draw("$tag-new", if (big) 1700 else 844)
+    AppState.draft.cloneFrom = test.id
+    AppState.draft.name = "测试机 副本"
+    draw("$tag-new-clone", h)
+    AppState.draft.reset(store)
+    AppState.go(Route.NewHardware)
+    draw("$tag-new-more", if (big) 2400 else 1600)
+    // 正在创建：复制、第一次开机、开好、没开起来
+    set("vm", null)
+    AppState.draft.cloneFrom = test.id
+    Setup.begin(false)
+    Setup.vmId = ""
+    Setup.copyDone = 900L shl 20
+    Setup.copyAll = 5400L shl 20
+    set("job", "复制「测试机」")
+    draw("$tag-creating-copy", h)
+    set("job", null)
+    AppState.draft.cloneFrom = null
+    Setup.vmId = main.id
+    run(main, 3)
+    draw("$tag-creating-boot", h)
+    run(main)
+    draw("$tag-creating-done", h)
+    set("vm", null)
+    engine.stage = 4
+    engine.level = VmEngine.ERR
+    engine.status = "开机失败：内核停了（退出码 1）"
+    draw("$tag-creating-bootfail", h)
+    engine.level = 0
+    Setup.clearPending()
+    // 导入
+    engine.sysError = null
+    AppState.reset(Route.Library, Route.ImportGsi)
+    draw("$tag-import", h)
+    engine.importingSys = true
+    engine.sysWhat = "解压 system.img"
+    engine.sysDone = 40
+    engine.sysAll = 100
+    draw("$tag-import-running", h)
+    engine.importingSys = false
+    AppState.reset(Route.NewSystem, Route.ImportBackup)
+    draw("$tag-backup", h)
+    BackupUi.need = "lineage-21.0-20240101-UNOFFICIAL-arm64_bvN"
+    draw("$tag-backup-need", h)
+    BackupUi.clear()
+    // 只下载系统（重新下载）
+    engine.downloading = true
+    engine.dlWhat = "下载"
+    engine.dlDone = 312L shl 20
+    engine.dlTotal = AndroidImage.ZIP_SIZE
+    Setup.beginDownloadOnly()
+    AppState.reset(Route.Library, Route.Preparing)
+    draw("$tag-redownload", h)
+    has(page(), "系统镜像", "新的全下好才换上")
+    engine.downloading = false
+    engine.dlDone = 0
+    Setup.clearPending()
+    // 存储：一台有快照、名字很长
+    engine.current = null
+    StoreFixture.img(main.userdata(), 7, false)
+    StoreFixture.put(BootLoader.initBoot(main.dir), 7)
+    SnapshotStore.take(store, main, "刚装好", null)
+    main.name = "我的虚拟手机二号工作专用"
+    AppState.reset(Route.AppSettings, Route.Storage)
+    draw("$tag-storage", if (big) 2300 else 1500)
+  }
+
+  @Test fun light() = shots("light")
+
+  @Test @Config(qualifiers = "+night") fun dark() = shots("dark")
+
+  @Test @Config(fontScale = 1.5f) fun bigFont() = shots("big", true)
+
+  @Test fun libraryListsWhatIsThere() {
+    open()
+    val g = installed(a17)
+    vm("主力机", VmConfig.gsi(g.id()))
+    fake(a16, true, 362L shl 20)
+    AppState.reset(Route.Library)
+    var t = page()
+    has(t, "已装好", "共 5.8 GB", "Android 17 QPR2 GSI", "官方 · 3.2 GB", "主力机在用", "Android 14 原版", "没在用", "Android 16 QPR2 GSI", "已下 362 / 863 MB",
+      "暂停下载 Android 16 QPR2 GSI", "取消下载 Android 16 QPR2 GSI", "可以下载", "全部", "能开机", "没试过", "第三方 · ", "导入系统文件", "内核")
+    not(t, "Bootloader", "要解锁", "Android 16 首个")
+    // 装好的、正在下的不在「可以下载」里再列一遍
+    assertEquals(1, t.lines().count { it == "Android 17 QPR2 GSI" })
+    assertEquals(1, t.lines().count { it == "Android 16 QPR2 GSI" })
+    // 装好的点开：新建、看说明、删除
+    tap("Android 17 QPR2 GSI")
+    assertEquals(listOf("用它新建虚拟手机", "看说明", "删除"), AppState.dialog!!.items)
+    AppState.dialog!!.onPick(2)
+    has(AppState.dialog!!.message!!, "有 1 台虚拟手机在用它")
+    AppState.dialog = null
+    AppState.dialog = null
+    fake(null, false)
+    page()
+    tap("Android 14 原版")
+    AppState.dialog!!.onPick(1)
+    has(AppState.dialog!!.title, "重新下载系统镜像？")
+    AppState.dialog = null
+    fake(a16, true, 362L shl 20)
+    page()
+    tap("取消下载 Android 16 QPR2 GSI")
+    has(AppState.dialog!!.title, "取消下载？")
+    AppState.dialog = null
+    // 停着、出错
+    fake(a16, false, 362L shl 20, error = DownloadRetry.PAUSED)
+    has(page(), "暂停了", "接着下载 Android 16 QPR2 GSI", "继续")
+    fake(a16, false, 0, error = "校验不一致")
+    has(page(), "校验不一致", "重试")
+    fake(null, false)
+    tap("内核")
+    assertEquals(Route.Kernel, AppState.top)
+    AppState.reset(Route.Library)
+    tap("全部")
+    assertEquals(Route.DownloadSystem, AppState.top)
+    AppState.reset(Route.Library)
+    tap("Android 15 QPR2 GSI")
+    assertEquals(Route.SystemInfo("google-BP1A.250405.005.C1-aosp"), AppState.top)
+  }
+
+  /** 一个系统都没有：原版排在「可以下载」第一个，点了先问 */
+  @Test fun firstDownloadAsks() {
+    open(image = false)
+    wifi(false)
+    AppState.reset(Route.Library)
+    has(page(), "还没有装好的系统", "官方 · 705 MB · 推荐")
+    tap("Android 14 原版")
+    has(AppState.dialog!!.message!!, "705 MB", "流量")
+    assertFalse(engine.downloading)
+    AppState.dialog = null
+    engine.downloading = true
+    engine.dlWhat = "下载"
+    engine.dlDone = 312L shl 20
+    engine.dlTotal = AndroidImage.ZIP_SIZE
+    has(page(), "暂停下载 Android 14 原版", "已下 312 / 672 MB")
+    engine.downloading = false
+    engine.dlError = "手机剩余空间 1.0 GB，下载和拆包还要约 3.0 GB"
+    has(page(), "手机剩余空间 1.0 GB", "重试")
+  }
+
+  @Test fun newPhoneKeepsEveryChoice() {
+    open()
+    val g = installed(a17)
+    val main = vm("主力机", VmConfig.gsi(g.id()))
+    newVm()
+    var t = page()
+    has(t, "推荐 · 已下载", "已下载 · 主力机在用", "处理器", "你的手机有 12 GB", "自动", "4 GB，推荐", "最省", "手机会偏紧", "容易被关掉", "名字", "更多设置", "复制已有的一台",
+      "定位、相机、传感器一开始都关着，建好后再改。", "创建并开机", "从备份导入", "别的系统")
+    not(t, "Bootloader", "上锁")
+    tap("Android 17 QPR2 GSI")
+    assertEquals(VmConfig.gsi(g.id()), AppState.draft.system)
+    tap("2 GB")
+    assertEquals(2048, AppState.draft.memMb)
+    tap("名字")
+    AppState.dialog!!.onConfirm("  工作  ")
+    AppState.dialog = null
+    assertEquals("工作", AppState.draft.name)
+    // 复制：开着的不行
+    run(main)
+    has(page(), "主力机开着，建好后先关掉它才能开这台。", "创建")
+    not(page(), "创建并开机")
+    tap("复制已有的一台")
+    has(AppState.dialog!!.items!![0], "主力机（开着，先关机）")
+    AppState.dialog!!.onPick(0)
+    assertNull(AppState.draft.cloneFrom)
+    AppState.dialog = null
+    set("vm", null)
+    page()
+    tap("复制已有的一台")
+    AppState.dialog!!.onPick(0)
+    AppState.dialog = null
+    assertEquals(main.id, AppState.draft.cloneFrom)
+    assertEquals("主力机 副本", AppState.draft.name)
+    t = page()
+    has(t, "都跟「主力机」一样", "复制并开机")
+    not(t, "处理器\n", "更多设置")
+    // 又选了系统：不复制了，替他起的名字换回来
+    tap("Android 14 原版")
+    assertNull(AppState.draft.cloneFrom)
+    assertEquals("虚拟手机", AppState.draft.name)
+    // 更多设置里：Root、屏幕、上网、运行方式都在
+    tap("更多设置")
+    t = page()
+    has(t, "KernelSU", "SukiSU-Nova", "不装", "跟随手机", "DPI", "上网", "快速模式（Beta）", "安全模式")
+    tap("不装")
+    assertEquals(VmConfig.ROOT_NONE, AppState.draft.root)
+    // 从这里去别的系统、导入：回来替他选上
+    AppState.reset(Route.NewSystem)
+    page()
+    tap("别的系统")
+    assertEquals(Route.DownloadSystem, AppState.top)
+    tap("导入系统文件")
+    assertEquals(Route.ImportGsi, AppState.top)
+    GsiImportFlow.onDone!!("g9")
+    assertEquals("gsi:g9", AppState.draft.system)
+    AppState.reset(Route.NewSystem)
+    has(page(), "选的那个系统已经删了，换一个")
+    assertTrue(off("创建并开机"))
+  }
+
+  /** 空间不够：不能创建，写还差多少 */
+  @Test fun noSpaceNoCreate() {
+    open()
+    vm("主力机")
+    VmStore.disk = object : VmStore.Disk() {
+      override fun used(f: File) = f.length()
+      override fun free(d: File) = 300L shl 20
+    }
+    newVm()
+    has(page(), "手机空间不够", "只剩 300 MB")
+    assertTrue(off("创建并开机"))
+    AppState.reset(Route.Welcome)
+    has(page(), "不够", "你的手机还剩 300 MB")
+    assertTrue(off("建第一台虚拟手机"))
+  }
+
+  @Test fun picksFollowThePhone() {
+    assertEquals(listOf(2 to "省电", 4 to "推荐", 6 to "多开应用", 8 to "全部核心"), cpuPicks(8, 8, 4))
+    assertEquals(listOf(2, 3, 4), cpuPicks(4, 4, 3).map { it.first })
+    assertEquals(listOf(1 to "全部核心"), cpuPicks(1, 1, 1))
+    assertEquals(listOf(0 to "4 GB，推荐", 2048 to "最省", 6144 to "手机会偏紧", 8192 to "容易被关掉"), memPicks(12288, 0))
+    // 小手机：自动就是最小的，大的只到 3 GB（和滑块的头一样）
+    assertEquals(listOf(0 to "2 GB，推荐", 3072 to "容易被关掉"), memPicks(3900, 0))
+    // 滑块上拖出来的值也看得到
+    assertEquals(listOf(0, 2048, 5120, 6144, 8192), memPicks(12288, 5120).map { it.first })
+    assertEquals("已下 362 / 863 MB", haveText(362L shl 20, 863L shl 20))
+    assertEquals("已下 380 MB / 1.1 GB", haveText(380L shl 20, 1126L shl 20))
+    assertEquals("13", versionOf(null, "Android 13 模拟器镜像"))
+    assertNull(versionOf(null, "lineage-21.0-arm64_bvN"))
+  }
+
+  @Test fun welcomeSaysWhatIsNeeded() {
+    open(image = false)
+    AppState.reset(Route.Welcome)
+    var t = page()
+    has(t, "手机里再开一台手机，\n这台你说了算", "留出约 4 GB", "你的手机还剩 57.0 GB", "够用", "下载 705 MB", "Wi‑Fi 已连接", "停用子进程限制", "我有备份", "自己选系统和设置", "建第一台虚拟手机")
+    not(t, "Bootloader", "厂商")
+    wifi(false)
+    has(page(), "没有 Wi‑Fi")
+    tap("我有备份")
+    assertEquals(Route.ImportBackup, AppState.top)
+    AppState.reset(Route.Welcome)
+    page()
+    tap("自己选系统和设置")
+    assertEquals(Route.NewSystem, AppState.top)
+  }
+
+  @Test fun creatingSaysWhereItIs() {
+    open()
+    val c = vm("主力机")
+    AppState.draft.reset(store)
+    Setup.begin(true)
+    Setup.vmId = c.id
+    run(c, 3)
+    has(page(), "正在第一次开机", "第 3 步，共 3 步", "第 4 步，共 6 步", "打开你的数据", "看进度", "开机好了通知我")
+    run(c)
+    has(page(), "开好了", "进入手机")
+    set("vm", null)
+    engine.level = VmEngine.ERR
+    engine.stage = 4
+    engine.status = "开机失败：内核停了"
+    has(page(), "没开起来", "内核停了", "看原因")
+    engine.level = 0
+    engine.current = null
+    Setup.vmId = ""
+    Setup.createError = "手机空间不够"
+    has(page(), "没建成", "手机空间不够", "重试")
+  }
+
+  @Test fun storageAddsUp() {
+    open()
+    val g = installed(a17)
+    vm("主力机", VmConfig.gsi(g.id()))
+    AppState.reset(Route.AppSettings, Route.Storage)
+    val t = page()
+    has(t, "用了 11.", "你的手机还剩 57.0 GB", "应用和文件 5.3 GB", "Android 17 QPR2 GSI", "重新下载 Android 14 原版", "清理缓存", "删除全部数据")
+    tap("删除全部数据")
+    has(AppState.dialog!!.title, "删除全部数据？")
+  }
+}

@@ -3,13 +3,11 @@ package com.xycs.vmbench
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -18,10 +16,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -31,25 +29,27 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
-// 存储（样稿 S24）：占用总览（堆叠条 + 图例）、每台虚拟手机占多少、系统和其他（系统镜像、导入的系统、快照、缓存）、删除全部数据。
-// 大小都在后台线程算（稀疏文件按实际占用，目录要走一遍），算好之前显示「—」。
-// 堆叠条的颜色是样稿定死的（两个主题都用同一组）。快照在每台自己的目录里，单独算、单独一段。
+// 存储（设置里进来；样稿没画，照 v147 的组件做）：一共用了多少（堆叠条 + 图例）、每台占多少、系统和其他、删除全部数据。
+// 大小都在后台线程算（稀疏文件按实际占用，目录要走一遍），算好之前显示「—」。快照在每台自己的目录里，单独算、单独一段。
 
-private val C_VM = Color(0xFF9B8CFF)
-private val C_IMAGE = Color(0xFFDCD6FF)
-private val C_GSI = Color(0xFF3CC98A)
-private val C_SNAP = Color(0xFFA86E18)
-private val C_CACHE = Color(0xFF5C6270)
+/** 堆叠条的五种颜色：四种主题色加一个灰，都取当前深浅的那一套；琥珀只留给「正在用」 */
+private class Marks(p: Pal) {
+  private val c = ACCENTS.map { Color((if (p.dark) it.dark else it.light)[0]) }
+  val vm = c[0]
+  val image = c[1]
+  val gsi = c[2]
+  val snap = c[3]
+  val cache = p.grey
+}
 
 /** 「删除全部数据」正在后台删：删完前整页盖住不让点（删的时候 store 的锁被占着，这时进别的页或开机会卡住界面线程） */
 private var deletingAll by mutableStateOf(false)
@@ -58,6 +58,7 @@ private class VmRow(val id: String, val name: String, val dataBytes: Long, val m
 
 private class StoreData(
   val vms: List<VmRow>,
+  val image: Boolean,
   val imageBytes: Long,
   val gsiBytes: Long,
   val gsiNames: List<String>,
@@ -83,7 +84,7 @@ private fun loadStorage(): StoreData {
   val gsis = store.gsis()
   val cache = VmStore.usedBytes(engine.shareDir()) +
     (store.ctx.cacheDir.listFiles()?.filter { !it.name.contains("gfx") }?.sumOf { VmStore.usedBytes(it) } ?: 0L)
-  return StoreData(rows, store.image.usedBytes(), gsis.sumOf { VmStore.usedBytes(it.dir) } + GsiDownloads.usedBytes(store), gsis.map { it.title() }, cache, store.freeBytes())
+  return StoreData(rows, store.image.ready(), store.image.usedBytes(), gsis.sumOf { VmStore.usedBytes(it.dir) } + GsiDownloads.usedBytes(store), gsis.map { it.title() }, cache, store.freeBytes())
 }
 
 @Composable
@@ -92,145 +93,116 @@ fun StorageScreen() {
   val deleting = deletingAll
   // 删除中把返回键也吃掉（顶栏的返回按钮被下面的遮罩挡住）
   BackHandler(enabled = deleting) {}
+  var rev by remember { mutableIntStateOf(0) }
+  val key by remember { derivedStateOf { AppState.tick; Triple(engine.downloading, engine.job == null, engine.importingSys) } }
+  val d = rememberOff<StoreData?>(null, rev, key) { loadStorage() }
   Box(Modifier.fillMaxSize()) {
     AppPage(header = { BackHeader("存储") }) {
-      item("body") { LiveTick { StorageBody() } }
+      item("total") { Total(d) }
+      item("vms") { Phones(d) }
+      item("rest") { LiveTick { Rest(d) { rev++ } } }
     }
-    if (deleting) {
-      Box(
-        Modifier.fillMaxSize().background(p.bg.copy(alpha = 0.92f)).pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } },
-        contentAlignment = Alignment.Center,
-      ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(horizontal = 32.dp)) {
-          T("正在删除……", 18, p.text, FontWeight.SemiBold, align = TextAlign.Center)
-          T("数据多的话要几秒，删完会回到第一次打开的样子", 13, p.text2, align = TextAlign.Center, modifier = Modifier.padding(top = 8.dp))
-        }
+    if (deleting) Box(
+      Modifier.fillMaxSize().background(p.bg).pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }, contentAlignment = Alignment.Center,
+    ) {
+      Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(horizontal = 32.dp).semantics { liveRegion = LiveRegionMode.Polite }) {
+        Txt("正在删除…", Ty.Title, align = TextAlign.Center)
+        Txt("数据多的话要几秒，删完会回到第一次打开的样子", Ty.Body, p.grey, Modifier.padding(top = 8.dp), align = TextAlign.Center)
       }
     }
   }
 }
 
+private fun s(b: Long?) = if (b == null) "—" else VmStore.sizeText(b)
+
 @Composable
-private fun StorageBody() {
+private fun Total(d: StoreData?) {
   val p = LocalPal.current
-  var rev by remember { mutableIntStateOf(0) }
+  val m = remember(p) { Marks(p) }
+  Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp)) {
+    Txt("用了 ${s(d?.total)}", Ty.Say)
+    Txt("你的手机还剩 ${s(d?.free)}", Ty.Body, p.grey, Modifier.padding(top = 2.dp))
+    val parts = listOf(
+      Triple("虚拟手机", m.vm, d?.vmBytes), Triple("Android 14 原版", m.image, d?.imageBytes), Triple("别的系统", m.gsi, d?.gsiBytes),
+      Triple("快照", m.snap, d?.snapBytes), Triple("缓存", m.cache, d?.cacheBytes),
+    )
+    StackedBar(
+      parts.map { (it.third ?: 0L) to it.second },
+      if (d == null) "占用比例：计算中" else "占用比例：" + parts.joinToString("，") { "${it.first} ${s(it.third)}" },
+      Modifier.padding(top = 20.dp, bottom = 8.dp),
+    )
+    for (x in parts) Row(Modifier.fillMaxWidth().heightIn(min = 32.dp).semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
+      Marker(x.second)
+      Spacer(Modifier.width(12.dp))
+      Txt(x.first, Ty.Body, modifier = Modifier.weight(1f))
+      Txt(s(x.third), Ty.Value, p.grey)
+    }
+  }
+}
+
+@Composable
+private fun Phones(d: StoreData?) {
+  val p = LocalPal.current
+  Column {
+    SectionTitle("虚拟手机")
+    ListGroup {
+      if (d == null) ListRow("正在算…", divider = false)
+      else if (d.vms.isEmpty()) ListRow("还没有虚拟手机", divider = false)
+      else d.vms.forEachIndexed { i, r ->
+        val sub = listOfNotNull(
+          "应用和文件 ${s(r.dataBytes)}",
+          if (r.snaps > 0) "快照 ${r.snaps} 份 ${s(r.snapBytes)}" else null,
+          "设置和日志 ${s(r.metaBytes)}",
+          if (r.fails > 0) "没开起来的记录 ${r.fails} 份" else null,
+        ).joinToString(" · ")
+        ListRow(
+          r.name, sub, s(r.dataBytes + r.metaBytes + r.snapBytes), leading = { PhonePicture(if (r.failed) PhoneFace.Failed else PhoneFace.Off, 22.dp) },
+          chevron = true, onClick = { AppState.go(Route.Detail(r.id)) }, divider = i < d.vms.lastIndex,
+        )
+      }
+    }
+    if (d != null && d.vms.isNotEmpty()) Txt("每台的应用和文件用多少占多少，最多到 ${VmStore.USERDATA_BYTES shr 30} GB。", Ty.Small, p.grey, Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp))
+  }
+}
+
+@Composable
+private fun Rest(d: StoreData?, changed: () -> Unit) {
   var busy by remember { mutableStateOf(false) }
-  val data by produceState<StoreData?>(null, rev, engine.downloading, engine.job == null) { value = withContext(Dispatchers.IO) { loadStorage() } }
-  val d = data
-  fun s(b: Long?) = if (b == null) "—" else VmStore.sizeText(b)
-
-  Column(Modifier.fillMaxWidth()) {
-    // 占用总览
-    AppCard(modifier = Modifier.padding(top = 4.dp), radius = Dim.R32, padding = androidx.compose.foundation.layout.PaddingValues(start = 20.dp, top = 22.dp, end = 20.dp, bottom = 14.dp)) {
-      Row(verticalAlignment = Alignment.Bottom) {
-        Column(Modifier.weight(1f)) {
-          T("虚拟安卓一共占用", 13, p.text2)
-          if (d != null) {
-            val (n, u) = sizeParts(d.total)
-            MonoUnit(n, " $u", 40, 18, modifier = Modifier.padding(top = 2.dp))
-          } else {
-            T("—", 40, p.text3, FontWeight.Medium, mono = true, lineHeight = 46)
-          }
-        }
-        Row(Modifier.padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-          T("手机还剩 ", 13, p.text2, maxLines = 1)
-          T(s(d?.free), 13, p.text, mono = true, maxLines = 1)
-        }
-      }
-      Spacer(Modifier.height(18.dp))
-      // 浅色主题下堆叠条的浅色段（系统镜像）和卡片底色差不多，加一圈细边
-      val segs = if (d == null) emptyList() else listOf(d.vmBytes to C_VM, d.imageBytes to C_IMAGE, d.gsiBytes to C_GSI, d.snapBytes to C_SNAP, d.cacheBytes to C_CACHE)
-      StackedBar(
-        segs,
-        if (d == null) "占用比例：计算中"
-        else "占用比例：虚拟手机 ${s(d.vmBytes)}，系统镜像 ${s(d.imageBytes)}，导入的系统 ${s(d.gsiBytes)}，快照 ${s(d.snapBytes)}，缓存 ${s(d.cacheBytes)}",
-      )
-      Spacer(Modifier.height(8.dp))
-      LegendRow(C_VM, "虚拟手机", d?.let { s(it.vmBytes) } ?: "—")
-      LegendRow(C_IMAGE, "系统镜像", d?.let { s(it.imageBytes) } ?: "—")
-      LegendRow(C_GSI, "导入的系统", d?.let { s(it.gsiBytes) } ?: "—")
-      LegendRow(C_SNAP, "快照", d?.let { s(it.snapBytes) } ?: "—")
-      LegendRow(C_CACHE, "缓存", d?.let { s(it.cacheBytes) } ?: "—")
-    }
-
-    // 虚拟手机
-    SectionLabel("虚拟手机")
+  Column {
+    SectionTitle("系统和其他")
     ListGroup {
-      if (d == null) {
-        ListRow("计算中…", divider = false, minHeight = 60.dp)
-      } else if (d.vms.isEmpty()) {
-        ListRow("还没有虚拟手机", divider = false, minHeight = 60.dp)
-      } else {
-        d.vms.forEachIndexed { i, r ->
-          val sub = when {
-            r.failed -> "/data ${s(r.dataBytes)} · 失败日志 ${r.fails} 份"
-            r.fails > 0 -> "/data ${s(r.dataBytes)} · 设置和日志 ${s(r.metaBytes)} · 失败日志 ${r.fails} 份"
-            else -> "/data ${s(r.dataBytes)} · 设置和日志 ${s(r.metaBytes)}"
-          } + if (r.snaps > 0) " · 快照 ${r.snaps} 份 ${s(r.snapBytes)}" else ""
-          ListRow(
-            r.name, sub,
-            leading = { PhoneGlyph(r.failed) },
-            trailing = { T(s(r.dataBytes + r.metaBytes + r.snapBytes), 14, p.text, mono = true, maxLines = 1) },
-            chevron = true, onClick = { AppState.go(Route.Detail(r.id)) }, minHeight = 60.dp,
-            divider = i < d.vms.lastIndex,
-          )
-        }
-      }
-      Box(Modifier.padding(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 14.dp)) {
-        val max = "${VmStore.USERDATA_BYTES shr 30} GB"
-        Callout("/data 是稀疏文件：显示实际占用，最多长到 $max", Tone.Accent, Ic.Info, CalloutStyle.InfoBox, highlight = max)
-      }
-    }
-
-    // 系统和其他
-    SectionLabel("系统和其他")
-    ListGroup {
-      val ready = store.image.ready()
       ListRow(
-        "系统镜像", if (ready) "Android 14 原版 · 下载包 ${AndroidImage.ZIP_SIZE / 1000000} MB" else "没下载完",
-        leading = { Marker(C_IMAGE) },
-        trailing = { T(s(d?.imageBytes), 14, p.text, mono = true, maxLines = 1) },
-        chevron = true, onClick = { AppState.go(Route.Library) }, minHeight = 60.dp,
+        "Android 14 原版", if (d == null || d.image) null else "还没下载完", s(d?.imageBytes), icon = Ic.Layers, chevron = true, onClick = { AppState.go(Route.Library) },
       )
       ListRow(
-        "导入的系统",
-        if (d == null) null else if (d.gsiNames.isEmpty()) "还没有导入" else d.gsiNames.take(2).joinToString("、") + if (d.gsiNames.size > 2) " 等 ${d.gsiNames.size} 个" else "",
-        leading = { Marker(C_GSI) },
-        trailing = { T(s(d?.gsiBytes), 14, p.text, mono = true, maxLines = 1) },
-        chevron = true, onClick = { AppState.go(Route.Library) }, minHeight = 60.dp,
+        "别的系统",
+        if (d == null) null else if (d.gsiNames.isEmpty()) "还没有" else d.gsiNames.take(2).joinToString("、") + if (d.gsiNames.size > 2) " 等 ${d.gsiNames.size} 个" else "",
+        s(d?.gsiBytes), icon = Ic.Database, chevron = true, onClick = { AppState.go(Route.Library) },
       )
       val withSnaps = d?.vms?.filter { it.snaps > 0 } ?: emptyList()
       ListRow(
         "快照",
-        if (d == null) null else if (withSnaps.isEmpty()) "还没有快照；在每台的详情页里拍"
-        else "${withSnaps.sumOf { it.snaps }} 份" + if (withSnaps.size > 1) "，分在 ${withSnaps.size} 台里" else "，「${withSnaps[0].name}」的",
-        leading = { Marker(C_SNAP) },
-        trailing = { T(s(d?.snapBytes), 14, p.text, mono = true, maxLines = 1) },
-        chevron = withSnaps.isNotEmpty(), onClick = if (withSnaps.isEmpty()) null else ({ openSnapshots(withSnaps) }), minHeight = 60.dp,
+        if (d == null) null else if (withSnaps.isEmpty()) "还没有；在每台的页面里拍"
+        else "${withSnaps.sumOf { it.snaps }} 份" + if (withSnaps.size > 1) "，分在 ${withSnaps.size} 台里" else "，都是${withSnaps[0].name}的",
+        s(d?.snapBytes), icon = Ic.History, chevron = withSnaps.isNotEmpty(), onClick = if (withSnaps.isEmpty()) null else ({ openSnapshots(withSnaps) }),
       )
+      val open = engine.running() || engine.busy
       ListRow(
-        "重新下载系统镜像", "下好才换掉现在的，要下 ${AndroidImage.ZIP_SIZE / 1000000} MB；各台的 /data 不动",
-        leading = { Box(Modifier.size(22.dp)) },
-        chevron = true, onClick = { redownloadImageConfirm(d?.imageBytes ?: 0L) }, minHeight = 60.dp,
-      )
-      ListRow(
-        "缓存", (if (d != null) s(d.cacheBytes) + " · " else "") + if (engine.running() || engine.busy) "开着虚拟机时不能清理" else "共享目录和临时文件",
-        leading = { Marker(C_CACHE) },
+        "缓存", if (open) "开着虚拟手机时不能清理" else "共享目录和临时文件", s(d?.cacheBytes), icon = Ic.Folder,
         trailing = {
-          ChipButton("清理缓存", {
+          PillButton("清理", {
             busy = true
-            cleanCache { busy = false; rev++ }
-          }, enabled = !engine.running() && !engine.busy && !busy)
+            cleanCache { busy = false; changed() }
+          }, kind = PillKind.Outline, enabled = !open && !busy, desc = "清理缓存")
         },
-        minHeight = 64.dp, divider = false,
+      )
+      ListRow(
+        "重新下载 Android 14 原版", "下好才换掉现在的，要下 ${AndroidImage.ZIP_SIZE / 1000000} MB；应用和文件不动",
+        icon = Ic.Download, chevron = true, onClick = { redownloadImageConfirm(d?.imageBytes ?: 0L) }, divider = false,
       )
     }
-
-    // 危险区
-    Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-      LinkButton("删除全部数据", { confirmDeleteAll(busy) }, Ic.Trash, p.danger, 15, modifier = Modifier.heightIn(min = 48.dp))
-      T("删掉所有虚拟手机和系统镜像，回到刚装好的样子", 12, p.text3, align = TextAlign.Center, modifier = Modifier.padding(top = 4.dp))
-    }
+    Consequence("删除全部数据", "所有虚拟手机、快照和系统都删掉，回到刚装好的样子。导出的备份还在。", danger = true, modifier = Modifier.padding(horizontal = Dim.Edge).padding(top = 24.dp))
+    PillButton("删除全部数据", { confirmDeleteAll(busy) }, Modifier.fillMaxWidth().padding(horizontal = Dim.Edge).padding(top = 16.dp), PillKind.Danger)
   }
 }
 
@@ -240,70 +212,40 @@ private fun openSnapshots(l: List<VmRow>) {
   else AppState.choose("哪一台的快照", l.map { "${it.name}（${it.snaps} 份 · ${VmStore.sizeText(it.snapBytes)}）" }, -1) { AppState.go(Route.Snapshots(l[it].id)) }
 }
 
-/** 堆叠条（高 16、圆角 8，段间隔 2，最窄 4dp）。只在组合变了才重画，画的时候不新建对象 */
+/** 堆叠条（高 12、圆角 6，段间隔 2，最窄 4dp）。只在占用变了才重画 */
 @Composable
-private fun StackedBar(segs: List<Pair<Long, Color>>, desc: String) {
-  val p = LocalPal.current
+private fun StackedBar(segs: List<Pair<Long, Color>>, desc: String, modifier: Modifier) {
   Canvas(
-    Modifier.fillMaxWidth().height(16.dp).clip(RoundedCornerShape(8.dp)).background(p.card2)
-      .then(if (p.dark) Modifier else Modifier.border(1.dp, p.border, RoundedCornerShape(8.dp)))
-      .semantics {
-        contentDescription = desc
-        role = Role.Image
-      },
+    modifier.fillMaxWidth().height(12.dp).clip(RoundedCornerShape(6.dp)).then(if (segs.all { it.first <= 0 }) Modifier.background(LocalPal.current.tonal) else Modifier).semantics {
+      contentDescription = desc
+      role = Role.Image
+    },
   ) {
     var n = 0
     var total = 0L
-    for (s in segs) if (s.first > 0) {
+    for (x in segs) if (x.first > 0) {
       n++
-      total += s.first
+      total += x.first
     }
     if (n == 0) return@Canvas
     val gap = 2.dp.toPx()
     val minW = 4.dp.toPx()
     val avail = size.width - gap * (n - 1)
     var sum = 0f
-    for (s in segs) if (s.first > 0) sum += maxOf(minW, avail * s.first / total)
+    for (x in segs) if (x.first > 0) sum += maxOf(minW, avail * x.first / total)
     val k = if (sum > avail) avail / sum else 1f
-    var x = 0f
-    for (s in segs) if (s.first > 0) {
-      val w = maxOf(minW, avail * s.first / total) * k
-      drawRect(s.second, Offset(x, 0f), Size(w, size.height))
-      x += w + gap
+    var at = 0f
+    for (x in segs) if (x.first > 0) {
+      val w = maxOf(minW, avail * x.first / total) * k
+      drawRect(x.second, Offset(at, 0f), Size(w, size.height))
+      at += w + gap
     }
   }
 }
 
-/** 图例一行：色块 + 名字 + 右边的大小 */
+/** 10×10 的色块（图例） */
 @Composable
-private fun LegendRow(color: Color, label: String, value: String) {
-  val p = LocalPal.current
-  Row(Modifier.fillMaxWidth().heightIn(min = 36.dp), verticalAlignment = Alignment.CenterVertically) {
-    Marker(color, padded = false)
-    Spacer(Modifier.width(12.dp))
-    T(label, 14, p.text, maxLines = 1, modifier = Modifier.weight(1f))
-    T(value, 14, p.text, mono = true, maxLines = 1)
-  }
-}
-
-/** 10×10 的色块（图例、列表行的标记）。padded = 列表行里左右各留 6dp；图例贴着左边。浅色主题加一圈细边 */
-@Composable
-private fun Marker(color: Color, padded: Boolean = true) {
-  val p = LocalPal.current
-  val shape = RoundedCornerShape(3.dp)
-  Box(
-    Modifier.then(if (padded) Modifier.padding(horizontal = 6.dp) else Modifier).size(10.dp).clip(shape).background(color)
-      .then(if (p.dark) Modifier else Modifier.border(1.dp, p.border, shape)),
-  )
-}
-
-/** 虚拟手机的小图标（22×36）：正常是强调色边，上次开机失败是红边 */
-@Composable
-private fun PhoneGlyph(failed: Boolean) {
-  val p = LocalPal.current
-  val shape = RoundedCornerShape(6.dp)
-  Box(Modifier.size(22.dp, 36.dp).clip(shape).background(p.thumbBg).border(2.dp, if (failed) p.dangerBorder else p.accent, shape))
-}
+private fun Marker(color: Color) = Box(Modifier.size(10.dp).clip(RoundedCornerShape(3.dp)).background(color))
 
 /** 清理缓存：共享目录清空，App 缓存目录里除渲染器 gfx 文件以外的删掉。在后台做，做完回界面线程 */
 private fun cleanCache(done: () -> Unit) {
