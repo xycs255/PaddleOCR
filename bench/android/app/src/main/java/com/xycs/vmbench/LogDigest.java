@@ -541,6 +541,8 @@ public final class LogDigest {
       ringN = 0;
     }
 
+    private final Mem mem = new Mem();
+
     void feed(String raw) {
       n++;
       chars += raw.length() + 1;
@@ -549,6 +551,14 @@ public final class LogDigest {
       int body = bodyAt(raw);
       if (raw.startsWith(SCAN, body)) {  // App 自己写的：不是虚拟机的话，不算时间空档，也不进别的节
         slow.addScan(raw.substring(body + SCAN.length()), ts);
+        return;
+      }
+      if (raw.startsWith(MEM, body)) {
+        mem.add(raw.substring(body + MEM.length()), ts, seenTs);
+        return;
+      }
+      if (raw.startsWith(GIVE)) {
+        mem.gave(raw, seenTs);
         return;
       }
 
@@ -577,6 +587,7 @@ public final class LogDigest {
           shut.newBoot();
           reboots.newBoot();
           loops.newBoot();
+          mem.newBoot();
           prevTs = Double.NaN;
         } else if (!timed && ts - prevTs > GAP_SEC) {
           addGap(prevTs, ts, line);
@@ -742,6 +753,7 @@ public final class LogDigest {
         addGap(prevTs, seenTs, "（到日志结尾都只有内核定时打的心跳 / 采样）");
         prevTs = seenTs;
       }
+      boolean small = cap < 12_000;  // 下面 cap 还会加，加的都有主了
       StringBuilder out = new StringBuilder(MAX_CHARS);
       out.append("==诊断摘要==\n");
       if (deviceLine != null && !deviceLine.isEmpty()) out.append(cut(deviceLine, 300)).append('\n');
@@ -773,6 +785,7 @@ public final class LogDigest {
       section(out, "内核错误现场", fl, Faults.MAX);
       section(out, "关机", shut.lines(), Shut.MAX);
       cap += out.length() - before;  // 只有真出了事才有，别的节不用为它让
+      section(out, "手机内存", mem.lines(small), Mem.MAX);  // 每份摘要都有，算在总长里
       section(out, "里程碑", milestoneLines(), 2300);
       // 调用方要插的段很长时（直通时崩溃：调用链加 /proc/kgslpt）留给这里的只有 8000 字：前面几节让一让，「最后」和「出错行」总要有
       boolean lean = cap < 12_000;
@@ -1825,6 +1838,12 @@ public final class LogDigest {
   static final String SLOW_TITLE = "==开机慢在哪==";
   /** 进程扫描写进日志时每一行的开头（时间后面），见 {@link #scanLog} */
   static final String SCAN = "宿主扫描：";
+  /** {@link PhoneMem} 每分钟写的一行的开头（时间后面）：App 没了以后，看得出是不是内存不够 */
+  static final String MEM = "手机内存：";
+  /** {@link MemGive} 记的一行的开头。放在这里：tools 里的测试单独编 LogDigest，不能带上整个 App */
+  static final String GIVE = "内存归还：";
+  /** 上面那种行里，系统提醒收内存（onTrimMemory）的以它开头；级别只是「界面看不见了」的带着 {@link #HIDDEN} */
+  static final String TRIM = "系统提醒", HIDDEN = "界面看不见了，不是内存不够";
   /** 开完机超过这么多秒算慢 */
   static final double SLOW_SEC = 90;
   /**
@@ -1833,6 +1852,96 @@ public final class LogDigest {
    */
   static final int SLOW_BUDGET = 9000, SLOW_BUDGET_PLAIN = 6000, SLOW_MIN = 3400;
   private static final int SLOW_EXTRA = 2500;
+
+  /** 手机内存那几行：开头一行、可用最少的一行、最后几行、最近几次系统提醒和归还。中途重启过的只说最后一次开机 */
+  static final class Mem {
+    static final int MAX = 1500, LAST = 3, TRIMS = 3, GIVES = 2;
+    private static final Pattern FREE = Pattern.compile("可用 (\\d+) MB");
+    private String first, low, hidden;
+    private long lowMb;
+    private int n;
+    private double lastTs;
+    /** 新一次开机的头一行已经来了，虚拟机自己的行还没到 */
+    private boolean ahead;
+    private final ArrayDeque<String> last = new ArrayDeque<>(), trims = new ArrayDeque<>(), gives = new ArrayDeque<>();
+
+    Mem() {
+      clear();
+    }
+
+    private void clear() {
+      first = low = hidden = null;
+      lowMb = Long.MAX_VALUE;
+      n = 0;
+      lastTs = Double.NaN;
+      last.clear();
+      trims.clear();
+      gives.clear();
+    }
+
+    /** {@link MemGive} 记的一行，没带时间：seen = 虚拟机的行到了几秒 */
+    void gave(String text, double seen) {
+      gives.addLast(String.format(Locale.ROOT, "约%s  %s", t(seen).trim(), cut(text, 200)));
+      if (gives.size() > GIVES) gives.removeFirst();
+    }
+
+    /** 虚拟机的行时间倒退了。这几行是别的线程写的，可能比它先到，先到的别清掉 */
+    void newBoot() {
+      if (!ahead) clear();
+      ahead = false;
+    }
+
+    /** seen = 虚拟机的行到了几秒 */
+    void add(String text, double ts, double seen) {
+      boolean early = seen - ts > 5;  // 还没有时间的是 NaN，比较是 false
+      if (ts < lastTs || early && !ahead) {
+        clear();
+        ahead = early;
+      }
+      lastTs = ts;
+      String l = String.format(Locale.ROOT, "%6s  %s", t(ts), cut(text, 200));
+      if (text.startsWith(TRIM)) {
+        if (text.contains(HIDDEN)) {  // 每次切到后台都有：只留最后一次，别挤掉真的提醒
+          hidden = l;
+          return;
+        }
+        trims.addLast(l);
+        if (trims.size() > TRIMS) trims.removeFirst();
+        return;
+      }
+      n++;
+      if (first == null) first = l;
+      Matcher m = FREE.matcher(text);
+      if (m.find() && Long.parseLong(m.group(1)) < lowMb) {
+        lowMb = Long.parseLong(m.group(1));
+        low = l;
+      }
+      last.addLast(l);
+      if (last.size() > LAST) last.removeFirst();
+    }
+
+    /** lean = 篇幅紧：只要最少的、最后的和真的提醒 */
+    List<String> lines(boolean lean) {
+      List<String> l = new ArrayList<>();
+      if (lean) {
+        if (low != null && !low.equals(last.peekLast())) l.add(low + "（可用最少的一次）");
+        if (n > 0) l.add(last.peekLast());
+        l.addAll(trims);
+        if (!gives.isEmpty()) l.add(gives.peekLast());
+        return l;
+      }
+      if (n > 0) {
+        l.add("（每分钟记一次，共 " + n + " 次；左边是开机后的秒数）");
+        if (!last.contains(first)) l.add(first + "（开头）");
+        if (low != null && !last.contains(low) && !low.equals(first)) l.add(low + "（可用最少的一次）");
+        l.addAll(last);
+      }
+      l.addAll(trims);
+      l.addAll(gives);
+      if (hidden != null) l.add(hidden);
+      return l;
+    }
+  }
 
   /** 一次进程扫描（可以有好几行）写进日志的样子：每行都带时间和 {@link #SCAN} */
   static String scanLog(double at, String scan) {

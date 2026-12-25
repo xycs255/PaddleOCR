@@ -68,6 +68,9 @@ final class SelfCheck {
     /** 手机这边点了静音 */
     boolean soundMuted();
 
+    /** 手机自己的媒体音量是 0 */
+    boolean phoneVolumeZero();
+
     /** 等开机后自动跑的诊断都发出去（它们占着控制台）；开机早就过了就马上返回 */
     void settle() throws IOException;
 
@@ -76,6 +79,9 @@ final class SelfCheck {
 
     /** 换一档屏幕刷新率再换回来：{状态, 说明} */
     Object[] refresh() throws IOException;
+
+    /** 手机现在的电量；「电量跟随手机」关着、手机没报、用户自己写了 vmbatt= 是 null */
+    GuestDefaults.Battery battery();
 
     /** 这次开机的原生崩溃（{@link Tombstones#script}），顺便记下来给诊断摘要用 */
     Tombstones.Found crashes(GuestShell.Tick tick) throws IOException;
@@ -250,7 +256,7 @@ final class SelfCheck {
   private int total;
   // 测试里调小
   long toneWaitMs = 5000, settleMs = 90_000;
-  String tmp = "/data/local/tmp", bootcp = GuestClip.BOOTCP;
+  String tmp = "/data/local/tmp", bootcp = GuestClip.BOOTCP, battery = GuestDefaults.BATTERY_FILE;
   int payload = 1 << 20;
 
   SelfCheck(Host h) {
@@ -271,6 +277,7 @@ final class SelfCheck {
       new Check("net", "网络", false, this::net),
       new Check("rotate", "横屏", false, this::rotate),
       new Check("refresh", "屏幕刷新率", false, this::refresh),
+      new Check("battery", "电量", false, this::battery),
       new Check("sparse", "快照用的磁盘拷贝", true, this::sparse),
     };
   }
@@ -660,8 +667,9 @@ final class SelfCheck {
     String d = String.format(Locale.ROOT, "放了一声「滴」，手机收到 %.1f 秒，断流 %d 次，路上丢 %d 包", (s.played - played) / 1e6, s.underruns - under, s.lost - lost);
     if (h.soundError() != null) return item(FAIL, "虚拟机的声音送到了，但" + h.soundError());
     if (h.soundMuted()) return item(WARN, d + "；但手机这边点了静音，你听不到");
+    if (h.phoneVolumeZero()) return item(WARN, d + "；但" + VmSound.PHONE_ZERO);
     if (s.heard == heard) return item(WARN, d + "；但全是静音，虚拟机的媒体音量是 0？");
-    return item(s.played - played < TONE_US / 2 ? WARN : OK, d);
+    return item(s.played - played < TONE_US / 2 ? WARN : OK, d + "。没听到的话看看手机的媒体音量");
   }
 
   private String toneScript() {
@@ -733,6 +741,25 @@ final class SelfCheck {
     return guest("sleep " + wait + "; r=$(dumpsys window displays | grep -m1 -o 'mDisplayRotation=ROTATION_[0-9]*' | head -n 1 | sed 's/.*_//')\n"
         // 老版本里没有上面那个，屏幕信息里写的是转了几个 90 度
         + "[ -n \"$r\" ] || { r=$(dumpsys display | sed -n 's/.*mOverrideDisplayInfo=.*, rotation \\([0-3]\\).*/\\1/p' | head -n 1); [ -n \"$r\" ] && r=$((r * 90)); }\necho $r", 30_000).outText();
+  }
+
+  /** 安卓看到的电量和手机的对一下。手机变了以后最多一分钟才送过去，所以差一点不算；电量到不了 0 也不算 */
+  private Item battery() throws IOException {
+    GuestDefaults.Battery p = h.battery();
+    if (p == null) return item(SKIP, "没有跟着手机：设置里的「电量跟随手机」关着，附加内核参数里写了 vmbatt=，或者手机没有报电量");
+    String o = sh("dumpsys battery | sed -n 's/^ *\\([A-Za-z ]*[a-z]\\): */\\1=/p'\n[ -e " + battery + " ] && echo vmbatt=$(cat " + battery + ")\nexit 0", 30_000, "查不了电量");
+    String how = val(o, "vmbatt").isEmpty() ? "用命令告诉安卓的" : "虚拟电池给的";
+    long level = num(val(o, "level"), -1);
+    if (level < 0) return item(FAIL, "安卓没有报电量");
+    if (!val(o, "present").equals("true")) return item(WARN, "安卓当作没有电池（" + how + "）。刚开机的话等一分钟再测");
+    boolean plug = false;
+    for (String k : new String[] {"AC", "USB", "Wireless", "Dock"}) plug |= val(o, k + " powered").equals("true");
+    String t = "虚拟机 " + level + "%、" + plug(plug) + "，手机 " + p.level + "%、" + plug(p.plugged != 0) + "，" + how;
+    return Math.abs(level - p.level) > 2 || plug != (p.plugged != 0) ? item(WARN, t + "。刚变过的话等一分钟再测") : item(OK, t);
+  }
+
+  private static String plug(boolean on) {
+    return on ? "插着电" : "没插电";
   }
 
   /** 快照和备份靠它省空间：建一个中间空着的小文件，拷一份，看内容一样、空的地方没占空间 */

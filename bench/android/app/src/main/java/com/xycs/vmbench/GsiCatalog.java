@@ -35,8 +35,8 @@ final class GsiCatalog {
   }
 
   private static final class Compat {
-    Boot boot, otherBoot;
-    String why, otherWhy;
+    Boot boot, gmsBoot, otherBoot;
+    String why, gmsWhy, otherWhy;
   }
 
   static final class Entry {
@@ -135,10 +135,16 @@ final class GsiCatalog {
       java.util.Map<String, Compat> compat = new java.util.HashMap<>();
       JSONArray a = o.getJSONArray("compat");
       for (int i = 0; i < a.length(); i++) {
-        JSONObject x = keys(a.getJSONObject(i), "android", "boot", "why", "otherBoot", "otherWhy");
+        JSONObject x = a.getJSONObject(i);
+        // 带谷歌套件的要单独说时才写 gmsBoot、gmsWhy，两个一起；不写就和不带的一样
+        boolean gms = x.has("gmsBoot") || x.has("gmsWhy");
+        if (gms) keys(x, "android", "boot", "why", "gmsBoot", "gmsWhy", "otherBoot", "otherWhy");
+        else keys(x, "android", "boot", "why", "otherBoot", "otherWhy");
         Compat c = new Compat();
         c.boot = boot(x, "boot");
         c.why = text(x, "why");
+        c.gmsBoot = gms ? boot(x, "gmsBoot") : c.boot;
+        c.gmsWhy = gms ? text(x, "gmsWhy") : c.why;
         c.otherBoot = boot(x, "otherBoot");
         c.otherWhy = text(x, "otherWhy");
         if (compat.put(text(x, "android"), c) != null) throw bad("compat " + i);
@@ -181,10 +187,9 @@ final class GsiCatalog {
         if (e.google() != (e.terms != null)) throw bad(e.id + " terms");
         if (e.google() && third) throw bad(e.id + " order");
         third |= !e.google();
-        // 检查、测试的都是 Google 不带套件的那种
-        boolean plain = e.google() && !e.gms;
-        e.boot = plain ? c.boot : c.otherBoot;
-        e.why = plain ? c.why : c.otherWhy;
+        // 在手机上开过的是 Google 的；别家的一个都没试过
+        e.boot = !e.google() ? c.otherBoot : e.gms ? c.gmsBoot : c.boot;
+        e.why = !e.google() ? c.otherWhy : e.gms ? c.gmsWhy : c.why;
         if (!ids.add(e.id) || !sums.add(e.sha256) || !titles.add(e.title())) throw bad(e.id + " twice");
         es.add(e);
       }

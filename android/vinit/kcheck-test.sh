@@ -14,7 +14,7 @@ gcc "${CF[@]}" -O2 -static -o "$T/bpfmaps" "$HERE/bpfmaps.c"
 CF+=(-DKC_BPFMAPS="\"$T/bpfmaps\"")
 gcc "${CF[@]}" -O2 -static -o "$T/kcheck" "$HERE/kcheck.c"
 gcc "${CF[@]}" "${SAN[@]}" -o "$T/kcheck-asan" "$HERE/kcheck.c"
-gcc "${CF[@]}" "${SAN[@]}" -o "$T/neg" "$HERE/kcheck-test.c"
+gcc "${CF[@]}" "${SAN[@]}" -DKC_BATT="\"$T/batt\"" -o "$T/neg" "$HERE/kcheck-test.c"
 [ -z "$(sed -n 's/^ *{"\([^"]*\)".*/\1/p' "$HERE"/kcheck_table.h "$HERE"/kcheck_fn.h | sort | uniq -d)" ] || fail "表里有重复的名字"
 
 state() { cat /proc/self/mountinfo; for f in vm/mmap_rnd_bits vm/mmap_rnd_compat_bits kernel/kptr_restrict kernel/unprivileged_bpf_disabled net/core/bpf_jit_enable net/core/bpf_jit_kallsyms; do echo "$f $(cat /proc/sys/$f 2>/dev/null)"; done; }
@@ -43,6 +43,7 @@ PY
     done
     echo "ok   $b：0 和 29–37 都跑得完，每项都有结果"
 done
+rm -rf "$T/batt"
 "$T/neg" 2> "$T/err" || { cat "$T/err"; fail "反例"; }
 [ -s "$T/err" ] && { cat "$T/err"; fail "反例有报错"; }
 # 整个程序配一张各种结果都有的小表：每种结果的那行、最后那行的项数都要对（KernelCheckTest 里读的就是这几行）

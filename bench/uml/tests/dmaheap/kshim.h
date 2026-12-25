@@ -141,6 +141,7 @@ struct file_operations {
 	struct module *owner;
 	int (*open)(struct inode *, struct file *);
 	long (*unlocked_ioctl)(struct file *, unsigned, unsigned long);
+	long (*compat_ioctl)(struct file *, unsigned, unsigned long);
 };
 struct cdev { const struct file_operations *ops; };
 #define iminor(i) ((i)->minor)

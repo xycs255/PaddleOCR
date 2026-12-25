@@ -7,14 +7,14 @@
 - `bench/android/`：App 本体，Gradle 工程。
   - `app/src/main/java/com/xycs/vmbench/`：`VmEngine`（开机、日志、阶段识别）、`VmStore`、`RunMode`（内核参数）、`AndroidImage`（下载官方 A14 镜像）、`SystemImport`（导入 GSI）、`GsiCatalog` + `GsiDownloads` + `Downloader`（下载 GSI，清单在 `assets/gsi-catalog.json`）、`BootLoader`、`VmGfx`（gfxstream）。
   - `GuestShell`：在虚拟机里跑脚本拿真实结果，新功能都走它，不要再往控制台拼命令（文件名、文字会进日志）。后台长活走 `VmEngine.runJob`。
-  - `Transfers`/`GuestFiles`/`ApkBundle`（传文件、装包）、`GuestClip`（剪贴板）、`SnapshotStore`/`VmBackup`（快照、备份）、`VmSound`（声音）、`GuestRotation`/`VmRecorder`（横屏、录屏）、`KsuSafeBoot`、`PhoneSync`。
+  - `Transfers`/`GuestFiles`/`ApkBundle`（传文件、装包）、`GuestClip`（剪贴板）、`SnapshotStore`/`VmBackup`（快照、备份）、`VmSound`（声音）、`GuestRotation`/`VmRecorder`（横屏、录屏）、`KsuSafeBoot`、`PhoneSync`、`AppExit`（App 上次是怎么没的）、`PhoneMem`（手机内存的日志）、`MemGive`（手机内存紧张时请虚拟机归还）。
   - `ui/`：Compose 界面。
   - `labapp/`：远程实验室的手机端，运行在单独的 `:lab` 进程里。
 - `bench/android/vmclip/`：剪贴板的客户机助手，Gradle 编成 assets 里的 `vmclip.jar`。
 - `bench/android/lab/`：远程实验室协议和云端工具 `tools/vmlab.py`，离线自检脚本 `check-lab.sh`。
-- `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0124（0056a、0056b 有；0061、0062、0068、0069、0071 没有；0081–0084 是 v128 的四项同址加速，0085–0089 是它们的修正和内存、空闲方面老问题的修正；0090 是采样诊断，0091 是 v129 的同步修正；0092–0106 是 v134 的 GPU 直通，0107–0112 是 v135 的 fdsan 崩溃修正和出错现场，0113–0117 是 v136 的直通诊断，0118 是 v137 给 Android 17 的，0119 是 v138 让 kmalloc_nolock 和 BPF 的 socket 存储能用，0120 是给 Android 10–13 的 init 的，0121 是 v139 让 memfd 回答 ashmem 的请求，给 Android 16 的，0122–0124 是 v142 的：跟踪类 BPF（默认关）、quota2、内核自己的 dma-buf 堆），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
-- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v142）。
-- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 142。每发一个给手机的包加 1。
+- `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0128（0056a、0056b 有；0061、0062、0068、0069、0071 没有；0081–0084 是 v128 的四项同址加速，0085–0089 是它们的修正和内存、空闲方面老问题的修正；0090 是采样诊断，0091 是 v129 的同步修正；0092–0106 是 v134 的 GPU 直通，0107–0112 是 v135 的 fdsan 崩溃修正和出错现场，0113–0117 是 v136 的直通诊断，0118 是 v137 给 Android 17 的，0119 是 v138 让 kmalloc_nolock 和 BPF 的 socket 存储能用，0120 是给 Android 10–13 的 init 的，0121 是 v139 让 memfd 回答 ashmem 的请求，给 Android 16 的，0122–0124 是 v142 的：跟踪类 BPF（默认关）、quota2、内核自己的 dma-buf 堆，0125–0128 是 v143 的：虚拟电池（`vmbatt=`，默认不带）、fs-verity 内置签名（`um_verity_sig=1` 才用）、安卓 10 和 11 的 `/dev/ion`（vinit 打开，`um_ion=0` 关掉）、按要求把空闲内存还给手机（`/proc/um_give_back`，不写就什么也不做）），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
+- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v143）。
+- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 143。每发一个给手机的包加 1。
 
 ## 设备
 - 主力机：一加 PJZ110，骁龙 8 Elite（SM8750，Adreno 830），Android 16，内核 6.6.89，**没有 root**。官方 A14 虚拟机在这台上开机成功过。**绝不能远程控制这台。**
@@ -38,7 +38,7 @@
 ## 编译
 - App：`cd bench/android && ./gradlew assembleRelease`，输出 `app/build/outputs/apk/release/app-release.apk`。AGP 9.1.1，Gradle 9.5.1，compileSdk 36，NDK 30.0.16248370，SDK 在 `/opt/android-sdk`（先看 `ANDROID_HOME`，再看 `local.properties`）。Maven Central 会限流（429），`settings.gradle.kts` 里已经先走 GCS 镜像。
 - 虚拟机载荷（内核、图形、网络、vinit、KSU）不在 git 里，要跑 `bash android/build-app.sh` 生成，才能装进 `app/src/uml/`。没有它，APK 能装，但会提示"没有安卓内核"。它需要的东西：
-  - 主机工具：flex、bison、bc、cpio、lz4、clang/lld、aarch64-linux-gnu 交叉 binutils/gcc 和 `libc6-dev-arm64-cross`、busybox-static arm64（`bench/uml/build.sh` 会下载到 `bench/uml/.work/busybox`）。
+  - 主机工具：flex、bison、bc、cpio、lz4、clang/lld、aarch64-linux-gnu 交叉 binutils/gcc 和 `libc6-dev-arm64-cross`、libssl-dev、busybox-static arm64（`bench/uml/build.sh` 会下载到 `bench/uml/.work/busybox`）。
   - 工具链：Go（GOTOOLCHAIN=auto）、Rust 的 aarch64 目标、CMake。
   - 网络：能访问 github.com 上钉住的上游源码。
 - 内核源码钉在 `32e5e10b81d8`。build.sh 是浅克隆 um-arm64 分支，再检查提交号；如果上游分支已经往前走，就会直接失败，要另想办法拉到这个提交。
@@ -50,7 +50,7 @@
 - 同址测试程序 `cohost-speed` 的编译和本机逻辑检查（不开虚拟机，一分钟以内）：`bash android/cohost/check-cohost-speed.sh`。arm64 专有的检查只能在手机上跑。
 - 内核能力自测（`android/vinit/kcheck.c`）的离线检查：`bash android/vinit/kcheck-test.sh`（要 root，不开虚拟机，半分钟）。改 `KC` 开头那几种行时，`KernelCheck.java` 要一起改。
 - 安卓 15 起缺的 bpf 表由 `android/vinit/bpfmaps.c` 补空的，离线检查：`bash android/vinit/bpfmaps-test.sh`（要 root）。安卓 10–13 的 vinit 检查：`bash android/vinit/old-test.sh <解开的镜像目录>`，不带参数只查 `main()` 建 /dev 的顺序。
-- v142 的内核补丁各有主机上的测试：`bench/uml/tests/` 下的 `bpftrace`、`quota2`、`dmaheap`，用法在脚本头部。
+- v142、v143 的内核补丁各有主机上的测试：`bench/uml/tests/` 下的 `bpftrace`、`quota2`、`dmaheap`、`battery`、`veritysig`、`ion`、`giveback`，用法在脚本头部。
 - 远程实验室离线全套：`bash bench/android/lab/check-lab.sh`。`vmlab.py --selftest` 应该是 331 项通过、0 项失败。
 - 纯 Java 测试在 `bench/android/tools/*Test.java`，用 javac 单独编译运行，写法见各文件头部。原生代码：`bash bench/native/check-gpuprobe.sh`。
 - 真机测试有两条路：用户自己装 APK，把"诊断摘要"贴回来；或者在备用机上用远程实验室。首测清单在 `android/docs/remote-lab.md` 第 10 节。
@@ -64,7 +64,10 @@
   - 临时办法（未验证）：在开发者选项的"附加内核参数"里填 `vm.prop.dalvik.vm.usejit=false`。
   - 还没核对的：主力机没出现，推测是 CTR_EL0.DIC = 1（`cohost-hello` 的 `icache` 自检会打印）。
 - **v127 的「一键自检」（`SelfCheck.java`，远程动作 `vm.check`）就是用来在真机上验证 v126 那些功能的**。v131 在主力机上 12 项过了 11 项，media.extractor 崩溃已修好。没过的「网络」是写死的联网检测域名在用户的网络里解析不了，v132 改成手机现试现挑（`NetProbe`），域名能解析了，浏览器也能上网；自检还误报「连不上外网」，v133 修了自检，待真机验证。加新功能时顺手给它加一项。
-- **安卓 13、17 在主力机上（v141，2026-12-25）都是 system_server 反复重启**：13 缺 `xt_quota2`（补丁 0123），17 缺 `gpuMem` 的 bpf 表（`bpfmaps`）。v142 都改了，还没在手机上确认。安卓 14 同一天确认 v141 能正常开机。
+- **主力机上确认能开机的（2026-12-25）**：v142 的安卓 13（模拟器镜像 emulator-33-r02）、15、16、17（Google 的 GSI，17 是 QPR2 带谷歌套件的，开着直通和 Vulkan 18 秒到桌面），v141 的安卓 14（原版；14 的 GSI 只在电脑上开完过机）。15、16 是哪个构建没有记录。12L、12、11、10 和别家的 GSI 都没试过。v141 时 13 缺 `xt_quota2`（补丁 0123）、17 缺 `gpuMem` 的 bpf 表（`bpfmaps`），才反复重启。
+- **App 没了的原因**（`AppExit`、`PhoneMem`，v143）没在真机试过。改日志里「手机内存：」「系统提醒」这两个开头时，`LogDigest` 和 `PhoneMem` 要一起改；哪些原因不怪直通和加速，在 `AppExit.Kind.innocent()` 里定。从最近任务划掉、一键清除、系统设置里强行停止、手机自己清理，在一加上很可能都记成强行停止，不要当成能分清。App 自己结束主进程的地方要先调 `AppExit.relaunching()`，不然会被列成不明的信号 9。
+- **归还内存**（`MemGive`、补丁 0128，v143）没在真机试过。开机后 150 秒内、测试、快照、备份、实验室和对比时不做（`VmEngine.memBusy`），新加的测试或后台活要在 `memBusy` 里算上。改了 `/proc/um_give_back` 的输出格式，`MemGive.num`、kcheck 的 `sys.give_back` 和 `giveback` 测试要一起改。
+- **虚拟电池**（v143，默认关）没在真机试过。`vmbatt=` 的格式和文件路径在三处要一致：补丁 0125 的 `battery_kern.c`、`GuestDefaults.java`、`android/vinit/kcheck.c`。不要加 `capacity_level`，电量不要低于 2%，不然安卓会自己关机。不要和 `cmd battery set` 一起用。剩余容量（`PhoneSync.charge`）要等系统服务回答，不要在界面线程上调。
 - vinit 里新建设备节点要在 `umask(0)` 之后：10–13 的 ueventd 不改已有节点的权限。
 - 内核自己的 dma-buf 堆（`DMABUF_HEAPS`）和 `UML_KGSLPT` 要同时编进去，开机时二选一，见补丁 0124；改了 `hostdev.c` 的 `dma_heap_wanted()` 或 `dma-heap.c` 就跑 `bench/uml/tests/dmaheap`。
 - **开不到桌面时的自动恢复（`BootVerdict` 看原因，`BootDoctor` 定怎么再开）没在真机试过**，规则见 `android/README.md` 的 v141 和 v142（反复崩溃）。开着的虚拟机只有一种情况由 App 自己重启：带着 GPU 直通、每次都崩在图形库里，换成兼容图形。它只改那一次怎么开：不能写 userdata、init_boot 和用户的设置，不能自己停掉开得慢的虚拟机。加了新的「App 自己打开的东西」，要不要能去掉也在 `BootDoctor.Remedy` 里定。
@@ -83,7 +86,7 @@
   - `gpu-turnip.md` 和旧的 `gpu-passthrough.md`、`gpu-all-versions.md` 不一致时以它为准。
   - 改 vinit 里 `VMGPU FAIL`、`hwc3 fence patch`、`fps patch`、`gpu-hello`、`kgslpt:`、`vmbuf:` 这些行时，App 的解析要一起改。驱动、渲染器、内核、vinit 必须同一次打包。
 - **屏幕刷新率切换（v134）**：主力机自检里 120 ↔ 60 切换通过（一次），别的手机没试过。见 `android/docs/refresh-rate.md`；自检里有一项。
-- **GSI 哪些版本能开机**（多数是读镜像得出的，只有 14 真的开完过机）：14 在云端开完过机；15 没发现挡路的；16 靠补丁 0074，还要补丁 0121（它的 libcutils 要 memfd 答得出 ASHMEM_GET_SIZE，否则 system_server 起不来）；17 靠补丁 0118（只对 netbpfload 报 6.6.100，它就不加载用回调的 `*@funcs.o`，解释器跑不了回调；退路 `um_bpf_uname=0`、`vm.bpf_skip=1`），v137 在手机上过了这一关，又停在 netd1shot（自检要 BPF 的 socket 存储，我们的内核以前分配不出来），v138 用补丁 0119 改了，后面它的 libui 又不认 API 34 vendor 的 gralloc 3，v139 由 vinit 改掉那个判断（`libui_patch()`），等手机结果；10–13 配 API 34 的 vendor 开不了（没有 34.0 的策略映射、没有 VNDK 34），这几版改用下一条的官方模拟器镜像。手机上有了结果，改 `gsi-catalog.json` 的 compat 一节。清单里发出去的名字、构建号不能改（靠它们认已经装好的系统）；第三方的只收项目自己发布、或者项目自己点名的维护者发布的。
-- **安卓 10 到 13 用官方模拟器镜像**（没开过机）：system 和 vendor 是同一套，不要 Android 14 原版。目录里有 `API` 文件就是这种（`SystemImport.ownVendor`、`VmStore.apiOf` / `needsStock`）；vinit 里对应 `old_api`（29 到 33，别的是 0，走原来的路）。内核要带补丁 0120：没有 `vm.mmap_rnd_compat_bits`，这几版的 init 会一直重启。改 vinit 或内核配置后用真镜像跑 `KCONFIG=内核的.config android/vinit/old-test.sh`（也查 init 写不成就重启的 /proc/sys 文件），改 `sdcard.c` 后跑 `sdcard-test.sh`。GPU 直通和改刷新率在它们上不可用。
+- **GSI 哪些版本能开机**（手机上的结果见上面「主力机上确认能开机的」，下面是当初读镜像得出的原因）：14 在云端开完过机；15 没发现挡路的；16 靠补丁 0074，还要补丁 0121（它的 libcutils 要 memfd 答得出 ASHMEM_GET_SIZE，否则 system_server 起不来）；17 靠补丁 0118（只对 netbpfload 报 6.6.100，它就不加载用回调的 `*@funcs.o`，解释器跑不了回调；退路 `um_bpf_uname=0`、`vm.bpf_skip=1`），v137 在手机上过了这一关，又停在 netd1shot（自检要 BPF 的 socket 存储，我们的内核以前分配不出来），v138 用补丁 0119 改了，后面它的 libui 又不认 API 34 vendor 的 gralloc 3，v139 由 vinit 改掉那个判断（`libui_patch()`），v142 在手机上确认；10–13 配 API 34 的 vendor 开不了（没有 34.0 的策略映射、没有 VNDK 34），这几版改用下一条的官方模拟器镜像。手机上有了结果，改 `gsi-catalog.json` 的 compat 一节（带谷歌套件的要单独说时写 `gmsBoot`、`gmsWhy`，两个一起）。清单里发出去的名字、构建号不能改（靠它们认已经装好的系统）；第三方的只收项目自己发布、或者项目自己点名的维护者发布的。
+- **安卓 10 到 13 用官方模拟器镜像**（13 在主力机上开过机，v142；10、11、12、12L 没开过）：system 和 vendor 是同一套，不要 Android 14 原版。目录里有 `API` 文件就是这种（`SystemImport.ownVendor`、`VmStore.apiOf` / `needsStock`）；vinit 里对应 `old_api`（29 到 33，别的是 0，走原来的路）。内核要带补丁 0120：没有 `vm.mmap_rnd_compat_bits`，这几版的 init 会一直重启。改 vinit 或内核配置后用真镜像跑 `KCONFIG=内核的.config android/vinit/old-test.sh`（也查 init 写不成就重启的 /proc/sys 文件），改 `sdcard.c` 后跑 `sdcard-test.sh`。GPU 直通和改刷新率在它们上不可用。
 - 其他还开着的：zygote 偶发 "poll failed"（#64）。
 - v126 有意没做：录音、两边共用的文件夹、能点的悬浮小窗、手机输入法直接打进虚拟机、定位、传感器、录屏带声音、开着机拍快照。

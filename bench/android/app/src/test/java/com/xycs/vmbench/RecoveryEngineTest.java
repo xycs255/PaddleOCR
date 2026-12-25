@@ -232,6 +232,64 @@ public class RecoveryEngineTest {
     assertTrue(boots()[4].contains("good=1"));
   }
 
+  // ---- 虚拟电池 ----
+
+  private void phoneBattery(int level) {
+    RuntimeEnvironment.getApplication().sendStickyBroadcast(new android.content.Intent(android.content.Intent.ACTION_BATTERY_CHANGED).putExtra("level", level)
+        .putExtra("scale", 100).putExtra("status", 3).putExtra("temperature", 300).putExtra("voltage", 3900));
+  }
+
+  /** 默认不带；打开才带手机现在的数，关了「电量跟随手机」、自己写了 vmbatt、手机没报电量的都不带 */
+  @Test public void theKernelsBatteryOnlyWhenAskedFor() throws Exception {
+    kernelIs(DESK + "exit 0");
+    phoneBattery(0);
+    boot();
+    put(GuestDefaults.PREF_BATTERY_DEV, true);
+    boot();
+    put(GuestDefaults.PREF_BATTERY, false);
+    boot();
+    put(GuestDefaults.PREF_BATTERY, true, "extraArgs", "vmbatt=0");
+    boot();
+    put("extraArgs", "");
+    phoneBattery(-1);
+    boot();
+    String[] b = boots();
+    assertEquals(5, b.length);
+    assertFalse(b[0], b[0].contains("vmbatt"));
+    assertTrue(b[1], (b[1] + " ").matches(".* vmbatt=1,3,0,300,3900,\\d+ .*"));
+    assertFalse(b[2], b[2].contains("vmbatt"));
+    assertTrue(b[3], b[3].endsWith(" vmbatt=0") && b[3].indexOf("vmbatt") == b[3].lastIndexOf("vmbatt"));
+    assertFalse(b[4], b[4].contains("vmbatt"));
+  }
+
+  @Test public void theKernelsBatteryIsLeftOutWhenItDoesNotBoot() throws Exception {
+    phoneBattery(50);
+    put(GuestDefaults.PREF_BATTERY_DEV, true);
+    kernelIs(INIT + "case \"$*\" in *vmbatt=*) exit 1;; esac; " + DESK + "exit 0");
+    boot();
+    assertEquals("原样再开一次，再不带它", 3, boots().length);
+    assertEquals("不带虚拟电池", e.recoveryWay(c));
+    assertTrue("开关没动", store.prefs().getBoolean(GuestDefaults.PREF_BATTERY_DEV, false));
+    boot();
+    assertFalse(boots()[3], boots()[3].contains("vmbatt"));
+    put(GuestDefaults.PREF_BATTERY_DEV, false);  // 自己关掉了：没什么可说的
+    assertNull(e.recoveryWay(c));
+  }
+
+  /** 自己写的 vmbatt= 一直留着：到桌面以后不拿手机的数去改 */
+  @Test public void aTypedBatteryIsNotOverwritten() throws Exception {
+    phoneBattery(80);
+    put(GuestDefaults.PREF_BATTERY_DEV, true, "extraArgs", "vmbatt=15,3,0,250");
+    kernelIs(DESK + "sleep 1; exit 0");
+    boot();
+    assertTrue(boots()[0], boots()[0].endsWith(" vmbatt=15,3,0,250"));
+    assertTrue(log(), log().contains("附加内核参数里写了 vmbatt=，这次开机电量不跟随手机"));
+    put("extraArgs", "");
+    boot();
+    assertTrue(boots()[1], boots()[1].contains(" vmbatt=80,3,0,300,3900,"));
+    assertFalse(log(), log().contains("电量不跟随手机"));
+  }
+
   // ---- 记住有用的 ----
 
   @Test public void whatWorkedIsRemembered() throws Exception {

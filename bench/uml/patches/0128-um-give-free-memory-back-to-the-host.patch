@@ -1,0 +1,522 @@
+Subject: [PATCH] um: give free memory back to the host, on request
+
+The guest's RAM is a memfd of the host. A page that was touched once stays
+allocated there, whether the guest still uses it or not. A host that is short
+of memory swaps it out, and may kill the App in the end. (Seen once: a call came
+in while an Android 17 with 9728 MB was running, its busiest process had 41126
+major faults in a minute, and the App was gone. That this was the reason is
+likely, not proven.)
+
+  echo "cache=256 free=1024 keep=128" > /proc/um_give_back	(MB)
+
+punches holes into the memfd where the guest's pages are free, and if that was
+less than asked for, drops the coldest of the page cache that is clean and
+mapped by nobody and gives that back, too. Each step has a time limit of its
+own (3 s, 1.5 s, 1.5 s), checked after each block or round of the lists: on a
+host that swaps, going through the lists for the cache may take long, and must
+not cost what is free already. Reading the file says how much the host has got back, by
+the host's own count (st_blocks), and how long it took.
+
+The free blocks are isolated from the buddy lists as page reporting does it,
+one block of the largest order at a time, so nobody can allocate a page while
+its hole is made. Page reporting itself would hook into the freeing of pages
+for good and work all the time; this does nothing until it is asked. All host
+processes map the file MAP_SHARED, the borrowers of the co-hosted mode too: the
+host takes the pages out of all of them, their mappings stay as they are.
+
+drop_caches would drop the whole cache at once, hot or not, and direct reclaim
+would be seen by Android's lmkd (PSI, vmpressure), which then kills apps. So
+um_drop_file_cache() is a proactive shrink_node() that unmaps and writes
+nothing.
+
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 5f9b60e6c..5dd50810e 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -173,6 +173,7 @@ extern void os_flush_stdout(void);
+ extern unsigned os_major(unsigned long long dev);
+ extern unsigned os_minor(unsigned long long dev);
+ extern unsigned long long os_makedev(unsigned major, unsigned minor);
++extern long long os_seek_data(int fd, unsigned long long offset);
+ extern int os_falloc_punch(int fd, unsigned long long offset, int count);
+ extern int os_falloc_zeroes(int fd, unsigned long long offset, int count);
+ extern int os_eventfd(unsigned int initval, int flags);
+diff --git a/arch/um/os-Linux/file.c b/arch/um/os-Linux/file.c
+index 4caa58859..edfef068e 100644
+--- a/arch/um/os-Linux/file.c
++++ b/arch/um/os-Linux/file.c
+@@ -624,6 +624,14 @@ unsigned long long os_makedev(unsigned major, unsigned minor)
+ 	return makedev(major, minor);
+ }
+ 
++/* the first byte from @offset on that is no hole; -ENXIO: there is none */
++long long os_seek_data(int fd, unsigned long long offset)
++{
++	long long n = lseek64(fd, offset, SEEK_DATA);
++
++	return n < 0 ? -errno : n;
++}
++
+ int os_falloc_punch(int fd, unsigned long long offset, int len)
+ {
+ 	int n = fallocate(fd, FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE, offset, len);
+diff --git a/mm/Makefile b/mm/Makefile
+index eff9f9e7e..3d7187621 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -141,6 +141,7 @@ obj-$(CONFIG_MEMFD_CREATE) += memfd.o
+ obj-$(CONFIG_MAPPING_DIRTY_HELPERS) += mapping_dirty_helpers.o
+ obj-$(CONFIG_PTDUMP) += ptdump.o
+ obj-$(CONFIG_PAGE_REPORTING) += page_reporting.o
++obj-$(CONFIG_UML) += um_give_back.o
+ obj-$(CONFIG_HAVE_BOOTMEM_INFO_NODE) += bootmem_info.o
+ obj-$(CONFIG_GENERIC_IOREMAP) += ioremap.o
+ obj-$(CONFIG_SHRINKER_DEBUG) += shrinker_debug.o
+diff --git a/mm/internal.h b/mm/internal.h
+index 181e79f1d..942f03efa 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -624,6 +624,9 @@ void folio_putback_lru(struct folio *folio);
+ extern void reclaim_throttle(pg_data_t *pgdat, enum vmscan_throttle_state reason);
+ int user_proactive_reclaim(char *buf,
+ 			   struct mem_cgroup *memcg, pg_data_t *pgdat);
++#ifdef CONFIG_UML
++unsigned long um_drop_file_cache(unsigned long nr_pages, unsigned int max_ms);
++#endif
+ 
+ /*
+  * in mm/rmap.c:
+diff --git a/mm/um_give_back.c b/mm/um_give_back.c
+new file mode 100644
+index 000000000..b29296ac8
+--- /dev/null
++++ b/mm/um_give_back.c
+@@ -0,0 +1,371 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * /proc/um_give_back: give memory of the guest back to the host, on request.
++ *
++ * The guest's RAM is a memfd of the host ("uml-physmem"). A page that was
++ * touched once stays allocated there for good, free in the guest or not: a
++ * host that is short of memory swaps it out, and in again when the guest
++ * takes the page for something new. Whoever runs the guest asks for it back
++ * when the host runs low:
++ *
++ *   echo "cache=256 free=1024 keep=128" > /proc/um_give_back	(all in MB)
++ *
++ *   free=N	punch holes for up to N MB of free pages into the memfd
++ *   keep=N	but leave N MB of the free memory that the host has given us
++ *		already, for the next allocations (default 128)
++ *   cache=N	if that was less than free=N, and not for lack of time: drop
++ *		up to N MB of page cache that is clean and mapped by nobody,
++ *		the coldest first, at most half of it; then give back what
++ *		became free. (With no free=N the cache is only dropped.)
++ *
++ * What is free already goes first: it costs the guest nothing, and it helps
++ * at once, while dropping the cache may be slow when the host has swapped out
++ * our lists. Each step has a time limit of its own, so that a slow one leaves
++ * the next one its time.
++ *
++ * The write returns when it is done; reading says what came of it.
++ *
++ * How a hole is made: free blocks of 64 KB or more are taken off the buddy
++ * lists under zone->lock, as page reporting does (mm/page_reporting.c), so
++ * nobody can allocate them; the hole is punched without a lock; then they go
++ * back to the tail of the lists, where they are taken last. Page reporting
++ * itself is not used because it hooks into the freeing of pages and works
++ * all the time from then on; this costs nothing until somebody writes here.
++ *
++ * - Every host process -- the kernel's and all borrowers of the co-hosted
++ *   mode -- maps the memfd MAP_SHARED: the host takes the pages out of all
++ *   page tables, and the next access of any of them finds one and the same
++ *   zeroed page. The mappings stay as they are, there are no more of them.
++ * - Only what is on the buddy lists is touched: not the kernel image, which is
++ *   in the same file, nor memblock's reservations, vmalloc, BPF programs or
++ *   modules, nor pages somebody holds a reference to. A buffer of the host
++ *   (GPU passthrough) is not in this file.
++ * - A free page has no contents one may rely on, __GFP_ZERO clears it when it
++ *   is allocated, and init_on_free wants zeroes, which it has. Only poisoned
++ *   free pages would be missed: refused then.
++ * - Free blocks that are holes already are passed over (SEEK_DATA), so asking
++ *   again costs little, and nothing has to be noted in struct page.
++ */
++#include <linux/ktime.h>
++#include <linux/mm.h>
++#include <linux/mmzone.h>
++#include <linux/mutex.h>
++#include <linux/proc_fs.h>
++#include <linux/sched/signal.h>
++#include <linux/seq_file.h>
++#include <linux/string.h>
++#include <linux/swap.h>
++#include <linux/uaccess.h>
++#include <linux/vmstat.h>
++#include <mem.h>
++#include <os.h>
++#include "internal.h"
++
++/* smaller holes are not worth a system call and a walk of the host's rmap */
++#define GB_ORDER	4
++/* what is off the free lists at a time: one block of the largest order */
++#define GB_BLOCK	MAX_ORDER_NR_PAGES
++#define GB_PIECES	(GB_BLOCK >> GB_ORDER)
++#define GB_KEEP_MB	128
++/*
++ * One system call: this CPU takes no interrupts meanwhile, those of the other
++ * CPUs that wait for an answer included, and 125 processes may map the pages.
++ */
++#define GB_HOLE		MB_TO_PAGES(1UL)
++/* the time limits of the three steps: free pages, cache, what that freed */
++#define GB_FREE_MS	3000
++#define GB_CACHE_MS	1500
++#define GB_AGAIN_MS	1500
++
++struct gb_piece {
++	unsigned long pfn;
++	unsigned int order;
++};
++
++/* the last request, and the sum of all; under gb_lock */
++static struct {
++	unsigned int cache, free, keep;		/* asked, MB */
++	unsigned long dropped, given, empty;	/* pages */
++	unsigned int holes, ms, cache_ms;
++	const char *end;
++	int err;
++	unsigned long runs, total;		/* total: pages */
++} gb;
++static DEFINE_MUTEX(gb_lock);
++static struct gb_piece gb_pieces[GB_PIECES];
++static unsigned long gb_next;			/* pfn: where to go on next time */
++
++/* pages of the memfd that the host has given us (in memory or in its swap) */
++static long gb_backed(int fd)
++{
++	struct uml_stat st;
++	int err = os_stat_fd(fd, &st);
++
++	return err < 0 ? err : (long)(st.ust_blocks >> (PAGE_SHIFT - 9));
++}
++
++/* and of them, those that are free here; too low rather than too high */
++static long gb_backed_free(int fd)
++{
++	unsigned long all = physmem_size >> PAGE_SHIFT;
++	long n = gb_backed(fd);
++
++	if (n < 0)
++		return n;
++	n -= all - min(all, nr_free_pages());
++	return max(n, 0L);
++}
++
++/* page cache that is clean and not mapped, about */
++static unsigned long gb_cache(void)
++{
++	unsigned long file = global_node_page_state(NR_ACTIVE_FILE) +
++			     global_node_page_state(NR_INACTIVE_FILE);
++	unsigned long not = global_node_page_state(NR_FILE_MAPPED) +
++			    global_node_page_state(NR_FILE_DIRTY) +
++			    global_node_page_state(NR_WRITEBACK);
++
++	return file > not ? file - not : 0;
++}
++
++/* Punch [pfn, end), but for what is empty, and at most @want pages. */
++static int gb_punch(int fd, unsigned long pfn, unsigned long end, unsigned long want)
++{
++	want += gb.given;
++	while (pfn < end && gb.given < want) {
++		long long data = os_seek_data(fd, (unsigned long long)pfn << PAGE_SHIFT);
++		unsigned long from = pfn, len;
++		long before, after;
++		int err;
++
++		if (data == -ENXIO)		/* nothing up to the end of the file */
++			from = end;
++		else if (data >= 0)
++			from = clamp((unsigned long)(data >> PAGE_SHIFT), pfn, end);
++		gb.empty += from - pfn;
++		if (from == end)
++			break;
++
++		len = min3(end - from, want - gb.given, GB_HOLE);
++		before = gb_backed(fd);
++		err = os_falloc_punch(fd, (unsigned long long)from << PAGE_SHIFT,
++				      len << PAGE_SHIFT);
++		if (err < 0)
++			return err;
++		/* as the host counts it: the others may take pages meanwhile */
++		after = gb_backed(fd);
++		if (before > after && after >= 0)
++			gb.given += min_t(unsigned long, before - after, len);
++		gb.holes++;
++		pfn = from + len;
++	}
++	return 0;
++}
++
++/* Take the free blocks of [pfn, end) off the lists, punch, put them back. */
++static int gb_block(int fd, struct zone *zone, unsigned long pfn,
++		    unsigned long end, unsigned long want, bool *low)
++{
++	unsigned long given = gb.given;
++	unsigned int n = 0, i, j;
++	int err = 0;
++
++	pfn = ALIGN(pfn, 1UL << GB_ORDER);	/* where such a block can begin */
++	spin_lock_irq(&zone->lock);
++	while (pfn < end) {
++		struct page *page = pfn_to_page(pfn);
++		unsigned int order = PageBuddy(page) ? buddy_order(page) : 0;
++
++		if (order < GB_ORDER) {
++			pfn += 1UL << GB_ORDER;
++			continue;
++		}
++		if (!__isolate_free_page(page, order)) {	/* watermark */
++			*low = true;
++			break;
++		}
++		gb_pieces[n].pfn = pfn;
++		gb_pieces[n++].order = order;
++		pfn += 1UL << order;
++	}
++	spin_unlock_irq(&zone->lock);
++
++	for (i = 0; i < n && !err && gb.given - given < want; i = j) {
++		pfn = gb_pieces[i].pfn;
++		end = pfn;
++		for (j = i; j < n && gb_pieces[j].pfn == end; j++)
++			end += 1UL << gb_pieces[j].order;
++		err = gb_punch(fd, pfn, end, want - (gb.given - given));
++	}
++
++	if (n) {
++		spin_lock_irq(&zone->lock);
++		for (i = 0; i < n; i++) {
++			struct page *page = pfn_to_page(gb_pieces[i].pfn);
++
++			__putback_isolated_page(page, gb_pieces[i].order,
++						get_pageblock_migratetype(page));
++		}
++		spin_unlock_irq(&zone->lock);
++	}
++	return err;
++}
++
++/* Give back until gb.given is @want, for no longer than @ms. */
++static const char *gb_walk(int fd, unsigned long want, unsigned int ms)
++{
++	ktime_t stop = ktime_add_ms(ktime_get(), ms);
++	struct zone *zone;
++
++	for_each_populated_zone(zone) {
++		unsigned long first = ALIGN_DOWN(zone->zone_start_pfn, GB_BLOCK);
++		unsigned long last = zone_end_pfn(zone), pfn, left;
++
++		pfn = ALIGN_DOWN(gb_next, GB_BLOCK);
++		if (pfn < first || pfn >= last)
++			pfn = first;
++		for (left = DIV_ROUND_UP(last - first, GB_BLOCK); left; left--) {
++			bool low = false;
++
++			gb.err = gb_block(fd, zone, max(pfn, zone->zone_start_pfn),
++					  min(pfn + GB_BLOCK, last), want - gb.given, &low);
++			if (gb.err)
++				return "error";
++			if (low)
++				return "low";
++			if (gb.given >= want) {
++				gb_next = pfn;	/* the rest of this block is next */
++				return "enough";
++			}
++			pfn += GB_BLOCK;
++			if (pfn >= last)
++				pfn = first;
++			gb_next = pfn;
++			cond_resched();
++			if (signal_pending(current))
++				return "signal";
++			if (ktime_after(ktime_get(), stop))
++				return "time";
++		}
++	}
++	return "all";
++}
++
++/* Give back what is free now, but for @keep; the limits are for the whole request. */
++static void gb_free(int fd, unsigned long free, unsigned long keep, unsigned int ms)
++{
++	long have;
++
++	drain_all_pages(NULL);		/* else they keep blocks from merging */
++	have = gb_backed_free(fd);
++	if (have < 0) {
++		gb.err = have;
++		gb.end = "error";
++	} else if (have > keep) {
++		gb.end = gb_walk(fd, min(free, gb.given + have - keep), ms);
++	}
++}
++
++static int gb_run(unsigned int cache, unsigned int free, unsigned int keep)
++{
++	unsigned long want = MB_TO_PAGES((unsigned long)free);
++	unsigned long left = MB_TO_PAGES((unsigned long)keep);
++	unsigned long long off;
++	int fd = phys_mapping(0, &off);
++	ktime_t t0 = ktime_get(), t1;
++
++	if (fd < 0 || page_poisoning_enabled_static() || debug_pagealloc_enabled_static())
++		return -EOPNOTSUPP;
++	gb.cache = cache;
++	gb.free = free;
++	gb.keep = keep;
++	gb.dropped = gb.given = gb.empty = 0;
++	gb.holes = 0;
++	gb.cache_ms = 0;
++	gb.err = 0;
++	gb.end = "nothing";
++	if (free)
++		gb_free(fd, want, left, GB_FREE_MS);
++	/* out of time: there is more that is free, no need to touch the cache */
++	if (cache && !gb.err && (!free || gb.given < want) &&
++	    strcmp(gb.end, "time") && strcmp(gb.end, "signal")) {
++		t1 = ktime_get();
++		gb.dropped = um_drop_file_cache(min(MB_TO_PAGES((unsigned long)cache),
++						    gb_cache() / 2), GB_CACHE_MS);
++		gb.cache_ms = ktime_ms_delta(ktime_get(), t1);
++		if (free && gb.dropped)
++			gb_free(fd, want, left, GB_AGAIN_MS);
++		/* not all it could have been: another request may bring more */
++		if (gb.cache_ms >= GB_CACHE_MS && !gb.err && strcmp(gb.end, "signal"))
++			gb.end = "time";
++	}
++	gb.ms = ktime_ms_delta(ktime_get(), t0);
++	gb.runs++;
++	gb.total += gb.given;
++	return gb.err;
++}
++
++static ssize_t gb_write(struct file *file, const char __user *ubuf, size_t len, loff_t *pos)
++{
++	unsigned int cache = 0, free = 0, keep = GB_KEEP_MB, max = physmem_size >> 20;
++	char buf[80], *p = buf, *w;
++	int err;
++
++	if (!len || len >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	buf[len] = 0;
++	while ((w = strsep(&p, " \n"))) {
++		if (!*w)
++			continue;
++		if (sscanf(w, "cache=%u", &cache) != 1 && sscanf(w, "free=%u", &free) != 1 &&
++		    sscanf(w, "keep=%u", &keep) != 1)
++			return -EINVAL;
++	}
++	if (!mutex_trylock(&gb_lock))
++		return -EBUSY;
++	err = gb_run(min(cache, max), min(free, max), min(keep, max));
++	mutex_unlock(&gb_lock);
++	return err ? err : len;
++}
++
++static int gb_show(struct seq_file *m, void *v)
++{
++	unsigned long long off;
++	int fd = phys_mapping(0, &off);
++
++	mutex_lock(&gb_lock);
++	if (gb.runs)
++		seq_printf(m, "last cache=%u free=%u keep=%u dropped=%lu given=%lu empty=%lu holes=%u ms=%u cache_ms=%u end=%s err=%d\n",
++			   gb.cache, gb.free, gb.keep, PAGES_TO_MB(gb.dropped),
++			   PAGES_TO_MB(gb.given), PAGES_TO_MB(gb.empty), gb.holes, gb.ms,
++			   gb.cache_ms, gb.end, gb.err);
++	seq_printf(m, "all runs=%lu given=%lu\n", gb.runs, PAGES_TO_MB(gb.total));
++	mutex_unlock(&gb_lock);
++	seq_printf(m, "now ram=%llu backed=%lu free=%lu backed_free=%lu cache=%lu\n",
++		   physmem_size >> 20, PAGES_TO_MB(max(gb_backed(fd), 0L)),
++		   PAGES_TO_MB(nr_free_pages()), PAGES_TO_MB(max(gb_backed_free(fd), 0L)),
++		   PAGES_TO_MB(gb_cache()));
++	return 0;
++}
++
++static int gb_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, gb_show, NULL);
++}
++
++static const struct proc_ops gb_ops = {
++	.proc_open = gb_open,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++	.proc_write = gb_write,
++};
++
++static int __init gb_init(void)
++{
++	proc_create("um_give_back", 0600, NULL, &gb_ops);
++	return 0;
++}
++late_initcall(gb_init);
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 35c3bb15a..9208e242f 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -7587,6 +7587,52 @@ unsigned long shrink_all_memory(unsigned long nr_to_reclaim)
+ }
+ #endif /* CONFIG_HIBERNATION */
+ 
++#ifdef CONFIG_UML
++/*
++ * For /proc/um_give_back (um_give_back.c): drop about @nr_pages of page cache
++ * that is clean and mapped by nobody, the coldest first, and the slab that
++ * goes with it. Looks at no more than about half of the lists, and starts no
++ * further round after @max_ms (a round looks at twice as much as the one
++ * before). Returns how many went.
++ *
++ * Nobody here waits for memory: no memory stall is noted (PSI) and vmpressure
++ * is not told (.proactive), or Android's lmkd would kill apps for it.
++ */
++unsigned long um_drop_file_cache(unsigned long nr_pages, unsigned int max_ms)
++{
++	struct scan_control sc = {
++		.nr_to_reclaim = max(nr_pages, SWAP_CLUSTER_MAX),
++		.gfp_mask = GFP_KERNEL,
++		.reclaim_idx = MAX_NR_ZONES - 1,
++		.priority = DEF_PRIORITY,
++		.proactive = 1,
++	};
++	pg_data_t *pgdat = NODE_DATA(first_online_node);
++	unsigned int noreclaim_flag;
++	unsigned long stop;
++
++	if (!nr_pages || test_and_set_bit_lock(PGDAT_RECLAIM_LOCKED, &pgdat->flags))
++		return 0;
++	lru_add_drain_all();
++	stop = jiffies + msecs_to_jiffies(max_ms);
++	fs_reclaim_acquire(sc.gfp_mask);
++	noreclaim_flag = memalloc_noreclaim_save();
++	set_task_reclaim_state(current, &sc.reclaim_state);
++
++	do {
++		shrink_node(pgdat, &sc);
++	} while (sc.nr_reclaimed < nr_pages && --sc.priority > 1 &&
++		 time_before(jiffies, stop) &&
++		 !fatal_signal_pending(current));
++
++	set_task_reclaim_state(current, NULL);
++	memalloc_noreclaim_restore(noreclaim_flag);
++	fs_reclaim_release(sc.gfp_mask);
++	clear_bit_unlock(PGDAT_RECLAIM_LOCKED, &pgdat->flags);
++	return sc.nr_reclaimed;
++}
++#endif /* CONFIG_UML */
++
+ /*
+  * This kswapd start function will be called by init and node-hot-add.
+  */

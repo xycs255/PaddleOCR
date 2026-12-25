@@ -101,6 +101,16 @@ while IFS= read -r line; do
   esac
 done < <(cat $frags)
 [ $missing = 0 ] || { echo "以上选项被 olddefconfig 丢掉了：依赖不满足，或者内核里没有。补上依赖，或者写进 KNOWN_OFF 并说明原因" >&2; exit 1; }
+# fs-verity 的内置签名（补丁 0126）会带上内核的证书列表，它要在这台电脑上编一个小程序（certs/extract-cert），用 OpenSSL。
+# 缺了的话编到一半才停，报的是 openssl/bio.h 找不到，看不出要装什么。照内核的办法找：同一个编译器，先问 pkg-config
+if grep -qx CONFIG_SYSTEM_TRUSTED_KEYRING=y "$B/.config"; then
+  hostcc=clang; [ "$llvm" = 1 ] || hostcc="${llvm}clang"
+  # shellcheck disable=SC2046
+  printf '#include <openssl/bio.h>\nint main(void) { return !BIO_new(BIO_s_mem()); }\n' |
+    "$hostcc" $(pkg-config --cflags libcrypto 2>/dev/null || true) -x c - -o /dev/null \
+      $(pkg-config --libs libcrypto 2>/dev/null || echo -lcrypto) 2>/dev/null ||
+    { echo "这台电脑缺 OpenSSL 的头文件或库，内核编不了：Debian、Ubuntu 装 libssl-dev" >&2; exit 1; }
+fi
 
 kmake -j"$(nproc)"
 "$strip" -o "$OUT/linux-android-$flavor$sfx" "$B/linux"

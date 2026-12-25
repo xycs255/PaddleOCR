@@ -242,15 +242,34 @@ static size_t old_props(char *out, size_t sz, size_t used) {
     return used;
 }
 
-// 软件编解码器的输入输出缓冲：安卓 11 找 /dev/ion，12 起找 /dev/dma_heap/system，内核没有 ion，dma_heap 从补丁 0124 起才有
-// （um_dmaheap=0 时没有）。没有时一分配就是 NO_MEMORY：系统提示音、音频和视频都放不出来。让它改用另一条路，跟 gralloc 要一块普通内存（BLOB）。
+// 安卓 10、11 的软件编解码器只从 /dev/ion 要缓冲。内核里有个小的替身（补丁 0127），平时没有这个设备，认出是这两版才打开。
+// 节点不在这里建：ueventd 冷启动时会照 vendor 的 ueventd.rc 建好（10 是 0666，11 是 0664；libion 只读打开，够了）。
+// 命令行里自己写了 um_ion= 的不管：um_ion=0 就是不要它。
+#ifndef ION_SWITCH
+#define ION_SWITCH NEWROOT "/sys/module/kernel/parameters/um_ion"
+#endif
+#ifndef ION_DEV
+#define ION_DEV "/dev/ion"
+#endif
+static void old_ion(void) {
+    if (!old_api || old_api > 30 || cmdline_get("um_ion", NULL, 0)) return;
+    int fd = open(ION_SWITCH, O_WRONLY | O_CLOEXEC);
+    int bad = fd < 0 || write(fd, "1", 1) != 1;
+    // 11 还有别的路（下面的 old_codec），10 没有
+    say(!bad ? "已打开 /dev/ion" : old_api == 29 ? "没打开 /dev/ion（errno %d），按键音、音频和视频可能放不出来"
+        : "没打开 /dev/ion（errno %d），编解码器改用 gralloc 的内存", errno);
+    if (fd >= 0) close(fd);
+}
+
+// 软件编解码器的输入输出缓冲：安卓 11 找 /dev/ion（上面的 old_ion），12 起找 /dev/dma_heap/system（补丁 0124，um_dmaheap=0 时没有）。
+// 没有时一分配就是 NO_MEMORY：系统提示音、音频和视频都放不出来。让它改用另一条路，跟 gralloc 要一块普通内存（BLOB）。
 // 值是 1<<18（BUFFERQUEUE，本来就开着）加 1<<19（BLOB），不带 1<<16（ION / dma_heap）。安卓 10 的库里没有 BLOB 这条路。
 // 排在 vm.prop 前面，同名的以 vm.prop 给的为准
 #ifndef DMA_HEAP
 #define DMA_HEAP "/dev/dma_heap/system"
 #endif
 static size_t old_codec(char *out, size_t sz, size_t used) {
-    if (old_api < 30 || (old_api > 30 && access(DMA_HEAP, F_OK) == 0)) return used;
+    if (old_api < 30 || access(old_api == 30 ? ION_DEV : DMA_HEAP, F_OK) == 0) return used;
     int w = snprintf(out + used, sz - used, "debug.stagefright.c2-poolmask=%d\n", 1 << 18 | 1 << 19);
     return w > 0 && (size_t)w < sz - used ? used + w : used;
 }
@@ -1565,6 +1584,7 @@ static void setup_root(int turnip) {
         must_mount("tmpfs", NEWROOT "/apex", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=0755,uid=0,gid=0");
 
     if (old_api) old_dev();
+    old_ion();   // 要在 prop_overrides 之前：old_codec 看有没有这个设备
     int late_policy = !old_api || exists("/vendor/etc/seccomp_policy");
     if (!late_policy) allow_extractor_memfd();   // 会盖住整个 /vendor/etc，要在绑别的文件之前做
 

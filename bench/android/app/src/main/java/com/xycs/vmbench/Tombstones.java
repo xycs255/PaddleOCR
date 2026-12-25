@@ -276,7 +276,7 @@ final class Tombstones {
       java.util.regex.Pattern.compile("<PATH>(?=[^'\",:)\\]]*(?:/|\\.[A-Za-z][A-Za-z0-9]{0,4}(?![A-Za-z0-9])))[^'\",:)\\]]*");
 
   /** 抹掉网址、邮箱、文件路径、令牌这些；抹过的再抹一遍不会变（存了再读要过两遍） */
-  private static String mask(String s) {
+  static String mask(String s) {
     s = new Redactor().redact(s).text.replace('\n', ' ');
     return PATH_REST.matcher(s).replaceAll("<PATH>");
   }

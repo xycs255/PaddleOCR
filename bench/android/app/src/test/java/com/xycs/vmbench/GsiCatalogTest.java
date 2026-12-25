@@ -61,13 +61,14 @@ public class GsiCatalogTest {
     assertFalse(c.entries.get(0).is(c.entries.get(0).title() + "（ext4，1900 MB）"));
   }
 
-  /** 官方模拟器镜像：安卓 10 到 13 各一份，都没试过；同版本开不了机的 GSI 指过去 */
+  /** 官方模拟器镜像：安卓 10 到 13 各一份，只有 13 在手机上开到过桌面；同版本开不了机的 GSI 指过去 */
   @Test public void emulatorImages() throws Exception {
     GsiCatalog c = GsiCatalog.parse(shipped());
     List<String> versions = new java.util.ArrayList<>();
     for (GsiCatalog.Entry e : c.images) {
       versions.add(e.api + " " + e.android);
-      assertTrue(e.id, e.image() && !e.google() && !e.gms && e.api < 34 && e.boot == GsiCatalog.Boot.UNTESTED);
+      assertTrue(e.id, e.image() && !e.google() && !e.gms && e.api < 34);
+      assertEquals(e.id, e.api == 33 ? GsiCatalog.Boot.OK : GsiCatalog.Boot.UNTESTED, e.boot);
       assertTrue(e.url, e.url.startsWith(GsiCatalog.EMULATOR_URL) && e.url.endsWith(".zip") && e.hosts.isEmpty());
       assertTrue(e.sha1.matches("[0-9a-f]{40}") && e.sha256.matches("[0-9a-f]{64}"));
       assertEquals(e, c.find(e.id));
@@ -117,6 +118,7 @@ public class GsiCatalogTest {
       refuse(s.replaceFirst(java.util.regex.Pattern.quote(w[0]), java.util.regex.Matcher.quoteReplacement(w[1])), w[1]);
     }
     refuse(s.substring(0, s.length() / 2), "半截");
+    refuse(s.replaceFirst("\"gmsBoot\": \"untested\", ", ""), "只有 gmsWhy");
     refuse(s.replace("\"terms\": \"\"", "\"terms\": \"" + e.terms + "\""), "第三方带条款");
   }
 
@@ -126,7 +128,8 @@ public class GsiCatalogTest {
     for (GsiCatalog.Entry e : c.entries) {
       assertTrue(e.why.length() > 10);
       if (e.api < 34) assertEquals("vendor 是 Android 14 的：" + e.id, GsiCatalog.Boot.NO, e.boot);
-      if (e.boot == GsiCatalog.Boot.OK) assertTrue("只测过 Google 不带套件的 14：" + e.id, e.google() && !e.gms && e.api == 34);
+      if (e.boot == GsiCatalog.Boot.OK) assertTrue("只有 Google 的 14 到 17 开过：" + e.id, e.google() && e.api >= 34);
+      if (e.google() && e.api >= 34) assertEquals("带套件的 14 没人开过：" + e.id, e.api == 34 && e.gms ? GsiCatalog.Boot.UNTESTED : GsiCatalog.Boot.OK, e.boot);
     }
   }
 

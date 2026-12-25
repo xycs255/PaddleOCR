@@ -1,0 +1,144 @@
+package com.xycs.vmbench;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.regex.Pattern;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+/** 手机内存那一行怎么写、摘要怎么收 */
+public class PhoneMemTest {
+  @Rule public final TemporaryFolder tmp = new TemporaryFolder();
+
+  private void put(String name, String s) throws Exception {
+    File f = new File(tmp.getRoot(), name);
+    f.getParentFile().mkdirs();
+    Files.write(f.toPath(), s.getBytes(StandardCharsets.UTF_8));
+  }
+
+  @Test public void oneShortLine() throws Exception {
+    put("meminfo", "MemTotal:       15600000 kB\nMemFree:          200000 kB\nMemAvailable:    3194880 kB\nSwapTotal:       8388608 kB\nSwapFree:        1048576 kB\n");
+    put("77/fd/3", "");
+    put("77/fd/9", "");
+    put("77/status", "Name:\tuml\nVmRSS:\t  2097152 kB\n");
+    int[] looked = {0};
+    boolean[] gone = {false};
+    PhoneMem m = new PhoneMem(tmp.getRoot(), 77) {
+      @Override String link(String p) {
+        looked[0]++;
+        return p.endsWith("/9") ? "/memfd:uml-physmem (deleted)" : "/dev/null";
+      }
+
+      @Override long[] sizes(String p) throws Exception {
+        if (gone[0]) throw new java.io.IOException();
+        assertTrue(p, p.endsWith("/77/fd/9"));
+        return new long[] {8912L << 20, 9728L << 20};
+      }
+    };
+    assertEquals("可用 3120 MB / 共 15234 MB，交换区剩 1024 / 8192 MB；虚拟机占 8912 MB（给了 9728 MB）；App 在后台，有前台服务", m.line(125));
+    int n = looked[0];
+    assertTrue(m.line(100).endsWith("；App 在前台"));
+    assertEquals("找到过就不再找", n, looked[0]);
+    gone[0] = true;
+    assertTrue(m.line(400), m.line(400).endsWith("虚拟机主进程占 2048 MB；App 重要性 400"));
+    // 什么都读不到也不出错
+    assertEquals("可用 ? MB / 共 ? MB，交换区剩 ? / ? MB；虚拟机主进程占 ? MB；App 在前台", new PhoneMem(new File(tmp.getRoot(), "none"), 0).line(100));
+    assertTrue(PhoneMem.trim(20).contains(LogDigest.HIDDEN));
+    for (int l : new int[] {5, 10, 15, 40, 60, 80}) assertFalse(PhoneMem.trim(l).contains(LogDigest.HIDDEN));
+  }
+
+  private static String at(double s, int free, String why) {
+    return PhoneMem.log(s, why + "可用 " + free + " MB / 共 15234 MB，交换区剩 1 / 2 MB；虚拟机占 3 MB（给了 4 MB）；App 在前台");
+  }
+
+  /** 一份日志里开了两次机：只说最后一次的，谁先写到日志里都一样 */
+  @Test public void aRebootStartsOver() {
+    for (int first = 0; first < 2; first++) {
+      List<String> l = new ArrayList<>();
+      l.add("[   0.1] Linux version 7");
+      l.add(at(0.2, 9000, ""));
+      l.add(at(60.2, 700, ""));
+      l.add(at(70, 600, PhoneMem.trim(15)));
+      l.add("[  90.0] reboot: Restarting system");
+      l.add(first == 0 ? "[   0.1] Linux version 7" : at(0.2, 6000, ""));
+      l.add(first == 0 ? at(0.2, 6000, "") : "[   0.1] Linux version 7");
+      l.add("[  59.0] init: hello");
+      l.add(at(60.2, 5000, ""));
+      l.add("[  61.0] init: hello");
+      String d = LogDigest.digest(l, "dev", Pattern.compile("ERR"));
+      assertTrue(d, d.contains("共 2 次") && d.contains("可用 6000 MB") && d.contains("可用 5000 MB"));
+      assertFalse(d, d.contains("可用 9000 MB") || d.contains("可用 700 MB") || d.contains("系统提醒"));
+    }
+  }
+
+  /** 每份摘要都有这一节：要算在总长里，留给别人的地方不能被它占掉 */
+  @Test public void staysInsideTheLimit() {
+    List<String> l = new ArrayList<>();
+    l.add("[   0.0] init: processing action (sys.boot_completed=1)");  // 到了桌面，不算开机慢
+    for (int i = 0; i < 6000; i++) {
+      l.add(String.format(java.util.Locale.ROOT, "[%6.1f] init: ERR line %s of a long boot log with some more words", i / 10.0, Integer.toString(i * 7919, 26).replaceAll("[0-9]", "x")));
+      if (i % 600 == 0) l.add(at(i / 10.0, 5000 - i / 10, ""));
+      if (i % 2000 == 1) l.add(at(i / 10.0, 5000, PhoneMem.trim(15)));
+    }
+    for (int reserve : new int[] {0, 4000, 8000, 12_000, 14_000, 15_900}) {
+      String d = LogDigest.digest(l, "dev", Pattern.compile("ERR"), reserve);
+      assertTrue(reserve + "：" + d.length(), d.length() <= Math.max(8000, LogDigest.MAX_CHARS - reserve));
+      assertTrue(d, d.contains("==手机内存==") && d.contains("==出错行==") && !d.contains("超长截断"));
+    }
+  }
+
+  /** 摘要：开头、最少、最后三次、系统的提醒；不当成虚拟机的话，也不填平时间空档 */
+  @Test public void digestKeepsTheOnesThatMatter() {
+    List<String> l = new ArrayList<>();
+    l.add("[   0.1] Linux version 7");
+    l.add(at(0.2, 9000, ""));
+    l.add(at(30, 8000, PhoneMem.trim(20)));
+    l.add(at(60.2, 700, ""));
+    for (int i = 2; i < 8; i++) l.add(at(60 * i, 5000 + i, ""));
+    l.add(at(430, 600, PhoneMem.trim(15)));
+    l.add("[ 450.0] init: hello");
+    String d = LogDigest.digest(l, "dev", Pattern.compile("ERR"));
+    int a = d.indexOf("==手机内存==");
+    assertTrue(d, a > 0);
+    String s = d.substring(a, d.indexOf("\n==", a + 5));
+    assertTrue(s, s.contains("共 8 次") && s.contains("可用 9000 MB") && s.contains("（开头）") && s.contains("可用 700 MB") && s.contains("（可用最少的一次）"));
+    assertTrue(s, s.contains("可用 5007 MB") && s.contains("可用 5005 MB") && !s.contains("可用 5004 MB"));
+    assertTrue(s, s.contains("系统提醒收内存（15，内存非常紧）") && s.contains(LogDigest.HIDDEN));
+    assertTrue(d, d.contains("时间空档") && d.contains("449.9"));
+    assertFalse("别的节里不出现", d.substring(d.indexOf("\n==", a + 5)).contains("可用 "));
+    // 篇幅紧的时候只要最少的、最后的和真的提醒
+    d = LogDigest.digest(l, "dev", Pattern.compile("ERR"), 14_000);
+    a = d.indexOf("==手机内存==");
+    s = d.substring(a, d.indexOf("\n==", a + 5));
+    assertTrue(s, s.contains("可用 700 MB") && s.contains("可用 5007 MB") && s.contains("系统提醒收内存（15") && s.split("\n").length == 4);
+    assertFalse(LogDigest.digest(l.subList(0, 1), "dev", Pattern.compile("ERR")).contains("==手机内存=="));
+  }
+
+  /** 归还内存的那几行没带时间：摘要里标出大概几秒，只留最近两次，重启过就不算以前的 */
+  @Test public void digestShowsWhatWasGivenBack() {
+    List<String> l = new ArrayList<>();
+    l.add("[   0.1] Linux version 7");
+    l.add(at(0.2, 9000, ""));
+    for (int i = 1; i <= 3; i++) {
+      l.add("[ " + 200 * i + ".0] init: hello");
+      l.add(MemGive.LOG + "手机内存紧张，还给手机 " + i + "00 MB");
+    }
+    String d = LogDigest.digest(l, "dev", Pattern.compile("ERR"));
+    assertTrue(d, d.contains("约400.0  内存归还：手机内存紧张，还给手机 200 MB") && d.contains("约600.0  内存归还：手机内存紧张，还给手机 300 MB"));
+    assertFalse(d, d.contains("还给手机 100 MB"));
+    d = LogDigest.digest(l, "dev", Pattern.compile("ERR"), 14_000);
+    assertTrue(d, d.contains("还给手机 300 MB") && !d.contains("还给手机 200 MB"));
+    l.add("[   0.1] Linux version 7");
+    l.add(at(0.2, 6000, ""));
+    d = LogDigest.digest(l, "dev", Pattern.compile("ERR"));
+    assertFalse(d.substring(d.indexOf("==手机内存==")), d.contains("还给手机 300 MB"));
+  }
+}

@@ -136,6 +136,22 @@ final class GpuGuard {
     return "上次开着 GPU 直通时，" + (reboot ? "手机重启过。不一定是直通引起的" : "App 没关机就没了。可能是手机清后台，也可能是直通引起的");
   }
 
+  /** 有系统的退出记录：照着说。x 是 null、没有记录就和上面一样 */
+  static String leftText(AppExit x, boolean reboot) {
+    if (x == null || x.raw == null) return leftText(reboot);
+    boolean crash = x.kind == AppExit.Kind.CRASH || x.kind == AppExit.Kind.NATIVE || x.kind == AppExit.Kind.ANR;
+    return "上次开着 GPU 直通时，" + x.words + "。" + (crash ? "可能和直通有关" : "不一定是直通引起的");
+  }
+
+  /** 开了很久没到桌面，App 被用户或手机的清理关掉了：和 {@link #hungText} 一样只提一句 */
+  static String closedText(long ms, String words) {
+    return "上次用 GPU 直通开机，开了 " + ms / 1000 + " 秒还没到桌面，" + words + "。这不算没成，下次还会用直通";
+  }
+
+  static String killedText(AppExit x) {
+    return x == null || x.raw == null ? killedText() : "还没开完机 App 就没了：" + x.words;
+  }
+
   static String killedText() {
     return "还没开完机 App 就没了（被系统杀掉、手机重启了，或者被你划掉了）";
   }

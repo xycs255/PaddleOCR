@@ -1,0 +1,305 @@
+Subject: [PATCH] dma-buf: heaps: a small /dev/ion for Android 10 and 11, off until asked for
+
+The Codec2 library of Android 10 and 11 takes every linear buffer from /dev/ion,
+which left the kernel in 5.11. Android 10 has no other way at all, so it had
+neither sound nor video.
+
+Add the newest interface of ION (one ioctl that gives a dma-buf, the list of
+heaps, the version) on top of the system heap, with one heap, number 0. The old
+interface with handles answers ENOTTY, by which libion knows that it is not
+there.
+
+The device appears with um_ion=1 on the kernel command line, or when 1 is
+written to /sys/module/kernel/parameters/um_ion: vinit does that for the images
+of Android 10 and 11, it is the first to know the version. All other versions
+see no change. Without a system heap of the guest's own (um_dmaheap=0, or the
+GPU passthrough has the name) the write fails with ENODEV.
+
+dma-heap.c gets a function that finds a heap by its name, and its allocation is
+no longer static.
+
+diff --git a/drivers/dma-buf/dma-heap.c b/drivers/dma-buf/dma-heap.c
+index 2cbba555c..6871749c6 100644
+--- a/drivers/dma-buf/dma-heap.c
++++ b/drivers/dma-buf/dma-heap.c
+@@ -55,9 +55,8 @@ MODULE_PARM_DESC(mem_accounting,
+ 		 "Enable cgroup-based memory accounting for dma-buf heap allocations (default=false).");
+ EXPORT_SYMBOL_NS_GPL(mem_accounting, "DMA_BUF_HEAP");
+ 
+-static int dma_heap_buffer_alloc(struct dma_heap *heap, size_t len,
+-				 u32 fd_flags,
+-				 u64 heap_flags)
++int dma_heap_buffer_alloc(struct dma_heap *heap, size_t len, u32 fd_flags,
++			  u64 heap_flags)
+ {
+ 	struct dma_buf *dmabuf;
+ 	int fd;
+@@ -224,6 +223,19 @@ const char *dma_heap_get_name(struct dma_heap *heap)
+ }
+ EXPORT_SYMBOL_NS_GPL(dma_heap_get_name, "DMA_BUF_HEAP");
+ 
++/* The heap of that name, or NULL. Heaps never go away. */
++struct dma_heap *dma_heap_find(const char *name)
++{
++	struct dma_heap *heap, *found = NULL;
++
++	mutex_lock(&heap_list_lock);
++	list_for_each_entry(heap, &heap_list, list)
++		if (!strcmp(heap->name, name))
++			found = heap;
++	mutex_unlock(&heap_list_lock);
++	return found;
++}
++
+ /**
+  * dma_heap_add - adds a heap to dmabuf heaps
+  * @exp_info: information needed to register this heap
+diff --git a/drivers/dma-buf/heaps/Kconfig b/drivers/dma-buf/heaps/Kconfig
+index bb729e915..deab21850 100644
+--- a/drivers/dma-buf/heaps/Kconfig
++++ b/drivers/dma-buf/heaps/Kconfig
+@@ -20,3 +20,12 @@ config DMABUF_HEAPS_CMA
+ 	  Choose this option to enable dma-buf CMA heap. This heap is backed
+ 	  by the Contiguous Memory Allocator (CMA). If your system has these
+ 	  regions, you should say Y here.
++
++config DMABUF_HEAPS_ION_COMPAT
++	bool "/dev/ion for Android 10 and 11, off until asked for"
++	depends on DMABUF_HEAPS_SYSTEM=y
++	help
++	  A small stand-in for the ION driver that left the kernel in 5.11:
++	  its newest interface, with one heap whose pages come from the system
++	  heap. There is no device until um_ion=1, on the kernel command line
++	  or written to /sys/module/kernel/parameters/um_ion.
+diff --git a/drivers/dma-buf/heaps/Makefile b/drivers/dma-buf/heaps/Makefile
+index 974467791..b0aa5c42c 100644
+--- a/drivers/dma-buf/heaps/Makefile
++++ b/drivers/dma-buf/heaps/Makefile
+@@ -1,3 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0
+ obj-$(CONFIG_DMABUF_HEAPS_SYSTEM)	+= system_heap.o
+ obj-$(CONFIG_DMABUF_HEAPS_CMA)		+= cma_heap.o
++obj-$(CONFIG_DMABUF_HEAPS_ION_COMPAT)	+= ion_compat.o
+diff --git a/drivers/dma-buf/heaps/ion_compat.c b/drivers/dma-buf/heaps/ion_compat.c
+new file mode 100644
+index 000000000..ec29a5318
+--- /dev/null
++++ b/drivers/dma-buf/heaps/ion_compat.c
+@@ -0,0 +1,200 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * /dev/ion for Android 10 and 11, with the pages of the dma-buf system heap.
++ *
++ * Their Codec2 library takes every linear buffer (all of audio, and the input
++ * of video) from /dev/ion and knows nothing of /dev/dma_heap; the ION driver
++ * left the kernel in 5.11. What libion of the official emulator images does,
++ * read from its code:
++ *  - it opens the device read only and passes file descriptors of it around;
++ *  - it asks for the old interface with handles by freeing handle 0. ENOTTY
++ *    means that there is only the new one (4.12 to 5.10), and that is all this
++ *    file has: one ioctl that gives a dma-buf;
++ *  - the codecs ask for any heap (mask ~0) with no flags and never query.
++ *    ION_IOC_HEAP_QUERY and ION_IOC_ABI_VERSION are for the other users.
++ * There is one heap, number 0, which is what "system" has always been.
++ *
++ * Off by default. um_ion=1 on the kernel command line, or written to
++ * /sys/module/kernel/parameters/um_ion later on: Android's first stage does
++ * that when it knows which version it starts. It cannot be taken back, there
++ * may be a node. Without a system heap (um_dmaheap=0, or the GPU passthrough
++ * has that name) the write says ENODEV.
++ */
++#include <linux/build_bug.h>
++#include <linux/dma-heap.h>
++#include <linux/fcntl.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/kstrtox.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <linux/printk.h>
++#include <linux/uaccess.h>
++
++/* uapi/linux/ion.h of the kernels that had it */
++struct ion_allocation_data {
++	__u64 len;
++	__u32 heap_id_mask;
++	__u32 flags;		/* ION_FLAG_CACHED: ours always are */
++	__u32 fd;
++	__u32 unused;
++};
++
++struct ion_heap_data {
++	char name[32];
++	__u32 type;
++	__u32 heap_id;
++	__u32 reserved0;
++	__u32 reserved1;
++	__u32 reserved2;
++};
++
++struct ion_heap_query {
++	__u32 cnt;
++	__u32 reserved0;
++	__u64 heaps;
++	__u32 reserved1;
++	__u32 reserved2;
++};
++
++#define ION_IOC_ALLOC		_IOWR('I', 0, struct ion_allocation_data)
++#define ION_IOC_HEAP_QUERY	_IOWR('I', 8, struct ion_heap_query)
++#define ION_IOC_ABI_VERSION	_IOR('I', 9, __u32)
++#define ION_ABI_MODULAR_HEAPS	2
++#define ION_HEAP_SYSTEM		0	/* number and type */
++
++/* the numbers in the libion.so of both images */
++static_assert(ION_IOC_ALLOC == 0xc0184900);
++static_assert(ION_IOC_HEAP_QUERY == 0xc0184908);
++static_assert(ION_IOC_ABI_VERSION == 0x80044909);
++static_assert(sizeof(struct ion_heap_data) == 52);
++
++static struct dma_heap *ion_heap;
++
++static long ion_alloc(void __user *arg)
++{
++	struct ion_allocation_data a;
++	int fd;
++
++	if (copy_from_user(&a, arg, sizeof(a)))
++		return -EFAULT;
++	if (!(a.heap_id_mask & BIT(ION_HEAP_SYSTEM)))
++		return -ENODEV;
++	/* any App may ask, and ION had the same limit */
++	if (a.len >> PAGE_SHIFT > totalram_pages() / 2)
++		return -ENOMEM;
++
++	fd = dma_heap_buffer_alloc(ion_heap, a.len, O_RDWR | O_CLOEXEC, 0);
++	if (fd < 0)
++		return fd;
++	a.fd = fd;
++	return copy_to_user(arg, &a, sizeof(a)) ? -EFAULT : 0;
++}
++
++static long ion_query(void __user *arg)
++{
++	static const struct ion_heap_data heap = {
++		.name = "ion_system_heap",
++		.type = ION_HEAP_SYSTEM,
++		.heap_id = ION_HEAP_SYSTEM,
++	};
++	struct ion_heap_query q;
++
++	if (copy_from_user(&q, arg, sizeof(q)))
++		return -EFAULT;
++	if (q.reserved0 || q.reserved1 || q.reserved2)
++		return -EINVAL;
++	if (q.heaps) {		/* without: only how many */
++		if (!q.cnt)
++			return -EINVAL;
++		if (copy_to_user(u64_to_user_ptr(q.heaps), &heap, sizeof(heap)))
++			return -EFAULT;
++	}
++	q.cnt = 1;
++	return copy_to_user(arg, &q, sizeof(q)) ? -EFAULT : 0;
++}
++
++static long ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	void __user *p = (void __user *)arg;
++
++	switch (cmd) {
++	case ION_IOC_ALLOC:
++		return ion_alloc(p);
++	case ION_IOC_HEAP_QUERY:
++		return ion_query(p);
++	case ION_IOC_ABI_VERSION:
++		return put_user(ION_ABI_MODULAR_HEAPS, (__u32 __user *)p);
++	default:
++		return -ENOTTY;	/* libion looks for exactly this one */
++	}
++}
++
++static const struct file_operations ion_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = ion_ioctl,
++	.compat_ioctl = compat_ptr_ioctl,
++};
++
++static struct miscdevice ion_dev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "ion",
++	.fops = &ion_fops,
++};
++
++/* wanted, and registered since late_initcall time at the earliest */
++static bool um_ion, ion_can_register;
++
++static int ion_register(void)
++{
++	int ret;
++
++	if (ion_heap)
++		return 0;
++	ion_heap = dma_heap_find("system");
++	if (!ion_heap)
++		return -ENODEV;
++	ret = misc_register(&ion_dev);
++	if (ret)
++		ion_heap = NULL;
++	else
++		pr_info("ion: /dev/ion with the pages of the system heap\n");
++	return ret;
++}
++
++/* one at a time: the caller has the lock of the kernel's parameters */
++static int um_ion_set(const char *val, const struct kernel_param *kp)
++{
++	bool on;
++	int ret = kstrtobool(val, &on);
++
++	if (!ret && !on && ion_heap)
++		ret = -EBUSY;
++	if (!ret && on && ion_can_register)
++		ret = ion_register();
++	if (!ret)
++		um_ion = on;
++	return ret;
++}
++
++static const struct kernel_param_ops um_ion_ops = {
++	.set = um_ion_set,
++	.get = param_get_bool,
++};
++/* as core_param(): no prefix */
++__module_param_call("", um_ion, &um_ion_ops, &um_ion, 0644, -1, 0);
++
++static int __init ion_init(void)
++{
++	int ret = um_ion ? ion_register() : 0;
++
++	ion_can_register = true;
++	if (ret) {
++		um_ion = false;
++		pr_err("ion: no /dev/ion: %d\n", ret);
++	}
++	return 0;
++}
++late_initcall(ion_init);	/* the system heap is a device_initcall */
+diff --git a/include/linux/dma-heap.h b/include/linux/dma-heap.h
+index cb739d879..cdfd701ad 100644
+--- a/include/linux/dma-heap.h
++++ b/include/linux/dma-heap.h
+@@ -46,6 +46,12 @@ const char *dma_heap_get_name(struct dma_heap *heap);
+ 
+ struct dma_heap *dma_heap_add(const struct dma_heap_export_info *exp_info);
+ 
++/* For another device that gives out the same buffers (heaps/ion_compat.c) */
++struct dma_heap *dma_heap_find(const char *name);
++/* The ioctl without its struct: a new dma-buf's file descriptor, or -errno */
++int dma_heap_buffer_alloc(struct dma_heap *heap, size_t len, u32 fd_flags,
++			  u64 heap_flags);
++
+ /*
+  * May the kernel have dma-heaps on this boot? Weak: true, unless the
+  * architecture says otherwise. If not, there is not even the device class.

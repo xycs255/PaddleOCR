@@ -263,22 +263,53 @@ public class VmSoundTest {
   }
 
   @Test public void digestSectionSaysWhy() {
-    assertEquals("==声音==\n设置里关了声音\n", VmSound.section());
+    assertEquals("==声音==\n设置里关了声音\n", VmSound.section(app));
     VmSound.prepare(app, true);  // Robolectric 里 socket 起不来也没关系，这里只看文字
     VmSound.args(null, Collections.<String>emptyList());
-    assertTrue(VmSound.section(), VmSound.section().startsWith("==声音==\n这次开机没有声卡"));
+    assertTrue(VmSound.section(app), VmSound.section(app).startsWith("==声音==\n这次开机没有声卡"));
     VmSound.args("/s", Collections.<String>emptyList());
     VmSound.setMuted(true);
     String s = "==声音==\n声卡已交给内核；虚拟机还没放过声音；现在静音（工具面板里关的）";
-    assertTrue(VmSound.section(), VmSound.section().startsWith(s));
+    assertTrue(VmSound.section(app), VmSound.section(app).startsWith(s));
     VmSound.vmStopped();
     assertFalse("停了以后「静音」没有意义", VmSound.live());
-    assertTrue("摘要说的还是刚才那次", VmSound.section().startsWith(s));
+    assertTrue("摘要说的还是刚才那次", VmSound.section(app).startsWith(s));
     VmSound.prepare(app, false);
     assertFalse("下次开机恢复有声", VmSound.muted());
   }
 
   // ---- 音频焦点 ----
+
+  /** 手机媒体音量是 0：放了一阵有声的才提示，一次开机只说一次；自己点了静音的不说 */
+  @Test public void phoneVolumeZeroIsToldOnce() {
+    AudioManager am = app.getSystemService(AudioManager.class);
+    am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0);
+    assertTrue(VmSound.phoneZero(app));
+    VmSound.prepare(app, true);
+    VmSound.args("/s", Collections.<String>emptyList());
+    assertTrue(VmSound.section(app), VmSound.section(app).contains("手机的媒体音量现在是 0"));
+    List<String> said = new ArrayList<>();
+    VmEngine.Listener l = new VmEngine.Listener() {
+      @Override public void onToast(String m) { said.add(m); }
+      @Override public void onChange() {}
+      @Override public void onResult(String t, String x) {}
+      @Override public void onBooted(VmConfig c) {}
+    };
+    VmEngine.get(app).addListener(l);
+    VmSound.Focus f = new VmSound.Focus(app);
+    f.played(1500, true);
+    shadowOf(android.os.Looper.getMainLooper()).idle();
+    assertTrue("点按音这种短的不说", said.isEmpty());
+    f.played(1000, true);
+    f.played(1000, true);
+    shadowOf(android.os.Looper.getMainLooper()).idle();
+    assertEquals(1, said.size());
+    assertTrue(said.get(0).contains("手机的媒体音量是 0"));
+    VmEngine.get(app).removeListener(l);
+    am.setStreamVolume(AudioManager.STREAM_MUSIC, 5, 0);
+    assertFalse(VmSound.phoneZero(app));
+    assertFalse(VmSound.section(app).contains("媒体音量"));
+  }
 
   private ShadowAudioManager audio() {
     return shadowOf(app.getSystemService(AudioManager.class));

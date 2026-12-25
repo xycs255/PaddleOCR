@@ -1,0 +1,114 @@
+package com.xycs.vmbench;
+
+import android.system.Os;
+import android.system.StructStat;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+
+/**
+ * 手机还剩多少内存、虚拟机占了多少，一行字：{@link HostWatch} 每分钟和系统提醒收内存时写进日志。
+ *
+ * <p>App 被杀的时候什么都来不及写，只有事先记下的能说明是不是内存不够。
+ */
+class PhoneMem {
+  /** 虚拟机的内存是主进程里的一个 memfd（内核补丁 0001），名字是这个。它现在占着多少页就是虚拟机真的要走了多少 */
+  private static final String MEMFD = "uml-physmem";
+
+  private final File proc;
+  private final int vmPid;
+  /** 找到过就不再找 */
+  private String fd;
+
+  PhoneMem(int vmPid) {
+    this(new File("/proc"), vmPid);
+  }
+
+  PhoneMem(File proc, int vmPid) {
+    this.proc = proc;
+    this.vmPid = vmPid;
+  }
+
+  /** 这个文件现在占着的字节、一共多大；单元测试会换掉 */
+  long[] sizes(String path) throws Exception {
+    StructStat s = Os.stat(path);
+    return new long[] {s.st_blocks * 512, s.st_size};
+  }
+
+  String link(String path) throws Exception {
+    return Os.readlink(path);
+  }
+
+  /** {占着, 一共}，字节；读不到是 null */
+  private long[] vm() {
+    if (vmPid <= 0) return null;
+    String dir = proc + "/" + vmPid + "/fd";
+    try {
+      if (fd != null) return sizes(fd);
+    } catch (Exception | LinkageError e) {
+      return null;  // 虚拟机停了
+    }
+    String[] l = new File(dir).list();
+    if (l == null) return null;
+    for (String n : l) {
+      try {
+        if (!link(dir + "/" + n).contains(MEMFD)) continue;
+        long[] v = sizes(dir + "/" + n);
+        fd = dir + "/" + n;
+        return v;
+      } catch (Exception | LinkageError ignored) {
+        // 刚关掉的，或者不让看
+      }
+    }
+    return null;
+  }
+
+  private String read(String path) {
+    try (FileInputStream in = new FileInputStream(path)) {
+      byte[] b = new byte[8192];
+      int n = in.read(b);
+      return n <= 0 ? null : new String(b, 0, n, StandardCharsets.UTF_8);
+    } catch (IOException | RuntimeException e) {
+      return null;
+    }
+  }
+
+  private static String mb(String text, String key) {
+    String v = HostProcs.statusField(text, key);
+    try {
+      return v == null ? "?" : String.valueOf(Long.parseLong(v.replace("kB", "").trim()) / 1024);
+    } catch (NumberFormatException e) {
+      return "?";
+    }
+  }
+
+  /** importance 是 App 进程现在的重要性。不抛异常 */
+  String line(int importance) {
+    String m = read(proc + "/meminfo");
+    StringBuilder b = new StringBuilder("可用 ").append(mb(m, "MemAvailable")).append(" MB / 共 ").append(mb(m, "MemTotal")).append(" MB，交换区剩 ")
+        .append(mb(m, "SwapFree")).append(" / ").append(mb(m, "SwapTotal")).append(" MB；");
+    long[] v = vm();
+    if (v != null) b.append(String.format(Locale.ROOT, "虚拟机占 %d MB（给了 %d MB）", v[0] >> 20, v[1] >> 20));
+    else b.append("虚拟机主进程占 ").append(mb(read(proc + "/" + vmPid + "/status"), "VmRSS")).append(" MB");
+    return b.append("；App ").append(importance == 100 ? "在前台" : importance == 125 ? "在后台，有前台服务" : "重要性 " + importance).toString();
+  }
+
+  /** onTrimMemory 的级别是什么意思（安卓 14 起只剩 20 和 40） */
+  @SuppressWarnings("deprecation")
+  static String trim(int level) {
+    String t = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE ? "内存不够，马上轮到杀它"
+        : level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE ? "内存不够，在后台排到中间了"
+        : level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ? "已经排进可以清理的后台"
+        : level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ? LogDigest.HIDDEN
+        : level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ? "内存非常紧"
+        : level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ? "内存紧" : "内存有点紧";
+    return LogDigest.TRIM + "收内存（" + level + "，" + t + "）；";
+  }
+
+  /** 写进日志的样子 */
+  static String log(double at, String text) {
+    return String.format(Locale.ROOT, "[%6.1f] %s%s", at, LogDigest.MEM, text);
+  }
+}

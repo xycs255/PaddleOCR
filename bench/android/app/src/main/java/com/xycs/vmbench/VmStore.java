@@ -640,9 +640,12 @@ public final class VmStore {
     return disk.free(ctx.getFilesDir());
   }
 
+  /** 给虚拟机的内存最少选多少 MB */
+  static final int MIN_MEM_MB = 2048;
+
   /** 自动档：手机内存的 1/3，2–8 GB，按 512 MB 取整 */
   public static long autoMemMb(long total) {
-    return Math.min(8192, Math.max(2048, total / 3)) / 512 * 512;
+    return Math.min(8192, Math.max(MIN_MEM_MB, total / 3)) / 512 * 512;
   }
 
   public long memMb(VmConfig c) {

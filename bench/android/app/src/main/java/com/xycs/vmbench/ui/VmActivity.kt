@@ -360,8 +360,10 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
       relaunching = false
       if (relaunchBlocked()) return@Runnable  // 等的时候又开始了别的活
       // 等的时候切走了：后台不让开界面，回到前台再来一次
-      if (front) startActivity(RelaunchActivity.intent(this, android.os.Process.myPid(), bootId))
-      else {
+      if (front) {
+        AppExit.relaunching(engine.store.prefs())
+        startActivity(RelaunchActivity.intent(this, android.os.Process.myPid(), bootId))
+      } else {
         pendingRelaunch = bootId
         if (bootId == null) toast("回到虚拟安卓后再点一次重开")
       }

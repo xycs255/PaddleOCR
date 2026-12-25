@@ -73,6 +73,12 @@ private fun BootSection(changed: () -> Unit) {
         p.edit().putBoolean(RunMode.SYNC_PREF, on).apply()
         changed()
       })
+    ToggleRow(MemGive.TITLE, "默认开，还没在手机上验证过。手机内存不多时，让虚拟机丢掉一点没人用的文件缓存、把空闲的内存还给手机，少一点整个 App 被系统关掉的机会；手机内存够用时什么也不做。改了马上生效" +
+      if (p.getBoolean(MemGive.PREF_OFF, false)) "。上次归还后不到一分钟虚拟机就出错停了，自动关掉了" else "",
+      p.getBoolean(MemGive.PREF, true), { on ->
+        p.edit().putBoolean(MemGive.PREF, on).remove(MemGive.PREF_OFF).apply()
+        changed()
+      })
     ToggleRow("fork 实验：spawn 自旋", "只在同址模式有效（安全模式下开了也没用）。spawn 握手两边在睡 futex 之前先自旋（cohost_spawn_spin=2000 微秒）。不改 fork 的行为，只改等待方式；多烧一点电，默认关。和下一项分开量：两个一起开时请求方和 spawner 可能抢同一个大核",
       p.getBoolean("forkTune", false), { on ->
         p.edit().putBoolean("forkTune", on).apply()
@@ -98,6 +104,13 @@ private fun BootSection(changed: () -> Unit) {
             changed()
           }
         }
+      })
+    val follow = p.getBoolean(GuestDefaults.PREF_BATTERY, true)
+    ToggleRow("虚拟电池", "实验，默认关。电量改由虚拟机内核里的一块电池给，安卓开机时就看得到，应用也能读到电压和剩余容量。关着时照旧用命令告诉安卓。" +
+      (if (follow) "" else "先打开设置里的「电量跟随手机」才有用。") + "下次开机生效",
+      p.getBoolean(GuestDefaults.PREF_BATTERY_DEV, GuestDefaults.BATTERY_DEV_DEF), { on ->
+        p.edit().putBoolean(GuestDefaults.PREF_BATTERY_DEV, on).apply()
+        changed()
       })
     ListRow("附加内核参数", value = e.extraArgs().ifEmpty { "无" }, chevron = true, divider = false, onClick = {
       AppState.ask("附加内核参数", e.extraArgs(), "比如 loglevel=7", "下次开机加在内核命令行后面；里面写了的参数比运行模式优先（例如写了 cohost= 就按它的）。GSI 的 bpf 补丁 0074 默认开着，想关写 um_bpf_jited_len=0；fork 实验的值也能直接写 cohost_spawn_spin=… 等") {

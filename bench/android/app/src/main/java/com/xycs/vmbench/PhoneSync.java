@@ -12,10 +12,11 @@ import android.os.Looper;
 import android.os.SystemClock;
 import java.io.IOException;
 import java.util.TimeZone;
+import java.util.function.Supplier;
 
 /**
  * 开完机以后把手机的时区（只在虚拟机还是 GMT 时）和电量送进虚拟机。命令走 {@link GuestShell}，一次一条，避开测速、抓现场这些活；
- * 没成功只记日志，不打扰用户。状态都在界面线程上改。
+ * 没成功只记日志，不打扰用户。状态都在界面线程上改。这次开机有虚拟电池（补丁 0125）时，同一个脚本改为写它的文件。
  */
 final class PhoneSync {
   interface Io {
@@ -41,6 +42,7 @@ final class PhoneSync {
   private GuestDefaults.Battery now;
   private GuestDefaults.Throttle gate = new GuestDefaults.Throttle();
   private boolean failNoted;
+  private GuestDefaults.BatteryBy by = GuestDefaults.BatteryBy.COMMAND;
 
   PhoneSync(Context ctx, SharedPreferences prefs, Io io) {
     this.ctx = ctx;
@@ -51,22 +53,44 @@ final class PhoneSync {
   private final BroadcastReceiver rx = new BroadcastReceiver() {
     @Override
     public void onReceive(Context c, Intent i) {
-      now = GuestDefaults.Battery.of(i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), i.getIntExtra(BatteryManager.EXTRA_SCALE, -1),
-          i.getIntExtra(BatteryManager.EXTRA_STATUS, 0), i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0),
-          i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0));
+      now = read(i);
       pump();
     }
   };
 
-  /** 安卓启动完成（任何线程） */
-  void booted() {
+  private static GuestDefaults.Battery read(Intent i) {
+    if (i == null) return null;
+    return GuestDefaults.Battery.of(i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), i.getIntExtra(BatteryManager.EXTRA_SCALE, -1),
+        i.getIntExtra(BatteryManager.EXTRA_STATUS, 0), i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0),
+        i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0), i.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0));
+  }
+
+  /** 手机现在的电量（粘性广播，不用注册）；没报是 null */
+  static GuestDefaults.Battery read(Context c) {
+    return read(c.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED)));
+  }
+
+  /** 手机电池还剩多少微安时，不知道是 0。要等系统服务回答，不要在界面线程上调 */
+  static int charge(Context c) {
+    try {
+      BatteryManager m = c.getSystemService(BatteryManager.class);
+      return m == null ? 0 : Math.max(0, m.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER));
+    } catch (RuntimeException e) {
+      return 0;
+    }
+  }
+
+  /** 安卓启动完成（任何线程）。by = 这次开机的电量由谁给 */
+  void booted(GuestDefaults.BatteryBy by) {
     ui.post(() -> {
       end();
       on = true;
+      this.by = by;
       gate = new GuestDefaults.Throttle();
       reset = false;
       failNoted = false;
       zone = prefs.getBoolean(GuestDefaults.PREF_LOCALE, true) ? GuestDefaults.zoneScript(TimeZone.getDefault().getID()) : null;
+      if (by == GuestDefaults.BatteryBy.TYPED && prefs.getBoolean(GuestDefaults.PREF_BATTERY, true)) io.note("附加内核参数里写了 " + GuestDefaults.BATTERY_ARG + "=，这次开机电量不跟随手机");
       IntentFilter f = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);  // 粘性广播：注册完马上就有一次
       if (Build.VERSION.SDK_INT >= 33) ctx.registerReceiver(rx, f, Context.RECEIVER_NOT_EXPORTED);
       else ctx.registerReceiver(rx, f);
@@ -81,9 +105,8 @@ final class PhoneSync {
 
   /** 设置里的「电量跟随手机」改了 */
   void batterySwitched() {
-    if (!on) return;
-    if (prefs.getBoolean(GuestDefaults.PREF_BATTERY, true)) reset = false;
-    else reset = gate.sent() || inFlight;
+    if (!on || by == GuestDefaults.BatteryBy.TYPED) return;
+    reset = !prefs.getBoolean(GuestDefaults.PREF_BATTERY, true);  // 还没送过也要：虚拟电池开机时就带着数
     pump();
   }
 
@@ -99,7 +122,7 @@ final class PhoneSync {
   private void pump() {
     ui.removeCallbacks(pump);
     if (!on || inFlight) return;
-    GuestDefaults.Battery b = prefs.getBoolean(GuestDefaults.PREF_BATTERY, true) ? now : null;
+    GuestDefaults.Battery b = by != GuestDefaults.BatteryBy.TYPED && prefs.getBoolean(GuestDefaults.PREF_BATTERY, true) ? now : null;
     long wait = zone != null || reset ? 0 : gate.waitMs(b, SystemClock.elapsedRealtime());
     if (wait < 0) return;
     if (wait == 0 && io.busy() != null) wait = BUSY_RETRY_MS;
@@ -110,18 +133,19 @@ final class PhoneSync {
     if (zone != null) {
       String s = zone;
       zone = null;
-      run("时区", s, r -> {
+      run("时区", () -> s, r -> {
         if (r != null && r.rc == 0) io.note("虚拟机的时区从 GMT 改成了手机的 " + TimeZone.getDefault().getID());
         return r != null && (r.rc == 0 || r.rc == GuestDefaults.ZONE_KEPT);
       });
     } else if (reset) {
       reset = false;
-      run("电量", GuestDefaults.BATTERY_RESET, r -> {
+      run("电量", () -> GuestDefaults.BATTERY_RESET, r -> {
         gate = new GuestDefaults.Throttle();
         return r != null && r.rc == 0;
       });
     } else {
-      run("电量", b.script(), r -> {
+      boolean device = by == GuestDefaults.BatteryBy.DEVICE;
+      run("电量", () -> (device ? b.withCharge(charge(ctx)) : b).script(), r -> {
         boolean ok = r != null && r.rc == 0;
         gate.tried(b, SystemClock.elapsedRealtime(), ok);
         return ok;
@@ -134,14 +158,15 @@ final class PhoneSync {
     boolean done(GuestShell.Res r);
   }
 
-  private void run(String what, String script, After after) {
+  /** script 在后台线程上才取 */
+  private void run(String what, Supplier<String> script, After after) {
     inFlight = true;
     int g = gen;
     new Thread(() -> {
       GuestShell.Res r = null;
       String why;
       try {
-        r = io.run(script);
+        r = io.run(script.get());
         why = "退出码 " + r.rc + " " + r.errText();
       } catch (IOException | RuntimeException e) {
         why = String.valueOf(e.getMessage());

@@ -91,32 +91,57 @@ public class GuestDefaultsTest {
   }
 
   @Test public void batteryNeverLooksEmptyOrOverheated() {
-    assertEquals(1, GuestDefaults.Battery.of(0, 100, 3, 0, 300).level);
-    assertEquals(100, GuestDefaults.Battery.of(101, 100, 3, 0, 300).level);
-    assertEquals(50, GuestDefaults.Battery.of(100, 200, 3, 0, 300).level);
-    assertNull(GuestDefaults.Battery.of(-1, 100, 3, 0, 300));
-    assertNull(GuestDefaults.Battery.of(50, 0, 3, 0, 300));
-    assertEquals(600, GuestDefaults.Battery.of(50, 100, 3, 0, 9999).temp);
-    assertEquals(3, GuestDefaults.Battery.of(50, 100, 1, 0, 300).status);
-    assertEquals(2, GuestDefaults.Battery.of(50, 100, 0, 2, 300).status);
-    assertEquals(5, GuestDefaults.Battery.of(100, 100, 5, 1, 300).status);
+    assertEquals(1, GuestDefaults.Battery.of(0, 100, 3, 0, 300, 0).level);
+    assertEquals(100, GuestDefaults.Battery.of(101, 100, 3, 0, 300, 0).level);
+    assertEquals(50, GuestDefaults.Battery.of(100, 200, 3, 0, 300, 0).level);
+    assertNull(GuestDefaults.Battery.of(-1, 100, 3, 0, 300, 0));
+    assertNull(GuestDefaults.Battery.of(50, 0, 3, 0, 300, 0));
+    assertEquals(600, GuestDefaults.Battery.of(50, 100, 3, 0, 9999, 0).temp);
+    assertEquals(3, GuestDefaults.Battery.of(50, 100, 1, 0, 300, 0).status);
+    assertEquals(2, GuestDefaults.Battery.of(50, 100, 0, 2, 300, 0).status);
+    assertEquals(5, GuestDefaults.Battery.of(100, 100, 5, 1, 300, 0).status);
   }
 
   @Test public void batteryScriptSetsLevelBeforePresent() throws Exception {
-    String out = sh(GuestDefaults.Battery.of(57, 100, 2, 2, 301).script(), "GMT", false);
+    String out = sh(GuestDefaults.Battery.of(57, 100, 2, 2, 301, 0).script(), "GMT", false);
     assertEquals("0:battery set level 57\nbattery set status 2\nbattery set ac 0\nbattery set usb 1\nbattery set wireless 0\n"
         + "battery set temp 301\nbattery set present 1", out);
-    assertTrue(GuestDefaults.Battery.of(57, 100, 2, 8, 301).script().contains("set ac 1"));  // 底座
+    assertTrue(GuestDefaults.Battery.of(57, 100, 2, 8, 301, 0).script().contains("set ac 1"));  // 底座
+  }
+
+  /** 有虚拟电池时只写它的文件，不用 cmd battery：那条命令会让安卓不再看电池 */
+  @Test public void theBatteryOfTheKernelIsWrittenInstead() throws Exception {
+    java.io.File f = java.io.File.createTempFile("vmbatt", null);
+    GuestDefaults.Battery b = GuestDefaults.Battery.of(0, 100, 1, 2, 301, 3912).withCharge(2_650_000);
+    assertEquals("1,2,2,301,3912,2650000", b.line());
+    assertEquals("0:", sh(b.script().replace(GuestDefaults.BATTERY_FILE, f.getPath()), "GMT", false));
+    assertEquals("1,2,2,301,3912,2650000\n", new String(java.nio.file.Files.readAllBytes(f.toPath())));
+    assertEquals("0:", sh(GuestDefaults.BATTERY_RESET.replace(GuestDefaults.BATTERY_FILE, f.getPath()), "GMT", false));
+    assertEquals("none\n", new String(java.nio.file.Files.readAllBytes(f.toPath())));
+    assertTrue(f.delete());
+    assertEquals("0:battery reset", sh(GuestDefaults.BATTERY_RESET, "GMT", false));
+    // 手机没报电压、容量（有的报负数、最小的整数）：写 0，内核按电量估
+    assertEquals("50,3,0,300,0,0", GuestDefaults.Battery.of(50, 100, 3, 0, 300, -1).withCharge(Integer.MIN_VALUE).line());
+  }
+
+  @Test public void whoGivesTheBattery() {
+    java.util.List<String> none = java.util.Arrays.asList(""), dev = java.util.Arrays.asList("mem=1M", "vmbatt=50,3,0,300,0,0");
+    assertEquals(GuestDefaults.BatteryBy.COMMAND, GuestDefaults.batteryBy(java.util.Arrays.asList("mem=1M"), none));
+    assertEquals(GuestDefaults.BatteryBy.DEVICE, GuestDefaults.batteryBy(dev, none));
+    // 附加内核参数最后也会进命令行
+    for (String a : new String[] {"vmbatt=15,3,0,250", "vmbatt=1", "vmbatt=none", "vmbatt=0", "vmbatt=off"}) {
+      java.util.List<String> typed = java.util.Arrays.asList("loglevel=7", a);
+      assertEquals(a, a.equals("vmbatt=0") || a.equals("vmbatt=off") ? GuestDefaults.BatteryBy.COMMAND : GuestDefaults.BatteryBy.TYPED, GuestDefaults.batteryBy(typed, typed));
+    }
   }
 
   @Test public void throttle() {
     GuestDefaults.Throttle t = new GuestDefaults.Throttle();
-    GuestDefaults.Battery a = GuestDefaults.Battery.of(50, 100, 3, 0, 300), warm = GuestDefaults.Battery.of(50, 100, 3, 0, 350),
-        b = GuestDefaults.Battery.of(49, 100, 3, 0, 300);
+    GuestDefaults.Battery a = GuestDefaults.Battery.of(50, 100, 3, 0, 300, 0), warm = GuestDefaults.Battery.of(50, 100, 3, 0, 350, 0),
+        b = GuestDefaults.Battery.of(49, 100, 3, 0, 300, 0);
     assertEquals(-1, t.waitMs(null, 0));
     assertEquals(0, t.waitMs(a, 1000));
     t.tried(a, 1000, true);
-    assertTrue(t.sent());
     assertEquals(-1, t.waitMs(warm, 2000));
     assertEquals(59_000, t.waitMs(b, 2000));
     assertEquals(0, t.waitMs(b, 61_000));
@@ -126,6 +151,5 @@ public class GuestDefaultsTest {
     t.tried(b, 121_000, false);
     t.tried(b, 181_000, false);
     assertEquals(-1, t.waitMs(b, 999_000));
-    assertFalse(new GuestDefaults.Throttle().sent());
   }
 }

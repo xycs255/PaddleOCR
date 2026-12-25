@@ -63,6 +63,8 @@ static const struct check CHECKS[] = {
     {"sys.close_range", 34, 99, 0, t_sys, 436, "bionic"},
     {"sys.openat2", 31, 99, 0, t_sys, 437, "bionic"},
     {"sys.rseq", 35, 99, 2, t_sys, 293, "bionic 能用就用的加速：安卓的官方内核也没开"},
+    {"proc.io", ANY, 0, t_file, S("/proc/self/io"), "每个进程读写了多少：iotop 一类的工具"},
+    {"sys.kcmp", ANY, 0, t_sys, __NR_kcmp, "两个描述符是不是同一个文件：Mesa、沙箱"},
     {"sys.keyctl", ANY, 1, t_sys, __NR_keyctl, "vold 的密钥"},
     {"sys.boottime_alarm", ANY, 0, t_alarm, 9, "闹钟服务，没有就用普通定时器"},
     // bpf 的 map：从 29–37 各镜像的 *.o 里数出来的（tools/need-scan.py）
@@ -147,6 +149,9 @@ static const struct check CHECKS[] = {
     {"net.inet6", ANY, 1, t_sock, (long)AF_INET6 << 16 | IPPROTO_ICMPV6, "netd 的 v6 规则（推断）"},
     // 从这里往下是还没在手机上跑过的内核代码，内核要是停在这里，前面的结果都还在，开机必需的不要加到下面来。越可能出事的越靠后
     {"dev.dma_heap", 31, 99, 0, t_dma_heap, 0, "软件解码的缓冲：没有它按键音、视频放不出来，补丁 0124"},
+    {"dev.battery", ANY, 0, t_battery, 0, "开发者选项里的「虚拟电池」；平时开机没有，只在这次测试里带上，补丁 0125"},
+    {"dev.ion", 29, 30, 0, t_ion, 0, "编解码的缓冲：没有它安卓 10 完全没有声音和视频，11 改用别的内存，补丁 0127"},
+    {"sys.give_back", ANY, 0, t_give_back, 0, "手机内存紧张时，虚拟机没法把空闲的内存还回去，补丁 0128"},
     {"sys.uffd_move", 36, 99, 0, t_uffd_move, 0, "ART 的 GC 搬内存页，没有就改用复制"},
     // 跟踪类的 bpf 和 perf_event_open 只有 um_bpf_trace=1 时有（补丁 0122）：这次测试里开着（KernelCheck.STEP），平时开机关着。
     // 新安卓只有一张表缺了会 abort，平时由 bpfmaps 补空的，所以算开机必需的是上面的 bpf.gpu_mem_map，不是它们

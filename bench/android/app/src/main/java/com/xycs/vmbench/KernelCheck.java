@@ -22,8 +22,8 @@ import java.util.regex.Pattern;
  */
 final class KernelCheck {
   static final String TITLE = "内核能力", FILE = "kcheck.log";
-  /** um_bpf_trace=1：跟踪类的 bpf 和 perf_event_open（补丁 0122）平时开机关着，只在这里打开真跑一遍 */
-  static final CohostCheck.Step STEP = new CohostCheck.Step("kcheck", TITLE, null, "/kcheck", false, Arrays.asList("vm.kcheck=only", "um_bpf_trace=1"));
+  /** um_bpf_trace=1：跟踪类的 bpf 和 perf_event_open（补丁 0122）平时开机关着，只在这里打开真跑一遍；vmbatt=1：虚拟电池（补丁 0125）也只在这里带上 */
+  static final CohostCheck.Step STEP = new CohostCheck.Step("kcheck", TITLE, null, "/kcheck", false, Arrays.asList("vm.kcheck=only", "um_bpf_trace=1", "vmbatt=1"));
   /** vinit 自己限 2 分钟；这里再加上内核起来的时间 */
   static final long LIMIT_MS = 180_000;
   /** 日志最多存这么多：内核刷屏时别把手机写满。{@link Keep} 挑的和结尾那行不算在里面 */

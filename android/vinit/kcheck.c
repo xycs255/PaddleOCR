@@ -66,6 +66,9 @@
 #ifndef KC_BPFMAPS
 #define KC_BPFMAPS "/bpf/bpfmaps"  // 补空表的程序（bpfmaps.c），和 kcheck 在同一个 initramfs 里
 #endif
+#ifndef KC_BATT
+#define KC_BATT "/sys/devices/platform/9020000.goldfish_battery"  // 要命令行里有 vmbatt=（补丁 0125）
+#endif
 #ifndef KC_SWITCH
 #define KC_SWITCH "/sys/module/kernel/parameters/um_bpf_trace"
 #endif
@@ -456,9 +459,10 @@ static int heap_alloc(int h, size_t n) {
     return ioctl(h, DMA_HEAP_IOCTL_ALLOC, &d) < 0 ? -1 : (int)d.fd;
 }
 static int (*heap_new)(int, size_t) = heap_alloc;  // 离线测试的电脑没有这个设备，换成 memfd
+static int no_sync;  // memfd 没有下面这个 ioctl
 static int cpu_sync(int fd, uint64_t f) {
     struct dma_buf_sync s = {f | DMA_BUF_SYNC_RW};
-    return heap_new == heap_alloc && ioctl(fd, DMA_BUF_IOCTL_SYNC, &s) < 0 ? -1 : 0;
+    return !no_sync && ioctl(fd, DMA_BUF_IOCTL_SYNC, &s) < 0 ? -1 : 0;
 }
 #define PAT(i) (0x5a5a000000000000ull + (i))
 static int buf_other(int fd, size_t n) {  // 在另一个进程里：0 = 好，1 = 映射不了，2 = 读到的不对
@@ -490,7 +494,7 @@ static long sys_free_mb(void) { struct sysinfo i; sysinfo(&i); return (long)((un
 static long (*free_mb)(void) = sys_free_mb;  // 离线测试的电脑上别的程序在用内存，数不准
 static int heap_try(int h) {
     int fd = heap_new(h, 4 << 20);
-    if (fd < 0) return err("DMA_HEAP_IOCTL_ALLOC");
+    if (fd < 0) return err("alloc");
     int r = buf_try(fd, 4 << 20);
     close(fd);
     if (r != OK) return r;
@@ -498,7 +502,7 @@ static int heap_try(int h) {
     long lost = 0;
     for (int i = 0; i < 3; i++) {
         long before = free_mb();
-        if ((fd = heap_new(h, 32 << 20)) < 0) return err("DMA_HEAP_IOCTL_ALLOC 32M");
+        if ((fd = heap_new(h, 32 << 20)) < 0) return err("alloc 32M");
         close(fd);
         for (int j = 0; j < 20 && (lost = before - free_mb()) >= 16; j++) usleep(10000);
         if (lost < 16) return OK;
@@ -509,6 +513,60 @@ static int t_dma_heap(long x) {
     (void)x;
     int h = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
     return h < 0 ? err("open") : heap_try(h);
+}
+// 虚拟电池（补丁 0125）：写一行「放电、0%、很烫」，安卓健康服务读的那几个文件要跟着变，而且不能真是 0% 和 68 度以上（安卓会自己关机）
+static int batt_file(const char *f, const char *want) {
+    char path[160], got[64];
+    snprintf(path, sizeof path, KC_BATT "/%s", f);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd < 0 ? -1 : read(fd, got, sizeof got - 1);
+    if (fd >= 0) close(fd);
+    if (n < 0) return miss("%s errno=%d", f, errno);
+    got[n] = 0;
+    got[strcspn(got, "\n")] = 0;
+    return strcmp(got, want) ? miss("%s is \"%s\", not \"%s\"", f, got, want) : OK;
+}
+static int t_battery(long x) {
+    (void)x;
+    static const char LINE[] = "0,3,0,999,3500,1000000";
+    static const char *const F[][2] = {
+        {"power_supply/battery/type", "Battery"}, {"power_supply/battery/present", "1"}, {"power_supply/battery/capacity", "2"},
+        {"power_supply/battery/status", "Discharging"}, {"power_supply/battery/health", "Good"}, {"power_supply/battery/temp", "600"},
+        {"power_supply/battery/voltage_now", "3500000"}, {"power_supply/charger/type", "Mains"}, {"power_supply/charger/online", "0"},
+    };
+    int fd = open(KC_BATT "/vmbatt", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return err("open vmbatt");
+    if (write(fd, LINE, sizeof LINE - 1) != sizeof LINE - 1) return err("write");
+    for (size_t i = 0; i < sizeof F / sizeof F[0]; i++) if (batt_file(F[i][0], F[i][1]) != OK) return MISS;
+    // 有它的话，安卓写着 Critical 就关机，不管电量多少
+    return access(KC_BATT "/power_supply/battery/capacity_level", F_OK) == 0 ? miss("capacity_level is there") : OK;
+}
+// 安卓 10、11 的 /dev/ion（补丁 0127），照它们的 libion 的用法：只读打开；还掉 0 号句柄要答 ENOTTY，它才走新接口；哪个堆都行。
+// 平时由 vinit 按版本打开，这次测试没有镜像，自己打开
+#define ION_ALLOC 0xc0184900u
+#define ION_FREE 0xc0044901u
+static int ion_alloc(int h, size_t n) {
+    struct { uint64_t len; uint32_t heaps, flags, fd, unused; } a = {.len = n, .heaps = ~0u, .flags = 1};
+    return ioctl(h, ION_ALLOC, &a) < 0 ? -1 : (int)a.fd;
+}
+static int ion_modern(int h) {
+    int zero = 0;
+    if (ioctl(h, ION_FREE, &zero) == 0) return miss("old interface with handles");
+    return errno == ENOTTY ? OK : err("ION_IOC_FREE");
+}
+static int t_ion(long x) {
+    (void)x;
+    if (access("/dev/ion", F_OK) < 0) {
+        int fd = open("/sys/module/kernel/parameters/um_ion", O_WRONLY | O_CLOEXEC);
+        if (fd < 0) return err("um_ion");
+        if (write(fd, "1", 1) != 1) return err("um_ion=1");
+        close(fd);
+    }
+    int h = open("/dev/ion", O_RDONLY | O_CLOEXEC);
+    if (h < 0) return err("open");
+    int r = ion_modern(h);
+    heap_new = ion_alloc;
+    return r == OK ? heap_try(h) : r;
 }
 static int t_cgroup(long name) {
     char b[4096] = {0}, want[40];
@@ -523,6 +581,39 @@ static int t_ns(long f) { return unshare(f) < 0 ? err("unshare") : OK; }
 static int t_sys(long nr) {  // 只看有没有这个系统调用：参数全错，ENOSYS 才算没有
     syscall(nr, -1L, -1L, -1L, -1L, -1L, -1L);
     return errno == ENOSYS ? miss("ENOSYS") : OK;
+}
+// 内存还给手机（补丁 0128，/proc/um_give_back）：还的是空闲的页，正在用的一个字节都不能变，再要来的页是空的
+#define GB (32u << 20)
+static uint64_t *gb_used;
+static int gb_ask(long *mb) {
+    char b[600], *p;
+    int fd = open("/proc/um_give_back", O_RDWR | O_CLOEXEC);
+    if (fd < 0 || write(fd, "free=24 keep=0", 14) != 14) return -1;
+    ssize_t n = pread(fd, b, sizeof b - 1, 0);
+    b[n > 0 ? n : 0] = 0;
+    *mb = (p = strstr(b, " given=")) ? atol(p + 7) : -1;
+    return close(fd);
+}
+static int (*give_back)(long *) = gb_ask;  // 离线测试的电脑没有这个文件
+static int t_give_back(long x) {
+    (void)x;
+    uint64_t *f[2];
+    long mb = 0;
+    for (int i = 0; i < 2; i++) {
+        f[i] = mmap(NULL, GB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (f[i] == MAP_FAILED) return err("mmap");
+        for (size_t k = 0; k < GB / 8; k++) f[i][k] = PAT(k);
+    }
+    gb_used = f[0];
+    if (munmap(f[1], GB) < 0) return err("munmap");
+    if (give_back(&mb) < 0) return errno == ENOENT ? skip("no /proc/um_give_back") : errno == EBUSY ? skip("busy: the try before still runs") : err("um_give_back");
+    for (size_t k = 0; k < GB / 8; k++) if (f[0][k] != PAT(k)) return miss("DATA memory in use changed at %zu", k * 8);
+    f[1] = mmap(NULL, GB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (f[1] == MAP_FAILED) return err("mmap");
+    // 每页先写一个字：只读的话内核给的是公用的零页，不是真的新页
+    for (size_t k = 511; k < GB / 8; k += 512) f[1][k] = PAT(k);
+    for (size_t k = 0; k < GB / 8; k++) if (f[1][k] != (k % 512 == 511 ? PAT(k) : 0)) return miss("DATA new page not zero at %zu", k * 8);
+    return mb >= 8 ? OK : miss("only %ld MB given back", mb);
 }
 static int t_memfd(long x) {
     (void)x;

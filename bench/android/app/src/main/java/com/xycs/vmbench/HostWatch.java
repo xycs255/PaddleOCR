@@ -25,7 +25,8 @@ import java.util.Locale;
  * 光看日志分不出是哪一种。这里把「当时手机在干什么」和「调度延迟」记下来，放进诊断摘要的「宿主状态」一段。
  *
  * 同时持有一个 PARTIAL_WAKE_LOCK：防止息屏后 CPU 休眠把整台虚拟机停住。
- * 记录只放内存，不写进 last.log（不然会填平日志里的空档，空档正是要找的东西）。
+ * 记录只放内存，不写进 last.log（不然会填平日志里的空档，空档正是要找的东西）。例外是每分钟一行的 {@link PhoneMem}：
+ * App 被杀以后内存里的都没了，只有它留得下来；做摘要时认得出来，不算进空档。
  *
  * 开机后第 20、40、60 秒和之后每分钟，还用 {@link HostProcs} 把虚拟机的全部宿主进程扫一遍：CPU 花在哪个进程、等核等了多久。
  * 扫描的结果每次都写进完整日志（{@link LogDigest#scanLog}；做摘要时认得出来，不算进空档），内存里只留一部分。
@@ -48,6 +49,9 @@ final class HostWatch {
   /** 往完整日志里写一行 */
   interface Sink {
     void line(String l);
+
+    /** 把攒着的写到文件里：App 随时可能被杀，没写出去的就丢了 */
+    default void flush() {}
   }
 
   /** 开始记录。t0 是虚拟机进程启动时的 System.nanoTime()，和日志里 [ 秒数 ] 同一个起点；log 收进程扫描 */
@@ -130,6 +134,15 @@ final class HostWatch {
     return (sec >= 20 && lastScan < 20) || (sec >= 40 && lastScan < 40);
   }
 
+  /** 别处发生的、和手机有关的事，也记进「宿主状态」 */
+  static void event(String what) {
+    Session s;
+    synchronized (LOCK) {
+      s = cur;
+    }
+    if (s != null) s.ev(what);
+  }
+
   private static void add(String l) {
     synchronized (LOCK) {
       if (lines.size() >= MAX_LINES) lines.remove(MAX_LINES / 4); // 开头几行（起始状态）留着，丢中间旧的
@@ -150,6 +163,10 @@ final class HostWatch {
     Thread beat;
     BroadcastReceiver rx;
     Application.ActivityLifecycleCallbacks cb;
+    android.content.ComponentCallbacks2 trim;
+    PhoneMem mem;
+    int lastTrim;
+    long lastTrimAt;
 
     Session(Context ctx, long t0, int vmPid, Sink log) {
       this.log = log;
@@ -164,6 +181,24 @@ final class HostWatch {
 
     void ev(String what) {
       add("host " + t() + "  " + what);
+    }
+
+    /** 写一行手机内存（{@link PhoneMem}）；几个线程都会来 */
+    synchronized void memLine(String why) {
+      android.app.ActivityManager.RunningAppProcessInfo me = new android.app.ActivityManager.RunningAppProcessInfo();
+      android.app.ActivityManager.getMyMemoryState(me);
+      if (!running) return;
+      log.line(PhoneMem.log((System.nanoTime() - t0) / 1e9, why + mem.line(me.importance)));
+      log.flush();
+    }
+
+    /** 同一个级别 10 秒里只记一次：反复切前后台会一直来 */
+    synchronized void onTrim(int level) {
+      long now = System.nanoTime();
+      if (level == lastTrim && now - lastTrimAt < 10_000_000_000L) return;
+      lastTrim = level;
+      lastTrimAt = now;
+      memLine(PhoneMem.trim(level));
     }
 
     String state() {
@@ -244,6 +279,22 @@ final class HostWatch {
       } catch (Exception e) {
         rx = null;
       }
+      mem = new PhoneMem(vmPid);
+      trim = new android.content.ComponentCallbacks2() {
+        @Override
+        public void onTrimMemory(int level) {
+          onTrim(level);
+        }
+
+        @Override
+        public void onLowMemory() {
+          onTrim(TRIM_MEMORY_COMPLETE);
+        }
+
+        @Override
+        public void onConfigurationChanged(android.content.res.Configuration c) {}
+      };
+      ctx.registerComponentCallbacks(trim);
       beat = new Thread(this::loop, "host-watch");
       beat.setDaemon(true);
       beat.setPriority(Thread.MAX_PRIORITY);
@@ -260,6 +311,7 @@ final class HostWatch {
       double lastCpu = vmCpuSec();
       final long begin = lastMono;
       double lastScan = 0;
+      memLine("");
       while (running) {
         try {
           Thread.sleep(1000);
@@ -285,7 +337,11 @@ final class HostWatch {
               maxLate, cpu >= 0 && lastCpu >= 0 ? cpu - lastCpu : -1.0, cpus(0), cpus(vmPid), state()));
           lastCpu = cpu;
           maxLate = 0;
-        }
+          memLine("");
+        } else log.flush();
+        // 写文件的时间不算进下一次心跳的延迟
+        lastMono = System.nanoTime();
+        lastBoot = SystemClock.elapsedRealtimeNanos();
         double sec = (mono - begin) / 1e9;
         if (scanDue(sec, lastScan, minute)) {
           lastScan = sec;
@@ -366,6 +422,7 @@ final class HostWatch {
         if (cb != null) ((Application) ctx).unregisterActivityLifecycleCallbacks(cb);
       } catch (Exception ignored) {
       }
+      if (trim != null) ctx.unregisterComponentCallbacks(trim);
       try {
         if (rx != null) ctx.unregisterReceiver(rx);
       } catch (Exception ignored) {

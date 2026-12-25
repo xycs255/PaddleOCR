@@ -260,7 +260,7 @@ private fun InfoHead(x: GsiCatalog.Entry) {
     )
     catalog().instead(x)?.let {
       Callout(
-        "想用安卓 ${x.android}，下载「${it.name}」：底层是它自己的，不受这个限制（也还没在手机上试过）。", Tone.Accent, Ic.Info, CalloutStyle.NoteCard,
+        "想用安卓 ${x.android}，下载「${it.name}」：底层是它自己的，不受这个限制" + (if (it.boot == GsiCatalog.Boot.OK) "，在手机上开到过桌面。" else "（也还没在手机上试过）。"), Tone.Accent, Ic.Info, CalloutStyle.NoteCard,
         action = "去看看" to { AppState.go(Route.SystemInfo(it.id)) }, modifier = Modifier.padding(top = 10.dp),
       )
     }

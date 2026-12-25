@@ -60,7 +60,7 @@ public final class VmSound {
    */
   static String prepare(Context ctx, boolean enabled) {
     stats = new Stats();
-    muted = false;
+    muted = zeroTold = false;
     wanted = enabled;
     given = live = false;
     error = null;
@@ -122,6 +122,26 @@ public final class VmSound {
     return muted;
   }
 
+  static final String PHONE_ZERO = "手机的媒体音量是 0，你听不到。在 App 的普通页面按音量键调大（在虚拟机画面里按，调的是虚拟机的）";
+  private static volatile boolean zeroTold;
+
+  /** 手机自己的媒体音量是不是 0：虚拟机放得再响也听不到 */
+  static boolean phoneZero(Context ctx) {
+    try {
+      AudioManager am = ctx.getSystemService(AudioManager.class);
+      return am != null && am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0;
+    } catch (RuntimeException e) {
+      return false;
+    }
+  }
+
+  /** 虚拟机放了一阵有声的东西：手机音量是 0 就提示一句，一次开机只说一次 */
+  private static void tellZero(Context ctx) {
+    if (zeroTold || !phoneZero(ctx)) return;
+    zeroTold = true;
+    new Handler(Looper.getMainLooper()).post(() -> VmEngine.get(ctx).toast("虚拟机在放声音，但" + PHONE_ZERO));
+  }
+
   /** 静音：只管手机这边放不放，虚拟机不知道；下次开机自动恢复有声 */
   public static void setMuted(boolean m) {
     muted = m;
@@ -135,12 +155,13 @@ public final class VmSound {
   }
 
   /** 诊断摘要里的一段（虚拟机停了以后说的还是刚才那次） */
-  static String section() {
+  static String section(Context ctx) {
     StringBuilder sb = new StringBuilder("==声音==\n");
     if (!wanted) sb.append("设置里关了声音");
     else if (!given) sb.append("这次开机没有声卡");
     else sb.append("声卡已交给内核；").append(stats.text(SystemClock.elapsedRealtime()));
     if (given && muted) sb.append("；现在静音（工具面板里关的）");
+    if (given && phoneZero(ctx)) sb.append("；手机的媒体音量现在是 0，听不到");
     synchronized (LOCK) {
       for (Conn c : conns) if (c.focus.quiet()) sb.append("；声音让给了别的 App，这边暂时不出声");
     }
@@ -512,14 +533,16 @@ public final class VmSound {
    * 临时的（来电、导航）结束后系统会还回来，长期的（开了音乐 App）等用户回到这里，或者虚拟机停过 3 秒再放。
    */
   static final class Focus implements Gate, AudioManager.OnAudioFocusChangeListener {
-    private static final int AFTER_MS = 3000;
+    private static final int AFTER_MS = 3000, TELL_MS = 2000;
     private final AudioManager am;
+    private final Context ctx;
     private AudioFocusRequest req;  // 不为空 = 要过、还没交回
-    private long loud, quiet;
+    private long loud, quiet, told;
     private volatile float vol = 1f;
     private volatile boolean lost;
 
     Focus(Context c) {
+      ctx = c;
       am = c.getSystemService(AudioManager.class);
     }
 
@@ -535,13 +558,18 @@ public final class VmSound {
       if (!audible) {
         quiet += ms;
         if (quiet >= AFTER_MS) {
-          loud = 0;
+          loud = told = 0;
           release();
         }
         return;
       }
       quiet = 0;
       loud += ms;
+      told += ms;
+      if (told >= TELL_MS) {  // 问音量要等系统服务，这里是放音线程：两秒才问一次
+        told = 0;
+        if (!muted) tellZero(ctx);
+      }
       if (req == null && loud >= AFTER_MS) request();
     }
 

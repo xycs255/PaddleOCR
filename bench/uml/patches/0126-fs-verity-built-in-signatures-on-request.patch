@@ -1,0 +1,112 @@
+Subject: [PATCH] fs-verity: build in the built-in signatures, and use them only with um_verity_sig=1
+
+odsign of Android 12 to 13 sees /proc/sys/fs/verity and takes it for a kernel
+that checks the signatures stored with verity files. It cannot put its key into
+the ".fs-verity" keyring, which is not there, and gives up. The system starts
+without it.
+
+CONFIG_FS_VERITY_BUILTIN_SIGNATURES gives what it looks for, but takes away as
+well: a file whose signature fits no loaded key cannot be opened any more, also
+when it was written on an earlier boot, and the fsverity_init tool of Android 10
+to 13 can turn on require_signatures, which shuts out verity files without a
+signature. Those versions start today.
+
+So it is a switch, off by default. Without um_verity_sig=1 on the kernel command
+line there is no keyring and no require_signatures, and a signature is stored
+and not looked at, as in a kernel without the option.
+
+The option brings the kernel's list of trusted certificates (empty here), and
+certs/extract-cert, which is built for the build machine with OpenSSL.
+
+diff --git a/fs/verity/fsverity_private.h b/fs/verity/fsverity_private.h
+index 881d46f25..84e46a29c 100644
+--- a/fs/verity/fsverity_private.h
++++ b/fs/verity/fsverity_private.h
+@@ -144,12 +144,14 @@ void __init fsverity_init_info_cache(void);
+ /* signature.c */
+ 
+ #ifdef CONFIG_FS_VERITY_BUILTIN_SIGNATURES
++extern bool fsverity_builtin_sig;
+ extern int fsverity_require_signatures;
+ int fsverity_verify_signature(const struct fsverity_info *vi,
+ 			      const u8 *signature, size_t sig_size);
+ 
+ void __init fsverity_init_signature(void);
+ #else /* !CONFIG_FS_VERITY_BUILTIN_SIGNATURES */
++#define fsverity_builtin_sig false
+ static inline int
+ fsverity_verify_signature(const struct fsverity_info *vi,
+ 			  const u8 *signature, size_t sig_size)
+diff --git a/fs/verity/init.c b/fs/verity/init.c
+index 3aa55dec8..e038364f6 100644
+--- a/fs/verity/init.c
++++ b/fs/verity/init.c
+@@ -27,7 +27,14 @@ static const struct ctl_table fsverity_sysctl_table[] = {
+ 
+ static void __init fsverity_init_sysctl(void)
+ {
+-	register_sysctl_init("fs/verity", fsverity_sysctl_table);
++	/*
++	 * The directory is always there. Without um_verity_sig=1 it is empty,
++	 * as without CONFIG_FS_VERITY_BUILTIN_SIGNATURES.
++	 */
++	__register_sysctl_init("fs/verity", fsverity_sysctl_table,
++			       "fsverity_sysctl_table",
++			       fsverity_builtin_sig ?
++			       ARRAY_SIZE(fsverity_sysctl_table) : 0);
+ }
+ #else /* CONFIG_SYSCTL */
+ static inline void fsverity_init_sysctl(void)
+diff --git a/fs/verity/signature.c b/fs/verity/signature.c
+index 0302a4e50..1eff79328 100644
+--- a/fs/verity/signature.c
++++ b/fs/verity/signature.c
+@@ -17,10 +17,28 @@
+ 
+ #include <linux/cred.h>
+ #include <linux/key.h>
++#include <linux/moduleparam.h>
+ #include <linux/security.h>
+ #include <linux/slab.h>
+ #include <linux/verification.h>
+ 
++/*
++ * um_verity_sig=1 on the kernel command line: have all of this file. Without
++ * it, the kernel behaves as if it had been built without: there is no
++ * ".fs-verity" keyring and no require_signatures, and a signature that comes
++ * with a file is stored and not looked at.
++ *
++ * Off by default because it takes things away. From then on a file whose
++ * signature fits no loaded key cannot be opened, also if an earlier boot wrote
++ * it. And the fsverity_init tool of Android 10 to 13 can set
++ * require_signatures, which shuts out verity files without a signature too.
++ * What it is for: odsign of Android 12 to 13 finds the directory of the sysctl,
++ * takes that for this feature and gives up when it cannot load its key. The
++ * system starts all the same, without the ART files that odsign vouches for.
++ */
++bool fsverity_builtin_sig __ro_after_init;
++core_param(um_verity_sig, fsverity_builtin_sig, bool, 0444);
++
+ /*
+  * /proc/sys/fs/verity/require_signatures
+  * If 1, all verity files must have a valid builtin signature.
+@@ -58,6 +76,9 @@ int fsverity_verify_signature(const struct fsverity_info *vi,
+ 	struct fsverity_formatted_digest *d;
+ 	int err;
+ 
++	if (!fsverity_builtin_sig)
++		return 0;
++
+ 	if (sig_size == 0) {
+ 		if (fsverity_require_signatures) {
+ 			fsverity_err(inode,
+@@ -127,6 +148,9 @@ int fsverity_verify_signature(const struct fsverity_info *vi,
+ 
+ void __init fsverity_init_signature(void)
+ {
++	if (!fsverity_builtin_sig)
++		return;
++
+ 	fsverity_keyring =
+ 		keyring_alloc(".fs-verity", KUIDT_INIT(0), KGIDT_INIT(0),
+ 			      current_cred(), KEY_POS_SEARCH |

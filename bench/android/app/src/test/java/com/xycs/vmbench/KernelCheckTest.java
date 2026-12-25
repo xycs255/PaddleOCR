@@ -343,7 +343,7 @@ public class KernelCheckTest {
 
     @Override public Process start(CohostCheck.Step s) throws IOException {
       if (sh == null) throw new IOException("exec 被拒绝");
-      assertEquals("[vm.kcheck=only, um_bpf_trace=1]", s.args.toString());
+      assertEquals("[vm.kcheck=only, um_bpf_trace=1, vmbatt=1]", s.args.toString());
       return p = new ProcessBuilder("sh", "-c", sh).redirectErrorStream(true).start();
     }
     @Override public void kill(Process p, boolean hard) {

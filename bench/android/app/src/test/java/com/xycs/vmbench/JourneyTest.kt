@@ -309,12 +309,14 @@ class JourneyTest {
     idle()
     assertTrue(p.killed)
     assertNull("虚拟机还没停好就走了", shadowOf(c.get()).nextStartedActivity)
+    assertFalse(store.prefs().contains("appRelaunch"))
     set("vm", null)
     idle(1200)
     val i = shadowOf(c.get()).nextStartedActivity
     assertEquals(RelaunchActivity::class.java.name, i.component!!.className)
     assertEquals(vm.id, i.getStringExtra("boot"))
     assertEquals(android.os.Process.myPid(), i.getIntExtra("pid", 0))
+    assertTrue("没记下是自己重开的", store.prefs().getString("appRelaunch", "")!!.startsWith("${android.os.Process.myPid()} "))
   }
 
   /** 上次开着 GPU 直通时 App 没了：打开 App 不自动开那台，停在它的详情页；只拦一次 */

@@ -22,23 +22,53 @@ static int fake_heap(int h, size_t n) {
     return fd;
 }
 static long fake_free(void) { return 1000 - 32 * leaks; }
-static int t_heap(long x) { heap_new = x == 3 ? heap_alloc : fake_heap; free_mb = fake_free; leaky = x == 1; swap = x == 2; return heap_try(-1); }
+static int t_heap(long x) { heap_new = x == 3 ? heap_alloc : x == 4 ? ion_alloc : fake_heap; no_sync = 1; free_mb = fake_free; leaky = x == 1; swap = x == 2; return heap_try(-1); }
 static int t_dirty(long x) {  // 要来的内存里留着别人的东西
     int fd = fake_heap(-1, 8192);
     if (pwrite(fd, "x", 1, x) != 1) return err("pwrite");
-    heap_new = fake_heap;
+    no_sync = 1;
     return buf_try(fd, 8192);
 }
+// 冒充老的 ion：/dev/zero 答 ENOTTY（新接口的样子），坏描述符答别的
+static int t_modern(long good) { return ion_modern(good ? open("/dev/zero", O_RDONLY | O_CLOEXEC) : -1); }
+static int gb_mode;
+static int gb_fake(long *mb) {  // 1 = 把正在用的页也清了，2 = 说还了其实没还，3 = 出错，4 = 没有这个文件
+    errno = gb_mode == 3 ? EPERM : ENOENT;
+    if (gb_mode == 1) memset((char *)gb_used + 81920, 0, 4096);
+    *mb = gb_mode == 2 ? 0 : 24;
+    return gb_mode > 2 ? -1 : 0;
+}
+static int t_give(long x) { gb_mode = x; give_back = gb_fake; return t_give_back(0); }
 static int t_run_never(long type) { tp_run = "oom/mark_victim"; return t_run(type); }
 static int t_run_none(long type) { tp_run = "kc/no_such"; return t_run(type); }
 static int t_run_keep(long type) { tp_keep = 1; return t_run(type); }
+
+// 冒充虚拟电池：普通文件，写进去的话读出来不会自己变，所以先放好该有的数
+static int t_batt(long bad) {  // 2 = 电量是 0，9 = 多出 capacity_level，100 + i = 没有第 i 个文件
+    static const char *const F[][2] = {
+        {"battery/type", "Battery\n"}, {"battery/present", "1\n"}, {"battery/capacity", "2\n"}, {"battery/status", "Discharging\n"}, {"battery/health", "Good\n"},
+        {"battery/temp", "600\n"}, {"battery/voltage_now", "3500000\n"}, {"charger/type", "Mains\n"}, {"charger/online", "0\n"}, {"battery/capacity_level", "Normal\n"},
+    };
+    char p[200];
+    mkdir(KC_BATT, 0755); mkdir(KC_BATT "/power_supply", 0755); mkdir(KC_BATT "/power_supply/battery", 0755); mkdir(KC_BATT "/power_supply/charger", 0755);
+    for (int i = -1; i < 10; i++) {
+        snprintf(p, sizeof p, i < 0 ? KC_BATT "/vmbatt" : KC_BATT "/power_supply/%s", i < 0 ? "" : F[i][0]);
+        unlink(p);
+        if (i == bad - 100 || (i == 9 && bad != 9)) continue;
+        int fd = open(p, O_WRONLY | O_CREAT, 0644);
+        const char *v = i < 0 ? "" : i == 2 && bad == 2 ? "0\n" : F[i][1];
+        if (fd < 0 || write(fd, v, strlen(v)) < 0) return err(p);
+        close(fd);
+    }
+    return t_battery(0);
+}
 
 // 这台电脑的内核有 BTF，造不出真的拒绝，拿校验器的原话试
 static int t_log(long s) { snprintf(vlog, sizeof vlog, "%s", (const char *)s); return no_helper(); }
 // 手机上没跑过的内核代码（大多要 um_bpf_trace=1 才有）：要排在别的后面
 static int late(const struct check *c) {
     long t = c->fn == t_prog || c->fn == t_prog_btf ? c->arg >> 16 : c->fn == t_helper ? c->arg >> 32 : 0;
-    return c->fn == t_dma_heap || c->fn == t_uffd_move || c->fn == t_perf || c->fn == t_run || c->fn == t_gpu_event || t == BPF_PROG_TYPE_TRACEPOINT || t == BPF_PROG_TYPE_RAW_TRACEPOINT || t == BPF_PROG_TYPE_TRACING;
+    return c->fn == t_dma_heap || c->fn == t_battery || c->fn == t_ion || c->fn == t_give_back || c->fn == t_uffd_move || c->fn == t_perf || c->fn == t_run || c->fn == t_gpu_event || t == BPF_PROG_TYPE_TRACEPOINT || t == BPF_PROG_TYPE_RAW_TRACEPOINT || t == BPF_PROG_TYPE_TRACING;
 }
 
 static void want(const char *name, int (*fn)(long), long arg, int res, const char *text) {
@@ -81,8 +111,21 @@ int main(void) {
     want("两个进程共用的缓冲", t_heap, 0, OK, "");
     want("缓冲关了也不还", t_heap, 1, MISS, "32 MB not given back");
     want("另一个进程看到的不是同一块", t_heap, 2, MISS, "DATA second process reads something else");
-    want("堆分不出来", t_heap, 3, MISS, "DMA_HEAP_IOCTL_ALLOC errno=9");
+    want("堆分不出来", t_heap, 3, MISS, "alloc errno=9");
+    want("ion 分不出来", t_heap, 4, MISS, "alloc errno=9");
+    want("ion 是新接口", t_modern, 1, OK, "");
+    want("ion 不是新接口", t_modern, 0, MISS, "ION_IOC_FREE errno=9");
+    want("内存还给手机", t_give, 0, OK, "");
+    want("还内存时弄坏了正在用的", t_give, 1, MISS, "DATA memory in use changed at 81920");
+    want("说还了其实没还", t_give, 2, MISS, "only 0 MB given back");
+    want("还内存出错", t_give, 3, MISS, "um_give_back errno=1");
+    want("内核没有这个功能", t_give, 4, SKIP, "no /proc/um_give_back");
     want("要来的缓冲不是空的", t_dirty, 4100, MISS, "DATA new buffer not zero at 4096");
+    want("没有虚拟电池", t_battery, 0, MISS, "open vmbatt errno=2");
+    want("虚拟电池", t_batt, 50, OK, "");
+    want("电量真的到了 0", t_batt, 2, MISS, "capacity is \"0\", not \"2\"");
+    want("少一个文件", t_batt, 105, MISS, "battery/temp errno=2");
+    want("多了 capacity_level", t_batt, 9, MISS, "capacity_level is there");
     for (int raw = 0; raw < 2; raw++) {
         long type = raw ? BPF_PROG_TYPE_RAW_TRACEPOINT : BPF_PROG_TYPE_TRACEPOINT;
         want("跟踪程序真跑、摘得下来", t_run, type, OK, "");

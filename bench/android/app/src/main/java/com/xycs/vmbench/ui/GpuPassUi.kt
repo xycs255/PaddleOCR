@@ -50,7 +50,7 @@ internal fun GpuModeCards(c: VmConfig) {
       GpuPass.TITLE, "只能和快速模式（同址模式）一起用", on, { if (!on) gpuPassOn(c, last) }, icon = Ic.Chip, iconTone = Tone.Warn,
       badge = if (now) "正在用" else null, radius = Dim.R28,
       content = {
-        T("虚拟机里直接用手机的 GPU 画，不再一条条转发。只支持高通 Adreno，还没在手机上验证过。没开成会自动改回兼容图形；你自己中途停掉的不算", 13, p.text2, lineHeight = 20, modifier = Modifier.padding(top = 12.dp))
+        T("虚拟机里直接用手机的 GPU 画，不再一条条转发。只支持高通 Adreno，在骁龙 8 至尊版的手机上开到过桌面，别的手机没试过。没开成会自动改回兼容图形；你自己中途停掉的不算", 13, p.text2, lineHeight = 20, modifier = Modifier.padding(top = 12.dp))
         Callout(GPU_WARN, Tone.Warn, Ic.AlertTriangle, CalloutStyle.Strip, modifier = Modifier.padding(top = 12.dp))
       },
     )

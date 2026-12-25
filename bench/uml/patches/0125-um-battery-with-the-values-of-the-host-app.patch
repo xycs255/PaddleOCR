@@ -1,0 +1,364 @@
+Subject: [PATCH] um: a battery and a charger with the values of the host App
+
+Without anything in /sys/class/power_supply Android's health service says that
+there is no battery, and the App can only put numbers over that with "cmd
+battery set": the HAL, BatteryManager.getIntProperty() and the first minutes of
+a boot do not have them.
+
+vmbatt=<level>,<status>,<plug>,<temp>[,<voltage>[,<charge>]] on the kernel
+command line registers a battery and a charger with these values, and the same
+line written to /sys/devices/platform/9020000.goldfish_battery/vmbatt changes
+them, with a change event at most every 10 seconds. The device has the name of
+the emulator's battery because that is what the SELinux policies of the images
+have a label for. Without vmbatt= nothing is registered.
+
+Android turns itself off when a battery that is not charging is empty, when it
+is hotter than 68 degrees, or when capacity_level is "Critical". So the driver
+never reports less than 2 percent or more than 60 degrees, whatever it is told,
+and has no capacity_level.
+
+diff --git a/arch/um/drivers/Kconfig b/arch/um/drivers/Kconfig
+index 96b911846..ed82bcc34 100644
+--- a/arch/um/drivers/Kconfig
++++ b/arch/um/drivers/Kconfig
+@@ -184,6 +184,14 @@ config UML_VMSND
+ 	  ALSA card 0 whose PCM goes to a unix socket (boot parameter
+ 	  vmsnd=<path>). Without the parameter there is no card.
+ 
++config UML_BATTERY
++	bool "Battery and charger with the values of the host App"
++	depends on POWER_SUPPLY
++	help
++	  /sys/class/power_supply/battery and charger (boot parameter
++	  vmbatt=<level>,<status>,<plug>,<temp>). Without the parameter there
++	  are no such devices.
++
+ config UML_KGSLPT
+ 	bool "GPU (kgsl) passthrough to the host, co-hosted mode only"
+ 	depends on 64BIT
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+index 8aaffdc0f..09bb5623b 100644
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -47,6 +47,7 @@ obj-$(CONFIG_UML_PCI_OVER_VIRTIO) += virtio_pcidev.o
+ obj-$(CONFIG_UML_PCI_OVER_VFIO) += vfio_uml.o
+ obj-$(CONFIG_UML_GOLDFISH_PIPE) += goldfish_pipe_kern.o goldfish_pipe_user.o
+ obj-$(CONFIG_UML_VMSND) += vmsnd_kern.o vmsnd_user.o
++obj-$(CONFIG_UML_BATTERY) += battery_kern.o
+ obj-$(CONFIG_UML_KGSLPT) += kgslpt_kern.o kgslpt_marshal.o kgslpt_rules.o
+ obj-$(CONFIG_UML_KGSLPT) += kgslpt_fence.o kgslpt_fence_user.o kgslpt_wait.o kgslpt_mem.o kgslpt_err.o
+ obj-$(CONFIG_UML_KGSLPT) += hostfd_kern.o hostfd_user.o vmbuf_kern.o vmbuf_user.o dmaheap_kern.o
+diff --git a/arch/um/drivers/battery_kern.c b/arch/um/drivers/battery_kern.c
+new file mode 100644
+index 000000000..a86b60f11
+--- /dev/null
++++ b/arch/um/drivers/battery_kern.c
+@@ -0,0 +1,308 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * One battery and one charger that show what the host App tells them, so that
++ * Android's health service has something to read in /sys/class/power_supply.
++ *
++ *   vmbatt=<level>,<status>,<plug>,<temp>[,<voltage>[,<charge>]]
++ *
++ * on the kernel command line makes the two devices; without it, with vmbatt=0
++ * or with vmbatt=off there are none. The same line written to
++ * /sys/devices/platform/9020000.goldfish_battery/vmbatt changes the values
++ * later. They are what Android's BatteryManager uses: percent, 2 charging
++ * 3 discharging 4 not charging 5 full, a mask of 1 mains 2 USB 4 wireless,
++ * tenths of a degree, millivolts, microampere-hours. vmbatt=1 is a full
++ * battery on the charger. "none" is a battery that was taken out: Android then
++ * looks the same as without the devices.
++ *
++ * Android turns itself off when a battery that is not charging is at 0 percent,
++ * or hotter than 68 degrees, or when capacity_level says "Critical" at any
++ * percentage. So the level never goes below 2, whatever the status says (the
++ * two are read one after the other), the temperature stays below 60, and there
++ * is no capacity_level.
++ *
++ * Each change event makes the health service read everything again and Android
++ * send a broadcast. There is one when the values did change, and not more than
++ * one in 10 seconds; what comes sooner waits and goes with the next one.
++ */
++#include <linux/init.h>
++#include <linux/jiffies.h>
++#include <linux/kernel.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/sysfs.h>
++#include <linux/workqueue.h>
++
++/* The name the emulator's battery has: Android's SELinux policies (10 to 14) label its power_supply directory */
++#define BATT_DEV	"9020000.goldfish_battery"
++#define BATT_GAP	(10 * HZ)
++#define BATT_MIN	2
++#define BATT_FULL_UAH	5000000		/* when the host does not know the charge */
++
++struct batt_state {
++	int present, level, status, online, type, temp, mv, uah;
++};
++
++static struct batt_state batt_now = {
++	.present = 1, .level = 100, .status = POWER_SUPPLY_STATUS_CHARGING, .online = 1,
++	.type = POWER_SUPPLY_TYPE_MAINS, .temp = 250, .mv = 4200, .uah = BATT_FULL_UAH,
++};
++static struct batt_state batt_told;	/* what the last event was about; only the work uses it */
++static DEFINE_SPINLOCK(batt_lock);
++static bool batt_on;
++static unsigned long batt_last;		/* the last event, in jiffies; under the lock */
++static struct power_supply *batt_psy, *batt_chg;
++
++/* 0, or -EINVAL and *s is as before */
++static int batt_parse(const char *line, struct batt_state *s)
++{
++	int level, status, plug, temp, mv = 0, uah = 0;
++
++	if (sysfs_streq(line, "none")) {
++		s->present = 0;
++		s->level = 100;
++		s->status = POWER_SUPPLY_STATUS_UNKNOWN;
++		s->online = 0;
++		return 0;
++	}
++	if (sscanf(line, "%d,%d,%d,%d,%d,%d", &level, &status, &plug, &temp, &mv, &uah) < 4)
++		return -EINVAL;
++
++	s->present = 1;
++	s->level = clamp(level, BATT_MIN, 100);
++	s->online = plug != 0;
++	switch (status) {
++	case 2:
++		s->status = POWER_SUPPLY_STATUS_CHARGING;
++		break;
++	case 3:
++		s->status = POWER_SUPPLY_STATUS_DISCHARGING;
++		break;
++	case 4:
++		s->status = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		break;
++	case 5:
++		s->status = POWER_SUPPLY_STATUS_FULL;
++		break;
++	default:	/* never "Unknown": Android takes that for being plugged in */
++		s->status = plug ? POWER_SUPPLY_STATUS_CHARGING : POWER_SUPPLY_STATUS_DISCHARGING;
++	}
++	s->type = plug & 1 ? POWER_SUPPLY_TYPE_MAINS : plug & 2 ? POWER_SUPPLY_TYPE_USB :
++		  plug & 4 ? POWER_SUPPLY_TYPE_WIRELESS : POWER_SUPPLY_TYPE_MAINS;
++	s->temp = clamp(temp, -200, 600);
++	s->mv = mv >= 2500 && mv <= 20000 ? mv : 3600 + 6 * s->level;
++	s->uah = uah > 0 && uah <= 100000000 ? uah : BATT_FULL_UAH / 100 * s->level;
++	return 0;
++}
++
++static void batt_read(struct batt_state *s)
++{
++	spin_lock(&batt_lock);
++	*s = batt_now;
++	spin_unlock(&batt_lock);
++}
++
++static int batt_get(struct power_supply *psy, enum power_supply_property p, union power_supply_propval *v)
++{
++	struct batt_state s;
++
++	batt_read(&s);
++	switch (p) {
++	case POWER_SUPPLY_PROP_STATUS:
++		v->intval = s.status;
++		return 0;
++	case POWER_SUPPLY_PROP_HEALTH:
++		v->intval = POWER_SUPPLY_HEALTH_GOOD;
++		return 0;
++	case POWER_SUPPLY_PROP_PRESENT:
++		v->intval = s.present;
++		return 0;
++	case POWER_SUPPLY_PROP_TECHNOLOGY:
++		v->intval = POWER_SUPPLY_TECHNOLOGY_LION;
++		return 0;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		v->intval = s.level;
++		return 0;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		v->intval = s.mv * 1000;
++		return 0;
++	case POWER_SUPPLY_PROP_TEMP:
++		v->intval = s.temp;
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
++		v->intval = s.uah;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int chg_get(struct power_supply *psy, enum power_supply_property p, union power_supply_propval *v)
++{
++	struct batt_state s;
++
++	if (p != POWER_SUPPLY_PROP_ONLINE)
++		return -EINVAL;
++	batt_read(&s);
++	v->intval = s.online;
++	return 0;
++}
++
++static const enum power_supply_property batt_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_TEMP,
++	POWER_SUPPLY_PROP_CHARGE_COUNTER,
++};
++
++static const enum power_supply_property chg_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++};
++
++static const struct power_supply_desc batt_desc = {
++	.name = "battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = batt_props,
++	.num_properties = ARRAY_SIZE(batt_props),
++	.get_property = batt_get,
++	.no_thermal = true,
++};
++
++/* The type changes with the plug: Android asks for it again at every update */
++static struct power_supply_desc chg_desc = {
++	.name = "charger",
++	.type = POWER_SUPPLY_TYPE_MAINS,
++	.properties = chg_props,
++	.num_properties = ARRAY_SIZE(chg_props),
++	.get_property = chg_get,
++	.no_thermal = true,
++};
++
++static void batt_tell(struct work_struct *w)
++{
++	struct batt_state s;
++	bool charger;
++
++	spin_lock(&batt_lock);
++	s = batt_now;
++	if (!memcmp(&s, &batt_told, sizeof(s))) {	/* changed and changed back */
++		spin_unlock(&batt_lock);
++		return;
++	}
++	batt_last = jiffies;
++	spin_unlock(&batt_lock);
++
++	charger = s.online != batt_told.online || s.type != batt_told.type;
++	batt_told = s;
++	if (charger)
++		power_supply_changed(batt_chg);
++	power_supply_changed(batt_psy);
++}
++static DECLARE_DELAYED_WORK(batt_work, batt_tell);
++
++static ssize_t vmbatt_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct batt_state s;
++
++	batt_read(&s);
++	if (!s.present)
++		return sysfs_emit(buf, "none\n");
++	return sysfs_emit(buf, "%d,%d,%d,%d,%d,%d\n", s.level,
++			  s.status == POWER_SUPPLY_STATUS_CHARGING ? 2 : s.status == POWER_SUPPLY_STATUS_DISCHARGING ? 3 :
++			  s.status == POWER_SUPPLY_STATUS_NOT_CHARGING ? 4 : 5,
++			  !s.online ? 0 : s.type == POWER_SUPPLY_TYPE_USB ? 2 : s.type == POWER_SUPPLY_TYPE_WIRELESS ? 4 : 1,
++			  s.temp, s.mv, s.uah);
++}
++
++static ssize_t vmbatt_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t n)
++{
++	struct batt_state s;
++	unsigned long wait = 0;
++	int err;
++
++	batt_read(&s);
++	err = batt_parse(buf, &s);
++	if (err)
++		return err;
++	spin_lock(&batt_lock);
++	batt_now = s;
++	WRITE_ONCE(chg_desc.type, s.type);
++	if (time_before(jiffies, batt_last + BATT_GAP))
++		wait = batt_last + BATT_GAP - jiffies;
++	spin_unlock(&batt_lock);
++	schedule_delayed_work(&batt_work, wait);	/* nothing when one is on its way already */
++	return n;
++}
++static DEVICE_ATTR_RW(vmbatt);
++
++static struct attribute *batt_attrs[] = {
++	&dev_attr_vmbatt.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(batt);
++
++static int __init batt_setup(char *str)
++{
++	if (!strcmp(str, "0") || !strcmp(str, "off"))
++		return 1;
++	batt_on = true;
++	if (batt_parse(str, &batt_now) && strcmp(str, "1"))
++		pr_warn("vmbatt: cannot read \"%s\", starting with a full battery\n", str);
++	return 1;
++}
++__setup("vmbatt=", batt_setup);
++
++static int __init batt_init(void)
++{
++	/* no wakeup source: nothing here ever sleeps, and it would only be one more thing in /sys/class/wakeup */
++	struct power_supply_config cfg = { .no_wakeup_source = true };
++	struct platform_device *pdev;
++	int err;
++
++	if (!batt_on)
++		return 0;
++	batt_told = batt_now;
++	batt_last = jiffies - BATT_GAP;
++	chg_desc.type = batt_now.type;
++
++	pdev = platform_device_alloc(BATT_DEV, PLATFORM_DEVID_NONE);
++	if (!pdev)
++		return -ENOMEM;
++	err = platform_device_add(pdev);
++	if (err) {
++		platform_device_put(pdev);
++		goto fail;
++	}
++	batt_chg = power_supply_register(&pdev->dev, &chg_desc, &cfg);
++	if (IS_ERR(batt_chg)) {
++		err = PTR_ERR(batt_chg);
++		goto no_charger;
++	}
++	batt_psy = power_supply_register(&pdev->dev, &batt_desc, &cfg);
++	if (IS_ERR(batt_psy)) {
++		err = PTR_ERR(batt_psy);
++		goto no_battery;
++	}
++	/* last: a write needs the two devices */
++	err = device_add_groups(&pdev->dev, batt_groups);
++	if (err)
++		goto no_file;
++	pr_info("vmbatt: battery at %d%%, %s\n", batt_now.level, batt_now.online ? "plugged in" : "not plugged in");
++	return 0;
++
++no_file:
++	power_supply_unregister(batt_psy);
++no_battery:
++	power_supply_unregister(batt_chg);
++no_charger:
++	platform_device_unregister(pdev);
++fail:
++	pr_err("vmbatt: no battery: %d\n", err);
++	return err;
++}
++device_initcall(batt_init);

@@ -15,6 +15,8 @@ static int fake_uname(struct utsname *u) {
 #define CMDLINE_PATH "/tmp/cmdline"
 #define SDCARD_BIN "/tmp/sdcard-fuse"
 #define DMA_HEAP "/tmp/dma_heap"
+#define ION_DEV "/tmp/ion"
+#define ION_SWITCH "/tmp/um_ion"
 #define BINDER_FS "tmpfs"   // 主机的内核多半没有 binderfs：只看挂了没有、链接对不对
 #define main vinit_main
 #include "vinit.c"
@@ -109,6 +111,17 @@ static void check_dev(int api, const char *rc) {
     CHECK(loops == (api < 34 ? 8 : 0), "loop 设备 %d 个", loops);
 }
 
+// 内核的开关：一个写着 0 的文件，看 vinit 往里写了什么
+static void ion_reset(void) {
+    int fd = open(ION_SWITCH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0 || write(fd, "0", 1) != 1) die(ION_SWITCH);
+    close(fd);
+}
+static int ion_is(const char *want) {
+    char b[8];
+    return slurp(ION_SWITCH, b, sizeof b) == (int)strlen(want) && !strcmp(b, want);
+}
+
 int main(int argc, char **argv) {
     int api = argc > 1 ? atoi(argv[1]) : 0, etc0 = 0, etc1 = 0;
     DIR *d = opendir(NEWROOT "/vendor/etc");
@@ -117,6 +130,8 @@ int main(int argc, char **argv) {
     if (mount("tmpfs", NEWROOT "/dev", "tmpfs", 0, NULL) || mkdir(NEWROOT "/dev/block", 0755)) die("测试用的 /dev");
     umask(022);   // 内核给 1 号进程的就是这个
     char_nodes();
+    ion_reset();
+    close(open(ION_DEV, O_WRONLY | O_CREAT | O_CLOEXEC, 0600));
     setup_root(0);
     printf("== 检查（API %d）\n", api);
     static const struct { const char *path; int mode, min; } N[] = {
@@ -138,7 +153,8 @@ int main(int argc, char **argv) {
     CHECK(strstr(fstab, "/dev/block/by-name/userdata /data ext4") && !strstr(fstab, "super") && !!strstr(fstab, "latemount") == (api > 30), "%s", fstab);
     const char *props = cat("/system/build.prop"), *vprops = cat("/vendor/build.prop");
     CHECK(strstr(props, "\nsys.use_memfd=true\n") && strstr(props, "\nqemu.hw.mainkeys=0\n") && strstr(vprops, "\nqemu.hw.mainkeys=0\n"), "属性没加上");
-    CHECK(!!strstr(props, "\ndebug.stagefright.c2-poolmask=786432\n") == (api >= 30 && api < 34), "编解码器的缓冲");
+    CHECK(ion_is(api <= 30 ? "1" : "0"), "只有 10、11 打开 /dev/ion");
+    CHECK(!!strstr(props, "\ndebug.stagefright.c2-poolmask=786432\n") == (api > 30 && api < 34), "编解码器的缓冲：这里有 ion，没有 dma_heap");
     CHECK(!!strstr(props, "\nro.kernel.qemu.opengles.version=196608\n") == (api <= 30) && !strstr(props, "\nro.kernel.qemu=1"), "GLES 版本");
     const char *rc = cat(api == 29 ? "/init.rc" : "/system/etc/init/hw/init.rc");
     CHECK(strstr(rc, "setprop sys.use_memfd true") && !strstr(rc, "setprop sys.use_memfd false"), "memfd");
@@ -149,14 +165,23 @@ int main(int argc, char **argv) {
     const char *at = getenv("INIT_STARTED_AT");
     CHECK(!at == !in_init("INIT_STARTED_AT") && !at == (api != 29), "%s", at ? at : "没设");
     CHECK(!at || (strspn(at, "0123456789") == strlen(at) && atoll(at) > 0), "%s", at);
-    // GPU 直通时内核有 dma_heap：12 起用它，11 只认 ion，照样要改
+    // 12 起只看 dma_heap，11 只看 ion：各自的那个没有才改
     char mask[64] = "";
     int was = old_api, heap = open(DMA_HEAP, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
     close(heap);
     old_api = 31;
     CHECK(heap >= 0 && old_codec(mask, sizeof mask, 0) == 0, "%s", mask);
     old_api = 30;
+    CHECK(old_codec(mask, sizeof mask, 0) == 0, "%s", mask);
+    unlink(ION_DEV);
     CHECK(old_codec(mask, sizeof mask, 0) == strlen("debug.stagefright.c2-poolmask=786432\n"), "%s", mask);
+    // 命令行里自己写了的不去动；内核没有这个开关时照常往下走
+    FILE *cl = fopen(CMDLINE_PATH, "a");
+    ion_reset();
+    CHECK(cl && fputs(" um_ion=0", cl) >= 0 && !fclose(cl) && (old_ion(), ion_is("0")), "um_ion=0");
+    CHECK((cl = fopen(CMDLINE_PATH, "w")) && !fclose(cl) && (old_ion(), ion_is("1")), "没写 um_ion");
+    unlink(ION_SWITCH);
+    CHECK((old_ion(), access(ION_SWITCH, F_OK) < 0), "没有开关");
     old_api = was;
     CHECK(disabled("/vendor/etc/init/hw/init.ranchu.rc", "goldfish-logcat"), "logcat 没停");
     CHECK(strstr(cat("/vendor/etc/seccomp_policy/mediaextractor.policy"), "memfd_create: 1"), "解析服务的沙箱");

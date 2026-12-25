@@ -188,6 +188,10 @@ public final class VmEngine {
   public final GuestShell guest;
   /** 开机后把手机的时区、电量送进虚拟机 */
   final PhoneSync phone;
+  /** 这次开机的电量由谁给 */
+  private volatile GuestDefaults.BatteryBy batteryBy = GuestDefaults.BatteryBy.COMMAND;
+  /** 手机内存紧张时让虚拟机还一些内存 */
+  final MemGive memGive;
   /** KernelSU 安全模式（一次性，开机时替用户按音量下） */
   private final KsuSafeBoot ksuSafe = new KsuSafeBoot(new KsuSafeBoot.Io() {
     @Override
@@ -298,6 +302,29 @@ public final class VmEngine {
         VmEngine.this.note(msg);
       }
     });
+    memGive = new MemGive(ctx, store.prefs(), new MemGive.Io() {
+      @Override
+      public String busy() {
+        return memBusy();
+      }
+
+      @Override
+      public MemGive.Phone phone() {
+        return MemGive.Phone.now(ctx);
+      }
+
+      @Override
+      public GuestShell.Res run(String script) throws IOException {
+        return guest.run(script, 30_000);
+      }
+
+      @Override
+      public void log(String msg) {
+        HostWatch.event(msg);  // 诊断摘要的「宿主状态」里也有
+        note(msg);
+        flushLogFile();
+      }
+    }, null);
     rotation = new GuestRotation(new GuestRotation.Guest() {
       @Override
       public Object session() {
@@ -409,15 +436,92 @@ public final class VmEngine {
       clearPlan();
       setRunMode(left.restore);
     }
-    if (gpuKilled()) store.prefs().edit().remove(ACCEL_BOOT).apply();  // 一次只怪一样：先不带直通试，还不行再轮到加速
-    gpuLeft();
-    accelKilled();
+    AppExit gone = appGone();
+    if (gpuKilled(gone)) store.prefs().edit().remove(ACCEL_BOOT).apply();  // 一次只怪一样：先不带直通试，还不行再轮到加速
+    gpuLeft(gone);
+    accelKilled(gone);
     for (VmConfig v : store.list()) recoveryExpire(v);  // 换了 App 版本：以前换过开机方式的，按原来的再试
     perfTable = compareText();
     dlDone = store.image.downloaded();
     dlTotal = AndroidImage.ZIP_SIZE;
     if (dlDone > 0) dlError = DownloadRetry.PAUSED;  // 上次下到一半 App 没了：当成暂停，别一打开就自己用流量接着下
     gsi = new GsiDownloads(this);
+    if (gone != null) appGoneKeep(gone);
+  }
+
+  // ---- App 上次是怎么没的（AppExit） ----
+
+  /** 正在存上次的现场（{@link #appGoneKeep}）：开机要等它，不然 last.log 就清空了 */
+  private volatile Thread goneWork;
+
+  /** App 刚起来：上次开着虚拟机时 App 就没了的话，问系统是怎么没的。没有这回事是 null */
+  private AppExit appGone() {
+    AppExit.Run r = AppExit.Run.parse(store.prefs().getString(AppExit.PREF, null));
+    if (r == null) return null;
+    store.prefs().edit().remove(AppExit.PREF).commit();
+    AppExit x = AppExit.find(ctx, r);
+    if (x.raw != null && AppExit.relaunched(store.prefs(), x.raw)) return null;  // 等虚拟机停等太久，App 自己先重开了
+    if (x.kind == AppExit.Kind.CRASH) x = x.with(AppExit.javaTrace(CrashLog.file(ctx), r), false);  // 界面弹过一次就删
+    return x;
+  }
+
+  private static File exitFile(VmConfig c) {
+    return new File(c.logs(), AppExit.FILE);
+  }
+
+  /** 那次开机没机会存摘要：现在补一份进「历史」，带上原因。读崩溃现场和日志都放后台 */
+  private void appGoneKeep(AppExit x) {
+    VmConfig c = store.find(x.run.vm);
+    if (c == null) return;
+    try {
+      x.save(exitFile(c));  // 先存：后台那一步没做完，摘要里也有
+    } catch (IOException ignored) {
+      // 手机空间满了：提示里还有
+    }
+    Thread t = new Thread(() -> {
+      try {
+        List<String> tr = AppExit.trace(ctx, x);
+        if (!tr.isEmpty()) x.with(tr, false).save(exitFile(c));
+        // 已经点了关机、又是被划掉或清理的：和好好关机一样，不用存
+        if (!(x.run.stopping && x.kind.innocent()) && new File(c.logs(), "last.log").length() > 0) saveBootDigest(c);
+      } catch (IOException ignored) {
+        // 同上
+      } finally {
+        goneWork = null;
+      }
+    }, "app-exit");
+    goneWork = t;
+    t.start();
+  }
+
+  /** 读改写 {@link AppExit#PREF} 时拿着：虚拟机线程和按停止的线程都会改 */
+  private final Object runSync = new Object();
+
+  /** 虚拟机进程起来了：记下开着它的是这个进程 */
+  private void runMark(VmConfig c) {
+    synchronized (runSync) {
+      store.prefs().edit().putString(AppExit.PREF, AppExit.Run.now(ctx, c.id, stopping).toText()).commit();
+    }
+  }
+
+  /** 按了关机或停止（stopping 已经是 true）：从这起 App 没了不算「没关机」 */
+  private void runStopping() {
+    synchronized (runSync) {
+      AppExit.Run r = AppExit.Run.parse(store.prefs().getString(AppExit.PREF, null));
+      if (r != null && !r.stopping) store.prefs().edit().putString(AppExit.PREF, r.stop().toText()).apply();
+    }
+  }
+
+  private void runEnded() {
+    synchronized (runSync) {
+      store.prefs().edit().remove(AppExit.PREF).apply();
+    }
+  }
+
+  /** 等上次的现场存好；卡住了也不拦着开机 */
+  private void appGoneWait() throws InterruptedException {
+    Thread t = goneWork;
+    if (t != null) t.join(15_000);
   }
 
   public void addListener(Listener l) {
@@ -554,6 +658,16 @@ public final class VmEngine {
     if (smoothBusy) return "正在测流畅度，等它结束";
     if (perfBusy && !perfHostRunning) return "正在测速，等它结束";
     if (ksuBusy) return "KernelSU 操作还没完，等它结束";
+    return null;
+  }
+
+  /** 现在不能让虚拟机归还内存的原因：除了 {@link #guestBusy}，后台活（快照、备份、自检、各种测试）、测速、对比、实验室开的机也不能打扰 */
+  String memBusy() {
+    String b = guestBusy();
+    if (b != null) return b;
+    String j = job;
+    if (j != null) return j + "，等它做完";
+    if (perfBusy || benchBusy || m1Busy || gpuBusy || checkBusy || labBoot || perfPlanActive()) return "正在测试";
     return null;
   }
 
@@ -779,6 +893,8 @@ public final class VmEngine {
     String cs = tr != null ? tr.section(sm != null ? Tombstones.BUDGET_WITH_SMOOTH : Tombstones.BUDGET, isRunning(c)) : "";
     BootDoctor.Memory rm = c != null ? BootDoctor.Memory.load(recoveryFile(c)) : null;
     if (rm != null) cs = rm.section(mine && trying()) + cs;
+    AppExit gone = c != null ? AppExit.load(exitFile(c)) : null;
+    cs = AppExit.section(gone, AppExit.recent(ctx, store.prefs())) + cs;
     // 同址逐项测试（它有自己的日志，不在 last.log 里）和同址保护的说明；别的段多时逐项测试少放一点
     CohostCheck.Report cor = c != null ? cohostCheckReport(c) : null;
     CohostGuard.Note gn = guardNote();
@@ -800,7 +916,7 @@ public final class VmEngine {
     }
     // 后面要插的几段先写好，按真的长度给基础摘要留地方。宿主状态带不带进程扫描要看摘要里有没有「开机慢在哪」，先按带的算
     String wt = windowTimeline();
-    String snd = mine ? VmSound.section() : "";
+    String snd = mine ? VmSound.section(ctx) : "";
     String hw = HostWatch.section(mine);
     String m0 = PerfCompare.section(loadRec("seccomp"), loadRec("cohost"), loadRec("partial"), loadRec("host"), System.currentTimeMillis());
     int reserve = 100 + wt.length() + snd.length() + (hw != null ? hw.length() : 0) + (m0 != null ? m0.length() : 0) + co.length() + (ck != null ? ck.length() : 0) + (sc != null ? sc.length() : 0) + (sm != null ? sm.length() : 0) + (gp != null ? gp.length() : 0) + (gc != null ? gc.length() : 0);
@@ -823,7 +939,7 @@ public final class VmEngine {
     d = LogDigest.insertTop(d, sm);  // 都插在「启动信息」前面，后插的在后面：现场 → 画面流畅度 → GPU 直通探路 → G0C → 启动信息
     d = LogDigest.insertTop(d, gp);
     d = LogDigest.insertTop(d, gc);  // 现场 → 画面流畅度 → GPU 直通探路 → GPU 直通 G0C → 启动信息
-    d = LogDigest.headline(d, failCause(c, mine, rm));
+    d = LogDigest.headline(d, gone != null && !gone.old ? gone.headline() : failCause(c, mine, rm));
     return LogDigest.fit(d);
   }
 
@@ -1699,6 +1815,7 @@ public final class VmEngine {
       android.os.PowerManager.WakeLock lock = workLock(STEADY_MS);
       if (r != null) unlock(r.lock);  // 还没轮到 bootKernel 放就停了
       HostWatch.stop();
+      runEnded();
       phone.stop();
       String e = end;
       writeLog(e);
@@ -1706,6 +1823,7 @@ public final class VmEngine {
       boolean asked = stopping;
       boolean failed = !asked && stage < DONE;
       int kind = endKind(stage, asked, lastExit, sawPowerDown);
+      memGive.stopped(kind == END_CRASHED && lastExit != 137 && lastExit != 9);  // 手机杀的不怪它
       BootDoctor d = doctor;
       guardEnded(c, asked);
       abortPlan("测速：虚拟机停了，两种模式对比没做完");
@@ -1843,7 +1961,9 @@ public final class VmEngine {
   /** r 是停掉马上再开的（重启没反应、换个方式再开）：上一次的崩溃要带到这一次的记录里。换一台的（next）不用 */
   private String runVm(VmConfig c, File kernel, Retry r) throws Exception {
     File dir = c.dir;
+    appGoneWait();
     openLogFile(c);
+    if (r == null || r.next) AppExit.age(exitFile(c));
     if (r == null || r.next) synchronized (crashSync) {  // 和 last.log 一起换：上一次开机的崩溃不能留到这一次
       crashBoot++;
       crashes = null;
@@ -1924,6 +2044,7 @@ public final class VmEngine {
         post(end);
         boolean asked = rebootReqAt != 0;
         guardEnded(c, asked);
+        memGive.stopped(stage >= DONE && verdict.kind != BootVerdict.Kind.ASKED);  // 系统自己重启的不走 start() 末尾那条路
         BootDoctor.Plan pl = plan;
         if (pl != null && !pl.again) return "（" + pl.text + "）";
         // 日志接着写同一个文件，开好以后再关机就没了。用户点的重启也一样：重启的就是开不成的那次
@@ -2310,11 +2431,16 @@ public final class VmEngine {
     if (store.prefs().getBoolean(GuestDefaults.PREF_LOCALE, true)) {
       opt.addAll(GuestDefaults.localeProps(android.content.res.Resources.getSystem().getConfiguration().locale, java.util.TimeZone.getDefault().getID()));
     }
+    if (!gpuSelftest && !doctor.measured && !doctor.off.contains(BootDoctor.Remedy.BATTERY) && wantsBattery()) {
+      GuestDefaults.Battery b = PhoneSync.read(ctx);
+      if (b != null) opt.add(GuestDefaults.BATTERY_ARG + "=" + b.withCharge(PhoneSync.charge(ctx)).line());
+    }
     List<String> noRoom = GuestDefaults.addOptional(opt, cmd, ex);
     if (!noRoom.isEmpty()) note("注意：启动参数太长，这几个没放进去：" + TextUtils.join(" ", noRoom));
     // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
     for (String a : bootExtra.split("\\s+"))
       if (!a.isEmpty() && !cmd.contains(a) && !a.equals("stub_exe=memfd")) cmd.add(a);
+    batteryBy = GuestDefaults.batteryBy(cmd, ex);
     // 模式名按最终命令行算（不是按选项），日志里写的就是实际跑的
     bootModeLabel = RunMode.label(cmd, ex);
     boolean co = RunMode.policy(cmd) != null && !"off".equals(RunMode.policy(cmd));
@@ -2399,7 +2525,17 @@ public final class VmEngine {
       vm = p;
       vmPid = pidOf(p);
       if (stopping) p.destroy();  // 按停止和进程起来撞在一起：forceStop 那时 vm 还是空的
-      HostWatch.start(ctx, t0, vmPid, this::writeLog);
+      HostWatch.start(ctx, t0, vmPid, new HostWatch.Sink() {
+        @Override
+        public void line(String l) {
+          writeLog(l);
+        }
+
+        @Override
+        public void flush() {
+          flushLogFile();
+        }
+      });
       if (r != null) unlock(r.lock);
       post("宿主调度优先级：虚拟机进程 nice " + hostNice(vmPid) + "（目标 " + VM_HOST_NICE + "）");
       console = new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8);
@@ -2503,12 +2639,16 @@ public final class VmEngine {
   }
 
   /** App 刚起来：上次带着加速开机，还没开完整个 App 就没了。多半是手机内存被吃光或者手机重启，下次不带加速 */
-  private void accelKilled() {
+  private void accelKilled(AppExit x) {
     String names = store.prefs().getString(ACCEL_BOOT, null);
     if (names == null) return;
+    if (x != null && x.kind.innocent()) {  // 划掉的、被清理的、装新版本的：不是加速的错
+      store.prefs().edit().remove(ACCEL_BOOT).apply();
+      return;
+    }
     accelOff();
     store.prefs().edit().remove(ACCEL_BOOT)
-        .putString(GUARD_NOTE, new CohostGuard.Note(System.currentTimeMillis(), "", CohostGuard.killedText(names)).toText()).apply();
+        .putString(GUARD_NOTE, new CohostGuard.Note(System.currentTimeMillis(), "", CohostGuard.killedText(names, x)).toText()).apply();
   }
 
   private void guardSay(VmConfig c, String text) {
@@ -2523,6 +2663,7 @@ public final class VmEngine {
     boolean test = CohostGuard.testBoot(cmd);
     CohostGuard g = new CohostGuard(test ? new ArrayList<>() : accel);
     guard = g;
+    runMark(c);
     if (!g.accel.isEmpty()) store.prefs().edit().putString(ACCEL_BOOT, CohostGuard.join(g.accel)).apply();
     GpuGuard gg = gpu && !test ? new GpuGuard() : null;
     gpuGuard = gg;
@@ -2534,6 +2675,7 @@ public final class VmEngine {
     if (!accel.isEmpty()) on.add(BootDoctor.Remedy.ACCEL);
     if (mode == 1 && RunMode.policy(ex) == null) on.add(BootDoctor.Remedy.SAFE);  // 手写了 cohost= 的，改模式管不了它
     if (!bootExtra.isEmpty()) on.add(BootDoctor.Remedy.ARGS);
+    if (RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG) && !RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG)) on.add(BootDoctor.Remedy.BATTERY);
     bootOn = on;
     bootTest = test;
     bootMeasured = doctor.measured;
@@ -2836,7 +2978,13 @@ public final class VmEngine {
     if (runMode() != 1 || RunMode.policy(ex) != null) off.remove(BootDoctor.Remedy.SAFE);
     if (!c.hasRoot()) off.remove(BootDoctor.Remedy.RAMDISK);
     if (extraArgs().isEmpty()) off.remove(BootDoctor.Remedy.ARGS);
+    if (!wantsBattery() || RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG)) off.remove(BootDoctor.Remedy.BATTERY);
     return off.isEmpty() ? null : String.join("、", BootDoctor.names(off));
+  }
+
+  /** 设置里要不要虚拟电池 */
+  private boolean wantsBattery() {
+    return store.prefs().getBoolean(GuestDefaults.PREF_BATTERY, true) && store.prefs().getBoolean(GuestDefaults.PREF_BATTERY_DEV, GuestDefaults.BATTERY_DEV_DEF);
   }
 
   /** 开了很久还没到桌面 */
@@ -2986,17 +3134,28 @@ public final class VmEngine {
   }
 
   /** App 刚起来：上次直通开机还没开完整个 App 就没了，多半是手机跟着重启了 */
-  private boolean gpuKilled() {
+  private boolean gpuKilled(AppExit x) {
     String id = store.prefs().getString(GPU_BOOT, null);
     if (id == null) return false;
-    gpuFail(id, GpuGuard.killedText());
+    if (x != null && x.kind.innocent()) {  // 和用户自己停的一样：不算没成，等了很久的才提一句
+      android.content.SharedPreferences.Editor ed = store.prefs().edit().remove(GPU_BOOT);
+      if (x.ms() >= GpuGuard.HUNG_MS) ed.putString(GPU_SOFT + id, new CohostGuard.Note(System.currentTimeMillis(), id, GpuGuard.closedText(x.ms(), x.words)).toText());
+      ed.commit();
+      gpuHold = id;  // 没开完就被划掉的可能是画面卡住了：这次打开 App 先不自动开
+      return false;
+    }
+    gpuFail(id, GpuGuard.killedText(x));
     return true;
   }
 
   /** App 刚起来：上次直通已经开到桌面，开着的时候 App 没了。不一定怪它（手机杀后台也这样），只记一句，这次不自动开 */
-  private void gpuLeft() {
+  private void gpuLeft(AppExit x) {
     String s = store.prefs().getString(GPU_RUN, null);
     if (s == null) return;
+    if (x != null && x.kind.innocent()) {  // 用户划掉的、手机清理的、装新版本的：没什么可怀疑的，也不拦自动开机
+      store.prefs().edit().remove(GPU_RUN).commit();
+      return;
+    }
     String[] p = s.split(" ");
     long t = 0;
     try {
@@ -3004,8 +3163,8 @@ public final class VmEngine {
     } catch (NumberFormatException ignored) {
     }
     long now = System.currentTimeMillis();
-    boolean reboot = t > 0 && now - SystemClock.elapsedRealtime() > t;  // 手机是在那之后才开的机
-    store.prefs().edit().remove(GPU_RUN).putString(GPU_SOFT + p[0], new CohostGuard.Note(now, p[0], GpuGuard.leftText(reboot)).toText()).commit();
+    boolean reboot = t > 0 && now - SystemClock.elapsedRealtime() > t || x != null && x.kind == AppExit.Kind.REBOOT;  // 手机是在那之后才开的机
+    store.prefs().edit().remove(GPU_RUN).putString(GPU_SOFT + p[0], new CohostGuard.Note(now, p[0], GpuGuard.leftText(x, reboot)).toText()).commit();
     gpuHold = p[0];
   }
 
@@ -3326,8 +3485,9 @@ public final class VmEngine {
         send(probeCmd());
         rotation.onBooted(c.id);
         ksuSafe.booted();
-        phone.booted();
+        phone.booted(batteryBy);
         refresh.booted();
+        memGive.booted();
         if (c.clipSync) clip.start();
         // 通知在这里发，不靠界面：App 从最近任务划掉以后界面监听就没了
         VmService.update(ctx);
@@ -4074,6 +4234,11 @@ public final class VmEngine {
         return VmSound.muted();
       }
 
+      @Override
+      public boolean phoneVolumeZero() {
+        return VmSound.phoneZero(ctx);
+      }
+
       /** 开完机 +5 秒是自动诊断，+30 秒是网络诊断：让它们先发，自检的命令排在后面 */
       @Override
       public void settle() throws IOException {
@@ -4130,6 +4295,11 @@ public final class VmEngine {
       @Override
       public Object[] refresh() throws IOException {
         return refresh.test();
+      }
+
+      @Override
+      public GuestDefaults.Battery battery() {
+        return batteryBy != GuestDefaults.BatteryBy.TYPED && store.prefs().getBoolean(GuestDefaults.PREF_BATTERY, true) ? PhoneSync.read(ctx) : null;
       }
 
       @Override
@@ -4269,6 +4439,7 @@ public final class VmEngine {
       restartPending = again;
       if (vm == null && busy) setStatus("正在停止……", WORK);  // 进程还没起来：开机线程走到下一步就停
     }
+    runStopping();
     if (dropRetry(STOPPED, IDLE)) return;
     stopCheck();
     Process p = vm;
@@ -4298,6 +4469,7 @@ public final class VmEngine {
       stopping = true;
       restartPending = false;
     }
+    runStopping();
     setStatus("正在关机……", WORK);
     VmService.update(ctx);  // 通知上也写成正在关机
     boolean measuring = smoothBusy;

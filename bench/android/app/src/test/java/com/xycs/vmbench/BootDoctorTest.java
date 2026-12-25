@@ -15,6 +15,8 @@ import org.junit.Test;
 /** 原因 → 先不带哪一样 → 什么时候停 */
 public class BootDoctorTest {
   private static final Set<Remedy> ALL = EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK)), NONE = EnumSet.noneOf(Remedy.class);
+  /** 没开虚拟电池：默认就是这样 */
+  private static final Set<Remedy> USUAL = EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK, Remedy.BATTERY));
   private static final String LATE = "图形服务（手机 GPU）", EARLY = "内核";
 
   private static BootVerdict v(Kind k, String service) {
@@ -47,12 +49,15 @@ public class BootDoctorTest {
   }
 
   @Test public void oneAtATimeInOrder() {
-    assertEquals("GPU ACCEL SAFE", order(Kind.CRITICAL, ALL, LATE));
+    assertEquals("GPU ACCEL SAFE", order(Kind.CRITICAL, USUAL, LATE));
     assertEquals("AGAIN SAFE RAMDISK", order(Kind.CRITICAL, EnumSet.of(Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS), LATE));
     assertEquals("AGAIN RAMDISK ARGS", order(Kind.UNKNOWN, EnumSet.of(Remedy.RAMDISK, Remedy.ARGS), LATE));
-    assertEquals("碰巧失败一次不能就去掉加速", "AGAIN ACCEL SAFE", order(Kind.CRITICAL, EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK, Remedy.GPU)), LATE));
+    assertEquals("碰巧失败一次不能就去掉加速", "AGAIN ACCEL SAFE", order(Kind.CRITICAL, EnumSet.of(Remedy.ACCEL, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS), LATE));
     assertEquals("安卓的 init 都没起来", "AGAIN RAMDISK ARGS", order(Kind.NO_START, EnumSet.of(Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS), EARLY));
-    assertEquals("直通开着总是先怪它", "GPU RAMDISK ARGS", order(Kind.PANIC, ALL, EARLY));
+    assertEquals("直通开着总是先怪它", "GPU RAMDISK ARGS", order(Kind.PANIC, USUAL, EARLY));
+    assertEquals("GPU ACCEL BATTERY", order(Kind.CRITICAL, ALL, LATE));
+    assertEquals("虚拟电池：内核里就没起来的先怪它", "AGAIN BATTERY RAMDISK", order(Kind.PANIC, EnumSet.of(Remedy.BATTERY, Remedy.RAMDISK, Remedy.ARGS), EARLY));
+    assertEquals("AGAIN BATTERY SAFE", order(Kind.CRITICAL, EnumSet.of(Remedy.BATTERY, Remedy.SAFE), LATE));
     assertEquals("没有可换的：原样再开一次", "AGAIN", order(Kind.SERVICE, NONE, LATE));
   }
 

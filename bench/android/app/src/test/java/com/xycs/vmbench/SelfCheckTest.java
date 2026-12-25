@@ -38,8 +38,9 @@ public class SelfCheckTest {
     int cancelAt = -1;
     IOException clipErr, crashErr;
     String sndErr;
-    boolean muted, turned, cancelNow, asked;
+    boolean muted, phoneZero, turned, cancelNow, asked;
     int settled, rateState = SelfCheck.OK;
+    GuestDefaults.Battery phone = GuestDefaults.Battery.of(57, 100, 2, 2, 301, 3912);
 
     @Override public Object session() { return ses; }
     @Override public GuestShell guest() { return sh; }
@@ -73,6 +74,7 @@ public class SelfCheckTest {
     @Override public String soundError() { return sndErr; }
     @Override public boolean asked() { return asked; }
     @Override public boolean soundMuted() { return muted; }
+    @Override public boolean phoneVolumeZero() { return phoneZero; }
     @Override public void settle() { settled++; }
     @Override public boolean turnedBack() { return turned; }
     @Override public String cannotRotate() { return noRotate; }
@@ -84,6 +86,7 @@ public class SelfCheckTest {
       return null;
     }
 
+    @Override public GuestDefaults.Battery battery() { return phone; }
     @Override public Object[] refresh() { return new Object[] {rateState, "60 Hz 换到 120 Hz"}; }
     @Override public Tombstones.Found crashes(GuestShell.Tick tick) throws IOException {
       if (crashErr != null) throw crashErr;
@@ -116,9 +119,10 @@ public class SelfCheckTest {
     k.fake("input", "echo \"input $*\" >>" + k.calls);
     k.fake("ping", "echo 'PING a.example (1.2.3.4) 56(84) bytes of data.'");
     k.fake("nc", "cat >/dev/null; printf 'HTTP/1.1 204 No Content\\r\\n\\r\\n'");
-    k.fake("dumpsys", "case \"$1\" in power) echo '  mWakefulness=Awake';; connectivity) echo ' NetworkAgentInfo{ [ETHERNET] VALIDATED }';;\n"
+    dumps("case \"$1\" in power) echo '  mWakefulness=Awake';; connectivity) echo ' NetworkAgentInfo{ [ETHERNET] VALIDATED }';;\n"
         + "window) r=$(cat " + k.base + "/rot 2>/dev/null || echo 0); echo ' mDisplayRotation=undefined'; echo \" mDisplayRotation=ROTATION_$r mDisplayRotation=ROTATION_$r x\";; esac");
     k.fake("app_process", "[ -s \"$CLASSPATH\" ] && echo \"app_process $*\" >>" + k.calls);
+    k.put("battery", dumpsys(true, 57, false, true));
     image(4, 6, true);
     k.fake("pm", "echo \"pm $*\" >>" + k.calls + "\ncase $1 in install-create) echo 'Success: created install session [12345]';; install-abandon) [ $2 = 12345 ];; list) echo package:a; echo package:b;; esac");
     tombs = new File(k.base, "tombstones");
@@ -172,6 +176,36 @@ public class SelfCheckTest {
     for (SelfCheck.Item x : r.items) if (x != i) assertEquals(x.id + "：" + x.detail, best(x), x.state);
   }
 
+  /** 假的 dumpsys：电量那份在 battery 文件里，别的由 body 说 */
+  private void dumps(String body) throws IOException {
+    k.fake("dumpsys", "[ \"$1\" = battery ] && exec cat " + k.base + "/battery\n" + body);
+  }
+
+  /** 安卓 14 的 dumpsys battery；老版本没有 Dock 那行 */
+  private static String dumpsys(boolean present, int level, boolean ac, boolean usb) {
+    return "Current Battery Service state:\n  AC powered: " + ac + "\n  USB powered: " + usb + "\n  Wireless powered: false\n  Dock powered: false\n  Max charging current: 0\n"
+        + "  Charge counter: 0\n  status: 2\n  health: 2\n  present: " + present + "\n  level: " + level + "\n  scale: 100\n  voltage: 3912\n  temperature: 301\n  technology: Li-ion\n";
+  }
+
+  @Test public void batteryIsComparedWithThePhone() throws Exception {
+    only(sc.run("127"), "battery", SelfCheck.OK, "虚拟机 57%、插着电，手机 57%、插着电，用命令告诉安卓的");
+    k.put("vmbatt", "57,2,2,301,3912,2850000\n");
+    SelfCheck c = check();
+    c.battery = k.base + "/vmbatt";
+    k.put("battery", dumpsys(true, 58, true, false));
+    only(c.run("127"), "battery", SelfCheck.OK, "虚拟机 58%、插着电，手机 57%、插着电，虚拟电池给的");
+    k.put("battery", dumpsys(true, 90, false, true));
+    only(check().run("127"), "battery", SelfCheck.WARN, "虚拟机 90%");
+    k.put("battery", dumpsys(true, 57, false, false));
+    only(check().run("127"), "battery", SelfCheck.WARN, "没插电，手机 57%、插着电");
+    k.put("battery", dumpsys(false, 0, false, false));
+    only(check().run("127"), "battery", SelfCheck.WARN, "当作没有电池");
+    k.put("battery", "Can't find service: battery\n");
+    only(check().run("127"), "battery", SelfCheck.FAIL, "没有报电量");
+    h.phone = null;
+    only(check().run("127"), "battery", SelfCheck.SKIP, "关着");
+  }
+
   @Test public void refreshRateSaysWhatTheEngineSays() {
     h.rateState = SelfCheck.WARN;
     only(sc.run("127"), "refresh", SelfCheck.WARN, "60 Hz 换到 120 Hz");
@@ -182,8 +216,8 @@ public class SelfCheckTest {
     k.guest("mkdir -p '" + dl + "'; cd '" + dl + "'; echo x >'自检 ~vmcheck.bin'; echo x >'自检 ~vmcheck (2).bin'");  // 上次测到一半断了留下的
     SelfCheck.Report r = sc.run("127");
     for (SelfCheck.Item i : r.items) assertEquals(i.id + "：" + i.detail, best(i), i.state);
-    assertEquals(13, r.items.size());
-    assertEquals("通过 12 项，留意 1 项", r.summary());
+    assertEquals(14, r.items.size());
+    assertEquals("通过 13 项，留意 1 项", r.summary());
     assertTrue(item(r, "keys").detail, item(r, "keys").detail.contains("42 帧"));
     assertTrue(item(r, "install").detail, item(r, "install").detail.contains("2 个应用"));
     assertTrue(k.calls(), k.calls().contains("pm install-abandon 12345"));
@@ -235,7 +269,7 @@ public class SelfCheckTest {
   @Test public void blackScreenFailsButASleepingOneOnlyWarns() throws Exception {
     image(4, 6, false);
     only(sc.run("127"), "screen", SelfCheck.FAIL, "黑屏");
-    k.fake("dumpsys", "case \"$1\" in power) echo mWakefulness=Asleep;; connectivity) echo 'NetworkAgentInfo{ VALIDATED';; window) echo mDisplayRotation=ROTATION_$(cat " + k.base + "/rot);; esac");
+    dumps("case \"$1\" in power) echo mWakefulness=Asleep;; connectivity) echo 'NetworkAgentInfo{ VALIDATED';; window) echo mDisplayRotation=ROTATION_$(cat " + k.base + "/rot);; esac");
     only(check().run("127"), "screen", SelfCheck.WARN, "关着");
   }
 
@@ -268,6 +302,9 @@ public class SelfCheckTest {
     only(check().run("127"), "sound", SelfCheck.FAIL, "播放器开不了");
     h.sndErr = null;
     h.muted = false;
+    h.phoneZero = true;
+    only(check().run("127"), "sound", SelfCheck.WARN, "手机的媒体音量是 0");
+    h.phoneZero = false;
     h.snd = null;
     only(check().run("127"), "sound", SelfCheck.SKIP, "没有声卡");
   }
@@ -276,12 +313,12 @@ public class SelfCheckTest {
     k.fake("nc", "exit 1");
     String dumpsys = "case \"$1\" in power) echo mWakefulness=Awake;; connectivity) echo '%s';; window) echo mDisplayRotation=ROTATION_$(cat " + k.base + "/rot);; esac";
     only(sc.run("127"), "net", SelfCheck.OK, "不过自检自己没连上");
-    k.fake("dumpsys", String.format(dumpsys, " NetworkAgentInfo{ Capabilities: INTERNET&TRUSTED }"));
+    dumps(String.format(dumpsys, " NetworkAgentInfo{ Capabilities: INTERNET&TRUSTED }"));
     only(check().run("127"), "net", SelfCheck.FAIL, "连不上外网（b.example 没有答复）");
     k.fake("nc", "case \"$*\" in *443) exit 0;; esac; echo 'nc: connect: Connection refused' >&2; exit 1");
     only(check().run("127"), "net", SelfCheck.WARN, "443 端口连得上，检测用的 80 端口不行（b.example nc: connect: Connection refused）");
     k.fake("nc", "cat >/dev/null; printf 'HTTP/1.1 204 No Content\\r\\n\\r\\n'");
-    k.fake("dumpsys", String.format(dumpsys, " NetworkAgentInfo{ Score(Policies : EVER_VALIDATED&ACCEPT_UNVALIDATED) Capabilities: INTERNET&TRUSTED }"));
+    dumps(String.format(dumpsys, " NetworkAgentInfo{ Score(Policies : EVER_VALIDATED&ACCEPT_UNVALIDATED) Capabilities: INTERNET&TRUSTED }"));
     only(check().run("127"), "net", SelfCheck.WARN, "安卓还没确认能上网");
     assertFalse(item(check().run("127"), "net").detail.contains("登录"));
     k.fake("nc", "exit 1");
@@ -289,9 +326,9 @@ public class SelfCheckTest {
     only(check().run("127"), "net", SelfCheck.FAIL, "域名解析不了；手机：[a.example, b.example]");
     k.fake("nc", "cat >/dev/null; printf 'HTTP/1.1 204 No Content\\r\\n\\r\\n'");
     k.fake("ping", "case \"$*\" in *b.example) echo 'PING b.example (1.2.3.4) 56(84) bytes of data.';; *) exit 1;; esac");
-    k.fake("dumpsys", String.format(dumpsys, " NetworkAgentInfo{ Score(Policies : EVER_VALIDATED&IS_VALIDATED) }"));
+    dumps(String.format(dumpsys, " NetworkAgentInfo{ Score(Policies : EVER_VALIDATED&IS_VALIDATED) }"));
     only(check().run("127"), "net", SelfCheck.OK, "安卓确认能上网，自检也连得上外网；这几个域名解析不了：a.example");
-    k.fake("dumpsys", String.format(dumpsys, " NetworkAgentInfo{ Capabilities: INTERNET&TRUSTED }"));
+    dumps(String.format(dumpsys, " NetworkAgentInfo{ Capabilities: INTERNET&TRUSTED }"));
     k.fake("ping", "echo 'PING x (1.2.3.4) 56(84) bytes of data.'");
     k.fake("nc", "cat >/dev/null; case \"$*\" in *a.example*) echo 'HTTP/1.1 302 Found';; *) echo 'HTTP/1.1 204 No Content';; esac");
     assertFalse("第一个要登录就换下一个", item(check().run("127"), "net").detail.contains("登录"));
@@ -306,12 +343,12 @@ public class SelfCheckTest {
     only(sc.run("127"), "rotate", SelfCheck.FAIL, "不认转屏命令");
     assertEquals("port", h.did.get(h.did.size() - 1));
     h.rotateWhy = null;
-    k.fake("dumpsys", "case \"$1\" in power) echo mWakefulness=Awake;; connectivity) echo 'NetworkAgentInfo{ VALIDATED';; window) echo mDisplayRotation=ROTATION_0;; esac");
+    dumps("case \"$1\" in power) echo mWakefulness=Awake;; connectivity) echo 'NetworkAgentInfo{ VALIDATED';; window) echo mDisplayRotation=ROTATION_0;; esac");
     only(check().run("127"), "rotate", SelfCheck.FAIL, "方向却不对");
     h.turned = true;
     only(check().run("127"), "rotate", SelfCheck.WARN, "又被转回来");
     h.turned = false;
-    k.fake("dumpsys", "case \"$1\" in power) echo mWakefulness=Awake;; connectivity) echo 'NetworkAgentInfo{ VALIDATED';; window) echo mDisplayRotation=ROTATION_90;; esac");
+    dumps("case \"$1\" in power) echo mWakefulness=Awake;; connectivity) echo 'NetworkAgentInfo{ VALIDATED';; window) echo mDisplayRotation=ROTATION_90;; esac");
     h.did.clear();
     only(check().run("127"), "rotate", SelfCheck.SKIP, "现在就是横的");
     assertEquals("前台应用要横屏时不去动它", java.util.Arrays.asList("back"), h.did);
@@ -323,7 +360,7 @@ public class SelfCheckTest {
 
   /** 老安卓的窗口信息里没有方向，从屏幕信息里认 */
   @Test public void rotationOnOlderSystems() throws Exception {
-    k.fake("dumpsys", "case \"$1\" in power) echo mWakefulness=Awake;; connectivity) echo 'NetworkAgentInfo{ VALIDATED';; window) echo mCurrentRotation;;\n"
+    dumps("case \"$1\" in power) echo mWakefulness=Awake;; connectivity) echo 'NetworkAgentInfo{ VALIDATED';; window) echo mCurrentRotation;;\n"
         + "display) echo \"    mBaseDisplayInfo=DisplayInfo{x, rotation 3, density 420}\"; echo \"    mOverrideDisplayInfo=DisplayInfo{x, displayId 0, real 1080 x 2400, "
         + "rotation $(($(cat " + k.base + "/rot 2>/dev/null || echo 0) / 90)), density 420 (420.0 x 420.0) dpi}\";; esac");
     only(sc.run("127"), "rotate", SelfCheck.OK, "转成横屏（90°）又转回来了");
@@ -364,7 +401,7 @@ public class SelfCheckTest {
     assertTrue(h.did.isEmpty());
     assertTrue(r.partial);
     assertEquals("测出来的留着", 3, r.count(SelfCheck.OK));
-    assertEquals(10, r.count(SelfCheck.SKIP));
+    assertEquals(11, r.count(SelfCheck.SKIP));
     assertTrue(r.summary(), r.summary().contains("没做完"));
     File f = new File(k.base, "r.txt");
     r.save(f);

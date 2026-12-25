@@ -12,6 +12,12 @@ import java.util.regex.Pattern;
 final class GuestDefaults {
   /** 设置项：新系统跟随手机的语言和时区 / 电量跟随手机（都默认开） */
   static final String PREF_LOCALE = "followLocale", PREF_BATTERY = "followBattery";
+  /**
+   * 「虚拟电池」（开发者选项，默认关）：电量改由内核里的一块电池给（补丁 0125），不用 cmd battery。没在手机上跑过，
+   * 而现在的办法已经能显示电量，所以先不默认开；真机试过再改 {@link #BATTERY_DEV_DEF}。只在「电量跟随手机」开着时有用。
+   */
+  static final String PREF_BATTERY_DEV = "vmBattery";
+  static final boolean BATTERY_DEV_DEF = false;
 
   private GuestDefaults() {}
 
@@ -105,14 +111,35 @@ final class GuestDefaults {
 
   // ---- 电量 ----
 
+  /** 有虚拟电池时（内核命令行有这个参数）手机的数写进这个文件；写 none = 没有电池。文件名、格式见补丁 0125 */
+  static final String BATTERY_ARG = "vmbatt", BATTERY_FILE = "/sys/devices/platform/9020000.goldfish_battery/vmbatt";
+
+  /** 这次开机的电量由谁给：用命令告诉安卓；写进虚拟电池；用户自己在附加内核参数里写了 vmbatt=，就一直是他写的，不去改 */
+  enum BatteryBy { COMMAND, DEVICE, TYPED }
+
+  /** cmd = 最后的命令行，typed = 附加内核参数。vmbatt=0、off 是不要虚拟电池，照旧用命令 */
+  static BatteryBy batteryBy(List<String> cmd, List<String> typed) {
+    for (String a : typed) if (a.startsWith(BATTERY_ARG + "=") && !a.equals(BATTERY_ARG + "=0") && !a.equals(BATTERY_ARG + "=off")) return BatteryBy.TYPED;
+    return RunMode.hasKey(typed, BATTERY_ARG) || !RunMode.hasKey(cmd, BATTERY_ARG) ? BatteryBy.COMMAND : BatteryBy.DEVICE;
+  }
+
+  /** 有虚拟电池就写它，没有才用命令：两样不能一起用，cmd battery set 过以后安卓就不看电池了 */
+  private static String battery(String line, String cmd) {
+    return "if [ -e " + BATTERY_FILE + " ]; then echo " + line + " >" + BATTERY_FILE + "; else " + cmd + "; fi";
+  }
+
   /** 关掉「电量跟随手机」时：恢复成虚拟机自己读到的（没有电池） */
-  static final String BATTERY_RESET = "cmd battery reset";
+  static final String BATTERY_RESET = battery("none", "cmd battery reset");
 
   /** 手机电池的一次读数（已经整理成虚拟机能收的样子） */
   static final class Battery {
     final int level, status, plugged, temp;
+    /** 毫伏、微安时；手机没报是 0，虚拟电池自己按电量估一个 */
+    final int mv, uah;
 
-    private Battery(int level, int status, int plugged, int temp) {
+    private Battery(int level, int status, int plugged, int temp, int mv, int uah) {
+      this.mv = mv;
+      this.uah = uah;
       this.level = level;
       this.status = status;
       this.plugged = plugged;
@@ -120,14 +147,24 @@ final class GuestDefaults {
     }
 
     /** 参数是 ACTION_BATTERY_CHANGED 里的原始值；手机没报电量返回 null */
-    static Battery of(int level, int scale, int status, int plugged, int temp) {
+    static Battery of(int level, int scale, int status, int plugged, int temp, int mv) {
       if (level < 0 || scale <= 0) return null;
       // 夹到 1–100：安卓看到「有电池、没充电、0%」会自己关机
       int pct = Math.max(1, Math.min(100, (int) Math.round(level * 100.0 / scale)));
       // 2 充电 3 放电 4 没在充 5 充满；别的（未知）按插没插电算
       int st = status >= 2 && status <= 5 ? status : plugged != 0 ? 2 : 3;
       // 单位 0.1 度。虚拟机里电池超过 68 度安卓会关机，传感器偶尔报的离谱值别带进去
-      return new Battery(pct, st, plugged, Math.max(-200, Math.min(600, temp)));
+      return new Battery(pct, st, plugged, Math.max(-200, Math.min(600, temp)), Math.max(0, mv), 0);
+    }
+
+    /** 带上剩余容量（{@link PhoneSync#charge}）：不在广播里，要另外问手机，所以只在有虚拟电池时问 */
+    Battery withCharge(int uah) {
+      return new Battery(level, status, plugged, temp, mv, Math.max(0, uah));
+    }
+
+    /** 内核参数 vmbatt= 的值，也是写进 {@link #BATTERY_FILE} 的一行 */
+    String line() {
+      return level + "," + status + "," + plugged + "," + temp + "," + mv + "," + uah;
     }
 
     /** 值得再告诉虚拟机一次的变化（温度一直在跳，不算） */
@@ -135,8 +172,12 @@ final class GuestDefaults {
       return o != null && level == o.level && status == o.status && plugged == o.plugged;
     }
 
-    /** present 放最后：先说有电池、电量还是 0 的那一瞬间，安卓会关机 */
     String script() {
+      return battery(line(), command());
+    }
+
+    /** present 放最后：先说有电池、电量还是 0 的那一瞬间，安卓会关机 */
+    private String command() {
       return set("level", level) + " && " + set("status", status)
           + " && " + set("ac", (plugged & ~6) != 0 ? 1 : 0)  // 1 充电器，8 底座：虚拟机里都算充电器
           + " && " + set("usb", (plugged & 2) != 0 ? 1 : 0)
@@ -169,11 +210,6 @@ final class GuestDefaults {
       at = nowMs;
       fails = ok ? 0 : fails + 1;
       if (ok) last = b;
-    }
-
-    /** 虚拟机里现在是不是我们送过去的数 */
-    boolean sent() {
-      return last != null;
     }
   }
 }

@@ -73,7 +73,12 @@ final class CohostGuard {
   }
 
   static String killedText(String names) {
-    return "上次带着同址加速开机，还没开完 App 就没了（被系统杀掉，或者手机重启了）。为了稳妥，加速已经全部关掉（" + names + "）";
+    return killedText(names, null);
+  }
+
+  /** x 是系统的退出记录；没有就两种可能都说 */
+  static String killedText(String names, AppExit x) {
+    return "上次带着同址加速开机，还没开完 App 就没了（" + (x == null || x.raw == null ? "被系统杀掉，或者手机重启了" : x.words) + "）。为了稳妥，加速已经全部关掉（" + names + "）";
   }
 
   static String join(List<String> l) {

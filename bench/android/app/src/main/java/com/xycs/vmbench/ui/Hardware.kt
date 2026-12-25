@@ -15,6 +15,9 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,9 +64,13 @@ fun HardwareCard(
   val cpuList = CPU_CHOICES.filter { it <= maxC }.ifEmpty { listOf(maxC) }
   val total = store.totalRamMb()
   val maxMem = maxOf(3072L, (total - 3072) / 512 * 512).toInt()
-  val mem = (if (memMb > 0) memMb else VmStore.autoMemMb(total).toInt()).coerceIn(2048, maxMem)
+  val mem = (if (memMb > 0) memMb else VmStore.autoMemMb(total).toInt()).coerceIn(VmStore.MIN_MEM_MB, maxMem)
   val heavy = mem > total * 0.45
-  val amber = if (maxMem > 2048) ((total * 0.45 - 2048) / (maxMem - 2048)).toFloat().coerceIn(0f, 1f) else -1f
+  // 有虚拟机开着（不一定是这一台）：手机可用的内存被它占了一大块，换开这一台前它要先关，不拿来比
+  val idle by remember { derivedStateOf { AppState.tick; !engine.running() && !engine.busy } }
+  val avail = remember(idle) { if (idle) store.availRamMb() else 0L }
+  val memWarn = MemGive.warn(mem.toLong(), total, avail, memMb == 0)
+  val amber = if (maxMem > VmStore.MIN_MEM_MB) ((total * 0.45 - VmStore.MIN_MEM_MB) / (maxMem - VmStore.MIN_MEM_MB)).toFloat().coerceIn(0f, 1f) else -1f
   val follow = VmStore.isFollow(res)
   val r = VmStore.sizeOf(res)
   val host = VmStore.hostInfo()
@@ -92,8 +99,8 @@ fun HardwareCard(
       T(VmStore.memText(mem.toLong()), 15, if (heavy) p.warn else p.accentText, FontWeight.Medium, mono = true)
     }
     Spacer(Modifier.height(4.dp))
-    MemorySlider(mem, 2048, maxMem, 512, amber, enabled, onMem)
-    if (heavy) Callout("超过手机内存的 45%：手机内存紧时系统可能把整个 App 杀掉", Tone.Warn, Ic.AlertTriangle, CalloutStyle.Strip)
+    MemorySlider(mem, VmStore.MIN_MEM_MB, maxMem, 512, amber, enabled, onMem)
+    if (memWarn != null) Callout(memWarn, Tone.Warn, Ic.AlertTriangle, CalloutStyle.Strip)
     else T("手机共 ${VmStore.memText(total / 512 * 512)}，用到才真正占用", 12, p.text3)
     Spacer(Modifier.height(22.dp))
     T("屏幕", 15, p.text, FontWeight.SemiBold)

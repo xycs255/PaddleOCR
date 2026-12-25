@@ -17,7 +17,8 @@ import org.junit.Test;
 
 /** 到桌面之前反复崩溃：几次算、算谁的、崩在哪儿、接着怎么办。行的写法：安卓 17 写 SIGKILL，14 写 signal 9 */
 public class CrashLoopTest {
-  private static final Set<Remedy> ALL = EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK));
+  /** 虚拟电池默认不开，不在里面 */
+  private static final Set<Remedy> ALL = EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK, Remedy.BATTERY));
   private static final String AT = "开机动画";
   private int pid = 500;
 
@@ -300,6 +301,88 @@ public class CrashLoopTest {
     assertEquals("[ACCEL, SAFE]", ways(new BootDoctor(null), ALL));
     assertEquals("[SAFE]", ways(new BootDoctor(null), EnumSet.of(Remedy.GPU, Remedy.SAFE)));
     assertEquals("[AGAIN]", ways(new BootDoctor(null), EnumSet.of(Remedy.RAMDISK)));
+  }
+
+  // ---- 带着虚拟电池：系统自己的毛病也要不带它试一次 ----
+
+  private static Set<Remedy> with(Set<Remedy> s) {
+    Set<Remedy> r = EnumSet.of(Remedy.BATTERY);
+    r.addAll(s);
+    return r;
+  }
+
+  /** 四种样子的系统毛病：反复退出、只崩一次就停了、init 说是 critical、Java 异常 */
+  private BootVerdict fault(int kind) throws IOException {
+    BootVerdict v = kind == 0 || kind == 3 ? loop(4) : new BootVerdict();
+    if (kind == 2) v.line("init: critical process 'zygote' exited 4 times before boot completed", 60);
+    return ended(v, kind == 3 ? Tombstones.parse(java(4, "java.lang.IllegalStateException: bad battery")) : found(4, "system_server", SYS), kind == 1 ? 1 : 99);
+  }
+
+  @Test public void aSystemFaultAlsoTriesWithoutTheBattery() throws IOException {
+    for (int kind = 0; kind < 4; kind++) for (Set<Remedy> on : java.util.Arrays.asList(EnumSet.of(Remedy.BATTERY), with(ALL))) {
+      BootDoctor d = new BootDoctor(null);
+      BootDoctor.Plan p = d.next(fault(kind), false, true, on, AT);
+      assertTrue(p.text, p.again && p.remedy == Remedy.AGAIN && d.off.isEmpty());
+      p = d.next(fault(kind), false, true, on, AT);
+      assertTrue(p.text, p.again && p.remedy == Remedy.BATTERY && p.text.endsWith("这就再开一次：不带虚拟电池"));
+      assertEquals("只去掉它", EnumSet.of(Remedy.BATTERY), d.off);
+      Set<Remedy> rest = EnumSet.copyOf(on);
+      rest.remove(Remedy.BATTERY);
+      p = d.next(fault(kind), false, true, rest, AT);
+      assertFalse(p.again);
+      assertEquals(null, p.remedy);
+      assertTrue(p.text, p.text.endsWith("试过不带虚拟电池、原样再开，还是不行。看起来和图形没有关系，换开机方式多半没有用。请复制诊断摘要发给开发者"));
+    }
+  }
+
+  /** 还开着时就说得出下次怎么开；用户停掉以后，下次不带它 */
+  @Test public void aStoppedLoopLeavesTheBatteryOut() throws IOException {
+    for (int kind = 0; kind < 4; kind += 3) {
+      BootVerdict v = fault(kind);
+      v.ours = true;
+      BootDoctor d = new BootDoctor(null);
+      String t = d.loopText(v, with(ALL));
+      assertTrue(t, t.contains("看起来和图形没有关系，可能和虚拟电池有关。关掉再开机时会先用：不带虚拟电池。") && !t.contains("快速模式") && !t.contains("多半没有用"));
+      assertTrue("只是说说", d.off.isEmpty() && d.tried.isEmpty());
+      assertEquals(Remedy.BATTERY, d.stalled(v, with(ALL), AT));
+      assertEquals(EnumSet.of(Remedy.BATTERY), d.off);
+      // 下次照这样开，还是不行：没有别的了
+      BootDoctor n = new BootDoctor(new BootDoctor.Memory("k", BootDoctor.Memory.NEXT, d, "", null, 0));
+      assertEquals(EnumSet.of(Remedy.BATTERY), n.off);
+      assertTrue(n.loopText(v, ALL).contains("换开机方式多半没有用"));
+      assertEquals(null, n.stalled(v, ALL, AT));
+    }
+  }
+
+  /** 访问内存出的错：先是同址加速、快速模式，最后是它；那两样都没开的，原样再开一次以后就是它 */
+  @Test public void memoryFaultsEndWithTheBattery() throws IOException {
+    assertEquals("[ACCEL, SAFE, BATTERY]", ways(new BootDoctor(null), with(ALL)));
+    assertEquals("[SAFE, BATTERY]", ways(new BootDoctor(null), with(EnumSet.of(Remedy.GPU, Remedy.SAFE))));
+    assertEquals("[AGAIN, BATTERY]", ways(new BootDoctor(null), EnumSet.of(Remedy.BATTERY)));
+    BootVerdict v = loop(4);
+    v.crashes(memory());
+    v.ours = true;
+    BootDoctor d = new BootDoctor(null);
+    d.tried.addAll(EnumSet.of(Remedy.ACCEL, Remedy.SAFE));
+    assertEquals(Remedy.BATTERY, d.stalled(v, with(ALL), AT));
+    assertEquals(Remedy.BATTERY, new BootDoctor(null).stalled(v, EnumSet.of(Remedy.BATTERY), AT));
+  }
+
+  /** 次数用完了还没轮到它：说清楚下次接着试它，下次真的是它 */
+  @Test public void theBatteryIsNotForgottenWhenTheTriesRunOut() throws IOException {
+    BootDoctor d = new BootDoctor(null);
+    for (int i = 0; i < 3; i++) assertTrue(d.next(ended(loop(5), null, 99), false, true, with(ALL), AT).again);
+    d.tried.remove(Remedy.BATTERY);  // 前三次试的是别的
+    d.off.remove(Remedy.BATTERY);
+    BootDoctor.Plan p = d.next(fault(0), false, true, with(ALL), AT);
+    assertTrue(p.text, !p.again && p.remedy == Remedy.BATTERY && p.text.contains("可能和虚拟电池有关。再点开机先按平时的方式开一次，还不行就接着试：不带虚拟电池。"));
+    BootDoctor n = new BootDoctor(new BootDoctor.Memory("k", BootDoctor.Memory.MORE, d, "", null, 0));
+    assertEquals(Remedy.AGAIN, n.next(fault(0), false, true, with(ALL), AT).remedy);
+    assertEquals(Remedy.BATTERY, n.next(fault(0), false, true, with(ALL), AT).remedy);
+    // 上次已经不带它试过的，不再试
+    d.tried.add(Remedy.BATTERY);
+    n = new BootDoctor(new BootDoctor.Memory("k", BootDoctor.Memory.MORE, d, "", null, 0));
+    assertEquals(null, n.stalled(ended(loop(4), found(4, "system_server", SYS), 99), with(ALL), AT));
   }
 
   private BootVerdict once(String process, String... own) throws IOException {
