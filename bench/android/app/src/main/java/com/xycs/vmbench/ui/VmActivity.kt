@@ -178,6 +178,13 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
   override fun onChange() {
     AppState.refresh()
     applyKeepOn()
+    askCameraIfNeeded()
+  }
+
+  /** 虚拟机里开了相机、选的是真实，可是手机的权限没了：再问一次，每次开机只问一次。在后台时不弹，回来再问 */
+  private fun askCameraIfNeeded() {
+    val c = engine.current ?: return
+    if (front && cameraCb == null && engine.isRunning(c) && engine.cam.takeAsk()) askCameraAgain(c)
   }
 
   /** 虚拟机开着（且设置里没关）就保持亮屏；GPU 探路在跑时也保持（G0B 要一两分钟，中途灭屏会让后面的全屏出图环路拿不到 Surface）。
@@ -209,6 +216,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     applyKeepOn()
     VmService.update(this)  // 在后台没能起来的前台服务，回来时补上
     VmSound.onForeground()
+    askCameraIfNeeded()
     pendingRelaunch?.let {
       pendingRelaunch = null
       relaunch(it)

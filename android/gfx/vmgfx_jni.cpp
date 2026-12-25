@@ -65,6 +65,11 @@ extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_nativeCamFrame(
     return vmgfx_cam_frame(id, (uint64_t)offset, w, h, rgba, &pic);
 }
 
+extern "C" JNIEXPORT jstring JNICALL Java_com_xycs_vmbench_VmGfx_nativeCamStats(JNIEnv* env, jclass) {
+    char buf[512];  // 最长约 230 字节（六个数各 20 位）
+    return env->NewStringUTF(vmgfx_cam_stats(buf, sizeof(buf)) < 0 ? "" : buf);
+}
+
 extern "C" JNIEXPORT void JNICALL Java_com_xycs_vmbench_VmGfx_stop(JNIEnv*, jclass) { vmgfx_stop(); }
 
 extern "C" JNIEXPORT void JNICALL Java_com_xycs_vmbench_VmGfx_logFile(JNIEnv* env, jclass, jstring path) {

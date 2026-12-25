@@ -38,12 +38,17 @@ int vmgfx_dev_send(int id, const char* data, int len);
 // 不答它就一直等着；一秒内答不上，它会当成出错自己退出。
 // 「frame dim=宽x高 pix=格式 offset=位置 …」要先用这个把画面写进虚拟机的那块内存（内核的 GFPIPE_BLOCK），再答 ok。
 // pic 是 YUV 4:2:0 的画面（uv_step：1 = U、V 各一个平面，2 = 交错），顺时针转 rotate 度以后放进去：fit = 1 整张看得见、四周留黑，
-// 0 铺满、裁掉多的。pic 为 NULL = 黑的。没写成返回 -1
+// 0 铺满、裁掉多的。pic 为 NULL = 黑的。没写成返回 -1。渲染器另外留一份（到驱动说下一句话为止）：
+// 驱动放开这块缓冲时只告诉渲染器一个地址，画面要从这一份里取
 struct vmgfx_picture {
     const unsigned char *y, *u, *v;
     int w, h, y_stride, uv_stride, uv_step, rotate, fit;
 };
 int vmgfx_cam_frame(int id, unsigned long long offset, int w, int h, int rgba, const struct vmgfx_picture* pic);
+// 一行文字（UTF-8，不带换行）：「缓冲更新 N 次：有内容 N，没有内容 N，大小不对 N；送进虚拟机 N 帧 N MB」。
+// 缓冲更新 = 虚拟机的 CPU 画完一块图形缓冲、要这边显示的次数；这边只有相机的画面，别的都算「没有内容」。
+// 从最近一台虚拟机连上起累计，取了不清零。返回写入长度，放不下返回 -1
+int vmgfx_cam_stats(char* out, int size);
 // 往虚拟机的触摸屏（内核 vmgfx-touch 设备）送 count 个输入事件，每个 8 字节：
 // u16 type, u16 code, s32 value（和 struct input_event 后半截一样，小端）。坐标范围 0..32767。
 // 虚拟机没连上时返回 -1。

@@ -48,6 +48,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "gfxstream/host/dma_device.h"
 #include "gfxstream/host/features.h"
 #include "vmgfx_opnames.h"
 #include "render-utils/RenderChannel.h"
@@ -68,6 +69,7 @@ namespace gfxstream {
 namespace host {
 bool vmgfxSetRecordWindow(void* window, int width, int height);  // gfxstream-android.patch 加在 frame_buffer.cpp 里
 bool vmgfxSetDisplayModes(int w, int h, const int* fps, int count);     // 同上
+uint32_t vmgfxNewestHandle();                                           // 同上
 }
 }  // namespace gfxstream
 
@@ -682,6 +684,146 @@ std::atomic<int> gDevMask{0};
 std::atomic<vmgfx_dev_fn> gDevFn{nullptr};
 constexpr size_t kDevBacklog = 16 * 1024;  // 客户机不收就丢新的：传感器数据过时了没有用
 
+// ---- 相机的画面除了写进虚拟机，这边也留一份 ----
+// 客户机的 CPU 画完一块图形缓冲，gralloc 只发来一个地址（rcUpdateColorBufferDMA：(1<<40)+块的位置），渲染器要自己去取内容。
+// 虚拟机的内存这边看不到，别的缓冲取不到；相机的画面是这边写进去的，留着的这份正好给它。规矩：
+//   一张只用一次；驱动问下一句话（它是一问一答、放开缓冲也要等回话，那时上一张要么用了，要么是 CPU 自己读的、不会来取）、
+//   关掉相机、虚拟机断开、两秒没人要，都会丢掉。所以每个相机最多留一张。
+//   缓冲要是驱动问这张之前就有的：同一个位置后来给了别的 App 的缓冲，绝不能显示出旧的相机画面。
+struct CamKept {
+    uint64_t at = 0;
+    int cam = 0, w = 0, h = 0;
+    bool rgba = false;
+    uint32_t newest = 0;  // 驱动问这张时，最后一个 ColorBuffer 的编号
+    std::vector<uint8_t> px;
+};
+using CamKeptPtr = std::shared_ptr<CamKept>;
+constexpr uint64_t kCamBase = 1ull << 40;        // 内核 goldfish_pipe_kern.c 的 GF_AS_PHYS_BASE
+constexpr uint64_t kCamIdleNs = 2000000000ull;
+constexpr size_t kCamSpare = 2;
+std::mutex gCamLock;  // 最里层的锁，只在换指针时拿一下，不拿着它复制
+std::vector<CamKeptPtr> gCamKept, gCamSpare;     // 留着的；用完的内存（下一张接着用，不用每帧要 5 MB 再还）
+uint64_t gCamTouch = 0;                          // 最近一次用到它们的时刻
+bool gCamIdling = false;                         // 有线程在等它们闲下来
+std::atomic<int> gCamCount{0};                   // gCamKept 有几张：没有相机时（几乎总是）不用拿锁
+thread_local CamKeptPtr tCam;                    // 渲染线程正在用的（从 camDmaGet 到 camDmaDone）
+thread_local uint64_t tCamAt;
+struct CamStats {
+    std::atomic<uint64_t> has{0}, none{0}, wrong{0}, frames{0}, bytes{0};
+};
+CamStats gCamStats;  // 这台虚拟机连上以后的
+
+// 用完的收着，下一张接着用。有渲染线程还在读的不能收（那边用完时 camDmaDone 会收）。拿着 gCamLock 调
+bool camSpare(CamKeptPtr& k) {
+    if (k.use_count() != 1 || gCamSpare.size() >= kCamSpare) return false;
+    gCamSpare.push_back(std::move(k));
+    return true;
+}
+
+// 相机关了、说了下一句话：它的那张不会再有人要。cam = 0 是全部
+void camForget(int cam, bool memory) {
+    std::vector<CamKeptPtr> gone;  // 在锁外面还内存
+    std::lock_guard<std::mutex> lock(gCamLock);
+    for (size_t i = gCamKept.size(); i--;) {
+        if (cam && gCamKept[i]->cam != cam) continue;
+        if (!camSpare(gCamKept[i])) gone.push_back(std::move(gCamKept[i]));
+        gCamKept.erase(gCamKept.begin() + i);
+    }
+    if (memory) std::move(gCamSpare.begin(), gCamSpare.end(), std::back_inserter(gone)), gCamSpare.clear();
+    gCamCount = (int)gCamKept.size();
+}
+
+// 相机开着才有的线程：两秒没有新的一张，把内存全还掉，自己也结束
+void camIdle() {
+    pthread_setname_np(pthread_self(), "vmgfx-cam");
+    std::vector<CamKeptPtr> gone, spare;
+    while (true) {
+        usleep(500000);
+        std::lock_guard<std::mutex> lock(gCamLock);
+        if (nowNs() - gCamTouch < kCamIdleNs && gCamKept.size() + gCamSpare.size()) continue;
+        gone.swap(gCamKept), spare.swap(gCamSpare);
+        gCamCount = 0;
+        gCamIdling = false;
+        return;
+    }
+}
+
+CamKeptPtr camTake() {
+    std::lock_guard<std::mutex> lock(gCamLock);
+    if (gCamSpare.empty()) return std::make_shared<CamKept>();
+    CamKeptPtr k = std::move(gCamSpare.back());
+    gCamSpare.pop_back();
+    return k;
+}
+
+void camKeep(CamKeptPtr k) {
+    std::vector<CamKeptPtr> gone;
+    std::lock_guard<std::mutex> lock(gCamLock);
+    for (size_t i = gCamKept.size(); i--;)  // 同一个位置的旧画面已经被盖掉了
+        if (gCamKept[i]->at == k->at || gCamKept[i]->cam == k->cam) {
+            gone.push_back(std::move(gCamKept[i]));
+            gCamKept.erase(gCamKept.begin() + i);
+        }
+    gCamKept.push_back(std::move(k));
+    gCamCount = (int)gCamKept.size();
+    gCamTouch = nowNs();
+    if (!gCamIdling) {
+        try {
+            std::thread(camIdle).detach();
+            gCamIdling = true;
+        } catch (...) {
+        }
+    }
+}
+
+// 下面三个由 rcUpdateColorBufferDMA 在渲染线程里按 get、fits、done 的顺序叫，中间不会提前返回。
+// rcReadColorBufferDMA 只叫 get 和 done：get 不把画面拿走，它就偷不走别人的
+void* camDmaGet(uint64_t addr) {
+    tCamAt = addr - kCamBase;
+    tCam.reset();
+    if (!gCamCount.load()) return nullptr;
+    std::lock_guard<std::mutex> lock(gCamLock);
+    for (auto& k : gCamKept)
+        if (k->at == tCamAt) return (tCam = k)->px.data();
+    return nullptr;
+}
+
+// 每 1000 次记一行：CPU 画的缓冲现在都取不到，可能很多
+bool camLogNow(std::atomic<uint64_t>& count, unsigned long long* n) { return (*n = ++count) % 1000 == 1; }
+
+bool camDmaFits(uint32_t colorBuffer, int w, int h, const gfxstream::host::VmgfxUpload& need) {
+    bool mine = false;
+    if (tCam) {
+        std::lock_guard<std::mutex> lock(gCamLock);
+        auto it = std::find(gCamKept.begin(), gCamKept.end(), tCam);
+        if (it != gCamKept.end()) {
+            gCamKept.erase(it);
+            gCamCount = (int)gCamKept.size();
+            mine = (int32_t)(colorBuffer - tCam->newest) <= 0;
+        }
+    }
+    unsigned long long n;
+    if (!mine) {
+        if (camLogNow(gCamStats.none, &n)) logf("CPU 写的缓冲没有内容可取：偏移 %llu（第 %llu 次）", (unsigned long long)tCamAt, n);
+        return false;
+    }
+    if (w != tCam->w || h != tCam->h || need.bytes != tCam->px.size() || !(tCam->rgba ? need.rgba : need.i420)) {
+        if (camLogNow(gCamStats.wrong, &n))
+            logf("相机画面的大小不对：缓冲要 %dx%d %zu 字节，有 %dx%d %zu 字节（第 %llu 次）", w, h, need.bytes, tCam->w, tCam->h, tCam->px.size(), n);
+        return false;
+    }
+    gCamStats.has++;
+    return true;
+}
+
+void camDmaDone(uint64_t) {
+    if (!tCam) return;
+    CamKeptPtr k = std::move(tCam);
+    std::lock_guard<std::mutex> lock(gCamLock);
+    if (k.use_count() > 1) k.reset();   // 在锁里放手：camSpare 看到只剩一份时，这边一定读完了
+    else if (gCamIdling) camSpare(k);   // 没有线程等着还内存就不留
+}
+
 // qemud 服务：每条消息前面是 4 位十六进制长度（客户机和主机两个方向都是）
 class QemudPipe : public Pipe {
   public:
@@ -696,6 +838,7 @@ class QemudPipe : public Pipe {
         if (!mDev) return;
         std::lock_guard<std::recursive_mutex> lock(gDevLock);
         gDevs.erase(mDev);
+        if (mCamera) camForget(mDev, true);
         tell(VMGFX_DEV_CLOSE, mService);
     }
     // App 给的一条数据。gps 是一行行的 NMEA，不带长度
@@ -723,6 +866,7 @@ class QemudPipe : public Pipe {
     }
     bool camera() const { return mCamera; }
     int conn() const { return mConn; }
+    uint32_t newest() const { return mNewest; }
 
   private:
     void tell(int what, const std::string& text) {
@@ -738,6 +882,8 @@ class QemudPipe : public Pipe {
     }
     void onMessage(const std::string& msg) {
         if (mCamera) {
+            camForget(mDev, msg.compare(0, 6, "frame ") != 0);
+            mNewest = gfxstream::host::vmgfxNewestHandle();  // 它要的那块缓冲早就有了，见 CamKept
             if (gDevFn.load() && mDev) tell(VMGFX_DEV_MSG, msg);  // App 用 vmgfx_dev_send 答
             else reply("ko:off");
         } else if (mService == "sensors") {
@@ -761,6 +907,7 @@ class QemudPipe : public Pipe {
     const bool mCamera;  // 「camera」问有哪些，「camera:name=…」是打开的一个
     const int mConn = gConnGen;
     int mDev = 0;
+    std::atomic<uint32_t> mNewest{0};
 };
 
 // 还没收到服务名的 pipe：攒到 '\0' 为止，再换成具体的实现
@@ -1005,6 +1152,8 @@ void serve(int fd) {
     std::map<uint32_t, PendingPipe> pipes;
     Vsock vsock(&conn);
     std::vector<char> buf;
+    camForget(0, true);
+    for (auto* n : {&gCamStats.has, &gCamStats.none, &gCamStats.wrong, &gCamStats.frames, &gCamStats.bytes}) *n = 0;
     gConnectMs.store(monoMs());
     logf("虚拟机已连接（serve 线程 tid %ld）", (long)syscall(SYS_gettid));
     while (true) {
@@ -1075,6 +1224,7 @@ void serve(int fd) {
     for (auto& [id, p] : pipes)
         if (p.impl) p.impl->onGuestClose();
     pipes.clear();
+    camForget(0, true);  // 相机的连接断开时已经各自丢掉了，这里是保险
 }
 
 bool initRenderer(int width, int height) {
@@ -1134,6 +1284,8 @@ bool initRenderer(int width, int height) {
     g->lib->setGuestAndroidApiLevel(34);
     g->lib->setSyncDevice(syncCreateTimeline, syncCreateFence, syncTimelineInc, syncDestroyTimeline,
                           syncRegisterTriggerWait, syncDeviceExists);
+    g->lib->setDmaOps({camDmaGet, camDmaDone});
+    gfxstream::host::g_vmgfx_dma_fits = camDmaFits;
 #ifdef __ANDROID__
     const bool useSubWindow = true;  // 画到 App 的 SurfaceView 上
 #else
@@ -1329,11 +1481,13 @@ extern "C" int vmgfx_dev_send(int id, const char* data, int len) {
 extern "C" int vmgfx_cam_frame(int id, unsigned long long offset, int w, int h, int rgba, const struct vmgfx_picture* pic) {
     if (w < 16 || h < 16 || w > 4096 || h > 4096 || (w & 1) || (h & 1)) return -1;
     int gen;
+    uint32_t newest;
     {
         std::lock_guard<std::recursive_mutex> lock(gDevLock);
         auto it = gDevs.find(id);
         if (it == gDevs.end() || !it->second->camera()) return -1;
         gen = it->second->conn();
+        newest = it->second->newest();
     }
     CamSource s{};
     if (pic) {
@@ -1341,17 +1495,36 @@ extern "C" int vmgfx_cam_frame(int id, unsigned long long offset, int w, int h, 
         if (!s.y || !s.u || !s.v || s.w < 2 || s.h < 2 || s.rotate % 90) return -1;
     }
     uint64_t at = offset;
+    CamKeptPtr keep = camTake();
+    keep->at = offset, keep->cam = id, keep->w = w, keep->h = h, keep->rgba = rgba != 0, keep->newest = newest;
+    keep->px.resize(rgba ? (size_t)w * h * 4 : (size_t)w * h * 3 / 2);
     std::vector<uint8_t> msg;
     // 每一小块单独拿一次锁：画面指令的回话、栅栏、触摸能插在中间。不拿 gDevLock，不然收数据的线程会等这一整张
     const bool ok = camConvert(pic ? &s : nullptr, w, h, rgba != 0, [&](const uint8_t* p, size_t n) {
         msg.resize(8 + n);
         memcpy(msg.data(), &at, 8);
         memcpy(msg.data() + 8, p, n);
+        memcpy(keep->px.data() + (at - offset), p, n);
         at += n;
         std::lock_guard<std::mutex> lock(gConnLock);
         return gConn && gConnGen == gen && gConn->send(0, kBlock, msg.data(), msg.size());
     });
-    return ok ? 0 : -1;
+    if (!ok) return -1;
+    gCamStats.frames++;
+    gCamStats.bytes += keep->px.size();
+    // 返回以后 App 就答「ok」，驱动马上来取，所以现在就要放好。相机这时关了就不放：拿着 gDevLock，和它的析构排队
+    std::lock_guard<std::recursive_mutex> lock(gDevLock);
+    if (!gDevs.count(id)) return -1;
+    camKeep(std::move(keep));
+    return 0;
+}
+
+extern "C" int vmgfx_cam_stats(char* out, int size) {
+    if (!out || size <= 0) return -1;
+    const unsigned long long has = gCamStats.has, none = gCamStats.none, wrong = gCamStats.wrong;
+    const int n = snprintf(out, size, "缓冲更新 %llu 次：有内容 %llu，没有内容 %llu，大小不对 %llu；送进虚拟机 %llu 帧 %llu MB", has + none + wrong,
+                           has, none, wrong, (unsigned long long)gCamStats.frames, (unsigned long long)gCamStats.bytes >> 20);
+    return n < size ? n : -1;
 }
 
 extern "C" void vmgfx_log_file(const char* path) {

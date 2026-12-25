@@ -3,7 +3,7 @@
 #   check-gfx.sh proto   只测缓冲服务的协议和相机画面的转换（几秒，只要 g++ 和 zlib）
 #   check-gfx.sh         再编云端版渲染器，用假的 AHardwareBuffer 把 AhbColorBuffer 整条路走一遍
 #                        （要 libegl1 libgles2 libegl-mesa0；第一次编约 20 分钟），再问一遍显示模式表
-#   check-gfx.sh modes   只问显示模式表（刷新率）和传感器、定位、相机的服务
+#   check-gfx.sh modes   只问显示模式表（刷新率）和传感器、定位、相机的服务，再看相机的画面能不能显示出来
 # 证明不了的：真 Adreno 上 AHB 的布局、缓存一致性、dma-buf 能不能被客户机的驱动导入，只有手机能看。
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -27,7 +27,7 @@ fi
 
 "$HERE/../build.sh" host > "$T/build.log" 2>&1 || { tail -40 "$T/build.log"; exit 1; }
 ninja -C "$W/build-host" ahb_gl_test fake_ahb > "$T/build.log" 2>&1 || { tail -40 "$T/build.log"; exit 1; }
-ninja -C "$W/build-host" modes_test dev_test > "$T/build.log" 2>&1 || { tail -40 "$T/build.log"; exit 1; }
+ninja -C "$W/build-host" modes_test dev_test fake_ahb cam_gl_test cam_gl_test_asan cam_gl_test_tsan > "$T/build.log" 2>&1 || { tail -40 "$T/build.log"; exit 1; }
 for m in old new; do
   echo "== 显示模式表（$m）"
   EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 timeout 120 "$W/build-host/modes_test" $m > "$T/modes.out" 2> "$T/modes.err" \
@@ -38,10 +38,21 @@ echo "== 传感器、定位、相机"
 EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 timeout 120 "$W/build-host/dev_test" > "$T/dev.out" 2> "$T/dev.err" \
   || { grep '^失败' "$T/dev.err" || tail -30 "$T/dev.err"; exit 1; }
 tail -1 "$T/dev.err"
-[ "${1:-}" = modes ] && exit 0
 # 同一个假库顶替三个名字，其余函数落到它依赖的真 Mesa 上
 mkdir "$T/lib"
 for n in libEGL.so libGLESv2.so libnativewindow.so; do ln -s "$W/build-host/libfake_ahb.so" "$T/lib/$n"; done
+cam() {  # 程序 模式 库目录
+  echo "== 相机的画面显示出来（$1 $2）"
+  # 驱动和显示库在进程退出时不还内存，查漏的关掉
+  ASAN_OPTIONS=detect_leaks=0 EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH="$3" timeout 600 "$W/build-host/$1" "$2" \
+    > "$T/camgl.out" 2> "$T/camgl.err" || { grep -E '^失败|最多差|ERROR: |runtime error|^WARNING: Thr' "$T/camgl.err" || tail -30 "$T/camgl.err"; exit 1; }
+  tail -1 "$T/camgl.err"
+}
+cam cam_gl_test old ""
+cam cam_gl_test ahb "$T/lib"
+cam cam_gl_test_asan old ""
+cam cam_gl_test_tsan old ""
+[ "${1:-}" = modes ] && exit 0
 
 run() {  # 名字 模式 FAKE_AHB_FAIL
   local rc=0

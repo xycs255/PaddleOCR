@@ -235,7 +235,7 @@ private fun CameraPart(c: VmConfig, n: PermNow, f: PermFacts) {
       n.camDead -> PermNote("这个系统里没接上，虚拟机用不了相机", true)
       n.camera == CamHub.REAL -> PermNote("手机的前后相机，切到别的 App 时先停。有的系统不带相机软件，要自己装一个")
     }
-    if (problem != null) PermNote("$problem，虚拟机里是黑的画面", true, if (f.camera) null else "去设置" to { AppState.host.openAppInfo() })
+    if (problem != null) PermNote(camWhy(problem), true, if (f.camera) null else "去设置" to { AppState.host.openAppInfo() })
   }
 }
 
@@ -311,6 +311,21 @@ private fun askCamera(c: VmConfig) {
     if (ok) engine.setCamera(c, CamHub.REAL)
     else AppState.dialog = DialogSpec(
       "手机没有允许", "相机还是原来的「${CAM_NAME[CAM.indexOf(c.camera)]}」。想用的话，到手机设置里这个 App 的「权限」中允许相机，再回来选一次。",
+      "去设置", onConfirm = { AppState.host.openAppInfo() },
+    )
+  }
+}
+
+/** 选了真实、可是没有手机的画面时说的话 */
+internal fun camWhy(problem: String) = "$problem，虚拟机里是一片灰"
+
+/** 早就选了真实，手机的权限却没了（「仅此一次」会过期），虚拟机里正开着相机：再问一次 */
+internal fun askCameraAgain(c: VmConfig) {
+  AppState.host.askCamera { ok ->
+    Refused.camera = !ok
+    if (ok) engine.cam.apply()
+    else if (AppState.dialog == null) AppState.dialog = DialogSpec(
+      "手机没有允许", "${c.name}里的应用正在开相机，现在只能看到一片灰。想用的话，到手机设置里这个 App 的「权限」中允许相机。",
       "去设置", onConfirm = { AppState.host.openAppInfo() },
     )
   }

@@ -48,6 +48,9 @@ final class VmGfx {
   private static native int nativeCamFrame(int id, long offset, int w, int h, boolean rgba, java.nio.ByteBuffer y, java.nio.ByteBuffer u,
       java.nio.ByteBuffer v, int sw, int sh, int yStride, int uvStride, int uvStep, int rotate, boolean fit);
 
+  // 虚拟机那边收到多少画面缓冲的更新（v150）。同样可能没有
+  private static native String nativeCamStats();
+
   /** 虚拟机的传感器、定位、相机驱动说的话交给谁 */
   static volatile DevHub devices;
   static volatile CamHub camera;
@@ -231,6 +234,17 @@ final class VmGfx {
     if (!loaded) return "";
     try {
       String s = nativeVmbufStats();
+      return s == null ? "" : s.trim();
+    } catch (UnsatisfiedLinkError e) {
+      return "";
+    }
+  }
+
+  /** 画面缓冲更新的统计（从虚拟机上次连上渲染器起），一行；没有是空串 */
+  static String camStats() {
+    if (!loaded) return "";
+    try {
+      String s = nativeCamStats();
       return s == null ? "" : s.trim();
     } catch (UnsatisfiedLinkError e) {
       return "";

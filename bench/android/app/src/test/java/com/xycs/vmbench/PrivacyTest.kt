@@ -306,9 +306,10 @@ class PrivacyTest {
     done()
   }
 
-  private fun camLooper(f: String = "handler") = CamHub::class.java.getDeclaredField("phone").run { isAccessible = true; get(engine.cam) }.let { p ->
-    shadowOf((PhoneCamera::class.java.getDeclaredMethod(f).run { isAccessible = true; invoke(p) } as android.os.Handler).looper)
-  }!!
+  private fun phoneCamera() = CamHub::class.java.getDeclaredField("phone").run { isAccessible = true; get(engine.cam) } as PhoneCamera
+
+  private fun camLooper(f: String = "handler") =
+    shadowOf((PhoneCamera::class.java.getDeclaredMethod(f).run { isAccessible = true; invoke(phoneCamera()) } as android.os.Handler).looper)!!
 
   private fun startCamera() {
     engine.cam.start(c, engine.cam.lensFor(c, 0))
@@ -354,6 +355,9 @@ class PrivacyTest {
     cam.on(1, DevHub.MSG, "list")
     cam.on(2, DevHub.OPEN, "camera:name=back")
     cam.on(2, DevHub.MSG, "start")
+    camLooper().idle()
+    camLooper("io").idle()
+    PhoneCamera::class.java.getDeclaredField("shot").apply { isAccessible = true }.get(phoneCamera()).let { set(it, "got", 1) }  // 当作已经有画面了，截图时钟会往前走
     camLooper().idle()
     assertTrue(cam.ready)
     assertEquals("后置相机", privacyNow(c))
@@ -409,6 +413,149 @@ class PrivacyTest {
     shot("c7-off")
     cam.gone()
     camLooper().idle()
+    VmGfx.setForTest(null, null)
+    done()
+  }
+
+  private fun addBackCamera() {
+    val ch = org.robolectric.shadows.ShadowCameraCharacteristics.newCameraCharacteristics()
+    shadowOf(ch).set(android.hardware.camera2.CameraCharacteristics.LENS_FACING, 1)
+    shadowOf(ch).set(android.hardware.camera2.CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP,
+      org.robolectric.shadows.StreamConfigurationMapBuilder.newBuilder().addOutputSize(android.graphics.ImageFormat.YUV_420_888, android.util.Size(1280, 960)).build())
+    shadowOf(app.getSystemService(android.hardware.camera2.CameraManager::class.java)).addCamera("0", ch)
+  }
+
+  /** 手机的相机开了两秒一张都没有：说出来，关掉，过一会儿再开；画面页和隐私页都写着为什么 */
+  @Test fun theCameraOpensButGivesNothing() {
+    VmGfx.setForTest(0, null)
+    addBackCamera()
+    shadowOf(app).grantPermissions(Manifest.permission.CAMERA)
+    c.camera = CamHub.REAL
+    running()
+    startCamera()
+    val cam = engine.cam
+    val field = PhoneCamera::class.java.getDeclaredField("shot").apply { isAccessible = true }
+    fun dev(s: Any) = s.javaClass.getDeclaredField("dev").run { isAccessible = true; get(s) }
+    fun idleCam() = repeat(3) { camLooper().idle(); camLooper("io").idle() }
+    cam.on(2, DevHub.OPEN, "camera:name=back")
+    cam.on(2, DevHub.MSG, "start")
+    idleCam()
+    val first = field.get(phoneCamera())!!
+    assertTrue("真的打开了", dev(first) != null)
+    camLooper("io").idleFor(Duration.ofMillis(PhoneCamera.NO_IMAGE_MS - 100))
+    idleCam()
+    assertNull(cam.problem())
+    assertTrue("还没有画面也说在读", cam.real())
+    camLooper("io").idleFor(Duration.ofMillis(200))
+    idleCam()
+    val why = "手机的相机开了，可是一直没有画面"
+    assertEquals(why, cam.problem())
+    assertNull("关了", dev(first))
+    assertFalse(cam.real())
+    camLooper().idleFor(Duration.ofMillis(CamHub.RETRY_MS))
+    idleCam()
+    val next = field.get(phoneCamera())!!
+    assertTrue("又开了一次", next !== first && dev(next) != null)
+    assertTrue("又开着了就说在读", cam.real())
+    assertEquals("原因还写着", why, cam.problem())
+    // 慢的手机：第二次多等一倍，第三秒才来的画面不能当成没有
+    camLooper("io").idleFor(Duration.ofMillis(PhoneCamera.NO_IMAGE_MS + 1000))
+    idleCam()
+    assertTrue("还开着", field.get(phoneCamera()) === next && dev(next) != null)
+    set(next, "got", 1)  // 截图时钟会往前走；先不告诉 CamHub，原因还要看一眼
+    val d = engine.digestNow(c)
+    assertTrue(d, d.contains("==相机==\n设置 真实；给了后置") && d.contains("去开 2 次，打开 2 次") && d.contains("一张都没收到；最近的失败：$why") && d.length <= LogDigest.MAX_CHARS)
+    assertEquals("渲染器的库没加载，不会崩", "", VmGfx.camStats())
+    assertTrue(d, d.contains("\n渲染器：没有相机的统计\n"))
+    assertTrue("在声音后面、里程碑前面", d.indexOf("==声音==") in 0 until d.indexOf("==相机==") && d.indexOf("==相机==") < d.indexOf("==里程碑=="))
+    shot("c10-no-image")
+    assertTrue(labels(), labels().contains("$why，虚拟机里是一片灰"))
+    AppState.reset(Route.Detail(c.id), Route.Screen(c.id))
+    shot("c11-screen")
+    assertTrue(labels(), labels().contains("$why，虚拟机里是一片灰"))
+    AppState.reset(Route.Privacy(c.id))
+    cam.got(next.javaClass.getDeclaredField("turn").run { isAccessible = true; getInt(next) })
+    camLooper("io").idleFor(Duration.ofMillis(PhoneCamera.NO_IMAGE_MS * 8))
+    idleCam()
+    assertTrue("有画面了就不再看着", field.get(phoneCamera()) === next && dev(next) != null)
+    assertNull(cam.problem())
+    assertEquals("后置相机", cam.now())
+    // 虚拟机关了再开：记得这部手机慢，一开始就多等；还是没有才说
+    cam.on(2, DevHub.MSG, "stop")
+    idleCam()
+    cam.on(2, DevHub.MSG, "start")
+    idleCam()
+    camLooper("io").idleFor(Duration.ofMillis(PhoneCamera.NO_IMAGE_MS * 2 - 100))
+    idleCam()
+    assertNull(cam.problem())
+    camLooper("io").idleFor(Duration.ofMillis(200))
+    idleCam()
+    assertEquals(why, cam.problem())
+    AppState.reset(Route.Detail(c.id), Route.Screen(c.id))
+    cam.on(2, DevHub.MSG, "stop")
+    idleCam()
+    shot("c12-screen-after")
+    assertFalse("不要相机了就不写", labels().contains(why))
+    AppState.reset(Route.Privacy(c.id))
+    idle()
+    cam.gone()
+    idleCam()
+    assertTrue("停了以后还看得到这次的", engine.digestNow(c).contains("最近的失败：$why"))
+    VmGfx.setForTest(null, null)
+    done()
+  }
+
+  /** 选过真实，可是「仅此一次」的权限过期了：虚拟机开相机时再问一次；不允许就说清楚，不反复弹 */
+  @Test fun theOneTimePermissionIsGone() {
+    VmGfx.setForTest(0, null)
+    addBackCamera()
+    fun asked() = shadowOf(a).lastRequestedPermission
+    fun current(on: Boolean) = org.robolectric.util.ReflectionHelpers.setField(android.app.Activity::class.java, a, "mHasCurrentPermissionsRequest", on)
+    c.camera = CamHub.REAL
+    running()
+    startCamera()
+    idle()
+    val before = asked()
+    // 在后台时虚拟机开了相机：不弹
+    a.javaClass.getDeclaredField("front").apply { isAccessible = true }.set(a, false)
+    engine.cam.on(2, DevHub.OPEN, "camera:name=back")
+    engine.cam.on(2, DevHub.MSG, "start")
+    camLooper().idle()
+    idle()
+    assertTrue(asked() === before)
+    // 回来：问一次
+    a.javaClass.getDeclaredField("front").apply { isAccessible = true }.set(a, true)
+    engine.changed()
+    idle()
+    val r = asked()
+    assertTrue(r !== before)
+    assertEquals(listOf(Manifest.permission.CAMERA), r.requestedPermissions.toList())
+    a.onRequestPermissionsResult(r.requestCode, r.requestedPermissions, IntArray(1) { -1 })
+    current(false)
+    idle()
+    assertEquals("手机没有允许", AppState.dialog!!.title)
+    assertEquals("选的不变", CamHub.REAL, c.camera)
+    AppState.dialog = null
+    for (i in 0 until 3) {
+      engine.cam.on(2, DevHub.MSG, "stop")
+      engine.cam.on(2, DevHub.MSG, "start")
+      camLooper().idle()
+      engine.changed()
+      idle()
+    }
+    assertTrue("不反复弹", asked() === r)
+    assertNull(AppState.dialog)
+    shot("c13-expired")
+    assertTrue(labels(), labels().contains("手机没允许这个 App 用相机，虚拟机里是一片灰"))
+    // 用户到设置里打开了，回来马上接着给
+    shadowOf(app).grantPermissions(Manifest.permission.CAMERA)
+    engine.cam.visible(true)
+    camLooper().idle()
+    assertNull(engine.cam.problem())
+    assertTrue(engine.cam.real())
+    engine.cam.gone()
+    camLooper().idle()
+    camLooper("io").idle()
     VmGfx.setForTest(null, null)
     done()
   }

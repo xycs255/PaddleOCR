@@ -9,6 +9,7 @@ import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CaptureFailure;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.hardware.display.DisplayManager;
@@ -32,12 +33,16 @@ final class PhoneCamera implements CamHub.Phone {
   /** 手机相机出的尺寸：给虚拟机的最大就是 1280×960，再大的只是白搬 */
   private static final int W = 1280, H = 960;
   private static final int FPS = 30;
+  /** 开始拍以后这么久一张都没有，就当没开成；一直没打开、没配好的多等一会儿 */
+  static final long NO_IMAGE_MS = 2000, NO_OPEN_MS = 5000;
 
   private final Context ctx;
   private CamHub hub;
   private Handler h, io;
   private volatile Shot shot;
   private int lenses = -1;
+  /** 没等到画面有过几次（只在 io 线程里）：每次多等一倍，最多 4 倍，一直记着，慢的手机下次一开就等得够 */
+  private int slow;
 
   PhoneCamera(Context c) {
     ctx = c;
@@ -66,6 +71,13 @@ final class PhoneCamera implements CamHub.Phone {
 
   private CameraManager manager() {
     return ctx.getSystemService(CameraManager.class);
+  }
+
+  /** 这几个平面渲染器收不收（和 vmgfx_jni.cpp 里核对的一样）：越界读会崩掉整个 App。cap = 三个平面各有多少字节 */
+  static boolean fits(int w, int h, int yStride, int uvStride, int uvStep, int... cap) {
+    if (w < 2 || h < 2 || w > 8192 || h > 8192 || yStride < w || uvStep < 1 || uvStep > 4 || uvStride < (w / 2 - 1) * uvStep + 1) return false;
+    long uv = (long) uvStride * (h / 2 - 1) + (long) (w / 2 - 1) * uvStep + 1;
+    return cap[0] >= (long) yStride * (h - 1) + w && cap[1] >= uv && cap[2] >= uv;
   }
 
   static boolean allowed(Context c) {
@@ -159,6 +171,10 @@ final class PhoneCamera implements CamHub.Phone {
     private ImageReader reader;
     private Image last;
     private final CamHub.Pic pic = new CamHub.Pic();
+    private final CamHub.Stats st = hub.stats();
+    private final long since = SystemClock.elapsedRealtime();
+    private int got;
+    private final Runnable late = this::late;
 
     Shot(boolean front, int turn) {
       this.front = front;
@@ -170,7 +186,7 @@ final class PhoneCamera implements CamHub.Phone {
       CameraManager m = manager();
       String id = find(m, front);
       if (id == null) {
-        fail("手机的相机现在用不了");
+        fail("手机的相机现在用不了", 0);
         return;
       }
       try {
@@ -179,20 +195,34 @@ final class PhoneCamera implements CamHub.Phone {
         Size s = pick(map == null ? null : map.getOutputSizes(ImageFormat.YUV_420_888));
         Integer o = c.get(CameraCharacteristics.SENSOR_ORIENTATION);
         if (s == null) {
-          fail("手机的相机给不了画面");
+          fail("手机的相机给不了画面", 0);
           return;
         }
         sensor = o == null ? 90 : o;
         reader = ImageReader.newInstance(s.getWidth(), s.getHeight(), ImageFormat.YUV_420_888, 3);
         reader.setOnImageAvailableListener(this, io());
         m.openCamera(id, this, io());
+        waitFor(NO_OPEN_MS);
       } catch (CameraAccessException e) {
-        fail(say(e.getReason()));
+        fail(say(e.getReason()), e.getReason());
       } catch (SecurityException e) {
-        fail("手机没允许这个 App 用相机");
+        fail(CamHub.NOT_ALLOWED, 0);
       } catch (RuntimeException e) {
-        fail("手机的相机打不开");
+        fail("手机的相机打不开", 0);
       }
+    }
+
+    /** 从现在起再等这么久。在问系统的那一句回来以后才叫：它自己可能就要很久，回话也在这个线程里 */
+    private void waitFor(long ms) {
+      io().removeCallbacks(late);
+      io().postDelayed(late, ms);
+    }
+
+    /** 等够了还没有画面。收到它以后 CamHub 会关掉，过一会儿再开 */
+    private void late() {
+      if (dead || got != 0) return;
+      if (dev != null && slow < 2) slow++;
+      fail(dev == null ? "手机的相机一直没打开" : "手机的相机开了，可是一直没有画面", 0);
     }
 
     @Override
@@ -202,6 +232,7 @@ final class PhoneCamera implements CamHub.Phone {
         return;
       }
       dev = d;
+      hub.opened(turn);
       try {
         d.createCaptureSession(Collections.singletonList(reader.getSurface()), new CameraCaptureSession.StateCallback() {
           @Override
@@ -217,41 +248,56 @@ final class PhoneCamera implements CamHub.Phone {
               for (int a : af == null ? new int[0] : af) {
                 if (a == CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) b.set(CaptureRequest.CONTROL_AF_MODE, a);
               }
-              s.setRepeatingRequest(b.build(), null, io());
+              s.setRepeatingRequest(b.build(), new CameraCaptureSession.CaptureCallback() {
+                @Override
+                public void onCaptureFailed(CameraCaptureSession s, CaptureRequest r, CaptureFailure f) {
+                  if (dead || f.getReason() == CaptureFailure.REASON_FLUSHED) return;  // 关的时候没拍完的不算
+                  st.bad++;
+                  hub.logOnce("手机的相机有一张没拍成（码 " + f.getReason() + "）");
+                }
+              }, io());
+              st.ready++;
+              waitFor(NO_IMAGE_MS << slow);
             } catch (CameraAccessException e) {
-              fail(say(e.getReason()));
+              fail(say(e.getReason()), e.getReason());
             } catch (RuntimeException e) {
-              fail("手机的相机打不开");
+              fail("手机的相机打不开", 0);
             }
           }
 
           @Override
           public void onConfigureFailed(CameraCaptureSession s) {
-            fail("手机的相机打不开");
+            fail("手机的相机不接受这个尺寸", 0);
           }
         }, io());
+        waitFor(NO_OPEN_MS);
       } catch (CameraAccessException e) {
-        fail(say(e.getReason()));
+        fail(say(e.getReason()), e.getReason());
       } catch (RuntimeException e) {
-        fail("手机的相机打不开");
+        fail("手机的相机打不开", 0);
       }
     }
 
     @Override
     public void onDisconnected(CameraDevice d) {
       d.close();
-      fail(say(CameraAccessException.CAMERA_IN_USE));
+      fail(say(CameraAccessException.CAMERA_IN_USE), 0);
     }
 
     @Override
     public void onError(CameraDevice d, int error) {
       d.close();
       fail(error == ERROR_CAMERA_IN_USE || error == ERROR_MAX_CAMERAS_IN_USE ? say(CameraAccessException.CAMERA_IN_USE)
-          : error == ERROR_CAMERA_DISABLED ? say(CameraAccessException.CAMERA_DISABLED) : "手机的相机出错了");
+          : error == ERROR_CAMERA_DISABLED ? say(CameraAccessException.CAMERA_DISABLED) : "手机的相机出错了", error);
     }
 
-    private void fail(String why) {
-      if (!dead) hub.failed(turn, why);  // 收到后它会叫 close()
+    private void fail(String why, int code) {
+      if (dead) return;
+      io().removeCallbacks(late);
+      st.code = code;
+      st.why = why;
+      hub.logOnce(why + (code == 0 ? "" : "（码 " + code + "）"));
+      hub.failed(turn, why);  // 收到后它会叫 close()
     }
 
     @Override
@@ -265,9 +311,33 @@ final class PhoneCamera implements CamHub.Phone {
           return;
         }
         if (i == null) return;
+        if (got == 0 && !first(i)) return;
+        got = 1;
+        st.lastAt = SystemClock.elapsedRealtime();
+        st.images++;
         if (last != null) last.close();
         last = i;
       }
+    }
+
+    /** 第一张：看看渲染器收不收，后面的都一样 */
+    private boolean first(Image i) {
+      Image.Plane[] p = i.getPlanes();
+      int w = i.getWidth(), h = i.getHeight(), ys = p[0].getRowStride(), us = p[1].getRowStride(), step = p[1].getPixelStride();
+      if (!fits(w, h, ys, us, step, p[0].getBuffer().capacity(), p[1].getBuffer().capacity(), p[2].getBuffer().capacity())) {
+        i.close();
+        hub.logOnce("手机相机的画面用不了：" + w + "x" + h + "，行距 " + ys + "/" + us + "/" + step);
+        fail("手机相机的画面用不了", 0);
+        return false;
+      }
+      st.imageW = w;
+      st.imageH = h;
+      st.yStride = ys;
+      st.uvStride = us;
+      st.uvStep = step;
+      st.first = (int) (SystemClock.elapsedRealtime() - since);
+      hub.got(turn);
+      return true;
     }
 
     /** 在答虚拟机的线程里：搬的时候这一帧不能被换掉 */
@@ -287,6 +357,7 @@ final class PhoneCamera implements CamHub.Phone {
     }
 
     void close() {
+      io().removeCallbacks(late);
       synchronized (this) {
         dead = true;
         if (last != null) last.close();

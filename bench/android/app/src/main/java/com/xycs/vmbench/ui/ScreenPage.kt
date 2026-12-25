@@ -27,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -61,7 +62,8 @@ import kotlinx.coroutines.delay
 // - 旋转手机不重建 Activity（manifest 的 configChanges），也不重建 SurfaceView：画面只有这一处。只是把手机横过来，虚拟机还是竖屏、
 //   居中、两边黑；工具里点「横屏」才让虚拟机跟着转（RotationFollower），离开这一页自动转回竖屏，缩略图就一直是正的。
 // - 缩成画中画小窗时只留画面（AppState.inPip）。
-// - 画面页上唯一常驻的东西是右边缘一个半透明小把手（EdgeRail），点开才是按键条；「工具」面板盖在画面上，里面的东西都放在安全区里。
+// - 画面页上唯一常驻的东西是右边缘一个半透明小把手（EdgeRail），点开才是按键条；虚拟机要相机、手机给不了时上面有一句为什么（CamWhy）；
+//  「工具」面板盖在画面上，里面的东西都放在安全区里。
 // - 性能：页面根和装 SurfaceView 的那一块不读 AppState.tick、也不读任何会变的状态；工具面板开关、边上小条开关都是 remember 的
 //   MutableState，只在各自的叶子组合里读。
 
@@ -162,6 +164,7 @@ fun VmScreenRoute(c: VmConfig) {
           // 竖屏下往里缩出右边的返回手势区，横屏避开刘海和手势条
           .windowInsetsPadding(safe.union(WindowInsets.systemGestures).only(WindowInsetsSides.End + WindowInsetsSides.Vertical)),
       )
+      CamWhy(Modifier.align(Alignment.TopCenter).windowInsetsPadding(safe))
       ToolsSheetHost(c, sheet, landscape)
     }
   }
@@ -240,6 +243,19 @@ private class RefreshLink(private val act: Activity) : android.hardware.display.
 @Composable
 private fun ScreenOverlays(content: @Composable () -> Unit) {
   if (!AppState.inPip) content()
+}
+
+/** 虚拟机里正开着相机、手机给不了：说为什么。点不到它，手指照样落在画面上 */
+@Composable
+private fun CamWhy(modifier: Modifier) {
+  val why by remember { derivedStateOf { AppState.tick; engine.cam.problem() } }
+  val w = why ?: return
+  val p = ScreenPal
+  Txt(
+    camWhy(w), Ty.Small, p.ink,
+    modifier.padding(horizontal = Dim.Edge, vertical = 12.dp).clip(RoundedCornerShape(Dim.RCard)).background(p.surface.copy(alpha = 0.92f))
+      .padding(horizontal = 16.dp, vertical = 10.dp),
+  )
 }
 
 /** 虚拟机停了就回详情。读 tick 的只有这个叶子，页面根不读 */

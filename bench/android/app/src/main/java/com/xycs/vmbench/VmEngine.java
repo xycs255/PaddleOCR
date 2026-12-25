@@ -456,7 +456,7 @@ public final class VmEngine {
     pd.attach(dev);
     VmGfx.devices = dev;
     PhoneCamera pc = new PhoneCamera(c);
-    cam = new CamHub(pc, VmGfx.CAM_OUT, () -> rotation.landscape(), this::changed);
+    cam = new CamHub(pc, VmGfx.CAM_OUT, () -> rotation.landscape(), this::changed, this::note);
     pc.attach(cam);
     VmGfx.camera = cam;
     // App 被杀时「两种模式对比」可能做到一半：运行模式选项还停在对比换过去的那个，这里还原
@@ -971,7 +971,7 @@ public final class VmEngine {
     }
     // 后面要插的几段先写好，按真的长度给基础摘要留地方。宿主状态带不带进程扫描要看摘要里有没有「开机慢在哪」，先按带的算
     String wt = windowTimeline();
-    String snd = mine ? VmSound.section(ctx) : "";
+    String snd = mine ? VmSound.section(ctx) + cam.section(c.camera, VmGfx.camStats()) : "";
     String hw = HostWatch.section(mine);
     String m0 = PerfCompare.section(loadRec("seccomp"), loadRec("cohost"), loadRec("partial"), loadRec("host"), System.currentTimeMillis());
     int reserve = 100 + wt.length() + snd.length() + (hw != null ? hw.length() : 0) + (m0 != null ? m0.length() : 0) + co.length() + (ck != null ? ck.length() : 0) + (sc != null ? sc.length() : 0) + (sm != null ? sm.length() : 0) + (gp != null ? gp.length() : 0) + (gc != null ? gc.length() : 0);
@@ -1866,7 +1866,7 @@ public final class VmEngine {
     guest.clear();
     clip.gone();
     dev.gone();
-    cam.gone();
+    cam.begin();
     startedAt = 0;
     bootedAfter = 0;
     cpuPct = -1;

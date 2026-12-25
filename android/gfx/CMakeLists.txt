@@ -58,4 +58,20 @@ if(VMGFX_MAIN)
     $<TARGET_PROPERTY:gfxstream_backend_static,INCLUDE_DIRECTORIES>
     $<TARGET_PROPERTY:gfxstream-gl-server,INCLUDE_DIRECTORIES>)
   target_compile_definitions(dev_test PRIVATE $<TARGET_PROPERTY:gfxstream_backend_static,COMPILE_DEFINITIONS>)
+  # 相机的画面从送进虚拟机到显示出来；另外两份带检查工具（只查我们自己的文件，gfxstream 的库没有重编）
+  foreach(san "" address,undefined thread)
+    string(REGEX REPLACE "^(.).*" "_\\1san" name "${san}")  # _asan、_tsan
+    set(name cam_gl_test${name})
+    add_executable(${name} EXCLUDE_FROM_ALL test/cam_gl_test.cpp vmgfx.cpp camframe.cpp vmbuf_server.cpp vmbuf_ahb.cpp
+                   ${GFXSTREAM_SRC}/host/render_api.cpp)
+    target_link_libraries(${name} PRIVATE gfxstream_backend_static)
+    target_include_directories(${name} PRIVATE ${GFXSTREAM_SRC}/host/gl ${GFXSTREAM_SRC}/host/renderControl_dec
+      $<TARGET_PROPERTY:gfxstream_backend_static,INCLUDE_DIRECTORIES>
+      $<TARGET_PROPERTY:gfxstream-gl-server,INCLUDE_DIRECTORIES>)
+    target_compile_definitions(${name} PRIVATE $<TARGET_PROPERTY:gfxstream_backend_static,COMPILE_DEFINITIONS>)
+    if(san)
+      target_compile_options(${name} PRIVATE -g -O1 -fsanitize=${san} -fno-sanitize-recover=all)
+      target_link_options(${name} PRIVATE -fsanitize=${san})
+    endif()
+  endforeach()
 endif()
