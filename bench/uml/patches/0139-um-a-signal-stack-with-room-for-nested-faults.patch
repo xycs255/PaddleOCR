@@ -1,0 +1,123 @@
+Subject: [PATCH] um: a CPU's signal stack had no room for a third fault
+
+Seen on a phone (v147, at the very end of a shutdown): a kernel fault on a vmalloc
+address, whose handler syncs init_mm; turning interrupts on after that let in an IPI
+that was waiting; at its end RCU freed something in vmalloc space, a page this
+process had not mapped yet. That third signal needs 4704 bytes for the host's
+frame, and 4656 were left of the 16 KB: "faults in the fault handler, its stack is
+full", though nothing was wrong with any of the three.
+
+It was too small before as well. ipi_drain() (0130) uses 80 bytes more than what was
+there; without them the frame fits, and the handler itself then writes over the end
+of the next CPU's stack, silently.
+
+IRQ_STACK_SIZE is 64 KB now, as a borrower's entry stack is: room for the five that
+can nest, with their handlers. It costs the 48 KB per CPU of address space, and
+memory where it is used. "irqstack used" in /proc/cohost and /proc/umlstat says how
+much ever was.
+
+diff --git a/arch/um/include/linux/smp-internal.h b/arch/um/include/linux/smp-internal.h
+index 1dbcbc23f..98b51d06d 100644
+--- a/arch/um/include/linux/smp-internal.h
++++ b/arch/um/include/linux/smp-internal.h
+@@ -12,6 +12,15 @@ static inline void prefill_possible_map(void) { }
+ 
+ #endif /* CONFIG_SMP */
+ 
+-extern char cpu_irqstacks[NR_CPUS][THREAD_SIZE] __aligned(THREAD_SIZE);
++/*
++ * The stack a CPU's thread takes its signals on. They nest: a kernel fault syncs
++ * init_mm and lets interrupts in at the end, the IPI that waited runs softirqs, one
++ * of these faults, and so on, up to five. On arm64 the host's frame alone is some
++ * 4.7 KB each time, so THREAD_SIZE (16 KB) has no room for the third.
++ */
++#define IRQ_STACK_SIZE	(THREAD_SIZE > 0x10000 ? THREAD_SIZE : 0x10000)
++extern char cpu_irqstacks[NR_CPUS][IRQ_STACK_SIZE] __aligned(THREAD_SIZE);
++/* the most any CPU has used of its so far, bytes */
++extern unsigned long um_irqstack_used(void);
+ 
+ #endif /* __UM_SMP_INTERNAL_H */
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 9527178cd..56064ac3f 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -55,6 +55,7 @@
+ #include <asm/cohost.h>
+ #include <asm/hostdev.h>
+ #include <asm/um_fault.h>
++#include <linux/smp-internal.h>
+ #include <arch.h>
+ #include <as-layout.h>
+ #include <init.h>
+@@ -1480,6 +1481,9 @@ void cohost_stat_show(struct seq_file *m, const char *prefix)
+ 		else
+ 			seq_puts(m, "unchecked\n");
+ 	}
++	/* 0139: the most that any CPU's signal stack was used; what is above it was never needed */
++	seq_printf(m, "%sirqstack used %lu of %u\n", prefix, um_irqstack_used(),
++		   (unsigned int) IRQ_STACK_SIZE);
+ 	/*
+ 	 * 0057: irqoff counts the shootdowns sent with interrupts off (sent
+ 	 * like the rest now); gone, a home that exited first; lost, none
+diff --git a/arch/um/kernel/crash.c b/arch/um/kernel/crash.c
+index 34422d5c3..de48c6997 100644
+--- a/arch/um/kernel/crash.c
++++ b/arch/um/kernel/crash.c
+@@ -221,7 +221,7 @@ const char *um_crash_stack(unsigned long sp, unsigned long *lo)
+ 	}
+ 	for (cpu = 0; cpu < NR_CPUS; cpu++) {
+ 		*lo = (unsigned long) cpu_irqstacks[cpu];
+-		if (sp >= *lo && sp < *lo + THREAD_SIZE)
++		if (sp >= *lo && sp < *lo + IRQ_STACK_SIZE)
+ 			return cpu == raw_smp_processor_id() ? "the cpu's signal stack" :
+ 							       "another cpu's signal stack";
+ 	}
+diff --git a/arch/um/kernel/skas/process.c b/arch/um/kernel/skas/process.c
+index 4a7673b02..e66b15139 100644
+--- a/arch/um/kernel/skas/process.c
++++ b/arch/um/kernel/skas/process.c
+@@ -27,12 +27,29 @@ static int __init start_kernel_proc(void *unused)
+ 	return 0;
+ }
+ 
+-char cpu_irqstacks[NR_CPUS][THREAD_SIZE] __aligned(THREAD_SIZE);
++char cpu_irqstacks[NR_CPUS][IRQ_STACK_SIZE] __aligned(THREAD_SIZE);
++
++/* they start as zeros and grow down: the lowest word that is not 0 */
++unsigned long um_irqstack_used(void)
++{
++	unsigned long used = 0, i;
++	int cpu;
++
++	for (cpu = 0; cpu < NR_CPUS; cpu++) {
++		unsigned long *p = (unsigned long *) cpu_irqstacks[cpu];
++
++		for (i = 0; i < IRQ_STACK_SIZE / sizeof(*p); i++)
++			if (READ_ONCE_NOCHECK(p[i]))
++				break;
++		used = max(used, IRQ_STACK_SIZE - i * sizeof(*p));
++	}
++	return used;
++}
+ 
+ int __init start_uml(void)
+ {
+ 	stack_protections((unsigned long) &cpu_irqstacks[0]);
+-	set_sigstack(cpu_irqstacks[0], THREAD_SIZE);
++	set_sigstack(cpu_irqstacks[0], IRQ_STACK_SIZE);
+ 
+ 	init_new_thread_signals();
+ 
+diff --git a/arch/um/kernel/smp.c b/arch/um/kernel/smp.c
+index 866270444..57c7810c8 100644
+--- a/arch/um/kernel/smp.c
++++ b/arch/um/kernel/smp.c
+@@ -179,7 +179,7 @@ void uml_start_secondary(void *opaque)
+ 	struct task_struct *idle;
+ 
+ 	stack_protections((unsigned long) &cpu_irqstacks[cpu]);
+-	set_sigstack(&cpu_irqstacks[cpu], THREAD_SIZE);
++	set_sigstack(&cpu_irqstacks[cpu], IRQ_STACK_SIZE);
+ 
+ 	set_cpu_present(cpu, true);
+ 	os_futex_wait(&cpu_states[cpu], UML_CPU_PAUSED);
