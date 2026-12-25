@@ -73,7 +73,7 @@ private fun BootSection(changed: () -> Unit) {
         p.edit().putBoolean(RunMode.SYNC_PREF, on).apply()
         changed()
       })
-    ToggleRow(MemGive.TITLE, "默认开，还没在手机上验证过。手机内存不多时，让虚拟机丢掉一点没人用的文件缓存、把空闲的内存还给手机，少一点整个 App 被系统关掉的机会；手机内存够用时什么也不做。改了马上生效" +
+    ToggleRow(MemGive.TITLE, "默认开，还没在手机上验证过。切到后台、手机内存不多或者掉得很快时，让虚拟机丢掉一点没人用的文件缓存、把空闲的内存还给手机，少一点整个 App 被系统关掉的机会；手机内存够用时什么也不做。改了马上生效" +
       if (p.getBoolean(MemGive.PREF_OFF, false)) "。上次归还后不到一分钟虚拟机就出错停了，自动关掉了" else "",
       p.getBoolean(MemGive.PREF, true), { on ->
         p.edit().putBoolean(MemGive.PREF, on).remove(MemGive.PREF_OFF).apply()
@@ -111,6 +111,13 @@ private fun BootSection(changed: () -> Unit) {
       p.getBoolean(GuestDefaults.PREF_BATTERY_DEV, GuestDefaults.BATTERY_DEV_DEF), { on ->
         p.edit().putBoolean(GuestDefaults.PREF_BATTERY_DEV, on).apply()
         changed()
+      })
+    ListRow(RunMode.JIT_TITLE, "实验，默认关，还没在手机上跑过。bpf 程序管联网权限和流量统计，平时由内核一条条解释，打开后编译成机器码再跑，联网可能省一点 CPU。「只自测」是开机时试一遍就关上，先选它；「开」是自测过了才用。没开到桌面时，App 会自动不带它再开。下次开机生效",
+      value = RunMode.JIT_NAME[e.bpfJit()], chevron = true, onClick = {
+        AppState.choose(RunMode.JIT_TITLE, RunMode.JIT_NAME.toList(), e.bpfJit()) {
+          p.edit().putString(RunMode.JIT_PREF, RunMode.JIT_VALUES[it]).apply()
+          changed()
+        }
       })
     ListRow("附加内核参数", value = e.extraArgs().ifEmpty { "无" }, chevron = true, divider = false, onClick = {
       AppState.ask("附加内核参数", e.extraArgs(), "比如 loglevel=7", "下次开机加在内核命令行后面；里面写了的参数比运行模式优先（例如写了 cohost= 就按它的）。GSI 的 bpf 补丁 0074 默认开着，想关写 um_bpf_jited_len=0；fork 实验的值也能直接写 cohost_spawn_spin=… 等") {

@@ -123,6 +123,8 @@ public class AppExitTest {
         {6, 0, 0, "bg anr", AppExit.Kind.ANR, "没有反应"},
         {1, 0, 10, "", AppExit.Kind.SELF, "退出码 10"},
         {2, 0, 9, "", AppExit.Kind.UNKNOWN, "没写是谁"},
+        {13, 2040, 0, "[UNKNOWN] o-kill(40)", AppExit.Kind.CLEANER, "手机自带的清理把 App 关了（记的是 o-kill 40"},
+        {13, 2040, 0, "[UNKNOWN] something", AppExit.Kind.UNKNOWN, "something"},
         {13, 0, 0, "oem power save", AppExit.Kind.UNKNOWN, "oem power save"},
         {13, 0, 0, "", AppExit.Kind.UNKNOWN, "看不出原因"},
         {0, 0, 0, "", AppExit.Kind.UNKNOWN, "看不出原因"},
@@ -347,6 +349,53 @@ public class AppExitTest {
     Files.write(new File(c.logs(), "last.log").toPath(), s.getBytes(StandardCharsets.UTF_8));
   }
 
+  /** 内存不够没的：下次打开 App 说一句，给按钮；不改设置，一件事只说一次 */
+  @Test public void aMemoryKillLeavesOneHint() throws Exception {
+    ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+    mi.totalMem = 15234L << 20;
+    shadowOf(app.getSystemService(ActivityManager.class)).setMemoryInfo(mi);
+    c.memMb = 9728;
+    c.save();
+    long t = System.currentTimeMillis();
+    left(t);
+    died(t + 5000, 3, 0, 0, "");
+    open();
+    MemHint m = e.memHint(c);
+    assertEquals("开着「主力机」时，手机内存不够，系统把 App 关了：它设了 9.5 GB 内存，手机一共 14.5 GB", m.text(c.name, 15234));
+    assertEquals("改成自动（4.5 GB）", MemHint.button(MemHint.advice(m.mem, 15234), 15234));
+    assertEquals("不替用户改", 9728, c.memMb);
+    open();
+    assertNotNull("没点之前还在", e.memHint(c));
+    e.memHintClear(c);
+    open();
+    assertNull("同一件事不再说", e.memHint(c));
+    // 用户自己改了内存：不用说了
+    left(t);
+    open();
+    assertNotNull(e.memHint(c));
+    c.memMb = 4096;
+    assertNull(e.memHint(c));
+    c.memMb = 9728;
+    assertNull("改回来也不再提以前那次", e.memHint(c));
+    assertFalse(store.prefs().contains(MemHint.PREF + c.id));
+  }
+
+  @Test public void whichDeathsAreAboutMemory() {
+    AppExit.Raw o = raw(13, 2040, 0, "[UNKNOWN] o-kill(40)"), swipe = raw(10, 22, 0, "remove task");
+    AppExit a = new AppExit(AppExit.kind(o), "", run(1), o, new ArrayList<>(), false);
+    assertTrue(MemHint.of(a, 9728, 15234).text("主力机", 15234).contains("没写原因，可能是内存：它设了 9.5 GB"));
+    assertNull("内存给得不大：不往内存上猜", MemHint.of(a, 4608, 15234));
+    assertNull(MemHint.of(new AppExit(AppExit.kind(swipe), "", run(1), swipe, new ArrayList<>(), false), 9728, 15234));
+    assertNull(MemHint.of(new AppExit(AppExit.Kind.UNKNOWN, "", run(1), null, new ArrayList<>(), false), 9728, 15234));
+    // 建议多少：比自动大的改自动，已经是自动的小一档，最小的没得改
+    assertEquals(0, MemHint.advice(4609, 15234));
+    assertEquals(3072, MemHint.advice(4608, 15234));
+    assertEquals(2048, MemHint.advice(2560, 15234));
+    assertEquals(-1, MemHint.advice(2048, 15234));
+    assertNull(MemHint.parse("x"));
+    assertNull(MemHint.parse(null));
+  }
+
   /** 到过桌面以后划掉：不提直通、不拦自动开机；原因在摘要第一行，那次开机的摘要自动进历史 */
   @Test public void swipedAwayIsNotHeldAgainstThePassthrough() throws Exception {
     long t = System.currentTimeMillis() - 200_000;
@@ -387,6 +436,32 @@ public class AppExitTest {
       if (ms < GpuGuard.HUNG_MS) assertNull(e.gpuSoft(c));
       else assertTrue(e.gpuSoft(c).text, e.gpuSoft(c).text.contains("开了 120 秒还没到桌面") && e.gpuSoft(c).text.contains("不算没成"));
     }
+  }
+
+  /** 一加的 o-kill 没写原因：还没到桌面的照样换稳妥的开法，不然次次都一样被关；到过桌面的不怪直通 */
+  @Test public void theMakersKillerWhileBootingStillFallsBack() throws Exception {
+    long t = System.currentTimeMillis() - 300_000;
+    died(t + 40_000, 13, 2040, 0, "[UNKNOWN] o-kill(40)");
+    left(t);
+    store.prefs().edit().putString("accelBooting", "x").putBoolean("accelLazy", true).commit();
+    open();
+    assertFalse(store.prefs().getBoolean("accelLazy", false) || store.prefs().contains("accelBooting"));
+    assertTrue(e.guardNote().text, e.guardNote().text.contains("手机自带的清理把 App 关了"));
+    e.clearGuardNote();
+    // 直通和加速都开着：一次只怪一样，先是直通
+    left(t);
+    store.prefs().edit().putString("gpuBooting", c.id).putString("accelBooting", "x").putBoolean("accelLazy", true).commit();
+    open();
+    assertTrue(e.gpuFailure(c).text, e.gpuFailure(c).text.contains("手机自带的清理把 App 关了"));
+    assertTrue(store.prefs().getBoolean("accelLazy", false));
+    assertNull(e.guardNote());
+    e.gpuTryAgain(c);
+    left(t);
+    store.prefs().edit().putString("gpuRunning", c.id + " " + t).commit();
+    open();
+    assertNull(e.gpuSoft(c));
+    assertNull(e.gpuFailure(c));
+    assertFalse(e.takeGpuHold(c));
   }
 
   /** 崩溃、内存不够、没有记录：和以前一样记着，话里带上原因 */

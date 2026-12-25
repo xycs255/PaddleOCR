@@ -18,7 +18,7 @@ import org.junit.Test;
 /** 到桌面之前反复崩溃：几次算、算谁的、崩在哪儿、接着怎么办。行的写法：安卓 17 写 SIGKILL，14 写 signal 9 */
 public class CrashLoopTest {
   /** 虚拟电池默认不开，不在里面 */
-  private static final Set<Remedy> ALL = EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK, Remedy.BATTERY));
+  private static final Set<Remedy> ALL = EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK, Remedy.BATTERY, Remedy.JIT));
   private static final String AT = "开机动画";
   private int pid = 500;
 
@@ -366,6 +366,20 @@ public class CrashLoopTest {
     d.tried.addAll(EnumSet.of(Remedy.ACCEL, Remedy.SAFE));
     assertEquals(Remedy.BATTERY, d.stalled(v, with(ALL), AT));
     assertEquals(Remedy.BATTERY, new BootDoctor(null).stalled(v, EnumSet.of(Remedy.BATTERY), AT));
+  }
+
+  /** 编译 bpf 程序：访问内存出的错最先怪它；别的系统毛病原样再开一次以后就是它 */
+  @Test public void systemFaultsBlameTheBpfCompilerFirst() throws IOException {
+    Set<Remedy> on = with(ALL);
+    on.add(Remedy.JIT);
+    assertEquals("[JIT, ACCEL, SAFE]", ways(new BootDoctor(null), EnumSet.of(Remedy.JIT, Remedy.ACCEL, Remedy.SAFE)));
+    assertEquals("[JIT]", ways(new BootDoctor(null), EnumSet.of(Remedy.JIT)));
+    BootDoctor d = new BootDoctor(null);
+    assertTrue(d.loopText(fault(0), on).contains("看起来和图形没有关系，可能和编译 bpf 程序有关。关掉再开机时会先用：不编译 bpf 程序。"));
+    assertEquals(Remedy.AGAIN, d.next(fault(0), false, true, on, AT).remedy);
+    assertEquals(Remedy.JIT, d.next(fault(0), false, true, on, AT).remedy);
+    on.remove(Remedy.JIT);
+    assertEquals(Remedy.BATTERY, d.next(fault(0), false, true, on, AT).remedy);
   }
 
   /** 次数用完了还没轮到它：说清楚下次接着试它，下次真的是它 */

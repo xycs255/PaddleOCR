@@ -69,6 +69,9 @@
 #ifndef KC_BATT
 #define KC_BATT "/sys/devices/platform/9020000.goldfish_battery"  // 要命令行里有 vmbatt=（补丁 0125）
 #endif
+#ifndef KC_JIT
+#define KC_JIT "/sys/module/kernel/parameters/um_bpf_jit"  // 补丁 0129
+#endif
 #ifndef KC_SWITCH
 #define KC_SWITCH "/sys/module/kernel/parameters/um_bpf_trace"
 #endif
@@ -222,10 +225,28 @@ static int t_jited_len(long x) {  // 安卓 16 QPR2 起的 netbpfload：jited_pr
     if (bpf(BPF_OBJ_GET_INFO_BY_FD, &a) < 0) return err("GET_INFO");
     return pi.jited_prog_len ? OK : miss("jited_prog_len=0");
 }
-static int t_callback(long x) {  // 回调要 JIT。没有时靠 um_bpf_uname（补丁 0118）让 17 不用它；QPR2 以后离了它就不行
+// 让内核自测 bpf 的 JIT，过了就打开（补丁 0129）。这台虚拟机跑完就扔，关不回去也不要紧。自测出错时内核可能停在这里，所以排在表的最后。
+// 参数只给离线测试用：换成别的文件
+static int t_jit(long path) {
+    const char *p = path ? (const char *)path : KC_JIT;
+    char said[140] = {0};
+    int fd = open(p, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT ? skip("no um_bpf_jit") : err("open um_bpf_jit");
+    if (write(fd, "1", 1) == 1) return OK;
+    int e = errno;
+    // 哪一步没过，读这个文件就知道
+    if (pread(fd, said, sizeof said - 1, 0) > 0) said[strcspn(said, "\n")] = 0;
+    return miss("errno=%d %s", e, said);
+}
+// 回调要 JIT。没有时靠 um_bpf_uname（补丁 0118）让 17 不用它；QPR2 以后离了它就不行。
+// 要排在 t_jit 后面。装得上还要跑得对：1 加到 5
+static int t_callback(long x) {
     (void)x;
-    struct bpf_insn in[] = {MOVI(1, 1), I(BPF_LD | BPF_DW | BPF_IMM, 2, BPF_PSEUDO_FUNC, 0, 6), I(0, 0, 0, 0, 0), MOVI(3, 0), MOVI(4, 0),
-        CALL(BPF_FUNC_loop), MOVI(0, 1), EXIT(), MOVI(0, 0), EXIT()};
+    struct bpf_insn in[] = {I(BPF_ST | BPF_MEM | BPF_DW, 10, 0, -8, 0), MOVI(1, 5), I(BPF_LD | BPF_DW | BPF_IMM, 2, BPF_PSEUDO_FUNC, 0, 7), I(0, 0, 0, 0, 0),
+        MOVR(3, 10), I(BPF_ALU64 | BPF_ADD | BPF_K, 3, 0, 0, -8), MOVI(4, 0), CALL(BPF_FUNC_loop), I(BPF_LDX | BPF_MEM | BPF_DW, 0, 10, -8, 0), EXIT(),
+        /* 10：回调（第几次，上面那个栈里的和） */
+        I(BPF_ALU64 | BPF_ADD | BPF_K, 1, 0, 0, 1), I(BPF_LDX | BPF_MEM | BPF_DW, 3, 2, 0, 0), I(BPF_ALU64 | BPF_ADD | BPF_X, 3, 1, 0, 0),
+        I(BPF_STX | BPF_MEM | BPF_DW, 2, 3, 0, 0), MOVI(0, 0), EXIT()};
     // 回调函数必须有 BTF：1 = int，2 = int(void)，3 = 主程序，4 = 回调
     static const struct { uint16_t magic; uint8_t ver, fl; uint32_t hl, to, tl, so, sl; uint32_t t[13]; char s[9]; } __attribute__((packed)) B =
         {0xeb9f, 1, 0, 24, 0, 52, 52, 9, {1, 1 << 24, 4, 1 << 24 | 32, 0, 13 << 24, 1, 5, 12 << 24, 2, 7, 12 << 24, 2}, "\0int\0m\0c"};
@@ -233,13 +254,19 @@ static int t_callback(long x) {  // 回调要 JIT。没有时靠 um_bpf_uname（
     a.btf = (uintptr_t)&B; a.btf_size = sizeof B;
     int btf = bpf(BPF_BTF_LOAD, &a);
     if (btf < 0) return err("BPF_BTF_LOAD");
-    static const uint32_t FI[4] = {0, 3, 8, 4};
+    static const uint32_t FI[4] = {0, 3, 10, 4};
     memset(&a, 0, sizeof a);
-    a.prog_type = BPF_PROG_TYPE_SCHED_CLS; a.insns = (uintptr_t)in; a.insn_cnt = 10; a.license = (uintptr_t)"GPL";
+    a.prog_type = BPF_PROG_TYPE_SCHED_CLS; a.insns = (uintptr_t)in; a.insn_cnt = sizeof in / sizeof in[0]; a.license = (uintptr_t)"GPL";
     a.log_buf = (uintptr_t)vlog; a.log_size = sizeof vlog; a.log_level = 1;
     a.prog_btf_fd = btf; a.func_info = (uintptr_t)FI; a.func_info_rec_size = 8; a.func_info_cnt = 2;
     int p = bpf(BPF_PROG_LOAD, &a);
-    if (p >= 0) return OK;
+    if (p >= 0) {
+        char pkt[64] = {0};
+        memset(&a, 0, sizeof a);
+        a.test.prog_fd = p; a.test.data_in = (uintptr_t)pkt; a.test.data_size_in = sizeof pkt;
+        if (bpf(BPF_PROG_TEST_RUN, &a) < 0) return err("BPF_PROG_TEST_RUN");
+        return a.test.retval == 15 ? OK : miss("callback returned %u, not 15", a.test.retval);
+    }
     int e = errno;
     // 校验器最后说的那句话在倒数第二行（最后一行是 processed N insns）
     char *l = strstr(vlog, "processed ");

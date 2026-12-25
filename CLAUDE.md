@@ -3,18 +3,23 @@
 这个仓库名叫 PaddleOCR，实际装的是"虚拟安卓"项目：普通 Android App（`com.xycs.vmbench`），不需要 root 和 KVM，用 User-Mode Linux（arm64）在手机上跑完整的 Android 14 虚拟机。
 用户用中文交流，回答也用中文。**这个仓库是公开的**：不要写进个人信息、密钥、令牌。
 
+## 核心需求（用户 2026-12-25 说明，定优先级时先看这里）
+- 让用户在手机里有一台真正属于自己、保护隐私的手机：避开厂商和 App 收集数据。
+- 底层由用户自己控制：虚拟机有自己的 bootloader，用户可以选择解锁或上锁；可以任选喜欢的 ROM。
+- 界限要对用户说实话：虚拟机跑在手机的内核上面，手机的内核、固件如果存心偷看，内存、屏幕、触摸都挡不住。能挡的是：手机上别的 App 和一般的系统服务、关机后存着的数据（要先做磁盘加密，现在 /data 不加密）、发到网上的域名（现在先问手机系统的解析器）。界面和文档不要写「厂商看不到」。
+
 ## 目录速览
 - `bench/android/`：App 本体，Gradle 工程。
   - `app/src/main/java/com/xycs/vmbench/`：`VmEngine`（开机、日志、阶段识别）、`VmStore`、`RunMode`（内核参数）、`AndroidImage`（下载官方 A14 镜像）、`SystemImport`（导入 GSI）、`GsiCatalog` + `GsiDownloads` + `Downloader`（下载 GSI，清单在 `assets/gsi-catalog.json`）、`BootLoader`、`VmGfx`（gfxstream）。
   - `GuestShell`：在虚拟机里跑脚本拿真实结果，新功能都走它，不要再往控制台拼命令（文件名、文字会进日志）。后台长活走 `VmEngine.runJob`。
-  - `Transfers`/`GuestFiles`/`ApkBundle`（传文件、装包）、`GuestClip`（剪贴板）、`SnapshotStore`/`VmBackup`（快照、备份）、`VmSound`（声音）、`GuestRotation`/`VmRecorder`（横屏、录屏）、`KsuSafeBoot`、`PhoneSync`、`AppExit`（App 上次是怎么没的）、`PhoneMem`（手机内存的日志）、`MemGive`（手机内存紧张时请虚拟机归还）。
+  - `Transfers`/`GuestFiles`/`ApkBundle`（传文件、装包）、`GuestClip`（剪贴板）、`SnapshotStore`/`VmBackup`（快照、备份）、`VmSound`（声音）、`GuestRotation`/`VmRecorder`（横屏、录屏）、`KsuSafeBoot`、`PhoneSync`、`AppExit`（App 上次是怎么没的）、`PhoneMem`（手机内存的日志）、`MemGive`（手机内存紧张时请虚拟机归还）、`MemHint`（内存不够被关以后提醒一次）。
   - `ui/`：Compose 界面。
   - `labapp/`：远程实验室的手机端，运行在单独的 `:lab` 进程里。
 - `bench/android/vmclip/`：剪贴板的客户机助手，Gradle 编成 assets 里的 `vmclip.jar`。
 - `bench/android/lab/`：远程实验室协议和云端工具 `tools/vmlab.py`，离线自检脚本 `check-lab.sh`。
-- `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0128（0056a、0056b 有；0061、0062、0068、0069、0071 没有；0081–0084 是 v128 的四项同址加速，0085–0089 是它们的修正和内存、空闲方面老问题的修正；0090 是采样诊断，0091 是 v129 的同步修正；0092–0106 是 v134 的 GPU 直通，0107–0112 是 v135 的 fdsan 崩溃修正和出错现场，0113–0117 是 v136 的直通诊断，0118 是 v137 给 Android 17 的，0119 是 v138 让 kmalloc_nolock 和 BPF 的 socket 存储能用，0120 是给 Android 10–13 的 init 的，0121 是 v139 让 memfd 回答 ashmem 的请求，给 Android 16 的，0122–0124 是 v142 的：跟踪类 BPF（默认关）、quota2、内核自己的 dma-buf 堆，0125–0128 是 v143 的：虚拟电池（`vmbatt=`，默认不带）、fs-verity 内置签名（`um_verity_sig=1` 才用）、安卓 10 和 11 的 `/dev/ion`（vinit 打开，`um_ion=0` 关掉）、按要求把空闲内存还给手机（`/proc/um_give_back`，不写就什么也不做）），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
-- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v144）。
-- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 144。每发一个给手机的包加 1。
+- `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0129（0056a、0056b 有；0061、0062、0068、0069、0071 没有；0081–0084 是 v128 的四项同址加速，0085–0089 是它们的修正和内存、空闲方面老问题的修正；0090 是采样诊断，0091 是 v129 的同步修正；0092–0106 是 v134 的 GPU 直通，0107–0112 是 v135 的 fdsan 崩溃修正和出错现场，0113–0117 是 v136 的直通诊断，0118 是 v137 给 Android 17 的，0119 是 v138 让 kmalloc_nolock 和 BPF 的 socket 存储能用，0120 是给 Android 10–13 的 init 的，0121 是 v139 让 memfd 回答 ashmem 的请求，给 Android 16 的，0122–0124 是 v142 的：跟踪类 BPF（默认关）、quota2、内核自己的 dma-buf 堆，0125–0128 是 v143 的：虚拟电池（`vmbatt=`，默认不带）、fs-verity 内置签名（`um_verity_sig=1` 才用）、安卓 10 和 11 的 `/dev/ion`（vinit 打开，`um_ion=0` 关掉）、按要求把空闲内存还给手机（`/proc/um_give_back`，不写就什么也不做）），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
+- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v145）。
+- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 145。每发一个给手机的包加 1。
 
 ## 设备
 - 主力机：一加 PJZ110，骁龙 8 Elite（SM8750，Adreno 830），Android 16，内核 6.6.89，**没有 root**。官方 A14 虚拟机在这台上开机成功过。**绝不能远程控制这台。**
@@ -65,8 +70,10 @@
   - 还没核对的：主力机没出现，推测是 CTR_EL0.DIC = 1（`cohost-hello` 的 `icache` 自检会打印）。
 - **v127 的「一键自检」（`SelfCheck.java`，远程动作 `vm.check`）就是用来在真机上验证 v126 那些功能的**。v131 在主力机上 12 项过了 11 项，media.extractor 崩溃已修好。没过的「网络」是写死的联网检测域名在用户的网络里解析不了，v132 改成手机现试现挑（`NetProbe`），域名能解析了，浏览器也能上网；自检还误报「连不上外网」，v133 修了自检，待真机验证。加新功能时顺手给它加一项。
 - **主力机上确认能开机的（2026-12-25）**：v142 的安卓 13（模拟器镜像 emulator-33-r02）、15、16、17（Google 的 GSI，17 是 QPR2 带谷歌套件的，开着直通和 Vulkan 18 秒到桌面），v141 的安卓 14（原版；14 的 GSI 只在电脑上开完过机）。15、16 是哪个构建没有记录。12L、12、11、10 和别家的 GSI 都没试过。v141 时 13 缺 `xt_quota2`（补丁 0123）、17 缺 `gpuMem` 的 bpf 表（`bpfmaps`），才反复重启。
-- **App 没了的原因**（`AppExit`、`PhoneMem`，v143）没在真机试过。改日志里「手机内存：」「系统提醒」这两个开头时，`LogDigest` 和 `PhoneMem` 要一起改；哪些原因不怪直通和加速，在 `AppExit.Kind.innocent()` 里定。从最近任务划掉、一键清除、系统设置里强行停止、手机自己清理，在一加上很可能都记成强行停止，不要当成能分清。App 自己结束主进程的地方要先调 `AppExit.relaunching()`，不然会被列成不明的信号 9。
-- **归还内存**（`MemGive`、补丁 0128，v143）没在真机试过。开机后 150 秒内、测试、快照、备份、实验室和对比时不做（`VmEngine.memBusy`），新加的测试或后台活要在 `memBusy` 里算上。改了 `/proc/um_give_back` 的输出格式，`MemGive.num`、kcheck 的 `sys.give_back` 和 `giveback` 测试要一起改。
+- **App 没了的原因**（`AppExit`、`PhoneMem`，v143）主力机上能用：查出 2026-12-25 11:31 那次是手机内存不够（虚拟机给了 9728 MB，来电话）。改日志里「手机内存：」「系统提醒」这两个开头时，`LogDigest` 和 `PhoneMem` 要一起改；哪些原因不怪直通和加速，在 `AppExit.Kind.innocent()` 里定。从最近任务划掉、一键清除、系统设置里强行停止、手机自己清理，在一加上很可能都记成强行停止，不要当成能分清。App 自己结束主进程的地方要先调 `AppExit.relaunching()`，不然会被列成不明的信号 9。一加的 `o-kill` 算 `CLEANER`，但没写原因：到过桌面的不怪直通和加速，还没到桌面的看 `AppExit.innocentBoot()`，照样退回稳妥的开法。内存不够的提醒存在设置 `memHint.<编号>` 里，改了内存就删。
+- **归还内存**（`MemGive`、补丁 0128，v143）：内核那边「内核能力」在主力机上过了，App 这边还没见它真的归还过：v144 在主力机上可用只剩 1620 MB 也没动作，原因没证实。先看日志里的「内存归还：第一眼」和「该还没还」（v145 起）。手机可用内存一律读 `/proc/meminfo`，不要用 `MemoryInfo.availMem` 判断。按 `MemGive.Gate` 的五级来要（占得太多、紧张、刚到后台、掉得很快、很紧张），每级各记各的等待；改等待的规则要重跑 `MemGiveTest`。开机后 150 秒内、测试、快照、备份、实验室和对比时不做（`VmEngine.memBusy`），新加的测试或后台活要在 `memBusy` 里算上。改了 `/proc/um_give_back` 的输出格式，`MemGive.num`、kcheck 的 `sys.give_back` 和 `giveback` 测试要一起改。
+- **编译 bpf 程序**（补丁 0129，v145，默认关）没在真机试过。开关 `um_bpf_jit=0|test|1`，开了就关不回去。`bpf.jit`、`bpf.callback` 必须留在 kcheck 表的最后；能力自测的开机参数里不要加 `um_bpf_jit`，自测出错会让后面什么都测不到。改 `bpf_jit_comp.c`、`arch/arm64/um/bpf_jit*.c`、`trap.c` 的 `segv()`、`cohost.c` 的 `cohost_kernel_fault()` 后跑 `KSRC=<内核树> bash bench/uml/tests/bpfjit/check-bpfjit.sh`（要 binutils-aarch64-linux-gnu）；它查不了真的 SIGSEGV、指令缓存、多个 CPU 和手机让不让执行。以后再加处理内核缺页的地方，也要问 `um_bpf_fixup()`。
+- **内核的 BTF 不加**（v145 量过：内核大 3.92 MB，每次开机多占 3.73 MB，平时没有用处），除非有版本没有它开不了机。
 - **虚拟电池**（v143，默认关）没在真机试过。`vmbatt=` 的格式和文件路径在三处要一致：补丁 0125 的 `battery_kern.c`、`GuestDefaults.java`、`android/vinit/kcheck.c`。不要加 `capacity_level`，电量不要低于 2%，不然安卓会自己关机。不要和 `cmd battery set` 一起用。剩余容量（`PhoneSync.charge`）要等系统服务回答，不要在界面线程上调。
 - vinit 里新建设备节点要在 `umask(0)` 之后：10–13 的 ueventd 不改已有节点的权限。
 - 内核自己的 dma-buf 堆（`DMABUF_HEAPS`）和 `UML_KGSLPT` 要同时编进去，开机时二选一，见补丁 0124；改了 `hostdev.c` 的 `dma_heap_wanted()` 或 `dma-heap.c` 就跑 `bench/uml/tests/dmaheap`。

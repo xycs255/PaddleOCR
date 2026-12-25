@@ -26,7 +26,7 @@ import org.json.JSONObject;
 final class BootDoctor {
   /** 能少带的东西。AGAIN 是什么都不变再开一次，看是不是碰巧；BACK 是什么都带上，只在平时用的是记着的办法时才有 */
   enum Remedy {
-    GPU("兼容图形"), ACCEL("不带同址加速"), BATTERY("不带虚拟电池"), AGAIN("原样再开"), SAFE("安全模式"), RAMDISK("不带 KernelSU"), ARGS("不带附加内核参数"), BACK("原来的方式");
+    GPU("兼容图形"), ACCEL("不带同址加速"), BATTERY("不带虚拟电池"), JIT("不编译 bpf 程序"), AGAIN("原样再开"), SAFE("安全模式"), RAMDISK("不带 KernelSU"), ARGS("不带附加内核参数"), BACK("原来的方式");
 
     final String title;
 
@@ -200,13 +200,14 @@ final class BootDoctor {
 
   /** 系统自己的毛病。r = 还有哪一样值得换，没有是 null */
   static String faultText(Remedy r) {
-    return "看起来和图形没有关系" + (r == null ? "，换开机方式多半没有用。" : r == Remedy.BATTERY ? "，可能和虚拟电池有关。" : "，可能和快速模式有关。");
+    return "看起来和图形没有关系" + (r == null ? "，换开机方式多半没有用。" : r == Remedy.BATTERY ? "，可能和虚拟电池有关。" : r == Remedy.JIT ? "，可能和编译 bpf 程序有关。" : "，可能和快速模式有关。");
   }
 
   /**
    * 系统自己的毛病还能怎么办：换图形没有用。自己中止的、Java 异常换什么都是它，最多原样再开一次，看是不是碰巧；
    * 访问内存出的错说不死，同址模式和加速都会动内存（zygote 的 JIT 线程反复段错误就是这么来的），这两样还没去掉的先去掉。
    * 虚拟电池例外：它给的数 system_server 自己要读，读了就崩的话每次都在同一处，所以两种错最后都不带它试一次。
+   * 编译 bpf 程序也是：编译错了，写坏内存、给系统错的数都可能。
    * again = 还可以原样再开一次；一次开机里已经崩了好几次、都一样的，不用。
    */
   private Remedy faultRemedy(BootVerdict v, Set<Remedy> on, boolean again) {
@@ -214,10 +215,11 @@ final class BootDoctor {
     if (later != null) t.addAll(later.tried);
     if (v.blame().memory) {
       for (Remedy r : FAULT) if (on.contains(r) && !t.contains(r)) return r;
-      if (t.contains(Remedy.ACCEL) || t.contains(Remedy.SAFE)) again = false;
+      if (!java.util.Collections.disjoint(t, java.util.Arrays.asList(FAULT))) again = false;
     }
     if (again && !tried.contains(Remedy.AGAIN)) return Remedy.AGAIN;
-    return on.contains(Remedy.BATTERY) && !t.contains(Remedy.BATTERY) ? Remedy.BATTERY : null;
+    for (Remedy r : LAST) if (on.contains(r) && !t.contains(r)) return r;
+    return null;
   }
 
   /** 还开着，但已经看得出开不成了：马上说，虚拟机留着（停不停用户定）。on = 这次带着哪些能不带的 */
@@ -243,12 +245,14 @@ final class BootDoctor {
     return r;
   }
 
-  private static final Remedy[] USUAL = {Remedy.GPU, Remedy.AGAIN, Remedy.ACCEL, Remedy.BATTERY, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
+  // 编译 bpf 程序是还在试的功能，默认关：开着就先怪它
+  private static final Remedy[] USUAL = {Remedy.GPU, Remedy.AGAIN, Remedy.JIT, Remedy.ACCEL, Remedy.BATTERY, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
       // 安卓的 init 都没起来：先看改过启动过程的两样
-      EARLY = {Remedy.GPU, Remedy.AGAIN, Remedy.BATTERY, Remedy.RAMDISK, Remedy.ARGS, Remedy.ACCEL, Remedy.SAFE, Remedy.BACK},
+      EARLY = {Remedy.GPU, Remedy.AGAIN, Remedy.JIT, Remedy.BATTERY, Remedy.RAMDISK, Remedy.ARGS, Remedy.ACCEL, Remedy.SAFE, Remedy.BACK},
       // 等了十分钟才停掉的、一次开机里反复崩溃的，不像是碰巧：先不带加速
-      SLOW = {Remedy.GPU, Remedy.ACCEL, Remedy.AGAIN, Remedy.BATTERY, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
-      SELF_TEST = {Remedy.ACCEL}, FAULT = {Remedy.ACCEL, Remedy.SAFE};
+      SLOW = {Remedy.GPU, Remedy.JIT, Remedy.ACCEL, Remedy.AGAIN, Remedy.BATTERY, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
+      // 系统自检里有装 bpf 程序的（bpfloader）和试它们的（netd1shot）
+      SELF_TEST = {Remedy.JIT, Remedy.ACCEL}, FAULT = {Remedy.JIT, Remedy.ACCEL, Remedy.SAFE}, LAST = {Remedy.JIT, Remedy.BATTERY};
 
   private Remedy pick(BootVerdict v, Set<Remedy> on, String at) {
     if (v.stuck()) return null;

@@ -98,6 +98,55 @@ class MemShotTest {
     }
   }
 
+  /** 上次内存不够被关：首页和概览里说一句；点了按钮才改，改完就没了 */
+  @Test fun hintAfterAMemoryKill() {
+    val root = open(15234, 5200)
+    val c = store.create("主力机").apply { memMb = 9728; save() }
+    val x = AppExit(AppExit.Kind.MEMORY, "", AppExit.Run(c.id, 1, 1, -1, false, "144"),
+      AppExit.Raw().apply { at = System.currentTimeMillis() }, listOf(), false)
+    store.prefs().edit().putString(MemHint.PREF + c.id, MemHint.of(x, 9728, 15234).toText()).commit()
+    AppState.reset(Route.Home)
+    shot(root, "6-hint-home", 2700)
+    assertTrue(texts(root), texts(root).contains("改成自动（4.5 GB）") && texts(root).contains("知道了"))
+    AppState.reset(Route.Detail(c.id))
+    shot(root, "7-hint-detail", 2700)
+    assertTrue(texts(root), texts(root).contains("手机内存不够，系统把 App 关了"))
+    assertEquals(9728, VmConfig.load(c.dir).memMb)
+    click(root, "改成自动（4.5 GB）")
+    shot(root, "8-hint-done", 2700)
+    assertEquals(0, VmConfig.load(c.dir).memMb)
+    assertFalse(texts(root), texts(root).contains("知道了"))
+    // 在设置里自己改的：记录也删掉，没回过首页就改回原来的数也不再提
+    c.memMb = 9728
+    c.save()
+    store.prefs().edit().putString(MemHint.PREF + c.id, MemHint.of(x, 9728, 15234).toText()).commit()
+    AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
+    shot(root, "9-settings", 3600)
+    click(root, "恢复自动")
+    assertEquals(0, VmConfig.load(c.dir).memMb)
+    assertFalse(store.prefs().contains(MemHint.PREF + c.id))
+  }
+
+  private fun click(root: View, text: String) {
+    var hit = false
+    fun walk(n: SemanticsNode): Boolean {
+      val here = n.config.getOrNull(SemanticsProperties.Text)?.any { it.text == text } == true || n.children.map(::walk).any { it }
+      val act = n.config.getOrNull(androidx.compose.ui.semantics.SemanticsActions.OnClick)?.action
+      if (here && act != null && !hit) {
+        hit = true
+        act()
+        return false
+      }
+      return here
+    }
+    fun find(v: View) {
+      if (v is androidx.compose.ui.node.RootForTest) walk(v.semanticsOwner.unmergedRootSemanticsNode)
+      if (v is android.view.ViewGroup) for (k in 0 until v.childCount) find(v.getChildAt(k))
+    }
+    find(root)
+    assertTrue(hit)
+  }
+
   @Test fun smallPhone() {
     val root = open(3700, 1500)
     val c = store.create("主力机")

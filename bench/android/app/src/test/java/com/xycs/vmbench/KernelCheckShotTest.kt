@@ -54,7 +54,7 @@ class KernelCheckShotTest {
     }
     AppState.reset(Route.Developer, Route.KernelCheck(c.id))
     shot(root, "1-none")
-    result("KC begin api=0 rows=4\nKC trace 1\nKC run a.ok\nKC run bpf.callback\nKC miss part bpf.callback api=37-99 errno=22 callbacks are not allowed | bpf 的回调，以后做（要 JIT）；现在让 17 不用它，补丁 0118\n" +
+    result("KC begin api=0 rows=4\nKC trace 1\nKC run a.ok\nKC run bpf.callback\nKC miss part bpf.callback api=37-99 errno=22 callbacks are not allowed | bpf 的回调，要 JIT；平时让 17 不用它，补丁 0118\n" +
       "KC run fs.pstore\nKC miss off fs.pstore api=29-99 not registered | 留上次崩溃日志的地方：虚拟机里没有存它的硬件，App 自己留着日志\n" +
       "KC run sys.rseq\nKC miss off sys.rseq api=35-99 ENOSYS | bionic 能用就用的加速：安卓的官方内核也没开\n" +
       "KC done api=0 ok=1 fatal=0 part=1 skip=0 stuck=0 crash=0 off=2 ms=1\nvinit: kcheck exit 0\n", KernelCheck.Report.ENDED)

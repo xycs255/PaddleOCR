@@ -29,6 +29,9 @@ static char stub[64];
 static unsigned long nofault;
 static unsigned long cohost_nofault_target(void) { unsigned long t = nofault; nofault = 0; return t; }
 
+/* no JIT in this test; bpfjit has the cases with one */
+static int cohost_bpf_fixup(unsigned long addr, unsigned long pc, void *mc, int mapped) { return 0; }
+
 static int reports;
 static long last_err;
 int os_crash_mc(int kind, const char *what, int sig, int code, long err, const void *mc)

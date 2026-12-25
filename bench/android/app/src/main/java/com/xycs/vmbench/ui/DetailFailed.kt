@@ -52,6 +52,7 @@ fun DetailFailed(c: VmConfig) {
   AppPage(header = { DetailHeader(c) }) {
     item("result") { FailedResultCard(c, hist) }
     item("tabs") { VmTabs(c, VmTab.Overview) }
+    item("mem-hint") { MemHintCard(c, Modifier.padding(top = 12.dp)) }
     item("cause") { FailedCauses(c) }
     item("recovery") { RecoveryCallout(c) }
     item("advice-h") { DetailLabel("建议你这样做") }

@@ -47,7 +47,7 @@ final class AppExit {
     UPDATE,
     MEMORY, CRASH, NATIVE, ANR, SELF, REBOOT, UNKNOWN;
 
-    /** 记录里写得明明白白是用户、手机的清理或者装新版本：和虚拟机怎么开的没有关系 */
+    /** 是用户、手机的清理或者装新版本：和虚拟机怎么开的没有关系。还没开到桌面的看 {@link AppExit#innocentBoot} */
     boolean innocent() {
       return this == USER || this == CLEANER || this == UPDATE;
     }
@@ -189,6 +189,15 @@ final class AppExit {
   private static final int TOO_MANY_CACHED = 2, TOO_MANY_EMPTY = 3, TRIM_EMPTY = 4, LARGE_CACHED = 5, MEMORY_PRESSURE = 6, EXCESSIVE_CPU = 7,
       IMPERCEPTIBLE = 15, REMOVE_LRU = 16, IDLE_STANDBY = 18, FORCE_STOP = 21, REMOVE_TASK = 22, STOP_APP = 23, KILL_BACKGROUND = 24, PACKAGE_UPDATE = 25, OOM_KILL = 30;
 
+  /** 一加自己的清理杀的：REASON_OTHER，细分 2040，说明是「[UNKNOWN] o-kill(40)」（2026-12-25 主力机，安卓 16）。括号里的数没有公开的说明 */
+  private static final Pattern O_KILL = Pattern.compile("\\bo-kill\\((\\d+)\\)");
+
+  /** o-kill 后面的数；不是它就是 null */
+  static String okill(Raw r) {
+    Matcher m = O_KILL.matcher(r.desc);
+    return r.reason == ApplicationExitInfo.REASON_OTHER && m.find() ? m.group(1) : null;
+  }
+
   static Kind kind(Raw r) {
     boolean update = r.sub == PACKAGE_UPDATE || r.desc.contains("installPackage") || r.desc.contains("update pkg");
     switch (r.reason) {
@@ -208,6 +217,7 @@ final class AppExit {
       case ApplicationExitInfo.REASON_USER_REQUESTED: return update ? Kind.UPDATE : Kind.USER;
       case ApplicationExitInfo.REASON_OTHER:
         if (update) return Kind.UPDATE;
+        if (okill(r) != null) return Kind.CLEANER;
         switch (r.sub) {
           case FORCE_STOP: case REMOVE_TASK: case STOP_APP: return Kind.USER;
           case MEMORY_PRESSURE: case OOM_KILL: return Kind.MEMORY;
@@ -237,6 +247,7 @@ final class AppExit {
       case CLEANER:
         if (r.reason == ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE || r.sub == EXCESSIVE_CPU) return "系统嫌 App 在后台用得太多，把它关了";
         if (r.sub == KILL_BACKGROUND) return "App 在后台被清理掉了（手机的清理功能，或者别的 App 要求的）";
+        if (okill(r) != null) return "手机自带的清理把 App 关了（记的是 o-kill " + okill(r) + "，这个数是什么意思没有公开的说明）";
         if (r.reason == 14) return "App 在后台被冻结，后来被系统关掉了";
         return "App 在后台被系统清理掉了";
       case UPDATE: return "App 装了新版本，原来的进程被系统关掉了";
@@ -282,6 +293,11 @@ final class AppExit {
 
   AppExit with(List<String> trace, boolean old) {
     return new AppExit(kind, words, run, raw, trace, old);
+  }
+
+  /** 还没开到桌面就没了，能不能说和怎么开的没有关系。o-kill 没写原因，可能就是这样开吃光了内存：不能，下次照样换稳妥的开法 */
+  boolean innocentBoot() {
+    return kind.innocent() && (raw == null || okill(raw) == null);
   }
 
   /** 虚拟机起来以后多久没的，毫秒；不知道是 -1 */

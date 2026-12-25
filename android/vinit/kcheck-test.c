@@ -63,12 +63,22 @@ static int t_batt(long bad) {  // 2 = 电量是 0，9 = 多出 capacity_level，
     return t_battery(0);
 }
 
+// 冒充自测没过的开关：读得出原因，写不进去
+static int t_jit_bad(long x) {
+    static const char V[] = "off, self test failed: faults: NULL: 0x6\n";
+    int fd = open(KC_TMP "/jit", O_WRONLY | O_CREAT, 0644);
+    if (fd < 0 || write(fd, V, sizeof V - 1) < 0) return err("jit");
+    signal(SIGXFSZ, SIG_IGN);
+    setrlimit(RLIMIT_FSIZE, &(struct rlimit){x, x});
+    return t_jit((long)KC_TMP "/jit");
+}
+
 // 这台电脑的内核有 BTF，造不出真的拒绝，拿校验器的原话试
 static int t_log(long s) { snprintf(vlog, sizeof vlog, "%s", (const char *)s); return no_helper(); }
 // 手机上没跑过的内核代码（大多要 um_bpf_trace=1 才有）：要排在别的后面
 static int late(const struct check *c) {
     long t = c->fn == t_prog || c->fn == t_prog_btf ? c->arg >> 16 : c->fn == t_helper ? c->arg >> 32 : 0;
-    return c->fn == t_dma_heap || c->fn == t_battery || c->fn == t_ion || c->fn == t_give_back || c->fn == t_uffd_move || c->fn == t_perf || c->fn == t_run || c->fn == t_gpu_event || t == BPF_PROG_TYPE_TRACEPOINT || t == BPF_PROG_TYPE_RAW_TRACEPOINT || t == BPF_PROG_TYPE_TRACING;
+    return c->fn == t_dma_heap || c->fn == t_battery || c->fn == t_ion || c->fn == t_give_back || c->fn == t_uffd_move || c->fn == t_perf || c->fn == t_run || c->fn == t_gpu_event || c->fn == t_jit || c->fn == t_callback || t == BPF_PROG_TYPE_TRACEPOINT || t == BPF_PROG_TYPE_RAW_TRACEPOINT || t == BPF_PROG_TYPE_TRACING;
 }
 
 static void want(const char *name, int (*fn)(long), long arg, int res, const char *text) {
@@ -134,6 +144,10 @@ int main(void) {
         want("跟踪程序没摘下来", t_run_keep, type, MISS, "still runs after detach");
     }
     want("没有的跟踪类型不算缺", t_run, 200, SKIP, "prog type itself missing");
+    want("内核没有 JIT 的开关", t_jit, 0, SKIP, "no um_bpf_jit");
+    want("自测没过，说得出是哪一步", t_jit_bad, 0, MISS, "errno=27 off, self test failed: faults: NULL: 0x6");
+    want("自测过了", t_jit, S("/dev/null"), OK, "");
+    want("回调装得上，也算得对", t_callback, 0, OK, "");
     want("补空表的程序", t_gpu_map, 0, OK, "");
     want("没有的 userfaultfd 功能", t_uffd, 1L << 40, MISS, "features=");
     want("sysctl 没有这个文件", t_highest, S("/proc/sys/vm/no-such\0" "3 1"), MISS, "open errno=2");

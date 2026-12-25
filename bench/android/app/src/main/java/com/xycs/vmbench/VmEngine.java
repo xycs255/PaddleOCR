@@ -263,6 +263,9 @@ public final class VmEngine {
   private volatile int lastExit;
   /** 内核打过「reboot: Power down」：虚拟机自己关的机（安卓里点关机），不是意外停止 */
   private volatile boolean sawPowerDown;
+  /** 手机杀掉了虚拟机的一个借用进程，内核只好停下：退出码看不出来，日志里有 */
+  private volatile boolean hostKilled;
+  static final String HOST_KILLED = "is gone under a live task (signal 9)";
   private volatile int zygoteDeaths, sfDeaths;
   private Writer logFile;
 
@@ -310,7 +313,22 @@ public final class VmEngine {
 
       @Override
       public MemGive.Phone phone() {
-        return MemGive.Phone.now(ctx);
+        return MemGive.Phone.now(ctx, avail());
+      }
+
+      @Override
+      public long avail() {
+        return PhoneMem.availMb(new File("/proc"));
+      }
+
+      private PhoneMem mem;
+      private int memPid;
+
+      @Override
+      public long held() {
+        int pid = vmPid;
+        if (mem == null || memPid != pid) mem = new PhoneMem(memPid = pid);
+        return mem.heldMb();
       }
 
       @Override
@@ -446,7 +464,10 @@ public final class VmEngine {
     dlTotal = AndroidImage.ZIP_SIZE;
     if (dlDone > 0) dlError = DownloadRetry.PAUSED;  // 上次下到一半 App 没了：当成暂停，别一打开就自己用流量接着下
     gsi = new GsiDownloads(this);
-    if (gone != null) appGoneKeep(gone);
+    if (gone != null) {
+      memHintKeep(gone);
+      appGoneKeep(gone);
+    }
   }
 
   // ---- App 上次是怎么没的（AppExit） ----
@@ -463,6 +484,29 @@ public final class VmEngine {
     if (x.raw != null && AppExit.relaunched(store.prefs(), x.raw)) return null;  // 等虚拟机停等太久，App 自己先重开了
     if (x.kind == AppExit.Kind.CRASH) x = x.with(AppExit.javaTrace(CrashLog.file(ctx), r), false);  // 界面弹过一次就删
     return x;
+  }
+
+  /** 是内存不够没的：记下来，界面上说一句（{@link MemHint}）。{@link #appGone} 每件事只认一次，所以也只记一次 */
+  private void memHintKeep(AppExit x) {
+    VmConfig c = store.find(x.run.vm);
+    MemHint m = c == null ? null : MemHint.of(x, store.memMb(c), store.totalRamMb());
+    if (m != null) store.prefs().edit().putString(MemHint.PREF + c.id, m.toText()).apply();
+  }
+
+  /** 要对这台说的；没有是 null。内存已经改过、是以前同编号的那台的：顺手删掉，以后改回来也不再提 */
+  MemHint memHint(VmConfig c) {
+    String s = store.prefs().getString(MemHint.PREF + c.id, null);
+    if (s == null) return null;
+    MemHint m = MemHint.parse(s);
+    if (m != null && m.mem == store.memMb(c) && m.at >= c.created) return m;
+    store.prefs().edit().remove(MemHint.PREF + c.id).apply();
+    return null;
+  }
+
+  void memHintClear(VmConfig c) {
+    if (!store.prefs().contains(MemHint.PREF + c.id)) return;
+    store.prefs().edit().remove(MemHint.PREF + c.id).apply();
+    changed();
   }
 
   private static File exitFile(VmConfig c) {
@@ -1784,6 +1828,7 @@ public final class VmEngine {
     shuttingDown = false;
     lastExit = -1;
     sawPowerDown = false;
+    hostKilled = false;
     guard = null;
     doctor = r != null ? r.doctor : null;
     plan = null;
@@ -1823,7 +1868,7 @@ public final class VmEngine {
       boolean asked = stopping;
       boolean failed = !asked && stage < DONE;
       int kind = endKind(stage, asked, lastExit, sawPowerDown);
-      memGive.stopped(kind == END_CRASHED && lastExit != 137 && lastExit != 9);  // 手机杀的不怪它
+      memGive.stopped(kind == END_CRASHED && lastExit != 137 && lastExit != 9 && !hostKilled);  // 手机杀的不怪它
       BootDoctor d = doctor;
       guardEnded(c, asked);
       abortPlan("测速：虚拟机停了，两种模式对比没做完");
@@ -2044,7 +2089,8 @@ public final class VmEngine {
         post(end);
         boolean asked = rebootReqAt != 0;
         guardEnded(c, asked);
-        memGive.stopped(stage >= DONE && verdict.kind != BootVerdict.Kind.ASKED);  // 系统自己重启的不走 start() 末尾那条路
+        memGive.stopped(stage >= DONE && verdict.kind != BootVerdict.Kind.ASKED && !hostKilled);
+        hostKilled = false;  // 系统自己重启的不走 start() 末尾那条路
         BootDoctor.Plan pl = plan;
         if (pl != null && !pl.again) return "（" + pl.text + "）";
         // 日志接着写同一个文件，开好以后再关机就没了。用户点的重启也一样：重启的就是开不成的那次
@@ -2409,6 +2455,9 @@ public final class VmEngine {
     RunMode.injectKnobs(!noAccel && store.prefs().getBoolean("tlbBatch", false), RunMode.TLB_BATCH_ARGS, cmd, ex);
     // 只同步改过的页（v129 的修复，默认开）：关掉时告诉内核照旧整段同步；不是同址模式就不带。它不是加速，出问题时不会自动关
     RunMode.injectSyncOff(store.prefs().getBoolean(RunMode.SYNC_PREF, true), cmd, ex);
+    // 编译 bpf 程序（开发者选项，默认关）：实验室、测速对比那几次不带，要的是和平时一样的；出了问题自动恢复会先去掉它
+    int jit = gpuSelftest || doctor.measured || doctor.off.contains(BootDoctor.Remedy.JIT) ? 0 : bpfJit();
+    RunMode.injectKnobs(jit > 0, Arrays.asList(RunMode.JIT_ARG + "=" + RunMode.JIT_VALUES[jit]), cmd, ex);
     // 同址加速（开发者选项，默认关）：最后真是 cohost=all 才补。GPU 转发自检那次不带，免得结果说不清是谁的
     List<String> accel = noAccel ? new ArrayList<>() : RunMode.injectAccel(k -> store.prefs().getBoolean(k, false), cmd, ex);
     refreshBoot(c, cmd, ex, gfxSock != null, guestW, guestH);
@@ -2487,6 +2536,11 @@ public final class VmEngine {
       String sl = sn + (co ? "" : "；注意：这次不是同址模式，这个参数不起作用");
       writeLog(sl);
       post(sl);
+    }
+    String jn = RunMode.jitNote(cmd);
+    if (jn != null) {
+      writeLog(jn);
+      post(jn);
     }
     if (RunMode.bpfSkipOn(cmd)) {
       String bl = "GSI 应急：vm.bpf_skip=1，vinit 会跳过 init 里的 exec_start bpfloader（不是修复：没有 bpf map / prog，联网多半不可用；开发者选项里的开关只管这一次开机，已自动关掉）";
@@ -2642,7 +2696,7 @@ public final class VmEngine {
   private void accelKilled(AppExit x) {
     String names = store.prefs().getString(ACCEL_BOOT, null);
     if (names == null) return;
-    if (x != null && x.kind.innocent()) {  // 划掉的、被清理的、装新版本的：不是加速的错
+    if (x != null && x.innocentBoot()) {  // 划掉的、被清理的、装新版本的：不是加速的错
       store.prefs().edit().remove(ACCEL_BOOT).apply();
       return;
     }
@@ -2676,6 +2730,7 @@ public final class VmEngine {
     if (mode == 1 && RunMode.policy(ex) == null) on.add(BootDoctor.Remedy.SAFE);  // 手写了 cohost= 的，改模式管不了它
     if (!bootExtra.isEmpty()) on.add(BootDoctor.Remedy.ARGS);
     if (RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG) && !RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG)) on.add(BootDoctor.Remedy.BATTERY);
+    if (RunMode.hasKey(cmd, RunMode.JIT_ARG) && !RunMode.hasKey(ex, RunMode.JIT_ARG)) on.add(BootDoctor.Remedy.JIT);
     bootOn = on;
     bootTest = test;
     bootMeasured = doctor.measured;
@@ -2979,7 +3034,13 @@ public final class VmEngine {
     if (!c.hasRoot()) off.remove(BootDoctor.Remedy.RAMDISK);
     if (extraArgs().isEmpty()) off.remove(BootDoctor.Remedy.ARGS);
     if (!wantsBattery() || RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG)) off.remove(BootDoctor.Remedy.BATTERY);
+    if (bpfJit() == 0 || RunMode.hasKey(ex, RunMode.JIT_ARG)) off.remove(BootDoctor.Remedy.JIT);
     return off.isEmpty() ? null : String.join("、", BootDoctor.names(off));
+  }
+
+  /** 设置里的「编译 bpf 程序」：{@link RunMode#JIT_VALUES} 的第几个 */
+  int bpfJit() {
+    return RunMode.jitMode(store.prefs().getString(RunMode.JIT_PREF, "0"));
   }
 
   /** 设置里要不要虚拟电池 */
@@ -3137,7 +3198,7 @@ public final class VmEngine {
   private boolean gpuKilled(AppExit x) {
     String id = store.prefs().getString(GPU_BOOT, null);
     if (id == null) return false;
-    if (x != null && x.kind.innocent()) {  // 和用户自己停的一样：不算没成，等了很久的才提一句
+    if (x != null && x.innocentBoot()) {  // 和用户自己停的一样：不算没成，等了很久的才提一句
       android.content.SharedPreferences.Editor ed = store.prefs().edit().remove(GPU_BOOT);
       if (x.ms() >= GpuGuard.HUNG_MS) ed.putString(GPU_SOFT + id, new CohostGuard.Note(System.currentTimeMillis(), id, GpuGuard.closedText(x.ms(), x.words)).toText());
       ed.commit();
@@ -3415,6 +3476,7 @@ public final class VmEngine {
 
   private void checkStage(VmConfig c, String line, double sec) {
     guardLine(c, line, sec);
+    if (line.contains(HOST_KILLED)) hostKilled = true;
     ksuSafe.line(line);
     refreshLine(line);
     if (gpuNow) gpuFenceLine(line);

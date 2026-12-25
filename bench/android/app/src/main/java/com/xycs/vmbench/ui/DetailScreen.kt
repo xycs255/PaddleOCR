@@ -193,6 +193,7 @@ private fun DetailRunning(c: VmConfig) {
     item("tabs") { VmTabs(c, VmTab.Overview) }
     item("err") { DetailErrNote(c) }
     item("recovery") { RecoveryCallout(c) }
+    item("mem-hint") { MemHintCard(c, Modifier.padding(top = 12.dp)) }
     item("body") { DetailBlocks(c) }
   }
 }
@@ -205,6 +206,30 @@ internal fun DetailErrNote(c: VmConfig) {
   if (e.isRunning(c) && e.level == VmEngine.ERR) {
     Column(Modifier.padding(top = 12.dp)) {
       Callout(e.status, Tone.Danger, Ic.Warn, CalloutStyle.Box, action = "看日志" to { AppState.go(Route.Log(c.id)) })
+    }
+  }
+}
+
+/** 上次开着这台时手机内存不够、App 被关了：说一句，点一下改小内存。不点就什么也不改 */
+@Composable
+internal fun MemHintCard(c: VmConfig, modifier: Modifier = Modifier) {
+  AppState.tick
+  val p = LocalPal.current
+  val m = engine.memHint(c) ?: return
+  val total = remember { store.totalRamMb() }
+  val to = MemHint.advice(m.mem, total)
+  AppCard(modifier, radius = Dim.R24, padding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 10.dp)) {
+    T("${m.text(c.name, total)}（${relTime(m.at)}）", 13, p.text, lineHeight = 20)
+    Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+      if (to >= 0) PillButton(MemHint.button(to, total), {
+        if (!refuseModify(c)) {
+          c.memMb = to
+          c.save()
+          engine.memHintClear(c)
+          AppState.host.toast("「${c.name}」下次开机用 ${VmStore.memText(store.memMb(c))} 内存")
+        }
+      }, Modifier.weight(1f), height = 44.dp) else Spacer(Modifier.weight(1f))
+      LinkButton("知道了", { engine.memHintClear(c) }, tint = p.text2)
     }
   }
 }

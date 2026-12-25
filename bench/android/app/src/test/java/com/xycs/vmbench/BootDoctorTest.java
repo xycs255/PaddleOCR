@@ -14,9 +14,9 @@ import org.junit.Test;
 
 /** 原因 → 先不带哪一样 → 什么时候停 */
 public class BootDoctorTest {
-  private static final Set<Remedy> ALL = EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK)), NONE = EnumSet.noneOf(Remedy.class);
+  private static final Set<Remedy> ALL = EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK, Remedy.JIT)), NONE = EnumSet.noneOf(Remedy.class);
   /** 没开虚拟电池：默认就是这样 */
-  private static final Set<Remedy> USUAL = EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK, Remedy.BATTERY));
+  private static final Set<Remedy> USUAL = EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK, Remedy.BATTERY, Remedy.JIT));
   private static final String LATE = "图形服务（手机 GPU）", EARLY = "内核";
 
   private static BootVerdict v(Kind k, String service) {
@@ -59,6 +59,16 @@ public class BootDoctorTest {
     assertEquals("虚拟电池：内核里就没起来的先怪它", "AGAIN BATTERY RAMDISK", order(Kind.PANIC, EnumSet.of(Remedy.BATTERY, Remedy.RAMDISK, Remedy.ARGS), EARLY));
     assertEquals("AGAIN BATTERY SAFE", order(Kind.CRITICAL, EnumSet.of(Remedy.BATTERY, Remedy.SAFE), LATE));
     assertEquals("没有可换的：原样再开一次", "AGAIN", order(Kind.SERVICE, NONE, LATE));
+  }
+
+  /** 编译 bpf 程序：默认关的新功能，开着就先怪它；系统自检里有装 bpf 程序的、试它们的，没过也先不带它 */
+  @Test public void theBpfCompilerIsBlamedFirst() {
+    Set<Remedy> on = EnumSet.copyOf(ALL);
+    on.add(Remedy.JIT);
+    assertEquals("GPU JIT ACCEL", order(Kind.CRITICAL, on, LATE));
+    assertEquals("AGAIN JIT BATTERY", order(Kind.PANIC, EnumSet.of(Remedy.JIT, Remedy.BATTERY, Remedy.RAMDISK), EARLY));
+    assertEquals("GPU JIT ACCEL", order(Kind.STALLED, on, LATE));
+    for (String s : new String[] {"bpfloader", "netbpfload", "netd1shot"}) assertEquals(s, "JIT ACCEL", order(new BootDoctor(null), v(Kind.SERVICE, s), on, LATE));
   }
 
   /** 系统自检没过：最多关掉加速再试一次，不去试安全模式、KernelSU */

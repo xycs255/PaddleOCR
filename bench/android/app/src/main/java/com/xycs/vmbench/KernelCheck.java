@@ -22,7 +22,7 @@ import java.util.regex.Pattern;
  */
 final class KernelCheck {
   static final String TITLE = "内核能力", FILE = "kcheck.log";
-  /** um_bpf_trace=1：跟踪类的 bpf 和 perf_event_open（补丁 0122）平时开机关着，只在这里打开真跑一遍；vmbatt=1：虚拟电池（补丁 0125）也只在这里带上 */
+  /** um_bpf_trace=1：跟踪类的 bpf 和 perf_event_open（补丁 0122）平时开机关着，只在这里打开真跑一遍；vmbatt=1：虚拟电池（补丁 0125）也只在这里带上。JIT（补丁 0129）不在这里开：内核开机时就会自测，出了错后面什么都测不到；kcheck 在最后才打开它 */
   static final CohostCheck.Step STEP = new CohostCheck.Step("kcheck", TITLE, null, "/kcheck", false, Arrays.asList("vm.kcheck=only", "um_bpf_trace=1", "vmbatt=1"));
   /** vinit 自己限 2 分钟；这里再加上内核起来的时间 */
   static final long LIMIT_MS = 180_000;
@@ -31,7 +31,7 @@ final class KernelCheck {
   static final int BUDGET = 1500;
   private static final int MAX_KERNEL = 6, LINE_MAX = 200;
   /** kcheck_table.h 里的名字：把跟踪程序挂上去真跑的那几项（在表的最后），和补空表的那项 */
-  private static final String RUNS = "bpf.run.", EMPTY_MAP = "bpf.gpu_mem_map";
+  private static final String RUNS = "bpf.run.", EMPTY_MAP = "bpf.gpu_mem_map", JIT = "bpf.jit", CALLBACK = "bpf.callback";
   private static final String HEAD = "#kcheck\t1\t", TAIL = "#end\t";
   /** API 级别 29–37 的叫法 */
   private static final int API0 = 29;
@@ -154,6 +154,8 @@ final class KernelCheck {
     boolean done;
     /** 跟踪类的 bpf 这次开着（内核认 um_bpf_trace） */
     boolean trace;
+    /** 试过 JIT 那一项（成不成看结果） */
+    private boolean jit;
     /** 开始真跑跟踪程序以后内核报过错或者警告 */
     private boolean noisy;
     /** 内核停了的原因、kcheck 自己怎么没的 */
@@ -202,6 +204,7 @@ final class KernelCheck {
       Matcher m;
       if ((m = RUN.matcher(l)).matches()) {
         last = m.group(1);
+        jit |= last.equals(JIT);
         tried++;
         line(m.group(2));
       } else if ((m = MISS.matcher(l)).matches()) {
@@ -296,6 +299,8 @@ final class KernelCheck {
       if (part > 0) l.add("另外缺 " + part + " 项，只少一部分功能（或者说不准）");
       if (rest > 0) l.add("还有 " + rest + " 项只影响一部分功能的没法判断");
       if (trace) l.add("跟踪类的 bpf 程序和性能分析（perf_event_open，simpleperf 要它）只在这次测试里打开，平时开机默认关着" + traced() + emptyMap());
+      // 这两项好了就不在缺的里面，不说的话会以为平时也有
+      if (jit && good(JIT + " ")) l.add("编译 bpf 程序" + (good(CALLBACK + " ") ? "、bpf 回调" : "") + "只在这次测试里打开，平时开机默认关着（开发者选项「" + RunMode.JIT_TITLE + "」）");
       if (w == null && fatal != null) l.add("测完了，但中途内核报过错：" + fatal);
       if (w == null && STUCK.equals(end)) l.add("测完了，但测试内核关不了机，已经强行停掉");
       return l;
@@ -308,10 +313,10 @@ final class KernelCheck {
       return l.isEmpty() ? null : String.join("、", l);
     }
 
-    /** 名字以它开头的都试过，而且都好 */
+    /** 名字以它开头的都试过，而且都好；后面带个空格就是只问这一项 */
     private boolean good(String id) {
       if (!complete()) return false;
-      for (List<Miss> l : Arrays.asList(misses, skips, stuck, crashed)) for (Miss m : l) if (m.id.startsWith(id)) return false;
+      for (List<Miss> l : Arrays.asList(misses, skips, stuck, crashed)) for (Miss m : l) if ((m.id + " ").startsWith(id)) return false;
       return true;
     }
 

@@ -185,7 +185,7 @@ public class CohostEngineTest {
   @Test public void kernelCheckLeavesNoTrace() throws Exception {
     kernelIs("case \"$*\" in *vm.kcheck=only*) ;; *) exit 1;; esac\necho 'KC begin api=0 rows=1'; echo 'KC run a.b'\n"
         + "echo 'KC miss fatal a.b api=36-99 errno=1 | 说明'; echo 'KC done api=0 ok=0 fatal=1 part=0 skip=0 stuck=0 ms=1'; echo 'vinit: kcheck exit 0'\n");
-    ed().putString("extraArgs", "loglevel=7").commit();
+    ed().putString("extraArgs", "loglevel=7").putString(RunMode.JIT_PREF, "1").commit();
     e.setRunMode(1);
     Files.write(new File(c.logs(), "last.log").toPath(), "上一次正常开机\n".getBytes(StandardCharsets.UTF_8));
     Map<String, Object> before = prefs();
@@ -201,7 +201,7 @@ public class CohostEngineTest {
     assertTrue(r.env, r.env.startsWith("同址模式"));
     String l = new String(Files.readAllBytes(VmEngine.kernelCheckLog(c).toPath()), StandardCharsets.UTF_8);
     assertTrue(l, l.contains(" cohost=all vm.kcheck=only um_bpf_trace=1 vmbatt=1\n"));
-    assertFalse(l, l.contains("ubd") || l.contains("loglevel=7"));
+    assertFalse("JIT 由 kcheck 在最后自己打开，开机时不带", l.contains("ubd") || l.contains("loglevel=7") || l.contains("um_bpf_jit"));
     assertEquals(before, prefs());
     assertEquals("上一次正常开机\n", log());
     assertEquals(VmEngine.IDLE, e.level);

@@ -189,6 +189,25 @@ public class KernelCheckTest {
     assertEquals(off + ran, r.lines().get(1));
   }
 
+  /** JIT 和回调只在测试里开着：都好了也要说平时是关的，不好的那项本来就列在缺的里面 */
+  @Test public void theJitIsOnlyOnInTheTest() {
+    String len = "KC run bpf.jited_len \n", jit = "KC run bpf.jit \n", cb = "KC run bpf.callback \n", on = "KC begin api=0 rows=3\n" + len + jit + cb;
+    String done = "KC done api=0 ok=3 fatal=0 part=0 skip=0 stuck=0 crash=0 off=0 ms=9\n" + EXIT, one = done.replace("ok=3", "ok=2").replace("part=0", "part=1");
+    String off = "只在这次测试里打开，平时开机默认关着（开发者选项「编译 bpf 程序」）";
+    assertEquals("[没发现缺开机必需的（只查清单里的，不保证一定能开机）, 编译 bpf 程序、bpf 回调" + off + "]", ended(on + done).lines().toString());
+    // 名字开头一样的另一项缺了，不相干
+    KernelCheck.Report r = ended(on.replace(len, len + "KC miss part bpf.jited_len api=36-99 jited_prog_len=0 | x\n") + one);
+    assertEquals("编译 bpf 程序、bpf 回调" + off, r.lines().get(2));
+    r = ended(on + "KC miss part bpf.callback api=37-99 callback returned 3, not 15 | bpf 的回调\n" + one);
+    assertEquals("编译 bpf 程序" + off, r.lines().get(2));
+    // 自测没过、内核没有这个开关、旧的自测程序没有这一项、没测完：都没打开过，或者说不准，不提
+    for (String t : new String[] {on.replace(jit, jit + "KC miss part bpf.jit api=29-99 errno=5 off, the self test crashed | x\n") + one,
+        on.replace(jit, jit + "KC skip part bpf.jit api=29-99 no um_bpf_jit | x\n") + done.replace("ok=3", "ok=2").replace("skip=0", "skip=1"),
+        on.replace(jit, "KC run a.ok \n") + done, on}) {
+      assertFalse(t, ended(t).lines().toString().contains(off));
+    }
+  }
+
   /** 跟踪程序数得对、也摘下来了，可内核那时报了错或者警告：不能说能用 */
   @Test public void tracingThatUpsetsTheKernelIsNotFine() {
     String head = "KC begin api=0 rows=3\nKC trace 1\nKC run sys.x \n", mid = "KC run bpf.run.tracepoint \n", tail = "KC run bpf.run.raw_tracepoint \n";

@@ -111,7 +111,6 @@ static const struct check CHECKS[] = {
     {"bpf.jited_len", 36, 99, 1, t_jited_len, 0, "netbpfload 以为没有 JIT，补丁 0074"},
     // 从 16 算起：16 QPR2 起的 bpfloader 整个对象一起失败，表也没有；更早的 16 照代码看先放表，不受影响。这里分不出是哪个 16
     {"bpf.gpu_mem_map", 36, 99, 1, t_gpu_map, 0, "GPU 内存统计的表，16 QPR2 起没有它 system_server 会反复崩溃（更早的 16 不受影响）；平时开机由 vinit 补一张空的"},
-    {"bpf.callback", 37, 99, 0, t_callback, 0, "bpf 的回调，以后做（要 JIT）；现在让 17 不用它，补丁 0118"},
     {"bpf.btf_vmlinux", 36, 99, 0, t_file, S("/sys/kernel/btf/vmlinux"), "内核的 BTF：CPU、dmabuf 统计要它，以后做"},
 #include "kcheck_fn.h"  // helper：tools/need-scan.py --gen 生成的，跟踪类的那一半在最后
     // iptables：netd 起来就装规则。主线内核里 owner、mark、connmark 只有第 1 版，iptables 也只用那一版
@@ -165,4 +164,7 @@ static const struct check CHECKS[] = {
     {"bpf.event.gpu_mem", 34, 99, 0, t_gpu_event, 0, "GPU 内存统计挂的事件 gpu_mem/gpu_mem_total"},
     {"bpf.run.tracepoint", 30, 99, 0, t_run, BPF_PROG_TYPE_TRACEPOINT, "跟踪程序挂到任务切换上真跑一遍，再摘下来"},
     {"bpf.run.raw_tracepoint", 36, 99, 0, t_run, BPF_PROG_TYPE_RAW_TRACEPOINT, "跟踪程序用 raw_tracepoint 的挂法真跑一遍，再摘下来"},
+    // JIT（补丁 0129）平时关着。写一下开关，内核就地自测，过了才打开；只有这两行用得着它，所以在最后：打开以后就关不回去了
+    {"bpf.jit", ANY, 0, t_jit, 0, "把 bpf 程序编译成机器码；平时关着，开发者选项里能打开，补丁 0129"},
+    {"bpf.callback", 37, 99, 0, t_callback, 0, "bpf 的回调，要 JIT；平时让 17 不用它，补丁 0118"},
 };

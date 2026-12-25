@@ -276,6 +276,44 @@ public class RecoveryEngineTest {
     assertNull(e.recoveryWay(c));
   }
 
+  // ---- 编译 bpf 程序 ----
+
+  /** 默认不带；只自测、开各带各的；自己写了的以它为准；认不出来的设置算关 */
+  @Test public void theBpfCompilerOnlyWhenAskedFor() throws Exception {
+    kernelIs(DESK + "exit 0");
+    boot();
+    put(RunMode.JIT_PREF, "test");
+    boot();
+    put(RunMode.JIT_PREF, "1");
+    boot();
+    assertTrue(log(), log().contains("编译 bpf 程序：开（um_bpf_jit=1）"));
+    put("extraArgs", "um_bpf_jit=0");
+    boot();
+    assertFalse(log(), log().contains("编译 bpf 程序："));
+    put("extraArgs", "", RunMode.JIT_PREF, "yes");
+    boot();
+    String[] b = boots();
+    assertEquals(5, b.length);
+    assertFalse(b[0], b[0].contains("um_bpf_jit"));
+    assertTrue(b[1], (b[1] + " ").contains(" um_bpf_jit=test "));
+    assertTrue(b[2], (b[2] + " ").contains(" um_bpf_jit=1 "));
+    assertTrue(b[3], b[3].endsWith(" um_bpf_jit=0") && b[3].indexOf("um_bpf_jit") == b[3].lastIndexOf("um_bpf_jit"));
+    assertFalse(b[4], b[4].contains("um_bpf_jit"));
+  }
+
+  @Test public void theBpfCompilerIsLeftOutWhenItDoesNotBoot() throws Exception {
+    put(RunMode.JIT_PREF, "1");
+    kernelIs(INIT + "case \"$*\" in *um_bpf_jit=*) exit 1;; esac; " + DESK + "exit 0");
+    boot();
+    assertEquals("原样再开一次，再不带它", 3, boots().length);
+    assertEquals("不编译 bpf 程序", e.recoveryWay(c));
+    assertEquals("开关没动", "1", store.prefs().getString(RunMode.JIT_PREF, "0"));
+    boot();
+    assertFalse(boots()[3], boots()[3].contains("um_bpf_jit"));
+    put(RunMode.JIT_PREF, "0");  // 自己关掉了：没什么可说的
+    assertNull(e.recoveryWay(c));
+  }
+
   /** 自己写的 vmbatt= 一直留着：到桌面以后不拿手机的数去改 */
   @Test public void aTypedBatteryIsNotOverwritten() throws Exception {
     phoneBattery(80);

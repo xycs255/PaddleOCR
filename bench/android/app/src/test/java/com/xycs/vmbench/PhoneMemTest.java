@@ -44,10 +44,14 @@ public class PhoneMemTest {
       }
     };
     assertEquals("可用 3120 MB / 共 15234 MB，交换区剩 1024 / 8192 MB；虚拟机占 8912 MB（给了 9728 MB）；App 在后台，有前台服务", m.line(125));
+    assertEquals(8912, m.heldMb());
+    assertEquals(3120, PhoneMem.availMb(tmp.getRoot()));
+    assertEquals(-1, PhoneMem.availMb(new File(tmp.getRoot(), "none")));
     int n = looked[0];
     assertTrue(m.line(100).endsWith("；App 在前台"));
     assertEquals("找到过就不再找", n, looked[0]);
     gone[0] = true;
+    assertEquals(-1, m.heldMb());
     assertTrue(m.line(400), m.line(400).endsWith("虚拟机主进程占 2048 MB；App 重要性 400"));
     // 什么都读不到也不出错
     assertEquals("可用 ? MB / 共 ? MB，交换区剩 ? / ? MB；虚拟机主进程占 ? MB；App 在前台", new PhoneMem(new File(tmp.getRoot(), "none"), 0).line(100));
@@ -140,5 +144,22 @@ public class PhoneMemTest {
     l.add(at(0.2, 6000, ""));
     d = LogDigest.digest(l, "dev", Pattern.compile("ERR"));
     assertFalse(d.substring(d.indexOf("==手机内存==")), d.contains("还给手机 300 MB"));
+  }
+
+  /** 第一眼、该还没还各留最后一条，不挤掉真的归还；篇幅紧时有归还就只要归还 */
+  @Test public void digestKeepsTheFirstLook() {
+    List<String> l = new ArrayList<>();
+    l.add("[   0.1] Linux version 7");
+    l.add(at(0.2, 9000, ""));
+    l.add("[ 170.0] init: hello");
+    l.add(LogDigest.LOOK + "手机可用 1620 MB");
+    for (int i = 1; i <= 3; i++) l.add(LogDigest.MISS + "原因" + i);
+    String d = LogDigest.digest(l, "dev", Pattern.compile("ERR"), 14_000);
+    assertTrue(d, d.contains("原因3") && !d.contains("第一眼"));
+    for (int i = 1; i <= 3; i++) l.add(MemGive.LOG + "手机内存紧张，还给手机 " + i + "00 MB");
+    d = LogDigest.digest(l, "dev", Pattern.compile("ERR"));
+    assertTrue(d, d.contains("约170.0  内存归还：第一眼，手机可用 1620 MB") && d.contains("原因3") && !d.contains("原因2") && d.contains("200 MB") && d.contains("300 MB"));
+    d = LogDigest.digest(l, "dev", Pattern.compile("ERR"), 14_000);
+    assertTrue(d, d.contains("300 MB") && !d.contains("第一眼"));
   }
 }

@@ -163,6 +163,23 @@ final class RunMode {
     return "0".equals(knobValue(cmd, argKey(SYNC_OFF_ARG))) ? "同址同步：「只同步改过的页」关着（" + SYNC_OFF_ARG + "），和 v128 一样整段同步" : null;
   }
 
+  // ---- 编译 bpf 程序（内核补丁 0129，默认关） ----
+
+  /** 设置项的值就是内核参数的值：0 = 关（不带参数）、test = 开机时只自测、1 = 自测过了就用 */
+  static final String JIT_PREF = "bpfJit", JIT_TITLE = "编译 bpf 程序", JIT_ARG = "um_bpf_jit";
+  static final String[] JIT_VALUES = {"0", "test", "1"}, JIT_NAME = {"关", "只自测", "开"};
+
+  /** 设置里是第几个；没设过、认不出来的算关 */
+  static int jitMode(String pref) {
+    return Math.max(0, Arrays.asList(JIT_VALUES).indexOf(pref));
+  }
+
+  /** 日志里写的一行：最终命令行里它不是关着的；关着是 null */
+  static String jitNote(List<String> cmd) {
+    String v = knobValue(cmd, JIT_ARG);
+    return v == null || v.equals("0") ? null : JIT_TITLE + "：" + JIT_NAME[jitMode(v)] + "（" + JIT_ARG + "=" + v + "）。结果看内核日志里 um_bpf_jit: 开头的行";
+  }
+
   /** 日志里写的一行：最终命令行里哪些加速是开着的（值不是 0），不管是开关带的还是手写的；一项都没有返回 null */
   static String accelNote(List<String> cmd) {
     StringBuilder sb = new StringBuilder();

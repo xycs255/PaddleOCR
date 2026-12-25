@@ -1,0 +1,58 @@
+package com.xycs.vmbench;
+
+/**
+ * 开着虚拟机时手机内存不够、App 被关了（{@link AppExit}）：下次打开 App 说一句，给一个改小内存的按钮。
+ * 只提醒，不替用户改；一次事只记一条，改了内存或者点了「知道了」就没了。
+ */
+final class MemHint {
+  /** 设置名的开头，后面接这台的编号；值是「时刻 类型 那时给了多少 MB」 */
+  static final String PREF = "memHint.";
+
+  final long at;
+  final AppExit.Kind kind;
+  /** 那时给了虚拟机多少 MB */
+  final long mem;
+
+  private MemHint(long at, AppExit.Kind kind, long mem) {
+    this.at = at;
+    this.kind = kind;
+    this.mem = mem;
+  }
+
+  /** 这次值不值得说；不说是 null。手机自带的清理（o-kill）没写是不是内存，给得超过提醒线才说 */
+  static MemHint of(AppExit x, long mem, long total) {
+    if (x.raw == null) return null;
+    boolean oem = AppExit.okill(x.raw) != null && mem > total * 0.45;
+    return x.kind == AppExit.Kind.MEMORY || oem ? new MemHint(x.raw.at, x.kind, mem) : null;
+  }
+
+  String toText() {
+    return at + " " + kind.name() + " " + mem;
+  }
+
+  static MemHint parse(String s) {
+    String[] p = s == null ? new String[0] : s.split(" ");
+    try {
+      return p.length != 3 ? null : new MemHint(Long.parseLong(p[0]), AppExit.Kind.valueOf(p[1]), Long.parseLong(p[2]));
+    } catch (IllegalArgumentException e) {
+      return null;
+    }
+  }
+
+  /** 建议改成多少 MB：0 = 自动；-1 = 已经最小，没有可改的 */
+  static int advice(long mem, long total) {
+    if (mem > VmStore.autoMemMb(total)) return 0;
+    if (mem <= VmStore.MIN_MEM_MB) return -1;
+    return (int) Math.max(VmStore.MIN_MEM_MB, mem * 3 / 4 / 512 * 512);
+  }
+
+  String text(String name, long total) {
+    String big = "它设了 " + VmStore.memText(mem) + " 内存，手机一共 " + VmStore.memText(total / 512 * 512);
+    return "开着「" + name + "」时，" + (kind == AppExit.Kind.MEMORY ? "手机内存不够，系统把 App 关了：" + big : "手机自带的清理把 App 关了，没写原因，可能是内存：" + big)
+        + (advice(mem, total) < 0 ? "。内存已经是最小的，开着时少开别的 App" : "");
+  }
+
+  static String button(int advice, long total) {
+    return advice == 0 ? "改成自动（" + VmStore.memText(VmStore.autoMemMb(total)) + "）" : "改成 " + VmStore.memText(advice);
+  }
+}

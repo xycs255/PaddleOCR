@@ -178,4 +178,17 @@ public class RebootDigestTest {
     r.add("init: Service vold has 'reboot_on_failure' option and failed, shutting down system.", 0, 10);
     assertTrue(r.lines(true).isEmpty());
   }
+
+  /** 内核自测 JIT 的结果、快慢放在「bpf 加载」这一节最前面；命令行里带着开关的那行不算 */
+  @Test public void saysHowTheBpfCompilerDid() {
+    LogDigest.Bpf b = new LogDigest.Bpf();
+    for (String l : new String[] {"Kernel command line: um_bpf_jit=1", "um_bpf_jit: self test starts", "um_bpf_jit: arithmetic and jumps: 1199 instructions, 0x9ba8e24b, 8 CPUs",
+        "um_bpf_jit: speed: 1.021 ns an instruction compiled, 9.120 interpreted", "um_bpf_jit: self test passed in 85 ms, the JIT is on"}) {
+      assertFalse(l, LogDigest.isCrash("[    0.61] " + l));
+      b.add("[    0.61] " + l, 0);
+    }
+    java.util.List<String> l = b.lines(null);
+    org.junit.Assert.assertEquals("[编译 bpf 程序：self test starts, 编译 bpf 程序：speed: 1.021 ns an instruction compiled, 9.120 interpreted, 编译 bpf 程序：self test passed in 85 ms, the JIT is on]", l.subList(0, 3).toString());
+    assertFalse(l.subList(3, l.size()).toString(), l.subList(3, l.size()).toString().contains("编译 bpf 程序"));
+  }
 }

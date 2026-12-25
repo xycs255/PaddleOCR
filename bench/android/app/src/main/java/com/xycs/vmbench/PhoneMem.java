@@ -65,6 +65,24 @@ class PhoneMem {
     return null;
   }
 
+  /** 虚拟机现在占着多少 MB；读不到是 -1 */
+  long heldMb() {
+    long[] v = vm();
+    return v == null ? -1 : v[0] >> 20;
+  }
+
+  /** 手机可用的 MB（MemAvailable）；读不到是 -1。只读一个文件，不经过系统服务 */
+  static long availMb(File proc) {
+    try (FileInputStream in = new FileInputStream(new File(proc, "meminfo"))) {
+      byte[] b = new byte[256];  // 它在第三行
+      int n = in.read(b);
+      String v = n <= 0 ? null : HostProcs.statusField(new String(b, 0, n, StandardCharsets.US_ASCII), "MemAvailable");
+      return v == null ? -1 : Long.parseLong(v.replace("kB", "").trim()) / 1024;
+    } catch (IOException | RuntimeException e) {
+      return -1;
+    }
+  }
+
   private String read(String path) {
     try (FileInputStream in = new FileInputStream(path)) {
       byte[] b = new byte[8192];

@@ -1842,6 +1842,8 @@ public final class LogDigest {
   static final String MEM = "手机内存：";
   /** {@link MemGive} 记的一行的开头。放在这里：tools 里的测试单独编 LogDigest，不能带上整个 App */
   static final String GIVE = "内存归还：";
+  /** 上面那种行里的两种：开机后第一眼看到的数、该还没还的原因。各留最后一条，不挤掉真的归还 */
+  static final String LOOK = GIVE + "第一眼，", MISS = GIVE + "该还没还，";
   /** 上面那种行里，系统提醒收内存（onTrimMemory）的以它开头；级别只是「界面看不见了」的带着 {@link #HIDDEN} */
   static final String TRIM = "系统提醒", HIDDEN = "界面看不见了，不是内存不够";
   /** 开完机超过这么多秒算慢 */
@@ -1857,7 +1859,7 @@ public final class LogDigest {
   static final class Mem {
     static final int MAX = 1500, LAST = 3, TRIMS = 3, GIVES = 2;
     private static final Pattern FREE = Pattern.compile("可用 (\\d+) MB");
-    private String first, low, hidden;
+    private String first, low, hidden, look, miss;
     private long lowMb;
     private int n;
     private double lastTs;
@@ -1870,7 +1872,7 @@ public final class LogDigest {
     }
 
     private void clear() {
-      first = low = hidden = null;
+      first = low = hidden = look = miss = null;
       lowMb = Long.MAX_VALUE;
       n = 0;
       lastTs = Double.NaN;
@@ -1881,7 +1883,10 @@ public final class LogDigest {
 
     /** {@link MemGive} 记的一行，没带时间：seen = 虚拟机的行到了几秒 */
     void gave(String text, double seen) {
-      gives.addLast(String.format(Locale.ROOT, "约%s  %s", t(seen).trim(), cut(text, 200)));
+      String l = String.format(Locale.ROOT, "约%s  %s", t(seen).trim(), cut(text, 200));
+      if (text.startsWith(LOOK)) look = l;
+      else if (text.startsWith(MISS)) miss = l;
+      else gives.addLast(l);
       if (gives.size() > GIVES) gives.removeFirst();
     }
 
@@ -1928,6 +1933,8 @@ public final class LogDigest {
         if (n > 0) l.add(last.peekLast());
         l.addAll(trims);
         if (!gives.isEmpty()) l.add(gives.peekLast());
+        else if (miss != null) l.add(miss);
+        else if (look != null) l.add(look);
         return l;
       }
       if (n > 0) {
@@ -1937,6 +1944,8 @@ public final class LogDigest {
         l.addAll(last);
       }
       l.addAll(trims);
+      if (look != null) l.add(look);
+      if (miss != null) l.add(miss);
       l.addAll(gives);
       if (hidden != null) l.add(hidden);
       return l;
@@ -2254,6 +2263,7 @@ public final class LogDigest {
     private static final Pattern PROGS = Pattern.compile("bpf\\.progs_loaded\\W{0,4}1(?!\\d)|bpf\\.progs_loaded'? to '?1(?!\\d)");
     private static final Pattern SKIP_KEY = Pattern.compile("(?<![\\w.])vm\\.bpf_skip=([0-9A-Za-z]*)");
     private static final Pattern JIT_PATH = Pattern.compile("Kernel eBPF JIT failure for (\\S+)");
+    private static final Pattern JIT_SAID = Pattern.compile("um_bpf_jit: (?:self test |speed: |FAIL )");
     private static final int HEAD = 5, TAIL = 8;
 
     private long total;
@@ -2264,6 +2274,8 @@ public final class LogDigest {
     private String exitLine, exitWait;
     private long jitFail, critical, rebootBpf, powerctl;
     private String jitFirst;
+    /** 内核自测 JIT 的结果和快慢（补丁 0129，um_bpf_jit=）；没开是空的 */
+    private final List<String> jitSaid = new ArrayList<>();
     private String loadedMs, cmdTookMs, cmdFailMs;
     private boolean transferred, progsLoaded;
     private String skipLine, jitOffLine;
@@ -2281,6 +2293,7 @@ public final class LogDigest {
       if (raw.contains("um_bpf_jited_len=0")) jitOffLine = "命令行里有 um_bpf_jited_len=0";
       // 控制台回显的诊断命令（行被换行截断时 $( / grep - 可能被切到上一行，通用的 echoed 认不出来）不收
       if (raw.contains("logcat -d") || raw.contains("getprop ") || raw.contains("dmesg|") || raw.contains("dmesg |")) return;
+      if (jitSaid.size() < 6 && JIT_SAID.matcher(raw).find()) jitSaid.add("编译 bpf 程序：" + cut(raw.substring(raw.indexOf("um_bpf_jit: ") + 12), 160));
       boolean hit = false;
       for (String k : KEYS) {
         if (raw.contains(k)) {
@@ -2354,7 +2367,7 @@ public final class LogDigest {
 
     /** culprit：让 init 重启的服务（{@link Reboots#culprit}），没有是 null */
     List<String> lines(String culprit) {
-      List<String> l = new ArrayList<>();
+      List<String> l = new ArrayList<>(jitSaid);
       if (total == 0) {
         l.add("（日志里没有 bpfloader / NetBpfLoad / sys.powerctl 的行：这次开机没走到 load-bpf-programs，或日志里没有 init 写的 kmsg）");
         if (skipLine != null) l.add("应急开关：vm.bpf_skip=1 开着（不是修复）：" + skipLine);
@@ -2385,7 +2398,7 @@ public final class LogDigest {
       // 根因线索
       if (jitFail > 0) {
         l.add("根因线索：Kernel eBPF JIT failure ×" + jitFail + (jitFirst != null ? "，第一个 " + cut(jitFirst, 80) : "")
-            + "（安卓 16 要求 jited_prog_len 非 0；UML 没有 JIT，内核补丁 0074 报非零长度，内核参数 um_bpf_jited_len=0 关掉它）");
+            + "（安卓 16 要求 jited_prog_len 非 0；我们的 JIT 平时关着，内核补丁 0074 报非零长度，内核参数 um_bpf_jited_len=0 关掉它）");
       } else if (bad || critical > 0) {
         l.add("根因线索：没有 Kernel eBPF JIT failure 的行（失败不是 JIT 检查：看下面的 verifier / BTF / kfunc / BPF_PROG_LOAD 行，再看 LibBpfLoader）");
       }
