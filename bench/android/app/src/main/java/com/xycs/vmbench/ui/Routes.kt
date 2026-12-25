@@ -30,6 +30,7 @@ fun RouteHost(r: Route) {
     is Route.CohostCheck -> withVm(r.id) { CohostCheckScreen(it) }
     is Route.GpuCheck -> withVm(r.id) { GpuCheckScreen(it) }
     is Route.KernelCheck -> withVm(r.id) { KernelCheckScreen(it) }
+    is Route.DiskCheck -> withVm(r.id) { DiskCheckScreen(it) }
     is Route.Floating -> withVm(r.id) { FloatingScreen(it) }
     is Route.Log -> withVm(r.id) { LogsScreen(it) }
     is Route.LogFile -> withVm(r.id) { LogFileScreen(it, r.path) }

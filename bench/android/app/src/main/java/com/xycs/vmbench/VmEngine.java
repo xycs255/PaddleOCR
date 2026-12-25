@@ -246,6 +246,8 @@ public final class VmEngine {
   public volatile int cohostSeq;
   /** 内核能力自测在跑（同时也占着 job） */
   volatile boolean kernelCheckBusy;
+  /** 磁盘加密测速在跑（同时也占着 job） */
+  volatile boolean diskCheckBusy;
   /** 这次开机的看护（CohostGuard）：每次起内核进程换一个；没起来时是 null */
   private volatile CohostGuard guard;
   public final StringBuilder benchLog = new StringBuilder();
@@ -459,6 +461,7 @@ public final class VmEngine {
     cam = new CamHub(pc, VmGfx.CAM_OUT, () -> rotation.landscape(), this::changed, this::note);
     pc.attach(cam);
     VmGfx.camera = cam;
+    diskCheckSweep();
     // App 被杀时「两种模式对比」可能做到一半：运行模式选项还停在对比换过去的那个，这里还原
     PerfCompare.Plan left = loadPlan();
     if (left != null) {
@@ -957,6 +960,8 @@ public final class VmEngine {
         + (cor != null ? cor.section(LogDigest.MAX_CHARS - 8000 - cs.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0)) : "");
     KernelCheck.Report kr = c != null ? kernelCheckReport(c) : null;
     if (kr != null && !kr.running) co += kr.section();
+    DiskCheck.Report dr = c != null ? diskCheckReport(c) : null;
+    if (dr != null && !dr.running) co += dr.section();
     String gs = gpuPassSection(c, LogDigest.MAX_CHARS - 9000 - cs.length() - co.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0));
     if (gs != null) co = gs + co;
     if (mine && c.id.equals(refreshVm)) co = RefreshRate.digest(refresh.view(vm != null)) + co;
@@ -1363,7 +1368,7 @@ public final class VmEngine {
       if (dlError == null) dlOkSeq++;
       return;
     }
-    String why = gsi.active ? "正在下载「" + gsi.name() + "」，等它下完或者先暂停它" : imageSpace(imageFree(), store.image.downloaded());
+    String why = diskCheckBusy ? DiskCheck.TITLE + "，等它做完" : gsi.active ? "正在下载「" + gsi.name() + "」，等它下完或者先暂停它" : imageSpace(imageFree(), store.image.downloaded());
     if (why != null) {
       dlError = why;
       changed();
@@ -1701,6 +1706,13 @@ public final class VmEngine {
       if (job != null) VmService.update(ctx);
     }
   };
+
+  /** 直接在手机上跑的测速不能和后台活（别的测试、复制、快照）一起跑：抢 CPU 和存储，两边都不准。有就提示并返回 true */
+  private boolean jobInTheWay() {
+    String j = job;
+    if (j != null) toast(j + "，等它做完");
+    return j != null;
+  }
 
   /** 后台活报进度；用户点了取消就抛 {@link GuestShell.Cancelled} */
   public void jobStep(long done, long all) throws IOException {
@@ -2403,6 +2415,8 @@ public final class VmEngine {
    * 挂哪些盘：有哪些分区就挂哪些（只读），最后是 /data 和 init_boot；vinit 按 vm.disks 里的名字认，不看第几个。
    * GSI 的 system 里自带 product 和 system_ext，不挂这两个盘。user 版 GSI 的 init 会强制打开 SELinux，
    * 内核参数 selinux_permissive=1 让它保持宽容模式（内核补丁 0018），和原版一样；老系统也带着，多一道保险。
+   * 都带 d：不许内核把文件开头当成 COW 文件头去认。/data 和 init_boot 里写什么由虚拟机说了算，导入的系统是别人给的，
+   * 不带的话它们能在开头写一个文件名，让内核去开 App 的别的文件。
    */
   static List<String> diskArgs(AndroidImage image, SystemImport gsi, File userdata, File initBoot) {
     List<File> ro = new ArrayList<>();
@@ -2413,11 +2427,11 @@ public final class VmEngine {
     StringBuilder names = new StringBuilder("vm.disks=");
     int n = 0;
     for (File f : ro) {
-      l.add("ubd" + n++ + "r=" + f.getPath());
+      l.add("ubd" + n++ + "rd=" + f.getPath());
       names.append(f.getName().replace(".img", "")).append(',');
     }
-    l.add("ubd" + n++ + "=" + userdata.getPath());
-    l.add("ubd" + n + "=" + initBoot.getPath());
+    l.add("ubd" + n++ + "d=" + userdata.getPath());
+    l.add("ubd" + n + "d=" + initBoot.getPath());
     l.add(names + "userdata,init_boot");
     if (gsi != null) l.add("selinux_permissive=1");
     return l;
@@ -4212,6 +4226,266 @@ public final class VmEngine {
     };
   }
 
+  // ---- 磁盘加密测速（DiskCheck）：单独起进程，占着 job，只开一次；盘是三个临时文件 ----
+
+  /** 和虚拟手机的盘在同一个存储上，速度才有得比。不放缓存目录：手机空间紧张时系统会把它清掉 */
+  private File diskCheckDir() {
+    return new File(ctx.getFilesDir(), DiskCheck.DIR);
+  }
+
+  /** 测到一半 App 没了，留下的几个 256 MB 临时文件。测试内核可能比 App 多活一会儿，那就等它没了再删 */
+  private void diskCheckSweep() {
+    if (!diskCheckBusy && !DiskCheck.sweep(diskCheckDir())) ui.postDelayed(this::diskCheckSweep, 60_000);
+  }
+
+  /** 那次的日志，也是结果（下一次测试覆盖） */
+  static File diskCheckLog(VmConfig c) {
+    return new File(c.logs(), DiskCheck.FILE);
+  }
+
+  /** 这台上次的结果；没测过返回 null。要读文件，别在界面线程的重组里反复调 */
+  static DiskCheck.Report diskCheckReport(VmConfig c) {
+    DiskCheck.Report r = DiskCheck.Report.load(diskCheckLog(c));
+    VmEngine e;
+    synchronized (VmEngine.class) {
+      e = inst;
+    }
+    if (r == null) return null;
+    r.old = e != null && e.testOld(r.app, r.time);
+    r.running = r.end == null && e != null && e.diskCheckBusy;
+    return r;
+  }
+
+  /** 现在不能测的原因；null = 可以。要读文件，别在界面线程的重组里反复调 */
+  public String cannotDiskCheck(VmConfig c) {
+    String why = cannotCohostCheck(c);
+    if (why != null) return why;
+    if (downloading || gsi.active) return "正在下载系统，等它下完再测，不然不准";
+    if (!nativeLib("libvmperf.so").isFile()) return "这个 APK 里没有测速程序";
+    try {
+      if (DiskCheck.noAes(readSmall(new File("/proc/cpuinfo")))) return "这台手机的处理器没有 AES 指令，用不了加密盘";
+    } catch (IOException ignored) {
+      // 读不到就让内核自己查
+    }
+    return VmStore.noSpace(ctx.getFilesDir(), 3 * DiskCheck.IMG);
+  }
+
+  private static String readSmall(File f) throws IOException {
+    try (InputStream in = new java.io.FileInputStream(f)) {
+      byte[] b = new byte[64 << 10];
+      int n = 0, k;
+      while (n < b.length && (k = in.read(b, n, b.length - n)) > 0) n += k;
+      return new String(b, 0, n, StandardCharsets.UTF_8);
+    }
+  }
+
+  /** 开始；没开始返回 false，已经弹过提示 */
+  public boolean diskCheckRun(VmConfig c) {
+    String why = cannotDiskCheck(c);
+    if (why != null) {
+      toast(why);
+      return false;
+    }
+    synchronized (this) {
+      if (diskCheckBusy) return false;
+      diskCheckBusy = true;
+    }
+    boolean started = runJob(DiskCheck.TITLE, true, () -> {
+      int cpus = Math.max(1, Math.min(c.cpus, VmStore.KERNEL_MAX_CPUS));
+      long mem = Math.min(store.memMb(c), DiskCheck.MEM_MB);
+      File dir = diskCheckDir(), rd = new File(dir, "ramdisk.img");
+      int mode = recoverySafe(c) ? 0 : runMode();  // 和内核能力一样：这台实际用哪种开机就测哪种
+      DiskCheck.Report r = new DiskCheck.Report(System.currentTimeMillis(), appVersion(), RunMode.NAME[mode] + "，" + cpus + " 核 " + mem + " MB");
+      byte[] key = new byte[DiskXts.KEY];
+      try (Writer out = new OutputStreamWriter(new FileOutputStream(diskCheckLog(c)), StandardCharsets.UTF_8)) {
+        out.write(r.headLine() + "\n");
+        out.flush();
+        List<String> seen = new ArrayList<>();
+        try {
+          DiskCheck.create(dir);
+          BootLoader.prepareTestInitrd(ctx, rd, "vmperf", nativeLib("libvmperf.so"));
+          new java.security.SecureRandom().nextBytes(key);
+          CohostCheck.Step s = DiskCheck.step(dir, mode == 1);
+          DiskHost h = new DiskHost(out, s, dir, key, rd, cpus, mem);
+          DiskCheck.Judge j = h.judge = new DiskCheck.Judge(s, r, h);
+          DiskCheck.run(DiskCheck.runner(h), s, j);
+          seen.add("DISK-FREE " + (dir.getUsableSpace() >> 20));
+          if (r.markLen > 0) seen.addAll(DiskCheck.verify(dir, key, r));
+        } catch (IOException | RuntimeException e) {
+          r.end = KernelCheck.Report.ERROR;
+          r.error = DiskCheck.reason(e);
+        }
+        DiskCheck.delete(dir);  // 先腾出地方：手机写满了的话，下面几行也写不进去
+        synchronized (out) {
+          for (String l : seen) {
+            r.line(l);
+            out.write(l + "\n");
+          }
+          out.write(r.tailLine() + "\n");
+        }
+      } finally {
+        Arrays.fill(key, (byte) 0);
+        DiskCheck.delete(dir);
+        diskCheckBusy = false;
+      }
+      if (KernelCheck.Report.CANCEL.equals(r.end)) throw new GuestShell.Cancelled();
+      toast(DiskCheck.TITLE + "测完了：" + r.summary());
+      VmService.notifyDone(ctx, DiskCheck.TITLE + "测完了", r.summary());
+    }, null, null);
+    if (!started) diskCheckBusy = false;
+    return started;
+  }
+
+  private final class DiskHost implements CohostCheck.Host, DiskCheck.Phone {
+    private final Writer out;
+    private final CohostCheck.Step step;
+    private final File dir, rd;
+    private final byte[] key;
+    private final int cpus;
+    private final long mem;
+    private long left = DiskCheck.LOG_MAX, awayAt = -1;
+    private boolean awaySaid;
+    private volatile OutputStream in;
+    DiskCheck.Judge judge;
+
+    DiskHost(Writer out, CohostCheck.Step step, File dir, byte[] key, File rd, int cpus, long mem) {
+      this.out = out;
+      this.step = step;
+      this.dir = dir;
+      this.key = key;
+      this.rd = rd;
+      this.cpus = cpus;
+      this.mem = mem;
+    }
+
+    @Override
+    public Process start(CohostCheck.Step s) throws IOException {
+      List<String> cmd = cohostCheckCmd(s, rd, cpus, mem);
+      line(0, s, "启动：" + TextUtils.join(" ", cmd.subList(1, cmd.size())));
+      ProcessBuilder pb = new ProcessBuilder(cmd);
+      pb.redirectErrorStream(true);
+      pb.environment().put("TMPDIR", ctx.getCacheDir().getPath());
+      byte[] frame;
+      try {
+        frame = DiskXts.frame(key);
+      } catch (java.security.GeneralSecurityException e) {
+        throw new IOException("手机不支持 AES（" + e.getMessage() + "）");
+      }
+      try {
+        Process p = startNice(pb);
+        in = p.getOutputStream();
+        try {
+          in.write(frame);  // 内核一起来就等它，不能让别的先写
+          in.flush();
+        } catch (IOException e) {
+          line(0, s, "密钥没送进去（" + e.getMessage() + "）");  // 内核已经没了：退出码会说为什么
+        }
+        return p;
+      } finally {
+        Arrays.fill(frame, (byte) 0);
+      }
+    }
+
+    /** 先写到存储里再从页缓存里赶走，要用手机上的程序做（Java 没有这个调用）；刚写过的有时要第二次才赶得干净 */
+    @Override
+    public void drop(int n) {
+      boolean ok = false;
+      for (int i = 0; i < 2 && !ok; i++) ok = tool("--drop") != null;
+      answer("disk-drop " + n + (ok ? " ok" : " no"));
+    }
+
+    /** 三个盘里在页缓存里最少的那个有百分之几；有一个看不出来就是 -1 */
+    @Override
+    public void cached(int n) {
+      String s = tool("--cached");
+      int min = 100, seen = 0;
+      if (s != null) for (String l : s.split("\n")) {
+        if (!l.matches("CACHED -?\\d{1,3}")) continue;
+        min = Math.min(min, Integer.parseInt(l.substring(7)));
+        seen++;
+      }
+      answer("disk-cache " + n + " " + (seen == DiskCheck.images(dir).length ? min : -1));
+    }
+
+    private void answer(String s) {
+      try {
+        in.write((s + "\n").getBytes(StandardCharsets.US_ASCII));
+        in.flush();
+      } catch (IOException ignored) {
+        // 内核已经没了
+      }
+    }
+
+    /** 在手机上对三个文件跑一次测速程序的小工具，返回它说的话；没做成是 null */
+    private String tool(String what) {
+      List<String> cmd = new ArrayList<>(Arrays.asList(nativeLib("libvmperf.so").getPath(), what));
+      for (File f : DiskCheck.images(dir)) cmd.add(f.getPath());
+      Process p = null;
+      try {
+        p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+        p.getOutputStream().close();
+        // 只有三行，管道装得下，先等它完
+        long end = now() + 8_000;
+        Integer code;
+        while ((code = CohostCheck.exitOf(p)) == null && now() < end) Thread.sleep(5);
+        if (code == null || code != 0) return null;
+        byte[] b = new byte[4096];
+        int n = 0, k;
+        while (n < b.length && (k = p.getInputStream().read(b, n, b.length - n)) > 0) n += k;
+        return new String(b, 0, n, StandardCharsets.UTF_8);
+      } catch (IOException e) {
+        return null;
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return null;
+      } finally {
+        if (p != null) p.destroy();
+      }
+    }
+
+    @Override
+    public void kill(Process p, boolean hard) {
+      killCheck(p, hard);
+    }
+
+    @Override
+    public void progress(int i, CohostCheck.Step s) throws IOException {
+      jobStep(judge.rows(), judge.all());
+      // 界面不在前面（切走了、锁屏了）手机会把活挪到慢的核上：记一笔，和结果一起说。转屏时会空一下，不算
+      if (VmService.visible) awayAt = -1;
+      else if (awayAt < 0) awayAt = now();
+      else if (!awaySaid && now() - awayAt > 2000) {
+        awaySaid = true;
+        line(i, s, "DISK-AWAY");
+        judge.line("DISK-AWAY");
+      }
+    }
+
+    @Override
+    public void save(CohostCheck.Report r) {
+    }
+
+    @Override
+    public void line(int i, CohostCheck.Step s, String line) {
+      synchronized (out) {
+        // 刷屏时别写满手机；测速自己的行都留着，看结果时要重新读
+        if ((left -= line.length() + 1) < 0 && !line.contains("DISK-") && !line.contains("Kernel panic")) return;
+        try {
+          out.write(line);
+          out.write('\n');
+          out.flush();
+        } catch (IOException ignored) {
+          // 存不了完整日志不耽误测；收尾以后才来的行也走这里
+        }
+      }
+    }
+
+    @Override
+    public long now() {
+      return SystemClock.elapsedRealtime();
+    }
+  }
+
   /** 公共参数和正式开机一样，只是没有磁盘、画面、网络、声音；也不带用户写的附加内核参数，免得比出来的不是这一项 */
   private List<String> cohostCheckCmd(CohostCheck.Step s, File rd, int cpus, long mem) {
     List<String> cmd = checkCmd(rd, cpus, mem);
@@ -5172,6 +5446,7 @@ public final class VmEngine {
    * 之后「M0 基准」在虚拟机里测完，摘要里的 ==M0 对比== 就能给出 虚拟机/手机 的倍数；没测虚拟机时摘要里只有手机一列。和 perfRun 互斥（perfBusy）。
    */
   public boolean perfHostRun() {
+    if (jobInTheWay()) return false;
     if (cohostBusy || perfBusy || ksuBusy || importing || sceneBusy || smoothBusy || checkBusy) {
       toast("有别的操作在进行，等它结束");
       return false;
@@ -5941,7 +6216,7 @@ public final class VmEngine {
   }
 
   public void runBench(boolean uml) {
-    if (benchBusy) return;
+    if (benchBusy || jobInTheWay()) return;
     if (gpuBusy || cohostBusy) {
       toast((gpuBusy ? "GPU 探路" : CohostCheck.TITLE) + "在跑，等它做完");
       return;
@@ -6047,7 +6322,7 @@ public final class VmEngine {
       toast("这个 APK 里没有 M1 测试程序");
       return;
     }
-    if (m1Busy) return;
+    if (m1Busy || jobInTheWay()) return;
     if (gpuBusy || cohostBusy) {
       toast((gpuBusy ? "GPU 探路" : CohostCheck.TITLE) + "在跑，等它做完");
       return;
@@ -6140,7 +6415,7 @@ public final class VmEngine {
       toast("这个 APK 里没有 C0 探路程序");
       return;
     }
-    if (m1Busy) return;
+    if (m1Busy || jobInTheWay()) return;
     if (gpuBusy || cohostBusy) {
       toast((gpuBusy ? "GPU 探路" : CohostCheck.TITLE) + "在跑，等它做完");
       return;

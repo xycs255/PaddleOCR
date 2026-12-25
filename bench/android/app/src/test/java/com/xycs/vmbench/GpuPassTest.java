@@ -33,11 +33,11 @@ public class GpuPassTest {
 
   @Test public void selftestArgsHaveNoUserdata() {
     List<String> l = GpuCheck.vmArgs("/s.img", "/v.img", "/c/vmbuf.sock", "nobin");
-    assertTrue(l.toString(), l.containsAll(Arrays.asList("cohost=all", "kgslpt=1", "vmbuf=/c/vmbuf.sock", "vm.gpu.selftest=only", "ubd0r=/s.img", "ubd1r=/v.img",
+    assertTrue(l.toString(), l.containsAll(Arrays.asList("cohost=all", "kgslpt=1", "vmbuf=/c/vmbuf.sock", "vm.gpu.selftest=only", "ubd0rd=/s.img", "ubd1rd=/v.img",
         "vm.disks=system,vendor", "vm.prop.debug.mesa.tu.debug=nobin")));
     assertTrue("这种开机不看护", CohostGuard.testBoot(l));
     assertFalse(RunMode.hasKey(GpuCheck.vmArgs("/s", "/v", null, ""), "vmbuf"));
-    assertFalse(l.toString().contains("userdata") || RunMode.hasKey(l, "ubd2"));
+    assertFalse(l.toString().contains("userdata") || l.toString().contains("ubd2"));
   }
 
   @Test public void rendererFeatures() {

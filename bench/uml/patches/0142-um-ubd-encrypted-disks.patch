@@ -1,0 +1,1075 @@
+Subject: [PATCH] um: ubd: encrypted disks, with the key on standard input
+
+ubd0e=file is a disk whose file is AES-256-XTS, in units of 4096 bytes numbered from
+the start of the file, with the CPU's AES instructions. 'e' includes 'm'. A sector of
+512 zero bytes in the file reads as zeroes, so holes, DISCARD and WRITE_ZEROES go on
+as they are; drivers/vmxts.h has the format. vmxts.c and vmxts.h are copies of those
+in bench/native, which the App's library is built from as well, and
+bench/uml/tests/ubdcrypt fails if they differ.
+
+The key comes with ubd_key=stdin, as a frame of 96 bytes on fd 0 before anything
+there is for the console (shared/ubd_crypt.h). linux_main() takes it when nothing of
+the guest exists yet. No frame, a wrong one, 10 seconds without it, a CPU without the
+instructions, or an 'e' without ubd_key=: one line on the console and exit code 98.
+ubd_add() refuses such a disk without a key, too: opened as a plain one, the first
+write would destroy it. A second disk with 'e' is refused in the same way as a
+missing key: with one key for both, equal data at the same place would be equal in
+the two files. A guest reboot that starts the program again needs the frame again;
+with reboot_exit that is up to the launcher.
+
+The co-hosted mode's guest processes are clones of the kernel process with a copy of
+its private memory. The expanded key, the frame, the bounce buffer, and the I/O
+thread's stack and signal stack are therefore in memory with MADV_DONTFORK, and
+MADV_DONTDUMP. For that os_run_helper_thread_on() takes a stack.
+
+To write, data is encrypted into the bounce buffer, never in place: it is the guest's
+page cache. Reading decrypts in place, like dm-crypt. /proc/umlstat has "ubd_crypt
+enc" and "dec" with bytes, runs and time, if there is a key.
+
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+index 09bb5623b..9e6421763 100644
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -9,7 +9,7 @@
+ vector-objs := vector_kern.o vector_user.o vector_transports.o
+ mconsole-objs := mconsole_kern.o mconsole_user.o
+ hostaudio-objs := hostaudio_kern.o
+-ubd-objs := ubd_kern.o ubd_user.o
++ubd-objs := ubd_kern.o ubd_user.o ubd_crypt_user.o vmxts.o
+ port-objs := port_kern.o port_user.o
+ harddog-objs := harddog_kern.o
+ harddog-builtin-$(CONFIG_UML_WATCHDOG) := harddog_user.o harddog_user_exp.o
+@@ -55,7 +55,9 @@ obj-$(CONFIG_UML_KGSLPT_SELFTEST) += kgslpt_test.o
+ 
+ # pcap_user.o must be added explicitly.
+ USER_OBJS := fd.o null.o pty.o tty.o xterm.o vector_user.o goldfish_pipe_user.o vmsnd_user.o \
+-	hostfd_user.o vmbuf_user.o kgslpt_fence_user.o
++	hostfd_user.o vmbuf_user.o kgslpt_fence_user.o vmxts.o
++# the AES instructions; -O2 because most of an encrypted disk's time is in there
++CFLAGS_vmxts.o += -O2 $(if $(filter arm64,$(SUBARCH)),-march=armv8-a+aes)
+ CFLAGS_null.o = -DDEV_NULL=$(DEV_NULL_PATH)
+ 
+ CFLAGS_xterm.o += '-DCONFIG_XTERM_CHAN_DEFAULT_EMULATOR="$(CONFIG_XTERM_CHAN_DEFAULT_EMULATOR)"'
+diff --git a/arch/um/drivers/ubd_crypt_user.c b/arch/um/drivers/ubd_crypt_user.c
+new file mode 100644
+index 000000000..a4fe5a0a2
+--- /dev/null
++++ b/arch/um/drivers/ubd_crypt_user.c
+@@ -0,0 +1,359 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Encrypted ubd disks: where the key is, how it gets there, and the reads and writes
++ * of the io thread. vmxts.h has the cipher and the format.
++ *
++ * Where the key may be. The co-hosted mode's guest processes are clones of the kernel
++ * process without CLONE_VM: they get a copy of all its private memory, and guest code
++ * runs in them. So the expanded key, and everything it passes through -- the frame it
++ * comes in, the stack of the thread that computes with it (the compiler puts round keys
++ * there) and that thread's signal stack (the host puts its vector registers there) --
++ * is in memory with MADV_DONTFORK, which those processes do not have at all. It is
++ * never in kmalloc memory, which they share, nor in the image or a log.
++ *
++ * MADV_DONTFORK is for the children of fork() and clone() without CLONE_VM alone. The
++ * thread that runs on such a stack does not notice: its own mapping stays, signals are
++ * delivered in its own process, and a CLONE_VM child sees the same mappings as before.
++ * It never clones itself; the spawner and the template do that, on stacks of their own.
++ * libc's description of the thread is not in there with bionic, which gives a thread
++ * with a stack from outside a mapping of its own for that (and for its TLS), so that a
++ * walk over the list of threads works in a copy of the process as well.
++ */
++
++#include <errno.h>
++#include <poll.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/mman.h>
++#include <sys/resource.h>
++#include <sys/uio.h>
++#include <init.h>
++#include <os.h>
++#include <ubd_crypt.h>
++#include "ubd.h"
++#include "vmxts.h"
++
++/* as much as a request can be. In the private memory too: now and then it holds plain text */
++#define BOUNCE		(UBD_MAX_SG * UM_KERN_PAGE_SIZE)
++#define STACK		(256 * 1024)
++#define GUARD		UM_KERN_PAGE_SIZE
++
++/* guard, stack, guard, all of this */
++struct secret {
++	struct vmx_key key;
++	unsigned char frame[UBD_KEY_FRAME];
++	unsigned char bounce[BOUNCE] __attribute__((aligned(UM_KERN_PAGE_SIZE)));
++};
++
++static char *stack;		/* NULL: no key, and nothing below was called */
++static struct secret *secret;
++struct ubd_crypt_count ubd_crypt_count[2];
++
++int ubd_crypt_ready(void)
++{
++	return stack != NULL;
++}
++
++/* ---- at boot: the key ---- */
++
++static const char *key_from __initdata;	/* what ubd_key= says */
++
++static int __init ubd_key_setup(char *line, int *add)
++{
++	*add = 0;
++	key_from = line;
++	return 0;
++}
++
++__uml_setup("ubd_key=", ubd_key_setup,
++"ubd_key=stdin\n"
++"    The key of the disks with 'e' (ubd<n>e=<file>) comes on standard input, as\n"
++"    a frame of 96 bytes, before anything else that is to be read from there.\n"
++"    Without a good one within 10 seconds the exit status is 98 and nothing is\n"
++"    started.\n\n"
++);
++
++/* ubd<n><flags>=...: is 'e' one of the flags? In doubt yes. The <n> can be a letter, too */
++static int __init wants_key(const char *arg)
++{
++	if (strncmp(arg, "ubd", 3) || arg[3] == '_' || arg[3] == '=' || !arg[3])
++		return 0;
++	arg += 3;
++	if (*arg >= '0' && *arg <= '9')
++		while (*arg >= '0' && *arg <= '9')
++			arg++;
++	else
++		arg++;
++	for (; *arg && *arg != '='; arg++)
++		if (*arg == 'e')
++			return 1;
++	return 0;
++}
++
++static long long now_ns(void)
++{
++	struct timespec ts;
++
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return ts.tv_sec * 1000000000LL + ts.tv_nsec;
++}
++
++/* Not a byte more than the frame: what follows is for the console */
++static const char *__init read_frame(unsigned char *frame)
++{
++	long long end = now_ns() + UBD_KEY_SECONDS * 1000000000LL;
++	int got = 0;
++
++	while (got < UBD_KEY_FRAME) {
++		struct pollfd p = { .fd = 0, .events = POLLIN };
++		long long left = end - now_ns();
++		int n;
++
++		if (left <= 0)
++			return got ? "it did not come whole within 10 seconds" :
++				     "it did not come within 10 seconds";
++		n = poll(&p, 1, left / 1000000 + 1);
++		if (!n || (n < 0 && errno == EINTR))
++			continue;
++		if (n < 0)
++			return "standard input cannot be read";
++		n = read(0, frame + got, UBD_KEY_FRAME - got);
++		if (n < 0 && (errno == EINTR || errno == EAGAIN))
++			continue;
++		if (n < 0)
++			return "standard input cannot be read";
++		if (!n)
++			return got ? "it is too short" : "standard input is at its end";
++		got += n;
++	}
++	return NULL;
++}
++
++static unsigned int le32(const unsigned char *p)
++{
++	return p[0] | p[1] << 8 | p[2] << 16 | (unsigned int) p[3] << 24;
++}
++
++static const char *__init take_frame(unsigned char *frame)
++{
++	unsigned char check[VMX_CHECK], diff = 0;
++	const unsigned char *key = frame + 16;
++	int i;
++
++	if (memcmp(frame, UBD_KEY_MAGIC, 8))
++		return "it does not begin as one";
++	if (le32(frame + 8) != UBD_KEY_FRAME || le32(frame + 12))
++		return "it is of another version";
++	/* such a key is a mistake, wiped memory for one, and XTS is weak with it */
++	if (!memcmp(key, key + VMX_KEY / 2, VMX_KEY / 2))
++		return "its two halves are the same";
++	vmx_setkey(&secret->key, key);
++	vmx_check(&secret->key, check);
++	for (i = 0; i < VMX_CHECK; i++)
++		diff |= check[i] ^ frame[80 + i];
++	return diff ? "its check value is wrong" : NULL;
++}
++
++/* On the private stack, so that nothing of it is ever on the main thread's */
++static void *__init key_thread(void *unused)
++{
++	const char *err = read_frame(secret->frame);
++
++	if (!err)
++		err = take_frame(secret->frame);
++	vmx_wipe(secret->frame, sizeof(secret->frame));
++	return (void *) err;
++}
++
++static const char *__init get_key(void)
++{
++	struct rlimit none = { 0, 0 };
++	unsigned long len = GUARD + STACK + GUARD + sizeof(struct secret);
++	pthread_attr_t attr;
++	pthread_t td;
++	void *err;
++	char *p;
++
++	if (strcmp(key_from, "stdin"))
++		return "ubd_key= can only be stdin";
++	if (!vmx_usable())
++		return "this CPU has no AES instructions";
++
++	/* page aligned, as BOUNCE inside of it needs */
++	p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++	if (p == MAP_FAILED || madvise(p, len, MADV_DONTFORK) || madvise(p, len, MADV_DONTDUMP) ||
++	    mprotect(p, GUARD, PROT_NONE) || mprotect(p + GUARD + STACK, GUARD, PROT_NONE))
++		return "no private memory for it";
++	secret = (struct secret *) (p + GUARD + STACK + GUARD);
++	/* not in swap, if the host lets us; not in a core dump, whatever its filter is */
++	mlock(secret, offsetof(struct secret, bounce));
++	setrlimit(RLIMIT_CORE, &none);
++
++	if (pthread_attr_init(&attr) || pthread_attr_setstack(&attr, p + GUARD, STACK) ||
++	    pthread_create(&td, &attr, key_thread, NULL) || pthread_join(td, &err))
++		return "no thread to take it";
++	if (!err)
++		stack = p + GUARD;
++	return err;
++}
++
++void __init ubd_crypt_boot(int argc, char **argv)
++{
++	const char *err = NULL;
++	int i, want = 0;
++
++	for (i = 1; i < argc; i++)
++		want += wants_key(argv[i]);
++	if (want > 1)
++		/* the same data at the same place would be the same in both files, see vmxts.h */
++		err = "there is more than one encrypted disk, and a key is for one";
++	else if (key_from)
++		err = get_key();
++	else if (want)
++		err = "there is an encrypted disk, but no ubd_key=stdin";
++	if (err) {
++		os_warn("ubd: no disk key, not starting: %s\n", err);
++		exit(UBD_KEY_EXITCODE);
++	}
++}
++
++/* ---- the io thread ---- */
++
++int ubd_crypt_stack(void **base, unsigned long *size)
++{
++	*base = stack;
++	*size = STACK;
++	return stack != NULL;
++}
++
++void ubd_crypt_thread(void)
++{
++	stack_t ss;
++
++	/* os_crash_thread() has just made it; no key was in a register of this thread so far */
++	if (stack && !sigaltstack(NULL, &ss) && !(ss.ss_flags & SS_DISABLE)) {
++		madvise(ss.ss_sp, ss.ss_size, MADV_DONTFORK);
++		madvise(ss.ss_sp, ss.ss_size, MADV_DONTDUMP);
++	}
++}
++
++/* a position in an iovec */
++struct at {
++	const struct iovec *v;
++	size_t done;
++};
++
++static void copy(struct at *a, unsigned char *buf, size_t len, int to_iov)
++{
++	while (len) {
++		size_t n = a->v->iov_len - a->done;
++		char *p = (char *) a->v->iov_base + a->done;
++
++		if (n > len)
++			n = len;
++		if (to_iov)
++			memcpy(p, buf, n);
++		else
++			memcpy(buf, p, n);
++		buf += n;
++		len -= n;
++		a->done += n;
++		if (a->done == a->v->iov_len) {
++			a->v++;
++			a->done = 0;
++		}
++	}
++}
++
++static void count(int dec, size_t bytes, long long start)
++{
++	struct ubd_crypt_count *c = &ubd_crypt_count[dec];
++
++	__atomic_add_fetch(&c->bytes, bytes, __ATOMIC_RELAXED);
++	__atomic_add_fetch(&c->runs, 1, __ATOMIC_RELAXED);
++	__atomic_add_fetch(&c->ns, now_ns() - start, __ATOMIC_RELAXED);
++}
++
++int ubd_crypt_rw_iov(int fd, const struct iovec *iov, int cnt, unsigned long long off, int write)
++{
++	struct at at = { .v = iov };
++	size_t len = 0, n, done;
++	long long start;
++	int i, err, odd = 0;
++
++	for (i = 0; i < cnt; i++) {
++		len += iov[i].iov_len;
++		odd |= iov[i].iov_len % VMX_SECTOR;
++	}
++	if (!stack || (off | len) % VMX_SECTOR)
++		return -EIO;
++
++	/*
++	 * The guest's pages take the encrypted data, and are decrypted where they are, as
++	 * dm-crypt does it. So a page must not be in two reads at a time, nor twice in one:
++	 * decrypted twice it is garbage, where another disk leaves the data of one of the
++	 * two. The page cache never does that; an O_DIRECT read into one buffer twice can,
++	 * and then has the garbage to itself: what is on the disk is not touched.
++	 */
++	if (!write && !odd) {
++		err = ubd_rw_iov(fd, iov, cnt, off, 0);
++		if (err || !len)
++			return err;
++		start = now_ns();
++		for (i = 0; i < cnt; off += iov[i].iov_len, i++)
++			vmx_crypt(&secret->key, iov[i].iov_base, iov[i].iov_base, iov[i].iov_len, off, 1);
++		count(1, len, start);
++		return 0;
++	}
++
++	/*
++	 * To write, never in place: that is the guest's page cache, or a buffer some
++	 * program still changes. And no sector in two pieces, either way: the block
++	 * layer makes none (dma_alignment is 511), but nothing here relies on that.
++	 */
++	for (; len; len -= n, off += n) {
++		struct iovec one = { .iov_base = secret->bounce };
++
++		n = one.iov_len = len < BOUNCE ? len : BOUNCE;
++		if (!write) {
++			err = ubd_rw_iov(fd, &one, 1, off, 0);
++			if (err)
++				return err;
++			start = now_ns();
++			vmx_crypt(&secret->key, secret->bounce, secret->bounce, n, off, 1);
++			count(1, n, start);
++			copy(&at, secret->bounce, n, 1);
++			continue;
++		}
++		if (odd) {
++			copy(&at, secret->bounce, n, 0);
++			start = now_ns();
++			vmx_crypt(&secret->key, secret->bounce, secret->bounce, n, off, 0);
++		} else {
++			start = now_ns();
++			for (done = 0; done < n; ) {
++				size_t part = at.v->iov_len - at.done;
++
++				if (part > n - done)
++					part = n - done;
++				vmx_crypt(&secret->key, secret->bounce + done,
++					  (char *) at.v->iov_base + at.done, part, off + done, 0);
++				done += part;
++				at.done += part;
++				if (at.done == at.v->iov_len) {
++					at.v++;
++					at.done = 0;
++				}
++			}
++		}
++		count(0, n, start);
++		err = ubd_rw_iov(fd, &one, 1, off, 1);
++		if (err)
++			return err;
++	}
++	return 0;
++}
+diff --git a/arch/um/drivers/ubd_kern.c b/arch/um/drivers/ubd_kern.c
+index 78eff078a..f9d6f8ad6 100644
+--- a/arch/um/drivers/ubd_kern.c
++++ b/arch/um/drivers/ubd_kern.c
+@@ -43,6 +43,7 @@
+ #include "ubd.h"
+ #include <os.h>
+ #include <crash.h>
++#include <ubd_crypt.h>
+ #include "cow.h"
+ 
+ /* Max request size is determined by sector mask - 32K */
+@@ -64,7 +65,8 @@ struct io_thread_req {
+ 	int sectorsize;
+ 	int error;
+ 
+-	int merged;	/* of a disk with 'm': do_io_merged() */
++	int merged;	/* of a disk with 'm' or 'e': do_io_merged() */
++	int crypt;	/* with 'e' */
+ 	int desc_cnt;
+ 	/* io_desc has to be the last element of the struct */
+ 	struct io_desc io_desc[];
+@@ -156,6 +158,7 @@ struct ubd {
+ 	unsigned no_cow:1;
+ 	unsigned no_trim:1;
+ 	unsigned merged:1;
++	unsigned crypt:1;
+ 	struct cow cow;
+ 	struct platform_device pdev;
+ 	struct gendisk *disk;
+@@ -181,6 +184,7 @@ struct ubd {
+ 	.no_cow =               0, \
+ 	.no_trim =		0, \
+ 	.merged =		0, \
++	.crypt =		0, \
+ 	.shared =		0, \
+ 	.cow =			DEFAULT_COW, \
+ 	.lock =			__SPIN_LOCK_UNLOCKED(ubd_devs.lock), \
+@@ -272,7 +276,8 @@ static int ubd_setup_common(char *str, int *index_out, char **error_out)
+ 	err = -EINVAL;
+ 	/* not what a line before that had an error in it has left */
+ 	ubd_dev->merged = 0;
+-	for (i = 0; i < sizeof("rscdtm="); i++) {
++	ubd_dev->crypt = 0;
++	for (i = 0; i < sizeof("rscdtme="); i++) {
+ 		switch (*str) {
+ 		case 'r':
+ 			flags.w = 0;
+@@ -289,6 +294,9 @@ static int ubd_setup_common(char *str, int *index_out, char **error_out)
+ 		case 't':
+ 			ubd_dev->no_trim = 1;
+ 			break;
++		case 'e':
++			ubd_dev->crypt = 1;
++			fallthrough;
+ 		case 'm':
+ 			ubd_dev->merged = 1;
+ 			ubd_dev->no_cow = 1;
+@@ -298,7 +306,7 @@ static int ubd_setup_common(char *str, int *index_out, char **error_out)
+ 			goto break_loop;
+ 		default:
+ 			*error_out = "Expected '=' or flag letter "
+-				"(r, s, c, t, d or m)";
++				"(r, s, c, t, d, m or e)";
+ 			goto out;
+ 		}
+ 		str++;
+@@ -324,7 +332,7 @@ static int ubd_setup_common(char *str, int *index_out, char **error_out)
+ 		serial = NULL;
+ 
+ 	if (backing_file && ubd_dev->no_cow) {
+-		*error_out = "Can't specify both 'd' or 'm' and a cow file";
++		*error_out = "Can't specify both 'd', 'm' or 'e' and a cow file";
+ 		goto out;
+ 	}
+ 
+@@ -377,6 +385,9 @@ __uml_help(ubd_setup,
+ "    't' will disable trim/discard support on the device (enabled by default).\n\n"
+ "    'm' reads and writes a request with one host system call instead of one\n"
+ "    per page, and lets requests be up to 256 KB. It includes 'd'.\n\n"
++"    'e' says that the file is encrypted (AES-256-XTS). It includes 'm'. The\n"
++"    key comes with ubd_key=stdin; without one UML does not start. It is for\n"
++"    one disk, so there can only be one with 'e'.\n\n"
+ "    An optional device serial number can be exposed using the serial parameter\n"
+ "    on the cmdline which is exposed as a sysfs entry. This is particularly\n"
+ "    useful when a unique number should be given to the device. Note when\n"
+@@ -860,6 +871,16 @@ static int ubd_add(int n, char **error_out)
+ 	if(ubd_dev->file == NULL)
+ 		goto out;
+ 
++	/*
++	 * At boot, linux_main() has seen to it that there is a key. Never open the
++	 * disk as a plain one: the first write would be the end of what is on it.
++	 */
++	if (ubd_dev->crypt && !ubd_crypt_ready()) {
++		*error_out = "An encrypted disk, and no key";
++		err = -ENOKEY;
++		goto out;
++	}
++
+ 	if (ubd_dev->cow.file)
+ 		lim.max_hw_sectors = 8 * sizeof(long);
+ 	if (!ubd_dev->no_trim) {
+@@ -881,6 +902,11 @@ static int ubd_add(int n, char **error_out)
+ 		*error_out = "Couldn't determine size of device's file";
+ 		goto out;
+ 	}
++	if (ubd_dev->crypt && ubd_dev->size % SECTOR_SIZE) {
++		*error_out = "An encrypted disk with a part of a sector at its end";
++		err = -EINVAL;
++		goto out;
++	}
+ 
+ 	err = ubd_open_dev(ubd_dev);
+ 	if (err) {
+@@ -1271,6 +1297,7 @@ static struct io_thread_req *ubd_alloc_req(struct ubd *dev, struct request *req,
+ 	io_req->sectorsize = SECTOR_SIZE;
+ 	io_req->fds[1] = dev->fd;
+ 	io_req->merged = dev->merged;
++	io_req->crypt = dev->crypt;
+ 	io_req->offset = (u64) blk_rq_pos(req) << SECTOR_SHIFT;
+ 	io_req->offsets[0] = 0;
+ 	io_req->offsets[1] = dev->cow.data_offset;
+@@ -1513,7 +1540,7 @@ static void do_io(struct io_thread_req *req, struct io_desc *desc)
+ }
+ 
+ /*
+- * A whole request of a disk with 'm' (never a COW one) at once. do_io() above has
++ * A whole request of a disk with 'm' or 'e' (never a COW one) at once. do_io() above has
+  * no part in it, so that all other disks go on exactly as they did.
+  */
+ static void do_io_merged(struct io_thread_req *req)
+@@ -1537,8 +1564,12 @@ static void do_io_merged(struct io_thread_req *req)
+ 			iov[i].iov_base = (void __force __user *) req->io_desc[i].buffer;
+ 			iov[i].iov_len = req->io_desc[i].length;
+ 		}
+-		err = ubd_rw_iov(fd, iov, req->desc_cnt, req->offset, op == REQ_OP_WRITE);
++		if (req->crypt)
++			err = ubd_crypt_rw_iov(fd, iov, req->desc_cnt, req->offset, op == REQ_OP_WRITE);
++		else
++			err = ubd_rw_iov(fd, iov, req->desc_cnt, req->offset, op == REQ_OP_WRITE);
+ 		break;
++	/* both leave zeroes in the file, and those are zeroes on an encrypted disk, too (vmxts.h) */
+ 	case REQ_OP_DISCARD:
+ 		do {
+ 			err = os_falloc_punch(fd, req->offset, req->io_desc[0].length);
+@@ -1569,6 +1600,7 @@ void *io_thread(void *arg)
+ 
+ 	os_fix_helper_thread_signals();
+ 	os_crash_thread("the disk thread", 0);
++	ubd_crypt_thread();
+ 
+ 	while(1){
+ 		n = bulk_req_safe_read(
+diff --git a/arch/um/drivers/ubd_user.c b/arch/um/drivers/ubd_user.c
+index cdd328de0..acb196faa 100644
+--- a/arch/um/drivers/ubd_user.c
++++ b/arch/um/drivers/ubd_user.c
+@@ -22,6 +22,7 @@
+ 
+ #include "ubd.h"
+ #include <os.h>
++#include <ubd_crypt.h>
+ #include <poll.h>
+ 
+ static struct pollfd kernel_pollfd;
+@@ -29,6 +30,8 @@ static struct pollfd kernel_pollfd;
+ int start_io_thread(struct os_helper_thread **td_out, int *fd_out)
+ {
+ 	int fds[2], err;
++	unsigned long size;
++	void *stack;
+ 
+ 	err = os_pipe(fds, 1, 1);
+ 	if(err < 0){
+@@ -48,7 +51,10 @@ int start_io_thread(struct os_helper_thread **td_out, int *fd_out)
+ 		goto out_close;
+ 	}
+ 
+-	err = os_run_helper_thread(td_out, io_thread, NULL);
++	if (ubd_crypt_stack(&stack, &size))
++		err = os_run_helper_thread_on(td_out, io_thread, NULL, stack, size);
++	else
++		err = os_run_helper_thread(td_out, io_thread, NULL);
+ 	if (err < 0) {
+ 		printk("%s - failed to run helper thread, err = %d\n",
+ 		       __func__, -err);
+diff --git a/arch/um/drivers/vmxts.c b/arch/um/drivers/vmxts.c
+new file mode 100644
+index 000000000..147d6bf7a
+--- /dev/null
++++ b/arch/um/drivers/vmxts.c
+@@ -0,0 +1,215 @@
++// SPDX-License-Identifier: GPL-2.0 OR MIT
++/*
++ * AES-256-XTS for VM disks, see vmxts.h: what it is, and that this file exists twice.
++ *
++ * Needs -march=armv8-a+aes. No tables and no branches on secret data, so nothing about the key shows in the timing.
++ * The stack frames and the vector registers have round keys in them; the callers know that.
++ */
++#include "vmxts.h"
++#include <string.h>
++
++#if defined(__aarch64__) || defined(VMX_TEST_NEON)
++
++#ifdef __aarch64__
++#include <arm_neon.h>
++#include <sys/auxv.h>
++
++int vmx_usable(void)
++{
++	return !!(getauxval(AT_HWCAP) & (1UL << 3));	/* HWCAP_AES */
++}
++#else
++#include VMX_TEST_NEON		/* the host test has these intrinsics in plain C */
++
++int vmx_usable(void)
++{
++	return 1;
++}
++#endif
++
++#define ROUNDS	14
++#define INLINE	static inline __attribute__((always_inline))
++typedef uint8x16_t block;
++
++/* AESE with a zero key is SubBytes and ShiftRows: with four equal columns the shift changes nothing */
++INLINE uint32_t subword(uint32_t w)
++{
++	block v = vaeseq_u8(vreinterpretq_u8_u32(vdupq_n_u32(w)), vdupq_n_u8(0));
++
++	return vgetq_lane_u32(vreinterpretq_u32_u8(v), 0);
++}
++
++/* FIPS 197, 5.2, for 32 bytes of key */
++static void expand(uint8_t rk[ROUNDS + 1][16], const uint8_t *key)
++{
++	uint32_t w[8], t, rc = 1;
++	int r, i;
++
++	memcpy(w, key, 32);
++	for (r = 0; ; r += 2) {
++		memcpy(rk[r], w, 16);
++		if (r == ROUNDS)
++			break;
++		memcpy(rk[r + 1], w + 4, 16);
++		t = subword(w[7]);
++		w[0] ^= (t >> 8 | t << 24) ^ rc;
++		rc <<= 1;
++		for (i = 1; i < 4; i++)
++			w[i] ^= w[i - 1];
++		w[4] ^= subword(w[3]);
++		for (i = 5; i < 8; i++)
++			w[i] ^= w[i - 1];
++	}
++	vmx_wipe(w, sizeof(w));
++}
++
++void vmx_setkey(struct vmx_key *k, const uint8_t key[VMX_KEY])
++{
++	int i;
++
++	expand(k->enc, key);
++	expand(k->twk, key + VMX_KEY / 2);
++	/* AESD wants the "equivalent inverse cipher": the same keys, backwards, the inner ones through InvMixColumns */
++	memcpy(k->dec[0], k->enc[ROUNDS], 16);
++	for (i = 1; i < ROUNDS; i++)
++		vst1q_u8(k->dec[i], vaesimcq_u8(vld1q_u8(k->enc[ROUNDS - i])));
++	memcpy(k->dec[ROUNDS], k->enc[0], 16);
++}
++
++/* times x in GF(2^128), the next 16 bytes' tweak */
++INLINE block next(block t)
++{
++	const block poly = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(0x87), vcreate_u64(1)));
++	block carry = vreinterpretq_u8_s64(vshrq_n_s64(vreinterpretq_s64_u8(t), 63));
++	uint64x2_t d = vreinterpretq_u64_u8(t);
++
++	carry = vandq_u8(vextq_u8(carry, carry, 8), poly);
++	return veorq_u8(vreinterpretq_u8_u64(vaddq_u64(d, d)), carry);
++}
++
++/* the tweak of a sector's first 16 bytes */
++static block tweak(const struct vmx_key *k, uint64_t unit, unsigned int sector)
++{
++	block t = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(unit), vcreate_u64(0)));
++	unsigned int i;
++
++	for (i = 0; i < ROUNDS - 1; i++)
++		t = vaesmcq_u8(vaeseq_u8(t, vld1q_u8(k->twk[i])));
++	t = veorq_u8(vaeseq_u8(t, vld1q_u8(k->twk[ROUNDS - 1])), vld1q_u8(k->twk[ROUNDS]));
++	for (i = 0; i < sector * (VMX_SECTOR / 16); i++)
++		t = next(t);
++	return t;
++}
++
++#define X8(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
++
++/* n bytes, a multiple of 128, in one unit, eight blocks at a time: that keeps the AES units of a big core busy */
++INLINE void blocks(const block *rk, uint8_t *d, const uint8_t *s, size_t n, block t, int dec)
++{
++	for (; n; n -= 128, s += 128, d += 128) {
++		block t0 = t, t1 = next(t0), t2 = next(t1), t3 = next(t2);
++		block t4 = next(t3), t5 = next(t4), t6 = next(t5), t7 = next(t6);
++		int r;
++#define LOAD(i)		block b##i = veorq_u8(vld1q_u8(s + 16 * i), t##i);
++#define ENC(i)		b##i = vaesmcq_u8(vaeseq_u8(b##i, key));
++#define DEC(i)		b##i = vaesimcq_u8(vaesdq_u8(b##i, key));
++#define LAST(i)		b##i = veorq_u8(dec ? vaesdq_u8(b##i, key) : vaeseq_u8(b##i, key), rk[ROUNDS]);
++#define STORE(i)	vst1q_u8(d + 16 * i, veorq_u8(b##i, t##i));
++
++		X8(LOAD)
++#pragma GCC unroll 13
++		for (r = 0; r < ROUNDS - 1; r++) {
++			block key = rk[r];
++
++			if (dec) {
++				X8(DEC)
++			} else {
++				X8(ENC)
++			}
++		}
++		{
++			block key = rk[ROUNDS - 1];
++
++			X8(LAST)
++		}
++		X8(STORE)
++		t = next(t7);
++	}
++}
++
++/* random data differs in the first 8 bytes: this costs nothing where there is no hole */
++static int is_zero(const uint8_t *p)
++{
++	uint64_t q[8];
++	int i;
++
++	for (i = 0; i < VMX_SECTOR; i += sizeof(q)) {
++		memcpy(q, p + i, sizeof(q));
++		if (q[0] | q[1] | q[2] | q[3] | q[4] | q[5] | q[6] | q[7])
++			return 0;
++	}
++	return 1;
++}
++
++void vmx_crypt(const struct vmx_key *k, void *dst, const void *src, size_t len, uint64_t off, int dec)
++{
++	const uint8_t *s = src;
++	uint8_t *d = dst;
++	block rk[ROUNDS + 1];
++	size_t n, run;
++	int i;
++
++	for (i = 0; i <= ROUNDS; i++)
++		rk[i] = vld1q_u8(dec ? k->dec[i] : k->enc[i]);
++	for (; len; len -= n, off += n, s += n, d += n) {
++		unsigned int sector = off % VMX_UNIT / VMX_SECTOR;
++
++		n = VMX_UNIT - sector * VMX_SECTOR;
++		if (n > len)
++			n = len;
++		if (!dec) {
++			blocks(rk, d, s, n, tweak(k, off / VMX_UNIT, sector), 0);
++			continue;
++		}
++		/* only as far as it is all data, or all holes */
++		if (is_zero(s)) {
++			n = VMX_SECTOR;
++			memset(d, 0, n);
++			continue;
++		}
++		for (run = VMX_SECTOR; run < n && !is_zero(s + run); run += VMX_SECTOR)
++			;
++		n = run;
++		blocks(rk, d, s, n, tweak(k, off / VMX_UNIT, sector), 1);
++	}
++}
++
++void vmx_check(const struct vmx_key *k, uint8_t out[VMX_CHECK])
++{
++	block t = tweak(k, ~0ULL, 0), b = t;
++	int i;
++
++	for (i = 0; i < ROUNDS - 1; i++)
++		b = vaesmcq_u8(vaeseq_u8(b, vld1q_u8(k->enc[i])));
++	b = veorq_u8(vaeseq_u8(b, vld1q_u8(k->enc[ROUNDS - 1])), vld1q_u8(k->enc[ROUNDS]));
++	vst1q_u8(out, veorq_u8(b, t));
++}
++
++#else	/* no AES here: vmx_usable() says so, and nobody calls the rest */
++
++int vmx_usable(void)
++{
++	return 0;
++}
++
++void vmx_setkey(struct vmx_key *k, const uint8_t key[VMX_KEY]) { __builtin_trap(); }
++void vmx_crypt(const struct vmx_key *k, void *dst, const void *src, size_t len, uint64_t off, int dec) { __builtin_trap(); }
++void vmx_check(const struct vmx_key *k, uint8_t out[VMX_CHECK]) { __builtin_trap(); }
++
++#endif
++
++void vmx_wipe(void *p, size_t len)
++{
++	memset(p, 0, len);
++	__asm__ __volatile__("" : : "r" (p) : "memory");
++}
+diff --git a/arch/um/drivers/vmxts.h b/arch/um/drivers/vmxts.h
+new file mode 100644
+index 000000000..70083834f
+--- /dev/null
++++ b/arch/um/drivers/vmxts.h
+@@ -0,0 +1,55 @@
++/* SPDX-License-Identifier: GPL-2.0 OR MIT */
++/*
++ * The cipher of an encrypted VM disk: AES-256-XTS with the CPU's AES instructions (arm64).
++ *
++ * One source, two users: bench/native (the App) and arch/um/drivers of our kernel (patch 0142) have the same two
++ * files, byte for byte. bench/uml/tests/ubdcrypt fails if they differ. Change both, and never the format: it is what
++ * is on the users' disks.
++ *
++ * Format, version 1. The disk is cut into units of 4096 bytes. A unit's tweak is its number (byte offset / 4096) as a
++ * 128-bit little endian number. The first 32 bytes of the key are for the data, the last 32 for the tweak. Any whole
++ * 512-byte sector of a unit can be read or written alone, with the same result as if the whole unit had been.
++ *
++ * Reading, 512 zero bytes on the disk are 512 zero bytes of data: that is what a hole, a discard or WRITE_ZEROES
++ * leaves. Writing, zeroes are encrypted like all other data.
++ *
++ * One key, one disk. The place in the disk is all that goes into a tweak: of two disks with the same key the files show
++ * where their data is the same, and a sector moved from one to the other at the same place decrypts to what it was.
++ */
++#ifndef VMXTS_H
++#define VMXTS_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#define VMX_UNIT	4096
++#define VMX_SECTOR	512
++#define VMX_KEY		64
++#define VMX_CHECK	16
++
++/* The expanded key. As secret as the key itself: vmx_wipe() it, and mind where it is copied to */
++struct vmx_key {
++	uint8_t enc[15][16], dec[15][16], twk[15][16];
++} __attribute__((aligned(16)));
++
++/* Has this CPU the instructions? Nothing below may be called if not: SIGILL */
++int vmx_usable(void);
++
++void vmx_setkey(struct vmx_key *k, const uint8_t key[VMX_KEY]);
++
++/*
++ * len bytes that are at byte offset off of the disk, both multiples of 512. dst and src are the same or do not
++ * overlap, and need no alignment. dec: 0 encrypts, 1 decrypts.
++ */
++void vmx_crypt(const struct vmx_key *k, void *dst, const void *src, size_t len, uint64_t off, int dec);
++
++/*
++ * 16 zero bytes, encrypted as the first ones of unit 2^64 - 1, which no disk has. Who gets a key from somewhere else
++ * compares it with the value that came along: that covers the key's way as well as the code on this CPU.
++ */
++void vmx_check(const struct vmx_key *k, uint8_t out[VMX_CHECK]);
++
++/* memset(p, 0, len) that the compiler does not leave out */
++void vmx_wipe(void *p, size_t len);
++
++#endif
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index b0d9ef779..7d7a3460f 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -528,6 +528,9 @@ extern int helper_wait(int pid);
+ struct os_helper_thread;
+ int os_run_helper_thread(struct os_helper_thread **td_out,
+ 			 void *(*routine)(void *), void *arg);
++int os_run_helper_thread_on(struct os_helper_thread **td_out,
++			    void *(*routine)(void *), void *arg,
++			    void *stack, unsigned long size);
+ void os_kill_helper_thread(struct os_helper_thread *td);
+ void os_fix_helper_thread_signals(void);
+ 
+diff --git a/arch/um/include/shared/ubd_crypt.h b/arch/um/include/shared/ubd_crypt.h
+new file mode 100644
+index 000000000..0e912ecc6
+--- /dev/null
++++ b/arch/um/include/shared/ubd_crypt.h
+@@ -0,0 +1,60 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Encrypted ubd disks ('e' in ubd<n><flags>=): drivers/ubd_crypt_user.c. The cipher
++ * and the format on the disk are in drivers/vmxts.h.
++ */
++#ifndef __UM_UBD_CRYPT_H
++#define __UM_UBD_CRYPT_H
++
++/* what the launcher sees when there is no usable key */
++#define UBD_KEY_EXITCODE 98
++
++/*
++ * How the key comes: on fd 0, before anything the console is to read. Little endian:
++ *	 0	8 bytes		"VMUBDK1\n"
++ *	 8	u32		96, the length of all this
++ *	12	u32		flags, 0
++ *	16	64 bytes	the AES-256-XTS key: 32 for the data, 32 for the tweak
++ *	80	16 bytes	vmx_check() of that key
++ */
++#define UBD_KEY_MAGIC "VMUBDK1\n"
++#define UBD_KEY_FRAME 96
++#define UBD_KEY_SECONDS 10
++
++struct iovec;
++
++/* of the io thread; [0] encrypting, [1] decrypting */
++struct ubd_crypt_count {
++	unsigned long long bytes, runs, ns;
++};
++
++#ifdef CONFIG_BLK_DEV_UBD
++
++/*
++ * From linux_main(), while nothing of the guest runs: with ubd_key= on the command
++ * line, take the key. Does not return if that fails, or if a disk has 'e' and there
++ * is no ubd_key=: exit code UBD_KEY_EXITCODE, and no disk was opened.
++ */
++void ubd_crypt_boot(int argc, char **argv);
++int ubd_crypt_ready(void);		/* is there a key? */
++
++extern struct ubd_crypt_count ubd_crypt_count[2];
++
++#else
++
++static inline void ubd_crypt_boot(int argc, char **argv) { }
++static inline int ubd_crypt_ready(void) { return 0; }
++#define ubd_crypt_count ((struct ubd_crypt_count *) 0)
++
++#endif
++
++/* ---- for the io thread ---- */
++
++/* the stack it has to run on if there is a key: 1; any other will do: 0 */
++int ubd_crypt_stack(void **base, unsigned long *size);
++/* first thing in it, after os_crash_thread() */
++void ubd_crypt_thread(void);
++/* ubd_rw_iov() of an encrypted disk. off and the sum of iov are multiples of 512 */
++int ubd_crypt_rw_iov(int fd, const struct iovec *iov, int cnt, unsigned long long off, int write);
++
++#endif
+diff --git a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
+index b195a57e2..f96660f65 100644
+--- a/arch/um/kernel/um_arch.c
++++ b/arch/um/kernel/um_arch.c
+@@ -33,6 +33,7 @@
+ #include <kern_util.h>
+ #include <mem_user.h>
+ #include <os.h>
++#include <ubd_crypt.h>
+ 
+ #include "um_arch.h"
+ 
+@@ -517,6 +518,9 @@ int __init linux_main(int argc, char **argv, char **envp)
+ 	/* OS sanity checks that need to happen before the kernel runs */
+ 	os_early_checks();
+ 
++	/* the key of encrypted disks, or exit: there is no guest yet */
++	ubd_crypt_boot(argc, argv);
++
+ 	get_host_cpu_features(parse_host_cpu_line);
+ 
+ 	brk_start = (unsigned long) sbrk(0);
+diff --git a/arch/um/kernel/umlstat.c b/arch/um/kernel/umlstat.c
+index d8e530d5f..371504e61 100644
+--- a/arch/um/kernel/umlstat.c
++++ b/arch/um/kernel/umlstat.c
+@@ -5,6 +5,10 @@
+  * mode's counters follow, as "cohost ..." lines (/proc/cohost has them
+  * with its tasks).
+  *
++ * "ubd_crypt enc|dec bytes B runs R ns N", only with a disk key: what the io thread
++ * encrypted and decrypted since the start (no reset), in how many goes, and the time
++ * that took without the reading and writing itself.
++ *
+  *   cat /proc/umlstat            counters since the last reset
+  *   echo reset > /proc/umlstat
+  *   echo "policy 1" > /proc/umlstat
+@@ -19,6 +23,7 @@
+ #include <linux/uaccess.h>
+ #include <skas/sc-stats.h>
+ #include <asm/cohost.h>
++#include <ubd_crypt.h>
+ 
+ static unsigned long per_ns(unsigned long ticks, unsigned long n)
+ {
+@@ -49,6 +54,14 @@ static int umlstat_show(struct seq_file *m, void *v)
+ 		   per_ns(s.t_turnstile, s.waits), per_ns(s.t_sync, s.waits));
+ 	seq_printf(m, "kern_blocked %lu of %lu\n", s.kern_blocked,
+ 		   s.kern_blocked + s.kern_n);
++	if (ubd_crypt_ready()) {
++		int i;
++
++		for (i = 0; i < 2; i++)
++			seq_printf(m, "ubd_crypt %s bytes %llu runs %llu ns %llu\n", i ? "dec" : "enc",
++				   READ_ONCE(ubd_crypt_count[i].bytes), READ_ONCE(ubd_crypt_count[i].runs),
++				   READ_ONCE(ubd_crypt_count[i].ns));
++	}
+ 	cohost_stat_show(m, "cohost ");
+ 	return 0;
+ }
+diff --git a/arch/um/os-Linux/helper.c b/arch/um/os-Linux/helper.c
+index 6cf17fedb..46e119a16 100644
+--- a/arch/um/os-Linux/helper.c
++++ b/arch/um/os-Linux/helper.c
+@@ -177,9 +177,12 @@ struct os_helper_thread {
+ 	pthread_t handle;
+ };
+ 
+-int os_run_helper_thread(struct os_helper_thread **td_out,
+-			 void *(*routine)(void *), void *arg)
++/* stack: NULL for one of libc's */
++int os_run_helper_thread_on(struct os_helper_thread **td_out,
++			    void *(*routine)(void *), void *arg,
++			    void *stack, unsigned long size)
+ {
++	pthread_attr_t attr;
+ 	struct os_helper_thread *td;
+ 	sigset_t sigset, oset;
+ 	int err, flags;
+@@ -196,7 +199,15 @@ int os_run_helper_thread(struct os_helper_thread **td_out,
+ 		return err;
+ 	}
+ 
+-	err = pthread_create(&td->handle, NULL, routine, arg);
++	if (stack) {
++		err = pthread_attr_init(&attr);
++		if (!err)
++			err = pthread_attr_setstack(&attr, stack, size);
++		if (!err)
++			err = pthread_create(&td->handle, &attr, routine, arg);
++	} else {
++		err = pthread_create(&td->handle, NULL, routine, arg);
++	}
+ 
+ 	if (sigprocmask(SIG_SETMASK, &oset, NULL) < 0)
+ 		panic("Failed to restore the signal mask: %d", errno);
+@@ -209,6 +220,12 @@ int os_run_helper_thread(struct os_helper_thread **td_out,
+ 	return -err;
+ }
+ 
++int os_run_helper_thread(struct os_helper_thread **td_out,
++			 void *(*routine)(void *), void *arg)
++{
++	return os_run_helper_thread_on(td_out, routine, arg, NULL, 0);
++}
++
+ void os_kill_helper_thread(struct os_helper_thread *td)
+ {
+ #ifdef __BIONIC__

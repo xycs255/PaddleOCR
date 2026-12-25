@@ -207,6 +207,8 @@ private fun TestSection() {
       icon = Ic.Chip, enabled = c != null, chevron = true, onClick = { if (c != null) AppState.go(Route.GpuCheck(c.id)) })
     ListRow(KernelCheck.TITLE, if (e.kernelCheckBusy) "测着…" else if (c == null) "先建一台虚拟手机" else "开一次很短的虚拟机，看内核缺哪些安卓 10–17 要用的东西",
       icon = Ic.Chip, enabled = c != null, chevron = true, onClick = { if (c != null) AppState.go(Route.KernelCheck(c.id)) })
+    ListRow(DiskCheck.TITLE, if (e.diskCheckBusy) "测着…" else if (c == null) "先建一台虚拟手机" else "开一次很短的虚拟机，看加密的磁盘会慢多少（约一分半）；不动这台的数据",
+      icon = Ic.Gauge, enabled = c != null, chevron = true, onClick = { if (c != null) AppState.go(Route.DiskCheck(c.id)) })
     ListRow("机制测试", "宿主和虚拟机内核的系统调用、缺页、进程切换", icon = Ic.Gauge, chevron = true, onClick = { AppState.go(Route.Bench) })
     ListRow("M0 基准", if (e.perfBusy) "测着…" else "在虚拟机里测并和手机对比：速度、空着时的 CPU、应用冷启动（约一分半）", icon = Ic.Gauge,
       enabled = e.booted() && !e.perfBusy, chevron = true, onClick = { e.perfRun() })

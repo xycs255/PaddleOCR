@@ -162,24 +162,27 @@ public class OldSystemTest {
     assertEquals(0, e.store.gsiRoot.exists() ? e.store.gsiRoot.list().length : 0);
   }
 
-  /** 原版和 GSI 的盘和以前一字不差；自带 vendor 的只挂它有的 */
+  /** 挂哪些盘、按什么顺序；都带 d，内核不去认 COW 文件头。自带 vendor 的只挂它有的 */
   @Test public void disks() throws Exception {
     File u = new File("/d/userdata.img"), b = new File("/d/init_boot.img");
     AndroidImage im = e.store.image;
     String a = im.part("system").getParent() + "/";
-    assertEquals(Arrays.asList("ubd0r=" + a + "system.img", "ubd1r=" + a + "vendor.img", "ubd2r=" + a + "product.img", "ubd3r=" + a + "system_ext.img",
-        "ubd4r=" + a + "system_dlkm.img", "ubd5=/d/userdata.img", "ubd6=/d/init_boot.img", "vm.disks=system,vendor,product,system_ext,system_dlkm,userdata,init_boot"),
+    assertEquals(Arrays.asList("ubd0rd=" + a + "system.img", "ubd1rd=" + a + "vendor.img", "ubd2rd=" + a + "product.img", "ubd3rd=" + a + "system_ext.img",
+        "ubd4rd=" + a + "system_dlkm.img", "ubd5d=/d/userdata.img", "ubd6d=/d/init_boot.img", "vm.disks=system,vendor,product,system_ext,system_dlkm,userdata,init_boot"),
         VmEngine.diskArgs(im, null, u, b));
     SystemImport g = StoreFixture.gsi(e.store, "x.img（ext4，1 MB）");
-    assertEquals(Arrays.asList("ubd0r=" + g.system(), "ubd1r=" + a + "vendor.img", "ubd2r=" + a + "system_dlkm.img", "ubd3=/d/userdata.img", "ubd4=/d/init_boot.img",
+    assertEquals(Arrays.asList("ubd0rd=" + g.system(), "ubd1rd=" + a + "vendor.img", "ubd2rd=" + a + "system_dlkm.img", "ubd3d=/d/userdata.img", "ubd4d=/d/init_boot.img",
         "vm.disks=system,vendor,system_dlkm,userdata,init_boot", "selinux_permissive=1"), VmEngine.diskArgs(im, g, u, b));
     SystemImport o = install("emulator-29-r08", A10);
-    assertEquals(Arrays.asList("ubd0r=" + o.system(), "ubd1r=" + o.part("vendor"), "ubd2=/d/userdata.img", "ubd3=/d/init_boot.img",
+    assertEquals(Arrays.asList("ubd0rd=" + o.system(), "ubd1rd=" + o.part("vendor"), "ubd2d=/d/userdata.img", "ubd3d=/d/init_boot.img",
         "vm.disks=system,vendor,userdata,init_boot", "selinux_permissive=1"), VmEngine.diskArgs(im, o, u, b));
     SystemImport n = install("emulator-33-r02", A11);
     List<String> l = VmEngine.diskArgs(im, n, u, b);
     assertEquals("vm.disks=system,vendor,product,system_ext,userdata,init_boot", l.get(6));
     assertFalse(l.toString(), l.toString().contains(a));
+    // 新的读写方式和加密还没在手机上证明过：正式的盘一个也不能带 m、e
+    for (List<String> x : Arrays.asList(l, VmEngine.diskArgs(im, null, u, b), VmEngine.diskArgs(im, g, u, b)))
+      for (String k : x) if (k.startsWith("ubd")) assertTrue(k, k.matches("ubd\\d+r?d=/.*"));
   }
 
   /** 没有 Android 14 原版也能开；老 init 的话认得出走到哪；刷新率、GPU 直通说清楚用不了 */

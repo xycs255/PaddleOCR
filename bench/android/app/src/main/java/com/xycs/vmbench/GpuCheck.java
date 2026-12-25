@@ -510,7 +510,7 @@ final class GpuCheck {
   /** 虚拟机那步接在公共参数后面的那一段。只挂 system 和 vendor，都是只读的，/data 根本不在命令行里 */
   static List<String> vmArgs(String system, String vendor, String vmbufSock, String debug) {
     List<String> l = new ArrayList<>(RunMode.COHOST_ARGS);
-    Collections.addAll(l, "ubd0r=" + system, "ubd1r=" + vendor, "vm.disks=system,vendor", "kgslpt=1");
+    Collections.addAll(l, "ubd0rd=" + system, "ubd1rd=" + vendor, "vm.disks=system,vendor", "kgslpt=1");
     if (vmbufSock != null) l.add("vmbuf=" + vmbufSock);
     if (!debug.isEmpty()) l.add(GpuPass.DEBUG_KEY + "=" + debug);
     l.add("vm.gpu.selftest=only");

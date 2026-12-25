@@ -5,7 +5,7 @@
 # 不开 QEMU / UML、不跑 build-app.sh。默认只编译不运行（云端不测任何东西）；要在本机验输出格式，显式 VMPERF_RUN=1。
 #
 # 用法：bash android/perf/check-vmperf.sh [输出目录]    （默认 mktemp -d）
-# 环境变量：NDK=<ndk 根目录>（默认 /opt/android-sdk/ndk/30.0.16248370）；VMPERF_RUN=1 才在本机运行一遍验格式（约 25 秒，默认不运行）
+# 环境变量：NDK=<ndk 根目录>（默认 /opt/android-sdk/ndk/30.0.16248370）；VMPERF_RUN=1 才在本机运行一遍验格式（约一分半，磁盘那几项要 800 MB 空地方，默认不运行）
 # 任一步失败 -> 非零退出。
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -105,6 +105,63 @@ elif [ -x "$OUT/vmperf-host" ]; then
     sleep 0.3; [ "$(cat "$OUT/um_soft_ipi")" = 0 ] && kill $p; wait $p || true
     [ "$(cat "$OUT/um_soft_ipi")" = 2 ] && ok "--ab：中途叫停也改回 2" || fail "--ab 中途叫停没改回去"
     [ -z "$("$OUT/vmperf-host" --counters)" ] && ok "--counters：没有 /proc/cohost 就不打" || fail "--counters"
+    # v152 的磁盘加密测速：三个普通文件当盘，格式、核对、清页缓存的问答、不是空盘就不动手
+    mkdir -p "$OUT/disk"
+    disks=("$OUT/disk/0.img" "$OUT/disk/1.img" "$OUT/disk/2.img")
+    fresh() { rm -f "${disks[@]}"; truncate -s 256M "${disks[@]}"; }
+    # 代替 App：听到 DISK-DROP 就清页缓存再回话，听到 DISK-CACHE 就看看还在不在
+    disk_run() { # disk_run <程序> [VMPERF_QUICK 的值]
+      fresh; rm -f "$OUT/disk/in"; mkfifo "$OUT/disk/in"
+      VMPERF_QUICK="${2:-1}" timeout 300 "$1" --disk "${disks[@]}" < "$OUT/disk/in" > "$OUT/disk/pipe.out" &
+      local pid=$! n=0 c=0 want
+      exec 7> "$OUT/disk/in"
+      while kill -0 "$pid" 2>/dev/null; do
+        want="$(grep -c '^DISK-DROP ' "$OUT/disk/pipe.out" || true)"
+        if [ "$want" -gt "$n" ]; then
+          "$OUT/vmperf-host" --drop "${disks[@]}" > "$OUT/disk/drop.out" || true
+          echo "disk-drop $n ok" >&7; n=$((n + 1))
+        fi
+        want="$(grep -c '^DISK-CACHE ' "$OUT/disk/pipe.out" || true)"
+        if [ "$want" -gt "$c" ]; then
+          "$OUT/vmperf-host" --cached "${disks[@]}" > "$OUT/disk/cached.out" || true
+          echo "disk-cache $c $(sort -k2n "$OUT/disk/cached.out" | head -1 | cut -d' ' -f2)" >&7; c=$((c + 1))
+        fi
+        sleep 0.05
+      done
+      exec 7>&-
+      wait "$pid"
+    }
+    if disk_run "$OUT/vmperf-host"; then ok "--disk 跑完"; else fail "--disk 没跑完"; tail -5 "$OUT/disk/pipe.out" >&2; fi
+    D="$OUT/disk/pipe.out"
+    [ "$(grep -Ec '^DISK-R warm [a-z0-9_]+ [0-2] [0-9]+ [0-9]+ [0-9]+$' "$D")" = 24 ] && [ "$(grep -Ec '^DISK-R cold [a-z0-9_]+ [0-2] [0-9]+ [0-9]+ [0-9]+$' "$D")" = 12 ] \
+      && ok "--disk：热的 8 项、冷的 4 项各 3 轮" || fail "--disk 的 DISK-R 行数不对"
+    [ "$(grep -Ec '^DISK-DATA (plain|merged|enc) (ok ops [0-9]+ mb [0-9]+ holes [0-9]+ kept 0 unsupported 0 ms [0-9]+|kept)$' "$D")" = 6 ] && ok "--disk：三个盘的数据核对都对" || fail "--disk 的 DISK-DATA"
+    grep -q '^DISK-MARK 264241152 4194304 3$' "$D" && [ "$(tail -n 1 "$D" | cut -d' ' -f1,2)" = "DISK-DONE ok" ] && ! grep -q DISK-ERR "$D" && ok "--disk：图样和结尾" || fail "--disk 的结尾"
+    # 每轮前面问一次，最后再问一次。这里的盘是普通文件，O_DIRECT 不经过页缓存，所以答的都是 0；手机上内核那边是经过的
+    [ "$(grep -Ec '^DISK-CACHED [0-3] 0$' "$D")" = 4 ] && ok "--disk：问了 4 次数据在不在页缓存里" || { fail "--disk 的 DISK-CACHED"; grep DISK-CACHE "$D" >&2 || true; }
+    # 图样的算法 App 那边也有一份（DiskCheck.pattern），DiskCheckTest 里是同一个数
+    for f in "${disks[@]}"; do tail -c 4194304 "$f" | sha256sum; done | sort -u | cut -d' ' -f1 | grep -qx b1be9961715907bff6fb989d0e17158ba41125a643f580fa1910fabcb6bdf986 \
+      && ok "--disk：最后那段图样" || fail "--disk：图样变了，DiskCheck.pattern 要一起改"
+    grep -Eq '^DROP left [0-9]+$' "$OUT/disk/drop.out" && ok "--drop 说出还剩多少" || fail "--drop"
+    "$OUT/vmperf-host" --drop "${disks[@]}" > /dev/null || true
+    # 都在、清掉以后、读不了的文件，--cached 都要说得出来
+    cat "${disks[1]}" > /dev/null
+    [ "$("$OUT/vmperf-host" --cached "${disks[1]}")" = "CACHED 100" ] && [ "$("$OUT/vmperf-host" --cached "${disks[0]}" "$OUT/disk/none" | tr '\n' ' ')" = "CACHED 0 CACHED -1 " ] && ok "--cached" || fail "--cached"
+    before="$(cksum "${disks[@]}")"
+    out="$(VMPERF_QUICK=1 "$OUT/vmperf-host" --disk "${disks[@]}" < /dev/null || true)"
+    [ "$before" = "$(cksum "${disks[@]}")" ] && [[ "$out" == "DISK-ERR notempty"* ]] && ok "--disk：不是空盘就一个字节也不写" || fail "--disk 动了不是空的盘"
+    truncate -s 300M "$OUT/disk/2.img"; out="$(VMPERF_QUICK=1 "$OUT/vmperf-host" --disk "$OUT/disk/2.img" "$OUT/disk/1.img" "$OUT/disk/0.img" < /dev/null || true)"
+    [[ "$out" == "DISK-ERR size"* ]] && ok "--disk：大小不对就不写" || fail "--disk 没看大小"
+    # 时间不够测第二种情况：要说出来，不能悄悄少一半
+    if disk_run "$OUT/vmperf-host" nocold && grep -q '^DISK-ERR cold：手机太慢，时间不够$' "$D" && ! grep -q '^DISK-R cold' "$D" && grep -q '^DISK-DONE ok ' "$D"; then ok "--disk：没时间测从存储里读时说得出来"
+    else fail "--disk 少测一半没说"; fi
+    # 故意弄坏三十几分之一的写：写歪一个扇区、少写一个扇区、坏一位，都得查出来
+    for f in 1 2 3; do
+      gcc -O2 -DDISK_FAULT=$f -Wno-unused-result -pthread -o "$OUT/vmperf-bad" "$HERE/vmperf.c" -lm
+      if disk_run "$OUT/vmperf-bad"; then fail "写坏了（$f）没查出来"
+      else grep -q '^DISK-DATA plain bad ' "$D" && ok "写坏了（$f）查得出来" || fail "写坏了（$f），但不是核对查出来的"; fi
+    done
+    rm -rf "$OUT/disk"
     # frame_miss 是个数（整数值）
     awk '$1=="PERF" && $2=="frame_miss" {if ($3+0 != int($3+0)) bad=1} END{exit bad?1:0}' "$OUT/vmperf.out" && ok "frame_miss 是整数个数" || fail "frame_miss 不是整数"
   fi

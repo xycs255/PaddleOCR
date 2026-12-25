@@ -17,7 +17,7 @@
   - `labapp/`：远程实验室的手机端，运行在单独的 `:lab` 进程里。
 - `bench/android/vmclip/`：剪贴板的客户机助手，Gradle 编成 assets 里的 `vmclip.jar`。
 - `bench/android/lab/`：远程实验室协议和云端工具 `tools/vmlab.py`，离线自检脚本 `check-lab.sh`。
-- `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0140（0133、0134 没有；0138 是 v147 修同址入口把标记写进客户机内存的；0139 是 v148 把每个核的信号栈加到 64 KB；0130 `um_soft_ipi`（默认关）、0131 空闲核为什么醒、0132 相机往图形缓冲里写画面、0135 缺页计数、0136 `um_host_huge`、0137 `um_anon_contig` / `um_anon_around`（后两个默认关）是 v146 的；0056a、0056b 有；0061、0062、0068、0069、0071 没有；0081–0084 是 v128 的四项同址加速，0085–0089 是它们的修正和内存、空闲方面老问题的修正；0090 是采样诊断，0091 是 v129 的同步修正；0092–0106 是 v134 的 GPU 直通，0107–0112 是 v135 的 fdsan 崩溃修正和出错现场，0113–0117 是 v136 的直通诊断，0118 是 v137 给 Android 17 的，0119 是 v138 让 kmalloc_nolock 和 BPF 的 socket 存储能用，0120 是给 Android 10–13 的 init 的，0121 是 v139 让 memfd 回答 ashmem 的请求，给 Android 16 的，0122–0124 是 v142 的：跟踪类 BPF（默认关）、quota2、内核自己的 dma-buf 堆，0125–0128 是 v143 的：虚拟电池（`vmbatt=`，默认不带）、fs-verity 内置签名（`um_verity_sig=1` 才用）、安卓 10 和 11 的 `/dev/ion`（vinit 打开，`um_ion=0` 关掉）、按要求把空闲内存还给手机（`/proc/um_give_back`，不写就什么也不做）），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
+- `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0142（0133、0134 没有；0138 是 v147 修同址入口把标记写进客户机内存的；0139 是 v148 把每个核的信号栈加到 64 KB；0130 `um_soft_ipi`（默认关）、0131 空闲核为什么醒、0132 相机往图形缓冲里写画面、0135 缺页计数、0136 `um_host_huge`、0137 `um_anon_contig` / `um_anon_around`（后两个默认关）是 v146 的；0056a、0056b 有；0061、0062、0068、0069、0071 没有；0081–0084 是 v128 的四项同址加速，0085–0089 是它们的修正和内存、空闲方面老问题的修正；0090 是采样诊断，0091 是 v129 的同步修正；0092–0106 是 v134 的 GPU 直通，0107–0112 是 v135 的 fdsan 崩溃修正和出错现场，0113–0117 是 v136 的直通诊断，0118 是 v137 给 Android 17 的，0119 是 v138 让 kmalloc_nolock 和 BPF 的 socket 存储能用，0120 是给 Android 10–13 的 init 的，0121 是 v139 让 memfd 回答 ashmem 的请求，给 Android 16 的，0122–0124 是 v142 的：跟踪类 BPF（默认关）、quota2、内核自己的 dma-buf 堆，0125–0128 是 v143 的：虚拟电池（`vmbatt=`，默认不带）、fs-verity 内置签名（`um_verity_sig=1` 才用）、安卓 10 和 11 的 `/dev/ion`（vinit 打开，`um_ion=0` 关掉）、按要求把空闲内存还给手机（`/proc/um_give_back`，不写就什么也不做）），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
 - `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v146）。
 - 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 146。每发一个给手机的包加 1。
 
@@ -80,6 +80,13 @@
   - 看摘要「==相机==」的「缓冲更新」那行：「没有内容」「大小不对」「没等到」应该接近 0，「平均」是取一张要多久。
   - `PhoneCamera.fits()` 和 `vmgfx_jni.cpp` 的 `nativeCamFrame` 是同一套检查，要一起改。
   - 测试：`bench/uml/tests/asblock`、`android/gfx/test/{cam,fetch}_gl_test.cpp`。
+- **磁盘加密**（v152 只有底层和测速，还不能设密码；没在手机上跑过）：方案和顺序见 `android/docs/disk-crypt.md`。
+  - 内核 `ubd` 的新标志：`d` 真的不认 COW 文件头（补丁 0141，所有虚拟机的盘都带了）；`m` 一次请求一次系统调用；`e` 加密（补丁 0142），钥匙从 stdin 送 96 字节，每次起内核都要送，不对就退出码 98。一把钥匙只能给一个盘。
+  - 现有虚拟机的盘没有带 `m`，等手机上「磁盘加密测速」说数据对、没变慢再改成默认。
+  - 过了测速（每项不慢于 10 %）才做设密码的界面。
+  - `bench/native/vmxts.c` 是唯一的源，内核补丁里那份是抄的，要一起改；改了跑 `KSRC=<内核树> bash bench/uml/tests/ubdcrypt/check-ubdcrypt.sh`（约 16 分钟）。
+  - 虚拟机里的 FLUSH 现在什么都不做：手机死机或断电时可能丢数据，和加密无关，真加密 /data 之前要先解决。
+- **厂商 ROM**（调研过，还没写代码）：要做「一批选定的、逐个适配」，不能说「任意 ROM」。第一步是不开机的「ROM 检查」；首选一加 12 的 ColorOS 14（配现在的安卓 14 vendor）；16、17 的厂商包要另配安卓 16 的模拟器 vendor。不绕过设备认证、账号锁、加密包，不分发厂商文件，提醒用户别把包刷进真手机。厂商 ROM 的虚拟机默认断网、单独一台。
 - **新界面**（v149）没在真机试过。样稿数值都在 `ui/` 的 `Kit.kt`、`Components.kt`、`Theme.kt` 里，页面里不要再写颜色值、字号、圆角；琥珀色只表示「正在读、正在用」。没做的功能（Bootloader 等）不要放进界面。
   - 读文件、问系统的放 `rememberOff`；跟着引擎走的值用 `derivedStateOf`，算出来一样就不重画。
   - 首页小图（`PhoneStill`）借渲染器的显示窗口取一帧：`VmGfx.hasSurface()` 不算它，摘要的「画面窗口」也跳过它（`VmEngine.realWindows`）。改 `vmgfx.cpp` 里「显示窗口」那两行日志时这里要一起改。

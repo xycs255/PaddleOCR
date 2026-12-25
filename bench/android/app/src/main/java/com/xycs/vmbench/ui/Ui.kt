@@ -43,6 +43,8 @@ sealed interface Route {
   data class GpuCheck(val id: String) : Route
   /** 开发者选项 → 内核能力 */
   data class KernelCheck(val id: String) : Route
+  /** 开发者选项 → 磁盘加密测速 */
+  data class DiskCheck(val id: String) : Route
   data class Floating(val id: String) : Route
   data class Log(val id: String) : Route
   data class LogFile(val id: String, val path: String) : Route

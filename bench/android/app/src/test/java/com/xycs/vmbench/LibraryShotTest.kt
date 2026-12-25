@@ -106,8 +106,9 @@ class LibraryShotTest {
       val d = File(app.filesDir, "android14").apply { mkdirs() }
       for (p in listOf("READY", "system.img", "vendor.img", "product.img", "system_ext.img", "system_dlkm.img")) File(d, p).createNewFile()
     }
+    // 不真的联网（原版镜像有几 GB，真下起来会写满磁盘）
+    VmEngine.get(app).store.image.net = AndroidImage.Net { FakeImage(ByteArray(1000)).apply { hangAfter = 0 }.open(it) }
     a = Robolectric.buildActivity(VmActivity::class.java).setup().get()
-    // 不真的联网
     engine.gsi.net = GsiDownloads.Net { _, _ -> FakeImage(ByteArray(1000)).apply { hangAfter = 0 }.open(0) }
   }
 

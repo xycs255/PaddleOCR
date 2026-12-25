@@ -187,10 +187,11 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     if (front && cameraCb == null && engine.isRunning(c) && engine.cam.takeAsk()) askCameraAgain(c)
   }
 
-  /** 虚拟机开着（且设置里没关）就保持亮屏；GPU 探路在跑时也保持（G0B 要一两分钟，中途灭屏会让后面的全屏出图环路拿不到 Surface）。
+  /** 虚拟机开着（且设置里没关）就保持亮屏；GPU 探路在跑时也保持（G0B 要一两分钟，中途灭屏会让后面的全屏出图环路拿不到 Surface）；
+   *  磁盘加密测速也是（灭屏以后手机会降速，前后几轮就没得比了）。
    *  窗口重建（改字体大小、语言等）后新窗口没有这个标志，所以 onCreate / onResume 也要调 */
   internal fun applyKeepOn() {
-    val keep = ((engine.running() || engine.retrying()) && engine.store.prefs().getBoolean("keepOn", true)) || engine.gpuBusy || com.xycs.vmbench.labapp.engine.LabFg.keepScreenOn
+    val keep = ((engine.running() || engine.retrying()) && engine.store.prefs().getBoolean("keepOn", true)) || engine.gpuBusy || engine.diskCheckBusy || com.xycs.vmbench.labapp.engine.LabFg.keepScreenOn
     if (keep) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
   }

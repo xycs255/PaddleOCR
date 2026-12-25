@@ -276,6 +276,13 @@ class PagesShotTest {
         "KC done api=0 ok=0 fatal=1 part=1 skip=0 stuck=0 ms=1\nvinit: kcheck exit 0\n" + it.tailLine() + "\n")
     }
     go("$tag-check-kernel", Route.Developer, Route.KernelCheck(c.id))
+    // 磁盘加密测速
+    DiskCheck.Report(now, ver, "安全模式，6 核 1024 MB").let {
+      it.end = KernelCheck.Report.ENDED
+      VmEngine.diskCheckLog(c).writeText(it.headLine() + "\n" + DiskCheckTest.rows(12, 0.95, 1.16, 0.02) + DiskCheckTest.GOOD + DiskCheckTest.DONE +
+        "DISK-FILE plain ok\nDISK-FILE merged ok\nDISK-FILE enc ok\n" + it.tailLine() + "\n")
+    }
+    go("$tag-check-disk", Route.Developer, Route.DiskCheck(c.id))
     go("$tag-check-gpu", Route.Developer, Route.GpuCheck(c.id))
     // 远程测试
     val fake = FakeLabControl()

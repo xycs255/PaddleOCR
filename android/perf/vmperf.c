@@ -14,6 +14,8 @@
 //   vmperf --ab <内核参数文件> [项…]   那个开关开着（不是 0）时，关、开、开、关各测一小遍，打 PERF-AB <开关> <项> <关> <开>；关着就什么都不做
 //   vmperf --counters            打 PERF-CNT：几项同址加速从开机到现在的计数
 //
+// v152 新增：vmperf --disk <原来的盘> <合并读写的盘> <加密盘> 、vmperf --drop <文件…> 和 vmperf --cached <文件…>，见 vmperf_disk.h
+//
 //   vmperf <可写目录>
 //
 // 用 NDK 静态编译（bionic），同一个文件在手机和虚拟机里都能直接跑。
@@ -836,8 +838,13 @@ static int counters(void) {
   return 0;
 }
 
+#include "vmperf_disk.h"
+
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "--noop")) return 0;
+  if (argc == 5 && !strcmp(argv[1], "--disk")) return disk_main(argv + 2);
+  if (argc > 2 && !strcmp(argv[1], "--drop")) return drop_main(argv + 2);
+  if (argc > 2 && !strcmp(argv[1], "--cached")) return cached_main(argv + 2);
   if (argc > 2 && !strcmp(argv[1], "--quiet")) return quiet(atoi(argv[2]), argc > 3 ? argv[3] : NULL);
   if (argc > 2 && !strcmp(argv[1], "--ab")) return ab(argv[2], argv + 3);
   if (argc > 1 && !strcmp(argv[1], "--counters")) return counters();
