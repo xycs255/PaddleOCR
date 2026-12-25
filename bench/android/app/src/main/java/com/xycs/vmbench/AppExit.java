@@ -35,7 +35,7 @@ final class AppExit {
   static final String TITLE = "App 退出", FILE = "app-exit.json", PREF = "appRun";
   /** 记录的时间和开机的时间都是手机的钟，中途可能校过时 */
   private static final long SLACK_MS = 60_000;
-  static final int RECENT = 4, TRACE_LINES = 12;
+  static final int RECENT = 8, TRACE_LINES = 12;
   private static final int LINE = 200;
 
   enum Kind {
@@ -324,17 +324,34 @@ final class AppExit {
     return out;
   }
 
+  /** 一加（ColorOS）把同一个 App 自己发的信号 9 写成 exit_self_进程号_用户号：换图形方式、分辨率时重开就是这样，没有我们自己记号的老版本也认得出来 */
+  static boolean bySelf(Raw r, int uid) {
+    return r.reason == ApplicationExitInfo.REASON_SIGNALED && r.status == 9 && r.desc.matches("exit_self_\\d+_" + uid);
+  }
+
   /** 主进程最近几次是怎么没的，一次一行：不管开没开着虚拟机，也不管是哪个版本的 App（系统替每个 App 记着十几条）。App 自己重开的不列，免得把真出事的挤掉 */
   static List<String> recent(Context c, SharedPreferences sp) {
     List<String> out = new ArrayList<>();
     if (Build.VERSION.SDK_INT < 30) return out;
     try {
       boolean lmk = ActivityManager.isLowMemoryKillReportSupported();
-      for (Raw r : records(c, 0)) {
-        if (!r.process.equals(c.getPackageName()) || relaunched(sp, r)) continue;
-        if (out.size() == RECENT) break;
+      int own = 0;
+      List<Raw> all = records(c, 0);
+      for (Raw r : all) {
+        if (!r.process.equals(c.getPackageName())) continue;
+        if (relaunched(sp, r) || bySelf(r, android.os.Process.myUid())) {
+          own++;
+          continue;
+        }
+        if (out.size() == RECENT) continue;
         String w = words(kind(r), r, lmk);
         out.add(stamp(r.at) + " " + w + "；" + r.reason + "/" + r.sub + "/" + r.status + "，重要性 " + r.importance + (w.contains("「") && w.contains(cut(r.desc, 60)) || r.desc.isEmpty() ? "" : "，" + cut(r.desc, 70)));
+      }
+      // 系统只记十几条，辅助进程的也占位置：说清楚最早到哪儿，才知道要找的那次是不是已经被顶掉了
+      if (!all.isEmpty()) {
+        long first = Long.MAX_VALUE;
+        for (Raw r : all) first = Math.min(first, r.at);
+        out.add("（系统一共记着 " + all.size() + " 条，最早 " + stamp(first) + (own > 0 ? "；其中 " + own + " 条是 App 自己重开，没列" : "") + "）");
       }
     } catch (RuntimeException ignored) {
       // 只是多几行参考

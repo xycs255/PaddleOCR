@@ -13,8 +13,8 @@
 - `bench/android/vmclip/`：剪贴板的客户机助手，Gradle 编成 assets 里的 `vmclip.jar`。
 - `bench/android/lab/`：远程实验室协议和云端工具 `tools/vmlab.py`，离线自检脚本 `check-lab.sh`。
 - `bench/uml/patches/`：我们的 UML 内核补丁，编号 0001–0128（0056a、0056b 有；0061、0062、0068、0069、0071 没有；0081–0084 是 v128 的四项同址加速，0085–0089 是它们的修正和内存、空闲方面老问题的修正；0090 是采样诊断，0091 是 v129 的同步修正；0092–0106 是 v134 的 GPU 直通，0107–0112 是 v135 的 fdsan 崩溃修正和出错现场，0113–0117 是 v136 的直通诊断，0118 是 v137 给 Android 17 的，0119 是 v138 让 kmalloc_nolock 和 BPF 的 socket 存储能用，0120 是给 Android 10–13 的 init 的，0121 是 v139 让 memfd 回答 ashmem 的请求，给 Android 16 的，0122–0124 是 v142 的：跟踪类 BPF（默认关）、quota2、内核自己的 dma-buf 堆，0125–0128 是 v143 的：虚拟电池（`vmbatt=`，默认不带）、fs-verity 内置签名（`um_verity_sig=1` 才用）、安卓 10 和 11 的 `/dev/ion`（vinit 打开，`um_ion=0` 关掉）、按要求把空闲内存还给手机（`/proc/um_give_back`，不写就什么也不做）），按文件名顺序打在 `zalexdev/linux-um-arm64@32e5e10b81d8` 上。
-- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v143）。
-- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 143。每发一个给手机的包加 1。
+- `android/`：`build-app.sh`（编内核、图形、网络、vinit、KSU，再装进 App）、`kernel/`、`vinit/`、`cohost/`、`gfx/`、`gpu/`、`net/`、`perf/`、`tools/`、`docs/`（设计文档和计划）、`README.md`（按版本记的进度，最新一节是 v144）。
+- 当前版本号在 `bench/android/app/build.gradle.kts` 的 versionCode/versionName，现在是 144。每发一个给手机的包加 1。
 
 ## 设备
 - 主力机：一加 PJZ110，骁龙 8 Elite（SM8750，Adreno 830），Android 16，内核 6.6.89，**没有 root**。官方 A14 虚拟机在这台上开机成功过。**绝不能远程控制这台。**

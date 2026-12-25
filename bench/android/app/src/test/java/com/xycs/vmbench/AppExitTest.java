@@ -166,7 +166,8 @@ public class AppExitTest {
     assertTrue(s, s.contains("开机第 134 秒") && s.contains("当时在后台，前台服务还在") && s.contains("512 MB"));
     // 最近几次只列主进程，新的在前后都行，但都在
     List<String> l = AppExit.recent(app, store.prefs());
-    assertEquals(l.toString(), 3, l.size());
+    assertEquals(l.toString(), 4, l.size());
+    assertTrue(l.get(3), l.get(3).contains("一共记着 4 条") && !l.get(3).contains("自己重开"));
   }
 
   @Test public void noRecordIsNotGuessed() {
@@ -203,7 +204,8 @@ public class AppExitTest {
     for (int i = 0; i < 20; i++) AppExit.relaunching(store.prefs());
     for (int i = 0; i < 6; i++) add(info(me, System.currentTimeMillis() + 300 + i, 2, 9, 100, "").build(), 0);
     List<String> l = AppExit.recent(app, store.prefs());
-    assertEquals(l.toString(), 2, l.size());
+    assertEquals(l.toString(), 3, l.size());
+    assertTrue(l.get(2), l.get(2).contains("一共记着 8 条") && l.get(2).contains("其中 6 条是 App 自己重开"));
     assertTrue(l.toString(), l.toString().contains("最近任务") && l.toString().contains("没写是谁"));
     assertEquals("只留最近的", 16, store.prefs().getString("appRelaunch", "").split(";").length);
     AppExit.Raw r = raw(5, 0, 11, "");
@@ -216,6 +218,18 @@ public class AppExitTest {
     open();
     assertFalse(new File(c.logs(), AppExit.FILE).exists());
     assertTrue(VmEngine.bootDigests(c).isEmpty());
+  }
+
+  /** 一加上老版本自己重开的（没有我们的记号）不挤掉前面那次真的；别的 App 发的照列 */
+  @Test public void onePlusSelfKillsDoNotHideTheRealOne() {
+    long now = System.currentTimeMillis();
+    int me = android.os.Process.myPid(), uid = android.os.Process.myUid();
+    died(now - 3_600_000, 3, 0, 0, "lowmemorykiller");
+    for (int i = 0; i < 9; i++) add(info(me + 1 + i, now - 1_000_000 + i * 1000, 2, 9, 100, "exit_self_2343" + i + "_" + uid).build(), 0);
+    add(info(me + 20, now - 500_000, 2, 9, 100, "exit_self_23432_" + (uid + 1)).build(), 0);
+    List<String> l = AppExit.recent(app, store.prefs());
+    assertEquals(l.toString(), 3, l.size());
+    assertTrue(l.toString(), l.toString().contains("内存不够") && l.toString().contains("没写是谁") && l.get(2).contains("其中 9 条是 App 自己重开"));
   }
 
   /** 点了关机还没关完 App 就没了：不说「没关机」；划掉的不另存摘要，崩溃的要存 */
