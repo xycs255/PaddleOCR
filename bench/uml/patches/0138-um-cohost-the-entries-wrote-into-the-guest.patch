@@ -1,0 +1,95 @@
+Subject: [PATCH] um: cohost: the entries wrote ipi_open into the guest
+
+0130 has every entry of a borrower set ipi_open, a __thread variable, right after
+it has put the host's TPIDR_EL0 back, and again just before it leaves. For the
+compiler that register never changes, so it is free to read it once, before the
+switch: cohost_entry_handler() did, and stored 0 and then 1 at the guest's
+TPIDR_EL0 + 0xf8. In a static bionic program that is the caller's stack. For init
+it was the type of AT_PAGESZ in the auxv: no page size, an mmap() of no bytes,
+"failed to allocate bionic_tls", and the kernel had no init. No co-hosted guest
+could start, with um_soft_ipi off as well.
+
+A function that changes TPIDR_EL0 now has no access to a __thread variable of its
+own: entry_ipi() is noinline, and what cohost_async_handler() does on top of kernel
+code is a function too (its self_pp was harmless, as nothing is switched there).
+
+The host test could not see it, since it puts a plain variable in place of the
+register. android/tools/check-entry-tls.sh reads the compiled code instead, at each
+build.
+Test on the host: bench/uml/tests/softipi; of the compiled code: android/tools/check-entry-tls.sh.
+
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index a82c61e26..0a794fa06 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -1437,8 +1437,15 @@ static __attribute__((always_inline)) inline void async_mask(int how)
+  * one as soon as it is on the host's TLS, and the other just before it
+  * leaves that, for a system call that then comes without a handler
+  * (cohost_svc_enter()).
++ *
++ * 0138: a function that changes TPIDR_EL0 must not use a __thread variable
++ * itself. The compiler takes the register for a constant: it may read it once,
++ * before the change, and then the variable is somewhere in the guest's memory.
++ * So it did here, and init lost the page size in its auxv. Hence noinline: a
++ * function of its own reads the register again.
++ * android/tools/check-entry-tls.sh looks at the compiled code for this.
+  */
+-static inline __attribute__((always_inline)) void entry_ipi(struct cohost_perproc *pp, int leaving)
++static noinline void entry_ipi(struct cohost_perproc *pp, int leaving)
+ {
+ 	ipi_open = leaving && pp->async;
+ }
+@@ -2144,6 +2151,28 @@ cohost_entry_handler(int sig, siginfo_t *si, void *ctx)
+  */
+ static struct sigaction cohost_chain[_NSIG];
+ 
++/* on top of kernel code, so on the host's TLS all along; a function of its own: see entry_ipi() */
++static noinline void cohost_async_kernel(struct cohost_perproc *pp, int sig, siginfo_t *si,
++					 void *ctx)
++{
++	ucontext_t *uc = ctx;
++	int open;
++
++	/*
++	 * 0064: a new host thread that has not set itself up yet
++	 * (cohost_thread_main()) still has its creator's self_pp. It
++	 * must never get here; the 'tstart' test counts on that.
++	 */
++	if (__builtin_expect(self_pp != pp, 0))
++		__atomic_add_fetch(&early_irqs, 1, __ATOMIC_RELAXED);
++	open = ipi_open;
++	ipi_open = 0;
++	cohost_chain[sig].sa_sigaction(sig, si, ctx);
++	ipi_open = open;
++	if (__builtin_expect(cohost_svc_on, 0))
++		cohost_svc_redo(pp, &uc->uc_mcontext);
++}
++
+ static __attribute__((no_stack_protector)) void
+ cohost_async_handler(int sig, siginfo_t *si, void *ctx)
+ {
+@@ -2151,23 +2180,10 @@ cohost_async_handler(int sig, siginfo_t *si, void *ctx)
+ 	ucontext_t *uc = ctx;
+ 	struct uml_pt_regs *r;
+ 	unsigned long tp;
+-	int open;
+ 
+ 	asm volatile("mrs %0, tpidr_el0" : "=r" (tp));
+ 	if (tp == pp->host_tp) {
+-		/*
+-		 * 0064: a new host thread that has not set itself up yet
+-		 * (cohost_thread_main()) still has its creator's self_pp. It
+-		 * must never get here; the 'tstart' test counts on that.
+-		 */
+-		if (__builtin_expect(self_pp != pp, 0))
+-			__atomic_add_fetch(&early_irqs, 1, __ATOMIC_RELAXED);
+-		open = ipi_open;
+-		ipi_open = 0;
+-		cohost_chain[sig].sa_sigaction(sig, si, ctx);
+-		ipi_open = open;
+-		if (__builtin_expect(cohost_svc_on, 0))
+-			cohost_svc_redo(pp, &uc->uc_mcontext);
++		cohost_async_kernel(pp, sig, si, ctx);
+ 		return;
+ 	}
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (pp->host_tp) : "memory");

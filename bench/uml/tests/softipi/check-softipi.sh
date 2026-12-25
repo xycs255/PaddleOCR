@@ -6,7 +6,8 @@
 #
 # Not covered: the assembly of cohost_svc= (a C function stands for it, the C code it calls is here), how a new borrower or
 # host thread starts, the shootdown and watchdog signals, arm64's own memory order, a real guest. For those there is
-# um_soft_ipi=2 on the phone.
+# um_soft_ipi=2 on the phone. Nor what the compiler makes of TPIDR_EL0: read_tp() and write_tp() stand for it here, and v146
+# did not boot for that very reason (patch 0138). android/tools/check-entry-tls.sh looks at the compiled code.
 #
 # usage: bash bench/uml/tests/softipi/check-softipi.sh [outdir]     (default: a mktemp -d); a minute and a half
 # env:   KSRC=<kernel tree>, default: bench/uml/.work/src, where build.sh puts the patches on
@@ -50,7 +51,7 @@ fn() { # fn <file> <first line's pattern>...   the functions, each up to its clo
 	fn cohost.c '.*inline void async_mask' '.*void entry_ipi(' 'static noinline void cohost_async(' \
 		'static noinline void cohost_async_after_irq' 'static unsigned long cohost_svc_finish(' \
 		'unsigned long __attribute__((used)) cohost_svc_enter(' 'cohost_kernel_fault(' 'cohost_entry_handler(' \
-		'cohost_async_handler(' 'static int cohost_bus_is_guests(' 'cohost_fault_entry(' 'cohost_relay_entry(' \
+		'static noinline void cohost_async_kernel(' 'cohost_async_handler(' 'static int cohost_bus_is_guests(' 'cohost_fault_entry(' 'cohost_relay_entry(' \
 		'cohost_enter_handler(' 'long os_cohost_run_guest(' 'long os_cohost_guard(' 'void os_cohost_leave('
 } > "$OUT/raw.inc"
 # the return types stand on a line of their own in cohost.c; TPIDR_EL0 and the pc are the test's
@@ -84,7 +85,7 @@ broken handler-says-open '/^static void ipi_sig_handler/,/^}/s/^\tipi_open = 0;.
 broken handler-forgets-note '/^static void ipi_sig_handler/,/^}/s/while (__atomic_load_n(&ipi_noted.*/while (0);/'
 broken unblock-forgets-note '/^void unblock_signals/,/^}/s/if (__atomic_load_n(&ipi_noted, __ATOMIC_RELAXED))/if (0)/'
 broken idle-lets-it-in '/^static int idle_block/,/^}/s/int soft = ipi_open, /int soft = 0, /'
-broken borrower-irq-says-open '/cohost_async_handler(/,/^}/s/^\t\tipi_open = 0;//'
+broken borrower-irq-says-open '/^static noinline void cohost_async_kernel(/,/^}/s/^\tipi_open = 0;//'
 broken take-without-look '/^void os_ipi_recheck/,/^}/s/^\tif (!__atomic.*/\tif (1)/'
 broken both-out-at-once '/^static void ipi_drain/,/^}/s/ipi_noted, 1,/ipi_noted, 0,/'
 broken block-says-so-late '/^static inline void __block_signals/,/^}/{s/^\t\tipi_open = 0;.*//;s/^\t\tos_local_ipi_disable();/&ipi_open = 0;/}'
