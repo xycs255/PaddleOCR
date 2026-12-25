@@ -25,8 +25,8 @@ import java.util.regex.Pattern;
  */
 final class Tombstones {
   static final String TITLE = "原生崩溃", FILE = "crashes.txt";
-  /** 最多取几个、每个几帧；摘要里这一节、自检页的详情最多几个字 */
-  static final int MAX = 4, FRAMES = 20, BUDGET = 5000, BUDGET_WITH_SMOOTH = 3000;
+  /** 最多取几个（到 COUNTED 为止的那些只用来数是不是每次都一样，不显示）、每个几帧；摘要里这一节、自检页的详情最多几个字 */
+  static final int MAX = 4, COUNTED = 12, FRAMES = 20, JAVA_FRAMES = 6, BUDGET = 5000, BUDGET_WITH_SMOOTH = 3000;
   /** 重启前那次开机的崩溃（{@link Record#before}）最多几个字，算在上面的里面 */
   private static final int BEFORE = 1500;
   private static final int LINE_MAX = 210;
@@ -34,13 +34,13 @@ final class Tombstones {
   static String dir = "/data/tombstones";
 
   /**
-   * 控制台里说明有原生进程刚崩了的行：crash_dump 触发的 avc、init 说服务收到了致命信号。不是每次崩溃都有这种行。
+   * 控制台里说明有原生进程刚崩了的行：crash_dump 触发的 avc、init 说服务收到了致命信号（安卓 14 写数字，17 写名字）。不是每次崩溃都有这种行。
    * vendor.dlkm_loader 不算：它每次开机都这样退出（这个内核没有它要装的模块），那时 /data 也还没挂。
    */
-  private static final Pattern SIGN = Pattern.compile("comm=\"crash_dump(?:32|64)?\"|^init: Service '(?!vendor\\.dlkm_loader').*received signal (?:4|5|6|7|8|11|31)\\b");
+  private static final Pattern SIGN = Pattern.compile("comm=\"crash_dump(?:32|64)?\"|^init: Service '(?!vendor\\.dlkm_loader').*received (?:signal (?:4|5|6|7|8|11|31)|SIG(?:ILL|TRAP|ABRT|BUS|FPE|SEGV|SYS))\\b");
 
   static boolean sign(String line) {
-    return (line.contains("crash_dump") || line.contains("received signal")) && SIGN.matcher(line).find();
+    return (line.contains("crash_dump") || line.contains("received ")) && SIGN.matcher(line).find();
   }
 
   /**
@@ -52,12 +52,21 @@ final class Tombstones {
   static String script() {
     return "b=$(( $(date +%s) - $(cut -d. -f1 /proc/uptime) ))\necho \"@@ $b\"\nn=0\n"
         + "for f in $(ls -t " + dir + "/tombstone_?? 2>/dev/null); do\n"
-        + "t=$(stat -c %Y $f 2>/dev/null) || continue\n[ \"$t\" -ge $((b - 2)) ] || break\nn=$((n + 1))\n[ $n -le " + MAX + " ] || continue\n"
+        + "t=$(stat -c %Y $f 2>/dev/null) || continue\n[ \"$t\" -ge $((b - 2)) ] || break\nn=$((n + 1))\n[ $n -le " + COUNTED + " ] || continue\n"
         + "echo \"@ $t\"\n"
         + "head -c 131072 $f | sed -n -e '/^--- --- ---/q' -e '/^memory near/q' -e '/^memory map/q' -e '/^open files/q' -e '/^deallocated by thread/q' -e '/^allocated by thread/q'"
         + " -e '/^Timestamp: /p' -e 's/^\\(pid: .*  >>> [^ ]*\\) .*/\\1 <<</p' -e '/^signal /p' -e '/^Abort message: /p' -e '/^    lr  /p' -e '/^[0-9]* total frames/p' -e '/^      #[0-9]/p'"
-        + " | cut -c1-1200 | head -n " + (FRAMES + 6) + "\ndone\necho \"@@@ $n\"\nexit 0";
+        + " | cut -c1-1200 | head -n " + (FRAMES + 6) + "\ndone\n"
+        + JAVA + "echo \"@@@ $n\"\nexit 0";
   }
+
+  /**
+   * system_server 的 Java 异常没有墓碑，只在 logcat 的 crash 缓冲里（安卓的控制台关掉了 logcat，看不到）。只要标着 SYSTEM PROCESS 的，应用自己的不要；
+   * 每次：「@J 线程」、异常「@E」、原因「@C」、调用栈「@A」，最近的在最后。
+   */
+  private static final String JAVA = "timeout 5 logcat -d -b crash -v raw 2>/dev/null | sed -n '/^[*]* FATAL EXCEPTION IN SYSTEM PROCESS: /,/^FATAL EXCEPTION: /p'"
+      + " | sed -nE -e 's/^[*]* FATAL EXCEPTION IN SYSTEM PROCESS: /@J /p' -e 's/^Caused by: /@C /p' -e 's/^[[:space:]]*at /@A /p'"
+      + " -e '/^[a-z][A-Za-z0-9_$]*([.][A-Za-z0-9_$]+)+(:|$)/s/^/@E /p' | cut -c1-400 | tail -n 240\n";
 
   static final class Crash {
     /** 墓碑文件的时间（虚拟机的秒）；开机后第几秒，不知道是 -1 */
@@ -85,16 +94,48 @@ final class Tombstones {
     }
   }
 
+  /** system_server 自己抛的、没人接的 Java 异常：它会带着整个 zygote 一起重来 */
+  static final class JavaCrash {
+    String thread = "?", error = "", cause = "";
+    /** 最里面那个原因的头几层，像 com.a.B.c(B.java:12) */
+    final List<String> at = new ArrayList<>();
+  }
+
   static final class Found {
     /** 这次开机一共几个；crashes 里只有最近的几个，新的在前 */
     final int count;
     final long boot;
     final List<Crash> crashes;
+    /** system_server 的 Java 异常，新的在前，最多 {@link #MAX} 个 */
+    final List<JavaCrash> javas;
+    /** 接在 crashes 后面、更早的几个：只给 {@link CrashBlame} 数，不显示也不存盘。别的进程跟着一起崩时，光看最近 4 个数不够 */
+    final List<Crash> older;
 
     Found(int count, long boot, List<Crash> crashes) {
+      this(count, boot, crashes, new ArrayList<>(), new ArrayList<>());
+    }
+
+    Found(int count, long boot, List<Crash> crashes, List<JavaCrash> javas, List<Crash> older) {
       this.count = count;
       this.boot = boot;
       this.crashes = Collections.unmodifiableList(crashes);
+      this.javas = Collections.unmodifiableList(javas);
+      this.older = Collections.unmodifiableList(older);
+    }
+
+    boolean none() {
+      return count == 0 && javas.isEmpty();
+    }
+
+    /** 最近那次 Java 异常；没有是空串 */
+    private String java() {
+      if (javas.isEmpty()) return "";
+      JavaCrash j = javas.get(0);
+      StringBuilder b = new StringBuilder("system_server 的 Java 异常").append(javas.size() >= MAX ? "至少 " : " ").append(javas.size()).append(" 次，最近一次（线程 ").append(j.thread).append("）：\n")
+          .append(cut(j.error, 240)).append('\n');
+      if (!j.cause.isEmpty()) b.append("Caused by: ").append(cut(j.cause, 240)).append('\n');
+      for (String s : j.at) b.append("  at ").append(cut(s, 160)).append('\n');
+      return b.toString();
     }
 
     /** 一句话：崩了几个，是谁。没有崩溃返回空 */
@@ -113,7 +154,7 @@ final class Tombstones {
 
     /** 每个崩溃的详情，新的在前。字数不够时少放几帧，先保证每个都有头几行 */
     String details(int budget) {
-      StringBuilder b = new StringBuilder();
+      StringBuilder b = new StringBuilder(java());
       int left = 0;
       for (int i = 0; i < crashes.size(); i++) {
         Crash c = crashes.get(i);
@@ -152,11 +193,17 @@ final class Tombstones {
         if (c.total >= 0) b.append(c.total).append(" total frames\n");
         for (String s : c.frames) b.append("      ").append(s).append('\n');
       }
+      for (int i = javas.size() - 1; i >= 0; i--) {
+        JavaCrash j = javas.get(i);
+        b.append("@J ").append(j.thread).append("\n@E ").append(j.error).append('\n');
+        if (!j.cause.isEmpty()) b.append("@C ").append(j.cause).append('\n');
+        for (String s : j.at) b.append("@A ").append(s).append('\n');
+      }
       return b.append("@@@ ").append(count).append('\n').toString();
     }
   }
 
-  private static final Pattern PID = Pattern.compile("pid: (\\d+), tid: (\\d+), name: (.*?)  >>> (.*) <<<.*");
+  private static final Pattern PID = Pattern.compile("pid: (\\d+), (?:ppid: \\d+, )?tid: (\\d+), name: (.*?)  >>> (.*) <<<.*");  // ppid 是安卓 17 加的
   private static final Pattern CLOCK = Pattern.compile("Timestamp: \\S+ (\\d\\d:\\d\\d:\\d\\d|\\?).*");
   private static final Pattern FRAME = Pattern.compile("#\\d{2,3} pc [0-9a-f]+  .*");
   private static final Pattern REGS = Pattern.compile("lr  [0-9a-f]+  sp  [0-9a-f]+  pc  [0-9a-f]+(?:  pst [0-9a-f]+)?");
@@ -169,6 +216,8 @@ final class Tombstones {
     long boot = -1;
     int count = -1;
     List<Crash> l = new ArrayList<>();
+    List<JavaCrash> js = new ArrayList<>();
+    JavaCrash j = null;
     Crash c = null;
     boolean heap = false;
     for (String raw : out.split("\n")) {
@@ -176,8 +225,23 @@ final class Tombstones {
       Matcher m;
       if (s.startsWith("@@@ ")) count = (int) num(s.substring(4));
       else if (s.startsWith("@@ ")) boot = num(s.substring(3));
+      else if (s.startsWith("@J ")) {
+        c = null;
+        js.add(0, j = new JavaCrash());
+        if (js.size() > MAX) js.remove(MAX);
+        j.thread = cut(s.substring(3), 40);
+      } else if (s.startsWith("@E ") || s.startsWith("@C ") || s.startsWith("@A ")) {
+        if (j == null) continue;  // 头被截掉了的半截
+        String t = s.substring(3);
+        if (s.charAt(1) == 'A') {
+          if (j.at.size() < JAVA_FRAMES) j.at.add(cut(t, 200));
+        } else if (s.charAt(1) == 'C') {
+          j.cause = cut(mask(t), 300);
+          j.at.clear();  // 最里面那个原因的栈才说明问题
+        } else if (j.error.isEmpty()) j.error = cut(mask(t), 300);
+      }
       else if (s.startsWith("@ ")) {
-        if (l.size() == MAX) break;
+        if (l.size() == COUNTED) break;
         l.add(c = new Crash());
         heap = false;
         c.at = num(s.substring(2));
@@ -197,7 +261,8 @@ final class Tombstones {
       else if (c.frames.size() < (c.total < 0 ? FRAMES : Math.min(FRAMES, c.total)) && FRAME.matcher(s).matches()) c.frames.add(frame(s));
     }
     if (count < 0) throw new IOException("崩溃记录没读全");
-    return new Found(Math.max(count, l.size()), boot, l);
+    int shown = Math.min(MAX, l.size());
+    return new Found(Math.max(count, l.size()), boot, l.subList(0, shown), js, l.subList(shown, l.size()));
   }
 
   /** 去掉安装目录里的随机串；太长（C++ 的函数名）去掉中间，末尾的 BuildId 留着 */
@@ -274,8 +339,8 @@ final class Tombstones {
     }
 
     private String summary() {
-      if (found == null || found.count == 0) return "";
-      String h = "重启前的一次开机崩过 " + found.count + " 个原生进程，新的在前（" + at() + " 查的）\n" + this.settings;
+      if (found == null || found.none()) return "";
+      String h = "重启前的一次开机" + (found.count == 0 ? "没有原生进程崩溃" : "崩过 " + found.count + " 个原生进程，新的在前") + "（" + at() + " 查的）\n" + this.settings;
       if (!h.endsWith("\n")) h += "\n";
       return h + found.details(BEFORE - h.length());
     }
@@ -292,7 +357,7 @@ final class Tombstones {
       }
       b.append('\n').append(settings);
       if (settings.length() > 0 && !settings.endsWith("\n")) b.append('\n');
-      if (found != null && found.count > 0) b.append(found.details(budget - before.length() - b.length()));
+      if (found != null && !found.none()) b.append(found.details(budget - before.length() - b.length()));
       return b.append(before).toString();
     }
 

@@ -131,13 +131,26 @@ public class VmService extends Service {
 
   /** 开完机以后意外停了（被系统杀掉、内核崩溃）：App 可能在后台，弹提示看不到 */
   public static void notifyStopped(Context c, VmConfig vm, String why) {
+    notifyBad(c, vm, "」意外停止了", why);
+  }
+
+  /** 还开着，但看得出开不到桌面了：不用再等 */
+  static void notifyFailed(Context c, VmConfig vm, String why) {
+    notifyBad(c, vm, "」开不到桌面", why);
+  }
+
+  static void cancelFailed(Context c) {
+    c.getSystemService(NotificationManager.class).cancel(ID_DONE);
+  }
+
+  private static void notifyBad(Context c, VmConfig vm, String what, String why) {
     channels(c);
     if (Build.VERSION.SDK_INT >= 33
         && c.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
       return;
     Notification n = builder(c, CH_DONE)
         .setSmallIcon(android.R.drawable.stat_notify_error)
-        .setContentTitle("「" + vm.name + "」意外停止了")
+        .setContentTitle("「" + vm.name + what)
         .setContentText(why)
         .setStyle(new Notification.BigTextStyle().bigText(why))
         .setContentIntent(open(c, false))

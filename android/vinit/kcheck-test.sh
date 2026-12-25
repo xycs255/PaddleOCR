@@ -10,6 +10,8 @@ T="${1:-$(mktemp -d)}"; mkdir -p "$T"
 fail() { echo "FAIL $*"; exit 1; }
 CF=(-std=gnu11 -Wall -Wextra -Werror)
 SAN=(-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all)
+gcc "${CF[@]}" -O2 -static -o "$T/bpfmaps" "$HERE/bpfmaps.c"
+CF+=(-DKC_BPFMAPS="\"$T/bpfmaps\"")
 gcc "${CF[@]}" -O2 -static -o "$T/kcheck" "$HERE/kcheck.c"
 gcc "${CF[@]}" "${SAN[@]}" -o "$T/kcheck-asan" "$HERE/kcheck.c"
 gcc "${CF[@]}" "${SAN[@]}" -o "$T/neg" "$HERE/kcheck-test.c"
@@ -26,17 +28,17 @@ import re, sys
 L = open(sys.argv[1], encoding="utf-8").read().split("\n")
 assert L.pop() == ""
 m = re.fullmatch(r"KC begin api=(\d+) rows=(\d+)", L[0]); assert m and m[1] == sys.argv[2], L[0]
-d = re.fullmatch(r"KC done api=(\d+) ok=(\d+) fatal=(\d+) part=(\d+) skip=(\d+) stuck=0 crash=0 ms=(\d+)", L[-1]); assert d, L[-1]
-n = {"run": 0, "fatal": 0, "part": 0, "skip": 0}; cur = None; api = int(sys.argv[2])
+d = re.fullmatch(r"KC done api=(\d+) ok=(\d+) fatal=(\d+) part=(\d+) skip=(\d+) stuck=0 crash=0 off=(\d+) ms=(\d+)", L[-1]); assert d, L[-1]
+n = {"run": 0, "fatal": 0, "part": 0, "skip": 0, "off": 0}; cur = None; api = int(sys.argv[2])
 for l in L[1:-1]:
     if r := re.fullmatch(r"KC run (\S+) ", l): n["run"] += 1; cur = r[1]; continue
-    r = re.fullmatch(r"KC (miss|skip) (fatal|part) (\S+) api=(\d+)-(\d+) (.+) \| (.+)", l)
+    r = re.fullmatch(r"KC (miss|skip) (fatal|part|off) (\S+) api=(\d+)-(\d+) (.+) \| (.+)", l)
     assert r and r[3] == cur, l
     assert not api or int(r[4]) <= api <= int(r[5]), l
-    assert "signal" not in l and "hung" not in l, l
+    assert "signal" not in l and "hung" not in l and "| DATA" not in l and " DATA " not in l, l
     n["skip" if r[1] == "skip" else r[2]] += 1
-assert n["run"] == int(m[2]) == sum(int(d[i]) for i in range(2, 6)), (n, L[-1])
-assert [n["fatal"], n["part"], n["skip"]] == [int(d[i]) for i in (3, 4, 5)], (n, L[-1])
+assert n["run"] == int(m[2]) == sum(int(d[i]) for i in range(2, 7)), (n, L[-1])
+assert [n["fatal"], n["part"], n["skip"], n["off"]] == [int(d[i]) for i in (3, 4, 5, 6)], (n, L[-1])
 PY
     done
     echo "ok   $b：0 和 29–37 都跑得完，每项都有结果"
@@ -55,12 +57,17 @@ static const struct check CHECKS[] = {
     {"d.die", 31, 99, 0, t_die, SIGSEGV, "丁"},
     {"e.miss", ANY, 0, t_say, MISS, "戊"},
     {"f.skip", ANY, 1, t_say, SKIP, "己"},
+    {"g.off", 31, 99, 2, t_say, MISS, "庚"},
+    {"h.off", ANY, 2, t_say, SKIP, "辛"},
+    {"i.off", ANY, 2, t_say, OK, "壬"},
 };
 C
-gcc -std=gnu11 -w -O2 -static -o "$T/kcheck-mini" "$T/mini/kcheck.c"
+echo Y > "$T/switch"
+gcc -std=gnu11 -w -O2 -static -DKC_SWITCH="\"$T/switch\"" -o "$T/kcheck-mini" "$T/mini/kcheck.c"
 "$T/kcheck-mini" 0 | sed 's/ ms=[0-9]*$/ ms=9/' > "$T/out"
 diff - "$T/out" <<'KC' || fail "各种结果的那几行"
-KC begin api=0 rows=6
+KC begin api=0 rows=9
+KC trace 1
 KC run a.ok 
 KC run b.die 
 KC crash fatal b.die api=29-99 signal 9 | 乙
@@ -72,9 +79,15 @@ KC run e.miss
 KC miss part e.miss api=29-99 errno=1 | 戊
 KC run f.skip 
 KC skip fatal f.skip api=29-99 no x | 己
-KC done api=0 ok=1 fatal=1 part=1 skip=1 stuck=0 crash=2 ms=9
+KC run g.off 
+KC miss off g.off api=31-99 errno=1 | 庚
+KC run h.off 
+KC miss off h.off api=29-99 no x | 辛
+KC run i.off 
+KC done api=0 ok=2 fatal=1 part=1 skip=1 stuck=0 crash=2 off=2 ms=9
 KC
-echo "ok   崩溃的单独说，不算缺，项数对得上"
+echo N > "$T/switch"; "$T/kcheck-mini" 0 > "$T/out"; grep -qx 'KC trace 0' "$T/out" || fail "跟踪开关关着"
+echo "ok   崩溃的、有意不做的单独说，不算缺，项数对得上"
 state | diff "$T/before" - || fail "留下了挂载点，或者改了 sysctl"
 echo "ok   没留下挂载点，sysctl 还是原来的"
 
@@ -95,6 +108,9 @@ if command -v clang > /dev/null; then
     scan 0 '需要 9 项，没有检查的 0，没法单独查的 1' "$HERE/kcheck_table.h" "37=$T/scan/good.o"
     scan 1 '没有检查 prog TRACING TRACE_ITER [34]' "$HERE/kcheck_table.h" "34=$T/scan/good.o"
     grep -v '"bpf.attach.skb_egress"' "$HERE/kcheck_table.h" > "$T/scan/kcheck_table.h"
+    # --gen：跟踪类的在 #else 后面，别的在前面
+    python3 -I "$HERE/../tools/need-scan.py" "$HERE/kcheck_table.h" "$T/scan/bpf.h" "37=$T/scan/good.o" --gen > "$T/out"
+    [ "$(grep -o '^#[a-z]*\|bpf\.fn\.[a-z]*' "$T/out" | tr '\n' ' ')" = "#ifndef bpf.fn.sf bpf.fn.sys #else bpf.fn.tp #endif " ] || { cat "$T/out"; fail "need-scan --gen"; }
     obj skb.o cgroupskb/egress/stats 'cgroupskb/ingress_stats$4_19'
     scan 1 '没有检查 prog SK INET_EGRESS [37]' "$T/scan/kcheck_table.h" "37=$T/scan/skb.o"
     grep -q INET_INGRESS "$T/out" && fail "need-scan：有的也说没有"
@@ -109,7 +125,7 @@ fi
 NDK="${NDK:-$(ls -d "${ANDROID_HOME:-/opt/android-sdk}"/ndk/* 2>/dev/null | tail -1)}"
 CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
 if [ -x "$CC" ]; then
-    "$CC" -static -O2 "${CF[@]}" -s -o "$T/kcheck-arm64" "$HERE/kcheck.c"
+    "$CC" -static -O2 -std=gnu11 -Wall -Wextra -Werror -s -o "$T/kcheck-arm64" "$HERE/kcheck.c"
     file "$T/kcheck-arm64" | grep -q 'ARM aarch64.*statically linked' || fail "arm64 的不是静态程序"
     echo "ok   手机用的能编（只编不跑）"
 else

@@ -3,26 +3,32 @@
 // 用法：kcheck <API 级别，0 = 全部版本> [--all]。检查表在 kcheck_table.h、kcheck_fn.h，离线测试 kcheck-test.sh。
 // 输出（App 的 KernelCheck.java 照着认，改格式要一起改）：
 //   KC begin api=N rows=N                                      第一行：一共多少项
+//   KC trace <0|1>                                             内核有 um_bpf_trace 这个开关时才有：跟踪类的 bpf 这次开着没有
 //   KC run <id>                                                每项做之前先说：内核停了、卡住了，最后这行就是正在试的那项。
 //                                                              末尾多一个空格：控制台把换行分开写，别的 CPU 上内核的话可能插在它前面，不隔开就和名字连上了
-//   KC miss <fatal|part> <id> api=<从>-<到> <错误> | <说明>    缺的才打（--all 时 ok 也打）；到 = 99 是「以后的版本也要」
-//   KC skip <fatal|part> <id> api=<从>-<到> <原因> | <说明>    没法判断，不算缺
-//   KC stuck <fatal|part> <id> api=<从>-<到> <多久> | <说明>   试了两次都卡住，不算缺（手机把 App 冻住一会儿也会超时，所以再试一次）
-//   KC crash <fatal|part> <id> api=<从>-<到> signal N | <说明> 试了两次，子进程都被信号打死，不算缺（可能是内存不够、内核出错，不等于没有这个能力）
+//   KC miss <fatal|part|off> <id> api=<从>-<到> <错误> | <说明>  缺的才打（--all 时 ok 也打）；到 = 99 是「以后的版本也要」
+//   KC skip <fatal|part|off> <id> api=<从>-<到> <原因> | <说明>    没法判断，不算缺
+//   KC stuck <fatal|part|off> <id> api=<从>-<到> <多久> | <说明>   试了两次都卡住，不算缺（手机把 App 冻住一会儿也会超时，所以再试一次）
+//   KC crash <fatal|part|off> <id> api=<从>-<到> signal N | <说明> 试了两次，子进程都被信号打死，不算缺（可能是内存不够、内核出错，不等于没有这个能力）
 //   KC stop <id> <错误>                                        自测程序自己开不了子进程，后面的没试，没有 done
-//   KC done api=N ok=A fatal=B part=C skip=D stuck=E crash=F ms=T  最后一行；没有它 = 没跑完。B、C 只数 miss
+//   KC done api=N ok=A fatal=B part=C skip=D stuck=E crash=F off=G ms=T  最后一行；没有它 = 没跑完。B、C、G 只数 miss
 // fatal = 缺了 init 会重启或到不了桌面。要有依据（反汇编、rc、手机日志）；只是照代码推的，说明里写「推断」。
 // 安卓 14 在我们的内核上能开机，所以包含 34 的 fatal 要是在手机上报缺，就是标错了。part = 只少一部分功能，或者说不准。
+// off = 我们有意不做的，说明里写为什么；App 单独列在最后，不算缺。
+// 错误以 DATA 开头的是最坏的一种：能力有，内存里的内容却不对，用到它的 App 数据会坏。App 会把它提到最前面。
 // 每一项在自己的子进程里做（自己的挂载和网络命名空间），3 秒没做完就杀掉，崩了也不影响后面的。
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/bpf.h>
 #include <linux/dm-ioctl.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-heap.h>
 #include <linux/futex.h>
 #include <linux/loop.h>
 #include <linux/membarrier.h>
 #include <linux/netlink.h>
+#include <linux/perf_event.h>
 #include <linux/pkt_sched.h>
 #include <linux/rtnetlink.h>
 #include <linux/seccomp.h>
@@ -31,10 +37,12 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,12 +55,19 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #ifndef KC_TMP
 #define KC_TMP "/mnt"  // 每项检查在自己的挂载命名空间里往这挂一个 tmpfs
+#endif
+#ifndef KC_BPFMAPS
+#define KC_BPFMAPS "/bpf/bpfmaps"  // 补空表的程序（bpfmaps.c），和 kcheck 在同一个 initramfs 里
+#endif
+#ifndef KC_SWITCH
+#define KC_SWITCH "/sys/module/kernel/parameters/um_bpf_trace"
 #endif
 enum { OK = 0, MISS = 1, SKIP = 2, STUCK = 3, CRASH = 4 };
 static int own_net;    // 这项检查有自己的网络命名空间
@@ -112,16 +127,26 @@ static int t_prog(long pa) {
     // 跟踪类要指明挂在哪个内核函数上，这里没给：校验器说的是这个，就是有这一类（分不出 tp_btf 和 iter）
     return pa >> 16 == BPF_PROG_TYPE_TRACING && strstr(vlog, "must provide btf_id") ? OK : err("BPF_PROG_LOAD");
 }
-// 和 bpftool feature probe 一样：参数乱给，只看校验器是「没有这个函数」还是「参数不对」
+// tp_btf、iter：光有这一类不够，装的时候要到内核的 BTF 里找挂载点。以前没有 BTF 时上面那句也说有
+static int t_prog_btf(long pa) {
+    int r = t_prog(pa);
+    return r == OK && access("/sys/kernel/btf/vmlinux", F_OK) < 0 ? miss("no kernel BTF errno=%d", errno) : r;
+}
+// 校验器的话说的是「没有这个函数」（不是「参数不对」）就报缺
+static int no_helper(void) {
+    if (strstr(vlog, "invalid func ") || strstr(vlog, "unknown func ") || strstr(vlog, "cannot use helper")) return miss("no helper");
+    // 返回内核结构体的函数：内核没有 BTF 时，参数对了也一律不收
+    return strstr(vlog, "invalid return type") ? miss("needs kernel BTF") : OK;
+}
+// 和 bpftool feature probe 一样：参数乱给，看校验器怎么说
 static int t_helper(long v) {
     int type = v >> 32, att = v >> 16 & 0xffff, f = v & 0xffff;
     struct bpf_insn in[] = {CALL(f), MOVI(0, 1), EXIT()};
     struct bpf_insn plain[] = {MOVI(0, 1), EXIT()};
     int fd = load(type, att, in, 3);
     if (fd >= 0) return OK;
-    if (strstr(vlog, "invalid func ") || strstr(vlog, "unknown func ") || strstr(vlog, "cannot use helper")) return miss("no helper");
     if (!vlog[0]) return load(type, att, plain, 2) < 0 ? skip("prog type itself missing") : err("no verifier log");
-    return OK;
+    return no_helper();
 }
 #define H(t, a, f) ((long)(t) << 32 | (long)(a) << 16 | (f))
 static int cg2(void) {  // 自己的 cgroup2 挂载点；不建子组、不开控制器，免得妨碍后面 cgroup v1 要走它们
@@ -230,6 +255,107 @@ static int t_pin(long x) {
     a.pathname = (uintptr_t)KC_TMP "/b/m"; a.bpf_fd = m;
     return bpf(BPF_OBJ_PIN, &a) < 0 ? err("BPF_OBJ_PIN") : OK;
 }
+// 16 QPR2 起没有 GPU 内存那张表，system_server 一读就 abort，平时由 bpfmaps 补一张空的。这里真跑一次那个程序（这张表 16、17 一样），再照 libmeminfo 的读法读
+static int t_gpu_map(long x) {
+    (void)x;
+    if (access(KC_BPFMAPS, X_OK) < 0) return err(KC_BPFMAPS);
+    mkdir(KC_TMP "/b", 0700);
+    if (mount("bpf", KC_TMP "/b", "bpf", 0, NULL) < 0) return err("mount bpf");
+    pid_t pid = fork();
+    if (pid < 0) return err("fork");
+    if (!pid) {
+        int n = open("/dev/null", O_WRONLY | O_CLOEXEC);  // 它会往标准输出写一行，别混进我们的输出
+        if (n >= 0) dup2(n, 1);
+        execl(KC_BPFMAPS, KC_BPFMAPS, "37", KC_TMP "/b", (char *)NULL);
+        _exit(127);
+    }
+    int st;
+    if (waitpid(pid, &st, 0) < 0 || st) return miss("bpfmaps status=%#x", st);
+    union bpf_attr a = {0};
+    a.pathname = (uintptr_t)KC_TMP "/b/map_gpuMem_gpu_mem_total_map"; a.file_flags = BPF_F_RDONLY;
+    int m = bpf(BPF_OBJ_GET, &a);
+    if (m < 0) return err("BPF_OBJ_GET");
+    struct bpf_map_info mi = {0};
+    memset(&a, 0, sizeof a);
+    a.info.bpf_fd = m; a.info.info_len = sizeof mi; a.info.info = (uintptr_t)&mi;
+    if (bpf(BPF_OBJ_GET_INFO_BY_FD, &a) < 0) return err("GET_INFO");
+    if (mi.type != BPF_MAP_TYPE_HASH || mi.key_size != 8 || mi.value_size != 8 || mi.map_flags) return miss("type=%u key=%u value=%u flags=%#x", mi.type, mi.key_size, mi.value_size, mi.map_flags);
+    uint64_t k = 0, next;
+    memset(&a, 0, sizeof a);
+    a.map_fd = m; a.key = (uintptr_t)&k; a.next_key = (uintptr_t)&next;
+    if (bpf(BPF_MAP_GET_NEXT_KEY, &a) == 0) return miss("map not empty");
+    return errno == ENOENT ? OK : err("GET_NEXT_KEY");
+}
+
+// ---- 跟踪类 bpf：真挂上去，看跑没跑、摘不摘得下来（补丁 0122，只有 um_bpf_trace=1 时有） ----
+static const char *tp_run = "sched/sched_switch";  // 离线测试换成不会触发的
+static int tp_keep;                                // 只给离线测试用：不摘，应当报出来
+static int tp_id(const char *ev) {
+    char p[96], b[16] = {0};
+    mkdir(KC_TMP "/t", 0700);
+    if (mount("tracefs", KC_TMP "/t", "tracefs", 0, NULL) < 0 && errno != EBUSY) return err("mount tracefs"), -1;
+    snprintf(p, sizeof p, KC_TMP "/t/events/%s/id", ev);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || read(fd, b, sizeof b - 1) <= 0) return err(ev), -1;
+    close(fd);
+    return atoi(b);
+}
+// 和 libbpf 一样：开这个事件、把程序交给它、打开。关掉 fd 就摘下来了
+static int tp_attach(int prog, int id) {
+    struct perf_event_attr a = {.type = PERF_TYPE_TRACEPOINT, .size = sizeof a, .config = id};
+    int fd = syscall(__NR_perf_event_open, &a, -1, 0, -1, PERF_FLAG_FD_CLOEXEC);
+    if (fd < 0) return err("perf_event_open"), -1;
+    if (ioctl(fd, PERF_EVENT_IOC_SET_BPF, prog) < 0) return err("IOC_SET_BPF"), -1;
+    if (ioctl(fd, PERF_EVENT_IOC_ENABLE, 0) < 0) return err("IOC_ENABLE"), -1;
+    return fd;
+}
+static uint64_t count(int m) {
+    uint32_t k = 0;
+    uint64_t n = 0;
+    union bpf_attr a = {0};
+    a.map_fd = m; a.key = (uintptr_t)&k; a.value = (uintptr_t)&n;
+    bpf(BPF_MAP_LOOKUP_ELEM, &a);
+    return n;
+}
+#define NAPS 20
+static void naps(void) { for (int i = 0; i < NAPS; i++) usleep(1000); }  // 睡一次至少切换一次任务
+static int t_run(long type) {
+    int m = map_new(BPF_MAP_TYPE_ARRAY, 4, 8, 1, 0), fd;
+    if (m < 0) return err("map");
+    struct bpf_insn plain[] = {MOVI(0, 1), EXIT()};
+    if (load(type, 0, plain, 2) < 0) return skip("prog type itself missing");
+    struct bpf_insn in[] = {I(BPF_ST | BPF_MEM | BPF_W, 10, 0, -4, 0), MOVR(2, 10), I(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4), LDMAP(1, m),
+        CALL(BPF_FUNC_map_lookup_elem), I(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2, 0), MOVI(1, 1), I(BPF_STX | BPF_ATOMIC | BPF_DW, 0, 1, 0, BPF_ADD), MOVI(0, 0), EXIT()};
+    int p = load(type, 0, in, sizeof in / sizeof in[0]);
+    if (p < 0) return miss("prog errno=%d %.60s", errno, vlog);
+    if (type == BPF_PROG_TYPE_TRACEPOINT) {
+        int id = tp_id(tp_run);
+        if (id < 0 || (fd = tp_attach(p, id)) < 0) return MISS;
+    } else {
+        union bpf_attr a = {0};
+        a.raw_tracepoint.name = (uintptr_t)(strchr(tp_run, '/') + 1);
+        a.raw_tracepoint.prog_fd = p;
+        if ((fd = bpf(BPF_RAW_TRACEPOINT_OPEN, &a)) < 0) return err("RAW_TRACEPOINT_OPEN");
+    }
+    naps();
+    uint64_t n = count(m);
+    if (n < NAPS) return miss("%s ran %d times in %d sleeps", tp_run, (int)n, NAPS);
+    if (!tp_keep) close(fd);
+    usleep(20000);  // 正在跑的那几个跑完
+    n = count(m);
+    naps();
+    return count(m) == n ? OK : miss("still runs after detach");
+}
+// 安卓 14–17 的 gpuMem 挂的那个事件。我们没有驱动会触发它，所以只看照它的读法（三个字段）写的程序挂不挂得上
+static int t_gpu_event(long x) {
+    (void)x;
+    struct bpf_insn plain[] = {MOVI(0, 0), EXIT()};
+    if (load(BPF_PROG_TYPE_TRACEPOINT, 0, plain, 2) < 0) return skip("prog type itself missing");
+    struct bpf_insn in[] = {I(BPF_LDX | BPF_MEM | BPF_W, 2, 1, 8, 0), I(BPF_LDX | BPF_MEM | BPF_W, 3, 1, 12, 0), I(BPF_LDX | BPF_MEM | BPF_DW, 4, 1, 16, 0), MOVI(0, 0), EXIT()};
+    int p = load(BPF_PROG_TYPE_TRACEPOINT, 0, in, 5), id;
+    if (p < 0) return err("BPF_PROG_LOAD");
+    return (id = tp_id("gpu_mem/gpu_mem_total")) < 0 || tp_attach(p, id) < 0 ? MISS : OK;
+}
 
 // ---- 文件、文件系统、设备 ----
 static int t_file(long p) { return access((const char *)p, F_OK) < 0 ? err((const char *)p) : OK; }
@@ -323,6 +449,67 @@ static int t_psi(long x) {
     static const char T[] = "some 70000 1000000";
     return write(fd, T, sizeof T) < 0 ? err("trigger") : OK;
 }
+// dma-buf 的 system 堆（补丁 0124）：要一块、写、另一个进程映射了读和写、再读回来、还掉。
+// 安卓 12 起软件解码器的缓冲从这里要，由另一个进程（媒体服务）填
+static int heap_alloc(int h, size_t n) {
+    struct dma_heap_allocation_data d = {.len = n, .fd_flags = O_RDWR | O_CLOEXEC};
+    return ioctl(h, DMA_HEAP_IOCTL_ALLOC, &d) < 0 ? -1 : (int)d.fd;
+}
+static int (*heap_new)(int, size_t) = heap_alloc;  // 离线测试的电脑没有这个设备，换成 memfd
+static int cpu_sync(int fd, uint64_t f) {
+    struct dma_buf_sync s = {f | DMA_BUF_SYNC_RW};
+    return heap_new == heap_alloc && ioctl(fd, DMA_BUF_IOCTL_SYNC, &s) < 0 ? -1 : 0;
+}
+#define PAT(i) (0x5a5a000000000000ull + (i))
+static int buf_other(int fd, size_t n) {  // 在另一个进程里：0 = 好，1 = 映射不了，2 = 读到的不对
+    volatile uint64_t *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED || cpu_sync(fd, DMA_BUF_SYNC_START) < 0) return 1;
+    for (size_t i = 0; i < n / 8; i++) if (p[i] != PAT(i)) return 2;
+    for (size_t i = 0; i < n / 8; i++) p[i] = ~PAT(i);
+    return cpu_sync(fd, DMA_BUF_SYNC_END) < 0;
+}
+static int buf_try(int fd, size_t n) {
+    volatile uint64_t *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    int st;
+    if (p == MAP_FAILED) return err("mmap");
+    if (cpu_sync(fd, DMA_BUF_SYNC_START) < 0) return err("DMA_BUF_IOCTL_SYNC");
+    for (size_t i = 0; i < n / 8; i++) if (p[i]) return miss("DATA new buffer not zero at %zu", i * 8);
+    for (size_t i = 0; i < n / 8; i++) p[i] = PAT(i);
+    if (cpu_sync(fd, DMA_BUF_SYNC_END) < 0) return err("DMA_BUF_IOCTL_SYNC");
+    pid_t pid = fork();
+    if (pid < 0) return err("fork");
+    if (!pid) _exit(buf_other(fd, n));
+    if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st)) return miss("second process status=%#x", st);
+    if (WEXITSTATUS(st)) return miss(WEXITSTATUS(st) == 1 ? "second process cannot map" : "DATA second process reads something else");
+    if (cpu_sync(fd, DMA_BUF_SYNC_START) < 0) return err("DMA_BUF_IOCTL_SYNC");
+    for (size_t i = 0; i < n / 8; i++) if (p[i] != ~PAT(i)) return miss("DATA write of second process not seen at %zu", i * 8);
+    if (cpu_sync(fd, DMA_BUF_SYNC_END) < 0) return err("DMA_BUF_IOCTL_SYNC");
+    return munmap((void *)p, n) < 0 ? err("munmap") : OK;
+}
+static long sys_free_mb(void) { struct sysinfo i; sysinfo(&i); return (long)((unsigned long long)i.freeram * i.mem_unit >> 20); }
+static long (*free_mb)(void) = sys_free_mb;  // 离线测试的电脑上别的程序在用内存，数不准
+static int heap_try(int h) {
+    int fd = heap_new(h, 4 << 20);
+    if (fd < 0) return err("DMA_HEAP_IOCTL_ALLOC");
+    int r = buf_try(fd, 4 << 20);
+    close(fd);
+    if (r != OK) return r;
+    // 还没还掉：要 32 MB 再关掉，空闲内存要回得来。别的程序也在用内存，所以三次都没回来才算
+    long lost = 0;
+    for (int i = 0; i < 3; i++) {
+        long before = free_mb();
+        if ((fd = heap_new(h, 32 << 20)) < 0) return err("DMA_HEAP_IOCTL_ALLOC 32M");
+        close(fd);
+        for (int j = 0; j < 20 && (lost = before - free_mb()) >= 16; j++) usleep(10000);
+        if (lost < 16) return OK;
+    }
+    return miss("32 MB buffer closed, %ld MB not given back", lost);
+}
+static int t_dma_heap(long x) {
+    (void)x;
+    int h = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+    return h < 0 ? err("open") : heap_try(h);
+}
 static int t_cgroup(long name) {
     char b[4096] = {0}, want[40];
     int fd = open("/proc/cgroups", O_RDONLY | O_CLOEXEC);
@@ -391,6 +578,93 @@ static int t_uffd_sigbus(long broken) {
     char v = *(volatile char *)(upage + 100);
     return v == 0x5a ? OK : miss("read %#x, no SIGBUS", v);
 }
+// UFFDIO_MOVE：安卓 16 起的 ART 用它把整页搬到新地方，不复制。搬错了 App 的数据就坏了，所以不只看有没有：
+// 一遍遍填、搬、比，旧地方要空，同时两个线程一直在读（读到还没搬来的页要等）；最后搬一次零页。
+// 参数只给离线测试用：1 = 复制而不是搬，2 = 搬到别的页，3 = 骗读的线程说下一轮已经搬完，4 = 零页写坏了
+#define MP 16
+static char *mv_src, *mv_dst;
+static atomic_int mv_cur, mv_stop, mv_err, mv_pass[2];  // mv_cur = 搬完的最后一轮
+#define MV(r, i) (0x5a00000000000000ull | (uint64_t)(r) << 16 | (i))
+static uint64_t word(const char *p, size_t off) { return *(volatile const uint64_t *)(p + off); }
+static int mv_is(uint64_t v, int i, int round) { return (v & ~0xffffffff0000ull) == MV(0, i) && (int)(v >> 16 & 0xffffffff) >= round; }
+static void *mv_reader(void *n) {
+    while (!mv_stop && !mv_err) {
+        for (int i = 0; i < MP; i++) {
+            int c = mv_cur;
+            uint64_t a = word(mv_dst, i * upsz), b = word(mv_dst, (i + 1) * upsz - 8);
+            if (!mv_is(a, i, c) || !mv_is(b, i, c)) mv_err = 1;
+            uint64_t s = word(mv_src, i * upsz);  // 旧地方：空的，或者已经是下一轮填的
+            if (s && !mv_is(s, i, c + 1)) mv_err = 2;
+        }
+        ++*(atomic_int *)n;
+    }
+    return NULL;
+}
+static int mv(char *d, char *s, size_t n) {
+    for (int again = 0; n;) {
+        struct uffdio_move m = {.dst = (uintptr_t)d, .src = (uintptr_t)s, .len = n};
+        int r = ioctl(ufd, UFFDIO_MOVE, &m);
+        if (r < 0 && ((errno != EAGAIN && errno != EBUSY) || (m.move <= 0 && again++ > 500))) return -1;
+        if (m.move > 0) { d += m.move; s += m.move; n -= m.move; }  // 只搬了一部分：接着搬
+        else if (r == 0) { errno = EIO; return -1; }
+        else usleep(100);
+    }
+    return 0;
+}
+static int mv_same(const char *p, uint64_t v) {
+    for (size_t o = 0; o < upsz; o += 8) if (word(p, o) != v) return 0;
+    return 1;
+}
+static int t_uffd_move(long broken) {
+    ufd = syscall(__NR_userfaultfd, O_CLOEXEC | 1 /* UFFD_USER_MODE_ONLY */);
+    if (ufd < 0) return err("userfaultfd");
+    struct uffdio_api a = {.api = UFFD_API, .features = UFFD_FEATURE_MOVE};
+    if (ioctl(ufd, UFFDIO_API, &a) < 0) return err("UFFD_FEATURE_MOVE");
+    upsz = sysconf(_SC_PAGESIZE);
+    // 旧地方 MP 页、一张零页、一张旁观的零页；新地方 MP 页、一页给零页
+    char *m = mmap(NULL, (2 * MP + 3) * upsz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return err("mmap");
+    mv_src = m;
+    char *zero = m + MP * upsz, *other = zero + upsz, *zdst = other + (MP + 1) * upsz;
+    mv_dst = other + upsz;
+    struct uffdio_register reg = {.range = {(uintptr_t)mv_dst, (MP + 1) * upsz}, .mode = UFFDIO_REGISTER_MODE_MISSING};
+    if (ioctl(ufd, UFFDIO_REGISTER, &reg) < 0) return err("UFFDIO_REGISTER");
+    mv_cur = -1;
+    pthread_t t[2];
+    for (int i = 0; i < 2; i++) if ((errno = pthread_create(&t[i], NULL, mv_reader, &mv_pass[i]))) return err("pthread_create");
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    // 至少 50 轮，读的线程每个也要读够 3 遍；慢的机器到 1.5 秒为止
+    for (int r = 0; !mv_err; r++) {
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        if ((r >= 50 && mv_pass[0] >= 3 && mv_pass[1] >= 3) || (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 > 1500) break;
+        for (int i = 0; i < MP; i++) for (size_t o = 0; o < upsz; o += 8) *(volatile uint64_t *)(mv_src + i * upsz + o) = MV(r, i);
+        if (madvise(mv_dst, MP * upsz, MADV_DONTNEED) < 0) return err("MADV_DONTNEED");
+        if (broken == 1) {
+            struct uffdio_copy c = {.dst = (uintptr_t)mv_dst, .src = (uintptr_t)mv_src, .len = MP * upsz};
+            if (ioctl(ufd, UFFDIO_COPY, &c) < 0) return err("UFFDIO_COPY");
+        } else if (broken == 2) {
+            for (int i = 0; i < MP; i++) if (mv(mv_dst + i * upsz, mv_src + (MP - 1 - i) * upsz, upsz) < 0) return err("UFFDIO_MOVE");
+        } else if (mv(mv_dst, mv_src, MP * upsz) < 0) return err("UFFDIO_MOVE");
+        for (int i = 0; i < MP; i++) {
+            if (!mv_same(mv_dst + i * upsz, MV(r, i))) return miss("DATA wrong content at the new place, round %d page %d", r, i);
+            if (!mv_same(mv_src + i * upsz, 0)) return miss("DATA old place not empty, round %d page %d", r, i);
+        }
+        mv_cur = r + (broken == 3);
+        sched_yield();
+    }
+    mv_stop = 1;
+    for (int i = 0; i < 2; i++) pthread_join(t[i], NULL);
+    if (mv_err) return miss(mv_err == 1 ? "DATA another thread reads old content at the new place" : "DATA another thread reads old content at the old place");
+    // 只读过没写过的页是大家共用的零页：搬过去以后再写，别处的零页不能跟着变
+    if (word(zero, 0) || word(other, 0)) return miss("DATA fresh page not zero");
+    if (mv(zdst, zero, upsz) < 0) return err("UFFDIO_MOVE zero page");
+    if (!mv_same(zdst, 0)) return miss("DATA moved zero page not zero");
+    memset(zdst, 0x77, upsz);
+    if (broken == 4) *other = 1;
+    if (!mv_same(zero, 0) || !mv_same(other, 0)) return miss("DATA write to a moved zero page shows elsewhere");
+    return mv_same(zdst, 0x7777777777777777ull) ? OK : miss("DATA write to a moved zero page lost");
+}
 static int t_membarrier(long x) {
     (void)x;
     long c = syscall(__NR_membarrier, 0, 0, 0);
@@ -405,7 +679,8 @@ static int t_vmaname(long x) {
 static int t_mremap(long x) {  // ART 的并发压缩 GC：MREMAP_DONTUNMAP
     (void)x;
     void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    return mremap(p, 4096, 4096, MREMAP_MAYMOVE | 4) == MAP_FAILED ? err("MREMAP_DONTUNMAP") : OK;
+    // 手机的 libc 把第 5 个参数原样交给内核当新地址：不写就是寄存器里的垃圾值，v141 在手机上因此误报 EINVAL
+    return mremap(p, 4096, 4096, MREMAP_MAYMOVE | 4, NULL) == MAP_FAILED ? err("MREMAP_DONTUNMAP") : OK;
 }
 static int t_seccomp(long x) {
     (void)x;
@@ -561,7 +836,8 @@ static int t_tun(long x) {
 }
 static int t_sock(long fp) { int s = socket(fp >> 16, SOCK_RAW | SOCK_CLOEXEC, fp & 0xffff); return s < 0 ? err("socket") : OK; }
 
-struct check { const char *id; short from, to; char fatal; int (*fn)(long); long arg; const char *zh; };
+// kind：0 = part，1 = fatal，2 = off（有意不做的）
+struct check { const char *id; short from, to; char kind; int (*fn)(long); long arg; const char *zh; };
 #define ANY 29, 99
 #define S(x) ((long)(x))
 #include "kcheck_table.h"
@@ -583,7 +859,8 @@ static int once(const struct check *c, char *out, size_t cap) {
         // net/core 的 sysctl 只有最初的网络命名空间里有；真碰网络的检查才换一个新的，不留东西在虚拟机的网络里
         if (c->fn != t_sysctl && c->fn != t_file) own_net = unshare(CLONE_NEWNET) == 0;
         int st = SKIP;
-        if (!own && (c->fn == t_attach || c->fn == t_sk_storage || c->fn == t_pin || c->fn == t_mount || c->fn == t_binder || c->fn == t_checkreqprot || c->fn == t_net))
+        if (!own && (c->fn == t_attach || c->fn == t_sk_storage || c->fn == t_pin || c->fn == t_mount || c->fn == t_binder || c->fn == t_checkreqprot || c->fn == t_net
+                     || c->fn == t_gpu_map || c->fn == t_run || c->fn == t_gpu_event))
             skip("no private mount");
         else st = c->fn(c->arg);
         if (write(p[1], why, strlen(why)) < 0) {}
@@ -619,8 +896,8 @@ static int run(const struct check *c, char *out, size_t cap) {
 }
 
 int main(int argc, char **argv) {
-    static const char *const WORD[] = {"ok", "miss", "skip", "stuck", "crash"};
-    int api = argc > 1 ? atoi(argv[1]) : 0, all = argc > 2 && !strcmp(argv[2], "--all"), n[5] = {0}, fatal = 0, rows = 0;
+    static const char *const WORD[] = {"ok", "miss", "skip", "stuck", "crash"}, *const KIND[] = {"part", "fatal", "off"};
+    int api = argc > 1 ? atoi(argv[1]) : 0, all = argc > 2 && !strcmp(argv[2], "--all"), n[5] = {0}, lack[3] = {0}, rows = 0;
     struct rlimit rl = {RLIM_INFINITY, RLIM_INFINITY};
     setrlimit(RLIMIT_MEMLOCK, &rl);
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -628,6 +905,10 @@ int main(int argc, char **argv) {
 #define EACH(c) for (const struct check *c = CHECKS; c < CHECKS + sizeof CHECKS / sizeof CHECKS[0]; c++) if (!api || (api >= c->from && api <= c->to))
     EACH(c) rows++;
     printf("KC begin api=%d rows=%d\n", api, rows);
+    int sw = open(KC_SWITCH, O_RDONLY | O_CLOEXEC);
+    char on = 0;
+    if (sw >= 0 && read(sw, &on, 1) == 1) printf("KC trace %d\n", on == 'Y' || on == '1');
+    if (sw >= 0) close(sw);
     EACH(c) {
         printf("KC run %s \n", c->id);
         char out[200];
@@ -635,11 +916,12 @@ int main(int argc, char **argv) {
         int r = run(c, out, sizeof out);
         if (r < 0) { printf("KC stop %s %s\n", c->id, out); return 1; }
         if (r > CRASH) { snprintf(out, sizeof out, "exit %d", r); r = SKIP; }
+        if (r == SKIP && c->kind == 2) r = MISS;  // 程序类型是有意不做的，它的 helper 不用说成「没法判断」
         n[r]++;
-        fatal += r == MISS && c->fatal;
-        if (r != OK) printf("KC %s %s %s api=%d-%d %s | %s\n", WORD[r], c->fatal ? "fatal" : "part", c->id, c->from, c->to, out, c->zh);
+        lack[(int)c->kind] += r == MISS;
+        if (r != OK) printf("KC %s %s %s api=%d-%d %s | %s\n", WORD[r], KIND[(int)c->kind], c->id, c->from, c->to, out, c->zh);
         else if (all) printf("KC ok %s %ldms\n", c->id, ms() - t);
     }
-    printf("KC done api=%d ok=%d fatal=%d part=%d skip=%d stuck=%d crash=%d ms=%ld\n", api, n[OK], fatal, n[MISS] - fatal, n[SKIP], n[STUCK], n[CRASH], ms() - t0);
+    printf("KC done api=%d ok=%d fatal=%d part=%d skip=%d stuck=%d crash=%d off=%d ms=%ld\n", api, n[OK], lack[1], lack[0], n[SKIP], n[STUCK], n[CRASH], lack[2], ms() - t0);
     return 0;
 }

@@ -1,0 +1,834 @@
+Subject: [PATCH] netfilter: add Android's quota2 match and IDLETIMER netlink messages
+
+netd of Android 10 to 14 counts traffic with "-m quota2 ! --quota N --name X"
+and reads and resets the counter through /proc/net/xt_quota/X. Mainline has no
+quota2, so iptables-restore fails and bandwidthSetGlobalAlert() returns
+EREMOTEIO. system_server of Android 13 does not catch that error in
+NetworkStatsService.systemReady() and dies every 5 seconds. Android 10 to 12L
+log one line and Android 14 ignores the error without a word; both go on without
+a data limit or warning.
+
+xt_quota2 comes from the Android common kernel (kernel/common, branches
+android-mainline, android16-6.12 and android17-6.18 have the same file), which
+took it from xtables-addons:
+  (C) 2008 Jan Engelhardt <jengelh@medozas.de>
+  based on xt_quota.c by Sam Johnston <samj@samj.net>
+  changed by the Android project (named counters, the message; see its history)
+License: GPL version 2, as in the original.
+The interface is unchanged: revision 3 for IPv4 and IPv6 in every table and
+hook, 32 bytes of match data, /proc/net/xt_quota/<name> (0644, root), and one
+ULOG packet (NETLINK_NFLOG, group 1, type 112) when a limit is used up.
+Names are global and the files and messages are in the first network namespace
+only, also as in the original. What differs:
+- One mutex covers the list, the references and the proc files. The original
+  creates and removes the file outside its list lock, so a counter that is
+  deleted while another table brings in the same name could lose its file, and
+  a failure to create the file freed a counter that others could have found.
+- The message is sent after the counter's lock is dropped. Only the packet that
+  takes the counter to 0 sends it, so there is one per limit.
+- The packet is not written to (the original put a time stamp into it), the
+  message has the size it needs instead of a page, and the netlink socket is
+  closed when the module goes away or does not load.
+- The header is linux/netfilter/xt_quota2.h with its own include guard. The
+  original shares the guard of the uapi header xt_quota.h.
+
+IDLETIMER: mainline knows the send_nl_msg field of revision 1 and refuses it
+with EOPNOTSUPP. This adds what Android does with it: a uevent of the xt_idletimer
+class with INTERFACE, STATE, TIME_NS and UID when the timer runs out and when a
+packet starts it again. From the Android common kernel too. What differs: no
+suspend notifier (there is no suspend here), no NULL pointer for a socket in
+TIME_WAIT or a timer that is gone, and UIDs of the first user namespace.
+
+diff --git a/include/linux/netfilter/xt_quota2.h b/include/linux/netfilter/xt_quota2.h
+new file mode 100644
+index 000000000..908fdb397
+--- /dev/null
++++ b/include/linux/netfilter/xt_quota2.h
+@@ -0,0 +1,28 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _XT_QUOTA2_H
++#define _XT_QUOTA2_H
++#include <linux/types.h>
++
++enum xt_quota_flags {
++	XT_QUOTA_INVERT    = 1 << 0,
++	XT_QUOTA_GROW      = 1 << 1,
++	XT_QUOTA_PACKET    = 1 << 2,
++	XT_QUOTA_NO_CHANGE = 1 << 3,
++	XT_QUOTA_MASK      = 0x0F,
++};
++
++struct xt_quota_counter;
++
++/* Revision 3; the layout is what libxt_quota2 in Android's iptables sends */
++struct xt_quota_mtinfo2 {
++	char name[15];
++	u_int8_t flags;
++
++	/* Comparison-invariant */
++	aligned_u64 quota;
++
++	/* Used internally by the kernel */
++	struct xt_quota_counter *master __attribute__((aligned(8)));
++};
++
++#endif /* _XT_QUOTA2_H */
+diff --git a/include/uapi/linux/netfilter/xt_IDLETIMER.h b/include/uapi/linux/netfilter/xt_IDLETIMER.h
+index 7bfb31a66..27c79ab4f 100644
+--- a/include/uapi/linux/netfilter/xt_IDLETIMER.h
++++ b/include/uapi/linux/netfilter/xt_IDLETIMER.h
+@@ -33,7 +33,7 @@ struct idletimer_tg_info_v1 {
+ 
+ 	char label[MAX_IDLETIMER_LABEL_SIZE];
+ 
+-	__u8 send_nl_msg;   /* unused: for compatibility with Android */
++	__u8 send_nl_msg;   /* uevents for netd, as in Android */
+ 	__u8 timer_type;
+ 
+ 	/* for kernel module internal use only */
+diff --git a/net/netfilter/Kconfig b/net/netfilter/Kconfig
+index 4c04cd8d4..f9992f18b 100644
+--- a/net/netfilter/Kconfig
++++ b/net/netfilter/Kconfig
+@@ -1514,6 +1514,32 @@ config NETFILTER_XT_MATCH_QUOTA
+ 	  If you want to compile it as a module, say M here and read
+ 	  <file:Documentation/kbuild/modules.rst>.  If unsure, say `N'.
+ 
++config NETFILTER_XT_MATCH_QUOTA2
++	tristate '"quota2" match support'
++	depends on NETFILTER_ADVANCED
++	help
++	  This option adds a `quota2' match, which allows to match on a
++	  byte counter correctly and not per CPU.
++	  It allows naming the quotas.
++	  This is based on http://xtables-addons.git.sourceforge.net
++
++	  netd of Android 10 to 14 needs it for data limits and warnings;
++	  system_server of Android 13 does not start without it.
++
++	  If you want to compile it as a module, say M here and read
++	  <file:Documentation/kbuild/modules.rst>.  If unsure, say `N'.
++
++config NETFILTER_XT_MATCH_QUOTA2_LOG
++	bool '"quota2" Netfilter LOG support'
++	depends on NETFILTER_XT_MATCH_QUOTA2
++	default n
++	help
++	  This option allows `quota2' to log ONCE when a quota limit
++	  is passed. It logs via NETLINK using the NETLINK_NFLOG family.
++	  It logs similarly to how ipt_ULOG would without data.
++
++	  If unsure, say `N'.
++
+ config NETFILTER_XT_MATCH_RATEEST
+ 	tristate '"rateest" match support'
+ 	depends on NETFILTER_ADVANCED
+diff --git a/net/netfilter/Makefile b/net/netfilter/Makefile
+index 6bf74d488..da3102770 100644
+--- a/net/netfilter/Makefile
++++ b/net/netfilter/Makefile
+@@ -220,6 +220,7 @@ obj-$(CONFIG_NETFILTER_XT_MATCH_PHYSDEV) += xt_physdev.o
+ obj-$(CONFIG_NETFILTER_XT_MATCH_PKTTYPE) += xt_pkttype.o
+ obj-$(CONFIG_NETFILTER_XT_MATCH_POLICY) += xt_policy.o
+ obj-$(CONFIG_NETFILTER_XT_MATCH_QUOTA) += xt_quota.o
++obj-$(CONFIG_NETFILTER_XT_MATCH_QUOTA2) += xt_quota2.o
+ obj-$(CONFIG_NETFILTER_XT_MATCH_RATEEST) += xt_rateest.o
+ obj-$(CONFIG_NETFILTER_XT_MATCH_REALM) += xt_realm.o
+ obj-$(CONFIG_NETFILTER_XT_MATCH_RECENT) += xt_recent.o
+diff --git a/net/netfilter/xt_IDLETIMER.c b/net/netfilter/xt_IDLETIMER.c
+index bfcf2d44e..e8f914c4d 100644
+--- a/net/netfilter/xt_IDLETIMER.c
++++ b/net/netfilter/xt_IDLETIMER.c
+@@ -28,6 +28,14 @@
+ #include <linux/kobject.h>
+ #include <linux/workqueue.h>
+ #include <linux/sysfs.h>
++#include <net/inet_sock.h>
++
++/*
++ * send_nl_msg comes from the Android common kernel: netd is told by uevents
++ * (INTERFACE, STATE, TIME_NS, UID) when an interface goes idle or active.
++ * Android also corrects the timers after suspend; that is not taken over.
++ */
++#define NLMSG_MAX_SIZE 64
+ 
+ struct idletimer_tg {
+ 	struct list_head entry;
+@@ -38,15 +46,84 @@ struct idletimer_tg {
+ 	struct kobject *kobj;
+ 	struct device_attribute attr;
+ 
++	/* protected by timestamp_lock */
++	struct timespec64 delayed_timer_trigger;
++	struct timespec64 last_modified_timer;
++	int timeout;
++	uid_t uid;
++	bool work_pending;
++	bool active;
++
+ 	unsigned int refcnt;
+ 	u8 timer_type;
++	bool send_nl_msg;
+ };
+ 
+ static LIST_HEAD(idletimer_tg_list);
+ static DEFINE_MUTEX(list_mutex);
++static DEFINE_SPINLOCK(timestamp_lock);
+ 
+ static struct kobject *idletimer_tg_kobj;
+ 
++static bool check_for_delayed_trigger(struct idletimer_tg *timer,
++				      struct timespec64 *ts, uid_t *uid)
++{
++	bool state;
++	struct timespec64 temp;
++
++	spin_lock_bh(&timestamp_lock);
++	timer->work_pending = false;
++	*uid = timer->uid;
++	if ((ts->tv_sec - timer->last_modified_timer.tv_sec) > timer->timeout ||
++	    timer->delayed_timer_trigger.tv_sec != 0) {
++		state = false;
++		temp.tv_sec = timer->timeout;
++		temp.tv_nsec = 0;
++		if (timer->delayed_timer_trigger.tv_sec != 0) {
++			*ts = timespec64_add(timer->delayed_timer_trigger, temp);
++			timer->delayed_timer_trigger.tv_sec = 0;
++			timer->work_pending = true;
++			schedule_work(&timer->work);
++		} else {
++			*ts = timespec64_add(timer->last_modified_timer, temp);
++		}
++	} else {
++		state = timer->active;
++	}
++	spin_unlock_bh(&timestamp_lock);
++	return state;
++}
++
++static void notify_netlink_uevent(const char *iface, struct idletimer_tg *timer)
++{
++	char iface_msg[NLMSG_MAX_SIZE];
++	char state_msg[NLMSG_MAX_SIZE];
++	char timestamp_msg[NLMSG_MAX_SIZE];
++	char uid_msg[NLMSG_MAX_SIZE];
++	char *envp[] = { iface_msg, state_msg, timestamp_msg, uid_msg, NULL };
++	struct timespec64 ts;
++	bool state;
++	uid_t uid;
++
++	/* a label has at most 27 characters, so everything fits */
++	snprintf(iface_msg, sizeof(iface_msg), "INTERFACE=%s", iface);
++
++	ts = ktime_to_timespec64(ktime_get_boottime());
++	state = check_for_delayed_trigger(timer, &ts, &uid);
++	snprintf(state_msg, sizeof(state_msg), "STATE=%s",
++		 state ? "active" : "inactive");
++	if (state)
++		snprintf(uid_msg, sizeof(uid_msg), "UID=%u", uid);
++	else
++		snprintf(uid_msg, sizeof(uid_msg), "UID=");
++	snprintf(timestamp_msg, sizeof(timestamp_msg), "TIME_NS=%llu",
++		 (unsigned long long)timespec64_to_ns(&ts));
++
++	pr_debug("putting nlmsg: <%s> <%s> <%s> <%s>\n", iface_msg, state_msg,
++		 timestamp_msg, uid_msg);
++	kobject_uevent_env(idletimer_tg_kobj, KOBJ_CHANGE, envp);
++}
++
+ static
+ struct idletimer_tg *__idletimer_tg_find_by_label(const char *label)
+ {
+@@ -66,6 +143,8 @@ static ssize_t idletimer_tg_show(struct device *dev,
+ 	struct idletimer_tg *timer;
+ 	unsigned long expires = 0;
+ 	struct timespec64 ktimespec = {};
++	unsigned long now = jiffies;
++	bool send_nl_msg = false;
+ 	long time_diff = 0;
+ 
+ 	mutex_lock(&list_mutex);
+@@ -77,16 +156,21 @@ static ssize_t idletimer_tg_show(struct device *dev,
+ 			ktimespec = ktime_to_timespec64(expires_alarm);
+ 			time_diff = ktimespec.tv_sec;
+ 		} else {
++			send_nl_msg = timer->send_nl_msg;
+ 			expires = timer->timer.expires;
+-			time_diff = jiffies_to_msecs(expires - jiffies) / 1000;
++			time_diff = jiffies_to_msecs(expires - now) / 1000;
+ 		}
+ 	}
+ 
+ 	mutex_unlock(&list_mutex);
+ 
+-	if (time_after(expires, jiffies) || ktimespec.tv_sec > 0)
++	if (time_after(expires, now) || ktimespec.tv_sec > 0)
+ 		return sysfs_emit(buf, "%ld\n", time_diff);
+ 
++	if (send_nl_msg)
++		return sysfs_emit(buf, "0 %d\n",
++				  jiffies_to_msecs(now - expires) / 1000);
++
+ 	return sysfs_emit(buf, "0\n");
+ }
+ 
+@@ -96,6 +180,9 @@ static void idletimer_tg_work(struct work_struct *work)
+ 						  work);
+ 
+ 	sysfs_notify(idletimer_tg_kobj, NULL, timer->attr.attr.name);
++
++	if (timer->send_nl_msg)
++		notify_netlink_uevent(timer->attr.attr.name, timer);
+ }
+ 
+ static void idletimer_tg_expired(struct timer_list *t)
+@@ -104,7 +191,11 @@ static void idletimer_tg_expired(struct timer_list *t)
+ 
+ 	pr_debug("timer %s expired\n", timer->attr.attr.name);
+ 
++	spin_lock_bh(&timestamp_lock);
++	timer->active = false;
++	timer->work_pending = true;
+ 	schedule_work(&timer->work);
++	spin_unlock_bh(&timestamp_lock);
+ }
+ 
+ static void idletimer_tg_alarmproc(struct alarm *alarm, ktime_t now)
+@@ -130,6 +221,38 @@ static void idletimer_start_alarm_sec(struct idletimer_tg *timer, unsigned int s
+ 	idletimer_start_alarm_ktime(timer, ktime_set(seconds, 0));
+ }
+ 
++/* A packet (or a rule that is added) keeps the timer from running out */
++static void reset_timer(struct idletimer_tg *timer, __u32 timeout,
++			const struct sk_buff *skb)
++{
++	unsigned long now = jiffies;
++	bool was_active;
++
++	spin_lock_bh(&timestamp_lock);
++	was_active = timer->active;
++	timer->active = true;
++	/* was_active is used to guard overflow problem in time_before */
++	if (!was_active || time_before(timer->timer.expires, now)) {
++		const struct sock *sk = skb ? skb_to_full_sk(skb) : NULL;
++
++		/* Stores the uid responsible for waking up the radio */
++		if (sk)
++			timer->uid = from_kuid_munged(&init_user_ns, sk_uid(sk));
++
++		/* checks if there is a pending inactive notification */
++		if (timer->work_pending) {
++			timer->delayed_timer_trigger = timer->last_modified_timer;
++		} else {
++			timer->work_pending = true;
++			schedule_work(&timer->work);
++		}
++	}
++
++	timer->last_modified_timer = ktime_to_timespec64(ktime_get_boottime());
++	mod_timer(&timer->timer, secs_to_jiffies(timeout) + now);
++	spin_unlock_bh(&timestamp_lock);
++}
++
+ static int idletimer_check_sysfs_name(const char *name, unsigned int size)
+ {
+ 	int ret;
+@@ -179,6 +302,10 @@ static int idletimer_tg_create(struct idletimer_tg_info *info)
+ 
+ 	timer_setup(&info->timer->timer, idletimer_tg_expired, 0);
+ 	info->timer->refcnt = 1;
++	info->timer->active = true;
++	info->timer->timeout = info->timeout;
++	info->timer->last_modified_timer =
++		ktime_to_timespec64(ktime_get_boottime());
+ 
+ 	INIT_WORK(&info->timer->work, idletimer_tg_work);
+ 
+@@ -199,7 +326,7 @@ static int idletimer_tg_create_v1(struct idletimer_tg_info_v1 *info)
+ {
+ 	int ret;
+ 
+-	info->timer = kmalloc_obj(*info->timer);
++	info->timer = kzalloc_obj(*info->timer);
+ 	if (!info->timer) {
+ 		ret = -ENOMEM;
+ 		goto out;
+@@ -231,6 +358,11 @@ static int idletimer_tg_create_v1(struct idletimer_tg_info_v1 *info)
+ 	pr_debug("timer type value is %u", info->timer_type);
+ 	info->timer->timer_type = info->timer_type;
+ 	info->timer->refcnt = 1;
++	info->timer->send_nl_msg = info->send_nl_msg;
++	info->timer->active = true;
++	info->timer->timeout = info->timeout;
++	info->timer->last_modified_timer =
++		ktime_to_timespec64(ktime_get_boottime());
+ 
+ 	INIT_WORK(&info->timer->work, idletimer_tg_work);
+ 
+@@ -266,8 +398,7 @@ static unsigned int idletimer_tg_target(struct sk_buff *skb,
+ 	pr_debug("resetting timer %s, timeout period %u\n",
+ 		 info->label, info->timeout);
+ 
+-	mod_timer(&info->timer->timer,
+-		  secs_to_jiffies(info->timeout) + jiffies);
++	reset_timer(info->timer, info->timeout, skb);
+ 
+ 	return XT_CONTINUE;
+ }
+@@ -286,8 +417,7 @@ static unsigned int idletimer_tg_target_v1(struct sk_buff *skb,
+ 	if (info->timer->timer_type & XT_IDLETIMER_ALARM) {
+ 		idletimer_start_alarm_sec(info->timer, info->timeout);
+ 	} else {
+-		mod_timer(&info->timer->timer,
+-				secs_to_jiffies(info->timeout) + jiffies);
++		reset_timer(info->timer, info->timeout, skb);
+ 	}
+ 
+ 	return XT_CONTINUE;
+@@ -337,8 +467,7 @@ static int idletimer_tg_checkentry(const struct xt_tgchk_param *par)
+ 		}
+ 
+ 		info->timer->refcnt++;
+-		mod_timer(&info->timer->timer,
+-			  secs_to_jiffies(info->timeout) + jiffies);
++		reset_timer(info->timer, info->timeout, NULL);
+ 
+ 		pr_debug("increased refcnt of timer %s to %u\n",
+ 			 info->label, info->timer->refcnt);
+@@ -362,8 +491,8 @@ static int idletimer_tg_checkentry_v1(const struct xt_tgchk_param *par)
+ 
+ 	pr_debug("checkentry targinfo%s\n", info->label);
+ 
+-	if (info->send_nl_msg)
+-		return -EOPNOTSUPP;
++	if (info->send_nl_msg > 1)
++		return -EINVAL;
+ 
+ 	ret = idletimer_tg_helper((struct idletimer_tg_info *)info);
+ 	if(ret < 0)
+@@ -399,8 +528,7 @@ static int idletimer_tg_checkentry_v1(const struct xt_tgchk_param *par)
+ 				idletimer_start_alarm_ktime(info->timer, tout);
+ 			}
+ 		} else {
+-				mod_timer(&info->timer->timer,
+-					secs_to_jiffies(info->timeout) + jiffies);
++			reset_timer(info->timer, info->timeout, NULL);
+ 		}
+ 		pr_debug("increased refcnt of timer %s to %u\n",
+ 			 info->label, info->timer->refcnt);
+diff --git a/net/netfilter/xt_quota2.c b/net/netfilter/xt_quota2.c
+new file mode 100644
+index 000000000..c1ff47264
+--- /dev/null
++++ b/net/netfilter/xt_quota2.c
+@@ -0,0 +1,410 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * xt_quota2 - enhanced xt_quota that can count upwards and in packets
++ * as a minimal accounting match.
++ * by Jan Engelhardt <jengelh@medozas.de>, 2008
++ *
++ * Originally based on xt_quota.c:
++ * 	netfilter module to enforce network quotas
++ * 	Sam Johnston <samj@samj.net>
++ *
++ *	This program is free software; you can redistribute it and/or modify
++ *	it under the terms of the GNU General Public License; either
++ *	version 2 of the License, as published by the Free Software Foundation.
++ *
++ * Taken from the Android common kernel. What differs from it: see the
++ * description of the commit that added this file.
++ */
++#include <linux/list.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/proc_fs.h>
++#include <linux/skbuff.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/uaccess.h>
++#include <net/net_namespace.h>
++#include <net/netlink.h>
++
++#include <linux/netfilter/x_tables.h>
++#include <linux/netfilter/xt_quota2.h>
++
++#ifdef CONFIG_NETFILTER_XT_MATCH_QUOTA2_LOG
++/* For compatibility, these definitions are copied from the
++ * deprecated header file <linux/netfilter_ipv4/ipt_ULOG.h> */
++#define ULOG_MAC_LEN	80
++#define ULOG_PREFIX_LEN	32
++
++/* Format of the ULOG packets passed through netlink */
++typedef struct ulog_packet_msg {
++	unsigned long mark;
++	long timestamp_sec;
++	long timestamp_usec;
++	unsigned int hook;
++	char indev_name[IFNAMSIZ];
++	char outdev_name[IFNAMSIZ];
++	size_t data_len;
++	char prefix[ULOG_PREFIX_LEN];
++	unsigned char mac_len;
++	unsigned char mac[ULOG_MAC_LEN];
++	unsigned char payload[];
++} ulog_packet_msg_t;
++#endif
++
++/**
++ * struct xt_quota_counter - a counter; rules with the same name share one
++ * @quota:	what is left (or, with --grow, what was counted)
++ * @lock:	protects @quota: packets on all CPUs and the proc file
++ * @list:	entry in counter_list; an anonymous counter ends before it
++ * @ref:	rules that use it, protected by counter_mutex
++ * @name:	name of the counter and of its proc file
++ */
++struct xt_quota_counter {
++	u_int64_t quota;
++	spinlock_t lock;
++	struct list_head list;
++	unsigned int ref;
++	char name[sizeof(((struct xt_quota_mtinfo2 *)NULL)->name)];
++};
++
++#ifdef CONFIG_NETFILTER_XT_MATCH_QUOTA2_LOG
++/* Harald's favorite number +1 :D From ipt_ULOG.C */
++static unsigned int qlog_nl_event = 112;
++module_param_named(event_num, qlog_nl_event, uint, 0644);
++MODULE_PARM_DESC(event_num,
++		 "Event number for NETLINK_NFLOG message. 0 disables log. "
++		 "111 is what ipt_ULOG uses.");
++static struct sock *nflognl;
++#endif
++
++/*
++ * Protects counter_list, the references and the proc files as one: a counter
++ * is in the list exactly as long as its file exists. Rules are only checked and
++ * destroyed in process context, so this can be a mutex.
++ */
++static LIST_HEAD(counter_list);
++static DEFINE_MUTEX(counter_mutex);
++
++static struct proc_dir_entry *proc_xt_quota;
++static unsigned int quota_list_perms = 0644;
++module_param_named(perms, quota_list_perms, uint, 0644);
++
++#ifdef CONFIG_NETFILTER_XT_MATCH_QUOTA2_LOG
++static void quota2_log(unsigned int hooknum,
++		       const struct net_device *in,
++		       const struct net_device *out,
++		       const char *prefix)
++{
++	ulog_packet_msg_t *pm;
++	struct sk_buff *log_skb;
++	struct nlmsghdr *nlh;
++	unsigned int event = READ_ONCE(qlog_nl_event);
++
++	if (!event)
++		return;
++
++	log_skb = nlmsg_new(sizeof(*pm), GFP_ATOMIC);
++	if (!log_skb) {
++		pr_err_ratelimited("xt_quota2: cannot alloc skb for logging\n");
++		return;
++	}
++
++	nlh = nlmsg_put(log_skb, /*pid*/0, /*seq*/0, event, sizeof(*pm), 0);
++	if (!nlh) {
++		pr_err_ratelimited("xt_quota2: nlmsg_put failed\n");
++		kfree_skb(log_skb);
++		return;
++	}
++	pm = nlmsg_data(nlh);
++	memset(pm, 0, sizeof(*pm));
++	pm->hook = hooknum;
++	strscpy(pm->prefix, prefix, sizeof(pm->prefix));
++	if (in)
++		strscpy(pm->indev_name, in->name, sizeof(pm->indev_name));
++	if (out)
++		strscpy(pm->outdev_name, out->name, sizeof(pm->outdev_name));
++
++	netlink_broadcast(nflognl, log_skb, 0, 1, GFP_ATOMIC);
++}
++
++static int __init quota2_log_init(void)
++{
++	nflognl = netlink_kernel_create(&init_net, NETLINK_NFLOG, NULL);
++	return nflognl ? 0 : -ENOMEM;
++}
++
++static void quota2_log_exit(void)
++{
++	netlink_kernel_release(nflognl);
++}
++#else
++static void quota2_log(unsigned int hooknum,
++		       const struct net_device *in,
++		       const struct net_device *out,
++		       const char *prefix)
++{
++}
++
++static int __init quota2_log_init(void)
++{
++	return 0;
++}
++
++static void quota2_log_exit(void)
++{
++}
++#endif  /* if+else CONFIG_NETFILTER_XT_MATCH_QUOTA2_LOG */
++
++static ssize_t quota_proc_read(struct file *file, char __user *buf,
++			       size_t size, loff_t *ppos)
++{
++	struct xt_quota_counter *e = pde_data(file_inode(file));
++	char tmp[24];
++	size_t tmp_size;
++
++	spin_lock_bh(&e->lock);
++	tmp_size = scnprintf(tmp, sizeof(tmp), "%llu\n", e->quota);
++	spin_unlock_bh(&e->lock);
++	return simple_read_from_buffer(buf, size, ppos, tmp, tmp_size);
++}
++
++static ssize_t quota_proc_write(struct file *file, const char __user *input,
++				size_t size, loff_t *ppos)
++{
++	struct xt_quota_counter *e = pde_data(file_inode(file));
++	char buf[sizeof("18446744073709551616")];
++	u64 quota;
++
++	if (size > sizeof(buf))
++		size = sizeof(buf);
++	if (copy_from_user(buf, input, size) != 0)
++		return -EFAULT;
++	buf[sizeof(buf)-1] = '\0';
++	if (size < sizeof(buf))
++		buf[size] = '\0';
++
++	quota = simple_strtoull(buf, NULL, 0);
++	spin_lock_bh(&e->lock);
++	e->quota = quota;
++	spin_unlock_bh(&e->lock);
++	return size;
++}
++
++static const struct proc_ops q2_counter_fops = {
++	.proc_read	= quota_proc_read,
++	.proc_write	= quota_proc_write,
++	.proc_lseek	= default_llseek,
++};
++
++static struct xt_quota_counter *
++q2_new_counter(const struct xt_quota_mtinfo2 *q, bool anon)
++{
++	struct xt_quota_counter *e;
++	unsigned int size;
++
++	/* Do not need all the procfs things for anonymous counters. */
++	size = anon ? offsetof(typeof(*e), list) : sizeof(*e);
++	e = kmalloc(size, GFP_KERNEL_ACCOUNT);
++	if (e == NULL)
++		return NULL;
++
++	e->quota = q->quota;
++	spin_lock_init(&e->lock);
++	if (!anon) {
++		INIT_LIST_HEAD(&e->list);
++		e->ref = 1;
++		strscpy(e->name, q->name, sizeof(e->name));
++	}
++	return e;
++}
++
++/**
++ * q2_get_counter - get ref to counter or create new
++ * @q:	the rule's data, with the name
++ *
++ * A counter that exists keeps its value: iptables replaces whole tables, and
++ * the rules that stay must not start anew.
++ */
++static struct xt_quota_counter *
++q2_get_counter(const struct xt_quota_mtinfo2 *q)
++{
++	struct xt_quota_counter *e;
++
++	if (*q->name == '\0')
++		return q2_new_counter(q, true);
++
++	mutex_lock(&counter_mutex);
++	list_for_each_entry(e, &counter_list, list)
++		if (strcmp(e->name, q->name) == 0) {
++			if (e->ref == UINT_MAX)
++				e = NULL;
++			else
++				e->ref++;
++			goto out;
++		}
++
++	e = q2_new_counter(q, false);
++	if (e == NULL)
++		goto out;
++	/* owner is root:root, as in Android: netd writes to it as root */
++	if (!proc_create_data(e->name, quota_list_perms, proc_xt_quota,
++			      &q2_counter_fops, e)) {
++		kfree(e);
++		e = NULL;
++		goto out;
++	}
++	list_add_tail(&e->list, &counter_list);
++ out:
++	mutex_unlock(&counter_mutex);
++	return e;
++}
++
++static int quota_mt2_check(const struct xt_mtchk_param *par)
++{
++	struct xt_quota_mtinfo2 *q = par->matchinfo;
++
++	if (q->flags & ~XT_QUOTA_MASK)
++		return -EINVAL;
++
++	q->name[sizeof(q->name)-1] = '\0';
++	if (*q->name == '.' || strchr(q->name, '/') != NULL) {
++		pr_err_ratelimited("xt_quota.3: illegal name\n");
++		return -EINVAL;
++	}
++
++	q->master = q2_get_counter(q);
++	if (q->master == NULL) {
++		pr_err_ratelimited("xt_quota.3: memory alloc failure\n");
++		return -ENOMEM;
++	}
++
++	return 0;
++}
++
++static void quota_mt2_destroy(const struct xt_mtdtor_param *par)
++{
++	struct xt_quota_mtinfo2 *q = par->matchinfo;
++	struct xt_quota_counter *e = q->master;
++
++	if (*q->name == '\0') {
++		kfree(e);
++		return;
++	}
++
++	mutex_lock(&counter_mutex);
++	if (--e->ref != 0) {
++		mutex_unlock(&counter_mutex);
++		return;
++	}
++	list_del(&e->list);
++	/* waits for reads and writes of the file that are under way */
++	remove_proc_entry(e->name, proc_xt_quota);
++	mutex_unlock(&counter_mutex);
++	kfree(e);
++}
++
++static bool
++quota_mt2(const struct sk_buff *skb, struct xt_action_param *par)
++{
++	struct xt_quota_mtinfo2 *q = (void *)par->matchinfo;
++	struct xt_quota_counter *e = q->master;
++	unsigned int charge = (q->flags & XT_QUOTA_PACKET) ? 1 : skb->len;
++	bool no_change = q->flags & XT_QUOTA_NO_CHANGE;
++	bool ret = q->flags & XT_QUOTA_INVERT;
++	bool log = false;
++
++	spin_lock_bh(&e->lock);
++	if (q->flags & XT_QUOTA_GROW) {
++		/*
++		 * While no_change is pointless in "grow" mode, we will
++		 * implement it here simply to have a consistent behavior.
++		 */
++		if (!no_change)
++			e->quota += charge;
++		ret = true; /* note: does not respect inversion (bug??) */
++	} else {
++		if (e->quota > charge) {
++			if (!no_change)
++				e->quota -= charge;
++			ret = !ret;
++		} else if (e->quota) {
++			/* We are transitioning, log that fact. */
++			log = true;
++			/* we do not allow even small packets from now on */
++			e->quota = 0;
++		}
++	}
++	spin_unlock_bh(&e->lock);
++
++	/* Only the packet that took the counter to 0 gets here: once per limit */
++	if (log)
++		quota2_log(xt_hooknum(par), xt_in(par), xt_out(par), q->name);
++	return ret;
++}
++
++static struct xt_match quota_mt2_reg[] __read_mostly = {
++	{
++		.name       = "quota2",
++		.revision   = 3,
++		.family     = NFPROTO_IPV4,
++		.checkentry = quota_mt2_check,
++		.match      = quota_mt2,
++		.destroy    = quota_mt2_destroy,
++		.matchsize  = sizeof(struct xt_quota_mtinfo2),
++		.usersize   = offsetof(struct xt_quota_mtinfo2, master),
++		.me         = THIS_MODULE,
++	},
++	{
++		.name       = "quota2",
++		.revision   = 3,
++		.family     = NFPROTO_IPV6,
++		.checkentry = quota_mt2_check,
++		.match      = quota_mt2,
++		.destroy    = quota_mt2_destroy,
++		.matchsize  = sizeof(struct xt_quota_mtinfo2),
++		.usersize   = offsetof(struct xt_quota_mtinfo2, master),
++		.me         = THIS_MODULE,
++	},
++};
++
++static int __init quota_mt2_init(void)
++{
++	int ret;
++
++	ret = quota2_log_init();
++	if (ret < 0)
++		return ret;
++
++	proc_xt_quota = proc_mkdir("xt_quota", init_net.proc_net);
++	if (proc_xt_quota == NULL) {
++		ret = -EACCES;
++		goto out_log;
++	}
++
++	ret = xt_register_matches(quota_mt2_reg, ARRAY_SIZE(quota_mt2_reg));
++	if (ret < 0)
++		goto out_proc;
++	return 0;
++
++ out_proc:
++	remove_proc_entry("xt_quota", init_net.proc_net);
++ out_log:
++	quota2_log_exit();
++	return ret;
++}
++
++static void __exit quota_mt2_exit(void)
++{
++	xt_unregister_matches(quota_mt2_reg, ARRAY_SIZE(quota_mt2_reg));
++	remove_proc_entry("xt_quota", init_net.proc_net);
++	quota2_log_exit();
++}
++
++module_init(quota_mt2_init);
++module_exit(quota_mt2_exit);
++MODULE_DESCRIPTION("Xtables: countdown quota match; up counter");
++MODULE_AUTHOR("Sam Johnston <samj@samj.net>");
++MODULE_AUTHOR("Jan Engelhardt <jengelh@medozas.de>");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("ipt_quota2");
++MODULE_ALIAS("ip6t_quota2");

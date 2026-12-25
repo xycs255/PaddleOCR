@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -17,17 +18,20 @@ import java.util.regex.Pattern;
  * <p>没有磁盘，不进安卓，正式开机不跑它。起进程、取消和 {@link CohostCheck} 用同一套。**那次的日志就是结果**：头上一行记是谁测的，
  * 末尾一行记怎么结束的，看结果时重新读一遍。所以 App 或手机中途没了，也知道停在哪一项。
  *
- * <p>「开机必需」是 kcheck 的表标的，有的只是照代码推的，所以话不说满：没缺也不保证能开机。
+ * <p>「开机必需」是 kcheck 的表标的，有的只是照代码推的，所以话不说满：没缺也不保证能开机。有意不做的（off）不算缺，单独放在最后。
  */
 final class KernelCheck {
   static final String TITLE = "内核能力", FILE = "kcheck.log";
-  static final CohostCheck.Step STEP = new CohostCheck.Step("kcheck", TITLE, null, "/kcheck", false, Collections.singletonList("vm.kcheck=only"));
+  /** um_bpf_trace=1：跟踪类的 bpf 和 perf_event_open（补丁 0122）平时开机关着，只在这里打开真跑一遍 */
+  static final CohostCheck.Step STEP = new CohostCheck.Step("kcheck", TITLE, null, "/kcheck", false, Arrays.asList("vm.kcheck=only", "um_bpf_trace=1"));
   /** vinit 自己限 2 分钟；这里再加上内核起来的时间 */
   static final long LIMIT_MS = 180_000;
   /** 日志最多存这么多：内核刷屏时别把手机写满。{@link Keep} 挑的和结尾那行不算在里面 */
   static final int LOG_MAX = 1 << 20;
   static final int BUDGET = 1500;
   private static final int MAX_KERNEL = 6, LINE_MAX = 200;
+  /** kcheck_table.h 里的名字：把跟踪程序挂上去真跑的那几项（在表的最后），和补空表的那项 */
+  private static final String RUNS = "bpf.run.", EMPTY_MAP = "bpf.gpu_mem_map";
   private static final String HEAD = "#kcheck\t1\t", TAIL = "#end\t";
   /** API 级别 29–37 的叫法 */
   private static final int API0 = 29;
@@ -36,10 +40,10 @@ final class KernelCheck {
   private static final Pattern BEGIN = Pattern.compile("^KC begin api=\\d+ rows=(\\d+)");
   /** 换行是分开写的，别的 CPU 上内核的话可能跟在名字后面 */
   private static final Pattern RUN = Pattern.compile("^KC run ([A-Za-z0-9_.-]+)(.*)$");
-  private static final Pattern MISS = Pattern.compile("^KC miss (fatal|part) (\\S+) api=(\\d+)-(\\d+) (.*) \\| (.*)$");
-  private static final Pattern OPEN = Pattern.compile("^KC (skip|stuck|crash) (fatal|part) (\\S+) api=(\\d+)-(\\d+) (.*) \\| (.*)$");
-  /** v141 早先的日志没有 crash= */
-  private static final Pattern DONE = Pattern.compile("^KC done .*fatal=(\\d+) part=(\\d+) skip=(\\d+) stuck=(\\d+)(?: crash=(\\d+))?");
+  private static final Pattern MISS = Pattern.compile("^KC miss (fatal|part|off) (\\S+) api=(\\d+)-(\\d+) (.*) \\| (.*)$");
+  private static final Pattern OPEN = Pattern.compile("^KC (skip|stuck|crash) (fatal|part|off) (\\S+) api=(\\d+)-(\\d+) (.*) \\| (.*)$");
+  /** v141 早先的日志没有 crash=，v142 起才有 off= */
+  private static final Pattern DONE = Pattern.compile("^KC done .*fatal=(\\d+) part=(\\d+) skip=(\\d+) stuck=(\\d+)(?: crash=(\\d+))?(?: off=(\\d+))?");
   private static final Pattern EXIT = Pattern.compile("^vinit: kcheck (?:exit (-?\\d+)|signal (\\d+)|timeout|fork 失败)");
 
   private KernelCheck() {}
@@ -53,24 +57,31 @@ final class KernelCheck {
 
   /** 日志存到 {@link #LOG_MAX} 以后还要存哪几行：看结果时是重新读日志的，少了它们会和当时说的不一样，还会怪错那一项 */
   static final class Keep {
-    private boolean trouble;
+    private boolean trouble, runs, warned;
 
     boolean keep(String line) {
+      if (line.contains("KC run " + RUNS)) runs = true;
       if (line.contains("KC ") || line.contains("vinit: kcheck") || line.contains("Kernel panic")) return true;
-      // 出错只看第一句，后面的不存：刷屏的可能就是它
-      if (trouble || trouble(CohostCheck.strip(line.trim())) == null) return false;
-      return trouble = true;
+      // 出错只看第一句，后面的不存：刷屏的可能就是它。跟踪程序真跑时的第一句（警告也算）另外留，少了它就说成能用了
+      String l = CohostCheck.strip(line.trim());
+      boolean bug = trouble(l) != null, first = bug && !trouble || runs && !warned && (bug || l.startsWith("WARNING: "));
+      if (first) warned |= runs;
+      trouble |= bug;
+      return first;
     }
   }
 
   /** 缺的，或者没法判断的一项 */
   static final class Miss {
-    final boolean fatal;
+    static final int FATAL = 0, WRONG = 1, DATA = 2, PART = 3, OFF = 4;
+    /** off：有意不做的，不算缺 */
+    final boolean fatal, off;
     final String id, err, what;
     final int from, to;
 
-    Miss(boolean fatal, String id, int from, int to, String err, String what) {
-      this.fatal = fatal;
+    Miss(String kind, String id, int from, int to, String err, String what) {
+      this.fatal = kind.equals("fatal");
+      this.off = kind.equals("off");
       this.id = id;
       this.from = from;
       this.to = to;
@@ -86,6 +97,16 @@ final class KernelCheck {
     /** 说是开机必需，可安卓 14 也要它，而安卓 14 在这个内核上能开机：多半是标错了，不能拿它说哪版开不了机 */
     boolean wrong() {
       return fatal && needs(34);
+    }
+
+    /** 能力有，内存里的内容却不对：比缺了还糟，用到它的系统会把 App 的数据弄坏 */
+    boolean data() {
+      return err.startsWith("DATA ");
+    }
+
+    /** 报了缺的分到哪一组 */
+    int cls() {
+      return fatal ? (wrong() ? WRONG : FATAL) : data() ? DATA : off ? OFF : PART;
     }
 
     boolean needs(int api) {
@@ -104,11 +125,14 @@ final class KernelCheck {
   static final class Group {
     final String title;
     final boolean fatal;
+    /** 有意不做的那组：页面上收着 */
+    final boolean off;
     final List<Miss> list = new ArrayList<>();
 
-    Group(String title, boolean fatal) {
+    Group(String title, boolean fatal, boolean off) {
       this.title = title;
       this.fatal = fatal;
+      this.off = off;
     }
   }
 
@@ -128,6 +152,10 @@ final class KernelCheck {
     String last;
     /** kcheck 打了最后那行 */
     boolean done;
+    /** 跟踪类的 bpf 这次开着（内核认 um_bpf_trace） */
+    boolean trace;
+    /** 开始真跑跟踪程序以后内核报过错或者警告 */
+    private boolean noisy;
     /** 内核停了的原因、kcheck 自己怎么没的 */
     String fatal, died;
     boolean panicked, exited;
@@ -164,8 +192,10 @@ final class KernelCheck {
       String f = trouble(l);
       if (l.startsWith("Kernel panic")) panicked = true;
       if (f != null && fatal == null) fatal = f;
+      boolean says = f != null || l.startsWith("WARNING: ");
+      if (says && last != null && last.startsWith(RUNS)) noisy = true;
       // 哪一项引出来的最要紧，跟在后面
-      if ((f != null || l.startsWith("WARNING: ")) && kernel.size() < MAX_KERNEL) kernel.add(cut(l) + (last != null && !done ? "（正在试 " + last + "）" : ""));
+      if (says && kernel.size() < MAX_KERNEL) kernel.add(cut(l) + (last != null && !done ? "（正在试 " + last + "）" : ""));
     }
 
     private void kc(String l) {
@@ -175,18 +205,22 @@ final class KernelCheck {
         tried++;
         line(m.group(2));
       } else if ((m = MISS.matcher(l)).matches()) {
-        misses.add(new Miss(m.group(1).equals("fatal"), m.group(2), num(m.group(3)), num(m.group(4)), cut(m.group(5)), cut(m.group(6))));
+        misses.add(new Miss(m.group(1), m.group(2), num(m.group(3)), num(m.group(4)), cut(m.group(5)), cut(m.group(6))));
       } else if ((m = OPEN.matcher(l)).matches()) {
-        (m.group(1).equals("skip") ? skips : m.group(1).equals("stuck") ? stuck : crashed).add(new Miss(m.group(2).equals("fatal"), m.group(3), num(m.group(4)), num(m.group(5)), cut(m.group(6)), cut(m.group(7))));
+        (m.group(1).equals("skip") ? skips : m.group(1).equals("stuck") ? stuck : crashed).add(new Miss(m.group(2), m.group(3), num(m.group(4)), num(m.group(5)), cut(m.group(6)), cut(m.group(7))));
       } else if ((m = BEGIN.matcher(l)).find()) {
         rows = num(m.group(1));
+      } else if (l.startsWith("KC trace ")) {
+        trace = l.startsWith("KC trace 1");
       } else if (l.startsWith("KC stop ")) {
         died = "自测程序开不了子进程，后面的没试（" + cut(l.substring(8)) + "）";
       } else if (l.startsWith("KC done ")) {
         done = true;
-        tally = (m = DONE.matcher(l)).find() && num(m.group(1)) == count(misses, true) && num(m.group(2)) == count(misses, false)
+        int off = 0;
+        for (Miss x : misses) if (x.off) off++;
+        tally = (m = DONE.matcher(l)).find() && num(m.group(1)) == count(misses, true) && num(m.group(2)) == count(misses, false) - off
             && num(m.group(3)) == skips.size() && num(m.group(4)) == stuck.size()
-            && (m.group(5) == null ? 0 : num(m.group(5))) == crashed.size();
+            && (m.group(5) == null ? 0 : num(m.group(5))) == crashed.size() && (m.group(6) == null ? 0 : num(m.group(6))) == off;
       }
     }
 
@@ -235,7 +269,7 @@ final class KernelCheck {
       return exited ? "自测程序的输出不全" : "测试内核自己停了（退出码 " + code + "）";
     }
 
-    /** 给人看的几句：先说没测完，再说哪些版本缺开机必需的，再说只少功能的 */
+    /** 给人看的几句：先说没测完，再说内存内容不对的，再说哪些版本缺开机必需的，再说只少功能的。有意不做的不在这里说 */
     List<String> lines() {
       List<String> l = new ArrayList<>();
       if (running) {
@@ -247,6 +281,8 @@ final class KernelCheck {
         l.add("没测完：" + w + where());
         if (tried == 0) return l;
       }
+      String data = data();
+      if (data != null) l.add("内存里的内容不对（" + data + "）：用到它的系统会把 App 的数据弄坏，请复制结果发给开发者");
       String sure = versions(false), maybe = versions(true);
       if (sure != null) l.add(sure + " 缺开机必需的内核能力，多半开不了机");
       if (maybe != null) l.add(maybe + " 缺的可能让它开不了机（照代码推断的，没有实例）");
@@ -255,12 +291,42 @@ final class KernelCheck {
       if (wrong > 0) l.add("说不准：有 " + wrong + " 项标成开机必需的报了缺，可安卓 14 也要它、又能在这个内核上开机，多半是标错了，请复制结果发给开发者");
       if (open > 0) l.add("有 " + open + " 项开机必需的没法判断" + (hung + crash == 0 ? "" : "（其中 " + (hung > 0 ? hung + " 项卡住了" : "") + (hung > 0 && crash > 0 ? "，" : "") + (crash > 0 ? crash + " 项把自测程序弄崩了" : "") + "）") + "，不知道缺不缺");
       if (sure == null && maybe == null && wrong + open == 0) l.add(w != null ? "试过的里面，没有缺开机必需的" : "没发现缺开机必需的（只查清单里的，不保证一定能开机）");
-      int part = count(misses, false), rest = open(false);
+      int part = 0, rest = open(false);
+      for (Miss m : misses) if (m.cls() == Miss.PART) part++;
       if (part > 0) l.add("另外缺 " + part + " 项，只少一部分功能（或者说不准）");
       if (rest > 0) l.add("还有 " + rest + " 项只影响一部分功能的没法判断");
+      if (trace) l.add("跟踪类的 bpf 程序和性能分析（perf_event_open，simpleperf 要它）只在这次测试里打开，平时开机默认关着" + traced() + emptyMap());
       if (w == null && fatal != null) l.add("测完了，但中途内核报过错：" + fatal);
       if (w == null && STUCK.equals(end)) l.add("测完了，但测试内核关不了机，已经强行停掉");
       return l;
+    }
+
+    /** 内容不对的那几项的名字；没有是 null */
+    private String data() {
+      List<String> l = new ArrayList<>();
+      for (Miss m : misses) if (m.data()) l.add(m.id);
+      return l.isEmpty() ? null : String.join("、", l);
+    }
+
+    /** 名字以它开头的都试过，而且都好 */
+    private boolean good(String id) {
+      if (!complete()) return false;
+      for (List<Miss> l : Arrays.asList(misses, skips, stuck, crashed)) for (Miss m : l) if (m.id.startsWith(id)) return false;
+      return true;
+    }
+
+    /** 跟踪程序真跑了没有。内核那时报过错的，数得对也不能说能用 */
+    private String traced() {
+      if (!good(RUNS)) return "";
+      if (noisy) return "。跟踪程序跑起来了，可内核报了错或者警告，先别当成能用";
+      return fatal == null ? "。跟踪程序真跑过了，能用" : "";
+    }
+
+    /** 平时顶替跟踪程序的那张空表：试过是好的才说靠它 */
+    private String emptyMap() {
+      if (good(EMPTY_MAP)) return "。安卓 16 QPR2 起要的 GPU 内存统计，平时靠一张空的表顶替";
+      for (Miss m : misses) if (m.id.equals(EMPTY_MAP)) return "。安卓 16 QPR2 起要靠一张空的表顶替，可这张表没补成";
+      return "";
     }
 
     private String where() {
@@ -274,7 +340,7 @@ final class KernelCheck {
     }
 
     boolean bad() {
-      return !running && (why() != null || count(misses, true) + open(true) > 0 || fatal != null);
+      return !running && (why() != null || count(misses, true) + open(true) > 0 || fatal != null || data() != null);
     }
 
     /** 「复制」的内容 */
@@ -301,24 +367,27 @@ final class KernelCheck {
       return b;
     }
 
-    /** 分组列出来，空的不要；页面和复制用同一份 */
+    /** 分组列出来，空的不要；页面和复制用同一份。有意不做的总在最后 */
     List<Group> groups() {
       List<Group> l = new ArrayList<>();
-      group(l, "缺的：开机必需", true, misses, false);
-      group(l, "报了缺，多半是标错了", true, misses, true);
-      group(l, "卡住的：开机必需", true, stuck, null);
-      group(l, "把自测程序弄崩了的：开机必需", true, crashed, null);
-      group(l, "没法判断的：开机必需", true, skips, null);
-      group(l, "缺的：只少一部分功能", false, misses, null);
-      group(l, "卡住的：只影响一部分功能", false, stuck, null);
-      group(l, "把自测程序弄崩了的：只影响一部分功能", false, crashed, null);
-      group(l, "没法判断的：只影响一部分功能", false, skips, null);
+      group(l, "内存里的内容不对", true, misses, Miss.DATA);
+      group(l, "缺的：开机必需", true, misses, Miss.FATAL);
+      group(l, "报了缺，多半是标错了", true, misses, Miss.WRONG);
+      group(l, "卡住的：开机必需", true, stuck, -1);
+      group(l, "把自测程序弄崩了的：开机必需", true, crashed, -1);
+      group(l, "没法判断的：开机必需", true, skips, -1);
+      group(l, "缺的：只少一部分功能", false, misses, Miss.PART);
+      group(l, "卡住的：只影响一部分功能", false, stuck, -1);
+      group(l, "把自测程序弄崩了的：只影响一部分功能", false, crashed, -1);
+      group(l, "没法判断的：只影响一部分功能", false, skips, -1);
+      group(l, "有意不做的，不算缺", false, misses, Miss.OFF);
       return l;
     }
 
-    private static void group(List<Group> to, String title, boolean fatal, List<Miss> from, Boolean wrong) {
-      Group g = new Group(title, fatal);
-      for (Miss m : from) if (m.fatal == fatal && (wrong == null || m.wrong() == wrong)) g.list.add(m);
+    /** cls 是 {@link Miss#cls}；-1 = 没判断出来的，只分是不是开机必需 */
+    private static void group(List<Group> to, String title, boolean fatal, List<Miss> from, int cls) {
+      Group g = new Group(title, fatal, cls == Miss.OFF);
+      for (Miss m : from) if (cls < 0 ? m.fatal == fatal : m.cls() == cls) g.list.add(m);
       if (!g.list.isEmpty()) to.add(g);
     }
 

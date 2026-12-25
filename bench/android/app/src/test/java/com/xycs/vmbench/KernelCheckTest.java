@@ -127,6 +127,100 @@ public class KernelCheckTest {
     assertEquals("有 2 项开机必需的没法判断（其中 1 项卡住了，1 项把自测程序弄崩了），不知道缺不缺", r.summary());
   }
 
+  /** 有意不做的：不算缺，不提一句「缺几项」，单独放在最后。这几行也是 kcheck-test.sh 里真程序打的 */
+  @Test public void leftOutOnPurposeIsNotMissing() {
+    String t = "KC begin api=0 rows=4\nKC trace 0\nKC run a.ok \nKC run e.miss \nKC miss part e.miss api=29-99 errno=1 | 戊\nKC run g.off \nKC miss off g.off api=31-99 errno=1 | 庚\n"
+        + "KC run h.off \nKC miss off h.off api=29-99 no x | 辛\nKC done api=0 ok=1 fatal=0 part=1 skip=0 stuck=0 crash=0 off=2 ms=9\n" + EXIT;
+    KernelCheck.Report r = ended(t);
+    assertTrue(r.complete());
+    assertFalse(r.bad());
+    assertEquals("[没发现缺开机必需的（只查清单里的，不保证一定能开机）, 另外缺 1 项，只少一部分功能（或者说不准）]", r.lines().toString());
+    assertEquals(2, r.groups().size());
+    KernelCheck.Group last = r.groups().get(1);
+    assertTrue(last.off && last.list.size() == 2 && !last.fatal && !r.groups().get(0).off);
+    assertTrue(r.full(), r.full().endsWith("有意不做的，不算缺\n  g.off（安卓 12 起）庚：errno=1\n  h.off（安卓 10 起）辛：no x\n"));
+    assertFalse(r.section(), r.section().contains("有意不做"));
+    // 只有它们：一项都不缺
+    r = ended(t.replace("KC miss part e.miss api=29-99 errno=1 | 戊\n", "").replace("ok=1 fatal=0 part=1", "ok=2 fatal=0 part=0"));
+    assertEquals("[没发现缺开机必需的（只查清单里的，不保证一定能开机）]", r.lines().toString());
+    // 丢了一行也要看得出来
+    assertFalse(ended(t.replace("KC miss off h.off api=29-99 no x | 辛\n", "")).complete());
+    // 卡住、崩溃的照样说没法判断
+    r = ended("KC begin api=0 rows=1\nKC run g.off \nKC crash off g.off api=29-99 signal 11 | 庚\nKC done api=0 ok=0 fatal=0 part=0 skip=0 stuck=0 crash=1 off=0 ms=9\n" + EXIT);
+    assertTrue(r.complete());
+    assertEquals("还有 1 项只影响一部分功能的没法判断", r.lines().get(1));
+  }
+
+  /** v141 的日志：没有 off= 和 KC trace，当时算「缺」的还是照当时的说 */
+  @Test public void aLogOfV141StillReads() {
+    KernelCheck.Report r = ended("KC begin api=0 rows=3\nKC run a.ok \nKC run fs.pstore \nKC miss part fs.pstore api=29-99 not registered | 上次崩溃的日志\n"
+        + "KC run bpf.fn.kp.ktime_get_ns \nKC skip part bpf.fn.kp.ktime_get_ns api=35-99 prog type itself missing | 统计用的 bpf 程序要它\n"
+        + "KC done api=0 ok=1 fatal=0 part=1 skip=1 stuck=0 crash=0 ms=9\n" + EXIT);
+    assertTrue(r.complete());
+    assertFalse(r.bad());
+    assertEquals("[没发现缺开机必需的（只查清单里的，不保证一定能开机）, 另外缺 1 项，只少一部分功能（或者说不准）, 还有 1 项只影响一部分功能的没法判断]", r.lines().toString());
+  }
+
+  /** 跟踪类的 bpf 只在测试里开着：要说清楚平时是关的，没真跑过就不能说能用，空的表没试好也不能说靠它 */
+  @Test public void tracingIsOnlyOnInTheTest() {
+    String map = "KC run bpf.gpu_mem_map \n", run = "KC run bpf.run.tracepoint \n", on = "KC begin api=0 rows=2\nKC trace 1\n" + map + run;
+    String done = "KC done api=0 ok=2 fatal=0 part=0 skip=0 stuck=0 crash=0 off=0 ms=9\n" + EXIT;
+    String off = "跟踪类的 bpf 程序和性能分析（perf_event_open，simpleperf 要它）只在这次测试里打开，平时开机默认关着";
+    String ran = "。跟踪程序真跑过了，能用", empty = "。安卓 16 QPR2 起要的 GPU 内存统计，平时靠一张空的表顶替";
+    KernelCheck.Report r = ended(on + done);
+    assertEquals("没发现缺开机必需的（只查清单里的，不保证一定能开机）", r.summary());
+    assertEquals(off + ran + empty, r.lines().get(1));
+    r = ended(on + "KC miss part bpf.run.tracepoint api=30-99 sched/sched_switch ran 0 times in 20 sleeps | x\n" + done.replace("ok=2 fatal=0 part=0", "ok=1 fatal=0 part=1"));
+    assertEquals(off + empty, r.lines().get(2));
+    // 开关关着，或者内核不认它：不提
+    assertEquals(1, ended(on.replace("KC trace 1", "KC trace 0") + done).lines().size());
+    // 内核停在它上面：两样都没试完，都不说
+    r = read(on + "Kernel panic - not syncing: z", KernelCheck.Report.ENDED, 134);
+    assertEquals("没测完：内核停了（panic），停在 bpf.run.tracepoint（第 2 项，共 2 项）", r.summary());
+    assertEquals(off, r.lines().get(2));
+    // 空表也补不成：安卓 16 QPR2 起开不了机，后面那句不能还说靠它
+    String none = "KC miss fatal bpf.gpu_mem_map api=36-99 /bpf/bpfmaps errno=2 | GPU 内存统计的表\n";
+    r = ended(on.replace(map, map + none) + done.replace("ok=2 fatal=0", "ok=1 fatal=1"));
+    assertTrue(r.complete());
+    assertEquals("[安卓 16、17 缺开机必需的内核能力，多半开不了机, " + off + ran + "。安卓 16 QPR2 起要靠一张空的表顶替，可这张表没补成]", r.lines().toString());
+    // 没判断出来的：不说靠它
+    r = ended(on.replace(map, map + none.replace("miss", "stuck")) + done.replace("ok=2", "ok=1").replace("stuck=0", "stuck=1"));
+    assertTrue(r.complete());
+    assertEquals(off + ran, r.lines().get(1));
+  }
+
+  /** 跟踪程序数得对、也摘下来了，可内核那时报了错或者警告：不能说能用 */
+  @Test public void tracingThatUpsetsTheKernelIsNotFine() {
+    String head = "KC begin api=0 rows=3\nKC trace 1\nKC run sys.x \n", mid = "KC run bpf.run.tracepoint \n", tail = "KC run bpf.run.raw_tracepoint \n";
+    String done = "KC done api=0 ok=3 fatal=0 part=0 skip=0 stuck=0 crash=0 off=0 ms=9\n", warn = "WARNING: CPU: 0 PID: 9 at kernel/x.c:1\n", bug = "BUG: scheduling while atomic: kcheck/9\n";
+    for (String t : new String[] {head + mid + warn + tail + done, head + mid + tail + bug + done, head + mid + tail + done + warn}) {
+      KernelCheck.Report r = ended(t + EXIT);
+      assertTrue(r.complete());
+      String l = r.lines().get(1);
+      assertTrue(l, l.contains("内核报了错或者警告，先别当成能用") && !l.contains("真跑过了"));
+    }
+    // 前面的警告说过太多，这一句没记进清单，也要算
+    StringBuilder b = new StringBuilder(head);
+    for (int i = 0; i < 9; i++) b.append(warn);
+    assertTrue(ended(b + mid + warn + tail + done + EXIT).lines().get(1).contains("先别当成能用"));
+    // 更早的警告和它无关；更早的错误（BUG）之后就不好说了，两边都不说
+    assertTrue(ended(head + warn + mid + tail + done + EXIT).lines().get(1).contains("真跑过了，能用"));
+    String l = ended(head + bug + mid + tail + done + EXIT).lines().get(1);
+    assertFalse(l, l.contains("能用"));
+  }
+
+  /** 能力有，内存里的内容却不对：不能混在「只少一部分功能」里 */
+  @Test public void wrongDataComesFirst() {
+    KernelCheck.Report r = ended(all("KC miss part sys.uffd_move api=36-99 DATA old place not empty, round 0 page 3 | ART 的 GC 搬内存页", PART));
+    assertTrue(r.complete() && r.bad());
+    assertEquals("内存里的内容不对（sys.uffd_move）：用到它的系统会把 App 的数据弄坏，请复制结果发给开发者", r.summary());
+    assertTrue(r.lines().toString(), r.lines().contains("另外缺 1 项，只少一部分功能（或者说不准）"));
+    assertTrue(r.section(), r.section().contains("内存里的内容不对\n  sys.uffd_move（安卓 16 起）"));
+    // 只是没有这个能力：和别的一样
+    r = ended(all("KC miss part sys.uffd_move api=36-99 UFFD_FEATURE_MOVE errno=22 | ART 的 GC 搬内存页"));
+    assertFalse(r.bad());
+  }
+
   @Test public void theCheckItselfCannotGoOn() {
     KernelCheck.Report r = ended(out(PART).replace("rows=2", "rows=9") + "KC stop sched.uclamp fork errno=11\nvinit: kcheck exit 1\nvinit: kcheck 完，关机");
     assertEquals("没测完：自测程序开不了子进程，后面的没试（sched.uclamp fork errno=11），停在 sched.uclamp（第 2 项，共 9 项）", r.summary());
@@ -161,6 +255,11 @@ public class KernelCheckTest {
     assertTrue(k.keep("[    3.0] BUG: Bad page state\r"));
     assertFalse("刷屏的可能就是它，只留第一句", k.keep("[    3.0] BUG: Bad page state\r"));
     assertTrue(k.keep("KC run c.d "));
+    // 跟踪程序真跑时的警告决定能不能说能用：也留第一句
+    assertTrue(k.keep("KC run bpf.run.tracepoint "));
+    assertTrue(k.keep("[    3.0] WARNING: CPU: 0 PID: 9 at kernel/x.c:1\r"));
+    assertFalse(k.keep("[    3.0] WARNING: CPU: 0 PID: 9 at kernel/x.c:1\r"));
+    assertFalse(k.keep("random: x"));
   }
 
   @Test public void aCrashNamesTheProbe() {
@@ -244,7 +343,7 @@ public class KernelCheckTest {
 
     @Override public Process start(CohostCheck.Step s) throws IOException {
       if (sh == null) throw new IOException("exec 被拒绝");
-      assertEquals("[vm.kcheck=only]", s.args.toString());
+      assertEquals("[vm.kcheck=only, um_bpf_trace=1]", s.args.toString());
       return p = new ProcessBuilder("sh", "-c", sh).redirectErrorStream(true).start();
     }
     @Override public void kill(Process p, boolean hard) {

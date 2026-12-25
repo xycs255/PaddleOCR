@@ -1,0 +1,158 @@
+Subject: [PATCH] um: give the guest a dma-buf system heap when the GPU is not passed through
+
+Since Android 12 the software codecs take their buffers from
+/dev/dma_heap/system. The kernel's own heap could not be built, because the GPU
+passthrough makes a device of the same name out of the host's heap, so without
+kgslpt=1 there was no such device and the codecs got no buffers (Android 14:
+"SoundPool: unable to load sound").
+
+Build both and let the boot decide. The passthrough has the device when it is
+really there, that is, when it has its window of addresses: kgslpt=1 that was
+refused leaves the device to the guest's heap. The window is known from an
+early_param(), long before dma_heap_init(). With the passthrough on, the
+kernel's own heaps do not even make their class and device numbers, so
+everything is as before.
+
+um_dmaheap=0 on the kernel command line: no heap of the guest's own.
+
+dma_heap_add() without a class (class_create() failed) went on to
+device_create() with a bad pointer; it returns -ENODEV now.
+
+diff --git a/arch/um/drivers/Kconfig b/arch/um/drivers/Kconfig
+index 68352288d..96b911846 100644
+--- a/arch/um/drivers/Kconfig
++++ b/arch/um/drivers/Kconfig
+@@ -187,12 +187,12 @@ config UML_VMSND
+ config UML_KGSLPT
+ 	bool "GPU (kgsl) passthrough to the host, co-hosted mode only"
+ 	depends on 64BIT
+-	depends on !DMABUF_HEAPS	# /dev/dma_heap/system is the host's
+ 	select SYNC_FILE
+ 	help
+ 	  /dev/kgsl-3d0 forwarded to the host's /dev/kgsl-3d0 for co-hosted
+ 	  guest processes (android/docs/gpu-passthrough.md, gpu-turnip.md),
+-	  /dev/dma_heap/system likewise, and /dev/vmbuf (boot parameter
++	  /dev/dma_heap/system likewise (then the kernel's own DMABUF_HEAPS
++	  register nothing), and /dev/vmbuf (boot parameter
+ 	  vmbuf=<unix socket path>), which gives a frame buffer of the host
+ 	  renderer as a dma-buf. Off at run time unless the kernel command
+ 	  line has kgslpt=1: without it there are no such devices, and no
+diff --git a/arch/um/drivers/dmaheap_kern.c b/arch/um/drivers/dmaheap_kern.c
+index 1e03286d2..9393ce45f 100644
+--- a/arch/um/drivers/dmaheap_kern.c
++++ b/arch/um/drivers/dmaheap_kern.c
+@@ -7,7 +7,8 @@
+  *
+  * Only with kgslpt=1, and counted there (kgslpt_mem_mb=). The kernel's own
+  * dma-heaps (CONFIG_DMABUF_HEAPS) make buffers the host knows nothing of, so
+- * they are not built; the device is the same for the guest, class and all:
++ * they stay away then, device class included: dma_heap_wanted() in
++ * kernel/hostdev.c. The device is the same for the guest, class and all:
+  * Android's ueventd makes the node by that.
+  */
+ #include <linux/atomic.h>
+diff --git a/arch/um/kernel/hostdev.c b/arch/um/kernel/hostdev.c
+index 2f415b5d6..da0ce1425 100644
+--- a/arch/um/kernel/hostdev.c
++++ b/arch/um/kernel/hostdev.c
+@@ -44,6 +44,7 @@
+  */
+ #include <linux/atomic.h>
+ #include <linux/bug.h>
++#include <linux/dma-heap.h>
+ #include <linux/errno.h>
+ #include <linux/init.h>
+ #include <linux/irqflags.h>
+@@ -51,6 +52,7 @@
+ #include <linux/mm.h>
+ #include <linux/mm_types.h>
+ #include <linux/mman.h>
++#include <linux/moduleparam.h>
+ #include <linux/printk.h>
+ #include <linux/sched.h>
+ #include <linux/sched/mm.h>
+@@ -180,6 +182,32 @@ unsigned long um_hostdev_get_unmapped_area(struct file *file, unsigned long addr
+ }
+ #endif
+ 
++#ifdef CONFIG_DMABUF_HEAPS
++/*
++ * /dev/dma_heap/system is one device with two makers. With GPU passthrough it
++ * must be the host's memory (drivers/dmaheap_kern.c), or the GPU cannot use
++ * it; without, the guest's own (drivers/dma-buf/heaps/system_heap.c), which
++ * the software codecs of Android 12 and later need. The passthrough is what
++ * has a window, not who asked for it: kgslpt=1 that was refused above leaves
++ * the guest's. Whichever it is, it is the only one that makes the class.
++ *
++ * um_dmaheap=0 on the kernel command line: no heap of the guest's own, as
++ * before there was one.
++ */
++static bool um_dmaheap = true;
++core_param(um_dmaheap, um_dmaheap, bool, 0444);
++
++/* from a subsys_initcall(): the whole command line has been read */
++bool __init dma_heap_wanted(void)
++{
++	if (um_devwin_end)
++		return false;
++	if (!um_dmaheap)
++		pr_info("dma_heap: um_dmaheap=0: no /dev/dma_heap/system\n");
++	return um_dmaheap;
++}
++#endif
++
+ bool um_hostdev_ready(void)
+ {
+ 	return um_devwin_end && os_cohost_is_borrower() && current->mm &&
+diff --git a/drivers/dma-buf/dma-heap.c b/drivers/dma-buf/dma-heap.c
+index a76bf3f8b..2cbba555c 100644
+--- a/drivers/dma-buf/dma-heap.c
++++ b/drivers/dma-buf/dma-heap.c
+@@ -235,6 +235,10 @@ struct dma_heap *dma_heap_add(const struct dma_heap_export_info *exp_info)
+ 	unsigned int minor;
+ 	int ret;
+ 
++	/* no class, no heaps: dma_heap_init() did not want any, or failed */
++	if (IS_ERR_OR_NULL(dma_heap_class))
++		return ERR_PTR(-ENODEV);
++
+ 	if (!exp_info->name || !strcmp(exp_info->name, "")) {
+ 		pr_err("dma_heap: Cannot add heap without a name\n");
+ 		return ERR_PTR(-EINVAL);
+@@ -319,10 +323,18 @@ static char *dma_heap_devnode(const struct device *dev, umode_t *mode)
+ 	return kasprintf(GFP_KERNEL, "dma_heap/%s", dev_name(dev));
+ }
+ 
+-static int dma_heap_init(void)
++bool __init __weak dma_heap_wanted(void)
++{
++	return true;
++}
++
++static int __init dma_heap_init(void)
+ {
+ 	int ret;
+ 
++	if (!dma_heap_wanted())
++		return 0;
++
+ 	ret = alloc_chrdev_region(&dma_heap_devt, 0, NUM_HEAP_MINORS, DEVNAME);
+ 	if (ret)
+ 		return ret;
+diff --git a/include/linux/dma-heap.h b/include/linux/dma-heap.h
+index 648328a64..cb739d879 100644
+--- a/include/linux/dma-heap.h
++++ b/include/linux/dma-heap.h
+@@ -46,6 +46,12 @@ const char *dma_heap_get_name(struct dma_heap *heap);
+ 
+ struct dma_heap *dma_heap_add(const struct dma_heap_export_info *exp_info);
+ 
++/*
++ * May the kernel have dma-heaps on this boot? Weak: true, unless the
++ * architecture says otherwise. If not, there is not even the device class.
++ */
++bool dma_heap_wanted(void);
++
+ extern bool mem_accounting;
+ 
+ #endif /* _DMA_HEAPS_H */

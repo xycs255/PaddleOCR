@@ -23,6 +23,7 @@
 // GPU 直通（docs/gpu-turnip.md）：vm.gpu=turnip 时把 App 拼在 initramfs 里的 Turnip 驱动盖到 vulkan.ranchu.so 上，不通就打
 // 「VMGPU FAIL <原因>」然后关机，见 gpu_turnip_check()；vm.gpu.selftest=1|only 时跑 GPU 自检（only 跑完关机），见 gpu_selftest()。
 // 内核能力：vm.kcheck=only 时只跑 /kcheck 就关机，见 kernel_check()。
+// 补空的 BPF 表：安卓 15 起，bpfloader 后面接着跑 /bpf/bpfmaps，见 bpf_maps_rc()。
 // 屏幕刷新率（docs/refresh-rate.md）：vm.fps.modes=1 时给 vendor 的 hwc3 换上改了六条指令的副本；GPU 直通时也要改它（等栅栏），见 hwc_patch()。
 //
 // 编译：静态链接（它运行在虚拟机里，用什么 C 库都行）。
@@ -70,6 +71,9 @@
 #ifndef KCHECK      // 内核能力自测程序
 #define KCHECK "/kcheck"
 #endif
+#ifndef BPF_DIR     // 里面只有 bpfmaps
+#define BPF_DIR "/bpf"
+#endif
 #define UBD_MAJOR 98
 
 static void say(const char *fmt, ...) {
@@ -104,13 +108,15 @@ static void die(const char *fmt, ...) {
 // 所有「旧版才做」的事都要先看它，这样 14 起走的路和以前完全一样。
 static int old_api;
 
-// 从 build.prop 文本里取 ro.vendor.build.version.sdk，没有返回 0
-static int prop_sdk(const char *text) {
-    static const char KEY[] = "ro.vendor.build.version.sdk=";
-    for (const char *p = text; (p = strstr(p, KEY)); p += sizeof KEY - 1)
-        if (p == text || p[-1] == '\n') return atoi(p + sizeof KEY - 1);
+// 从 build.prop 文本里取一个整数，没有返回 0
+static int prop_int(const char *text, const char *key) {
+    size_t n = strlen(key);
+    for (const char *p = text; (p = strstr(p, key)); p += n)
+        if ((p == text || p[-1] == '\n') && p[n] == '=') return atoi(p + n + 1);
     return 0;
 }
+
+static int prop_sdk(const char *text) { return prop_int(text, "ro.vendor.build.version.sdk"); }
 
 static int old_api_of(int sdk) { return sdk >= 29 && sdk <= 33 ? sdk : 0; }
 
@@ -236,6 +242,19 @@ static size_t old_props(char *out, size_t sz, size_t used) {
     return used;
 }
 
+// 软件编解码器的输入输出缓冲：安卓 11 找 /dev/ion，12 起找 /dev/dma_heap/system，内核没有 ion，dma_heap 从补丁 0124 起才有
+// （um_dmaheap=0 时没有）。没有时一分配就是 NO_MEMORY：系统提示音、音频和视频都放不出来。让它改用另一条路，跟 gralloc 要一块普通内存（BLOB）。
+// 值是 1<<18（BUFFERQUEUE，本来就开着）加 1<<19（BLOB），不带 1<<16（ION / dma_heap）。安卓 10 的库里没有 BLOB 这条路。
+// 排在 vm.prop 前面，同名的以 vm.prop 给的为准
+#ifndef DMA_HEAP
+#define DMA_HEAP "/dev/dma_heap/system"
+#endif
+static size_t old_codec(char *out, size_t sz, size_t used) {
+    if (old_api < 30 || (old_api > 30 && access(DMA_HEAP, F_OK) == 0)) return used;
+    int w = snprintf(out + used, sz - used, "debug.stagefright.c2-poolmask=%d\n", 1 << 18 | 1 << 19);
+    return w > 0 && (size_t)w < sz - used ? used + w : used;
+}
+
 // 内核命令行里的 vm.prop.<名字>=<值>：追加到 vendor 的 build.prop（拷到 tmpfs 再绑定，镜像不改）。
 // 用来按运行环境调参数，例如云端软件模拟太慢时放宽 apexd 等 dm 设备的超时。
 static void prop_overrides(void) {
@@ -257,6 +276,7 @@ static void prop_overrides(void) {
     char extra[2048];
     size_t used = strlen(DEFAULTS);
     memcpy(extra, DEFAULTS, used + 1);
+    used = old_codec(extra, sizeof extra, used);
     for (char *p = strtok(cmd, " \n"); p; p = strtok(NULL, " \n")) {
         if (strncmp(p, "vm.prop.", 8) || !strchr(p, '=')) continue;
         int w = snprintf(extra + used, sizeof extra - used, "%s\n", p + 8);
@@ -1190,6 +1210,61 @@ static void bpf_skip_rc(void) {
     else say("bpf：vm.bpf_skip=1，但三个 rc 里都没找到「exec_start bpfloader」，没有跳过（init 的写法变了，看上面的日志）");
 }
 
+// 找整行的命令 cmd（注释里提到的不算），返回它所在那段「on …」的触发条件（长度写到 len），没有返回 NULL
+static const char *rc_trigger(const char *text, const char *cmd, size_t *len) {
+    const char *on = NULL;
+    size_t on_len = 0, n = strlen(cmd);
+    for (const char *p = text; p && *p;) {
+        size_t l = strcspn(p, "\r\n"), in = strspn(p, " \t");
+        if (in < l) {
+            const char *q = p + in;
+            size_t m = l - in;
+            while (m && (q[m - 1] == ' ' || q[m - 1] == '\t')) m--;
+            if (m > 3 && !strncmp(q, "on", 2) && (q[2] == ' ' || q[2] == '\t')) { on = q; on_len = m; }
+            else if ((m > 8 && !strncmp(q, "service ", 8)) || (m > 7 && !strncmp(q, "import ", 7))) on = NULL;
+            else if (on && m == n && !strncmp(q, cmd, n)) { *len = on_len; return on; }
+        }
+        p += l;
+        p += strspn(p, "\r\n");
+    }
+    return NULL;
+}
+
+// 安卓 15 起：bpfloader 后面接着跑 bpfmaps，把缺了会让 system_server（libmeminfo）、gpuservice 崩溃的表补成空的，见 bpfmaps.c。
+// 做法：在写着 exec_start bpfloader 的那个 rc 末尾再加一段同样触发条件的动作。同一个触发条件的动作按读到的先后跑，
+// exec_start 和 exec 都要等程序结束才往下走，所以它一定在 bpfloader 之后、zygote-start（late-init 里排在后面）之前。
+// 程序放 /postinstall：真手机装系统更新时才用的空目录，虚拟机里用不到。不能放 /debug_ramdisk：那里不许执行，第二阶段还会卸掉。
+// 14 的读者没有这张表只当 0，不加。补不了只说一声，照常开机。要在 bpf_skip_rc 之前（它会把 exec_start 那行换掉）。
+static void bpf_maps_rc(void) {
+    static const char *const F[][2] = {
+        {"/system/etc/init/netbpfload.rc", "maps-netbpfload.rc"},
+        {"/system/etc/init/hw/init.rc", "maps-init.rc"},
+        {"/system/etc/init/bpfloader.rc", "maps-bpfloader.rc"},
+    };
+    static char buf[256 * 1024];
+    int sdk = slurp(NEWROOT "/system/build.prop", buf, sizeof buf) > 0 ? prop_int(buf, "ro.build.version.sdk") : 0;
+    if (sdk < 35) return;
+    for (size_t i = 0; i < sizeof F / sizeof *F; i++) {
+        char src[128], add[384];
+        size_t len = 0;
+        snprintf(src, sizeof src, NEWROOT "%s", F[i][0]);
+        if (slurp(src, buf, sizeof buf) <= 0) continue;
+        const char *on = rc_trigger(buf, "exec_start bpfloader", &len);
+        if (!on) continue;
+        // 写明域：这个文件没有自己的标签，init 遇到算不出域的程序会拒绝执行
+        int n = snprintf(add, sizeof add, "%.*s\n    exec u:r:bpfloader:s0 root root -- /postinstall/bpfmaps %d\n", (int)len, on, sdk);
+        if (n >= (int)sizeof add) break;
+        if (access(BPF_DIR "/bpfmaps", X_OK) < 0 || mount(BPF_DIR, NEWROOT "/postinstall", NULL, MS_BIND, NULL) < 0) {
+            say("bpf 空表：放不了程序（errno %d），没加", errno);
+            return;
+        }
+        append_file(F[i][0], F[i][1], add, n);
+        say("bpf 空表：%s 里接在 bpfloader 后面跑", F[i][0]);
+        return;
+    }
+    say("bpf 空表：没找到 bpfloader 在哪里起，没加");
+}
+
 // 我们的 fstab：只有 /data（不加密）；system 等已经由 vinit 挂好。
 // formattable：userdata 是全零的空文件时（手机上 App 没法 mkfs），由安卓自己的 fs_mgr 调 /system/bin/mke2fs 格式化
 // ---- 改 vendor 的 hwc3：屏幕刷新率（docs/refresh-rate.md）、GPU 直通的栅栏（docs/gpu-turnip.md） ----
@@ -1539,6 +1614,7 @@ static void setup_root(int turnip) {
     replace_in_rc(init_rc(), "init.rc", "setprop sys.use_memfd false",
                   "setprop sys.use_memfd true");
     if (late_policy) allow_extractor_memfd();
+    if (!old_api) bpf_maps_rc();
     // GSI 应急（默认关）：vm.bpf_skip=1 时不跑 bpfloader，见 bpf_skip_on 上面的说明
     bpf_skip_rc();
     // 控制台 shell（App 里的输入框、自动诊断都靠它）：init.rc 只在 ro.debuggable=1 时启动。
@@ -1585,6 +1661,22 @@ static void setup_root(int turnip) {
         cover_camera();
         libui_patch();
     }
+}
+
+// 新 /dev 里谁都要用的字符设备。内核给 1 号进程的 umask 是 022，不清掉的话 /dev/null、/dev/urandom、/dev/ptmx 会变成 0644：
+// 安卓 14 的 ueventd 会补回 0666，10–13 的见到已有节点只改属主和标签，普通进程就写不了 /dev/null，shell 里带 >/dev/null 的
+// 命令全部失败。AOSP 的第一阶段也是先清掉，第二阶段接着用。
+static void char_nodes(void) {
+    umask(0);
+    node(NEWROOT "/dev/kmsg", S_IFCHR | 0600, 1, 11);
+    node(NEWROOT "/dev/random", S_IFCHR | 0666, 1, 8);
+    node(NEWROOT "/dev/urandom", S_IFCHR | 0666, 1, 9);
+    node(NEWROOT "/dev/ptmx", S_IFCHR | 0666, 5, 2);
+    node(NEWROOT "/dev/null", S_IFCHR | 0666, 1, 3);
+    // goldfish-logcat 服务把 logcat 写到 /dev/hvc1（官方模拟器的第二个控制台）。我们没有这个口，
+    // 服务每 5 秒退出重启一次、每次还连带跑一遍 flags_health_check。给它一个空设备（等于 /dev/null），
+    // 配合命令行 androidboot.logcat=*:S（什么都不输出）让它安静地常驻。
+    node(NEWROOT "/dev/hvc1", S_IFCHR | 0666, 1, 3);
 }
 
 int main(int argc, char **argv) {
@@ -1643,15 +1735,7 @@ int main(int argc, char **argv) {
     mkdir(NEWROOT "/dev/socket", 0755);
     mkdir(NEWROOT "/dev/dm-user", 0755);
     must_mount("devpts", NEWROOT "/dev/pts", "devpts", 0, NULL);
-    node(NEWROOT "/dev/kmsg", S_IFCHR | 0600, 1, 11);
-    node(NEWROOT "/dev/random", S_IFCHR | 0666, 1, 8);
-    node(NEWROOT "/dev/urandom", S_IFCHR | 0666, 1, 9);
-    node(NEWROOT "/dev/ptmx", S_IFCHR | 0666, 5, 2);
-    node(NEWROOT "/dev/null", S_IFCHR | 0666, 1, 3);
-    // goldfish-logcat 服务把 logcat 写到 /dev/hvc1（官方模拟器的第二个控制台）。我们没有这个口，
-    // 服务每 5 秒退出重启一次、每次还连带跑一遍 flags_health_check。给它一个空设备（等于 /dev/null），
-    // 配合命令行 androidboot.logcat=*:S（什么都不输出）让它安静地常驻。
-    node(NEWROOT "/dev/hvc1", S_IFCHR | 0666, 1, 3);
+    char_nodes();
     // apexd 一启动就要 loop-control 和 device-mapper，它只等 20 秒。慢机器上 ueventd 冷启动要更久
     // （云端模拟机实测 47 秒），APEX 挂不上 zygote 就起不来。先建好，ueventd 之后会再改权限和标签。
     node(NEWROOT "/dev/loop-control", S_IFCHR | 0660, 10, 237);

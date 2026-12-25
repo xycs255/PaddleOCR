@@ -58,13 +58,14 @@ fun DetailFailed(c: VmConfig) {
     item("advice") { FailedAdvice(c) }
     val h = hist
     if (!h.isNullOrEmpty()) {
+      val first = engine.recovery(c)?.log
       item("hist-h") { DetailLabel("失败记录", "共 ${h.size} 次") }
       item("hist") {
         ListGroup(radius = Dim.R24) {
           h.forEachIndexed { i, f ->
             val sp = sizeParts(f.bytes)
             ListRow(
-              title = fmtDateTime(f.atMs), sub = if (f.stage >= STEP_SHORT.size - 1) "开完机之后意外停止"
+              title = fmtDateTime(f.atMs), sub = (if (f.file.name == first) "第一次没开成的，发日志时带上它 · " else "") + if (f.stage >= STEP_SHORT.size - 1) "开完机之后意外停止"
                 else "停在第 ${f.stage + 1} 步 · ${STEP_SHORT[f.stage.coerceIn(0, STEP_SHORT.size - 1)]}",
               value = sp.first + " " + sp.second, chevron = true, divider = i < h.size - 1, minHeight = 58.dp,
               onClick = { AppState.go(Route.LogFile(c.id, f.file.path)) },

@@ -6,7 +6,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -70,15 +73,23 @@ private fun KernelResult(c: VmConfig) {
     if (rep.old) T(CohostCheck.OLD, 12, p.warn, modifier = Modifier.padding(top = 4.dp))
     if (rep.kernel.isNotEmpty()) T(rep.kernel.joinToString("\n"), 11, p.text3, mono = true, lineHeight = 15, modifier = Modifier.padding(top = 6.dp))
   }
-  for (g in rep.groups()) KernelMisses(g.title, g.list)
+  for (g in rep.groups()) {
+    if (!g.off) {
+      KernelMisses(g.title, g.list)
+      continue
+    }
+    // 有意不做的：平时收着，免得看成缺了一堆
+    var open by remember(rep) { mutableStateOf(false) }
+    KernelMisses("${g.title}（${g.list.size} 项）", if (open) g.list else emptyList()) { LinkButton(if (open) "收起" else "展开", { open = !open }, size = 13) }
+  }
   LinkButton("看完整日志", { AppState.go(Route.LogFile(c.id, VmEngine.kernelCheckLog(c).path)) }, modifier = Modifier.padding(horizontal = Dim.Gutter, vertical = 6.dp), size = 13)
 }
 
 @Composable
-private fun KernelMisses(title: String, l: List<KernelCheck.Miss>) {
+private fun KernelMisses(title: String, l: List<KernelCheck.Miss>, trailing: (@Composable () -> Unit)? = null) {
   val p = LocalPal.current
-  SectionLabel(title)
-  AppCard(radius = Dim.R24, padding = PaddingValues(horizontal = 18.dp, vertical = 8.dp)) {
+  SectionLabel(title, trailing = trailing)
+  if (l.isNotEmpty()) AppCard(radius = Dim.R24, padding = PaddingValues(horizontal = 18.dp, vertical = 8.dp)) {
     for (m in l) Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
       T(m.what, 14, p.text, lineHeight = 20)
       T("${m.range()} · ${m.id}：${m.err}", 12, p.text2, lineHeight = 18)

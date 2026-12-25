@@ -194,6 +194,15 @@ public class TombstonesTest {
     assertEquals("app3", f.crashes.get(3).process);
     assertTrue(f.details(5000), f.details(5000).endsWith("（还有 2 个略）\n"));
     assertTrue(f.brief(), f.brief().contains("app4") && f.brief().endsWith("……"));
+    // 更早的几个只用来数，不显示、不存盘
+    for (int i = 10; i <= 20; i++) put("tombstone_" + i, text("app" + i, "main", "21:00:00", 3, "f" + i), "" + (now() + i));
+    f = look();
+    assertEquals("17 4 8", f.count + " " + f.crashes.size() + " " + f.older.size());
+    assertEquals("app20 app16 app6", f.crashes.get(0).process + " " + f.older.get(0).process + " " + f.older.get(7).process);
+    assertTrue(f.details(5000), f.details(5000).endsWith("（还有 13 个略）\n") && !f.details(5000).contains("app16"));
+    File file = new File(k.base, "c.txt");
+    new Tombstones.Record(1, "x\n", f, null).save(file);
+    assertEquals(f.details(5000), Tombstones.Record.load(file).found.details(5000));
   }
 
   @Test public void staysInsideTheBudgetAndRepeatsNoStack() throws Exception {
@@ -244,5 +253,37 @@ public class TombstonesTest {
     assertFalse(Tombstones.sign("init: Service 'x' (pid 512) received signal 9"));
     assertFalse(Tombstones.sign("init: Service 'x' (pid 512) received signal 15"));
     assertFalse(Tombstones.sign("init: Parsing file /system/etc/init/tombstoned.rc..."));
+  }
+
+  /** 安卓 17 在 pid 后面多写一个 ppid：以前认不出，摘要里进程名全是「?」 */
+  @Test public void android17HasAParentPid() throws Exception {
+    put("tombstone_00", text("system_server", "main", "21:02:58", 3, "f").replace("pid: 805, tid: 1201", "pid: 805, ppid: 522, tid: 1201"), "" + (now() + 5));
+    Tombstones.Crash c = look().crashes.get(0);
+    assertEquals("system_server|main|805|1201", c.process + "|" + c.thread + "|" + c.pid + "|" + c.tid);
+    assertTrue(Tombstones.sign("init: Service 'surfaceflinger' (pid 9) received SIGABRT"));
+    assertTrue(Tombstones.sign("init: Service 'surfaceflinger' (pid 9) received signal 11"));
+    assertFalse(Tombstones.sign("init: Service 'netd' (pid 9) received SIGKILL") || Tombstones.sign("init: Service 'vendor.dlkm_loader' (pid 9) received SIGABRT"));
+  }
+
+  /** system_server 的 Java 异常只在 crash 缓冲里；应用自己的异常不带出来 */
+  @Test public void javaExceptionsOfTheSystem() throws Exception {
+    String one = "*** FATAL EXCEPTION IN SYSTEM PROCESS: main\njava.lang.RuntimeException: Failed to boot service for SECRET1@example.com\n\tat com.android.server.A.b(A.java:1)\n"
+        + "Caused by: java.lang.IllegalStateException: no map\n\tat com.android.server.C.d(C.java:2)\n\tat com.android.server.A.b(A.java:3)\n\t... 5 more\n";
+    k.put("crash", one + "FATAL EXCEPTION: main\nProcess: com.example.app, PID: 77\njava.lang.IllegalArgumentException: SECRET\n\tat com.example.app.SECRET.x(X.java:1)\n" + one);
+    k.fake("logcat", "[ \"$*\" = '-d -b crash -v raw' ] && cat " + k.base + "/crash");
+    GuestShell.Res r = k.sh().run(Tombstones.script(), 20_000);
+    assertFalse(r.outText(), r.outText().contains("com.example.app"));
+    Tombstones.Found f = Tombstones.parse(r.outText());
+    assertEquals(0, f.count);
+    assertEquals(2, f.javas.size());
+    String want = "system_server 的 Java 异常 2 次，最近一次（线程 main）：\njava.lang.RuntimeException: Failed to boot service for <EMAIL>\nCaused by: java.lang.IllegalStateException: no map\n"
+        + "  at com.android.server.C.d(C.java:2)\n  at com.android.server.A.b(A.java:3)\n";
+    assertEquals(want, f.details(3000));
+    File file = new File(k.base, "j.txt");
+    new Tombstones.Record(1, "x\n", f, null).save(file);
+    Tombstones.Record again = Tombstones.Record.load(file);
+    assertEquals("存了再读不变", want, again.found.details(3000));
+    assertTrue(again.section(3000, true), again.section(3000, true).contains(want));
+    assertTrue(again.next("").before, again.next("").before.startsWith("重启前的一次开机没有原生进程崩溃（"));
   }
 }

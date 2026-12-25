@@ -1,4 +1,5 @@
 // kcheck 的检查表。依据写在每组前面，说明里写「推断」的是照代码推的，没有镜像或日志的证据。版本范围是 API 级别（29 = 安卓 10）。
+// 版本后面那个数：1 = 开机必需，0 = 只少一部分功能，2 = 有意不做（说明里写为什么，不算缺）。还会做的写「以后做」，留在 0。
 static const struct check CHECKS[] = {
     // init 写不成就 LOG(FATAL) 重启：29–33、34、36、37 的 init 里都有前两句话（compat 那个 34 起没有 32 位就不碰），
     // 后两个 34 还有、36 起没有了（补丁 0002、0120）。值照 init 的写法，从大往小试
@@ -19,17 +20,17 @@ static const struct check CHECKS[] = {
     {"fs.selinuxfs", ANY, 1, t_mount, S("selinuxfs"), "SELinux"},
     {"fs.fuse", ANY, 0, t_fs, S("fuse"), "内部存储"},
     {"fs.tracefs", ANY, 0, t_fs, S("tracefs"), "跟踪"},
-    {"fs.configfs", ANY, 0, t_fs, S("configfs"), "USB"},
-    {"fs.pstore", ANY, 0, t_fs, S("pstore"), "上次崩溃的日志"},
+    {"fs.configfs", ANY, 0, t_fs, S("configfs"), "init 要挂 /config（只有挂载点，没有 USB）"},
+    {"fs.pstore", ANY, 2, t_fs, S("pstore"), "留上次崩溃日志的地方：虚拟机里没有存它的硬件，App 自己留着日志"},
     {"fs.overlay", ANY, 0, t_fs, S("overlay"), "adb remount"},
-    {"fs.incremental", 30, 99, 0, t_fs, S("incremental-fs"), "边下边装"},
-    {"fs.sdcardfs", 29, 29, 0, t_fs, S("sdcardfs"), "安卓 10 的内部存储（vinit 用 sdcard-fuse 顶替）"},
+    {"fs.incremental", 30, 99, 2, t_fs, S("incremental-fs"), "边下边装：没有它，安装就走普通的方式"},
+    {"fs.sdcardfs", 29, 29, 2, t_fs, S("sdcardfs"), "安卓 10 的内部存储：已经用自己的 FUSE 程序顶替"},
     {"dev.loop", ANY, 1, t_loop, 0, "apexd 挂 APEX"},
     {"dm.verity", ANY, 1, t_dm, S("verity"), "apexd 挂解压出来的 APEX"},
     {"dm.linear", ANY, 0, t_dm, S("linear"), "动态分区"},
     {"dm.crypt", ANY, 0, t_dm, S("crypt"), "外置存储加密"},
-    {"dm.default-key", 30, 99, 0, t_dm, S("default-key"), "元数据加密（我们的 fstab 不用）"},
-    {"dev.ashmem", 29, 29, 0, t_file, S("/dev/ashmem"), "安卓 10 的共享内存（sys.use_memfd 顶替）"},
+    {"dm.default-key", 30, 99, 2, t_dm, S("default-key"), "元数据加密：虚拟机的数据分区不加密，用不到；打开了以前的数据就读不出来"},
+    {"dev.ashmem", 29, 29, 2, t_file, S("/dev/ashmem"), "安卓 10 的共享内存：已经改用 memfd"},
     {"dev.uinput", ANY, 0, t_file, S("/dev/uinput"), "虚拟输入设备"},
     // 进程分组和内存压力：cgroups.json、lmkd
     {"cgroup.cpu", ANY, 1, t_cgroup, S("cpu"), "zygote 给 App 分调度组，分不了 App 起不来（推断）"},
@@ -38,7 +39,7 @@ static const struct check CHECKS[] = {
     {"cgroup.freezer", ANY, 0, t_cgroup, S("freezer"), "冻结后台 App"},
     {"cgroup.blkio", ANY, 0, t_cgroup, S("blkio"), "磁盘限速"},
     {"psi.memory", ANY, 1, t_psi, 0, "lmkd 靠它看内存压力，没有会反复退出（推断）"},
-    {"sched.uclamp", 31, 99, 0, t_uclamp, 0, "按任务调频提示"},
+    {"sched.uclamp", 31, 99, 2, t_uclamp, 0, "按任务提高 CPU 频率：虚拟机管不了手机的频率"},
     // 命名空间、系统调用：zygote、ART、bionic
     {"ns.mnt", ANY, 1, t_ns, CLONE_NEWNS, "zygote 给每个 App 分"},
     {"ns.net", ANY, 0, t_ns, CLONE_NEWNET, "隔离进程"},
@@ -48,7 +49,7 @@ static const struct check CHECKS[] = {
     {"sys.memfd", ANY, 1, t_memfd, 0, "共享内存"},
     {"sys.memfd_ashmem_size", 36, 99, 1, t_ashmem_size, 0, "libcutils 认不出 memfd，system_server 起不来，补丁 0121"},
     {"sys.userfaultfd", 33, 99, 0, t_uffd, UFFD_FEATURE_MISSING_SHMEM, "ART 的并发 GC"},
-    {"sys.uffd_minor_shmem", 33, 34, 0, t_uffd, UFFD_FEATURE_MINOR_SHMEM, "ART 的并发 GC（可以没有）"},
+    {"sys.uffd_minor_shmem", 33, 34, 2, t_uffd, UFFD_FEATURE_MINOR_SHMEM, "ART 回收内存的另一种做法：没有它，ART 用现在这种，好用"},
     {"sys.uffd_sigbus", 35, 99, 0, t_uffd, UFFD_FEATURE_SIGBUS, "ART 的并发 GC，没有就用旧的 GC"},
     // 内核说没有时上一项报、这一项算好的；说有却不好使，ART 照用，一回收内存就崩
     {"sys.uffd_sigbus_works", 35, 99, 1, t_uffd_sigbus, 0, "ART 的并发 GC：内核说有却不好使（推断）"},
@@ -61,9 +62,8 @@ static const struct check CHECKS[] = {
     {"sys.process_madvise", 31, 99, 0, t_sys, 440, "后台压缩"},
     {"sys.close_range", 34, 99, 0, t_sys, 436, "bionic"},
     {"sys.openat2", 31, 99, 0, t_sys, 437, "bionic"},
-    {"sys.rseq", 35, 99, 0, t_sys, 293, "bionic（可以没有）"},
+    {"sys.rseq", 35, 99, 2, t_sys, 293, "bionic 能用就用的加速：安卓的官方内核也没开"},
     {"sys.keyctl", ANY, 1, t_sys, __NR_keyctl, "vold 的密钥"},
-    {"sys.perf_event", 34, 99, 0, t_perf, 0, "simpleperf、按 uid 统计（bpf 的 tracepoint 也要它）"},
     {"sys.boottime_alarm", ANY, 0, t_alarm, 9, "闹钟服务，没有就用普通定时器"},
     // bpf 的 map：从 29–37 各镜像的 *.o 里数出来的（tools/need-scan.py）
     {"bpf.map.hash", ANY, 1, t_map, BPF_MAP_TYPE_HASH, "netd"},
@@ -76,18 +76,14 @@ static const struct check CHECKS[] = {
     {"bpf.map.devmap_hash", 31, 99, 0, t_map, BPF_MAP_TYPE_DEVMAP_HASH, "网络共享"},
     {"bpf.map.ringbuf", 34, 99, 1, t_map, BPF_MAP_TYPE_RINGBUF, "netd"},
     {"bpf.map.perf_event_array", ANY, 0, t_map, BPF_MAP_TYPE_PERF_EVENT_ARRAY, "跟踪"},
-    // bpf 程序类型：同上；挂到 cgroup 上的顺便真挂一次
+    // bpf 程序类型：同上；挂到 cgroup 上的顺便真挂一次。跟踪类的在表的最后
     {"bpf.prog.socket_filter", ANY, 1, t_prog, PT(BPF_PROG_TYPE_SOCKET_FILTER, 0), "netd 的 iptables 规则"},
     {"bpf.prog.sched_cls", ANY, 1, t_prog, PT(CLS, 0), "clatd"},
     {"bpf.prog.sched_act", 33, 99, 1, t_prog, PT(BPF_PROG_TYPE_SCHED_ACT, 0), "netd"},
     {"bpf.prog.xdp", 31, 99, 0, t_prog, PT(BPF_PROG_TYPE_XDP, BPF_XDP), "网络共享"},
-    {"bpf.prog.tracepoint", 30, 99, 0, t_prog, PT(BPF_PROG_TYPE_TRACEPOINT, 0), "按 uid 的 CPU 时间、GPU 内存统计"},
-    {"bpf.prog.raw_tracepoint", 36, 99, 0, t_prog, PT(BPF_PROG_TYPE_RAW_TRACEPOINT, 0), "按 uid 的 CPU 时间、唤醒锁统计"},
-    {"bpf.prog.tp_btf", 37, 99, 0, t_prog, PT(BPF_PROG_TYPE_TRACING, BPF_TRACE_RAW_TP), "CPU、内存回收统计（还要内核的 BTF，见 bpf.btf_vmlinux）"},
-    {"bpf.prog.iter", 37, 99, 0, t_prog, PT(BPF_PROG_TYPE_TRACING, BPF_TRACE_ITER), "dmabuf 统计（还要内核的 BTF）"},
     {"bpf.prog.syscall", 37, 99, 0, t_prog, PT(BPF_PROG_TYPE_SYSCALL, 0), "唤醒源统计"},
-    {"bpf.prog.fuse", 33, 99, 0, t_file, S("/sys/fs/fuse/bpf_prog_type_fuse"), "内部存储加速，没有就走普通的 FUSE（主线内核没有）"},
-    {"bpf.prog.kprobe", 35, 99, 0, t_prog, PT(BPF_PROG_TYPE_KPROBE, 0), "uprobestats"},
+    {"bpf.prog.fuse", 33, 99, 2, t_file, S("/sys/fs/fuse/bpf_prog_type_fuse"), "内部存储加速：没有它就走普通的 FUSE，谷歌自己的新内核也去掉了"},
+    {"bpf.prog.kprobe", 35, 99, 2, t_prog, PT(BPF_PROG_TYPE_KPROBE, 0), "只有 uprobestats 和 dmabuf 的统计用它，少了只是没有这两项统计"},
     {"bpf.attach.skb_ingress", ANY, 1, t_attach, PT(SK, BPF_CGROUP_INET_INGRESS), "netd 的防火墙、流量统计"},
     {"bpf.attach.skb_egress", ANY, 1, t_attach, PT(SK, BPF_CGROUP_INET_EGRESS), "netd 的防火墙、流量统计"},
     {"bpf.attach.sock_create", ANY, 1, t_attach, PT(SO, BPF_CGROUP_INET_SOCK_CREATE), "netd 的联网权限"},
@@ -111,9 +107,11 @@ static const struct check CHECKS[] = {
     // 真出过事的：能建不等于能用
     {"bpf.sk_storage", 37, 99, 1, t_sk_storage, 0, "netd 开机自检（netd1shot）不过就重启，补丁 0119"},
     {"bpf.jited_len", 36, 99, 1, t_jited_len, 0, "netbpfload 以为没有 JIT，补丁 0074"},
-    {"bpf.callback", 37, 99, 0, t_callback, 0, "回调要 JIT；现在靠 um_bpf_uname 绕开，补丁 0118"},
-    {"bpf.btf_vmlinux", 36, 99, 0, t_file, S("/sys/kernel/btf/vmlinux"), "dmabuf、唤醒源统计"},
-#include "kcheck_fn.h"  // helper：tools/need-scan.py --gen 生成的
+    // 从 16 算起：16 QPR2 起的 bpfloader 整个对象一起失败，表也没有；更早的 16 照代码看先放表，不受影响。这里分不出是哪个 16
+    {"bpf.gpu_mem_map", 36, 99, 1, t_gpu_map, 0, "GPU 内存统计的表，16 QPR2 起没有它 system_server 会反复崩溃（更早的 16 不受影响）；平时开机由 vinit 补一张空的"},
+    {"bpf.callback", 37, 99, 0, t_callback, 0, "bpf 的回调，以后做（要 JIT）；现在让 17 不用它，补丁 0118"},
+    {"bpf.btf_vmlinux", 36, 99, 0, t_file, S("/sys/kernel/btf/vmlinux"), "内核的 BTF：CPU、dmabuf 统计要它，以后做"},
+#include "kcheck_fn.h"  // helper：tools/need-scan.py --gen 生成的，跟踪类的那一半在最后
     // iptables：netd 起来就装规则。主线内核里 owner、mark、connmark 只有第 1 版，iptables 也只用那一版
     {"ipt.4filter", ANY, 1, t_table, S("4filter"), "netd 装规则（推断）"},
     {"ipt.4nat", ANY, 1, t_table, S("4nat"), "netd 装规则（推断）"},
@@ -129,7 +127,14 @@ static const struct check CHECKS[] = {
     {"xt.policy", ANY, 0, t_match, S("4policy/0"), "netd"},
     {"xt.u32", ANY, 0, t_match, S("4u32/0"), "netd"},
     {"xt.rpfilter6", ANY, 0, t_match, S("6rpfilter/0"), "netd"},
-    {"xt.quota2", ANY, 0, t_match, S("4quota2/3"), "流量上限（主线内核没有）"},
+    // quota2（补丁 0123）只对安卓 13 是必需：它的 registerGlobalAlert 不接 ServiceSpecificException，system_server 一直重启（手机日志里见过）。
+    // 安卓 10–12L 在 NetworkManagementService 里换成 IllegalStateException 接住，记一行日志；安卓 14 直接忽略，什么都不记（都查过官方镜像里的字节码）。
+    // 所以安卓 14 要看设没设上，得看有没有 /proc/net/xt_quota/globalAlert，或者 netd 启动时那行 family 5。安卓 15 起没查过。
+    // IDLETIMER 的 send_nl_msg 内核不认时这里看不出来：版本号一样，装规则时才报错
+    {"xt.quota2", 33, 33, 1, t_match, S("4quota2/3"), "没有它 system_server 每 5 秒重启一次，补丁 0123"},
+    {"xt.quota2_v6", 33, 33, 1, t_match, S("6quota2/3"), "和 v4 的在同一次 netd 调用里装，缺了一样重启（推断）"},
+    {"xt.quota2_limit", ANY, 0, t_match, S("4quota2/3"), "流量上限和流量提醒"},
+    {"net.quota_alert", ANY, 0, t_sock, (long)AF_NETLINK << 16 | 5 /* NETLINK_NFLOG */, "流量到了提醒线，内核告诉 netd"},
     {"xt.NFLOG", ANY, 0, t_target, S("4NFLOG/0"), "netd"},
     {"xt.TPROXY", ANY, 0, t_target, S("4TPROXY/1"), "netd"},
     {"xt.IDLETIMER", ANY, 0, t_target, S("4IDLETIMER/1"), "netd"},
@@ -140,4 +145,19 @@ static const struct check CHECKS[] = {
     {"net.nflog", ANY, 0, t_sock, (long)AF_NETLINK << 16 | NETLINK_NETFILTER, "netd"},
     {"net.sock_diag", ANY, 0, t_sock, (long)AF_NETLINK << 16 | 4, "netd 断开连接"},
     {"net.inet6", ANY, 1, t_sock, (long)AF_INET6 << 16 | IPPROTO_ICMPV6, "netd 的 v6 规则（推断）"},
+    // 从这里往下是还没在手机上跑过的内核代码，内核要是停在这里，前面的结果都还在，开机必需的不要加到下面来。越可能出事的越靠后
+    {"dev.dma_heap", 31, 99, 0, t_dma_heap, 0, "软件解码的缓冲：没有它按键音、视频放不出来，补丁 0124"},
+    {"sys.uffd_move", 36, 99, 0, t_uffd_move, 0, "ART 的 GC 搬内存页，没有就改用复制"},
+    // 跟踪类的 bpf 和 perf_event_open 只有 um_bpf_trace=1 时有（补丁 0122）：这次测试里开着（KernelCheck.STEP），平时开机关着。
+    // 新安卓只有一张表缺了会 abort，平时由 bpfmaps 补空的，所以算开机必需的是上面的 bpf.gpu_mem_map，不是它们
+    {"bpf.prog.tracepoint", 30, 99, 0, t_prog, PT(BPF_PROG_TYPE_TRACEPOINT, 0), "按 uid 的 CPU 时间、GPU 内存统计"},
+    {"bpf.prog.raw_tracepoint", 36, 99, 0, t_prog, PT(BPF_PROG_TYPE_RAW_TRACEPOINT, 0), "按 uid 的 CPU 时间、唤醒锁统计"},
+    {"bpf.prog.tp_btf", 37, 99, 0, t_prog_btf, PT(BPF_PROG_TYPE_TRACING, BPF_TRACE_RAW_TP), "CPU、内存回收统计，以后做（要内核的 BTF）"},
+    {"bpf.prog.iter", 37, 99, 0, t_prog_btf, PT(BPF_PROG_TYPE_TRACING, BPF_TRACE_ITER), "dmabuf 统计，以后做（要内核的 BTF）"},
+#define KC_TRACE
+#include "kcheck_fn.h"
+    {"sys.perf_event", 34, 99, 0, t_perf, 0, "simpleperf、按 uid 统计；平时开机关着，只在这次测试里打开，补丁 0122"},
+    {"bpf.event.gpu_mem", 34, 99, 0, t_gpu_event, 0, "GPU 内存统计挂的事件 gpu_mem/gpu_mem_total"},
+    {"bpf.run.tracepoint", 30, 99, 0, t_run, BPF_PROG_TYPE_TRACEPOINT, "跟踪程序挂到任务切换上真跑一遍，再摘下来"},
+    {"bpf.run.raw_tracepoint", 36, 99, 0, t_run, BPF_PROG_TYPE_RAW_TRACEPOINT, "跟踪程序用 raw_tracepoint 的挂法真跑一遍，再摘下来"},
 };

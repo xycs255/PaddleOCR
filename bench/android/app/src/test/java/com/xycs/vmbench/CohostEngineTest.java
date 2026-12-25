@@ -200,7 +200,7 @@ public class CohostEngineTest {
     assertFalse(r.old || r.running);
     assertTrue(r.env, r.env.startsWith("同址模式"));
     String l = new String(Files.readAllBytes(VmEngine.kernelCheckLog(c).toPath()), StandardCharsets.UTF_8);
-    assertTrue(l, l.contains(" cohost=all vm.kcheck=only\n"));
+    assertTrue(l, l.contains(" cohost=all vm.kcheck=only um_bpf_trace=1\n"));
     assertFalse(l, l.contains("ubd") || l.contains("loglevel=7"));
     assertEquals(before, prefs());
     assertEquals("上一次正常开机\n", log());

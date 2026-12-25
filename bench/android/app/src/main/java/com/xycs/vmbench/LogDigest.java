@@ -445,6 +445,7 @@ public final class LogDigest {
 
     /** 哪个服务失败让 init 重启的；放在摘要最前面 */
     private final Reboots reboots = new Reboots();
+    private final Loops loops = new Loops();
     List<String> hostScans;
     int scanTotal;
 
@@ -575,6 +576,7 @@ public final class LogDigest {
           faults.clear();
           shut.newBoot();
           reboots.newBoot();
+          loops.newBoot();
           prevTs = Double.NaN;
         } else if (!timed && ts - prevTs > GAP_SEC) {
           addGap(prevTs, ts, line);
@@ -641,7 +643,10 @@ public final class LogDigest {
       boolean avc = raw.contains("avc:  denied");
       if (avc) avcLines++;
       if (!echoed && !avc && !profile) bpf.add(raw, body);
-      if (!echoed && !avc && !timed) reboots.add(raw, body, at);
+      if (!echoed && !avc && !timed) {
+        reboots.add(raw, body, at);
+        loops.add(raw, body, at);
+      }
 
       boolean noise = perfNoise(raw, body);
       int crash = echoed || avc || profile || raw.contains("Kernel command line:") ? 0 : crashLevel(raw);  // 采样行里有函数名（watchdog 之类），不是崩溃
@@ -749,6 +754,7 @@ public final class LogDigest {
       if (readError != null) out.append("（读日志出错：").append(cut(readError, 200)).append("）\n");
       if (n == 0) out.append("（没有日志）\n");
 
+      section(out, "反复退出", loops.lines(), 900);
       section(out, "谁引起的重启", reboots.lines(skipped > 0), Reboots.MAX);
       String g2sec = g2.section();
       if (g2sec != null) out.append(g2sec);
@@ -1084,6 +1090,120 @@ public final class LogDigest {
     }
   }
 
+  // ---------------------------------------------------------------- 一直开不到桌面：同一个服务反复退出
+
+  /**
+   * 开到桌面之前，开机少不了的服务一次次自己退出：init 会一直把它拉起来，等多久都到不了桌面。{@link BootVerdict} 和摘要用同一份。
+   *
+   * <p>次数照 init 自己的规矩（service.cpp）：critical 的服务到桌面之前退出超过 4 次就算没救了，隔多久都算（四分钟以内才算，是到了桌面以后的事），
+   * 重启整机。zygote、surfaceflinger 没标 critical，init 不管，会没完没了。所以 {@link #SLOW_N} 次不看隔多久（看门狗等一两分钟才杀一次的也算）；
+   * {@link #WINDOW} 秒里就退了 {@link #N} 次的，不用等第五次。开得慢的不会碰上：正常开机它们一次都不退；偶尔退一两次、后来开好了的也不算。
+   *
+   * <p>只数自己退出的。init 主动杀的（zygote 退出时会连带重启 netd、audioserver；关机）先有一行「Sending SIGKILL to service」（14 写 signal 9），不算；
+   * 自己退出的，那一行在后面。media、audioserver 这些反复退出不挡着开机，也不算。
+   */
+  static final class Loops {
+    static final int N = 4, SLOW_N = 5;
+    static final double WINDOW = 240;
+    private static final int TIMES = 8, KEEP = 3;
+    private static final Pattern VITAL =
+        Pattern.compile("zygote(?:_secondary)?|surfaceflinger|(?:hw|vnd)?servicemanager|vold|netd|installd|keystore2|vendor\\.(?:hwcomposer|gralloc|graphics)[^']*");
+    static final Pattern KILL = Pattern.compile("Sending (?:signal \\d+|SIG[A-Z]+) to service '([^']+)' \\(pid (\\d+)\\)");
+
+    private static final class Deaths {
+      final ArrayDeque<Double> at = new ArrayDeque<>();
+      int count;
+    }
+
+    private final HashMap<String, Deaths> deaths = new HashMap<>();
+    /** init 主动杀的：「服务名 pid」 */
+    private final HashSet<String> killed = new HashSet<>();
+    private String service = "";
+    private boolean over, seenInit;
+    private final ArrayDeque<String> old = new ArrayDeque<>();
+
+    void newBoot() {
+      String l = line();
+      if (l != null) {
+        old.addLast(l);
+        if (old.size() > KEEP) old.removeFirst();
+      }
+      deaths.clear();
+      killed.clear();
+      service = "";
+      over = seenInit = false;
+    }
+
+    /** 到桌面了：以前退过的都不算，之后的不归这里管 */
+    void booted() {
+      deaths.clear();
+      service = "";
+      over = true;
+    }
+
+    /** 返回 true = 开机少不了的服务刚刚自己退出了一次 */
+    boolean add(String raw, int body, double at) {
+      if (!raw.startsWith("init: ", body)) {
+        if (seenInit && raw.startsWith("Linux version ", body)) newBoot();
+        return false;
+      }
+      seenInit = true;
+      if (over) return false;
+      int i = body + 6;
+      if (raw.startsWith("Service '", i)) {
+        Matcher m = Reboots.ENDED.matcher(raw).region(i, raw.length());
+        if (!m.lookingAt() || !VITAL.matcher(m.group(1)).matches() || killed.remove(m.group(1) + " " + m.group(2))) return false;
+        Deaths d = deaths.get(m.group(1));
+        if (d == null) deaths.put(m.group(1), d = new Deaths());
+        d.count++;
+        d.at.addLast(at);
+        if (d.at.size() > TIMES) d.at.removeFirst();
+        if (service.isEmpty() && d.at.size() >= N) {
+          Double[] t = d.at.toArray(new Double[0]);
+          if (d.count >= SLOW_N || at - t[t.length - N] <= WINDOW) service = m.group(1);
+        }
+        return true;
+      }
+      if (raw.startsWith("Sending ", i)) {
+        Matcher m = KILL.matcher(raw).region(i, raw.length());
+        if (m.lookingAt() && VITAL.matcher(m.group(1)).matches()) killed.add(m.group(1) + " " + m.group(2));
+      } else if (raw.contains("(sys.boot_completed=1")) booted();
+      else if (raw.startsWith("Entering shutdown mode", i) || raw.startsWith("Received sys.powerctl='", i) || raw.startsWith("Got shutdown_command '", i)) over = true;  // 数到这里为止
+      return false;
+    }
+
+    boolean looping() {
+      return !service.isEmpty();
+    }
+
+    /** 反复退出的服务，没有是空串 */
+    String service() {
+      return service;
+    }
+
+    int count() {
+      return looping() ? deaths.get(service).count : 0;
+    }
+
+    private String line() {
+      if (!looping()) return null;
+      Deaths d = deaths.get(service);
+      StringBuilder b = new StringBuilder("到桌面之前，服务 ").append(cut(service, 60)).append(" 自己退出了 ").append(d.count).append(" 次（开机第 ");
+      if (d.count > d.at.size()) b.append("…、");
+      int n = 0;
+      for (double t : d.at) b.append(n++ > 0 ? "、" : "").append(t(t));
+      return b.append(" 秒）：每次重新拉起来又退出，等下去到不了桌面").toString();
+    }
+
+    List<String> lines() {
+      List<String> l = new ArrayList<>();
+      String now = line();
+      if (now != null) l.add(now);
+      for (Iterator<String> it = old.descendingIterator(); it.hasNext(); ) l.add("更早的一次开机：" + it.next());
+      return l;
+    }
+  }
+
   // ---------------------------------------------------------------- 谁引起的重启
 
   /**
@@ -1103,7 +1223,8 @@ public final class LogDigest {
   static final class Reboots {
     static final int MAX = 1800;
     private static final int GROUPS = 3, TIMES = 6, KEEP = 4, MAX_RUNS = 500, WIDTH = 170;
-    private static final Pattern ENDED = Pattern.compile("Service '([^']+)' \\(pid (\\d+)\\) (?:exited with status (\\d+)|(?:received|killed by) (?:signal )?(\\w+))");
+    /** 服务退出的那一行：安卓 14 写 received signal 6，17 写 received SIGABRT，都认。要判断的地方都用它 */
+    static final Pattern ENDED = Pattern.compile("Service '([^']+)' \\(pid (\\d+)\\) (?:exited with status (\\d+)|(?:received|killed by) (?:signal )?(\\w+))");
     private static final Pattern STARTED = Pattern.compile("\\.\\.\\. started service '([^']+)' has pid (\\d+)");
     private static final Pattern EXEC = Pattern.compile("SVC_EXEC service '([^']+)' pid (\\d+)");
     private static final Pattern NAMED = Pattern.compile("Service (.+?) has 'reboot_on_failure' option and failed");
@@ -3271,6 +3392,13 @@ public final class LogDigest {
     int cb = Math.max(1000, Math.min(GPU_C_BUDGET, gpuLen <= 0 ? avail : avail * 45 / 100));
     int pb = Math.max(1000, Math.min(GPU_BUDGET, avail - cb));
     return new int[] {pb, cb};
+  }
+
+  /** 没到桌面的原因放在第一行：摘要很长，发的人和看的人都先看到它 */
+  static String headline(String digest, String cause) {
+    String title = "==诊断摘要==\n";
+    if (cause == null || cause.isEmpty() || !digest.startsWith(title)) return digest;
+    return title + cut(cause.replace('\n', ' '), 400) + "\n" + digest.substring(title.length());
   }
 
   public static String insertTop(String digest, String sec) {

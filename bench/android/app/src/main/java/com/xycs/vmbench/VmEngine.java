@@ -666,22 +666,42 @@ public final class VmEngine {
   }
 
   /** 开机失败：把这次的完整日志留一份（logs/fail-时间-s步骤.log），最多留 10 份 */
-  private void saveFailedLog(VmConfig c) {
+  private String saveFailedLog(VmConfig c) {
     File last = new File(c.logs(), "last.log");
-    if (!last.exists()) return;
+    if (!last.exists()) return null;
     String name = "fail-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new java.util.Date())
         + "-s" + stage + ".log";
     try (InputStream in = new java.io.FileInputStream(last); OutputStream os = new FileOutputStream(new File(c.logs(), name))) {
       byte[] buf = new byte[1 << 16];
       int n;
       while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-      os.write(("\n" + deviceLine() + "\n").getBytes(StandardCharsets.UTF_8));
-    } catch (IOException ignored) {
+      // 崩在哪儿控制台里没有：一起存，不然下一次开机就换掉了
+      Tombstones.Record r = crashRecord(c);
+      os.write(("\n" + deviceLine() + "\n" + (r == null ? "" : r.section(Tombstones.BUDGET, false))).getBytes(StandardCharsets.UTF_8));
+    } catch (IOException e) {
+      return null;
     }
-    File[] fs = c.logs().listFiles((d, n) -> n.startsWith("fail-"));
-    if (fs != null && fs.length > 10) {
+    BootDoctor.Memory m = recovery(c);
+    File[] fs = c.logs().listFiles((d, n) -> n.startsWith("fail-") && !n.equals(name) && (m == null || !n.equals(m.log)));  // 第一次没开成的那份留着
+    if (fs != null && fs.length > 9) {
       Arrays.sort(fs, (a, b) -> a.getName().compareTo(b.getName()));
-      for (int i = 0; i < fs.length - 10; i++) fs[i].delete();
+      for (int i = 0; i < fs.length - 9; i++) fs[i].delete();
+    }
+    return name;
+  }
+
+  /** 没开成：留一份日志；这一路第一次没成的，记下是哪份（d = 这次开机用的那个，可能是 null） */
+  private void keepFailedLog(VmConfig c, BootDoctor d) {
+    String name = saveFailedLog(c);
+    if (name == null || d == null || d.measured || !d.log.isEmpty() || d.steps.isEmpty()) return;
+    d.log = name;
+    BootDoctor.Memory m = recovery(c);
+    if (m == null || !m.log.isEmpty() || !m.steps.equals(d.steps)) return;  // 不是这一路记的（被手机杀掉的那种不改记录）：别把它的那份换掉
+    m.log = name;
+    try {
+      m.save(recoveryFile(c));
+    } catch (IOException ignored) {
+      // 只是少一行提示，日志在
     }
   }
 
@@ -803,7 +823,18 @@ public final class VmEngine {
     d = LogDigest.insertTop(d, sm);  // 都插在「启动信息」前面，后插的在后面：现场 → 画面流畅度 → GPU 直通探路 → G0C → 启动信息
     d = LogDigest.insertTop(d, gp);
     d = LogDigest.insertTop(d, gc);  // 现场 → 画面流畅度 → GPU 直通探路 → GPU 直通 G0C → 启动信息
+    d = LogDigest.headline(d, failCause(c, mine, rm));
     return LogDigest.fit(d);
+  }
+
+  /** 没到桌面的原因，给摘要第一行；这次好好的就是空串 */
+  private String failCause(VmConfig c, boolean mine, BootDoctor.Memory rm) {
+    BootVerdict v = verdict;
+    if (mine && vm != null) {
+      if (booted()) return "";
+      if (v != null && (v.looping() || v.stuck())) return "这次开不到桌面：" + v.cause();
+    } else if (mine && level == ERR) return status;
+    return rm == null || !rm.key.equals(recoveryKey(c)) ? "" : rm.headline();
   }
 
   /**
@@ -976,6 +1007,14 @@ public final class VmEngine {
       }
       String set = crashSettings(c);
       crashPut(c, boot, r -> r.got(System.currentTimeMillis(), set, f));
+      BootVerdict v = verdict;
+      synchronized (crashSync) {
+        if (boot != crashBoot || v == null) return f;
+      }
+      if (stage < DONE) {
+        v.crashes(f);
+        loopSay(c, v);
+      }
       return f;
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
@@ -1667,6 +1706,7 @@ public final class VmEngine {
       boolean asked = stopping;
       boolean failed = !asked && stage < DONE;
       int kind = endKind(stage, asked, lastExit, sawPowerDown);
+      BootDoctor d = doctor;
       guardEnded(c, asked);
       abortPlan("测速：虚拟机停了，两种模式对比没做完");
       BootDoctor.Plan pl = plan;
@@ -1709,7 +1749,7 @@ public final class VmEngine {
       appendGfxLog();
       post(deviceLine());
       closeLogFile();
-      if (failed || kind == END_CRASHED) saveFailedLog(c);
+      if (failed || kind == END_CRASHED || asked && gaveUp()) keepFailedLog(c, stage < DONE ? d : null);
       if (kind == END_CRASHED) {
         toast("「" + c.name + "」" + status);
         VmService.notifyStopped(ctx, c, status);
@@ -1882,9 +1922,17 @@ public final class VmEngine {
         if (lastExit != REBOOT_EXIT || stopping) return end;
         writeLog(end);
         post(end);
-        guardEnded(c, rebootReqAt != 0);
+        boolean asked = rebootReqAt != 0;
+        guardEnded(c, asked);
         BootDoctor.Plan pl = plan;
         if (pl != null && !pl.again) return "（" + pl.text + "）";
+        // 日志接着写同一个文件，开好以后再关机就没了。用户点的重启也一样：重启的就是开不成的那次
+        if (stage < DONE && (pl != null ? verdict.kind != BootVerdict.Kind.ASKED : asked && gaveUp())) {
+          flushLogFile();
+          keepFailedLog(c, d);
+          c.lastRun = System.currentTimeMillis();
+          c.save();
+        }
         plan = null;
         post("—— 虚拟机里要求重启：重新读 init_boot，再开机 ——");
         bootDoneAt = 0;
@@ -2490,9 +2538,10 @@ public final class VmEngine {
     bootTest = test;
     bootMeasured = doctor.measured;
     bootSlow = false;
+    loopSaid = "";
     verdict = new BootVerdict();
     ui.postDelayed(() -> {
-      if (vm != p || guard != g || test || stopping || shuttingDown || stage >= DONE || verdict.stuck()) return;
+      if (vm != p || guard != g || test || stopping || shuttingDown || stage >= DONE || verdict.stuck() || verdict.looping()) return;
       bootSlow = true;
       note(BootDoctor.TAG + BootDoctor.slowText());
       toast(BootDoctor.slowText());
@@ -2503,7 +2552,11 @@ public final class VmEngine {
   private void guardLine(VmConfig c, String line, double sec) {
     BootVerdict v = verdict;
     if (v != null && !v.stuck()) {
-      v.line(line, sec);
+      boolean died = v.line(line, sec) && stage < DONE && !stopping && !shuttingDown && rebootReqAt == 0;
+      if (died) {
+        if (stage >= ZYGOTE_STAGE) crashSoon(c, 2500);  // Java 异常没有别的行能看出来
+        loopSay(c, v);
+      }
       if (v.stuck() && !bootTest) {  // 进程还在，等多久都没用：马上说，但不替用户停
         note(BootDoctor.TAG + BootDoctor.stuckText(v));
         setStatus("开机失败：" + BootDoctor.stuckText(v), ERR);
@@ -2513,6 +2566,59 @@ public final class VmEngine {
     if (gg != null) gpuAct(c, gg, gg.line(line, stopping || shuttingDown || rebootReqAt != 0), gg.retry());
     CohostGuard g = guard;
     if (g != null) guardAct(c, g, g.line(line, stopping || shuttingDown || rebootReqAt != 0));
+  }
+
+  /** 说过的那次反复崩溃（崩在哪儿）；空串 = 这次开机还没说过 */
+  private String loopSaid = "";
+
+  /**
+   * 开机少不了的服务反复退出：马上把原因写到状态里，不用等。虚拟机留着，停不停用户定：它自己不会坏得更厉害，留着还能取到崩在哪儿。
+   * 只有一种情况替用户重启：带着 GPU 直通、每次都崩在图形的库里，换成兼容图形走的是另一套驱动。还没到过桌面，没有做了一半的事。
+   */
+  private synchronized void loopSay(VmConfig c, BootVerdict v) {
+    if (v != verdict || !v.looping() || stage >= DONE || stopping || shuttingDown || rebootReqAt != 0 || v.ours || bootTest) return;
+    BootDoctor d = doctor;
+    if (d == null) return;
+    if (gpuGuard != null && d.gpuFirst(v)) {
+      v.ours = true;
+      String t = v.cause() + "。这就重启一次：" + BootDoctor.Remedy.GPU.title;
+      note(BootDoctor.TAG + t);
+      toast(t);
+      setStatus(t, WORK);
+      failedGone();
+      Process p = vm;
+      send("su 0 reboot");  // 让它自己重启，/data 正常卸掉
+      ui.postDelayed(() -> {
+        if (vm != p || p == null || stage >= DONE || stopping || shuttingDown || rebootReqAt != 0) return;  // 等的时候自己开到桌面了就不停它
+        post("（30 秒没重启，停掉再开）");
+        p.destroy();
+      }, 30_000);
+      return;
+    }
+    String t = d.loopText(v, bootOn), key = v.blame().known() ? v.blame().key : "?";
+    setStatus("开机失败：" + t, ERR);
+    if (key.equals(loopSaid) || key.equals("?") && !loopSaid.isEmpty()) return;  // 又崩了一次：只改次数
+    boolean first = loopSaid.isEmpty();
+    loopSaid = key;
+    if (v.systemFault()) {  // 原因知道了，虚拟机还会一直开着：这时 App 被清掉，下次打开别怪到直通、加速头上。访问内存出的错，加速还有嫌疑
+      android.content.SharedPreferences.Editor ed = store.prefs().edit().remove(GPU_BOOT);
+      if (!v.blame().memory) ed.remove(ACCEL_BOOT);
+      ed.apply();
+    }
+    note(BootDoctor.TAG + t);
+    if (first) toast("「" + c.name + "」" + v.cause());
+    failedShown = true;
+    VmService.notifyFailed(ctx, c, t);
+  }
+
+  /** 「开不到桌面」的通知还挂着 */
+  private volatile boolean failedShown;
+
+  /** 说过开不到桌面，后来又有办法、或者开到了：把那条通知收回来 */
+  private void failedGone() {
+    if (!failedShown) return;
+    failedShown = false;
+    VmService.cancelFailed(ctx);
   }
 
   /**
@@ -2532,17 +2638,22 @@ public final class VmEngine {
     boolean reached = stage >= DONE, restart = lastExit == REBOOT_EXIT;
     if (reached && restart && SystemClock.elapsedRealtime() - bootDoneAt >= STEADY_MS) doctor = newDoctor(c);  // 好好用了一阵：以前自动重启过几次不算了
     BootDoctor d = doctor;
-    BootVerdict v = verdict.end(lastExit, stage, asked && bootSlow);
+    BootVerdict v = verdict;
+    if (asked) v.ours = true;
+    Tombstones.Record cr = c.id.equals(crashVm) ? crashes : null;
+    if (!reached && cr != null && cr.found != null) v.crashes(cr.found);
+    v.end(lastExit, stage, asked && bootSlow);
     if (bootTest) v.kind = BootVerdict.Kind.ASKED;  // 测完就关机，没到桌面是对的
     String at = STAGES[stage][1];
     BootDoctor.Plan pl = null;
     // 要解开整个 ramdisk 才知道，没到桌面时才看
     if (!reached && !d.off.contains(BootDoctor.Remedy.RAMDISK) && BootLoader.patchedFamily(c.dir) != null) bootOn.add(BootDoctor.Remedy.RAMDISK);
     if (asked) {
-      if ((bootSlow || v.stuck() && !bootTest) && !reached && !d.measured) {
+      if ((bootSlow || (v.stuck() || v.looping()) && !bootTest) && !reached && !d.measured) {
         BootDoctor.Remedy r = d.stalled(v, bootOn, at);
-        recoverySave(c, d, r != null ? BootDoctor.Memory.NEXT : BootDoctor.Memory.FAILED, v.cause());
+        recoverySave(c, d, r != null ? BootDoctor.Memory.NEXT : BootDoctor.Memory.FAILED, r == null && v.systemFault() ? v.cause() + "。" + BootDoctor.faultText(null) + BootDoctor.ASK : v.cause());
         if (r != null && r != BootDoctor.Remedy.AGAIN) note(BootDoctor.TAG + v.cause() + "，下次开机先用：" + r.title);
+        if (gg != null && r == BootDoctor.Remedy.GPU && v.kind == BootVerdict.Kind.LOOP) gpuAct(c, gg, gg.loop(v.cause()), false);
       }
       doctor = null;  // 下一次是新的一次，从头数
     } else if (reached && (!restart || v.kind == BootVerdict.Kind.ASKED)) {
@@ -2555,11 +2666,13 @@ public final class VmEngine {
     }
     plan = pl;
     if (gg == null) return;
-    gpuAct(c, gg, gg.ended(asked || v.notGpu(), at), pl != null && pl.again && pl.remedy == BootDoctor.Remedy.GPU);
+    if (!asked && v.looping() && !v.notGpu()) gpuAct(c, gg, gg.loop(v.cause()), pl != null && pl.again && pl.remedy == BootDoctor.Remedy.GPU);
+    boolean plain = pl != null && pl.again && pl.remedy == BootDoctor.Remedy.AGAIN;  // 还要带着它原样再开：这次先不怪
+    gpuAct(c, gg, gg.ended(asked || plain || v.notGpu(), at), pl != null && pl.again && pl.remedy == BootDoctor.Remedy.GPU);
     android.content.SharedPreferences.Editor ed = store.prefs().edit().remove(GPU_BOOT).remove(GPU_RUN);
     long ms = SystemClock.elapsedRealtime() - gpuArmedAt;
     if (gg.reached()) ed.remove(GPU_SOFT + c.id);  // 开完了、也好好停了：以前那点疑问不用再提
-    else if (!bootMeasured && !v.stuck() && gg.hung(asked, ms)) ed.putString(GPU_SOFT + c.id, new CohostGuard.Note(System.currentTimeMillis(), c.id, GpuGuard.hungText(ms, at)).toText());
+    else if (!bootMeasured && !v.stuck() && !v.systemFault() && gg.hung(asked, ms)) ed.putString(GPU_SOFT + c.id, new CohostGuard.Note(System.currentTimeMillis(), c.id, GpuGuard.hungText(ms, at)).toText());
     ed.apply();
   }
 
@@ -2617,7 +2730,7 @@ public final class VmEngine {
   private void recoveryNote(VmConfig c, BootDoctor d, BootVerdict v, BootDoctor.Plan pl) {
     if (v.kind == BootVerdict.Kind.ASKED && pl.again) return;
     BootDoctor.Memory m = recovery(c);
-    if ((v.kind == BootVerdict.Kind.ASKED || v.kind == BootVerdict.Kind.HOST_KILLED) && m != null && (m.usable() || BootDoctor.Memory.MORE.equals(m.state))) return;
+    if ((v.kind == BootVerdict.Kind.ASKED || v.kind == BootVerdict.Kind.HOST_KILLED && !v.looping()) && m != null && (m.usable() || BootDoctor.Memory.MORE.equals(m.state))) return;
     recoverySave(c, d, pl.again ? BootDoctor.Memory.TRYING : pl.remedy != null ? BootDoctor.Memory.MORE : BootDoctor.Memory.FAILED, pl.text);
   }
 
@@ -3129,6 +3242,18 @@ public final class VmEngine {
     };
   }
 
+  /** 反复崩溃、卡死、等太久，用户才关掉或者重启的，也是没开成：日志要发给开发者，不能下次开机就冲掉 */
+  private boolean gaveUp() {
+    BootVerdict v = verdict;
+    return stage < DONE && !bootTest && v != null && (v.looping() || v.stuck() || bootSlow);
+  }
+
+  /** 状态里正写着反复崩溃的原因：后面零碎的进展别盖掉它 */
+  private boolean loopShown() {
+    BootVerdict v = verdict;
+    return v != null && v.looping() && stage < DONE && (!loopSaid.isEmpty() || v.ours);
+  }
+
   private void checkStage(VmConfig c, String line, double sec) {
     guardLine(c, line, sec);
     ksuSafe.line(line);
@@ -3149,15 +3274,16 @@ public final class VmEngine {
       String[] f = line.split(" ");
       if (f.length > 2) kernelVersion = f[2];
     }
-    if (line.contains("Service 'surfaceflinger'") && (line.contains("exited") || line.contains("received signal"))) {
+    if (line.contains("Service 'surfaceflinger'") && LogDigest.Reboots.ENDED.matcher(line).find()) {
       sfDeaths++;
+      if (loopShown()) return;
       setStatus("图形服务 surfaceflinger 崩溃了 " + sfDeaths + " 次，请分享日志", ERR);
       return;
     }
-    if (line.contains("Service 'zygote'") && (line.contains("exited") || line.contains("received signal"))) {
+    if (line.contains("Service 'zygote'") && LogDigest.Reboots.ENDED.matcher(line).find()) {
       zygoteDeaths++;
       if (zygoteDeaths <= 3) autoDiagnose();
-      if (sfDeaths > 0) return;
+      if (sfDeaths > 0 || loopShown()) return;
       setStatus("zygote 退出了 " + zygoteDeaths + " 次，正在重启（停在：" + STAGES[stage][1] + "）", ERR);
       return;
     }
@@ -3181,6 +3307,8 @@ public final class VmEngine {
       if (i == DONE) {
         bootedAfter = (int) sec;
         bootDoneAt = SystemClock.elapsedRealtime();
+        BootVerdict v = verdict;
+        if (v != null) v.booted();
         GpuGuard gg = gpuGuard;
         if (gg != null) {
           gg.booted();
@@ -3203,6 +3331,7 @@ public final class VmEngine {
         if (c.clipSync) clip.start();
         // 通知在这里发，不靠界面：App 从最近任务划掉以后界面监听就没了
         VmService.update(ctx);
+        failedGone();
         if (store.prefs().getBoolean("notifyBoot", true)) VmService.notifyBooted(ctx, c);
         ui.post(() -> {
           for (Listener l : listeners) l.onBooted(c);
@@ -3225,7 +3354,7 @@ public final class VmEngine {
           if (vm != bootedVm || bootedVm == null || stopping || stage < DONE) return;
           new Thread(() -> saveBootDigest(c, bootedVm, true), "boot-digest").start();
         }, 100000);
-      } else {
+      } else if (!loopShown()) {
         setStatus("启动中", WORK);
       }
     }

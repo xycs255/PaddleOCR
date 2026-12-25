@@ -17,6 +17,7 @@
 | `net/` | 网络：`vmnet`（gvisor-tap-vsock 的用户态网络栈）当带 NAT 的路由器，见下面「网络」 |
 | `kernel/ksu/` | KernelSU 的 UML 移植：`setup.sh` 编进内核（`ksu.config`，默认）；`KSU=lkm build.sh …` 编成各家的 `kernelsu.ko`（`family.sh`、`lkm.config`）；`KSU=0` 不要 |
 | `vinit/sdcard.c` | 安卓 10 的 `/system/bin/sdcard` 的替身：用标准 FUSE 做 /sdcard（只在安卓 10 上用） |
+| `vinit/bpfmaps.c` | 安卓 15 起接在 bpfloader 后面跑，把缺了会让系统程序 abort 的 BPF 表补成空的 |
 | `vinit/mkstock.sh`、`tools/mkinitboot.py` | 原厂 init_boot 镜像（boot 镜像头 v4，ramdisk 里只有 `/init → vinit`） |
 | `build-app.sh` | 把手机版内核（`libumlandroid.so`，LKM 版）、渲染器（`libvmgfx.so`）、网络（`libvmnet.so`）、`vinit.cpio`、原厂 `init_boot.img` 和各家 `kernelsu.ko` 放进测试 App（`bench/android`） |
 
@@ -904,6 +905,39 @@ v123 备用机日志（2026-12-16，安全模式，8 核）：`zygote64` 的「J
 - 想单独看自检：附加内核参数写 `vm.cohost_selftest=/cohost-hello,icache`，日志里应有 `cohost-hello: icache: all ok` 和 `selftest exit 42`，第一行还会打印 `CTR_EL0`（IDC / DIC）；
 - 主力机也开一次机，确认照常。
 
+### v142：对照官方安卓内核补全——电脑上测过，没在手机上跑过
+
+- **补丁 0123，安卓 13 反复重启**：内核没有 `xt_quota2` 时，netd 给流量提醒设额度报错 121，安卓 13 的 system_server 不接这个错，每 5 秒重启一次（手机日志里见过）；10–12L 记一行 “problem registering for global alert” 然后继续；14 直接忽略。都查过官方镜像里的字节码，15 起没查过。现在移植了 quota2（连同 IDLETIMER 的通知）。测试：`bench/uml/tests/quota2/check-quota2.sh`。
+- **补丁 0124，共享内存设备 `/dev/dma_heap/system`**：安卓 12 起的软件解码器从这里要缓冲，以前只在 GPU 直通时有，平时系统提示音会因为要不到内存放不出来。现在没开直通时由内核自己的堆来做；直通开着时和以前一样用手机的堆。内核参数 `um_dmaheap=0` 关掉。测试：`bench/uml/tests/dmaheap/check-dmaheap.sh`。
+- **补丁 0122，跟踪类 BPF 和 perf_event_open**：只有软件事件和跟踪点，没有硬件计数器和 kprobe。默认看不见（和以前一样报不支持），「附加内核参数」写 `um_bpf_trace=1` 才打开。安卓 17 现在靠下面的空表，不靠它。缺页、对齐、模拟这几种计数一直是 0。测试：`bench/uml/tests/bpftrace/check-bpftrace.sh`。
+- **补上的选项**：官方内核都开、平时不动的一批，有 VPN（IPsec）用的算法和 AH、IPCOMP、MIP6，组播，dm-crypt、dm-snapshot，configfs，rpfilter，流量整形。去掉了 `RSEQ`：官方内核也不开。
+- **安卓 10–13**：第一阶段先清掉 umask。以前 `/dev/null`、`/dev/urandom`、`/dev/ptmx` 是 0644，这几版的 ueventd 不补，普通进程的 `>/dev/null` 全部失败，App 写联网检测地址的命令也跟着失败。没有 dma_heap 时（安卓 11 总是），软件解码器改用 gralloc 的内存；安卓 10 没有这条路，暂时放不出声音。清 umask 对 14–17 也有效，第一次开安卓 14 时留意一下。
+
+### v142：反复崩溃马上说清楚，不乱怪 GPU 直通——单元测试通过，没在手机上试过
+
+- **怎么算**：到桌面之前，zygote、surfaceflinger 这类少不了的服务四分钟里自己退出 4 次，或者一共 5 次，就算「反复崩溃」。状态里写清是谁、几次；取到崩溃记录后再写崩在哪个库的哪个函数。虚拟机不自动停，只有一种例外：开着直通、每次都崩在图形库里的，App 马上自己重启一次、换成兼容图形，30 秒没重启就停掉再开。
+- **怎么办**（`CrashBlame`）：每次都崩在同一处、又和图形没有关系的，不换兼容图形，最多原样再开一次；访问内存出的错，先不带同址加速，再试安全模式；崩在图形库里又开着直通的，换成兼容图形；不知道崩在哪儿的照旧一样样换。只崩过一次的，下一次还崩在同一处才算系统自己的毛病。
+- 反复崩溃以后虚拟机又被手机关掉的，原因还是写反复崩溃，不记成直通没成。
+- system_server 的 Java 异常也收进崩溃记录；安卓 17 的崩溃记录不再把进程名写成「?」。
+- 没开成的那份日志一直留着，点「重启」的那次也留在「历史」里；摘要第一行就是原因。
+
+### v142：Android 17 的 system_server 不再每 11 秒崩一次——电脑上测过，没在手机上跑过
+
+- **原因**：GPU 内存统计的 bpf 程序是 tracepoint，我们的内核加载不了。16 QPR2 起的 bpfloader 一个程序不行就整个对象都不放，表 `map_gpuMem_gpu_mem_total_map` 也就没有。读它的 `libmeminfo` 打不开就直接 abort，AMS 开机后算内存时必定走到（`AppProfiler.collectRssInBackground`）。14 的同一段代码只当 0；15 到 16 QPR1 的 bpfloader 照代码看是先放表再加载程序，表应该还在，那就什么都不用补。
+- **做法**：`vinit/bpfmaps.c` 接在 bpfloader 后面跑，把缺的表补成空的（`ROWS` 那张小表：类型、大小、属主、权限照系统自己的）。已经有的不碰，所以内核以后支持了也不冲突。读出来是 0，别的统计照常。15、16 还补 `gpuWork` 的两张，缺了 `gpuservice` 会崩。
+- **怎么接上的**：vinit 在写着 `exec_start bpfloader` 的 rc 末尾加一段同样触发条件的动作（`bpf_maps_rc`），`zygote` 在它之后才起。程序放在 `/postinstall`。只对 15 起的系统做，14 和更老的不变（拿真的 14 镜像比过，vinit 改出来的文件和挂载一样）。补不了也不挡开机。
+- **别的表**：17 QPR2 里读那 8 个没加载成的对象的程序都反汇编查过，只有这一张缺了会 abort，别的都是记一行错误就跳过。以后又见到 `BpfMap…abortOnMismatch` 的崩溃，先查清楚键和值的大小、标志，再往 `ROWS` 加一行。
+- 离线测试：`bash android/vinit/bpfmaps-test.sh [真的 system 目录…]`（要 root，挂一个新的 bpffs，照反汇编出来的读法读；不开虚拟机）。
+
+**手机上要看的**：开 Android 17，日志里有一行 `vinit: bpf 空表：补了 map_gpuMem_gpu_mem_total_map…`，system_server 不再反复重启。
+
+**内核能力自测跟着改**（标签、新检查；电脑上测过，没在手机上跑过）：
+- **多一种标签 `off`**：有意不做的，表里写一句为什么，不算缺，页面上收在最后一组。有 pstore、incremental-fs、sdcardfs、default-key、ashmem、uclamp、rseq、uffd 的 MINOR、fuse 和 kprobe 类的 bpf。还打算做的（内核 BTF、JIT 回调）写「以后做」，照旧算缺。
+- **跟踪类的 bpf 真跑一遍**：这次测试多传 `um_bpf_trace=1`，把程序挂到 `sched_switch` 上数次数、再摘下来，`tracepoint` 和 `raw_tracepoint` 各一次。平时开机还是关着的，结果里会写明。同一个开关还管 `perf_event_open`（simpleperf 要它），所以 `sys.perf_event` 报好也只是说这次测试里好。跑的时候内核报过错或警告，就不说能用。
+- **安卓 16 QPR2 和 17 算不算缺开机必需的**，看补空表那条路通不通（`bpf.gpu_mem_map` 真跑一次 `bpfmaps`），不看跟踪类的。更早的 16 不受影响，可这里分不出是哪个 16，说明里写着。
+- **新检查**：`dev.dma_heap`（要一块、两个进程读写、还掉）、`sys.uffd_move`（边读边搬内存页）、`bpf.event.gpu_mem`。没在手机上跑过的内核代码（前两样，和跟踪类的全部、`perf_event_open`）都排在表的最后，内核停在那里也不丢前面的结果；测试会查这个顺序。`quota2` 那几项只问有没有、不装规则，留在 iptables 那一组。能力有、内存内容却不对的，错误以 `DATA` 开头，App 放在最前面说。
+- 这台电脑没有 dma-buf 的堆，也没有 gpu_mem 事件：前一项拿 memfd 顶替着测过逻辑，后一项「好的时候报好」没见过。
+
 ### v141：内核能力自测——电脑上测过，没在手机上跑过
 
 新系统开不了机，常常是内核少一样东西，以前要一次次开机才能一样样找出来。现在「开发者选项 → 内核能力」开一次很短的虚拟机，把安卓 10–17 要用的内核能力逐项试完就关机。
@@ -922,7 +956,7 @@ v123 备用机日志（2026-12-16，安全模式，8 核）：`zygote64` 的「J
 
 - **以前**：没开完机只会怪同址模式；每次开机超过 2 分钟才重启的系统会没完没了地重启；停下时还会劝人去还原 init_boot，多半没用。
 - **看原因**（`BootVerdict`）：只认内核和 init 打在行首的话，取第一个原因。哪个服务让整机重启，和摘要用同一份解析（`LogDigest.Reboots`）。
-- **怎么办**（`BootDoctor`）：点一次开机，最多自动再开 3 次，不管每次开了多久。第一次原样再开（碰巧失败一次不能就把 KernelSU 去掉），还不行才每次多去掉一样 App 自己加的东西：同址加速、安全模式、KernelSU、附加内核参数；安卓的 init 都没起来的，先去掉 KernelSU 和附加参数。GPU 直通开着时例外，第一次就先换兼容图形。3 次用完还有没试的，下次点开机先按平时的方式开一次（可能只是手机一时出了毛病），还不行才从没试的那一样接着试。自动再开的运行模式和第一次一样，途中改了选项也要等下次点开机。去掉只管那一次开机：KernelSU 是换掉临时拼的 ramdisk，不写 init_boot，也不改用户的设置。
+- **怎么办**（`BootDoctor`）：点一次开机，最多自动再开 3 次，不管每次开了多久。第一次原样再开（碰巧失败一次不能就把 KernelSU 去掉），还不行才每次多去掉一样 App 自己加的东西：同址加速、安全模式、KernelSU、附加内核参数；安卓的 init 都没起来的，先去掉 KernelSU 和附加参数。GPU 直通开着时例外，第一次就先换兼容图形（v142 改过，见上面「反复崩溃」）。3 次用完还有没试的，下次点开机先按平时的方式开一次（可能只是手机一时出了毛病），还不行才从没试的那一样接着试。自动再开的运行模式和第一次一样，途中改了选项也要等下次点开机。去掉只管那一次开机：KernelSU 是换掉临时拼的 ramdisk，不写 init_boot，也不改用户的设置。
 - **两次开机之间**：定了要接着开、还没开始的那一小会儿也算「正在开机」，自动再开、按钮重启、关掉这台换另一台都一样：不能开别的、不能删、不能做后台活，通知和唤醒锁都在；按停止就不再开。先点重启再点停止，也是不开了。从点开机起，任何时候都能按停止（进程还没起来时，准备到下一步才停）。换另一台时，那台还在关机就点「强制停止」只是让它快点关，不取消换。以前就在做的后台活（比如复制）等它做完再开。真的开不了就写明「没有再开」和原因。
 - **不自动恢复的**：远程实验室开的机和它要的重启（包括重启用户自己开着的那台）、「两种模式对比」的第二次开机。没成就停下，也不写记录，GPU 直通没成也只在日志里说一句、不记成「下次用兼容图形」，免得测的不是要测的那种。例外：直通开机途中整个 App 没了（手机可能跟着重启过），不管是谁开的都记。以前记着的办法它们照样用，结果里的模式是实际用的那种。
 - **不换方式、直接停下的**：数据分区出错、系统要求进恢复模式（多半想清空数据，App 不照做）、被手机系统杀掉。系统自检没过（bpfloader、netbpfload、netd1shot、apexd、vold、boringssl）最多关掉加速再试一次。
@@ -932,7 +966,7 @@ v123 备用机日志（2026-12-16，安全模式，8 核）：`zygote64` 的「J
 - vinit 打出「失败：…」以后会一直等着、不会退出（比如镜像挂不上）：马上把原因写到状态里，不停它，也不换方式。改 vinit 的这个写法时，`BootVerdict` 要一起改。
 - 开了 10 分钟还没到桌面只提示一句，不停它；用户自己关掉的话，下次开机先换一样。
 - **记住有用的**：换了方式才到桌面的，记在这台的 `recovery.json`，以后都这样开，界面上有一行说明和「按原来的方式再试」。后来碰巧又失败一次、被手机杀掉、再开到一半被停掉，都不会忘；能换的全试过还是不行，最后按原来的方式试一次，另一种方式到了桌面才换掉它。换了系统或 App 版本、恢复出厂、恢复快照就作废；复制、快照和备份都不带它。
-- 和另外两个看护的分工：GPU 直通开着时总是先怪它（`GpuGuard` 自己记；自检没过、数据分区出错这些除外）；`CohostGuard` 只管到过桌面的那次。
+- 和另外两个看护的分工：GPU 直通开着时总是先怪它（v142 改过，见上面「反复崩溃」）（`GpuGuard` 自己记；自检没过、数据分区出错这些除外）；`CohostGuard` 只管到过桌面的那次。
 - 诊断摘要里多一节「==自动恢复==」：每次用的什么方式、停在哪、为什么。
 
 ### v140：直通错位的测试矩阵（没在手机上跑过）
@@ -985,7 +1019,7 @@ v138 之后把 15、16、17 的镜像从 init 到桌面又读了一遍，16、17
 - **17（vinit 的 `libui_patch()`）**：17 的 `libui` 看到系统版本大于 35 就不认 gralloc 2、3，直接断言「gralloc-mapper is missing」；我们的 vendor 是 Android 14 的，只有 gralloc 3，SurfaceFlinger 会一直起不来，画面是黑的。gralloc 3 的代码还在 libui 里，vinit 开机时把这几处判断改掉，4、5 仍然先试。按指令的样子找，有一处不认识就一处也不改；17 的首个正式版、QPR1、QPR2 都核对过（首个正式版有三处，后两个各两处）；14 和更老的 libui 里没有这个判断。日志：`libui patch ok (改了几处)` 或 `libui patch skipped (原因)`。测试：`vinit/libui-test.sh <libui.so…>`。
 - 17 的媒体模块（`com.android.media.swcodec`）里另有一份同样的 libui，在 APEX 里，这次没改：不影响进桌面，但软件解码视频时 media.swcodec 会崩溃。另外 17 的缓冲队列不再替调用者去掉 gralloc 3 不收的两个老用途位（`Gralloc3 … invalid usage bits`），只见于老的 OMX 和软件渲染路径，看到这行日志再处理。
 - **15** 没找到挡路的。15 以上默认用 userfaultfd 的垃圾回收，在我们的内核上没跑过；zygote 或 system_server 要是在回收内存时崩溃，先看这里。
-- `android/kernel/build.sh`：`android.config` 里要的选项没生效就停止编译，以前只提示一行。已知在 UML 上没有的五个列在 `KNOWN_OFF`。
+- `android/kernel/build.sh`：`android.config` 里要的选项没生效就停止编译，以前只提示一行。已知在 UML 上没有的列在 `KNOWN_OFF`（当时五个；v142 起只剩调度的 uclamp 两个：RSEQ 官方内核也不开，不再要；PERF_EVENTS、BPF_EVENTS 由补丁 0122 补上，少了会停止编译）。
 
 ### v138：Android 17 不再 5 秒重启一次（没在手机上试过）
 

@@ -575,4 +575,15 @@ public class GpuPassTest {
     assertEquals(GpuCheck.OK, r.parts[0].state);
     assertEquals("取消了", r.parts[1].why);
   }
+
+  /** hwcomposer 崩一次，init 连带杀掉 surfaceflinger：只算一次；安卓 17 的写法也认 */
+  @Test public void guardCountsOwnDeathsOnly() {
+    for (String[] w : new String[][] {{"signal 11", "signal 9"}, {"SIGSEGV", "SIGKILL"}}) {
+      GpuGuard g = new GpuGuard();
+      assertEquals(GpuGuard.NONE, g.line("init: Service 'vendor.hwcomposer-3' (pid 310) received " + w[0], false));
+      assertEquals(GpuGuard.NONE, g.line("init: Sending " + w[1] + " to service 'surfaceflinger' (pid 320) process group...", false));
+      assertEquals(GpuGuard.NONE, g.line("init: Service 'surfaceflinger' (pid 320) received " + w[1], false));
+      assertEquals("又自己崩了一次", GpuGuard.FAIL, g.line("init: Service 'surfaceflinger' (pid 420) received " + w[0], false));
+    }
+  }
 }

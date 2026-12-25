@@ -14,6 +14,7 @@ static int fake_uname(struct utsname *u) {
 #define uname fake_uname
 #define CMDLINE_PATH "/tmp/cmdline"
 #define SDCARD_BIN "/tmp/sdcard-fuse"
+#define DMA_HEAP "/tmp/dma_heap"
 #define BINDER_FS "tmpfs"   // 主机的内核多半没有 binderfs：只看挂了没有、链接对不对
 #define main vinit_main
 #include "vinit.c"
@@ -114,8 +115,22 @@ int main(int argc, char **argv) {
     while (d && readdir(d)) etc0++;
     if (d) closedir(d);
     if (mount("tmpfs", NEWROOT "/dev", "tmpfs", 0, NULL) || mkdir(NEWROOT "/dev/block", 0755)) die("测试用的 /dev");
+    umask(022);   // 内核给 1 号进程的就是这个
+    char_nodes();
     setup_root(0);
     printf("== 检查（API %d）\n", api);
+    static const struct { const char *path; int mode, min; } N[] = {
+        { "/dev/null", 0666, 3 }, { "/dev/random", 0666, 8 }, { "/dev/urandom", 0666, 9 }, { "/dev/ptmx", 0666, 2 },
+        { "/dev/hvc1", 0666, 3 }, { "/dev/kmsg", 0600, 11 },
+    };
+    for (size_t i = 0; i < sizeof N / sizeof N[0]; i++) {
+        char p[64];
+        struct stat st = { 0 };
+        snprintf(p, sizeof p, NEWROOT "%s", N[i].path);
+        CHECK(!stat(p, &st) && S_ISCHR(st.st_mode) && (int)(st.st_mode & 0777) == N[i].mode && (int)minor(st.st_rdev) == N[i].min,
+              "%s 是 %o", N[i].path, st.st_mode & 0777);
+    }
+    CHECK(umask(0) == 0, "umask 要传给第二阶段");
     CHECK(old_api == (api < 34 ? api : 0), "%d", old_api);
     CHECK(prop_sdk("a=1\nx.ro.vendor.build.version.sdk=30\nro.vendor.build.version.sdk=33\n") == 33 && !prop_sdk("sdk=1"), "认版本");
     CHECK(!old_api_of(0) && !old_api_of(28) && old_api_of(29) == 29 && old_api_of(33) == 33 && !old_api_of(34) && !old_api_of(37), "范围");
@@ -123,6 +138,7 @@ int main(int argc, char **argv) {
     CHECK(strstr(fstab, "/dev/block/by-name/userdata /data ext4") && !strstr(fstab, "super") && !!strstr(fstab, "latemount") == (api > 30), "%s", fstab);
     const char *props = cat("/system/build.prop"), *vprops = cat("/vendor/build.prop");
     CHECK(strstr(props, "\nsys.use_memfd=true\n") && strstr(props, "\nqemu.hw.mainkeys=0\n") && strstr(vprops, "\nqemu.hw.mainkeys=0\n"), "属性没加上");
+    CHECK(!!strstr(props, "\ndebug.stagefright.c2-poolmask=786432\n") == (api >= 30 && api < 34), "编解码器的缓冲");
     CHECK(!!strstr(props, "\nro.kernel.qemu.opengles.version=196608\n") == (api <= 30) && !strstr(props, "\nro.kernel.qemu=1"), "GLES 版本");
     const char *rc = cat(api == 29 ? "/init.rc" : "/system/etc/init/hw/init.rc");
     CHECK(strstr(rc, "setprop sys.use_memfd true") && !strstr(rc, "setprop sys.use_memfd false"), "memfd");
@@ -133,6 +149,15 @@ int main(int argc, char **argv) {
     const char *at = getenv("INIT_STARTED_AT");
     CHECK(!at == !in_init("INIT_STARTED_AT") && !at == (api != 29), "%s", at ? at : "没设");
     CHECK(!at || (strspn(at, "0123456789") == strlen(at) && atoll(at) > 0), "%s", at);
+    // GPU 直通时内核有 dma_heap：12 起用它，11 只认 ion，照样要改
+    char mask[64] = "";
+    int was = old_api, heap = open(DMA_HEAP, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    close(heap);
+    old_api = 31;
+    CHECK(heap >= 0 && old_codec(mask, sizeof mask, 0) == 0, "%s", mask);
+    old_api = 30;
+    CHECK(old_codec(mask, sizeof mask, 0) == strlen("debug.stagefright.c2-poolmask=786432\n"), "%s", mask);
+    old_api = was;
     CHECK(disabled("/vendor/etc/init/hw/init.ranchu.rc", "goldfish-logcat"), "logcat 没停");
     CHECK(strstr(cat("/vendor/etc/seccomp_policy/mediaextractor.policy"), "memfd_create: 1"), "解析服务的沙箱");
     CHECK(camera_left() == 0, "相机功能");

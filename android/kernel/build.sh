@@ -79,10 +79,16 @@ kmake defconfig >/dev/null
 kmake olddefconfig >/dev/null
 # 少了它，kmalloc_nolock() 每次都返回空，Android 17 的 netd 开机自检过不去，5 秒重启一次（补丁 0119）
 grep -qx CONFIG_HAVE_ALIGNED_STRUCT_PAGE=y "$B/.config" || { echo "缺 CONFIG_HAVE_ALIGNED_STRUCT_PAGE" >&2; exit 1; }
+# GPU 直通和内核自己的 dma-buf 堆要同时编进去，开机时再二选一（补丁 0124）。0124 之前两者在 Kconfig 里互斥：
+# 源码树没打上 0124 时开了堆，直通会一声不响地没了，手机上只看到 GPU 变慢
+for o in CONFIG_UML_KGSLPT CONFIG_DMABUF_HEAPS_SYSTEM; do
+  grep -qx "$o=y" "$B/.config" || { echo "缺 $o（源码树打上补丁 0124 了吗）" >&2; exit 1; }
+done
 
 # 片段里要的选项，olddefconfig 之后还在不在（依赖不满足会被悄悄丢掉）。少了就停：安卓少一样能力，往往要到手机上开机才看得出来。
-# 已知在 UML 上没有的五个：调度的 uclamp、rseq 要体系结构支持；perf 和跟踪类 BPF 只影响耗电、CPU、GPU 统计，不影响开机
-KNOWN_OFF=" CONFIG_UCLAMP_TASK=y CONFIG_UCLAMP_TASK_GROUP=y CONFIG_RSEQ=y CONFIG_PERF_EVENTS=y CONFIG_BPF_EVENTS=y "
+# 已知在 UML 上没有的两个：调度的 uclamp 要 CPU 调频（schedutil），UML 没有。
+# PERF_EVENTS、BPF_EVENTS 从补丁 0122 起有了，不能再放进来：少了它们，安卓 17 QPR2 的 system_server 每 11 秒崩一次
+KNOWN_OFF=" CONFIG_UCLAMP_TASK=y CONFIG_UCLAMP_TASK_GROUP=y "
 missing=0
 if [ "${VMAP_STACK:-1}" = 0 ] && ! grep -qx '# CONFIG_VMAP_STACK is not set' "$B/.config"; then
   echo "未生效：# CONFIG_VMAP_STACK is not set"; missing=1

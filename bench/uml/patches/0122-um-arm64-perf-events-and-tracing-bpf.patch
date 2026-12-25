@@ -1,0 +1,370 @@
+Subject: [PATCH] um: arm64: perf events and tracing BPF programs, only with um_bpf_trace=1
+
+system_server of Android 17 QPR2 aborts every 11 s or so. It reads the map of
+the platform's gpuMem.bpf through libmeminfo, and that object, like gpuWork,
+memevents and kernelWakelockDuration, does not load: its programs are of the
+types tracepoint and raw_tracepoint, which need BPF_EVENTS, which needs
+PERF_EVENTS, which UML did not have.
+
+Little is missing. HAVE_PERF_EVENTS for the arm64 subarch is two macros: the
+registers of a caller, and those a BPF program sees. Software events and
+tracepoints only, there is no PMU, and irq_work runs from the tick as before.
+BPF_EVENTS no longer insists on kprobes or uprobes here. The program type
+kprobe stays away without them: a uprobe program that loads could still not be
+attached to anything.
+
+Two more things that such programs run into:
+ - bpf_probe_read() and bpf_probe_read_str() exist only where user and kernel
+   addresses do not overlap. Android's memevents calls the latter on its
+   context. Here they read kernel memory, always.
+ - __get_kernel_nofault() and __put_kernel_nofault() cleared the landing pad
+   at the end. An interrupt in the middle of one that did another left the
+   interrupted one without, and its next fault was a panic. Put back what was
+   there. This one is not behind the switch.
+
+Android 14 works without any of this, and its loader would load programs for
+sched_switch. So by default nothing is to be seen: loading the types is
+-EINVAL and perf_event_open() is -ENOSYS, as before. um_bpf_trace=1 on the
+kernel command line, or 1 written to /sys/module/kernel/parameters/um_bpf_trace
+before the BPF loader runs, turns both on.
+
+Only Android 17 (API 37) is known to need it. The platform objects of 15 and 16
+have a program for sched_switch too, so those two are to stay without.
+
+The software events for page, alignment and emulation faults open but always
+read 0: UML's fault path does not count them.
+
+Not booted yet.
+
+diff --git a/arch/arm64/um/Kconfig b/arch/arm64/um/Kconfig
+index b21e9f50e..eb9edd6f7 100644
+--- a/arch/arm64/um/Kconfig
++++ b/arch/arm64/um/Kconfig
+@@ -37,6 +37,15 @@ config UML_ARM64
+ 	# asm/lse.h here), which every aarch64 host runs in user space.
+ 	select HAVE_ALIGNED_STRUCT_PAGE
+ 	#
++	# perf_event_open(2) and, with it, tracing BPF programs (BPF_EVENTS).
++	# Software events and tracepoints only: there is no PMU driver, so a
++	# hardware event is -ENOENT. The software events for page, alignment and
++	# emulation faults can be opened but always read 0: UML's fault path has
++	# no perf_sw_event() and gives handle_mm_fault() no registers. What the
++	# core needs from here is in asm/perf_event.h. Not visible to the guest
++	# unless um_bpf_trace=1, see perf_event.c.
++	select HAVE_PERF_EVENTS
++	#
+ 	# Loadable modules. aarch64 modules are RELA, and the relocation
+ 	# processing is arch/arm64/kernel/module.c reused verbatim -- the same
+ 	# arrangement x86 UML has used for its own module.c for years
+diff --git a/arch/arm64/um/Makefile b/arch/arm64/um/Makefile
+index 64dff13c7..681ae672f 100644
+--- a/arch/arm64/um/Makefile
++++ b/arch/arm64/um/Makefile
+@@ -25,6 +25,8 @@ subarch-$(CONFIG_MODULES) += ../kernel/module.o ../kernel/module-plts.o ../lib/i
+ # memcpy plus the I-cache maintenance that a real CPU still requires.
+ obj-$(CONFIG_MODULES) += patching.o
+ 
++obj-$(CONFIG_PERF_EVENTS) += perf_event.o
++
+ # Built with USER_CFLAGS against host headers rather than kernel headers:
+ # these speak to the host kernel, not to the guest.
+ USER_OBJS := bugs.o fault.o
+diff --git a/arch/arm64/um/asm/perf_event.h b/arch/arm64/um/asm/perf_event.h
+new file mode 100644
+index 000000000..8b7a60a6b
+--- /dev/null
++++ b/arch/arm64/um/asm/perf_event.h
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __UM_ARM64_PERF_EVENT_H
++#define __UM_ARM64_PERF_EVENT_H
++
++/*
++ * In front of arch/arm64/include/asm/perf_event.h on the include path: that
++ * one is for the pt_regs of a kernel at EL1.
++ */
++
++#include <asm/stack_pointer.h>
++#include <asm/ptrace.h>
++
++#ifdef CONFIG_PERF_EVENTS
++
++/*
++ * What a BPF program of type perf_event sees: the registers in the layout of
++ * arm64's uapi. gp[] begins with exactly that (sysdep/ptrace.h).
++ */
++#define perf_arch_bpf_user_pt_regs(r)	((struct user_pt_regs *)(r)->regs.gp)
++
++/*
++ * The registers of a tracepoint, or of a software event the kernel counts:
++ * where it was called, and enough to walk the stack from there. is_user is
++ * what user_mode() looks at. The FP registers behind the struct are not
++ * there: these pt_regs are elements of a per-CPU array.
++ */
++#define perf_arch_fetch_caller_regs(r, __ip)				\
++do {									\
++	PT_REGS_IP(r) = (__ip);						\
++	PT_REGS_X29(r) = (unsigned long)__builtin_frame_address(0);	\
++	PT_REGS_SP(r) = current_stack_pointer;				\
++	PT_REGS_PSTATE(r) = PSR_MODE_EL0t;				\
++	(r)->regs.is_user = 0;						\
++} while (0)
++
++#endif /* CONFIG_PERF_EVENTS */
++
++#endif /* __UM_ARM64_PERF_EVENT_H */
+diff --git a/arch/arm64/um/perf_event.c b/arch/arm64/um/perf_event.c
+new file mode 100644
+index 000000000..6b40d3db5
+--- /dev/null
++++ b/arch/arm64/um/perf_event.c
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * perf_event_open(2) and tracing BPF programs: only on request.
++ *
++ * Android 17's system_server aborts when the maps of the platform's BPF
++ * objects are not there, and those load only if the kernel knows the program
++ * types tracepoint and raw_tracepoint. Android 14 does without all of that,
++ * and it is what works, so it is not to find anything new: programs that load
++ * may be attached, to sched_switch for one, and then they run in the
++ * interpreter, with the runqueue lock held.
++ *
++ * So by default both look as they do in a kernel built without them: a load
++ * is -EINVAL (no such program type), perf_event_open() is -ENOSYS. With
++ * um_bpf_trace=1 on the kernel command line, or written to
++ * /sys/module/kernel/parameters/um_bpf_trace before the BPF loader runs, they
++ * are there. What is loaded or open already stays when it is turned off.
++ *
++ * Only Android 17 (API 37) is known to need it. Android 15 and 16 have a
++ * program for sched_switch as well, and are to be left alone until a log shows
++ * that they need this.
++ */
++#include <linux/filter.h>
++#include <linux/moduleparam.h>
++#include <linux/perf_event.h>
++
++static bool um_bpf_trace;
++core_param(um_bpf_trace, um_bpf_trace, bool, 0644);
++
++bool bpf_arch_prog_type_hidden(enum bpf_prog_type type)
++{
++	switch (type) {
++	case BPF_PROG_TYPE_TRACEPOINT:
++	case BPF_PROG_TYPE_RAW_TRACEPOINT:
++	case BPF_PROG_TYPE_RAW_TRACEPOINT_WRITABLE:
++	case BPF_PROG_TYPE_PERF_EVENT:
++	case BPF_PROG_TYPE_TRACING:
++		return !READ_ONCE(um_bpf_trace);
++	default:
++		return false;
++	}
++}
++
++bool arch_perf_event_open_hidden(void)
++{
++	return !READ_ONCE(um_bpf_trace);
++}
++
++/* perf_arch_bpf_user_pt_regs() hands out gp[] as this struct */
++static_assert(offsetof(struct user_pt_regs, sp) == HOST_SP * sizeof(long));
++static_assert(offsetof(struct user_pt_regs, pc) == HOST_PC * sizeof(long));
++static_assert(offsetof(struct user_pt_regs, pstate) == HOST_PSTATE * sizeof(long));
++static_assert(sizeof(struct user_pt_regs) <= sizeof_field(struct uml_pt_regs, gp));
+diff --git a/arch/um/include/asm/bpf_perf_event.h b/arch/um/include/asm/bpf_perf_event.h
+index 287221342..197d1df52 100644
+--- a/arch/um/include/asm/bpf_perf_event.h
++++ b/arch/um/include/asm/bpf_perf_event.h
+@@ -6,4 +6,14 @@
+  * Kbuild rule to generate the wrapper
+  */
+ 
++#ifdef CONFIG_UML_ARM64
++/*
++ * Programs are built against arm64's uapi, where this is struct user_pt_regs.
++ * UML's own pt_regs ends in a flexible array and cannot be a member anyway.
++ */
++#include <asm/ptrace.h>
++
++typedef struct user_pt_regs bpf_user_pt_regs_t;
++#else
+ #include <asm-generic/bpf_perf_event.h>
++#endif
+diff --git a/arch/um/include/asm/uaccess.h b/arch/um/include/asm/uaccess.h
+index 4417c8b1d..552bf8a28 100644
+--- a/arch/um/include/asm/uaccess.h
++++ b/arch/um/include/asm/uaccess.h
+@@ -37,30 +37,42 @@ static inline int __access_ok(const void __user *ptr, unsigned long size)
+ 	return __addr_range_nowrap(addr, size) && __under_task_size(addr, size);
+ }
+ 
++/*
++ * These two nest: an interrupt (a BPF program at a tracepoint, say) can come
++ * in the middle of one, and does its own reads. What it leaves behind has to
++ * be the landing pad it found, not none, or the next fault of the interrupted
++ * read is a panic. __outer is volatile so that it is in memory after a fault
++ * as well, which arrives with the registers of the faulting instruction.
++ */
+ #define __get_kernel_nofault(dst, src, type, err_label)			\
+ do {									\
++	void * volatile __outer = current->thread.segv_continue;	\
+ 	int __faulted;							\
+ 									\
+ 	___backtrack_faulted(__faulted);				\
+ 	if (__faulted) {						\
++		current->thread.segv_continue = __outer;		\
+ 		*((type *)dst) = (type) 0;				\
+ 		goto err_label;						\
+ 	}								\
+ 	*((type *)dst) = get_unaligned((type *)(src));			\
+ 	barrier();							\
+-	current->thread.segv_continue = NULL;				\
++	current->thread.segv_continue = __outer;			\
+ } while (0)
+ 
+ #define __put_kernel_nofault(dst, src, type, err_label)			\
+ do {									\
++	void * volatile __outer = current->thread.segv_continue;	\
+ 	int __faulted;							\
+ 									\
+ 	___backtrack_faulted(__faulted);				\
+-	if (__faulted)							\
++	if (__faulted) {						\
++		current->thread.segv_continue = __outer;		\
+ 		goto err_label;						\
++	}								\
+ 	put_unaligned(*((type *)src), (type *)(dst));			\
+ 	barrier();							\
+-	current->thread.segv_continue = NULL;				\
++	current->thread.segv_continue = __outer;			\
+ } while (0)
+ 
+ #endif
+diff --git a/include/linux/bpf_types.h b/include/linux/bpf_types.h
+index e5906829a..06e50bf30 100644
+--- a/include/linux/bpf_types.h
++++ b/include/linux/bpf_types.h
+@@ -36,8 +36,10 @@ BPF_PROG_TYPE(BPF_PROG_TYPE_FLOW_DISSECTOR, flow_dissector,
+ 	      struct __sk_buff, struct bpf_flow_dissector)
+ #endif
+ #ifdef CONFIG_BPF_EVENTS
++#if defined(CONFIG_KPROBE_EVENTS) || defined(CONFIG_UPROBE_EVENTS)
+ BPF_PROG_TYPE(BPF_PROG_TYPE_KPROBE, kprobe,
+ 	      bpf_user_pt_regs_t, struct pt_regs)
++#endif
+ BPF_PROG_TYPE(BPF_PROG_TYPE_TRACEPOINT, tracepoint,
+ 	      __u64, u64)
+ BPF_PROG_TYPE(BPF_PROG_TYPE_PERF_EVENT, perf_event,
+diff --git a/include/linux/filter.h b/include/linux/filter.h
+index 14acb2455..d4c6b0194 100644
+--- a/include/linux/filter.h
++++ b/include/linux/filter.h
+@@ -1192,6 +1192,7 @@ bool bpf_jit_supports_private_stack(void);
+ bool bpf_jit_supports_timed_may_goto(void);
+ bool bpf_jit_supports_fsession(void);
+ u64 bpf_arch_uaddress_limit(void);
++bool bpf_arch_prog_type_hidden(enum bpf_prog_type type);
+ void arch_bpf_stack_walk(bool (*consume_fn)(void *cookie, u64 ip, u64 sp, u64 bp), void *cookie);
+ u64 arch_bpf_timed_may_goto(void);
+ u64 bpf_check_timed_may_goto(struct bpf_timed_may_goto *);
+diff --git a/include/linux/perf_event.h b/include/linux/perf_event.h
+index 48d851fbd..db3a03084 100644
+--- a/include/linux/perf_event.h
++++ b/include/linux/perf_event.h
+@@ -1226,6 +1226,7 @@ extern void __perf_event_task_sched_in(struct task_struct *prev,
+ 				       struct task_struct *task);
+ extern void __perf_event_task_sched_out(struct task_struct *prev,
+ 					struct task_struct *next);
++extern bool arch_perf_event_open_hidden(void);
+ extern int perf_event_init_task(struct task_struct *child, u64 clone_flags);
+ extern void perf_event_exit_task(struct task_struct *child);
+ extern void perf_event_free_task(struct task_struct *task);
+diff --git a/kernel/bpf/syscall.c b/kernel/bpf/syscall.c
+index 560e7021f..786ab4ee1 100644
+--- a/kernel/bpf/syscall.c
++++ b/kernel/bpf/syscall.c
+@@ -2348,6 +2348,12 @@ static const struct bpf_prog_ops * const bpf_prog_types[] = {
+ #undef BPF_LINK_TYPE
+ };
+ 
++/* An arch can say at run time that a program type is not there */
++bool __weak bpf_arch_prog_type_hidden(enum bpf_prog_type type)
++{
++	return false;
++}
++
+ static int find_prog_type(enum bpf_prog_type type, struct bpf_prog *prog)
+ {
+ 	const struct bpf_prog_ops *ops;
+@@ -2356,7 +2362,7 @@ static int find_prog_type(enum bpf_prog_type type, struct bpf_prog *prog)
+ 		return -EINVAL;
+ 	type = array_index_nospec(type, ARRAY_SIZE(bpf_prog_types));
+ 	ops = bpf_prog_types[type];
+-	if (!ops)
++	if (!ops || bpf_arch_prog_type_hidden(type))
+ 		return -EINVAL;
+ 
+ 	if (!bpf_prog_is_offloaded(prog->aux))
+diff --git a/kernel/events/core.c b/kernel/events/core.c
+index ba5bd6a78..475a091d9 100644
+--- a/kernel/events/core.c
++++ b/kernel/events/core.c
+@@ -13871,6 +13871,12 @@ perf_check_permission(struct perf_event_attr *attr, struct task_struct *task)
+ 	return is_capable || ptrace_may_access(task, ptrace_mode);
+ }
+ 
++/* An arch can say at run time that the system call is not there */
++bool __weak arch_perf_event_open_hidden(void)
++{
++	return false;
++}
++
+ /**
+  * sys_perf_event_open - open a performance event, associate it to a task/cpu
+  *
+@@ -13898,6 +13904,9 @@ SYSCALL_DEFINE5(perf_event_open,
+ 	int f_flags = O_RDWR;
+ 	int cgroup_fd = -1;
+ 
++	if (arch_perf_event_open_hidden())
++		return -ENOSYS;
++
+ 	/* for future expandability... */
+ 	if (flags & ~PERF_FLAG_ALL)
+ 		return -EINVAL;
+diff --git a/kernel/trace/Kconfig b/kernel/trace/Kconfig
+index 084f34dc6..9ab53c17b 100644
+--- a/kernel/trace/Kconfig
++++ b/kernel/trace/Kconfig
+@@ -852,7 +852,7 @@ config EPROBE_EVENTS
+ 
+ config BPF_EVENTS
+ 	depends on BPF_SYSCALL
+-	depends on (KPROBE_EVENTS || UPROBE_EVENTS) && PERF_EVENTS
++	depends on (KPROBE_EVENTS || UPROBE_EVENTS || UML_ARM64) && PERF_EVENTS
+ 	bool
+ 	default y
+ 	help
+diff --git a/kernel/trace/bpf_trace.c b/kernel/trace/bpf_trace.c
+index 75495a5c3..227534a06 100644
+--- a/kernel/trace/bpf_trace.c
++++ b/kernel/trace/bpf_trace.c
+@@ -1285,6 +1285,18 @@ bpf_tracing_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)
+ 	case BPF_FUNC_probe_read_str:
+ 		return security_locked_down(LOCKDOWN_BPF_READ_KERNEL) < 0 ?
+ 		       NULL : &bpf_probe_read_compat_str_proto;
++#elif defined(CONFIG_UML_ARM64)
++	/*
++	 * Android's programs still call these two, on their context, which is
++	 * kernel memory. Which addresses are the guest's depends on the layout
++	 * chosen at boot, so here they always read the kernel's.
++	 */
++	case BPF_FUNC_probe_read:
++		return security_locked_down(LOCKDOWN_BPF_READ_KERNEL) < 0 ?
++		       NULL : &bpf_probe_read_kernel_proto;
++	case BPF_FUNC_probe_read_str:
++		return security_locked_down(LOCKDOWN_BPF_READ_KERNEL) < 0 ?
++		       NULL : &bpf_probe_read_kernel_str_proto;
+ #endif
+ 	case BPF_FUNC_get_func_ip:
+ 		return &bpf_get_func_ip_proto_tracing;

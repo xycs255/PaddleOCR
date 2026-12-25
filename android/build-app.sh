@@ -58,13 +58,17 @@ install -m 0755 "$HERE/.work/turnip/libvulkan_vm.so" "$APP/jniLibs/arm64-v8a/lib
 install -m 0755 "$HERE/.work/turnip/gpu-hello" "$APP/jniLibs/arm64-v8a/libgpuhello.so"
 
 R="$HERE/.work/vinitroot-bionic"; rm -rf "$R" && mkdir -p "$R"
-"$NB/aarch64-linux-android30-clang" -static -O2 -Wall -s -o "$R/vinit" "$HERE/vinit/vinit.c"
+# 有函数没人调就停下：多半是合并时丢了 main() 里的一句（例如 char_nodes()），那样的包不能发
+"$NB/aarch64-linux-android30-clang" -static -O2 -Wall -Werror=unused-function -s -o "$R/vinit" "$HERE/vinit/vinit.c"
 # 安卓 10 的内部存储（见 vinit/sdcard.c）
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -Wextra -s -o "$R/sdcard-fuse" "$HERE/vinit/sdcard.c"
 # GPU 转发自检（见 gpu/kgslpt-selftest.c）：vinit 在 vm.gpu.selftest=1|only 时起它
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -s -I"$HERE/../bench/native" -o "$R/kgslpt-selftest" "$HERE/gpu/kgslpt-selftest.c"
 # 内核能力自测（见 vinit/kcheck.c）：vinit 在 vm.kcheck=only 时起它，离线测试 vinit/kcheck-test.sh
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -Wextra -s -o "$R/kcheck" "$HERE/vinit/kcheck.c"
+# 补空的 BPF 表（见 vinit/bpfmaps.c）：安卓 15 起由 vinit 接在 bpfloader 后面跑，离线测试 vinit/bpfmaps-test.sh。单独一个目录，好整个绑过去
+mkdir -p "$R/bpf"
+"$NB/aarch64-linux-android30-clang" -static -O2 -Wall -Wextra -s -o "$R/bpf/bpfmaps" "$HERE/vinit/bpfmaps.c"
 # 同址模式整程序测试用的小程序（cohost_test 的 C1.9a / C1.10 段，启动参数 cohost_exec=2 时才运行）。
 # 和云端测试同一个编法：静态 glibc。
 clang --target=aarch64-linux-gnu -static -O2 -fuse-ld=lld -s -o "$R/cohost-hello" "$HERE/cohost/cohost-hello.c"

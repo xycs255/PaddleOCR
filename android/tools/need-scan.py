@@ -9,6 +9,7 @@
 """
 import collections, glob, os, re, struct, sys
 # 段名第一截 → (helper 那几行用的类型简称, 程序类型, 挂载点)；名字照 kcheck.c 里的写，不带前缀
+# 跟踪点只查类型，不查挂在哪个事件上：我们的内核有没有那个事件要自己看，表里只单独试了 sched_switch 和 gpu_mem_total
 SEC = {'ingress': ('SK', 'SK', 'INET_INGRESS'), 'egress': ('SK', 'SK', 'INET_EGRESS'), 'cgroupsock': ('SO', 'SO', 'INET_SOCK_CREATE'), 'cgroupsockrelease': ('SO', 'SO', 'INET_SOCK_RELEASE'),
        'bind4': ('SA', 'SA', 'INET4_BIND'), 'bind6': ('SA', 'SA', 'INET6_BIND'), 'connect4': ('SA', 'SA', 'INET4_CONNECT'), 'connect6': ('SA', 'SA', 'INET6_CONNECT'),
        'sendmsg4': ('SA', 'SA', 'UDP4_SENDMSG'), 'sendmsg6': ('SA', 'SA', 'UDP6_SENDMSG'), 'recvmsg4': ('SA', 'SA', 'UDP4_RECVMSG'), 'recvmsg6': ('SA', 'SA', 'UDP6_RECVMSG'),
@@ -28,7 +29,7 @@ fn = os.path.join(os.path.dirname(sys.argv[1]), 'kcheck_fn.h')
 if os.path.exists(fn): checks += open(fn).read()
 have = {}  # 和 need 一样的键 → 那一行的版本范围
 short = lambda x: re.sub(r'^BPF_(PROG_TYPE_|CGROUP_)?', '', x)
-for m in re.finditer(r'^ *\{"([^"]+)", (?:ANY|(\d+), (\d+)), [01], (.*)', checks, re.M):
+for m in re.finditer(r'^ *\{"([^"]+)", (?:ANY|(\d+), (\d+)), [012], (.*)', checks, re.M):
     row, ids = m[4], m[1].split('.')
     if p := re.search(r'PT\((\w+), (\w+)\)', row): k = ('prog', short(p[1]), short(p[2]))
     elif p := re.search(r't_map, BPF_MAP_TYPE_(\w+)', row): k = ('map', p[1])
@@ -76,9 +77,15 @@ TYPE = {'SK': 'SK, 0', 'SO': 'SO, BPF_CGROUP_INET_SOCK_CREATE', 'SA': 'SA, BPF_C
         'SF': 'BPF_PROG_TYPE_SOCKET_FILTER, 0', 'XDP': 'BPF_PROG_TYPE_XDP, BPF_XDP', 'OPS': 'BPF_PROG_TYPE_SOCK_OPS, BPF_CGROUP_SOCK_OPS', 'TP': 'BPF_PROG_TYPE_TRACEPOINT, 0', 'KP': 'BPF_PROG_TYPE_KPROBE, 0',
         'RTP': 'BPF_PROG_TYPE_RAW_TRACEPOINT, 0', 'SYS': 'BPF_PROG_TYPE_SYSCALL, 0'}
 if '--gen' in sys.argv:
+    out = {False: [], True: []}  # True：跟踪类的，还没在手机上跑过，表里要放到最后
     for k, v in sorted(need.items()):
         if k[0] == 'fn' and k[1] in TYPE:
-            print('    {"bpf.fn.%s.%s", %d, %d, %d, t_helper, H(%s, BPF_FUNC_%s), "%s的 bpf 程序要它"},' % (k[1].lower(), k[2], min(v), 99 if max(v) >= 36 else max(v), k in netd, TYPE[k[1]], k[2], 'netd ' if k in netd else '统计用'))
+            # 1 = 开机必需，0 = 只少功能，2 = 有意不做：kprobe 这一类程序不做，它的 helper 也就不算缺
+            kind, zh = (2, 'kprobe 类的程序才用，见 bpf.prog.kprobe') if k[1] == 'KP' else (1, 'netd 的 bpf 程序要它') if k in netd else (0, '统计用的 bpf 程序要它')
+            if k[2] == 'get_current_task_btf': zh += '，以后做（要内核的 BTF）'
+            out[k[1] in ('TP', 'RTP')].append('    {"bpf.fn.%s.%s", %d, %d, %d, t_helper, H(%s, BPF_FUNC_%s), "%s"},' % (k[1].lower(), k[2], min(v), 99 if max(v) >= 36 else max(v), kind, TYPE[k[1]], k[2], zh))
+    print('// need-scan.py --gen 打出来的。kcheck_table.h 包含两次：先是平时就有的，最后（KC_TRACE）是跟踪类的')
+    print('#ifndef KC_TRACE', *out[False], '#else', *out[True], '#endif', sep='\n')
     sys.exit()
 gap = blind = 0
 for k, v in sorted(need.items()):

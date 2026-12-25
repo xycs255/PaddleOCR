@@ -20,7 +20,7 @@ import org.json.JSONObject;
  * <p>只会少带 App 自己加上去的东西（{@link Remedy}），而且只管那一次的命令行和临时的 ramdisk：不写 /data、init_boot 和用户的设置，
  * 不格式化，不听系统的「清空数据」。所以每一样不用它就退回去了。
  *
- * <p>和另外两个看护的分工：GPU 直通开着时总是先怪它（{@link GpuGuard} 自己记，之后一直用兼容图形）；{@link CohostGuard} 只管
+ * <p>和另外两个看护的分工：GPU 直通开着时，看不出是系统自己的毛病就总是先怪它（{@link GpuGuard} 自己记，之后一直用兼容图形）；{@link CohostGuard} 只管
  * 到过桌面的那次；其余没到桌面的都归这里。
  */
 final class BootDoctor {
@@ -58,7 +58,11 @@ final class BootDoctor {
   /** 每次没开成的情况，一次一行 */
   final List<String> steps = new ArrayList<>();
   String evidence = "";
+  /** 第一次没开成的那次的完整日志（logs 里的文件名）：后面几次多半已经换过东西，要看的是它 */
+  String log = "";
   private int boots;
+  /** 上一次没开成是只崩过一次就停了的，崩在哪儿（{@link CrashBlame#key}）；不是是空串 */
+  private String crashed = "";
   /** 实验室、测速对比开的：要的就是这种开法，不自动换方式再开，也不往记录里写 */
   boolean measured;
   /** 这一路用的附加内核参数；已经不带参数的，是被去掉的那些 */
@@ -86,6 +90,7 @@ final class BootDoctor {
     tried.addAll(m.tried);
     steps.addAll(m.steps);
     evidence = m.evidence;
+    log = m.log;
     fresh = false;
   }
 
@@ -124,6 +129,7 @@ final class BootDoctor {
     set(tried, m.tried);
     steps.addAll(0, m.steps);
     if (!m.evidence.isEmpty()) evidence = m.evidence;
+    if (!m.log.isEmpty()) log = m.log;
     fresh = false;
   }
 
@@ -144,6 +150,7 @@ final class BootDoctor {
       case WIPE_REQUEST:
         return stop(v, at, v.cause() + "，App 没有照做，数据没动。可以恢复快照或备份，或者" + ASK);
       case HOST_KILLED:
+        if (v.looping()) return stop(v, at, v.cause() + "。" + (v.systemFault() ? faultText(faultRemedy(v, on)) : MAYBE) + ASK);  // 刚被手机关掉，马上再开多半又被关掉
         return stop(v, at, v.cause() + "，多半是内存不够，或者没停用子进程限制。关掉别的 App 再开");
       case ASKED:
         if (!restart) return new Plan(false, null, v.cause());
@@ -152,18 +159,37 @@ final class BootDoctor {
         return new Plan(true, null, v.cause() + "，照原样再开");
       default:
     }
+    boolean crash = v.kind == BootVerdict.Kind.CRASH && v.blame().where == CrashBlame.Where.SYSTEM;
+    v.again = crash && v.blame().key.equals(crashed);
+    crashed = crash ? v.blame().key : "";
     note(v, at);
-    Remedy r = measured ? null : pick(v, on, at);
-    if (r != null && boots < MAX) {
-      use(r);
-      boots++;
-      return new Plan(true, r, v.cause() + "。这就再开一次：" + r.title);
+    if (v.systemFault()) {
+      Remedy r = measured ? null : faultRemedy(v, on);
+      if (v.blame().memory) resume();
+      if (r != null && boots < MAX) return more(v, r);
+      if (r == Remedy.AGAIN) r = null;
+      String t = tried.isEmpty() ? "" : tried.equals(EnumSet.of(Remedy.AGAIN)) ? "原样再开过一次，还是不行。" : "试过" + String.join("、", names(tried)) + "，还是不行。";
+      return new Plan(false, r, v.cause() + "。" + t + faultText(r) + (r == null ? "" : later(r)) + ASK);
     }
+    // 只崩过一次，不一定是它弄停的：先原样再开一次看看，什么都不怪；下次崩在别处或者没崩，照样一样样换
+    if (crash && fresh && !measured && boots < MAX) return more(v, Remedy.AGAIN);
+    Remedy r = measured ? null : pick(v, on, at);
+    if (r != null && boots < MAX) return more(v, r);
     String t = fresh ? "" : "试过" + String.join("、", names(tried)) + "，还是不行。";
     if (measured) t += "这次是测试开的机，不自动换方式再开。";
-    else if (boots >= MAX) t += "已经自动再开过 " + MAX + " 次，停下了。" + (r != null ? "再点开机先按平时的方式开一次，还不行就接着试：" + r.title + "。" : "");
+    else if (boots >= MAX) t += "已经自动再开过 " + MAX + " 次，停下了。" + (r != null ? later(r) : "");
     else if (fresh) t = pointless(v) ? "换开机方式没有用，没有再试。" : "没有可换的开机方式。";
     return new Plan(false, r, v.cause() + "。" + t + ASK);
+  }
+
+  private static String later(Remedy r) {
+    return "再点开机先按平时的方式开一次，还不行就接着试：" + r.title + "。";
+  }
+
+  private Plan more(BootVerdict v, Remedy r) {
+    use(r);
+    boots++;
+    return new Plan(true, r, v.cause() + "。这就再开一次：" + r.title);
   }
 
   /** 原因很清楚，换开机方式多半没有用 */
@@ -171,11 +197,49 @@ final class BootDoctor {
     return v.selfTest() || v.stuck();
   }
 
-  /** 开了很久没到桌面、被用户停掉的：不自动再开，只定下次先换哪一样。没有可换的是 null */
+  private static final String MAYBE = "再开机时 App 会看有没有别的方式可以试。";
+
+  /** 系统自己的毛病。r = 还有哪一样值得换，没有是 null */
+  static String faultText(Remedy r) {
+    return "看起来和图形没有关系" + (r == null || r == Remedy.AGAIN ? "，换开机方式多半没有用。" : "，可能和快速模式有关。");
+  }
+
+  /**
+   * 系统自己的毛病还能怎么办：换图形没有用。自己中止的、Java 异常换什么都是它，最多原样再开一次，看是不是碰巧；
+   * 访问内存出的错说不死，同址模式和加速都会动内存（zygote 的 JIT 线程反复段错误就是这么来的），这两样还没去掉的先去掉。
+   */
+  private Remedy faultRemedy(BootVerdict v, Set<Remedy> on) {
+    if (v.blame().memory) {
+      Set<Remedy> t = EnumSet.copyOf(tried);
+      if (later != null) t.addAll(later.tried);
+      for (Remedy r : FAULT) if (on.contains(r) && !t.contains(r)) return r;
+      if (t.contains(Remedy.ACCEL) || t.contains(Remedy.SAFE)) return null;
+    }
+    return tried.contains(Remedy.AGAIN) ? null : Remedy.AGAIN;
+  }
+
+  /** 还开着，但已经看得出开不成了：马上说，虚拟机留着（停不停用户定）。on = 这次带着哪些能不带的 */
+  String loopText(BootVerdict v, Set<Remedy> on) {
+    Remedy r = !v.systemFault() || measured ? null : faultRemedy(v, on);
+    // 带着直通、还不知道崩在哪儿：查出来是图形的，App 会马上自己换兼容图形重启，先别说没救了
+    boolean looking = !v.blame().known() && on.contains(Remedy.GPU) && !measured && boots < MAX && !tried.contains(Remedy.GPU);
+    return v.cause() + (looking ? "。App 还在查崩在哪儿，过一两分钟还是这样就可以关机了。" : "。再等也开不到桌面，可以关机了。") + (v.systemFault() ? faultText(r) + (r == null || r == Remedy.AGAIN ? "" : "关掉再开机时会先用：" + r.title + "。") : measured ? "" : MAYBE) + ASK;
+  }
+
+  /** 图形的库反复崩、又带着 GPU 直通：换成兼容图形走的是另一套驱动，值得马上重启换一次 */
+  boolean gpuFirst(BootVerdict v) {
+    return v.looping() && v.blame().where == CrashBlame.Where.GRAPHICS && !measured && boots < MAX && !tried.contains(Remedy.GPU);
+  }
+
+  /** 开了很久没到桌面、或者反复崩溃，被用户停掉的：不自动再开，只定下次先换哪一样。没有可换的是 null */
   Remedy stalled(BootVerdict v, Set<Remedy> on, String at) {
     boolean data = v.kind == BootVerdict.Kind.DATA_ERROR || v.kind == BootVerdict.Kind.WIPE_REQUEST;
     note(v, at);
-    Remedy r = data ? null : pick(v, on, at);
+    Remedy r = data ? null : v.systemFault() ? faultRemedy(v, on) : pick(v, on, at);
+    if (v.systemFault()) {
+      if (v.blame().memory) resume();
+      if (r == Remedy.AGAIN) r = null;  // 一次开机里已经崩了好几次，都一样
+    }
     if (r != null) use(r);
     return r;
   }
@@ -183,16 +247,16 @@ final class BootDoctor {
   private static final Remedy[] USUAL = {Remedy.GPU, Remedy.AGAIN, Remedy.ACCEL, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
       // 安卓的 init 都没起来：先看改过启动过程的两样
       EARLY = {Remedy.GPU, Remedy.AGAIN, Remedy.RAMDISK, Remedy.ARGS, Remedy.ACCEL, Remedy.SAFE, Remedy.BACK},
-      // 等了十分钟才停掉的，不像是碰巧：先不带加速
+      // 等了十分钟才停掉的、一次开机里反复崩溃的，不像是碰巧：先不带加速
       SLOW = {Remedy.GPU, Remedy.ACCEL, Remedy.AGAIN, Remedy.SAFE, Remedy.RAMDISK, Remedy.ARGS, Remedy.BACK},
-      SELF_TEST = {Remedy.ACCEL};
+      SELF_TEST = {Remedy.ACCEL}, FAULT = {Remedy.ACCEL, Remedy.SAFE};
 
   private Remedy pick(BootVerdict v, Set<Remedy> on, String at) {
     if (v.stuck()) return null;
     if (!v.selfTest()) resume();
     boolean early = at.equals(VmEngine.STAGES[0][1]) || at.equals(VmEngine.STAGES[1][1]);
-    for (Remedy r : v.selfTest() ? SELF_TEST : v.kind == BootVerdict.Kind.STALLED ? SLOW : early ? EARLY : USUAL)
-      if (!tried.contains(r) && (r == Remedy.AGAIN ? fresh : r == Remedy.BACK ? !plain : on.contains(r))) return r;
+    for (Remedy r : v.selfTest() ? SELF_TEST : v.kind == BootVerdict.Kind.STALLED || v.kind == BootVerdict.Kind.LOOP && v.ours ? SLOW : early ? EARLY : USUAL)
+      if (!tried.contains(r) && !(r == Remedy.GPU && v.notGpu()) && (r == Remedy.AGAIN ? fresh : r == Remedy.BACK ? !plain : on.contains(r))) return r;
     return null;
   }
 
@@ -250,6 +314,8 @@ final class BootDoctor {
     /** 上次这样能到桌面，和那时去掉的附加内核参数；没有是空的 */
     private final Set<Remedy> good = EnumSet.noneOf(Remedy.class);
     private String goodArgs = "";
+    /** 第一次没开成的日志（logs 里的文件名）；没有是空串 */
+    String log = "";
 
     /** before = 之前的记录，没有是 null：能到桌面的办法从它那里接过来 */
     Memory(String key, String state, BootDoctor d, String text, Memory before, long time) {
@@ -257,6 +323,7 @@ final class BootDoctor {
       off.addAll(d.off);
       tried.addAll(d.tried);
       steps.addAll(d.steps);
+      log = d.log;
       if (state.equals(WORKS)) keep(off, args);
       else if (before != null) keep(before.good, before.goodArgs);
     }
@@ -297,7 +364,7 @@ final class BootDoctor {
     void save(File f) throws IOException {
       try {
         JSONObject j = new JSONObject().put("key", key).put("state", state).put("text", text).put("evidence", evidence).put("args", args).put("time", time)
-            .put("off", ids(off)).put("tried", ids(tried)).put("steps", new JSONArray(steps)).put("good", ids(good)).put("goodArgs", goodArgs);
+            .put("off", ids(off)).put("tried", ids(tried)).put("steps", new JSONArray(steps)).put("good", ids(good)).put("goodArgs", goodArgs).put("log", log);
         SparseFiles.writeAtomic(f, j.toString().getBytes(StandardCharsets.UTF_8));
       } catch (JSONException e) {
         throw new IOException(e);
@@ -327,6 +394,7 @@ final class BootDoctor {
           if (has(j.optJSONArray("good"), r)) m.good.add(r);
         }
         m.goodArgs = j.optString("goodArgs");
+        m.log = new File(j.optString("log")).getName();
         JSONArray s = j.optJSONArray("steps");
         for (int i = 0; s != null && i < s.length(); i++) m.steps.add(s.getString(i));
         return m;
@@ -340,6 +408,11 @@ final class BootDoctor {
       return false;
     }
 
+    /** 上次没开成的原因，放在摘要第一行；现在能开就是空串 */
+    String headline() {
+      return state.equals(WORKS) || steps.isEmpty() ? "" : "上次没开成，" + steps.get(steps.size() - 1);
+    }
+
     /** 诊断摘要里的一节。trying = 现在就在试：用户停掉、App 被杀以后，记着的还是「正在试」 */
     String section(boolean trying) {
       StringBuilder b = new StringBuilder("==自动恢复==\n").append(new java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.ROOT).format(new java.util.Date(time))).append(' ');
@@ -347,7 +420,8 @@ final class BootDoctor {
       b.append(state.equals(WORKS) ? "到桌面了，用的是：" + way : state.equals(NEXT) ? "下次开机用：" + way : state.equals(MORE) ? "没试完，下次开机先按平时的方式，不行再接着试。最后用的是：" + way : state.equals(TRYING) ? (trying ? "正在试：" : "试到一半就停了：") + way : "停下了：" + text).append('\n');
       if (!usable() && !good.isEmpty()) b.append("  以前能到桌面的：").append(String.join("、", names(good))).append("，下次开机还用它\n");
       for (int i = 0; i < steps.size(); i++) b.append("  ").append(i + 1).append(". ").append(LogDigest.cut(steps.get(i), 200)).append('\n');
-      if (!evidence.isEmpty()) b.append("  第一次的日志：").append(evidence).append('\n');
+      if (!log.isEmpty()) b.append("  第一次没开成的完整日志：日志页「历史」里的 ").append(log).append("（请一起发来）\n");
+      if (!evidence.isEmpty()) b.append("  第一次的日志里说明原因的一行：").append(evidence).append('\n');
       return b.toString();
     }
   }

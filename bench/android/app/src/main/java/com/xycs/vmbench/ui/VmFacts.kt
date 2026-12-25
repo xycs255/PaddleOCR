@@ -55,14 +55,15 @@ fun failedHistory(c: VmConfig): List<FailInfo> {
 
 /**
  * 上一次开机没开完就停了：这次 App 运行里刚失败（引擎当前台是它、状态是出错、没在跑），
- * 或最新一份失败记录比最近一次开机（lastRun，减 60 秒容差）新。更早的失败记录不算。
+ * 或最新一份失败记录比最近一次开机（lastRun）新。更早的失败记录不算：自动再开的那次开好了，前面没成的就不提了。
+ * 看文件的修改时间，文件名里只到秒，再开一次常常就在同一秒里。
  */
 fun lastBootFailed(c: VmConfig): Boolean {
   val e = engine
   if (e.isRunning(c)) return false
   if (e.current?.id == c.id && e.level == VmEngine.ERR) return true
   val newest = failedHistory(c).firstOrNull() ?: return false
-  return c.lastRun > 0 && newest.atMs >= c.lastRun - 60_000
+  return c.lastRun > 0 && newest.file.lastModified() >= c.lastRun
 }
 
 /** 上次没成时停在第几步（0 起）：引擎当前台是这台就取引擎的，否则取最新一份失败记录里的；不知道是 null */

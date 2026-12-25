@@ -1,5 +1,6 @@
 package com.xycs.vmbench;
 
+import java.util.HashSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -22,10 +23,12 @@ final class GpuGuard {
 
   /** vinit 在挂分区之前发现走不通：打这一行然后关机（vinit.c 的 gpu_fail） */
   private static final Pattern GUEST = Pattern.compile("^vinit: VMGPU FAIL (\\S+) ?(.*)$");
-  private static final Pattern DEATH = Pattern.compile("Service '(surfaceflinger|vendor\\.hwcomposer[^']*)'.* (?:exited|received signal)");
+  private static final Pattern GFX = Pattern.compile("surfaceflinger|vendor\\.hwcomposer.*");
 
   private boolean done, retry;
   private int deaths;
+  /** init 主动杀的（「服务名 pid」）：hwcomposer 崩一次，init 会连带重启 surfaceflinger，那不是又崩了一次 */
+  private final HashSet<String> killed = new HashSet<>();
   private String why;
 
   private int fail(String w) {
@@ -43,7 +46,15 @@ final class GpuGuard {
       retry = true;
       return fail(reason(m.group(1), m.group(2)));
     }
-    if (raw.contains("Service '") && DEATH.matcher(raw).find() && ++deaths >= DEATHS) return fail("图形服务在开机途中连着退出了 " + DEATHS + " 次");
+    if (raw.contains("Sending ")) {
+      Matcher m = LogDigest.Loops.KILL.matcher(raw);
+      if (m.find() && GFX.matcher(m.group(1)).matches()) killed.add(m.group(1) + " " + m.group(2));
+      return NONE;
+    }
+    if (!raw.contains("Service '")) return NONE;
+    Matcher m = LogDigest.Reboots.ENDED.matcher(raw);
+    if (m.find() && GFX.matcher(m.group(1)).matches() && !killed.remove(m.group(1) + " " + m.group(2)) && ++deaths >= DEATHS)
+      return fail("图形服务在开机途中连着退出了 " + DEATHS + " 次");
     return NONE;
   }
 
@@ -53,6 +64,11 @@ final class GpuGuard {
 
   synchronized int slow() {
     return done ? NONE : fail("开机超过 " + SLOW_MS / 60_000 + " 分钟还没开完");
+  }
+
+  /** 看得出是图形的东西在反复崩溃 */
+  synchronized int loop(String cause) {
+    return done ? NONE : fail(cause);
   }
 
   /** 进程结束了（或者虚拟机自己要求重启）。asked = 用户让它停 / 重启的 */
