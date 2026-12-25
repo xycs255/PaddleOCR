@@ -1,165 +1,144 @@
 package com.xycs.vmbench
 
+import android.app.NotificationManager
+import android.os.SystemClock
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import java.util.Locale
 
-// 详情 · 开机中（样稿 S04）：第 N / 10 步、10 段进度、已用时、10 步清单、开好后自动进入画面。
-// 步骤名用 STEP_SHORT，每步用时 = 引擎记的 stageAt[] 的差；没走到的步骤显示「—」。
+// 开机中（v147 样稿 FBooting）：手机图（六段圆环，图形起来后换成真画面）、正在做什么、六步清单、看日志 / 停止开机。
+// 引擎记的是十步，界面并成六步（bootStep6）；每步用了几秒 = stageAt[] 的差。
+
+/** 大字写的「正在……」，下标和 BOOT_STEPS 一样 */
+private val DOING = arrayOf("正在准备系统", "正在启动内核", "正在启动安卓", "正在打开你的数据", "正在准备运行应用", "正在打开画面")
+
+/** 六步各从引擎的哪一步开始（第 0 步在进程起来以前，没有时刻） */
+private val FROM = intArrayOf(-1, 0, 2, 3, 4, 7, VmEngine.DONE)
+
+private data class BootHead(val name: String, val stopping: Boolean, val stage: Int, val live: Boolean) {
+  val step: Int get() = if (stage < 0) 0 else bootStep6(stage).coerceAtMost(5)
+}
 
 @Composable
-fun DetailBooting(c: VmConfig) {
-  AppPage(header = { DetailHeader(c) }) {
-    item("card") { BootCard(c) }
-    item("tabs") { VmTabs(c, VmTab.Overview) }
-    item("err") { DetailErrNote(c) }
-    item("recovery") { RecoveryCallout(c) }
-    item("steps-h") { DetailLabel("开机步骤", "耗时 · 秒") }
-    item("steps") { BootSteps() }
+fun DetailBooting(c: VmConfig, fact: State<VmFact>) {
+  val head by remember(c.id) {
+    derivedStateOf {
+      AppState.tick
+      val e = engine
+      val up = e.isRunning(c)
+      BootHead(c.name, e.shuttingDown, if (up) e.stage else -1, up && e.stage >= 8)
+    }
+  }
+  AppPage(header = { DetailHeader(c) }, bottomBar = { BootBar(c, head.stopping) }) {
+    item("head") { BootTop(c, head, fact) }
+    item("say") { BootSay(c, head) }
+    item("steps") { BootSteps(head) }
+    item("notes") {
+      Column {
+        DetailErrNote(c)
+        RecoveryCallout(c)
+      }
+    }
     item("auto") { BootAutoEnter(c) }
   }
 }
 
-/** 开机进度卡：缩略图（圆环 n/10，图形起来后换成真画面）+ 第几步 + 10 段条 + 已用时 + 两个按钮 */
 @Composable
-private fun BootCard(c: VmConfig) {
-  AppState.tick
+private fun BootTop(c: VmConfig, h: BootHead, fact: State<VmFact>) {
   val p = LocalPal.current
-  val e = engine
-  val stage = e.stage.coerceIn(0, VmEngine.STAGES.size - 1)
-  val n = VmEngine.STAGES.size
-  val shutting = e.shuttingDown
-  val r = e.screenSize(c)
-  val tw = 140.dp
-  val th = tw * r[1] / r[0]
-  val phase = if (shutting) VmPhase.ShuttingDown else VmPhase.Booting
-  val live = e.isRunning(c) && e.stage >= 8
-  AppCard(radius = Dim.R32, padding = PaddingValues(20.dp), elevated = true) {
-    Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-      PhoneThumb(
-        c, tw, phase, bootStep = stage + 1, allowLive = true,
-        desc = if (live) "进入${c.name}的画面" else "画面还没出来，开机进度第 ${stage + 1} 步，共 $n 步",
-        onClick = if (live) ({ AppState.go(Route.Screen(c.id)) }) else null,
-      )
-      Column(Modifier.weight(1f).heightIn(min = th), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        StatusPill(if (shutting) PillKind2.ShuttingDown else PillKind2.Booting, if (shutting) "正在关机" else "开机中")
-        Column {
-          val head = buildAnnotatedString {
-            withStyle(SpanStyle(fontSize = 18.sp, fontWeight = FontWeight.Bold, color = p.text)) { append("第 ") }
-            withStyle(SpanStyle(fontSize = 18.sp, fontWeight = FontWeight.Bold, color = p.text, fontFamily = FontFamily.Monospace)) { append("${stage + 1}") }
-            withStyle(SpanStyle(fontSize = 18.sp, fontWeight = FontWeight.Bold, color = p.text)) { append(" / $n 步") }
-          }
-          TRich(head, 18, p.text, lineHeight = 1.35f)
-          T("· ${STEP_SHORT[stage]}", 13, p.text2, lineHeight = 19)
-        }
-        SegmentBar(
-          total = n, done = stage, current = stage,
-          modifier = Modifier.semantics { contentDescription = "开机进度第 ${stage + 1} 步，共 $n 步" },
-        )
-        Spacer(Modifier.weight(1f))
-        T("已用时", 12, p.text3)
-        BootElapsed(c)
-        DetailDivider()
-        Row(verticalAlignment = Alignment.Top) {
-          AppIcon(Ic.Bell, null, p.text2, 14.dp, Modifier.padding(top = 2.dp))
-          Spacer(Modifier.width(8.dp))
-          // 通知开着才说「好了会通知你」
-          // （系统层面把本 App 的通知关了的，也不能许诺「会通知」；通知开关每次进页面查一次）
-          val sysNotify = remember { runCatching { store.ctx.getSystemService(android.app.NotificationManager::class.java).areNotificationsEnabled() }.getOrDefault(true) }
-          val notify = store.prefs().getBoolean("notifyBoot", true) && sysNotify
-          T(if (notify) "可以切到别的 App，好了会通知你" else "可以切到别的 App，开机在后台继续", 12, p.text2, lineHeight = 18, modifier = Modifier.weight(1f))
-        }
-      }
+  PhoneHead(112.dp, 24.dp, 150.dp, { w ->
+    PhoneThumb(
+      c, w, if (h.stopping) VmPhase.ShuttingDown else VmPhase.Booting, bootStep = h.stage + 1, allowLive = true,
+      desc = if (h.live) "进入${h.name}的画面" else "画面还没出来，开机第 ${h.step + 1} 步，共 6 步",
+      onClick = if (h.live) ({ AppState.go(Route.Screen(c.id)) }) else null,
+    )
+  }) { m ->
+    Column(m, verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically)) {
+      StatusPill(if (h.stopping) PillKind2.ShuttingDown else PillKind2.Booting, if (h.stopping) "正在停" else "开机中")
+      Txt(h.name, Ty.PhoneName, modifier = Modifier.semantics { heading() }, maxLines = 3)
+      if (fact.value.system.isNotEmpty()) Txt(fact.value.system, Ty.Value, p.grey)
+      if (h.stage >= 0) BootTimes(c)
     }
-    Spacer(Modifier.height(20.dp))
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-      PillButton("看完整日志", { AppState.go(Route.Log(c.id)) }, Modifier.weight(1f), kind = PillKind.Secondary, icon = Ic.Terminal)
-      PillButton(
-        "强制停止",
-        { AppState.confirm("强制停止？", "开机还没完成，直接结束虚拟机。", "强制停止", danger = true) { engine.forceStop() } },
-        Modifier.weight(1f), kind = PillKind.Danger, icon = Ic.Stop,
-      )
-    }
-    // 进程还没起来：两次开机之间说清楚刚才怎么了，按了停止说正在停（开机线程走到下一步才停）
-    if (e.busy && !e.isRunning(c)) T(e.status, 12, if (e.retrying()) p.warn else p.text3, lineHeight = 18, modifier = Modifier.padding(top = 10.dp))
   }
 }
 
-/** 已用时：每秒走一次；「/ 上次 N 秒」只在这台记过上一次的开机用时时才有 */
+/** 「10:23 开始，已用 48 秒」和上次用了多久 */
 @Composable
-private fun BootElapsed(c: VmConfig) {
+private fun BootTimes(c: VmConfig) {
   val p = LocalPal.current
   val s by rememberElapsedSec()
-  Column {
-    MonoUnit("$s", " 秒", 26, 13)
-    // 上次的用时单独一行：三位数的秒数也不会被挤掉
-    if (c.bootSec > 0) T("上次 ${c.bootSec} 秒", 12, p.text3, maxLines = 1)
+  val at = remember(engine.startedAt) { System.currentTimeMillis() - (SystemClock.elapsedRealtime() - engine.startedAt) }
+  Txt("${fmtTime(at)} 开始，已用 $s 秒", Ty.Value, p.grey)
+  if (c.bootSec > 0) Txt("上次用了 ${c.bootSec} 秒", Ty.Value, p.grey)
+}
+
+@Composable
+private fun BootSay(c: VmConfig, h: BootHead) {
+  val p = LocalPal.current
+  // 通知开着、手机也没关本 App 的通知，才许诺「会通知你」
+  val notify = rememberOff(false) {
+    store.prefs().getBoolean("notifyBoot", true) && store.ctx.getSystemService(NotificationManager::class.java).areNotificationsEnabled()
+  }
+  Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Txt(if (h.stopping) "正在停下来" else DOING[h.step], Ty.Say, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite; heading() })
+    if (!h.stopping) Txt(
+      "第 ${h.step + 1} 步，共 6 步。" + if (notify) "可以先去做别的，开好会通知你。" else "可以先去做别的，开机会在后台继续。", Ty.Body, p.grey,
+    )
+    BootStatus(c)
   }
 }
 
-/** 10 步清单：走完的写用时（秒），正在做的标「进行中」并写已经等了几秒，没到的写「—」 */
+/** 进程还没起来：两次开机之间说清楚刚才怎么了，按了停止说正在停（开机线程走到下一步才停） */
 @Composable
-private fun BootSteps() {
+private fun BootStatus(c: VmConfig) {
   AppState.tick
   val e = engine
-  val stage = e.stage
-  val n = VmEngine.STAGES.size
-  val el by rememberElapsedSec()
-  AppCard(radius = Dim.R24, padding = PaddingValues(horizontal = 18.dp, vertical = 8.dp)) {
-    for (i in 0 until n) {
-      val st = when {
-        i < stage -> StepState.Done
-        i == stage -> StepState.Current
-        else -> StepState.Pending
-      }
-      val trailing = when (st) {
-        // 这一步用的时间 = 下一步出现的时刻 - 这一步出现的时刻
-        StepState.Done -> String.format(Locale.ROOT, "%.1f", maxOf(0.0, e.stageAt[i + 1] - e.stageAt[i]))
-        // 这一步已经走了几秒（stageAt 从进程起算，已用时同源；整秒）
-        StepState.Current -> "${maxOf(0L, el - e.stageAt[i].toLong())}"
-        StepState.Pending -> "—"
-      }
-      val title = if (st == StepState.Current) STEP_SHORT[i] + " · 进行中" else STEP_SHORT[i]
-      val state = when (st) { StepState.Done -> "已完成"; StepState.Current -> "进行中"; StepState.Pending -> "还没到" }
-      // 读屏：整行合成一句，分得清完成 / 进行中 / 没到
-      Box(Modifier.semantics(mergeDescendants = true) { contentDescription = "第 ${i + 1} 步 ${STEP_SHORT[i]}，$state" }) {
-        StepItem(st, i + 1, title, trailing, first = i == 0, last = i == n - 1)
+  if (e.busy && !e.isRunning(c) && e.status.isNotEmpty()) Txt(e.status, Ty.Body, if (e.retrying()) LocalPal.current.ink else LocalPal.current.grey)
+}
+
+/** 六步：走完的写用了几秒，正在做的写等了几秒 */
+@Composable
+private fun BootSteps(h: BootHead) {
+  val e = engine
+  Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 24.dp)) {
+    BOOT_STEPS.forEachIndexed { i, title ->
+      val st = if (h.stopping && i == h.step) StepState.Pending else if (i < h.step) StepState.Done else if (i == h.step) StepState.Current else StepState.Pending
+      val used = if (st != StepState.Done || i == 0) null else (e.stageAt[FROM[i + 1]] - e.stageAt[FROM[i]]).takeIf { it > 0 }?.let { String.format(Locale.ROOT, "%.1f 秒", it) }
+      // 读屏：整行合成一句，分得清做完、正在做、没到
+      val word = when (st) { StepState.Done -> "做完了"; StepState.Current -> "正在做"; StepState.Pending -> "还没到" }
+      Box(Modifier.semantics(mergeDescendants = true) { contentDescription = "第 ${i + 1} 步，$title，$word" }) {
+        StepItem(st, i + 1, title, if (st == StepState.Current) "正在做" else used, first = i == 0, last = i == BOOT_STEPS.lastIndex)
       }
     }
   }
 }
 
-/** 「开好后自动进入画面」：只管这一次开机，没动过就用这台自己的设置（c.autoEnter） */
+/** 「开好后进入画面」：只管这一次开机，没动过就用这台自己的设置（c.autoEnter） */
 @Composable
-private fun BootAutoEnter(c: VmConfig) {
-  AppCard(modifier = Modifier.padding(top = 12.dp), radius = Dim.R24, padding = PaddingValues(0.dp)) {
-    ToggleRow(
-      "开好后自动进入画面", "只对这次开机生效", AppState.autoEnterOnce ?: c.autoEnter,
-      { AppState.autoEnterOnce = it }, divider = false,
-      modifier = Modifier.heightIn(min = 64.dp),
-    )
+private fun BootAutoEnter(c: VmConfig) = ListGroup(Modifier.padding(top = 16.dp)) {
+  ToggleRow("开好后进入画面", "只管这一次开机", AppState.autoEnterOnce ?: c.autoEnter, { AppState.autoEnterOnce = it }, leading = Ic.Screen, divider = false)
+}
+
+@Composable
+private fun BootBar(c: VmConfig, stopping: Boolean) {
+  Row(Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp, bottom = Dim.Bottom), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    PillButton("看日志", { AppState.go(Route.Log(c.id)) }, Modifier.weight(1f), PillKind.Secondary, height = Dim.ButtonBig)
+    PillButton(if (stopping) "强制停止" else "停止开机", { stopVm(c) }, Modifier.weight(1f), PillKind.Quit, height = Dim.ButtonBig)
   }
 }
