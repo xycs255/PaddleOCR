@@ -213,14 +213,13 @@ internal fun DetailErrNote(c: VmConfig) {
 /** 上次开着这台时手机内存不够、App 被关了：说一句，点一下改小内存。不点就什么也不改 */
 @Composable
 internal fun MemHintCard(c: VmConfig, modifier: Modifier = Modifier) {
-  AppState.tick
-  val p = LocalPal.current
-  val m = engine.memHint(c) ?: return
-  val total = remember { store.totalRamMb() }
+  // 自动内存要问系统（binder），放后台
+  val (m, total) = rememberOff<Pair<MemHint?, Long>>(null to 0L, c.id, AppState.tick) { engine.memHint(c) to store.totalRamMb() }
+  if (m == null) return
   val to = MemHint.advice(m.mem, total)
-  AppCard(modifier, radius = Dim.R24, padding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 10.dp)) {
-    T("${m.text(c.name, total)}（${relTime(m.at)}）", 13, p.text, lineHeight = 20)
-    Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+  AppCard(modifier) {
+    Txt("${m.text(c.name, total)}（${relTime(m.at)}）", Ty.Body)
+    Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
       if (to >= 0) PillButton(MemHint.button(to, total), {
         if (!refuseModify(c)) {
           c.memMb = to
@@ -228,8 +227,8 @@ internal fun MemHintCard(c: VmConfig, modifier: Modifier = Modifier) {
           engine.memHintClear(c)
           AppState.host.toast("「${c.name}」下次开机用 ${VmStore.memText(store.memMb(c))} 内存")
         }
-      }, Modifier.weight(1f), height = 44.dp) else Spacer(Modifier.weight(1f))
-      LinkButton("知道了", { engine.memHintClear(c) }, tint = p.text2)
+      }, Modifier.weight(1f), PillKind.Secondary) else Spacer(Modifier.weight(1f))
+      LinkButton("知道了", { engine.memHintClear(c) })
     }
   }
 }

@@ -39,12 +39,17 @@ fun startVm(c: VmConfig, openDetail: Boolean = true) {
   if (openDetail && AppState.top != Route.Detail(c.id)) AppState.go(Route.Detail(c.id))
 }
 
+/** 关机（先确认）。正在关 = 强制停止；还没开完 = 停止开机 */
 fun stopVm(c: VmConfig) {
   if (engine.shuttingDown) {
-    AppState.confirm("强制停止？", "相当于拔电源，没保存的数据会丢，/data 一般不会坏。", "强制停止", danger = true) { engine.forceStop() }
+    AppState.confirm("强制停止？", "相当于拔电源，没保存的内容会丢，已经存好的一般不会坏。", "强制停止", danger = true) { engine.forceStop() }
     return
   }
-  AppState.confirm("关机「${c.name}」？", "让安卓自己关机（30 秒没关掉就直接停）。", "关机") { engine.shutdown() }
+  if (!engine.booted()) {
+    AppState.dialog = DialogSpec("停止开机？", "下次要从头开。", "停止", danger = true, cancel = "继续开机", onConfirm = { engine.shutdown() })
+    return
+  }
+  AppState.confirm("关掉${c.name}？", "没保存的内容会丢。", "关机") { engine.shutdown() }
 }
 
 fun uptime(): String {

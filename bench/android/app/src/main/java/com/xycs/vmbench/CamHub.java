@@ -96,6 +96,8 @@ final class CamHub {
   /** 驱动连上来问过有哪些相机 */
   volatile boolean ready;
   private volatile String now = "", problem;
+  /** 正在给手机镜头的画面 */
+  private volatile boolean real;
   private volatile boolean asked;
 
   CamHub(Phone phone, Out out, Turned turned, Runnable changed) {
@@ -310,6 +312,7 @@ final class CamHub {
     }
     problem = trouble;
     asked = !live.isEmpty();
+    real = using != 0 && trouble == null;
     now = using != 0 && trouble == null ? (front ? "前置相机" : "后置相机") : asked && vm != null && PICTURE.equals(vm.camera) ? "图片代替相机" : "";
     changed.run();
   }
@@ -334,6 +337,11 @@ final class CamHub {
   /** 现在在给什么；空的 = 没在给 */
   String now() {
     return now;
+  }
+
+  /** 正在把手机镜头的画面给它（图片代替不算） */
+  boolean real() {
+    return real;
   }
 
   /** 虚拟机里有 App 正开着相机（给没给另说） */

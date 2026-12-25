@@ -118,6 +118,7 @@ final class DevHub {
   /** 传感器驱动连上、而且说得出有没有人在用（开着却是 false = 这个系统里没接上） */
   volatile boolean sensorsReady;
   private volatile String sensorsNow = "", locationNow = "";
+  private volatile int given;
   private volatile Trouble problem;
   private volatile boolean asked;
 
@@ -341,6 +342,7 @@ final class DevHub {
     asked = open;
     phone.cancel(again);
     if (open && (FIXED.equals(c) || locating != NONE)) phone.post(again, Math.max(0, warmAt - phone.now()));
+    given = open ? locating : NONE;
     String now = !open ? "" : FIXED.equals(c) ? "指定位置" : locating == FINE ? "真实位置" : locating == COARSE ? "模糊位置" : "";
     if (!now.equals(locationNow) || open) {
       locationNow = now;
@@ -431,6 +433,11 @@ final class DevHub {
   /** 现在给的是哪种位置；空的 = 没在给 */
   String locationNow() {
     return locationNow;
+  }
+
+  /** 正在把手机自己的位置给它：FINE 准确的，COARSE 大概的；NONE = 没有（给的是选的地方、或者没 App 在要） */
+  int locationGiven() {
+    return given;
   }
 
   /** 虚拟机里有 App 正在要定位（给没给另说） */

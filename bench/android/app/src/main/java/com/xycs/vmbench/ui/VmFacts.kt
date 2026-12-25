@@ -82,6 +82,19 @@ fun failReason(status: String): String = status.removePrefix("开机失败：").
 /** 开机 10 步的短名（下标 = VmEngine 的 stage） */
 val STEP_SHORT = arrayOf("内核", "挂载分区", "安卓 init 启动", "servicemanager", "/data 已挂载", "APEX", "zygote 启动", "图形服务", "开机动画", "启动完成")
 
+/** 给人看的六步（首页、开机页、没开起来页的圆环和分段条都用它） */
+val BOOT_STEPS = arrayOf("准备系统", "启动内核", "启动安卓", "打开你的数据", "准备运行应用", "打开画面")
+
+/** 引擎的 stage（0 到 9，已经走到哪）→ 六步里正在做的那一步（0 到 5；开完是 6）。进程还没起来时用 0 */
+fun bootStep6(stage: Int): Int = when {
+  stage >= VmEngine.DONE -> 6
+  stage >= 7 -> 5
+  stage >= 4 -> 4
+  stage == 3 -> 3
+  stage == 2 -> 2
+  else -> 1
+}
+
 /** 运行方式的名字：开着时是这次开机用的，没开时是现在选的 */
 fun runModeLabel(): String = if (runModeIsBeta()) "快速模式" else "安全模式"
 

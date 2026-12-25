@@ -246,6 +246,18 @@ final class VmGfx {
     return surface != null && loaded;
   }
 
+  /** 现在能不能 {@link #borrowSurface} */
+  static synchronized boolean canBorrow() {
+    return loaded && fake == null && surface == null;
+  }
+
+  /** 首页的静态小图：没有别的窗口接着时接上 s，渲染器马上画一帧；已经有窗口、或渲染器没起来就不接，返回 false。用完 {@link #releaseSurface} */
+  static synchronized boolean borrowSurface(Surface s, int width, int height) {
+    if (!canBorrow()) return false;
+    setSurface(s, width, height);
+    return true;
+  }
+
   /** 只在当前用的还是这个 surface 时断开（换页时新画面可能已经先接上了） */
   static synchronized void releaseSurface(Surface s) {
     if (surface == s) setSurface(null, 0, 0);

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -42,6 +43,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
@@ -86,17 +88,18 @@ fun SegmentBar(
   total: Int = 10,
   done: Int,
   current: Int? = null,
-  doneColor: Color = LocalPal.current.warn,
-  currentColor: Color = LocalPal.current.warn,
+  doneColor: Color = LocalPal.current.green,
+  currentColor: Color = LocalPal.current.violet,
   failedAt: Int? = null,
-  height: Dp = 5.dp,
-  gap: Dp = 3.dp,
+  height: Dp = 6.dp,
+  gap: Dp = 4.dp,
   blinkCurrent: Boolean = true,
   modifier: Modifier = Modifier,
+  desc: String? = null,
 ) {
   val p = LocalPal.current
   val blink: State<Float>? = if (current != null && blinkCurrent) rememberBlink() else null
-  Canvas(modifier.fillMaxWidth().height(height)) {
+  Canvas(modifier.fillMaxWidth().height(height).then(if (desc != null) Modifier.semantics { contentDescription = desc } else Modifier)) {
     val g = gap.toPx()
     val w = (size.width - g * (total - 1)) / total
     val r = CornerRadius(minOf(3.dp.toPx(), size.height / 2))
@@ -105,6 +108,7 @@ fun SegmentBar(
         failedAt != null && i == failedAt -> p.danger
         i == current && failedAt == null -> currentColor.copy(alpha = blink?.value ?: 1f)
         i < done -> doneColor
+        failedAt != null -> p.edge
         else -> p.track
       }
       drawRoundRect(col, Offset(i * (w + g), 0f), Size(w, size.height), r)
@@ -114,7 +118,7 @@ fun SegmentBar(
 
 /** 圆环进度（开机缩略图里的 n/10）：起点在正上方，圆头 */
 @Composable
-fun ProgressRing(fraction: Float, size: Dp = 76.dp, stroke: Dp = 5.dp, color: Color = LocalPal.current.warn, modifier: Modifier = Modifier) {
+fun ProgressRing(fraction: Float, size: Dp = 76.dp, stroke: Dp = 5.dp, color: Color = LocalPal.current.violet, modifier: Modifier = Modifier) {
   val p = LocalPal.current
   val d = LocalDensity.current
   val st = remember(stroke, d) { Stroke(width = with(d) { stroke.toPx() }, cap = StrokeCap.Round) }
@@ -133,32 +137,20 @@ enum class StepState { Done, Current, Pending }
 
 /** 步骤圆点：完成 = 绿底对勾，进行中 = 橙环（会呼吸）+ 数字，还没到 = 灰环 + 数字 */
 @Composable
-fun StepNode(state: StepState, number: Int, size: Dp = 24.dp, pulse: Boolean = true) {
+fun StepNode(state: StepState, number: Int, size: Dp = 22.dp, pulse: Boolean = true) {
   val p = LocalPal.current
-  val pu: State<Float>? = if (state == StepState.Current && pulse) rememberPulse() else null
   Box(
-    Modifier.size(size).drawBehind {
-      if (pu != null) drawCircle(p.warn.copy(alpha = 0.5f * (1f - pu.value)), radius = this.size.minDimension / 2 + 7.dp.toPx() * pu.value)
-    }.clip(CircleShape).background(
-      when (state) {
-        StepState.Done -> p.success
-        StepState.Current -> p.warnBg
-        StepState.Pending -> Color.Transparent
-      },
-    ).then(
+    Modifier.size(size).clip(CircleShape).then(
       when (state) {
         StepState.Done -> Modifier
-        StepState.Current -> Modifier.border(2.dp, p.warn, CircleShape)
-        StepState.Pending -> Modifier.border(2.dp, p.border, CircleShape)
+        StepState.Current -> Modifier.background(p.violet)
+        StepState.Pending -> Modifier.border(1.5.dp, p.edge, CircleShape)
       },
     ),
     contentAlignment = Alignment.Center,
   ) {
-    when (state) {
-      StepState.Done -> AppIcon(Ic.Check, null, p.bg, size * 0.6f)
-      StepState.Current -> T(number.toString(), (size.value * 0.5f).toInt().coerceAtLeast(10), p.warn, FontWeight.Medium, mono = true, lineHeight = 14)
-      StepState.Pending -> T(number.toString(), (size.value * 0.42f).toInt().coerceAtLeast(10), p.text3, FontWeight.Medium, mono = true, lineHeight = 14)
-    }
+    if (state == StepState.Done) AppIcon(Ic.Check, null, p.green, size)
+    else Txt(number.toString(), Ts(12, 16, FontWeight.SemiBold), if (state == StepState.Current) p.onViolet else p.grey, maxLines = 1)
   }
 }
 
@@ -175,34 +167,21 @@ fun StepItem(
   detail: String? = null,
   first: Boolean = false,
   last: Boolean = false,
-  gutter: Dp = 24.dp,
+  gutter: Dp = 22.dp,
   content: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
   val p = LocalPal.current
-  val nodeSize = if (gutter >= 32.dp) 32.dp else 24.dp
-  val upper = if (state == StepState.Pending) p.track else p.successHalo
-  val lower = if (state == StepState.Done) p.successHalo else p.track
-  Row(Modifier.height(IntrinsicSize.Min)) {
-    Box(
-      Modifier.width(gutter).fillMaxHeight().drawBehind {
-        val cx = size.width / 2
-        val cy = nodeSize.toPx() / 2
-        val w = 2.dp.toPx()
-        if (!first) drawLine(upper, Offset(cx, 0f), Offset(cx, cy), w)
-        if (!last) drawLine(lower, Offset(cx, cy), Offset(cx, size.height), w)
-      },
-      contentAlignment = Alignment.TopCenter,
-    ) { StepNode(state, number, nodeSize) }
-    Column(Modifier.weight(1f).padding(start = 12.dp, bottom = if (last) 0.dp else 14.dp)) {
-      Row(Modifier.height(nodeSize), verticalAlignment = Alignment.CenterVertically) {
-        T(title, 15, if (state == StepState.Pending) p.text2 else p.text, if (state == StepState.Current) FontWeight.Bold else FontWeight.SemiBold,
-          maxLines = 1, modifier = Modifier.weight(1f))
+  Row(Modifier.padding(bottom = if (last) 0.dp else 24.dp)) {
+    Box(Modifier.width(Dim.IconRow).heightIn(min = 24.dp), contentAlignment = Alignment.Center) { StepNode(state, number) }
+    Column(Modifier.weight(1f).padding(start = Dim.IconGap)) {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Txt(title, if (state == StepState.Current) Ts(16, 24, FontWeight.Bold) else Ty.Row, if (state == StepState.Pending) p.grey else p.ink, Modifier.weight(1f))
         if (trailing != null) {
           Spacer(Modifier.width(8.dp))
-          T(trailing, 13, if (state == StepState.Current) p.warn else p.text3, mono = true, maxLines = 1)
+          Txt(trailing, if (state == StepState.Current) Ty.Link else Ty.Value, if (state == StepState.Current) p.violetText else p.grey, align = TextAlign.End)
         }
       }
-      if (detail != null) T(detail, 12, p.text2, lineHeight = 17)
+      if (detail != null) Txt(detail, Ty.Small, p.grey)
       if (content != null) content()
     }
   }
@@ -325,9 +304,9 @@ fun MetricTile(
 ) {
   val p = LocalPal.current
   val (bg, radius, pad) = when (variant) {
-    TileVariant.Compact -> Triple(p.card2, Dim.R18, 12.dp)
-    TileVariant.Card -> Triple(p.card, Dim.R22, 16.dp)
-    TileVariant.Inset -> Triple(p.card2, Dim.R16, 12.dp)
+    TileVariant.Compact -> Triple(p.tonal, Dim.RGroup, 12.dp)
+    TileVariant.Card -> Triple(p.surface, Dim.RCard, 16.dp)
+    TileVariant.Inset -> Triple(p.tonal, Dim.RGroup, 12.dp)
   }
   Column(
     modifier.clip(RoundedCornerShape(radius)).background(bg).padding(horizontal = pad, vertical = if (variant == TileVariant.Card) 14.dp else if (variant == TileVariant.Inset) 10.dp else 12.dp),
@@ -335,14 +314,14 @@ fun MetricTile(
   ) {
     if (variant == TileVariant.Card) {
       Row(verticalAlignment = Alignment.CenterVertically) {
-        T(label, 12, p.text2, maxLines = 1, modifier = Modifier.weight(1f, fill = hint == null))
+        Txt(label, Ty.Sub, p.grey, maxLines = 1, modifier = Modifier.weight(1f, fill = hint == null))
         if (hint != null) {
           Spacer(Modifier.width(6.dp))
-          T(hint, 11, p.text3, maxLines = 1)
+          Txt(hint, Ty.Tab, p.grey, maxLines = 1)
         }
       }
     } else {
-      T(label, 11, p.text2, maxLines = 1)
+      Txt(label, Ty.Sub, p.grey, maxLines = 1)
     }
     when {
       variant == TileVariant.Inset && !mono -> T(value, 14, p.text, FontWeight.Medium, maxLines = 1)
@@ -350,7 +329,7 @@ fun MetricTile(
       !mono -> T(value, if (variant == TileVariant.Card) 22 else 18, p.text, FontWeight.Medium, maxLines = 1)
       else -> MonoUnit(value, unit, if (variant == TileVariant.Card) 22 else 18, 12)
     }
-    if (hint != null && variant == TileVariant.Compact) T(hint, 11, p.text3, maxLines = 1)
+    if (hint != null && variant == TileVariant.Compact) Txt(hint, Ty.Tab, p.grey, maxLines = 1)
     if (viz != null) viz()
   }
 }
@@ -360,16 +339,16 @@ fun MetricTile(
 fun CounterTile(label: String, value: String, badge: String? = null, dim: Boolean = false, modifier: Modifier = Modifier) {
   val p = LocalPal.current
   Column(
-    modifier.clip(RoundedCornerShape(Dim.R22)).background(p.card).padding(horizontal = 16.dp, vertical = 14.dp),
+    modifier.clip(RoundedCornerShape(Dim.RCard)).background(p.card).padding(horizontal = 16.dp, vertical = 14.dp),
     verticalArrangement = Arrangement.spacedBy(6.dp),
   ) {
     Row(Modifier.height(20.dp), verticalAlignment = Alignment.CenterVertically) {
-      T(label, 12, p.text2, maxLines = 1, modifier = Modifier.weight(1f, fill = badge == null))
+      Txt(label, Ty.Sub, p.grey, maxLines = 1, modifier = Modifier.weight(1f, fill = badge == null))
       if (badge != null) {
         Spacer(Modifier.width(6.dp))
         Badge(badge, height = 18.dp)
       }
     }
-    T(value, 26, if (dim) p.text3 else p.text, FontWeight.Medium, mono = true, maxLines = 1, lineHeight = 32, ls = -0.5f)
+    T(value, 26, if (dim) p.text3 else p.text, FontWeight.SemiBold, maxLines = 1, lineHeight = 32)
   }
 }

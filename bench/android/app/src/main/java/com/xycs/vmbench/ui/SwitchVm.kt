@@ -26,9 +26,9 @@ fun switchVmConfirm(other: VmConfig, c: VmConfig, onYes: () -> Unit = {}) {
   val reopen = engine.needsRelaunch(c) || engine.gfxModeStale()
   if (reopen && relaunchBlocked()) return
   AppState.confirm(
-    "关掉「${other.name}」，开「${c.name}」？",
-    "同时只能开一台。「${other.name}」会正常关机（没保存的内容会丢），关好后自动开「${c.name}」。" +
-      if (reopen) "两台的分辨率或渲染方式不一样，中间 App 会自己重开一次。" + relaunchNote() else "",
+    "关掉${other.name}，开${c.name}？",
+    "同时只能开一台。\n${other.name}会正常关机，没保存的内容会丢。" +
+      if (reopen) "\n两台的分辨率或渲染方式不一样，中间 App 会自己重开一次。" + relaunchNote() else "",
     "关掉并开机",
   ) {
     val why = engine.switchTo(c)

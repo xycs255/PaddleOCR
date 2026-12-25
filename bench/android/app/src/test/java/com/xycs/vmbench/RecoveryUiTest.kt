@@ -101,7 +101,7 @@ class RecoveryUiTest {
     assertTrue(page(Route.Detail(o.id)).contains("开机中"))
     assertFalse(page(Route.Detail(c.id)).contains("开机中"))
     t = page(Route.Home)
-    assertTrue(t, t.contains("看开机过程") && t.contains("开机中"))
+    assertTrue(t, t.contains("看进度") && t.contains("另一台正在开机") && t.contains("开机中"))
     e.shutdown()
     assertFalse(e.busy || e.retrying())
     e.current = null

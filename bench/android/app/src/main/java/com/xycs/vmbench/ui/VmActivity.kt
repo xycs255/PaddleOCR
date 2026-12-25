@@ -81,9 +81,18 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     VmStore.recordDisplay(this)
     AppState.host = this
     AppState.loadTheme(engine.store.prefs().getInt("theme", 0))
-    AccentState.load(engine.store.prefs().getInt("accent", 0))
+    AccentState.load(AccentState.saved(engine.store.prefs()))
     Setup.load()  // 被系统杀掉后从最近任务回来时 state 不为空，也要读
     engine.addListener(this)
+    Readings.sample()
+    val list = engine.store.list()
+    Thread({  // 首页要读文件才知道的先算好，第一眼就有
+      try {
+        val f = HomeFacts.load(list)
+        runOnUiThread { HomeFacts.set(f) }
+      } catch (e: Exception) {  // 首页自己还会再算
+      }
+    }, "home-facts").start()
     if (state == null) startRoute(intent)
     applyKeepOn()
     setContent { Root() }

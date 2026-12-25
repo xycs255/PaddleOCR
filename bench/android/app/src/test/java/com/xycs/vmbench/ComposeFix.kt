@@ -23,6 +23,10 @@ internal fun freshCompose() {
   put("choreographer", android.view.Choreographer.getInstance())
   put("scheduledTrampolineDispatch", false)
   put("scheduledFrameDispatch", false)
+  UiIo.dispatcher = kotlinx.coroutines.Dispatchers.Unconfined  // 读文件的那些一画就有结果，不用等后台线程
+  HomeFacts.set(HomeFacts())
+  PhoneStill.clear()
+  Readings.setForTest(Reading())
 }
 
 /**

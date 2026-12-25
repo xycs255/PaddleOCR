@@ -100,7 +100,8 @@ interface Host {
 }
 
 /**
- * 弹窗：确认 / 提示 / 输入；items 不为空时是「选一项」列表（选中即关，回调 onPick）
+ * 弹窗：确认 / 提示 / 输入；items 不为空时是「选一项」列表（选中即关，回调 onPick）。
+ * extra = 第三个按钮（「直接恢复」），这时竖着排：confirm 一行，cancel 和 extra 一行
  */
 class DialogSpec(
   val title: String,
@@ -114,6 +115,9 @@ class DialogSpec(
   val items: List<String>? = null,
   val selected: Int = -1,
   val onPick: (Int) -> Unit = {},
+  val extra: String? = null,
+  val extraDanger: Boolean = false,
+  val onExtra: () -> Unit = {},
 )
 
 /** 全局的界面状态：页面栈、弹窗；tick 每次虚拟机状态变化 +1（读它的界面会跟着重画） */
@@ -180,8 +184,10 @@ object AppState {
     themeState = v.coerceIn(0, 2)
   }
 
+  /** 引擎说有东西变了（界面线程，引擎那边已经攒过 200 毫秒） */
   fun refresh() {
     tick++
+    Readings.sample()
   }
 
   fun confirm(title: String, message: String?, confirm: String = "确定", danger: Boolean = false, onYes: () -> Unit) {
