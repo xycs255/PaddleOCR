@@ -1,0 +1,788 @@
+Subject: [PATCH] um: cohost: contiguous blocks for first writes to anonymous memory, off by default
+
+A page of a stream of first writes costs 7.1 us on a phone, 0.98 us outside of the
+guest. trap.c maps up to 32 of them for one fault, so it is not the signal: it is
+an mmap() for each page that is not next to the last one in the guest's RAM, a host
+page fault when the kernel clears it (a borrower's page tables of that RAM are empty
+at first), and another when the guest touches it.
+
+um_anon_contig=1: the pages of such a stream come from one block, if the allocator
+has one at hand (no reclaim, no compaction). One mmap(), and MADV_POPULATE_* fills
+in the host's page tables, in whichever way is best on this host; it is tried once.
+No more memory than before.
+
+um_anon_around=N: a write that is no stream gets the aligned N pages around it as
+well (2 to 16). This one costs memory, N - 1 pages for each that is alone.
+
+Every page still goes through handle_mm_fault() by itself; only where an empty page
+comes from differs (vma_alloc_zeroed_movable_folio()). Not for a VMA with
+userfaultfd, not where a PTE has anything in it, never beyond the VMA. Counters:
+"anon_block" and "populate" in /proc/cohost and /proc/umlstat.
+
+A fault that is refused because page faults are disabled can come on top of another
+one of the same task (an interrupt, a probe): it leaves the block alone. The host's
+page tables are filled in for the blocks since the last sync only, and once.
+
+Measured on a PC, without signals, for each page of a stream: 2.5 to 3.9 us before
+if the allocator's pages are all over RAM (1.1 to 1.5 us if they happen to be side by
+side); 1.4 to 1.7 us with blocks alone, one mmap() for about 30 pages instead of
+one for each; 0.43 to 0.55 us with MADV_POPULATE_* as well. um_anon_around loses
+there, mostly by 20 to 60 %. Not run in a guest yet.
+
+Test on the host: bench/uml/tests/pagefault.
+
+diff --git a/arch/um/include/asm/page.h b/arch/um/include/asm/page.h
+index e348ff489..250dbbae9 100644
+--- a/arch/um/include/asm/page.h
++++ b/arch/um/include/asm/page.h
+@@ -28,6 +28,13 @@ struct page;
+ 
+ #define copy_user_page(to, from, vaddr, pg)	copy_page(to, from)
+ 
++/* kernel/fault_block.c: from the block of the fault, if it has one */
++struct vm_area_struct;
++struct folio;
++extern struct folio *vma_alloc_zeroed_movable_folio(struct vm_area_struct *vma,
++						    unsigned long vaddr);
++#define vma_alloc_zeroed_movable_folio vma_alloc_zeroed_movable_folio
++
+ typedef struct { unsigned long pte; } pte_t;
+ typedef struct { unsigned long pgd; } pgd_t;
+ 
+diff --git a/arch/um/include/asm/um_fault.h b/arch/um/include/asm/um_fault.h
+index 8e7016bc1..4c5070954 100644
+--- a/arch/um/include/asm/um_fault.h
++++ b/arch/um/include/asm/um_fault.h
+@@ -12,6 +12,7 @@
+ struct mm_struct;
+ struct vm_area_struct;
+ struct seq_file;
++struct page;
+ 
+ enum um_fault_kind {
+ 	UM_FLT_REF,	/* the PTE allowed it: mapped again without handle_page_fault() */
+@@ -32,6 +33,12 @@ struct um_fault_task {
+ 	enum um_fault_kind kind;
+ 	unsigned long mmaps, pages;	/* host mmap()s its syncs and faults made, and PTEs they mapped */
+ 	unsigned long long mid;		/* when handle_page_fault() was done */
++	/* kernel/fault_block.c: pages for the fault it is at, blk_nr 0: none */
++	struct vm_area_struct *blk_vma;
++	struct page *blk_page;
++	unsigned long blk_lo, blk_taken;	/* where the first one goes; bit n: page n is used */
++	unsigned int blk_nr;
++	unsigned long pop_from, pop_to;	/* blocks the next sync maps, pop_to 0: none; um_block_sync() */
+ };
+ 
+ extern void um_fault_note_kind(struct mm_struct *mm, struct vm_area_struct *vma,
+@@ -39,6 +46,18 @@ extern void um_fault_note_kind(struct mm_struct *mm, struct vm_area_struct *vma,
+ extern void um_fault_account(unsigned long long t0, unsigned long mmaps, unsigned long pages);
+ extern void um_fault_stat_show(struct seq_file *m, const char *prefix);
+ 
++/* um_anon_contig=, um_anon_around=: kernel/fault_block.c */
++extern int um_anon_contig, um_anon_around;
++extern bool um_block_begin(struct mm_struct *mm, struct vm_area_struct *vma,
++			   unsigned long address, unsigned int stream);
++extern bool um_block_fill(struct mm_struct *mm, struct vm_area_struct *vma,
++			  unsigned long address, unsigned int flags);
++extern void um_block_end(void);
++extern void um_block_sync(unsigned long *from, unsigned long *to);
++extern void um_populate_run(unsigned long addr, unsigned long end, unsigned long from,
++			    unsigned long to);
++extern void um_block_show(struct seq_file *m, const char *prefix);
++
+ /* um_host_huge=1: kernel/host_huge.c */
+ extern void um_host_huge_show(struct seq_file *m, const char *prefix);
+ 
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index fc21930a1..b0d9ef779 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -174,6 +174,14 @@ extern unsigned os_major(unsigned long long dev);
+ extern unsigned os_minor(unsigned long long dev);
+ extern unsigned long long os_makedev(unsigned major, unsigned minor);
+ extern long long os_seek_data(int fd, unsigned long long offset);
++/* populate.c; mode: the madvise() it uses, 0 none, < 0 not known yet; ns: of a page without, with 22, with 23 */
++struct os_populate_stats {
++	int mode;
++	unsigned long calls, fails, ns[3];
++};
++extern void os_populate_prepare(void);
++extern void os_populate(unsigned long addr, unsigned long len);
++extern void os_populate_stats(struct os_populate_stats *o);
+ extern int os_collapse(unsigned long addr, unsigned long len);
+ extern int os_mapping_of(unsigned long addr, unsigned long *from, unsigned long *to);
+ extern int os_falloc_punch(int fd, unsigned long long offset, int count);
+diff --git a/arch/um/kernel/Makefile b/arch/um/kernel/Makefile
+index b227643d6..d8463b77c 100644
+--- a/arch/um/kernel/Makefile
++++ b/arch/um/kernel/Makefile
+@@ -19,7 +19,7 @@ obj-y = config.o exec.o exitcode.o irq.o ksyms.o mem.o \
+ 	signal.o sysrq.o time.o tlb.o trap.o \
+ 	um_arch.o umid.o kmsg_dump.o skas/
+ obj-y += cohost.o cohost_prof.o cohost_svc.o cohost_test.o load_file.o umlstat.o
+-obj-y += hostdev.o crash.o fault_stat.o host_huge.o
++obj-y += hostdev.o crash.o fault_stat.o host_huge.o fault_block.o
+ 
+ obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
+ obj-$(CONFIG_GPROF)	+= gprof_syms.o
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index a7cd94b5a..9527178cd 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -515,6 +515,8 @@ void cohost_exec_user_exit(struct uml_pt_regs *r)
+ 	if (home && (READ_ONCE(mm->context.sync_fine) ? home == os_cohost_host_pid() :
+ 							cohost_svc_on) &&
+ 	    !smp_load_acquire(&mm->context.sync_ranges.nr)) {
++		if (unlikely(current->thread.flt.pop_to))	/* a sibling has mapped it: um_block_sync() */
++			current->thread.flt.pop_to = 0;
+ 		um_prof_add(UM_SYNC_SKIPS, 1);
+ 		return;
+ 	}
+@@ -1438,6 +1440,7 @@ void cohost_stat_show(struct seq_file *m, const char *prefix)
+ 		   atomic_long_read(&um_lazy.loops), atomic_long_read(&um_lazy.fails),
+ 		   atomic_long_read(&um_lazy.fallbacks), atomic_long_read(&um_lazy.unmap_saved));
+ 	um_fault_stat_show(m, prefix);
++	um_block_show(m, prefix);
+ 	um_host_huge_show(m, prefix);
+ 	/*
+ 	 * 0084: park: waits for a CPU that spun by time (N), found it (H), or
+diff --git a/arch/um/kernel/fault_block.c b/arch/um/kernel/fault_block.c
+new file mode 100644
+index 000000000..a0c005255
+--- /dev/null
++++ b/arch/um/kernel/fault_block.c
+@@ -0,0 +1,326 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Co-hosted mode: a first write to anonymous memory gets several pages, all
++ * next to each other in the guest's RAM. The host maps them with one mmap().
++ *
++ * trap.c has prefaulted up to 32 pages for a stream of faults since long, but
++ * each page came from the allocator alone. On a phone (its own numbers: mmap()
++ * of a page 2.7 us, first touch of a memfd page 2.3 us, a signal 2.9 us) a page
++ * of such a stream costs 7.1 us, and hardly any of that is the signal:
++ *  - an mmap() for each page that is not next to the one before it;
++ *  - a host page fault when the kernel clears the page: the borrower's own page
++ *    tables of the guest's RAM are empty at first;
++ *  - another when the guest touches it at its own address.
++ *
++ * um_anon_contig=1 (kernel command line, or /sys/module/kernel/parameters at
++ * run time; 0, off, by default): the pages of such a stream come from one block
++ * of the allocator, if it has one just like that. The host fills in its page
++ * tables for the whole block with one madvise() before it is cleared, and for
++ * the guest's address with another (um_populate_run()). As many pages as
++ * before; whatever is not used of the block goes back at once.
++ *
++ * um_anon_around=N (pages, a power of two or rounded down to one, at most 16;
++ * 0, off, by default): also a first write that is no stream gets the aligned
++ * block of N pages around it, as far as nothing is there yet. This one uses
++ * more memory: up to N - 1 pages for each lonely one. (4 is what Android does
++ * on devices with 16 KB pages.)
++ *
++ * Why the guest cannot tell. All pages go through handle_mm_fault() one by one,
++ * exactly as before; only where do_anonymous_page() gets an empty page from is
++ * different (vma_alloc_zeroed_movable_folio()). So memcg, rss, rmap, LRU and all
++ * its checks are as ever. Pages are added only
++ *  - on a write to a private anonymous mapping that may be written, within that
++ *    one VMA, with the mmap lock held as for the fault itself;
++ *  - where the PTE is none. That excludes what was copied on fork, swapped out,
++ *    a guard page (a marker), and the zero page of an earlier read;
++ *  - not with userfaultfd on the VMA: it must see each page's fault.
++ * A page that is none reads as zeros, and so does the one that is put there.
++ */
++#include <linux/gfp.h>
++#include <linux/highmem.h>
++#include <linux/log2.h>
++#include <linux/mm.h>
++#include <linux/moduleparam.h>
++#include <linux/sched.h>
++#include <linux/seq_file.h>
++#include <linux/userfaultfd_k.h>
++#include <linux/workqueue.h>
++
++#include <asm/um_fault.h>
++#include <os.h>
++
++int um_anon_contig, um_anon_around;
++
++/* os_populate() does nothing before this has run once: in the kernel process, not in a fault */
++static void populate_work_fn(struct work_struct *w)
++{
++	os_populate_prepare();
++}
++static DECLARE_WORK(populate_work, populate_work_fn);
++static bool block_up;
++
++static int block_set(const char *val, const struct kernel_param *kp)
++{
++	int err = param_set_int(val, kp);
++
++	if (!err && block_up && *(int *) kp->arg > 0)
++		queue_work(system_dfl_wq, &populate_work);
++	return err;
++}
++
++static const struct kernel_param_ops block_ops = {
++	.set = block_set,
++	.get = param_get_int,
++};
++__module_param_call("", um_anon_contig, &block_ops, &um_anon_contig, 0644, -1, 0);
++__module_param_call("", um_anon_around, &block_ops, &um_anon_around, 0644, -1, 0);
++
++static int __init block_init(void)
++{
++	block_up = true;
++	if (um_anon_contig > 0 || um_anon_around > 0)
++		queue_work(system_dfl_wq, &populate_work);
++	return 0;
++}
++late_initcall(block_init);
++
++static atomic_long_t blk_streams, blk_arounds, blk_pages, blk_unused, blk_nomem;
++
++/* the pages of [lo, hi) next to address with no PTE at all; address is one of them, or lo == hi */
++static void none_around(struct mm_struct *mm, unsigned long address, unsigned long *lo,
++			unsigned long *hi)
++{
++	unsigned long from = address, to = address;
++	pte_t *pte;
++
++	/* all in one page table: um_block_begin() */
++	rcu_read_lock();
++	pte = virt_to_pte(mm, address);
++	if (!pte) {
++		/*
++		 * No table: nothing in it. (Or it is on its way: then
++		 * do_anonymous_page() finds out, and the page goes back.)
++		 */
++		rcu_read_unlock();
++		return;
++	}
++	if (pte_none(READ_ONCE(*pte))) {
++		to += PAGE_SIZE;
++		while (to < *hi && pte_none(READ_ONCE(pte[(to - address) >> PAGE_SHIFT])))
++			to += PAGE_SIZE;
++		while (from > *lo &&
++		       pte_none(READ_ONCE(pte[-(long) ((address - from) >> PAGE_SHIFT) - 1])))
++			from -= PAGE_SIZE;
++	}
++	rcu_read_unlock();
++	*lo = from;
++	*hi = to;
++}
++
++/*
++ * A guest's write fault at address, in vma, before handle_mm_fault(). stream:
++ * how many pages from address on the stream detector wants (0: no stream).
++ * True: a block is there, and um_block_fill() comes after the fault itself, or
++ * um_block_end().
++ */
++bool um_block_begin(struct mm_struct *mm, struct vm_area_struct *vma,
++		    unsigned long address, unsigned int stream)
++{
++	struct um_fault_task *t = &current->thread.flt;
++	int around = min(READ_ONCE(um_anon_around), 16);
++	unsigned long lo, hi, table;
++	unsigned int n, i, order;
++	struct page *page;
++	void *mem;
++
++	if (!mm->context.cohost || !vma_is_anonymous(vma) || !(vma->vm_flags & VM_WRITE) ||
++	    (vma->vm_flags & VM_SHARED) || userfaultfd_armed(vma))
++		return false;
++	address &= PAGE_MASK;
++	lo = address;
++	if (stream && READ_ONCE(um_anon_contig) > 0) {
++		hi = lo + stream * PAGE_SIZE;
++	} else if (!stream && around >= 2) {
++		around = rounddown_pow_of_two(around);
++		lo = ALIGN_DOWN(address, around * PAGE_SIZE);
++		hi = lo + around * PAGE_SIZE;
++	} else {
++		return false;
++	}
++	table = address & PMD_MASK;
++	lo = max3(lo, vma->vm_start, table);
++	hi = min(hi, vma->vm_end);
++	hi = min(hi - 1, table + (PMD_SIZE - 1)) + 1;
++	none_around(mm, address, &lo, &hi);
++	n = (hi - lo) >> PAGE_SHIFT;
++	if (lo >= hi || n < 2)
++		return false;
++
++	/* only what is there for the taking: no reclaim, no compaction, no reserves */
++	order = order_base_2(n);
++	page = alloc_pages((GFP_HIGHUSER_MOVABLE & ~__GFP_RECLAIM) | __GFP_NOWARN, order);
++	if (!page) {
++		atomic_long_inc(&blk_nomem);
++		return false;
++	}
++	split_page(page, order);
++	for (i = n; i < 1U << order; i++)
++		__free_page(page + i);
++	mem = page_address(page);
++	os_populate((unsigned long) mem, n * PAGE_SIZE);
++	memset(mem, 0, n * PAGE_SIZE);
++
++	t->blk_vma = vma;
++	t->blk_page = page;
++	t->blk_lo = lo;
++	t->blk_nr = n;
++	t->blk_taken = 0;
++	/* a system call can make several before the sync: one after the other, or the last */
++	if (!t->pop_to || lo != t->pop_to)
++		t->pop_from = lo;
++	t->pop_to = hi;
++	atomic_long_inc(stream ? &blk_streams : &blk_arounds);
++	atomic_long_add(n, &blk_pages);
++	return true;
++}
++
++/* the block's page for this address, once; its reference is the caller's */
++static struct page *block_take(struct vm_area_struct *vma, unsigned long address)
++{
++	struct um_fault_task *t = &current->thread.flt;
++	unsigned long i;
++
++	if (likely(!t->blk_nr) || !in_task() || t->blk_vma != vma || address < t->blk_lo)
++		return NULL;
++	i = (address - t->blk_lo) >> PAGE_SHIFT;
++	if (i >= t->blk_nr || (t->blk_taken & (1UL << i)))
++		return NULL;
++	t->blk_taken |= 1UL << i;
++	return t->blk_page + i;
++}
++
++/* mm/memory.c: an empty page for do_anonymous_page(). Else as the generic one. */
++struct folio *vma_alloc_zeroed_movable_folio(struct vm_area_struct *vma, unsigned long vaddr)
++{
++	struct page *page = block_take(vma, vaddr);
++	struct folio *folio;
++
++	if (page)
++		return page_folio(page);
++	folio = vma_alloc_folio(GFP_HIGHUSER_MOVABLE, 0, vma, vaddr);
++	if (folio && user_alloc_needs_zeroing())
++		clear_user_highpage(&folio->page, vaddr);
++	return folio;
++}
++
++/*
++ * The fault at address is done, and the mmap lock was never dropped since
++ * um_block_begin(): the other pages of the block. flags: the fault's. False:
++ * the mmap lock is gone; it cannot be, see um_prefault_around().
++ */
++bool um_block_fill(struct mm_struct *mm, struct vm_area_struct *vma,
++		   unsigned long address, unsigned int flags)
++{
++	struct um_fault_task *t = &current->thread.flt;
++	unsigned int i;
++
++	address &= PAGE_MASK;
++	flags &= ~(FAULT_FLAG_ALLOW_RETRY | FAULT_FLAG_KILLABLE |
++		   FAULT_FLAG_INTERRUPTIBLE | FAULT_FLAG_TRIED);
++	for (i = 0; i < t->blk_nr; i++) {
++		unsigned long a = t->blk_lo + i * PAGE_SIZE;
++		vm_fault_t fault;
++		pte_t *pte;
++		bool none;
++
++		if (a == address)
++			continue;
++		/* a thread beside us was here: its fault is its own */
++		rcu_read_lock();
++		pte = virt_to_pte(mm, a);
++		none = !pte || pte_none(READ_ONCE(*pte));
++		rcu_read_unlock();
++		if (!none)
++			continue;
++		fault = handle_mm_fault(vma, a, flags, NULL);
++		if (WARN_ON_ONCE(fault & (VM_FAULT_RETRY | VM_FAULT_COMPLETED)))
++			return false;
++		/* no memory: the guest did not ask for this one */
++		if (fault & VM_FAULT_ERROR)
++			break;
++	}
++	return true;
++}
++
++/*
++ * What nobody took goes back; also when there was no block, or no fault. Only
++ * for whoever may have made the block: handle_page_fault().
++ */
++void um_block_end(void)
++{
++	struct um_fault_task *t = &current->thread.flt;
++	unsigned int i, nr = t->blk_nr, unused = 0;
++	unsigned long taken = t->blk_taken;
++	struct page *page = t->blk_page;
++
++	if (likely(!nr))
++		return;
++	/* first: from here on nobody finds it, whatever runs on top of this */
++	WRITE_ONCE(t->blk_nr, 0);
++	for (i = 0; i < nr; i++)
++		if (!(taken & (1UL << i))) {
++			__free_page(page + i);
++			unused++;
++		}
++	atomic_long_add(unused, &blk_unused);
++}
++
++/*
++ * A sync of this task's own mm begins: where it maps a block, if it does. Once:
++ * the next sync has nothing to do with it any more.
++ */
++void um_block_sync(unsigned long *from, unsigned long *to)
++{
++	struct um_fault_task *t = &current->thread.flt;
++
++	*from = t->pop_from;
++	*to = t->pop_to;
++	t->pop_to = 0;
++}
++
++/*
++ * That sync has just mapped [addr, end), pages that may be written and are
++ * dirty. Of these, [from, to) are blocks: the kernel has cleared them a moment
++ * ago, and the guest is about to write. Let the host fill in its page tables at
++ * once, not one page per fault. Nothing else, such as what another thread's
++ * mprotect() has marked: the host may have swapped that out.
++ */
++void um_populate_run(unsigned long addr, unsigned long end, unsigned long from,
++		     unsigned long to)
++{
++	from = max(from, addr);
++	to = min(to, end);
++	if (to > from && to - from >= 4 * PAGE_SIZE)
++		os_populate(from, to - from);
++}
++
++void um_block_show(struct seq_file *m, const char *prefix)
++{
++	struct os_populate_stats p;
++
++	/*
++	 * streams, arounds: blocks for either; pages in them, and of these
++	 * given back unused; nomem: no such block was free, page by page then.
++	 * populate: 0 not done, 22 read, 23 write (the madvise() for it), and
++	 * what this host needs for a page that is new to a process, ns: touched
++	 * without, with 22, with 23
++	 */
++	os_populate_stats(&p);
++	seq_printf(m, "%sanon_block contig %d around %d streams %ld arounds %ld pages %ld unused %ld nomem %ld\n",
++		   prefix, READ_ONCE(um_anon_contig), READ_ONCE(um_anon_around),
++		   atomic_long_read(&blk_streams), atomic_long_read(&blk_arounds),
++		   atomic_long_read(&blk_pages), atomic_long_read(&blk_unused),
++		   atomic_long_read(&blk_nomem));
++	seq_printf(m, "%spopulate mode %d calls %lu fails %lu host_ns %lu %lu %lu\n", prefix,
++		   p.mode, p.calls, p.fails, p.ns[0], p.ns[1], p.ns[2]);
++}
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 37ddc1b6c..603752117 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -14,6 +14,7 @@
+ #include <asm/mmu_context.h>
+ #include <asm/cohost.h>
+ #include <asm/hostdev.h>
++#include <asm/um_fault.h>
+ #include <as-layout.h>
+ #include <mem_user.h>
+ #include <os.h>
+@@ -23,6 +24,7 @@
+ 
+ struct vm_ops {
+ 	struct mm_id *mm_idp;
++	unsigned long pop_from, pop_to;	/* um_block_begin(): and the host fills in its page tables here */
+ 	int batch;		/* 0077: map runs of contiguous pages with one mmap() */
+ 	int lazy;		/* cohost_lazy: an old PTE is unmapped, not mapped without read access */
+ 	int drop;		/* unmap all that has a PTE or a mark: cohost_drop_mm() */
+@@ -528,6 +530,10 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 			if (run > 1 && !ret) {
+ 				atomic_long_inc(&um_tlb_batched);
+ 				atomic_long_add(run - 1, &um_tlb_batched_saved);
++				/* dirty: written by the kernel a moment ago, so the host has them */
++				if (ops->pop_to && (prot & UM_PROT_WRITE))
++					um_populate_run(addr, addr + run * PAGE_SIZE,
++							ops->pop_from, ops->pop_to);
+ 			}
+ 			atomic_long_inc(&um_tlb_mmaps);
+ 			if (!pte_young(val))
+@@ -851,6 +857,10 @@ static int __um_tlb_sync_locked(struct mm_struct *mm)
+ 
+ 	guard(spinlock_irqsave)(&mm->context.sync_tlb_lock);
+ 
++	/* also when there is nothing to do: then a sibling's sync has mapped the block */
++	if (mm == current->mm)
++		um_block_sync(&ops.pop_from, &ops.pop_to);
++
+ 	/* C2.3: only its own process syncs a co-hosted mm: that is its home */
+ 	if (mm->context.cohost && os_cohost_is_borrower()) {
+ 		int me = os_cohost_host_pid();
+@@ -875,7 +885,7 @@ static int __um_tlb_sync_locked(struct mm_struct *mm)
+ 		ops.unmap = cohost_unmap;
+ 		if (mm != &init_mm) {
+ 			ops.user = mm;
+-			ops.batch = READ_ONCE(um_tlb_batch);
++			ops.batch = READ_ONCE(um_tlb_batch) || ops.pop_to;
+ 			ops.lazy = READ_ONCE(cohost_lazy);
+ 			ops.fine = mm->context.sync_fine;
+ 		}
+diff --git a/arch/um/kernel/trap.c b/arch/um/kernel/trap.c
+index 8cbc0093f..80531349a 100644
+--- a/arch/um/kernel/trap.c
++++ b/arch/um/kernel/trap.c
+@@ -397,6 +397,32 @@ static bool um_prefault_around(struct mm_struct *mm, struct vm_area_struct *vma,
+ 	return true;
+ }
+ 
++/*
++ * um_anon_contig, um_anon_around (fault_block.c): the same decision as in
++ * um_prefault_around(), but before the fault, so that its page is one of the
++ * block's. The stream is noted only if there is a block; else that function
++ * comes after the fault and does it all.
++ */
++static bool um_fault_block(struct mm_struct *mm, struct vm_area_struct *vma,
++			   unsigned long address)
++{
++	struct um_fault_task *t = &current->thread.flt;
++	unsigned int level = 0, nr = 0;
++
++	if (likely(READ_ONCE(um_anon_contig) <= 0 && READ_ONCE(um_anon_around) <= 0))
++		return false;
++	if ((address & PAGE_MASK) == READ_ONCE(mm->context.prefault_next)) {
++		level = min_t(unsigned int, READ_ONCE(mm->context.prefault_level) + 1,
++			      UM_PREFAULT_LEVEL_MAX);
++		nr = min_t(unsigned long, um_prefault_ramp[level], um_prefault_bytes >> PAGE_SHIFT);
++	}
++	if (!um_block_begin(mm, vma, address, nr))
++		return false;
++	WRITE_ONCE(mm->context.prefault_level, level);
++	WRITE_ONCE(mm->context.prefault_next, t->blk_lo + t->blk_nr * PAGE_SIZE);
++	return true;
++}
++
+ /* user faults that went back to user mode for a signal: /proc/cohost */
+ atomic_long_t um_fault_signal_returns;
+ 
+@@ -405,28 +431,22 @@ atomic_long_t um_fault_signal_returns;
+  * segv(). 0 also for a user fault that gave up for a signal: nothing is
+  * mapped, and the access faults again once the signal is handled.
+  */
+-int handle_page_fault(unsigned long address, unsigned long ip,
+-		      int is_write, int is_user, int *code_out)
++static int __handle_page_fault(unsigned long address, unsigned long ip,
++			       int is_write, int is_user, int *code_out)
+ {
+ 	struct mm_struct *mm = current->mm;
+ 	struct vm_area_struct *vma;
+ 	pte_t *pte;
+-	bool present;
++	bool present, block = false;
+ 	int err = -EFAULT;
+ 	unsigned int flags = FAULT_FLAG_DEFAULT;
+ 
+ 	*code_out = SEGV_MAPERR;
+ 
+-	/*
+-	 * If the fault was with pagefaults disabled, don't take the fault, just
+-	 * fail.
+-	 */
+-	if (faulthandler_disabled())
+-		goto out_nosemaphore;
+-
+ 	if (is_user)
+ 		flags |= FAULT_FLAG_USER;
+ retry:
++	um_block_end();		/* it was for a VMA that may be another now */
+ 	vma = um_lock_mm_and_find_vma(mm, address, is_user);
+ 	if (!vma)
+ 		goto out_nosemaphore;
+@@ -444,6 +464,7 @@ int handle_page_fault(unsigned long address, unsigned long ip,
+ 
+ 	if (is_user && mm->context.cohost && !(flags & FAULT_FLAG_TRIED))
+ 		um_fault_note_kind(mm, vma, address, is_write);
++	block = is_user && is_write && um_fault_block(mm, vma, address);
+ 
+ 	do {
+ 		vm_fault_t fault;
+@@ -513,7 +534,8 @@ int handle_page_fault(unsigned long address, unsigned long ip,
+ 	 * only: a kernel-mode fault (uaccess) pays no per-page handoff, so
+ 	 * there is nothing to save.
+ 	 */
+-	if (is_user && !um_prefault_around(mm, vma, address, flags))
++	if (is_user && !(block ? um_block_fill(mm, vma, address, flags) :
++				 um_prefault_around(mm, vma, address, flags)))
+ 		goto out_nosemaphore;
+ 
+ 	/*
+@@ -545,6 +567,25 @@ int handle_page_fault(unsigned long address, unsigned long ip,
+ 	return 0;
+ }
+ 
++int handle_page_fault(unsigned long address, unsigned long ip,
++		      int is_write, int is_user, int *code_out)
++{
++	int err;
++
++	/*
++	 * If the fault was with pagefaults disabled, don't take the fault, just
++	 * fail. That may be an interrupt, or a probe, on top of a fault of this
++	 * same task: leave everything of that alone, its block above all.
++	 */
++	if (faulthandler_disabled()) {
++		*code_out = SEGV_MAPERR;
++		return -EFAULT;
++	}
++	err = __handle_page_fault(address, ip, is_write, is_user, code_out);
++	um_block_end();
++	return err;
++}
++
+ static void show_segv_info(struct uml_pt_regs *regs)
+ {
+ 	struct task_struct *tsk = current;
+diff --git a/arch/um/os-Linux/Makefile b/arch/um/os-Linux/Makefile
+index 8ceebec0a..8802bb8ee 100644
+--- a/arch/um/os-Linux/Makefile
++++ b/arch/um/os-Linux/Makefile
+@@ -6,7 +6,7 @@
+ # Don't instrument UML-specific code
+ KCOV_INSTRUMENT                := n
+ 
+-obj-y = close.o cohost.o crash.o elf_aux.o execvp.o file.o helper.o irq.o main.o mem.o process.o \
++obj-y = close.o cohost.o crash.o elf_aux.o execvp.o file.o helper.o irq.o main.o mem.o populate.o process.o \
+ 	registers.o sigio.o signal.o start_up.o time.o tty.o \
+ 	umid.o user_syms.o util.o skas/
+ 
+@@ -20,7 +20,7 @@ CFLAGS_main.o += -Wno-frame-larger-than
+ obj-$(CONFIG_SMP) += smp.o
+ 
+ USER_OBJS := $(user-objs-y) close.o cohost.o crash.o elf_aux.o execvp.o file.o helper.o irq.o \
+-	main.o mem.o process.o registers.o sigio.o signal.o start_up.o time.o \
++	main.o mem.o populate.o process.o registers.o sigio.o signal.o start_up.o time.o \
+ 	tty.o umid.o util.o smp.o
+ 
+ include $(srctree)/arch/um/scripts/Makefile.rules
+diff --git a/arch/um/os-Linux/populate.c b/arch/um/os-Linux/populate.c
+new file mode 100644
+index 000000000..f777aaa5c
+--- /dev/null
++++ b/arch/um/os-Linux/populate.c
+@@ -0,0 +1,115 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * The host's page tables for a piece of guest RAM that this host process has
++ * just mapped, or never touched, in one call: kernel/fault_block.c.
++ */
++#include <errno.h>
++#include <stddef.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <as-layout.h>
++#include <os.h>
++
++#ifndef MADV_POPULATE_READ
++#define MADV_POPULATE_READ	22	/* Linux 5.14 */
++#define MADV_POPULATE_WRITE	23
++#endif
++
++#define TRY_PAGES	32
++#define TRY_ROUNDS	5
++
++/* in the image, so for all host processes. mode -1: not tried yet, -2: somebody is at it */
++static struct os_populate_stats pop = { .mode = -1 };
++
++static unsigned long long pop_now(void)
++{
++	struct timespec ts;
++
++	syscall(__NR_clock_gettime, CLOCK_MONOTONIC, &ts);
++	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
++}
++
++/*
++ * What is best here? A read is enough to have all pages of a shared mapping
++ * there, 16 with one fault, and the CPU then notes the first write by itself --
++ * if it can (FEAT_HAFDBS). If not, that write is one more fault. So try all
++ * three on a small file of their own: pages it has, new to this mapping, each
++ * written once. The best of some rounds; about a millisecond, once.
++ */
++static void populate_try(void)
++{
++	static const int how[3] = { 0, MADV_POPULATE_READ, MADV_POPULATE_WRITE };
++	unsigned long len = TRY_PAGES * UM_KERN_PAGE_SIZE, i;
++	char *keep = MAP_FAILED;
++	int fd = syscall(__NR_memfd_create, "um-populate", 1 /* MFD_CLOEXEC */), k, r, mode = 0;
++
++	if (fd < 0)
++		goto out;
++	if (!ftruncate(fd, len))
++		keep = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++	if (keep == MAP_FAILED)
++		goto out;
++	memset(keep, 1, len);
++	for (r = 0; r < TRY_ROUNDS; r++) {
++		for (k = 0; k < 3; k++) {
++			unsigned long long t;
++			char *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++			int err = 0;
++
++			if (p == MAP_FAILED)
++				goto out;
++			t = pop_now();
++			if (how[k])
++				err = madvise(p, len, how[k]);
++			for (i = 0; i < len; i += UM_KERN_PAGE_SIZE)
++				((volatile char *) p)[i] = 1;
++			t = (pop_now() - t) / TRY_PAGES;
++			munmap(p, len);
++			if (!err && t && (!pop.ns[k] || t < pop.ns[k]))
++				pop.ns[k] = t;
++		}
++	}
++	for (k = 1; k < 3; k++)
++		if (pop.ns[k] && pop.ns[k] < pop.ns[mode])
++			mode = k;
++out:
++	if (keep != MAP_FAILED)
++		munmap(keep, len);
++	if (fd >= 0)
++		close(fd);
++	__atomic_store_n(&pop.mode, how[mode], __ATOMIC_RELEASE);
++}
++
++/* os_populate() needs it; in the kernel process, where a millisecond does not matter */
++void os_populate_prepare(void)
++{
++	int new = -1;
++
++	if (__builtin_expect(__atomic_load_n(&pop.mode, __ATOMIC_RELAXED) == -1, 0) &&
++	    __atomic_compare_exchange_n(&pop.mode, &new, -2, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++		populate_try();
++}
++
++/*
++ * Every page of [addr, addr + len) is in the guest's RAM, mapped by this
++ * process, and may be written. Only a hint: an error means that the pages come
++ * one by one, as ever -- also when another thread has just unmapped some.
++ */
++void os_populate(unsigned long addr, unsigned long len)
++{
++	int mode = __atomic_load_n(&pop.mode, __ATOMIC_ACQUIRE);
++
++	if (mode <= 0)
++		return;
++	__atomic_add_fetch(&pop.calls, 1, __ATOMIC_RELAXED);
++	if (madvise((void *) addr, len, mode))
++		__atomic_add_fetch(&pop.fails, 1, __ATOMIC_RELAXED);
++}
++
++void os_populate_stats(struct os_populate_stats *o)
++{
++	*o = pop;
++}

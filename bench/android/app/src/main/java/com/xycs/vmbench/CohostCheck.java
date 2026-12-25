@@ -87,9 +87,16 @@ final class CohostCheck {
       l.add(new Step(a.pref, a.title, a.shortName, SPEED, true, args));
     }
     l.add(new Step("all", "全部一起（速度）", "全部", SPEED, true, new ArrayList<>(all)));
-    l.add(new Step("all-hello", "全部一起（功能）", null, HELLO, true, new ArrayList<>(all)));
+    // 不算速度的这一步换成核对的模式：每次都问手机内核「IPI 真的放开了吗」，记错几次程序最后会说（内核补丁 0130）
+    List<String> checked = new ArrayList<>(all);
+    Collections.replaceAll(checked, "um_soft_ipi=1", IPI_CHECKED);
+    l.add(new Step("all-hello", "全部一起（功能）", null, HELLO, true, checked));
     return Collections.unmodifiableList(l);
   }
+
+  /** 只有这个值会核对，1 不核对也不数：1 的「没有出错」什么都证明不了 */
+  static final String IPI_CHECKED = "um_soft_ipi=2";
+  private static final Pattern IPI_BAD = Pattern.compile("^soft_ipi mode \\d+ noted \\d+ bad (\\d{1,18})");
 
   /** 正式开机的参数换成测试用的：cohost_svc=1 只改只读文件系统上的程序，测试程序在内存盘里，要写 2 才会被改到 */
   private static List<String> testArgs(List<String> args) {
@@ -144,10 +151,11 @@ final class CohostCheck {
   private static final Pattern DUMP = Pattern.compile("^cohost: watchdog: (?:cpu\\d+ held|thread |\\d+ of ).*");
   private static final Pattern WRONG = Pattern.compile("^cohost-(?:speed|hello|android)\\b.*(?:WRONG|FAILED).*");
   private static final Pattern UNKNOWN = Pattern.compile("^Unknown kernel command line parameters \"(.*)\"");
-  /** 测试程序说 /proc/cohost 里没有这几项的计数（svc lazy tmpl park） */
+  /** 测试程序说 /proc/cohost 里没有这几项的计数（svc lazy tmpl park soft_ipi anon_block host_huge） */
   private static final Pattern NO_COUNTER = Pattern.compile("^cohost-speed: env: /proc/cohost has no line for: (.*)");
   /** 计数的名字 → 打开它的参数 */
-  private static final String[][] COUNTERS = {{"svc", "cohost_svc"}, {"lazy", "cohost_lazy"}, {"tlb_mmaps", "um_tlb_batch"}, {"tmpl", "cohost_tmpl"}, {"park", "cohost_park_us"}};
+  private static final String[][] COUNTERS = {{"svc", "cohost_svc"}, {"lazy", "cohost_lazy"}, {"tlb_mmaps", "um_tlb_batch"}, {"tmpl", "cohost_tmpl"}, {"park", "cohost_park_us"}, {"soft_ipi", "um_soft_ipi"},
+      {"anon_block", "um_anon_contig"}, {"host_huge", "um_host_huge"}};
   /** 同址模式每次开机都有的话，和加速说自己开了的那一句：比较「这一步多出来的」时不看 */
   private static final Pattern USUAL = Pattern.compile("^cohost: (?:policy|pid \\d+|host (?:limits|VMAs)|watchdog|heartbeat |profile\\b|cohost_watchdog|cohost=|power|halt|restart|.*in the kernel process|.*handed to the kernel"
       + "|cohost_svc=\\d+: hot libc svcs|wake-ups: cohost_park_us=|template process \\d+, made in).*");
@@ -189,6 +197,8 @@ final class CohostCheck {
     private int signal = -1, checks = -1, failed = -1, wrong;
     private String fatal, stall, notRun, policy;
     private boolean closed, panicked, paused;
+    /** 核对出来记错的次数；-1 = 没看到核对的结果 */
+    private long ipiBad = -1;
 
     Judge(Step step, Set<String> baseline) {
       this.step = step;
@@ -212,7 +222,13 @@ final class CohostCheck {
         return;
       }
       if (l.startsWith("SPEED-STAT")) {
-        if (r.stats.size() < MAX_STATS) r.stats.add(cut(l.substring(10).trim(), STAT_MAX));
+        String st = l.substring(10).trim();
+        if (r.stats.size() < MAX_STATS) r.stats.add(cut(st, STAT_MAX));
+        m = IPI_BAD.matcher(st);
+        if (m.find()) {
+          ipiBad = Math.max(ipiBad, Long.parseLong(m.group(1)));
+          if (ipiBad > 0) bad(st);
+        }
         return;
       }
       m = CHECKS.matcher(l);
@@ -325,6 +341,7 @@ final class CohostCheck {
       else if (stall != null) w = stall + (paused ? "；中途手机把虚拟机晾过，可能是误报，重测一次" : "");
       else if (notRun != null) w = notRun;
       else if (signal >= 0) w = "测试程序被信号 " + signal + " 结束了";
+      else if (ipiBad > 0) w = "「关中断不问宿主」有 " + ipiBad + " 次以为信号是放开的，其实挡着（正式开机会偶尔卡死），先别开它";
       else if (exit != null && exit != GOOD_EXIT) w = exit == 127 ? "测试程序 " + step.prog + " 没起来（这个 APK 里可能没有它）" : "测试程序说有不对的（退出码 " + exit + failedText() + "）";
       else if (exit == null && end == ENDED) w = code == 137 || code == 9 ? "被手机系统杀掉了" : code == REBOOT_EXIT ? "没等到结果就重启了" : "没等到结果，虚拟机就停了（退出码 " + code + "）";
       if (end == LATE) {
@@ -345,6 +362,7 @@ final class CohostCheck {
         r.state = OK;
         w = checks >= 0 ? checks + " 项检查都对" : "都对";
         w += String.format(Locale.ROOT, "，用了 %.0f 秒", ms / 1000.0);
+        if (step.args.contains(IPI_CHECKED) && ipiBad < 0) note("没看到「关中断不问宿主」的核对结果，这一步不能说明它没问题");
         if (!bad.isEmpty()) note(bad.get(0));  // 程序自己说过关了，但打过 WRONG / FAILED 的字
       }
       r.why = w;
@@ -555,9 +573,11 @@ final class CohostCheck {
         rep.end = h[4];
         rep.cur = Integer.parseInt(h[5]);
         Result r = null;
+        List<String> ids = new ArrayList<>();
         for (int i = 1; i < l.length; i++) {
           String[] p = l[i].split("\t", -1);
           if (p[0].equals("S")) {
+            ids.add(p[1]);
             r = rep.get(p[1]);
             if (r == null) continue;
             r.state = Integer.parseInt(p[2]);
@@ -571,6 +591,8 @@ final class CohostCheck {
             else if (p[0].equals("K")) r.stats.add(p[1]);
           }
         }
+        // 旧版本的步骤比现在少，cur 和日志文件的编号都是按旧的数的：对不上就不指给任何一步
+        for (int i = 0; i < STEPS.size(); i++) if (i >= ids.size() || !STEPS.get(i).id.equals(ids.get(i))) rep.cur = -1;
         return rep;
       } catch (RuntimeException e) {
         return null;

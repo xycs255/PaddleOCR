@@ -115,6 +115,10 @@ class TransfersTest {
     override fun openUrl(url: String) {}
     override fun requestNotifications() {}
     override fun openDevSettings() {}
+    override fun askLocation(fine: Boolean, cb: (Int) -> Unit) {}
+    override fun askCamera(cb: (Boolean) -> Unit) {}
+    override fun openAppInfo() {}
+    override fun openLocationSettings() {}
     override fun screenshot(view: android.view.View?) {}
     override fun setLandscape(on: Boolean?) {}
   }

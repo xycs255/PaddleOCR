@@ -20,5 +20,8 @@ bootloader / fastboot / recovery 由 App 自己模拟；显示、输入、声音
    可用；备用机（骁龙 8 Gen 2，Android 17）v123 反复重启，v125 针对性修复、待真机验证（见 [android/README.md](android/README.md) 末尾）
 3. 用户态内核的性能优化（按真机数据：mmap 抖动、mprotect、fork）
 4. 显示、输入、GPU 转发：gfxstream 转发已在用；直通（kgsl）在探路，见 [android/docs/gpu-passthrough.md](android/docs/gpu-passthrough.md)
-5. bootloader / fastboot / recovery
-6. 多版本（6~17）和 KernelSU：KernelSU（官方、SukiSU Nova）已能用；安卓 16 GSI 待验证
+5. 隐私权限（v146）：每台虚拟手机自己选要不要用手机的传感器、定位和相机，默认都关。定位可以给真实的、模糊的
+   （只说在哪一片，约 3 公里见方；有时会离得很近）或自己指定的位置；相机可以用手机的，也可以用一张图片代替。
+   虚拟机里的 App 真的在用时才向手机要，详情页看得到正在用什么。还可以打开「防截屏和录屏」。电脑上测过，还没在手机上测过
+6. bootloader / fastboot / recovery
+7. 多版本（6~17）和 KernelSU：KernelSU（官方、SukiSU Nova）已能用；安卓 16 GSI 待验证

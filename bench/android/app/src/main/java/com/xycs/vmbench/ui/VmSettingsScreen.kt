@@ -15,6 +15,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -90,24 +91,8 @@ fun VmSettingsScreen(c: VmConfig) {
     }
 
     // 引擎与性能入口
-    item("engine") {
-      AppCard(
-        modifier = Modifier.padding(top = 12.dp), radius = Dim.R24,
-        padding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
-        onClick = { AppState.go(Route.Engine(c.id)) },
-      ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-          IconTile(Ic.Bolt, Tone.Accent, 44.dp, 14.dp)
-          Spacer(Modifier.width(14.dp))
-          Column(Modifier.weight(1f)) {
-            T("引擎与性能", 15, p.text, FontWeight.SemiBold)
-            EngineSub(c)
-          }
-          Spacer(Modifier.width(8.dp))
-          AppIcon(Ic.Chevron, null, p.text3, 18.dp)
-        }
-      }
-    }
+    item("engine") { EntryCard(Ic.Bolt, "引擎与性能", Route.Engine(c.id)) { engineSub(c) } }
+    item("privacy") { EntryCard(Ic.ShieldCheck, "隐私权限", Route.Privacy(c.id)) { privacySub(c) } }
 
     item("data-label") { SectionLabel("数据") }
     item("job") { JobCard(Modifier.padding(bottom = 10.dp)) }
@@ -168,12 +153,34 @@ internal fun chooseRefresh(c: VmConfig, onDone: () -> Unit) {
   })
 }
 
-/** 入口卡上的那行小字：自己读 tick（运行方式、开机状态变了就跟着变） */
+/** 去另一页的入口卡 */
 @Composable
-private fun EngineSub(c: VmConfig) {
+private fun EntryCard(icon: ImageVector, title: String, to: Route, sub: () -> String) {
+  val p = LocalPal.current
+  AppCard(
+    modifier = Modifier.padding(top = 12.dp), radius = Dim.R24,
+    padding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
+    onClick = { AppState.go(to) },
+  ) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      IconTile(icon, Tone.Accent, 44.dp, 14.dp)
+      Spacer(Modifier.width(14.dp))
+      Column(Modifier.weight(1f)) {
+        T(title, 15, p.text, FontWeight.SemiBold)
+        EntrySub(sub)
+      }
+      Spacer(Modifier.width(8.dp))
+      AppIcon(Ic.Chevron, null, p.text3, 18.dp)
+    }
+  }
+}
+
+/** 入口卡上的那行小字：自己读 tick（运行方式、开机状态、在用什么变了就跟着变） */
+@Composable
+private fun EntrySub(text: () -> String) {
   val p = LocalPal.current
   AppState.tick
-  T(engineSub(c), 12, p.text2, lineHeight = 17, modifier = Modifier.padding(top = 2.dp))
+  T(text(), 12, p.text2, lineHeight = 17, modifier = Modifier.padding(top = 2.dp))
 }
 
 /** 「引擎与性能」入口的说明：现在选的运行方式 · 图形（· 下次开机生效） */

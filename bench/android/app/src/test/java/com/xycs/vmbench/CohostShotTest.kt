@@ -77,7 +77,7 @@ class CohostShotTest {
     shot(root, "2-bad", 4200)
     e.cohostSeq = 6
     e.cohostBusy = true
-    e.cohostLabel = "第 6 步，共 9 步：模板进程"
+    e.cohostLabel = "第 6 步，共 12 步：模板进程"
     e.jobDone = 5
     e.jobAll = 9
     shot(root, "3-running")

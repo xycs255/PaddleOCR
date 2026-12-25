@@ -21,6 +21,7 @@ fun RouteHost(r: Route) {
     is Route.Screen -> withVm(r.id) { VmScreenRoute(it) }
     is Route.VmSettings -> withVm(r.id) { VmSettingsScreen(it) }
     is Route.Engine -> withVm(r.id) { EngineScreen(it) }
+    is Route.Privacy -> withVm(r.id) { PrivacyScreen(it) }
     is Route.Ksu -> withVm(r.id) { RootScreen(it) }
     is Route.Snapshots -> withVm(r.id) { SnapshotsScreen(it) }
     is Route.Transfer -> withVm(r.id) { TransferScreen(it) }

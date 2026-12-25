@@ -211,7 +211,7 @@ class GpuShotTest {
     shot(root, "9-running", 2673)
     e.gpuCheckBusy = false
     AppState.reset(Route.AppSettings, Route.Developer)
-    shot(root, "10-developer", 7200)
+    shot(root, "10-developer", 8400)
     val dev = texts(root)
     assertTrue(dev, dev.contains(GpuCheck.TITLE) && !dev.contains("GPU 转发自检"))
   }

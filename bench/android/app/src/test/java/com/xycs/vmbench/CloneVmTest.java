@@ -23,6 +23,8 @@ public class CloneVmTest {
     c = vm(st, "主力机", 1);
     c.cpus = 7;
     c.autoBoot = true;
+    c.sensors = c.location = c.camera = DevHub.REAL;
+    c.noCapture = true;
     c.save();
   }
 
@@ -38,6 +40,8 @@ public class CloneVmTest {
     assertEquals(7, r.cpus);
     assertFalse(r.autoBoot);
     assertEquals("副本", r.name);
+    assertEquals("隐私权限要自己再选一次", "off off off", r.sensors + " " + r.location + " " + r.camera);
+    assertTrue("防截屏跟着走：复制出来的不能比原来的松", r.noCapture);
   }
 
   @Test public void failureLeavesNoTrace() throws Exception {

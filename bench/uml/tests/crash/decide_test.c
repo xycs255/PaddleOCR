@@ -40,6 +40,7 @@ int os_crash_mc(int kind, const char *what, int sig, int code, long err, const v
 	return ++reports;
 }
 
+static int ipi_open;		/* 0130, tests/softipi */
 #include "cohost_part.inc"
 
 #define CHECK(x) do { if (!(x)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)

@@ -215,6 +215,59 @@ public class RecoveryEngineTest {
     }
   }
 
+  /** 传感器、相机：平时没有，用户打开了才带；这台换过方式再开的那几次不带 */
+  @Test public void sensorsComeOnlyWhenAskedAndNotWhileRecovering() throws Exception {
+    VmGfx.setForTest(0, null);
+    try {
+      org.robolectric.shadows.ShadowSensorManager sm = shadowOf(RuntimeEnvironment.getApplication().getSystemService(android.hardware.SensorManager.class));
+      sm.addSensor(org.robolectric.shadows.ShadowSensor.newInstance(android.hardware.Sensor.TYPE_ACCELEROMETER));
+      kernelIs("exit 0");
+      boot();
+      assertFalse(boots()[0], boots()[0].contains("vm.sensors") || boots()[0].contains("vm.camera"));
+      e.setSensors(c, true);
+      e.setCamera(c, CamHub.PICTURE);
+      kernelIs("echo 'init second stage started'; echo 'Kernel panic - not syncing: z'; exit 134");
+      boot();
+      String[] b = boots();
+      assertTrue(b.length + "", b.length > 2);
+      assertTrue(b[0], b[0].contains(" vm.sensors=1") && b[0].contains(" vm.camera=both"));
+      assertFalse(b[b.length - 1], b[b.length - 1].contains("vm.sensors") || b[b.length - 1].contains("vm.camera"));
+      assertEquals("停了就都收回", 0, e.dev.mask + e.cam.lens);
+    } finally {
+      VmGfx.setForTest(null, null);
+    }
+  }
+
+  /** 附加内核参数太长，传感器、相机的参数放不进去：这次就当没有，不能让虚拟机里列着却没有数据 */
+  @Test public void noRoomForTheSensorsMeansNoSensors() throws Exception {
+    VmGfx.setForTest(0, null);
+    try {
+      shadowOf(RuntimeEnvironment.getApplication().getSystemService(android.hardware.SensorManager.class))
+          .addSensor(org.robolectric.shadows.ShadowSensor.newInstance(android.hardware.Sensor.TYPE_ACCELEROMETER));
+      e.setSensors(c, true);
+      e.setCamera(c, CamHub.PICTURE);
+      for (boolean full : new boolean[] {false, true}) {
+        File go = new File(lib, "go");
+        go.delete();
+        if (full) put("extraArgs", "x=" + new String(new char[3800]).replace('\0', 'a'));
+        kernelIs("while [ ! -e " + go + " ]; do sleep 0.05; done; exit 0");
+        e.start(c);
+        until("开起来", () -> new File(lib, "boots").exists());
+        assertEquals(!full, boots()[0].contains(" vm.sensors=1"));
+        assertEquals(!full, boots()[0].contains(" vm.camera="));
+        assertEquals(full ? 0 : 1 << DevHub.ACCEL, e.dev.mask);
+        assertEquals(full ? 0 : 3, e.cam.lens);
+        assertEquals(full, e.leftOut("vm.sensors") && e.leftOut("vm.camera"));
+        until("在跑", () -> e.isRunning(c));
+        assertEquals(full, e.sensorsStale(c));
+        assertTrue(go.createNewFile());
+        idle();
+      }
+    } finally {
+      VmGfx.setForTest(null, null);
+    }
+  }
+
   @Test public void theExtraArgumentsAreLeftOut() throws Exception {
     put("extraArgs", "bad=1 cohost=all");
     kernelIs("case \"$*\" in *bad=1*) exit 1;; esac; " + DESK + "exit 0");

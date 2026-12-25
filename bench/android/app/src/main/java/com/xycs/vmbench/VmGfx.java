@@ -39,7 +39,65 @@ final class VmGfx {
 
   private static native void nativeSetVsync(int hz);
 
-  private static final int CAP_RECORD = 1, CAP_ROTATE = 2, CAP_MODES = 4;
+  // 传感器、定位（v146）。同样可能没有
+  private static native void nativeDevSensors(int mask);
+
+  private static native int nativeDevSend(int id, byte[] data, int len);
+
+  // 相机（v146）。同样可能没有
+  private static native int nativeCamFrame(int id, long offset, int w, int h, boolean rgba, java.nio.ByteBuffer y, java.nio.ByteBuffer u,
+      java.nio.ByteBuffer v, int sw, int sh, int yStride, int uvStride, int uvStep, int rotate, boolean fit);
+
+  /** 虚拟机的传感器、定位、相机驱动说的话交给谁 */
+  static volatile DevHub devices;
+  static volatile CamHub camera;
+
+  /** 渲染器的线程调（vmgfx_jni.cpp 按名字找它）：拿着锁，不能等 */
+  private static void onDev(int id, int what, String text) {
+    CamHub c = camera;
+    if (c != null && c.on(id, what, text)) return;
+    DevHub d = devices;
+    if (d != null) d.on(id, what, text);
+  }
+
+  static final DevHub.Out DEV_OUT = new DevHub.Out() {
+    @Override
+    public void sensors(int mask) {
+      if (fake != null || !canDevices()) return;
+      nativeDevSensors(mask);
+    }
+
+    @Override
+    public boolean send(int id, byte[] data, int len) {
+      return fake == null && canDevices() && nativeDevSend(id, data, len) == 0;
+    }
+  };
+
+  static final CamHub.Out CAM_OUT = new CamHub.Out() {
+    @Override
+    public boolean send(int id, byte[] data, int len) {
+      return DEV_OUT.send(id, data, len);
+    }
+
+    @Override
+    public boolean frame(int id, long offset, int w, int h, boolean rgba, CamHub.Pic p) {
+      if (fake != null || !canCamera()) return false;
+      return (p == null ? nativeCamFrame(id, offset, w, h, rgba, null, null, null, 0, 0, 0, 0, 0, 0, false)
+          : nativeCamFrame(id, offset, w, h, rgba, p.y, p.u, p.v, p.w, p.h, p.yStride, p.uvStride, p.uvStep, p.rotate, p.fit)) == 0;
+    }
+  };
+
+  /** 渲染器会接虚拟机的相机驱动（老的库不会） */
+  static boolean canCamera() {
+    return (caps() & CAP_CAMERA) != 0;
+  }
+
+  /** 渲染器会接虚拟机的传感器、定位驱动（老的库不会） */
+  static boolean canDevices() {
+    return (caps() & CAP_DEVICES) != 0;
+  }
+
+  private static final int CAP_RECORD = 1, CAP_ROTATE = 2, CAP_MODES = 4, CAP_DEVICES = 8, CAP_CAMERA = 16;
 
   private static Thread thread;
   private static String error;
@@ -194,7 +252,7 @@ final class VmGfx {
   }
 
   private static int caps() {
-    if (fake != null) return CAP_MODES;
+    if (fake != null) return CAP_MODES | CAP_DEVICES | CAP_CAMERA;
     if (!loaded) return 0;
     try {
       return capsNative();

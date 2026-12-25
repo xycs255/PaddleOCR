@@ -446,9 +446,11 @@ public final class VmStore {
     t.adbForward = src.adbForward;
     t.autoEnter = src.autoEnter;
     t.clipSync = src.clipSync;
+    t.noCapture = src.noCapture;
     t.refresh = src.refresh;
     t.gpuMode = src.gpuMode;
     t.gpuSkiaVk = src.gpuSkiaVk;
+    // 传感器、定位、相机的选择不带过去：新的一台要用户自己再选一次
     try {
       File ib = BootLoader.initBoot(src.dir);
       if (ib.exists()) SparseFiles.copy(ib, BootLoader.initBoot(t.dir), null);

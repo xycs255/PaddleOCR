@@ -34,6 +34,14 @@ cp "$T/real/bluetooth_le.xml" "$R/vendor/etc/permissions/android.hardware.blueto
 cp "$T/real/permissions/"*camera*.xml "$R/vendor/etc/permissions/"
 mkdir -p "$R/vendor/etc/seccomp_policy"
 debugfs -R "dump /etc/seccomp_policy/android.hardware.media.c2@1.2-default-seccomp_policy $R/vendor/etc/seccomp_policy/android.hardware.media.c2@1.2-default-seccomp_policy" "$IMG/vendor.img" 2>/dev/null
+# 两个相机驱动的 rc 和清单（真文件）
+mkdir -p "$R/vendor/etc/init" "$R/vendor/etc/vintf/manifest"
+for f in provider.ranchu provider@2.7-service-google; do
+    debugfs -R "dump /etc/init/android.hardware.camera.$f.rc $R/vendor/etc/init/android.hardware.camera.$f.rc" "$IMG/vendor.img" 2>/dev/null
+    debugfs -R "dump /etc/vintf/manifest/android.hardware.camera.$f.xml $R/vendor/etc/vintf/manifest/android.hardware.camera.$f.xml" "$IMG/vendor.img" 2>/dev/null
+    # 再有别的地方拉起它们（class_start 以外），光标 disabled 就不够
+    ! grep -q 'interface\|oneshot' "$R/vendor/etc/init/android.hardware.camera.$f.rc" || { echo "失败 $f 的 rc 和想的不一样"; exit 1; }
+done
 # 要改的 hwc3 和它的 rc（真文件）
 HWC=android.hardware.graphics.composer3-service.ranchu
 mkdir -p "$R/vendor/bin/hw" "$R/vendor/etc/init"
@@ -188,6 +196,12 @@ assert len(have) == 10, sorted(have)
 assert not have2 - no, "还剩：%s" % sorted(have2 - no)
 assert no == have, "多写或少写了：%s" % sorted(no ^ have)
 print("  ok   相机：镜像里声明的 %d 个功能都声明成不可用了" % len(have))
+# 打开相机时：有哪个镜头就留哪个的功能
+C, D = "android.hardware.camera", os.path.dirname(sys.argv[2])
+for f, want in (("both", {C, C + ".any", C + ".front", C + ".autofocus"}), ("back", {C, C + ".any", C + ".autofocus"}), ("front", {C + ".any", C + ".front"})):
+    h, no = cams([p for p in fs if os.path.basename(p) != "android.hardware.camera.flash-autofocus.xml"] + [D + "/camera-%s.xml" % f])
+    assert h - no == want, (f, sorted(h - no))
+    print("  ok   相机：%s 时系统看到 %s" % (f, " ".join(sorted(n[len("android.hardware."):] for n in want))))
 PY
 fi
 echo "== 和原文件的差异"

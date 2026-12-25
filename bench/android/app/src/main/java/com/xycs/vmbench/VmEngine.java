@@ -212,6 +212,9 @@ public final class VmEngine {
   final GuestRefresh refresh;
   /** 剪贴板同步（和「输入文字」借道） */
   public final GuestClip clip;
+  /** 手机的传感器、定位给虚拟机用（隐私权限，默认都关） */
+  final DevHub dev;
+  final CamHub cam;
   /** 剪贴板的手机这一头，界面线程用 */
   public final PhoneClip phoneClip;
 
@@ -448,6 +451,14 @@ public final class VmEngine {
       }
     });
     phoneClip = new PhoneClip(c, clip);
+    PhoneDevices pd = new PhoneDevices(c);
+    dev = new DevHub(pd, VmGfx.DEV_OUT, this::changed);
+    pd.attach(dev);
+    VmGfx.devices = dev;
+    PhoneCamera pc = new PhoneCamera(c);
+    cam = new CamHub(pc, VmGfx.CAM_OUT, () -> rotation.landscape(), this::changed);
+    pc.attach(cam);
+    VmGfx.camera = cam;
     // App 被杀时「两种模式对比」可能做到一半：运行模式选项还停在对比换过去的那个，这里还原
     PerfCompare.Plan left = loadPlan();
     if (left != null) {
@@ -1835,6 +1846,8 @@ public final class VmEngine {
     startNext = null;
     guest.clear();
     clip.gone();
+    dev.gone();
+    cam.gone();
     startedAt = 0;
     bootedAfter = 0;
     cpuPct = -1;
@@ -1897,6 +1910,8 @@ public final class VmEngine {
       vmPid = 0;
       console = null;
       clip.gone();
+      dev.gone();
+      cam.gone();
       if (ksuBusy) ksuDone("KSU：虚拟机已停止");
       if (!perfHostRunning) perfBusy = false;  // 只测手机的那个进程和虚拟机无关，别因为虚拟机退出就放开互斥（会同时起第二个测速互相污染）
       if (sceneBusy) {
@@ -2484,7 +2499,17 @@ public final class VmEngine {
       GuestDefaults.Battery b = PhoneSync.read(ctx);
       if (b != null) opt.add(GuestDefaults.BATTERY_ARG + "=" + b.withCharge(PhoneSync.charge(ctx)).line());
     }
+    // 传感器：用户给这台打开了才有。自动恢复、测速那几次不带，和平时开机一样
+    int sensors = gpuSelftest || doctor.measured || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canDevices() ? 0 : dev.maskFor(c);
+    if (sensors != 0 && guestApi != 29) opt.add("vm.sensors=1");  // vinit 装上 vmsens.so；安卓 10 的驱动不用它
+    // 相机也一样：vinit 看到它才留着虚拟机里的相机驱动
+    int lens = gpuSelftest || doctor.measured || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canCamera() ? 0 : cam.lensFor(c, guestApi);
+    if (lens != 0) opt.add(CamHub.arg(lens));
     List<String> noRoom = GuestDefaults.addOptional(opt, cmd, ex);
+    // 没放进去的就当没有：不然虚拟机里列着传感器却永远没有数据
+    leftOut = noRoom;
+    dev.start(c, guestApi, leftOut("vm.sensors") ? 0 : sensors);
+    cam.start(c, leftOut("vm.camera") ? 0 : lens);
     if (!noRoom.isEmpty()) note("注意：启动参数太长，这几个没放进去：" + TextUtils.join(" ", noRoom));
     // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
     for (String a : bootExtra.split("\\s+"))
@@ -2632,6 +2657,8 @@ public final class VmEngine {
     }
     int code = lastExit;
     clip.gone();
+    dev.gone();
+    cam.gone();
     if (code == REBOOT_EXIT) return String.format(Locale.ROOT, "（虚拟机重启，这次运行了 %.1f 秒）", (System.nanoTime() - t0) / 1e9);
     String took = String.format(Locale.ROOT, "（虚拟机结束，运行 %.1f 秒，退出码 %d", (System.nanoTime() - t0) / 1e9, code);
     if (code == 137 || code == 9) took += "：被系统杀掉了，可能是子进程限制没关，或者手机内存不够";
@@ -3551,6 +3578,7 @@ public final class VmEngine {
         refresh.booted();
         memGive.booted();
         if (c.clipSync) clip.start();
+        if (dev.mask != 0) keepPortrait();
         // 通知在这里发，不靠界面：App 从最近任务划掉以后界面监听就没了
         VmService.update(ctx);
         failedGone();
@@ -3714,6 +3742,9 @@ public final class VmEngine {
    * 重画，回显更乱）。「现场」那几段因此整个包在一个 { … } 里发：mksh 把整块读完、回显完才开始跑，回显都在「现场开始」之前。
    * 分段的标记用 $(echo …) 拼，回显的命令行本身不会匹配到；LogDigest.Scene.feed 对漏进来的回显也有兜底（带 $( 或 grep - 的行不收）。
    * full = false（第二次）只跑「现场」那几段，不再重复前面几项。
+   *
+   * <p>找固定的字一律 grep -F：几万行日志拿一串「a|b|c」的正则去套很慢，手机上量到第二次诊断光一个 grep 就用掉 2.9 秒 CPU，
+   * 是那一分钟里虚拟机全部用量的六分之一（v135）。要用正则的先用 -F 筛一遍。能让 logcat 自己筛等级的就让它筛。
    */
   private void autoDiagnose(boolean full) {
     List<String> c = new ArrayList<>();
@@ -3725,14 +3756,14 @@ public final class VmEngine {
       // 「signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr …」那行要留着：没有它分不清是没映射还是权限不对（v123 备用机 zygote 反复段错误就缺这行）
       // 「Abort message」是应用自己写的，里面可能有网址、文件名：不在这里打印，由「原生崩溃」（Tombstones）抹过再给。进程名后面的参数也去掉
       c.add("logcat -d -b crash -v brief|grep -E \">>> |signal [0-9]+ |#0[0-9] \"|sed \"s/\\(>>> [^ ]*\\) .*/\\1 <<</\"|tail -30");
-      c.add("I=\"Could not create image space|imageless|Failed to mmap at expected\"");
-      c.add("echo 启动镜像：; logcat -d|grep -E \"$I\"|cut -c1-200|head -4");
+      c.add("I(){ grep -F -e \"Could not create image space\" -e imageless -e \"Failed to mmap at expected\"; }");
+      c.add("echo 启动镜像：; logcat -d|I|cut -c1-200|head -4");
       c.add("echo 开机动画结束：$(getprop service.bootanim.exit); ls /dev/input");
-      c.add("X=\"E/ashmem|GenerationRegistry|lcd_density|RenderEngineType\"");
-      c.add("logcat -d -b main,system -v brief|grep -E \"^[EF]/\"|grep -vE \"$X\"|tail -40");
+      c.add("X(){ grep -vF -e E/ashmem -e GenerationRegistry -e lcd_density -e RenderEngineType -e \"--------- \"; }");
+      c.add("logcat -d -b main,system -v brief \"*:E\"|X|tail -40");
       // #64 zygote poll() 返回 -1：下一次发生时一定带着名字（内核 0035 的警告 + Zygote 的异常）；没有这两类行就只有标题行
-      c.add("echo 内核警告：; dmesg|grep -E \"to user space \\(|stale|cohost: lost|kgslpt: (lost|all)\"|cut -c1-300|tail -9");
-      c.add("echo zygote poll：; logcat -d -b main,system,crash -v brief|grep -E \"poll failed|Zygote.*(error|abort)|ErrnoException\"|cut -c1-200|tail -6");
+      c.add("echo 内核警告：; dmesg|grep -F -e \"to user space (\" -e stale -e \"cohost: lost\" -e \"kgslpt: lost\" -e \"kgslpt: all\"|cut -c1-300|tail -9");
+      c.add("echo zygote poll：; logcat -d -b main,system,crash -v brief|grep -F -e \"poll failed\" -e Zygote -e ErrnoException|grep -E \"poll failed|Zygote.*(error|abort)|ErrnoException\"|cut -c1-200|tail -6");
       // GSI(A16) 重启的根因（bpfloader 退出码 38 / Kernel eBPF JIT failure / init 因 bpfloader 重启）：LogDigest 的「bpf 加载」一节从内核控制台里收这些行
       // （init 写 /dev/kmsg 的行本来就在控制台里；这里不再 dmesg|grep 一遍：同一行会被数两次，×N 变成假的「重启过」）。只取两个属性；
       // 命令里有 $(，回显不会被收，输出里的 key=value 会
@@ -3742,11 +3773,11 @@ public final class VmEngine {
     // 现场 1：VINTF 报了什么（error=1 是兼容性不过，-19 是读不到运行时信息）
     List<String> sc = new ArrayList<>();
     sc.add("echo ==现场$(echo 开始)==");
-    sc.add("V='Vendor interface is incompatible|Build fingerprint is not consistent'");
-    sc.add("V=\"$V|VintfObject|verifyWithoutAvb|UIDs on the system|No kernel entry\"");
-    sc.add("V=\"$V|Kernel version mismatch|incompatible with kernel|HALs incompatible\"");
+    sc.add("V(){ grep -F -e 'Vendor interface is incompatible' -e 'Build fingerprint is not consistent' \\");
+    sc.add("-e VintfObject -e verifyWithoutAvb -e 'UIDs on the system' -e 'No kernel entry' \\");
+    sc.add("-e 'Kernel version mismatch' -e 'incompatible with kernel' -e 'HALs incompatible'; }");
     sc.add("S vintf");
-    sc.add("logcat -d -b main,system -v threadtime|grep -E \"$V\"|cut -c1-420|head -12");
+    sc.add("logcat -d -b main,system -v threadtime|V|cut -c1-420|head -12");
     sc.add("dmesg|grep 'vinit: VINTF'|sed 's/^.*] //'|cut -c1-200|head -4");
     // 现场 2：内核版本、属性、config.gz、sepolicy 版本
     sc.add("S meta");
@@ -4805,6 +4836,115 @@ public final class VmEngine {
     changed();
   }
 
+  /** 防截屏和录屏：马上生效。窗口上的标志由界面按 {@link #hideFromCapture} 打上、去掉 */
+  public void setNoCapture(VmConfig c, boolean on) {
+    c.noCapture = on;
+    c.save();
+    VmConfig now = current;
+    if (now != null && now != c && now.id.equals(c.id)) now.noCapture = on;
+    changed();
+  }
+
+  /** 现在开着的这台选了防截屏：画面、缩略图、日志都在同一个窗口里，所以整个 App 一起挡 */
+  public boolean hideFromCapture() {
+    VmConfig c = current;
+    return vm != null && c != null && c.noCapture;
+  }
+
+  /** 传感器给不给。没开着、或者开机时就带着的马上生效；开机时没带的要重开虚拟机（驱动只在开机时问一次有哪些） */
+  public void setSensors(VmConfig c, boolean on) {
+    c.sensors = on ? DevHub.REAL : DevHub.OFF;
+    c.save();
+    if (isRunning(c)) dev.apply();
+    changed();
+  }
+
+  /** 相机给什么。开机时就有相机的马上换；开机时没有的要重开虚拟机（驱动只在开机时问一次有哪些） */
+  public void setCamera(VmConfig c, String how) {
+    c.camera = how;
+    c.save();
+    if (isRunning(c)) cam.apply();
+    changed();
+  }
+
+  /** 相机用图片代替：u = null 是测试画面。done 在主线程里收到没成的原因，null = 好了 */
+  public void setPicture(VmConfig c, android.net.Uri u, GuestRotation.Done done) {
+    Thread t = new Thread(() -> {
+      String why = null;
+      try {
+        if (u != null) CamPicture.save(ctx, u, c.dir);
+        else if (CamPicture.file(c.dir).exists() && !CamPicture.file(c.dir).delete()) why = "原来的图片删不掉";
+      } catch (IOException e) {
+        why = e.getMessage();
+      }
+      final String w = why;
+      ui.post(() -> {
+        if (w == null) setCamera(c, CamHub.PICTURE);
+        done.on(w);
+      });
+    }, "vm-picture");
+    t.setDaemon(true);
+    t.start();
+  }
+
+  /** 这台现在的相机和选的对不上，要重启：打开了但开机时没带，或者关了但虚拟机里还有（画面是黑的） */
+  boolean cameraStale(VmConfig c) {
+    return isRunning(c) && CamHub.works(guestApi) && CamHub.OFF.equals(c.camera) != (cam.lens == 0);
+  }
+
+  /** 启动参数太长，这次开机没放进去的 */
+  private volatile List<String> leftOut = java.util.Collections.emptyList();
+
+  boolean leftOut(String key) {
+    for (String a : leftOut) if (a.startsWith(key + "=")) return true;
+    return false;
+  }
+
+  /** 这台打开了传感器，但这次开机时没带上 */
+  boolean sensorsStale(VmConfig c) {
+    return isRunning(c) && DevHub.REAL.equals(c.sensors) && dev.mask == 0;
+  }
+
+  /** 定位给什么，马上生效；lat、lng 只有指定位置用 */
+  public void setLocation(VmConfig c, String how, double lat, double lng) {
+    if (DevHub.FIXED.equals(how)) {
+      c.lat = lat;
+      c.lng = lng;
+    }
+    if (DevHub.FUZZY.equals(how) && c.fuzzSeed == 0) c.fuzzSeed = new java.security.SecureRandom().nextInt() | 1;
+    c.location = how;
+    c.save();
+    if (isRunning(c)) dev.apply();
+    VmService.update(ctx);  // 前台服务要不要带「定位」这一类
+    changed();
+  }
+
+  /** 现在开着的这台要用手机的定位（前台服务要带上这一类，切到后台才接着有） */
+  boolean wantsLocation() {
+    VmConfig c = current;
+    return vm != null && c != null && DevHub.canLocate(guestApi) && (DevHub.REAL.equals(c.location) || DevHub.FUZZY.equals(c.location))
+        && PhoneDevices.allowed(ctx) != DevHub.NONE;
+  }
+
+  /**
+   * 有了加速度计，安卓的「自动旋转」会一直用着它（费电），还会自己把画面转横，手机这边就歪了。
+   * 每台第一次带着传感器开机时关掉它，记号留在虚拟机里：用户以后自己再打开，不会又被关掉。
+   */
+  static final String KEEP_PORTRAIT = "[ \"$(settings get global vmbench_rotation_set)\" = 1 ] && exit 0\n"
+      + "settings put system accelerometer_rotation 0 && settings put global vmbench_rotation_set 1";
+
+  private void keepPortrait() {
+    Thread t = new Thread(() -> {
+      try {
+        guest.run(KEEP_PORTRAIT, 20000);
+      } catch (IOException e) {
+        note("自动旋转没关掉：" + e.getMessage());  // 下次开机再试
+      }
+    }, "vm-portrait");
+    t.setDaemon(true);
+    t.start();
+  }
+
   private void checkKsu(String line) {
     String l = line.trim();
     if (l.contains("$(echo")) return;
@@ -4841,6 +4981,8 @@ public final class VmEngine {
   // ---- 测速（M0 基准）：同一个程序 libvmperf.so 先在手机上跑，再放进虚拟机跑，对比每项的倍数 ----
 
   private static final String PERF_MARK = "==测速结束==";
+  /** 虚拟机里那一半的脚本：空着的一段、测速、加速开关对照、应用冷启动（v146） */
+  private static final String PERF_ASSET = "m0perf.sh";
   private static final String[][] PERF_NAMES = {
     {"cpu_loop", "纯计算"},
     {"memcpy", "内存拷贝"},
@@ -4854,6 +4996,7 @@ public final class VmEngine {
     {"pipe_pingpong", "进程间往返"},
     {"pipe_pingpong_p1", "  新自旋策略"},
     {"fork_exit_wait", "创建进程"},
+    {"thread_create_join", "创建线程"},
     {"fork_exec_wait", "启动程序"},
     // v120 新增（M0 基准补全）：getpid、稀疏首触、futex 往返、定时器迟到（帧时间抖动的代理）、迟到帧数、帧间隔 σ；P99 是「一批 N 次的平均」的第 99 百分位
     {"syscall_p99", "  系统调用 P99"},
@@ -4956,7 +5099,7 @@ public final class VmEngine {
     perfVm.clear();
     perfStats.setLength(0);
     changed();
-    post("测速（" + PerfCompare.modeName(bootTag) + "）：先在手机上跑，再在虚拟机里跑同一个程序（各约 25 秒），这期间别操作");
+    post("测速（" + PerfCompare.modeName(bootTag) + "）：先在手机上跑，再在虚拟机里跑同一个程序，最后开三次系统设置，一共约一分半，这期间别操作、别锁屏");
     new Thread(() -> {
       File bin = new File(ctx.getApplicationInfo().nativeLibraryDir, "libvmperf.so");
       Map<String, String[]> host = new LinkedHashMap<>();
@@ -4979,6 +5122,9 @@ public final class VmEngine {
         }
         dst.setReadable(true, false);
         dst.setExecutable(true, false);
+        File sh = new File(shareDir(), PERF_ASSET);
+        BootLoader.copyAsset(ctx, PERF_ASSET, sh);
+        sh.setReadable(true, false);
       } catch (Exception e) {
         perfBusy = false;
         post("测速：手机上跑不起来（" + e.getMessage() + "）");
@@ -4988,17 +5134,16 @@ public final class VmEngine {
       }
       perfHost = host;
       post("测速：手机上跑完，开始在虚拟机里跑");
-      send("su 0 sh -c '" + MOUNT_SHARE + "cp /mnt/vmshare/vmperf /data/local/tmp/vmperf && chmod 755 /data/local/tmp/vmperf"
-          + " && /data/local/tmp/vmperf /data/local/tmp; rm -f /data/local/tmp/vmperf'; echo ==测速$(echo 结束)==");
+      send("su 0 sh -c '" + MOUNT_SHARE + "sh /mnt/vmshare/" + PERF_ASSET + "'; echo ==测速$(echo 结束)==");
       int seq = ++perfSeq;
       ui.postDelayed(() -> {
         if (perfBusy && perfSeq == seq) {
           perfBusy = false;
-          post("测速：" + (activePlan() != null ? 4 : 3) + " 分钟没等到虚拟机的结果，看日志");
+          post("测速：" + (activePlan() != null ? 5 : 4) + " 分钟没等到虚拟机的结果，看日志");
           abortPlan("测速：两种模式对比取消");
           changed();
         }
-      }, activePlan() != null ? 240000 : 180000);
+      }, activePlan() != null ? 300000 : 240000);
     }, "perf").start();
     return true;
   }
@@ -5097,12 +5242,55 @@ public final class VmEngine {
     if (f.length >= 3) into.put(f[0], new String[] {f[1], f[2]});
   }
 
+  /** 空着的那一段：虚拟机全部进程的账（开始时读过一次），和开始时的时间、App 自己和网络程序的 CPU 毫秒数 */
+  private HostProcs quietProcs;
+  private long quietAt, quietApp, quietNet;
+
+  private int netPid() {
+    Process n = netProc;
+    int pid = n == null ? 0 : pidOf(n);
+    return pid > 0 ? pid : -1;
+  }
+
+  /**
+   * 虚拟机说「我开始空着了 / 空完了」（PERF-QUIET begin / end，后面可能有 off / on：同一次开机里比「少睡多等」关着和开着）：量这一段里虚拟机全部
+   * 进程用掉的手机 CPU，中途退出的也算（{@link HostProcs#lap}）。没有 off 的都算平时的样子。时长用 App 自己的钟：这一行到得晚一点，两头一样晚。
+   * App 自己（画面在这里面画）和网络程序另外记：它们不是虚拟机的进程，但也费电。
+   */
+  private void perfQuiet(PerfCompare.Rec rec, String what) {
+    String[] f = what.trim().split("\\s+");
+    if (f[0].equals("begin")) {
+      HostProcs p = new HostProcs(vmPid, SystemClock::currentThreadTimeMillis);
+      p.slackMs = 400;  // 一共才读几次，慢一点没关系，读不全就没有数了
+      quietAt = System.nanoTime();
+      p.lap();
+      quietProcs = p;
+      quietNet = HostProcs.cpuMs(netPid());
+      quietApp = HostProcs.cpuMs(0);
+      return;
+    }
+    HostProcs p = quietProcs;
+    quietProcs = null;
+    if (p == null) return;
+    String pre = f.length > 1 && f[1].equals("off") ? "off_" : "";
+    long app = HostProcs.cpuMs(0), net = HostProcs.cpuMs(netPid());
+    double span = (System.nanoTime() - quietAt) / 1e6, vmSec = p.lap();
+    if (vmSec < 0 || span <= 0) return;
+    rec.addQuiet(pre + "host_ms", vmSec * 1000);
+    rec.addQuiet(pre + "host_span", span);
+    if (!pre.isEmpty()) return;
+    if (quietApp >= 0 && app >= quietApp) rec.addQuiet("app_ms", app - quietApp);
+    if (quietNet >= 0 && net >= quietNet) rec.addQuiet("net_ms", net - quietNet);
+  }
+
   private void checkPerf(String line) {
     if (line.contains("$(echo")) return;
     parsePerf(line, perfVm);
     if (line.trim().endsWith("PERF-DONE")) perfVmDone = true;
     PerfCompare.Rec rec0 = perfRec;
     if (rec0 != null) PerfCompare.parseLine(rec0, line, false);
+    int qi = line.indexOf("PERF-QUIET ");
+    if (rec0 != null && qi >= 0) perfQuiet(rec0, line.substring(qi + 11));
     int si = line.indexOf("STAT ");
     if (si >= 0) perfStats.append(line.substring(si + 5).trim()).append('\n');
     if (!line.contains(PERF_MARK)) return;
@@ -5143,6 +5331,8 @@ public final class VmEngine {
       saved = true;  // 对比计划只要这次有数据就往下走
     }
     String cmp = compareText();
+    String more = PerfCompare.moreBlock(rec);
+    if (!more.isEmpty()) table = table + "\n" + more;
     if (cmp != null) table = table + "\n" + cmp;
     perfTable = table;
     writeLog("测速结果（App 版本 " + version() + "，" + (c != null ? c.cpus : 0) + " 核）：\n" + table);

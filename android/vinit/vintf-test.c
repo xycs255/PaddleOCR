@@ -467,23 +467,57 @@ static void test_camera(const char *outdir) {
     CHECK(count(a, "<feature name=\"android.hardware.camera\" />") == 1 && count(a, "unavailable") == 0, "起始状态不对");
 
     CHECK(rename(REAL, AWAY) == 0, "挪不走目标");
-    cover_camera();
+    cover_camera(0);
     CHECK(access(REAL, F_OK) != 0, "目标缺失时不该产生文件");
     CHECK(rename(AWAY, REAL) == 0, "挪不回目标");
     CHECK(rename(NEWROOT "/debug_ramdisk", NEWROOT "/debug_ramdisk.away") == 0, "挪不走副本目录");
-    cover_camera();
+    cover_camera(0);
     char *b = slurp_root(P);
     CHECK(!strcmp(a, b), "写不了副本时原文件被改了");
     free(b);
     CHECK(rename(NEWROOT "/debug_ramdisk.away", NEWROOT "/debug_ramdisk") == 0, "挪不回副本目录");
 
-    cover_camera();
-    cover_camera();
+    cover_camera(0);
+    cover_camera(0);
     b = slurp_root(P);
     char *front2 = slurp_root("/vendor/etc/permissions/android.hardware.camera.front.xml");
     CHECK(count(b, "<unavailable-feature name=\"android.hardware.camera") == 10 && count(b, "<feature ") == 0, "盖住后内容不对：%s", b);
     CHECK(!strcmp(front, front2), "别的相机 XML 被动了");
     save(outdir, "no-camera.xml", b, strlen(b));
+    // 命令行 → 有哪几个镜头 → 声明
+    static const struct { const char *cmdline; int lens; const char *file; } L[] = {
+        { "vm.camera=both\n", 3, "camera-both.xml" }, { "a vm.camera=back b\n", 1, "camera-back.xml" }, { "vm.camera=front\n", 2, "camera-front.xml" },
+        { "vm.camera=1\n", 0, NULL }, { "vm.camera=\n", 0, NULL }, { "xvm.camera=both vm.cameras=both\n", 0, NULL }, { "vm.camera=both_and_more\n", 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof L / sizeof L[0]; i++) {
+        FILE *f = fopen(CMDLINE_PATH, "w");
+        if (!f || fputs(L[i].cmdline, f) < 0) { perror(CMDLINE_PATH); exit(2); }
+        fclose(f);
+        CHECK(camera_lens() == L[i].lens, "%s 得到 %d", L[i].cmdline, camera_lens());
+        if (!L[i].file) continue;
+        cover_camera(camera_lens());
+        char *c = slurp_root(P);
+        CHECK(count(c, "<feature ") + count(c, "<unavailable-feature ") == 10, "内容不对：%s", c);
+        save(outdir, L[i].file, c, strlen(c));
+        free(c);
+    }
+    unlink(CMDLINE_PATH);
+    CHECK(camera_lens() == 0, "没有参数就是没有相机");
+
+    // 两个驱动：打开时只留要主机给画面的那个，关着时一个都不留，清单里也没有
+    static const char *const RC[] = { "/vendor/etc/init/android.hardware.camera.provider.ranchu.rc", "/vendor/etc/init/android.hardware.camera.provider@2.7-service-google.rc" };
+    static const char *const XML[] = { "/vendor/etc/vintf/manifest/android.hardware.camera.provider.ranchu.xml", "/vendor/etc/vintf/manifest/android.hardware.camera.provider@2.7-service-google.xml" };
+    for (int on = 1; on >= 0; on--) {
+        camera_hals(on ? CAM_BACK : 0);
+        for (int i = 0; i < 2; i++) {
+            char *rc = slurp_root(RC[i]), *xml = slurp_root(XML[i]);
+            const int gone = i || !on;
+            CHECK(count(rc, "service vendor.camera-provider-") == 1 && !count(rc, "\n    disabled ") == !gone, "%s 不对：%s", RC[i], rc);
+            CHECK(count(xml, "<hal") == !gone && count(xml, "internal/") == !gone && count(xml, "</manifest>") == 1, "%s 不对：%s", XML[i], xml);
+            if (gone) save(outdir, i ? "camera-google.xml" : "camera-ranchu.xml", xml, strlen(xml));
+            free(rc), free(xml);
+        }
+    }
     free(a); free(b); free(front); free(front2);
 }
 

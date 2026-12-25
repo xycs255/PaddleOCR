@@ -176,6 +176,7 @@ fun Pages() {
   val p = LocalPal.current
   val top = AppState.top
   val isTab = top in AppState.tabs
+  GuardCapture()
   val navInset: Dp = 100.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
   Box(Modifier.fillMaxSize().background(p.bg)) {
     CompositionLocalProvider(LocalNavInset provides (if (isTab) navInset else 0.dp)) {

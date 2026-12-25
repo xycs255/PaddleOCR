@@ -58,6 +58,7 @@ static struct cohost_perproc the_pp = { .kfault = kfault };
 #define os_crash_mc(kind, what, ...) 1
 #define mcontext_t struct emu
 #include "bfixup.inc"		/* cohost_nofault_target(), cohost_bpf_fixup() of kernel/cohost.c */
+static int ipi_open;			/* 0130, tests/softipi */
 #include "kfault.inc"		/* cohost_kernel_fault() */
 #undef mcontext_t
 

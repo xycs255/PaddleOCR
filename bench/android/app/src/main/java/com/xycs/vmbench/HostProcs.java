@@ -382,7 +382,7 @@ class HostProcs {
   private final byte[] buf = new byte[8192];
   private Sample last;
   private long cpu0, wall0;
-  /** 上面几个时限各放宽这么多毫秒：只给单元测试用，电脑再忙结果也一样 */
+  /** 上面几个时限各放宽这么多毫秒：单元测试用（电脑再忙结果也一样），和只读一两次、不怕慢一点的 {@link #lap} */
   long slackMs;
 
   /** 扫描线程自己用掉的 CPU 毫秒数（安卓上是 SystemClock.currentThreadTimeMillis；这个类不依赖安卓，由调用方给） */
@@ -450,6 +450,62 @@ class HostProcs {
       return scan0(at);
     } catch (RuntimeException | OutOfMemoryError e) {
       return "全部进程：" + NO + "（" + e + "）";
+    }
+  }
+
+  /**
+   * 从上一次 lap() 到这一次，虚拟机全部进程一共用了多少秒 CPU；中途退出的、起了又退的都算（{@link #exited}）。第一次、读不到、
+   * 或者进程一直在退出对不上账，返回 -1：宁可没有，也不给一个错的数。
+   *
+   * <p>不能拿「现在活着的进程加起来」两次相减：安卓空着的时候也会收掉缓存的 App，它一辈子的用量会从第二次里整个消失，结果偏小甚至是负的
+   * （v135 安静的一分钟里 16.8 秒有 5.6 秒是退出了的进程的）。不和 {@link #scan} 共用一个对象：两个都改「上一次」。
+   */
+  double lap() {
+    try {
+      cpu0 = clock.cpuMs();
+      wall0 = System.nanoTime();
+      Sample before = last, now = null;
+      for (int i = 0; i < 3 && now == null; i++) now = snapshot();
+      last = now;
+      if (before == null || now == null || !same(before.procs.get(vmPid), now.procs.get(vmPid))) return -1;
+      double[] gone = exited(before, now, vmPid);
+      double sum = gone[0] + gone[1];
+      for (Use u : diff(before, now)) sum += u.cpu();
+      return sum;
+    } catch (RuntimeException | OutOfMemoryError e) {
+      last = null;
+      return -1;
+    }
+  }
+
+  /** 只读各进程的用量；读不全、对不上账返回 null */
+  private Sample snapshot() {
+    String[] names = vmPid > 0 ? proc.list() : null;
+    Stat vm = names == null ? null : stat(String.valueOf(vmPid));
+    if (vm == null) return null;
+    List<Stat> all = new ArrayList<>();
+    all.add(vm);
+    for (String n : names) {
+      int pid = number(n);
+      Stat s = pid < 0 || pid == vmPid ? null : stat(n);
+      if (s != null) all.add(s);
+      if (over(HARD_MS)) return null;
+    }
+    Sample now = new Sample();
+    now.procs = tree(all, vmPid);
+    addOrphans(all, vm, now.procs);
+    return settle(vm, now.procs) ? now : null;
+  }
+
+  /** 一个进程自己到现在用的 CPU 毫秒数（全部线程，退出了的线程也在内）；pid 0 = 就是我们自己，读不到是 -1 */
+  static long cpuMs(int pid) {
+    try (FileInputStream in = new FileInputStream("/proc/" + (pid == 0 ? "self" : pid) + "/stat")) {
+      byte[] b = new byte[1024];
+      int n = in.read(b);
+      Stat s = n <= 0 ? null : parseStat(new String(b, 0, n, StandardCharsets.UTF_8));
+      return s == null ? -1 : (s.user + s.sys) * 10;
+    } catch (IOException | RuntimeException e) {
+      return -1;
     }
   }
 

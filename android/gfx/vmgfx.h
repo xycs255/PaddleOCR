@@ -22,8 +22,28 @@ int vmgfx_set_display_modes(int width, int height, const int* fps, int count, in
 // 客户机现在的刷新率。异步合成的栅栏由渲染器的 vsync 线程放行（一开始 60 Hz）：客户机换到 120 Hz 而这里没跟上，
 // 画面还是只有 60 帧。没有虚拟机连着时不管；每台连上时先回到 60。
 void vmgfx_set_vsync(int hz);
-// 这个库有哪些后加的功能：1 = 录屏，2 = 横的显示窗口里把画面转正，4 = 显示模式表（老库没有这个函数，调用方当 0）
+// 这个库有哪些后加的功能：1 = 录屏，2 = 横的显示窗口里把画面转正，4 = 显示模式表，8 = 传感器和定位，16 = 相机（老库没有这个函数，调用方当 0）
 int vmgfx_caps(void);
+// 手机的传感器、定位给虚拟机。虚拟机里的驱动连过来、说话、断开时调 fn（在 vmgfx_run 的线程里，拿着锁：里面不能等别的线程）：
+//   text 在 OPEN / CLOSE 时是服务名（sensors、vmsens、gps、camera、camera:name=…），MSG 时是驱动说的那句话。id 是这条连接，断开后不再用。
+// 没有数据给时什么也不发，驱动就像在没有信号的地方一样等着。
+enum { VMGFX_DEV_OPEN = 1, VMGFX_DEV_MSG = 2, VMGFX_DEV_CLOSE = 3 };
+typedef void (*vmgfx_dev_fn)(int id, int what, const char* text);
+void vmgfx_dev_listen(vmgfx_dev_fn fn);
+// 告诉虚拟机有哪些传感器（goldfish 的位掩码）；0 = 没有，这时 sensors、vmsens 不会叫 fn。驱动开机时只问一次
+void vmgfx_dev_sensors(int mask);
+// 往一条连接送数据：sensors 是一句话，gps 是整行的 NMEA。连接没了、客户机收不过来返回 -1（这一份就丢了）
+int vmgfx_dev_send(int id, const char* data, int len);
+// 相机：驱动说的每一句（list、connect、start、frame …、stop、disconnect）都要用 vmgfx_dev_send 答「ok」「ok:内容」或「ko:原因」，
+// 不答它就一直等着；一秒内答不上，它会当成出错自己退出。
+// 「frame dim=宽x高 pix=格式 offset=位置 …」要先用这个把画面写进虚拟机的那块内存（内核的 GFPIPE_BLOCK），再答 ok。
+// pic 是 YUV 4:2:0 的画面（uv_step：1 = U、V 各一个平面，2 = 交错），顺时针转 rotate 度以后放进去：fit = 1 整张看得见、四周留黑，
+// 0 铺满、裁掉多的。pic 为 NULL = 黑的。没写成返回 -1
+struct vmgfx_picture {
+    const unsigned char *y, *u, *v;
+    int w, h, y_stride, uv_stride, uv_step, rotate, fit;
+};
+int vmgfx_cam_frame(int id, unsigned long long offset, int w, int h, int rgba, const struct vmgfx_picture* pic);
 // 往虚拟机的触摸屏（内核 vmgfx-touch 设备）送 count 个输入事件，每个 8 字节：
 // u16 type, u16 code, s32 value（和 struct input_event 后半截一样，小端）。坐标范围 0..32767。
 // 虚拟机没连上时返回 -1。

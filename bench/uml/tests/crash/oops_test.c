@@ -60,6 +60,8 @@ static void __noreturn make_task_dead(int sig)
 static void __noreturn do_group_exit(int sig);
 void os_cohost_leave(long code) __noreturn;
 
+static __thread int ipi_open;	/* 0130, tests/softipi */
+#define barrier() __asm__ volatile("" ::: "memory")
 #include "oops_part.inc"
 
 /* as much stack as the real one uses: whatever os_cohost_run_guest() had there is overwritten */

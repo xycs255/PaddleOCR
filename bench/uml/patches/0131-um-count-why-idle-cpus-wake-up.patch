@@ -1,0 +1,202 @@
+Subject: [PATCH] um: count why idle CPUs wake up
+
+On a phone each host sleep of an idle CPU costs the kernel process about 0.2 ms
+of CPU (161 to 258 us in every window of three logs), and an Android that does
+nothing still made 340 to 510 of them a second. What for, no log could say. Now
+the profile ("waits", since the last report) and /proc/cohost (all since boot)
+do: a timer that is due, a timer or tick while RCU callbacks of that CPU kept the
+tick going ("kept", an upper limit of what offloading them could save), an IPI,
+SIGIO, or no sleep at all because there was work.
+
+Nothing else changes: one per-CPU counter for each sleep.
+
+Test on the host: bench/uml/tests/softipi. Not run in a guest yet.
+
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+index a0d431b71..5d67316dd 100644
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -111,6 +111,8 @@ enum um_prof_counter {
+ 	 * rule), rounds after that, sleeps of a jiffy, pages given up on
+ 	 */
+ 	UM_UA_FAULTS, UM_UA_AGAIN, UM_UA_SLEEPS, UM_UA_FAILED,
++	/* host sleeps of idle CPUs by what ended them, see idle_count() */
++	UM_IDLE_TIMER, UM_IDLE_KEPT, UM_IDLE_IPI, UM_IDLE_IO, UM_IDLE_NONE,
+ 	UM_PROF_CNTS
+ };
+ /* the longest since the last report */
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 59c5f6e8d..b536eaff5 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -549,7 +549,9 @@ extern void os_warn(const char *fmt, ...)
+ 
+ /* time.c */
+ void os_idle_prepare(void);
+-extern void os_idle_sleep(void);
++/* 0131: what ended an idle CPU's sleep in the host; NONE: it did not get that far */
++enum os_idle_why { OS_IDLE_NONE, OS_IDLE_TIMER, OS_IDLE_IPI, OS_IDLE_IO };
++extern int os_idle_sleep(void);
+ extern int os_timer_create(void);
+ extern int os_timer_set_interval(int cpu, unsigned long long nsecs);
+ extern int os_timer_one_shot(int cpu, unsigned long long nsecs);
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+index cd0ae2f14..137b2a755 100644
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -1019,6 +1019,8 @@ static void prof_put_cnt(struct prof_text *t, long *v, const char *what, bool si
+ 		  prof_ms(v[UM_FLUSH_TICKS]), v[UM_FLUSH_NESTED], v[UM_FLUSH_NESTED_ALL]);
+ 	prof_item(t, "; uaccess faults %ld again %ld sleeps %ld failed %ld", v[UM_UA_FAULTS],
+ 		  v[UM_UA_AGAIN], v[UM_UA_SLEEPS], v[UM_UA_FAILED]);
++	prof_item(t, "; idle timer %ld kept %ld ipi %ld io %ld none %ld", v[UM_IDLE_TIMER],
++		  v[UM_IDLE_KEPT], v[UM_IDLE_IPI], v[UM_IDLE_IO], v[UM_IDLE_NONE]);
+ }
+ 
+ /*
+diff --git a/arch/um/kernel/process.c b/arch/um/kernel/process.c
+index 34a7eedcb..a7d6800ca 100644
+--- a/arch/um/kernel/process.c
++++ b/arch/um/kernel/process.c
+@@ -23,6 +23,7 @@
+ #include <linux/sched/task_stack.h>
+ #include <linux/seq_file.h>
+ #include <linux/tick.h>
++#include <linux/rcupdate.h>
+ #include <linux/threads.h>
+ #include <linux/resume_user_mode.h>
+ #include <asm/current.h>
+@@ -271,12 +272,43 @@ int arch_dup_task_struct(struct task_struct *dst,
+ 	return 0;
+ }
+ 
++/*
++ * 0131: how often idle CPUs wake up, and why, for the profile and /proc/cohost.
++ * On a phone each time costs the kernel process some 0.2 ms of CPU, so this is
++ * the price of doing nothing.
++ *
++ * kept: a timer's wake-ups while the periodic tick went on and RCU callbacks
++ * of that CPU wanted it (rcu_needs_cpu()); they are not in timer. That is an
++ * upper limit of what offloading the callbacks can save, not the number: a high
++ * resolution timer that came between two ticks is in it, and so is a tick that
++ * a timer of the wheel would have needed anyway (tick_nohz_next_event() does not
++ * even look for one when RCU wants the tick).
++ */
++static void idle_count(void)
++{
++	bool kept = !tick_nohz_tick_stopped() && rcu_needs_cpu();
++
++	switch (os_idle_sleep()) {
++	case OS_IDLE_TIMER:
++		um_prof_add(kept ? UM_IDLE_KEPT : UM_IDLE_TIMER, 1);
++		break;
++	case OS_IDLE_IPI:
++		um_prof_add(UM_IDLE_IPI, 1);
++		break;
++	case OS_IDLE_IO:
++		um_prof_add(UM_IDLE_IO, 1);
++		break;
++	default:
++		um_prof_add(UM_IDLE_NONE, 1);
++	}
++}
++
+ void um_idle_sleep(void)
+ {
+ 	if (time_travel_mode != TT_MODE_OFF)
+ 		time_travel_sleep();
+ 	else
+-		os_idle_sleep();
++		idle_count();
+ }
+ 
+ void arch_cpu_idle(void)
+diff --git a/arch/um/os-Linux/time.c b/arch/um/os-Linux/time.c
+index b7e201d40..1b5b93b2c 100644
+--- a/arch/um/os-Linux/time.c
++++ b/arch/um/os-Linux/time.c
+@@ -193,11 +193,12 @@ void os_idle_prepare(void)
+ 		panic("Failed to create signal FD, errno = %d", errno);
+ }
+ 
+-static void idle_block(void)
++/* Why it ended: enum os_idle_why */
++static int idle_block(void)
+ {
+ 	struct pollfd pfd = { .fd = wake_signals, .events = POLLIN };
+ 	sigset_t set, old;
+-	int soft = ipi_open;
++	int soft = ipi_open, why = OS_IDLE_NONE;
+ 
+ 	/*
+ 	 * Block SIGALRM, SIGIO and SIGCHLD while performing the
+@@ -235,7 +236,11 @@ static void idle_block(void)
+ 		/* no ticks while it sleeps here: the watchdog must not call it stuck */
+ 		if (cohost_wd_on)
+ 			cohost_wd_idle(1);
+-		ppoll(&pfd, 1, NULL, &asleep);
++		/* the signalfd says SIGALRM or an IPI, and the IPI has its bit */
++		if (ppoll(&pfd, 1, NULL, &asleep) < 0)
++			why = OS_IDLE_IO;
++		else
++			why = os_ipi_waiting(uml_curr_cpu()) ? OS_IDLE_IPI : OS_IDLE_TIMER;
+ 		if (cohost_wd_on)
+ 			cohost_wd_idle(0);
+ 	}
+@@ -246,6 +251,7 @@ static void idle_block(void)
+ 	if (sigismember(&old, SIGCHLD))
+ 		sigdelset(&set, SIGCHLD);
+ 	sigprocmask(SIG_UNBLOCK, &set, NULL);
++	return why;
+ }
+ 
+ /*
+@@ -276,10 +282,10 @@ long um_idle_poll_us;
+ #define IDLE_WAKE_US	40	/* of a sleep's length, about what waking up took */
+ static __thread struct os_spin_hist idle_hist;
+ 
+-static void idle_poll_sleep(void)
++static int idle_poll_sleep(void)
+ {
+ 	unsigned long long n = os_spin_ticks(um_idle_poll_us), t0 = os_spin_now();
+-	int cpu = uml_curr_cpu(), spun = 0, work = 0, looks = 0, lease;
++	int cpu = uml_curr_cpu(), spun = 0, work = 0, looks = 0, lease, why = OS_IDLE_NONE;
+ 	long long waited = 0;
+ 
+ 	if (n && os_spin_worth(&idle_hist) && (lease = os_spin_lease(t0, t0 + n)) >= 0) {
+@@ -304,27 +310,31 @@ static void idle_poll_sleep(void)
+ 		os_idle_polled(cpu, work, os_spin_now() - t0);
+ 	}
+ 	if (!work) {
+-		idle_block();
++		why = idle_block();
+ 		waited = os_spin_now() - t0 - os_spin_ticks(IDLE_WAKE_US);
+ 	}
+ 	if (n)
+ 		os_spin_learn(&idle_hist, spun, waited, n);
++	return why;
+ }
+ 
+ /**
+  * os_idle_sleep() - sleep until interrupted
++ *
++ * Return: what ended the host's sleep, enum os_idle_why.
+  */
+-void os_idle_sleep(void)
++int os_idle_sleep(void)
+ {
+-	int prof = cohost_prof_on;
++	int prof = cohost_prof_on, why;
+ 
+ 	/* around all of it: the tick that ends the sleep is let in at its end */
+ 	if (prof)
+ 		cohost_prof_idle(uml_curr_cpu(), 1);
+ 	if (__builtin_expect(um_idle_poll_us > 0, 0))
+-		idle_poll_sleep();
++		why = idle_poll_sleep();
+ 	else
+-		idle_block();
++		why = idle_block();
+ 	if (prof)
+ 		cohost_prof_idle(uml_curr_cpu(), 0);
++	return why;
+ }

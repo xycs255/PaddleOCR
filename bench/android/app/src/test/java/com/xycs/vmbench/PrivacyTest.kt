@@ -1,0 +1,474 @@
+package com.xycs.vmbench
+
+import android.Manifest
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.hardware.Sensor
+import android.hardware.SensorManager
+import android.location.Location
+import android.location.LocationManager
+import android.os.Looper
+import android.view.View
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowSensor
+import java.io.File
+import java.io.FileOutputStream
+import java.time.Duration
+
+/** 「隐私权限」这一页：选了才问手机、不允许就不变、真的用上手机的传感器和定位；图在 app/build/ui-shots，privacy- 开头 */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+class PrivacyTest {
+  @get:org.junit.Rule val close = CloseScreens()
+  private lateinit var a: VmActivity
+  private lateinit var c: VmConfig
+  private val app get() = RuntimeEnvironment.getApplication()
+
+  private fun set(o: Any, f: String, v: Any?) = o.javaClass.getDeclaredField(f).run { isAccessible = true; set(o, v) }
+
+  @Before fun setUp() {
+    freshCompose()
+    for (k in listOf(VmEngine::class.java, VmStore::class.java)) k.getDeclaredField("inst").apply { isAccessible = true }.set(null, null)
+    val sm = shadowOf(app.getSystemService(SensorManager::class.java))
+    for (t in listOf(Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE, Sensor.TYPE_LIGHT)) sm.addSensor(ShadowSensor.newInstance(t))
+    a = Robolectric.buildActivity(VmActivity::class.java).setup().get()
+    c = store.create("主力机")
+    AppState.reset(Route.Privacy(c.id))
+  }
+
+  private fun idle() {
+    for (i in 0 until 6) {
+      androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+    }
+  }
+
+  private fun shot(name: String) {
+    AppState.refresh()
+    idle()
+    val root = a.window.decorView
+    root.measure(View.MeasureSpec.makeMeasureSpec(1233, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(2673, View.MeasureSpec.EXACTLY))
+    root.layout(0, 0, 1233, 2673)
+    val bmp = Bitmap.createBitmap(1233, 2673, Bitmap.Config.ARGB_8888)
+    root.draw(Canvas(bmp))
+    val out = File("build/ui-shots").apply { mkdirs() }
+    FileOutputStream(File(out, "privacy-$name.png")).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+  }
+
+  private val fakeProcess = object : Process() {
+    override fun getOutputStream() = null
+    override fun getInputStream() = null
+    override fun getErrorStream() = null
+    override fun waitFor() = 0
+    override fun exitValue() = 0
+    override fun destroy() {}
+  }
+
+  private fun running() {
+    set(engine, "vm", fakeProcess)
+    engine.current = c
+    engine.stage = VmEngine.DONE
+    engine.dev.start(c, 0, engine.dev.maskFor(c))
+  }
+
+  private fun devLooper() = PhoneDevicesLooper.of(engine)
+
+  @Test fun askingThePhone() {
+    var got = -1
+    a.askLocation(true) { got = it }
+    val r = shadowOf(a).lastRequestedPermission
+    assertEquals("只在选了的时候问，准的连大致的一起问", setOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION), r.requestedPermissions.toSet())
+    a.onRequestPermissionsResult(r.requestCode, r.requestedPermissions, IntArray(2) { -1 })
+    assertEquals("不允许", DevHub.NONE, got)
+    org.robolectric.util.ReflectionHelpers.setField(android.app.Activity::class.java, a, "mHasCurrentPermissionsRequest", false)  // 真机上由系统收尾
+    a.askLocation(false) { got = it }
+    val q = shadowOf(a).lastRequestedPermission
+    assertEquals(listOf(Manifest.permission.ACCESS_COARSE_LOCATION), q.requestedPermissions.toList())
+    shadowOf(app).grantPermissions(Manifest.permission.ACCESS_COARSE_LOCATION)
+    a.onRequestPermissionsResult(q.requestCode, q.requestedPermissions, IntArray(1))
+    assertEquals(DevHub.COARSE, got)
+    got = -1
+    a.askLocation(false) { got = it }
+    assertEquals("允许过了不再问", DevHub.COARSE, got)
+  }
+
+  @Test fun theForegroundServiceSaysLocationOnlyWhenNeeded() {
+    running()
+    assertFalse(engine.wantsLocation())
+    engine.setLocation(c, DevHub.REAL, 0.0, 0.0)
+    assertFalse("手机没允许", engine.wantsLocation())
+    shadowOf(app).grantPermissions(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
+    assertTrue(engine.wantsLocation())
+    val s = Robolectric.buildService(VmService::class.java).create()
+    s.startCommand(0, 1)
+    val special = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+    assertEquals(special or android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION, s.get().foregroundServiceType)
+    engine.setLocation(c, DevHub.FIXED, 1.0, 2.0)
+    s.startCommand(0, 2)
+    assertEquals("指定位置用不着", special, s.get().foregroundServiceType)
+    s.destroy()
+  }
+
+  @Test fun thePhoneSideStartsAndStops() {
+    val lm = app.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+    shadowOf(lm).setProviderEnabled(LocationManager.GPS_PROVIDER, true)
+    shadowOf(lm).setProviderEnabled(LocationManager.NETWORK_PROVIDER, true)
+    shadowOf(lm).setLocationEnabled(true)
+    val sm = shadowOf(app.getSystemService(SensorManager::class.java))
+    c.sensors = DevHub.REAL
+    c.location = DevHub.REAL
+    running()
+    val d = engine.dev
+    d.on(1, DevHub.OPEN, "vmsens")
+    d.on(2, DevHub.OPEN, "sensors")
+    devLooper().idle()
+    assertEquals(0b1000011, d.mask)
+    assertTrue(sm.listeners.isEmpty())
+    d.on(1, DevHub.MSG, "on:0:20")
+    d.on(5, DevHub.OPEN, "gps")
+    devLooper().idle()
+    assertEquals(1, sm.listeners.size)
+    assertEquals(DevHub.Trouble.NOT_EXACT, d.locationProblem())
+    shot("4-refused")
+    shadowOf(app).grantPermissions(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
+    d.apply()
+    devLooper().idle()
+    assertNull(d.locationProblem())
+    for (p in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) assertEquals(p, 1, shadowOf(lm).getLocationUpdateListeners(p).size)
+    shadowOf(lm).simulateLocation(Location(LocationManager.GPS_PROVIDER).apply { latitude = 1.0; longitude = 2.0; time = 1 })
+    devLooper().idle()
+    assertEquals("加速度计 50 次/秒、真实位置", privacyNow(c))
+    shot("3-using")
+    AppState.reset(Route.Detail(c.id))
+    shot("6-detail")
+    assertTrue(labels(), labels().contains("虚拟机正在用：加速度计 50 次/秒、真实位置"))
+    d.on(1, DevHub.MSG, "off:0")
+    d.on(5, DevHub.CLOSE, "gps")
+    devLooper().idle()
+    assertTrue("不用了马上停", sm.listeners.isEmpty())
+    assertEquals(0, shadowOf(lm).locationUpdateListeners.size)
+    assertEquals("", privacyNow(c))
+    done()
+  }
+
+  /** 屏幕上写着的字 */
+  private fun labels(): String {
+    val r = StringBuilder()
+    fun walk(n: androidx.compose.ui.semantics.SemanticsNode) {
+      for (e in n.config) (e.value as? List<*>)?.forEach { r.append(it).append('\n') }
+      n.children.forEach(::walk)
+    }
+    fun views(v: View) {
+      if (v is androidx.compose.ui.node.RootForTest) walk(v.semanticsOwner.unmergedRootSemanticsNode)
+      if (v is android.view.ViewGroup) for (i in 0 until v.childCount) views(v.getChildAt(i))
+    }
+    views(a.window.decorView)
+    return r.toString()
+  }
+
+  private val lm get() = app.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+
+  /** 安卓动了定位开关以后做的事；人一直在 App 里，没有 onStop */
+  private fun phoneLocation(on: Boolean) {
+    for (p in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) shadowOf(lm).setProviderEnabled(p, on)
+    shadowOf(lm).setLocationEnabled(on)
+    app.sendBroadcast(android.content.Intent(LocationManager.MODE_CHANGED_ACTION))
+    app.sendBroadcast(android.content.Intent(LocationManager.PROVIDERS_CHANGED_ACTION))
+    idle()
+    devLooper().idle()
+  }
+
+  private fun asked(p: String) = shadowOf(lm).getLocationUpdateListeners(p).size
+  private fun watching() = shadowOf(app).registeredReceivers.count { it.intentFilter.hasAction(LocationManager.MODE_CHANGED_ACTION) }
+
+  @Test fun theLocationSwitchIsFollowed() {
+    val gps = LocationManager.GPS_PROVIDER
+    val net = LocationManager.NETWORK_PROVIDER
+    shadowOf(app).grantPermissions(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
+    phoneLocation(false)
+    c.location = DevHub.REAL
+    running()
+    val d = engine.dev
+    devLooper().idle()
+    val none = watching()
+    d.on(5, DevHub.OPEN, "gps")
+    devLooper().idle()
+    assertEquals(none + 1, watching())
+    assertEquals(DevHub.Trouble.SWITCH_OFF, d.locationProblem())
+    shot("8-switch-off")
+    assertTrue(labels(), labels().contains("手机的定位开关关着，虚拟机收不到位置"))
+    // 关着 → 开 → 关 → 开
+    for (on in listOf(true, false, true)) {
+      phoneLocation(on)
+      assertEquals(if (on) null else DevHub.Trouble.SWITCH_OFF, d.locationProblem())
+      assertEquals(if (on) "真实位置" else "", d.locationNow())
+      assertEquals(if (on) 1 else 0, asked(gps))
+      assertEquals(if (on) 1 else 0, asked(net))
+    }
+    phoneLocation(false)
+    d.on(5, DevHub.CLOSE, "gps")
+    devLooper().idle()
+    assertEquals("不要了就不留意", none, watching())
+    phoneLocation(true)
+    assertEquals(0, asked(gps) + asked(net))
+    done()
+  }
+
+  /** 有卫星的位置时不让手机白找基站和 Wi-Fi；卫星断了 10 秒再问回来 */
+  @Test fun theNetworkRestsWhileThereIsGps() {
+    val gps = LocationManager.GPS_PROVIDER
+    val net = LocationManager.NETWORK_PROVIDER
+    shadowOf(app).grantPermissions(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
+    phoneLocation(true)
+    c.location = DevHub.REAL
+    running()
+    engine.dev.on(5, DevHub.OPEN, "gps")
+    devLooper().idle()
+    assertEquals("还没有卫星的：两个都要", 2, asked(gps) + asked(net))
+    for (i in 0 until 40) {
+      shadowOf(lm).simulateLocation(Location(gps).apply { latitude = 1.0; longitude = 2.0; time = 1L + i; elapsedRealtimeNanos = android.os.SystemClock.elapsedRealtimeNanos() })
+      devLooper().idleFor(Duration.ofSeconds(1))
+      assertEquals("第 $i 秒", 0, asked(net))
+      assertEquals(1, asked(gps))
+    }
+    devLooper().idleFor(Duration.ofSeconds(8))
+    assertEquals(0, asked(net))
+    devLooper().idleFor(Duration.ofSeconds(2))
+    assertEquals("卫星断了 10 秒", 1, asked(net))
+    shadowOf(lm).simulateLocation(Location(gps).apply { latitude = 1.0; longitude = 2.0; time = 99; elapsedRealtimeNanos = android.os.SystemClock.elapsedRealtimeNanos() })
+    devLooper().idle()
+    assertEquals(0, asked(net))
+    engine.dev.on(5, DevHub.CLOSE, "gps")
+    devLooper().idleFor(Duration.ofSeconds(30))
+    assertEquals("不要了也不会自己回来", 0, asked(gps) + asked(net))
+    done()
+  }
+
+  /** 去打开：带到真能解决的那一页，解决不了的没有按钮 */
+  @Test fun theButtonGoesWhereItHelps() {
+    val to = DevHub.Trouble.values().associateWith { t ->
+      wayOut(t)?.let { it(); shadowOf(a).nextStartedActivity.action }
+    }
+    val info = android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS
+    assertEquals(mapOf(
+      DevHub.Trouble.NO_HARDWARE to null, DevHub.Trouble.NOT_ALLOWED to info, DevHub.Trouble.NOT_EXACT to info,
+      DevHub.Trouble.SWITCH_OFF to android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS, DevHub.Trouble.NOT_NOW to null), to)
+  }
+
+  /** 选之前就说清楚会怎样 */
+  @Test fun theConsequencesAreSaid() {
+    fun call(f: String, vararg x: Any) = Class.forName("com.xycs.vmbench.PrivacyScreenKt").declaredMethods.first { it.name == f }.apply { isAccessible = true }.invoke(null, *x)
+    for (f in listOf("chooseCamera", "chooseLocation")) {
+      call(f, c)
+      assertTrue(f, AppState.dialog!!.message!!.contains("在手机设置里收回权限，手机会把虚拟机一起关掉"))
+    }
+    AppState.dialog = null
+    call("turnSensors", c, true)
+    assertEquals(DevHub.REAL, c.sensors)
+    assertTrue(AppState.dialog!!.message!!.contains("自动旋转"))
+    AppState.dialog = null
+    call("turnSensors", c, false)
+    assertNull(AppState.dialog)
+    running()
+    engine.dev.mask = 1
+    call("turnSensors", c, true)
+    assertNull("开机时就带着：早关过了", AppState.dialog)
+    for ((how, say) in listOf(DevHub.REAL to "手机在哪，虚拟机就在哪", DevHub.FUZZY to "只说在哪一片（约 3 公里见方），不给准确位置；有时会离得很近")) {
+      engine.setLocation(c, how, 0.0, 0.0)
+      for (on in listOf(true, false)) {
+        store.prefs().edit().putBoolean("fgService", on).commit()
+        shot("7-$how-$on")
+        assertTrue(labels(), labels().lines().contains(say + if (on) "" else "。切到别的 App 时会停（后台常驻通知关着）"))
+      }
+    }
+    store.prefs().edit().remove("fgService").commit()
+    done()
+  }
+
+  private fun camLooper(f: String = "handler") = CamHub::class.java.getDeclaredField("phone").run { isAccessible = true; get(engine.cam) }.let { p ->
+    shadowOf((PhoneCamera::class.java.getDeclaredMethod(f).run { isAccessible = true; invoke(p) } as android.os.Handler).looper)
+  }!!
+
+  private fun startCamera() {
+    engine.cam.start(c, engine.cam.lensFor(c, 0))
+    camLooper().idle()
+  }
+
+  @Test fun camera() {
+    VmGfx.setForTest(0, null)
+    val cm = app.getSystemService(android.hardware.camera2.CameraManager::class.java)
+    for ((id, facing) in listOf("0" to 1, "1" to 0)) {
+      val ch = org.robolectric.shadows.ShadowCameraCharacteristics.newCameraCharacteristics()
+      shadowOf(ch).set(android.hardware.camera2.CameraCharacteristics.LENS_FACING, facing)
+      // 后置的能开；前置的没有尺寸表，当作打不开
+      if (facing == 1) shadowOf(ch).set(android.hardware.camera2.CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP,
+        org.robolectric.shadows.StreamConfigurationMapBuilder.newBuilder().addOutputSize(android.graphics.ImageFormat.YUV_420_888, android.util.Size(1280, 960)).build())
+      shadowOf(cm).addCamera(id, ch)
+    }
+    // 选「真实」：先问手机，不允许就不变
+    chooseItem("相机", 1)
+    val r = shadowOf(a).lastRequestedPermission
+    assertEquals(listOf(Manifest.permission.CAMERA), r.requestedPermissions.toList())
+    a.onRequestPermissionsResult(r.requestCode, r.requestedPermissions, IntArray(1) { -1 })
+    idle()
+    assertEquals(CamHub.OFF, c.camera)
+    assertEquals("手机没有允许", AppState.dialog!!.title)
+    shot("c1-refused")
+    AppState.dialog = null
+    org.robolectric.util.ReflectionHelpers.setField(android.app.Activity::class.java, a, "mHasCurrentPermissionsRequest", false)
+    running()
+    shadowOf(app).grantPermissions(Manifest.permission.CAMERA)
+    chooseItem("相机", 1)
+    assertEquals(CamHub.REAL, c.camera)
+    assertTrue("开机时没带上", engine.cameraStale(c))
+    assertEquals("给了：相机", privacySub(c))
+    shot("c2-restart")
+    startCamera()
+    assertEquals(3, engine.cam.lens)
+    assertFalse(engine.cameraStale(c))
+    val cam = engine.cam
+    cam.on(1, DevHub.OPEN, "camera")
+    cam.on(1, DevHub.MSG, "list")
+    cam.on(2, DevHub.OPEN, "camera:name=back")
+    cam.on(2, DevHub.MSG, "start")
+    camLooper().idle()
+    assertTrue(cam.ready)
+    assertEquals("后置相机", privacyNow(c))
+    shot("c3-using")
+    AppState.reset(Route.Detail(c.id))
+    shot("c4-detail")
+    AppState.reset(Route.Privacy(c.id))
+    camLooper("io").idle()
+    camLooper().idle()
+    assertNull("开着，没出错", cam.problem())
+    assertEquals("后置相机", privacyNow(c))
+    val shot = PhoneCamera::class.java.getDeclaredField("shot").apply { isAccessible = true }
+    val phone = CamHub::class.java.getDeclaredField("phone").run { isAccessible = true; get(cam) }
+    val back = shot.get(phone)!!
+    val dev = back.javaClass.getDeclaredField("dev").apply { isAccessible = true }
+    assertTrue("真的打开了", dev.get(back) != null)
+    cam.on(2, DevHub.MSG, "stop")
+    camLooper().idle()
+    camLooper("io").idle()
+    assertNull("不用了马上关", dev.get(back))
+    assertNull(shot.get(phone))
+    cam.on(3, DevHub.OPEN, "camera:name=front")
+    cam.on(3, DevHub.MSG, "start")
+    camLooper().idle()
+    camLooper("io").idle()
+    camLooper().idle()
+    assertEquals("手机的相机给不了画面", cam.problem())
+    assertEquals("", privacyNow(c))
+    shot("c5-problem")
+    // 换成图片：马上生效
+    chooseItem("相机", 2)
+    assertEquals("用哪张图片", AppState.dialog!!.title)
+    AppState.dialog!!.onPick(1)
+    AppState.dialog = null
+    for (i in 0 until 50) if (c.camera != CamHub.PICTURE) { Thread.sleep(20); idle() }
+    camLooper().idle()
+    assertEquals(CamHub.PICTURE, c.camera)
+    assertNull(cam.problem())
+    assertEquals("图片代替相机", privacyNow(c))
+    AppState.reset(Route.Detail(c.id))
+    shot("c8-detail-picture")
+    assertTrue(labels(), labels().contains("虚拟机正在用：图片代替相机"))
+    assertFalse("没在用手机的相机", labels().contains("用手机的"))
+    AppState.reset(Route.Privacy(c.id))
+    assertEquals(CamHub.PICTURE, VmConfig.load(c.dir).camera)
+    shot("c6-picture")
+    chooseItem("相机", 0)
+    assertTrue("虚拟机里还有相机", engine.cameraStale(c))
+    shot("c7-off")
+    cam.gone()
+    camLooper().idle()
+    VmGfx.setForTest(null, null)
+    done()
+  }
+
+  /** 点开那一项，选第几个 */
+  private fun chooseItem(@Suppress("SameParameterValue") title: String, i: Int) {
+    Class.forName("com.xycs.vmbench.PrivacyScreenKt").getDeclaredMethod("chooseCamera", VmConfig::class.java).apply { isAccessible = true }.invoke(null, c)
+    val d = AppState.dialog!!
+    assertEquals(title, d.title)
+    AppState.dialog = null
+    d.onPick(i)
+    idle()
+  }
+
+  @Test fun pages() {
+    shot("1-default")
+    assertEquals("都没给", privacySub(c))
+    running()
+    engine.setSensors(c, true)
+    engine.setLocation(c, DevHub.FIXED, 39.90872, 116.39748)
+    assertTrue("开机时没带上", engine.sensorsStale(c))
+    assertEquals("给了：传感器、指定位置", privacySub(c))
+    shot("2-restart")
+    AppState.reset(Route.VmSettings(c.id))
+    shot("5-settings")
+    done()
+  }
+
+  private fun hidden(): Boolean {
+    AppState.refresh()
+    idle()
+    return a.window.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_SECURE != 0
+  }
+
+  @Test fun hidingFromScreenshotsIsAChoice() {
+    assertFalse("默认不挡", c.noCapture)
+    running()
+    assertFalse(hidden())
+    engine.setNoCapture(store.find(c.id)!!, true)
+    assertTrue("马上生效", hidden())
+    shot("7-no-capture")
+    for (r in listOf(Route.Home, Route.Detail(c.id), Route.Screen(c.id), Route.Log(c.id))) {
+      AppState.reset(r)
+      assertTrue("哪一页都挡：$r", hidden())
+    }
+    AppState.reset(Route.Privacy(c.id))
+    assertTrue("记住了", VmConfig.load(c.dir).noCapture)
+    done()
+    assertFalse("关机后放开", hidden())
+    running()
+    assertTrue("再开机又挡上", hidden())
+    engine.setNoCapture(c, false)
+    assertFalse(hidden())
+    done()
+  }
+
+  @Test fun anotherPhoneWithoutTheChoiceIsNotHidden() {
+    engine.setNoCapture(c, true)
+    c = store.create("测试机")
+    running()
+    assertFalse(hidden())
+    done()
+  }
+
+  private fun done() {
+    set(engine, "vm", null)
+    engine.current = null
+  }
+}
+
+/** 传感器、定位那条线程的 looper：测试里要自己推着走 */
+private object PhoneDevicesLooper {
+  fun of(e: VmEngine) = shadowOf(DevHub::class.java.getDeclaredField("phone").run { isAccessible = true; get(e.dev) }.let { p ->
+    (PhoneDevices::class.java.getDeclaredMethod("handler").run { isAccessible = true; invoke(p) } as android.os.Handler).looper
+  })!!
+}

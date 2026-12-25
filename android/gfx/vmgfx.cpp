@@ -6,7 +6,8 @@
 //   pipe:opengles       → gfxstream 的 RenderChannel（客户机的 GLES 指令在主机 GPU 上执行）
 //   pipe:GLProcessPipe  → 给客户机进程分配 puid，进程退出时清理它的 GL 对象
 //   pipe:refcount       → 颜色缓冲引用计数（关掉时释放）
-//   pipe:qemud:sensors  → 传感器（目前报告没有）；qemud:boot-properties、qemud:hw-control
+//   pipe:qemud:sensors  → 传感器；qemud:gps → 定位；qemud:camera → 相机（都由 App 决定给不给，见 vmgfx.h）；
+//                         qemud:boot-properties、qemud:hw-control
 //   pipe:QemuMiscPipe   → 开机完成等通知
 //   其他                → 直接关闭（客户机会当作「没有这个服务」）
 // 另外 /dev/goldfish_sync（GPU 栅栏）也走这条 socket，pipe 编号 0：客户机发 SYNC_WAIT 让主机等一个
@@ -60,6 +61,7 @@
 #include <android/native_window.h>
 #endif
 
+#include "camframe.h"
 #include "vmgfx.h"
 
 namespace gfxstream {
@@ -71,7 +73,7 @@ bool vmgfxSetDisplayModes(int w, int h, const int* fps, int count);     // 同�
 
 namespace {
 
-enum : uint32_t { kOpen = 1, kData = 2, kClose = 3, kSyncWait = 4, kSyncInc = 5, kVsock = 6, kInput = 7 };
+enum : uint32_t { kOpen = 1, kData = 2, kClose = 3, kSyncWait = 4, kSyncInc = 5, kVsock = 6, kInput = 7, kBlock = 8 };
 
 // 和内核 goldfish_pipe.h 里的 struct gfsync_wait / gfsync_inc 一致
 struct SyncWait {
@@ -411,6 +413,7 @@ class Conn {
 // 当前连着的虚拟机（栅栏信号从渲染器的线程发回来，要找到连接）
 std::mutex gConnLock;
 Conn* gConn = nullptr;
+int gConnGen = 0;  // 第几个连接（只在 serve 的线程里改）
 
 // 只看一眼就放锁：拿着 gConnLock 不能进渲染器（它的线程放栅栏时要这把锁）。连上过之后 g 一直在
 bool connected() {
@@ -459,6 +462,7 @@ class Sink {
   public:
     virtual ~Sink() = default;
     virtual bool send(const void* data, size_t len) = 0;
+    virtual size_t backlog() { return 0; }  // 客户机还没收走、攒在这边的字节数
 };
 
 class PipeSink : public Sink {
@@ -669,12 +673,46 @@ class EchoPipe : public Pipe {
     std::string mIn;
 };
 
+// ---- 手机的传感器、定位给虚拟机用（用户在「隐私权限」里允许了才有数据，见 vmgfx.h）----
+// 这里只管收发，给不给、给什么都由 App 决定。gDevLock 也是 vsock 连接的锁：App 的线程发数据时要经过它，两把锁会互等
+std::recursive_mutex gDevLock;
+std::map<int, class QemudPipe*> gDevs;  // 归 gDevLock 管
+int gDevNext = 1;
+std::atomic<int> gDevMask{0};
+std::atomic<vmgfx_dev_fn> gDevFn{nullptr};
+constexpr size_t kDevBacklog = 16 * 1024;  // 客户机不收就丢新的：传感器数据过时了没有用
+
 // qemud 服务：每条消息前面是 4 位十六进制长度（客户机和主机两个方向都是）
 class QemudPipe : public Pipe {
   public:
-    QemudPipe(Sink* out, std::string service) : Pipe(out), mService(std::move(service)) {}
+    QemudPipe(Sink* out, std::string service) : Pipe(out), mService(std::move(service)), mCamera(mService.compare(0, 6, "camera") == 0) {
+        // 传感器关着时（掩码 0）不惊动 App
+        if (mService != "gps" && !mCamera && !((mService == "sensors" || mService == "vmsens") && gDevMask.load())) return;
+        std::lock_guard<std::recursive_mutex> lock(gDevLock);
+        gDevs[mDev = gDevNext++] = this;
+        tell(VMGFX_DEV_OPEN, mService);
+    }
+    ~QemudPipe() override {
+        if (!mDev) return;
+        std::lock_guard<std::recursive_mutex> lock(gDevLock);
+        gDevs.erase(mDev);
+        tell(VMGFX_DEV_CLOSE, mService);
+    }
+    // App 给的一条数据。gps 是一行行的 NMEA，不带长度
+    bool push(const std::string& msg) {
+        if (mOut->backlog() > kDevBacklog) return false;
+        if (mService == "gps") return mOut->send(msg.data(), msg.size());
+        reply(msg);
+        return true;
+    }
     void onData(const char* data, size_t len) override {
+        if (mService == "gps") return;  // 定位服务不往这边说话
         mIn.append(data, len);
+        if (mCamera) {  // 每句以 NUL 结尾，前面没有长度。每句都一定要答，也不能断开它：驱动读到「断开」会不停地重读，占满一个核
+            for (size_t n; (n = mIn.find('\0')) != std::string::npos; mIn.erase(0, n + 1)) onMessage(mIn.substr(0, n));
+            if (mIn.size() > 1024) mIn.clear();
+            return;
+        }
         while (mIn.size() >= 4) {
             size_t n = strtoul(mIn.substr(0, 4).c_str(), nullptr, 16);
             if (mIn.size() < 4 + n) break;
@@ -683,19 +721,32 @@ class QemudPipe : public Pipe {
             onMessage(msg);
         }
     }
+    bool camera() const { return mCamera; }
+    int conn() const { return mConn; }
 
   private:
+    void tell(int what, const std::string& text) {
+        auto fn = gDevFn.load();
+        if (fn && mDev) fn(mDev, what, text.c_str());
+    }
     void reply(const std::string& msg) {
-        char hdr[5];
-        snprintf(hdr, sizeof(hdr), "%04zx", msg.size());
-        std::string out = std::string(hdr, 4) + msg;
+        char hdr[9];  // 相机的长度是 8 位，答的话以 NUL 结尾，也算在长度里
+        snprintf(hdr, sizeof(hdr), mCamera ? "%08zx" : "%04zx", msg.size() + mCamera);
+        std::string out = hdr + msg;
+        if (mCamera) out += '\0';
         mOut->send(out.data(), out.size());
     }
     void onMessage(const std::string& msg) {
-        if (mService == "sensors") {
-            // 传感器：先报告「一个都没有」（位掩码 0），传感器 HAL 就能正常起来；以后再接手机的真实传感器
-            if (msg == "list-sensors") reply("0");
-            return;  // set:… / set-delay:… / time:… 不用回
+        if (mCamera) {
+            if (gDevFn.load() && mDev) tell(VMGFX_DEV_MSG, msg);  // App 用 vmgfx_dev_send 答
+            else reply("ko:off");
+        } else if (mService == "sensors") {
+            // 有哪些传感器（位掩码，十进制），驱动只在开机时问一次。0 = 一个都没有，驱动也能正常起来
+            if (msg == "list-sensors") reply(std::to_string(gDevMask.load()));
+            else if (msg.compare(0, 4, "set:") == 0 || msg.compare(0, 10, "set-delay:") == 0) tell(VMGFX_DEV_MSG, msg);
+            return;  // time:… 不用管，都不用回
+        } else if (mService == "vmsens") {  // android/vinit/vmsens.c：哪个传感器真的有 App 在用
+            tell(VMGFX_DEV_MSG, msg);
         } else if (mService == "boot-properties") {
             // qemu-props 开机时要主机给的属性（屏幕密度等），一条一条回，单独一个 '\0' 表示结束
             // qemu-props 把每条 "名字=值" 设成系统属性，单独一个 NUL 表示结束。
@@ -707,6 +758,9 @@ class QemudPipe : public Pipe {
 
     std::string mService;
     std::string mIn;
+    const bool mCamera;  // 「camera」问有哪些，「camera:name=…」是打开的一个
+    const int mConn = gConnGen;
+    int mDev = 0;
 };
 
 // 还没收到服务名的 pipe：攒到 '\0' 为止，再换成具体的实现
@@ -736,7 +790,8 @@ class MiscPipe : public Pipe {
 };
 
 bool isQemudService(const std::string& s) {
-    return s == "sensors" || s == "boot-properties" || s == "hw-control";
+    return s == "sensors" || s == "boot-properties" || s == "hw-control" || s == "gps" ||
+           s == "vmsens" || s == "camera" || s.compare(0, 7, "camera:") == 0;
 }
 
 std::unique_ptr<Pipe> createPipe(const std::string& name, Sink* out) {
@@ -787,6 +842,7 @@ class VsockStream : public Sink {
     VsockStream(Vsock* v, uint64_t guestCid, uint32_t guestPort, uint32_t hostPort)
         : mV(v), guestCid(guestCid), guestPort(guestPort), hostPort(hostPort) {}
     bool send(const void* data, size_t len) override;
+    size_t backlog() override { return pending.size(); }  // 拿着 gDevLock 时问
     void flush();  // 在额度内把攒着的数据发出去
 
     Vsock* mV;
@@ -866,7 +922,7 @@ class Vsock {
         st->reportedFwdCnt = st->fwdCnt;
         return raw(st->guestCid, st->guestPort, st->hostPort, op, flags, st->fwdCnt, data, len);
     }
-    std::recursive_mutex mLock;
+    std::recursive_mutex& mLock = gDevLock;
 
   private:
     bool raw(uint64_t guestCid, uint32_t guestPort, uint32_t hostPort, uint16_t op, uint32_t flags,
@@ -942,6 +998,7 @@ void serve(int fd) {
     {
         std::lock_guard<std::mutex> lock(gConnLock);
         gConn = &conn;
+        gConnGen++;
     }
     applyModes();
     g->renderer->setVsyncHz(60);  // 虚拟机开机总是从 0 号模式（60 Hz）开始
@@ -1256,7 +1313,46 @@ extern "C" void vmgfx_set_vsync(int hz) {
     if (hz >= 1 && hz <= 1000 && connected()) g->renderer->setVsyncHz(hz);
 }
 
-extern "C" int vmgfx_caps(void) { return 1 | 2 | 4; }
+extern "C" int vmgfx_caps(void) { return 1 | 2 | 4 | 8 | 16; }
+
+extern "C" void vmgfx_dev_listen(vmgfx_dev_fn fn) { gDevFn = fn; }
+
+extern "C" void vmgfx_dev_sensors(int mask) { gDevMask = mask; }
+
+extern "C" int vmgfx_dev_send(int id, const char* data, int len) {
+    if (!data || len <= 0 || len > 1024) return -1;
+    std::lock_guard<std::recursive_mutex> lock(gDevLock);
+    auto it = gDevs.find(id);
+    return it != gDevs.end() && it->second->push(std::string(data, len)) ? 0 : -1;
+}
+
+extern "C" int vmgfx_cam_frame(int id, unsigned long long offset, int w, int h, int rgba, const struct vmgfx_picture* pic) {
+    if (w < 16 || h < 16 || w > 4096 || h > 4096 || (w & 1) || (h & 1)) return -1;
+    int gen;
+    {
+        std::lock_guard<std::recursive_mutex> lock(gDevLock);
+        auto it = gDevs.find(id);
+        if (it == gDevs.end() || !it->second->camera()) return -1;
+        gen = it->second->conn();
+    }
+    CamSource s{};
+    if (pic) {
+        s = {pic->y, pic->u, pic->v, pic->w, pic->h, pic->y_stride, pic->uv_stride, pic->uv_step, pic->rotate, pic->fit != 0};
+        if (!s.y || !s.u || !s.v || s.w < 2 || s.h < 2 || s.rotate % 90) return -1;
+    }
+    uint64_t at = offset;
+    std::vector<uint8_t> msg;
+    // 每一小块单独拿一次锁：画面指令的回话、栅栏、触摸能插在中间。不拿 gDevLock，不然收数据的线程会等这一整张
+    const bool ok = camConvert(pic ? &s : nullptr, w, h, rgba != 0, [&](const uint8_t* p, size_t n) {
+        msg.resize(8 + n);
+        memcpy(msg.data(), &at, 8);
+        memcpy(msg.data() + 8, p, n);
+        at += n;
+        std::lock_guard<std::mutex> lock(gConnLock);
+        return gConn && gConnGen == gen && gConn->send(0, kBlock, msg.data(), msg.size());
+    });
+    return ok ? 0 : -1;
+}
 
 extern "C" void vmgfx_log_file(const char* path) {
     std::lock_guard<std::mutex> lock(gLogLock);

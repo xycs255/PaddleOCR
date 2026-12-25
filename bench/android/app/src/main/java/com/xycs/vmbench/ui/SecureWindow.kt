@@ -8,8 +8,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.platform.LocalContext
 
-// 远程测试的页面开着时：窗口打上 FLAG_SECURE（截图、录屏、最近任务的缩略图都是黑的），离开页面就还原。
-// 两个页面（远程测试、令牌与密钥）会前后交替进出，所以按次数记：最后一个离开才清掉标志。
+// 远程测试的页面开着时，或者开着的那台选了「防截屏和录屏」：窗口打上 FLAG_SECURE（截图、录屏、最近任务的缩略图都是黑的），离开页面就还原。
+// 几处会同时要、前后交替进出，所以按次数记：最后一个离开才清掉标志。
+// 工具里自己的截图、录屏直接读虚拟机的画面，不走手机的截屏，所以照常能用。
 
 internal fun Context.findActivity(): Activity? {
   var c: Context? = this
@@ -45,6 +46,13 @@ fun SecureWindow() {
     if (act != null) SecureRefs.add(act)
     onDispose { if (act != null) SecureRefs.remove(act) }
   }
+}
+
+/** 开着的那台选了「防截屏和录屏」就一直挡着，不管在哪一页；关机或者关掉选项就放开 */
+@Composable
+fun GuardCapture() {
+  AppState.tick
+  if (engine.hideFromCapture()) SecureWindow()
 }
 
 /** 会话开着时页面保持亮屏：VmActivity.applyKeepOn 读 LabFg.keepScreenOn，离开页面后重算一次 */

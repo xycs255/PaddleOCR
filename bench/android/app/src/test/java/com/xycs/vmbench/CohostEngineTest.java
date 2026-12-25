@@ -112,7 +112,7 @@ public class CohostEngineTest {
     idle();
     CohostCheck.Report r = VmEngine.cohostCheckReport(c);
     assertEquals(r.section(9999), CohostCheck.Report.DONE, r.end);
-    assertEquals(8, r.count(CohostCheck.OK));
+    assertEquals(11, r.count(CohostCheck.OK));
     assertEquals(CohostCheck.FAIL, r.get("accelTmpl").state);
     // 设置（连一次性开关）、上次开机的事实、日志、历史都没动
     assertEquals(before, prefs());
@@ -177,7 +177,7 @@ public class CohostEngineTest {
     assertFalse(e.cohostBusy);
     CohostCheck.Report r = VmEngine.cohostCheckReport(c);
     assertEquals(CohostCheck.Report.CANCEL, r.end);
-    assertEquals(9, r.count(CohostCheck.SKIP));
+    assertEquals(12, r.count(CohostCheck.SKIP));
   }
 
   // ---- 内核能力：同一种不带磁盘的测试内核 ----

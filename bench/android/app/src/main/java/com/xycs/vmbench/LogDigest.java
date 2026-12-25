@@ -274,6 +274,8 @@ public final class LogDigest {
     "另一种模式还没测", "还没有记录",
     // v120：摘要里 M0 基准的倍数块（标题行）
     "M0 基准（",
+    // v146：倍数块后面那一段
+    "空着的时候（", "空闲核每分钟醒", "空闲核先等一会儿再睡（", "应用冷启动（", "加速开关对照（", "加速计数 ",
   };
   /** /proc/umlstat、/proc/cohost 的计数行（测速表里「交接计数」那段，前面是测速项的名字） */
   private static final Pattern PERF_STAT_ROW = Pattern.compile(

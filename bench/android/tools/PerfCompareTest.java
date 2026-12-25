@@ -273,7 +273,59 @@ public final class PerfCompareTest {
     eq(cnt[PerfCompare.OK] + cnt[PerfCompare.TARGET] + cnt[PerfCompare.WORSE] + cnt[PerfCompare.NONE], 7, "判定仍只数 7 项");
   }
 
+  /** v146：空着的 CPU、冷启动、开关对照、计数，和 MB/s 的倍数 */
+  static void more() {
+    PerfCompare.Rec r = rec("cohost=all", NOW, new double[] {900, 150, 4000, 9000, 120000, 900000, 3500000});
+    eq(PerfCompare.moreBlock(r), "", "没测到就没有这一段");
+    eq(PerfCompare.moreBlock(null), "", "没有记录");
+    String[] vm = {
+      "PERF-QUIET begin", "PERF-QUIET end",
+      "PERF-IDLE ms 10000 guest_ms 120 timer 600 kept 2400 ipi 300 io 60 none 40",
+      "PERF thread_create_join 400000.0 ns", "PERF file_read_cached 1000.0 MB/s", "PERF file_write_fsync 0.0 MB/s",
+      "PERF-AB um_soft_ipi fork_exit_wait 1000000.0 800000.0", "PERF-AB um_soft_ipi bad", "PERF-AB cohost_tmpl fork_exit_wait x 1",
+      "PERF-APP LaunchState: COLD TotalTime: 900", "PERF-APP LaunchState: COLD TotalTime: 700", "PERF-APP TotalTime: 800",
+      "PERF-APP LaunchState: HOT TotalTime: 30", "PERF-APP", "PERF-CNT soft_ipi mode 1 noted 7 unchecked"};
+    for (String l : vm) PerfCompare.parseLine(r, l, false);
+    for (String l : new String[] {"PERF thread_create_join 40000.0 ns", "PERF file_read_cached 4000.0 MB/s", "PERF file_write_fsync 500.0 MB/s",
+        "PERF-IDLE ms 5", "PERF-APP TotalTime: 5"}) PerfCompare.parseLine(r, l, true);
+    // App 自己量的，时长也用它自己的钟；关、开、开、关四段，两段两段加起来
+    for (int i = 0; i < 2; i++) {
+      r.addQuiet("host_ms", 1000);
+      r.addQuiet("host_span", 5000);
+      r.addQuiet("off_host_ms", 800);
+      r.addQuiet("off_host_span", 5000);
+    }
+    r.addQuiet("app_ms", 100);
+    r.addQuiet("net_ms", 0);
+    r = PerfCompare.Rec.fromText(r.toText());
+    String m = PerfCompare.moreBlock(r);
+    has(m, "空着的时候（量了 10 秒，折成每分钟）：虚拟机用掉手机 CPU 12.0 秒，另外 App 自己（画面也在里面）0.6 秒，网络程序 0.0 秒，客户机自己算忙了 0.7 秒\n", "空着的 CPU");
+    has(m, "空闲核每分钟醒 20160 次：定时器 3600、为 RCU 留着滴答时醒的（最多能省这么多） 14400、别的核叫 1800、输入输出 360；没睡下就有活 240\n", "为什么醒");
+    has(m, "空闲核先等一会儿再睡（um_idle_poll_us）的代价，同一次开机里空着时每分钟的手机 CPU：关着 9.6 秒，开着 12.0 秒（×1.25）\n", "多等的代价");
+    has(m, "应用冷启动（系统设置，am start -W）：900 / 700 / 800 ms，中间的 800 ms。", "冷启动：不是 COLD 的不收");
+    has(m, "um_soft_ipi 创建进程", "对照的名字");
+    has(m, "1.0ms  800.0us ×0.80\n", "对照的倍数");
+    no(m, "cohost_tmpl", "坏行不收");
+    has(m, "加速计数 soft_ipi mode 1 noted 7 unchecked\n", "计数");
+    String b = PerfCompare.blockForDigest(null, r, null, NOW);
+    has(b, "创建线程          40.0us  400.0us ×10.0\n", "创建线程的倍数");
+    has(b, "4000MB/s 1000MB/s ×4.0\n", "MB/s 反过来除");
+    no(b, "写文件", "0 MB/s 是没测到");
+    has(b, "加速开关对照", "摘要里也有");
+    no(PerfCompare.render(null, r, null, true, NOW), "没测：App 冷启动", "测过冷启动就不说没测");
+    r.quiet.remove("off_host_ms");
+    no(PerfCompare.moreBlock(r), "um_idle_poll_us", "没开它就不提它");
+    PerfCompare.parseLine(r, "PERF-AB um_idle_poll_us pipe_pingpong 200000.0 140000.0", false);
+    has(PerfCompare.moreBlock(r), "这次没比出来", "只比了往返，没比代价：要说");
+    r.quiet.remove("host_ms");
+    r.quiet.remove("timer");
+    m = PerfCompare.moreBlock(r);
+    has(m, "手机 CPU 没量到", "读不到 /proc");
+    no(m, "空闲核每分钟醒", "老内核没有原因");
+  }
+
   public static void main(String[] a) {
+    more();
     // 判定：噪声带 1.25，目标
     eq(PerfCompare.mark(1000, 1250, 5000), PerfCompare.OK, "1.25 倍整数还算不慢");
     eq(PerfCompare.mark(1000, 1251, 5000), PerfCompare.WORSE, "超过 1.25 倍是慢");

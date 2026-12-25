@@ -2878,6 +2878,48 @@ out:
 	return bad;
 }
 
+/*
+ * 0130: um_soft_ipi=2 asks the host at every turn whether the kernel's note "the
+ * IPI is let in" is true, and counts the times it was not. After all the tests
+ * above, on whatever ways in and out they took, that must be none.
+ */
+static int soft_ipi_test(void)
+{
+	const char *dir = "/cohost-ipi-proc";
+	char path[64], line[200];
+	int mounted = 0, mode = -1, bad = 0;
+	unsigned long wrong = 0, noted = 0;
+	FILE *f;
+
+	f = fopen("/proc/cohost", "r");
+	if (!f) {
+		mkdir(dir, 0755);
+		if (mount("proc", dir, "proc", 0, NULL) == 0)
+			mounted = 1;
+		snprintf(path, sizeof(path), "%s/cohost", dir);
+		f = fopen(path, "r");
+	}
+	while (f && fgets(line, sizeof(line), f)) {
+		if (strncmp(line, "soft_ipi ", 9))
+			continue;
+		line[strcspn(line, "\n")] = 0;
+		if (sscanf(line, "soft_ipi mode %d noted %lu bad %lu", &mode, &noted, &wrong) == 3)
+			bad = wrong != 0;
+		if (mode > 0)
+			printf("SPEED-STAT %s\n", line);	/* the App reads these */
+	}
+	if (f)
+		fclose(f);
+	if (mounted)
+		umount(dir);
+	rmdir(dir);
+	if (mode > 1)
+		printf("cohost-hello: soft_ipi: %lu IPIs waited for interrupts, the note was wrong %lu times (%s)\n",
+		       noted, wrong, bad ? "WRONG" : "ok");
+	fflush(stdout);
+	return bad;
+}
+
 int main(int argc, char **argv)
 {
 	struct utsname u;
@@ -2987,8 +3029,9 @@ int main(int argc, char **argv)
 		int f = fork_tests(), t = thread_tests(), sd = shootdown_tests(), p = ptrace_tests(),
 		    fp = fp_tests(), hy = hyg_tests(), po = po_tests(), kv = kv_tests(),
 		    fd = fd_tests(), iq = irq_tests(0, 32, 0), cl = clone_tests(),
-		    an = android_tests(), ic = icache_tests(), b = busybox_tests();
+		    an = android_tests(), ic = icache_tests(), b = busybox_tests(),
+		    si = soft_ipi_test();
 
-		return f || t || sd || p || fp || hy || po || kv || fd || iq || cl || an || ic || b ? 43 : 42;
+		return f || t || sd || p || fp || hy || po || kv || fd || iq || cl || an || ic || b || si ? 43 : 42;
 	}
 }

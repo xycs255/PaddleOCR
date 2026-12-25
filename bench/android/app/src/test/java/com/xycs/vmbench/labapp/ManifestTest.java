@@ -73,7 +73,10 @@ public class ManifestTest {
     Context c = RuntimeEnvironment.getApplication();
     PackageInfo pi = c.getPackageManager().getPackageInfo(PKG, PackageManager.GET_PERMISSIONS);
     Set<String> want = new HashSet<String>(Arrays.asList("INTERNET", "ACCESS_NETWORK_STATE", "FOREGROUND_SERVICE",
-        "FOREGROUND_SERVICE_SPECIAL_USE", "POST_NOTIFICATIONS", "WAKE_LOCK"));
+        "FOREGROUND_SERVICE_SPECIAL_USE", "POST_NOTIFICATIONS", "WAKE_LOCK",
+        // v146「隐私权限」：虚拟机里的定位、相机，默认关，用户选了才问
+        "ACCESS_COARSE_LOCATION", "ACCESS_FINE_LOCATION", "FOREGROUND_SERVICE_LOCATION",
+        "CAMERA"));
     Set<String> got = new HashSet<String>();
     assertNotNull(pi.requestedPermissions);
     for (String p : pi.requestedPermissions) {
@@ -81,7 +84,7 @@ public class ManifestTest {
       if (p.startsWith(PKG + ".")) continue;
       got.add(p.replace("android.permission.", ""));
     }
-    // 合并清单可能带进依赖库自己声明的权限（本项目目前没有）；只要求现有集合都在、且没有任何看起来像「root/相机/定位/通讯录/忽略电池优化」的新权限
+    // 合并清单可能带进依赖库自己声明的权限（本项目目前没有）；只要求现有集合都在、且除了上面写明的，没有任何看起来像「root/相机/定位/通讯录/忽略电池优化」的新权限
     assertTrue("缺少 " + want, got.containsAll(want));
     for (String p : got) {
       if (want.contains(p)) continue;

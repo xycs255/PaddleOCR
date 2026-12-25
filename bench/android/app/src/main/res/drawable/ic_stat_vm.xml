@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 状态栏里的小图标：和 App 图标同一个形状，系统只用它的轮廓 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+  android:width="24dp" android:height="24dp" android:viewportWidth="66" android:viewportHeight="66">
+  <group android:translateX="-21" android:translateY="-21">
+    <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd"
+      android:pathData="M46,24h16a10,10 0,0 1,10 10v40a10,10 0,0 1,-10 10H46a10,10 0,0 1,-10 -10V34a10,10 0,0 1,10 -10zM54,40.5a7.5,7.5 0,0 0,-4 13.8L47.6,68h12.8L58,54.3a7.5,7.5 0,0 0,-4 -13.8z" />
+  </group>
+</vector>

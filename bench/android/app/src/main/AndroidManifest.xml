@@ -9,9 +9,23 @@
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
   <uses-permission android:name="android.permission.WAKE_LOCK" />
+  <!-- 虚拟机里的定位（隐私权限，默认关）：在那一页选了「真实」或「模糊」才会问；切到后台时要带着定位类的前台服务 -->
+  <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+  <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+  <uses-feature android:name="android.hardware.location" android:required="false" />
+  <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+  <uses-feature android:name="android.hardware.location.network" android:required="false" />
+  <!-- 虚拟机里的相机（隐私权限，默认关）：在那一页选了「真实」才会问；只有虚拟机里有 App 开着相机、这个 App 又看得见时才用 -->
+  <uses-permission android:name="android.permission.CAMERA" />
+  <uses-feature android:name="android.hardware.camera" android:required="false" />
+  <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+  <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+  <uses-feature android:name="android.hardware.camera.front" android:required="false" />
   <!-- largeHeap：导入 7z / xz 压缩的 GSI 时，解压字典要放在 Java 堆里（7z 常见 64–256 MB） -->
   <application
     android:label="虚拟安卓"
+    android:icon="@mipmap/ic_launcher"
     android:extractNativeLibs="true"
     android:largeHeap="true"
     android:allowBackup="false"
@@ -33,7 +47,7 @@
       android:excludeFromRecents="true" android:noHistory="true"
       android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboardHidden|keyboard|density|fontScale|locale|layoutDirection|colorMode|navigation"
       android:theme="@android:style/Theme.Translucent.NoTitleBar" />
-    <service android:name=".VmService" android:exported="false" android:foregroundServiceType="specialUse">
+    <service android:name=".VmService" android:exported="false" android:foregroundServiceType="specialUse|location">
       <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
         android:value="在 App 里运行一台虚拟安卓手机（用户态内核是这个 App 的子进程），切到后台时保持运行；下载、导入系统镜像和复制虚拟手机时也用它，做完就停" />
     </service>

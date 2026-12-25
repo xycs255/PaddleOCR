@@ -7,6 +7,13 @@
 // v120 新增：getpid（直接 syscall）、page_fault_sparse（稀疏首触）、futex_pingpong（两线程 futex 往返）、
 // sleep_jitter_*（60Hz 定时器迟到量，调度 / 定时器抖动的代理，不是真渲染帧时间；真帧时间要 dumpsys gfxinfo）、frame_miss、frame_sigma。
 //
+// v146 新增：thread_create_join（建一个线程并等它结束），和只在虚拟机里用的三种单独用法（脚本 assets/m0perf.sh 按顺序叫）：
+//   vmperf --quiet <秒> [内核参数文件]   什么都不做地等，前后打 PERF-QUIET begin / end（App 按这两行量虚拟机空着时用多少手机 CPU），
+//                                再打 PERF-IDLE：这期间空闲核为什么醒（内核补丁 0131）、客户机自己忙了多少。
+//                                给了参数文件、那个开关又开着时，关、开、开、关各等一半的时间，行尾多一个 off / on，PERF-IDLE 只算开着的（就是平时的样子）
+//   vmperf --ab <内核参数文件> [项…]   那个开关开着（不是 0）时，关、开、开、关各测一小遍，打 PERF-AB <开关> <项> <关> <开>；关着就什么都不做
+//   vmperf --counters            打 PERF-CNT：几项同址加速从开机到现在的计数
+//
 //   vmperf <可写目录>
 //
 // 用 NDK 静态编译（bionic），同一个文件在手机和虚拟机里都能直接跑。
@@ -16,6 +23,7 @@
 #include <linux/futex.h>
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +47,7 @@ static void report(const char *name, double v, const char *unit) {
   fflush(stdout);
 }
 
+static int g_short = 1;     // --ab 时每项只测几分之一的时间
 static uint64_t last_ops;  // 上一项测了多少次操作（PERF-CH 行里用）
 
 // ---- 百分位：每批的平均 ns 进样本池（超过容量用蓄水池抽样，不偏向开头）----
@@ -137,6 +146,12 @@ static void op_fork(void) {
   if (p > 0) waitpid(p, NULL, 0);
 }
 
+static void *thread_noop(void *arg) { return arg; }
+static void op_thread(void) {
+  pthread_t t;
+  if (!pthread_create(&t, NULL, thread_noop, NULL)) pthread_join(t, NULL);
+}
+
 static const char *self_path;
 static void op_exec(void) {
   pid_t p = fork();
@@ -180,7 +195,7 @@ static double bench_pingpong(void) {
     _exit(0);
   }
   char c = 'x';
-  uint64_t t0 = now_ns(), n = 0, end = t0 + 1000000000ull, t, tb = t0;
+  uint64_t t0 = now_ns(), n = 0, end = t0 + 1000000000ull / g_short, t, tb = t0;
   samp_reset();
   do {
     for (int i = 0; i < 100; i++) {
@@ -274,7 +289,7 @@ static double bench_futex_pingpong(void) {
     fflush(stdout);
     return -1;
   }
-  uint64_t t0 = now_ns(), n = 0, end = t0 + 1000000000ull, t, tb = t0;
+  uint64_t t0 = now_ns(), n = 0, end = t0 + 1000000000ull / g_short, t, tb = t0;
   int bad = 0;
   samp_reset();
   do {
@@ -652,8 +667,180 @@ static double run_mmap(void) { return per_op(op_mmap, 100, 500); }
 static double bench_pingpong(void);
 static double run_pingpong(void) { return bench_pingpong(); }
 
+// ---- v146：空着的时候、加速开关的对照、计数 ----
+
+// /proc/cohost 里 profile_total 那几行的「idle timer A kept B ipi C io D none E」（内核补丁 0131）；没有返回 -1
+static int idle_read(unsigned long long v[5]) {
+  FILE *f = fopen("/proc/cohost", "re");
+  if (!f) return -1;
+  char l[1024];
+  int ok = -1;
+  while (ok && fgets(l, sizeof l, f)) {
+    char *p = strncmp(l, "profile_total", 13) ? NULL : strstr(l, "idle timer ");
+    if (p && sscanf(p, "idle timer %llu kept %llu ipi %llu io %llu none %llu", v, v + 1, v + 2, v + 3, v + 4) == 5) ok = 0;
+  }
+  fclose(f);
+  return ok;
+}
+
+// /proc/stat 第一行里不是空闲的那几项（用户、nice、系统、中断、软中断），毫秒
+static unsigned long long busy_ms(void) {
+  unsigned long long u = 0, n = 0, s = 0, id = 0, io = 0, q = 0, sq = 0;
+  FILE *f = fopen("/proc/stat", "re");
+  if (!f) return 0;
+  if (fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu", &u, &n, &s, &id, &io, &q, &sq) < 3) u = n = s = q = sq = 0;
+  fclose(f);
+  return (u + n + s + q + sq) * 1000 / (unsigned long long)sysconf(_SC_CLK_TCK);
+}
+
+static void wait_ms(uint64_t ms) {
+  uint64_t end = now_ns() + ms * 1000000ull;
+  for (uint64_t t = now_ns(); t < end; t = now_ns()) {
+    struct timespec ts = {(time_t)((end - t) / 1000000000ull), (long)((end - t) % 1000000000ull)};
+    nanosleep(&ts, NULL);
+  }
+}
+
+static struct {
+  double ms;
+  unsigned long long guest_ms, why[5];
+  int have;
+} idle_sum = {.have = 1};
+
+// 等一段，前后各打一行（tag 是空串，或者 " off" / " on"）；count：算进 PERF-IDLE
+static void quiet_window(uint64_t ms, const char *tag, int count) {
+  unsigned long long a[5] = {0}, b[5] = {0}, m0;
+  int have = !idle_read(a);
+  m0 = busy_ms();
+  uint64_t t0 = now_ns();
+  printf("PERF-QUIET begin%s\n", tag);
+  fflush(stdout);
+  wait_ms(ms);
+  printf("PERF-QUIET end%s\n", tag);
+  fflush(stdout);
+  if (!count) return;
+  idle_sum.ms += (double)(now_ns() - t0) / 1e6;
+  idle_sum.guest_ms += busy_ms() - m0;
+  if (!have || idle_read(b)) idle_sum.have = 0;
+  for (int i = 0; i < 5; i++) idle_sum.why[i] += b[i] - a[i];
+}
+
+static int knob_read(const char *path) {
+  int v = 0;
+  FILE *f = fopen(path, "re");
+  if (!f) return -1;
+  if (fscanf(f, "%d", &v) != 1) v = -1;
+  fclose(f);
+  return v;
+}
+
+static int knob_write(const char *path, int v) {
+  char b[16];
+  int n = snprintf(b, sizeof b, "%d", v), fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
+  if (fd < 0) return -1;
+  ssize_t w = write(fd, b, (size_t)n);
+  close(fd);
+  return w == n && knob_read(path) == v ? 0 : -1;
+}
+
+static const char *ab_path;
+static int ab_on;
+static void ab_restore(int sig) {  // 被叫停（timeout、关终端）也要改回去
+  knob_write(ab_path, ab_on);
+  _exit(128 + sig);
+}
+
+// 记住开关现在的值，被叫停时改回去；关着、读不到返回 -1
+static int ab_begin(const char *path) {
+  ab_on = knob_read(path);
+  if (ab_on <= 0) return -1;
+  ab_path = path;
+  signal(SIGTERM, ab_restore);
+  signal(SIGHUP, ab_restore);
+  signal(SIGINT, ab_restore);
+  return 0;
+}
+
+static int quiet(int sec, const char *knob) {
+  static const int order[4] = {0, 1, 1, 0};
+  int bad = 0;
+  if (sec < 1 || sec > 120) return 1;
+  if (!knob || ab_begin(knob)) {
+    quiet_window((uint64_t)sec * 1000, "", 1);
+  } else {
+    for (int k = 0; k < 4 && !bad; k++) {
+      // 前后各歇一下：App 听到一行才去读，读一遍全部进程要几十毫秒，那时开关不能已经变了
+      wait_ms(200);
+      if (knob_write(knob, order[k] ? ab_on : 0)) bad = 1;
+      wait_ms(200);
+      if (!bad) quiet_window((uint64_t)sec * 500, order[k] ? " on" : " off", order[k]);
+    }
+    if (knob_write(knob, ab_on)) bad = 1;
+    if (bad) printf("PERF-ERR quiet %s 改不动\n", knob);
+  }
+  if (idle_sum.ms <= 0) return 1;
+  printf("PERF-IDLE ms %.0f guest_ms %llu", idle_sum.ms, idle_sum.guest_ms);
+  const unsigned long long *w = idle_sum.why;
+  if (idle_sum.have) printf(" timer %llu kept %llu ipi %llu io %llu none %llu", w[0], w[1], w[2], w[3], w[4]);
+  printf("\n");
+  return bad;
+}
+
+static double ab_fork(void) { return per_op(op_fork, 1, 500); }
+static double ab_thread(void) { return per_op(op_thread, 1, 250); }
+static double ab_syscall(void) { return per_op(op_syscall, 1000, 150); }
+static double ab_mmap(void) { return per_op(op_mmap, 100, 150); }
+
+// 同一次开机里比：每次开机的数字本来就差 15-25%，分两次开机测看不出一成的差别
+static int ab(const char *path, char **only) {
+  static const struct { const char *name; double (*run)(void); } T[] = {
+    {"fork_exit_wait", ab_fork}, {"thread_create_join", ab_thread}, {"pipe_pingpong", bench_pingpong},
+    {"futex_pingpong", bench_futex_pingpong}, {"syscall", ab_syscall}, {"mmap_munmap", ab_mmap},
+    {"page_fault", bench_fault}};
+  enum { N = sizeof T / sizeof T[0] };
+  static const int order[4] = {0, 1, 1, 0};
+  double sum[N][2] = {{0}};
+  const char *name = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
+  int bad = 0;
+  if (ab_begin(path)) return 0;
+  g_short = 4;
+  for (int k = 0; k < 4 && !bad; k++) {
+    if (knob_write(path, order[k] ? ab_on : 0)) bad = 1;
+    for (int i = 0; i < N && !bad; i++) {
+      int want = !only[0];
+      for (char **o = only; *o; o++) want |= !strcmp(*o, T[i].name);
+      if (!want) continue;
+      double v = T[i].run();
+      sum[i][order[k]] += v > 0 ? v / 2 : -1e18;
+    }
+  }
+  if (knob_write(path, ab_on)) bad = 1;
+  if (bad) printf("PERF-ERR ab %s 改不动\n", name);
+  for (int i = 0; i < N && !bad; i++)
+    if (sum[i][0] > 0 && sum[i][1] > 0) printf("PERF-AB %s %s %.1f %.1f\n", name, T[i].name, sum[i][0], sum[i][1]);
+  return bad;
+}
+
+static int counters(void) {
+  static const char *const K[] = {"svc ", "lazy ", "tmpl ", "park ", "soft_ipi ", "anon_block ", "host_huge ", "fault_", "fork_"};
+  FILE *f = fopen("/proc/cohost", "re");
+  if (!f) return 0;
+  char l[1024];
+  while (fgets(l, sizeof l, f))
+    for (size_t i = 0; i < sizeof K / sizeof K[0]; i++)
+      if (!strncmp(l, K[i], strlen(K[i]))) {
+        l[strcspn(l, "\r\n")] = 0;
+        printf("PERF-CNT %.400s\n", l);
+      }
+  fclose(f);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "--noop")) return 0;
+  if (argc > 2 && !strcmp(argv[1], "--quiet")) return quiet(atoi(argv[2]), argc > 3 ? argv[3] : NULL);
+  if (argc > 2 && !strcmp(argv[1], "--ab")) return ab(argv[2], argv + 3);
+  if (argc > 1 && !strcmp(argv[1], "--counters")) return counters();
   const char *dir = argc > 1 ? argv[1] : ".";
   self_path = argv[0];
   env_report();
@@ -701,6 +888,10 @@ int main(int argc, char **argv) {
   spawn_end("fork_exec_wait");
   ch_end("fork_exec_wait");
   report_pct_last("fork_exec_wait");
+  ch_begin();
+  report("thread_create_join", per_op(op_thread, 1, 500), "ns");
+  ch_end("thread_create_join");
+  report_pct_last("thread_create_join");
   // ---- v120 新增项：getpid、稀疏首触、futex 往返、睡眠抖动（任何一项失败都只打 PERF-ERR，不影响后面）----
   ch_begin();
   report("getpid", per_op(op_getpid, 1000, 500), "ns");

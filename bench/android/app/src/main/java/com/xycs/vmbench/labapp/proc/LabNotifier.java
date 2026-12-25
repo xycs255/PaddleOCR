@@ -85,7 +85,7 @@ public final class LabNotifier {
 
     public Notification buildSession(SessionInfo s) {
         Notification.Builder b = builder(LabProtocol.CH_SESSION)
-                .setSmallIcon(android.R.drawable.ic_menu_manage)
+                .setSmallIcon(com.xycs.vmbench.R.drawable.ic_stat_vm)
                 .setContentTitle("远程测试已开启")
                 .setContentText(body(s))
                 .setOngoing(true)
@@ -103,7 +103,7 @@ public final class LabNotifier {
     public Notification buildEnded(String code, String detail) {
         String text = EndText.of(code) + (detail == null || detail.isEmpty() ? "" : "（" + detail + "）");
         Notification.Builder b = builder(LabProtocol.CH_ENDED)
-                .setSmallIcon(android.R.drawable.ic_menu_manage)
+                .setSmallIcon(com.xycs.vmbench.R.drawable.ic_stat_vm)
                 .setContentTitle("远程测试已结束")
                 .setContentText(text)
                 .setOngoing(false)

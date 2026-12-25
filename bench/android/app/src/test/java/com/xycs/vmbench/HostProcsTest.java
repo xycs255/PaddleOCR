@@ -210,6 +210,42 @@ public class HostProcsTest {
     has(p.scan(60), "全部进程 40–60 秒：2 个，2 个线程；CPU 0.0 秒");
   }
 
+  /** 「M0 基准」空着的那一段：以前就用了很多 CPU 的进程中途退出，只算它这一段的；起了又退的也算；对不上账就没有数 */
+  @Test public void lapCountsWhatExitedInBetween() throws Exception {
+    long[] t = {VM, 1, 0};
+    proc(VM, "k", 1, 100, 50, 0, 0, 10, "0-7", "/", t);
+    proc(101, "k", VM, 300, 0, 0, 0, 20, "0-7", "/", t);  // 开机到现在用了 3 秒
+    proc(102, "k", VM, 1000, 0, 0, 0, 21, "0-7", "/", t);
+    HostProcs p = scanner();
+    assertEquals(-1, p.lap(), 0);
+    // 101 又用了 0.2 秒后退出；103 起了又退，用了 0.3 秒；102 用了 0.4 秒；主进程用了 0.1 秒
+    rm(101);
+    proc(VM, "k", 1, 105, 55, 350, 0, 10, "0-7", "/", t);
+    proc(102, "k", VM, 1030, 10, 0, 0, 21, "0-7", "/", t);
+    assertEquals("活着的加起来相减是 -2.5 秒", 1.0, p.lap(), 1e-9);
+    assertEquals(0.0, p.lap(), 0);
+    // 主进程换了人、没了
+    proc(VM, "k", 1, 5, 5, 0, 0, 999, "0-7", "/", t);
+    assertEquals(-1, p.lap(), 0);
+    rm(VM);
+    assertEquals(-1, p.lap(), 0);
+    assertEquals(-1, new HostProcs(0, () -> 0).lap(), 0);
+    // 每读一次都又有人退出：没有数，也不会一直读下去
+    final long[] cu = {0};
+    final int[] n = {0};
+    HostProcs busy = new HostProcs(new File(dir.getRoot(), "proc"), new File(dir.getRoot(), "cpu"), VM, () -> 0) {
+      @Override String read(String path) {
+        n[0]++;
+        return path.endsWith("/100/stat") ? stat(VM, "k", 1, 100, 0, cu[0]++, 0, 1, 10) : super.read(path);
+      }
+    };
+    put("proc/100/stat", "");
+    busy.slackMs = 60_000;
+    assertEquals(-1, busy.lap(), 0);
+    assertEquals(-1, busy.lap(), 0);
+    assertTrue("" + n[0], n[0] < 100);
+  }
+
   /** 核对退出的进程也受时限管：每次读虚拟机进程都又有人退出，也不会没完没了地读 */
   @Test public void checkingForExitsIsBounded() throws Exception {
     proc(VM, "k", 1, 100, 0, 0, 0, 10, "0-7", "/", new long[] {VM, 1, 0});

@@ -1,0 +1,497 @@
+Subject: [PATCH] um: cohost: count guest page faults by what they were for, and a fork's steps
+
+A phone's log had 722134 faults in the first 85 s of an Android and 1805664 host
+mmap() calls, and nothing to tell first touches from copy-on-write or file pages;
+"refault_slow" (614534) is every fault that took the full path, not refaults. Of
+fork+exit+wait (5.5 ms) only the spawn (0.88 ms) was known.
+
+/proc/cohost and /proc/umlstat now have a line for each kind of fault: how many,
+the time until the PTE was there and until the host mapped it, host mmap() calls,
+pages those covered. "fork_steps": the parent's clone(), the child's guest code,
+its exit. "fork_minflt": page faults the host resolved by itself for a borrower,
+before the guest's first instruction and until its end: what it costs that a new
+host process has no page tables for the kernel's memory.
+
+Two reads of the counter (no host call) and some per-CPU additions for a fault,
+two getrusage() for a borrower's whole life. No behaviour changes.
+
+Test on the host: bench/uml/tests/pagefault. Not run in a guest yet.
+
+diff --git a/arch/um/include/asm/processor-generic.h b/arch/um/include/asm/processor-generic.h
+index c5deb8e8e..7e79fd6c7 100644
+--- a/arch/um/include/asm/processor-generic.h
++++ b/arch/um/include/asm/processor-generic.h
+@@ -16,6 +16,7 @@ struct task_struct;
+ #include <linux/prefetch.h>
+ 
+ #include <asm/cpuinfo.h>
++#include <asm/um_fault.h>
+ 
+ struct mm_struct;
+ 
+@@ -55,6 +56,8 @@ struct thread_struct {
+ 	 * one again is not (cohost_refault()). Only the task uses it.
+ 	 */
+ 	unsigned long refault_addr, refault_pc, refault_nsys;
++	/* 0135: its guest page faults, kernel/fault_stat.c */
++	struct um_fault_task flt;
+ 
+ 	/* Contains variable sized FP registers */
+ 	struct pt_regs regs;
+diff --git a/arch/um/include/asm/um_fault.h b/arch/um/include/asm/um_fault.h
+new file mode 100644
+index 000000000..56533e7b1
+--- /dev/null
++++ b/arch/um/include/asm/um_fault.h
+@@ -0,0 +1,42 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Page faults of co-hosted guests: what they were for and what they cost
++ * (kernel/fault_stat.c). Included by asm/processor-generic.h, so no more here
++ * than plain types.
++ */
++#ifndef __UM_FAULT_H
++#define __UM_FAULT_H
++
++#include <linux/types.h>
++
++struct mm_struct;
++struct vm_area_struct;
++struct seq_file;
++
++enum um_fault_kind {
++	UM_FLT_REF,	/* the PTE allowed it: mapped again without handle_page_fault() */
++	UM_FLT_AGAIN,	/* the same, but through handle_page_fault() */
++	UM_FLT_ANON,	/* a new anonymous page, for a write */
++	UM_FLT_ZERO,	/* a read of one never written: the zero page */
++	UM_FLT_COWZ,	/* the write that comes after that */
++	UM_FLT_COW,	/* a write to a shared private page: copied, or taken over */
++	UM_FLT_FILE,	/* a page of a file (or of shared memory) with no PTE yet */
++	UM_FLT_MKWR,	/* the first write to a shared file page */
++	UM_FLT_SWAP,	/* swapped out, or migrating */
++	UM_FLT_BAD,	/* no such mapping, or not allowed: a signal, mostly */
++	UM_FLT_KINDS
++};
++
++/* in thread_struct: only the task itself touches it */
++struct um_fault_task {
++	enum um_fault_kind kind;
++	unsigned long mmaps, pages;	/* host mmap()s its syncs and faults made, and PTEs they mapped */
++	unsigned long long mid;		/* when handle_page_fault() was done */
++};
++
++extern void um_fault_note_kind(struct mm_struct *mm, struct vm_area_struct *vma,
++			       unsigned long address, int is_write);
++extern void um_fault_account(unsigned long long t0, unsigned long mmaps, unsigned long pages);
++extern void um_fault_stat_show(struct seq_file *m, const char *prefix);
++
++#endif
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index b536eaff5..78cd6eb8d 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -316,8 +316,18 @@ struct os_cohost_home {
+ 	int task_pid;
+ 	char task_comm[16];
+ 	struct os_spin_hist spin;	/* 0084: its waits for a CPU */
++	unsigned long long t_guest, t_exit;	/* 0135: a fork child's steps, counter ticks */
+ };
+ extern struct os_cohost_home *os_cohost_self(void);
++/* 0135: the steps of a fork, os_prof_clock() ticks; see um_fault_stat_show() */
++struct os_fork_steps {
++	unsigned long clone_n, run_n, exit_n, start_n, start_flt, end_n, end_flt;
++	unsigned long long clone, run, exit;
++};
++extern void os_cohost_step_clone(unsigned long long ticks);
++extern void os_cohost_step_guest(struct os_cohost_home *home);
++extern void os_cohost_step_exit(struct os_cohost_home *home);
++extern void os_cohost_fork_steps(struct os_fork_steps *o);
+ /* C2.3: this host process's pid if it is a borrower with a home, else 0; drop guest mappings */
+ extern int os_cohost_host_pid(void);
+ extern int os_cohost_drop(unsigned long addr, unsigned long len);
+diff --git a/arch/um/kernel/Makefile b/arch/um/kernel/Makefile
+index a1dedb467..c3dc40a9a 100644
+--- a/arch/um/kernel/Makefile
++++ b/arch/um/kernel/Makefile
+@@ -19,7 +19,7 @@ obj-y = config.o exec.o exitcode.o irq.o ksyms.o mem.o \
+ 	signal.o sysrq.o time.o tlb.o trap.o \
+ 	um_arch.o umid.o kmsg_dump.o skas/
+ obj-y += cohost.o cohost_prof.o cohost_svc.o cohost_test.o load_file.o umlstat.o
+-obj-y += hostdev.o crash.o
++obj-y += hostdev.o crash.o fault_stat.o
+ 
+ obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
+ obj-$(CONFIG_GPROF)	+= gprof_syms.o
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 77d36ddb0..0d7f43ee0 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -54,6 +54,7 @@
+ #include <asm/unistd.h>
+ #include <asm/cohost.h>
+ #include <asm/hostdev.h>
++#include <asm/um_fault.h>
+ #include <arch.h>
+ #include <as-layout.h>
+ #include <init.h>
+@@ -61,6 +62,7 @@
+ #include <kern_util.h>
+ #include <skas.h>
+ #include <os.h>
++#include <cohost_prof.h>
+ 
+ int cohost_trace_on;	/* cohost_trace=1: trace the entries to host stderr */
+ core_param(cohost_trace, cohost_trace_on, int, 0444);
+@@ -588,7 +590,20 @@ void cohost_exec_syscall(struct uml_pt_regs *r)
+ 	/* the test's marks (getppid) and, with cohost_exec=1, its output */
+ 	if (ops && ops->syscall(r, nr))
+ 		return;
+-	handle_syscall(r);
++	/*
++	 * 0135: a fork, os_cohost_fork_steps(). Not a thread, nor a vfork(), which waits for its
++	 * child. The flags are the first argument.
++	 */
++	if (unlikely(nr == __NR_clone) && !(UPT_SYSCALL_ARG1(r) & (CLONE_THREAD | CLONE_VFORK))) {
++		unsigned long long t0 = os_prof_clock();
++
++		handle_syscall(r);
++		os_cohost_step_clone(os_prof_clock() - t0);
++	} else {
++		if (unlikely(nr == __NR_exit_group) && home)
++			os_cohost_step_exit(home);
++		handle_syscall(r);
++	}
+ 	if (current->mm != mm)
+ 		cohost_exec_flush(r);
+ 	if (test_thread_flag(TIF_NEED_RESCHED))
+@@ -681,6 +696,7 @@ static bool cohost_refault(struct mm_struct *mm, unsigned long addr,
+ 		t->refault_addr = addr;
+ 		t->refault_pc = ip;
+ 		t->refault_nsys = nsys;
++		t->flt.kind = UM_FLT_REF;
+ 		atomic_long_inc(&um_lazy.fast);
+ 		return true;
+ 	}
+@@ -717,6 +733,8 @@ static __always_inline int cohost_fault_full(unsigned long addr, unsigned long i
+ 	int code, err;
+ 
+ 	err = handle_page_fault(addr, ip, is_write, 1, &code);
++	if (likely(!err))
++		current->thread.flt.mid = os_prof_clock();
+ 	if (err) {
+ 		/* in a trampoline of ours that is gone: back to the svc */
+ 		if (cohost_svc_on && cohost_svc_fault(current->mm, addr, ip))
+@@ -760,10 +778,8 @@ static __always_inline int cohost_fault_full(unsigned long addr, unsigned long i
+ 	return err;
+ }
+ 
+-int cohost_exec_fault(unsigned long addr, unsigned long ip, int is_write)
++static int cohost_exec_fault_do(unsigned long addr, unsigned long ip, int is_write)
+ {
+-	CXT("cx fault", addr, ip);
+-	cohost_hot_inc(faults);
+ 	if (likely(!(READ_ONCE(cohost_lazy) | READ_ONCE(cohost_around))))
+ 		return cohost_fault_full(addr, ip, is_write, false);
+ 	/* what is still marked is synced on the way out, cohost_exec_user_exit() */
+@@ -773,6 +789,22 @@ int cohost_exec_fault(unsigned long addr, unsigned long ip, int is_write)
+ 	return cohost_fault_full(addr, ip, is_write, READ_ONCE(cohost_around) > 1);
+ }
+ 
++int cohost_exec_fault(unsigned long addr, unsigned long ip, int is_write)
++{
++	struct um_fault_task *t = &current->thread.flt;
++	unsigned long mmaps = t->mmaps, pages = t->pages;
++	unsigned long long t0 = os_prof_clock();
++	int err;
++
++	CXT("cx fault", addr, ip);
++	cohost_hot_inc(faults);
++	t->kind = UM_FLT_BAD;		/* until something is known of it */
++	t->mid = 0;
++	err = cohost_exec_fault_do(addr, ip, is_write);
++	um_fault_account(t0, mmaps, pages);
++	return err;
++}
++
+ /*
+  * Kernel code in the borrower touched kernel memory this process never
+  * mapped: what the kernel process gets from um_tlb_sync(&init_mm) on a
+@@ -964,6 +996,7 @@ static int cohost_child_main(void *p)
+ 	 * mapped; -2000 + err, a guest fault the kernel could not handle;
+ 	 * -3000 - sig, a trap in kernel code. The task cannot go on.
+ 	 */
++	os_cohost_step_guest(&c->home);
+ 	err = os_cohost_run_guest();
+ 	cohost_oops("run", err);
+ }
+@@ -1404,6 +1437,7 @@ void cohost_stat_show(struct seq_file *m, const char *prefix)
+ 		   atomic_long_read(&um_lazy.around_pages), atomic_long_read(&um_lazy.around_mmaps),
+ 		   atomic_long_read(&um_lazy.loops), atomic_long_read(&um_lazy.fails),
+ 		   atomic_long_read(&um_lazy.fallbacks), atomic_long_read(&um_lazy.unmap_saved));
++	um_fault_stat_show(m, prefix);
+ 	/*
+ 	 * 0084: park: waits for a CPU that spun by time (N), found it (H), or
+ 	 * slept after all (M); short: those that did not (the old short spin).
+diff --git a/arch/um/kernel/fault_stat.c b/arch/um/kernel/fault_stat.c
+new file mode 100644
+index 000000000..1908be474
+--- /dev/null
++++ b/arch/um/kernel/fault_stat.c
+@@ -0,0 +1,127 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Co-hosted mode: guest page faults by what they were for, with the time and
++ * the host mmap() calls each kind took, and the steps of a fork. For
++ * /proc/cohost and /proc/umlstat ("fault_*", "fork_steps", "fork_minflt").
++ *
++ * On a phone, 722134 faults in the first 85 s of an Android were known by
++ * number only, and "refault_slow" stood for all of them that are no refault.
++ * Two reads of the arm64 counter and a few additions per CPU for each fault,
++ * nothing else: no host call.
++ */
++#include <linux/mm.h>
++#include <linux/percpu.h>
++#include <linux/sched.h>
++#include <linux/seq_file.h>
++
++#include <asm/um_fault.h>
++#include <cohost_prof.h>
++#include <os.h>
++
++/* a fault that took this long slept (for the disk, a lock): counted, but not in the times */
++#define FLT_SLOW_NS	2000000
++
++struct flt_cnt {
++	atomic_long_t n, slow, mmaps, pages, kern, sync;
++};
++static DEFINE_PER_CPU_ALIGNED(struct flt_cnt[UM_FLT_KINDS], flt_cnt);
++
++static const char * const flt_name[UM_FLT_KINDS] = {
++	"ref", "again", "anon", "zero", "cowzero", "cow", "file", "mkwrite", "swap", "bad",
++};
++
++/*
++ * What this fault is, before handle_mm_fault() changes the PTE. Only a look,
++ * without the page table lock: for a statistic. The mmap lock is held.
++ */
++void um_fault_note_kind(struct mm_struct *mm, struct vm_area_struct *vma,
++			unsigned long address, int is_write)
++{
++	enum um_fault_kind k;
++	pte_t *pte, val = __pte(0);
++
++	rcu_read_lock();
++	pte = virt_to_pte(mm, address & PAGE_MASK);
++	if (pte)
++		val = READ_ONCE(*pte);
++	rcu_read_unlock();
++	if (pte_none(val))
++		k = !vma_is_anonymous(vma) ? UM_FLT_FILE : is_write ? UM_FLT_ANON : UM_FLT_ZERO;
++	else if (!pte_present(val))
++		k = UM_FLT_SWAP;
++	else if (!is_write || pte_write(val))
++		k = UM_FLT_AGAIN;
++	else if (vma->vm_flags & VM_SHARED)
++		k = UM_FLT_MKWR;
++	else
++		k = is_zero_pfn(pte_pfn(val)) ? UM_FLT_COWZ : UM_FLT_COW;
++	current->thread.flt.kind = k;
++}
++
++/* the fault that began at t0 is done, but for the way back; mmaps, pages: the task's counts then */
++void um_fault_account(unsigned long long t0, unsigned long mmaps, unsigned long pages)
++{
++	struct um_fault_task *t = &current->thread.flt;
++	struct flt_cnt *c = &(*raw_cpu_ptr(&flt_cnt))[t->kind];
++	unsigned long long now = os_prof_clock();
++
++	atomic_long_inc(&c->n);
++	atomic_long_add(t->mmaps - mmaps, &c->mmaps);
++	atomic_long_add(t->pages - pages, &c->pages);
++	if (unlikely(os_prof_ns(now - t0) > FLT_SLOW_NS)) {
++		atomic_long_inc(&c->slow);
++		return;
++	}
++	/* mid 0: handle_page_fault() was not called, or it failed */
++	atomic_long_add((t->mid ? t->mid : now) - t0, &c->kern);
++	if (t->mid)
++		atomic_long_add(now - t->mid, &c->sync);
++}
++
++void um_fault_stat_show(struct seq_file *m, const char *prefix)
++{
++	struct os_fork_steps f;
++	int k, cpu;
++
++	/*
++	 * n faults; slow: of these, longer than 2 ms, in no time; kern_ns:
++	 * from the kernel's entry until the PTE is there, sync_ns: then until
++	 * the host maps it (all of a "ref" is kern); mmaps: host calls for
++	 * that, pages: PTEs they covered. Not in it: the host's signal and the
++	 * return from it, and the host's own fault when the guest touches the
++	 * page again.
++	 */
++	for (k = 0; k < UM_FLT_KINDS; k++) {
++		unsigned long s[6] = { };
++
++		for_each_possible_cpu(cpu) {
++			struct flt_cnt *c = &per_cpu(flt_cnt, cpu)[k];
++
++			s[0] += atomic_long_read(&c->n);
++			s[1] += atomic_long_read(&c->slow);
++			s[2] += atomic_long_read(&c->kern);
++			s[3] += atomic_long_read(&c->sync);
++			s[4] += atomic_long_read(&c->mmaps);
++			s[5] += atomic_long_read(&c->pages);
++		}
++		seq_printf(m, "%sfault_%s n %lu slow %lu kern_ns %llu sync_ns %llu mmaps %lu pages %lu\n",
++			   prefix, flt_name[k], s[0], s[1], os_prof_ns(s[2]), os_prof_ns(s[3]),
++			   s[4], s[5]);
++	}
++	/*
++	 * A fork, outside of what "spawn_ns" has. clone: the parent's clone(),
++	 * from its entry to its result; run: the child's guest code, from the
++	 * first instruction to exit_group(); exit: from there until its host
++	 * process has nothing left to do. run and exit only of children that
++	 * were done within 100 ms. Each: number, ns. minflt: page faults the
++	 * host resolved by itself for a borrower -- mostly kernel memory that
++	 * its new page tables do not have yet: before the guest's first
++	 * instruction, and all until the end (of every borrower that ended).
++	 */
++	os_cohost_fork_steps(&f);
++	seq_printf(m, "%sfork_steps clone %lu %llu run %lu %llu exit %lu %llu\n", prefix,
++		   f.clone_n, os_prof_ns(f.clone), f.run_n, os_prof_ns(f.run),
++		   f.exit_n, os_prof_ns(f.exit));
++	seq_printf(m, "%sfork_minflt start %lu %lu end %lu %lu\n", prefix, f.start_n, f.start_flt,
++		   f.end_n, f.end_flt);
++}
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 819c4cb3a..37ddc1b6c 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -521,6 +521,10 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 			}
+ 			ret = ops->mmap(ops->mm_idp, addr, run * PAGE_SIZE,
+ 					prot, fd, offset);
++			if (ops->user) {
++				current->thread.flt.mmaps++;
++				current->thread.flt.pages += run;
++			}
+ 			if (run > 1 && !ret) {
+ 				atomic_long_inc(&um_tlb_batched);
+ 				atomic_long_add(run - 1, &um_tlb_batched_saved);
+@@ -1145,6 +1149,8 @@ static int around_map(struct around *a, unsigned int first, unsigned int last)
+ 				 (last - first + 1) * PAGE_SIZE, pte_host_prot(a->want[first]),
+ 				 fd, off);
+ 	}
++	current->thread.flt.mmaps++;
++	current->thread.flt.pages += last - first + 1;
+ 	if (err) {
+ 		atomic_long_inc(&um_lazy.fails);
+ 		pr_warn_once("cohost: cohost_lazy/cohost_around: host mmap of %u page(s) failed: %d: left to the full path\n",
+diff --git a/arch/um/kernel/trap.c b/arch/um/kernel/trap.c
+index 648679e3b..8cbc0093f 100644
+--- a/arch/um/kernel/trap.c
++++ b/arch/um/kernel/trap.c
+@@ -14,6 +14,7 @@
+ #include <asm/current.h>
+ #include <asm/tlbflush.h>
+ #include <asm/cohost.h>
++#include <asm/um_fault.h>
+ #include <arch.h>
+ #include <as-layout.h>
+ #include <crash.h>
+@@ -441,6 +442,9 @@ int handle_page_fault(unsigned long address, unsigned long ip,
+ 			goto out;
+ 	}
+ 
++	if (is_user && mm->context.cohost && !(flags & FAULT_FLAG_TRIED))
++		um_fault_note_kind(mm, vma, address, is_write);
++
+ 	do {
+ 		vm_fault_t fault;
+ 
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index a94647ab8..a82c61e26 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -5006,14 +5006,78 @@ __asm__(
+ 	"	svc	#0\n"
+ 	".size cohost_clone_thread, .-cohost_clone_thread\n");
+ 
++/*
++ * 0135: what the steps of a fork take (um_fault_stat_show()). In the image, so
++ * shared by all host processes. A borrower's page faults that the host takes
++ * care of itself are asked for twice in its life: before its guest first runs,
++ * and at its end.
++ */
++static struct os_fork_steps fork_steps;
++#define STEP_MAX_US	100000	/* a child that lives longer is no step of a fork */
++
++static void step_add(unsigned long *n, unsigned long long *sum, unsigned long long v)
++{
++	__atomic_add_fetch(n, 1, __ATOMIC_RELAXED);
++	__atomic_add_fetch(sum, v, __ATOMIC_RELAXED);
++}
++
++static void step_minflt(unsigned long *n, unsigned long *sum)
++{
++	struct rusage ru;
++
++	if (syscall(__NR_getrusage, RUSAGE_SELF, &ru))
++		return;
++	__atomic_add_fetch(n, 1, __ATOMIC_RELAXED);
++	__atomic_add_fetch(sum, ru.ru_minflt, __ATOMIC_RELAXED);
++}
++
++void os_cohost_step_clone(unsigned long long ticks)
++{
++	step_add(&fork_steps.clone_n, &fork_steps.clone, ticks);
++}
++
++void os_cohost_step_guest(struct os_cohost_home *home)
++{
++	step_minflt(&fork_steps.start_n, &fork_steps.start_flt);
++	home->t_guest = os_spin_now();
++}
++
++/* exit_group() of a task that began as a fork child: t_guest is set */
++void os_cohost_step_exit(struct os_cohost_home *home)
++{
++	unsigned long long now = os_spin_now(), max = STEP_MAX_US * (os_spin_freq() / 1000000);
++
++	if (!home->t_guest || now - home->t_guest > max)
++		return;
++	home->t_exit = now;
++	step_add(&fork_steps.run_n, &fork_steps.run, now - home->t_guest);
++}
++
++/* the borrower's last thread, with nothing of the kernel's left to do */
++static void step_gone(void)
++{
++	unsigned long long now = os_spin_now(), max = STEP_MAX_US * (os_spin_freq() / 1000000);
++
++	step_minflt(&fork_steps.end_n, &fork_steps.end_flt);
++	if (self_home && self_home->t_exit && now - self_home->t_exit <= max)
++		step_add(&fork_steps.exit_n, &fork_steps.exit, now - self_home->t_exit);
++}
++
++void os_cohost_fork_steps(struct os_fork_steps *o)
++{
++	*o = fork_steps;
++}
++
+ static void __attribute__((noreturn)) cohost_thread_exit(void)
+ {
+ 	if (own_timer >= 0)
+ 		syscall(__NR_timer_delete, own_timer);
+ 	own_timer = -1;
+ 	/* 0053: the borrower's last task is gone: it may go */
+-	if (self_reg >= 0 && !__atomic_sub_fetch(&reg[self_reg].tasks, 1, __ATOMIC_ACQ_REL))
++	if (self_reg >= 0 && !__atomic_sub_fetch(&reg[self_reg].tasks, 1, __ATOMIC_ACQ_REL)) {
++		step_gone();
+ 		__atomic_store_n(&reg[self_reg].expected, 1, __ATOMIC_RELEASE);
++	}
+ 	syscall(__NR_exit, 0);
+ 	__builtin_unreachable();
+ }

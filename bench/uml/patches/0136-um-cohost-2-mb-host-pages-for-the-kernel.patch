@@ -1,0 +1,345 @@
+Subject: [PATCH] um: cohost: 2 MB host pages for the kernel's own memory, off by default
+
+um_host_huge=1, on the command line or at run time.
+
+Each co-hosted guest process is a host process with page tables of its own, and
+a fork leaves those of a shared mapping empty. So every new process takes a host
+page fault for each 4 KB of kernel memory it writes and each 64 KB it reads: the
+image, and the struct pages of whatever pages it gets, which are all over RAM.
+A log from a phone has 349 us for a dozen system calls (spawn "setup") and 412 us
+for a sync that maps nothing (it only reads page tables) in new processes; that is
+what these faults look like.
+
+With the switch on, a worker asks the host (MADV_COLLAPSE, Linux 6.1) to put the
+image and all that is reserved since boot into 2 MB pages. The contents do not
+change, nothing of the guest's is touched, and it needs hardly any more memory:
+these pages are in use for good. If the host says no, nothing has happened.
+
+One piece at a time, and only pieces that are in one host mapping: .rodata is
+read-only, and the interrupt stacks and what was after the brk are not executable,
+so the image is several mappings. As this kernel is linked now, four of its ten
+pieces have such an edge in them, the beginning of .data and .bss among them; these
+stay as they are. The log line and "host_huge" say how many were refused, and why,
+and how many were not whole.
+
+Measured on a PC, a new process that writes to 300 random places in 144 MB: 2.0 to
+2.9 us each before, 0.38 to 0.46 us after; 144 MB took 51 to 64 ms. Not run in a
+guest or on a phone yet, and nothing says that the phone's kernel does it.
+
+Test on the host: bench/uml/tests/pagefault.
+
+diff --git a/arch/um/include/asm/um_fault.h b/arch/um/include/asm/um_fault.h
+index 56533e7b1..8e7016bc1 100644
+--- a/arch/um/include/asm/um_fault.h
++++ b/arch/um/include/asm/um_fault.h
+@@ -39,4 +39,7 @@ extern void um_fault_note_kind(struct mm_struct *mm, struct vm_area_struct *vma,
+ extern void um_fault_account(unsigned long long t0, unsigned long mmaps, unsigned long pages);
+ extern void um_fault_stat_show(struct seq_file *m, const char *prefix);
+ 
++/* um_host_huge=1: kernel/host_huge.c */
++extern void um_host_huge_show(struct seq_file *m, const char *prefix);
++
+ #endif
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 78cd6eb8d..fc21930a1 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -174,6 +174,8 @@ extern unsigned os_major(unsigned long long dev);
+ extern unsigned os_minor(unsigned long long dev);
+ extern unsigned long long os_makedev(unsigned major, unsigned minor);
+ extern long long os_seek_data(int fd, unsigned long long offset);
++extern int os_collapse(unsigned long addr, unsigned long len);
++extern int os_mapping_of(unsigned long addr, unsigned long *from, unsigned long *to);
+ extern int os_falloc_punch(int fd, unsigned long long offset, int count);
+ extern int os_falloc_zeroes(int fd, unsigned long long offset, int count);
+ extern int os_eventfd(unsigned int initval, int flags);
+diff --git a/arch/um/kernel/Makefile b/arch/um/kernel/Makefile
+index c3dc40a9a..b227643d6 100644
+--- a/arch/um/kernel/Makefile
++++ b/arch/um/kernel/Makefile
+@@ -19,7 +19,7 @@ obj-y = config.o exec.o exitcode.o irq.o ksyms.o mem.o \
+ 	signal.o sysrq.o time.o tlb.o trap.o \
+ 	um_arch.o umid.o kmsg_dump.o skas/
+ obj-y += cohost.o cohost_prof.o cohost_svc.o cohost_test.o load_file.o umlstat.o
+-obj-y += hostdev.o crash.o fault_stat.o
++obj-y += hostdev.o crash.o fault_stat.o host_huge.o
+ 
+ obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
+ obj-$(CONFIG_GPROF)	+= gprof_syms.o
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 0d7f43ee0..a7cd94b5a 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -1438,6 +1438,7 @@ void cohost_stat_show(struct seq_file *m, const char *prefix)
+ 		   atomic_long_read(&um_lazy.loops), atomic_long_read(&um_lazy.fails),
+ 		   atomic_long_read(&um_lazy.fallbacks), atomic_long_read(&um_lazy.unmap_saved));
+ 	um_fault_stat_show(m, prefix);
++	um_host_huge_show(m, prefix);
+ 	/*
+ 	 * 0084: park: waits for a CPU that spun by time (N), found it (H), or
+ 	 * slept after all (M); short: those that did not (the old short spin).
+diff --git a/arch/um/kernel/host_huge.c b/arch/um/kernel/host_huge.c
+new file mode 100644
+index 000000000..b5cea9bc2
+--- /dev/null
++++ b/arch/um/kernel/host_huge.c
+@@ -0,0 +1,190 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * um_host_huge=1 (kernel command line, or /sys/module/kernel/parameters at run
++ * time; 0, off, by default; cannot be undone): the host backs the kernel's
++ * image and what it reserved at boot -- struct pages above all -- with 2 MB
++ * pages.
++ *
++ * Why. Each co-hosted guest process is a host process of its own, and all of
++ * them map the kernel and its memory from one memfd. The host does not copy
++ * page tables of a shared mapping when it forks: each new process begins with
++ * none, and takes a host page fault for each 4 KB of kernel memory it writes
++ * and each 64 KB it reads. struct pages are the worst of it. A page of them
++ * stands for 256 KB of RAM, and a process has its pages all over RAM. With a
++ * 2 MB page behind it, one fault does for 512 of these.
++ *
++ * What it changes. Nothing the guest can see. MADV_COLLAPSE (Linux 6.1) copies
++ * the data to the 2 MB page itself, and holds off everybody who touches it
++ * meanwhile. Hardly any extra memory (what was never touched of these pieces gets
++ * a page now): they are in use and stay so, they
++ * are not in the buddy lists (PageReserved), so um_give_back never punches
++ * holes in there either. A host that cannot do it, or has no 2 MB in one piece
++ * left, says so, and all is as before. The host may split them again when it
++ * runs short of memory.
++ *
++ * /proc/cohost and /proc/umlstat: "host_huge ...".
++ */
++#include <linux/mm.h>
++#include <linux/moduleparam.h>
++#include <linux/sched.h>
++#include <linux/seq_file.h>
++#include <linux/sizes.h>
++#include <linux/workqueue.h>
++
++#include <asm/cohost.h>
++#include <asm/sections.h>
++#include <asm/um_fault.h>
++#include <as-layout.h>
++#include <os.h>
++
++/* the host has to look for free memory for too long: leave the rest */
++#define HUGE_MAX_NS	(50 * NSEC_PER_MSEC)
++#define HUGE_TRIES	3
++
++static int um_host_huge;
++static struct {
++	/*
++	 * 2 MB pieces: worth asking for, of these done, and refused; split: not
++	 * asked for, as only a part of it is in one host mapping
++	 */
++	unsigned long want, done, failed, split;
++	int err, fail_err, state;	/* why it stopped early; why the last one was refused; 0 not asked, 1 at it, 2 done */
++	unsigned long long ns, max_ns;
++	unsigned long map_from, map_to;	/* the host mapping it is at */
++} huge;
++
++static bool huge_wanted(unsigned long addr)
++{
++	unsigned long pfn = PHYS_PFN(__pa(addr)), i;
++
++	/* the image, and its last page's rest: that is reserved as well */
++	if (addr + SZ_2M <= (unsigned long) _end)
++		return true;
++	for (i = 0; i < SZ_2M / PAGE_SIZE; i++)
++		if (!PageReserved(pfn_to_page(pfn + i)))
++			return false;
++	return true;
++}
++
++/*
++ * The kernel is more than one host mapping: .rodata is read-only
++ * (mark_rodata_ro()), and the interrupt stacks and what was after the brk are
++ * not executable. A 2 MB page cannot be in two of them. The host says so for a
++ * mapping of less than 2 MB (EINVAL), and for others does nothing and calls it a
++ * success. So look first.
++ */
++static bool huge_whole(unsigned long addr)
++{
++	if ((addr < huge.map_from || addr >= huge.map_to) &&
++	    os_mapping_of(addr, &huge.map_from, &huge.map_to)) {
++		/* not known: let the host decide */
++		huge.map_from = addr;
++		huge.map_to = addr + SZ_2M;
++	}
++	return addr + SZ_2M <= huge.map_to;
++}
++
++/*
++ * One piece: 0, or why it is no use to go on. Not two with one madvise(): what
++ * is wrong with one would also be the end of the other, and nobody would know
++ * which. And this guest CPU takes no interrupts meanwhile, some 0.5 ms.
++ */
++static int huge_piece(unsigned long addr)
++{
++	unsigned long long t, spent;
++	int i, err;
++
++	for (i = 0; i < HUGE_TRIES; i++) {
++		t = os_nsecs();
++		err = os_collapse(addr, SZ_2M);
++		spent = os_nsecs() - t;
++		huge.ns += spent;
++		huge.max_ns = max(huge.max_ns, spent);
++		if (!err)
++			huge.done++;
++		if (spent > HUGE_MAX_NS) {
++			if (err) {
++				huge.failed++;
++				huge.fail_err = err;
++			}
++			return err ? err : -ETIME;
++		}
++		if (!err)
++			return 0;
++		/* a page somebody holds just now: only that stands in the way */
++		if (err != -EAGAIN && err != -EBUSY)
++			break;
++		schedule_timeout_uninterruptible(HZ / 10);
++	}
++	huge.failed++;
++	huge.fail_err = err;
++	/* where it has worked before, the next piece may do as well */
++	return huge.done && err != -ENOMEM ? 0 : err;
++}
++
++static void huge_work_fn(struct work_struct *w)
++{
++	unsigned long addr = ALIGN(uml_physmem, SZ_2M);
++	int err = 0;
++
++	huge.state = 1;
++	for (; !err && addr + SZ_2M <= high_physmem; addr += SZ_2M) {
++		if (huge_wanted(addr)) {
++			if (huge_whole(addr)) {
++				huge.want++;
++				err = huge_piece(addr);
++			} else {
++				huge.split++;
++			}
++		}
++		cond_resched();
++	}
++	huge.err = err;
++	huge.state = 2;
++	pr_info("cohost: um_host_huge: %lu of %lu pieces of kernel memory are 2 MB host pages now, %lu refused (%d), %lu not whole, %llu ms (%d)\n",
++		huge.done, huge.want, huge.failed, huge.fail_err, huge.split,
++		huge.ns / NSEC_PER_MSEC, err);
++}
++static DECLARE_WORK(huge_work, huge_work_fn);
++
++static void huge_start(void)
++{
++	static atomic_t once;
++
++	/* only then is the image in the memfd, and are there borrowers */
++	if (READ_ONCE(um_host_huge) > 0 && kimage_is_shared() && !atomic_xchg(&once, 1))
++		queue_work(system_dfl_wq, &huge_work);
++}
++
++static bool huge_up;
++
++static int huge_set(const char *val, const struct kernel_param *kp)
++{
++	int err = param_set_int(val, kp);
++
++	if (!err && huge_up)
++		huge_start();
++	return err;
++}
++
++static const struct kernel_param_ops huge_ops = {
++	.set = huge_set,
++	.get = param_get_int,
++};
++__module_param_call("", um_host_huge, &huge_ops, &um_host_huge, 0644, -1, 0);
++
++static int __init huge_init(void)
++{
++	huge_up = true;
++	huge_start();
++	return 0;
++}
++late_initcall(huge_init);
++
++void um_host_huge_show(struct seq_file *m, const char *prefix)
++{
++	seq_printf(m, "%shost_huge mode %d state %d done %lu of %lu failed %lu %d split %lu err %d ms %llu max_ms %llu\n",
++		   prefix, READ_ONCE(um_host_huge), huge.state, huge.done, huge.want,
++		   huge.failed, huge.fail_err, huge.split, huge.err,
++		   huge.ns / NSEC_PER_MSEC, huge.max_ns / NSEC_PER_MSEC);
++}
+diff --git a/arch/um/os-Linux/mem.c b/arch/um/os-Linux/mem.c
+index 91d2f115f..90e6c42f8 100644
+--- a/arch/um/os-Linux/mem.c
++++ b/arch/um/os-Linux/mem.c
+@@ -311,6 +311,64 @@ int __init os_share_image_check(volatile unsigned long *word)
+ 	return ok ? 0 : -1;
+ }
+ 
++#ifndef MADV_COLLAPSE
++#define MADV_COLLAPSE	25	/* Linux 6.1 */
++#endif
++
++/*
++ * um_host_huge=1 (kernel/host_huge.c): the host puts what is mapped here into
++ * 2 MB pages of its own. The contents stay, and whoever reads or writes them
++ * meanwhile waits. The host's switches in /sys/kernel/mm/transparent_hugepage
++ * do not matter, except shmem_enabled=deny. 0, or -errno: EINVAL, it cannot
++ * (too old, or built without); ENOMEM, no 2 MB in one piece; EAGAIN, EBUSY,
++ * some page could not be moved now.
++ */
++int os_collapse(unsigned long addr, unsigned long len)
++{
++	return madvise((void *) addr, len, MADV_COLLAPSE) ? -errno : 0;
++}
++
++/*
++ * The host's mapping that addr is in: [*from, *to). Memory next to each other
++ * but with different rights is two of them. 0, or -errno; ENOENT: a hole.
++ */
++int os_mapping_of(unsigned long addr, unsigned long *from, unsigned long *to)
++{
++	unsigned long v[2] = { 0, 0 };
++	int fd, n, i, k = 0, err = -ENOENT;	/* k: which of the two numbers of a line, 2: past them */
++	char buf[512];
++
++	CATCH_EINTR(fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC));
++	if (fd < 0)
++		return -errno;
++	for (;;) {
++		CATCH_EINTR(n = read(fd, buf, sizeof(buf)));
++		if (n < 0)
++			err = -errno;
++		if (n <= 0)
++			break;
++		for (i = 0; i < n; i++) {
++			char c = buf[i];
++
++			if (c == '\n') {
++				v[0] = v[1] = k = 0;
++			} else if (k < 2 && c != '-' && c != ' ') {
++				v[k] = v[k] << 4 | (c <= '9' ? c - '0' : c - 'a' + 10);
++			} else if (k < 2 && ++k == 2 && addr < v[1]) {
++				if (addr >= v[0]) {
++					*from = v[0];
++					*to = v[1];
++					err = 0;
++				}
++				goto out;
++			}
++		}
++	}
++out:
++	close(fd);
++	return err;
++}
++
+ void __init check_tmpexec(void)
+ {
+ 	void *addr;

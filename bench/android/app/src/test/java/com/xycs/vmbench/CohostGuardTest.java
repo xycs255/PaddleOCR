@@ -81,8 +81,8 @@ public class CohostGuardTest {
   @Test public void switchesOnlyGoInWithCohostAll() {
     RunMode.Switches all = k -> !k.equals(RunMode.TLB_BATCH_PREF);
     List<String> co = l("mem=1M kimage=shared cohost_layout=1 cohost=all"), cmd = new ArrayList<>(co);
-    assertEquals("[系统调用直达, 新进程按需映射, 模板进程, 少睡多等]", RunMode.injectAccel(all, cmd, l("")).toString());
-    assertEquals("[cohost_svc=1, cohost_lazy=1, cohost_around=16, um_tlb_batch=1, cohost_tmpl=1, cohost_park_us=150, um_idle_poll_us=150, cohost_prewake=1]",
+    assertEquals("[系统调用直达, 新进程按需映射, 模板进程, 少睡多等, 关中断不问宿主, 内存整块给, 内核用大页]", RunMode.injectAccel(all, cmd, l("")).toString());
+    assertEquals("[cohost_svc=1, cohost_lazy=1, cohost_around=16, um_tlb_batch=1, cohost_tmpl=1, cohost_park_us=150, um_idle_poll_us=150, cohost_prewake=1, um_soft_ipi=1, um_anon_contig=1, um_host_huge=1]",
         cmd.subList(4, cmd.size()).toString());
     // 安全模式、附加参数改掉了同址、自定义同址：一个都不补
     for (String[] x : new String[][] {{"mem=1M", ""}, {"mem=1M cohost=all", "cohost=off"}, {"mem=1M cohost=all", "cohost=/cohost-hello"}}) {
@@ -92,7 +92,7 @@ public class CohostGuardTest {
     }
     // 附加参数里手写 cohost=all 也算；写了的 key 以它为准，被它整项盖掉的不算开关带的
     cmd = l("mem=1M");
-    assertEquals("[新进程按需映射, 模板进程, 少睡多等]", RunMode.injectAccel(all, cmd, l("cohost=all cohost_svc=0 cohost_around=4")).toString());
+    assertEquals("[新进程按需映射, 模板进程, 少睡多等, 关中断不问宿主, 内存整块给, 内核用大页]", RunMode.injectAccel(all, cmd, l("cohost=all cohost_svc=0 cohost_around=4")).toString());
     assertFalse(cmd.toString(), cmd.contains("cohost_svc=1") || cmd.contains("cohost_around=16"));
     // 都关着：命令行一个字不变
     cmd = new ArrayList<>(co);

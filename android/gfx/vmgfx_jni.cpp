@@ -7,12 +7,62 @@
 
 #include "vmgfx.h"
 
-extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_run(JNIEnv* env, jclass, jstring addr,
+// 虚拟机的传感器、定位驱动说的话交给 VmGfx.onDev。都发生在调 run() 的那个 Java 线程里
+static JNIEnv* gDevEnv;
+static jclass gDevClass;
+static jmethodID gOnDev;
+static void onDev(int id, int what, const char* text) {
+    char s[200];  // 虚拟机里来的，不能信：只留可见的 ASCII（NewStringUTF 收到别的会中止），长的截断
+    size_t n = 0;
+    for (; *text && n < sizeof(s) - 1; text++)
+        if (*text >= 32 && *text < 127) s[n++] = *text;
+    s[n] = 0;
+    jstring t = gDevEnv->NewStringUTF(s);
+    if (t) gDevEnv->CallStaticVoidMethod(gDevClass, gOnDev, id, what, t);
+    if (gDevEnv->ExceptionCheck()) gDevEnv->ExceptionClear();
+    if (t) gDevEnv->DeleteLocalRef(t);  // run() 不返回，不删会越攒越多
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_run(JNIEnv* env, jclass cls, jstring addr,
                                                                  jint width, jint height) {
+    gDevEnv = env;
+    gDevClass = cls;
+    gOnDev = env->GetStaticMethodID(cls, "onDev", "(IILjava/lang/String;)V");
+    if (gOnDev) vmgfx_dev_listen(onDev);
+    else env->ExceptionClear();
     const char* a = env->GetStringUTFChars(addr, nullptr);
     int r = vmgfx_run(a, width, height);
+    vmgfx_dev_listen(nullptr);
     env->ReleaseStringUTFChars(addr, a);
     return r;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_xycs_vmbench_VmGfx_nativeDevSensors(JNIEnv*, jclass, jint mask) {
+    vmgfx_dev_sensors(mask);
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_nativeDevSend(JNIEnv* env, jclass, jint id, jbyteArray data,
+                                                                           jint len) {
+    char b[1024];
+    if (!data || len <= 0 || len > (jint)sizeof(b) || env->GetArrayLength(data) < len) return -1;
+    env->GetByteArrayRegion(data, 0, len, (jbyte*)b);
+    return vmgfx_dev_send(id, b, len);
+}
+
+// 平面要是 direct 的 ByteBuffer（ImageReader 给的就是），尺寸和步长在这里核对：越界读会崩掉整个 App。y 为 null = 黑的
+extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_nativeCamFrame(
+    JNIEnv* env, jclass, jint id, jlong offset, jint w, jint h, jboolean rgba, jobject y, jobject u, jobject v, jint sw, jint sh,
+    jint yStride, jint uvStride, jint uvStep, jint rotate, jboolean fit) {
+    if (!y) return vmgfx_cam_frame(id, (uint64_t)offset, w, h, rgba, nullptr);
+    if (sw < 2 || sh < 2 || sw > 8192 || sh > 8192 || yStride < sw || uvStep < 1 || uvStep > 4 || uvStride < (sw / 2 - 1) * uvStep + 1) return -1;
+    auto plane = [&](jobject b, jlong need) -> const unsigned char* {
+        void* p = b ? env->GetDirectBufferAddress(b) : nullptr;
+        return p && env->GetDirectBufferCapacity(b) >= need ? (const unsigned char*)p : nullptr;
+    };
+    const jlong uvNeed = (jlong)uvStride * (sh / 2 - 1) + (jlong)(sw / 2 - 1) * uvStep + 1;
+    const vmgfx_picture pic = {plane(y, (jlong)yStride * (sh - 1) + sw), plane(u, uvNeed), plane(v, uvNeed),
+                               sw, sh, yStride, uvStride, uvStep, rotate, fit};
+    return vmgfx_cam_frame(id, (uint64_t)offset, w, h, rgba, &pic);
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_xycs_vmbench_VmGfx_stop(JNIEnv*, jclass) { vmgfx_stop(); }

@@ -28,6 +28,8 @@ sealed interface Route {
   data class Screen(val id: String) : Route
   data class VmSettings(val id: String) : Route
   data class Engine(val id: String) : Route
+  /** 隐私权限：传感器、定位…… */
+  data class Privacy(val id: String) : Route
   data class Ksu(val id: String) : Route
   data class Snapshots(val id: String) : Route
   data class Transfer(val id: String) : Route
@@ -81,6 +83,14 @@ interface Host {
   fun openUrl(url: String)
   fun requestNotifications()
   fun openDevSettings()
+  /** 问手机要定位权限（fine = 要准的）。cb 收到最后允许到哪一步：DevHub.NONE / COARSE / FINE；已经允许了就直接回 */
+  fun askLocation(fine: Boolean, cb: (Int) -> Unit)
+  /** 问手机要相机权限，cb 收到最后许没许；已经允许了就直接回 */
+  fun askCamera(cb: (Boolean) -> Unit)
+  /** 手机设置里这个 App 的那一页（权限在里面） */
+  fun openAppInfo()
+  /** 手机设置里的定位开关 */
+  fun openLocationSettings()
   fun screenshot(view: android.view.View?)
   fun setLandscape(on: Boolean?)
   /** 这台手机开不了画中画小窗的原因；null = 可以 */
@@ -226,6 +236,9 @@ val store: VmStore get() = engine.store
  */
 @Composable
 fun LiveTick(content: @Composable () -> Unit) {
-  AppState.tick
-  content()
+  // 光读 tick 不够：content 里参数没变的组件（比如 ImportBody()）会被 Compose 跳过，页面停在旧样子——引擎的字段不是 Compose 的状态。
+  // 静态的 CompositionLocal 一变，里面整块都重画，不跳过
+  androidx.compose.runtime.CompositionLocalProvider(LocalTick provides AppState.tick, content = content)
 }
+
+private val LocalTick = androidx.compose.runtime.staticCompositionLocalOf { 0 }

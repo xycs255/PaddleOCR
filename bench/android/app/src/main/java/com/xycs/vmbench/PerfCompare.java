@@ -32,7 +32,7 @@ final class PerfCompare {
   };
 
   /**
-   * v120 新增的项（M0 基准补全）：键、短名、单位（ns / count / ratio，都是「越小越好」）。
+   * v120 新增的项（M0 基准补全）：键、短名、单位（ns / count / ratio 越小越好，MB/s 越大越好）。
    * 不进 ROWS：PerfCompareTest、counts()、render 的「达标 n/7」都依赖那 7 行。_pNN 是批平均的百分位（见 vmperf.c），
    * 只挑 p99（摘要篇幅）；p50 / p95 / max 照样进记录（Rec.vm 是通用的键值）。
    */
@@ -41,6 +41,7 @@ final class PerfCompare {
     {"getpid", "getpid", "ns"},
     {"getpid_p99", "getpid P99", "ns"},
     {"page_fault_sparse", "稀疏首触", "ns"},
+    {"thread_create_join", "创建线程", "ns"},
     {"futex_pingpong", "futex 往返", "ns"},
     {"futex_pingpong_p99", "futex 往返 P99", "ns"},
     {"fork_exec_wait_p99", "启动程序 P99", "ns"},
@@ -48,6 +49,8 @@ final class PerfCompare {
     {"sleep_jitter_p99", "定时器迟到 P99", "ns"},
     {"frame_miss", "迟到>4ms 帧数", "count"},
     {"frame_sigma", "帧间隔 σ", "ratio"},
+    {"file_write_fsync", "写文件+落盘", "MB/s"},
+    {"file_read_cached", "读文件（缓存）", "MB/s"},
   };
 
   private PerfCompare() {}
@@ -70,6 +73,24 @@ final class PerfCompare {
     final Map<String, double[]> kproc = new LinkedHashMap<>();
     /** v121：PERF-ENV spawn_tune（cohost_spawn_spin / cpus 等的当前值和命中数）、PERF-ENV tlb_batch（um_tlb_batch） */
     String tune = "", tlbBatch = "";
+    /**
+     * v146：空着的那一段（PERF-IDLE）：ms 量了多久、guest_ms 客户机自己忙了多少、空闲核为什么醒（内核 0131）。
+     * App 量的：host_ms 虚拟机全部进程用的手机 CPU，host_span 量了多久，app_ms、net_ms 是 App 自己和网络程序的；off_host_ms、off_host_span 是把
+     * um_idle_poll_us 关掉的那一段（只有它本来开着才有）
+     */
+    final Map<String, Double> quiet = new LinkedHashMap<>();
+    /** v146：「开关 项」→ {关着, 开着}，同一次开机里量的（PERF-AB） */
+    final Map<String, double[]> ab = new LinkedHashMap<>();
+    /** v146：系统设置几次冷启动的毫秒数（PERF-APP）；系统说不是冷启动的那次不收 */
+    final List<Double> cold = new ArrayList<>();
+    /** v146：同址加速从开机到测完的计数（PERF-CNT），原样 */
+    final List<String> counters = new ArrayList<>();
+
+    /** 同一种的可能有两段（关、开、开、关），加起来 */
+    void addQuiet(String key, double v) {
+      Double old = quiet.get(key);
+      quiet.put(key, old == null ? v : old + v);
+    }
 
     String toText() {
       StringBuilder sb = new StringBuilder();
@@ -92,6 +113,10 @@ final class PerfCompare {
       for (Map.Entry<String, double[]> e : kproc.entrySet()) kv(sb, "kp." + e.getKey(), join(e.getValue()));
       if (!tune.isEmpty()) kv(sb, "tune", tune);
       if (!tlbBatch.isEmpty()) kv(sb, "tlb", tlbBatch);
+      for (Map.Entry<String, Double> e : quiet.entrySet()) kv(sb, "quiet." + e.getKey(), e.getValue().toString());
+      for (Map.Entry<String, double[]> e : ab.entrySet()) kv(sb, "ab." + e.getKey(), join(e.getValue()));
+      for (Double d : cold) kv(sb, "cold", d.toString());
+      for (String c : counters) kv(sb, "cnt", c);
       return sb.toString();
     }
 
@@ -124,6 +149,10 @@ final class PerfCompare {
           else if (k.startsWith("kp.")) r.kproc.put(k.substring(3), split(v));
           else if (k.equals("tune")) r.tune = v;
           else if (k.equals("tlb")) r.tlbBatch = v;
+          else if (k.startsWith("quiet.")) r.quiet.put(k.substring(6), Double.parseDouble(v));
+          else if (k.startsWith("ab.")) r.ab.put(k.substring(3), split(v));
+          else if (k.equals("cold")) r.cold.add(Double.parseDouble(v));
+          else if (k.equals("cnt")) r.counters.add(v);
         } catch (RuntimeException ignored) {
           // 坏的一行跳过
         }
@@ -204,6 +233,7 @@ final class PerfCompare {
       }
       return;
     }
+    if (parseMore(r, l, host)) return;
     i = l.indexOf("PERF ");
     if (i < 0) return;
     String[] f = l.substring(i + 5).trim().split("\\s+");
@@ -212,6 +242,104 @@ final class PerfCompare {
       (host ? r.host : r.vm).put(f[0], Double.parseDouble(f[1]));
     } catch (NumberFormatException ignored) {
     }
+  }
+
+  /** v146 的四种行：PERF-IDLE 键 值…，PERF-AB 开关 项 关 开，PERF-APP（am start -W 的两个字段），PERF-CNT 原文。是其中一种就返回 true */
+  private static boolean parseMore(Rec r, String l, boolean host) {
+    String[] kinds = {"PERF-IDLE ", "PERF-AB ", "PERF-APP", "PERF-CNT "};
+    for (int k = 0; k < kinds.length; k++) {
+      int i = l.indexOf(kinds[k]);
+      if (i < 0) continue;
+      if (host) return true;
+      String rest = l.substring(i + kinds[k].length()).trim();
+      String[] f = rest.split("\\s+");
+      try {
+        if (k == 0) {
+          for (int j = 0; j + 1 < f.length; j += 2) r.quiet.put(f[j], Double.parseDouble(f[j + 1]));
+        } else if (k == 1 && f.length >= 4) {
+          r.ab.put(f[0] + " " + f[1], new double[] {Double.parseDouble(f[2]), Double.parseDouble(f[3])});
+        } else if (k == 2) {
+          String state = "COLD";  // 安卓 10 以前没有 LaunchState
+          double ms = -1;
+          for (int j = 0; j + 1 < f.length; j++) {
+            if (f[j].equals("LaunchState:")) state = f[j + 1];
+            else if (f[j].equals("TotalTime:")) ms = Double.parseDouble(f[j + 1]);
+          }
+          if (ms > 0 && state.equals("COLD")) r.cold.add(ms);
+        } else if (k == 3 && r.counters.size() < 12) {
+          r.counters.add(rest);
+        }
+      } catch (NumberFormatException ignored) {
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /** 折成每分钟多少秒；缺一样就是 -1 */
+  private static double perMin(Map<String, Double> m, String ms, String span) {
+    Double v = m.get(ms), s = m.get(span);
+    return v == null || s == null || v < 0 || !(s > 0) ? -1 : v / s * 60;
+  }
+
+  private static String itemName(String key) {
+    for (String[] it : allItems()) if (it[0].equals(key)) return it[1];
+    return key;
+  }
+
+  /** 空着的时候、应用冷启动、加速开关的对照和计数：手机上没有能比的数，单独一段。都没测到返回 "" */
+  static String moreBlock(Rec r) {
+    if (r == null) return "";
+    StringBuilder sb = new StringBuilder();
+    double ms = val(r.quiet, "ms"), host = perMin(r.quiet, "host_ms", "host_span"), off = perMin(r.quiet, "off_host_ms", "off_host_span");
+    if (ms > 0) {
+      double min = 60000 / ms;
+      sb.append("空着的时候（量了 ").append(Math.round(ms / 1000)).append(" 秒，折成每分钟）：");
+      sb.append(host < 0 ? "虚拟机用掉的手机 CPU 没量到" : String.format(Locale.ROOT, "虚拟机用掉手机 CPU %.1f 秒", host));
+      double app = perMin(r.quiet, "app_ms", "host_span"), net = perMin(r.quiet, "net_ms", "host_span");
+      if (app >= 0) sb.append(String.format(Locale.ROOT, "，另外 App 自己（画面也在里面）%.1f 秒", app));
+      if (net >= 0) sb.append(String.format(Locale.ROOT, "，网络程序 %.1f 秒", net));
+      if (r.quiet.containsKey("guest_ms")) sb.append(String.format(Locale.ROOT, "，客户机自己算忙了 %.1f 秒", val(r.quiet, "guest_ms") * min / 1000));
+      sb.append('\n');
+      if (r.quiet.containsKey("timer")) {
+        String[][] why = {{"timer", "定时器"}, {"kept", "为 RCU 留着滴答时醒的（最多能省这么多）"}, {"ipi", "别的核叫"}, {"io", "输入输出"}};
+        double all = 0;
+        for (String[] w : why) all += val(r.quiet, w[0]);
+        sb.append(String.format(Locale.ROOT, "空闲核每分钟醒 %.0f 次：", all * min));
+        for (int i = 0; i < why.length; i++) sb.append(i == 0 ? "" : "、").append(why[i][1]).append(String.format(Locale.ROOT, " %.0f", val(r.quiet, why[i][0]) * min));
+        sb.append(String.format(Locale.ROOT, "；没睡下就有活 %.0f\n", val(r.quiet, "none") * min));
+      }
+    }
+    // 「少睡多等」让往返变快，也让空闲核多转：两样要一起看，只给快的那一半会让人白费电
+    if (host >= 0 && off >= 0) {
+      sb.append(String.format(Locale.ROOT, "空闲核先等一会儿再睡（um_idle_poll_us）的代价，同一次开机里空着时每分钟的手机 CPU：关着 %.1f 秒，开着 %.1f 秒%s\n",
+          off, host, off > 0 ? String.format(Locale.ROOT, "（×%.2f）", host / off) : ""));
+    } else {
+      for (String k : r.ab.keySet()) {
+        if (!k.startsWith("um_idle_poll_us ")) continue;
+        sb.append("空闲核先等一会儿再睡（um_idle_poll_us）空着时要多用多少 CPU，这次没比出来；只看下面的往返变快，不能说明值得开\n");
+        break;
+      }
+    }
+    if (!r.cold.isEmpty()) {
+      sb.append("应用冷启动（系统设置，am start -W）：");
+      for (int i = 0; i < r.cold.size(); i++) sb.append(i == 0 ? "" : " / ").append(Math.round(r.cold.get(i)));
+      List<Double> s = new ArrayList<>(r.cold);
+      java.util.Collections.sort(s);
+      sb.append(" ms，中间的 ").append(Math.round(s.get(s.size() / 2))).append(" ms。手机自己的要用电脑 adb 跑同一条命令，App 没有这个权限\n");
+    }
+    if (!r.ab.isEmpty()) {
+      sb.append("加速开关对照（同一次开机里，左边关着、右边开着，小于 ×1 是开着更快）：\n");
+      for (Map.Entry<String, double[]> e : r.ab.entrySet()) {
+        double[] v = e.getValue();
+        String[] k = e.getKey().split(" ", 2);
+        if (v.length < 2 || !(v[0] > 0) || !(v[1] > 0) || k.length < 2) continue;
+        sb.append(padR(k[0] + " " + itemName(k[1]), 28)).append(' ').append(padL(fmt(v[0]), 8)).append(' ').append(padL(fmt(v[1]), 8))
+            .append(String.format(Locale.ROOT, " ×%.2f\n", v[1] / v[0]));
+      }
+    }
+    for (String c : r.counters) sb.append("加速计数 ").append(c).append('\n');
+    return sb.toString();
   }
 
   /** 记录放哪个格子：seccomp / cohost（只有 cohost=all 才算同址模式）/ partial（别的 cohost=…，只列出来不比较） */
@@ -349,7 +477,7 @@ final class PerfCompare {
       int n = cnt[OK] + cnt[TARGET] + cnt[WORSE];
       sb.append("\n同址模式：达标 ").append(cnt[OK]).append('/').append(n).append("，不比安全模式慢 ").append(cnt[OK] + cnt[TARGET]).append('/').append(n);
       if (!worse.isEmpty()) sb.append("；比安全模式慢：").append(String.join("、", worse));
-      sb.append("；没测：App 冷启动\n");
+      sb.append(co.cold.isEmpty() ? "；没测：App 冷启动\n" : "\n");
       sb.append("判定：达标 = 到了目标；没达标 = 没到目标但比安全模式快（不超过 1.25 倍）；比安全慢 = 超过安全模式的 1.25 倍\n");
     } else {
       sb.append("\n另一种模式还没测，两种都测完才有判定。\n");
@@ -502,14 +630,19 @@ final class PerfCompare {
   static String fmtUnit(double v, String unit) {
     if (unit.equals("count")) return String.format(Locale.ROOT, "%.0f", v);
     if (unit.equals("ratio")) return String.format(Locale.ROOT, "%.4f", v);
+    if (unit.equals("MB/s")) return String.format(Locale.ROOT, "%.0fMB/s", v);
     return fmt(v);
   }
 
-  /** 这项的数算不算「测到了」：ns 要 > 0（0 是没测到），count / ratio 有键就算（0 个迟到帧是好结果） */
+  private static boolean timed(String unit) {
+    return unit.equals("ns") || unit.equals("MB/s");
+  }
+
+  /** 这项的数算不算「测到了」：ns 和 MB/s 要 > 0（0 是没测到），count / ratio 有键就算（0 个迟到帧是好结果） */
   private static boolean has(Map<String, Double> m, String key, String unit) {
     Double d = m.get(key);
     if (d == null || d.isNaN() || d.isInfinite()) return false;
-    return unit.equals("ns") ? d > 0 : d >= 0;
+    return timed(unit) ? d > 0 : d >= 0;
   }
 
   /** 虚拟机一侧的数：ns 项安全模式取两种自旋策略里快的（secBest），同址模式直接用 vm 的；count / ratio 项直接用 vm 的（0 是有效值）。没有 -1 */
@@ -521,7 +654,7 @@ final class PerfCompare {
   private static boolean vmHas(Rec r, String key, String unit) {
     double v = vmSide(r, key, unit);
     if (Double.isNaN(v) || Double.isInfinite(v)) return false;
-    return unit.equals("ns") ? v > 0 : v >= 0;
+    return timed(unit) ? v > 0 : v >= 0;
   }
 
   /** 这份记录里手机和虚拟机都有数据的项数（ratioBlock 会列几行） */
@@ -533,7 +666,7 @@ final class PerfCompare {
   }
 
   /**
-   * 每项一行：{短名  手机  虚拟机  ×倍数}。倍数 = 虚拟机 / 手机（都是「越小越好」的单位）；count / ratio 项手机为 0 时不算倍数（手机列写 0，倍数写 ×-）。
+   * 每项一行：{短名  手机  虚拟机  ×倍数}。倍数 = 虚拟机 / 手机（MB/s 越大越好，反过来除，所以大于 1 总是虚拟机慢）；count / ratio 项手机为 0 时不算倍数（手机列写 0，倍数写 ×-）。
    * 手机或虚拟机哪边没数据的项不列（旧记录只有 7 个键就只列那 7 行，不抛）。纯函数，不依赖 Android。
    */
   static String ratioBlock(Rec r) {
@@ -550,7 +683,7 @@ final class PerfCompare {
       if (!(has(r.host, key, unit) && vmHas(r, key, unit))) continue;
       double h = r.host.get(key), v = vmSide(r, key, unit);
       String mult;
-      if (h > 0) mult = String.format(Locale.ROOT, "×%.1f", v / h);
+      if (h > 0) mult = String.format(Locale.ROOT, "×%.1f", unit.equals("MB/s") ? h / v : v / h);
       else mult = "×-";  // count / ratio 项手机是 0（手机列写着 0）：没法算倍数
       sb.append(padR(it[1], 15)).append(' ').append(padL(fmtUnit(h, unit), 8)).append(' ').append(padL(fmtUnit(v, unit), 8)).append(' ').append(mult).append('\n');
     }
@@ -574,8 +707,8 @@ final class PerfCompare {
    */
   static String blockForDigest(Rec sec, Rec co, Rec hostOnly, long now) {
     StringBuilder sb = new StringBuilder();
-    if (pairCount(sec) > 0) sb.append(ratioBlock(sec, modeName(sec.mode)));
-    if (pairCount(co) > 0) sb.append(ratioBlock(co, modeName(co.mode)));
+    if (pairCount(sec) > 0) sb.append(ratioBlock(sec, modeName(sec.mode))).append(moreBlock(sec));
+    if (pairCount(co) > 0) sb.append(ratioBlock(co, modeName(co.mode))).append(moreBlock(co));
     if (sb.length() == 0 && hostOnly != null && !hostOnly.host.isEmpty()) sb.append(hostBaselineBlock(hostOnly));
     return sb.length() == 0 ? null : sb.toString();
   }

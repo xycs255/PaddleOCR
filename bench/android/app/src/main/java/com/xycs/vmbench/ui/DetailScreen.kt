@@ -266,6 +266,8 @@ private fun DetailBlocks(c: VmConfig) {
   val live = engine.isRunning(c) && engine.booted()
   Column {
     if (live) {
+      val using = privacyNow(c)
+      if (using.isNotEmpty()) Callout("虚拟机正在用：$using", Tone.Accent, Ic.ShieldCheck, CalloutStyle.Box, action = "查看" to { AppState.go(Route.Privacy(c.id)) }, modifier = Modifier.padding(top = 12.dp))
       DetailLabel("实时状态", "每几秒刷新")
       DetailTiles(c)
       DetailLabel("快捷操作")
@@ -487,6 +489,9 @@ private fun DetailConfigCard(c: VmConfig) {
     DetailCfgRow("引擎", { AppState.go(Route.Engine(c.id)) }, true) {
       val g = VmEngine.GFX_MODE_NAME[e.gfxMode.coerceIn(0, VmEngine.GFX_MODE_NAME.size - 1)]
       T(runModeLabel() + " · " + g, 14, p.text, maxLines = 2, align = TextAlign.End)
+    }
+    DetailCfgRow("隐私", { AppState.go(Route.Privacy(c.id)) }, true) {
+      T(privacySub(c), 14, if (privacyNow(c).isEmpty()) p.text else p.accentText, maxLines = 2, align = TextAlign.End)
     }
     DetailCfgRow("Root", { AppState.go(Route.Ksu(c.id)) }, false) {
       val st = if (live) ksuState(c) else stoppedKsu

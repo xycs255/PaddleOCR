@@ -29,6 +29,10 @@ public class VmService extends Service {
   /** 服务已经在前台：之后只换通知内容，不再请求启动（App 在后台时安卓 12 起会拒绝） */
   private static volatile boolean up;
   private static volatile long lastProgress;
+  /** 现在这个前台服务带着「定位」这一类（带上了，切到后台虚拟机里的 App 才接着有位置） */
+  private static volatile boolean located;
+  /** 界面看得见。安卓 14 起只有这时才能给前台服务加上「定位」 */
+  static volatile boolean visible;
 
   /** 按虚拟机的状态和设置开 / 关前台服务 */
   public static void update(Context c) {
@@ -39,7 +43,7 @@ public class VmService extends Service {
     want &= pref;
     Intent i = new Intent(c, VmService.class);
     try {
-      if (want && up) {
+      if (want && up && (!visible || located == e.wantsLocation())) {
         c.getSystemService(NotificationManager.class).notify(ID_RUN, running(c));
       } else if (want) {
         starting = true;
@@ -101,7 +105,7 @@ public class VmService extends Service {
         && c.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
       return;
     Notification n = builder(c, CH_DONE)
-        .setSmallIcon(android.R.drawable.stat_sys_download_done)
+        .setSmallIcon(R.drawable.ic_stat_vm)
         .setContentTitle("「" + vm.name + "」开机完成")
         .setContentText("点这里进入画面")
         .setContentIntent(open(c, true))
@@ -120,7 +124,7 @@ public class VmService extends Service {
         && c.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
       return;
     Notification n = builder(c, CH_DONE)
-        .setSmallIcon(android.R.drawable.stat_sys_download_done)
+        .setSmallIcon(R.drawable.ic_stat_vm)
         .setContentTitle(title)
         .setContentText(text)
         .setContentIntent(open(c, false))
@@ -149,7 +153,7 @@ public class VmService extends Service {
         && c.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
       return;
     Notification n = builder(c, CH_DONE)
-        .setSmallIcon(android.R.drawable.stat_notify_error)
+        .setSmallIcon(R.drawable.ic_stat_vm)
         .setContentTitle("「" + vm.name + what)
         .setContentText(why)
         .setStyle(new Notification.BigTextStyle().bigText(why))
@@ -176,7 +180,7 @@ public class VmService extends Service {
         : e.importingSys ? "正在导入系统" + pct(e.sysDone, e.sysAll)
         : e.job != null ? "正在" + e.job + pct(e.jobDone, e.jobAll) : "正在收尾";
     Notification.Builder b = builder(x, CH_RUN)
-        .setSmallIcon(android.R.drawable.ic_menu_manage)
+        .setSmallIcon(R.drawable.ic_stat_vm)
         .setContentTitle(title)
         .setContentText(vm ? (booted && !closing ? "点这里进入画面" : "点这里回到虚拟手机")
             : e.downloading && e.dlNote != null ? e.dlNote : e.gsi.active && e.gsi.note != null ? e.gsi.note : e.downloading ? "做完会自动消失，点这里看进度" : "做完会自动消失，点这里回到 App")
@@ -199,8 +203,7 @@ public class VmService extends Service {
     if (intent != null && ACTION_STOP.equals(intent.getAction()) && e.stoppable()) e.shutdown();
     Notification n = running(this);
     try {
-      if (Build.VERSION.SDK_INT >= 34) startForeground(ID_RUN, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-      else startForeground(ID_RUN, n);
+      foreground(n, e.wantsLocation());
       up = true;
       note = "前台服务在运行（startForeground 成功"
           + (getSystemService(NotificationManager.class).areNotificationsEnabled() ? "）" : "，但通知被关了）");
@@ -215,9 +218,30 @@ public class VmService extends Service {
     return START_NOT_STICKY;
   }
 
+  /** 平时只有「特殊用途」；这台要用手机的定位、用户也允许了，才加上「定位」 */
+  private void foreground(Notification n, boolean loc) {
+    located = false;
+    if (Build.VERSION.SDK_INT < 29) {
+      startForeground(ID_RUN, n);
+      return;
+    }
+    int base = Build.VERSION.SDK_INT >= 34 ? ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE : 0;
+    if (loc) {
+      try {
+        startForeground(ID_RUN, n, base | ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
+        located = true;
+        return;
+      } catch (SecurityException | IllegalStateException e) {
+        // 权限刚被收回，或者人不在 App 里：照平常的来，回到 App 时再试
+      }
+    }
+    startForeground(ID_RUN, n, base);
+  }
+
   @Override
   public void onDestroy() {
     up = false;
+    located = false;
     note = "前台服务被停掉了（onDestroy）";
   }
 

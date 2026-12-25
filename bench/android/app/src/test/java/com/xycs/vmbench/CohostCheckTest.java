@@ -33,15 +33,17 @@ public class CohostCheckTest {
   @Test public void stepsAndTheirCommandLines() {
     List<String> ids = new ArrayList<>();
     for (CohostCheck.Step s : CohostCheck.STEPS) ids.add(s.id);
-    assertEquals("[safe, base-hello, base, accelSvc, accelLazy, accelTmpl, accelWait, all, all-hello]", ids.toString());
+    assertEquals("[safe, base-hello, base, accelSvc, accelLazy, accelTmpl, accelWait, accelIpi, accelContig, accelHuge, all, all-hello]", ids.toString());
     assertEquals("[vm.cohost_selftest=/cohost-speed, vm.cohost_selftest_poweroff]", CohostCheck.step("safe").cmdline().toString());
     assertEquals("[kimage=shared, cohost_layout=1, cohost=all, vm.cohost_selftest=/cohost-hello, vm.cohost_selftest_poweroff]",
         CohostCheck.step("base-hello").cmdline().toString());
     // 测试程序不在只读文件系统上：改写要用 2，正式开机才是 1
     assertEquals(Arrays.asList("cohost_svc=2"), CohostCheck.step("accelSvc").args);
-    assertEquals("[cohost_svc=2, cohost_lazy=1, cohost_around=16, um_tlb_batch=1, cohost_tmpl=1, cohost_park_us=150, um_idle_poll_us=150, cohost_prewake=1]",
+    assertEquals("[cohost_svc=2, cohost_lazy=1, cohost_around=16, um_tlb_batch=1, cohost_tmpl=1, cohost_park_us=150, um_idle_poll_us=150, cohost_prewake=1, um_soft_ipi=1, um_anon_contig=1, um_host_huge=1]",
         CohostCheck.step("all").args.toString());
-    assertEquals(CohostCheck.step("all").args, CohostCheck.step("all-hello").args);
+    // 功能那一步核对「IPI 放开了」记得对不对，速度的那几步不核对
+    assertEquals(CohostCheck.step("all").args.toString().replace("um_soft_ipi=1", "um_soft_ipi=2"), CohostCheck.step("all-hello").args.toString());
+    assertEquals("[um_soft_ipi=1]", CohostCheck.step("accelIpi").args.toString());
     for (CohostCheck.Step s : CohostCheck.STEPS) for (String a : s.cmdline()) assertFalse(a, a.startsWith("ubd"));
   }
 
@@ -161,6 +163,26 @@ public class CohostCheckTest {
     assertEquals("[" + bad + "]", r.notes.toString());
   }
 
+  /** 「关中断不问宿主」：核对的那一步，记错过就没过；没看到核对的结果要说；不核对的那几步没有这回事 */
+  @Test public void theCheckedStepLooksAtTheMark() {
+    String co = "cohost: policy all, x\n", end = "\nvinit: selftest exit 42";
+    CohostCheck.Result r = ended("all-hello", co + "SPEED-STAT soft_ipi mode 2 noted 77 bad 0 at 0x0\ncohost-hello: soft_ipi: 77 IPIs waited for interrupts, the note was wrong 0 times (ok)" + end);
+    assertEquals(r.why, CohostCheck.OK, r.state);
+    assertTrue(r.notes.toString(), r.notes.isEmpty());
+    for (String e : new String[] {end, "\ncohost-hello: soft_ipi: 77 IPIs waited for interrupts, the note was wrong 3 times (WRONG)\nvinit: selftest exit 43"}) {
+      r = ended("all-hello", co + "SPEED-STAT soft_ipi mode 2 noted 77 bad 3 at cohost_fault_entry+0x20/0x400" + e);
+      assertEquals(CohostCheck.FAIL, r.state);
+      assertTrue(r.why, r.why.contains("有 3 次以为信号是放开的"));
+      assertTrue(r.lines.toString(), r.lines.toString().contains("cohost_fault_entry"));
+    }
+    r = ended("all-hello", co + end);
+    assertEquals(CohostCheck.OK, r.state);
+    assertTrue(r.notes.toString(), r.notes.toString().contains("没看到「关中断不问宿主」的核对结果"));
+    r = ended("accelIpi", co + "SPEED-STAT soft_ipi mode 1 noted 77 unchecked\n" + GOOD_SPEED);
+    assertEquals(r.why, CohostCheck.OK, r.state);
+    assertTrue(r.notes.toString(), r.notes.isEmpty());
+  }
+
   /** 对着 android/cohost/cohost-speed.c 真会打的几行 */
   @Test public void linesOfTheRealProgram() {
     String env = "cohost: policy all, x\ncohost-speed: env: co-hosted, 6 cpus, switches given: cohost=all cohost_svc=2\n"
@@ -179,7 +201,7 @@ public class CohostCheckTest {
 
   private static CohostCheck.Report sample() {
     CohostCheck.Report rep = new CohostCheck.Report(1_700_000_000_000L, "127", "6 核 4096 MB");
-    double[] f = {5, 0, 1, 0.25, 1, 1, 1, 0.2, 0};
+    double[] f = {5, 0, 1, 0.25, 1, 1, 1, 1, 1, 1, 0.2, 0};
     for (int i = 0; i < rep.results.size(); i++) {
       CohostCheck.Result r = rep.results.get(i);
       r.state = CohostCheck.OK;
@@ -193,8 +215,8 @@ public class CohostCheckTest {
   @Test public void tableHasNsAndRatioToBase() {
     CohostCheck.Report rep = sample();
     String[] l = rep.table().split("\n");
-    assertEquals("[项目, 安全, 基础, 直达, 按需, 模板, 多等, 全部]", Arrays.toString(l[0].trim().split("\\s+")));
-    assertEquals("[getpid, 2.0us, ×5.00, 400ns, 100ns, ×0.25, 400ns, ×1.00, 400ns, ×1.00, 400ns, ×1.00, 80ns, ×0.20]", Arrays.toString(l[1].trim().split("\\s+")));
+    assertEquals("[项目, 安全, 基础, 直达, 按需, 模板, 多等, 软关, 整块, 大页, 全部]", Arrays.toString(l[0].trim().split("\\s+")));
+    assertEquals("[getpid, 2.0us, ×5.00, 400ns, 100ns, ×0.25, 400ns, ×1.00, 400ns, ×1.00, 400ns, ×1.00, 400ns, ×1.00, 400ns, ×1.00, 400ns, ×1.00, 80ns, ×0.20]", Arrays.toString(l[1].trim().split("\\s+")));
     assertNull(new CohostCheck.Report(1, "1", "").table());
     assertTrue(rep.allPassed());
     rep.results.get(3).state = CohostCheck.SKIP;
@@ -226,6 +248,22 @@ public class CohostCheckTest {
     assertFalse(half.allPassed());
   }
 
+  /** v145 存的只有 9 步：结果按名字对上，编号不能拿来指日志或者说「测到这一步时没了」 */
+  @Test public void savedByAnOlderVersionWithFewerSteps() {
+    CohostCheck.Report rep = sample();
+    rep.end = CohostCheck.Report.RUN;
+    rep.cur = 7;
+    StringBuilder old = new StringBuilder();
+    for (String l : rep.toText().split("\n")) if (!l.matches("S\t(accelIpi|accelContig|accelHuge)\t.*")) old.append(l).append('\n');
+    CohostCheck.Report r = CohostCheck.Report.parse(old.toString()).settled(false);
+    assertEquals(CohostCheck.OK, r.get("all").state);
+    assertEquals(CohostCheck.SKIP, r.get("accelIpi").state);
+    assertFalse(r.get("accelIpi").why.contains("App 没了"));
+    assertTrue(r.summary().contains("App 没了"));
+    for (int i = 0; i < r.results.size(); i++) assertFalse(r.started(i));
+    assertTrue("这一版自己存的照旧", CohostCheck.Report.parse(rep.toText()).started(7));
+  }
+
   @Test public void sectionPutsTroubleFirstAndKeepsTheBudget() {
     CohostCheck.Report rep = sample();
     CohostCheck.Result bad = rep.results.get(5);
@@ -252,6 +290,9 @@ public class CohostCheckTest {
         "tlb_mmaps total 123456 old 0 batched 12345 saved 111111",
         "tmpl on 1 pid 24010 vmas 41 clones 1234 fallback 0 deaths 0 retired 0 avg_us 312 max_us 2101",
         "park us 150 hits 12345 misses 1234 short 0; idle_poll us 150 hits 12345 misses 1234 ns 123456789; prewake 1234 hits 123; spins park 12345 idle 12345 refused 12 limit 3 park_ns 123456789 prewake_ns 12345678",
+        "soft_ipi mode 1 noted 123456 unchecked",
+        "anon_block contig 1 around 0 streams 1234 arounds 0 pages 123456 unused 1234 nomem 12",
+        "host_huge mode 1 state 2 done 72 of 74 failed 0 0 split 2 err 0 ms 61 max_ms 3",
         "spawns 1234 wait_ns 123456789 max_ns 1234567", "spawn_n 1234 child_n 1234 binit_n 1234 sync_n 1234"};
     for (CohostCheck.Result r : rep.results) {
       CohostCheck.Step st = CohostCheck.step(r.id);
@@ -266,7 +307,7 @@ public class CohostCheckTest {
     assertTrue(rep.allPassed());
     String s = rep.section(CohostCheck.BUDGET);
     assertFalse(s, s.contains("略）"));
-    assertTrue(s, s.contains("计数 系统调用直达\n  " + k[0] + "\n计数 新进程按需映射\n  " + k[1] + "\n  " + k[2] + "\n计数 模板进程\n  " + k[3] + "\n计数 少睡多等\n  " + k[4] + "\n计数 全部一起（速度）\n  " + k[0]));
+    assertTrue(s, s.contains("计数 系统调用直达\n  " + k[0] + "\n计数 新进程按需映射\n  " + k[1] + "\n  " + k[2] + "\n计数 模板进程\n  " + k[3] + "\n计数 少睡多等\n  " + k[4] + "\n计数 关中断不问宿主\n  " + k[5] + "\n计数 内存整块给\n  " + k[6] + "\n计数 内核用大页\n  " + k[7] + "\n计数 全部一起（速度）\n  " + k[0]));
     assertFalse(s, s.contains("spawn_n"));
     assertTrue("计数在表前面", s.indexOf(k[4]) < s.indexOf("（耗时"));
     String small = rep.section(2600);
@@ -324,7 +365,7 @@ public class CohostCheckTest {
     f.script.put("accelTmpl", "echo 'cohost: policy all, x'; echo 'vinit: selftest exit 42'; exec sleep 30");
     long t = System.nanoTime();
     CohostCheck.Report r = run(f);
-    assertEquals(9, f.started.size());
+    assertEquals(12, f.started.size());
     assertEquals(CohostCheck.Report.DONE, r.end);
     assertEquals("起不来：exec 被拒绝", r.get("base-hello").why);
     assertEquals("内核停了（panic）", r.get("accelSvc").why);

@@ -1,0 +1,207 @@
+// 传感器、定位的服务（vmgfx.h 的 vmgfx_dev_*）：真的 vmgfx，这里当虚拟机，照 goldfish 驱动的样子从 vsock 和 goldfish pipe 连过去。
+// 消息的样子来自驱动的源码（sensors：hal 的 qemud 协议；gps：gnss_hw_conn）。由 check-gfx.sh 运行。
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "../vmgfx.h"
+
+static int gFail = 0, gPass = 0;
+#define CHECK(c)                                                                \
+    do {                                                                        \
+        if (c) gPass++;                                                         \
+        else { gFail++; fprintf(stderr, "失败 %s:%d  %s\n", __FILE__, __LINE__, #c); } \
+    } while (0)
+
+static std::mutex gLock;
+static std::string gHeard;
+static int gLast;
+static void heard(int id, int what, const char* text) {
+    std::lock_guard<std::mutex> l(gLock);
+    if (what == VMGFX_DEV_OPEN) gLast = id;
+    gHeard += std::string(what == VMGFX_DEV_OPEN ? "+" : what == VMGFX_DEV_CLOSE ? "-" : "") + text + " ";
+}
+static std::string take() {
+    usleep(150000);
+    std::lock_guard<std::mutex> l(gLock);
+    return std::exchange(gHeard, "");
+}
+
+enum : uint32_t { kOpen = 1, kData = 2, kClose = 3, kVsock = 6, kBlock = 8 };  // 和 vmgfx.cpp 里的一样
+#pragma pack(push, 1)
+struct Hdr {
+    uint64_t srcCid, dstCid;
+    uint32_t srcPort, dstPort, len;
+    uint16_t type, op;
+    uint32_t flags, bufAlloc, fwdCnt;
+};
+#pragma pack(pop)
+
+struct Guest {
+    int fd = -1;
+    uint32_t alloc = 65536;
+    uint64_t base = 1 << 20;  // 相机的画面放在哪里
+    std::string block;
+    uint32_t biggest = 0;
+    explicit Guest(const std::string& path) {
+        for (int i = 0; i < 1000 && fd < 0; i++) {
+            fd = socket(AF_UNIX, SOCK_STREAM, 0);
+            sockaddr_un sun{};
+            sun.sun_family = AF_UNIX;
+            strcpy(sun.sun_path, path.c_str());
+            if (connect(fd, (sockaddr*)&sun, sizeof(sun))) close(fd), fd = -1, usleep(10000);
+        }
+    }
+    ~Guest() { close(fd); }
+    void msg(uint32_t id, uint32_t type, const std::string& d = "") {
+        uint32_t h[3] = {id, type, (uint32_t)d.size()};
+        std::string b = std::string((char*)h, 12) + d;
+        if (write(fd, b.data(), b.size()) != (ssize_t)b.size()) perror("write");
+    }
+    void vs(uint32_t port, uint16_t op, const std::string& d = "", uint32_t fwd = 0) {
+        Hdr h{3, 2, port, 5000, (uint32_t)d.size(), 1, op, 0, alloc, fwd};
+        msg(0, kVsock, std::string((char*)&h, sizeof h) + d);
+    }
+    void open(uint32_t port, const std::string& name) { vs(port, 1), vs(port, 5, "pipe:qemud:" + name + std::string(1, '\0')); }
+    // 主机这一阵子发来的全部内容："<端口或 pipe 号>[操作]数据 "
+    std::string read(int ms = 300) {
+        timeval tv = {ms / 1000, ms % 1000 * 1000};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        std::string out;
+        uint32_t h[3];
+        while (recv(fd, h, 12, MSG_WAITALL) == 12) {
+            std::string d(h[2], '\0');
+            if (h[2] && recv(fd, &d[0], h[2], MSG_WAITALL) != (ssize_t)h[2]) break;
+            if (h[1] == kVsock) {
+                Hdr v;
+                memcpy(&v, d.data(), sizeof v);
+                if (v.op == 2 || v.op == 6) continue;
+                out += std::to_string(v.dstPort) + (v.op == 5 ? "=" + d.substr(sizeof v) : "[断]") + " ";
+            } else if (h[1] == kBlock && h[2] > 8) {  // 内核照位置放进那块内存
+                uint64_t at;
+                memcpy(&at, d.data(), 8);
+                CHECK(h[0] == 0 && at >= base && at - base + h[2] - 8 <= block.size());
+                if (at >= base && at - base + h[2] - 8 <= block.size()) memcpy(&block[at - base], &d[8], h[2] - 8);
+                if (h[2] > biggest) biggest = h[2];
+            } else if (h[0]) out += std::to_string(h[0]) + (h[1] == kData ? "=" + d : "[断]") + " ";
+        }
+        return out;
+    }
+};
+
+static int send(int id, const std::string& s) { return vmgfx_dev_send(id, s.data(), (int)s.size()); }
+
+int main() {
+    char dir[] = "/tmp/vmdevXXXXXX";
+    if (!mkdtemp(dir)) return 1;
+    const std::string sock = std::string(dir) + "/pipe";
+    CHECK((vmgfx_caps() & 8) != 0);
+    vmgfx_dev_listen(heard);
+    std::thread([&] { vmgfx_run(sock.c_str(), 320, 640); }).detach();
+    {
+        Guest g(sock);  // 什么都没打开
+        g.open(10, "sensors");
+        g.vs(10, 5, "000clist-sensors000aset:foo:10");
+        CHECK(g.read(3000) == "10=00010 ");
+        CHECK(take() == "");
+        g.open(11, "vmsens");
+        g.vs(11, 5, "0007on:0:20");
+        CHECK(take() == "" && g.read() == "");
+        g.open(12, "gps");  // 以前这里是断开，定位驱动会因此中止
+        CHECK(g.read() == "" && take() == "+gps ");
+        g.open(13, "nothing");
+        CHECK(g.read() == "13[断] ");
+        g.vs(12, 4);  // 客户机 close()
+        CHECK(g.read() == "12[断] " && take() == "-gps ");
+        CHECK(send(gLast, "$X\r\n") == -1);
+        g.open(14, "gps");
+        CHECK(take() == "+gps ");
+    }
+    CHECK(take() == "-gps ");  // 虚拟机没了
+    vmgfx_dev_sensors(97);
+    {
+        Guest g(sock);
+        g.open(10, "sensors");
+        g.vs(10, 5, "000clist-se");  // 一句话分两次到
+        g.vs(10, 5, "nsors0010time:12345678901000dset-delay:2000012set:acceleration:1");
+        CHECK(g.read(1000) == "10=000297 ");
+        const std::string s = take();
+        CHECK(s == "+sensors set-delay:200 set:acceleration:1 " || (fprintf(stderr, "%s\n", s.c_str()), false));
+        const int sens = gLast;
+        g.open(11, "vmsens");
+        g.vs(11, 5, "0007on:0:200005off:0");
+        CHECK(take() == "+vmsens on:0:20 off:0 ");
+        CHECK(send(sens, "acceleration:0:9.81:0") == 0);
+        CHECK(g.read() == "10=0015acceleration:0:9.81:0 ");
+        g.open(12, "gps");
+        CHECK(take() == "+gps ");
+        CHECK(send(gLast, "$GPGGA,1*00\r\n") == 0);
+        CHECK(g.read() == "12=$GPGGA,1*00\r\n ");
+        CHECK(send(gLast, "") == -1 && send(gLast, std::string(2000, 'x')) == -1 && send(9999, "x") == -1);
+        // 客户机一直不收：攒到上限就丢，不会越攒越多
+        int ok = 0;
+        while (ok < 1000 && send(sens, std::string(1000, 'x')) == 0) ok++;
+        CHECK(ok > 60 && ok < 100);
+        // 相机：一句以 NUL 结尾，答的前面是 8 位长度
+        const std::string nul(1, '\0');
+        g.read();  // 上面攒着的
+        g.open(20, "camera");
+        g.vs(20, 5, "li"), g.vs(20, 5, "st" + nul);
+        CHECK(take() == "+camera list " && send(gLast, "ok:name=back dir=back") == 0);
+        CHECK(g.read() == "20=00000016ok:name=back dir=back" + nul + " ");
+        g.open(21, "camera:name=back");
+        g.vs(21, 5, "connect" + nul + "start" + nul);
+        CHECK(take() == "+camera:name=back connect start ");
+        const int cam = gLast;
+        CHECK(send(cam, "ok") == 0 && send(cam, "ok") == 0);
+        CHECK(g.read() == "21=00000003ok" + nul + " 21=00000003ok" + nul + " ");
+        g.block.assign(640 * 480 * 4, 'x');
+        std::vector<unsigned char> y(64 * 48, 255), uv(64 * 48, 128);
+        vmgfx_picture pic = {y.data(), uv.data(), uv.data(), 64, 48, 64, 32, 1, 0, 0};
+        std::thread f([&] { CHECK(vmgfx_cam_frame(cam, g.base, 640, 480, 1, &pic) == 0 && send(cam, "ok") == 0); });
+        CHECK(g.read() == "21=00000003ok" + nul + " " && g.block == std::string(640 * 480 * 4, '\xff') && g.biggest < 200 * 1024);
+        f.join();
+        std::thread f2([&] { CHECK(vmgfx_cam_frame(cam, g.base + 4096, 320, 240, 0, nullptr) == 0); });
+        g.read();
+        f2.join();
+        CHECK(g.block[4095] == '\xff' && g.block[4096] == 0 && g.block[4096 + 320 * 240] == '\x80' && g.block[4096 + 320 * 240 * 3 / 2] == '\xff');
+        CHECK(vmgfx_cam_frame(sens, g.base, 640, 480, 1, nullptr) == -1 && vmgfx_cam_frame(cam, g.base, 641, 480, 1, nullptr) == -1);
+        g.vs(21, 4);
+        CHECK(take() == "-camera:name=back " && vmgfx_cam_frame(cam, g.base, 640, 480, 1, nullptr) == -1);
+        // goldfish pipe 那条路（安卓 11）
+        g.msg(7, kOpen);
+        g.msg(7, kData, "pipe:qemud:sensors" + std::string(1, '\0'));
+        g.msg(7, kData, "000clist-sensors");
+        CHECK(g.read().find("7=000297 ") != std::string::npos && take() == "+sensors ");
+        g.msg(7, kClose);
+        CHECK(take() == "-sensors ");
+        // 别的线程一直发，这边开开关关：不死锁、不碰已经没了的连接
+        std::atomic<bool> stop{false};
+        std::thread t([&] { while (!stop) { int id; { std::lock_guard<std::mutex> l(gLock); id = gLast; } send(id, "$Y\r\n"); } });
+        std::thread r([&] { while (!stop) g.read(20); });
+        for (int i = 0; i < 300; i++) g.open(100 + i, "gps"), g.vs(100 + i, 4);
+        usleep(500000);
+        stop = true;
+        t.join(), r.join();
+        const std::string all = take();
+        int n = 0;
+        for (size_t p = 0; (p = all.find("+gps -gps ", p)) != std::string::npos; p += 10) n++;
+        CHECK(n == 300);
+    }
+    vmgfx_stop();
+    unlink(sock.c_str());
+    rmdir(dir);
+    fprintf(stderr, "dev_test：%d 项通过，%d 项失败\n", gPass, gFail);
+    fflush(stderr);
+    _exit(gFail ? 1 : 0);
+}

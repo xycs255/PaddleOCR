@@ -56,6 +56,19 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     if (size > 0) AppState.alert("那个文件里已经有东西", "没有动它。请换一个名字或位置再存。") else cb(uri)
   }
   private val notifPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+  private var locationCb: ((Int) -> Unit)? = null
+  private val locationPerm = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+    val cb = locationCb
+    locationCb = null
+    cb?.invoke(PhoneDevices.allowed(this))
+  }
+
+  private var cameraCb: ((Boolean) -> Unit)? = null
+  private val cameraPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+    val cb = cameraCb
+    cameraCb = null
+    cb?.invoke(PhoneCamera.allowed(this))
+  }
 
   override fun onCreate(state: Bundle?) {
     CrashLog.install(this)
@@ -164,6 +177,21 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     val keep = ((engine.running() || engine.retrying()) && engine.store.prefs().getBoolean("keepOn", true)) || engine.gpuBusy || com.xycs.vmbench.labapp.engine.LabFg.keepScreenOn
     if (keep) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+  }
+
+  /** 看得见（小窗也算）才给虚拟机传感器数据、相机画面 */
+  override fun onStart() {
+    super.onStart()
+    VmService.visible = true
+    engine.dev.visible(true)
+    engine.cam.visible(true)
+  }
+
+  override fun onStop() {
+    VmService.visible = false
+    engine.dev.visible(false)
+    engine.cam.visible(false)
+    super.onStop()
   }
 
   override fun onResume() {
@@ -388,6 +416,39 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
   override fun requestNotifications() {
     if (Build.VERSION.SDK_INT < 33 || isDestroyed) return  // 后台建好时这一页可能已经关了，再弹会闪退；下次再问
     notifPerm.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+  }
+
+  override fun askLocation(fine: Boolean, cb: (Int) -> Unit) {
+    val have = PhoneDevices.allowed(this)
+    if (have == DevHub.FINE || !fine && have != DevHub.NONE) return cb(have)
+    if (isDestroyed) return
+    locationCb = cb
+    val coarse = android.Manifest.permission.ACCESS_COARSE_LOCATION
+    // 要准的也得一起问大致的：安卓 12 起只问准的那一个会被忽略
+    locationPerm.launch(if (fine) arrayOf(coarse, android.Manifest.permission.ACCESS_FINE_LOCATION) else arrayOf(coarse))
+  }
+
+  override fun askCamera(cb: (Boolean) -> Unit) {
+    if (PhoneCamera.allowed(this)) return cb(true)
+    if (isDestroyed) return
+    cameraCb = cb
+    cameraPerm.launch(android.Manifest.permission.CAMERA)
+  }
+
+  override fun openAppInfo() {
+    try {
+      startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.fromParts("package", packageName, null)))
+    } catch (e: Exception) {
+      toast("打不开：到手机的「设置 → 应用」里找这个 App")
+    }
+  }
+
+  override fun openLocationSettings() {
+    try {
+      startActivity(Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+    } catch (e: Exception) {
+      toast("打不开：到手机的设置里打开「定位」")
+    }
   }
 
   override fun openDevSettings() {

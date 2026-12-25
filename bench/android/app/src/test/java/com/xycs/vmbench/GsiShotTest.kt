@@ -230,6 +230,20 @@ class GsiShotTest {
     return r.toString()
   }
 
+  /** 页面画出「正在处理」以后导入才结束：引擎的字段不是 Compose 的状态，只靠 tick 也要重画，不能停在旧样子 */
+  @Test fun importPageFollowsTheEngine() {
+    AppState.reset(Route.Library, Route.ImportGsi)
+    engine.sysWhat = "导入 y"
+    engine.importingSys = true
+    labels().let { assertTrue(it, it.contains("正在处理")) }
+    engine.sysWhat = "解压 y"
+    labels().let { assertTrue(it, it.contains("解压 y")) }
+    engine.sysError = "x"
+    engine.importingSys = false
+    labels().let { assertTrue(it, it.contains("没导入成功：x") && !it.contains("正在处理")) }
+    engine.sysError = null
+  }
+
   /** 手动导入失败 → 下载一份 → 回到导入页：还能再选文件；下好的那份删掉以后，「下好了」的卡片也没了 */
   @Test fun downloadLeavesTheImportPageUsable() {
     val img = ByteArray(600_000)
@@ -255,7 +269,7 @@ class GsiShotTest {
       assertTrue(labels().contains("选择系统文件"))
       Class.forName("com.xycs.vmbench.ImportGsiScreenKt").getDeclaredMethod("pickAndImport").apply { isAccessible = true }.invoke(null)
       pump { !engine.importingSys }
-      assertTrue(labels().contains("没导入成功"))
+      labels().let { assertTrue("${engine.importingSys} ${engine.sysError}\n$it", it.contains("没导入成功")) }
       engine.gsi.agree(x)
       assertNull(engine.gsi.start(x))
       pump { !engine.gsi.active }

@@ -116,7 +116,10 @@ final class RunMode {
       new Accel("accelSvc", "系统调用直达", "直达", "把程序里的系统调用指令改成直接跳进内核，少绕一次宿主信号", "cohost_svc=1"),
       new Accel("accelLazy", "新进程按需映射", "按需", "新进程先不搬整张内存表，用到哪页再补哪页，一次补一小片", "cohost_lazy=1", "cohost_around=16", "um_tlb_batch=1"),
       new Accel("accelTmpl", "模板进程", "模板", "新进程从一个很小的宿主进程复制，不从装满内存表的进程复制", "cohost_tmpl=1"),
-      new Accel("accelWait", "少睡多等", "多等", "交接前先原地等一小会儿再睡，少等宿主叫醒；会多费一点电", "cohost_park_us=150", "um_idle_poll_us=150", "cohost_prewake=1"));
+      new Accel("accelWait", "少睡多等", "多等", "交接前先原地等一小会儿再睡，少等宿主叫醒；会多费一点电", "cohost_park_us=150", "um_idle_poll_us=150", "cohost_prewake=1"),
+      new Accel("accelIpi", "关中断不问宿主", "软关", "内核开关中断时只记一笔，不再每次让手机内核改一遍信号", "um_soft_ipi=1"),
+      new Accel("accelContig", "内存整块给", "整块", "程序连着用新内存时，一次给一整块，少让手机内核一页一页映射；用的内存不变多", "um_anon_contig=1"),
+      new Accel("accelHuge", "内核用大页", "大页", "请手机用 2 MB 的大页装虚拟机内核自己的内存，新进程少补很多页；手机不肯就和以前一样", "um_host_huge=1"));
 
   /** 旧的「fork 实验：宿主 mmap 批量」开关：它的参数已经包在「新进程按需映射」里，出问题时一起关 */
   static final String TLB_BATCH_PREF = "tlbBatch", TLB_BATCH_TITLE = "宿主 mmap 批量";

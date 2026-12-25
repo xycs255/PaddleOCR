@@ -4050,8 +4050,10 @@ static int has_line(const char *text, const char *start)
 static void say_env(void)
 {
 	static const char *const sw[] = { "cohost", "cohost_svc", "cohost_lazy", "cohost_around",
-		"um_tlb_batch", "cohost_tmpl", "cohost_park_us", "um_idle_poll_us", "cohost_prewake" };
-	static const char *const cnt[] = { "svc ", "lazy ", "tmpl ", "park " };
+		"um_tlb_batch", "cohost_tmpl", "cohost_park_us", "um_idle_poll_us", "cohost_prewake",
+		"um_soft_ipi", "um_anon_contig", "um_host_huge" };
+	static const char *const cnt[] = { "svc ", "lazy ", "tmpl ", "park ", "soft_ipi ",
+		"anon_block ", "host_huge " };
 	char cmd[4096], out[600] = "", me[40], *tok, *save;
 	int stat = read_file("cohost", big_buf, sizeof(big_buf)) > 0, co, n = 0;
 	unsigned int i;
@@ -4073,7 +4075,7 @@ static void say_env(void)
 	       ncpu, n ? out : " none");
 	if (stat) {
 		n = 0;
-		for (i = 0; i < 4; i++)
+		for (i = 0; i < sizeof(cnt) / sizeof(cnt[0]); i++)
 			if (!has_line(big_buf, cnt[i]))
 				n += snprintf(out + n, sizeof(out) - n, " %s", cnt[i]);
 		if (n)
@@ -4084,14 +4086,15 @@ static void say_env(void)
 
 static void say_stats(void)
 {
-	static const char *const want[] = { "svc", "lazy", "tlb_mmaps", "tmpl", "park", "spawn" };
+	static const char *const want[] = { "svc", "lazy", "tlb_mmaps", "tmpl", "park", "soft_ipi",
+		"anon_block", "host_huge", "fault_", "fork_", "spawn" };
 	char *p, *save;
 	unsigned int i;
 	int n = 0;
 
 	if (read_file("cohost", big_buf, sizeof(big_buf)) > 0)
 		for (p = strtok_r(big_buf, "\n", &save); p; p = strtok_r(NULL, "\n", &save))
-			for (i = 0; i < 6; i++)
+			for (i = 0; i < sizeof(want) / sizeof(want[0]); i++)
 				if (!strncmp(p, want[i], strlen(want[i]))) {
 					printf("SPEED-STAT %s\n", p);
 					n++;

@@ -1,0 +1,232 @@
+Subject: [PATCH] um: goldfish: the host fills address space blocks
+
+The camera driver of the emulator (vendor partition of Android 14) hands the
+host the offset of a gralloc buffer in /dev/goldfish_address_space and expects
+the frame to be in there when the host answers. A block is guest memory here,
+so the host sends the bytes over the pipe socket: GFPIPE_BLOCK, an offset and
+the data, read straight into the block. The thread that reads the socket keeps
+the order, so an answer sent after the bytes arrives after them.
+
+The blocks get a global list and a reference count: the file that owns one may
+give it back while it is being filled. Nothing changes while the host sends no
+such message, apart from a list_add and a list_del per block.
+
+diff --git a/arch/um/drivers/goldfish_pipe.h b/arch/um/drivers/goldfish_pipe.h
+index 5f382a4db..7d00d89d0 100644
+--- a/arch/um/drivers/goldfish_pipe.h
++++ b/arch/um/drivers/goldfish_pipe.h
+@@ -46,6 +46,20 @@
+ #define GFPIPE_INPUT		7
+ #define GFINPUT_MAX		32767
+ 
++/*
++ * Pixels for a block of /dev/goldfish_address_space. The emulator's camera
++ * driver gives the host the offset of a gralloc buffer and expects the frame
++ * to be in there when the host answers:
++ *
++ *   GFPIPE_BLOCK  host -> guest  id 0; payload is the u64 offset (as the
++ *                                allocation returned it, plus where in the
++ *                                block to start) followed by the bytes. A
++ *                                block that is gone or too small: skipped.
++ *                                An answer sent after it on the same socket
++ *                                is delivered after the bytes are in place.
++ */
++#define GFPIPE_BLOCK		8
++
+ struct gfinput_event {
+ 	unsigned short type;
+ 	unsigned short code;
+diff --git a/arch/um/drivers/goldfish_pipe_kern.c b/arch/um/drivers/goldfish_pipe_kern.c
+index 5220aa2b3..fb88b69ce 100644
+--- a/arch/um/drivers/goldfish_pipe_kern.c
++++ b/arch/um/drivers/goldfish_pipe_kern.c
+@@ -117,6 +117,9 @@ static void gf_hist_add(struct gf_hist *h, const u64 *edges, u64 ns)
+ 	atomic64_inc(&h->b[i]);
+ }
+ 
++struct gf_as_block;
++static struct gf_as_block *gf_as_get(u64 offset, u64 len, void **vaddr);
++static void gf_as_put(struct gf_as_block *b);
+ static void gfsync_host_inc(u64 timeline, u32 count);
+ static void gfsync_signal_all(void);
+ #ifdef GF_VSOCK
+@@ -310,6 +313,20 @@ static int gf_rx_full(void *buf, size_t len)
+ 	return 0;
+ }
+ 
++static int gf_rx_skip(u32 left)
++{
++	char skip[256];
++
++	while (left) {
++		u32 n = min_t(u32, left, sizeof(skip));
++
++		if (gf_rx_full(skip, n))
++			return -EIO;
++		left -= n;
++	}
++	return 0;
++}
++
+ static int gf_rx_thread(void *unused)
+ {
+ 	while (!kthread_should_stop()) {
+@@ -369,6 +386,22 @@ static int gf_rx_thread(void *unused)
+ 			kvfree(buf);
+ 			continue;
+ #endif
++		} else if (h.type == GFPIPE_BLOCK && h.len > sizeof(u64)) {
++			struct gf_as_block *b;
++			void *to;
++			u64 offset;
++			int err;
++
++			if (gf_rx_full(&offset, sizeof(offset)))
++				break;
++			h.len -= sizeof(offset);
++			b = gf_as_get(offset, h.len, &to);
++			err = b ? gf_rx_full(to, h.len) : gf_rx_skip(h.len);
++			if (b)
++				gf_as_put(b);
++			if (err)
++				break;
++			continue;
+ #ifdef GF_INPUT
+ 		} else if (h.type == GFPIPE_INPUT && h.len &&
+ 			   h.len % sizeof(struct gfinput_event) == 0) {
+@@ -387,17 +420,9 @@ static int gf_rx_thread(void *unused)
+ 			continue;
+ #endif
+ 		} else if (h.len) {
+-			/* no other message carries a payload; skip it */
+-			char skip[64];
+-			u32 left = h.len;
+-
+-			while (left) {
+-				u32 n = min_t(u32, left, sizeof(skip));
+-
+-				if (gf_rx_full(skip, n))
+-					goto out;
+-				left -= n;
+-			}
++			/* no other message carries a payload */
++			if (gf_rx_skip(h.len))
++				break;
+ 		}
+ 
+ 		spin_lock(&pipes_lock);
+@@ -1024,8 +1049,9 @@ static struct miscdevice gfsync_dev = {
+  * /dev/goldfish_address_space: memory blocks shared with the host (gralloc
+  * keeps CPU-visible buffers there). The emulator maps host memory into a
+  * PCI BAR; here a block is guest memory (vmalloc) that the guest mmaps at
+- * the block's offset, so far without a host-side view of it. Pings (the
+- * host memory allocator protocol) are answered locally with success.
++ * the block's offset, without a host-side view of it: the host fills one
++ * with GFPIPE_BLOCK messages. Pings (the host memory allocator protocol)
++ * are answered locally with success.
+  */
+ struct goldfish_address_space_allocate_block {
+ 	__u64 size;
+@@ -1055,12 +1081,17 @@ struct goldfish_address_space_ping {
+ #define GF_AS_PHYS_BASE		(1ULL << 40)
+ 
+ struct gf_as_block {
+-	struct list_head link;
++	struct list_head link;	/* of the open file, its lock */
++	struct list_head all;	/* gf_as_all, gf_as_lock */
++	struct kref ref;	/* the file, and gfpiped while it fills the block */
+ 	u64 offset;
+ 	u64 size;
+ 	void *vaddr;
+ };
+ 
++static DEFINE_SPINLOCK(gf_as_lock);
++static LIST_HEAD(gf_as_all);
++
+ struct gf_as_file {
+ 	struct mutex lock;
+ 	struct list_head blocks;
+@@ -1068,6 +1099,48 @@ struct gf_as_file {
+ 
+ static atomic64_t gf_as_next = ATOMIC64_INIT(0);
+ 
++static void gf_as_free(struct kref *ref)
++{
++	struct gf_as_block *b = container_of(ref, struct gf_as_block, ref);
++
++	vfree(b->vaddr);
++	kfree(b);
++}
++
++static void gf_as_put(struct gf_as_block *b)
++{
++	kref_put(&b->ref, gf_as_free);
++}
++
++/* the file lets go of the block: the host cannot find it any more */
++static void gf_as_drop(struct gf_as_block *b)
++{
++	spin_lock(&gf_as_lock);
++	list_del(&b->all);
++	spin_unlock(&gf_as_lock);
++	gf_as_put(b);
++}
++
++/* The block that holds all of offset .. offset + len, or NULL. */
++static struct gf_as_block *gf_as_get(u64 offset, u64 len, void **vaddr)
++{
++	struct gf_as_block *b, *found = NULL;
++
++	spin_lock(&gf_as_lock);
++	list_for_each_entry(b, &gf_as_all, all) {
++		if (offset < b->offset || offset - b->offset >= b->size)
++			continue;
++		if (len <= b->size - (offset - b->offset)) {
++			kref_get(&b->ref);
++			*vaddr = b->vaddr + (offset - b->offset);
++			found = b;
++		}
++		break;
++	}
++	spin_unlock(&gf_as_lock);
++	return found;
++}
++
+ static int gfas_open(struct inode *inode, struct file *file)
+ {
+ 	struct gf_as_file *f = kzalloc(sizeof(*f), GFP_KERNEL);
+@@ -1086,10 +1159,8 @@ static int gfas_release(struct inode *inode, struct file *file)
+ 	struct gf_as_block *b, *n;
+ 
+ 	/* pages still mapped somewhere stay alive until unmapped */
+-	list_for_each_entry_safe(b, n, &f->blocks, link) {
+-		vfree(b->vaddr);
+-		kfree(b);
+-	}
++	list_for_each_entry_safe(b, n, &f->blocks, link)
++		gf_as_drop(b);
+ 	kfree(f);
+ 	return 0;
+ }
+@@ -1120,6 +1191,11 @@ static long gfas_allocate(struct gf_as_file *f, void __user *arg)
+ 		kfree(b);
+ 		return -EFAULT;
+ 	}
++	kref_init(&b->ref);
++	spin_lock(&gf_as_lock);
++	list_add(&b->all, &gf_as_all);
++	spin_unlock(&gf_as_lock);
++	/* last: from here on another thread may deallocate it */
+ 	mutex_lock(&f->lock);
+ 	list_add(&b->link, &f->blocks);
+ 	mutex_unlock(&f->lock);
+@@ -1138,8 +1214,7 @@ static long gfas_deallocate(struct gf_as_file *f, void __user *arg)
+ 		if (b->offset == offset) {
+ 			list_del(&b->link);
+ 			mutex_unlock(&f->lock);
+-			vfree(b->vaddr);
+-			kfree(b);
++			gf_as_drop(b);
+ 			return 0;
+ 		}
+ 	}

@@ -789,25 +789,48 @@ static void cover_bt_eth_usb(int usb) {
     else say("USB：没有 %s，没法声明 usb.accessory（设置可能因没有 usb 服务而崩）", P);
 }
 
-// 相机：HAL 在 main 里停用了（空转占 86% CPU），可是 vendor 的好几个 XML 还声明着有相机，扫码页、自带相机照常去开，然后报错或闪退。
-// 这里盖住其中一个 XML，把镜像里声明过的相机功能逐个声明成不可用（和蓝牙一样，SystemConfig 读完所有文件才删，和顺序无关），
-// App 就走「这台设备没有相机」的分支。GSI 用的也是这个 vendor。只是少报几个错，盖不上也照常开机，所以失败只记日志。
+// ---- 相机 ----
+// 用户在「隐私权限」里打开了相机才有 vm.camera=both / back / front（有哪几个镜头），由 App 给画面（android/gfx/vmgfx.h）。平时一个相机都没有。
+// 镜像里有两个驱动：ranchu 的向主机要画面，没人答它就空转（占 86% CPU）；2.7-service-google 的不用主机，自己画几个假的（前、后、深度）。
+// 假的那个总是停掉；ranchu 的打开了相机才留。停掉的也要从清单里去掉：安卓 15 起 cameraserver 会一直等清单里声明过的驱动。
+// 两个驱动都停掉以后，vendor 的好几个 XML 还声明着有相机，扫码页、自带相机照常去开，然后报错或闪退。所以再盖住其中一个 XML，把没有的
+// 逐个声明成不可用（和蓝牙一样，SystemConfig 读完所有文件才删，和顺序无关）。GSI 用的也是这个 vendor。盖不上也照常开机，只记日志。
 // 名字列表要和镜像对得上：vintf-test.sh 会拿镜像里的真实 XML 逐个核对
-#define NO_CAMERA_HEAD "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n" \
-        "    <unavailable-feature name=\"android.hardware.camera\" />\n" \
-        "    <unavailable-feature name=\"android.hardware.camera.any\" />\n" \
-        "    <unavailable-feature name=\"android.hardware.camera.front\" />\n" \
-        "    <unavailable-feature name=\"android.hardware.camera.autofocus\" />\n" \
-        "    <unavailable-feature name=\"android.hardware.camera.flash\" />\n" \
-        "    <unavailable-feature name=\"android.hardware.camera.concurrent\" />\n" \
-        "    <unavailable-feature name=\"android.hardware.camera.level.full\" />\n" \
-        "    <unavailable-feature name=\"android.hardware.camera.capability.manual_sensor\" />\n" \
-        "    <unavailable-feature name=\"android.hardware.camera.capability.manual_post_processing\" />\n" \
-        "    <unavailable-feature name=\"android.hardware.camera.capability.raw\" />\n"
-#define NO_CAMERA_TAIL "</permissions>\n"
-static void cover_camera(void) {
-    cover_file_try("/vendor/etc/permissions/android.hardware.camera.flash-autofocus.xml", "no-camera.xml",
-                   NO_CAMERA_HEAD NO_CAMERA_TAIL);
+enum { CAM_BACK = 1, CAM_FRONT = 2 };
+static int camera_lens(void) {
+    char v[8];
+    if (!cmdline_get("vm.camera", v, sizeof v)) return 0;
+    return !strcmp(v, "both") ? CAM_BACK | CAM_FRONT : !strcmp(v, "back") ? CAM_BACK : !strcmp(v, "front") ? CAM_FRONT : 0;
+}
+
+static void camera_xml(char *out, size_t size, int lens, const char *more) {
+    static const struct { const char *name; int lens; } F[] = {  // lens：有这个镜头就有，0 = 一定没有
+        { "", CAM_BACK }, { ".any", CAM_BACK | CAM_FRONT }, { ".front", CAM_FRONT }, { ".autofocus", CAM_BACK },
+        { ".flash", 0 }, { ".concurrent", 0 }, { ".level.full", 0 }, { ".capability.manual_sensor", 0 },
+        { ".capability.manual_post_processing", 0 }, { ".capability.raw", 0 },
+    };
+    size_t n = snprintf(out, size, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n");
+    for (size_t i = 0; i < sizeof F / sizeof F[0] && n < size; i++)
+        n += snprintf(out + n, size - n, "    <%sfeature name=\"android.hardware.camera%s\" />\n", F[i].lens & lens ? "" : "unavailable-", F[i].name);
+    if (n < size) n += snprintf(out + n, size - n, "%s</permissions>\n", more);
+    if (n >= size) die("camera_xml");
+}
+
+static void cover_camera(int lens) {
+    char xml[1536];
+    camera_xml(xml, sizeof xml, lens, "");
+    cover_file_try("/vendor/etc/permissions/android.hardware.camera.flash-autofocus.xml", "camera.xml", xml);
+}
+
+static void camera_hals(int lens) {
+    static const char HAL[] = "android.hardware.camera.provider";
+    disable_service("/vendor/etc/init/android.hardware.camera.provider@2.7-service-google.rc", "vendor.camera-provider-2-7-google");
+    strip_hals("/vendor/etc/vintf/manifest/android.hardware.camera.provider@2.7-service-google.xml", "camera-google.xml", HAL, 0);
+    if (!lens) {
+        disable_service("/vendor/etc/init/android.hardware.camera.provider.ranchu.rc", "vendor.camera-provider-ranchu");
+        strip_hals("/vendor/etc/vintf/manifest/android.hardware.camera.provider.ranchu.xml", "camera-ranchu.xml", HAL, 0);
+    }
+    say("camera%s%s%s", lens ? "" : " off", lens & CAM_BACK ? " back" : "", lens & CAM_FRONT ? " front" : "");
 }
 
 // ---- 安卓 10–13 的 vendor ----
@@ -843,6 +866,30 @@ static void old_sdcard(void) {
     say(bad ? "没换上 /system/bin/sdcard（errno %d），安卓里会没有内部存储" : "已把 /system/bin/sdcard 换成 FUSE 版", errno);
 }
 
+// ---- 传感器 ----
+// 用户在「隐私权限」里打开了传感器才有 vm.sensors=1；平时什么也不动。goldfish 的驱动不说有没有 App 在用，
+// 手机这边就不知道什么时候该停：把它挪到一个没人用的库上，原来的位置换成 vmsens.so（见 vmsens.c）。安卓 10 的驱动自己会说，不用换。
+// 两个绑定都成了才算，不成就撤掉，驱动还是原样
+#ifndef SENS_SHIM
+#define SENS_SHIM "/vmsens.so"
+#endif
+#define SENS_HAL NEWROOT "/vendor/lib64/hw/android.hardware.sensors@2.1-impl.ranchu.so"
+#define SENS_SPARE NEWROOT "/vendor/lib64/hw/local_time.default.so"
+static void sensors_shim(void) {
+    char v[8];
+    if (!cmdline_get("vm.sensors", v, sizeof v) || strcmp(v, "1")) return;
+    const char *why = access(SENS_SHIM, R_OK) < 0 ? "没带 vmsens.so" : access(SENS_HAL, F_OK) < 0 ? "没有认识的驱动"
+        : access(SENS_SPARE, F_OK) < 0 ? "没有地方放原来的驱动" : NULL;
+    chmod(SENS_SHIM, 0644);
+    if (!why && mount(SENS_HAL, SENS_SPARE, NULL, MS_BIND, NULL) < 0) why = strerror(errno);
+    else if (!why && mount(SENS_SHIM, SENS_HAL, NULL, MS_BIND, NULL) < 0) {
+        why = strerror(errno);
+        umount2(SENS_SPARE, MNT_DETACH);
+    }
+    if (why) say("vmsens skipped（%s）：虚拟机里有传感器，但不会有数据", why);
+    else say("vmsens ok");
+}
+
 // 停掉的 HAL 也要从清单里去掉：HIDL 的 getService 会一直等清单里声明过的服务。返回内核等级（读不到 -1）
 static int old_manifest(void) {
     const char *path = exists("/vendor/etc/vintf/manifest.xml") ? "/vendor/etc/vintf/manifest.xml" : "/vendor/manifest.xml";
@@ -860,9 +907,11 @@ static void old_features(int usb) {
     cover_first((const char *const[]){ "/vendor/etc/permissions/android.hardware.bluetooth_le.xml",
                                        "/vendor/etc/permissions/android.hardware.wifi.direct.xml", NULL },
                 "no-bluetooth-le.xml", usb ? BT_ETH_HEAD BT_ETH_USB BT_ETH_TAIL : BT_ETH_HEAD BT_ETH_TAIL);
+    char xml[1536];
+    camera_xml(xml, sizeof xml, 0, "    <unavailable-feature name=\"android.hardware.camera.ar\" />\n");
     cover_first((const char *const[]){ "/vendor/etc/permissions/android.hardware.camera.flash-autofocus.xml",
                                        "/vendor/etc/permissions/android.hardware.camera.autofocus.xml", NULL },
-                "no-camera.xml", NO_CAMERA_HEAD "    <unavailable-feature name=\"android.hardware.camera.ar\" />\n" NO_CAMERA_TAIL);
+                "camera.xml", xml);
 }
 
 // 看超级块认文件系统：GSI 和各家 ROM 的 system 可能是 ext4，也可能是 erofs（安卓 13 起越来越多）
@@ -1604,17 +1653,18 @@ static void setup_root(int turnip) {
     if (turnip) gpu_turnip_install();
     hwc_patch(turnip);
     old_sdcard();
+    sensors_shim();
     if (old_api) old_services();
     else disable_service("/vendor/etc/init/hw/init.ranchu.rc", "goldfish-logcat");
     // 下面几个模拟器服务要连主机上的摄像头、基带（modem）、指纹模拟，我们的主机端没有这些服务，
     // 它们连不上后不睡眠地重试，在手机上实测（v31，6 核，按线程的 top）：
     //   摄像头 HAL camera.provider.ranchu 86%、指纹 HAL 的 binder 线程 96%、libgoldfish-rild 52%，
     // 加起来白白占掉两个多核（4 核时更是占了一大半，桌面每帧要多等 20 多 ms 才轮到主线程）。
-    // 摄像头和基带直接禁用（cameraserver、电话服务找不到 HAL 只是没有摄像头和信号）；
+    // 摄像头（用户没打开相机时）和基带直接禁用（cameraserver、电话服务找不到 HAL 只是没有摄像头和信号）；
     // 指纹 HAL 是按需启动的（servicemanager 收到请求就拉起，disabled 拦不住），
     // 所以把指纹功能声明成不可用，system_server 就不启动指纹服务，也就没人去要这个 HAL
     if (!old_api) {
-        disable_service("/vendor/etc/init/android.hardware.camera.provider.ranchu.rc", "vendor.camera-provider-ranchu");
+        camera_hals(camera_lens());
         disable_service("/vendor/etc/init/rild_goldfish.rc", "vendor.ril-daemon");
     }
     static const char NO_FP[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
@@ -1678,7 +1728,7 @@ static void setup_root(int turnip) {
         old_features(usb_feature_on());
     } else {
         cover_bt_eth_usb(usb_feature_on());
-        cover_camera();
+        cover_camera(camera_lens());
         libui_patch();
     }
 }

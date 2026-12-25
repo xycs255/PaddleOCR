@@ -380,6 +380,7 @@ fun ListRow(
   enabled: Boolean = true,
   titleBadge: String? = null,
   modifier: Modifier = Modifier,
+  subTone: Tone? = null,
 ) {
   val p = LocalPal.current
   val lineColor = p.divider
@@ -408,7 +409,7 @@ fun ListRow(
           Badge(titleBadge)
         }
       }
-      if (sub != null) T(sub, 12, p.text2, lineHeight = 17, modifier = Modifier.padding(top = 2.dp))
+      if (sub != null) T(sub, 12, subTone?.fg(p) ?: p.text2, lineHeight = 17, modifier = Modifier.padding(top = 2.dp))
     }
     if (value != null) {
       Spacer(Modifier.width(10.dp))

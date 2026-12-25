@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 安卓 6–7.1 没有自适应图标：自己画圆角底 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+  android:width="48dp" android:height="48dp" android:viewportWidth="72" android:viewportHeight="72">
+  <path android:fillColor="@color/ic_launcher_background"
+    android:pathData="M20,3h32a17,17 0,0 1,17 17v32a17,17 0,0 1,-17 17H20a17,17 0,0 1,-17 -17V20a17,17 0,0 1,17 -17z" />
+  <group android:translateX="-18" android:translateY="-18">
+  <group android:pivotX="54" android:pivotY="54" android:scaleX="0.8" android:scaleY="0.8">
+    <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd"
+      android:pathData="M46,24h16a10,10 0,0 1,10 10v40a10,10 0,0 1,-10 10H46a10,10 0,0 1,-10 -10V34a10,10 0,0 1,10 -10zM54,40.5a7.5,7.5 0,0 0,-4 13.8L47.6,68h12.8L58,54.3a7.5,7.5 0,0 0,-4 -13.8z" />
+  </group>
+  </group>
+</vector>

@@ -5,6 +5,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -40,12 +41,21 @@ public final class VmConfig {
   public boolean autoEnter = true;
   /** 剪贴板双向同步：默认关（手机上复制的密码也会进虚拟机） */
   public boolean clipSync;
+  /** 防截屏和录屏：这台开着时，手机截图、录屏、投屏和最近任务里拍不到这个 App（只在手机这边生效，虚拟机里照常） */
+  public boolean noCapture;
   /** 屏幕刷新率：0 = 自动（跟随手机），其余是固定的 Hz（{@link RefreshRate}） */
   public int refresh;
   /** 图形：{@link GpuPass#STD} 兼容图形（默认）；{@link GpuPass#TURNIP} GPU 直通（实验，只在同址模式下用得上） */
   public String gpuMode = GpuPass.STD;
   /** GPU 直通时安卓界面也用 Vulkan 画（不开就是 OpenGL 经 ANGLE 转成 Vulkan） */
   public boolean gpuSkiaVk;
+  /** 隐私权限，默认都关：传感器 {@link DevHub#OFF} / REAL；定位 OFF / REAL / FUZZY / FIXED（lat、lng 是指定的位置） */
+  public String sensors = DevHub.OFF, location = DevHub.OFF;
+  /** 相机：{@link CamHub#OFF} / REAL（手机的）/ PICTURE（用图片代替，{@link CamPicture}），默认关 */
+  public String camera = CamHub.OFF;
+  public double lat, lng;
+  /** 模糊位置的格子怎么切（第一次用时随机定），一直不变 */
+  public int fuzzSeed;
   public long created;
   public long lastRun;
   /** 上次开机到完成用了几秒（0 = 还没开完过） */
@@ -117,10 +127,19 @@ public final class VmConfig {
       c.autoBoot = o.optBoolean("autoBoot", false);
       c.autoEnter = o.optBoolean("autoEnter", true);
       c.clipSync = o.optBoolean("clipSync", false);
+      c.noCapture = o.optBoolean("noCapture", false);
       int hz = o.optInt("refresh", 0);
       c.refresh = hz >= RefreshRate.BASE && hz <= RefreshRate.MAX ? hz : 0;
       c.gpuMode = GpuPass.mode(o.optString("gpuMode", GpuPass.STD));
       c.gpuSkiaVk = o.optBoolean("gpuSkiaVk", false);
+      if (DevHub.REAL.equals(o.optString("sensors"))) c.sensors = DevHub.REAL;
+      String cam = o.optString("camera");
+      if (Arrays.asList(CamHub.REAL, CamHub.PICTURE).contains(cam)) c.camera = cam;
+      String loc = o.optString("location");
+      if (Arrays.asList(DevHub.REAL, DevHub.FUZZY, DevHub.FIXED).contains(loc)) c.location = loc;
+      c.lat = o.optDouble("lat", 0);
+      c.lng = o.optDouble("lng", 0);
+      c.fuzzSeed = o.optInt("fuzzSeed", 0);
       c.created = o.optLong("created", dir.lastModified());
       c.lastRun = o.optLong("lastRun", 0);
       c.bootSec = o.optInt("bootSec", 0);
@@ -143,7 +162,8 @@ public final class VmConfig {
       JSONObject o = new JSONObject();
       o.put("name", name).put("system", system).put("cpus", cpus).put("memMb", memMb).put("res", res).put("dpi", dpi)
           .put("root", root).put("net", net).put("adbForward", adbForward).put("autoBoot", autoBoot).put("autoEnter", autoEnter)
-          .put("clipSync", clipSync).put("refresh", refresh).put("gpuMode", gpuMode).put("gpuSkiaVk", gpuSkiaVk)
+          .put("clipSync", clipSync).put("noCapture", noCapture).put("refresh", refresh).put("gpuMode", gpuMode).put("gpuSkiaVk", gpuSkiaVk)
+          .put("sensors", sensors).put("camera", camera).put("location", location).put("lat", lat).put("lng", lng).put("fuzzSeed", fuzzSeed)
           .put("created", created).put("lastRun", lastRun).put("bootSec", bootSec);
       File tmp = new File(dir, "config.json.tmp");
       try (FileOutputStream out = new FileOutputStream(tmp)) {

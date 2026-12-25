@@ -1,0 +1,579 @@
+Subject: [PATCH] um: interrupts off and on without a host call, off by default
+
+um_soft_ipi=1, writable at run time in /sys/module/kernel/parameters.
+
+local_irq_disable() and _enable() each made one rt_sigprocmask() of the host,
+to block the IPI signal and let it in again. In seven profiles from a phone that
+was 21 % of all samples taken inside this kernel (15 to 33 %). The signal needed
+that when it carried which IPI it is; since the bits are in ipi_pending[] it
+does not. With the switch on, a handler that finds interrupts off leaves a note
+and returns, like the tick's always did, and turning interrupts on does the
+work. ipi_open says that this host thread has the signal let in; 0 is always
+right and costs one host call. um_soft_ipi=2 asks the host every time whether
+that is so and counts (/proc/cohost, "soft_ipi ... bad"); it is for tests.
+
+The idle sleep looks at the signal through a signalfd, which shows only what is
+blocked: there it is blocked for the sleep, together with the other three.
+
+With the switch off, the host calls are those of before. One thing is changed
+for both, because the test found it: ipi_drain() took all bits out of the word
+at once. The end of the first one's interrupt can run softirqs, with interrupts
+on; if one of those waited for a lock whose holder waited for this CPU to do the
+second IPI (smp_call_function_single() from under spin_lock_bh()), both waited
+for good: the second was only in a local variable. Now each is taken out when its
+turn comes, and unblock_signals() finds the rest.
+
+Test on the host: bench/uml/tests/softipi. Not run in a guest yet.
+
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 6fec06980..59c5f6e8d 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -454,6 +454,11 @@ struct os_wake_stats {
+ 	unsigned long long park_ns, idle_ns, prewake_ns;
+ };
+ extern void os_cohost_wake_stats(struct os_wake_stats *o);
++/*
++ * 0130: um_soft_ipi=1: turning interrupts off and on makes no host call; an IPI
++ * that comes meanwhile waits in a flag (os-Linux/signal.c). 2: the same, checked.
++ */
++extern int um_soft_ipi;
+ extern void os_cohost_kvm_stats(unsigned long *replays, unsigned long *full_drops,
+ 				unsigned long *laps);
+ /* cohost_kvm_test: laps and reused pids in the vmalloc unmap log (0051) */
+@@ -626,9 +631,18 @@ void os_start_secondary(void *arg, jmp_buf *switch_buf);
+ int os_send_ipi(int cpu, int vector);
+ void os_local_ipi_enable(void);
+ void os_local_ipi_disable(void);
++void os_ipi_run_noted(void);
++void os_ipi_check_open(void);
++void os_soft_ipi_stats(unsigned long *noted, unsigned long *bad, unsigned long *bad_at);
+ #else /* !CONFIG_SMP */
+ static inline void os_local_ipi_enable(void) { }
+ static inline void os_local_ipi_disable(void) { }
++static inline void os_ipi_run_noted(void) { }
++static inline void os_ipi_check_open(void) { }
++static inline void os_soft_ipi_stats(unsigned long *noted, unsigned long *bad, unsigned long *bad_at)
++{
++	*noted = *bad = *bad_at = 0;
++}
+ #endif /* CONFIG_SMP */
+ 
+ #endif
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index ea15c21e1..77d36ddb0 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -126,6 +126,12 @@ core_param(cohost_park_us, cohost_park_us, long, 0644);
+ core_param(um_idle_poll_us, um_idle_poll_us, long, 0644);
+ core_param(cohost_prewake, cohost_prewake, int, 0644);
+ 
++/*
++ * 0130: um_soft_ipi=1: local_irq_disable() and _enable() without a host call,
++ * see os-Linux/signal.c. 2: checked at every turn, a test. Writable at run time.
++ */
++core_param(um_soft_ipi, um_soft_ipi, int, 0644);
++
+ /*
+  * From try_to_wake_up(), in whatever host process the waker runs in: p was
+  * just queued on cpu. If that CPU is idle, what comes next is its own thread
+@@ -1420,6 +1426,22 @@ void cohost_stat_show(struct seq_file *m, const char *prefix)
+ 			   w.prewakes, w.prewake_hits, w.park, w.idle, w.refused,
+ 			   os_spin_limit(), w.park_ns, w.prewake_ns);
+ 	}
++	/*
++	 * 0130: noted: IPIs that found interrupts off and waited for them; bad:
++	 * times ipi_open was wrong, and where first. Only um_soft_ipi=2 looks:
++	 * a 0 in another mode would say something that nobody knows.
++	 */
++	{
++		int mode = READ_ONCE(um_soft_ipi);
++		unsigned long noted, bad, at;
++
++		os_soft_ipi_stats(&noted, &bad, &at);
++		seq_printf(m, "%ssoft_ipi mode %d noted %lu ", prefix, mode, noted);
++		if (mode > 1 || bad)
++			seq_printf(m, "bad %lu at %ps\n", bad, (void *) at);
++		else
++			seq_puts(m, "unchecked\n");
++	}
+ 	/*
+ 	 * 0057: irqoff counts the shootdowns sent with interrupts off (sent
+ 	 * like the rest now); gone, a home that exited first; lost, none
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index 5d8a01ba9..a94647ab8 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -1423,7 +1423,24 @@ static __attribute__((always_inline)) inline void async_mask(int how)
+ 	sigemptyset(&set);
+ 	sigaddset(&set, SIGALRM);
+ 	sigaddset(&set, IPI_SIGNAL);
++	/* 0130: 0 before it is blocked, 1 after it is let in */
++	ipi_open = 0;
++	barrier();
+ 	syscall(__NR_rt_sigprocmask, how, &set, NULL, _NSIG / 8);
++	barrier();
++	ipi_open = how == SIG_UNBLOCK;
++}
++
++/*
++ * 0130 (um_soft_ipi, signal.c): the entries below run with the IPI blocked by
++ * their handler's mask, and their return lets it in again. A new entry says the
++ * one as soon as it is on the host's TLS, and the other just before it
++ * leaves that, for a system call that then comes without a handler
++ * (cohost_svc_enter()).
++ */
++static inline __attribute__((always_inline)) void entry_ipi(struct cohost_perproc *pp, int leaving)
++{
++	ipi_open = leaving && pp->async;
+ }
+ 
+ static noinline void cohost_async(int how)
+@@ -2081,6 +2098,7 @@ cohost_entry_handler(int sig, siginfo_t *si, void *ctx)
+ 
+ 	asm volatile("mrs %0, tpidr_el0" : "=r" (guest_tp));
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (pp->host_tp) : "memory");
++	entry_ipi(pp, 0);
+ 	if (si->si_code != SYS_SECCOMP || si->si_arch != AUDIT_ARCH_AARCH64 ||
+ 	    uc->uc_mcontext.pc >= pp->guest_top)
+ 		cohost_bad_sigsys(si, uc, pp->guest_top);
+@@ -2104,6 +2122,7 @@ cohost_entry_handler(int sig, siginfo_t *si, void *ctx)
+ 	put_fp_to_mc(r, &uc->uc_mcontext);
+ 	get_mc_from_regs(r, &uc->uc_mcontext, 0);
+ 	cohost_canary_check(pp);
++	entry_ipi(pp, 1);
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
+ }
+ 
+@@ -2132,6 +2151,7 @@ cohost_async_handler(int sig, siginfo_t *si, void *ctx)
+ 	ucontext_t *uc = ctx;
+ 	struct uml_pt_regs *r;
+ 	unsigned long tp;
++	int open;
+ 
+ 	asm volatile("mrs %0, tpidr_el0" : "=r" (tp));
+ 	if (tp == pp->host_tp) {
+@@ -2142,12 +2162,16 @@ cohost_async_handler(int sig, siginfo_t *si, void *ctx)
+ 		 */
+ 		if (__builtin_expect(self_pp != pp, 0))
+ 			__atomic_add_fetch(&early_irqs, 1, __ATOMIC_RELAXED);
++		open = ipi_open;
++		ipi_open = 0;
+ 		cohost_chain[sig].sa_sigaction(sig, si, ctx);
++		ipi_open = open;
+ 		if (__builtin_expect(cohost_svc_on, 0))
+ 			cohost_svc_redo(pp, &uc->uc_mcontext);
+ 		return;
+ 	}
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (pp->host_tp) : "memory");
++	entry_ipi(pp, 0);
+ 	pp->irqs++;
+ 	r = pp->regs();
+ 	if (__builtin_expect(cohost_svc_on, 0))
+@@ -2163,6 +2187,7 @@ cohost_async_handler(int sig, siginfo_t *si, void *ctx)
+ 	put_fp_to_mc(r, &uc->uc_mcontext);
+ 	get_mc_from_regs(r, &uc->uc_mcontext, 0);
+ 	cohost_canary_check(pp);
++	entry_ipi(pp, 1);
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
+ }
+ 
+@@ -2299,7 +2324,7 @@ cohost_kernel_fault(struct cohost_perproc *pp, int sig, siginfo_t *si, mcontext_
+ {
+ 	unsigned long addr = (unsigned long) si->si_addr, to;
+ 	const char *what = "lost";
+-	int err;
++	int err, open = ipi_open;
+ 
+ 	if (pp->kdepth >= KF_DEEP) {
+ 		what = "lost, faults in the fault handler";
+@@ -2310,7 +2335,9 @@ cohost_kernel_fault(struct cohost_perproc *pp, int sig, siginfo_t *si, mcontext_
+ 		err = -ENOSYS;
+ 	} else {
+ 		pp->kdepth++;
++		ipi_open = 0;		/* 0130: this handler's mask */
+ 		err = pp->kfault(addr, mc->pc);
++		ipi_open = open;
+ 		pp->kdepth--;
+ 	}
+ 	if (!err) {
+@@ -2380,6 +2407,7 @@ cohost_fault_entry(int sig, siginfo_t *si, void *ctx)
+ 			asm volatile("msr tpidr_el0, %0" : : "r" (guest_tp) : "memory");
+ 		return;		/* TLS was the host's already */
+ 	}
++	entry_ipi(pp, 0);
+ 	esr = um_mc_find_esr(&uc->uc_mcontext);
+ 	is_write = UM_ESR_IS_WRITE(esr);
+ 	pp->faults++;
+@@ -2432,6 +2460,7 @@ cohost_fault_entry(int sig, siginfo_t *si, void *ctx)
+ 	put_fp_to_mc(r, &uc->uc_mcontext);
+ 	get_mc_from_regs(r, &uc->uc_mcontext, 0);
+ 	cohost_canary_check(pp);
++	entry_ipi(pp, 1);
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
+ }
+ 
+@@ -2456,6 +2485,7 @@ cohost_relay_entry(int sig, siginfo_t *si, void *ctx)
+ 					si->si_code, 0, &uc->uc_mcontext);
+ 		os_cohost_leave(-3000 - sig);
+ 	}
++	entry_ipi(pp, 0);
+ 	r = pp->regs();
+ 	if (__builtin_expect(cohost_svc_on, 0))
+ 		cohost_svc_undo(svc_of(pp), &uc->uc_mcontext);
+@@ -2470,6 +2500,7 @@ cohost_relay_entry(int sig, siginfo_t *si, void *ctx)
+ 	put_fp_to_mc(r, &uc->uc_mcontext);
+ 	get_mc_from_regs(r, &uc->uc_mcontext, 0);
+ 	cohost_canary_check(pp);
++	entry_ipi(pp, 1);
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
+ }
+ 
+@@ -2490,6 +2521,7 @@ cohost_enter_handler(int sig, siginfo_t *si, void *ctx)
+ 	put_fp_to_mc(r, &uc->uc_mcontext);
+ 	get_mc_from_regs(r, &uc->uc_mcontext, 0);
+ 	cohost_canary_check(pp);
++	entry_ipi(pp, 1);
+ 	asm volatile("msr tpidr_el0, %0" : : "r" (REGS_TLS(r->gp)) : "memory");
+ }
+ 
+@@ -2740,6 +2772,8 @@ long os_cohost_run_guest(void)
+ 	syscall(__NR_rt_sigprocmask, SIG_SETMASK, NULL, &pp->leave_mask, _NSIG / 8);
+ 	if (setjmp(pp->leave)) {
+ 		/* Left from inside a handler: its mask is still in force. */
++		ipi_open = 0;		/* 0130: whatever that mask says */
++		barrier();
+ 		syscall(__NR_rt_sigprocmask, SIG_SETMASK, &pp->leave_mask, NULL,
+ 			_NSIG / 8);
+ 		return pp->leave_code;
+@@ -2761,6 +2795,8 @@ long os_cohost_guard(void (*fn)(void))
+ 
+ 	syscall(__NR_rt_sigprocmask, SIG_SETMASK, NULL, &pp->leave_mask, _NSIG / 8);
+ 	if (setjmp(pp->leave)) {
++		ipi_open = 0;		/* 0130: whatever that mask says */
++		barrier();
+ 		syscall(__NR_rt_sigprocmask, SIG_SETMASK, &pp->leave_mask, NULL,
+ 			_NSIG / 8);
+ 		return pp->leave_code;
+diff --git a/arch/um/os-Linux/internal.h b/arch/um/os-Linux/internal.h
+index 4618eb3ee..5159cf2f4 100644
+--- a/arch/um/os-Linux/internal.h
++++ b/arch/um/os-Linux/internal.h
+@@ -33,6 +33,9 @@ void wait_stub_done_seccomp(struct mm_id *mm_idp, int running, int wait_sigsys);
+  * smp.c
+  */
+ #define IPI_SIGNAL	SIGRTMIN
++
++/* 0130, signal.c: the IPI signal is let in here; one came with interrupts off */
++extern __thread int ipi_open, ipi_noted;
+ int os_cpu_tid(int cpu);
+ #if IS_ENABLED(CONFIG_SMP)
+ /* 0084: a CPU polls in its idle loop, and IPIs to it need no host signal */
+diff --git a/arch/um/os-Linux/signal.c b/arch/um/os-Linux/signal.c
+index 6af603994..5b2b213e8 100644
+--- a/arch/um/os-Linux/signal.c
++++ b/arch/um/os-Linux/signal.c
+@@ -88,6 +88,36 @@ static int signals_blocked, signals_blocked_pending;
+ static __thread unsigned int signals_pending;
+ static __thread unsigned int signals_active;
+ 
++/*
++ * 0130: um_soft_ipi=1. "Interrupts off" is signals_enabled = 0; for SIGALRM
++ * and SIGIO that is all there is to it: their handlers see it and leave a
++ * bit in signals_pending. The IPI signal was blocked in the host as well,
++ * because it used to carry which IPI it is. It does not any more (ipi_pending[]
++ * in smp.c does), and two host calls for every local_irq_save() were a
++ * fifth of all the time spent in this kernel on a phone. So with the
++ * switch on the IPI is as soft as the others: a handler that finds interrupts
++ * off sets ipi_noted and returns, the bits stay in ipi_pending[], and turning
++ * interrupts on runs them.
++ *
++ * ipi_open: this host thread is known to have the IPI signal let in. 0 is
++ * always right: the next unblock_signals() then asks the host once. 1 while it
++ * is blocked would be a bug: a CPU spinning with "interrupts on" would never
++ * answer an IPI. So whoever blocks it with interrupts on in between, a
++ * handler's mask above all, says so here:
++ *  - the IPI handler itself and a borrower's entries, which run with
++ *    everything blocked: 0 on the way in, on the way out what it was;
++ *  - a handler that leaves it alone (hard_handler()) puts back what it found:
++ *    its return restores the mask it interrupted, whatever ran inside;
++ *  - a new host thread starts blocked, and its copy of this is 0: the
++ *    variable's first value, the spawner's, or os_signals_thread_reset()'s.
++ * um_soft_ipi=2 asks the host at every turn whether that holds (slow, a test).
++ * With the switch off ipi_open follows the calls that are made, and every
++ * change of signals_enabled makes one, as ever. So it can be written at run time.
++ */
++int um_soft_ipi;
++__thread int ipi_open;
++__thread int ipi_noted;
++
+ /*
+  * 0055: SIGIO (and, with SECCOMP stubs, SIGCHLD) reach only the kernel
+  * process's main thread, CPU 0's: the other CPU threads block them, and
+@@ -336,13 +366,15 @@ void timer_set_signal_handler(void)
+ }
+ 
+ /*
+- * Any signal recorded while interrupts are off, for the idle sleep and the
++ * Any signal recorded while interrupts are off (the IPI too, with
++ * um_soft_ipi), for the idle sleep and the
+  * idle poll, which leaves them unblocked: a handler in this very thread sets the
+  * word, so the load must be a real one each time.
+  */
+ int irq_signals_pending(void)
+ {
+-	return __atomic_load_n(&signals_pending, __ATOMIC_RELAXED) != 0;
++	return __atomic_load_n(&signals_pending, __ATOMIC_RELAXED) != 0 ||
++	       __atomic_load_n(&ipi_noted, __ATOMIC_RELAXED);
+ }
+ 
+ void set_sigstack(void *sig_stack, int size)
+@@ -388,7 +420,7 @@ static void hard_handler(int sig, siginfo_t *si, void *p)
+ {
+ 	ucontext_t *uc = p;
+ 	mcontext_t *mc = &uc->uc_mcontext;
+-	int save_errno = errno;
++	int save_errno = errno, open = ipi_open;
+ 
+ 	/* one that no handler below can do anything about is only said */
+ 	if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGTRAP || sig == SIGFPE)
+@@ -397,6 +429,7 @@ static void hard_handler(int sig, siginfo_t *si, void *p)
+ 		cohost_wd_let_in(uc);
+ 	(*handlers[sig])(sig, (struct siginfo *)si, mc);
+ 
++	ipi_open = open;	/* 0130: the return restores the mask as well */
+ 	errno = save_errno;
+ }
+ 
+@@ -460,7 +493,11 @@ static inline void __block_signals(void)
+ 	if (!signals_enabled)
+ 		return;
+ 
+-	os_local_ipi_disable();
++	if (!__atomic_load_n(&um_soft_ipi, __ATOMIC_RELAXED)) {
++		ipi_open = 0;	/* first: a tick in between, just when the switch is turned on */
++		barrier();
++		os_local_ipi_disable();
++	}
+ 	barrier();
+ 	signals_enabled = 0;
+ }
+@@ -472,7 +509,13 @@ static inline void __unblock_signals(void)
+ 
+ 	signals_enabled = 1;
+ 	barrier();
+-	os_local_ipi_enable();
++	if (!ipi_open) {
++		os_local_ipi_enable();
++		barrier();
++		ipi_open = 1;	/* not before: a tick in between would believe it */
++	} else if (__builtin_expect(um_soft_ipi > 1, 0)) {
++		os_ipi_check_open();
++	}
+ }
+ 
+ /*
+@@ -527,6 +570,16 @@ void unblock_signals(void)
+ 		 */
+ 		barrier();
+ 
++		/* 0130: IPIs that found interrupts off; their handler's work, here */
++		if (__atomic_load_n(&ipi_noted, __ATOMIC_RELAXED)) {
++			__block_signals();
++			um_trace_signals_off();
++			os_ipi_run_noted();
++			um_trace_signals_on();
++			__unblock_signals();
++			continue;
++		}
++
+ 		save_pending = signals_pending;
+ 		if (save_pending == 0)
+ 			return;
+@@ -593,6 +646,8 @@ void os_signals_thread_reset(void)
+ 	signals_enabled = 0;
+ 	signals_pending = 0;
+ 	signals_active = 0;
++	ipi_open = 0;
++	ipi_noted = 0;
+ 	defer_since = 0;
+ 	defer_lent = 0;
+ }
+diff --git a/arch/um/os-Linux/smp.c b/arch/um/os-Linux/smp.c
+index 51cf09f3c..8ad38b815 100644
+--- a/arch/um/os-Linux/smp.c
++++ b/arch/um/os-Linux/smp.c
+@@ -170,7 +170,12 @@ int os_cpu_tid(int cpu)
+ /* Taking a CPU: an IPI may have gone to the thread that had it. */
+ void os_ipi_recheck(int cpu)
+ {
+-	if (__atomic_load_n(&ipi_pending[cpu], __ATOMIC_SEQ_CST))
++	if (!__atomic_load_n(&ipi_pending[cpu], __ATOMIC_SEQ_CST))
++		return;
++	/* 0130: interrupts are off here, and what turns them on looks */
++	if (__atomic_load_n(&um_soft_ipi, __ATOMIC_RELAXED) && !signals_enabled)
++		__atomic_store_n(&ipi_noted, 1, __ATOMIC_RELAXED);
++	else
+ 		ipi_signal(syscall(__NR_getpid), syscall(__NR_gettid), 0);
+ }
+ 
+@@ -231,34 +236,107 @@ void os_local_ipi_disable(void)
+ 	__local_ipi_set(0);
+ }
+ 
+-static void ipi_sig_handler(int sig, siginfo_t *si, void *uc)
++/*
++ * What is in this CPU's word: interrupts are off. One at a time: the end of
++ * each can run softirqs, with interrupts on, and one of those may wait for a
++ * lock whose holder waits for this CPU to do the next. Taken out together, that
++ * one was in no word any more and in no signal, only in this function's
++ * variable, and the two waited for each other until somebody else sent another
++ * of the kind. So the rest stays in the word, and is noted, which is what
++ * unblock_signals() looks at in that softirq.
++ */
++static void ipi_drain(void)
+ {
+-	int save_errno = errno;
++	unsigned int *word = &ipi_pending[__curr_cpu], m, bit;
+ 
++	while ((m = __atomic_load_n(word, __ATOMIC_ACQUIRE))) {
++		bit = m & -m;
++		if (__atomic_fetch_and(word, ~bit, __ATOMIC_SEQ_CST) & ~bit)
++			__atomic_store_n(&ipi_noted, 1, __ATOMIC_RELAXED);
++		uml_ipi_handler(__builtin_ctz(bit));
++	}
++}
++
++/*
++ * 0130, um_soft_ipi (signal.c): IPIs that came with interrupts off, by the
++ * CPU they came to; the times ipi_open was wrong, by um_soft_ipi=2, and where
++ * the first was.
++ */
++static unsigned long soft_noted[CONFIG_NR_CPUS], soft_bad, soft_bad_at;
++
++static void ipi_sig_handler(int sig, siginfo_t *si, void *uc)
++{
++	int save_errno = errno, open = ipi_open;
++
++	if (!signals_enabled) {
++		/*
++		 * The bits stay where they are: this thread may give the CPU
++		 * away before it turns interrupts on, and then they are the next
++		 * holder's (os_ipi_recheck()). A note without bits is harmless.
++		 */
++		__atomic_store_n(&ipi_noted, 1, __ATOMIC_RELAXED);
++		__atomic_add_fetch(&soft_noted[__curr_cpu], 1, __ATOMIC_RELAXED);
++		return;
++	}
++	ipi_open = 0;		/* this handler's mask */
+ 	/* a CPU spinning in an IPI handler still answers the watchdog */
+ 	if (cohost_wd_on)
+ 		cohost_wd_let_in(uc);
+-	signals_enabled = 0;
+-	um_trace_signals_off();
++	do {
++		signals_enabled = 0;
++		um_trace_signals_off();
+ 
+-	{
+-		unsigned int m = __atomic_exchange_n(&ipi_pending[__curr_cpu], 0,
+-						     __ATOMIC_SEQ_CST);
++		__atomic_store_n(&ipi_noted, 0, __ATOMIC_RELAXED);
++		ipi_drain();
+ 
+-		while (m) {
+-			int vector = __builtin_ctz(m);
++		um_trace_signals_on();
++		signals_enabled = 1;
++		__atomic_signal_fence(__ATOMIC_SEQ_CST);
++		/* a softirq in there let the next one in, and it found interrupts off */
++	} while (__atomic_load_n(&ipi_noted, __ATOMIC_RELAXED));
+ 
+-			m &= m - 1;
+-			uml_ipi_handler(vector);
+-		}
+-	}
++	ipi_open = open;
++	errno = save_errno;
++}
++
++/* unblock_signals(), with interrupts off again: what ipi_noted is about */
++void os_ipi_run_noted(void)
++{
++	int save_errno = errno;
++
++	__atomic_store_n(&ipi_noted, 0, __ATOMIC_RELAXED);
++	ipi_drain();
++	errno = save_errno;
++}
+ 
+-	um_trace_signals_on();
+-	signals_enabled = 1;
++/* um_soft_ipi=2: ipi_open says the IPI signal is let in. Is it? */
++void os_ipi_check_open(void)
++{
++	unsigned long none = 0;
++	sigset_t cur;
++	int save_errno = errno;
+ 
++	if (syscall(__NR_rt_sigprocmask, SIG_SETMASK, NULL, &cur, _NSIG / 8) == 0 &&
++	    sigismember(&cur, IPI_SIGNAL)) {
++		__atomic_add_fetch(&soft_bad, 1, __ATOMIC_RELAXED);
++		__atomic_compare_exchange_n(&soft_bad_at, &none,
++					    (unsigned long) __builtin_return_address(0), 0,
++					    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++		__local_ipi_set(1);
++	}
+ 	errno = save_errno;
+ }
+ 
++void os_soft_ipi_stats(unsigned long *noted, unsigned long *bad, unsigned long *bad_at)
++{
++	int i;
++
++	for (*noted = 0, i = 0; i < CONFIG_NR_CPUS; i++)
++		*noted += __atomic_load_n(&soft_noted[i], __ATOMIC_RELAXED);
++	*bad = __atomic_load_n(&soft_bad, __ATOMIC_RELAXED);
++	*bad_at = __atomic_load_n(&soft_bad_at, __ATOMIC_RELAXED);
++}
++
+ void __init os_init_smp(void)
+ {
+ 	struct sigaction action = {
+diff --git a/arch/um/os-Linux/time.c b/arch/um/os-Linux/time.c
+index 978df863a..b7e201d40 100644
+--- a/arch/um/os-Linux/time.c
++++ b/arch/um/os-Linux/time.c
+@@ -197,16 +197,22 @@ static void idle_block(void)
+ {
+ 	struct pollfd pfd = { .fd = wake_signals, .events = POLLIN };
+ 	sigset_t set, old;
++	int soft = ipi_open;
+ 
+ 	/*
+ 	 * Block SIGALRM, SIGIO and SIGCHLD while performing the
+ 	 * need_resched check. Note that, because IRQs are disabled, the
+-	 * IPI signal is already blocked.
++	 * IPI signal is already blocked -- or, with um_soft_ipi, is not
++	 * (0130): then it is blocked and let in again with these. It must be
++	 * for the sleep: the signalfd only shows what is blocked, and one that
++	 * came just before the sleep would be noted and slept through.
+ 	 */
+ 	sigemptyset(&set);
+ 	sigaddset(&set, SIGALRM);
+ 	sigaddset(&set, SIGIO);
+ 	sigaddset(&set, SIGCHLD);
++	if (soft)
++		sigaddset(&set, IPI_SIGNAL);
+ 	sigprocmask(SIG_BLOCK, &set, &old);
+ 
+ 	/*
+@@ -224,6 +230,8 @@ static void idle_block(void)
+ 		sigset_t asleep = old;
+ 
+ 		sigaddset(&asleep, SIGALRM);
++		if (soft)
++			sigaddset(&asleep, IPI_SIGNAL);
+ 		/* no ticks while it sleeps here: the watchdog must not call it stuck */
+ 		if (cohost_wd_on)
+ 			cohost_wd_idle(1);
