@@ -11,16 +11,19 @@ enum class LocRead { None, Coarse, Fine }
 data class Reading(
   val loc: LocRead = LocRead.None, val camera: Boolean = false, val sensors: Boolean = false,
   val locSince: Long = 0, val cameraSince: Long = 0, val sensorsSince: Long = 0,
+  /** 用的是哪个相机、哪几样传感器：「后置相机」「加速度计 50 次/秒」 */
+  val cameraWhat: String = "", val sensorsWhat: String = "",
 ) {
   val any: Boolean get() = loc != LocRead.None || camera || sensors
 }
 
 /** 接着上一次的往下记：一直在读的，开始时间不变；大概换成准确算重新开始 */
-internal fun Reading.next(loc: LocRead, camera: Boolean, sensors: Boolean, now: Long) = Reading(
+internal fun Reading.next(loc: LocRead, camera: Boolean, sensors: Boolean, now: Long, cameraWhat: String = "", sensorsWhat: String = "") = Reading(
   loc, camera, sensors,
   if (loc == LocRead.None) 0 else if (loc == this.loc) locSince else now,
   if (!camera) 0 else if (this.camera) cameraSince else now,
   if (!sensors) 0 else if (this.sensors) sensorsSince else now,
+  if (camera) cameraWhat else "", if (sensors) sensorsWhat else "",
 )
 
 /**
@@ -48,7 +51,8 @@ object Readings {
       DevHub.COARSE -> LocRead.Coarse
       else -> LocRead.None
     }
-    now = now.next(loc, e.cam.real(), e.dev.sensorsNow().isNotEmpty(), System.currentTimeMillis())
+    val sen = e.dev.sensorsNow()
+    now = now.next(loc, e.cam.real(), sen.isNotEmpty(), System.currentTimeMillis(), e.cam.now(), sen)
   }
 
   /** 单测、截图用 */

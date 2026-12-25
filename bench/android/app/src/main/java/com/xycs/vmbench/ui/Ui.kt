@@ -192,6 +192,7 @@ object AppState {
   fun refresh() {
     tick++
     Readings.sample()
+    PhoneStill.keep(stillKey(engine.current))
   }
 
   fun confirm(title: String, message: String?, confirm: String = "确定", danger: Boolean = false, onYes: () -> Unit) {

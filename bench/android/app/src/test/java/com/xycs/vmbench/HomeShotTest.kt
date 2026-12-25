@@ -19,6 +19,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -227,7 +229,7 @@ class HomeShotTest {
     t = page()
     draw("home-$tag-booting")
     has(t, "主力机正在开机，现在什么都没在读", "开机中", "看进度")
-    tap("关机")
+    tap("停止开机")  // 按钮叫什么，问的就是什么
     has(AppState.dialog!!.title, "停止开机？")
     draw("home-$tag-stopboot")
     AppState.dialog = null
@@ -237,6 +239,9 @@ class HomeShotTest {
     t = page()
     draw("home-$tag-stopping")
     has(t, "主力机正在关机", "正在关机…", "强制停止")
+    assertTrue("最后一张还留着", PhoneStill.of(stillKey(main)) != null)
+    PhoneStill.clear()
+    draw("home-$tag-stopping-none")
     set("shuttingDown", false)
     // 没开起来
     run(main, 6)
@@ -244,7 +249,11 @@ class HomeShotTest {
     engine.level = VmEngine.ERR
     t = page()
     draw("home-$tag-failed")
-    has(t, "上次开机失败", "看原因")
+    has(t, "没开起来", "看原因")
+    assertFalse(t, t.contains("开机失败"))
+    engine.stage = VmEngine.DONE
+    has(page(), "意外停止")
+    draw("home-$tag-crashed")
     engine.level = 0
     engine.current = null
     // 名字很长、台数多
@@ -302,9 +311,60 @@ class HomeShotTest {
 
   @Test fun rendererTooOldToTell() {
     open()
-    run(vm("主力机", 60))
+    val c = vm("主力机", 60)
+    run(c)
     VmGfx.setForTest(null, null)  // 渲染器库没起来 / 太旧
     has(page(), "暂时看不到它在读什么")
+    run(c, 3)
+    page().let { assertTrue(it, it.contains("主力机正在开机，暂时看不到它在读什么") && !it.contains("没在读")) }
+    // 进程还没起来：肯定没在读
+    set("vm", null)
+    engine.busy = true
+    has(page(), "主力机正在开机，现在什么都没在读")
+    close()
+  }
+
+  /** 静态画面：刚接上是黑的先快取几次，真黑着就认了，不一直快下去 */
+  @Test fun theStillPictureIsNotChased() {
+    fun follow(key: String, sec: Long, grab: (Boolean) -> androidx.compose.ui.graphics.ImageBitmap?): List<Boolean> {
+      val asked = ArrayList<Boolean>()
+      val on = kotlinx.coroutines.MainScope()
+      on.launch { PhoneStill.follow(key) { dark -> asked += dark; grab(dark) } }
+      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(sec))
+      on.cancel()
+      return asked
+    }
+    val pic = desktop()
+    // 一直取不到（别的窗口占着）：3 次以后 20 秒一次
+    assertEquals(listOf(false, false, true, true, true), follow("a", 50) { null })
+    // 一直是黑的：第三次就要了，还是 20 秒一次
+    assertEquals(4, follow("b", 30) { if (it) pic else null }.size)
+    assertTrue(PhoneStill.of("b") != null)
+    // 一开始就有：20 秒一次；后来黑了也照实画
+    assertEquals(listOf(false, true, true), follow("c", 50) { pic })
+  }
+
+  /** 关机、换一台、打开防截屏以后，上一次的画面不留在内存里 */
+  @Test fun theStillPictureIsDropped() {
+    open()
+    val c = vm("主力机", 60)
+    run(c)
+    val key = stillKey(c)
+    page()
+    assertTrue(PhoneStill.of(key) != null)
+    AppState.go(Route.Privacy(c.id))  // 不在首页也一样
+    c.noCapture = true
+    assertEquals("", stillKey(c))
+    AppState.refresh()
+    assertNull(PhoneStill.of(key))
+    c.noCapture = false
+    run(c)
+    AppState.refresh()
+    assertTrue(PhoneStill.of(stillKey(c)) != null)
+    val last = stillKey(c)
+    set("vm", null)
+    AppState.refresh()
+    assertNull(PhoneStill.of(last))
     close()
   }
 

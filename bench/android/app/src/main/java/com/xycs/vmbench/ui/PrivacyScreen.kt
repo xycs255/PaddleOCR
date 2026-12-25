@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -29,6 +30,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -52,7 +54,26 @@ private object Refused {
 private var picRev by mutableIntStateOf(0)
 
 /** 要读文件、问系统的 */
-private data class PermFacts(val api: Int = 0, val location: Int = DevHub.NONE, val camera: Boolean = false, val noCamera: Boolean = false, val sensors: String = "", val away: Boolean = false)
+private data class PermFacts(val api: Int = 0, val location: Int = DevHub.NONE, val camera: Boolean = false, val noCamera: Boolean = false, val sensors: String = "")
+
+/** 三项要写的，都是内存里的（这台的选项、引擎的字段）。引擎说一次话就算一次，算出来一样就不重画 */
+internal data class PermNow(
+  val location: String, val lat: Double, val lng: Double, val locProblem: DevHub.Trouble?, val away: Boolean,
+  val camera: String, val camStale: String?, val camDead: Boolean, val camProblem: String?,
+  val sensors: String, val senStale: String?, val senDead: Boolean,
+)
+
+internal fun permNow(c: VmConfig): PermNow {
+  val e = engine
+  val on = e.isRunning(c)
+  val up = on && e.booted()
+  return PermNow(
+    c.location, c.lat, c.lng, if (on) e.dev.locationProblem() else null, !store.prefs().getBoolean("fgService", true),
+    c.camera, if (!e.cameraStale(c)) null else if (c.camera == CamHub.OFF) "现在虚拟机里拍到的是黑的，重启后就没有相机了" else restart("vm.camera"),
+    up && c.camera != CamHub.OFF && e.cam.lens != 0 && !e.cam.ready, if (on) e.cam.problem() else null,
+    c.sensors, if (e.sensorsStale(c)) restart("vm.sensors") else null, up && c.sensors == DevHub.REAL && e.dev.mask != 0 && !e.dev.sensorsReady,
+  )
+}
 
 @Composable
 fun PrivacyScreen(c: VmConfig) {
@@ -93,21 +114,17 @@ private fun NowBars(c: VmConfig) {
 
 @Composable
 private fun AskParts(c: VmConfig, back: Int) {
-  AppState.tick
   val e = engine
-  val f = rememberOff(PermFacts(), c.id, back, AppState.tick) {
-    PermFacts(
-      store.gsiOf(c)?.api() ?: 0, PhoneDevices.allowed(store.ctx), PhoneCamera.allowed(store.ctx), e.cam.none(c), e.dev.available().joinToString("、"),
-      !store.prefs().getBoolean("fgService", true),
-    )
+  val n by remember(c.id) { derivedStateOf { AppState.tick; permNow(c) } }
+  // 问系统的：进来、从手机设置和权限框回来、改了选项时才问，不跟着引擎
+  val f = rememberOff(PermFacts(), c.id, back, n.location, n.camera, n.sensors) {
+    PermFacts(store.gsiOf(c)?.api() ?: 0, PhoneDevices.allowed(store.ctx), PhoneCamera.allowed(store.ctx), e.cam.none(c), e.dev.available().joinToString("、"))
   }
-  // 三项都直接问引擎和配置，c 还是同一个对象：不包 LiveTick 的话会被跳过，停在旧样子
-  LiveTick {
-    Column(Modifier.padding(top = 6.dp)) {
-      LocationPart(c, f)
-      CameraPart(c, f)
-      SensorPart(c, f)
-    }
+  // c 还是同一个对象，光传它会被跳过、停在旧样子：要写的都从 n 里拿
+  Column(Modifier.padding(top = 6.dp)) {
+    LocationPart(c, n, f)
+    CameraPart(c, n, f)
+    SensorPart(c, n, f)
   }
 }
 
@@ -116,7 +133,7 @@ private fun AskParts(c: VmConfig, back: Int) {
 private fun PermPart(icon: ImageVector, title: String, options: List<Option>, selected: Int, onSelect: (Int) -> Unit, side: (@Composable () -> Unit)?, notes: @Composable () -> Unit) {
   val below = bigText()
   SectionTitle(title, icon = icon, top = 18.dp, trailing = if (below) null else side)
-  if (below && side != null) Row(Modifier.padding(start = Dim.Edge + 38.dp, end = Dim.Edge)) { side() }
+  if (below && side != null) Row(Modifier.padding(start = Dim.Edge + 38.dp, end = Dim.Edge), verticalAlignment = Alignment.CenterVertically) { side() }
   OptionGroup(options, selected, onSelect, Modifier.padding(horizontal = Dim.Edge).padding(top = 10.dp), label = title)
   notes()
 }
@@ -128,7 +145,7 @@ internal fun SideLink(text: String, onClick: () -> Unit, enabled: Boolean = true
   Box(
     Modifier.layout { m, k ->
       val b = m.measure(k.copy(minWidth = 0, minHeight = 0))
-      val h = minOf(b.height, 24.dp.roundToPx())
+      val h = minOf(b.height, 24.sp.roundToPx())  // 跟着字号长，不然字大时和旁边的对不齐
       val w = b.width - 12.dp.roundToPx()
       layout(w, h) { b.place(w - b.width, (h - b.height) / 2) }
     }.heightIn(min = Dim.Touch).widthIn(min = Dim.Touch).tap(onClick, enabled, Role.Button).padding(start = 12.dp),
@@ -157,26 +174,25 @@ private const val TOO_OLD = "安卓 13 及以前的系统还不支持"
 private val toSettings = "去系统设置打开" to { AppState.host.openAppInfo() }
 
 @Composable
-private fun LocationPart(c: VmConfig, f: PermFacts) {
-  val e = engine
+private fun LocationPart(c: VmConfig, n: PermNow, f: PermFacts) {
   val ok = DevHub.canLocate(f.api)
-  val problem = if (e.isRunning(c) && ok) e.dev.locationProblem() else null
+  val problem = if (ok) n.locProblem else null
   val refused = Refused.location && f.location == DevHub.NONE
   val coarse = Refused.exact && f.location != DevHub.FINE
   // 没有前台服务，手机不让后台的 App 用定位
-  val away = if (f.away) "。切到别的 App 时会停（设置里的「留在后台」关着）" else ""
+  val away = if (n.away) "。切到别的 App 时会停（设置里的「留在后台」关着）" else ""
   PermPart(
     Ic.Location, "定位",
     listOf(
       Option("关闭", "拿不到"), Option("指定位置", "你选的地方", ok), Option("大概", "知道哪一片", ok),
-      if (coarse && c.location != DevHub.REAL) Option("真实", "系统没给", false) else Option("真实", "准确位置", ok),
+      if (coarse && n.location != DevHub.REAL) Option("真实", "系统没给", false) else Option("真实", "准确位置", ok),
     ),
-    if (ok) LOC.indexOf(c.location) else 0, { chooseLocation(c, LOC[it]) },
+    if (ok) LOC.indexOf(n.location) else 0, { chooseLocation(c, LOC[it]) },
     when {
       !ok -> null
       refused || coarse -> ({ SideLink(toSettings.first, toSettings.second) })
-      c.location == DevHub.FIXED -> ({
-        Txt(coord(c), Ty.Value, LocalPal.current.grey, Modifier.padding(end = 14.dp), maxLines = 1)
+      n.location == DevHub.FIXED -> ({
+        Txt(coord(n.lat, n.lng), Ty.Value, LocalPal.current.grey, Modifier.padding(end = 14.dp), maxLines = 1)
         SideLink("换地方", { askPoint(c) })
       })
       else -> null
@@ -184,30 +200,26 @@ private fun LocationPart(c: VmConfig, f: PermFacts) {
   ) {
     when {
       !ok -> PermNote(TOO_OLD)
-      c.location == DevHub.FUZZY -> PermNote("只说在哪一片（约 3 公里见方），不给准确位置；有时会离得很近$away")
-      c.location == DevHub.REAL -> PermNote("手机在哪，虚拟机就在哪$away")
+      n.location == DevHub.FUZZY -> PermNote("只说在哪一片（约 3 公里见方），不给准确位置；有时会离得很近$away")
+      n.location == DevHub.REAL -> PermNote("手机在哪，虚拟机就在哪$away")
     }
     if (problem != null) PermNote("${problem.say}，虚拟机收不到位置", true, wayOut(problem)?.let { "去设置" to it })
   }
 }
 
 @Composable
-private fun CameraPart(c: VmConfig, f: PermFacts) {
-  val e = engine
-  val here = e.isRunning(c)
+private fun CameraPart(c: VmConfig, n: PermNow, f: PermFacts) {
   val ok = CamHub.works(f.api)
-  val off = c.camera == CamHub.OFF
-  val dead = here && e.booted() && !off && e.cam.lens != 0 && !e.cam.ready
-  val problem = if (here && ok) e.cam.problem() else null
-  val pic = rememberOff<ImageBitmap?>(null, c.id, c.camera, picRev) { if (c.camera == CamHub.PICTURE) thumb(c) else null }
+  val problem = if (ok) n.camProblem else null
+  val pic = rememberOff<ImageBitmap?>(null, c.id, n.camera, picRev) { if (c.camera == CamHub.PICTURE) thumb(c) else null }
   PermPart(
     Ic.Camera, "相机",
     listOf(Option("关闭", "拿不到"), Option("图片代替", "你选的图片", ok), if (f.noCamera) Option("真实", "手机没有相机", false) else Option("真实", "镜头画面", ok)),
-    if (ok) CAM.indexOf(c.camera) else 0, { chooseCamera(c, CAM[it]) },
+    if (ok) CAM.indexOf(n.camera) else 0, { chooseCamera(c, CAM[it]) },
     when {
       !ok -> null
       Refused.camera && !f.camera -> ({ SideLink(toSettings.first, toSettings.second) })
-      c.camera == CamHub.PICTURE -> ({
+      n.camera == CamHub.PICTURE -> ({
         if (pic != null) Image(pic, "现在用的图片", Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)), contentScale = ContentScale.Crop)
         else Txt("测试画面", Ty.Value, LocalPal.current.grey)
         Spacer(Modifier.width(10.dp))
@@ -219,25 +231,23 @@ private fun CameraPart(c: VmConfig, f: PermFacts) {
     when {
       !ok -> PermNote(TOO_OLD)
       f.noCamera -> PermNote("你的手机没有相机，可以改用图片代替", true)
-      e.cameraStale(c) -> PermNote(if (off) "现在虚拟机里拍到的是黑的，重启后就没有相机了" else restart("vm.camera"), true)
-      dead -> PermNote("这个系统里没接上，虚拟机用不了相机", true)
-      c.camera == CamHub.REAL -> PermNote("手机的前后相机。切到别的 App 时先停")
+      n.camStale != null -> PermNote(n.camStale, true)
+      n.camDead -> PermNote("这个系统里没接上，虚拟机用不了相机", true)
+      n.camera == CamHub.REAL -> PermNote("手机的前后相机。切到别的 App 时先停")
     }
     if (problem != null) PermNote("$problem，虚拟机里是黑的画面", true, if (f.camera) null else "去设置" to { AppState.host.openAppInfo() })
   }
 }
 
 @Composable
-private fun SensorPart(c: VmConfig, f: PermFacts) {
-  val e = engine
-  val on = c.sensors == DevHub.REAL
-  val dead = on && e.isRunning(c) && e.booted() && e.dev.mask != 0 && !e.dev.sensorsReady
+private fun SensorPart(c: VmConfig, n: PermNow, f: PermFacts) {
+  val on = n.sensors == DevHub.REAL
   PermPart(
     Ic.Sensors, "传感器", listOf(Option("关闭", "拿不到，不能自动转屏"), Option("真实", "知道转动和晃动")), if (on) 1 else 0, { turnSensors(c, it == 1) }, null,
   ) {
     when {
-      e.sensorsStale(c) -> PermNote(restart("vm.sensors"), true)
-      dead -> PermNote("这个系统里没接上，虚拟机收不到数据", true)
+      n.senStale != null -> PermNote(n.senStale, true)
+      n.senDead -> PermNote("这个系统里没接上，虚拟机收不到数据", true)
       on -> PermNote(f.sensors.ifEmpty { "这部手机没有能用的传感器" } + "。切到别的 App 时先停")
     }
   }
@@ -245,9 +255,7 @@ private fun SensorPart(c: VmConfig, f: PermFacts) {
 
 @Composable
 private fun MoreRows(c: VmConfig) {
-  AppState.tick
-  val clip = c.clipSync
-  val hide = c.noCapture
+  val (clip, hide) = remember(c.id) { derivedStateOf { AppState.tick; c.clipSync to c.noCapture } }.value
   ListGroup(Modifier.padding(top = 20.dp)) {
     ToggleRow("剪贴板", null, clip, { engine.setClipSync(c, it) }, leading = Ic.Clipboard, on = "共享", off = "不共享")
     ToggleRow("防截屏和录屏", null, hide, { engine.setNoCapture(c, it) }, leading = Ic.NoCapture)
@@ -275,7 +283,7 @@ internal fun turnSensors(c: VmConfig, on: Boolean) {
   )
 }
 
-private fun coord(c: VmConfig) = String.format(java.util.Locale.ROOT, "%.5f, %.5f", c.lat, c.lng)
+private fun coord(lat: Double, lng: Double) = String.format(java.util.Locale.ROOT, "%.5f, %.5f", lat, lng)
 
 /** 小图：选的那张缩到 100 像素左右；没选过是 null（用的是测试画面） */
 private fun thumb(c: VmConfig): ImageBitmap? {
@@ -350,7 +358,7 @@ private fun askPhone(c: VmConfig, how: String) {
   }
 }
 
-private fun askPoint(c: VmConfig, was: String = if (c.lat == 0.0 && c.lng == 0.0) "" else coord(c), wrong: Boolean = false) {
+private fun askPoint(c: VmConfig, was: String = if (c.lat == 0.0 && c.lng == 0.0) "" else coord(c.lat, c.lng), wrong: Boolean = false) {
   AppState.ask(
     "指定位置", was, "39.90872, 116.39748",
     (if (wrong) "没看懂。" else "") + "先写纬度，再写经度，中间用逗号隔开，和卫星定位的坐标一样。国内地图 App 里查到的坐标会差几百米。",

@@ -226,6 +226,13 @@ class LibraryShotTest {
   private fun has(t: String, vararg w: String) = w.forEach { assertTrue("少了「$it」：\n$t", t.contains(it)) }
   private fun not(t: String, vararg w: String) = w.forEach { assertFalse("不该有「$it」：\n$t", t.contains(it)) }
 
+  /** 停在出错上：那一步画红的警告，而且和名字在一条线上（字号多大都是） */
+  private fun stoppedAt(step: String) {
+    val all = nodes()
+    val mark = all.single { words(it) == "停在这一步" }.boundsInRoot.center.y
+    assertEquals(all.single { words(it) == step }.boundsInRoot.center.y, mark, 1.5f)
+  }
+
   /** 每一页、每一种样子都画一张。big = 字放大一半，画长一点看整页 */
   private fun shots(tag: String, big: Boolean = false) {
     val h = if (big) 1700 else 844
@@ -249,6 +256,7 @@ class LibraryShotTest {
     engine.downloading = false
     engine.dlError = "校验不对，下载的文件坏了"
     draw("$tag-creating-failed", h)
+    stoppedAt("下载系统")
     AppState.reset(Route.Library)
     draw("$tag-library-empty", h)
     engine.dlDone = 0
@@ -270,6 +278,11 @@ class LibraryShotTest {
     AppState.reset(Route.Library, Route.DownloadSystem)
     fake(a16, true, 362L shl 20)
     draw("$tag-catalog", if (big) 3600 else 2700)
+    // 12L 的圆不比别的大：名字都从一条线开始
+    nodes().filter { words(it).startsWith("Android 1") }.drop(2).let { l ->  // 最前面两个是正在下载的卡片：名字和进度条
+      assertTrue(l.any { words(it).startsWith("Android 12L") })
+      assertEquals(l.joinToString("\n") { "${it.boundsInRoot} ${words(it)}" }, 1, l.map { it.boundsInRoot.left }.distinct().size)
+    }
     AppState.reset(Route.Library, Route.DownloadSystem, Route.SystemInfo(a16.id))
     draw("$tag-info-running", if (big) 2400 else 1300)
     fake(null, false)
@@ -312,6 +325,7 @@ class LibraryShotTest {
     engine.level = VmEngine.ERR
     engine.status = "开机失败：内核停了（退出码 1）"
     draw("$tag-creating-bootfail", h)
+    stoppedAt("第一次开机")
     engine.level = 0
     Setup.clearPending()
     // 导入

@@ -73,7 +73,7 @@ fun lastFailStage(c: VmConfig): Int? {
   return failedHistory(c).firstOrNull()?.stage?.coerceIn(0, VmEngine.STAGES.size - 1)
 }
 
-/** 「开机失败」还是「意外停止」（开完机以后才停的） */
+/** 「没开起来」还是「意外停止」（开完机以后才停的） */
 fun lastFailWord(c: VmConfig): String = failWord(lastFailStage(c))
 
 /** 引擎报的原因，去掉前面的「开机失败：」「意外停止：」 */

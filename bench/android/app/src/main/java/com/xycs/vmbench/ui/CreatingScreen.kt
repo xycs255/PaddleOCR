@@ -261,10 +261,11 @@ private fun CreateSteps(f: CreateFacts) {
   val on = c != null && e.isRunning(c)
   val booted = on && e.booted()
   val six = bootStep6(e.stage)
+  val now = if (sayNow(f, step, c).bad) StepState.Failed else StepState.Current  // 停在出错上的那一步不能还像在做
   Column(Modifier.padding(horizontal = Dim.Edge).padding(top = 24.dp)) {
     // 自带底层的系统不用下 Android 14 原版
     StepItem(
-      if (step > 0) StepState.Done else StepState.Current, 1, "下载系统",
+      if (step > 0) StepState.Done else now, 1, "下载系统",
       when {
         step > 0 -> if (f.image) "已经有了" else "不用下"
         e.dlTotal > 0 -> "${e.dlDone * 100 / e.dlTotal}%"
@@ -272,7 +273,7 @@ private fun CreateSteps(f: CreateFacts) {
       },
     )
     StepItem(
-      if (step < 1) StepState.Pending else if (step == 1) StepState.Current else StepState.Done, 2, if (clone) "复制虚拟手机" else "创建虚拟手机",
+      if (step < 1) StepState.Pending else if (step == 1) now else StepState.Done, 2, if (clone) "复制虚拟手机" else "创建虚拟手机",
       when {
         step < 1 -> null
         step > 1 -> if (f.used > 0) "占 ${VmStore.sizeText(f.used)}" else null
@@ -282,7 +283,7 @@ private fun CreateSteps(f: CreateFacts) {
       },
     )
     StepItem(
-      if (step < 2) StepState.Pending else if (booted) StepState.Done else StepState.Current, 3, "第一次开机",
+      if (step < 2) StepState.Pending else if (booted) StepState.Done else now, 3, "第一次开机",
       if (on && !booted) "第 ${six + 1} 步，共 6 步" else null, if (on && !booted) BOOT_STEPS[six.coerceAtMost(5)] else null, last = true,
     )
   }

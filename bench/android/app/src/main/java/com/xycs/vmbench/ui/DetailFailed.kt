@@ -24,8 +24,8 @@ private data class FailFacts(
   val hist: List<FailInfo>, val stage: Int?, val reason: String?, val way: String?, val change: Boolean, val first: String?, val causes: List<FailedCause>, val snaps: Int,
 )
 
-/** 开完机以后才停的叫「意外停止」，没开完的叫「开机失败」 */
-internal fun failWord(stage: Int?): String = if (stage != null && stage >= VmEngine.DONE) "意外停止" else "开机失败"
+/** 状态字：开完机以后才停的叫「意外停止」，没开完的叫「没开起来」 */
+internal fun failWord(stage: Int?): String = if (stage != null && stage >= VmEngine.DONE) "意外停止" else "没开起来"
 
 /** 大字的第二行：把引擎说的原因缩成几个字；认不出来的不猜 */
 internal fun failSay(reason: String?): String = when {
@@ -105,7 +105,7 @@ private fun FailedTop(c: VmConfig, f: FailFacts?, fact: State<VmFact>) {
     PhoneThumb(c, w, VmPhase.Failed, allowLive = false, desc = "$name${if (done) "意外停止了" else "没开起来"}，没有画面", onClick = null)
   }) { m ->
     Column(m, verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically)) {
-      StatusPill(PillKind2.Failed, if (done) "意外停止" else "没开起来")
+      StatusPill(PillKind2.Failed, failWord(f?.stage))
       Txt(name, Ty.PhoneName, modifier = Modifier.semantics { heading() }, maxLines = 3)
       if (fact.value.system.isNotEmpty()) Txt(fact.value.system, Ty.Value, p.grey)
       Txt((if (c.lastRun > 0) relTime(c.lastRun) + " 开的，" else "") + mode, Ty.Value, p.grey)

@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
@@ -36,7 +37,7 @@ fun RootScreen(c: VmConfig) {
   var fam by remember { mutableIntStateOf(if (c.root == VmConfig.ROOT_NOVA) 1 else 0) }
   // 这些变了就重新读 init_boot（修补 / 还原做完、开机、关机）：只在值变了才让读它的地方重画
   val busyKey by remember(c.id) {
-    derivedStateOf { AppState.tick; "${engine.job}|${engine.ksuBusy}|${engine.isRunning(c)}|${engine.booted()}" }
+    derivedStateOf { AppState.tick; ksuKey(c) }
   }
   // 读 init_boot（要解开 ramdisk）放后台，不卡界面
   val facts by produceState(RootFacts(false, null, emptyList()), c.id, busyKey) {
@@ -86,7 +87,7 @@ private fun RootStatus(c: VmConfig, f: RootFacts) {
   val kernel = kernelShort() ?: "—"
   Column {
     Row(Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(Dim.IconGap)) {
-      AppIcon(if (good) Ic.ShieldCheck else Ic.Key, null, if (good) p.green else p.ink, 28.dp, Modifier.padding(top = 4.dp))
+      AppIcon(if (good) Ic.ShieldCheck else Ic.Key, null, if (good) p.green else p.ink, 28.dp, Modifier.height(lineHeight(Ty.PhoneName, 28.dp)))
       Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Txt(word, Ty.PhoneName, if (good) p.green else p.ink, Modifier.semantics { heading(); liveRegion = LiveRegionMode.Polite })
         Txt(sub, Ty.Body, p.grey)

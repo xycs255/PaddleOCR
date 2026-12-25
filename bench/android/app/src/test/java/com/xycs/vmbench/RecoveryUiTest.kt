@@ -88,7 +88,7 @@ class RecoveryUiTest {
     assertTrue(t, t.contains("开机中"))
     tap("停止开机")
     page(Route.Home)
-    tap("关机")
+    tap("停止开机")
     e.status = "开机失败：虚拟机的内核停了。这就再开一次：原样再开"
     val k = Class.forName("com.xycs.vmbench.VmEngine\$Retry").declaredConstructors[0].apply { isAccessible = true }
     set("retry", k.newInstance(c, null, 0, false, "", false, null))

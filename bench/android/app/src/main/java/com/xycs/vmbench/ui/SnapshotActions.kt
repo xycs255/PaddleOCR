@@ -31,7 +31,7 @@ internal fun jobFailed(title: String): VmEngine.Failed = VmEngine.Failed { why -
 
 internal fun rootShort(root: String): String = VmStore.rootName(root).replace("官方 ", "")
 
-/** 上次怎么关的，要不要提醒（拍快照、导出前说一声） */
+/** 上次怎么关的，要不要提醒（拍快照、导出前说一声）。开着的只有 2 要说：1 是开着时本来就有的，关好就没了 */
 private fun fsNote(fs: Int): String = when (fs) {
   1 -> "\n\n上次没有正常关机，存下来的等于拔电源那一刻的样子；下次开机时系统会自己整理好。"
   2 -> "\n\n注意：这台的数据盘记录着有错误，存下来的也一样带着错误。"
@@ -87,7 +87,7 @@ fun takeSnapshot(c: VmConfig) {
   val def = fmtDateTime(System.currentTimeMillis())
   AppState.ask(
     if (on) "关机并拍快照" else "拍快照", def, "快照的名字",
-    (if (on) OFF_NOTE + "\n" else "") + "存下这台现在的样子：装好的应用、文件和 Root。约占 ${VmStore.sizeText(need)}，要一点时间，中途可以取消。" + if (on) "" else fsNote(fs),
+    (if (on) OFF_NOTE + "\n" else "") + "存下这台现在的样子：装好的应用、文件和 Root。约占 ${VmStore.sizeText(need)}，要一点时间，中途可以取消。" + if (on && fs != 2) "" else fsNote(fs),
     if (on) "关机并拍" else "拍",
   ) { s ->
     val name = s.trim().take(24).ifBlank { def }

@@ -230,6 +230,7 @@ enum class PillKind { Primary, Secondary, Danger, Quit, Outline }
 
 /**
  * 按钮。height 默认按种类：主按钮、危险按钮 56，灰按钮 48，描边 44；对话框里的写 48.dp。字多了会换行，按钮跟着长高。
+ * pad = 左右留的空：描边按钮 18，一行里挤着好几样东西时才写 14.dp。
  * busy 不为空 = 正在做：字换成它（「正在关机…」），不能再点。不能点的原因写在旁边，不写在按钮里。
  */
 @Composable
@@ -247,6 +248,7 @@ fun PillButton(
   },
   busy: String? = null,
   desc: String? = null,
+  pad: Dp = if (kind == PillKind.Outline) 18.dp else 14.dp,
 ) {
   val p = LocalPal.current
   val on = enabled && busy == null
@@ -271,7 +273,7 @@ fun PillButton(
         PillKind.Outline -> Modifier.border(1.dp, if (on) p.edge else p.line, shape)
         else -> Modifier
       })
-      .padding(horizontal = 14.dp, vertical = 8.dp),
+      .padding(horizontal = pad, vertical = 8.dp),
     horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
   ) {
     if (icon != null && busy == null) {
@@ -319,7 +321,7 @@ fun ChipButton(
   val shape = RoundedCornerShape(Dim.ButtonSmall / 2)
   Row(
     modifier.heightIn(min = Dim.ButtonSmall).tap(onClick, enabled, Role.Button, ring = Dim.ButtonSmall / 2).clip(shape)
-      .border(1.dp, if (!enabled) p.line else if (red) p.red else p.edge, shape).padding(horizontal = 14.dp, vertical = 8.dp),
+      .border(1.dp, if (!enabled) p.line else if (red) p.red else p.edge, shape).padding(horizontal = 18.dp, vertical = 8.dp),
     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center,
   ) {
     if (icon != null) {

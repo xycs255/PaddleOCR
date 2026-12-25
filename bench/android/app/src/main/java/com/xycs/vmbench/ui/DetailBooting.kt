@@ -121,7 +121,7 @@ private fun BootSteps(h: BootHead) {
       val st = if (h.stopping && i == h.step) StepState.Pending else if (i < h.step) StepState.Done else if (i == h.step) StepState.Current else StepState.Pending
       val used = if (st != StepState.Done || i == 0) null else (e.stageAt[FROM[i + 1]] - e.stageAt[FROM[i]]).takeIf { it > 0 }?.let { String.format(Locale.ROOT, "%.1f 秒", it) }
       // 读屏：整行合成一句，分得清做完、正在做、没到
-      val word = when (st) { StepState.Done -> "做完了"; StepState.Current -> "正在做"; StepState.Pending -> "还没到" }
+      val word = when (st) { StepState.Done -> "做完了"; StepState.Current -> "正在做"; StepState.Pending -> "还没到"; StepState.Failed -> "停在这一步" }
       Box(Modifier.semantics(mergeDescendants = true) { contentDescription = "第 ${i + 1} 步，$title，$word" }) {
         StepItem(st, i + 1, title, if (st == StepState.Current) "正在做" else used, first = i == 0, last = i == BOOT_STEPS.lastIndex)
       }

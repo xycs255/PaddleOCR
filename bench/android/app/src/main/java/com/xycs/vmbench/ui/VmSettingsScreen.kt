@@ -72,7 +72,8 @@ private fun BasicRows(c: VmConfig, running: Boolean, rev: MutableIntState) {
 private fun InsideRows(c: VmConfig, running: Boolean) {
   AppState.tick
   val live = running && engine.booted()
-  val st = rememberOff("", c.id, AppState.tick) { ksuState(c) }  // 没开着时要解开 init_boot
+  val key by remember(c.id) { derivedStateOf { AppState.tick; ksuKey(c) } }
+  val st = rememberOff("", c.id, key) { ksuState(c) }
   val run = rememberOff("", c.id, AppState.tick) { engineSub(c) }
   val errs = errorBadge(c)
   Column {

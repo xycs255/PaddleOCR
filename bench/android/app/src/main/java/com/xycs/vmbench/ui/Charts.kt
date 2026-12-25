@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -116,16 +115,16 @@ fun SegmentBar(
 
 // ---------------- 步骤 ----------------
 
-enum class StepState { Done, Current, Pending }
+enum class StepState { Done, Current, Pending, Failed }
 
-/** 步骤圆点：完成 = 绿底对勾，进行中 = 紫底数字，还没到 = 灰环 + 数字 */
+/** 步骤圆点：完成 = 绿的对勾，进行中 = 紫底数字，还没到 = 灰环 + 数字，停在这一步 = 红的警告 */
 @Composable
 fun StepNode(state: StepState, number: Int, size: Dp = 22.dp) {
   val p = LocalPal.current
   Box(
     Modifier.size(size).clip(CircleShape).then(
       when (state) {
-        StepState.Done -> Modifier
+        StepState.Done, StepState.Failed -> Modifier
         StepState.Current -> Modifier.background(p.violet)
         StepState.Pending -> Modifier.border(1.5.dp, p.edge, CircleShape)
       },
@@ -133,6 +132,7 @@ fun StepNode(state: StepState, number: Int, size: Dp = 22.dp) {
     contentAlignment = Alignment.Center,
   ) {
     if (state == StepState.Done) AppIcon(Ic.Check, null, p.green, size)
+    else if (state == StepState.Failed) AppIcon(Ic.Warn, "停在这一步", p.red, size)
     else Txt(number.toString(), Ts(12, 16, FontWeight.SemiBold), if (state == StepState.Current) p.onViolet else p.grey, maxLines = 1)
   }
 }
@@ -154,14 +154,15 @@ fun StepItem(
   content: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
   val p = LocalPal.current
+  val here = state == StepState.Current || state == StepState.Failed
   Row(Modifier.padding(bottom = if (last) 0.dp else 24.dp)) {
-    Box(Modifier.width(Dim.IconRow).heightIn(min = 24.dp), contentAlignment = Alignment.Center) { StepNode(state, number) }
+    Box(Modifier.width(Dim.IconRow).height(lineHeight(Ty.Row)), contentAlignment = Alignment.Center) { StepNode(state, number) }
     Column(Modifier.weight(1f).padding(start = Dim.IconGap)) {
       Row(verticalAlignment = Alignment.CenterVertically) {
-        Txt(title, if (state == StepState.Current) Ts(16, 24, FontWeight.Bold) else Ty.Row, if (state == StepState.Pending) p.grey else p.ink, Modifier.weight(1f))
+        Txt(title, if (here) Ts(16, 24, FontWeight.Bold) else Ty.Row, if (state == StepState.Pending) p.grey else p.ink, Modifier.weight(1f))
         if (trailing != null) {
           Spacer(Modifier.width(8.dp))
-          Txt(trailing, if (state == StepState.Current) Ty.Link else Ty.Value, if (state == StepState.Current) p.violetText else p.grey, align = TextAlign.End)
+          Txt(trailing, if (here) Ty.Link else Ty.Value, if (state == StepState.Failed) p.red else if (here) p.violetText else p.grey, align = TextAlign.End)
         }
       }
       if (detail != null) Txt(detail, Ty.Small, p.grey)

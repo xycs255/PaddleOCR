@@ -35,7 +35,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 // v147 样稿第 5 节里新的组件：选项组、正在读取条、后果说明、工具按钮、权限项、另一台的卡片。
 // 手机图在 PhonePicture.kt；按钮、列表行、状态字在 Components.kt；开关、对话框在 Controls.kt；标题栏、底部导航在 Shell.kt。
@@ -43,6 +45,11 @@ import androidx.compose.ui.unit.dp
 /** 字很大（系统里把字调大了）：并排放不下的改成上下放 */
 @Composable
 internal fun bigText(): Boolean = LocalDensity.current.fontScale > 1.25f
+
+/** 一行字现在有多高（跟着系统字号变）。图标要和第一行字对齐时，放在这么高的一格里居中；至少 min，免得字小时图标被压扁。
+ * 按字号算：安卓 14 起大字号不是等比放大的，Compose 保的是行高和字号的比例，直接换算行高会偏小 */
+@Composable
+internal fun lineHeight(ts: Ts, min: Dp = Dim.IconRow): Dp = (with(LocalDensity.current) { ts.size.sp.toDp() } * ts.line / ts.size).coerceAtLeast(min)
 
 /** 选项组里的一项：名字 + 一句说明。enabled = false 点不动（说明里写原因，比如「系统没给」） */
 class Option(val name: String, val sub: String? = null, val enabled: Boolean = true)
@@ -171,7 +178,7 @@ fun ReadingBar(title: String, sub: String?, icon: ImageVector = Ic.Eye, action: 
 
 /**
  * 现在真的在读手机的什么：定位、相机、传感器一样一条，点右边马上关掉那一样。没在读就什么都不画。
- * 权限页和画面工具共用；只读 Readings.now（引擎推来的状态），不用读 tick。副标题写在用的那几样和开始的时间
+ * 权限页和画面工具共用；要写的都在 Readings.now 里（引擎推来的状态），不要在这里另外问引擎：那些不是 Compose 的状态，变了不会重画。副标题写在用的那几样和开始的时间
  */
 @Composable
 fun ReadingBars(c: VmConfig, modifier: Modifier = Modifier) {
@@ -183,8 +190,8 @@ fun ReadingBars(c: VmConfig, modifier: Modifier = Modifier) {
       if (r.loc == LocRead.Fine) "正在读取你的准确位置" else "正在读取你的大概位置", sub("", r.locSince), Ic.Location,
       "关掉定位" to { engine.setLocation(c, DevHub.OFF, c.lat, c.lng) },
     )
-    if (r.camera) ReadingBar("正在读取你的镜头", sub(engine.cam.now(), r.cameraSince), Ic.Camera, "关掉相机" to { engine.setCamera(c, CamHub.OFF) })
-    if (r.sensors) ReadingBar("正在读取你的晃动", sub(engine.dev.sensorsNow(), r.sensorsSince), Ic.Sensors, "关掉传感器" to { engine.setSensors(c, false) })
+    if (r.camera) ReadingBar("正在读取你的镜头", sub(r.cameraWhat, r.cameraSince), Ic.Camera, "关掉相机" to { engine.setCamera(c, CamHub.OFF) })
+    if (r.sensors) ReadingBar("正在读取你的晃动", sub(r.sensorsWhat, r.sensorsSince), Ic.Sensors, "关掉传感器" to { engine.setSensors(c, false) })
   }
 }
 
@@ -204,7 +211,7 @@ fun Consequence(title: String, text: String?, danger: Boolean = false, icon: Ima
   val p = LocalPal.current
   val c = if (danger) p.red else p.ink
   Row(modifier.fillMaxWidth()) {
-    AppIcon(icon, null, c, Dim.IconRow, Modifier.padding(top = 1.dp))
+    AppIcon(icon, null, c, Dim.IconRow, Modifier.height(lineHeight(Ty.Note)))
     Spacer(Modifier.width(Dim.IconGap))
     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
       Txt(title, Ty.Note, c)

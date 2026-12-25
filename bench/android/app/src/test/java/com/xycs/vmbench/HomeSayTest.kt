@@ -43,6 +43,9 @@ class HomeSayTest {
 
   @Test fun neverSaysNotReadingWhenItCannotTell() {
     for (open in listOf(true, false)) assertEquals("暂时看不到/它在读什么", say(1, SayRun.On, open = open, known = false))
+    // 正在开机、关机也一样：问不到就不说没在读
+    assertEquals("主力机正在开机，/暂时看不到它在读什么", say(1, SayRun.Booting, known = false))
+    assertEquals("主力机正在关机，/暂时看不到它在读什么", say(1, SayRun.Stopping, known = false))
     // 关着的一定没在读，不用问
     assertEquals("主力机关着，/什么都没在读", say(1, SayRun.Off, known = false))
   }
@@ -79,6 +82,15 @@ class HomeSayTest {
     assertEquals(Reading(), c)
     assertFalse(c.any)
     assertEquals(500, c.next(LocRead.Coarse, false, false, 500).locSince)
+  }
+
+  /** 换了相机、多开了一样传感器：一直在读，开始时间不变，可是写的内容变了，读取条要跟着变 */
+  @Test fun whatItReadsIsPartOfTheReading() {
+    val a = Reading().next(LocRead.None, true, true, 100, "后置相机", "加速度计 50 次/秒")
+    val b = a.next(LocRead.None, true, true, 200, "前置相机", "加速度计 50 次/秒、陀螺仪 50 次/秒")
+    assertFalse(a == b)
+    assertEquals(listOf("前置相机", "加速度计 50 次/秒、陀螺仪 50 次/秒", 100L, 100L), listOf(b.cameraWhat, b.sensorsWhat, b.cameraSince, b.sensorsSince))
+    assertEquals("没在用手机的相机就不写", Reading(), b.next(LocRead.None, false, false, 300, "图片代替相机", ""))
   }
 
   @Test fun sixSteps() {

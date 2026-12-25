@@ -130,6 +130,28 @@ class SnapshotUiTest {
     assertEquals(1, SnapshotStore.list(c).size)
   }
 
+  /** 数据盘记着有错误：开着、关着都要先说；「没正常关机」只在关着时说 */
+  @Test fun aDamagedDiskIsSaidEvenWhileRunning() {
+    val st = open()
+    val c = StoreFixture.vm(st, "主力机", 1)
+    fun asked(): String {
+      takeSnapshot(c)
+      return AppState.dialog!!.message!!.also { AppState.dialog = null }
+    }
+    fun state(at: Long, b: Int) = java.io.RandomAccessFile(c.userdata(), "rw").use { it.seek(1024 + at); it.write(b) }
+    for (on in listOf(false, true)) {
+      engine.current = if (on) c else null
+      setVm(if (on) fakeProcess() else null)
+      state(0x3a, 1)
+      state(0x60, 0x46)
+      assertEquals(!on, asked().contains("上次没有正常关机"))
+      state(0x3a, 3)
+      assertTrue(asked().contains("数据盘记录着有错误"))
+    }
+    setVm(null)
+    engine.current = null
+  }
+
   /** 开着时「关机并拍快照」：关好了才拍，关好以前只等着 */
   @Test fun takesAfterTheVmIsOff() {
     val st = open()

@@ -169,6 +169,8 @@ class PagesShotTest {
     go("$tag-about", Route.AppSettings, Route.About)
     has("使用说明", "版本")
     go("$tag-help", Route.AppSettings, Route.About, Route.Help)
+    has("用「Root」页或没开起来那一页里的「停用模块再开」")
+    assertFalse("「安全模式」是运行方式的名字", text().contains("安全模式"))
     go("$tag-developer", Route.AppSettings, Route.Developer)
     go("$tag-kernel", Route.AppSettings, Route.Developer, Route.Kernel)
     go("$tag-lab", Route.Lab)

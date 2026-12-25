@@ -115,7 +115,7 @@ internal fun homeModel(vms: List<VmConfig>, facts: HomeFacts, r: Reading): HomeM
       if (!camOk) "关闭" else if (c.camera == CamHub.REAL) "真实" else if (c.camera == CamHub.PICTURE) "图片代替" else "关闭", now.camera,
     ),
     HomePerm("传感器", if (sen) "真实" else "关闭", now.sensors),
-    c.noCapture, if (state == SayRun.On && !c.noCapture) c.id + "@" + e.startedAt else "", e.screenSize(c).let { it[1].toFloat() / it[0] },
+    c.noCapture, stillKey(c), e.screenSize(c).let { it[1].toFloat() / it[0] },
   )
   val others = vms.filter { it.id != c.id }.sortedByDescending { it.lastRun }.map { o ->
     val of = facts.vms[o.id]
@@ -124,7 +124,7 @@ internal fun homeModel(vms: List<VmConfig>, facts: HomeFacts, r: Reading): HomeM
     val why = if (run == null) of?.why else null
     val s = when {
       waiting -> "等${sayName(c.name)}关好就开"
-      failed -> "上次" + of!!.failWord
+      failed -> of!!.failWord
       why != null && why != main.why -> why  // 一样的原因上面已经写了
       o.lastRun <= 0 -> "还没开过机"
       else -> "已关机"
@@ -135,7 +135,7 @@ internal fun homeModel(vms: List<VmConfig>, facts: HomeFacts, r: Reading): HomeM
       if (run != null) "关掉${c.name}，换到${o.name}" else if (failed) null else "开${o.name}", failed || why == null,
     )
   }
-  return HomeModel(homeSay(vms.size, c.name, state, now, openLoc, VmGfx.canDevices()), main, others)
+  return HomeModel(homeSay(vms.size, c.name, state, now, openLoc, !on || VmGfx.canDevices()), main, others)
 }
 
 @Composable
@@ -232,7 +232,7 @@ private fun HomeTitle(m: HomeMain, onOpen: () -> Unit) {
   val p = LocalPal.current
   Column(Modifier.fillMaxWidth().tap(onOpen, label = "管理${m.name}", area = true), verticalArrangement = Arrangement.spacedBy(2.dp)) {
     when {
-      m.failed -> StatusPill(PillKind2.Failed, "上次" + m.failWord)
+      m.failed -> StatusPill(PillKind2.Failed, m.failWord)
       m.run == SayRun.On -> StatusPill(PillKind2.Running, "运行中")
       m.run == SayRun.Booting -> StatusPill(PillKind2.Booting, "开机中")
       m.run == SayRun.Stopping -> StatusPill(PillKind2.ShuttingDown, "正在关机")
@@ -250,13 +250,13 @@ private fun HomeTitle(m: HomeMain, onOpen: () -> Unit) {
 @Composable
 private fun HomePicture(m: HomeMain, width: androidx.compose.ui.unit.Dp) {
   val on = m.run == SayRun.On || m.run == SayRun.Stopping
-  val still = rememberStill(m.still, m.ratio, width)
+  val still = rememberStill(m.still, m.run == SayRun.On, m.ratio, width)
   PhonePicture(
     when {
       m.failed -> PhoneFace.Failed
       m.run == SayRun.Booting -> PhoneFace.Booting
       on && m.locked -> PhoneFace.Locked
-      on -> PhoneFace.On
+      m.run == SayRun.On || on && still != null -> PhoneFace.On  // 正在关机：留着最后那一张，没有就当关着
       else -> PhoneFace.Off
     }, width,
     Modifier.tap({ AppState.go(if (m.run == SayRun.On) Route.Screen(m.id) else Route.Detail(m.id)) }, ring = width / 6)
@@ -280,7 +280,11 @@ private fun HomeActions(m: HomeMain, onDetail: () -> Unit) {
         m.failed -> PillButton("看原因", onDetail, w)
         else -> PillButton("开机", { store.find(m.id)?.let { startVm(it) } }, w, enabled = m.why == null)
       }
-      if (m.run != SayRun.Off) CircleIconButton(Ic.Power, if (m.run == SayRun.Stopping) "强制停止" else "关机", stop, 56.dp, p.tonal, p.red)
+      if (m.run != SayRun.Off) CircleIconButton(Ic.Power, when (m.run) {
+        SayRun.Stopping -> "强制停止"
+        SayRun.Booting -> "停止开机"
+        else -> "关机"
+      }, stop, 56.dp, p.tonal, p.red)
     }
     if (m.why != null) Txt(m.why, Ty.Small, p.grey, Modifier.padding(top = 8.dp))
   }

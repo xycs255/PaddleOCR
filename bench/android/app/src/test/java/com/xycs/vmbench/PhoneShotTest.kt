@@ -37,6 +37,7 @@ class PhoneShotTest {
   @org.junit.Before fun compose() = freshCompose()
 
   private lateinit var a: VmActivity
+  private lateinit var ctl: org.robolectric.android.controller.ActivityController<VmActivity>
   private val root: View get() = a.window.decorView
   private val app get() = RuntimeEnvironment.getApplication()
 
@@ -51,7 +52,8 @@ class PhoneShotTest {
     org.robolectric.shadows.ShadowSystemClock.advanceBy(Duration.ofHours(9))  // 手机开着有一阵了：能写「已开机 2 小时」
     StoreFixture.fresh()
     VmGfx.setForTest(0, "")
-    a = Robolectric.buildActivity(VmActivity::class.java).setup().get()
+    ctl = Robolectric.buildActivity(VmActivity::class.java).setup()
+    a = ctl.get()
     val d = File(app.filesDir, "android14").apply { mkdirs() }
     for (p in listOf("READY", "system.img", "vendor.img", "product.img", "system_ext.img", "system_dlkm.img")) File(d, p).createNewFile()
     val lib = File(app.filesDir, "lib").apply { mkdirs() }  // 「开机」要能点：有内核
@@ -217,6 +219,11 @@ class PhoneShotTest {
     t = page()
     draw("$tag-privacy-place")
     has(t, "问起定位，只会拿到你选的地方", "30.24321, 120.15012", "换地方")
+    nodes().let { l ->  // 链接和旁边的字在一条线上（字号多大都是）
+      fun mid(s: String) = l.single { words(it) == s }.boundsInRoot.center.y
+      assertEquals(mid("30.24321, 120.15012"), mid("换地方"), 1.5f)
+      assertEquals(mid("现在用的图片"), mid("换图"), 1.5f)
+    }
 
     // ---- 快照 ----
     off()
@@ -404,9 +411,40 @@ class PhoneShotTest {
     has(page(), "去系统设置打开")
     draw("privacy-refused")
     shadowOf(app).grantPermissions(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+    ctl.pause().resume()  // 去手机设置里打开，再回来
     hasNot(page(), "去系统设置打开")
     tap("大概")
     assertEquals(DevHub.FUZZY, c.location)
+    VmGfx.setForTest(null, null)
+    VmStore.disk = VmStore.Disk()
+  }
+
+  /** 引擎一直在说话：权限页那三项、Root 的状态都不重算；真的变了才算 */
+  @Test fun noiseChangesNothing() {
+    open()
+    val c = phone()
+    run(c)
+    val now = permNow(c)
+    val key = ksuKey(c)
+    engine.cpuPct = 55
+    engine.rssMb = 2222
+    engine.post("随便一行日志")
+    AppState.refresh()
+    assertEquals(now, permNow(c))
+    assertEquals(key, ksuKey(c))
+    c.location = DevHub.OFF
+    assertFalse(now == permNow(c))
+    val seen = hashSetOf(key)
+    engine.ksuLoaded = true
+    assertTrue(seen.add(ksuKey(c)))
+    off()
+    assertTrue(seen.add(ksuKey(c)))
+    c.root = VmConfig.ROOT_NOVA
+    assertTrue(seen.add(ksuKey(c)))
+    set("job", "修补 init_boot")
+    assertTrue(seen.add(ksuKey(c)))
+    set("job", null)
+    engine.ksuLoaded = null
     VmGfx.setForTest(null, null)
     VmStore.disk = VmStore.Disk()
   }

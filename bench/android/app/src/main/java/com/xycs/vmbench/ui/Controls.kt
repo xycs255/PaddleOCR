@@ -268,7 +268,7 @@ enum class CalloutStyle {
 /**
  * 提示：一个图标 + 一段话（+ 一个描边按钮）。Box / Pill / NoteCard 是页面上单独一块（surface 底、圆角 20、离边 20）；
  * Strip / InfoBox 放在卡片里（tonal 底、圆角 12）。tone 只管图标，会丢东西、出错的（Danger）字也用红色。
- * highlight 是 text 里要加粗的一段；action = 右边一个小按钮（名字 to 点击）。「删掉以前先说清楚」的那种用 Kit.kt 的 Consequence
+ * highlight 是 text 里要加粗的一段；action = 右边一个小按钮（名字 to 点击），字很大时放到下面。「删掉以前先说清楚」的那种用 Kit.kt 的 Consequence
  */
 @Composable
 fun Callout(
@@ -282,6 +282,7 @@ fun Callout(
 ) {
   val p = LocalPal.current
   val outer = style == CalloutStyle.Box || style == CalloutStyle.Pill || style == CalloutStyle.NoteCard
+  val below = action != null && bigText()
   val fg = if (tone == Tone.Danger) p.red else if (outer && style != CalloutStyle.Box) p.grey else p.ink
   val body = buildAnnotatedString {
     val i = if (highlight != null) text.indexOf(highlight) else -1
@@ -295,14 +296,17 @@ fun Callout(
     modifier.then(if (outer) Modifier.padding(horizontal = Dim.Edge) else Modifier).fillMaxWidth()
       .clip(RoundedCornerShape(if (outer) Dim.RCard else Dim.ROption)).background(if (outer) p.surface else p.tonal)
       .padding(horizontal = if (outer) 16.dp else 12.dp, vertical = if (outer) 14.dp else 10.dp),
-    verticalAlignment = if (action != null) Alignment.CenterVertically else Alignment.Top,
+    verticalAlignment = if (action != null && !below) Alignment.CenterVertically else Alignment.Top,
   ) {
     if (icon != null) {
-      AppIcon(icon, null, tone.fg(p).takeIf { tone != Tone.Neutral } ?: p.ink, if (outer) Dim.IconRow else 18.dp, Modifier.padding(top = if (outer) 0.dp else 1.dp))
+      AppIcon(icon, null, tone.fg(p).takeIf { tone != Tone.Neutral } ?: p.ink, if (outer) Dim.IconRow else 18.dp, Modifier.height(if (outer) lineHeight(Ty.Body) else lineHeight(Ty.Small, 18.dp)))
       Spacer(Modifier.width(if (outer) 12.dp else 10.dp))
     }
-    BasicText(body, Modifier.weight(1f), style = (if (outer) Ty.Body else Ty.Small).style(fg))
-    if (action != null) {
+    Column(Modifier.weight(1f)) {
+      BasicText(body, style = (if (outer) Ty.Body else Ty.Small).style(fg))
+      if (action != null && below) ChipButton(action.first, action.second, modifier = Modifier.padding(top = 10.dp))
+    }
+    if (action != null && !below) {
       Spacer(Modifier.width(12.dp))
       ChipButton(action.first, action.second)
     }

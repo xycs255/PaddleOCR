@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -26,9 +27,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 
 // 系统库（v147 样稿 FLibrary，导航页）：已装好、正在下载、可以下载、导入系统文件；样稿里没有的内核入口放在最下面。
@@ -227,7 +230,7 @@ internal fun DownloadCard(
       }
       if (!stack) for (a in acts) {
         Spacer(Modifier.width(8.dp))
-        PillButton(a.text, a.onClick, kind = PillKind.Outline, desc = a.desc)
+        PillButton(a.text, a.onClick, kind = PillKind.Outline, desc = a.desc, pad = 14.dp)  // 名字也在这一行
       }
     }
     Spacer(Modifier.height(12.dp))
@@ -289,8 +292,12 @@ internal fun importLabel(): String {
 @Composable
 internal fun VersionDisc(version: String?) {
   val p = LocalPal.current
-  Box(Modifier.heightIn(min = 36.dp).widthIn(min = 36.dp).clip(CircleShape).background(p.tonal).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
-    if (version == null) AppIcon(Ic.Layers, null, p.ink, Dim.IconDisc) else Txt(version, Ts(15, 22, FontWeight.SemiBold), maxLines = 1)
+  // 圆都一样大，后面的名字才对得齐；字最多放大两成，「12L」再大就出圆了（名字里也写着版本）
+  val d = LocalDensity.current
+  Box(Modifier.size(36.dp).clip(CircleShape).background(p.tonal).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
+    if (version == null) AppIcon(Ic.Layers, null, p.ink, Dim.IconDisc) else CompositionLocalProvider(LocalDensity provides Density(d.density, minOf(d.fontScale, 1.2f))) {
+      Txt(version, Ts(15, 22, FontWeight.SemiBold), maxLines = 1)
+    }
   }
 }
 

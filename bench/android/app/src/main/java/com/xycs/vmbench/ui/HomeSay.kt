@@ -55,8 +55,8 @@ fun homeSay(vms: Int, name: String, run: SayRun, reading: Reading = Reading(), o
     }
   }
   return when {
-    run == SayRun.Booting -> plain("${n}正在开机，", "现在什么都没在读")
-    run == SayRun.Stopping -> plain("${n}正在关机，", "现在什么都没在读")
+    run == SayRun.Booting -> plain("${n}正在开机，", if (known) "现在什么都没在读" else "暂时看不到它在读什么")
+    run == SayRun.Stopping -> plain("${n}正在关机，", if (known) "现在什么都没在读" else "暂时看不到它在读什么")
     !known -> plain("暂时看不到", "它在读什么")
     openLoc -> plain("${n}开着，", "现在没在读你的位置")
     else -> plain("${n}开着，", "它拿不到你的位置")

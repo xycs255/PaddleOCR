@@ -159,6 +159,14 @@ class PrivacyTest {
     AppState.reset(Route.Privacy(c.id))
     shot("6-reading")
     labels().let { t -> for (w in listOf("正在读取你的准确位置", "关掉定位", "正在读取你的晃动", "加速度计 50 次/秒", "关掉传感器")) assertTrue(w + t, t.contains(w)) }
+    // 又多用一样：条上马上写出来
+    d.on(1, DevHub.MSG, "on:1:20")
+    devLooper().idle()
+    AppState.refresh()
+    idle()
+    assertTrue(d.sensorsNow().contains("、"))
+    assertTrue(labels(), labels().contains(d.sensorsNow()))
+    d.on(1, DevHub.MSG, "off:1")
     d.on(1, DevHub.MSG, "off:0")
     d.on(5, DevHub.CLOSE, "gps")
     devLooper().idle()

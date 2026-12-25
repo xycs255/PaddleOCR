@@ -154,7 +154,7 @@ private class HistData(val digests: List<HistItem>, val fails: List<HistItem>) {
 private val NO_HIST = HistData(emptyList(), emptyList())
 private val DIGEST_NAME = Regex("boot-(\\d{4})(\\d{2})(\\d{2})-(\\d{2})(\\d{2})(\\d{2})")
 
-/** 「开机摘要 12-09 11:48」「开机失败 12-09 11:48」「意外停止 …」；认不出就用文件名 */
+/** 「开机摘要 12-09 11:48」「没开起来 12-09 11:48」「意外停止 …」；认不出就用文件名 */
 private fun prettyLogName(name: String): String {
   DIGEST_NAME.find(name)?.let { return "开机摘要 ${it.groupValues[2]}-${it.groupValues[3]} ${it.groupValues[4]}:${it.groupValues[5]}" }
   Regex("fail-(\\d{4})(\\d{2})(\\d{2})-(\\d{2})(\\d{2})(\\d{2})(?:-s(\\d+))?").find(name)
@@ -292,7 +292,7 @@ private fun SummaryCard(c: VmConfig, mine: Boolean, phase: VmPhase) {
   }
 }
 
-/** 上次开机失败 / 意外停止的提示（只在这台是当前台、没在跑、而且存下了失败记录时） */
+/** 上次没开起来 / 意外停止的提示（只在这台是当前台、没在跑、而且存下了失败记录时） */
 @Composable
 private fun FailedNote(c: VmConfig, mine: Boolean, hasFails: Boolean) {
   val e = engine
@@ -450,7 +450,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.HistoryList(hist: His
     if (hist.digests.isEmpty()) item("nod") {
       HistNone("还没有开机摘要。开机结束（开完了，或者虚拟机自己退出了）会自动存一份诊断摘要（最多 10 份）。")
     } else item("digests") { HistRows(hist.digests, Ic.Document, vmId) }
-    item("fh") { SectionLabel("开机失败、意外停止的记录", hint = if (hist.fails.isEmpty()) null else "最多 10 份") }
+    item("fh") { SectionLabel("没开起来、意外停止的记录", hint = if (hist.fails.isEmpty()) null else "最多 10 份") }
     if (hist.fails.isEmpty()) item("nof") {
       HistNone("没有失败记录。开机没完成就停了、或者开完机后意外停止，会自动存一份（最多 10 份）。")
     } else item("fails") { HistRows(hist.fails, Ic.Warn, vmId) }

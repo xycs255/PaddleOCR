@@ -159,6 +159,9 @@ fun typeText() {
   }
 }
 
+/** [ksuState] 会因为什么变：拿它当重新读的理由，不要用 tick（没开着时每读一次都要解开 init_boot） */
+internal fun ksuKey(c: VmConfig): String = engine.let { "${it.job}|${it.ksuBusy}|${it.isRunning(c)}|${it.booted()}|${it.ksuLoaded}|${c.root}" }
+
 fun ksuState(c: VmConfig): String {
   val e = engine
   if (e.isRunning(c) && e.booted()) return when (e.ksuLoaded) {
