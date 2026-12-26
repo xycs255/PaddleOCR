@@ -123,6 +123,11 @@ private fun BootSection(changed: () -> Unit) {
           changed()
         }
       })
+    ToggleRow(MemAuto.TITLE, "默认开，还没在手机上验证过。只管导入的厂商系统，而且内存选的是「自动」：按开机时手机可用多少来给，手机空给得多，手机紧给得少（4 到 6 GB）。关掉就和以前一样，只看手机一共多少。自己定了内存的不受影响。下次开机生效",
+      p.getBoolean(MemAuto.PREF, true), { on ->
+        p.edit().putBoolean(MemAuto.PREF, on).apply()
+        changed()
+      })
     ListRow("附加内核参数", value = e.extraArgs().ifEmpty { "无" }, chevron = true, divider = false, onClick = {
       AppState.ask("附加内核参数", e.extraArgs(), "比如 loglevel=7", "下次开机加在内核命令行后面；里面写了的参数比运行模式优先（例如写了 cohost= 就按它的）。GSI 的 bpf 补丁 0074 默认开着，想关写 um_bpf_jited_len=0；fork 实验的值也能直接写 cohost_spawn_spin=… 等") {
         p.edit().putString("extraArgs", it.trim()).apply()

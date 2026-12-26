@@ -513,7 +513,7 @@ public final class VmEngine {
   /** 是内存不够没的：记下来，界面上说一句（{@link MemHint}）。{@link #appGone} 每件事只认一次，所以也只记一次 */
   private void memHintKeep(AppExit x) {
     VmConfig c = store.find(x.run.vm);
-    MemHint m = c == null ? null : MemHint.of(x, store.memMb(c), store.totalRamMb());
+    MemHint m = c == null ? null : MemHint.of(x, store.memGiven(c), store.totalRamMb());
     if (m != null) store.prefs().edit().putString(MemHint.PREF + c.id, m.toText()).apply();
   }
 
@@ -522,7 +522,7 @@ public final class VmEngine {
     String s = store.prefs().getString(MemHint.PREF + c.id, null);
     if (s == null) return null;
     MemHint m = MemHint.parse(s);
-    if (m != null && m.mem == store.memMb(c) && m.at >= c.created) return m;
+    if (m != null && m.mem == store.memGiven(c) && m.at >= c.created) return m;
     store.prefs().edit().remove(MemHint.PREF + c.id).apply();
     return null;
   }
@@ -1939,6 +1939,7 @@ public final class VmEngine {
       } catch (Error e) {
         end = "（运行出错：" + e + "）";
       }
+      store.memStop();
       // 收尾和自动再开之前的空档也别让 CPU 睡
       android.os.PowerManager.WakeLock lock = workLock(STEADY_MS);
       if (r != null) unlock(r.lock);  // 还没轮到 bootKernel 放就停了
@@ -2113,7 +2114,10 @@ public final class VmEngine {
     File userdata = c.userdata();
     romLog.settle(store);  // 上次 App 被杀了、没来得及搬走的
     if (rom != null) romLog.begin(ctx, c.id);
+    long avail = PhoneMem.availMb(store.proc);
+    store.memStart(c);
     post("「" + c.name + "」：" + store.systemName(c) + " · " + store.summary(c));
+    if (rom != null && c.memMb == 0) note("内存自动：手机现在可用 " + avail + " MB，给 " + store.memMb(c) + " MB" + (store.prefs().getBoolean(MemAuto.PREF, true) ? "" : "（「" + MemAuto.TITLE + "」关着，只看手机一共多少）"));
     if (rom != null) note(rom.note() + "；" + LEAN_TITLE + (lean() ? "开着" : "关着"));
     else if (gsi != null) post("系统：导入的 " + gsi.info() + (gsi.ownVendor() ? "（安卓 API " + gsi.api() + "，自带 vendor，内核用 App 的）" : "（vendor、内核用原版的）"));
     if (!userdata.exists()) {

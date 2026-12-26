@@ -352,6 +352,32 @@ public class RomImportTest {
     assertTrue(e.exportLog().contains("厂商系统减负关着"));
   }
 
+  /** 内存「自动」按手机现在可用的给，界面、日志、命令行是同一个数 */
+  @Test public void memoryByWhatThePhoneHasLeft() throws Exception {
+    stock();
+    VmConfig c = vm(install());
+    c.memMb = 0;
+    c.save();
+    android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+    mi.totalMem = 15107L << 20;
+    shadowOf(RuntimeEnvironment.getApplication().getSystemService(android.app.ActivityManager.class)).setMemoryInfo(mi);
+    e.store.proc = dir.newFolder("proc");
+    File mem = new File(e.store.proc, "meminfo");
+    Files.write(mem.toPath(), "MemTotal: 15469568 kB\nMemFree: 1 kB\nMemAvailable: 8396800 kB\n".getBytes(StandardCharsets.US_ASCII));
+    e.setRunMode(1);
+    kernel("exec cat >" + lib + "/in", "init: starting service 'console'...");
+    e.start(c);
+    until(() -> read("in").contains("romlog.sh log"));
+    List<String> cmd = Arrays.asList(read("boots").trim().split(" "));
+    assertTrue(cmd.toString(), cmd.contains("mem=5632M"));
+    Files.write(mem.toPath(), "MemTotal: 15469568 kB\nMemFree: 1 kB\nMemAvailable: 1945600 kB\n".getBytes(StandardCharsets.US_ASCII));
+    assertEquals("开着时界面上还是给的那个数", 5632, e.store.memMb(c));
+    assertTrue(e.exportLog(), e.exportLog().contains("内存自动：手机现在可用 8200 MB，给 5632 MB"));
+    e.forceStop();
+    until(() -> !e.busy && !e.running());
+    assertEquals(4096, e.store.memMb(c));
+  }
+
   /** 刷新率自动时按 60，手动选的照给；别的系统不变 */
   @Test public void autoRefreshIs60() throws Exception {
     stock();

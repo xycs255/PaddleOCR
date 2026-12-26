@@ -688,8 +688,66 @@ public final class VmStore {
     return Math.min(8192, Math.max(MIN_MEM_MB, total / 3)) / 512 * 512;
   }
 
+  /** 这台要给多少：用户定的，或者「自动」现在会给的；开着的那台是开机时给的 */
   public long memMb(VmConfig c) {
-    return c.memMb > 0 ? c.memMb : autoMemMb(totalRamMb());
+    if (c.memMb > 0) return c.memMb;
+    Pin p = pin;
+    return p != null && p.id.equals(c.id) ? p.mb : autoMb(c.system);
+  }
+
+  /**
+   * 用这个系统的虚拟机，「自动」现在给多少。界面上写的和开机用的都是它。厂商系统看手机现在可用多少（{@link MemAuto}）；
+   * 有虚拟机开着时可用的被它占了一大块，不看，用上次算的。
+   */
+  public long autoMb(String system) {
+    long total = totalRamMb();
+    if (!autoByFree(system)) return autoMemMb(total);
+    long avail = pin == null ? PhoneMem.availMb(proc) : 0;
+    synchronized (this) {
+      return shown = MemAuto.pick(total, avail, shown);
+    }
+  }
+
+  /** 「自动」看不看手机现在可用多少 */
+  public boolean autoByFree(String system) {
+    return prefs().getBoolean(MemAuto.PREF, true) && isMaker(system);
+  }
+
+  /** 上次给厂商系统算的；0 = 还没算过 */
+  private long shown;
+  /** 单元测试会换掉 */
+  File proc = new File("/proc");
+
+  /** 正在开着的那台给了多少 */
+  private static final class Pin {
+    final String id;
+    final long mb;
+
+    Pin(String id, long mb) {
+      this.id = id;
+      this.mb = mb;
+    }
+  }
+
+  private volatile Pin pin;
+  private static final String GIVEN = "memGiven.";
+
+  /** 要开这台了：定下给多少，停之前（虚拟机里自己重启也算没停）不再变。记下来，App 没了以后还知道那次给了多少 */
+  void memStart(VmConfig c) {
+    memStop();
+    long mb = memMb(c);
+    pin = new Pin(c.id, mb);
+    android.content.SharedPreferences.Editor ed = prefs().edit();
+    (c.memMb > 0 ? ed.remove(GIVEN + c.id) : ed.putInt(GIVEN + c.id, (int) mb)).apply();
+  }
+
+  void memStop() {
+    pin = null;
+  }
+
+  /** 上次开这台「自动」给了多少；自己定的、没开过的是现在会给的 */
+  long memGiven(VmConfig c) {
+    return c.memMb > 0 ? c.memMb : prefs().getInt(GIVEN + c.id, (int) memMb(c));
   }
 
   /** 手机的核心数（含暂时下线的小核），读 /sys/devices/system/cpu/possible，比如「0-7」 */

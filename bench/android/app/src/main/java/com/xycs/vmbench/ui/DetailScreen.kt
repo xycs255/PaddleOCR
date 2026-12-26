@@ -272,13 +272,13 @@ internal fun DetailErrNote(c: VmConfig) {
 @Composable
 internal fun MemHintCard(c: VmConfig, modifier: Modifier = Modifier) {
   // 自动内存要问系统（binder），放后台
-  val (m, total) = rememberOff<Pair<MemHint?, Long>>(null to 0L, c.id, AppState.tick) { engine.memHint(c) to store.totalRamMb() }
+  val (m, total, auto) = rememberOff<Triple<MemHint?, Long, Long>>(Triple(null, 0L, 0L), c.id, AppState.tick) { Triple(engine.memHint(c), store.totalRamMb(), store.autoMb(c.system)) }
   if (m == null) return
-  val to = MemHint.advice(m.mem, total)
+  val to = MemHint.advice(m.mem, auto, c.memMb == 0)
   AppCard(modifier) {
     Txt("${m.text(c.name, total)}（${relTime(m.at)}）", Ty.Body)
     Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-      if (to >= 0) PillButton(MemHint.button(to, total), {
+      if (to >= 0) PillButton(MemHint.button(to, auto), {
         if (!refuseModify(c)) {
           c.memMb = to
           c.save()
@@ -398,7 +398,7 @@ private fun LiveTiles(c: VmConfig) {
   AppState.tick
   val p = LocalPal.current
   val e = engine
-  val memCfg = rememberOff(c.memMb.toLong(), c.id, c.memMb) { store.memMb(c) }  // 自动内存要问系统
+  val memCfg = rememberOff(c.memMb.toLong(), c.id, c.memMb, c.lastRun) { store.memMb(c) }  // 自动内存要问系统
   val avail by rememberAvailRamMb()
   val rss = e.rssMb
   // 处理器每 5 秒测一次（引擎的采样线程），折线也每 5 秒记一点
@@ -455,7 +455,7 @@ private fun StatRows(c: VmConfig) {
   AppState.tick
   val e = engine
   val on = e.isRunning(c)
-  val hw = rememberOff("", c.id, c.cpus, c.memMb, c.res) { store.summary(c) }
+  val hw = rememberOff("", c.id, c.cpus, c.memMb, c.res, c.lastRun) { store.summary(c) }
   val boot = if (on && e.bootedAfter > 0) "这次开机用了" to e.bootedAfter else "上次开机用了" to c.bootSec
   val mode = runModeLabel()
   val kernel = if (on) kernelShort() else null

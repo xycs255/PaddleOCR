@@ -39,9 +39,9 @@ final class MemHint {
     }
   }
 
-  /** 建议改成多少 MB：0 = 自动；-1 = 已经最小，没有可改的 */
-  static int advice(long mem, long total) {
-    if (mem > VmStore.autoMemMb(total)) return 0;
+  /** 建议改成多少 MB：0 = 自动；-1 = 已经最小，没有可改的。auto = 「自动」现在会给多少，isAuto = 那次就是自动给的 */
+  static int advice(long mem, long auto, boolean isAuto) {
+    if (!isAuto && mem > auto) return 0;
     if (mem <= VmStore.MIN_MEM_MB) return -1;
     return (int) Math.max(VmStore.MIN_MEM_MB, mem * 3 / 4 / 512 * 512);
   }
@@ -49,10 +49,10 @@ final class MemHint {
   String text(String name, long total) {
     String big = "它设了 " + VmStore.memText(mem) + " 内存，手机一共 " + VmStore.memText(total / 512 * 512);
     return "开着「" + name + "」时，" + (kind == AppExit.Kind.MEMORY ? "手机内存不够，系统把 App 关了：" + big : "手机自带的清理把 App 关了，没写原因，可能是内存：" + big)
-        + (advice(mem, total) < 0 ? "。内存已经是最小的，开着时少开别的 App" : "");
+        + (mem <= VmStore.MIN_MEM_MB ? "。内存已经是最小的，开着时少开别的 App" : "");
   }
 
-  static String button(int advice, long total) {
-    return advice == 0 ? "改成自动（" + VmStore.memText(VmStore.autoMemMb(total)) + "）" : "改成 " + VmStore.memText(advice);
+  static String button(int advice, long auto) {
+    return advice == 0 ? "改成自动（" + VmStore.memText(auto) + "）" : "改成 " + VmStore.memText(advice);
   }
 }

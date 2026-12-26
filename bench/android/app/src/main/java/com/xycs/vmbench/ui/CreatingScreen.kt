@@ -213,7 +213,7 @@ private fun CreateTop(f: CreateFacts) {
         Txt(if (only) "系统镜像" else c?.name ?: d.name, Ty.PhoneName, maxLines = 3, modifier = Modifier.semantics { heading() })
         Txt(f.system, Ty.Value, p.grey)
         if (!only) Txt(
-          if (c != null) newVmHwLine(c.cpus, c.memMb, c.res) else if (src != null) newVmHwLine(src.cpus, src.memMb, src.res) else newVmHwLine(d.cpus, d.memMb, d.res),
+          if (c != null) newVmHwLine(c.cpus, c.memMb, c.res, c.system) else if (src != null) newVmHwLine(src.cpus, src.memMb, src.res, src.system) else newVmHwLine(d.cpus, d.memMb, d.res, d.system),
           Ty.Value, p.grey,
         )
         Elapsed(done || s.bad)
