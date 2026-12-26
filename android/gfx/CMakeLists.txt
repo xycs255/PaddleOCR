@@ -69,15 +69,19 @@ if(VMGFX_MAIN)
     $<TARGET_PROPERTY:gfxstream_backend_static,INCLUDE_DIRECTORIES>
     $<TARGET_PROPERTY:gfxstream-gl-server,INCLUDE_DIRECTORIES>)
   target_compile_definitions(dev_test PRIVATE $<TARGET_PROPERTY:gfxstream_backend_static,COMPILE_DEFINITIONS>)
+  # 手机建不出图形上下文、切不过去、上下文用完：假的 libEGL.so（只在这几个函数上装成手机）+ 真的渲染器（ctx_gl_test，在下面和相机的一起）
+  add_library(fake_egl SHARED EXCLUDE_FROM_ALL test/fake_egl.cpp)
+  target_link_libraries(fake_egl PRIVATE -Wl,--no-as-needed -l:libEGL.so.1 dl)
+  target_include_directories(fake_egl PRIVATE ${GFXSTREAM_SRC}/third_party/opengl/include)
   # 相机的画面、CPU 画的缓冲从虚拟机到显示出来；另外两份带检查工具（只查我们自己的文件，gfxstream 的库没有重编）
-  foreach(test cam_gl_test fetch_gl_test)
+  foreach(test cam_gl_test fetch_gl_test ctx_gl_test)
     foreach(san "" address,undefined thread)
       string(REGEX REPLACE "^(.).*" "_\\1san" name "${san}")  # _asan、_tsan
       set(name ${test}${name})
       add_executable(${name} EXCLUDE_FROM_ALL test/${test}.cpp vmgfx.cpp camframe.cpp vmbuf_server.cpp vmbuf_ahb.cpp
                      ${GFXSTREAM_SRC}/host/render_api.cpp)
-      target_link_libraries(${name} PRIVATE gfxstream_backend_static)
-      target_include_directories(${name} PRIVATE ${GFXSTREAM_SRC}/host/gl ${GFXSTREAM_SRC}/host/renderControl_dec
+      target_link_libraries(${name} PRIVATE gfxstream_backend_static dl)
+      target_include_directories(${name} PRIVATE ${GFXSTREAM_SRC}/host/gl ${GFXSTREAM_SRC}/host/gl/gles2_dec ${GFXSTREAM_SRC}/host/renderControl_dec
         $<TARGET_PROPERTY:gfxstream_backend_static,INCLUDE_DIRECTORIES>
         $<TARGET_PROPERTY:gfxstream-gl-server,INCLUDE_DIRECTORIES>)
       target_compile_definitions(${name} PRIVATE $<TARGET_PROPERTY:gfxstream_backend_static,COMPILE_DEFINITIONS>)
