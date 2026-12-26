@@ -912,15 +912,19 @@ v123 备用机日志（2026-12-16，安全模式，8 核）：`zygote64` 的「J
 
 - 在虚拟机的「设置」里选，下次开机生效。以前的虚拟机不变，还是宽容。选宽容时启动参数、vendor 里的文件都和以前一个字节不差。
 - **怎样变成严格**：启动参数去掉 `selinux_permissive=1`（内核补丁 0018）和 `androidboot.selinux=permissive`，加上 `vm.selinux=strict`。
-  user 版的 init 本来就会打开，userdebug 版没有那个参数也会打开。用户在附加内核参数里写了前两个的，照实显示「实际还是宽容」。
+  user 版的 init 本来就会打开，userdebug 版没有那个参数也会打开。用户在附加内核参数里自己写了 `selinux_permissive=1` 的，照实显示「实际还是宽容」；
+  只写了 `androidboot.selinux=permissive` 的，user 版的 init 不认、照样严格，所以只说「有的系统会因此保持宽容，以 getenforce 为准」，仍按严格看护、会自动退回。
 - **规则怎样加进去**（`vinit/sel.h`）：安卓 10 到 17 的 init，只要 `precompiled_sepolicy` 的校验值对不上，就用系统自带的 `secilc` 现编，而且一定带上
   `/vendor/etc/selinux/vendor_sepolicy.cil`。vinit 在挂好的 vendor 上盖一份「原文 + `vinit/sel/vm.cil`」，标签表也照样接在后面，再把校验值盖掉。
   GSI 和厂商系统本来每次开机就要现编；原版 14 和 10 到 13 的整套镜像会多编一次，电脑上约 0.4 秒，手机上推算 1 到 2 秒。
 - **vinit 换过的文件**本来会变成 `tmpfs`，谁都读不了。vinit 先按被盖住的原文件记下标签，init 一读完 rc 就用 `vmsel` 还原，之后和真机一样。
-- **规则怎么写**：先给对的标签，不够才加规则；不放宽 `shell` 和 `untrusted_app`。共用目录（hostfs）是单独的类型 `vm_hostfs`，普通应用没有任何规则。
+- **规则怎么写**：先给对的标签，不够才加规则；不给 `shell` 和 `untrusted_app` 单独加规则。
+  例外是共享内存：我们的内核没有 ashmem，走 memfd，所以应用、`system_server` 和几个媒体服务建的共享内存，交到谁手上谁就能读写（真机上本来就能，一样不许打开、不许执行）。
+  zygote、`webview_zygote`、`app_zygote`、`system_server_startup` 的不在里面，那是大家共用的 JIT 代码，应用只能读；往名单里加新的要先有拒绝的记录，`sel-check.py` 会查。共用目录（hostfs）是单独的类型 `vm_hostfs`，普通应用没有任何规则。
 - **不受限制的一处**：App 的控制台在单独的域 `vm_ctl` 里，这个域是宽容的，和 AOSP 给 userdebug 的 `su` 一样；只有 init 能进去。传文件、剪贴板、收日志、关机都走它。
-- **没开成**：没到桌面，或者到了桌面以后系统服务反复崩溃，下一次自动用宽容，记在这台目录的 `selinux.json` 里（原因、被拦最多的 20 种，只有类型，没有名字和路径）。
-  这一次不算「自动恢复」的次数，也不怪 GPU 直通和加速。再点一次「严格」就是再试；换了系统或 App 也会再试。
+- **没开成**：没到桌面就停了、反复崩溃、开了 10 分钟而且步骤 3 分钟没往前走（App 替用户重启一次）、等了 2 分钟以上自己关掉，或者到了桌面以后系统服务反复崩溃，下一次自动用宽容，记在这台目录的 `selinux.json` 里（原因、被拦最多的 20 种，只有类型，没有名字和路径）。
+  这一次不算「自动恢复」的次数，也不怪 GPU 直通和加速。文件写不进去（存储满了）时记在内存里，App 重开以前照样算数。
+  init 说数据分区没挂上、内核却没有报 `EXT4-fs error` 的，也算到严格头上；内核报了的才当数据真坏，不再开。再点一次「严格」就是再试；换了系统或 App 也会再试。
 - **看实际的**：到桌面后在虚拟机里问 `getenforce`，写进日志（`VMSEL_NOW=`）、诊断摘要的「SELinux」一节和远程实验室 `engine.status` 的 `selinux`。没问到就写不知道。
 - **电脑上测过的**：`FULL=1 SYSTEM_ONLY=一加的分区目录 bash android/vinit/sel-test.sh 原版14的分区目录`（要 root、`secilc`、`python3-selinux`；不开虚拟机）。
   用真的系统（安卓 10、13、原版 14、一加 16.0.10）跑过加规则和改标签这两步，策略编得过，逐条查放行和拒绝，故意写坏的规则都抓得到，我们的规则没有碰到 `neverallow`。App 侧是 `SelinuxTest`。

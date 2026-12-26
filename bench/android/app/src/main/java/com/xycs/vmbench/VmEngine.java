@@ -2911,6 +2911,7 @@ public final class VmEngine {
     ui.postDelayed(() -> {
       if (vm != p || guard != g || test || stopping || shuttingDown || stage >= DONE || verdict.stuck() || verdict.looping()) return;
       bootSlow = true;
+      if (selSlow(c, p)) return;
       note(BootDoctor.TAG + BootDoctor.slowText());
       toast(BootDoctor.slowText());
       if (gg != null) gpuAct(c, gg, gg.slow(), false);
@@ -2941,6 +2942,13 @@ public final class VmEngine {
 
   private volatile SelinuxMode.Watch sel;
   private volatile String selVm;
+  /** 没能写进 selinux.json 的记录（存储满了）：App 开着时照样算数，不然会一直用严格重开 */
+  private final java.util.Map<String, SelinuxMode.Record> selUnsaved = new java.util.concurrent.ConcurrentHashMap<>();
+  /** 看到过的开机步骤，和它变了的时间 */
+  private volatile int selStage;
+  private volatile long selStageAt;
+  /** 这次开机已经说过「还在往前走」 */
+  private volatile boolean selMoving;
 
   private static File selFile(VmConfig c) {
     return new File(c.dir, SelinuxMode.FILE);
@@ -2948,7 +2956,8 @@ public final class VmEngine {
 
   /** 上次用严格没开成的记录；系统或 App 换过了不算（再试一次）。要读文件 */
   SelinuxMode.Record selinuxRecord(VmConfig c) {
-    SelinuxMode.Record r = SelinuxMode.Record.load(selFile(c));
+    SelinuxMode.Record r = selUnsaved.get(c.id);
+    if (r == null) r = SelinuxMode.Record.load(selFile(c));
     return r != null && r.key.equals(recoveryKey(c)) ? r : null;
   }
 
@@ -2956,6 +2965,7 @@ public final class VmEngine {
   void setSelinux(VmConfig c, String mode) {
     c.selinux = SelinuxMode.mode(mode);
     c.save();
+    selUnsaved.remove(c.id);
     selFile(c).delete();
     changed();
   }
@@ -2967,13 +2977,16 @@ public final class VmEngine {
   private void selStart(VmConfig c, List<String> cmd) {
     boolean want = strictChosen(c);
     SelinuxMode.Record r = want ? selinuxRecord(c) : null;
-    String forced = SelinuxMode.forced(bootExtra);
+    String why = r != null ? r.why : doctor.strictWhy;
     // 自动恢复这次没带附加参数，可用户在里面写了要宽容：照宽容开，别在恢复途中反倒变严
-    boolean strict = want && r == null && (forced != null || SelinuxMode.forced(extraArgs()) == null);
+    boolean strict = want && why == null && (SelinuxMode.asksLoose(bootExtra) || !SelinuxMode.asksLoose(extraArgs()));
     SelinuxMode.apply(strict, cmd);
-    sel = new SelinuxMode.Watch(want, strict, forced);
+    selStage = 0;
+    selMoving = false;
+    selStageAt = SystemClock.elapsedRealtime();
+    sel = new SelinuxMode.Watch(want, strict, bootExtra);
     selVm = c.id;
-    String line = SelinuxMode.bootLine(want, strict, r, forced);
+    String line = SelinuxMode.bootLine(want, strict, why, bootExtra);
     writeLog(line);
     post(line);
   }
@@ -2981,6 +2994,7 @@ public final class VmEngine {
   private void selLine(VmConfig c, String line, double sec) {
     SelinuxMode.Watch w = sel;
     if (w == null) return;
+    selStep();
     String was = w.now;
     w.line(line);
     if (!was.equals(w.now)) changed();
@@ -2993,21 +3007,63 @@ public final class VmEngine {
     changed();
   }
 
+  private void selStep() {
+    if (stage == selStage) return;
+    selStage = stage;
+    selStageAt = SystemClock.elapsedRealtime();
+  }
+
   private void selSave(VmConfig c, SelinuxMode.Watch w, String why) {
+    SelinuxMode.Record r = SelinuxMode.Record.of(recoveryKey(c), why, System.currentTimeMillis(), w);
+    selUnsaved.put(c.id, r);
     try {
-      SelinuxMode.Record.of(recoveryKey(c), why, System.currentTimeMillis(), w).save(selFile(c));
+      r.save(selFile(c));
+      selUnsaved.remove(c.id);
     } catch (IOException e) {
-      note("注意：记不下 SELinux 的情况（" + e.getMessage() + "）");
+      note("注意：记不下 SELinux 的情况（" + e.getMessage() + "）。App 重开以后会再用严格试一次");
     }
   }
 
-  /** 严格、没到桌面、系统服务反复退出：替用户重启一次，换成宽容。还没到过桌面，没有做了一半的事 */
+  /** 严格、没到桌面、系统服务反复退出：替用户重启一次，换成宽容 */
   private boolean selLoop(VmConfig c, BootVerdict v) {
+    if (!selCanRestart()) return false;
+    selRestart(v, v.cause());
+    return true;
+  }
+
+  /** 严格、开了很久没到桌面：卡住了就换成宽容；步骤还在往前走就先不动它，过一会儿再看。false = 和严格没关系，照平常的说 */
+  private boolean selSlow(VmConfig c, Process p) {
+    BootVerdict v = verdict;
+    if (v == null || !selCanRestart()) return false;
+    selStep();
+    long left = SelinuxMode.STILL_MS - (SystemClock.elapsedRealtime() - selStageAt);
+    if (left <= 0) {
+      selRestart(v, SelinuxMode.slowText(STAGES[stage][1]));
+      return true;
+    }
+    String t = SelinuxMode.movingText();
+    if (!selMoving) {  // 只说一次
+      selMoving = true;
+      note(BootDoctor.TAG + t);
+      toast(t);
+    }
+    ui.postDelayed(() -> {
+      if (vm == p && verdict == v && !stopping && !shuttingDown && rebootReqAt == 0 && stage < DONE && !v.stuck() && !v.looping()) selSlow(c, p);
+    }, left);
+    return true;
+  }
+
+  private boolean selCanRestart() {
     SelinuxMode.Watch w = sel;
-    if (w == null || !w.enforcing() || !w.loaded || w.giveUp != null || doctor.measured) return false;
-    w.giveUp = v.cause();
+    BootDoctor d = doctor;
+    return w != null && w.enforcing() && w.loaded && w.giveUp == null && d != null && !d.measured;
+  }
+
+  /** 替用户重启一次，改用宽容。还没到过桌面，没有做了一半的事 */
+  private void selRestart(BootVerdict v, String why) {
+    sel.giveUp = why;
     v.ours = true;
-    String t = "SELinux 严格：" + v.cause() + "。这就重启一次，改用宽容";
+    String t = "SELinux 严格：" + why + "。这就重启一次，改用宽容";
     note(BootDoctor.TAG + t);
     toast(t);
     setStatus(t, WORK);
@@ -3018,17 +3074,28 @@ public final class VmEngine {
       post("（30 秒没重启，停掉再开）");
       p.destroy();
     }, 30_000);
-    return true;
+  }
+
+  /** 是 App 替用户重启的，为了换成宽容 */
+  private boolean selGaveUp() {
+    SelinuxMode.Watch w = sel;
+    return w != null && w.giveUp != null;
   }
 
   /** 一次开机结束了：要不要算到严格头上。算就记下来，下一次用宽容 */
   private BootDoctor.Plan selEnded(VmConfig c, BootVerdict v, boolean reached, boolean asked) {
     SelinuxMode.Watch w = sel;
-    if (bootTest || doctor == null || doctor.measured) return null;
-    String why = SelinuxMode.blame(w, v, reached, asked, bootSlow);
+    BootDoctor d = doctor;
+    if (bootTest || d == null || d.measured) return null;
+    String why = SelinuxMode.blame(w, v, reached, asked, SystemClock.elapsedRealtime() - gpuArmedAt);
     if (why == null) return null;
+    d.strictWhy = why;
     selSave(c, w, why);
-    if (asked) note(BootDoctor.TAG + "SELinux 严格：" + why + "，下次开机改用宽容");
+    if (asked) {
+      String t = "SELinux 严格：" + why + "，下次开机改用宽容";
+      note(BootDoctor.TAG + t);
+      toast("「" + c.name + "」" + t);
+    }
     return new BootDoctor.Plan(true, null, reached ? "SELinux 严格：" + why + "，改用宽容开" : "SELinux 严格没开成（" + why + "），改用宽容再开一次");
   }
 
@@ -3049,7 +3116,7 @@ public final class VmEngine {
 
   /** 设置里那一行下面的话；没有是 null。要读文件 */
   String selinuxStatus(VmConfig c) {
-    return SelinuxMode.status(strictChosen(c), selinuxRecord(c), SelinuxMode.forced(extraArgs()), isRunning(c), c.id.equals(selVm) ? sel : null);
+    return SelinuxMode.status(strictChosen(c), selinuxRecord(c), extraArgs(), isRunning(c), c.id.equals(selVm) ? sel : null);
   }
 
   /** 正开着（或刚开过）的那台：选的和实际的，给远程实验室 */
@@ -3132,7 +3199,7 @@ public final class VmEngine {
     if (asked) v.ours = true;
     Tombstones.Record cr = c.id.equals(crashVm) ? crashes : null;
     if (!reached && cr != null && cr.found != null) v.crashes(cr.found);
-    v.end(lastExit, stage, asked && bootSlow);
+    v.end(lastExit, stage, bootSlow && (asked || selGaveUp()));
     if (bootTest) v.kind = BootVerdict.Kind.ASKED;  // 测完就关机，没到桌面是对的
     String at = STAGES[stage][1];
     BootDoctor.Plan pl = null;
@@ -3350,6 +3417,11 @@ public final class VmEngine {
   /** 开了很久还没到桌面 */
   boolean bootSlow(VmConfig c) {
     return bootSlow && isRunning(c) && !booted();
+  }
+
+  /** 开了很久没到桌面时，这台页面上说的话：严格模式下 App 会自己换，不能说「不会停它」 */
+  String slowText() {
+    return selGaveUp() ? "SELinux 严格：" + sel.giveUp + "。正在重启，改用宽容" : selCanRestart() ? SelinuxMode.movingText() : BootDoctor.slowText();
   }
 
   // ---- GPU 直通（GpuPass / GpuGuard，android/docs/gpu-turnip.md）：每台自己选；没成就记下原因，之后自动用兼容图形，直到用户点「再试一次」 ----

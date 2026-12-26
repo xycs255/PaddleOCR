@@ -133,7 +133,9 @@ public class SelinuxTest {
     assertNull(SelinuxMode.forced("selinux_permissive=0 androidboot.selinux=enforcing xselinux_permissive=1"));
     assertEquals("selinux_permissive=1", SelinuxMode.forced("a  selinux_permissive=1"));
     assertEquals("selinux_permissive=on", SelinuxMode.forced("selinux_permissive=on"));
-    assertEquals(LOOSE, SelinuxMode.forced(LOOSE + " b"));
+    assertNull("user 版的 init 不认它，不能说一定宽容", SelinuxMode.forced(LOOSE + " b"));
+    assertEquals(LOOSE, SelinuxMode.maybe("a " + LOOSE + " b"));
+    assertNull(SelinuxMode.maybe("androidboot.selinux=enforcing x" + LOOSE));
   }
 
   @Test public void strictBootsStrictAndSaysWhatItReallyIs() throws Exception {
@@ -147,7 +149,7 @@ public class SelinuxTest {
     String d = e.digestNow(c);
     assertTrue(d, d.contains("选的：严格；最近一次开机用的：严格；实际：getenforce 答 Enforcing（严格）\n我们的规则：加上了，标签改好 33 个，没改成 1 个\n"));
     assertEquals("chosen=strict boot=strict actual=enforcing", e.selinuxFact());
-    assertTrue(SelinuxMode.fact(false, new SelinuxMode.Watch(false, false, null)).length() <= 64);
+    assertTrue(SelinuxMode.fact(false, new SelinuxMode.Watch(false, false, "")).length() <= 64);
   }
 
   /** 附加内核参数里让它宽容：照实说，不装成严格 */
@@ -165,7 +167,186 @@ public class SelinuxTest {
     assertTrue(b[b.length - 1], loose(b[b.length - 1]));
   }
 
+  /** 只写了 androidboot.selinux=permissive：user 版的系统照样是严格。不说「还是宽容」，照样看护，实际的听 getenforce */
+  @Test public void anArgumentOnlySomeSystemsKnow() throws Exception {
+    e.setSelinux(c, SelinuxMode.STRICT);
+    extra(LOOSE);
+    String[] b = boot(ON + DESK + "echo VMSEL_NOW=Enforcing; exit 0");
+    assertTrue(b[0], b.length == 1 && b[0].contains("vm.selinux=strict") && b[0].endsWith(" " + LOOSE) && !b[0].contains("selinux_permissive"));
+    String d = e.digestNow(c);
+    assertTrue(d, d.contains("（附加内核参数里有 " + LOOSE + "，有的系统会因此保持宽容）；实际：getenforce 答 Enforcing（严格）\n") && !d.contains("注意：实际的和用的不一样"));
+    assertFalse(d, d.contains("实际还是宽容"));
+    assertEquals("附加内核参数里有 " + LOOSE + "，有的系统会因此保持宽容，以开到桌面后问到的 getenforce 为准", e.selinuxStatus(c));
+    // 从日志文件里也读得回来
+    SelinuxMode.Watch w = SelinuxMode.read(new StringReader(SelinuxMode.bootLine(true, true, null, LOOSE) + "\n"));
+    assertTrue(w.strict && w.enforcing() && w.forced == null && LOOSE.equals(w.maybe));
+    assertEquals("selinux_permissive=1", SelinuxMode.read(new StringReader(SelinuxMode.bootLine(true, true, null, "selinux_permissive=1"))).forced);
+    // 没开成照样算到严格头上，马上退回，不用等自动恢复去掉附加参数
+    b = boot("case \"$*\" in *vm.selinux=strict*) " + ON + PANIC + ";; esac; " + DESK + "exit 0");
+    assertEquals(2, b.length);
+    assertTrue(b[1], loose(b[1]));
+    assertNotNull(e.selinuxRecord(c));
+    assertNull(e.recoveryWay(c));
+    // 问到了真是宽容：说出来，也不再当严格看护
+    w.line("VMSEL_NOW=Permissive");
+    assertFalse(w.enforcing());
+    assertEquals("注意：这次开机用的是严格，虚拟机里实际是 Permissive（附加内核参数里有 " + LOOSE + "）", SelinuxMode.status(true, null, LOOSE, true, w));
+  }
+
   // ---- 没开成 ----
+
+  /** 记录写不进去（存储满了）：不能一直用严格重开。退出码 99 的那条路没有次数上限 */
+  @Test public void aFullDiskDoesNotLoopForever() throws Exception {
+    e.setSelinux(c, SelinuxMode.STRICT);
+    File f = new File(c.dir, SelinuxMode.FILE);
+    assertTrue(new File(f, "x").mkdirs());  // 占着这个名字的目录：改名一定失败
+    String body = "case \"$*\" in *vm.selinux=strict*) " + ON + "echo 'init: InitFatalReboot: signal 6'; exit %d;; esac; " + DESK + "exit 0";
+    for (int exit : new int[] {99, 134}) {
+      String[] b = boot(String.format(body, exit));
+      assertEquals(2, b.length);
+      assertTrue(b[1], strict(b[0]) && loose(b[1]));
+      assertTrue(f.isDirectory());
+      if (exit == 99)  // 停掉再开的那条路会换新的日志
+        assertTrue(e.exportLog(), e.exportLog().contains("记不下 SELinux 的情况") && e.exportLog().contains("App 重开以后会再用严格试一次"));
+      assertNotNull("界面照样说得出原因", e.selinuxRecord(c));
+      assertTrue("下一次点开机也是宽容", loose(boot(DESK + "exit 0")[0]));
+      e.setSelinux(c, SelinuxMode.STRICT);  // 再试一次
+      assertNull(e.selinuxRecord(c));
+    }
+  }
+
+  /** 开到一半记录没了：同一次点开机里严格也只许失败一次 */
+  @Test public void onlyOnceForOneTap() throws Exception {
+    e.setSelinux(c, SelinuxMode.STRICT);
+    String[] b = boot("case \"$*\" in *vm.selinux=strict*) " + ON + PANIC + ";; esac; [ $(wc -l <" + lib + "/boots) = 2 ] && { rm '" + new File(c.dir, SelinuxMode.FILE)
+        + "'; " + INIT + PANIC + "; }; " + DESK + "exit 0");
+    assertEquals(3, b.length);
+    assertTrue(strict(b[0]) && loose(b[1]));
+    assertTrue(b[2], loose(b[2]));
+  }
+
+  private static final String NO_DATA = "echo \"init: Got shutdown_command 'reboot,mount_userdata_failed' Calling HandlePowerctlMessage()\"; exit 99";
+
+  /** init 说 /data 没挂上，盘上没有出错的记录：可能是规则拦了 fsck、init。改用宽容再开，不吓人说数据坏了 */
+  @Test public void dataNotMountedButTheDiskIsFine() throws Exception {
+    e.setSelinux(c, SelinuxMode.STRICT);
+    String[] b = boot("case \"$*\" in *vm.selinux=strict*) " + ON + NO_DATA + ";; esac; " + DESK + "exit 0");
+    assertEquals(2, b.length);
+    assertTrue(strict(b[0]) && loose(b[1]));
+    assertEquals("数据分区没挂上，但没看到磁盘出错，多半是被规则拦了", e.selinuxRecord(c).why);
+    assertFalse(e.exportLog(), e.exportLog().contains("恢复快照"));
+  }
+
+  /** 内核自己说盘上有错：不怪严格，也不再开 */
+  @Test public void dataReallyBroken() throws Exception {
+    e.setSelinux(c, SelinuxMode.STRICT);
+    String err = "echo 'EXT4-fs error (device ubdd): ext4_lookup:1700: inode #2: comm init: deleted inode referenced: 12'; ";
+    for (String end : new String[] {err + NO_DATA, err + PANIC, "echo 'Kernel panic - not syncing: EXT4-fs (ubdd): panic forced after error'; exit 134"}) {
+      String[] b = boot(ON + end);
+      assertEquals(end, 1, b.length);
+      assertNull(end, e.selinuxRecord(c));
+      assertTrue(e.status, e.status.contains("数据分区读写有问题") && e.status.contains("恢复快照"));
+    }
+  }
+
+  // ---- 卡住 ----
+
+  /** 开着不停、见到 reboot 才退出的内核；目录里有 go 时往前走一步 */
+  private static final String WAITS = "while :; do [ -f \"$0.go\" ] && { rm \"$0.go\"; echo \"init: ... started service 'servicemanager' has pid 5\"; }; "
+      + "IFS= read -r -t 0.05 l; r=$?; [ $r -gt 128 ] && continue; [ $r = 0 ] || exit 1; case \"$l\" in *'su 0 reboot'*) exit 99;; esac; done";
+
+  private void strictKernel(String wait) throws Exception {
+    kernelIs("case \"$*\" in *vm.selinux=strict*) " + ON + wait + ";; esac; " + DESK + "exit 0");
+    File f = new File(lib, "libumlandroid.so");
+    Files.write(f.toPath(), new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).replace("#!/bin/sh", "#!/bin/bash").getBytes(StandardCharsets.UTF_8));
+    e.start(c);
+    for (int i = 0; i < 1000 && !e.exportLog().contains("VMSEL labels ok"); i++) pump(1, 0);
+    assertTrue(e.exportLog(), e.running() && e.exportLog().contains("VMSEL labels ok"));
+  }
+
+  /** 真的等 n 个 10 毫秒，再让钟走 min 分钟 */
+  private static void pump(int n, int min) throws Exception {
+    for (int i = 0; i < n; i++) {
+      Thread.sleep(10);
+      shadowOf(Looper.getMainLooper()).idle();
+    }
+    if (min > 0) shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMinutes(min));
+  }
+
+  /** 卡着不动，不崩也不停：十分钟后替用户重启一次，换成宽容；不怪直通，也不算自动恢复 */
+  @Test public void stuckForever() throws Exception {
+    e.setSelinux(c, SelinuxMode.STRICT);
+    strictKernel(WAITS);
+    pump(20, 9);
+    assertTrue(e.running());
+    assertEquals(1, boots().length);
+    pump(1, 2);
+    idle();
+    assertEquals(e.exportLog(), 2, boots().length);
+    assertTrue(loose(boots()[1]));
+    assertEquals("开了 10 分钟还没到桌面，卡在「安卓 init 启动」", e.selinuxRecord(c).why);
+    assertFalse("不能说「App 不会停它」", e.exportLog().contains(BootDoctor.slowText()));
+    assertNull(e.recoveryWay(c));
+    assertEquals("那次的日志留着", 1, VmEngine.failedLogs(c).size());
+  }
+
+  /** 控制台也不理人：30 秒后停掉再开 */
+  @Test public void stuckAndDeaf() throws Exception {
+    e.setSelinux(c, SelinuxMode.STRICT);
+    strictKernel("exec sleep 600");
+    pump(20, 11);
+    pump(1, 1);
+    idle();
+    assertEquals(e.exportLog(), 2, boots().length);
+    assertTrue(loose(boots()[1]));
+  }
+
+  /** 慢，但还在往前走：先不动它；停住了才换 */
+  @Test public void slowButMoving() throws Exception {
+    e.setSelinux(c, SelinuxMode.STRICT);
+    strictKernel(WAITS);
+    pump(20, 9);
+    assertTrue(new File(lib, "libumlandroid.so.go").createNewFile());
+    pump(50, 2);
+    assertTrue(e.running() && e.bootSlow(c));
+    assertEquals(1, boots().length);
+    assertEquals(SelinuxMode.movingText(), e.slowText());
+    assertTrue(e.exportLog(), e.exportLog().contains(SelinuxMode.movingText()));
+    pump(1, 2);
+    idle();
+    assertEquals(2, boots().length);
+    assertEquals("开了 10 分钟还没到桌面，卡在「servicemanager（进程间通信）」", e.selinuxRecord(c).why);
+  }
+
+  /** 等了几分钟自己关掉的：下次用宽容，不再卡一次；刚开就关掉的不算 */
+  @Test public void givingUpBeforeTenMinutes() throws Exception {
+    e.setSelinux(c, SelinuxMode.STRICT);
+    strictKernel(WAITS);
+    pump(20, 1);
+    e.forceStop();
+    idle();
+    assertNull(e.selinuxRecord(c));
+    strictKernel(WAITS);
+    assertTrue(strict(boots()[0]));
+    pump(20, 4);
+    e.forceStop();
+    idle();
+    assertEquals("开了 4 分钟没到桌面，被你关掉了", e.selinuxRecord(c).why);
+    assertTrue(loose(boot(DESK + "exit 0")[0]));
+  }
+
+  /** 宽容时照旧：App 不停它 */
+  @Test public void aSlowPermissiveBootIsLeftAlone() throws Exception {
+    kernelIs(INIT + "exec sleep 600");
+    e.start(c);
+    for (int i = 0; i < 1000 && !e.running(); i++) pump(1, 0);
+    pump(20, 15);
+    assertTrue(e.running());
+    assertEquals(1, boots().length);
+    assertEquals(BootDoctor.slowText(), e.slowText());
+    e.forceStop();
+    idle();
+  }
 
   @Test public void oneFailureGoesBackToPermissive() throws Exception {
     e.setSelinux(c, SelinuxMode.STRICT);
@@ -259,7 +440,7 @@ public class SelinuxTest {
   // ---- 日志 ----
 
   @Test public void theWatchCountsOnlyWhatWasReallyStopped() {
-    SelinuxMode.Watch w = new SelinuxMode.Watch(true, true, null);
+    SelinuxMode.Watch w = new SelinuxMode.Watch(true, true, "");
     w.line(avc("read", "untrusted_app", "vm_hostfs", "dir", 0));
     w.line(avc("read", "vm_ctl", "system_data_file", "dir", 1));  // 单个宽容的域
     w.line("$ echo VMSEL_NOW$(echo =)$(getenforce)");
@@ -273,18 +454,18 @@ public class SelinuxTest {
     assertFalse(w.differs());
     w.line("VMSEL_NOW=Permissive");
     assertTrue("和内核说的不一样时听 getenforce 的", w.differs());
-    assertTrue(SelinuxMode.status(true, null, null, true, w).contains("虚拟机里实际是 Permissive"));
+    assertTrue(SelinuxMode.status(true, null, "", true, w).contains("虚拟机里实际是 Permissive"));
     w.line("VMSEL_NOW=Enforcing");
-    assertEquals("下次开机生效。现在实际是严格（getenforce 答 Enforcing）", SelinuxMode.status(true, null, null, true, w));
-    assertEquals("现在开着的是严格，下次开机换成宽容", SelinuxMode.status(false, null, null, true, w));
-    assertNull(SelinuxMode.status(false, null, null, false, w));
+    assertEquals("下次开机生效。现在实际是严格（getenforce 答 Enforcing）", SelinuxMode.status(true, null, "", true, w));
+    assertEquals("现在开着的是严格，下次开机换成宽容", SelinuxMode.status(false, null, "", true, w));
+    assertNull(SelinuxMode.status(false, null, "", false, w));
     for (int i = 0; i < 5000; i++) w.line(avc("read", "a" + i, "b", "file", 0));
     assertTrue(w.kinds() <= 600);
   }
 
   @Test public void theLastBootInTheLogFile() throws Exception {
-    String log = SelinuxMode.bootLine(true, true, null, null) + "\nVMSEL on labels=3\n" + avc("read", "a", "b", "file", 0) + "\n"
-        + SelinuxMode.bootLine(true, false, new SelinuxMode.Record("k", "停在哪", 1, false, 0, new ArrayList<>()), null) + "\nVMSEL_NOW=Permissive\n";
+    String log = SelinuxMode.bootLine(true, true, null, "") + "\nVMSEL on labels=3\n" + avc("read", "a", "b", "file", 0) + "\n"
+        + SelinuxMode.bootLine(true, false, "停在哪", "") + "\nVMSEL_NOW=Permissive\n";
     SelinuxMode.Watch w = SelinuxMode.read(new StringReader(log));
     assertTrue(w.chosen && !w.strict && !w.loaded && w.blocked == 0);
     assertEquals("Permissive", w.now);
@@ -292,16 +473,22 @@ public class SelinuxTest {
 
   /** 只有严格真的在用、又没有别的说法时才算到它头上 */
   @Test public void blameIsNarrow() {
-    SelinuxMode.Watch w = new SelinuxMode.Watch(true, true, null);
+    SelinuxMode.Watch w = new SelinuxMode.Watch(true, true, "");
     w.loaded = true;
     BootVerdict v = new BootVerdict();
     v.kind = BootVerdict.Kind.HOST_KILLED;
-    assertNull("手机杀的", SelinuxMode.blame(w, v, false, false, false));
+    assertNull("手机杀的", SelinuxMode.blame(w, v, false, false, 0));
     v.kind = BootVerdict.Kind.ASKED;
-    assertNull(SelinuxMode.blame(w, v, false, false, false));
-    assertNull("自己很快停掉的", SelinuxMode.blame(w, new BootVerdict(), false, true, false));
-    assertNotNull("等了很久才停的", SelinuxMode.blame(w, new BootVerdict(), false, true, true));
-    assertNull("到过桌面、好好的", SelinuxMode.blame(w, new BootVerdict(), true, false, false));
-    assertNull(SelinuxMode.blame(new SelinuxMode.Watch(true, false, null), new BootVerdict(), false, false, false));
+    assertNull(SelinuxMode.blame(w, v, false, false, 0));
+    assertNull("自己很快停掉的", SelinuxMode.blame(w, new BootVerdict(), false, true, SelinuxMode.WAIT_MS - 1));
+    assertEquals("等了一阵才停的", "开了 2 分钟没到桌面，被你关掉了", SelinuxMode.blame(w, new BootVerdict(), false, true, SelinuxMode.WAIT_MS));
+    assertNull("到过桌面、好好的", SelinuxMode.blame(w, new BootVerdict(), true, false, 0));
+    assertNull(SelinuxMode.blame(new SelinuxMode.Watch(true, false, ""), new BootVerdict(), false, false, 0));
+    w = new SelinuxMode.Watch(true, true, LOOSE);
+    w.loaded = true;
+    assertNotNull("只有这个参数：照样算到严格头上", SelinuxMode.blame(w, new BootVerdict().end(134, 3, false), false, false, 0));
+    w = new SelinuxMode.Watch(true, true, "selinux_permissive=1");
+    w.loaded = true;
+    assertNull("内核一定宽容的才不算", SelinuxMode.blame(w, new BootVerdict().end(134, 3, false), false, false, 0));
   }
 }

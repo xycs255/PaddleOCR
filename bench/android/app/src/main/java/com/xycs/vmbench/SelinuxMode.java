@@ -26,7 +26,7 @@ import org.json.JSONObject;
  * <p>宽容靠两个启动参数（内核补丁 0018 的 selinux_permissive=1，和 init 认的 androidboot.selinux=permissive）；严格就是两个都不带，另外带上
  * {@link #ARG}，让 vinit 把我们的规则和标签加进去（android/vinit/sel.h）。界面上「实际」写的是在虚拟机里跑 getenforce 得到的，不按选的猜。
  *
- * <p>保险：选了严格却没开到桌面（或者到了桌面以后系统服务反复崩溃），记一份 {@link Record}，下一次用宽容。只换这一次、不算
+ * <p>保险：选了严格却没开到桌面（自己停了、反复崩溃、卡住不动，或者到了桌面以后系统服务反复崩溃），记一份 {@link Record}，下一次用宽容。只换这一次、不算
  * {@link BootDoctor} 的次数，也不怪到直通和加速头上；宽容还是开不成，才轮到它从头数起。用户再点一次「严格」就清掉记录。
  */
 final class SelinuxMode {
@@ -41,7 +41,12 @@ final class SelinuxMode {
   static final String ABOUT = "安卓自己的一道防线：每个程序只准碰规则里写明的东西。\n\n"
       + "宽容：违反的只记录、不拦截，最不挑系统。坏处是程序被攻破、拿到 root 以后少一层阻拦，少数应用会拒绝运行。\n\n"
       + "严格：违反的真的拦下，和真手机一样。坏处是有的系统可能开不了机，个别功能可能用不了。App 自己的管理通道不受限制。\n\n"
-      + "严格还没有在手机上试过，所以默认宽容。没开到桌面会自动改用宽容。下次开机生效。";
+      + "严格还没有在手机上试过，所以默认宽容。开不成、或者卡住 " + CohostGuard.SLOW_MS / 60_000 + " 分钟以上，会自动改用宽容重开。下次开机生效。";
+
+  /** 严格开了这么久还没到桌面、用户等不下去自己关掉的，算没开成（平时十几秒到一两分钟）；更早关掉的说明不了什么 */
+  static final long WAIT_MS = 2 * 60_000L;
+  /** 开了 {@link CohostGuard#SLOW_MS} 以后，开机步骤又有这么久没往前走，就是卡住了 */
+  static final long STILL_MS = 3 * 60_000L;
 
   private SelinuxMode() {}
 
@@ -53,13 +58,24 @@ final class SelinuxMode {
     return strict ? "严格" : "宽容";
   }
 
-  /** 用户在附加内核参数里写了让它一直宽容的：选了严格也严格不了。没有是 null */
+  /** 用户在附加内核参数里写了让内核一直宽容的（补丁 0018）：选了严格也一定严格不了。没有是 null */
   static String forced(String extra) {
-    for (String a : extra.trim().split("\\s+")) {
+    for (String a : extra.trim().split("\\s+"))
       if (a.startsWith("selinux_permissive=") && Pattern.matches("1|[yYtT].*|[oO][nN].*", a.substring(19))) return a;
-      if (a.equals("androidboot.selinux=permissive")) return a;  // userdebug 的 init 认它
-    }
     return null;
+  }
+
+  /**
+   * 用户写了 androidboot.selinux=permissive 的：userdebug 的 init 认它，user 版的不认、照样打开严格。所以只能说「有的系统会」，
+   * 当成严格来看护，实际是什么听 getenforce 的。没有是 null
+   */
+  static String maybe(String extra) {
+    return Arrays.asList(extra.trim().split("\\s+")).contains(LOOSE.get(1)) ? LOOSE.get(1) : null;
+  }
+
+  /** 用户在里面写了想要宽容，不管管不管用 */
+  static boolean asksLoose(String extra) {
+    return forced(extra) != null || maybe(extra) != null;
   }
 
   /** 把启动参数改成这次要用的。宽容时一个字都不动，和以前一模一样 */
@@ -69,11 +85,15 @@ final class SelinuxMode {
     cmd.add(ARG);
   }
 
-  static String bootLine(boolean chosen, boolean strict, Record r, String forced) {
-    String b = TAG + "选的是" + title(chosen) + "，这次用" + title(strict);
-    if (chosen && !strict && r != null) b += "（" + r.why + "）";
-    return strict && forced != null ? b + "，但附加内核参数里有 " + forced + "，实际还是宽容" : b;
+  /** why = 选了严格却用宽容的原因，没有是 null */
+  static String bootLine(boolean chosen, boolean strict, String why, String extra) {
+    String b = TAG + "选的是" + title(chosen) + "，这次用" + title(strict), f = forced(extra), m = maybe(extra);
+    if (chosen && !strict && why != null) b += "（" + why + "）";
+    if (!strict) return b;
+    return f != null ? b + "，但附加内核参数里有 " + f + "，实际还是宽容" : m != null ? b + "，附加内核参数里有 " + m + "，" + MAYBE : b;
   }
+
+  private static final String MAYBE = "有的系统会因此保持宽容，以开到桌面后问到的 getenforce 为准";
 
   // ---- 一次开机 ----
 
@@ -91,8 +111,8 @@ final class SelinuxMode {
     }
 
     boolean chosen, strict;
-    /** 附加参数里让它宽容的那个 */
-    String forced;
+    /** 附加参数里一定让它宽容的那个，和有的系统才认的那个 */
+    final String forced, maybe;
     /** vinit 说做不到的原因（它的英文代号），没有是 null */
     String failed;
     boolean loaded;
@@ -109,15 +129,17 @@ final class SelinuxMode {
     private final Map<String, Hit> hits = new LinkedHashMap<>();
     private final LogDigest.Loops after = new LogDigest.Loops();
 
-    Watch(boolean chosen, boolean strict, String forced) {
+    /** extra = 这次开机的附加内核参数 */
+    Watch(boolean chosen, boolean strict, String extra) {
       this.chosen = chosen;
       this.strict = strict;
-      this.forced = forced;
+      forced = SelinuxMode.forced(extra);
+      maybe = SelinuxMode.maybe(extra);
     }
 
-    /** 真的会拦的：选了、这次用了、附加参数也没让它宽容 */
+    /** 要当成真的会拦的：选了、这次用了、内核没被要求一直宽容，也没有问到它其实是宽容 */
     boolean enforcing() {
-      return strict && forced == null;
+      return strict && forced == null && !now.equals("Permissive");
     }
 
     synchronized void line(String l) {
@@ -205,13 +227,13 @@ final class SelinuxMode {
 
   /** 从日志文件里重新数一遍（App 重开过、看的是别的那台） */
   static Watch read(Reader in) throws IOException {
-    Watch w = new Watch(false, false, null);
+    Watch w = new Watch(false, false, "");
     BufferedReader r = new BufferedReader(in);
     for (String l; (l = r.readLine()) != null;) {
       int i = l.indexOf(TAG + "选的是");
       if (i >= 0) {  // 同一个文件里可能有几次开机：只要最后一次
         String s = l.substring(i + TAG.length());
-        w = new Watch(s.startsWith("选的是严格"), s.contains("这次用严格"), s.contains("实际还是宽容") ? "附加参数" : null);
+        w = new Watch(s.startsWith("选的是严格"), s.contains("这次用严格"), s.contains("实际还是宽容") ? LOOSE.get(0) : s.contains(MAYBE) ? LOOSE.get(1) : "");
       } else w.line(l);
     }
     return w;
@@ -221,19 +243,31 @@ final class SelinuxMode {
 
   /**
    * 这次没开成要不要算到严格头上；不算是 null。只看是不是严格、有没有别的说法，不猜是哪条规则：算错了也只是下次用宽容开一次，用户随时能选回来。
-   * asked = 用户停的；slow = 开了很久。
+   * asked = 用户停的；ms = 开了多久。
    */
-  static String blame(Watch w, BootVerdict v, boolean reached, boolean asked, boolean slow) {
+  static String blame(Watch w, BootVerdict v, boolean reached, boolean asked, long ms) {
     if (w == null || !w.strict) return null;
     if (w.failed != null) return failText(w.failed);
     if (w.giveUp != null) return w.giveUp;
     if (!w.enforcing()) return null;
     if (reached) return w.crashSaid ? w.crashText() : null;
-    if (asked) return slow || v.stuck() || v.looping() ? v.cause() : null;
-    if (v.kind == BootVerdict.Kind.ASKED || v.kind == BootVerdict.Kind.DATA_ERROR) return null;
-    if (v.kind == BootVerdict.Kind.HOST_KILLED && !v.looping()) return null;
     if (!w.loaded) return null;  // 还没到装规则那一步就停了：和它没关系
+    if (v.diskErrors()) return null;  // 盘上真的有错：换成宽容也一样，再开只会更糟
+    if (asked) return v.stuck() || v.looping() ? v.cause() : ms >= WAIT_MS ? "开了 " + ms / 60_000 + " 分钟没到桌面，被你关掉了" : null;
+    if (v.kind == BootVerdict.Kind.ASKED) return null;
+    if (v.kind == BootVerdict.Kind.HOST_KILLED && !v.looping()) return null;
+    // init 说挂不上，盘上却没有出错的记录：多半是检查、挂载磁盘的程序被规则拦了。别说成数据坏了
+    if (v.kind == BootVerdict.Kind.DATA_ERROR) return "数据分区没挂上，但没看到磁盘出错，多半是被规则拦了";
     return v.cause();
+  }
+
+  static String slowText(String stage) {
+    return "开了 " + CohostGuard.SLOW_MS / 60_000 + " 分钟还没到桌面，卡在「" + stage + "」";
+  }
+
+  /** 开了很久，可是还在往前走 */
+  static String movingText() {
+    return "SELinux 严格：开了 " + CohostGuard.SLOW_MS / 60_000 + " 分钟还没到桌面，还在往前走。要是卡住 " + STILL_MS / 60_000 + " 分钟不动，App 会重启它，改用宽容";
   }
 
   static String failText(String code) {
@@ -281,9 +315,7 @@ final class SelinuxMode {
       try {
         String s = new JSONObject().put("key", key).put("why", why).put("time", time).put("cannot", cannot).put("blocked", blocked)
             .put("denied", new JSONArray(denied)).toString(2);
-        File tmp = new File(f.getPath() + ".tmp");
-        Files.write(tmp.toPath(), s.getBytes(StandardCharsets.UTF_8));
-        if (!tmp.renameTo(f)) throw new IOException("写不了 " + f.getName());
+        SparseFiles.writeAtomic(f, s.getBytes(StandardCharsets.UTF_8));
       } catch (JSONException e) {
         throw new IOException(e);
       }
@@ -297,13 +329,16 @@ final class SelinuxMode {
   // ---- 给人看的 ----
 
   /** 设置里那一行下面的小字；没什么要说的是 null */
-  static String status(boolean chosen, Record r, String forced, boolean running, Watch w) {
+  static String status(boolean chosen, Record r, String extra, boolean running, Watch w) {
     if (chosen && r != null) return r.text() + "。" + (r.cannot ? "开机用的是宽容" : "现在用宽容开，想再试就重新选一次严格");
-    if (chosen && forced != null) return "附加内核参数里有 " + forced + "，开出来还是宽容";
-    if (!running || w == null) return null;
-    if (w.differs()) return "注意：这次开机用的是" + title(w.strict) + "，虚拟机里实际是 " + w.now;
-    if (chosen != w.strict) return "现在开着的是" + title(w.strict) + "，下次开机换成" + title(chosen);
-    return w.now.isEmpty() ? null : "下次开机生效。现在实际是" + title(w.now.equals("Enforcing")) + "（getenforce 答 " + w.now + "）";
+    String f = forced(extra), m = maybe(extra);
+    if (chosen && f != null) return "附加内核参数里有 " + f + "，开出来还是宽容";
+    if (running && w != null) {
+      if (w.differs()) return "注意：这次开机用的是" + title(w.strict) + "，虚拟机里实际是 " + w.now + (w.strict && w.maybe != null ? "（附加内核参数里有 " + w.maybe + "）" : "");
+      if (chosen != w.strict) return "现在开着的是" + title(w.strict) + "，下次开机换成" + title(chosen);
+      if (!w.now.isEmpty()) return "下次开机生效。现在实际是" + title(w.now.equals("Enforcing")) + "（getenforce 答 " + w.now + "）";
+    }
+    return chosen && m != null ? "附加内核参数里有 " + m + "，" + MAYBE : null;
   }
 
   /** 诊断摘要的一节 */
@@ -312,6 +347,7 @@ final class SelinuxMode {
     if (w != null) {
       b.append("；最近一次开机用的：").append(title(w.strict));
       if (w.forced != null) b.append("（附加内核参数让它一直宽容）");
+      else if (w.strict && w.maybe != null) b.append("（附加内核参数里有 ").append(w.maybe).append("，有的系统会因此保持宽容）");
       b.append("；实际：").append(w.actual()).append('\n');
       if (w.differs()) b.append("注意：实际的和用的不一样\n");
       if (w.failed != null) b.append("vinit 没加上规则：").append(w.failed).append('\n');

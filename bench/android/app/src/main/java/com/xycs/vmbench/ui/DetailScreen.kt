@@ -308,7 +308,7 @@ internal fun RecoveryCallout(c: VmConfig) {
         AppState.host.toast("下次开机再试严格")
       },
     )
-    if (slow) Callout(BootDoctor.slowText(), Tone.Neutral, Ic.Clock, CalloutStyle.Box)
+    if (slow) Callout(e.slowText(), Tone.Neutral, Ic.Clock, CalloutStyle.Box)
     if (way != null) Callout(
       (if (running) "这次自动换了方式：" else "下次开机自动换方式：") + way + "。你的设置没改", Tone.Neutral, Ic.Info, CalloutStyle.Box,
       action = if (e.busy && e.active()?.id == c.id || running && !e.booted()) null else recoveryRetry(c),
