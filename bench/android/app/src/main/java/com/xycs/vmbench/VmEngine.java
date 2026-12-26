@@ -2120,7 +2120,7 @@ public final class VmEngine {
       BootDoctor.Plan pl = plan;
       // 自己试的：停下来是说好的，不算意外；还没试完就接着开，不管走到哪一步、怎么停的
       boolean tried = trialStep != null && pl != null && !asked;
-      if (tried) kind = stage < DONE ? END_BOOT_FAILED : END_OFF;
+      if (tried) kind = stage < DONE && (pl.again || trial.adapt.run == RomAdapt.Run.FAILED) ? END_BOOT_FAILED : END_OFF;  // 太热、时间到了、以前到过桌面的，不能说成没开起来
       else if (trialing(c) != null) trialEnd("虚拟机没开起来");
       Retry nr = null;
       synchronized (this) {  // 接不接着开和「虚拟机没了」要一起定：中间不能有一刻看着像闲着
@@ -2171,6 +2171,7 @@ public final class VmEngine {
       // 严格模式没开成的那次不看：崩的多半是它弄的
       if (nr == null && adaptKnown != null && !trialBoot && !selBlamed && !bootMeasured) adaptObserve(c, adaptKnown, deskMs >= RomTrial.WATCH_MS);
       if (failed || kind == END_CRASHED || asked && gaveUp()) keepFailedLog(c, stage < DONE ? d : null);
+      if (tried && failed && kind == END_OFF) notFailed(c);
       if (kind == END_CRASHED) {
         toast("「" + c.name + "」" + status);
         VmService.notifyStopped(ctx, c, status);
@@ -3836,12 +3837,16 @@ public final class VmEngine {
     public final String result;
     /** 能复制的短报告；没试过是空串 */
     public final String report;
-    /** 用户看过这一轮的结果了；问过要不要自己试了 */
-    public final boolean told, asked;
+    /** 用户看过这一轮的结果了；问过要不要自己试了；/data 还是自己试时建的，用户没用过（平常开一次机就不是了，也就不能再自动试） */
+    public final boolean told, asked, mine;
+    /** 开机前就定好、没被用户关掉的有几处 */
+    public final int fixes;
     public final int tries, starts;
     public final List<AdaptRow> rows = new ArrayList<>();
 
-    TrialView(RomAdapt a, RomTrial t, String system) {
+    TrialView(RomAdapt a, RomTrial t, String system, int fixes) {
+      this.fixes = fixes;
+      mine = a.mine;
       state = a.run;
       last = t == null ? "" : t.last();
       doing = t == null ? "" : t.doing();
@@ -3869,7 +3874,7 @@ public final class VmEngine {
 
     @Override
     public String toString() {
-      return state + "\n" + progress + "\n" + last + "\n" + doing + "\n" + report + "\n" + told + asked + "\n" + rows;
+      return state + "\n" + progress + "\n" + last + "\n" + doing + "\n" + report + "\n" + told + asked + mine + fixes + "\n" + rows;
     }
   }
 
@@ -3877,7 +3882,9 @@ public final class VmEngine {
   public TrialView trialView(VmConfig c) {
     RomAdapt a = adaptOf(c);
     RomSlot rom = a == null ? null : romOf(c);
-    return rom == null ? null : new TrialView(a, trialing(c), rom.title());
+    if (rom == null) return null;
+    java.util.Set<String> off = a.skipped();
+    return new TrialView(a, trialing(c), rom.title(), (int) romFixes(c).stream().filter(x -> !off.contains(x.id())).count());
   }
 
   /** 开机前就定好的每一处改动，不含试出来的；不是厂商系统是空的。要读文件 */
@@ -4063,6 +4070,7 @@ public final class VmEngine {
     b.stage = stage;
     b.at = STAGES[stage][1];
     b.died = died;
+    b.watched = b.desk ? SystemClock.elapsedRealtime() - bootDoneAt : 0;
     if (v != null) {
       b.loops = v.looping() ? 1 : 0;
       if (b.evidence.isEmpty() && !b.desk) b.evidence = LogDigest.cut(Tombstones.mask(v.evidence.isEmpty() ? v.cause() : v.evidence), 200);
@@ -4081,6 +4089,7 @@ public final class VmEngine {
       return;
     }
     if (s.go == RomTrial.Do.END && !down && stage >= DONE) {
+      t.handOver();
       trialDone(c, s.text);
       memGive.booted();  // 试的时候没带的，这个不用重新开机
       VmService.update(ctx);  // 常驻的通知变回「运行中」
@@ -4149,6 +4158,12 @@ public final class VmEngine {
     return new BootDoctor.Plan(again, null, s.text);
   }
 
+  /** 没试完就停下的不算「上次没开起来」，日志照留。界面看的是失败记录有没有比 lastRun 新（VmFacts.lastBootFailed） */
+  private static void notFailed(VmConfig c) {
+    c.lastRun = System.currentTimeMillis() + 1;
+    c.save();
+  }
+
   /** 用户停的、重启的、开不下去的：这一轮到此为止。没在试就什么都不做 */
   private void trialEnd(String why) {
     VmConfig c = trialVm;
@@ -4157,6 +4172,7 @@ public final class VmEngine {
       if (t == null) return;
       t.stop(why);
       trialStep = null;
+      if (vm == null) notFailed(c);  // 停在两次开机中间
       trialDone(c, t.adapt.result);
     }
   }
@@ -4169,6 +4185,7 @@ public final class VmEngine {
     RomTrial.Step s = t.between(p, trialHot, trialAway);
     if (s.go == RomTrial.Do.AGAIN) return false;
     if (s.go == RomTrial.Do.END) {
+      notFailed(r.c);
       trialDone(r.c, s.text);
       VmService.notifyDone(ctx, "「" + r.c.name + "」没有试完", s.text);
       dropRetry(RomTrial.TAG + s.text, IDLE);

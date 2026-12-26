@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Looper
 import android.view.View
+import androidx.activity.compose.setContent
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -97,9 +98,10 @@ class RomTrialUiTest {
         .append(l(2 + i, pid, "E AndroidRuntime: java.lang.RuntimeException: Unable to create service com.oplus.demo.server.DemoService: java.lang.IllegalStateException: bluetooth adapter is null"))
     }
     File(lib, "crash.txt").writeText(b.toString())
+    File(lib, "fine.txt").writeText(b.lines().take(2).joinToString("\n") + "\n")
     val f = File(lib, "libumlandroid.so")
     f.writeText("#!/bin/sh\necho x >>$lib/boots\nn=$(wc -l <$lib/boots)\nfor a; do case \"\$a\" in initrd=*) cp \"\${a#initrd=}\" $lib/rd\$n;; esac; done\n" +
-      "crash() { cp $lib/crash.txt ${engine.shareDir()}/romlog/boot.txt; }\necho \"init: starting service 'console'...\"; echo 'init second stage started'\n$body\n")
+      "crash() { cp $lib/crash.txt ${engine.shareDir()}/romlog/boot.txt; }\nfine() { cp $lib/fine.txt ${engine.shareDir()}/romlog/boot.txt; }\necho \"init: starting service 'console'...\"; echo 'init second stage started'\n$body\n")
     assertTrue(f.setExecutable(true))
     File(lib, "boots").delete()
   }
@@ -190,14 +192,15 @@ class RomTrialUiTest {
 
   /** 问一次 → 第一次没成 → 停掉那个再开 → 到桌面、看满 → 说一句、列每处改动、拨开关。画面当场跟着变 */
   @Test fun fromTheQuestionToTheSwitches() {
-    kernel("if [ \$n = 1 ]; then crash; while read x; do :; done; fi; $desk")
+    kernel("if [ \$n = 1 ]; then crash; while read x; do :; done; fi; fine; $desk")
     var t = page(Route.Detail(c.id))
-    has(t, "App 自己改的地方\n没有")
+    has(t, "App 自己改的地方\n开机前 64 处")
     tap("开机")
     val d = AppState.dialog!!
     assertEquals("要不要让它自己试？", d.title)
+    assertTrue("不能反悔的写在最前面", d.message!!.startsWith("选「直接开机」，这台以后就不能再自动试了"))
     has(d.message!!, "大约 15 分钟", "会热", "屏幕要亮着", "不保证能到桌面")
-    assertEquals(listOf("让它自己试", "先不开机", "不用，直接开机"), listOf(d.confirm, d.cancel, d.extra))
+    assertEquals(listOf("让它自己试", "先不开机", "直接开机"), listOf(d.confirm, d.cancel, d.extra))
     assertFalse("还没答应就不开", engine.busy)
     AppState.dialog = null
     tap("开机")
@@ -227,6 +230,16 @@ class RomTrialUiTest {
     AppState.setTheme(2)
     shot("2-dark")
     AppState.setTheme(0)
+    // 从哪儿都进不了画面，小窗也不行
+    shadowOf(ctl.get().packageManager).setSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE, true)
+    t = page(Route.Detail(c.id), Route.Floating(c.id))
+    has(t, "「一加」正在自己试，试完才能进画面")
+    pipPending = true
+    AppState.go(Route.Screen(c.id))
+    page()
+    assertEquals(Route.Detail(c.id), AppState.top)
+    assertFalse(pipPending)
+    assertEquals("正在自己试，试完才能进画面", engine.slideTest.cannot())
     has(note().str(Notification.EXTRA_BIG_TEXT), "第 2 次", "上次：停在「", "这次：先不启动「DemoService」")
     t = page(Route.Home)
     has(t, "正在自己试", "看进度")
@@ -253,7 +266,7 @@ class RomTrialUiTest {
     assertEquals(setOf("prop:ro.demo.codecs"), engine.romFixesOff(c))
     has(page(), "有同一类的 media_codecs.xml。\n你关掉了", "别的 63 处")
     AppState.back()
-    has(page(), "什么都没改。", "App 自己改的地方\n没有")
+    has(page(), "没有试出要另外改的。", "App 自己改的地方\n开机前 63 处")
     tap("知道了")
     not(page(), "知道了", "看改了什么")
 
@@ -277,6 +290,7 @@ class RomTrialUiTest {
     val r = engine.trialView(c).report
     has(t, r)
     has(r, "PKX110 · ColorOS 16.0.7", "算数 2 次，一共开机 2 次", "第 1 次开机：停在「", "第 2 次开机：停在「", "不启动「DemoService」（com.oplus.demo）：撤掉了：停了以后还是一样", "结果：没开到桌面")
+    has(t, "平常开一次机以后，就不能再自动试了")
     assertTrue("不到一屏：\n$r", r.lines().size <= 12 && r.length < 700)
     shot("5-failed", 1300)
     var copied = ""
@@ -301,9 +315,50 @@ class RomTrialUiTest {
     AppState.dialog = null
     until { !engine.busy && !engine.running() }
     assertEquals(RomAdapt.Run.PAUSED, engine.trialView(c).state)
-    has(page(Route.Detail(c.id)), "没有试完", "什么都没改。", "看试的经过")
+    has(page(Route.Detail(c.id)), "没有试完", "没有试出要另外改的。", "看试的经过", "平常开一次机以后，就不能再自动试了")
     shot("6-stopped")
   }
+
+  /** 每次冒出一个新的：次数用完了还有没试的，不能说都试过了 */
+  @Test fun ranOutOfTries() {
+    kernel("sed \"s/Demo/Demo\$n/g\" $lib/crash.txt >${engine.shareDir()}/romlog/boot.txt; exit 3")
+    startTrial(c)
+    until { !engine.busy && !engine.running() && engine.trialOver(c) }
+    assertEquals(3, boots)
+    val t = page(Route.Detail(c.id))
+    has(t, "次数用完了，没试全", "次数用完了，还有 1 处没试，在「App 自己改的地方」", "App 自己改的地方\n2 处，1 条建议")
+    not(t, "都试过了")
+    shot("8-ran-out", 1300)
+  }
+
+  /** 问的那个弹窗，窄屏、普通和最大的字：不能反悔的那句不用滚就看得到，按钮不折行 */
+  private fun ask(name: String) {
+    askTrial(c)
+    val d = AppState.dialog!!
+    AppState.dialog = null
+    val focus = androidx.compose.ui.focus.FocusRequester()
+    ctl.get().runOnUiThread {
+      ctl.get().setContent {
+        AppTheme(false) { androidx.compose.foundation.layout.Box { DialogCard(d, "", {}, focus) {} } }
+      }
+    }
+    fun size() {
+      root.measure(View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(1440, View.MeasureSpec.EXACTLY))
+      root.layout(0, 0, 720, 1440)
+    }
+    repeat(4) {
+      size()
+      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+    }
+    val b = Bitmap.createBitmap(720, 1440, Bitmap.Config.ARGB_8888)
+    root.draw(Canvas(b))
+    File("build/ui-shots").mkdirs()
+    FileOutputStream(File("build/ui-shots", "trial-$name.png")).use { b.compress(Bitmap.CompressFormat.PNG, 100, it) }
+  }
+
+  @Test @Config(qualifiers = "w360dp-h720dp-xhdpi") fun askNarrow() = ask("0-ask-360")
+
+  @Test @Config(qualifiers = "w360dp-h720dp-xhdpi", fontScale = 1.6f) fun askNarrowBig() = ask("0-ask-360-big")
 
   /** 不用自己试：照平常开一次，以后不再问，/data 从这时起是用户的 */
   @Test fun saidNo() {

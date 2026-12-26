@@ -95,9 +95,15 @@ public final class RomTrial {
     public int sysDied;
     /** 最能说明原因的一句，没有是空串 */
     public String evidence = "";
-    /** 走到第几步，到没到桌面，开机少不了的服务有几个在反复退出，虚拟机是不是自己停了：引擎填 */
+    /** 日志里系统服务起来过几次，看没看到 zygote */
+    public int runs;
+    public boolean zygote;
+    /** 走到第几步，到没到桌面，开机少不了的服务有几个在反复退出，虚拟机是不是自己停了，到桌面以后看了多久：引擎填 */
     public int stage, loops;
     public boolean desk, died;
+    public long watched;
+    /** 撤回去以后又会崩的，比下一次时先算上 */
+    int owed;
     public String at = "";
 
     public void add(Crash c) {
@@ -116,9 +122,14 @@ public final class RomTrial {
       for (Crash c : crashes) if (c.machine == null && !c.system && by.get(c.what).size() >= 3) c.machine = "好几个应用同一句";
     }
 
+    /** 系统日志收到了。没收到时一处崩溃也看不到，不能当成好了 */
+    boolean read() {
+      return runs > 0 || zygote && !desk;
+    }
+
     /** 几处不同的崩溃，不算整机原因的和系统服务自己的（那个另外数） */
     int spots() {
-      int k = 0;
+      int k = owed;
       for (Crash c : crashes) if (c.machine == null && !c.system) k++;
       return k;
     }
@@ -151,12 +162,13 @@ public final class RomTrial {
   private static final String[][] ABORTS = {{"MediaProfiles", "fopen(", "media.settings.xml", ""}};
   private static final Pattern PKG = Pattern.compile("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+"), CLS = Pattern.compile("[A-Za-z0-9_$]+(\\.[A-Za-z0-9_$]+)+");
   /** 怎么崩都不停的包 */
-  private static final Pattern GUARD = Pattern.compile("(?:android|com\\.android\\.(?:systemui|phone|settings|launcher\\w*|server\\..*|providers\\..*|inputmethod\\..*|packageinstaller|permissioncontroller|shell|se|nfc|bluetooth|networkstack.*|vending)"
+  private static final Pattern GUARD = Pattern.compile("(?:android|com\\.android\\.(?:systemui|phone|settings|keychain|managedprovisioning|launcher\\w*|server\\..*|providers\\..*|inputmethod\\..*|packageinstaller|permissioncontroller|shell|se|nfc|bluetooth|networkstack.*|vending)"
       + "|com\\.google\\..*|com\\.oplus\\.(?:subsys|athena|exsystemservice|romupdate))(?:\\..*)?");
-  /** 包名、类名里带这些的也不停：桌面、输入法、账号、查找手机、支付、安全、认证、权限。宁可多挡 */
+  /** 包名、类名里带这些的也不停：桌面、输入法、账号、查找手机、支付、金融、安全、认证、权限、系统更新、设备管理。宁可多挡 */
   private static final Pattern GUARD_WORD = Pattern.compile(
-      "systemui|launcher|\\.home\\b|inputmethod|\\.ime\\b|keyboard|pinyin|account|find|wallet|pay|bank|secur|safe|lock|auth|cert|attest|integrity|drm|credential|passw|permission|finger|face|biometr|key(?:store|guard|mint|master)"
-          + "|crypt|identity|fido|simcard|uicc|telephon|installer|usim");
+      "systemui|launcher|\\.home\\b|\\binput|inputmethod|\\.ime\\b|keyboard|pinyin|account|find|wallet|pay|bank|secur|safe|lock|auth|cert|attest|integrity|drm|credential|passw|permission|finger|face|biometr|key(?:store|guard|mint|master)"
+          + "|crypt|identity|fido|simcard|uicc|telephon|installer|usim"
+          + "|soter|ifaa|keychain|usercenter|finshell|financ|trust|token|strongbox|widevine|\\bota|\\bsau|systemupdat|\\bupdater|provision|devicepolicy|deviceadmin|emergency");
 
   /** 是不是保护名单里的。home = 这个 ROM 自己说的桌面和输入法 */
   static boolean guarded(String pkg, String cls, Collection<String> home) {
@@ -215,6 +227,7 @@ public final class RomTrial {
    * full = 到了桌面、又看够了 {@link #WATCH_MS}。返回新提了几条建议
    */
   public static int observe(RomAdapt a, Boot b, Known k, boolean full) {
+    if (!b.read()) return 0;  // 什么也看不出来，上次的症状也留着
     synchronized (a) {
       for (Item i : a.on()) proof(i, b, full);
       int n = 0;
@@ -247,9 +260,11 @@ public final class RomTrial {
       why.append(up ? "走得更远了" : "停得更早了").append(b.at.isEmpty() ? "" : "：" + b.at);
       return up ? 1 : -1;
     }
-    int x = a.sysDied + (a.died ? 1 : 0), y = b.sysDied + (b.died ? 1 : 0);
+    boolean both = a.read() && b.read();
+    int x = (both ? a.sysDied : 0) + (a.died ? 1 : 0), y = (both ? b.sysDied : 0) + (b.died ? 1 : 0);
     if (x != y) return say(why, x - y, "系统服务重来了 " + y + " 次，上次 " + x + " 次");
     if (a.loops != b.loops) return say(why, a.loops - b.loops, "反复退出的服务 " + b.loops + " 个，上次 " + a.loops + " 个");
+    if (!both) return 0;  // 有一次没有日志，后面的比不了
     x = a.spots();
     y = b.spots();
     if (x != y) return say(why, x - y, "有 " + y + " 处崩溃，上次 " + x + " 处");
@@ -318,6 +333,8 @@ public final class RomTrial {
   private String last = "";
   /** 这次开机已经算过一次了，在接着看 */
   private boolean watching;
+  /** 这次开机带着的里面，有不该停的，已经撤了 */
+  private boolean undone;
   private Step end;
   /** 这次开机以前，上一次里崩过的 */
   private Set<String> prior = new HashSet<>();
@@ -347,7 +364,7 @@ public final class RomTrial {
   /** 这就要开一次了；先把 {@link #adapt} 存好再开。返回这次要带的 */
   public synchronized List<Item> boot() {
     starts++;
-    watching = false;
+    watching = undone = false;
     fresh.clear();
     prior = new HashSet<>(adapt.seen);
     sync();
@@ -380,10 +397,28 @@ public final class RomTrial {
     adapt.drop("还没试出结果");
     adapt.run = r;
     adapt.result = text;
-    if (r == Run.GOOD || r == Run.USABLE) adapt.mine = false;  // 从这时起是用户的了
     sync();
     return end = new Step(Do.END, text);
   }
+
+  /** 虚拟机留着给用户用了：从这时起 /data 是他的，不能再自动试。中途停下、没成的都不算，还可以重来 */
+  public synchronized void handOver() {
+    adapt.mine = false;
+  }
+
+  /** 到桌面以后才问得到桌面、输入法是谁，哪些是用户装的：先前按名字没认出来的，这时撤回来 */
+  private void recheck() {
+    for (Item i : adapt.both()) {
+      boolean own = known.own.contains(i.act.pkg());
+      if (!i.act.kind.equals(Act.STOP) || i.byUser || !own && !guarded(i.act.pkg(), i.act.cls(), known.home)) continue;
+      adapt.state(i, State.HINT, own ? "撤掉了：是你自己装的应用" : "撤掉了：是桌面、输入法这类不能停的");
+      fresh.remove(i);
+      base.owed++;
+      undone = true;
+    }
+  }
+
+  private static final String NO_LOG = "没收到系统日志";
 
   /**
    * 看完了一次开机（到桌面以后看了 {@link #WATCH_MS}，或者没开成）：正在试的留还是撤，再定接下来做什么。算一次。
@@ -396,7 +431,9 @@ public final class RomTrial {
     sync();
     List<Item> group = adapt.trying();
     StringBuilder why = new StringBuilder();
-    boolean worse = false;
+    boolean worse = false, far = base == null || b.desk && !base.desk || b.desk == base.desk && b.stage > base.stage;
+    // 「没再出现」要看得到日志、看够了时间才能说
+    String blind = !b.read() ? NO_LOG : b.desk && b.watched < WATCH_MS ? "没看够时间" : null;
     if (!group.isEmpty() && compare(base, b, why) < 0) {
       worse = true;
       alone.clear();
@@ -406,19 +443,21 @@ public final class RomTrial {
         for (Item i : group) adapt.state(i, State.HINT, "和别的一起试变差了，没单独试过");
       }
     } else {
-      base = b;
-      for (Item i : adapt.on()) proof(i, b, true);
+      if (far || b.read()) base = b;
+      for (Item i : adapt.on()) proof(i, b, blind == null);
       for (Item i : group) {
         if (b.still(i.act)) adapt.state(i, State.NO, "停了以后还是一样");
+        else if (blind != null && !far) adapt.state(i, State.HINT, blind + "，看不出有没有用");
         else {
-          adapt.state(i, State.ON, "");
+          adapt.state(i, State.ON, blind == null ? "" : "带着它走得更远了，" + blind + "，还不能算有效");
           if (i.state != State.ON) continue;  // 用户刚关掉
-          i.proof = 1;
+          i.proof = blind == null ? 1 : 0;
           fresh.add(i);
         }
       }
     }
-    String gone = group.isEmpty() || worse ? "" : healed(group);
+    String gone = group.isEmpty() || worse ? "" : blind != null ? "，" + blind : healed(group);
+    recheck();
     last = (b.desk ? "到了桌面" : "停在「" + b.at + "」") + (worse ? "，变差了（" + why + "）" : "") + gone;
     adapt.boot(last);
     Step s = next(b, worse);
@@ -434,12 +473,13 @@ public final class RomTrial {
   public synchronized Step settle(Boot b) {
     if (end != null) return end;
     boolean back = false;
+    recheck();
     for (Item i : fresh) {
       if (b.still(i.act)) adapt.state(i, State.NO, "停了以后过一阵还是一样");
-      else if (b.died || b.sysDied > base.sysDied) {
+      else if (b.died || b.read() && base.read() && b.sysDied > base.sysDied) {
         adapt.state(i, State.NO, "到桌面以后系统又停过，不知道是不是它，先撤掉");
         back = true;
-      }
+      } else if (i.proof == 0) proof(i, b, b.read() && b.watched >= WATCH_MS);
     }
     fresh.clear();
     if (!b.died) {
@@ -447,9 +487,13 @@ public final class RomTrial {
       if (s != null) return s;
     }
     List<String> bad = bad(b);
-    String tail = back ? "刚才改的撤掉了，关机再开一次生效" : "";
-    if (bad.isEmpty() && !back) return finish(Run.GOOD, "能用了，到桌面以后看了 " + LAST_MS / 60_000 + " 分钟没有大问题");
-    return finish(Run.USABLE, "能用，还有 " + Math.max(1, bad.size()) + " 处问题：" + String.join("；", bad.isEmpty() ? Collections.singletonList("系统又停过") : bad.subList(0, Math.min(3, bad.size()))) + (tail.isEmpty() ? "" : "。" + tail));
+    if (undone) bad.add("停过不该停的（桌面、输入法、你自己装的）");
+    else if (back && bad.isEmpty()) bad.add("系统又停过");
+    if (!bad.isEmpty())
+      return finish(Run.USABLE, "能用，还有 " + bad.size() + " 处问题：" + String.join("；", bad.subList(0, Math.min(3, bad.size()))) + (back || undone ? "。刚才改的撤掉了，关机再开一次生效" : ""));
+    if (!b.read()) return finish(Run.USABLE, "能开到桌面，" + NO_LOG + "，看不出有没有东西反复崩");
+    if (b.watched < LAST_MS) return finish(Run.USABLE, "能开到桌面，只看了" + (b.watched < 60_000 ? "不到 1" : " " + b.watched / 60_000) + " 分钟，时间到了，还没看到大问题");
+    return finish(Run.GOOD, "能用了，到桌面以后看了 " + LAST_MS / 60_000 + " 分钟没有大问题");
   }
 
   /** 还有没有要试的。没有、次数用完了是 null */
@@ -461,7 +505,7 @@ public final class RomTrial {
     } else {
       for (Map.Entry<Act, String> e : (worse ? picks(base, Collections.emptySet(), known) : picks(b, prior, known)).entrySet()) if (adapt.free(e.getKey())) l.put(e.getKey(), e.getValue());
     }
-    if (!worse) remember(adapt, b);
+    if (!worse && b.read()) remember(adapt, b);
     if (tries >= MAX) {
       for (Map.Entry<Act, String> e : l.entrySet()) if (adapt.free(e.getKey())) adapt.put(e.getKey(), State.HINT, e.getValue());  // 来不及试了，留给用户
       return null;
@@ -487,7 +531,7 @@ public final class RomTrial {
       if (core || c.n >= 3) l.add(c.proc + " 崩了 " + c.n + " 次");
     }
     if (!b.machines().isEmpty()) l.add("虚拟机的缺口：" + b.machines());
-    for (Map.Entry<String, Long> e : b.waits.entrySet()) if (base != null && !base.waits.containsKey(e.getKey())) l.add("反复等 " + name(e.getKey()) + "，" + e.getValue() / 1000 + " 秒");
+    for (Map.Entry<String, Long> e : b.waits.entrySet()) if (base.read() && !base.waits.containsKey(e.getKey())) l.add("反复等 " + name(e.getKey()) + "，" + e.getValue() / 1000 + " 秒");
     return l;
   }
 
@@ -498,9 +542,17 @@ public final class RomTrial {
     return n == 0 ? "，原来那处崩溃没再出现" : n == group.size() ? "，原来那处崩溃还在" : "，原来的崩溃有的还在";
   }
 
+  /** 还有没有别的办法：单子上有没试过的，不能说都试过了 */
+  private String can(Boot b) {
+    if (adapt.all().isEmpty()) return b.read() ? "没有看到 App 能自己改的" : NO_LOG + "，看不出 App 能改什么";
+    int left = 0;
+    for (Item i : adapt.all()) if (i.state == State.HINT) left++;
+    return left == 0 ? "能自己改的都试过了" : (tries >= MAX ? "次数用完了，" : "") + "还有 " + left + " 处没试，在「App 自己改的地方」";
+  }
+
   private String failed(Boot b) {
     String m = b.machines();
-    return "没开到桌面，停在「" + b.at + "」。" + (m.isEmpty() ? "" : "这是虚拟机的缺口（" + m + "），不是你的包坏了，换设置没有用。") + (adapt.all().isEmpty() ? "没有看到 App 能自己改的" : "能自己改的都试过了") + (b.evidence.isEmpty() ? "" : "。关键的一句：" + b.evidence);
+    return "没开到桌面，停在「" + b.at + "」。" + (m.isEmpty() ? "" : "这是虚拟机的缺口（" + m + "），不是你的包坏了，换设置没有用。") + can(b) + (b.evidence.isEmpty() ? "" : "。关键的一句：" + b.evidence);
   }
 
   /** 这次开机不算数，原样再开：怪的是别的（SELinux 严格），或者系统自己要重启一次 */
@@ -523,9 +575,9 @@ public final class RomTrial {
     return again("虚拟机被手机关掉了，不算这个系统的错");
   }
 
-  /** 用户停的、手机太热这些：停在这儿，以后可以重新来一轮。能用的那几条留着 */
+  /** 用户停的、手机太热这些：停在这儿，以后可以重新来一轮，到过桌面也一样。能用的那几条留着 */
   public synchronized Step stop(String why) {
-    return end != null ? end : finish(base != null && base.desk ? Run.USABLE : Run.PAUSED, why + "，没有试完");
+    return end != null ? end : finish(Run.PAUSED, why + "，没有试完" + (base != null && base.desk ? "。到过桌面" : ""));
   }
 
   /** 开不下去、再开只会更糟的（数据分区坏了、系统要清空数据） */

@@ -45,11 +45,13 @@ public class RomTrialTest {
     return c;
   }
 
-  /** stage 到哪、到没到桌面；每个组件崩两次 */
+  /** stage 到哪、到没到桌面；每个组件崩两次。日志收到了，到了桌面的看满了时间 */
   private static Boot boot(int stage, boolean desk, String... comps) {
     Boot b = new Boot();
     b.stage = stage;
     b.desk = desk;
+    b.runs = 1;
+    b.watched = desk ? RomTrial.LAST_MS : 0;
     b.at = "第 " + stage + " 步";
     for (String c : comps) b.crashes.add(crash(c, 2, null));
     return b;
@@ -79,7 +81,9 @@ public class RomTrialTest {
     s = t.settle(boot(9, true));
     assertEquals(s.text, Do.END, s.go);
     assertEquals(Run.GOOD, a.run);
-    assertFalse("从这时起 /data 是用户的了", a.mine);
+    assertTrue(a.mine);
+    t.handOver();
+    assertFalse("留着给用户用了，从这时起 /data 是他的", a.mine);
     assertEquals(State.ON, item(A).state);
     assertEquals("暂时有效，只看到一次", item(A).effect());
     assertEquals(2, a.tries);
@@ -169,6 +173,128 @@ public class RomTrialTest {
     assertEquals(3, boots);
     assertEquals(Do.END, s.go);
     assertEquals(State.HINT, item(C).state);
+    assertEquals(Run.FAILED, a.run);
+    assertTrue("还有一处没试，不能说都试过了：" + s.text, s.text.contains("。次数用完了，还有 1 处没试，在「App 自己改的地方」") && !s.text.contains("都试过了"));
+  }
+
+  /** 到过桌面以后停下的（用户停的、太热、在后台太久）：没有试完，还可以重新来 */
+  @Test public void stoppedAfterTheDesktop() {
+    begin();
+    t.boot();
+    assertEquals(Do.AGAIN, t.judge(boot(9, true, A)).go);
+    t.boot();
+    Step s = t.stop("手机太热了");
+    assertEquals("手机太热了，没有试完。到过桌面", s.text);
+    assertEquals(Run.PAUSED, a.run);
+    assertTrue(a.mine);
+    assertEquals(State.HINT, item(A).state);
+  }
+
+  /** 时间到了，才到桌面一会儿：不能说看够了，正在试的也不算有效 */
+  @Test public void notEnoughTimeToSay() {
+    begin();
+    t.boot();
+    t.judge(boot(9, true, A));
+    t.boot();
+    t.spent(RomTrial.TOTAL_MS);
+    Boot b = boot(9, true);
+    b.watched = 5000;
+    assertEquals(Do.WATCH, t.judge(b).go);
+    assertEquals(State.HINT, item(A).state);
+    assertEquals("没看够时间，看不出有没有用", item(A).effect());
+    b.watched = 10_000;
+    Step s = t.settle(b);
+    assertEquals(Run.USABLE, a.run);
+    assertEquals("能开到桌面，只看了不到 1 分钟，时间到了，还没看到大问题", s.text);
+
+    // 看了两分钟以上、不到五分钟
+    a = RomAdapt.of(null, "rom1", 163);
+    begin();
+    t.boot();
+    t.judge(boot(9, true, A));
+    t.boot();
+    b = boot(9, true);
+    b.watched = 200_000;
+    t.judge(b);
+    assertEquals("暂时有效，只看到一次", item(A).effect());
+    assertEquals("能开到桌面，只看了 3 分钟，时间到了，还没看到大问题", t.settle(b).text);
+
+    // 不带它到不了桌面的：留着，不然关机再开就又到不了，但不说有效
+    a = RomAdapt.of(null, "rom1", 163);
+    begin();
+    t.boot();
+    t.judge(boot(5, false, A));
+    t.boot();
+    b = boot(9, true);
+    b.watched = 5000;
+    t.judge(b);
+    assertEquals(State.ON, item(A).state);
+    assertEquals("带着它走得更远了，没看够时间，还不能算有效", item(A).effect());
+  }
+
+  /** 日志没收到：一处崩溃也看不到，不能当成好了；也不能拿它和看得到的比 */
+  @Test public void noLogIsNotGoodNews() {
+    begin();
+    t.boot();
+    Boot b = boot(9, true);
+    b.runs = 0;
+    assertEquals(Do.WATCH, t.judge(b).go);
+    Step s = t.settle(b);
+    assertEquals(Run.USABLE, a.run);
+    assertEquals("能开到桌面，没收到系统日志，看不出有没有东西反复崩", s.text);
+
+    a = RomAdapt.of(null, "rom1", 163);
+    begin();
+    t.boot();
+    t.judge(boot(9, true, A));
+    t.boot();
+    assertEquals(Do.WATCH, t.judge(b).go);
+    assertEquals("没收到系统日志，看不出有没有用", item(A).effect());
+    assertTrue(t.last().isEmpty() && a.boots.get(1).equals("到了桌面，没收到系统日志"));
+
+    a = RomAdapt.of(null, "rom1", 163);
+    a.put(Act.stop("com.oplus.gesture", "com.oplus.gesture.Svc"), State.ON, "x");
+    a.seen.add("上次的");
+    assertEquals(0, RomTrial.observe(a, b, k, true));
+    assertEquals("平常开机也不加", 0, item(A).proof);
+    assertEquals(1, a.seen.size());
+    Boot z = boot(5, false);
+    z.runs = 0;
+    begin();
+    t.boot();
+    assertTrue(t.judge(z).text, t.over().text.contains("能自己改的都试过了"));
+    a = RomAdapt.of(null, "rom1", 163);
+    begin();
+    t.boot();
+    assertTrue(t.judge(z).text, t.over().text.contains("没收到系统日志，看不出 App 能改什么"));
+  }
+
+  /** 第一次没到桌面，不知道输入法是谁，试着停了；到了桌面问出来了：撤回来，说清楚要重开，也不说好了 */
+  @Test public void theKeyboardIsFoundOutLater() {
+    String ime = "com.oplus.words com.oplus.words.Svc";
+    for (int late = 0; late < 2; late++) {
+      a = RomAdapt.of(null, "rom1", 163);
+      k.home.clear();
+      begin();
+      t.boot();
+      t.judge(boot(5, false, ime, A));
+      assertEquals(Arrays.asList(ime, A), stops(t.boot()));
+      if (late == 0) k.home.add("com.oplus.words");
+      assertEquals(Do.WATCH, t.judge(boot(9, true)).go);
+      k.home.add("com.oplus.words");
+      Step s = t.settle(boot(9, true));
+      assertEquals(Arrays.asList(A), stops(a.on()));
+      assertEquals("撤掉了：是桌面、输入法这类不能停的", item(ime).effect());
+      assertEquals(Run.USABLE, a.run);
+      assertTrue(s.text, s.text.startsWith("能用，还有 1 处问题：停过不该停的") && s.text.endsWith("。刚才改的撤掉了，关机再开一次生效"));
+    }
+    a.set("stop " + ime, true);
+    k.home.clear();
+    begin();
+    t.boot();
+    k.home.add("com.oplus.words");
+    t.judge(boot(9, true));
+    assertEquals("用户自己打开的听他的", State.ON, item(ime).state);
   }
 
   /** 不算数的也有上限：SELinux 退回、系统自己重启，怎么混着来都不会一直开下去 */
@@ -280,6 +406,14 @@ public class RomTrialTest {
     assertEquals(s.text, Do.END, s.go);
     assertTrue(a.all().isEmpty());
     assertTrue("说清是我们的缺口", s.text.contains("这是虚拟机的缺口（建不出线程），不是你的包坏了"));
+  }
+
+  /** 指纹支付、证书、账号、金融、系统更新、输入法、设备管理：名字对得上就不动。厂商那两个真的反复崩的还能停 */
+  @Test public void theProtectedNames() {
+    for (String p : ("com.tencent.soter.soterserver org.ifaa.android.manager org.ifaa.aidl.manager com.android.keychain com.heytap.usercenter com.finshell.fin com.oplus.ota com.oplus.sau com.baidu.input_oppo "
+        + "com.android.managedprovisioning com.oplus.trustservice com.x.tokenservice com.oplus.devicepolicy com.android.emergency com.oplus.romupdate").split(" ")) assertFalse(p, RomTrial.allowed(Act.stop(p, p + ".Svc")));
+    for (String s : RomSlot.COMPONENTS_OFF) assertTrue(s, RomTrial.allowed(Act.stop(s.split(" ")[0], s.split(" ")[1])));
+    assertTrue(RomTrial.allowed(Act.stop("org.codeaurora.ims", "org.codeaurora.ims.ImsService")));
   }
 
   /** 三个以上的包同一句：整机的原因 */
@@ -449,6 +583,36 @@ public class RomTrialTest {
     assertEquals(Arrays.asList(A), stops(n.on()));
     assertTrue(n.trying().isEmpty() && !n.mine && n.seen.isEmpty());
     assertNull(RomAdapt.dataChanged("坏的"));
+  }
+
+  /** 放进备份的：能用的、用户关掉的。读回来还要过名单，别的 ROM 的不要；再长也装得下 */
+  @Test public void whatGoesIntoABackup() {
+    assertNull(RomAdapt.backup(a.text()));
+    begin();
+    t.boot();
+    t.judge(boot(5, false, A, C));
+    t.boot();
+    t.judge(boot(6, false, B));
+    a.set("stop " + C, false);
+    a.fix("prop:x.y", false);
+    String s = RomAdapt.backup(a.text());
+    assertTrue(s, !s.contains("battery") && !s.contains("RUNNING"));
+    RomAdapt b = RomAdapt.of(RomAdapt.restore(s, "rom1"), "rom1", 163);
+    assertEquals(Arrays.asList(A), stops(b.on()));
+    assertEquals(2, b.all().size());
+    assertEquals(Collections.singleton("prop:x.y"), b.skipped());
+    assertTrue(!b.mine && b.asked && b.run == Run.NONE && !b.stale());
+    assertNull(RomAdapt.restore(s, "rom2"));
+    assertNull(RomAdapt.restore("坏的", "rom1"));
+    // 备份谁都能改
+    b = RomAdapt.of(RomAdapt.restore(s.replace("com.oplus.gesture", "com.android.systemui").replace("\"mine\": false", "\"mine\": true").replace("\"NONE\"", "\"RUNNING\""), "rom1"), "rom1", 163);
+    assertTrue(b.on().isEmpty() && !b.mine && b.run != Run.RUNNING);
+    String big = new String(new char[300]).replace('\0', '长');
+    a = RomAdapt.of(null, "rom1", 163);
+    for (int i = 0; i < 64; i++) a.put(Act.stop("com.oplus.x" + i, "com.oplus.x" + i + ".S"), State.ON, big);
+    s = RomAdapt.backup(a.text());
+    assertTrue(s.length() <= RomAdapt.BACKUP_MAX);
+    assertEquals(64, RomAdapt.of(s, "rom1", 163).on().size());
   }
 
   /** 不管多怪，摘要里只有一行 */

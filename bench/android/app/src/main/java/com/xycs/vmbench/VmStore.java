@@ -525,6 +525,10 @@ public final class VmStore {
         if (pr != null) pr.step(done, all);
       });
       h.fill(t, maxCpus(), totalRamMb());
+      SystemImport g = gsiOf(t);
+      com.xycs.vmbench.rom.RomSlot rom = g == null ? null : g.rom();
+      String ad = h.adapt() == null || rom == null ? null : com.xycs.vmbench.rom.RomAdapt.restore(h.adapt(), com.xycs.vmbench.rom.RomAdapt.key(rom.text()));
+      if (ad != null) SparseFiles.writeAtomic(new File(t.dir, com.xycs.vmbench.rom.RomAdapt.FILE), ad.getBytes(java.nio.charset.StandardCharsets.UTF_8));
       t.name = freeName(h.name);
       // 编号跟着备份走，和导出时是同一部手机；旧备份里没有就给新的，这部手机上已经有一台用着的也换新的
       t.ident = h.ident();

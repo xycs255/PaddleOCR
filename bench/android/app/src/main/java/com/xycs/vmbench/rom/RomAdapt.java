@@ -194,8 +194,8 @@ public final class RomAdapt {
         if (!RomTrial.allowed(act)) continue;  // 名单后来收紧了，或者文件坏了：不照做
         Item it = new Item(act, State.valueOf(o.getString("state")));
         it.byUser = o.optBoolean("byUser");
-        it.why = o.optString("why");
-        it.note = o.optString("note");
+        it.why = cut(o.optString("why"));
+        it.note = cut(o.optString("note"));
         it.proof = o.optInt("proof");
         a.items.put(act.id(), it);
       }
@@ -381,6 +381,45 @@ public final class RomAdapt {
     }
   }
 
+  /** 放进备份的那一份最多这么多字节，备份的头装不下更多 */
+  static final int BACKUP_MAX = 30_000;
+
+  /**
+   * 放进备份的：能用的、用户关掉的，加上开机前那些里用户关掉的。试的经过和建议不带。没有要带的、读不懂是 null。
+   * 读回来照样经 {@link #of}：不是同一个 ROM 的、名单不许的都不要
+   */
+  public static String backup(String text) {
+    try {
+      JSONObject j = new JSONObject(text);
+      RomAdapt a = of(text, j.getString("rom"), j.optInt("app"));
+      RomAdapt n = new RomAdapt(a.rom, a.now);
+      n.asked = true;
+      n.recheck = a.recheck;
+      n.skip.addAll(a.skip);
+      for (Item i : a.in(State.ON, State.OFF)) n.items.put(i.act.id(), i);
+      if (n.items.isEmpty() && n.skip.isEmpty()) return null;
+      if (size(n) > BACKUP_MAX) for (Item i : n.items.values()) i.why = i.note = "";
+      return size(n) > BACKUP_MAX ? null : n.text();
+    } catch (JSONException e) {
+      return null;
+    }
+  }
+
+  /** 从备份里读回来的，rom = 这台手机上那个系统的指纹。对不上、没有能用的是 null */
+  public static String restore(String text, String rom) {
+    try {
+      RomAdapt a = of(text, rom, new JSONObject(text).optInt("app"));
+      a.dataChanged();
+      return a.items.isEmpty() && a.skip.isEmpty() ? null : a.text();
+    } catch (JSONException e) {
+      return null;
+    }
+  }
+
+  private static int size(RomAdapt a) {
+    return a.text().getBytes(StandardCharsets.UTF_8).length;
+  }
+
   // ---- 给人看 ----
 
   private static String cut(String s) {
@@ -400,7 +439,7 @@ public final class RomAdapt {
     StringBuilder b = new StringBuilder("自己试（App ").append(now).append("）：").append(system).append('\n');
     b.append("算数 ").append(tries).append(" 次，一共开机 ").append(starts).append(" 次，用了 ").append((usedMs + 30_000) / 60_000).append(" 分钟\n");
     for (int i = 0; i < boots.size(); i++) b.append("第 ").append(i + 1).append(" 次开机：").append(boots.get(i)).append('\n');
-    if (items.isEmpty()) b.append("什么都没改\n");
+    if (items.isEmpty()) b.append("没有试出要另外改的\n");
     int n = 0;
     for (Item i : items.values()) {
       if (++n > 9) break;
@@ -417,7 +456,7 @@ public final class RomAdapt {
     if (run == Run.NONE) b.append("没有试过");
     else b.append("算数 ").append(tries).append(" 次，一共开了 ").append(starts).append(" 次，用了 ").append((usedMs + 30_000) / 60_000).append(" 分钟");
     for (Item i : items.values()) b.append("；").append(i.act.kind.equals(Act.STOP) ? "停 " + i.act.pkg() + "/" + i.act.brief() : i.act.title()).append("（").append(i.effect()).append("）");
-    if (items.isEmpty()) b.append("；什么都没改");
+    if (items.isEmpty()) b.append("；没有试出要另外改的");
     if (!boots.isEmpty()) b.append("；每次：").append(String.join(" → ", boots));
     if (recheck) b.append("；App 更新过，还没重新验");
     if (!result.isEmpty()) b.append("；结果：").append(result);

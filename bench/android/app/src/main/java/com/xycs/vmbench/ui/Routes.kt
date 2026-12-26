@@ -1,6 +1,8 @@
 package com.xycs.vmbench
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 
 /**
  * 路由表：栈顶的 Route → 那一页的入口。各页的入口签名是固定的，页面自己的文件里只改入口里面的内容。
@@ -18,7 +20,13 @@ fun RouteHost(r: Route) {
     Route.NewSystem -> NewVmScreen()
     Route.NewHardware -> NewVmHardwareScreen()
     is Route.Detail -> withVm(r.id) { DetailScreen(it) }
-    is Route.Screen -> withVm(r.id) { VmScreenRoute(it) }
+    is Route.Screen -> withVm(r.id) { c ->
+      // 正在自己试的随时会自己重启，进去做的事会丢：从哪儿来的都送回它的页面看进度
+      if (remember(c.id) { engine.trialOn(c) }) LaunchedEffect(c.id) {
+        pipPending = false
+        AppState.reset(Route.Detail(c.id))
+      } else VmScreenRoute(c)
+    }
     is Route.VmSettings -> withVm(r.id) { VmSettingsScreen(it) }
     is Route.DeviceInfo -> withVm(r.id) { DeviceInfoScreen(it) }
     is Route.Engine -> withVm(r.id) { EngineScreen(it) }

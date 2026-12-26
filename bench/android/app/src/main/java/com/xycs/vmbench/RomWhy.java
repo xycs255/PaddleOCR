@@ -141,6 +141,9 @@ final class RomWhy {
   /** 这一轮的 zygote 和系统服务的进程号；系统服务起过几次；它记的应用进程：进程号 → 名字、组件的包 */
   private String zygote = "", sys = "";
   private int runs;
+  /** 以前几轮的系统服务。真的换过就死了，再也不会写日志；又说话了，就是换的那次是冒充的。这一轮里认过组件的崩溃留着，好收回 */
+  private final Set<String> old = new HashSet<>();
+  private final List<Item> trusted = new ArrayList<>();
   private final Map<String, String[]> started = new LinkedHashMap<>();
   private static final Pattern CREATED = Pattern.compile("System server process (\\d{1,9}) has been created");
   /** am_proc_start 里为了哪个组件起的 */
@@ -183,6 +186,7 @@ final class RomWhy {
     String at = m.group(1), pid = m.group(3), tid = m.group(4), tag = m.group(6).trim(), msg = m.group(7), key = pid + "/" + tid + "/" + tag;
     char level = m.group(5).charAt(0);
     long now = ms(at, m.group(2));
+    if (!sys.isEmpty() && !pid.equals(sys) && (old.contains(pid) || tag.equals("am_proc_start") && !started.containsKey(pid))) fooled();
     if (level == 'F') {
       fatal(at, now, pid, tag, msg, key);
       return;
@@ -215,14 +219,17 @@ final class RomWhy {
       }
       return;
     }
-    // 应用起来以前谁也写不了日志，应用的进程号又都记着：它们冒充不了 zygote 和系统服务
+    // 应用自己的进程号记着，冒充不了。它另外拉起的子进程没有记，能写出这两行：真的系统服务一说话就露馅（fooled）
     if (tag.equals("boot_progress_start") && !started.containsKey(pid)) zygote = pid;
     if (tag.equals("Zygote") && pid.equals(zygote)) {
       Matcher q = CREATED.matcher(msg);
       if (q.matches()) {
+        if (!sys.isEmpty()) old.add(sys);
         sys = q.group(1);
+        old.remove(sys);
         runs++;
         started.clear();
+        trusted.clear();
       }
     }
     if (tag.equals("SystemServerTiming")) name(pid, "system_server");
@@ -241,6 +248,7 @@ final class RomWhy {
       finish(key);
       Item i = new Item(seq++, rank, at, tag, t.replace("*", "").trim());
       i.by = started.get(pid);
+      if (i.by != null) trusted.add(i);
       begin(key, i);
       return;
     }
@@ -250,6 +258,16 @@ final class RomWhy {
     }
     Item i = open.get(key);
     if (i != null && !java(i, t)) finish(key);
+  }
+
+  /** 有两个进程都像系统服务：分不清哪个是真的。这一轮认过的都不算，到下次真的重来之前也不再认，只报告 */
+  private void fooled() {
+    for (Item i : trusted) i.by = null;
+    trusted.clear();
+    started.clear();
+    old.add(sys);
+    sys = zygote = "";
+    runs--;
   }
 
   /** 一天里的第几毫秒 */
@@ -451,6 +469,8 @@ final class RomWhy {
       b.add(new RomTrial.Crash(proc, pkg, cls, flat(what), say(text, 160), i.rank == SYSTEM, m));
     }
     b.sysDied = Math.max(sysDead, runs - 1);
+    b.runs = runs;
+    b.zygote = !zygote.isEmpty();
     for (Wait w : waits.values()) if (w.n >= 2 && w.ms >= RomTrial.WAIT_MS && b.waits.size() < 50) b.waits.put(LogDigest.cut(w.name, 120), w.ms);
     b.fold();
     return b;

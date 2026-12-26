@@ -30,14 +30,17 @@ import com.xycs.vmbench.rom.RomFix
 /** 用户同意了、可是要先重开 App 的那台：重开以后接着开始试 */
 private const val TRIAL_NEXT = "trialNext"
 
+/** 没成、没试完的页面上，「开机」按钮旁边的一句 */
+internal const val TRY_ONCE = "还可以再试一轮，在「App 自己改的地方」。平常开一次机以后，就不能再自动试了。"
+
 /** 问一次。先不开机 = 下次点开机再问 */
 internal fun askTrial(c: VmConfig) {
   AppState.dialog = DialogSpec(
     "要不要让它自己试？",
-    "「${c.name}」是导入的厂商系统，还没开过机。App 可以自己开机试几次：哪个组件反复崩，就先不启动它，再开一次比一比，有用就留下，没用就撤掉。\n" +
-      "大约 15 分钟，手机会热，屏幕要亮着，别切到别的 App。试的时候先不能用它，随时能停。不保证能到桌面。\n直接开机的话，这台就算用过了，以后不会再自动试，想试要另建一台。",
+    "选「直接开机」，这台以后就不能再自动试了，想试要另建一台。\n" +
+      "自己试：App 开机试几次，哪个组件反复崩就先不启动它。大约 15 分钟，手机会热，屏幕要亮着，随时能停。不保证能到桌面。",
     "让它自己试", cancel = "先不开机", onConfirm = { startTrial(c) },
-    extra = "不用，直接开机", onExtra = {
+    extra = "直接开机", onExtra = {
       engine.trialNo(c)
       startVm(c)
     },
@@ -170,7 +173,7 @@ private fun runWord(r: Run) = when (r) {
   Run.NONE -> "还没有让 App 自己试过"
   Run.RUNNING -> "正在自己试"
   Run.GOOD -> "能用了"
-  Run.USABLE -> "能用，还有问题"
+  Run.USABLE -> "能开到桌面"
   Run.FAILED -> "没开到桌面"
   Run.PAUSED -> "没有试完"
 }
@@ -178,7 +181,7 @@ private fun runWord(r: Run) = when (r) {
 private fun TrialView.used() = rows.count { it.on }
 
 /** 结果那句，去掉和标题一样的开头 */
-private fun TrialView.say() = result.removePrefix(if (state == Run.USABLE) "能用" else runWord(state)).trimStart('，').trimEnd('。') + "。"
+private fun TrialView.say() = result.removePrefix(runWord(state)).trimStart('，').trimEnd('。') + "。"
 
 private fun TrialView.hints() = rows.count { it.state == RomAdapt.State.HINT }
 
@@ -190,6 +193,7 @@ internal fun adaptValue(v: TrialView): String {
     n > 0 -> "$n 处" + if (h > 0) "，$h 条建议" else ""
     h > 0 -> "$h 条建议"
     v.state == Run.PAUSED -> "没有试完"
+    v.fixes > 0 -> "开机前 ${v.fixes} 处"
     else -> "没有"
   }
 }
@@ -208,7 +212,8 @@ internal fun TrialDoneCard(c: VmConfig, modifier: Modifier = Modifier) {
   AppCard(modifier) {
     Txt(runWord(v.state), Ty.Section, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     Txt(v.say(), Ty.Body, modifier = Modifier.padding(top = 4.dp))
-    Txt(if (n > 0) "改了 $n 处，都可以单独关掉。" else "什么都没改。", Ty.Body, p.grey, Modifier.padding(top = 4.dp))
+    Txt(if (n > 0) "改了 $n 处，都可以单独关掉。" else "没有试出要另外改的。", Ty.Body, p.grey, Modifier.padding(top = 4.dp))
+    if (v.mine) Txt(TRY_ONCE, Ty.Body, p.grey, Modifier.padding(top = 4.dp))
     Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
       PillButton(if (n > 0) "看改了什么" else "看试的经过", { AppState.go(Route.Adapt(c.id)) }, Modifier.weight(1f), PillKind.Secondary)
       LinkButton("知道了", { engine.trialRead(c) })

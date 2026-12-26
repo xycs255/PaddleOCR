@@ -330,6 +330,34 @@ public class RomSlotTest {
         "my_region /my_region", "my_stock /my_stock"), s.facts.get("mount"));
     assertEquals(10, s.facts.get("init-overlay").size());
     assertTrue(s.note(), s.note().contains("它自己的 init 会叠 10 处") && !s.note().contains("由 vinit") && !s.note().contains("没有照做"));
+    // 报告里说的和开机时做的是一回事
+    RomReport.Item m = said("pkg.mounts");
+    assertEquals("它自己的 init 叠 10 处，my_* 单独挂上", m.text);
+    assertFalse(m.evidence.toString(), m.evidence.toString().contains("没看到怎么叠"));
+    assertTrue(m.evidence.toString(), m.evidence.contains("单独挂上：my_bigball、my_manifest、my_product、my_region、my_stock"));
+    assertEquals(RomReport.Fate.SELF, RomSlot.fate(m));
+    assertNull(said("pkg.unmounted"));
+    // 有照做不了的：另外列一条，开机才知道
+    fstab += "o /product/etc/x overlay lowerdir=/odm/etc/x:/my_product/etc/x:/product/etc/x check\n";
+    s = slot();
+    assertNull(s.why, s.why);
+    assertEquals("它自己的 init 叠 10 处，App 照挂载表叠 1 处，my_* 单独挂上", said("pkg.mounts").text);
+    assertEquals(Arrays.asList("/product/etc/x 里的 /odm/etc/x"), said("pkg.unmounted").evidence);
+    assertEquals(RomReport.Fate.BOOT, RomSlot.fate(said("pkg.unmounted")));
+  }
+
+  private RomReport.Item said(String id) {
+    for (RomReport.Item i : rep.items) if (i.id.equals(id)) return i;
+    return null;
+  }
+
+  /** 来由分开写：有真机日志的才说真机日志 */
+  @Test
+  public void onlyWhatWasSeenIsCalledSeen() throws Exception {
+    for (RomFix x : slot().fixes(true, true)) {
+      if (x.key.equals("com.oplus.battery/com.oplus.battery.OplusBatteryService")) assertTrue(x.why, x.why.contains("真机日志"));
+      if (x.key.contains("EapConfigReceiver")) assertTrue(x.why, x.why.contains("没有崩过的记录") && !x.why.contains("真机"));
+    }
   }
 
   /** 挂载表里那九行 */

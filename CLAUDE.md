@@ -109,7 +109,10 @@
     - 开发者选项「不带写死的停用名单」（`NO_STOPS_PREF`，默认关）是拿已经调好的一加出「知道答案的题」用的。
     - 一次开机只怪一个，先后写死：用户停的、手机杀的 → SELinux 严格 → 自己试。自己试的几次不带加速、新加速、还内存，所以轮不到怪它们；平常开机先怪新加速，再怪学到的改动。加新的自动重启时要归到这个次序里，并在 `RomTrialEngineTest` 加一条组合。
     - 算数的最多 3 次，连不算数的最多 6 次（`RomTrial.STARTS`），什么原因的再开都算在里面。自己试的开机不走 `runVm` 里的循环，每次都回到 `start()` 末尾。
-    - 能停谁由 `RomTrial.allowed` 和保护名单说了算，存着的文件读回来也要过一遍。崩在哪个组件只信系统服务自己记过的进程（`RomWhy.look`），改日志解析时 `RomWhyTest` 里冒充的几种要一起过。
+    - 能停谁由 `RomTrial.allowed` 和保护名单说了算，存着的文件读回来也要过一遍。崩在哪个组件只信系统服务自己记过的进程（`RomWhy.look`），改日志解析时 `RomWhyTest` 里冒充的几种要一起过。子进程能冒充 zygote：以前的系统服务又说话了，那次「重来」就不算（`RomWhy.fooled`）。
+    - 什么时候能说「有效」「能用了」：`Boot.read()`（收到了系统日志）和 `Boot.watched`（到桌面后看了多久）都够才行。`mine` 只由 `RomTrial.handOver` 清掉，也就是虚拟机留着给用户用的那一刻；中途停下的一律是 `PAUSED`。
+    - 正在试的那台不能进画面，`Routes.kt` 的 `Route.Screen` 统一挡；加新的入口不用另外判断，但按钮上要说明原因。
+    - 备份的头里带 `adapt`（`RomAdapt.backup`、`restore`），只有能用的和用户关掉的，读回来照样过名单、对指纹。
 - **厂商系统：新加速（试验）**（v162，全都没在手机上跑过）：`MakerBoost.java`，开发者选项「厂商系统」一节，默认关，五档，高的带着低的：`cohost_pin=1 binder.wake_here=1` → `um_mremap_lazy=1` → `um_file_order=4` → `MemFlow`（空闲的内存随时还）→ 压缩内存（`vm.zram`）。连着两次没开起来自动全关，写进日志和摘要的「厂商新加速：」那行。
   - 规矩：动内存管理、没上过手机的不能默认开；新参数加在单子最后一档，一档只多一样。`um_compact`、`erofs.bounce`、`ubd=merge`、`um_file_order_rw`、`um_erofs_cache=0` 没放进单子，要试写在附加内核参数里。
   - 厂商系统现在默认带 `cohost_park_us=0`（`RunMode.MAKER_PARK`，真机探针量过），盖过「少睡多等」的 150；普通系统没改。

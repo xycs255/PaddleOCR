@@ -32,7 +32,10 @@ internal fun failWord(stage: Int?): String = if (stage != null && stage >= VmEng
 /** 大字的第二行：把引擎说的原因缩成几个字；认不出来的不猜 */
 internal fun failSay(reason: String?): String = when {
   reason == null -> "还不知道为什么"
+  "次数用完了" in reason -> "次数用完了，没试全"
+  "处没试" in reason -> "还有能改的没试"
   "能自己改的都试过了" in reason -> "App 能改的都试过了"
+  "没收到系统日志" in reason -> "没收到系统日志"
   "没有看到 App 能自己改的" in reason -> "App 自己改不了"
   "被手机系统关掉" in reason -> "被你的手机关掉了"
   "反复退出" in reason -> "系统服务反复退出"
@@ -152,6 +155,7 @@ private fun FailedStart(c: VmConfig, f: FailFacts, fact: State<VmFact>) {
         else -> PillButton(if (f.change) "换个方式再开" else "再开一次", { startVm(c) }, wide, enabled = why == null)
       }
       if (why != null) Txt(why, Ty.Small, p.grey, Modifier.padding(top = 8.dp))
+      if (f.tried?.mine == true) Txt(TRY_ONCE, Ty.Small, p.grey, Modifier.padding(top = 8.dp))
       if (other != null) Txt("同时只能开一台，「${other.name}」现在开着", Ty.Small, p.grey, Modifier.padding(top = 8.dp))
       if (f.way != null) recoveryRetry(c).let { (t, go) -> LinkButton(t, go, pad = 0.dp) }
     }
@@ -164,7 +168,7 @@ private fun FailedRows(c: VmConfig, f: FailFacts, fact: State<VmFact>) {
   AppState.tick
   val rooted = c.hasRoot()
   ListGroup(Modifier.padding(top = 12.dp)) {
-    if (f.tried != null) ListRow("App 自己改的地方", value = if (f.tried.rows.any { it.on }) adaptValue(f.tried) else "看试的经过", icon = Ic.Flask, chevron = true, onClick = { AppState.go(Route.Adapt(c.id)) })
+    if (f.tried != null) ListRow("App 自己改的地方", value = if (f.tried.rows.any { it.on || it.state == com.xycs.vmbench.rom.RomAdapt.State.HINT }) adaptValue(f.tried) else "看试的经过", icon = Ic.Flask, chevron = true, onClick = { AppState.go(Route.Adapt(c.id)) })
     if (rooted) ListRow(
       "停用模块再开", "模块以后也停着，要用再逐个打开", icon = Ic.Puzzle, chevron = true, minHeight = 76.dp, enabled = fact.value.why == null,
       onClick = { safeBootVm(c) },

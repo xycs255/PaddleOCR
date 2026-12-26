@@ -156,7 +156,7 @@ private fun RootMain(c: VmConfig, fam: Int, f: RootFacts) {
   val running = e.isRunning(c)
   val m = Modifier.fillMaxWidth().padding(horizontal = Dim.Edge).padding(top = 16.dp)
   when {
-    running && e.booted() && e.ksuManager != null -> PillButton("打开管理器", { e.openManager(); AppState.go(Route.Screen(c.id)) }, m)
+    running && e.booted() && e.ksuManager != null && !e.trialOn(c) -> PillButton("打开管理器", { e.openManager(); AppState.go(Route.Screen(c.id)) }, m)
     !running && f.ready && f.patched == null && f.canPatch.getOrElse(fam) { false } -> Column {
       PillButton("装上 Root", { e.ksuPatch(c, VmEngine.KSU_FAMILIES[fam][0]) { AppState.refresh() } }, m, enabled = e.job == null)
       Txt("把${VmEngine.KSU_FAMILIES[fam][1]} 修补进 init_boot，下次开机加载。随时能还原。", Ty.Small, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp))

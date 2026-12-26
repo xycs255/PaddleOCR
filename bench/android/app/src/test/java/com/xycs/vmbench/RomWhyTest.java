@@ -364,6 +364,45 @@ public class RomWhyTest {
     }
   }
 
+  /** 应用另外拉起的子进程，系统服务没有记过，能写出「zygote 重来了」：真的系统服务一说话就不认它，这期间记的都不算 */
+  @Test public void aChildProcessCannotBecomeTheSystem() throws Exception {
+    List<String> l = up(1);
+    l.add(l(2, 845, "I am_proc_start: [0,1500,10100,com.evil,service,{com.evil/com.evil.S}]"));
+    l.addAll(dies(3, 845, 1297, "com.oplus.gesture", GESTURE, "create service", NOTYET));  // 冒充以前的照算
+    l.add(l(4, 7777, "I boot_progress_start: 1"));
+    l.add(l(4, 7777, "D Zygote  : System server process 7778 has been created"));
+    l.addAll(dies(5, 7778, 1600, "com.victim", "com.victim/com.victim.S", "create service", "java.lang.IllegalStateException: a"));
+    l.addAll(dies(5, 7778, 1601, "com.victim", "com.victim/com.victim.S", "create service", "java.lang.IllegalStateException: a"));
+    List<String> events = new ArrayList<>(l);
+    l.add(l(6, 845, "D SomeTag: 真的还活着"));
+    String want = "1 com.oplus.gesture com.oplus.gesture/com.oplus.gesture.server.ScreenOffGestureService null\n2 com.victim / null\n";
+    com.xycs.vmbench.rom.RomTrial.Boot b = look(l);
+    assertEquals(want, seen(b));
+    assertEquals(0, b.sysDied);
+    assertEquals(1, b.runs);
+    // 再来一次也一样
+    l.add(l(7, 7787, "I boot_progress_start: 1"));
+    l.add(l(7, 7787, "D Zygote  : System server process 7788 has been created"));
+    l.addAll(dies(8, 7788, 1602, "com.victim", "com.victim/com.victim.S", "create service", "java.lang.IllegalStateException: a"));
+    l.add(l(9, 845, "D SomeTag: x"));
+    b = look(l);
+    assertEquals(want.replace("2 com.victim", "3 com.victim"), seen(b));
+    assertEquals(0, b.sysDied);
+    // 开头那段日志丢了，只看到冒充的：真的系统服务照样在记进程
+    events.subList(0, 9).clear();
+    assertTrue(events.get(0), events.get(0).contains("7777"));
+    events.add(l(6, 845, "I am_proc_start: [0,1700,10100,com.b,service,{com.b/com.b.S}]"));
+    b = look(events);
+    assertEquals("2 com.victim / null\n", seen(b));
+    assertEquals(0, b.runs);
+    // 真的重来：以前那个不会再说话，照认
+    l.addAll(Arrays.asList(l(10, 485, "I boot_progress_start: 9"), l(10, 485, "D Zygote  : System server process 1803 has been created")));
+    l.addAll(dies(11, 1803, 2223, "com.a.b", "com.a.b/com.a.b.S", "create service", "java.lang.IllegalStateException: z"));
+    b = look(l);
+    assertTrue(seen(b), seen(b).endsWith("1 com.a.b com.a.b/com.a.b.S null\n"));
+    assertEquals(1, b.sysDied);
+  }
+
   /** 接收器也认；关机时死的不算；长时间反复等的带上 */
   @Test public void receiversShutdownAndWaits() throws Exception {
     List<String> l = up(1);

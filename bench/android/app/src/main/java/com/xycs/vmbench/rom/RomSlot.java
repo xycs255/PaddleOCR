@@ -405,7 +405,7 @@ public final class RomSlot {
       "oplus.software.radio.networkless_support", "oplus.software.radio.networkless_sms_support"};
 
   /**
-   * 要停掉的组件：「包名 类名」。都是一起来就崩、过一会儿又被拉起来的，而且虚拟机里用不上。包本身留着，别处还要用。
+   * 要停掉的组件：「包名 类名」。虚拟机里用不上，一起来就崩、过一会儿又被拉起来（EapConfigReceiver 是照代码看的，日志里没有崩过的记录）。包本身留着，别处还要用。
    * 电池调度（深度睡眠、省电）拿到空的蓝牙适配器不检查就用；息屏手势按「没有文件加密」去读解锁以后才能读的设置
    * （别为它设 ro.crypto.type=file，vold 也看这个属性）。
    */

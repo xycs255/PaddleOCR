@@ -28,7 +28,7 @@ private fun FloatingCard(c: VmConfig) {
   val p = LocalPal.current
   val ready = engine.isRunning(c) && engine.booted()
   val blocked = rememberOff<String?>(null, AppState.tick) { AppState.host.pipBlocked() }
-  val why = blocked ?: if (ready) null else "「${c.name}」没开着，开机后才有画面"
+  val why = blocked ?: if (engine.trialOn(c)) "「${c.name}」正在自己试，试完才能进画面" else if (ready) null else "「${c.name}」没开着，开机后才有画面"
   AppCard(modifier = Modifier.padding(top = 4.dp)) {
     Txt("边用手机边看着虚拟机", Ty.Section)
     Txt(

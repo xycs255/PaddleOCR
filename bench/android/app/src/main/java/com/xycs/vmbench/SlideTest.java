@@ -127,6 +127,7 @@ public final class SlideTest {
   public String cannot() {
     if (!e.booted()) return "先开机，等安卓启动完成";
     if (e.shuttingDown) return "虚拟机正在关机";
+    if (e.trialOn(e.current)) return "正在自己试，试完才能进画面";
     if (!VmGfx.canSlides()) return "现在用的渲染器太旧，不会逐帧记录：把 App 从后台划掉再打开";
     if (e.smoothBusy) return "正在测流畅度，等它结束";
     if (e.perfBusy || e.sceneBusy || e.checkBusy || e.ksuBusy || e.importing) return "有别的操作在进行，等它结束";

@@ -346,7 +346,7 @@ public class RomRulesTest {
     parts.put("my_stock", new MemFs());
     my.mkdir("product_overlay/app");
     Item i = expect(Result.GREEN, "pkg.mounts", State.ADAPT);
-    assertEquals(Arrays.asList("叠加 /my_product/product_overlay → /product", "my_stock：没看到怎么叠"), i.evidence);
+    assertEquals(Arrays.asList("叠加 /my_product/product_overlay → /product", "单独挂上：my_product、my_stock"), i.evidence);
   }
 
   // ---- 从别处叠过来的 ----
@@ -444,7 +444,7 @@ public class RomRulesTest {
       assertEquals(Collections.singletonList(src + " → " + a[0]), s.evidence);
       assertTrue(s.unread && s.state == State.UNSURE);
       for (String id : a[1].split(" ")) if (!id.isEmpty()) assertEquals(a[0] + " " + id, State.UNSURE, item(id).state);
-      if (a[1].isEmpty()) for (Item i : items) assertTrue(i.id, i == s || i.state != State.UNSURE);
+      if (a[1].isEmpty()) for (Item i : items) assertTrue(i.id, i == s || i.id.equals("pkg.unmounted") || i.state != State.UNSURE);
     }
     // 整个分区的内容都从没读到的地方来：没有 VNDK 不能说成没有
     clean();

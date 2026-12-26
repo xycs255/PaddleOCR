@@ -37,11 +37,12 @@ final class RomFixes {
       {"persist.sys.activity_manager_native_boot.", "少几个应用同时收开机广播，把名额让给急的"},
   };
 
-  /** 按 {@link RomSlot#FEATURES_OFF}、COMPONENTS_OFF、APPS_OFF、BLANK_FILES、LEAN_BLANK、{@link RomCalm#BOOT_OFF} 里的名字开头认 */
+  /** 按 {@link RomSlot#FEATURES_OFF}、COMPONENTS_OFF、APPS_OFF、BLANK_FILES、LEAN_BLANK、{@link RomCalm#BOOT_OFF} 里的名字开头认。组件是「包名 类名」，一个包里来由不同的分开写 */
   private static final String[][] NAMES = {
       {"oplus.software.display.", "显示线程会一直等高通的颜色服务，我们没有，五分钟后整个系统重启"},
       {"oplus.software.radio.", "没有蓝牙，电话进程一建它就碰到空的蓝牙适配器"},
-      {"com.oplus.battery", "拿到空的蓝牙适配器不检查就用，一起来就崩（真机日志）"},
+      {"com.oplus.battery com.oplus.battery.OplusBatteryService", "拿到空的蓝牙适配器不检查就用，一起来就崩（真机日志）"},
+      {"com.oplus.battery com.oplus.performance.EapConfigReceiver", "照代码看也会用到空的蓝牙适配器，没有崩过的记录"},
       {"com.oplus.gesture", "去读解锁以后才能读的设置，一起来就崩（真机日志）"},
       {"org.codeaurora.ims", "没有基带"},
       {"com.qualcomm.qti.telephonyservice", "没有基带"},
@@ -114,7 +115,7 @@ final class RomFixes {
   private static void components(List<RomFix> l, From f, String[] from) {
     for (String c : from) {
       String[] w = c.split(" ");
-      add(l, Kind.COMPONENT, f, w[0] + "/" + w[1], "", "不启动 " + w[1], why(NAMES, w[0]));
+      add(l, Kind.COMPONENT, f, w[0] + "/" + w[1], "", "不启动 " + w[1], why(NAMES, c));
     }
   }
 }

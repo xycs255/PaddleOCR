@@ -75,6 +75,7 @@ public class RomTrialEngineTest {
   private void open() throws Exception {
     StoreFixture.reopen();
     e = VmEngine.get(RuntimeEnvironment.getApplication());
+    UiKt.setEngine(e);
     e.guest.startTimeoutMs = 50;
     e.guest.pollMs = 5;
     if (c != null) c = e.store.find(c.id);
@@ -103,10 +104,11 @@ public class RomTrialEngineTest {
     }
   }
 
-  /** 每次开机记一行命令行、留一份 initrd；$n 是第几次，crash 写一份系统日志：那个服务一起来就崩了两次 */
+  /** 每次开机记一行命令行、留一份 initrd；$n 是第几次，crash 写一份系统日志：那个服务一起来就崩了两次；fine 写一份没有崩溃的 */
   private void kernel(String body) throws Exception {
     StringBuilder log = new StringBuilder();
     log.append(l(1, 485, "I boot_progress_start: 5481")).append(l(1, 485, "D Zygote  : System server process 845 has been created"));
+    Files.write(new File(lib, "fine.txt").toPath(), log.toString().getBytes(StandardCharsets.UTF_8));
     for (int i = 0; i < 2; i++) {
       int pid = 1297 + i;
       log.append(l(2 + i, 845, "I am_proc_start: [0," + pid + ",1000,com.oplus.demo,service,{" + DEMO.replace(' ', '/') + "}]"))
@@ -116,7 +118,7 @@ public class RomTrialEngineTest {
     Files.write(new File(lib, "crash.txt").toPath(), log.toString().getBytes(StandardCharsets.UTF_8));
     File f = new File(lib, "libumlandroid.so");
     Files.write(f.toPath(), ("#!/bin/sh\necho \"$*\" >>" + lib + "/boots\nn=$(wc -l <" + lib + "/boots)\nfor a; do case \"$a\" in initrd=*) cp \"${a#initrd=}\" " + lib + "/rd$n;; esac; done\n"
-        + "crash() { cp " + lib + "/crash.txt " + e.shareDir() + "/romlog/boot.txt; }\n" + body + "\n").getBytes(StandardCharsets.UTF_8));
+        + "crash() { cp " + lib + "/crash.txt " + e.shareDir() + "/romlog/boot.txt; }\nfine() { cp " + lib + "/fine.txt " + e.shareDir() + "/romlog/boot.txt; }\n" + body + "\n").getBytes(StandardCharsets.UTF_8));
     assertTrue(f.setExecutable(true));
     new File(lib, "boots").delete();
   }
@@ -164,7 +166,7 @@ public class RomTrialEngineTest {
 
   /** 第一次停在半路、那个服务反复崩：停掉它再开，到了桌面，看满五分钟，虚拟机留着给用户用。以后平常开机也带着 */
   @Test public void findsItStopsItAndHandsOver() throws Exception {
-    kernel(UP + "if [ $n = 1 ]; then crash; exit 3; fi; " + DESK + SIT);
+    kernel(UP + "if [ $n = 1 ]; then crash; exit 3; fi; fine; " + DESK + SIT);
     assertTrue("刚导入、没开过：问一次", e.trialAsk(c));
     trial();
     assertFalse(e.trialAsk(c));
@@ -212,6 +214,91 @@ public class RomTrialEngineTest {
     assertTrue(e.status, e.status.startsWith("开机失败：没开到桌面，停在「") && e.status.contains("能自己改的都试过了"));
     assertTrue(e.digestNow(c), e.digestNow(c).contains("==自动恢复=="));
     assertNull("没用过，还可以重来", e.trialCannot(c));
+  }
+
+  /** 第一次到了桌面，第二次正开着时停下：没有用过，还可以重新试，页面上也不说没开起来 */
+  @Test public void stoppedAfterTheDesktopCanStartOver() throws Exception {
+    kernel(UP + "crash; " + DESK + SIT);
+    trial();
+    until("第一次到桌面", () -> boots().length == 1 && e.booted());
+    pass(130_000);
+    until("第二次到桌面", () -> boots().length == 2 && e.booted());
+    e.trialStop(c);
+    off();
+    assertEquals(RomAdapt.Run.PAUSED, view().state);
+    assertEquals("你停的，没有试完。到过桌面", view().result);
+    assertTrue(view().mine);
+    assertNull(e.trialCannot(c));
+    e.start(c);
+    until("平常开", () -> boots().length == 3 && e.booted());
+    assertNotNull("平常开过就是用户的了", e.trialCannot(c));
+  }
+
+  /** 日志没收到：到了桌面也不说能用了 */
+  @Test public void noLogIsNotGood() throws Exception {
+    kernel(UP + DESK + SIT);
+    trial();
+    until("到桌面", () -> boots().length == 1 && e.booted());
+    pass(330_000);
+    until("看完", () -> view().state != RomAdapt.Run.RUNNING);
+    assertEquals(RomAdapt.Run.USABLE, view().state);
+    assertEquals("能开到桌面，没收到系统日志，看不出有没有东西反复崩", view().result);
+  }
+
+  /** 开机途中空间不够了、或者以前到过桌面而最后一次没到：没有试完、能开到桌面，都不能说成没开起来 */
+  @Test public void stoppingHalfWayIsNotAFailedBoot() throws Exception {
+    kernel(UP + "crash; " + SIT);
+    trial();
+    until("开着", () -> boots().length == 1 && e.hasConsole());
+    StoreFixture.space(1L << 29);
+    pass(5000);
+    off();
+    StoreFixture.space(100L << 30);
+    assertEquals(RomAdapt.Run.PAUSED, view().state);
+    assertEquals(VmEngine.IDLE, e.level);
+    assertEquals("自己试：手机只剩不到 1 GB，没有试完", e.status);
+    assertFalse("不算上一次没开成", VmFactsKt.lastBootFailed(c));
+    assertFalse("日志照留", VmFactsKt.failedHistory(c).isEmpty());
+
+    kernel(UP + "crash; if [ $n = 1 ]; then " + DESK + SIT + " fi; exit 3");
+    trial();
+    until("第一次到桌面", () -> boots().length == 1 && e.booted());
+    pass(130_000);
+    off();
+    assertEquals(2, boots().length);
+    assertEquals(RomAdapt.Run.USABLE, view().state);
+    assertEquals(VmEngine.IDLE, e.level);
+    assertTrue(e.status, e.status.startsWith("自己试：能开到桌面。最后试的那一样没有好处"));
+    assertFalse(VmFactsKt.lastBootFailed(c));
+    assertNull(e.trialCannot(c));
+  }
+
+  /** 导出再导入：试出来的、用户关掉的都在，新的一台不能再自动试；别的系统、旧备份没有这一项 */
+  @Test public void aBackupKeepsWhatWorks() throws Exception {
+    kernel(UP + "if [ $n = 1 ]; then crash; exit 3; fi; fine; " + DESK + SIT);
+    trial();
+    until("第二次到桌面", () -> boots().length == 2 && e.booted());
+    pass(330_000);
+    until("看满五分钟", () -> view().state == RomAdapt.Run.GOOD);
+    e.shutdown();
+    off();
+    StoreFixture.img(c.userdata(), 7, false);
+    java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+    VmBackup.write(e.store, c, null, o, null);
+    VmConfig n = e.store.importBackup(new java.io.ByteArrayInputStream(o.toByteArray()), null);
+    VmEngine.TrialView v = e.trialView(n);
+    assertEquals("stop " + DEMO + " ON", v.rows.get(0).id + " " + v.rows.get(0).state);
+    assertNotNull(e.trialCannot(n));
+    assertFalse(e.trialAsk(n));
+    kernel(UP + "exit 3");
+    e.start(n);
+    off();
+    assertEquals("1", stopped());
+    assertTrue(new File(c.dir, RomAdapt.FILE).delete());
+    o.reset();
+    VmBackup.write(e.store, c, null, o, null);
+    n = e.store.importBackup(new java.io.ByteArrayInputStream(o.toByteArray()), null);
+    assertFalse(new File(n.dir, RomAdapt.FILE).exists());
   }
 
   /** 卡住不动、反复退出：不用等用户，也不说「可以关机了」，停掉再开 */
@@ -360,6 +447,7 @@ public class RomTrialEngineTest {
     off();
     assertEquals(1, boots().length);
     assertEquals(RomAdapt.Run.PAUSED, view().state);
+    assertFalse("没试完，不是没开起来", VmFactsKt.lastBootFailed(c));
   }
 
   /** 试到一半 App 没了：打开以后只剩能用的，不自动接着试；已经有数据的那台不能自动试 */

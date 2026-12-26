@@ -97,6 +97,7 @@ final class RomRules {
       new Rule("pkg.mem", Group.PACKAGE, "内存", false, "props", RomRules::memory),
       new Rule("pkg.disks", Group.PACKAGE, "盘的数量", false, "", RomRules::disks),
       new Rule("pkg.mounts", Group.PACKAGE, "叠加和绑定挂载", false, "fstab", RomRules::mounts),
+      new Rule("pkg.unmounted", Group.PACKAGE, "挂载表里没有照做的", false, "", RomRules::unmounted),
       new Rule("pkg.sources", Group.PACKAGE, "叠加的来源", false, "", RomRules::sources),
       new Rule("pkg.vendor", Group.PACKAGE, "芯片那边的分区", false, "", RomRules::vendor),
 
@@ -301,16 +302,43 @@ final class RomRules {
       for (String m : e) told |= m.contains("/" + p.name + "/") || m.contains("/" + p.name + " ") || m.endsWith("/" + p.name);
       if (!told) own.add(p.name);
     }
+    // my_* 总是单独挂上（RomSlot.plan），谁来叠看 RomMounts 的结果，和开机时做的是一回事
+    List<String> my = new ArrayList<>(), rest = new ArrayList<>(), who = new ArrayList<>();
+    for (RomPackage.Part p : f.pkg.parts.values()) if (p.name.startsWith("my_") && p.size > 0) my.add(p.name);
+    for (String o : own) if (!o.startsWith("my_")) rest.add(o);
+    int todo = layered(f, new ArrayList<>()).size();
+    if (!f.initOverlays.isEmpty()) who.add("它自己的 init 叠 " + f.initOverlays.size() + " 处");
+    if (todo > 0) who.add("App 照挂载表叠 " + todo + " 处");
+    if (!my.isEmpty()) who.add("my_* 单独挂上");
     if (!e.isEmpty()) {
-      for (String o : own) e.add(o + "：没看到怎么叠");
-      return say(State.ADAPT, "开机时要照着再挂一遍" + (own.isEmpty() ? "" : "。有的分区没看到怎么叠")
+      if (!my.isEmpty()) e.add("单独挂上：" + String.join("、", my));
+      for (String o : rest) e.add(o + "：没看到怎么叠");
+      return say(State.ADAPT, (who.isEmpty() ? "开机时要照着再挂一遍" : String.join("，", who)) + (rest.isEmpty() ? "" : "。有的分区没看到怎么叠")
           + (f.fstabs.isEmpty() || !f.tableRead() ? "。挂载表没读全，可能还有别的" : "")).with(e);
     }
     // 单独一个 system（GSI）本来就没有挂载表
     if (!f.tableRead() || f.fstabs.isEmpty() && f.pkg.parts.size() > 1) return say(State.UNSURE, "没读到挂载表（fstab），不知道要不要另外挂").with(own).unread();
     for (String l : f.lack) if (!l.matches("system_ext|product")) own.add(l + "：没有给");
-    // 厂商改过的 init 也会自己挂，那个这里看不到
+    if (!f.initOverlays.isEmpty() && rest.isEmpty() && f.lack.isEmpty()) {
+      List<String> to = new ArrayList<>();
+      for (String l : f.initOverlays) to.add("init 会叠 " + l.substring(0, l.indexOf(' ')));
+      return say(State.ADAPT, String.join("，", who)).with(to);
+    }
+    // 没认出它的 init 会叠哪几处
     return own.isEmpty() ? say(State.HAVE, "没有要另外挂的") : say(State.UNSURE, "有厂商自己的分区，没看到要怎么叠到系统上").with(own);
+  }
+
+  /** 要由 App 叠的；挂不了的写进 left */
+  private static List<String> layered(RomFacts f, List<String> left) {
+    RomMounts m = f.layers();
+    left.addAll(m.left);
+    return RomMounts.todo(m.over, f.initOverlays, f.props.getOrDefault("ro.oplus.pipeline.region", ""), left);
+  }
+
+  private static Say unmounted(RomFacts f) {
+    List<String> left = new ArrayList<>();
+    if (!f.trouble.containsKey("fstab")) layered(f, left);
+    return left.isEmpty() ? null : say(State.UNSURE, "有 " + left.size() + " 处 App 不会挂（用的是我们没有的目录，或者挂到系统外面），少了它们有没有影响要开机看").with(left);
   }
 
   private static Say sources(RomFacts f) {

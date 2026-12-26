@@ -69,6 +69,12 @@ final class VmBackup {
       c.autoEnter = o.optBoolean("autoEnter", true);
     }
 
+    /** 厂商系统自己试学到的改动，原文；没有是 null。谁都能改，用之前要经 {@link com.xycs.vmbench.rom.RomAdapt#of} */
+    String adapt() {
+      JSONObject a = o.optJSONObject("adapt");
+      return a == null ? null : a.toString();
+    }
+
     /** 手机信息；旧备份里没有，返回 null。备份谁都能改，读的时候每一项都重新查过 */
     Identity ident() {
       JSONObject i = o.optJSONObject("ident");
@@ -116,6 +122,10 @@ final class VmBackup {
           .put("root", root).put("cpus", c.cpus).put("memMb", c.memMb).put("res", c.res).put("dpi", c.dpi).put("net", net)
           .put("autoEnter", c.autoEnter).put("created", System.currentTimeMillis())
           .put("dataLen", ud.length()).put("used", SparseFiles.dataBytes(ud));
+      // 改动不在 /data 里，不带的话新的一台可能开不到桌面。快照的系统不是现在这个时，读回来对不上指纹，不会用
+      File af = new File(c.dir, com.xycs.vmbench.rom.RomAdapt.FILE);
+      String ad = !gsi || !af.exists() || af.length() > 1 << 20 ? null : com.xycs.vmbench.rom.RomAdapt.backup(new String(java.nio.file.Files.readAllBytes(af.toPath()), StandardCharsets.UTF_8));
+      if (ad != null) o.put("adapt", new JSONObject(ad));
       if (c.ident != null) {
         Identity id = c.ident.forCopy();
         if (snap != null) id.olderData();
