@@ -1,0 +1,384 @@
+package com.xycs.vmbench.rom;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/**
+ * 一台厂商虚拟机自己学到的改动：vms/编号/adapt.json。改动只有两种（{@link Act}）：不启动一个组件、改一个属性，都只写在每次开机现拼的挂载清单里，
+ * 系统镜像和 /data 不动，去掉一行就回到原样。每一条处在哪个状态见 {@link State}；试的规矩在 {@link RomTrial}。
+ *
+ * <p>「正在试的」先落盘再开机：App 中途没了，平常开机只用「能用的」那些（{@link #on}）。用户关掉的（{@link State#OFF}）自动试不再打开。
+ * 认的是哪个 ROM 看 {@link #rom}（各分区的校验合起来），不对就当没有这份。
+ *
+ * <p>用了 org.json，所以电脑上的 romcheck.sh 不编它和 {@link RomTrial}。
+ */
+public final class RomAdapt {
+  public static final String FILE = "adapt.json";
+  private static final int MAX_ITEMS = 64, TEXT = 300;
+
+  public enum State {
+    /** 能用的：每次开机都带 */
+    ON,
+    /** 正在试：只在自己试的那次开机带 */
+    TRYING,
+    /** 试过，撤掉了 */
+    NO,
+    /** 用户关掉的 */
+    OFF,
+    /** 只是建议，还没用 */
+    HINT
+  }
+
+  /** 最近一轮自己试怎么样了 */
+  public enum Run { NONE, RUNNING, GOOD, USABLE, FAILED, PAUSED }
+
+  /** 一个改动。{@link #STOP} 的 name 是「包名 类名」，{@link #PROP} 的是属性名 */
+  public static final class Act {
+    public static final String STOP = "stop", PROP = "prop";
+    public final String kind, name, value;
+
+    private Act(String kind, String name, String value) {
+      this.kind = kind;
+      this.name = name;
+      this.value = value;
+    }
+
+    public static Act stop(String pkg, String cls) {
+      return new Act(STOP, pkg + " " + cls, "");
+    }
+
+    public static Act prop(String name, String value) {
+      return new Act(PROP, name, value);
+    }
+
+    public String id() {
+      return kind + " " + name;
+    }
+
+    public String pkg() {
+      return kind.equals(STOP) ? name.substring(0, name.indexOf(' ')) : "";
+    }
+
+    public String cls() {
+      return kind.equals(STOP) ? name.substring(name.indexOf(' ') + 1) : "";
+    }
+
+    /** 给人看的：做了什么 */
+    public String title() {
+      if (kind.equals(PROP)) return value.isEmpty() ? "清空属性 " + name : "属性 " + name + " 改成 " + value;
+      return "不启动「" + brief() + "」（" + pkg() + "）";
+    }
+
+    String brief() {
+      return kind.equals(PROP) ? name : name.substring(Math.max(name.lastIndexOf('.'), name.indexOf(' ')) + 1);
+    }
+  }
+
+  public static final class Item {
+    public final Act act;
+    public State state;
+    /** 用户自己打开的 */
+    public boolean byUser;
+    /** 为什么改：症状和日志里那句（抹过网址、文件名的） */
+    public String why = "";
+    /** 撤掉、或者要重新看的原因 */
+    public String note = "";
+    /** 带着它、症状没再出现的开机次数，数到 2 */
+    public int proof;
+
+    Item(Act act, State state) {
+      this.act = act;
+      this.state = state;
+    }
+
+    /** 有没有效，给人看的 */
+    public String effect() {
+      switch (state) {
+        case TRYING: return "正在试";
+        case NO: return "撤掉了：" + note;
+        case OFF: return "你关掉了" + (note.isEmpty() ? "" : "。" + note);
+        case HINT: return note.isEmpty() ? "建议，还没有用" : note;
+        default:
+          if (!note.isEmpty()) return note;
+          return proof >= 2 ? "有效，连着两次开机都没再出现" : proof == 1 ? "暂时有效，只看到一次" : byUser ? "你打开的，还没看到结果" : "还没看到结果";
+      }
+    }
+  }
+
+  /** 哪个 ROM */
+  public final String rom;
+  /** 上次验过这些改动的 App 版本 */
+  int app;
+  /** 现在的 App 版本 */
+  private final int now;
+  /** App 更新过，还没有带着它们开到过桌面 */
+  boolean recheck;
+  /** 问过用户要不要自己试了 */
+  public boolean asked;
+  /** 这台的 /data 是自己试的时候新建的，用户还没用过它 */
+  public boolean mine;
+  /** 连着几次试到一半虚拟机或 App 被手机关掉 */
+  int broke;
+  public Run run = Run.NONE;
+  /** 最近一轮：算数的次数、一共开了几次、用了多久、结果 */
+  public int tries, starts;
+  public long usedMs;
+  public String result = "";
+  private final Map<String, Item> items = new LinkedHashMap<>();
+  /** 上一次开机里崩过的组件（症状的编号），和这次的对得上就算连着两次 */
+  final Set<String> seen = new LinkedHashSet<>();
+
+  RomAdapt(String rom, int app) {
+    this.rom = rom;
+    this.app = now = app;
+  }
+
+  /** ROM 的指纹：各分区的名字、大小、校验合起来再算一次。slot = {@link RomSlot#text} */
+  public static String key(String slot) {
+    try {
+      MessageDigest d = MessageDigest.getInstance("SHA-256");
+      for (String l : slot.split("\n")) if (l.startsWith("part ")) d.update((l + "\n").getBytes(StandardCharsets.UTF_8));
+      StringBuilder b = new StringBuilder();
+      for (byte x : d.digest()) b.append(String.format(Locale.ROOT, "%02x", x));
+      return b.toString();
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  // ---- 读写 ----
+
+  /** 读回来。没有、读不懂、是别的 ROM 的：从空的开始 */
+  public static RomAdapt of(String text, String rom, int app) {
+    RomAdapt a = new RomAdapt(rom, app);
+    if (text == null) return a;
+    try {
+      JSONObject j = new JSONObject(text);
+      if (j.optInt("format") != 1 || !rom.equals(j.optString("rom"))) return a;
+      a.recheck = j.optBoolean("recheck") || j.optInt("app") != app;
+      a.app = j.optInt("app");
+      a.asked = j.optBoolean("asked");
+      a.mine = j.optBoolean("mine");
+      a.broke = j.optInt("broke");
+      a.run = Run.valueOf(j.optString("run", "NONE"));
+      a.tries = j.optInt("tries");
+      a.starts = j.optInt("starts");
+      a.usedMs = j.optLong("usedMs");
+      a.result = j.optString("result");
+      JSONArray s = j.optJSONArray("seen"), l = j.optJSONArray("acts");
+      for (int i = 0; s != null && i < s.length() && i < MAX_ITEMS; i++) a.seen.add(s.getString(i));
+      for (int i = 0; l != null && i < l.length() && i < MAX_ITEMS; i++) {
+        JSONObject o = l.getJSONObject(i);
+        Act act = new Act(o.getString("kind"), o.getString("name"), o.optString("value"));
+        if (!RomTrial.allowed(act)) continue;  // 名单后来收紧了，或者文件坏了：不照做
+        Item it = new Item(act, State.valueOf(o.getString("state")));
+        it.byUser = o.optBoolean("byUser");
+        it.why = o.optString("why");
+        it.note = o.optString("note");
+        it.proof = o.optInt("proof");
+        a.items.put(act.id(), it);
+      }
+      return a;
+    } catch (JSONException | RuntimeException e) {
+      return new RomAdapt(rom, app);
+    }
+  }
+
+  public synchronized String text() {
+    try {
+      JSONArray l = new JSONArray();
+      for (Item i : items.values())
+        l.put(new JSONObject().put("kind", i.act.kind).put("name", i.act.name).put("value", i.act.value).put("state", i.state.name())
+            .put("byUser", i.byUser).put("why", i.why).put("note", i.note).put("proof", i.proof));
+      return new JSONObject().put("format", 1).put("rom", rom).put("app", app).put("recheck", recheck).put("asked", asked).put("mine", mine).put("broke", broke)
+          .put("run", run.name()).put("tries", tries).put("starts", starts).put("usedMs", usedMs).put("result", result)
+          .put("seen", new JSONArray(seen)).put("acts", l).toString(1);
+    } catch (JSONException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  // ---- 哪些要带 ----
+
+  private synchronized List<Item> in(State... ss) {
+    List<Item> l = new ArrayList<>();
+    for (Item i : items.values()) for (State s : ss) if (i.state == s) l.add(i);
+    return l;
+  }
+
+  public List<Item> on() {
+    return in(State.ON);
+  }
+
+  List<Item> trying() {
+    return in(State.TRYING);
+  }
+
+  /** 自己试的那次开机带的：能用的，加上正在试的 */
+  List<Item> both() {
+    return in(State.ON, State.TRYING);
+  }
+
+  /** 给界面列的，先后不变 */
+  public synchronized List<Item> all() {
+    return new ArrayList<>(items.values());
+  }
+
+  /** 要停的组件（「包名 类名」）或者要改的属性（「名字=值」），交给 {@link RomSlot#plan}。typed = 用户在附加内核参数里自己写了的属性，那些不归我们管 */
+  public static List<String> names(List<Item> l, String kind, Collection<String> typed) {
+    List<String> r = new ArrayList<>();
+    for (Item i : l) {
+      if (!i.act.kind.equals(kind)) continue;
+      if (kind.equals(Act.STOP)) r.add(i.act.name);
+      else if (!typed.contains(i.act.name)) r.add(i.act.name + "=" + i.act.value);
+    }
+    return r;
+  }
+
+  // ---- 状态怎么变 ----
+
+  /** 自动试能不能动它：没提过的、只是建议的可以；用户关掉的、否决过的、已经带着的不行 */
+  synchronized boolean free(Act a) {
+    Item i = items.get(a.id());
+    return i == null ? items.size() < MAX_ITEMS : i.state == State.HINT;
+  }
+
+  synchronized Item put(Act a, State s, String why) {
+    Item i = items.get(a.id());
+    if (i == null) items.put(a.id(), i = new Item(a, s));
+    i.state = s;
+    i.why = cut(why);
+    i.note = "";
+    i.proof = 0;
+    return i;
+  }
+
+  synchronized void state(Item i, State s, String note) {
+    if (i.state == State.OFF) return;  // 试的中间用户关掉了：听他的
+    i.state = s;
+    i.note = cut(note);
+  }
+
+  /** 正在试的都放下：没试出结果，不算否决 */
+  synchronized void drop(String note) {
+    for (Item i : trying()) state(i, State.HINT, note);
+  }
+
+  /** 用户拨开关。返回 false = 没有这一条 */
+  public synchronized boolean set(String id, boolean on) {
+    Item i = items.get(id);
+    if (i == null) return false;
+    if (on == (i.state == State.ON)) return true;
+    i.state = on ? State.ON : State.OFF;
+    i.byUser = on;
+    i.note = "";
+    i.proof = 0;
+    return true;
+  }
+
+  /** 用户点了再试一次：否决过的重新算，用户关掉的不动 */
+  synchronized void again() {
+    for (Item i : in(State.NO)) items.remove(i.act.id());
+  }
+
+  /** 读到的文件说正在试，可是没有在试：App 上次中途没了。返回 true = 改过，要存 */
+  public synchronized boolean interrupted() {
+    if (run != Run.RUNNING && trying().isEmpty()) return false;
+    broke++;
+    run = Run.PAUSED;
+    result = "上次试到一半 App 没了，不算这个系统的错" + (broke >= RomTrial.BROKEN ? "。连着 " + broke + " 次了，先关掉别的 App 腾出内存" : "");
+    drop("还没试出结果");
+    return true;
+  }
+
+  /** 平常开机（不是自己试）：从这时起 /data 是用户的了。返回 true = 改过，要存 */
+  public synchronized boolean plain() {
+    if (!mine && trying().isEmpty()) return false;
+    mine = false;
+    drop("还没试出结果");
+    return true;
+  }
+
+  /**
+   * 平常开机开完了。reached = 到了桌面；bad = 没到桌面，而且别的（用户停的、手机杀的、SELinux 严格、新加速）都怪不上。
+   * App 更新以后头一次就没开成的，自动加的先不带，放回建议里。返回要告诉用户的话，没有是 null；改没改看 {@link #recheck}
+   */
+  public synchronized String booted(boolean reached, boolean bad) {
+    if (!recheck || !reached && !bad) return null;
+    checked();
+    if (reached) return null;
+    int n = 0;
+    for (Item i : on()) {
+      if (i.byUser) continue;
+      state(i, State.HINT, "App 更新以后带着它没开到桌面，先不用了");
+      n++;
+    }
+    return n == 0 ? null : "App 更新以后没开到桌面，以前自动改的 " + n + " 处先不用了，下次按原样开";
+  }
+
+  /** 用现在这版 App 看过了 */
+  void checked() {
+    recheck = false;
+    app = now;
+  }
+
+  /** 要不要重新看一眼 */
+  public boolean stale() {
+    return recheck;
+  }
+
+  // ---- 复制、换数据 ----
+
+  /** /data 换过了（恢复快照、恢复出厂）：改动不在 /data 里，照旧；上次的症状和正在试的不算了 */
+  synchronized void dataChanged() {
+    mine = false;
+    broke = 0;
+    seen.clear();
+    drop("还没试出结果");
+    if (run == Run.RUNNING) run = Run.PAUSED;
+  }
+
+  /** 改一份存着的，不管是哪个 ROM 的。读不懂返回 null（删掉就行） */
+  public static String dataChanged(String text) {
+    try {
+      RomAdapt a = of(text, new JSONObject(text).getString("rom"), new JSONObject(text).optInt("app"));
+      a.dataChanged();
+      return a.text();
+    } catch (JSONException e) {
+      return null;
+    }
+  }
+
+  // ---- 给人看 ----
+
+  private static String cut(String s) {
+    return s.length() <= TEXT ? s : s.substring(0, TEXT);
+  }
+
+  /** 诊断摘要里的一行：试了几次、改了什么、有没有效。什么都没有是空串 */
+  public synchronized String line() {
+    if (run == Run.NONE && items.isEmpty()) return "";
+    StringBuilder b = new StringBuilder(RomTrial.TAG);
+    if (run == Run.NONE) b.append("没有试过");
+    else b.append("算数 ").append(tries).append(" 次，一共开了 ").append(starts).append(" 次，用了 ").append((usedMs + 30_000) / 60_000).append(" 分钟");
+    for (Item i : items.values()) b.append("；").append(i.act.kind.equals(Act.STOP) ? "停 " + i.act.pkg() + "/" + i.act.brief() : i.act.title()).append("（").append(i.effect()).append("）");
+    if (items.isEmpty()) b.append("；什么都没改");
+    if (recheck) b.append("；App 更新过，还没重新验");
+    if (!result.isEmpty()) b.append("；结果：").append(result);
+    else if (run == Run.RUNNING) b.append("；还在试");
+    String s = b.toString();
+    return s.length() <= 1200 ? s : s.substring(0, 1199) + "…";
+  }
+}

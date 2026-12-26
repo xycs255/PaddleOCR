@@ -113,6 +113,15 @@ final class RomLog {
     }
   }
 
+  /** 给「自己试」看的（{@link RomWhy#look}）：正开着的在共享目录里，关机搬走以后在这台自己的目录里。读不了就当什么都没看到 */
+  com.xycs.vmbench.rom.RomTrial.Boot look(VmConfig c) {
+    try {
+      return RomWhy.look(files(c.id.equals(owner()) ? dir() : kept(c.dir)));
+    } catch (RuntimeException | OutOfMemoryError e) {
+      return new com.xycs.vmbench.rom.RomTrial.Boot();
+    }
+  }
+
   /** diag-desk.txt 里「排队」开头的几行，最多 8 行；没量过是空串 */
   static String queue(File f) {
     StringBuilder b = new StringBuilder();

@@ -267,4 +267,113 @@ public class RomWhyTest {
     assertTrue(t.length() < RomWhy.MAX + 100);
     assertTrue(t, t.contains(" 种没放，在完整日志里）"));
   }
+
+  // ---- 给「自己试」用的那一份 ----
+
+  private com.xycs.vmbench.rom.RomTrial.Boot look(List<String> lines) throws Exception {
+    File f = dir.newFile();
+    Files.write(f.toPath(), lines, StandardCharsets.UTF_8);
+    return RomWhy.look(Collections.singletonList(f));
+  }
+
+  /** 系统服务起来：zygote 485，系统服务 845 */
+  private static List<String> up(int s) {
+    return new ArrayList<>(Arrays.asList(l(s, 485, "I boot_progress_start: 5481"), l(s, 485, "D Zygote  : System server process 845 has been created")));
+  }
+
+  private static List<String> dies(int s, int by, int pid, String proc, String comp, String kind, String why) {
+    return Arrays.asList(
+        l(s, by, "I am_proc_start: [0," + pid + ",1000," + proc + ",service,{" + comp + "}]"),
+        l(s, pid, "E AndroidRuntime: FATAL EXCEPTION: main"),
+        l(s, pid, "E AndroidRuntime: Process: " + proc + ", PID: " + pid),
+        l(s, pid, "E AndroidRuntime: java.lang.RuntimeException: Unable to " + kind + " " + comp.replace("/.", ".").replaceAll(".*/", "") + ": " + why),
+        l(s, pid, "E AndroidRuntime: \tat android.app.ActivityThread.handleCreateService(ActivityThread.java:5000)"),
+        l(s, pid, "E AndroidRuntime: Caused by: " + why));
+  }
+
+  private static final String GESTURE = "com.oplus.gesture/com.oplus.gesture.server.ScreenOffGestureService", NOTYET = "java.lang.IllegalStateException: not available until after user (id 0) is unlocked";
+
+  private static String seen(com.xycs.vmbench.rom.RomTrial.Boot b) {
+    StringBuilder s = new StringBuilder();
+    for (com.xycs.vmbench.rom.RomTrial.Crash c : b.crashes) s.append(c.n).append(' ').append(c.proc).append(' ').append(c.pkg).append('/').append(c.cls).append(' ').append(c.machine).append('\n');
+    return s.toString();
+  }
+
+  /** v158 那次的样子：同一个服务一起来就崩，系统服务中间重来过；第二个只崩了一次 */
+  @Test public void whoAndWhichComponent() throws Exception {
+    List<String> l = up(1);
+    l.addAll(dies(2, 845, 1297, "com.oplus.gesture", GESTURE, "create service", NOTYET));
+    l.addAll(Arrays.asList(
+        l(3, 845, "E AndroidRuntime: *** FATAL EXCEPTION IN SYSTEM PROCESS: ConnectivityServiceThread"),
+        l(3, 845, "E AndroidRuntime: java.lang.IllegalStateException: Failed to update uid permission chunk map"),
+        l(4, 1400, "E AndroidRuntime: FATAL EXCEPTION: main"),
+        l(4, 1400, "E AndroidRuntime: Process: com.oplus.x, PID: 1400"),
+        l(4, 1400, "E AndroidRuntime: DeadSystemException: The system died; earlier logs will point to the root cause"),
+        l(5, 485, "I boot_progress_start: 9000"),
+        l(5, 485, "D Zygote  : System server process 1803 has been created")));
+    l.addAll(dies(6, 1803, 2223, "com.oplus.gesture", GESTURE, "create service", NOTYET.replace("0", "10")));
+    l.addAll(dies(7, 1803, 2195, "com.oplus.battery", "com.oplus.battery/com.oplus.battery.OplusBatteryService", "create service", "java.lang.NullPointerException: x"));
+    com.xycs.vmbench.rom.RomTrial.Boot b = look(l);
+    assertEquals("2 com.oplus.gesture com.oplus.gesture/com.oplus.gesture.server.ScreenOffGestureService null\n"
+        + "1 system_server / BPF 写不进\n"
+        + "1 com.oplus.x / 系统服务死了，跟着死的\n"
+        + "1 com.oplus.battery com.oplus.battery/com.oplus.battery.OplusBatteryService null\n", seen(b));
+    assertEquals(1, b.sysDied);
+    assertTrue(b.evidence, b.evidence.contains("Failed to update uid permission"));
+  }
+
+  /** 整机的原因出现以后，到系统服务重来为止，别的崩溃都不怪应用 */
+  @Test public void afterTheThreadsRanOut() throws Exception {
+    List<String> l = up(1);
+    l.addAll(Arrays.asList(
+        l(2, 3109, "E AndroidRuntime: FATAL EXCEPTION: main"),
+        l(2, 3109, "E AndroidRuntime: Process: com.oplus.cosa, PID: 3109"),
+        l(2, 3109, "E AndroidRuntime: java.lang.OutOfMemoryError: pthread_create (4112KB stack) failed: Try again")));
+    l.addAll(dies(3, 845, 1297, "com.oplus.gesture", GESTURE, "create service", NOTYET));
+    l.addAll(dies(4, 845, 1298, "com.oplus.gesture", GESTURE, "create service", NOTYET));
+    String s = seen(look(l));
+    assertTrue(s, s.contains("2 com.oplus.gesture com.oplus.gesture/com.oplus.gesture.server.ScreenOffGestureService 建不出线程以后"));
+  }
+
+  /** 日志谁都能写：别人冒充的、没经系统服务起来的、类不在自己包里的、名字太怪太长的，都只报告，说不到组件上 */
+  @Test public void forgedNamesAreOnlyReported() throws Exception {
+    List<String> l = up(1);
+    // 应用（1500）自己写 am_proc_start，说 1600 是别人
+    l.add(l(2, 845, "I am_proc_start: [0,1500,10100,com.evil,service,{com.evil/com.evil.S}]"));
+    l.addAll(dies(3, 1500, 1600, "com.oplus.gesture", GESTURE, "create service", "java.lang.IllegalStateException: a"));
+    // 应用冒充 zygote 换掉系统服务的进程号
+    l.add(l(4, 1500, "I boot_progress_start: 1"));
+    l.add(l(4, 1500, "D Zygote  : System server process 1500 has been created"));
+    l.addAll(dies(5, 1500, 1601, "com.oplus.gesture", GESTURE, "create service", "java.lang.IllegalStateException: b"));
+    // 自己崩溃，嘴上说是别的包的类
+    l.addAll(dies(6, 845, 1700, "com.evil", "com.evil/com.evil.S", "create service", "java.lang.IllegalStateException: c"));
+    l.set(l.size() - 3, l(6, 1700, "E AndroidRuntime: java.lang.RuntimeException: Unable to create service com.oplus.gesture.server.ScreenOffGestureService: java.lang.IllegalStateException: c"));
+    // Process 那行说的名字和系统记的不一样
+    l.addAll(dies(7, 845, 1800, "com.evil", "com.evil/com.evil.S", "create service", "java.lang.IllegalStateException: d"));
+    l.set(l.size() - 4, l(7, 1800, "E AndroidRuntime: Process: com.oplus.gesture, PID: 1800"));
+    // 包名带引号、尖括号
+    l.addAll(dies(8, 845, 1900, "com.a\"><x", "com.a\"><x/com.a.S", "create service", "java.lang.IllegalStateException: e"));
+    // 超长的一行
+    String big = new String(new char[100_000]).replace('\0', 'a');
+    l.addAll(dies(9, 845, 2000, "com." + big, "com." + big + "/com." + big + ".S", "create service", big));
+    com.xycs.vmbench.rom.RomTrial.Boot b = look(l);
+    assertEquals(6, b.crashes.size());
+    for (com.xycs.vmbench.rom.RomTrial.Crash c : b.crashes) {
+      assertEquals(c.proc, "", c.cls + c.pkg);
+      assertTrue(c.what.length() <= 310 && c.say.length() <= 170);
+    }
+  }
+
+  /** 接收器也认；关机时死的不算；长时间反复等的带上 */
+  @Test public void receiversShutdownAndWaits() throws Exception {
+    List<String> l = up(1);
+    l.addAll(dies(2, 845, 1297, "com.a.b", "com.a.b/com.a.b.R", "start receiver", "java.lang.IllegalStateException: a"));
+    for (int i = 3; i < 9; i++) l.add(l(i, 552, "W ServiceManagerCppClient: Waited one second for activity (is service started?)"));
+    l.add(l(9, 552, "W ServiceManagerCppClient: Waited one second for power (is service started?)"));
+    l.add(l(10, 845, "I ShutdownThread: Notifying thread to start shutdown longPressBehavior=1"));
+    l.addAll(dies(11, 845, 1298, "com.a.c", "com.a.c/com.a.c.S", "create service", "java.lang.IllegalStateException: a"));
+    com.xycs.vmbench.rom.RomTrial.Boot b = look(l);
+    assertEquals("1 com.a.b com.a.b/com.a.b.R null\n", seen(b));
+    assertEquals("{activity=6000}", b.waits.toString());
+  }
 }

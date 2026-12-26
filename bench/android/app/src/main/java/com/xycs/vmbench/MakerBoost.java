@@ -49,6 +49,11 @@ final class MakerBoost {
     this.prefs = prefs;
   }
 
+  /** 正开着的这次带着它 */
+  boolean active() {
+    return now != 0;
+  }
+
   int level() {
     return Math.max(0, Math.min(MAX, prefs.getInt(PREF, 0)));
   }

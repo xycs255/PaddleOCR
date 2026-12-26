@@ -420,11 +420,21 @@ public final class VmStore {
   public void factoryReset(VmConfig c) throws IOException {
     if (c.userdata().exists() && !c.userdata().delete()) throw new IOException("删不掉 /data");
     BootDoctor.Memory.forget(c.dir);
+    adaptData(c.dir, c.dir);
     if (c.ident != null && !c.ident.nameDone.isEmpty()) {  // 编号不变，和真手机一样；写进去的设备名跟着 /data 没了
       c.ident.nameDone = "";
       c.save();
     }
     prepareInitBoot(c);
+  }
+
+  /** 自己试学到的改动（adapt.json）不在 /data 里：/data 换过了照旧能用，正在试的、上次的症状不算了。from 和 to 不同是复制过去 */
+  static void adaptData(File from, File to) throws IOException {
+    File f = new File(from, com.xycs.vmbench.rom.RomAdapt.FILE), t = new File(to, f.getName());
+    if (!f.exists()) return;
+    String s = com.xycs.vmbench.rom.RomAdapt.dataChanged(new String(java.nio.file.Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.UTF_8));
+    if (s != null) SparseFiles.writeAtomic(t, s.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    else t.delete();
   }
 
   // ---- 做好了才算数的新虚拟手机（复制一台、从备份导入） ----
@@ -487,6 +497,7 @@ public final class VmStore {
       if (ib.exists()) SparseFiles.copy(ib, BootLoader.initBoot(t.dir), null);
       else prepareInitBoot(t);
       if (src.userdata().exists()) SparseFiles.copy(src.userdata(), t.userdata(), pr);
+      adaptData(src.dir, t.dir);
       return adopt(t);
     } catch (IOException | RuntimeException | Error e) {
       deleteTree(t.dir);

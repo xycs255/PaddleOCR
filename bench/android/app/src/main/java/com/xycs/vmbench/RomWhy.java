@@ -1,6 +1,7 @@
 package com.xycs.vmbench;
 
 import com.xycs.vmbench.rom.RomNeeds;
+import com.xycs.vmbench.rom.RomTrial;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -25,6 +26,9 @@ import java.util.regex.Pattern;
  *
  * <p>另一节是「在等什么」：按等了多少毫秒排（主线程的在前），不按次数，查一万次每次一毫秒的不值得看。
  * 整机的原因（建不出线程、系统服务死了、好几个应用同一句）合成一行，不算到应用和硬件头上。
+ *
+ * <p>同一份日志还能变成给程序用的（{@link #look}）：谁、崩在哪个组件、几次、是不是整机的原因，给「自己试」（{@link RomTrial}）用。
+ * 日志谁都能写，所以那边只认系统服务自己记过的进程，对不上的只报告。
  */
 final class RomWhy {
   static final String TITLE = "==厂商系统：为什么退出==";
@@ -60,6 +64,9 @@ final class RomWhy {
     final String who;
     final List<String> text = new ArrayList<>();
     int seq, n = 1, lastSeq;
+    /** 第几次起来的系统服务里；系统服务记的这个进程：名字、组件的包（没记过是 null） */
+    int run;
+    String[] by;
     String first, last;
     /** 调用栈开始了：再来别的文字就是另一段 */
     boolean frames;
@@ -69,11 +76,17 @@ final class RomWhy {
       this.rank = rank;
       this.first = this.last = at;
       this.who = who;
+      this.run = runs;
       add(text);
     }
 
     void add(String s) {
       text.add(LogDigest.cut(s, TEXT_MAX));
+    }
+
+    /** 是哪个线程的 FATAL EXCEPTION（安卓自己打的） */
+    boolean java() {
+      return who.equals("AndroidRuntime");
     }
 
     /** 看是不是同一件事：地址、编号每次都不一样 */
@@ -123,8 +136,29 @@ final class RomWhy {
   private boolean down;
   private int downDied;
 
+  /** 每一次崩溃，没合并过的，给 {@link #look} */
+  private final List<Item> raw = new ArrayList<>();
+  /** 这一轮的 zygote 和系统服务的进程号；系统服务起过几次；它记的应用进程：进程号 → 名字、组件的包 */
+  private String zygote = "", sys = "";
+  private int runs;
+  private final Map<String, String[]> started = new LinkedHashMap<>();
+  private static final Pattern CREATED = Pattern.compile("System server process (\\d{1,9}) has been created");
+  /** am_proc_start 里为了哪个组件起的 */
+  private static final Pattern FOR = Pattern.compile("\\{([\\w.]{1,150})/[\\w.$]{1,200}\\}");
+  /** 安卓自己说的「哪个组件没起来」：只认这两句 */
+  private static final Pattern UNABLE = Pattern.compile("java\\.lang\\.RuntimeException: Unable to (?:create service|start receiver) ([\\w.$]{3,200}): (.*)");
+
   /** boot.txt.7 … boot.txt，早的在前；一个都没有是空串 */
   static String of(List<File> logs) {
+    return read(logs).section();
+  }
+
+  /** 给程序用的那一份，见 {@link #look()} */
+  static RomTrial.Boot look(List<File> logs) {
+    return read(logs).look();
+  }
+
+  private static RomWhy read(List<File> logs) {
     RomWhy w = new RomWhy();
     for (File f : logs) {
       try (Reader r = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8), 1 << 16)) {
@@ -140,7 +174,7 @@ final class RomWhy {
       } catch (IOException ignored) {  // 正开着时会轮换：读得到多少算多少
       }
     }
-    return w.section();
+    return w;
   }
 
   void line(String l) {
@@ -175,7 +209,21 @@ final class RomWhy {
     if (tag.equals("am_proc_start")) {
       Matcher q = START.matcher(msg);
       if (q.matches()) name(q.group(1), q.group(2));
+      if (q.matches() && pid.equals(sys) && started.size() < 4000) {
+        Matcher f = FOR.matcher(msg);
+        started.put(q.group(1), new String[] {q.group(2), f.find() ? f.group(1) : ""});
+      }
       return;
+    }
+    // 应用起来以前谁也写不了日志，应用的进程号又都记着：它们冒充不了 zygote 和系统服务
+    if (tag.equals("boot_progress_start") && !started.containsKey(pid)) zygote = pid;
+    if (tag.equals("Zygote") && pid.equals(zygote)) {
+      Matcher q = CREATED.matcher(msg);
+      if (q.matches()) {
+        sys = q.group(1);
+        runs++;
+        started.clear();
+      }
     }
     if (tag.equals("SystemServerTiming")) name(pid, "system_server");
     if (tag.equals("ShutdownThread")) down = true;
@@ -191,7 +239,9 @@ final class RomWhy {
         || tag.equals("ChildZygoteInit") && t.contains("Fatal exception") ? ABORT : -1;
     if (rank >= 0) {
       finish(key);
-      begin(key, new Item(seq++, rank, at, tag, t.replace("*", "").trim()));
+      Item i = new Item(seq++, rank, at, tag, t.replace("*", "").trim());
+      i.by = started.get(pid);
+      begin(key, i);
       return;
     }
     if (tag.equals("Watchdog") && t.contains("WATCHDOG KILLING") || t.contains("SF driver hang") || t.contains("for surfaceflinger hang")) {
@@ -319,6 +369,7 @@ final class RomWhy {
       downDied++;
       return;
     }
+    if (!i.off && raw.size() < 2000) raw.add(i);
     Item old = items.get(i.key());
     if (old == null) {
       if (items.size() < MAX_KINDS) items.put(i.key(), i);
@@ -343,6 +394,70 @@ final class RomWhy {
       if (s.contains("/sys/fs/bpf") || s.contains("BPF map")) return "BPF 写不进";
     }
     return null;
+  }
+
+  /** 给程序用的多认几句：对方的进程死了、发不了广播、网络服务写不进 uid 权限表、内存不够。给人看的那份不动 */
+  private static String notItsFault(Item i) {
+    String m = machine(i);
+    if (m != null) return m;
+    for (String s : i.text) {
+      if (s.contains("DeadObjectException")) return "对方的进程死了";
+      if (s.contains("Can't deliver broadcast")) return "系统忙不过来";
+      if (s.contains("Failed to update uid permission")) return "BPF 写不进";
+      if (s.contains("java.lang.OutOfMemoryError") || s.contains("ENOMEM")) return "内存不够";
+    }
+    return null;
+  }
+
+  /**
+   * 同一份日志，给「自己试」用。只有 Java 的崩溃能说到组件：异常原文是安卓自己的那两句（{@link #UNABLE}）、进程是系统服务记过的那个、
+   * 类又在它的包里，三样都对才写上；差一样就只有进程名，只报告。整机的原因出现以后，到系统服务重新起来为止，别的崩溃都可能是它带出来的，也不怪应用。
+   */
+  RomTrial.Boot look() {
+    for (String k : new ArrayList<>(open.keySet())) finish(k);
+    RomTrial.Boot b = new RomTrial.Boot();
+    raw.sort((x, y) -> x.seq - y.seq);
+    int hurt = -1, sysDead = 0;
+    String why = null;
+    for (Item i : raw) {
+      boolean dead = i.rank == SYSTEM && !i.text.get(0).contains("BOOT FAILURE") && !i.who.equals("Zygote");  // 前者只是一个服务没起来
+      if (dead) sysDead++;
+      if (dead && b.evidence.isEmpty()) b.evidence = say(String.join(" ", i.text.subList(0, Math.min(2, i.text.size()))), 200);
+      String m = notItsFault(i), last = i.text.size() > 1 ? i.text.get(1) : i.text.get(0);
+      if (m == null && hurt == i.run && i.rank != SYSTEM) m = why + "以后";
+      if (i.rank != ABORT && m != null && (m.startsWith("建不出线程") || m.startsWith("磁盘满") || m.startsWith("BPF")) && hurt != i.run) {
+        hurt = i.run;
+        why = m;
+      }
+      if (i.rank == ABORT) {
+        b.aborts.add(i.who + "：" + LogDigest.cut(String.join(" ", i.text), TEXT_MAX));
+        b.add(new RomTrial.Crash(i.who, "", "", flat(i.text.get(0)), say(i.text.get(0), 160), false, m));
+        continue;
+      }
+      if (!i.java()) continue;
+      Matcher p = PROCESS.matcher(i.text.get(0)), u = UNABLE.matcher(last);
+      String proc = i.rank == SYSTEM ? "system_server" : p.find() ? p.group(1) : i.who, pkg = "", cls = "", what = last;
+      if (u.matches()) {
+        what = u.group(2);
+        if (i.rank == APP && i.by != null && i.by[0].equals(proc))
+          for (String x : new String[] {i.by[1], proc.contains(":") ? proc.substring(0, proc.indexOf(':')) : proc})
+            if (cls.isEmpty() && !x.isEmpty() && u.group(1).startsWith(x + ".")) {
+              pkg = x;
+              cls = u.group(1);
+            }
+      }
+      String text = what;
+      for (String s : i.text) if (s.startsWith("Caused by: ")) what = s.substring(11);
+      b.add(new RomTrial.Crash(proc, pkg, cls, flat(what), say(text, 160), i.rank == SYSTEM, m));
+    }
+    b.sysDied = Math.max(sysDead, runs - 1);
+    for (Wait w : waits.values()) if (w.n >= 2 && w.ms >= RomTrial.WAIT_MS && b.waits.size() < 50) b.waits.put(LogDigest.cut(w.name, 120), w.ms);
+    b.fold();
+    return b;
+  }
+
+  private static String flat(String s) {
+    return s.replaceAll("0x[0-9a-fA-F]+|\\d+", "#");
   }
 
   /** 应用的崩溃里，整机原因的、同一句出现在三个以上应用的，合成一条。返回剩下各自的 */

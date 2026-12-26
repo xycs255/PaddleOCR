@@ -65,7 +65,7 @@ final class BootDoctor {
   private String crashed = "";
   /** 实验室、测速对比开的：要的就是这种开法，不自动换方式再开，也不往记录里写 */
   boolean measured;
-  /** 厂商系统：还在试，开不成就停下看日志，不自动换方式再开；没开成照样记下来 */
+  /** 厂商系统：还在试，开不成就停下看日志，不自动换方式再开；没开成照样记下来。停掉崩的那个组件再开是 {@link com.xycs.vmbench.rom.RomTrial} 的事，次数也归它数 */
   boolean trial;
   /** 这一路用的附加内核参数；已经不带参数的，是被去掉的那些 */
   String args = "";

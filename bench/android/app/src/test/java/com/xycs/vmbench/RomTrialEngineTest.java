@@ -1,0 +1,427 @@
+package com.xycs.vmbench;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.robolectric.Shadows.shadowOf;
+
+import android.os.Looper;
+import com.xycs.vmbench.rom.RomAdapt;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.annotation.Config;
+
+/**
+ * 引擎里的自己试：开几次、每次带什么、怎么停；和 SELinux 退回、厂商新加速、手机杀掉、用户按停止凑在一起时一次只怪一个原因，不会一直重启。
+ * 内核是一个 sh 脚本，系统日志由它写进共享目录
+ */
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 35)
+public class RomTrialEngineTest {
+  @org.junit.Rule public final VmDone vmDone = new VmDone();
+  private static final String DESK = "echo sys.boot_completed=1; ", UP = "echo \"init: starting service 'console'...\"; echo 'init second stage started'; ",
+      /** 在桌面上等着，收到重启、关机就照做 */
+      SIT = "while read x; do case \"$x\" in *'reboot -p'*) echo 'reboot: Power down'; exit 0;; *'su 0 reboot'*) exit 99;; esac; done; ",
+      STRICT = "case \"$*\" in *vm.selinux=strict*) echo 'VMSEL on labels=3'; echo 'VMSEL labels ok=3 bad=0'; echo 'Kernel panic - not syncing: z'; exit 134;; esac; ",
+      LOOP = "for i in 1 2 3 4 5; do echo \"init: Service 'zygote' (pid 1$i) exited with status 1\"; done; ";
+  private static final String DEMO = "com.oplus.demo com.oplus.demo.server.DemoService";
+  private VmEngine e;
+  private VmConfig c;
+  private File lib;
+
+  @Before public void setUp() throws Exception {
+    StoreFixture.fresh();
+    lib = new File(RuntimeEnvironment.getApplication().getCacheDir(), "triallib");
+    VmStore.deleteTree(lib);
+    assertTrue(lib.mkdirs());
+    RuntimeEnvironment.getApplication().getApplicationInfo().nativeLibraryDir = lib.getPath();
+    VmGfx.setForTest(0, null);
+    VmService.visible = true;
+    open();
+    e.store.image.dir.mkdirs();
+    for (String p : AndroidImage.PARTS) StoreFixture.img(e.store.image.part(p), 1, false);
+    StoreFixture.put(new File(e.store.image.dir, "READY"), (byte) '1');
+    SystemImport g = StoreFixture.gsi(e.store, "厂商包");
+    StringBuilder rom = new StringBuilder("vmrom-facts 1\npart system 1 ");
+    for (int i = 0; i < 64; i++) rom.append('a');
+    StoreFixture.put(new File(g.dir, "ROM"), (rom + "\nend").getBytes(StandardCharsets.UTF_8));
+    c = e.store.create("一加");
+    c.system = VmConfig.gsi(g.id());
+    c.net = false;
+    c.root = VmConfig.ROOT_NONE;
+    c.save();
+  }
+
+  @After public void tearDown() throws Exception {
+    e.forceStop();
+    until("停下", () -> !e.busy && !e.running());
+    VmGfx.setForTest(null, null);
+    VmService.visible = false;
+    VmStore.disk = new VmStore.Disk();
+  }
+
+  private void open() throws Exception {
+    StoreFixture.reopen();
+    e = VmEngine.get(RuntimeEnvironment.getApplication());
+    e.guest.startTimeoutMs = 50;
+    e.guest.pollMs = 5;
+    if (c != null) c = e.store.find(c.id);
+  }
+
+  private interface Cond { boolean ok() throws Exception; }
+
+  private void until(String what, Cond ok) throws Exception {
+    for (int i = 0; i < 4000 && !ok.ok(); i++) {
+      Thread.sleep(5);
+      shadowOf(Looper.getMainLooper()).idle();
+    }
+    assertTrue(what + "：" + e.stage + " " + e.status, ok.ok());
+  }
+
+  private void off() throws Exception {
+    int[] quiet = {0};
+    until("没有停下来", () -> (quiet[0] = e.busy || e.running() ? 0 : quiet[0] + 1) > 20);
+  }
+
+  /** 手机上过了这么久。分成小段，中间让别的线程跑一跑 */
+  private void pass(long ms) throws Exception {
+    for (long t = 0; t < ms; t += 5000) {
+      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(5000));
+      Thread.sleep(3);
+    }
+  }
+
+  /** 每次开机记一行命令行、留一份 initrd；$n 是第几次，crash 写一份系统日志：那个服务一起来就崩了两次 */
+  private void kernel(String body) throws Exception {
+    StringBuilder log = new StringBuilder();
+    log.append(l(1, 485, "I boot_progress_start: 5481")).append(l(1, 485, "D Zygote  : System server process 845 has been created"));
+    for (int i = 0; i < 2; i++) {
+      int pid = 1297 + i;
+      log.append(l(2 + i, 845, "I am_proc_start: [0," + pid + ",1000,com.oplus.demo,service,{" + DEMO.replace(' ', '/') + "}]"))
+          .append(l(2 + i, pid, "E AndroidRuntime: FATAL EXCEPTION: main")).append(l(2 + i, pid, "E AndroidRuntime: Process: com.oplus.demo, PID: " + pid))
+          .append(l(2 + i, pid, "E AndroidRuntime: java.lang.RuntimeException: Unable to create service " + DEMO.split(" ")[1] + ": java.lang.IllegalStateException: x"));
+    }
+    Files.write(new File(lib, "crash.txt").toPath(), log.toString().getBytes(StandardCharsets.UTF_8));
+    File f = new File(lib, "libumlandroid.so");
+    Files.write(f.toPath(), ("#!/bin/sh\necho \"$*\" >>" + lib + "/boots\nn=$(wc -l <" + lib + "/boots)\nfor a; do case \"$a\" in initrd=*) cp \"${a#initrd=}\" " + lib + "/rd$n;; esac; done\n"
+        + "crash() { cp " + lib + "/crash.txt " + e.shareDir() + "/romlog/boot.txt; }\n" + body + "\n").getBytes(StandardCharsets.UTF_8));
+    assertTrue(f.setExecutable(true));
+    new File(lib, "boots").delete();
+  }
+
+  private static String l(int s, int pid, String rest) {
+    return String.format("12-26 14:56:%02d.738  %4d  %4d %s\n", s, pid, pid, rest);
+  }
+
+  private String[] boots() throws Exception {
+    File f = new File(lib, "boots");
+    return !f.exists() ? new String[0] : new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).trim().split("\n");
+  }
+
+  /** 每次开机的清单里有没有停它，1 有 0 没有 */
+  private String stopped() throws Exception {
+    StringBuilder b = new StringBuilder();
+    for (int i = 1; i <= boots().length; i++) {
+      String rd = new String(Files.readAllBytes(new File(lib, "rd" + i).toPath()), StandardCharsets.ISO_8859_1);
+      assertTrue(rd.contains("my_company/etc/sysconfig/com.vm.components.xml"));
+      b.append(rd.contains("com.vm.adapt.xml <config><component-override package=\"com.oplus.demo\">") ? '1' : '0');
+    }
+    return b.toString();
+  }
+
+  private void trial() throws Exception {
+    assertNull(e.trialCannot(c), e.trialCannot(c));
+    assertNull(e.trialStart(c));
+  }
+
+  private VmEngine.TrialView view() {
+    return e.trialView(c);
+  }
+
+  private String effects() {
+    List<String> l = new ArrayList<>();
+    for (VmEngine.AdaptRow r : view().rows) l.add(r.id + " " + r.state);
+    return l.toString();
+  }
+
+  private String log() throws Exception {
+    return new String(Files.readAllBytes(new File(c.logs(), "last.log").toPath()), StandardCharsets.UTF_8);
+  }
+
+  // ---- 从头到尾 ----
+
+  /** 第一次停在半路、那个服务反复崩：停掉它再开，到了桌面，看满五分钟，虚拟机留着给用户用。以后平常开机也带着 */
+  @Test public void findsItStopsItAndHandsOver() throws Exception {
+    kernel(UP + "if [ $n = 1 ]; then crash; exit 3; fi; " + DESK + SIT);
+    assertTrue("刚导入、没开过：问一次", e.trialAsk(c));
+    trial();
+    assertFalse(e.trialAsk(c));
+    until("第二次到桌面", () -> boots().length == 2 && e.booted());
+    assertEquals("01", stopped());
+    assertEquals(RomAdapt.Run.RUNNING, view().state);
+    assertTrue(view().progress, view().progress.startsWith("第 2 次，最多 3 次"));
+    assertTrue(view().about, view().about.contains("这次先不启动「DemoService」（com.oplus.demo）"));
+    pass(130_000);
+    until("看过两分钟", () -> effects().equals("[stop " + DEMO + " ON]"));
+    assertEquals(RomAdapt.Run.RUNNING, view().state);
+    pass(200_000);
+    until("看满五分钟", () -> view().state == RomAdapt.Run.GOOD);
+    assertTrue("留着给用户用", e.booted() && e.running());
+    assertEquals(2, boots().length);
+    String d = e.digestNow(c);
+    assertTrue(d, d.contains("==自己试==\n自己试：算数 2 次，一共开了 2 次，用了 ") && d.contains("停 com.oplus.demo/DemoService（暂时有效，只看到一次）；结果：能用了"));
+    e.shutdown();
+    off();
+    assertEquals("好好关的，不算出错", VmEngine.IDLE, e.level);
+    // App 重开以后平常开机
+    open();
+    assertEquals("用过了：只给建议", "这台已经在用了。App 只给建议，要不要用你来定", e.trialCannot(c));
+    kernel(UP + "exit 3");
+    e.start(c);
+    off();
+    assertEquals("1", stopped());
+    assertNull(e.adaptSwitch(c, "stop " + DEMO, false));
+    kernel(UP + "crash; exit 3");
+    e.start(c);
+    off();
+    assertEquals("用户关掉的，没开成也不再打开；平常开机不自动再开", "0", stopped());
+    assertEquals("[stop " + DEMO + " OFF]", effects());
+  }
+
+  /** 怎么试都不行：说清楚停在哪、最后一句，开机次数不超过上限，记成没开成 */
+  @Test public void givesUpAndSaysWhy() throws Exception {
+    kernel(UP + "crash; exit 3");
+    trial();
+    off();
+    assertEquals("01", stopped());
+    assertEquals(RomAdapt.Run.FAILED, view().state);
+    assertEquals("[stop " + DEMO + " NO]", effects());
+    assertEquals(VmEngine.ERR, e.level);
+    assertTrue(e.status, e.status.startsWith("开机失败：没开到桌面，停在「") && e.status.contains("能自己改的都试过了"));
+    assertTrue(e.digestNow(c), e.digestNow(c).contains("==自动恢复=="));
+    assertNull("没用过，还可以重来", e.trialCannot(c));
+  }
+
+  /** 卡住不动、反复退出：不用等用户，也不说「可以关机了」，停掉再开 */
+  @Test public void stuckAndLooping() throws Exception {
+    kernel(UP + "if [ $n = 1 ]; then crash; else crash; " + LOOP + " fi; " + SIT);
+    trial();
+    until("开着", () -> boots().length == 1 && e.hasConsole());
+    pass(120_000);
+    assertEquals("还没到四分钟", 1, boots().length);
+    for (int i = 0; i < 12 && boots().length == 1; i++) pass(20_000);
+    until("第二次", () -> boots().length == 2);
+    until("看出在反复退出", () -> {
+      pass(5000);
+      return !e.busy && !e.running();
+    });
+    assertEquals("01", stopped());
+    assertEquals(RomAdapt.Run.FAILED, view().state);
+    assertFalse(log(), log().contains("可以关机了"));
+  }
+
+  // ---- 凑在一起：一次只怪一个 ----
+
+  /** SELinux 严格没开成：先退回宽容，这次不算数，也没怪那个服务；之后才轮到它 */
+  @Test public void strictFirstThenTheComponent() throws Exception {
+    e.setSelinux(c, SelinuxMode.STRICT);
+    kernel(UP + "crash; " + STRICT + "exit 3");
+    trial();
+    off();
+    String[] b = boots();
+    assertEquals(3, b.length);
+    assertTrue(b[0].contains("vm.selinux=strict") && !b[1].contains("vm.selinux") && !b[2].contains("vm.selinux"));
+    assertEquals("严格的那次不停任何组件", "001", stopped());
+    assertEquals(2, view().tries);
+    assertEquals(3, view().starts);
+    assertNotNull(e.selinuxRecord(c));
+  }
+
+  /** 新加速、压缩内存、随时归还都开着：自己试的几次一个都不带，失败多少次也不会把它们关掉；平常开机照带 */
+  @Test public void theBoostIsNeitherUsedNorBlamed() throws Exception {
+    e.setRunMode(1);
+    e.boost.set(5);
+    e.setAccel(true, java.util.Arrays.asList("accelSvc", "tlbBatch"));
+    kernel(UP + "crash; exit 3");
+    trial();
+    off();
+    assertEquals(2, boots().length);
+    for (String s : boots()) {
+      for (String a : new String[] {"cohost_pin", "um_mem_flow", "zram", "cohost_svc", "um_tlb_batch"}) assertFalse(a + "：" + s, s.contains(a));
+      assertTrue("平常就带的照带", s.contains("cohost=all") && java.util.Arrays.asList(s.split(" ")).containsAll(RunMode.MAKER_ARGS));
+    }
+    assertEquals(5, e.boost.level());
+    assertNull(e.guardNote());
+    // 平常开机没开成两次：怪新加速，不怪自己试学到的
+    kernel(UP + "exit 3");
+    e.start(c);
+    off();
+    assertTrue(boots()[0], boots()[0].contains("cohost_pin=1") && boots()[0].contains("um_tlb_batch=1"));
+    assertEquals("平常开机没开成就停下", 1, boots().length);
+    e.start(c);
+    off();
+    assertTrue(e.boost.level() < 5);
+  }
+
+  /** 严格 + 新加速 + 手机杀 + 系统自己重启 + 反复崩，全凑在一起：开机次数有上限，最后一定停下 */
+  @Test public void allTogetherStillStops() throws Exception {
+    e.setRunMode(1);
+    e.boost.set(3);
+    e.setSelinux(c, SelinuxMode.STRICT);
+    kernel(UP + "crash; " + STRICT + "case $n in 2) kill -9 $$;; 3) echo \"init: Received sys.powerctl='reboot' from pid: 1 (/system/bin/reboot)\"; echo \"init: Got shutdown_command 'reboot,' Calling HandlePowerctlMessage()\"; exit 99;; esac; exit 3");
+    trial();
+    off();
+    int n = boots().length;
+    assertTrue("开了 " + n + " 次", n >= 4 && n <= com.xycs.vmbench.rom.RomTrial.STARTS);
+    assertEquals(n, view().starts);
+    assertTrue(view().tries <= 3);
+    assertTrue(view().state != RomAdapt.Run.RUNNING);
+    assertEquals(3, e.boost.level());
+    Thread.sleep(200);
+    pass(60_000);
+    assertEquals("停下以后不会自己再开", n, boots().length);
+  }
+
+  /** 系统一直自己要重启：到上限为止 */
+  @Test public void aRomThatKeepsRebooting() throws Exception {
+    kernel(UP + "echo \"init: Received sys.powerctl='reboot' from pid: 1 (/system/bin/reboot)\"; echo \"init: Got shutdown_command 'reboot,' Calling HandlePowerctlMessage()\"; exit 99");
+    trial();
+    off();
+    assertEquals(com.xycs.vmbench.rom.RomTrial.STARTS, boots().length);
+    assertEquals(0, view().tries);
+    assertEquals(RomAdapt.Run.PAUSED, view().state);
+  }
+
+  /** 手机连着杀两次：停下，不怪系统 */
+  @Test public void killedByThePhone() throws Exception {
+    kernel(UP + "crash; [ $n = 1 ] && exit 3; exit 137");
+    trial();
+    off();
+    assertEquals("011", stopped());
+    assertEquals(RomAdapt.Run.PAUSED, view().state);
+    assertTrue(view().result, view().result.contains("腾出内存"));
+    assertEquals("[stop " + DEMO + " HINT]", effects());
+  }
+
+  /** 用户按停止：马上停，不再开，不算哪个的错；点重启也是结束这一轮，按平常的样子开 */
+  @Test public void theUserStopsOrRestarts() throws Exception {
+    kernel(UP + "crash; [ $n = 1 ] && exit 3; " + SIT);
+    trial();
+    until("第二次", () -> boots().length == 2 && e.hasConsole() && e.stage > 0);
+    e.trialStop(c);
+    off();
+    pass(60_000);
+    assertEquals(2, boots().length);
+    assertEquals(RomAdapt.Run.PAUSED, view().state);
+    assertEquals("[stop " + DEMO + " HINT]", effects());
+    assertTrue(view().result, view().result.startsWith("你停的"));
+
+    kernel(UP + "if [ $n = 1 ]; then " + SIT + " fi; exit 3");
+    trial();
+    until("开着", () -> boots().length == 1 && e.hasConsole() && e.stage > 0);
+    e.restart();
+    off();
+    assertEquals("重启的那次没有开成，就停了", 2, boots().length);
+    assertTrue(view().result, view().result.startsWith("你点了重启"));
+    assertNotNull("平常开过了，不能再自动试", e.trialCannot(c));
+  }
+
+  /** App 不在前台、手机太热：两次开机之间等着，不接着开；一直这样就停下 */
+  @Test public void waitsForTheForeground() throws Exception {
+    kernel(UP + "crash; exit 3");
+    VmService.visible = false;
+    trial();
+    until("第一次停了，等着", () -> e.status.contains("App 在后台，回来以后接着试"));
+    pass(60_000);
+    assertEquals(1, boots().length);
+    assertTrue(e.retrying() && e.busy);
+    VmService.visible = true;
+    pass(5000);
+    until("接着开", () -> boots().length == 2);
+    off();
+
+    kernel(UP + "crash; exit 3");
+    VmService.visible = false;
+    trial();
+    until("第一次停了，等着", () -> e.status.contains("App 在后台，回来以后接着试"));
+    pass(11 * 60_000);
+    off();
+    assertEquals(1, boots().length);
+    assertEquals(RomAdapt.Run.PAUSED, view().state);
+  }
+
+  /** 试到一半 App 没了：打开以后只剩能用的，不自动接着试；已经有数据的那台不能自动试 */
+  @Test public void afterTheAppIsKilled() throws Exception {
+    kernel(UP + "crash; [ $n = 1 ] && exit 3; " + SIT);
+    trial();
+    until("第二次", () -> boots().length == 2 && e.hasConsole());
+    String mid = new String(StoreFixture.all(new File(c.dir, RomAdapt.FILE)), StandardCharsets.UTF_8);
+    assertTrue("先存好再开", mid.contains("TRYING"));
+    e.forceStop();
+    off();
+    StoreFixture.put(new File(c.dir, RomAdapt.FILE), mid.getBytes(StandardCharsets.UTF_8));
+    open();
+    assertEquals(RomAdapt.Run.PAUSED, view().state);
+    assertEquals("[stop " + DEMO + " HINT]", effects());
+    assertFalse(e.busy);
+    kernel(UP + "exit 3");
+    e.start(c);
+    off();
+    assertEquals("0", stopped());
+  }
+
+  /** 存不进去就不试；空间不够不开始 */
+  @Test public void noRoomNoTrial() throws Exception {
+    kernel(UP + "exit 3");
+    StoreFixture.space(2L << 30);
+    assertTrue(e.trialStart(c), e.trialStart(c).contains("手机空间不够"));
+    StoreFixture.space(100L << 30);
+    assertTrue(new File(c.dir, RomAdapt.FILE + ".tmp").mkdirs());
+    assertEquals("手机存不进去，没有开始", e.trialStart(c));
+    assertFalse(e.busy);
+    assertEquals(0, boots().length);
+  }
+
+  // ---- 已经在用的那台 ----
+
+  @Test public void onlySuggestsWhenInUse() throws Exception {
+    StoreFixture.img(c.userdata(), 7, false);
+    byte[] data = StoreFixture.all(c.userdata());
+    assertFalse(e.trialAsk(c));
+    assertNotNull(e.trialStart(c));
+    kernel(UP + "crash; exit 3");
+    e.start(c);
+    off();
+    assertEquals("0", stopped());
+    assertEquals("[stop " + DEMO + " HINT]", effects());
+    assertTrue(view().rows.get(0).why, view().rows.get(0).why.contains("一起来就崩，这次 2 回"));
+    assertNull(e.adaptSwitch(c, view().rows.get(0).id, true));
+    e.start(c);
+    off();
+    assertEquals("用户打开了才带", "01", stopped());
+    org.junit.Assert.assertArrayEquals(data, StoreFixture.all(c.userdata()));
+    // 复制一台：带着；恢复出厂：改动还在，可以重新自己试
+    VmConfig n = e.store.cloneVm(c, "复制的", null);
+    assertEquals(RomAdapt.State.ON, e.trialView(n).rows.get(0).state);
+    assertNotNull(e.trialCannot(n));
+    e.store.factoryReset(c);
+    assertEquals(RomAdapt.State.ON, view().rows.get(0).state);
+    assertNull(e.trialCannot(c));
+    // 换成别的系统：不带，也不显示
+    c.system = VmConfig.STOCK;
+    assertNull(view());
+    assertNotNull(e.trialCannot(c));
+  }
+}

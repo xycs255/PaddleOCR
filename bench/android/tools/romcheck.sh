@@ -10,7 +10,7 @@ cp=$(find "${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2" \( -name 'xz-1.1
 if [ ! -f "$out/ok" ] || [ -n "$(find "$src" "$here/RomCheckCli.java" -newer "$out/ok")" ]; then
   rm -rf "$out"
   mkdir -p "$out"
-  javac -encoding UTF-8 -Xlint:-options -source 11 -target 11 -cp "$cp" -d "$out" "$src"/*.java "$here/RomCheckCli.java"
+  javac -encoding UTF-8 -Xlint:-options -source 11 -target 11 -cp "$cp" -d "$out" $(ls "$src"/*.java | grep -vE "/Rom(Adapt|Trial)\.java$") "$here/RomCheckCli.java"
   touch "$out/ok"
 fi
 exec java -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -Dfile.encoding=UTF-8 -Dsun.jnu.encoding=UTF-8 -Xmx"${ROMCHECK_MEM:-64m}" -cp "$out:$cp" com.xycs.vmbench.rom.RomCheckCli "$@"
