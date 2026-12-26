@@ -438,7 +438,7 @@ int main(int argc, char** argv) {
     int lines = 0;
     if (FILE* f = fopen(log.c_str(), "r")) {
         char b[4096];
-        while (fgets(b, sizeof(b), f)) lines += !strncmp(b, "vmgfx: CPU 写的缓冲没有内容可取", strlen("vmgfx: CPU 写的缓冲没有内容可取"));
+        while (fgets(b, sizeof(b), f)) lines += strstr(b, " vmgfx: CPU 写的缓冲没有内容可取") != nullptr;
         fclose(f);
     }
     CHECK(lines == 5 || (fprintf(stderr, "日志 %d 行\n", lines), false));  // 第一台：1、1001、2001；后两台各一行

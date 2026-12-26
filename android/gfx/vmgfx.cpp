@@ -52,6 +52,7 @@
 
 #include "gfxstream/host/dma_device.h"
 #include "gfxstream/host/features.h"
+#include "gfxstream/host/vmgfx_ctx.h"
 #include "vmgfx_opnames.h"
 #include "render-utils/RenderChannel.h"
 #include "render-utils/RenderLib.h"
@@ -108,10 +109,15 @@ constexpr uint32_t kMaxPayload = 1 << 20;
 std::mutex gLogLock;
 FILE* gLogFile = nullptr;
 
+// 每行开头是手机的时刻，和虚拟机里的日志对得上（分、秒一样）
 void toFile(const char* tag, const char* msg) {
     std::lock_guard<std::mutex> lock(gLogLock);
     if (!gLogFile) return;
-    fprintf(gLogFile, "%s: %s\n", tag, msg);
+    timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    tm t{};
+    localtime_r(&ts.tv_sec, &t);
+    fprintf(gLogFile, "%02d:%02d:%02d.%03ld %s: %s\n", t.tm_hour, t.tm_min, t.tm_sec, ts.tv_nsec / 1000000, tag, msg);
     fflush(gLogFile);
 }
 
@@ -147,12 +153,27 @@ void logf(const char* fmt, ...) {
     toFile("vmgfx", msg);
 }
 
+// gfxstream 同一处的错：头 20 次都写，以后 10 秒最多一次。App 分享日志只带最后 2 万字节，
+// 开机动画那几百行一样的把别的全挤掉过
+bool tooOften(const char* file, int line, int* skipped) {
+    struct Seen { int n = 0, skipped = 0; long long last = 0; };
+    static std::mutex lock;
+    static auto& seen = *new std::map<std::pair<std::string, int>, Seen>;  // 不析构：进程退出时别的线程可能还在写
+    std::lock_guard<std::mutex> l(lock);
+    Seen& s = seen[{file, line}];
+    if (++s.n > 20 && monoMs() - s.last < 10000) return ++s.skipped, true;
+    *skipped = s.skipped, s.skipped = 0, s.last = monoMs();
+    return false;
+}
+
 void gfxLog(gfxstream_logging_level level, const char* file, int line, const char* function,
             const char* message) {
-    if (level <= GFXSTREAM_LOGGING_LEVEL_WARNING) {
-        char msg[1200];
+    int skipped = 0;
+    if (level <= GFXSTREAM_LOGGING_LEVEL_WARNING && !tooOften(file, line, &skipped)) {
+        char msg[1200], more[48] = "";
         const char* base = strrchr(file, '/');
-        snprintf(msg, sizeof(msg), "%s:%d %s", base ? base + 1 : file, line, message);
+        if (skipped) snprintf(more, sizeof(more), "（同一处中间还有 %d 次没写）", skipped);
+        snprintf(msg, sizeof(msg), "%s:%d %s%s", base ? base + 1 : file, line, message, more);
         toFile("gfxstream", msg);
     }
 #ifdef __ANDROID__
@@ -161,6 +182,79 @@ void gfxLog(gfxstream_logging_level level, const char* file, int line, const cha
 #else
     fprintf(stderr, "gfxstream[%d] %s:%d %s\n", (int)level, file, line, message);
 #endif
+}
+
+int entriesIn(const char* dir) {
+    int n = 0;
+    if (DIR* d = opendir(dir)) {
+        while (dirent* e = readdir(d)) n += e->d_name[0] != '.';
+        closedir(d);
+    }
+    return n;
+}
+// 这个进程有几段内存映射。手机每个进程最多 65530 段，到了顶建上下文也会失败
+int mapsNow() {
+    int n = 0;
+    if (FILE* f = fopen("/proc/self/maps", "re")) {
+        std::vector<char> b(65536);  // 不放在栈上：渲染线程的栈小
+        for (size_t k; (k = fread(b.data(), 1, b.size(), f)) > 0;) n += (int)std::count(b.data(), b.data() + k, '\n');
+        fclose(f);
+    }
+    return n;
+}
+long availableMb() {
+    long kb = -1024;
+    if (FILE* f = fopen("/proc/meminfo", "re")) {
+        char l[128];
+        while (fgets(l, sizeof(l), f) && sscanf(l, "MemAvailable: %ld", &kb) != 1) {}
+        fclose(f);
+    }
+    return kb / 1024;
+}
+
+// 图形上下文出的事（gfxstream/host/vmgfx_ctx.h）。摘要里按「图形上下文：」找这些行（VmEngine.gfxContexts）。
+// 有节流：每种头 6 次都写，以后 10 秒最多一行，带上中间省了几次
+void ctxEvent(const gfxstream::host::ctxguard::Event& e) {
+    using namespace gfxstream::host::ctxguard;
+    struct Seen { int n, skipped; long long last; };
+    static std::mutex lock;
+    static Seen seen[kStuck + 1][2];
+    int skipped;
+    {
+        std::lock_guard<std::mutex> l(lock);
+        Seen& s = seen[e.what][e.ok];
+        if (e.what != kMany && s.n >= 6 && monoMs() - s.last < 10000) {
+            s.skipped++;
+            return;
+        }
+        s.n++, s.last = monoMs(), skipped = s.skipped, s.skipped = 0;
+    }
+    char what[160];
+    switch (e.what) {
+        case kCreate:
+        case kCurrent:
+            if (e.ok) snprintf(what, sizeof(what), "%s，第 %d 次成了（EGL 0x%x）", e.what == kCreate ? "一时建不出来" : "一时切不过去", e.tries, e.error);
+            else snprintf(what, sizeof(what), "%s，试了 %d 次（EGL 0x%x）", e.what == kCreate ? "建不出来" : "切不过去", e.tries, e.error);
+            break;
+        case kNoContext:
+            snprintf(what, sizeof(what), "没有当前上下文就查上限 0x%x，答了记下的 %d", e.pname, e.value);
+            break;
+        case kZero:
+            snprintf(what, sizeof(what), "手机驱动没答上限 0x%x（GL 0x%x），答了记下的 %d", e.pname, e.error, e.value);
+            break;
+        case kMany:
+            snprintf(what, sizeof(what), "已经有 %d 个", e.live);
+            break;
+        case kStuck:
+            snprintf(what, sizeof(what), "第 %d 个用图形的进程退了，还有画图的线程没走完，先收别的", e.pname);
+            break;
+    }
+    char who[64] = "渲染器自己";
+    if (e.puid) snprintf(who, sizeof(who), "第 %llu 个用图形的进程", (unsigned long long)e.puid);
+    char more[48] = "";
+    if (skipped) snprintf(more, sizeof(more), "；中间还有 %d 次没写", skipped);
+    logf("图形上下文：%s；%s；上下文 %d 个（最多有过 %d），线程 %d，文件 %d，映射 %d，手机可用内存 %ld MB%s%s", what, who, e.live, e.peak,
+         entriesIn("/proc/self/task"), entriesIn("/proc/self/fd"), mapsNow(), availableMb(), more, sinceConnect().c_str());
 }
 
 // 一条消息的头和数据合成一次 sendmsg 发出（原来是两次 send，每次都要进一趟内核、唤醒一次对端）。
@@ -1409,7 +1503,9 @@ void serve(int fd) {
     for (auto* n : {&gCamStats.has, &gCamStats.none, &gCamStats.wrong, &gCamStats.frames, &gCamStats.bytes}) *n = 0;
     for (auto* n : {&gFetchStats.n, &gFetchStats.bytes, &gFetchStats.ns, &gFetchStats.max, &gFetchStats.late}) *n = 0;
     gConnectMs.store(monoMs());
-    logf("虚拟机已连接（serve 线程 tid %ld）", (long)syscall(SYS_gettid));
+    // 后面几个数是上一台留下的：同一个进程里一台比一台多就是漏了
+    logf("虚拟机已连接（serve 线程 tid %ld）；这时有图形上下文 %d 个，线程 %d，文件 %d，映射 %d", (long)syscall(SYS_gettid),
+         gfxstream::host::ctxguard::gLive.load(), entriesIn("/proc/self/task"), entriesIn("/proc/self/fd"), mapsNow());
     while (true) {
         uint32_t hdr[3];
         if (!readAll(fd, hdr, sizeof(hdr))) break;
@@ -1483,6 +1579,7 @@ void serve(int fd) {
     for (auto& [id, p] : pipes)
         if (p.impl) p.impl->onGuestClose();
     pipes.clear();
+    logf("图形上下文最多时有 %d 个", gfxstream::host::ctxguard::gPeak.load());
     camForget(0, true);  // 相机的连接断开时已经各自丢掉了，这里是保险
 }
 
@@ -1553,6 +1650,8 @@ bool initRenderer(int width, int height) {
     g->lib->setDmaOps({dmaGet, dmaDone});
     g->lib->setGrallocImplementation(GOLDFISH_GRALLOC);  // 不说的话 YV12 的步长按 32 对齐，客户机是 16
     gfxstream::host::g_vmgfx_dma_fits = dmaFits;
+    gfxstream::host::ctxguard::gReport = ctxEvent;
+    if (!gfxstream::host::ctxguard::on()) logf("图形上下文的失败不重试、不上报（VMGFX_CTX_GUARD=0）");
     gfxstream::host::g_vmgfx_posted = framePosted;
 #ifdef VMGFX_WINDOW
     const bool useSubWindow = true;  // 画到 App 的 SurfaceView 上
