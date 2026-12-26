@@ -66,6 +66,17 @@ public class BootVerdictTest {
     is(BootVerdict.Kind.STALLED, new BootVerdict().end(143, 7, true));
   }
 
+  /** 数据分区出事：内核说了盘上有错的，和 init 只说没挂上的，要分得开 */
+  @Test public void diskErrorsOrJustNotMounted() {
+    String failed = "init: Got shutdown_command 'reboot,mount_userdata_failed' Calling HandlePowerctlMessage()", err = "EXT4-fs error (device ubdd): ext4_lookup:1700: inode #2: x";
+    assertFalse(v(99, 3, failed).diskErrors());
+    assertFalse("第一次开机盘还没格式化，不是出错", v(99, 3, "EXT4-fs (ubdd): VFS: Can't find ext4 filesystem", failed).diskErrors());
+    assertTrue(v(99, 3, "[    3.1] " + err, failed).diskErrors());
+    assertTrue(v(134, 5, err, "Kernel panic - not syncing: x").diskErrors());
+    assertTrue(v(134, 5, "Kernel panic - not syncing: EXT4-fs (ubdd): panic forced after error").diskErrors());
+    assertFalse("别的原因停的", v(134, 5, "Kernel panic - not syncing: x").diskErrors());
+  }
+
   /** 要求清空数据：谁引起的都一样 */
   @Test public void wipeRequests() {
     is(BootVerdict.Kind.WIPE_REQUEST, v(99, 3, "init: Got shutdown_command 'reboot,recovery' Calling HandlePowerctlMessage()"));

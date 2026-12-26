@@ -19,7 +19,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
 // 内核与启动（样稿 S19）：当前内核（只写真的）、启动参数（和开发者选项里的「附加内核参数」是同一个设置 extraArgs）、
-// 开机选项（KernelSU 安全模式一次性、详细日志、SELinux 只读）。
+// 开机选项（KernelSU 安全模式一次性、详细日志；SELinux 按虚拟机选，这里只说一声）。
 
 /** 内核版本文字：开过机才有引擎报的版本；没开过机不编，显示「—」（系统库和这一页共用） */
 internal fun kernelVersionText(): String = kernelShort()?.removePrefix("Linux ") ?: "—"
@@ -104,6 +104,6 @@ private fun KernelBootOptions() {
       store.prefs().getBoolean(KsuSafeBoot.PREF, false), { set(KsuSafeBoot.PREF, it) })
     ToggleRow("详细开机日志", "多记内核和 init 的调试信息，日志会长很多，开机可能变慢。平时的日志已经够用，排查完记得关",
       store.prefs().getBoolean("verboseBoot", false), { set("verboseBoot", it) })
-    ListRow("SELinux", "虚拟机一直是宽容模式：策略照常加载，只记录、不拦截。少数 App 会检测到并拒绝运行", value = "宽容（固定）", divider = false)
+    ListRow("SELinux", "每台虚拟机自己选严格还是宽容，在它的「设置」里", divider = false)
   }
 }

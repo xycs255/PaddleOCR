@@ -71,6 +71,8 @@ final class BootDoctor {
   String args = "";
   /** 用户点开机时要的一次性选项（KernelSU 安全模式、跳过 bpf 加载）：到桌面之前，自动再开的也照样带 */
   boolean ksuSafe, bpfSkip;
+  /** 这一路里 SELinux 严格没开成的原因；有了它就不再用严格，哪怕没记进文件（存储满了）。没有是 null */
+  String strictWhy;
   /** 还什么都没换过 */
   private boolean fresh = true;
   /** 原来的方式不用再试了：平时用的就是它，或者这一路已经开过 */

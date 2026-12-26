@@ -1,0 +1,2 @@
+# 虚拟安卓：严格模式的服务标签，接在 vendor_service_contexts 后面。原厂 vendor 里本来有，我们的 vendor 没有，system_server 注册时会被拒
+vendor.oplus.hardware.commondcs.ICommonDcsAidlHalService/default u:object_r:vm_vendor_service:s0

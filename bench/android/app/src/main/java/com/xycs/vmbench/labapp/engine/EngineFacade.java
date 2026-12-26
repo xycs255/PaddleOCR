@@ -16,7 +16,7 @@ public interface EngineFacade {
     public final int stage, level, cpuPct, bootMode, gpuRunKind, runMode;
     public final long rssMb;
     /** currentVmId: "" 无；job: null 无；gpuBlocked: null = 可以跑 GPU 探路 */
-    public final String bootTag, currentVmId, job, gpuBlocked, thermal, serviceNote;
+    public final String bootTag, currentVmId, job, gpuBlocked, thermal, serviceNote, selinux;
     public final boolean surface, gfxLoaded;
 
     /** 可变的构造器：字段名与 Snap 一致，没设的都是 false/0/""。 */
@@ -25,7 +25,7 @@ public interface EngineFacade {
           ksuBusy, importing, importingSys, downloading, perfPlan, surface, gfxLoaded;
       public int stage, level, cpuPct, bootMode, gpuRunKind, runMode;
       public long rssMb;
-      public String bootTag = "", currentVmId = "", job, gpuBlocked, thermal = "", serviceNote = "";
+      public String bootTag = "", currentVmId = "", job, gpuBlocked, thermal = "", serviceNote = "", selinux = "";
 
       public Snap build() {
         return new Snap(this);
@@ -58,6 +58,7 @@ public interface EngineFacade {
       bootTag = b.bootTag == null ? "" : b.bootTag;
       currentVmId = b.currentVmId == null ? "" : b.currentVmId;
       job = b.job;
+      selinux = b.selinux == null ? "" : b.selinux;
       gpuBlocked = b.gpuBlocked;
       thermal = b.thermal == null ? "" : b.thermal;
       serviceNote = b.serviceNote == null ? "" : b.serviceNote;

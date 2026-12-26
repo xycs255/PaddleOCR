@@ -52,6 +52,7 @@
 #include <sys/types.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1792,6 +1793,8 @@ static void setup_root(int turnip) {
     }
 }
 
+#include "sel.h"   // SELinux 严格模式 vm.selinux=strict
+
 // 新 /dev 里谁都要用的字符设备。内核给 1 号进程的 umask 是 022，不清掉的话 /dev/null、/dev/urandom、/dev/ptmx 会变成 0644：
 // 安卓 14 的 ueventd 会补回 0666，10–13 的见到已有节点只改属主和标签，普通进程就写不了 /dev/null，shell 里带 >/dev/null 的
 // 命令全部失败。AOSP 的第一阶段也是先清掉，第二阶段接着用。
@@ -1810,6 +1813,7 @@ static void char_nodes(void) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--gpu-probe")) return gpu_probe();
+    if (argc == 2 && !strcmp(argv[1], "--labels")) return sel_main();   // 第二阶段 init 起的，见 sel.h
     // initramfs 里的 /dev 是空的：先挂 devtmpfs 拿到 ubd 设备和 kmsg
     mkdir("/dev", 0755);
     mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
@@ -1895,6 +1899,7 @@ int main(int argc, char **argv) {
     zram_start();
     rom_run(names, nnames);
     setup_root(turnip);
+    sel_setup(names, nnames);   // 要在所有改动之后：按挂载表记标签
 
     // 4. 切换根目录（initramfs 不能 pivot_root，用 MS_MOVE + chroot，和 switch_root 一样）
     umount2("/proc", MNT_DETACH);

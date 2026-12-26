@@ -551,7 +551,7 @@ static size_t rom_bg(char *out, size_t sz) {
 // 预加载完（47.1 秒）过了快一秒才有 start_count:2。那一条留着兜底，本来就是的话什么也不做。
 // 画面合成也是开头读，它死了会带着系统服务一起重来，这里跟着改，赶不赶得上看先后。
 // 附加内核参数 vm.rom.soc=0 不做（和 v161 一样）
-#define ROM_SOC "exec_background u:r:bpfloader:s0 root root -- /postinstall/romsoc"
+#define ROM_SOC "exec_background u:r:%s:s0 root root -- /postinstall/romsoc "
 static size_t rom_soc(char *out, size_t sz) {
     char v[8] = "";
     int i = 0;
@@ -565,10 +565,13 @@ static size_t rom_soc(char *out, size_t sz) {
         return 0;
     }
     say("rom soc on");
-    return snprintf(out, sz, "\non property:sys.boot_completed=1\n    " ROM_SOC " hide\n"
-                    "\non property:init.svc.zygote=restarting\n    " ROM_SOC " show\n"
-                    "\non property:sys.system_server.start_count=*\n    " ROM_SOC " show\n"
-                    "\non property:init.svc.surfaceflinger=restarting\n    " ROM_SOC " show\n");
+    // SELinux 严格时 bpfloader 写不了属性的共享内存，改用我们自己的域（见 sel.h）；宽容时那个域不存在
+    char sel[16] = "";
+    const char *as = cmdline_get("vm.selinux", sel, sizeof sel) && !strcmp(sel, "strict") ? "vm_ctl" : "bpfloader";
+    return snprintf(out, sz, "\non property:sys.boot_completed=1\n    " ROM_SOC "hide\n"
+                    "\non property:init.svc.zygote=restarting\n    " ROM_SOC "show\n"
+                    "\non property:sys.system_server.start_count=*\n    " ROM_SOC "show\n"
+                    "\non property:init.svc.surfaceflinger=restarting\n    " ROM_SOC "show\n", as, as, as, as);
 }
 
 static void rom_rc(void) {

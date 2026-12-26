@@ -130,6 +130,11 @@ final class BootVerdict {
     return this;
   }
 
+  /** 数据分区出事，而且内核自己说了盘上有错（EXT4-fs error、因为它停的）。init 只说「没挂上」的不算：也可能是碰盘的程序被拦了 */
+  synchronized boolean diskErrors() {
+    return kind == Kind.DATA_ERROR && (ext4 || evidence.startsWith("Kernel panic"));
+  }
+
   boolean selfTest() {
     return kind == Kind.SERVICE && SELF_TEST.matcher(service + " " + reason).find();
   }
