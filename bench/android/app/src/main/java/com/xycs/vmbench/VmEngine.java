@@ -199,6 +199,7 @@ public final class VmEngine {
   private volatile GuestDefaults.BatteryBy batteryBy = GuestDefaults.BatteryBy.COMMAND;
   /** 手机内存紧张时让虚拟机还一些内存 */
   final MemGive memGive;
+  final MemFlow memFlow;
   /** KernelSU 安全模式（一次性，开机时替用户按音量下） */
   private final KsuSafeBoot ksuSafe = new KsuSafeBoot(new KsuSafeBoot.Io() {
     @Override
@@ -344,6 +345,11 @@ public final class VmEngine {
       }
 
       @Override
+      public boolean flow() {
+        return memFlow.live();
+      }
+
+      @Override
       public GuestShell.Res run(String script) throws IOException {
         return guest.run(script, 30_000);
       }
@@ -355,6 +361,44 @@ public final class VmEngine {
         flushLogFile();
       }
     }, null);
+    memFlow = new MemFlow(store.prefs(), new MemFlow.Io() {
+      private PhoneMem mem;
+      private int memPid;
+
+      @Override
+      public MemGive.Phone phone() {
+        return MemGive.Phone.now(ctx, PhoneMem.availMb(new File("/proc")));
+      }
+
+      @Override
+      public String busy() {
+        return booted() ? memBusy() : null;
+      }
+
+      @Override
+      public boolean desktop() {
+        return booted();
+      }
+
+      @Override
+      public long held() {
+        int pid = vmPid;
+        if (mem == null || memPid != pid) mem = new PhoneMem(memPid = pid);
+        return mem.heldMb();
+      }
+
+      @Override
+      public GuestShell.Res run(String script) throws IOException {
+        return guest.run(script, 30_000);
+      }
+
+      @Override
+      public void log(String msg) {
+        writeLog(String.format(Locale.ROOT, "[%6.1f] %s", (System.nanoTime() - memFlowT0) / 1e9, msg));
+        if (!msg.startsWith(LogDigest.FLOW)) HostWatch.event(msg);
+        flushLogFile();  // App 随时可能被杀，这几行正是要留下的
+      }
+    }, new File("/proc"));
     rotation = new GuestRotation(new GuestRotation.Guest() {
       @Override
       public Object session() {
@@ -728,6 +772,9 @@ public final class VmEngine {
     if (ksuBusy) return "KernelSU 操作还没完，等它结束";
     return null;
   }
+
+  /** 这次开机的起点（System.nanoTime），{@link MemFlow} 的行按它写时间 */
+  private volatile long memFlowT0;
 
   /** 现在不能让虚拟机归还内存的原因：除了 {@link #guestBusy}，后台活（快照、备份、自检、各种测试）、测速、对比、实验室开的机也不能打扰 */
   String memBusy() {
@@ -1952,6 +1999,7 @@ public final class VmEngine {
       boolean failed = !asked && stage < DONE;
       int kind = endKind(stage, asked, lastExit, sawPowerDown);
       memGive.stopped(kind == END_CRASHED && lastExit != 137 && lastExit != 9 && !hostKilled);  // 手机杀的不怪它
+      memFlow.judge(!asked && !sawPowerDown && lastExit != 137 && lastExit != 9 && !hostKilled);  // 它从开机就在干活，没到桌面就停的也算
       BootDoctor d = doctor;
       guardEnded(c, asked);
       abortPlan("测速：虚拟机停了，两种模式对比没做完");
@@ -2193,6 +2241,7 @@ public final class VmEngine {
         boolean asked = rebootReqAt != 0;
         guardEnded(c, asked);
         memGive.stopped(stage >= DONE && verdict.kind != BootVerdict.Kind.ASKED && !hostKilled);
+        memFlow.judge(verdict.kind != BootVerdict.Kind.ASKED && !hostKilled);
         hostKilled = false;  // 系统自己重启的不走 start() 末尾那条路
         BootDoctor.Plan pl = plan;
         if (pl != null && !pl.again) return "（" + pl.text + "）";
@@ -2615,6 +2664,12 @@ public final class VmEngine {
     RunMode.injectKnobs(rom != null || store.prefs().getBoolean("verboseBoot", false), RunMode.VERBOSE_LOG_ARGS, cmd, ex);
     // 厂商系统开不成不会自动换方式（BootDoctor.trial），怀疑是这几个惹的，就用安全模式开，或者在附加内核参数里写同名的关掉
     if (rom != null && !noAccel) RunMode.injectMaker(cmd, ex);
+    File memCtl = MemFlow.file(dir);
+    // 和上一行一样只在同址模式：安全模式要的就是什么都不多做
+    if (rom != null && !noAccel && "all".equals(RunMode.finalPolicy(cmd, ex)) && store.prefs().getBoolean(MemFlow.PREF, true)) {
+      MemFlow.prepare(memCtl);
+      RunMode.injectKnobs(true, MemFlow.args(memCtl), cmd, ex);
+    }
     // 内核默认把 stub 写进 memfd 再 exec；有的系统（例如更新后的 Android 16）会拒绝 exec memfd，
     // 日志里就是「stub is gone」。stub 的副本随 APK 装在原生库目录，内核直接从文件 exec 它，两边都能走。
     // 想退回 memfd 方式：在「附加内核参数」里写 stub_exe=memfd（这个词只给 App 看，不会传给内核）
@@ -2754,6 +2809,8 @@ public final class VmEngine {
           flushLogFile();
         }
       });
+      memFlowT0 = t0;
+      if (memCtl.getPath().equals(RunMode.knobValue(cmd, MemFlow.ARG))) memFlow.start(memCtl);
       if (r != null) unlock(r.lock);
       post("宿主调度优先级：虚拟机进程 nice " + hostNice(vmPid) + "（目标 " + VM_HOST_NICE + "）");
       console = new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8);
@@ -2789,6 +2846,7 @@ public final class VmEngine {
       }
       lastExit = p.waitFor();
     } finally {
+      memFlow.end();
       // 中途出错（比如内存不够）：不能留着它，自动再开的会和它同时用一个 /data
       if (p.isAlive()) {
         p.destroyForcibly();

@@ -473,6 +473,69 @@ static void user(int me, unsigned seed)
 	}
 }
 
+#ifdef HAVE_STEP
+/* um_gb_step(): small blocks only on request, the floor of the cache, no more than asked, busy, and nothing left behind */
+static void flow(void)
+{
+	static long used[NPAGES];
+	struct um_gb_step s = { .want = 512, .keep = 0, .floor = 0, .order = 4, .ms = 100 };
+	long n = 0, before, pfn;
+
+	setup();
+	memset(vmstat, 0, sizeof(vmstat));
+	fill(0, NPAGES, 9ull << 40);
+	/* every second page is free: no block of 64 KB */
+	while ((pfn = alloc_block(0)) >= 0)
+		used[n++] = pfn;
+	for (long i = 0; i < n; i++)
+		if (used[i] & 1)
+			free_block(used[i], 0);
+	EQ(um_gb_step(&s), 0);
+	EQ(s.given, 0);
+	EQ(s.dropped, 0);
+	s.order = 0;
+	EQ(um_gb_step(&s), 0);
+	EQ(s.given, 512);			/* that many and no more */
+	OK(!strcmp(s.end, "enough"));
+	s.want = NPAGES;
+	s.keep = 1024;				/* these stay for the next allocations */
+	EQ(um_gb_step(&s), 0);
+	EQ(s.given, nr_free_pages() - 512 - 1024);
+	EQ(ask("free=9 keep=0"), 13);		/* the old way still wants 64 KB */
+	EQ(gb.given, 0);
+	before = nr_free_pages();
+	for (long i = 0; i < n; i++)
+		if (!(used[i] & 1))
+			OK(same(used[i], 1, (9ull << 40) + used[i] * (PAGE_SIZE / 8)));
+	EQ(before, nr_free_pages());
+
+	/* the cache: down to the floor, only as much as is missing, and it is asked for once */
+	cache.calls = 0;
+	vmstat[NR_INACTIVE_FILE] = 5000;
+	vmstat[NR_FILE_MAPPED] = 1000;
+	s = (struct um_gb_step){ .want = 100000, .keep = 1024, .floor = 3000, .order = 4, .ms = 100 };
+	EQ(um_gb_step(&s), 0);
+	EQ(cache.calls, 1);
+	EQ(drop_asked, 1000);
+	s.floor = 4000;
+	EQ(um_gb_step(&s), 0);
+	EQ(cache.calls, 1);
+	s.floor = 0;
+	s.want = 300;
+	EQ(um_gb_step(&s), 0);
+	EQ(drop_asked, 300);
+	mutex_lock(&gb_lock);
+	EQ(um_gb_step(&s), -EBUSY);
+	mutex_unlock(&gb_lock);
+	poisoning = true;
+	EQ(um_gb_step(&s), -EOPNOTSUPP);
+	poisoning = false;
+	printf("flow: %s\n", bad ? "FAIL" : "ok");
+}
+#else
+static void flow(void) { }
+#endif
+
 /* processes like borrowers allocate and free while holes are punched */
 static void race(int ms)
 {
@@ -490,6 +553,15 @@ static void race(int ms)
 			_exit(0);
 		}
 	for (; ktime_get() < end; runs++) {
+#ifdef HAVE_STEP
+		if (runs % 3 == 2) {	/* single pages, too */
+			struct um_gb_step s = { .want = NPAGES, .order = runs % 5, .ms = 20 };
+
+			EQ(um_gb_step(&s), 0);
+			given += s.given;
+			continue;
+		}
+#endif
 		OK(ask(runs % 2 ? "free=9999 keep=0" : "free=6 keep=0") > 0);
 		given += gb.given;
 	}
@@ -514,20 +586,20 @@ int main(int argc, char **argv)
 {
 	int ms = argc > 1 ? atoi(argv[1]) : 3000, failed = 0;
 
-	for (int i = 0; i < 8; i++) {
+	for (int i = 0; i < 9; i++) {
 		pid_t p;
 		int st;
 
 		fflush(stdout);
 		if (!(p = fork())) {
 			srand(i);
-			i < 5 ? contents() : i < 6 ? limits() : i < 7 ? steps() : race(ms);
+			i < 5 ? contents() : i < 6 ? limits() : i < 7 ? steps() : i < 8 ? race(ms) : flow();
 			fflush(stdout);
 			_exit(!!bad);
 		}
 		waitpid(p, &st, 0);
 		failed += st != 0;
 	}
-	printf("%s: %d of 8 failed\n", failed ? "FAIL" : "ok", failed);
+	printf("%s: %d of 9 failed\n", failed ? "FAIL" : "ok", failed);
 	return !!failed;
 }

@@ -42,6 +42,18 @@ G() {
   done
   echo "停掉的包：我们的 $n/$m，厂商自己的 $(($(echo $off | wc -w) - n))${no:+；没看到$no}"
 }
+# 内存都是什么、回收了多少（页）、从哪块盘读了多少：文件缓存就是从这些盘读来的。ubda、ubdb……的顺序见启动参数里的 vm.disks
+M() {
+  S 内存
+  grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|Active.file.|Inactive.file.|Unevictable|Mlocked|Dirty|AnonPages|Mapped|Shmem|Slab|SReclaimable|KernelStack|PageTables):' /proc/meminfo
+  grep -E '^(pgscan_kswapd|pgscan_direct|pgsteal_kswapd|pgsteal_direct|workingset_refault_file|workingset_activate_file|pgmajfault) ' /proc/vmstat
+  cat /proc/um_give_back 2>/dev/null
+  for d in /sys/block/ubd*; do
+    [ -r $d/stat ] || continue
+    read -r a b c rest <$d/stat
+    echo "${d##*/} 读了 $((c / 2048)) MB，一次预读 $(cat $d/queue/read_ahead_kb) KB"
+  done
+}
 # 网页内核和隔离进程：开完机后这个属性要改掉（android/vinit/romsoc.c），不然它们一起来就崩
 V() {
   S 网页内核
@@ -81,7 +93,7 @@ K() {
   rm -f $D/.sched $D/.sched2
 }
 if [ "$1" = desk ]; then
-  { S "桌面 $(cut -d' ' -f1 /proc/uptime) 秒"; G; V; K $2; S 完; } >$D/diag-desk.txt 2>&1
+  { S "桌面 $(cut -d' ' -f1 /proc/uptime) 秒"; G; M; V; K $2; S 完; } >$D/diag-desk.txt 2>&1
   exit 0
 fi
 
@@ -136,7 +148,7 @@ P=$(pidof system_server | cut -d' ' -f1)
   grep -E ' /(my_|mnt/vendor|system_ext|product|vendor|apex/com.android.vndk)' /proc/mounts | cut -c1-160 | head -60
   S 空间和内存
   df /data /mnt 2>/dev/null
-  head -5 /proc/meminfo
+  M
   G
   V
   S 在等什么

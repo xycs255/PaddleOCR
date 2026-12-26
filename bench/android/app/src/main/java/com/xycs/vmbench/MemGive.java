@@ -46,6 +46,11 @@ final class MemGive {
       return -1;
     }
 
+    /** {@link MemFlow} 在管：这里什么也不做 */
+    default boolean flow() {
+      return false;
+    }
+
     GuestShell.Res run(String script) throws IOException;
 
     /** 写一行进日志 */
@@ -410,6 +415,10 @@ final class MemGive {
 
   /** 看一次，该还就还。返回 false = 这次开机不用再看了 */
   private boolean look(int g) {
+    if (io.flow()) {
+      if (!looked) io.log(LogDigest.LOOK + "由「" + MemFlow.TITLE + "」管，这里不动");
+      return looked = true;
+    }
     boolean may = prefs.getBoolean(PREF, true);
     if (may != lookedOn) looked = false;  // 中途开、关了：再记一行，不然摘要里是旧的
     lookedOn = may;

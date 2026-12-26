@@ -570,6 +570,10 @@ public final class LogDigest {
         mem.add(raw.substring(body + MEM.length()), ts, seenTs);
         return;
       }
+      if (raw.startsWith(FLOW, body)) {
+        mem.flow(raw.substring(body + FLOW.length()), ts, seenTs);
+        return;
+      }
       if (raw.startsWith(GIVE)) {
         mem.gave(raw, seenTs);
         return;
@@ -804,7 +808,7 @@ public final class LogDigest {
       section(out, "关机", shut.lines(), Shut.MAX);
       if (maker) section(out, PERF_NAME, Perf.lines(slow.profile.l, slow.booted, slow.last), Perf.MAX);
       cap += out.length() - before;  // 只有真出了事、是厂商系统才有，别的节不用为它让
-      section(out, "手机内存", mem.lines(small), Mem.MAX);  // 每份摘要都有，算在总长里
+      section(out, "手机内存", mem.lines(small), mem.max());  // 每份摘要都有，算在总长里
       section(out, "里程碑", milestoneLines(), 2300);
       // 调用方要插的段很长时（直通时崩溃：调用链加 /proc/kgslpt）留给这里的只有 8000 字：前面几节让一让，「最后」和「出错行」总要有
       boolean lean = cap < 12_000;
@@ -1861,6 +1865,8 @@ public final class LogDigest {
   static final String SCAN = "宿主扫描：";
   /** {@link PhoneMem} 每分钟写的一行的开头（时间后面）：App 没了以后，看得出是不是内存不够 */
   static final String MEM = "手机内存：";
+  /** {@link MemFlow} 每 20 秒写的一行的开头（时间后面）：虚拟机的内存都是什么、还了多少。不能以 {@link #MEM} 开头 */
+  static final String FLOW = "内存账：";
   /** {@link MemGive} 记的一行的开头。放在这里：tools 里的测试单独编 LogDigest，不能带上整个 App */
   static final String GIVE = "内存归还：";
   /** 上面那种行里的两种：开机后第一眼看到的数、该还没还的原因。各留最后一条，不挤掉真的归还 */
@@ -1878,7 +1884,7 @@ public final class LogDigest {
 
   /** 手机内存那几行：开头一行、可用最少的一行、最后几行、最近几次系统提醒和归还。中途重启过的只说最后一次开机 */
   static final class Mem {
-    static final int MAX = 1500, LAST = 3, TRIMS = 3, GIVES = 2;
+    static final int MAX = 1500, LAST = 3, TRIMS = 3, GIVES = 2, FLOWS = 9, FLOW_LAST = 3, FLOW_EACH = 260;
     private static final Pattern FREE = Pattern.compile("可用 (\\d+) MB");
     private String first, low, hidden, look, miss;
     private long lowMb;
@@ -1887,6 +1893,9 @@ public final class LogDigest {
     /** 新一次开机的头一行已经来了，虚拟机自己的行还没到 */
     private boolean ahead;
     private final ArrayDeque<String> last = new ArrayDeque<>(), trims = new ArrayDeque<>(), gives = new ArrayDeque<>();
+    /** 头 FLOWS 行和最后几行：开机那几分钟最要紧 */
+    private final List<String> flows = new ArrayList<>();
+    private final ArrayDeque<String> flowEnd = new ArrayDeque<>();
 
     Mem() {
       clear();
@@ -1900,6 +1909,21 @@ public final class LogDigest {
       last.clear();
       trims.clear();
       gives.clear();
+      flows.clear();
+      flowEnd.clear();
+    }
+
+    void flow(String text, double ts, double seen) {
+      fresh(ts, seen);
+      String l = String.format(Locale.ROOT, "%6s  %s", t(ts), cut(text, FLOW_EACH));
+      if (flows.size() < FLOWS) flows.add(l);
+      else flowEnd.addLast(l);
+      if (flowEnd.size() > FLOW_LAST) flowEnd.removeFirst();
+    }
+
+    /** 这一节最多多少字 */
+    int max() {
+      return MAX + (flows.size() + flowEnd.size()) * (FLOW_EACH - 40);
     }
 
     /** {@link MemGive} 记的一行，没带时间：seen = 虚拟机的行到了几秒 */
@@ -1917,14 +1941,18 @@ public final class LogDigest {
       ahead = false;
     }
 
-    /** seen = 虚拟机的行到了几秒 */
-    void add(String text, double ts, double seen) {
+    /** 是新一次开机的就把以前的清掉。seen = 虚拟机的行到了几秒 */
+    private void fresh(double ts, double seen) {
       boolean early = seen - ts > 5;  // 还没有时间的是 NaN，比较是 false
-      if (ts < lastTs || early && !ahead) {
+      if (ts < lastTs - 1 || early && !ahead) {  // 两个线程写的，前后差一点点不算
         clear();
         ahead = early;
       }
       lastTs = ts;
+    }
+
+    void add(String text, double ts, double seen) {
+      fresh(ts, seen);
       String l = String.format(Locale.ROOT, "%6s  %s", t(ts), cut(text, 200));
       if (text.startsWith(TRIM)) {
         if (text.contains(HIDDEN)) {  // 每次切到后台都有：只留最后一次，别挤掉真的提醒
@@ -1956,6 +1984,8 @@ public final class LogDigest {
         if (!gives.isEmpty()) l.add(gives.peekLast());
         else if (miss != null) l.add(miss);
         else if (look != null) l.add(look);
+        if (!flowEnd.isEmpty()) l.add(flowEnd.peekLast());
+        else if (!flows.isEmpty()) l.add(flows.get(flows.size() - 1));
         return l;
       }
       if (n > 0) {
@@ -1969,6 +1999,9 @@ public final class LogDigest {
       if (miss != null) l.add(miss);
       l.addAll(gives);
       if (hidden != null) l.add(hidden);
+      if (!flows.isEmpty()) l.add("（内存账，MB：左边是开机后的秒数）");
+      l.addAll(flows);
+      l.addAll(flowEnd);
       return l;
     }
   }

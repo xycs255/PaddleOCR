@@ -324,6 +324,7 @@ public class RomImportTest {
     for (String a : new String[] {"androidboot.skip_dex2oat=1", "androidboot.oplus_skipguide=true", "androidboot.dalvik.vm.heapsize=512m", "um_cpu_policy=4320000", "loglevel=8", "vndksrc,userdata,init_boot"}) assertTrue(a, cmd.contains(a));
     for (String a : new String[] {"vm.sensors", "vm.camera", "vm.gpu", "vm.battery", "vec0:"}) assertFalse(a, cmd.contains(a));
     for (String a : RunMode.MAKER_ARGS) assertFalse("安全模式里不带：" + a, cmd.contains(RunMode.argKey(a)));
+    assertFalse("安全模式里也不让内核听 App 的归还", cmd.contains("um_mem_flow") || cmd.contains("um_erofs_cache"));
     // initrd 里有挂载清单，而且排在 init_boot 的 ramdisk 前面
     byte[] rd = Files.readAllBytes(new File(lib, "rd").toPath());
     String iso = new String(rd, StandardCharsets.ISO_8859_1);
@@ -332,6 +333,36 @@ public class RomImportTest {
     assertEquals("减负默认开", s.rom().plan(true), new String(plan, StandardCharsets.UTF_8));
     assertTrue(new File(e.shareDir(), "romlog/romlog.sh").isFile());
     assertTrue(e.exportLog(), e.exportLog().contains("厂商包 PJD110") && e.exportLog().contains("图形方式：兼容图形"));
+  }
+
+  private List<String> bootsInSameAddressMode(VmConfig c) throws Exception {
+    e.setRunMode(1);
+    kernel("exec cat >" + lib + "/in", "init: starting service 'console'...");
+    e.start(c);
+    until(() -> read("in").contains("romlog.sh log"));
+    return Arrays.asList(read("boots").trim().split(" "));
+  }
+
+  /** 按手机余量归还内存：同址模式的厂商系统开机就带上，文件是空的、等着写，上次的回答不能留着 */
+  @Test public void memFlowFromTheFirstSecond() throws Exception {
+    stock();
+    VmConfig c = vm(install());
+    File ctl = MemFlow.file(c.dir), old = new File(ctl.getPath() + ".out");
+    Files.write(old.toPath(), MemPlanTest.ANSWER.getBytes(StandardCharsets.UTF_8));
+    List<String> cmd = bootsInSameAddressMode(c);
+    assertTrue(cmd.toString(), cmd.containsAll(MemFlow.args(ctl)));
+    assertTrue(ctl.isFile() && !old.exists());
+    assertFalse("内核没答过话：还是老办法管", e.memFlow.live());
+  }
+
+  /** 开关关掉：参数和 v161 一样 */
+  @Test public void memFlowOff() throws Exception {
+    stock();
+    VmConfig c = vm(install());
+    e.store.prefs().edit().putBoolean(MemFlow.PREF, false).commit();
+    List<String> cmd = bootsInSameAddressMode(c);
+    assertFalse(cmd.toString(), cmd.toString().contains("um_mem_flow") || cmd.toString().contains("um_erofs_cache"));
+    assertFalse(MemFlow.file(c.dir).exists());
   }
 
   /** 减负关了：清单里就没有那两样，导入过的不用重来；同址模式才带治卡顿的几个内核参数，自己写了同名的以它为准 */

@@ -77,6 +77,17 @@ private fun BootSection(changed: () -> Unit) {
         p.edit().putBoolean(MemGive.PREF, on).remove(MemGive.PREF_OFF).apply()
         changed()
       })
+    ToggleRow(MemFlow.TITLE, "默认开，还没在手机上验证过。只管用同址模式开的厂商系统：从开机起，手机剩的内存不多时，让虚拟机一点一点地还空闲的内存和没在用的文件缓存，切到后台还得更多；手机内存够用时不动。开着时上一项不起作用。关掉马上停，再打开要下次开机" +
+      if (p.getInt(MemFlow.BAD_PREF, 0) >= MemFlow.MAX_BAD) "。连着两次刚还过虚拟机就出错停了，自动关掉了" else "",
+      p.getBoolean(MemFlow.PREF, true), { on ->
+        p.edit().putBoolean(MemFlow.PREF, on).remove(MemFlow.BAD_PREF).apply()
+        changed()
+      })
+    ToggleRow(MemFlow.TRIM_TITLE, "默认关，还没在手机上验证过。要先开着上一项。虚拟手机在后台、手机内存很紧张、又没什么可还的时候，关掉虚拟手机里在后台的应用，好过整台被系统关掉。回来时那些应用要重新打开。改了马上生效",
+      p.getBoolean(MemFlow.TRIM_PREF, false), { on ->
+        p.edit().putBoolean(MemFlow.TRIM_PREF, on).apply()
+        changed()
+      })
     ToggleRow(VmEngine.LEAN_TITLE, "默认开，还没在手机上验证过。只管导入的一加、OPPO、realme 系统，让桌面顺一点：关掉毛玻璃和部分动画，再停掉十几个在虚拟机里用不上的后台应用（高通的基带、定位这些，还有厂商自己的日志上报、网络加速、游戏助手），还如实告诉系统没有基带，免得它一直找。" +
       "关掉就是这些都不做，停掉的应用会回来，但和新装的一样，它们自己的数据是空的。下次开机生效",
       p.getBoolean(VmEngine.LEAN_PREF, true), { on ->
