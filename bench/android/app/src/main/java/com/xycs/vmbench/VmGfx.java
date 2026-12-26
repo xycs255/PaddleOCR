@@ -108,9 +108,9 @@ final class VmGfx {
   private static final int CAP_RECORD = 1, CAP_ROTATE = 2, CAP_MODES = 4, CAP_DEVICES = 8, CAP_CAMERA = 16, CAP_VSYNC = 64,
       CAP_AGES = 128;  // 32 是虚拟基带
 
-  static final String DIRECT_PREF = "directPresent", ONE_GO_PREF = "oneGo";
-  /** 直接送手机的合成器（默认关）、合成和送显一次做完（默认开）。渲染器库装进来的时候读一次，之后整个进程都不变 */
-  static volatile boolean direct, oneGo = true;
+  static final String DIRECT_PREF = "directPresent", ONE_GO_PREF = "oneGo", CTX_GUARD_PREF = "ctxGuard";
+  /** 直接送手机的合成器（默认关）、合成和送显一次做完（默认开）、手机建不出图形上下文时重试并照实说（默认开）。渲染器库装进来的时候读一次，之后整个进程都不变 */
+  static volatile boolean direct, oneGo = true, ctxGuard = true;
   /** 画面接上、断开、换尺寸（可能在界面线程，拿着锁：不能等） */
   static volatile Runnable onSurface;
 
@@ -211,6 +211,7 @@ final class VmGfx {
     try {
       android.system.Os.setenv("VMGFX_DIRECT", direct ? "1" : "0", true);
       android.system.Os.setenv("VMGFX_ONE_GO", oneGo ? "1" : "0", true);
+      android.system.Os.setenv("VMGFX_CTX_GUARD", ctxGuard ? "1" : "0", true);
     } catch (Exception ignored) {  // 设不上就是默认的
     }
     try {
