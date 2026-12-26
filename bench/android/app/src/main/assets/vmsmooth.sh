@@ -12,7 +12,9 @@
 T="timeout 20"
 D=/data/local/tmp/vsm
 T0=$(date +%s)
-LAUNCHER=com.android.launcher3
+# 桌面的包名各家不一样，问系统要；问不到才用 AOSP 的
+LAUNCHER=$($T cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null | tail -n 1 | cut -d/ -f1)
+case "$LAUNCHER" in *.*) ;; *) LAUNCHER=com.android.launcher3 ;; esac
 SETTINGS=com.android.settings
 rm -rf $D; mkdir -p $D
 # 开一段；开始超过 175 秒就写一句「时间不够」并返回 1（调用的地方 if S 名字; then … fi 跳过这一段）

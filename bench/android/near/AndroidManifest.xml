@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 「和真机对比」装进虚拟机的测试 App。源码和主 App 里那一份是同一个文件；进程怎么分也要和主 App 清单里的一样：
+     冷启动的对象单独一个进程。largeHeap 跟主 App 一样，不然垃圾回收的时机不同。没有桌面图标，做完由 App 删掉 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.xycs.vmbench.near" android:versionCode="1" android:versionName="1">
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
+  <application android:label="和真机对比" android:theme="@android:style/Theme.DeviceDefault.NoActionBar" android:hasCode="true" android:largeHeap="true" android:allowBackup="false">
+    <activity android:name="com.xycs.vmbench.NearBenchActivity" android:exported="true" android:screenOrientation="portrait" android:showWhenLocked="true" android:turnScreenOn="true" android:excludeFromRecents="true" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density" />
+    <activity android:name="com.xycs.vmbench.NearBenchActivity$Target" android:exported="false" android:process=":gapcold" android:screenOrientation="portrait" android:showWhenLocked="true" />
+    <activity android:name="com.xycs.vmbench.NearBenchActivity$Warm" android:exported="false" android:screenOrientation="portrait" android:showWhenLocked="true" />
+    <activity android:name="com.xycs.vmbench.NearBenchActivity$Tap" android:exported="true" android:screenOrientation="portrait" android:showWhenLocked="true" android:turnScreenOn="true" android:excludeFromRecents="true" />
+  </application>
+</manifest>

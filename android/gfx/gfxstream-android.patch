@@ -13,10 +13,10 @@ index 639baeb..ac582a5 100644
      # Use X11 version of EGL platform specific definitions.
      add_compile_definitions(USE_X11)
 diff --git a/host/common/dma_device.cpp b/host/common/dma_device.cpp
-index ccab982..244c0ff 100644
+index ccab982..70d1faa 100644
 --- a/host/common/dma_device.cpp
 +++ b/host/common/dma_device.cpp
-@@ -24,10 +24,15 @@ static void* DefaultGfxstreamGetHostAddr(uint64_t) {
+@@ -24,10 +24,16 @@ static void* DefaultGfxstreamGetHostAddr(uint64_t) {
  
  static void DefaultGfxstreamDmaUnlock(uint64_t) { }
  
@@ -29,11 +29,12 @@ index ccab982..244c0ff 100644
  gfxstream_dma_get_host_addr_t g_gfxstream_dma_get_host_addr = DefaultGfxstreamGetHostAddr;
  gfxstream_dma_unlock_t g_gfxstream_dma_unlock = DefaultGfxstreamDmaUnlock;
 +vmgfx_dma_fits_t g_vmgfx_dma_fits = DefaultVmgfxDmaFits;
++void (*g_vmgfx_posted)() = nullptr;
  
  void set_gfxstream_dma_get_host_addr(gfxstream_dma_get_host_addr_t f) {
      g_gfxstream_dma_get_host_addr = f;
 diff --git a/host/common/include/gfxstream/host/dma_device.h b/host/common/include/gfxstream/host/dma_device.h
-index 3b0a5ef..a72406e 100644
+index 3b0a5ef..08b3b84 100644
 --- a/host/common/include/gfxstream/host/dma_device.h
 +++ b/host/common/include/gfxstream/host/dma_device.h
 @@ -14,6 +14,9 @@
@@ -46,7 +47,7 @@ index 3b0a5ef..a72406e 100644
  #include "render-utils/dma_device.h"
  
  namespace gfxstream {
-@@ -25,5 +28,22 @@ extern gfxstream_dma_unlock_t g_gfxstream_dma_unlock;
+@@ -25,5 +28,25 @@ extern gfxstream_dma_unlock_t g_gfxstream_dma_unlock;
  void set_gfxstream_dma_get_host_addr(gfxstream_dma_get_host_addr_t);
  void set_gfxstream_dma_unlock(gfxstream_dma_unlock_t);
  
@@ -63,12 +64,30 @@ index 3b0a5ef..a72406e 100644
 +                                 uint32_t size);
 +extern vmgfx_dma_fits_t g_vmgfx_dma_fits;
 +
++// vmgfx：显示窗口的一帧刚交给手机时叫一声（在送显的线程上），空 = 不用
++extern void (*g_vmgfx_posted)();
++
 +// vmgfx：核少的机器上渲染线程一次只跑一个。跑着的这个要等客户机时先让开（false），等完再排队（true）：
 +// 不然别的线程都不动，它们的指令堆满，收数据的线程也停下，等的东西就来不了。在 render_thread.cpp 里
 +void vmgfxRunLimit(bool on);
 +
  }  // namespace host
  }  // namespace gfxstream
+diff --git a/host/common/include/gfxstream/host/post_commands.h b/host/common/include/gfxstream/host/post_commands.h
+index 4eb1b3a..4fe3da8 100644
+--- a/host/common/include/gfxstream/host/post_commands.h
++++ b/host/common/include/gfxstream/host/post_commands.h
+@@ -56,6 +56,10 @@ struct Post {
+     std::unique_ptr<Block> block = nullptr;
+     HandleType cbHandle = 0;
+     std::optional<std::array<float, 16>> colorTransform;
++    // vmgfx：completionCallback 直接在送显线程上调（那时它的 GL context 还绑着），不再转给 SyncThread
++    bool callbackOnPostThread = false;
++    // vmgfx：合成的目标，可以不画它、直接画进送手机合成器的缓冲（DisplayGl::armDirect）
++    IColorBuffer* directTarget = nullptr;
+ 
+     // TODO: remove union here and separate into message structures
+     union {
 diff --git a/host/features/include/gfxstream/host/features.h b/host/features/include/gfxstream/host/features.h
 index 95e89ad..fc9fea3 100644
 --- a/host/features/include/gfxstream/host/features.h
@@ -86,7 +105,7 @@ index 95e89ad..fc9fea3 100644
          "AsyncComposeSupport",
          "If enabled, allows the guest to use asynchronous render control commands "
 diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
-index 01959d3..5b52afc 100644
+index 01959d3..6298eeb 100644
 --- a/host/frame_buffer.cpp
 +++ b/host/frame_buffer.cpp
 @@ -16,6 +16,7 @@
@@ -114,7 +133,30 @@ index 01959d3..5b52afc 100644
  #include "host/gl/context_helper.h"
  #include "render-utils/MediaNative.h"
  #include "render-utils/snapshot_operations.h"
-@@ -341,7 +345,7 @@ static std::optional<std::array<float, 16>> GetColorTransformForColorBuffer(
+@@ -127,6 +131,22 @@ bool postOnlyOnMainThread() {
+ 
+ static FrameBuffer* sFrameBuffer = NULL;
+ 
++#if GFXSTREAM_ENABLE_HOST_GLES
++// vmgfx：送显线程给这个渲染线程的上一帧建好的栅栏，等着紧接着的 rcCreateSyncKHR 来取
++struct ComposeFence {
++    uint64_t handle = 0;
++    void put(uint64_t h) {
++        if (handle) {
++            if (auto* old = EmulatedEglFenceSync::getFromHandle(handle)) old->decRef();
++        }
++        handle = h;
++    }
++    uint64_t take() { return std::exchange(handle, 0); }
++    ~ComposeFence() { put(0); }
++};
++thread_local ComposeFence tComposeFence;
++#endif
++
+ // Limit number of resources for validation and consistency checks
+ static constexpr uint32_t kNumMaxProcessResources = 5000;
+ static constexpr uint32_t kNumMaxColorBuffers = 16000;
+@@ -341,7 +361,7 @@ static std::optional<std::array<float, 16>> GetColorTransformForColorBuffer(
  
  }  // namespace
  
@@ -123,15 +165,27 @@ index 01959d3..5b52afc 100644
  
  struct BufferRef {
      BufferPtr buffer;
-@@ -384,6 +388,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+@@ -384,6 +404,9 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
                          int fbh, float dpr, float zRot, bool deleteExisting, bool hideWindow);
  
      bool removeSubWindow();
 +    bool setRecordWindow(FBNativeWindowType window, int width, int height);
++    bool setDirectWindow(void* window, int width, int height, const char** why);
++    bool alsoWindowOnce();
  
      int getWidth() const { return m_framebufferWidth; }
      int getHeight() const { return m_framebufferHeight; }
-@@ -580,6 +585,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+@@ -517,6 +540,9 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+     void setShuttingDown() { m_shuttingDown = true; }
+     bool isShuttingDown() const { return m_shuttingDown; }
+     bool compose(uint32_t bufferSize, void* buffer, bool post = true);
++#if GFXSTREAM_ENABLE_HOST_GLES
++    std::optional<bool> composeInOneGo(uint32_t bufferSize, void* buffer, bool needPost);
++#endif
+     // When false is returned, the callback won't be called. The callback will
+     // be called on the PostWorker thread without blocking the current thread.
+     AsyncResult composeWithCallback(uint32_t bufferSize, void* buffer,
+@@ -580,6 +606,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
      void onLastColorBufferRef(uint32_t handle);
  
      IColorBufferRef findColorBuffer(HandleType p_colorbuffer) override;
@@ -140,7 +194,7 @@ index 01959d3..5b52afc 100644
      void openColorBufferByWindow(uint32_t colorBufferHandle) override;
      bool closeColorBufferByWindow(uint32_t colorBufferHandle) override;
      uint32_t genHandleLocked() override;
-@@ -628,6 +635,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+@@ -628,6 +656,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
      void setVsyncHz(int vsyncHz);
      void scheduleVsyncTask(VsyncThread::VsyncTask task);
      void setDisplayConfigs(int configId, int w, int h, int dpiX, int dpiY);
@@ -148,7 +202,7 @@ index 01959d3..5b52afc 100644
      void setDisplayActiveConfig(int configId);
      int getDisplayConfigsCount();
      int getDisplayConfigsParam(int configId, EGLint param);
-@@ -1133,8 +1141,10 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+@@ -1133,8 +1162,10 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
          int h;
          int dpiX;
          int dpiY;
@@ -160,7 +214,27 @@ index 01959d3..5b52afc 100644
      };
      std::map<int, DisplayConfig> mDisplayConfigs;
      int mDisplayActiveConfigId = -1;
-@@ -2119,9 +2129,10 @@ bool FrameBuffer::Impl::removeSubWindow() {
+@@ -1771,6 +1802,9 @@ WorkerProcessingResult FrameBuffer::Impl::postWorkerFunc(Post& post) {
+             if (post.composeVersion <= 1) {
+                 composeCallback = std::move(post.completionCallback);
+                 composeRequest = ToFlatComposeRequest((ComposeDevice*)post.composeBuffer.data());
++            } else if (post.callbackOnPostThread) {
++                composeCallback = std::move(post.completionCallback);
++                composeRequest = ToFlatComposeRequest((ComposeDevice_v2*)post.composeBuffer.data());
+             } else {
+                 // std::shared_ptr(std::move(...)) is WA for MSFT STL implementation bug:
+                 // https://developercommunity.visualstudio.com/t/unable-to-move-stdpackaged-task-into-any-stl-conta/108672
+@@ -1787,6 +1821,9 @@ WorkerProcessingResult FrameBuffer::Impl::postWorkerFunc(Post& post) {
+                     });
+                 composeRequest = ToFlatComposeRequest((ComposeDevice_v2*)post.composeBuffer.data());
+             }
++#if GFXSTREAM_ENABLE_HOST_GLES
++            if (post.directTarget) m_displayGl->armDirect(post.directTarget);
++#endif
+             m_postWorker->compose(std::move(composeRequest), std::move(composeCallback));
+             break;
+         }
+@@ -2119,9 +2156,10 @@ bool FrameBuffer::Impl::removeSubWindow() {
          return false;
      }
  
@@ -174,7 +248,7 @@ index 01959d3..5b52afc 100644
  
      std::unique_ptr<ScopedPromise> postWorkerContinueSignal;
      std::future<void> postWorkerContinueSignalFuture;
-@@ -2137,6 +2148,25 @@ bool FrameBuffer::Impl::removeSubWindow() {
+@@ -2137,6 +2175,69 @@ bool FrameBuffer::Impl::removeSubWindow() {
      return removeSubWindow_locked();
  }
  
@@ -197,10 +271,54 @@ index 01959d3..5b52afc 100644
 +#endif
 +}
 +
++bool FrameBuffer::Impl::setDirectWindow(void* window, int width, int height, const char** why) {
++    *why = "gl";
++#if GFXSTREAM_ENABLE_HOST_GLES
++    if (!m_emulationGl || !m_displayGl || m_displayVk) return false;
++    if (!window && !m_displayGl->hasDirect()) return true;
++    std::unique_ptr<ScopedPromise> done;
++    std::future<void> doneFuture;
++    std::tie(done, doneFuture) = ScopedPromise::create();
++    blockPostWorker(std::move(doneFuture)).wait();
++    AutoLock mutex(m_lock);
++    RecursiveScopedContextBind context(m_emulationGl->getPbufferSurfaceContextHelper());
++    if (!context.isOk()) return false;
++    if (const HandleType handle = m_displayGl->staleBuffer()) {
++        // 最后一帧只在要扔掉的缓冲里：画回去，窗口再接上时要用
++        AutoLock colorBufferMapLock(m_colorBufferMapLock);
++        auto c = m_colorbuffers.find(handle);
++        if (c != m_colorbuffers.end()) m_displayGl->restoreStale(c->second.cb.get());
++        else gl::directTarget().stale = 0;
++    }
++    m_displayGl->setDirect(nullptr);
++    if (!window) return true;
++    auto direct = gl::DirectPresent::create(m_emulationGl->getEglDisplay(), window, width, height, why);
++    if (!direct) return false;
++    m_displayGl->setDirect(std::move(direct));
++    return true;
++#else
++    return false;
++#endif
++}
++
++bool FrameBuffer::Impl::alsoWindowOnce() {
++#if GFXSTREAM_ENABLE_HOST_GLES
++    if (!m_displayGl || !m_displayGl->hasDirect()) return false;
++    std::unique_ptr<ScopedPromise> done;
++    std::future<void> doneFuture;
++    std::tie(done, doneFuture) = ScopedPromise::create();
++    blockPostWorker(std::move(doneFuture)).wait();
++    m_displayGl->alsoWindowOnce();
++    return true;
++#else
++    return false;
++#endif
++}
++
  bool FrameBuffer::Impl::removeSubWindow_locked() {
      if (!m_useSubWindow) {
          GFXSTREAM_ERROR("Cannot remove native sub-window in this configuration");
-@@ -2738,6 +2768,7 @@ void FrameBuffer::Impl::readColorBufferYUV(HandleType p_colorbuffer, int x, int
+@@ -2738,6 +2839,7 @@ void FrameBuffer::Impl::readColorBufferYUV(HandleType p_colorbuffer, int x, int
      auto colorBuffer = findColorBuffer(p_colorbuffer);
      if (!colorBuffer) {
          // bad colorbuffer handle
@@ -208,7 +326,7 @@ index 01959d3..5b52afc 100644
          return;
      }
  
-@@ -2766,6 +2797,9 @@ bool FrameBuffer::Impl::updateColorBuffer(HandleType p_colorbuffer, int x, int y
+@@ -2766,6 +2868,9 @@ bool FrameBuffer::Impl::updateColorBuffer(HandleType p_colorbuffer, int x, int y
          return false;
      }
  
@@ -218,7 +336,93 @@ index 01959d3..5b52afc 100644
      AutoLock mutex(m_lock);
  
      auto colorBuffer = findColorBuffer(p_colorbuffer);
-@@ -4136,6 +4170,26 @@ void FrameBuffer::Impl::lockGlobalState() { lock(); }
+@@ -3525,7 +3630,85 @@ bool FrameBuffer::Impl::decColorBufferRefCountLocked(HandleType p_colorbuffer) {
+     return false;
+ }
+ 
++#if GFXSTREAM_ENABLE_HOST_GLES
++// vmgfx：合成、送显、建栅栏一次做完，全在送显线程上。
++// 原来一帧要来回交接三轮（合成 → SyncThread → 回来；送显 → SyncThread → 回来；再在渲染线程上建栅栏），
++// 而且渲染线程的 context 里建的栅栏管不到送显线程画的东西。返回 nullopt = 这一帧不归这里管，走原来的路。
++std::optional<bool> FrameBuffer::Impl::composeInOneGo(uint32_t bufferSize, void* buffer,
++                                                      bool needPost) {
++    tComposeFence.put(0);  // 上一帧的没人来取：留给这一帧就等于提前放行
++    static const bool on = [] {
++        const char* v = getenv("VMGFX_ONE_GO");
++        return !v || strcmp(v, "0");
++    }();
++    auto* p2 = static_cast<ComposeDevice_v2*>(buffer);
++    if (!on || !m_emulationGl || postOnlyOnMainThread() || bufferSize < sizeof(*p2) ||
++        p2->version != 2 || p2->displayId != 0) {
++        return std::nullopt;
++    }
++
++    Post cmd;
++    cmd.cmd = PostCmd::Compose;
++    cmd.composeVersion = 2;
++    cmd.callbackOnPostThread = true;
++    cmd.composeBuffer.assign(static_cast<char*>(buffer), static_cast<char*>(buffer) + bufferSize);
++
++    std::promise<void> done;
++    std::future<void> finished = done.get_future();
++    uint64_t fence = 0;
++    bool posted = false;
++    {
++        AutoLock mutex(m_lock);
++        if (!m_onPost.empty()) return std::nullopt;  // 有人要像素：原来的路会读回来
++        ColorBufferPtr target;
++        const HandleType handle = p2->targetHandle;
++        if (needPost && m_subWin) {
++            AutoLock colorBufferMapLock(m_colorBufferMapLock);
++            auto c = m_colorbuffers.find(handle);
++            if (c != m_colorbuffers.end()) {
++                target = c->second.cb;
++                c->second.refcount++;
++                markOpened(&c->second);
++            }
++        }
++        if (target) {
++            m_lastPostedColorBuffer = handle;
++            target->touch();
++            posted = true;
++        }
++        const auto transform = GetColorTransform(0);
++        if (m_displayGl && !m_displayVk && !transform && !m_compositor->getDisplayLayout())
++            cmd.directTarget = target.get();
++        const bool mayDirect = cmd.directTarget;
++        cmd.completionCallback = std::make_unique<Post::CompletionCallback>(
++            [&, target, transform, handle, mayDirect](std::shared_future<void> gpu) {
++                gpu.wait();
++                if (mayDirect && m_displayGl->finishDirect(target.get())) {
++                    decColorBufferRefCountNoDestroy(handle);
++                } else if (target) {
++                    m_postWorker->post(target.get(),
++                                       std::make_unique<Post::CompletionCallback>(
++                                           [](std::shared_future<void> f) { f.wait(); }),
++                                       transform);
++                    decColorBufferRefCountNoDestroy(handle);
++                }
++                fence = m_emulationGl->createEmulatedEglFenceSync(EGL_SYNC_NATIVE_FENCE_ANDROID,
++                                                                  /*destroyWhenSignaled=*/1);
++                done.set_value();
++            });
++        sendPostWorkerCmd(std::move(cmd));
++    }
++    finished.wait();
++    tComposeFence.put(fence);
++    if (posted) setGuestPostedAFrame();
++    return true;
++}
++#endif
++
+ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost) {
++#if GFXSTREAM_ENABLE_HOST_GLES
++    if (auto r = composeInOneGo(bufferSize, buffer, needPost)) return *r;
++#endif
+     std::promise<void> promise;
+     std::future<void> completeFuture = promise.get_future();
+     auto composeRes =
+@@ -4136,6 +4319,26 @@ void FrameBuffer::Impl::lockGlobalState() { lock(); }
  
  void FrameBuffer::Impl::unlockGlobalState() { unlock(); }
  
@@ -245,7 +449,7 @@ index 01959d3..5b52afc 100644
  IColorBufferRef FrameBuffer::Impl::findColorBuffer(HandleType p_colorbuffer) {
      AutoLock colorBufferMapLock(m_colorBufferMapLock);
      auto it = m_colorbuffers.find(p_colorbuffer);
-@@ -4426,6 +4480,18 @@ void FrameBuffer::Impl::setDisplayActiveConfig(int configId) {
+@@ -4426,6 +4629,18 @@ void FrameBuffer::Impl::setDisplayActiveConfig(int configId) {
      GFXSTREAM_INFO("%s: id:%d, %dx%d", __func__, configId, m_framebufferWidth, m_framebufferHeight);
  }
  
@@ -264,7 +468,7 @@ index 01959d3..5b52afc 100644
  int FrameBuffer::Impl::getDisplayConfigsCount() {
      AutoLock mutex(m_lock);
      return mDisplayConfigs.size();
-@@ -4446,7 +4512,7 @@ int FrameBuffer::Impl::getDisplayConfigsParam(int configId, EGLint param) {
+@@ -4446,7 +4661,7 @@ int FrameBuffer::Impl::getDisplayConfigsParam(int configId, EGLint param) {
          case FB_YDPI:
              return mDisplayConfigs[configId].dpiY;
          case FB_FPS:
@@ -273,7 +477,19 @@ index 01959d3..5b52afc 100644
          case FB_MIN_SWAP_INTERVAL:
              return -1;
          case FB_MAX_SWAP_INTERVAL:
-@@ -5154,6 +5220,10 @@ bool FrameBuffer::setupSubWindow(FBNativeWindowType p_window, int wx, int wy, in
+@@ -4771,6 +4986,11 @@ void FrameBuffer::Impl::createEmulatedEglFenceSync(EGLenum type, int destroyWhen
+             if (!info) {
+                 GFXSTREAM_FATAL("RenderThreadGL not available.");
+             }
++            // vmgfx：这个线程刚合成过一帧，栅栏已经在送显线程上建好了
++            if (type == EGL_SYNC_NATIVE_FENCE_ANDROID) {
++                *outSync = tComposeFence.take();
++                if (*outSync) return;
++            }
+             if (!info->currContext) {
+                 uint32_t syncContext;
+                 uint32_t syncSurface;
+@@ -5154,6 +5374,16 @@ bool FrameBuffer::setupSubWindow(FBNativeWindowType p_window, int wx, int wy, in
  
  bool FrameBuffer::removeSubWindow() { return mImpl->removeSubWindow(); }
  
@@ -281,10 +497,16 @@ index 01959d3..5b52afc 100644
 +    return mImpl->setRecordWindow(window, width, height);
 +}
 +
++bool FrameBuffer::setDirectWindow(void* window, int width, int height, const char** why) {
++    return mImpl->setDirectWindow(window, width, height, why);
++}
++
++bool FrameBuffer::alsoWindowOnce() { return mImpl->alsoWindowOnce(); }
++
  int FrameBuffer::getWidth() const { return mImpl->getWidth(); }
  
  int FrameBuffer::getHeight() const { return mImpl->getHeight(); }
-@@ -5412,6 +5482,15 @@ int FrameBuffer::getColorBufferScreenshot(
+@@ -5412,6 +5642,15 @@ int FrameBuffer::getColorBufferScreenshot(
  
  void FrameBuffer::onLastColorBufferRef(uint32_t handle) { mImpl->onLastColorBufferRef(handle); }
  
@@ -300,7 +522,7 @@ index 01959d3..5b52afc 100644
  IColorBufferRef FrameBuffer::findColorBuffer(HandleType p_colorbuffer) {
      return mImpl->findColorBuffer(p_colorbuffer);
  }
-@@ -5509,6 +5588,10 @@ int FrameBuffer::getDisplayConfigsParam(int configId, EGLint param) {
+@@ -5509,6 +5748,10 @@ int FrameBuffer::getDisplayConfigsParam(int configId, EGLint param) {
  
  int FrameBuffer::getDisplayActiveConfig() { return mImpl->getDisplayActiveConfig(); }
  
@@ -311,7 +533,7 @@ index 01959d3..5b52afc 100644
  bool FrameBuffer::flushColorBufferFromVk(HandleType colorBufferHandle) {
      return mImpl->flushColorBufferFromVk(colorBufferHandle);
  }
-@@ -5737,5 +5820,32 @@ void FrameBuffer::applyScreenshotBackground(const int width, const int height,
+@@ -5737,5 +5980,44 @@ void FrameBuffer::applyScreenshotBackground(const int width, const int height,
      return mImpl->applyScreenshotBackground(width, height, numChannels, pixelDataInOut);
  }
  
@@ -319,6 +541,18 @@ index 01959d3..5b52afc 100644
 +bool vmgfxSetRecordWindow(void* window, int width, int height) {
 +    FrameBuffer* fb = FrameBuffer::getFB();
 +    return fb && fb->setRecordWindow((FBNativeWindowType)(uintptr_t)window, width, height);
++}
++
++// vmgfx: 画面直接送手机的合成器（gl/direct_present.h）。显示窗口接上以后调，断开以前用空的调一次。失败时 *why 是原因
++bool vmgfxSetDirectWindow(void* window, int width, int height, const char** why) {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    *why = "fb";
++    return fb && fb->setDirectWindow(window, width, height, why);
++}
++// 下一次送显也往窗口本身画一份：直接送显时窗口里没有画面，App 的截图从那里取。没在直接送显返回 false
++bool vmgfxAlsoWindowOnce() {
++    FrameBuffer* fb = FrameBuffer::getFB();
++    return fb && fb->alsoWindowOnce();
 +}
 +
 +// vmgfx: 显示模式表给 android/gfx/vmgfx.cpp 用。渲染器自己的 setDisplayConfigs 一次只能加一项、没有刷新率，
@@ -345,7 +579,7 @@ index 01959d3..5b52afc 100644
  }  // namespace host
  }  // namespace gfxstream
 diff --git a/host/frame_buffer.h b/host/frame_buffer.h
-index b845f07..d946a49 100644
+index b845f07..1302cf6 100644
 --- a/host/frame_buffer.h
 +++ b/host/frame_buffer.h
 @@ -35,6 +35,7 @@
@@ -366,16 +600,21 @@ index b845f07..d946a49 100644
  
  // The FrameBuffer class holds the global state of the emulation library on
  // top of the underlying EGL/GLES implementation. It should probably be
-@@ -114,6 +118,8 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
+@@ -114,6 +118,13 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
      // Remove the sub-window created by setupSubWindow(), if any.
      // Return true on success, false otherwise.
      bool removeSubWindow();
 +    // vmgfx: also draw every posted frame into |window| (nullptr stops it).
 +    bool setRecordWindow(FBNativeWindowType window, int width, int height);
++    // vmgfx: hand frames for the display window straight to the phone's compositor (gl/direct_present.h);
++    // nullptr stops it. |why| says why it cannot.
++    bool setDirectWindow(void* window, int width, int height, const char** why);
++    // vmgfx: the next post also goes to the window itself. Returns false when it would anyway.
++    bool alsoWindowOnce();
  
      // Return a pointer to the global instance. initialize() must be called
      // previously, or this will return NULL.
-@@ -384,6 +390,10 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
+@@ -384,6 +395,10 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
  
      void onLastColorBufferRef(uint32_t handle);
      IColorBufferRef findColorBuffer(HandleType p_colorbuffer);
@@ -386,7 +625,7 @@ index b845f07..d946a49 100644
      BufferPtr findBuffer(HandleType p_buffer);
  
      bool registerProcessCleanupCallback(void* key, uint64_t contextId,
-@@ -435,6 +445,8 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
+@@ -435,6 +450,8 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
      void scheduleVsyncTask(VsyncThread::VsyncTask task);
      void setDisplayConfigs(int configId, int w, int h, int dpiX, int dpiY);
      void setDisplayActiveConfig(int configId);
@@ -396,10 +635,10 @@ index b845f07..d946a49 100644
      int getDisplayConfigsParam(int configId, EGLint param);
      int getDisplayActiveConfig();
 diff --git a/host/gl/CMakeLists.txt b/host/gl/CMakeLists.txt
-index fbb7a3d..4ca12c7 100644
+index fbb7a3d..35196d8 100644
 --- a/host/gl/CMakeLists.txt
 +++ b/host/gl/CMakeLists.txt
-@@ -24,6 +24,7 @@ add_subdirectory(glestranslator)
+@@ -24,10 +24,12 @@ add_subdirectory(glestranslator)
  add_subdirectory(glsnapshot)
  
  add_library(gfxstream-gl-server
@@ -407,12 +646,17 @@ index fbb7a3d..4ca12c7 100644
              buffer_gl.cpp
              color_buffer_gl.cpp
              compositor_gl.cpp
+             debug_gl.cpp
++            direct_present.cpp
+             display_gl.cpp
+             display_surface_gl.cpp
+             emulated_egl_config.cpp
 diff --git a/host/gl/ahb_storage.cpp b/host/gl/ahb_storage.cpp
 new file mode 100644
-index 0000000..1b4fae0
+index 0000000..51209ad
 --- /dev/null
 +++ b/host/gl/ahb_storage.cpp
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,406 @@
 +#include "ahb_storage.h"
 +
 +#include <dlfcn.h>
@@ -444,7 +688,9 @@ index 0000000..1b4fae0
 +    uint64_t rfu1;
 +};
 +constexpr uint64_t kCpuReadOften = 3, kCpuWriteOften = 3u << 4;
-+constexpr uint64_t kGpuSampled = 1u << 8, kGpuFramebuffer = 1u << 9;
++constexpr uint64_t kGpuSampled = 1u << 8, kGpuFramebuffer = 1u << 9, kOverlay = 1u << 11;
++constexpr uint32_t kNativeFence = 0x3144;    // EGL_SYNC_NATIVE_FENCE_ANDROID
++constexpr int32_t kNativeFenceFd = 0x3145;   // EGL_SYNC_NATIVE_FENCE_FD_ANDROID
 +#ifdef __ANDROID__
 +static_assert(sizeof(Desc) == sizeof(AHardwareBuffer_Desc));
 +static_assert(offsetof(Desc, usage) == offsetof(AHardwareBuffer_Desc, usage));
@@ -453,6 +699,7 @@ index 0000000..1b4fae0
 +static_assert(kCpuWriteOften == AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN);
 +static_assert(kGpuSampled == AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE);
 +static_assert(kGpuFramebuffer == AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER);
++static_assert(kOverlay == AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY);
 +static_assert(AhbStorage::kRgba8888 == (int)AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM);
 +static_assert(AhbStorage::kRgbx8888 == (int)AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM);
 +static_assert(AhbStorage::kRgb565 == (int)AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM);
@@ -472,6 +719,9 @@ index 0000000..1b4fae0
 +    void* (*createSync)(void*, uint32_t, const int32_t*) = nullptr;
 +    int32_t (*clientWaitSync)(void*, void*, int32_t, uint64_t) = nullptr;
 +    uint32_t (*destroySync)(void*, void*) = nullptr;
++    int32_t (*waitSync)(void*, void*, int32_t) = nullptr;
++    int (*dupFenceFd)(void*, void*) = nullptr;
++    const char* (*queryString)(void*, int32_t) = nullptr;
 +    bool ok = false;
 +
 +    Api() {
@@ -503,6 +753,9 @@ index 0000000..1b4fae0
 +            getEgl(createSync, "eglCreateSyncKHR");
 +            getEgl(clientWaitSync, "eglClientWaitSyncKHR");
 +            getEgl(destroySync, "eglDestroySyncKHR");
++            getEgl(waitSync, "eglWaitSyncKHR");
++            getEgl(dupFenceFd, "eglDupNativeFenceFDANDROID");
++            getEgl(queryString, "eglQueryString");
 +        }
 +    }
 +};
@@ -579,6 +832,15 @@ index 0000000..1b4fae0
 +
 +std::shared_ptr<AhbStorage> AhbStorage::allocate(uint32_t width, uint32_t height, Format format,
 +                                                 const char** why) {
++    return make(width, height, format, kGpuSampled | kGpuFramebuffer | kCpuReadOften | kCpuWriteOften, why);
++}
++
++std::shared_ptr<AhbStorage> AhbStorage::allocateForDisplay(uint32_t width, uint32_t height, const char** why) {
++    return make(width, height, kRgba8888, kGpuSampled | kGpuFramebuffer | kOverlay, why);
++}
++
++std::shared_ptr<AhbStorage> AhbStorage::make(uint32_t width, uint32_t height, Format format, uint64_t usage,
++                                             const char** why) {
 +    const FormatInfo* info = infoOf(format);
 +    if (!info || !width || !height) {
 +        *why = "args";
@@ -594,7 +856,7 @@ index 0000000..1b4fae0
 +    d.height = height;
 +    d.layers = 1;
 +    d.format = format;
-+    d.usage = kGpuSampled | kGpuFramebuffer | kCpuReadOften | kCpuWriteOften;
++    d.usage = usage;
 +    std::shared_ptr<AhbStorage> s(new AhbStorage());
 +    if (a.allocate(&d, &s->mBuffer) != 0 || !s->mBuffer) {
 +        s->mBuffer = nullptr;
@@ -744,6 +1006,36 @@ index 0000000..1b4fae0
 +    mSync = nullptr;
 +}
 +
++bool nativeFences() {
++    const Api& a = api();
++    if (!a.createSync || !a.destroySync || !a.waitSync || !a.dupFenceFd || !a.queryString || !a.getDisplay) return false;
++    const char* e = a.queryString(a.getDisplay(), 0x3055);  // EGL_EXTENSIONS
++    return e && strstr(e, "EGL_ANDROID_native_fence_sync") && strstr(e, "EGL_KHR_wait_sync");
++}
++
++int exportGpuFence() {
++    const Api& a = api();
++    void* display = a.getDisplay();
++    void* sync = a.createSync(display, kNativeFence, nullptr);
++    if (!sync) return -1;
++    // fd 要等命令送进 GPU 才有；这一句顺便 flush（timeout 为 0，不等）
++    if (a.clientWaitSync) a.clientWaitSync(display, sync, 1 /* EGL_SYNC_FLUSH_COMMANDS_BIT_KHR */, 0);
++    const int fd = a.dupFenceFd(display, sync);
++    a.destroySync(display, sync);
++    return fd;
++}
++
++bool gpuWaitFence(int fd) {
++    const Api& a = api();
++    void* display = a.getDisplay();
++    const int32_t attribs[] = {kNativeFenceFd, fd, 0x3038 /* EGL_NONE */};
++    void* sync = a.createSync(display, kNativeFence, attribs);
++    if (!sync) return false;
++    if (!a.waitSync(display, sync, 0) && a.clientWaitSync) a.clientWaitSync(display, sync, 0, 1000000000);
++    a.destroySync(display, sync);
++    return true;
++}
++
 +uint32_t AhbStats::noteFallback(const char* why) {
 +    fallback++;
 +    std::lock_guard<std::mutex> lock(gNotesLock);
@@ -773,10 +1065,10 @@ index 0000000..1b4fae0
 +}  // namespace gfxstream
 diff --git a/host/gl/ahb_storage.h b/host/gl/ahb_storage.h
 new file mode 100644
-index 0000000..683ca22
+index 0000000..7214996
 --- /dev/null
 +++ b/host/gl/ahb_storage.h
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,133 @@
 +// vmgfx：用一块 AHardwareBuffer（AHB）做 ColorBuffer 的底（特性 AhbColorBuffer）。
 +//
 +// 客户机里的 GPU 驱动（Turnip）要直接读写 ColorBuffer 的内存，普通 GL 纹理的内存拿不出来，AHB 可以：
@@ -819,6 +1111,9 @@ index 0000000..683ca22
 +    // 失败返回空，*why 是原因（静态字符串，进统计用）。
 +    static std::shared_ptr<AhbStorage> allocate(uint32_t width, uint32_t height, Format format,
 +                                                const char** why);
++    // 送手机合成器用的 RGBA8888：不带 CPU 用途（手机才可能给压缩布局），所以不能 lock、dupDmabuf。失败同上
++    static std::shared_ptr<AhbStorage> allocateForDisplay(uint32_t width, uint32_t height, const char** why);
++    AHardwareBuffer* buffer() const { return mBuffer; }
 +    // 不碰 GL，任何线程都可以放最后一个引用
 +    ~AhbStorage();
 +    AhbStorage(const AhbStorage&) = delete;
@@ -854,6 +1149,7 @@ index 0000000..683ca22
 +
 +  private:
 +    AhbStorage() = default;
++    static std::shared_ptr<AhbStorage> make(uint32_t width, uint32_t height, Format format, uint64_t usage, const char** why);
 +    int exportDmabufLocked();
 +
 +    AHardwareBuffer* mBuffer = nullptr;
@@ -877,6 +1173,11 @@ index 0000000..683ca22
 +  private:
 +    void *mDisplay = nullptr, *mSync = nullptr;
 +};
++
++// 原生栅栏（EGL_ANDROID_native_fence_sync）和文件描述符互换，都要有当前的 context。同样直接用系统的 EGL。
++bool nativeFences();             // 手机支持不支持
++int exportGpuFence();            // 当前 context 里已经 flush 的命令画完时响的 fd，调用方关；失败返回 -1
++bool gpuWaitFence(int fd);       // 让当前 context 后面的命令等 fd 响。成功时 fd 归它，失败返回 false、fd 不动
 +
 +// ColorBuffer 一侧的统计（进程级，只增；live 两项有增有减）。
 +struct AhbStats {
@@ -902,10 +1203,16 @@ index 0000000..683ca22
 +}  // namespace host
 +}  // namespace gfxstream
 diff --git a/host/gl/color_buffer_gl.cpp b/host/gl/color_buffer_gl.cpp
-index 122d0ca..e9b3a52 100644
+index 122d0ca..a8f236c 100644
 --- a/host/gl/color_buffer_gl.cpp
 +++ b/host/gl/color_buffer_gl.cpp
-@@ -19,8 +19,12 @@
+@@ -15,12 +15,18 @@
+ */
+ #include "color_buffer_gl.h"
+ 
++#include "direct_present.h"
++
+ #include <GLES2/gl2ext.h>
  #include <stdio.h>
  #include <string.h>
  
@@ -918,7 +1225,7 @@ index 122d0ca..e9b3a52 100644
  
  #include "OpenGLESDispatch/DispatchTables.h"
  #include "OpenGLESDispatch/EGLDispatch.h"
-@@ -303,6 +307,212 @@ std::optional<FormatOpenglParams> GetFormatOpenglParameters(GfxstreamFormat form
+@@ -303,6 +309,217 @@ std::optional<FormatOpenglParams> GetFormatOpenglParameters(GfxstreamFormat form
      };
  }
  
@@ -961,6 +1268,9 @@ index 122d0ca..e9b3a52 100644
 +    return first;
 +}
 +
++}  // namespace
++
++// 这两个 direct_present.cpp 也用
 +EGLImageKHR createAhbImage(EGLDisplay display, const AhbStorage& ahb, GLint internalFormat,
 +                           const char** why) {
 +    void* clientBuffer = ahb.eglClientBuffer();
@@ -1001,6 +1311,8 @@ index 122d0ca..e9b3a52 100644
 +    }
 +    return true;
 +}
++
++namespace {
 +
 +// 自检：GL 写进去的 CPU 照原样读得到，CPU 改了以后 GL 读得到。整套直通靠的就是这两条，
 +// 驱动要是给了个有自己布局的副本，画面会错得莫名其妙，不如一开始就不用。
@@ -1131,7 +1443,7 @@ index 122d0ca..e9b3a52 100644
  }  // namespace
  
  // static
-@@ -326,6 +536,7 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
+@@ -326,6 +543,7 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
                                                          textureDraw, pixelReadFormats)};
  
      cb->m_format = format;
@@ -1139,7 +1451,7 @@ index 122d0ca..e9b3a52 100644
      cb->m_fastBlitSupported = fastBlitSupported;
      cb->m_numBytes = (size_t)bufsize;
  
-@@ -342,15 +553,17 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
+@@ -342,15 +560,17 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
  
      s_gles2.glGenTextures(1, &cb->m_tex);
      s_gles2.glBindTexture(GL_TEXTURE_2D, cb->m_tex);
@@ -1166,7 +1478,7 @@ index 122d0ca..e9b3a52 100644
      s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
      s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
      s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-@@ -461,6 +674,10 @@ ColorBufferGl::~ColorBufferGl() {
+@@ -461,6 +681,10 @@ ColorBufferGl::~ColorBufferGl() {
      GLuint tex[2] = {m_tex, m_blitTex};
      s_gles2.glDeleteTextures(2, tex);
  
@@ -1177,7 +1489,7 @@ index 122d0ca..e9b3a52 100644
      if (m_memoryObject) {
          s_gles2.glDeleteMemoryObjectsEXT(1, &m_memoryObject);
      }
-@@ -468,6 +685,54 @@ ColorBufferGl::~ColorBufferGl() {
+@@ -468,6 +692,54 @@ ColorBufferGl::~ColorBufferGl() {
      delete m_resizer;
  }
  
@@ -1232,7 +1544,7 @@ index 122d0ca..e9b3a52 100644
  
  static void convertRgbaPixels(void* dst, const void* src, uint32_t w, uint32_t h, GfxstreamFormat format) {
      const size_t pixelCount = w * h;
-@@ -558,6 +823,7 @@ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFor
+@@ -558,6 +830,7 @@ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFor
      }
  
      waitSync();
@@ -1240,7 +1552,7 @@ index 122d0ca..e9b3a52 100644
  
      if (!bindFbo(&m_fbo, m_tex, m_needFboReattach)) {
          return false;
-@@ -569,7 +835,17 @@ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFor
+@@ -569,7 +842,17 @@ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFor
      s_gles2.glGetIntegerv(GL_PACK_ALIGNMENT, &prevAlignment);
      s_gles2.glPixelStorei(GL_PACK_ALIGNMENT, 1);
  
@@ -1259,7 +1571,7 @@ index 122d0ca..e9b3a52 100644
          s_gles2.glReadPixels(x, y, width, height, formatParams.pixelDataComponents,
                               formatParams.pixelDataType, pixels);
      } else {
-@@ -588,6 +864,7 @@ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFor
+@@ -588,6 +871,7 @@ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFor
                  "UNIMPLEMENTED: GLES driver doesn't support readback for "
                  "(components=0x%x type=0x%x) and no software conversion implemented.",
                  formatParams.pixelDataComponents, formatParams.pixelDataType);
@@ -1267,7 +1579,7 @@ index 122d0ca..e9b3a52 100644
              res = false;
          }
      }
-@@ -636,6 +913,7 @@ bool ColorBufferGl::readPixelsScaled(int width, int height, int rotation, const
+@@ -636,6 +920,7 @@ bool ColorBufferGl::readPixelsScaled(int width, int height, int rotation, const
          GFXSTREAM_ERROR("Failed to readPixelsScaled: m_resizer is null.");
          return false;
      }
@@ -1275,7 +1587,7 @@ index 122d0ca..e9b3a52 100644
      GLuint tex = m_resizer->update(m_tex, width, height, rotation);
      if (bindFbo(&m_scaleRotationFbo, tex, m_needFboReattach)) {
          m_needFboReattach = false;
-@@ -754,13 +1032,19 @@ bool ColorBufferGl::readPixelsYUVCached(int x, int y, int width, int height, voi
+@@ -754,13 +1039,19 @@ bool ColorBufferGl::readPixelsYUVCached(int x, int y, int width, int height, voi
  
      waitSync();
  
@@ -1299,7 +1611,7 @@ index 122d0ca..e9b3a52 100644
  }
  
  void ColorBufferGl::reformat(GfxstreamFormat format) {
-@@ -813,6 +1097,12 @@ void ColorBufferGl::swapYUVTextures(GfxstreamFormat format, uint32_t* textures)
+@@ -813,6 +1104,12 @@ void ColorBufferGl::swapYUVTextures(GfxstreamFormat format, uint32_t* textures)
      GFXSTREAM_ERROR("Unsupported format %s", formatString.c_str());
  }
  
@@ -1312,7 +1624,7 @@ index 122d0ca..e9b3a52 100644
  bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
                                GfxstreamFormat pixelsFormat, const void* pixels,
                                void* metadata) {
-@@ -823,8 +1113,12 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
+@@ -823,8 +1120,12 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
  
      const bool isYuvColorBuffer = IsYuvFormat(m_format);
  
@@ -1326,7 +1638,7 @@ index 122d0ca..e9b3a52 100644
              reformat(pixelsFormat);
          }
          m_needFormatCheck = false;
-@@ -845,6 +1139,7 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
+@@ -845,6 +1146,7 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
          // tests which seem to sometimes upload RGB data and sometimes upload
          // YUV data.
          m_yuv_converter->drawConvertFromFormat(m_format, x, y, width, height, (char*)pixels, metadata);
@@ -1334,7 +1646,7 @@ index 122d0ca..e9b3a52 100644
  
          unbindFbo();
  
-@@ -859,11 +1154,26 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
+@@ -859,11 +1161,26 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
          }
          const FormatOpenglParams& formatOpenglParams = *formatOpenglParamsOpt;
  
@@ -1366,7 +1678,7 @@ index 122d0ca..e9b3a52 100644
      }
  
      if (m_fastBlitSupported) {
-@@ -874,6 +1184,58 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
+@@ -874,6 +1191,58 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
      return true;
  }
  
@@ -1425,7 +1737,7 @@ index 122d0ca..e9b3a52 100644
  bool ColorBufferGl::replaceContents(const void* newContents, size_t numBytes) {
      const size_t needed = m_yuv_converter ? m_yuv_converter->getDataSize() : m_numBytes;
      if (numBytes < needed) {
-@@ -892,7 +1254,7 @@ bool ColorBufferGl::readContents(std::vector<uint8_t>* outContents) {
+@@ -892,7 +1261,7 @@ bool ColorBufferGl::readContents(std::vector<uint8_t>* outContents) {
          // common code path for vk & gles
          size_t needed = m_yuv_converter->getDataSize();
          outContents->resize(needed);
@@ -1434,7 +1746,7 @@ index 122d0ca..e9b3a52 100644
      } else {
          outContents->resize(m_numBytes);
          return readPixels(0, 0, m_width, m_height, m_format, outContents->data(),
-@@ -910,6 +1272,7 @@ bool ColorBufferGl::blitFromCurrentReadBuffer() {
+@@ -910,6 +1279,7 @@ bool ColorBufferGl::blitFromCurrentReadBuffer() {
          // no Current context
          return false;
      }
@@ -1442,7 +1754,7 @@ index 122d0ca..e9b3a52 100644
  
      if (m_fastBlitSupported) {
          s_egl.eglBlitFromCurrentReadBufferANDROID(m_display, m_eglImage);
-@@ -1056,6 +1419,9 @@ bool ColorBufferGl::blitFromCurrentReadBuffer() {
+@@ -1056,6 +1426,9 @@ bool ColorBufferGl::blitFromCurrentReadBuffer() {
          // Restore previous viewport.
          s_gles2.glViewport(vport[0], vport[1], vport[2], vport[3]);
          unbindFbo();
@@ -1452,7 +1764,7 @@ index 122d0ca..e9b3a52 100644
      }
  
      return true;
-@@ -1075,6 +1441,12 @@ bool ColorBufferGl::bindToTexture() {
+@@ -1075,6 +1448,12 @@ bool ColorBufferGl::bindToTexture() {
          return false;
      }
  
@@ -1465,7 +1777,7 @@ index 122d0ca..e9b3a52 100644
      if (tInfo->currContext->clientVersion() > GLESApi_CM) {
          s_gles2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, m_eglImage);
      } else {
-@@ -1088,6 +1460,12 @@ bool ColorBufferGl::bindToTexture2() {
+@@ -1088,6 +1467,12 @@ bool ColorBufferGl::bindToTexture2() {
          return false;
      }
  
@@ -1478,7 +1790,7 @@ index 122d0ca..e9b3a52 100644
      s_gles2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, m_eglImage);
      return true;
  }
-@@ -1096,6 +1474,7 @@ bool ColorBufferGl::bindToRenderbuffer() {
+@@ -1096,6 +1481,7 @@ bool ColorBufferGl::bindToRenderbuffer() {
      if (!m_eglImage) {
          return false;
      }
@@ -1486,7 +1798,7 @@ index 122d0ca..e9b3a52 100644
  
      RenderThreadInfoGl* const tInfo = RenderThreadInfoGl::get();
      if (!tInfo) {
-@@ -1117,6 +1496,7 @@ bool ColorBufferGl::bindToRenderbuffer() {
+@@ -1117,6 +1503,7 @@ bool ColorBufferGl::bindToRenderbuffer() {
  }
  
  GLuint ColorBufferGl::getViewportScaledTexture() {
@@ -1494,7 +1806,7 @@ index 122d0ca..e9b3a52 100644
      if (!m_resizer) {
          return m_tex;
      }
-@@ -1159,6 +1539,7 @@ bool ColorBufferGl::readback(unsigned char* img, bool readbackBgra) {
+@@ -1159,6 +1546,7 @@ bool ColorBufferGl::readback(unsigned char* img, bool readbackBgra) {
      }
  
      waitSync();
@@ -1502,7 +1814,7 @@ index 122d0ca..e9b3a52 100644
  
      if (bindFbo(&m_fbo, m_tex, m_needFboReattach)) {
          m_needFboReattach = false;
-@@ -1179,6 +1560,7 @@ bool ColorBufferGl::readbackAsync(GLuint buffer, bool readbackBgra) {
+@@ -1179,6 +1567,7 @@ bool ColorBufferGl::readbackAsync(GLuint buffer, bool readbackBgra) {
      }
  
      waitSync();
@@ -1510,7 +1822,7 @@ index 122d0ca..e9b3a52 100644
  
      if (bindFbo(&m_fbo, m_tex, m_needFboReattach)) {
          m_needFboReattach = false;
-@@ -1239,6 +1621,7 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::onLoad(gfxstream::Stream* stream,
+@@ -1239,6 +1628,7 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::onLoad(gfxstream::Stream* stream,
      cb->m_blitEGLImage = blitEGLImage;
      assert(eglImage && blitEGLImage);
      cb->m_format = format;
@@ -1518,7 +1830,7 @@ index 122d0ca..e9b3a52 100644
      cb->m_fastBlitSupported = fastBlitSupported;
      cb->m_needFormatCheck = needFormatCheck;
  
-@@ -1284,6 +1667,10 @@ void ColorBufferGl::postLayer(const ComposeLayer& l, int frameWidth, int frameHe
+@@ -1284,6 +1674,10 @@ void ColorBufferGl::postLayer(const ComposeLayer& l, int frameWidth, int frameHe
  
  bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t size,
                                   bool dedicated, bool linearTiling) {
@@ -1529,7 +1841,7 @@ index 122d0ca..e9b3a52 100644
      RecursiveScopedContextBind context(m_helper);
      if (!context.isOk()) {
          GFXSTREAM_ERROR("Failed to bind context in ColorBufferGl::importMemory()");
-@@ -1383,6 +1770,10 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t
+@@ -1383,6 +1777,10 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t
  }
  
  bool ColorBufferGl::importEglNativePixmap(void* pixmap, bool preserveContent) {
@@ -1642,10 +1954,10 @@ index ac20fac..071cd54 100644
  
  typedef std::shared_ptr<ColorBufferGl> ColorBufferGlPtr;
 diff --git a/host/gl/compositor_gl.cpp b/host/gl/compositor_gl.cpp
-index c6ef5f7..5485c30 100644
+index c6ef5f7..45dc20a 100644
 --- a/host/gl/compositor_gl.cpp
 +++ b/host/gl/compositor_gl.cpp
-@@ -14,6 +14,8 @@
+@@ -14,9 +14,12 @@
  
  #include "compositor_gl.h"
  
@@ -1654,15 +1966,31 @@ index c6ef5f7..5485c30 100644
  #include "OpenGLESDispatch/DispatchTables.h"
  #include "color_buffer_gl.h"
  #include "debug_gl.h"
-@@ -64,6 +66,7 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
++#include "direct_present.h"
+ #include "display_surface_gl.h"
+ #include "gfxstream/common/logging.h"
+ #include "texture_draw.h"
+@@ -58,12 +61,18 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
+ 
+     const uint32_t targetWidth = targetCbGl->getWidth();
+     const uint32_t targetHeight = targetCbGl->getHeight();
+-    const GLuint targetTexture = targetCbGl->getTexture();
++    // vmgfx：这一次能直接画进送手机合成器的缓冲就不碰 target（拿不到时 begin 返回 0，照旧）
++    DirectTarget& direct = directTarget();
++    const GLuint directTexture = direct.present && direct.handle == targetCbGl->getHndl()
++                                     ? direct.present->begin(targetWidth, targetHeight)
++                                     : 0;
++    const GLuint targetTexture = directTexture ? directTexture : targetCbGl->getTexture();
+     GL_SCOPED_DEBUG_GROUP("CompositorGl::compose() into texture:%d", targetTexture);
+ 
      GLint restoredViewport[4] = {0, 0, 0, 0};
      s_gles2.glGetIntegerv(GL_VIEWPORT, restoredViewport);
  
-+    targetCbGl->refreshFromGuestGpu();
++    if (!directTexture) targetCbGl->refreshFromGuestGpu();
      s_gles2.glViewport(0, 0, targetWidth, targetHeight);
      if (!m_composeFbo) {
          s_gles2.glGenFramebuffers(1, &m_composeFbo);
-@@ -73,6 +76,13 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
+@@ -73,6 +82,13 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
                                     targetTexture,
                                     /*level=*/0);
  
@@ -1671,12 +1999,12 @@ index c6ef5f7..5485c30 100644
 +        auto ahb = cb->ahbStorage();
 +        return ahb && ahb->guestShared();
 +    };
-+    bool waitForGpu = sharedWithGuest(targetCbGl);
++    bool waitForGpu = !directTexture && sharedWithGuest(targetCbGl);
 +
      m_textureDraw->prepareForDrawLayer();
  
      for (const CompositionRequestLayer& layer : composeRequest.layers) {
-@@ -87,6 +97,8 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
+@@ -87,6 +103,8 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
                  continue;
              }
  
@@ -1685,10 +2013,18 @@ index c6ef5f7..5485c30 100644
              const GLuint layerTexture = layerCbGl->getTexture();
              GL_SCOPED_DEBUG_GROUP("CompositorGl::compose() from layer texture:%d", layerTexture);
              m_textureDraw->drawLayer(layer.props, targetWidth, targetHeight, layerCbGl->getWidth(),
-@@ -104,6 +116,17 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
+@@ -102,7 +120,23 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
  
-     targetCbGl->setSync();
+     m_textureDraw->cleanupForDrawLayer();
  
+-    targetCbGl->setSync();
++    if (directTexture) {
++        direct.drawn = true;
++    } else {
++        targetCbGl->setSync();
++        if (direct.stale == targetCbGl->getHndl()) direct.stale = 0;
++    }
++
 +    if (waitForGpu) {
 +        // 客户机紧接着建的释放栅栏在它的渲染线程的 context 里，不包括这里的绘制。栅栏一放行，客户机 GPU
 +        // 就会往图层的缓冲里画下一帧，这里还没读完就会撕裂，所以等到真的画完再返回。
@@ -1699,15 +2035,399 @@ index c6ef5f7..5485c30 100644
 +                                        std::chrono::steady_clock::now() - start)
 +                                        .count();
 +    }
-+
+ 
      // Note: This should be returning a future when all work, both CPU and GPU, is
      // complete but is currently only returning a future when all CPU work is completed.
-     // In the future, CompositionFinishedWaitable should be replaced with something that
+diff --git a/host/gl/direct_present.cpp b/host/gl/direct_present.cpp
+new file mode 100644
+index 0000000..33872d8
+--- /dev/null
++++ b/host/gl/direct_present.cpp
+@@ -0,0 +1,296 @@
++#include "direct_present.h"
++
++#include <GLES2/gl2ext.h>
++#include <dlfcn.h>
++#include <poll.h>
++#include <unistd.h>
++
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++#include <utility>
++
++#include "OpenGLESDispatch/DispatchTables.h"
++#include "OpenGLESDispatch/EGLDispatch.h"
++#include "ahb_storage.h"
++#include "gfxstream/common/logging.h"
++
++struct ASurfaceControl;
++struct ASurfaceTransaction;
++struct ASurfaceTransactionStats;
++
++namespace gfxstream {
++namespace host {
++namespace gl {
++namespace {
++
++struct ARect {
++    int32_t left, top, right, bottom;
++};
++constexpr int8_t kHide = 0, kShow = 1;        // ASURFACE_TRANSACTION_VISIBILITY_*
++constexpr int8_t kOpaque = 2;                 // ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE
++constexpr int32_t kRot270 = 7;                // ANATIVEWINDOW_TRANSFORM_ROTATE_270：顺时针 270 度
++constexpr auto kAcquireWait = std::chrono::milliseconds(100);
++
++struct Api {
++    ASurfaceControl* (*createFromWindow)(void*, const char*) = nullptr;
++    void (*release)(ASurfaceControl*) = nullptr;
++    ASurfaceTransaction* (*create)() = nullptr;
++    void (*destroy)(ASurfaceTransaction*) = nullptr;
++    void (*apply)(ASurfaceTransaction*) = nullptr;
++    void (*reparent)(ASurfaceTransaction*, ASurfaceControl*, ASurfaceControl*) = nullptr;
++    void (*setVisibility)(ASurfaceTransaction*, ASurfaceControl*, int8_t) = nullptr;
++    void (*setZOrder)(ASurfaceTransaction*, ASurfaceControl*, int32_t) = nullptr;
++    void (*setBuffer)(ASurfaceTransaction*, ASurfaceControl*, void*, int) = nullptr;
++    void (*setGeometry)(ASurfaceTransaction*, ASurfaceControl*, const ARect&, const ARect&, int32_t) = nullptr;
++    void (*setTransparency)(ASurfaceTransaction*, ASurfaceControl*, int8_t) = nullptr;
++    void (*setOnComplete)(ASurfaceTransaction*, void*, void (*)(void*, ASurfaceTransactionStats*)) = nullptr;
++    int (*previousReleaseFence)(ASurfaceTransactionStats*, ASurfaceControl*) = nullptr;
++    bool ok = false;
++
++    Api() {
++        void* lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
++        if (!lib) return;
++        ok = true;
++        auto get = [&](auto& fn, const char* name) {
++            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(lib, name));
++            ok &= fn != nullptr;
++        };
++        get(createFromWindow, "ASurfaceControl_createFromWindow");
++        get(release, "ASurfaceControl_release");
++        get(create, "ASurfaceTransaction_create");
++        get(destroy, "ASurfaceTransaction_delete");
++        get(apply, "ASurfaceTransaction_apply");
++        get(reparent, "ASurfaceTransaction_reparent");
++        get(setVisibility, "ASurfaceTransaction_setVisibility");
++        get(setZOrder, "ASurfaceTransaction_setZOrder");
++        get(setBuffer, "ASurfaceTransaction_setBuffer");
++        get(setGeometry, "ASurfaceTransaction_setGeometry");
++        get(setTransparency, "ASurfaceTransaction_setBufferTransparency");
++        get(setOnComplete, "ASurfaceTransaction_setOnComplete");
++        get(previousReleaseFence, "ASurfaceTransactionStats_getPreviousReleaseFenceFd");
++    }
++};
++
++const Api& api() {
++    static const Api* a = new Api();  // 不析构：手机的回调线程可能在进程退出时还在用
++    return *a;
++}
++
++}  // namespace
++
++DirectTarget& directTarget() {
++    static DirectTarget t;
++    return t;
++}
++
++struct DirectPresent::Layer {
++    ASurfaceControl* control = nullptr;
++    ~Layer() {
++        if (control) api().release(control);
++    }
++};
++
++struct DirectPresent::Buffers {
++    struct One {
++        std::shared_ptr<AhbStorage> ahb;
++        EGLImageKHR image = EGL_NO_IMAGE_KHR;
++        GLuint tex = 0;
++        bool busy = false;  // 送出去了，手机还没放开
++        int fence = -1;     // 放开了，但要等它响了才能画
++    };
++    One one[3];
++    int width = 0, height = 0;
++    std::mutex lock;  // 管 busy、fence
++    std::condition_variable freed;
++    ~Buffers() {
++        for (One& o : one)
++            if (o.fence >= 0) close(o.fence);
++    }
++};
++
++namespace {
++
++// 一次送显的回调要的东西。手机可能在窗口断开以后才回调
++struct Done {
++    std::shared_ptr<DirectPresent::Layer> layer;
++    std::shared_ptr<DirectPresent::Buffers> buffers;
++    int previous;  // 被这一次换下来的那一块；-1 = 没有（第一次，或者是换尺寸以前的）
++};
++
++void onComplete(void* context, ASurfaceTransactionStats* stats) {
++    std::unique_ptr<Done> d(static_cast<Done*>(context));
++    const int fence = api().previousReleaseFence(stats, d->layer->control);
++    if (d->previous < 0) {
++        if (fence >= 0) close(fence);
++        return;
++    }
++    {
++        std::lock_guard<std::mutex> lock(d->buffers->lock);
++        auto& o = d->buffers->one[d->previous];
++        if (o.fence >= 0) close(o.fence);
++        o.fence = fence;
++        o.busy = false;
++    }
++    d->buffers->freed.notify_one();
++}
++
++void dropGl(EGLDisplay display, DirectPresent::Buffers* b) {
++    if (!b) return;
++    for (auto& o : b->one) {
++        if (o.tex) s_gles2.glDeleteTextures(1, &o.tex);
++        if (o.image != EGL_NO_IMAGE_KHR) s_egl.eglDestroyImageKHR(display, o.image);
++        o.tex = 0;
++        o.image = EGL_NO_IMAGE_KHR;
++    }
++}
++
++}  // namespace
++
++std::unique_ptr<DirectPresent> DirectPresent::create(EGLDisplay display, void* window, int width, int height,
++                                                     const char** why) {
++    if (!api().ok) {
++        *why = "noapi";
++        return nullptr;
++    }
++    if (!nativeFences()) {
++        *why = "nofence";
++        return nullptr;
++    }
++    std::unique_ptr<DirectPresent> p(new DirectPresent());
++    p->mDisplay = display;
++    p->mWinW = width;
++    p->mWinH = height;
++    p->mLayer = std::make_shared<Layer>();
++    p->mSpare = api().create();
++    if (p->mSpare) p->mLayer->control = api().createFromWindow(window, "vm screen");
++    if (!p->mLayer->control) {
++        *why = "layer";
++        return nullptr;
++    }
++    return p;
++}
++
++DirectPresent::~DirectPresent() {
++    if (mLayer->control && mSpare) {
++        api().setVisibility(mSpare, mLayer->control, kHide);
++        api().reparent(mSpare, mLayer->control, nullptr);
++        api().apply(mSpare);
++    }
++    if (mSpare) api().destroy(mSpare);
++    dropGl(mDisplay, mBuffers.get());
++}
++
++GLuint DirectPresent::last() const { return mBuffers && mLast >= 0 ? mBuffers->one[mLast].tex : 0; }
++
++GLuint DirectPresent::begin(int width, int height) {
++    if (mWhy) return 0;
++    if (!mBuffers || mBuffers->width != width || mBuffers->height != height) {
++        // 换尺寸（横竖不换：客户机转屏时面板尺寸不变）。旧的那几块手机还在看，等它的回调放掉
++        auto b = std::make_shared<Buffers>();
++        b->width = width;
++        b->height = height;
++        GLint prevTex = 0;
++        s_gles2.glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
++        for (auto& o : b->one) {
++            o.ahb = AhbStorage::allocateForDisplay(width, height, &mWhy);
++            if (!o.ahb) break;
++            s_gles2.glGenTextures(1, &o.tex);
++            s_gles2.glBindTexture(GL_TEXTURE_2D, o.tex);
++            o.image = createAhbImage(mDisplay, *o.ahb, GL_RGBA8_OES, &mWhy);
++            if (o.image == EGL_NO_IMAGE_KHR || !targetAhbImage(o.tex, o.image, &mWhy)) break;
++            s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++            s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++            s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++            s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        }
++        s_gles2.glBindTexture(GL_TEXTURE_2D, prevTex);
++        if (mWhy) {
++            dropGl(mDisplay, b.get());
++            return 0;
++        }
++        dropGl(mDisplay, mBuffers.get());
++        mBuffers = std::move(b);
++        mLast = -1;
++    }
++    if (mDrawing < 0) {
++        std::unique_lock<std::mutex> lock(mBuffers->lock);
++        const auto pick = [&] {
++            for (int i = 0; i < 3; i++)
++                if (!mBuffers->one[i].busy) return mDrawing = i, true;
++            return false;
++        };
++        // 三块都在手机手里：和老路堵在 eglSwapBuffers 里一样，等它放一块
++        if (!mBuffers->freed.wait_for(lock, kAcquireWait, pick)) {
++            mWhy = "timeout";
++            return 0;
++        }
++    }
++    auto& o = mBuffers->one[mDrawing];
++    int fence;
++    {
++        std::lock_guard<std::mutex> lock(mBuffers->lock);
++        fence = o.fence;
++        o.fence = -1;
++    }
++    if (fence >= 0 && !gpuWaitFence(fence)) {  // gpuWaitFence 成功时 fence 归它
++        pollfd p = {fence, POLLIN, 0};
++        const int r = poll(&p, 1, 1000);
++        close(fence);
++        if (r <= 0) {
++            mWhy = "release";
++            return 0;
++        }
++    }
++    return o.tex;
++}
++
++bool DirectPresent::present() {
++    if (mWhy || mDrawing < 0) return false;
++    ASurfaceTransaction* t = api().create();
++    if (!t) {
++        // 画好了却送不出去：这一块没给手机，当成刚送的，画面还能从 last() 取回来
++        mWhy = "transaction";
++        mLast = std::exchange(mDrawing, -1);
++        return false;
++    }
++    s_gles2.glFlush();
++    const int fence = exportGpuFence();
++    if (fence < 0) s_gles2.glFinish();  // 导不出来就等它画完，-1 = 已经画好了
++    const int w = mBuffers->width, h = mBuffers->height;
++    ASurfaceControl* c = mLayer->control;
++    api().setBuffer(t, c, mBuffers->one[mDrawing].ahb->buffer(), fence);  // fence 归它
++    // 窗口横竖和画面不一样 = 客户机转了 90 度，和 vmgfx.cpp 的 applyWindowLocked 一样逆时针转回来
++    const ARect src = {0, 0, w, h}, dst = {0, 0, mWinW, mWinH};
++    api().setGeometry(t, c, src, dst, (mWinW > mWinH) != (w > h) ? kRot270 : 0);
++    api().setTransparency(t, c, kOpaque);
++    api().setZOrder(t, c, 1);
++    api().setVisibility(t, c, kShow);
++    {
++        std::lock_guard<std::mutex> lock(mBuffers->lock);
++        mBuffers->one[mDrawing].busy = true;
++    }
++    api().setOnComplete(t, new Done{mLayer, mBuffers, mLast}, onComplete);
++    api().apply(t);
++    api().destroy(t);
++    mLast = mDrawing;
++    mDrawing = -1;
++    mHidden = false;
++    return true;
++}
++
++void DirectPresent::hide() {
++    if (mHidden) return;
++    mHidden = true;
++    api().setVisibility(mSpare, mLayer->control, kHide);
++    api().apply(mSpare);
++    // apply 以后里面是空的，但接口没写明能不能接着用，换一个；换不出来就还用它
++    if (ASurfaceTransaction* t = api().create()) {
++        api().destroy(mSpare);
++        mSpare = t;
++    }
++}
++
++}  // namespace gl
++}  // namespace host
++}  // namespace gfxstream
+diff --git a/host/gl/direct_present.h b/host/gl/direct_present.h
+new file mode 100644
+index 0000000..7c44a1e
+--- /dev/null
++++ b/host/gl/direct_present.h
+@@ -0,0 +1,77 @@
++// vmgfx：画面直接送手机的合成器（VMGFX_DIRECT=1，默认关）。
++//
++// 老路：合成到客户机的缓冲 → 再画一遍到窗口的 EGL surface → eglSwapBuffers，由窗口的缓冲队列交给手机。
++// 这里：自己有三块 AHardwareBuffer（不带 CPU 用途，手机才可能给压缩布局），画好一块就用 ASurfaceTransaction
++// 换到窗口底下的一个子图层上，旋转和缩放交给手机的合成器。手机放开一块（带着栅栏）才再拿来画。
++// 客户机的合成能直接画进这一块（CompositorGl），省掉「再画一遍」。
++//
++// 用不了（安卓 10 以前、没有原生栅栏、建不出来）就是没有这个对象；用着用着出错或者等不到缓冲，broken() 变真，
++// 从这一帧起走老路，直到窗口重新接上。ASurfaceControl 一族的函数都用 dlsym 取。
++#pragma once
++
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GLES2/gl2.h>
++#include <stdint.h>
++
++#include <memory>
++
++struct ASurfaceTransaction;
++
++namespace gfxstream {
++namespace host {
++namespace gl {
++
++class DirectPresent {
++  public:
++    // window 是 ANativeWindow*，已经接上渲染器。失败返回空，*why 是原因（静态字符串）
++    static std::unique_ptr<DirectPresent> create(EGLDisplay display, void* window, int width, int height,
++                                                 const char** why);
++    // 要有当前的 GL context（和送显线程同一个共享组）。图层从窗口上拿掉，手机还拿着的缓冲等它放开才还
++    ~DirectPresent();
++
++    // 拿一块 width×height 的，返回它的纹理，内容不定。0 = 拿不到（从此 broken）
++    GLuint begin(int width, int height);
++    // begin() 那一块画好了（同一个 context）：送出去。失败返回 false（从此 broken）
++    bool present();
++    // 刚送出去的那一块；没送过是 0。手机只读它，下一次 present() 以前内容不变
++    GLuint last() const;
++
++    bool broken() const { return mWhy != nullptr; }
++    const char* why() const { return mWhy; }
++    // 老路已经把画面画到窗口上了：把盖在上面的图层藏起来
++    void hide();
++
++    struct Layer;  // 图层，回调里也用
++    struct Buffers;
++
++  private:
++    DirectPresent() = default;
++
++    EGLDisplay mDisplay = EGL_NO_DISPLAY;
++    int mWinW = 0, mWinH = 0;
++    std::shared_ptr<Layer> mLayer;
++    ASurfaceTransaction* mSpare = nullptr;  // 先备着：建不出事务的时候也要能把图层拿掉
++    std::shared_ptr<Buffers> mBuffers;
++    int mDrawing = -1, mLast = -1;  // mBuffers 里的下标
++    bool mHidden = false;
++    const char* mWhy = nullptr;
++};
++
++// 只在送显线程上用（或者它停着的时候）：这一次合成要不要直接画进 DirectPresent 的缓冲。CompositorGl::compose 看它，画了就把 drawn 置真
++struct DirectTarget {
++    DirectPresent* present = nullptr;
++    uint32_t handle = 0;  // 只管合成到这个 ColorBuffer 的那一次
++    bool drawn = false;
++    uint32_t stale = 0;  // 这个 ColorBuffer 的画面只在 DirectPresent::last() 里，它自己的是旧的
++};
++DirectTarget& directTarget();
++
++// color_buffer_gl.cpp：把 AHB 变成 EGLImage、绑到当前的纹理上（检查能不能当渲染目标）
++class AhbStorage;
++EGLImageKHR createAhbImage(EGLDisplay display, const AhbStorage& ahb, GLint internalFormat, const char** why);
++bool targetAhbImage(GLuint tex, EGLImageKHR image, const char** why);
++
++}  // namespace gl
++}  // namespace host
++}  // namespace gfxstream
 diff --git a/host/gl/display_gl.cpp b/host/gl/display_gl.cpp
-index fe04628..09de1fc 100644
+index fe04628..13f0732 100644
 --- a/host/gl/display_gl.cpp
 +++ b/host/gl/display_gl.cpp
-@@ -14,8 +14,11 @@
+@@ -14,11 +14,15 @@
  
  #include "display_gl.h"
  
@@ -1719,20 +2439,27 @@ index fe04628..09de1fc 100644
  #include "color_buffer_gl.h"
  #include "display_surface_gl.h"
  #include "gfxstream/common/logging.h"
-@@ -47,11 +50,44 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
++#include "gfxstream/host/dma_device.h"
+ #include "gfxstream/host/display_operations.h"
+ #include "texture_draw.h"
+ 
+@@ -47,11 +51,149 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
      }
      const auto* surfaceGl = static_cast<const DisplaySurfaceGl*>(surface->getImpl());
  
-+    drawLayers(post);
++    if (staleBuffer())
++        for (const PostLayer& layer : post.layers)
++            if (layer.colorBuffer && layer.colorBuffer->getHndl() == staleBuffer()) restoreStale(layer.colorBuffer);
 +
-+    const auto start = std::chrono::steady_clock::now();
-+    s_egl.eglSwapBuffers(surfaceGl->mDisplay, surfaceGl->mSurface);
-+    const uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-+                            std::chrono::steady_clock::now() - start)
-+                            .count();
-+    ahbStats().swaps++;
-+    ahbStats().swapNs += ns;
-+    if (ns > ahbStats().swapMaxNs) ahbStats().swapMaxNs = ns;
++    const bool direct = postDirect(post);
++    if (!direct || mAlsoWindow) {
++        drawLayers(post);
++        const auto start = std::chrono::steady_clock::now();
++        s_egl.eglSwapBuffers(surfaceGl->mDisplay, surfaceGl->mSurface);
++        noteHandedOver(start);
++        if (!direct && mDirect) mDirect->hide();  // 先画好底下的窗口再揭开，不闪
++        mAlsoWindow = false;
++    }
 +
 +    // vmgfx 录屏：同一帧再画一份到编码器的窗口。它有自己的 context（和主窗口共享纹理），画完换回来；
 +    // 不录的时候这里只是一次空指针判断。
@@ -1752,6 +2479,108 @@ index fe04628..09de1fc 100644
 +    return getCompletedFuture();
 +}
 +
++namespace {
++
++// 不缩放、不混合地画满一整块；ColorBuffer 和 AHB 都是第 0 行在最上面，不用翻
++ComposeLayer wholeLayer(int w, int h) {
++    ComposeLayer l = {};
++    l.composeMode = HWC2_COMPOSITION_DEVICE;
++    l.blendMode = HWC2_BLEND_MODE_NONE;
++    l.alpha = 1.0f;
++    l.transform = HWC_TRANSFORM_NONE;
++    l.displayFrame = {0, 0, w, h};
++    l.crop = {0.0f, 0.0f, (float)w, (float)h};
++    return l;
++}
++
++}  // namespace
++
++bool DisplayGl::postDirect(const Post& post) {
++    if (!mDirect || mDirect->broken()) return false;
++    if (post.layers.size() != 1 || !post.layers[0].colorBuffer || !post.layers[0].overlayOptions) return false;
++    const PostLayer& from = post.layers[0];
++    const int w = from.colorBuffer->getWidth(), h = from.colorBuffer->getHeight();
++    const GLuint tex = mDirect->begin(w, h);
++    if (!tex) return noteDirectBroken(), false;
++    if (!s_gles2.glIsFramebuffer(mDirectFbo)) s_gles2.glGenFramebuffers(1, &mDirectFbo);  // 窗口换了 context 也换了
++    s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, mDirectFbo);
++    s_gles2.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0_OES, GL_TEXTURE_2D, tex, 0);
++    s_gles2.glViewport(0, 0, w, h);
++    Post whole;
++    whole.frameWidth = w;
++    whole.frameHeight = h;
++    whole.colorTransform = from.colorTransform;
++    whole.layers.push_back(PostLayer{.colorBuffer = from.colorBuffer, .layerOptions = wholeLayer(w, h)});
++    drawLayers(whole);
++    s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    s_gles2.glViewport(0, 0, mViewportWidth, mViewportHeight);
++    const auto start = std::chrono::steady_clock::now();
++    if (!mDirect->present()) return noteDirectBroken(), false;
++    noteHandedOver(start);
++    return true;
++}
++
++void DisplayGl::noteHandedOver(std::chrono::steady_clock::time_point start) {
++    const uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                            std::chrono::steady_clock::now() - start)
++                            .count();
++    ahbStats().swaps++;
++    ahbStats().swapNs += ns;
++    if (ns > ahbStats().swapMaxNs) ahbStats().swapMaxNs = ns;
++    if (g_vmgfx_posted) g_vmgfx_posted();
++}
++
++void DisplayGl::noteDirectBroken() {
++    GFXSTREAM_WARNING("直接送手机的合成器：出错（%s），退回画窗口，直到窗口重新接上", mDirect->why());
++}
++
++void DisplayGl::armDirect(IColorBuffer* target) {
++    DirectTarget& t = directTarget();
++    // 录屏、截图要从 ColorBuffer 再画一份，那时先合成到它里面，再走 postDirect
++    const bool can = target && mDirect && !mDirect->broken() && !mRecordSurface && !mAlsoWindow && getBoundSurface();
++    t.present = can ? mDirect.get() : nullptr;
++    t.handle = can ? target->getHndl() : 0;
++    t.drawn = false;
++}
++
++bool DisplayGl::finishDirect(IColorBuffer* target) {
++    DirectTarget& t = directTarget();
++    if (!t.present) return false;
++    t.present = nullptr;
++    if (!t.drawn) {
++        if (mDirect->broken()) noteDirectBroken();
++        return false;
++    }
++    t.stale = target->getHndl();
++    const auto start = std::chrono::steady_clock::now();
++    if (!mDirect->present()) return noteDirectBroken(), false;
++    noteHandedOver(start);
++    return true;
++}
++
++void DisplayGl::restoreStale(IColorBuffer* cb) {
++    const GLuint from = mDirect ? mDirect->last() : 0;
++    ColorBufferGl* to = cb->getColorBufferGl();
++    directTarget().stale = 0;
++    if (!from || !to) return;
++    const int w = to->getWidth(), h = to->getHeight();
++    GLint viewport[4];
++    GLuint fbo = 0;
++    s_gles2.glGetIntegerv(GL_VIEWPORT, viewport);
++    s_gles2.glGenFramebuffers(1, &fbo);
++    s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++    s_gles2.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0_OES, GL_TEXTURE_2D, to->getTexture(), 0);
++    s_gles2.glViewport(0, 0, w, h);
++    mTextureDraw->prepareForDrawLayer();
++    mTextureDraw->drawLayer(wholeLayer(w, h), w, h, w, h, from, std::nullopt);
++    mTextureDraw->cleanupForDrawLayer();
++    s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    s_gles2.glDeleteFramebuffers(1, &fbo);
++    s_gles2.glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
++    s_gles2.glFlush();
++    to->setSync();
++}
++
 +void DisplayGl::drawLayers(const Post& post) {
      bool hasDrawLayer = false;
 +    bool waitForGpu = false;
@@ -1764,7 +2593,7 @@ index fe04628..09de1fc 100644
  
          if (layer.layerOptions) {
              if (!hasDrawLayer) {
-@@ -73,10 +109,14 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
+@@ -73,10 +215,14 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
      if (hasDrawLayer) {
          mTextureDraw->cleanupForDrawLayer();
      }
@@ -1783,24 +2612,57 @@ index fe04628..09de1fc 100644
  
  void DisplayGl::viewport(int width, int height) {
 diff --git a/host/gl/display_gl.h b/host/gl/display_gl.h
-index c0afd1f..66bd9e0 100644
+index c0afd1f..e5eda36 100644
 --- a/host/gl/display_gl.h
 +++ b/host/gl/display_gl.h
-@@ -73,6 +73,9 @@ class DisplayGl : public Display {
+@@ -20,11 +20,13 @@
+ #include <GLES2/gl2ext.h>
+ 
+ #include <atomic>
++#include <chrono>
+ #include <future>
+ 
+ #include "gfxstream/host/color_buffer_interface.h"
+ #include "gfxstream/host/display.h"
+ #include "gfxstream/host/hwc2.h"
++#include "direct_present.h"
+ #include "texture_draw.h"
+ 
+ namespace gfxstream {
+@@ -73,6 +75,22 @@ class DisplayGl : public Display {
      void exit();
  
      void setupContext();
 +
 +    // vmgfx: second output (screen recording), only touched while the PostWorker is blocked.
 +    void setRecordSurface(std::unique_ptr<DisplaySurface> surface, int width, int height);
++
++    // vmgfx：画面直接送手机的合成器（direct_present.h）。setDirect 要在送显线程停着、有当前 context 时调
++    void setDirect(std::unique_ptr<DirectPresent> direct) { mDirect = std::move(direct); }
++    bool hasDirect() const { return mDirect != nullptr; }
++    // 下面几个在送显线程上：合成 target 以前 arm，合成以后 finish：真 = 已经直接送出去了，不用再 post
++    void armDirect(IColorBuffer* target);
++    bool finishDirect(IColorBuffer* target);
++    // 只在直接送显的缓冲里有的画面，画回它自己的 ColorBuffer。cb 是 staleBuffer()
++    static uint32_t staleBuffer() { return directTarget().stale; }
++    void restoreStale(IColorBuffer* cb);
++    // 下一次 post 也往窗口上画一份（盖在图层底下，截图从窗口取）
++    void alsoWindowOnce() { mAlsoWindow = true; }
++
    protected:
      void bindToSurfaceImpl(DisplaySurface* surface) override {}
      void surfaceUpdated(DisplaySurface* surface) override {}
-@@ -81,6 +84,10 @@ class DisplayGl : public Display {
+@@ -81,6 +99,16 @@ class DisplayGl : public Display {
    private:
      int mViewportWidth = 0;
      int mViewportHeight = 0;
 +    void drawLayers(const Post& post);
++    bool postDirect(const Post& post);
++    void noteDirectBroken();
++    void noteHandedOver(std::chrono::steady_clock::time_point start);  // 从 start 起交给手机的这一帧，记进统计
++    std::unique_ptr<DirectPresent> mDirect;
++    bool mAlsoWindow = false;
++    GLuint mDirectFbo = 0;
 +    std::unique_ptr<DisplaySurface> mRecordSurface;
 +    int mRecordWidth = 0;
 +    int mRecordHeight = 0;
@@ -2093,7 +2955,7 @@ index 6985c40..26b371a 100644
  			if (useChecksum) {
  				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
 diff --git a/host/render_control.cpp b/host/render_control.cpp
-index aca4512..78a74ea 100644
+index aca4512..02af445 100644
 --- a/host/render_control.cpp
 +++ b/host/render_control.cpp
 @@ -35,6 +35,7 @@
@@ -2134,7 +2996,24 @@ index aca4512..78a74ea 100644
  
      GRSYNC_DPRINT("unlock gralloc cb lock");
      sGrallocSync()->unlockColorBufferPrepare();
-@@ -1625,9 +1636,8 @@ static int rcReadColorBufferDMA(uint32_t colorBuffer,
+@@ -1148,8 +1159,14 @@ static void rcCreateSyncKHR(EGLenum type,
+ 
+     RenderThreadInfo* tInfo = RenderThreadInfo::get();
+     if (fb->hasEmulationGl() && tInfo && outSync && shouldEnableVsyncGatedSyncFences(fb->getFeatures())) {
+-        auto fenceSync = reinterpret_cast<EmulatedEglFenceSync*>(outSync);
+-        fenceSync->setIsCompositionFence(tInfo->m_isCompositionThread);
++        // vmgfx：原来把 outSync 自己当成对象，往回话的缓冲外面写了一个字节，标记也从来没设上。
++        // 设上以后栅栏要等渲染器自己的 vsync 定时器，它没和手机屏幕对齐，白等最多一帧：VMGFX_FENCE_VSYNC=1 才设。
++        static const bool gate = [] {
++            const char* v = getenv("VMGFX_FENCE_VSYNC");
++            return v && !strcmp(v, "1");
++        }();
++        auto fenceSync = EmulatedEglFenceSync::getFromHandle(*outSync);
++        if (gate && fenceSync) fenceSync->setIsCompositionFence(tInfo->m_isCompositionThread);
+     }
+ }
+ 
+@@ -1625,9 +1642,8 @@ static int rcReadColorBufferDMA(uint32_t colorBuffer,
          return -1;
      }
  

@@ -20,6 +20,9 @@ final class VmGfx {
 
   private static native int inputNative(int[] events, int count);
 
+  // 「和真机对比」（v161）。同样可能没有
+  private static native long inputProbeNative(int[] events, int count, int quietMs, int timeoutMs);
+
   private static native String statsNative();
 
   // 下面两个是后加的：libvmgfx.so 可能比界面旧（只重编了 App），没有它们时抛 UnsatisfiedLinkError，当作不支持
@@ -50,6 +53,11 @@ final class VmGfx {
 
   // 虚拟机那边收到多少画面缓冲的更新（v150）。同样可能没有
   private static native String nativeCamStats();
+
+  // 跟着手机的 vsync、直接送显时截图（v161）。同样可能没有
+  private static native int nativeVsync(long deadline, long period);
+
+  private static native int nativePaintWindow();
 
   // 虚拟基带（v161）。同样可能没有
   private static native int nativeSetModem(String imei);
@@ -103,7 +111,14 @@ final class VmGfx {
     return (caps() & CAP_DEVICES) != 0;
   }
 
-  private static final int CAP_RECORD = 1, CAP_ROTATE = 2, CAP_MODES = 4, CAP_DEVICES = 8, CAP_CAMERA = 16, CAP_MODEM = 32;
+  private static final int CAP_RECORD = 1, CAP_ROTATE = 2, CAP_MODES = 4, CAP_DEVICES = 8, CAP_CAMERA = 16, CAP_MODEM = 32,
+      CAP_VSYNC = 64, CAP_AGES = 128;
+
+  static final String DIRECT_PREF = "directPresent", ONE_GO_PREF = "oneGo";
+  /** 直接送手机的合成器（默认关）、合成和送显一次做完（默认开）。渲染器库装进来的时候读一次，之后整个进程都不变 */
+  static volatile boolean direct, oneGo = true;
+  /** 画面接上、断开、换尺寸（可能在界面线程，拿着锁：不能等） */
+  static volatile Runnable onSurface;
 
   private static Thread thread;
   private static String error;
@@ -130,6 +145,8 @@ final class VmGfx {
   static volatile String testModem;
   /** 单测看：现在写哪份日志 */
   static volatile File testLog;
+  /** 单测看：送进虚拟机的每一批事件；null = 不记 */
+  static volatile java.util.List<int[]> testInput;
 
   static synchronized void setForTest(Integer listen, String features) {
     fake = listen;
@@ -137,6 +154,7 @@ final class VmGfx {
     testModes = null;
     testVsync = 0;
     testLog = null;
+    testInput = null;
   }
 
   private VmGfx() {}
@@ -209,6 +227,11 @@ final class VmGfx {
   private static boolean load() {
     if (loaded) return true;
     try {
+      android.system.Os.setenv("VMGFX_DIRECT", direct ? "1" : "0", true);
+      android.system.Os.setenv("VMGFX_ONE_GO", oneGo ? "1" : "0", true);
+    } catch (Exception ignored) {  // 设不上就是默认的
+    }
+    try {
       System.loadLibrary("vmgfx");
       loaded = true;
       if (surface != null) setSurfaceNative(surface, surfaceWidth, surfaceHeight);
@@ -273,6 +296,8 @@ final class VmGfx {
     surfaceWidth = width;
     surfaceHeight = height;
     if (loaded) setSurfaceNative(s, width, height);
+    Runnable r = onSurface;
+    if (r != null) r.run();
   }
 
   /** 画面窗口现在接着没有（详情页的 SurfaceView 在屏幕上）；测流畅度要它为真，不然渲染器没有地方送帧 */
@@ -304,7 +329,7 @@ final class VmGfx {
   }
 
   private static int caps() {
-    if (fake != null) return CAP_MODES | CAP_DEVICES | CAP_CAMERA | CAP_MODEM;
+    if (fake != null) return CAP_MODES | CAP_DEVICES | CAP_CAMERA | CAP_MODEM | CAP_VSYNC | CAP_AGES;
     if (!loaded) return 0;
     try {
       return capsNative();
@@ -321,6 +346,34 @@ final class VmGfx {
   /** 渲染器能给虚拟机好几种刷新率 */
   static boolean canModes() {
     return (caps() & CAP_MODES) != 0;
+  }
+
+  /** 渲染器会把手机的 vsync 告诉虚拟机 */
+  static boolean canVsync() {
+    return (caps() & CAP_VSYNC) != 0;
+  }
+
+  /** 渲染器认得触摸的时刻（{@link VmScreen} 的 EV_AGE） */
+  static boolean canAges() {
+    return (caps() & CAP_AGES) != 0;
+  }
+
+  /** 手机的节奏：赶上某次刷新最晚要交帧的时刻、周期，CLOCK_MONOTONIC 纳秒 */
+  static void phoneVsync(long deadline, long period) {
+    if (fake != null || !canVsync()) return;
+    try {
+      nativeVsync(deadline, period);
+    } catch (UnsatisfiedLinkError ignored) {
+    }
+  }
+
+  /** 截图以前叫：直接送显时画面不经过 SurfaceView 自己的缓冲，截到的会是旧的，让渲染器往那里也画一次。返回时已经画好 */
+  static void paintWindow() {
+    if (fake != null || !loaded || !direct) return;
+    try {
+      nativePaintWindow();
+    } catch (UnsatisfiedLinkError ignored) {
+    }
   }
 
   /**
@@ -370,7 +423,33 @@ final class VmGfx {
 
   /** 往虚拟机触摸屏送 count 个 evdev 事件（每个 3 个 int：type, code, value）。没连上时返回 false。 */
   static boolean input(int[] events, int count) {
+    java.util.List<int[]> seen = testInput;
+    if (seen != null) return seen.add(java.util.Arrays.copyOf(events, count * 3));
     return loaded && count > 0 && inputNative(events, count) == 0;
+  }
+
+  static final long PROBE_OLD_LIB = -10;
+
+  interface Probe {
+    long go(int[] events, int count);
+  }
+
+  /** 单测里装作渲染器答的；null = 用真的 */
+  static volatile Probe testProbe;
+
+  /**
+   * 送一次触摸，等虚拟机的下一帧合成好、交给手机，返回隔了多少纳秒。负数是没量成：-1 画面还在动，-2 没连上，-3 没有新画面，{@link #PROBE_OLD_LIB} 库太旧。
+   * 最多等 timeoutMs，别在界面线程调。
+   */
+  static long inputProbe(int[] events, int count, int quietMs, int timeoutMs) {
+    Probe t = testProbe;
+    if (t != null) return t.go(events, count);
+    if (!loaded) return -2;
+    try {
+      return inputProbeNative(events, count, quietMs, timeoutMs);
+    } catch (UnsatisfiedLinkError e) {
+      return PROBE_OLD_LIB;
+    }
   }
 
   /** 渲染器统计（opengles 收发量、往返时间），取一次清零一次。 */

@@ -51,6 +51,8 @@ final class PerfCompare {
     {"frame_sigma", "帧间隔 σ", "ratio"},
     {"file_write_fsync", "写文件+落盘", "MB/s"},
     {"file_read_cached", "读文件（缓存）", "MB/s"},
+    {"cpu_loop", "纯计算", "ns"},
+    {"memcpy", "内存拷贝", "MB/s"},
   };
 
   private PerfCompare() {}

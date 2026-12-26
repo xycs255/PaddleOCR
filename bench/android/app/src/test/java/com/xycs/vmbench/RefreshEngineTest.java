@@ -61,13 +61,18 @@ public class RefreshEngineTest {
   private String boot() throws Exception {
     new File(lib, "boots").delete();
     e.start(c);
+    settle();
+    return new String(Files.readAllBytes(new File(lib, "boots").toPath()), StandardCharsets.UTF_8);
+  }
+
+  /** 等它停下来，收尾的也做完 */
+  private void settle() throws Exception {
     int quiet = 0;
     for (int i = 0; i < 3000 && quiet < 40; i++) {
       Thread.sleep(10);
       shadowOf(Looper.getMainLooper()).idle();
       quiet = e.job != null || e.busy || e.running() ? 0 : quiet + 1;
     }
-    return new String(Files.readAllBytes(new File(lib, "boots").toPath()), StandardCharsets.UTF_8);
   }
 
   private static boolean has(String cmd, String a) {
@@ -133,5 +138,32 @@ public class RefreshEngineTest {
     Files.write(f.toPath(), s.replace("\"refresh\": 90", "\"refresh\": 7").getBytes(StandardCharsets.UTF_8));
     assertEquals("乱写的当自动", 0, VmConfig.load(c.dir).refresh);
     assertEquals(90, e.refreshView(c).want);
+  }
+
+  @Test public void thePhonesVsync() throws Exception {
+    kernel("echo 'goldfish_pipe: input takes ages'; echo 'vinit: vsync patch ok'; echo sys.boot_completed=1; sleep 2");
+    assertFalse("默认关", boot().contains("vm.vsync"));
+    store.prefs().edit().putBoolean(PhoneVsync.PREF, true).commit();
+    new File(lib, "boots").delete();
+    e.start(c);
+    boolean on = false, ages = false;
+    for (int i = 0; i < 2000 && !(on && ages); i++) {
+      Thread.sleep(10);
+      shadowOf(Looper.getMainLooper()).idle();
+      on |= e.phoneVsync.on();
+      ages |= VmScreen.kernelTakesAges;
+    }
+    assertTrue("开始报", on);
+    assertTrue("内核认得触摸的时刻", ages);
+    settle();
+    for (int i = 0; i < 1000 && e.phoneVsync.on(); i++) Thread.sleep(10);  // 收尾在后台线程里，机器忙的时候会晚一点
+    assertFalse("关机就停", e.phoneVsync.on());
+    assertFalse("下一台的内核可能不认", VmScreen.kernelTakesAges);
+    String b = new String(Files.readAllBytes(new File(lib, "boots").toPath()), StandardCharsets.UTF_8);
+    assertTrue(b, has(b, "vm.vsync=1"));
+    // 自己写了的不动
+    store.prefs().edit().putString("extraArgs", "vm.vsync=0").commit();
+    b = boot();
+    assertTrue(b, has(b, "vm.vsync=0") && !b.contains("vm.vsync=1"));
   }
 }

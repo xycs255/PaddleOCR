@@ -66,19 +66,23 @@
 
 #include "camframe.h"
 #include "modem_at.h"
+#include "tap_probe.h"
 #include "vmgfx.h"
+#include "vsyncpace.h"
 
 namespace gfxstream {
 namespace host {
 bool vmgfxSetRecordWindow(void* window, int width, int height);  // gfxstream-android.patch 加在 frame_buffer.cpp 里
 bool vmgfxSetDisplayModes(int w, int h, const int* fps, int count);     // 同上
 uint32_t vmgfxNewestHandle();                                           // 同上
+bool vmgfxSetDirectWindow(void* window, int w, int h, const char** why);  // 同上
+bool vmgfxAlsoWindowOnce();                                             // 同上
 }
 }  // namespace gfxstream
 
 namespace {
 
-enum : uint32_t { kOpen = 1, kData = 2, kClose = 3, kSyncWait = 4, kSyncInc = 5, kVsock = 6, kInput = 7, kBlock = 8, kFetch = 9 };
+enum : uint32_t { kOpen = 1, kData = 2, kClose = 3, kSyncWait = 4, kSyncInc = 5, kVsock = 6, kInput = 7, kBlock = 8, kFetch = 9, kVsync = 10 };
 
 // 和内核 goldfish_pipe.h 里的 struct gfsync_wait / gfsync_inc 一致
 struct SyncWait {
@@ -93,6 +97,13 @@ struct FetchReq {
     uint64_t offset;
     uint32_t len, pad;
 };
+// 同上，struct gfpipe_vsync：手机的一次 vsync（CLOCK_MONOTONIC 纳秒）和周期
+struct VsyncMsg {
+    int64_t when;
+    uint32_t period, pad;
+};
+// 同上，GFINPUT_AGE：触摸一帧最前面的事件，说这一帧是多少微秒以前的
+constexpr uint16_t kInputAge = 0xfffe;
 constexpr uint32_t kMaxPayload = 1 << 20;
 
 // 日志另外写一份文件（App 把它附在虚拟机日志后面，用户分享日志时能看到）
@@ -267,6 +278,7 @@ struct ArrStat {
     std::atomic<uint64_t> hist[kArrBuckets]{};
 };
 ArrStat gArr[kArrN];
+TapProbe gTap;  // 触摸到画面（tap_probe.h）
 // 第一帧到了以后 3 秒，把本进程各线程的 nice 记一份日志（serve 开头重新置位，每次虚拟机连上记一次）
 std::atomic<bool> gThreadDumpArmed{false};
 
@@ -331,6 +343,7 @@ void spawnDumpThreads(const char* label, int delaySec) {
 // 注意：这是主机收到数据的时刻，不是客户机发出的时刻。客户机把几次合成攒在一次写里时，它们共用一个时刻，
 // 会在 <9ms 档里多出一堆 0 间隔；<9ms 档很多、同时 ≥28ms 档也很多，是客户机攒批，不是 120Hz 出帧。
 void noteArrival(int idx, uint64_t now) {
+    if (idx != 3) gTap.arrive(now);  // 只合成不送显的那种不算
     ArrStat& a = gArr[idx];
     a.count.fetch_add(1, std::memory_order_relaxed);
     uint64_t prev = a.last.exchange(now, std::memory_order_relaxed);
@@ -352,25 +365,74 @@ void noteArrival(int idx, uint64_t now) {
     }
 }
 
+// 有显示窗口的：手机，和云端的 test/present_gl_test.cpp（那里 window 是 X 的窗口号，不用管引用）
+#if defined(__ANDROID__) && !defined(VMGFX_WINDOW)
+#define VMGFX_WINDOW 1
+#endif
+#ifdef VMGFX_WINDOW
+void windowRef(void* window, bool get) {
+#ifdef __ANDROID__
+    if (get) ANativeWindow_acquire(static_cast<ANativeWindow*>(window));
+    else ANativeWindow_release(static_cast<ANativeWindow*>(window));
+#else
+    (void)window, (void)get;
+#endif
+}
+#endif
+
+// 跟着手机的 vsync：App 报的期限、交帧的时刻都进 gPace
+std::mutex gPaceLock;
+vmgfx::VsyncPace& pace() {
+    static vmgfx::VsyncPace p([] {
+        const char* v = getenv("VMGFX_VSYNC_MARGIN_US");
+        const int us = v ? atoi(v) : 0;
+        return us >= 500 && us <= 8000 ? us * 1000ll : 3000000ll;
+    }());
+    return p;
+}
+void framePosted() {
+    std::lock_guard<std::mutex> lock(gPaceLock);
+    pace().posted((int64_t)nowNs());
+}
+
 // 显示窗口（App 的 SurfaceView）：渲染器可能还没初始化，先记下来，初始化完再接上。
 // 渲染器在 PostWorker 线程里把客户机 post 的帧直接画到这个窗口的 EGL surface 上（不读回 CPU）。
 std::mutex gWinLock;
 void* gWin = nullptr;  // ANativeWindow*（已 acquire）
 int gWinW = 0, gWinH = 0;
 
+// 画面直接送手机的合成器（gl/direct_present.h）：VMGFX_DIRECT=1 才开。每次窗口变了都先放开旧的
+void applyDirectLocked(bool on) {
+    static const bool want = [] {
+        const char* v = getenv("VMGFX_DIRECT");
+        return v && !strcmp(v, "1");
+    }();
+    if (!want) return;
+    const char* why = "";
+    if (!on) {
+        gfxstream::host::vmgfxSetDirectWindow(nullptr, 0, 0, &why);
+    } else if (gfxstream::host::vmgfxSetDirectWindow(gWin, gWinW, gWinH, &why)) {
+        logf("直接送手机的合成器：已接上");
+    } else {
+        logf("直接送手机的合成器：用不了（%s），照原来的送", why);
+    }
+}
+
 void applyWindowLocked() {
     if (!g || !g->renderer) return;
-#ifdef __ANDROID__
+#ifdef VMGFX_WINDOW
+    applyDirectLocked(false);
     if (gWin) {
         // fbw/fbh 不是客户机画面尺寸，而是画面在窗口里显示的大小（PostWorker 的 GL 视口），
         // 客户机的帧会拉伸到这个大小。SurfaceView 已经按客户机宽高比摆好，直接铺满整个窗口
         // 窗口横竖和客户机面板不一样 = 客户机转到了 ROTATION_90（面板上的内容顺时针转了 90°），这里转回来。
         // 270 对应 texture_draw 顶点表的「窗口左上角取面板右上角」；触摸的反向换算在 GuestGeometry.panelTouch，两边要一起改
         float rot = (gWinW > gWinH) != (g->fbWidth > g->fbHeight) ? 270.0f : 0.0f;
-        bool ok = g->renderer->showOpenGLSubwindow(static_cast<ANativeWindow*>(gWin), 0, 0, gWinW, gWinH,
+        bool ok = g->renderer->showOpenGLSubwindow((FBNativeWindowType)(uintptr_t)gWin, 0, 0, gWinW, gWinH,
                                                    gWinW, gWinH, 1.0f, rot, true, false);
         logf("显示窗口 %dx%d（客户机画面 %dx%d 拉伸铺满，转 %d 度）：%s%s", gWinW, gWinH, g->fbWidth, g->fbHeight,
              (int)rot, ok ? "已接上" : "失败", sinceConnect().c_str());
+        if (ok) applyDirectLocked(true);
         if (ok) g->renderer->repaintOpenGLDisplay();
     } else {
         g->renderer->destroyOpenGLSubwindow();
@@ -1375,6 +1437,10 @@ void serve(int fd) {
         gConnGen++;
     }
     applyModes();
+    {
+        std::lock_guard<std::mutex> lock(gPaceLock);
+        pace().restart();
+    }
     g->renderer->setVsyncHz(60);  // 虚拟机开机总是从 0 号模式（60 Hz）开始
     std::map<uint32_t, PendingPipe> pipes;
     Vsock vsock(&conn);
@@ -1511,7 +1577,11 @@ bool initRenderer(int width, int height) {
         logf("AhbColorBuffer 不能和 Vulkan 特性一起开，已关掉 AhbColorBuffer");
         GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, AhbColorBuffer, false);
     }
+#if defined(VMGFX_WINDOW) && !defined(__ANDROID__)
+    setenv("ANDROID_EMU_HEADLESS", "0", 0);
+#else
     setenv("ANDROID_EMU_HEADLESS", "1", 0);
+#endif
     setenv("ANDROID_EGL_ON_EGL", "1", 0);
 
     g->lib = gfxstream::initLibrary();
@@ -1523,7 +1593,11 @@ bool initRenderer(int width, int height) {
     g->lib->setDmaOps({dmaGet, dmaDone});
     g->lib->setGrallocImplementation(GOLDFISH_GRALLOC);  // 不说的话 YV12 的步长按 32 对齐，客户机是 16
     gfxstream::host::g_vmgfx_dma_fits = dmaFits;
-#ifdef __ANDROID__
+    gfxstream::host::g_vmgfx_posted = [] {
+        gTap.posted(nowNs());
+        framePosted();
+    };
+#ifdef VMGFX_WINDOW
     const bool useSubWindow = true;  // 画到 App 的 SurfaceView 上
 #else
     const bool useSubWindow = false;  // 云端测试（Mesa 无窗口）
@@ -1620,24 +1694,84 @@ extern "C" int vmgfx_run(const char* addr, int width, int height) {
 
 extern "C" int vmgfx_input(const void* events, int count) {
     if (count <= 0 || count > 512) return -1;
+    struct Event {
+        uint16_t type, code;
+        int32_t value;
+    } ev[512];
+    memcpy(ev, events, (size_t)count * 8);
     std::lock_guard<std::mutex> lock(gConnLock);
     if (!gConn) return -1;  // 虚拟机还没连上
-    return gConn->send(0, kInput, events, (size_t)count * 8) ? 0 : -1;
+    // 时刻换成「多久以前」要在送出去的前一刻做：前面等锁、排队的时间也算进去
+    const uint32_t now = (uint32_t)(nowNs() / 1000);
+    for (int i = 0; i < count; i++) {
+        if (ev[i].type != kInputAge) continue;
+        const int32_t age = (int32_t)(now - (uint32_t)ev[i].value);
+        ev[i].value = age < 0 || age > 100000 ? 0 : age;  // 说不通的当刚发生（内核也这样）
+    }
+    return gConn->send(0, kInput, ev, (size_t)count * 8) ? 0 : -1;
+}
+
+extern "C" int vmgfx_vsync(long long deadline, long long period) {
+    VsyncMsg m{};
+    long long phase, margin;
+    static int told = 0;
+    {
+        std::lock_guard<std::mutex> lock(gPaceLock);
+        m.when = pace().tick(deadline, period);
+        phase = pace().phase();
+        margin = pace().margin();
+    }
+    if (!m.when) return -1;
+    m.period = (uint32_t)period;
+    {
+        std::lock_guard<std::mutex> lock(gConnLock);
+        if (!gConn || !gConn->send(0, kVsync, &m, sizeof(m))) return -1;
+    }
+    if (margin >= 0 && (told++ < 8 || told % 60 == 0))
+        logf("跟着手机的 vsync：周期 %.2f ms，相位 %+.1f ms，最慢一成的帧离期限 %.1f ms", period / 1e6, phase / 1e6, margin / 1e6);
+    return 0;
+}
+
+// 送一次触摸并量到它引起的那一帧交给手机：等到了返回纳秒，画面没静下来返回 -1，没连上 -2，timeoutMs 内没有新画面 -3
+extern "C" long long vmgfx_input_probe(const void* events, int count, int quietMs, int timeoutMs) {
+    if (!gTap.arm(nowNs(), quietMs * 1000000ull)) return -1;
+    if (vmgfx_input(events, count) != 0) {
+        gTap.cancel();
+        return -2;
+    }
+    for (int i = 0; i < timeoutMs; i++) {
+        if (uint64_t r = gTap.take()) return (long long)r;
+        usleep(1000);  // 结果是交出去那一刻记的，这里多睡不影响准头
+    }
+    if (gTap.cancel()) return -3;
+    for (;;)
+        if (uint64_t r = gTap.take()) return (long long)r;
 }
 
 extern "C" void vmgfx_set_window(void* window, int width, int height) {
-#ifdef __ANDROID__
+#ifdef VMGFX_WINDOW
     std::lock_guard<std::mutex> lock(gWinLock);
     if (window == gWin && width == gWinW && height == gWinH) return;
-    if (window) ANativeWindow_acquire(static_cast<ANativeWindow*>(window));
+    if (window) windowRef(window, true);
     void* old = gWin;
     gWin = window;
     gWinW = width;
     gWinH = height;
     applyWindowLocked();  // 先让渲染器放开旧窗口，再释放它
-    if (old) ANativeWindow_release(static_cast<ANativeWindow*>(old));
+    if (old) windowRef(old, false);
 #else
     (void)window, (void)width, (void)height;
+#endif
+}
+
+extern "C" int vmgfx_paint_window(void) {
+#ifdef VMGFX_WINDOW
+    std::lock_guard<std::mutex> lock(gWinLock);
+    if (!g || !g->renderer || !gWin || !gfxstream::host::vmgfxAlsoWindowOnce()) return 0;
+    g->renderer->repaintOpenGLDisplay();
+    return 1;
+#else
+    return 0;
 #endif
 }
 
@@ -1702,7 +1836,7 @@ extern "C" void vmgfx_set_vsync(int hz) {
     if (hz >= 1 && hz <= 1000 && connected()) g->renderer->setVsyncHz(hz);
 }
 
-extern "C" int vmgfx_caps(void) { return 1 | 2 | 4 | 8 | 16 | 32; }
+extern "C" int vmgfx_caps(void) { return 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128; }
 
 extern "C" int vmgfx_set_modem(const char* imei) {
     const bool off = !imei || !*imei, ok = off || ModemAt::imeiOk(imei);

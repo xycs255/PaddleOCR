@@ -32,7 +32,7 @@ target_include_directories(vmgfx PRIVATE ${GFXSTREAM_SRC}/host/gl)
 
 if(VMGFX_MAIN)
   # 云端测试（test/check-gfx.sh）：假的 AHardwareBuffer + 真的渲染器
-  add_library(fake_ahb SHARED EXCLUDE_FROM_ALL test/fake_ahb.cpp)
+  add_library(fake_ahb SHARED EXCLUDE_FROM_ALL test/fake_ahb.cpp test/fake_sc.cpp)
   target_link_libraries(fake_ahb PRIVATE -Wl,--no-as-needed -l:libEGL.so.1 -l:libGLESv2.so.2 dl)
   target_include_directories(fake_ahb PRIVATE ${GFXSTREAM_SRC}/third_party/opengl/include)
   add_executable(ahb_gl_test EXCLUDE_FROM_ALL test/ahb_gl_test.cpp vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp
@@ -42,6 +42,17 @@ if(VMGFX_MAIN)
     $<TARGET_PROPERTY:gfxstream_backend_static,INCLUDE_DIRECTORIES>
     $<TARGET_PROPERTY:gfxstream-gl-server,INCLUDE_DIRECTORIES>)
   target_compile_definitions(ahb_gl_test PRIVATE $<TARGET_PROPERTY:gfxstream_backend_static,COMPILE_DEFINITIONS>)
+  # 直接送手机的合成器：假的 ASurfaceControl，和真的 X 窗口（Xvfb）里老路画出来的比。没有 X 的开发包就没有这个目标
+  find_package(X11)
+  if(X11_FOUND)
+    add_executable(present_gl_test EXCLUDE_FROM_ALL test/present_gl_test.cpp vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp
+                   ${GFXSTREAM_SRC}/host/render_api.cpp)
+    target_link_libraries(present_gl_test PRIVATE gfxstream_backend_static z ${X11_LIBRARIES} dl)
+    target_include_directories(present_gl_test PRIVATE ${GFXSTREAM_SRC}/host/gl ${GFXSTREAM_SRC}/host/renderControl_dec
+      $<TARGET_PROPERTY:gfxstream_backend_static,INCLUDE_DIRECTORIES>
+      $<TARGET_PROPERTY:gfxstream-gl-server,INCLUDE_DIRECTORIES>)
+    target_compile_definitions(present_gl_test PRIVATE VMGFX_WINDOW $<TARGET_PROPERTY:gfxstream_backend_static,COMPILE_DEFINITIONS>)
+  endif()
   # 显示模式表（刷新率）
   add_executable(modes_test EXCLUDE_FROM_ALL test/modes_test.cpp vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp
                  ${GFXSTREAM_SRC}/host/render_api.cpp)

@@ -10,6 +10,9 @@ void vmgfx_stop(void);
 // 把画面显示到这个窗口（安卓上是 ANativeWindow*，函数内部会 acquire；width/height 是窗口像素尺寸）。
 // 传 NULL 断开（返回时渲染器已不再使用旧窗口，SurfaceView 的 surfaceDestroyed 里调用）。
 void vmgfx_set_window(void* window, int width, int height);
+// 直接送手机的合成器时（VMGFX_DIRECT=1）窗口本身没有画面：把现在的画面往窗口上也画一份，返回时已经画好。
+// App 从窗口取像素（PixelCopy）以前调。返回 0 = 不用（窗口里本来就有）
+int vmgfx_paint_window(void);
 // 录屏：把显示窗口上的每一帧再画一份到 window（安卓上是编码器的输入 ANativeWindow*，内部会 acquire）。
 // 窗口形状要和显示窗口一样（横的配横的）。成功返回实际的缓冲尺寸 (宽 << 32) | 高：编码器可能不按要的尺寸来，
 // 调用方要核对；-1 = 渲染器还没起来，-2 = 这个窗口接不上（手机 GPU 不支持）。
@@ -22,7 +25,8 @@ int vmgfx_set_display_modes(int width, int height, const int* fps, int count, in
 // 客户机现在的刷新率。异步合成的栅栏由渲染器的 vsync 线程放行（一开始 60 Hz）：客户机换到 120 Hz 而这里没跟上，
 // 画面还是只有 60 帧。没有虚拟机连着时不管；每台连上时先回到 60。
 void vmgfx_set_vsync(int hz);
-// 这个库有哪些后加的功能：1 = 录屏，2 = 横的显示窗口里把画面转正，4 = 显示模式表，8 = 传感器和定位，16 = 相机，32 = 虚拟基带（老库没有这个函数，调用方当 0）
+// 这个库有哪些后加的功能：1 = 录屏，2 = 横的显示窗口里把画面转正，4 = 显示模式表，8 = 传感器和定位，16 = 相机，32 = 虚拟基带，64 = vmgfx_vsync，
+// 128 = 触摸的时刻（老库没有这个函数，调用方当 0）
 int vmgfx_caps(void);
 // 手机的传感器、定位给虚拟机。虚拟机里的驱动连过来、说话、断开时调 fn（在 vmgfx_run 的线程里，拿着锁：里面不能等别的线程）：
 //   text 在 OPEN / CLOSE 时是服务名（sensors、vmsens、gps、camera、camera:name=…），MSG 时是驱动说的那句话。id 是这条连接，断开后不再用。
@@ -55,8 +59,16 @@ int vmgfx_cam_stats(char* out, int size);
 int vmgfx_set_modem(const char* imei);
 // 往虚拟机的触摸屏（内核 vmgfx-touch 设备）送 count 个输入事件，每个 8 字节：
 // u16 type, u16 code, s32 value（和 struct input_event 后半截一样，小端）。坐标范围 0..32767。
+// type 0xfffe 是「后面这一帧（到 SYN_REPORT 为止）是什么时候的」：value 是 CLOCK_MONOTONIC 微秒的低 32 位，这里换成多久以前。
+// 只有内核日志里说过「input takes ages」才能发，老内核不认识它。
 // 虚拟机没连上时返回 -1。
 int vmgfx_input(const void* events, int count);
+// 送一次触摸，等到客户机的下一帧合成好、交给手机：纳秒；画面没静够 quietMs 是 -1，没连上 -2，timeoutMs 内没有新画面 -3。同时只能有一个在等
+long long vmgfx_input_probe(const void* events, int count, int quietMs, int timeoutMs);
+// 手机屏幕的节奏（docs/refresh-rate.md「跟着手机的 vsync」）：deadline 是赶上某一次刷新最晚要交帧的时刻，period 是周期，都是
+// CLOCK_MONOTONIC 纳秒。画面显示着时每秒左右报一次，刷新率变了马上报；5 秒不报，虚拟机就退回自己的定时器。
+// 虚拟机没连上、周期不合理返回 -1
+int vmgfx_vsync(long long deadline, long long period);
 // 渲染器统计（opengles 收发量、往返时间），写进 out，取一次清零一次。返回写入长度。
 int vmgfx_stats(char* out, int size);
 // 缓冲服务（docs/gpu-turnip.md §3.6）：在 path（unix socket 路径或 "@抽象名"）上等虚拟机内核来要 ColorBuffer 的

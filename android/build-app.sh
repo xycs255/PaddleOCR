@@ -4,6 +4,8 @@
 #   app/src/uml/jniLibs/arm64-v8a/libvmgfx.so        图形渲染器（gfxstream，用手机 GPU，见 gfx/）
 #   app/src/uml/jniLibs/arm64-v8a/libvmnet.so        网络（用户态 NAT，子进程运行，见 net/）
 #   app/src/uml/jniLibs/arm64-v8a/libvmperf.so       测速程序（手机和虚拟机里各跑一遍，见 perf/）
+#   app/src/uml/jniLibs/arm64-v8a/libvmgap.so        「和真机对比」的零件部分（手机和虚拟机里各跑一遍，见 perf/vmgap.c）
+#   app/src/uml/assets/near.apk                      「和真机对比」装进虚拟机的测试 App（见 bench/android/near/）
 #   app/src/uml/jniLibs/arm64-v8a/libcohostm1.so     同址内核 M1 原型（见 cohost/）
 #   app/src/uml/jniLibs/arm64-v8a/libcohostc0.so     同址模式 C0 探路（见 cohost/c0.c、docs/cohost.md）
 #   app/src/uml/jniLibs/arm64-v8a/libvulkan_vm.so    GPU 直通：客户机里用的 Turnip 驱动（见 gpu/turnip/、docs/gpu-turnip.md）
@@ -52,6 +54,10 @@ cp "$HERE/.work/vmnet" "$APP/jniLibs/arm64-v8a/libvmnet.so"
 # 测速程序（M0 基准，见 perf/vmperf.c）：App 在手机上直接跑，也拷进虚拟机跑
 # v120：加了 futex 往返（pthread）、睡眠抖动（log / sqrt），静态链接要显式 -lm；同一份源码手机和虚拟机各跑一遍（App 的「M0 基准」）
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -Wextra -s -o "$APP/jniLibs/arm64-v8a/libvmperf.so" "$HERE/perf/vmperf.c" -lm
+# 和真机差多少（见 perf/vmgap.c）：和测速程序一样两边各跑一遍，另外在手机上当网络测速的对端
+"$NB/aarch64-linux-android30-clang" -static -O2 -Wall -Wextra -s -o "$APP/jniLibs/arm64-v8a/libvmgap.so" "$HERE/perf/vmgap.c"
+# 装进虚拟机的测试 App，和 vmgap 一起用（见 bench/android/near/build.sh）
+"$HERE/../bench/android/near/build.sh" "$APP/assets/near.apk"
 # 同址内核 M1 原型（见 cohost/m1.c）：App「⋮ → 同址内核测试」在手机上直接跑
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -s -o "$APP/jniLibs/arm64-v8a/libcohostm1.so" "$HERE/cohost/m1.c" "$HERE/cohost/m1_entry.S"
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -s -o "$APP/jniLibs/arm64-v8a/libcohostc0.so" "$HERE/cohost/c0.c"

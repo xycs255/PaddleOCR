@@ -32,14 +32,14 @@ internal fun jobFrac(): Float? = if (engine.jobAll > 0) (engine.jobDone.toFloat(
 
 /** 要做什么 + 开始按钮；测着的时候换成进度和取消。why = 现在不能开始的原因，写在按钮下面 */
 @Composable
-internal fun RunCard(title: String, text: String, button: String, why: String?, running: Running?, onRun: () -> Unit) {
+internal fun RunCard(title: String, text: String, button: String, why: String?, running: Running?, onCancel: () -> Unit = { engine.cancelJob() }, onRun: () -> Unit) {
   val p = LocalPal.current
   AppCard(Modifier.padding(top = 4.dp), padding = androidx.compose.foundation.layout.PaddingValues(20.dp)) {
     if (running != null) {
       Txt(running.title, Ty.Section, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
       ProgressBar(running.frac, modifier = Modifier.padding(top = 12.dp), desc = "进度")
       Txt(running.text, Ty.Body, p.grey, Modifier.padding(top = 12.dp))
-      PillButton("取消", { engine.cancelJob() }, Modifier.fillMaxWidth().padding(top = 16.dp), PillKind.Secondary, enabled = running.cancelable)
+      PillButton("取消", onCancel, Modifier.fillMaxWidth().padding(top = 16.dp), PillKind.Secondary, enabled = running.cancelable)
       return@AppCard
     }
     Txt(title, Ty.Section)

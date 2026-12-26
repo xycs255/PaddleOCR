@@ -111,11 +111,12 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     // 只认一次：不拿掉的话，以后从最近任务回来、旋转重建会又开一次机。从最近任务打开时系统给的是旧 intent，也不认
     val old = i != null && i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
     val boot = if (old) null else i?.getStringExtra("boot")
-    val toScreen = !old && i?.getStringExtra(VmService.EXTRA_OPEN) == VmService.OPEN_SCREEN
+    val to = if (old) null else i?.getStringExtra(VmService.EXTRA_OPEN)
     i?.removeExtra("boot")
     i?.removeExtra(VmService.EXTRA_OPEN)
     when {
-      toScreen && engine.running() && engine.current != null -> openScreen(engine.current)
+      to == VmService.OPEN_GAP -> if (AppState.top != Route.Gap) AppState.reset(Route.Developer, Route.Gap)
+      to == VmService.OPEN_SCREEN && engine.running() && engine.current != null -> openScreen(engine.current)
       boot != null -> store.find(boot)?.let { c ->
         AppState.reset(Route.Detail(c.id))
         AppState.autoEnterOnce = null
@@ -138,9 +139,9 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
 
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
-    val open = intent.getStringExtra(VmService.EXTRA_OPEN) != null
+    val open = intent.getStringExtra(VmService.EXTRA_OPEN)
     // 通知是旧的、虚拟机已经关了：留在当前页就好
-    if (intent.getStringExtra("boot") != null || (open && engine.running())) startRoute(intent)
+    if (intent.getStringExtra("boot") != null || open == VmService.OPEN_GAP || (open != null && engine.running())) startRoute(intent)
   }
 
   /** 通知上的「进入画面」：开好了进画面，没开好到详情页看进度 */
@@ -191,7 +192,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
    *  磁盘加密测速、性能探针也是（灭屏以后手机会降速，前后几轮就没得比了）。
    *  窗口重建（改字体大小、语言等）后新窗口没有这个标志，所以 onCreate / onResume 也要调 */
   internal fun applyKeepOn() {
-    val keep = ((engine.running() || engine.retrying()) && engine.store.prefs().getBoolean("keepOn", true)) || engine.gpuBusy || engine.diskCheckBusy || engine.kperf.busy || com.xycs.vmbench.labapp.engine.LabFg.keepScreenOn
+    val keep = ((engine.running() || engine.retrying()) && engine.store.prefs().getBoolean("keepOn", true)) || engine.gpuBusy || engine.diskCheckBusy || engine.kperf.busy || engine.gap.busy || com.xycs.vmbench.labapp.engine.LabFg.keepScreenOn
     if (keep) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
   }

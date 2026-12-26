@@ -1,0 +1,99 @@
+// 客户机的屏幕刷新落在手机两次刷新之间的哪一刻（docs/refresh-rate.md「跟着手机的 vsync」）。只有算术，不碰线程和系统接口。
+//
+// App 每秒告诉渲染器一次：手机的一次 vsync、周期、赶上这次 vsync 最晚什么时候要交帧（期限）。客户机的 vsync 只要和手机同一个节奏
+// 就不会慢慢错开，但还差一个相位：客户机从 vsync 到交帧要多久，随手机、随游戏都不一样，猜不准；猜晚了每帧都差一点赶不上，
+// 比不对齐还差。所以量：每交一帧记一次它离下一个期限还有多久（余量），每秒把相位挪一点，让最慢的那一成帧也留 target 这么多。
+#pragma once
+
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#include <algorithm>
+#include <vector>
+
+namespace vmgfx {
+
+class VsyncPace {
+  public:
+    explicit VsyncPace(int64_t target = 3000000) : mTarget(target) {}
+
+    // 交了一帧
+    void posted(int64_t now) {
+        if (mPeriod && mPosts.size() < 512) mPosts.push_back(now);
+    }
+
+    // 又有虚拟机连上了：上一台量到的相位和它没关系，从头量
+    void restart() {
+        mPeriod = 0;
+        mPosts.clear();
+    }
+
+    // 手机报了一次。返回该告诉客户机的 vsync 时刻；周期不合理返回 0（不要发）
+    int64_t tick(int64_t deadline, int64_t period) {
+        if (period < 2000000 || period > 50000000 || deadline <= 0) {
+            mPeriod = 0;
+            mPosts.clear();
+            return 0;
+        }
+        // 换了刷新率：原来的相位没有意义，从头来
+        if (llabs(period - mPeriod) > mPeriod / 50) {
+            mPhase = 0;
+            mSettled = mFar = 0;
+            mPosts.clear();
+        }
+        mPeriod = period;
+        mDeadline = deadline;
+        adjust();
+        mPosts.clear();
+        return deadline + mPhase;
+    }
+
+    int64_t phase() const { return mPhase; }
+    // 上一次 tick 量到的「最慢那一成帧」的余量；没量到是 -1
+    int64_t margin() const { return mMargin; }
+
+  private:
+    static int64_t wrap(int64_t v, int64_t p) {  // → [-p/2, p/2)
+        v %= p;
+        if (v < 0) v += p;
+        return v >= p / 2 ? v - p : v;
+    }
+
+    void adjust() {
+        mMargin = -1;
+        if (mPosts.size() < 20) return;  // 画面基本没动：没得量，也不用管
+        const double turn = 2 * M_PI / mPeriod;
+        double c = 0, s = 0;
+        for (int64_t t : mPosts) {
+            const double a = wrap(mDeadline - t, mPeriod) * turn;
+            c += cos(a), s += sin(a);
+        }
+        // 余量是绕圈的（刚过期限 = 离下一个还有一整个周期），平均要按角度算。太散了（没有哪一刻明显多）就不动
+        if (hypot(c, s) < 0.3 * mPosts.size()) return;
+        const int64_t mean = llround(atan2(s, c) / turn);
+        std::vector<int64_t> off;
+        for (int64_t t : mPosts) off.push_back(wrap(mDeadline - t - mean, mPeriod));
+        std::nth_element(off.begin(), off.begin() + off.size() / 10, off.end());
+        const int64_t late = mean + off[off.size() / 10];
+        mMargin = ((late % mPeriod) + mPeriod) % mPeriod;
+        // 余量多了就让客户机晚一点（画面更新鲜），少了就早一点；往近的那边挪
+        int64_t step = wrap(late - mTarget, mPeriod);
+        // 停稳以后换了界面、换了游戏，差了一大截：连着三次都在同一边，才再一步到位一次
+        mFar = llabs(step) <= kFar ? 0 : step > 0 ? std::max(mFar, 0) + 1 : std::min(mFar, 0) - 1;
+        if (mSettled < 3) mSettled++;  // 刚开始：一步到位
+        else if (abs(mFar) >= 3) mFar = 0;
+        else step = std::clamp<int64_t>(step, -kStep, kStep);
+        mPhase = wrap(mPhase + step, mPeriod);
+    }
+
+    static constexpr int64_t kStep = 200000;  // 每秒最多挪 0.2 毫秒，客户机感觉不到
+    static constexpr int64_t kFar = 1500000;
+    const int64_t mTarget;
+    int64_t mPeriod = 0, mDeadline = 0, mPhase = 0, mMargin = -1;
+    int mSettled = 0, mFar = 0;  // mFar：连着几次差得远，正负是哪一边
+    std::vector<int64_t> mPosts;
+};
+
+}  // namespace vmgfx

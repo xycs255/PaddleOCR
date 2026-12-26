@@ -34,6 +34,9 @@ static int fake_uname(struct utsname *u) {
 #include <sys/ioctl.h>
 static int fake_ioctl(int fd, unsigned long cmd, void *arg);
 #define ioctl(fd, cmd, arg) fake_ioctl(fd, cmd, arg)
+// 不问真的内核
+static long fake_next_vsync(long last, unsigned long period);
+#define HWC_ASK_KERNEL(last, period) fake_next_vsync(last, period)
 #define main vinit_main
 #include "vinit.c"
 #undef main
@@ -809,7 +812,7 @@ static void test_kcheck(void) {
     unlink(CMDLINE_PATH);
 }
 
-// 改 hwc3（hwc_patch：刷新率六条、GPU 直通的栅栏七条）：假根里放镜像里真的 hwc3 和 hwc3.rc。认不出、缺东西都要原样不动、不留挂载点；
+// 改 hwc3（hwc_patch：刷新率六条、GPU 直通的栅栏七条、跟着手机的 vsync 六条）：假根里放镜像里真的 hwc3 和 hwc3.rc。认不出、缺东西都要原样不动、不留挂载点；
 // 打上以后只差要的那几条指令，权限、属主不变，能执行。反汇编由 vintf-test.sh 接着查
 static char *slurp_bin(const char *path, size_t *n) {
     FILE *f = fopen(path, "rb");
@@ -834,6 +837,15 @@ static void put_bin(const char *path, const void *d, size_t n) {
     FILE *f = fopen(path, "wb");
     if (!f || fwrite(d, 1, n, f) != n) { perror(path); exit(2); }
     fclose(f);
+}
+
+// 假的内核：1 = 会算下一次 vsync，0 = 老内核（不认识这个 prctl），2 = 答了个过去的时刻
+static int fake_vsync;
+static unsigned long fake_vsync_period;
+static long fake_next_vsync(long last, unsigned long period) {
+    fake_vsync_period = period;
+    if (!fake_vsync) { errno = EINVAL; return -1; }
+    return fake_vsync == 2 ? last : last + (long)period;
 }
 
 static char hwc_out[600];
@@ -879,8 +891,17 @@ static void test_hwc(const char *outdir) {
         CHECK(fps_mounts() == 0 && access(NEWROOT "/debug_ramdisk/fps", F_OK) < 0, "%s：留下了东西", what); } while (0)
     unlink(CMDLINE_PATH);
     CHECK(hwc_go(0) == 0, "没有参数"); SAME("没有参数");
-    static const char *const OFF[] = {"vm.fps.modes=0", "vm.fps.modes", "vm.fps.modes=", "vm.fps.modes=11", "xvm.fps.modes=1"};
-    for (size_t i = 0; i < sizeof OFF / sizeof OFF[0]; i++) { CMD(OFF[i]); CHECK(hwc_go(0) == 0, "%s", OFF[i]); SAME(OFF[i]); }
+    static const char *const OFF[] = {"vm.fps.modes=0", "vm.fps.modes", "vm.fps.modes=", "vm.fps.modes=11", "xvm.fps.modes=1",
+                                      "vm.vsync=0", "vm.vsync", "vm.vsync=", "vm.vsync=11", "xvm.vsync=1"};
+    fake_vsync = 1;
+    for (size_t i = 0; i < sizeof OFF / sizeof OFF[0]; i++) { CMD(OFF[i]); CHECK(hwc_go(0) == 0 && !hwc_out[0], "%s：%s", OFF[i], hwc_out); SAME(OFF[i]); }
+    // 要跟着手机的 vsync，可是内核不会：说一声，不改；别的照改（下面「真的打」里查）
+    CMD("vm.vsync=1");
+    for (fake_vsync = 0; fake_vsync <= 2; fake_vsync += 2) {
+        CHECK(hwc_go(0) == 0 && !strcmp(hwc_out, "vinit: vsync patch skipped (kernel)\n") && fake_vsync_period == 16666667, "%s", hwc_out);
+        SAME("老内核");
+    }
+    fake_vsync = 1;
     CMD("a=1 vm.fps.modes=1 b=2\n");
 
     // 不认识的文件：多一个字节、少一个字节、改一个字节、空文件、没有
@@ -898,6 +919,9 @@ static void test_hwc(const char *outdir) {
         free(b);
         CHECK(count(hwc_out, "vinit: fps patch skipped (") == 1 && !strstr(hwc_out, "fence"), "%s", hwc_out);
         CHECK(hwc_go(1) == 0 && count(hwc_out, "vinit: fps patch skipped (") == 1 && count(hwc_out, "vinit: hwc3 fence patch skipped (") == 1, "%s", hwc_out);
+        CMD("vm.vsync=1");
+        CHECK(hwc_go(0) == 0 && count(hwc_out, "patch skipped (") == 1 && count(hwc_out, "vinit: vsync patch skipped (") == 1, "%s", hwc_out);
+        CMD("a=1 vm.fps.modes=1 b=2\n");
     }
     free(bad);
     unlink(BIN);
@@ -918,21 +942,24 @@ static void test_hwc(const char *outdir) {
     CHECK(hwc_go(0) == 0, "没有 debug_ramdisk"); SAME("没有 debug_ramdisk");
     CHECK(rename(NEWROOT "/debug_ramdisk.away", NEWROOT "/debug_ramdisk") == 0, "rename");
 
-    // 真的打，三种组合：只要刷新率、只要栅栏、都要。debug_ramdisk 照开机时的样子挂 noexec 的 tmpfs，完了要卸得掉（第二阶段 init 会卸）
-    for (int set = 1; set <= 3; set++) {
-        int fps = set & 1, gpu = set >> 1;
-        if (fps) CMD("a=1 vm.fps.modes=1 b=2\n");
+    // 真的打，七种组合，再加一种「都要，可是内核不会算 vsync」。debug_ramdisk 照开机时的样子挂 noexec 的 tmpfs，完了要卸得掉（第二阶段 init 会卸）
+    for (int set = 1; set <= 8; set++) {
+        int fps = set & 1 || set == 8, gpu = set >> 1 & 1 || set == 8, vsync = set >> 2 & 1, old = set == 8;
+        if (fps || vsync || old) CMD(!vsync && !old ? "a=1 vm.fps.modes=1 b=2\n" : fps ? "a=1 vm.vsync=1 vm.fps.modes=1 b=2\n" : "vm.vsync=1\n");
         else unlink(CMDLINE_PATH);
+        fake_vsync = !old;
         CHECK(mount("tmpfs", NEWROOT "/debug_ramdisk", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, NULL) == 0, "mount");
         CHECK(hwc_go(gpu) == 1, "应当打上：%s", hwc_out);
-        CHECK(count(hwc_out, "vinit: fps patch ok\n") == fps && count(hwc_out, "vinit: hwc3 fence patch ok\n") == gpu && !strstr(hwc_out, "skipped"), "%s", hwc_out);
+        CHECK(count(hwc_out, "vinit: fps patch ok\n") == fps && count(hwc_out, "vinit: hwc3 fence patch ok\n") == gpu &&
+              count(hwc_out, "vinit: vsync patch ok\n") == vsync && count(hwc_out, "skipped") == old && count(hwc_out, "vinit: vsync patch skipped (kernel)\n") == old, "%s", hwc_out);
         CHECK(umount2(NEWROOT "/debug_ramdisk", 0) == 0, "debug_ramdisk 卸不掉（errno %d）", errno);
         char *b = slurp_bin(BIN, &m), *r2 = slurp_root(HWC_RC);
         int words = 0;
         for (size_t i = 0; m == n && i < n; i += 4) words += memcmp(b + i, bin + i, 4) != 0;
-        CHECK(m == n && words == 6 * fps + 7 * gpu, "应当差 %d 条指令，差了 %d", 6 * fps + 7 * gpu, words);
+        CHECK(m == n && words == 6 * fps + 7 * gpu + 6 * vsync, "应当差 %d 条指令，差了 %d", 6 * fps + 7 * gpu + 6 * vsync, words);
         for (size_t i = 0; fps && i < sizeof HWC_FPS / sizeof HWC_FPS[0]; i++) CHECK(!memcmp(b + HWC_FPS[i].off, &HWC_FPS[i].to, 4), "%#x", HWC_FPS[i].off);
         for (size_t i = 0; gpu && i < sizeof HWC_FENCE / sizeof HWC_FENCE[0]; i++) CHECK(!memcmp(b + HWC_FENCE[i].off, &HWC_FENCE[i].to, 4), "%#x", HWC_FENCE[i].off);
+        for (size_t i = 0; vsync && i < sizeof HWC_VSYNC / sizeof HWC_VSYNC[0]; i++) CHECK(!memcmp(b + HWC_VSYNC[i].off, &HWC_VSYNC[i].to, 4), "%#x", HWC_VSYNC[i].off);
         struct stat st;
         struct statvfs vf;
         CHECK(stat(BIN, &st) == 0 && (st.st_mode & 07777) == 0755 && st.st_uid == 0 && st.st_gid == 2000, "权限 %o %d:%d", st.st_mode, st.st_uid, st.st_gid);
@@ -940,7 +967,8 @@ static void test_hwc(const char *outdir) {
         CHECK(stat(RC, &st) == 0 && (st.st_mode & 07777) == 0644, "rc 的权限 %o", st.st_mode);  // init 不读组和别人可写的 rc
         CHECK(count(r2, "service vendor.hwcomposer-3 " HWC_BIN "\n    seclabel u:r:hal_graphics_composer_default:s0\n    class hal animation\n") == 1 &&
               count(r2, "\non early-init\n    restorecon " HWC_BIN "\n") == 1 && count(r2, "service ") == 1 && strlen(r2) > rn, "rc：%s", r2);
-        save(outdir, set == 1 ? "hwc3.fps" : set == 2 ? "hwc3.fence" : "hwc3.both", b, m);
+        static const char *const NAME[] = {"hwc3.fps", "hwc3.fence", "hwc3.both", "hwc3.vsync", NULL, NULL, "hwc3.all", NULL};
+        if (NAME[set - 1]) save(outdir, NAME[set - 1], b, m);
         save(outdir, "hwc3.patched.rc", r2, strlen(r2));
         // 已经打过的不再认识，也不会叠一层
         int mounts = fps_mounts();

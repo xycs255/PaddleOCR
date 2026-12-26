@@ -99,6 +99,8 @@ public final class VmEngine {
   private volatile String bootTag = "seccomp";
   /** 这次开机 boot_completed 的时刻（elapsedRealtime），0 = 还没开完；测速要等它过了 60 秒 */
   private volatile long bootDoneAt;
+  /** 虚拟机的进程什么时候没的；0 = 这次打开 App 还没开过 */
+  private volatile long offAt;
   /** 「两种模式对比」要在下一次 reboot_exit 重启时换模式（普通的重启不换，见 start()） */
   private volatile boolean remodeOnReboot;
   /** restart() 已让虚拟机重启、reboot_exit 循环还没接手：这段时间引擎仍报「开完机」，但测速不该开始 */
@@ -110,7 +112,7 @@ public final class VmEngine {
   private static final int MAX_LOG_CHARS = 300_000;
   private static final int BOOT_HEAD_CHARS = 40_000;
   private static final java.util.regex.Pattern KEY_LINE = java.util.regex.Pattern.compile(
-      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/(?:system/etc/init/hw|init\\.rc)|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done|VMGPU |图形方式：|vinit: GPU 直通|kgslpt: |vinit: (?:fps|hwc3|rom) |vinit: 失败|屏幕刷新率：");
+      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/(?:system/etc/init/hw|init\\.rc)|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done|VMGPU |图形方式：|vinit: GPU 直通|kgslpt: |vinit: (?:fps|hwc3|vsync|rom) |vinit: 失败|屏幕刷新率：");
   /** 日志页「出错」里列的行 */
   public static final java.util.regex.Pattern ERR_LINE = java.util.regex.Pattern.compile(
       "Kernel panic|BUG:|Oops|FATAL|InitFatalReboot|received signal|exited with status [1-9]|失败|出错|崩溃|注意：|Segmentation fault|Unable to|cannot |Failed to mount|G2 [a-z0-9_.]+ FAIL|VMGPU FAIL");
@@ -184,6 +186,8 @@ public final class VmEngine {
   public final RomScan rom;
   /** 开发者选项的「性能探针」 */
   public final KPerfRun kperf = new KPerfRun(this);
+  /** 开发者选项的「和真机对比」。有它自己的线程，不占 job：中间要开虚拟机 */
+  public final GapBench gap = new GapBench(this);
   public final RomImport romImport;
   // 复制 / 修补等后台活：同时只有一件（runJob）。jobAll > 0 时有进度；jobCancel 由做事的代码在循环里看
   public volatile String job;
@@ -217,6 +221,7 @@ public final class VmEngine {
   public final GuestRotation rotation;
   /** 虚拟机的屏幕刷新率 */
   final GuestRefresh refresh;
+  final PhoneVsync phoneVsync;
   /** 剪贴板同步（和「输入文字」借道） */
   public final GuestClip clip;
   /** 手机的传感器、定位给虚拟机用（隐私权限，默认都关） */
@@ -423,6 +428,20 @@ public final class VmEngine {
         VmEngine.this.changed();
       }
     });
+    phoneVsync = new PhoneVsync(PhoneVsync.phone(ctx), new PhoneVsync.Out() {
+      @Override
+      public boolean shown() {
+        return VmGfx.hasSurface();
+      }
+
+      @Override
+      public void vsync(long deadline, long period) {
+        VmGfx.phoneVsync(deadline, period);
+      }
+    });
+    VmGfx.onSurface = phoneVsync::kick;
+    VmGfx.direct = store.prefs().getBoolean(VmGfx.DIRECT_PREF, false);
+    VmGfx.oneGo = store.prefs().getBoolean(VmGfx.ONE_GO_PREF, true);
     clip = new GuestClip(shareDir(), new GuestClip.Io() {
       @Override
       public Object session() {
@@ -689,7 +708,7 @@ public final class VmEngine {
 
   /** 有活要在后台接着做：前台服务和通知看它（虚拟机开着、下载、导入系统、复制 / 备份……） */
   public boolean working() {
-    return running() || busy || downloading || importingSys || job != null || gsi.active || rom.busy();
+    return running() || busy || downloading || importingSys || job != null || gsi.active || rom.busy() || gap.busy;
   }
 
   /**
@@ -724,6 +743,7 @@ public final class VmEngine {
     if (rebootReqAt != 0 && SystemClock.elapsedRealtime() - rebootReqAt < 90000) return "虚拟机正在重启";
     if (sceneBusy) return "正在抓 Settings 崩溃现场，等它结束";
     if (smoothBusy) return "正在测流畅度，等它结束";
+    if (gap.guestPart) return "正在" + Gap.TITLE + "，等它做完";
     if (perfBusy && !perfHostRunning) return "正在测速，等它结束";
     if (ksuBusy) return "KernelSU 操作还没完，等它结束";
     return null;
@@ -735,7 +755,7 @@ public final class VmEngine {
     if (b != null) return b;
     String j = job;
     if (j != null) return j + "，等它做完";
-    if (perfBusy || benchBusy || m1Busy || gpuBusy || checkBusy || labBoot || perfPlanActive()) return "正在测试";
+    if (perfBusy || benchBusy || m1Busy || gpuBusy || checkBusy || labBoot || gap.busy || perfPlanActive()) return "正在测试";
     return null;
   }
 
@@ -944,6 +964,8 @@ public final class VmEngine {
   private final Object digestLock = new Object();
   /** 性能探针在摘要里最多占多少字：结论约一千字，其余是原始数字；放不下的在它自己那一页复制 */
   private static final int KPERF_BUDGET = 6000;
+  /** 「和真机对比」：一项一行，约二十行 */
+  private static final int GAP_BUDGET = 2500;
   /** 开机后存的那份摘要和它属于哪个虚拟机进程（digestLock 保护）：晚一点那次要换掉早的那份 */
   private File lastDigest;
   private Process lastDigestOwner;
@@ -985,6 +1007,7 @@ public final class VmEngine {
     if (kr != null && !kr.running) co += kr.section();
     DiskCheck.Report dr = c != null ? diskCheckReport(c) : null;
     if (dr != null && !dr.running) co += dr.section();
+    if (!gap.busy) co += gap.section(GAP_BUDGET);
     if (!kperf.busy) co += kperf.section(KPERF_BUDGET);
     String gs = gpuPassSection(c, LogDigest.MAX_CHARS - 9000 - cs.length() - co.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0));
     if (gs != null) co = gs + co;
@@ -1681,7 +1704,7 @@ public final class VmEngine {
   public boolean runJob(String what, boolean cancelable, Job j, Runnable done, Failed failed) {
     String other;
     synchronized (this) {
-      other = retry != null ? "正在开机" : job == null && gsiImport ? "导入系统" : job;
+      other = retry != null ? "正在开机" : job == null && gsiImport ? "导入系统" : gap.busy ? "正在" + Gap.TITLE : job;
       if (other == null) {
         jobDone = 0;
         jobAll = 0;
@@ -1746,9 +1769,37 @@ public final class VmEngine {
     return rom.busy() ? "正在做 " + RomScan.TITLE : null;
   }
 
+  /** 这一次开机：换了就是重开过；关着、正在关、正在重启是 null */
+  Object guestSession() {
+    Process p = vm;
+    if (p == null || stopping || shuttingDown || rebootReqAt != 0 && SystemClock.elapsedRealtime() - rebootReqAt < 90000) return null;
+    try {
+      p.exitValue();
+      return null;  // 进程已经没了，只是 vm 还没换
+    } catch (IllegalThreadStateException on) {
+      return p;
+    }
+  }
+
+  /** 虚拟机关了多久、到桌面多久（毫秒）；没开过是很久，没到桌面是 0 */
+  long offFor() {
+    return vm != null ? 0 : offAt == 0 ? Long.MAX_VALUE : SystemClock.elapsedRealtime() - offAt;
+  }
+
+  long bootedFor() {
+    long t = bootDoneAt;
+    return t == 0 ? 0 : SystemClock.elapsedRealtime() - t;
+  }
+
+  /** 数虚拟机全部进程的 CPU；没开着是 null */
+  HostProcs procs() {
+    int pid = vmPid;
+    return pid > 0 ? new HostProcs(pid, SystemClock::currentThreadTimeMillis) : null;
+  }
+
   /** 正在测速、测画面，或者做别的怕打扰的测试 */
   boolean measuring() {
-    return perfBusy || benchBusy || m1Busy || gpuBusy || smoothBusy || checkBusy || cohostBusy || diskCheckBusy || gpuCheckBusy || kperf.busy || perfPlanActive();
+    return perfBusy || benchBusy || m1Busy || gpuBusy || smoothBusy || checkBusy || cohostBusy || diskCheckBusy || gpuCheckBusy || kperf.busy || gap.busy || perfPlanActive();
   }
 
   /** 后台活报进度；用户点了取消就抛 {@link GuestShell.Cancelled} */
@@ -1790,6 +1841,7 @@ public final class VmEngine {
   public String cannotStart(VmConfig c) {
     if (vm != null) return current != null && current.id.equals(c.id) ? "已经在运行" : "「" + current.name + "」还开着，先关掉它";
     if (busy) return retrying() ? RETRYING : "正在启动";
+    if (gap.phoneOnly) return "正在" + Gap.TITLE + "，先量手机自己，量完它会开";
     return notReady(c);
   }
 
@@ -1978,6 +2030,7 @@ public final class VmEngine {
         vm = null;
       }
       vmPid = 0;
+      offAt = SystemClock.elapsedRealtime();
       console = null;
       clip.gone();
       dev.gone();
@@ -1994,6 +2047,8 @@ public final class VmEngine {
         smoothEnd(null);
       }
       VmScreen.flushInput();
+      VmScreen.kernelTakesAges = false;
+      phoneVsync.stop();
       appendGfxLog();
       post(deviceLine());
       closeLogFile();
@@ -2408,6 +2463,7 @@ public final class VmEngine {
   /** 手机屏幕的情况：画面页在前台时跟着报（界面线程） */
   void phoneScreen(android.view.Display d, boolean front) {
     if (d != null) refresh.phone(PhoneScreen.rates(d), d.getRefreshRate(), front);
+    phoneVsync.kick();  // 刷新率可能变了
   }
 
   /** 换这台的刷新率；开着就马上生效 */
@@ -2611,6 +2667,11 @@ public final class VmEngine {
     // 同址加速（开发者选项，默认关）：最后真是 cohost=all 才补。GPU 转发自检那次不带，免得结果说不清是谁的
     List<String> accel = noAccel ? new ArrayList<>() : RunMode.injectAccel(k -> store.prefs().getBoolean(k, false), cmd, ex);
     refreshBoot(c, cmd, ex, gfxSock != null, guestW, guestH);
+    // 跟着手机的 vsync（开发者选项，默认关）：自动恢复、自检、测速那几次不带，和平时开机一样；自己写了 vm.vsync= 的听他的
+    boolean vsyncGiven = false;
+    for (String x : ex) vsyncGiven |= x.startsWith(PhoneVsync.ARG);
+    if (!vsyncGiven && gfxSock != null && VmGfx.canVsync() && !gpuSelftest && !doctor.once() && doctor.off.isEmpty()
+        && store.prefs().getBoolean(PhoneVsync.PREF, false)) cmd.add(PhoneVsync.ARG + "1");
     if (gpu) RunMode.injectKnobs(true, GpuPass.args(vmbufSock().getPath(), c.gpuSkiaVk), cmd, ex);
     RunMode.injectKnobs(rom != null || store.prefs().getBoolean("verboseBoot", false), RunMode.VERBOSE_LOG_ARGS, cmd, ex);
     // 厂商系统开不成不会自动换方式（BootDoctor.trial），怀疑是这几个惹的，就用安全模式开，或者在附加内核参数里写同名的关掉
@@ -3645,12 +3706,18 @@ public final class VmEngine {
     return v != null && v.looping() && stage < DONE && (!loopSaid.isEmpty() || v.ours);
   }
 
+  /** 内核认得触摸的时刻（bench/uml/patches 里 goldfish_pipe 说的一句） */
+  private static final String INPUT_AGES = "goldfish_pipe: input takes ages";
+
   private void checkStage(VmConfig c, String line, double sec) {
     guardLine(c, line, sec);
     if (line.contains("vinit: id ") || line.contains("vinit: modem ")) identLine(line);
     if (line.contains(HOST_KILLED)) hostKilled = true;
     ksuSafe.line(line);
     refreshLine(line);
+    String vs = phoneVsync.line(line);
+    if (vs != null) note(vs.isEmpty() ? "跟着手机的屏幕刷新：开始了" : "跟着手机的屏幕刷新：没用上" + vs + "，虚拟机按自己的来");
+    if (line.contains(INPUT_AGES)) VmScreen.kernelTakesAges = true;
     if (gpuNow) gpuFenceLine(line);
     if (stage >= DONE) probeLine(line);
     // 开到 zygote（/data 早挂好了）以前没有墓碑可看，脚本也不该往里送
