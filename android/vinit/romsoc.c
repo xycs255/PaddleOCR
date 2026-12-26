@@ -5,6 +5,9 @@
 // 各种 isolated 服务）的用户组就是空的，照代码会在 fork 出来、还没改名时空指针，和 v160 那次 webview_zygote 反复死的样子对得上。
 // 没有直接证据：手上的日志里没有那个空指针（那次只留下摘要），代码看的是公开包 16.0.10，手机是 16.0.7。
 // 确认的办法：打开同一个网页，默认和 vm.rom.soc=0 各开机一次，看系统日志里有没有 ZygoteServer 报 Zygote.specializeAppProcess 空指针。
+// 应用自己的 zygote（v161 里反复死的 com.android.chrome_zygote）也是这一条：它由主 zygote 走原生 fork 起来，不经过那个函数，所以自己没事；
+// 它再替系统服务 fork 隔离进程时才走到，死的是那些子进程。它读到的和主 zygote 是同一份共享内存（MAP_SHARED，fork 时带过去，没有重新加载过；
+// 换成兼容用的另一份属性只有普通应用才会，ZygoteProcess.startChildZygote 里写死了不换），所以这里改了，已经起来的也马上看到新值。
 // 每次 fork 都现读属性，所以开完机改掉就够了。系统服务里要它的几处都在启动时读，看门狗读到别的值会走原版的只重启系统服务；
 // zygote 预加载的类也读（FingerprintManager 的静态常量，以后所有应用都继承），所以要赶在 zygote 重来以前改回，等系统服务起来就晚了。
 //

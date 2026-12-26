@@ -112,6 +112,15 @@
 > - `persist.sys.ocenter.enable=false`：v160 停了 `com.oplus.obrain`，`oplus_gaia` 找不到里面的服务，每回白等 5 秒；
 > - 网页内核和隔离进程起不来（原因是推断，待真机日志确认）：厂商代码见到 `ro.soc.model=vsoc_arm64` 就去读一个可能是空的数组。开完机把这个属性改一个字节，zygote 重来前改回，见 `android/vinit/romsoc.c`。它不随减负开关，内核参数 `vm.rom.soc=0` 关掉。
 >   真机要对照着看：打开同一个网页，默认和 `vm.rom.soc=0` 各开机一次，系统日志里 `ZygoteServer` 有没有报 `Zygote.specializeAppProcess` 空指针。
+>   Chrome 自己的 `chrome_zygote`（v161 里也反复死）是同一处：它替隔离进程 fork 时读的是同一份属性，改了也马上看到。
+>
+> 看过、没有动的：
+> - **开机约 2 分半一次关掉约 70 个后台应用**（日志里 `boot_clear`、`o-kill(35)`）。是厂商 Athena 的 `BootMemOptimizeAction`：系统服务起来后定 150 秒的闹钟，到点按「一键清理」的规矩关一遍，
+>   最近用过的、桌面、输入法、有前台服务的跳过；接着让剩下的做一次 GC。不动的理由：
+>   关之前虚拟机空闲 216 MB、匿名 2499 MB、一分钟里要内存时被挡住 144 次；关之后空闲 1812 MB、匿名 1638 MB，下一分钟内核一页也不用回收（v161 真机，给 6144 MB）。
+>   少了它，后面一直会缺内存，比那两秒更卡。
+>   厂商留的口子只有两个：应用特性 `athena.boot.optimize.delay.ms`（整个往后挪，不能分批），和配置 `boot_mem_optimize_switch`（整个关掉，厂商会从云端更新这份配置）。挪到更早，开机广播还没发完，关了又会被拉起。
+>   值得做的是开机时少拉起几个（`RomCalm.java`），不是少关。
 
 | 项 | 文件 | 改什么 |
 |---|---|---|
