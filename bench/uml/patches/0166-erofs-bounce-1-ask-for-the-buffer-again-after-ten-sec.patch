@@ -1,0 +1,73 @@
+Subject: [PATCH] erofs: bounce=1: ask for the buffer again after ten seconds
+
+Without memory for it the time of the next try was moved with every pcluster,
+so as long as there was one every ten seconds there never was a next try, and
+nothing said so. Now only a try that failed moves it, and
+/sys/module/erofs/parameters/bounced says how many pclusters used the buffer
+and how many had none.
+
+diff --git a/fs/erofs/decompressor.c b/fs/erofs/decompressor.c
+index 08343c6a6..260053f74 100644
+--- a/fs/erofs/decompressor.c
++++ b/fs/erofs/decompressor.c
+@@ -267,7 +267,8 @@ static const char *__z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq,
+  *
+  * Left to the general path: more pages than the buffer has, pclusters whose
+  * gaps are wanted as well (fillgaps), and no memory for the buffer, which is
+- * allocated when it is first needed.
++ * allocated when it is first needed. /sys/module/erofs/parameters/bounced says
++ * how often it was used, and how often there was no buffer.
+  */
+ #define Z_EROFS_LINBUF_OUT	32	/* pages */
+ #define Z_EROFS_LINBUF_IN	16
+@@ -276,6 +277,7 @@ struct z_erofs_linbuf {
+ 	spinlock_t lock;
+ 	u8 *ptr;
+ 	unsigned long retry;		/* jiffies: no memory, not again before that */
++	unsigned long used, nobuf;	/* pclusters */
+ };
+ static DEFINE_PER_CPU(struct z_erofs_linbuf, z_erofs_linbuf) = {
+ 	.lock = __SPIN_LOCK_UNLOCKED(z_erofs_linbuf.lock),
+@@ -283,6 +285,20 @@ static DEFINE_PER_CPU(struct z_erofs_linbuf, z_erofs_linbuf) = {
+ static int z_erofs_bounce;
+ module_param_named(bounce, z_erofs_bounce, int, 0644);
+ 
++static int z_erofs_bounced_get(char *buf, const struct kernel_param *kp)
++{
++	unsigned long used = 0, nobuf = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		used += READ_ONCE(per_cpu(z_erofs_linbuf, cpu).used);
++		nobuf += READ_ONCE(per_cpu(z_erofs_linbuf, cpu).nobuf);
++	}
++	return sysfs_emit(buf, "used %lu nobuf %lu\n", used, nobuf);
++}
++static const struct kernel_param_ops z_erofs_bounced_ops = { .get = z_erofs_bounced_get };
++module_param_cb(bounced, &z_erofs_bounced_ops, NULL, 0444);
++
+ /* its pages in one piece: where they are in the linear map, or NULL */
+ static void *z_erofs_linear(struct page **pages, unsigned int nr)
+ {
+@@ -314,16 +330,19 @@ static bool z_erofs_lz4_bounce(struct z_erofs_decompress_req *rq, const char **r
+ 	b = this_cpu_ptr(&z_erofs_linbuf);
+ 	spin_lock(&b->lock);
+ 	if (unlikely(!b->ptr)) {
+-		if (!b->retry || time_after(jiffies, b->retry))
++		if (!b->retry || time_after(jiffies, b->retry)) {
+ 			b->ptr = alloc_pages_exact(Z_EROFS_LINBUF_SIZE, GFP_NOWAIT | __GFP_NOWARN);
+-		if (!b->ptr) {
+ 			b->retry = (jiffies + 10 * HZ) | 1;
++		}
++		if (!b->ptr) {
++			b->nobuf++;
+ 			spin_unlock(&b->lock);
+ 			migrate_enable();
+ 			return false;
+ 		}
+ 	}
+ 
++	b->used++;
+ 	src = kmap_local_page(*rq->in);
+ 	err = z_erofs_fixup_insize(rq, src + rq->pageofs_in,
+ 				   min_t(unsigned int, rq->inputsize,

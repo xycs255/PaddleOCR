@@ -1,0 +1,37 @@
+Subject: [PATCH] zram: on UML no device unless zram.num_devices= asks for one
+
+With zram built in, a zram0 is there at boot, and Android's vendor scripts
+that find one make swap of it, each its own way and in some systems not
+until a minute after boot. Whether a guest has swap is up to who starts it:
+without zram.num_devices= there is no device, no class and no block major, as
+if zram was not configured.
+
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+index ace65c586..07990be17 100644
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -47,7 +47,12 @@ static const char *default_compressor = CONFIG_ZRAM_DEF_COMP;
+ #define ZRAM_MAX_ALGO_NAME_SZ	128
+ 
+ /* Module params (documentation at end) */
+-static unsigned int num_devices = 1;
++/*
++ * UML: none, unless zram.num_devices= asks for them. Android's own scripts set
++ * up a /dev/block/zram0 they find as swap, each its own way; whether there is
++ * swap at all is up to who starts this kernel.
++ */
++static unsigned int num_devices = IS_ENABLED(CONFIG_UML) ? 0 : 1;
+ /*
+  * Pages that compress to sizes equals or greater than this are stored
+  * uncompressed in memory.
+@@ -3248,6 +3253,10 @@ static int __init zram_init(void)
+ 
+ 	BUILD_BUG_ON(__NR_ZRAM_PAGEFLAGS > sizeof(zram_te.attr.flags) * 8);
+ 
++	/* no /sys/class/zram-control/hot_add either: as if zram was not built in */
++	if (IS_ENABLED(CONFIG_UML) && !num_devices)
++		return -ENODEV;
++
+ 	ret = cpuhp_setup_state_multi(CPUHP_ZCOMP_PREPARE, "block/zram:prepare",
+ 				      zcomp_cpu_up_prepare, zcomp_cpu_dead);
+ 	if (ret < 0)

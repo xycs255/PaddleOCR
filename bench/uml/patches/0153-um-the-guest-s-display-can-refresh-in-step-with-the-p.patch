@@ -1,0 +1,243 @@
+Subject: [PATCH] um: the guest's display can refresh in step with the phone's, touch samples have ages
+
+Two things the host tells the guest, on the goldfish pipe's socket. Neither happens
+unless the App sends it, and an App or a kernel that does not know them is not hurt.
+
+GFPIPE_VSYNC says when the real screen refreshes and how often. The composer of the
+guest has a timer of its own, so the two refreshes drift past each other, and now and
+then a frame is shown twice. prctl(0x7647, last, period) answers when to refresh next:
+on the grid of the real screen if that is at a multiple of the guest's rate, else what
+the composer computes itself. A host that says nothing for five seconds is forgotten.
+The composer asks only when vinit has changed it to, and vinit asks this kernel first.
+
+GFINPUT_AGE, first in a frame of touch events, says how long ago they happened. They
+were stamped as they came, so samples that the phone had collected could not be sent:
+they would all have had one time. Never in the future, more than 100 ms ago or before
+the last frame. "input takes ages" tells the App that this kernel knows it; an older
+one ignores the event, and would then stamp the old samples as new ones.
+
+diff --git a/arch/um/drivers/goldfish_pipe.h b/arch/um/drivers/goldfish_pipe.h
+index 282f162e5..31cb9321a 100644
+--- a/arch/um/drivers/goldfish_pipe.h
++++ b/arch/um/drivers/goldfish_pipe.h
+@@ -83,6 +83,28 @@ struct gfpipe_fetch {
+ 	unsigned int pad;
+ };
+ 
++/*
++ * How the real screen refreshes, so that the guest's display can refresh in
++ * step with it instead of drifting past it. The guest's composer asks with
++ * prctl(PR_GFVSYNC_NEXT). Sent about once a second while the guest's screen is
++ * shown; a guest that hears nothing for five seconds goes back to its own time.
++ *
++ *   GFPIPE_VSYNC  host -> guest  id 0; payload is a struct gfpipe_vsync
++ */
++#define GFPIPE_VSYNC		10
++
++struct gfpipe_vsync {
++	long long when;			/* host CLOCK_MONOTONIC, ns: a moment to refresh at */
++	unsigned int period;		/* ns; 0: forget it */
++	unsigned int pad;
++};
++
++/*
++ * In a GFPIPE_INPUT array: the frame that follows happened |value|
++ * microseconds before now. Kernels that do not know it ignore the type.
++ */
++#define GFINPUT_AGE		0xfffe
++
+ struct gfinput_event {
+ 	unsigned short type;
+ 	unsigned short code;
+diff --git a/arch/um/drivers/goldfish_pipe_kern.c b/arch/um/drivers/goldfish_pipe_kern.c
+index db3f259fb..072876510 100644
+--- a/arch/um/drivers/goldfish_pipe_kern.c
++++ b/arch/um/drivers/goldfish_pipe_kern.c
+@@ -44,6 +44,7 @@
+ #endif
+ #include <irq_kern.h>
+ #include <os.h>
++#include <asm/gfvsync.h>
+ #include "goldfish_pipe.h"
+ 
+ #define TX_CHUNK	(256 * 1024)
+@@ -129,10 +130,68 @@ static void gfsync_host_inc(u64 timeline, u32 count);
+ static void gfsync_signal_all(void);
+ #ifdef GF_VSOCK
+ static void gfvsock_host_pkt(const void *buf, u32 len);
++#endif
+ #ifdef GF_INPUT
+ static struct input_dev *gf_input;
++
++/* One event from the host. A frame that starts with GFINPUT_AGE gets that time. */
++static void gf_input_one(const struct gfinput_event *ev)
++{
++	static ktime_t last;	/* only gfpiped gets here */
++	static bool aged;
++	ktime_t t, now;
++
++	if (ev->type != GFINPUT_AGE) {
++		input_event(gf_input, ev->type, ev->code, ev->value);
++		if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
++			if (!aged)
++				last = ktime_get();	/* it was stamped just now */
++			aged = false;
++		}
++		return;
++	}
++	now = ktime_get();
++	t = ktime_sub_us(now, clamp(ev->value, 0, 100000));
++	/* never before the last one: readers sort and measure speed by it */
++	if (ktime_compare(t, last) <= 0)
++		t = ktime_add_us(last, 1);
++	if (ktime_after(t, now))
++		t = now;
++	last = t;
++	aged = true;
++	input_set_timestamp(gf_input, t);
++}
+ #endif
+-#endif
++
++/* how the real screen refreshes (GFPIPE_VSYNC), in guest time */
++static DEFINE_SPINLOCK(gf_vsync_lock);
++static s64 gf_vsync_base, gf_vsync_heard;
++static u32 gf_vsync_period;
++
++static void gf_vsync_host(const struct gfpipe_vsync *v)
++{
++	s64 now = ktime_get_ns(), base = v->when + (now - os_nsecs());
++	bool ok = v->period >= 1000000 && v->period <= 100000000 &&
++		  abs(now - base) < NSEC_PER_SEC;
++
++	spin_lock(&gf_vsync_lock);
++	gf_vsync_base = base;
++	gf_vsync_period = ok ? v->period : 0;
++	gf_vsync_heard = now;
++	spin_unlock(&gf_vsync_lock);
++}
++
++long gfvsync_prctl(unsigned long prev, unsigned long period)
++{
++	s64 now = ktime_get_ns(), base;
++	u32 hp;
++
++	spin_lock(&gf_vsync_lock);
++	base = gf_vsync_base;
++	hp = now - gf_vsync_heard < 5 * NSEC_PER_SEC ? gf_vsync_period : 0;
++	spin_unlock(&gf_vsync_lock);
++	return gfvsync_next(now, prev, period, base, hp);
++}
+ 
+ static int __init gf_setup(char *str)
+ {
+@@ -440,6 +499,13 @@ static int gf_rx_thread(void *unused)
+ 			f->req = req;
+ 			queue_work(system_dfl_wq, &f->work);
+ 			continue;
++		} else if (h.type == GFPIPE_VSYNC && h.len == sizeof(struct gfpipe_vsync)) {
++			struct gfpipe_vsync v;
++
++			if (gf_rx_full(&v, sizeof(v)))
++				break;
++			gf_vsync_host(&v);
++			continue;
+ #ifdef GF_INPUT
+ 		} else if (h.type == GFPIPE_INPUT && h.len &&
+ 			   h.len % sizeof(struct gfinput_event) == 0) {
+@@ -452,7 +518,7 @@ static int gf_rx_thread(void *unused)
+ 				if (gf_rx_full(ev, n))
+ 					goto out;
+ 				for (i = 0; gf_input && i < n / sizeof(ev[0]); i++)
+-					input_event(gf_input, ev[i].type, ev[i].code, ev[i].value);
++					gf_input_one(&ev[i]);
+ 				left -= n;
+ 			}
+ 			continue;
+@@ -1564,6 +1630,8 @@ static int __init gf_input_init(void)
+ 		return err;
+ 	}
+ 	gf_input = d;
++	/* the App waits for this line: older kernels would stamp old samples as new */
++	pr_info("goldfish_pipe: input takes ages\n");
+ 	return 0;
+ }
+ #endif
+diff --git a/arch/um/include/asm/gfvsync.h b/arch/um/include/asm/gfvsync.h
+new file mode 100644
+index 000000000..6eaa0de2e
+--- /dev/null
++++ b/arch/um/include/asm/gfvsync.h
+@@ -0,0 +1,47 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __ASM_UM_GFVSYNC_H
++#define __ASM_UM_GFVSYNC_H
++
++/*
++ * When the guest display refreshes next. All times are guest CLOCK_MONOTONIC.
++ *
++ * |prev| and |period| are the guest composer's: when it refreshed last and how
++ * long its display mode says a refresh takes. |base| is a moment the guest
++ * should refresh at (a refresh of the real screen plus the phase the renderer
++ * asked for) and |hp| how long the real screen takes; |hp| = 0: not known.
++ *
++ * The result is always after |now|. While the real screen is at (a multiple
++ * of) the guest's rate the result is on its grid, so the two do not drift past
++ * each other; else it is what the composer would have computed itself.
++ */
++static inline long long gfvsync_next(long long now, long long prev, long long period,
++				     long long base, long long hp)
++{
++	long long k, step, t, n;
++
++	if (period < 1000000 || period > 1000000000)
++		period = 16666667;
++	if (prev > now || now - prev > 1000000000)
++		prev = now;
++	k = hp > 0 ? (period + hp / 2) / hp : 0;
++	step = k * hp;
++	if (!k || step - period > period / 20 || period - step > period / 20)
++		return prev + ((now - prev) / period + 1) * period;
++
++	t = prev + step;
++	if (t <= now)
++		t += ((now - t) / step + 1) * step;
++	/* the closest grid point; |base| may be ahead of |t| */
++	n = t - base + hp / 2;
++	n = n >= 0 ? n / hp : -((-n + hp - 1) / hp);
++	t = base + n * hp;
++	if (t <= now)
++		t += hp;
++	return t;
++}
++
++/* prctl() option of the patched composer: (prev, period) -> gfvsync_next() */
++#define PR_GFVSYNC_NEXT	0x7647
++long gfvsync_prctl(unsigned long prev, unsigned long period);
++
++#endif
+diff --git a/kernel/sys.c b/kernel/sys.c
+index 6edc52948..2ed71f656 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -79,6 +79,9 @@
+ #include <trace/events/task.h>
+ 
+ #include "uid16.h"
++#ifdef CONFIG_UML_GOLDFISH_PIPE
++#include <asm/gfvsync.h>
++#endif
+ 
+ #ifndef SET_UNALIGN_CTL
+ # define SET_UNALIGN_CTL(a, b)	(-EINVAL)
+@@ -2934,6 +2937,10 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
+ 		if (arg3 & PR_CFI_LOCK && !(arg3 & PR_CFI_DISABLE))
+ 			error = arch_prctl_lock_branch_landing_pad_state(me);
+ 		break;
++#ifdef CONFIG_UML_GOLDFISH_PIPE
++	case PR_GFVSYNC_NEXT:
++		return gfvsync_prctl(arg2, arg3);
++#endif
+ 	default:
+ 		trace_task_prctl_unknown(option, arg2, arg3, arg4, arg5);
+ 		error = -EINVAL;

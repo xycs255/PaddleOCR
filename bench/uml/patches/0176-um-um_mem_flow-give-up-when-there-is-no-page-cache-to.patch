@@ -1,0 +1,296 @@
+Subject: [PATCH] um: um_mem_flow: give up when there is no page cache to drop, and leave the slab alone
+
+- The counters say how much of the page cache is mapped, but with large folios
+  (um_file_order=) one page that is mapped keeps its whole folio. So a request went on
+  below its floor for what is really unmapped. Where there are large folios, one page in 61
+  is looked at instead.
+- What a step had dropped included slab. With no page left to drop it went through half of
+  the lists again and again, up to 240 times, and took dentries and inodes, which no floor
+  is about. A small step now takes no slab, counts pages of the cache only, looks at a
+  sixteenth of the lists, and when it gets nothing the cache is not asked again for the rest
+  of the request. /proc/um_give_back cache= is as it was.
+- With the multi-gen LRU on reclaim refuses what is asked for here and says
+  nothing. Now the answer is why=lru_gen (end=lru_gen in /proc/um_give_back), and only free
+  memory is given back.
+- um_erofs_cache=0 is ignored, with a line in the log, when um_file_order= is there: then a
+  cluster is decompressed twice more often, which needs the compressed data. Without that
+  parameter in the kernel nothing changes.
+
+diff --git a/fs/erofs/super.c b/fs/erofs/super.c
+index b802c7f8f..ecb0cca95 100644
+--- a/fs/erofs/super.c
++++ b/fs/erofs/super.c
+@@ -380,15 +380,32 @@ static int erofs_read_superblock(struct super_block *sb)
+  */
+ static bool um_erofs_cache = true;
+ core_param(um_erofs_cache, um_erofs_cache, bool, 0444);
++
++static unsigned int um_erofs_strategy(void)
++{
++#ifdef UM_FILE_ORDER_MAX
++	/*
++	 * With large folios the rest of a cluster that reaches into the next one
++	 * is not kept decompressed (z_erofs_pcluster_readmore()), which is cheap
++	 * only if the compressed data is there to do it again. EROFS is read-only,
++	 * so um_file_order_rw= is not about it.
++	 */
++	if (!um_erofs_cache && um_file_order) {
++		pr_warn_once("um_erofs_cache=0 is ignored: um_file_order=%d needs the compressed data\n",
++			     um_file_order);
++		return EROFS_ZIP_CACHE_READAROUND;
++	}
++#endif
++	return um_erofs_cache ? EROFS_ZIP_CACHE_READAROUND : EROFS_ZIP_CACHE_DISABLED;
++}
+ #else
+-#define um_erofs_cache true
++#define um_erofs_strategy() EROFS_ZIP_CACHE_READAROUND
+ #endif
+ 
+ static void erofs_default_options(struct erofs_sb_info *sbi)
+ {
+ #ifdef CONFIG_EROFS_FS_ZIP
+-	sbi->opt.cache_strategy = um_erofs_cache ? EROFS_ZIP_CACHE_READAROUND :
+-						   EROFS_ZIP_CACHE_DISABLED;
++	sbi->opt.cache_strategy = um_erofs_strategy();
+ 	sbi->sync_decompress = EROFS_SYNC_DECOMPRESS_AUTO;
+ #endif
+ 	if (IS_ENABLED(CONFIG_EROFS_FS_XATTR))
+diff --git a/mm/internal.h b/mm/internal.h
+index 7580092be..7e47ce323 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -642,7 +642,7 @@ extern void reclaim_throttle(pg_data_t *pgdat, enum vmscan_throttle_state reason
+ int user_proactive_reclaim(char *buf,
+ 			   struct mem_cgroup *memcg, pg_data_t *pgdat);
+ #ifdef CONFIG_UML
+-unsigned long um_drop_file_cache(unsigned long nr_pages, unsigned int max_ms);
++unsigned long um_drop_file_cache(unsigned long nr_pages, unsigned int max_ms, bool little);
+ #endif
+ 
+ /*
+diff --git a/mm/um_give_back.c b/mm/um_give_back.c
+index 99e981a1e..dde59b135 100644
+--- a/mm/um_give_back.c
++++ b/mm/um_give_back.c
+@@ -121,6 +121,32 @@ static long gb_backed_free(int fd)
+ 	return max(n, 0L);
+ }
+ 
++#ifdef UM_FILE_ORDER_MAX
++/*
++ * With large folios in the page cache (um_file_order=, mm/readahead.c) one page
++ * that is mapped keeps all of its folio, and NR_FILE_MAPPED knows only of the one.
++ * So look at one page in 61, a number that has no step in common with any folio:
++ * is it part of a folio that could go? 25000 looks for 6 GB, right to some 10 MB.
++ * Nothing is locked, a page that changes meanwhile counts or does not.
++ */
++#define GB_STRIDE	61
++static unsigned long gb_loose(void)
++{
++	unsigned long pfn, n = 0;
++	struct zone *zone;
++
++	for_each_populated_zone(zone)
++		for (pfn = zone->zone_start_pfn; pfn < zone_end_pfn(zone); pfn += GB_STRIDE) {
++			struct folio *folio = page_folio(pfn_to_page(pfn));
++
++			n += folio_test_lru(folio) && folio_is_file_lru(folio) &&
++			     !folio_test_unevictable(folio) && !folio_mapped(folio) &&
++			     !folio_test_dirty(folio) && !folio_test_writeback(folio);
++		}
++	return n * GB_STRIDE;
++}
++#endif
++
+ /* page cache that is clean and not mapped, about */
+ static unsigned long gb_cache(void)
+ {
+@@ -130,7 +156,12 @@ static unsigned long gb_cache(void)
+ 			    global_node_page_state(NR_FILE_DIRTY) +
+ 			    global_node_page_state(NR_WRITEBACK);
+ 
+-	return file > not ? file - not : 0;
++	file = file > not ? file - not : 0;
++#ifdef UM_FILE_ORDER_MAX
++	if (file && (um_file_order || um_file_order_rw))
++		file = min(file, gb_loose());
++#endif
++	return file;
+ }
+ 
+ /* Punch [pfn, end), but for what is empty, and at most @want pages. */
+@@ -291,12 +322,17 @@ static int gb_run(unsigned int cache, unsigned int free, unsigned int keep)
+ 	gb.end = "nothing";
+ 	if (free)
+ 		gb_free(fd, want, left, GB_FREE_MS);
++	if (cache && lru_gen_enabled()) {	/* see um_drop_file_cache() */
++		cache = 0;
++		if (!gb.err && strcmp(gb.end, "signal"))
++			gb.end = "lru_gen";
++	}
+ 	/* out of time: there is more that is free, no need to touch the cache */
+ 	if (cache && !gb.err && (!free || gb.given < want) &&
+ 	    strcmp(gb.end, "time") && strcmp(gb.end, "signal")) {
+ 		t1 = ktime_get();
+ 		gb.dropped = um_drop_file_cache(min(MB_TO_PAGES((unsigned long)cache),
+-						    gb_cache() / 2), GB_CACHE_MS);
++						    gb_cache() / 2), GB_CACHE_MS, false);
+ 		gb.cache_ms = ktime_ms_delta(ktime_get(), t1);
+ 		if (free && gb.dropped)
+ 			gb_free(fd, want, left, GB_AGAIN_MS);
+@@ -324,6 +360,7 @@ void um_gb_now(unsigned long *backed, unsigned long *backed_free, unsigned long
+ /*
+  * One small step of a request that um_mem_flow.c carries out little by little:
+  * what is free first, then page cache, but never below s->floor. All in pages.
++ * s->dry: the cache was to give something and did not, do not ask it again.
+  * Returns 0, or -EBUSY when somebody writes to /proc/um_give_back just now.
+  */
+ int um_gb_step(struct um_gb_step *s)
+@@ -334,6 +371,7 @@ int um_gb_step(struct um_gb_step *s)
+ 	ktime_t t0;
+ 
+ 	s->given = s->dropped = 0;
++	s->dry = false;
+ 	s->end = "error";
+ 	if (fd < 0 || page_poisoning_enabled_static() || debug_pagealloc_enabled_static())
+ 		return -EOPNOTSUPP;
+@@ -352,8 +390,12 @@ int um_gb_step(struct um_gb_step *s)
+ 		cache = gb_cache();
+ 		cache = cache > s->floor ? cache - s->floor : 0;
+ 		cache = min(cache, s->want - gb.given);
+-		if (cache >= SWAP_CLUSTER_MAX) {
+-			gb.dropped = um_drop_file_cache(cache, s->ms);
++		if (cache >= SWAP_CLUSTER_MAX && lru_gen_enabled()) {
++			s->dry = true;
++			gb.end = "lru_gen";
++		} else if (cache >= SWAP_CLUSTER_MAX) {
++			gb.dropped = um_drop_file_cache(cache, s->ms, true);
++			s->dry = !gb.dropped;
+ 			gb.cache_ms = ktime_ms_delta(ktime_get(), t0);
+ 			if (gb.dropped)
+ 				gb_free(fd, s->want, s->keep, s->ms);
+diff --git a/mm/um_mem.h b/mm/um_mem.h
+index 2c74088ca..a3abf0d43 100644
+--- a/mm/um_mem.h
++++ b/mm/um_mem.h
+@@ -7,6 +7,7 @@ struct um_gb_step {
+ 	unsigned long want, keep, floor;	/* pages */
+ 	unsigned int order, ms;
+ 	unsigned long given, dropped;		/* pages; the answer */
++	bool dry;
+ 	const char *end;
+ };
+ 
+diff --git a/mm/um_mem_flow.c b/mm/um_mem_flow.c
+index 219b9fccb..ad0d4ab72 100644
+--- a/mm/um_mem_flow.c
++++ b/mm/um_mem_flow.c
+@@ -21,8 +21,9 @@
+  *		many mappings, and what the guest's CPU could do meanwhile
+  *
+  * and finds the answer in <file>.out, written when a request is new and when it
+- * is done. The App decides; if it is stopped or gone, no new request comes, and
+- * nothing happens here.
++ * is done. why=lru_gen: the page cache cannot be dropped, because the multi-gen
++ * LRU is on (um_lru_gen=1), only free memory was given back. The App decides; if
++ * it is stopped or gone, no new request comes, and nothing happens here.
+  *
+  * Without um_mem_flow= there is no thread.
+  */
+@@ -105,7 +106,15 @@ static unsigned int flow_step(struct flow_job *j)
+ 	j->work_ms += ms;
+ 	j->given += s.given;
+ 	j->dropped += s.dropped;
+-	j->end = s.end;
++	/* that is what the App has to know, not how the rest ended */
++	if (strcmp(j->end, "lru_gen"))
++		j->end = s.end;
++	/*
++	 * Nothing but free memory for the rest of this request: each further
++	 * try would go through the lists for nothing.
++	 */
++	if (s.dry)
++		j->ask.floor = UINT_MAX;
+ 	all_given += s.given;
+ 	all_dropped += s.dropped;
+ 	all_ms += ms;
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 5bbcc6374..2f8d3f1f6 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -149,6 +149,9 @@ struct scan_control {
+ 	/* Always discard instead of demoting to lower tier memory */
+ 	unsigned int no_demotion:1;
+ 
++	/* No slab, neither to shrink nor to count: um_drop_file_cache() */
++	unsigned int no_slab:1;
++
+ 	/* Allocation order */
+ 	s8 order;
+ 
+@@ -314,7 +317,8 @@ static void flush_reclaim_state(struct scan_control *sc)
+ 	 * underestimation, but it's probably not worth the complexity for now.
+ 	 */
+ 	if (current->reclaim_state && root_reclaim(sc)) {
+-		sc->nr_reclaimed += current->reclaim_state->reclaimed;
++		if (!sc->no_slab)
++			sc->nr_reclaimed += current->reclaim_state->reclaimed;
+ 		current->reclaim_state->reclaimed = 0;
+ 	}
+ }
+@@ -6135,8 +6139,9 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
+ 
+ 		shrink_lruvec(lruvec, sc);
+ 
+-		shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
+-			    sc->priority);
++		if (!sc->no_slab)
++			shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
++				    sc->priority);
+ 
+ 		/* Record the group's reclaim efficiency */
+ 		if (!sc->proactive)
+@@ -7604,10 +7609,19 @@ unsigned long shrink_all_memory(unsigned long nr_to_reclaim)
+  * further round after @max_ms (a round looks at twice as much as the one
+  * before). Returns how many went.
+  *
++ * @little: a small step of many (um_mem_flow.c). It leaves the slab alone, for
++ * whoever asks has said how much of the page cache is to stay, not how many
++ * dentries; what is returned are pages of the cache and nothing else, so 0
++ * means that there is no more of them; and it looks at a sixteenth of the lists
++ * at most.
++ *
++ * Does nothing with the multi-gen LRU, which takes no such orders
++ * (lru_gen_shrink_node()): ask lru_gen_enabled() before.
++ *
+  * Nobody here waits for memory: no memory stall is noted (PSI) and vmpressure
+  * is not told (.proactive), or Android's lmkd would kill apps for it.
+  */
+-unsigned long um_drop_file_cache(unsigned long nr_pages, unsigned int max_ms)
++unsigned long um_drop_file_cache(unsigned long nr_pages, unsigned int max_ms, bool little)
+ {
+ 	struct scan_control sc = {
+ 		.nr_to_reclaim = max(nr_pages, SWAP_CLUSTER_MAX),
+@@ -7615,10 +7629,12 @@ unsigned long um_drop_file_cache(unsigned long nr_pages, unsigned int max_ms)
+ 		.reclaim_idx = MAX_NR_ZONES - 1,
+ 		.priority = DEF_PRIORITY,
+ 		.proactive = 1,
++		.no_slab = little,
+ 	};
+ 	pg_data_t *pgdat = NODE_DATA(first_online_node);
+ 	unsigned int noreclaim_flag;
+ 	unsigned long stop;
++	int last = little ? 5 : 2;
+ 
+ 	if (!nr_pages || test_and_set_bit_lock(PGDAT_RECLAIM_LOCKED, &pgdat->flags))
+ 		return 0;
+@@ -7630,7 +7646,7 @@ unsigned long um_drop_file_cache(unsigned long nr_pages, unsigned int max_ms)
+ 
+ 	do {
+ 		shrink_node(pgdat, &sc);
+-	} while (sc.nr_reclaimed < nr_pages && --sc.priority > 1 &&
++	} while (sc.nr_reclaimed < nr_pages && --sc.priority >= last &&
+ 		 time_before(jiffies, stop) &&
+ 		 !fatal_signal_pending(current));
+ 

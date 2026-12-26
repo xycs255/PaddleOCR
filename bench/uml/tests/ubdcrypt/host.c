@@ -121,3 +121,6 @@ void free_stack(unsigned long s, int o) { abort(); }
 int execvp_noalloc(char *b, const char *f, char *const a[]) { abort(); }
 int os_kernel_pid(void) { return getpid(); }
 int __wrap_vmx_usable(void) { return !getenv("NO_AES"); }
+
+/* cohost_pin (os-Linux/cohost.c): a helper of the host may run on any CPU */
+void os_cohost_pin_wide(void) { }

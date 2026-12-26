@@ -1,0 +1,271 @@
+Subject: [PATCH] um: cohost_pin: nobody waits for a CPU while bound, and off is off
+
+- A thread that gave its CPU away within a tick stayed bound as long as it
+  waited, seconds at times. It still has to run then: a shootdown is a signal
+  to its process, and the host gives it to the main thread. If that is bound to
+  a host CPU on which another guest CPU works, the sender waits, with a page
+  table lock held. Now a bound thread waits 8 ms at most and lets go.
+- That makes two who write home->pin. Who binds says so before it does it, who
+  lets go says "not known" afterwards: so a pin that names a CPU is always true.
+- With cohost_pin written back to 0 each tick and each idle wait went on asking
+  the host for the time and for its CPU, four system calls, which spoils a
+  comparison on one phone. Now what is bound is let loose, and that is all.
+
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index fd6c03d5a..cf62a81b6 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -332,7 +332,7 @@ struct os_cohost_home {
+ 	char task_comm[16];
+ 	struct os_spin_hist spin;	/* 0084: its waits for a CPU */
+ 	unsigned long long t_guest, t_exit;	/* 0135: a fork child's steps, counter ticks */
+-	int pin;		/* cohost_pin: the host CPU its thread is bound to, + 1; 0: none */
++	int pin;		/* cohost_pin: the host CPU its thread is bound to, + 1; 0: none; -1: not known */
+ };
+ extern struct os_cohost_home *os_cohost_self(void);
+ /* 0135: the steps of a fork, os_prof_clock() ticks; see um_fault_stat_show() */
+@@ -512,6 +512,7 @@ struct os_pin_stats {
+ 	unsigned long long allowed;	/* mask of host CPUs, when last looked at (mode 2) */
+ 	int relaxed;			/* guest CPUs that are let loose right now */
+ 	int err;			/* the host said no: errno, and it stays off */
++	unsigned long parked;		/* threads let loose while they waited for a CPU */
+ };
+ extern void os_cohost_pin_stats(struct os_pin_stats *o);
+ extern void os_cohost_pin_core(int core, struct os_pin_core *o);
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 8b70561d0..74b90ccad 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -1875,7 +1875,8 @@ void cohost_stat_show(struct seq_file *m, const char *prefix)
+ 	/*
+ 	 * cohost_pin: bindings made, refused, and not kept to by the host; last
+ 	 * threads that made room; guest CPUs let loose, for nothing (no_better),
+-	 * and now. hist: switches under 10, 50, 200, 1000 us and longer ones.
++	 * and now. hist: switches under 10, 50, 200, 1000 us and longer ones. parked:
++	 * threads let loose as they waited longer than a tick or two.
+ 	 * Then each host CPU: switches, their average, those of 200 us and more;
+ 	 * stolen: what ticks that were late found the thread had not run; gap: what
+ 	 * all ticks found, its own sleeps in system calls with it.
+@@ -1887,10 +1888,10 @@ void cohost_stat_show(struct seq_file *m, const char *prefix)
+ 
+ 		os_cohost_pin_stats(&s);
+ 		seq_printf(m, "%spin mode %d err %d allowed %#llx sets %lu fails %lu misses %lu "
+-			   "asides %lu relaxes %lu no_better %lu loose %d hist %lu %lu %lu %lu %lu\n",
++			   "asides %lu relaxes %lu no_better %lu loose %d hist %lu %lu %lu %lu %lu parked %lu\n",
+ 			   prefix, READ_ONCE(cohost_pin), s.err, s.allowed, s.sets, s.fails, s.misses,
+ 			   s.asides, s.relaxes, s.no_better, s.relaxed, s.hist[0], s.hist[1],
+-			   s.hist[2], s.hist[3], s.hist[4]);
++			   s.hist[2], s.hist[3], s.hist[4], s.parked);
+ 		for (i = 0; i < OS_PIN_CORES; i++) {
+ 			os_cohost_pin_core(i, &c);
+ 			if (c.hands || c.ticks)
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index d4f956d7d..d6e5b25df 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -3323,21 +3323,35 @@ void os_cohost_wake_stats(struct os_wake_stats *o)
+  * sleeps. So the taker is bound to that CPU before it is woken.
+  *
+  *  1: to the CPU the giver runs on. As soon as there is no switch in sight the
+- *     binding goes: at the first tick of a turn, and before an idle CPU's
+- *     sleep. The host may move whoever runs longer than that, and picks the CPU
+- *     an idle one wakes up on. A getcpu() per switch, and a sched_setaffinity()
+- *     when the taker was last bound to another CPU.
++ *     binding goes: at the first tick of a turn, before an idle CPU's sleep, and
++ *     PIN_PARK_MS after a thread has given its CPU away (park_sleep()). The host may
++ *     move whoever runs longer than that, and picks the CPU an idle one wakes up
++ *     on. A getcpu() per switch, and a sched_setaffinity() when the taker was last
++ *     bound to another CPU.
+  *  2: guest CPU n to the nth host CPU the app may use, for good. No system call
+  *     in most switches, but a phone's own thread on that CPU is in the way of
+  *     everything the guest CPU does, its wake-ups from idle too. Needs as many
+- *     host CPUs as there are guest CPUs.
++ *     host CPUs as there are guest CPUs. A thread that waits for longer is let
++ *     loose here, too, and bound again when its CPU comes.
++ *  0: at run time, after another value: what is bound is let loose when it is next
++ *     looked at, and that is all; nothing is counted.
+  * -1: nothing is bound, all is counted: what the others are compared with.
+  *
+  * It is only ever a hint. Who has a guest CPU is what the wake word says, as
+  * always; a binding that failed, came late or was undone by the host leaves the
+  * switch where the host puts it. home->pin says what the thread was last bound
+  * to. Written by the giver while the thread is parked, and by the thread itself
+- * while it has a CPU: never by two at once.
++ * while it has a CPU: never by two at once, but for PIN_LEFT.
++ *
++ * A thread that waits still has to run now and then: a shootdown's signal
++ * (cohost_shoot()) goes to a process, and the host gives it to the main thread. If
++ * that is bound to where another guest CPU works, the sender waits, with a page
++ * table lock and interrupts off. So nobody waits bound for longer than PIN_PARK_MS:
++ * it wakes up, lets go of the host CPU itself and then says PIN_LEFT, "bound to
++ * nobody knows what". A giver may be binding it just then. It says so first and does
++ * it then, so whatever comes last: home->pin names a CPU only if the thread is bound
++ * to it, and 0 only if it is not bound. PIN_LEFT is never what a giver or the thread
++ * wants to read, so it is put right with the next call.
+  *
+  * Bound to one host CPU, the giver must not spin: the taker waits for that very
+  * CPU. Hence pin_same and what looks at it (cohost_park(), park_wait()), and no
+@@ -3372,6 +3386,8 @@ int cohost_pin;
+ #define PIN_LATE_NS	200000ULL
+ #define PIN_FAIL_ROW	32	/* bindings that fail one after the other: rest for a while */
+ #define PIN_FAIL_RESTS	7	/* 1, 2, 4 ... 64 s; and then for good */
++#define PIN_PARK_MS	8	/* two ticks */
++#define PIN_LEFT	(-1)	/* home->pin */
+ int os_pin_used;
+ static int pin_err;
+ static unsigned int pin_fail_row, pin_rests;	/* a binding that works starts both again */
+@@ -3391,6 +3407,7 @@ static struct pin_cpu {
+ } __attribute__((aligned(64))) pin_cpu[COHOST_MAX_CPUS];
+ static struct os_pin_core pin_core[OS_PIN_CORES] __attribute__((aligned(64)));
+ static unsigned long long pin_allowed, pin_looked;
++static unsigned long pin_parked;	/* threads that let go while they waited */
+ 
+ #define pin_add(core, field, n) \
+ 	__atomic_fetch_add(&pin_core[(core) & (OS_PIN_CORES - 1)].field, n, __ATOMIC_RELAXED)
+@@ -3459,17 +3476,20 @@ static int pin_resting(void)
+ static void pin_set(struct pin_cpu *pc, struct os_cohost_home *h, int tid, int core)
+ {
+ 	unsigned long m[16];
+-	int save_errno = errno;
++	int save_errno = errno, was = __atomic_load_n(&h->pin, __ATOMIC_RELAXED), now = core + 1;
+ 
+ 	memset(m, core < 0 ? 0xff : 0, sizeof(m));
+ 	if (core >= 0) {
+ 		m[0] = 1UL << core;
+ 		__atomic_store_n(&os_pin_used, 1, __ATOMIC_RELAXED);
++		/* before the call: the thread may be letting go itself, see PIN_LEFT above */
++		__atomic_store_n(&h->pin, now, __ATOMIC_SEQ_CST);
+ 	}
+ 	pc->sets++;
+ 	if (!syscall(__NR_sched_setaffinity, tid, sizeof(m), m)) {
+ 		/* after the call: a pin that says 0 for a bound thread would stay */
+-		h->pin = core + 1;
++		if (core < 0)
++			__atomic_store_n(&h->pin, 0, __ATOMIC_RELAXED);
+ 		if (core >= 0 && __builtin_expect(__atomic_load_n(&pin_fail_row, __ATOMIC_RELAXED) |
+ 						  __atomic_load_n(&pin_rests, __ATOMIC_RELAXED), 0)) {
+ 			__atomic_store_n(&pin_fail_row, 0, __ATOMIC_RELAXED);
+@@ -3477,6 +3497,9 @@ static void pin_set(struct pin_cpu *pc, struct os_cohost_home *h, int tid, int c
+ 		}
+ 	} else {
+ 		pc->fails++;
++		if (core >= 0)
++			__atomic_compare_exchange_n(&h->pin, &now, was, 0, __ATOMIC_RELAXED,
++						    __ATOMIC_RELAXED);
+ 		if (errno == EPERM || errno == EACCES || errno == ENOSYS)
+ 			__atomic_store_n(&pin_err, errno, __ATOMIC_RELAXED);
+ 		else if (__atomic_add_fetch(&pin_fail_row, 1, __ATOMIC_RELAXED) >= PIN_FAIL_ROW)
+@@ -3592,8 +3615,14 @@ static void pin_take(struct os_cohost_home *self)
+ {
+ 	struct pin_cpu *pc = &pin_cpu[self->cpu];
+ 	unsigned long long now = os_spin_now(), lat = now - self->handed, ns;
+-	int core = pin_getcpu(), at = core;
++	int core, at;
+ 
++	if (!cohost_pin) {		/* switched off, and this one is bound still */
++		pin_set(pc, self, 0, -1);
++		pc->who = NULL;
++		return;
++	}
++	core = at = pin_getcpu();
+ 	/* given before there was a time to note, or on another host CPU's counter */
+ 	if ((long long) lat < 0 || lat > os_spin_freq())
+ 		lat = 0;
+@@ -3614,13 +3643,35 @@ static void pin_take(struct os_cohost_home *self)
+ 		at = pin_table(self->cpu);
+ 	if (self->pin && (cohost_pin <= 0 || pc->loose || self->pin != at + 1)) {
+ 		/* bound to a CPU it is not to be on, or the host did not keep to it */
+-		if (cohost_pin > 0 && !pc->loose)
++		if (cohost_pin > 0 && !pc->loose && self->pin != PIN_LEFT)
+ 			pc->misses++;
+ 		pin_set(pc, self, 0, -1);
+ 	}
+ 	pin_turn(pc, self, now);
+ }
+ 
++/*
++ * cohost_park(): sleep until the CPU comes, and if this thread is bound, no longer
++ * than PIN_PARK_MS before it is let loose. What the futex call returned.
++ */
++static long park_sleep(struct os_cohost_home *self)
++{
++	static const struct timespec soon = { 0, PIN_PARK_MS * 1000000L };
++	int bound = __atomic_load_n(&self->pin, __ATOMIC_RELAXED) > 0;
++	unsigned long m[16];
++	long ret;
++
++	ret = syscall(__NR_futex, &self->wake, FUTEX_WAIT, 2, bound ? &soon : NULL, NULL, 0);
++	if (__builtin_expect(bound && ret && errno == ETIMEDOUT, 0)) {
++		memset(m, 0xff, sizeof(m));
++		syscall(__NR_sched_setaffinity, 0, sizeof(m), m);
++		/* also if that failed: whoever gives it a CPU, or itself then, tries again */
++		__atomic_store_n(&self->pin, PIN_LEFT, __ATOMIC_SEQ_CST);
++		__atomic_fetch_add(&pin_parked, 1, __ATOMIC_RELAXED);
++	}
++	return ret;
++}
++
+ /*
+  * The last thread of a process whose task died gave its CPU away, and the taker
+  * waits for the host CPU that this one will now use to take the process apart,
+@@ -3647,8 +3698,16 @@ void os_cohost_pin_idle(int idle)
+ {
+ 	struct os_cohost_home *self = pin_self();
+ 	struct pin_cpu *pc = &pin_cpu[uml_curr_cpu() & (COHOST_MAX_CPUS - 1)];
+-	unsigned long long now = os_spin_now();
++	unsigned long long now;
+ 
++	if (!cohost_pin) {		/* it was on some time: let go, and no more */
++		if (self->pin)
++			pin_set(pc, self, 0, -1);
++		pc->who = NULL;
++		pc->idle = 0;
++		return;
++	}
++	now = os_spin_now();
+ 	if (idle) {
+ 		pin_guard(pc, now);
+ 		pc->idle = 1;
+@@ -3693,6 +3752,7 @@ void os_cohost_pin_stats(struct os_pin_stats *o)
+ 	}
+ 	o->allowed = __atomic_load_n(&pin_allowed, __ATOMIC_RELAXED);
+ 	o->err = __atomic_load_n(&pin_err, __ATOMIC_RELAXED);
++	o->parked = __atomic_load_n(&pin_parked, __ATOMIC_RELAXED);
+ }
+ 
+ void os_cohost_pin_core(int core, struct os_pin_core *o)
+@@ -3783,7 +3843,7 @@ static void park_wait(struct os_cohost_home *self, int nospin)
+ 		spins = COHOST_SPINS;	/* slept once: no more short spins */
+ 		slept = 1;
+ 		pre = 0;
+-		if (syscall(__NR_futex, &self->wake, FUTEX_WAIT, 2, NULL, NULL, 0) ||
++		if (park_sleep(self) ||
+ 		    !__atomic_load_n(&cohost_prewake, __ATOMIC_RELAXED))
+ 			continue;
+ 		two = 2;
+@@ -3851,7 +3911,7 @@ static void __attribute__((noreturn)) cohost_park(struct os_cohost_home *self)
+ 			continue;
+ 		/* EINTR: a host signal for this (parked) CPU thread; UML only
+ 		 * records it while interrupts are off, as they are here. */
+-		syscall(__NR_futex, &self->wake, FUTEX_WAIT, 2, NULL, NULL, 0);
++		park_sleep(self);
+ 	}
+ taken:
+ 	if (cohost_prof_on)
+@@ -6089,8 +6149,15 @@ void os_cohost_pin_tick(void)
+ 	int cpu = uml_curr_cpu() & (COHOST_MAX_CPUS - 1), core, save_errno = errno;
+ 	struct pin_cpu *pc = &pin_cpu[cpu];
+ 	struct os_cohost_home *self = pin_self();
+-	unsigned long long now = os_spin_now(), due, at, ran, wall, late = 0;
++	unsigned long long now, due, at, ran, wall, late = 0;
+ 
++	if (!cohost_pin) {		/* it was on some time: let go, and no more */
++		if (self->pin)
++			pin_set(pc, self, 0, -1);
++		pc->who = NULL;
++		return;
++	}
++	now = os_spin_now();
+ 	if (pc->idle)
+ 		return;
+ 	if (pc->who != self) {		/* just switched on */

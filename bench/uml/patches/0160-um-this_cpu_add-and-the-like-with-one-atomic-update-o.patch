@@ -1,0 +1,142 @@
+Subject: [PATCH] um: this_cpu_add() and the like with one atomic update on arm64
+
+asm-generic turned the interrupts off and on around each, which in UML
+are two calls. With CONFIG_UM_PERCPU_ATOMIC (y by default) add, and, or,
+xchg and cmpxchg of up to 64 bits are load and store exclusive, as on
+arm64. The kernel must not be preemptible for this; it depends on that.
+
+diff --git a/arch/arm64/um/Kconfig b/arch/arm64/um/Kconfig
+index bd7bc8376..df89decb4 100644
+--- a/arch/arm64/um/Kconfig
++++ b/arch/arm64/um/Kconfig
+@@ -190,3 +190,11 @@ config UM_INLINE_CPU
+ 	help
+ 	  raw_smp_processor_id() and current read the host thread's variable
+ 	  themselves instead of calling uml_curr_cpu(). Modules still call it.
++
++config UM_PERCPU_ATOMIC
++	bool "Update per-CPU counters with one atomic instruction"
++	depends on SMP && !PREEMPTION
++	default y
++	help
++	  this_cpu_add() and the like use load and store exclusive, as arm64
++	  does, instead of turning the interrupts off and on around each.
+diff --git a/arch/arm64/um/asm/percpu.h b/arch/arm64/um/asm/percpu.h
+new file mode 100644
+index 000000000..06d3124aa
+--- /dev/null
++++ b/arch/arm64/um/asm/percpu.h
+@@ -0,0 +1,97 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * this_cpu_add() and its like as one atomic instruction sequence, after
++ * arch/arm64/include/asm/percpu.h, Copyright (C) 2013 ARM Ltd.
++ *
++ * asm-generic turns the interrupts off and on around each, which in User-Mode
++ * Linux are two calls that together take many times what the counter does. All
++ * that these must be safe from is an interrupt on this CPU, which clears the
++ * exclusive monitor (the host's signal does), so the update is done again.
++ *
++ * Only while the kernel is not preemptible (CONFIG_UM_PERCPU_ATOMIC depends on
++ * that): nothing here keeps the CPU from changing between the address and
++ * the update. What is not here, 128 bits, is asm-generic's.
++ */
++#ifndef __UM_ARM64_PERCPU_H
++#define __UM_ARM64_PERCPU_H
++
++#ifdef CONFIG_UM_PERCPU_ATOMIC
++#include <linux/compiler.h>
++#include <linux/types.h>
++#include <asm/cmpxchg.h>
++
++#define __UM_PCP_OP(w, sfx, name, sz, insn)				\
++static __always_inline u##sz						\
++__um_pcp_##name##_##sz(void *ptr, unsigned long val)			\
++{									\
++	unsigned int again;						\
++	u##sz new;							\
++									\
++	asm volatile(							\
++	"1:	ldxr" #sfx "	%" #w "[new], %[ptr]\n"			\
++	"	" #insn "	%" #w "[new], %" #w "[new], %" #w "[val]\n" \
++	"	stxr" #sfx "	%w[again], %" #w "[new], %[ptr]\n"	\
++	"	cbnz	%w[again], 1b"					\
++	: [again] "=&r" (again), [new] "=&r" (new),			\
++	  [ptr] "+Q" (*(u##sz *) ptr)					\
++	: [val] "r" ((u##sz) val));					\
++	return new;							\
++}
++#define __UM_PCP_OPS(name, insn)					\
++	__UM_PCP_OP(w, b, name, 8, insn)				\
++	__UM_PCP_OP(w, h, name, 16, insn)				\
++	__UM_PCP_OP(w,  , name, 32, insn)				\
++	__UM_PCP_OP(x,  , name, 64, insn)
++__UM_PCP_OPS(add, add)
++__UM_PCP_OPS(and, and)
++__UM_PCP_OPS(or, orr)
++#undef __UM_PCP_OP
++#undef __UM_PCP_OPS
++
++#define __um_pcp(op, pcp, val)	((void) op(raw_cpu_ptr(&(pcp)), (unsigned long) (val)))
++#define __um_pcp_ret(op, pcp, val)					\
++	((typeof(pcp)) op(raw_cpu_ptr(&(pcp)), (unsigned long) (val)))
++
++/* a load or a store of one word is whole as it is */
++#define __um_pcp_read(pcp)	READ_ONCE(*raw_cpu_ptr(&(pcp)))
++#define __um_pcp_write(pcp, val) WRITE_ONCE(*raw_cpu_ptr(&(pcp)), val)
++#define this_cpu_read_1(pcp)		__um_pcp_read(pcp)
++#define this_cpu_read_2(pcp)		__um_pcp_read(pcp)
++#define this_cpu_read_4(pcp)		__um_pcp_read(pcp)
++#define this_cpu_read_8(pcp)		__um_pcp_read(pcp)
++#define this_cpu_write_1(pcp, val)	__um_pcp_write(pcp, val)
++#define this_cpu_write_2(pcp, val)	__um_pcp_write(pcp, val)
++#define this_cpu_write_4(pcp, val)	__um_pcp_write(pcp, val)
++#define this_cpu_write_8(pcp, val)	__um_pcp_write(pcp, val)
++
++#define this_cpu_add_1(pcp, val)	__um_pcp(__um_pcp_add_8, pcp, val)
++#define this_cpu_add_2(pcp, val)	__um_pcp(__um_pcp_add_16, pcp, val)
++#define this_cpu_add_4(pcp, val)	__um_pcp(__um_pcp_add_32, pcp, val)
++#define this_cpu_add_8(pcp, val)	__um_pcp(__um_pcp_add_64, pcp, val)
++#define this_cpu_and_1(pcp, val)	__um_pcp(__um_pcp_and_8, pcp, val)
++#define this_cpu_and_2(pcp, val)	__um_pcp(__um_pcp_and_16, pcp, val)
++#define this_cpu_and_4(pcp, val)	__um_pcp(__um_pcp_and_32, pcp, val)
++#define this_cpu_and_8(pcp, val)	__um_pcp(__um_pcp_and_64, pcp, val)
++#define this_cpu_or_1(pcp, val)		__um_pcp(__um_pcp_or_8, pcp, val)
++#define this_cpu_or_2(pcp, val)		__um_pcp(__um_pcp_or_16, pcp, val)
++#define this_cpu_or_4(pcp, val)		__um_pcp(__um_pcp_or_32, pcp, val)
++#define this_cpu_or_8(pcp, val)		__um_pcp(__um_pcp_or_64, pcp, val)
++#define this_cpu_add_return_1(pcp, val)	__um_pcp_ret(__um_pcp_add_8, pcp, val)
++#define this_cpu_add_return_2(pcp, val)	__um_pcp_ret(__um_pcp_add_16, pcp, val)
++#define this_cpu_add_return_4(pcp, val)	__um_pcp_ret(__um_pcp_add_32, pcp, val)
++#define this_cpu_add_return_8(pcp, val)	__um_pcp_ret(__um_pcp_add_64, pcp, val)
++
++#define this_cpu_xchg_1(pcp, val)	xchg_relaxed(raw_cpu_ptr(&(pcp)), val)
++#define this_cpu_xchg_2(pcp, val)	xchg_relaxed(raw_cpu_ptr(&(pcp)), val)
++#define this_cpu_xchg_4(pcp, val)	xchg_relaxed(raw_cpu_ptr(&(pcp)), val)
++#define this_cpu_xchg_8(pcp, val)	xchg_relaxed(raw_cpu_ptr(&(pcp)), val)
++#define this_cpu_cmpxchg_1(pcp, o, n)	cmpxchg_relaxed(raw_cpu_ptr(&(pcp)), o, n)
++#define this_cpu_cmpxchg_2(pcp, o, n)	cmpxchg_relaxed(raw_cpu_ptr(&(pcp)), o, n)
++#define this_cpu_cmpxchg_4(pcp, o, n)	cmpxchg_relaxed(raw_cpu_ptr(&(pcp)), o, n)
++#define this_cpu_cmpxchg_8(pcp, o, n)	cmpxchg_relaxed(raw_cpu_ptr(&(pcp)), o, n)
++#define this_cpu_cmpxchg64(pcp, o, n)	this_cpu_cmpxchg_8(pcp, o, n)
++#endif /* CONFIG_UM_PERCPU_ATOMIC */
++
++#include <asm-generic/percpu.h>
++
++#endif
+diff --git a/arch/um/include/asm/Kbuild b/arch/um/include/asm/Kbuild
+index 30fa8a745..ac8f9d908 100644
+--- a/arch/um/include/asm/Kbuild
++++ b/arch/um/include/asm/Kbuild
+@@ -20,9 +20,10 @@ generic-y += mmiowb.h
+ ifneq ($(HEADER_ARCH),arm64)
+ generic-y += module.h
+ generic-y += module.lds.h
++# and its own this_cpu_add() (arch/arm64/um/asm/percpu.h)
++generic-y += percpu.h
+ endif
+ generic-y += parport.h
+-generic-y += percpu.h
+ generic-y += percpu_types.h
+ generic-y += preempt.h
+ generic-y += ring_buffer.h

@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #define __init
+#define UINT_MAX (~0U)
 #define PAGE_SHIFT 12
 #define MB_TO_PAGES(mb) ((mb) << (20 - PAGE_SHIFT))
 #define PAGES_TO_MB(n) ((n) >> (20 - PAGE_SHIFT))
@@ -27,10 +28,12 @@ static inline char *kasprintf(int g, const char *f, ...) { char *s; va_list a; v
 #define scnprintf snprintf
 
 enum { NR_ACTIVE_FILE, NR_INACTIVE_FILE, NR_FILE_MAPPED, NR_FILE_DIRTY, NR_WRITEBACK, NR_ANON_MAPPED, NR_SHMEM, NR_UNEVICTABLE,
-       NR_SLAB_RECLAIMABLE_B, NR_SLAB_UNRECLAIMABLE_B, NR_PAGETABLE, NR_KERNEL_STACK_KB, WORKINGSET_REFAULT_FILE, NR_STATS };
+       NR_SLAB_RECLAIMABLE_B, NR_SLAB_UNRECLAIMABLE_B, NR_PAGETABLE, NR_KERNEL_STACK_KB, NR_ZSPAGES, WORKINGSET_REFAULT_FILE, NR_STATS };
 extern unsigned long stat[NR_STATS];
 #define global_node_page_state(i) stat[i]
 #define global_node_page_state_pages(i) stat[i]
+#define global_zone_page_state(i) stat[i]
+#define IS_ENABLED(x) 1
 #define totalram_pages() (6018ul << 8)
 #define nr_free_pages() (90ul << 8)
 static inline unsigned long um_erofs_zcache(void) { return 120ul << 8; }

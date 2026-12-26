@@ -1,0 +1,132 @@
+Subject: [PATCH] um: profile mem2: thread stacks, per-CPU lists, what was never free, and swap
+
+"cohost: profile mem" says how much is free, file cache, anonymous, slab and
+page tables. On a phone that came to 450 to 650 MB less than the memory the
+system has. Say the rest: the kernel stacks, entry stacks and host TLS blocks
+of the tasks (112 kB each with a thread, 3478 of them there), percpu memory,
+the per-CPU free lists, what the buddy allocator never got, and what is left.
+Also the active and inactive lists, and swap with what it takes compressed.
+
+A line of its own, so nothing that reads the old one changes. It is read
+without a lock, like that.
+
+PROF_LINES: 14 sections with this one, and "sched" and "pin" make it 16.
+
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+index 6a773a34b..6956cfc21 100644
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -63,11 +63,13 @@
+ #include <linux/proc_fs.h>
+ #include <linux/sched.h>
+ #include <linux/sched/mm.h>
++#include <linux/sched/stat.h>
+ #include <linux/sched/task.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+ #include <linux/sort.h>
+ #include <linux/spinlock.h>
++#include <linux/swap.h>
+ #include <linux/vmalloc.h>
+ #include <linux/vmstat.h>
+ #include <linux/workqueue.h>
+@@ -686,7 +688,11 @@ void cohost_prof_room(int tables, bool all)
+  * cohost_wd_counters()): it reads and formats, and calls nothing that takes
+  * a lock or looks at current. Or for a reader of /proc/cohost.
+  */
+-#define PROF_LINES	15
++/*
++ * As many as all the sections of a report may begin: with fewer the last ones
++ * are left out and nothing says so. tests/proflines adds them up.
++ */
++#define PROF_LINES	16
+ #define PROF_COLS	560	/* with the 0 at the end; the app's digest keeps 600 of a line */
+ #define PROF_HEAD	"cohost: profile "
+ 
+@@ -1080,7 +1086,7 @@ enum {
+ 	PROF_KERN_RETRIES, PROF_KERN_DROPS, PROF_KERN_FAILS, PROF_KFAULT_DROPS,
+ 	/* mm/: pages, but for the stalls and the major faults */
+ 	PROF_SCAN_KSWAPD, PROF_STEAL_KSWAPD, PROF_SCAN_DIRECT, PROF_STEAL_DIRECT,
+-	PROF_REFAULT_FILE, PROF_STALLS, PROF_MAJFAULT, PROF_SWPIN, PROF_SWPOUT,
++	PROF_REFAULT_FILE, PROF_REFAULT_ANON, PROF_STALLS, PROF_MAJFAULT, PROF_SWPIN, PROF_SWPOUT,
+ 	PROF_CNTS
+ };
+ 
+@@ -1132,6 +1138,7 @@ static void prof_cnt_read_more(long *v)
+ 	v[PROF_SCAN_DIRECT] = global_node_page_state(PGSCAN_DIRECT);
+ 	v[PROF_STEAL_DIRECT] = global_node_page_state(PGSTEAL_DIRECT);
+ 	v[PROF_REFAULT_FILE] = global_node_page_state(WORKINGSET_REFAULT_FILE);
++	v[PROF_REFAULT_ANON] = global_node_page_state(WORKINGSET_REFAULT_ANON);
+ 	v[PROF_STALLS] = 0;
+ 	for (i = 0; i < MAX_NR_ZONES; i++)
+ 		v[PROF_STALLS] += prof_vm_event(ALLOCSTALL_NORMAL - ZONE_NORMAL + i);
+@@ -1260,7 +1267,60 @@ static void prof_put_mem(struct prof_text *t, const long *v)
+ }
+ 
+ /*
+- * Four lines that say why, where "waits" only says how long. v: the counters since
++ * Where the rest of the memory is: what "mem" leaves out, and how much of the
++ * anonymous memory and of the file cache is on the inactive lists. A phone's log
++ * was 450 to 650 MB short of the memory it had: "stacks" are the kernel's own and
++ * those of the host threads behind the tasks (cohost_stat_held has both of a
++ * borrower's and a thread's entry stack and host TLS, not a thread's kernel
++ * stack), and what the per-CPU lists hold is neither free nor used.
++ * boot: never the buddy allocator's. other: what no counter here knows of (stack
++ * pools, a driver's pages).
++ *
++ * swap: what the pages in it took before, and "zs" what they take now. Refault anon
++ * counts pages, like "swap in" of the mem line, but only those that came back so
++ * soon that it would have been better to leave them.
++ */
++static void prof_put_mem2(struct prof_text *t, const long *v)
++{
++	unsigned long pcp = 0, stacks, known, held = atomic_long_read(&cohost_stat_held) >> PAGE_SHIFT;
++	unsigned long tasks = nr_threads, kstack = global_node_page_state(NR_KERNEL_STACK_KB) >>
++						   (PAGE_SHIFT - 10);
++	unsigned long swap = total_swap_pages, zs = 0;
++	struct zone *zone;
++	int cpu;
++
++	for_each_populated_zone(zone)
++		for_each_online_cpu(cpu)
++			pcp += max(READ_ONCE(per_cpu_ptr(zone->per_cpu_pageset, cpu)->count), 0);
++#if IS_ENABLED(CONFIG_ZSMALLOC)
++	zs = global_zone_page_state(NR_ZSPAGES);
++#endif
++	stacks = kstack + held;
++	known = global_zone_page_state(NR_FREE_PAGES) + global_node_page_state(NR_FILE_PAGES) +
++		global_node_page_state(NR_ANON_MAPPED) +
++		global_node_page_state_pages(NR_SLAB_RECLAIMABLE_B) +
++		global_node_page_state_pages(NR_SLAB_UNRECLAIMABLE_B) +
++		global_node_page_state(NR_PAGETABLE) + pcp + stacks + pcpu_nr_pages() + zs;
++
++	prof_section(t, "mem2", 1);
++	prof_item(t, " mb boot %lu tasks %lu stacks %lu percpu %lu pcp %lu",
++		  prof_mb(get_num_physpages() - totalram_pages()), tasks, prof_mb(stacks),
++		  prof_mb(pcpu_nr_pages()), prof_mb(pcp));
++	prof_item(t, " other %lu", prof_mb(totalram_pages() - min(known, totalram_pages())));
++	prof_item(t, "; anon active %lu inactive %lu file active %lu inactive %lu unevictable %lu",
++		  prof_mb(global_node_page_state(NR_ACTIVE_ANON)),
++		  prof_mb(global_node_page_state(NR_INACTIVE_ANON)),
++		  prof_mb(global_node_page_state(NR_ACTIVE_FILE)),
++		  prof_mb(global_node_page_state(NR_INACTIVE_FILE)),
++		  prof_mb(global_node_page_state(NR_UNEVICTABLE)));
++	prof_item(t, "; swap %lu used %lu zs %lu", prof_mb(swap),
++		  prof_mb(swap - min_t(unsigned long, swap, max(get_nr_swap_pages(), 0L))),
++		  prof_mb(zs));
++	prof_item(t, " refault anon %ld; lru_gen %d", v[PROF_REFAULT_ANON], lru_gen_enabled());
++}
++
++/*
++ * Five lines that say why, where "waits" only says how long. v: the counters since
+  * the last report.
+  */
+ static void prof_put_more(struct prof_text *t, const long *v, int buf)
+@@ -1300,6 +1360,7 @@ static void prof_put_more(struct prof_text *t, const long *v, int buf)
+ 	prof_put_rooms(t, buf);
+ 
+ 	prof_put_mem(t, v);
++	prof_put_mem2(t, v);
+ }
+ 
+ /*

@@ -70,7 +70,7 @@ typedef struct{long c;}atomic_long_t; typedef struct{int c;}atomic_t;
 #define ALIGN_DOWN(a,n) ((a)&~((unsigned long)(n)-1))
 #define rounddown_pow_of_two(n) (1u<<(31-__builtin_clz(n)))
 #define atomic_long_read(a) __atomic_load_n(&(a)->c,__ATOMIC_RELAXED)
-#define WARN_ON_ONCE(x) do{if(x)die("WARN " #x);}while(0)
+#define WARN_ON_ONCE(x) ({if(x)die("WARN " #x);0;})
 #define WARN_ONCE(x,...) WARN_ON_ONCE(x)
 #define pr_warn_ratelimited(...) do{}while(0)
 /* what is only for the log: kernel/cohost_prof.c, maps_count.c */
@@ -130,10 +130,10 @@ struct vm_area_struct{struct mm_struct*vm_mm;unsigned long vm_start,vm_end,vm_fl
 #define VM_EXEC 4
 struct mm_struct{pgd_t*pgd;atomic_t mm_users,tlb_flush_pending;spinlock_t page_table_lock;
  pthread_mutex_t mx;pthread_cond_t cv;int rd,wr,ww;
- struct{struct mm_id id;spinlock_t sync_tlb_lock;struct um_sync_ranges sync_ranges;int sync_fine;struct um_sync_range sync_cleared;unsigned long drop_at;int cohost,cohost_home;}context;};
+ struct{struct mm_id id;spinlock_t sync_tlb_lock;struct um_sync_ranges sync_ranges;int sync_fine;struct um_sync_range sync_cleared;unsigned long drop_at;int cohost,cohost_home;unsigned int table_moves;}context;};
 static struct mm_struct init_mm, themm; struct os_cohost_home{int wake;};
 /* one of the kernel's tasks, where a test has them (entry_test.c); else a thread is one */
-struct task_struct{struct mm_struct*mm;int __state,cpu,on_cpu,on_rq;struct{struct{unsigned long mmaps,pages,pop_from,pop_to;}flt;struct task_struct*prev_sched;long switch_buf;struct os_cohost_home*cohost_home;}thread;struct os_cohost_home home;int nr;};
+struct task_struct{struct mm_struct*mm;int __state,cpu,on_cpu,on_rq;struct{struct{unsigned long mmaps,pages,pop_from,pop_to;int in;}flt;struct task_struct*prev_sched;long switch_buf;struct os_cohost_home*cohost_home;}thread;struct os_cohost_home home;int nr;};
 #define um_block_sync(f,t) do{}while(0)
 #define um_populate_run(a,b,c,d) do{}while(0)
  static __thread struct task_struct me_; 
@@ -146,9 +146,11 @@ static void mmap_write_lock(struct mm_struct*m){pthread_mutex_lock(&m->mx);m->ww
 static void mmap_write_unlock(struct mm_struct*m){pthread_mutex_lock(&m->mx);m->wr=0;pthread_cond_broadcast(&m->cv);pthread_mutex_unlock(&m->mx);}
 static void mmap_write_downgrade(struct mm_struct*m){pthread_mutex_lock(&m->mx);m->wr=0;m->rd++;pthread_cond_broadcast(&m->cv);pthread_mutex_unlock(&m->mx);}
 #define mm_tlb_flush_pending(m) (atomic_read(&(m)->tlb_flush_pending)>0)
+#ifndef NT
 #define NT 14	/* page tables; one VMA each */
 static const unsigned long tbase[NT]={0x10000000UL,0x40000000UL,0x40200000UL,0x40400000UL,0x40a00000UL,0x7f000000UL,0x100000000UL,
  0x2000000000UL,0x2000200000UL,0x8000000000UL,0x8000200000UL,0x9000000000UL,0x18000000000UL,0x1ffffe00000UL};
+#endif
 static struct vm_area_struct vmas[NT]; static int vma_on[NT];
 static struct vm_area_struct*vma_lookup(struct mm_struct*m,unsigned long a){for(int k=0;k<NT;k++)if(a-tbase[k]<PMD_SIZE)return READ_ONCE(vma_on[k])?&vmas[k]:0;return 0;}
 #define VMA_ITERATOR(vmi,mm,a) int vmi=-1
@@ -237,6 +239,12 @@ static unsigned long shadow_; /* cohost_svc=: what is mapped instead of the page
 #define cohost_phys_of(m,a,p) (pte_val(p)&PAGE_MASK)
 static long prof[64];
 #define um_prof_add(i,n) ((void)__sync_fetch_and_add(&prof[i],(n)))
+/* kernel/launch_stat.c: tests/launch */
+#define um_launch_add(mm,i,n) ((void)(n))
+#define cohost_prof_run(to) ((void)(to))
+#define smp_wmb() __sync_synchronize()
+#define smp_rmb() __sync_synchronize()
+#define vma_is_anonymous(v) 1
 #include "prof.inc"
 #define msecs_to_jiffies(x) 1
 static void schedule_timeout_uninterruptible(int x){usleep(50);}

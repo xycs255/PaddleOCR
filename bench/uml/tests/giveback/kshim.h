@@ -46,7 +46,7 @@ extern int bad, checks;
 extern unsigned long long physmem_size;
 int phys_mapping(unsigned long phys, unsigned long long *off);
 
-struct page { bool buddy; unsigned char order; int next, prev; };
+struct page { bool buddy; unsigned char order; int next, prev, head, fl; };
 struct zone { pthread_mutex_t lock; unsigned long zone_start_pfn, end, min, nr_free; int head[MAX_PAGE_ORDER + 1], tail[MAX_PAGE_ORDER + 1]; };
 struct shared { struct zone zone; struct page page[NPAGES]; long lost, dirty, rounds; int stop, held; };
 extern struct shared *sh;
@@ -74,7 +74,24 @@ extern bool poisoning;
 enum { NR_ACTIVE_FILE, NR_INACTIVE_FILE, NR_FILE_MAPPED, NR_FILE_DIRTY, NR_WRITEBACK };
 extern unsigned long vmstat[5], drop_asked;
 #define global_node_page_state(i) vmstat[i]
+#ifdef HAVE_STEP
+unsigned long um_drop_file_cache(unsigned long nr, unsigned int max_ms, bool little);
+#else
 unsigned long um_drop_file_cache(unsigned long nr, unsigned int max_ms);
+#endif
+extern bool mglru;
+#define lru_gen_enabled() mglru
+// ... and with large folios (-DUM_FILE_ORDER_MAX) flags of its pages, too
+struct folio { struct page page; };
+enum { F_LRU = 1, F_MAPPED = 2, F_ANON = 4, F_DIRTY = 8, F_WB = 16, F_UNEVICTABLE = 32 };
+#define page_folio(p) ((struct folio *)&sh->page[(p)->head])
+#define folio_test_lru(f) (!!((f)->page.fl & F_LRU))
+#define folio_mapped(f) (!!((f)->page.fl & F_MAPPED))
+#define folio_is_file_lru(f) (!((f)->page.fl & F_ANON))
+#define folio_test_dirty(f) (!!((f)->page.fl & F_DIRTY))
+#define folio_test_writeback(f) (!!((f)->page.fl & F_WB))
+#define folio_test_unevictable(f) (!!((f)->page.fl & F_UNEVICTABLE))
+extern int um_file_order, um_file_order_rw;
 
 // arch/um/os-Linux/file.c: the three used here are cut out of it, fallocate() goes through this
 struct uml_stat { unsigned long long ust_blocks; };

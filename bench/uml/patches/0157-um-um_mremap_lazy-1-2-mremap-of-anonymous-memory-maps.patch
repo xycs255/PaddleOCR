@@ -1,0 +1,346 @@
+Subject: [PATCH] um: um_mremap_lazy=1, 2: mremap() of anonymous memory maps nothing
+
+ART's collector moves its heap with one mremap() while all threads are
+stopped. Every PTE got its mark at the new address, and the sync at the
+end of the call mapped each run of pages that lie together with an
+mmap() of its own: thousands of host calls in the pause.
+
+1: the host drops the whole target first, with one munmap(), and the
+PTEs go there without marks: "present, no mark, not mapped", which a
+touch cures, with its neighbours. The munmap() cannot be left out: of a
+process with one thread, what was at the target is unmapped by the next
+sync only, by the marks that are overwritten here. If the host refuses
+it, all goes the old way.
+
+2: also, page tables that go as a whole do (HAVE_MOVE_PMD). A table can
+be at another address now while uaccess has a pointer into it, so moves
+are counted and pte_still() looks at that, too.
+
+Only for anonymous memory without VM_EXEC that current's own borrower
+maps. 0, the default: as before.
+
+diff --git a/arch/um/Kconfig b/arch/um/Kconfig
+index c2c10af65..403d4eb6c 100644
+--- a/arch/um/Kconfig
++++ b/arch/um/Kconfig
+@@ -23,6 +23,7 @@ config UML
+ 	select HAVE_ARCH_KASAN_VMALLOC if HAVE_ARCH_KASAN
+ 	select HAVE_ARCH_SECCOMP_FILTER
+ 	select HAVE_ASM_MODVERSIONS
++	select HAVE_MOVE_PMD if 64BIT	# only with um_mremap_lazy=2
+ 	select HAVE_UID16
+ 	select HAVE_DEBUG_KMEMLEAK
+ 	select HAVE_DEBUG_BUGVERBOSE
+diff --git a/arch/um/include/asm/mmu.h b/arch/um/include/asm/mmu.h
+index fd069119b..60e31b020 100644
+--- a/arch/um/include/asm/mmu.h
++++ b/arch/um/include/asm/mmu.h
+@@ -69,6 +69,11 @@ typedef struct mm_context {
+ 	unsigned int prefault_level;
+ 	int maps_counted;	/* um_count_maps() */
+ 	int launch;		/* asm/um_launch.h */
++	/*
++	 * um_mremap_lazy=2: page tables of this mm that went to another address,
++	 * counted with its page_table_lock held. See pte_still(), skas/uaccess.c.
++	 */
++	unsigned int table_moves;
+ } mm_context_t;
+ 
+ #define INIT_MM_CONTEXT(mm)						\
+diff --git a/arch/um/include/asm/pgtable.h b/arch/um/include/asm/pgtable.h
+index 6d6c58757..095689480 100644
+--- a/arch/um/include/asm/pgtable.h
++++ b/arch/um/include/asm/pgtable.h
+@@ -345,6 +345,32 @@ extern void um_flush_spurious_fault(struct vm_area_struct *vma,
+ struct mm_struct;
+ extern pte_t *virt_to_pte(struct mm_struct *mm, unsigned long addr);
+ 
++/* um_mremap_lazy=, kernel/tlb.c: how mm/mremap.c moves page tables */
++#define arch_move_begin(vma, old, new, len)	um_move_begin(vma, new, len)
++#define arch_move_set_ptes(how, mm, addr, ptep, pte, nr) \
++	um_move_set_ptes(how, mm, addr, ptep, pte, nr)
++#define arch_move_pmd(how)			((how) > 1)
++#define arch_move_pmd_done(how, mm, addr, pmdp)	um_move_pmd_done(mm, addr, pmdp)
++extern int um_move_begin(struct vm_area_struct *vma, unsigned long new, unsigned long len);
++extern void um_move_pmd_done(struct mm_struct *mm, unsigned long addr, pmd_t *pmdp);
++
++/* the PTEs of a move whose target the host does not map, see um_move_begin() */
++static inline void um_move_set_ptes(int how, struct mm_struct *mm, unsigned long addr,
++				    pte_t *ptep, pte_t pte, int nr)
++{
++	if (!how || !pte_present(pte)) {
++		set_ptes(mm, addr, ptep, pte, nr);
++		return;
++	}
++	for (;;) {
++		WRITE_ONCE(*ptep, pte_mkuptodate(pte));
++		if (--nr == 0)
++			break;
++		ptep++;
++		pte = __pte(pte_val(pte) + (1UL << PFN_PTE_SHIFT));
++	}
++}
++
+ #define update_mmu_cache(vma,address,ptep) do {} while (0)
+ #define update_mmu_cache_range(vmf, vma, address, ptep, nr) do {} while (0)
+ 
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+index 3e8e6e85c..6492b4782 100644
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -74,6 +74,12 @@ struct um_sync_stats {
+ };
+ extern struct um_sync_stats um_sync_stats;
+ /* "flush_skip" */
++/* um_mremap_lazy: mremap()s that mapped nothing, their pages, page tables moved whole */
++struct um_move_stats {
++	atomic_long_t calls, pages, tables;
++};
++extern struct um_move_stats um_move_stats;
++
+ struct um_flush_stats {
+ 	atomic_long_t young, young_sent;	/* cohost_young_flush */
+ 	atomic_long_t spurious, spurious_sent;	/* cohost_spurious_flush */
+diff --git a/arch/um/kernel/fault_stat.c b/arch/um/kernel/fault_stat.c
+index 436f28853..29eb16710 100644
+--- a/arch/um/kernel/fault_stat.c
++++ b/arch/um/kernel/fault_stat.c
+@@ -187,4 +187,7 @@ void um_fault_stat_show(struct seq_file *m, const char *prefix)
+ 		   atomic_long_read(&um_flush_stats.spurious_sent),
+ 		   atomic_long_read(&um_flush_stats.unmap),
+ 		   atomic_long_read(&um_flush_stats.unmap_idle));
++	seq_printf(m, "%smremap_lazy calls %ld pages %ld tables %ld\n", prefix,
++		   atomic_long_read(&um_move_stats.calls), atomic_long_read(&um_move_stats.pages),
++		   atomic_long_read(&um_move_stats.tables));
+ }
+diff --git a/arch/um/kernel/skas/uaccess.c b/arch/um/kernel/skas/uaccess.c
+index 82ddc62c5..d1381c947 100644
+--- a/arch/um/kernel/skas/uaccess.c
++++ b/arch/um/kernel/skas/uaccess.c
+@@ -25,8 +25,9 @@
+  * once, and the tables stay what they are, with no page in them, until the
+  * RCU read side ends: all levels are freed through tlb_remove_table(), which
+  * waits for that (MMU_GATHER_RCU_TABLE_FREE), an emptied one under a live VMA
+- * (PT_RECLAIM) like the rest. A table is never moved to another address
+- * either (no HAVE_MOVE_PMD), so a PTE that is present belongs to addr.
++ * (PT_RECLAIM) like the rest. But with um_mremap_lazy=2 a table can have gone
++ * to another address meanwhile, with its PTEs as they were. Who must know that
++ * a PTE is still addr's looks at table_moves, see pte_still().
+  */
+ pte_t *virt_to_pte(struct mm_struct *mm, unsigned long addr)
+ {
+@@ -125,12 +126,22 @@ static inline bool pte_usable(pte_t pte, int is_write)
+ 	       (!is_write || (pte_write(pte) && pte_dirty(pte)));
+ }
+ 
+-/* Does it still, and is it the same page? The other bits do not matter. */
+-static inline bool pte_still(pte_t *ptep, unsigned long pfn, int is_write)
++/*
++ * Does it still, and is it the same page? The other bits do not matter. moves:
++ * mm->context.table_moves from before the page tables were walked. A move
++ * clears the entry of the table, then counts, both before the mremap() that
++ * did it returns: a walk after the count does not find the table there, and
++ * for one before it the count has changed here. Without that a write could
++ * go to a page that is at another address by now, and somebody else's memory.
++ */
++static inline bool pte_still(struct mm_struct *mm, unsigned int moves, pte_t *ptep,
++			     unsigned long pfn, int is_write)
+ {
+ 	pte_t pte = ptep_get(ptep);
+ 
+-	return pte_usable(pte, is_write) && pte_pfn(pte) == pfn;
++	smp_rmb();
++	return pte_usable(pte, is_write) && pte_pfn(pte) == pfn &&
++	       READ_ONCE(mm->context.table_moves) == moves;
+ }
+ 
+ static inline void *pfn_kaddr(unsigned long pfn, unsigned long addr)
+@@ -249,6 +260,7 @@ static int do_op_one_page(unsigned long addr, unsigned long len, int is_write,
+ 	struct mm_struct *mm = current->mm;
+ 	struct folio *folio, *written = NULL;
+ 	unsigned long pfn, written_pfn = 0;
++	unsigned int moves;
+ 	int round, n;
+ 	pte_t *ptep, pte;
+ 
+@@ -256,6 +268,7 @@ static int do_op_one_page(unsigned long addr, unsigned long len, int is_write,
+ 		if (unlikely(round))
+ 			um_prof_add(round == 1 ? UM_UA_FAULTS : UM_UA_AGAIN, 1);
+ 		rcu_read_lock();
++		moves = smp_load_acquire(&mm->context.table_moves);
+ 		ptep = virt_to_pte(mm, addr);
+ 		pte = ptep ? ptep_get(ptep) : __pte(0);
+ 		if (unlikely(!pte_usable(pte, is_write))) {
+@@ -302,7 +315,7 @@ static int do_op_one_page(unsigned long addr, unsigned long len, int is_write,
+ 		}
+ 
+ 		folio = get_pfn_folio(pfn);
+-		if (unlikely(!folio || !pte_still(ptep, pfn, is_write))) {
++		if (unlikely(!folio || !pte_still(mm, moves, ptep, pfn, is_write))) {
+ 			rcu_read_unlock();
+ 			if (folio)
+ 				folio_put(folio);
+@@ -317,7 +330,7 @@ static int do_op_one_page(unsigned long addr, unsigned long len, int is_write,
+ 		n = run_op(pfn, addr, len, op, off, arg);
+ 		if (is_write) {
+ 			smp_mb();	/* our data, then the PTE */
+-			if (unlikely(!pte_still(ptep, pfn, is_write))) {
++			if (unlikely(!pte_still(mm, moves, ptep, pfn, is_write))) {
+ 				rcu_read_unlock();
+ 				written = folio;
+ 				written_pfn = pfn;
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 545e33391..730684352 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -2094,6 +2094,70 @@ void um_cohost_flush_user(struct mm_struct *mm, unsigned long start,
+ 	}
+ }
+ 
++/*
++ * um_mremap_lazy=<n> (kernel command line, or /sys/module/kernel/parameters at
++ * run time; 0, off, by default): mremap() of a co-hosted process's anonymous
++ * memory maps nothing.
++ *
++ * ART's garbage collector moves the pages of its heap that way with all threads
++ * stopped, all of it at once. A PTE at its new address has a mark, so the sync at
++ * the end of the call maps every page there, one mmap() for each run of pages
++ * that happen to lie together: thousands, in the pause. With 1 the PTEs get no
++ * mark, and a page is mapped when it is touched, with its neighbours
++ * (cohost_around). With 2 a page table that is moved whole keeps its PTEs, and
++ * only the entry above it changes, as real hardware has it.
++ *
++ * "Present, no mark, not mapped" is a state every PTE may be in. What must not
++ * be is "no mark, and mapped as something else": the target was unmapped just
++ * now, or it is where the collector had its last round, and the munmap() of a
++ * process with a single thread leaves that to the next sync, by marks -- which
++ * are overwritten here. So first of all the host drops the target. Until the
++ * PTEs are there nobody maps anything in it: it has no present PTE, a fault
++ * there waits for the mmap lock, which is held for writing, and only this
++ * process maps the mm. If the host refuses that (vm.max_map_count, for a hole
++ * in a mapping), all goes the old way.
++ *
++ * The old addresses are marked and flushed as ever. Not for memory that may
++ * have code in it: cohost_svc= and the guest's own compilers know those pages
++ * by their address. Not for exec's move of the stack: its mm has no home yet.
++ */
++static int um_mremap_lazy;
++core_param(um_mremap_lazy, um_mremap_lazy, int, 0644);
++
++int um_move_begin(struct vm_area_struct *vma, unsigned long new, unsigned long len)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	int how = clamp(READ_ONCE(um_mremap_lazy), 0, 2);
++
++	if (likely(!how) || mm != current->mm || !mm->context.cohost ||
++	    !vma_is_anonymous(vma) || (vma->vm_flags & VM_EXEC) || !os_cohost_is_borrower() ||
++	    READ_ONCE(mm->context.cohost_home) != os_cohost_host_pid())
++		return 0;
++	if (os_cohost_drop(new, len))
++		return 0;
++	atomic_long_inc(&um_move_stats.calls);
++	atomic_long_add(len >> PAGE_SHIFT, &um_move_stats.pages);
++	return how;
++}
++
++/*
++ * The page table of what was moved is at addr now, the old entry is clear, and
++ * the page table lock is held. The new entry can have a mark, for what was
++ * there before: that is unmapped already, and a sync would unmap 2 MiB for
++ * nothing. The table's own PTEs can have marks from before the move: those are
++ * for the next sync, which needs to know where they are.
++ */
++void um_move_pmd_done(struct mm_struct *mm, unsigned long addr, pmd_t *pmdp)
++{
++	pmd_val(*pmdp) &= ~(unsigned long) _PAGE_NEEDSYNC;
++	um_tlb_mark_sync(mm, addr, addr + PMD_SIZE);
++	/* after the old entry is clear, and before anybody can rely on the move: pte_still() */
++	smp_wmb();
++	WRITE_ONCE(mm->context.table_moves, mm->context.table_moves + 1);
++	smp_mb();
++	atomic_long_inc(&um_move_stats.tables);
++}
++
+ /*
+  * cohost_shoot_skip=1 (kernel command line, or /sys/module/kernel/parameters
+  * at run time; 0, off, by default): no signal to a home of whose mm no CPU runs
+@@ -2140,6 +2204,7 @@ static int cohost_shoot_skip;
+ core_param(cohost_shoot_skip, cohost_shoot_skip, int, 0644);
+ struct um_cur_mm um_cur_mm[NR_CPUS];
+ struct um_flush_stats um_flush_stats;
++struct um_move_stats um_move_stats;
+ 
+ static bool mm_runs_nowhere(struct mm_struct *mm)
+ {
+diff --git a/mm/internal.h b/mm/internal.h
+index 942f03efa..34654ee38 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -53,6 +53,7 @@ struct pagetable_move_control {
+ 
+ 	bool need_rmap_locks; /* Do rmap locks need to be taken? */
+ 	bool for_stack; /* Is this an early temp stack being moved? */
++	int arch; /* What arch_move_begin() said. */
+ };
+ 
+ #define PAGETABLE_MOVE(name, old_, new_, old_addr_, new_addr_, len_)	\
+diff --git a/mm/mremap.c b/mm/mremap.c
+index e9c8b1d05..dd5cf555b 100644
+--- a/mm/mremap.c
++++ b/mm/mremap.c
+@@ -194,6 +194,19 @@ static int mremap_folio_pte_batch(struct vm_area_struct *vma, unsigned long addr
+ 	return folio_pte_batch_flags(folio, NULL, ptep, &pte, max_nr, FPB_RESPECT_WRITE);
+ }
+ 
++/*
++ * How the architecture wants a move done. begin: before anything moves, with
++ * the mmap lock held for writing; what it returns is handed to the others and
++ * is 0 for the usual way. pmd: may whole page tables move? pmd_done: one has,
++ * its page table locks still held, before the flush of the old range.
++ */
++#ifndef arch_move_begin
++#define arch_move_begin(vma, old_addr, new_addr, len)	0
++#define arch_move_set_ptes(how, mm, addr, ptep, pte, nr) set_ptes(mm, addr, ptep, pte, nr)
++#define arch_move_pmd(how)				true
++#define arch_move_pmd_done(how, mm, addr, pmdp)		do { } while (0)
++#endif
++
+ static int move_ptes(struct pagetable_move_control *pmc,
+ 		unsigned long extent, pmd_t *old_pmd, pmd_t *new_pmd)
+ {
+@@ -301,7 +314,7 @@ static int move_ptes(struct pagetable_move_control *pmc,
+ 				else
+ 					pte = pte_swp_clear_uffd_wp(pte);
+ 			}
+-			set_ptes(mm, new_addr, new_ptep, pte, nr_ptes);
++			arch_move_set_ptes(pmc->arch, mm, new_addr, new_ptep, pte, nr_ptes);
+ 		}
+ 	}
+ 
+@@ -407,6 +420,7 @@ static bool move_normal_pmd(struct pagetable_move_control *pmc,
+ 	VM_BUG_ON(!pmd_none(*new_pmd));
+ 
+ 	pmd_populate(mm, new_pmd, pmd_pgtable(pmd));
++	arch_move_pmd_done(pmc->arch, mm, pmc->new_addr, new_pmd);
+ 	flush_tlb_range(vma, pmc->old_addr, pmc->old_addr + PMD_SIZE);
+ out_unlock:
+ 	if (new_ptl != old_ptl)
+@@ -813,6 +827,9 @@ unsigned long move_page_tables(struct pagetable_move_control *pmc)
+ 	 */
+ 	try_realign_addr(pmc, PMD_MASK);
+ 
++	pmc->arch = pmc->for_stack ? 0 :
++		    arch_move_begin(pmc->old, pmc->old_addr, pmc->new_addr,
++				    pmc->old_end - pmc->old_addr);
+ 	flush_cache_range(pmc->old, pmc->old_addr, pmc->old_end);
+ 	mmu_notifier_range_init(&range, MMU_NOTIFY_UNMAP, 0, mm,
+ 				pmc->old_addr, pmc->old_end);
+@@ -857,7 +874,7 @@ unsigned long move_page_tables(struct pagetable_move_control *pmc)
+ 				continue;
+ 			split_huge_pmd(pmc->old, old_pmd, pmc->old_addr);
+ 		} else if (IS_ENABLED(CONFIG_HAVE_MOVE_PMD) &&
+-			   extent == PMD_SIZE) {
++			   extent == PMD_SIZE && arch_move_pmd(pmc->arch)) {
+ 			/*
+ 			 * If the extent is PMD-sized, try to speed the move by
+ 			 * moving at the PMD level if possible.

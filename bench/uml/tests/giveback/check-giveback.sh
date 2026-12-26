@@ -43,13 +43,22 @@ if [ $seen = 0 ]; then
 fi
 if [ ${#STEP[@]} -gt 0 ]; then
 	# a step that forgets the floor, and one that leaves its small order behind for the next request
-	for m in 's/cache > s->floor ? cache - s->floor : 0/cache/' 's/^\tgb_order = GB_ORDER;$//'; do
+	# the same with um_file_order= in the kernel (merged trees), and versions that take the counters' word for it,
+	# do not see that the cache gave nothing, or ask the multi-gen LRU
+	CF+=(-DUM_FILE_ORDER_MAX=5U)
+	gcc "${CF[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all -pthread -o "$OUT/giveback_large" "$HERE/giveback_test.c" "$OUT/oscalls.c"
+	ASAN_OPTIONS=detect_leaks=0 "$OUT/giveback_large" 0
+	n=0
+	for m in 's/cache > s->floor ? cache - s->floor : 0/cache/' 's/^\tgb_order = GB_ORDER;$//' \
+		's/file = min(file, gb_loose());/(void)gb_loose();/' 's/file && (um_file_order || um_file_order_rw)/file/' 's/!folio_mapped(folio) \&\&//' 's/!folio_test_unevictable(folio) \&\& //' \
+		's/s->dry = !gb.dropped;//' 's/cache >= SWAP_CLUSTER_MAX && lru_gen_enabled()/0/' 's/cache && lru_gen_enabled()/0/' 's/s->ms, true)/s->ms, false)/'; do
+		n=$((n + 1))
 		sed "$m" "$S/mm/um_give_back.c" > "$OUT/inc/um_give_back.c"
 		cmp -s "$S/mm/um_give_back.c" "$OUT/inc/um_give_back.c" && { echo "FAIL: nothing to break: $m"; exit 1; }
 		gcc "${CF[@]}" -pthread -o "$OUT/giveback_neg" "$HERE/giveback_test.c" "$OUT/oscalls.c"
-		"$OUT/giveback_neg" 100 > "$OUT/neg.out" 2>&1 && { echo "FAIL: not noticed: $m"; exit 1; }
+		"$OUT/giveback_neg" 0 > "$OUT/neg.out" 2>&1 && { echo "FAIL: not noticed: $m"; exit 1; }
 		grep -q '^FAIL.*giveback_test.c' "$OUT/neg.out" || { echo "FAIL: broke in another way: $m"; exit 1; }
 	done
-	echo "ok: two broken steps are noticed"
+	echo "ok: $n broken steps are noticed"
 fi
 echo "ok: a version that does not isolate the blocks loses pages, and the race test says so"

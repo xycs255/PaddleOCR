@@ -1,0 +1,67 @@
+Subject: [PATCH] binder: wake_here=1: the other end of a call gets the CPU of who wakes it
+
+wake_up_interruptible_sync() says that the waker is about to sleep, but the
+scheduler still prefers an idle CPU for the woken thread. A guest CPU that is
+idle is a host thread asleep, and the woken thread has another one: two cold
+wake-ups in a row, both ways, for each call. With binder.wake_here=1 the woken
+thread is queued where the waker is about to make room, if nothing else runs
+there. Off by default.
+
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+index 8f2ef1bd5..0ac2be6b9 100644
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -56,6 +56,7 @@
+ #include <linux/rbtree.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sched/mm.h>
++#include <linux/sched/stat.h>
+ #include <linux/seq_file.h>
+ #include <linux/string.h>
+ #include <linux/uaccess.h>
+@@ -578,6 +579,26 @@ static bool binder_available_for_proc_work_ilocked(struct binder_thread *thread)
+ 		binder_worklist_empty_ilocked(&thread->todo);
+ }
+ 
++/*
++ * binder.wake_here=1 (0, off, by default): the thread at the other end of a
++ * synchronous call gets the CPU of the one that wakes it, if that has nothing
++ * else to run. The waker sleeps next: for the answer, or for more work. The
++ * scheduler has the same hint in wake_up_interruptible_sync(), but it prefers
++ * any idle CPU, which is right where one is cheap to wake. Where a CPU is a
++ * thread of a host (UML), it takes two cold wake-ups there, one after the
++ * other, against one switch here.
++ */
++static bool binder_wake_here;
++module_param_named(wake_here, binder_wake_here, bool, 0644);
++
++static void binder_wake_sync(struct binder_thread *thread, bool sleeps)
++{
++	if (READ_ONCE(binder_wake_here) && sleeps && single_task_running())
++		__wake_up_on_current_cpu(&thread->wait, TASK_INTERRUPTIBLE, NULL);
++	else
++		wake_up_interruptible_sync(&thread->wait);
++}
++
+ static void binder_wakeup_poll_threads_ilocked(struct binder_proc *proc,
+ 					       bool sync)
+ {
+@@ -648,7 +669,7 @@ static void binder_wakeup_thread_ilocked(struct binder_proc *proc,
+ 
+ 	if (thread) {
+ 		if (sync)
+-			wake_up_interruptible_sync(&thread->wait);
++			binder_wake_sync(thread, true);
+ 		else
+ 			wake_up_interruptible(&thread->wait);
+ 		return;
+@@ -3774,7 +3795,8 @@ static void binder_transaction(struct binder_proc *proc,
+ 		binder_enqueue_thread_work_ilocked(target_thread, &t->work);
+ 		target_proc->outstanding_txns++;
+ 		binder_inner_proc_unlock(target_proc);
+-		wake_up_interruptible_sync(&target_thread->wait);
++		/* more work waits for this thread: a look, not a promise */
++		binder_wake_sync(target_thread, list_empty_careful(&proc->todo));
+ 		binder_free_transaction(in_reply_to);
+ 	} else if (!(t->flags & TF_ONE_WAY)) {
+ 		BUG_ON(t->buffer->async_transaction != 0);

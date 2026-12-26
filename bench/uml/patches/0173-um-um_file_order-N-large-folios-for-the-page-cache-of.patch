@@ -1,0 +1,800 @@
+Subject: [PATCH] um: um_file_order=N: large folios for the page cache of read-only file systems
+
+A page of a file costs a co-hosted guest an mmap() in the host, and one of the 65530
+mappings a process may have, unless the page beside it is beside it in memory as well. For
+single pages of the page cache that is luck: on a phone launcher, SystemUI and system_server
+were at the limit 30 s after boot, more than half of it files, 1.5 to 2 pages in a piece.
+
+EROFS and ext4 can do with folios of any size, but only with CONFIG_TRANSPARENT_HUGEPAGE:
+without it folio_split() and the counts of partly mapped folios are stubs. So arm64 has the
+config now, and says that the hardware has no huge pages, which is a state that mm/ knows:
+no /sys/kernel/mm/transparent_hugepage (bionic's linker asks it, and would align libraries
+to 2 MB), no khugepaged, no large anonymous or shared memory, and pmd_trans_huge() is 0.
+Addresses of mmap() and the errors of madvise() stay what they are without the config.
+
+- um_file_order=N, um_file_order_rw=N (0 to 5, 0 is the default): the largest folio, 2^N
+  pages, for files on file systems mounted read-only, and on all others. 0: single pages
+  as ever, and mm/readahead.c does the same as before, step by step.
+- With it readahead starts with folios of that size instead of growing up to it. A fault
+  in a file that misses a lot reads the one folio around it. MADV_WILLNEED takes whole ones.
+  MADV_RANDOM and small reads at random stay as small as they are.
+- EROFS does not add the rest of a compressed extent to the cache if that is but a part of
+  the next folio: there could be no whole one any more. It is decompressed again then; its
+  compressed block is kept.
+- No large folio is waited for. If there is none, it is a smaller one.
+- The config brings CONFIG_COMPACTION. um_compact=0 or 1; by default it goes with the two
+  above: without them it is as if it were not there. Never in the background by itself.
+
+"file_order" in /proc/cohost counts the folios by size, and those that were not to be had.
+
+What is different with the config, all switches off: struct zone and mm_struct (modules
+have to be built again), pageblocks of 2 MB instead of 4, lines with zeroes in meminfo and
+smaps.
+
+diff --git a/arch/arm64/um/Kconfig b/arch/arm64/um/Kconfig
+index d1874bcb2..94e5bb6ef 100644
+--- a/arch/arm64/um/Kconfig
++++ b/arch/arm64/um/Kconfig
+@@ -37,6 +37,11 @@ config UML_ARM64
+ 	# asm/lse.h here), which every aarch64 host runs in user space.
+ 	select HAVE_ALIGNED_STRUCT_PAGE
+ 	#
++	# Not for huge pages, of which there are none (asm/pgtable.h): for
++	# folios of up to 128 KB in the page cache, which the host maps in one
++	# piece (um_file_order=, mm/filemap.c). Off as long as that is 0.
++	select HAVE_ARCH_TRANSPARENT_HUGEPAGE
++	#
+ 	# perf_event_open(2) and, with it, tracing BPF programs (BPF_EVENTS).
+ 	# Software events and tracepoints only: there is no PMU driver, so a
+ 	# hardware event is -ENOENT. The software events for page, alignment and
+diff --git a/arch/um/include/asm/pgtable.h b/arch/um/include/asm/pgtable.h
+index 095689480..2032cc431 100644
+--- a/arch/um/include/asm/pgtable.h
++++ b/arch/um/include/asm/pgtable.h
+@@ -307,6 +307,79 @@ static inline int pte_same(pte_t pte_a, pte_t pte_b)
+ 	return !((pte_val(pte_a) ^ pte_val(pte_b)) & ~_PAGE_NEEDSYNC);
+ }
+ 
++#ifdef CONFIG_TRANSPARENT_HUGEPAGE
++/*
++ * Not for huge pages: a PMD here is a page table or nothing, a mapping in the
++ * host is made for each run of PTEs, and one of 2 MB would be worth nothing.
++ * What the config is for is all the rest of mm/huge_memory.c: folios of 16 to
++ * 64 KB in the page cache (um_file_order=), which are split, truncated and
++ * reclaimed by code that exists only with it. So this says what a CPU without
++ * huge pages says. Then there is no /sys/kernel/mm/transparent_hugepage, no
++ * khugepaged and no large anonymous or shared memory, and pmd_trans_huge() is
++ * never true. The functions below are for the compiler, nothing calls them.
++ */
++#define has_transparent_hugepage() 0
++
++static inline int pmd_trans_huge(pmd_t pmd)
++{
++	return 0;
++}
++
++#define UM_PMD_SAME_AS_PTE(ret, name)			\
++static inline ret pmd_##name(pmd_t pmd)			\
++{							\
++	return pte_##name(__pte(pmd_val(pmd)));		\
++}
++#define UM_PMD_MAKE_AS_PTE(name)			\
++static inline pmd_t pmd_##name(pmd_t pmd)		\
++{							\
++	return __pmd(pte_val(pte_##name(__pte(pmd_val(pmd)))));	\
++}
++UM_PMD_SAME_AS_PTE(int, write)
++UM_PMD_SAME_AS_PTE(int, dirty)
++UM_PMD_SAME_AS_PTE(int, young)
++UM_PMD_MAKE_AS_PTE(mkclean)
++UM_PMD_MAKE_AS_PTE(mkdirty)
++UM_PMD_MAKE_AS_PTE(mkold)
++UM_PMD_MAKE_AS_PTE(mkyoung)
++UM_PMD_MAKE_AS_PTE(mkwrite_novma)
++UM_PMD_MAKE_AS_PTE(wrprotect)
++#undef UM_PMD_SAME_AS_PTE
++#undef UM_PMD_MAKE_AS_PTE
++#define pmd_write pmd_write
++#define pmd_dirty pmd_dirty
++#define pmd_young pmd_young
++
++static inline pmd_t pmd_mkhuge(pmd_t pmd)
++{
++	WARN_ON_ONCE(1);
++	return pmd;
++}
++
++static inline pmd_t pmd_mkinvalid(pmd_t pmd)
++{
++	return __pmd(pmd_val(pmd) & ~_PAGE_PRESENT);
++}
++
++static inline pmd_t pmd_modify(pmd_t pmd, pgprot_t newprot)
++{
++	return __pmd((pmd_val(pmd) & _PAGE_CHG_MASK) | pgprot_val(newprot));
++}
++
++static inline void set_pmd_at(struct mm_struct *mm, unsigned long addr,
++			      pmd_t *pmdp, pmd_t pmd)
++{
++	WARN_ON_ONCE(1);
++}
++
++#define update_mmu_cache_pmd(vma, address, pmdp) do {} while (0)
++#define pmdp_establish generic_pmdp_establish
++
++/* the size fs/proc and the like ask for */
++#define HPAGE_SHIFT	PMD_SHIFT
++#define HPAGE_SIZE	(1UL << HPAGE_SHIFT)
++#endif /* CONFIG_TRANSPARENT_HUGEPAGE */
++
+ #define __virt_to_page(virt) phys_to_page(__pa(virt))
+ #define virt_to_page(addr) __virt_to_page((const unsigned long) addr)
+ 
+diff --git a/arch/um/kernel/fault_stat.c b/arch/um/kernel/fault_stat.c
+index 29eb16710..f5fc68a14 100644
+--- a/arch/um/kernel/fault_stat.c
++++ b/arch/um/kernel/fault_stat.c
+@@ -10,6 +10,7 @@
+  * nothing else: no host call.
+  */
+ #include <linux/mm.h>
++#include <linux/pagemap.h>
+ #include <linux/percpu.h>
+ #include <linux/sched.h>
+ #include <linux/seq_file.h>
+@@ -60,6 +61,32 @@ void um_fault_note_kind(struct mm_struct *mm, struct vm_area_struct *vma,
+ 	current->thread.flt.kind = k;
+ }
+ 
++/*
++ * um_file_order=, um_file_order_rw= (mm/readahead.c), and the folios of 1, 2, 4
++ * ... 32 pages that readahead made while one of them is not 0; nomem: how often
++ * there was none of a size without reclaim, and smaller ones were made. How well
++ * that works is in "fault_file": pages for each of its mmaps.
++ */
++static void um_file_order_show(struct seq_file *m, const char *prefix)
++{
++#ifdef CONFIG_TRANSPARENT_HUGEPAGE
++	unsigned long got[UM_FILE_ORDER_MAX + 1] = { }, nomem = 0;
++	unsigned int i;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		struct um_ra_folios *c = &per_cpu(um_ra_folios, cpu);
++
++		for (i = 0; i < ARRAY_SIZE(got); i++)
++			got[i] += READ_ONCE(c->got[i]);
++		nomem += READ_ONCE(c->nomem);
++	}
++	seq_printf(m, "%sfile_order ro %d rw %d folios %lu %lu %lu %lu %lu %lu nomem %lu\n", prefix,
++		   um_file_order, um_file_order_rw, got[0], got[1], got[2], got[3], got[4],
++		   got[5], nomem);
++#endif
++}
++
+ /* the fault that began at t0 is done, but for the way back; mmaps, pages: the task's counts then */
+ void um_fault_account(unsigned long long t0, unsigned long mmaps, unsigned long pages)
+ {
+@@ -134,6 +161,7 @@ void um_fault_stat_show(struct seq_file *m, const char *prefix)
+ 			   prefix, flt_name[k], s[0], s[1], os_prof_ns(s[2]), os_prof_ns(s[3]),
+ 			   s[4], s[5]);
+ 	}
++	um_file_order_show(m, prefix);
+ 	/*
+ 	 * A fork, outside of what "spawn_ns" has. clone: the parent's clone(),
+ 	 * from its entry to its result; run: the child's guest code, from the
+diff --git a/fs/erofs/zdata.c b/fs/erofs/zdata.c
+index 74520e910..a1cfb422c 100644
+--- a/fs/erofs/zdata.c
++++ b/fs/erofs/zdata.c
+@@ -1815,6 +1815,19 @@ static int z_erofs_runqueue(struct z_erofs_frontend *f, unsigned int rabytes)
+  * Since partial uptodate is still unimplemented for now, we have to use
+  * approximate readmore strategies as a start.
+  */
++/*
++ * With um_file_order= a page of the next 2^n is no gift: the folio that has them
++ * all cannot be made any more once one is there. Up to where one ends, that is
++ * fine: these cannot be in a whole one. The rest of the extent is decompressed
++ * again when its turn comes.
++ */
++static erofs_off_t z_erofs_whole_folios(struct address_space *mapping, erofs_off_t pos, bool up)
++{
++	erofs_off_t size = (erofs_off_t)PAGE_SIZE << um_ra_order(mapping);
++
++	return up ? round_up(pos, size) : round_down(pos, size);
++}
++
+ static void z_erofs_pcluster_readmore(struct z_erofs_frontend *f,
+ 		struct readahead_control *rac, bool backmost)
+ {
+@@ -1837,6 +1850,11 @@ static void z_erofs_pcluster_readmore(struct z_erofs_frontend *f,
+ 		/* expand ra for the trailing edge if readahead */
+ 		if (rac) {
+ 			cur = round_up(map->m_la + map->m_llen, PAGE_SIZE);
++			if (um_ra_order(rac->mapping)) {
++				cur = min(cur, z_erofs_whole_folios(rac->mapping, end + 1, true));
++				if (cur <= end + 1)
++					return;
++			}
+ 			readahead_expand(rac, headoffset, cur - headoffset);
+ 			return;
+ 		}
+@@ -1848,6 +1866,12 @@ static void z_erofs_pcluster_readmore(struct z_erofs_frontend *f,
+ 	}
+ 
+ 	cur = map->m_la + map->m_llen - 1;
++	if (um_ra_order(f->sharedinode->i_mapping)) {
++		struct address_space *mapping = f->sharedinode->i_mapping;
++
++		end = max(end, z_erofs_whole_folios(mapping, headoffset, false));
++		cur = min(cur, z_erofs_whole_folios(mapping, headoffset + 1, true) - 1);
++	}
+ 	while ((cur >= end) && (cur < i_size_read(inode))) {
+ 		pgoff_t index = cur >> PAGE_SHIFT;
+ 		struct folio *folio;
+diff --git a/include/linux/gfp.h b/include/linux/gfp.h
+index cdf95a9f0..faa979b89 100644
+--- a/include/linux/gfp.h
++++ b/include/linux/gfp.h
+@@ -427,13 +427,19 @@ static inline bool gfp_has_io_fs(gfp_t gfp)
+ 	return gfp_has_flags(gfp, __GFP_IO | __GFP_FS);
+ }
+ 
++#if defined(CONFIG_UML) && defined(CONFIG_COMPACTION)
++extern bool um_compact_on;	/* um_compact=, mm/compaction.c */
++#else
++#define um_compact_on true
++#endif
++
+ /*
+  * Check if the gfp flags allow compaction - GFP_NOIO is a really
+  * tricky context because the migration might require IO.
+  */
+ static inline bool gfp_compaction_allowed(gfp_t gfp_mask)
+ {
+-	return IS_ENABLED(CONFIG_COMPACTION) && (gfp_mask & __GFP_IO);
++	return IS_ENABLED(CONFIG_COMPACTION) && um_compact_on && (gfp_mask & __GFP_IO);
+ }
+ 
+ extern gfp_t vma_thp_gfp_mask(struct vm_area_struct *vma);
+diff --git a/include/linux/pagemap.h b/include/linux/pagemap.h
+index 2c3718d59..8f0a5c1d8 100644
+--- a/include/linux/pagemap.h
++++ b/include/linux/pagemap.h
+@@ -386,6 +386,32 @@ static inline void mapping_set_gfp_mask(struct address_space *m, gfp_t mask)
+ #define MAX_XAS_ORDER		(XA_CHUNK_SHIFT * 2 - 1)
+ #define MAX_PAGECACHE_ORDER	min(MAX_XAS_ORDER, PREFERRED_MAX_PAGECACHE_ORDER)
+ 
++/*
++ * um_file_order=, um_file_order_rw= (mm/readahead.c): the largest folio, as an
++ * order, in the page cache of a file on a read-only file system and on any other.
++ * 0, the default: only single pages, unless the file system needs larger ones.
++ */
++#if defined(CONFIG_UML) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
++extern int um_file_order, um_file_order_rw;
++#define UM_FILE_ORDER_MAX	5U	/* 32 pages: UM_TLB_BATCH_MAX of arch/um */
++
++/* folios of 2^n pages that readahead made while one of the two is not 0, and those not to be had */
++struct um_ra_folios {
++	unsigned long got[UM_FILE_ORDER_MAX + 1], nomem;
++};
++DECLARE_PER_CPU(struct um_ra_folios, um_ra_folios);
++
++static inline unsigned int um_mapping_order_cap(const struct address_space *mapping)
++{
++	return sb_rdonly(mapping->host->i_sb) ? um_file_order : um_file_order_rw;
++}
++#else
++static inline unsigned int um_mapping_order_cap(const struct address_space *mapping)
++{
++	return MAX_PAGECACHE_ORDER;
++}
++#endif
++
+ /*
+  * mapping_max_folio_size_supported() - Check the max folio size supported
+  *
+@@ -428,6 +454,9 @@ static inline void mapping_set_folio_order_range(struct address_space *mapping,
+ 	if (max > MAX_PAGECACHE_ORDER)
+ 		max = MAX_PAGECACHE_ORDER;
+ 
++	if (max > um_mapping_order_cap(mapping))
++		max = um_mapping_order_cap(mapping);
++
+ 	if (max < min)
+ 		max = min;
+ 
+@@ -473,6 +502,16 @@ mapping_min_folio_order(const struct address_space *mapping)
+ 	return (mapping->flags & AS_FOLIO_ORDER_MIN_MASK) >> AS_FOLIO_ORDER_MIN;
+ }
+ 
++/*
++ * The order that readahead starts with, instead of one that grows with a stream:
++ * in co-hosted UML each folio is a mapping in the host, of which a process has
++ * 65530, and a call to make it. With um_file_order=0 this is 0 as well.
++ */
++static inline unsigned int um_ra_order(const struct address_space *mapping)
++{
++	return IS_ENABLED(CONFIG_UML) ? mapping_max_folio_order(mapping) : 0;
++}
++
+ static inline unsigned long
+ mapping_min_folio_nrpages(const struct address_space *mapping)
+ {
+diff --git a/mm/compaction.c b/mm/compaction.c
+index bf51b63c6..916c284ca 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -24,6 +24,7 @@
+ #include <linux/page_owner.h>
+ #include <linux/psi.h>
+ #include <linux/cpuset.h>
++#include <linux/pagemap.h>
+ #include "internal.h"
+ 
+ #ifdef CONFIG_COMPACTION
+@@ -3158,7 +3159,7 @@ static void kcompactd_do_work(pg_data_t *pgdat)
+ 
+ void wakeup_kcompactd(pg_data_t *pgdat, int order, int highest_zoneidx)
+ {
+-	if (!order)
++	if (!order || !um_compact_on)
+ 		return;
+ 
+ 	if (pgdat->kcompactd_max_order < order)
+@@ -3344,10 +3345,41 @@ static const struct ctl_table vm_compaction[] = {
+ 	},
+ };
+ 
++#ifdef CONFIG_UML
++/*
++ * um_compact=1: free blocks are made by moving pages when there are none; 0: only
++ * by reclaim, as in a kernel without CONFIG_COMPACTION, which is here since large
++ * folios (CONFIG_TRANSPARENT_HUGEPAGE) want it. By default on with um_file_order=
++ * or um_file_order_rw=, else off.
++ */
++bool um_compact_on __ro_after_init;
++static int um_compact_param __initdata = -1;
++
++static int __init um_compact_setup(char *s)
++{
++	return s ? kstrtoint(s, 0, &um_compact_param) : -EINVAL;
++}
++early_param("um_compact", um_compact_setup);
++
++static bool __init um_compact_wanted(void)
++{
++#ifdef CONFIG_TRANSPARENT_HUGEPAGE
++	if (um_compact_param < 0)
++		return um_file_order > 0 || um_file_order_rw > 0;
++#endif
++	return um_compact_param;	/* CONFIG_COMPACTION for its own sake: on */
++}
++#endif
++
+ static int __init kcompactd_init(void)
+ {
+ 	int nid;
+ 
++#ifdef CONFIG_UML
++	um_compact_on = um_compact_wanted();
++	if (!um_compact_on)
++		return 0;
++#endif
+ 	for_each_node_state(nid, N_MEMORY)
+ 		kcompactd_run(nid);
+ 	register_sysctl_init("vm", vm_compaction);
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 58eb9d240..d9165d8ae 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -3321,6 +3321,7 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
+ 	vm_flags_t vm_flags = vmf->vma->vm_flags;
+ 	bool force_thp_readahead = false;
+ 	unsigned int thp_order = 0;
++	unsigned int um_order = um_ra_order(mapping);
+ 	unsigned short mmap_miss;
+ 
+ 	/* Use the readahead code, even if readahead is disabled */
+@@ -3367,8 +3368,26 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
+ 		 * Do we miss much more than hit in this file? If so,
+ 		 * stop bothering with read-ahead. It will only hurt.
+ 		 */
+-		if (mmap_miss > MMAP_LOTSAMISS)
++		if (mmap_miss > MMAP_LOTSAMISS) {
++			struct file_ra_state one = *ra;
++
++			if (!um_order || (vm_flags & VM_RAND_READ))
++				return fpin;
++			/*
++			 * No read-ahead, but the page in the folio that it is
++			 * part of: one mapping in the host for all of them, now
++			 * and when the next faults come. ra stays as it is.
++			 */
++			one.start = round_down(vmf->pgoff, 1UL << um_order);
++			one.size = 1UL << um_order;
++			one.async_size = 0;
++			one.order = um_order;
++			fpin = maybe_unlock_mmap_for_io(vmf, fpin);
++			ractl.ra = &one;
++			ractl._index = one.start;
++			page_cache_ra_order(&ractl, &one);
+ 			return fpin;
++		}
+ 	}
+ 
+ 	if (force_thp_readahead) {
+@@ -3406,11 +3425,13 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
+ 		unsigned long end = start + vma_pages(vma);
+ 		unsigned long ra_end;
+ 
+-		ra->order = exec_folio_order();
++		ra->order = max(exec_folio_order(), um_order);
+ 		ra->start = round_down(vmf->pgoff, 1UL << ra->order);
+-		ra->start = max(ra->start, start);
++		/* um_order: the rest of the folio is another segment of the library */
++		if (!um_order)
++			ra->start = max(ra->start, start);
+ 		ra_end = round_up(ra->start + ra->ra_pages, 1UL << ra->order);
+-		ra_end = min(ra_end, end);
++		ra_end = min(ra_end, um_order ? round_up(end, 1UL << um_order) : end);
+ 		ra->size = ra_end - ra->start;
+ 		ra->async_size = 0;
+ 	} else {
+@@ -3420,7 +3441,14 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
+ 		ra->start = max_t(long, 0, vmf->pgoff - ra->ra_pages / 2);
+ 		ra->size = ra->ra_pages;
+ 		ra->async_size = ra->ra_pages / 4;
+-		ra->order = 0;
++		ra->order = um_order;
++		if (um_order) {
++			ra->start = round_down(ra->start, 1UL << um_order);
++			ra->size = round_up(ra->size, 1UL << um_order);
++			/* pgoff itself must be in it, however small ra_pages is */
++			if (ra->start + ra->size <= vmf->pgoff)
++				ra->size += 1UL << um_order;
++		}
+ 	}
+ 
+ 	fpin = maybe_unlock_mmap_for_io(vmf, fpin);
+diff --git a/mm/huge_memory.c b/mm/huge_memory.c
+index 2bccb0a53..ea398bb1d 100644
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -1245,9 +1245,14 @@ unsigned long thp_get_unmapped_area_vmflags(struct file *filp, unsigned long add
+ 	unsigned long ret;
+ 	loff_t off = (loff_t)pgoff << PAGE_SHIFT;
+ 
++	/* nothing to align for: addresses as without the config */
++	if (thp_disabled_by_hw())
++		goto plain;
++
+ 	ret = __thp_get_unmapped_area(filp, addr, len, off, flags, PMD_SIZE, vm_flags);
+ 	if (ret)
+ 		return ret;
++plain:
+ 
+ 	return mm_get_unmapped_area_vmflags(filp, addr, len, pgoff, flags,
+ 					    vm_flags);
+diff --git a/mm/madvise.c b/mm/madvise.c
+index 77552b03d..7933a75fa 100644
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -1535,11 +1535,6 @@ madvise_behavior_valid(int behavior)
+ #ifdef CONFIG_KSM
+ 	case MADV_MERGEABLE:
+ 	case MADV_UNMERGEABLE:
+-#endif
+-#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+-	case MADV_HUGEPAGE:
+-	case MADV_NOHUGEPAGE:
+-	case MADV_COLLAPSE:
+ #endif
+ 	case MADV_DONTDUMP:
+ 	case MADV_DODUMP:
+@@ -1553,6 +1548,14 @@ madvise_behavior_valid(int behavior)
+ #endif
+ 		return true;
+ 
++#ifdef CONFIG_TRANSPARENT_HUGEPAGE
++	/* without huge pages in hardware the same answer as without the config */
++	case MADV_HUGEPAGE:
++	case MADV_NOHUGEPAGE:
++	case MADV_COLLAPSE:
++		return !thp_disabled_by_hw();
++#endif
++
+ 	default:
+ 		return false;
+ 	}
+diff --git a/mm/readahead.c b/mm/readahead.c
+index 558c92957..d2d6e7730 100644
+--- a/mm/readahead.c
++++ b/mm/readahead.c
+@@ -192,12 +192,117 @@ static void read_pages(struct readahead_control *rac)
+ 	BUG_ON(readahead_count(rac));
+ }
+ 
++#if defined(CONFIG_UML) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
++/*
++ * um_file_order=N (kernel command line; 0, off, by default): files on read-only
++ * file systems, which is where Android has its libraries and the code of its
++ * apps, are cached in folios of up to 2^N pages (at most 32), and readahead
++ * begins with that size. What a co-hosted guest pays for a page of a file is an
++ * mmap() in the host and one of the 65530 mappings of that process, unless the
++ * page next to it is also next to it in memory. For single pages of the page
++ * cache that is luck. 4, 64 KB, is what one fault maps anyway (fault_around,
++ * cohost_around=16).
++ *
++ * um_file_order_rw=N: the same for file systems that may be written (/data).
++ * Not in the first, since a write then makes, and writes back, whole folios.
++ *
++ * Read when an inode is set up, so nothing changes them later. A folio that is
++ * not to be had at once, without reclaim, is replaced by smaller ones.
++ */
++int um_file_order __ro_after_init, um_file_order_rw __ro_after_init;
++EXPORT_SYMBOL_GPL(um_file_order);
++EXPORT_SYMBOL_GPL(um_file_order_rw);
++
++static int __init um_file_order_parse(char *s, int *order)
++{
++	unsigned int n;
++
++	if (!s || kstrtouint(s, 0, &n))
++		return -EINVAL;
++	*order = min(n, UM_FILE_ORDER_MAX);
++	return 0;
++}
++
++static int __init um_file_order_setup(char *s)
++{
++	return um_file_order_parse(s, &um_file_order);
++}
++early_param("um_file_order", um_file_order_setup);
++
++static int __init um_file_order_rw_setup(char *s)
++{
++	return um_file_order_parse(s, &um_file_order_rw);
++}
++early_param("um_file_order_rw", um_file_order_rw_setup);
++
++DEFINE_PER_CPU(struct um_ra_folios, um_ra_folios);
++
++static void um_count_folio(struct address_space *mapping, unsigned int order,
++			   bool got)
++{
++	if (!um_ra_order(mapping))
++		return;
++	if (got)
++		this_cpu_inc(um_ra_folios.got[min(order, UM_FILE_ORDER_MAX)]);
++	else
++		this_cpu_inc(um_ra_folios.nomem);
++}
++#else
++static inline void um_count_folio(struct address_space *mapping,
++				  unsigned int order, bool got) { }
++#endif
++
++/*
++ * The largest folio of at most 2^max pages that may begin at index and is within
++ * the next nr pages.
++ */
++static unsigned int um_fit_order(pgoff_t index, unsigned long nr,
++				 unsigned int max, unsigned int min)
++{
++	if (index)
++		max = min_t(unsigned int, max, __ffs(index));
++	if (nr < 1UL << max)
++		max = nr ? ilog2(nr) : 0;
++	return max(max, min);
++}
++
++/*
++ * No waiting for a large folio, smaller ones do as well. mapping: only where
++ * readahead begins with large ones, all else is as it was.
++ */
++static gfp_t um_ra_gfp(struct address_space *mapping, gfp_t gfp, unsigned int order)
++{
++	if (um_ra_order(mapping) && order > mapping_min_folio_order(mapping))
++		gfp &= ~__GFP_DIRECT_RECLAIM;
++	return gfp;
++}
++
++/* A window that ends where a folio of the size that um_ra_order() says does */
++static void um_ra_whole_folios(struct address_space *mapping, struct file_ra_state *ra)
++{
++	unsigned long n = 1UL << um_ra_order(mapping), add;
++
++	if (n == 1)
++		return;
++	add = round_up(ra->start + ra->size, n) - (ra->start + ra->size);
++	ra->size += add;
++	/*
++	 * The begin of a file is read for the header of a library most of the
++	 * time: that much, and no more before somebody comes for the next one.
++	 */
++	if (!ra->start && ra->size <= n)
++		ra->async_size = 0;
++	else
++		ra->async_size += add;
++}
++
+ static struct folio *ractl_alloc_folio(struct readahead_control *ractl,
+ 				       gfp_t gfp_mask, unsigned int order)
+ {
+ 	struct folio *folio;
+ 
+-	folio = filemap_alloc_folio(gfp_mask, order, NULL);
++	folio = filemap_alloc_folio(um_ra_gfp(ractl->mapping, gfp_mask, order), order, NULL);
++	um_count_folio(ractl->mapping, order, folio);
+ 	if (folio && ractl->dropbehind)
+ 		__folio_set_dropbehind(folio);
+ 
+@@ -227,6 +332,8 @@ void page_cache_ra_unbounded(struct readahead_control *ractl,
+ 	gfp_t gfp_mask = readahead_gfp_mask(mapping);
+ 	unsigned long mark = ULONG_MAX, i = 0;
+ 	unsigned int min_nrpages = mapping_min_folio_nrpages(mapping);
++	unsigned int min_order = mapping_min_folio_order(mapping);
++	unsigned int max_order = max(um_ra_order(mapping), min_order);
+ 
+ 	/*
+ 	 * Partway through the readahead operation, we will have added
+@@ -263,11 +370,16 @@ void page_cache_ra_unbounded(struct readahead_control *ractl,
+ 	nr_to_read += readahead_index(ractl) - index;
+ 	ractl->_index = index;
+ 
++	/* past the end of the file fs-verity has its hashes, and a flag on each page */
++	if (index + nr_to_read > DIV_ROUND_UP(i_size_read(mapping->host), PAGE_SIZE))
++		max_order = min_order;
++
+ 	/*
+ 	 * Preallocate as many pages as we will need.
+ 	 */
+ 	while (i < nr_to_read) {
+ 		struct folio *folio = xa_load(&mapping->i_pages, index + i);
++		unsigned int order;
+ 		int ret;
+ 
+ 		if (folio && !xa_is_value(folio)) {
+@@ -285,14 +397,25 @@ void page_cache_ra_unbounded(struct readahead_control *ractl,
+ 			continue;
+ 		}
+ 
+-		folio = ractl_alloc_folio(ractl, gfp_mask,
+-					mapping_min_folio_order(mapping));
+-		if (!folio)
+-			break;
++		order = um_fit_order(index + i, nr_to_read - i, max_order, min_order);
++again:
++		folio = ractl_alloc_folio(ractl, gfp_mask, order);
++		if (!folio) {
++			if (order == min_order)
++				break;
++			/* none of that size for the rest of it either */
++			max_order = --order;
++			goto again;
++		}
+ 
+ 		ret = filemap_add_folio(mapping, folio, index + i, gfp_mask);
+ 		if (ret < 0) {
+ 			folio_put(folio);
++			/* a page further on is there already, or no memory for all */
++			if (order > min_order) {
++				order--;
++				goto again;
++			}
+ 			if (ret == -ENOMEM)
+ 				break;
+ 			read_pages(ractl);
+@@ -300,11 +423,11 @@ void page_cache_ra_unbounded(struct readahead_control *ractl,
+ 			i = ractl->_index - index;
+ 			continue;
+ 		}
+-		if (i == mark)
++		if (mark >= i && mark - i < 1UL << order)
+ 			folio_set_readahead(folio);
+ 		ractl->_workingset |= folio_test_workingset(folio);
+-		ractl->_nr_pages += min_nrpages;
+-		i += min_nrpages;
++		ractl->_nr_pages += 1UL << order;
++		i += 1UL << order;
+ 	}
+ 
+ 	/*
+@@ -359,7 +482,7 @@ void force_page_cache_ra(struct readahead_control *ractl,
+ 	struct address_space *mapping = ractl->mapping;
+ 	struct file_ra_state *ra = ractl->ra;
+ 	struct backing_dev_info *bdi = inode_to_bdi(mapping->host);
+-	unsigned long max_pages;
++	unsigned long max_pages, folio_pages = 1UL << um_ra_order(mapping);
+ 
+ 	if (unlikely(!mapping->a_ops->read_folio && !mapping->a_ops->readahead))
+ 		return;
+@@ -370,6 +493,14 @@ void force_page_cache_ra(struct readahead_control *ractl,
+ 	 */
+ 	max_pages = max_t(unsigned long, bdi->io_pages, ra->ra_pages);
+ 	nr_to_read = min_t(unsigned long, nr_to_read, max_pages);
++
++	/* madvise(MADV_WILLNEED) and the like: whole folios at both ends, too */
++	if (folio_pages > 1 && nr_to_read >= folio_pages) {
++		pgoff_t index = round_down(ractl->_index, folio_pages);
++
++		nr_to_read = round_up(ractl->_index + nr_to_read, folio_pages) - index;
++		ractl->_index = index;
++	}
+ 	while (nr_to_read) {
+ 		unsigned long this_chunk = (2 * 1024 * 1024) / PAGE_SIZE;
+ 
+@@ -644,7 +775,8 @@ void page_cache_sync_ra(struct readahead_control *ractl,
+ 	ra->size = min(contig_count + req_count, max_pages);
+ 	ra->async_size = 1;
+ readit:
+-	ra->order = 0;
++	ra->order = um_ra_order(ractl->mapping);
++	um_ra_whole_folios(ractl->mapping, ra);
+ 	ractl->_index = ra->start;
+ 	page_cache_ra_order(ractl, ra);
+ }
+@@ -709,7 +841,7 @@ void page_cache_async_ra(struct readahead_control *ractl,
+ 	ra->size += req_count;
+ 	ra->size = get_next_ra_size(ra, max_pages);
+ readit:
+-	ra->order += 2;
++	ra->order = max_t(unsigned int, ra->order + 2, um_ra_order(ractl->mapping));
+ 	align = 1UL << min(ra->order, ffs(max_pages) - 1);
+ 	end = ra->start + ra->size;
+ 	aligned_end = round_down(end, align);
+@@ -792,6 +924,7 @@ void readahead_expand(struct readahead_control *ractl,
+ 	gfp_t gfp_mask = readahead_gfp_mask(mapping);
+ 	unsigned long min_nrpages = mapping_min_folio_nrpages(mapping);
+ 	unsigned int min_order = mapping_min_folio_order(mapping);
++	unsigned int max_order = max(um_ra_order(mapping), min_order);
+ 
+ 	new_index = new_start / PAGE_SIZE;
+ 	/*
+@@ -833,28 +966,37 @@ void readahead_expand(struct readahead_control *ractl,
+ 	while (ractl->_nr_pages < new_nr_pages) {
+ 		unsigned long index = ractl->_index + ractl->_nr_pages;
+ 		struct folio *folio = xa_load(&mapping->i_pages, index);
++		unsigned int order;
+ 
+ 		if (folio && !xa_is_value(folio))
+ 			return; /* Folio apparently present */
+ 
+-		folio = ractl_alloc_folio(ractl, gfp_mask, min_order);
+-		if (!folio)
+-			return;
++		order = um_fit_order(index, new_nr_pages - ractl->_nr_pages, max_order, min_order);
++		folio = ractl_alloc_folio(ractl, gfp_mask, order);
++		if (!folio) {
++			if (order == min_order)
++				return;
++			max_order = order - 1;
++			continue;
++		}
+ 
+ 		index = mapping_align_index(mapping, index);
+ 		if (filemap_add_folio(mapping, folio, index, gfp_mask) < 0) {
+ 			folio_put(folio);
+-			return;
++			if (order == min_order)
++				return;
++			max_order = order - 1;
++			continue;
+ 		}
+ 		if (unlikely(folio_test_workingset(folio)) &&
+ 				!ractl->_workingset) {
+ 			ractl->_workingset = true;
+ 			psi_memstall_enter(&ractl->_pflags);
+ 		}
+-		ractl->_nr_pages += min_nrpages;
++		ractl->_nr_pages += 1UL << order;
+ 		if (ra) {
+-			ra->size += min_nrpages;
+-			ra->async_size += min_nrpages;
++			ra->size += 1UL << order;
++			ra->async_size += 1UL << order;
+ 		}
+ 	}
+ }

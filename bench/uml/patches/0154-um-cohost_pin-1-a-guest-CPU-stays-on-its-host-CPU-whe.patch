@@ -1,0 +1,863 @@
+Subject: [PATCH] um: cohost_pin=1: a guest CPU stays on its host CPU when it changes threads
+
+A guest CPU goes from one host thread to another by a futex wake-up, and the
+host decides where the woken one runs. In a phone's profile that took 100 us on
+average and 18% of the time the guest CPUs were busy, mostly waiting in some
+host CPU's queue, while the CPU the giver ran on got free.
+
+cohost_pin=1 binds the taker to that CPU before waking it, and lets go of it at
+the first tick of its turn and before an idle CPU sleeps. cohost_pin=2 gives
+each guest CPU a host CPU for good. -1 binds nothing and counts, to compare. Off
+by default.
+
+A guard per guest CPU lets its threads loose when they wait for the host more
+than a fifth of the time they are busy, and keeps them bound if that turns out
+not to help. /proc/cohost and the profile say how long the switches took, and
+what the phone took away of each host CPU.
+
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 008cbc364..fd6c03d5a 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -332,6 +332,7 @@ struct os_cohost_home {
+ 	char task_comm[16];
+ 	struct os_spin_hist spin;	/* 0084: its waits for a CPU */
+ 	unsigned long long t_guest, t_exit;	/* 0135: a fork child's steps, counter ticks */
++	int pin;		/* cohost_pin: the host CPU its thread is bound to, + 1; 0: none */
+ };
+ extern struct os_cohost_home *os_cohost_self(void);
+ /* 0135: the steps of a fork, os_prof_clock() ticks; see um_fault_stat_show() */
+@@ -484,6 +485,36 @@ struct os_wake_stats {
+ 	unsigned long long park_ns, idle_ns, prewake_ns;
+ };
+ extern void os_cohost_wake_stats(struct os_wake_stats *o);
++/*
++ * cohost_pin (kernel command line, /sys/module/kernel/parameters), 0 = off, the
++ * default: a guest CPU that goes from one host thread to another stays on its host
++ * CPU. 1: wherever the one that gives it runs; 2: guest CPU n on the nth host CPU
++ * the app may use; -1: change nothing, only count. os-Linux/cohost.c, "a switch in
++ * place".
++ */
++extern int cohost_pin;
++extern int os_pin_used;		/* it bound a thread at some time: still look, when it is off again */
++extern void os_cohost_pin_tick(void);
++extern void os_cohost_pin_idle(int idle);
++/* the caller is about to make a host thread or process that is no guest CPU's */
++extern void os_cohost_pin_wide(void);
++#define OS_PIN_CORES	64
++#define OS_PIN_HIST	5	/* switches in under 10, 50, 200, 1000 us, and the rest */
++struct os_pin_core {		/* one host CPU, since the start; times in ns */
++	unsigned long hands, slow, ticks;	/* slow: 200 us and more */
++	unsigned long long hand_ns;	/* from giving a guest CPU to its new thread's running */
++	unsigned long long stolen_ns;	/* off the host CPU, by ticks that came late for it */
++	unsigned long long gap_ns;	/* off the host CPU, all that ticks saw, own sleeps too */
++};
++struct os_pin_stats {
++	unsigned long sets, fails, misses, asides, relaxes, no_better;
++	unsigned long hist[OS_PIN_HIST];
++	unsigned long long allowed;	/* mask of host CPUs, when last looked at (mode 2) */
++	int relaxed;			/* guest CPUs that are let loose right now */
++	int err;			/* the host said no: errno, and it stays off */
++};
++extern void os_cohost_pin_stats(struct os_pin_stats *o);
++extern void os_cohost_pin_core(int core, struct os_pin_core *o);
+ /*
+  * 0130: um_soft_ipi=1: turning interrupts off and on makes no host call; an IPI
+  * that comes meanwhile waits in a flag (os-Linux/signal.c). 2: the same, checked.
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index b9c535a2b..0de02e8ff 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -129,6 +129,13 @@ core_param(cohost_tmpl, cohost_tmpl, long, 0644);
+ core_param(cohost_park_us, cohost_park_us, long, 0644);
+ core_param(um_idle_poll_us, um_idle_poll_us, long, 0644);
+ core_param(cohost_prewake, cohost_prewake, int, 0644);
++/*
++ * cohost_pin=1: a guest CPU that goes to another host thread stays on the host
++ * CPU it was on; 2: guest CPU n on the nth host CPU, always; -1: only count, for
++ * comparison. 0 (default): off. "A switch in place" in os-Linux/cohost.c, and
++ * "pin" in /proc/cohost. Writable at run time.
++ */
++core_param(cohost_pin, cohost_pin, int, 0644);
+ 
+ /*
+  * 0130: um_soft_ipi=1: local_irq_disable() and _enable() without a host call,
+@@ -1856,6 +1863,34 @@ void cohost_stat_show(struct seq_file *m, const char *prefix)
+ 			   w.prewakes, w.prewake_hits, w.park, w.idle, w.refused,
+ 			   os_spin_limit(), w.park_ns, w.prewake_ns);
+ 	}
++	/*
++	 * cohost_pin: bindings made, refused, and not kept to by the host; last
++	 * threads that made room; guest CPUs let loose, for nothing (no_better),
++	 * and now. hist: switches under 10, 50, 200, 1000 us and longer ones.
++	 * Then each host CPU: switches, their average, those of 200 us and more;
++	 * stolen: what ticks that were late found the thread had not run; gap: what
++	 * all ticks found, its own sleeps in system calls with it.
++	 */
++	{
++		struct os_pin_stats s;
++		struct os_pin_core c;
++		int i;
++
++		os_cohost_pin_stats(&s);
++		seq_printf(m, "%spin mode %d err %d allowed %#llx sets %lu fails %lu misses %lu "
++			   "asides %lu relaxes %lu no_better %lu loose %d hist %lu %lu %lu %lu %lu\n",
++			   prefix, READ_ONCE(cohost_pin), s.err, s.allowed, s.sets, s.fails, s.misses,
++			   s.asides, s.relaxes, s.no_better, s.relaxed, s.hist[0], s.hist[1],
++			   s.hist[2], s.hist[3], s.hist[4]);
++		for (i = 0; i < OS_PIN_CORES; i++) {
++			os_cohost_pin_core(i, &c);
++			if (c.hands || c.ticks)
++				seq_printf(m, "%spin core %d switches %lu avg_ns %llu slow %lu "
++					   "ticks %lu stolen_us %llu gap_us %llu\n", prefix, i,
++					   c.hands, c.hands ? c.hand_ns / c.hands : 0, c.slow,
++					   c.ticks, c.stolen_ns / 1000, c.gap_ns / 1000);
++		}
++	}
+ 	/*
+ 	 * 0130: noted: IPIs that found interrupts off and waited for them; bad:
+ 	 * times ipi_open was wrong, and where first. Only um_soft_ipi=2 looks:
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+index aa1840a8b..a6b190a26 100644
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -641,7 +641,7 @@ void cohost_prof_room(int tables, bool all)
+  * cohost_wd_counters()): it reads and formats, and calls nothing that takes
+  * a lock or looks at current. Or for a reader of /proc/cohost.
+  */
+-#define PROF_LINES	13
++#define PROF_LINES	14
+ #define PROF_COLS	560	/* with the 0 at the end; the app's digest keeps 600 of a line */
+ #define PROF_HEAD	"cohost: profile "
+ 
+@@ -1257,6 +1257,48 @@ static void prof_put_more(struct prof_text *t, const long *v, int buf)
+ 	prof_put_mem(t, v);
+ }
+ 
++/*
++ * cohost_pin, also -1: this interval's switches by how long they took, and of each
++ * host CPU how many it had, their average, and what somebody else took of it
++ * (stolen, a sample: see "a switch in place" in os-Linux/cohost.c). Only the
++ * watchdog keeps the counters of the last time.
++ */
++static void prof_put_pin(struct prof_text *t)
++{
++	static struct os_pin_core last[OS_PIN_CORES];
++	static struct os_pin_stats was;
++	struct os_pin_stats s;
++	struct os_pin_core c;
++	int i;
++
++	if (!READ_ONCE(cohost_pin) && !os_pin_used)
++		return;
++	os_cohost_pin_stats(&s);
++	prof_section(t, "pin", 1);
++	prof_item(t, " mode %d err %d", READ_ONCE(cohost_pin), s.err);
++	prof_item(t, "; switches <10us %lu <50us %lu <200us %lu <1ms %lu more %lu",
++		  s.hist[0] - was.hist[0], s.hist[1] - was.hist[1], s.hist[2] - was.hist[2],
++		  s.hist[3] - was.hist[3], s.hist[4] - was.hist[4]);
++	prof_item(t, "; sets %lu fails %lu misses %lu asides %lu relaxes %lu no_better %lu loose %d",
++		  s.sets - was.sets, s.fails - was.fails, s.misses - was.misses,
++		  s.asides - was.asides, s.relaxes - was.relaxes, s.no_better - was.no_better,
++		  s.relaxed);
++	was = s;
++	prof_item(t, "; core n/avg_us/stolen_ms");
++	for (i = 0; i < OS_PIN_CORES; i++) {
++		unsigned long n;
++
++		os_cohost_pin_core(i, &c);
++		n = c.hands - last[i].hands;
++		if ((n || c.ticks != last[i].ticks) &&
++		    !prof_item(t, " %d %lu/%llu/%llu", i, n,
++			       n ? div_u64(c.hand_ns - last[i].hand_ns, n) / 1000 : 0ULL,
++			       div_u64(c.stolen_ns - last[i].stolen_ns, NSEC_PER_MSEC)))
++			break;
++		last[i] = c;
++	}
++}
++
+ /*
+  * The interval in buffer buf, from since until now, with the counters as they
+  * are now (cnt; changed). host: also look at what the host says of the
+@@ -1323,6 +1365,8 @@ static void prof_format(struct prof_text *t, struct prof_scratch *s, int buf, lo
+ 	prof_put_pages(t, s, b, buf, nproc);
+ 	prof_put_cnt(t, cnt, "waits", true);
+ 	prof_put_more(t, cnt, buf);
++	if (host)
++		prof_put_pin(t);
+ }
+ 
+ static struct prof_scratch prof_wd_scratch;
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index c13997352..d4f956d7d 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -460,6 +460,7 @@ int os_cohost_init(void)
+ 
+ 	if (spawner_up)
+ 		return 0;
++	os_cohost_pin_wide();		/* for the reaper and the spawner */
+ #ifdef __aarch64__
+ 	/* before the spawner makes any borrower: see wd_handler_install() */
+ 	err = wd_handler_install();
+@@ -3149,7 +3150,9 @@ int os_spin_limit(void)
+ 	    __atomic_compare_exchange_n(&looked, &last, now, 0, __ATOMIC_RELAXED,
+ 					__ATOMIC_RELAXED)) {
+ 		unsigned long mask[16] = { };	/* 1024 CPUs */
+-		long got = syscall(__NR_sched_getaffinity, 0, sizeof(mask), mask);
++		/* cohost_pin: this thread may be bound to one; the reaper never is */
++		int tid = __atomic_load_n(&cohost_pin, __ATOMIC_RELAXED) ? reaper_tid : 0;
++		long got = syscall(__NR_sched_getaffinity, tid, sizeof(mask), mask);
+ 		int i, n = 0;
+ 
+ 		for (i = 0; got > 0 && i < 16; i++)
+@@ -3269,6 +3272,9 @@ void os_cohost_prewake(struct os_cohost_home *home)
+ 
+ 	if (__atomic_load_n(&home->wake, __ATOMIC_RELAXED) != 2)
+ 		return;
++	/* cohost_pin: it is woken where its CPU is, once that is free */
++	if (__atomic_load_n(&cohost_pin, __ATOMIC_RELAXED) > 0)
++		return;
+ 	n = os_spin_limit();
+ 	now = os_spin_now();
+ 	for (i = 0; i < n; i++)
+@@ -3306,11 +3312,402 @@ void os_cohost_wake_stats(struct os_wake_stats *o)
+ 	}
+ }
+ 
++
++/*
++ * ---- cohost_pin: a switch in place, off (0) by default ----
++ *
++ * A guest CPU goes from one host thread to another by a futex wake-up, and the
++ * host decides where the woken thread runs. On a phone with all its CPUs in use
++ * that is often behind somebody else's thread, while the one CPU that is about
++ * to be free is the one the giver runs on: it makes two more system calls and
++ * sleeps. So the taker is bound to that CPU before it is woken.
++ *
++ *  1: to the CPU the giver runs on. As soon as there is no switch in sight the
++ *     binding goes: at the first tick of a turn, and before an idle CPU's
++ *     sleep. The host may move whoever runs longer than that, and picks the CPU
++ *     an idle one wakes up on. A getcpu() per switch, and a sched_setaffinity()
++ *     when the taker was last bound to another CPU.
++ *  2: guest CPU n to the nth host CPU the app may use, for good. No system call
++ *     in most switches, but a phone's own thread on that CPU is in the way of
++ *     everything the guest CPU does, its wake-ups from idle too. Needs as many
++ *     host CPUs as there are guest CPUs.
++ * -1: nothing is bound, all is counted: what the others are compared with.
++ *
++ * It is only ever a hint. Who has a guest CPU is what the wake word says, as
++ * always; a binding that failed, came late or was undone by the host leaves the
++ * switch where the host puts it. home->pin says what the thread was last bound
++ * to. Written by the giver while the thread is parked, and by the thread itself
++ * while it has a CPU: never by two at once.
++ *
++ * Bound to one host CPU, the giver must not spin: the taker waits for that very
++ * CPU. Hence pin_same and what looks at it (cohost_park(), park_wait()), and no
++ * pre-wakes (os_cohost_prewake()): a taker that is awake early spins on the CPU
++ * on which the giver still works, or the idle CPU's thread has to wake up.
++ *
++ * Who must not inherit the binding: every host thread or process that is not a
++ * guest CPU's. Whoever makes one on a CPU's thread calls os_cohost_pin_wide().
++ * A borrower is cloned by the spawner or the template, which are never bound by
++ * this. A new guest thread's host thread does inherit it, and home->pin says so.
++ *
++ * And the guard, per guest CPU: if in 50 ms its threads waited for the host for
++ * more than a fifth of the time it was busy, it is let loose for 0.1 s, twice as
++ * long each time, up to 3.2 s. What it waits then is measured the same way: if
++ * that is not clearly less, the binding was not to blame, and it stays for at
++ * least 2 s.
++ *
++ * Forbidden (EPERM, EACCES, ENOSYS), it is off for good at once. Whatever else
++ * fails 32 times in a row makes it rest, for longer each time, and in the end
++ * is taken for a no as well: "err" in the statistics.
++ *
++ * What counts as waiting: the time of each switch, and what a thread did not
++ * run since the last look, when a tick comes 200 us or more after it was due.
++ * That a tick finds the thread off its CPU is a sample: short interruptions are
++ * mostly missed, a CPU that somebody else sits on is not. A thread that slept in
++ * a system call the signal could not end looks the same.
++ */
++int cohost_pin;
++#define PIN_WIN_MS	50
++#define PIN_RELAX_MS	100
++#define PIN_HOLD_MS	2000
++#define PIN_LATE_NS	200000ULL
++#define PIN_FAIL_ROW	32	/* bindings that fail one after the other: rest for a while */
++#define PIN_FAIL_RESTS	7	/* 1, 2, 4 ... 64 s; and then for good */
++int os_pin_used;
++static int pin_err;
++static unsigned int pin_fail_row, pin_rests;	/* a binding that works starts both again */
++static unsigned long long pin_rest;		/* no binding until then; 0: none */
++static __thread int pin_same;		/* the CPU this thread gave away is wanted where it runs */
++
++/* of a guest CPU; written by whoever holds it. Times in counter ticks */
++static struct pin_cpu {
++	unsigned long long start, mark;	/* the window's, and what is counted up to */
++	unsigned long long busy, queued;
++	unsigned long long until, hold;
++	unsigned long long wall0, cpu0, due;	/* the thread's turn; cpu0, due in ns */
++	struct os_cohost_home *who;	/* whose turn; compared only */
++	unsigned int back, share;	/* share: the bound window's that let it loose, in % */
++	int loose, idle;
++	unsigned long sets, fails, misses, asides, relaxes, no_better, hist[OS_PIN_HIST];
++} __attribute__((aligned(64))) pin_cpu[COHOST_MAX_CPUS];
++static struct os_pin_core pin_core[OS_PIN_CORES] __attribute__((aligned(64)));
++static unsigned long long pin_allowed, pin_looked;
++
++#define pin_add(core, field, n) \
++	__atomic_fetch_add(&pin_core[(core) & (OS_PIN_CORES - 1)].field, n, __ATOMIC_RELAXED)
++
++static struct os_cohost_home *pin_self(void)
++{
++	return self_home ? self_home : &cpu_home[uml_curr_cpu() & (COHOST_MAX_CPUS - 1)];
++}
++
++static int pin_tid(struct os_cohost_home *h)
++{
++	if (h >= cpu_home && h < cpu_home + COHOST_MAX_CPUS)
++		return os_cpu_tid(h - cpu_home);
++	return h->tid;
++}
++
++/* not from the vDSO: there is no getcpu() in arm64's */
++static int pin_getcpu(void)
++{
++	unsigned int cpu = 0;
++
++	return syscall(__NR_getcpu, &cpu, NULL, NULL) || cpu >= OS_PIN_CORES ? -1 : (int) cpu;
++}
++
++static unsigned long long pin_cputime(void)
++{
++	struct timespec ts = { };
++
++	syscall(__NR_clock_gettime, CLOCK_THREAD_CPUTIME_ID, &ts);
++	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
++}
++
++/*
++ * It fails every time, and not because it is forbidden: no use to pay for a
++ * system call in each switch. Two CPUs may get here at once, and rest twice.
++ */
++static void pin_give_up(int err)
++{
++	unsigned int n = __atomic_fetch_add(&pin_rests, 1, __ATOMIC_RELAXED);
++
++	__atomic_store_n(&pin_fail_row, 0, __ATOMIC_RELAXED);
++	if (n >= PIN_FAIL_RESTS)
++		__atomic_store_n(&pin_err, err, __ATOMIC_RELAXED);
++	else
++		__atomic_store_n(&pin_rest, (os_spin_now() + (os_spin_freq() << n)) | 1,
++				 __ATOMIC_RELAXED);
++}
++
++static int pin_resting(void)
++{
++	unsigned long long t = __atomic_load_n(&pin_rest, __ATOMIC_RELAXED);
++
++	if (!t)
++		return 0;
++	if ((long long) (os_spin_now() - t) < 0)
++		return 1;
++	__atomic_store_n(&pin_rest, 0, __ATOMIC_RELAXED);
++	return 0;
++}
++
++/*
++ * Bind h's thread (tid; 0: this one, which is h's) to a host CPU, or with -1 to
++ * all. All means all: the host cuts it to what the app may use, now and when
++ * that changes.
++ */
++static void pin_set(struct pin_cpu *pc, struct os_cohost_home *h, int tid, int core)
++{
++	unsigned long m[16];
++	int save_errno = errno;
++
++	memset(m, core < 0 ? 0xff : 0, sizeof(m));
++	if (core >= 0) {
++		m[0] = 1UL << core;
++		__atomic_store_n(&os_pin_used, 1, __ATOMIC_RELAXED);
++	}
++	pc->sets++;
++	if (!syscall(__NR_sched_setaffinity, tid, sizeof(m), m)) {
++		/* after the call: a pin that says 0 for a bound thread would stay */
++		h->pin = core + 1;
++		if (core >= 0 && __builtin_expect(__atomic_load_n(&pin_fail_row, __ATOMIC_RELAXED) |
++						  __atomic_load_n(&pin_rests, __ATOMIC_RELAXED), 0)) {
++			__atomic_store_n(&pin_fail_row, 0, __ATOMIC_RELAXED);
++			__atomic_store_n(&pin_rests, 0, __ATOMIC_RELAXED);
++		}
++	} else {
++		pc->fails++;
++		if (errno == EPERM || errno == EACCES || errno == ENOSYS)
++			__atomic_store_n(&pin_err, errno, __ATOMIC_RELAXED);
++		else if (__atomic_add_fetch(&pin_fail_row, 1, __ATOMIC_RELAXED) >= PIN_FAIL_ROW)
++			pin_give_up(errno);
++		/* not one of the app's CPUs any more: look again */
++		__atomic_store_n(&pin_looked, 0, __ATOMIC_RELAXED);
++	}
++	errno = save_errno;
++}
++
++/*
++ * The host CPU of guest CPU cpu in mode 2, or -1. The reaper is a thread of the
++ * kernel process that nobody binds: what it may use is what the app may use.
++ */
++static int pin_table(int cpu)
++{
++	unsigned long long now = os_spin_now(), last = __atomic_load_n(&pin_looked, __ATOMIC_RELAXED);
++	unsigned long long mask;
++	int i;
++
++	if ((!last || (long long) (now - last) > (long long) os_spin_freq()) &&
++	    __atomic_compare_exchange_n(&pin_looked, &last, now | 1, 0, __ATOMIC_RELAXED,
++					__ATOMIC_RELAXED)) {
++		unsigned long m[16] = { };
++		long got = syscall(__NR_sched_getaffinity, reaper_tid, sizeof(m), m);
++
++		__atomic_store_n(&pin_allowed, got > 0 ? m[0] : 0, __ATOMIC_RELAXED);
++	}
++	mask = __atomic_load_n(&pin_allowed, __ATOMIC_RELAXED);
++	if (__builtin_popcountll(mask) < reaper_ncpus)
++		return -1;
++	for (i = 0; i < cpu; i++)
++		mask &= mask - 1;
++	return mask ? __builtin_ctzll(mask) : -1;
++}
++
++/* where the next thread of guest CPU cpu, which this one holds, is to run; -1: anywhere */
++static int pin_want(int cpu)
++{
++	if (cohost_pin <= 0 || __atomic_load_n(&pin_err, __ATOMIC_RELAXED) || pin_cpu[cpu].loose ||
++	    pin_resting())
++		return -1;
++	return cohost_pin == 1 ? pin_getcpu() : pin_table(cpu);
++}
++
++/* the guard: cpu's holder, with what it did up to now */
++static void pin_guard(struct pin_cpu *pc, unsigned long long now)
++{
++	unsigned long long ms = os_spin_freq() / 1000, len;
++	unsigned int share;
++
++	if ((long long) (now - pc->mark) > 0)
++		pc->busy += now - pc->mark;
++	pc->mark = now;
++	len = now - pc->start;
++	if (pc->loose ? (long long) (now - pc->until) < 0 : len < PIN_WIN_MS * ms)
++		return;
++	share = pc->busy ? pc->queued * 100 / pc->busy : 0;
++	if (pc->loose) {
++		pc->loose = 0;
++		/* hardly busy: that says nothing */
++		if (pc->busy > 5 * ms && share * 5 >= pc->share * 4) {
++			pc->back = 0;
++			pc->hold = now + PIN_HOLD_MS * ms;
++			pc->no_better++;
++		}
++	} else if (cohost_pin > 0 && !pin_err && share > 20 && pc->busy > 5 * ms &&
++		   (long long) (now - pc->hold) >= 0) {
++		pc->share = share;
++		pc->loose = 1;
++		pc->until = now + ((unsigned long long) PIN_RELAX_MS << pc->back) * ms;
++		if (pc->back < 5)
++			pc->back++;
++		pc->relaxes++;
++	} else if (share < 10) {
++		pc->back = 0;
++	}
++	pc->start = now;
++	pc->busy = pc->queued = 0;
++}
++
++static void pin_turn(struct pin_cpu *pc, struct os_cohost_home *self, unsigned long long now)
++{
++	pc->who = self;
++	pc->wall0 = now;
++	pc->cpu0 = pin_cputime();
++}
++
++/* cohost_hand(): this thread has guest CPU cpu and is about to give it to to */
++static void pin_give(struct os_cohost_home *to, int cpu)
++{
++	struct pin_cpu *pc = &pin_cpu[cpu];
++	int want, tid;
++
++	pin_guard(pc, os_spin_now());
++	want = pin_want(cpu);
++	/*
++	 * Only one that sleeps, or is about to: one that still spins takes the CPU
++	 * at once where it is, and moving it would cost more than it gains.
++	 */
++	if (to->pin != want + 1 && __atomic_load_n(&to->wake, __ATOMIC_RELAXED) == 2) {
++		tid = pin_tid(to);
++		if (tid > 0)
++			pin_set(pc, to, tid, want);
++	}
++	/* mode 2: this thread may be elsewhere, let loose or never bound yet */
++	pin_same = want >= 0 && to->pin == want + 1 &&
++		   (cohost_pin == 1 || pin_self()->pin == to->pin);
++}
++
++/* cohost_park(): the CPU came */
++static void pin_take(struct os_cohost_home *self)
++{
++	struct pin_cpu *pc = &pin_cpu[self->cpu];
++	unsigned long long now = os_spin_now(), lat = now - self->handed, ns;
++	int core = pin_getcpu(), at = core;
++
++	/* given before there was a time to note, or on another host CPU's counter */
++	if ((long long) lat < 0 || lat > os_spin_freq())
++		lat = 0;
++	ns = spin_ns(lat);
++	pc->hist[ns < 10000 ? 0 : ns < 50000 ? 1 : ns < 200000 ? 2 : ns < 1000000 ? 3 : 4]++;
++	pc->busy += lat;
++	pc->queued += lat;
++	pc->mark = now;
++	pc->idle = 0;
++	if (core >= 0) {
++		pin_add(core, hands, 1);
++		pin_add(core, hand_ns, ns);
++		if (ns >= PIN_LATE_NS)
++			pin_add(core, slow, 1);
++	}
++	/* mode 2: it may have been awake, and so on the CPU of the one it had before */
++	if (self->pin && cohost_pin == 2 && self->pin == core + 1)
++		at = pin_table(self->cpu);
++	if (self->pin && (cohost_pin <= 0 || pc->loose || self->pin != at + 1)) {
++		/* bound to a CPU it is not to be on, or the host did not keep to it */
++		if (cohost_pin > 0 && !pc->loose)
++			pc->misses++;
++		pin_set(pc, self, 0, -1);
++	}
++	pin_turn(pc, self, now);
++}
++
++/*
++ * The last thread of a process whose task died gave its CPU away, and the taker
++ * waits for the host CPU that this one will now use to take the process apart,
++ * for milliseconds. Out of the way: the host moves it at once.
++ */
++static void pin_aside(int cpu)
++{
++	unsigned long m[16];
++	int core;
++
++	if (self_reg < 0 || __atomic_load_n(&reg[self_reg].tasks, __ATOMIC_ACQUIRE) != 1)
++		return;
++	core = pin_getcpu();
++	if (core < 0)
++		return;
++	memset(m, 0xff, sizeof(m));
++	m[0] &= ~(1UL << core);
++	if (!syscall(__NR_sched_setaffinity, 0, sizeof(m), m))
++		__atomic_fetch_add(&pin_cpu[cpu].asides, 1, __ATOMIC_RELAXED);
++}
++
++/* time.c: this CPU has nothing to do and goes to sleep, or is back */
++void os_cohost_pin_idle(int idle)
++{
++	struct os_cohost_home *self = pin_self();
++	struct pin_cpu *pc = &pin_cpu[uml_curr_cpu() & (COHOST_MAX_CPUS - 1)];
++	unsigned long long now = os_spin_now();
++
++	if (idle) {
++		pin_guard(pc, now);
++		pc->idle = 1;
++		if (self->pin && (cohost_pin != 2 || pc->loose))
++			pin_set(pc, self, 0, -1);
++		return;
++	}
++	pc->mark = now;
++	pc->idle = 0;
++	pin_turn(pc, self, now);
++}
++
++void os_cohost_pin_wide(void)
++{
++	struct os_cohost_home *self = pin_self();
++
++	if (!__atomic_load_n(&os_pin_used, __ATOMIC_RELAXED) || !self->pin)
++		return;
++	/* the kernel process has threads that are no CPU's and say they are CPU 0 */
++	if (!self_home && syscall(__NR_gettid) != pin_tid(self))
++		return;
++	pin_set(&pin_cpu[uml_curr_cpu() & (COHOST_MAX_CPUS - 1)], self, 0, -1);
++}
++
++void os_cohost_pin_stats(struct os_pin_stats *o)
++{
++	int i, k;
++
++	memset(o, 0, sizeof(*o));
++	for (i = 0; i < COHOST_MAX_CPUS; i++) {
++		struct pin_cpu *pc = &pin_cpu[i];
++
++		o->sets += pc->sets;
++		o->fails += pc->fails;
++		o->misses += pc->misses;
++		o->asides += pc->asides;
++		o->relaxes += pc->relaxes;
++		o->no_better += pc->no_better;
++		o->relaxed += pc->loose;
++		for (k = 0; k < OS_PIN_HIST; k++)
++			o->hist[k] += pc->hist[k];
++	}
++	o->allowed = __atomic_load_n(&pin_allowed, __ATOMIC_RELAXED);
++	o->err = __atomic_load_n(&pin_err, __ATOMIC_RELAXED);
++}
++
++void os_cohost_pin_core(int core, struct os_pin_core *o)
++{
++	*o = pin_core[core & (OS_PIN_CORES - 1)];
++}
++
+ static void cohost_hand(struct os_cohost_home *to, void *resume, int cpu)
+ {
+ 	to->resume = resume;
+ 	to->cpu = cpu;
+-	if (cohost_prof_on || __builtin_expect(cohost_park_us > 0, 0))
++	/* resume NULL: the reaper, which is no CPU (reaper_died()) */
++	if (__builtin_expect(cohost_pin | to->pin, 0) && resume)
++		pin_give(to, cpu);
++	if (cohost_prof_on || cohost_pin || __builtin_expect(cohost_park_us > 0, 0))
+ 		to->handed = os_spin_now();	/* 0084: os_spin_learn(); cohost_prof_hand() */
+ 	__atomic_store_n(&cpu_holder[cpu], to == &cpu_home[cpu] ? NULL : to,
+ 			 __ATOMIC_SEQ_CST);
+@@ -3342,13 +3739,17 @@ static void __attribute__((noreturn)) reaper_take_cpu(void);
+  *
+  * Which counter set: the CPU it waited for, which it has once this returns.
+  */
+-static void park_wait(struct os_cohost_home *self)
++static void park_wait(struct os_cohost_home *self, int nospin)
+ {
+ 	unsigned long long n = os_spin_ticks(__atomic_load_n(&cohost_park_us, __ATOMIC_RELAXED));
+ 	unsigned long long t0 = os_spin_now(), from = t0, until = t0 + n;
+ 	unsigned long long ns = 0, pre_ns = 0;
+ 	int lease = -1, spun = 0, slept = 0, pre = 0, spins = 0, looks = 0, w, two;
+ 
++	if (nospin) {		/* cohost_pin: the taker waits for this host CPU */
++		n = 0;
++		spins = COHOST_SPINS;
++	}
+ 	if (n && os_spin_worth(&self->spin)) {
+ 		lease = os_spin_lease(t0, until);
+ 		spun = lease >= 0;
+@@ -3426,11 +3827,12 @@ static void park_wait(struct os_cohost_home *self)
+ 
+ static void __attribute__((noreturn)) cohost_park(struct os_cohost_home *self)
+ {
+-	int spins = 0, w;
++	int nospin = pin_same, spins = nospin ? COHOST_SPINS : 0, w;
+ 
++	pin_same = 0;
+ 	/* 0084: both off, the default: the loop below, as ever */
+ 	if (__builtin_expect(cohost_park_us > 0 || cohost_prewake, 0)) {
+-		park_wait(self);
++		park_wait(self, nospin);
+ 		goto taken;
+ 	}
+ 	for (;;) {
+@@ -3457,6 +3859,8 @@ static void __attribute__((noreturn)) cohost_park(struct os_cohost_home *self)
+ 	self->wake = 0;
+ 	self_cpu = self->cpu;
+ 	os_set_curr_cpu(self->cpu);
++	if (__builtin_expect(cohost_pin | self->pin, 0) && self->resume)
++		pin_take(self);
+ 	/* 0053: the CPU of a borrower that died, handed back by the reaper */
+ 	if (!self->resume)
+ 		reaper_take_cpu();
+@@ -3541,6 +3945,8 @@ void os_cohost_switch(void *me, struct os_cohost_home *to, void *you, int cpu, i
+ 	if (dead && self_home) {
+ 		os_cohost_svc_drop();		/* cohost_svc=: a killed one made no exit() */
+ 		cohost_hand(target, you, cpu);
++		if (__builtin_expect(pin_same, 0))
++			pin_aside(cpu);
+ 		cohost_thread_exit();
+ 	}
+ 	if (UML_SETJMP((jmp_buf *) me) == 0) {
+@@ -4832,6 +5238,8 @@ static void home_borrower(void *p)
+ 		syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &segv, NULL, _NSIG / 8);
+ 	}
+ 	own_timer_create();
++	if (__builtin_expect(cohost_pin, 0))
++		pin_turn(&pin_cpu[l.cpu], l.home, os_spin_now());
+ 	__atomic_store_n(&cpu_holder[l.cpu], l.home, __ATOMIC_SEQ_CST);
+ 	timer_take(l.cpu);
+ 	os_ipi_recheck(l.cpu);
+@@ -4877,6 +5285,7 @@ int os_cohost_lend_home(int cpu, void *stack_top, int (*fn)(void *), void *arg,
+ 		return err;
+ 	if (UML_SETJMP(&back) == 0) {
+ 		home->wake = 0;
++		home->pin = 0;		/* the spawner's mask, see "a switch in place" */
+ 		cpu_home[cpu].wake = 0;
+ 		timer_give(cpu);
+ 		pid = cohost_spawn(stack_top, home_borrower, &l, home, NULL, 0);
+@@ -4925,6 +5334,7 @@ int os_cohost_move_home(int cpu, void *stack_top, int (*fn)(void *), void *arg,
+ 		stack_top = lp;
+ 	}
+ 	home->wake = 0;
++	home->pin = 0;		/* the spawner's or the template's mask, see "a switch in place" */
+ 	cpu_home[cpu].wake = 0;
+ 	timer_give(cpu);
+ 	pid = cohost_spawn(stack_top, home_borrower, lp, home, NULL, tmpl);
+@@ -5223,6 +5633,8 @@ static void cohost_thread_main(void *p)
+ 	entry_stack_size = COHOST_ENTRY_SIZE;
+ 	own_timer = -1;
+ 	own_at = own_iv = 0;
++	/* cohost_pin: bound like the creator, which runs there: do not spin on its CPU */
++	pin_same = home->pin != 0;
+ 	own_timer_create();
+ 	/*
+ 	 * Entries can come before the first switch to the task (kernel code
+@@ -5280,6 +5692,11 @@ int os_cohost_thread_create(struct os_cohost_home *home, void *entry, void *tls,
+ 	sp[1] = (unsigned long) home;
+ 	home->wake = 0;
+ 	home->dead = 0;
++	/*
++	 * cohost_pin: the new thread inherits this one's binding. A tick here and
++	 * now may end it, and then this is wrong: pin_take() sees that.
++	 */
++	home->pin = self_home ? self_home->pin : 0;
+ 	home->pid = syscall(__NR_getpid);
+ 	home->tid = 0;
+ 	home->reg = -1;		/* the process's slot is its first home's */
+@@ -5662,6 +6079,51 @@ void os_prof_tick(siginfo_t *si, mcontext_t *mc, int irqs_off)
+ #endif
+ }
+ 
++/*
++ * cohost_pin: a tick, in the handler of its signal, of the thread that has the
++ * CPU. What it did not run since the last look, and, in mode 1, the end of the
++ * binding: it runs for long, the host may put it where it likes.
++ */
++void os_cohost_pin_tick(void)
++{
++	int cpu = uml_curr_cpu() & (COHOST_MAX_CPUS - 1), core, save_errno = errno;
++	struct pin_cpu *pc = &pin_cpu[cpu];
++	struct os_cohost_home *self = pin_self();
++	unsigned long long now = os_spin_now(), due, at, ran, wall, late = 0;
++
++	if (pc->idle)
++		return;
++	if (pc->who != self) {		/* just switched on */
++		pc->mark = now;
++		pin_turn(pc, self, now);
++		return;
++	}
++	due = self_home ? (own_iv ? 0 : own_at) : os_timer_due(cpu);
++	at = now_ns();
++	/* a signal that was no timer's, or one that is late because it was sent on */
++	if (due && due != pc->due && at > due)
++		late = at - due;
++	pc->due = due;
++	wall = spin_ns(now - pc->wall0);
++	ran = pin_cputime() - pc->cpu0;
++	core = pin_getcpu();
++	if (core >= 0) {
++		pin_add(core, ticks, 1);
++		if (wall > ran) {
++			pin_add(core, gap_ns, wall - ran);
++			if (late >= PIN_LATE_NS) {
++				pin_add(core, stolen_ns, wall - ran);
++				pc->queued += (wall - ran) * (os_spin_freq() / 1000) / 1000000;
++			}
++		}
++	}
++	pin_turn(pc, self, now);
++	pin_guard(pc, now);
++	if (self->pin && (cohost_pin != 2 || pc->loose))
++		pin_set(pc, self, 0, -1);
++	errno = save_errno;
++}
++
+ unsigned long long os_prof_clock(void)
+ {
+ 	return os_spin_now();
+@@ -6102,6 +6564,7 @@ int os_cohost_watchdog_start(int secs, int skip, int ncpus,
+ 	wd_ncpus = ncpus < COHOST_MAX_CPUS ? ncpus : COHOST_MAX_CPUS;
+ 	wd_counters = counters;
+ 	wd_symbol = symbol;
++	os_cohost_pin_wide();
+ 	sigfillset(&all);
+ 	pthread_sigmask(SIG_SETMASK, &all, &old);
+ 	err = pthread_create(&t, NULL, wd_main, NULL);
+diff --git a/arch/um/os-Linux/helper.c b/arch/um/os-Linux/helper.c
+index 46e119a16..576885165 100644
+--- a/arch/um/os-Linux/helper.c
++++ b/arch/um/os-Linux/helper.c
+@@ -73,6 +73,7 @@ int run_helper(void (*pre_exec)(void *), void *pre_data, char **argv)
+ 	data.fd = fds[1];
+ 	data.buf = __uml_cant_sleep() ? uml_kmalloc(PATH_MAX, UM_GFP_ATOMIC) :
+ 					uml_kmalloc(PATH_MAX, UM_GFP_KERNEL);
++	os_cohost_pin_wide();
+ 	pid = clone(helper_child, (void *) sp, CLONE_VM, &data);
+ 	if (pid < 0) {
+ 		ret = -errno;
+@@ -131,6 +132,7 @@ int run_helper_thread(int (*proc)(void *), void *arg, unsigned int flags,
+ 		return -ENOMEM;
+ 
+ 	sp = stack + UM_KERN_PAGE_SIZE;
++	os_cohost_pin_wide();
+ 	pid = clone(proc, (void *) sp, flags, arg);
+ 	if (pid < 0) {
+ 		err = -errno;
+@@ -199,6 +201,7 @@ int os_run_helper_thread_on(struct os_helper_thread **td_out,
+ 		return err;
+ 	}
+ 
++	os_cohost_pin_wide();
+ 	if (stack) {
+ 		err = pthread_attr_init(&attr);
+ 		if (!err)
+diff --git a/arch/um/os-Linux/signal.c b/arch/um/os-Linux/signal.c
+index 5b2b213e8..2513fcd5f 100644
+--- a/arch/um/os-Linux/signal.c
++++ b/arch/um/os-Linux/signal.c
+@@ -318,6 +318,8 @@ static void timer_alarm_handler(int sig, struct siginfo *si, mcontext_t *mc)
+ 	 */
+ 	if (cohost_prof_on && mc)
+ 		os_prof_tick((siginfo_t *) si, mc, !enabled);
++	if (__builtin_expect(cohost_pin | os_pin_used, 0) && mc && ((siginfo_t *) si)->si_code == SI_TIMER)
++		os_cohost_pin_tick();
+ 	if (!signals_enabled) {
+ 		signals_pending |= SIGALRM_MASK;
+ 		return;
+diff --git a/arch/um/os-Linux/skas/process.c b/arch/um/os-Linux/skas/process.c
+index 9a6cc9ba5..c9f50b9fe 100644
+--- a/arch/um/os-Linux/skas/process.c
++++ b/arch/um/os-Linux/skas/process.c
+@@ -758,6 +758,7 @@ int start_userspace(struct mm_id *mm_id)
+ 	proc_data->spin_policy = uml_seccomp_spin_policy;
+ 	}
+ 
++	os_cohost_pin_wide();
+ 	mm_id->pid = clone(userspace_tramp, (void *) sp,
+ 		    CLONE_VFORK | CLONE_VM | SIGCHLD,
+ 		    (void *)&tramp_data);
+diff --git a/arch/um/os-Linux/time.c b/arch/um/os-Linux/time.c
+index 1b5b93b2c..62d06dcce 100644
+--- a/arch/um/os-Linux/time.c
++++ b/arch/um/os-Linux/time.c
+@@ -325,15 +325,19 @@ static int idle_poll_sleep(void)
+  */
+ int os_idle_sleep(void)
+ {
+-	int prof = cohost_prof_on, why;
++	int prof = cohost_prof_on, pin = cohost_pin | os_pin_used, why;
+ 
+ 	/* around all of it: the tick that ends the sleep is let in at its end */
+ 	if (prof)
+ 		cohost_prof_idle(uml_curr_cpu(), 1);
++	if (__builtin_expect(pin, 0))
++		os_cohost_pin_idle(1);
+ 	if (__builtin_expect(um_idle_poll_us > 0, 0))
+ 		why = idle_poll_sleep();
+ 	else
+ 		why = idle_block();
++	if (__builtin_expect(pin, 0))
++		os_cohost_pin_idle(0);
+ 	if (prof)
+ 		cohost_prof_idle(uml_curr_cpu(), 0);
+ 	return why;

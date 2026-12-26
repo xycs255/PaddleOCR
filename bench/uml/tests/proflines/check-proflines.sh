@@ -15,7 +15,7 @@ OUT="${1:-$(mktemp -d)}"
 build() { mkdir -p "$OUT/$1"; python3 -I "$HERE/cut.py" "$S" "$OUT/$1" ${2:-} && gcc -std=gnu11 -O2 -g -Wall -Wno-unused -Wno-format-truncation -I"$OUT/$1" "$HERE/lines_test.c" -o "$OUT/$1/t" -lpthread; }
 bad=0
 build real
-for t in lines rooms maps; do timeout 60 "$OUT/real/t" $t || { echo "BAD: $t"; bad=1; }; done
+for t in lines rooms maps sched; do timeout 60 "$OUT/real/t" $t || { echo "BAD: $t"; bad=1; }; done
 while read -r v t; do
 	build "$v" "$v"
 	if r=$(timeout 60 "$OUT/$v/t" $t 2>&1) || ! grep -q FAIL <<< "$r"; then echo "BAD: $v not noticed"; bad=1; else echo "noticed: $v: $(grep -m1 FAIL <<< "$r")"; fi

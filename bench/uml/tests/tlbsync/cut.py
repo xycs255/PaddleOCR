@@ -52,6 +52,14 @@ MUT={ # name: (text, from, to)
  'flags_no_shadow': ('t','		    (!pte_write(val) ||\n		     !cohost_svc_phys(mm, address & PAGE_MASK, pte_val(val) & PAGE_MASK)))\n','		    1)\n'),
  'flags_always':    ('t','		if (!READ_ONCE(cohost_spurious_flush) &&\n','		if (0 &&\n'),
  'flags_young':     ('t','		if (READ_ONCE(cohost_young_flush)) {\n','		if (1) {\n'),
+ # tests/mremap: um_mremap_lazy
+ 'move_no_drop':    ('t','	if (os_cohost_drop(new, len))\n		return 0;\n',''),
+ 'move_drop_failed': ('t','	if (os_cohost_drop(new, len))\n		return 0;\n','	os_cohost_drop(new, len);\n'),
+ 'move_short_drop': ('t','	if (os_cohost_drop(new, len))\n','	if (os_cohost_drop(new, len - PAGE_SIZE))\n'),
+ 'move_no_count':   ('t','	WRITE_ONCE(mm->context.table_moves, mm->context.table_moves + 1);\n',''),
+ 'move_no_look':    ('UA',' &&\n	       READ_ONCE(mm->context.table_moves) == moves;',';'),
+ 'move_old_flush':  ('MR','	flush_tlb_range(vma, pmc->old_addr, pmc->old_addr + PMD_SIZE);\n',''),
+ 'move_alone':      ('t','READ_ONCE(cohost_around) < 2 || ',''),
  # sync_test
  'no_pause':        ('t','	ops->resume = next;\n	return true;','	return false;'),
  'cleared_dropped': ('t','um_sync_ranges_add(&mm->context.sync_ranges, c->from, c->to)','0'),
@@ -70,7 +78,7 @@ MUT={ # name: (text, from, to)
 }
 if M: # few: not broken, only a small set, so that ranges merge; the broken ones have it too
     S=re.sub('UM_SYNC_RANGES\t32','UM_SYNC_RANGES\t3',S); assert 'RANGES\t3\n' in S
-if M and M!='few' and MUT[M][0] not in ('TF','MC','PR'):
+if M and M!='few' and MUT[M][0] not in ('TF','MC','PR','MR'):
     v,a,b=MUT[M]; g=globals(); assert g[v].count(a)==1,(M,g[v].count(a)); g[v]=g[v].replace(a,b)
 # a place to stop a sync between its look at an entry and what it makes of it: ./t det
 t,nh=re.subn(r'(\t\tret = sync_table_mark\([^;]*, (\w+_SIZE)[^;]*;\n)',r'\1\t\thook(addr, \2);\n',t); assert nh==3
@@ -80,7 +88,7 @@ o=[re.sub(r'#include.*','',cut(P,'#define _PAGE_PRESENT','#if CONFIG_PGTABLE_LEV
  cut(P,'#define pte_present','#define PFN_PTE_SHIFT'),
  cut(P,'static inline void um_tlb_mark_cleared','#define __HAVE_ARCH_PTE_SAME'),
  cut(P,'static inline int pte_same','#define __virt_to_page'), cut(P,'#define __swp_type(x)','#endif'),
- cut(P,'static inline void set_ptes','/*\n * cohost_sync=1: a present PTE'),
+ cut(P,'static inline void set_ptes','/*\n * cohost_sync=1: a present PTE'), cut(P,'static inline void um_move_set_ptes(','\n}\n')+'\n}\n',
  cut(L4,'#define pud_none','#define pud_page('),
  cut(A,'#define pmd_populate(','/*\n * Allocate and free')]
 open(O+'/hdr.inc','w').write('\n'.join(o))
@@ -98,13 +106,16 @@ b=[cut(t,'struct vm_ops {','static int kern_map('), '#ifdef REAL_HOST', cut(t,'s
  cut(CO,'#define COHOST_SYNC_TRIES','/*\n * The mm into this process'), cut(CO,'static void cohost_sync_user(','/*\n * execve() in a borrower'),
  cut(CO,'static void cohost_resync_page(','/*\n * cohost_lazy: a guest fault'),
  cut(TL,'static inline void tlb_flush(struct mmu_gather *tlb)\n{','#endif')]
+MR=open(K+'/mm/mremap.c').read(); IH=open(K+'/mm/internal.h').read()
+if M[:5]=='move_' and MUT[M][0]=='MR':
+    _,x,y=MUT[M]; assert MR.count(x)==1; MR=MR.replace(x,y)
 LP=open(K+'/include/linux/pgtable.h').read()
 b.insert(0, cut(LP,'static inline bool ptep_test_and_clear_young(','\n}\n')+'\n}\n')
 b.insert(0, 'bool ptep_clear_flush_young(struct vm_area_struct *, unsigned long, pte_t *);')
 TF,MC,PR=map(rd,('include/asm/tlbflush.h','include/asm/mmu_context.h','kernel/process.c'))
 if M and M!='few' and MUT[M][0] in ('TF','MC','PR'):
     v,x,y=MUT[M]; g=globals(); assert g[v].count(x)==1,(M,g[v].count(x)); g[v]=g[v].replace(x,y)
-open(O+'/flush.inc','w').write('\n'.join([cut(TF,'struct um_sync_stats {','extern struct um_sync_stats'), cut(TF,'struct um_flush_stats {','extern struct um_flush_stats'),
+open(O+'/flush.inc','w').write('\n'.join([cut(TF,'struct um_sync_stats {','extern struct um_sync_stats'), cut(TF,'struct um_flush_stats {','extern struct um_flush_stats'), cut(TF,'struct um_move_stats {','extern struct um_move_stats'), 'extern struct um_move_stats um_move_stats;',
  cut(MC,'struct um_cur_mm {','/* cohost_svc=: a fork'), cut(TF,'static inline void flush_tlb_page(','extern void um_flush_tlb_kernel_range')]))
 open(O+'/entry.inc','w').write('\n'.join([cut(PR,'struct task_struct *__switch_to(struct','\n}\n')+'\n}\n', cut(CO,'void __noreturn cohost_thread_start(void)','\n}\n')+'\n}\n']))
 open(O+'/body.inc','w').write('\n'.join(b))
@@ -114,7 +125,16 @@ def by(m):
     for p,t in (('kern_','kern_test kern'),('room_','kern_test user'),('flags_','kern_test flags'),('entry_','entry_test 12'),('second_look_','sync_test det')):
         if m.startswith(p): return t
     return {'first_to_last_vma':'sync_test 30 1 1','skip_always':'sync_test 12 1 1 1','wait_over_early':'sync_test 20 1 1 2','error_ignored':'sync_test 40 1 0','table_mark_goes':'sync_test 40 1 0'}.get(m,'sync_test 20 2 0')
-if M=='': open(O+'/muts','w').write(''.join(m+' '+by(m)+'\n' for m in MUT))
+if M=='': open(O+'/muts','w').write(''.join(m+' '+by(m)+'\n' for m in MUT if m[:5]!='move_'))
 H=rd('include/asm/cohost.h')
 open(O+'/nap.inc','w').write(re.sub(r'#include.*','',rd('include/asm/lock_nap.h')))
 open(O+'/prof.inc','w').write(cut(H,'enum um_prof_counter {','/* the longest since'))
+# tests/mremap
+open(O+'/mremap.inc','w').write('\n'.join([cut(IH,'struct pagetable_move_control {','/*\n * The set of flags that only'),
+ cut(P,'#define arch_move_begin(','extern int um_move_begin'),
+ cut(MR,'static pud_t *get_old_pud(','static void take_rmap_locks('), cut(MR,'#ifndef arch_move_begin','#ifndef arch_supports_page_table_move'),
+ cut(MR,'#ifdef CONFIG_HAVE_MOVE_PMD','#else\nstatic inline bool move_normal_pmd')+'#endif\n', cut(MR,'enum pgt_entry {','/*\n * Should move_pgt_entry'),
+ 'static bool move_pgt_entry(struct pagetable_move_control *pmc, enum pgt_entry e, void *o, void *n);',
+ cut(MR,'/* Is the page table move operation done? */','/* Set vrm->delta')]))
+open(O+'/uaccess.inc','w').write('\n'.join([cut(UA,'#define UACCESS_ROUNDS','static inline void *pfn_kaddr('),'static void *pfn_kaddr(unsigned long pfn, unsigned long addr); static struct folio *get_pfn_folio(unsigned long pfn);',
+ cut(UA,'typedef int (*uaccess_op)','/*\n * op on each page of the range')]).replace('		ptep = virt_to_pte(mm, addr);\n		pte = ptep','		ptep = virt_to_pte(mm, addr);\n		walked();\n		pte = ptep'))

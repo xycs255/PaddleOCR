@@ -62,7 +62,21 @@
 #define late_initcall(f) static int (*f##_p)(void) __attribute__((unused)) = f
 #define DECLARE_WORK(n, f) struct work_struct n = { f }
 #define queue_work(q, w) ((w)->fn(w))
+#define core_initcall(f) static int (*f##_p)(void) __attribute__((unused)) = f
+#define DECLARE_DELAYED_WORK(n, f) struct delayed_work n = { { f } }
+#define to_delayed_work(w) ((struct delayed_work *) (w))
+/* now, or noted for the test: which, and when */
+#define queue_delayed_work(q, w, d) ((d) != 0 ? (void) (dw_next = (w), dw_in = (d)) : (w)->work.fn(&(w)->work))
+#define INITIAL_JIFFIES 5000UL
+#define time_after(a, b) ((long) ((b) - (a)) < 0)
+#define bitmap_zalloc(n, g) calloc(((n) + 63) / 64 + 1, 8)
+#undef test_bit
+#undef set_bit
+#define test_bit(n, a) ((a)[(n) / 64] >> ((n) % 64) & 1)
+#define set_bit(n, a) ((a)[(n) / 64] |= 1UL << ((n) % 64))
 struct work_struct { void (*fn)(struct work_struct *); };
+struct delayed_work { struct work_struct work; };
+static struct delayed_work *dw_next; static unsigned long dw_in, jiffies = 5000;
 struct kernel_param;
 struct kernel_param_ops { int (*set)(const char *, const struct kernel_param *); int (*get)(char *, const struct kernel_param *); };
 struct kernel_param { const struct kernel_param_ops *ops; void *arg; };
@@ -77,3 +91,7 @@ static void die(const char *fmt, ...);
 static unsigned long rngs = 88172645463325252UL;
 static unsigned long rnd(unsigned long n) { rngs ^= rngs << 13; rngs ^= rngs >> 7; rngs ^= rngs << 17; return (rngs >> 11) % n; }
 static unsigned long long now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ULL + t.tv_nsec; }
+
+#define um_launch_add(mm, i, n) ((void) (n))
+static struct { atomic_long_t calls, pages, tables; } um_move_stats;
+#define um_launch_fault(...) do { } while (0)

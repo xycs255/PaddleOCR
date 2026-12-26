@@ -130,9 +130,11 @@ struct task_struct {
 	struct signal_struct *signal;
 	char comm[16];
 	int pid, killed;
+	void *mm;
 	struct { struct os_cohost_home *cohost_home; struct cohost_child *cohost_child; } thread;
 };
 extern __thread struct task_struct *current;
+#define um_launch_add(mm, i, n) ((void) (mm))	/* what the start of an app costs: not here */
 #define task_pid_nr(t) ((t)->pid)
 #define task_tgid_nr(t) ((t)->pid)
 #define fatal_signal_pending(t) READ_ONCE((t)->killed)

@@ -1,0 +1,287 @@
+Subject: [PATCH] um: um_file_order: no page cache is lost for a large folio that is not to be had
+
+Free memory of a guest is in pieces after some minutes: on a phone there was no free block
+of 64 KB or more left. Then um_file_order=4 did harm in three ways.
+
+- kswapd was woken for each large folio that readahead did not get. It keeps a node for
+  unbalanced as long as there is no block of that order, however much is free, and drops page
+  cache. And without __GFP_NOMEMALLOC the attempt was one that may take what is kept for
+  atomic allocations. Neither now; the single page in the end is asked for as ever.
+- A fault in a file that misses a lot read all pages of the folio one by one if there was no
+  folio: 15 more pages to decompress and to keep, and no mapping saved. Now it is one
+  attempt, and that page alone if it fails, or if a page of that folio is cached already.
+- um_compact= was on with it. A page of hot code is held by cohost_svc.c until the last
+  process of a family exits, so it cannot be moved; but only for anonymous memory is that
+  checked before it is unmapped in all processes, several times over. Now it is checked for
+  files, too, and um_compact is 0 unless asked for. With 1 readahead tells kcompactd, at most
+  once a second and only while much more is free than reclaim aims at.
+
+Reclaim does not unmap a large folio that is held so either. Single pages: as ever.
+
+diff --git a/include/linux/gfp.h b/include/linux/gfp.h
+index faa979b89..b720db84f 100644
+--- a/include/linux/gfp.h
++++ b/include/linux/gfp.h
+@@ -429,6 +429,7 @@ static inline bool gfp_has_io_fs(gfp_t gfp)
+ 
+ #if defined(CONFIG_UML) && defined(CONFIG_COMPACTION)
+ extern bool um_compact_on;	/* um_compact=, mm/compaction.c */
++void um_compact_kick(unsigned int order);
+ #else
+ #define um_compact_on true
+ #endif
+diff --git a/mm/compaction.c b/mm/compaction.c
+index 916c284ca..31fd53916 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -1102,6 +1102,9 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
+ 		mapping = folio_mapping(folio);
+ 		if (!mapping && (folio_ref_count(folio) - 1) > folio_mapcount(folio))
+ 			goto isolate_fail_put;
++		/* here pages of files are pinned as well */
++		if (mapping && um_folio_held(folio))
++			goto isolate_fail_put;
+ 
+ 		/*
+ 		 * Only allow to migrate anonymous pages in GFP_NOFS context
+@@ -3347,27 +3350,36 @@ static const struct ctl_table vm_compaction[] = {
+ 
+ #ifdef CONFIG_UML
+ /*
+- * um_compact=1: free blocks are made by moving pages when there are none; 0: only
+- * by reclaim, as in a kernel without CONFIG_COMPACTION, which is here since large
+- * folios (CONFIG_TRANSPARENT_HUGEPAGE) want it. By default on with um_file_order=
+- * or um_file_order_rw=, else off.
++ * um_compact=1: free blocks are made by moving pages when there are none; 0, the
++ * default: only by reclaim, as in a kernel without CONFIG_COMPACTION, which is
++ * here since large folios (CONFIG_TRANSPARENT_HUGEPAGE) want it. um_file_order=
++ * does not turn it on: one thing at a time, a page that is moved is unmapped in
++ * all processes meanwhile.
+  */
+ bool um_compact_on __ro_after_init;
+-static int um_compact_param __initdata = -1;
+ 
+ static int __init um_compact_setup(char *s)
+ {
+-	return s ? kstrtoint(s, 0, &um_compact_param) : -EINVAL;
++	return s ? kstrtobool(s, &um_compact_on) : -EINVAL;
+ }
+ early_param("um_compact", um_compact_setup);
+ 
+-static bool __init um_compact_wanted(void)
++/*
++ * Readahead found no free block of this order. It does not wake kswapd for that,
++ * so it is told here: at most once a second, and only if much more is free than
++ * reclaim aims at, so that it is a matter of pieces and not of too little.
++ */
++void um_compact_kick(unsigned int order)
+ {
+-#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+-	if (um_compact_param < 0)
+-		return um_file_order > 0 || um_file_order_rw > 0;
+-#endif
+-	return um_compact_param;	/* CONFIG_COMPACTION for its own sake: on */
++	static unsigned long next = INITIAL_JIFFIES;
++	struct zone *zone;
++
++	if (!um_compact_on || time_before(jiffies, READ_ONCE(next)))
++		return;
++	WRITE_ONCE(next, jiffies + HZ);
++	for_each_populated_zone(zone)
++		if (zone_page_state(zone, NR_FREE_PAGES) > high_wmark_pages(zone) / 2 * 3)
++			wakeup_kcompactd(zone->zone_pgdat, order, zone_idx(zone));
+ }
+ #endif
+ 
+@@ -3376,7 +3388,6 @@ static int __init kcompactd_init(void)
+ 	int nid;
+ 
+ #ifdef CONFIG_UML
+-	um_compact_on = um_compact_wanted();
+ 	if (!um_compact_on)
+ 		return 0;
+ #endif
+diff --git a/mm/filemap.c b/mm/filemap.c
+index d9165d8ae..244f7eac3 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -3370,22 +3370,22 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
+ 		 */
+ 		if (mmap_miss > MMAP_LOTSAMISS) {
+ 			struct file_ra_state one = *ra;
++			struct folio *folio;
+ 
+ 			if (!um_order || (vm_flags & VM_RAND_READ))
+ 				return fpin;
+ 			/*
+ 			 * No read-ahead, but the page in the folio that it is
+ 			 * part of: one mapping in the host for all of them, now
+-			 * and when the next faults come. ra stays as it is.
++			 * and when the next faults come. If there is no such
++			 * folio, only the page. ra stays as it is.
+ 			 */
+-			one.start = round_down(vmf->pgoff, 1UL << um_order);
+-			one.size = 1UL << um_order;
+-			one.async_size = 0;
+-			one.order = um_order;
++			folio = um_ra_one_alloc(&ractl, vmf->pgoff);
++			if (!folio)
++				return fpin;
+ 			fpin = maybe_unlock_mmap_for_io(vmf, fpin);
+ 			ractl.ra = &one;
+-			ractl._index = one.start;
+-			page_cache_ra_order(&ractl, &one);
++			um_ra_one_read(&ractl, folio);
+ 			return fpin;
+ 		}
+ 	}
+diff --git a/mm/internal.h b/mm/internal.h
+index 34654ee38..7580092be 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -537,6 +537,22 @@ int folio_unmap_invalidate(struct address_space *mapping, struct folio *folio,
+ 			   gfp_t gfp);
+ 
+ void page_cache_ra_order(struct readahead_control *, struct file_ra_state *);
++struct folio *um_ra_one_alloc(struct readahead_control *ractl, pgoff_t index);
++void um_ra_one_read(struct readahead_control *ractl, struct folio *folio);
++
++/*
++ * User-Mode Linux: does anybody but the page cache and the page tables hold this
++ * folio, the caller's own reference aside? The kernel keeps the pages of hot code
++ * that cohost_svc.c has rewritten copies of, until the last process of a family
++ * exits. They can be neither moved nor reclaimed, but whoever tries unmaps them
++ * in every process first, and libc is mapped in all. Only a guess, like the check
++ * for pinned anonymous pages: a fault under way counts, and does no harm.
++ */
++static inline bool um_folio_held(const struct folio *folio)
++{
++	return IS_ENABLED(CONFIG_UML) &&
++	       folio_ref_count(folio) - 1 > folio_expected_ref_count(folio);
++}
+ void force_page_cache_ra(struct readahead_control *, unsigned long nr);
+ static inline void force_page_cache_readahead(struct address_space *mapping,
+ 		struct file *file, pgoff_t index, unsigned long nr_to_read)
+diff --git a/mm/readahead.c b/mm/readahead.c
+index d2d6e7730..a162ce495 100644
+--- a/mm/readahead.c
++++ b/mm/readahead.c
+@@ -207,7 +207,7 @@ static void read_pages(struct readahead_control *rac)
+  * Not in the first, since a write then makes, and writes back, whole folios.
+  *
+  * Read when an inode is set up, so nothing changes them later. A folio that is
+- * not to be had at once, without reclaim, is replaced by smaller ones.
++ * not to be had at once is replaced by smaller ones, see um_ra_gfp().
+  */
+ int um_file_order __ro_after_init, um_file_order_rw __ro_after_init;
+ EXPORT_SYMBOL_GPL(um_file_order);
+@@ -242,10 +242,13 @@ static void um_count_folio(struct address_space *mapping, unsigned int order,
+ {
+ 	if (!um_ra_order(mapping))
+ 		return;
+-	if (got)
++	if (got) {
+ 		this_cpu_inc(um_ra_folios.got[min(order, UM_FILE_ORDER_MAX)]);
+-	else
+-		this_cpu_inc(um_ra_folios.nomem);
++		return;
++	}
++	this_cpu_inc(um_ra_folios.nomem);
++	if (order > mapping_min_folio_order(mapping))
++		um_compact_kick(order);
+ }
+ #else
+ static inline void um_count_folio(struct address_space *mapping,
+@@ -267,13 +270,17 @@ static unsigned int um_fit_order(pgoff_t index, unsigned long nr,
+ }
+ 
+ /*
+- * No waiting for a large folio, smaller ones do as well. mapping: only where
+- * readahead begins with large ones, all else is as it was.
++ * A large folio is taken if there is one, smaller ones do as well. Nobody waits
++ * for it, and kswapd is not told either: when free memory is in pieces it would
++ * drop page cache for a block of that order although there is enough free. Nor
++ * is it worth what is kept for atomic allocations. The single page that is left
++ * in the end is asked for as ever. mapping: only where readahead begins with
++ * large ones, all else is as it was.
+  */
+ static gfp_t um_ra_gfp(struct address_space *mapping, gfp_t gfp, unsigned int order)
+ {
+ 	if (um_ra_order(mapping) && order > mapping_min_folio_order(mapping))
+-		gfp &= ~__GFP_DIRECT_RECLAIM;
++		gfp = (gfp & ~__GFP_RECLAIM) | __GFP_NOMEMALLOC | __GFP_NORETRY | __GFP_NOWARN;
+ 	return gfp;
+ }
+ 
+@@ -690,6 +697,51 @@ void page_cache_ra_order(struct readahead_control *ractl,
+ 				 ra->async_size);
+ }
+ 
++/*
++ * For a fault in a file that misses a lot, where readahead does nothing: the one
++ * folio of the size of um_ra_order() that has the page at @index, or NULL. Then
++ * the caller reads that page alone, as ever: more pages that are not in one
++ * piece would cost memory and time, and save nothing. ractl->_index is set.
++ */
++struct folio *um_ra_one_alloc(struct readahead_control *ractl, pgoff_t index)
++{
++	struct address_space *mapping = ractl->mapping;
++	unsigned int min_order = mapping_min_folio_order(mapping);
++	unsigned int order = um_ra_order(mapping);
++	pgoff_t limit = (i_size_read(mapping->host) - 1) >> PAGE_SHIFT;
++	pgoff_t start = round_down(index, 1UL << order);
++
++	/* not past the end of the file: a smaller one there */
++	while (order > min_order && start + (1UL << order) - 1 > limit)
++		start = round_down(index, 1UL << --order);
++	/* and none where some of the pages are cached already */
++	if (order <= min_order || index > limit ||
++	    filemap_range_has_page(mapping, (loff_t)start << PAGE_SHIFT,
++				   ((loff_t)(start + (1UL << order)) << PAGE_SHIFT) - 1))
++		return NULL;
++	ractl->_index = start;
++	return ractl_alloc_folio(ractl, readahead_gfp_mask(mapping), order);
++}
++
++/* Read what um_ra_one_alloc() returned. If somebody was faster, that is as well. */
++void um_ra_one_read(struct readahead_control *ractl, struct folio *folio)
++{
++	struct address_space *mapping = ractl->mapping;
++	gfp_t gfp = readahead_gfp_mask(mapping);
++	unsigned int nofs = memalloc_nofs_save();
++
++	filemap_invalidate_lock_shared(mapping);
++	if (filemap_add_folio(mapping, folio, readahead_index(ractl), gfp)) {
++		folio_put(folio);
++	} else {
++		ractl->_nr_pages += folio_nr_pages(folio);
++		ractl->_workingset |= folio_test_workingset(folio);
++		read_pages(ractl);
++	}
++	filemap_invalidate_unlock_shared(mapping);
++	memalloc_nofs_restore(nofs);
++}
++
+ static unsigned long ractl_max_pages(struct readahead_control *ractl,
+ 		unsigned long req_size)
+ {
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 9208e242f..5bbcc6374 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -1319,6 +1319,15 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 			nr_pages = 1;
+ 		}
+ 
++		/*
++		 * It would be unmapped in every process and stay all the same.
++		 * Single pages: as ever, without um_file_order= there are no
++		 * others.
++		 */
++		if (folio_test_large(folio) && folio_is_file_lru(folio) &&
++		    folio_mapped(folio) && um_folio_held(folio))
++			goto activate_locked;
++
+ 		/*
+ 		 * The folio is mapped into the page tables of one or more
+ 		 * processes. Try to unmap it here.

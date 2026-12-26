@@ -1,0 +1,106 @@
+Subject: [PATCH] um: "cohost: maps:" says how many of a file's mappings are private copies
+
+"file" there had everything with a file behind it: the page cache, which larger folios help,
+pages that the process wrote to (relocations, .data, boot.art), which they do not, and shared
+memory. The latter two are at the end of the line now, the rest of it is as it was.
+
+diff --git a/arch/um/kernel/maps_count.c b/arch/um/kernel/maps_count.c
+index 8f94cccbd..5c28faf07 100644
+--- a/arch/um/kernel/maps_count.c
++++ b/arch/um/kernel/maps_count.c
+@@ -17,6 +17,7 @@
+ #include <linux/bitops.h>
+ #include <linux/mm.h>
+ #include <linux/mm_inline.h>
++#include <linux/shmem_fs.h>
+ #include <linux/sched.h>
+ #include <linux/string.h>
+ 
+@@ -34,6 +35,8 @@ enum { MAPS_JAVA, MAPS_NATIVE, MAPS_ANON, MAPS_FILE, MAPS_DEV, MAPS_NONE, MAPS_K
+ static struct maps_count {
+ 	struct mm_struct *mm;
+ 	unsigned long n[MAPS_KINDS], pages[MAPS_KINDS];
++	/* of the files': private copies of their pages, and shared memory. The rest is page cache */
++	unsigned long cow_n, cow_pages, shm_n, shm_pages;
+ } maps_count;
+ static unsigned long maps_busy;
+ static atomic_t maps_left = ATOMIC_INIT(MAPS_PROCS);
+@@ -60,6 +63,35 @@ static int maps_kind(struct vm_area_struct *vma)
+ 	return MAPS_ANON;
+ }
+ 
++/* the page at addr was written to: it is the process's own now, no folio of the file's */
++static bool maps_private_copy(struct mm_struct *mm, unsigned long addr)
++{
++	bool anon = false;
++	pte_t *pte, val;
++
++	rcu_read_lock();
++	pte = virt_to_pte(mm, addr);
++	if (pte) {
++		val = READ_ONCE(*pte);
++		if (pte_present(val) && pfn_valid(pte_pfn(val)))
++			anon = folio_test_anon(page_folio(pte_page(val)));
++	}
++	rcu_read_unlock();
++	return anon;
++}
++
++static void maps_add_file(struct maps_count *c, struct vm_area_struct *vma,
++			  unsigned long addr, unsigned long pages)
++{
++	if (vma_is_shmem(vma)) {
++		c->shm_n++;
++		c->shm_pages += pages;
++	} else if (maps_private_copy(c->mm, addr)) {
++		c->cow_n++;
++		c->cow_pages += pages;
++	}
++}
++
+ static void maps_add(void *arg, const unsigned long (*at)[2], int n)
+ {
+ 	struct maps_count *c = arg;
+@@ -67,12 +99,20 @@ static void maps_add(void *arg, const unsigned long (*at)[2], int n)
+ 	int i, k;
+ 
+ 	for (i = 0; i < n; i++) {
+-		if (at[i][0] >= TASK_SIZE)
++		unsigned long pages = (at[i][1] - at[i][0]) >> PAGE_SHIFT;
++		struct vm_area_struct *vma = NULL;
++
++		if (at[i][0] >= TASK_SIZE) {
+ 			k = MAPS_KERN;
+-		else
+-			k = got ? maps_kind(vma_lookup(c->mm, at[i][0])) : MAPS_NONE;
++		} else {
++			if (got)
++				vma = vma_lookup(c->mm, at[i][0]);
++			k = maps_kind(vma);
++			if (k == MAPS_FILE)
++				maps_add_file(c, vma, at[i][0], pages);
++		}
+ 		c->n[k]++;
+-		c->pages[k] += (at[i][1] - at[i][0]) >> PAGE_SHIFT;
++		c->pages[k] += pages;
+ 	}
+ 	if (got)
+ 		mmap_read_unlock(c->mm);
+@@ -104,13 +144,14 @@ void um_count_maps(struct mm_struct *mm)
+ 	t = os_prof_clock() - t;
+ 	for (i = 0; i < MAPS_KINDS; i++)
+ 		all += c->n[i];
+-	/* n/pages */
+-	pr_info("cohost: maps: host pid %d (%s) has %lu, and the host refused one more: java %lu/%lu native %lu/%lu anon %lu/%lu file %lu/%lu device %lu/%lu none %lu/%lu kernel %lu/%lu; ms %llu err %d\n",
++	/* n/pages; copies, shared: these are in "file", too */
++	pr_info("cohost: maps: host pid %d (%s) has %lu, and the host refused one more: java %lu/%lu native %lu/%lu anon %lu/%lu file %lu/%lu device %lu/%lu none %lu/%lu kernel %lu/%lu; ms %llu err %d; in file: copies %lu/%lu shared %lu/%lu\n",
+ 		os_cohost_host_pid(), current->group_leader->comm, all,
+ 		c->n[MAPS_JAVA], c->pages[MAPS_JAVA], c->n[MAPS_NATIVE], c->pages[MAPS_NATIVE],
+ 		c->n[MAPS_ANON], c->pages[MAPS_ANON], c->n[MAPS_FILE], c->pages[MAPS_FILE],
+ 		c->n[MAPS_DEV], c->pages[MAPS_DEV], c->n[MAPS_NONE], c->pages[MAPS_NONE],
+-		c->n[MAPS_KERN], c->pages[MAPS_KERN], os_prof_ns(t) / NSEC_PER_MSEC, err);
++		c->n[MAPS_KERN], c->pages[MAPS_KERN], os_prof_ns(t) / NSEC_PER_MSEC, err,
++		c->cow_n, c->cow_pages, c->shm_n, c->shm_pages);
+ out:
+ 	clear_bit_unlock(0, &maps_busy);
+ }

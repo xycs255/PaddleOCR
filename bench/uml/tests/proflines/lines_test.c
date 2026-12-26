@@ -38,6 +38,9 @@ typedef struct { long c; } atomic_long_t; typedef struct { int c; } atomic_t;
 #define NSEC_PER_USEC 1000L
 #define NSEC_PER_MSEC 1000000L
 #define PAGE_SHIFT 12
+#define U32_MAX UINT32_MAX
+#define for_each_online_cpu(c) for (c = 0; c < 2; c++)
+#define div_u64(a, b) ((unsigned long long) (a) / (b))
 #define TASK_COMM_LEN 16
 #define CATCH_EINTR(e) while ((errno = 0, ((e) < 0)) && errno == EINTR)
 #define CONFIG_VM_EVENT_COUNTERS
@@ -66,7 +69,7 @@ static struct vm_event_state events[2];
 #define for_each_possible_cpu(c) for (c = 0; c < 2; c++)
 enum { PGSCAN_KSWAPD, PGSTEAL_KSWAPD, PGSCAN_DIRECT, PGSTEAL_DIRECT, WORKINGSET_REFAULT_FILE, NR_FILE_PAGES, NR_FILE_MAPPED,
        NR_ANON_MAPPED, NR_SHMEM, NR_SLAB_RECLAIMABLE_B, NR_SLAB_UNRECLAIMABLE_B, NR_PAGETABLE, NR_ACTIVE_ANON, NR_INACTIVE_ANON,
-       NR_ACTIVE_FILE, NR_INACTIVE_FILE, NR_UNEVICTABLE, NR_KERNEL_STACK_KB, WORKINGSET_REFAULT_ANON, NODE_STATS };
+       NR_ACTIVE_FILE, NR_INACTIVE_FILE, NR_UNEVICTABLE, NR_KERNEL_STACK_KB, WORKINGSET_REFAULT_ANON, NR_SWAPCACHE, NODE_STATS };
 enum { NR_FREE_PAGES, NR_MLOCK, NR_ZSPAGES, ZONE_STATS };
 static unsigned long node[NODE_STATS], zst[ZONE_STATS];
 #define global_node_page_state(i) node[i]
@@ -86,6 +89,7 @@ static struct zone zones[2];
 #define min_t(t, a, b) ({ t a_ = (a), b_ = (b); a_ < b_ ? a_ : b_; })
 #define IS_ENABLED(x) x
 #define CONFIG_ZSMALLOC 1
+#define CONFIG_SWAP 1
 static atomic_long_t cohost_stat_held; static int nr_threads; static long total_swap_pages, swap_left;
 static unsigned long ram, phys, percpu;
 static long get_nr_swap_pages(void) { return swap_left; }
@@ -191,12 +195,28 @@ static void lines(void)
 	prof_put_mem2(&t, v);
 	if (strcmp(t.line[0], PROF_HEAD "mem2 mb boot 136 tasks 3478 stacks 380 percpu 21 pcp 81 other 31; anon active 300 inactive 1701 file active 801 inactive 602 unevictable 5; swap 2048 used 1008 zs 0 refault anon 77123; lru_gen 1")) die("mem2: %s", t.line[0]);
 	/* what is in swap has been given back, its compressed form has not; more than there is, or no swap at all, is no huge number */
-	node[NR_ANON_MAPPED] = 994 << 8; zst[NR_FREE_PAGES] = 789 << 8; zst[NR_ZSPAGES] = 375 << 8;
+	/* 40 of them are mapped and in the swap cache, which is in the file pages as well */
+	node[NR_ANON_MAPPED] = 994 << 8; node[NR_FILE_PAGES] += 40 << 8; node[NR_SWAPCACHE] = 40 << 8; zst[NR_FREE_PAGES] = 789 << 8; zst[NR_ZSPAGES] = 375 << 8;
 	memset(&t, 0, sizeof(t)); prof_put_mem2(&t, v);
 	if (!strstr(t.line[0], " other 31;") || !strstr(t.line[0], " zs 375 ")) die("mem2: %s", t.line[0]);
 	ram = 100 << 8; total_swap_pages = 0; swap_left = 0; memset(&t, 0, sizeof(t)); prof_put_mem2(&t, v);
 	if (!strstr(t.line[0], " other 0;") || !strstr(t.line[0], "; swap 0 used 0 ")) die("mem2: %s", t.line[0]);
 	puts("ok: lines");
+}
+
+/* ---- sched: which bucket a time is in, and that all of them are in the line, of every CPU */
+static void sched(void)
+{
+	static struct prof_text t; static struct prof_cpu b[2]; int i, k; char want[600];
+	static const struct { unsigned long long ns; int b; } r[] = { { 0, 0 }, { 49999, 0 }, { 50000, 1 }, { 199999, 1 }, { 200000, 2 }, { 999999, 2 }, { 1000000, 3 }, { 5000000, 4 }, { 1ULL << 40, 4 } };
+
+	for (i = 0; i < 9; i++) if (prof_hist(run_us, r[i].ns) != r[i].b) die("%llu ns are in %d", r[i].ns, prof_hist(run_us, r[i].ns));
+	if (prof_hist(hand_us, 9999) != 0 || prof_hist(hand_us, 10000) != 1 || prof_hist(hand_us, 1000000) != 4) die("hands");
+	for (k = 0; k < 2; k++) for (i = 0; i < PROF_HIST; i++) { b[k].hand_hist[i] = 100 + i; b[k].run_hist[0][i] = 200 + i; b[k].run_hist[1][i] = 300 + i; b[k].run_ns[0] = 5500000; b[k].run_ns[1] = 7500000; }
+	prof_put_sched(&t, b); printf("%s\n", t.line[0]);
+	sprintf(want, "cohost: profile sched handed over in us <10 200 <50 202 <200 204 <1000 206 more 208; ready until run, us <50 400 <200 402 <1000 404 <5000 406 more 408 ms 11; the same, real-time <50 600 <200 602 <1000 604 <5000 606 more 608 ms 15");
+	if (strcmp(t.line[0], want)) die("the line");
+	puts("ok: sched");
 }
 
 /* ---- rooms */
@@ -251,7 +271,7 @@ static void mmap_read_unlock(struct mm_struct *m) { if (m->rd-- < 1) die("mmap l
 static struct vm_area_struct *vma_lookup(struct mm_struct *m, unsigned long a) { if (!m->rd) die("vma_lookup() without the lock"); for (int i = 0; i < m->nv; i++) if (a >= m->v[i].vm_start && a < m->v[i].vm_end) return &m->v[i]; return NULL; }
 #define anon_vma_name(v) ((v)->an)
 #define vma_is_initial_heap(v) ((v)->heap)
-#define um_in_devwin(a, b) ((a) >= 0x100e0000000UL)
+#define um_in_devwin(a, b) ((a) >= 0x10200000000UL)
 #define strstarts(s, p) (!strncmp(s, p, strlen(p)))
 static int resched; 
 #define cond_resched() ((void) (resched++, me.group_leader && mm_.rd ? die("sleeps with the lock") : (void) 0))
@@ -259,6 +279,29 @@ static int resched;
 #define clear_bit_unlock(n, p) ((void) __sync_fetch_and_and(p, ~(1UL << (n))))
 #define os_cohost_host_pid() 4711
 static struct mm_struct mm_;
+/* of the files: what is at 5 is page cache, at 6 shared memory, at 8 every other piece was written to; at 9 no page at all */
+typedef struct { unsigned long pte; } pte_t;
+struct folio { bool anon; };
+static struct folio folios[2] = { { false }, { true } };
+static char is_shm;
+static int in_rcu;
+#define rcu_read_lock() ((void) in_rcu++)
+#define rcu_read_unlock() ((void) in_rcu--)
+#define vma_is_shmem(v) ((v)->vm_file == &is_shm)
+static pte_t *virt_to_pte(struct mm_struct *m, unsigned long a)
+{
+	static pte_t p; unsigned long k = (a - 0x10000000000UL) / 0x20000000UL, i = (a & 0x1fffffff) / (3 * 4096);
+	if (!in_rcu || !m->rd) die("a page table without a lock");
+	if (k == 9) return i & 1 ? NULL : (p.pte = 2, &p);
+	p.pte = 1 | (k == 8 && i & 1) << 1;
+	return &p;
+}
+#define pte_present(p) ((p).pte & 1)
+#define pte_pfn(p) ((p).pte >> 1)
+#define pfn_valid(n) 1
+#define pte_page(p) (&folios[pte_pfn(p)])
+#define page_folio(p) (p)
+#define folio_test_anon(f) ((f)->anon)
 static char said[1000]; static int nsaid;
 #define pr_info(...) (nsaid++, snprintf(said, sizeof(said), __VA_ARGS__))
 #include "maps.inc"
@@ -270,11 +313,11 @@ static void place(struct mm_struct *m, int k, const char *name, int file, int he
 	for (i = 0; i < pieces; i++)
 		if (mmap((void *) (a + i * (pages + 1) * 4096), pages * 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) die("test: mmap");
 	if (name) strcpy(an[k].name, name);
-	if (k != 7) m->v[m->nv++] = (struct vm_area_struct) { a, a + pieces * (pages + 1) * 4096, file ? &an : NULL, name ? &an[k] : NULL, heap };
+	if (k != 7) m->v[m->nv++] = (struct vm_area_struct) { a, a + pieces * (pages + 1) * 4096, file == 2 ? (void *) &is_shm : file ? &an : NULL, name ? &an[k] : NULL, heap };
 }
 static void maps(void)
 {
-	unsigned long n[9], p[9], all, sum = 0, ms, below = 0; int i, pid, err; char comm[32]; FILE *f; char *l = NULL; size_t z = 0;
+	unsigned long n[9], p[9], all, sum = 0, ms, below = 0; int i, pid, err; char comm[32]; unsigned long cow, cowp, shm, shmp; FILE *f; char *l = NULL; size_t z = 0;
 
 	me.group_leader = &me; strcpy(me.comm, "com.vendor.home");
 	place(&mm_, 0, "dalvik-main space (region space)", 0, 0, 700, 3);
@@ -283,23 +326,27 @@ static void maps(void)
 	place(&mm_, 3, NULL, 0, 0, 128, 1);
 	place(&mm_, 4, "dalvikish", 0, 0, 5, 1);
 	place(&mm_, 5, NULL, 1, 0, 256, 4);
+	place(&mm_, 6, NULL, 2, 0, 20, 5);
 	place(&mm_, 7, NULL, 0, 0, 13, 1);
+	place(&mm_, 8, NULL, 1, 0, 40, 2);
+	place(&mm_, 9, NULL, 1, 0, 6, 2);
 	/* somebody writes: not now, and it costs no turn */
 	mm_.wr = 1; um_count_maps(&mm_); mm_.wr = 0;
 	if (nsaid) die("counted without the lock");
 	um_count_maps(&mm_);
 	if (nsaid != 1 || mm_.rd) die("not counted, or a lock left (%d)", mm_.rd);
 	printf("    %s", said);
-	if (strlen(said) > 420) die("a long line");
-	if (sscanf(said, "cohost: maps: host pid %d (%15[^)]) has %lu, and the host refused one more: java %lu/%lu native %lu/%lu anon %lu/%lu file %lu/%lu device %lu/%lu none %lu/%lu kernel %lu/%lu; ms %lu err %d",
-		   &pid, comm, &all, &n[0], &p[0], &n[1], &p[1], &n[2], &p[2], &n[3], &p[3], &n[4], &p[4], &n[5], &p[5], &n[6], &p[6], &ms, &err) != 19 || err)
+	if (strlen(said) > 480) die("a long line");
+	if (sscanf(said, "cohost: maps: host pid %d (%15[^)]) has %lu, and the host refused one more: java %lu/%lu native %lu/%lu anon %lu/%lu file %lu/%lu device %lu/%lu none %lu/%lu kernel %lu/%lu; ms %lu err %d; in file: copies %lu/%lu shared %lu/%lu",
+		   &pid, comm, &all, &n[0], &p[0], &n[1], &p[1], &n[2], &p[2], &n[3], &p[3], &n[4], &p[4], &n[5], &p[5], &n[6], &p[6], &ms, &err, &cow, &cowp, &shm, &shmp) != 23 || err)
 		die("the line");
-	if (n[0] != 700 || p[0] != 2100 || n[1] != 302 || p[1] != 611 || n[2] != 133 || p[2] != 133 || n[3] != 256 || p[3] != 1024 || n[4]) die("kinds");
+	if (n[0] != 700 || p[0] != 2100 || n[1] != 302 || p[1] != 611 || n[2] != 133 || p[2] != 133 || n[3] != 322 || p[3] != 1216 || n[4]) die("kinds");
+	if (cow != 20 || cowp != 40 || shm != 20 || shmp != 100) die("kinds of file: copies %lu/%lu shared %lu/%lu", cow, cowp, shm, shmp);
 	f = fopen("/proc/self/maps", "r");
 	for (i = 0; getline(&l, &z, f) > 0; i++) below += strtoul(l, NULL, 16) < TASK_SIZE;
 	for (int k = 0; k < 7; k++) sum += n[k];
 	/* reading it that way takes a mapping or two of its own */
-	if (sum != all || (int) all > i || i - (int) all > 3 || n[5] < 13 || n[5] != below - 700 - 302 - 133 - 256) die("%lu of %d, none %lu, %lu below", all, i, n[5], below);
+	if (sum != all || (int) all > i || i - (int) all > 3 || n[5] < 13 || n[5] != below - 700 - 302 - 133 - 322) die("%lu of %d, none %lu, %lu below", all, i, n[5], below);
 	/* once for each mm, three in all */
 	um_count_maps(&mm_);
 	if (nsaid != 1) die("counted again");
@@ -315,6 +362,7 @@ int main(int c, char **v)
 	if (c > 1 && !strcmp(v[1], "lines")) lines();
 	else if (c > 1 && !strcmp(v[1], "rooms")) rooms();
 	else if (c > 1 && !strcmp(v[1], "maps")) maps();
+	else if (c > 1 && !strcmp(v[1], "sched")) sched();
 	else return 2;
 	return 0;
 }

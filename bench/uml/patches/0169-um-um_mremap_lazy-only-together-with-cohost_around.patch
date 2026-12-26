@@ -1,0 +1,47 @@
+Subject: [PATCH] um: um_mremap_lazy= only together with cohost_around=
+
+Without the neighbours each page that was moved is a fault and an mmap() of its
+own when it is touched, more than the pause had. Then it is as if it were off.
+
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+index 6492b4782..c405705c8 100644
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -73,13 +73,12 @@ struct um_sync_stats {
+ 	atomic_long_t kfault_drops;		/* cohost_exec_kfault() */
+ };
+ extern struct um_sync_stats um_sync_stats;
+-/* "flush_skip" */
+ /* um_mremap_lazy: mremap()s that mapped nothing, their pages, page tables moved whole */
+ struct um_move_stats {
+ 	atomic_long_t calls, pages, tables;
+ };
+ extern struct um_move_stats um_move_stats;
+-
++/* "flush_skip" */
+ struct um_flush_stats {
+ 	atomic_long_t young, young_sent;	/* cohost_young_flush */
+ 	atomic_long_t spurious, spurious_sent;	/* cohost_spurious_flush */
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 730684352..31c68b74d 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -2104,7 +2104,8 @@ void um_cohost_flush_user(struct mm_struct *mm, unsigned long start,
+  * the end of the call maps every page there, one mmap() for each run of pages
+  * that happen to lie together: thousands, in the pause. With 1 the PTEs get no
+  * mark, and a page is mapped when it is touched, with its neighbours
+- * (cohost_around). With 2 a page table that is moved whole keeps its PTEs, and
++ * (cohost_around; without that each page would be a fault and an mmap() of its
++ * own, more than it saves, so then this does nothing). With 2 a page table that is moved whole keeps its PTEs, and
+  * only the entry above it changes, as real hardware has it.
+  *
+  * "Present, no mark, not mapped" is a state every PTE may be in. What must not
+@@ -2129,7 +2130,7 @@ int um_move_begin(struct vm_area_struct *vma, unsigned long new, unsigned long l
+ 	struct mm_struct *mm = vma->vm_mm;
+ 	int how = clamp(READ_ONCE(um_mremap_lazy), 0, 2);
+ 
+-	if (likely(!how) || mm != current->mm || !mm->context.cohost ||
++	if (likely(!how) || READ_ONCE(cohost_around) < 2 || mm != current->mm || !mm->context.cohost ||
+ 	    !vma_is_anonymous(vma) || (vma->vm_flags & VM_EXEC) || !os_cohost_is_borrower() ||
+ 	    READ_ONCE(mm->context.cohost_home) != os_cohost_host_pid())
+ 		return 0;

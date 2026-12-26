@@ -1,0 +1,58 @@
+Subject: [PATCH] binder: wake_here=1: keep the hint that the waker sleeps
+
+If the thread at the other end may not run on this CPU, which is common for
+services in the background, WF_CURRENT_CPU means nothing, and without WF_SYNC
+the choice was worse than with the switch off.
+
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+index 0ac2be6b9..509a92fd6 100644
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -586,7 +586,8 @@ static bool binder_available_for_proc_work_ilocked(struct binder_thread *thread)
+  * scheduler has the same hint in wake_up_interruptible_sync(), but it prefers
+  * any idle CPU, which is right where one is cheap to wake. Where a CPU is a
+  * thread of a host (UML), it takes two cold wake-ups there, one after the
+- * other, against one switch here.
++ * other, against one switch here. For a thread that may not run here (cpusets)
++ * the old hint is all there is.
+  */
+ static bool binder_wake_here;
+ module_param_named(wake_here, binder_wake_here, bool, 0644);
+@@ -594,7 +595,7 @@ module_param_named(wake_here, binder_wake_here, bool, 0644);
+ static void binder_wake_sync(struct binder_thread *thread, bool sleeps)
+ {
+ 	if (READ_ONCE(binder_wake_here) && sleeps && single_task_running())
+-		__wake_up_on_current_cpu(&thread->wait, TASK_INTERRUPTIBLE, NULL);
++		__wake_up_sync_on_current_cpu(&thread->wait, TASK_INTERRUPTIBLE, NULL);
+ 	else
+ 		wake_up_interruptible_sync(&thread->wait);
+ }
+diff --git a/include/linux/wait.h b/include/linux/wait.h
+index dce055e6a..4f4cde301 100644
+--- a/include/linux/wait.h
++++ b/include/linux/wait.h
+@@ -211,6 +211,7 @@ __remove_wait_queue(struct wait_queue_head *wq_head, struct wait_queue_entry *wq
+ 
+ int __wake_up(struct wait_queue_head *wq_head, unsigned int mode, int nr, void *key);
+ void __wake_up_on_current_cpu(struct wait_queue_head *wq_head, unsigned int mode, void *key);
++void __wake_up_sync_on_current_cpu(struct wait_queue_head *wq_head, unsigned int mode, void *key);
+ void __wake_up_locked_key(struct wait_queue_head *wq_head, unsigned int mode, void *key);
+ void __wake_up_sync_key(struct wait_queue_head *wq_head, unsigned int mode, void *key);
+ void __wake_up_locked_sync_key(struct wait_queue_head *wq_head, unsigned int mode, void *key);
+diff --git a/kernel/sched/wait.c b/kernel/sched/wait.c
+index 20f27e2cf..32b962950 100644
+--- a/kernel/sched/wait.c
++++ b/kernel/sched/wait.c
+@@ -152,6 +152,12 @@ void __wake_up_on_current_cpu(struct wait_queue_head *wq_head, unsigned int mode
+ 	__wake_up_common_lock(wq_head, mode, 1, WF_CURRENT_CPU, key);
+ }
+ 
++/* the same from who sleeps next: that is still known if the task may not run here */
++void __wake_up_sync_on_current_cpu(struct wait_queue_head *wq_head, unsigned int mode, void *key)
++{
++	__wake_up_common_lock(wq_head, mode, 1, WF_SYNC | WF_CURRENT_CPU, key);
++}
++
+ /*
+  * Same as __wake_up but called with the spinlock in wait_queue_head_t held.
+  */

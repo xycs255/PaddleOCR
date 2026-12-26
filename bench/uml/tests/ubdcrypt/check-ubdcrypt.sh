@@ -16,7 +16,7 @@
 # needs: libssl-dev, the NDK
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-REPO="$(cd "$HERE/../../../.." && pwd)"
+REPO="${REPO:-$(cd "$HERE/../../../.." && pwd)}"
 S="${KSRC:-$REPO/bench/uml/.work/src}"
 OUT="${1:-$(mktemp -d)}"
 N="$REPO/bench/native"
@@ -135,6 +135,17 @@ ASAN_OPTIONS=detect_leaks=0:use_sigaltstack=0 timeout 300 "$OUT/ubd_ubsan" "$DIS
 # ---- as before
 mkdir -p "$OUT/was"; rm -rf "$OUT/was/arch"
 (cd "$S" && cp --parents -r arch/um/drivers arch/um/os-Linux arch/um/include/shared arch/um/kernel/um_arch.c arch/um/kernel/umlstat.c "$OUT/was/")
+# first what came after them: ubd=merge, and cohost_pin's calls in helper.c
+python3 -I - "$OUT/was/arch/um" <<'PY'
+import re, sys
+p = sys.argv[1] + '/drivers/ubd_kern.c'; s = open(p).read()
+for a, b in ((r'static bool global_merged;.*\n', ''), (r'\t\tif \(!strcmp\(str, "merge"\)\) \{\n.*\n.*\n\t\t\}\n', ''),
+             (r'\tif \(global_merged && .*\n.*\n.*\n\t\}\n', ''), (r"(It includes 'd'\.\\n)\"\n\"    ubd=merge gives .*\\n\\n\"", r'\1\\n"')):
+    s, n = re.subn(a, b, s); assert n == 1, a
+open(p, 'w').write(s)
+p = sys.argv[1] + '/os-Linux/helper.c'; s = open(p).read()
+open(p, 'w').write(s.replace('\tos_cohost_pin_wide();\n', ''))
+PY
 for p in "$REPO"/bench/uml/patches/0142-*.patch "$REPO"/bench/uml/patches/0141-*.patch; do (cd "$OUT/was" && patch -R -p1 -s < "$p"); done
 ! grep -q "ubd_rw_iov\|ubd_crypt" -r "$OUT/was/arch/um/drivers" || { echo "FAIL: that is not how ubd was before" >&2; exit 1; }
 tree "$OUT/old" "$OUT/was"
@@ -151,6 +162,19 @@ for f in "" r s c t sct cow d rd; do
 	fi
 	[ "$(wc -l < "$OUT/trace.test")" -gt 100 ] || { echo "FAIL: nothing in the trace of '$f'"; exit 1; }
 	echo "ok: flags '$f': the same $(wc -l < "$OUT/trace.test") host calls and limits as before the patches"
+done
+
+# ---- ubd=merge
+rm -rf "$OUT/mrg"; cp -r "$OUT/new" "$OUT/mrg"
+sed 's/^static bool global_merged;/static bool global_merged = true;/' "$OUT/new/kern/ubd_kern.c" > "$OUT/mrg/kern/ubd_kern.c"
+cmp -s "$OUT/new/kern/ubd_kern.c" "$OUT/mrg/kern/ubd_kern.c" && { echo "FAIL: ubd_kern.c has no global_merged where it was"; exit 1; }
+build ubd_merge "$OUT/mrg" -O1
+for f in "" r c cow; do		# what the disk is called in the trace is the only thing that may differ
+	m="m$f"; [ "$f" != cow ] || m=cow
+	"$OUT/ubd_test" --trace "$m" "$DISKS" | sed "s/^$m:/:/" > "$OUT/trace.m"; "$OUT/ubd_merge" --trace "$f" "$DISKS" | sed "s/^$f:/:/" > "$OUT/trace.all"
+	cmp "$OUT/trace.m" "$OUT/trace.all" || { echo "FAIL: ubd=merge with '$f' is not '$m'"; exit 1; }
+	"$OUT/ubd_test" --trace "$f" "$DISKS" | sed "s/^$f:/:/" | cmp -s - "$OUT/trace.all" && [ "$f" != cow ] && { echo "FAIL: ubd=merge changes nothing for '$f'"; exit 1; }
+	echo "ok: ubd=merge: a disk with '$f' is as with '$m'"
 done
 
 # ---- key

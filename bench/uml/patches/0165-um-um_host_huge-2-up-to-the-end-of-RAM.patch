@@ -1,0 +1,31 @@
+Subject: [PATCH] um: um_host_huge=2: up to the end of RAM
+
+high_physmem need not be that: page frames that are no RAM may lie before it.
+
+diff --git a/arch/um/kernel/host_huge.c b/arch/um/kernel/host_huge.c
+index a3274e064..596e44411 100644
+--- a/arch/um/kernel/host_huge.c
++++ b/arch/um/kernel/host_huge.c
+@@ -143,7 +143,7 @@ static void huge_work_fn(struct work_struct *w)
+ 	int err = 0;
+ 
+ 	huge.state = 1;
+-	for (; !err && addr + SZ_2M <= high_physmem; addr += SZ_2M) {
++	for (; !err && addr + SZ_2M <= uml_physmem + (unsigned long) physmem_size; addr += SZ_2M) {
+ 		if (huge_wanted(addr)) {
+ 			if (huge_whole(addr)) {
+ 				huge.want++;
+@@ -217,7 +217,12 @@ static bool huge_round(unsigned long from, unsigned long nr)
+ static void huge_rounds_fn(struct work_struct *w)
+ {
+ 	unsigned long from = ALIGN(uml_physmem, SZ_2M), done = huge.done, failed = huge.failed;
+-	unsigned long nr = high_physmem > from ? (high_physmem - from) / SZ_2M : 0;
++	/*
++	 * RAM's end, not high_physmem: with sparse frames (um_frames=1) those lie in
++	 * between, and to look at a struct page of theirs takes memory of the host.
++	 */
++	unsigned long end = uml_physmem + (unsigned long) physmem_size;
++	unsigned long nr = end > from ? (end - from) / SZ_2M : 0;
+ 	unsigned long long ns = huge.ns;
+ 	bool more = false;
+ 	unsigned long at;

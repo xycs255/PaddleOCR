@@ -16,7 +16,7 @@ static jmp_buf over;
 static long rounds, slept_ms, worked_ms, longest;
 static int steps, sfd;
 /* what a step gives: pages, or an end; and how long it takes */
-static struct { unsigned long left, each, cache; int ms, err; struct um_gb_step last; } fake;
+static struct { unsigned long left, each, cache; int ms, err; bool lru_gen; struct um_gb_step last; } fake;
 
 int um_gb_step(struct um_gb_step *s)
 {
@@ -28,6 +28,14 @@ int um_gb_step(struct um_gb_step *s)
 	fake.left -= s->given;
 	s->dropped = 0;
 	s->end = s->given == s->want ? "enough" : fake.left ? "time" : "all";
+	s->dry = false;
+	if (!fake.left && s->given < s->want && s->floor < 1200 << 8) {	/* the cache, 1200 MB: gives fake.cache */
+		s->dropped = min(fake.cache, s->want - s->given);
+		fake.cache -= s->dropped;
+		s->dry = !s->dropped;
+		if (fake.lru_gen)
+			s->end = "lru_gen";
+	}
 	now += fake.ms * 1000000ll;
 	worked_ms += fake.ms;
 	return 0;
@@ -87,7 +95,7 @@ int main(void)
 	um_mem_flow = path;
 	sfd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
 	stat[NR_ACTIVE_FILE] = 1000 << 8; stat[NR_INACTIVE_FILE] = 1540 << 8; stat[NR_FILE_MAPPED] = 800 << 8; stat[NR_ANON_MAPPED] = 1500 << 8;
-	stat[NR_FILE_DIRTY] = 10 << 8; stat[NR_KERNEL_STACK_KB] = 60 << 10; stat[NR_PAGETABLE] = 100 << 8; stat[WORKINGSET_REFAULT_FILE] = 33 << 8;
+	stat[NR_FILE_DIRTY] = 10 << 8; stat[NR_KERNEL_STACK_KB] = 60 << 10; stat[NR_PAGETABLE] = 100 << 8; stat[NR_ZSPAGES] = 375 << 8; stat[WORKINGSET_REFAULT_FILE] = 33 << 8;
 
 	/* nobody asked: no step, no answer */
 	run(10);
@@ -150,6 +158,29 @@ int main(void)
 	put("v1 seq=8 give=100 keep=0 floor=0 order=4 duty=50 end=8\n");
 	run(1000);
 	EQ(steps, FLOW_STEPS);
+
+	/* the cache gives nothing: it is not asked again, what is free still goes, and that is the end of it */
+	fake.left = 60 << 8; fake.each = 20 << 8; fake.cache = 0;
+	put("v1 seq=9 give=100 keep=0 floor=512 order=4 duty=50 end=9\n");
+	run(1);
+	EQ(steps, 1); EQ(fake.last.floor, 512 << 8);
+	run(20);
+	EQ(steps, 3); OK(fake.last.floor > physmem_size >> PAGE_SHIFT); EQ(num("given="), 60); EQ(num("busy="), 0);
+	OK(strstr(answer(), "why=all"));
+	/* the next request asks it again */
+	fake.left = 0; fake.cache = 30 << 8;
+	put("v1 seq=10 give=100 keep=0 floor=512 order=4 duty=50 end=10\n");
+	run(20);
+	EQ(num(" dropped="), 30); EQ(steps, 2);
+	/* the multi-gen LRU: the App must hear it, however the rest ends */
+	fake.left = 60 << 8; fake.cache = 0; fake.lru_gen = true;
+	put("v1 seq=11 give=100 keep=0 floor=512 order=4 duty=50 end=11\n");
+	run(20);
+	EQ(num("given="), 60); OK(strstr(answer(), "why=lru_gen"));
+	fake.lru_gen = false;
+	put("v1 seq=12 give=100 keep=0 floor=512 order=4 duty=50 end=12\n");
+	run(20);
+	OK(strstr(answer(), "why=all"));
 
 	unlink(path); unlink(opath);
 	printf("%s\n", bad ? "FAIL" : "ok");

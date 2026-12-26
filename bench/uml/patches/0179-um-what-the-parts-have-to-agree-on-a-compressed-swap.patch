@@ -1,0 +1,87 @@
+Subject: [PATCH] um: what the parts have to agree on: a compressed swap in the memory numbers
+
+- "mem2" counted pages twice that are in the swap cache and mapped.
+- The answer of um_mem_flow= says what the compressed pages of a zram swap take
+  (zs=): what is swapped out was missing there without a word.
+- A comment of EROFS stands before its function again.
+
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+index 6956cfc21..5c5b468db 100644
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -1301,6 +1301,9 @@ static void prof_put_mem2(struct prof_text *t, const long *v)
+ 		global_node_page_state_pages(NR_SLAB_RECLAIMABLE_B) +
+ 		global_node_page_state_pages(NR_SLAB_UNRECLAIMABLE_B) +
+ 		global_node_page_state(NR_PAGETABLE) + pcp + stacks + pcpu_nr_pages() + zs;
++#ifdef CONFIG_SWAP
++	known -= global_node_page_state(NR_SWAPCACHE);	/* in both of the above, about */
++#endif
+ 
+ 	prof_section(t, "mem2", 1);
+ 	prof_item(t, " mb boot %lu tasks %lu stacks %lu percpu %lu pcp %lu",
+diff --git a/fs/erofs/zdata.c b/fs/erofs/zdata.c
+index a1cfb422c..e08ff2c95 100644
+--- a/fs/erofs/zdata.c
++++ b/fs/erofs/zdata.c
+@@ -1811,10 +1811,6 @@ static int z_erofs_runqueue(struct z_erofs_frontend *f, unsigned int rabytes)
+ 	return z_erofs_decompress_queue(&io[JQ_SUBMIT], &f->pagepool) ?: err;
+ }
+ 
+-/*
+- * Since partial uptodate is still unimplemented for now, we have to use
+- * approximate readmore strategies as a start.
+- */
+ /*
+  * With um_file_order= a page of the next 2^n is no gift: the folio that has them
+  * all cannot be made any more once one is there. Up to where one ends, that is
+@@ -1828,6 +1824,10 @@ static erofs_off_t z_erofs_whole_folios(struct address_space *mapping, erofs_off
+ 	return up ? round_up(pos, size) : round_down(pos, size);
+ }
+ 
++/*
++ * Since partial uptodate is still unimplemented for now, we have to use
++ * approximate readmore strategies as a start.
++ */
+ static void z_erofs_pcluster_readmore(struct z_erofs_frontend *f,
+ 		struct readahead_control *rac, bool backmost)
+ {
+diff --git a/mm/um_mem_flow.c b/mm/um_mem_flow.c
+index ad0d4ab72..686b8edb7 100644
+--- a/mm/um_mem_flow.c
++++ b/mm/um_mem_flow.c
+@@ -22,7 +22,7 @@
+  *
+  * and finds the answer in <file>.out, written when a request is new and when it
+  * is done. why=lru_gen: the page cache cannot be dropped, because the multi-gen
+- * LRU is on (um_lru_gen=1), only free memory was given back. The App decides; if
++ * LRU is on, only free memory was given back. The App decides; if
+  * it is stopped or gone, no new request comes, and nothing happens here.
+  *
+  * Without um_mem_flow= there is no thread.
+@@ -129,13 +129,17 @@ static unsigned int flow_step(struct flow_job *j)
+ /* The answer: MB, but for seq, up (seconds) and ms. */
+ static int flow_answer(char *buf, int size, const struct flow_job *j)
+ {
++	unsigned long zs = 0;		/* what is in a compressed swap takes that much */
+ 	unsigned long backed, bfree, cache;
+ 	unsigned long file = global_node_page_state(NR_ACTIVE_FILE) +
+ 			     global_node_page_state(NR_INACTIVE_FILE);
+ 
++#if IS_ENABLED(CONFIG_ZSMALLOC)
++	zs = global_zone_page_state(NR_ZSPAGES);
++#endif
+ 	um_gb_now(&backed, &bfree, &cache);
+ 	return scnprintf(buf, size,
+-		"v1 seq=%u up=%lld busy=%d ram=%lu free=%lu file=%lu mapped=%lu cache=%lu dirty=%lu zcache=%lu anon=%lu shmem=%lu lock=%lu slab=%lu kern=%lu backed=%lu bfree=%lu refault=%lu given=%lu dropped=%lu ms=%u steps=%u allgiven=%lu alldropped=%lu allms=%lu why=%s end=%u\n",
++		"v1 seq=%u up=%lld busy=%d ram=%lu free=%lu file=%lu mapped=%lu cache=%lu dirty=%lu zcache=%lu anon=%lu shmem=%lu lock=%lu slab=%lu kern=%lu zs=%lu backed=%lu bfree=%lu refault=%lu given=%lu dropped=%lu ms=%u steps=%u allgiven=%lu alldropped=%lu allms=%lu why=%s end=%u\n",
+ 		j->ask.seq, ktime_get_boottime_seconds(), j->busy, PAGES_TO_MB(totalram_pages()),
+ 		PAGES_TO_MB(nr_free_pages()), PAGES_TO_MB(file),
+ 		PAGES_TO_MB(global_node_page_state(NR_FILE_MAPPED)), PAGES_TO_MB(cache),
+@@ -149,6 +153,7 @@ static int flow_answer(char *buf, int size, const struct flow_job *j)
+ 			    global_node_page_state_pages(NR_SLAB_UNRECLAIMABLE_B)),
+ 		PAGES_TO_MB(global_node_page_state(NR_PAGETABLE) +
+ 			    (global_node_page_state(NR_KERNEL_STACK_KB) >> (PAGE_SHIFT - 10))),
++		PAGES_TO_MB(zs),
+ 		PAGES_TO_MB(backed), PAGES_TO_MB(bfree),
+ 		PAGES_TO_MB(global_node_page_state(WORKINGSET_REFAULT_FILE)),
+ 		PAGES_TO_MB(j->given), PAGES_TO_MB(j->dropped), j->work_ms, j->steps,

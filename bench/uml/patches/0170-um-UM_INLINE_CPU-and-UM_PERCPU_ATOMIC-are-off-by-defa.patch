@@ -1,0 +1,31 @@
+Subject: [PATCH] um: UM_INLINE_CPU and UM_PERCPU_ATOMIC are off by default
+
+They change twelve thousand places, no kernel with them has run on a phone, and
+there is no way to turn them off at run time.
+
+diff --git a/arch/arm64/um/Kconfig b/arch/arm64/um/Kconfig
+index df89decb4..d1874bcb2 100644
+--- a/arch/arm64/um/Kconfig
++++ b/arch/arm64/um/Kconfig
+@@ -182,11 +182,11 @@ config GENERIC_CSUM
+ # written today, and selects the individual capabilities it really has.
+ 
+ # What the kernel does most often, without a call (asm/curr_cpu.h). "n" is the
+-# code as it was.
++# code as it was. Both are in twelve thousand places and there is no switch at run
++# time, so not by default before a kernel with them has run on a phone.
+ config UM_INLINE_CPU
+ 	bool "Read the number of the CPU inline"
+ 	depends on SMP && !PREEMPTION
+-	default y
+ 	help
+ 	  raw_smp_processor_id() and current read the host thread's variable
+ 	  themselves instead of calling uml_curr_cpu(). Modules still call it.
+@@ -194,7 +194,6 @@ config UM_INLINE_CPU
+ config UM_PERCPU_ATOMIC
+ 	bool "Update per-CPU counters with one atomic instruction"
+ 	depends on SMP && !PREEMPTION
+-	default y
+ 	help
+ 	  this_cpu_add() and the like use load and store exclusive, as arm64
+ 	  does, instead of turning the interrupts off and on around each.

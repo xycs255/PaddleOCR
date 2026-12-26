@@ -1,0 +1,493 @@
+Subject: [PATCH] um: um_mem_flow=<file>: the App says how much memory to give back, from the first second on
+
+A maker's Android that was given 6 GB had taken 6133 MB of a phone's 15 GB two
+minutes after its start. What it uses is about 1.9 GB; the rest is page cache.
+The phone was down to 1069 MB and had swapped out 4.6 GB, which slows down
+everything, and the App was killed when it went to the background. The way to
+get memory back, /proc/um_give_back, needs a shell in an Android that has
+booted, and asks for much at once and seldom.
+
+A kernel thread now looks at a file of the App twice a second, and carries out
+what it finds there in small steps that take no more than a share of the time:
+free memory first, then page cache that is clean and mapped by nobody, but not
+below a floor. The App decides how much, how fast and how low, for it knows how
+the phone is doing and whether anybody is looking. If it is stopped, no new
+request comes. The answer, in <file>.out, says what the guest's memory is made
+of, what was given back, how long that took, and how much was read in again
+soon after it was dropped (workingset_refault_file).
+
+A step may be told to make holes for free blocks smaller than 64 KB. Without
+compaction, dropped pages leave the free memory in pieces. /proc/um_give_back
+does what it did.
+
+um_erofs_cache=0: EROFS keeps nothing of the compressed data. By default it
+keeps the clusters at the ends of what it reads. With 4 KB clusters and 128 KB
+at a time that is 3 pages for 100 decompressed ones when a file is read from
+front to end, and up to 7 where it is touched here and there (counted with the
+extents of files of such a system). They are in the host's cache of the image
+anyway.
+
+Without um_mem_flow= there is no thread, without um_erofs_cache= EROFS does
+what it did.
+
+diff --git a/fs/erofs/super.c b/fs/erofs/super.c
+index 9d8f862f3..b802c7f8f 100644
+--- a/fs/erofs/super.c
++++ b/fs/erofs/super.c
+@@ -371,10 +371,24 @@ static int erofs_read_superblock(struct super_block *sb)
+ 	return ret;
+ }
+ 
++#if defined(CONFIG_UML) && defined(CONFIG_EROFS_FS_ZIP)
++/*
++ * um_erofs_cache=0: without cache_strategy= in the mount options, keep nothing
++ * of the compressed data. With 4 KB clusters and 128 KB at a time that is 3 to
++ * 7 pages for 100 of what is decompressed, and it saves reading one or two of
++ * them again from a file that the host has in memory anyway.
++ */
++static bool um_erofs_cache = true;
++core_param(um_erofs_cache, um_erofs_cache, bool, 0444);
++#else
++#define um_erofs_cache true
++#endif
++
+ static void erofs_default_options(struct erofs_sb_info *sbi)
+ {
+ #ifdef CONFIG_EROFS_FS_ZIP
+-	sbi->opt.cache_strategy = EROFS_ZIP_CACHE_READAROUND;
++	sbi->opt.cache_strategy = um_erofs_cache ? EROFS_ZIP_CACHE_READAROUND :
++						   EROFS_ZIP_CACHE_DISABLED;
+ 	sbi->sync_decompress = EROFS_SYNC_DECOMPRESS_AUTO;
+ #endif
+ 	if (IS_ENABLED(CONFIG_EROFS_FS_XATTR))
+diff --git a/fs/erofs/zutil.c b/fs/erofs/zutil.c
+index a0ce9226b..99ba237f7 100644
+--- a/fs/erofs/zutil.c
++++ b/fs/erofs/zutil.c
+@@ -5,6 +5,7 @@
+  * Copyright (C) 2024 Alibaba Cloud
+  */
+ #include "internal.h"
++#include <linux/um_erofs.h>
+ 
+ struct z_erofs_gbuf {
+ 	spinlock_t lock;
+@@ -239,6 +240,20 @@ void erofs_shrinker_unregister(struct super_block *sb)
+ 	mutex_unlock(&sbi->umount_mutex);
+ }
+ 
++/* UML: how much of the page cache is compressed data, for um_mem_flow= */
++unsigned long um_erofs_zcache(void)
++{
++	struct erofs_sb_info *sbi;
++	unsigned long n = 0;
++
++	spin_lock(&erofs_sb_list_lock);
++	list_for_each_entry(sbi, &erofs_sb_list, list)
++		if (sbi->managed_cache)
++			n += READ_ONCE(sbi->managed_cache->i_mapping->nrpages);
++	spin_unlock(&erofs_sb_list_lock);
++	return n;
++}
++
+ static unsigned long erofs_shrink_count(struct shrinker *shrink,
+ 					struct shrink_control *sc)
+ {
+diff --git a/include/linux/um_erofs.h b/include/linux/um_erofs.h
+new file mode 100644
+index 000000000..5963d52c2
+--- /dev/null
++++ b/include/linux/um_erofs.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_UM_EROFS_H
++#define _LINUX_UM_EROFS_H
++
++/* pages that EROFS keeps of what is compressed (zutil.c) */
++#ifdef CONFIG_EROFS_FS_ZIP
++unsigned long um_erofs_zcache(void);
++#else
++static inline unsigned long um_erofs_zcache(void)
++{
++	return 0;
++}
++#endif
++#endif
+diff --git a/mm/Makefile b/mm/Makefile
+index 3d7187621..89468b69a 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -141,7 +141,7 @@ obj-$(CONFIG_MEMFD_CREATE) += memfd.o
+ obj-$(CONFIG_MAPPING_DIRTY_HELPERS) += mapping_dirty_helpers.o
+ obj-$(CONFIG_PTDUMP) += ptdump.o
+ obj-$(CONFIG_PAGE_REPORTING) += page_reporting.o
+-obj-$(CONFIG_UML) += um_give_back.o
++obj-$(CONFIG_UML) += um_give_back.o um_mem_flow.o
+ obj-$(CONFIG_HAVE_BOOTMEM_INFO_NODE) += bootmem_info.o
+ obj-$(CONFIG_GENERIC_IOREMAP) += ioremap.o
+ obj-$(CONFIG_SHRINKER_DEBUG) += shrinker_debug.o
+diff --git a/mm/um_give_back.c b/mm/um_give_back.c
+index b29296ac8..99e981a1e 100644
+--- a/mm/um_give_back.c
++++ b/mm/um_give_back.c
+@@ -60,12 +60,16 @@
+ #include <mem.h>
+ #include <os.h>
+ #include "internal.h"
++#include "um_mem.h"
+ 
+-/* smaller holes are not worth a system call and a walk of the host's rmap */
++/*
++ * smaller holes are not worth a system call and a walk of the host's rmap,
++ * unless a request of um_mem_flow.c says so (gb_order, under gb_lock)
++ */
+ #define GB_ORDER	4
+ /* what is off the free lists at a time: one block of the largest order */
+ #define GB_BLOCK	MAX_ORDER_NR_PAGES
+-#define GB_PIECES	(GB_BLOCK >> GB_ORDER)
++#define GB_PIECES	GB_BLOCK
+ #define GB_KEEP_MB	128
+ /*
+  * One system call: this CPU takes no interrupts meanwhile, those of the other
+@@ -94,6 +98,7 @@ static struct {
+ static DEFINE_MUTEX(gb_lock);
+ static struct gb_piece gb_pieces[GB_PIECES];
+ static unsigned long gb_next;			/* pfn: where to go on next time */
++static unsigned int gb_order = GB_ORDER;
+ 
+ /* pages of the memfd that the host has given us (in memory or in its swap) */
+ static long gb_backed(int fd)
+@@ -170,14 +175,14 @@ static int gb_block(int fd, struct zone *zone, unsigned long pfn,
+ 	unsigned int n = 0, i, j;
+ 	int err = 0;
+ 
+-	pfn = ALIGN(pfn, 1UL << GB_ORDER);	/* where such a block can begin */
++	pfn = ALIGN(pfn, 1UL << gb_order);	/* where such a block can begin */
+ 	spin_lock_irq(&zone->lock);
+ 	while (pfn < end) {
+ 		struct page *page = pfn_to_page(pfn);
+ 		unsigned int order = PageBuddy(page) ? buddy_order(page) : 0;
+ 
+-		if (order < GB_ORDER) {
+-			pfn += 1UL << GB_ORDER;
++		if (!PageBuddy(page) || order < gb_order) {
++			pfn += 1UL << max(order, gb_order);
+ 			continue;
+ 		}
+ 		if (!__isolate_free_page(page, order)) {	/* watermark */
+@@ -305,6 +310,67 @@ static int gb_run(unsigned int cache, unsigned int free, unsigned int keep)
+ 	return gb.err;
+ }
+ 
++/* what um_mem_flow.c reports */
++void um_gb_now(unsigned long *backed, unsigned long *backed_free, unsigned long *cache)
++{
++	unsigned long long off;
++	int fd = phys_mapping(0, &off);
++
++	*backed = max(gb_backed(fd), 0L);
++	*backed_free = max(gb_backed_free(fd), 0L);
++	*cache = gb_cache();
++}
++
++/*
++ * One small step of a request that um_mem_flow.c carries out little by little:
++ * what is free first, then page cache, but never below s->floor. All in pages.
++ * Returns 0, or -EBUSY when somebody writes to /proc/um_give_back just now.
++ */
++int um_gb_step(struct um_gb_step *s)
++{
++	unsigned long long off;
++	int fd = phys_mapping(0, &off), err;
++	unsigned long cache;
++	ktime_t t0;
++
++	s->given = s->dropped = 0;
++	s->end = "error";
++	if (fd < 0 || page_poisoning_enabled_static() || debug_pagealloc_enabled_static())
++		return -EOPNOTSUPP;
++	if (!mutex_trylock(&gb_lock))
++		return -EBUSY;
++	t0 = ktime_get();
++	gb.dropped = gb.given = gb.empty = 0;
++	gb.cache = gb.holes = gb.cache_ms = 0;
++	gb.free = PAGES_TO_MB(s->want);
++	gb.keep = PAGES_TO_MB(s->keep);
++	gb.err = 0;
++	gb.end = "nothing";
++	gb_order = min_t(unsigned int, s->order, GB_ORDER);
++	gb_free(fd, s->want, s->keep, s->ms);
++	if (!gb.err && gb.given < s->want && strcmp(gb.end, "time") && strcmp(gb.end, "signal")) {
++		cache = gb_cache();
++		cache = cache > s->floor ? cache - s->floor : 0;
++		cache = min(cache, s->want - gb.given);
++		if (cache >= SWAP_CLUSTER_MAX) {
++			gb.dropped = um_drop_file_cache(cache, s->ms);
++			gb.cache_ms = ktime_ms_delta(ktime_get(), t0);
++			if (gb.dropped)
++				gb_free(fd, s->want, s->keep, s->ms);
++		}
++	}
++	gb_order = GB_ORDER;
++	gb.ms = ktime_ms_delta(ktime_get(), t0);
++	gb.runs++;
++	gb.total += gb.given;
++	s->given = gb.given;
++	s->dropped = gb.dropped;
++	s->end = gb.end;
++	err = gb.err;
++	mutex_unlock(&gb_lock);
++	return err;
++}
++
+ static ssize_t gb_write(struct file *file, const char __user *ubuf, size_t len, loff_t *pos)
+ {
+ 	unsigned int cache = 0, free = 0, keep = GB_KEEP_MB, max = physmem_size >> 20;
+diff --git a/mm/um_mem.h b/mm/um_mem.h
+new file mode 100644
+index 000000000..2c74088ca
+--- /dev/null
++++ b/mm/um_mem.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* Between um_give_back.c and um_mem_flow.c */
++#ifndef _MM_UM_MEM_H
++#define _MM_UM_MEM_H
++
++struct um_gb_step {
++	unsigned long want, keep, floor;	/* pages */
++	unsigned int order, ms;
++	unsigned long given, dropped;		/* pages; the answer */
++	const char *end;
++};
++
++int um_gb_step(struct um_gb_step *s);
++void um_gb_now(unsigned long *backed, unsigned long *backed_free, unsigned long *cache);
++
++#endif
+diff --git a/mm/um_mem_flow.c b/mm/um_mem_flow.c
+new file mode 100644
+index 000000000..219b9fccb
+--- /dev/null
++++ b/mm/um_mem_flow.c
+@@ -0,0 +1,220 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * um_mem_flow=<file>: how much memory of the guest the host gets back, and how
++ * fast, is told by the App through a file, from the first second of a boot on.
++ *
++ * /proc/um_give_back needs a shell in the guest, which is there only when
++ * Android has booted. By then the page cache may have filled all of the RAM
++ * and the host is compressing pages, which makes everything slow. Here a
++ * kernel thread looks at <file> twice a second. The App writes one line there:
++ *
++ *   v1 seq=7 give=256 keep=256 floor=512 order=4 duty=15 end=7
++ *
++ *   seq	a request is carried out once; end= the same number, or the line is
++ *		only half written and is read again
++ *   give	MB to give back; 0: only answer, and drop what is left of the last
++ *   keep	MB of free memory that the host has given us already, to be left
++ *		for the next allocations
++ *   floor	MB of clean and unmapped page cache that are left alone
++ *   order	the smallest free block that a hole is made for (4: 64 KB)
++ *   duty	percent of the time that this may work: it holds up a host that has
++ *		many mappings, and what the guest's CPU could do meanwhile
++ *
++ * and finds the answer in <file>.out, written when a request is new and when it
++ * is done. The App decides; if it is stopped or gone, no new request comes, and
++ * nothing happens here.
++ *
++ * Without um_mem_flow= there is no thread.
++ */
++#include <linux/kthread.h>
++#include <linux/ktime.h>
++#include <linux/mm.h>
++#include <linux/sched.h>
++#include <linux/string.h>
++#include <linux/swap.h>
++#include <linux/vmstat.h>
++#include <linux/writeback.h>
++#include <linux/um_erofs.h>
++#include <mem.h>
++#include <os.h>
++#include "internal.h"
++#include "um_mem.h"
++
++#define FLOW_LINE	192		/* what is read, and what is written: 2 * */
++#define FLOW_TICK_MS	500
++#define FLOW_MIN_MS	10		/* the least a step may take */
++#define FLOW_STEPS	240		/* that is two minutes: whoever asked is not there any more */
++/* writeback is asked for when the cache cannot give what is wanted and so much is dirty */
++#define FLOW_DIRTY	MB_TO_PAGES(64UL)
++
++struct flow_ask {
++	unsigned int seq, give, keep, floor, order, duty;
++};
++
++/* a request on its way */
++struct flow_job {
++	struct flow_ask ask;
++	unsigned long given, dropped;		/* pages */
++	unsigned int work_ms, steps;
++	const char *end;
++	bool busy;
++};
++
++/* since the boot, what a request that was cut short did included; pages, ms */
++static unsigned long all_given, all_dropped, all_ms;
++
++static char *um_mem_flow;
++core_param(um_mem_flow, um_mem_flow, charp, 0400);
++
++/* 0: a whole line that makes sense */
++static int flow_parse(const char *buf, struct flow_ask *a)
++{
++	unsigned int end;
++
++	if (sscanf(buf, "v1 seq=%u give=%u keep=%u floor=%u order=%u duty=%u end=%u",
++		   &a->seq, &a->give, &a->keep, &a->floor, &a->order, &a->duty, &end) != 7 ||
++	    end != a->seq || !a->seq)
++		return -EINVAL;
++	a->give = min(a->give, (unsigned int)(physmem_size >> 20));
++	a->keep = min(a->keep, (unsigned int)(physmem_size >> 20));
++	a->floor = min(a->floor, (unsigned int)(physmem_size >> 20));
++	a->order = min(a->order, 4U);
++	a->duty = clamp(a->duty, 1U, 90U);
++	return 0;
++}
++
++/* One step of a request; how many ms it took. */
++static unsigned int flow_step(struct flow_job *j)
++{
++	unsigned long want = MB_TO_PAGES((unsigned long)j->ask.give);
++	struct um_gb_step s = {
++		.want = want - j->given,
++		.keep = MB_TO_PAGES((unsigned long)j->ask.keep),
++		.floor = MB_TO_PAGES((unsigned long)j->ask.floor),
++		.order = j->ask.order,
++		.ms = max(FLOW_TICK_MS * j->ask.duty / 100, (unsigned int)FLOW_MIN_MS),
++	};
++	ktime_t t0 = ktime_get();
++	int err = um_gb_step(&s);
++	unsigned int ms;
++
++	if (err == -EBUSY)
++		return 0;
++	ms = ktime_ms_delta(ktime_get(), t0);
++	j->steps++;
++	j->work_ms += ms;
++	j->given += s.given;
++	j->dropped += s.dropped;
++	j->end = s.end;
++	all_given += s.given;
++	all_dropped += s.dropped;
++	all_ms += ms;
++	if (err || j->given >= want || j->steps >= FLOW_STEPS || (!s.given && !s.dropped && strcmp(s.end, "time")))
++		j->busy = false;
++	/* what is dirty may be dropped next time */
++	if (!j->busy && !err && j->given < want && global_node_page_state(NR_FILE_DIRTY) > FLOW_DIRTY)
++		wakeup_flusher_threads(WB_REASON_VMSCAN);
++	return ms;
++}
++
++/* The answer: MB, but for seq, up (seconds) and ms. */
++static int flow_answer(char *buf, int size, const struct flow_job *j)
++{
++	unsigned long backed, bfree, cache;
++	unsigned long file = global_node_page_state(NR_ACTIVE_FILE) +
++			     global_node_page_state(NR_INACTIVE_FILE);
++
++	um_gb_now(&backed, &bfree, &cache);
++	return scnprintf(buf, size,
++		"v1 seq=%u up=%lld busy=%d ram=%lu free=%lu file=%lu mapped=%lu cache=%lu dirty=%lu zcache=%lu anon=%lu shmem=%lu lock=%lu slab=%lu kern=%lu backed=%lu bfree=%lu refault=%lu given=%lu dropped=%lu ms=%u steps=%u allgiven=%lu alldropped=%lu allms=%lu why=%s end=%u\n",
++		j->ask.seq, ktime_get_boottime_seconds(), j->busy, PAGES_TO_MB(totalram_pages()),
++		PAGES_TO_MB(nr_free_pages()), PAGES_TO_MB(file),
++		PAGES_TO_MB(global_node_page_state(NR_FILE_MAPPED)), PAGES_TO_MB(cache),
++		PAGES_TO_MB(global_node_page_state(NR_FILE_DIRTY) +
++			    global_node_page_state(NR_WRITEBACK)),
++		PAGES_TO_MB(um_erofs_zcache()),
++		PAGES_TO_MB(global_node_page_state(NR_ANON_MAPPED)),
++		PAGES_TO_MB(global_node_page_state(NR_SHMEM)),
++		PAGES_TO_MB(global_node_page_state(NR_UNEVICTABLE)),
++		PAGES_TO_MB(global_node_page_state_pages(NR_SLAB_RECLAIMABLE_B) +
++			    global_node_page_state_pages(NR_SLAB_UNRECLAIMABLE_B)),
++		PAGES_TO_MB(global_node_page_state(NR_PAGETABLE) +
++			    (global_node_page_state(NR_KERNEL_STACK_KB) >> (PAGE_SHIFT - 10))),
++		PAGES_TO_MB(backed), PAGES_TO_MB(bfree),
++		PAGES_TO_MB(global_node_page_state(WORKINGSET_REFAULT_FILE)),
++		PAGES_TO_MB(j->given), PAGES_TO_MB(j->dropped), j->work_ms, j->steps,
++		PAGES_TO_MB(all_given), PAGES_TO_MB(all_dropped), all_ms, j->end,
++		j->ask.seq);
++}
++
++/* What comes after a look at the file: a new request replaces the one before. Whether to answer. */
++static bool flow_new(struct flow_job *j, const char *line)
++{
++	struct flow_ask a;
++
++	if (flow_parse(line, &a) || a.seq == j->ask.seq)
++		return false;
++	memset(j, 0, sizeof(*j));
++	j->ask = a;
++	j->busy = a.give > 0;
++	j->end = "asked";
++	return true;
++}
++
++/* how long to sleep after a step of @ms, so that it was @duty percent of the time */
++static unsigned int flow_pause(unsigned int ms, unsigned int duty)
++{
++	unsigned int rest = ms * (100 - duty) / duty;
++
++	return max(rest, ms < FLOW_TICK_MS ? FLOW_TICK_MS - ms : 1U);
++}
++
++static int flow_thread(void *unused)
++{
++	static char line[FLOW_LINE + 1], out[4 * FLOW_LINE];
++	static struct flow_job j;
++	char *name = kasprintf(GFP_KERNEL, "%s.out", um_mem_flow);
++	int in = os_open_file(um_mem_flow, of_cloexec(of_read(OPENFLAGS())), 0);
++	int ans = name ? os_open_file(name, of_cloexec(of_create(of_rdwr(OPENFLAGS()))), 0600) : -ENOMEM;
++
++	kfree(name);
++	if (in < 0 || ans < 0) {
++		pr_warn("um_mem_flow: no %s: %d\n", in < 0 ? "file" : "answer", in < 0 ? in : ans);
++		return 0;
++	}
++	pr_info("um_mem_flow: ready\n");
++	set_user_nice(current, 10);
++	for (;;) {
++		unsigned int ms = 0;
++		bool tell;
++		int n = os_pread_file(in, line, FLOW_LINE, 0);
++
++		line[max(n, 0)] = 0;
++		tell = flow_new(&j, line);
++		if (j.busy) {
++			ms = flow_step(&j);
++			tell |= !j.busy;
++		}
++		if (tell) {
++			memset(out, ' ', sizeof(out));
++			n = flow_answer(out, sizeof(out), &j);
++			out[n] = ' ';
++			/* always as long, or the end of an older one would be behind it */
++			out[sizeof(out) - 1] = '\n';
++			os_pwrite_file(ans, out, sizeof(out), 0);
++		}
++		schedule_timeout_idle(msecs_to_jiffies(flow_pause(ms, j.busy ? j.ask.duty : 90)));
++	}
++	return 0;
++}
++
++static int __init flow_init(void)
++{
++	struct task_struct *t;
++
++	if (!um_mem_flow || !*um_mem_flow)
++		return 0;
++	t = kthread_run(flow_thread, NULL, "um_mem_flow");
++	return PTR_ERR_OR_ZERO(t);
++}
++late_initcall(flow_init);

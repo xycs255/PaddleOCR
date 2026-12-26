@@ -1,0 +1,24 @@
+Subject: [PATCH] mm: no proactive compaction in User-Mode Linux by default
+
+Each page that moves costs unmaps and maps in the host. With
+CONFIG_COMPACTION=y compaction is there for who asks for a large block;
+not in the background. The sysctl can still turn it on. Nothing changes
+without CONFIG_COMPACTION.
+
+diff --git a/mm/compaction.c b/mm/compaction.c
+index f08765ade..bf51b63c6 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -1902,8 +1902,11 @@ static int sysctl_compact_unevictable_allowed __read_mostly = CONFIG_COMPACT_UNE
+  * Tunable for proactive compaction. It determines how
+  * aggressively the kernel should compact memory in the
+  * background. It takes values in the range [0, 100].
++ *
++ * User-Mode Linux: only when somebody wants a large block. Each page moved is a
++ * few calls of the host, and nothing there uses blocks nobody has asked for.
+  */
+-static unsigned int __read_mostly sysctl_compaction_proactiveness = 20;
++static unsigned int __read_mostly sysctl_compaction_proactiveness = IS_ENABLED(CONFIG_UML) ? 0 : 20;
+ static int sysctl_extfrag_threshold = 500;
+ static int __read_mostly sysctl_compact_memory;
+ 

@@ -1,0 +1,126 @@
+Subject: [PATCH] um: raw_smp_processor_id() and current without a call
+
+Both called uml_curr_cpu(), in some twelve thousand places, for one load
+of a thread-local variable of the host thread. With CONFIG_UM_INLINE_CPU
+(y by default, "n" is the code as it was) they read it themselves. The
+thread pointer is read by a volatile asm each time: a kernel thread can
+go on in another host thread after a switch.
+
+Modules still call the function.
+
+diff --git a/arch/arm64/um/Kconfig b/arch/arm64/um/Kconfig
+index 1dc200bcc..bd7bc8376 100644
+--- a/arch/arm64/um/Kconfig
++++ b/arch/arm64/um/Kconfig
+@@ -180,3 +180,13 @@ config GENERIC_CSUM
+ # exist for a UML guest, which is an ordinary userspace process. The subarch
+ # advertises itself as UML_ARM64 instead, exactly as x86 UML would if it were
+ # written today, and selects the individual capabilities it really has.
++
++# What the kernel does most often, without a call (asm/curr_cpu.h). "n" is the
++# code as it was.
++config UM_INLINE_CPU
++	bool "Read the number of the CPU inline"
++	depends on SMP && !PREEMPTION
++	default y
++	help
++	  raw_smp_processor_id() and current read the host thread's variable
++	  themselves instead of calling uml_curr_cpu(). Modules still call it.
+diff --git a/arch/um/include/asm/curr_cpu.h b/arch/um/include/asm/curr_cpu.h
+new file mode 100644
+index 000000000..cafedb17b
+--- /dev/null
++++ b/arch/um/include/asm/curr_cpu.h
+@@ -0,0 +1,42 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __UM_ASM_CURR_CPU_H
++#define __UM_ASM_CURR_CPU_H
++
++#include <shared/smp.h>
++
++/*
++ * The guest CPU this host thread runs, for raw_smp_processor_id() and current:
++ * uml_curr_cpu() (os-Linux/smp.c) as four instructions instead of a call that
++ * has the registers of its caller saved, in some twelve thousand places
++ * (CONFIG_UM_INLINE_CPU).
++ *
++ * A task of the kernel goes on in another host thread after a switch, in the
++ * middle of a function. The compiler takes the thread pointer for a constant,
++ * so a plain __thread variable must not be read here: what it kept from before
++ * the switch is another CPU's. An asm that is volatile it does each time, and
++ * in the order of the calls and of the asm that sets the thread pointer.
++ *
++ * What is written in asm still has a TLS relocation, so check-entry-tls.sh, which
++ * keeps __thread variables out of the functions that change the thread pointer,
++ * finds this, too. It is good only while the kernel is linked to an executable
++ * (local-exec TLS). Modules call the function. And only as long as the kernel is
++ * not preemptible, which would need both to be one step for current.
++ */
++#if defined(CONFIG_UM_INLINE_CPU) && !defined(MODULE)
++extern __thread int __curr_cpu;
++
++static __always_inline int um_curr_cpu(void)
++{
++	unsigned long at;
++
++	asm volatile("mrs	%0, tpidr_el0\n"
++		     "	add	%0, %0, #:tprel_hi12:__curr_cpu, lsl #12\n"
++		     "	add	%0, %0, #:tprel_lo12_nc:__curr_cpu"
++		     : "=r" (at));
++	return *(volatile int *) at;
++}
++#else
++#define um_curr_cpu() uml_curr_cpu()
++#endif
++
++#endif
+diff --git a/arch/um/include/asm/current.h b/arch/um/include/asm/current.h
+index 159a29b3d..59383f6d1 100644
+--- a/arch/um/include/asm/current.h
++++ b/arch/um/include/asm/current.h
+@@ -7,14 +7,14 @@
+ 
+ #ifndef __ASSEMBLER__
+ 
+-#include <shared/smp.h>
++#include <asm/curr_cpu.h>
+ 
+ struct task_struct;
+ extern struct task_struct *cpu_tasks[NR_CPUS];
+ 
+ static __always_inline struct task_struct *get_current(void)
+ {
+-	return cpu_tasks[uml_curr_cpu()];
++	return cpu_tasks[um_curr_cpu()];
+ }
+ 
+ #define current get_current()
+diff --git a/arch/um/include/asm/smp.h b/arch/um/include/asm/smp.h
+index be1743a6f..d12c71328 100644
+--- a/arch/um/include/asm/smp.h
++++ b/arch/um/include/asm/smp.h
+@@ -5,9 +5,9 @@
+ #if IS_ENABLED(CONFIG_SMP)
+ 
+ #include <linux/cpumask.h>
+-#include <shared/smp.h>
++#include <asm/curr_cpu.h>
+ 
+-#define raw_smp_processor_id() uml_curr_cpu()
++#define raw_smp_processor_id() um_curr_cpu()
+ 
+ void arch_smp_send_reschedule(int cpu);
+ 
+diff --git a/arch/um/os-Linux/smp.c b/arch/um/os-Linux/smp.c
+index fabdb0146..03efce0fc 100644
+--- a/arch/um/os-Linux/smp.c
++++ b/arch/um/os-Linux/smp.c
+@@ -22,7 +22,7 @@ struct cpu_thread_data {
+ 	sigset_t sigset;
+ };
+ 
+-static __thread int __curr_cpu;
++__thread int __curr_cpu;	/* asm/curr_cpu.h reads it, too */
+ 
+ int uml_curr_cpu(void)
+ {

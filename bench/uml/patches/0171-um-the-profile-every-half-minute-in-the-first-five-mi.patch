@@ -1,0 +1,30 @@
+Subject: [PATCH] um: the profile every half minute in the first five minutes
+
+It came after 20, 30, 45 and 60 seconds and then once a minute. Vendor systems reach the
+home screen after about half a minute, and what is slow then is over within a minute or
+two: the log had two reports of it, or one. Half a minute in the first five, a minute
+afterwards. A report is about ten lines.
+
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index d6e5b25df..026955388 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -6500,10 +6500,16 @@ static void wd_profile(unsigned long t)
+ 		wd_say(b, wd_fmt(b, 0, sizeof(b) - 1, "%s", cohost_prof_line(i)));
+ }
+ 
+-/* after t seconds: 20, 30, 45, 60, then every minute */
++/*
++ * After t seconds: 20, 30, 45, 60, then every half minute: it is the time
++ * after the home screen comes up that is slow, and one line for a whole
++ * minute hides it. Every minute once five have passed.
++ */
+ static unsigned long wd_profile_next(unsigned long t)
+ {
+-	return t < 20 ? 20 : t < 30 ? 30 : t < 45 ? 45 : (t / 60 + 1) * 60;
++	unsigned long step = t < 300 ? 30 : 60;
++
++	return t < 20 ? 20 : t >= 30 && t < 45 ? 45 : (t / step + 1) * step;
+ }
+ 
+ static void *wd_main(void *unused)

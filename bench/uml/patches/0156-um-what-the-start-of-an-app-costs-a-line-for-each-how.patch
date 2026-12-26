@@ -1,0 +1,898 @@
+Subject: [PATCH] um: what the start of an app costs, a line for each; how long hand-overs and waits take
+
+The profile adds up all processes, a minute at a time. A cold start is a
+fork of the zygote's and a few hundred milliseconds of faults, locks and
+switches, and is lost in that.
+
+"cohost: launch ...": each of the first 40 children of the zygote's
+after the end of the boot (bootstat --record_boot_complete) gets a
+record for its first two seconds and a line in the log: faults by what
+they were for, new anonymous pages apart by whether they follow each
+other, with their time; what slept; syncs and waits for the page table
+lock; CPUs handed over to it and its waits for one; threads, forks; the
+forks and execs of the whole guest meanwhile. cohost_launches=<n>, 40 by
+default, 0 none; written at run time, the next n are recorded.
+
+"cohost: profile sched ...": hand-overs, and waits of a ready task for a
+CPU, by how long they took, real-time tasks apart. sched_info has the
+latter already, so it costs a subtraction per switch.
+
+/proc/cohost_top: the 60 kernel functions with the most ticks, where the
+log has room for ten.
+
+All of it only with cohost_profile=1; without, it is a test of one int
+in a fault, a wait and a switch.
+
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+index 0a0a84f86..3f506494c 100644
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -74,6 +74,14 @@ DECLARE_PER_CPU_ALIGNED(struct cohost_hot, cohost_hot);
+ 	__sum;								\
+ })
+ 
++/* a task gets a CPU, in __switch_to(): how long it was ready before that */
++extern int cohost_prof_on;
++extern void __cohost_prof_run(struct task_struct *to);
++#define cohost_prof_run(to) do {					\
++	if (unlikely(READ_ONCE(cohost_prof_on)))			\
++		__cohost_prof_run(to);					\
++} while (0)
++
+ /*
+  * kernel/cohost_prof.c: what the tick profile cannot see, or only where and
+  * not why. Counted in both modes, per CPU as cohost_hot. TICKS: of
+diff --git a/arch/um/include/asm/mmu.h b/arch/um/include/asm/mmu.h
+index 0d9d33c9a..fd069119b 100644
+--- a/arch/um/include/asm/mmu.h
++++ b/arch/um/include/asm/mmu.h
+@@ -68,6 +68,7 @@ typedef struct mm_context {
+ 	unsigned long prefault_next;
+ 	unsigned int prefault_level;
+ 	int maps_counted;	/* um_count_maps() */
++	int launch;		/* asm/um_launch.h */
+ } mm_context_t;
+ 
+ #define INIT_MM_CONTEXT(mm)						\
+diff --git a/arch/um/include/asm/processor-generic.h b/arch/um/include/asm/processor-generic.h
+index 7e79fd6c7..b0057071a 100644
+--- a/arch/um/include/asm/processor-generic.h
++++ b/arch/um/include/asm/processor-generic.h
+@@ -58,6 +58,8 @@ struct thread_struct {
+ 	unsigned long refault_addr, refault_pc, refault_nsys;
+ 	/* 0135: its guest page faults, kernel/fault_stat.c */
+ 	struct um_fault_task flt;
++	/* sched_info.run_delay when it last got a CPU: cohost_prof_run() */
++	unsigned long long run_delay;
+ 
+ 	/* Contains variable sized FP registers */
+ 	struct pt_regs regs;
+diff --git a/arch/um/include/asm/um_fault.h b/arch/um/include/asm/um_fault.h
+index f2f66786c..f2c7c0959 100644
+--- a/arch/um/include/asm/um_fault.h
++++ b/arch/um/include/asm/um_fault.h
+@@ -33,6 +33,8 @@ struct um_fault_task {
+ 	enum um_fault_kind kind;
+ 	unsigned long mmaps, pages;	/* host mmap()s its syncs and faults made, and PTEs they mapped */
+ 	unsigned long long mid;		/* when handle_page_fault() was done */
++	unsigned long addr, addr_last;	/* the fault it is at (in: it is), and the last new page */
++	int in;
+ 	/* kernel/fault_block.c: pages for the fault it is at, blk_nr 0: none */
+ 	struct vm_area_struct *blk_vma;
+ 	struct page *blk_page;
+diff --git a/arch/um/include/asm/um_launch.h b/arch/um/include/asm/um_launch.h
+new file mode 100644
+index 000000000..513c3ab2f
+--- /dev/null
++++ b/arch/um/include/asm/um_launch.h
+@@ -0,0 +1,60 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * The first two seconds of the first apps after the boot (kernel/launch_stat.c).
++ * Everything here is a test of one int of the mm for all other processes.
++ */
++#ifndef __UM_LAUNCH_H
++#define __UM_LAUNCH_H
++
++#include <linux/sched.h>
++#include <linux/mm_types.h>
++
++struct seq_file;
++
++/* mm->context.launch: 0, this for a zygote, or the number of its record + 1 */
++#define UM_LAUNCH_ZYGOTE	(-1)
++
++/* what is added up in a process's record; T: of os_prof_clock() */
++enum um_launch_cnt {
++	UM_LCH_SYNC_T,		/* syncs of its page tables with the host, but not in a fault */
++	UM_LCH_LOCK_T,		/* waits for its page table lock */
++	UM_LCH_HANDS,		/* a CPU came to it from another host thread */
++	UM_LCH_HAND_T,
++	UM_LCH_WAITS,		/* it waited for a CPU of the guest's */
++	UM_LCH_WAIT_NS,
++	UM_LCH_THREADS,
++	UM_LCH_FORKS,
++	UM_LCH_CNTS
++};
++
++extern void __um_launch_add(struct mm_struct *mm, enum um_launch_cnt i, unsigned long n);
++extern void __um_launch_fault(struct um_fault_task *t, unsigned long long t0,
++			      unsigned long long now, bool slow);
++/* a task has exec'd; a fork child starts, in the kernel process still */
++extern void um_launch_exec(void);
++extern void um_launch_fork(void);
++/* the watchdog's thread: the lines that are new since the last call, at most UM_LAUNCH_LINES */
++#define UM_LAUNCH_LINES	10
++extern int um_launch_report(void);
++extern const char *um_launch_line(int i);
++extern void um_launch_show(struct seq_file *m);
++
++static inline bool um_launch_on(struct mm_struct *mm)
++{
++	return unlikely(mm && READ_ONCE(mm->context.launch) > 0);
++}
++
++static inline void um_launch_add(struct mm_struct *mm, enum um_launch_cnt i, unsigned long n)
++{
++	if (um_launch_on(mm))
++		__um_launch_add(mm, i, n);
++}
++
++static inline void um_launch_fault(struct um_fault_task *t, unsigned long long t0,
++				   unsigned long long now, bool slow)
++{
++	if (um_launch_on(current->mm))
++		__um_launch_fault(t, t0, now, slow);
++}
++
++#endif
+diff --git a/arch/um/kernel/Makefile b/arch/um/kernel/Makefile
+index 0ba9eec01..9fddf8ffd 100644
+--- a/arch/um/kernel/Makefile
++++ b/arch/um/kernel/Makefile
+@@ -20,7 +20,7 @@ obj-y = config.o exec.o exitcode.o irq.o ksyms.o mem.o \
+ 	um_arch.o umid.o kmsg_dump.o skas/
+ obj-y += cohost.o cohost_prof.o cohost_svc.o cohost_test.o load_file.o umlstat.o
+ obj-y += hostdev.o crash.o fault_stat.o host_huge.o fault_block.o cpu_policy.o lock_nap.o \
+-	maps_count.o
++	maps_count.o launch_stat.o
+ 
+ obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
+ obj-$(CONFIG_GPROF)	+= gprof_syms.o
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 0de02e8ff..8b70561d0 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -56,6 +56,7 @@
+ #include <asm/cohost.h>
+ #include <asm/hostdev.h>
+ #include <asm/um_fault.h>
++#include <asm/um_launch.h>
+ #include <linux/smp-internal.h>
+ #include <arch.h>
+ #include <as-layout.h>
+@@ -857,6 +858,7 @@ static void cohost_exec_flush(struct uml_pt_regs *r)
+ 	struct mm_struct *mm = current->mm;
+ 
+ 	atomic_inc(&cohost_stat_execs);
++	um_launch_exec();
+ 	pr_info_ratelimited("cohost: pid %d (%s) runs co-hosted in host pid %d\n",
+ 			    task_pid_nr(current), current->comm, os_cohost_host_pid());
+ 	os_cohost_unmap_guest();
+@@ -1126,7 +1128,10 @@ int cohost_exec_fault(unsigned long addr, unsigned long ip, int is_write)
+ 	cohost_hot_inc(faults);
+ 	t->kind = UM_FLT_BAD;		/* until something is known of it */
+ 	t->mid = 0;
++	t->addr = addr;
++	t->in = 1;
+ 	err = cohost_exec_fault_do(addr, ip, is_write);
++	t->in = 0;
+ 	um_fault_account(t0, mmaps, pages);
+ 	return err;
+ }
+@@ -1306,6 +1311,7 @@ static int cohost_child_main(void *p)
+ 	if (current->thread.cohost_pending) {
+ 		current->thread.cohost_pending = 0;
+ 		atomic_inc(&cohost_stat_execs);
++		um_launch_exec();
+ 		/* once per program cohost= switched: never dropped */
+ 		pr_info("cohost: pid %d (%s) runs co-hosted in host pid %d\n",
+ 			task_pid_nr(current), current->comm, os_cohost_host_pid());
+@@ -1414,6 +1420,7 @@ int cohost_fork_prepare(struct task_struct *p)
+ 	}
+ 	/* freed with the task (arch_release_task_struct()), even one that never runs */
+ 	p->thread.cohost_child = c;
++	um_launch_add(current->mm, UM_LCH_FORKS, 1);
+ 	return 0;
+ }
+ 
+@@ -1519,6 +1526,7 @@ void __noreturn cohost_child_start(void)
+ 		atomic_inc(&cohost_stat_early);
+ 		do_exit(SIGKILL);
+ 	}
++	um_launch_fork();
+ 	err = cohost_move_current();
+ 	cohost_lost("spawn", err);
+ 	do_exit(SIGKILL);
+@@ -1577,6 +1585,7 @@ int cohost_thread_create(struct task_struct *p)
+ 	p->thread.cohost_home = &c->home;
+ 	p->thread.cohost_child = c;
+ 	atomic_inc(&cohost_stat_threads);
++	um_launch_add(current->mm, UM_LCH_THREADS, 1);
+ 	return 0;
+ fail:
+ 	/* the clone fails: the creator gets the error, nothing is lost */
+@@ -2324,6 +2333,7 @@ static int cohost_proc_show(struct seq_file *m, void *v)
+ 	seq_printf(m, "policy %s\n", cohost_policy_on ? cohost_policy_arg : "off");
+ 	cohost_stat_show(m, "");
+ 	cohost_prof_show(m);
++	um_launch_show(m);
+ 	/*
+ 	 * 0059: the entry stacks in use now, as "stacks" has it for those
+ 	 * freed: how many, the deepest and whose, and those whose canary is
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+index a6b190a26..6a773a34b 100644
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -60,6 +60,7 @@
+ #include <linux/mm_inline.h>
+ #include <linux/moduleparam.h>
+ #include <linux/percpu.h>
++#include <linux/proc_fs.h>
+ #include <linux/sched.h>
+ #include <linux/sched/mm.h>
+ #include <linux/sched/task.h>
+@@ -76,6 +77,7 @@
+ #include <asm/sections.h>
+ #include <asm/tlbflush.h>
+ #include <asm/um_fault.h>
++#include <asm/um_launch.h>
+ #include <cohost_prof.h>
+ #include <os.h>
+ 
+@@ -126,6 +128,11 @@ struct prof_proc {
+ 	char comm[TASK_COMM_LEN];
+ };
+ 
++/* less than so many us, the last: any more */
++#define PROF_HIST	5
++static const u32 hand_us[PROF_HIST] = { 10, 50, 200, 1000, U32_MAX };
++static const u32 run_us[PROF_HIST] = { 50, 200, 1000, 5000, U32_MAX };
++
+ /* one CPU, one interval */
+ struct prof_cpu {
+ 	u32 class[PROF_CLASSES];
+@@ -136,6 +143,9 @@ struct prof_cpu {
+ 	u64 late_ns;		/* all of them together */
+ 	u32 idles, hands, hands_slow;	/* slow: 200 us and more */
+ 	u64 idle_ticks, hand_ticks;	/* of os_prof_clock() */
++	u32 hand_hist[PROF_HIST];	/* handed over in, see hand_us */
++	u32 run_hist[2][PROF_HIST];	/* ready until on a CPU, see run_us; [1]: real-time tasks */
++	u64 run_ns[2];
+ 	u32 added, cut;		/* samples made up for waits, and too many to be */
+ 	u32 lost_fn, lost_page, lost_proc;	/* no room for it (the class has it) */
+ 	u32 unknown;		/* a kernel pc that leads to no kernel function */
+@@ -427,6 +437,15 @@ void cohost_prof_idle(int cpu, int idle)
+ 	WRITE_ONCE(prof_idle_since[cpu], 0);
+ }
+ 
++static int prof_hist(const u32 *us, unsigned long long ns)
++{
++	int i;
++
++	for (i = 0; i < PROF_HIST - 1 && ns >= us[i] * (u64) NSEC_PER_USEC; i++)
++		;
++	return i;
++}
++
+ /* The new holder of a CPU, that long after the old one let go of it */
+ void cohost_prof_hand(int cpu, unsigned long long ticks)
+ {
+@@ -439,6 +458,32 @@ void cohost_prof_hand(int cpu, unsigned long long ticks)
+ 	c->hand_ticks += ticks;
+ 	if (ns >= 200 * NSEC_PER_USEC)
+ 		c->hands_slow++;
++	c->hand_hist[prof_hist(hand_us, ns)]++;
++	/* its task, which goes on as soon as this returns */
++	um_launch_add(cpu_tasks[cpu]->mm, UM_LCH_HANDS, 1);
++	um_launch_add(cpu_tasks[cpu]->mm, UM_LCH_HAND_T, ticks);
++}
++
++/*
++ * to gets this CPU, in __switch_to(). The scheduler has just added what it
++ * waited in the run queue, from its wake-up on or since it was preempted, to
++ * sched_info: what that is now, less what it was then, is this wait.
++ */
++void __cohost_prof_run(struct task_struct *to)
++{
++#ifdef CONFIG_SCHED_INFO
++	struct prof_cpu *c = &prof_buf[READ_ONCE(prof_live)][task_thread_info(to)->cpu];
++	unsigned long long now = to->sched_info.run_delay, ns = now - to->thread.run_delay;
++	int rt = rt_or_dl_task(to);
++
++	to->thread.run_delay = now;
++	if (is_idle_task(to) || ns > 60 * NSEC_PER_SEC)
++		return;
++	c->run_hist[rt][prof_hist(run_us, ns)]++;
++	c->run_ns[rt] += ns;
++	um_launch_add(to->mm, UM_LCH_WAITS, 1);
++	um_launch_add(to->mm, UM_LCH_WAIT_NS, ns);
++#endif
+ }
+ 
+ /* from os_cohost_init(): there will be borrowers */
+@@ -641,7 +686,7 @@ void cohost_prof_room(int tables, bool all)
+  * cohost_wd_counters()): it reads and formats, and calls nothing that takes
+  * a lock or looks at current. Or for a reader of /proc/cohost.
+  */
+-#define PROF_LINES	14
++#define PROF_LINES	15
+ #define PROF_COLS	560	/* with the 0 at the end; the app's digest keeps 600 of a line */
+ #define PROF_HEAD	"cohost: profile "
+ 
+@@ -912,7 +957,7 @@ static void prof_put_procs(struct prof_text *t, struct prof_scratch *s, int n, b
+ }
+ 
+ static void prof_put_fns(struct prof_text *t, struct prof_scratch *s, const struct prof_cpu *b,
+-			 int lines)
++			 int lines, int top)
+ {
+ 	static const char *const mark[HOW_MASK + 1] = { "", "~", "^", "!", "+mod" };
+ 	unsigned long pc, off, irq_work = os_prof_irq_work();
+@@ -937,7 +982,7 @@ static void prof_put_fns(struct prof_text *t, struct prof_scratch *s, const stru
+ 	}
+ 	n = prof_rank(s->rank, n);
+ 	prof_section(t, "kernel", lines);
+-	for (i = 0; i < min(n, 10); i++) {
++	for (i = 0; i < min(n, top); i++) {
+ 		u32 how = s->rank[i].key & ((1 << HOW_BITS) - 1);
+ 		const char *what = mark[how & HOW_MASK];
+ 
+@@ -1299,6 +1344,36 @@ static void prof_put_pin(struct prof_text *t)
+ 	}
+ }
+ 
++/* how many hand-overs, and waits of a ready task for a CPU, took how long */
++static void prof_put_sched(struct prof_text *t, const struct prof_cpu *b)
++{
++	static const char *const class[] = { "; ready until run, us", "; the same, real-time" };
++	unsigned long n[3][PROF_HIST] = { };
++	u64 ns[2] = { };
++	int cpu, i, k;
++
++	for_each_online_cpu(cpu) {
++		for (i = 0; i < PROF_HIST; i++) {
++			n[0][i] += b[cpu].hand_hist[i];
++			n[1][i] += b[cpu].run_hist[0][i];
++			n[2][i] += b[cpu].run_hist[1][i];
++		}
++		ns[0] += b[cpu].run_ns[0];
++		ns[1] += b[cpu].run_ns[1];
++	}
++	prof_section(t, "sched", 1);
++	for (k = 0; k < 3; k++) {
++		const u32 *us = k ? run_us : hand_us;
++
++		prof_item(t, "%s", k ? class[k - 1] : " handed over in us");
++		for (i = 0; i < PROF_HIST - 1; i++)
++			prof_item(t, " <%u %lu", us[i], n[k][i]);
++		prof_item(t, " more %lu", n[k][PROF_HIST - 1]);
++		if (k)
++			prof_item(t, " ms %llu", div_u64(ns[k - 1], NSEC_PER_MSEC));
++	}
++}
++
+ /*
+  * The interval in buffer buf, from since until now, with the counters as they
+  * are now (cnt; changed). host: also look at what the host says of the
+@@ -1361,10 +1436,11 @@ static void prof_format(struct prof_text *t, struct prof_scratch *s, int buf, lo
+ 	if (host)
+ 		prof_hosts(s->proc, nproc);
+ 	prof_put_procs(t, s, nproc, host);
+-	prof_put_fns(t, s, b, 2);
++	prof_put_fns(t, s, b, 2, 10);
+ 	prof_put_pages(t, s, b, buf, nproc);
+ 	prof_put_cnt(t, cnt, "waits", true);
+ 	prof_put_more(t, cnt, buf);
++	prof_put_sched(t, b);
+ 	if (host)
+ 		prof_put_pin(t);
+ }
+@@ -1406,13 +1482,60 @@ int cohost_prof_report(unsigned long secs)
+ 	}
+ 	for (i = 0; i < UM_PROF_MAXES; i++)
+ 		atomic_long_set(&um_prof_max[i], 0);
+-	return prof_wd_text.n;
++	/* the apps that have started since the last time: lines of their own, not of the profile */
++	return prof_wd_text.n + (on ? um_launch_report() : 0);
+ }
+ 
+ const char *cohost_prof_line(int i)
+ {
+-	return prof_wd_text.line[i];
++	return i < prof_wd_text.n ? prof_wd_text.line[i] : um_launch_line(i - prof_wd_text.n);
++}
++
++/*
++ * /proc/cohost_top: the kernel functions of the last whole interval and of the
++ * one that runs, PROF_TOP of each, one per line: "<ticks> <function><mark>[@k]",
++ * where the log has room for ten. Too long for the log, so only for who asks.
++ */
++#define PROF_TOP	60
++static int cohost_top_show(struct seq_file *m, void *v)
++{
++	struct prof_scratch *s;
++	struct prof_text *t;
++	int i, k, live = READ_ONCE(prof_live);
++
++	if (!READ_ONCE(cohost_prof_on))
++		return 0;
++	s = kvzalloc(sizeof(*s), GFP_KERNEL);
++	t = kvzalloc(sizeof(*t), GFP_KERNEL);
++	for (k = 0; s && t && k < 2; k++) {
++		seq_printf(m, "%s\n", k ? "now" : "last");
++		t->n = 0;
++		prof_put_fns(t, s, prof_buf[k ? live : !live], PROF_LINES, PROF_TOP);
++		for (i = 0; i < t->n; i++) {
++			char *p = t->line[i] + strlen(PROF_HEAD "kernel"), *f;
++
++			/* " <function> <ticks>,": an item may begin a line with its comma */
++			while ((f = strsep(&p, ","))) {
++				char *c = strrchr(f, ' ');
++
++				if (!c || c == f)
++					continue;
++				*c = 0;
++				seq_printf(m, "%s%s\n", c + 1, f);
++			}
++		}
++	}
++	kvfree(t);
++	kvfree(s);
++	return 0;
++}
++
++static int __init cohost_top_init(void)
++{
++	proc_create_single("cohost_top", 0400, NULL, cohost_top_show);
++	return 0;
+ }
++late_initcall(cohost_top_init);
+ 
+ /* /proc/cohost: what runs now, and the totals of the classes with it */
+ static void prof_show_now(struct seq_file *m, struct prof_text *t, long *cnt)
+diff --git a/arch/um/kernel/fault_stat.c b/arch/um/kernel/fault_stat.c
+index bef481d1e..436f28853 100644
+--- a/arch/um/kernel/fault_stat.c
++++ b/arch/um/kernel/fault_stat.c
+@@ -16,6 +16,7 @@
+ 
+ #include <asm/tlbflush.h>
+ #include <asm/um_fault.h>
++#include <asm/um_launch.h>
+ #include <cohost_prof.h>
+ #include <os.h>
+ 
+@@ -65,11 +66,14 @@ void um_fault_account(unsigned long long t0, unsigned long mmaps, unsigned long
+ 	struct um_fault_task *t = &current->thread.flt;
+ 	struct flt_cnt *c = &(*raw_cpu_ptr(&flt_cnt))[t->kind];
+ 	unsigned long long now = os_prof_clock();
++	bool slow;
+ 
+ 	atomic_long_inc(&c->n);
+ 	atomic_long_add(t->mmaps - mmaps, &c->mmaps);
+ 	atomic_long_add(t->pages - pages, &c->pages);
+-	if (unlikely(os_prof_ns(now - t0) > FLT_SLOW_NS)) {
++	slow = os_prof_ns(now - t0) > FLT_SLOW_NS;
++	um_launch_fault(t, t0, now, slow);
++	if (unlikely(slow)) {
+ 		atomic_long_inc(&c->slow);
+ 		return;
+ 	}
+diff --git a/arch/um/kernel/launch_stat.c b/arch/um/kernel/launch_stat.c
+new file mode 100644
+index 000000000..a652db2a1
+--- /dev/null
++++ b/arch/um/kernel/launch_stat.c
+@@ -0,0 +1,334 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Co-hosted mode: what the start of an app costs. A cold start is a fork of
++ * the zygote's and some hundred milliseconds of page faults, locks and
++ * switches; the profile (cohost_prof.c) has them for all processes together
++ * and a minute at a time. Here each child of the zygote's gets a record for
++ * the first two seconds of its life -- the kernel does not see the first
++ * activity resumed -- and a line of its own:
++ *
++ *  cohost: launch <n> pid <tgid> <name> at <s>: faults <what> <n>/<ms>...
++ *
++ * faults: number/time in the kernel, by kind. run: a new anonymous page not
++ * far after the one the same thread touched before (within LAUNCH_NEAR), one:
++ * any other. slow: these took over 2 ms each, for the disk or for a lock; they
++ * are in the numbers of their kind, but only here with their time. sync,
++ * lock: the page tables with the host outside of faults, and the waits for
++ * their lock (of any task that waited, also in a fault). hands: a CPU went to
++ * one of its threads from another host thread, and how long that took all
++ * together; waits: its threads were ready and had no CPU. threads, forks: its own;
++ * all: those of the whole guest meanwhile. cpu: its CPU time by the first fault
++ * after the two seconds, and when that was.
++ *
++ * cohost_launches=<n>: how many, 40 unless said otherwise, 0 none. They are
++ * counted from the end of the boot, which is the program init starts then:
++ * bootstat --record_boot_complete. Written to
++ * /sys/module/kernel/parameters/cohost_launches, the next n are recorded, from
++ * now on. A child that execs gives its record back: that is no app. Without a
++ * profile (cohost_profile=0) there is none of this.
++ *
++ * The records are in the image, as all that borrowers write. Nothing that
++ * counts takes a lock or sleeps.
++ */
++#include <linux/kernel.h>
++#include <linux/mm.h>
++#include <linux/moduleparam.h>
++#include <linux/sched.h>
++#include <linux/sched/cputime.h>
++#include <linux/sched/signal.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++
++#include <asm/cohost.h>
++#include <asm/um_fault.h>
++#include <asm/um_launch.h>
++#include <cohost_prof.h>
++
++#define LAUNCHES	40
++#define LAUNCH_MS	2000
++#define LAUNCH_NEAR	(16 * PAGE_SIZE)
++#define LAUNCH_COLS	480
++
++enum { LF_ONE, LF_RUN, LF_ZERO, LF_COW, LF_FILE, LF_REF, LF_OTHER, LF_KINDS };
++static const char *const lf_name[LF_KINDS] = {
++	"one", "run", "zero", "cow", "file", "ref", "other",
++};
++
++/* free, given out, over and complete, in the log */
++enum { L_FREE, L_RUNS, L_CLOSING, L_DONE, L_SAID };
++
++struct launch {
++	int state;
++	int tgid, order;
++	char comm[TASK_COMM_LEN];	/* of its last fault: an app gets its name late */
++	unsigned long long start;	/* os_prof_clock() */
++	unsigned long at_ms;		/* of the guest's uptime */
++	/* from here on zero when it is given out */
++	atomic_long_t flt[LF_KINDS], flt_t[LF_KINDS], slow, slow_t;
++	atomic_long_t cnt[UM_LCH_CNTS];
++	int forks0, execs0;		/* of the whole guest, then; at the end the difference */
++	unsigned long cpu_ms, cpu_at;	/* cpu_at 0: nobody looked */
++};
++static struct launch launches[LAUNCHES];
++static atomic_t launch_left;		/* records to be given out */
++static atomic_t launch_order;
++
++static int cohost_launches = LAUNCHES;
++
++static int launches_set(const char *val, const struct kernel_param *kp)
++{
++	int n, err = kstrtoint(val, 0, &n);
++
++	if (err)
++		return err;
++	n = clamp(n, 0, LAUNCHES);
++	WRITE_ONCE(cohost_launches, n);
++	/* on the command line it is only a number; the boot's end starts it */
++	if (system_state == SYSTEM_RUNNING)
++		atomic_set(&launch_left, READ_ONCE(cohost_prof_on) ? n : 0);
++	return 0;
++}
++static const struct kernel_param_ops launches_ops = { .set = launches_set, .get = param_get_int };
++core_param_cb(cohost_launches, &launches_ops, &cohost_launches, 0644);
++
++static struct launch *launch_of(struct mm_struct *mm)
++{
++	int n = READ_ONCE(mm->context.launch);
++
++	return n > 0 && n <= LAUNCHES ? &launches[n - 1] : NULL;
++}
++
++/* its two seconds are over */
++static bool launch_over(const struct launch *l, unsigned long long now)
++{
++	return now - l->start > 0 && os_prof_ns(now - l->start) > LAUNCH_MS * NSEC_PER_MSEC;
++}
++
++/* the end; who: a task of it, or NULL, the watchdog, which only finds that it is over */
++static void launch_close(struct launch *l, struct mm_struct *mm, struct task_struct *who,
++			 unsigned long long now)
++{
++	if (cmpxchg(&l->state, L_RUNS, L_CLOSING) == L_RUNS) {
++		l->forks0 = atomic_read(&cohost_stat_children) - l->forks0;
++		l->execs0 = atomic_read(&cohost_stat_execs) - l->execs0;
++		if (who) {
++			u64 ut, st;
++
++			thread_group_cputime_adjusted(who, &ut, &st);
++			l->cpu_ms = div_u64(ut + st, NSEC_PER_MSEC);
++			l->cpu_at = max(1UL, (unsigned long) div_u64(os_prof_ns(now - l->start),
++								     NSEC_PER_MSEC));
++		}
++		smp_store_release(&l->state, L_DONE);
++	}
++	if (mm)
++		WRITE_ONCE(mm->context.launch, 0);	/* nothing more to do for this mm */
++}
++
++/* in any context: a CPU that changes hands, a page table lock */
++void __um_launch_add(struct mm_struct *mm, enum um_launch_cnt i, unsigned long n)
++{
++	struct launch *l = launch_of(mm);
++
++	if (l && READ_ONCE(l->state) == L_RUNS && !launch_over(l, os_prof_clock()))
++		atomic_long_add(n, &l->cnt[i]);
++}
++
++/* at the end of a fault of current's, where it may do anything */
++void __um_launch_fault(struct um_fault_task *t, unsigned long long t0, unsigned long long now,
++		       bool slow)
++{
++	static const u8 kind[UM_FLT_KINDS] = {
++		[UM_FLT_REF] = LF_REF, [UM_FLT_AGAIN] = LF_REF, [UM_FLT_ANON] = LF_ONE,
++		[UM_FLT_ZERO] = LF_ZERO, [UM_FLT_COWZ] = LF_COW, [UM_FLT_COW] = LF_COW,
++		[UM_FLT_FILE] = LF_FILE, [UM_FLT_MKWR] = LF_OTHER, [UM_FLT_SWAP] = LF_OTHER,
++		[UM_FLT_BAD] = LF_OTHER,
++	};
++	struct launch *l = launch_of(current->mm);
++	int k = kind[t->kind];
++
++	if (!l)
++		return;
++	if (unlikely(launch_over(l, t0))) {
++		launch_close(l, current->mm, current, t0);
++		return;
++	}
++	if (READ_ONCE(l->state) != L_RUNS)
++		return;
++	if (k == LF_ONE) {
++		if (t->addr - t->addr_last - 1 < LAUNCH_NEAR)
++			k = LF_RUN;
++		t->addr_last = t->addr;
++	}
++	memcpy(l->comm, current->group_leader->comm, sizeof(l->comm));
++	atomic_long_inc(&l->flt[k]);
++	if (slow) {
++		atomic_long_inc(&l->slow);
++		atomic_long_add(now - t0, &l->slow_t);
++	} else {
++		atomic_long_add(now - t0, &l->flt_t[k]);
++	}
++}
++
++/* the arguments of the program current has just begun: its second is s */
++static bool launch_arg1_is(const char *s)
++{
++	struct mm_struct *mm = current->mm;
++	unsigned long len, at = READ_ONCE(mm->arg_start);
++	char buf[40];
++	long n = strncpy_from_user(buf, (const char __user *) at, sizeof(buf));
++
++	if (n <= 0 || n >= sizeof(buf) || at + n + 1 >= READ_ONCE(mm->arg_end))
++		return false;
++	len = strlen(s) + 1;
++	n = strncpy_from_user(buf, (const char __user *) at + n + 1, sizeof(buf));
++	return n > 0 && n + 1 == len && !strcmp(buf, s);
++}
++
++/* current's process is a program of its own now, no app: its record is for somebody else */
++static void launch_give_back(void)
++{
++	int i, tgid = task_tgid_nr(current);
++
++	for (i = 0; i < LAUNCHES; i++) {
++		struct launch *l = &launches[i];
++
++		if (READ_ONCE(l->tgid) != tgid || cmpxchg(&l->state, L_RUNS, L_CLOSING) != L_RUNS)
++			continue;
++		WRITE_ONCE(l->tgid, 0);
++		smp_store_release(&l->state, L_FREE);
++		atomic_inc(&launch_left);
++	}
++}
++
++/* in its borrower, after an exec of whatever kind, with the new mm */
++void um_launch_exec(void)
++{
++	static int booted;
++
++	if (!READ_ONCE(cohost_prof_on))
++		return;
++	launch_give_back();
++	if (!strncmp(current->comm, "app_process", 11))
++		WRITE_ONCE(current->mm->context.launch, UM_LAUNCH_ZYGOTE);
++	else if (!strcmp(current->comm, "bootstat") && !READ_ONCE(booted) &&
++		 launch_arg1_is("--record_boot_complete") && !xchg(&booted, 1))
++		atomic_set(&launch_left, READ_ONCE(cohost_launches));
++}
++
++/* a fork child, before it has a borrower. Its mm's launch is the parent's if that is a zygote */
++void um_launch_fork(void)
++{
++	struct mm_struct *mm = current->mm;
++	struct launch *l;
++	int i, was;
++
++	if (likely(!mm || READ_ONCE(mm->context.launch) != UM_LAUNCH_ZYGOTE))
++		return;
++	WRITE_ONCE(mm->context.launch, 0);
++	if (atomic_dec_if_positive(&launch_left) < 0)
++		return;
++	for (i = 0; i < LAUNCHES; i++) {
++		l = &launches[i];
++		was = READ_ONCE(l->state);
++		if ((was != L_FREE && was != L_SAID) ||
++		    cmpxchg(&l->state, was, L_CLOSING) != was)
++			continue;
++		memset((void *) l->flt, 0, sizeof(*l) - offsetof(struct launch, flt));
++		l->order = atomic_inc_return(&launch_order);
++		memcpy(l->comm, current->comm, sizeof(l->comm));
++		l->at_ms = ktime_to_ms(ktime_get());
++		l->forks0 = atomic_read(&cohost_stat_children);
++		l->execs0 = atomic_read(&cohost_stat_execs);
++		l->start = os_prof_clock();
++		WRITE_ONCE(l->tgid, task_tgid_nr(current));
++		smp_store_release(&l->state, L_RUNS);
++		WRITE_ONCE(mm->context.launch, i + 1);
++		return;
++	}
++}
++
++static unsigned long launch_ms(atomic_long_t *t)
++{
++	return div_u64(os_prof_ns(atomic_long_read(t)), NSEC_PER_MSEC);
++}
++
++static void launch_format(struct launch *l, char *b)
++{
++	bool done = smp_load_acquire(&l->state) >= L_DONE;
++	int i, n;
++
++	n = scnprintf(b, LAUNCH_COLS, "cohost: launch %d pid %d ", l->order, l->tgid);
++	/* the name comes from the guest */
++	for (i = 0; i < TASK_COMM_LEN - 1 && l->comm[i]; i++)
++		b[n++] = l->comm[i] > ' ' && l->comm[i] < 127 ? l->comm[i] : '_';
++	n += scnprintf(b + n, LAUNCH_COLS - n, " at %lu.%03lus: faults", l->at_ms / 1000,
++		       l->at_ms % 1000);
++	for (i = 0; i < LF_KINDS; i++)
++		n += scnprintf(b + n, LAUNCH_COLS - n, " %s %ld/%lums", lf_name[i],
++			       atomic_long_read(&l->flt[i]), launch_ms(&l->flt_t[i]));
++	n += scnprintf(b + n, LAUNCH_COLS - n, " slow %ld/%lums; sync %lums lock %lums; hands %ld/%lums waits %ld/%lums; threads %ld forks %ld; all: forks %d execs %d",
++		       atomic_long_read(&l->slow), launch_ms(&l->slow_t),
++		       launch_ms(&l->cnt[UM_LCH_SYNC_T]), launch_ms(&l->cnt[UM_LCH_LOCK_T]),
++		       atomic_long_read(&l->cnt[UM_LCH_HANDS]), launch_ms(&l->cnt[UM_LCH_HAND_T]),
++		       atomic_long_read(&l->cnt[UM_LCH_WAITS]),
++		       (unsigned long) atomic_long_read(&l->cnt[UM_LCH_WAIT_NS]) / NSEC_PER_MSEC,
++		       atomic_long_read(&l->cnt[UM_LCH_THREADS]),
++		       atomic_long_read(&l->cnt[UM_LCH_FORKS]),
++		       done ? l->forks0 : atomic_read(&cohost_stat_children) - l->forks0,
++		       done ? l->execs0 : atomic_read(&cohost_stat_execs) - l->execs0);
++	if (!done)
++		scnprintf(b + n, LAUNCH_COLS - n, "; not over");
++	else if (l->cpu_at)
++		scnprintf(b + n, LAUNCH_COLS - n, "; cpu %lums by %lums", l->cpu_ms, l->cpu_at);
++}
++
++static char launch_text[UM_LAUNCH_LINES][LAUNCH_COLS];
++
++int um_launch_report(void)
++{
++	unsigned long long now = os_prof_clock();
++	int i, n = 0, best;
++
++	while (n < UM_LAUNCH_LINES) {
++		for (i = 0, best = -1; i < LAUNCHES; i++) {
++			struct launch *l = &launches[i];
++			int st = smp_load_acquire(&l->state);
++
++			/* no fault since then, or no process any more */
++			if (st == L_RUNS && launch_over(l, now)) {
++				launch_close(l, NULL, NULL, now);
++				st = smp_load_acquire(&l->state);
++			}
++			if (st == L_DONE && (best < 0 || l->order < launches[best].order))
++				best = i;
++		}
++		if (best < 0)
++			break;
++		launch_format(&launches[best], launch_text[n++]);
++		smp_store_release(&launches[best].state, L_SAID);
++	}
++	return n;
++}
++
++const char *um_launch_line(int i)
++{
++	return launch_text[i];
++}
++
++/* /proc/cohost: all there are, not in order */
++void um_launch_show(struct seq_file *m)
++{
++	char *b = kmalloc(LAUNCH_COLS, GFP_KERNEL);
++	int i, st;
++
++	for (i = 0; b && i < LAUNCHES; i++) {
++		st = smp_load_acquire(&launches[i].state);
++		if (st == L_FREE || st == L_CLOSING)
++			continue;
++		launch_format(&launches[i], b);
++		seq_printf(m, "%s\n", b + strlen("cohost: "));
++	}
++	kfree(b);
++}
+diff --git a/arch/um/kernel/process.c b/arch/um/kernel/process.c
+index 3487372a5..58d2ae886 100644
+--- a/arch/um/kernel/process.c
++++ b/arch/um/kernel/process.c
+@@ -77,6 +77,7 @@ struct task_struct *__switch_to(struct task_struct *from, struct task_struct *to
+ 	to->thread.prev_sched = from;
+ 	set_current(to);
+ 	um_note_cur_mm(task_thread_info(to)->cpu, to->mm);
++	cohost_prof_run(to);
+ 
+ 	/* co-hosted mode: the next task may live in another host process */
+ 	if (unlikely(to->thread.cohost_home != os_cohost_self()))
+diff --git a/arch/um/kernel/skas/mmu.c b/arch/um/kernel/skas/mmu.c
+index 2d2903a50..77e45a65e 100644
+--- a/arch/um/kernel/skas/mmu.c
++++ b/arch/um/kernel/skas/mmu.c
+@@ -58,6 +58,9 @@ int init_new_context(struct task_struct *task, struct mm_struct *mm)
+ 	mm->context.prefault_next = 0;
+ 	mm->context.prefault_level = 0;
+ 	mm->context.maps_counted = 0;
++	/* a record is its process's only; that the parent is a zygote is wanted: um_launch_fork() */
++	if (mm->context.launch > 0)
++		mm->context.launch = 0;
+ 
+ 	/*
+ 	 * Co-hosted (android/docs/cohost.md, C1.8b): the mms of a co-hosted
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 5a2418122..545e33391 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -17,6 +17,7 @@
+ #include <asm/hostdev.h>
+ #include <asm/lock_nap.h>
+ #include <asm/um_fault.h>
++#include <asm/um_launch.h>
+ #include <as-layout.h>
+ #include <mem_user.h>
+ #include <os.h>
+@@ -1206,6 +1207,8 @@ static int __um_tlb_sync_locked(struct mm_struct *mm, struct sync_run *run)
+ 		um_prof_add(UM_SYNCS, 1);
+ 		um_prof_add(UM_SYNC_RANGE_CNT, s->nr);
+ 		um_prof_add(UM_SYNC_TICKS, t);
++		if (mm == current->mm && !current->thread.flt.in)
++			um_launch_add(mm, UM_LCH_SYNC_T, t);
+ 		um_prof_add(UM_SYNC_WALKED, ops.walked);
+ 		um_prof_add(UM_SYNC_ACTED, ops.acted);
+ 		um_prof_note_max(UM_SYNC_MAX, t);
+@@ -1323,6 +1326,7 @@ static inline unsigned long user_ptl_lock_unless(struct mm_struct *mm, bool *don
+ 	um_prof_add(UM_PTL_WAITS, 1);
+ 	um_prof_add(UM_PTL_ROUNDS, rounds);
+ 	um_prof_add(UM_PTL_TICKS, t);
++	um_launch_add(mm, UM_LCH_LOCK_T, t);
+ 	um_prof_note_max(UM_PTL_MAX, t);
+ 	ns = os_prof_ns(t);
+ 	i = ns < 100 * NSEC_PER_USEC ? 0 : ns < NSEC_PER_MSEC ? 1 : ns < 10 * NSEC_PER_MSEC ? 2 : 3;
+@@ -2031,7 +2035,10 @@ static void flush_note(unsigned long long t, unsigned long len, int shoot)
+ 		um_prof_add(UM_FLUSH_PAGES, len >> PAGE_SHIFT);
+ 	if (shoot)
+ 		um_prof_add(UM_FLUSH_SHOOT, 1);
+-	um_prof_add(UM_FLUSH_TICKS, os_prof_clock() - t);
++	t = os_prof_clock() - t;
++	um_prof_add(UM_FLUSH_TICKS, t);
++	if (current->mm && !current->thread.flt.in)
++		um_launch_add(current->mm, UM_LCH_SYNC_T, t);
+ }
+ 
+ void um_cohost_flush_user(struct mm_struct *mm, unsigned long start,

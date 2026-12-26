@@ -105,3 +105,5 @@ static void gf_fetch_work(struct work_struct *work);
 
 static int fails;
 #define CHECK(c) ((c) ? (void)0 : (void)(__atomic_add_fetch(&fails, 1, __ATOMIC_SEQ_CST), fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c)))
+/* the host's vsync clock has a test of its own, ../gfvsync */
+static inline void gf_vsync_host(const struct gfpipe_vsync *v) { (void)v; }

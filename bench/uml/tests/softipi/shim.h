@@ -85,6 +85,10 @@ static inline void cohost_wd_idle(int i)
 }
 static inline void cohost_wd_irqoff(unsigned long s) { }
 static inline void cohost_wd_tick(void) { }
+/* nor is cohost_pin: tests/pin */
+static int cohost_pin, os_pin_used;
+static inline void os_cohost_pin_tick(void) { }
+static inline void os_cohost_pin_idle(int i) { }
 static inline void os_prof_tick(siginfo_t *si, void *mc, int off) { }
 static inline void cohost_prof_replay(int cpu) { }
 static inline void cohost_prof_idle(int cpu, int i) { }

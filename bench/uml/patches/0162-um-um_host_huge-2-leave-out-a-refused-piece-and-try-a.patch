@@ -1,0 +1,174 @@
+Subject: [PATCH] um: um_host_huge=2: leave out a refused piece, and try again later
+
+1 stops at the first 2 MB piece the host has no memory for, which on a
+phone was the first of all. 2 goes on with the next ones, begins early
+in the boot, and has more rounds 1, 3 and 10 minutes after it. 1 and 0
+(the default) are as they were.
+
+diff --git a/arch/um/kernel/host_huge.c b/arch/um/kernel/host_huge.c
+index b5cea9bc2..a3274e064 100644
+--- a/arch/um/kernel/host_huge.c
++++ b/arch/um/kernel/host_huge.c
+@@ -22,8 +22,16 @@
+  * left, says so, and all is as before. The host may split them again when it
+  * runs short of memory.
+  *
+- * /proc/cohost and /proc/umlstat: "host_huge ...".
++ * um_host_huge=2: 1 gives up for good at the first piece for which there is no
++ * 2 MB, and on phones that has been the very first. With 2 a piece that is
++ * refused is left out, and there are more rounds for what is left: one early in
++ * the boot, when the guest has taken little of its memory yet, and 1, 3 and 10
++ * minutes after it. A round ends when the host took too long over a piece, or
++ * refused HUGE_ROW in a row; the next one goes on behind that place.
++ *
++ * /proc/cohost and /proc/umlstat: "host_huge ...", with 2 also "host_huge_rounds".
+  */
++#include <linux/bitmap.h>
+ #include <linux/mm.h>
+ #include <linux/moduleparam.h>
+ #include <linux/sched.h>
+@@ -40,6 +48,7 @@
+ /* the host has to look for free memory for too long: leave the rest */
+ #define HUGE_MAX_NS	(50 * NSEC_PER_MSEC)
+ #define HUGE_TRIES	3
++#define HUGE_ROW	16
+ 
+ static int um_host_huge;
+ static struct {
+@@ -51,7 +60,13 @@ static struct {
+ 	int err, fail_err, state;	/* why it stopped early; why the last one was refused; 0 not asked, 1 at it, 2 done */
+ 	unsigned long long ns, max_ns;
+ 	unsigned long map_from, map_to;	/* the host mapping it is at */
++	/* um_host_huge=2: a bit for each piece done; where to go on; what each round did */
++	unsigned long *is_done, next;
++	unsigned long got[4];
++	int round;
+ } huge;
++/* seconds since the kernel started */
++static const int huge_round_s[ARRAY_SIZE(huge.got)] = { 0, 60, 180, 600 };
+ 
+ static bool huge_wanted(unsigned long addr)
+ {
+@@ -147,13 +162,97 @@ static void huge_work_fn(struct work_struct *w)
+ }
+ static DECLARE_WORK(huge_work, huge_work_fn);
+ 
++/* one round over nr pieces; false: nothing is left for another one */
++static bool huge_round(unsigned long from, unsigned long nr)
++{
++	unsigned long i, at = huge.next, addr, had, left = 0;
++	unsigned long long ns;
++	int row = 0, err = 0;
++	bool on = true;		/* false: only count, the round is over */
++
++	huge.want = huge.split = 0;
++	/* .rodata has become a mapping of its own since the first round */
++	huge.map_from = huge.map_to = 0;
++	for (i = 0; i < nr; i++, at++) {
++		if (at >= nr)
++			at = 0;
++		cond_resched();
++		addr = from + at * SZ_2M;
++		if (test_bit(at, huge.is_done)) {
++			huge.want++;
++			continue;
++		}
++		if (!huge_wanted(addr))
++			continue;
++		if (!huge_whole(addr)) {
++			huge.split++;
++			continue;
++		}
++		huge.want++;
++		if (!on) {
++			left++;
++			continue;
++		}
++		had = huge.done;
++		ns = huge.ns;
++		err = huge_piece(addr);
++		if (huge.done != had) {
++			set_bit(at, huge.is_done);
++			row = 0;
++		} else {
++			left++;
++			row++;
++		}
++		/* the host cannot do it at all, and will not later */
++		if (err == -EINVAL && !huge.done)
++			return false;
++		if (row >= HUGE_ROW || huge.ns - ns > HUGE_MAX_NS) {
++			on = false;
++			huge.next = at + 1;
++		}
++	}
++	return left;
++}
++
++static void huge_rounds_fn(struct work_struct *w)
++{
++	unsigned long from = ALIGN(uml_physmem, SZ_2M), done = huge.done, failed = huge.failed;
++	unsigned long nr = high_physmem > from ? (high_physmem - from) / SZ_2M : 0;
++	unsigned long long ns = huge.ns;
++	bool more = false;
++	unsigned long at;
++
++	huge.state = 1;
++	if (!huge.is_done)
++		huge.is_done = bitmap_zalloc(nr, GFP_KERNEL);
++	if (huge.is_done)
++		more = huge_round(from, nr);
++	huge.got[huge.round++] = huge.done - done;
++	pr_info("cohost: um_host_huge: round %d: %lu more, %lu of %lu pieces of kernel memory are 2 MB host pages now, %lu refused (%d), %lu not whole, %llu ms\n",
++		huge.round, huge.done - done, huge.done, huge.want, huge.failed - failed,
++		huge.fail_err, huge.split, (huge.ns - ns) / NSEC_PER_MSEC);
++	if (!more || huge.round >= ARRAY_SIZE(huge_round_s) || READ_ONCE(um_host_huge) < 2) {
++		huge.state = 2;
++		return;
++	}
++	at = INITIAL_JIFFIES + huge_round_s[huge.round] * HZ;
++	/* it was switched on later than that: a minute from now, then */
++	queue_delayed_work(system_dfl_wq, to_delayed_work(w),
++			   time_after(at, jiffies) ? at - jiffies : 60 * HZ);
++}
++static DECLARE_DELAYED_WORK(huge_rounds, huge_rounds_fn);
++
+ static void huge_start(void)
+ {
+ 	static atomic_t once;
+ 
+ 	/* only then is the image in the memfd, and are there borrowers */
+-	if (READ_ONCE(um_host_huge) > 0 && kimage_is_shared() && !atomic_xchg(&once, 1))
+-		queue_work(system_dfl_wq, &huge_work);
++	if (READ_ONCE(um_host_huge) > 0 && kimage_is_shared() && !atomic_xchg(&once, 1)) {
++		if (READ_ONCE(um_host_huge) > 1)
++			queue_delayed_work(system_dfl_wq, &huge_rounds, 0);
++		else
++			queue_work(system_dfl_wq, &huge_work);
++	}
+ }
+ 
+ static bool huge_up;
+@@ -181,10 +280,22 @@ static int __init huge_init(void)
+ }
+ late_initcall(huge_init);
+ 
++/* um_host_huge=2: before drivers and filesystems take memory */
++static int __init huge_init_early(void)
++{
++	if (um_host_huge > 1)
++		huge_start();
++	return 0;
++}
++core_initcall(huge_init_early);
++
+ void um_host_huge_show(struct seq_file *m, const char *prefix)
+ {
+ 	seq_printf(m, "%shost_huge mode %d state %d done %lu of %lu failed %lu %d split %lu err %d ms %llu max_ms %llu\n",
+ 		   prefix, READ_ONCE(um_host_huge), huge.state, huge.done, huge.want,
+ 		   huge.failed, huge.fail_err, huge.split, huge.err,
+ 		   huge.ns / NSEC_PER_MSEC, huge.max_ns / NSEC_PER_MSEC);
++	if (huge.round)
++		seq_printf(m, "%shost_huge_rounds %d got %lu %lu %lu %lu\n", prefix, huge.round,
++			   huge.got[0], huge.got[1], huge.got[2], huge.got[3]);
+ }

@@ -1,0 +1,157 @@
+Subject: [PATCH] erofs: bounce=1: decompress small LZ4 pclusters without a mapping of pages
+
+Scattered output pages were mapped by vm_map_ram(), so was compressed
+data in more than one page. In User-Mode Linux each of these pages costs
+an mmap() of the host, and more to take it away, many times what the
+decompression takes.
+
+With erofs.bounce=1 a pcluster of up to 32 pages, from up to 16, goes
+through a buffer in the linear map, one per CPU, allocated at first use,
+and is copied out. All else, and all of it with 0, the default, goes the
+way it did.
+
+diff --git a/fs/erofs/decompressor.c b/fs/erofs/decompressor.c
+index 3c54e9596..08343c6a6 100644
+--- a/fs/erofs/decompressor.c
++++ b/fs/erofs/decompressor.c
+@@ -251,6 +251,131 @@ static const char *__z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq,
+ 	return reason;
+ }
+ 
++/*
++ * erofs.bounce=1 (kernel command line, or /sys/module/erofs/parameters/bounce
++ * at run time; 0, off, by default): do without a mapping of the scattered pages
++ * of a small pcluster.
++ *
++ * vm_map_ram() and its end cost a flush of all CPUs and a few hundred cycles per
++ * page on real hardware. In User-Mode Linux each page is an mmap() of the host,
++ * in every process that touches it, and the flush a munmap() in all of them:
++ * many times what the decompression takes. So decompress to a buffer that is
++ * physically contiguous, one per CPU, and copy the pages out: 128 KiB are some
++ * ten microseconds. Compressed data in more than one page is copied next to it
++ * first. That also settles in-place I/O, which overlaps nothing this way, and
++ * gaps, which need no pages of their own.
++ *
++ * Left to the general path: more pages than the buffer has, pclusters whose
++ * gaps are wanted as well (fillgaps), and no memory for the buffer, which is
++ * allocated when it is first needed.
++ */
++#define Z_EROFS_LINBUF_OUT	32	/* pages */
++#define Z_EROFS_LINBUF_IN	16
++#define Z_EROFS_LINBUF_SIZE	((Z_EROFS_LINBUF_OUT + Z_EROFS_LINBUF_IN) << PAGE_SHIFT)
++struct z_erofs_linbuf {
++	spinlock_t lock;
++	u8 *ptr;
++	unsigned long retry;		/* jiffies: no memory, not again before that */
++};
++static DEFINE_PER_CPU(struct z_erofs_linbuf, z_erofs_linbuf) = {
++	.lock = __SPIN_LOCK_UNLOCKED(z_erofs_linbuf.lock),
++};
++static int z_erofs_bounce;
++module_param_named(bounce, z_erofs_bounce, int, 0644);
++
++/* its pages in one piece: where they are in the linear map, or NULL */
++static void *z_erofs_linear(struct page **pages, unsigned int nr)
++{
++	unsigned int i;
++
++	if (!pages[0] || PageHighMem(pages[0]))
++		return NULL;
++	for (i = 1; i < nr; i++)
++		if (!pages[i] || PageHighMem(pages[i]) ||
++		    page_address(pages[i]) != page_address(pages[0]) + i * PAGE_SIZE)
++			return NULL;
++	return page_address(pages[0]);
++}
++
++/* false: not done, and nothing changed */
++static bool z_erofs_lz4_bounce(struct z_erofs_decompress_req *rq, const char **reason)
++{
++	unsigned int i, cnt, done, pos, left;
++	struct z_erofs_linbuf *b;
++	const char *err;
++	u8 *dst, *src, *in;
++	int ret;
++
++	if (!READ_ONCE(z_erofs_bounce) || rq->fillgaps || rq->outpages > Z_EROFS_LINBUF_OUT ||
++	    rq->inpages > Z_EROFS_LINBUF_IN ||
++	    (rq->pageofs_out + rq->outputsize) > rq->outpages << PAGE_SHIFT)
++		return false;
++	migrate_disable();
++	b = this_cpu_ptr(&z_erofs_linbuf);
++	spin_lock(&b->lock);
++	if (unlikely(!b->ptr)) {
++		if (!b->retry || time_after(jiffies, b->retry))
++			b->ptr = alloc_pages_exact(Z_EROFS_LINBUF_SIZE, GFP_NOWAIT | __GFP_NOWARN);
++		if (!b->ptr) {
++			b->retry = (jiffies + 10 * HZ) | 1;
++			spin_unlock(&b->lock);
++			migrate_enable();
++			return false;
++		}
++	}
++
++	src = kmap_local_page(*rq->in);
++	err = z_erofs_fixup_insize(rq, src + rq->pageofs_in,
++				   min_t(unsigned int, rq->inputsize,
++					 rq->sb->s_blocksize - rq->pageofs_in));
++	kunmap_local(src);
++	if (err)
++		goto out;
++
++	/*
++	 * In-place I/O into pages that are decompressed to directly would read
++	 * what it has overwritten, so then the input is always copied.
++	 */
++	dst = z_erofs_linear(rq->out, rq->outpages);
++	in = !dst || !rq->inplace_io ? z_erofs_linear(rq->in, rq->inpages) : NULL;
++	if (in) {
++		in += rq->pageofs_in;
++	} else {
++		in = b->ptr + (Z_EROFS_LINBUF_OUT << PAGE_SHIFT);
++		pos = rq->pageofs_in;
++		for (i = done = 0; done < rq->inputsize; done += cnt, i++, pos = 0) {
++			cnt = min_t(unsigned int, rq->inputsize - done, PAGE_SIZE - pos);
++			memcpy_from_page(in + done, rq->in[i], pos, cnt);
++		}
++	}
++	if (!dst)
++		dst = b->ptr;
++
++	if (rq->partial_decoding)
++		ret = LZ4_decompress_safe_partial(in, dst + rq->pageofs_out, rq->inputsize,
++						  rq->outputsize, rq->outputsize);
++	else
++		ret = LZ4_decompress_safe(in, dst + rq->pageofs_out, rq->inputsize,
++					  rq->outputsize);
++	if (ret != rq->outputsize) {
++		err = ret < 0 ? "corrupted compressed data" : "unexpected end of stream";
++		goto out;
++	}
++	if (dst == b->ptr) {
++		pos = rq->pageofs_out;
++		for (i = 0, left = rq->outputsize; left; left -= cnt, i++, pos = 0) {
++			cnt = min_t(unsigned int, left, PAGE_SIZE - pos);
++			if (rq->out[i])
++				memcpy_to_page(rq->out[i], pos, dst + (i << PAGE_SHIFT) + pos, cnt);
++		}
++	}
++out:
++	spin_unlock(&b->lock);
++	migrate_enable();
++	*reason = err;
++	return true;
++}
++
+ static const char *z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq,
+ 					  struct page **pagepool)
+ {
+@@ -264,6 +389,8 @@ static const char *z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq,
+ 		DBG_BUGON(!*rq->out);
+ 		dst = kmap_local_page(*rq->out);
+ 		dst_maptype = 0;
++	} else if (z_erofs_lz4_bounce(rq, &reason)) {
++		return reason;
+ 	} else {
+ 		/* general decoding path which can be used for all cases */
+ 		ret = z_erofs_lz4_prepare_dstpages(rq, pagepool);

@@ -1,0 +1,53 @@
+Subject: [PATCH] um: app starts: a record belongs to one mm
+
+When the watchdog finds that the two seconds of an app are over, the mm of that
+app keeps the number of the record. After it was given to another app, the
+faults of the first one were counted there, and its name was changed to that of
+the first. The record says now whose it is.
+
+diff --git a/arch/um/kernel/launch_stat.c b/arch/um/kernel/launch_stat.c
+index a652db2a1..992fae378 100644
+--- a/arch/um/kernel/launch_stat.c
++++ b/arch/um/kernel/launch_stat.c
+@@ -61,6 +61,7 @@ enum { L_FREE, L_RUNS, L_CLOSING, L_DONE, L_SAID };
+ struct launch {
+ 	int state;
+ 	int tgid, order;
++	struct mm_struct *mm;		/* whose it is: only ever compared */
+ 	char comm[TASK_COMM_LEN];	/* of its last fault: an app gets its name late */
+ 	unsigned long long start;	/* os_prof_clock() */
+ 	unsigned long at_ms;		/* of the guest's uptime */
+@@ -95,8 +96,16 @@ core_param_cb(cohost_launches, &launches_ops, &cohost_launches, 0644);
+ static struct launch *launch_of(struct mm_struct *mm)
+ {
+ 	int n = READ_ONCE(mm->context.launch);
++	struct launch *l;
+ 
+-	return n > 0 && n <= LAUNCHES ? &launches[n - 1] : NULL;
++	if (n <= 0 || n > LAUNCHES)
++		return NULL;
++	l = &launches[n - 1];
++	if (likely(READ_ONCE(l->mm) == mm))
++		return l;
++	/* the watchdog found it over, and it is another process's now */
++	WRITE_ONCE(mm->context.launch, 0);
++	return NULL;
+ }
+ 
+ /* its two seconds are over */
+@@ -197,6 +206,7 @@ static void launch_give_back(void)
+ 		if (READ_ONCE(l->tgid) != tgid || cmpxchg(&l->state, L_RUNS, L_CLOSING) != L_RUNS)
+ 			continue;
+ 		WRITE_ONCE(l->tgid, 0);
++		WRITE_ONCE(l->mm, NULL);
+ 		smp_store_release(&l->state, L_FREE);
+ 		atomic_inc(&launch_left);
+ 	}
+@@ -235,6 +245,7 @@ void um_launch_fork(void)
+ 		if ((was != L_FREE && was != L_SAID) ||
+ 		    cmpxchg(&l->state, was, L_CLOSING) != was)
+ 			continue;
++		WRITE_ONCE(l->mm, mm);		/* before it counts again: L_RUNS below */
+ 		memset((void *) l->flt, 0, sizeof(*l) - offsetof(struct launch, flt));
+ 		l->order = atomic_inc_return(&launch_order);
+ 		memcpy(l->comm, current->comm, sizeof(l->comm));

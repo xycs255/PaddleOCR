@@ -1,7 +1,7 @@
 #!/bin/bash
 # check-memflow.sh - host unit test of um_mem_flow= (mm/um_mem_flow.c), cloud only: which lines of the App's file count,
 # that a request is done once and within its share of the time, that a new one drops the old one, when it ends, and that
-# the answer has the names that the App reads (MemFlow.java). The memory itself is in ../giveback. Never boots anything.
+# the answer has the names that the App reads (MemPlan.java). The memory itself is in ../giveback. Never boots anything.
 #
 # usage: KSRC=<kernel tree> bash bench/uml/tests/memflow/check-memflow.sh [outdir]
 set -euo pipefail
@@ -18,11 +18,13 @@ cp "$S/mm/um_mem.h" "$OUT/inc/"
 CF=(-std=gnu11 -g -O1 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function -I"$OUT/inc" -I"$HERE" -include "$HERE/fshim.h")
 gcc "${CF[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all -o "$OUT/t" "$HERE/memflow_test.c"
 ASAN_OPTIONS=detect_leaks=0 "$OUT/t" | tee "$OUT/out" | grep -v '^LINE'
+# with a compressed swap the numbers add up only with this one
+grep -q "^ANSWER.* zs=375 " "$OUT/out" || { echo "FAIL: no zs= in the answer"; exit 1; }
 # the App reads these names
-J="$REPO/bench/android/app/src/main/java/com/xycs/vmbench/MemFlow.java"
+J="$REPO/bench/android/app/src/main/java/com/xycs/vmbench/MemPlan.java"
 if [ -s "$J" ]; then
 	for k in $(sed -n 's/.*KEYS = "\([^"]*\)".*/\1/p' "$J"); do
-		grep -q "^ANSWER.* $k=[0-9]" "$OUT/out" || { echo "FAIL: MemFlow.java reads $k=, the kernel does not say it"; exit 1; }; done
+		grep -q "^ANSWER.* $k=[0-9]" "$OUT/out" || { echo "FAIL: MemPlan.java reads $k=, the kernel does not say it"; exit 1; }; done
 fi
 n=0
 while IFS= read -r m; do
@@ -39,5 +41,39 @@ s/j->steps >= FLOW_STEPS || //
 s/\.want = want - j->given/.want = want/
 s/if (err == -EBUSY)/if (0)/
 s/tell |= !j.busy/tell |= 0/
+s/j->ask.floor = UINT_MAX/j->steps += 0/
+s/if (strcmp(j->end, "lru_gen"))/if (1)/
 M
 echo "ok: $n broken versions are noticed"
+
+# what a small step may do to the lists (mm/vmscan.c): no slab, pages of the cache only, the old way as it was; and
+# um_erofs_cache=0 gives way to um_file_order= (fs/erofs/super.c). The code is cut out of the two files.
+cut() { python3 -I - "$S" "$OUT/inc/drop.inc" "$1" <<'P'
+import sys
+S, O, m = sys.argv[1:]
+rd = lambda p: open(S + '/' + p).read()
+def between(s, a, b):
+    assert s.count(a) == 1, (a, s.count(a)); i = s.index(a); return s[i:s.index(b, i)]
+vm, er = rd('mm/vmscan.c'), rd('fs/erofs/super.c')
+v = dict(flush=between(vm, 'static void flush_reclaim_state(', '\n}\n') + '\n}\n',
+         slab=between(vm, '		if (!sc->no_slab)\n			shrink_slab(', '\n\n'),
+         drop=between(vm, 'unsigned long um_drop_file_cache(', '\n}\n') + '\n}\n',
+         erofs=between(er, 'static unsigned int um_erofs_strategy(', '\n}\n') + '\n}\n')
+MUT = {'slab': ('slab', 'if (!sc->no_slab)', ''), 'count': ('flush', 'if (!sc->no_slab)', ''), 'deep': ('drop', 'little ? 5 : 2', '2'),
+       'old_way': ('drop', '.no_slab = little', '.no_slab = 1'), 'old_depth': ('drop', 'little ? 5 : 2', '5'), 'erofs': ('erofs', '!um_erofs_cache && um_file_order', '0')}
+if m == 'list': print(' '.join(MUT)); sys.exit()
+if m:
+    n, x, y = MUT[m]; assert v[n].count(x) == 1, m; v[n] = v[n].replace(x, y)
+open(O, 'w').write(v['flush'] + 'static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)\n{\n	void *memcg = NULL;\n	lists(sc);\n' + v['slab'] + '\n	flush_reclaim_state(sc);\n}\n' + v['drop'] + v['erofs'])
+P
+}
+DF=(-std=gnu11 -g -O1 -Wall -Wno-unused -DUM_FILE_ORDER_MAX=5U -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/inc")
+cut ''; gcc "${DF[@]}" -o "$OUT/drop" "$HERE/drop_test.c"; "$OUT/drop"
+n=0
+for m in $(cut list); do
+	cut "$m"; gcc "${DF[@]}" -o "$OUT/drop_neg" "$HERE/drop_test.c"
+	"$OUT/drop_neg" > "$OUT/neg.out" 2>&1 && { echo "FAIL: not noticed: $m"; exit 1; }
+	grep -q '^FAIL' "$OUT/neg.out" || { echo "FAIL: broke in another way: $m"; exit 1; }
+	n=$((n + 1))
+done
+echo "ok: $n broken ways to drop the cache are noticed"

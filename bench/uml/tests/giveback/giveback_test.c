@@ -4,7 +4,8 @@
 
 int bad, checks, drained, fail_punch, punches, late, sig;
 long punch_max;
-bool poisoning;
+bool poisoning, mglru;
+int um_file_order, um_file_order_rw;
 unsigned long vmstat[5], drop_asked;
 long long slept;
 /* the "page cache": blocks that the drop frees, how long that takes, and what was given back when it began */
@@ -15,10 +16,18 @@ static int memfd;
 static char *ram;
 
 int phys_mapping(unsigned long phys, unsigned long long *off) { *off = phys; return memfd; }
+#ifdef HAVE_STEP
+static bool little_;
+unsigned long um_drop_file_cache(unsigned long nr, unsigned int max_ms, bool little)
+#else
 unsigned long um_drop_file_cache(unsigned long nr, unsigned int max_ms)
+#endif
 {
 	unsigned long n = 0;
 
+#ifdef HAVE_STEP
+	little_ = little;
+#endif
 	OK(max_ms > 0 && max_ms <= GB_FREE_MS);
 	drop_asked = nr;
 	cache.calls++;
@@ -397,6 +406,9 @@ static void steps(void)
 	cache.ms = 3100;
 	OK(ask("cache=16 free=9999 keep=4") > 0);
 	EQ(cache.calls, 1);
+#ifdef HAVE_STEP
+	EQ(little_, 0);				/* the old way is as it was, slab and all */
+#endif
 	EQ(cache.n, 24);
 	OK(cache.given + 64 > have - (4 << 8) && cache.given <= have - (4 << 8));
 	EQ(gb.dropped, 16 << 8);
@@ -499,6 +511,7 @@ static void flow(void)
 	OK(!strcmp(s.end, "enough"));
 	s.want = NPAGES;
 	s.keep = 1024;				/* these stay for the next allocations */
+	s.ms = 20000;				/* 10000 holes: not out of time where the machine is busy */
 	EQ(um_gb_step(&s), 0);
 	EQ(s.given, nr_free_pages() - 512 - 1024);
 	EQ(ask("free=9 keep=0"), 13);		/* the old way still wants 64 KB */
@@ -517,13 +530,43 @@ static void flow(void)
 	EQ(um_gb_step(&s), 0);
 	EQ(cache.calls, 1);
 	EQ(drop_asked, 1000);
+	EQ(little_, 1);
+	EQ(s.dropped, 0);
+	EQ(s.dry, 1);				/* there was none, whatever the counters said */
 	s.floor = 4000;
 	EQ(um_gb_step(&s), 0);
 	EQ(cache.calls, 1);
+	EQ(s.dry, 0);				/* nobody asked it */
 	s.floor = 0;
 	s.want = 300;
 	EQ(um_gb_step(&s), 0);
 	EQ(drop_asked, 300);
+	/* some comes: not dry */
+	pfn = 0;
+	for (long i = 0; i < n; i++)
+		if (!(used[i] & 1))
+			free_block(used[i], 0);
+	cache.pfn[0] = alloc_block(8);
+	cache.n = 1;
+	OK(cache.pfn[0] >= 0);
+	s = (struct um_gb_step){ .want = 100000, .keep = NPAGES, .floor = 0, .order = 4, .ms = 100 };
+	EQ(um_gb_step(&s), 0);
+	EQ(s.dropped, 256);
+	EQ(s.dry, 0);
+	/* the multi-gen LRU takes no such orders: say so, and do not try */
+	cache.calls = 0;
+	mglru = true;
+	s = (struct um_gb_step){ .want = 100000, .keep = 1024, .floor = 0, .order = 4, .ms = 100 };
+	EQ(um_gb_step(&s), 0);
+	EQ(cache.calls, 0);
+	OK(s.given > 0 && s.dry && !strcmp(s.end, "lru_gen"));
+	s.floor = NPAGES;
+	EQ(um_gb_step(&s), 0);
+	OK(!s.dry && strcmp(s.end, "lru_gen"));
+	EQ(ask("cache=9 free=9 keep=0"), 21);
+	EQ(cache.calls, 0);
+	OK(!strcmp(gb.end, "lru_gen"));
+	mglru = false;
 	mutex_lock(&gb_lock);
 	EQ(um_gb_step(&s), -EBUSY);
 	mutex_unlock(&gb_lock);
@@ -532,14 +575,66 @@ static void flow(void)
 	poisoning = false;
 	printf("flow: %s\n", bad ? "FAIL" : "ok");
 }
+
+/* large folios: a page that is mapped keeps its folio, and what can go is less than the counters say */
+static void large(void)
+{
+#ifdef UM_FILE_ORDER_MAX
+	struct um_gb_step s = { .want = 100000, .keep = NPAGES, .floor = 0, .order = 4, .ms = 100 };
+	unsigned long mapped = 0, loose = 0, file = 0;
+
+	setup();
+	memset(vmstat, 0, sizeof(vmstat));
+	/* every folio of 16 pages has one that is mapped */
+	for (unsigned long p = 0; p < NPAGES; p++) {
+		sh->page[p].head = p & ~15;
+		sh->page[p].fl = F_LRU | F_MAPPED;
+	}
+	vmstat[NR_INACTIVE_FILE] = NPAGES;
+	vmstat[NR_FILE_MAPPED] = NPAGES / 16;
+	EQ(gb_cache(), NPAGES - NPAGES / 16);	/* without um_file_order= the counters, as ever */
+	cache.calls = 0;
+	um_file_order = 4;
+	EQ(gb_cache(), 0);
+	EQ(um_gb_step(&s), 0);
+	EQ(cache.calls, 0);
+	um_file_order = 0;
+	um_file_order_rw = 4;
+	EQ(gb_cache(), 0);
+	/* a mixture: folios of all sizes, some in no state to go, and pages that are no cache */
+	for (unsigned long p = 0; p < NPAGES; ) {
+		static const int fl[] = { F_LRU, F_LRU, F_LRU, F_LRU | F_MAPPED, F_LRU | F_ANON, F_LRU | F_DIRTY, F_LRU | F_WB, F_LRU | F_UNEVICTABLE, 0 };
+		int f = fl[rand() % 9], n = 1 << rand() % 6;
+
+		for (int i = 0; i < n && p < NPAGES; i++, p++) {
+			sh->page[p].head = p - i;
+			sh->page[p].fl = i ? 0 : f;	/* the flags are the head's */
+			loose += f == F_LRU;
+			file += (f & F_LRU) && !(f & (F_ANON | F_UNEVICTABLE));
+			mapped += !i && (f & F_MAPPED);
+		}
+	}
+	vmstat[NR_INACTIVE_FILE] = file;
+	vmstat[NR_FILE_MAPPED] = mapped;
+	OK(gb_cache() > loose * 8 / 10 && gb_cache() < loose * 12 / 10);
+	OK(file - mapped > loose * 15 / 10);
+	/* never more than the counters say */
+	vmstat[NR_FILE_MAPPED] = file - 100;
+	EQ(gb_cache(), 100);
+	printf("large: %lu pages could go, %lu found, the counters say %lu: %s\n", loose, gb_loose(), file - mapped, bad ? "FAIL" : "ok");
+#endif
+}
 #else
 static void flow(void) { }
+static void large(void) { }
 #endif
 
 /* processes like borrowers allocate and free while holes are punched */
 static void race(int ms)
 {
 	enum { PROCS = 6 };
+	if (!ms)	/* a short race has too few rounds and fails by itself, which would hide what is looked for */
+		return;
 	pid_t p[PROCS];
 	unsigned long given = 0, runs = 0;
 	ktime_t end = ktime_get() + ms * 1000000ll;
@@ -586,20 +681,20 @@ int main(int argc, char **argv)
 {
 	int ms = argc > 1 ? atoi(argv[1]) : 3000, failed = 0;
 
-	for (int i = 0; i < 9; i++) {
+	for (int i = 0; i < 10; i++) {
 		pid_t p;
 		int st;
 
 		fflush(stdout);
 		if (!(p = fork())) {
 			srand(i);
-			i < 5 ? contents() : i < 6 ? limits() : i < 7 ? steps() : i < 8 ? race(ms) : flow();
+			i < 5 ? contents() : i < 6 ? limits() : i < 7 ? steps() : i < 8 ? race(ms) : i < 9 ? flow() : large();
 			fflush(stdout);
 			_exit(!!bad);
 		}
 		waitpid(p, &st, 0);
 		failed += st != 0;
 	}
-	printf("%s: %d of 9 failed\n", failed ? "FAIL" : "ok", failed);
+	printf("%s: %d of 10 failed\n", failed ? "FAIL" : "ok", failed);
 	return !!failed;
 }

@@ -4,6 +4,8 @@ K, O = sys.argv[1:3]; M = sys.argv[3] if len(sys.argv) > 3 else ''
 F = {n: open(K + '/arch/um/' + p).read() for n, p in dict(prof='kernel/cohost_prof.c', maps='kernel/maps_count.c',
      mem='os-Linux/mem.c', h='include/asm/cohost.h', tl='include/asm/tlbflush.h', flt='include/asm/um_fault.h').items()}
 MUT = {
+ 'hist_edge':      ('prof', 'ns >= us[i] * (u64) NSEC_PER_USEC', 'ns > us[i] * (u64) NSEC_PER_USEC', 'sched'),
+ 'sched_rt':       ('prof', 'n[2][i] += b[cpu].run_hist[1][i]', 'n[2][i] += b[cpu].run_hist[0][i]', 'sched'),
  'room_one_buf':   ('prof', 'struct prof_room *r = prof_room[READ_ONCE(prof_live)];', 'struct prof_room *r = prof_room[0];', 'rooms'),
  'room_two_slots': ('prof', 'old = cmpxchg(&r->tgid, 0, tgid);', 'old = r->tgid; sched_yield(); r->tgid = old ?: tgid;', 'rooms'),
  'room_off':       ('prof', '	if (!READ_ONCE(cohost_prof_on) || !tgid)\n', '	if (!tgid)\n', 'rooms'),
@@ -13,12 +15,16 @@ MUT = {
  'mem2_stacks':    ('prof', 'stacks = kstack + held;', 'stacks = kstack;', 'lines'),
  'mem2_pcp':       ('prof', 'cpu)->count), 0);', 'cpu)->count), 0) * 0;', 'lines'),
  'mem2_minus':     ('prof', 'totalram_pages() - min(known, totalram_pages())', 'totalram_pages() - known', 'lines'),
+ 'mem2_swapcache': ('prof', '	known -= global_node_page_state(NR_SWAPCACHE);', '	;', 'lines'),
  'mem2_zs':        ('prof', 'pcpu_nr_pages() + zs;', 'pcpu_nr_pages();', 'lines'),
  'maps_twice':     ('maps', '	WRITE_ONCE(mm->context.maps_counted, 1);\n', '', 'maps'),
  'maps_no_end':    ('maps', '	if (atomic_dec_return(&maps_left) < 0)\n', '	if (0)\n', 'maps'),
  'maps_lock_left': ('maps', '	if (got)\n		mmap_read_unlock(c->mm);\n', '', 'maps'),
  'maps_busy_left': ('maps', '	clear_bit_unlock(0, &maps_busy);\n', '	;\n', 'maps'),
  'maps_name':      ('maps', 'strstarts(an->name, "dalvik-")', 'strstarts(an->name, "dalvik")', 'maps'),
+ 'maps_no_copies':  ('maps', '		c->cow_n++;\n', '', 'maps'),
+ 'maps_shm_copies': ('maps', '	if (vma_is_shmem(vma)) {', '	if (0) {', 'maps'),
+ 'maps_no_page':    ('maps', '		if (pte_present(val) && pfn_valid(pte_pfn(val)))\n', '', 'maps'),
  'maps_batch':     ('mem', '	if (m)\n		fn(arg, at, m);\n', '', 'maps'),
  'maps_carry':     ('mem', '				at[m][0] = at[m][1] = k = 0;\n', '				k = 0;\n', 'maps'),
 }
@@ -38,6 +44,8 @@ W('hdr.inc', cut('h', 'enum um_prof_counter {', 'struct um_prof_cnt {'), cut('tl
   cut('flt', 'enum um_fault_kind {', '/* in thread_struct'))
 W('prof.inc', cut('prof', '#define PROF_ROOMS', '/*\n * ---- the report'), cut('prof', '#define PROF_LINES', '/* one of the samples'),
   cut('prof', 'static void prof_begin(', 'static int prof_rank_key('), cut('prof', 'enum {\n	PROF_FLT', 'static void prof_cnt_read(long *v)'),
-  cut('prof', 'static unsigned long prof_ms(', '/*\n * The interval in buffer buf'))
+  cut('prof', 'static unsigned long prof_ms(', '/*\n * cohost_pin, also -1:'),
+  cut('prof', '/* less than so many us', '/* one CPU, one interval'), cut('prof', 'static int prof_hist(', '/* The new holder'),
+  '''struct prof_cpu { u32 hand_hist[PROF_HIST], run_hist[2][PROF_HIST]; u64 run_ns[2]; };''', cut('prof', '/* how many hand-overs', '/*\n * The interval in buffer buf'))
 W('maps.inc', cut('mem', 'int os_each_mapping(', 'void __init check_tmpexec'), bare(F['maps']))
 if not M: W('muts', *('%s %s' % (m, MUT[m][3]) for m in MUT)); open(O + '/muts', 'a').write('\n')

@@ -30,17 +30,25 @@ static void die(const char *fmt, ...)
 struct page { int reserved; };
 static struct page pg[NBIG * 512];
 static char *_end;
-static unsigned long uml_physmem, high_physmem;
+/* RAM ends at ram_end. Behind it are sparse frames, up to high_physmem: um_frames=1 */
+static unsigned long uml_physmem, high_physmem, ram_end;
+static unsigned long long physmem_size;
 static int shared_image = 1, err_at = -1, err_no, err_times, sleeps, calls;
 static unsigned long long clk, slow_ns;
 static unsigned long cut_at[2];		/* 假的宿主：映射在这里断开 */
 static bool real_host;
 int os_collapse(unsigned long addr, unsigned long len);
 int os_mapping_of(unsigned long addr, unsigned long *from, unsigned long *to);
-static unsigned char did[NBIG];
+static unsigned char did[NBIG]; static int all_err[NBIG], asked[NBIG];
 #define PHYS_PFN(a) ((a) >> PAGE_SHIFT)
 #define __pa(a) ((unsigned long) (a) - uml_physmem)
-#define pfn_to_page(n) (&pg[n])
+#define pfn_to_page(n) (&pg[ram_page(n)])
+static unsigned long ram_page(unsigned long n)
+{
+	if (n >= physmem_size >> PAGE_SHIFT)
+		die("the struct page of a frame is looked at: %#lx", n);
+	return n;
+}
 #define PageReserved(p) ((p)->reserved)
 #define cond_resched() do { } while (0)
 #define schedule_timeout_uninterruptible(n) (sleeps++)
@@ -53,8 +61,11 @@ static int fake_collapse(unsigned long a, unsigned long len)
 	if (real_host)
 		return os_collapse(a, len);
 	calls++;
+	asked[k]++;
+	if (all_err[k])
+		return clk += 1000000, all_err[k];
 	clk += slow_ns ? slow_ns : 1000000;
-	if (a % SZ_2M || len % SZ_2M || n != 1 || a + len > high_physmem)
+	if (a % SZ_2M || len % SZ_2M || n != 1 || a + len > ram_end)
 		die("collapse of %#lx+%#lx", a, len);
 	for (i = k; i < k + n; i++)
 		if ((int) i == err_at && err_times) {
@@ -70,7 +81,7 @@ static int fake_mapping_of(unsigned long a, unsigned long *from, unsigned long *
 	if (real_host)
 		return os_mapping_of(a, from, to);
 	*from = uml_physmem;
-	*to = high_physmem;
+	*to = ram_end;
 	for (int i = 0; i < 2; i++) {
 		if (cut_at[i] && cut_at[i] <= a)
 			*from = max(*from, cut_at[i]);
@@ -95,7 +106,7 @@ static void expect(int err, const char *what)
 		if (!want)
 			for (want = true, j = 0; j < 512; j++)
 				want = want && pg[i * 512 + j].reserved;
-		want = want && uml_physmem + (i + 1) * SZ_2M <= high_physmem;
+		want = want && uml_physmem + (i + 1) * SZ_2M <= ram_end;
 		for (j = 0; j < 2; j++)		/* 断在中间的不要，断在边上的照样要 */
 			if (cut_at[j] > uml_physmem + i * SZ_2M && cut_at[j] < uml_physmem + (i + 1) * SZ_2M)
 				want = false;
@@ -117,13 +128,87 @@ static void again(int at, int no, int times)
 	slow_ns = 0;
 	huge_work_fn(NULL);
 }
+/* um_host_huge=2：几轮，每轮之间宿主不一样了 */
+static void run_round(void)
+{
+	if (!dw_next)
+		die("no more rounds");
+	jiffies += dw_in;
+	dw_next = NULL;
+	calls = 0;
+	huge_rounds_fn(&huge_rounds.work);
+}
+static void rounds(void)
+{
+	static const int when[] = { 0, 60, 180, 600 };
+	int i, n;
+
+	/* 一整轮只有第 4 块不行：跳过它，别的照做；第二轮只再问它一次 */
+	err_at = 4; err_no = -ENOMEM; err_times = 1;
+	memset(did, 0, sizeof(did)); memset(&huge, 0, sizeof(huge)); jiffies = INITIAL_JIFFIES + 2 * HZ;
+	um_host_huge = 2; dw_next = &huge_rounds; dw_in = 0;
+	run_round();
+	if (huge.done != 17 || huge.want != 18 || calls != 18 || !dw_next || jiffies + dw_in != INITIAL_JIFFIES + 60 * HZ)
+		die("rounds: the first: %lu of %lu, %d calls", huge.done, huge.want, calls);
+	run_round();
+	if (huge.done != 18 || calls != 1 || dw_next || huge.state != 2 || huge.got[0] != 17 || huge.got[1] != 1)
+		die("rounds: the second: %lu, %d calls", huge.done, calls);
+	expect(0, "rounds");
+	/* 总也不行：四轮就完，每轮连着 16 次就停；总共 18 块，下一轮从停下的地方接着 */
+	for (i = 0; i < NBIG; i++) all_err[i] = -ENOMEM;
+	memset(asked, 0, sizeof(asked));
+	memset(did, 0, sizeof(did)); memset(&huge, 0, sizeof(huge)); jiffies = INITIAL_JIFFIES + 2 * HZ; err_at = -1;
+	dw_next = &huge_rounds; dw_in = 0;
+	for (n = 0; dw_next; n++) {
+		run_round();
+		if (n && jiffies != INITIAL_JIFFIES + when[n] * HZ)
+			die("rounds: %d at %lu", n, jiffies - INITIAL_JIFFIES);
+		if (calls != HUGE_ROW || huge.done || huge.want != 18)
+			die("rounds: %d calls in a round that is refused all, %lu of %lu", calls, huge.done, huge.want);
+	}
+	if (n != 4 || asked[32] < 3 || asked[0] > 4)
+		die("rounds: %d of them; the last piece was asked for %d times", n, asked[32]);
+	/* 宿主根本不会：一轮一问就算 */
+	for (i = 0; i < NBIG; i++) all_err[i] = -EINVAL;
+	memset(&huge, 0, sizeof(huge)); dw_next = &huge_rounds; dw_in = 0;
+	run_round();
+	if (calls != 1 || dw_next)
+		die("rounds: a host that cannot is asked %d times", calls);
+	/* 太慢：这一轮到此为止，下一轮从后面接着 */
+	memset(all_err, 0, sizeof(all_err)); memset(did, 0, sizeof(did)); memset(&huge, 0, sizeof(huge));
+	slow_ns = 60000000; dw_next = &huge_rounds; dw_in = 0;
+	run_round();
+	if (calls != 1 || huge.done != 1 || !dw_next || !dw_in)
+		die("rounds: a slow host is asked %d times", calls);
+	slow_ns = 0;
+	run_round();
+	if (huge.done != 18 || dw_next)
+		die("rounds: after the slow one %lu", huge.done);
+	expect(0, "rounds, slow");
+	/* 关掉以后不再有下一轮 */
+	for (i = 0; i < NBIG; i++) all_err[i] = -ENOMEM;
+	memset(&huge, 0, sizeof(huge)); dw_next = &huge_rounds; dw_in = 0; um_host_huge = 0;
+	run_round();
+	if (dw_next)
+		die("rounds: goes on though it is off");
+	memset(all_err, 0, sizeof(all_err));
+	/* 开机早的时候只有 2 才开始 */
+	calls = 0; um_host_huge = 1; huge_init_early();
+	if (calls)
+		die("1 starts early");
+	memset(&huge, 0, sizeof(huge)); memset(did, 0, sizeof(did));
+	um_host_huge = 0;
+	printf("ok: rounds\n");
+}
 static void pick(void)
 {
 	unsigned long i;
 	struct seq_file out = { stdout };
 
 	uml_physmem = 0x5000000000UL;
-	high_physmem = uml_physmem + sizeof(pg) / sizeof(pg[0]) * PAGE_SIZE - PAGE_SIZE;	/* 最后一块不全 */
+	physmem_size = sizeof(pg) / sizeof(pg[0]) * PAGE_SIZE - PAGE_SIZE;	/* 最后一块不全 */
+	ram_end = uml_physmem + physmem_size;
+	high_physmem = ram_end + (32UL << 30);
 	_end = (char *) uml_physmem + 5 * SZ_2M + 12345;
 	for (i = 0; i < 6 * 512 + 100; i++)	/* 映像和紧跟着的：第 7 块只有一部分 */
 		pg[i].reserved = i % 7 != 3 || i >= 5 * 512;	/* 映像里不看这个 */
@@ -167,6 +252,8 @@ static void pick(void)
 	huge_work_fn(NULL);
 	if (calls != 1 || huge.err != -ETIME)
 		die("slow: %d calls, %d", calls, huge.err);
+	slow_ns = 0;
+	rounds();
 	/* 开关：关着不做，开了做一次，再开不做 */
 	slow_ns = 0; calls = 0;
 	huge_init();
@@ -244,7 +331,8 @@ static void image(const struct layout *v)
 		if (mprotect(p + r[k].from, r[k].to - r[k].from, r[k].prot))
 			die("test: mprotect");
 	uml_physmem = (unsigned long) p;
-	high_physmem = uml_physmem + len;
+	physmem_size = len;
+	high_physmem = ram_end = uml_physmem + len;
 	_end = p + v->end;
 	memset(&huge, 0, sizeof(huge));
 	for (i = 9 * 512; i < 16 * 512; i++)
@@ -266,8 +354,8 @@ static void image(const struct layout *v)
 		die("%lu of %lu pieces, %lu refused, %lu not whole", huge.done, huge.want, huge.failed, huge.split);
 	for (i = 0; i < len; i += PAGE_SIZE)
 		(void) *(volatile char *) (p + i);
-	if (pmd_kb(uml_physmem, high_physmem) != huge.done * 2048)
-		die("%lu pieces done, but %lu KB in 2 MB pages", huge.done, pmd_kb(uml_physmem, high_physmem));
+	if (pmd_kb(uml_physmem, ram_end) != huge.done * 2048)
+		die("%lu pieces done, but %lu KB in 2 MB pages", huge.done, pmd_kb(uml_physmem, ram_end));
 	for (i = 0; i < len / 8; i++)
 		if (((unsigned long *) p)[i] != i * 0x9e3779b97f4a7c15UL)
 			die("changed at %#lx", i * 8);
