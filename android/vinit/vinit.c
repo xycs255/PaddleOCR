@@ -25,7 +25,8 @@
 // 内核能力：vm.kcheck=only 时只跑 /kcheck 就关机，见 kernel_check()。
 // 厂商整套系统：App 在 initramfs 里放了 /rom/plan 时照它挂 /my_product 这些分区，见 rom.h。
 // 补空的 BPF 表：安卓 15 起，bpfloader 后面接着跑 /bpf/bpfmaps，见 bpf_maps_rc()。
-// 屏幕刷新率（docs/refresh-rate.md）：vm.fps.modes=1 时给 vendor 的 hwc3 换上改了六条指令的副本；GPU 直通时也要改它（等栅栏），见 hwc_patch()。
+// 屏幕刷新率（docs/refresh-rate.md）：vm.fps.modes=1 时给 vendor 的 hwc3 换上改了六条指令的副本；vm.vsync=1 时再改六条，让它跟着
+// 手机的 vsync；GPU 直通时也要改它（等栅栏）。见 hwc_patch()。
 //
 // 编译：静态链接（它运行在虚拟机里，用什么 C 库都行）。
 // 出错时打印原因并停住，不让内核 panic 刷掉日志。
@@ -44,6 +45,7 @@
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
@@ -1341,7 +1343,7 @@ static void bpf_maps_rc(void) {
 
 // 我们的 fstab：只有 /data（不加密）；system 等已经由 vinit 挂好。
 // formattable：userdata 是全零的空文件时（手机上 App 没法 mkfs），由安卓自己的 fs_mgr 调 /system/bin/mke2fs 格式化
-// ---- 改 vendor 的 hwc3：屏幕刷新率（docs/refresh-rate.md）、GPU 直通的栅栏（docs/gpu-turnip.md） ----
+// ---- 改 vendor 的 hwc3：屏幕刷新率、跟着手机的 vsync（docs/refresh-rate.md）、GPU 直通的栅栏（docs/gpu-turnip.md） ----
 // 刷新率（HWC_FPS）：vendor 的 hwc3 会问渲染器有几种显示模式，却只拿尺寸和 dpi，周期一律按 ro.boot.qemu.vsync 算，所以虚拟机里只有一种刷新率。
 // 改六条指令，让每种模式用渲染器给的帧率。只在 App 传了 vm.fps.modes=1 时做（它确定渲染器答得出帧率才传：旧渲染器答 -1，算出来是 1 Hz）。
 //
@@ -1351,14 +1353,19 @@ static void bpf_maps_rc(void) {
 // 不再还栅栏；送显以后问渲染器一句 rcGetFBParam 代替单纯的 flush：渲染器按顺序做，送显要等画完、读完才返回，收到回话就是读完了。
 // 应用图层那条路（rcComposeAsync 后面跟着要回话的 rcCreateSyncKHR）本来就这么等，不用改。
 //
+// 跟着手机的 vsync（HWC_VSYNC）：hwc3 的 vsync 线程自己按「上一次 + 周期的整数倍」算下一次，和手机屏幕没有关系，两边慢慢错开，
+// 隔一阵就有一帧显示两次或者白等一帧。改六条指令，把这笔账交给内核算：prctl(0x7647, 上一次, 周期)。内核手里有手机的 vsync 时刻
+// （App 每秒送一次，goldfish pipe 的 GFPIPE_VSYNC）就落到手机的格子上，没有、或者 5 秒没更新，算出来和原来一样。
+// 只在 App 传了 vm.vsync=1、而且这里先问过内核、它答得出来时才改：老内核对这个 prctl 回 -EINVAL，hwc3 会拿它当时刻，不停地空转。
+//
 // 模拟器镜像的 vendor 换了就不是这个文件，按整个文件的 SHA-256 认，认不出就不动。
 // 改过的副本不能放 /debug_ramdisk：那里是 noexec，第二阶段 init 还要把它卸掉，底下不能留挂载点。另挂一个 tmpfs，绑定好以后就摘掉。
 // 不加 nosuid：init 启动服务时要换 SELinux 域，nosuid 的挂载点上可能不让换。
 // 标签：策略还没加载，这时写进 tmpfs 的标签不算数，加载后它是 tmpfs，init 会以「没有域转换」拒绝启动服务。
 // 所以 rc 里写明 seclabel（原本就是从文件标签推出这个域），再在 early-init 把文件的标签恢复成原来的。
 //
-// 结果各一行，App 照着认：fps patch ok / fps patch skipped (原因)，hwc3 fence patch ok / hwc3 fence patch skipped (原因)。
-// 哪一步不行都照常开机：刷新率固定；直通的画面可能闪、缺块。
+// 结果各一行，App 照着认：fps patch ok / fps patch skipped (原因)，hwc3 fence patch 和 vsync patch 也是这两种。
+// 哪一步不行都照常开机：刷新率固定；直通的画面可能闪、缺块；vsync 还是它自己的定时器。
 #define HWC_BIN "/vendor/bin/hw/android.hardware.graphics.composer3-service.ranchu"
 #define HWC_RC "/vendor/etc/init/hwc3.rc"
 #define HWC_SIZE 348296
@@ -1383,6 +1390,15 @@ static const struct hwc_fix HWC_FPS[] = {
     {0x412b4, 0xb4000080, 0xaa1503e0},  // mov  x0, x21
     {0x412b8, 0xf9400008, 0x52800021},  // mov  w1, #1          FB_WIDTH，问什么都行
     {0x412bc, 0xf9402d08, 0xd503201f},  // nop                  下一条 blr x8 不变
+}, HWC_VSYNC[] = {
+    // VsyncThread::threadLoop：x19 是对象，[x19, #0x68] 上一次的时刻，x21 周期，算完放 x22。原来：
+    // x22 = 上一次 + ((现在 - 上一次) / 周期 + 1) * 周期。后面睡到 x22，再把它记成「上一次」，都不变
+    {0x4356c, 0x94001865, 0x528ec8e0},  // mov  w0, #0x7647     原来是 bl 取现在的时刻，内核自己知道
+    {0x43570, 0xf9403668, 0xf9403661},  // ldr  x1, [x19, #0x68]
+    {0x43574, 0xcb080009, 0xaa1503e2},  // mov  x2, x21
+    {0x43578, 0x9ad50d29, 0x528014e8},  // mov  w8, #167        __NR_prctl
+    {0x4357c, 0x9b0956a9, 0xd4000001},  // svc  #0
+    {0x43580, 0x8b080136, 0xaa0003f6},  // mov  x22, x0
 };
 
 static void sha256(const unsigned char *p, size_t n, unsigned char out[32]) {
@@ -1432,16 +1448,31 @@ static int write_file(const char *path, const void *data, size_t n) {
     return close(fd) < 0 || at < n ? -1 : 0;
 }
 
+enum { HWC_WANT_FPS = 1, HWC_WANT_FENCE = 2, HWC_WANT_VSYNC = 4 };
+static const char *const HWC_NAME[] = {"fps", "hwc3 fence", "vsync"};
+
 // 说一声没打上；要了哪几样就说哪几样
-static int hwc_skip(int fps, int gpu, const char *fmt, ...) {
+static int hwc_skip(int want, const char *fmt, ...) {
     char why[120];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(why, sizeof why, fmt, ap);
     va_end(ap);
-    if (fps) say("fps patch skipped (%s)", why);
-    if (gpu) say("hwc3 fence patch skipped (%s)", why);
+    for (int k = 0; k < 3; k++)
+        if (want >> k & 1) say("%s patch skipped (%s)", HWC_NAME[k], why);
     return 0;
+}
+
+// 内核会不会算「下一次 vsync」（PR_GFVSYNC_NEXT）。不走 prctl()：它的返回值只有 32 位
+#ifndef HWC_ASK_KERNEL
+#define HWC_ASK_KERNEL(last, period) syscall(SYS_prctl, 0x7647, (unsigned long)(last), (unsigned long)(period), 0UL, 0UL)
+#endif
+static int kernel_knows_vsync(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const long long now = ts.tv_sec * 1000000000ll + ts.tv_nsec, period = 16666667;
+    const long long next = HWC_ASK_KERNEL(now, period);
+    return next > now && next < now + 1000000000ll;
 }
 
 // gpu = 这次是 GPU 直通。1 = 打上了，0 = 没打（原来的文件还在用）
@@ -1452,35 +1483,41 @@ static int hwc_patch(int gpu) {
     static unsigned char bin[HWC_SIZE + 2];  // slurp 要多两个字节：结尾的 0，和用来看出「文件更大」的一个
     static char rc[4096], rc2[sizeof rc + 512];
     char v[8] = "";
-    int fps = cmdline_get("vm.fps.modes", v, sizeof v) && !strcmp(v, "1");
-    if (!fps && !gpu) return 0;
+    int want = gpu ? HWC_WANT_FENCE : 0;
+    if (cmdline_get("vm.fps.modes", v, sizeof v) && !strcmp(v, "1")) want |= HWC_WANT_FPS;
+    if (cmdline_get("vm.vsync", v, sizeof v) && !strcmp(v, "1")) {
+        if (kernel_knows_vsync()) want |= HWC_WANT_VSYNC;
+        else hwc_skip(HWC_WANT_VSYNC, "kernel");
+    }
+    if (!want) return 0;
 
     const char *why = "write";
     struct stat st;
     unsigned char sum[32];
     ssize_t n = stat(BIN, &st) == 0 && S_ISREG(st.st_mode) ? slurp(BIN, (char *)bin, sizeof bin) : -1;
-    if (n == -1) return hwc_skip(fps, gpu, "nohwc");
+    if (n == -1) return hwc_skip(want, "nohwc");
     if (n == HWC_SIZE) sha256(bin, n, sum);
-    if (n != HWC_SIZE || memcmp(sum, HWC_SHA, sizeof sum)) return hwc_skip(fps, gpu, "unknown hwc3, %lld bytes", (long long)st.st_size);
+    if (n != HWC_SIZE || memcmp(sum, HWC_SHA, sizeof sum)) return hwc_skip(want, "unknown hwc3, %lld bytes", (long long)st.st_size);
     const struct { const struct hwc_fix *fix; size_t n; } SETS[] = {
-        {HWC_FPS, fps ? sizeof HWC_FPS / sizeof HWC_FPS[0] : 0}, {HWC_FENCE, gpu ? sizeof HWC_FENCE / sizeof HWC_FENCE[0] : 0}};
-    for (size_t k = 0; k < 2; k++)
-        for (const struct hwc_fix *f = SETS[k].fix; f < SETS[k].fix + SETS[k].n; f++) {
+        {HWC_FPS, sizeof HWC_FPS / sizeof HWC_FPS[0]}, {HWC_FENCE, sizeof HWC_FENCE / sizeof HWC_FENCE[0]},
+        {HWC_VSYNC, sizeof HWC_VSYNC / sizeof HWC_VSYNC[0]}};
+    for (size_t k = 0; k < 3; k++)
+        for (const struct hwc_fix *f = SETS[k].fix; (want >> k & 1) && f < SETS[k].fix + SETS[k].n; f++) {
             uint32_t w;
             memcpy(&w, bin + f->off, 4);  // 两边都是小端
-            if (w != f->from) return hwc_skip(fps, gpu, "word %#x", f->off);  // 走不到：SHA-256 对上了
+            if (w != f->from) return hwc_skip(want, "word %#x", f->off);  // 走不到：SHA-256 对上了
             memcpy(bin + f->off, &f->to, 4);
         }
 
     char *at = NULL;
     if (slurp(RC, rc, sizeof rc) > 0 && (at = strstr(rc, SERVICE)) && (at != rc && at[-1] != '\n')) at = NULL;
-    if (!at || strstr(rc, "seclabel")) return hwc_skip(fps, gpu, "hwc3.rc");
+    if (!at || strstr(rc, "seclabel")) return hwc_skip(want, "hwc3.rc");
     at += sizeof SERVICE - 1;
     int len = snprintf(rc2, sizeof rc2, "%.*s    seclabel u:r:hal_graphics_composer_default:s0\n%s\n\non early-init\n    restorecon " HWC_BIN "\n",
                        (int)(at - rc), rc, at);
 
     mkdir(DIR, 0755);
-    if (mount("tmpfs", DIR, "tmpfs", MS_NODEV, "mode=0755,size=1m") < 0) return hwc_skip(fps, gpu, "tmpfs errno %d", errno);
+    if (mount("tmpfs", DIR, "tmpfs", MS_NODEV, "mode=0755,size=1m") < 0) return hwc_skip(want, "tmpfs errno %d", errno);
     int ok = 0;
     if (write_file(COPY, bin, HWC_SIZE) == 0 && chown(COPY, st.st_uid, st.st_gid) == 0 && chmod(COPY, st.st_mode & 07777) == 0 &&
         write_file(RC_COPY, rc2, len) == 0 && chmod(RC_COPY, 0644) == 0) {
@@ -1494,9 +1531,9 @@ static int hwc_patch(int gpu) {
     int e = errno;
     umount2(DIR, MNT_DETACH);
     rmdir(DIR);
-    if (!ok) return hwc_skip(fps, gpu, "%s errno %d", why, e);
-    if (fps) say("fps patch ok");
-    if (gpu) say("hwc3 fence patch ok");
+    if (!ok) return hwc_skip(want, "%s errno %d", why, e);
+    for (int k = 0; k < 3; k++)
+        if (want >> k & 1) say("%s patch ok", HWC_NAME[k]);
     return 1;
 }
 
