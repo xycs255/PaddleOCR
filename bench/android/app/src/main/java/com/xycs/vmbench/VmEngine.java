@@ -181,6 +181,8 @@ public final class VmEngine {
   public final GsiDownloads gsi;
   /** 「ROM 检查」：只读一个文件，和虚拟机、后台活都不冲突，只和测速错开 */
   public final RomScan rom;
+  /** 开发者选项的「性能探针」 */
+  public final KPerfRun kperf = new KPerfRun(this);
   public final RomImport romImport;
   // 复制 / 修补等后台活：同时只有一件（runJob）。jobAll > 0 时有进度；jobCancel 由做事的代码在循环里看
   public volatile String job;
@@ -929,6 +931,8 @@ public final class VmEngine {
   /** 这次开机的加速（没开是 null）和图形方式后面的说明，崩溃记录里用 */
   private volatile String bootAccel, bootGpuNote;
   private final Object digestLock = new Object();
+  /** 性能探针在摘要里最多占多少字：结论约一千字，其余是原始数字；放不下的在它自己那一页复制 */
+  private static final int KPERF_BUDGET = 6000;
   /** 开机后存的那份摘要和它属于哪个虚拟机进程（digestLock 保护）：晚一点那次要换掉早的那份 */
   private File lastDigest;
   private Process lastDigestOwner;
@@ -970,6 +974,7 @@ public final class VmEngine {
     if (kr != null && !kr.running) co += kr.section();
     DiskCheck.Report dr = c != null ? diskCheckReport(c) : null;
     if (dr != null && !dr.running) co += dr.section();
+    if (!kperf.busy) co += kperf.section(KPERF_BUDGET);
     String gs = gpuPassSection(c, LogDigest.MAX_CHARS - 9000 - cs.length() - co.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0));
     if (gs != null) co = gs + co;
     if (mine && c.id.equals(refreshVm)) co = RefreshRate.digest(refresh.view(vm != null)) + co;
@@ -1730,7 +1735,7 @@ public final class VmEngine {
 
   /** 正在测速、测画面，或者做别的怕打扰的测试 */
   boolean measuring() {
-    return perfBusy || benchBusy || m1Busy || gpuBusy || smoothBusy || checkBusy || cohostBusy || diskCheckBusy || gpuCheckBusy || perfPlanActive();
+    return perfBusy || benchBusy || m1Busy || gpuBusy || smoothBusy || checkBusy || cohostBusy || diskCheckBusy || gpuCheckBusy || kperf.busy || perfPlanActive();
   }
 
   /** 后台活报进度；用户点了取消就抛 {@link GuestShell.Cancelled} */
@@ -2210,7 +2215,7 @@ public final class VmEngine {
     }
   }
 
-  private static int pidOf(Process p) {
+  static int pidOf(Process p) {
     java.util.regex.Matcher m = java.util.regex.Pattern.compile("pid=(\\d+)").matcher(p.toString());
     return m.find() ? Integer.parseInt(m.group(1)) : 0;
   }
@@ -2771,7 +2776,7 @@ public final class VmEngine {
   }
 
   /** 起内核进程。宿主调度优先级：子进程都继承 fork 它的线程的 nice 值，所以只在 start() 前后临时把当前线程调高 */
-  private Process startNice(ProcessBuilder pb) throws IOException {
+  Process startNice(ProcessBuilder pb) throws IOException {
     int tid = android.os.Process.myTid();
     int oldPrio = android.os.Process.getThreadPriority(tid);
     try {
@@ -4164,7 +4169,7 @@ public final class VmEngine {
     return testOld(r.app, r.time);
   }
 
-  private boolean testOld(String app, long time) {
+  boolean testOld(String app, long time) {
     try {
       android.content.pm.PackageInfo p = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
       return !app.equals(p.versionName) || time < p.lastUpdateTime;
@@ -4604,7 +4609,7 @@ public final class VmEngine {
     return cmd;
   }
 
-  private void killCheck(Process p, boolean hard) {
+  void killCheck(Process p, boolean hard) {
     if (!hard) p.destroy();
     else if (Build.VERSION.SDK_INT >= 26) p.destroyForcibly();
     else if (pidOf(p) > 0) android.os.Process.killProcess(pidOf(p));

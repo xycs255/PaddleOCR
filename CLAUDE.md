@@ -58,6 +58,7 @@
 - v142、v143 的内核补丁各有主机上的测试：`bench/uml/tests/` 下的 `bpftrace`、`quota2`、`dmaheap`、`battery`、`veritysig`、`ion`、`giveback`，用法在脚本头部。
 - 远程实验室离线全套：`bash bench/android/lab/check-lab.sh`。`vmlab.py --selftest` 应该是 331 项通过、0 项失败。
 - 纯 Java 测试在 `bench/android/tools/*Test.java`，用 javac 单独编译运行，写法见各文件头部。原生代码：`bash bench/native/check-gpuprobe.sh`。
+- 「性能探针」（开发者选项，性能计划的 E2–E9，没在真机跑过）：`bench/native/kperf.c` 量，`KPerf.java` 读结果和对照门槛，`KPerfRun.java` 起程序和存结果，`KPerfHint.java` 是只能在 App 进程里做的性能提示。改 `kperf-probe:` 开头的行时 `KPerf.java` 和 `KPerfTest` 要一起改；改 C 后跑 `bash bench/native/check-kperf.sh`（半分钟，不开虚拟机，电脑上的数只说明程序对不对）。
 - 真机测试有两条路：用户自己装 APK，把"诊断摘要"贴回来；或者在备用机上用远程实验室。首测清单在 `android/docs/remote-lab.md` 第 10 节。
 
 ## 已知问题和待办（截至 2026-12-24）

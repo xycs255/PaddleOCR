@@ -60,6 +60,8 @@ sealed interface Route {
   data object Storage : Route
   data object Developer : Route
   data object Bench : Route
+  /** 开发者选项 → 性能探针 */
+  data object KPerf : Route
   data object Help : Route
   /** 设置 → 更多：声音、音量键、语言、电量 */
   data object MoreSettings : Route

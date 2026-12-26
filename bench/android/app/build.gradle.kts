@@ -75,6 +75,18 @@ val buildGputrace =
     commandLine(ndkClang(29), "-O2", "-Wall", "-Wextra", "-shared", "-fPIC", "-fvisibility=hidden", "-s", "-o", out.path, src.path, "-llog", "-ldl")
   }
 
+// 性能探针（开发者选项）：可执行，经 ProcessBuilder 起；电脑上的检查是 bench/native/check-kperf.sh。
+// api 29：线程变量要用真的 TLS（内核里也是），再低的 clang 会换成函数调用，量出来的不对；App 里安卓 10 以下不给用
+val buildKperf =
+  tasks.register<Exec>("buildKperf") {
+    val src = rootProject.file("../native/kperf.c")
+    val out = jniOut.get().file("arm64-v8a/libkperf.so").asFile
+    inputs.files(src)
+    outputs.file(out)
+    doFirst { out.parentFile.mkdirs() }
+    commandLine(ndkClang(29), "-O2", "-Wall", "-Wextra", "-fPIE", "-pie", "-s", "-o", out.path, src.path)
+  }
+
 // G0C：lib.abi 静态分析（可执行，经 ProcessBuilder 起）
 val buildGpuabi =
   tasks.register<Exec>("buildGpuabi") {
@@ -186,4 +198,4 @@ dependencies {
   testImplementation("org.robolectric:robolectric:4.16.1")
 }
 
-tasks.named("preBuild") { dependsOn(buildVmbench, buildKgslprobe, buildGpuprobe, buildGputrace, buildGpuabi, buildGpuqti, buildVmclip) }
+tasks.named("preBuild") { dependsOn(buildVmbench, buildKgslprobe, buildGpuprobe, buildGputrace, buildGpuabi, buildGpuqti, buildKperf, buildVmclip) }

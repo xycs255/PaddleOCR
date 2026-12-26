@@ -285,7 +285,7 @@ final class SmoothProbe {
     }
   }
 
-  private static long readLong(String path) {
+  static long readLong(String path) {
     try (BufferedReader r = new BufferedReader(new FileReader(path))) {
       String s = r.readLine();
       return s == null ? -1 : Long.parseLong(s.trim());

@@ -43,6 +43,7 @@ fun RouteHost(r: Route) {
     Route.Storage -> StorageScreen()
     Route.Developer -> DeveloperScreen()
     Route.Bench -> BenchScreen()
+    Route.KPerf -> KPerfScreen()
     Route.Help -> HelpScreen()
     Route.MoreSettings -> MoreSettingsScreen()
     Route.About -> AboutScreen()
