@@ -225,6 +225,20 @@ public class GapEngineTest {
     assertNull(e.cannotStart(c));
   }
 
+  /** 正在往虚拟机里拷、装的时候点取消：说好做完就删，已经进去的也要删 */
+  @Test public void stoppingWhilePreparingCleansUp() throws Exception {
+    script(new File(bin, "chmod"), "[ -f " + bin + "/slow ] && { : > " + bin + "/waiting; for i in 1 2 3 4 5 6 7 8 9 10; do /bin/sleep 0.3; done; }\nexec /bin/chmod \"$@\"");
+    assertTrue(new File(bin, "slow").createNewFile());
+    assertTrue(e.gap.start(false));
+    until("正在拷", () -> new File(bin, "waiting").exists());
+    assertTrue(new File(guest, "vmgap").isFile());
+    e.gap.stop();
+    until("停", () -> !e.gap.busy);
+    assertEquals("cancel", e.gap.last().end);
+    until("收拾了", () -> !guest.exists());
+    assertTrue(calls(), calls().contains("pm uninstall com.xycs.vmbench.near"));
+  }
+
   @Test public void backKeyStopsAndLeavingWaits() throws Exception {
     answer = "GAP-AWAY";
     assertTrue(e.gap.start(true));

@@ -21,7 +21,7 @@ public class GapRunTest {
     final GapRun.Phone phone = new GapRun.Phone();
     final List<String> did = new ArrayList<>(), saved = new ArrayList<>(), said = new ArrayList<>();
     List<String> base;
-    int vmSteps;
+    int vmSteps, vmDrop;
 
     /** 每做一步之前 */
     void before(String what) throws IOException {}
@@ -42,6 +42,7 @@ public class GapRunTest {
       now += 1000;
       out.line("垃圾");
       for (GapScore.Line l : GapScore.LINES) if (key(s, l.key)) out.line("GAP " + l.key + (l.unit.equals("pct") ? " 0 pct 0 9000" : " " + (l.cap > 0 && l.unit.equals("MB/s") ? 1000 : 100) + " " + l.unit));
+      if (s == Gap.Step.SCROLL) out.line("GAP-DROP " + (side.equals("V") ? vmDrop : 0) + " 9000");
       tick.tick();
     }
     @Override public void onPhone(Gap.Step s, boolean all, GapRun.Out o, GuestShell.Tick t) throws IOException { step(booted ? "B" : "I", s, o, t); }
@@ -75,6 +76,17 @@ public class GapRunTest {
     GapRun r = new GapRun(f, all);
     r.run(HEAD.replace("quick", all ? "full" : "quick"), base);
     return r;
+  }
+
+  /** 帧的统计丢得多：从程序的输出一路到结果，接着用旧的手机数时也一样 */
+  @Test public void lostFrameReportsReachTheTable() throws Exception {
+    Fake f = new Fake();
+    GapRun r = go(f, true, null);
+    assertEquals(GapScore.PASS, r.report.score.result(GapScore.find("scroll_miss")).mark);
+    f.vmDrop = 300;
+    r = go(f, true, r.report.base());
+    assertEquals(GapScore.NOISY_MARK, r.report.score.result(GapScore.find("scroll_miss")).mark);
+    assertEquals("存下来再读一样", GapScore.NOISY_MARK, Gap.Report.parse(String.join("\n", r.report.lines)).score.result(GapScore.find("scroll_miss")).mark);
   }
 
   private static String order(Fake f) {

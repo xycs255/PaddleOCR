@@ -18,9 +18,17 @@ echo "== 相机画面的转换"
 "$T/cam"
 echo "== 触摸到送显的计时"
 for san in address,undefined thread; do
-  g++ -std=c++20 -g -O1 -Wall -Wextra -Werror -fsanitize=$san -I"$HERE/.." "$HERE/tap_probe_test.cpp" -lpthread -o "$T/tap"
+  g++ -std=c++20 -g -O1 -Wall -Wextra -Werror -fsanitize=$san "$HERE/tap_probe_test.cpp" -lpthread -o "$T/tap"
   "$T/tap"
 done
+for m in 's/if (t \&\& now > t) came_/if (t \&\& now > t \&\& t0_.compare_exchange_strong(t, 0)) done_.store(now - t); if (t) came_/' \
+         's/t \&\& came_.load() == t \&\&/t \&\&/' 's/now - last < quietNs/false/' 's/        last_.store(now, .*//' 's/t \&\& now > t) came_/t) came_/'; do
+  sed "$m" "$HERE/../tap_probe.h" > "$T/tap_bad.h"  # 指令一到就停、重画也算、不管静没静、不记上次、同一时刻也算
+  ! cmp -s "$T/tap_bad.h" "$HERE/../tap_probe.h" || { echo "失败 没改成：$m"; exit 1; }
+  g++ -std=c++20 -O1 -Wno-unused -DTAP_H="\"$T/tap_bad.h\"" "$HERE/tap_probe_test.cpp" -lpthread -o "$T/tap"
+  { ! "$T/tap"; } > /dev/null 2>&1 || { echo "失败 改坏了没看出来：$m"; exit 1; }
+done
+echo "  5 种改坏的都看得出来"
 g++ -std=c++20 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all "$HERE/modem_test.cpp" \
   "$HERE/../modem_at.cpp" -o "$T/modem"
 echo "== 虚拟基带的应答"

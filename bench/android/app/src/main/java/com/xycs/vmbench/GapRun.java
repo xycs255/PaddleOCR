@@ -251,7 +251,7 @@ final class GapRun {
     int n = 0;
     for (String l : got) {
       if (l.startsWith("GAP ")) n++;
-      if (l.startsWith("GAP ") || l.startsWith("GAP-INFO ") || l.startsWith("GAP-ERR ") || l.startsWith("GAP-HZ ")) put(pre + l);
+      if (l.startsWith("GAP ") || l.startsWith("GAP-INFO ") || l.startsWith("GAP-ERR ") || l.startsWith("GAP-HZ ") || l.startsWith("GAP-DROP ")) put(pre + l);
     }
     return n;
   }

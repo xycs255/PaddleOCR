@@ -27,7 +27,7 @@
 #include "renderControl_opcodes.h"
 
 using namespace gfxstream::host;
-namespace gfxstream { namespace host { bool vmgfxSetRecordWindow(void* window, int width, int height); } }
+namespace gfxstream { namespace host { bool vmgfxSetRecordWindow(void* window, int width, int height); extern void (*g_vmgfx_posted)(); } }
 
 static int gFail = 0, gPass = 0;
 #define CHECK(c)                                                                \
@@ -38,6 +38,7 @@ static int gFail = 0, gPass = 0;
 
 static int fd = -1;
 static std::string in;
+static int gInputs = 0;  // 收到几批触摸
 static void msg(uint32_t id, uint32_t type, const std::string& d) {
     uint32_t h[3] = {id, type, (uint32_t)d.size()};
     std::string b = std::string((char*)h, 12) + d;
@@ -49,6 +50,7 @@ static bool one() {
     std::string d(h[2], '\0');
     if (h[2] && recv(fd, &d[0], h[2], MSG_WAITALL) != (ssize_t)h[2]) return false;
     if (h[0] == 1 && h[1] == 2) in += d;
+    if (h[1] == 7) gInputs++;
     return true;
 }
 static std::string call(uint32_t op, const std::vector<uint32_t>& a, size_t want, const std::string& tail = "") {
@@ -157,6 +159,37 @@ static void frame(int shift) {
     call(OP_rcDestroySyncKHRAsync, {h[0], h[1]}, 0);
 }
 
+// 「和真机对比」的触摸计时：要到这一帧交给手机才停。装作交缓冲要多花 40 毫秒，这 40 毫秒必须算进去
+static void (*gPosted)();
+static std::atomic<int> gHanded{0};
+static void slowPosted() { usleep(40000), gHanded++, gPosted(); }
+static void tapProbe() {
+    const char ev[8] = {};  // 空的一帧
+    long long got = 0;
+    auto start = [&](int quiet, int wait) {
+        const int n = gInputs;
+        std::thread t([&got, &ev, quiet, wait] { got = vmgfx_input_probe(ev, 1, quiet, wait); });
+        while (gInputs == n && one()) {}
+        return t;
+    };
+    call(OP_rcGetFBParam, {1}, 4);
+    usleep(100000);
+    gPosted = g_vmgfx_posted, g_vmgfx_posted = slowPosted;
+    std::thread t = start(60, 5000);
+    usleep(20000);
+    frame(22);
+    t.join();
+    CHECK(got >= 60000000 && got < 4000000000ll);
+    CHECK(vmgfx_input_probe(ev, 1, 60000, 10) == -1);  // 刚动过
+    usleep(100000);
+    const int n = gHanded;
+    t = start(60, 600);
+    vmgfx_set_window(nullptr, 0, 0), vmgfx_set_window(id(win), winW, winH);  // 窗口重新接上会重画一次，不是触摸引起的
+    t.join();
+    CHECK(gHanded > n && got == -3);
+    g_vmgfx_posted = gPosted;
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "off";
     const bool on = mode == "on", fail = mode == "fail";
@@ -236,6 +269,8 @@ int main(int argc, char** argv) {
     vmgfxSetRecordWindow(nullptr, 0, 0);
     frame(21);
     picture("录完");
+    tapProbe();
+    picture("量完触摸");
 
     // 画着的时候窗口一直断开、接上；再连着快画。不死锁、不画手机还没放开的缓冲
     std::atomic<bool> stop{false};

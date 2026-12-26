@@ -72,7 +72,7 @@ public class NearBenchActivity extends Activity {
 
   private final Handler main = new Handler(Looper.getMainLooper());
   private final ArrayList<String> todo = new ArrayList<>();
-  private final List<Double> times = new ArrayList<>(), born = new ArrayList<>(), made = new ArrayList<>(), drawn = new ArrayList<>();
+  private final List<Double> times = new ArrayList<>(), born = new ArrayList<>(), made = new ArrayList<>(), drawn = new ArrayList<>(), rest = new ArrayList<>();
   private HandlerThread metricsThread;
   private long hotT0;
   /** 做了几次；其中几次不算（进程不是新的、没有结果） */
@@ -200,6 +200,7 @@ public class NearBenchActivity extends Activity {
     born.clear();
     made.clear();
     drawn.clear();
+    rest.clear();
     if (todo.isEmpty()) {
       done(this);
       return;
@@ -266,6 +267,7 @@ public class NearBenchActivity extends Activity {
         born.add(b - t0 / 1e6);
         made.add((double) m - b);
         drawn.add(end / 1e6 - m);
+        rest.add((end - t0) / 1e6 - (m - b));
       }
     }
     round++;
@@ -282,8 +284,11 @@ public class NearBenchActivity extends Activity {
     say(String.format(Locale.ROOT, "GAP-INFO %s 算数 %d 次，作废 %d 次，最长 %.0f ms", k, times.size(), dropped, times.isEmpty() ? 0 : pct(times, 1)));
     if (!born.isEmpty())
       say(String.format(Locale.ROOT, "GAP-INFO %s 分三段：起进程 %.0f，进程起来到界面开始建 %.0f，建到画完第一帧 %.0f ms；代码%s", k, pct(born, 0.5), pct(made, 0.5), pct(drawn, 0.5), compiled() ? "提前编译过" : "没提前编译"));
-    if (times.size() >= Math.min(5, rounds)) out(k + "_p50", pct(times, 0.5), "ms");
-    else say("GAP-ERR " + k + " 只有 " + times.size() + " 次算数");
+    if (times.size() >= Math.min(5, rounds)) {
+      out(k + "_p50", pct(times, 0.5), "ms");
+      // 去掉第二段：那一段要装载整个应用，手机这边是主 App 的大安装包，虚拟机里是小包，本来就不一样长
+      if (!rest.isEmpty()) out(k + "_rest_p50", pct(rest, 0.5), "ms");
+    } else say("GAP-ERR " + k + " 只有 " + times.size() + " 次算数");
     next();
   }
 
@@ -421,6 +426,35 @@ public class NearBenchActivity extends Activity {
     return r;
   }
 
+  /**
+   * 数帧。系统忙的时候帧的统计会丢几条没送到（missed），丢的多半就是卡的那几帧，所以不能把那一段跳过去：漏了几个 vsync 照样从前后两帧的
+   * 时刻算，减去没送到的那几帧。那一段里漏了三个以上就算一次长帧（分不清是一次还是几次）。每一帧用了多久补不出来，所以丢得多的 GapScore 不判。
+   */
+  static final class Frames {
+    private final double period;
+    private long last;
+    /** 画了几帧（没送到统计的也算）、漏了几个 vsync、几次连着漏三个以上、几帧没送到统计 */
+    long drawn, lost, big, missed;
+    final List<Double> ms = new ArrayList<>();
+
+    Frames(double period) {
+      this.period = period;
+    }
+
+    /** missed：上一次叫这里到现在，有几帧的统计没送到 */
+    void add(long vsync, double took, int missed) {
+      if (last != 0) {
+        long gone = Math.max(0, Math.round((vsync - last) / period) - 1 - missed);
+        drawn += 1 + missed;
+        lost += gone;
+        this.missed += missed;
+        if (gone >= 3) big++;  // 连着少三帧以上：眼睛看得出停了一下
+        ms.add(took);
+      }
+      last = vsync;
+    }
+  }
+
   /** 自己按固定速度滚，每个 vsync 一步，不靠手指，两边滚的一样 */
   private void scroll() {
     ListView list = new ListView(this);
@@ -447,22 +481,11 @@ public class NearBenchActivity extends Activity {
     });
     setContentView(list);
     final double hz = getWindowManager().getDefaultDisplay().getRefreshRate(), period = 1e9 / hz;
-    final List<Double> total = new ArrayList<>();
-    final long[] st = new long[5];  // 上一帧的 vsync、帧数、漏了几个 vsync、长帧、没送到的统计
+    final Frames f = new Frames(period);
     final boolean[] on = new boolean[1];
     Window.OnFrameMetricsAvailableListener l = (w, m, dropped) -> {
-      synchronized (total) {
-        st[4] += dropped;
-        if (!on[0]) return;
-        long v = m.getMetric(FrameMetrics.VSYNC_TIMESTAMP);
-        if (st[0] != 0 && dropped == 0) {
-          long lost = Math.max(0, Math.round((v - st[0]) / period) - 1);
-          st[1]++;
-          st[2] += lost;
-          if (lost >= 3) st[3]++;  // 连着少三帧以上：眼睛看得出停了一下
-          total.add(m.getMetric(FrameMetrics.TOTAL_DURATION) / 1e6);
-        }
-        st[0] = v;
+      synchronized (f) {
+        if (on[0]) f.add(m.getMetric(FrameMetrics.VSYNC_TIMESTAMP), m.getMetric(FrameMetrics.TOTAL_DURATION) / 1e6, dropped);
       }
     };
     getWindow().addOnFrameMetricsAvailableListener(l, new Handler(metricsThread.getLooper()));
@@ -478,7 +501,7 @@ public class NearBenchActivity extends Activity {
         if (t[1] != 0) list.scrollListBy((int) (px * (ns - t[1]) / 1e9));
         t[1] = ns;
         if (at > 2) {  // 前两秒是第一次铺出来，不算
-          synchronized (total) {
+          synchronized (f) {
             on[0] = at <= scrollSec + 2;
           }
         }
@@ -487,15 +510,16 @@ public class NearBenchActivity extends Activity {
           return;
         }
         getWindow().removeOnFrameMetricsAvailableListener(l);
-        synchronized (total) {
-          if (st[1] > 100) {
-            outCount("scroll_miss", st[2], st[1] + st[2]);
-            outCount("scroll_big", st[3], st[1]);
-            out("scroll_p95", pct(total, 0.95), "ms");
+        synchronized (f) {
+          if (f.drawn > 100) {
+            outCount("scroll_miss", f.lost, f.drawn + f.lost);
+            outCount("scroll_big", f.big, f.drawn);
+            out("scroll_p95", pct(f.ms, 0.95), "ms");
             say(String.format(Locale.ROOT, "GAP-HZ %.0f", hz));
-            say(String.format(Locale.ROOT, "GAP-INFO scroll %.0f Hz 帧 %d 漏 %d 长 %d 统计丢 %d", hz, st[1], st[2], st[3], st[4]));
+            say("GAP-DROP " + f.missed + " " + f.drawn);
+            say(String.format(Locale.ROOT, "GAP-INFO scroll %.0f Hz 帧 %d 漏 %d 长 %d 统计丢 %d", hz, f.drawn, f.lost, f.big, f.missed));
           } else {
-            say("GAP-ERR scroll 只有 " + st[1] + " 帧");
+            say("GAP-ERR scroll 只有 " + f.drawn + " 帧");
           }
         }
         next();
@@ -586,8 +610,9 @@ public class NearBenchActivity extends Activity {
   /**
    * 触摸延迟的靶子：按下变白、抬起变黑，别的什么都不动，所以下一次送显一定是它。
    *
-   * <p>虚拟机里：只开着它，App 那头点、App 那头计时（tap_probe.h）。手机上：带 {@link #AUTO}，自己点自己，量「事件送进应用 → 这一帧交给系统」。
-   * 两边都还要再过一次手机的 SurfaceFlinger 和屏幕，所以相减正好是虚拟机多出来的那一段；触摸屏扫描、屏幕发光都不在里面。
+   * <p>虚拟机里：只开着它，App 那头点、App 那头计时（tap_probe.h），到 App 把客户机的这一帧合成好、交给手机为止。手机上：带 {@link #AUTO}，
+   * 自己点自己，量「事件送进应用 → 这一帧交给系统、GPU 画完」。两边后面都还要过一次手机的 SurfaceFlinger 和屏幕，相减就是虚拟机多出来的，
+   * 只少算一点：虚拟机那边没等手机的 GPU 把最后那次合成画完。触摸屏扫描、屏幕发光都不在里面。
    */
   public static class Tap extends Activity {
     private final Handler h = new Handler(Looper.getMainLooper());

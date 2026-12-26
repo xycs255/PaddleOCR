@@ -313,6 +313,8 @@ public final class GapBench {
     private int port;
     /** 虚拟机里已经拷好、装好的那次开机 */
     private Object prepped;
+    /** 开始往里拷的那次开机：准备到一半停了也要收拾 */
+    private Object touched;
     private String noApp;
 
     Real(Writer out, VmConfig c, boolean all) {
@@ -570,6 +572,7 @@ public final class GapBench {
             noApp = "这个 APK 里没有测试 App";
           }
         }
+        touched = boot;
         String r = k.exec(sh("./", guestDir) + "prep", 120_000, t).outText();
         if (r.contains("near.apk") || r.contains("测试 App")) noApp = r.replace("GAP-ERR prep ", "");
         else if (r.contains("GAP-ERR")) throw new IOException(r.replace("GAP-ERR prep ", ""));
@@ -595,7 +598,7 @@ public final class GapBench {
       throw new IOException("虚拟机的画面没打开");
     }
 
-    /** 靶子按下变白、抬起变黑，别的都不动：送一下触摸，等到的下一次送显就是它 */
+    /** 靶子按下变白、抬起变黑，别的都不动：送一下触摸，等到的下一帧就是它 */
     private void touch(GapRun.Out o, GuestShell.Tick t) throws IOException {
       guest("tap-on", Gap.Step.TOUCH, o, t);
       List<Double> ms = new ArrayList<>();
@@ -632,7 +635,7 @@ public final class GapBench {
       Process s = server;
       if (s != null) e.killCheck(s, true);
       VmStore.deleteTree(dir);
-      if (prepped == null || prepped != e.guestSession()) return;
+      if (touched == null || touched != e.guestSession()) return;
       try {
         e.guest.run(sh(guestDir + "/", guestDir) + "clean", 30_000);
       } catch (IOException ignored) {  // 虚拟机刚好关了；下次开始前会先删

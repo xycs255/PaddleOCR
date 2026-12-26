@@ -85,7 +85,7 @@ private fun GapResult() {
     SectionLabel("结果") { LinkButton("复制", { AppState.host.copy(r.copy) }, pad = 0.dp) }
     GapTable(r.last)
     r.whole?.let { GapTable(it) }
-    FootNote("「线」是我们定的目标，不是真机的标准。「不稳」是样本太少或者几轮差得太多，这次不算数。每一轮的原始数字在「复制」里，诊断摘要里也有这张表。")
+    FootNote("「线」是我们定的目标，不是真机的标准。「不稳」是样本太少或者几轮差得太多，这次不算数。「没判」是数不够，或者两边量的不是一回事。每一轮的原始数字在「复制」里，诊断摘要里也有这张表。")
   }
 }
 
@@ -98,7 +98,7 @@ private fun GapTable(rep: Gap.Report) {
     l.forEachIndexed { i, x ->
       ResultRow(
         GapScore.MARK[x.mark], if (x.mark == GapScore.PASS) p.green else if (x.mark == GapScore.FAIL) p.ink else p.grey, x.line.name,
-        "${GapScore.numbers(x)}；线 ${GapScore.lineText(x.line)}", listOfNotNull(x.why.ifEmpty { null }), divider = i < l.lastIndex,
+        "${GapScore.numbers(x)}；线 ${GapScore.lineText(x.line)}", listOfNotNull(x.why.ifEmpty { null }, x.line.note.ifEmpty { null }), divider = i < l.lastIndex,
       )
     }
   }

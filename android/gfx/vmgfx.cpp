@@ -1589,7 +1589,10 @@ bool initRenderer(int width, int height) {
     g->lib->setDmaOps({dmaGet, dmaDone});
     g->lib->setGrallocImplementation(GOLDFISH_GRALLOC);  // 不说的话 YV12 的步长按 32 对齐，客户机是 16
     gfxstream::host::g_vmgfx_dma_fits = dmaFits;
-    gfxstream::host::g_vmgfx_posted = framePosted;
+    gfxstream::host::g_vmgfx_posted = [] {
+        gTap.posted(nowNs());
+        framePosted();
+    };
 #ifdef VMGFX_WINDOW
     const bool useSubWindow = true;  // 画到 App 的 SurfaceView 上
 #else
@@ -1725,7 +1728,7 @@ extern "C" int vmgfx_vsync(long long deadline, long long period) {
     return 0;
 }
 
-// 送一次触摸并量到下一次送显：等到了返回纳秒，画面没静下来返回 -1，没连上 -2，timeoutMs 内没有新画面 -3
+// 送一次触摸并量到它引起的那一帧交给手机：等到了返回纳秒，画面没静下来返回 -1，没连上 -2，timeoutMs 内没有新画面 -3
 extern "C" long long vmgfx_input_probe(const void* events, int count, int quietMs, int timeoutMs) {
     if (!gTap.arm(nowNs(), quietMs * 1000000ull)) return -1;
     if (vmgfx_input(events, count) != 0) {
@@ -1734,7 +1737,7 @@ extern "C" long long vmgfx_input_probe(const void* events, int count, int quietM
     }
     for (int i = 0; i < timeoutMs; i++) {
         if (uint64_t r = gTap.take()) return (long long)r;
-        usleep(1000);  // 结果是到达那一刻记的，这里多睡不影响准头
+        usleep(1000);  // 结果是交出去那一刻记的，这里多睡不影响准头
     }
     if (gTap.cancel()) return -3;
     for (;;)

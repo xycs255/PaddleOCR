@@ -28,6 +28,8 @@ final class GapScore {
   static final long MIN_FRAMES = 3000, MIN_FRAMES_BIG = 10000;
   /** 两个手机基线差多少要写明 */
   static final double DRIFT = 0.03;
+  /** 没报上来的帧超过这么多，滑动几项不算数：丢报多半就在卡的那一刻 */
+  static final double MAX_UNSEEN = 0.01;
   /** 比值的相对离散（四分位距的一半 / 中位数）超过它，而且线就落在这个范围里，算不稳 */
   static final double NOISY = 0.03;
 
@@ -35,6 +37,12 @@ final class GapScore {
   static final class Line {
     final String key, name, unit;
     final double ratio, slack, cap;
+    /** 两边量的不是一回事：数照样列，不判，写这句原因 */
+    String cannot = "";
+    /** 知道哪边占便宜、又去不掉的：每次都写在这一行后面 */
+    String note = "";
+    /** 同一项去掉说不清的那一段：它没过，这一项就不能算过线。不单独列 */
+    Line rest;
 
     Line(String key, String name, String unit, double ratio, double slack, double cap) {
       this.key = key;
@@ -45,22 +53,42 @@ final class GapScore {
       this.cap = cap;
     }
 
+    Line cannot(String s) {
+      cannot = s;
+      return this;
+    }
+
+    Line note(String s) {
+      note = s;
+      return this;
+    }
+
+    Line rest(String key) {
+      rest = new Line(key, name, unit, ratio, slack, cap);
+      return this;
+    }
+
     boolean bigger() {
       return unit.equals("MB/s") || unit.equals("Mops") || unit.equals("fps");
     }
   }
 
+  /** 虚拟机的 FLUSH 请求在内核的磁盘驱动里什么也不做（ubd_kern.c：没有 io_desc，轮不到 do_io）。真会落盘以后把两处 cannot 去掉 */
+  private static final String NO_FLUSH = "虚拟机里的落盘现在不会真写到手机闪存，不能比";
+  private static final String BIG_APK = "手机这边用的是大安装包，会偏慢，实际差距比这里大";
+  private static final String TOUCH_END = "虚拟机这边算到画面交给手机为止，没算手机 GPU 把它画完，会略微低估";
+
   /** 排在前面的是用户最能感觉到的。数字的来历见 android/docs/phone-gap.md */
   static final Line[] LINES = {
     // 应用（NearBenchActivity，同一个 APK）
-    new Line("cold_p50", "冷启动", "ms", 1.20, 50, 0),
-    new Line("cold_heavy_p50", "冷启动（重）", "ms", 1.25, 80, 0),
+    new Line("cold_p50", "冷启动", "ms", 1.20, 50, 0).rest("cold_rest_p50").note(BIG_APK),
+    new Line("cold_heavy_p50", "冷启动（重）", "ms", 1.25, 80, 0).rest("cold_heavy_rest_p50").note(BIG_APK),
     new Line("hot_p50", "进程在时开界面", "ms", 1.25, 17, 0),
     new Line("scroll_miss", "滑动漏帧", "pct", 0, 1.0, 0),
     new Line("scroll_big", "滑动长帧", "pct", 0, 0.1, 0),
     new Line("scroll_p95", "滑动 P95", "ms", 1.15, 1.5, 0),
-    new Line("touch_p50", "触摸到画面", "ms", 0, 8.4, 0),
-    new Line("touch_p95", "触摸到画面 P95", "ms", 0, 16.7, 0),
+    new Line("touch_p50", "触摸到画面", "ms", 0, 8.4, 0).note(TOUCH_END),
+    new Line("touch_p95", "触摸到画面 P95", "ms", 0, 16.7, 0).note(TOUCH_END),
     new Line("gl_fill", "GPU 填充", "fps", 1.05, 0, 0),
     new Line("gl_draws", "GPU 多次绘制", "fps", 1.10, 0, 0),
     new Line("video_drop", "视频丢帧", "pct", 0, 0.5, 0),
@@ -78,8 +106,8 @@ final class GapScore {
     new Line("mem_copy4", "内存拷贝四线程", "MB/s", 1.05, 0, 0),
     new Line("mem_lat", "内存延迟", "ns", 1.10, 0, 0),
     new Line("file_rand4k", "4K 随机读（缓存）", "ns", 1.25, 200, 0),
-    new Line("file_sync4k_p50", "4K 写加落盘", "ms", 1.25, 0.5, 0),
-    new Line("file_sync4k_p99", "4K 写加落盘 P99", "ms", 1.50, 5, 0),
+    new Line("file_sync4k_p50", "4K 写加落盘", "ms", 1.25, 0.5, 0).cannot(NO_FLUSH),
+    new Line("file_sync4k_p99", "4K 写加落盘 P99", "ms", 1.50, 5, 0).cannot(NO_FLUSH),
     new Line("file_small", "建删小文件", "us", 1.25, 10, 0),
     new Line("net_rtt_p50", "网络往返", "us", 0, 500, 0),
     new Line("net_rtt_p99", "网络往返 P99", "us", 0, 2000, 0),
@@ -95,6 +123,8 @@ final class GapScore {
   private final List<String> errors = new ArrayList<>();
   /** 每一边滑动时屏幕的刷新率，0 = 不知道 */
   private final double[] hz = new double[3];
+  /** 每一边滑动时没报上来的帧占多少，最多的那一轮 */
+  private final double[] unseen = new double[3];
 
   /** 吃一行输出；round 从 0 开始，side = {@link #IDLE} / {@link #BUSY} / {@link #VM}。不是我们的行就不管 */
   void add(String line, int round, int side) {
@@ -109,6 +139,16 @@ final class GapScore {
       try {
         hz[side] = Double.parseDouble(line.substring(z + 7).trim());
       } catch (NumberFormatException ignored) {
+      }
+      return;
+    }
+    int u = line.indexOf("GAP-DROP ");
+    if (u >= 0) {
+      String[] f = line.substring(u + 9).trim().split("\\s+");
+      try {
+        long lost = Long.parseLong(f[0]), all = Long.parseLong(f[1]);
+        if (lost >= 0 && all > 0 && lost <= all) unseen[side] = Math.max(unseen[side], (double) lost / all);
+      } catch (NumberFormatException | ArrayIndexOutOfBoundsException ignored) {
       }
       return;
     }
@@ -141,7 +181,10 @@ final class GapScore {
   }
 
   static Line find(String key) {
-    for (Line l : LINES) if (l.key.equals(key)) return l;
+    for (Line l : LINES) {
+      if (l.key.equals(key)) return l;
+      if (l.rest != null && l.rest.key.equals(key)) return l.rest;
+    }
     return null;
   }
 
@@ -177,6 +220,24 @@ final class GapScore {
   }
 
   Res result(Line l) {
+    Res r = judge(l);
+    if (r.mark == NONE) return r;
+    double lost = Math.max(unseen[IDLE], unseen[VM]);
+    if (l.key.startsWith("scroll_") && lost > MAX_UNSEEN) {
+      r.mark = NOISY_MARK;
+      r.why = String.format(Locale.ROOT, "有的帧没报上来，手机最多 %.1f%%，虚拟机最多 %.1f%%，多半就是卡的那几帧，数不准", unseen[IDLE] * 100, unseen[VM] * 100);
+    }
+    if (l.rest != null && r.mark == PASS) {
+      Res x = judge(l.rest);
+      if (x.mark == FAIL) {
+        r.mark = NOISY_MARK;
+        r.why = "不算「进程起来到界面开始建」（安装包越大越慢）就没过：" + numbers(x);
+      }
+    }
+    return r;
+  }
+
+  private Res judge(Line l) {
     Res r = new Res();
     r.line = l;
     List<Map<Integer, Double>> m = data.get(l.key);
@@ -187,6 +248,10 @@ final class GapScore {
     if (!h.isEmpty()) r.host = median(h);
     if (!b.isEmpty()) r.busy = median(b);
     if (!v.isEmpty()) r.vm = median(v);
+    if (!l.cannot.isEmpty()) {
+      r.why = l.cannot;
+      return r;
+    }
     List<Double> same = new ArrayList<>();
     for (Map.Entry<Integer, Double> x : m.get(VM).entrySet()) {
       Double y = m.get(BUSY).get(x.getKey());
@@ -323,7 +388,9 @@ final class GapScore {
       if (!Double.isNaN(r.ratio) && r.line.cap <= 0) sb.append(String.format(Locale.ROOT, "（±%.0f%%）", r.spread * 100));
       if (!Double.isNaN(r.busyRatio) && r.line.cap <= 0) sb.append(String.format(Locale.ROOT, "，对开着虚拟机的手机 %.2f 倍", r.busyRatio));
       sb.append("，线 ").append(lineText(r.line)).append("，").append(r.idle).append('+').append(r.rounds).append(" 轮");
-      sb.append(r.why.isEmpty() ? "\n" : "（" + r.why + "）\n");
+      if (!r.why.isEmpty()) sb.append("（").append(r.why).append("）");
+      if (!r.line.note.isEmpty()) sb.append("。").append(r.line.note);
+      sb.append('\n');
     }
     if (!drift().isEmpty()) sb.append(drift()).append('\n');
     for (String e : errors) sb.append("出错：").append(e).append('\n');

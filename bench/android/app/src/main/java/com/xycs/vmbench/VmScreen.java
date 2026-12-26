@@ -353,7 +353,7 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
     VmGfx.input(k, k.length / 3);
   }
 
-  /** 同上，再等虚拟机的下一次送显，见 {@link VmGfx#inputProbe}；画面要先静了 60 毫秒。会等，别在界面线程调 */
+  /** 同上，再等虚拟机的下一帧交给手机，见 {@link VmGfx#inputProbe}；画面要先静了 60 毫秒。会等，别在界面线程调 */
   static long probeTouch(int phase, float x, float y) {
     int[] k = synthEvents(phase, x, y);
     return VmGfx.inputProbe(k, k.length / 3, 60, 1000);

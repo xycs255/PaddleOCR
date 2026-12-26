@@ -438,7 +438,7 @@ final class VmGfx {
   static volatile Probe testProbe;
 
   /**
-   * 送一次触摸，等虚拟机下一次送显，返回隔了多少纳秒。负数是没量成：-1 画面还在动，-2 没连上，-3 没有新画面，{@link #PROBE_OLD_LIB} 库太旧。
+   * 送一次触摸，等虚拟机的下一帧合成好、交给手机，返回隔了多少纳秒。负数是没量成：-1 画面还在动，-2 没连上，-3 没有新画面，{@link #PROBE_OLD_LIB} 库太旧。
    * 最多等 timeoutMs，别在界面线程调。
    */
   static long inputProbe(int[] events, int count, int quietMs, int timeoutMs) {

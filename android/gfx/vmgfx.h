@@ -63,7 +63,7 @@ int vmgfx_set_modem(const char* imei);
 // 只有内核日志里说过「input takes ages」才能发，老内核不认识它。
 // 虚拟机没连上时返回 -1。
 int vmgfx_input(const void* events, int count);
-// 送一次触摸，等到客户机下一次送显：纳秒；画面没静够 quietMs 是 -1，没连上 -2，timeoutMs 内没有新画面 -3。同时只能有一个在等
+// 送一次触摸，等到客户机的下一帧合成好、交给手机：纳秒；画面没静够 quietMs 是 -1，没连上 -2，timeoutMs 内没有新画面 -3。同时只能有一个在等
 long long vmgfx_input_probe(const void* events, int count, int quietMs, int timeoutMs);
 // 手机屏幕的节奏（docs/refresh-rate.md「跟着手机的 vsync」）：deadline 是赶上某一次刷新最晚要交帧的时刻，period 是周期，都是
 // CLOCK_MONOTONIC 纳秒。画面显示着时每秒左右报一次，刷新率变了马上报；5 秒不报，虚拟机就退回自己的定时器。
