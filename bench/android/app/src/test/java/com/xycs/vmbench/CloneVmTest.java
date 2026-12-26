@@ -25,6 +25,7 @@ public class CloneVmTest {
     c.autoBoot = true;
     c.sensors = c.location = c.camera = DevHub.REAL;
     c.noCapture = true;
+    c.selinux = SelinuxMode.STRICT;
     c.save();
   }
 
@@ -42,6 +43,7 @@ public class CloneVmTest {
     assertEquals("副本", r.name);
     assertEquals("隐私权限要自己再选一次", "off off off", r.sensors + " " + r.location + " " + r.camera);
     assertTrue("防截屏跟着走：复制出来的不能比原来的松", r.noCapture);
+    assertEquals("SELinux 也跟着走", SelinuxMode.STRICT, r.selinux);
   }
 
   @Test public void failureLeavesNoTrace() throws Exception {

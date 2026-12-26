@@ -1,0 +1,6 @@
+# 虚拟安卓：严格模式的标签，接在 vendor_file_contexts 后面（后写的算数）。磁盘那几行由 vinit 按盘的顺序生成
+/dev/kgsl-3d0 u:object_r:gpu_device:s0
+/dev/vmbuf u:object_r:gpu_device:s0
+/mnt/vendor/my_company(/.*)? u:object_r:system_file:s0
+/mnt/vendor/my_preload(/.*)? u:object_r:system_file:s0
+/dev/socket/oplus_dnsproxyd u:object_r:dnsproxyd_socket:s0

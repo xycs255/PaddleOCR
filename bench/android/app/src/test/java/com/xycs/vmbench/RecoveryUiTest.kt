@@ -153,4 +153,34 @@ class RecoveryUiTest {
     ctl.pause().stop().destroy()
     shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
   }
+
+  /** 每台自己选 SELinux：设置里能改；严格没开成过，设置页和这台的页面都说原因，点一下再试 */
+  @Test fun selinux() {
+    StoreFixture.fresh()
+    val ctl = Robolectric.buildActivity(VmActivity::class.java).setup()
+    root = ctl.get().window.decorView
+    val c = store.create("主力机")
+    var t = page(Route.VmSettings(c.id))
+    assertTrue(t, t.contains("SELinux\n") && t.contains("宽容\n") && t.contains("下次开机生效"))
+    tap("SELinux")
+    val d = AppState.dialog!!
+    assertTrue(d.message!!, listOf("安卓自己的一道防线", "下次开机生效", "还没有在手机上试过", "不受限制").all { it in d.message!! })
+    assertTrue(d.selected == 0)
+    d.onPick(1)
+    AppState.dialog = null
+    assertTrue(VmConfig.load(c.dir).selinux == SelinuxMode.STRICT)
+    assertTrue(page(Route.VmSettings(c.id)).contains("严格\n"))
+    SelinuxMode.Record(engine.recoveryKey(c), "停在「挂载分区」", 1, false, 3, listOf("a → b：file { read } ×3")).save(File(c.dir, SelinuxMode.FILE))
+    t = page(Route.VmSettings(c.id))
+    assertTrue(t, t.contains("用严格没开成：停在「挂载分区」。现在用宽容开，想再试就重新选一次严格"))
+    t = page(Route.Detail(c.id))
+    assertTrue(t, t.contains("用严格没开成：停在「挂载分区」。先用宽容开，你选的没改"))
+    tap("再试严格")
+    assertFalse(File(c.dir, SelinuxMode.FILE).exists())
+    assertFalse(page(Route.Detail(c.id)).contains("用严格没开成"))
+    t = page(Route.Kernel)
+    assertTrue(t, t.contains("每台虚拟机自己选严格还是宽容"))
+    ctl.pause().stop().destroy()
+    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
+  }
 }

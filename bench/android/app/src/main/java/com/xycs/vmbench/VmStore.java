@@ -477,6 +477,7 @@ public final class VmStore {
     t.refresh = src.refresh;
     t.gpuMode = src.gpuMode;
     t.gpuSkiaVk = src.gpuSkiaVk;
+    t.selinux = src.selinux;
     // 机型照抄；编号换新的，不然两台在应用看来是同一部手机
     t.ident = renumber(src.ident == null ? new Identity() : src.ident.copy());
     t.ident.resetIds = true;

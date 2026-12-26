@@ -136,6 +136,7 @@ public final class ReadHandlers {
         .b("smooth_busy", s.smoothBusy)
         .b("perf_plan", s.perfPlan)
         .i("thermal", H.thermalInt(s.thermal))
+        .s("selinux", s.selinux)
         .s("fgs", H.fgs(s.serviceNote));
     // 没有文字：status 是中文，可能带虚拟机名字
     return H.done(m, null);

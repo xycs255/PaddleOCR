@@ -84,6 +84,8 @@ mkdir -p "$R/bpf"
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -Wextra -s -o "$R/bpf/bpfmaps" "$HERE/vinit/bpfmaps.c"
 # 厂商系统开完机后改一个属性（见 vinit/romsoc.c）：放在同一个目录，由 rom.h 的 rom_soc() 接进 init.rc，离线测试 vinit/romsoc-test.sh
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -Wextra -s -o "$R/bpf/romsoc" "$HERE/vinit/romsoc.c"
+# SELinux 严格模式的规则和标签（见 vinit/sel.h）：用户选了「严格」才用，离线测试 vinit/sel-test.sh
+mkdir -p "$R/sel" && cp "$HERE"/vinit/sel/{vm.cil,vm29.cil,vm_contexts,vm_service_contexts} "$R/sel/"
 # 同址模式整程序测试用的小程序（cohost_test 的 C1.9a / C1.10 段，启动参数 cohost_exec=2 时才运行）。
 # 和云端测试同一个编法：静态 glibc。
 clang --target=aarch64-linux-gnu -static -O2 -fuse-ld=lld -s -o "$R/cohost-hello" "$HERE/cohost/cohost-hello.c"
