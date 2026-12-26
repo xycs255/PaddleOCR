@@ -499,7 +499,7 @@ public final class VmEngine {
     });
     VmGfx.onSurface = phoneVsync::kick;
     VmGfx.direct = store.prefs().getBoolean(VmGfx.DIRECT_PREF, false);
-    VmGfx.oneGo = store.prefs().getBoolean(VmGfx.ONE_GO_PREF, true);
+    VmGfx.oneGo = store.prefs().getBoolean(VmGfx.ONE_GO_PREF, false);
     VmGfx.ctxGuard = store.prefs().getBoolean(VmGfx.CTX_GUARD_PREF, true);
     clip = new GuestClip(shareDir(), new GuestClip.Io() {
       @Override
@@ -1035,6 +1035,9 @@ public final class VmEngine {
   private static final int CRASH_AUTO_MAX = 10;
   /** 这次开机的加速（没开是 null）和图形方式后面的说明，崩溃记录里用 */
   private volatile String bootAccel, bootGpuNote;
+  /** 这次开机带的、会影响滑动的设置（{@link SlideTest#bootSet}），滑动测试拿来和上次比 */
+  volatile String bootSlide = "";
+  private volatile boolean bootLean;
   private final Object digestLock = new Object();
   /** 性能探针在摘要里最多占多少字：结论约一千字，其余是原始数字；放不下的在它自己那一页复制 */
   private static final int KPERF_BUDGET = 6000;
@@ -2340,7 +2343,7 @@ public final class VmEngine {
           note(GpuGuard.TAG + "这次没用上，" + gpuWhy);
           toast("GPU 直通这次没用上：关机，重开 App 以后再开机才生效");
         }
-        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(lean(), store.prefs().getBoolean(QUEUES_PREF, false)),
+        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(bootLean = lean(), store.prefs().getBoolean(QUEUES_PREF, false)),
             identPrepare(c, id, rom != null, gfxSock != null, d));
         if (stopping) return "（准备开机时按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
@@ -2869,6 +2872,7 @@ public final class VmEngine {
     }
     String an = RunMode.accelNote(cmd);
     bootAccel = an == null ? null : an + (co ? "" : "；注意：这次不是同址模式，这些参数不起作用");
+    bootSlide = SlideTest.bootSet(cmd, rom == null ? -1 : boost.now(), refresh.view(true).pin, bootLean, bootExtra);
     if (an != null) {
       String al = "同址加速：" + bootAccel;
       writeLog(al);

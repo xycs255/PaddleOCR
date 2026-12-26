@@ -96,7 +96,7 @@ public final class SlideTest {
     String s = Math.abs(a - b) < Math.max(1, Math.max(a, b) * 0.2) ? "和上次差不多" : b < a ? "比上次顺" : "比上次卡";
     s += "：少了的画面 " + SlideLog.one(a) + "% → " + SlideLog.one(b) + "%，P99 " + SlideLog.one(old.log.p99()) + " → " + SlideLog.one(now.log.p99()) + " 毫秒";
     if (old.log.latency() >= 0 && now.log.latency() >= 0) s += "，手指动到画面动 " + SlideLog.one(old.log.latency()) + " → " + SlideLog.one(now.log.latency()) + " 毫秒";
-    return s + "。" + (old.set.equals(now.set) ? "两次的设置一样。" : "");
+    return s + "。" + (old.set.equals(now.set) ? "记下的设置都一样。" : "两次的设置不一样，写在各自的结论下面。");
   }
 
   private final VmEngine e;
@@ -260,11 +260,23 @@ public final class SlideTest {
     return Result.load(e.store.prefs().getString("slideTestOld", null));
   }
 
-  /** 会影响滑动的设置现在是什么样。重开 App 才生效的那几个，写正在用的 */
-  private String settings() {
+  /** 会影响滑动的设置，写正在用的：重开 App、下次开机才生效的那些，设置里现在选的不一定是它 */
+  String settings() {
     SharedPreferences p = e.store.prefs();
-    return "跟着手机的屏幕刷新 " + on(p.getBoolean(PhoneVsync.PREF, false))
-        + "、合成和送显一次做完 " + on(VmGfx.oneGo) + "、直接送手机的合成器 " + on(VmGfx.direct) + "、虚拟机 " + e.guestVsyncHz() + " Hz";
+    return "合成和送显一次做完 " + on(VmGfx.oneGo) + "、直接送手机的合成器 " + on(VmGfx.direct)
+        + "、触摸不攒批 " + on(p.getBoolean(VmScreen.TOUCH_NOW_PREF, true)) + "、触摸带上真实的时间 " + on(p.getBoolean(VmScreen.TOUCH_AGE_PREF, true))
+        + "、虚拟机 " + e.guestVsyncHz() + " Hz；" + e.bootSlide;
+  }
+
+  /**
+   * 这次开机带的那几样（{@link VmEngine#bootSlide}）。cmd = 最终的命令行；boost 小于 0 = 不是厂商系统，后面两样也不写。
+   * extra = 用户写的附加内核参数：里面可能有序列号，只写一个校验数，看得出两次是不是同一份。
+   */
+  static String bootSet(List<String> cmd, int boost, boolean pin, boolean lean, String extra) {
+    String vsync = RunMode.knobValue(cmd, PhoneVsync.ARG.substring(0, PhoneVsync.ARG.length() - 1)), accel = RunMode.accelNote(cmd), x = extra.trim();
+    return RunMode.label(cmd, Collections.emptyList()) + "、跟着手机的屏幕刷新 " + on("1".equals(vsync))
+        + (boost < 0 ? "" : "、新加速 " + MakerBoost.NAME[boost] + "、厂商系统锁定刷新率 " + on(pin) + "、厂商系统减负 " + on(lean))
+        + "、同址加速 " + (accel == null ? "都没开" : accel) + "、附加内核参数 " + (x.isEmpty() ? "没填" : "填了（校验 " + Integer.toHexString(x.hashCode()) + "）");
   }
 
   private static String on(boolean b) {

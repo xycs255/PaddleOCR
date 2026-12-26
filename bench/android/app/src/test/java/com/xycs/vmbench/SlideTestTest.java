@@ -81,8 +81,42 @@ public class SlideTestTest {
     assertTrue(SlideTest.compare(result(3, "甲"), result(20, "乙")).startsWith("比上次顺：少了的画面 20% → 3%"));
     assertTrue(SlideTest.compare(result(20, "甲"), result(3, "乙")).startsWith("比上次卡"));
     assertTrue(SlideTest.compare(result(20, "甲"), result(22, "甲")).startsWith("和上次差不多"));
-    assertTrue(SlideTest.compare(result(20, "甲"), result(22, "甲")).endsWith("两次的设置一样。"));
+    assertTrue(SlideTest.compare(result(20, "甲"), result(22, "甲")).endsWith("记下的设置都一样。"));
+    assertTrue(SlideTest.compare(result(20, "甲"), result(3, "乙")).endsWith("两次的设置不一样，写在各自的结论下面。"));
     assertEquals("", SlideTest.compare(result(1, ""), null));
+  }
+
+  /** 比的是这次开机带的，不是设置里现在选的；每一样变了都看得出来，附加参数不照抄 */
+  @Test public void settingsSayWhatIsReallyOn() {
+    List<String> cmd = new ArrayList<>(Arrays.asList("mem=1M", "cohost=all"));
+    String base = SlideTest.bootSet(cmd, 0, true, true, "");
+    assertEquals("同址模式（cohost=all）、跟着手机的屏幕刷新 关、新加速 关、厂商系统锁定刷新率 开、厂商系统减负 开、同址加速 都没开、附加内核参数 没填", base);
+    List<String> all = new ArrayList<>(Arrays.asList(base,
+        SlideTest.bootSet(cmd, 1, true, true, ""), SlideTest.bootSet(cmd, 2, true, true, ""),
+        SlideTest.bootSet(cmd, 0, false, true, ""), SlideTest.bootSet(cmd, 0, true, false, ""),
+        SlideTest.bootSet(cmd, 0, true, true, "androidboot.serialno=ABC123"), SlideTest.bootSet(cmd, 0, true, true, "um_compact=1"),
+        SlideTest.bootSet(Arrays.asList("mem=1M"), 0, true, true, ""),
+        SlideTest.bootSet(Arrays.asList("cohost=all", "vm.vsync=1"), 0, true, true, ""),
+        SlideTest.bootSet(Arrays.asList("cohost=all", "cohost_svc=1"), 0, true, true, "")));
+    assertEquals(all.toString(), all.size(), new java.util.HashSet<>(all).size());
+    assertFalse(all.toString(), all.toString().contains("ABC123"));
+    assertFalse("不是厂商系统", SlideTest.bootSet(cmd, -1, true, true, "").contains("新加速"));
+
+    java.util.Set<String> now = new java.util.HashSet<>();
+    now.add(e.slideTest.settings());
+    for (String k : new String[] {VmScreen.TOUCH_NOW_PREF, VmScreen.TOUCH_AGE_PREF}) {
+      e.store.prefs().edit().putBoolean(k, false).commit();
+      assertTrue(k, now.add(e.slideTest.settings()));
+    }
+    e.boost.set(3);  // 下次开机才算
+    assertFalse(now.add(e.slideTest.settings()));
+    e.bootSlide = base;
+    assertTrue(e.slideTest.settings(), e.slideTest.settings().endsWith(base));
+  }
+
+  /** 每一帧都走的新路，没在手机上跑过：不自己打开 */
+  @Test public void oneGoIsOffUntilAsked() {
+    assertFalse(VmGfx.oneGo);
   }
 
   @Test public void savesAndLoads() {
