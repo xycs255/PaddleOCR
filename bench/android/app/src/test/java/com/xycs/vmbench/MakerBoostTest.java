@@ -112,6 +112,8 @@ public class MakerBoostTest {
       boot();
       assertNull("手机杀的", b.ended(false, false, false, true));
       boot();
+      assertNull("又是手机杀的", b.ended(false, false, false, true));
+      boot();
       ShadowSystemClock.advanceBy(Duration.ofSeconds(20));
       assertNull("一会儿就按了停止", b.ended(false, true, false, false));
       boot();
