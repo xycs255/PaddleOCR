@@ -1,5 +1,6 @@
 package com.xycs.vmbench;
 
+import com.xycs.vmbench.rom.RomSlot;
 import java.io.BufferedInputStream;
 import java.io.DataInputStream;
 import java.io.EOFException;
@@ -84,6 +85,33 @@ final class SystemImport {
     }
   }
 
+  private File romFile() {
+    return new File(dir, "ROM");
+  }
+
+  /** 厂商的系统（从 OTA 包解出来的一组分区，{@link RomImport}）：vendor 用原版的，开机时还要照着挂一串 my_* */
+  boolean maker() {
+    return romFile().exists();
+  }
+
+  /** 厂商系统导入时记下的事；不是厂商系统、读不懂是 null */
+  RomSlot rom() {
+    if (!maker()) return null;
+    try {
+      return RomSlot.parse(new String(java.nio.file.Files.readAllBytes(romFile().toPath()), StandardCharsets.UTF_8));
+    } catch (IOException e) {
+      return null;
+    }
+  }
+
+  /** 每个分区都在、大小都对 */
+  private boolean romReady() {
+    RomSlot r = rom();
+    if (r == null) return false;
+    for (String n : r.names()) if (part(n).length() != r.size(n)) return false;
+    return true;
+  }
+
   /** 自带的分区，按挂盘的顺序；GSI 只有 system */
   List<String> parts() {
     List<String> l = new ArrayList<>();
@@ -115,7 +143,7 @@ final class SystemImport {
   }
 
   boolean ready() {
-    return system().exists() && new File(dir, "INFO").exists() && (!ownVendor() || part("vendor").exists());
+    return system().exists() && new File(dir, "INFO").exists() && (!ownVendor() || part("vendor").exists()) && (!maker() || romReady());
   }
 
   /** 导入时记下的说明：原文件名、文件系统、大小 */
@@ -188,6 +216,27 @@ final class SystemImport {
     write(apiFile(), "" + api);
     String line = line(name, fs, size);
     write(new File(dir, "INFO"), line);  // 最后写：有它才算导入完
+    return line;
+  }
+
+  /**
+   * 厂商的 OTA 包（检查过、{@link RomSlot#why} 是 null 的）：分区都解到这个目录里。dir 必须是新的空位置。返回写进 INFO 的那一行。
+   * 不写 API 文件：有它就当成自带 vendor 的模拟器镜像了。
+   */
+  String importRom(java.nio.channels.FileChannel ch, String name, RomSlot rom, com.xycs.vmbench.rom.RomUnpack un, Progress pr) throws IOException {
+    if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("建不了目录 " + dir);
+    un.run(ch, name, rom, dir, (part, d, all) -> {
+      if (cancel) un.cancel();
+      pr.step("解开 " + part, d, all);
+    });
+    if (cancel) throw new GuestShell.Cancelled();
+    origin = "厂商包";
+    String fs = checkFs(system());
+    write(romFile(), rom.text());
+    if (!romReady()) throw new IOException("写下来的记录读不回来");  // 有 INFO 却用不了的，系统库里看不到，也删不掉
+    String line = line(rom.title(), fs, rom.bytes());
+    write(new File(dir, "INFO"), line);  // 最后写：有它才算导入完
+    SparseFiles.syncDir(dir);
     return line;
   }
 

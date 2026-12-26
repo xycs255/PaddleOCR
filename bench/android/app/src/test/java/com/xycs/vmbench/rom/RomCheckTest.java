@@ -85,7 +85,7 @@ public class RomCheckTest {
   @Test
   public void noticesSayWhatTheyMust() {
     String all = RomReport.NOTICES.toString();
-    for (String s : new String[] {"绿也不等于", "还不能导入", "不要把这个包刷进真手机", "数据收集"}) assertTrue(s, all.contains(s));
+    for (String s : new String[] {"绿也不等于", "还在试验", "不要把这个包刷进真手机", "数据收集"}) assertTrue(s, all.contains(s));
   }
 
   @Test

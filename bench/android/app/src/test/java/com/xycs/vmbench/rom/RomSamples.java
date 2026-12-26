@@ -12,6 +12,39 @@ public final class RomSamples {
     return RomKit.zip(true, "META-INF/com/android/metadata", RomKit.b("pre-device=PKX110\n"), "payload.bin", pay);
   }
 
+  private static final String[] OPLUS = {"my_bigball", "my_manifest", "my_product", "product", "system", "system_ext"};
+
+  /** 可以拿来导入的 OTA 包：分区齐、每个都有校验，镜像都很小。system 是 ext4，别的是 erofs */
+  public static byte[] oplusOta() throws Exception {
+    RomKit.Pay pay = new RomKit.Pay();
+    for (String n : OPLUS) pay.part(n, image(n), "xz", "zero", "raw");
+    return RomKit.zip(true, "META-INF/com/android/metadata", RomKit.b("pre-device=PJD110\n"), "payload.bin", pay.part("modem", new byte[4096], "raw").done());
+  }
+
+  public static byte[] image(String part) throws Exception {
+    return RomKit.pad(RomKit.res(part.equals("system") ? "ext4.img.xz" : "erofs-lz4-big.img.xz"), 4096);
+  }
+
+  /** 上面那个包的检查结果：黄，能导入 */
+  public static RomReport oplusReport(byte[] ota) throws Exception {
+    RomReport r = report(RomReport.Result.YELLOW);
+    RomPackage p = RomKit.open(ota, "x.zip");
+    StringBuilder b = new StringBuilder("vmrom-facts 1\n");
+    for (String n : new String[] {"system", "system_ext", "product", "my_bigball", "my_manifest", "my_product"})
+      b.append("part ").append(n).append(' ').append(p.parts.get(n).size).append(' ').append(RomExtract.hex(p.parts.get(n).sha)).append('\n');
+    r.slot = RomSlot.parse(b.append("blank my_company\nid ").append(p.id)
+        .append("\nname ColorOS / OxygenOS / realme UI 16.0.7\nmodel PJD110\nsdk 36\nresult YELLOW\nfix vndk\napexdir /system_ext/apex\nvndk none\nneed-vndk 34\nneed-vendor-ndk 34\nend\n").toString());
+    return r;
+  }
+
+  /** 查完能不能导入由它说；why 是 null 就是能 */
+  public static RomReport refused(RomReport r, String why) throws Exception {
+    java.lang.reflect.Constructor<RomSlot> c = RomSlot.class.getDeclaredConstructor(String.class);
+    c.setAccessible(true);
+    r.slot = c.newInstance(why);
+    return r;
+  }
+
   /** 真的过一遍规则：GREEN、YELLOW、RED、UNKNOWN */
   public static RomReport report(RomReport.Result want) throws Exception {
     RomRulesTest t = new RomRulesTest();

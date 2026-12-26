@@ -19,6 +19,10 @@ final class RomPackage {
     String kind = "";
     /** 能读的文件系统，读不了是 null */
     RomFs fs;
+    /** 整个分区的内容；没去看的是 null */
+    Src src;
+    /** 包里写的整个分区的 SHA-256；没写是 null */
+    byte[] sha;
     /** 是装文件的分区却读不了：原因 */
     String why;
     /** 里面没有看（增量的、压缩着的），可能装着文件 */
@@ -36,6 +40,8 @@ final class RomPackage {
   boolean partial;
   /** 是 OTA 包（payload.bin） */
   boolean ota;
+  /** OTA 包清单的 SHA-256：认是不是同一个包。别的格式是空的 */
+  String id = "";
   final Map<String, Part> parts = new TreeMap<>();
   /** OTA 包自己写的说明（META-INF/com/android/metadata）：机型、版本 */
   final Map<String, String> meta = new LinkedHashMap<>();
@@ -134,6 +140,7 @@ final class RomPackage {
     format = "OTA 完整包（payload.bin）";
     PayloadBin p = new PayloadBin(f, cache, guard, seen);
     ota = true;
+    id = p.id;
     partial = p.partial;
     if (partial) format = "OTA 包（payload.bin，没更新的分区不带）";
     int deltas = 0;
@@ -147,6 +154,7 @@ final class RomPackage {
     for (PayloadBin.Part x : p.parts) {
       boolean look = p.dynamic.contains(x.name()) || RomKnow.isFilePart(x.name()) || all && !RomKnow.isOther(x.name());
       add(x.name(), x, look && x.delta == 0);
+      parts.get(key(x.name())).sha = x.whole;
       // 看不了里面是不是文件系统：不是固件就当成是，不能悄悄漏掉
       if (look && x.delta > 0 && !RomKnow.FIRMWARE.contains(x.name())) blind(x.name(), "是增量的，要有旧版本才能还原");
     }
@@ -208,6 +216,7 @@ final class RomPackage {
     if (!look || s.size() == 0) return;
     try {
       if (SparseSrc.is(s)) p.size = (s = sparse(s)).size();
+      p.src = s;
       p.kind = RomFs.kind(s);
       p.fs = RomFs.open(s, cache, guard);
       if (p.fs == null) p.why = "认不出是什么文件系统";

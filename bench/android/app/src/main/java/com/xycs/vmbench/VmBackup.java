@@ -79,12 +79,15 @@ final class VmBackup {
   static void write(VmStore st, VmConfig c, SnapshotStore.Snap snap, OutputStream raw, SparseFiles.Progress pr) throws IOException {
     File src = c.dir;
     String system = c.system, info, root = c.root;
+    boolean net = c.net;
     if (snap != null) {
       if (snap.broken != null) throw new IOException("这份快照用不了：" + snap.broken);
       src = snap.dir;
       system = snap.system;
       info = snap.info;
       root = snap.root;
+      String now = st.findSystem(system, info);
+      if (now != null && st.isMaker(now) && !st.isMaker(c)) net = false;  // 上网是给现在这个系统开的，不是给快照里的厂商系统
     } else {
       String why = SnapshotStore.blocked(c);
       if (why != null) throw new IOException(why);
@@ -102,7 +105,7 @@ final class VmBackup {
     try {
       JSONObject o = new JSONObject();
       o.put("type", MAGIC).put("v", 1).put("name", c.name).put("system", gsi ? "gsi" : VmConfig.STOCK).put("systemInfo", info)
-          .put("root", root).put("cpus", c.cpus).put("memMb", c.memMb).put("res", c.res).put("dpi", c.dpi).put("net", c.net)
+          .put("root", root).put("cpus", c.cpus).put("memMb", c.memMb).put("res", c.res).put("dpi", c.dpi).put("net", net)
           .put("autoEnter", c.autoEnter).put("created", System.currentTimeMillis())
           .put("dataLen", ud.length()).put("used", SparseFiles.dataBytes(ud));
       z.putNextEntry(new ZipEntry(HEAD));

@@ -1,0 +1,273 @@
+package com.xycs.vmbench.rom;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
+
+/**
+ * 一个厂商包导入后要记住的事。写成系统目录里的 ROM 文件，只记从包里读到的事实（分区、校验、包里有没有某样东西），
+ * 不记做法：开机时要怎么挂、写哪些属性，由 {@link #plan} 每次开机现拼，以后改了做法不用重新导入。
+ *
+ * <p>现在只认 OPLUS 的样子（一加、OPPO、realme）：system、system_ext、product 和一组 my_*，my_* 先挂到 /mnt/vendor 再绑定到根目录。
+ */
+public final class RomSlot {
+  private static final String HEAD = "vmrom-facts 1";
+  /** 原版安卓 14 的 system.img 作为拿 VNDK 的来源时，这块盘的名字。不能叫 system，vinit 会把它挂到 /system 上 */
+  public static final String VNDK_DISK = "vndksrc";
+  /** 除了包里的分区还要几块盘：vendor、拿 VNDK 的原版 system、userdata、init_boot */
+  private static final int OUR_DISKS = 4;
+  /** 「要处理」里导入和开机时会处理的，或者先开机看看再说的。别的一样没处理，导入了也肯定开不了 */
+  private static final List<String> HANDLED = java.util.Arrays.asList(
+      "pkg.android", "vndk", "vndk.list", "hal.known", "init.critical", "init.reboot", "init.abi32");
+
+  static final class Part {
+    final String name, sha;
+    final long size;
+
+    Part(String name, long size, String sha) {
+      this.name = name;
+      this.size = size;
+      this.sha = sha;
+    }
+  }
+
+  /** 不能导入的原因；null = 可以 */
+  public final String why;
+  /** 按挂盘的顺序：system、system_ext、product，然后 my_* */
+  final List<Part> parts = new ArrayList<>();
+  /** 包里没有、开机时放空目录的 */
+  final List<String> blank = new ArrayList<>();
+  /** 别的事实。同一个名字可以有几行（group、passwd） */
+  final Map<String, List<String>> facts = new LinkedHashMap<>();
+
+  private RomSlot(String why) {
+    this.why = why;
+  }
+
+  // ---- 从检查结果来 ----
+
+  static RomSlot of(RomFacts f, RomReport r) throws IOException {
+    String why = refuse(f, r);
+    RomSlot s = new RomSlot(why);
+    if (why != null) return s;
+    Map<String, Part> my = new TreeMap<>();
+    for (RomPackage.Part p : f.pkg.parts.values())
+      if (RomKnow.isSystemPart(p.name)) my.put(p.name, new Part(p.name, p.size, RomExtract.hex(p.sha)));
+    for (String n : new String[] {"system", "system_ext", "product"}) s.parts.add(my.remove(n));
+    s.parts.addAll(my.values());
+    s.blank.addAll(f.blank);
+    s.put("id", f.pkg.id);
+    s.put("name", r.system);
+    s.put("model", r.model);
+    s.put("sdk", "" + r.sdk);
+    s.put("result", r.result.name());
+    StringBuilder fix = new StringBuilder();
+    for (RomReport.Item i : r.items) if (i.state == RomReport.State.FIX) fix.append(fix.length() == 0 ? "" : ",").append(i.id);
+    if (fix.length() > 0) s.put("fix", fix.toString());
+    // init 从哪个目录找 APEX；要补的 VNDK 也放那里
+    s.put("apexdir", f.tree.list("/system_ext/apex").isEmpty() ? "/system/apex" : "/system_ext/apex");
+    boolean has = false;
+    StringBuilder vndk = new StringBuilder();
+    for (String a : f.apexes.values()) {
+      has |= a.equals("com.android.vndk.v" + RomKnow.VNDK);
+      if (a.startsWith("com.android.vndk.v")) vndk.append(vndk.length() == 0 ? "" : ",").append(a.substring(18));
+    }
+    s.put("vndk", vndk.length() == 0 ? "none" : vndk.toString());
+    if (!has) s.put("need-vndk", RomKnow.VNDK);
+    if (!f.ndk.contains(RomKnow.VNDK)) s.put("need-vendor-ndk", RomKnow.VNDK);
+    // 比 my_company 还后读的只有它；有的话我们写的属性可能被它盖掉，开机日志里要说
+    if (f.tree.find("/my_product/special/build.prop") != null) s.put("special", "1");
+    if (!f.overlays.isEmpty()) s.put("product-overlay", String.join(",", f.overlays));
+    s.ids("group", f.tree.text("/vendor/etc/group"), 3);
+    s.ids("passwd", f.tree.text("/vendor/etc/passwd"), 4);
+    return s;
+  }
+
+  private static String refuse(RomFacts f, RomReport r) {
+    if (!f.pkg.ota) return "现在只能导入 OTA 完整包（里面有 payload.bin）";
+    if (r.result == RomReport.Result.RED) return "检查结果是红：有补不了的东西，导入了也开不了机";
+    if (r.result == RomReport.Result.UNKNOWN) return "检查没有结论，还不能导入";
+    int n = 0;
+    boolean my = false;
+    for (RomPackage.Part p : f.pkg.parts.values()) {
+      if (!RomKnow.isSystemPart(p.name)) continue;
+      n++;
+      if (p.name.matches("my_[a-z0-9_]{1,37}")) my = true;
+      else if (!p.name.matches("system|system_ext|product")) return OTHERS;
+      if (p.fs == null || p.src == null || p.size == 0) return "分区 " + p.name + " 读不出来";
+      if (p.sha == null) return "包里没写分区 " + p.name + " 的校验，解出来对不对没法核对";
+    }
+    if (!my) return OTHERS;
+    for (String x : new String[] {"system_ext", "product"}) if (!f.pkg.parts.containsKey(x)) return "包里没有 " + x + " 分区";
+    if (!f.lack.isEmpty() || !f.away.isEmpty()) return "包里缺分区：" + RomFacts.some(f.lack.isEmpty() ? f.away : f.lack, 6);
+    if (!f.tableRead() || f.fstabs.isEmpty()) return "没有读到挂载表，不知道要怎么挂";
+    String odd = f.oddMount();
+    if (odd != null) return "它的挂载方式和见过的不一样，还不会挂：" + RomReport.plain(odd);
+    if (n + OUR_DISKS > RomKnow.DISKS) return "分区太多：要 " + (n + OUR_DISKS) + " 块盘，现在最多 " + RomKnow.DISKS + " 块";
+    for (RomReport.Item i : r.items) if (i.state == RomReport.State.FIX && !HANDLED.contains(i.id)) return "「" + i.title + "」要处理，App 还不会";
+    return null;
+  }
+
+  private static final String OTHERS = "现在只能导入一加、OPPO、realme 的包，别家的还没有做";
+
+  /**
+   * 厂商给自己加的用户组（vendor_*，编号在安卓留给 vendor 的 2900–2999、5000–5999 里）。system 里的权限表会用到，
+   * 我们的 vendor 里没有：认不出的组会让应用起不来。只要名字和编号，别的不抄
+   */
+  private void ids(String what, String text, int fields) {
+    if (text == null) return;
+    for (String l : text.split("\n")) {
+      String[] w = l.trim().split(":", -1);
+      if (w.length < fields || !w[0].matches("vendor_[a-z0-9_]{1,24}") || !w[2].matches("29\\d\\d|5\\d\\d\\d")) continue;
+      List<String> have = facts.get(what);
+      if (have != null && have.size() >= 64) return;
+      if (what.equals("group")) put(what, w[0] + "::" + w[2] + ":");
+      else if (w[3].matches("29\\d\\d|5\\d\\d\\d")) put(what, w[0] + "::" + w[2] + ":" + w[3] + "::/:/bin/sh");
+    }
+  }
+
+  private void put(String k, String v) {
+    facts.computeIfAbsent(k, x -> new ArrayList<>()).add(RomReport.plain(v));
+  }
+
+  // ---- ROM 文件 ----
+
+  public String text() {
+    StringBuilder b = new StringBuilder(HEAD).append('\n');
+    for (Part p : parts) b.append("part ").append(p.name).append(' ').append(p.size).append(' ').append(p.sha).append('\n');
+    for (String n : blank) b.append("blank ").append(n).append('\n');
+    for (Map.Entry<String, List<String>> e : facts.entrySet()) for (String v : e.getValue()) b.append(e.getKey()).append(' ').append(v).append('\n');
+    return b.append("end\n").toString();
+  }
+
+  /** 读回 ROM 文件。看不懂、没写完是 null */
+  public static RomSlot parse(String text) {
+    RomSlot s = new RomSlot(null);
+    String[] l = text.split("\n");
+    if (!l[0].equals(HEAD) || !l[l.length - 1].equals("end")) return null;
+    for (int i = 1; i < l.length - 1; i++) {
+      String[] w = l[i].split(" ", 2);
+      if (w.length < 2) return null;
+      if (w[0].equals("part")) {
+        String[] p = w[1].split(" ");
+        if (p.length != 3 || !p[0].matches("[a-z0-9_]{1,40}") || !p[1].matches("\\d{1,15}") || !p[2].matches("[0-9a-f]{64}")) return null;
+        s.parts.add(new Part(p[0], Long.parseLong(p[1]), p[2]));
+      } else if (w[0].equals("blank")) {
+        if (!w[1].matches("my_[a-z0-9_]{1,37}")) return null;
+        s.blank.add(w[1]);
+      } else {
+        s.put(w[0], w[1]);
+      }
+    }
+    return s.parts.isEmpty() ? null : s;
+  }
+
+  String fact(String k) {
+    List<String> l = facts.get(k);
+    return l == null ? "" : l.get(0);
+  }
+
+  // ---- 给别处用的 ----
+
+  /** 分区的名字，按挂盘的顺序。第一个是 system */
+  public List<String> names() {
+    List<String> l = new ArrayList<>();
+    for (Part p : parts) l.add(p.name);
+    return l;
+  }
+
+  /** 这个分区的镜像应该多大 */
+  public long size(String name) {
+    for (Part p : parts) if (p.name.equals(name)) return p.size;
+    return -1;
+  }
+
+  public long bytes() {
+    long n = 0;
+    for (Part p : parts) n += p.size;
+    return n;
+  }
+
+  /** 给人看的名字，比如「CPH2649 · ColorOS / OxygenOS / realme UI 16.0.7」。没有括号：说明里从括号起是另一段 */
+  public String title() {
+    String s = (fact("model") + " · " + fact("name")).replaceAll("[（）()\\p{Cntrl}]", " ").replaceAll("^ · | · $", "").trim();
+    return s.isEmpty() ? "厂商系统" : s.length() > 60 ? s.substring(0, 60).trim() : s;
+  }
+
+  public int sdk() {
+    return fact("sdk").matches("\\d{1,4}") ? Integer.parseInt(fact("sdk")) : 0;
+  }
+
+  /** 开机日志里写的一行，看日志时知道是什么包 */
+  public String note() {
+    return "厂商包 " + title() + "，API " + sdk() + "，" + parts.size() + " 个分区" + (blank.isEmpty() ? "" : "，按空的算 " + String.join("、", blank))
+        + "，检查结果 " + fact("result").toLowerCase(Locale.ROOT) + "（" + fact("fix") + "），包里的 VNDK " + fact("vndk")
+        + (facts.containsKey("special") ? "，有 my_product/special（我们写的属性可能被它盖掉）" : "")
+        + (facts.containsKey("product-overlay") ? "，没有叠加 " + fact("product-overlay") : "");
+  }
+
+  /**
+   * 开机时给 vinit 的挂载清单（/rom/plan，格式见 android/vinit/rom.h）。
+   *
+   * <p>属性写进 my_company/build.prop：OPLUS 的 init 在 system、vendor、product 之后还要读一串 my_*，my_company 差不多最后，
+   * 官方 OTA 包里又没有它。命令行里的 vm.prop.* 由 vinit 接在最后，比这里的还大。
+   */
+  public String plan() {
+    StringBuilder b = new StringBuilder("vmrom 1\n");
+    List<String> my = new ArrayList<>();
+    for (Part p : parts) if (p.name.startsWith("my_")) {
+      my.add(p.name);
+      b.append("disk ").append(p.name).append(" /mnt/vendor/").append(p.name).append('\n');
+    }
+    for (String n : blank) {
+      my.add(n);
+      b.append("empty /mnt/vendor/").append(n).append('\n');
+    }
+    Collections.sort(my);
+    for (String n : my) b.append("bind /mnt/vendor/").append(n).append(" /").append(n).append('\n');
+    if (facts.containsKey("need-vndk"))
+      b.append("apex ").append(VNDK_DISK).append(" /system/apex/com.android.vndk.current.apex ").append(fact("apexdir").equals("/system/apex") ? "/system/apex" : "/system_ext/apex")
+          .append(" com.android.vndk.v").append(RomKnow.VNDK).append(".apex\n");
+    if (facts.containsKey("need-vendor-ndk")) b.append("vendor-ndk ").append(RomKnow.VNDK).append('\n');
+    for (String p : PROPS) b.append("prop ").append(p).append('\n');
+    List<String> group = new ArrayList<>(facts.getOrDefault("group", Collections.emptyList())),
+        user = new ArrayList<>(facts.getOrDefault("passwd", Collections.emptyList()));
+    for (String[] d : GROUPS) {
+      if (named(group, d[0]) || named(user, d[0])) continue;
+      group.add(d[0] + "::" + d[1] + ":");
+      user.add(d[0] + "::" + d[1] + ":" + d[1] + "::/:/bin/sh");
+    }
+    for (String l : group) b.append("group ").append(l).append('\n');
+    for (String l : user) b.append("passwd ").append(l).append('\n');
+    return b.append("end\n").toString();
+  }
+
+  private static boolean named(List<String> l, String name) {
+    for (String s : l) if (s.startsWith(name + ":")) return true;
+    return false;
+  }
+
+  /** 要不要拿原版安卓 14 的 system.img 当一块盘 */
+  public boolean needsVndk() {
+    return facts.containsKey("need-vndk");
+  }
+
+  /** 权限表里用到、不能没有的两个组。编号和 OPLUS 的 vendor 一样 */
+  private static final String[][] GROUPS = {{"vendor_launcher", "2988"}, {"vendor_saures", "2989"}};
+
+  /** 厂商系统在我们这里都要带的属性 */
+  static final String[] PROPS = {
+      // 厂商自己给虚拟机（Cuttlefish）留的开关：不去调高通的性能库，那个库在这里一调就崩。
+      // 它会让画面密度改看 androidboot.lcd_density，所以那个参数要一起给，见 VmEngine.bootKernel；还会把认不出的组换成 system 组，所以上面的组不能少
+      "ro.soc.model=vsoc_arm64",
+      // 和我们的 vendor 一样：按出厂就是安卓 14 的机器对待
+      "ro.product.first_api_level=34",
+      "ro.mediaserver.64b.enable=true",
+      // 厂商给日志限了流，查问题时要全的
+      "ro.logd.flowctrl.on=0", "persist.logd.flowctrl.on=0", "ro.logd.log.load.on=0", "persist.logd.log.load.on=0", "ro.logd.size=4M"};
+}

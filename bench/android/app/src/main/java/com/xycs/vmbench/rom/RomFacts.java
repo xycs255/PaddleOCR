@@ -331,6 +331,23 @@ final class RomFacts {
   /** 有一张挂载表看得到名字、打不开 */
   private boolean tableLost;
 
+  /**
+   * 挂载表里有没有导入以后不会挂的：叠加到系统上的，或者 my_* 不是「挂到 /mnt/vendor/my_*，再绑定到 /my_*」。
+   * 返回第一处，没有是 null。
+   */
+  String oddMount() {
+    for (RomText.Mount m : table) {
+      String to = RomRoots.clean(m.to), from = m.from.get(0);
+      if (to == null) return m.to;
+      String[] w = to.substring(1).split("/");
+      if (m.overlay && !RomKnow.isVendorPart(w[0])) return "叠加 → " + to;
+      String n = last(from);
+      if (!n.startsWith("my_") || from.contains("/data/") || RomKnow.isVendorPart(w[0])) continue;
+      if (!to.equals("/" + n) && !to.equals("/mnt/vendor/" + n)) return from + " → " + to;
+    }
+    return null;
+  }
+
   private void readFstab() throws IOException {
     long size = 0;
     for (String d : new String[] {"/vendor/etc", "/odm/etc", "/system/etc"}) {

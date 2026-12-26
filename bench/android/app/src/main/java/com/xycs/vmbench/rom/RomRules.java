@@ -163,7 +163,7 @@ final class RomRules {
   }
 
   static String headline(Result r, List<Item> items) {
-    int no = 0, base = 0, fix = 0, unsure = 0, adapt = 0;
+    int no = 0, base = 0, fix = 0, unsure = 0;
     boolean unread = false;
     List<String> must = new ArrayList<>();
     for (Item i : items) {
@@ -172,7 +172,6 @@ final class RomRules {
         if (NEED_BASE.contains(i.id)) base++;
       }
       if (i.state == State.FIX) fix++;
-      if (i.state == State.ADAPT) adapt++;
       if (i.state != State.UNSURE) continue;
       unsure++;
       for (Rule x : TABLE) {
@@ -181,13 +180,13 @@ final class RomRules {
         unread |= i.unread;
       }
     }
-    // 不写「只差」「都知道怎么补」：适配还没做，做了也不保证能开
+    // 不写「只差」「都知道怎么补」：补了也不保证能开。App 会不会补，由导入那边说（RomSlot.why）
     switch (r) {
       case GREEN:
         return "没查到明显缺的东西" + (unsure > 0 ? "，有 " + unsure + " 项不确定" : "") + "。"
-            + (adapt > 0 ? "通用适配 App 还没有做，" : "") + "能不能开机要试了才知道";
+            + "能不能开机要试了才知道";
       case YELLOW:
-        return "有 " + fix + " 处要处理，有办法试，但 App 还没有做，做了也不一定行";
+        return "有 " + fix + " 处要处理，有办法试，处理了也不一定能开机";
       case RED:
         return no == base ? "现在的底座配不上这个系统，要等安卓 16 的底座" : "有 " + no + " 样东西补不了";
       default:
@@ -230,7 +229,7 @@ final class RomRules {
     if (!f.unknown.isEmpty()) return say(State.UNSURE, "有不认识的分区，里面没有查。不知道开机要不要用").with(f.unknown).unread();
     String spare = f.spares.isEmpty() ? "" : "。包里没有 " + RomFacts.some(f.spares, 6) + "，没有也行，不用管";
     if (ok.size() == 1) return say(State.HAVE, (f.blank.isEmpty() ? "只有一个 system，和 GSI 一样" : "包里系统这一边只有一个 system") + spare).with(ok);
-    return say(State.ADAPT, "导入的系统现在只会挂 system，另外几个也要挂上" + spare).with(ok);
+    return say(State.ADAPT, "不止 system 一个，另外几个开机时也要挂上" + spare).with(ok);
   }
 
   private static Say blank(RomFacts f) {
@@ -296,7 +295,7 @@ final class RomRules {
     }
     if (!e.isEmpty()) {
       for (String o : own) e.add(o + "：没看到怎么叠");
-      return say(State.ADAPT, "开机时要照着再挂一遍，现在还不会" + (own.isEmpty() ? "" : "。有的分区没看到怎么叠")
+      return say(State.ADAPT, "开机时要照着再挂一遍" + (own.isEmpty() ? "" : "。有的分区没看到怎么叠")
           + (f.fstabs.isEmpty() || !f.tableRead() ? "。挂载表没读全，可能还有别的" : "")).with(e);
     }
     // 单独一个 system（GSI）本来就没有挂载表

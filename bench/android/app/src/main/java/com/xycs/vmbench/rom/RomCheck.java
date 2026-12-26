@@ -90,7 +90,9 @@ public final class RomCheck {
       RomReport.Result r = RomRules.result(items, RomRules.TABLE);
       guard.tick();
       st.step("完成", 100);
-      return report(f, items, r, (System.nanoTime() - t) / 1000000);
+      RomReport rep = report(f, items, r, (System.nanoTime() - t) / 1000000);
+      rep.slot = RomSlot.of(f, rep);
+      return rep;
     } catch (RomException e) {
       throw e;
     } catch (OutOfMemoryError e) {

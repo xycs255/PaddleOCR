@@ -232,6 +232,19 @@ public class BootDoctorTest {
     assertTrue("程序自己要的重启照样跟着", d.next(v(Kind.ASKED, ""), false, true, ALL, LATE).again);
   }
 
+  /** 厂商系统：也不换方式、不说下次换，停掉的也一样 */
+  @Test public void aTrialBootIsNotRecovered() {
+    BootDoctor d = new BootDoctor(null);
+    d.trial = true;
+    BootDoctor.Plan p = d.next(v(Kind.PANIC, ""), false, false, ALL, LATE);
+    assertFalse(p.again);
+    assertNull(p.remedy);
+    assertTrue(p.text, p.text.contains("厂商的系统还在试"));
+    assertNull(d.stalled(v(Kind.STALLED, ""), ALL, LATE));
+    assertEquals(NONE, d.off);
+    assertFalse(d.gpuFirst(v(Kind.LOOP, "")));
+  }
+
   /** 开了很久没动静、用户停掉的：不自动开，只定下次先换哪一样；接着又停，再换下一样 */
   @Test public void stalled() {
     BootVerdict s = v(Kind.STALLED, "");

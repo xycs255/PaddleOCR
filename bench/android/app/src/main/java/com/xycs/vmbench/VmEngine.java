@@ -7,6 +7,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.text.TextUtils;
+import com.xycs.vmbench.rom.RomSlot;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -108,7 +109,7 @@ public final class VmEngine {
   private static final int MAX_LOG_CHARS = 300_000;
   private static final int BOOT_HEAD_CHARS = 40_000;
   private static final java.util.regex.Pattern KEY_LINE = java.util.regex.Pattern.compile(
-      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/(?:system/etc/init/hw|init\\.rc)|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done|VMGPU |图形方式：|vinit: GPU 直通|kgslpt: |vinit: (?:fps|hwc3) |屏幕刷新率：");
+      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/(?:system/etc/init/hw|init\\.rc)|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done|VMGPU |图形方式：|vinit: GPU 直通|kgslpt: |vinit: (?:fps|hwc3|rom) |vinit: 失败|屏幕刷新率：");
   /** 日志页「出错」里列的行 */
   public static final java.util.regex.Pattern ERR_LINE = java.util.regex.Pattern.compile(
       "Kernel panic|BUG:|Oops|FATAL|InitFatalReboot|received signal|exited with status [1-9]|失败|出错|崩溃|注意：|Segmentation fault|Unable to|cannot |Failed to mount|G2 [a-z0-9_.]+ FAIL|VMGPU FAIL");
@@ -180,6 +181,7 @@ public final class VmEngine {
   public final GsiDownloads gsi;
   /** 「ROM 检查」：只读一个文件，和虚拟机、后台活都不冲突，只和测速错开 */
   public final RomScan rom;
+  public final RomImport romImport;
   // 复制 / 修补等后台活：同时只有一件（runJob）。jobAll > 0 时有进度；jobCancel 由做事的代码在循环里看
   public volatile String job;
   public volatile long jobDone, jobAll;
@@ -481,6 +483,8 @@ public final class VmEngine {
     if (dlDone > 0) dlError = DownloadRetry.PAUSED;  // 上次下到一半 App 没了：当成暂停，别一打开就自己用流量接着下
     gsi = new GsiDownloads(this);
     rom = new RomScan(this);
+    romImport = new RomImport(this);
+    romLog = new RomLog(shareDir());
     if (gone != null) {
       memHintKeep(gone);
       appGoneKeep(gone);
@@ -1090,6 +1094,7 @@ public final class VmEngine {
     } else if (mine) {
       for (String l : lines()) out.write((l + "\n").getBytes(StandardCharsets.UTF_8));
     }
+    if (c != null) romLog.write(c, out);
     File gfx = new File(ctx.getFilesDir(), "vmgfx.log");
     if (mine && gfx.length() > 0) {
       try (RandomAccessFile r = new RandomAccessFile(gfx, "r")) {
@@ -1777,6 +1782,7 @@ public final class VmEngine {
     if (!store.image.ready() && store.needsStock(c.system)) return "还没下载系统";
     if (c.isGsi() && store.gsiOf(c) == null) return "它用的导入系统已经删了，在设置里换一个系统或重新导入";
     if (job != null) return job + "，等它做完";
+    if (romImport.active) return "正在导入厂商系统，等它做完再开机";  // 它占着所有大核和不少内存
     if (SnapshotStore.pending(c)) return RESTORE_PENDING;
     if (wantsCohostAll() && Boolean.FALSE.equals(HostFacts.phantomLimitOff()))
       return "同址模式（cohost=all）要先在系统「开发者选项」里停用子进程限制（不然进程一多就被杀）；也可以把运行模式改回安全模式，并把附加内核参数里的 cohost=all 去掉";
@@ -1971,6 +1977,7 @@ public final class VmEngine {
       appendGfxLog();
       post(deviceLine());
       closeLogFile();
+      if (romLogs) romLog.settle(store);
       if (failed || kind == END_CRASHED || asked && gaveUp()) keepFailedLog(c, stage < DONE ? d : null);
       if (kind == END_CRASHED) {
         toast("「" + c.name + "」" + status);
@@ -2081,9 +2088,14 @@ public final class VmEngine {
     }
     SystemImport gsi = store.gsiOf(c);
     guestApi = gsi == null ? 0 : gsi.api();
+    final RomSlot rom = gsi == null ? null : gsi.rom();
+    romLogs = rom != null;
     File userdata = c.userdata();
+    romLog.settle(store);  // 上次 App 被杀了、没来得及搬走的
+    if (rom != null) romLog.begin(ctx, c.id);
     post("「" + c.name + "」：" + store.systemName(c) + " · " + store.summary(c));
-    if (gsi != null) post("系统：导入的 " + gsi.info() + (gsi.ownVendor() ? "（安卓 API " + gsi.api() + "，自带 vendor，内核用 App 的）" : "（vendor、内核用原版的）"));
+    if (rom != null) note(rom.note());
+    else if (gsi != null) post("系统：导入的 " + gsi.info() + (gsi.ownVendor() ? "（安卓 API " + gsi.api() + "，自带 vendor，内核用 App 的）" : "（vendor、内核用原版的）"));
     if (!userdata.exists()) {
       try (RandomAccessFile f = new RandomAccessFile(userdata, "rw")) {
         f.setLength(VmStore.USERDATA_BYTES);
@@ -2127,6 +2139,7 @@ public final class VmEngine {
         if (doctor == null) doctor = newDoctor(c);
         final BootDoctor d = doctor;
         d.measured = labBoot || comparing();
+        d.trial = rom != null;
         boolean noArgs = d.off.contains(BootDoctor.Remedy.ARGS);
         if (!noArgs) d.args = extraArgs();
         bootExtra = noArgs ? "" : d.args;
@@ -2138,7 +2151,7 @@ public final class VmEngine {
           note(GpuGuard.TAG + "这次没用上，" + gpuWhy);
           toast("GPU 直通这次没用上：关机，重开 App 以后再开机才生效");
         }
-        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK));
+        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan());
         if (stopping) return "（准备开机时按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
         post(desc);
@@ -2432,6 +2445,8 @@ public final class VmEngine {
    * 不带的话它们能在开头写一个文件名，让内核去开 App 的别的文件。
    */
   static List<String> diskArgs(AndroidImage image, SystemImport gsi, File userdata, File initBoot) {
+    RomSlot rom = gsi == null ? null : gsi.rom();
+    if (rom != null) return romDisks(image, gsi, rom, userdata, initBoot);
     List<File> ro = new ArrayList<>();
     if (gsi == null) for (String p : AndroidImage.PARTS) ro.add(image.part(p));
     else if (gsi.ownVendor()) for (String p : gsi.parts()) ro.add(gsi.part(p));
@@ -2447,6 +2462,33 @@ public final class VmEngine {
     l.add("ubd" + n + "d=" + initBoot.getPath());
     l.add(names + "userdata,init_boot");
     if (gsi != null) l.add("selinux_permissive=1");
+    return l;
+  }
+
+  /**
+   * 厂商系统的盘：包里的分区都在，vendor 是原版的；最多 16 块，所以不带 system_dlkm。包里没有 VNDK 34 的，把安卓 14 原版的
+   * system.img 也挂上，vinit 从里面拿；它在 vm.disks 里不能也叫 system。my_* 挂在哪由 /rom/plan 说（{@link RomSlot#plan}）。
+   */
+  private static List<String> romDisks(AndroidImage image, SystemImport gsi, RomSlot rom, File userdata, File initBoot) {
+    List<String> names = new ArrayList<>(), files = new ArrayList<>();
+    for (String p : rom.names()) {
+      names.add(p);
+      files.add(gsi.part(p).getPath());
+      if (!p.equals("system")) continue;
+      names.add("vendor");
+      files.add(image.part("vendor").getPath());
+    }
+    if (rom.needsVndk()) {
+      names.add(RomSlot.VNDK_DISK);
+      files.add(image.part("system").getPath());
+    }
+    int ro = names.size();
+    names.addAll(Arrays.asList("userdata", "init_boot"));
+    files.addAll(Arrays.asList(userdata.getPath(), initBoot.getPath()));
+    List<String> l = new ArrayList<>();
+    for (int i = 0; i < files.size(); i++) l.add("ubd" + i + (i < ro ? "rd=" : "d=") + files.get(i));
+    l.add("vm.disks=" + TextUtils.join(",", names));
+    l.add("selinux_permissive=1");
     return l;
   }
 
@@ -2480,6 +2522,10 @@ public final class VmEngine {
         "vm.prop.ro.sf.lcd_density=" + VmStore.autoDpiForWidth(c, guestW),
         // 导航栏：模拟器靠这个属性打开（0 = 没有实体键、显示导航栏）
         "vm.prop.qemu.hw.mainkeys=0"));
+    final RomSlot rom = gsi == null ? null : gsi.rom();
+    // 密度：我们写了 ro.soc.model=vsoc_arm64（RomSlot.PROPS），厂商的画面合成就改看 androidboot.lcd_density，不给会按 280 算。
+    // 后两个是厂商自己留的：第一次开机不先把应用都编译一遍，不进开机向导
+    if (rom != null) cmd.addAll(Arrays.asList("androidboot.lcd_density=" + VmStore.autoDpiForWidth(c, guestW), "androidboot.skip_dex2oat=1", "androidboot.oplus_skipguide=true"));
     if (gfxSock != null) {
       cmd.add("goldfish_pipe=" + gfxSock);
       cmd.add("androidboot.opengles.version=196608");
@@ -2517,13 +2563,13 @@ public final class VmEngine {
     // 只同步改过的页（v129 的修复，默认开）：关掉时告诉内核照旧整段同步；不是同址模式就不带。它不是加速，出问题时不会自动关
     RunMode.injectSyncOff(store.prefs().getBoolean(RunMode.SYNC_PREF, true), cmd, ex);
     // 编译 bpf 程序（开发者选项，默认关）：实验室、测速对比那几次不带，要的是和平时一样的；出了问题自动恢复会先去掉它
-    int jit = gpuSelftest || doctor.measured || doctor.off.contains(BootDoctor.Remedy.JIT) ? 0 : bpfJit();
+    int jit = gpuSelftest || doctor.once() || doctor.off.contains(BootDoctor.Remedy.JIT) ? 0 : bpfJit();
     RunMode.injectKnobs(jit > 0, Arrays.asList(RunMode.JIT_ARG + "=" + RunMode.JIT_VALUES[jit]), cmd, ex);
     // 同址加速（开发者选项，默认关）：最后真是 cohost=all 才补。GPU 转发自检那次不带，免得结果说不清是谁的
     List<String> accel = noAccel ? new ArrayList<>() : RunMode.injectAccel(k -> store.prefs().getBoolean(k, false), cmd, ex);
     refreshBoot(c, cmd, ex, gfxSock != null, guestW, guestH);
     if (gpu) RunMode.injectKnobs(true, GpuPass.args(vmbufSock().getPath(), c.gpuSkiaVk), cmd, ex);
-    RunMode.injectKnobs(store.prefs().getBoolean("verboseBoot", false), RunMode.VERBOSE_LOG_ARGS, cmd, ex);
+    RunMode.injectKnobs(rom != null || store.prefs().getBoolean("verboseBoot", false), RunMode.VERBOSE_LOG_ARGS, cmd, ex);
     // 内核默认把 stub 写进 memfd 再 exec；有的系统（例如更新后的 Android 16）会拒绝 exec memfd，
     // 日志里就是「stub is gone」。stub 的副本随 APK 装在原生库目录，内核直接从文件 exec 它，两边都能走。
     // 想退回 memfd 方式：在「附加内核参数」里写 stub_exe=memfd（这个词只给 App 看，不会传给内核）
@@ -2541,15 +2587,15 @@ public final class VmEngine {
     if (store.prefs().getBoolean(GuestDefaults.PREF_LOCALE, true)) {
       opt.addAll(GuestDefaults.localeProps(android.content.res.Resources.getSystem().getConfiguration().locale, java.util.TimeZone.getDefault().getID()));
     }
-    if (!gpuSelftest && !doctor.measured && !doctor.off.contains(BootDoctor.Remedy.BATTERY) && wantsBattery()) {
+    if (!gpuSelftest && !doctor.once() && !doctor.off.contains(BootDoctor.Remedy.BATTERY) && wantsBattery()) {
       GuestDefaults.Battery b = PhoneSync.read(ctx);
       if (b != null) opt.add(GuestDefaults.BATTERY_ARG + "=" + b.withCharge(PhoneSync.charge(ctx)).line());
     }
-    // 传感器：用户给这台打开了才有。自动恢复、测速那几次不带，和平时开机一样
-    int sensors = gpuSelftest || doctor.measured || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canDevices() ? 0 : dev.maskFor(c);
+    // 传感器：用户给这台打开了才有；厂商系统先不带。自动恢复、测速那几次不带，和平时开机一样
+    int sensors = gpuSelftest || doctor.once() || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canDevices() ? 0 : dev.maskFor(c);
     if (sensors != 0 && guestApi != 29) opt.add("vm.sensors=1");  // vinit 装上 vmsens.so；安卓 10 的驱动不用它
     // 相机也一样：vinit 看到它才留着虚拟机里的相机驱动
-    int lens = gpuSelftest || doctor.measured || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canCamera() ? 0 : cam.lensFor(c, guestApi);
+    int lens = gpuSelftest || doctor.once() || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canCamera() ? 0 : cam.lensFor(c, guestApi);
     if (lens != 0) opt.add(CamHub.arg(lens));
     List<String> noRoom = GuestDefaults.addOptional(opt, cmd, ex);
     // 没放进去的就当没有：不然虚拟机里列着传感器却永远没有数据
@@ -2669,6 +2715,7 @@ public final class VmEngine {
       ui.removeCallbacks(tick);
       ui.post(tick);
       startCpuSampler();
+      if (romLogs) romWatch(p);
       changed();
       try (BufferedReader in = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
         String line;
@@ -3220,6 +3267,7 @@ public final class VmEngine {
   private String gpuBlockedWhy(VmConfig c, int mode, String extra) {
     if (!c.gpuPass()) return null;
     if (store.apiOf(c) > 0) return GpuPass.OLD_SYSTEM;
+    if (store.isMaker(c)) return MAKER_GFX;
     CohostGuard.Note n = gpuFailure(c);
     List<String> ex = Arrays.asList(extra.split("\\s+"));
     return GpuPass.blocked(RunMode.wantsCohostAll(mode, ex), nativeLib(GpuPass.DRIVER).isFile(), n != null ? n.text : null);
@@ -3362,6 +3410,7 @@ public final class VmEngine {
   public String cannotGpuCheck(VmConfig c) {
     if (!nativeLib(GpuPass.DRIVER).isFile() || !nativeLib(GpuPass.HELLO).isFile()) return GpuPass.NO_DRIVER;
     if (store.apiOf(c) > 0) return GpuPass.OLD_SYSTEM;
+    if (store.isMaker(c)) return MAKER_GFX;
     return cannotCohostCheck(c);
   }
 
@@ -3568,6 +3617,8 @@ public final class VmEngine {
       String[] f = line.split(" ");
       if (f.length > 2) kernelVersion = f[2];
     }
+    // 控制台一起来就开始收系统日志：厂商系统开不了机，原因多半在那里面
+    if (romLogs && line.contains("starting service 'console'")) send(RomLog.command("log"));
     if (line.contains("Service 'surfaceflinger'") && LogDigest.Reboots.ENDED.matcher(line).find()) {
       sfDeaths++;
       if (loopShown()) return;
@@ -3577,6 +3628,7 @@ public final class VmEngine {
     if (line.contains("Service 'zygote'") && LogDigest.Reboots.ENDED.matcher(line).find()) {
       zygoteDeaths++;
       if (zygoteDeaths <= 3) autoDiagnose();
+      if (romLogs && zygoteDeaths == 2) send(RomLog.command("diag zygote"));
       if (sfDeaths > 0 || loopShown()) return;
       setStatus("zygote 退出了 " + zygoteDeaths + " 次，正在重启（停在：" + STAGES[stage][1] + "）", ERR);
       return;
@@ -3633,6 +3685,9 @@ public final class VmEngine {
           for (Listener l : listeners) l.onBooted(c);
         });
         final Process bootedVm = vm;
+        if (romLogs) ui.postDelayed(() -> {
+          if (vm == bootedVm && bootedVm != null) send(RomLog.stopCommand());
+        }, 180000);
         ui.postDelayed(this::autoDiagnose, 5000);
         // 再来一次：第一次那会儿 logd 里的东西可能还没出来，也方便对照（有别的操作在跑就算了，免得抢 CPU、扰乱它们的输出）
         ui.postDelayed(() -> {
@@ -3654,6 +3709,20 @@ public final class VmEngine {
         setStatus("启动中", WORK);
       }
     }
+  }
+
+  // ---- 厂商系统（RomImport 导入的）的日志 ----
+
+  private static final String MAKER_GFX = "厂商系统先只用兼容图形";
+  private final RomLog romLog;
+  /** 这次开的是厂商系统：系统日志一直往共享目录里写 */
+  private volatile boolean romLogs;
+
+  /** 几分钟到不了桌面：看几眼卡在哪，写进共享目录，不打扰控制台 */
+  private void romWatch(Process p) {
+    for (int s : RomLog.LOOK_SEC) ui.postDelayed(() -> {
+      if (vm == p && !stopping && stage >= SHELL_STAGE && stage < DONE) send(RomLog.command("diag " + s + "s"));
+    }, s * 1000L);
   }
 
   /** 这次开机进了 KernelSU 安全模式（模块全停用了） */

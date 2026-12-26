@@ -15,7 +15,7 @@ final class Guard {
 
   void tick() throws RomException {
     if (cancel) throw new RomException(RomException.Kind.CANCELLED, "已取消");
-    if (System.nanoTime() - end > 0) throw new RomException(RomException.Kind.TIMEOUT, "检查用的时间太长，已经停下");
+    if (System.nanoTime() - end > 0) throw new RomException(RomException.Kind.TIMEOUT, "用的时间太长，已经停下");
   }
 
   /** 给别人的解压器喂数据用：每读一点就问一次。它们在里面绕很久也停得下来（比如一段里塞一百万个空块） */

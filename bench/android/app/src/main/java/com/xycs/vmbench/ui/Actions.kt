@@ -300,9 +300,14 @@ fun switchSystemConfirm(c: VmConfig, want: String, onDone: () -> Unit = {}) {
     return
   }
   if (refuseModify(c)) return
-  AppState.confirm("换系统会清空应用和文件", snapWords(c) { n, _ -> "$n 份快照不删，恢复时系统会一起换回来。" }.ifEmpty { "还没有快照，换了就回不来。" }, "清空并换", danger = true) {
+  AppState.confirm("换系统会清空应用和文件", snapWords(c) { n, _ -> "$n 份快照不删，恢复时系统会一起换回来。" }.ifEmpty { "还没有快照，换了就回不来。" } +
+    (if (store.isMaker(want) && !store.isMaker(c)) "这是厂商的系统，换好后先不让它上网、也不装 Root，要用再到「设置」里打开。" else ""), "清空并换", danger = true) {
     if (refuseModify(c)) return@confirm
     engine.runJob("换系统", {
+      if (store.isMaker(want) && !store.isMaker(c)) {  // 和新建时一样
+        c.net = false
+        c.root = VmConfig.ROOT_NONE
+      }
       c.system = want
       c.save()
       store.factoryReset(c)

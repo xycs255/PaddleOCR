@@ -1,0 +1,433 @@
+// 厂商整套系统（v156）：分区比谷歌的多十来个（/my_product 这些），怎么挂由 App 写在 initramfs 的 /rom/plan 里，这里照着做。
+// 没有这个文件时，下面的函数除了找一次文件什么也不做。由 vinit.c 包含，离线测试 rom-test.sh。
+//
+//   vmrom 1                                第一行，版本
+//   disk <名字> /mnt/vendor/my_X           这块盘不在 main() 的循环里挂（那时 /mnt 还没有，挂上也会被盖住），之后只读挂到这里
+//   empty /mnt/vendor/my_X                 建个空目录
+//   bind /mnt/vendor/my_X /my_Y
+//   apex <盘> <盘里的文件> <目录> <文件名>    给 /system_ext/apex 或 /system/apex 添一个文件，盘用完就卸
+//   vendor-ndk <版本>                      /system_ext 的 VINTF 清单里没有就补
+//   prop <名字>=<值>                       写进 my_company 的 build.prop：init 最后才读它，盖得过别的分区
+//   group <一行> / passwd <一行>            接到 /vendor/etc 的同名文件后面
+//   end                                    最后一行，没有就是文件不全
+//
+// 计划有一点不对就停机，那时什么都还没挂。disk 挂不上：别的照做、都打出来，再停机（少几个分区开进去，
+// 包管理会把找不到的系统应用连数据一起删掉）。其余的失败只记一行。
+// App 要认的日志：rom plan lines=（要做的条数）、rom ok|warn <动词> <到哪> …、rom fail disk <名字> <原因>、rom done ok= warn= fail=
+//
+// 镜像不可信：新根里的路径都用 openat2(RESOLVE_IN_ROOT) 打开，再从 /proc/self/fd/N 挂。这时还没 chroot，
+// 直接用 NEWROOT 拼路径的话，镜像里一个绝对链接就能让挂载或写文件落到 initramfs 上。
+#include <linux/openat2.h>
+#include <sys/syscall.h>
+#ifndef ROM_PLAN
+#define ROM_PLAN "/rom/plan"
+#endif
+#ifndef ROM_DISK    // 盘先挂在这里，认好了再挪走
+#define ROM_DISK "/rom/disk"
+#endif
+#ifndef ROM_DIR     // 重做目录用的 tmpfs，做好了再挪走
+#define ROM_DIR "/rom/dir"
+#endif
+#define ROM_LINES 256            // 连头尾、空行和注释一起算
+#define ROM_BYTES (64 * 1024)
+#define COMPANY "/mnt/vendor/my_company"
+
+struct rom_line { char *verb, *w[4]; };   // prop、group、passwd 后面的整段都在 w[0]
+static struct rom_line rom[ROM_LINES];
+static int rom_on, rom_n, rom_ok, rom_warn, rom_fail, rom_root = -1;
+
+// ---- 读计划 ----
+
+static int rom_chars(const char *s, const char *more, size_t max) {
+    size_t n = strlen(s);
+    char set[96];
+    snprintf(set, sizeof set, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_%s", more);
+    return n && n <= max && strspn(s, set) == n;
+}
+
+// |top| 后面只剩一个名字：/my_product 算，/my_product/app、/my_.. 不算
+static int rom_my(const char *p, const char *top) {
+    size_t n = strlen(top);
+    return !strncmp(p, top, n) && rom_chars(p + n, "", 60);
+}
+
+// 盘里的路径：绝对的，没有空的、. 和 .. 这几种段
+static int rom_path(const char *p) {
+    if (*p != '/' || !rom_chars(p, "./@+-", 200)) return 0;
+    for (; p; p = strchr(p + 1, '/')) {
+        size_t n = strcspn(p + 1, "/");
+        if (!n || (p[1] == '.' && (n == 1 || (n == 2 && p[2] == '.')))) return 0;
+    }
+    return 1;
+}
+
+// 这几块盘 main() 要自己挂或者留给第二阶段，计划不能拿走
+static int rom_name(const char *s) {
+    static const char *const OURS[] = { "system", "vendor", "product", "system_ext", "system_dlkm", "metadata", "userdata", "init_boot", "boot", "misc" };
+    for (size_t i = 0; i < sizeof OURS / sizeof OURS[0]; i++) if (!strcmp(s, OURS[i])) return 0;
+    return rom_chars(s, "", 60);
+}
+
+// 把一行拆开放进 l。返回 NULL 表示没问题，否则是哪里不对
+static const char *rom_parse(char *s, struct rom_line *l) {
+    static const struct { const char *verb; int words; } V[] = {   // 0 = 后面整段算一个
+        { "disk", 2 }, { "empty", 1 }, { "bind", 2 }, { "apex", 4 }, { "vendor-ndk", 1 }, { "prop", 0 }, { "group", 0 }, { "passwd", 0 },
+    };
+    size_t i = 0;
+    int n = 0;
+    l->verb = strsep(&s, " ");
+    while (i < sizeof V / sizeof V[0] && strcmp(l->verb, V[i].verb)) i++;
+    if (i == sizeof V / sizeof V[0]) return "不认识的动词";
+    if (!V[i].words && s) l->w[n++] = s;
+    while (V[i].words && s && n < 4) l->w[n++] = strsep(&s, " ");
+    if (n != (V[i].words ? V[i].words : 1) || (V[i].words && s)) return "字数不对";
+    char **w = l->w;
+    int good;
+    switch (l->verb[0]) {
+    case 'd': good = rom_name(w[0]) && rom_my(w[1], "/mnt/vendor/my_"); break;
+    case 'e': good = rom_my(w[0], "/mnt/vendor/my_"); break;
+    case 'b': good = rom_my(w[0], "/mnt/vendor/my_") && rom_my(w[1], "/my_"); break;
+    case 'a': good = rom_name(w[0]) && rom_path(w[1]) && (!strcmp(w[2], "/system_ext/apex") || !strcmp(w[2], "/system/apex")) &&
+                     w[3][0] != '.' && rom_chars(w[3], ".@+-", 100); break;
+    case 'v': good = strspn(w[0], "0123456789") == strlen(w[0]) && w[0][0] && strlen(w[0]) < 5; break;
+    default: good = w[0][0] && w[0][0] != ' ';
+    }
+    if (!strcmp(l->verb, "prop") && good) {
+        char *eq = strchr(w[0], '=');
+        if (eq) *eq = 0;
+        good = eq && rom_chars(w[0], ".:@-", 200);
+        if (eq) *eq = '=';
+    }
+    return good ? NULL : "不在允许的范围";
+}
+
+// main() 挂分区之前调
+static void rom_load(void) {
+    static char text[ROM_BYTES + 2];
+    ssize_t n = slurp(ROM_PLAN, text, sizeof text);
+    if (n == -1 && errno == ENOENT) return;
+    errno = 0;
+    if (n < 0) die("rom plan 读不了、是空的或者超过 %d 字节", ROM_BYTES);
+    for (ssize_t i = 0; i < n; i++)
+        if (text[i] != '\n' && (text[i] < ' ' || text[i] > '~')) die("rom plan 第 %zd 个字节不是普通的 ASCII", i + 1);
+    char *s = text;
+    int no = 0, end = 0;
+    for (char *eol; (eol = strchr(s, '\n')); s = eol + 1) {
+        *eol = 0;
+        const char *why = ++no > ROM_LINES ? "太多行" : end ? "end 后面还有东西" : NULL;
+        if (!why && no == 1) why = strcmp(s, "vmrom 1") ? "版本不认识" : NULL;
+        else if (!why && !strcmp(s, "end")) end = 1;
+        else if (!why && *s && *s != '#') {
+            char copy[120];   // rom_parse 会把空格换掉
+            snprintf(copy, sizeof copy, "%.119s", s);
+            if ((why = rom_parse(s, &rom[rom_n++]))) die("rom plan 第 %d 行：%s：%s", no, why, copy);
+        }
+        if (why) die("rom plan 第 %d 行：%s：%.120s", no, why, s);
+    }
+    if (!end || *s) die("rom plan 没有 end，文件不全（%d 行）", no);
+    rom_on = 1;
+    say("rom plan lines=%d", rom_n);
+}
+
+static int rom_is(int i, const char *verb) { return !strcmp(rom[i].verb, verb); }
+
+// 这块盘归计划管，main() 的循环不要挂
+static int rom_takes(const char *name) {
+    for (int i = 0; i < rom_n; i++)
+        if ((rom_is(i, "disk") || rom_is(i, "apex")) && !strcmp(rom[i].w[0], name)) return 1;
+    return 0;
+}
+
+// ---- 照着做 ----
+
+static void rom_good(const char *verb, const char *where, const char *note) {
+    rom_ok++;
+    say("rom ok %s %s%s%s", verb, where, *note ? " " : "", note);
+}
+
+// e 是 errno，0 表示不是系统调用出的错
+static void rom_bad(const char *verb, const char *where, const char *why, int e) {
+    rom_warn++;
+    say(e ? "rom warn %s %s %s（%s）" : "rom warn %s %s %s", verb, where, why, strerror(e));
+}
+
+static int rom_openat(int root, const char *path, int flags) {
+    struct open_how how = { .flags = flags | O_CLOEXEC, .mode = flags & O_CREAT ? 0644 : 0, .resolve = RESOLVE_IN_ROOT };
+    return syscall(SYS_openat2, root, path, &how, sizeof how);
+}
+
+static int rom_open(const char *path, int flags) { return rom_openat(rom_root, path, flags); }
+
+static int rom_dir(const char *path) { return rom_open(path, O_PATH | O_DIRECTORY); }
+
+// 只要普通文件：打开管道会一直等
+static int rom_file(int root, const char *path) {
+    struct stat st;
+    int fd = rom_openat(root, path, O_PATH);
+    if (fd < 0 || (!fstat(fd, &st) && S_ISREG(st.st_mode))) return fd;
+    close(fd);
+    errno = EINVAL;
+    return -1;
+}
+
+static const char *rom_fd(int fd, char p[32]) { snprintf(p, 32, "/proc/self/fd/%d", fd); return p; }
+
+// 用完把 to 关上。from、to 是负数时当作失败，errno 不动
+static int rom_mount(int from, int to) {
+    char a[32], b[32];
+    int r = from < 0 || to < 0 ? -1 : mount(rom_fd(from, a), rom_fd(to, b), NULL, MS_BIND | MS_REC, NULL), e = errno;
+    if (to >= 0) close(to);
+    errno = e;
+    return r;
+}
+
+// 把一块盘只读挂到 ROM_DISK。返回文件系统类型；不成返回 NULL，原因写进 why
+static const char *rom_attach(const char *name, char *const names[], int nnames, char *why, size_t sz) {
+    char dev[64];
+    int i = 0;
+    while (i < nnames && strcmp(names[i], name)) i++;
+    if (i == nnames) { snprintf(why, sz, "vm.disks 里没有这块盘"); return NULL; }
+    snprintf(dev, sizeof dev, DEV_DIR "/ubd%c", 'a' + i);
+    mkdir(ROM_DISK, 0755);
+    errno = 0;
+    const char *type = detect_fs_try(dev, why, sz);
+    if (!type || mount(dev, ROM_DISK, type, MS_RDONLY, NULL) == 0) return type;
+    snprintf(why, sz, "挂不上 %s（%s，%s）", dev, type, strerror(errno));
+    return NULL;
+}
+
+// |from| 的内容（-1 = 没有）后面接上 text，写成新根里的 |to|。末尾没有换行的先补一个，不多加别的：bionic 读 group 时不认空行和注释
+static int rom_write(const char *to, int from, const char *text, size_t n) {
+    char buf[8192], p[32], last = '\n';
+    int in = from < 0 ? -1 : open(rom_fd(from, p), O_RDONLY | O_CLOEXEC);
+    int out = from >= 0 && in < 0 ? -1 : rom_open(to, O_WRONLY | O_CREAT | O_TRUNC);
+    int bad = out < 0;
+    ssize_t r = 0;
+    while (!bad && in >= 0 && (r = read(in, buf, sizeof buf)) > 0) {
+        bad = write(out, buf, r) != r;
+        last = buf[r - 1];
+    }
+    bad = bad || r < 0 || (last != '\n' && write(out, "\n", 1) != 1) || write(out, text, n) != (ssize_t)n;
+    int e = errno;
+    if (in >= 0) close(in);
+    if (out >= 0) close(out);
+    errno = e;
+    return bad ? -1 : 0;
+}
+
+// 往只读的目录里添一个文件：换成 tmpfs，原来的每一项各绑回去，再绑上新的。文件还是原来文件系统里的那个，
+// apexd 照样能在它上面开循环设备，也不占内存。全做好了才挪过去盖住，中间出错（包括本来就有同名的）时原来的目录没有动过
+static int rom_add(const char *dir, const char *name, int file) {
+    char q[32], link[256];
+    struct stat st;
+    int d = rom_open(dir, O_RDONLY | O_DIRECTORY);
+    DIR *l = d < 0 ? NULL : fdopendir(d);
+    if (!l) return -1;
+    mkdir(ROM_DIR, 0755);
+    if (mount("tmpfs", ROM_DIR, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=1m") < 0) { int e = errno; closedir(l); errno = e; return -1; }
+    int t = open(ROM_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC), bad = t < 0;
+    while (!bad) {
+        errno = 0;
+        struct dirent *e = readdir(l);
+        if (!e) { bad = errno != 0; break; }
+        const char *n = e->d_name;
+        if (!strcmp(n, ".") || !strcmp(n, "..")) continue;
+        int f = openat(d, n, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        bad = f < 0 || fstat(f, &st) < 0;
+        if (!bad && S_ISLNK(st.st_mode)) {
+            ssize_t k = readlinkat(d, n, link, sizeof link - 1);
+            link[k > 0 ? k : 0] = 0;
+            bad = k <= 0 || k == sizeof link - 1 || symlinkat(link, t, n) < 0;
+        } else if (!bad) {
+            bad = (S_ISDIR(st.st_mode) ? mkdirat(t, n, 0755) : mknodat(t, n, S_IFREG | 0644, 0)) < 0 ||
+                  rom_mount(f, openat(t, n, O_PATH | O_NOFOLLOW | O_CLOEXEC)) < 0;
+        }
+        int err = errno;
+        if (f >= 0) close(f);
+        errno = err;
+    }
+    bad = bad || mknodat(t, name, S_IFREG | 0644, 0) < 0 || rom_mount(file, openat(t, name, O_PATH | O_NOFOLLOW | O_CLOEXEC)) < 0 ||
+          mount(NULL, ROM_DIR, NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) < 0 ||
+          mount(ROM_DIR, rom_fd(d, q), NULL, MS_MOVE, NULL) < 0;
+    int e = errno;
+    if (bad) umount2(ROM_DIR, MNT_DETACH);
+    if (t >= 0) close(t);
+    closedir(l);
+    errno = e;
+    return bad ? -1 : 0;
+}
+
+static int rom_do_disk(const struct rom_line *l, char *const names[], int nnames) {
+    char why[300], q[32];
+    const char *to = l->w[1], *type = rom_attach(l->w[0], names, nnames, why, sizeof why);
+    if (type) {
+        int up = rom_dir("/mnt/vendor"), fd = -1;
+        if (up >= 0 && (mkdirat(up, strrchr(to, '/') + 1, 0755) == 0 || errno == EEXIST)) fd = rom_dir(to);
+        int bad = fd < 0 || mount(ROM_DISK, rom_fd(fd, q), NULL, MS_MOVE, NULL) < 0, e = errno;
+        if (fd >= 0) close(fd);
+        if (up >= 0) close(up);
+        if (!bad) { rom_good("disk", to, type); return 0; }
+        umount2(ROM_DISK, MNT_DETACH);
+        snprintf(why, sizeof why, "挂不到 %s（%s）", to, strerror(e));
+    }
+    rom_fail++;
+    say("rom fail disk %s %s", l->w[0], why);
+    return -1;
+}
+
+static void rom_do_empty(const char *path) {
+    int up = rom_dir("/mnt/vendor");
+    int bad = up < 0 || (mkdirat(up, strrchr(path, '/') + 1, 0755) < 0 && errno != EEXIST), e = errno;
+    if (up >= 0) close(up);
+    if (bad) rom_bad("empty", path, "建不了", e);
+    else rom_good("empty", path, "");
+}
+
+static void rom_do_bind(const char *from, const char *to) {
+    int a = rom_dir(from);
+    if (a < 0) { rom_bad("bind", to, "打不开来源", errno); return; }
+    int b = rom_dir(to);
+    if (b < 0) rom_bad("bind", to, "没有这个目录", errno);
+    else if (rom_mount(a, b) < 0) rom_bad("bind", to, "绑定不了", errno);
+    else rom_good("bind", to, "");
+    close(a);
+}
+
+static void rom_do_apex(const struct rom_line *l, char *const names[], int nnames) {
+    char why[300], where[200];
+    snprintf(where, sizeof where, "%s/%s", l->w[2], l->w[3]);
+    const char *type = rom_attach(l->w[0], names, nnames, why, sizeof why);
+    if (!type) { rom_bad("apex", where, why, 0); return; }
+    int base = open(ROM_DISK, O_PATH | O_DIRECTORY | O_CLOEXEC), f = base < 0 ? -1 : rom_file(base, l->w[1]);
+    if (f < 0) rom_bad("apex", where, "盘里没有要的文件", errno);
+    else if (rom_add(l->w[2], l->w[3], f) == 0) rom_good("apex", where, type);
+    else if (errno == EEXIST) rom_bad("apex", where, "本来就有同名的，没有动", 0);
+    else rom_bad("apex", where, "添不进去", errno);
+    if (f >= 0) close(f);
+    if (base >= 0) close(base);
+    if (umount2(ROM_DISK, MNT_DETACH) < 0) rom_bad("apex", where, "用完的盘卸不掉", errno);
+}
+
+// 清单里声明过这个版本的 VNDK 没有（注释里的不算）
+static int rom_has_ndk(const char *xml, const char *ver) {
+    for (const char *v = xml; (v = xml_elem(v, "vendor-ndk")); v++) {
+        const char *e = strstr(v, "</vendor-ndk>");
+        for (const char *p = v; e && (p = xml_elem(p + 1, "version")) && p < e;) {
+            const char *s = strchr(p, '>');
+            if (!s) return 0;
+            s += 1 + strspn(s + 1, " \t\r\n");
+            size_t n = strspn(s, "0123456789");
+            if (n == strlen(ver) && !strncmp(s, ver, n)) return 1;
+        }
+    }
+    return 0;
+}
+
+static void rom_do_ndk(const char *ver) {
+    static const char XML[] = "/system_ext/etc/vintf/manifest.xml", COPY[] = "/debug_ramdisk/rom-manifest.xml";
+    static char buf[256 * 1024];
+    char p[32], line[100], note[40];
+    int f = rom_file(rom_root, XML);
+    if (f < 0) { rom_bad("vendor-ndk", XML, "打不开", errno); return; }
+    ssize_t n = slurp(rom_fd(f, p), buf, sizeof buf - sizeof line);
+    size_t len = n;
+    const char *at = NULL;
+    snprintf(line, sizeof line, "    <vendor-ndk>\n        <version>%s</version>\n    </vendor-ndk>\n", ver);
+    snprintf(note, sizeof note, "加了 %s", ver);
+    for (const char *q = n < 0 ? NULL : buf; q && (q = strstr(q, "</manifest>")); q++) at = q;
+    if (n < 0) rom_bad("vendor-ndk", XML, "读不了或太大", 0);
+    else if (rom_has_ndk(buf, ver)) { snprintf(note, sizeof note, "本来就有 %s", ver); rom_good("vendor-ndk", XML, note); }
+    else if (!at || !insert_line_before(buf, &len, sizeof buf, at, line)) rom_bad("vendor-ndk", XML, "不像预期的清单，没有动", 0);
+    else {
+        int c = rom_write(COPY, -1, buf, len) < 0 ? -1 : rom_open(COPY, O_PATH);
+        if (rom_mount(c, rom_open(XML, O_PATH)) < 0) rom_bad("vendor-ndk", XML, "写或绑定不了", errno);
+        else rom_good("vendor-ndk", XML, note);
+        if (c >= 0) close(c);
+    }
+    close(f);
+}
+
+static void rom_done(void) { say("rom done ok=%d warn=%d fail=%d", rom_ok, rom_warn, rom_fail); }
+
+// /mnt/vendor 和 /debug_ramdisk 都挂好以后、setup_root() 之前调
+static void rom_run(char *const names[], int nnames) {
+    if (!rom_on) return;
+    char lost[300] = "";
+    rom_root = open(NEWROOT, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (rom_root < 0) die("打开 " NEWROOT);
+    for (int i = 0; i < rom_n; i++) {
+        struct rom_line *l = &rom[i];
+        size_t k = strlen(lost);
+        if (rom_is(i, "disk")) { if (rom_do_disk(l, names, nnames) < 0) snprintf(lost + k, sizeof lost - k, " %s", l->w[0]); }
+        else if (rom_is(i, "empty")) rom_do_empty(l->w[0]);
+        else if (rom_is(i, "bind")) rom_do_bind(l->w[0], l->w[1]);
+        else if (rom_is(i, "apex")) rom_do_apex(l, names, nnames);
+        else if (rom_is(i, "vendor-ndk")) rom_do_ndk(l->w[0]);
+    }
+    if (!rom_fail) return;   // 还有 prop、group、passwd，在 setup_root() 里做完再打总数
+    rom_done();
+    errno = 0;
+    die("厂商系统有 %d 个分区没挂上：%s", rom_fail, lost);
+}
+
+// 把计划里同一个动词的几行拼起来，每行一个换行。返回条数
+static int rom_collect(const char *verb, char *out, size_t *n) {
+    int k = 0;
+    *n = 0;
+    for (int i = 0; i < rom_n; i++) if (rom_is(i, verb)) *n += sprintf(out + *n, "%s\n", rom[i].w[0]), k++;   // 总长不会超过计划本身
+    return k;
+}
+
+// prop_overrides() 拼好它那一段以后调。计划里的在前，那一段在后：同名的后写的算，用户用 vm.prop 给的要能盖过我们的
+static void rom_props(const char *extra, size_t used) {
+    static char text[ROM_BYTES + 4096];
+    static const char COPY[] = "/debug_ramdisk/rom-company.prop";
+    char note[40], where[64];
+    size_t n;
+    int k = rom_collect("prop", text, &n), real = 0;
+    if (!k) return;
+    if (used > sizeof text - n) die("vm.prop 太多");
+    memcpy(text + n, extra, used);
+    n += used;
+    snprintf(note, sizeof note, "%d 条", k);
+    for (int i = 0; i < rom_n; i++) real |= rom_is(i, "disk") && !strcmp(rom[i].w[1], COMPANY);
+    if (!real) {   // 包里没有这个分区，/mnt 的 tmpfs 里是我们建的空目录：直接写
+        if (rom_write(COMPANY "/build.prop", -1, text, n) < 0) rom_bad("prop", COMPANY "/build.prop", "写不了", errno);
+        else rom_good("prop", COMPANY "/build.prop", note);
+        return;
+    }
+    int old = rom_file(rom_root, COMPANY "/build.prop"), c = rom_write(COPY, old, text, n) < 0 ? -1 : rom_open(COPY, O_PATH);
+    for (int i = 0; i < 2; i++) {   // 两处是各自的挂载，要分别盖。分区里本来没有这个文件就添一个
+        const char *dir = i ? "/my_company" : COMPANY;
+        snprintf(where, sizeof where, "%s/build.prop", dir);
+        int bad = c < 0 || (old >= 0 ? rom_mount(c, rom_open(where, O_PATH)) : rom_add(dir, "build.prop", c)) < 0;
+        if (bad) rom_bad("prop", where, "盖不上", errno);
+        else rom_good("prop", where, note);
+    }
+    if (c >= 0) close(c);
+    if (old >= 0) close(old);
+}
+
+// setup_root() 里调：group、passwd，然后是总数
+static void rom_users(void) {
+    static char text[ROM_BYTES];
+    static const char *const VERB[] = { "group", "passwd" };
+    char path[40], copy[40], note[40];
+    size_t n;
+    if (!rom_on) return;
+    for (int i = 0; i < 2; i++) {
+        int k = rom_collect(VERB[i], text, &n);
+        if (!k) continue;
+        snprintf(path, sizeof path, "/vendor/etc/%s", VERB[i]);
+        snprintf(copy, sizeof copy, "/debug_ramdisk/rom-%s", VERB[i]);
+        snprintf(note, sizeof note, "%d 行", k);
+        int old = rom_file(rom_root, path);
+        if (old < 0) { rom_bad(VERB[i], path, "打不开", errno); continue; }
+        int c = rom_write(copy, old, text, n) < 0 ? -1 : rom_open(copy, O_PATH);
+        if (rom_mount(c, rom_open(path, O_PATH)) < 0) rom_bad(VERB[i], path, "写或绑定不了", errno);
+        else rom_good(VERB[i], path, note);
+        if (c >= 0) close(c);
+        close(old);
+    }
+    rom_done();
+}

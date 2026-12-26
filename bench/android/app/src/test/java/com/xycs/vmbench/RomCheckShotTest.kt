@@ -291,6 +291,80 @@ class RomCheckShotTest {
     page().let { assertTrue(it, it.contains("已取消") && it.contains("选刷机包") && !it.contains("复制并检查")) }
   }
 
+  /** 能导入的：按一下，看得到进度，好了直接去新建；新建那台默认不上网、不装 Root，换回原版又是平常的默认 */
+  @Test fun importAndMakeOne() {
+    val ota = RomSamples.oplusOta()
+    val f = File(dir.root, "b.zip").apply { writeBytes(ota) }
+    val hold = java.util.concurrent.CountDownLatch(1)
+    s.files = object : Files(f) {
+      override fun seek(u: Uri, c: CancellationSignal): FileInputStream? {
+        hold.await()
+        return super.seek(u, c)
+      }
+    }
+    show(RomSamples.oplusReport(ota))
+    set(s, "uri", uri)
+    page().let { assertTrue(it, it.contains("导入试一试") && it.contains("多半到不了桌面")) }
+    shot("11-import", 1100)
+    tap("导入到系统库")
+    assertTrue(engine.romImport.active)
+    page().let { assertTrue(it, it.contains("正在导入") && it.contains("取消导入") && !it.contains("导入试一试")) }
+    assertTrue(SemanticsProperties.Disabled in button("换一个包再查").config)
+    engine.sysWhat = "解开 my_product"
+    engine.sysDone = 31
+    engine.sysAll = 100
+    shot("12-importing", 1100)
+    hold.countDown()
+    pump { !engine.romImport.active }
+    page().let { assertTrue(it, it.contains("导入好了") && it.contains("默认不上网")) }
+    shot("13-imported", 1100)
+    tap("用它新建虚拟手机")
+    assertEquals(Route.NewSystem, AppState.top)
+    val d = AppState.draft
+    assertEquals(VmConfig.gsi(engine.romImport.doneId!!), d.system)
+    assertFalse(d.net)
+    assertEquals(VmConfig.ROOT_NONE, d.root)
+    shot("14-new", 1300)
+    d.use(VmConfig.STOCK, store)
+    assertTrue(d.net)
+    assertEquals(VmConfig.ROOT_OFFICIAL, d.root)
+    AppState.reset(Route.Library)
+    page().let { assertTrue(it, it.contains("厂商的")) }
+    // 换系统换到它：和新建时一样，不上网、不装 Root
+    val c = store.create("旧的")
+    assertTrue(c.net && c.root == VmConfig.ROOT_OFFICIAL)
+    switchSystemConfirm(c, VmConfig.gsi(engine.romImport.doneId!!))
+    AppState.dialog!!.let { assertTrue(it.toString(), it.message!!.contains("先不让它上网、也不装 Root")) }
+    AppState.dialog!!.onConfirm("")
+    pump { engine.job == null && c.system != VmConfig.STOCK }
+    assertFalse(c.net)
+    assertEquals(VmConfig.ROOT_NONE, c.root)
+    // 系统库里删了：检查页又能导入
+    val id = engine.romImport.doneId!!
+    AppState.dialog = null
+    confirmDeleteGsi(GsiEntry(id, "x", "", 0, 0, 0)) {}
+    AppState.dialog!!.onConfirm("")
+    pump { engine.romImport.doneId == null }
+    AppState.reset(Route.Library, Route.RomCheck)
+    page().let { assertTrue(it, it.contains("导入到系统库") && !it.contains("导入好了")) }
+  }
+
+  /** 不能导入的只说一句为什么，没有按钮；没导入成的说原因，能再试 */
+  @Test fun importRefusedAndFailed() {
+    show(RomSamples.refused(RomSamples.report(RomReport.Result.YELLOW), "现在只能导入一加、OPPO、realme 的包，别家的还没有做"))
+    page().let { assertTrue(it, it.contains("不能导入：现在只能导入一加") && !it.contains("导入到系统库")) }
+    val ota = RomSamples.oplusOta()
+    s.files = Files(File(dir.root, "c.zip").apply { writeBytes(RomSamples.ota()) })
+    show(RomSamples.oplusReport(ota))
+    set(s, "uri", uri)
+    tap("导入到系统库")
+    pump { !engine.romImport.active }
+    page().let { assertTrue(it, it.contains("不是同一个") && it.contains("你的文件没有动过") && it.contains("再试一次")) }
+    shot("15-import-failed", 1100)
+    show(RomSamples.oplusReport(ota))  // 又查了一次：上次没导入成和它没关系
+    page().let { assertTrue(it, !it.contains("没导入成") && it.contains("导入到系统库")) }
+  }
+
   /** 虚拟机开着、手机内存不够：按钮是灰的，写着原因；App 重开以后上次的结果还在 */
   @Test fun whyNotAndLastResult() {
     set(engine, "busy", true)

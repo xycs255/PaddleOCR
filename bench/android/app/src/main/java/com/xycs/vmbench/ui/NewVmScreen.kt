@@ -108,7 +108,7 @@ private fun pickSystem(key: String) {
     if (d.name.startsWith(copyName(d.cloneFrom!!) ?: d.name)) d.name = store.freeName("虚拟手机")
     d.cloneFrom = null
   }
-  d.system = key
+  d.use(key, store)
 }
 
 /** 正在下的、刚下好的、正在导入的系统：选系统的时候看得到进度 */
@@ -136,7 +136,7 @@ private fun RestSection(f: NewFacts) {
     ListGroup {
       ListRow("名字", value = d.name.ifBlank { "虚拟手机" }, icon = Ic.Pen, chevron = true, divider = src == null || vms.isNotEmpty(), onClick = ::askName)
       if (src == null) ListRow(
-        "更多设置", value = (if (d.root == VmConfig.ROOT_NONE) "不装 Root" else ROOT_TITLES[ROOT_KEYS.indexOf(d.root).coerceAtLeast(0)]) + "、屏幕、上网",
+        "更多设置", value = (if (d.root == VmConfig.ROOT_NONE) "不装 Root" else ROOT_TITLES[ROOT_KEYS.indexOf(d.root).coerceAtLeast(0)]) + if (d.net) "、屏幕、上网" else "、不上网、屏幕",
         icon = Ic.Settings, chevron = true, divider = vms.isNotEmpty(), onClick = { AppState.go(Route.NewHardware) },
       )
       if (vms.isNotEmpty()) ListRow("复制已有的一台", value = src?.let { sayName(it.name) }, icon = Ic.Copy, chevron = true, divider = false, onClick = { pickClone(f) })

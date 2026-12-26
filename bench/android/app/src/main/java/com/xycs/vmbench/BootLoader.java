@@ -113,18 +113,23 @@ final class BootLoader {
    * 会一直占着虚拟机的内存，所以只有 GPU 直通的开机和测试才带。stock：这一次用原厂的 ramdisk（不带 KernelSU），分区不动。
    */
   static String prepareInitrd(Context c, File dir, File out, File driver, File hello, boolean stock) throws IOException {
+    return prepareInitrd(c, dir, out, driver, hello, stock, null);
+  }
+
+  /** plan 不为空：厂商系统的挂载清单（{@link com.xycs.vmbench.rom.RomSlot#plan}），在虚拟机里是 /rom/plan */
+  static String prepareInitrd(Context c, File dir, File out, File driver, File hello, boolean stock, String plan) throws IOException {
     java.util.Map<String, File> gpu = new java.util.LinkedHashMap<>();
     if (driver != null) gpu.put("gpu/libvulkan_vm.so", driver);
     if (hello != null) gpu.put("gpu/gpu-hello", hello);
-    return prepareInitrd(c, dir, out, gpu, stock);
+    return prepareInitrd(c, dir, out, gpu, stock, plan);
   }
 
   /** 不进安卓的测试用：原厂 ramdisk，中间多带一个程序，在虚拟机里是 /名字 */
   static void prepareTestInitrd(Context c, File out, String name, File prog) throws IOException {
-    prepareInitrd(c, null, out, java.util.Collections.singletonMap(name, prog), true);
+    prepareInitrd(c, null, out, java.util.Collections.singletonMap(name, prog), true, null);
   }
 
-  private static String prepareInitrd(Context c, File dir, File out, java.util.Map<String, File> extra, boolean stock) throws IOException {
+  private static String prepareInitrd(Context c, File dir, File out, java.util.Map<String, File> extra, boolean stock, String plan) throws IOException {
     byte[] rd;
     String desc;
     byte[] tail = null;  // 不为空：init_boot 的 ramdisk 解压后的样子，加上换 kernelsu.ko 的那一段
@@ -179,6 +184,11 @@ final class BootLoader {
       if (!extra.isEmpty()) {
         if (extra.keySet().iterator().next().startsWith("gpu/")) cpioEntry(os, "gpu", 040755, new byte[0]);
         for (java.util.Map.Entry<String, File> e : extra.entrySet()) cpioEntry(os, e.getKey(), e.getKey().endsWith(".so") ? 0100644 : 0100755, readFile(e.getValue()));
+        cpioEntry(os, "TRAILER!!!", 0, new byte[0]);
+      }
+      if (plan != null) {
+        cpioEntry(os, "rom", 040755, new byte[0]);
+        cpioEntry(os, "rom/plan", 0100644, plan.getBytes(StandardCharsets.UTF_8));
         cpioEntry(os, "TRAILER!!!", 0, new byte[0]);
       }
       // 压缩的那段必须是最后一段（内核的 lz4 legacy 解压一直读到输入结束），所以换了 ko 就整段给解压后的

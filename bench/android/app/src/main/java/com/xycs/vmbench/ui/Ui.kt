@@ -229,6 +229,19 @@ class Draft {
   var root by mutableStateOf(VmConfig.ROOT_OFFICIAL)
   var net by mutableStateOf(true)
 
+  /**
+   * 选这个系统。厂商的系统默认不上网、不装 Root（它的账号、云服务都不该在不知情时连出去，也还没试过 Root），都能在「更多设置」里改；
+   * 换回别的系统时恢复平常的默认
+   */
+  fun use(key: String, store: VmStore) {
+    val was = store.isMaker(system)
+    val now = store.isMaker(key)
+    system = key
+    if (was == now) return
+    net = !now
+    root = if (now) VmConfig.ROOT_NONE else VmConfig.ROOT_OFFICIAL
+  }
+
   fun reset(store: VmStore) {
     name = store.freeName("虚拟手机")
     system = VmConfig.STOCK

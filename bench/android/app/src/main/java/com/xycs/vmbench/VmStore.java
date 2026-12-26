@@ -202,6 +202,15 @@ public final class VmStore {
     return s == null ? 0 : s.api();
   }
 
+  /** 这台用的是不是厂商的系统 */
+  public boolean isMaker(VmConfig c) {
+    return isMaker(c.system);
+  }
+
+  public boolean isMaker(String system) {
+    return system.startsWith(VmConfig.GSI_PREFIX) && !system.contains("/") && new SystemImport(new File(gsiRoot, system.substring(VmConfig.GSI_PREFIX.length()))).maker();
+  }
+
   /** 这台用的导入系统的说明（INFO）；系统删掉以后也读得到。原版或者没有记录是 "" */
   String infoOf(VmConfig c) {
     String id = c.gsiId();

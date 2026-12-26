@@ -193,6 +193,7 @@ final class SnapshotStore {
       for (String f : FILES) if (new File(src, f).exists()) files.put(f);
       JSONObject j = new JSONObject().put("v", 1).put("system", system).put("root", s.root).put("files", files)
           .put("src", consume ? s.id : "");
+      if (st.isMaker(system) && !st.isMaker(c)) j.put("net", false);  // 和换系统时一样：厂商的系统默认不上网
       if (keepName != null && c.userdata().exists())
         j.put("keepId", newId(c)).put("keep", meta(st, c, keepName, SparseFiles.ext4State(c.userdata())).json());
       SparseFiles.writeAtomic(new File(tmp, "restore.json"), bytes(j));  // 备用的一份：万一下面那份坏了
@@ -252,6 +253,7 @@ final class SnapshotStore {
     }
     c.system = j.optString("system", c.system);
     c.root = j.optString("root", c.root);
+    c.net = j.optBoolean("net", c.net);
     c.saveOrThrow();
     SparseFiles.syncDir(c.dir);
     if (!from.isEmpty()) VmStore.deleteTree(src);  // 只剩 meta.json 了

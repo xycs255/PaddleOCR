@@ -49,6 +49,10 @@ final class RomKit {
     return o.toByteArray();
   }
 
+  static String text(InputStream in) throws IOException {
+    return new String(all(in), StandardCharsets.UTF_8);
+  }
+
   static String md5(byte[] b) throws Exception {
     return String.format("%032x", new BigInteger(1, MessageDigest.getInstance("MD5").digest(b)));
   }
@@ -151,6 +155,8 @@ final class RomKit {
     private final ByteArrayOutputStream data = new ByteArrayOutputStream();
     byte[] manifest = num(3, 4096);
     int step = 32768;
+    /** 不是 null 时，整个分区的 SHA-256 写成它的（故意写错） */
+    byte[] sum;
 
     /** 每一段用哪种压缩，轮着来：raw、xz、bz、zero（内容不全是零的那段会换成 raw） */
     Pay part(String name, byte[] img, String... how) throws Exception {
@@ -182,7 +188,8 @@ final class RomKit {
         }
         ops = cat(ops, op(type, z, p / 4096, (d.length + 4095) / 4096));
       }
-      return raw(name, img.length, ops);
+      manifest = cat(manifest, msg(13, msg(1, b(name)), msg(7, num(1, img.length), msg(2, MessageDigest.getInstance("SHA-256").digest(sum == null ? img : sum))), ops));
+      return this;
     }
 
     byte[] op(int type, byte[] z, long block, long blocks) throws Exception {

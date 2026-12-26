@@ -1,0 +1,279 @@
+#!/bin/bash
+# 厂商整套系统的挂载计划（rom.h）的离线测试：现做几个小镜像，把 vinit 的 main() 从头跑到交给 init，检查挂载、改过的文件和日志。
+# 要 root（循环设备、独立的挂载命名空间）、mkfs.erofs、mke2fs。不启动虚拟机，不影响主机的挂载，十几秒。
+#
+# 用法：rom-test.sh
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+T="$(mktemp -d)"
+declare -A LOOP=()
+trap 'for l in "${LOOP[@]}"; do losetup -d "$l" || true; done; rm -rf "$T"' EXIT
+bad=()
+ok() { echo "  ok   $*"; }
+no() { echo "  FAIL $*"; bad+=("$*"); }
+
+# ---- main() 里的先后：读计划 → 挂分区的循环（计划管的跳过）→ /debug_ramdisk → 照做 → setup_root ----
+order="$(awk '
+    /^int main\(/ { on = 1 }
+    on && /^    rom_load\(\);/ { printf "load " }
+    on && /^    for \(char \*name = strtok\(list/ { printf "loop " }
+    on && /^        if \(rom_takes\(name\)\) continue;/ { printf "skip " }
+    on && /^        const char \*type = detect_fs\(/ { printf "mount " }
+    on && /^    must_mount\("tmpfs", NEWROOT "\/debug_ramdisk"/ { printf "debug_ramdisk " }
+    on && /^    rom_run\(/ { printf "run " }
+    on && /^    setup_root\(/ { printf "setup_root " }
+    on && /^}/ { exit }' "$HERE/vinit.c")"
+if [ "$order" = "load loop skip mount debug_ramdisk run setup_root " ]; then ok "main() 里的顺序"; else no "main() 里的顺序：$order"; fi
+
+# ---- 编译：现在的 vinit.c，和去掉带 rom 的那几行的（对照：没有计划时要一模一样） ----
+CF=(-std=gnu11 -Wall -Wextra -Werror -Wno-return-type -Wno-unused-function -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all)
+gcc "${CF[@]}" -o "$T/new" "$HERE/rom-test.c" & P=$!
+grep -vE '\brom_|rom\.h' "$HERE/vinit.c" | sed "s#\"\.\./#\"$HERE/../#" > "$T/base.c"
+gcc "${CF[@]}" -DBASE -DVINIT="\"$T/base.c\"" -o "$T/base" "$HERE/rom-test.c"
+wait $P
+
+# ---- 镜像 ----
+put() { mkdir -p "$(dirname "$1")"; printf "$2" > "$1"; }
+img() {  # 名字 类型：$T/i/<名字> 做成镜像，接上循环设备
+    if [ "$2" = erofs ]; then mkfs.erofs "$T/$1.img" "$T/i/$1" > "$T/mkfs" 2>&1 || { cat "$T/mkfs"; exit 1; }
+    else mke2fs -q -t ext4 -d "$T/i/$1" "$T/$1.img" 4M > "$T/mkfs" 2>&1 || { cat "$T/mkfs"; exit 1; }; fi
+    attach "$1"
+}
+attach() { LOOP[$1]="$(losetup -r -f --show "$T/$1.img")"; }
+I="$T/i"
+mkdir -p "$T/r" "$I"/sys/{vendor,product,system_ext,metadata,dev,proc,sys,mnt,debug_ramdisk,second_stage_resources,my_product,my_stock,my_company,my_preload}
+ln -s /dev/r/canary "$I/sys/my_evil"
+put "$I/sys/system/build.prop" 'ro.build.version.sdk=36\n'
+put "$I/sys/system/bin/init" 'x'
+put "$I/sys/system/apex/com.sys.apex" 'S\n'
+put "$I/sys/system/etc/init/hw/init.rc" 'on init\n    setprop sys.use_memfd false\n\non init && property:ro.debuggable=1\n    start console\n'
+put "$I/vendor/build.prop" 'ro.vendor.build.version.sdk=34\n'
+put "$I/vendor/etc/fstab.ranchu" 'super\n'
+put "$I/vendor/etc/group" ''
+put "$I/vendor/etc/passwd" 'vendor_old::2900:2900::/:/bin/sh'   # 末尾没有换行
+put "$I/vendor/etc/permissions/android.hardware.fingerprint.xml" '<permissions/>\n'
+put "$I/vendor/etc/vintf/manifest.xml" '<manifest version="1.0" type="device" target-level="7">\n    <hal format="aidl"><name>android.hardware.radio</name></hal>\n</manifest>\n'
+put "$I/sys/system/etc/mkshrc" '# sh\n'
+put "$I/product/x" 'x'
+put "$I/ext/apex/com.a.apex" 'A\n'; chmod 640 "$I/ext/apex/com.a.apex"; chown 1000 "$I/ext/apex/com.a.apex"
+put "$I/ext/apex/com.android.vndk.v30.apex" '30\n'
+put "$I/ext/apex/inner/x" 'X\n'
+ln -s com.a.apex "$I/ext/apex/link"
+put "$I/ext/etc/vintf/manifest.xml" '<!-- <vendor-ndk><version>34</version></vendor-ndk> -->\n<manifest version="1.0" type="framework">\n    <vendor-ndk>\n        <version>30</version>\n        <library>libbase.so</library>\n    </vendor-ndk>\n    <hal><version>34</version></hal>\n</manifest>\n'
+put "$I/ext34/apex/com.android.vndk.v34.apex" 'maker 34\n'
+put "$I/ext34/etc/vintf/manifest.xml" '<manifest version="1.0" type="framework">\n    <vendor-ndk><version>33</version></vendor-ndk>\n    <vendor-ndk>\n        <version> 34 </version>\n    </vendor-ndk>\n</manifest>\n'
+put "$I/ext0/etc/x" 'x'
+put "$I/my_product/build.prop" 'p=1\n'
+put "$I/my_stock/app/s" 'stock\n'
+put "$I/company/build.prop" 'c=1\nro.soc.model=maker'            # 末尾没有换行
+put "$I/company/keep" 'K\n'
+put "$I/company0/keep" 'K\n'
+mkdir -p "$I/vndksrc/system/apex"
+head -c 300000 /dev/urandom > "$I/vndksrc/system/apex/com.android.vndk.current.apex"
+ln -s /dev/r/want.apex "$I/vndksrc/system/apex/evil.apex"         # 外面真有这个文件
+# 不怀好意的：绝对链接指着新根外面真有的东西；管道，打开会一直等
+mkdir -p "$I/extevil/etc/vintf"; ln -s /dev/r/canary "$I/extevil/apex"; ln -s /dev/r/secret.xml "$I/extevil/etc/vintf/manifest.xml"
+cp -a "$I/vendor" "$I/vendorevil"; rm "$I/vendorevil/etc/"{group,passwd}; ln -s /dev/r/secret "$I/vendorevil/etc/group"; mkfifo "$I/vendorevil/etc/passwd"
+put "$I/compevil/keep" 'K\n'; ln -s /dev/r/secret "$I/compevil/build.prop"
+img sys ext4; img vendor ext4; img vndksrc ext4; img my_stock ext4; img company ext4
+for i in product ext ext34 ext0 my_product company0 extevil vendorevil compevil; do img $i erofs; done
+head -c 65536 "$T/my_stock.img" > "$T/cut.img"; attach cut            # 认得出是 ext4，挂不上
+head -c 65536 /dev/zero > "$T/junk.img"; attach junk                  # 认不出是什么
+
+# ---- 跑 ----
+# run <程序> <哪一种> "<名字>=<镜像> …"：计划在 $T/plan（没有就是没有计划），日志在 $T/log，返回程序的退出码
+run() {
+    local names="" nodes="" l
+    for d in $3; do names+=",${d%%=*}"; l="${LOOP[${d#*=}]}"; nodes+=" ${l#/dev/loop}"; done
+    echo "androidboot.hardware=ranchu vm.disks=${names#,} vm.prop.ro.sf.lcd_density=320 vm.prop.ro.soc.model=user" > "$T/cmdline"
+    ASAN_OPTIONS=detect_leaks=0 timeout -k 2 10 unshare -mpf --mount-proc sh -ec '
+        mount --make-rprivate /
+        exec 3<"$1/$2"; T=$1; w=$3; shift 3
+        mount -t tmpfs tmpfs "$T/r"; mkdir "$T/r/r" "$T/r/r/canary"
+        cp "$T/cmdline" "$T/i/vndksrc/system/apex/com.android.vndk.current.apex" "$T/r/r/"; mv "$T/r/r/com.android.vndk.current.apex" "$T/r/r/want.apex"
+        [ ! -e "$T/plan" ] || cp "$T/plan" "$T/r/r/"
+        echo secret > "$T/r/r/secret"; echo "<manifest type=\"framework\">
+</manifest>" > "$T/r/r/secret.xml"
+        mknod "$T/r/null" c 1 3
+        for n; do i=$((${i:--1} + 1)); mknod "$T/r/ubd$(printf "\\$(printf %o $((97 + i)))")" b 7 $n; done
+        mount --move "$T/r" /dev
+        exec /proc/self/fd/3 "$w"' sh "$T" "$1" "$2" $nodes > "$T/log" 2>&1
+}
+# 日志里 rom 那几行要和标准输入一字不差
+rom_log() { if diff <(cat) <(sed -n 's/^vinit: \(rom .*\|失败.*\)/\1/p' "$T/log") > "$T/diff"; then ok "[$1] 日志"; else no "[$1] 日志（< 应该有，> 实际）"; cat "$T/diff"; fi; }
+expect() {  # 哪一种 该有的退出码 盘
+    local st=0
+    run new "$1" "$3" || st=$?
+    grep -E '^  (ok  |FAIL)' "$T/log" || true
+    if grep -q '^  FAIL' "$T/log" || [ $st != "$2" ]; then no "[$1] 退出码 $st（应该是 $2）"; sed 's/^/    | /' "$T/log" | tail -40; fi
+}
+MAIN="system=sys vendor=vendor system_ext=ext product=product"
+
+echo "== 没有计划：和去掉 rom 那几行的一样"
+rm -f "$T/plan"
+for b in base new; do
+    run $b plain "$MAIN userdata=junk init_boot=junk" || { no "[plain] $b 跑不完"; tail -20 "$T/log"; }
+    mv "$T/log" "$T/log.$b"
+done
+if cmp "$T/log.base" "$T/log.new" && [ "$(grep -c '^M ' "$T/log.new")" -gt 15 ] && grep -q '交给 /system/bin/init' "$T/log.new" && ! grep -q '^vinit: rom' "$T/log.new"; then
+    ok "日志 $(grep -c '^vinit' "$T/log.new") 行、挂载 $(grep -c '^M ' "$T/log.new") 个，一字不差"
+else no "没有计划时和原来不一样"; diff "$T/log.base" "$T/log.new" || true; fi
+
+echo "== 正常的计划"
+APEX="apex vndksrc /system/apex/com.android.vndk.current.apex /system_ext/apex com.android.vndk.v34.apex"
+cat > "$T/plan" <<P
+vmrom 1
+# comment
+
+disk my_product /mnt/vendor/my_product
+disk my_stock /mnt/vendor/my_stock
+empty /mnt/vendor/my_company
+empty /mnt/vendor/my_preload
+bind /mnt/vendor/my_product /my_product
+bind /mnt/vendor/my_stock /my_stock
+bind /mnt/vendor/my_company /my_company
+bind /mnt/vendor/my_preload /my_preload
+bind /mnt/vendor/my_stock /my_nowhere
+bind /mnt/vendor/my_nothing /my_stock
+$APEX
+vendor-ndk 34
+prop ro.soc.model=vsoc_arm64
+prop ro.two=a b=c
+group vendor_launcher::2988:
+group vendor_saures::2989:
+passwd vendor_launcher::2988:2988::/:/bin/sh
+end
+P
+expect full 0 "$MAIN my_product=my_product my_stock=my_stock vndksrc=vndksrc userdata=junk init_boot=junk"
+rom_log full <<'L'
+rom plan lines=17
+rom ok disk /mnt/vendor/my_product erofs
+rom ok disk /mnt/vendor/my_stock ext4
+rom ok empty /mnt/vendor/my_company
+rom ok empty /mnt/vendor/my_preload
+rom ok bind /my_product
+rom ok bind /my_stock
+rom ok bind /my_company
+rom ok bind /my_preload
+rom warn bind /my_nowhere 没有这个目录（No such file or directory）
+rom warn bind /my_stock 打不开来源（No such file or directory）
+rom ok apex /system_ext/apex/com.android.vndk.v34.apex ext4
+rom ok vendor-ndk /system_ext/etc/vintf/manifest.xml 加了 34
+rom ok prop /mnt/vendor/my_company/build.prop 2 条
+rom ok group /vendor/etc/group 2 行
+rom ok passwd /vendor/etc/passwd 1 行
+rom done ok=13 warn=2 fail=0
+L
+
+echo "== 包里真的有 my_company"
+printf 'vmrom 1\ndisk my_company /mnt/vendor/my_company\nbind /mnt/vendor/my_company /my_company\nprop ro.soc.model=vsoc_arm64\nprop ro.two=a b=c\nend\n' > "$T/plan"
+for w in company:company company-noprop:company0; do
+    expect ${w%:*} 0 "$MAIN my_company=${w#*:}"
+    rom_log ${w%:*} <<L
+rom plan lines=4
+rom ok disk /mnt/vendor/my_company $([ $w = company:company ] && echo ext4 || echo erofs)
+rom ok bind /my_company
+rom ok prop /mnt/vendor/my_company/build.prop 2 条
+rom ok prop /my_company/build.prop 2 条
+rom done ok=4 warn=0 fail=0
+L
+done
+
+echo "== 已经有的、没有的"
+printf 'vmrom 1\n%s\nvendor-ndk 34\nend\n' "$APEX" > "$T/plan"
+expect there 0 "system=sys vendor=vendor system_ext=ext34 product=product vndksrc=vndksrc"
+rom_log there <<'L'
+rom plan lines=2
+rom warn apex /system_ext/apex/com.android.vndk.v34.apex 本来就有同名的，没有动
+rom ok vendor-ndk /system_ext/etc/vintf/manifest.xml 本来就有 34
+rom done ok=1 warn=1 fail=0
+L
+printf 'vmrom 1\n%s\n%s\n%s\n%s\nvendor-ndk 34\nend\n' "$APEX" "apex vndksrc /system/apex/none.apex /system/apex a.apex" "apex nodisk /a.apex /system/apex a.apex" "${APEX/system_ext/system}" > "$T/plan"
+expect nodir 0 "system=sys vendor=vendor system_ext=ext0 product=product vndksrc=vndksrc"
+rom_log nodir <<'L'
+rom plan lines=5
+rom warn apex /system_ext/apex/com.android.vndk.v34.apex 添不进去（No such file or directory）
+rom warn apex /system/apex/a.apex 盘里没有要的文件（No such file or directory）
+rom warn apex /system/apex/a.apex vm.disks 里没有这块盘
+rom ok apex /system/apex/com.android.vndk.v34.apex ext4
+rom warn vendor-ndk /system_ext/etc/vintf/manifest.xml 打不开（No such file or directory）
+rom done ok=1 warn=4 fail=0
+L
+
+echo "== 重做 apex 目录的中途出错"
+printf 'vmrom 1\n%s\nend\n' "$APEX" > "$T/plan"
+for w in "fail-bind:Input/output error" "fail-move:Operation not permitted"; do
+    expect ${w%%:*} 0 "$MAIN vndksrc=vndksrc"
+    printf 'rom plan lines=1\nrom warn apex /system_ext/apex/com.android.vndk.v34.apex 添不进去（%s）\nrom done ok=0 warn=1 fail=0\n' "${w#*:}" | rom_log ${w%%:*}
+done
+
+echo "== 镜像里的链接指着外面"
+cat > "$T/plan" <<P
+vmrom 1
+disk my_product /mnt/vendor/my_product
+disk my_company /mnt/vendor/my_company
+bind /mnt/vendor/my_product /my_evil
+bind /mnt/vendor/my_company /my_company
+$APEX
+apex vndksrc /system/apex/evil.apex /system/apex b.apex
+vendor-ndk 34
+prop a=1
+group g::1:
+passwd p::1:1::/:/bin/sh
+end
+P
+expect evil 0 "system=sys vendor=vendorevil system_ext=extevil product=product my_product=my_product my_company=compevil vndksrc=vndksrc"
+rom_log evil <<'L'
+rom plan lines=10
+rom ok disk /mnt/vendor/my_product erofs
+rom ok disk /mnt/vendor/my_company erofs
+rom warn bind /my_evil 没有这个目录（No such file or directory）
+rom ok bind /my_company
+rom warn apex /system_ext/apex/com.android.vndk.v34.apex 添不进去（No such file or directory）
+rom warn apex /system/apex/b.apex 盘里没有要的文件（No such file or directory）
+rom warn vendor-ndk /system_ext/etc/vintf/manifest.xml 打不开（No such file or directory）
+rom warn prop /mnt/vendor/my_company/build.prop 盖不上（File exists）
+rom warn prop /my_company/build.prop 盖不上（File exists）
+rom warn group /vendor/etc/group 打不开（No such file or directory）
+rom warn passwd /vendor/etc/passwd 打不开（Invalid argument）
+rom done ok=3 warn=8 fail=0
+L
+
+echo "== 十六块盘"
+{ printf 'vmrom 1\n'; for i in 1 2 3 4 5 6 7 8 9; do echo "disk my_$i /mnt/vendor/my_$i"; done; printf '%s\nend\n' "$APEX"; } > "$T/plan"
+expect many 0 "$MAIN my_1=my_product my_2=my_stock my_3=my_product my_4=my_stock my_5=my_product my_6=my_stock my_7=my_product my_8=company my_9=my_stock vndksrc=vndksrc userdata=junk init_boot=junk"
+if grep -q '^vinit: rom done ok=10 warn=0 fail=0$' "$T/log"; then ok "[many] 都挂上了"; else no "[many] 没有全挂上"; grep '^vinit: rom' "$T/log" || true; fi
+
+echo "== 盘坏了、没有：别的照做，再停机"
+cat > "$T/plan" <<P
+vmrom 1
+disk my_none /mnt/vendor/my_none
+disk my_junk /mnt/vendor/my_junk
+disk my_cut /mnt/vendor/my_cut
+disk my_product /mnt/vendor/my_product
+bind /mnt/vendor/my_junk /my_stock
+bind /mnt/vendor/my_product /my_product
+$APEX
+vendor-ndk 34
+prop a=1
+end
+P
+expect lost 4 "$MAIN my_junk=junk my_cut=cut my_product=my_product vndksrc=vndksrc"
+rom_log lost <<'L'
+rom plan lines=9
+rom fail disk my_none vm.disks 里没有这块盘
+rom fail disk my_junk /dev/ubde 不是 ext4、erofs 或 f2fs（开头 00000000，偏移 1024 处 00000000）
+rom fail disk my_cut 挂不上 /dev/ubdf（ext4，Invalid argument）
+rom ok disk /mnt/vendor/my_product erofs
+rom warn bind /my_stock 打不开来源（No such file or directory）
+rom ok bind /my_product
+rom ok apex /system_ext/apex/com.android.vndk.v34.apex ext4
+rom ok vendor-ndk /system_ext/etc/vintf/manifest.xml 加了 34
+rom done ok=4 warn=1 fail=3
+失败：厂商系统有 3 个分区没挂上： my_none my_junk my_cut（errno 0 Success）
+L
+
+echo "== 写坏的计划"
+expect bad 0 "$MAIN"
+
+if [ ${#bad[@]} = 0 ]; then echo; echo "全部通过"; else echo; echo "失败 ${#bad[@]} 项："; printf '  %s\n' "${bad[@]}"; exit 1; fi

@@ -35,7 +35,10 @@ internal fun RomCheckScreen() {
   val open = remember(rep) { mutableStateMapOf<String, Boolean>() }  // 点开了哪几行
   AppPage(header = { BackHeader(RomScan.TITLE, badge = "Beta") }) {
     if (busy) item("run") { LiveTick { RunningCard() } }
-    else if (rep != null) item("head") { ResultCard(rep) }
+    else if (rep != null) {
+      item("head") { ResultCard(rep) }
+      item("import") { LiveTick { ImportCard(rep) } }
+    }
     else item("pick") { LiveTick { PickCard() } }
     item("notice") { Notices() }
     if (busy) return@AppPage
@@ -48,7 +51,7 @@ internal fun RomCheckScreen() {
     item("parts") { Parts(rep) }
     item("again") {
       Column(Modifier.padding(horizontal = Dim.Edge)) {
-        PillButton("换一个包再查", ::pickRom, Modifier.fillMaxWidth().padding(top = 24.dp), PillKind.Secondary)
+        LiveTick { PillButton("换一个包再查", ::pickRom, Modifier.fillMaxWidth().padding(top = 24.dp), PillKind.Secondary, enabled = !engine.romImport.active) }
       }
     }
   }
@@ -168,7 +171,7 @@ private fun LastResult() {
 
 private fun meaning(r: Result): String = when (r) {
   Result.GREEN -> "没查到明显缺的东西。能不能开机要试了才知道"
-  Result.YELLOW -> "有要处理的地方，有办法试，但 App 还没有做，做了也不一定行"
+  Result.YELLOW -> "有要处理的地方，有办法试，处理了也不一定能开机"
   Result.RED -> "有现在补不了的东西，会写明是什么"
   Result.UNKNOWN -> "要紧的地方没读出来，或者没找到，不下结论"
 }
@@ -178,6 +181,65 @@ private fun Meanings() = Column {
   SectionLabel("四种结果")
   ListGroup {
     for (r in Result.entries) ListRow(r.label, meaning(r), leading = { AppIcon(iconOf(r), null, colorOf(r), Dim.IconRow) }, divider = r != Result.entries.last())
+  }
+}
+
+// ---------------- 导入 ----------------
+
+/** 查完以后：能导入的给一个按钮，不能的说为什么 */
+@Composable
+private fun ImportCard(r: RomReport) {
+  val p = LocalPal.current
+  val m = engine.romImport
+  val gap = Modifier.padding(top = 12.dp)
+  val slot = r.slot()
+  if (slot?.why != null) {
+    Txt("不能导入：" + slot.why, Ty.Small, p.grey, Modifier.padding(horizontal = Dim.Edge).then(gap))
+    return
+  }
+  if (m.active) {
+    val e = engine
+    AppCard(gap) {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Txt(if (m.stopping) "正在停下…" else "正在导入", Ty.Section, modifier = Modifier.weight(1f))
+        if (e.sysAll > 0 && !m.stopping) Txt("${(e.sysDone * 100 / e.sysAll).coerceIn(0, 100)}%", Ty.Link, p.violetText)
+      }
+      Spacer(Modifier.height(12.dp))
+      ProgressBar(if (e.sysAll > 0 && !m.stopping) (e.sysDone.toFloat() / e.sysAll).coerceIn(0f, 1f) else null, desc = "导入进度")
+      Txt((if (e.sysAll > 0) e.sysWhat + "。" else "") + "解开以后还会和包里写的校验核对一遍。要几分钟，可以切到别的 App。", Ty.Body, p.grey, Modifier.padding(top = 12.dp))
+      PillButton("取消导入", { m.cancel() }, Modifier.fillMaxWidth().padding(top = 16.dp), PillKind.Secondary, enabled = !m.stopping)
+    }
+    return
+  }
+  val done = m.doneId
+  if (done != null && m.doneFor === r) {
+    AppCard(gap) {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Txt("导入好了", Ty.Section, modifier = Modifier.weight(1f))
+        AppIcon(Ic.Check, null, p.green, Dim.IconRow)
+      }
+      Txt(
+        "已经放进系统库。用它单独建一台来试，默认不上网、不装 Root，内存最好给 4 GB 以上。等 10 分钟还到不了桌面就关机，在它的日志页把日志存成文件发给开发者。",
+        Ty.Body, p.grey, Modifier.padding(top = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
+      )
+      PillButton("用它新建虚拟手机", { newVmWith(done) }, Modifier.fillMaxWidth().padding(top = 16.dp))
+    }
+    return
+  }
+  val why = rememberOff<String?>(null, AppState.tick) { m.cannotStart(r) }
+  val err = if (m.doneFor === r) m.error else null
+  AppCard(gap) {
+    Txt("导入试一试", Ty.Section)
+    if (err != null) Txt(
+      if (err == GuestShell.Cancelled().message) "已取消，解到一半的删掉了，你的文件没有动过。" else "没导入成：" + err.trimEnd('。') + "。你的文件没有动过。",
+      Ty.Body, if (err == GuestShell.Cancelled().message) p.grey else p.red, Modifier.padding(top = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
+    )
+    Txt(
+      "把要用的分区解到系统库里（占 ${VmStore.sizeText(slot?.bytes() ?: 0)}），再单独建一台来开机。这是头一回试厂商的系统，多半到不了桌面，要靠日志一步一步修。已有的虚拟手机都不动。",
+      Ty.Body, p.grey, Modifier.padding(top = 4.dp),
+    )
+    PillButton(if (err != null) "再试一次" else "导入到系统库", { m.start(r)?.let { AppState.alert("现在不能导入", it) } }, Modifier.fillMaxWidth().padding(top = 16.dp), enabled = why == null)
+    if (why != null) Txt(why, Ty.Small, p.grey, Modifier.padding(top = 10.dp))
   }
 }
 

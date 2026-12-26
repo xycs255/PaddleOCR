@@ -93,7 +93,7 @@ public class RomRulesTest {
     assertEquals(Result.GREEN, check());
     assertTrue(facts.trouble.toString(), facts.trouble.isEmpty());
     assertEquals(35, facts.sdk);
-    assertEquals("没查到明显缺的东西。通用适配 App 还没有做，能不能开机要试了才知道", RomRules.headline(Result.GREEN, items));
+    assertEquals("没查到明显缺的东西。能不能开机要试了才知道", RomRules.headline(Result.GREEN, items));
     for (Item i : items) assertTrue(i.id + i.text + i.evidence, i.state == State.HAVE || i.state == State.INFO || i.id.equals("pkg.parts"));
     assertEquals(State.ADAPT, item("pkg.parts").state);
   }
@@ -824,7 +824,7 @@ public class RomRulesTest {
     sys.put("system/bin/surfaceflinger", RomKit.elf(A64, "", "libui.so", "libmaker.so"));
     vendor.put("lib64/libmaker.so", RomKit.elf(A64, ""));
     expect(Result.YELLOW, "sf.libs", State.FIX);
-    assertEquals("有 1 处要处理，有办法试，但 App 还没有做，做了也不一定行", RomRules.headline(Result.YELLOW, items));
+    assertEquals("有 1 处要处理，有办法试，处理了也不一定能开机", RomRules.headline(Result.YELLOW, items));
   }
 
   /** 靠 import 进来的脚本；只有等文件的 wait 不会卡住 */

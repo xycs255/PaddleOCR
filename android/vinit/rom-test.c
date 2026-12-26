@@ -1,0 +1,365 @@
+// 厂商整套系统的挂载计划（rom.h）的离线测试：整个 vinit 的 main() 从头跑到交给 init 那一步，磁盘是现做的小镜像（见 rom-test.sh）。
+// 用法：rom-test <哪一种>          最后一步 exec init 换成 t_exec()，在新根里检查
+//       rom-test bad               一份份写坏的计划，都要在挂任何分区之前停下
+// 带 -DBASE 编译时包含的是去掉 rom 那几行的 vinit.c，只跑 plain（没有计划）来对照。
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/sysmacros.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define NEWROOT "/mnt"
+#define R "/dev/r"             // 相当于 initramfs：/dev 是测试自己的 tmpfs
+#define CMDLINE_PATH R "/cmdline"
+#define ROM_PLAN R "/plan"
+#define ROM_DISK R "/disk"
+#define ROM_DIR R "/dir"
+
+static const char *which = "";
+static char outer[256 * 1024];   // 切换根目录之前的挂载表：临时的收掉没有，有没有挂到新根外面去
+
+static void readall(const char *path, char *b, size_t cap) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    size_t n = 0;
+    for (ssize_t r; fd >= 0 && n < cap - 1 && (r = read(fd, b + n, cap - 1 - n)) > 0;) n += r;
+    b[n] = 0;
+    if (fd >= 0) close(fd);
+}
+
+// 真的挂，除了：devtmpfs 会露出主机的设备（/dev/kmsg 会写进主机的内核日志）；要它失败的那一次
+static int t_mount(const char *src, const char *dst, const char *type, unsigned long flags, const void *data) {
+    static int inside, binds;
+    if (type && !strcmp(type, "devtmpfs")) return 0;
+    if (type && !strcmp(type, "selinuxfs")) { errno = ENODEV; return -1; }
+    if (dst && !strcmp(dst, ROM_DIR) && type) inside = 1, binds = 0;
+    if (inside && flags & MS_BIND && ++binds == 2 && !strcmp(which, "fail-bind")) { errno = EIO; return -1; }
+    if (flags & MS_MOVE && !strcmp(src, ROM_DIR)) {
+        inside = 0;
+        if (!strcmp(which, "fail-move")) { errno = EPERM; return -1; }
+    }
+    return mount(src, dst, type, flags, data);
+}
+
+// main() 做完了，正要丢掉外面的 /proc 和 /dev
+static int t_umount2(const char *path, int flags) {
+    if (!strcmp(path, "/proc")) readall("/proc/self/mountinfo", outer, sizeof outer);
+    return umount2(path, flags);
+}
+
+static int t_mknod(const char *path, mode_t mode, dev_t dev) { return dev == makedev(1, 11) ? 0 : mknod(path, mode, dev); }   // 没有 kmsg，日志就都在标准输出
+
+static int t_uname(struct utsname *u) {
+    memset(u, 0, sizeof *u);
+    strcpy(u->release, "7.2.99-rc4-android14-vm");
+    return 0;
+}
+
+// die() 停在这里。3 = 什么分区都还没挂，4 = 已经挂了
+static int t_pause(void) {
+    static char mi[256 * 1024];
+    fflush(stdout);
+    readall("/proc/self/mountinfo", mi, sizeof mi);
+    umount2("/proc", MNT_DETACH);
+    _exit(strstr(mi, " " NEWROOT " ") ? 4 : 3);
+}
+
+static int t_exec(const char *path, char *const argv[]);
+#define mount t_mount
+#define umount2 t_umount2
+#define mknod t_mknod
+#define uname t_uname
+#define pause t_pause
+#define execv t_exec
+#define reboot(x) _exit(9)
+#define main vinit_main
+#ifndef VINIT
+#define VINIT "vinit.c"
+#endif
+#include VINIT
+#undef main
+#undef mount
+#undef umount2
+#undef mknod
+
+static int fails;
+#define CHECK(cond, ...) do { \
+        int ok_ = !!(cond); \
+        printf("  %s [%s] %s", ok_ ? "ok  " : "FAIL", which, #cond); \
+        if (!ok_) { printf("  "); printf(__VA_ARGS__); fails++; } \
+        printf("\n"); \
+    } while (0)
+
+static char mounts[256 * 1024];
+// 挂载点在挂载表里出现几次；*last 是最后一次的「自己的选项 - 类型 来源 文件系统的选项」
+static int at(const char *mi, const char *point, char last[600]) {
+    int n = 0;
+    last[0] = 0;
+    for (const char *l = mi; l && *l; l = strchr(l, '\n'), l += !!l) {
+        char mp[300], rest[600];
+        if (sscanf(l, "%*s %*s %*s %*s %299s %599[^\n]", mp, rest) == 2 && !strcmp(mp, point)) n++, strcpy(last, rest);
+    }
+    return n;
+}
+
+static char big[8][400 * 1024];
+static int turn;
+static const char *cat(const char *path) { char *b = big[turn++ % 8]; readall(path, b, sizeof big[0]); return b; }
+
+static int same(const char *path, const char *want) {
+    const char *got = cat(path);
+    if (!strcmp(got, want)) return 1;
+    printf("    %s 是：\n<<%s>>\n    应该是：\n<<%s>>\n", path, got, want);
+    return 0;
+}
+
+// 目录里有哪几项（排好序，空格隔开）
+static const char *ls(const char *path) {
+    struct dirent **e;
+    char *b = big[turn++ % 8];
+    int n = scandir(path, &e, NULL, alphasort);
+    b[0] = 0;
+    for (int i = 0; i < n; i++) if (e[i]->d_name[0] != '.') strcat(strcat(b, *b ? " " : ""), e[i]->d_name);
+    return b;
+}
+
+static int ro(const char *dir) {
+    char p[300];
+    snprintf(p, sizeof p, "%s/new-file", dir);
+    int fd = open(p, O_WRONLY | O_CREAT | O_CLOEXEC, 0644), e = errno;
+    if (fd >= 0) close(fd);
+    return fd < 0 && e == EROFS;
+}
+
+static long fs_type(const char *path) { struct statfs s; return statfs(path, &s) < 0 ? 0 : (long)s.f_type; }
+
+static unsigned char want_apex[400 * 1024];
+static ssize_t want_n;
+static int is_apex(const char *path) {
+    static unsigned char got[sizeof want_apex];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd < 0 ? -1 : read(fd, got, sizeof got);
+    if (fd >= 0) close(fd);
+    return want_n > 1000 && n == want_n && !memcmp(got, want_apex, n);
+}
+
+#define OURS "sys.use_memfd=true\nro.hw_timeout_multiplier=5\nro.sf.lcd_density=320\nro.soc.model=user\n"   // prop_overrides() 拼的，命令行见 rom-test.sh
+#define PLANNED "ro.soc.model=vsoc_arm64\nro.two=a b=c\n"
+#define EXT "com.a.apex com.android.vndk.v30.apex"
+#define NEW "/system_ext/apex/com.android.vndk.v34.apex"
+
+static void check_company(const char *before) {
+    char want[1000];
+    struct stat st = { 0 };
+    snprintf(want, sizeof want, "%s" PLANNED OURS, before);
+    CHECK(same("/mnt/vendor/my_company/build.prop", want), "内容或顺序");
+    CHECK(same("/my_company/build.prop", want), "内容或顺序");
+    CHECK(!stat("/my_company/build.prop", &st) && (st.st_mode & 07777) == 0644 && !st.st_uid && !st.st_gid, "%o", st.st_mode);
+    CHECK(!strstr(cat("/system/build.prop"), "ro.two=") && !strstr(cat("/vendor/build.prop"), "ro.two="), "计划里的写到别处去了");
+    CHECK(strstr(cat("/system/build.prop"), "\n" OURS) && strstr(cat("/vendor/build.prop"), "\n" OURS), "原来那两份");
+}
+
+// 原来的都在，多了一个
+static void check_added(void) {
+    char m[600];
+    struct stat st = { 0 };
+    CHECK(!strcmp(ls("/system_ext/apex"), "com.a.apex com.android.vndk.v30.apex com.android.vndk.v34.apex inner link"), "%s", ls("/system_ext/apex"));
+    CHECK(is_apex(NEW), "内容不对");
+    CHECK(fs_type(NEW) == 0xEF53, "%lx：要的是盘里的那个文件，不是副本", fs_type(NEW));
+    CHECK(same("/system_ext/apex/com.a.apex", "A\n") && same("/system_ext/apex/com.android.vndk.v30.apex", "30\n") && same("/system_ext/apex/inner/x", "X\n"), "原来的");
+    CHECK(!stat("/system_ext/apex/com.a.apex", &st) && (st.st_mode & 0777) == 0640 && st.st_uid == 1000, "权限和属主");
+    CHECK(!lstat("/system_ext/apex/link", &st) && S_ISLNK(st.st_mode) && same("/system_ext/apex/link", "A\n"), "链接");
+    CHECK(at(mounts, "/system_ext/apex", m) == 1 && !strncmp(m, "ro,nosuid,nodev", 15) && strstr(m, "- tmpfs tmpfs ro"), "%s", m);
+    CHECK(ro("/system_ext/apex"), "还能写");
+}
+
+// 失败时原来的目录没有动过
+static void check_untouched(void) {
+    char m[600];
+    CHECK(!strcmp(ls("/system_ext/apex"), EXT " inner link") && same("/system_ext/apex/com.a.apex", "A\n"), "%s", ls("/system_ext/apex"));
+    CHECK(!at(mounts, "/system_ext/apex", m), "%s", m);
+}
+
+static int t_exec(const char *path, char *const argv[]) {
+    char m[600];
+    struct stat st = { 0 };
+    CHECK(!strcmp(path, "/system/bin/init") && !strcmp(argv[1], "selinux_setup"), "%s", path);
+    readall("/proc/self/mountinfo", mounts, sizeof mounts);
+    // 临时的挂载都收掉了，没有东西挂到新根外面
+    CHECK(!at(outer, ROM_DISK, m) && !at(outer, ROM_DIR, m) && strstr(outer, " " NEWROOT "/system"), "临时的挂载还在");
+    CHECK(!strstr(outer, " " R), "挂到外面去了");
+
+    if (!strcmp(which, "plain")) {   // 设备号和编号每次不一样，别的都打出来给 rom-test.sh 对照
+        for (char *l = strtok(mounts, "\n"); l; l = strtok(NULL, "\n")) {
+            char root[300], rest[600];
+            if (sscanf(l, "%*s %*s %*s %299s %599[^\n]", root, rest) == 2) printf("M %s %s\n", root, rest);
+        }
+    } else if (!strcmp(which, "full")) {
+        CHECK(at(mounts, "/mnt/vendor/my_product", m) == 1 && !strncmp(m, "ro", 2) && strstr(m, "- erofs "), "%s", m);
+        CHECK(at(mounts, "/my_product", m) == 1 && !strncmp(m, "ro", 2) && strstr(m, "- erofs "), "%s", m);
+        CHECK(at(mounts, "/mnt/vendor/my_stock", m) == 1 && !strncmp(m, "ro", 2) && strstr(m, "- ext4 "), "%s", m);
+        CHECK(at(mounts, "/my_stock", m) == 1 && !strncmp(m, "ro", 2) && strstr(m, "- ext4 "), "%s", m);
+        CHECK(same("/my_product/build.prop", "p=1\n") && same("/my_stock/app/s", "stock\n") && same("/mnt/vendor/my_stock/app/s", "stock\n"), "盘接错了");
+        CHECK(ro("/my_product") && ro("/my_stock"), "能写");
+        CHECK(!*ls("/mnt/vendor/my_preload") && !stat("/mnt/vendor/my_preload", &st) && (st.st_mode & 07777) == 0755, "%s %o", ls("/mnt/vendor/my_preload"), st.st_mode);
+        CHECK(at(mounts, "/my_preload", m) == 1 && at(mounts, "/my_company", m) == 1, "空目录没绑过去");
+        check_company("");
+        check_added();
+        CHECK(!at(mounts, "/vndksrc", m) && access("/vndksrc", F_OK), "盘不该在循环里挂");
+        const char *x = cat("/system_ext/etc/vintf/manifest.xml");
+        const char *v = strstr(x, "    <vendor-ndk>\n        <version>34</version>\n    </vendor-ndk>\n</manifest>\n");
+        CHECK(v && strstr(x, "<version>30</version>") && strstr(x, "<version>30</version>") < v && !strncmp(x, "<!-- <vendor-ndk><version>34<", 28), "%s", x);
+        CHECK(same("/vendor/etc/group", "vendor_launcher::2988:\nvendor_saures::2989:\n"), "组");
+        CHECK(same("/vendor/etc/passwd", "vendor_old::2900:2900::/:/bin/sh\nvendor_launcher::2988:2988::/:/bin/sh\n"), "用户");
+        CHECK(!lstat("/dev/block/by-name/my_stock", &st) && !lstat("/dev/block/by-name/vndksrc", &st), "按名字的链接");
+        CHECK(strstr(cat("/vendor/etc/fstab.ranchu"), "vinit"), "后面的没做");
+    } else if (!strcmp(which, "company")) {
+        check_company("c=1\nro.soc.model=maker\n");
+        CHECK(same("/my_company/keep", "K\n") && at(mounts, "/my_company", m) == 1 && strstr(m, "- ext4 "), "%s", m);
+    } else if (!strcmp(which, "company-noprop")) {
+        check_company("");
+        CHECK(same("/my_company/keep", "K\n") && same("/mnt/vendor/my_company/keep", "K\n"), "原来的");
+    } else if (!strcmp(which, "there")) {
+        CHECK(same(NEW, "maker 34\n") && !at(mounts, "/system_ext/apex", m) && !at(mounts, NEW, m), "%s", m);
+        CHECK(!at(mounts, "/system_ext/etc/vintf/manifest.xml", m), "不该改");
+    } else if (!strcmp(which, "nodir")) {
+        CHECK(is_apex("/system/apex/com.android.vndk.v34.apex") && same("/system/apex/com.sys.apex", "S\n"), "第二条");
+        CHECK(access("/system_ext/apex", F_OK), "不该有");
+    } else if (!strcmp(which, "fail-bind") || !strcmp(which, "fail-move")) {
+        check_untouched();
+    } else if (!strcmp(which, "evil")) {
+        // 镜像里的绝对链接指着外面真有的东西：要么算在新根里（那里没有），要么不动
+        CHECK(!at(mounts, "/vendor/etc/group", m) && !at(mounts, "/vendor/etc/passwd", m), "%s", m);
+    } else if (!strcmp(which, "many")) {
+        CHECK(same("/mnt/vendor/my_9/app/s", "stock\n") && same("/mnt/vendor/my_1/build.prop", "p=1\n"), "盘接错了");
+        CHECK(is_apex(NEW), "第十四块盘");
+        CHECK(!lstat("/dev/block/by-name/init_boot", &st), "第十六块盘");
+    } else {
+        CHECK(0, "没有这一种");
+    }
+    fflush(stdout);
+    _exit(fails ? 1 : 0);
+}
+
+#ifndef BASE
+// ---- 写坏的计划 ----
+static char plan[70 * 1024 + 100];
+static void put_plan(size_t n) {
+    int fd = open(ROM_PLAN, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0 || write(fd, plan, n) != (ssize_t)n) _exit(8);
+    close(fd);
+}
+
+// 期望停在 main() 挂任何分区之前，而且说的是 want。want 为 NULL 时只看能不能读
+static void try_plan(const char *what, size_t n, const char *want) {
+    char out[4096];
+    int p[2], st;
+    put_plan(n);
+    if (pipe(p) < 0) _exit(8);
+    pid_t pid = fork();
+    if (!pid) {
+        dup2(p[1], 1);
+        char *av[] = { "vinit", NULL };
+        if (want && unshare(CLONE_NEWNS) == 0) vinit_main(1, av);   // 没拦住就会接着挂，不能影响后面几份
+        rom_load();
+        _exit(5);
+    }
+    close(p[1]);
+    size_t got = 0;
+    for (ssize_t r; got < sizeof out - 1 && (r = read(p[0], out + got, sizeof out - 1 - got)) > 0;) got += r;
+    out[got] = 0;
+    close(p[0]);
+    waitpid(pid, &st, 0);
+    char *f = strstr(out, "失败：");
+    int ok = WIFEXITED(st) && (want ? WEXITSTATUS(st) == 3 && f && strstr(f, want) : WEXITSTATUS(st) == 5 && !f);
+    printf("  %s [bad] %.60s%s", ok ? "ok  " : "FAIL", what, ok ? "" : "  得到：");
+    if (!ok) fails++, printf("状态 %x %s", st, f ? f : out);
+    printf("\n");
+}
+
+static void bad_line(const char *line, const char *want) {
+    try_plan(line, sprintf(plan, "vmrom 1\n%s\nend\n", line), want);
+}
+
+static int bad_plans(void) {
+    static const char OUT[] = "不在允许的范围", WORDS[] = "字数不对", VERB[] = "不认识的动词";
+    static const struct { const char *text, *want; } WHOLE[] = {
+        { "vmrom 1\nempty /mnt/vendor/my_a\n", "没有 end" }, { "vmrom 1\nempty /mnt/vendor/my_a\nen", "没有 end" }, { "vmrom 1\nend", "没有 end" },
+        { "vmrom 1", "没有 end" }, { "vmrom 2\nend\n", "版本不认识" }, { "vmrom 1 \nend\n", "版本不认识" }, { "\nvmrom 1\nend\n", "版本不认识" },
+        { "end\n", "版本不认识" }, { "vmrom 1\nend\nempty /mnt/vendor/my_a\n", "end 后面" }, { "vmrom 1\r\nend\r\n", "不是普通的 ASCII" },
+        { "vmrom 1\nprop a=\xe4\xb8\xad\nend\n", "不是普通的 ASCII" }, { "vmrom 1\nprop a=\tb\nend\n", "不是普通的 ASCII" }, { "", "读不了" },
+        { "vmrom 1\nempty /mnt/vendor/my_a\nmount x y\nend\n", "第 3 行" },
+    };
+    static const struct { const char *line, *want; } LINE[] = {
+        { "mount my_a /mnt/vendor/my_a", VERB }, { "disks my_a /mnt/vendor/my_a", VERB }, { " empty /mnt/vendor/my_a", VERB }, { "END", VERB },
+        { "disk my_a", WORDS }, { "disk my_a /mnt/vendor/my_a x", WORDS }, { "empty", WORDS }, { "empty /mnt/vendor/my_a ", WORDS },
+        { "bind /mnt/vendor/my_a  /my_a", WORDS }, { "bind /mnt/vendor/my_a", WORDS }, { "prop", WORDS }, { "group", WORDS },
+        { "apex vndksrc /a.apex /system/apex", WORDS }, { "apex vndksrc /a.apex /system/apex b.apex c", WORDS }, { "vendor-ndk 34 35", WORDS },
+        { "disk my_a /mnt/vendor/other", OUT }, { "disk my_a /my_a", OUT }, { "disk my_a /mnt/vendor/my_", OUT }, { "disk my_a /mnt/vendor/my_a/b", OUT },
+        { "disk my_a /mnt/vendor/my_a/", OUT }, { "disk my_a /mnt/vendor/my_a/../../../dev", OUT }, { "disk my_a /mnt/vendor/my_..", OUT },
+        { "disk my_a /mnt/vendor/../my_a", OUT }, { "disk my_a mnt/vendor/my_a", OUT }, { "disk my_a /system", OUT }, { "disk my_a //mnt/vendor/my_a", OUT },
+        { "disk system /mnt/vendor/my_a", OUT }, { "disk vendor /mnt/vendor/my_a", OUT }, { "disk userdata /mnt/vendor/my_a", OUT }, { "disk init_boot /mnt/vendor/my_a", OUT },
+        { "disk my/a /mnt/vendor/my_a", OUT }, { "disk  /mnt/vendor/my_a", OUT }, { "disk my_a /mnt/vendor/my_a:b", OUT },
+        { "empty /mnt/vendor", OUT }, { "empty /mnt/vendor/x", OUT }, { "empty /mnt/vendor/my_a/b", OUT }, { "empty ", OUT }, { "empty /data/my_a", OUT },
+        { "bind /mnt/vendor/my_a /system/bin", OUT }, { "bind /mnt/vendor/my_a /my_a/b", OUT }, { "bind /mnt/vendor/my_a /my_..", OUT }, { "bind /mnt/vendor/my_a /", OUT },
+        { "bind /data /my_a", OUT }, { "bind /mnt/vendor/../my_a /my_a", OUT }, { "bind /mnt/vendor/my_a /mnt/vendor/my_b", OUT },
+        { "apex vndksrc /../a.apex /system/apex b.apex", OUT }, { "apex vndksrc /a/.. /system/apex b.apex", OUT }, { "apex vndksrc /a/./b /system/apex b.apex", OUT },
+        { "apex vndksrc a.apex /system/apex b.apex", OUT }, { "apex vndksrc /a//b /system/apex b.apex", OUT }, { "apex vndksrc /a/ /system/apex b.apex", OUT },
+        { "apex vndksrc /a.apex /vendor/apex b.apex", OUT }, { "apex vndksrc /a.apex /system/apex/ b.apex", OUT }, { "apex vndksrc /a.apex /system/apex/.. b.apex", OUT },
+        { "apex vndksrc /a.apex /system/bin b.apex", OUT }, { "apex vndksrc /a.apex /system/apex ../b.apex", OUT }, { "apex vndksrc /a.apex /system/apex ..", OUT },
+        { "apex vndksrc /a.apex /system/apex a/b.apex", OUT }, { "apex vndksrc /a.apex /system/apex ", OUT }, { "apex system /a.apex /system/apex b.apex", OUT },
+        { "vendor-ndk 34a", OUT }, { "vendor-ndk ", OUT }, { "vendor-ndk 34</version>", OUT }, { "vendor-ndk 34567", OUT },
+        { "prop ro.a", OUT }, { "prop =1", OUT }, { "prop ro a=1", OUT }, { "prop  a=1", OUT }, { "prop a/b=1", OUT }, { "group ", OUT }, { "passwd ", OUT },
+    };
+    for (size_t i = 0; i < sizeof WHOLE / sizeof WHOLE[0]; i++) try_plan(WHOLE[i].text, sprintf(plan, "%s", WHOLE[i].text), WHOLE[i].want);
+    for (size_t i = 0; i < sizeof LINE / sizeof LINE[0]; i++) bad_line(LINE[i].line, LINE[i].want);
+    memcpy(plan, "vmrom 1\nprop a=\0b\nend\n", 22);
+    try_plan("里面有 0 字节", 22, "不是普通的 ASCII");
+
+    // 长度：刚好的能过，多一点就不行
+    char line[400], a[300];
+    memset(a, 'a', sizeof a);
+    snprintf(line, sizeof line, "empty /mnt/vendor/my_%.60s", a); bad_line(line, NULL);
+    snprintf(line, sizeof line, "empty /mnt/vendor/my_%.61s", a); bad_line(line, OUT);
+    snprintf(line, sizeof line, "apex vndksrc /%.199s /system/apex b.apex", a); bad_line(line, NULL);
+    snprintf(line, sizeof line, "apex vndksrc /%.200s /system/apex b.apex", a); bad_line(line, OUT);
+    snprintf(line, sizeof line, "apex vndksrc /a /system/apex %.101s", a); bad_line(line, OUT);
+    for (int over = 0; over < 2; over++) {
+        size_t n = sprintf(plan, "vmrom 1\n");
+        for (int i = 0; i < 254 + over; i++) n += sprintf(plan + n, i % 3 ? "prop a%d=1\n" : i % 2 ? "\n" : "# %d\n", i);
+        n += sprintf(plan + n, "end\n");
+        try_plan(over ? "257 行" : "256 行", n, over ? "太多行" : NULL);
+    }
+    for (int over = 0; over < 2; over++) {
+        size_t n = sprintf(plan, "vmrom 1\nprop a="), want = 64 * 1024 + over;
+        memset(plan + n, 'x', want - n - 5);
+        memcpy(plan + want - 5, "\nend\n", 5);
+        try_plan(over ? "64 KB 多一个字节" : "刚好 64 KB", want, over ? "超过" : NULL);
+    }
+    return fails ? 1 : 0;
+}
+#endif
+
+int main(int argc, char **argv) {
+    which = argc > 1 ? argv[1] : "";
+    setvbuf(stdout, NULL, _IONBF, 0);
+    umask(022);   // 内核给 1 号进程的就是这个
+#ifndef BASE
+    if (!strcmp(which, "bad")) return bad_plans();
+#endif
+    int fd = open(R "/want.apex", O_RDONLY | O_CLOEXEC);
+    want_n = fd < 0 ? -1 : read(fd, want_apex, sizeof want_apex);
+    if (fd >= 0) close(fd);
+    char *av[] = { "vinit", NULL };
+    return vinit_main(1, av);
+}

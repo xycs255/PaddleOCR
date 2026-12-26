@@ -39,6 +39,8 @@ final class PayloadBin {
     private int[] type = new int[64], packed = new int[64], out = new int[64];
     private long[] at = new long[64];
     private byte[][] sha = new byte[64][];
+    /** 清单里写的整个分区的 SHA-256；没写是 null */
+    byte[] whole;
 
     private Part(PayloadBin pay) {
       this.pay = pay;
@@ -65,6 +67,46 @@ final class PayloadBin {
         off += k;
         want -= k;
       }
+    }
+
+    int ops() {
+      return ops;
+    }
+
+    /** 解这一段时大约要占多少内存 */
+    int weight(int k) {
+      return packed[k] + out[k];
+    }
+
+    /** 每个字节都有数据：段不重叠（{@link #sort} 查过），所以加起来够长就是没有缺口 */
+    void full() throws IOException {
+      long sum = 0;
+      for (int i = 0; i < n; i++) sum += Math.max(0, Math.min(size, start[i] + len[i]) - start[i]);
+      if (delta > 0 || sum != size) throw RomException.broken("分区 " + name + " 有一段没有数据");
+    }
+
+    /** 每一段操作的输出在 start 里是哪几个：of[first[k]] 到 of[first[k + 1]] */
+    int[][] byOp() {
+      int[] first = new int[ops + 1], of = new int[n];
+      for (int i = 0; i < n; i++) first[op[i] + 1]++;
+      for (int k = 0; k < ops; k++) first[k + 1] += first[k];
+      int[] at = first.clone();
+      for (int i = 0; i < n; i++) of[at[op[i]]++] = i;
+      return new int[][] {first, of};
+    }
+
+    /** 解开第 k 段，写到该在的地方。几个线程可以同时做不同的段。不经过缓存。返回处理了多少字节 */
+    long write(int k, int[][] byOp, RomExtract.Out to) throws IOException {
+      boolean zero = type[k] == 6 || type[k] == 7;
+      byte[] b = zero ? null : pay.open(this, k);
+      long done = 0;
+      for (int j = byOp[0][k]; j < byOp[0][k + 1]; j++) {
+        int i = byOp[1][j];
+        long l = Math.max(0, Math.min(size, start[i] + len[i]) - start[i]);
+        if (!zero) to.put(start[i], b, skip[i], (int) l);
+        done += l;
+      }
+      return done;
     }
 
     private void piece(long s, long l, int skipped) {
@@ -113,11 +155,13 @@ final class PayloadBin {
   /** 清单里写着放在 super 里的分区；老一点的包没写，是空的 */
   final java.util.Set<String> dynamic = new java.util.LinkedHashSet<>();
   /** 解过多少段（测试用） */
-  int decoded;
+  volatile int decoded;
   private int allOps, allPieces;
   /** 清单里写的，只用来说明 */
   long minor;
   boolean partial;
+  /** 清单的 SHA-256：认是不是同一个包 */
+  final String id;
 
   static boolean is(Src s) throws IOException {
     return s.size() > 24 && s.le32(0) == 0x55417243;  // "CrAU"
@@ -139,8 +183,10 @@ final class PayloadBin {
     if (man > MAX_MANIFEST) throw RomException.big("payload.bin 的清单太大");
     data = 24 + man + sig;
     if (data > in.size()) throw RomException.broken("payload.bin 不完整");
+    byte[] list = in.bytes(24, (int) man);
+    id = RomExtract.hex(RomExtract.sha256(list));
     try {
-      manifest(new Pb(in.bytes(24, (int) man)));
+      manifest(new Pb(list));
     } finally {
       seen.append(summary());
     }
@@ -207,7 +253,10 @@ final class PayloadBin {
       }
       else if (p.field == 7) {
         Pb i = p.sub();
-        while (i.next()) if (i.field == 1) size = i.value;
+        while (i.next()) {
+          if (i.field == 1) size = i.value;
+          else if (i.field == 2 && i.length() == 32) r.whole = i.raw();
+        }
       }
     }
     r.sort();

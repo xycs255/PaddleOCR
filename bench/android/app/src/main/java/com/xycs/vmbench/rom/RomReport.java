@@ -111,7 +111,7 @@ public final class RomReport {
 
   /** 页面上必须一直看得到的几句 */
   public static final String NOT_PROMISE = "这里只读了包，没有开过机。绿也不等于一定能开机。";
-  public static final String ONLY_CHECK = "现在只能检查，还不能导入厂商的包。";
+  public static final String ONLY_CHECK = "导入厂商的系统还在试验：现在只能导入一加、OPPO、realme 的 OTA 完整包，第一次多半到不了桌面。";
   public static final String DONT_FLASH = "不要把这个包刷进真手机：版本不对可能刷坏，资料也会丢。";
   public static final String MAKER_DATA = "厂商的系统自带厂商的数据收集，装进虚拟机也会一起带进来。";
   public static final List<String> NOTICES =
@@ -135,6 +135,12 @@ public final class RomReport {
   /** 按规则表的顺序 */
   public final List<Item> items;
   public final long tookMs;
+  /** 导入要用的；{@link RomSlot#why} 不是 null 就不能导入。检查完才有 */
+  RomSlot slot;
+
+  public RomSlot slot() {
+    return slot;
+  }
 
   RomReport(Result result, String headline, String system, String model, String android, int sdk, String format, long bytes, List<Part> parts,
       List<Item> items, long tookMs) {

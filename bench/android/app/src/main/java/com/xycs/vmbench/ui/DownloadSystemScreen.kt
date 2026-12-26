@@ -205,7 +205,7 @@ internal fun newVmWith(id: String) {
     AppState.go(Route.NewSystem)
   }
   AppState.draft.cloneFrom = null
-  AppState.draft.system = VmConfig.gsi(id)
+  AppState.draft.use(VmConfig.gsi(id), store)
 }
 
 // ---------------- 开始下载之前要说清楚的 ----------------

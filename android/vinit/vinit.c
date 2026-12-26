@@ -23,6 +23,7 @@
 // GPU 直通（docs/gpu-turnip.md）：vm.gpu=turnip 时把 App 拼在 initramfs 里的 Turnip 驱动盖到 vulkan.ranchu.so 上，不通就打
 // 「VMGPU FAIL <原因>」然后关机，见 gpu_turnip_check()；vm.gpu.selftest=1|only 时跑 GPU 自检（only 跑完关机），见 gpu_selftest()。
 // 内核能力：vm.kcheck=only 时只跑 /kcheck 就关机，见 kernel_check()。
+// 厂商整套系统：App 在 initramfs 里放了 /rom/plan 时照它挂 /my_product 这些分区，见 rom.h。
 // 补空的 BPF 表：安卓 15 起，bpfloader 后面接着跑 /bpf/bpfmaps，见 bpf_maps_rc()。
 // 屏幕刷新率（docs/refresh-rate.md）：vm.fps.modes=1 时给 vendor 的 hwc3 换上改了六条指令的副本；GPU 直通时也要改它（等栅栏），见 hwc_patch()。
 //
@@ -274,6 +275,8 @@ static size_t old_codec(char *out, size_t sz, size_t used) {
     return w > 0 && (size_t)w < sz - used ? used + w : used;
 }
 
+static void rom_props(const char *extra, size_t used);   // 见 rom.h
+
 // 内核命令行里的 vm.prop.<名字>=<值>：追加到 vendor 的 build.prop（拷到 tmpfs 再绑定，镜像不改）。
 // 用来按运行环境调参数，例如云端软件模拟太慢时放宽 apexd 等 dm 设备的超时。
 static void prop_overrides(void) {
@@ -310,6 +313,7 @@ static void prop_overrides(void) {
     // 万一哪个属性不让 vendor 设，system 那份（按 init 的权限）也能生效
     append_props("/system/build.prop", "system_build.prop", extra, used);
     append_props("/vendor/build.prop", "vendor_build.prop", extra, used);
+    rom_props(extra, used);
 }
 
 // 把 vendor 里某个 .rc 文件中的服务标成 disabled（拷到 tmpfs 改好再绑定，镜像不改）。
@@ -938,6 +942,8 @@ static const char *detect_fs(const char *dev) {
     if (!t) die("%s", why);
     return t;
 }
+
+#include "rom.h"   // 厂商整套系统的挂载计划 /rom/plan
 
 // ---- GPU 直通（docs/gpu-turnip.md） ----
 // 驱动文件怎么进来：App 只在直通开机和 GPU 自检时，把 libvulkan_vm.so（自检再加 gpu-hello）做成一段 cpio 拼进 initrd，
@@ -1650,6 +1656,7 @@ static void setup_root(int turnip) {
     if (mount(ours, theirs, NULL, MS_BIND, NULL) < 0) die("替换 fstab（%s）", theirs);
     say("已替换 /vendor/etc/fstab.%s", hw);
     prop_overrides();
+    rom_users();
     if (turnip) gpu_turnip_install();
     hwc_patch(turnip);
     old_sdcard();
@@ -1767,6 +1774,7 @@ int main(int argc, char **argv) {
     say("分区：%s", disks);
 
     // 1. 挂分区：第一个是根
+    rom_load();
     mkdir(NEWROOT, 0755);
     char list[512];
     snprintf(list, sizeof list, "%s", disks);
@@ -1781,6 +1789,7 @@ int main(int argc, char **argv) {
         // init_boot：裸分区，不挂载，只给 /dev/block/by-name/init_boot 链接。里面是安卓 boot 镜像，
         // App 开机时从里面取 ramdisk 当 initrd（App 就是 bootloader）；KernelSU 的 ksud 直接往里刷修补后的镜像。
         if (!strcmp(name, "init_boot") || !strcmp(name, "boot") || !strcmp(name, "misc")) continue;
+        if (rom_takes(name)) continue;   // 厂商的分区，后面 rom_run() 挂
         if (idx == 0) snprintf(dst, sizeof dst, "%s", NEWROOT);
         else snprintf(dst, sizeof dst, NEWROOT "/%s", name);
         say("识别 %s（%s）的文件系统", name, dev);
@@ -1829,6 +1838,7 @@ int main(int argc, char **argv) {
     mkdir(NEWROOT "/mnt/vendor", 0755);
     mkdir(NEWROOT "/mnt/product", 0755);
     must_mount("tmpfs", NEWROOT "/debug_ramdisk", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=0755,uid=0,gid=0");
+    rom_run(names, nnames);
     setup_root(turnip);
 
     // 4. 切换根目录（initramfs 不能 pivot_root，用 MS_MOVE + chroot，和 switch_root 一样）

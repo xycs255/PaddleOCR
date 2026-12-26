@@ -43,7 +43,7 @@ final class StoreFixture {
   static void space(long free) {
     VmStore.disk = new VmStore.Disk() {
       @Override long used(File f) { return f.length(); }
-      @Override long free(File d) { return free; }
+      @Override long free(File d) { return d.exists() ? free : 0; }  // 和真的一样：还没建的目录问不出来
     };
   }
 

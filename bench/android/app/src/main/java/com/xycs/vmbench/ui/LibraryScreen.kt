@@ -83,7 +83,7 @@ private fun loadLib(): LibData {
     val info = g.info()
     val x = (c.entries + c.images).firstOrNull { it.`is`(info) }
     val names = vms.filter { it.system == VmConfig.gsi(g.id()) }.map { it.name }
-    GsiEntry(g.id(), g.title(), info, VmStore.usedBytes(g.dir), names.size, store.snapshotsOf(g), versionOf(x, g.title()), if (x != null) kindOf(x) else "导入的", names, x?.id)
+    GsiEntry(g.id(), g.title(), info, VmStore.usedBytes(g.dir), names.size, store.snapshotsOf(g), versionOf(x, g.title()), if (x != null) kindOf(x) else if (g.maker()) "厂商的" else "导入的", names, x?.id)
   }
   val skip = list.mapNotNull { it.entry }.toMutableSet()
   engine.gsi.entry?.let { skip += it.id }
@@ -93,7 +93,7 @@ private fun loadLib(): LibData {
 
 /** 去「导入系统文件」。从新建页过来的，导入好了替它选上；别的地方进去没有回调，不沿用上次留下的 */
 internal fun importFile() {
-  if (Route.NewSystem in AppState.stack) importGsi { AppState.draft.cloneFrom = null; AppState.draft.system = VmConfig.gsi(it) }
+  if (Route.NewSystem in AppState.stack) importGsi { AppState.draft.cloneFrom = null; AppState.draft.use(VmConfig.gsi(it), store) }
   else {
     GsiImportFlow.onDone = null
     AppState.go(Route.ImportGsi)
@@ -361,6 +361,7 @@ internal fun confirmDeleteGsi(entry: GsiEntry, done: () -> Unit) {
       store.relinkGsis()  // 同一个系统导入过两份的，直接改用另一份
       android.os.Handler(android.os.Looper.getMainLooper()).post {
         if (engine.gsi.doneId == id) engine.gsi.clearDone()
+        if (engine.romImport.doneId == id) engine.romImport.doneId = null
         AppState.refresh()
         done()
       }

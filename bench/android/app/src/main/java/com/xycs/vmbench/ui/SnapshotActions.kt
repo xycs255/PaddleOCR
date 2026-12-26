@@ -103,13 +103,15 @@ fun takeSnapshot(c: VmConfig) {
 internal fun restoreSnapshot(c: VmConfig, s: SnapshotStore.Snap) {
   if (refuseUnlessRunning(c)) return
   val on = engine.isRunning(c)
-  if (store.findSystem(s.system, s.info) == null) {
+  val sys = store.findSystem(s.system, s.info)
+  if (sys == null) {
     AppState.alert("它的系统已经删了", "这份快照用的是「${s.systemTitle}」。重新导入同一个系统以后就能恢复，快照留着不用删。")
     return
   }
   // 放不下再拷一份：直接把这份快照换上去，不占新空间（代价是恢复完它就不在列表里了）
   val consume = VmStore.noSpace(c.dir, SnapshotStore.need(s.dir)) != null
-  val what = "现在的应用和文件会被换掉。系统会是 ${s.systemTitle}，Root 会是 ${rootShort(s.root)}；名字、处理器、内存、分辨率、上网不变。" +
+  val what = "现在的应用和文件会被换掉。系统会是 ${s.systemTitle}，Root 会是 ${rootShort(s.root)}；名字、处理器、内存、分辨率" +
+    (if (store.isMaker(sys) && !store.isMaker(c)) "不变。这是厂商的系统，先不让它上网，要用再到「设置」里打开。" else "、上网不变。") +
     (if (on) "\n$OFF_NOTE" else "") +
     if (consume) "\n手机空间不够再拷一份，所以会直接用掉这份快照：恢复以后列表里就没有它了。" else ""
   fun go(keep: Boolean) = AfterOff.run(c, "恢复快照", on) {

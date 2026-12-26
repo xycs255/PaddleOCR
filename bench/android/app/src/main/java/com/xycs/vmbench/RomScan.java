@@ -87,7 +87,9 @@ public final class RomScan {
   /** 每有一个新结果加一 */
   public volatile int seq;
 
-  private volatile Uri uri;
+  volatile Uri uri;
+  /** 查的是复制进来的那份（早删了）：原来的文件不能随机读，导入不了 */
+  volatile boolean copied;
   private volatile RomCheck check;
   private volatile CancellationSignal signal;
   /** 正在复制的那个流。取消时从别的线程关掉它，不然读会一直等网络 */
@@ -185,6 +187,7 @@ public final class RomScan {
   /** 现在不能查的原因；null = 可以。要读文件，别在重组里直接调 */
   public String cannotStart() {
     if (busy()) return "正在查，等它做完";
+    if (engine.importingSys) return "正在导入系统，等导入完";
     if (engine.measuring()) return "正在测试，等它做完再查，不然测出来的不准";
     long m = guarding() ? files.avail() : -1;
     return m >= 0 && m < START_MB ? "虚拟机开着，手机内存只剩 " + m + " MB 能用。先关机再查" : null;
@@ -240,7 +243,7 @@ public final class RomScan {
    * 问提供文件的那个 App：叫什么、多大、打开。它可能要先把几个 GB 下载完才回答，也不一定理会取消，
    * 所以在另一个线程里问；点了取消就不等了，晚打开的流关掉。
    */
-  private <T> T ask(java.util.concurrent.Callable<T> q) throws IOException {
+  static <T> T ask(java.util.concurrent.Callable<T> q, java.util.function.BooleanSupplier stop) throws IOException {
     Object lock = new Object();
     Object[] got = new Object[2];
     boolean[] st = new boolean[2];  // 问到了；不等了
@@ -264,7 +267,7 @@ public final class RomScan {
       }
     }, "rom-ask").start();
     synchronized (lock) {
-      while (!st[0] && !stopping) {
+      while (!st[0] && !stop.getAsBoolean()) {
         try {
           lock.wait(100);
         } catch (InterruptedException ignored) {
@@ -281,7 +284,22 @@ public final class RomScan {
     return v;
   }
 
+  /** 选文件的那一页关了以后，导入时还要再打开一次：把读它的许可留着。只留现在这一个 */
+  private void keep(Uri u) {
+    android.content.ContentResolver r = engine.store.ctx.getContentResolver();
+    int read = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION;
+    try {
+      r.takePersistableUriPermission(u, read);
+    } catch (RuntimeException ignored) {  // 有的 App 不给长期的：照旧能查，页面关了再导入时要重新选
+    }
+    try {
+      for (android.content.UriPermission p : new java.util.ArrayList<>(r.getPersistedUriPermissions())) if (!p.getUri().equals(u)) r.releasePersistableUriPermission(p.getUri(), read);
+    } catch (RuntimeException ignored) {
+    }
+  }
+
   private void begin(Uri u, boolean copy) {
+    keep(u);
     uri = u;
     stopping = false;
     low = false;
@@ -293,6 +311,7 @@ public final class RomScan {
     percent = 0;
     done = 0;
     all = -1;
+    copied = copy;
     if (!copy) name = "";
     signal = new CancellationSignal();
     phase = Phase.OPEN;
@@ -314,7 +333,7 @@ public final class RomScan {
       android.os.Process.setThreadPriority(5);  // 让着界面和虚拟机一点，又不至于被赶到小核上
       save(HALF);
       CancellationSignal c = signal;
-      if (!copy) name = ask(() -> files.name(u, c));
+      if (!copy) name = ask(() -> files.name(u, c), () -> stopping);
       engine.changed();
       if (copy) {
         try (RandomAccessFile f = copyIn(u)) {
@@ -323,7 +342,7 @@ public final class RomScan {
       } else {
         FileInputStream in = null;
         try {
-          in = ask(() -> files.seek(u, c));
+          in = ask(() -> files.seek(u, c), () -> stopping);
         } catch (IOException e) {  // 「不是一个完整的文件」之类：从头读也许还行
           if (stopping) throw e;
         }
@@ -394,7 +413,7 @@ public final class RomScan {
   /** 复制到手机里，返回打开着的那份；名字已经删了，关掉就没了 */
   private RandomAccessFile copyIn(Uri u) throws IOException {
     CancellationSignal c = signal;
-    long size = ask(() -> files.size(u, c));
+    long size = ask(() -> files.size(u, c), () -> stopping);
     all = size;
     phase = Phase.COPY;
     engine.changed();
@@ -406,7 +425,7 @@ public final class RomScan {
     try {
       if (!gone) throw new IOException("手机里放不了临时文件");
       out.setLength(0);  // 上次刚建好 App 就没了的
-      InputStream in = ask(() -> files.stream(u, c));
+      InputStream in = ask(() -> files.stream(u, c), () -> stopping);
       if (in == null) throw new IOException("读不到这个文件");
       source = in;
       if (stopping) throw new GuestShell.Cancelled();  // 刚打开时点的取消：那时还没有流可关

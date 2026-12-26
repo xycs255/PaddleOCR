@@ -1,0 +1,463 @@
+package com.xycs.vmbench;
+
+import static com.xycs.vmbench.StoreFixture.ls;
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.robolectric.Shadows.shadowOf;
+
+import android.net.Uri;
+import android.os.CancellationSignal;
+import android.os.Looper;
+import com.xycs.vmbench.rom.RomReport;
+import com.xycs.vmbench.rom.RomSamples;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.annotation.Config;
+
+/** 厂商包：查过的导入成一个系统，用它开机时挂哪些盘、带哪些参数、日志怎么收。包、内核都是假的 */
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 35)
+public class RomImportTest {
+  @Rule public TemporaryFolder dir = new TemporaryFolder();
+  private static final String FILES = "INFO ROM my_bigball.img my_manifest.img my_product.img product.img system.img system_ext.img";
+  private VmEngine e;
+  private RomImport m;
+  private File lib, ota;
+  private RomReport rep;
+  private byte[] pkg;
+  /** 打开包时停在这，等测试放行 */
+  private volatile CountDownLatch gate;
+
+  @Before public void setUp() throws Exception {
+    StoreFixture.fresh();
+    lib = new File(RuntimeEnvironment.getApplication().getCacheDir(), "romlib");
+    lib.mkdirs();
+    RuntimeEnvironment.getApplication().getApplicationInfo().nativeLibraryDir = lib.getPath();
+    VmGfx.setForTest(0, null);
+    e = VmEngine.get(RuntimeEnvironment.getApplication());
+    m = e.romImport;
+    pkg = RomSamples.oplusOta();
+    ota = new File(dir.getRoot(), "zhangsan.zip");
+    Files.write(ota.toPath(), pkg);
+    rep = RomSamples.oplusReport(pkg);
+    e.rom.files = new RomScan.Files() {
+      @Override public FileInputStream seek(Uri u, CancellationSignal c) throws IOException {
+        CountDownLatch g = gate;
+        try {
+          if (g != null) g.await();
+        } catch (InterruptedException x) {
+          throw new IOException(x);
+        }
+        return new FileInputStream(ota);
+      }
+      @Override public InputStream stream(Uri u, CancellationSignal c) { return null; }
+      @Override public String name(Uri u, CancellationSignal c) { return "zhangsan.zip"; }
+      @Override public long size(Uri u, CancellationSignal c) { return -1; }
+      @Override public long avail() { return 9000; }
+    };
+    checked(rep);
+  }
+
+  @After public void tearDown() throws Exception {
+    if (gate != null) gate.countDown();
+    m.cancel();
+    until(() -> !m.active);
+    e.forceStop();
+    until(() -> !e.busy && !e.running());
+    VmGfx.setForTest(null, null);
+    VmStore.disk = new VmStore.Disk();
+  }
+
+  /** 相当于刚查完 */
+  private void checked(RomReport r) {
+    e.rom.report = r;
+    e.rom.uri = Uri.parse("content://x/1");
+    e.rom.name = "zhangsan.zip";
+    e.rom.copied = false;
+  }
+
+  private interface Cond { boolean ok() throws Exception; }
+
+  private void until(Cond c) throws Exception {
+    for (int i = 0; i < 4000 && !c.ok(); i++) {
+      Thread.sleep(5);
+      shadowOf(Looper.getMainLooper()).idle();
+    }
+    assertTrue("没等到：" + m.error + " " + e.stage + " " + e.status, c.ok());
+  }
+
+  private SystemImport install() throws Exception {
+    assertNull(m.start(rep));
+    until(() -> !m.active);
+    assertNull(m.error, m.error);
+    for (SystemImport s : e.store.gsis()) if (s.id().equals(m.doneId)) return s;
+    throw new AssertionError("没导入");
+  }
+
+  private VmConfig vm(SystemImport s) throws Exception {
+    VmConfig c = e.store.create("一加");
+    c.system = VmConfig.gsi(s.id());
+    c.net = false;
+    c.root = VmConfig.ROOT_NONE;
+    c.save();
+    return c;
+  }
+
+  private void stock() throws Exception {
+    e.store.image.dir.mkdirs();
+    for (String p : AndroidImage.PARTS) StoreFixture.img(e.store.image.part(p), 1, false);
+    StoreFixture.put(new File(e.store.image.dir, "READY"), (byte) '1');
+    assertTrue(e.store.image.ready());
+  }
+
+  @Test public void importsEveryPartition() throws Exception {
+    assertNull(m.cannotStart(rep));
+    SystemImport s = install();
+    assertEquals(FILES, ls(s.dir));
+    assertTrue(s.ready() && s.maker());
+    assertFalse("有 API 文件就会当成自带 vendor 的模拟器镜像", s.ownVendor());
+    assertEquals(0, s.api());
+    for (String n : s.rom().names()) assertArrayEquals(n, RomSamples.image(n), Files.readAllBytes(s.part(n).toPath()));
+    assertEquals("PJD110 · ColorOS / OxygenOS / realme UI 16.0.7", s.title());
+    assertTrue(s.info(), s.info().contains("（ext4，") && s.info().endsWith("厂商包）"));
+    assertFalse(s.info() + e.exportLog(), (s.info() + s.rom().text() + e.exportLog()).contains("zhangsan"));
+    assertEquals(rep, m.doneFor);
+    assertFalse(e.importingSys);
+    assertNull(e.sysSlot);
+    assertTrue("vendor 用原版的", e.store.needsStock(VmConfig.gsi(s.id())));
+    assertArrayEquals("用户的文件没动", pkg, Files.readAllBytes(ota.toPath()));
+  }
+
+  /** 少一个分区、大小不对、ROM 文件坏了，都不能当成好的系统去开 */
+  @Test public void damagedOnesAreNotOffered() throws Exception {
+    SystemImport s = install();
+    File f = s.part("my_product"), k = new File(dir.getRoot(), "keep");
+    assertTrue(f.renameTo(k));
+    assertFalse(s.ready());
+    StoreFixture.put(f, (byte) 1);
+    assertFalse(s.ready());
+    assertTrue(f.delete() && k.renameTo(f) && s.ready());
+    StoreFixture.put(new File(s.dir, "ROM"), (byte) 'x');
+    assertFalse(s.ready());
+    assertTrue(e.store.gsis().isEmpty());
+  }
+
+  @Test public void cancelLeavesNothing() throws Exception {
+    gate = new CountDownLatch(1);
+    assertNull(m.start(rep));
+    assertTrue(e.importingSys && e.working());
+    assertEquals("正在导入", m.cannotStart(rep));
+    assertEquals("正在导入系统，等导入完", e.rom.cannotStart());
+    m.cancel();
+    until(() -> !m.active);  // 提供文件的 App 还没答应（可能在下载整个文件），也停得下来
+    gate.countDown();
+    assertEquals(new GuestShell.Cancelled().getMessage(), m.error);
+    assertEquals(0, e.store.gsiRoot.list().length);
+    assertFalse(e.importingSys || e.working());
+    gate = null;
+    install();  // 再来一次就好了
+    assertNull(m.error);
+  }
+
+  /** 查完以后文件换了：停下，什么都不留 */
+  @Test public void aChangedFileIsRefused() throws Exception {
+    Files.write(ota.toPath(), RomSamples.ota());
+    assertNull(m.start(rep));
+    until(() -> !m.active);
+    assertTrue(m.error, m.error.contains("不是同一个"));
+    assertEquals("只在这个结果的卡片上说", rep, m.doneFor);
+    assertNull(m.doneId);
+    assertEquals(0, e.store.gsiRoot.list().length);
+  }
+
+  /** 从没导入、下载过系统：放系统的目录还没有，不能说成手机没空间 */
+  @Test public void theVeryFirstImport() throws Exception {
+    assertFalse(e.store.gsiRoot.exists());
+    assertNull(m.cannotStart(rep), m.cannotStart(rep));
+  }
+
+  /** 选文件的那一页关了也还要能再打开它；只留着现在这一个的许可 */
+  @Test public void keepsTheRightToReadTheFile() throws Exception {
+    android.content.ContentResolver r = RuntimeEnvironment.getApplication().getContentResolver();
+    for (int i = 1; i <= 2; i++) {
+      Uri u = Uri.parse("content://x/" + i);
+      assertNull(e.rom.start(u));
+      until(() -> !e.rom.busy());
+      assertEquals(1, r.getPersistedUriPermissions().size());
+      assertEquals(u, r.getPersistedUriPermissions().get(0).getUri());
+    }
+  }
+
+  /** 给原版开的上网，不能跟着快照、备份带给厂商的系统 */
+  @Test public void snapshotsDoNotBringItOnline() throws Exception {
+    VmConfig c = vm(install());
+    StoreFixture.img(c.userdata(), 1, false);
+    SnapshotStore.Snap s = SnapshotStore.take(e.store, c, "a", null);
+    String maker = c.system;
+    c.net = true;
+    c.save();
+    SnapshotStore.restore(e.store, c, s, null, false, null);
+    assertTrue("本来就是厂商的：用户自己开的上网不动", c.net);
+    c.system = VmConfig.STOCK;
+    c.save();
+    ByteArrayOutputStream o = new ByteArrayOutputStream();
+    VmBackup.write(e.store, c, s, o, null);
+    VmConfig b = e.store.importBackup(new ByteArrayInputStream(o.toByteArray()), null);
+    assertEquals(maker, b.system);
+    assertFalse(b.net);
+    SnapshotStore.restore(e.store, c, s, null, false, null);
+    c = VmConfig.load(c.dir);
+    assertEquals(maker, c.system);
+    assertFalse(c.net);
+  }
+
+  @Test public void saysWhyItCannotStart() throws Exception {
+    StoreFixture.space(1L << 30);
+    assertTrue(m.start(rep), m.start(rep).contains("手机空间不够"));
+    StoreFixture.space(100L << 30);
+    e.rom.copied = true;
+    assertTrue(m.start(rep).contains("下载到手机里"));
+    e.rom.copied = false;
+    e.rom.report = null;
+    assertTrue(m.start(rep).contains("再检查一次"));
+    checked(RomSamples.refused(rep, "就是不行"));
+    assertEquals("就是不行", m.start(rep));
+    assertFalse(m.active || e.importingSys);
+  }
+
+  /** App 在导入中途被杀：没有 INFO 的整个删掉 */
+  @Test public void aHalfImportedOneIsGoneAfterRestart() throws Exception {
+    SystemImport s = install();
+    assertTrue(new File(s.dir, "INFO").delete());
+    VmStore st = StoreFixture.reopen();
+    assertFalse(s.dir.exists());
+    assertTrue(st.gsis().isEmpty());
+  }
+
+  @Test public void deletedAndImportedAgain() throws Exception {
+    SystemImport s = install();
+    VmConfig c = vm(s);
+    StoreFixture.img(c.userdata(), 9, false);
+    e.store.deleteGsi(s.id());
+    assertEquals("INFO", ls(s.dir));
+    assertNull(e.store.gsiOf(c));
+    SystemImport again = install();
+    assertEquals(VmConfig.gsi(again.id()), c.system);
+    assertEquals("数据还在", 9, StoreFixture.mark(c.userdata()));
+  }
+
+  @Test public void disks() throws Exception {
+    SystemImport s = install();
+    AndroidImage im = e.store.image;
+    List<String> l = VmEngine.diskArgs(im, s, new File("/d/userdata.img"), new File("/d/init_boot.img"));
+    assertEquals(Arrays.asList("ubd0rd=" + s.system(), "ubd1rd=" + im.part("vendor"), "ubd2rd=" + s.part("system_ext"), "ubd3rd=" + s.part("product"),
+        "ubd4rd=" + s.part("my_bigball"), "ubd5rd=" + s.part("my_manifest"), "ubd6rd=" + s.part("my_product"), "ubd7rd=" + im.part("system"),
+        "ubd8d=/d/userdata.img", "ubd9d=/d/init_boot.img",
+        "vm.disks=system,vendor,system_ext,product,my_bigball,my_manifest,my_product,vndksrc,userdata,init_boot", "selinux_permissive=1"), l);
+    // 包里自带 VNDK 34 的不用那一块
+    File f = new File(s.dir, "ROM");
+    Files.write(f.toPath(), new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).replace("need-vndk 34\n", "").getBytes(StandardCharsets.UTF_8));
+    l = VmEngine.diskArgs(im, s, new File("/d/userdata.img"), new File("/d/init_boot.img"));
+    assertTrue(l.toString(), l.contains("vm.disks=system,vendor,system_ext,product,my_bigball,my_manifest,my_product,userdata,init_boot"));
+    assertFalse(l.toString(), l.toString().contains(im.part("system").getPath()));
+  }
+
+  /** 假内核：记下参数和控制台上收到的字 */
+  private void kernel(String end, String... out) throws Exception {
+    StringBuilder sb = new StringBuilder("#!/bin/sh\necho \"$*\" >>" + lib + "/boots\nfor a in \"$@\"; do case $a in initrd=*) cp \"${a#initrd=}\" " + lib + "/rd;; esac; done\n");
+    for (String s : out) sb.append("echo \"").append(s).append("\"\n");
+    File f = new File(lib, "libumlandroid.so");
+    Files.write(f.toPath(), (sb + end + "\n").getBytes(StandardCharsets.UTF_8));
+    assertTrue(f.setExecutable(true));
+    for (String n : new String[] {"boots", "in", "rd"}) new File(lib, n).delete();
+  }
+
+  private String read(String n) throws IOException {
+    File f = new File(lib, n);
+    return f.exists() ? new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8) : "";
+  }
+
+  /** cpio 里的清单在哪。vinit 程序里也有「/rom/plan」这几个字，前面是 8 位校验的才是文件名 */
+  private static int planAt(byte[] rd) {
+    java.util.regex.Matcher x = java.util.regex.Pattern.compile("[0-9a-fA-F]{8}rom/plan\0").matcher(new String(rd, StandardCharsets.ISO_8859_1));
+    return x.find() ? x.start() : -1;
+  }
+
+  @Test public void bootsWithThePlanAndItsOwnArguments() throws Exception {
+    stock();
+    SystemImport s = install();
+    VmConfig c = vm(s);
+    c.gpuMode = GpuPass.TURNIP;
+    c.sensors = DevHub.REAL;
+    c.camera = CamHub.REAL;
+    c.save();
+    assertEquals("厂商系统先只用兼容图形", e.gpuBlockedWhy(c));
+    kernel("exec cat >" + lib + "/in", "init: starting service 'console'...", "vinit: rom done ok=9 warn=0 fail=0");
+    assertNull(e.cannotStart(c), e.cannotStart(c));
+    e.start(c);
+    until(() -> read("in").contains("romlog.sh log"));
+    String cmd = read("boots");
+    int dpi = VmStore.autoDpiForWidth(c, c.resolution()[0]);
+    assertTrue(cmd, cmd.contains("vm.prop.ro.sf.lcd_density=" + dpi + " ") && cmd.contains(" androidboot.lcd_density=" + dpi + " "));
+    for (String a : new String[] {"androidboot.skip_dex2oat=1", "androidboot.oplus_skipguide=true", "loglevel=8", "vndksrc,userdata,init_boot"}) assertTrue(a, cmd.contains(a));
+    for (String a : new String[] {"vm.sensors", "vm.camera", "vm.gpu", "vm.battery", "vec0:"}) assertFalse(a, cmd.contains(a));
+    // initrd 里有挂载清单，而且排在 init_boot 的 ramdisk 前面
+    byte[] rd = Files.readAllBytes(new File(lib, "rd").toPath());
+    String iso = new String(rd, StandardCharsets.ISO_8859_1);
+    byte[] plan = BootLoader.cpioFile(Arrays.copyOf(rd, iso.indexOf("TRAILER!!!", planAt(rd)) + 14 & ~3), "rom/plan");
+    assertNotNull(plan);
+    assertEquals(s.rom().plan(), new String(plan, StandardCharsets.UTF_8));
+    assertTrue(new File(e.shareDir(), "romlog/romlog.sh").isFile());
+    assertTrue(e.exportLog(), e.exportLog().contains("厂商包 PJD110") && e.exportLog().contains("图形方式：兼容图形"));
+  }
+
+  /** 别的系统开机：没有清单，没有这些参数，也不收日志 */
+  @Test public void otherSystemsBootAsBefore() throws Exception {
+    stock();
+    VmConfig c = e.store.create("原版");
+    c.net = false;
+    c.root = VmConfig.ROOT_NONE;
+    c.save();
+    kernel("exec cat >" + lib + "/in", "init: starting service 'console'...", "init second stage started");
+    e.start(c);
+    until(() -> e.stage == 2);
+    byte[] rd = Files.readAllBytes(new File(lib, "rd").toPath());
+    assertEquals(-1, planAt(rd));
+    String cmd = read("boots");
+    for (String a : new String[] {"androidboot.lcd_density", "skip_dex2oat", "oplus", "loglevel=8", "vndksrc"}) assertFalse(a, cmd.contains(a));
+    assertFalse(read("in").contains("romlog"));
+    assertFalse(new File(e.shareDir(), "romlog").exists());
+  }
+
+  /** 开不成：不自动换方式再开；系统日志搬进这台自己的目录，分享的完整日志里带着 */
+  @Test public void aFailedBootStopsAndKeepsItsLog() throws Exception {
+    stock();
+    VmConfig c = vm(install());
+    kernel("echo SYSLOG-NEW >" + e.shareDir() + "/romlog/boot.txt; echo SYSLOG-OLD >" + e.shareDir() + "/romlog/boot.txt.1; echo LOOK >" + e.shareDir()
+        + "/romlog/diag-180s.txt; exit 1", "init: starting service 'console'...");
+    e.start(c);
+    until(() -> !e.busy && !e.running() && read("boots").length() > 0 && RomLog.kept(c.dir).exists());
+    Thread.sleep(200);
+    shadowOf(Looper.getMainLooper()).idle();
+    assertEquals("只开了一次", 1, read("boots").trim().split("\n").length);
+    assertFalse(e.retrying());
+    assertTrue(e.status, e.status.contains("厂商的系统还在试") && !e.status.contains("测试开的机"));
+    BootDoctor.Memory bad = e.recovery(c);
+    assertEquals("App 重开以后也说得出为什么", BootDoctor.Memory.FAILED, bad.state);
+    assertTrue(bad.way().isEmpty());
+    assertFalse(new File(e.shareDir(), "romlog").exists());
+    ByteArrayOutputStream o = new ByteArrayOutputStream();
+    e.writeFullLog(c, o);
+    String t = o.toString("UTF-8");
+    assertTrue(t, t.contains("LOOK") && t.indexOf("SYSLOG-OLD") > 0 && t.indexOf("SYSLOG-OLD") < t.indexOf("SYSLOG-NEW"));
+  }
+
+  @Test public void theVmCannotStartWhileImporting() throws Exception {
+    stock();
+    VmConfig c = vm(install());
+    kernel("exit 1");
+    gate = new CountDownLatch(1);
+    assertNull(m.start(rep));
+    assertTrue(e.cannotStart(c).startsWith("正在导入厂商系统"));
+    gate.countDown();
+    until(() -> !m.active);
+    assertNull(e.cannotStart(c));
+  }
+
+  // ---- RomLog ----
+
+  private RomLog log() {
+    return new RomLog(e.shareDir());
+  }
+
+  private static void put(File f, String s) throws IOException {
+    StoreFixture.put(f, s.getBytes(StandardCharsets.UTF_8));
+  }
+
+  /** 共享目录要挂在 vold 不会卸的地方；上次收完留下的 stop 不能让下一次不收；控制台再起来一次也只有一份在收 */
+  @Test public void collectsOnEveryBoot() throws Exception {
+    for (String s : new String[] {RomLog.command("log"), RomLog.stopCommand()}) assertTrue(s, s.contains("/mnt/vendor/vmlog/romlog/") && !s.contains("/mnt/vmshare"));
+    File d = dir.newFolder("romlog"), bin = dir.newFolder("bin"), cat = new File(bin, "logcat");
+    put(cat, "#!/bin/sh\necho run >>" + d + "/runs\ntouch " + d + "/stop\n");
+    assertTrue(cat.setExecutable(true));
+    String sh = new String(Files.readAllBytes(new File("src/main/assets/" + RomLog.ASSET).toPath()), StandardCharsets.UTF_8);
+    assertTrue(sh.contains("D=/mnt/vendor/vmlog/romlog\n") && sh.contains(" /dev/.romlog "));
+    File lock = new File(dir.getRoot(), "lock"), f = new File(d, RomLog.ASSET);
+    put(f, sh.replace("D=/mnt/vendor/vmlog/romlog", "D=" + d).replace("/dev/.romlog", lock.getPath()));
+    put(new File(d, "stop"), "");
+    for (int i = 0; i < 3; i++) {
+      if (i == 2) assertTrue(lock.delete());  // 重启了：/dev 是新的
+      ProcessBuilder p = new ProcessBuilder("sh", f.getPath(), "log");
+      p.environment().put("PATH", bin + ":" + System.getenv("PATH"));
+      assertEquals(0, p.start().waitFor());
+      assertEquals(i < 2 ? 1 : 2, Files.readAllLines(new File(d, "runs").toPath()).size());
+    }
+  }
+
+  private String shared(VmConfig c) throws IOException {
+    ByteArrayOutputStream o = new ByteArrayOutputStream();
+    log().write(c, o);
+    return o.toString("UTF-8");
+  }
+
+  /** App 被手机杀掉时日志还在共享目录里：分享得到；别的一台开机前搬回它自己那里，那一台看不到 */
+  @Test public void aLogLeftBehindGoesHome() throws Exception {
+    VmConfig a = e.store.create("甲"), b = e.store.create("乙");
+    log().begin(RuntimeEnvironment.getApplication(), a.id);
+    File d = new File(e.shareDir(), "romlog");
+    put(new File(d, "boot.txt"), "FIRST");
+    assertTrue(shared(a).contains("FIRST"));
+    assertEquals("", shared(b));
+    log().settle(e.store);
+    assertFalse(d.exists());
+    assertTrue(shared(a).contains("FIRST"));
+    // 再开一次：换掉上一次的
+    log().begin(RuntimeEnvironment.getApplication(), a.id);
+    put(new File(d, "boot.txt"), "SECOND");
+    log().settle(e.store);
+    assertTrue(shared(a).contains("SECOND") && !shared(a).contains("FIRST"));
+    // 那台删了：不留
+    log().begin(RuntimeEnvironment.getApplication(), "vm999");
+    log().settle(e.store);
+    assertFalse(d.exists());
+  }
+
+  /** 太长时留开头和最后，切在文件中间也不能多也不能少 */
+  @Test public void longLogsKeepBothEnds() throws Exception {
+    VmConfig a = e.store.create("甲");
+    File d = RomLog.kept(a.dir);
+    int n = 4 << 20;
+    ByteArrayOutputStream all = new ByteArrayOutputStream();
+    for (int i = 4; i >= 0; i--) {
+      byte[] b = new byte[n];
+      for (int k = 0; k < n; k++) b[k] = (byte) ('a' + (k / 97 + i * 5) % 26);
+      StoreFixture.put(new File(d, "boot.txt" + (i == 0 ? "" : "." + i)), b);
+      all.write(b);
+    }
+    String t = shared(a), w = all.toString("UTF-8");
+    int at = t.indexOf("==\n") + 3, cut = t.indexOf("\n……中间略去"), on = t.indexOf("……\n", cut + 3) + 3;
+    assertEquals(w.substring(0, (int) RomLog.HEAD), t.substring(at, cut));
+    assertEquals(w.substring(w.length() - (int) RomLog.TAIL), t.substring(on));
+  }
+}
