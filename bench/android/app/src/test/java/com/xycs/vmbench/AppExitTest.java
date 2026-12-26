@@ -34,6 +34,7 @@ import org.robolectric.util.ReflectionHelpers;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35)
 public class AppExitTest {
+  @org.junit.Rule public final VmDone vmDone = new VmDone();
   private static final int PID = 4242, UID = 10321;
   private Context app;
   private VmEngine e;

@@ -28,6 +28,7 @@ import org.robolectric.annotation.Config;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35)
 public class MemGiveTest {
+  @org.junit.Rule public final VmDone vmDone = new VmDone();
   private static final int NO = MemGive.Gate.NO, TIGHT = MemGive.Gate.TIGHT, BACK = MemGive.Gate.BACK, URGENT = MemGive.Gate.URGENT,
       SUDDEN = MemGive.Gate.SUDDEN, LIMIT = MemGive.Gate.LIMIT;
   /** 16 GB 的手机：紧张 1904，很紧张 952，缓过来 2856，看勤一点、切到后台就还 5078，虚拟机最多占 6855 */

@@ -28,6 +28,7 @@ import org.robolectric.annotation.Config;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35)
 public class RecoveryEngineTest {
+  @org.junit.Rule public final VmDone vmDone = new VmDone();
   private static final String DESK = "echo sys.boot_completed=1; ", INIT = "echo 'init second stage started'; ";
   private VmEngine e;
   private VmStore store;

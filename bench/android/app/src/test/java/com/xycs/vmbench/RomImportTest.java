@@ -39,6 +39,7 @@ import org.robolectric.annotation.Config;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35)
 public class RomImportTest {
+  @org.junit.Rule public final VmDone vmDone = new VmDone();
   @Rule public TemporaryFolder dir = new TemporaryFolder();
   private static final String FILES = "INFO ROM my_bigball.img my_manifest.img my_product.img product.img system.img system_ext.img";
   private VmEngine e;

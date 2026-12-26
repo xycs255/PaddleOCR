@@ -24,6 +24,7 @@ import org.robolectric.annotation.Config;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35)
 public class DiskEngineTest {
+  @org.junit.Rule public final VmDone vmDone = new VmDone();
   private VmEngine e;
   private VmConfig c;
   private File lib, dir;

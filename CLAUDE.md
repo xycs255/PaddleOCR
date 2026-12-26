@@ -86,7 +86,7 @@
   - 过了测速（每项不慢于 10 %）才做设密码的界面。
   - `bench/native/vmxts.c` 是唯一的源，内核补丁里那份是抄的，要一起改；改了跑 `KSRC=<内核树> bash bench/uml/tests/ubdcrypt/check-ubdcrypt.sh`（约 16 分钟）。
   - 虚拟机里的 FLUSH 现在什么都不做：手机死机或断电时可能丢数据，和加密无关，真加密 /data 之前要先解决。
-- **测试进程偶尔退出，原因没找到**（2026-12-25，十几遍完整测试出过一次）：`MemGiveTest.aKnockDuringBootWaits` 平时 0.03 秒，那次卡了 114 秒，随后进程以退出码 10 结束。10 是 `CrashLog` 在电脑上接到没人接的异常时用的，现在会把原因打印出来。发布前要看 Gradle 的返回值和测试总数，不能只看「失败 0 项」。
+- **测试进程中途退出（退出码 10）**：找到一种原因（2026-12-26）：engine 说「没在开着」以后，虚拟机线程还要存日志、发通知，测试先收了场它就崩，后面的测试全没跑，而「失败」还是 0。凡是开假虚拟机的测试都要带 `VmDone` 这条规则。12-25 那次 `MemGiveTest.aKnockDuringBootWaits` 先卡了 114 秒，卡住的原因仍不清楚。发布前要看 Gradle 的返回值和测试总数，不能只看「失败 0 项」。
 - **ROM 检查认增量包**：只看有没有要旧版本的段（`PayloadBin.Part.delta`），不看 `minor_version`、`partial_update`（ColorOS 17 完整包是 9 和 1）。改判断前先拿真包试：厂商包的样子和自己编的包差很多，v153 就是只用编的包测，才把完整包说成增量包。OPLUS 官方 OTA 不带 `my_company`、`my_preload`（`RomKnow.BLANK_OK`，按空的算，以后导入时也要挂空的）。
 - **厂商 ROM**（v156 起能导入 OPLUS 的 OTA 完整包，还没在真机上开过）：要做「一批选定的、逐个适配」，不能说「任意 ROM」。第一步是不开机的「ROM 检查」；首选一加 12 的 ColorOS 14（配现在的安卓 14 vendor）；16、17 的厂商包要另配安卓 16 的模拟器 vendor。不绕过设备认证、账号锁、加密包，不分发厂商文件，提醒用户别把包刷进真手机。厂商 ROM 的虚拟机默认断网、单独一台。
   - 「ROM 检查」：核心在 `rom/`（不能用安卓的类，电脑上用 `bench/android/tools/romcheck.sh` 跑同一份），App 这边是 `RomScan` 和 `RomCheckScreen`。规则都在 `RomRules.TABLE`，认得的名字在 `RomKnow`。

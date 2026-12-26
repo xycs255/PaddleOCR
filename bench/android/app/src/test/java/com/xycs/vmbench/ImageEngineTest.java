@@ -28,6 +28,7 @@ import org.robolectric.shadows.ShadowStatFs;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35)
 public class ImageEngineTest {
+  @org.junit.Rule public final VmDone vmDone = new VmDone();
   private VmEngine e;
   private Application app;
   private FakeImage net;

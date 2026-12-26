@@ -37,6 +37,7 @@ import java.time.Duration
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
 class JourneyTest {
+  @get:org.junit.Rule val vmDone = VmDone()
   private val app = RuntimeEnvironment.getApplication()
 
   private fun reset() {

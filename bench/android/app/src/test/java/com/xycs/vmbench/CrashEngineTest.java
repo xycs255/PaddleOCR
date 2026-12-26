@@ -22,6 +22,7 @@ import org.robolectric.annotation.Config;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35)
 public class CrashEngineTest {
+  @org.junit.Rule public final VmDone vmDone = new VmDone();
   private static final String AVC = "type=1400 audit(1.0:1): avc:  denied  { read } for  comm=\"crash_dump64\" name=\"x\"";
   private VmEngine e;
   private VmConfig c;

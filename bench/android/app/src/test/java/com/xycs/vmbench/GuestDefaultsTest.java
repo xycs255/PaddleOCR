@@ -16,6 +16,7 @@ import org.junit.Test;
 
 /** 语言、时区、电量跟随手机：参数和脚本是怎么算出来的；脚本在本机 sh 里拿假的 getprop / cmd 真跑 */
 public class GuestDefaultsTest {
+  @org.junit.Rule public final VmDone vmDone = new VmDone();
   private static final List<String> NONE = new ArrayList<>();
 
   @Test public void localeTags() {

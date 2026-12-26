@@ -24,6 +24,7 @@ import org.robolectric.annotation.Config;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35)
 public class GpuEngineTest {
+  @org.junit.Rule public final VmDone vmDone = new VmDone();
   private static final String BOOT = "sys.boot_completed=1", BAD = "echo 'vinit: VMGPU FAIL vmbuf errno=5'\n";
   private VmEngine e;
   private VmStore store;

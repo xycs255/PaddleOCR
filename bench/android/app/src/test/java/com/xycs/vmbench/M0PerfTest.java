@@ -22,6 +22,7 @@ import org.robolectric.shadows.ShadowSystemClock;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35)
 public class M0PerfTest {
+  @org.junit.Rule public final VmDone vmDone = new VmDone();
   private VmEngine e;
   private VmConfig c;
   private File lib;

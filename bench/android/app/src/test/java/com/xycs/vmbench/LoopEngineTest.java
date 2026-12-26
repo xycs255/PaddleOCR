@@ -24,6 +24,7 @@ import org.robolectric.annotation.Config;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35)
 public class LoopEngineTest {
+  @org.junit.Rule public final VmDone vmDone = new VmDone();
   private static final String SYS = "/system/lib64/libdemo.so (demo::Map::abortOnMismatch(bool)+484)", GFX = "/vendor/lib64/hw/vulkan.ranchu.so (vkQueueSubmit+4)";
   private VmEngine e;
   private VmConfig c;

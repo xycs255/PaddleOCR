@@ -40,6 +40,7 @@ import org.robolectric.annotation.Config;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35)
 public class OldSystemTest {
+  @org.junit.Rule public final VmDone vmDone = new VmDone();
   private static final String[] A10 = {"system", "vendor"}, A11 = {"system", "vendor", "product", "system_ext"};
   private VmEngine e;
   private FakeImage net;
