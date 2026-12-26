@@ -1,6 +1,7 @@
 package com.xycs.vmbench;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.robolectric.Shadows.shadowOf;
 
@@ -9,6 +10,9 @@ import android.app.Application;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -18,7 +22,7 @@ import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 
-/** 厂商系统的内存「自动」（{@link MemAuto}）。数字是一加 13 日志里的 */
+/** 厂商系统的内存「自动」（{@link MemAuto}）和压缩内存的启动参数（{@link RunMode#injectZram}）。数字是一加 13 日志里的 */
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35)
 public class MemAutoTest {
@@ -139,5 +143,35 @@ public class MemAutoTest {
     store.memStop();
     m.memMb = 0;
     assertEquals("最近一次是自己定的：不提再以前的自动", 4096, store.memGiven(m));
+  }
+
+  // ---- 压缩内存的参数 ----
+
+  private static List<String> l(String s) { return new ArrayList<>(Arrays.asList(s.split(" "))); }
+
+  @Test public void theThreeArgumentsGoTogether() {
+    List<String> cmd = l("mem=4608M cohost=all"), none = l("");
+    assertTrue(RunMode.injectZram(true, 4608, cmd, none));
+    assertEquals("[mem=4608M, cohost=all, zram.num_devices=1, vm.zram=2304, sysctl.vm.swappiness=100]", cmd.toString());
+    cmd = l("mem=4608M cohost=all");
+    assertFalse("默认关着：命令行一个字不变", RunMode.injectZram(false, 4608, cmd, none));
+    assertEquals(2, cmd.size());
+    for (String x : new String[] {"vm.zram=0", "vm.zram", "vm.zram="}) {
+      assertFalse(x, RunMode.injectZram(true, 4608, cmd, l(x)));
+      assertEquals(2, cmd.size());
+    }
+    cmd = l("mem=4608M");
+    assertFalse("安全模式不带", RunMode.injectZram(true, 4608, cmd, none));
+    assertFalse(RunMode.injectZram(true, 4608, l("cohost=all"), l("cohost=off")));
+    // 手写了大小：别的两个自己补上，大小不改（手写的排在后面，由引擎加）
+    assertTrue(RunMode.injectZram(false, 4608, cmd, l("vm.zram=1536 sysctl.vm.swappiness=60")));
+    assertEquals("[mem=4608M, zram.num_devices=1]", cmd.toString());
+  }
+
+  @Test public void howBig() {
+    assertEquals(2304, RunMode.zramMb(4608));
+    assertEquals(2048, RunMode.zramMb(4096));
+    assertEquals(1024, RunMode.zramMb(2048));
+    assertEquals(3072, RunMode.zramMb(8192));
   }
 }

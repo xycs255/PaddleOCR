@@ -2619,6 +2619,8 @@ public final class VmEngine {
     RunMode.injectKnobs(rom != null || store.prefs().getBoolean("verboseBoot", false), RunMode.VERBOSE_LOG_ARGS, cmd, ex);
     // 厂商系统开不成不会自动换方式（BootDoctor.trial），怀疑是这几个惹的，就用安全模式开，或者在附加内核参数里写同名的关掉
     if (rom != null && !noAccel) RunMode.injectMaker(cmd, ex);
+    if (RunMode.injectZram(rom != null && !noAccel && store.prefs().getBoolean(RunMode.ZRAM_PREF, false), store.memMb(c), cmd, ex))
+      note(RunMode.ZRAM_TITLE + "：开着。建成了没有，看内核日志里「vinit: 压缩内存」那行；用了多少，看 cohost: profile mem2 的 swap");
     // 内核默认把 stub 写进 memfd 再 exec；有的系统（例如更新后的 Android 16）会拒绝 exec memfd，
     // 日志里就是「stub is gone」。stub 的副本随 APK 装在原生库目录，内核直接从文件 exec 它，两边都能走。
     // 想退回 memfd 方式：在「附加内核参数」里写 stub_exe=memfd（这个词只给 App 看，不会传给内核）

@@ -128,6 +128,11 @@ private fun BootSection(changed: () -> Unit) {
         p.edit().putBoolean(MemAuto.PREF, on).apply()
         changed()
       })
+    ToggleRow(RunMode.ZRAM_TITLE, "实验，默认关，还没在手机上跑过。只管导入的厂商系统，要配合同址模式：虚拟机里开着却很久没碰的应用，它们的内存压缩了放着，腾出来的给正在用的。再用到时要解压，会慢一点。下次开机生效",
+      p.getBoolean(RunMode.ZRAM_PREF, false), { on ->
+        p.edit().putBoolean(RunMode.ZRAM_PREF, on).apply()
+        changed()
+      })
     ListRow("附加内核参数", value = e.extraArgs().ifEmpty { "无" }, chevron = true, divider = false, onClick = {
       AppState.ask("附加内核参数", e.extraArgs(), "比如 loglevel=7", "下次开机加在内核命令行后面；里面写了的参数比运行模式优先（例如写了 cohost= 就按它的）。GSI 的 bpf 补丁 0074 默认开着，想关写 um_bpf_jited_len=0；fork 实验的值也能直接写 cohost_spawn_spin=… 等") {
         p.edit().putString("extraArgs", it.trim()).apply()

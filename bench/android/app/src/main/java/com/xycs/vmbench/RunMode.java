@@ -162,6 +162,33 @@ final class RunMode {
     return injectKnobs("all".equals(finalPolicy(cmd, extra)), MAKER_ARGS, cmd, extra);
   }
 
+  // ---- 压缩内存（vinit 的 vm.zram、内核里的 zram，默认关） ----
+
+  static final String ZRAM_PREF = "makerZram", ZRAM_TITLE = "压缩虚拟机里很久没用的内存", ZRAM_ARG = "vm.zram";
+
+  /**
+   * 交换区建多大（MB，压缩前的大小）：虚拟机内存的一半，1–3 GB。给 4608 MB 时是 2304。
+   * 真机日志里 2002 MB 匿名内存估计有 1000–1300 MB 是冷的，放得下；再大也只是多占登记表（每 4 KB 16 字节，2304 MB 是 9 MB）。
+   * 全用满，按 lz4 大约 2.7 倍算，占 850 MB。厂商自己在 6 GB 的手机上建 3072，它没有别的应用要分。
+   */
+  static int zramMb(long mem) {
+    return (int) Math.max(1024, Math.min(3072, mem / 2 / 256 * 256));
+  }
+
+  /**
+   * 三个参数是一套，缺一个都不行：没有 num_devices 内核里没有 zram；没有 vm.zram 没人建，厂商的脚本等开机完成以后按自己的大小建；
+   * swappiness 不改是 60，内核仍然偏向丢文件缓存，可是在这里把一页文件再读进来（约 10–14 微秒，要解压、要宿主给内存）不比换出再换入一页便宜，
+   * 所以两边一样看待，是 100；厂商自己用 160。
+   * on 只管同址模式。附加内核参数里写了 vm.zram 的以它为准：0 = 这一套都不带，别的 = 哪种系统、哪种模式都带上，大小用写的那个。
+   * 返回带了没有。
+   */
+  static boolean injectZram(boolean on, long mem, List<String> cmd, List<String> extra) {
+    String own = knobValue(extra, ZRAM_ARG);
+    if (own != null ? own.isEmpty() || own.equals("0") : !on || !"all".equals(finalPolicy(cmd, extra))) return false;
+    injectKnobs(true, Arrays.asList("zram.num_devices=1", ZRAM_ARG + "=" + zramMb(mem), "sysctl.vm.swappiness=100"), cmd, extra);
+    return true;
+  }
+
   // ---- 同址：只同步改过的页（内核 v129 的修复，默认开；不是加速，不进逐项测试，同址保护也不动它） ----
 
   static final String SYNC_PREF = "cohostSync", SYNC_TITLE = "同址：只同步改过的页（v129）", SYNC_OFF_ARG = "cohost_sync=0";
