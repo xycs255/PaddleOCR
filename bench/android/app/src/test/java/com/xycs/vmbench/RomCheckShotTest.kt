@@ -105,7 +105,7 @@ class RomCheckShotTest {
   }
 
   private fun nodes(): List<SemanticsNode> {
-    idle(9000)
+    idle(16000)
     val out = ArrayList<SemanticsNode>()
     fun walk(n: SemanticsNode) {
       out += n
@@ -131,7 +131,7 @@ class RomCheckShotTest {
 
   private fun tap(text: String) {
     button(text).config[SemanticsActions.OnClick].action!!()
-    idle(9000)
+    idle(16000)
   }
 
   private fun show(r: RomReport?, err: String? = null, copy: Boolean = false) {

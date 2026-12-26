@@ -122,10 +122,17 @@ public class RecoveryEngineTest {
   /** 用户的东西：/data、init_boot、所有设置。一台开过机、装了 KernelSU、什么开关都开着的 */
   private final class Mine {
     final byte[] data = StoreFixture.all(c.userdata()), boot = StoreFixture.all(BootLoader.initBoot(c.dir));
-    final Map<String, Object> prefs = new TreeMap<>(store.prefs().getAll());
+    final Map<String, Object> prefs = prefs();
     final String conf = conf();
 
     Mine() throws Exception {}
+
+    /** 这次开机给了多少内存是记账，不是用户的设置 */
+    private Map<String, Object> prefs() {
+      Map<String, Object> m = new TreeMap<>(store.prefs().getAll());
+      m.remove("memGiven." + c.id);
+      return m;
+    }
 
     private String conf() throws Exception {
       JSONObject j = new JSONObject(new String(StoreFixture.all(new File(c.dir, "config.json")), StandardCharsets.UTF_8));
@@ -137,7 +144,7 @@ public class RecoveryEngineTest {
     void untouched() throws Exception {
       assertArrayEquals(data, StoreFixture.all(c.userdata()));
       assertArrayEquals(boot, StoreFixture.all(BootLoader.initBoot(c.dir)));
-      assertEquals(prefs, new TreeMap<>(store.prefs().getAll()));
+      assertEquals(prefs, prefs());
       assertEquals(conf, conf());
     }
   }
