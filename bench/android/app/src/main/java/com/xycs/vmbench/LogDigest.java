@@ -574,8 +574,8 @@ public final class LogDigest {
         mem.flow(raw.substring(body + FLOW.length()), ts, seenTs);
         return;
       }
-      if (raw.startsWith(GIVE)) {
-        mem.gave(raw, seenTs);
+      if (raw.startsWith(GIVE, body)) {  // MemFlow 记的带时间，MemGive 记的不带
+        mem.gave(raw.substring(body), seenTs);
         return;
       }
 

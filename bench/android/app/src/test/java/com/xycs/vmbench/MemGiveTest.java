@@ -42,6 +42,7 @@ public class MemGiveTest {
   private long avail = 8000, held = -1;
   /** 问了几次系统服务、读了几次文件、看了几次虚拟机占多少 */
   private int asked, peeked, weighed;
+  private boolean hushed;
   /** 可用的内存跟着时间变；null = 就是 avail */
   private java.util.function.LongSupplier curve;
   private boolean back;
@@ -71,8 +72,11 @@ public class MemGiveTest {
         weighed++;
         return held;
       }
+      @Override public void hush() { hushed = true; }
       @Override public GuestShell.Res run(String s) throws IOException {
         ran.add(s);
+        assertTrue("动手以前先请 MemFlow 让开", hushed);
+        hushed = false;
         if (boom != null) throw boom;
         String out = "last cache=256 free=1024 keep=256 dropped=210 given=" + given + " empty=3 holes=900 ms=340 cache_ms=120 end=" + end + " err=0\n"
             + "all runs=1 given=5000\nnow ram=9728 backed=7300 free=1500 backed_free=256 cache=400\n";
@@ -801,6 +805,19 @@ public class MemGiveTest {
       e.start(c);
       until(e::running);
       assertEquals("等安卓启动完成", e.memBusy());
+      assertNull("开机时就能按余量归还", e.flowBusy());
+      java.lang.reflect.Field lab = VmEngine.class.getDeclaredField("labBoot");
+      lab.setAccessible(true);
+      lab.set(e, true);
+      assertEquals("实验室开的机从头就不打扰", "正在测试", e.flowBusy());
+      lab.set(e, false);
+      e.job = "拍快照";
+      assertEquals("拍快照，等它做完", e.flowBusy());
+      e.job = null;
+      e.perfBusy = true;
+      assertEquals("正在测试", e.flowBusy());
+      e.perfBusy = false;
+      assertNull(e.flowBusy());
       assertTrue(go.createNewFile());
       until(e::booted);
       assertNull(e.memBusy());
@@ -812,6 +829,7 @@ public class MemGiveTest {
       e.smoothBusy = false;
       e.gpuBusy = true;
       assertEquals("正在测试", e.memBusy());
+      assertEquals("正在测试", e.flowBusy());
       e.gpuBusy = false;
       assertNull(e.memBusy());
       assertTrue(die.createNewFile());

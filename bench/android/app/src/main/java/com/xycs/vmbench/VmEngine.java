@@ -350,6 +350,11 @@ public final class VmEngine {
       }
 
       @Override
+      public void hush() {
+        memFlow.hush();
+      }
+
+      @Override
       public GuestShell.Res run(String script) throws IOException {
         return guest.run(script, 30_000);
       }
@@ -372,7 +377,7 @@ public final class VmEngine {
 
       @Override
       public String busy() {
-        return booted() ? memBusy() : null;
+        return flowBusy();
       }
 
       @Override
@@ -779,7 +784,17 @@ public final class VmEngine {
   /** 现在不能让虚拟机归还内存的原因：除了 {@link #guestBusy}，后台活（快照、备份、自检、各种测试）、测速、对比、实验室开的机也不能打扰 */
   String memBusy() {
     String b = guestBusy();
-    if (b != null) return b;
+    return b != null ? b : memTesting();
+  }
+
+  /** 给 {@link MemFlow} 用的：它开机时就在干活，「等安卓启动完成」不算，正在测试、对比、实验室开的机从第一秒起就算 */
+  String flowBusy() {
+    return booted() ? memBusy() : memTesting();
+  }
+
+  /** {@link #memBusy} 里和开没开完机没关系的那几条 */
+  private String memTesting() {
+    if (stopping || shuttingDown) return "虚拟机正在关机";
     String j = job;
     if (j != null) return j + "，等它做完";
     if (perfBusy || benchBusy || m1Busy || gpuBusy || checkBusy || labBoot || perfPlanActive()) return "正在测试";
@@ -1999,7 +2014,7 @@ public final class VmEngine {
       boolean failed = !asked && stage < DONE;
       int kind = endKind(stage, asked, lastExit, sawPowerDown);
       memGive.stopped(kind == END_CRASHED && lastExit != 137 && lastExit != 9 && !hostKilled);  // 手机杀的不怪它
-      memFlow.judge(!asked && !sawPowerDown && lastExit != 137 && lastExit != 9 && !hostKilled);  // 它从开机就在干活，没到桌面就停的也算
+      memFlow.judge(!asked && !sawPowerDown && lastExit != 137 && lastExit != 9 && !hostKilled, explained());  // 它从开机就在干活，没到桌面就停的也算
       BootDoctor d = doctor;
       guardEnded(c, asked);
       abortPlan("测速：虚拟机停了，两种模式对比没做完");
@@ -2241,7 +2256,7 @@ public final class VmEngine {
         boolean asked = rebootReqAt != 0;
         guardEnded(c, asked);
         memGive.stopped(stage >= DONE && verdict.kind != BootVerdict.Kind.ASKED && !hostKilled);
-        memFlow.judge(verdict.kind != BootVerdict.Kind.ASKED && !hostKilled);
+        memFlow.judge(verdict.kind != BootVerdict.Kind.ASKED && !hostKilled, explained());
         hostKilled = false;  // 系统自己重启的不走 start() 末尾那条路
         BootDoctor.Plan pl = plan;
         if (pl != null && !pl.again) return "（" + pl.text + "）";
@@ -2811,6 +2826,7 @@ public final class VmEngine {
       });
       memFlowT0 = t0;
       if (memCtl.getPath().equals(RunMode.knobValue(cmd, MemFlow.ARG))) memFlow.start(memCtl);
+      else if (rom != null) memFlow.sayOff();
       if (r != null) unlock(r.lock);
       post("宿主调度优先级：虚拟机进程 nice " + hostNice(vmPid) + "（目标 " + VM_HOST_NICE + "）");
       console = new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8);
@@ -3703,8 +3719,16 @@ public final class VmEngine {
     return v != null && v.looping() && stage < DONE && (!loopSaid.isEmpty() || v.ours);
   }
 
+  /** 看得出为什么停的，而且不是内核自己出错：系统服务反复死、数据坏了、手机杀的…… */
+  private boolean explained() {
+    BootVerdict v = verdict;
+    BootVerdict.Kind k = v == null ? null : v.kind;
+    return k != null && k != BootVerdict.Kind.PANIC && k != BootVerdict.Kind.CRASH && k != BootVerdict.Kind.UNKNOWN;
+  }
+
   private void checkStage(VmConfig c, String line, double sec) {
     guardLine(c, line, sec);
+    memFlow.line(line);
     if (line.contains("vinit: id ") || line.contains("vinit: modem ")) identLine(line);
     if (line.contains(HOST_KILLED)) hostKilled = true;
     ksuSafe.line(line);

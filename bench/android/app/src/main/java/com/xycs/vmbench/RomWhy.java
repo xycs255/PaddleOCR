@@ -374,10 +374,15 @@ final class RomWhy {
       StringBuilder b = new StringBuilder(e.getValue().get(0).first).append(" 起 ").append(n).append(" 次 整机的原因，不是应用自己的错：").append(known ? e.getKey() : "好几个应用同一句").append("（");
       int k = 0;
       for (String w : who) if (k++ < 5) b.append(k == 1 ? "" : "、").append(w);
-      out.add(b.append(who.size() > 5 ? " 等 " + who.size() + " 个" : "").append(known ? "）" : "）：" + LogDigest.cut(e.getKey().substring(1), 200)).toString());
+      out.add(b.append(who.size() > 5 ? " 等 " + who.size() + " 个" : "").append(known ? "）" : "）：" + say(e.getKey().substring(1), 200)).toString());
     }
     rest.sort((x, y) -> x.rank != y.rank ? x.rank - y.rank : x.seq - y.seq);
     return rest;
+  }
+
+  /** 日志里的原文：异常的那句可能带网址、邮箱、文件名，抹掉；调用栈原样 */
+  private static String say(String s, int max) {
+    return LogDigest.cut(s.startsWith("at ") || s.startsWith("#") ? s : Tombstones.mask(s), max);
   }
 
   private static String sec(long ms) {
@@ -447,13 +452,13 @@ final class RomWhy {
     int left = 0;
     for (Item i : l) {
       StringBuilder s = new StringBuilder(i.first).append(i.n > 1 ? " 起 " + i.n + " 次（最后 " + i.last + "）" : "").append(' ');
-      s.append(i.who).append("：").append(LogDigest.cut(i.text.get(0), 300)).append('\n');
-      boolean isolated = false;
+      s.append(i.who).append("：").append(say(i.text.get(0), 300)).append('\n');
+      boolean isolated = false;  // 空指针，而且就空在那个函数里：原生那半失败时栈里也有它，不能算
       for (int k = 1; k < i.text.size(); k++) {
-        s.append("    ").append(LogDigest.cut(i.text.get(k), k == 1 ? 300 : 160)).append('\n');
-        isolated |= i.text.get(k).contains("Zygote.specializeAppProcess");
+        s.append("    ").append(say(i.text.get(k), k == 1 ? 300 : 160)).append('\n');
+        isolated |= k > 1 && i.text.get(k).startsWith("at com.android.internal.os.Zygote.specializeAppProcess(") && i.text.get(k - 1).contains("java.lang.NullPointerException");
       }
-      if (isolated) s.append("    （隔离进程起不来，网页内核用不了：见 android/vinit/romsoc.c，看内核日志里的 rom soc）\n");
+      if (isolated) s.append("    （多半是隔离进程起不来，网页内核用不了：见 android/vinit/romsoc.c，看内核日志里的 rom soc）\n");
       if (left > 0 || b.length() + s.length() > MAX) left++;
       else b.append(s);
     }

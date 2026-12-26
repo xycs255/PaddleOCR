@@ -54,7 +54,7 @@ M() {
     echo "${d##*/} 读了 $((c / 2048)) MB，一次预读 $(cat $d/queue/read_ahead_kb) KB"
   done
 }
-# 网页内核和隔离进程：开完机后这个属性要改掉（android/vinit/romsoc.c），不然它们一起来就崩
+# 网页内核和隔离进程：推断是这个属性让它们一起来就崩，开完机后要改掉（android/vinit/romsoc.c）
 V() {
   S 网页内核
   echo "ro.soc.model=$(getprop ro.soc.model)（开完机后应该是 vsoc_arm6x），webview_zygote 进程 $(pidof webview_zygote || echo 没有)"

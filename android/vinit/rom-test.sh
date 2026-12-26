@@ -227,13 +227,13 @@ soc() {  # 哪一种 启动参数 日志里说的 接进 init.rc 几条
     local ARGS="$2 vm.rom.bg=0"
     expect "$1" 0 "$MAIN"
     if [ "$(sed -n 's/^vinit: rom soc//p' "$T/log")" = "$3" ]; then ok "[$1]${3:- 不做，也不说}"; else no "[$1] 日志：$(grep 'rom soc' "$T/log")"; fi
-    if diff <([ -z "$4" ] || printf '\non property:%s\n    exec_background u:r:bpfloader:s0 root root -- /postinstall/romsoc %s\n' sys.boot_completed=1 hide 'sys.system_server.start_count=*' show init.svc.surfaceflinger=restarting show) \
+    if diff <([ -z "$4" ] || printf '\non property:%s\n    exec_background u:r:bpfloader:s0 root root -- /postinstall/romsoc %s\n' sys.boot_completed=1 hide init.svc.zygote=restarting show 'sys.system_server.start_count=*' show init.svc.surfaceflinger=restarting show) \
         <(sed -n '/^on property:oplus.opex.finish=1$/,$p' "$T/log" | tail -n +3) > "$T/diff"; then ok "[$1] init.rc"
     else no "[$1] init.rc（< 应该有，> 实际）"; cat "$T/diff"; fi
 }
 soc soc-other "" "" ""                                  # 计划里没有这条属性
 printf 'vmrom 1\nprop ro.soc.model=vsoc_arm64\nend\n' > "$T/plan"
-soc soc "" " on" 3
+soc soc "" " on" 4
 soc soc-off "vm.rom.soc=0" " off" ""
 soc soc-none "" " 放不了程序（errno 2），没加" ""
 

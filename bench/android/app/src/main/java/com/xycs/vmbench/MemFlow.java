@@ -8,20 +8,21 @@ import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Locale;
+import java.util.regex.Pattern;
 
 /**
  * 厂商系统：从开机第一秒起，就按手机还剩多少内存让虚拟机一点一点地还（内核补丁「um_mem_flow」）。要不要、要多少由 {@link MemPlan} 定，这里只管跑腿。
  *
  * <p>和 {@link MemGive} 的分别：那个要等安卓开完机、经过虚拟机里的 shell，隔几分钟才来一次；这个写一个文件，虚拟机的内核每半秒看一眼，不经过安卓。
- * 用上了它（内核答过话），MemGive 就不动。关掉、内核不认识、出过错，就和 v161 一样，还是 MemGive。
+ * 平常它只还空闲的，丢文件缓存还是 MemGive 照 v161 的办法做，两边错开（{@link #hush}）；打开 {@link #CACHE_PREF} 才全归它管（{@link #live}），MemGive 不动。
+ * 关掉、内核不认识、内核不答了、出过错，就和 v161 一样，只有 MemGive。
  */
 class MemFlow {
   interface Io {
     /** 手机现在的内存 */
     MemGive.Phone phone();
 
-    /** 现在不能打扰虚拟机的原因；null = 可以。开机没开完不算 */
+    /** 现在不能打扰虚拟机的原因；null = 可以。开机没开完不算，但是在测的开机算 */
     String busy();
 
     /** 到桌面了 */
@@ -37,9 +38,9 @@ class MemFlow {
     void log(String msg);
   }
 
-  /** 设置名：开关（默认开，只管厂商系统）；请虚拟机关掉它后台的应用（默认关）；连着几次还过以后很快就出错停了 */
-  static final String PREF = "memFlow", TRIM_PREF = "memFlowTrim", BAD_PREF = "memFlowBad";
-  static final String TITLE = "厂商系统：内存用多少占多少", TRIM_TITLE = "厂商系统：手机很紧张时先关虚拟机里的后台应用";
+  /** 设置名：开关（默认开，只管厂商系统）；丢不丢文件缓存（默认关）；请虚拟机关掉它后台的应用（默认关）；连着几次还过以后内核很快就出错停了 */
+  static final String PREF = "memFlow", CACHE_PREF = "memFlowCache", TRIM_PREF = "memFlowTrim", BAD_PREF = "memFlowBad";
+  static final String TITLE = "厂商系统：空闲的内存随时还给手机", CACHE_TITLE = "厂商系统：手机内存不够时，也按余量丢文件缓存", TRIM_TITLE = "厂商系统：手机很紧张时先关虚拟机里的后台应用";
   static final String ARG = "um_mem_flow";
   static final int MAX_BAD = 2;
 
@@ -49,12 +50,21 @@ class MemFlow {
   static final long SAY_MS = 20_000, SAY_LATER_MS = 60_000, LATER_MS = 600_000;
   /** 手机不宽松时，虚拟机里的数最多这么旧 */
   static final long FRESH_MS = 6_000;
-  /** 问了这么久没答：重新问 */
+  /** 问了这么久没答：停下，重新问；连着 MAX_LOST 次就交回老办法 */
   static final long LOST_MS = 30_000;
+  static final int MAX_LOST = 3;
+  /** 这么久没听到它答话，就不算在管 */
+  static final long LIVE_MS = 75_000;
+  /** 老办法要动手时，这边让开多久 */
+  static final long HUSH_MS = 15_000;
+  /** 回到前台以后看这么久读回来多少；在后台不到 AWAY_MS 的不算 */
+  static final long RETURN_MS = 30_000, AWAY_MS = 5_000;
   /** 内核起来后这么久还没答过：没有这个功能 */
   static final long MUTE_MS = 40_000;
   /** 还过以后这么快就出错停了：不排除是它弄坏的 */
   static final long SUSPECT_MS = 60_000;
+  /** 控制台里这样的行才说明可能和它有关：内核自己停了、内存页记错了、它的代码报警。手机在紧张时它几秒就还一次，光看「刚还过」会把别的毛病都算给它 */
+  private static final Pattern CLUE = Pattern.compile("Kernel panic - not syncing: (?!Attempted to kill init)|BUG: (?:Bad |unable to handle|kernel NULL)|kernel BUG at |WARNING: .*\\bum_(?:give_back|mem_flow)\\b");
 
   /** 开机时带的参数：听哪个文件；解压过的数据不再另留一份压缩的（读 128 KB 会留 1–2 块 4 KB，占文件缓存的 3–7%，按厂商镜像里的真文件算的） */
   static List<String> args(File ctl) {
@@ -88,10 +98,16 @@ class MemFlow {
     this.proc = proc;
   }
 
-  /** 现在是它在管（内核答过话）。{@link MemGive} 看见是真就不动 */
+  /** 现在全归它管：连丢缓存也开着，而且内核最近答过话。{@link MemGive} 看见是真就不动 */
   boolean live() {
     Session s = cur;
-    return s != null && s.running && s.heardAt >= 0 && prefs.getBoolean(PREF, true);
+    return s != null && s.running && s.heardAt >= 0 && s.lost < MAX_LOST && now() - s.heardAt <= LIVE_MS && prefs.getBoolean(PREF, true) && prefs.getBoolean(CACHE_PREF, false);
+  }
+
+  /** 老办法马上要动手：正做着的停下，这边让开一会儿。内核里两边用同一把锁，撞上了老办法会报「没做成」，几次就整次开机不再试 */
+  void hush() {
+    Session s = cur;
+    if (s != null) s.hush();
   }
 
   /** 虚拟机起来了 */
@@ -108,19 +124,37 @@ class MemFlow {
     if (cur != null) cur.running = false;
   }
 
-  /** 这次是怎么停的：连着 MAX_BAD 次都是刚还过就出错停了，先关掉；好好停的从头数 */
-  synchronized void judge(boolean crashed) {
+  /** 控制台的一行 */
+  void line(String raw) {
+    Session s = cur;
+    if (s == null || s.clue != null) return;
+    String l = CohostCheck.strip(raw);
+    if (CLUE.matcher(l).lookingAt()) s.clue = LogDigest.cut(l, 160);
+  }
+
+  /**
+   * 这次是怎么停的。连着 MAX_BAD 次都是刚还过、内核日志里又有它的线索（{@link #CLUE}）就先关掉；好好停的从头数。
+   * other = 已经看得出是别的原因（系统服务反复死、数据坏了……），不算，也不清
+   */
+  synchronized void judge(boolean crashed, boolean other) {
     Session s = cur;
     cur = null;
-    if (s == null || s.gaveAt < 0) return;
+    if (s == null) return;
     s.running = false;
-    if (!crashed || now() - s.gaveAt > SUSPECT_MS) {
+    if (!crashed) {
       if (prefs.contains(BAD_PREF)) prefs.edit().remove(BAD_PREF).apply();
       return;
     }
+    if (other || s.clue == null || s.gaveAt < 0 || now() - s.gaveAt > SUSPECT_MS) return;
     int n = prefs.getInt(BAD_PREF, 0) + 1;
     prefs.edit().putInt(BAD_PREF, n).putBoolean(PREF, n < MAX_BAD && prefs.getBoolean(PREF, true)).apply();
-    if (n >= MAX_BAD) io.log(MemGive.LOG + "连着 " + n + " 次刚还过内存虚拟机就出错停了，不知道和它有没有关系，先把「" + TITLE + "」关掉（开发者选项里可以再打开）");
+    io.log(MemGive.LOG + "刚还过内存，内核就出错停了（" + s.clue + "），连着第 " + n + " 次" + (n < MAX_BAD ? "" : "，不知道和它有没有关系，先把「" + TITLE + "」关掉（开发者选项里可以再打开）"));
+  }
+
+  /** 是自动关掉的：每次开机说一声，不然摘要里看不出为什么没有它 */
+  void sayOff() {
+    int n = prefs.getInt(BAD_PREF, 0);
+    if (n >= MAX_BAD && !prefs.getBoolean(PREF, true)) io.log(MemGive.LOG + "「" + TITLE + "」以前连着 " + n + " 次刚还过就出错停了，自动关掉了，这次没带");
   }
 
   long now() {
@@ -146,15 +180,21 @@ class MemFlow {
     volatile boolean running = true;
     /** 内核上一次答话、上一次真的还了，是什么时候；-1 = 没有 */
     volatile long heardAt = -1, gaveAt = -1;
+    /** 连着几次等不到回答 */
+    volatile int lost;
+    /** 内核日志里像是和它有关的头一行 */
+    volatile String clue;
     private final long began = now();
-    private long seq, sentAt, saidAt = began;
-    /** 等着的那次是要内存的（不是只问一声）；还没答完 */
-    private boolean pending, asking;
+    private long seq, sentAt, saidAt = began, quiet = Long.MIN_VALUE;
+    /** 等着的那次是要内存的（不是只问一声）、是连缓存一起要的；还没答完 */
+    private boolean pending, asking, dropping;
     private MemPlan.Guest guest;
+    private long guestAt;
     /** 上一行日志时的数：一共还了、丢了、用了多少毫秒、读回来多少 */
     private long[] was = {0, 0, 0, -1};
     private String held;
-    private boolean may = true;
+    /** 什么时候切到后台的、那时一共丢了多少；什么时候回来的、那时一共读回来多少、走了多少秒、其间丢了多少 */
+    private long leftAt = -1, leftDropped, backAt = -1, backRead, away, awayDropped;
 
     Session(File ctl) {
       this.ctl = ctl;
@@ -186,6 +226,7 @@ class MemFlow {
         pending = true;
         sentAt = now();
         asking = a != null;
+        dropping = asking && a.floor != MemPlan.Ask.NO_CACHE;
       } catch (IOException e) {
         io.log(MemGive.LOG + "写不了 " + ctl.getName() + "：" + e.getMessage());
       }
@@ -206,15 +247,38 @@ class MemFlow {
       if (g == null || g.seq != seq || !pending) return;
       if (heardAt < 0) was[3] = g.refault;
       heardAt = now;
+      if (lost >= MAX_LOST) io.log(MemGive.LOG + "内核又答话了");
+      lost = 0;
       if (g.busy) return;  // 刚收到，还在做
       guest = g;
+      guestAt = now;
       pending = false;
       if (asking && g.given > 0) gaveAt = now;
       plan.heard(g, asking, now);
     }
 
+    /** 正做着的停下。做了多少不知道，等内核答这一声时看累计的数 */
+    private void cancel() {
+      plan.lost();
+      send(null);
+    }
+
+    void hush() {
+      synchronized (this) {
+        if (!running || heardAt < 0) return;
+        quiet = now() + HUSH_MS;
+        if (!pending || !asking) return;
+        cancel();
+      }
+      for (int i = 0; i < 15; i++) {  // 内核半秒看一眼；等它放手，最多一秒半
+        MemPlan.Guest g = read();
+        if (g != null && g.seq == seq) return;
+        SystemClock.sleep(100);
+      }
+    }
+
     /** 看一次。返回 false = 这次开机不用再看了 */
-    boolean step() {
+    synchronized boolean step() {
       long now = now();
       listen(now);
       if (heardAt < 0 && now - began > MUTE_MS) {
@@ -222,19 +286,23 @@ class MemFlow {
         return false;
       }
       MemPlan.Host h = new MemPlan.Host(io.phone(), swapFree(proc));
-      boolean desktop = io.desktop(), on = prefs.getBoolean(PREF, true);
-      String no = on ? io.busy() : "开关关着";
-      if (on != may && !on && pending && asking) send(null);  // 正做着的也停下
-      may = on;
-      if (no == null) {
-        MemPlan.Ask a = plan.next(h, guest, desktop, now);
+      boolean desktop = io.desktop();
+      plan.cache = prefs.getBoolean(CACHE_PREF, false);
+      String no = !prefs.getBoolean(PREF, true) ? "开关关着" : now < quiet ? "老办法正在还" : io.busy();
+      if (pending && asking && (no != null || dropping && !plan.cache)) cancel();  // 关了开关、开始测试或者拍快照：正做着的也停下
+      if (pending && now - sentAt >= LOST_MS) {
+        if (heardAt >= 0 && ++lost == MAX_LOST) io.log(MemGive.LOG + "内核连着 " + MAX_LOST + " 次没答（" + (now - heardAt) / 1000 + " 秒），交回老办法");
+        cancel();
+      }
+      if (no == null && lost < MAX_LOST) {
+        MemPlan.Ask a = plan.next(h, guest, now);
         if (a != null) send(a);
         else if (prefs.getBoolean(TRIM_PREF, false) && plan.trim(h, desktop, now)) trim();
       }
-      if (pending && now - sentAt > LOST_MS) pending = false;
+      returned(h.p.back, now);
       long[] is = guest == null ? was : new long[] {guest.allGiven, guest.allDropped, guest.allMs, guest.refault};
       if (now - saidAt >= (now - began < LATER_MS || is[0] > was[0] ? SAY_MS : SAY_LATER_MS)) {
-        io.log(LogDigest.FLOW + MemPlan.say(h, guest, guest == null ? io.held() : -1, (now - saidAt) / 1000, is[0] - was[0], is[1] - was[1], is[2] - was[2],
+        io.log(LogDigest.FLOW + MemPlan.say(h, guest, guest == null ? io.held() : -1, (now - guestAt) / 1000, (now - saidAt) / 1000, is[0] - was[0], is[1] - was[1], is[2] - was[2],
             was[3] < 0 ? 0 : is[3] - was[3], plan.extra)
             + (no == null || no.equals(held) ? "" : "；先不还：" + no));
         held = no;
@@ -242,8 +310,35 @@ class MemFlow {
         was = is;
       }
       // 只问一声：下一行、下一次决定要新的数。正做着的不打断
-      if (!pending && (guest == null || now - heardAt >= (MemGive.Gate.near(h.p) ? FRESH_MS : SAY_MS - STEP_MS))) send(null);
+      if (!pending && (guest == null || now - guestAt >= (MemGive.Gate.near(h.p) ? FRESH_MS : SAY_MS - STEP_MS))) send(null);
       return true;
+    }
+
+    /** 从后台回来以后半分钟里读回来多少，记一行：后台能丢多少缓存照这个定 */
+    private void returned(boolean back, long now) {
+      if (back) {
+        backAt = -1;
+        if (leftAt >= 0) return;
+        leftAt = now;
+        leftDropped = guest == null ? 0 : guest.allDropped;
+        return;
+      }
+      if (leftAt >= 0) {
+        if (guest != null && now - leftAt >= AWAY_MS) {
+          backAt = now;
+          backRead = guest.refault;
+          away = (now - leftAt) / 1000;
+          awayDropped = guest.allDropped - leftDropped;
+        }
+        leftAt = -1;
+      }
+      if (backAt < 0 || now - backAt < RETURN_MS) return;
+      if (guestAt - backAt < RETURN_MS) {
+        if (!pending) send(null);
+        return;
+      }
+      io.log(LogDigest.FLOW + "回到前台 " + (guestAt - backAt) / 1000 + " 秒里读回 " + (guest.refault - backRead) + "（在后台 " + away + " 秒，按余量丢了 " + awayDropped + "）");
+      backAt = -1;
     }
 
     private void trim() {

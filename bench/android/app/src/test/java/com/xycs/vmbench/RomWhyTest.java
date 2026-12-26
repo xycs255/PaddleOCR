@@ -90,6 +90,22 @@ public class RomWhyTest {
     assertTrue(t, t.contains("first line\n    at a.B.c(B.java:1)\n    Caused by: java.lang.Error: real") && !t.contains("second line"));
   }
 
+  /** 摘要会贴到别处：异常的原文里有网址、邮箱、文件名的抹掉，调用栈照旧 */
+  @Test public void whatTheAppSaidIsMasked() throws Exception {
+    String[] a = new String[16];
+    for (int i = 0; i < 4; i++) {
+      int pid = 1500 + i;
+      a[i * 4] = l(1 + i, pid, "E AndroidRuntime: FATAL EXCEPTION: main");
+      a[i * 4 + 1] = l(1 + i, pid, "E AndroidRuntime: Process: com.same" + (i < 3 ? i : "x") + ", PID: " + pid);
+      a[i * 4 + 2] = l(1 + i, pid, "E AndroidRuntime: java.lang.SecurityException: " + (i < 3 ? "mail zhang.san@example.com" : "open content://media/external/file/12 for li.si@example.com"));
+      a[i * 4 + 3] = l(1 + i, pid, "E AndroidRuntime: \tat a.B.c(B.java:1)");
+    }
+    String t = why(a);
+    assertTrue(t, t.contains("好几个应用同一句（com.same0、com.same1、com.same2）：java.lang.SecurityException: mail ") && t.contains("com.samex, PID: 1503"));
+    assertTrue(t, t.contains("SecurityException: open ") && t.contains("    at a.B.c(B.java:1)"));
+    assertFalse(t, t.contains("example.com") || t.contains("zhang") || t.contains("li.si") || t.contains("content://media"));
+  }
+
   /** 系统服务里有一个没起来，系统会先接着开，过一阵才在别处崩：真正的原因是前面那句 */
   @Test public void aServiceThatDidNotStart() throws Exception {
     String t = why(
@@ -203,8 +219,18 @@ public class RomWhyTest {
         l(2, 5624, "E ChildZygoteInit: java.lang.RuntimeException: IOException during accept()"),
         l(2, 5624, "F libc    : Fatal signal 6 (SIGABRT), code -1 (SI_QUEUE) in tid 5700 (Shutdown thread), pid 5624 (webview_zygote)"));
     assertTrue(t, t.contains("ZygoteServer：Exception executing zygote command:\n    java.lang.NullPointerException: Attempt to get length of null array\n    at com.android.internal.os.Zygote.specializeAppProcess"));
-    assertTrue(t, t.contains("（隔离进程起不来，网页内核用不了：见 android/vinit/romsoc.c") && t.contains("ChildZygoteInit：Fatal exception:\n    java.lang.RuntimeException: IOException during accept()"));
+    assertTrue(t, t.contains("（多半是隔离进程起不来，网页内核用不了：见 android/vinit/romsoc.c") && t.contains("ChildZygoteInit：Fatal exception:\n    java.lang.RuntimeException: IOException during accept()"));
     assertTrue(t, t.contains("webview_zygote：线程 Shutdown thread，signal 6 (SIGABRT)"));
+    // 不是空指针，或者空指针在别处、只是路过那个函数：都不能说是它
+    for (String[] x : new String[][] {
+        {"java.lang.RuntimeException: native failure", "at com.android.internal.os.Zygote.nativeSpecializeAppProcess(Native Method)", "at com.android.internal.os.Zygote.specializeAppProcess(Zygote.java:630)"},
+        {"java.lang.RuntimeException: native failure", "at com.android.internal.os.Zygote.specializeAppProcess(Zygote.java:630)", "at com.android.internal.os.Zygote.childMain(Zygote.java:900)"},
+        {"java.lang.NullPointerException: x", "at com.android.internal.net.NetworkUtilsInternal.setAllowNetworkingForProcess(N.java:1)", "at com.android.internal.os.Zygote.specializeAppProcess(Zygote.java:633)"}}) {
+      List<String> l = new ArrayList<>(Arrays.asList(l(1, 5624, "E ZygoteServer: Exception executing zygote command: ")));
+      for (String s : x) l.add(l(1, 5624, "E ZygoteServer: " + (s.startsWith("at ") ? "\t" : "") + s));
+      t = why(l.toArray(new String[0]));
+      assertTrue(t, t.contains("Zygote.specializeAppProcess") && !t.contains("隔离进程起不来"));
+    }
   }
 
   /** 日志是虚拟机写的：再怪也要很快看完，内存不能没有边 */

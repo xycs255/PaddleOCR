@@ -46,10 +46,13 @@ final class MemGive {
       return -1;
     }
 
-    /** {@link MemFlow} 在管：这里什么也不做 */
+    /** {@link MemFlow} 全管了：这里什么也不做 */
     default boolean flow() {
       return false;
     }
+
+    /** 马上要还了：请 {@link MemFlow} 先停手让开 */
+    default void hush() {}
 
     GuestShell.Res run(String script) throws IOException;
 
@@ -416,7 +419,7 @@ final class MemGive {
   /** 看一次，该还就还。返回 false = 这次开机不用再看了 */
   private boolean look(int g) {
     if (io.flow()) {
-      if (!looked) io.log(LogDigest.LOOK + "由「" + MemFlow.TITLE + "」管，这里不动");
+      if (!looked) io.log(LogDigest.LOOK + "由「" + MemFlow.CACHE_TITLE + "」管，这里不动");
       return looked = true;
     }
     boolean may = prefs.getBoolean(PREF, true);
@@ -462,6 +465,7 @@ final class MemGive {
     String ask = Gate.ask(level, p, held);
     if (now - bootedAt < SETTLE_MS) ask = ask.replace("cache=512", "cache=256");  // 刚开完机，丢掉的缓存多半马上又要读回来：少丢，空闲的照还
     lastAt = now;
+    io.hush();
     GuestShell.Res r;
     try {
       r = io.run(script(ask));

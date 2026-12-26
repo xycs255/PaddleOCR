@@ -77,13 +77,18 @@ private fun BootSection(changed: () -> Unit) {
         p.edit().putBoolean(MemGive.PREF, on).remove(MemGive.PREF_OFF).apply()
         changed()
       })
-    ToggleRow(MemFlow.TITLE, "默认开，还没在手机上验证过。只管用同址模式开的厂商系统：从开机起，手机剩的内存不多时，让虚拟机一点一点地还空闲的内存和没在用的文件缓存，切到后台还得更多；手机内存够用时不动。开着时上一项不起作用。关掉马上停，再打开要下次开机" +
-      if (p.getInt(MemFlow.BAD_PREF, 0) >= MemFlow.MAX_BAD) "。连着两次刚还过虚拟机就出错停了，自动关掉了" else "",
+    ToggleRow(MemFlow.TITLE, "默认开，还没在手机上验证过。只管用同址模式开的厂商系统：从开机起，手机剩的内存不多时，让虚拟手机把空闲的内存一点一点地还回来，不碰文件缓存；手机内存够用时不动。关掉马上停，再打开要下次开机" +
+      if (p.getInt(MemFlow.BAD_PREF, 0) >= MemFlow.MAX_BAD) "。连着两次刚还过内核就出错停了，自动关掉了" else "",
       p.getBoolean(MemFlow.PREF, true), { on ->
         p.edit().putBoolean(MemFlow.PREF, on).remove(MemFlow.BAD_PREF).apply()
         changed()
       })
-    ToggleRow(MemFlow.TRIM_TITLE, "默认关，还没在手机上验证过。要先开着上一项。虚拟手机在后台、手机内存很紧张、又没什么可还的时候，关掉虚拟手机里在后台的应用，好过整台被系统关掉。回来时那些应用要重新打开。改了马上生效",
+    ToggleRow(MemFlow.CACHE_TITLE, "默认关，还没在手机上验证过。要先开着上一项。手机内存紧张时，再让虚拟手机一小块一小块地丢掉没在用的文件缓存，边丢边看有没有马上又读回来，读回来多就停。丢多了会更卡。开着时「${MemGive.TITLE}」不起作用。改了马上生效",
+      p.getBoolean(MemFlow.CACHE_PREF, false), { on ->
+        p.edit().putBoolean(MemFlow.CACHE_PREF, on).apply()
+        changed()
+      })
+    ToggleRow(MemFlow.TRIM_TITLE, "默认关，还没在手机上验证过。要先开着「${MemFlow.TITLE}」。虚拟手机在后台、手机内存很紧张、又没什么可还的时候，关掉虚拟手机里在后台的应用，好过整台被系统关掉。回来时那些应用要重新打开。改了马上生效",
       p.getBoolean(MemFlow.TRIM_PREF, false), { on ->
         p.edit().putBoolean(MemFlow.TRIM_PREF, on).apply()
         changed()

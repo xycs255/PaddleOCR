@@ -307,7 +307,8 @@ public final class RomSlot {
   /** 只在减负时写的属性 */
   static final String[] LEAN_PROPS = {ANIM_LOW,
       // 我们没有基带（虚拟基带也不给厂商系统用）。不说的话电话进程每秒去找一次 IRadioConfig，没有次数上限；说了 RadioConfig、RIL 直接返回。
-      // 只有这两处和 SystemConfig 看它，后者只是多读一个我们没有的 noRil 目录；电话功能的声明不动
+      // 别的地方也看它（扫过 16.0.10 的 system、system_ext）：SystemConfig 多读一个我们没有的 noRil 目录，厂商的 RILExt 和 SecureElement 少做几步；
+      // 电话功能的声明不动。电话进程会不会因此崩，没有真机证据：看 com.android.phone、com.android.se 有没有新的崩溃，有就用 vm.prop.ro.radio.noril=false 对照
       "ro.radio.noril=true",
       // 诊断程序 oplus_gaia 要连的 ocenter 就在 com.oplus.obrain 里，停了那个包（APPS_OFF）它就一直等：每回 5 秒，最多 40 回。
       // 只有它看这个属性，关着就不去连

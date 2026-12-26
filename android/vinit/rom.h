@@ -437,8 +437,10 @@ static size_t rom_bg(char *out, size_t sz) {
                     n / 2 - 1, n / 2 - 1, two ? "    write /dev/cpuctl/background/cpu.shares 256\n" : "");
 }
 
-// 开完机后改掉 ro.soc.model 的一个字母，不然浏览器内核和所有隔离进程都起不来，为什么见 romsoc.c。只在计划里写了那个值时做。
-// 系统服务重来时先改回去：它启动时要看到原来的值。画面合成也是开头读，它死了会带着系统服务一起重来，这里跟着改，赶不赶得上看先后。
+// 开完机后改掉 ro.soc.model 的一个字母，不然浏览器内核和隔离进程多半起不来（推断，待真机日志确认），为什么见 romsoc.c。只在计划里写了那个值时做。
+// 重来时先改回去：zygote 预加载和系统服务启动都要看到原来的值。要在 zygote 刚死、init 还没再起它时就动手：v159 日志里
+// 预加载完（47.1 秒）过了快一秒才有 start_count:2。那一条留着兜底，本来就是的话什么也不做。
+// 画面合成也是开头读，它死了会带着系统服务一起重来，这里跟着改，赶不赶得上看先后。
 // 附加内核参数 vm.rom.soc=0 不做（和 v161 一样）
 #define ROM_SOC "exec_background u:r:bpfloader:s0 root root -- /postinstall/romsoc"
 static size_t rom_soc(char *out, size_t sz) {
@@ -455,6 +457,7 @@ static size_t rom_soc(char *out, size_t sz) {
     }
     say("rom soc on");
     return snprintf(out, sz, "\non property:sys.boot_completed=1\n    " ROM_SOC " hide\n"
+                    "\non property:init.svc.zygote=restarting\n    " ROM_SOC " show\n"
                     "\non property:sys.system_server.start_count=*\n    " ROM_SOC " show\n"
                     "\non property:init.svc.surfaceflinger=restarting\n    " ROM_SOC " show\n");
 }

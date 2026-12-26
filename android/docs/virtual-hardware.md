@@ -110,7 +110,8 @@
 > 代码已经写好，只在电脑上测过，还没在手机上验证。比下表多做了几样：
 > - 停掉 `com.heytap.accessory`（系统里别的包每隔几分钟就把它拉起来，起来就崩）和 `com.qualcomm.qti.workloadclassifier`；
 > - `persist.sys.ocenter.enable=false`：v160 停了 `com.oplus.obrain`，`oplus_gaia` 找不到里面的服务，每回白等 5 秒；
-> - 网页内核和隔离进程起不来：厂商代码见到 `ro.soc.model=vsoc_arm64` 就去读一个可能是空的数组。开完机把这个属性改一个字节，系统服务重来前改回，见 `android/vinit/romsoc.c`。它不随减负开关，内核参数 `vm.rom.soc=0` 关掉。
+> - 网页内核和隔离进程起不来（原因是推断，待真机日志确认）：厂商代码见到 `ro.soc.model=vsoc_arm64` 就去读一个可能是空的数组。开完机把这个属性改一个字节，zygote 重来前改回，见 `android/vinit/romsoc.c`。它不随减负开关，内核参数 `vm.rom.soc=0` 关掉。
+>   真机要对照着看：打开同一个网页，默认和 `vm.rom.soc=0` 各开机一次，系统日志里 `ZygoteServer` 有没有报 `Zygote.specializeAppProcess` 空指针。
 
 | 项 | 文件 | 改什么 |
 |---|---|---|
