@@ -39,7 +39,7 @@ fn() { # fn <file> <first line's pattern>...   the functions, each up to its clo
 		'int um_set_signals(int' 'int um_set_signals_trace' 'static void timer_real_alarm_handler' \
 		'static void timer_alarm_handler' 'int irq_signals_pending' 'static void hard_handler'
 	echo 'static int cpu_tids[NCPU]; static unsigned int ipi_pending[NCPU]; static int ipi_polling[NCPU];'
-	fn smp.c 'static int ipi_signal' 'int os_send_ipi' 'void os_ipi_recheck' 'void os_ipi_poll_start' 'int os_ipi_waiting' \
+	fn smp.c 'static int ipi_signal' 'int os_send_ipi' 'void os_ipi_recheck' 'void os_ipi_self' 'void os_ipi_poll_start' 'int os_ipi_waiting' \
 		'int os_ipi_poll_end' 'static void __local_ipi_set' 'void os_local_ipi_enable' 'void os_local_ipi_disable' \
 		'static void ipi_drain'
 	sed -n '/^static unsigned long soft_noted/p' "$S/smp.c"
@@ -87,6 +87,7 @@ broken unblock-forgets-note '/^void unblock_signals/,/^}/s/if (__atomic_load_n(&
 broken idle-lets-it-in '/^static int idle_block/,/^}/s/int soft = ipi_open, /int soft = 0, /'
 broken borrower-irq-says-open '/^static noinline void cohost_async_kernel(/,/^}/s/^\tipi_open = 0;//'
 broken take-without-look '/^void os_ipi_recheck/,/^}/s/^\tif (!__atomic.*/\tif (1)/'
+broken self-does-not-look '/^void os_ipi_self/,/^}/s/^\tos_ipi_recheck.*//'
 broken both-out-at-once '/^static void ipi_drain/,/^}/s/ipi_noted, 1,/ipi_noted, 0,/'
 broken block-says-so-late '/^static inline void __block_signals/,/^}/{s/^\t\tipi_open = 0;.*//;s/^\t\tos_local_ipi_disable();/&ipi_open = 0;/}'
 # all the places where a borrower comes in or goes out say what is so, one by one

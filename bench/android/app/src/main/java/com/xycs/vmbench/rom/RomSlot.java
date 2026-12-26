@@ -236,6 +236,7 @@ public final class RomSlot {
     if (facts.containsKey("need-vendor-ndk")) b.append("vendor-ndk ").append(RomKnow.VNDK).append('\n');
     for (String p : PROPS) b.append("prop ").append(p).append('\n');
     b.append("file /mnt/vendor/my_company/etc/extension/com.vm.oplus-feature.xml ").append(features()).append('\n');
+    b.append("file /mnt/vendor/my_company/etc/sysconfig/com.vm.components.xml ").append(components()).append('\n');
     // 默认壁纸是 60 帧的 10 位视频，这里只能用处理器解，进桌面就占几个核。厂商自己的规矩：有这个目录就用静态图（还是它自己的那张）
     b.append("file /mnt/vendor/my_company/decouping_wallpaper/default/vm 1\n");
     for (String f : BLANK_FILES) b.append("blank ").append(f).append('\n');
@@ -270,7 +271,27 @@ public final class RomSlot {
    * my_product/special）。没有这些功能的包写了也没有影响；包里真有 my_company 时 vinit 放不进去，会在日志里说。
    */
   private static final String[] FEATURES_OFF = {
-      "oplus.software.display.color_space_support", "oplus.software.display.truecolor_eyes_protection_2.0_enable", "oplus.software.display.game_color_space_support"};
+      "oplus.software.display.color_space_support", "oplus.software.display.truecolor_eyes_protection_2.0_enable", "oplus.software.display.game_color_space_support",
+      // 手机之间用蓝牙直接通话。我们没有蓝牙，电话进程一建它就碰到空的蓝牙适配器，剩下半个对象
+      "oplus.software.radio.networkless_support", "oplus.software.radio.networkless_sms_support"};
+
+  /**
+   * 要停掉的组件：「包名 类名」。都是一起来就崩、过一会儿又被拉起来的，而且虚拟机里用不上。包本身留着，别处还要用。
+   * 电池调度（深度睡眠、省电）拿到空的蓝牙适配器不检查就用；息屏手势按「没有文件加密」去读解锁以后才能读的设置
+   * （别为它设 ro.crypto.type=file，vold 也看这个属性）。
+   */
+  private static final String[] COMPONENTS_OFF = {
+      "com.oplus.battery com.oplus.battery.OplusBatteryService", "com.oplus.battery com.oplus.performance.EapConfigReceiver",
+      "com.oplus.gesture com.oplus.gesture.server.ScreenOffGestureService"};
+
+  private static String components() {
+    StringBuilder b = new StringBuilder("<config>");
+    for (String c : COMPONENTS_OFF) {
+      int at = c.indexOf(' ');
+      b.append("<component-override package=\"").append(c, 0, at).append("\"><component class=\"").append(c, at + 1, c.length()).append("\" enabled=\"false\"/></component-override>");
+    }
+    return b.append("</config>").toString();
+  }
 
   /**
    * 换成空的文件。criticallog 每次读到这份配置都去等高通 vendor 里的一个服务，等两回、每回 5 秒，系统服务的主线程同步等着它；
@@ -298,6 +319,11 @@ public final class RomSlot {
       "persist.sys.disable_rescue=true",
       // 厂商只管「第一次开机」不先编译应用（androidboot.skip_dex2oat），被当成系统升级的那次还是会编译一百来个，主线程等半分多钟
       "pm.dexopt.boot-after-ota=skip", "pm.dexopt.boot-after-mainline-update=skip",
+      // 我们的 vendor 是模拟器的，带的是小内存手机的参数：系统服务每多用十几 MB 就回收一次，开机十秒里收了十几次，最长的一次 3 秒。
+      // 换成安卓给 6 GB 手机的那组，heapmaxfree 取一半，自动内存只有四五 GB
+      "dalvik.vm.heapstartsize=16m", "dalvik.vm.heapgrowthlimit=256m", "dalvik.vm.heaptargetutilization=0.5", "dalvik.vm.heapminfree=8m", "dalvik.vm.heapmaxfree=16m",
+      // 「后备壁纸」不看 plan() 里放的那个目录，另外拉起一个视频壁纸的进程，什么也不画
+      "ro.config.wallpaper_component=com.android.systemui/com.android.systemui.wallpapers.ImageWallpaper",
       // 不进谷歌的开机向导（没有网络走不完）；厂商自己的向导由启动参数跳过
       "ro.setupwizard.mode=DISABLED",
       // 厂商按名单让桌面、SystemUI 走 Vulkan，不看 debug.hwui.renderer；兼容图形没有 Vulkan，一用就崩

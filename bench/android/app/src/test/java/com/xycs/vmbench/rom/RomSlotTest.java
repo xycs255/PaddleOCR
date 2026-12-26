@@ -104,7 +104,11 @@ public class RomSlotTest {
     for (byte b : p.getBytes("UTF-8")) assertTrue(b == '\n' || b >= 0x20 && b < 0x7f);  // 纯 ASCII
     for (String s : l) assertTrue(s, s.matches("vmrom 1|end|(disk|empty|bind|apex|vendor-ndk|prop|file|blank|group|passwd) .+"));
     // zygote 找不到厂商指的那份配置就退出；空值才走原版自己找的路
-    assertTrue(p, l.contains("prop media.settings.xml=") && l.contains("prop persist.sys.disable_rescue=true") && l.contains("prop pm.dexopt.boot-after-ota=skip"));
+    assertTrue(p, l.contains("prop media.settings.xml=") && l.contains("prop persist.sys.disable_rescue=true") && l.contains("prop pm.dexopt.boot-after-ota=skip") && l.contains("prop dalvik.vm.heapmaxfree=16m"));
+    assertTrue(p, l.contains("file /mnt/vendor/my_company/etc/sysconfig/com.vm.components.xml <config>"
+        + "<component-override package=\"com.oplus.battery\"><component class=\"com.oplus.battery.OplusBatteryService\" enabled=\"false\"/></component-override>"
+        + "<component-override package=\"com.oplus.battery\"><component class=\"com.oplus.performance.EapConfigReceiver\" enabled=\"false\"/></component-override>"
+        + "<component-override package=\"com.oplus.gesture\"><component class=\"com.oplus.gesture.server.ScreenOffGestureService\" enabled=\"false\"/></component-override></config>"));
     assertTrue(p, l.contains("file /mnt/vendor/my_company/decouping_wallpaper/default/vm 1") && l.contains("blank /system_ext/etc/criticallog_config.xml"));
     assertTrue(p, p.contains("\nfile /mnt/vendor/my_company/etc/extension/com.vm.oplus-feature.xml <oplus-config><unavailable-oplus-feature name=\"oplus.software.display.color_space_support\"/>"));
     assertTrue(l.size() < 256 && p.length() < 65536);

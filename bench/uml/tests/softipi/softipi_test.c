@@ -28,6 +28,8 @@ static int need_resched_[NCPU];
 
 /* one call slot per pair: from asks, to answers */
 static unsigned int ask[NCPU][NCPU], answer[NCPU][NCPU];
+static unsigned int self_ask[NCPU], self_done[NCPU];	/* arch_irq_work_raise(), patch 0144 */
+static unsigned long n_self;
 static int soft_lock;			/* see task_locked_call() */
 static int holder_tid[NCPU];
 static int alone;			/* a directed test: there are no other CPUs to call */
@@ -85,10 +87,22 @@ void os_cohost_holder(int cpu, int *pid, int *tid)
 	*tid = __atomic_load_n(&holder_tid[cpu], __ATOMIC_ACQUIRE);
 }
 
+/* a CPU's IPI to itself; interrupts are off. What must be done by the time they are on */
+static unsigned int self_raise(void)
+{
+	int me = uml_curr_cpu();
+	unsigned int n = __atomic_add_fetch(&self_ask[me], 1, __ATOMIC_RELAXED);
+
+	__atomic_add_fetch(&n_self, 1, __ATOMIC_RELAXED);
+	os_ipi_self(me, 5);
+	return n;
+}
+
 /* an ordinary critical section, and now and then a kernel fault in it */
 static void irqs_off_for_a_while(int depth)
 {
-	int was = um_set_signals(0), i;
+	int was = um_set_signals(0), i, me = uml_curr_cpu();
+	unsigned int n = rnd() & 7 ? 0 : self_raise();
 
 	for (i = rnd() & 63; i; i--)
 		__asm__ volatile("" ::: "memory");
@@ -102,6 +116,8 @@ static void irqs_off_for_a_while(int depth)
 	/* in whatever handler this is: with interrupts on, an IPI must come through */
 	if (was) {
 		CHECK(!really_blocked(), "interrupts are on and the IPI is blocked");
+		CHECK(!n || (int) (__atomic_load_n(&self_done[me], __ATOMIC_ACQUIRE) - n) >= 0,
+		      "interrupts are on and a CPU's IPI to itself is not done");
 		check_mark("some kernel code");
 	}
 }
@@ -164,6 +180,8 @@ void uml_ipi_handler(int vector)
 		for (from = 0; from < NCPU; from++)
 			__atomic_store_n(&answer[from][me],
 					 __atomic_load_n(&ask[from][me], __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+	if (vector == 5)
+		__atomic_store_n(&self_done[me], __atomic_load_n(&self_ask[me], __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
 	if (soft_only ? vector == 0 : !(rnd() & 3))
 		raised = 1;
 	irq_exit_();

@@ -1,0 +1,124 @@
+Subject: [PATCH] um: an interrupt of its own for irq_work
+
+irq_work_queue() had no interrupt to raise here, so its work waited for the next tick,
+4 ms at HZ=250. The element caches of BPF_F_NO_PREALLOC maps are refilled that way:
+with large elements they hold one to a few, and whoever writes several in a row gets
+-ENOMEM. Android's connectivity service writes its uid_permission_chunk_map like that
+when a user is added, takes the error for fatal, and system_server goes down with it.
+
+A CPU's IPI to itself is a bit in its pending word and, with um_soft_ipi, a note that
+the turning on of interrupts finds: no host call. The tick stays the fallback, and
+um_irq_work=0 is what it was before.
+
+diff --git a/arch/um/include/shared/smp.h b/arch/um/include/shared/smp.h
+index 865ff580f..cd59e9fc5 100644
+--- a/arch/um/include/shared/smp.h
++++ b/arch/um/include/shared/smp.h
+@@ -9,6 +9,9 @@
+  */
+ #define UML_IPI_IRQ	4
+ 
++/* 0144: irq_work_run(), a CPU to itself (arch_irq_work_raise()) */
++#define UML_IPI_IRQ_WORK	5
++
+ #if IS_ENABLED(CONFIG_SMP)
+ 
+ extern int uml_ncpus;
+@@ -23,6 +26,7 @@ void um_ncpus_init(void);
+ static inline void um_ncpus_force_up(void) { uml_ncpus = 1; }
+ 
+ int uml_curr_cpu(void);
++void os_ipi_self(int cpu, int vector);
+ void uml_start_secondary(void *opaque);
+ void uml_ipi_handler(int vector);
+ int uml_ipi_idle(unsigned int vectors);
+diff --git a/arch/um/kernel/smp.c b/arch/um/kernel/smp.c
+index 57c7810c8..80abeee77 100644
+--- a/arch/um/kernel/smp.c
++++ b/arch/um/kernel/smp.c
+@@ -15,6 +15,8 @@
+ #include <linux/threads.h>
+ #include <linux/cpu.h>
+ #include <linux/hardirq.h>
++#include <linux/irq_work.h>
++#include <linux/moduleparam.h>
+ #include <linux/smp.h>
+ #include <linux/smp-internal.h>
+ #include <linux/sched/topology.h>
+@@ -60,6 +62,34 @@ void smp_send_stop(void)
+ 	}
+ }
+ 
++/*
++ * 0144: without this, irq_work_queue() waits for the next tick. The caches of
++ * BPF maps that allocate their elements one by one (BPF_F_NO_PREALLOC) are
++ * refilled by an irq_work: with large elements they hold one to a few, so
++ * whoever writes several in a row, within one tick, gets -ENOMEM. Android's
++ * network stack does (uid_permission_chunk_map), and takes that for fatal.
++ *
++ * arch_irq_work_has_interrupt() stays false: the tick still runs whatever is
++ * left, which is all there is before the scheduler is up, or with
++ * um_irq_work=0.
++ *
++ * The caller has preemption off. The work runs when interrupts go back on, so
++ * right here if they were on, as after a real interrupt.
++ */
++static int um_irq_work = 1;
++core_param(um_irq_work, um_irq_work, int, 0644);
++
++void arch_irq_work_raise(void)
++{
++	unsigned long flags;
++
++	if (!READ_ONCE(um_irq_work) || system_state < SYSTEM_SCHEDULING)
++		return;
++	local_irq_save(flags);
++	os_ipi_self(smp_processor_id(), UML_IPI_IRQ_WORK);
++	local_irq_restore(flags);
++}
++
+ static void ipi_handler(int vector, struct uml_pt_regs *regs)
+ {
+ 	struct pt_regs *old_regs = set_irq_regs((struct pt_regs *)regs);
+@@ -67,7 +97,8 @@ static void ipi_handler(int vector, struct uml_pt_regs *regs)
+ 
+ 	irq_enter();
+ 
+-	if (current->mm)
++	/* not for the CPU's own errand: nothing changed for the process */
++	if (current->mm && vector != UML_IPI_IRQ_WORK)
+ 		os_alarm_process(current->mm->context.id.pid);
+ 
+ 	switch (vector) {
+@@ -97,6 +128,10 @@ static void ipi_handler(int vector, struct uml_pt_regs *regs)
+ 		os_irq_forwarded(regs);
+ 		break;
+ 
++	case UML_IPI_IRQ_WORK:
++		irq_work_run();
++		break;
++
+ 	default:
+ 		pr_err("CPU#%d received unknown IPI (vector=%d)!\n", cpu, vector);
+ 		break;
+diff --git a/arch/um/os-Linux/smp.c b/arch/um/os-Linux/smp.c
+index 8ad38b815..fabdb0146 100644
+--- a/arch/um/os-Linux/smp.c
++++ b/arch/um/os-Linux/smp.c
+@@ -179,6 +179,16 @@ void os_ipi_recheck(int cpu)
+ 		ipi_signal(syscall(__NR_getpid), syscall(__NR_gettid), 0);
+ }
+ 
++/*
++ * 0144: this CPU, to itself; interrupts are off. With um_soft_ipi it is a note
++ * that the turning on of interrupts finds: no host call.
++ */
++void os_ipi_self(int cpu, int vector)
++{
++	__atomic_fetch_or(&ipi_pending[cpu], 1U << vector, __ATOMIC_SEQ_CST);
++	os_ipi_recheck(cpu);
++}
++
+ /* 0084: the idle poll of time.c, on the CPU's own thread, interrupts off */
+ void os_ipi_poll_start(int cpu)
+ {
