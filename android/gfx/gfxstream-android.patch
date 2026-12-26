@@ -343,10 +343,10 @@ index 01959d3..6298eeb 100644
 +#if GFXSTREAM_ENABLE_HOST_GLES
 +// vmgfx：合成、送显、建栅栏一次做完，全在送显线程上。
 +// 原来一帧要来回交接三轮（合成 → SyncThread → 回来；送显 → SyncThread → 回来；再在渲染线程上建栅栏），
-+// 而且渲染线程的 context 里建的栅栏管不到送显线程画的东西。
-+// 返回 nullopt = 这一帧不归这里管，走原来的路。
++// 而且渲染线程的 context 里建的栅栏管不到送显线程画的东西。返回 nullopt = 这一帧不归这里管，走原来的路。
 +std::optional<bool> FrameBuffer::Impl::composeInOneGo(uint32_t bufferSize, void* buffer,
 +                                                      bool needPost) {
++    tComposeFence.put(0);  // 上一帧的没人来取：留给这一帧就等于提前放行
 +    static const bool on = [] {
 +        const char* v = getenv("VMGFX_ONE_GO");
 +        return !v || strcmp(v, "0");
@@ -2531,7 +2531,7 @@ index fe04628..13f0732 100644
 +}
 +
 +void DisplayGl::noteDirectBroken() {
-+    GFXSTREAM_WARNING("direct present: %s, back to the window until it is attached again", mDirect->why());
++    GFXSTREAM_WARNING("直接送手机的合成器：出错（%s），退回画窗口，直到窗口重新接上", mDirect->why());
 +}
 +
 +void DisplayGl::armDirect(IColorBuffer* target) {

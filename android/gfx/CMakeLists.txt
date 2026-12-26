@@ -45,7 +45,7 @@ if(VMGFX_MAIN)
   # 直接送手机的合成器：假的 ASurfaceControl，和真的 X 窗口（Xvfb）里老路画出来的比。没有 X 的开发包就没有这个目标
   find_package(X11)
   if(X11_FOUND)
-    add_executable(present_gl_test EXCLUDE_FROM_ALL test/present_gl_test.cpp vmgfx.cpp camframe.cpp vmbuf_server.cpp vmbuf_ahb.cpp
+    add_executable(present_gl_test EXCLUDE_FROM_ALL test/present_gl_test.cpp vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp
                    ${GFXSTREAM_SRC}/host/render_api.cpp)
     target_link_libraries(present_gl_test PRIVATE gfxstream_backend_static z ${X11_LIBRARIES} dl)
     target_include_directories(present_gl_test PRIVATE ${GFXSTREAM_SRC}/host/gl ${GFXSTREAM_SRC}/host/renderControl_dec

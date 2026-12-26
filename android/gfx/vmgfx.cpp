@@ -1437,6 +1437,10 @@ void serve(int fd) {
         gConnGen++;
     }
     applyModes();
+    {
+        std::lock_guard<std::mutex> lock(gPaceLock);
+        pace().restart();
+    }
     g->renderer->setVsyncHz(60);  // 虚拟机开机总是从 0 号模式（60 Hz）开始
     std::map<uint32_t, PendingPipe> pipes;
     Vsock vsock(&conn);

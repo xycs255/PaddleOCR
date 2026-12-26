@@ -8,6 +8,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include <algorithm>
 #include <vector>
@@ -23,6 +24,12 @@ class VsyncPace {
         if (mPeriod && mPosts.size() < 512) mPosts.push_back(now);
     }
 
+    // 又有虚拟机连上了：上一台量到的相位和它没关系，从头量
+    void restart() {
+        mPeriod = 0;
+        mPosts.clear();
+    }
+
     // 手机报了一次。返回该告诉客户机的 vsync 时刻；周期不合理返回 0（不要发）
     int64_t tick(int64_t deadline, int64_t period) {
         if (period < 2000000 || period > 50000000 || deadline <= 0) {
@@ -33,7 +40,7 @@ class VsyncPace {
         // 换了刷新率：原来的相位没有意义，从头来
         if (llabs(period - mPeriod) > mPeriod / 50) {
             mPhase = 0;
-            mSettled = 0;
+            mSettled = mFar = 0;
             mPosts.clear();
         }
         mPeriod = period;
@@ -73,15 +80,19 @@ class VsyncPace {
         mMargin = ((late % mPeriod) + mPeriod) % mPeriod;
         // 余量多了就让客户机晚一点（画面更新鲜），少了就早一点；往近的那边挪
         int64_t step = wrap(late - mTarget, mPeriod);
+        // 停稳以后换了界面、换了游戏，差了一大截：连着三次都在同一边，才再一步到位一次
+        mFar = llabs(step) <= kFar ? 0 : step > 0 ? std::max(mFar, 0) + 1 : std::min(mFar, 0) - 1;
         if (mSettled < 3) mSettled++;  // 刚开始：一步到位
+        else if (abs(mFar) >= 3) mFar = 0;
         else step = std::clamp<int64_t>(step, -kStep, kStep);
         mPhase = wrap(mPhase + step, mPeriod);
     }
 
     static constexpr int64_t kStep = 200000;  // 每秒最多挪 0.2 毫秒，客户机感觉不到
+    static constexpr int64_t kFar = 1500000;
     const int64_t mTarget;
     int64_t mPeriod = 0, mDeadline = 0, mPhase = 0, mMargin = -1;
-    int mSettled = 0;
+    int mSettled = 0, mFar = 0;  // mFar：连着几次差得远，正负是哪一边
     std::vector<int64_t> mPosts;
 };
 

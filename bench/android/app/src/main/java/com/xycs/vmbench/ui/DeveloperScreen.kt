@@ -201,7 +201,7 @@ private fun GfxSection(changed: () -> Unit) {
         p.edit().putBoolean(PhoneVsync.PREF, it).apply()
         changed()
       })
-    ToggleRow("合成和送显一次做完", "默认开，还没在手机上验证过。每一帧少让 GPU 切换一次。画面不对就关掉。重开 App 后生效",
+    ToggleRow("合成和送显一次做完", "默认开，还没在手机上验证过。每一帧少在两个线程之间来回等。画面不对就关掉。重开 App 后生效",
       p.getBoolean(VmGfx.ONE_GO_PREF, true), {
         p.edit().putBoolean(VmGfx.ONE_GO_PREF, it).apply()
         changed()

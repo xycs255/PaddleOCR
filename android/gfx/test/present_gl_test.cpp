@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "../vmgfx.h"
+#include "OpenGLESDispatch/EGLDispatch.h"
 #include "gfxstream/host/hwc2.h"
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -139,7 +140,7 @@ static void paint(uint32_t handle, int seed, int a) {
     call(OP_rcUpdateColorBuffer, {handle, 0, 0, W, H, 0x1908, 0x1401, W * H * 4}, 4, px);
 }
 // hwc3 出一帧：两个图层合成，再要一个栅栏
-static void frame(int shift) {
+static void compose(int shift) {
     const uint32_t L = 2;
     std::string dev(sizeof(ComposeDevice_v2) + L * sizeof(ComposeLayer), '\0');
     auto* d = (ComposeDevice_v2*)&dev[0];
@@ -152,11 +153,36 @@ static void frame(int shift) {
         l.blendMode = i ? HWC2_BLEND_MODE_PREMULTIPLIED : HWC2_BLEND_MODE_NONE, l.alpha = 1, l.color = {0, 0, 0, 0}, l.transform = HWC_TRANSFORM_NONE;
     }
     call(OP_rcComposeAsync, {(uint32_t)dev.size(), (uint32_t)dev.size()}, 0, dev);
+}
+static void takeFence() {
     const std::string r = call(OP_rcCreateSyncKHR, {0x3144, 8, 0x3145, 0xffffffff, 8, 1, 8, 8}, 16);
     uint32_t h[4];
     memcpy(h, r.data(), 16);
     CHECK(h[0] || h[1]);
     call(OP_rcDestroySyncKHRAsync, {h[0], h[1]}, 0);
+}
+static void frame(int shift) { compose(shift), takeFence(); }
+
+// 上一帧的栅栏客户机没来取，这一帧又走老路（version 1 不归「一次做完」管）：要的栅栏必须是现建的，拿到旧的等于提前放行
+static decltype(gfxstream::host::gl::s_egl.eglCreateSyncKHR) gRealSync;
+static std::atomic<int> gSyncs{0};
+static EGLSyncKHR EGLAPIENTRY countSync(EGLDisplay d, EGLenum t, const EGLint* a) { return gSyncs++, gRealSync(d, t, a); }
+static void leftOver() {
+    auto& real = gfxstream::host::gl::s_egl.eglCreateSyncKHR;
+    call(OP_rcGetFBParam, {1}, 4);
+    gRealSync = real, real = countSync;
+    compose(40);
+    std::string dev(sizeof(ComposeDevice) + sizeof(ComposeLayer), '\0');
+    auto* d = (ComposeDevice*)&dev[0];
+    d->version = 1, d->targetHandle = cb[2 + gTurn++ % 3], d->numLayers = 1;
+    d->layer[0].cbHandle = cb[0], d->layer[0].composeMode = HWC2_COMPOSITION_DEVICE, d->layer[0].alpha = 1;
+    d->layer[0].displayFrame = {0, 0, W, H}, d->layer[0].crop = {0, 0, W, H}, d->layer[0].blendMode = HWC2_BLEND_MODE_NONE;
+    call(OP_rcComposeAsync, {(uint32_t)dev.size(), (uint32_t)dev.size()}, 0, dev);
+    call(OP_rcGetFBParam, {1}, 4);  // 等它做完
+    const int n = gSyncs;
+    takeFence();
+    CHECK(gSyncs > n);
+    real = gRealSync;
 }
 
 // 「和真机对比」的触摸计时：要到这一帧交给手机才停。装作交缓冲要多花 40 毫秒，这 40 毫秒必须算进去
@@ -271,6 +297,8 @@ int main(int argc, char** argv) {
     picture("录完");
     tapProbe();
     picture("量完触摸");
+    leftOver();
+    picture("没人取栅栏");
 
     // 画着的时候窗口一直断开、接上；再连着快画。不死锁、不画手机还没放开的缓冲
     std::atomic<bool> stop{false};

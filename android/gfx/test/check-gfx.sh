@@ -59,7 +59,11 @@ broken 's/kStep = 200000/kStep = 2000000/'                            # 挪得�
 broken 's/< 0.3 \* mPosts.size()/< 0/'                                # 没有规律也挪
 broken 's/mPosts.size() < 20/mPosts.empty()/'                         # 几帧也算
 broken 's/            mPhase = 0;/            ;/'                     # 换了刷新率不重来
-echo "  7 种改坏的都看得出来"
+broken 's/abs(mFar) >= 3/false/'                                      # 差得远也慢慢挪
+broken 's/std::max(mFar, 0) + 1/abs(mFar) + 1/; s/std::min(mFar, 0) - 1/abs(mFar) + 1/'  # 忽左忽右也跳
+broken 's/<= kFar ? 0/<= kFar ? mFar/'                                # 不连着也跳
+broken '/void restart/,/}/s/mPeriod = 0;//'                           # 又连上一台不重来
+echo "  11 种改坏的都看得出来"
 fi
 [ "${1:-}" = proto ] && exit 0
 

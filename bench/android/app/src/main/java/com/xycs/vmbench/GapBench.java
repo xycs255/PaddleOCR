@@ -201,6 +201,7 @@ public final class GapBench {
       busy = true;
     }
     stop = false;
+    phoneOnly = !e.running();  // 现在就占住：等线程起来再设，中间那一下还能把虚拟机开起来
     this.all = all;
     done = total = left = 0;
     now = "正在准备";

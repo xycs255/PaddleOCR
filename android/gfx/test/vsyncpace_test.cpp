@@ -68,12 +68,37 @@ int main() {
         for (int i = 0; i < 15; i++) s.second(2000000, 100000, 1);
         CHECK(s.slowTenth() > 2300000 && s.slowTenth() < 3700000 && s.margins[0] > 2300000);
     }
-    {  // 停稳以后客户机突然变慢 2 毫秒：每秒最多挪 0.2 毫秒，二十秒以内跟上
+    {  // 停稳以后客户机突然变慢 1 毫秒：每秒最多挪 0.2 毫秒，二十秒以内跟上
         Sim s(8333333);
         for (int i = 0; i < 6; i++) s.second(3000000, 300000, 1);
         int64_t most = 0;
-        for (int i = 0; i < 20; i++) s.second(5000000, 300000, 1), most = std::max(most, s.jumped);
+        for (int i = 0; i < 20; i++) s.second(4000000, 300000, 1), most = std::max(most, s.jumped);
         CHECK(s.slowTenth() > 2300000 && s.slowTenth() < 3700000 && most == 200000);
+    }
+    for (int64_t to : {6500000, 500000}) {  // 换了游戏，差了好几毫秒：五秒以内跟上，大步只有一次
+        Sim s(8333333);
+        for (int i = 0; i < 6; i++) s.second(3500000, 300000, 1);
+        int big = 0;
+        for (int i = 0; i < 5; i++) s.second(to, 300000, 1), big += s.jumped > 200000;
+        CHECK(s.slowTenth() > 2300000 && s.slowTenth() < 3700000 && big == 1);
+        for (int i = 0; i < 10; i++) s.second(to, 300000, 1), big += s.jumped > 200000;
+        CHECK(big == 1);
+    }
+    {  // 一会儿快一会儿慢、偶尔慢两秒：不跟着跳
+        Sim s(8333333);
+        for (int i = 0; i < 6; i++) s.second(3500000, 300000, 1);
+        for (int i = 0; i < 30; i++) { s.second(i % 2 ? 5700000 : 1300000, 300000, 1); CHECK(s.jumped <= 200000); }
+        for (int i = 0; i < 4; i++) s.second(3500000, 300000, 1);
+        for (int i = 0; i < 30; i++) { s.second(i % 5 < 2 ? 5700000 : 3500000, 300000, 1); CHECK(s.jumped <= 200000); }
+    }
+    {  // 又连上一台：同样的刷新率也从头量
+        Sim s(8333333);
+        for (int i = 0; i < 8; i++) s.second(3000000, 300000, 1);
+        CHECK(s.pace.phase() != 0);
+        s.pace.restart(), s.pace.posted(s.deadline);
+        CHECK(s.pace.tick(s.deadline, s.period) == s.deadline && s.pace.phase() == 0);
+        for (int i = 0; i < 4; i++) s.second(6000000, 300000, 1);
+        CHECK(s.slowTenth() > 2300000 && s.slowTenth() < 3700000);
     }
     {  // 换刷新率：马上重新量，几秒就停稳
         Sim s(8333333);
