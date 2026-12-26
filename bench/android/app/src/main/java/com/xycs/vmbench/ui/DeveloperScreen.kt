@@ -78,7 +78,7 @@ private fun BootSection(changed: () -> Unit) {
         changed()
       })
     ToggleRow(VmEngine.LEAN_TITLE, "默认开，还没在手机上验证过。只管导入的一加、OPPO、realme 系统，让桌面顺一点：关掉毛玻璃和部分动画，再停掉十几个在虚拟机里用不上的后台应用（高通的基带、定位这些，还有厂商自己的日志上报、网络加速、游戏助手）。" +
-      "解锁后那一阵，几个用不上的服务也不再被叫起来，同时收开机广播的应用少一半。关掉就是都不做，停掉的应用会回来，但和新装的一样，它们自己的数据是空的。下次开机生效",
+      "解锁后那一阵，几个用不上的服务也不再被叫起来。关掉就是都不做，停掉的应用会回来，但和新装的一样，它们自己的数据是空的。下次开机生效",
       p.getBoolean(VmEngine.LEAN_PREF, true), { on ->
         p.edit().putBoolean(VmEngine.LEAN_PREF, on).apply()
         changed()
@@ -123,12 +123,17 @@ private fun BootSection(changed: () -> Unit) {
           changed()
         }
       })
-    ToggleRow(MemAuto.TITLE, "默认开，还没在手机上验证过。只管导入的厂商系统，而且内存选的是「自动」：按开机时手机可用多少来给，手机空给得多，手机紧给得少（4 到 6 GB）。关掉就和以前一样，只看手机一共多少。自己定了内存的不受影响。下次开机生效",
-      p.getBoolean(MemAuto.PREF, true), { on ->
+    ToggleRow(VmEngine.QUEUES_TITLE, "实验，默认关，还没在手机上跑过。只管导入的一加、OPPO、realme 系统：同时最多两个应用在收广播（平常四个），解锁后那一阵少抢一点处理器。代价是有应用收得慢时，后面的闹钟、短信、推送可能迟到。下次开机生效",
+      p.getBoolean(VmEngine.QUEUES_PREF, false), { on ->
+        p.edit().putBoolean(VmEngine.QUEUES_PREF, on).apply()
+        changed()
+      })
+    ToggleRow(MemAuto.TITLE, "实验，默认关，还没在手机上验证过。只管导入的厂商系统，而且内存选的是「自动」：开机时手机空得多，就多给一点，最多 6 GB；空得不多还是和以前一样。给得多，手机剩得就少，切到后台更容易被系统关掉。自己定了内存的不受影响。下次开机生效",
+      p.getBoolean(MemAuto.PREF, false), { on ->
         p.edit().putBoolean(MemAuto.PREF, on).apply()
         changed()
       })
-    ToggleRow(RunMode.ZRAM_TITLE, "实验，默认关，还没在手机上跑过。只管导入的厂商系统，要配合同址模式：虚拟机里开着却很久没碰的应用，它们的内存压缩了放着，腾出来的给正在用的。再用到时要解压，会慢一点。下次开机生效",
+    ToggleRow(RunMode.ZRAM_TITLE, "实验，默认关，还没在手机上跑过。只管导入的厂商系统，要配合同址模式：虚拟机里开着却很久没碰的应用，它们的内存压缩了放着，腾出来的给正在用的。再用到时要解压，会慢一点；厂商系统看到压缩区用得多，也可能多关几个后台应用。下次开机生效",
       p.getBoolean(RunMode.ZRAM_PREF, false), { on ->
         p.edit().putBoolean(RunMode.ZRAM_PREF, on).apply()
         changed()

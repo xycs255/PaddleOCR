@@ -352,7 +352,7 @@ public class RomImportTest {
     assertTrue(e.exportLog().contains("厂商系统减负关着"));
   }
 
-  /** 内存「自动」按手机现在可用的给，界面、日志、命令行是同一个数；压缩内存打开了才带参数，大小跟着内存 */
+  /** 打开了「手机空得多时多给」：内存「自动」按手机现在可用的给，界面、日志、命令行是同一个数，停了接着再开也还是它；压缩内存打开了才带参数，大小跟着内存 */
   @Test public void memoryByWhatThePhoneHasLeft() throws Exception {
     stock();
     VmConfig c = vm(install());
@@ -363,9 +363,9 @@ public class RomImportTest {
     shadowOf(RuntimeEnvironment.getApplication().getSystemService(android.app.ActivityManager.class)).setMemoryInfo(mi);
     e.store.proc = dir.newFolder("proc");
     File mem = new File(e.store.proc, "meminfo");
-    Files.write(mem.toPath(), "MemTotal: 15469568 kB\nMemFree: 1 kB\nMemAvailable: 8396800 kB\n".getBytes(StandardCharsets.US_ASCII));
+    Files.write(mem.toPath(), "MemTotal: 15469568 kB\nMemFree: 1 kB\nMemAvailable: 9728000 kB\n".getBytes(StandardCharsets.US_ASCII));
     e.setRunMode(1);
-    e.store.prefs().edit().putBoolean(RunMode.ZRAM_PREF, true).commit();
+    e.store.prefs().edit().putBoolean(RunMode.ZRAM_PREF, true).putBoolean(MemAuto.PREF, true).putBoolean(VmEngine.QUEUES_PREF, true).commit();
     kernel("exec cat >" + lib + "/in", "init: starting service 'console'...");
     e.start(c);
     until(() -> read("in").contains("romlog.sh log"));
@@ -373,10 +373,18 @@ public class RomImportTest {
     assertTrue(cmd.toString(), cmd.containsAll(Arrays.asList("mem=5632M", "zram.num_devices=1", "vm.zram=2816", "sysctl.vm.swappiness=100")));
     Files.write(mem.toPath(), "MemTotal: 15469568 kB\nMemFree: 1 kB\nMemAvailable: 1945600 kB\n".getBytes(StandardCharsets.US_ASCII));
     assertEquals("开着时界面上还是给的那个数", 5632, e.store.memMb(c));
-    assertTrue(e.exportLog(), e.exportLog().contains("内存自动：手机现在可用 8200 MB，给 5632 MB"));
+    assertTrue(e.exportLog(), e.exportLog().contains("内存自动：手机现在可用 9500 MB，给 5632 MB"));
+    byte[] rd = Files.readAllBytes(new File(lib, "rd").toPath());
+    assertTrue("同时收广播的减半：打开了才写", new String(rd, StandardCharsets.ISO_8859_1).contains("prop " + "persist.sys.activity_manager_native_boot.bcast_max_running_process_queues=2\n"));
+    // 用户要的重启：手机可用的这时很低，还是给原来的
+    new File(lib, "boots").delete();
+    e.restart();
+    until(() -> read("boots").contains("mem="));
+    assertTrue(read("boots"), read("boots").contains("mem=5632M "));
+    until(() -> e.exportLog().contains("手机现在可用 1900 MB，给 5632 MB（停了接着再开，和上一次一样）"));
     e.forceStop();
     until(() -> !e.busy && !e.running());
-    assertEquals(4096, e.store.memMb(c));
+    assertEquals(4608, e.store.memMb(c));
   }
 
   /** 刷新率自动时按 60，手动选的照给；别的系统不变 */

@@ -2115,9 +2115,9 @@ public final class VmEngine {
     romLog.settle(store);  // 上次 App 被杀了、没来得及搬走的
     if (rom != null) romLog.begin(ctx, c.id);
     long avail = PhoneMem.availMb(store.proc);
-    store.memStart(c);
+    boolean same = store.memStart(c, r != null);
     post("「" + c.name + "」：" + store.systemName(c) + " · " + store.summary(c));
-    if (rom != null && c.memMb == 0) note("内存自动：手机现在可用 " + avail + " MB，给 " + store.memMb(c) + " MB" + (store.prefs().getBoolean(MemAuto.PREF, true) ? "" : "（「" + MemAuto.TITLE + "」关着，只看手机一共多少）"));
+    if (rom != null && c.memMb == 0) note("内存自动：手机现在可用 " + avail + " MB，给 " + store.memMb(c) + " MB" + (same ? "（停了接着再开，和上一次一样）" : store.autoByFree(c.system) ? "" : "（只看手机一共多少；「" + MemAuto.TITLE + "」关着）"));
     if (rom != null) note(rom.note() + "；" + LEAN_TITLE + (lean() ? "开着" : "关着"));
     else if (gsi != null) post("系统：导入的 " + gsi.info() + (gsi.ownVendor() ? "（安卓 API " + gsi.api() + "，自带 vendor，内核用 App 的）" : "（vendor、内核用原版的）"));
     if (!userdata.exists()) {
@@ -2185,7 +2185,7 @@ public final class VmEngine {
           note(GpuGuard.TAG + "这次没用上，" + gpuWhy);
           toast("GPU 直通这次没用上：关机，重开 App 以后再开机才生效");
         }
-        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(lean()),
+        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(lean(), store.prefs().getBoolean(QUEUES_PREF, false)),
             identPrepare(c, id, rom != null, gfxSock != null, d));
         if (stopping) return "（准备开机时按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
@@ -5379,6 +5379,9 @@ public final class VmEngine {
 
   /** 开发者选项「厂商系统减负」：{@link RomSlot#plan} 的 lean，加上到桌面后的 {@link #MAKER_BLUR}。下次开机生效 */
   static final String LEAN_PREF = "romLean", LEAN_TITLE = "厂商系统减负";
+
+  /** 开发者选项，默认关：{@link RomSlot#plan(boolean, boolean)} 的 few */
+  static final String QUEUES_PREF = "romFewQueues", QUEUES_TITLE = "厂商系统：同时收广播的应用减半";
 
   boolean lean() {
     return store.prefs().getBoolean(LEAN_PREF, true);

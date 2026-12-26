@@ -696,7 +696,7 @@ public final class VmStore {
   }
 
   /**
-   * 用这个系统的虚拟机，「自动」现在给多少。界面上写的和开机用的都是它。厂商系统看手机现在可用多少（{@link MemAuto}）；
+   * 用这个系统的虚拟机，「自动」现在给多少。界面上写的和开机用的都是它。打开了「{@link MemAuto#TITLE}」的厂商系统还看手机现在可用多少；
    * 有虚拟机开着时可用的被它占了一大块，不看，用上次算的。
    */
   public long autoMb(String system) {
@@ -710,7 +710,7 @@ public final class VmStore {
 
   /** 「自动」看不看手机现在可用多少 */
   public boolean autoByFree(String system) {
-    return prefs().getBoolean(MemAuto.PREF, true) && isMaker(system);
+    return prefs().getBoolean(MemAuto.PREF, false) && isMaker(system);
   }
 
   /** 上次给厂商系统算的；0 = 还没算过 */
@@ -722,23 +722,34 @@ public final class VmStore {
   private static final class Pin {
     final String id;
     final long mb;
+    /** 是按手机现在可用多少算的 */
+    final boolean byFree;
 
-    Pin(String id, long mb) {
+    Pin(String id, long mb, boolean byFree) {
       this.id = id;
       this.mb = mb;
+      this.byFree = byFree;
     }
   }
 
   private volatile Pin pin;
+  /** 上一次的，停了也留着：自动再开要用 */
+  private Pin last;
   private static final String GIVEN = "memGiven.";
 
-  /** 要开这台了：定下给多少，停之前（虚拟机里自己重启也算没停）不再变。记下来，App 没了以后还知道那次给了多少 */
-  void memStart(VmConfig c) {
+  /**
+   * 要开这台了：定下给多少，停之前（虚拟机里自己重启也算没停）不再变。记下来，App 没了以后还知道那次给了多少。
+   * again = 不是用户重新点的开机，是停了接着再开：还是这一台、设置没变，就照上一次给的。手机这时还没收回上一次占的内存，
+   * 现在可用多少是偏低的；同一次故障恢复里两次给得不一样，前后也没法比。返回是不是照上一次的。
+   */
+  boolean memStart(VmConfig c, boolean again) {
     memStop();
-    long mb = memMb(c);
-    pin = new Pin(c.id, mb);
+    boolean free = c.memMb == 0 && autoByFree(c.system), same = again && free && last != null && last.byFree && last.id.equals(c.id);
+    long mb = same ? last.mb : memMb(c);
+    pin = last = new Pin(c.id, mb, free);
     android.content.SharedPreferences.Editor ed = prefs().edit();
     (c.memMb > 0 ? ed.remove(GIVEN + c.id) : ed.putInt(GIVEN + c.id, (int) mb)).apply();
+    return same;
   }
 
   void memStop() {
