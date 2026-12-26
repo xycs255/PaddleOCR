@@ -98,6 +98,8 @@ public final class VmEngine {
   private volatile String bootTag = "seccomp";
   /** 这次开机 boot_completed 的时刻（elapsedRealtime），0 = 还没开完；测速要等它过了 60 秒 */
   private volatile long bootDoneAt;
+  /** 虚拟机的进程什么时候没的；0 = 这次打开 App 还没开过 */
+  private volatile long offAt;
   /** 「两种模式对比」要在下一次 reboot_exit 重启时换模式（普通的重启不换，见 start()） */
   private volatile boolean remodeOnReboot;
   /** restart() 已让虚拟机重启、reboot_exit 循环还没接手：这段时间引擎仍报「开完机」，但测速不该开始 */
@@ -183,6 +185,8 @@ public final class VmEngine {
   public final RomScan rom;
   /** 开发者选项的「性能探针」 */
   public final KPerfRun kperf = new KPerfRun(this);
+  /** 开发者选项的「和真机对比」。有它自己的线程，不占 job：中间要开虚拟机 */
+  public final GapBench gap = new GapBench(this);
   public final RomImport romImport;
   // 复制 / 修补等后台活：同时只有一件（runJob）。jobAll > 0 时有进度；jobCancel 由做事的代码在循环里看
   public volatile String job;
@@ -688,7 +692,7 @@ public final class VmEngine {
 
   /** 有活要在后台接着做：前台服务和通知看它（虚拟机开着、下载、导入系统、复制 / 备份……） */
   public boolean working() {
-    return running() || busy || downloading || importingSys || job != null || gsi.active || rom.busy();
+    return running() || busy || downloading || importingSys || job != null || gsi.active || rom.busy() || gap.busy;
   }
 
   /**
@@ -723,6 +727,7 @@ public final class VmEngine {
     if (rebootReqAt != 0 && SystemClock.elapsedRealtime() - rebootReqAt < 90000) return "虚拟机正在重启";
     if (sceneBusy) return "正在抓 Settings 崩溃现场，等它结束";
     if (smoothBusy) return "正在测流畅度，等它结束";
+    if (gap.guestPart) return "正在" + Gap.TITLE + "，等它做完";
     if (perfBusy && !perfHostRunning) return "正在测速，等它结束";
     if (ksuBusy) return "KernelSU 操作还没完，等它结束";
     return null;
@@ -734,7 +739,7 @@ public final class VmEngine {
     if (b != null) return b;
     String j = job;
     if (j != null) return j + "，等它做完";
-    if (perfBusy || benchBusy || m1Busy || gpuBusy || checkBusy || labBoot || perfPlanActive()) return "正在测试";
+    if (perfBusy || benchBusy || m1Busy || gpuBusy || checkBusy || labBoot || gap.busy || perfPlanActive()) return "正在测试";
     return null;
   }
 
@@ -933,6 +938,8 @@ public final class VmEngine {
   private final Object digestLock = new Object();
   /** 性能探针在摘要里最多占多少字：结论约一千字，其余是原始数字；放不下的在它自己那一页复制 */
   private static final int KPERF_BUDGET = 6000;
+  /** 「和真机对比」：一项一行，约二十行 */
+  private static final int GAP_BUDGET = 2500;
   /** 开机后存的那份摘要和它属于哪个虚拟机进程（digestLock 保护）：晚一点那次要换掉早的那份 */
   private File lastDigest;
   private Process lastDigestOwner;
@@ -974,6 +981,7 @@ public final class VmEngine {
     if (kr != null && !kr.running) co += kr.section();
     DiskCheck.Report dr = c != null ? diskCheckReport(c) : null;
     if (dr != null && !dr.running) co += dr.section();
+    if (!gap.busy) co += gap.section(GAP_BUDGET);
     if (!kperf.busy) co += kperf.section(KPERF_BUDGET);
     String gs = gpuPassSection(c, LogDigest.MAX_CHARS - 9000 - cs.length() - co.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0));
     if (gs != null) co = gs + co;
@@ -1668,7 +1676,7 @@ public final class VmEngine {
   public boolean runJob(String what, boolean cancelable, Job j, Runnable done, Failed failed) {
     String other;
     synchronized (this) {
-      other = retry != null ? "正在开机" : job == null && gsiImport ? "导入系统" : job;
+      other = retry != null ? "正在开机" : job == null && gsiImport ? "导入系统" : gap.busy ? "正在" + Gap.TITLE : job;
       if (other == null) {
         jobDone = 0;
         jobAll = 0;
@@ -1733,9 +1741,37 @@ public final class VmEngine {
     return rom.busy() ? "正在做 " + RomScan.TITLE : null;
   }
 
+  /** 这一次开机：换了就是重开过；关着、正在关、正在重启是 null */
+  Object guestSession() {
+    Process p = vm;
+    if (p == null || stopping || shuttingDown || rebootReqAt != 0 && SystemClock.elapsedRealtime() - rebootReqAt < 90000) return null;
+    try {
+      p.exitValue();
+      return null;  // 进程已经没了，只是 vm 还没换
+    } catch (IllegalThreadStateException on) {
+      return p;
+    }
+  }
+
+  /** 虚拟机关了多久、到桌面多久（毫秒）；没开过是很久，没到桌面是 0 */
+  long offFor() {
+    return vm != null ? 0 : offAt == 0 ? Long.MAX_VALUE : SystemClock.elapsedRealtime() - offAt;
+  }
+
+  long bootedFor() {
+    long t = bootDoneAt;
+    return t == 0 ? 0 : SystemClock.elapsedRealtime() - t;
+  }
+
+  /** 数虚拟机全部进程的 CPU；没开着是 null */
+  HostProcs procs() {
+    int pid = vmPid;
+    return pid > 0 ? new HostProcs(pid, SystemClock::currentThreadTimeMillis) : null;
+  }
+
   /** 正在测速、测画面，或者做别的怕打扰的测试 */
   boolean measuring() {
-    return perfBusy || benchBusy || m1Busy || gpuBusy || smoothBusy || checkBusy || cohostBusy || diskCheckBusy || gpuCheckBusy || kperf.busy || perfPlanActive();
+    return perfBusy || benchBusy || m1Busy || gpuBusy || smoothBusy || checkBusy || cohostBusy || diskCheckBusy || gpuCheckBusy || kperf.busy || gap.busy || perfPlanActive();
   }
 
   /** 后台活报进度；用户点了取消就抛 {@link GuestShell.Cancelled} */
@@ -1777,6 +1813,7 @@ public final class VmEngine {
   public String cannotStart(VmConfig c) {
     if (vm != null) return current != null && current.id.equals(c.id) ? "已经在运行" : "「" + current.name + "」还开着，先关掉它";
     if (busy) return retrying() ? RETRYING : "正在启动";
+    if (gap.phoneOnly) return "正在" + Gap.TITLE + "，先量手机自己，量完它会开";
     return notReady(c);
   }
 
@@ -1964,6 +2001,7 @@ public final class VmEngine {
         vm = null;
       }
       vmPid = 0;
+      offAt = SystemClock.elapsedRealtime();
       console = null;
       clip.gone();
       dev.gone();

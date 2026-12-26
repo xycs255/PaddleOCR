@@ -111,18 +111,34 @@ extern "C" JNIEXPORT void JNICALL Java_com_xycs_vmbench_VmGfx_nativeSetVsync(JNI
     vmgfx_set_vsync(hz);
 }
 
+namespace {
+struct __attribute__((packed)) Ev {
+    uint16_t type, code;
+    int32_t value;
+};
+
 // events：每个事件 3 个 int（type, code, value）
-extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_inputNative(JNIEnv* env, jclass, jintArray events,
-                                                                         jint count) {
-    if (count <= 0 || count > 512 || env->GetArrayLength(events) < count * 3) return -1;
+bool toEvents(JNIEnv* env, jintArray events, jint count, Ev (&buf)[512]) {
+    if (count <= 0 || count > 512 || env->GetArrayLength(events) < count * 3) return false;
     jint* e = env->GetIntArrayElements(events, nullptr);
-    struct __attribute__((packed)) Ev {
-        uint16_t type, code;
-        int32_t value;
-    } buf[512];
+    if (!e) return false;
     for (int i = 0; i < count; i++) buf[i] = {(uint16_t)e[i * 3], (uint16_t)e[i * 3 + 1], e[i * 3 + 2]};
     env->ReleaseIntArrayElements(events, e, JNI_ABORT);
-    return vmgfx_input(buf, count);
+    return true;
+}
+}  // namespace
+
+extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_inputNative(JNIEnv* env, jclass, jintArray events,
+                                                                         jint count) {
+    Ev buf[512];
+    return toEvents(env, events, count, buf) ? vmgfx_input(buf, count) : -1;
+}
+
+// 「和真机对比」的触摸那一项：最多等 timeoutMs，不能在界面线程调
+extern "C" JNIEXPORT jlong JNICALL Java_com_xycs_vmbench_VmGfx_inputProbeNative(JNIEnv* env, jclass, jintArray events, jint count,
+                                                                               jint quietMs, jint timeoutMs) {
+    Ev buf[512];
+    return toEvents(env, events, count, buf) ? vmgfx_input_probe(buf, count, quietMs, timeoutMs) : -2;
 }
 
 // 缓冲服务（/dev/vmbuf 的宿主一端），见 vmgfx.h

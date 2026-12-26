@@ -65,6 +65,7 @@
 #endif
 
 #include "camframe.h"
+#include "tap_probe.h"
 #include "vmgfx.h"
 
 namespace gfxstream {
@@ -266,6 +267,7 @@ struct ArrStat {
     std::atomic<uint64_t> hist[kArrBuckets]{};
 };
 ArrStat gArr[kArrN];
+TapProbe gTap;  // 触摸到画面（tap_probe.h）
 // 第一帧到了以后 3 秒，把本进程各线程的 nice 记一份日志（serve 开头重新置位，每次虚拟机连上记一次）
 std::atomic<bool> gThreadDumpArmed{false};
 
@@ -330,6 +332,7 @@ void spawnDumpThreads(const char* label, int delaySec) {
 // 注意：这是主机收到数据的时刻，不是客户机发出的时刻。客户机把几次合成攒在一次写里时，它们共用一个时刻，
 // 会在 <9ms 档里多出一堆 0 间隔；<9ms 档很多、同时 ≥28ms 档也很多，是客户机攒批，不是 120Hz 出帧。
 void noteArrival(int idx, uint64_t now) {
+    if (idx != 3) gTap.arrive(now);  // 只合成不送显的那种不算
     ArrStat& a = gArr[idx];
     a.count.fetch_add(1, std::memory_order_relaxed);
     uint64_t prev = a.last.exchange(now, std::memory_order_relaxed);
@@ -1590,6 +1593,22 @@ extern "C" int vmgfx_input(const void* events, int count) {
     std::lock_guard<std::mutex> lock(gConnLock);
     if (!gConn) return -1;  // 虚拟机还没连上
     return gConn->send(0, kInput, events, (size_t)count * 8) ? 0 : -1;
+}
+
+// 送一次触摸并量到下一次送显：等到了返回纳秒，画面没静下来返回 -1，没连上 -2，timeoutMs 内没有新画面 -3
+extern "C" long long vmgfx_input_probe(const void* events, int count, int quietMs, int timeoutMs) {
+    if (!gTap.arm(nowNs(), quietMs * 1000000ull)) return -1;
+    if (vmgfx_input(events, count) != 0) {
+        gTap.cancel();
+        return -2;
+    }
+    for (int i = 0; i < timeoutMs; i++) {
+        if (uint64_t r = gTap.take()) return (long long)r;
+        usleep(1000);  // 结果是到达那一刻记的，这里多睡不影响准头
+    }
+    if (gTap.cancel()) return -3;
+    for (;;)
+        if (uint64_t r = gTap.take()) return (long long)r;
 }
 
 extern "C" void vmgfx_set_window(void* window, int width, int height) {

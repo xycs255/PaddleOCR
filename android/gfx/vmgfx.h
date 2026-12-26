@@ -54,6 +54,8 @@ int vmgfx_cam_stats(char* out, int size);
 // u16 type, u16 code, s32 value（和 struct input_event 后半截一样，小端）。坐标范围 0..32767。
 // 虚拟机没连上时返回 -1。
 int vmgfx_input(const void* events, int count);
+// 送一次触摸，等到客户机下一次送显：纳秒；画面没静够 quietMs 是 -1，没连上 -2，timeoutMs 内没有新画面 -3。同时只能有一个在等
+long long vmgfx_input_probe(const void* events, int count, int quietMs, int timeoutMs);
 // 渲染器统计（opengles 收发量、往返时间），写进 out，取一次清零一次。返回写入长度。
 int vmgfx_stats(char* out, int size);
 // 缓冲服务（docs/gpu-turnip.md §3.6）：在 path（unix socket 路径或 "@抽象名"）上等虚拟机内核来要 ColorBuffer 的

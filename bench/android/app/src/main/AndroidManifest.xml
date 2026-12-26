@@ -60,6 +60,17 @@
       android:screenOrientation="portrait" android:launchMode="singleTop"
       android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|density|fontScale|uiMode"
       android:theme="@style/Theme.VmBench" />
+    <!-- 「和真机对比」在手机这一侧用的测试界面（源码在 bench/android/near/，虚拟机里装的 near.apk 是同一份）：和主界面分开进程，
+         冷启动的对象再单独一个，每次都是新的。进程怎么分要和 near 的清单一样 -->
+    <activity android:name=".NearBenchActivity" android:process=":gap" android:exported="false" android:excludeFromRecents="true"
+      android:screenOrientation="portrait" android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density" />
+    <activity android:name=".NearBenchActivity$Target" android:process=":gapcold" android:exported="false" android:excludeFromRecents="true"
+      android:screenOrientation="portrait" android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+    <activity android:name=".NearBenchActivity$Warm" android:process=":gap" android:exported="false" android:excludeFromRecents="true"
+      android:screenOrientation="portrait" android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+    <activity android:name=".NearBenchActivity$Tap" android:process=":gap" android:exported="false" android:excludeFromRecents="true"
+      android:screenOrientation="portrait" android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
     <!-- 远程测试通道（默认关，用户手动开启才会跑）：独立进程，会话开着时是前台服务；只有本 App 能绑 -->
     <service android:name=".labapp.proc.LabService" android:process=":lab" android:exported="false"
       android:foregroundServiceType="specialUse">

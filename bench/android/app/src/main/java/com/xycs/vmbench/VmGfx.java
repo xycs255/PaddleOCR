@@ -20,6 +20,9 @@ final class VmGfx {
 
   private static native int inputNative(int[] events, int count);
 
+  // 「和真机对比」（v161）。同样可能没有
+  private static native long inputProbeNative(int[] events, int count, int quietMs, int timeoutMs);
+
   private static native String statsNative();
 
   // 下面两个是后加的：libvmgfx.so 可能比界面旧（只重编了 App），没有它们时抛 UnsatisfiedLinkError，当作不支持
@@ -356,6 +359,30 @@ final class VmGfx {
   /** 往虚拟机触摸屏送 count 个 evdev 事件（每个 3 个 int：type, code, value）。没连上时返回 false。 */
   static boolean input(int[] events, int count) {
     return loaded && count > 0 && inputNative(events, count) == 0;
+  }
+
+  static final long PROBE_OLD_LIB = -10;
+
+  interface Probe {
+    long go(int[] events, int count);
+  }
+
+  /** 单测里装作渲染器答的；null = 用真的 */
+  static volatile Probe testProbe;
+
+  /**
+   * 送一次触摸，等虚拟机下一次送显，返回隔了多少纳秒。负数是没量成：-1 画面还在动，-2 没连上，-3 没有新画面，{@link #PROBE_OLD_LIB} 库太旧。
+   * 最多等 timeoutMs，别在界面线程调。
+   */
+  static long inputProbe(int[] events, int count, int quietMs, int timeoutMs) {
+    Probe t = testProbe;
+    if (t != null) return t.go(events, count);
+    if (!loaded) return -2;
+    try {
+      return inputProbeNative(events, count, quietMs, timeoutMs);
+    } catch (UnsatisfiedLinkError e) {
+      return PROBE_OLD_LIB;
+    }
   }
 
   /** 渲染器统计（opengles 收发量、往返时间），取一次清零一次。 */

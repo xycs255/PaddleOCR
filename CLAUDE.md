@@ -59,6 +59,7 @@
 - 远程实验室离线全套：`bash bench/android/lab/check-lab.sh`。`vmlab.py --selftest` 应该是 331 项通过、0 项失败。
 - 纯 Java 测试在 `bench/android/tools/*Test.java`，用 javac 单独编译运行，写法见各文件头部。原生代码：`bash bench/native/check-gpuprobe.sh`。
 - 「性能探针」（开发者选项，性能计划的 E2–E9，没在真机跑过）：`bench/native/kperf.c` 量，`KPerf.java` 读结果和对照门槛，`KPerfRun.java` 起程序和存结果，`KPerfHint.java` 是只能在 App 进程里做的性能提示。改 `kperf-probe:` 开头的行时 `KPerf.java` 和 `KPerfTest` 要一起改；改 C 后跑 `bash bench/native/check-kperf.sh`（半分钟，不开虚拟机，电脑上的数只说明程序对不对）。
+- 「和真机对比」（开发者选项，没在真机跑过；怎么测、线从哪来、已知不准的地方见 `android/docs/phone-gap.md`）：判定只拿虚拟机关着时的手机当真机。`android/perf/vmgap.c` 和 `bench/android/near/` 两边跑同一份，`near.apk` 由 `near/build.sh` 编，不进 git。改 `GAP` / `LED` 开头的行时 `GapScore.java` / `FrameLedger.java` 要一起改；改完跑 `bash android/perf/check-vmgap.sh`（半分钟）、`sh bench/android/tools/check-gap.sh`（20 秒）和 `Gap*Test`、`FrameLedgerTest`。
 - 真机测试有两条路：用户自己装 APK，把"诊断摘要"贴回来；或者在备用机上用远程实验室。首测清单在 `android/docs/remote-lab.md` 第 10 节。
 
 ## 已知问题和待办（截至 2026-12-24）

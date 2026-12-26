@@ -308,6 +308,17 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
    * 用最后一个槽位，和真手指（从槽位 0 开始）分开。
    */
   static void synthTouch(int phase, float x, float y) {
+    int[] k = synthEvents(phase, x, y);
+    VmGfx.input(k, k.length / 3);
+  }
+
+  /** 同上，再等虚拟机的下一次送显，见 {@link VmGfx#inputProbe}；画面要先静了 60 毫秒。会等，别在界面线程调 */
+  static long probeTouch(int phase, float x, float y) {
+    int[] k = synthEvents(phase, x, y);
+    return VmGfx.inputProbe(k, k.length / 3, 60, 1000);
+  }
+
+  private static int[] synthEvents(int phase, float x, float y) {
     int slot = SLOTS - 1;
     int[] k = new int[3 * 8];
     int n = 0;
@@ -324,7 +335,7 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
       if (phase == 0) { k[n * 3] = EV_KEY; k[n * 3 + 1] = BTN_TOUCH; k[n * 3 + 2] = 1; n++; }
     }
     k[n * 3] = EV_SYN; k[n * 3 + 1] = SYN_REPORT; k[n * 3 + 2] = 0; n++;
-    VmGfx.input(k, n);
+    return Arrays.copyOf(k, n * 3);
   }
 
   /** 按一下虚拟机的按键（返回、主页、最近任务、电源）。 */

@@ -19,8 +19,8 @@ public class VmService extends Service {
   private static final String CH_RUN = "vm-run", CH_DONE = "vm-done";
   private static final int ID_RUN = 1, ID_DONE = 2;
   static final String ACTION_STOP = "com.xycs.vmbench.STOP_VM";
-  /** VmActivity 认的去向：直接进虚拟机画面 */
-  static final String EXTRA_OPEN = "open", OPEN_SCREEN = "screen";
+  /** VmActivity 认的去向：直接进虚拟机画面、「和真机对比」那一页 */
+  static final String EXTRA_OPEN = "open", OPEN_SCREEN = "screen", OPEN_GAP = "gap";
 
   /** 前台服务现在是什么情况（给诊断摘要的「宿主状态」用：进程在后台被判成「缓存」就是这个服务没起来） */
   static volatile String note = "还没请求过";
@@ -179,6 +179,7 @@ public class VmService extends Service {
         : e.gsi.active ? "正在" + e.gsi.what + "「" + e.gsi.name() + "」" + pct(e.gsi.done, e.gsi.total)
         : e.importingSys ? "正在导入系统" + pct(e.sysDone, e.sysAll)
         : e.job != null ? "正在" + e.job + pct(e.jobDone, e.jobAll)
+        : e.gap.busy ? "正在" + Gap.TITLE
         : e.rom.busy() ? (e.rom.phase == RomScan.Phase.COPY ? "正在复制要检查的文件" + pct(e.rom.done, e.rom.all) : "正在做 " + RomScan.TITLE + pct(e.rom.percent, 100))
         : "正在收尾";
     Notification.Builder b = builder(x, CH_RUN)

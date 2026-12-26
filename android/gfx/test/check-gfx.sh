@@ -1,6 +1,6 @@
 #!/bin/bash
 # android/gfx 的云端测试（不启动虚拟机）：
-#   check-gfx.sh proto   只测缓冲服务的协议和相机画面的转换（几秒，只要 g++ 和 zlib）
+#   check-gfx.sh proto   只测缓冲服务的协议、相机画面的转换和触摸计时（几秒，只要 g++ 和 zlib）
 #   check-gfx.sh         再编云端版渲染器，用假的 AHardwareBuffer 把 AhbColorBuffer 整条路走一遍
 #                        （要 libegl1 libgles2 libegl-mesa0；第一次编约 20 分钟），再问一遍显示模式表
 #   check-gfx.sh modes   只问显示模式表（刷新率）和传感器、定位、相机的服务，再看相机的画面、客户机的 CPU 画的缓冲能不能显示出来
@@ -15,6 +15,11 @@ g++ -std=c++20 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
   "$HERE/../camframe.cpp" -o "$T/cam"
 echo "== 相机画面的转换"
 "$T/cam"
+echo "== 触摸到送显的计时"
+for san in address,undefined thread; do
+  g++ -std=c++20 -g -O1 -Wall -Wextra -Werror -fsanitize=$san -I"$HERE/.." "$HERE/tap_probe_test.cpp" -lpthread -o "$T/tap"
+  "$T/tap"
+done
 if [ "${1:-}" != modes ]; then
 for san in address,undefined thread; do
   g++ -std=c++20 -g -O1 -Wall -Wextra -Werror -fsanitize=$san "$HERE/vmbuf_server_test.cpp" "$HERE/../vmbuf_server.cpp" \

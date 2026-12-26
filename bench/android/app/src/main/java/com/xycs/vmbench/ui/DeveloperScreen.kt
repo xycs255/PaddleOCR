@@ -217,6 +217,8 @@ private fun TestSection() {
       icon = Ic.Gauge, enabled = c != null, chevron = true, onClick = { if (c != null) AppState.go(Route.DiskCheck(c.id)) })
     ListRow(RomScan.TITLE, romSub(), icon = Ic.Help, chevron = true, onClick = { AppState.go(Route.RomCheck) })
     ListRow("机制测试", "宿主和虚拟机内核的系统调用、缺页、进程切换", icon = Ic.Gauge, chevron = true, onClick = { AppState.go(Route.Bench) })
+    ListRow(Gap.TITLE, if (e.gap.busy) "测着…" else "同一套测试在手机和虚拟机里各做几遍，看每一项慢几倍（快速约四分钟）", icon = Ic.Gauge,
+      chevron = true, onClick = { AppState.go(Route.Gap) })
     ListRow(KPerf.TITLE, if (e.kperf.busy) "测着…" else if (e.kperf.watching) "正在看虚拟机的线程…" else "不开虚拟机，量几件决定内核下一步怎么改的事（约一分半）", icon = Ic.Gauge,
       chevron = true, onClick = { AppState.go(Route.KPerf) })
     ListRow("M0 基准", if (e.perfBusy) "测着…" else "在虚拟机里测并和手机对比：速度、空着时的 CPU、应用冷启动（约一分半）", icon = Ic.Gauge,

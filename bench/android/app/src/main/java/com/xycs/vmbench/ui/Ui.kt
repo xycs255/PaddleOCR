@@ -62,6 +62,8 @@ sealed interface Route {
   data object Bench : Route
   /** 开发者选项 → 性能探针 */
   data object KPerf : Route
+  /** 开发者选项 → 和真机对比 */
+  data object Gap : Route
   data object Help : Route
   /** 设置 → 更多：声音、音量键、语言、电量 */
   data object MoreSettings : Route

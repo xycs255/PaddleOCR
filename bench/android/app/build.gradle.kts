@@ -168,6 +168,8 @@ android {
       assets.directories.add(vmclipOut.get().asFile.path)
       // 远程实验室核心（纯 JDK，package com.xycs.vmbench.lab）：和 bench/android/lab/check-lab.sh 编的是同一份源码
       java.srcDir("../lab/src")
+      // 「和真机对比」的测试界面：装进虚拟机的 near.apk（near/build.sh）编的是同一份
+      java.srcDir("../near/src")
     }
     // 剪贴板助手的逻辑在 JVM 里测（不进 APK）
     getByName("test") { java.srcDir("../vmclip/src") }
