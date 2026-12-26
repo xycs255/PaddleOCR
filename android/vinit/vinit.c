@@ -26,6 +26,7 @@
 // 厂商整套系统：App 在 initramfs 里放了 /rom/plan 时照它挂 /my_product 这些分区，见 rom.h。
 // 手机信息：App 在 initramfs 里放了 /id/props 时把型号、序列号追加到最后读的那份 build.prop，虚拟基带也由它打开，见 id.h。
 // 补空的 BPF 表：安卓 15 起，bpfloader 后面接着跑 /bpf/bpfmaps，见 bpf_maps_rc()。
+// 压缩内存：vm.zram=<MB> 时把 zram0 建成交换区，见 zram.h。
 // 屏幕刷新率（docs/refresh-rate.md）：vm.fps.modes=1 时给 vendor 的 hwc3 换上改了六条指令的副本；GPU 直通时也要改它（等栅栏），见 hwc_patch()。
 //
 // 编译：静态链接（它运行在虚拟机里，用什么 C 库都行）。
@@ -1628,6 +1629,7 @@ static void old_env(void) {
 }
 
 #include "id.h"    // 手机信息 /id/props
+#include "zram.h"  // 压缩内存 vm.zram=<MB>
 
 static const char FSTAB[] =
     "# 虚拟机用的 fstab（vinit 生成），system/vendor/product/system_ext/system_dlkm/metadata 已在第一阶段挂好\n"
@@ -1853,6 +1855,7 @@ int main(int argc, char **argv) {
     mkdir(NEWROOT "/mnt/vendor", 0755);
     mkdir(NEWROOT "/mnt/product", 0755);
     must_mount("tmpfs", NEWROOT "/debug_ramdisk", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=0755,uid=0,gid=0");
+    zram_start();
     rom_run(names, nnames);
     setup_root(turnip);
 
