@@ -133,6 +133,20 @@ public class MemFlowTest {
     assertTrue(asks.size() > n);
   }
 
+  /** 内核正做着的那次也要停：写一行「一点也不要」 */
+  @Test public void switchingOffStopsWhatIsUnderWay() throws Exception {
+    avail = 2000;
+    pass(10);
+    mute = true;
+    pass(4);
+    String l = new String(Files.readAllBytes(ctl.toPath()), StandardCharsets.US_ASCII);
+    assertFalse("正做着一次：" + l, l.contains(" give=0 "));
+    prefs.edit().putBoolean(MemFlow.PREF, false).apply();
+    pass(2);
+    l = new String(Files.readAllBytes(ctl.toPath()), StandardCharsets.US_ASCII);
+    assertTrue(l, l.contains(" give=0 "));
+  }
+
   @Test public void aKernelWithoutItLeavesItToTheOldWay() throws Exception {
     mute = true;
     avail = 2000;
