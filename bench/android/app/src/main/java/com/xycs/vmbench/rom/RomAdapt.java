@@ -139,6 +139,12 @@ public final class RomAdapt {
   private final Map<String, Item> items = new LinkedHashMap<>();
   /** 上一次开机里崩过的组件（症状的编号），和这次的对得上就算连着两次 */
   final Set<String> seen = new LinkedHashSet<>();
+  /** 最近一轮每次开机的结果，一次一句；不算数的前面写着「不算」 */
+  final List<String> boots = new ArrayList<>();
+  /** 最近一轮的结果用户看过了 */
+  public boolean told;
+  /** 用户关掉的、开机前就定好的改动（{@link RomFix#id}，只有 {@link RomFix#canTurnOff} 的） */
+  private final Set<String> skip = new LinkedHashSet<>();
 
   RomAdapt(String rom, int app) {
     this.rom = rom;
@@ -177,7 +183,10 @@ public final class RomAdapt {
       a.starts = j.optInt("starts");
       a.usedMs = j.optLong("usedMs");
       a.result = j.optString("result");
-      JSONArray s = j.optJSONArray("seen"), l = j.optJSONArray("acts");
+      a.told = j.optBoolean("told");
+      JSONArray s = j.optJSONArray("seen"), l = j.optJSONArray("acts"), b = j.optJSONArray("boots"), k = j.optJSONArray("skip");
+      for (int i = 0; b != null && i < b.length() && i < RomTrial.STARTS; i++) a.boots.add(cut(b.getString(i)));
+      for (int i = 0; k != null && i < k.length() && i < MAX_ITEMS; i++) if (k.getString(i).startsWith("prop:")) a.skip.add(k.getString(i));
       for (int i = 0; s != null && i < s.length() && i < MAX_ITEMS; i++) a.seen.add(s.getString(i));
       for (int i = 0; l != null && i < l.length() && i < MAX_ITEMS; i++) {
         JSONObject o = l.getJSONObject(i);
@@ -204,7 +213,7 @@ public final class RomAdapt {
             .put("byUser", i.byUser).put("why", i.why).put("note", i.note).put("proof", i.proof));
       return new JSONObject().put("format", 1).put("rom", rom).put("app", app).put("recheck", recheck).put("asked", asked).put("mine", mine).put("broke", broke)
           .put("run", run.name()).put("tries", tries).put("starts", starts).put("usedMs", usedMs).put("result", result)
-          .put("seen", new JSONArray(seen)).put("acts", l).toString(1);
+          .put("told", told).put("boots", new JSONArray(boots)).put("skip", new JSONArray(skip)).put("seen", new JSONArray(seen)).put("acts", l).toString(1);
     } catch (JSONException e) {
       throw new IllegalStateException(e);
     }
@@ -288,6 +297,17 @@ public final class RomAdapt {
     return true;
   }
 
+  /** 用户拨开机前就定好的那种改动的开关。id = {@link RomFix#id}，能不能关由调用的先看 */
+  public synchronized void fix(String id, boolean on) {
+    if (on) skip.remove(id);
+    else if (skip.size() < MAX_ITEMS) skip.add(id);
+  }
+
+  /** 用户关掉的那些，交给 {@link RomSlot#plan} */
+  public synchronized Set<String> skipped() {
+    return new java.util.HashSet<>(skip);
+  }
+
   /** 用户点了再试一次：否决过的重新算，用户关掉的不动 */
   synchronized void again() {
     for (Item i : in(State.NO)) items.remove(i.act.id());
@@ -367,6 +387,29 @@ public final class RomAdapt {
     return s.length() <= TEXT ? s : s.substring(0, TEXT);
   }
 
+  synchronized void boot(String how) {
+    if (boots.size() < RomTrial.STARTS) boots.add(cut(how));
+  }
+
+  /**
+   * 能复制的短报告，不到一屏：结果、每次停在哪、改过什么。system = 包的名字。没试过是空串。
+   * 只有系统的原话和包名，存进来时就抹过网址、邮箱、文件名。不自动发给谁
+   */
+  public synchronized String report(String system) {
+    if (run == Run.NONE) return "";
+    StringBuilder b = new StringBuilder("自己试（App ").append(now).append("）：").append(system).append('\n');
+    b.append("算数 ").append(tries).append(" 次，一共开机 ").append(starts).append(" 次，用了 ").append((usedMs + 30_000) / 60_000).append(" 分钟\n");
+    for (int i = 0; i < boots.size(); i++) b.append("第 ").append(i + 1).append(" 次开机：").append(boots.get(i)).append('\n');
+    if (items.isEmpty()) b.append("什么都没改\n");
+    int n = 0;
+    for (Item i : items.values()) {
+      if (++n > 9) break;
+      b.append(i.act.title()).append("：").append(i.effect()).append('\n');
+    }
+    if (items.size() > 9) b.append("…一共 ").append(items.size()).append(" 处\n");
+    return b.append("结果：").append(run == Run.RUNNING ? "还在试" : result).toString();
+  }
+
   /** 诊断摘要里的一行：试了几次、改了什么、有没有效。什么都没有是空串 */
   public synchronized String line() {
     if (run == Run.NONE && items.isEmpty()) return "";
@@ -375,6 +418,7 @@ public final class RomAdapt {
     else b.append("算数 ").append(tries).append(" 次，一共开了 ").append(starts).append(" 次，用了 ").append((usedMs + 30_000) / 60_000).append(" 分钟");
     for (Item i : items.values()) b.append("；").append(i.act.kind.equals(Act.STOP) ? "停 " + i.act.pkg() + "/" + i.act.brief() : i.act.title()).append("（").append(i.effect()).append("）");
     if (items.isEmpty()) b.append("；什么都没改");
+    if (!boots.isEmpty()) b.append("；每次：").append(String.join(" → ", boots));
     if (recheck) b.append("；App 更新过，还没重新验");
     if (!result.isEmpty()) b.append("；结果：").append(result);
     else if (run == Run.RUNNING) b.append("；还在试");

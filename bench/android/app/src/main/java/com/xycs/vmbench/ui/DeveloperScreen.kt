@@ -168,8 +168,13 @@ private fun MakerSection(changed: () -> Unit) {
         changed()
       })
     ToggleRow(MemAuto.TITLE, "实验，默认关，还没在手机上验证过。只管导入的厂商系统，而且内存选的是「自动」：开机时手机空得多，就多给一点，最多 6 GB；空得不多还是和以前一样。给得多，手机剩得就少，切到后台更容易被系统关掉。自己定了内存的不受影响。下次开机生效",
-      p.getBoolean(MemAuto.PREF, false), divider = false, onChange = { on ->
+      p.getBoolean(MemAuto.PREF, false), { on ->
         p.edit().putBoolean(MemAuto.PREF, on).apply()
+        changed()
+      })
+    ToggleRow(VmEngine.NO_STOPS_TITLE, "默认关，平常别开，只给测试「自己试」用。App 里写死了三个一起来就崩的组件，开机前就不启动；打开后这三个照常启动，看 App 能不能自己把它们找出来。下次开机生效",
+      p.getBoolean(VmEngine.NO_STOPS_PREF, false), divider = false, onChange = { on ->
+        p.edit().putBoolean(VmEngine.NO_STOPS_PREF, on).apply()
         changed()
       })
   }

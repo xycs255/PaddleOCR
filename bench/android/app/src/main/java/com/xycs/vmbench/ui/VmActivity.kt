@@ -120,7 +120,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
       boot != null -> store.find(boot)?.let { c ->
         AppState.reset(Route.Detail(c.id))
         AppState.autoEnterOnce = null
-        engine.start(c)
+        startOnOpen(c)
       }
       store.list().isEmpty() && !engine.running() && !Setup.pending && !engine.downloading && engine.gsi.entry == null -> AppState.reset(Route.Welcome)
       engine.running() && engine.current != null -> AppState.reset(Route.Detail(engine.current.id))
@@ -131,7 +131,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
         } else if (engine.cannotStart(c) == null && !engine.needsRelaunch(c)) {
           AppState.reset(Route.Detail(c.id))
           AppState.autoEnterOnce = null
-          engine.start(c)
+          startOnOpen(c)
         }
       }
     }
@@ -190,9 +190,10 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
 
   /** 虚拟机开着（且设置里没关）就保持亮屏；GPU 探路在跑时也保持（G0B 要一两分钟，中途灭屏会让后面的全屏出图环路拿不到 Surface）；
    *  磁盘加密测速、性能探针也是（灭屏以后手机会降速，前后几轮就没得比了）。
+   *  厂商系统自己试的时候也是：灭屏就算切走了，它会停在两次开机中间等着。
    *  窗口重建（改字体大小、语言等）后新窗口没有这个标志，所以 onCreate / onResume 也要调 */
   internal fun applyKeepOn() {
-    val keep = ((engine.running() || engine.retrying()) && engine.store.prefs().getBoolean("keepOn", true)) || engine.gpuBusy || engine.diskCheckBusy || engine.kperf.busy || engine.gap.busy || com.xycs.vmbench.labapp.engine.LabFg.keepScreenOn
+    val keep = ((engine.running() || engine.retrying()) && engine.store.prefs().getBoolean("keepOn", true)) || engine.active().let { it != null && engine.trialOn(it) } || engine.gpuBusy || engine.diskCheckBusy || engine.kperf.busy || engine.gap.busy || com.xycs.vmbench.labapp.engine.LabFg.keepScreenOn
     if (keep) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
   }
@@ -248,6 +249,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     // 开机中页的「开好后自动进入画面」只管这一次；没碰过就用这台自己的设置
     val enter = AppState.autoEnterOnce ?: c.autoEnter
     AppState.autoEnterOnce = null
+    if (engine.trialOver(c)) return  // 自己试完的：先看结果，不直接进画面
     if (enter && (top == Route.Detail(c.id) || top == Route.Preparing)) AppState.reset(Route.Detail(c.id), Route.Screen(c.id))
   }
 

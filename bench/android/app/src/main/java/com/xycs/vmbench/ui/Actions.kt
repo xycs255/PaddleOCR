@@ -18,6 +18,7 @@ import java.util.Locale
 /** 开机：检查能不能开、要不要重开 App（换了分辨率 / 渲染方式），然后进详情页看开机过程 */
 fun startVm(c: VmConfig, openDetail: Boolean = true) {
   otherRunning(c)?.let {
+    if (engine.trialAsk(c)) return closeForTrial(it, c)
     switchVmConfirm(it, c) { if (openDetail && AppState.top != Route.Detail(c.id)) AppState.go(Route.Detail(c.id)) }
     return
   }
@@ -35,12 +36,13 @@ fun startVm(c: VmConfig, openDetail: Boolean = true) {
     return
   }
   AppState.autoEnterOnce = null  // 「开好后自动进入画面」只管这一次开机，上次没用掉的不带过来
-  engine.start(c)
   if (openDetail && AppState.top != Route.Detail(c.id)) AppState.go(Route.Detail(c.id))
+  if (engine.trialAsk(c)) askTrial(c) else engine.start(c)  // 刚导入的厂商系统：第一次开先问要不要自己试
 }
 
 /** 关机（先确认）。正在关 = 强制停止；还没开完 = 停止开机 */
 fun stopVm(c: VmConfig) {
+  if (engine.trialOn(c)) return stopTrial()
   if (engine.shuttingDown) {
     AppState.confirm("强制停止？", "相当于拔电源，没保存的内容会丢，已经存好的一般不会坏。", "强制停止", danger = true) { engine.forceStop() }
     return

@@ -25,6 +25,7 @@ fun RouteHost(r: Route) {
     is Route.Privacy -> withVm(r.id) { PrivacyScreen(it) }
     is Route.Ksu -> withVm(r.id) { RootScreen(it) }
     is Route.Snapshots -> withVm(r.id) { SnapshotsScreen(it) }
+    is Route.Adapt -> withVm(r.id) { AdaptScreen(it) }
     is Route.Transfer -> withVm(r.id) { TransferScreen(it) }
     is Route.GuestFiles -> withVm(r.id) { GuestFilesScreen(it) }
     is Route.SelfCheck -> withVm(r.id) { SelfCheckScreen(it) }

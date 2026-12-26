@@ -319,7 +319,10 @@ public final class RomSlot {
     return plan(lean, few, Collections.emptySet());
   }
 
-  /** skip = 用户关掉的 {@link RomFix#id}，只对 {@link RomFix#canTurnOff} 的有用 */
+  /** 放进 skip 里：不带 {@link #COMPONENTS_OFF}。只给开发者选项用，看「自己试」能不能自己找回来 */
+  public static final String NO_STOPS = "component:*";
+
+  /** skip = 用户关掉的 {@link RomFix#id}，只对 {@link RomFix#canTurnOff} 的有用；另外只认 {@link #NO_STOPS} */
   public String plan(boolean lean, boolean few, java.util.Set<String> skip) {
     StringBuilder b = new StringBuilder("vmrom 1\n");
     List<String> my = new ArrayList<>();
@@ -343,7 +346,7 @@ public final class RomSlot {
     if (lean) for (String p : LEAN_PROPS) b.append("prop ").append(p).append('\n');
     for (RomFix x : found()) if (!skip.contains(x.id())) b.append("prop ").append(x.key).append('=').append(x.value).append('\n');
     b.append("file /mnt/vendor/my_company/etc/extension/com.vm.oplus-feature.xml ").append(features()).append('\n');
-    b.append("file /mnt/vendor/my_company/etc/sysconfig/com.vm.components.xml ").append(components()).append('\n');
+    if (!skip.contains(NO_STOPS)) b.append("file /mnt/vendor/my_company/etc/sysconfig/com.vm.components.xml ").append(components()).append('\n');
     if (lean) b.append("file /mnt/vendor/my_company/etc/config/com.vm.apps.xml ").append(apps()).append('\n');
     // 默认壁纸是 60 帧的 10 位视频，这里只能用处理器解，进桌面就占几个核。厂商自己的规矩：有这个目录就用静态图（还是它自己的那张）
     b.append("file /mnt/vendor/my_company/decouping_wallpaper/default/vm 1\n");
@@ -364,10 +367,10 @@ public final class RomSlot {
 
   /**
    * 再带上自己试出来的改动（{@link RomAdapt}）：off = 不启动的组件「包名 类名」，props = 「名字=值」，接在最后，盖得过前面写的。
-   * 两个都空就和上面的一字不差。名字不对的跳过；放不下（rom.h 的 ROM_LINES、ROM_BYTES）就都不带，不能让清单整份作废。
+   * 两个都空就和上面的一字不差。skip 同上。名字不对的跳过；放不下（rom.h 的 ROM_LINES、ROM_BYTES）就都不带，不能让清单整份作废。
    */
-  public String plan(boolean lean, boolean few, List<String> off, List<String> props) {
-    String base = plan(lean, few);
+  public String plan(boolean lean, boolean few, java.util.Set<String> skip, List<String> off, List<String> props) {
+    String base = plan(lean, few, skip);
     StringBuilder b = new StringBuilder(base.substring(0, base.length() - "end\n".length())), c = new StringBuilder();
     for (String p : props) if (p.matches("[A-Za-z0-9_.-]{1,80}=[ -~]{0,90}")) b.append("prop ").append(p).append('\n');
     for (String o : off)

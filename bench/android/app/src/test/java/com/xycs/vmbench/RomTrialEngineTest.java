@@ -181,7 +181,7 @@ public class RomTrialEngineTest {
     assertTrue("留着给用户用", e.booted() && e.running());
     assertEquals(2, boots().length);
     String d = e.digestNow(c);
-    assertTrue(d, d.contains("==自己试==\n自己试：算数 2 次，一共开了 2 次，用了 ") && d.contains("停 com.oplus.demo/DemoService（暂时有效，只看到一次）；结果：能用了"));
+    assertTrue(d, d.contains("==自己试==\n自己试：算数 2 次，一共开了 2 次，用了 ") && d.contains("停 com.oplus.demo/DemoService（暂时有效，只看到一次）；每次：停在「安卓 init 启动」 → 到了桌面，原来那处崩溃没再出现；结果：能用了"));
     e.shutdown();
     off();
     assertEquals("好好关的，不算出错", VmEngine.IDLE, e.level);

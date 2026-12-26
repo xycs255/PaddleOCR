@@ -20,8 +20,10 @@ import androidx.compose.ui.unit.dp
 private data class FailedCause(val icon: ImageVector, val title: String, val body: String)
 
 /** 要读文件、问系统才知道的，后台一次读好 */
+/** tried = 这次没成是自己试的最后结果；不是是 null */
 private data class FailFacts(
-  val hist: List<FailInfo>, val stage: Int?, val reason: String?, val way: String?, val change: Boolean, val first: String?, val causes: List<FailedCause>, val snaps: Int,
+  val hist: List<FailInfo>, val stage: Int?, val reason: String?, val tried: VmEngine.TrialView?, val way: String?, val change: Boolean, val first: String?,
+  val causes: List<FailedCause>, val snaps: Int,
 )
 
 /** 状态字：开完机以后才停的叫「意外停止」，没开完的叫「没开起来」 */
@@ -30,6 +32,8 @@ internal fun failWord(stage: Int?): String = if (stage != null && stage >= VmEng
 /** 大字的第二行：把引擎说的原因缩成几个字；认不出来的不猜 */
 internal fun failSay(reason: String?): String = when {
   reason == null -> "还不知道为什么"
+  "能自己改的都试过了" in reason -> "App 能改的都试过了"
+  "没有看到 App 能自己改的" in reason -> "App 自己改不了"
   "被手机系统关掉" in reason -> "被你的手机关掉了"
   "反复退出" in reason -> "系统服务反复退出"
   "反复崩溃" in reason -> "系统服务反复崩溃"
@@ -70,7 +74,7 @@ private fun loadFail(c: VmConfig): FailFacts {
     causes += FailedCause(Ic.ShieldCheck, "还没停用子进程限制", "快速模式要先在手机的「开发者选项」里停用它，不然进程一多就会被关掉。")
   return FailFacts(
     // 只有下次真的和刚才那次不一样才说「换个方式」：上次停掉后定了换一样，或者直通刚刚没成
-    hist, stage, reason, way, way != null && (m?.state == BootDoctor.Memory.NEXT || gpu != null), m?.log, causes, SnapshotStore.list(c).size,
+    hist, stage, reason, e.trialView(c)?.takeIf { it.state == com.xycs.vmbench.rom.RomAdapt.Run.FAILED && it.result == reason }, way, way != null && (m?.state == BootDoctor.Memory.NEXT || gpu != null), m?.log, causes, SnapshotStore.list(c).size,
   )
 }
 
@@ -83,6 +87,7 @@ fun DetailFailed(c: VmConfig, fact: State<VmFact>) {
     if (f != null) {
       item("why") { FailedWhy(f) }
       item("start") { FailedStart(c, f, fact) }
+      if (f.tried != null) item("tried") { TrialReport(f.tried) }
       item("rows") { FailedRows(c, f, fact) }
       if (f.causes.isNotEmpty()) item("cause") {
         SectionTitle("可能的原因")
@@ -125,7 +130,7 @@ private fun FailedWhy(f: FailFacts) {
       if (!done) SegmentBar(6, step, step, failedAt = step, modifier = Modifier.padding(top = 12.dp), desc = "停在第 ${step + 1} 步，共 6 步")
       Txt(if (done) "开好以后才停的，那一次的日志存下来了" else "停在第 ${step + 1} 步，共 6 步：${BOOT_STEPS[step]}", Ty.Body, modifier = Modifier.padding(top = 10.dp))
     }
-    if (f.reason != null) Txt(f.reason, Ty.Body, p.grey)
+    if (f.reason != null && f.tried == null) Txt(f.reason, Ty.Body, p.grey)
     if (f.change) Txt(if (f.way == "安全模式") "这次用安全模式再开，会慢一些，你的设置不会变。" else "这次换个方式再开：${f.way}。你的设置不会变。", Ty.Body, p.grey)
     else if (f.way != null) Txt("再开还是先${if (f.way.startsWith("不")) "" else "用"}${f.way}，你的设置没改。", Ty.Body, p.grey)
   }
@@ -159,6 +164,7 @@ private fun FailedRows(c: VmConfig, f: FailFacts, fact: State<VmFact>) {
   AppState.tick
   val rooted = c.hasRoot()
   ListGroup(Modifier.padding(top = 12.dp)) {
+    if (f.tried != null) ListRow("App 自己改的地方", value = if (f.tried.rows.any { it.on }) adaptValue(f.tried) else "看试的经过", icon = Ic.Flask, chevron = true, onClick = { AppState.go(Route.Adapt(c.id)) })
     if (rooted) ListRow(
       "停用模块再开", "模块以后也停着，要用再逐个打开", icon = Ic.Puzzle, chevron = true, minHeight = 76.dp, enabled = fact.value.why == null,
       onClick = { safeBootVm(c) },

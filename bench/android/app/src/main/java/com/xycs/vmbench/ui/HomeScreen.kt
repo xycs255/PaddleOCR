@@ -67,6 +67,7 @@ data class HomePerm(val label: String, val value: String, val inUse: Boolean)
 data class HomeMain(
   val id: String, val name: String, val run: SayRun, val failed: Boolean, val failWord: String, val step: Int, val system: String, val why: String?,
   val loc: HomePerm, val cam: HomePerm, val sen: HomePerm, val locked: Boolean, val still: String, val ratio: Float,
+  val trying: Boolean = false,
 )
 
 data class HomeOther(
@@ -84,8 +85,10 @@ internal fun homeModel(vms: List<VmConfig>, facts: HomeFacts, r: Reading): HomeM
   val run = e.active()?.let { a -> vms.firstOrNull { it.id == a.id } }
   val c = run ?: vms.maxByOrNull { it.lastRun } ?: return HomeModel(null, null, emptyList())
   val on = e.isRunning(c)
+  val trying = e.trialOn(c)  // 中间会自己重启，先不让进画面
   val state = when {
     run == null -> SayRun.Off
+    trying -> SayRun.Booting
     on && e.shuttingDown -> SayRun.Stopping
     on && e.booted() -> SayRun.On
     else -> SayRun.Booting
@@ -115,7 +118,7 @@ internal fun homeModel(vms: List<VmConfig>, facts: HomeFacts, r: Reading): HomeM
       if (!camOk) "关闭" else if (c.camera == CamHub.REAL) "真实" else if (c.camera == CamHub.PICTURE) "图片代替" else "关闭", now.camera,
     ),
     HomePerm("传感器", if (sen) "真实" else "关闭", now.sensors),
-    c.noCapture, stillKey(c), e.screenSize(c).let { it[1].toFloat() / it[0] },
+    c.noCapture, stillKey(c), e.screenSize(c).let { it[1].toFloat() / it[0] }, trying,
   )
   val others = vms.filter { it.id != c.id }.sortedByDescending { it.lastRun }.map { o ->
     val of = facts.vms[o.id]
@@ -234,7 +237,7 @@ private fun HomeTitle(m: HomeMain, onOpen: () -> Unit) {
     when {
       m.failed -> StatusPill(PillKind2.Failed, m.failWord)
       m.run == SayRun.On -> StatusPill(PillKind2.Running, "运行中")
-      m.run == SayRun.Booting -> StatusPill(PillKind2.Booting, "开机中")
+      m.run == SayRun.Booting -> StatusPill(PillKind2.Booting, if (m.trying) "正在自己试" else "开机中")
       m.run == SayRun.Stopping -> StatusPill(PillKind2.ShuttingDown, "正在关机")
       else -> StatusPill(PillKind2.Stopped, "已关机")
     }
@@ -282,7 +285,7 @@ private fun HomeActions(m: HomeMain, onDetail: () -> Unit) {
       }
       if (m.run != SayRun.Off) CircleIconButton(Ic.Power, when (m.run) {
         SayRun.Stopping -> "强制停止"
-        SayRun.Booting -> "停止开机"
+        SayRun.Booting -> if (m.trying) "停下" else "停止开机"
         else -> "关机"
       }, stop, 56.dp, p.tonal, p.red)
     }

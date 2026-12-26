@@ -174,7 +174,9 @@ public class VmService extends Service {
     VmConfig c = e.active();
     String name = c != null ? c.name : "虚拟手机";
     boolean vm = e.running() || e.busy, booted = e.booted(), closing = e.running() && e.shuttingDown;
-    String title = vm ? "「" + name + "」" + (closing ? "正在关机" : booted ? "运行中" : "开机中")
+    String[] t = vm && !closing ? e.trialLine(c) : null;  // 自己试：中间会重启，先不让进画面
+    if (t != null) booted = false;
+    String title = t != null ? "「" + name + "」" + (e.running() ? "正在自己试" : "自己试：等着开下一次") : vm ? "「" + name + "」" + (closing ? "正在关机" : booted ? "运行中" : "开机中")
         : e.downloading ? (e.canPause() ? "正在下载系统" : "正在" + e.dlWhat + "系统镜像") + pct(e.dlDone, e.dlTotal)
         : e.gsi.active ? "正在" + e.gsi.what + "「" + e.gsi.name() + "」" + pct(e.gsi.done, e.gsi.total)
         : e.importingSys ? "正在导入系统" + pct(e.sysDone, e.sysAll)
@@ -185,15 +187,16 @@ public class VmService extends Service {
     Notification.Builder b = builder(x, CH_RUN)
         .setSmallIcon(R.drawable.ic_stat_vm)
         .setContentTitle(title)
-        .setContentText(vm ? (booted && !closing ? "点这里进入画面" : "点这里回到虚拟手机")
+        .setContentText(t != null ? t[0] : vm ? (booted && !closing ? "点这里进入画面" : "点这里回到虚拟手机")
             : e.downloading && e.dlNote != null ? e.dlNote : e.gsi.active && e.gsi.note != null ? e.gsi.note : e.downloading ? "做完会自动消失，点这里看进度" : "做完会自动消失，点这里回到 App")
         .setContentIntent(open(x, booted && !closing))
         .setOnlyAlertOnce(true)
         .setOngoing(true);
+    if (t != null) b.setStyle(new Notification.BigTextStyle().bigText(t[0] + "\n" + (t[1].isEmpty() ? "" : "上次：" + t[1] + "\n") + "这次：" + t[2]));
     if (booted && !closing) b.addAction(action(x, android.R.drawable.ic_menu_view, "进入画面", open(x, true)));
     if (e.stoppable()) {
       Intent stop = new Intent(x, VmService.class).setAction(ACTION_STOP);
-      b.addAction(action(x, android.R.drawable.ic_lock_power_off, "关机",
+      b.addAction(action(x, android.R.drawable.ic_lock_power_off, t != null ? "停下" : "关机",
           PendingIntent.getService(x, 2, stop, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT)));
     }
     return b.build();

@@ -110,8 +110,9 @@ private fun drive(ready: Boolean, busy: Boolean) {
   if (!Setup.started && e.active()?.id == c.id) Setup.started = true
   if (!Setup.started && e.job == null && !e.running() && !e.busy && !waitingToStart(c)) {
     Setup.started = true
+    val ask = engine.trialAsk(c)
     startVm(c, openDetail = false)
-    if (!Setup.welcome) AppState.reset(Route.Detail(c.id))
+    if (!Setup.welcome || ask) AppState.reset(Route.Detail(c.id))  // 要先问的不能停在「正在第一次开机」
   }
 }
 

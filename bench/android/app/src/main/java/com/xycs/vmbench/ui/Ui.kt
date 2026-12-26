@@ -34,6 +34,8 @@ sealed interface Route {
   data class Privacy(val id: String) : Route
   data class Ksu(val id: String) : Route
   data class Snapshots(val id: String) : Route
+  /** 厂商系统：App 自己改的地方，每处一个开关 */
+  data class Adapt(val id: String) : Route
   data class Transfer(val id: String) : Route
   /** 从虚拟机取回文件：看虚拟机里的目录、多选 */
   data class GuestFiles(val id: String) : Route

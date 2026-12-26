@@ -468,15 +468,85 @@ public class RomTrialTest {
     for (int i = 0; i < 64; i++) x.append('a');
     RomSlot s = RomSlot.parse(x + "\nend");
     List<String> none = Collections.emptyList();
-    assertEquals("没有改动就一字不差", s.plan(true, false), s.plan(true, false, none, none));
-    String p = s.plan(true, false, Arrays.asList(A, B, "坏 的", "a b\"/><x"), Arrays.asList("media.settings.xml=", "a b=c", "x=\n1"));
+    assertEquals("没有改动就一字不差", s.plan(true, false), s.plan(true, false, Collections.emptySet(), none, none));
+    String p = s.plan(true, false, Collections.emptySet(), Arrays.asList(A, B, "坏 的", "a b\"/><x"), Arrays.asList("media.settings.xml=", "a b=c", "x=\n1"));
     String base = s.plan(true, false);
     assertEquals(base.substring(0, base.length() - 4) + "prop media.settings.xml=\n"
         + "file /mnt/vendor/my_company/etc/sysconfig/com.vm.adapt.xml <config><component-override package=\"com.oplus.gesture\"><component class=\"com.oplus.gesture.Svc\" enabled=\"false\"/></component-override>"
         + "<component-override package=\"com.oplus.battery\"><component class=\"com.oplus.battery.Svc\" enabled=\"false\"/></component-override></config>\nend\n", p);
     List<String> many = new ArrayList<>();
     for (int i = 0; i < 2000; i++) many.add("com.oplus.x" + i + " com.oplus.x" + i + ".Service");
-    assertEquals("放不下就都不带，不能让清单作废", base, s.plan(true, false, many, none));
+    assertEquals("放不下就都不带，不能让清单作废", base, s.plan(true, false, Collections.emptySet(), many, none));
     assertEquals(64, RomAdapt.key(s.text()).length());
+  }
+
+  /** 开发者选项：不带写死的停用名单。只少那一行，试的时候才看得出那几个「还没停」 */
+  @Test public void withoutTheBuiltInStops() {
+    StringBuilder sha = new StringBuilder();
+    for (int i = 0; i < 64; i++) sha.append('a');
+    RomSlot s = RomSlot.parse("vmrom-facts 1\npart system 1 " + sha + "\nend");
+    String all = s.plan(true, false), less = s.plan(true, false, Collections.singleton(RomSlot.NO_STOPS));
+    StringBuilder cut = new StringBuilder();
+    for (String l : all.split("\n")) if (!l.contains("com.vm.components.xml")) cut.append(l).append('\n');
+    assertEquals(cut.toString(), less);
+    String gesture = "com.oplus.gesture com.oplus.gesture.server.ScreenOffGestureService";
+    k.plan = all;
+    begin();
+    t.boot();
+    assertEquals("已经写死了，不再提", Do.END, t.judge(boot(5, false, gesture)).go);
+    a = RomAdapt.of(null, "rom1", 163);
+    k.plan = less;
+    begin();
+    t.boot();
+    assertEquals(Do.AGAIN, t.judge(boot(5, false, gesture)).go);
+    assertEquals(Arrays.asList(gesture), stops(t.boot()));
+  }
+
+  /** 给人看的几句：第几次、上次怎样、这次改什么；接着看的那几分钟还是同一次 */
+  @Test public void whatThePageSays() {
+    begin();
+    t.boot();
+    assertEquals("第 1 次，最多 3 次 · 已用 0 分钟", t.progress());
+    assertEquals("", t.last());
+    assertEquals("先原样开一次，看它自己怎么样", t.doing());
+    t.judge(boot(5, false, A));
+    t.boot();
+    t.spent(4 * 60_000);
+    assertEquals("第 2 次，最多 3 次 · 已用 4 分钟", t.progress());
+    assertEquals("停在「第 5 步」", t.last());
+    assertEquals("先不启动「Svc」（com.oplus.gesture）", t.doing());
+    assertEquals("上次：停在「第 5 步」 → 这次先不启动「Svc」（com.oplus.gesture）", t.about());
+    t.redo("系统自己要重启");
+    t.boot();
+    assertEquals("不算数的不加一", "第 2 次，最多 3 次 · 已用 4 分钟", t.progress());
+    assertEquals(Do.WATCH, t.judge(boot(9, true)).go);
+    assertEquals("还是这一次", "第 2 次，最多 3 次 · 已用 4 分钟", t.progress());
+    assertEquals("", t.last());
+    assertEquals("到桌面了，再看几分钟", t.doing());
+    t.settle(boot(9, true));
+    a = RomAdapt.of(a.text(), "rom1", 163);
+    assertEquals("自己试（App 163）：PKX110\n算数 2 次，一共开机 3 次，用了 4 分钟\n第 1 次开机：停在「第 5 步」\n第 2 次开机：不算，系统自己要重启\n第 3 次开机：到了桌面，原来那处崩溃没再出现\n"
+        + "不启动「Svc」（com.oplus.gesture）：暂时有效，只看到一次\n结果：能用了，到桌面以后看了 5 分钟没有大问题", a.report("PKX110"));
+  }
+
+  /** 没成的短报告不到一屏：每样都写满也不会没完没了 */
+  @Test public void theReportStaysShort() {
+    begin();
+    for (int i = 0; i < 40; i++) a.put(Act.stop("com.oplus.p" + i, "com.oplus.p" + i + ".Svc"), State.HINT, "坏了");
+    for (int i = 0; i < RomTrial.STARTS && t.over() == null; i++) {
+      t.boot();
+      t.redo("系统自己要重启");
+    }
+    String r = a.report("PKX110");
+    assertTrue(r, r.split("\n").length <= 2 + RomTrial.STARTS + 10 + 1 && r.contains("…一共 40 处"));
+  }
+
+  /** 开机前就定好的那种，用户关掉的要记住；别的样子的编号不认 */
+  @Test public void theBuiltInOnesCanBeTurnedOff() {
+    a.fix("prop:x.y", false);
+    RomAdapt b = RomAdapt.of(a.text().replace("prop:x.y", "prop:x.y\", \"component:*"), "rom1", 163);
+    assertEquals(Collections.singleton("prop:x.y"), b.skipped());
+    b.fix("prop:x.y", true);
+    assertTrue(RomAdapt.of(b.text(), "rom1", 163).skipped().isEmpty());
   }
 }

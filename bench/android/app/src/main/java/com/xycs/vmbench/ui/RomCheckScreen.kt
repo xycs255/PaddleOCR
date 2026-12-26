@@ -249,7 +249,7 @@ private fun ImportPart(r: RomReport) {
       AppIcon(Ic.Check, null, p.green, Dim.IconRow)
     }
     Txt(
-      "已经放进系统库。用它单独建一台来试，默认不上网、不装 Root，内存最好给 4 GB 以上。等 10 分钟还到不了桌面就关机，在它的日志页把日志存成文件发给开发者。",
+      "已经放进系统库。用它单独建一台来试，默认不上网、不装 Root，内存最好给 4 GB 以上。第一次开机前会问你一次，要不要让 App 自己开机试几次，大约 15 分钟。",
       Ty.Body, p.grey, Modifier.padding(top = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
     )
     PillButton("用它新建虚拟手机", { newVmWith(done) }, gap)
@@ -280,13 +280,7 @@ private fun FixRows(r: RomReport, open: SnapshotStateMap<String, Boolean>) {
   val on = open["fixes"] == true
   Column {
     SectionLabel("开机时会改的地方")
-    ListGroup {
-      ListRow(
-        "一共 ${l.size} 处", "做了什么、为什么", divider = on, onClick = { open["fixes"] = !on },
-        trailing = { AppIcon(if (on) Ic.Up else Ic.Down, if (on) "收起" else "展开", LocalPal.current.grey, 20.dp) },
-      )
-      if (on) l.forEachIndexed { i, x -> ListRow(x.what, x.from.label + "。" + x.why, divider = i < l.lastIndex) }
-    }
+    ListGroup { FixList(l, on) { open["fixes"] = !on } }
   }
 }
 

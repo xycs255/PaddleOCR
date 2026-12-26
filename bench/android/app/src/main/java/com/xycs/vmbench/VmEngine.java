@@ -8,6 +8,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.text.TextUtils;
 import com.xycs.vmbench.rom.RomAdapt;
+import com.xycs.vmbench.rom.RomFix;
 import com.xycs.vmbench.rom.RomSlot;
 import com.xycs.vmbench.rom.RomTrial;
 import java.io.BufferedReader;
@@ -2361,8 +2362,9 @@ public final class VmEngine {
         List<RomAdapt.Item> with = rom == null ? new ArrayList<>() : adaptBoot(c);
         if (with == null) return "（自己试：手机存不进去，没有开）";
         java.util.Set<String> typed = Identity.typedProps(Arrays.asList(bootExtra.split("\\s+")));
+        if (rom != null && noStops()) note("开发者选项「" + NO_STOPS_TITLE + "」开着");
         for (RomAdapt.Item i : with) note("这次开机" + i.act.title() + (i.state == RomAdapt.State.TRYING ? "（正在试）" : ""));
-        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(lean(), store.prefs().getBoolean(QUEUES_PREF, false), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed)),
+        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed)),
             identPrepare(c, id, rom != null, gfxSock != null, d));
         if (stopping) return "（准备开机时按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
@@ -3725,7 +3727,29 @@ public final class VmEngine {
     return t != null && c != null && trialVm == c && t.over() == null ? t : null;
   }
 
+  /** 进度变了：页面和通知一起换 */
+  private void trialSay() {
+    changed();
+    VmService.update(ctx);
+  }
+
   // 给界面的
+
+  /** 正在自己试（两次开机之间也算）。只看内存 */
+  public boolean trialOn(VmConfig c) {
+    return trialing(c) != null;
+  }
+
+  /** 这一轮自己试刚完，这台还没重新开过机。只看内存 */
+  public boolean trialOver(VmConfig c) {
+    return trial != null && c != null && trialVm == c && trialing(c) == null;
+  }
+
+  /** 正在自己试时的 {进度, 上次怎么样, 这次改什么}；没在试是 null。只看内存，通知用 */
+  String[] trialLine(VmConfig c) {
+    RomTrial t = trialing(c);
+    return t == null ? null : new String[] {t.progress(), t.last(), t.doing()};
+  }
 
   /** 这台不能自己试的原因；null = 可以。要读文件 */
   public String trialCannot(VmConfig c) {
@@ -3747,6 +3771,15 @@ public final class VmEngine {
     RomAdapt a = adaptOf(c);
     if (a == null || trialing(c) != null) return;
     a.asked = true;
+    adaptSave(c, a);
+    changed();
+  }
+
+  /** 结果看过了，不再摆在这台的页面上 */
+  public void trialRead(VmConfig c) {
+    RomAdapt a = adaptOf(c);
+    if (a == null) return;
+    a.told = true;
     adaptSave(c, a);
     changed();
   }
@@ -3786,6 +3819,11 @@ public final class VmEngine {
       byUser = i.byUser;
       state = i.state;
     }
+
+    @Override
+    public String toString() {
+      return id + "\n" + title + "\n" + why + "\n" + effect + "\n" + on + "\n" + state;
+    }
   }
 
   /** 自己试的情况，给界面。不会变，每次刷新重新取 */
@@ -3793,14 +3831,23 @@ public final class VmEngine {
     /** NONE 没试过；RUNNING 正在试；GOOD 能用；USABLE 能用但还有问题；FAILED 没成；PAUSED 停下了，没试完 */
     public final RomAdapt.Run state;
     /** 正在试时：第几次、用了多久；上次怎么样、这次改了什么。别的时候是空串 */
-    public final String progress, about;
+    public final String progress, about, last, doing;
     /** 结束以后的一句话；没有是空串 */
     public final String result;
+    /** 能复制的短报告；没试过是空串 */
+    public final String report;
+    /** 用户看过这一轮的结果了；问过要不要自己试了 */
+    public final boolean told, asked;
     public final int tries, starts;
     public final List<AdaptRow> rows = new ArrayList<>();
 
-    TrialView(RomAdapt a, RomTrial t) {
+    TrialView(RomAdapt a, RomTrial t, String system) {
       state = a.run;
+      last = t == null ? "" : t.last();
+      doing = t == null ? "" : t.doing();
+      report = a.report(system);
+      told = a.told;
+      asked = a.asked;
       progress = t == null ? "" : t.progress();
       about = t == null ? "" : t.about();
       result = a.result;
@@ -3808,18 +3855,55 @@ public final class VmEngine {
       starts = a.starts;
       for (RomAdapt.Item i : a.all()) rows.add(new AdaptRow(i));
     }
+
+    /** 一样就不重画 */
+    @Override
+    public boolean equals(Object o) {
+      return o instanceof TrialView && o.toString().equals(toString());
+    }
+
+    @Override
+    public int hashCode() {
+      return toString().hashCode();
+    }
+
+    @Override
+    public String toString() {
+      return state + "\n" + progress + "\n" + last + "\n" + doing + "\n" + report + "\n" + told + asked + "\n" + rows;
+    }
   }
 
   /** 不是厂商系统是 null。要读文件（读过一次就在内存里） */
   public TrialView trialView(VmConfig c) {
     RomAdapt a = adaptOf(c);
-    return a == null ? null : new TrialView(a, trialing(c));
+    RomSlot rom = a == null ? null : romOf(c);
+    return rom == null ? null : new TrialView(a, trialing(c), rom.title());
   }
 
-  /** 拨一条改动的开关（id = {@link AdaptRow#id}），下次开机生效；用户关掉的，App 不会再自己打开。返回做不了的原因 */
+  /** 开机前就定好的每一处改动，不含试出来的；不是厂商系统是空的。要读文件 */
+  public List<RomFix> romFixes(VmConfig c) {
+    RomSlot rom = romOf(c);
+    if (rom == null) return new ArrayList<>();
+    List<RomFix> l = new ArrayList<>(rom.fixes(lean(), store.prefs().getBoolean(QUEUES_PREF, false)));
+    if (noStops()) l.removeIf(x -> x.kind == RomFix.Kind.COMPONENT);
+    return l;
+  }
+
+  /** 上面那些里用户关掉的，放的是 {@link RomFix#id} */
+  public java.util.Set<String> romFixesOff(VmConfig c) {
+    RomAdapt a = adaptOf(c);
+    return a == null ? new java.util.HashSet<>() : a.skipped();
+  }
+
+  /**
+   * 拨一条改动的开关，下次开机生效。id = {@link AdaptRow#id}，用户关掉的，App 不会再自己打开；
+   * 也认 {@link RomFix#id}（只有能单独关的）。返回做不了的原因
+   */
   public String adaptSwitch(VmConfig c, String id, boolean on) {
     RomAdapt a = adaptOf(c);
-    if (a == null || !a.set(id, on)) return "没有这一条了";
+    boolean fix = a != null && romFixes(c).stream().anyMatch(x -> x.canTurnOff() && x.id().equals(id));
+    if (fix) a.fix(id, on);
+    else if (a == null || !a.set(id, on)) return "没有这一条了";
     if (!adaptSave(c, a)) return "手机存不进去，这次开着 App 时算数，重开 App 就没了";
     changed();
     return null;
@@ -3830,7 +3914,7 @@ public final class VmEngine {
   private RomTrial.Known known(VmConfig c) {
     RomTrial.Known k = new RomTrial.Known();
     RomSlot rom = romOf(c);
-    if (rom != null) k.plan = rom.plan(lean(), store.prefs().getBoolean(QUEUES_PREF, false));
+    if (rom != null) k.plan = rom.plan(lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c));
     k.typed.addAll(Identity.typedProps(Arrays.asList(extraArgs().split("\\s+"))));
     return k;
   }
@@ -3850,6 +3934,20 @@ public final class VmEngine {
     } catch (Exception e) {
       note("自己试：没问到桌面和输入法是哪个，按名字认（" + e.getMessage() + "）");
     }
+  }
+
+  /** 开发者选项：不带写死的停用名单，看自己试能不能把它们找回来。默认关 */
+  static final String NO_STOPS_PREF = "romNoStops", NO_STOPS_TITLE = "厂商系统：不带写死的停用名单";
+
+  private boolean noStops() {
+    return store.prefs().getBoolean(NO_STOPS_PREF, false);
+  }
+
+  /** 这台的清单里不写哪些：用户关掉的，加上开发者选项 */
+  private java.util.Set<String> romSkip(VmConfig c) {
+    java.util.Set<String> s = romFixesOff(c);
+    if (noStops()) s.add(RomSlot.NO_STOPS);
+    return s;
   }
 
   private RomTrial.Phone trialPhone(VmConfig c) {
@@ -3887,6 +3985,7 @@ public final class VmEngine {
       return null;
     }
     note(RomTrial.TAG + t.progress() + (t.about().isEmpty() ? "。先原样开一次" : "。" + t.about()));
+    trialSay();
     return l;
   }
 
@@ -3901,9 +4000,11 @@ public final class VmEngine {
     ui.postDelayed(() -> {
       RomTrial t = trialing(c);
       if (t == null || vm != p || guard != g || trialStep != null || stopping || shuttingDown) return;
+      String was = t.progress();
       synchronized (trialLock) {
         trialClock(t);
       }
+      if (!was.equals(t.progress())) trialSay();  // 又过了一分钟
       BootVerdict v = verdict;
       SelinuxMode.Watch w = sel;
       long now = SystemClock.elapsedRealtime();
@@ -3976,13 +4077,14 @@ public final class VmEngine {
       trialSeen = true;
       note(RomTrial.TAG + s.text);
       adaptSave(c, t.adapt);
-      changed();
+      trialSay();
       return;
     }
     if (s.go == RomTrial.Do.END && !down && stage >= DONE) {
       trialDone(c, s.text);
       memGive.booted();  // 试的时候没带的，这个不用重新开机
-      if (store.prefs().getBoolean("notifyBoot", true)) VmService.notifyBooted(ctx, c);
+      VmService.update(ctx);  // 常驻的通知变回「运行中」
+      VmService.notifyDone(ctx, "「" + c.name + "」自己试完了", s.text);
       ui.post(() -> {
         for (Listener l : listeners) l.onBooted(c);
       });
@@ -4037,6 +4139,7 @@ public final class VmEngine {
       adaptSave(c, t.adapt);
     } else {
       trialDone(c, s.text);
+      VmService.notifyDone(ctx, "「" + c.name + "」自己试完了", s.text);
       if (t.adapt.run == RomAdapt.Run.FAILED) {
         d.stalled(v, bootOn, at);
         recoverySave(c, d, BootDoctor.Memory.FAILED, s.text);
@@ -4067,6 +4170,7 @@ public final class VmEngine {
     if (s.go == RomTrial.Do.AGAIN) return false;
     if (s.go == RomTrial.Do.END) {
       trialDone(r.c, s.text);
+      VmService.notifyDone(ctx, "「" + r.c.name + "」没有试完", s.text);
       dropRetry(RomTrial.TAG + s.text, IDLE);
       return true;
     }

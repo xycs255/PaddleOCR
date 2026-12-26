@@ -167,7 +167,7 @@ public final class RomTrial {
   /** 这一条能不能做。存着的文件读回来也要过一遍 */
   static boolean allowed(Act a) {
     if (a.kind.equals(Act.PROP)) {
-      for (String[] r : ABORTS) if (r[2].equals(a.name) && r[3].equals(a.value)) return true;
+      for (String[] r : ABORTS) if (r[2].equals(a.name) && r[3].equals(a.value)) return RomProps.mayTouch(a.name);
       return false;
     }
     if (!a.kind.equals(Act.STOP) || a.name.length() > 300 || a.name.indexOf(' ') < 0) return false;
@@ -316,6 +316,8 @@ public final class RomTrial {
   private final List<Item> alone = new ArrayList<>();
   /** 上次怎么样，给人看 */
   private String last = "";
+  /** 这次开机已经算过一次了，在接着看 */
+  private boolean watching;
   private Step end;
   /** 这次开机以前，上一次里崩过的 */
   private Set<String> prior = new HashSet<>();
@@ -331,6 +333,8 @@ public final class RomTrial {
     a.seen.clear();
     a.run = Run.RUNNING;
     a.result = "";
+    a.told = false;
+    a.boots.clear();
     sync();
   }
 
@@ -343,6 +347,7 @@ public final class RomTrial {
   /** 这就要开一次了；先把 {@link #adapt} 存好再开。返回这次要带的 */
   public synchronized List<Item> boot() {
     starts++;
+    watching = false;
     fresh.clear();
     prior = new HashSet<>(adapt.seen);
     sync();
@@ -413,12 +418,15 @@ public final class RomTrial {
         }
       }
     }
-    last = (b.desk ? "到了桌面" : "停在「" + b.at + "」") + (worse ? "，变差了（" + why + "）" : "");
+    String gone = group.isEmpty() || worse ? "" : healed(group);
+    last = (b.desk ? "到了桌面" : "停在「" + b.at + "」") + (worse ? "，变差了（" + why + "）" : "") + gone;
+    adapt.boot(last);
     Step s = next(b, worse);
     if (s != null) return s;
     if (!base.desk) return finish(Run.FAILED, failed(base));
     if (worse) return finish(Run.USABLE, "能开到桌面。最后试的那一样没有好处，已经撤掉，关机再开一次就是撤掉以后的样子");
     if (b.died) return finish(Run.USABLE, "到过桌面，后来虚拟机自己停了");
+    watching = true;
     return new Step(Do.WATCH, "到桌面了，再看几分钟");
   }
 
@@ -483,15 +491,23 @@ public final class RomTrial {
     return l;
   }
 
+  /** 刚试的几样，症状还在不在 */
+  private static String healed(List<Item> group) {
+    int n = 0;
+    for (Item i : group) if (i.state == State.NO) n++;
+    return n == 0 ? "，原来那处崩溃没再出现" : n == group.size() ? "，原来那处崩溃还在" : "，原来的崩溃有的还在";
+  }
+
   private String failed(Boot b) {
     String m = b.machines();
-    return "没开到桌面，停在「" + b.at + "」。" + (m.isEmpty() ? "" : "这是虚拟机的缺口（" + m + "），不是你的包坏了。") + (adapt.all().isEmpty() ? "没有看到 App 能自己改的" : "能自己改的都试过了") + (b.evidence.isEmpty() ? "" : "。关键的一句：" + b.evidence);
+    return "没开到桌面，停在「" + b.at + "」。" + (m.isEmpty() ? "" : "这是虚拟机的缺口（" + m + "），不是你的包坏了，换设置没有用。") + (adapt.all().isEmpty() ? "没有看到 App 能自己改的" : "能自己改的都试过了") + (b.evidence.isEmpty() ? "" : "。关键的一句：" + b.evidence);
   }
 
   /** 这次开机不算数，原样再开：怪的是别的（SELinux 严格），或者系统自己要重启一次 */
   public synchronized Step redo(String why) {
     if (end != null) return end;
     last = why;
+    adapt.boot("不算，" + why);
     return again(why + "。这次不算，再开一次");
   }
 
@@ -499,6 +515,7 @@ public final class RomTrial {
   public synchronized Step broken() {
     if (end != null) return end;
     last = "被手机关掉了，不算";
+    adapt.boot("不算，被手机关掉了");
     if (++killed >= BROKEN) {
       adapt.broke = killed;
       return finish(Run.PAUSED, "连着 " + killed + " 次被手机关掉，停下了。关掉别的 App 腾出内存再接着试");
@@ -530,17 +547,29 @@ public final class RomTrial {
 
   /** 第几次。算数的 */
   public synchronized int round() {
-    return Math.min(MAX, tries + 1);
+    return Math.min(MAX, watching ? tries : tries + 1);
   }
 
   public synchronized String progress() {
     return "第 " + round() + " 次，最多 " + MAX + " 次 · 已用 " + used / 60_000 + " 分钟";
   }
 
-  /** 上次怎么样、这次改了什么；第一次是空串 */
-  public synchronized String about() {
+  /** 上次怎么样；第一次是空串。已经到桌面、在接着看时说的是这一次的 */
+  public synchronized String last() {
+    return watching ? "" : last;
+  }
+
+  /** 这次改什么 */
+  public synchronized String doing() {
+    if (watching) return "到桌面了，再看几分钟";
     List<String> l = new ArrayList<>();
     for (Item i : adapt.trying()) l.add(i.act.title());
-    return (last.isEmpty() ? "" : "上次：" + last) + (l.isEmpty() ? "" : (last.isEmpty() ? "" : " → ") + "这次先" + String.join("、", l));
+    return l.isEmpty() ? last.isEmpty() ? "先原样开一次，看它自己怎么样" : "和上次一样，再开一次" : "先" + String.join("、", l);
+  }
+
+  /** 上面两句连成一句，日志和通知用；第一次是空串 */
+  public synchronized String about() {
+    String a = last();
+    return watching ? doing() : a.isEmpty() ? "" : "上次：" + a + " → 这次" + doing();
   }
 }

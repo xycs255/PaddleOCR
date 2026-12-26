@@ -47,15 +47,17 @@ fun DetailScreen(c: VmConfig) {
     DetailMode.On, DetailMode.Off -> DetailPhone(c, fact)
     DetailMode.Booting -> DetailBooting(c, fact)
     DetailMode.Failed -> DetailFailed(c, fact)
+    DetailMode.Trying -> DetailTrying(c, fact)
   }
 }
 
-private enum class DetailMode { On, Off, Booting, Failed }
+private enum class DetailMode { On, Off, Booting, Failed, Trying }
 
 /** failed = 后台读出来的「上一次没开成」；引擎刚报的错不用等它 */
 private fun detailMode(c: VmConfig, failed: Boolean): DetailMode {
   val e = engine
   return when {
+    e.trialOn(c) -> DetailMode.Trying  // 两次开机之间也是
     e.isRunning(c) -> if (e.booted()) DetailMode.On else DetailMode.Booting
     // 点了开机、进程还没起来的那一小段也算开机中
     e.busy && e.active()?.id == c.id -> DetailMode.Booting
@@ -244,6 +246,7 @@ private fun PhoneButtons(c: VmConfig, t: PhoneTop, canStart: Boolean) {
 private fun PhoneNotes(c: VmConfig, on: Boolean) {
   Column {
     JobCard(Modifier.padding(top = 12.dp))
+    TrialDoneCard(c, Modifier.padding(top = 12.dp))
     DetailErrNote(c)
     RecoveryCallout(c)
     MemHintCard(c, Modifier.padding(top = 12.dp))
@@ -335,12 +338,14 @@ private fun PhoneRows(c: VmConfig, fact: State<VmFact>) {
   // 引擎和配置的值先取出来再给行用：ListGroup 的内容只有用到的值变了才重画
   val line = privacyLine(c, f.api)
   val tag = if (engine.isRunning(c)) inUseTag(Readings.now) else null
+  val adapt = rememberTrial(c)?.let { adaptValue(it) }
   ListGroup(Modifier.padding(top = 16.dp)) {
     ListRow(
       "隐私权限", line, icon = Ic.Eye, chevron = true, minHeight = 76.dp, inUse = tag,
       onClick = { AppState.go(Route.Privacy(c.id)) },
     )
     ListRow("系统", value = f.system, icon = Ic.Layers, chevron = true, onClick = { chooseSystem(c) { AppState.refresh() } })
+    if (adapt != null) ListRow("App 自己改的地方", value = adapt, icon = Ic.Flask, chevron = true, onClick = { AppState.go(Route.Adapt(c.id)) })
     ListRow("快照", value = snapCountText(snaps), icon = Ic.History, chevron = true, onClick = { AppState.go(Route.Snapshots(c.id)) })
     ListRow("设置", value = "硬件、Root、日志", icon = Ic.Gear, chevron = true, divider = false, onClick = { AppState.go(Route.VmSettings(c.id)) })
   }
