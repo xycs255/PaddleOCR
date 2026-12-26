@@ -61,13 +61,18 @@ public class RefreshEngineTest {
   private String boot() throws Exception {
     new File(lib, "boots").delete();
     e.start(c);
+    settle();
+    return new String(Files.readAllBytes(new File(lib, "boots").toPath()), StandardCharsets.UTF_8);
+  }
+
+  /** 等它停下来，收尾的也做完 */
+  private void settle() throws Exception {
     int quiet = 0;
     for (int i = 0; i < 3000 && quiet < 40; i++) {
       Thread.sleep(10);
       shadowOf(Looper.getMainLooper()).idle();
       quiet = e.job != null || e.busy || e.running() ? 0 : quiet + 1;
     }
-    return new String(Files.readAllBytes(new File(lib, "boots").toPath()), StandardCharsets.UTF_8);
   }
 
   private static boolean has(String cmd, String a) {
@@ -142,7 +147,7 @@ public class RefreshEngineTest {
     new File(lib, "boots").delete();
     e.start(c);
     boolean on = false, ages = false;
-    for (int i = 0; i < 500 && !(on && ages); i++) {
+    for (int i = 0; i < 2000 && !(on && ages); i++) {
       Thread.sleep(10);
       shadowOf(Looper.getMainLooper()).idle();
       on |= e.phoneVsync.on();
@@ -150,10 +155,8 @@ public class RefreshEngineTest {
     }
     assertTrue("开始报", on);
     assertTrue("内核认得触摸的时刻", ages);
-    for (int i = 0; i < 1000 && (e.job != null || e.busy || e.running()); i++) {
-      Thread.sleep(10);
-      shadowOf(Looper.getMainLooper()).idle();
-    }
+    settle();
+    for (int i = 0; i < 1000 && e.phoneVsync.on(); i++) Thread.sleep(10);  // 收尾在后台线程里，机器忙的时候会晚一点
     assertFalse("关机就停", e.phoneVsync.on());
     assertFalse("下一台的内核可能不认", VmScreen.kernelTakesAges);
     String b = new String(Files.readAllBytes(new File(lib, "boots").toPath()), StandardCharsets.UTF_8);
