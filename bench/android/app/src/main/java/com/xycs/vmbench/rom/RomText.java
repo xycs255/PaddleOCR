@@ -53,10 +53,23 @@ final class RomText {
     String reboot;
     /** 写在不会用到的那份脚本里（init.zygote64_32.rc 之类），见 RomFacts.readRc */
     boolean unused;
+    /** 写了 interface：有人来要这个接口时，init 会把它起来 */
+    boolean onDemand;
+  }
+
+  /** 一段 on …，只记和起服务有关的命令。服务里的 onrestart 也写成一段，event 就是 onrestart */
+  static final class Act {
+    String event = "";
+    /** 条件里的属性：{名字, 值} */
+    final List<String[]> props = new ArrayList<>();
+    /** {命令, 服务或属性的名字, 值}。命令只有 start（restart、enable、exec_start 也算它）和 setprop */
+    final List<String[]> cmds = new ArrayList<>();
+    boolean unused;
   }
 
   static final class Rc {
     final List<Service> services = new ArrayList<>();
+    final List<Act> acts = new ArrayList<>();
     /** 碰过的 /proc、/sys 路径 → 在哪个 rc 里 */
     final Map<String, String> nodes = new LinkedHashMap<>();
     /** 会停下来等的那几种行 */
@@ -68,14 +81,36 @@ final class RomText {
 
   private static final int MAX = 20000;
 
+  private static Act act(String[] w, int from, boolean unused, Rc to) {
+    Act a = new Act();
+    a.unused = unused;
+    for (int i = from; i < w.length && a.props.size() < 20; i++) {
+      String s = w[i].replace("\"", "");
+      int eq = s.indexOf('=');
+      if (s.startsWith("property:") && eq > 0) a.props.add(new String[] {cut(s.substring(9, eq), LONG), cut(s.substring(eq + 1), LONG)});
+      else if (!s.equals("&&")) a.event = cut(s, LONG);
+    }
+    if (to.acts.size() < MAX) to.acts.add(a);
+    return a;
+  }
+
+  private static void cmd(Act a, String[] w, int i) {
+    if (a.cmds.size() >= 1000 || w.length < i + 2) return;
+    String name = cut(w[i + 1], LONG);
+    if (w[i].matches("(re)?start|enable|exec_start")) a.cmds.add(new String[] {"start", name, ""});
+    else if (w[i].equals("setprop")) a.cmds.add(new String[] {"setprop", name, w.length < i + 3 ? "" : cut(w[i + 2].replace("\"", ""), LONG)});
+  }
+
   static void rc(String text, String file, boolean unused, Rc to) {
     Service cur = null;
+    Act act = null;
     for (String l : text.replace("\\\r\n", " ").replace("\\\n", " ").split("\n")) {
       l = l.trim();
       if (l.isEmpty() || l.charAt(0) == '#') continue;
       String[] w = l.split("\\s+");
       if (w[0].equals("on") || w[0].equals("import")) {
         cur = null;
+        act = w[0].equals("on") ? act(w, 1, unused, to) : null;
         if (w[0].equals("import") && w.length > 1 && w[1].length() <= LONG && to.imports.size() < MAX) to.imports.add(w[1]);
       } else if (w[0].equals("service")) {
         cur = new Service();
@@ -87,8 +122,11 @@ final class RomText {
       } else if (cur != null) {
         if (w[0].equals("critical")) cur.critical = true;
         else if (w[0].equals("disabled")) cur.disabled = true;
+        else if (w[0].equals("interface")) cur.onDemand = true;
+        else if (w[0].equals("onrestart") && w.length > 2 && w[1].matches("(re)?start")) cmd(act(new String[] {"onrestart"}, 0, unused, to), w, 1);
         else if (w[0].equals("reboot_on_failure")) cur.reboot = w.length > 1 ? cut(w[1], LONG) : "reboot";
       } else {
+        if (act != null) cmd(act, w, 0);
         if ((w[0].equals("wait") || w[0].equals("wait_for_prop")) && to.waits.size() < MAX) to.waits.add(cut(l, LONG) + "  （" + file + "）");
         if (w[0].equals("insmod") && to.insmods.size() < MAX) to.insmods.add(cut(l, LONG));
       }

@@ -198,13 +198,29 @@ public final class RomReport {
   }
 
   /** 每条依据最多写几个、整段最长多少字 */
-  private static final int EVIDENCE = 8, MAX = 6000;
+  private static final int EVIDENCE = 8, MAX = 6000, COPY = 200_000;
 
   /** 复制到聊天里的短文字：没有文件名，没有个人信息，只有包里的名字和属性值 */
   private static void evidence(StringBuilder b, List<String> l) {
     int n = Math.min(EVIDENCE, l.size());
     for (int k = 0; k < n; k++) b.append("  · ").append(cut(l.get(k))).append('\n');
     if (n < l.size()) b.append("  · 等 ").append(l.size()).append(" 个\n");
+  }
+
+  /** 不能导入的原因，给开发者看的：这个包是什么、差在哪，后面是整张挂载表，不省略。只有路径和选项，没有个人信息 */
+  public String refusal() {
+    StringBuilder b = new StringBuilder("==厂商包不能导入==\n原因：").append(slot == null || slot.why == null ? "没有" : slot.why).append('\n');
+    b.append("系统：").append(system).append('\n').append("机型：").append(model).append('\n');
+    b.append("安卓：").append(android).append('\n').append("格式：").append(format).append('\n').append("检查结果：").append(result.label);
+    for (Item i : items) if (i.state == State.FIX || i.state == State.CANNOT) b.append("，").append(i.id);
+    b.append("\n分区：");
+    for (Part p : parts) if (p.used) b.append(p.name).append(' ');
+    b.append("\n— 挂载表\n").append(slot == null || slot.table.isEmpty() ? "没有读到\n" : slot.table);
+    if (b.length() > COPY) {  // 剪贴板放不下几 MB 的。真的表几 KB
+      b.setLength(COPY);
+      b.append("\n…（太长，后面的省略了）\n");
+    }
+    return b.toString();
   }
 
   /** 有别处没读到，这一条就不敢下结论。很多条会一起变成这样，复制的文字里合成一段 */
@@ -219,6 +235,7 @@ public final class RomReport {
     if (!model.isEmpty()) b.append("机型：").append(model).append('\n');
     b.append("安卓：").append(android).append('\n');
     b.append("格式：").append(format).append("，要用的分区解开后 ").append(size(bytes)).append('\n');
+    if (slot != null) b.append("导入：").append(slot.why == null ? "可以试" : "不能，" + slot.why).append('\n');
     for (State s : new State[] {State.CANNOT, State.FIX, State.UNSURE, State.ADAPT, State.INFO}) {
       if (count(s) == 0) continue;
       b.append("— ").append(s.label).append(" ").append(count(s)).append(" 项\n");
