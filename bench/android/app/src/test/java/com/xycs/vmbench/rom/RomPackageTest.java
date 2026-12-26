@@ -71,9 +71,9 @@ public class RomPackageTest {
 
   @Test
   public void incrementalIsRefused() throws Exception {
-    RomException e = RomKit.refuse(Kind.INCREMENTAL, minor(4), "a.zip");
-    assertTrue(e.getMessage().contains("完整包"));
-    // 没写版本，但有要旧版本才能算出来的操作
+    RomKit.Pay d = new RomKit.Pay();
+    RomException e = RomKit.refuse(Kind.INCREMENTAL, d.part("boot", new byte[4096], "raw").raw("system", 8192, RomKit.cat(d.op(4, new byte[0], 0, 1), d.op(0, new byte[4096], 1, 1))).done(), "a.zip");
+    assertTrue(e.getMessage(), e.getMessage().contains("完整包") && e.getMessage().contains("system 的 2 段里有 1 段"));
     for (int type : new int[] {2, 3, 4, 5, 9, 10}) {
       RomKit.Pay p = new RomKit.Pay();
       RomKit.refuse(Kind.INCREMENTAL, p.raw("system", 4096, p.op(type, new byte[10], 0, 1)).done(), "payload.bin");
@@ -82,10 +82,124 @@ public class RomPackageTest {
     RomKit.refuse(Kind.INCREMENTAL, RomKit.zip(true, "META-INF/com/android/metadata", RomKit.b("pre-build-incremental=123\n"), "system.patch.dat", new byte[1]), "a.zip");
   }
 
-  private static byte[] minor(int v) throws Exception {
+  /** ColorOS 17 的完整包写着 minor_version 9、partial_update 1，每一段却都是完整的。v153 一看到 9 就说是增量包 */
+  @Test
+  public void versionNumbersDoNotMakeItIncremental() throws Exception {
+    byte[] sys = RomKit.res("ext4.img.xz");
     RomKit.Pay p = new RomKit.Pay();
-    p.manifest = RomKit.cat(p.manifest, RomKit.num(12, v));
-    return p.part("system", new byte[4096], "raw").done();
+    p.manifest = RomKit.cat(p.manifest, RomKit.num(12, 9), RomKit.num(16, 1));
+    RomPackage k = RomKit.open(p.part("system", sys, "xz").done(), "payload.bin");
+    assertEquals("ext4", k.parts.get("system").kind);
+    // metadata 里带着旧版本号，但镜像是全的
+    byte[] z = RomKit.zip(true, "META-INF/com/android/metadata", RomKit.b("pre-build-incremental=123\n"), "system.img", sys);
+    assertEquals("ext4", RomKit.open(z, "a.zip").parts.get("system").kind);
+  }
+
+  /** 只有别的分区要旧版本：system 照样查，那几个写明读不了 */
+  @Test
+  public void oneDeltaPartitionDoesNotSpoilTheRest() throws Exception {
+    byte[] sys = RomKit.res("ext4.img.xz");
+    RomKit.Pay p = new RomKit.Pay();
+    p.part("system", sys, "xz").raw("product", 4096, p.op(4, new byte[0], 0, 1)).raw("modem", 4096, p.op(5, new byte[9], 0, 1));
+    StringBuilder seen = new StringBuilder();
+    RomPackage k = RomPackage.open(Src.of(p.done()), "", new Cache(1 << 20), RomKit.guard(), seen);
+    assertEquals("ext4", k.parts.get("system").kind);
+    assertTrue(k.parts.get("product").why.contains("增量"));
+    assertEquals(null, k.parts.get("modem").why);
+    assertTrue(seen.toString(), seen.toString().contains("3 个分区") && seen.toString().contains("要旧版本的 2 个 product 1/1 modem 1/1"));
+  }
+
+  /** 名字不认识的分区是增量的：看不了里面，就不能当它不存在 */
+  @Test
+  public void anUnknownDeltaPartitionIsNotDropped() throws Exception {
+    byte[] sys = RomKit.res("ext4.img.xz");
+    for (boolean listed : new boolean[] {true, false}) {
+      RomKit.Pay p = new RomKit.Pay();
+      p.part("system", sys, "xz").raw("odd", 4096, p.op(4, new byte[0], 0, 1)).raw("boot", 4096, p.op(4, new byte[0], 0, 1));
+      if (listed) p.manifest = RomKit.cat(p.manifest, RomKit.msg(15, RomKit.msg(1, RomKit.msg(3, RomKit.b("system")), RomKit.msg(3, RomKit.b("odd")))));
+      RomFacts f = new RomFacts(RomKit.open(p.done(), "payload.bin"), RomKit.guard(), (w, x) -> { });
+      f.gather();
+      assertEquals("[odd]", f.unknown.toString());
+    }
+  }
+
+  /** 真的增量包段特别多：不能说成「段太多」。没读完也要留下看到了什么 */
+  @Test
+  public void aHugeIncrementalIsStillCalledIncremental() throws Exception {
+    byte[] one = RomKit.msg(8, RomKit.num(1, 4), RomKit.msg(4, RomKit.num(2, 1)), RomKit.msg(6, RomKit.num(2, 1)));
+    java.io.ByteArrayOutputStream ops = new java.io.ByteArrayOutputStream();
+    for (int i = 0; i < 140000; i++) ops.write(one, 0, one.length);
+    RomKit.refuse(Kind.INCREMENTAL, new RomKit.Pay().raw("system", 4096, ops.toByteArray()).done(), "payload.bin");
+    RomKit.Pay p = new RomKit.Pay();
+    StringBuilder seen = new StringBuilder();
+    try {
+      RomPackage.open(Src.of(p.part("system", new byte[4096], "raw").raw("product", 4096, p.op(77, new byte[9], 0, 1)).done()), "", new Cache(1 << 20), RomKit.guard(), seen);
+      throw new AssertionError();
+    } catch (RomException e) {
+      assertEquals(Kind.UNSUPPORTED, e.kind);
+    }
+    assertTrue(seen.toString(), seen.toString().contains("payload：2 个分区"));
+    String big = new String(new char[100000]).replace('\0', 'A');
+    RomKit.refuse(Kind.BROKEN, new RomKit.Pay().raw(big, 4096, one).done(), "payload.bin");
+  }
+
+  /** 只有一个大镜像时，旁边装着文件的陌生镜像也要列出来；压缩着的看开头 */
+  @Test
+  public void strangeImagesBesideOneSystem() throws Exception {
+    byte[] sys = RomKit.res("ext4.img.xz"), odd = RomKit.res("erofs-lz4-big.img.xz");
+    assertEquals("erofs", RomKit.open(RomKit.zip(true, "system.img", sys, "odd.img", odd, "vbmeta.img", new byte[9000]), "a.zip").parts.get("odd").kind);
+    byte[] in = RomKit.zip(false, "odd.img", odd, "note.img", new byte[9000]);
+    RomZip z = new RomZip(Src.of(in), RomKit.guard());
+    assertEquals(false, z.entries.get("odd.img").stored());
+    byte[] both = mixed(sys, odd);
+    RomPackage p = RomKit.open(both, "a.zip");
+    assertEquals("[odd, system]", p.parts.keySet().toString());
+    assertTrue(p.parts.get("odd").why.contains("压缩"));
+    RomException e = RomKit.refuse(Kind.UNSUPPORTED, RomKit.zip(false, "system.img", sys, "product.img", odd), "a.zip");
+    assertTrue(e.getMessage(), e.getMessage().contains("OTA 完整包"));
+  }
+
+  /** system.img 直接存着，odd.img、note.img 压缩着 */
+  private static byte[] mixed(byte[] sys, byte[] odd) throws Exception {
+    java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+    try (java.util.zip.ZipOutputStream z = new java.util.zip.ZipOutputStream(o)) {
+      java.util.zip.ZipEntry s = new java.util.zip.ZipEntry("system.img");
+      java.util.zip.CRC32 c = new java.util.zip.CRC32();
+      c.update(sys);
+      s.setMethod(java.util.zip.ZipEntry.STORED);
+      s.setSize(sys.length);
+      s.setCrc(c.getValue());
+      z.putNextEntry(s);
+      z.write(sys);
+      z.putNextEntry(new java.util.zip.ZipEntry("odd.img"));
+      z.write(odd);
+      z.putNextEntry(new java.util.zip.ZipEntry("note.img"));
+      z.write(new byte[9000]);
+    }
+    return o.toByteArray();
+  }
+
+  /** 读说明时就失败了，也要知道包里有什么；套很多层也不会越写越长 */
+  @Test
+  public void whatWasSeenIsKeptAndShort() throws Exception {
+    byte[] z = RomKit.zip(true, "META-INF/com/android/metadata", new byte[70000], "payload.bin", new byte[9]);
+    StringBuilder seen = new StringBuilder();
+    try {
+      RomPackage.open(Src.of(z), "", new Cache(1 << 20), RomKit.guard(), seen);
+      throw new AssertionError();
+    } catch (RomException e) {
+      assertTrue(seen.toString(), seen.toString().contains("zip：2 项") && seen.toString().contains("payload.bin"));
+    }
+    byte[] in = new byte[10];
+    String pad = new String(new char[80]).replace('\0', 'n');
+    for (int i = 0; i < 60; i++) in = RomKit.zip(true, pad + "1", new byte[0], pad + "2", new byte[0], "system.img", in);
+    seen.setLength(0);
+    try {
+      RomPackage.open(Src.of(in), "", new Cache(1 << 20), RomKit.guard(), seen);
+      throw new AssertionError();
+    } catch (RomException e) {
+      assertTrue(seen.length() < 2000);
+    }
   }
 
   @Test

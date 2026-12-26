@@ -143,7 +143,7 @@ final class RomRules {
       if (s != null && (s.absent || s.state == State.HAVE && !s.found)) for (String k : r.from) {
         List<String> m = f.missed(k);
         if (m.isEmpty()) continue;
-        s = say(State.UNSURE, "没有全查到：开机后可能还有从别处叠过来的，那里没读到").with(m).unread();
+        s = say(State.UNSURE, "没有全查到：有的地方没读到，要找的可能就在里面").with(m).unread();
         break;
       }
       if (s != null) l.add(new Item(r.id, r.group, r.title, s.state, s.text, s.evidence, s.unread));
@@ -225,6 +225,7 @@ final class RomRules {
     }
     if (!bad.isEmpty()) return say(State.UNSURE, "有的分区读不了，里面的东西没查到").with(bad).unread();
     if (!f.lack.isEmpty()) return say(State.UNSURE, "这个 system 还要和别的分区一起用，那几个没有给，查不全。请选完整的包").with(f.lack).unread();
+    for (Map.Entry<String, String> e : f.spare.entrySet()) ok.add(e.getKey() + "（" + e.getValue() + "）");
     if (!f.unknown.isEmpty()) return say(State.UNSURE, "有不认识的分区，里面没有查。不知道开机要不要用").with(f.unknown).unread();
     return ok.size() == 1 ? say(State.HAVE, "只有一个 system，和 GSI 一样").with(ok)
         : say(State.ADAPT, "导入的系统现在只会挂 system，另外几个也要挂上").with(ok);

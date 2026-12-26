@@ -222,6 +222,7 @@ public class RomScanTest {
     s.start(Uri.fromFile(ota));
     finish();
     assertTrue(s.error, s.error.contains("没有找到手机系统"));
+    assertTrue(s.errorText, s.errorText.contains("没查成：" + s.error) && s.errorText.contains("开头 ") && s.errorText.contains("App 版本"));
     assertFalse(s.canCopy);
     assertNull(s.last());
   }
@@ -253,6 +254,22 @@ public class RomScanTest {
     s.copyFirst();
     finish();
     assertTrue(s.error, s.error.contains("空的"));
+  }
+
+  /** 系统报的错里有路径和文件名：只在屏幕上看得到，「复制」的文字里没有 */
+  @Test
+  public void theCopiedReasonHasNoPath() throws Exception {
+    s.files = new Fake() {
+      @Override
+      public InputStream stream(Uri u, CancellationSignal c) throws java.io.IOException {
+        throw new java.io.FileNotFoundException("/storage/emulated/0/Download/zhangsan.zip: open failed: ENOENT");
+      }
+    };
+    s.start(uri);
+    finish();
+    s.copyFirst();
+    finish();
+    assertTrue(s.errorText, s.errorText.contains("FileNotFoundException") && !s.errorText.contains("zhangsan") && !s.errorText.contains("storage"));
   }
 
   /** 打开、复制、检查，三步里都能取消，取消以后还能再查 */

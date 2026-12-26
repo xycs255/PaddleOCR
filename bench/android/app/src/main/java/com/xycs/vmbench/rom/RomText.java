@@ -108,6 +108,8 @@ final class RomText {
     final List<String> from = new ArrayList<>();
     String to = "";
     boolean overlay, bind;
+    /** 写着 nofail：没有它也照样开机 */
+    boolean optional;
 
     boolean layers() {
       return overlay || bind;
@@ -131,6 +133,7 @@ final class RomText {
       one.overlay = ov;
       one.bind = bind;
       one.to = w[1];
+      one.optional = w.length > 4 && ("," + w[4] + ",").contains(",nofail,");
       String src = w[0];
       Matcher m = LOWER.matcher(w[3]);
       if (ov && m.find()) src = m.group(1);

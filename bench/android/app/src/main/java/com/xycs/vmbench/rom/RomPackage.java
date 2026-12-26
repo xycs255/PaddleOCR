@@ -21,6 +21,8 @@ final class RomPackage {
     RomFs fs;
     /** 是装文件的分区却读不了：原因 */
     String why;
+    /** 里面没有看（增量的、压缩着的），可能装着文件 */
+    boolean blind;
 
     Part(String name, long size) {
       this.name = name;
@@ -38,6 +40,8 @@ final class RomPackage {
   private int chunks = 1 << 18;
   private final Cache cache;
   private final Guard guard;
+  /** 看到了什么，见 {@link RomCheck#seen} */
+  private StringBuilder seen = new StringBuilder();
 
   private RomPackage(Cache cache, Guard guard) {
     this.cache = cache;
@@ -45,7 +49,15 @@ final class RomPackage {
   }
 
   static RomPackage open(Src file, String name, Cache cache, Guard guard) throws IOException {
+    return open(file, name, cache, guard, new StringBuilder());
+  }
+
+  static RomPackage open(Src file, String name, Cache cache, Guard guard, StringBuilder seen) throws IOException {
     RomPackage p = new RomPackage(cache, guard);
+    p.seen = seen;
+    StringBuilder h = new StringBuilder();
+    for (byte b : file.upTo(0, 8)) h.append(String.format("%02x", b & 0xff));
+    seen.append("文件：").append(RomReport.size(file.size())).append("，开头 ").append(h).append('\n');
     String low = name.toLowerCase(Locale.ROOT);
     encrypted(file, low);
     p.any(file, low, 0);
@@ -116,10 +128,21 @@ final class RomPackage {
 
   private void payload(Src f) throws IOException {
     format = "OTA 完整包（payload.bin）";
-    PayloadBin p = new PayloadBin(f, cache, guard);
+    PayloadBin p = new PayloadBin(f, cache, guard, seen);
+    int deltas = 0;
+    for (PayloadBin.Part x : p.parts) if (x.delta > 0) deltas++;
+    // 真的增量包 system 一定要旧版本（没变的分区也是从旧的抄）；只是别的分区这样，就只有那几个读不了
+    for (PayloadBin.Part x : p.parts)
+      if (x.delta > 0 && (x.name().equals("system") || deltas == p.parts.size()))
+        throw incremental("（依据：" + RomReport.plain(x.name()) + " 的 " + x.all + " 段里有 " + x.delta + " 段要从旧版本里取）");
     // 清单没写哪些分区在 super 里（老一点的包）：除了认得的固件，都看一眼开头是不是文件系统
     boolean all = p.dynamic.isEmpty();
-    for (PayloadBin.Part x : p.parts) add(x.name, x, p.dynamic.contains(x.name) || RomKnow.isFilePart(x.name) || all && !RomKnow.isOther(x.name));
+    for (PayloadBin.Part x : p.parts) {
+      boolean look = p.dynamic.contains(x.name()) || RomKnow.isFilePart(x.name()) || all && !RomKnow.isOther(x.name());
+      add(x.name(), x, look && x.delta == 0);
+      // 看不了里面是不是文件系统：不是固件就当成是，不能悄悄漏掉
+      if (look && x.delta > 0 && !RomKnow.FIRMWARE.contains(x.name())) blind(x.name(), "是增量的，要有旧版本才能还原");
+    }
   }
 
   private void disk(Src f, String low) throws IOException {
@@ -161,10 +184,19 @@ final class RomPackage {
     return n.replaceAll("_[ab]$", "");
   }
 
+  private static String key(String name) {
+    return name.replaceAll("[^A-Za-z0-9_.-]", "?");
+  }
+
+  private static RomException incremental(String why) {
+    return new RomException(RomException.Kind.INCREMENTAL,
+        "这是增量包，只装着和旧版本不同的地方，单独读不出完整的系统" + why + "。请换成「完整包」（一般有好几 GB）");
+  }
+
   private void add(String name, Src s, boolean look) throws IOException {
     guard.tick();
     if (parts.size() >= 256) throw RomException.broken("分区太多");
-    Part p = new Part(name.replaceAll("[^A-Za-z0-9_.-]", "?"), s.size());
+    Part p = new Part(key(name), s.size());
     parts.put(p.name, p);
     if (!look || s.size() == 0) return;
     try {
@@ -181,6 +213,7 @@ final class RomPackage {
   private void zip(RomZip z, int depth) throws IOException {
     List<RomZip.Entry> supers = new ArrayList<>(), images = new ArrayList<>(), small = new ArrayList<>(), inner = new ArrayList<>();
     RomZip.Entry pay = null;
+    if (depth < 2) list(z);
     boolean old = false, enc = false, sam = false;
     int seen = 0;
     for (RomZip.Entry e : z.entries.values()) {
@@ -198,8 +231,7 @@ final class RomPackage {
       sam |= b.endsWith(".tar.md5");
       if (e.name.equals("META-INF/com/android/metadata")) metadata(new String(z.small(e, 1 << 16), StandardCharsets.UTF_8));
     }
-    if (meta.containsKey("pre-build-incremental") && pay == null)
-      throw new RomException(RomException.Kind.INCREMENTAL, "这是增量包，单独读不出完整的系统。请换成「完整包」（一般有好几 GB）");
+    if (meta.containsKey("pre-build-incremental") && depth < 2) this.seen.append("metadata 里写着 pre-build-incremental\n");
     if (pay != null) {
       payload(z.src(pay));
       return;
@@ -215,30 +247,71 @@ final class RomPackage {
       format = "刷机包（super.img" + (s.length > 1 ? "，分 " + s.length + " 份" : "") + "）";
       return;
     }
+    if (old && meta.containsKey("pre-build-incremental")) throw incremental("");
     if (old) throw RomException.unsupported("这是老式的分区包（system.new.dat），现在还不支持");
     if (images.isEmpty()) {
       if (inner.size() == 1 && depth == 0) {
         any(z.src(inner.get(0)), "", depth + 1);
         return;
       }
+      if (meta.containsKey("pre-build-incremental")) throw incremental("");
       throw notRom();
     }
     if (images.size() == 1) {  // 模拟器镜像、GSI：只有一个大镜像
       RomZip.Entry e = images.get(0);
       any(z.src(e), e.name.toLowerCase(Locale.ROOT), depth + 1);
+      if (parts.containsKey("system")) strangers(z, small);
       return;
     }
+    for (RomZip.Entry e : images) if (!e.stored())
+      throw RomException.unsupported("这个包里的分区镜像是压缩着放的，不能直接查。请换成官方的 OTA 完整包（里面有 payload.bin）");
     format = "刷机包（一个分区一个镜像）";
     for (RomZip.Entry e : images) {
       String b = e.name.substring(e.name.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
       add(bare(b.substring(0, b.length() - 4)), z.src(e), true);
     }
-    for (RomZip.Entry e : small) {  // 名字不认识、却装着文件的也要列出来，见 RomFacts.unknown
+    strangers(z, small);
+  }
+
+  /** 名字不认识、却装着文件的也要列出来，见 RomFacts.unknown */
+  private void strangers(RomZip z, List<RomZip.Entry> small) throws IOException {
+    for (RomZip.Entry e : small) {
       guard.tick();
       String b = e.name.substring(e.name.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT), n = bare(b.substring(0, b.length() - 4));
-      if (!e.stored() || RomKnow.isOther(n) || parts.containsKey(n) || !holdsFiles(z.src(e))) continue;
-      add(n, z.src(e), true);
+      if (RomKnow.isOther(n) || RomKnow.FIRMWARE.contains(n) || parts.containsKey(key(n))) continue;
+      if (e.stored()) {
+        if (holdsFiles(z.src(e))) add(n, z.src(e), true);
+        continue;
+      }
+      byte[] h = new byte[(int) Math.min(e.size, 8192)];  // 压缩着的只能看开头
+      try (java.io.InputStream s = z.stream(e)) {
+        for (int k = 0, r; k < h.length && (r = s.read(h, k, h.length - k)) > 0; ) k += r;
+      } catch (java.util.zip.ZipException x) {
+        throw RomException.broken("zip 里的「" + e.name + "」");
+      }
+      Src s = Src.of(h);
+      if (!SparseSrc.is(s) && RomFs.kind(s).isEmpty()) continue;
+      add(n, s, false);
+      parts.get(key(n)).size = e.size;
+      blind(n, "在 zip 里是压缩过的，没有看");
     }
+  }
+
+  private void blind(String name, String why) {
+    Part p = parts.get(key(name));
+    p.why = why;
+    p.blind = true;
+  }
+
+  private void list(RomZip z) {
+    int n = 0, max = 40;
+    seen.append("zip：").append(z.entries.size()).append(" 项：");
+    for (RomZip.Entry e : z.entries.values()) {
+      if (n++ == max) break;
+      seen.append(n > 1 ? "、" : "").append(RomReport.plain(e.name.length() > 80 ? e.name.substring(0, 80) : e.name)).append(' ').append(RomReport.size(e.size))
+          .append(e.stored() ? "" : e.encrypted ? "（有密码）" : "（压缩 " + e.method + "）");
+    }
+    seen.append(n > max ? "……\n" : "\n");
   }
 
   private boolean holdsFiles(Src s) throws IOException {

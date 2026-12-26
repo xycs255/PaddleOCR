@@ -80,6 +80,8 @@ public final class RomScan {
   public volatile RomReport report;
   /** 没查成的原因 */
   public volatile String error;
+  /** 没查成时「复制」的文字：原因、包里有什么。没有文件名 */
+  public volatile String errorText;
   /** 没查成是因为不能随机读：可以先复制到手机里 */
   public volatile boolean canCopy;
   /** 每有一个新结果加一 */
@@ -285,6 +287,7 @@ public final class RomScan {
     low = false;
     report = null;
     error = null;
+    errorText = null;
     canCopy = false;
     what = "";
     percent = 0;
@@ -305,7 +308,7 @@ public final class RomScan {
     PowerManager.WakeLock wl = engine.workLock(4 * 3600_000L);  // 从网盘里复制要很久，和下载 GSI 一样
     long t = android.os.SystemClock.elapsedRealtime();
     RomReport r = null;
-    String err = null;
+    String err = null, share = null;
     boolean can = false, halted = false;
     try {
       android.os.Process.setThreadPriority(5);  // 让着界面和虚拟机一点，又不至于被赶到小核上
@@ -343,6 +346,7 @@ public final class RomScan {
       err = "手机不让读这个文件了，请重新选一次";
     } catch (Throwable e) {  // 也接 OutOfMemoryError：不然一直停在「正在查」
       err = FriendlyError.of(e);
+      share = "打开或者复制文件时出错（" + e.getClass().getSimpleName() + "）";  // 原因里可能有文件名和路径
     }
     if (r == null && (halted || stopping)) {
       err = low ? "手机内存快不够了，先停下来，免得开着的虚拟机被系统关掉。关机以后再查" : new GuestShell.Cancelled().getMessage();
@@ -353,12 +357,16 @@ public final class RomScan {
     engine.post(TITLE + "：" + (r != null ? r.result.label : "没查成") + "，用了 " + sec + " 秒");  // 原因里可能有文件名，不进日志
     RomReport ok = r;
     String why = err;
+    RomCheck done = check;
+    String text = r != null || halted || stopping ? null
+        : "==ROM 检查==\n没查成：" + (share == null ? err : share) + "\n" + (done == null ? "" : done.seen()) + "App 版本 " + engine.version() + "\n";
     boolean again = can;
     ui.post(() -> {
       check = null;
       signal = null;
       report = ok;
       error = ok == null ? why : null;
+      errorText = text;
       canCopy = again;
       seq++;
       stopping = false;

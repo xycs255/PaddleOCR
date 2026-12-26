@@ -65,6 +65,11 @@ final class RomKnow {
   /** 装着文件、但确定不用看的：固件、数据、另一半系统。只写有把握的 */
   private static final Set<String> OTHER = set("system_other userdata metadata cache persist recovery modem dsp bluetooth vm-bootsys");
 
+  /** 里面不是文件系统的常见固件：读不了也不用提 */
+  static final Set<String> FIRMWARE = set("boot init_boot vendor_boot vendor_kernel_boot dtbo vbmeta vbmeta_system vbmeta_vendor vbmeta_odm"
+      + " abl xbl xbl_config tz hyp aop devcfg keymaster uefi uefisecapp qupfw shrm cpucp imagefv featenabler multiimgoem splash logo"
+      + " lk preloader preloader_raw tee gz scp sspm spmfw md1img dpm mcupm pi_img");
+
   /** 认得，而且不属于系统这一边 */
   static boolean isOther(String n) {
     return isVendorPart(n) || OTHER.contains(n);

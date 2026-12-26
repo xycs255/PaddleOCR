@@ -11,7 +11,8 @@ import java.util.List;
 
 /**
  * OTA 里的 payload.bin（update_engine 的格式）。每个分区切成一段段分别压缩（一般一段 2 MB），
- * 读到哪里就只解哪一段，解出来的放共用缓存。每段的 SHA-256 都核对。只认完整包，增量包直接拒绝。
+ * 读到哪里就只解哪一段，解出来的放共用缓存。每段的 SHA-256 都核对。
+ * 是不是增量只看有没有要从旧版本里取的段（{@link Part#delta}），不看清单里的版本号。
  */
 final class PayloadBin {
   /** 一段压缩前后都不许超过这么多：同时在内存里的最多是压缩的一段加解开的一段 */
@@ -25,7 +26,7 @@ final class PayloadBin {
   private static final int MAX_PARTS = 256, MAX_NAMES = 1024;
 
   static final class Part extends Src {
-    final String name;
+    private String name = "";
     private final PayloadBin pay;
     private long size;
     // 每一段输出：从分区的哪里开始、多长、属于第几个操作、在这个操作的输出里从哪开始
@@ -33,13 +34,18 @@ final class PayloadBin {
     private int[] op = new int[64], skip = new int[64];
     private int n;
     private int ops;
+    /** 一共几段；其中几段要有旧版本才能还原。后一个不是 0 就不能读 */
+    int all, delta;
     private int[] type = new int[64], packed = new int[64], out = new int[64];
     private long[] at = new long[64];
     private byte[][] sha = new byte[64][];
 
-    private Part(PayloadBin pay, String name) {
+    private Part(PayloadBin pay) {
       this.pay = pay;
-      this.name = name;
+    }
+
+    String name() {
+      return name;
     }
 
     @Override
@@ -109,12 +115,20 @@ final class PayloadBin {
   /** 解过多少段（测试用） */
   int decoded;
   private int allOps, allPieces;
+  /** 清单里写的，只用来说明 */
+  long minor;
+  boolean partial;
 
   static boolean is(Src s) throws IOException {
     return s.size() > 24 && s.le32(0) == 0x55417243;  // "CrAU"
   }
 
   PayloadBin(Src in, Cache cache, Guard guard) throws IOException {
+    this(in, cache, guard, new StringBuilder());
+  }
+
+  /** @param seen 清单里写了什么记在这里，读到一半读不下去也记 */
+  PayloadBin(Src in, Cache cache, Guard guard, StringBuilder seen) throws IOException {
     this.in = in;
     this.cache = cache;
     this.guard = guard;
@@ -125,7 +139,18 @@ final class PayloadBin {
     if (man > MAX_MANIFEST) throw RomException.big("payload.bin 的清单太大");
     data = 24 + man + sig;
     if (data > in.size()) throw RomException.broken("payload.bin 不完整");
-    manifest(new Pb(in.bytes(24, (int) man)));
+    try {
+      manifest(new Pb(in.bytes(24, (int) man)));
+    } finally {
+      seen.append(summary());
+    }
+  }
+
+  private String summary() {
+    StringBuilder d = new StringBuilder();
+    int n = 0;
+    for (Part x : parts) if (x.delta > 0 && n++ < 20) d.append(' ').append(RomReport.plain(x.name)).append(' ').append(x.delta).append('/').append(x.all);
+    return "payload：" + parts.size() + " 个分区，minor=" + minor + "，partial=" + partial + "，要旧版本的 " + n + " 个" + d + "\n";
   }
 
   private static long be64(byte[] b, int o) {
@@ -134,17 +159,14 @@ final class PayloadBin {
     return v;
   }
 
-  private static RomException incremental() {
-    return new RomException(RomException.Kind.INCREMENTAL,
-        "这是增量包，只装着和旧版本不同的地方，单独读不出完整的系统。请换成「完整包」（一般有好几 GB）");
-  }
-
   private void manifest(Pb m) throws IOException {
     List<Pb> ps = new ArrayList<>();
     for (int i = 0; m.next(); i++) {
       if ((i & 1023) == 0) guard.tick();
       if (m.field == 3) block = m.value;
-      else if (m.field == 12 && m.value != 0) throw incremental();
+      // 这两个不能用来认增量包：只更新一部分分区的完整包（ColorOS 17）也写 minor_version 9、partial_update 1
+      else if (m.field == 12) minor = m.value;
+      else if (m.field == 16) partial = m.value != 0;
       else if (m.field == 13) {
         if (ps.size() == MAX_PARTS) throw RomException.broken("payload.bin 的分区太多");
         ps.add(m.sub());
@@ -152,7 +174,7 @@ final class PayloadBin {
       else if (m.field == 15) groups(m.sub());
     }
     if (block < 512 || block > 1 << 20) throw RomException.broken("payload.bin 的块大小");
-    for (Pb p : ps) parts.add(part(p));
+    for (Pb p : ps) part(p);
   }
 
   /** 动态分区的清单：group → partition_names */
@@ -169,29 +191,32 @@ final class PayloadBin {
     }
   }
 
-  private Part part(Pb p) throws IOException {
+  private void part(Pb p) throws IOException {
     guard.tick();
-    String name = "";
-    List<Pb> ops = new ArrayList<>();
+    Part r = new Part(this);
+    parts.add(r);
     long size = -1;
     while (p.next()) {
-      if (p.field == 1) name = p.text();
-      else if (p.field == 6) throw incremental();
+      if (p.field == 1) {
+        if (p.length() > 64) throw RomException.broken("payload.bin 里分区的名字");
+        r.name = p.text();
+      }
       else if (p.field == 8) {
-        if (++allOps > MAX_OPS) throw RomException.big("payload.bin 分的段太多");
-        ops.add(p.sub());
+        if ((r.all & 1023) == 1023) guard.tick();
+        op(r, p.sub());
       }
       else if (p.field == 7) {
         Pb i = p.sub();
         while (i.next()) if (i.field == 1) size = i.value;
       }
     }
-    Part r = new Part(this, name);
-    for (Pb o : ops) op(r, o);
     r.sort();
     long end = r.n == 0 ? 0 : r.start[r.n - 1] + r.len[r.n - 1];
     r.size = size >= 0 ? size : end;
-    return r;
+  }
+
+  private static boolean delta(int type) {
+    return type >= 2 && type <= 5 || type >= 9 && type <= 13;
   }
 
   private void op(Part r, Pb o) throws IOException {
@@ -199,27 +224,35 @@ final class PayloadBin {
     int type = 0, k = r.ops;
     List<long[]> to = new ArrayList<>(1);
     byte[] sha = null;
+    boolean src = false;
     while (o.next()) {
       if (o.field == 1) type = (int) o.value;
       else if (o.field == 2) at = o.value;
       else if (o.field == 3) len = o.value;
-      else if (o.field == 4) throw incremental();
+      else if (o.field == 4) src = true;
       else if (o.field == 8) sha = o.raw();
       else if (o.field == 6) {
+        if (src || delta(type)) continue;
         Pb e = o.sub();
         long s = 0, c = 0;
         while (e.next()) {
           if (e.field == 1) s = e.value;
           else if (e.field == 2) c = e.value;
         }
-        if (++allPieces > MAX_PIECES) throw RomException.big("payload.bin 分的段太多");
+        if (allPieces + to.size() == MAX_PIECES) throw RomException.big("payload.bin 分的段太多");
         if (s < 0 || c < 0 || s > (1L << 44) / block || c > (1L << 44) / block) throw RomException.broken("payload.bin 里的位置");
         to.add(new long[] {s * block, c * block});
         sum += c * block;
       }
     }
+    r.all++;
+    if (src || delta(type)) {  // 要从旧版本里取：这个分区读不出来，别的分区不受影响。不占下面的上限，增量包的段特别多
+      r.delta++;
+      return;
+    }
+    if (++allOps > MAX_OPS) throw RomException.big("payload.bin 分的段太多");
+    allPieces += to.size();
     if (type != 0 && type != 1 && type != 8 && type != 14 && type != 6 && type != 7) {
-      if (type >= 2 && type <= 13) throw incremental();
       throw RomException.unsupported("payload.bin 里有不认识的压缩方法（" + type + "）");
     }
     if (len < 0 || at < 0 || len > in.size() || at > in.size() - data - len) throw RomException.broken("payload.bin 不完整");

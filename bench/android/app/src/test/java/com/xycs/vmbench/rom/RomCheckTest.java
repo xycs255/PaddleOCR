@@ -54,8 +54,10 @@ public class RomCheckTest {
     // 里面几乎什么都没有；my_stock 认不出文件系统。读不全的不能给绿
     assertEquals(RomReport.Result.UNKNOWN, r.result);
     assertEquals(RomReport.State.FIX, get(r, "init.critical").state);
-    assertEquals(Arrays.asList("gone_34_0"), get(r, "sel.refs").evidence);
-    assertTrue(get(r, "sel.props").evidence.get(0).startsWith("nobody_prop"));
+    // 对不上的类型可能就声明在没读到的 my_stock 里
+    assertEquals(RomReport.State.UNSURE, get(r, "sel.refs").state);
+    assertEquals(Arrays.asList("my_stock：认不出是什么文件系统"), get(r, "sel.refs").evidence);
+    assertEquals(RomReport.State.UNSURE, get(r, "sel.props").state);
     int n = 0;
     for (RomReport.Group g : RomReport.Group.values()) n += r.of(g).size();
     assertEquals(r.items.size(), n);

@@ -451,6 +451,54 @@ public class RomRulesTest {
     assertEquals(Arrays.asList("mi_ext", "my_region"), expect(Result.UNKNOWN, "pkg.parts", State.UNSURE).evidence);
   }
 
+  /** 真的 ColorOS 15：根目录有个空的 my_reserve，挂载表和包里都没有它。v153 说「请选完整的包」，整个包没有结论 */
+  @Test
+  public void aPlaceholderDirectoryIsNotAMissingPartition() throws Exception {
+    sys.mkdir("my_product").mkdir("my_reserve");
+    parts.put("my_product", new MemFs());
+    String t = "system /system erofs ro wait,logical\n";
+    vendor.put("etc/fstab.qcom", t);  // 表里没有别的 my_*：可能是别人家的 vendor，不敢说
+    assertEquals(Collections.singletonList("my_reserve"), expect(Result.UNKNOWN, "pkg.parts", State.UNSURE).evidence);
+    vendor.put("etc/fstab.qcom", t += "my_product /mnt/vendor/my_product erofs ro wait,logical\n");
+    Item i = expect(Result.GREEN, "pkg.parts", State.ADAPT);
+    assertTrue(i.evidence.toString(), i.evidence.toString().contains("my_reserve（空目录"));
+    assertEquals(State.HAVE, item("pkg.disks").state);
+    for (String more : new String[] {"my_reserve_a /x erofs ro wait\n", "/mnt/vendor/my_reserve /my_reserve none ro,bind wait\n", "/dev/block/x /my_reserve ext4 ro wait\n"}) {
+      vendor.put("etc/fstab.qcom", t + more);
+      expect(Result.UNKNOWN, "pkg.parts", State.UNSURE);
+    }
+    // 真的 ColorOS 17：备用挂载表里有个 my_odm，写着 nofail
+    vendor.put("etc/fstab.qcom", t);
+    vendor.put("etc/fstab.at.qcom", "my_odm /odm ext4 ro wait,logical,nofail\n");
+    assertTrue(expect(Result.GREEN, "pkg.parts", State.ADAPT).evidence.toString().contains("my_odm（"));
+    vendor.put("etc/fstab.qcom", t + "my_odm /odm ext4 ro wait,logical\n");  // 另一张表非要不可
+    assertEquals(Collections.singletonList("my_odm"), expect(Result.UNKNOWN, "pkg.parts", State.UNSURE).evidence);
+  }
+
+  /** 整个 system_ext 没读到：里面可能就有，别的条不能说「没有」，也不能说「没问题」 */
+  @Test
+  public void anUnreadSystemPartitionMakesTheRestUnsure() throws Exception {
+    RomPackage p = RomPackage.of(parts, RomKit.guard());
+    p.parts.get("system_ext").why = "是增量的，要有旧版本才能还原";
+    p.parts.get("system_ext").fs = null;
+    facts = new RomFacts(p, RomKit.guard(), (w, x) -> { });
+    facts.gather();
+    items = RomRules.run(facts, RomRules.TABLE);
+    assertEquals(Result.UNKNOWN, RomRules.result(items, RomRules.TABLE));
+    for (String id : "init.critical init.services bpf vintf.maker hal.known hal.refs sel.props dev.props hwsm vndk".split(" "))
+      assertEquals(id, State.UNSURE, item(id).state);
+    assertEquals(Collections.singletonList("system_ext：是增量的，要有旧版本才能还原"), item("bpf").evidence);
+  }
+
+  /** 真的 ColorOS 17：my_product 里还写着 14.0，my_manifest 里才是 17.0.2 */
+  @Test
+  public void myManifestHasTheLastWord() throws Exception {
+    parts.put("my_manifest", new MemFs().put("build.prop", "ro.build.version.oplusrom.display=17.0.2\n"));
+    parts.put("my_product", new MemFs().put("build.prop", "ro.build.version.oplusrom.display=14.0\n"));
+    check();
+    assertEquals("17.0.2", facts.maker()[1]);
+  }
+
   /** vendor 读不了：要说出来，靠它的挂载表也不能说没有 */
   @Test
   public void unreadableVendorIsReported() throws Exception {

@@ -32,6 +32,11 @@ final class RomFacts {
   boolean hasVendor;
   /** 系统里留了位置、或者挂载表里要挂，包里却没有的分区 */
   final Set<String> lack = new TreeSet<>();
+  /**
+   * 包里没有、也不算少了的，和原因：只有个空目录、它自己的挂载表里没有的（ColorOS 的 my_reserve）；
+   * 挂载表写着没有也行的（ColorOS 17 备用挂载表里的 my_odm）
+   */
+  final Map<String, String> spare = new java.util.TreeMap<>();
   /** 装着文件、名字却不认识的分区。不知道开机要不要用，里面没有查 */
   final Set<String> unknown = new LinkedHashSet<>();
   /** 系统要用、但 OTA 完整包里本来就不带的分区：换个包也没有，不能叫用户去找 */
@@ -140,6 +145,9 @@ final class RomFacts {
     String l = LOOKS.get(step);
     if (l == null) return java.util.Collections.emptyList();
     List<String> m = new ArrayList<>(from.missing(l.split(" ")));
+    // 整个分区没读到：里面可能就有
+    for (RomPackage.Part p : pkg.parts.values()) if (RomKnow.isSystemPart(p.name) && p.why != null) m.add(p.name + "：" + p.why);
+    for (String n : lack) if (!pkg.parts.containsKey(n)) m.add(n + "：包里没有");
     // 挂载表没读全：还有哪些来源都不知道，不能说「没有」。只管厂商真会叠的这几样，版本、处理器之类的不受影响
     if (BLIND.contains(step) && !tableRead()) m.add("挂载表没读全，不知道还会从哪里叠过来");
     return m;
@@ -223,7 +231,7 @@ final class RomFacts {
       if (p.name.equals("vendor")) hasVendor = true;
     }
     for (RomPackage.Part p : pkg.parts.values())
-      if (!RomKnow.isSystemPart(p.name) && !RomKnow.isOther(p.name) && (p.fs != null || !p.kind.isEmpty())) unknown.add(p.name);
+      if (!RomKnow.isSystemPart(p.name) && !RomKnow.isOther(p.name) && (p.fs != null || !p.kind.isEmpty() || p.blind)) unknown.add(p.name);
     // GSI、有的厂商包：system_ext、product 是 system 里的目录
     for (String n : new String[] {"/system_ext", "/product"}) {
       if (roots.contains(n)) continue;
@@ -234,12 +242,13 @@ final class RomFacts {
       if (h.path.equals(n) && tree.list(n).isEmpty()) lack.add(n.substring(1));
       else roots.add(h.path);
     }
-    // 排成 init 读它们的先后。my_* 之类是厂商改过的 init 读的，先后不知道，放最后
+    // 排成 init 读它们的先后。my_* 之类是厂商改过的 init 读的，先后不知道，放最后；
+    // 只知道 my_manifest 最大：真的 ColorOS 17 里，my_product 还写着 14.0，my_manifest 才是 17.0.2
     java.util.Collections.sort(roots, (a, b) -> rank(a) - rank(b));
   }
 
   private static int rank(String root) {
-    return root.endsWith("/system_ext") ? 0 : root.endsWith("/product") ? 1 : 2;
+    return root.endsWith("/system_ext") ? 0 : root.endsWith("/product") ? 1 : root.endsWith("/my_manifest") ? 3 : 2;
   }
 
   static String some(Iterable<String> l, int max) {
@@ -337,15 +346,37 @@ final class RomFacts {
     if (tree.mounted("/")) for (String n : tree.list("/")) {
       if (!RomKnow.isSystemPart(n) || n.matches("system|system_ext|product") || pkg.parts.containsKey(n)) continue;
       RomTree.Hit h = tree.find("/" + n);
-      if (h != null && h.path.equals("/" + n) && h.node.dir() && tree.list(h.path).isEmpty()) gone(n);
+      if (h != null && h.path.equals("/" + n) && h.node.dir() && tree.list(h.path).isEmpty()) {
+        if (placeholder(n)) spare.put(n, "空目录，它自己的挂载表里没有");
+        else gone(n);
+      }
     }
     for (RomText.Mount m : table) {
       if (m.layers()) continue;
       String n = RomPackage.bare(m.from.get(0).substring(m.from.get(0).lastIndexOf('/') + 1)), at = RomRoots.clean(m.to);
       if (!RomKnow.isSystemPart(n) || at == null) continue;
       if (tree.mounted("/" + n)) tree.alias(at, "/" + n);
-      else if (!pkg.parts.containsKey(n) && !roots.contains("/" + n) && !roots.contains("/system/" + n)) gone(n);
+      else if (!pkg.parts.containsKey(n) && !roots.contains("/" + n) && !roots.contains("/system/" + n)) {
+        if (m.optional) spare.put(n, "包里没有，挂载表写着没有也能开机");
+        else gone(n);
+      }
     }
+  }
+
+  /** 包里的挂载表既管 system、又管同一家的别的分区（my_*、tr_*），唯独没有它。没有这样的表就不敢说 */
+  private boolean placeholder(String n) {
+    if (!n.matches("(my|tr)_.*")) return false;
+    boolean sys = false, kin = false;
+    for (RomText.Mount m : table) {
+      if (m.to.equals("/" + n) || m.to.endsWith("/" + n)) return false;
+      for (String s : m.from) {
+        String x = RomPackage.bare(s.substring(s.lastIndexOf('/') + 1));
+        if (x.equals(n)) return false;
+        sys |= x.equals("system");
+        kin |= !m.layers() && x.startsWith(n.substring(0, 3));
+      }
+    }
+    return sys && kin;
   }
 
   private void gone(String n) {

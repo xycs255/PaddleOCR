@@ -142,6 +142,28 @@ class RomCheckShotTest {
     AppState.reset(Route.Library, Route.RomCheck)
   }
 
+  /** 没查成时能把原因复制出来；取消了、查成了就没有这个按钮 */
+  @Test fun theReasonCanBeCopied() {
+    var copied = ""
+    val old = AppState.host
+    AppState.host = object : Host by old {
+      override fun copy(text: String) { copied = text }
+    }
+    try {
+      show(null, "这是增量包，只装着和旧版本不同的地方")
+      set(s, "errorText", "==ROM 检查==\n没查成：这是增量包")
+      AppState.reset(Route.Library, Route.RomCheck)
+      shot("9-failed", 1000)
+      tap("复制原因，发给开发者")
+      assertEquals("==ROM 检查==\n没查成：这是增量包", copied)
+      set(s, "errorText", null)
+      AppState.reset(Route.Library, Route.RomCheck)
+      assertTrue(nodes().none { words(it) == "复制原因，发给开发者" })
+    } finally {
+      AppState.host = old
+    }
+  }
+
   private fun notices(t: String) = RomReport.NOTICES.forEach { assertTrue("少了「$it」：\n$t", t.contains(it)) }
 
   @Test fun shots() {

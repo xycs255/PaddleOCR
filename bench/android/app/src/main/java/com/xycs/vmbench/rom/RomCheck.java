@@ -33,6 +33,7 @@ public final class RomCheck {
 
   private final Guard guard;
   final Cache cache;
+  private final StringBuilder seen = new StringBuilder();
 
   public RomCheck() {
     this(CACHE, LIMIT_MS);
@@ -46,6 +47,11 @@ public final class RomCheck {
   /** 尽快停下，run 会抛 {@link RomException.Kind#CANCELLED}。哪个线程都能调 */
   public void cancel() {
     guard.cancel();
+  }
+
+  /** 认格式时看到了什么：大小、压缩包里有哪些文件、payload 的清单。没查成时给「复制」用；没有用户的文件名。run 结束以后再调 */
+  public String seen() {
+    return seen.length() > 8000 ? seen.substring(0, 8000) + "……\n" : seen.toString();
   }
 
   public RomReport run(File f, Progress p) throws RomException {
@@ -76,7 +82,7 @@ public final class RomCheck {
         if (progress != null) progress.step(what, v);
       };
       st.step("认格式", 0);
-      RomPackage pkg = RomPackage.open(Src.file(ch, guard), name == null ? "" : name, cache, guard);
+      RomPackage pkg = RomPackage.open(Src.file(ch, guard), name == null ? "" : name, cache, guard, seen);
       st.step("读分区", 5);
       RomFacts f = new RomFacts(pkg, guard, st);
       f.gather();

@@ -74,6 +74,9 @@ private fun PickCard() {
       if (err == GuestShell.Cancelled().message) "已取消。你的文件没有动过。" else (if (s.name.isEmpty()) "" else "「${s.name}」：") + err.trimEnd('。') + "。",
       Tone.Neutral, Ic.Info, CalloutStyle.Box, modifier = Modifier.padding(top = 4.dp, bottom = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
     )
+    s.errorText?.let { t ->
+      LinkButton("复制原因，发给开发者", { AppState.host.copy(t) }, icon = Ic.Copy, modifier = Modifier.padding(horizontal = Dim.Edge).padding(bottom = 12.dp), pad = 0.dp)
+    }
     if (s.canCopy) AppCard(Modifier.padding(bottom = 12.dp)) {
       Txt("先复制到手机里再查", Ty.Section)
       Txt("App 会先存一份临时的，要的空间和这个文件一样大，查完就删。文件在网盘里的话会用流量。", Ty.Body, p.grey, Modifier.padding(top = 4.dp))
