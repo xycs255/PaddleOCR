@@ -202,7 +202,7 @@ int main() {
         CHECK(same(0, 8000, 40000) && same(1, -7, -7) && same(2, 0, 0) && same(3, 0, 0) && same(4, 0, 0) && same(5, 90000, 99999) && same(6, 1, 1));
         CHECK(vmgfx_input(touch, 0) == -1 && vmgfx_input(touch, 513) == -1);
         // 手机的 vsync：时刻、周期照内核的 struct gfpipe_vsync 排；说不通的不发
-        CHECK((vmgfx_caps() & 96) == 96);
+        CHECK((vmgfx_caps() & 192) == 192);
         CHECK(vmgfx_vsync(77000000000, 8333333) == 0 && vmgfx_vsync(77000000000, 0) == -1 && vmgfx_vsync(0, 8333333) == -1);
         g.vsync.clear(), g.read();
         struct { int64_t when; uint32_t period, pad; } vs = {};

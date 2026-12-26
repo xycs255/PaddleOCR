@@ -1777,7 +1777,7 @@ extern "C" void vmgfx_set_vsync(int hz) {
     if (hz >= 1 && hz <= 1000 && connected()) g->renderer->setVsyncHz(hz);
 }
 
-extern "C" int vmgfx_caps(void) { return 1 | 2 | 4 | 8 | 16 | 32 | 64; }
+extern "C" int vmgfx_caps(void) { return 1 | 2 | 4 | 8 | 16 | 64 | 128; }  // 32 是虚拟基带
 
 extern "C" void vmgfx_dev_listen(vmgfx_dev_fn fn) { gDevFn = fn; }
 

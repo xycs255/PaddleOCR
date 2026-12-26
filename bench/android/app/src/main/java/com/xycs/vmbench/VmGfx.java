@@ -105,8 +105,8 @@ final class VmGfx {
     return (caps() & CAP_DEVICES) != 0;
   }
 
-  private static final int CAP_RECORD = 1, CAP_ROTATE = 2, CAP_MODES = 4, CAP_DEVICES = 8, CAP_CAMERA = 16, CAP_VSYNC = 32,
-      CAP_AGES = 64;
+  private static final int CAP_RECORD = 1, CAP_ROTATE = 2, CAP_MODES = 4, CAP_DEVICES = 8, CAP_CAMERA = 16, CAP_VSYNC = 64,
+      CAP_AGES = 128;  // 32 是虚拟基带
 
   static final String DIRECT_PREF = "directPresent", ONE_GO_PREF = "oneGo";
   /** 直接送手机的合成器（默认关）、合成和送显一次做完（默认开）。渲染器库装进来的时候读一次，之后整个进程都不变 */
