@@ -5,7 +5,7 @@
 #       SYSTEM_ONLY="目录…"          只有 system（可以有 system_ext、product）的：GSI、厂商系统。配第一个参数的 vendor
 #       FULL=1                       再编一次带 neverallow 的（真机的系统在出厂时查，开机时不查；每个约 40 秒）
 # 每套：1. 跑 setup_root + sel_setup，查换过的文件和标签；2. 照 init 的参数现编一次；3. sel-check.py 逐条查放行和拒绝；
-#       4. 故意写坏三种规则，每种都要抓到。
+#       4. 故意写坏四种规则，每种都要抓到（第四种要 FULL=1）。
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PY="${PY:-/usr/bin/python3}"
@@ -74,11 +74,14 @@ one() {   # 目录 vendor
     cp "$T/good" "$w"; echo '(allow vm_ctl vm_no_such_type (file (read)))' >> "$w"
     compile "$o" "$T/pol2" -N >/dev/null 2>&1 && ok 1 "没有的类型：编过了" || ok 0 "故意写坏 2：提到没有的类型，编不过"
     cp "$T/good" "$w"
+    echo '(typeattributeset vm_shm (zygote_tmpfs))' >> "$w"
+    compile "$o" "$T/pol2" -N >/dev/null 2>&1 && "$PY" -I "$HERE/sel-check.py" "$T/pol2" "$o" > "$T/w1" 2>&1 && ok 1 "应用能写 zygote 的 JIT 代码：没抓到" || { grep -q 'FAIL.*zygote_tmpfs' "$T/w1"; ok $? "故意写坏 3：应用能写 zygote 的 JIT 代码，抓到了"; }
+    cp "$T/good" "$w"
     if [ -n "${FULL:-}" ]; then
         echo '(allow shell system_file (file (write)))' >> "$w"
         compile "$o" "$T/pol2" > "$T/nv" 2>&1 || true
         local n0 n1; n1="$(grep -c "allow at .*vendor_sepolicy.cil:$(wc -l < "$w")\$" "$T/nv" || true)"
-        [ "$n1" -gt 0 ]; ok $? "故意写坏 3：碰到 neverallow 的规则，查出来了"
+        [ "$n1" -gt 0 ]; ok $? "故意写坏 4：碰到 neverallow 的规则，查出来了"
         cp "$T/good" "$w"
         compile "$o" "$T/pol2" > "$T/nv" 2>&1 || true
         n0="$(grep -n '^; 虚拟安卓' "$w" | head -1 | cut -d: -f1)"

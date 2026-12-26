@@ -6,7 +6,8 @@
 
 原则（真机上要拒绝的，这里也拒绝）：
 - 先给对的标签（见 sel.h 的标签单子和 vm_contexts），标签对了原来的规则就够用，不加规则；
-- 不放宽 shell、untrusted_app、isolated_app 这些系统自己的域；
+- 不给 shell、untrusted_app、isolated_app 这些系统自己的域加单独的规则。只有一处会多给它们东西：第 4 节，
+  别的域交到手上的共享内存能读写（真机上走 ashmem，本来就能），名单要窄，应用从 zygote 继承来的那几种不能在里面；
 - 加的 allow 不能碰到系统策略里的 neverallow（sel-test.sh 用不带 -N 的 secilc 查）。
 """
 import sys
@@ -88,12 +89,14 @@ say("""
 say("""
 ; ---- 4. 共享内存 ----
 ; 真机的共享内存走 /dev/ashmem，策略让每个域都能读写交到手上的（ashmem_device，不许打开）。我们的内核没有 ashmem，走 memfd，
-; 标签成了建它的域的 xxx_tmpfs。这里给同样的权限：一样没有 open，也没有 execute，只能用别人交过来的。
+; 标签成了建它的域的 xxx_tmpfs。这里只给会把共享内存交给别人的几个域：一样没有 open，也没有 execute，只能用别人交过来的。
+; zygote、webview_zygote、app_zygote、system_server_startup 的不能进来：那是 JIT 的代码，应用一出生手上就有它的映射，
+; 系统策略只许读。让应用能写，就能改掉 zygote 和别的应用共用的代码（系统策略没给它写 neverallow，查不出来，靠 sel-check.py 查）。
 (typeattribute vm_shm)
 (typeattributeset vm_shm (tmpfs))""")
-SHM = """app_zygote appdomain artd audioserver cameraserver crosvm dexopt_chroot_setup dexoptanalyzer dumpstate heapprofd iopgp mediaextractor
-mediaserver mediatranscoding perfetto postinstall_dexopt surfaceflinger system_server_startup system_server traced_probes traced
-viewcompiler webview_zygote zygote hal_graphics_composer_server""".split()
+# 日志里真被拒过的：tmpfs、appdomain、system_server、audioserver（给 mediaswcodec、传感器、声音、system_server）。
+# 其余四个按它们平时的做法加的（用 IMemory 把缓冲交给应用和别的媒体服务），日志里还没见过。加新的先要有拒绝的记录
+SHM = "appdomain system_server audioserver mediaserver mediaextractor cameraserver surfaceflinger".split()
 for t in SHM:
     opt(f"(typeattributeset vm_shm ({t}_tmpfs))")
 say("""; 这四个域系统策略写明了不许写别的文件（neverallow），照旧

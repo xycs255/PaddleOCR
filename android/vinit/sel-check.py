@@ -14,8 +14,10 @@ import selinux.audit2why as why  # noqa: E402
 APP, PRIV = "s0:c95,c256,c512,c768", "s0:c512,c768"
 UNTRUSTED = ["untrusted_app", "untrusted_app_34", "untrusted_app_32", "untrusted_app_30", "untrusted_app_29", "untrusted_app_27",
              "untrusted_app_25", "ephemeral_app", "isolated_app", "isolated_compute_app"]
+APPS = UNTRUSTED + ["untrusted_app_28", "platform_app", "priv_app", "system_app", "gmscore_app", "mediaprovider_app", "mediaprovider", "permissioncontroller_app",
+                    "sdk_sandbox_34", "sdk_sandbox_next", "radio", "bluetooth", "nfc", "network_stack", "secure_element", "shared_relro", "runas_app"]
 RW = "read write getattr map"
-SHM = "tmpfs appdomain_tmpfs system_server_tmpfs audioserver_tmpfs mediaserver_tmpfs surfaceflinger_tmpfs"
+SHM = "tmpfs appdomain_tmpfs system_server_tmpfs audioserver_tmpfs mediaserver_tmpfs mediaextractor_tmpfs cameraserver_tmpfs surfaceflinger_tmpfs"
 
 ALLOW = [
     # 谁, 碰什么, 类别, 权限, 说明
@@ -58,6 +60,11 @@ DENY = [
     (UNTRUSTED, "vm_ctl", "dir file", "search open read", "控制台在 /proc 里的东西"),
     (["shell", "system_server", "zygote", "adbd", "system_app"], "vm_ctl", "process", "transition dyntransition", "除了 init 都进不了控制台的域"),
     (UNTRUSTED + ["audioserver", "shell"], "tmpfs", "file", "open execute", "打开 tmpfs 上的文件（共享内存只能用交过来的）"),
+    # 应用从 zygote 继承来的 JIT 代码：能写就能改掉别的应用共用的代码
+    (APPS + ["shell", "system_server", "webview_zygote", "app_zygote", "mediaserver", "cameraserver", "surfaceflinger"], "zygote_tmpfs", "file", "write append open", "写 zygote 的 JIT 代码"),
+    (APPS + ["shell", "system_server"], "webview_zygote_tmpfs app_zygote_tmpfs", "file", "write append open map execute", "写 WebView、应用自己的 zygote 的 JIT 代码"),
+    (APPS + ["shell"], "system_server_startup_tmpfs", "file", "read write append open", "碰 system_server 的 JIT 代码"),
+    (UNTRUSTED, "artd_tmpfs dumpstate_tmpfs perfetto_tmpfs crosvm_tmpfs traced_probes_tmpfs viewcompiler_tmpfs", "file", "read write", "没有依据要交给应用的共享内存"),
     (UNTRUSTED, "userdata_block_device boot_block_device block_device", "blk_file", "open read write", "磁盘"),
     (UNTRUSTED, "loop_control_device", "chr_file", "open read write", "loop 设备"),
     (UNTRUSTED, "vendor_configs_file", "file", "write", "改 vendor 的配置"),
