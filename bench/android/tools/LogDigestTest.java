@@ -971,6 +971,11 @@ public final class LogDigestTest {
     String longl = "G0 INFO sys.inventory path=/z txt=" + "A".repeat(3000);
     String s5 = gpuWith(gpuRaw(evil, ctl, longl, "G0 INFO env.fake x==y==z")).section(3000);
     ok(count(s5, "==启动信息==") == 0, "清洗后段里没有伪造的 ==启动信息==");
+    // 看卡顿最先要看的几节在最前面，别的先后不变，一个字不多不少
+    String f0 = "==诊断摘要==\n日志：1 行\n==现场==\n甲\n==启动信息==\n乙\n==滑动==\n丙 ==桌面性能账== 不是标题\n==桌面性能账==\n丁\n==手机内存==\n戊\n==图形上下文==\n己\n==出错行==\n庚\n";
+    ok(LogDigest.front(f0).equals("==诊断摘要==\n日志：1 行\n==滑动==\n丙 ==桌面性能账== 不是标题\n==手机内存==\n戊\n==桌面性能账==\n丁\n==图形上下文==\n己\n==现场==\n甲\n==启动信息==\n乙\n==出错行==\n庚\n"), "四节在最前面");
+    ok(LogDigest.front("==诊断摘要==\nx\n==里程碑==\n甲\n==滑动==\n丙").equals("==诊断摘要==\nx\n==滑动==\n丙\n==里程碑==\n甲\n"), "最后一节没有换行也行");
+    ok(LogDigest.front("==诊断摘要==\nx\n==里程碑==\n甲\n").equals("==诊断摘要==\nx\n==里程碑==\n甲\n"), "一节也没有：不动");
     String d5 = LogDigest.insertTop("==诊断摘要==\nxx\n==启动信息==\nboot\n", s5);
     ok(count(d5, "==启动信息==") == 1, "插入后摘要里只有一个 ==启动信息==，实际 " + count(d5, "==启动信息=="));
     boolean cleanChars = true;

@@ -344,26 +344,53 @@ public class RomImportTest {
     return Arrays.asList(read("boots").trim().split(" "));
   }
 
-  /** 按手机余量归还内存：同址模式的厂商系统开机就带上，文件是空的、等着写，上次的回答不能留着 */
+  /** 按手机余量归还内存：打开了，同址模式的厂商系统开机就带上，文件是空的、等着写，上次的回答不能留着 */
   @Test public void memFlowFromTheFirstSecond() throws Exception {
     stock();
     VmConfig c = vm(install());
+    e.boost.set(MakerBoost.FLOW);
     File ctl = MemFlow.file(c.dir), old = new File(ctl.getPath() + ".out");
     Files.write(old.toPath(), MemPlanTest.ANSWER.getBytes(StandardCharsets.UTF_8));
     List<String> cmd = bootsInSameAddressMode(c);
-    assertTrue(cmd.toString(), cmd.containsAll(MemFlow.args(ctl)));
+    assertTrue(cmd.toString(), cmd.containsAll(MemFlow.args(ctl)) && cmd.containsAll(MakerBoost.args(MakerBoost.FLOW)));
+    assertFalse("压缩内存是再上一档，压缩数据的缓存不动", cmd.toString().contains("zram") || cmd.toString().contains("um_erofs_cache"));
+    assertTrue(e.exportLog(), e.exportLog().contains(MakerBoost.TAG + "第 4 档（cohost_pin=1 binder.wake_here=1 um_mremap_lazy=1 um_file_order=4，加上随时归还）"));
     assertTrue(ctl.isFile() && !old.exists());
     assertFalse("内核没答过话：还是老办法管", e.memFlow.live());
   }
 
-  /** 开关关掉：参数和 v161 一样 */
-  @Test public void memFlowOff() throws Exception {
+  /** 什么都没打开：v162 新加的参数一个也没有，只有交接不原地空转；「少睡多等」开着也是，另外两样照带 */
+  @Test public void nothingNewByDefault() throws Exception {
     stock();
     VmConfig c = vm(install());
-    e.store.prefs().edit().putBoolean(MemFlow.PREF, false).commit();
+    e.setAccel(true, Arrays.asList("accelWait"));
     List<String> cmd = bootsInSameAddressMode(c);
-    assertFalse(cmd.toString(), cmd.toString().contains("um_mem_flow") || cmd.toString().contains("um_erofs_cache"));
+    for (String a : Arrays.asList("um_mem_flow", "um_erofs_cache", "zram", "cohost_pin", "wake_here", "um_mremap_lazy", "um_file_order", "um_compact", "erofs.bounce", "ubd=merge")) assertFalse(cmd.toString(), cmd.toString().contains(a));
+    assertTrue(cmd.toString(), cmd.containsAll(Arrays.asList("cohost_park_us=0", "um_idle_poll_us=150", "cohost_prewake=1")) && !cmd.contains("cohost_park_us=150"));
+    assertFalse(e.exportLog().contains(MakerBoost.TAG));
     assertFalse(MemFlow.file(c.dir).exists());
+  }
+
+  /** 选了第 1 档，连着两次没开到桌面：自动关掉，写进摘要，以后每次开机也说；第三次就不带了 */
+  @Test public void twoFailedBootsTurnTheBoostOff() throws Exception {
+    stock();
+    VmConfig c = vm(install());
+    e.boost.set(1);
+    e.setRunMode(1);
+    kernel("exit 3");
+    for (int i = 1; i <= 3; i++) {
+      final int n = i;
+      e.start(c);
+      until(() -> read("boots").split("\n").length >= n && !e.busy && !e.running());
+      String cmd = read("boots").split("\n")[n - 1];
+      assertEquals("第 " + n + " 次：" + cmd, n < 3, cmd.contains(" cohost_pin=1 binder.wake_here=1 "));
+      assertFalse(cmd, cmd.contains("um_mremap_lazy"));
+      assertEquals(n < 2 ? 1 : 0, e.boost.level());
+      assertEquals(n >= 2, e.digestNow(c).contains(MakerBoost.TAG + (n == 2 ? MakerBoost.TITLE + "：" : "") + "第 1 档连着 2 次没开好"));
+    }
+    assertTrue(e.boost.desc(), e.boost.desc().contains("第 1 档连着 2 次没开好（这次没开到桌面），自动关掉了"));
+    e.boost.set(2);
+    assertFalse(e.boost.desc().contains("自动关掉了"));
   }
 
   /** 减负关了：清单里就没有那两样，导入过的不用重来；同址模式才带治卡顿的几个内核参数，自己写了同名的以它为准 */

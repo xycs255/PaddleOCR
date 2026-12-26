@@ -84,6 +84,11 @@ final class RunMode {
    * 把手机的核让出去；连续写按线程认。不认识它们的内核当没看见。附加内核参数里写了同名的以它为准。
    */
   static final List<String> MAKER_ARGS = Arrays.asList("cohost_shoot_skip=1", "cohost_spurious_flush=0", "um_lock_nap_us=100", "um_stream_task=1");
+  /**
+   * 厂商系统交接时不原地空转（v162）。一加 13 上的探针：换一次人平均 60 → 26.7 微秒，最慢的百分之一 371 → 84。
+   * 比「少睡多等」里的 cohost_park_us=150 优先，它的另外两样（um_idle_poll_us、cohost_prewake）照带；附加内核参数里写了的还是听它的。
+   */
+  static final String MAKER_PARK = "cohost_park_us=0";
 
   /**
    * 开发者选项里的 fork 实验开关：开着就把 args 里 cmd 和附加内核参数都没写的 key 补上（附加参数优先：
@@ -155,11 +160,14 @@ final class RunMode {
   }
 
   /**
-   * 补上 {@link #MAKER_ARGS}，只在最后是 cohost=all 时：um_lock_nap_us 在内核里不看是不是同址，带着它，安全模式就不是原来那种最稳的开法了。
+   * 补上 {@link #MAKER_ARGS}，把 {@link #MAKER_PARK} 换上，只在最后是 cohost=all 时：um_lock_nap_us 在内核里不看是不是同址，带着它，安全模式就不是原来那种最稳的开法了。
    * 返回补了几个。
    */
   static int injectMaker(List<String> cmd, List<String> extra) {
-    return injectKnobs("all".equals(finalPolicy(cmd, extra)), MAKER_ARGS, cmd, extra);
+    if (!"all".equals(finalPolicy(cmd, extra))) return 0;
+    String k = argKey(MAKER_PARK);
+    if (!hasKey(extra, k)) cmd.removeIf(a -> k.equals(argKey(a)));
+    return injectKnobs(true, MAKER_ARGS, cmd, extra) + injectKnobs(true, Arrays.asList(MAKER_PARK), cmd, extra);
   }
 
   // ---- 压缩内存（vinit 的 vm.zram、内核里的 zram，默认关） ----

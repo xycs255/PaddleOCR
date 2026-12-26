@@ -346,11 +346,13 @@ public final class LogDigest {
   }
 
   /** 运行模式和附加内核参数放在最前面；每一项都取最后一次出现的（中途重启换了模式，说的是最后一次开机） */
+  /** {@link MakerBoost} 写的一行：带着哪一档，或者为什么自动关掉了 */
+  static final String BOOST = "厂商新加速：";
   private static final String[] INFO_KEYS = {
     "运行模式：", "附加内核参数：", "启动：", "Kernel command line:", "Linux version", "cohost: policy", "Co-hosted layout", "Kernel image shared", "Userspace mode",
-    "同址加速：", "同址同步：", "手机信息：", "vinit: id skipped", "vinit: id warn", "vinit: modem ",
+    "同址加速：", BOOST, "同址同步：", "手机信息：", "vinit: id skipped", "vinit: id warn", "vinit: modem ",
   };
-  private static final int[] INFO_MAX = {200, 300, 700, 600, 200, 300, 160, 160, 160, 300, 300, 200, 160, 160, 160};
+  private static final int[] INFO_MAX = {200, 300, 700, 600, 200, 300, 160, 160, 160, 300, 300, 300, 200, 160, 160, 160};
   /** 从这一项起是可有可无的：没出现不写进「没出现」 */
   private static final int INFO_OPTIONAL = 9;
   private static final int INFO_START = 2;
@@ -811,9 +813,11 @@ public final class LogDigest {
       int before = out.length();
       section(out, "内核错误现场", fl, Faults.MAX);
       section(out, "关机", shut.lines(), Shut.MAX);
+      cap += out.length() - before;  // 只有真出了事才有，别的节不用为它让
+      before = out.length();
       section(out, "滑动", slides.lines(), SlideLog.MAX);
       if (maker) section(out, PERF_NAME, Perf.lines(slow.profile.l, slow.booted, slow.last), Perf.MAX);
-      cap += out.length() - before;  // 只有真出了事、滑过、是厂商系统才有，别的节不用为它让
+      if (small) cap += out.length() - before;  // 地方够时由「最后」那一节让，总长不变；不够时那里也没什么可让的了
       section(out, "手机内存", mem.lines(small), mem.max());  // 每份摘要都有，算在总长里
       section(out, "里程碑", milestoneLines(), 2300);
       // 调用方要插的段很长时（直通时崩溃：调用链加 /proc/kgslpt）留给这里的只有 8000 字：前面几节让一让，「最后」和「出错行」总要有
@@ -3692,6 +3696,27 @@ public final class LogDigest {
     String title = "==诊断摘要==\n";
     if (cause == null || cause.isEmpty() || !digest.startsWith(title)) return digest;
     return title + cut(cause.replace('\n', ' '), 400) + "\n" + digest.substring(title.length());
+  }
+
+  /** 看卡顿最先要看的几节，按这个先后放在最前面：摘要从后面截，截不到它们 */
+  static final String[] FIRST = {"滑动", "手机内存", PERF_NAME, "图形上下文"};
+
+  /** 把 {@link #FIRST} 里有的几节挪到第一节前面；别的先后不变，一个字不多不少 */
+  static String front(String digest) {
+    String d = digest;
+    StringBuilder top = new StringBuilder();
+    for (String n : FIRST) {
+      String head = "\n==" + n + "==\n";
+      int at = d.indexOf(head);
+      if (at < 0) continue;
+      int end = d.indexOf("\n==", at + head.length() - 1);
+      end = end < 0 ? d.length() : end + 1;
+      String sec = d.substring(at + 1, end);
+      top.append(sec).append(sec.endsWith("\n") ? "" : "\n");
+      d = d.substring(0, at + 1) + d.substring(end);
+    }
+    int at = d.indexOf("\n==");
+    return top.length() == 0 || at < 0 ? digest : d.substring(0, at + 1) + top + d.substring(at + 1);
   }
 
   public static String insertTop(String digest, String sec) {

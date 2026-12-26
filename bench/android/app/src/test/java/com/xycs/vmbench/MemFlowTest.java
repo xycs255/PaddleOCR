@@ -40,6 +40,7 @@ public class MemFlowTest {
 
   @Before public void setUp() throws Exception {
     prefs = RuntimeEnvironment.getApplication().getSharedPreferences("f", Context.MODE_PRIVATE);
+    prefs.edit().putBoolean(MemFlow.PREF, true).commit();  // 默认是关的
     proc = tmp.newFolder("proc");
     Files.write(new File(proc, "meminfo").toPath(), "MemTotal: 15470000 kB\nSwapTotal: 9960000 kB\nSwapFree:        5244928 kB\n".getBytes(StandardCharsets.US_ASCII));
     ctl = MemFlow.file(tmp.getRoot());
@@ -324,10 +325,10 @@ public class MemFlowTest {
 
   @Test public void twoKernelCrashesInARowTurnItOff() throws Exception {
     ends(true, true, false, PANIC);
-    assertTrue(prefs.getBoolean(MemFlow.PREF, true));
+    assertTrue(prefs.getBoolean(MemFlow.PREF, false));
     ends(true, false, false, "x");
     ends(true, true, false, PANIC);
-    assertTrue("中间好好停过一次，从头数", prefs.getBoolean(MemFlow.PREF, true));
+    assertTrue("中间好好停过一次，从头数", prefs.getBoolean(MemFlow.PREF, false));
     m.start(ctl);
     m.end();
     m.judge(false, false);
@@ -338,13 +339,13 @@ public class MemFlowTest {
     for (String l : new String[] {"[  88.1] init: Service 'zygote' (pid 485) received signal 9", "[  88.1] BUG: workqueue lockup - pool cpus=0", "[  88.1] um_mem_flow: ready",
         "[  88.1] Kernel panic - not syncing: Attempted to kill init! exitcode=0x0000000b"}) ends(true, true, false, l);
     ends(true, true, true, PANIC);
-    assertTrue(prefs.getBoolean(MemFlow.PREF, true));
+    assertTrue(prefs.getBoolean(MemFlow.PREF, false));
     assertEquals(1, prefs.getInt(MemFlow.BAD_PREF, 0));
     logs.clear();
     m.sayOff();
     assertEquals(0, logs.size());
     ends(true, true, false, "[  88.1] WARNING: CPU: 1 PID: 77 at mm/um_give_back.c:211 gb_block+0x10/0x20");
-    assertFalse(prefs.getBoolean(MemFlow.PREF, true));
+    assertFalse(prefs.getBoolean(MemFlow.PREF, false));
     assertTrue("" + logs, log("先把「").contains("mm/um_give_back.c:211") && log("先把「").contains("连着第 2 次"));
     logs.clear();
     m.sayOff();  // 以后每次开机都说一声

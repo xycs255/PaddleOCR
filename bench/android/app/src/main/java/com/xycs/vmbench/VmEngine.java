@@ -205,6 +205,8 @@ public final class VmEngine {
   /** 手机内存紧张时让虚拟机还一些内存 */
   final MemGive memGive;
   final MemFlow memFlow;
+  /** 开发者选项「厂商系统：新加速（试验）」 */
+  final MakerBoost boost;
   /** KernelSU 安全模式（一次性，开机时替用户按音量下） */
   private final KsuSafeBoot ksuSafe = new KsuSafeBoot(new KsuSafeBoot.Io() {
     @Override
@@ -377,6 +379,7 @@ public final class VmEngine {
         flushLogFile();
       }
     }, null);
+    boost = new MakerBoost(store.prefs());
     memFlow = new MemFlow(store.prefs(), new MemFlow.Io() {
       private PhoneMem mem;
       private int memPid;
@@ -551,7 +554,9 @@ public final class VmEngine {
       setRunMode(left.restore);
     }
     AppExit gone = appGone();
-    if (gpuKilled(gone)) store.prefs().edit().remove(ACCEL_BOOT).apply();  // 一次只怪一样：先不带直通试，还不行再轮到加速
+    boolean byGpu = gpuKilled(gone);
+    if (byGpu) store.prefs().edit().remove(ACCEL_BOOT).apply();  // 一次只怪一样：先不带直通试，还不行再轮到加速
+    boost.killed(byGpu || gone != null && gone.innocentBoot());
     gpuLeft(gone);
     accelKilled(gone);
     for (VmConfig v : store.list()) recoveryExpire(v);  // 换了 App 版本：以前换过开机方式的，按原来的再试
@@ -1115,6 +1120,7 @@ public final class VmEngine {
     d = LogDigest.insertTop(d, sm);  // 都插在「启动信息」前面，后插的在后面：现场 → 画面流畅度 → GPU 直通探路 → G0C → 启动信息
     d = LogDigest.insertTop(d, gp);
     d = LogDigest.insertTop(d, gc);  // 现场 → 画面流畅度 → GPU 直通探路 → GPU 直通 G0C → 启动信息
+    d = LogDigest.front(d);
     d = LogDigest.headline(d, gone != null && !gone.old ? gone.headline() : failCause(c, mine, rm));
     return maskOf(c).hide(LogDigest.fit(d));
   }
@@ -2099,6 +2105,7 @@ public final class VmEngine {
       memFlow.judge(!asked && !sawPowerDown && lastExit != 137 && lastExit != 9 && !hostKilled, explained());  // 它从开机就在干活，没到桌面就停的也算
       BootDoctor d = doctor;
       guardEnded(c, asked);
+      boostEnded(asked, lastExit == 137 || lastExit == 9 || hostKilled);
       abortPlan("测速：虚拟机停了，两种模式对比没做完");
       BootDoctor.Plan pl = plan;
       Retry nr = null;
@@ -2343,6 +2350,7 @@ public final class VmEngine {
         post(end);
         boolean asked = rebootReqAt != 0;
         guardEnded(c, asked);
+        boostEnded(verdict.kind == BootVerdict.Kind.ASKED, hostKilled);
         memGive.stopped(stage >= DONE && verdict.kind != BootVerdict.Kind.ASKED && !hostKilled);
         memFlow.judge(verdict.kind != BootVerdict.Kind.ASKED && !hostKilled, explained());
         hostKilled = false;  // 系统自己重启的不走 start() 末尾那条路
@@ -2775,9 +2783,11 @@ public final class VmEngine {
     RunMode.injectKnobs(rom != null || store.prefs().getBoolean("verboseBoot", false), RunMode.VERBOSE_LOG_ARGS, cmd, ex);
     // 厂商系统开不成不会自动换方式（BootDoctor.trial），怀疑是这几个惹的，就用安全模式开，或者在附加内核参数里写同名的关掉
     if (rom != null && !noAccel) RunMode.injectMaker(cmd, ex);
+    String bn = boost.boot(rom != null && !noAccel, cmd, ex);
+    if (bn != null) note(bn);
     File memCtl = MemFlow.file(dir);
     // 和上一行一样只在同址模式：安全模式要的就是什么都不多做
-    if (rom != null && !noAccel && "all".equals(RunMode.finalPolicy(cmd, ex)) && store.prefs().getBoolean(MemFlow.PREF, true)) {
+    if (rom != null && !noAccel && "all".equals(RunMode.finalPolicy(cmd, ex)) && store.prefs().getBoolean(MemFlow.PREF, false)) {
       MemFlow.prepare(memCtl);
       RunMode.injectKnobs(true, MemFlow.args(memCtl), cmd, ex);
     }
@@ -3019,6 +3029,14 @@ public final class VmEngine {
     android.content.SharedPreferences.Editor ed = store.prefs().edit();
     for (String k : prefs) ed.putBoolean(k, on);
     ed.apply();
+    changed();
+  }
+
+  private void boostEnded(boolean asked, boolean host) {
+    String t = boost.ended(stage >= DONE, asked, !sawPowerDown && !explained(), host || bootTest);
+    if (t == null) return;
+    note(MakerBoost.TAG + t);
+    toast(t);
     changed();
   }
 
@@ -3886,6 +3904,7 @@ public final class VmEngine {
       if (i == DONE) {
         bootedAfter = (int) sec;
         bootDoneAt = SystemClock.elapsedRealtime();
+        boost.reached();
         BootVerdict v = verdict;
         if (v != null) v.booted();
         GpuGuard gg = gpuGuard;

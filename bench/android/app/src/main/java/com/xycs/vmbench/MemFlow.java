@@ -38,7 +38,7 @@ class MemFlow {
     void log(String msg);
   }
 
-  /** 设置名：开关（默认开，只管厂商系统）；丢不丢文件缓存（默认关）；请虚拟机关掉它后台的应用（默认关）；连着几次还过以后内核很快就出错停了 */
+  /** 设置名：开关（默认关，由 {@link MakerBoost} 的第 4 档打开，只管厂商系统）；丢不丢文件缓存（默认关）；请虚拟机关掉它后台的应用（默认关）；连着几次还过以后内核很快就出错停了 */
   static final String PREF = "memFlow", CACHE_PREF = "memFlowCache", TRIM_PREF = "memFlowTrim", BAD_PREF = "memFlowBad";
   static final String TITLE = "厂商系统：空闲的内存随时还给手机", CACHE_TITLE = "厂商系统：手机内存不够时，也按余量丢文件缓存", TRIM_TITLE = "厂商系统：手机很紧张时先关虚拟机里的后台应用";
   static final String ARG = "um_mem_flow";
@@ -66,9 +66,9 @@ class MemFlow {
   /** 控制台里这样的行才说明可能和它有关：内核自己停了、内存页记错了、它的代码报警。手机在紧张时它几秒就还一次，光看「刚还过」会把别的毛病都算给它 */
   private static final Pattern CLUE = Pattern.compile("Kernel panic - not syncing: (?!Attempted to kill init)|BUG: (?:Bad |unable to handle|kernel NULL)|kernel BUG at |WARNING: .*\\bum_(?:give_back|mem_flow)\\b");
 
-  /** 开机时带的参数：听哪个文件；解压过的数据不再另留一份压缩的（读 128 KB 会留 1–2 块 4 KB，占文件缓存的 3–7%，按厂商镜像里的真文件算的） */
+  /** 开机时带的参数：听哪个文件。um_erofs_cache=0（解压过的数据不再另留一份压缩的）不一起带：一次只变一样，想试写在附加内核参数里 */
   static List<String> args(File ctl) {
-    return Arrays.asList(ARG + "=" + ctl.getPath(), "um_erofs_cache=0");
+    return Arrays.asList(ARG + "=" + ctl.getPath());
   }
 
   static File file(File vmDir) {
@@ -101,7 +101,7 @@ class MemFlow {
   /** 正在随时还空闲的：开着，而且内核最近答过话。{@link MemGive} 在前台就不用动了 */
   boolean working() {
     Session s = cur;
-    return s != null && s.running && s.heardAt >= 0 && s.lost < MAX_LOST && now() - s.heardAt <= LIVE_MS && prefs.getBoolean(PREF, true);
+    return s != null && s.running && s.heardAt >= 0 && s.lost < MAX_LOST && now() - s.heardAt <= LIVE_MS && prefs.getBoolean(PREF, false);
   }
 
   /** 现在全归它管：连丢缓存也开着。{@link MemGive} 看见是真，在哪里都不动 */
@@ -152,14 +152,14 @@ class MemFlow {
     }
     if (other || s.clue == null || s.gaveAt < 0 || now() - s.gaveAt > SUSPECT_MS) return;
     int n = prefs.getInt(BAD_PREF, 0) + 1;
-    prefs.edit().putInt(BAD_PREF, n).putBoolean(PREF, n < MAX_BAD && prefs.getBoolean(PREF, true)).apply();
-    io.log(MemGive.LOG + "刚还过内存，内核就出错停了（" + s.clue + "），连着第 " + n + " 次" + (n < MAX_BAD ? "" : "，不知道和它有没有关系，先把「" + TITLE + "」关掉（开发者选项里可以再打开）"));
+    prefs.edit().putInt(BAD_PREF, n).putBoolean(PREF, n < MAX_BAD && prefs.getBoolean(PREF, false)).apply();
+    io.log(MemGive.LOG + "刚还过内存，内核就出错停了（" + s.clue + "），连着第 " + n + " 次" + (n < MAX_BAD ? "" : "，不知道和它有没有关系，先把「" + TITLE + "」关掉（开发者选项「" + MakerBoost.TITLE + "」里重新选一次就打开）"));
   }
 
   /** 是自动关掉的：每次开机说一声，不然摘要里看不出为什么没有它 */
   void sayOff() {
     int n = prefs.getInt(BAD_PREF, 0);
-    if (n >= MAX_BAD && !prefs.getBoolean(PREF, true)) io.log(MemGive.LOG + "「" + TITLE + "」以前连着 " + n + " 次刚还过就出错停了，自动关掉了，这次没带");
+    if (n >= MAX_BAD && !prefs.getBoolean(PREF, false)) io.log(MemGive.LOG + "「" + TITLE + "」以前连着 " + n + " 次刚还过就出错停了，自动关掉了，这次没带");
   }
 
   long now() {
@@ -293,7 +293,7 @@ class MemFlow {
       MemPlan.Host h = new MemPlan.Host(io.phone(), swapFree(proc));
       boolean desktop = io.desktop();
       plan.cache = prefs.getBoolean(CACHE_PREF, false);
-      String no = !prefs.getBoolean(PREF, true) ? "开关关着" : now < quiet ? "老办法正在还" : io.busy();
+      String no = !prefs.getBoolean(PREF, false) ? "开关关着" : now < quiet ? "老办法正在还" : io.busy();
       if (pending && asking && (no != null || dropping && !plan.cache)) cancel();  // 关了开关、开始测试或者拍快照：正做着的也停下
       if (pending && now - sentAt >= LOST_MS) {
         if (heardAt >= 0 && ++lost == MAX_LOST) io.log(MemGive.LOG + "内核连着 " + MAX_LOST + " 次没答（" + (now - heardAt) / 1000 + " 秒），交回老办法");
