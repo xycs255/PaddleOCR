@@ -550,7 +550,7 @@ public class RomImportTest {
   @Test public void collectsOnEveryBoot() throws Exception {
     for (String s : new String[] {RomLog.command("log"), RomLog.stopCommand()}) assertTrue(s, s.contains("/mnt/vendor/vmlog/romlog/") && !s.contains("/mnt/vmshare"));
     File d = dir.newFolder("romlog"), bin = dir.newFolder("bin"), cat = new File(bin, "logcat");
-    put(cat, "#!/bin/sh\necho run >>" + d + "/runs\ntouch " + d + "/stop\n");
+    put(cat, "#!/bin/sh\ncase \"$*\" in *\"-b all\"*) echo run >>" + d + "/runs; touch " + d + "/stop;; esac\n");  // 数进程的那一份（starts）不算
     assertTrue(cat.setExecutable(true));
     String sh = new String(Files.readAllBytes(new File("src/main/assets/" + RomLog.ASSET).toPath()), StandardCharsets.UTF_8);
     assertTrue(sh.contains("D=/mnt/vendor/vmlog/romlog\n") && sh.contains(" /dev/.romlog "));

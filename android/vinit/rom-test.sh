@@ -276,6 +276,27 @@ rom warn passwd /vendor/etc/passwd 打不开（Invalid argument）
 rom done ok=3 warn=8 fail=0
 L
 
+echo "== 开机广播少叫醒几个（App 的 RomCalm）"
+# 名单从 RomCalm.java 里取，拼成 App 写的那一长行：vinit 要照单收下
+JAVA="$HERE/../../bench/android/app/src/main/java/com/xycs/vmbench/rom/RomCalm.java"
+CALM="$(sed -n 's/^      "\([a-zA-Z0-9._]*\) \([a-zA-Z0-9._]*\)".*/<component-override package="\1"><component class="\2" enabled="false"\/><\/component-override>/p' "$JAVA" | tr -d '\n')"
+if [ "$(grep -o '<component ' <<<"$CALM" | wc -l)" -ge 5 ]; then ok "[calm] 名单"; else no "[calm] 从 RomCalm.java 里取不到名单"; fi
+calm() {  # 哪一种 计划里 file 那一行
+    printf 'vmrom 1\nempty /mnt/vendor/my_company\nbind /mnt/vendor/my_company /my_company\nprop %s\n%s\nend\n' "$(sed -n 's/.*QUEUES = "\(.*\)";/\1/p' "$JAVA")" "$2" > "$T/plan"
+    expect "$1" 0 "$MAIN"
+}
+calm calm "file /mnt/vendor/my_company/etc/sysconfig/com.vm.boot.xml <config>$CALM</config>"
+if [ "$(sed -n 's/^CALM //p' "$T/log")" = "<config>$CALM</config>" ]; then ok "[calm] 内容"; else no "[calm] 内容不一样"; fi
+rom_log calm <<'L'
+rom plan lines=4
+rom ok empty /mnt/vendor/my_company
+rom ok bind /my_company
+rom ok file /mnt/vendor/my_company/etc/sysconfig/com.vm.boot.xml
+rom bg cpus=0-3
+rom ok prop /mnt/vendor/my_company/build.prop 1 条
+rom done ok=4 warn=0 fail=0
+L
+
 echo "== 十六块盘"
 { printf 'vmrom 1\n'; for i in 1 2 3 4 5 6 7 8 9; do echo "disk my_$i /mnt/vendor/my_$i"; done; printf '%s\nend\n' "$APEX"; } > "$T/plan"
 expect many 0 "$MAIN my_1=my_product my_2=my_stock my_3=my_product my_4=my_stock my_5=my_product my_6=my_stock my_7=my_product my_8=company my_9=my_stock vndksrc=vndksrc userdata=junk init_boot=junk"

@@ -119,6 +119,7 @@ public class RomSlotTest {
   public void leanStopsAppsAndAnimations() throws Exception {
     RomSlot s = slot();
     List<String> on = new ArrayList<>(Arrays.asList(s.plan(true).split("\n"))), off = Arrays.asList(s.plan(false).split("\n"));
+    on.removeIf(l -> l.contains("/com.vm.boot.xml ") || l.equals("prop " + RomCalm.QUEUES));  // 见 RomCalmTest
     String head = "file /mnt/vendor/my_company/etc/config/com.vm.apps.xml ", xml = null;
     for (String l : on) if (l.startsWith(head)) xml = l.substring(head.length());
     assertNotNull(xml);

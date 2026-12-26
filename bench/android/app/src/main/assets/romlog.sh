@@ -9,9 +9,77 @@ D=/mnt/vendor/vmlog/romlog
 if [ "$1" = log ]; then
   mkdir /dev/.romlog 2>/dev/null || exit 0  # 控制台退出过会再起来一次：每次开机只收一份
   rm -f $D/stop  # 上次开机收完了留下的；系统自己重启不换目录
+  sh $0 starts &
   # logd 被厂商的脚本重启、或者还没起来时 logcat 会退出，过一秒接着收；-f 到已有的文件时它从上次的时间接着写
   while [ ! -e $D/stop ]; do
     logcat -b all -v threadtime -f $D/boot.txt -r 4096 -n 7 2>>$D/logcat-err.txt
+    sleep 1
+  done
+  exit 0
+fi
+
+# 由 log 顺手带起来：开机后每 10 秒拉起几个进程、各由什么拉起、没了几个，写进 diag-starts.txt。在虚拟机里边收边数，
+# 系统日志太长、分享时中间略去的那一段也算得到。开机广播要等解锁才发，所以一直数到不用再收。没有动静的 10 秒不写
+if [ "$1" = starts ]; then
+  O=$D/diag-starts.txt
+  {
+    echo "== 每 10 秒拉起几个进程（开机后的秒数）"
+    q=$(getprop persist.sys.activity_manager_native_boot.bcast_max_running_process_queues)
+    echo "同时收广播的进程上限 ${q:-没有设（平常是 4）}，开机时不叫醒的接收者 $(cat /mnt/vendor/my_company/etc/sysconfig/com.vm.boot.xml 2>/dev/null | grep -o '<component ' | wc -l) 个"
+  } >>$O
+  now=$(date +%s) up=$(cut -d. -f1 /proc/uptime) from=0
+  while [ ! -e $D/stop ]; do
+    logcat -b events,system -v threadtime -v epoch am_proc_start:I am_proc_died:I am_kill:I BroadcastQueue:I '*:S' 2>/dev/null |
+    awk -v base=$((now - up)) -v from=$from -v stop=$D/stop '
+      function one(n, what) { if (n) list = list (list == "" ? "" : "、") what " " n }
+      function flush() {
+        if (up + gone && cur * 10 >= from) {  # logcat 断过再接时从头给，写过的不再写，数还要接着数
+          list = ""; one(boot, "开机广播"); one(cast, "别的广播"); one(serv, "服务"); one(prov, "内容提供者"); one(act, "界面"); one(etc, "别的")
+          s = (cur * 10) "-" (cur * 10 + 10) " 秒：拉起 " (up + 0) (up ? "（" list "）" : "")
+          list = ""; one(okill, "厂商清理"); one(crash, "崩溃"); one(sys, "系统收的"); one(self, "自己退的")
+          s = s "，没了 " (gone + 0) (gone ? "（" list "）" : "") (brief ? "，其中 " brief " 个起来不到一分钟" : "")
+          print s (up ? "：" names (up > 10 ? " 等" : "") : "")
+          fflush()
+        }
+        up = gone = boot = cast = serv = prov = act = etc = okill = crash = sys = self = brief = 0
+        names = ""
+      }
+      function dead(pid) { gone++; allgone++; if ((pid in born) && t - born[pid] < 60) brief++; delete born[pid] }
+      (getline x < stop) >= 0 { exit }
+      { t = $1 - base; if (int(t / 10) != cur) { flush(); cur = int(t / 10) } }
+      / am_proc_start *: \[/ {
+        sub(/^[^[]*\[/, ""); split($0, f, ",")
+        up++; all++; born[f[2]] = t; delete dying[f[2]]
+        if (up <= 10) names = names (up > 1 ? " " : "") f[4]
+        if (f[5] == "broadcast") { if ($0 ~ /callingAction = [A-Za-z0-9_.]*BOOT_COMPLETED/) boot++; else cast++ }
+        else if (f[5] == "service") serv++
+        else if (f[5] == "content provider") prov++
+        else if (f[5] ~ /activity/) act++
+        else etc++
+        next
+      }
+      / am_kill *: \[/ {
+        sub(/^[^[]*\[/, ""); split($0, f, ",")
+        if (f[2] in dying) next
+        dying[f[2]] = 1; dead(f[2])
+        if ($0 ~ /o-kill/) okill++; else if (f[5] ~ /^crash/) crash++; else sys++
+        next
+      }
+      / am_proc_died *: \[/ {
+        sub(/^[^[]*\[/, ""); split($0, f, ",")
+        if (f[2] in dying) delete dying[f[2]]; else { dead(f[2]); self++ }
+        next
+      }
+      /BOOT_COMPLETED_BROADCAST_COMPLETION_LATENCY_REPORTED/ && t >= from {
+        a = $0; sub(/.* action:/, "", a); sub(/ .*/, "", a)
+        l = $0; sub(/.* completeLatency:/, "", l)
+        r = $0; sub(/.* receiversSize:/, "", r)
+        printf "%d 秒：%s 发完，%d 个接收者用了 %.1f 秒；开机到这时一共拉起 %d，没了 %d\n", t, a, r, l / 1000, all, allgone
+        fflush()
+      }
+      END { flush() }' >>$O
+    from=$(sed -n 's/^[0-9]*-\([0-9]*\) 秒：.*/\1/p' $O | tail -1)
+    from=${from:-0}
     sleep 1
   done
   exit 0

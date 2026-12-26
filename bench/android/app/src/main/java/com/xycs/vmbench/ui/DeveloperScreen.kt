@@ -78,7 +78,7 @@ private fun BootSection(changed: () -> Unit) {
         changed()
       })
     ToggleRow(VmEngine.LEAN_TITLE, "默认开，还没在手机上验证过。只管导入的一加、OPPO、realme 系统，让桌面顺一点：关掉毛玻璃和部分动画，再停掉十几个在虚拟机里用不上的后台应用（高通的基带、定位这些，还有厂商自己的日志上报、网络加速、游戏助手）。" +
-      "关掉就是两件都不做，停掉的应用会回来，但和新装的一样，它们自己的数据是空的。下次开机生效",
+      "解锁后那一阵，几个用不上的服务也不再被叫起来，同时收开机广播的应用少一半。关掉就是都不做，停掉的应用会回来，但和新装的一样，它们自己的数据是空的。下次开机生效",
       p.getBoolean(VmEngine.LEAN_PREF, true), { on ->
         p.edit().putBoolean(VmEngine.LEAN_PREF, on).apply()
         changed()

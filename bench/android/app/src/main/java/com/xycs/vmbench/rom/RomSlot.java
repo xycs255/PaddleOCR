@@ -253,6 +253,7 @@ public final class RomSlot {
     }
     for (String l : group) b.append("group ").append(l).append('\n');
     for (String l : user) b.append("passwd ").append(l).append('\n');
+    RomCalm.plan(b, lean);
     return b.append("end\n").toString();
   }
 
