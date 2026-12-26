@@ -92,7 +92,9 @@ private fun InsideRows(c: VmConfig, running: Boolean) {
 private fun BootRows(c: VmConfig, running: Boolean, rev: MutableIntState) {
   rev.intValue
   AppState.tick
+  // 都在 ListGroup 外面读好：写在它里面的话，它的参数没变就整块跳过，开关停在旧样子
   val (boot, enter, net) = Triple(c.autoBoot, c.autoEnter, c.net)
+  val adb = c.adbForward
   Column {
     SectionTitle("开机和连接")
     ListGroup {
@@ -103,7 +105,7 @@ private fun BootRows(c: VmConfig, running: Boolean, rev: MutableIntState) {
       ToggleRow("开好后进入画面", null, enter, { saveCfg(c, rev) { c.autoEnter = it } }, leading = Ic.Screen)
       RefreshRow(c) { rev.intValue++ }
       ToggleRow("上网", if (running) "通过你的手机上网。改了下次开机生效" else "通过你的手机上网", net, { saveCfg(c, rev) { c.net = it } }, leading = Ic.Globe)
-      AdbForwardRows(c) { saveCfg(c, rev) { c.adbForward = it } }
+      AdbForwardRows(net, adb) { saveCfg(c, rev) { c.adbForward = it } }
     }
   }
 }

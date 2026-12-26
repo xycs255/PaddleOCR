@@ -36,7 +36,7 @@ fun KernelScreen() {
   AppPage(header = { BackHeader("内核与启动", sub = "所有虚拟手机共用，下次开机生效") }, imeSafe = true) {
     item("cur") { KernelCurrent() }
     item("args") { Column(Modifier.fillMaxWidth()) { KernelArgs() } }
-    item("opts") { Column(Modifier.fillMaxWidth()) { KernelBootOptions() } }
+    item("opts") { Column(Modifier.fillMaxWidth()) { LiveTick { KernelBootOptions() } } }
   }
 }
 
@@ -94,7 +94,6 @@ private fun KernelArgs() {
 /** 开机选项：所有虚拟手机共用，下次开机生效。安全模式那个开关开机时由引擎取走写回关，所以跟着 tick 重读 */
 @Composable
 private fun KernelBootOptions() {
-  AppState.tick
   fun set(key: String, on: Boolean) {
     store.prefs().edit().putBoolean(key, on).apply()
     AppState.refresh()

@@ -5,10 +5,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
@@ -17,14 +14,15 @@ import androidx.compose.ui.unit.dp
 
 @Composable
 fun DeveloperScreen() {
-  var rev by remember { mutableIntStateOf(0) }
+  // 改完必须走 tick：下面几块的参数没变，只加一个本页的计数，LiveTick 里的内容会被 Compose 跳过，开关停在旧样子
+  val changed = { AppState.refresh() }
   AppPage(header = { BackHeader("开发者选项") }) {
     item("remotelab") { Column(Modifier.fillMaxWidth()) { RemoteLabEntry() } }
-    item("boot") { Column(Modifier.fillMaxWidth()) { LiveTick { rev; BootSection { rev++ } } } }
-    item("accel") { Column(Modifier.fillMaxWidth()) { LiveTick { rev; AccelSection { rev++ } } } }
+    item("boot") { Column(Modifier.fillMaxWidth()) { LiveTick { BootSection(changed) } } }
+    item("accel") { Column(Modifier.fillMaxWidth()) { LiveTick { AccelSection(changed) } } }
     item("warn") { LimitNote() }
-    item("gfx") { Column(Modifier.fillMaxWidth()) { LiveTick { rev; GfxSection { rev++ } } } }
-    item("tests") { Column(Modifier.fillMaxWidth()) { LiveTick { rev; TestSection() } } }
+    item("gfx") { Column(Modifier.fillMaxWidth()) { LiveTick { GfxSection(changed) } } }
+    item("tests") { Column(Modifier.fillMaxWidth()) { LiveTick { TestSection() } } }
     item("perf") { LiveTick { PerfBox() } }
   }
 }
