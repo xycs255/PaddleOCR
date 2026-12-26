@@ -3,6 +3,7 @@
 #   check-gfx.sh proto   只测缓冲服务的协议和相机画面的转换（几秒，只要 g++ 和 zlib）
 #   check-gfx.sh         再编云端版渲染器，用假的 AHardwareBuffer 把 AhbColorBuffer 整条路走一遍
 #                        （要 libegl1 libgles2 libegl-mesa0；第一次编约 20 分钟），再问一遍显示模式表
+#   check-gfx.sh present 跑到送显为止：老路、合成和送显一次做完、直接送手机的合成器，眼前的画面要一样（要 Xvfb、libx11-dev）
 #   check-gfx.sh modes   只问显示模式表（刷新率）和传感器、定位、相机的服务，再看相机的画面、客户机的 CPU 画的缓冲能不能显示出来
 # 证明不了的：真 Adreno 上 AHB 的布局、缓存一致性、dma-buf 能不能被客户机的驱动导入，只有手机能看。
 set -euo pipefail
@@ -23,6 +24,26 @@ for san in address,undefined thread; do
   "$T/proto"
 done
 fi
+if [ "${1:-}" != modes ]; then
+echo "== 跟着手机的 vsync：相位"
+vp() { g++ -std=c++20 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DPACE_H="\"$1\"" "$HERE/vsyncpace_test.cpp" -o "$T/vp"; }
+vp "$HERE/../vsyncpace.h"; "$T/vp"
+# 故意改坏一处，测试必须看得出来
+broken() {
+  sed "$1" "$HERE/../vsyncpace.h" > "$T/bad.h"
+  ! cmp -s "$T/bad.h" "$HERE/../vsyncpace.h" || { echo "失败 没改成：$1"; exit 1; }
+  vp "$T/bad.h"
+  ! "$T/vp" > /dev/null 2>&1 || { echo "失败 改坏了没看出来：$1"; exit 1; }
+}
+broken 's/mPhase = wrap(mPhase + step/mPhase = wrap(mPhase - step/'   # 往反方向挪
+broken 's/off.size() \/ 10/off.size() \/ 2/g'                         # 只看平均，不看慢的
+broken 's/wrap(late - mTarget, mPeriod)/wrap(mean, mPeriod)/'         # 贴着期限
+broken 's/kStep = 200000/kStep = 2000000/'                            # 挪得太猛
+broken 's/< 0.3 \* mPosts.size()/< 0/'                                # 没有规律也挪
+broken 's/mPosts.size() < 20/mPosts.empty()/'                         # 几帧也算
+broken 's/            mPhase = 0;/            ;/'                     # 换了刷新率不重来
+echo "  7 种改坏的都看得出来"
+fi
 [ "${1:-}" = proto ] && exit 0
 
 "$HERE/../build.sh" host > "$T/build.log" 2>&1 || { tail -40 "$T/build.log"; exit 1; }
@@ -39,10 +60,42 @@ echo "== 传感器、定位、相机"
 EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 timeout 120 "$W/build-host/dev_test" > "$T/dev.out" 2> "$T/dev.err" \
   || { grep '^失败' "$T/dev.err" || tail -30 "$T/dev.err"; exit 1; }
 tail -1 "$T/dev.err"
-# 同一个假库顶替三个名字，其余函数落到它依赖的真 Mesa 上
+# 同一个假库顶替四个名字，其余函数落到它依赖的真 Mesa 上
 mkdir "$T/lib"
-for n in libEGL.so libGLESv2.so libnativewindow.so; do ln -s "$W/build-host/libfake_ahb.so" "$T/lib/$n"; done
+for n in libEGL.so libGLESv2.so libnativewindow.so libandroid.so; do ln -s "$W/build-host/libfake_ahb.so" "$T/lib/$n"; done
 gcc -shared -fPIC -O1 -Wall -Wextra -Werror "$HERE/fake_cores.c" -o "$T/fake_cores.so" -ldl
+present() {  # 名字 模式 [环境变量=值 …]。present_gl_test：画面经过真的 X 窗口、假的手机合成器，看用户眼前是什么
+  local n=$1 m=$2 rc=0
+  shift 2
+  env DISPLAY=:$XN LIBGL_ALWAYS_SOFTWARE=1 vblank_mode=0 LP_NUM_THREADS=1 LD_LIBRARY_PATH="$T/lib" "$@" \
+    timeout 120 "$W/build-host/present_gl_test" "$m" > "$T/$n.out" 2> "$T/$n.err" || rc=$?
+  grep -a -E '^失败|^present_gl_test' "$T/$n.err" || true
+  [ $rc = 0 ] || { echo "$n：退出码 $rc"; tail -30 "$T/$n.err"; exit 1; }
+  grep -a '^画面' "$T/$n.out" > "$T/$n.shown"
+  # 每一步眼前的画面都要和老路（先合成、再送显、画到窗口上）一样
+  [ $n = old ] || cmp "$T/old.shown" "$T/$n.shown"
+}
+if command -v Xvfb > /dev/null && ninja -C "$W/build-host" present_gl_test > "$T/build.log" 2>&1; then
+  XN=$((100 + $$ % 800))
+  Xvfb :$XN -screen 0 640x640x24 > /dev/null 2>&1 & XPID=$!
+  trap 'kill $XPID; rm -rf "$T"' EXIT
+  sleep 1
+  echo "== 送显：老路"; present old off VMGFX_ONE_GO=0
+  echo "== 送显：合成和送显一次做完"; present onego off
+  echo "== 送显：直接送手机的合成器"; present direct on
+  echo "== 送显：直接送，再和一次做完分开"; present direct2 fail VMGFX_ONE_GO=0
+  for f in FAKE_SC_FAIL=layer FAKE_SC_FAIL=transaction "FAKE_SC_FAIL=hold HOLD=1 LATE=1" FAKE_AHB_FAIL=display FAKE_AHB_FAIL=nofence \
+           FAKE_AHB_FAIL=dup FAKE_AHB_FAIL=image; do
+    echo "== 送显：退回 $f"; present "p-$(echo "$f" | tr -c 'A-Za-z\n' _)" fail $f
+  done
+  mkdir "$T/noandroid"
+  for n in libEGL.so libGLESv2.so libnativewindow.so; do ln -s "$W/build-host/libfake_ahb.so" "$T/noandroid/$n"; done
+  echo "== 送显：安卓 10 以前（没有 ASurfaceControl）"; present noapi fail LD_LIBRARY_PATH="$T/noandroid"
+  [ "${1:-}" = present ] && exit 0
+else
+  grep -q "unknown target" "$T/build.log" || ! command -v Xvfb > /dev/null || { tail -40 "$T/build.log"; exit 1; }
+  echo "== 送显：跳过（要 Xvfb 和 libx11-dev）"
+fi
 cam() {  # 程序 模式 库目录 核数（空 = 不改）。cam_gl_test：相机的画面显示出来；fetch_gl_test：客户机的 CPU 画的缓冲显示出来
   echo "== $1 $2${4:+，当有 $4 个核}"
   # 驱动和显示库在进程退出时不还内存，查漏的关掉

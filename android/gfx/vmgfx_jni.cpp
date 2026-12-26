@@ -125,6 +125,12 @@ extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_inputNative(JNIEnv
     return vmgfx_input(buf, count);
 }
 
+extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_nativeVsync(JNIEnv*, jclass, jlong deadline, jlong period) {
+    return vmgfx_vsync(deadline, period);
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_nativePaintWindow(JNIEnv*, jclass) { return vmgfx_paint_window(); }
+
 // 缓冲服务（/dev/vmbuf 的宿主一端），见 vmgfx.h
 extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_nativeVmbufListen(JNIEnv* env, jclass, jstring path) {
     if (!path) return -EINVAL;
