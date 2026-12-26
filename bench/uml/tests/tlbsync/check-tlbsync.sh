@@ -5,6 +5,7 @@
 # The kernel's own code is cut out as it is (cut.py) and runs around
 #   sync_test.c   threads that map, unmap, protect, reclaim and fault in one mm, with a host that is a table: budgets of
 #                 1, 2, 3 host calls per lock, a host that refuses, all the ways a page could stay mapped
+#                 reclaimed pages leave real swap entries (vm.zram): each must come back as the slot it was, once
 #   kern_test.c   the real mmap() and the real vm.max_map_count: a guest larger than that, and init_mm's mappings
 #   entry_test.c  processes that lose and get CPUs while their pages are reclaimed without a signal to them
 #   order_test.py the barriers of cohost_shoot_skip in every order arm64 may run them in

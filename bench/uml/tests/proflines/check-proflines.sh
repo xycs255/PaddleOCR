@@ -1,5 +1,5 @@
 #!/bin/bash
-# check-proflines.sh - host unit test of the "cohost: profile faults|locks|flushes|mem" lines (kernel/cohost_prof.c) and of
+# check-proflines.sh - host unit test of the "cohost: profile faults|locks|flushes|mem|mem2" lines (kernel/cohost_prof.c) and of
 #   "cohost: maps:" (kernel/maps_count.c, os_each_mapping()), cloud only. The kernel's code is cut out as it is (cut.py);
 #   lines_test.c says what is checked. Then ways to break it (MUT in cut.py), each of which must be noticed.
 #

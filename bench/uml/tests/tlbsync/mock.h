@@ -21,7 +21,8 @@
 #define TASK_SIZE (1UL<<41)
 #define PAGE_ALIGN(a) (((a)+PAGE_SIZE-1)&PAGE_MASK)
 typedef unsigned long long u64, __u64; typedef unsigned long phys_t;
-typedef struct{unsigned long pte;}pte_t; typedef struct{unsigned long pmd;}pmd_t; typedef struct{unsigned long pud;}pud_t;
+typedef struct{unsigned long pte;}pte_t;
+typedef struct{unsigned long val;}swp_entry_t; typedef struct{unsigned long pmd;}pmd_t; typedef struct{unsigned long pud;}pud_t;
 typedef struct{unsigned long pgd;}pgd_t; typedef struct{pgd_t pgd;}p4d_t; typedef struct{unsigned long pgprot;}pgprot_t;
 #define pmd_val(x) ((x).pmd)
 #define __pmd(x) ((pmd_t){(x)})

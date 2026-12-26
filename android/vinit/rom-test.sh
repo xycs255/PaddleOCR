@@ -25,10 +25,10 @@ order="$(awk '
     on && /^}/ { exit }' "$HERE/vinit.c")"
 if [ "$order" = "load loop skip mount debug_ramdisk run setup_root " ]; then ok "main() 里的顺序"; else no "main() 里的顺序：$order"; fi
 
-# ---- 编译：现在的 vinit.c，和去掉带 rom、id 的那几行的（对照：没有计划时要一模一样） ----
+# ---- 编译：现在的 vinit.c，和去掉带 rom、id、zram 的那几行的（对照：没有计划时要一模一样） ----
 CF=(-std=gnu11 -Wall -Wextra -Werror -Wno-return-type -Wno-unused-function -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all)
 gcc "${CF[@]}" -o "$T/new" "$HERE/rom-test.c" & P=$!
-grep -vE '\b(rom|id)_|\b(rom|id)\.h' "$HERE/vinit.c" | sed "s#\"\.\./#\"$HERE/../#" > "$T/base.c"
+grep -vE '\b(rom|id|zram)_|\b(rom|id|zram)\.h' "$HERE/vinit.c" | sed "s#\"\.\./#\"$HERE/../#" > "$T/base.c"
 gcc "${CF[@]}" -DBASE -DVINIT="\"$T/base.c\"" -o "$T/base" "$HERE/rom-test.c"
 wait $P
 
@@ -298,6 +298,29 @@ rom warn prop /my_company/build.prop 盖不上（File exists）
 rom warn group /vendor/etc/group 打不开（No such file or directory）
 rom warn passwd /vendor/etc/passwd 打不开（Invalid argument）
 rom done ok=3 warn=8 fail=0
+L
+
+echo "== 开机广播少叫醒几个（App 的 RomCalm）"
+# 名单从 RomCalm.java 里取，拼成 App 写的那一长行：vinit 要照单收下
+JAVA="$HERE/../../bench/android/app/src/main/java/com/xycs/vmbench/rom/RomCalm.java"
+CALM="$(sed -n 's/^      "\([a-zA-Z0-9._]*\) \([a-zA-Z0-9._]*\)".*/<component-override package="\1"><component class="\2" enabled="false"\/><\/component-override>/p' "$JAVA" | tr -d '\n')"
+if [ "$(grep -o '<component ' <<<"$CALM" | wc -l)" -ge 5 ]; then ok "[calm] 名单"; else no "[calm] 从 RomCalm.java 里取不到名单"; fi
+FEW="$(sed -n '/ FEW = /s/AM + "/\n/gp' "$JAVA" | sed -n 's/^\([a-z_]*=[0-9]*\)".*/prop persist.sys.activity_manager_native_boot.\1/p')"
+if [ "$(wc -l <<<"$FEW")" = 2 ]; then ok "[calm] 两个属性"; else no "[calm] 从 RomCalm.java 里取不到属性"; fi
+calm() {  # 哪一种 计划里 file 那一行。两个开关都打开的样子
+    printf 'vmrom 1\nempty /mnt/vendor/my_company\nbind /mnt/vendor/my_company /my_company\n%s\n%s\nend\n' "$FEW" "$2" > "$T/plan"
+    expect "$1" 0 "$MAIN"
+}
+calm calm "file /mnt/vendor/my_company/etc/sysconfig/com.vm.boot.xml <config>$CALM</config>"
+if [ "$(sed -n 's/^CALM //p' "$T/log")" = "<config>$CALM</config>" ]; then ok "[calm] 内容"; else no "[calm] 内容不一样"; fi
+rom_log calm <<'L'
+rom plan lines=5
+rom ok empty /mnt/vendor/my_company
+rom ok bind /my_company
+rom ok file /mnt/vendor/my_company/etc/sysconfig/com.vm.boot.xml
+rom bg cpus=0-3
+rom ok prop /mnt/vendor/my_company/build.prop 2 条
+rom done ok=4 warn=0 fail=0
 L
 
 echo "== 十六块盘"

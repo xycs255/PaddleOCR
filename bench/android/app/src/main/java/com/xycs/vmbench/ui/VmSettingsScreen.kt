@@ -37,7 +37,7 @@ fun VmSettingsScreen(c: VmConfig) {
       val on = !running
       Column {
         CpuPart(c.cpus, on) { v -> if (c.cpus != v) saveCfg(c, rev) { c.cpus = v } }
-        MemPart(c.memMb, on) { v -> if (c.memMb != v) saveCfg(c, rev) { c.memMb = v; engine.memHintClear(c) } }
+        MemPart(c.memMb, c.system, on) { v -> if (c.memMb != v) saveCfg(c, rev) { c.memMb = v; engine.memHintClear(c) } }
         ScreenParts(
           c.res, c.dpi, on,
           // 手动 DPI 是按 720 宽设计的：在「固定预设」和「跟随手机」之间切换时改回自动，免得宽度变了密度还停在旧值

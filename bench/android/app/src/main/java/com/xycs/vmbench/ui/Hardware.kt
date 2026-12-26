@@ -56,9 +56,8 @@ internal fun cpuPicks(maxCpus: Int, cores: Int, now: Int): List<Pair<Int, String
   }
 }
 
-/** 能选多少内存：自动、2 GB，和手机放得下的两档大的；说明按占手机内存的多少写。现在选着的不在里面也列出来 */
-internal fun memPicks(totalMb: Long, now: Int): List<Pair<Int, String>> {
-  val auto = VmStore.autoMemMb(totalMb).toInt()
+/** 能选多少内存：自动、2 GB，和手机放得下的两档大的；说明按占手机内存的多少写。现在选着的不在里面也列出来。auto = 「自动」现在给多少 */
+internal fun memPicks(totalMb: Long, now: Int, auto: Int = VmStore.autoMemMb(totalMb).toInt()): List<Pair<Int, String>> {
   val more = listOf(3072, 4096, 6144, 8192, 12288, 16384).filter { it > auto + 512 && it <= maxMem(totalMb) }.take(2)
   val l = ((if (auto > VmStore.MIN_MEM_MB) listOf(VmStore.MIN_MEM_MB) else emptyList()) + more + now).filter { it > 0 }.distinct().sorted()
   return listOf(0 to "${VmStore.memText(auto.toLong())}，推荐") + l.map {
@@ -87,34 +86,34 @@ internal fun CpuPart(cpus: Int, enabled: Boolean, onCpus: (Int) -> Unit) {
   }
 }
 
-private class HostMem(val total: Long, val avail: Long)
+private class HostMem(val total: Long, val avail: Long, val auto: Long, val byFree: Boolean, val system: String)
 
 private var lastMem: HostMem? = null  // 再进来时先用上次问到的，不闪
 
 /** 内存：几档常用的，要别的数点「自己定」拖滑块；太大了会提醒。新建页和这台的设置是同一个 */
 @Composable
-internal fun MemPart(memMb: Int, enabled: Boolean, onMem: (Int) -> Unit) {
+internal fun MemPart(memMb: Int, system: String, enabled: Boolean, onMem: (Int) -> Unit) {
   val p = LocalPal.current
   // 有虚拟机开着（不一定是这一台）：手机可用的内存被它占了一大块，换开这一台前它要先关，不拿来比
   val idle by remember { derivedStateOf { AppState.tick; !engine.running() && !engine.busy } }
   // 手机一共多少、现在可用多少都要问系统（binder）
-  val h = rememberOff(lastMem, idle) { HostMem(store.totalRamMb(), if (idle) store.availRamMb() else 0L).also { lastMem = it } }
+  val h = rememberOff(lastMem?.takeIf { it.system == system }, idle, system) { HostMem(store.totalRamMb(), if (idle) store.availRamMb() else 0L, store.autoMb(system), store.autoByFree(system), system).also { lastMem = it } }
   Column {
     HwTitle(Ic.MemoryBars, "内存", h?.let { "你的手机有 " + VmStore.memText(it.total / 512 * 512) })
     if (h == null) return@Column
     var fine by remember { mutableStateOf(false) }
-    val l = memPicks(h.total, if (fine) 0 else memMb)  // 正在拖的数写在滑块上面，不跟着加一格
+    val l = memPicks(h.total, if (fine) 0 else memMb, h.auto.toInt())  // 正在拖的数写在滑块上面，不跟着加一格
     OptionGroup(
       l.map { Option(if (it.first == 0) "自动" else VmStore.memText(it.first.toLong()), it.second) }, l.indexOfFirst { it.first == memMb }, { onMem(l[it].first) }, UNDER, enabled, "内存",
     )
-    val mem = if (memMb > 0) memMb.toLong() else VmStore.autoMemMb(h.total)
+    val mem = if (memMb > 0) memMb.toLong() else h.auto
     if (fine) {
       Txt("自己定：" + VmStore.memText(mem), Ty.Link, modifier = UNDER)
       MemorySlider(mem.toInt().coerceIn(VmStore.MIN_MEM_MB, maxMem(h.total)), VmStore.MIN_MEM_MB, maxMem(h.total), 512, enabled, onMem, EDGE)
     }
     val warn = MemGive.warn(mem, h.total, h.avail, memMb == 0)
     Row(EDGE.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-      Txt(warn ?: "用到才真正占用", Ty.Small, if (warn != null) p.ink else p.grey, Modifier.weight(1f).padding(top = 8.dp, bottom = 4.dp))
+      Txt(warn ?: if (memMb == 0 && h.byFree) "开机时按手机剩多少内存再定，用到才真正占用" else "用到才真正占用", Ty.Small, if (warn != null) p.ink else p.grey, Modifier.weight(1f).padding(top = 8.dp, bottom = 4.dp))
       if (enabled && !fine) {
         Spacer(Modifier.width(12.dp))
         LinkButton("自己定", { fine = true }, pad = 0.dp)

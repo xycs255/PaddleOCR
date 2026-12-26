@@ -220,6 +220,11 @@ public final class RomSlot {
    * <p>lean = 开发者选项「厂商系统减负」：{@link #LEAN_PROPS}、停掉 {@link #APPS_OFF}、{@link #LEAN_BLANK}。关掉就是原样。
    */
   public String plan(boolean lean) {
+    return plan(lean, false);
+  }
+
+  /** few = 开发者选项「厂商系统：同时收广播的应用减半」，和 lean 各管各的，见 {@link RomCalm#FEW} */
+  public String plan(boolean lean, boolean few) {
     StringBuilder b = new StringBuilder("vmrom 1\n");
     List<String> my = new ArrayList<>();
     for (Part p : parts) if (p.name.startsWith("my_")) {
@@ -254,6 +259,7 @@ public final class RomSlot {
     }
     for (String l : group) b.append("group ").append(l).append('\n');
     for (String l : user) b.append("passwd ").append(l).append('\n');
+    RomCalm.plan(b, lean, few);
     return b.append("end\n").toString();
   }
 
