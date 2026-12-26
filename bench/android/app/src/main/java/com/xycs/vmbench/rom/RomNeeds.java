@@ -36,8 +36,8 @@ public final class RomNeeds {
   }
 
   static final Need[] ALL = {
-      new Need("ICryptoeng", Tier.HANDLED, "没有加密引擎。系统服务第二次起来时主线程等它，减负把去通知它的那个库换成了空的",
-          "libandroid_servers.so 在 start_count 不小于 2 时加载 lib_oplus_security.so；三份日志 5 次，每次 5.0 秒，都在主线程"),
+      new Need("ICryptoeng", Tier.HANDLED, "没有加密引擎。锁屏验证后有别的线程等它，不拖验证；系统服务重来时主线程等它，减负已处理",
+          "libandroid_servers.so 在 start_count 不小于 2 时加载 lib_oplus_security.so；三份日志 5 次，每次 5.0 秒，都在主线程；v160 日志：gatekeeperd 验完才另起线程上报，验证几十毫秒就回"),
       new Need("IOplusProject", Tier.HANDLED, "没有机型信息服务。只有 minidumpreader 会干等，减负把它换成了空的；别处查不到就走",
           "l159：pid 647 等 5 秒后空指针；ProjectManager 接住异常继续"),
       new Need("IRadioConfig", Tier.HANDLED, "没有基带。电话进程每秒来找一次，减负设了 ro.radio.noril", "RadioConfig 没有次数上限；l159 24 次"),

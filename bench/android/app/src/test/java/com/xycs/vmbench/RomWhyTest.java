@@ -145,7 +145,7 @@ public class RomWhyTest {
     assertTrue(t, l[1].startsWith("主线程等了 5.1 秒，1 回，最长 5.1 秒，00:00:04 起，pid 647：IOplusProject，等完就崩了。没有机型信息服务"));
     assertTrue(t, l[2].startsWith("主线程等了 5.0 秒，1 回，最长 5.0 秒，23:59:58 起，pid 838（system_server）：ICryptoeng。没有加密引擎"));
     assertTrue(t, l[3].startsWith("等了 9.0 秒，1 回，") && l[3].contains("package_native"));
-    assertTrue(t, l[4].equals("等了 150 毫秒，1 回，最长 150 毫秒，00:00:13 起，pid 838（system_server）：tethering。表里没有，只记录"));
+    assertTrue(t, l[4].equals("等了 150 毫秒，1 回，最长 150 毫秒，00:00:13 起，pid 838（system_server）：tethering。查一次花得久"));
     assertTrue(t, l[5].equals("00:00:12 起在等，日志里没有结果，pid 700：IOther。表里没有，只记录"));
     assertTrue(t, t.contains("\n查不到就走，不用管：IPerf 9 次\n没见过的，只记录：INobodyKnows 4 次\n"));
     assertFalse(t, t.contains("整机都慢"));

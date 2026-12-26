@@ -94,7 +94,7 @@ final class RomWhy {
     final String name;
     /** 毫秒：等到了的、没等到的、查得慢的加在一起；最长的一回 */
     long ms, max, mainMs;
-    int n, never, came, finds;
+    int n, never, came, slow, finds;
     String first;
     /** 等完一秒内同一个线程就崩了 */
     boolean died;
@@ -160,7 +160,10 @@ final class RomWhy {
     if (tag.equals("service_manager_slow")) {
       Matcher q = LOOKUP.matcher(msg);
       Wait w = q.matches() ? need(q.group(2)) : null;
-      if (w != null) w.add(at, pid, pid.equals(tid), Long.parseLong(q.group(1)));
+      if (w != null) {
+        w.slow++;
+        w.add(at, pid, pid.equals(tid), Long.parseLong(q.group(1)));
+      }
       return;
     }
     if (tag.equals("auditd")) {
@@ -408,7 +411,7 @@ final class RomWhy {
       s.append("，pid ").append(who(w.pids)).append("：").append(LogDigest.cut(RomNeeds.brief(w.name), 100)).append(w.died ? "，等完就崩了" : "").append("。");
       // 等到了的就是有，不说没有
       if (need != null) s.append(w.came > 0 && w.never == 0 && need.tier != RomNeeds.Tier.ORDER ? "等到了，只是来得晚" : need.say);
-      else s.append(w.came > 0 && w.never == 0 ? "等到了，只是来得晚" : "表里没有，只记录");
+      else s.append(w.never > 0 || w.n == 0 ? "表里没有，只记录" : w.came > 0 ? "等到了，只是来得晚" : w.slow == w.n ? "查一次花得久" : "表里没有，只记录");
       s.append('\n');
       if (left > 0 || b.length() + s.length() > WAITS_MAX - 500) left++;
       else b.append(s);
