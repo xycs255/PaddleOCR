@@ -65,7 +65,7 @@ public class RomSlotTest {
     f.gather();
     List<RomReport.Item> l = RomRules.run(f, RomRules.TABLE);
     rep = RomCheck.report(f, l, RomRules.result(l, RomRules.TABLE), 1);
-    return RomSlot.of(f, rep);
+    return rep.slot = RomSlot.of(f, rep);
   }
 
   @Test
@@ -102,7 +102,7 @@ public class RomSlotTest {
         + "apex vndksrc /system/apex/com.android.vndk.current.apex /system_ext/apex com.android.vndk.v34.apex\nvendor-ndk 34\n"
         + "prop ro.soc.model=vsoc_arm64\n"));
     for (byte b : p.getBytes("UTF-8")) assertTrue(b == '\n' || b >= 0x20 && b < 0x7f);  // 纯 ASCII
-    for (String s : l) assertTrue(s, s.matches("vmrom 1|end|(disk|empty|bind|apex|vendor-ndk|prop|file|blank|group|passwd) .+"));
+    for (String s : l) assertTrue(s, s.matches("vmrom 1|end|(disk|empty|bind|overlay|disable|apex|vendor-ndk|prop|file|blank|group|passwd) .+"));
     // zygote 找不到厂商指的那份配置就退出；空值才走原版自己找的路
     assertTrue(p, l.contains("prop media.settings.xml=") && l.contains("prop persist.sys.disable_rescue=true") && l.contains("prop pm.dexopt.boot-after-ota=skip") && l.contains("prop dalvik.vm.heapmaxfree=16m"));
     assertTrue(p, l.contains("file /mnt/vendor/my_company/etc/sysconfig/com.vm.components.xml <config>"
@@ -112,6 +112,161 @@ public class RomSlotTest {
     assertTrue(p, l.contains("file /mnt/vendor/my_company/decouping_wallpaper/default/vm 1") && l.contains("blank /system_ext/etc/criticallog_config.xml"));
     assertTrue(p, p.contains("\nfile /mnt/vendor/my_company/etc/extension/com.vm.oplus-feature.xml <oplus-config><unavailable-oplus-feature name=\"oplus.software.display.color_space_support\"/>"));
     assertTrue(l.size() < 256 && p.length() < 65536);
+    // 挂载表里没有叠加的包（一加 13 就是），多不出一行来
+    assertFalse(p, p.contains("\noverlay ") || p.contains("\ndisable "));
+  }
+
+  // ---- 挂载表里的叠加 ----
+
+  /** 一加 15 那一代（PLR110 也是）的挂载表：my_* 直接挂在根目录，后面九行叠加。名字和选项照公开的那份写的 */
+  private static final String NEW_TABLE;
+
+  static {
+    StringBuilder b = new StringBuilder("# 注释\nsystem /system erofs ro wait,slotselect,avb=vbmeta_system,logical,first_stage_mount\n/dev/block/zram0 none swap defaults zramsize=50%\n");
+    for (String n : "my_product my_manifest my_bigball my_company my_preload my_region my_stock".split(" ")) for (String fs : new String[] {"ext4 ro,barrier=1", "erofs ro"})
+      b.append(n).append(" /").append(n).append(' ').append(fs).append(" wait,slotselect,logical,first_stage_mount,nofail\n");
+    for (String d : "app priv-app lib64 lib".split(" ")) {
+      b.append("overlay-overlay /product/").append(d).append(" overlay ro,seclabel,noatime,redirect_dir=nofollow,userxattr,lowerdir=");
+      for (String n : "my_region my_preload my_product my_stock".split(" ")) b.append('/').append(n).append('/').append(d).append(':');
+      b.append("/product/").append(d).append(" overlayfs_remove_missing_lowerdir\n");
+    }
+    for (String d : "product/etc/permissions product/framework product/media/audio/ui system_ext/media/audio/ringtones system_ext/media/audio/notifications".split(" "))
+      b.append("overlay-overlay /").append(d).append(" overlay ro,seclabel,redirect_dir=nofollow,userxattr,lowerdir=/my_product/product_overlay/").append(d.substring(d.indexOf('/') + 1))
+          .append(":/").append(d).append(" overlayfs_remove_missing_lowerdir\n");
+    NEW_TABLE = b.toString();
+  }
+
+  /** 照 PLR110 的样子：直接挂的 my_*、九行叠加、四个 32 位的后台程序、my_preload 和 my_company 包里没有 */
+  private void likePlr110() throws Exception {
+    for (String n : "my_region my_stock".split(" ")) {
+      t.sys.mkdir(n);
+      t.parts.put(n, new RomKit.MemFs().put("app/A" + n + "/a.apk", "x"));
+    }
+    t.parts.put("my_product", new RomKit.MemFs().put("etc/build.prop", "ro.oplus.x=1\n").put("app/B/b.apk", "x").put("product_overlay/framework/x.jar", "x"));
+    t.parts.put("my_manifest", new RomKit.MemFs().put("build.prop", "ro.build.version.oplusrom=V16.0.10\nro.product.model=PLR110\n"));
+    fstab = NEW_TABLE;
+    RomRulesTest.oplus32(t);
+  }
+
+  @Test
+  public void aRomLikePlr110CanBeImported() throws Exception {
+    String before = slot().plan(true);
+    likePlr110();
+    RomSlot s = slot();
+    assertNull(s.why, s.why);
+    assertEquals(RomReport.Result.YELLOW, rep.result);
+    assertTrue(rep.toText(), rep.toText().contains("\n导入：可以试\n"));
+    RomSlot r = RomSlot.parse(s.text());
+    assertEquals(s.text(), r.text());
+    String p = r.plan(true);
+    assertEquals(s.plan(true), p);
+    // 叠加九行，照表里的先后，紧跟在 my_* 挂好以后
+    String nine = "";
+    for (String d : "app priv-app lib64 lib".split(" "))
+      nine += "overlay /product/" + d + " /my_region/" + d + ":/my_preload/" + d + ":/my_product/" + d + ":/my_stock/" + d + ":/product/" + d + "\n";
+    for (String d : "/product/etc/permissions /product/framework /product/media/audio/ui /system_ext/media/audio/ringtones /system_ext/media/audio/notifications".split(" "))
+      nine += "overlay " + d + " /my_product/product_overlay" + d.substring(d.indexOf('/', 1)) + ":" + d + "\n";
+    assertTrue(p, p.contains("bind /mnt/vendor/my_stock /my_stock\n" + nine + "apex vndksrc "));
+    assertEquals(9, p.split("\noverlay ", -1).length - 1);
+    assertFalse(p, p.contains("\ndisable "));
+    // 除了多出来的分区和叠加，和老的那种一个字也不差
+    assertEquals(before, p.replace(nine, "").replaceAll("(?m)^(disk|bind) .*my_(region|stock)\n", ""));
+    // 事实照原样记下
+    assertEquals(Arrays.asList("my_product /my_product", "my_manifest /my_manifest", "my_bigball /my_bigball", "my_company /my_company", "my_preload /my_preload",
+        "my_region /my_region", "my_stock /my_stock"), s.facts.get("mount"));
+    assertTrue(s.note(), s.note().contains("照挂载表叠加 9 处") && !s.note().contains("没有叠加"));
+  }
+
+  private List<String> over(String rows) throws Exception {
+    String was = fstab;
+    fstab += rows;
+    RomSlot s = slot();
+    fstab = was;
+    assertNull(s.why, s.why);
+    List<String> l = new ArrayList<>();
+    for (String x : s.plan(true).split("\n")) if (x.startsWith("overlay ")) l.add(x.substring(8));
+    return l;
+  }
+
+  @Test
+  public void oneOddRowDoesNotRefuseTheRom() throws Exception {
+    // 只剩一层的绑定、挂到系统目录里的 my_*、几张表里写重了的、写法不同的同一个地方
+    assertEquals(Arrays.asList("/system/other /mnt/vendor/my_product", "/product/x /my_bigball", "/product/y /system/z"), over(
+        "/mnt/vendor/my_product /system/other none bind,ro wait\nmy_bigball /product/x erofs ro wait,logical\nmy_bigball /product/x ext4 ro wait,logical\n/system/z /product/y none bind wait\n"));
+    assertEquals(Arrays.asList("/product/a /my_product/a:/product/a"), over(
+        "overlay /system/product/a overlay ro,lowerdir=//my_product/./a:/my_product/a/:/product/a check\noverlay /product/a overlay lowerdir=/my_product/a:/product/a check\n"));
+    // 芯片那边的、/data 里的来源我们没有：去掉那一层，别的照叠。都没有就不叠
+    assertEquals(Arrays.asList("/product/b /my_product/b:/product/b"), over(
+        "o /product/b overlay lowerdir=/odm/b:/data/b:/my_product/b:/product/b check\no /product/c overlay lowerdir=/odm/c:/vendor/c check\no /product/d overlay lowerdir=/odm/d:/product/d check\n"));
+    // 挂到系统外面去的不挂，记下来
+    fstab += "o /mnt/x overlay lowerdir=/my_product/a:/my_product/b check\nmy_product /mnt/oplus/p erofs ro wait\no /my_company/etc overlay lowerdir=/my_product/a:/my_company/etc check\n";
+    RomSlot s = slot();
+    assertNull(s.why, s.why);
+    assertEquals(Arrays.asList("/mnt/x", "/mnt/oplus/p", "/my_company/etc"), s.facts.get("unmounted"));
+    assertFalse(s.plan(true).contains("overlay "));
+    assertTrue(s.note(), s.note().contains("没有照做的 /mnt/x、/mnt/oplus/p"));
+  }
+
+  /** 真做不到的：说清楚是哪一处，复制出去的有整张表 */
+  @Test
+  public void mountsWeCannotDoAreRefused() throws Exception {
+    String was = fstab;
+    StringBuilder many = new StringBuilder("/my_product/0");
+    for (int i = 1; i < 33; i++) many.append(":/my_product/").append(i);
+    for (String[] c : new String[][] {{"o / overlay lowerdir=/my_product/a:/ check", "/：要换掉整个根目录"}, {"o /system overlay lowerdir=/my_product/a:/system check", "/system：要换掉整个 system"},
+        {"o /product/a$b overlay lowerdir=/my_product/a:/product/a check", "/product/a$b：路径太长，或者有特殊的字符"}, {"o /product/a overlay lowerdir=/my_product/a\\b:/product/a check", "/my_product/a\\b：路径"},
+        {"o none overlay lowerdir=/my_product/a:/product/a check", "none：不是绝对路径"}, {"o /product/a overlay lowerdir=" + many + " check", "/product/a：叠了 33 层"},
+        {"o /product/" + "a".repeat(200) + " overlay lowerdir=/my_product/a:/my_product/b check", "路径太长"}}) {
+      fstab = was + c[0] + "\n";
+      refused(c[1], slot());
+    }
+    fstab = was + "o /product/a overlay lowerdir=" + many.substring(0, many.lastIndexOf(":")) + " check\n";
+    assertNull(slot().why);
+    fstab = was + "overlay /vendor/lib64 overlay lowerdir=/odm/a:/vendor/lib64 check\n";  // 芯片那边的用不到
+    assertNull(slot().why);
+    StringBuilder rows = new StringBuilder(was);
+    for (int i = 0; i < 300; i++) rows.append("o /product/d").append(i).append(" overlay lowerdir=/my_product/a:/product/d").append(i).append(" check\n");
+    fstab = rows.toString();
+    refused("要挂的东西太多", slot());
+    assertTrue(rep.refusal().contains("\no /product/d299 overlay lowerdir=/my_product/a:/product/d299 check\n"));
+  }
+
+  @Test
+  public void theWholeTableIsCopied() throws Exception {
+    likePlr110();
+    fstab += "o   /system \t overlay lowerdir=/my_product/a:/system check\n";
+    refused("要换掉整个 system", slot());
+    String c = rep.refusal();
+    assertTrue(c, c.startsWith("==厂商包不能导入==\n原因：挂载表里有一处现在做不到（/system：要换掉整个 system）\n"));
+    assertTrue(c, c.contains("机型：PLR110\n") && c.contains("\n[/vendor/etc/fstab.qcom]\n") && c.endsWith("\no /system overlay lowerdir=/my_product/a:/system check\n"));
+    for (String l : NEW_TABLE.split("\n")) assertEquals(l, !l.startsWith("#"), c.contains("\n" + l + "\n"));
+    assertTrue(rep.toText().contains("\n导入：不能，挂载表里有一处"));
+    // 太长的有个头，剪贴板放不下几 MB
+    for (int i = 0; i < 1500; i++) fstab += "x" + i + " /data/" + "y".repeat(200) + " ext4 ro wait\n";
+    slot();
+    assertTrue(rep.refusal().length() < 201_000 && rep.refusal().contains("后面的省略了"));
+  }
+
+  /** ROM 文件被改过：不在规矩里的不放进清单，不能让 vinit 停机 */
+  @Test
+  public void badMountFactsAreLeftOut() throws Exception {
+    String s = slot().text(), p = RomSlot.parse(s).plan(true);
+    for (String bad : new String[] {"/vendor/a /my_a", "/system /my_a", "/product/../vendor /my_a", "/product/a /my_a:", "/product/a /data/a", "/product/a", "/product/a /my_a /my_b", "/my_company/a /my_a:/my_b",
+        "/product/a /my_a:/proc/self/fd/3", "/product//a /my_a", "/product/a. /my_a:/vendor"})
+      assertEquals(bad, p, RomSlot.parse(s.replace("end\n", "overlay " + bad + "\nend\n")).plan(true));
+    assertTrue(RomSlot.parse(s.replace("end\n", "overlay /product/a. /my_a:/mnt/vendor/my_b/c\nend\n")).plan(true).contains("\noverlay /product/a. /my_a:/mnt/vendor/my_b/c\n"));
+  }
+
+  /** 真会起来的 32 位服务：清单里停掉它 */
+  @Test
+  public void services32AreStopped() throws Exception {
+    t.sys.put("system/bin/old", RomRulesTest.arm32()).put("system/etc/init/old.rc", "service old /system/bin/old\n  class main\nservice off /system/bin/old\n  disabled\n");
+    RomSlot s = slot();
+    assertNull(s.why, s.why);
+    assertTrue(s.plan(true), s.plan(true).contains("\ndisable /system/etc/init/old.rc old\napex "));
+    assertEquals(1, s.plan(true).split("\ndisable ", -1).length - 1);
+    for (String bad : new String[] {"/vendor/etc/init/a.rc a", "/system/etc/init/../a.rc a", "/system/etc/init/a.rc a/b", "/system/etc/init/a.rc", "/system/etc/init/" + "a".repeat(200) + ".rc a", "/system/x/etc/init/a.rc a"})
+      assertEquals(bad, s.plan(true), RomSlot.parse(s.text().replace("end\n", "stop32 " + bad + "\nend\n")).plan(true));
   }
 
   /** 开发者选项「厂商系统减负」：动画最低一档、停一批用不上的应用。关着就两行都没有，别的一字不差 */
@@ -258,17 +413,6 @@ public class RomSlotTest {
     t.sys.mkdir(n);
     t.parts.put(n, new RomKit.MemFs().put("etc/build.prop", "d=1\n"));
     fstab += n + " /mnt/vendor/" + n + " erofs ro wait,logical\n/mnt/vendor/" + n + " /" + n + " none bind,ro wait\n";
-  }
-
-  @Test
-  public void mountsWeCannotDoAreRefused() throws Exception {
-    String was = fstab;
-    fstab += "overlay /product/overlay overlay lowerdir=/my_product/a:/product/overlay check\n";
-    refused("还不会挂", slot());
-    fstab = was + "/mnt/vendor/my_product /system/other none bind,ro wait\n";
-    refused("还不会挂", slot());
-    fstab = was + "overlay /vendor/lib64 overlay lowerdir=/odm/a:/vendor/lib64 check\n";  // 芯片那边的用不到
-    assertNull(slot().why);
   }
 
   /** 会处理的只有名单里那几样；多出一样没见过的，导入了也开不了，不如先说 */

@@ -194,7 +194,15 @@ private fun ImportCard(r: RomReport) {
   val gap = Modifier.padding(top = 12.dp)
   val slot = r.slot()
   if (slot?.why != null) {
-    Txt("不能导入：" + slot.why, Ty.Small, p.grey, Modifier.padding(horizontal = Dim.Edge).then(gap))
+    AppCard(gap) {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Txt("现在不能导入这个包", Ty.Section, modifier = Modifier.weight(1f))
+        AppIcon(Ic.Info, null, p.ink, Dim.IconRow)
+      }
+      Txt(slot.why + "。", Ty.Body, modifier = Modifier.padding(top = 4.dp))
+      Txt("复制下来的有这个原因和包里的整张挂载表，只有路径和选项，没有你的信息。", Ty.Small, p.grey, Modifier.padding(top = 4.dp))
+      PillButton("复制原因，发给开发者", { AppState.host.copy(engine.rom.copyRefusal(r)) }, Modifier.fillMaxWidth().padding(top = 16.dp), PillKind.Secondary)
+    }
     return
   }
   if (m.active) {

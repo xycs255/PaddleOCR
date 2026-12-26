@@ -206,7 +206,7 @@ public class RomRulesTest {
     expect(Result.YELLOW, "init.abi32", State.FIX);
   }
 
-  private static byte[] arm32() {
+  static byte[] arm32() {
     byte[] e = RomKit.elf(ARM, "");
     e[4] = 1;
     return e;
@@ -232,6 +232,63 @@ public class RomRulesTest {
     expect(Result.YELLOW, "init.abi32", State.FIX);
     sys.rm("system/etc/init/hw/mediaserver.zygote64_32.rc");
     expect(Result.GREEN, "init.abi32", State.ADAPT);
+  }
+
+  /** 照 ColorOS 16.0.10 的那几份脚本写的：drm、sigmahal、wfdservice、zygote_tango */
+  static void oplus32(RomRulesTest t) throws Exception {
+    byte[] e64 = RomKit.elf(ARM, "");
+    t.sys.put("system/bin/drmserver", arm32()).put("system/bin/drmserver64", e64).put("system/bin/app_process32", arm32());
+    t.ext.put("bin/sigma_miracasthalservice", arm32()).put("bin/sigma_miracasthalservice64", e64).put("bin/wfdservice", arm32()).put("bin/wfdservice64", e64);
+    t.sys.put("system/etc/init/drmserver.rc", "service drm /system/bin/drmserver\n  disabled\n  class main\nservice drm64 /system/bin/drmserver64\n  disabled\n"
+        + "on property:drm.service.enabled=true && property:qcom.oplus.drmserver=32\n  start drm\non property:drm.service.enabled=true && property:qcom.oplus.drmserver=64\n  start drm64\n"
+        + "on property:drm.service.enabled=1 && property:ro.vendor.mtk_prefer_64bit_proc=0\n  start drm\n"
+        + "on init && property:ro.boot.hardware=qcom && property:ro.zygote=zygote64_32\n  setprop qcom.oplus.drmserver 32\non init && property:ro.boot.hardware=qcom\n  setprop qcom.oplus.drmserver 64\n");
+    t.ext.put("etc/init/wfd.rc", "service sigmahal /system_ext/bin/sigma_miracasthalservice\n  class hal\n  interface vendor.a@1.0::IA default\n  disabled\n  oneshot\n"
+        + "service wfdservice /system_ext/bin/wfdservice\n  disabled\n  oneshot\nservice wfdservice64 /system_ext/bin/wfdservice64\n  disabled\non property:vendor.wfdservice=enable\n  start wfdservice\n");
+    t.ext.put("etc/init/tango.rc", "service zygote_tango /system/bin/app_process32 -Xzygote /system/bin --zygote\n  class main\n  disabled\n"
+        + "on zygote-start && property:ro.vendor.oplus.app32_boost_support=1 && property:persist.sys.tango_zygote32.start=1\n  start zygote_tango\n"
+        + "on property:sys.boot_completed=1 && property:ro.vendor.oplus.otranslator_64only_chip=1 && property:persist.sys.tango_zygote32.start=1\n  start zygote_tango\n");
+    t.vendor.put("build.prop", "ro.vendor.oplus.app32_boost_support=1\n");
+  }
+
+  /** 32 位的后台程序，开机时不会去起的不算要处理，要说为什么 */
+  @Test
+  public void services32ThatNeverStartAreOnlyNoted() throws Exception {
+    oplus32(this);
+    Item i = expect(Result.GREEN, "init.abi32", State.INFO);
+    assertEquals(Arrays.asList(
+        "drm（/system/bin/drmserver）：要 qcom.oplus.drmserver=32，照脚本看不会有；有 64 位的 drm64",
+        "zygote_tango（/system/bin/app_process32）：要 ro.vendor.oplus.app32_boost_support=1，它写在原来的 vendor 里，我们不用那个 vendor",
+        "sigmahal（/system_ext/bin/sigma_miracasthalservice）：有别的程序来要它的接口才起",
+        "wfdservice（/system_ext/bin/wfdservice）：等 vendor.wfdservice=enable 才起；有 64 位的 wfdservice64"), i.evidence);
+    assertTrue(i.text, i.text.contains("有 4 个 32 位的后台程序") && facts.stop32.isEmpty());
+    // 条件在虚拟机里成立的就会起：属性写在我们也用的分区里、写它的那段脚本跑得到
+    ext.put("etc/build.prop", "ro.vendor.oplus.app32_boost_support=1\npersist.sys.tango_zygote32.start=1\n");
+    assertEquals(Collections.singletonList("zygote_tango（/system/bin/app_process32）"), expect(Result.YELLOW, "init.abi32", State.FIX).evidence);
+    assertEquals(Collections.singletonList("/system_ext/etc/init/tango.rc zygote_tango"), facts.stop32);
+    ext.rm("etc/build.prop");
+    sys.put("system/etc/init/more.rc", "on boot && property:ro.boot.hardware=ranchu\n  setprop drm.service.enabled true\n  setprop qcom.oplus.drmserver \"32\"\n");
+    assertEquals(Collections.singletonList("drm（/system/bin/drmserver）"), expect(Result.YELLOW, "init.abi32", State.FIX).evidence);
+  }
+
+  @Test
+  public void whatStartsAService() throws Exception {
+    sys.put("system/bin/old", arm32());
+    String head = "service old /system/bin/old\n  disabled\n", loop = "on property:a=1\n  setprop b 1\non property:b=1\n  setprop a 1\n";
+    for (String on : new String[] {"on boot\n  start old\n", "on early-init\n  exec_start old\n", "on boot\n  enable old\n", "on init && property:ro.zygote=zygote64\n  restart old\n",
+        "on property:sys.boot_completed=1\n  start old\n", "on property:ro.hardware=*\n  start old\n", "on zygote-start && property:ro.crypto.state=unencrypted\n  start old\n", "on init\n  setprop x.y 2\non property:x.y=2\n  start old\n"}) {
+      sys.put("system/etc/init/o.rc", head + on);
+      expect(Result.YELLOW, "init.abi32", State.FIX);
+    }
+    String[][] not = {{"on charger\n  start old\n", "只在关机充电时起"}, {"on boot\n  start older\n  stop old\n  setprop old 1\n", "没有脚本会去起它"}, {"", "没有脚本会去起它"},
+        {"on boot && property:ro.boot.hardware=qcom\n  start old\n", "虚拟机里是 ranchu"}, {"on property:ro.zygote=zygote32\n  start old\n", "虚拟机里是 zygote64"},
+        {"on property:sys.x=1\n  start old\n", "等 sys.x=1 才起"}, {loop + "on property:a=1\n  start old\n", "要 a=1，照脚本看不会有"},
+        {"on boot\n  setprop x.y ${ro.z}\non property:x.y=2\n  start old\n", "等 x.y=2 才起"}, {"service up /system/bin/up\n  onrestart restart old\n", "别的服务重启时才会带起它"}};
+    for (String[] c : not) {
+      sys.put("system/etc/init/o.rc", head + c[0]);
+      String e = expect(Result.GREEN, "init.abi32", State.INFO).evidence.get(0);
+      assertTrue(c[0] + e, e.contains(c[1]));
+    }
   }
 
   @Test

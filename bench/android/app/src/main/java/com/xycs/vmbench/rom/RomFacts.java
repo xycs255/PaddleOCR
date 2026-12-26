@@ -74,6 +74,10 @@ final class RomFacts {
   int rcFiles;
   /** 用得着却是 32 位的后台程序；32 位的应用进程和自检，没有它们只是 32 位应用用不了 */
   final List<String> services32 = new ArrayList<>(), apps32 = new ArrayList<>();
+  /** 也是 32 位的后台程序，但开机时不会去起的，后面写着为什么；要停掉的：「脚本 服务」 */
+  final List<String> idle32 = new ArrayList<>(), stop32 = new ArrayList<>();
+  /** 和我们的 vendor 放在一起时 ro.zygote 是什么 */
+  String zygote = RomKnow.ZYGOTE;
   /** 真的会去起 32 位的应用进程 */
   boolean zygote32;
 
@@ -331,22 +335,12 @@ final class RomFacts {
   /** 有一张挂载表看得到名字、打不开 */
   private boolean tableLost;
 
-  /**
-   * 挂载表里有没有导入以后不会挂的：叠加到系统上的，或者 my_* 不是「挂到 /mnt/vendor/my_*，再绑定到 /my_*」。
-   * 返回第一处，没有是 null。
-   */
-  String oddMount() {
-    for (RomText.Mount m : table) {
-      String to = RomRoots.clean(m.to), from = m.from.get(0);
-      if (to == null) return m.to;
-      String[] w = to.substring(1).split("/");
-      if (m.overlay && !RomKnow.isVendorPart(w[0])) return "叠加 → " + to;
-      String n = last(from);
-      if (!n.startsWith("my_") || from.contains("/data/") || RomKnow.isVendorPart(w[0])) continue;
-      if (!to.equals("/" + n) && !to.equals("/mnt/vendor/" + n)) return from + " → " + to;
-    }
-    return null;
+  RomMounts layers() {
+    return new RomMounts(table);
   }
+
+  /** 挂载表的原文，去掉注释和多余的空格。不能导入时给开发者看的，要全 */
+  final StringBuilder tableText = new StringBuilder();
 
   private void readFstab() throws IOException {
     long size = 0;
@@ -361,6 +355,8 @@ final class RomFacts {
         size += t.length();
         if (size > 1 << 20) throw RomException.big("挂载表太长，后面的没有看");
         fstabs.add(d + "/" + n);
+        tableText.append('[').append(d).append('/').append(n).append("]\n");
+        for (String l : t.split("\n")) if (!l.trim().isEmpty() && l.trim().charAt(0) != '#') tableText.append(RomReport.plain(l.trim().replaceAll("[ \t]+", " "))).append('\n');
         RomText.fstab(t, table, mounts, data);
       }
     }
@@ -545,6 +541,7 @@ final class RomFacts {
     Set<String> first = new HashSet<>(f);
     String zygote = ownBase ? prop("ro.zygote") : wins("ro.zygote") ? props.get("ro.zygote") : RomKnow.ZYGOTE;
     if (zygote.isEmpty()) zygote = RomKnow.ZYGOTE;
+    this.zygote = zygote;
     Set<String> seen = new HashSet<>();
     while (!f.isEmpty()) {
       String at = f.poll();
@@ -577,8 +574,9 @@ final class RomFacts {
   /** 不管名字是不是安卓自带的都要看：媒体、版权这几个，厂商的包里常常是 32 位的 */
   private void read32() throws IOException {
     Set<String> seen = new HashSet<>();
+    RomStart start = new RomStart(this);
     for (RomText.Service s : rc.services) {
-      if (s.exe.contains("$") || vendorPath(s.exe) || !seen.add(s.unused + s.exe)) continue;
+      if (s.exe.contains("$") || vendorPath(s.exe) || !seen.add(s.unused + s.name + " " + s.exe)) continue;
       Src e = from.open(s.exe);
       if (e == null || !Elf.is(e)) continue;
       Elf x = new Elf(e, false, false);
@@ -586,8 +584,22 @@ final class RomFacts {
       String what = s.name + "（" + s.exe + "）";
       if (s.name.equals("zygote_secondary") && !s.unused) zygote32 = true;
       if (s.unused || s.name.equals("zygote_secondary") || s.name.startsWith("boringssl_self_test")) apps32.add(what);
-      else services32.add(what);
+      else if (start.when(s) == RomStart.When.BOOT) {
+        services32.add(what);
+        if (RomMounts.script(s.file + " " + s.name)) stop32.add(s.file + " " + s.name);
+      } else idle32.add(what + "：" + start.why + twin(s, start));
     }
+  }
+
+  /** 同一样东西的 64 位那一份 */
+  private String twin(RomText.Service s, RomStart start) throws IOException {
+    for (RomText.Service t : rc.services) {
+      if (t.unused || !t.name.equals(s.name + "64") && !t.exe.equals(s.exe + "64") || t.exe.contains("$")) continue;
+      Src e = from.open(t.exe);
+      if (e == null || !Elf.is(e) || !new Elf(e, false, false).is64) continue;
+      return "；有 64 位的 " + t.name + (start.when(t) == RomStart.When.BOOT ? "，用它" : "");
+    }
+    return "";
   }
 
   private void readApex() throws IOException {

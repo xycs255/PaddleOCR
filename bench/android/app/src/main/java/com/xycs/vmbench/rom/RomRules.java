@@ -385,8 +385,13 @@ final class RomRules {
   }
 
   private static Say abi32(RomFacts f) {
-    if (!f.services32.isEmpty()) return say(State.FIX, "这几个后台程序是 32 位的，我们的 vendor 只有 64 位，要换成 64 位的或者停掉").with(f.services32);
+    if (!f.services32.isEmpty()) return say(State.FIX, "这几个后台程序是 32 位的，虚拟机只能跑 64 位的，它们起不来。导入以后开机时会停掉它们，少了它们管的那样功能").with(f.services32);
     if (f.zygote32) return say(State.ADAPT, "它会起 32 位的应用进程，要关掉。只有 32 位的应用用不了").with(f.apps32);
+    if (!f.idle32.isEmpty()) {
+      List<String> all = new ArrayList<>(f.idle32);
+      all.addAll(f.apps32);
+      return say(State.INFO, "有 " + f.idle32.size() + " 个 32 位的后台程序，虚拟机跑不了，不过照开机脚本看，开机时不会去起它们，不用管").with(all);
+    }
     return f.apps32.isEmpty() ? say(State.HAVE, "没有非要 32 位的后台程序")
         : say(State.INFO, "没有非要 32 位的后台程序；这几个是给 32 位应用用的，那样的应用用不了").with(f.apps32);
   }

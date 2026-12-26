@@ -184,6 +184,11 @@ public final class RomScan {
     return r.toText() + "App 版本 " + engine.version() + "\n";
   }
 
+  /** 不能导入时的「复制原因」，带着整张挂载表 */
+  public String copyRefusal(RomReport r) {
+    return r.refusal() + "App 版本 " + engine.version() + "\n";
+  }
+
   /** 现在不能查的原因；null = 可以。要读文件，别在重组里直接调 */
   public String cannotStart() {
     if (busy()) return "正在查，等它做完";

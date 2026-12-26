@@ -272,6 +272,20 @@ static int t_exec(const char *path, char *const argv[]) {
     } else if (!strcmp(which, "evil")) {
         // 镜像里的绝对链接指着外面真有的东西：要么算在新根里（那里没有），要么不动
         CHECK(!at(mounts, "/vendor/etc/group", m) && !at(mounts, "/vendor/etc/passwd", m), "%s", m);
+    } else if (!strcmp(which, "overlay")) {
+        CHECK(!strcmp(ls("/product/app"), "M P R Same") && same("/product/app/Same/v", "region\n") && same("/product/app/P/p", "P\n"), "先写的在上面：%s", ls("/product/app"));
+        CHECK(at(mounts, "/product/app", m) == 1 && !strncmp(m, "ro", 2) && strstr(m, "- overlay overlay-overlay ro") && strstr(m, "userxattr"), "%s", m);
+        CHECK(ro("/product/app") && ro("/product/lib64") && ro("/product/etc/permissions"), "能写");
+        CHECK(!strcmp(ls("/product/priv-app"), "p") && !at(mounts, "/product/priv-app", m) && !strcmp(ls("/product/framework"), "p") && !at(mounts, "/product/framework", m), "不用挂的挂了");
+        CHECK(!strcmp(ls("/product/lib64"), "m") && at(mounts, "/product/lib64", m) == 1 && strstr(m, "- erofs "), "剩一层：%s %s", ls("/product/lib64"), m);
+        CHECK(access("/product/nowhere", F_OK), "不该有");
+        CHECK(!strcmp(ls("/system_ext"), "apex etc r"), "整个分区：%s", ls("/system_ext"));
+        check_added();   // 叠好以后再添 apex
+        CHECK(!strcmp(ls("/product/media"), "audio p r") && !strcmp(ls("/product/media/audio/ui"), "p u") && same("/product/media/audio/ui/u", "my\n"), "外面套里面");
+        CHECK(!strcmp(ls("/product/etc/permissions"), "a.xml p.xml") && same("/product/etc/permissions/a.xml", "region\n") && at(mounts, "/product/etc/permissions", m) == 2, "后来的在上面：%s", m);
+        CHECK(!strcmp(ls("/my_product/only"), "R Same m") && !strcmp(ls("/mnt/vendor/my_product/only"), "m"), "%s", ls("/my_product/only"));
+        CHECK(same("/product/etc/init/a.rc", "# service one /bin/no\non boot\n    start one\n  service one /bin/one \\\n   -a\n    disabled\n    oneshot\n    class main\n    critical\n"
+                   "service oneone /bin/x\nservice\ttwo /bin/two\n    disabled\n    oneshot"), "停掉的服务");
     } else if (!strcmp(which, "many")) {
         CHECK(same("/mnt/vendor/my_9/app/s", "stock\n") && same("/mnt/vendor/my_1/build.prop", "p=1\n"), "盘接错了");
         CHECK(is_apex(NEW), "第十四块盘");
@@ -353,6 +367,17 @@ static int bad_plans(void) {
         { "vendor-ndk 34a", OUT }, { "vendor-ndk ", OUT }, { "vendor-ndk 34</version>", OUT }, { "vendor-ndk 34567", OUT },
         { "prop ro.a", OUT }, { "prop =1", OUT }, { "prop ro a=1", OUT }, { "prop  a=1", OUT }, { "prop a/b=1", OUT }, { "group ", OUT }, { "passwd ", OUT },
         { "blank", WORDS }, { "blank /system_ext/etc/a b", WORDS }, { "blank /system_ext/etc/", OUT }, { "blank /system_ext/etc/../a", OUT }, { "blank /system/etc/a", OUT }, { "blank /system_ext/bin/a", OUT },
+        { "overlay", WORDS }, { "overlay /product/app", WORDS }, { "overlay /product/app /my_a/app /my_b/app", WORDS }, { "overlay /product/app  /my_a", WORDS },
+        { "overlay / /my_a", OUT }, { "overlay /system /my_a", OUT }, { "overlay /vendor/lib64 /my_a", OUT }, { "overlay /data/app /my_a", OUT }, { "overlay /dev /my_a", OUT }, { "overlay /productx /my_a", OUT },
+        { "overlay /product/../vendor /my_a", OUT }, { "overlay /product/ /my_a", OUT }, { "overlay product/app /my_a", OUT }, { "overlay /my_ /my_a", OUT }, { "overlay /my_/a /my_a", OUT },
+        { "overlay /my_company /my_a", OUT }, { "overlay /my_company/etc /my_a", OUT }, { "overlay /mnt/vendor/my_a /my_a", OUT }, { "overlay /system/.. /my_a", OUT },
+        { "overlay /product/app /my_a:", OUT }, { "overlay /product/app :/my_a", OUT }, { "overlay /product/app /my_a::/my_b", OUT }, { "overlay /product/app ", OUT },
+        { "overlay /product/app /my_a:/vendor/app", OUT }, { "overlay /product/app /my_a:/data/app", OUT }, { "overlay /product/app /my_a:/", OUT }, { "overlay /product/app /my_a:/system", OUT },
+        { "overlay /product/app /my_a/../dev:/my_b", OUT }, { "overlay /product/app /mnt/vendor/my_:/my_b", OUT }, { "overlay /product/app /mnt/vendor/x:/my_b", OUT },
+        { "overlay /product/app /my_a,upperdir=/my_b", OUT }, { "overlay /product/app /my_a\\:b", OUT }, { "overlay /product/app /proc/self/fd/3:/my_b", OUT },
+        { "disable /system/etc/init/a.rc", WORDS }, { "disable /system/etc/init/a.rc a b", WORDS }, { "disable /system/etc/init/a.rc a/b", OUT }, { "disable /system/etc/init/a.rc ", OUT },
+        { "disable /system/etc/init/a.xml a", OUT }, { "disable /vendor/etc/init/a.rc a", OUT }, { "disable /system/etc/a.rc a", OUT }, { "disable /system/x/etc/init/a.rc a", OUT },
+        { "disable /system/etc/init/../a.rc a", OUT }, { "disable /etc/init/a.rc a", OUT }, { "diskx my_a /mnt/vendor/my_a", VERB },
         { "file", WORDS }, { "file /mnt/vendor/my_company/a", WORDS }, { "file /mnt/vendor/my_company/a ", WORDS },
         { "file /mnt/vendor/my_company/ x", OUT }, { "file /mnt/vendor/my_company x", OUT }, { "file /mnt/vendor/my_companyx/a x", OUT }, { "file /mnt/vendor/my_a/a x", OUT },
         { "file /mnt/vendor/my_company/../a x", OUT }, { "file /mnt/vendor/my_company/a/.. x", OUT }, { "file /mnt/vendor/my_company//a x", OUT },
@@ -364,13 +389,21 @@ static int bad_plans(void) {
     try_plan("里面有 0 字节", 22, "不是普通的 ASCII");
 
     // 长度：刚好的能过，多一点就不行
-    char line[400], a[300];
+    char line[500], a[300];
     memset(a, 'a', sizeof a);
     snprintf(line, sizeof line, "empty /mnt/vendor/my_%.60s", a); bad_line(line, NULL);
     snprintf(line, sizeof line, "empty /mnt/vendor/my_%.61s", a); bad_line(line, OUT);
     snprintf(line, sizeof line, "apex vndksrc /%.199s /system/apex b.apex", a); bad_line(line, NULL);
     snprintf(line, sizeof line, "apex vndksrc /%.200s /system/apex b.apex", a); bad_line(line, OUT);
     snprintf(line, sizeof line, "apex vndksrc /a /system/apex %.101s", a); bad_line(line, OUT);
+    snprintf(line, sizeof line, "overlay /product/%.191s /my_a/%.194s", a, a); bad_line(line, NULL);
+    snprintf(line, sizeof line, "overlay /product/%.192s /my_a", a); bad_line(line, OUT);
+    snprintf(line, sizeof line, "overlay /product/app /my_a/%.195s:/my_b", a); bad_line(line, OUT);
+    for (int over = 0; over < 2; over++) {
+        size_t n = sprintf(line, "overlay /product/app /my_0");
+        for (int i = 1; i < 32 + over; i++) n += sprintf(line + n, ":/my_%d", i);
+        bad_line(line, over ? OUT : NULL);
+    }
     for (int over = 0; over < 2; over++) {
         size_t n = sprintf(plan, "vmrom 1\n");
         for (int i = 0; i < 254 + over; i++) n += sprintf(plan + n, i % 3 ? "prop a%d=1\n" : i % 2 ? "\n" : "# %d\n", i);
