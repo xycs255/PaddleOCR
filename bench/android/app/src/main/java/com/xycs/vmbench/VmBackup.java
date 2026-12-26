@@ -68,6 +68,14 @@ final class VmBackup {
       c.net = o.optBoolean("net", true);
       c.autoEnter = o.optBoolean("autoEnter", true);
     }
+
+    /** 手机信息；旧备份里没有，返回 null。备份谁都能改，读的时候每一项都重新查过 */
+    Identity ident() {
+      JSONObject i = o.optJSONObject("ident");
+      if (i == null) return null;
+      Identity x = Identity.load(i, "");
+      return x.get(Identity.Field.SERIAL).equals(Identity.oldSerial("")) ? null : x;  // 序列号没有或者坏了：整套换新的
+    }
   }
 
   interface Accept {
@@ -108,6 +116,11 @@ final class VmBackup {
           .put("root", root).put("cpus", c.cpus).put("memMb", c.memMb).put("res", c.res).put("dpi", c.dpi).put("net", net)
           .put("autoEnter", c.autoEnter).put("created", System.currentTimeMillis())
           .put("dataLen", ud.length()).put("used", SparseFiles.dataBytes(ud));
+      if (c.ident != null) {
+        Identity id = c.ident.forCopy();
+        if (snap != null) id.olderData();
+        o.put("ident", id.json());
+      }
       z.putNextEntry(new ZipEntry(HEAD));
       z.write(SnapshotStore.bytes(o));
     } catch (JSONException e) {

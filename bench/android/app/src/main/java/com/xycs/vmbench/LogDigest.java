@@ -348,9 +348,9 @@ public final class LogDigest {
   /** 运行模式和附加内核参数放在最前面；每一项都取最后一次出现的（中途重启换了模式，说的是最后一次开机） */
   private static final String[] INFO_KEYS = {
     "运行模式：", "附加内核参数：", "启动：", "Kernel command line:", "Linux version", "cohost: policy", "Co-hosted layout", "Kernel image shared", "Userspace mode",
-    "同址加速：", "同址同步：",
+    "同址加速：", "同址同步：", "手机信息：", "vinit: id skipped", "vinit: id warn", "vinit: modem ",
   };
-  private static final int[] INFO_MAX = {200, 300, 700, 600, 200, 300, 160, 160, 160, 300, 300};
+  private static final int[] INFO_MAX = {200, 300, 700, 600, 200, 300, 160, 160, 160, 300, 300, 200, 160, 160, 160};
   /** 从这一项起是可有可无的：没出现不写进「没出现」 */
   private static final int INFO_OPTIONAL = 9;
   private static final int INFO_START = 2;

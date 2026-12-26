@@ -42,6 +42,8 @@ public class CrashEngineTest {
     e = VmEngine.get(RuntimeEnvironment.getApplication());
     e.guest.pollMs = 10;
     c = e.store.find(id);
+    c.ident = null;  // 开机后核对手机信息也要往控制台敲一行，这里数的、用 hold 卡住的只该是取崩溃记录的
+    c.save();
     dir = new File(cache, "tombstones");
     VmStore.deleteTree(dir);
     dir.mkdirs();
@@ -62,11 +64,11 @@ public class CrashEngineTest {
     stopped();
   }
 
-  /** say 里的字当成内核打的一行；敲进控制台的原样回显 */
+  /** say 里的字当成内核打的一行；敲进控制台的原样回显。一行读到一半就到时间的，接着读，不能丢 */
   private void kernelIs(String boot) throws Exception {
     Files.write(kernel.toPath(), ("#!/bin/bash\ncat <<'E'\n" + boot + "\nE\nwhile :; do\n"
         + "[ -f " + say + " ] && cat " + say + " && rm -f " + say + "\n"
-        + "IFS= read -r -t 0.05 l || { [ $? -gt 128 ] && continue; exit 1; }\nprintf '%s\\n' \"$l\"\n"
+        + "IFS= read -r -t 0.05 p; r=$?; q=$q$p; [ $r -gt 128 ] && continue; [ $r = 0 ] || exit 1; l=$q; q=\nprintf '%s\\n' \"$l\"\n"
         + "case \"$l\" in *'/.run/'*'/go.sh'*) echo x >>" + looks + "; while [ -f " + hold + " ]; do sleep 0.02; done; i=${l#*/.run/}; setsid env PATH=" + (GuestKit.TOOLS != null ? GuestKit.TOOLS + ":" : "") + "$PATH sh " + e.shareDir() + "/.run/${i%%/*}/go.sh >/dev/null 2>&1 </dev/null & ;;\n"
         + "*'reboot -p'*) sleep 1; echo 'reboot: Power down'; exit 0;; *'su 0 reboot') sleep 1; exit 99;; esac\ndone\n").getBytes(StandardCharsets.UTF_8));
     assertTrue(kernel.setExecutable(true));

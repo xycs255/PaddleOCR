@@ -25,10 +25,10 @@ order="$(awk '
     on && /^}/ { exit }' "$HERE/vinit.c")"
 if [ "$order" = "load loop skip mount debug_ramdisk run setup_root " ]; then ok "main() 里的顺序"; else no "main() 里的顺序：$order"; fi
 
-# ---- 编译：现在的 vinit.c，和去掉带 rom 的那几行的（对照：没有计划时要一模一样） ----
+# ---- 编译：现在的 vinit.c，和去掉带 rom、id 的那几行的（对照：没有计划时要一模一样） ----
 CF=(-std=gnu11 -Wall -Wextra -Werror -Wno-return-type -Wno-unused-function -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all)
 gcc "${CF[@]}" -o "$T/new" "$HERE/rom-test.c" & P=$!
-grep -vE '\brom_|rom\.h' "$HERE/vinit.c" | sed "s#\"\.\./#\"$HERE/../#" > "$T/base.c"
+grep -vE '\b(rom|id)_|\b(rom|id)\.h' "$HERE/vinit.c" | sed "s#\"\.\./#\"$HERE/../#" > "$T/base.c"
 gcc "${CF[@]}" -DBASE -DVINIT="\"$T/base.c\"" -o "$T/base" "$HERE/rom-test.c"
 wait $P
 
@@ -110,7 +110,7 @@ expect() {  # 哪一种 该有的退出码 盘
 }
 MAIN="system=sys vendor=vendor system_ext=ext product=product"
 
-echo "== 没有计划：和去掉 rom 那几行的一样"
+echo "== 没有计划：和去掉 rom、id 那几行的一样"
 rm -f "$T/plan"
 for b in base new; do
     run $b plain "$MAIN userdata=junk init_boot=junk" || { no "[plain] $b 跑不完"; tail -20 "$T/log"; }

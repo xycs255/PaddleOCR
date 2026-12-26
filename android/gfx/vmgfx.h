@@ -54,6 +54,9 @@ int vmgfx_cam_frame(int id, unsigned long long offset, int w, int h, int rgba, c
 // 「；取回 N 次 N MB，平均 N.N ms，最长 N ms，没等到 N」（老内核不会送：「；内核不会送回」，那时别的都算「没有内容」）。
 // 从最近一台虚拟机连上起累计，取了不清零。返回写入长度，放不下返回 -1
 int vmgfx_cam_stats(char* out, int size);
+// 虚拟基带：给 15 位的 IMEI 就开，NULL 或空的就关（一开始是关的）。对下一台连上的虚拟机生效，连着的不变。
+// 返回 0；号码不对（要 15 位、校验位对、不全是 0）返回 -EINVAL，这时算关。日志里不写号码
+int vmgfx_set_modem(const char* imei);
 // 往虚拟机的触摸屏（内核 vmgfx-touch 设备）送 count 个输入事件，每个 8 字节：
 // u16 type, u16 code, s32 value（和 struct input_event 后半截一样，小端）。坐标范围 0..32767。
 // type 0xfffe 是「后面这一帧（到 SYN_REPORT 为止）是什么时候的」：value 是 CLOCK_MONOTONIC 微秒的低 32 位，这里换成多久以前。

@@ -215,17 +215,31 @@ fun <T> logJob(work: () -> T, done: (T) -> Unit) {
 
 private fun stamp() = java.text.SimpleDateFormat("MMdd-HHmm", Locale.ROOT).format(java.util.Date())
 
-/** 「摘要 + 分隔线 + 完整日志（最后约 40MB）」存到 Download（在后台线程调），返回文件的 Uri */
-fun saveLogFile(c: VmConfig): Pair<android.net.Uri?, String> {
-  val name = "vm-日志-${c.id}-${stamp()}.txt"
+/** 只有一个文件的压缩包。日志里重复的话多，厂商系统的一份十几 MB，压完只剩七分之一，发出去快得多 */
+internal fun zipOne(out: java.io.OutputStream, name: String, write: (java.io.OutputStream) -> Unit) {
+  val z = java.util.zip.ZipOutputStream(out)
+  z.setLevel(java.util.zip.Deflater.BEST_COMPRESSION)
+  z.putNextEntry(java.util.zip.ZipEntry(name))
+  write(z)
+  z.closeEntry()
+  z.finish()  // 不 close：外面那层归调用的人关
+}
+
+/** 「摘要 + 分隔线 + 完整日志（最后约 40MB）」存到 Download（在后台线程调），返回文件的 Uri 和名字。zip = 压缩 */
+fun saveLogFile(c: VmConfig, zip: Boolean): Pair<android.net.Uri?, String> {
+  val text = "vm-日志-${c.id}-${stamp()}.txt"
+  val name = if (zip) text.removeSuffix(".txt") + ".zip" else text
   val digest = engine.digestNow(c)
-  val uri = AppState.host.saveFile(name) { o ->
+  val all = { o: java.io.OutputStream ->
     o.write(digest.toByteArray(Charsets.UTF_8))
     o.write("\n\n==================== 以下是完整日志 ====================\n\n".toByteArray(Charsets.UTF_8))
     engine.writeFullLog(c, o)
   }
+  val uri = AppState.host.saveFile(name, if (zip) ZIP else "text/plain") { o -> if (zip) zipOne(o, text, all) else all(o) }
   return uri to name
 }
+
+private const val ZIP = "application/zip"
 
 /** 复制诊断摘要（短、要紧的都在）到剪贴板；后台做 */
 fun copyDigest(c: VmConfig) = logJob({ engine.digestNow(c) }) { AppState.host.copy(it) }
@@ -239,12 +253,12 @@ fun shareDigest(c: VmConfig) {
 }
 
 /** 摘要 + 完整日志存成手机 Download 里的文件 */
-fun saveDigestFile(c: VmConfig) =
-  logJob({ saveLogFile(c) }) { (uri, name) -> if (uri != null) AppState.host.toast("已存到 Download：$name") }
+fun saveDigestFile(c: VmConfig, zip: Boolean) =
+  logJob({ saveLogFile(c, zip) }) { (uri, name) -> if (uri != null) AppState.host.toast("已存到 Download：$name") }
 
-/** 摘要 + 完整日志存成文件后用系统分享发出去 */
+/** 摘要 + 完整日志存成压缩包后用系统分享发出去 */
 fun shareDigestFile(c: VmConfig) =
-  logJob({ saveLogFile(c) }) { (uri, _) -> if (uri != null) AppState.host.shareFile(uri, "分享日志文件") }
+  logJob({ saveLogFile(c, true) }) { (uri, _) -> if (uri != null) AppState.host.shareFile(uri, "分享日志压缩包", ZIP) }
 
 // ---------------- 这台虚拟手机：改名、删除、恢复出厂、换系统 ----------------
 

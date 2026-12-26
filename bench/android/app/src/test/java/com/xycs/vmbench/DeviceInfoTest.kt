@@ -1,0 +1,217 @@
+package com.xycs.vmbench
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.os.Looper
+import android.view.View
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+import java.io.FileOutputStream
+import java.time.Duration
+
+/** 「手机信息」这一页：入口、选机型、改一项、换编号、虚拟基带、厂商系统少几行；图在 app/build/ui-shots，device- 开头 */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
+class DeviceInfoTest {
+  @get:org.junit.Rule val close = CloseScreens()
+  private lateinit var a: VmActivity
+  private lateinit var c: VmConfig
+
+  @Before fun setUp() {
+    freshCompose()
+    for (k in listOf(VmEngine::class.java, VmStore::class.java)) k.getDeclaredField("inst").apply { isAccessible = true }.set(null, null)
+    a = Robolectric.buildActivity(VmActivity::class.java).setup().get()
+    c = store.create("主力机")
+    open(Route.DeviceInfo(c.id))
+  }
+
+  private fun open(r: Route) {
+    AppState.reset()
+    idle()
+    AppState.reset(r)
+    idle()
+    tall()
+    // 是不是厂商系统在后台读目录，读完才有下面几行
+    for (i in 0 until 200) if (r is Route.DeviceInfo && !labels().contains("换一套编号")) {
+      Thread.sleep(20)
+      idle()
+      tall()
+    }
+  }
+
+  private fun idle() {
+    for (i in 0 until 4) {
+      androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+    }
+  }
+
+  /** 屏幕拉长：列表只画看得见的那几行，这样整页都在 */
+  private fun tall() {
+    val root = a.window.decorView
+    root.measure(View.MeasureSpec.makeMeasureSpec(1233, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(3600, View.MeasureSpec.EXACTLY))
+    root.layout(0, 0, 1233, 3600)
+    idle()
+  }
+
+  private fun shot(name: String) {
+    idle()
+    val root = a.window.decorView
+    tall()
+    val bmp = Bitmap.createBitmap(1233, 3600, Bitmap.Config.ARGB_8888)
+    root.draw(Canvas(bmp))
+    val out = File("build/ui-shots").apply { mkdirs() }
+    FileOutputStream(File(out, "device-$name.png")).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+  }
+
+  private fun nodes(): List<androidx.compose.ui.semantics.SemanticsNode> {
+    val l = ArrayList<androidx.compose.ui.semantics.SemanticsNode>()
+    fun walk(n: androidx.compose.ui.semantics.SemanticsNode) {
+      l += n
+      n.children.forEach(::walk)
+    }
+    fun views(v: View) {
+      if (v is androidx.compose.ui.node.RootForTest) walk(v.semanticsOwner.unmergedRootSemanticsNode)
+      if (v is android.view.ViewGroup) for (i in 0 until v.childCount) views(v.getChildAt(i))
+    }
+    views(a.window.decorView)
+    return l
+  }
+
+  private fun say(n: androidx.compose.ui.semantics.SemanticsNode) = n.config.mapNotNull { e -> (e.value as? List<*>)?.joinToString("\n") }.joinToString("\n")
+  private fun labels() = nodes().joinToString("\n") { say(it) }
+
+  /** 点写着这几个字的那一行（第 n 个） */
+  private fun tap(text: String, n: Int = 0) {
+    var x: androidx.compose.ui.semantics.SemanticsNode? = nodes().filter { say(it) == text }[n]
+    val click = androidx.compose.ui.semantics.SemanticsActions.OnClick
+    while (x != null && !x.config.contains(click)) x = x.parent
+    x!!.config[click].action!!()
+    idle()
+  }
+
+  private fun pick(item: String) {
+    val d = AppState.dialog!!
+    AppState.dialog = null
+    d.onPick(d.items!!.indexOf(item))
+    idle()
+  }
+
+  private fun type(text: String) {
+    val d = AppState.dialog!!
+    AppState.dialog = null
+    d.onConfirm(text)
+    idle()
+  }
+
+  private fun saved() = VmConfig.load(c.dir).ident
+
+  @Test fun choosingAModelAndTypingYourOwn() {
+    shot("1-new")
+    labels().let { t -> for (w in listOf("应用看到的是什么手机，你说了算", "跟随系统", "跟着型号", c.ident.get(Identity.Field.SERIAL), "虚拟基带", "也打不了紧急电话", "银行、支付这类安全检查，不会因为改了型号就通过")) assertTrue(w + t, t.contains(w)) }
+    val serial = c.ident.get(Identity.Field.SERIAL)
+    tap("机型", 1)
+    assertTrue(AppState.dialog!!.message!!.contains("推送"))
+    pick("Redmi K70")
+    assertEquals("23113RKC6C", saved().get(Identity.Field.MODEL))
+    assertEquals("选机型不动编号", serial, saved().get(Identity.Field.SERIAL))
+    shot("2-model")
+    assertTrue(labels(), labels().contains("Redmi K70") && labels().contains("23113RKC6C"))
+    tap("型号")
+    type("小米手机")
+    assertTrue("写错了带着原因再问，字还在", AppState.dialog!!.message!!.contains("连不上网") && AppState.dialog!!.input == "小米手机")
+    type("MyPhone 1")
+    assertNull(AppState.dialog)
+    assertEquals("MyPhone 1", saved().get(Identity.Field.MODEL))
+    assertTrue(labels().contains("自定义"))
+    assertFalse(labels().contains("主板名"))
+    tap("展开")
+    shot("3-more")
+    labels().let { t -> for (w in listOf("代号", "产品名", "主板名", "市场名", "处理器型号", "版本号显示", "基带版本显示", "引导程序版本")) assertTrue(w, t.contains(w)) }
+    tap("机型", 1)
+    pick("跟随系统")
+    assertTrue(saved().follows())
+  }
+
+  @Test fun numbers() {
+    val was = c.ident.copy()
+    tap("换一个", 0)
+    assertNotEquals(was.get(Identity.Field.SERIAL), saved().get(Identity.Field.SERIAL))
+    assertEquals(was.get(Identity.Field.MAC), saved().get(Identity.Field.MAC))
+    assertFalse(saved().resetIds)
+    tap("换一套编号")
+    assertTrue(AppState.dialog!!.message!!.contains("恢复出厂"))
+    type("")
+    assertNotEquals(was.get(Identity.Field.MAC), saved().get(Identity.Field.MAC))
+    assertTrue(saved().resetIds)
+    assertEquals("没开过基带就没有 IMEI", "", saved().get(Identity.Field.IMEI))
+    tap("虚拟基带")
+    assertTrue(saved().modem && saved().get(Identity.Field.IMEI).startsWith("00100100"))
+    shot("4-modem")
+    tap("IMEI")
+    assertTrue(AppState.dialog!!.message!!.contains("请不要填别人手机的"))
+    type("001001001234564")
+    assertEquals("最后一位应该是 3", AppState.dialog!!.message)
+    type("")
+    assertFalse("空着 = 不要了", saved().modem)
+  }
+
+  /** 老虚拟机：看一眼不会多出东西；改了型号，编号还是原来的 */
+  @Test fun anOldOneKeepsItsNumbers() {
+    c.ident = null
+    c.save()
+    open(Route.DeviceInfo(c.id))
+    assertTrue(labels().contains(Identity.oldSerial(c.id)))
+    assertNull(saved())
+    tap("机型", 1)
+    pick("Pixel 8")
+    assertEquals(Identity.oldSerial(c.id), saved().get(Identity.Field.SERIAL))
+    assertEquals(Identity.OLD_MAC, saved().get(Identity.Field.MAC))
+  }
+
+  @Test fun theWaysIn() {
+    c.ident.use(DeviceModels.find("s24"))
+    for (r in listOf(Route.VmSettings(c.id), Route.Privacy(c.id))) {
+      open(r)
+      shot("5-" + r.javaClass.simpleName)
+      assertTrue(labels(), labels().contains("Galaxy S24"))
+      tap("手机信息")
+      assertEquals(Route.DeviceInfo(c.id), AppState.top)
+    }
+    AppState.draft.reset(store)
+    open(Route.NewHardware)
+    shot("6-draft")
+    tap("机型")
+    pick("OnePlus 12")
+    assertEquals("op12", AppState.draft.model)
+    AppState.draft.reset(store)
+    assertEquals("", AppState.draft.model)
+  }
+
+  /** 厂商系统：品牌、代号、基带都没有，话说清楚 */
+  @Test fun makerSystemsShowLess() {
+    val g = store.newGsiSlot()
+    for ((n, t) in listOf("system.img" to "x", "INFO" to "{}", "ROM" to "x")) File(g.dir, n).apply { parentFile!!.mkdirs() }.writeText(t)
+    c.system = VmConfig.gsi(g.id())
+    c.save()
+    org.junit.Assume.assumeTrue(store.isMaker(c))
+    open(Route.DeviceInfo(c.id))
+    shot("7-maker")
+    val t = labels()
+    for (w in listOf("型号", "设备名", "序列号", "网卡地址", "品牌、代号和芯片不能改")) assertTrue(w + t, t.contains(w))
+    for (w in listOf("厂商", "虚拟基带", "展开")) assertFalse(w, t.lines().contains(w))
+  }
+}

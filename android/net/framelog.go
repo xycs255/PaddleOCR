@@ -4,6 +4,7 @@ package main
 // 并定期报告 gVisor 网络栈的丢包类计数。用来查「虚拟机发了包、vmnet 一个都没回」这类问题。
 
 import (
+	"bytes"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -40,7 +41,7 @@ func (c *loggedConn) Read(b []byte) (int, error) {
 			frame := b[:n]
 			log.Infof("帧 虚拟机→ #%d %s", k, describeFrame(frame))
 			if len(frame) >= 14 && layers.EthernetType(uint16(frame[12])<<8|uint16(frame[13])) == layers.EthernetTypeIPv4 && c.hexDone.Add(1) <= frameHexMax {
-				h := hex.EncodeToString(frame)
+				h := frameHex(frame)
 				for i := 0; i < len(h); i += 240 {
 					log.Infof("帧 #%d 原文 %s", k, h[i:min(i+240, len(h))])
 				}
@@ -57,12 +58,42 @@ func (c *loggedConn) Write(b []byte) (int, error) {
 	return c.Conn.Write(b)
 }
 
+// 日志里不写虚拟机网卡的地址，只写是谁
+func macName(m net.HardwareAddr) string {
+	switch {
+	case m.String() == gatewayMAC:
+		return "网关"
+	case m.String() == "ff:ff:ff:ff:ff:ff":
+		return "广播"
+	case len(m) == 6 && m[0]&1 != 0:
+		return "组播"
+	}
+	return "虚拟机"
+}
+
+// 十六进制原文，发送方的网卡地址（帧头、DHCP 里各有几处）换成 0。长度不变；DHCP 的 UDP 校验和因此和原文对不上，
+// 对不对看上一行 describeFrame 写的，它按没换过的算
+func frameHex(b []byte) string {
+	if len(b) < 14 {
+		return hex.EncodeToString(b)
+	}
+	return hex.EncodeToString(bytes.ReplaceAll(b, b[6:12], make([]byte, 6)))
+}
+
+// 按网卡地址拼的（中间是 ff:fe）本地地址和对应的组播地址，后半段就是网卡的地址
+func ip6Name(ip net.IP) string {
+	if len(ip) == net.IPv6len && (ip[11] == 0xff && ip[12] == 0xfe || ip[0] == 0xff && ip[11] == 1 && ip[12] == 0xff) {
+		return ip.Mask(net.CIDRMask(64, 128)).String() + "…"
+	}
+	return ip.String()
+}
+
 func describeFrame(b []byte) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%d字节", len(b))
 	p := gopacket.NewPacket(b, layers.LayerTypeEthernet, gopacket.Default)
 	if eth, ok := p.Layer(layers.LayerTypeEthernet).(*layers.Ethernet); ok {
-		fmt.Fprintf(&sb, " %s→%s", eth.SrcMAC, eth.DstMAC)
+		fmt.Fprintf(&sb, " %s→%s", macName(eth.SrcMAC), macName(eth.DstMAC))
 	}
 	if ip, ok := p.Layer(layers.LayerTypeIPv4).(*layers.IPv4); ok {
 		fmt.Fprintf(&sb, " IPv4 %s→%s 协议%d tos=%#x 标志=%s ttl=%d", ip.SrcIP, ip.DstIP, ip.Protocol, ip.TOS, ip.Flags, ip.TTL)
@@ -88,7 +119,7 @@ func describeFrame(b []byte) string {
 		}
 	}
 	if ip, ok := p.Layer(layers.LayerTypeIPv6).(*layers.IPv6); ok {
-		fmt.Fprintf(&sb, " IPv6 %s→%s 下一层%d", ip.SrcIP, ip.DstIP, ip.NextHeader)
+		fmt.Fprintf(&sb, " IPv6 %s→%s 下一层%d", ip6Name(ip.SrcIP), ip6Name(ip.DstIP), ip.NextHeader)
 	}
 	if a, ok := p.Layer(layers.LayerTypeARP).(*layers.ARP); ok {
 		fmt.Fprintf(&sb, " ARP op=%d %s 问 %s", a.Operation, net.IP(a.SourceProtAddress), net.IP(a.DstProtAddress))

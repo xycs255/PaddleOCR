@@ -5,10 +5,12 @@
 // 虚拟网段（和 gvproxy 的默认一样）：
 //
 //	192.168.127.1    网关，也是 DHCP 和 DNS 服务器（DNS 先问手机的系统解析器，不行再问手机网络的 DNS 服务器，见 dns_patch.go）
-//	192.168.127.2    虚拟机（DHCP 按 MAC 5a:94:ef:e4:0c:ee 固定分配）
+//	192.168.127.2    虚拟机（DHCP 按网卡的 MAC 固定分配，见 -mac）
 //	192.168.127.254  转到手机本机的 127.0.0.1
 //
-// 用法：libvmnet.so <socket 路径> [-L [udp:]127.0.0.1:15555=192.168.127.2:5555]…（-L 可以写多条：
+// 用法：libvmnet.so <socket 路径> [-mac 虚拟机网卡的地址] [-L [udp:]127.0.0.1:15555=192.168.127.2:5555]…
+// -mac 要和内核参数 vec0 里的 mac= 一样，否则虚拟机拿不到 192.168.127.2，端口转发就到不了；不写就是 5a:94:ef:e4:0c:ee。日志里不写它。
+// （-L 可以写多条：
 // 手机本机的端口转进虚拟机，只能监听本机地址；开不了的只记日志，不影响上网）。标准输入每行一条命令，现在只有
 // 「dns 地址,地址…」：手机当前网络的 DNS 服务器（「-」= 没有网络，「private」= 指定了私人 DNS）。标准输入关闭（App 退出或停止虚拟机）时自己退出。
 package main
@@ -29,17 +31,15 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const guestMAC = "5a:94:ef:e4:0c:ee"
-
 func main() {
 	log.SetOutput(os.Stdout)
 	log.SetFormatter(&log.TextFormatter{DisableTimestamp: true, DisableQuote: true})
-	path, forwards, err := parseArgs(os.Args[1:])
+	path, mac, forwards, err := parseArgs(os.Args[1:])
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n用法：vmnet <socket 路径> [-L [udp:]127.0.0.1:端口=地址:端口]…\n", err)
+		fmt.Fprintf(os.Stderr, "%v\n用法：vmnet <socket 路径> [-mac 地址] [-L [udp:]127.0.0.1:端口=地址:端口]…\n", err)
 		os.Exit(2)
 	}
-	if err := run(path, forwards); err != nil {
+	if err := run(path, mac, forwards); err != nil {
 		log.Errorf("vmnet 退出：%v", err)
 		os.Exit(1)
 	}
@@ -56,13 +56,13 @@ func readCommands(in io.Reader) {
 	_, _ = io.Copy(io.Discard, in) // 一行太长时 Scanner 会提前停
 }
 
-func run(path string, forwards []forward) error {
+func run(path, mac string, forwards []forward) error {
 	config := &types.Configuration{
 		MTU:               1500,
 		Subnet:            "192.168.127.0/24",
 		GatewayIP:         "192.168.127.1",
-		GatewayMacAddress: "5a:94:ef:e4:0c:dd",
-		DHCPStaticLeases:  map[string]string{"192.168.127.2": guestMAC},
+		GatewayMacAddress: gatewayMAC,
+		DHCPStaticLeases:  map[string]string{"192.168.127.2": mac},
 		NAT:               map[string]string{"192.168.127.254": "127.0.0.1"},
 		GatewayVirtualIPs: []string{"192.168.127.254"},
 		Forwards:          map[string]string{},

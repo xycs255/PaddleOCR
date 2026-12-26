@@ -80,6 +80,9 @@ final class SelfCheck {
     /** 换一档屏幕刷新率再换回来：{状态, 说明} */
     Object[] refresh() throws IOException;
 
+    /** 型号、序列号这些改成了没有：{状态, 说明}，说明里只有项名 */
+    Object[] identity(GuestShell.Tick tick) throws IOException;
+
     /** 手机现在的电量；「电量跟随手机」关着、手机没报、用户自己写了 vmbatt= 是 null */
     GuestDefaults.Battery battery();
 
@@ -278,6 +281,7 @@ final class SelfCheck {
       new Check("rotate", "横屏", false, this::rotate),
       new Check("refresh", "屏幕刷新率", false, this::refresh),
       new Check("battery", "电量", false, this::battery),
+      new Check("ident", "手机信息", false, this::ident),
       new Check("sparse", "快照用的磁盘拷贝", true, this::sparse),
     };
   }
@@ -734,6 +738,11 @@ final class SelfCheck {
 
   private Item refresh() throws IOException {
     Object[] r = h.refresh();
+    return item((Integer) r[0], (String) r[1]);
+  }
+
+  private Item ident() throws IOException {
+    Object[] r = h.identity(tick);
     return item((Integer) r[0], (String) r[1]);
   }
 

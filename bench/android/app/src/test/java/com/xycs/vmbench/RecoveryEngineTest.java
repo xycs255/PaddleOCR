@@ -908,8 +908,9 @@ public class RecoveryEngineTest {
     return o;
   }
 
-  private String serial(VmConfig v) {
-    return "androidboot.serialno=VM" + v.id.toUpperCase(java.util.Locale.ROOT);
+  /** 第 n 次开的是不是这台：看 initrd 里的序列号 */
+  private boolean opened(int n, VmConfig v) throws Exception {
+    return BootLoader.indexOf(Files.readAllBytes(new File(lib, "rd" + n).toPath()), ("prop ro.serialno=" + v.ident.get(Identity.Field.SERIAL) + "\n").getBytes(StandardCharsets.UTF_8)) >= 0;
   }
 
   /** 换另一台时的空档和自动再开的一样：算正在开机，什么都插不进来，接着开的是那一台 */
@@ -927,7 +928,7 @@ public class RecoveryEngineTest {
     assertTrue(org.robolectric.shadows.ShadowPowerManager.getLatestWakeLock().isHeld());
     idle();
     assertEquals(2, boots().length);
-    assertTrue(boots()[0].contains(serial(c)) && boots()[1].contains(serial(o)));
+    assertTrue(opened(1, c) && opened(2, o));
     assertEquals(o, e.current);
     assertFalse(org.robolectric.shadows.ShadowPowerManager.getLatestWakeLock().isHeld());
   }
@@ -963,7 +964,7 @@ public class RecoveryEngineTest {
     done.countDown();
     idleFor();
     assertEquals(2, boots().length);
-    assertTrue(boots()[1].contains(serial(o)));
+    assertTrue(opened(2, o));
   }
 
   /** 那台开不了：说清楚是哪台、为什么，刚关掉的这台不能显示成开机失败 */

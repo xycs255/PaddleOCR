@@ -27,6 +27,8 @@ sealed interface Route {
   data class Detail(val id: String) : Route
   data class Screen(val id: String) : Route
   data class VmSettings(val id: String) : Route
+  /** 手机信息：型号、序列号、网卡地址…… */
+  data class DeviceInfo(val id: String) : Route
   data class Engine(val id: String) : Route
   /** 隐私权限：传感器、定位…… */
   data class Privacy(val id: String) : Route
@@ -230,6 +232,8 @@ class Draft {
   var dpi by mutableIntStateOf(0)
   var root by mutableStateOf(VmConfig.ROOT_OFFICIAL)
   var net by mutableStateOf(true)
+  /** 机型：DeviceModels 里的编号，空 = 跟随系统 */
+  var model by mutableStateOf("")
 
   /**
    * 选这个系统。厂商的系统默认不上网、不装 Root（它的账号、云服务都不该在不知情时连出去，也还没试过 Root），都能在「更多设置」里改；
@@ -254,6 +258,7 @@ class Draft {
     dpi = 0
     root = VmConfig.ROOT_OFFICIAL
     net = true
+    model = ""
   }
 }
 

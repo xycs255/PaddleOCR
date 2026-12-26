@@ -3,7 +3,7 @@
 # 用 NDK 编成安卓 arm64 可执行文件（cgo：域名解析走手机系统的解析器）→ ../.work/vmnet
 # build.sh linux：编成 Linux arm64 静态程序（不用 cgo，Go 自己的解析器）→ ../.work/vmnet-linux，
 # 云端测试的外层系统里用（qemu-test.sh NIC=1，R3）
-# build.sh test：在本机跑 args_test.go（参数）、dns_patch_test.go（域名的两条路）和 forward_test.go（转发真的通：假客户机，不启动虚拟机）
+# build.sh test：在本机跑 args_test.go（参数、帧日志不带网卡地址）、dns_patch_test.go（域名的两条路）和 forward_test.go（转发真的通、换了网卡地址 DHCP 照给：假客户机，不启动虚拟机）
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$HERE/../.work/net/gvisor-tap-vsock"
