@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""拿编好的策略逐条问「放行还是拒绝」（内核用的同一套算法，约束也算在内）。用法：sel-check.py 策略文件 [sel-test.sh 导出的目录]
+
+第一组：我们自己的部件要用的，真机日志里被拒过的那些，加了规则和标签以后要放行。
+第二组：真机上不行的，照样不行。每条都写明是谁、碰什么；类型在这个安卓版本里没有的跳过。
+"""
+import os
+import re
+import sys
+
+sys.path.insert(0, "/usr/lib/python3/dist-packages")
+import selinux.audit2why as why  # noqa: E402
+
+APP, PRIV = "s0:c95,c256,c512,c768", "s0:c512,c768"
+UNTRUSTED = ["untrusted_app", "untrusted_app_34", "untrusted_app_32", "untrusted_app_30", "untrusted_app_29", "untrusted_app_27",
+             "untrusted_app_25", "ephemeral_app", "isolated_app", "isolated_compute_app"]
+RW = "read write getattr map"
+SHM = "tmpfs appdomain_tmpfs system_server_tmpfs audioserver_tmpfs mediaserver_tmpfs surfaceflinger_tmpfs"
+
+ALLOW = [
+    # 谁, 碰什么, 类别, 权限, 说明
+    ("init", "vm_cover", "file", "read open getattr map execute", "init 读换过的 rc、fstab、属性，跑 vmsel"),
+    ("init", "vm_ctl", "process", "transition", "init 起控制台"),
+    ("servicemanager hwservicemanager", "vm_ctl", "dir", "search", "控制台的 cmd、service"),
+    ("servicemanager hwservicemanager", "vm_ctl", "process", "getattr", "控制台的 cmd、service"),
+    ("system_server", "vm_ctl", "binder", "call transfer", "装 APK、cmd 的回话"),
+    ("system_server", "vm_ctl", "fd", "use", "装 APK、cmd 的输出"),
+    ("system_server surfaceflinger logd netd platform_app system_app", "vm_ctl", "fifo_file", "write", "dumpsys、logcat 的输出"),
+    ("system_server", "vm_hostfs", "file", "read write getattr", "从共用目录装 APK、cmd 的输出写进去"),
+    ("vm_hostfs", "vm_hostfs", "filesystem", "associate", "共用目录里建文件"),
+    ("audioserver mediaswcodec mediaserver hal_audio_default hal_sensors_default system_server surfaceflinger cameraserver", SHM, "file", RW, "共享内存：声音、解码、传感器、相机"),
+    ("platform_app priv_app untrusted_app isolated_app", SHM, "file", "read write map", "共享内存：应用自己的 AudioTrack、解码"),
+    ("platform_app priv_app system_app untrusted_app untrusted_app_34 surfaceflinger bootanim system_server", "gpu_device", "chr_file", "open read write ioctl map", "GPU 直通的设备"),
+    ("platform_app priv_app system_app untrusted_app untrusted_app_34 surfaceflinger bootanim system_server", "same_process_hal_file", "file", "open read getattr map execute", "GPU 直通的驱动"),
+    ("hal_graphics_composer_default hal_graphics_allocator_default", "gpu_device", "chr_file", "open read write ioctl map", "送显、分显存"),
+    ("fsck", "userdata_block_device", "blk_file", "open read write ioctl", "开机检查数据分区"),
+    ("e2fs", "userdata_block_device", "blk_file", "open read write ioctl", "第一次开机格式化"),
+    ("apexd", "loop_control_device", "chr_file", "open read write ioctl", "挂 APEX"),
+    ("bpfloader", "bpfloader_exec", "file", "entrypoint execute read map", "补空的 BPF 表"),
+    ("init", "bpfloader_exec", "file", "execute read open", "补空的 BPF 表"),
+    ("ueventd vold servicemanager hwservicemanager", "vendor_configs_file", "file", "open read getattr", "换过的 fstab、清单"),
+    ("mediaextractor mediacodec", "vendor_configs_file", "file", "open read getattr", "媒体沙箱的规则"),
+    ("shell", "system_file", "file", "open read", "mkshrc"),
+    ("netd", "sysfs_net", "file", "open write", "网卡的 mtu"),
+    ("system_app platform_app radio system_server zygote", "system_file", "dir", "search getattr", "用空的代替的 my_*"),
+    ("untrusted_app priv_app network_stack", "dnsproxyd_socket", "sock_file", "write", "厂商 netd 的查询口"),
+    ("system_server", "vm_vendor_service", "service_manager", "add find", "厂商框架自己注册的服务"),
+]
+DENY = [
+    (UNTRUSTED + ["shell", "platform_app", "priv_app", "system_app", "radio", "mediaserver", "cameraserver"], "vm_hostfs", "file", "open read write execute", "读写和手机共用的目录"),
+    (UNTRUSTED + ["shell", "platform_app", "priv_app", "system_app"], "vm_hostfs", "dir", "search open read write add_name", "进和手机共用的目录"),
+    (["system_server"], "vm_hostfs", "file", "open execute", "自己打开共用目录里的文件"),
+    (UNTRUSTED + ["shell", "platform_app", "priv_app", "system_app"], "vm_cover", "file", "open read write", "vinit 换过、还没改标签的文件"),
+    (UNTRUSTED, "vm_ctl", "process", "transition dyntransition ptrace signal sigkill getattr", "进控制台的域、碰它的进程"),
+    (UNTRUSTED, "vm_ctl", "binder", "call transfer", "直接找控制台说话"),
+    (UNTRUSTED, "vm_ctl", "unix_stream_socket", "connectto read write", "连控制台的 socket"),
+    (UNTRUSTED, "vm_ctl", "fifo_file", "read write", "控制台的管道"),
+    (UNTRUSTED, "vm_ctl", "dir file", "search open read", "控制台在 /proc 里的东西"),
+    (["shell", "system_server", "zygote", "adbd", "system_app"], "vm_ctl", "process", "transition dyntransition", "除了 init 都进不了控制台的域"),
+    (UNTRUSTED + ["audioserver", "shell"], "tmpfs", "file", "open execute", "打开 tmpfs 上的文件（共享内存只能用交过来的）"),
+    (UNTRUSTED, "userdata_block_device boot_block_device block_device", "blk_file", "open read write", "磁盘"),
+    (UNTRUSTED, "loop_control_device", "chr_file", "open read write", "loop 设备"),
+    (UNTRUSTED, "vendor_configs_file", "file", "write", "改 vendor 的配置"),
+    (UNTRUSTED, "selinuxfs", "file", "write", "改 SELinux 的状态"),
+    (UNTRUSTED, "vm_vendor_service", "service_manager", "add find", "厂商框架的服务"),
+    (UNTRUSTED, "postinstall_mnt_dir", "dir", "search", "/postinstall"),
+    (["shell", "untrusted_app"], "kernel", "system", "syslog_read", "内核日志"),
+    (["shell"], "shell", "capability", "sys_admin sys_ptrace dac_override", "shell 没有多出来的权限"),
+    (["shell"], "system_data_file", "dir", "write add_name", "shell 改系统数据"),
+    (["shell"], "vm_ctl", "process", "sigkill ptrace", "shell 碰控制台"),
+]
+
+
+def ctx(t):
+    level = APP if t.startswith("untrusted") or t == "ephemeral_app" or t.startswith("isolated") else PRIV if t in ("priv_app", "platform_app") else "s0"
+    return level
+
+
+def main():
+    pol, out = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None
+    sys.stderr.flush()
+    null = os.open("/dev/null", os.O_WRONLY)   # libsepol 遇到没有的类型会往 stderr 写一堆
+    os.dup2(null, 2)
+    why.init(pol)
+    procs = {"process", "binder", "fd", "fifo_file", "unix_stream_socket", "capability"}
+    fails, counts = [], {}
+    for want, rows in (("放行", ALLOW), ("拒绝", DENY)):
+        n = skipped = 0
+        for srcs, tgts, classes, perms, note in rows:
+            hit = 0
+            for s in srcs.split() if isinstance(srcs, str) else srcs:
+                for t in tgts.split():
+                    sc = f"u:{'object_r' if s == 'vm_hostfs' else 'r'}:{s}:{ctx(s)}"
+                    subj = t in ("vm_ctl", "shell", "kernel")
+                    tc = f"u:{'r' if subj else 'object_r'}:{t}:{APP if t == 'appdomain_tmpfs' else 's0'}"
+                    if s == t and classes in procs:
+                        tc = sc
+                    for c in classes.split():
+                        for p in perms.split():
+                            r = why.analyze(sc, tc, c, [p])[0]
+                            if r in (why.BADSCON, why.BADTCON, why.BADPERM):   # 这个版本没有，或者这一类没有这个权限
+                                skipped += 1
+                                continue
+                            n += 1
+                            hit += 1
+                            good = r == why.ALLOW if want == "放行" else r in (why.TERULE, why.CONSTRAINT, why.DONTAUDIT)
+                            if not good:
+                                fails.append(f"要{want}：{s} {t} {c} {p}（{note}），问到的是 {r}")
+            if not hit:
+                # 整条都跳过说明名字写错了，或者这个版本真没有：打出来看
+                print(f"  --   没查到：{note}（{tgts}）")
+        counts[want] = (n, skipped)
+    if out:
+        # 我们写的标签里用到的类型都要有：没有的话改标签会失败
+        types = set()
+        for f in ("vendor/etc/selinux/vendor_file_contexts", "vendor/etc/selinux/vendor_service_contexts"):
+            p = os.path.join(out, f)
+            if os.path.exists(p):
+                text = open(p, errors="replace").read()
+                i = text.find("# 虚拟安卓")
+                if i < 0:
+                    fails.append(f"{f} 里没有我们那一段")
+                types |= set(re.findall(r"u:object_r:(\w+):s0", text[i:]))
+        for t in sorted(types):
+            if why.analyze("u:r:init:s0", f"u:object_r:{t}:s0", "file", ["read"])[0] == why.BADTCON:
+                fails.append(f"标签用了没有的类型 {t}")
+        counts["标签类型"] = (len(types), 0)
+    for f in fails:
+        print("  FAIL " + f)
+    print("  %s 逐条查：%s" % ("FAIL" if fails else "ok  ", "，".join(f"{k} {a} 条" + (f"（跳过 {b}）" if b else "") for k, (a, b) in counts.items())))
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

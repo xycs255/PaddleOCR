@@ -76,6 +76,8 @@ R="$HERE/.work/vinitroot-bionic"; rm -rf "$R" && mkdir -p "$R"
 # 补空的 BPF 表（见 vinit/bpfmaps.c）：安卓 15 起由 vinit 接在 bpfloader 后面跑，离线测试 vinit/bpfmaps-test.sh。单独一个目录，好整个绑过去
 mkdir -p "$R/bpf"
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -Wextra -s -o "$R/bpf/bpfmaps" "$HERE/vinit/bpfmaps.c"
+# SELinux 严格模式的规则和标签（见 vinit/sel.h）：用户选了「严格」才用，离线测试 vinit/sel-test.sh
+mkdir -p "$R/sel" && cp "$HERE"/vinit/sel/{vm.cil,vm29.cil,vm_contexts,vm_service_contexts} "$R/sel/"
 # 同址模式整程序测试用的小程序（cohost_test 的 C1.9a / C1.10 段，启动参数 cohost_exec=2 时才运行）。
 # 和云端测试同一个编法：静态 glibc。
 clang --target=aarch64-linux-gnu -static -O2 -fuse-ld=lld -s -o "$R/cohost-hello" "$HERE/cohost/cohost-hello.c"
