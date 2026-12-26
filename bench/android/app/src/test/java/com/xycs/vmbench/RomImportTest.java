@@ -324,6 +324,7 @@ public class RomImportTest {
     for (String a : new String[] {"androidboot.skip_dex2oat=1", "androidboot.oplus_skipguide=true", "androidboot.dalvik.vm.heapsize=512m", "um_cpu_policy=4320000", "loglevel=8", "vndksrc,userdata,init_boot"}) assertTrue(a, cmd.contains(a));
     for (String a : new String[] {"vm.sensors", "vm.camera", "vm.gpu", "vm.battery", "vec0:"}) assertFalse(a, cmd.contains(a));
     for (String a : RunMode.MAKER_ARGS) assertFalse("安全模式里不带：" + a, cmd.contains(RunMode.argKey(a)));
+    assertFalse("安全模式里也不让内核听 App 的归还", cmd.contains("um_mem_flow") || cmd.contains("um_erofs_cache"));
     // initrd 里有挂载清单，而且排在 init_boot 的 ramdisk 前面
     byte[] rd = Files.readAllBytes(new File(lib, "rd").toPath());
     String iso = new String(rd, StandardCharsets.ISO_8859_1);
@@ -333,6 +334,36 @@ public class RomImportTest {
     assertTrue("刷新率默认锁定", e.refresh.view(true).maker && e.refresh.view(true).pin);
     assertTrue(new File(e.shareDir(), "romlog/romlog.sh").isFile());
     assertTrue(e.exportLog(), e.exportLog().contains("厂商包 PJD110") && e.exportLog().contains("图形方式：兼容图形"));
+  }
+
+  private List<String> bootsInSameAddressMode(VmConfig c) throws Exception {
+    e.setRunMode(1);
+    kernel("exec cat >" + lib + "/in", "init: starting service 'console'...");
+    e.start(c);
+    until(() -> read("in").contains("romlog.sh log"));
+    return Arrays.asList(read("boots").trim().split(" "));
+  }
+
+  /** 按手机余量归还内存：同址模式的厂商系统开机就带上，文件是空的、等着写，上次的回答不能留着 */
+  @Test public void memFlowFromTheFirstSecond() throws Exception {
+    stock();
+    VmConfig c = vm(install());
+    File ctl = MemFlow.file(c.dir), old = new File(ctl.getPath() + ".out");
+    Files.write(old.toPath(), MemPlanTest.ANSWER.getBytes(StandardCharsets.UTF_8));
+    List<String> cmd = bootsInSameAddressMode(c);
+    assertTrue(cmd.toString(), cmd.containsAll(MemFlow.args(ctl)));
+    assertTrue(ctl.isFile() && !old.exists());
+    assertFalse("内核没答过话：还是老办法管", e.memFlow.live());
+  }
+
+  /** 开关关掉：参数和 v161 一样 */
+  @Test public void memFlowOff() throws Exception {
+    stock();
+    VmConfig c = vm(install());
+    e.store.prefs().edit().putBoolean(MemFlow.PREF, false).commit();
+    List<String> cmd = bootsInSameAddressMode(c);
+    assertFalse(cmd.toString(), cmd.toString().contains("um_mem_flow") || cmd.toString().contains("um_erofs_cache"));
+    assertFalse(MemFlow.file(c.dir).exists());
   }
 
   /** 减负关了：清单里就没有那两样，导入过的不用重来；同址模式才带治卡顿的几个内核参数，自己写了同名的以它为准 */
@@ -352,6 +383,41 @@ public class RomImportTest {
     assertEquals(s.rom().plan(false), new String(plan, StandardCharsets.UTF_8));
     assertTrue(e.exportLog().contains("厂商系统减负关着"));
     assertTrue(e.refresh.view(true).maker && !e.refresh.view(true).pin);
+  }
+
+  /** 打开了「手机空得多时多给」：内存「自动」按手机现在可用的给，界面、日志、命令行是同一个数，停了接着再开也还是它；压缩内存打开了才带参数，大小跟着内存 */
+  @Test public void memoryByWhatThePhoneHasLeft() throws Exception {
+    stock();
+    VmConfig c = vm(install());
+    c.memMb = 0;
+    c.save();
+    android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+    mi.totalMem = 15107L << 20;
+    shadowOf(RuntimeEnvironment.getApplication().getSystemService(android.app.ActivityManager.class)).setMemoryInfo(mi);
+    e.store.proc = dir.newFolder("proc");
+    File mem = new File(e.store.proc, "meminfo");
+    Files.write(mem.toPath(), "MemTotal: 15469568 kB\nMemFree: 1 kB\nMemAvailable: 9728000 kB\n".getBytes(StandardCharsets.US_ASCII));
+    e.setRunMode(1);
+    e.store.prefs().edit().putBoolean(RunMode.ZRAM_PREF, true).putBoolean(MemAuto.PREF, true).putBoolean(VmEngine.QUEUES_PREF, true).commit();
+    kernel("exec cat >" + lib + "/in", "init: starting service 'console'...");
+    e.start(c);
+    until(() -> read("in").contains("romlog.sh log"));
+    List<String> cmd = Arrays.asList(read("boots").trim().split(" "));
+    assertTrue(cmd.toString(), cmd.containsAll(Arrays.asList("mem=5632M", "zram.num_devices=1", "vm.zram=2816", "sysctl.vm.swappiness=100")));
+    Files.write(mem.toPath(), "MemTotal: 15469568 kB\nMemFree: 1 kB\nMemAvailable: 1945600 kB\n".getBytes(StandardCharsets.US_ASCII));
+    assertEquals("开着时界面上还是给的那个数", 5632, e.store.memMb(c));
+    assertTrue(e.exportLog(), e.exportLog().contains("内存自动：手机现在可用 9500 MB，给 5632 MB"));
+    byte[] rd = Files.readAllBytes(new File(lib, "rd").toPath());
+    assertTrue("同时收广播的减半：打开了才写", new String(rd, StandardCharsets.ISO_8859_1).contains("prop " + "persist.sys.activity_manager_native_boot.bcast_max_running_process_queues=2\n"));
+    // 用户要的重启：手机可用的这时很低，还是给原来的
+    new File(lib, "boots").delete();
+    e.restart();
+    until(() -> read("boots").contains("mem="));
+    assertTrue(read("boots"), read("boots").contains("mem=5632M "));
+    until(() -> e.exportLog().contains("手机现在可用 1900 MB，给 5632 MB（停了接着再开，和上一次一样）"));
+    e.forceStop();
+    until(() -> !e.busy && !e.running());
+    assertEquals(4608, e.store.memMb(c));
   }
 
   /** 厂商系统和别的一样：自动跟着手机，手动选的照给 */
@@ -415,7 +481,7 @@ public class RomImportTest {
         log.append("12-26 19:55:58.675   ").append(pid).append("   936 W OplusAppConfigManager: package ").append(x[0]).append(" locate ").append(x[1]).append(" ignored.\n");
       log.append("12-26 19:55:58.700   838   936 D OplusAppConfigManager: package com.oplus.cosa is system app\nE");
       k.fake("logcat", log.toString());
-      for (String no : new String[] {"dumpsys", "service", "kill", "ps"}) k.fake(no, "echo " + no + " >>" + k.calls);
+      for (String no : new String[] {"dumpsys", "service", "kill", "ps", "debuggerd"}) k.fake(no, "echo " + no + " >>" + k.calls);
       File src = new File("src/main/assets/romlog.sh");
       String sh = new String(Files.readAllBytes(src.toPath()), StandardCharsets.UTF_8);
       assertTrue(sh.contains("/mnt/vendor/vmlog/romlog"));
@@ -425,25 +491,74 @@ public class RomImportTest {
       stock();
       for (String x : install().rom().plan(true).split("\n")) if (x.startsWith("file " + apps + " ")) xml = x.substring(x.indexOf('<'));
       k.put("apps.xml", xml + "\n");
+      k.fake("pidof", "exit 1");
+      k.fake("sleep", "exit 0");
       k.put("r.sh", sh.replace("/mnt/vendor/vmlog/romlog", b).replace("/dev/cpu", b + "/cpu").replace(apps, b + "/apps.xml"));
       String o = desk(k);
       assertTrue(o, o.contains("\ntop-app 进程 3 核 0-7 shares - 用了 - 纳秒\nbackground 进程 3 核 0-3 shares 1024 用了 99 纳秒\n== 减负\npersist.sys.oplus.anim_level=4\n"));
-      assertTrue(o, o.contains("\n停掉的包：我们的 2/14，厂商自己的 2；没看到 org.codeaurora.ims ") && o.contains(" com.qualcomm.location ") && o.endsWith(" com.oplus.cosa\n== 完\n"));
+      assertTrue(o, o.contains("\n停掉的包：我们的 2/16，厂商自己的 2；没看到 org.codeaurora.ims ") && o.contains(" com.qualcomm.location ") && o.contains("com.qualcomm.qti.workloadclassifier\n== "));
+      assertTrue(o, o.contains("\nro.soc.model=（开完机后应该是 vsoc_arm6x），webview_zygote 进程 没有\n") && o.endsWith("== 界面线程排队（隔 10 秒读两次）\n== 完\n"));
       // 没放进去：不能把厂商自己停的说成我们的
       assertTrue(new File(k.base, "apps.xml").delete());
       o = desk(k);
-      assertTrue(o, o.endsWith("\n没有 " + b + "/apps.xml：减负关着，或者没放进去\n停掉的包：我们的 0/0，厂商自己的 4\n== 完\n"));
+      assertTrue(o, o.contains("\n没有 " + b + "/apps.xml：减负关着，或者没放进去\n停掉的包：我们的 0/0，厂商自己的 4\n== "));
       k.fake("logcat", "");
       o = desk(k);
-      assertTrue(o, o.endsWith("\n停掉的包：我们的 0/0，厂商自己的 0\n== 完\n"));
+      assertTrue(o, o.contains("\n停掉的包：我们的 0/0，厂商自己的 0\n== "));
       assertEquals("", k.calls());
     } finally {
       k.close();
     }
   }
 
+  /** 界面线程「能跑却在等核」：两次之差，毫秒；数比 32 位大（那边的 sh 只会 32 位）；中途没了的、读不到的跳过 */
+  @Test public void howLongTheScreenThreadsQueue() throws Exception {
+    GuestKit k = new GuestKit(null);
+    try {
+      String b = k.base.getPath();
+      String sh = new String(Files.readAllBytes(new File("src/main/assets/romlog.sh").toPath()), StandardCharsets.UTF_8);
+      assertEquals(2, sh.split("/proc/\\$p/task", -1).length);
+      k.put("r.sh", sh.replace("/mnt/vendor/vmlog/romlog", b).replace("/dev/cpu", b + "/cpu").replace("/proc/$p/task", b + "/proc/$p/task"));
+      k.fake("timeout", "shift\nexec \"$@\"");
+      k.fake("logcat", "exit 0");
+      k.fake("pidof", "case $1 in com.android.launcher) echo 900 901;; surfaceflinger) echo 500;; webview_zygote) echo 77;; *) exit 1;; esac");
+      String[][] t = {{"900/900", "ndroid.launcher", "123456789012 9876543210 5"}, {"900/950", "RenderThread", "999999 1000000 5"}, {"900/951", "binder:900_1", "9 9 9"},
+          {"900/952", "RenderThread", "5000000 5000000 5"}, {"500/500", "surfaceflinger", "0 0 0"}, {"500/510", "RenderEngine", "7000000000 1 1"}};
+      StringBuilder next = new StringBuilder("echo $1 >" + b + "/slept\n");
+      String[] then = {"125956789012 11076543210 9", "41000000 2000000 9", "9 9 9", null, "3000000 0 9", "7001000000 9000001 9"};
+      for (int i = 0; i < t.length; i++) {
+        String[] x = t[i][0].split("/");
+        File d = new File(k.base, "proc/" + x[0] + "/task/" + x[1]);
+        assertTrue(d.mkdirs());
+        Files.write(new File(d, "comm").toPath(), (t[i][1] + "\n").getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(d, "schedstat").toPath(), (t[i][2] + "\n").getBytes(StandardCharsets.UTF_8));
+        next.append(then[i] == null ? "rm -r " + d : "echo '" + then[i] + "' >" + d + "/schedstat").append('\n');
+      }
+      k.fake("sleep", next.toString());
+      String o = desk(k).replaceAll("：[0-9]+ 毫秒里", "：T 毫秒里");
+      assertTrue(o, o.endsWith("== 界面线程排队（隔 10 秒读两次）\n"
+          + "排队 com.android.launcher 主线程：T 毫秒里在跑 2500，能跑却在等核 1200\n"
+          + "排队 com.android.launcher RenderThread：T 毫秒里在跑 41，能跑却在等核 1\n"
+          + "排队 surfaceflinger 主线程：T 毫秒里在跑 3，能跑却在等核 0\n"
+          + "排队 surfaceflinger RenderEngine：T 毫秒里在跑 1，能跑却在等核 9\n== 完\n"));
+      assertTrue(o, o.contains("webview_zygote 进程 77\n"));
+      // 摘要里只带「排队」那几行
+      File desk = new File(k.base, "diag-desk.txt");
+      String q = RomLog.queue(desk);
+      assertTrue(q, q.startsWith("==厂商系统：界面线程等核==\ncom.android.launcher 主线程：") && q.split("\n").length == 5 && q.endsWith("能跑却在等核 9\n"));
+      assertEquals("", RomLog.queue(new File(k.base, "none")));
+      k.put("many", String.join("", java.util.Collections.nCopies(1000, "排队 " + String.join("", java.util.Collections.nCopies(50, "长长长长长长")) + "\n")));
+      assertTrue(RomLog.queue(new File(k.base, "many")).length() < 1500);
+      assertEquals("10\n", new String(Files.readAllBytes(new File(k.base, "slept").toPath()), StandardCharsets.UTF_8));
+      assertFalse(new File(k.base, ".sched").exists() || new File(k.base, ".sched2").exists());
+    } finally {
+      k.close();
+    }
+  }
+
   private static String desk(GuestKit k) throws Exception {
-    ProcessBuilder p = new ProcessBuilder("sh", k.base + "/r.sh", "desk");
+    // 手机上是 mksh，电脑上有就用它
+    ProcessBuilder p = new ProcessBuilder(new File("/usr/bin/mksh").exists() ? "mksh" : "sh", k.base + "/r.sh", "desk");
     p.environment().put("PATH", k.bin + ":" + System.getenv("PATH"));
     assertEquals(0, p.start().waitFor());
     return new String(Files.readAllBytes(new File(k.base, "diag-desk.txt").toPath()), StandardCharsets.UTF_8);
@@ -525,7 +640,7 @@ public class RomImportTest {
   @Test public void collectsOnEveryBoot() throws Exception {
     for (String s : new String[] {RomLog.command("log"), RomLog.stopCommand()}) assertTrue(s, s.contains("/mnt/vendor/vmlog/romlog/") && !s.contains("/mnt/vmshare"));
     File d = dir.newFolder("romlog"), bin = dir.newFolder("bin"), cat = new File(bin, "logcat");
-    put(cat, "#!/bin/sh\necho run >>" + d + "/runs\ntouch " + d + "/stop\n");
+    put(cat, "#!/bin/sh\ncase \"$*\" in *\"-b all\"*) echo run >>" + d + "/runs; touch " + d + "/stop;; esac\n");  // 数进程的那一份（starts）不算
     assertTrue(cat.setExecutable(true));
     String sh = new String(Files.readAllBytes(new File("src/main/assets/" + RomLog.ASSET).toPath()), StandardCharsets.UTF_8);
     assertTrue(sh.contains("D=/mnt/vendor/vmlog/romlog\n") && sh.contains(" /dev/.romlog "));

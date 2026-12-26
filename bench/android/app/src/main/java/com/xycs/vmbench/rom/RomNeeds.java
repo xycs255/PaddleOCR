@@ -1,0 +1,83 @@
+package com.xycs.vmbench.rom;
+
+/**
+ * 厂商系统会来找、我们这里没有的硬件接口：归哪一档，一句人话，凭什么这么说。只给诊断摘要用（RomWhy），不改虚拟机里的任何东西。
+ *
+ * <p>原则是如实说没有。表里没有的接口只记录名字和等了多久，不猜，也不建议停谁：日志是虚拟机写的，
+ * 从里面取出的名字只拿来查这张表。不许在这里建议停桌面、SystemUI、电话这些。
+ */
+public final class RomNeeds {
+  public enum Tier {
+    /** 没有这个硬件，而且已经想办法让它不等了（随「厂商系统减负」） */
+    HANDLED,
+    /** 没有这个硬件，查不到就继续走，每次约 1 毫秒：不用管 */
+    IGNORE,
+    /** 不是硬件：只是还没起来，或者系统服务死了 */
+    ORDER,
+    /** 没有这个硬件，会等，还没处理 */
+    OPEN
+  }
+
+  public static final class Need {
+    /** 接口的名字：全名里最后一个点到斜杠之间的那段 */
+    final String key;
+    public final Tier tier;
+    /** 给人看的一句 */
+    public final String say;
+    /** 依据：哪里看到的 */
+    final String basis;
+
+    Need(String key, Tier tier, String say, String basis) {
+      this.key = key;
+      this.tier = tier;
+      this.say = say;
+      this.basis = basis;
+    }
+  }
+
+  static final Need[] ALL = {
+      new Need("ICryptoeng", Tier.HANDLED, "没有加密引擎。锁屏验证后有别的线程等它，不拖验证；系统服务重来时主线程等它，减负已处理",
+          "libandroid_servers.so 在 start_count 不小于 2 时加载 lib_oplus_security.so；三份日志 5 次，每次 5.0 秒，都在主线程；v160 日志：gatekeeperd 验完才另起线程上报，验证几十毫秒就回"),
+      new Need("IOplusProject", Tier.HANDLED, "没有机型信息服务。只有 minidumpreader 会干等，减负把它换成了空的；别处查不到就走",
+          "l159：pid 647 等 5 秒后空指针；ProjectManager 接住异常继续"),
+      new Need("IRadioConfig", Tier.HANDLED, "没有基带。电话进程每秒来找一次，减负设了 ro.radio.noril", "RadioConfig 没有次数上限；l159 24 次"),
+      new Need("ocenter", Tier.HANDLED, "诊断数据中心在 com.oplus.obrain 里，那个包停了。只有 oplus_gaia 等，减负让它不去连",
+          "oplus_gaia 只看 persist.sys.ocenter.enable；它自己的线程等，不碰界面；v160 26 次，v159 没停包时没有"),
+      new Need("IPerf", Tier.IGNORE, "没有高通性能服务", "l159 151 次，查不到就走"),
+      new Need("IPerformance", Tier.IGNORE, "没有厂商性能服务", "PerformanceManager、AudioBoost 接住异常继续，没有等待"),
+      new Need("IUrcc", Tier.IGNORE, "没有厂商资源调度服务（清单里写了有）", "只是查，68 次没有等待"),
+      new Need("ICharger", Tier.IGNORE, "没有厂商充电服务，标准电量不靠它", "每次电池广播约 38 次，每次约 1 毫秒"),
+      new Need("IIris", Tier.IGNORE, "没有画质芯片", "查不到就走"),
+      new Need("IDisplayPanelFeature", Tier.IGNORE, "没有厂商屏幕面板服务", "查不到就走"),
+      new Need("ITransmessge", Tier.IGNORE, "没有厂商消息服务", "查不到就走"),
+      new Need("IMemtrack", Tier.IGNORE, "没有显存统计", "查不到就走"),
+      new Need("IWifi", Tier.IGNORE, "没有 Wi-Fi 硬件，网络走有线", "4 秒内试三次就停，不占主线程"),
+      new Need("ISubsysRadio", Tier.ORDER, "在 com.oplus.subsys 里，起得比较晚。那个包不能停，停了反而一直等", "三份日志都等到了"),
+      new Need("activity", Tier.ORDER, "系统服务还没起来，或者死了", "它是系统服务自己"),
+      new Need("package", Tier.ORDER, "系统服务还没起来，或者死了", "它是系统服务自己"),
+      new Need("package_native", Tier.ORDER, "系统服务还没起来，或者死了", "它是系统服务自己"),
+      new Need("sensorservice", Tier.ORDER, "系统服务还没起来，或者死了", "它在系统服务里"),
+      new Need("statscompanion", Tier.ORDER, "系统服务还没起来，或者死了", "它在系统服务里"),
+      new Need("MMListService", Tier.ORDER, "厂商的多媒体名单，和声音服务同时起，晚一点", "l159 等 0.4 秒就来了"),
+      new Need("lpdump_service", Tier.ORDER, "用到才起的调试服务", "l159 等到了")};
+
+  private RomNeeds() {}
+
+  /** 「vendor.x.ICryptoeng/default」「activity」→ 表里的一行；没见过是 null */
+  public static Need of(String service) {
+    if (service == null) return null;
+    int slash = service.indexOf('/');
+    String s = slash < 0 ? service : service.substring(0, slash);
+    s = s.substring(Math.max(s.lastIndexOf('.'), s.lastIndexOf(':')) + 1);
+    for (Need n : ALL) if (n.key.equals(s)) return n;
+    return null;
+  }
+
+  /** 摘要里用的短名字：去掉包名和 /default */
+  public static String brief(String service) {
+    String s = service.endsWith("/default") ? service.substring(0, service.length() - 8) : service;
+    int slash = s.indexOf('/');
+    String head = slash < 0 ? s : s.substring(0, slash);
+    return s.substring(Math.max(head.lastIndexOf('.'), head.lastIndexOf(':')) + 1);
+  }
+}

@@ -71,14 +71,30 @@ private fun BootSection(changed: () -> Unit) {
         p.edit().putBoolean(RunMode.SYNC_PREF, on).apply()
         changed()
       })
-    ToggleRow(MemGive.TITLE, "默认开，还没在手机上验证过。切到后台、手机内存不多或者掉得很快时，让虚拟机丢掉一点没人用的文件缓存、把空闲的内存还给手机，少一点整个 App 被系统关掉的机会；手机内存够用时什么也不做。改了马上生效" +
+    ToggleRow(MemGive.TITLE, "默认开，还没在手机上验证过。切到后台、手机内存不多或者掉得很快时，让虚拟机丢掉一点没人用的文件缓存、把空闲的内存还给手机，少一点整个 App 被系统关掉的机会；在前台时只还空闲的，一小步一小步来；手机内存够用时什么也不做。改了马上生效" +
       if (p.getBoolean(MemGive.PREF_OFF, false)) "。上次归还后不到一分钟虚拟机就出错停了，自动关掉了" else "",
       p.getBoolean(MemGive.PREF, true), { on ->
         p.edit().putBoolean(MemGive.PREF, on).remove(MemGive.PREF_OFF).apply()
         changed()
       })
-    ToggleRow(VmEngine.LEAN_TITLE, "默认开，还没在手机上验证过。只管导入的一加、OPPO、realme 系统，让桌面顺一点：关掉毛玻璃和部分动画，再停掉十几个在虚拟机里用不上的后台应用（高通的基带、定位这些，还有厂商自己的日志上报、网络加速、游戏助手）。" +
-      "关掉就是两件都不做，停掉的应用会回来，但和新装的一样，它们自己的数据是空的。下次开机生效",
+    ToggleRow(MemFlow.TITLE, "默认开，还没在手机上验证过。只管用同址模式开的厂商系统：从开机起，手机剩的内存不多时，让虚拟手机把空闲的内存一点一点地还回来，不碰文件缓存；手机内存够用时不动。关掉马上停，再打开要下次开机" +
+      if (p.getInt(MemFlow.BAD_PREF, 0) >= MemFlow.MAX_BAD) "。连着两次刚还过内核就出错停了，自动关掉了" else "",
+      p.getBoolean(MemFlow.PREF, true), { on ->
+        p.edit().putBoolean(MemFlow.PREF, on).remove(MemFlow.BAD_PREF).apply()
+        changed()
+      })
+    ToggleRow(MemFlow.CACHE_TITLE, "默认关，还没在手机上验证过。要先开着上一项。手机内存紧张时，再让虚拟手机一小块一小块地丢掉没在用的文件缓存，边丢边看有没有马上又读回来，读回来多就停。丢多了会更卡。开着时「${MemGive.TITLE}」不起作用。改了马上生效",
+      p.getBoolean(MemFlow.CACHE_PREF, false), { on ->
+        p.edit().putBoolean(MemFlow.CACHE_PREF, on).apply()
+        changed()
+      })
+    ToggleRow(MemFlow.TRIM_TITLE, "默认关，还没在手机上验证过。要先开着「${MemFlow.TITLE}」。虚拟手机在后台、手机内存很紧张、又没什么可还的时候，关掉虚拟手机里在后台的应用，好过整台被系统关掉。回来时那些应用要重新打开。改了马上生效",
+      p.getBoolean(MemFlow.TRIM_PREF, false), { on ->
+        p.edit().putBoolean(MemFlow.TRIM_PREF, on).apply()
+        changed()
+      })
+    ToggleRow(VmEngine.LEAN_TITLE, "默认开，还没在手机上验证过。只管导入的一加、OPPO、realme 系统，让桌面顺一点：关掉毛玻璃和部分动画，再停掉十几个在虚拟机里用不上的后台应用（高通的基带、定位这些，还有厂商自己的日志上报、网络加速、游戏助手），还如实告诉系统没有基带，免得它一直找。" +
+      "关掉就是这些都不做，停掉的应用会回来，但和新装的一样，它们自己的数据是空的。下次开机生效",
       p.getBoolean(VmEngine.LEAN_PREF, true), { on ->
         p.edit().putBoolean(VmEngine.LEAN_PREF, on).apply()
         changed()
@@ -127,6 +143,21 @@ private fun BootSection(changed: () -> Unit) {
           p.edit().putString(RunMode.JIT_PREF, RunMode.JIT_VALUES[it]).apply()
           changed()
         }
+      })
+    ToggleRow(VmEngine.QUEUES_TITLE, "实验，默认关，还没在手机上跑过。只管导入的一加、OPPO、realme 系统：同时最多两个应用在收广播（平常四个），解锁后那一阵少抢一点处理器（「${VmEngine.LEAN_TITLE}」开着时，几个用不上的服务本来就不再被叫起来，和这个开关无关）。代价是有应用收得慢时，后面的闹钟、短信、推送可能迟到。下次开机生效",
+      p.getBoolean(VmEngine.QUEUES_PREF, false), { on ->
+        p.edit().putBoolean(VmEngine.QUEUES_PREF, on).apply()
+        changed()
+      })
+    ToggleRow(MemAuto.TITLE, "实验，默认关，还没在手机上验证过。只管导入的厂商系统，而且内存选的是「自动」：开机时手机空得多，就多给一点，最多 6 GB；空得不多还是和以前一样。给得多，手机剩得就少，切到后台更容易被系统关掉。自己定了内存的不受影响。下次开机生效",
+      p.getBoolean(MemAuto.PREF, false), { on ->
+        p.edit().putBoolean(MemAuto.PREF, on).apply()
+        changed()
+      })
+    ToggleRow(RunMode.ZRAM_TITLE, "实验，默认关，还没在手机上跑过。只管导入的厂商系统，要配合同址模式：虚拟机里开着却很久没碰的应用，它们的内存压缩了放着，腾出来的给正在用的。再用到时要解压，会慢一点；厂商系统看到压缩区用得多，也可能多关几个后台应用。下次开机生效",
+      p.getBoolean(RunMode.ZRAM_PREF, false), { on ->
+        p.edit().putBoolean(RunMode.ZRAM_PREF, on).apply()
+        changed()
       })
     ListRow("附加内核参数", value = e.extraArgs().ifEmpty { "无" }, chevron = true, divider = false, onClick = {
       AppState.ask("附加内核参数", e.extraArgs(), "比如 loglevel=7", "下次开机加在内核命令行后面；里面写了的参数比运行模式优先（例如写了 cohost= 就按它的）。GSI 的 bpf 补丁 0074 默认开着，想关写 um_bpf_jited_len=0；fork 实验的值也能直接写 cohost_spawn_spin=… 等") {

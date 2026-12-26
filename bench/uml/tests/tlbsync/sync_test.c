@@ -30,6 +30,15 @@ static int dalloc(void){spin_lock(&dl);if(!ndfree)die("test: no page");int d;if(
 static void dput(int d){ /* THE invariant: a page that is freed is mapped nowhere */
  if(READ_ONCE(dp[d].hostmaps)){if(lone())pend[npend++]=d;else die("a page is freed and the host still maps it");}
  WRITE_ONCE(dp[d].used,0);spin_lock(&dl);dfree[(dhead+ndfree++)%NDATA]=d;spin_unlock(&dl);}
+/* the swap device: which address's page a slot holds. Taken by reclaim, given back by the fault that reads it and by a zap */
+#define NSLOT 4096
+static unsigned long slot[NSLOT];static long nswapout,nswapin,nswapretry;
+static pte_t swap_out(unsigned long a){unsigned long s;do s=rnd(NSLOT);while(slot[s]||!__sync_bool_compare_and_swap(&slot[s],0,a));__sync_fetch_and_add(&nswapout,1);
+ pte_t p=__swp_entry_to_pte(__swp_entry(3,s));if(s&1)p=pte_swp_mkexclusive(p);return p;}
+static unsigned long swap_slot(unsigned long a,pte_t p){swp_entry_t e=__pte_to_swp_entry(pte_swp_clear_exclusive(p));unsigned long s=__swp_offset(e);
+ if(pte_present(p)||pte_none(p)||__swp_type(e)!=3||e.val!=__swp_entry(3,s).val||s>=NSLOT||pte_swp_exclusive(p)!=(s&1))die("not the swap entry that was put here");
+ if(READ_ONCE(slot[s])!=a)die("a slot that holds another address's page, or none");return s;}
+static void swap_put(unsigned long a,pte_t p){if(!__sync_bool_compare_and_swap(&slot[swap_slot(a,p)],a,0))die("a slot is given back twice");}
 static int dnr(pte_t p){return ((pte_val(p)&PAGE_MASK)-DATA)>>12;}
 static pmd_t*pmdp(unsigned long a){p4d_t*p4=p4d_offset(pgd_offset(mm,a),a);if(!p4d_present(*p4))return 0;pud_t*pu=pud_offset(p4,a);if(!pud_present(*pu))return 0;return pmd_offset(pu,a);}
 static pte_t*walk(unsigned long a){ /* page table lock and mmap lock held */
@@ -54,7 +63,7 @@ static void zap(struct gather*g,unsigned long a,unsigned long e,int reclaim){
  pte_t*p=pte_offset_map_lock(mm,pm,a,&l);if(!p){for(s=a;s<e;s+=PAGE_SIZE)obs[pte_index(s)]=z;return;}
  for(s=a;s<e;s+=PAGE_SIZE,p++){pte_t v=READ_ONCE(*p);
   if(pte_present(v)){ptep_get_and_clear_full(mm,s,p,0);g_note(g,s,PAGE_SIZE);g->d[g->n++]=dnr(v);}
-  else if(!pte_none(v))pte_clear(mm,s,p);
+  else if(!pte_none(v)){swap_put(s,v);pte_clear(mm,s,p);}
   obs[pte_index(s)]=seq();
   if(g->n>400)ff=true;
   if(!rnd(100)&&s+PAGE_SIZE<e){ /* a break in the middle, with or without a forced flush */
@@ -93,11 +102,11 @@ static void op_protect(void){int k=rnd(NT);unsigned long a=tbase[k]+rnd(512)*PAG
  if(pm&&pmd_present(*pm)&&(p=pte_offset_map_lock(mm,pm,a,&l))){for(s=a;s<e;s+=PAGE_SIZE,p++)if(pte_present(*p)&&(host[k*512+pte_index(s)]&UM_PROT_WRITE)&&!lone())die("still writable after mprotect");pte_unmap_unlock(p,l);}
  mmap_write_unlock(mm);}
 static void op_fork(void){opname="fork";mmap_write_lock(mm);flush_tlb_mm(mm);mmap_write_unlock(mm);}
-/* reclaim: ptep_clear_flush(), a swap entry, the page is freed */
-static void op_reclaim(void){int k=rnd(NT);unsigned long a=tbase[k]+rnd(512)*PAGE_SIZE;struct vm_area_struct v={mm};spinlock_t*l;pte_t*p;opname="reclaim";
+/* reclaim: ptep_clear_flush(), a swap entry, the page is freed; a few pages next to each other, under one lock */
+static void op_reclaim(void){int k=rnd(NT),n=rnd(3)?1:1+rnd(24),nd=0,d[24];unsigned long a=tbase[k]+rnd(512)*PAGE_SIZE,e=min(a+n*PAGE_SIZE,tbase[k]+PMD_SIZE);struct vm_area_struct v={mm};spinlock_t*l;pte_t*p;opname="reclaim";
  mmap_read_lock(mm);pmd_t*pm=vma_on[k]?pmdp(a):0;
- if(pm&&pmd_present(*pm)&&(p=pte_offset_map_lock(mm,pm,a,&l))){pte_t o=*p;if(pte_present(o)){ptep_get_and_clear(mm,a,p);flush_tlb_range(&v,a,a+PAGE_SIZE);set_pte_at(mm,a,p,__pte(0x400));}
-  pte_unmap_unlock(p,l);if(pte_present(o))dput(dnr(o));}
+ if(pm&&pmd_present(*pm)&&(p=pte_offset_map_lock(mm,pm,a,&l))){for(;a<e;a+=PAGE_SIZE,p++){pte_t o=*p;if(pte_present(o)){ptep_get_and_clear(mm,a,p);flush_tlb_range(&v,a,a+PAGE_SIZE);set_pte_at(mm,a,p,swap_out(a));d[nd++]=dnr(o);}}
+  pte_unmap_unlock(p,l);while(nd)dput(d[--nd]);}
  mmap_read_unlock(mm);}
 /* folio_referenced(): a page is made old, here or from elsewhere */
 static void op_young(void){int k=rnd(NT);unsigned long a=tbase[k]+rnd(512)*PAGE_SIZE;struct vm_area_struct v={mm};spinlock_t*l;pte_t*p;opname="young";
@@ -106,13 +115,18 @@ static void op_young(void){int k=rnd(NT);unsigned long a=tbase[k]+rnd(512)*PAGE_
  mmap_read_unlock(mm);}
 static bool resolve(int k,unsigned long a,int w){spinlock_t*l=&mm->page_table_lock;bool ok;struct vm_area_struct vv={mm};
  mmap_read_lock(mm);ok=vma_on[k];if(ok){spin_lock(l);pte_t*p=walk(a),v=*p;int d=-1;
+  if(!pte_present(v)&&!pte_none(v)){ /* do_swap_page(): the page is read without the lock, then the entry must still be the same */
+   swap_slot(a,v);spin_unlock(l);if(!rnd(8))usleep(rnd(40));else jitter();spin_lock(l);p=walk(a);
+   if(!pte_same(*p,v)){spin_unlock(l);mmap_read_unlock(mm);__sync_fetch_and_add(&nswapretry,1);return true;}
+   swap_put(a,v);v=*p;nswapin++;}
   if(!pte_present(v)){d=dalloc();dp[d].birth=seq();set_pte_at(mm,a,p,__pte(DATA+d*PAGE_SIZE|PG|(w?_PAGE_RW|_PAGE_DIRTY:rnd(2)?_PAGE_RW:0)));d=-1;}
   else if(w&&!pte_write(v)){d=dnr(v);int n=dalloc();ptep_get_and_clear(mm,a,p);flush_tlb_range(&vv,a,a+PAGE_SIZE);dp[n].birth=seq();set_pte_at(mm,a,p,__pte(DATA+n*PAGE_SIZE|PG|_PAGE_RW|_PAGE_DIRTY));}
   else{pte_t n=pte_mkyoung(v);if(w)n=pte_mkdirty(n);if((pte_val(n)^pte_val(v))&~_PAGE_NEEDSYNC){set_pte_at(mm,a,p,n);um_flush_spurious_fault(&vv,a,p);}else if(w&&!rnd(4))um_flush_spurious_fault(&vv,a,p);} /* ptep_set_access_flags(), fix_spurious_fault() */
   if(!rnd(8)&&a+PAGE_SIZE<tbase[k]+PMD_SIZE&&pte_none(p[1])){int d2=dalloc();dp[d2].birth=seq();set_pte_at(mm,a+PAGE_SIZE,p+1,__pte(DATA+d2*PAGE_SIZE|PG));}
   spin_unlock(l);if(d>=0)dput(d);}
  mmap_read_unlock(mm);return ok;}
-static void op_guest(void){int k=rnd(NT),w=rnd(2),i;unsigned long a=tbase[k]+rnd(512)*PAGE_SIZE;struct uml_pt_regs r;opname="guest";
+static void op_guest(void){int k=rnd(NT),w=rnd(2),i,n0;unsigned long a=tbase[k]+rnd(512)*PAGE_SIZE;struct uml_pt_regs r;opname="guest";
+ if(rnd(2))for(i=0,n0=rnd(NSLOT);i<400;i++){unsigned long h=READ_ONCE(slot[(n0+i)%NSLOT]);if(h){for(k=0;tbase[k]!=(h&~(PMD_SIZE-1));k++);a=h;break;}} /* to a page that was swapped out */
  for(int n=1+rnd(12);n--;a+=PAGE_SIZE){if(a>=tbase[k]+PMD_SIZE)return;
   for(i=0;;i++){unsigned long h=__atomic_load_n(&host[k*512+pte_index(a)],__ATOMIC_SEQ_CST);if(h&&(!w||h&UM_PROT_WRITE))break;
    if(i>20000)die("the same fault for ever");
@@ -124,17 +138,19 @@ static void op_sync(void){opname="sync";um_tlb_sync(mm);}
 /* what um_tlb_flush_nested()'s comment claims, for every address, with the lock */
 static long nfine; 
 static void op_check(int quiet){opname=quiet?"check at rest":"check";unsigned long f=user_ptl_lock(mm);struct um_sync_range*c=&mm->context.sync_cleared;
- {guard(spinlock)(&mm->context.sync_tlb_lock);struct um_sync_ranges*s=&mm->context.sync_ranges;int fine=mm->context.sync_fine;nfine+=fine;
+ {guard(spinlock)(&mm->context.sync_tlb_lock);struct um_sync_ranges*s=&mm->context.sync_ranges;int fine=mm->context.sync_fine;nfine+=fine;int nsw=0;
  for(int i=0;i<s->nr;i++)if(s->nr>UM_SYNC_RANGES||(i&&s->r[i].from<=s->r[i-1].to)||s->r[i].from>=s->r[i].to)die("ranges out of order");
  for(int k=0;k<NT;k++)for(int j=0;j<512;j++){unsigned long h=__atomic_load_n(&host[k*512+j],__ATOMIC_SEQ_CST),a=tbase[k]+j*PAGE_SIZE;int mark=0;pte_t v={0};
   p4d_t p4=READ_ONCE(*p4d_offset(pgd_offset(mm,a),a));mark|=!!p4d_needsync(p4);if(p4d_present(p4)){pud_t pu=READ_ONCE(*pud_offset(&p4,a));mark|=!!pud_needsync(pu);
    if(pud_present(pu)){pmd_t pm=READ_ONCE(*pmd_offset(&pu,a));mark|=!!pmd_needsync(pm);if(pmd_present(pm)){v=READ_ONCE(*pte_offset_kernel(&pm,a));mark|=!!pte_needsync(v);}}}
+  if(!pte_present(v)&&!pte_none(v)){nsw++;swap_slot(a,v);}
   if(quiet&&pte_present(v)&&pte_needsync(v))die("a marked PTE that no sync found");
   if(pte_present(v)&&pte_needsync(v)&&!um_sync_ranges_cover(s,a))die("a marked page in no range: no sync will find it");
   if(!h)continue;
   if(quiet&&mark)die("mapped, marked, and no sync found it");
   if(!mark&&(!pte_present(v)||dnr(v)!=(int)(h>>3)-1||((h&7)&~pte_host_prot(v))))die("mapped, not marked, and not what the PTE says");
   if(mark&&fine&&!um_sync_ranges_cover(s,a)&&!(c->to&&a>=c->from&&a<c->to))die("mapped and marked, but in no range");}
+ if(quiet&&!single){for(int i=0;i<NSLOT;i++)nsw-=!!slot[i];if(nsw)die("a slot that no entry names");}
  }spin_unlock_irqrestore(&mm->page_table_lock,f);}
 /* thread 0 of a new process: nothing is mapped, whatever the PTEs say (cohost_lazy=1), or all is marked */
 static int fresh,started;
@@ -208,7 +224,7 @@ int main(int c,char**v){det=c>1&&!strcmp(v[1],"det");single=c>4?atoi(v[4]):0;dou
   fail_map=fail_unmap=0;if(um_tlb_sync(mm))die("sync at rest");op_check(1);treclaim();}
  printf("ok: mode %d, %d rounds, %ld ops, %ld foreign; checks with the mode on %ld; set: %ld merges\n"
   "  syncs %ld empty %ld skipped %ld ranges %ld merged %ld walked %ld acted %ld; nested %ld all %ld; mmap %ld munmap %ld drops %ld mm_drops %ld refaults %d ptl waits %ld, done by another %ld\n"
-  "  lazy starts %ld, around: pages %ld own mmaps %ld; pauses %ld rooms %ld tables %ld\n",
+  "  swap: out %ld in %ld, again %ld\n  lazy starts %ld, around: pages %ld own mmaps %ld; pauses %ld rooms %ld tables %ld\n",
   mode,nround,nops[1],nops[0],nfine,full,prof[UM_SYNCS],prof[UM_SYNCS_EMPTY],prof[UM_SYNC_SKIPS],prof[UM_SYNC_RANGE_CNT],prof[UM_SYNC_MERGES],prof[UM_SYNC_WALKED],prof[UM_SYNC_ACTED],
-  prof[UM_FLUSH_NESTED],prof[UM_FLUSH_NESTED_ALL],nmmap,nmunmap,ndropped,um_tlb_mm_drops.c,cohost_stat_refaults.c,prof[UM_PTL_WAITS],prof[UM_PTL_SKIPS],um_lazy.children.c,um_lazy.around_pages.c,um_lazy.around_mmaps.c,um_sync_stats.pauses.c,um_sync_stats.rooms.c,um_sync_stats.room_tables.c);
+  prof[UM_FLUSH_NESTED],prof[UM_FLUSH_NESTED_ALL],nmmap,nmunmap,ndropped,um_tlb_mm_drops.c,cohost_stat_refaults.c,prof[UM_PTL_WAITS],prof[UM_PTL_SKIPS],nswapout,nswapin,nswapretry,um_lazy.children.c,um_lazy.around_pages.c,um_lazy.around_mmaps.c,um_sync_stats.pauses.c,um_sync_stats.rooms.c,um_sync_stats.room_tables.c);
  return 0;}

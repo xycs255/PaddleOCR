@@ -217,9 +217,14 @@ public final class RomSlot {
    * <p>属性写进 my_company/build.prop：OPLUS 的 init 在 system、vendor、product 之后还要读一串 my_*，my_company 差不多最后，
    * 官方 OTA 包里又没有它。命令行里的 vm.prop.* 由 vinit 接在最后，比这里的还大。
    *
-   * <p>lean = 开发者选项「厂商系统减负」：动画降到最低一档，停掉 {@link #APPS_OFF}。
+   * <p>lean = 开发者选项「厂商系统减负」：{@link #LEAN_PROPS}、停掉 {@link #APPS_OFF}、{@link #LEAN_BLANK}。关掉就是原样。
    */
   public String plan(boolean lean) {
+    return plan(lean, false);
+  }
+
+  /** few = 开发者选项「厂商系统：同时收广播的应用减半」，和 lean 各管各的，见 {@link RomCalm#FEW} */
+  public String plan(boolean lean, boolean few) {
     StringBuilder b = new StringBuilder("vmrom 1\n");
     List<String> my = new ArrayList<>();
     for (Part p : parts) if (p.name.startsWith("my_")) {
@@ -237,13 +242,14 @@ public final class RomSlot {
           .append(" com.android.vndk.v").append(RomKnow.VNDK).append(".apex\n");
     if (facts.containsKey("need-vendor-ndk")) b.append("vendor-ndk ").append(RomKnow.VNDK).append('\n');
     for (String p : PROPS) b.append("prop ").append(p).append('\n');
-    if (lean) b.append("prop ").append(ANIM_LOW).append('\n');
+    if (lean) for (String p : LEAN_PROPS) b.append("prop ").append(p).append('\n');
     b.append("file /mnt/vendor/my_company/etc/extension/com.vm.oplus-feature.xml ").append(features()).append('\n');
     b.append("file /mnt/vendor/my_company/etc/sysconfig/com.vm.components.xml ").append(components()).append('\n');
     if (lean) b.append("file /mnt/vendor/my_company/etc/config/com.vm.apps.xml ").append(apps()).append('\n');
     // 默认壁纸是 60 帧的 10 位视频，这里只能用处理器解，进桌面就占几个核。厂商自己的规矩：有这个目录就用静态图（还是它自己的那张）
     b.append("file /mnt/vendor/my_company/decouping_wallpaper/default/vm 1\n");
     for (String f : BLANK_FILES) b.append("blank ").append(f).append('\n');
+    if (lean) for (String f : LEAN_BLANK) b.append("blank ").append(f).append('\n');
     List<String> group = new ArrayList<>(facts.getOrDefault("group", Collections.emptyList())),
         user = new ArrayList<>(facts.getOrDefault("passwd", Collections.emptyList()));
     for (String[] d : GROUPS) {
@@ -253,6 +259,7 @@ public final class RomSlot {
     }
     for (String l : group) b.append("group ").append(l).append('\n');
     for (String l : user) b.append("passwd ").append(l).append('\n');
+    RomCalm.plan(b, lean, few);
     return b.append("end\n").toString();
   }
 
@@ -303,10 +310,24 @@ public final class RomSlot {
    */
   static final String ANIM_LOW = "persist.sys.oplus.anim_level=4";
 
+  /** 只在减负时写的属性 */
+  static final String[] LEAN_PROPS = {ANIM_LOW,
+      // 我们没有基带（虚拟基带也不给厂商系统用）。不说的话电话进程每秒去找一次 IRadioConfig，没有次数上限；说了 RadioConfig、RIL 直接返回。
+      // 别的地方也看它（扫过 16.0.10 的 system、system_ext）：SystemConfig 多读一个我们没有的 noRil 目录，厂商的 RILExt 和 SecureElement 少做几步；
+      // 电话功能的声明不动。电话进程会不会因此崩，没有真机证据：看 com.android.phone、com.android.se 有没有新的崩溃，有就用 vm.prop.ro.radio.noril=false 对照
+      "ro.radio.noril=true",
+      // 诊断程序 oplus_gaia 要连的 ocenter 就在 com.oplus.obrain 里，停了那个包（APPS_OFF）它就一直等：每回 5 秒，最多 40 回。
+      // 只有它看这个属性，关着就不去连
+      "persist.sys.ocenter.enable=false"};
+
   /**
    * 整个停掉的应用（厂商自己的停包名单：扫描时跳过，只对系统应用有效）。都是开机就常驻、虚拟机里没有东西给它们管的：
    * 前面九个是高通的（基带、IMS、卫星、定位、数据、感知），后面是厂商的（网络加速、日志和质量上报、游戏助手）。
    * 只停组件不行，它们多是 persistent，进程照样会被拉起来。停过的再放回来等于新装，它们自己的数据没了。
+   *
+   * <p>最后两个是起来就崩的。com.heytap.accessory（手机互联）没有蓝牙适配器就空指针；拉它的是 exsystemservice，
+   * 每次断开隔 0.5、2、8 秒……到 5 分钟再拉一次，包没了则只试 6 次就停，SystemUI 里连它的那段也先看包在不在。
+   * workloadclassifier 按应用启动的广播干活，要用高通性能库的本地函数，那个库在这里不加载；没有别人绑它。
    *
    * <p>不能加：com.oplus.subsys（有人每秒来等它）、com.oplus.athena（桌面「全部清除」用它）、com.oplus.exsystemservice、com.oplus.romupdate、
    * com.android.phone、com.google.*。com.oplus.statistics.rom 停了反而更忙：每条统计都变成一次失败的 startService。
@@ -315,7 +336,8 @@ public final class RomSlot {
   static final String[] APPS_OFF = {
       "org.codeaurora.ims", "com.qualcomm.qti.telephonyservice", "com.qualcomm.qcrilmsgtunnel", "com.qti.qcc", "vendor.qti.frameworks.utils",
       "vendor.qti.data.ntnsatapp", "vendor.qti.imsdatachannel", "com.qti.dpmserviceapp", "com.qualcomm.location",
-      "com.oplus.nhs", "com.oplus.nas", "com.oplus.obrain", "com.oplus.olc", "com.oplus.cosa"};
+      "com.oplus.nhs", "com.oplus.nas", "com.oplus.obrain", "com.oplus.olc", "com.oplus.cosa",
+      "com.heytap.accessory", "com.qualcomm.qti.workloadclassifier"};
 
   /** 数小的优先，厂商写的 enable 小于等于它才盖得过；不写的话按分区算，my_company 是 8 */
   private static String apps() {
@@ -329,6 +351,13 @@ public final class RomSlot {
    * 读不出来它就直接返回。服务本身不能停，不然每个用它的都要自己等 5 秒。
    */
   private static final String[] BLANK_FILES = {"/system_ext/etc/criticallog_config.xml"};
+
+  /**
+   * 减负时也换成空的。rom.h 的 rom_blankable() 逐个认，加一个两边都要改。
+   * 前一个是系统服务第二次起来（start_count ≥ 2）才加载的，加载后主线程等加密引擎 5 秒；加载不了只打一行日志，别处没有人用它。
+   * 后一个每次开机等一个没有的服务 5 秒，然后空指针崩溃；它读的分区我们也没有。只断掉等待，不补任何加密或认证的内容。
+   */
+  private static final String[] LEAN_BLANK = {"/system/lib64/lib_oplus_security.so", "/system_ext/bin/minidumpreader"};
 
   private static String features() {
     StringBuilder b = new StringBuilder("<oplus-config>");

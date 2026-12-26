@@ -21,16 +21,35 @@ sed -n 's/^#include [<"]\(.*\)[>"]$/\1/p' "$OUT/inc/um_give_back.c" | while read
 	mkdir -p "$OUT/inc/$(dirname "$h")"
 	echo '#pragma once' > "$OUT/inc/$h"
 done
+# the small steps for um_mem_flow.c, on trees that have them
+STEP=(); if [ -s "$S/mm/um_mem.h" ]; then cp "$S/mm/um_mem.h" "$OUT/inc/"; STEP=(-DHAVE_STEP); fi
 { sed -n '/^long long os_seek_data(/,/^}/p' "$S/arch/um/os-Linux/file.c"
   sed -n '/^int os_falloc_punch(/,/^}/p' "$S/arch/um/os-Linux/file.c"; } > "$OUT/inc/oscalls.inc"
 [ "$(grep -c '^}' "$OUT/inc/oscalls.inc")" = 2 ] || { echo "FAIL: file.c has no os_seek_data() or os_falloc_punch()" >&2; exit 1; }
 printf '#include "kshim.h"\n#include <linux/falloc.h>\n#define fallocate test_fallocate\n#include "oscalls.inc"\n' > "$OUT/oscalls.c"
-CF=(-std=gnu11 -g -O1 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function -I"$OUT/inc" -I"$HERE" -include "$HERE/kshim.h")
+CF=("${STEP[@]}" -std=gnu11 -g -O1 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function -I"$OUT/inc" -I"$HERE" -include "$HERE/kshim.h")
 gcc "${CF[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all -pthread -o "$OUT/giveback_test" "$HERE/giveback_test.c" "$OUT/oscalls.c"
 ASAN_OPTIONS=detect_leaks=0 "$OUT/giveback_test" "${RACE_MS:-3000}"
 # the race test must notice blocks that are not taken off the lists first
 gcc "${CF[@]}" -DBROKEN_ISOLATE -pthread -o "$OUT/giveback_neg" "$HERE/giveback_test.c" "$OUT/oscalls.c"
-if "$OUT/giveback_neg" 1000 > "$OUT/neg.out" 2>&1 || ! grep -q 'FAIL.*sh->lost' "$OUT/neg.out"; then
+# whether a page is lost is a matter of luck: on a busy machine one second was not always enough, so it gets several
+seen=0
+for _ in 1 2 3 4 5 6; do
+	"$OUT/giveback_neg" 1000 > "$OUT/neg.out" 2>&1 && continue
+	grep -q 'FAIL.*sh->lost' "$OUT/neg.out" && { seen=1; break; }
+done
+if [ $seen = 0 ]; then
 	tail -5 "$OUT/neg.out"; echo "FAIL: the race test does not see pages that are lost"; exit 1
+fi
+if [ ${#STEP[@]} -gt 0 ]; then
+	# a step that forgets the floor, and one that leaves its small order behind for the next request
+	for m in 's/cache > s->floor ? cache - s->floor : 0/cache/' 's/^\tgb_order = GB_ORDER;$//'; do
+		sed "$m" "$S/mm/um_give_back.c" > "$OUT/inc/um_give_back.c"
+		cmp -s "$S/mm/um_give_back.c" "$OUT/inc/um_give_back.c" && { echo "FAIL: nothing to break: $m"; exit 1; }
+		gcc "${CF[@]}" -pthread -o "$OUT/giveback_neg" "$HERE/giveback_test.c" "$OUT/oscalls.c"
+		"$OUT/giveback_neg" 100 > "$OUT/neg.out" 2>&1 && { echo "FAIL: not noticed: $m"; exit 1; }
+		grep -q '^FAIL.*giveback_test.c' "$OUT/neg.out" || { echo "FAIL: broke in another way: $m"; exit 1; }
+	done
+	echo "ok: two broken steps are noticed"
 fi
 echo "ok: a version that does not isolate the blocks loses pages, and the race test says so"

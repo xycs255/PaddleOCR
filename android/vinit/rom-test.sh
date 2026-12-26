@@ -25,10 +25,10 @@ order="$(awk '
     on && /^}/ { exit }' "$HERE/vinit.c")"
 if [ "$order" = "load loop skip mount debug_ramdisk run setup_root " ]; then ok "main() 里的顺序"; else no "main() 里的顺序：$order"; fi
 
-# ---- 编译：现在的 vinit.c，和去掉带 rom、id 的那几行的（对照：没有计划时要一模一样） ----
+# ---- 编译：现在的 vinit.c，和去掉带 rom、id、zram 的那几行的（对照：没有计划时要一模一样） ----
 CF=(-std=gnu11 -Wall -Wextra -Werror -Wno-return-type -Wno-unused-function -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all)
 gcc "${CF[@]}" -o "$T/new" "$HERE/rom-test.c" & P=$!
-grep -vE '\b(rom|id)_|\b(rom|id)\.h' "$HERE/vinit.c" | sed "s#\"\.\./#\"$HERE/../#" > "$T/base.c"
+grep -vE '\b(rom|id|zram)_|\b(rom|id|zram)\.h' "$HERE/vinit.c" | sed "s#\"\.\./#\"$HERE/../#" > "$T/base.c"
 gcc "${CF[@]}" -DBASE -DVINIT="\"$T/base.c\"" -o "$T/base" "$HERE/rom-test.c"
 wait $P
 
@@ -41,7 +41,7 @@ img() {  # 名字 类型：$T/i/<名字> 做成镜像，接上循环设备
 }
 attach() { LOOP[$1]="$(losetup -r -f --show "$T/$1.img")"; }
 I="$T/i"
-mkdir -p "$T/r" "$I"/sys/{vendor,product,system_ext,metadata,dev,proc,sys,mnt,debug_ramdisk,second_stage_resources,my_product,my_stock,my_company,my_preload}
+mkdir -p "$T/r" "$I"/sys/{vendor,product,system_ext,metadata,dev,proc,sys,mnt,debug_ramdisk,postinstall,second_stage_resources,my_product,my_stock,my_company,my_preload}
 ln -s /dev/r/canary "$I/sys/my_evil"
 put "$I/sys/system/build.prop" 'ro.build.version.sdk=36\n'
 put "$I/sys/system/bin/init" 'x'
@@ -53,12 +53,14 @@ put "$I/vendor/etc/group" ''
 put "$I/vendor/etc/passwd" 'vendor_old::2900:2900::/:/bin/sh'   # 末尾没有换行
 put "$I/vendor/etc/permissions/android.hardware.fingerprint.xml" '<permissions/>\n'
 put "$I/vendor/etc/vintf/manifest.xml" '<manifest version="1.0" type="device" target-level="7">\n    <hal format="aidl"><name>android.hardware.radio</name></hal>\n</manifest>\n'
+put "$I/sys/system/lib64/lib_oplus_security.so" 'elf\n'
 put "$I/sys/system/etc/mkshrc" '# sh\n'
 put "$I/product/x" 'x'
 put "$I/ext/apex/com.a.apex" 'A\n'; chmod 640 "$I/ext/apex/com.a.apex"; chown 1000 "$I/ext/apex/com.a.apex"
 put "$I/ext/apex/com.android.vndk.v30.apex" '30\n'
 put "$I/ext/apex/inner/x" 'X\n'
 put "$I/ext/etc/vintf/blank.me" "content\n"
+put "$I/ext/bin/minidumpreader" 'elf\n'; put "$I/ext/bin/minidumpreader2" 'elf\n'
 ln -s com.a.apex "$I/ext/apex/link"
 put "$I/ext/etc/vintf/manifest.xml" '<!-- <vendor-ndk><version>34</version></vendor-ndk> -->\n<manifest version="1.0" type="framework">\n    <vendor-ndk>\n        <version>30</version>\n        <library>libbase.so</library>\n    </vendor-ndk>\n    <hal><version>34</version></hal>\n</manifest>\n'
 put "$I/ext34/apex/com.android.vndk.v34.apex" 'maker 34\n'
@@ -93,6 +95,7 @@ run() {
         mount -t tmpfs tmpfs "$T/r"; mkdir "$T/r/r" "$T/r/r/canary"
         cp "$T/cmdline" "$T/i/vndksrc/system/apex/com.android.vndk.current.apex" "$T/r/r/"; mv "$T/r/r/com.android.vndk.current.apex" "$T/r/r/want.apex"
         [ ! -e "$T/plan" ] || cp "$T/plan" "$T/r/r/"
+        mkdir "$T/r/r/bpf"; [ "$w" = soc-none ] || { echo x > "$T/r/r/bpf/romsoc"; chmod 755 "$T/r/r/bpf/romsoc"; }
         echo secret > "$T/r/r/secret"; echo "<manifest type=\"framework\">
 </manifest>" > "$T/r/r/secret.xml"
         mknod "$T/r/null" c 1 3
@@ -147,6 +150,8 @@ file /mnt/vendor/my_company/etc/config/com.vm.apps.xml <app><disable pkg="com.a.
 blank /system_ext/etc/vintf/blank.me
 blank /system_ext/etc/none
 blank /system_ext/etc/vintf
+blank /system/lib64/lib_oplus_security.so
+blank /system_ext/bin/minidumpreader
 group vendor_launcher::2988:
 group vendor_saures::2989:
 passwd vendor_launcher::2988:2988::/:/bin/sh
@@ -154,7 +159,7 @@ end
 P
 expect full 0 "$MAIN my_product=my_product my_stock=my_stock vndksrc=vndksrc userdata=junk init_boot=junk"
 rom_log full <<'L'
-rom plan lines=24
+rom plan lines=26
 rom ok disk /mnt/vendor/my_product erofs
 rom ok disk /mnt/vendor/my_stock ext4
 rom ok empty /mnt/vendor/my_company
@@ -174,11 +179,14 @@ rom ok file /mnt/vendor/my_company/etc/config/com.vm.apps.xml
 rom ok blank /system_ext/etc/vintf/blank.me
 rom ok blank /system_ext/etc/none 没有，不用换
 rom warn blank /system_ext/etc/vintf 打不开（Invalid argument）
+rom ok blank /system/lib64/lib_oplus_security.so
+rom ok blank /system_ext/bin/minidumpreader
 rom bg cpus=0-3
+rom soc on
 rom ok prop /mnt/vendor/my_company/build.prop 2 条
 rom ok group /vendor/etc/group 2 行
 rom ok passwd /vendor/etc/passwd 1 行
-rom done ok=19 warn=3 fail=0
+rom done ok=21 warn=3 fail=0
 L
 
 echo "== 包里真的有 my_company"
@@ -191,6 +199,7 @@ rom ok disk /mnt/vendor/my_company $([ $w = company:company ] && echo ext4 || ec
 rom ok bind /my_company
 rom warn file /mnt/vendor/my_company/x 包里有 my_company，没有放
 rom bg cpus=0-3
+rom soc on
 rom ok prop /mnt/vendor/my_company/build.prop 2 条
 rom ok prop /my_company/build.prop 2 条
 rom done ok=4 warn=1 fail=0
@@ -212,6 +221,21 @@ bg bg4 "test.ncpu=4" "cpus=0-1" "$W/background/cpus 0-1\n$W/restricted/cpus 0-1\
 bg bg2 "test.ncpu=2" "cpus=all（2 个核）" ""
 bg bg-off "vm.rom.bg=0" "cpus=all（8 个核）" ""
 bg bg-shares "test.ncpu=7 vm.rom.bg=2" "cpus=0-2 shares=256" "$W/background/cpus 0-2\n$W/restricted/cpus 0-2\n    write /dev/cpuctl/background/cpu.shares 256\n"
+
+echo "== 开完机后改 ro.soc.model"
+soc() {  # 哪一种 启动参数 日志里说的 接进 init.rc 几条
+    local ARGS="$2 vm.rom.bg=0"
+    expect "$1" 0 "$MAIN"
+    if [ "$(sed -n 's/^vinit: rom soc//p' "$T/log")" = "$3" ]; then ok "[$1]${3:- 不做，也不说}"; else no "[$1] 日志：$(grep 'rom soc' "$T/log")"; fi
+    if diff <([ -z "$4" ] || printf '\non property:%s\n    exec_background u:r:bpfloader:s0 root root -- /postinstall/romsoc %s\n' sys.boot_completed=1 hide init.svc.zygote=restarting show 'sys.system_server.start_count=*' show init.svc.surfaceflinger=restarting show) \
+        <(sed -n '/^on property:oplus.opex.finish=1$/,$p' "$T/log" | tail -n +3) > "$T/diff"; then ok "[$1] init.rc"
+    else no "[$1] init.rc（< 应该有，> 实际）"; cat "$T/diff"; fi
+}
+soc soc-other "" "" ""                                  # 计划里没有这条属性
+printf 'vmrom 1\nprop ro.soc.model=vsoc_arm64\nend\n' > "$T/plan"
+soc soc "" " on" 4
+soc soc-off "vm.rom.soc=0" " off" ""
+soc soc-none "" " 放不了程序（errno 2），没加" ""
 
 echo "== 已经有的、没有的"
 printf 'vmrom 1\n%s\nvendor-ndk 34\nend\n' "$APEX" > "$T/plan"
@@ -274,6 +298,29 @@ rom warn prop /my_company/build.prop 盖不上（File exists）
 rom warn group /vendor/etc/group 打不开（No such file or directory）
 rom warn passwd /vendor/etc/passwd 打不开（Invalid argument）
 rom done ok=3 warn=8 fail=0
+L
+
+echo "== 开机广播少叫醒几个（App 的 RomCalm）"
+# 名单从 RomCalm.java 里取，拼成 App 写的那一长行：vinit 要照单收下
+JAVA="$HERE/../../bench/android/app/src/main/java/com/xycs/vmbench/rom/RomCalm.java"
+CALM="$(sed -n 's/^      "\([a-zA-Z0-9._]*\) \([a-zA-Z0-9._]*\)".*/<component-override package="\1"><component class="\2" enabled="false"\/><\/component-override>/p' "$JAVA" | tr -d '\n')"
+if [ "$(grep -o '<component ' <<<"$CALM" | wc -l)" -ge 5 ]; then ok "[calm] 名单"; else no "[calm] 从 RomCalm.java 里取不到名单"; fi
+FEW="$(sed -n '/ FEW = /s/AM + "/\n/gp' "$JAVA" | sed -n 's/^\([a-z_]*=[0-9]*\)".*/prop persist.sys.activity_manager_native_boot.\1/p')"
+if [ "$(wc -l <<<"$FEW")" = 2 ]; then ok "[calm] 两个属性"; else no "[calm] 从 RomCalm.java 里取不到属性"; fi
+calm() {  # 哪一种 计划里 file 那一行。两个开关都打开的样子
+    printf 'vmrom 1\nempty /mnt/vendor/my_company\nbind /mnt/vendor/my_company /my_company\n%s\n%s\nend\n' "$FEW" "$2" > "$T/plan"
+    expect "$1" 0 "$MAIN"
+}
+calm calm "file /mnt/vendor/my_company/etc/sysconfig/com.vm.boot.xml <config>$CALM</config>"
+if [ "$(sed -n 's/^CALM //p' "$T/log")" = "<config>$CALM</config>" ]; then ok "[calm] 内容"; else no "[calm] 内容不一样"; fi
+rom_log calm <<'L'
+rom plan lines=5
+rom ok empty /mnt/vendor/my_company
+rom ok bind /my_company
+rom ok file /mnt/vendor/my_company/etc/sysconfig/com.vm.boot.xml
+rom bg cpus=0-3
+rom ok prop /mnt/vendor/my_company/build.prop 2 条
+rom done ok=4 warn=0 fail=0
 L
 
 echo "== 十六块盘"

@@ -363,7 +363,7 @@ public class AppExitTest {
     open();
     MemHint m = e.memHint(c);
     assertEquals("开着「主力机」时，手机内存不够，系统把 App 关了：它设了 9.5 GB 内存，手机一共 14.5 GB", m.text(c.name, 15234));
-    assertEquals("改成自动（4.5 GB）", MemHint.button(MemHint.advice(m.mem, 15234), 15234));
+    assertEquals("改成自动（4.5 GB）", MemHint.button(MemHint.advice(m.mem, 4608, false), 4608));
     assertEquals("不替用户改", 9728, c.memMb);
     open();
     assertNotNull("没点之前还在", e.memHint(c));
@@ -389,10 +389,12 @@ public class AppExitTest {
     assertNull(MemHint.of(new AppExit(AppExit.kind(swipe), "", run(1), swipe, new ArrayList<>(), false), 9728, 15234));
     assertNull(MemHint.of(new AppExit(AppExit.Kind.UNKNOWN, "", run(1), null, new ArrayList<>(), false), 9728, 15234));
     // 建议多少：比自动大的改自动，已经是自动的小一档，最小的没得改
-    assertEquals(0, MemHint.advice(4609, 15234));
-    assertEquals(3072, MemHint.advice(4608, 15234));
-    assertEquals(2048, MemHint.advice(2560, 15234));
-    assertEquals(-1, MemHint.advice(2048, 15234));
+    assertEquals(0, MemHint.advice(5120, 4608, false));
+    assertEquals(3072, MemHint.advice(4608, 4608, false));
+    assertEquals(3072, MemHint.advice(4608, 4608, true));
+    assertEquals("已经是自动的，那次手机空给得多：不叫人再改成自动", 3584, MemHint.advice(5120, 4608, true));
+    assertEquals(2048, MemHint.advice(2560, 4608, false));
+    assertEquals(-1, MemHint.advice(2048, 4608, true));
     assertNull(MemHint.parse("x"));
     assertNull(MemHint.parse(null));
   }

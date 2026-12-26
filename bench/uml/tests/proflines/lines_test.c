@@ -65,20 +65,36 @@ static struct vm_event_state events[2];
 #define per_cpu(v, c) events[c]
 #define for_each_possible_cpu(c) for (c = 0; c < 2; c++)
 enum { PGSCAN_KSWAPD, PGSTEAL_KSWAPD, PGSCAN_DIRECT, PGSTEAL_DIRECT, WORKINGSET_REFAULT_FILE, NR_FILE_PAGES, NR_FILE_MAPPED,
-       NR_ANON_MAPPED, NR_SHMEM, NR_SLAB_RECLAIMABLE_B, NR_SLAB_UNRECLAIMABLE_B, NR_PAGETABLE, NODE_STATS };
-enum { NR_FREE_PAGES, NR_MLOCK, ZONE_STATS };
+       NR_ANON_MAPPED, NR_SHMEM, NR_SLAB_RECLAIMABLE_B, NR_SLAB_UNRECLAIMABLE_B, NR_PAGETABLE, NR_ACTIVE_ANON, NR_INACTIVE_ANON,
+       NR_ACTIVE_FILE, NR_INACTIVE_FILE, NR_UNEVICTABLE, NR_KERNEL_STACK_KB, WORKINGSET_REFAULT_ANON, NODE_STATS };
+enum { NR_FREE_PAGES, NR_MLOCK, NR_ZSPAGES, ZONE_STATS };
 static unsigned long node[NODE_STATS], zst[ZONE_STATS];
 #define global_node_page_state(i) node[i]
 #define global_node_page_state_pages(i) node[i]
 #define global_zone_page_state(i) zst[i]
 #define NR_PAGE_ORDERS 11
-struct zone { unsigned long w[3]; struct { unsigned long nr_free; } free_area[NR_PAGE_ORDERS]; };
+struct per_cpu_pages { int count; }; static struct per_cpu_pages pcps[2][2];
+struct zone { struct per_cpu_pages *per_cpu_pageset; unsigned long w[3]; struct { unsigned long nr_free; } free_area[NR_PAGE_ORDERS]; };
 static struct zone zones[2];
 #define for_each_populated_zone(z) for (z = zones; z < zones + 2; z++)
 #define min_wmark_pages(z) (z)->w[0]
 #define low_wmark_pages(z) (z)->w[1]
 #define high_wmark_pages(z) (z)->w[2]
+#define for_each_online_cpu(c) for (c = 0; c < 2; c++)
+#define per_cpu_ptr(p, c) (&(p)[c])
+#define max(a, b) ({ __typeof__(a) a_ = (a), b_ = (b); a_ > b_ ? a_ : b_; })
+#define min_t(t, a, b) ({ t a_ = (a), b_ = (b); a_ < b_ ? a_ : b_; })
+#define IS_ENABLED(x) x
+#define CONFIG_ZSMALLOC 1
+static atomic_long_t cohost_stat_held; static int nr_threads; static long total_swap_pages, swap_left;
+static unsigned long ram, phys, percpu;
+static long get_nr_swap_pages(void) { return swap_left; }
+static unsigned long totalram_pages(void) { return ram; }
+static unsigned long get_num_physpages(void) { return phys; }
+static unsigned long pcpu_nr_pages(void) { return percpu; }
+static bool lru_gen_enabled(void) { return true; }
 #include "prof.inc"
+#include "sum.inc"
 
 /* every counter a number of its own, x the digits; returns the last */
 static long fill(long *cnt, long from, long step)
@@ -93,6 +109,7 @@ static long fill(long *cnt, long from, long step)
 	um_tlb_mmaps.c = NEXT; um_tlb_mm_drops.c = NEXT; um_kvm_shootdowns = NEXT;
 	for (i = 0; i < NR_VM_EVENT_ITEMS; i++) { events[0].event[i] = NEXT; events[1].event[i] = 0; }
 	for (i = 0; i < 5; i++) node[i] = NEXT;
+	node[WORKINGSET_REFAULT_ANON] = NEXT;
 	return from;
 }
 static bool has(const struct prof_text *t, long n)
@@ -120,17 +137,18 @@ static void lines(void)
 		um_prof_max[UM_MAPF_MAX].c = 54321000; um_prof_max[UM_KSYNC_MAX].c = 65432000;
 		for (i = 5; i < NODE_STATS; i++) node[i] = (i * 100) << 8;
 		zst[0] = 321 << 8; zst[1] = 17 << 8;
+		zones[0].per_cpu_pageset = pcps[0]; zones[1].per_cpu_pageset = pcps[1];
 		for (i = 0; i < 3; i++) zones[0].w[i] = zones[1].w[i] = (20 + i) << 7;
 		for (i = 0; i < 11; i++) zones[0].free_area[i].nr_free = 31000 + i;
 		memset(prof_room, 0, sizeof(prof_room));
 		for (i = 0; i < 6; i++) { me.tgid = 31000 + i; me.group_leader = &me; strcpy(me.comm, "com.vendor.home"); me.comm[3] = i == 5 ? '\n' : '.'; for (n = 0; n <= i * 20; n++) cohost_prof_room(8, false); if (i == 2) cohost_prof_room(0, true); }
-		/* nine lines are there already */
+		/* nine lines are there already; two may be of the kernel functions */
 		memset(&t, 0, sizeof(t));
 		for (i = 0; i < 7; i++) prof_section(&t, "x", 1);
 		prof_put_cnt(&t, v, "waits", true);
 		while (t.n < 9) prof_section(&t, "x", 1);
 		prof_put_more(&t, v, 0);
-		if (t.n != 13) die("%d lines", t.n);
+		if (t.n != 14) die("%d lines", t.n);
 		for (i = 7; i < t.n; i++) {
 			n = strlen(t.line[i]);
 			if (!k || getenv("SHOW")) printf("%3d %s\n", n, t.line[i]);
@@ -138,6 +156,12 @@ static void lines(void)
 			if (strncmp(t.line[i], PROF_HEAD, strlen(PROF_HEAD))) die("not a profile line");
 			if (strchr(t.line[i], '\n') || strstr(t.line[i], " ticks ") || strstr(t.line[i], "died") || strstr(t.line[i], "watchdog")) die("a word that means something else in the app");
 		}
+		/* with "sched" and "pin" of another patch behind them there is room for all three */
+		prof_section(&t, "sched", 1); prof_section(&t, "pin", 1);
+		static const char *const last[] = { "mem2 mb ", "sched", "pin" };
+		for (i = 0; i < 3; i++) if (strncmp(t.line[13 + i], PROF_HEAD, strlen(PROF_HEAD)) || strncmp(t.line[13 + i] + strlen(PROF_HEAD), last[i], strlen(last[i]))) die("no line for %s", last[i]);
+		if (SECTIONS > PROF_LINES) die("%d sections, room for %d", SECTIONS, PROF_LINES);
+		if (HAS_SCHED != HAS_PIN || HAS_SCHED != HAS_SCHED_OR_PIN) die("sched or pin is there, but not in the report");
 		/* nothing is left out, each since the last report */
 		for (i = PROF_FLT; i < PROF_CNTS; i++) if (!has(&t, v[i])) die("counter %d (%ld) is not in it", i, v[i]);
 		if (v[PROF_MMAPS] > 3000000) die("not since the last report");
@@ -155,7 +179,23 @@ static void lines(void)
 	for (i = 0; i < t.n; i++) { n = strlen(t.line[i]); if (n >= PROF_COLS || strncmp(t.line[i], PROF_HEAD, strlen(PROF_HEAD))) die("a line of %d with long numbers", n);
 		for (const char *p = t.line[i]; *p; p += k ?: 1) { k = strspn(p, "0123456789"); if (k > 6 && k != 13 && k != 19) die("a number is cut off"); }
 		if (t.line[i][n - 1] == '/') die("an item is cut off"); }
-	if (t.n != 4) die("%d lines with long numbers", t.n);
+	if (t.n != 5) die("%d lines with long numbers", t.n);
+	/* the phone's log of 4608 MB at 120 s: free 156, file 1428, anon 2002, slab 249, tables 123, and 514 that nothing said */
+	memset(node, 0, sizeof(node)); memset(&t, 0, sizeof(t)); memset(v, 0, sizeof(v));
+	phys = 4608 << 8; ram = 4472 << 8; percpu = 21 << 8; nr_threads = 3478;
+	zst[NR_FREE_PAGES] = 156 << 8; node[NR_FILE_PAGES] = 1428 << 8; node[NR_ANON_MAPPED] = 2002 << 8; node[NR_SLAB_RECLAIMABLE_B] = 100 << 8; node[NR_SLAB_UNRECLAIMABLE_B] = 149 << 8; node[NR_PAGETABLE] = 123 << 8;
+	node[NR_KERNEL_STACK_KB] = 3478 * 16; cohost_stat_held.c = 3478L * (96 << 10);
+	pcps[0][0].count = 40 << 8; pcps[0][1].count = 30 << 8; pcps[1][0].count = -3; pcps[1][1].count = 11 << 8;
+	node[NR_ACTIVE_ANON] = 300 << 8; node[NR_INACTIVE_ANON] = 1701 << 8; node[NR_ACTIVE_FILE] = 801 << 8; node[NR_INACTIVE_FILE] = 602 << 8; node[NR_UNEVICTABLE] = 5 << 8;
+	total_swap_pages = 2048 << 8; swap_left = 1040 << 8; zst[NR_ZSPAGES] = 0; v[PROF_REFAULT_ANON] = 77123;
+	prof_put_mem2(&t, v);
+	if (strcmp(t.line[0], PROF_HEAD "mem2 mb boot 136 tasks 3478 stacks 380 percpu 21 pcp 81 other 31; anon active 300 inactive 1701 file active 801 inactive 602 unevictable 5; swap 2048 used 1008 zs 0 refault anon 77123; lru_gen 1")) die("mem2: %s", t.line[0]);
+	/* what is in swap has been given back, its compressed form has not; more than there is, or no swap at all, is no huge number */
+	node[NR_ANON_MAPPED] = 994 << 8; zst[NR_FREE_PAGES] = 789 << 8; zst[NR_ZSPAGES] = 375 << 8;
+	memset(&t, 0, sizeof(t)); prof_put_mem2(&t, v);
+	if (!strstr(t.line[0], " other 31;") || !strstr(t.line[0], " zs 375 ")) die("mem2: %s", t.line[0]);
+	ram = 100 << 8; total_swap_pages = 0; swap_left = 0; memset(&t, 0, sizeof(t)); prof_put_mem2(&t, v);
+	if (!strstr(t.line[0], " other 0;") || !strstr(t.line[0], "; swap 0 used 0 ")) die("mem2: %s", t.line[0]);
 	puts("ok: lines");
 }
 

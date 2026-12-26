@@ -25,6 +25,9 @@ import java.util.regex.Pattern;
  * 这里隔一会儿看一眼手机还剩多少（不进虚拟机），紧张了才请虚拟机丢掉一点没人用的文件缓存、把空闲页还回来。
  * 什么时候要、要多少由 {@link Gate} 定；开机、测试、后台活、关机时都不做（{@link Io#busy}）。
  *
+ * <p>在前台不丢文件缓存，只还空闲的，而且一小步一小步地还（{@link #FRONT}）。以前前台也一次丢 256–512 MB：v161 真机上那次清了 561 MB，
+ * 只还回 144 MB，停了 237 毫秒，丢掉的多半马上又要读回来。真要丢等切到后台，那时马上就会来一次。
+ *
  * <p>多久看一眼：App 在前台、手机很宽松时 {@link #POLL_MS}；在后台，或者剩得不多时 {@link #FAST_MS}，这时只读一个文件，不问系统服务。
  * 来电话、开相机几秒钟就要走一两 GB，等 20 秒就晚了。
  */
@@ -45,6 +48,19 @@ final class MemGive {
     default long held() {
       return -1;
     }
+
+    /** {@link MemFlow} 全管了：这里什么也不做 */
+    default boolean flow() {
+      return false;
+    }
+
+    /** {@link MemFlow} 正在随时还空闲的：在前台这里就没有事做 */
+    default boolean freeing() {
+      return false;
+    }
+
+    /** 马上要还了：请 {@link MemFlow} 先停手让开 */
+    default void hush() {}
 
     GuestShell.Res run(String script) throws IOException;
 
@@ -222,8 +238,12 @@ final class MemGive {
       seen.clear();
     }
 
-    /** 一次最多丢多少缓存、还多少、给虚拟机留多少现成的空闲内存（MB）。先还空闲的，不够才丢缓存。内核另有上限：缓存最多丢一半，一共大约 6 秒 */
+    /**
+     * 一次最多丢多少缓存、还多少、给虚拟机留多少现成的空闲内存（MB）。先还空闲的，不够才丢缓存。内核另有上限：缓存最多丢一半，一共大约 6 秒。
+     * 在前台是 {@link #FRONT}，由 {@link #script} 分几小步做
+     */
     static String ask(int level, Phone p, long held) {
+      if (!p.back) return FRONT;
       if (level == LIMIT) return "cache=256 free=" + Math.min(1024, held - cap(p)) + " keep=256";
       if (level == BACK && p.avail >= p.total / 5) return "cache=256 free=4096 keep=256";  // 还不急：空闲的都还，缓存少丢
       return level == TIGHT ? "cache=256 free=1024 keep=256" : "cache=512 free=4096 keep=128";
@@ -238,14 +258,28 @@ final class MemGive {
   /** 内核没有这个文件 */
   static final int NO_KERNEL = 97;
 
+  /** 在前台的一步：不丢文件缓存，还 64 MB 空闲的（真机上连丢带还 506 MB 用 364 毫秒，照这个算一步约 46 毫秒）；一共最多 FRONT_STEPS 步，中间歇一会儿 */
+  static final String FRONT = "cache=0 free=64 keep=256";
+  static final int FRONT_STEPS = 8;
+
+  /** 一步做满了（end=enough）才有下一步：空闲的还完了、碎了、到时间了都停 */
   static String script(String ask) {
-    return "f=/proc/um_give_back; [ -e $f ] || exit " + NO_KERNEL + "\necho '" + ask + "' >$f; r=$?\ncat $f\nexit $r";
+    boolean front = ask.equals(FRONT);
+    return "f=/proc/um_give_back; [ -e $f ] || exit " + NO_KERNEL + "\n" + (front ? "i=0; while :; do\n" : "") + "echo '" + ask + "' >$f; r=$?\ncat $f\n"
+        + (front ? "i=$((i+1)); [ $r = 0 ] && [ $i -lt " + FRONT_STEPS + " ] && grep -q '^last .* end=enough ' $f || break\nsleep 0.2\ndone\n" : "") + "exit $r";
   }
 
   /** 内核的回答里「名字=数」的数；没有是 -1 */
   static long num(String out, String line, String key) {
     Matcher m = Pattern.compile("(?m)^" + line + " .*?\\b" + key + "=(\\d+)").matcher(out);
     return m.find() ? Long.parseLong(m.group(1)) : -1;
+  }
+
+  /** 分几步做的，每步答一次「last …」：加起来。一次也没有是 -1 */
+  static long sum(String out, String key) {
+    long n = -1;
+    for (String l : out.split("\n")) if (l.startsWith("last ")) n = Math.max(n, 0) + Math.max(0, num(l, "last", key));
+    return n;
   }
 
   private final Context ctx;
@@ -410,6 +444,10 @@ final class MemGive {
 
   /** 看一次，该还就还。返回 false = 这次开机不用再看了 */
   private boolean look(int g) {
+    if (io.flow()) {
+      if (!looked) io.log(LogDigest.LOOK + "由「" + MemFlow.CACHE_TITLE + "」管，这里不动");
+      return looked = true;
+    }
     boolean may = prefs.getBoolean(PREF, true);
     if (may != lookedOn) looked = false;  // 中途开、关了：再记一行，不然摘要里是旧的
     lookedOn = may;
@@ -431,13 +469,17 @@ final class MemGive {
       looked = true;
       long h = io.held();
       io.log(LogDigest.LOOK + "手机可用 " + p.avail + " MB / 共 " + p.total + " MB（系统服务说 " + (sys < 0 ? "?" : sys + " MB") + (p.low ? "，内存低" : "") + "），低于 "
-          + Gate.tight(p) + " MB 就还；虚拟机占 " + (h < 0 ? "?" : h + " MB") + "；" + (level == Gate.NO ? "现在不用还" : "现在该还：" + Gate.why(level)));
+          + Gate.tight(p) + " MB 就还；虚拟机占 " + (h < 0 ? "?" : h + " MB") + "；" + (level == Gate.NO ? "现在不用还" : "现在该还：" + Gate.why(level) + (!p.back && io.freeing() ? "，在前台由「" + MemFlow.TITLE + "」还空闲的" : "")));
     }
     if (level == Gate.NO) {
       if (relaxed) {
         pressed = false;  // 还紧张、只是没到时候：系统说过的先记着
         missed = null;
       }
+      return true;
+    }
+    if (!p.back && io.freeing()) {  // 在前台只还空闲的，那边正做着；系统说过内存低也还记着，切到后台马上算
+      if (relaxed) pressed = false;
       return true;
     }
     String busy = io.busy();
@@ -453,6 +495,7 @@ final class MemGive {
     String ask = Gate.ask(level, p, held);
     if (now - bootedAt < SETTLE_MS) ask = ask.replace("cache=512", "cache=256");  // 刚开完机，丢掉的缓存多半马上又要读回来：少丢，空闲的照还
     lastAt = now;
+    io.hush();
     GuestShell.Res r;
     try {
       r = io.run(script(ask));
@@ -464,7 +507,7 @@ final class MemGive {
     }
     if (g != gen) return false;
     String out = r.outText();
-    long gave = num(out, "last", "given");
+    long gave = sum(out, "given");
     if (r.rc != 0) {
       String err = r.errText().replace('\n', ' ');
       // 上一次超时了、还在内核里没做完时会报 EBUSY：过一会儿再试。连着几次都不行才算了
@@ -477,7 +520,7 @@ final class MemGive {
     boolean cut = out.contains(" end=time ");
     gate.did(level, p.back, cut && gave < Gate.USEFUL_MB ? -1 : gave, SystemClock.elapsedRealtime());
     io.log(String.format(Locale.ROOT, "%s，虚拟机清了 %d MB 文件缓存，还给手机 %d MB，用了 %d 毫秒" + (cut ? "（时间到了，没做完）" : "") + "；虚拟机现在占 %d MB，手机可用 %d MB",
-        head, num(out, "last", "dropped"), gave, num(out, "last", "ms"), num(out, "now", "backed"), io.phone().avail));
+        head, sum(out, "dropped"), gave, sum(out, "ms"), num(out.substring(Math.max(0, out.lastIndexOf("\nnow "))), "now", "backed"), io.phone().avail));
     return true;
   }
 

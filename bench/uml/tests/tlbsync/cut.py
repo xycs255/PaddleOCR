@@ -62,6 +62,10 @@ MUT={ # name: (text, from, to)
  'none_run_far':    ('t','pte_val(READ_ONCE(pte[n])) == pte_val(val))','1)'),
  'spill_lost':      ('P','		um_tlb_mark_sync(mm, c->from, c->to);\n','		;\n'),
  'first_range_only':('t','i = 0, ret = 0; i < n; i++','i = 0, ret = 0; i < 1; i++'),
+# swap entries: a mark must not get into the slot's number or type, and a marked one is a page to unmap
+ 'swp_mark_in_entry': ('P','((swp_entry_t) { pte_val(pte_mkuptodate(pte)) })','((swp_entry_t) { pte_val(pte) })'),
+ 'swp_excl_in_offset': ('P','((x).val >> 11)','((x).val >> 10)'),
+ 'swp_stays_mapped': ('t','			ret = ops->unmap(ops->mm_idp, addr, run * PAGE_SIZE);','			ret = pte_none(val) ? ops->unmap(ops->mm_idp, addr, run * PAGE_SIZE) : 0;'),
  'error_ignored':   ('t','		um_cohost_flush_user(mm, 0, TASK_SIZE);\n	um_prof_add','		;\n	um_prof_add'),
 }
 if M: # few: not broken, only a small set, so that ranges merge; the broken ones have it too
@@ -75,6 +79,7 @@ o=[re.sub(r'#include.*','',cut(P,'#define _PAGE_PRESENT','#if CONFIG_PGTABLE_LEV
  cut(P,'#define _PAGE_TABLE','#define _PAGE_CHG_MASK'), cut(P,'#define pte_clear(','#define pmd_pfn'),
  cut(P,'#define pte_present','#define PFN_PTE_SHIFT'),
  cut(P,'static inline void um_tlb_mark_cleared','#define __HAVE_ARCH_PTE_SAME'),
+ cut(P,'static inline int pte_same','#define __virt_to_page'), cut(P,'#define __swp_type(x)','#endif'),
  cut(P,'static inline void set_ptes','/*\n * cohost_sync=1: a present PTE'),
  cut(L4,'#define pud_none','#define pud_page('),
  cut(A,'#define pmd_populate(','/*\n * Allocate and free')]

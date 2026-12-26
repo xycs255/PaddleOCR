@@ -31,6 +31,7 @@
 #define min(a, b) ({ __typeof__(a) a_ = (a); __typeof__(b) b_ = (b); a_ < b_ ? a_ : b_; })
 #define max(a, b) ({ __typeof__(a) a_ = (a); __typeof__(b) b_ = (b); a_ > b_ ? a_ : b_; })
 #define min_t(t, a, b) min((t)(a), (t)(b))
+#define SWAP_CLUSTER_MAX 32ul
 #define min3(a, b, c) min(min(a, b), c)
 #define clamp(v, l, h) min(max(v, l), h)
 

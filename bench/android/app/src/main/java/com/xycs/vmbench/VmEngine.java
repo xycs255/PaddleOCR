@@ -204,6 +204,7 @@ public final class VmEngine {
   private volatile GuestDefaults.BatteryBy batteryBy = GuestDefaults.BatteryBy.COMMAND;
   /** 手机内存紧张时让虚拟机还一些内存 */
   final MemGive memGive;
+  final MemFlow memFlow;
   /** KernelSU 安全模式（一次性，开机时替用户按音量下） */
   private final KsuSafeBoot ksuSafe = new KsuSafeBoot(new KsuSafeBoot.Io() {
     @Override
@@ -350,6 +351,21 @@ public final class VmEngine {
       }
 
       @Override
+      public boolean flow() {
+        return memFlow.live();
+      }
+
+      @Override
+      public boolean freeing() {
+        return memFlow.working();
+      }
+
+      @Override
+      public void hush() {
+        memFlow.hush();
+      }
+
+      @Override
       public GuestShell.Res run(String script) throws IOException {
         return guest.run(script, 30_000);
       }
@@ -361,6 +377,44 @@ public final class VmEngine {
         flushLogFile();
       }
     }, null);
+    memFlow = new MemFlow(store.prefs(), new MemFlow.Io() {
+      private PhoneMem mem;
+      private int memPid;
+
+      @Override
+      public MemGive.Phone phone() {
+        return MemGive.Phone.now(ctx, PhoneMem.availMb(new File("/proc")));
+      }
+
+      @Override
+      public String busy() {
+        return flowBusy();
+      }
+
+      @Override
+      public boolean desktop() {
+        return booted();
+      }
+
+      @Override
+      public long held() {
+        int pid = vmPid;
+        if (mem == null || memPid != pid) mem = new PhoneMem(memPid = pid);
+        return mem.heldMb();
+      }
+
+      @Override
+      public GuestShell.Res run(String script) throws IOException {
+        return guest.run(script, 30_000);
+      }
+
+      @Override
+      public void log(String msg) {
+        writeLog(String.format(Locale.ROOT, "[%6.1f] %s", (System.nanoTime() - memFlowT0) / 1e9, msg));
+        if (!msg.startsWith(LogDigest.FLOW)) HostWatch.event(msg);
+        flushLogFile();  // App 随时可能被杀，这几行正是要留下的
+      }
+    }, new File("/proc"));
     rotation = new GuestRotation(new GuestRotation.Guest() {
       @Override
       public Object session() {
@@ -534,7 +588,7 @@ public final class VmEngine {
   /** 是内存不够没的：记下来，界面上说一句（{@link MemHint}）。{@link #appGone} 每件事只认一次，所以也只记一次 */
   private void memHintKeep(AppExit x) {
     VmConfig c = store.find(x.run.vm);
-    MemHint m = c == null ? null : MemHint.of(x, store.memMb(c), store.totalRamMb());
+    MemHint m = c == null ? null : MemHint.of(x, store.memGiven(c), store.totalRamMb());
     if (m != null) store.prefs().edit().putString(MemHint.PREF + c.id, m.toText()).apply();
   }
 
@@ -543,7 +597,7 @@ public final class VmEngine {
     String s = store.prefs().getString(MemHint.PREF + c.id, null);
     if (s == null) return null;
     MemHint m = MemHint.parse(s);
-    if (m != null && m.mem == store.memMb(c) && m.at >= c.created) return m;
+    if (m != null && m.mem == store.memGiven(c) && m.at >= c.created) return m;
     store.prefs().edit().remove(MemHint.PREF + c.id).apply();
     return null;
   }
@@ -751,10 +805,23 @@ public final class VmEngine {
     return null;
   }
 
+  /** 这次开机的起点（System.nanoTime），{@link MemFlow} 的行按它写时间 */
+  private volatile long memFlowT0;
+
   /** 现在不能让虚拟机归还内存的原因：除了 {@link #guestBusy}，后台活（快照、备份、自检、各种测试）、测速、对比、实验室开的机也不能打扰 */
   String memBusy() {
     String b = guestBusy();
-    if (b != null) return b;
+    return b != null ? b : memTesting();
+  }
+
+  /** 给 {@link MemFlow} 用的：它开机时就在干活，「等安卓启动完成」不算，正在测试、对比、实验室开的机从第一秒起就算 */
+  String flowBusy() {
+    return booted() ? memBusy() : memTesting();
+  }
+
+  /** {@link #memBusy} 里和开没开完机没关系的那几条 */
+  private String memTesting() {
+    if (stopping || shuttingDown) return "虚拟机正在关机";
     String j = job;
     if (j != null) return j + "，等它做完";
     if (perfBusy || benchBusy || m1Busy || gpuBusy || checkBusy || labBoot || gap.busy || perfPlanActive()) return "正在测试";
@@ -2015,6 +2082,7 @@ public final class VmEngine {
       } catch (Error e) {
         end = "（运行出错：" + e + "）";
       }
+      store.memStop();
       // 收尾和自动再开之前的空档也别让 CPU 睡
       android.os.PowerManager.WakeLock lock = workLock(STEADY_MS);
       if (r != null) unlock(r.lock);  // 还没轮到 bootKernel 放就停了
@@ -2028,6 +2096,7 @@ public final class VmEngine {
       boolean failed = !asked && stage < DONE;
       int kind = endKind(stage, asked, lastExit, sawPowerDown);
       memGive.stopped(kind == END_CRASHED && lastExit != 137 && lastExit != 9 && !hostKilled);  // 手机杀的不怪它
+      memFlow.judge(!asked && !sawPowerDown && lastExit != 137 && lastExit != 9 && !hostKilled, explained());  // 它从开机就在干活，没到桌面就停的也算
       BootDoctor d = doctor;
       guardEnded(c, asked);
       abortPlan("测速：虚拟机停了，两种模式对比没做完");
@@ -2192,7 +2261,10 @@ public final class VmEngine {
     File userdata = c.userdata();
     romLog.settle(store);  // 上次 App 被杀了、没来得及搬走的
     if (rom != null) romLog.begin(ctx, c.id);
+    long avail = PhoneMem.availMb(store.proc);
+    boolean same = store.memStart(c, r != null);
     post("「" + c.name + "」：" + store.systemName(c) + " · " + store.summary(c));
+    if (rom != null && c.memMb == 0) note("内存自动：手机现在可用 " + avail + " MB，给 " + store.memMb(c) + " MB" + (same ? "（停了接着再开，和上一次一样）" : store.autoByFree(c.system) ? "" : "（只看手机一共多少；「" + MemAuto.TITLE + "」关着）"));
     if (rom != null) note(rom.note() + "；" + LEAN_TITLE + (lean() ? "开着" : "关着"));
     else if (gsi != null) post("系统：导入的 " + gsi.info() + (gsi.ownVendor() ? "（安卓 API " + gsi.api() + "，自带 vendor，内核用 App 的）" : "（vendor、内核用原版的）"));
     if (!userdata.exists()) {
@@ -2260,7 +2332,7 @@ public final class VmEngine {
           note(GpuGuard.TAG + "这次没用上，" + gpuWhy);
           toast("GPU 直通这次没用上：关机，重开 App 以后再开机才生效");
         }
-        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(lean()),
+        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(lean(), store.prefs().getBoolean(QUEUES_PREF, false)),
             identPrepare(c, id, rom != null, gfxSock != null, d));
         if (stopping) return "（准备开机时按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
@@ -2272,6 +2344,7 @@ public final class VmEngine {
         boolean asked = rebootReqAt != 0;
         guardEnded(c, asked);
         memGive.stopped(stage >= DONE && verdict.kind != BootVerdict.Kind.ASKED && !hostKilled);
+        memFlow.judge(verdict.kind != BootVerdict.Kind.ASKED && !hostKilled, explained());
         hostKilled = false;  // 系统自己重启的不走 start() 末尾那条路
         BootDoctor.Plan pl = plan;
         if (pl != null && !pl.again) return "（" + pl.text + "）";
@@ -2696,9 +2769,18 @@ public final class VmEngine {
     if (!vsyncGiven && gfxSock != null && VmGfx.canVsync() && !gpuSelftest && !doctor.once() && doctor.off.isEmpty()
         && store.prefs().getBoolean(PhoneVsync.PREF, false)) cmd.add(PhoneVsync.ARG + "1");
     if (gpu) RunMode.injectKnobs(true, GpuPass.args(vmbufSock().getPath(), c.gpuSkiaVk), cmd, ex);
+    if (RunMode.injectZram(rom != null && !noAccel && store.prefs().getBoolean(RunMode.ZRAM_PREF, false), store.memMb(c), cmd, ex))
+      note(RunMode.ZRAM_TITLE + "：开着。建成了没有，看内核日志里「vinit: 压缩内存」那行；用了多少，看 cohost: profile mem2 的 swap");
+    else if (RunMode.zramOdd(ex)) note("附加内核参数里的 " + RunMode.ZRAM_ARG + " 要写 1–16384 的整数（MB），或者 0 不用：这次没建");
     RunMode.injectKnobs(rom != null || store.prefs().getBoolean("verboseBoot", false), RunMode.VERBOSE_LOG_ARGS, cmd, ex);
     // 厂商系统开不成不会自动换方式（BootDoctor.trial），怀疑是这几个惹的，就用安全模式开，或者在附加内核参数里写同名的关掉
     if (rom != null && !noAccel) RunMode.injectMaker(cmd, ex);
+    File memCtl = MemFlow.file(dir);
+    // 和上一行一样只在同址模式：安全模式要的就是什么都不多做
+    if (rom != null && !noAccel && "all".equals(RunMode.finalPolicy(cmd, ex)) && store.prefs().getBoolean(MemFlow.PREF, true)) {
+      MemFlow.prepare(memCtl);
+      RunMode.injectKnobs(true, MemFlow.args(memCtl), cmd, ex);
+    }
     // 内核默认把 stub 写进 memfd 再 exec；有的系统（例如更新后的 Android 16）会拒绝 exec memfd，
     // 日志里就是「stub is gone」。stub 的副本随 APK 装在原生库目录，内核直接从文件 exec 它，两边都能走。
     // 想退回 memfd 方式：在「附加内核参数」里写 stub_exe=memfd（这个词只给 App 看，不会传给内核）
@@ -2838,6 +2920,9 @@ public final class VmEngine {
           flushLogFile();
         }
       });
+      memFlowT0 = t0;
+      if (memCtl.getPath().equals(RunMode.knobValue(cmd, MemFlow.ARG))) memFlow.start(memCtl);
+      else if (rom != null) memFlow.sayOff();
       if (r != null) unlock(r.lock);
       post("宿主调度优先级：虚拟机进程 nice " + hostNice(vmPid) + "（目标 " + VM_HOST_NICE + "）");
       console = new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8);
@@ -2873,6 +2958,7 @@ public final class VmEngine {
       }
       lastExit = p.waitFor();
     } finally {
+      memFlow.end();
       // 中途出错（比如内存不够）：不能留着它，自动再开的会和它同时用一个 /data
       if (p.isAlive()) {
         p.destroyForcibly();
@@ -3731,9 +3817,16 @@ public final class VmEngine {
 
   /** 内核认得触摸的时刻（bench/uml/patches 里 goldfish_pipe 说的一句） */
   private static final String INPUT_AGES = "goldfish_pipe: input takes ages";
+  /** 看得出为什么停的，而且不是内核自己出错：系统服务反复死、数据坏了、手机杀的…… */
+  private boolean explained() {
+    BootVerdict v = verdict;
+    BootVerdict.Kind k = v == null ? null : v.kind;
+    return k != null && k != BootVerdict.Kind.PANIC && k != BootVerdict.Kind.CRASH && k != BootVerdict.Kind.UNKNOWN;
+  }
 
   private void checkStage(VmConfig c, String line, double sec) {
     guardLine(c, line, sec);
+    memFlow.line(line);
     if (line.contains("vinit: id ") || line.contains("vinit: modem ")) identLine(line);
     if (line.contains(HOST_KILLED)) hostKilled = true;
     ksuSafe.line(line);
@@ -5463,6 +5556,9 @@ public final class VmEngine {
 
   /** 开发者选项「厂商系统减负」：{@link RomSlot#plan} 的 lean，加上到桌面后的 {@link #MAKER_BLUR}。下次开机生效 */
   static final String LEAN_PREF = "romLean", LEAN_TITLE = "厂商系统减负";
+
+  /** 开发者选项，默认关：{@link RomSlot#plan(boolean, boolean)} 的 few */
+  static final String QUEUES_PREF = "romFewQueues", QUEUES_TITLE = "厂商系统：同时收广播的应用减半";
 
   boolean lean() {
     return store.prefs().getBoolean(LEAN_PREF, true);

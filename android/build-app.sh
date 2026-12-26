@@ -82,6 +82,8 @@ R="$HERE/.work/vinitroot-bionic"; rm -rf "$R" && mkdir -p "$R"
 # 补空的 BPF 表（见 vinit/bpfmaps.c）：安卓 15 起由 vinit 接在 bpfloader 后面跑，离线测试 vinit/bpfmaps-test.sh。单独一个目录，好整个绑过去
 mkdir -p "$R/bpf"
 "$NB/aarch64-linux-android30-clang" -static -O2 -Wall -Wextra -s -o "$R/bpf/bpfmaps" "$HERE/vinit/bpfmaps.c"
+# 厂商系统开完机后改一个属性（见 vinit/romsoc.c）：放在同一个目录，由 rom.h 的 rom_soc() 接进 init.rc，离线测试 vinit/romsoc-test.sh
+"$NB/aarch64-linux-android30-clang" -static -O2 -Wall -Wextra -s -o "$R/bpf/romsoc" "$HERE/vinit/romsoc.c"
 # 同址模式整程序测试用的小程序（cohost_test 的 C1.9a / C1.10 段，启动参数 cohost_exec=2 时才运行）。
 # 和云端测试同一个编法：静态 glibc。
 clang --target=aarch64-linux-gnu -static -O2 -fuse-ld=lld -s -o "$R/cohost-hello" "$HERE/cohost/cohost-hello.c"

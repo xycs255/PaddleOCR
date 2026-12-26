@@ -14,9 +14,9 @@ import androidx.compose.ui.unit.dp
 // 新建虚拟手机（v147 样稿 FNew）：系统、处理器、内存三个选项组，下面是名字、更多设置（Root、屏幕、上网、运行方式）、复制已有的一台，底部固定「创建」。
 // 创建走 Setup.beginNew()，状态机在 CreatingScreen。要读文件、问系统的（有哪些系统、带了哪些 Root、空间）都在后台算好（NewFacts）。
 
-/** 「4 核 · 3 GB · 720p」；memMb = 0 是自动档（按手机内存算） */
-internal fun newVmHwLine(cpus: Int, memMb: Int, res: Int): String {
-  val mem = if (memMb > 0) memMb.toLong() else VmStore.autoMemMb(store.totalRamMb())
+/** 「4 核 · 3 GB · 720p」；memMb = 0 是自动档（按手机内存算，厂商系统还看现在可用多少） */
+internal fun newVmHwLine(cpus: Int, memMb: Int, res: Int, system: String): String {
+  val mem = if (memMb > 0) memMb.toLong() else store.autoMb(system)
   return "$cpus 核 · ${VmStore.memText(mem)} · ${VmStore.resText(res)}"
 }
 
@@ -79,7 +79,7 @@ fun NewVmScreen() {
       item("now") { LiveTick { OtherSystemNow() } }
       if (d.cloneFrom == null) {
         item("cpu") { CpuPart(d.cpus, true) { d.cpus = it } }
-        item("mem") { MemPart(d.memMb, true) { d.memMb = it } }
+        item("mem") { MemPart(d.memMb, d.system, true) { d.memMb = it } }
       }
       item("rest") { RestSection(f) }
     }
