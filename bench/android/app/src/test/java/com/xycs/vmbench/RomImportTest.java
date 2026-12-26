@@ -355,6 +355,8 @@ public class RomImportTest {
     assertTrue(cmd.toString(), cmd.containsAll(MemFlow.args(ctl)) && cmd.containsAll(MakerBoost.args(MakerBoost.FLOW)));
     assertFalse("压缩内存是再上一档，压缩数据的缓存不动", cmd.toString().contains("zram") || cmd.toString().contains("um_erofs_cache"));
     assertTrue(e.exportLog(), e.exportLog().contains(MakerBoost.TAG + "第 4 档（cohost_pin=1 binder.wake_here=1 um_mremap_lazy=1 um_file_order=4，加上随时归还）"));
+    e.boost.set(0);  // 滑动测试记的是这次开机带的
+    assertTrue(e.bootSlide, e.bootSlide.startsWith("同址模式") && e.bootSlide.contains("新加速 第 4 档、厂商系统锁定刷新率 开、厂商系统减负 开、"));
     assertTrue(ctl.isFile() && !old.exists());
     assertFalse("内核没答过话：还是老办法管", e.memFlow.live());
   }

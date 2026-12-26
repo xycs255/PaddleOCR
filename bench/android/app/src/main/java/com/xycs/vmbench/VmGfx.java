@@ -119,8 +119,8 @@ final class VmGfx {
       CAP_VSYNC = 64, CAP_AGES = 128, CAP_SLIDES = 256;
 
   static final String DIRECT_PREF = "directPresent", ONE_GO_PREF = "oneGo", CTX_GUARD_PREF = "ctxGuard";
-  /** 直接送手机的合成器（默认关）、合成和送显一次做完（默认开）、手机建不出图形上下文时重试并照实说（默认开）。渲染器库装进来的时候读一次，之后整个进程都不变 */
-  static volatile boolean direct, oneGo = true, ctxGuard = true;
+  /** 直接送手机的合成器（默认关）、合成和送显一次做完（默认关：每一帧都走它，还没在手机上跑过，出错不会自动退回）、手机建不出图形上下文时重试并照实说（默认开）。渲染器库装进来的时候读一次，之后整个进程都不变 */
+  static volatile boolean direct, oneGo, ctxGuard = true;
   /** 画面接上、断开、换尺寸（可能在界面线程，拿着锁：不能等） */
   static volatile Runnable onSurface;
 

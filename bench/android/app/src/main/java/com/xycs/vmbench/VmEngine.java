@@ -502,7 +502,7 @@ public final class VmEngine {
     });
     VmGfx.onSurface = phoneVsync::kick;
     VmGfx.direct = store.prefs().getBoolean(VmGfx.DIRECT_PREF, false);
-    VmGfx.oneGo = store.prefs().getBoolean(VmGfx.ONE_GO_PREF, true);
+    VmGfx.oneGo = store.prefs().getBoolean(VmGfx.ONE_GO_PREF, false);
     VmGfx.ctxGuard = store.prefs().getBoolean(VmGfx.CTX_GUARD_PREF, true);
     clip = new GuestClip(shareDir(), new GuestClip.Io() {
       @Override
@@ -1038,6 +1038,9 @@ public final class VmEngine {
   private static final int CRASH_AUTO_MAX = 10;
   /** 这次开机的加速（没开是 null）和图形方式后面的说明，崩溃记录里用 */
   private volatile String bootAccel, bootGpuNote;
+  /** 这次开机带的、会影响滑动的设置（{@link SlideTest#bootSet}），滑动测试拿来和上次比 */
+  volatile String bootSlide = "";
+  private volatile boolean bootLean;
   private final Object digestLock = new Object();
   /** 性能探针在摘要里最多占多少字：结论约一千字，其余是原始数字；放不下的在它自己那一页复制 */
   private static final int KPERF_BUDGET = 6000;
@@ -1987,6 +1990,7 @@ public final class VmEngine {
   /** 远程实验室开的：没成就是没成，不自动换方式再开，也不记成这台的办法 */
   public void startByLab(VmConfig c) {
     String why = cannotStart(c);
+    if (why == null && trialAsk(c)) why = TRIAL_FIRST;
     if (why != null) toast(why);
     else start(c, null, true, null);
   }
@@ -2365,7 +2369,7 @@ public final class VmEngine {
         java.util.Set<String> typed = Identity.typedProps(Arrays.asList(bootExtra.split("\\s+")));
         if (rom != null && noStops()) note("开发者选项「" + NO_STOPS_TITLE + "」开着");
         for (RomAdapt.Item i : with) note("这次开机" + i.act.title() + (i.state == RomAdapt.State.TRYING ? "（正在试）" : ""));
-        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed)),
+        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(bootLean = lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed)),
             identPrepare(c, id, rom != null, gfxSock != null, d));
         if (stopping) return "（准备开机时按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
@@ -2896,6 +2900,7 @@ public final class VmEngine {
     }
     String an = RunMode.accelNote(cmd);
     bootAccel = an == null ? null : an + (co ? "" : "；注意：这次不是同址模式，这些参数不起作用");
+    bootSlide = SlideTest.bootSet(cmd, rom == null ? -1 : boost.now(), refresh.view(true).pin, bootLean, bootExtra);
     if (an != null) {
       String al = "同址加速：" + bootAccel;
       writeLog(al);
@@ -3288,7 +3293,7 @@ public final class VmEngine {
     Process p = vm;
     send("su 0 reboot");
     ui.postDelayed(() -> {
-      if (vm != p || p == null || stage >= DONE || stopping || shuttingDown || rebootReqAt != 0) return;
+      if (vm != p || p == null || stage >= DONE && !trialBoot || stopping || shuttingDown || rebootReqAt != 0) return;
       post("（30 秒没重启，停掉再开）");
       p.destroy();
     }, 30_000);
@@ -3760,6 +3765,9 @@ public final class VmEngine {
     String why = cannotStart(c);
     return why != null ? why : RomTrial.cannotBegin(trialPhone(c));
   }
+
+  /** 刚导入、还没问过的那台，不能被测试或远程先开掉：平常开过一次就不能再自动试了 */
+  static final String TRIAL_FIRST = "这是刚导入的厂商系统，先在它自己的页面上开一次";
 
   /** 要不要问用户一次「要不要让 App 自己试」：刚导入、还没开过、也没问过。要读文件 */
   public boolean trialAsk(VmConfig c) {

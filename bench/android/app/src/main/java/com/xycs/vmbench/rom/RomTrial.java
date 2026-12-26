@@ -218,8 +218,10 @@ public final class RomTrial {
   }
 
   private static void remember(RomAdapt a, Boot b) {
-    a.seen.clear();
-    for (Crash c : b.crashes) if (c.machine == null && !c.cls.isEmpty() && a.seen.size() < 64) a.seen.add(c.key());
+    synchronized (a) {  // 用户同时在拨开关，存盘时会遍历它
+      a.seen.clear();
+      for (Crash c : b.crashes) if (c.machine == null && !c.cls.isEmpty() && a.seen.size() < 64) a.seen.add(c.key());
+    }
   }
 
   /**

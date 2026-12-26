@@ -180,6 +180,7 @@ public final class GapBench {
     } else {
       String no = e.cannotStart(c);
       if (no != null) return "「" + c.name + "」现在开不了机：" + no;
+      if (e.trialAsk(c)) return VmEngine.TRIAL_FIRST;
       if (e.needsRelaunch(c) || e.gfxModeStale()) return "先开一次「" + c.name + "」再关机，再来测：它的图形设置要重开 App 才生效";
     }
     GapRun.Phone p = phone();

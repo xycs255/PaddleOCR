@@ -58,6 +58,11 @@ final class MakerBoost {
     return Math.max(0, Math.min(MAX, prefs.getInt(PREF, 0)));
   }
 
+  /** 这次开机带着哪一档，不是设置里选的；0 = 没带 */
+  int now() {
+    return now;
+  }
+
   /** 用户选的：以前自动关掉的事也不提了 */
   void set(int level) {
     put(level).remove(BAD).remove(OFF).remove(MemFlow.BAD_PREF).apply();
