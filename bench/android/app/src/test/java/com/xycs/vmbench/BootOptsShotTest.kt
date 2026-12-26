@@ -122,6 +122,9 @@ class BootOptsShotTest {
     shot(a, "kernel")
     AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
     shot(a, "settings")
+    chooseSelinux(c) {}
+    shot(a, "selinux", 891, dialog = true)
+    AppState.dialog = null
     AppState.reset(Route.AppSettings)
     shot(a, "app-settings", 1100)
     AppState.reset(Route.Detail(c.id), Route.Ksu(c.id))

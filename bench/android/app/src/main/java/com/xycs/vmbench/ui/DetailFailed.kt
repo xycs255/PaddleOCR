@@ -59,6 +59,7 @@ private fun loadFail(c: VmConfig): FailFacts {
   val mem = store.memMb(c)
   // 这次是 GPU 直通没成：最要紧的一条，放最前面
   if (gpu != null) causes += FailedCause(Ic.Chip, "GPU 直通没成，再开会用兼容图形", gpu.text)
+  if (c.selinux == SelinuxMode.STRICT) e.selinuxRecord(c)?.let { if (it.time >= c.lastRun) causes += FailedCause(Ic.ShieldCheck, "SELinux 严格没开成，再开会用宽容", it.why) }
   e.guardNote()?.let { if (it.vm == c.id && it.time >= c.lastRun) causes += FailedCause(Ic.Bolt, "开机方式有变化", it.text) }
   if (c.isGsi() && store.needsStock(c.system) && mem < 4096)
     causes += FailedCause(Ic.MemoryBars, "内存不够", "只给了 ${VmStore.memText(mem)}，导入的系统一般比原版吃内存，建议至少 4 GB。")

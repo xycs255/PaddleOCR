@@ -85,6 +85,7 @@ public final class RealEngineFacade implements EngineFacade {
     VmConfig cur = e.current;
     b.currentVmId = cur == null ? "" : cur.id;
     b.job = e.job;
+    b.selinux = e.selinuxFact();
     b.gpuBlocked = e.gpuBlocked();
     b.thermal = LabEngineAccess.thermalNow();
     b.serviceNote = LabEngineAccess.serviceNote();

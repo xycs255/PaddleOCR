@@ -986,6 +986,7 @@ public final class VmEngine {
     DiskCheck.Report dr = c != null ? diskCheckReport(c) : null;
     if (dr != null && !dr.running) co += dr.section();
     if (!kperf.busy) co += kperf.section(KPERF_BUDGET);
+    if (c != null) co = selinuxSection(c) + co;
     String gs = gpuPassSection(c, LogDigest.MAX_CHARS - 9000 - cs.length() - co.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0));
     if (gs != null) co = gs + co;
     if (mine && c.id.equals(refreshVm)) co = RefreshRate.digest(refresh.view(vm != null)) + co;
@@ -2481,6 +2482,7 @@ public final class VmEngine {
    * 挂哪些盘：有哪些分区就挂哪些（只读），最后是 /data 和 init_boot；vinit 按 vm.disks 里的名字认，不看第几个。
    * GSI 的 system 里自带 product 和 system_ext，不挂这两个盘。user 版 GSI 的 init 会强制打开 SELinux，
    * 内核参数 selinux_permissive=1 让它保持宽容模式（内核补丁 0018），和原版一样；老系统也带着，多一道保险。
+   * 这台选了严格时由 {@link SelinuxMode#apply} 去掉。
    * 都带 d：不许内核把文件开头当成 COW 文件头去认。/data 和 init_boot 里写什么由虚拟机说了算，导入的系统是别人给的，
    * 不带的话它们能在开头写一个文件名，让内核去开 App 的别的文件。
    */
@@ -2650,6 +2652,7 @@ public final class VmEngine {
     dev.start(c, guestApi, leftOut("vm.sensors") ? 0 : sensors);
     cam.start(c, leftOut("vm.camera") ? 0 : lens);
     if (!noRoom.isEmpty()) note("注意：启动参数太长，这几个没放进去：" + TextUtils.join(" ", noRoom));
+    selStart(c, cmd);
     // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
     for (String a : bootExtra.split("\\s+"))
       if (!a.isEmpty() && !cmd.contains(a) && !a.equals("stub_exe=memfd")) cmd.add(a);
@@ -2915,6 +2918,7 @@ public final class VmEngine {
   }
 
   private void guardLine(VmConfig c, String line, double sec) {
+    selLine(c, line, sec);
     BootVerdict v = verdict;
     if (v != null && !v.stuck()) {
       boolean died = v.line(line, sec) && stage < DONE && !stopping && !shuttingDown && rebootReqAt == 0;
@@ -2933,6 +2937,127 @@ public final class VmEngine {
     if (g != null) guardAct(c, g, g.line(line, stopping || shuttingDown || rebootReqAt != 0));
   }
 
+  // ---- SELinux（SelinuxMode）：每台自己选严格还是宽容；严格没开成就退回宽容，和自动恢复分开记 ----
+
+  private volatile SelinuxMode.Watch sel;
+  private volatile String selVm;
+
+  private static File selFile(VmConfig c) {
+    return new File(c.dir, SelinuxMode.FILE);
+  }
+
+  /** 上次用严格没开成的记录；系统或 App 换过了不算（再试一次）。要读文件 */
+  SelinuxMode.Record selinuxRecord(VmConfig c) {
+    SelinuxMode.Record r = SelinuxMode.Record.load(selFile(c));
+    return r != null && r.key.equals(recoveryKey(c)) ? r : null;
+  }
+
+  /** 用户选的，下次开机生效。再选一次严格 = 再试一次 */
+  void setSelinux(VmConfig c, String mode) {
+    c.selinux = SelinuxMode.mode(mode);
+    c.save();
+    selFile(c).delete();
+    changed();
+  }
+
+  private static boolean strictChosen(VmConfig c) {
+    return SelinuxMode.STRICT.equals(c.selinux);
+  }
+
+  private void selStart(VmConfig c, List<String> cmd) {
+    boolean want = strictChosen(c);
+    SelinuxMode.Record r = want ? selinuxRecord(c) : null;
+    String forced = SelinuxMode.forced(bootExtra);
+    // 自动恢复这次没带附加参数，可用户在里面写了要宽容：照宽容开，别在恢复途中反倒变严
+    boolean strict = want && r == null && (forced != null || SelinuxMode.forced(extraArgs()) == null);
+    SelinuxMode.apply(strict, cmd);
+    sel = new SelinuxMode.Watch(want, strict, forced);
+    selVm = c.id;
+    String line = SelinuxMode.bootLine(want, strict, r, forced);
+    writeLog(line);
+    post(line);
+  }
+
+  private void selLine(VmConfig c, String line, double sec) {
+    SelinuxMode.Watch w = sel;
+    if (w == null) return;
+    String was = w.now;
+    w.line(line);
+    if (!was.equals(w.now)) changed();
+    if (stage < DONE || stopping || shuttingDown || rebootReqAt != 0) return;
+    if (!w.crashes(line.startsWith("[") ? CohostCheck.strip(line) : line, sec) || bootTest) return;
+    selSave(c, w, w.crashText());
+    String t = "SELinux 严格：" + w.crashText() + "，下次开机改用宽容";
+    note(BootDoctor.TAG + t);
+    toast("「" + c.name + "」" + t);
+    changed();
+  }
+
+  private void selSave(VmConfig c, SelinuxMode.Watch w, String why) {
+    try {
+      SelinuxMode.Record.of(recoveryKey(c), why, System.currentTimeMillis(), w).save(selFile(c));
+    } catch (IOException e) {
+      note("注意：记不下 SELinux 的情况（" + e.getMessage() + "）");
+    }
+  }
+
+  /** 严格、没到桌面、系统服务反复退出：替用户重启一次，换成宽容。还没到过桌面，没有做了一半的事 */
+  private boolean selLoop(VmConfig c, BootVerdict v) {
+    SelinuxMode.Watch w = sel;
+    if (w == null || !w.enforcing() || !w.loaded || w.giveUp != null || doctor.measured) return false;
+    w.giveUp = v.cause();
+    v.ours = true;
+    String t = "SELinux 严格：" + v.cause() + "。这就重启一次，改用宽容";
+    note(BootDoctor.TAG + t);
+    toast(t);
+    setStatus(t, WORK);
+    Process p = vm;
+    send("su 0 reboot");
+    ui.postDelayed(() -> {
+      if (vm != p || p == null || stage >= DONE || stopping || shuttingDown || rebootReqAt != 0) return;
+      post("（30 秒没重启，停掉再开）");
+      p.destroy();
+    }, 30_000);
+    return true;
+  }
+
+  /** 一次开机结束了：要不要算到严格头上。算就记下来，下一次用宽容 */
+  private BootDoctor.Plan selEnded(VmConfig c, BootVerdict v, boolean reached, boolean asked) {
+    SelinuxMode.Watch w = sel;
+    if (bootTest || doctor == null || doctor.measured) return null;
+    String why = SelinuxMode.blame(w, v, reached, asked, bootSlow);
+    if (why == null) return null;
+    selSave(c, w, why);
+    if (asked) note(BootDoctor.TAG + "SELinux 严格：" + why + "，下次开机改用宽容");
+    return new BootDoctor.Plan(true, null, reached ? "SELinux 严格：" + why + "，改用宽容开" : "SELinux 严格没开成（" + why + "），改用宽容再开一次");
+  }
+
+  /** 这台最近一次开机的情况；不是引擎记着的那台就从日志里数。要读文件 */
+  private SelinuxMode.Watch selWatch(VmConfig c) {
+    SelinuxMode.Watch w = sel;
+    if (w != null && c.id.equals(selVm)) return w;
+    try (java.io.Reader r = new InputStreamReader(new java.io.FileInputStream(new File(c.logs(), "last.log")), StandardCharsets.UTF_8)) {
+      return SelinuxMode.read(r);
+    } catch (IOException e) {
+      return null;
+    }
+  }
+
+  private String selinuxSection(VmConfig c) {
+    return SelinuxMode.section(strictChosen(c), selinuxRecord(c), selWatch(c));
+  }
+
+  /** 设置里那一行下面的话；没有是 null。要读文件 */
+  String selinuxStatus(VmConfig c) {
+    return SelinuxMode.status(strictChosen(c), selinuxRecord(c), SelinuxMode.forced(extraArgs()), isRunning(c), c.id.equals(selVm) ? sel : null);
+  }
+
+  /** 正开着（或刚开过）的那台：选的和实际的，给远程实验室 */
+  public String selinuxFact() {
+    VmConfig c = current;
+    return c == null ? "" : SelinuxMode.fact(strictChosen(c), c.id.equals(selVm) ? sel : null);
+  }
+
   /** 说过的那次反复崩溃（崩在哪儿）；空串 = 这次开机还没说过 */
   private String loopSaid = "";
 
@@ -2943,7 +3068,7 @@ public final class VmEngine {
   private synchronized void loopSay(VmConfig c, BootVerdict v) {
     if (v != verdict || !v.looping() || stage >= DONE || stopping || shuttingDown || rebootReqAt != 0 || v.ours || bootTest) return;
     BootDoctor d = doctor;
-    if (d == null) return;
+    if (d == null || selLoop(c, v)) return;
     if (gpuGuard != null && d.gpuFirst(v)) {
       v.ours = true;
       String t = v.cause() + "。这就重启一次：" + BootDoctor.Remedy.GPU.title;
@@ -3013,8 +3138,9 @@ public final class VmEngine {
     BootDoctor.Plan pl = null;
     // 要解开整个 ramdisk 才知道，没到桌面时才看
     if (!reached && !d.off.contains(BootDoctor.Remedy.RAMDISK) && BootLoader.patchedFamily(c.dir) != null) bootOn.add(BootDoctor.Remedy.RAMDISK);
+    BootDoctor.Plan se = selEnded(c, v, reached, asked);  // 严格模式先退回宽容：不算自动恢复的次数，也不怪别的
     if (asked) {
-      if ((bootSlow || (v.stuck() || v.looping()) && !bootTest) && !reached && !d.measured) {
+      if (se == null && (bootSlow || (v.stuck() || v.looping()) && !bootTest) && !reached && !d.measured) {
         BootDoctor.Remedy r = d.stalled(v, bootOn, at);
         recoverySave(c, d, r != null ? BootDoctor.Memory.NEXT : BootDoctor.Memory.FAILED, r == null && v.systemFault() ? v.cause() + "。" + BootDoctor.faultText(null) + BootDoctor.ASK : v.cause());
         if (r != null && r != BootDoctor.Remedy.AGAIN) note(BootDoctor.TAG + v.cause() + "，下次开机先用：" + r.title);
@@ -3023,6 +3149,10 @@ public final class VmEngine {
       doctor = null;  // 下一次是新的一次，从头数
     } else if (reached && (!restart || v.kind == BootVerdict.Kind.ASKED)) {
       doctor = null;  // 到过桌面以后有人要的重启不是没开成；停了的不自动再开。说不清谁要的、出了事的、想清数据的都接着数
+    } else if (se != null) {
+      pl = se;
+      note(BootDoctor.TAG + pl.text);
+      toast("「" + c.name + "」" + pl.text);
     } else if (!bootTest || restart) {
       pl = d.next(v, reached, restart, bootOn, at);
       note(BootDoctor.TAG + pl.text);
@@ -3031,9 +3161,9 @@ public final class VmEngine {
     }
     plan = pl;
     if (gg == null) return;
-    if (!asked && v.looping() && !v.notGpu()) gpuAct(c, gg, gg.loop(v.cause()), pl != null && pl.again && pl.remedy == BootDoctor.Remedy.GPU);
+    if (!asked && se == null && v.looping() && !v.notGpu()) gpuAct(c, gg, gg.loop(v.cause()), pl != null && pl.again && pl.remedy == BootDoctor.Remedy.GPU);
     boolean plain = pl != null && pl.again && pl.remedy == BootDoctor.Remedy.AGAIN;  // 还要带着它原样再开：这次先不怪
-    gpuAct(c, gg, gg.ended(asked || plain || v.notGpu(), at), pl != null && pl.again && pl.remedy == BootDoctor.Remedy.GPU);
+    gpuAct(c, gg, gg.ended(asked || se != null || plain || v.notGpu(), at), pl != null && pl.again && pl.remedy == BootDoctor.Remedy.GPU);
     android.content.SharedPreferences.Editor ed = store.prefs().edit().remove(GPU_BOOT).remove(GPU_RUN);
     long ms = SystemClock.elapsedRealtime() - gpuArmedAt;
     if (gg.reached()) ed.remove(GPU_SOFT + c.id);  // 开完了、也好好停了：以前那点疑问不用再提
@@ -3720,6 +3850,7 @@ public final class VmEngine {
         c.save();
         setStatus("运行中", OK);
         send(probeCmd());
+        send(SelinuxMode.PROBE);
         rotation.onBooted(c.id);
         ksuSafe.booted();
         phone.booted(batteryBy);

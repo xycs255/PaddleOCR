@@ -103,9 +103,30 @@ private fun BootRows(c: VmConfig, running: Boolean, rev: MutableIntState) {
       ToggleRow("开好后进入画面", null, enter, { saveCfg(c, rev) { c.autoEnter = it } }, leading = Ic.Screen)
       RefreshRow(c) { rev.intValue++ }
       ToggleRow("上网", if (running) "通过你的手机上网。改了下次开机生效" else "通过你的手机上网", net, { saveCfg(c, rev) { c.net = it } }, leading = Ic.Globe)
+      SelinuxRow(c) { rev.intValue++ }
       AdbForwardRows(c) { saveCfg(c, rev) { c.adbForward = it } }
     }
   }
+}
+
+/** SELinux：严格 / 宽容，下次开机生效。小字写上次没开成的原因、实际和选的不一样 */
+@Composable
+private fun SelinuxRow(c: VmConfig, onDone: () -> Unit) {
+  AppState.tick
+  val text = rememberOff("", c.id, c.selinux, AppState.tick) { engine.selinuxStatus(c) ?: "" }
+  ListRow(
+    "SELinux", text.ifEmpty { "下次开机生效" }, value = SelinuxMode.title(c.selinux == SelinuxMode.STRICT), icon = Ic.ShieldCheck, chevron = true,
+    onClick = { chooseSelinux(c, onDone) },
+  )
+}
+
+internal fun chooseSelinux(c: VmConfig, onDone: () -> Unit) {
+  val modes = listOf(SelinuxMode.PERMISSIVE, SelinuxMode.STRICT)
+  AppState.dialog = DialogSpec("SELinux", SelinuxMode.ABOUT, "取消", cancel = null, items = listOf("宽容（默认）", "严格（还没在手机上试过）"),
+    selected = modes.indexOf(c.selinux), onPick = { i ->
+      engine.setSelinux(c, modes[i])  // 已经是严格又点一次：再试一次
+      onDone()
+    })
 }
 
 @Composable

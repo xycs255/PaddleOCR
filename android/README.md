@@ -908,6 +908,23 @@ v123 备用机日志（2026-12-16，安全模式，8 核）：`zygote64` 的「J
 - 想单独看自检：附加内核参数写 `vm.cohost_selftest=/cohost-hello,icache`，日志里应有 `cohost-hello: icache: all ok` 和 `selftest exit 42`，第一行还会打印 `CTR_EL0`（IDC / DIC）；
 - 主力机也开一次机，确认照常。
 
+### SELinux：每台虚拟机自己选严格还是宽容（默认宽容；严格没在手机上跑过）
+
+- 在虚拟机的「设置」里选，下次开机生效。以前的虚拟机不变，还是宽容。选宽容时启动参数、vendor 里的文件都和以前一个字节不差。
+- **怎样变成严格**：启动参数去掉 `selinux_permissive=1`（内核补丁 0018）和 `androidboot.selinux=permissive`，加上 `vm.selinux=strict`。
+  user 版的 init 本来就会打开，userdebug 版没有那个参数也会打开。用户在附加内核参数里写了前两个的，照实显示「实际还是宽容」。
+- **规则怎样加进去**（`vinit/sel.h`）：安卓 10 到 17 的 init，只要 `precompiled_sepolicy` 的校验值对不上，就用系统自带的 `secilc` 现编，而且一定带上
+  `/vendor/etc/selinux/vendor_sepolicy.cil`。vinit 在挂好的 vendor 上盖一份「原文 + `vinit/sel/vm.cil`」，标签表也照样接在后面，再把校验值盖掉。
+  GSI 和厂商系统本来每次开机就要现编；原版 14 和 10 到 13 的整套镜像会多编一次，电脑上约 0.4 秒，手机上推算 1 到 2 秒。
+- **vinit 换过的文件**本来会变成 `tmpfs`，谁都读不了。vinit 先按被盖住的原文件记下标签，init 一读完 rc 就用 `vmsel` 还原，之后和真机一样。
+- **规则怎么写**：先给对的标签，不够才加规则；不放宽 `shell` 和 `untrusted_app`。共用目录（hostfs）是单独的类型 `vm_hostfs`，普通应用没有任何规则。
+- **不受限制的一处**：App 的控制台在单独的域 `vm_ctl` 里，这个域是宽容的，和 AOSP 给 userdebug 的 `su` 一样；只有 init 能进去。传文件、剪贴板、收日志、关机都走它。
+- **没开成**：没到桌面，或者到了桌面以后系统服务反复崩溃，下一次自动用宽容，记在这台目录的 `selinux.json` 里（原因、被拦最多的 20 种，只有类型，没有名字和路径）。
+  这一次不算「自动恢复」的次数，也不怪 GPU 直通和加速。再点一次「严格」就是再试；换了系统或 App 也会再试。
+- **看实际的**：到桌面后在虚拟机里问 `getenforce`，写进日志（`VMSEL_NOW=`）、诊断摘要的「SELinux」一节和远程实验室 `engine.status` 的 `selinux`。没问到就写不知道。
+- **电脑上测过的**：`FULL=1 SYSTEM_ONLY=一加的分区目录 bash android/vinit/sel-test.sh 原版14的分区目录`（要 root、`secilc`、`python3-selinux`；不开虚拟机）。
+  用真的策略编过，逐条查放行和拒绝，故意写坏的规则都抓得到，我们的规则没有碰到 `neverallow`。App 侧是 `SelinuxTest`。
+
 ### v161：手机型号、序列号、网卡地址和 IMEI 可以改，内置 12 款机型；加「性能探针」（只在电脑上测过，待真机验证）
 
 - 新页面「手机信息」，入口在这台虚拟机的设置和「隐私权限」里。能改型号、品牌、厂商、代号、产品名、市场名、设备名、序列号、网卡地址等，下次开机生效，恢复出厂和换系统都不变。

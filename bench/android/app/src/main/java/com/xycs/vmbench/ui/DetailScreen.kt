@@ -299,7 +299,15 @@ internal fun RecoveryCallout(c: VmConfig) {
   val running = e.isRunning(c)
   // 记着的办法存在文件里
   val (way, slow) = rememberOff<Pair<String?, Boolean>>(null to false, c.id, AppState.tick) { e.recoveryWay(c) to e.bootSlow(c) }
-  Column(Modifier.padding(top = if (way != null || slow) 12.dp else 0.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+  val sel = rememberOff<SelinuxMode.Record?>(null, c.id, c.selinux, AppState.tick) { if (c.selinux == SelinuxMode.STRICT) e.selinuxRecord(c) else null }
+  Column(Modifier.padding(top = if (way != null || slow || sel != null) 12.dp else 0.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    if (sel != null) Callout(
+      sel.text() + "。${if (sel.cannot) "" else "先"}用宽容开，你选的没改", Tone.Neutral, Ic.ShieldCheck, CalloutStyle.Box,
+      action = "再试严格" to {
+        e.setSelinux(c, SelinuxMode.STRICT)
+        AppState.host.toast("下次开机再试严格")
+      },
+    )
     if (slow) Callout(BootDoctor.slowText(), Tone.Neutral, Ic.Clock, CalloutStyle.Box)
     if (way != null) Callout(
       (if (running) "这次自动换了方式：" else "下次开机自动换方式：") + way + "。你的设置没改", Tone.Neutral, Ic.Info, CalloutStyle.Box,
