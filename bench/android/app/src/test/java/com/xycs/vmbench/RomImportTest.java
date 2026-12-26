@@ -428,7 +428,7 @@ public class RomImportTest {
       k.put("r.sh", sh.replace("/mnt/vendor/vmlog/romlog", b).replace("/dev/cpu", b + "/cpu").replace(apps, b + "/apps.xml"));
       String o = desk(k);
       assertTrue(o, o.contains("\ntop-app 进程 3 核 0-7 shares - 用了 - 纳秒\nbackground 进程 3 核 0-3 shares 1024 用了 99 纳秒\n== 减负\npersist.sys.oplus.anim_level=4\n"));
-      assertTrue(o, o.contains("\n停掉的包：我们的 2/16，厂商自己的 2；没看到 org.codeaurora.ims ") && o.contains(" com.qualcomm.location ") && o.contains(" com.oplus.cosa\n== "));
+      assertTrue(o, o.contains("\n停掉的包：我们的 2/16，厂商自己的 2；没看到 org.codeaurora.ims ") && o.contains(" com.qualcomm.location ") && o.contains("com.qualcomm.qti.workloadclassifier\n== "));
       assertTrue(o, o.contains("\nro.soc.model=（开完机后应该是 vsoc_arm6x），webview_zygote 进程 没有\n") && o.endsWith("== 界面线程排队（隔 10 秒读两次）\n== 完\n"));
       // 没放进去：不能把厂商自己停的说成我们的
       assertTrue(new File(k.base, "apps.xml").delete());
