@@ -11,6 +11,7 @@
 //
 // 环境变量 FAKE_AHB_FAIL 让某一步失败：alloc、client、image、target、gl2cpu、cpu2gl、big（只有大于 100 宽的分配失败）、
 // display（送显用的分配失败）、nofence（没有原生栅栏）、dup（栅栏导不出来）。
+// FAKE_FRAME_TIMES=1：手机肯说每一帧什么时候上屏（EGL_ANDROID_get_frame_timestamps），第 7、14、21… 帧没有显示。
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
@@ -376,11 +377,67 @@ EXPORT EGLint eglWaitSyncKHR(EGLDisplay d, EGLSync s, EGLint flags) {
     return EGL_TRUE;
 }
 EXPORT EGLint eglClientWaitSyncKHR(EGLDisplay d, EGLSync s, EGLint flags, EGLTime ns);
+static int64_t nowNs() { return std::chrono::steady_clock::now().time_since_epoch().count(); }
+// 栅栏（eventfd）什么时候响的：present_gl_test.cpp 顶替的 ioctl 来问。复制出来的 fd 也是同一个 eventfd-id
+static std::map<int, int64_t> gFenceAt;
+static int eventId(int fd) {
+    char path[64], line[128];
+    snprintf(path, sizeof path, "/proc/self/fdinfo/%d", fd);
+    int id = -1;
+    if (FILE* f = fopen(path, "r")) {
+        while (fgets(line, sizeof line, f)) sscanf(line, "eventfd-id: %d", &id);
+        fclose(f);
+    }
+    return id;
+}
+void fakeFenceAt(int fd, int64_t ns) {
+    const int id = eventId(fd);
+    std::lock_guard<std::recursive_mutex> l(gLock);
+    gFenceAt[id] = ns;
+}
+EXPORT int64_t fake_fence_time(int fd) {  // 0 = 还没响，-1 = 不是栅栏
+    const int id = eventId(fd);
+    std::lock_guard<std::recursive_mutex> l(gLock);
+    auto it = gFenceAt.find(id);
+    return id < 0 || it == gFenceAt.end() ? -1 : it->second > nowNs() ? 0 : it->second;
+}
+
+// 每一帧后来怎样。奇数次没显示的说「没有这件事」，偶数次的一直说「还没有」（两种手机都有）
+static bool frameTimes() { return getenv("FAKE_FRAME_TIMES") != nullptr; }
+static std::vector<int64_t> gSwaps;  // 第几次交帧 → 什么时候
+static bool gTimesOn = false;
+EXPORT EGLBoolean eglSwapBuffers(EGLDisplay d, EGLSurface s) {
+    const EGLBoolean r = EGLREAL(eglSwapBuffers)(d, s);
+    std::lock_guard<std::recursive_mutex> l(gLock);
+    gSwaps.push_back(nowNs());
+    return r;
+}
+EXPORT EGLBoolean eglSurfaceAttrib(EGLDisplay d, EGLSurface s, EGLint a, EGLint v) {
+    if (a != 0x3430 || !frameTimes()) return EGLREAL(eglSurfaceAttrib)(d, s, a, v);
+    return gTimesOn = v, EGL_TRUE;
+}
+static EGLBoolean nextFrameId(EGLDisplay, EGLSurface, uint64_t* id) {
+    std::lock_guard<std::recursive_mutex> l(gLock);
+    *id = gSwaps.size();
+    return gTimesOn;
+}
+static EGLBoolean timeSupported(EGLDisplay, EGLSurface, EGLint what) { return what == 0x3435 || what == 0x3436 || what == 0x343A; }
+static EGLBoolean frameTimestamps(EGLDisplay, EGLSurface, uint64_t id, EGLint n, const EGLint* what, int64_t* out) {
+    std::lock_guard<std::recursive_mutex> l(gLock);
+    if (!gTimesOn || id >= gSwaps.size() || gSwaps.size() - id > 8) return EGL_FALSE;
+    const bool lost = id % 7 == 0;
+    for (int i = 0; i < n; i++) {
+        const int64_t t = gSwaps[id] + (what[i] == 0x3435 ? 2000000 : what[i] == 0x3436 ? 6000000 : 12000000);
+        out[i] = lost && what[i] != 0x3435 ? (id % 2 ? -1 : -2) : t > nowNs() ? -2 : t;
+    }
+    return EGL_TRUE;
+}
 EXPORT EGLint eglDupNativeFenceFDANDROID(EGLDisplay d, EGLSync s) {
     NativeFence* f = native(s);
     if (!f || failing("dup")) return -1;
     REAL("libGLESv2.so.2", "glFlush", void (*)())();
     const int fd = eventfd(0, EFD_CLOEXEC);
+    fakeFenceAt(fd, nowNs());
     std::lock_guard<std::recursive_mutex> l(gLock);
     auto old = gExported.find(fd);  // 同一个号，上一个没人等就关了
     if (old != gExported.end()) REAL("libEGL.so.1", "eglDestroySyncKHR", PFNEGLDESTROYSYNCKHRPROC)(d, old->second);
@@ -403,8 +460,9 @@ bool fakeFenceWait(int fd) {
 }
 EXPORT const char* eglQueryString(EGLDisplay d, EGLint name) {
     const char* r = EGLREAL(eglQueryString)(d, name);
-    if (name != EGL_EXTENSIONS || !r || failing("nofence")) return r;
-    static const std::string* all = new std::string(std::string(r) + " EGL_ANDROID_native_fence_sync EGL_KHR_wait_sync");
+    if (name != EGL_EXTENSIONS || !r) return r;
+    static const std::string* all = new std::string(std::string(r) + (failing("nofence") ? "" : " EGL_ANDROID_native_fence_sync EGL_KHR_wait_sync") +
+                                                    (frameTimes() ? " EGL_ANDROID_get_frame_timestamps" : ""));
     return all->c_str();
 }
 EXPORT EGLint eglClientWaitSyncKHR(EGLDisplay d, EGLSync s, EGLint flags, EGLTime ns) {
@@ -420,6 +478,11 @@ EXPORT __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* n)
     if (!strcmp(n, "eglDestroySyncKHR")) return (__eglMustCastToProperFunctionPointerType)eglDestroySyncKHR;
     if (!strcmp(n, "eglWaitSyncKHR")) return (__eglMustCastToProperFunctionPointerType)eglWaitSyncKHR;
     if (!strcmp(n, "eglDupNativeFenceFDANDROID")) return (__eglMustCastToProperFunctionPointerType)eglDupNativeFenceFDANDROID;
+    if (!strcmp(n, "eglSwapBuffers")) return (__eglMustCastToProperFunctionPointerType)eglSwapBuffers;
+    if (!strcmp(n, "eglSurfaceAttrib")) return (__eglMustCastToProperFunctionPointerType)eglSurfaceAttrib;
+    if (!strcmp(n, "eglGetNextFrameIdANDROID")) return frameTimes() ? (__eglMustCastToProperFunctionPointerType)nextFrameId : nullptr;
+    if (!strcmp(n, "eglGetFrameTimestampSupportedANDROID")) return frameTimes() ? (__eglMustCastToProperFunctionPointerType)timeSupported : nullptr;
+    if (!strcmp(n, "eglGetFrameTimestampsANDROID")) return frameTimes() ? (__eglMustCastToProperFunctionPointerType)frameTimestamps : nullptr;
     if (!strcmp(n, "eglQueryString")) return (__eglMustCastToProperFunctionPointerType)eglQueryString;
     if (!strcmp(n, "glEGLImageTargetTexture2DOES")) return (__eglMustCastToProperFunctionPointerType)hookTarget;
     if (!strcmp(n, "eglGetNativeClientBufferANDROID"))

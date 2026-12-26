@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 
@@ -31,6 +32,7 @@ void fakeAhbSize(AHardwareBuffer* b, int* w, int* h);
 void fakeAhbRef(AHardwareBuffer* b, bool get);
 bool fakeFenceWait(int fd);
 void fakeAhbHold(AHardwareBuffer* b, int us);
+void fakeFenceAt(int fd, int64_t ns);
 extern "C" int fake_ahb_early();
 
 struct Rect { int32_t l, t, r, b; };
@@ -43,7 +45,10 @@ struct ASurfaceControl {
     AHardwareBuffer* buffer = nullptr;
     std::vector<uint32_t> pixels;  // 生效那一刻的内容
 };
-struct ASurfaceTransactionStats { std::map<ASurfaceControl*, int> release; };
+struct ASurfaceTransactionStats {
+    std::map<ASurfaceControl*, int> release;
+    int64_t beat = 0;  // 这一拍的时刻
+};
 typedef void (*Callback)(void*, ASurfaceTransactionStats*);
 struct ASurfaceTransaction {
     std::vector<std::function<void(ASurfaceTransactionStats&)>> ops;
@@ -86,8 +91,10 @@ static void screen() {
             now.swap(gQueue);
             gBusy = !now.empty();
         }
+        const int64_t beat = std::chrono::steady_clock::now().time_since_epoch().count();
         for (auto& t : now) {
             ASurfaceTransactionStats stats;
+            stats.beat = beat;
             {
                 std::lock_guard<std::mutex> l(gLock);
                 std::map<ASurfaceControl*, std::pair<AHardwareBuffer*, std::vector<uint32_t>>> before;
@@ -185,6 +192,14 @@ EXPORT void ASurfaceTransaction_setOnComplete(ASurfaceTransaction* t, void* cont
 EXPORT int ASurfaceTransactionStats_getPreviousReleaseFenceFd(ASurfaceTransactionStats* s, ASurfaceControl* c) {
     auto it = s->release.find(c);
     return it == s->release.end() ? -1 : std::exchange(it->second, -1);
+}
+EXPORT int64_t ASurfaceTransactionStats_getLatchTime(ASurfaceTransactionStats* s) { return s->beat; }
+// 同一拍里的几次事务一起上屏（用户只看到最后一次），回调的时候还没上
+EXPORT int ASurfaceTransactionStats_getPresentFenceFd(ASurfaceTransactionStats* s) {
+    if (failing("present")) return -1;
+    const int fd = eventfd(0, EFD_CLOEXEC);
+    fakeFenceAt(fd, s->beat + 7000000);
+    return fd;
 }
 
 // ---- 测试程序用 ----

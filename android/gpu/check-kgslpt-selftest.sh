@@ -216,7 +216,7 @@ grep -q '^G2 k.format FAIL bad_lines=3$' "$OUT/badk.txt" && grep -q '^G2 k.done 
 if command -v javac >/dev/null 2>&1; then
   JD="$OUT/g2out-classes"; rm -rf "$JD"; mkdir -p "$JD"
   JP="$REPO/bench/android"
-  javac -encoding UTF-8 -d "$JD" "$JP/app/src/main/java/com/xycs/vmbench/LogDigest.java" "$JP/app/src/main/java/com/xycs/vmbench/GpuVerdict.java" "$JP/app/src/main/java/com/xycs/vmbench/HostProcs.java" "$JP/tools/G2OutputCheck.java" 2>&1 | grep -v '^Picked up' || true
+  javac -encoding UTF-8 -d "$JD" "$JP/app/src/main/java/com/xycs/vmbench/LogDigest.java" "$JP/app/src/main/java/com/xycs/vmbench/GpuVerdict.java" "$JP/app/src/main/java/com/xycs/vmbench/HostProcs.java" "$JP/app/src/main/java/com/xycs/vmbench/SlideLog.java" "$JP/tools/G2OutputCheck.java" 2>&1 | grep -v '^Picked up' || true
   # 期望：假转发层完整跑 = PASS；ENODEV = SKIP；无设备（ENOENT）= FAIL；/dev/null 样本 = FAIL
   if java -cp "$JD" com.xycs.vmbench.G2OutputCheck PASS "$OUT/fake.txt" SKIP "$OUT/enodev.txt" FAIL "$OUT/nodev.txt" FAIL "$OUT/canned.txt" FAIL "$OUT/badk.txt" 2>&1 | grep -v '^Picked up' | tee "$OUT/g2out.txt" | tail -3 | grep -q 'G2OutputCheck PASSED'; then ok "Java 摘要解析（LogDigest.G2）吃真实输出：结论与程序自己的 done 行一致"; else fail "Java 摘要解析对真实输出不一致"; cat "$OUT/g2out.txt" >&2; fi
 else

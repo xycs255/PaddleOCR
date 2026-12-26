@@ -232,49 +232,38 @@ public class RefreshRateTest {
     assertEquals("手机没有 75", 60, r.want());
   }
 
-  /** 厂商系统：自动最高 60，手动选的照给 */
-  @Test public void autoCanBeCapped() {
-    r.auto(RefreshRate.MAKER_AUTO);
+  /** 自动：手机省电、发热降到 60 就跟着降，恢复了再升回来 */
+  @Test public void autoFollowsThePhoneDownAndUp() {
     phone(120);
-    assertEquals(60, r.want());
-    assertEquals(60, r.target());
-    assertEquals(0, run(60_000));
-    r.setting(120);
     assertEquals(120, r.want());
-    assertEquals(1, run(10));
+    assertEquals(1, run(10_000));
     assertEquals(120, r.guest());
-    r.setting(0);
-    assertEquals(1, run(20_000));
+    phone(60);
+    assertEquals("要的还是最高的，手机一恢复就给", 120, r.want());
+    assertEquals(1, run(10_000));
     assertEquals(60, r.guest());
-    // 已经在高的上面、又不知道手机给多少：也要下来
-    r.boot(RefreshRate.table(P120), 120);
-    assertEquals(60, r.target());
-    r.auto(RefreshRate.MAX);
-    assertEquals(120, r.want());
+    phone(120);
+    assertEquals(1, run(10_000));
+    assertEquals(120, r.guest());
+    assertEquals("自动（跟随手机）", RefreshRate.name(0));
+    assertEquals("90 Hz", RefreshRate.name(90));
   }
 
-  @Test public void wordsForACappedAuto() {
+  @Test public void wordsForAMakersSystem() {
     RefreshRate.View v = new RefreshRate.View();
-    v.auto = v.want = 60;
-    v.choices = v.table = new int[] {60, 90, 120};
-    String say = "厂商系统自动时用 60 Hz，要更高请手动选";
-    assertEquals(say + "。刷新率越高越费电", RefreshRate.text(v));
-    v.guest = 60;
-    v.booted = v.visible = true;
-    v.granted = 60;
-    assertEquals("想要 60 Hz，手机现在给 60 Hz，虚拟机现在 60 Hz。" + say, RefreshRate.text(v));
-    assertTrue(RefreshRate.digest(v), RefreshRate.digest(v).contains("设置 自动（厂商系统按 60），想要 60"));
-    v.setting = 120;
-    assertFalse(RefreshRate.text(v).contains(say));
-    v.setting = 0;
-    v.how = RefreshRate.FIXED;
-    assertFalse(RefreshRate.text(v).contains(say));
-    v.how = RefreshRate.LIVE;
-    v.choices = new int[] {60};
-    assertFalse("没有更高的可选", RefreshRate.text(v).contains(say));
-    assertEquals("自动（厂商系统用 60 Hz）", RefreshRate.name(0, 60));
-    assertEquals("自动（跟随手机）", RefreshRate.name(0, RefreshRate.MAX));
-    assertEquals("90 Hz", RefreshRate.name(90, 60));
+    v.want = v.guest = 60;
+    v.booted = v.visible = v.maker = v.pin = true;
+    assertTrue(RefreshRate.digest(v), RefreshRate.digest(v).endsWith("；厂商系统锁定开，还没看过系统实际的\n"));
+    v.seen = v.paint = 60;
+    assertFalse(v.off());
+    v.seen = 120;
+    v.drifts = 1;
+    assertTrue("屏幕在 120、按 60 画也算不一样", v.off());
+    assertTrue(RefreshRate.digest(v), RefreshRate.digest(v).endsWith("；厂商系统锁定开，系统实际 屏幕 120 画 60（和上面的不一样），自己换过 1 次\n"));
+    assertTrue(RefreshRate.text(v), RefreshRate.text(v).contains("系统自己换到了 120 Hz、按 60 帧画"));
+    v.guest = v.seen = 120;
+    assertTrue("只画一半", v.off());
+    assertTrue(RefreshRate.text(v), RefreshRate.text(v).contains("虚拟机现在 120 Hz（系统只按 60 帧画）"));
   }
 
   @Test public void aNewBootStartsAt60() {

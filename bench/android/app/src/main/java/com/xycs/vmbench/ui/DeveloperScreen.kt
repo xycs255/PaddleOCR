@@ -83,6 +83,11 @@ private fun BootSection(changed: () -> Unit) {
         p.edit().putBoolean(VmEngine.LEAN_PREF, on).apply()
         changed()
       })
+    ToggleRow(GuestRefresh.PIN_TITLE, "默认开，还没在手机上验证过。只管导入的一加、OPPO、realme 系统。它们会按触摸、切换应用自己换刷新率，虚拟机和手机就对不上，滑动一顿一顿的。开着时让系统一直用虚拟机设置里选的那一档，自动就是手机现在的刷新率（会改系统设置里的「屏幕刷新率」），被换掉了会改回来。关掉就放回系统原来的设置，只在日志里记下它换成了多少。下次开机生效",
+      p.getBoolean(GuestRefresh.PIN_PREF, true), { on ->
+        p.edit().putBoolean(GuestRefresh.PIN_PREF, on).apply()
+        changed()
+      })
     ToggleRow("fork 实验：spawn 自旋", "只在同址模式有效（安全模式下开了也没用）。spawn 握手两边在睡 futex 之前先自旋（cohost_spawn_spin=2000 微秒）。不改 fork 的行为，只改等待方式；多烧一点电，默认关。和下一项分开量：两个一起开时请求方和 spawner 可能抢同一个大核",
       p.getBoolean("forkTune", false), { on ->
         p.edit().putBoolean("forkTune", on).apply()
@@ -211,6 +216,11 @@ private fun GfxSection(changed: () -> Unit) {
         p.edit().putBoolean(VmGfx.DIRECT_PREF, it).apply()
         changed()
       })
+    ToggleRow("记下每次滑动", "默认开，只记不改画面。滑的时候记下每一帧在哪一段耽误了，诊断摘要里的「滑动」就是它。改了马上生效",
+      p.getBoolean(SlideWatch.PREF, true), {
+        p.edit().putBoolean(SlideWatch.PREF, it).apply()
+        changed()
+      })
     ToggleRow("画面里显示测流畅度", "画面的「工具」里多一个「测流畅度」", p.getBoolean("smoothBtn", false), {
       p.edit().putBoolean("smoothBtn", it).apply()
       changed()
@@ -245,6 +255,8 @@ private fun TestSection() {
       chevron = true, onClick = { AppState.go(Route.Gap) })
     ListRow(KPerf.TITLE, if (e.kperf.busy) "测着…" else if (e.kperf.watching) "正在看虚拟机的线程…" else "不开虚拟机，量几件决定内核下一步怎么改的事（约一分半）", icon = Ic.Gauge,
       chevron = true, onClick = { AppState.go(Route.KPerf) })
+    ListRow(SlideTest.TITLE, "App 自己上下滑 20 秒，看卡在哪一段；改设置前后各测一次就能比", icon = Ic.Gauge, chevron = true,
+      onClick = { AppState.go(Route.SlideTest) })
     ListRow("M0 基准", if (e.perfBusy) "测着…" else "在虚拟机里测并和手机对比：速度、空着时的 CPU、应用冷启动（约一分半）", icon = Ic.Gauge,
       enabled = e.booted() && !e.perfBusy, chevron = true, onClick = { e.perfRun() })
     ListRow("M0 基准（仅手机）", if (e.perfBusy) "测着…" else "不用开虚拟机，先量手机基线（虚拟机要先关机）", icon = Ic.Gauge,

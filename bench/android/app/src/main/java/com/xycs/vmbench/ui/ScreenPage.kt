@@ -114,6 +114,7 @@ fun VmScreenRoute(c: VmConfig) {
       // 离开画面就没有帧了：录屏先停并保存；虚拟机转回竖屏（本来就是竖的什么也不做）
       VmRecorder.stopActive("离开了画面")
       engine.rotation.set(c.id, false, null)
+      engine.slideTest.cancel("离开了画面，这次不算")
       // 先还方向再还系统栏：方向变化和栏的 insets 变化别挤在同一帧
       AppState.host.setLandscape(null)
       ic.systemBarsBehavior = oldBehavior
@@ -166,6 +167,7 @@ fun VmScreenRoute(c: VmConfig) {
       )
       CamWhy(Modifier.align(Alignment.TopCenter).windowInsetsPadding(safe))
       ToolsSheetHost(c, sheet, landscape)
+      SlideTestBar(Modifier.align(Alignment.BottomCenter).windowInsetsPadding(safe))
     }
   }
 }

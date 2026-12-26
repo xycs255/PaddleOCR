@@ -186,7 +186,12 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
     int action = e.getActionMasked();
     // 点一到就送，不等攒到手机的下一个 vsync：虚拟机里还要再等一次它自己的 vsync，两次对不齐，最多白等一帧
     if (action == MotionEvent.ACTION_DOWN && touchNow()) requestUnbufferedDispatch(e);
-    if (action == MotionEvent.ACTION_DOWN) ages = takesAges();
+    if (action == MotionEvent.ACTION_DOWN) {
+      ages = takesAges();
+      VmEngine e1 = VmEngine.get(getContext());
+      e1.slideTest.touched();
+      SlideWatch.down(e1, getDisplay(), false);
+    }
     int index = e.getActionIndex();
     boolean move = false;
     switch (action) {
@@ -249,6 +254,7 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
     }
     if (!move) add(EV_SYN, SYN_REPORT, 0);
     Sender.post(Arrays.copyOf(ev, nev * 3), nev, move);
+    if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) SlideWatch.up(VmEngine.get(getContext()), getDisplay());
     return true;
   }
 

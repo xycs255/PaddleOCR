@@ -145,7 +145,7 @@ class ScreenUiTest {
       RefreshShadow.modes(60f, 90f, 120.00001f)
       val f = VmEngine::class.java.getDeclaredField("refreshVm").apply { isAccessible = true }
       f.set(engine, c.id)
-      engine.refresh.boot(c.id, 0, RefreshRate.MAX, intArrayOf(60, 90, 120), RefreshRate.LIVE, 60)
+      engine.refresh.boot(c.id, 0, intArrayOf(60, 90, 120), RefreshRate.LIVE, 60)
       fun asked() = a.window.attributes.preferredDisplayModeId
       assertEquals(0, asked())
       open(Route.Detail(c.id), Route.Screen(c.id))

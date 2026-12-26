@@ -188,6 +188,7 @@ public final class VmEngine {
   public final KPerfRun kperf = new KPerfRun(this);
   /** 开发者选项的「和真机对比」。有它自己的线程，不占 job：中间要开虚拟机 */
   public final GapBench gap = new GapBench(this);
+  public final SlideTest slideTest = new SlideTest(this);
   public final RomImport romImport;
   // 复制 / 修补等后台活：同时只有一件（runJob）。jobAll > 0 时有进度；jobCancel 由做事的代码在循环里看
   public volatile String job;
@@ -2377,6 +2378,11 @@ public final class VmEngine {
     post(msg);
   }
 
+  /** 只进日志文件，不上界面 */
+  void logOnly(String msg) {
+    writeLog(msg);
+  }
+
   /** 客户机的 vsync 频率（Hz）：开着机就是它现在真正的（换刷新率会变），没开机按「附加内核参数」；没写 androidboot.qemu.vsync= 就是 60 */
   public int guestVsyncHz() {
     return vm != null && refreshVm != null ? refresh.hz() : RunMode.vsyncHz(Arrays.asList(extraArgs().split("\\s+")));
@@ -2406,7 +2412,7 @@ public final class VmEngine {
     float[] rates = PhoneScreen.rates(d);
     refresh.screen(rates, d == null ? 0 : d.getRefreshRate());
     int[] table = RefreshRate.table(rates);
-    int how, hz = RefreshRate.BASE, auto = autoHz(c);
+    int how, hz = RefreshRate.BASE;
     int[] give = table;
     if (fpsFixed(ex)) {
       how = RefreshRate.FIXED;
@@ -2420,7 +2426,7 @@ public final class VmEngine {
       give = table = new int[] {hz};
     } else if (vendorKey().equals(store.prefs().getString(FPS_NOPATCH, null))) {
       how = RefreshRate.REBOOT;
-      hz = RefreshRate.pick(table, c.refresh != 0 ? c.refresh : Math.min(auto, store.prefs().getInt(FPS_NEXT + c.id, RefreshRate.MAX)));
+      hz = RefreshRate.pick(table, c.refresh != 0 ? c.refresh : store.prefs().getInt(FPS_NEXT + c.id, RefreshRate.MAX));
       give = new int[] {hz};
       if (hz != RefreshRate.BASE) cmd.add(VSYNC_ARG + hz);
     } else {
@@ -2439,13 +2445,9 @@ public final class VmEngine {
     refreshW = w;
     refreshH = h;
     refreshVm = c.id;
-    refresh.boot(c.id, c.refresh, auto, table, how, hz);
-  }
-
-  /** 刷新率选「自动」时最高到多少 */
-  private int autoHz(VmConfig c) {
+    refresh.boot(c.id, c.refresh, table, how, hz);
     SystemImport s = store.gsiOf(c);
-    return s != null && s.rom() != null ? RefreshRate.MAKER_AUTO : RefreshRate.MAX;
+    if (s != null && s.rom() != null) refresh.maker(store.prefs().getBoolean(GuestRefresh.PIN_PREF, true));
   }
 
   /** vinit 的一行：hwc3 的补丁打上了没有 */
@@ -2478,12 +2480,10 @@ public final class VmEngine {
     if (c.id.equals(refreshVm) && isRunning(c)) return refresh.view(vm != null);
     RefreshRate r = new RefreshRate();
     r.setting(c.refresh);
-    r.auto(autoHz(c));
     android.view.Display d = PhoneScreen.main(ctx);
     r.phone(PhoneScreen.rates(d), d == null ? 0 : d.getRefreshRate(), false, 0);
     RefreshRate.View v = new RefreshRate.View();
     v.setting = c.refresh;
-    v.auto = r.auto();
     v.want = r.want();
     v.choices = r.choices();
     if (fpsFixed(Arrays.asList(extraArgs().split("\\s+")))) v.how = RefreshRate.FIXED;

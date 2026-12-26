@@ -66,6 +66,8 @@ sealed interface Route {
   data object KPerf : Route
   /** 开发者选项 → 和真机对比 */
   data object Gap : Route
+  /** 开发者选项 → 滑动测试 */
+  data object SlideTest : Route
   data object Help : Route
   /** 设置 → 更多：声音、音量键、语言、电量 */
   data object MoreSettings : Route

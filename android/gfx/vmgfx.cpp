@@ -68,6 +68,7 @@
 #include "modem_at.h"
 #include "tap_probe.h"
 #include "vmgfx.h"
+#include "slidelog.h"
 #include "vsyncpace.h"
 
 namespace gfxstream {
@@ -390,9 +391,24 @@ vmgfx::VsyncPace& pace() {
     }());
     return p;
 }
+// 滑动时逐帧记录（docs/refresh-rate.md §7）。没在滑动时每一帧只多几次加锁
+vmgfx::SlideLog gSlides;
+const gfxstream::host::VmgfxFrames kSlideHooks = {
+    [](const void* what, size_t bytes) {
+        const int64_t now = (int64_t)nowNs();
+        uint32_t h = 2166136261u;
+        if (gSlides.recording(now))
+            for (size_t i = 0; i < bytes; i++) h = (h ^ static_cast<const uint8_t*>(what)[i]) * 16777619u;
+        gSlides.begin(now, h);
+    },
+    [] { return gSlides.handing((int64_t)nowNs()); },
+    [](uint64_t frame, int64_t gpu, int64_t latch, int64_t present) { gSlides.shown(frame, gpu, latch, present); },
+};
 void framePosted() {
+    const int64_t now = (int64_t)nowNs();
+    gSlides.handed(now);
     std::lock_guard<std::mutex> lock(gPaceLock);
-    pace().posted((int64_t)nowNs());
+    pace().posted(now);
 }
 
 // 显示窗口（App 的 SurfaceView）：渲染器可能还没初始化，先记下来，初始化完再接上。
@@ -637,6 +653,9 @@ class OpenglesPipe : public Pipe {
                     noteArrival(i, now);
                     break;
                 }
+            // 滑动的账：应用交了一帧（rcFlushWindowColorBuffer 三种）、要合成了（五种，和渲染那头的 begin 一一对应）
+            if (op == 10016 || op == 10031 || op == 10055) gSlides.flushed((int64_t)now);
+            else if (op == 10018 || op == 10037 || op == 10058 || op == 10060 || op == 10061) gSlides.come((int64_t)now);
             mSkip = size - 8;
         }
     }
@@ -1441,6 +1460,7 @@ void serve(int fd) {
         std::lock_guard<std::mutex> lock(gPaceLock);
         pace().restart();
     }
+    gSlides.reset();
     g->renderer->setVsyncHz(60);  // 虚拟机开机总是从 0 号模式（60 Hz）开始
     std::map<uint32_t, PendingPipe> pipes;
     Vsock vsock(&conn);
@@ -1597,6 +1617,7 @@ bool initRenderer(int width, int height) {
         gTap.posted(nowNs());
         framePosted();
     };
+    gfxstream::host::g_vmgfx_frames = &kSlideHooks;
 #ifdef VMGFX_WINDOW
     const bool useSubWindow = true;  // 画到 App 的 SurfaceView 上
 #else
@@ -1702,11 +1723,17 @@ extern "C" int vmgfx_input(const void* events, int count) {
     std::lock_guard<std::mutex> lock(gConnLock);
     if (!gConn) return -1;  // 虚拟机还没连上
     // 时刻换成「多久以前」要在送出去的前一刻做：前面等锁、排队的时间也算进去
-    const uint32_t now = (uint32_t)(nowNs() / 1000);
+    const int64_t ns = (int64_t)nowNs();
+    const uint32_t now = (uint32_t)(ns / 1000);
+    int64_t at = ns;
     for (int i = 0; i < count; i++) {
-        if (ev[i].type != kInputAge) continue;
+        if (ev[i].type != kInputAge) {
+            gSlides.input(at, ev[i].type, ev[i].code, ev[i].value);
+            continue;
+        }
         const int32_t age = (int32_t)(now - (uint32_t)ev[i].value);
         ev[i].value = age < 0 || age > 100000 ? 0 : age;  // 说不通的当刚发生（内核也这样）
+        at = ns - ev[i].value * 1000ll;
     }
     return gConn->send(0, kInput, ev, (size_t)count * 8) ? 0 : -1;
 }
@@ -1833,10 +1860,10 @@ extern "C" int vmgfx_set_display_modes(int width, int height, const int* fps, in
 }
 
 extern "C" void vmgfx_set_vsync(int hz) {
-    if (hz >= 1 && hz <= 1000 && connected()) g->renderer->setVsyncHz(hz);
+    if (hz >= 1 && hz <= 1000 && connected()) g->renderer->setVsyncHz(hz), gSlides.timer(hz);
 }
 
-extern "C" int vmgfx_caps(void) { return 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128; }
+extern "C" int vmgfx_caps(void) { return 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256; }
 
 extern "C" int vmgfx_set_modem(const char* imei) {
     const bool off = !imei || !*imei, ok = off || ModemAt::imeiOk(imei);
@@ -1844,6 +1871,18 @@ extern "C" int vmgfx_set_modem(const char* imei) {
     gModemImei = off || !ok ? "" : imei;
     return ok ? 0 : -EINVAL;
 }
+
+extern "C" void vmgfx_slide_on(int on, int phone_mhz, int guest_hz) { gSlides.set(on, phone_mhz, guest_hz); }
+
+extern "C" int vmgfx_slides(char* out, int size) {
+    if (size < 1) return 0;
+    std::string s;
+    gSlides.drain((int64_t)nowNs(), &s);
+    if (s.size() >= (size_t)size) s.resize(s.rfind('\n', size - 2) + 1);  // 放不下的整行不要；npos + 1 = 0
+    memcpy(out, s.c_str(), s.size() + 1);
+    return (int)s.size();
+}
+
 
 extern "C" void vmgfx_dev_listen(vmgfx_dev_fn fn) { gDevFn = fn; }
 

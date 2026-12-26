@@ -58,6 +58,10 @@ final class VmGfx {
   private static native int nativeVsync(long deadline, long period);
 
   private static native int nativePaintWindow();
+  /** 老的库没有这两个 */
+  private static native void nativeSlideOn(int on, int phoneMilliHz, int guestHz);
+
+  private static native String nativeSlides();
 
   // 虚拟基带（v161）。同样可能没有
   private static native int nativeSetModem(String imei);
@@ -112,7 +116,7 @@ final class VmGfx {
   }
 
   private static final int CAP_RECORD = 1, CAP_ROTATE = 2, CAP_MODES = 4, CAP_DEVICES = 8, CAP_CAMERA = 16, CAP_MODEM = 32,
-      CAP_VSYNC = 64, CAP_AGES = 128;
+      CAP_VSYNC = 64, CAP_AGES = 128, CAP_SLIDES = 256;
 
   static final String DIRECT_PREF = "directPresent", ONE_GO_PREF = "oneGo";
   /** 直接送手机的合成器（默认关）、合成和送显一次做完（默认开）。渲染器库装进来的时候读一次，之后整个进程都不变 */
@@ -147,6 +151,9 @@ final class VmGfx {
   static volatile File testLog;
   /** 单测看：送进虚拟机的每一批事件；null = 不记 */
   static volatile java.util.List<int[]> testInput;
+  /** 单测：slideOn 收到的，和 {@link #slides()} 要答的 */
+  static final java.util.List<String> testSlideOn = new java.util.concurrent.CopyOnWriteArrayList<>();
+  static volatile String testSlides = "";
 
   static synchronized void setForTest(Integer listen, String features) {
     fake = listen;
@@ -155,6 +162,8 @@ final class VmGfx {
     testVsync = 0;
     testLog = null;
     testInput = null;
+    testSlideOn.clear();
+    testSlides = "";
   }
 
   private VmGfx() {}
@@ -329,7 +338,7 @@ final class VmGfx {
   }
 
   private static int caps() {
-    if (fake != null) return CAP_MODES | CAP_DEVICES | CAP_CAMERA | CAP_MODEM | CAP_VSYNC | CAP_AGES;
+    if (fake != null) return CAP_MODES | CAP_DEVICES | CAP_CAMERA | CAP_MODEM | CAP_VSYNC | CAP_AGES | CAP_SLIDES;
     if (!loaded) return 0;
     try {
       return capsNative();
@@ -356,6 +365,36 @@ final class VmGfx {
   /** 渲染器认得触摸的时刻（{@link VmScreen} 的 EV_AGE） */
   static boolean canAges() {
     return (caps() & CAP_AGES) != 0;
+  }
+
+  /** 渲染器会逐帧记滑动（{@link SlideWatch}） */
+  static boolean canSlides() {
+    return (caps() & CAP_SLIDES) != 0;
+  }
+
+  /** 每次按下以前说一次。on：1 记、0 不记、-1 不改；phoneMilliHz 手机屏幕现在的刷新率（毫赫），guestHz 虚拟机的，0 = 不知道 */
+  static void slideOn(int on, int phoneMilliHz, int guestHz) {
+    if (fake != null) testSlideOn.add(on + " " + phoneMilliHz + " " + guestHz);
+    if (fake != null || !canSlides()) return;
+    try {
+      nativeSlideOn(on, phoneMilliHz, guestHz);
+    } catch (UnsatisfiedLinkError ignored) {
+    }
+  }
+
+  /** 滑完了、还没取过的，一次滑动一行（vmgfx.h 的 vmgfx_slides）。渲染器在这个线程上算账，别在界面线程叫 */
+  static String slides() {
+    if (fake != null) {
+      String s = testSlides;
+      testSlides = "";
+      return s;
+    }
+    if (!canSlides()) return "";
+    try {
+      return nativeSlides();
+    } catch (UnsatisfiedLinkError e) {
+      return "";
+    }
   }
 
   /** 手机的节奏：赶上某次刷新最晚要交帧的时刻、周期，CLOCK_MONOTONIC 纳秒 */

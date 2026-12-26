@@ -31,6 +31,7 @@ public class GuestRefreshTest {
   private volatile IOException broken;
   private volatile long skew;
   private volatile int runs, dieAfter;
+  private volatile boolean inRun;
   private final List<String> notes = Collections.synchronizedList(new ArrayList<>()), vsync = Collections.synchronizedList(new ArrayList<>());
   private final Map<String, Integer> next = new HashMap<>();
 
@@ -55,7 +56,16 @@ public class GuestRefreshTest {
       @Override public String busy() { return busy; }
 
       @Override public GuestShell.Res run(String script, long timeoutMs) throws IOException {
+        inRun = true;
         runs++;
+        try {
+          return sh(script);
+        } finally {
+          inRun = false;
+        }
+      }
+
+      private GuestShell.Res sh(String script) throws IOException {
         if (broken != null) throw broken;
         if (dieAfter > 0 && runs > dieAfter) throw new IOException("断了");
         try {
@@ -86,7 +96,7 @@ public class GuestRefreshTest {
   }
 
   private void boot(int setting) {
-    g.boot("a", setting, RefreshRate.MAX, RefreshRate.table(P120), RefreshRate.LIVE, 60);
+    g.boot("a", setting, RefreshRate.table(P120), RefreshRate.LIVE, 60);
     g.patched(true);
   }
 
@@ -269,7 +279,7 @@ public class GuestRefreshTest {
       k.put("stuck", "120");
       k.put("render", "60.000004");
       k.fake("sleep", "echo 120.00001 >" + k.base.getPath() + "/render");  // 过一会儿才生效
-      g.boot("a", 0, RefreshRate.MAX, RefreshRate.table(P120), how, 120);
+      g.boot("a", 0, RefreshRate.table(P120), how, 120);
       g.booted();
       until(() -> set().equals("120/120"));
       until(() -> runs == 1);
@@ -281,30 +291,6 @@ public class GuestRefreshTest {
       assertTrue(g.beforePowerOff().contains("peak_refresh_rate 60"));
     }
     assertEquals(0, notes.size());
-  }
-
-  /** 厂商系统自动时停在 60：上次留在 /data 里的 120 放回去，手机给 120 也不升；手动选了 120 马上换，改回自动又降下来 */
-  @Test public void aMakersSystemStaysAt60OnAuto() throws Exception {
-    k.put("min", "120");
-    k.put("peak", "120");
-    g.boot("a", 0, RefreshRate.MAKER_AUTO, RefreshRate.table(P120), RefreshRate.LIVE, 60);
-    g.patched(true);
-    g.phone(P120, 120, true);
-    g.booted();
-    until(() -> set().equals("60/60"));
-    assertEquals("也不向手机多要", 60, g.hint());
-    skew += 60_000;
-    g.phone(P120, 120, true);
-    Thread.sleep(100);
-    assertEquals(60, g.hz());
-    assertEquals(1, runs);
-    g.setting(120);
-    until(() -> g.hz() == 120 && set().equals("120/120"));
-    assertEquals(120, g.hint());
-    g.setting(0);
-    skew += 60_000;
-    g.phone(P120, 120, true);
-    until(() -> g.hz() == 60 && set().equals("60/60"));
   }
 
   @Test public void waitsWhileBusyAndForgetsADeadSession() throws Exception {
@@ -323,7 +309,7 @@ public class GuestRefreshTest {
   }
 
   @Test public void unpatchedWaitsForAReboot() throws Exception {
-    g.boot("a", 0, RefreshRate.MAX, RefreshRate.table(P120), RefreshRate.LIVE, 60);
+    g.boot("a", 0, RefreshRate.table(P120), RefreshRate.LIVE, 60);
     g.patched(false);
     g.booted();
     g.phone(P120, 120, true);
@@ -335,7 +321,7 @@ public class GuestRefreshTest {
     assertTrue(RefreshRate.text(g.view(true)).contains("重启虚拟机后生效"));
     assertEquals(SelfCheck.WARN, g.test()[0]);
     // 下一次开机就是 90
-    g.boot("a", 90, RefreshRate.MAX, RefreshRate.table(P120), RefreshRate.REBOOT, 90);
+    g.boot("a", 90, RefreshRate.table(P120), RefreshRate.REBOOT, 90);
     g.booted();
     until(() -> vsync.contains("90"));
     assertEquals(90, g.hint());
@@ -370,7 +356,311 @@ public class GuestRefreshTest {
     assertEquals("120", vsync.get(vsync.size() - 1));
     dieAfter = 0;
     assertFalse(((String) r[1]).isEmpty());
-    g.boot("a", 0, RefreshRate.MAX, new int[] {60}, RefreshRate.LIVE, 60);
+    g.boot("a", 0, new int[] {60}, RefreshRate.LIVE, 60);
     assertEquals(SelfCheck.SKIP, g.test()[0]);
+  }
+
+  // ---- 厂商系统（一加安卓 16）：自己另有一套换刷新率的 ----
+
+  /**
+   * 假的一加：合成服务听最后一个说话的（min / peak 变了时 DisplayModeDirector 说一次，没变就不说；切换应用时 {@link #boost} 直接说）。
+   * 厂商那个设置一变，它自己把 peak 写成 120、把大于 60 的 min 清掉。没关掉省帧、画面不动（idle）时按 60 画，屏幕的模式不变，--latency 说的是按多少画。
+   */
+  private void maker() throws Exception {
+    String b = k.base.getPath();
+    k.put("sf", "0 120");
+    k.put("dmd", "0 120");
+    k.put("peak", "120");
+    k.fake("settings", "cd " + b + "\n[ \"$2 $3\" = '--user 0' ] || exit 9\nf=$5\n[ $4 = system ] && f=${5%_refresh_rate}\n"
+        + "case $1 in get) cat $f 2>/dev/null || echo null; exit;; delete) rm -f $f; echo \"-$5\" >>" + k.calls + ";;\n"
+        + "put) echo \"$5=$6\" >>" + k.calls + "; old=$(cat $f 2>/dev/null); echo $6 >$f; [ $4 = global ] && exit;; esac\n"
+        + "if [ $5 = oplus_customize_screen_refresh_rate ] && [ \"$old\" != \"$6\" ]; then echo 120.0 >peak; [ $(cat min) -gt 60 ] && echo 0 >min; fi\n"
+        + "n=\"$(cat min) $(cat peak)\"; n=${n%.0}; [ \"$n\" = \"$(cat dmd)\" ] || { echo \"$n\" >dmd; echo \"$n\" >sf; }\nexit 0");
+    k.fake("dumpsys", "cd " + b + "\necho \"$*\" >>asked\nread mn pk <sf; hz=60\n[ -f always ] && read mn pk <always\n"
+        + "while read id r; do [ $r -ge $mn ] && [ $r -le $pk ] && hz=$r; done <modes\n"
+        + "r=$hz; [ -f idle ] && [ \"$(cat settings_shutdown_adfr_oti 2>/dev/null)\" != 1 ] && r=60\n[ -f half ] && r=60\n"
+        + "case \"$1 $2\" in 'SurfaceFlinger --latency') echo $((1000000000 / r));;\n"
+        + "'SurfaceFlinger --displays') echo '    Display 4619827259835644672'; echo \"        renderRate=$r.00 Hz\"; echo \"        activeMode={fps=$r.00 Hz, modePtr={id=$((120 - hz)), vsyncRate=$hz.00 Hz, peakRefreshRate=$hz.00 Hz}}\";;\n"
+        + "'display ') echo \"  mActiveRenderFrameRate=$r.000004\"; [ -f late ] && { rm late; echo 120.0 >peak; echo '60 120' >dmd; echo '60 120' >sf; };; esac\nexit 0");
+  }
+
+  private String read(String f) throws Exception {
+    File x = new File(k.base, f);
+    return x.exists() ? new String(Files.readAllBytes(x.toPath()), StandardCharsets.UTF_8).trim() : null;
+  }
+
+  /** 切换应用：厂商那个设置不是 60 时，绕过上面两个设置直接换到 120 */
+  private void boost() throws Exception {
+    if (!"2".equals(read("oplus_customize_screen_refresh_rate"))) k.put("sf", "120 120");
+  }
+
+  private void bootMaker(int setting, boolean pin) throws Exception {
+    g.boot("a", setting, RefreshRate.table(P120), RefreshRate.LIVE, 60);
+    g.maker(pin);
+    g.patched(true);
+    g.phone(P120, 120, true);
+    g.booted();
+    until(() -> runs == 1);
+    until(() -> g.view(true).problem == null && idle());
+  }
+
+  /** 后台那个线程闲下来了：换和看都在它上面 */
+  private boolean idle() throws Exception {
+    int n = runs;
+    Thread.sleep(80);
+    return n == runs && !inRun;
+  }
+
+  /** 过了 ms 以后看一眼 */
+  private void look(long ms) throws Exception {
+    look(ms, 120);
+  }
+
+  private void look(long ms, float phone) throws Exception {
+    int n = runs;
+    skew += ms;
+    g.phone(P120, phone, true);
+    until(() -> runs > n && idle());
+  }
+
+  @Test public void aMakersSystemIsPinned() throws Exception {
+    maker();
+    k.put("idle", "");
+    bootMaker(60, true);
+    assertEquals("60/60", set());
+    assertEquals("2", read("oplus_customize_screen_refresh_rate"));
+    assertEquals("1", read("settings_shutdown_adfr_oti"));
+    assertEquals("原来的记下来", "null,null", read("vmbench_fps_was"));
+    boost();
+    look(6000);
+    assertEquals("60 60", read("sf"));
+    assertEquals(60, g.hz());
+    assertEquals(notes + "", 0, notes.size());
+    assertTrue(RefreshRate.digest(g.view(true)), RefreshRate.digest(g.view(true)).contains("；厂商系统锁定开，系统实际 屏幕 60 画 60\n"));
+    // 三档都换得了；画面不动也不掉到 60
+    int[][] to = {{120, 3}, {90, 1}, {60, 2}};
+    for (int[] t : to) {
+      g.setting(t[0]);
+      until(() -> g.hz() == t[0] && set().equals(t[0] + "/" + t[0]));
+      assertEquals("" + t[1], read("oplus_customize_screen_refresh_rate"));
+      until(this::idle);
+      look(6000);
+      assertFalse(g.view(true).off());
+      assertEquals(t[0], g.view(true).paint);
+    }
+    assertEquals("null,null", read("vmbench_fps_was"));
+    assertEquals(notes + "", 3, notes.size());
+    assertEquals("0 次自己换", 0, g.view(true).drifts);
+  }
+
+  /** 屏幕在 120、只按 60 画：--latency 说 60，不能当成换到了 60 */
+  @Test public void halfPaintedIsNotSuccess() throws Exception {
+    maker();
+    k.put("always", "120 120");
+    k.put("half", "");
+    g.boot("a", 60, RefreshRate.table(P120), RefreshRate.LIVE, 60);
+    g.maker(true);
+    g.patched(true);
+    g.phone(P120, 120, true);
+    g.booted();
+    until(() -> g.view(true).problem != null && idle());
+    assertEquals("照实际的来", 120, g.hz());
+    assertEquals("120", vsync.get(vsync.size() - 1));
+    assertEquals(120, g.hint());
+    new File(k.base, "always").delete();
+    new File(k.base, "half").delete();
+    int n = runs;
+    look(6000);
+    assertEquals("看着的时候不抢", 120, g.hz());
+    assertEquals(n + 1, runs);
+    g.phone(P120, 120, false);  // 离开再回来：重新试
+    skew += 10_000;
+    g.phone(P120, 120, true);
+    until(() -> runs > n + 1 && idle());
+    assertEquals(60, g.hz());
+    assertNull(g.view(true).problem);
+  }
+
+  /** 屏幕是 120、只画 60：节拍没错，说一声、改回一次，不当成换掉了，也不跟着走 */
+  @Test public void paintingHalfAt120IsToldButNotFollowed() throws Exception {
+    maker();
+    k.put("half", "");
+    bootMaker(120, true);
+    assertEquals("屏幕到了就算换成", 120, g.hz());
+    assertEquals("120", vsync.get(vsync.size() - 1));
+    look(6000);
+    assertEquals(notes + "", 2, notes.size());
+    assertTrue(notes + "", notes.get(1).contains("以为是 120 Hz，实际屏幕 120 Hz、按 60 帧画"));
+    assertTrue(notes + "", notes.get(1).endsWith("，改回来（第 1 次）"));
+    int n = runs;
+    look(6000);
+    look(40_000);
+    look(200_000);
+    assertEquals("以后只看不改", n + 3, runs);
+    assertTrue(notes + "", notes.get(2).endsWith("，屏幕没变，不管它"));
+    assertEquals("一直这样只说一次", 3, notes.size());
+    assertEquals(2, g.view(true).drifts);
+    assertEquals(120, g.hz());
+    assertEquals(120, g.hint());
+    assertNull(g.view(true).problem);
+  }
+
+  /** 自动：跟着手机到 120；手机省电、发热降到 60，系统自己的设置和渲染器一起降，恢复了一起升 */
+  @Test public void aMakersSystemFollowsThePhoneOnAuto() throws Exception {
+    maker();
+    bootMaker(0, true);
+    assertEquals("向手机要最高的", 120, g.hint());
+    assertEquals(120, g.hz());
+    int[][] to = {{60, 2}, {120, 3}};
+    for (int[] t : to) {
+      skew += 20_000;
+      g.phone(P120, t[0], true);
+      skew += 20_000;
+      g.phone(P120, t[0], true);
+      until(() -> g.hz() == t[0] && idle());
+      assertEquals(t[0] + "/" + t[0], set());
+      assertEquals(t[0] + " " + t[0], read("sf"));
+      assertEquals("" + t[1], read("oplus_customize_screen_refresh_rate"));
+      assertEquals("" + t[0], vsync.get(vsync.size() - 1));
+      assertEquals(120, g.hint());
+      boost();
+      look(6000, t[0]);
+      assertFalse(g.view(true).off());
+    }
+    assertEquals(0, g.view(true).drifts);
+  }
+
+  /** 改不回来、跟着系统在 120 上，手机却降到了 60：再试一次 */
+  @Test public void followingGivesWayWhenThePhoneDrops() throws Exception {
+    maker();
+    bootMaker(90, true);
+    k.put("always", "120 120");
+    for (int i = 0; i <= GuestRefresh.FIX_MAX && g.view(true).problem == null; i++) look(6000);
+    assertEquals(120, g.hz());
+    assertTrue(g.view(true).problem != null);
+    int n = runs;
+    g.phone(P120, 120, true);
+    Thread.sleep(50);
+    assertEquals("手机没变就不动", n, runs);
+    g.setting(0);  // 换成自动，手机给 120：正好
+    until(() -> g.view(true).problem == null && idle());
+    g.setting(90);
+    until(() -> g.view(true).problem != null && idle());
+    new File(k.base, "always").delete();
+    g.phone(new float[] {60}, 60, true);
+    until(() -> g.hz() == 60 && idle());
+    assertNull(g.view(true).problem);
+    assertEquals("60 60", read("sf"));
+  }
+
+  /** 厂商写 peak 写得晚，盖掉了我们的 */
+  @Test public void aLatePeakIsPutRight() throws Exception {
+    maker();
+    k.put("late", "");
+    bootMaker(60, true);
+    assertEquals("60/60", set());
+    assertEquals("60 60", read("sf"));
+  }
+
+  @Test public void aDriftIsSeenAndPutBack() throws Exception {
+    maker();
+    bootMaker(60, true);
+    k.put("sf", "120 120");  // 不知道谁换的
+    k.put("idle", "");
+    k.put("settings_shutdown_adfr_oti", "0");
+    look(6000);
+    assertEquals(2, notes.size());
+    assertEquals("屏幕刷新率：系统自己换了：以为是 60 Hz，实际屏幕 120 Hz、按 60 帧画（系统里的设置 2/0/60/60），改回来（第 1 次）", notes.get(0));
+    assertEquals("屏幕刷新率：虚拟机换到 60 Hz", notes.get(1));
+    assertEquals("60 60", read("sf"));
+    assertEquals(60, g.hz());
+    assertEquals("60", vsync.get(vsync.size() - 1));
+    assertEquals(1, g.view(true).drifts);
+    look(6000);
+    assertEquals(2, notes.size());
+    assertFalse(g.view(true).off());
+  }
+
+  @Test public void aDriftThatKeepsComingIsFollowed() throws Exception {
+    maker();
+    bootMaker(60, true);
+    for (int i = 0; i < GuestRefresh.FIX_MAX; i++) {
+      k.put("sf", "120 120");
+      look(6000);
+      assertEquals(60, g.hz());
+    }
+    k.put("sf", "120 120");
+    look(6000);
+    assertEquals("不抢了，渲染器和手机都跟着", 120, g.hz());
+    assertEquals("120", vsync.get(vsync.size() - 1));
+    assertEquals(120, g.hint());
+    assertTrue(notes + "", notes.get(notes.size() - 1).endsWith("改回过 3 次还是这样，跟着它走"));
+    assertTrue(RefreshRate.text(g.view(true)), RefreshRate.text(g.view(true)).contains("系统总是自己换"));
+    k.put("sf", "60 60");
+    look(400_000);
+    assertEquals(60, g.hz());
+    assertEquals(60, g.hint());
+    assertEquals("60", vsync.get(vsync.size() - 1));
+    assertNull(g.view(true).problem);
+  }
+
+  @Test public void withoutThePinItIsOnlyReported() throws Exception {
+    maker();
+    bootMaker(60, false);
+    assertEquals("和以前一样只有这两行", "min_refresh_rate=60\npeak_refresh_rate=60\n", k.calls());
+    boost();
+    int n = vsync.size();
+    look(6000);
+    look(40_000);
+    assertEquals(1, notes.size());
+    assertTrue(notes.get(0), notes.get(0).endsWith("（系统里的设置 null/null/60/60）。「厂商系统锁定刷新率」关着，不改它"));
+    assertEquals("min_refresh_rate=60\npeak_refresh_rate=60\n", k.calls());
+    assertEquals(60, g.hz());
+    assertEquals(n, vsync.size());
+    assertTrue(RefreshRate.digest(g.view(true)).contains("；厂商系统锁定关，系统实际 屏幕 120 画 120（和上面的不一样），自己换过 1 次"));
+    assertFalse(g.beforePowerOff().contains("oplus"));
+  }
+
+  @Test public void turningThePinOffPutsTheMakersSettingsBack() throws Exception {
+    maker();
+    k.put("oplus_customize_screen_refresh_rate", "1");
+    bootMaker(60, true);
+    assertEquals("1,null", read("vmbench_fps_was"));
+    runs = 0;
+    bootMaker(60, false);
+    assertEquals("1", read("oplus_customize_screen_refresh_rate"));
+    assertNull(read("settings_shutdown_adfr_oti"));
+    assertNull(read("vmbench_fps_was"));
+    assertEquals("60/60", set());
+  }
+
+  /** 看的时候虚拟机没有这种输出（别的版本）、没回话：当没看见，不乱改 */
+  @Test public void notKnowingIsNotADrift() throws Exception {
+    maker();
+    bootMaker(60, true);
+    k.fake("dumpsys", ":");
+    look(6000);
+    broken = new IOException("等太久没回话");
+    look(40_000);
+    assertEquals(0, notes.size());
+    assertEquals(60, g.hz());
+    assertEquals(0, g.view(true).seen);
+  }
+
+  /** 原版安卓：发的命令一个字不多，换完也不去看 */
+  @Test public void otherSystemsAreNotTouched() throws Exception {
+    for (int hz : new int[] {60, 90, 120}) {
+      String s = GuestRefresh.script(hz);
+      assertFalse(s, s.contains("secure") || s.contains("global") || s.contains("--displays"));
+    }
+    boot(120);
+    g.phone(P120, 120, true);
+    g.booted();
+    until(() -> g.hz() == 120 && idle());
+    skew += 1_000_000;
+    g.phone(P120, 120, true);
+    Thread.sleep(100);
+    assertEquals(1, runs);
+    assertFalse(RefreshRate.digest(g.view(true)).contains("厂商"));
   }
 }

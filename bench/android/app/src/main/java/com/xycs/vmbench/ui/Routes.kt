@@ -46,6 +46,7 @@ fun RouteHost(r: Route) {
     Route.Bench -> BenchScreen()
     Route.KPerf -> KPerfScreen()
     Route.Gap -> GapScreen()
+    Route.SlideTest -> SlideTestScreen()
     Route.Help -> HelpScreen()
     Route.MoreSettings -> MoreSettingsScreen()
     Route.About -> AboutScreen()

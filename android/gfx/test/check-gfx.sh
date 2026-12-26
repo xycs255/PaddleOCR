@@ -64,6 +64,28 @@ broken 's/std::max(mFar, 0) + 1/abs(mFar) + 1/; s/std::min(mFar, 0) - 1/abs(mFar
 broken 's/<= kFar ? 0/<= kFar ? mFar/'                                # 不连着也跳
 broken '/void restart/,/}/s/mPeriod = 0;//'                           # 又连上一台不重来
 echo "  11 种改坏的都看得出来"
+echo "== 滑动时逐帧记录：每一段慢了怪得对不对"
+sl() { g++ -std=c++20 -g -O1 -Wall -Wextra -Werror ${2:+-fsanitize=$2} -DSLIDE_H="\"$1\"" "$HERE/slidelog_test.cpp" -lpthread -o "$T/sl"; }
+for san in address,undefined thread; do sl "$HERE/../slidelog.h" $san; "$T/sl"; done
+sbroken() {
+  sed "$1" "$HERE/../slidelog.h" > "$T/bad.h"
+  ! cmp -s "$T/bad.h" "$HERE/../slidelog.h" || { echo "失败 没改成：$1"; exit 1; }
+  sl "$T/bad.h"
+  ! "$T/sl" > /dev/null 2>&1 || { echo "失败 改坏了没看出来：$1"; exit 1; }
+}
+sbroken 's/<= due - L + slack/<= due + slack/'                              # 差一点赶上的也赖手机
+sbroken 's/? kCompose : kApp/? kApp : kCompose/'                            # 应用和合成怪反了
+sbroken 's/|| f.hash != hash/|| f.hash != hash || true/'                    # 没变的画面也当新的一帧
+sbroken 's/if (b.sameBefore) why = kApp;/if (false) why = kApp;/'           # 应用没画出来，不敢说
+sbroken 's/quiet, to - from) >= still/quiet, to - from) < 0/'               # 手指停着也算卡
+sbroken 's/gap >= 250 \* kMs/gap >= 100 * kMs/'                             # 卡 150 毫秒当成滑完了
+sbroken 's/< kMs) dropAt/< 0) dropAt/'                                      # 被盖掉的一帧当上了屏
+sbroken 's/while (!v.empty() \&\& !v.back().f.state) v.pop_back();/{}/'     # 手机还没说的当成不知道
+sbroken 's/std::max<int64_t>(2 \* kMs, P \* 3 \/ 20)/0/'                    # 没人迟到也硬找一个
+sbroken 's/max_element(over, over + 5)/max_element(over, over + 4)/'        # 不看 GPU
+sbroken 's/mUntil = at + kAfter/mUntil = at/'                               # 松手就不记了
+sbroken 's/if (mSlide \&\& slide().end > at) slide().end = at;/{}/'         # 两次滑动混在一起
+echo "  12 种改坏的都看得出来"
 fi
 [ "${1:-}" = proto ] && exit 0
 
@@ -102,6 +124,8 @@ if command -v Xvfb > /dev/null && ninja -C "$W/build-host" present_gl_test > "$T
   trap 'kill $XPID; rm -rf "$T"' EXIT
   sleep 1
   echo "== 送显：老路"; present old off VMGFX_ONE_GO=0
+  echo "== 送显：手机肯说每一帧什么时候上屏"; present times off FAKE_FRAME_TIMES=1
+  echo "== 送显：滑动时不记"; present quiet off FAKE_FRAME_TIMES=1 SLIDE_OFF=1
   echo "== 送显：合成和送显一次做完"; present onego off
   echo "== 送显：直接送手机的合成器"; present direct on
   echo "== 送显：直接送，再和一次做完分开"; present direct2 fail VMGFX_ONE_GO=0

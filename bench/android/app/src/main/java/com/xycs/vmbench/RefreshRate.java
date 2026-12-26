@@ -13,11 +13,6 @@ import java.util.TreeSet;
 final class RefreshRate {
   /** 虚拟机开机用的，也是最低的一档 */
   static final int BASE = 60, MAX = 240;
-  /**
-   * 厂商系统自动时用的：它一帧要做的事多，现在 120 跑不满，每帧只有 8 毫秒，按 60 做反而匀。手动选了更高的照给。
-   * 以后跑得动了改成 {@link #MAX} 就和别的系统一样。
-   */
-  static final int MAKER_AUTO = 60;
   /** 模式表最多几种（渲染器收 16 种） */
   static final int TABLE_MAX = 12;
   /** 手机稳定在一个值这么久才跟；两次切换至少隔这么久 */
@@ -32,8 +27,6 @@ final class RefreshRate {
 
   /** 0 = 自动，其余是选的那一档 */
   private int setting;
-  /** 自动时最高到多少：厂商系统是 {@link #MAKER_AUTO}，别的不限 */
-  private int auto = MAX;
   /** 设置刚改过：马上切，不等稳定，也不管上次切换隔了多久 */
   private boolean asked;
   private int[] table = {BASE};
@@ -126,11 +119,6 @@ final class RefreshRate {
     setting = s;
   }
 
-  /** 自动时最高到多少（{@link #MAKER_AUTO} 或 {@link #MAX}） */
-  void auto(int hz) {
-    auto = hz;
-  }
-
   /** 新的一次开机：回到 60，表是这次开机给的 */
   void boot(int[] t, int hz) {
     table = t.length == 0 ? new int[] {BASE} : t.clone();
@@ -172,17 +160,16 @@ final class RefreshRate {
     }
   }
 
-  /** 向手机要多少（取整）：自动要最高的（不超过 {@link #auto}），手动要选的那一档（手机这个分辨率没有就用不超过它的） */
+  /** 向手机要多少（取整）：自动要最高的，手动要选的那一档（手机这个分辨率没有就用不超过它的） */
   int want() {
-    return pick(table(floats(phone)), setting == 0 ? auto : setting);
+    return pick(table(floats(phone)), setting == 0 ? MAX : setting);
   }
 
   /** 虚拟机该跑多少 */
   int target() {
     if (setting != 0) return pick(table, want());
     if (max(phone) < BASE) return BASE;
-    int hz = real == 0 ? guest : pick(table, real);
-    return hz > auto ? pick(table, auto) : hz;
+    return real == 0 ? guest : pick(table, real);
   }
 
   /** 现在该切吗：0 = 现在就切到 {@link #target}；大于 0 = 过这么多毫秒再看；-1 = 不用切 */
@@ -214,10 +201,6 @@ final class RefreshRate {
     return setting;
   }
 
-  int auto() {
-    return auto;
-  }
-
   int guest() {
     return guest;
   }
@@ -239,8 +222,6 @@ final class RefreshRate {
   static final class View {
     /** 设置（0 = 自动）、向手机要的、手机实际给的（0 = 不知道）、虚拟机现在的（0 = 没开着） */
     int setting, want, guest;
-    /** 自动时最高到多少 */
-    int auto = MAX;
     float granted;
     /** 开完机了吗；画面在前台吗 */
     boolean booted, visible;
@@ -253,22 +234,23 @@ final class RefreshRate {
     int[] table = {BASE};
     int[] choices = {BASE};
     int switches;
+    /** 厂商系统；要不要锁定（{@link GuestRefresh#PIN_PREF}） */
+    boolean maker, pin;
+    /** 厂商系统：最近一次看到的，屏幕实际多少、按多少帧画（0 = 没看过）；看见它自己换过几次 */
+    int seen, paint, drifts;
+
+    /** 看到的和以为的不一样 */
+    boolean off() {
+      return seen > 0 && guest > 0 && (Math.abs(seen - guest) > 1 || Math.abs(paint - guest) > 1);
+    }
   }
 
-  static String name(int setting, int auto) {
-    return setting != 0 ? setting + " Hz" : auto < MAX ? "自动（厂商系统用 " + auto + " Hz）" : "自动（跟随手机）";
+  static String name(int setting) {
+    return setting == 0 ? "自动（跟随手机）" : setting + " Hz";
   }
 
   /** 设置下面的一两句话 */
   static String text(View v) {
-    // 换得了、手机也有更高的，才说得上「手动选」
-    boolean capped = v.setting == 0 && v.auto < MAX && v.choices.length > 1 && v.problem == null && (v.how == LIVE || v.how == REBOOT);
-    if (!capped) return state(v);
-    String s = "厂商系统自动时用 " + v.auto + " Hz，要更高请手动选";
-    return v.guest == 0 ? s + "。刷新率越高越费电" : state(v) + "。" + s;
-  }
-
-  private static String state(View v) {
     if (v.guest == 0) {
       if (v.how == OLD) return "这个安装包里的图形渲染器太旧，只有 60 Hz";
       if (v.how == GUEST) return "这个系统只有 60 Hz，这里选的不起作用（安卓 14 以上才能换）";
@@ -276,7 +258,7 @@ final class RefreshRate {
       if (v.choices.length < 2) return "手机现在只有 60 Hz";
       return "开机先用 60 Hz，到桌面、看着画面时再切。刷新率越高越费电";
     }
-    String now = "虚拟机现在 " + v.guest + " Hz";
+    String now = "虚拟机现在 " + v.guest + " Hz" + (!v.off() ? "" : Math.abs(v.seen - v.guest) > 1 ? "（系统自己换到了 " + v.seen + " Hz、按 " + v.paint + " 帧画）" : "（系统只按 " + v.paint + " 帧画）");
     if (v.how == FIXED) return now + "，是附加内核参数里写死的，这里选的不起作用";
     if (v.how == OLD) return now + "；这个安装包里的图形渲染器太旧，换不了";
     if (v.how == GUEST) return now + "；这个系统换不了（安卓 14 以上才能换）";
@@ -293,11 +275,17 @@ final class RefreshRate {
 
   /** 诊断摘要里的一行（带标题） */
   static String digest(View v) {
-    StringBuilder b = new StringBuilder("==屏幕刷新率==\n设置 ").append(v.setting != 0 ? v.setting + "" : v.auto < MAX ? "自动（厂商系统按 " + v.auto + "）" : "自动").append("，想要 ").append(v.want)
+    StringBuilder b = new StringBuilder("==屏幕刷新率==\n设置 ").append(v.setting == 0 ? "自动" : v.setting + "").append("，想要 ").append(v.want)
         .append("，手机给 ").append(v.granted > 0 ? String.format(Locale.ROOT, "%.2f", v.granted) : "?").append(v.visible ? "" : "（画面不在前台）")
         .append("，虚拟机 ").append(v.guest == 0 ? "没开着" : v.guest + "").append("；模式表 ").append(join(v.table)).append("，")
         .append(v.how == LIVE ? v.table.length < 2 ? "手机只有一种，没打 hwc3 补丁" : v.patched == null ? "没看到 hwc3 补丁的结果" : "hwc3 补丁已打上" : v.how == REBOOT ? "hwc3 没打补丁（重启才能换）" : v.how == FIXED ? "附加内核参数写死" : v.how == GUEST ? "系统太老，固定 60" : "渲染器太旧")
         .append("，切过 ").append(v.switches).append(" 次");
+    if (v.maker) {
+      b.append("；厂商系统锁定").append(v.pin ? "开" : "关");
+      if (v.seen == 0) b.append("，还没看过系统实际的");
+      else b.append("，系统实际 屏幕 ").append(v.seen).append(" 画 ").append(v.paint).append(v.off() ? "（和上面的不一样）" : "");
+      if (v.drifts > 0) b.append("，自己换过 ").append(v.drifts).append(" 次");
+    }
     if (v.problem != null) b.append("；没换成：").append(v.problem);
     return b.append('\n').toString();
   }
