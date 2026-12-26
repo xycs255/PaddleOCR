@@ -236,6 +236,7 @@ public final class RomSlot {
     if (facts.containsKey("need-vendor-ndk")) b.append("vendor-ndk ").append(RomKnow.VNDK).append('\n');
     for (String p : PROPS) b.append("prop ").append(p).append('\n');
     b.append("file /mnt/vendor/my_company/etc/extension/com.vm.oplus-feature.xml ").append(features()).append('\n');
+    for (String f : BLANK_FILES) b.append("blank ").append(f).append('\n');
     List<String> group = new ArrayList<>(facts.getOrDefault("group", Collections.emptyList())),
         user = new ArrayList<>(facts.getOrDefault("passwd", Collections.emptyList()));
     for (String[] d : GROUPS) {
@@ -269,6 +270,12 @@ public final class RomSlot {
   private static final String[] FEATURES_OFF = {
       "oplus.software.display.color_space_support", "oplus.software.display.truecolor_eyes_protection_2.0_enable", "oplus.software.display.game_color_space_support"};
 
+  /**
+   * 换成空的文件。criticallog 每次读到这份配置都去等高通 vendor 里的一个服务，等两回、每回 5 秒，系统服务的主线程同步等着它；
+   * 读不出来它就直接返回。服务本身不能停，不然每个用它的都要自己等 5 秒。
+   */
+  private static final String[] BLANK_FILES = {"/system_ext/etc/criticallog_config.xml"};
+
   private static String features() {
     StringBuilder b = new StringBuilder("<oplus-config>");
     for (String f : FEATURES_OFF) b.append("<unavailable-oplus-feature name=\"").append(f).append("\"/>");
@@ -287,6 +294,8 @@ public final class RomSlot {
       "media.settings.xml=",
       // 系统应用反复崩时，安卓会先重启、再要求清空数据。我们要看的是第一次为什么崩
       "persist.sys.disable_rescue=true",
+      // 厂商只管「第一次开机」不先编译应用（androidboot.skip_dex2oat），被当成系统升级的那次还是会编译一百来个，主线程等半分多钟
+      "pm.dexopt.boot-after-ota=skip", "pm.dexopt.boot-after-mainline-update=skip",
       // 不进谷歌的开机向导（没有网络走不完）；厂商自己的向导由启动参数跳过
       "ro.setupwizard.mode=DISABLED",
       // 厂商按名单让桌面、SystemUI 走 Vulkan，不看 debug.hwui.renderer；兼容图形没有 Vulkan，一用就崩

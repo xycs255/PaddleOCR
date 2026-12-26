@@ -88,6 +88,18 @@ public class RomWhyTest {
     assertTrue(t, t.contains("first line\n    at a.B.c(B.java:1)\n    Caused by: java.lang.Error: real") && !t.contains("second line"));
   }
 
+  /** 系统服务里有一个没起来，系统会先接着开，过一阵才在别处崩：真正的原因是前面那句 */
+  @Test public void aServiceThatDidNotStart() throws Exception {
+    String t = why(
+        l(1, 832, "W SystemServer: ***********************************************"),
+        l(1, 832, "E SystemServer: BOOT FAILURE making dynamic filter service ready"),
+        l(1, 832, "E SystemServer: java.lang.NullPointerException: Attempt to get length of null array"),
+        l(1, 832, "E SystemServer: \tat com.oplus.uifirst.TpdManager.<init>(TpdManager.java:150)"),
+        l(1, 832, "D SystemServerTiming: StartCrashRecoveryModule"));
+    assertEquals(RomWhy.TITLE + "\n14:56:01 SystemServer：BOOT FAILURE making dynamic filter service ready\n    java.lang.NullPointerException: Attempt to get length of null array\n"
+        + "    at com.oplus.uifirst.TpdManager.<init>(TpdManager.java:150)\n", t);
+  }
+
   /** 一次 JNI 中止打几十行，只算一条，不把别的挤掉；说过原因的只免掉 signal 6 */
   @Test public void oneAbortWithManyLines() throws Exception {
     String[] a = new String[63];

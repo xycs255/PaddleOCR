@@ -1131,7 +1131,8 @@ class MiscPipe : public Pipe {
 
 bool isQemudService(const std::string& s) {
     return s == "sensors" || s == "boot-properties" || s == "hw-control" || s == "gps" ||
-           s == "vmsens" || s == "camera" || s.compare(0, 7, "camera:") == 0;
+           // 指纹驱动连不上就马上再连，占满一个核；连着、什么都不说，它就每 250 毫秒醒一次
+           s == "fingerprintlisten" || s == "vmsens" || s == "camera" || s.compare(0, 7, "camera:") == 0;
 }
 
 std::unique_ptr<Pipe> createPipe(const std::string& name, Sink* out) {

@@ -1,0 +1,104 @@
+Subject: [PATCH] um: a cpufreq directory for systems that want to list it
+
+um_cpu_policy=<kHz> makes /sys/devices/system/cpu/cpufreq/policy0 with related_cpus
+and cpuinfo_max_freq. OnePlus' system takes the CPU clusters from the names in that
+directory; without the directory its Process.getCpuClusters() is null, a constructor in
+system_server throws, and the first app process that starts brings system_server down.
+
+It is not CONFIG_CPU_FREQ: there is no frequency to report or to set. The list of
+frequencies is left out on purpose, see the file. Off by default; the App asks for it
+for vendors' systems only.
+
+diff --git a/arch/um/kernel/Makefile b/arch/um/kernel/Makefile
+index d8463b77c..7f2131c04 100644
+--- a/arch/um/kernel/Makefile
++++ b/arch/um/kernel/Makefile
+@@ -19,7 +19,7 @@ obj-y = config.o exec.o exitcode.o irq.o ksyms.o mem.o \
+ 	signal.o sysrq.o time.o tlb.o trap.o \
+ 	um_arch.o umid.o kmsg_dump.o skas/
+ obj-y += cohost.o cohost_prof.o cohost_svc.o cohost_test.o load_file.o umlstat.o
+-obj-y += hostdev.o crash.o fault_stat.o host_huge.o fault_block.o
++obj-y += hostdev.o crash.o fault_stat.o host_huge.o fault_block.o cpu_policy.o
+ 
+ obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
+ obj-$(CONFIG_GPROF)	+= gprof_syms.o
+diff --git a/arch/um/kernel/cpu_policy.c b/arch/um/kernel/cpu_policy.c
+new file mode 100644
+index 000000000..5c802bb6b
+--- /dev/null
++++ b/arch/um/kernel/cpu_policy.c
+@@ -0,0 +1,74 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * um_cpu_policy=<kHz>: /sys/devices/system/cpu/cpufreq/policy0 with two files, and
++ * nothing behind it.
++ *
++ * Some vendors' systems list that directory to learn which CPUs form a cluster, and take
++ * for granted that it can be opened: OPLUS' Process.getCpuClusters() returns null without
++ * it, and system_server dies of that. There is no frequency here to report or to set, the
++ * host does that; so this is not CONFIG_CPU_FREQ, and what is missing is left out on
++ * purpose. In particular scaling_available_frequencies: with it, Android's
++ * libtimeinstate runs a BPF program at every context switch. One policy, because the
++ * guest's CPUs are threads of the host, which moves them between its clusters.
++ */
++#include <linux/cpu.h>
++#include <linux/cpumask.h>
++#include <linux/device.h>
++#include <linux/init.h>
++#include <linux/kobject.h>
++#include <linux/moduleparam.h>
++#include <linux/sysfs.h>
++
++static unsigned int um_cpu_policy __ro_after_init;
++core_param(um_cpu_policy, um_cpu_policy, uint, 0444);
++
++/* As cpufreq prints it: numbers with one space between them */
++static ssize_t related_cpus_show(struct kobject *kobj, struct kobj_attribute *attr,
++				 char *buf)
++{
++	unsigned int cpu, first = cpumask_first(cpu_possible_mask);
++	int n = 0;
++
++	for_each_possible_cpu(cpu)
++		n += sysfs_emit_at(buf, n, cpu == first ? "%u" : " %u", cpu);
++	return n + sysfs_emit_at(buf, n, "\n");
++}
++
++static ssize_t cpuinfo_max_freq_show(struct kobject *kobj, struct kobj_attribute *attr,
++				     char *buf)
++{
++	return sysfs_emit(buf, "%u\n", um_cpu_policy);
++}
++
++static struct kobj_attribute related_cpus = __ATTR_RO(related_cpus);
++static struct kobj_attribute cpuinfo_max_freq = __ATTR_RO(cpuinfo_max_freq);
++
++static const struct attribute *const policy_attrs[] = {
++	&related_cpus.attr, &cpuinfo_max_freq.attr, NULL
++};
++
++static int __init um_cpu_policy_init(void)
++{
++	struct kobject *dir = NULL, *policy = NULL;
++	struct device *root;
++	int err = -ENOMEM;
++
++	if (!um_cpu_policy)
++		return 0;
++	root = bus_get_dev_root(&cpu_subsys);
++	if (root) {
++		dir = kobject_create_and_add("cpufreq", &root->kobj);
++		put_device(root);
++	}
++	if (dir)
++		policy = kobject_create_and_add("policy0", dir);
++	if (policy)
++		err = sysfs_create_files(policy, policy_attrs);
++	if (err) {
++		pr_warn("um_cpu_policy: cannot make cpufreq/policy0: %d\n", err);
++		kobject_put(policy);
++		kobject_put(dir);
++	}
++	return err;
++}
++device_initcall(um_cpu_policy_init);

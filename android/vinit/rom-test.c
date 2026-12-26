@@ -218,9 +218,10 @@ static int t_exec(const char *path, char *const argv[]) {
         check_added();
         CHECK(same("/my_company/etc/ext/a.b/vm.xml", "<a><b name=\"x.y\"/> </a>") && same("/my_company/one", "1") && same("/mnt/vendor/my_company/etc/ext/two", "2"), "小文件");
         CHECK(!stat("/my_company/etc/ext", &st) && (st.st_mode & 07777) == 0755 && !stat("/my_company/one", &st) && (st.st_mode & 07777) == 0644, "%o", st.st_mode);
+        CHECK(same("/system_ext/etc/vintf/blank.me", "") && strlen(cat("/system_ext/etc/vintf/manifest.xml")) > 50, "换成空的");
         CHECK(at(mounts, ROM_SYSRQ, m) == 1 && strstr(m, "- tmpfs "), "%s", m);
         CHECK(!stat(ROM_SYSRQ, &st) && S_ISREG(st.st_mode) && !st.st_size && !chmod(ROM_SYSRQ, 0220), "要是能改权限的空文件");
-        CHECK(strstr(cat("/system/etc/init/hw/init.rc"), "on shutdown\n    umount " ROM_SYSRQ "\n") && strstr(cat("/system/etc/init/hw/init.rc"), "on init\n"), "关机时要拿掉");
+        CHECK(strstr(cat("/system/etc/init/hw/init.rc"), "on shutdown\n    umount " ROM_SYSRQ "\n\non property:oplus.opex.done=1\n    rm /cache/recovery/opex_update\n") && strstr(cat("/system/etc/init/hw/init.rc"), "on init\n"), "关机时要拿掉");
         CHECK(!at(mounts, "/vndksrc", m) && access("/vndksrc", F_OK), "盘不该在循环里挂");
         const char *x = cat("/system_ext/etc/vintf/manifest.xml");
         const char *v = strstr(x, "    <vendor-ndk>\n        <version>34</version>\n    </vendor-ndk>\n</manifest>\n");
@@ -326,6 +327,7 @@ static int bad_plans(void) {
         { "apex vndksrc /a.apex /system/apex a/b.apex", OUT }, { "apex vndksrc /a.apex /system/apex ", OUT }, { "apex system /a.apex /system/apex b.apex", OUT },
         { "vendor-ndk 34a", OUT }, { "vendor-ndk ", OUT }, { "vendor-ndk 34</version>", OUT }, { "vendor-ndk 34567", OUT },
         { "prop ro.a", OUT }, { "prop =1", OUT }, { "prop ro a=1", OUT }, { "prop  a=1", OUT }, { "prop a/b=1", OUT }, { "group ", OUT }, { "passwd ", OUT },
+        { "blank", WORDS }, { "blank /system_ext/etc/a b", WORDS }, { "blank /system_ext/etc/", OUT }, { "blank /system_ext/etc/../a", OUT }, { "blank /system/etc/a", OUT }, { "blank /system_ext/bin/a", OUT },
         { "file", WORDS }, { "file /mnt/vendor/my_company/a", WORDS }, { "file /mnt/vendor/my_company/a ", WORDS },
         { "file /mnt/vendor/my_company/ x", OUT }, { "file /mnt/vendor/my_company x", OUT }, { "file /mnt/vendor/my_companyx/a x", OUT }, { "file /mnt/vendor/my_a/a x", OUT },
         { "file /mnt/vendor/my_company/../a x", OUT }, { "file /mnt/vendor/my_company/a/.. x", OUT }, { "file /mnt/vendor/my_company//a x", OUT },

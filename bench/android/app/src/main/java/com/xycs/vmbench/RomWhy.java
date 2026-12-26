@@ -109,7 +109,8 @@ final class RomWhy {
     if (level != 'E' && level != 'W') return;
     String t = msg.trim();
     int rank = tag.equals("AndroidRuntime") && t.contains("FATAL EXCEPTION") ? t.contains("SYSTEM PROCESS") ? SYSTEM : APP
-        : tag.equals("System") && t.contains("Failure starting system services") || tag.equals("Zygote") && t.contains("died with") ? SYSTEM : -1;
+        : tag.equals("System") && t.contains("Failure starting system services") || tag.equals("Zygote") && t.contains("died with")
+        || tag.equals("SystemServer") && t.contains("BOOT FAILURE") ? SYSTEM : -1;
     if (rank >= 0) {
       finish(key);
       begin(key, new Item(seq++, rank, at, tag, t.replace("*", "").trim()));

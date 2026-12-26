@@ -9,6 +9,7 @@
 //   vendor-ndk <版本>                      /system_ext 的 VINTF 清单里没有就补
 //   prop <名字>=<值>                       写进 my_company 的 build.prop：init 最后才读它，盖得过别的分区
 //   file /mnt/vendor/my_company/<路径> <内容>  放一个一行的小文件，上面的目录没有就建。包里真有 my_company 时不放（那是只读的盘）
+//   blank <路径>                           把一个文件换成空的，只能是 /system_ext/etc 下面的。没有这个文件就不管
 //   group <一行> / passwd <一行>            接到 /vendor/etc 的同名文件后面
 //   end                                    最后一行，没有就是文件不全
 //
@@ -32,6 +33,7 @@
 #ifndef ROM_SYSRQ
 #define ROM_SYSRQ "/proc/sysrq-trigger"
 #endif
+#define ROM_EMPTY "/debug_ramdisk/rom-empty"
 #define ROM_LINES 256            // 连头尾、空行和注释一起算
 #define ROM_BYTES (64 * 1024)
 #define COMPANY "/mnt/vendor/my_company"
@@ -75,7 +77,7 @@ static int rom_name(const char *s) {
 // 把一行拆开放进 l。返回 NULL 表示没问题，否则是哪里不对
 static const char *rom_parse(char *s, struct rom_line *l) {
     static const struct { const char *verb; int words; } V[] = {   // 0 = 后面整段算一个
-        { "disk", 2 }, { "empty", 1 }, { "bind", 2 }, { "apex", 4 }, { "vendor-ndk", 1 }, { "prop", 0 }, { "file", 0 }, { "group", 0 }, { "passwd", 0 },
+        { "disk", 2 }, { "empty", 1 }, { "bind", 2 }, { "apex", 4 }, { "vendor-ndk", 1 }, { "prop", 0 }, { "file", 0 }, { "blank", 1 }, { "group", 0 }, { "passwd", 0 },
     };
     size_t i = 0;
     int n = 0;
@@ -90,7 +92,7 @@ static const char *rom_parse(char *s, struct rom_line *l) {
     switch (l->verb[0]) {
     case 'd': good = rom_name(w[0]) && rom_my(w[1], "/mnt/vendor/my_"); break;
     case 'e': good = rom_my(w[0], "/mnt/vendor/my_"); break;
-    case 'b': good = rom_my(w[0], "/mnt/vendor/my_") && rom_my(w[1], "/my_"); break;
+    case 'b': good = l->verb[1] == 'l' ? rom_path(w[0]) && !strncmp(w[0], "/system_ext/etc/", 16) : rom_my(w[0], "/mnt/vendor/my_") && rom_my(w[1], "/my_"); break;
     case 'a': good = rom_name(w[0]) && rom_path(w[1]) && (!strcmp(w[2], "/system_ext/apex") || !strcmp(w[2], "/system/apex")) &&
                      w[3][0] != '.' && rom_chars(w[3], ".@+-", 100); break;
     case 'v': good = strspn(w[0], "0123456789") == strlen(w[0]) && w[0][0] && strlen(w[0]) < 5; break;
@@ -383,11 +385,25 @@ static void rom_do_file(const char *path, const char *text) {
     else rom_good("file", path, "");
 }
 
+static void rom_do_blank(const char *path) {
+    int old = rom_file(rom_root, path), c;
+    if (old < 0 && errno == ENOENT) { rom_good("blank", path, "没有，不用换"); return; }
+    if (old < 0) { rom_bad("blank", path, "打不开", errno); return; }
+    close(old);
+    c = rom_write(ROM_EMPTY, -1, "", 0) < 0 ? -1 : rom_open(ROM_EMPTY, O_PATH);
+    if (rom_mount(c, rom_open(path, O_PATH)) < 0) rom_bad("blank", path, "写或绑定不了", errno);
+    else rom_good("blank", path, "");
+    if (c >= 0) close(c);
+}
+
 static void rom_done(void) { say("rom done ok=%d warn=%d fail=%d", rom_ok, rom_warn, rom_fail); }
 
-static void rom_sysrq(void) {
-    static const char RC[] = "on shutdown\n    umount " ROM_SYSRQ "\n";
-    if (cover_file_try(ROM_SYSRQ, "sysrq", "") > 0) append_file("/system/etc/init/hw/init.rc", "init-rom.rc", RC, sizeof RC - 1);
+static void rom_rc(void) {
+    // opex 是 OPLUS 单独更新的小包。上次装过哪些记在 /metadata 里，我们的是内存盘，关机就没了，所以每次开机它都写下「刚更新过」，
+    // 包管理就照系统升级来一遍：清所有应用的代码缓存、重收证书、重新编译。它写完（opex.done）、包管理还没读，在这中间删掉
+    static const char RC[] = "on shutdown\n    umount " ROM_SYSRQ "\n\non property:oplus.opex.done=1\n    rm /cache/recovery/opex_update\n";
+    cover_file_try(ROM_SYSRQ, "sysrq", "");
+    append_file("/system/etc/init/hw/init.rc", "init-rom.rc", RC, sizeof RC - 1);
 }
 
 // /mnt/vendor 和 /debug_ramdisk 都挂好以后、setup_root() 之前调
@@ -404,13 +420,14 @@ static void rom_run(char *const names[], int nnames) {
         else if (rom_is(i, "bind")) rom_do_bind(l->w[0], l->w[1]);
         else if (rom_is(i, "apex")) rom_do_apex(l, names, nnames);
         else if (rom_is(i, "vendor-ndk")) rom_do_ndk(l->w[0]);
+        else if (rom_is(i, "blank")) rom_do_blank(l->w[0]);
         else if (rom_is(i, "file")) rom_do_file(l->w[0], l->w[1]);
     }
     // 我们写了 ro.soc.model=vsoc_arm64，厂商的看门狗发现系统服务卡死时就不是只重启它，而是往这里写 b 把整台虚拟机当场重启，
     // 现场和没落盘的数据都没了。盖成普通文件，写了没有用，看门狗接着照原版的办法只重启系统服务。
     // 不能绑 /dev/null：init.rc 会改这个路径的属主和权限
     // 关机时拿掉：/data 卸不下来时，init 自己要往这里写 e、i 清场再卸一次
-    if (!rom_fail) rom_sysrq();
+    if (!rom_fail) rom_rc();
     if (!rom_fail) return;   // 还有 prop、group、passwd，在 setup_root() 里做完再打总数
     rom_done();
     errno = 0;

@@ -58,6 +58,7 @@ put "$I/product/x" 'x'
 put "$I/ext/apex/com.a.apex" 'A\n'; chmod 640 "$I/ext/apex/com.a.apex"; chown 1000 "$I/ext/apex/com.a.apex"
 put "$I/ext/apex/com.android.vndk.v30.apex" '30\n'
 put "$I/ext/apex/inner/x" 'X\n'
+put "$I/ext/etc/vintf/blank.me" "content\n"
 ln -s com.a.apex "$I/ext/apex/link"
 put "$I/ext/etc/vintf/manifest.xml" '<!-- <vendor-ndk><version>34</version></vendor-ndk> -->\n<manifest version="1.0" type="framework">\n    <vendor-ndk>\n        <version>30</version>\n        <library>libbase.so</library>\n    </vendor-ndk>\n    <hal><version>34</version></hal>\n</manifest>\n'
 put "$I/ext34/apex/com.android.vndk.v34.apex" 'maker 34\n'
@@ -142,6 +143,9 @@ prop ro.two=a b=c
 file /mnt/vendor/my_company/etc/ext/a.b/vm.xml <a><b name="x.y"/> </a>
 file /mnt/vendor/my_company/one 1
 file /mnt/vendor/my_company/etc/ext/two 2
+blank /system_ext/etc/vintf/blank.me
+blank /system_ext/etc/none
+blank /system_ext/etc/vintf
 group vendor_launcher::2988:
 group vendor_saures::2989:
 passwd vendor_launcher::2988:2988::/:/bin/sh
@@ -149,7 +153,7 @@ end
 P
 expect full 0 "$MAIN my_product=my_product my_stock=my_stock vndksrc=vndksrc userdata=junk init_boot=junk"
 rom_log full <<'L'
-rom plan lines=20
+rom plan lines=23
 rom ok disk /mnt/vendor/my_product erofs
 rom ok disk /mnt/vendor/my_stock ext4
 rom ok empty /mnt/vendor/my_company
@@ -165,10 +169,13 @@ rom ok vendor-ndk /system_ext/etc/vintf/manifest.xml 加了 34
 rom ok file /mnt/vendor/my_company/etc/ext/a.b/vm.xml
 rom ok file /mnt/vendor/my_company/one
 rom ok file /mnt/vendor/my_company/etc/ext/two
+rom ok blank /system_ext/etc/vintf/blank.me
+rom ok blank /system_ext/etc/none 没有，不用换
+rom warn blank /system_ext/etc/vintf 打不开（Invalid argument）
 rom ok prop /mnt/vendor/my_company/build.prop 2 条
 rom ok group /vendor/etc/group 2 行
 rom ok passwd /vendor/etc/passwd 1 行
-rom done ok=16 warn=2 fail=0
+rom done ok=18 warn=3 fail=0
 L
 
 echo "== 包里真的有 my_company"

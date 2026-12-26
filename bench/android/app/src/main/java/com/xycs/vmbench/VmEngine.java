@@ -2526,7 +2526,8 @@ public final class VmEngine {
     final RomSlot rom = gsi == null ? null : gsi.rom();
     // 密度：我们写了 ro.soc.model=vsoc_arm64（RomSlot.PROPS），厂商的画面合成就改看 androidboot.lcd_density，不给会按 280 算。
     // 中间两个是厂商自己留的：第一次开机不先把应用都编译一遍，不进开机向导。最后一个：模拟器的 vendor 开机时把 Java 堆压到 192 MB，厂商系统是按 512 MB 做的
-    if (rom != null) cmd.addAll(Arrays.asList("androidboot.lcd_density=" + VmStore.autoDpiForWidth(c, guestW), "androidboot.skip_dex2oat=1", "androidboot.oplus_skipguide=true", "androidboot.dalvik.vm.heapsize=512m"));
+    if (rom != null) cmd.addAll(Arrays.asList("androidboot.lcd_density=" + VmStore.autoDpiForWidth(c, guestW), "androidboot.skip_dex2oat=1", "androidboot.oplus_skipguide=true", "androidboot.dalvik.vm.heapsize=512m",
+        "um_cpu_policy=4320000"));  // 补丁 0143：一加的系统服务要列 cpufreq 目录，没有就崩。这个数只用来显示
     if (gfxSock != null) {
       cmd.add("goldfish_pipe=" + gfxSock);
       cmd.add("androidboot.opengles.version=196608");

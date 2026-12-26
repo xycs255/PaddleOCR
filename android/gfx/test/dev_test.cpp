@@ -178,6 +178,11 @@ int main() {
         CHECK(vmgfx_cam_frame(sens, g.base, 640, 480, 1, nullptr) == -1 && vmgfx_cam_frame(cam, g.base, 641, 480, 1, nullptr) == -1);
         g.vs(21, 4);
         CHECK(take() == "-camera:name=back " && vmgfx_cam_frame(cam, g.base, 640, 480, 1, nullptr) == -1);
+        // 指纹驱动：连着，什么都不说，也不惊动 App。断开的话它马上再连，占满一个核。别的不认识的照旧断开
+        g.open(31, "fingerprintlisten"), g.open(32, "nobody");
+        CHECK(g.read() == "32[断] " && take().empty());
+        g.vs(31, 4);
+        CHECK(take().empty());
         // goldfish pipe 那条路（安卓 11）
         g.msg(7, kOpen);
         g.msg(7, kData, "pipe:qemud:sensors" + std::string(1, '\0'));
