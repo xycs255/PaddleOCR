@@ -209,10 +209,10 @@ final class MemPlan {
   /** 丢缓存的开关（{@link MemFlow#CACHE_PREF}，默认关）：关着就只还空闲的 */
   boolean cache;
   /**
-   * 第一块丢多少；看过 WATCH_MS 没怎么读回来，在后台下一块翻倍，最多 {@link #MOST}。前台一直是这么大：
-   * v161 真机上老办法在前台一次清 561 MB，停了 237 毫秒，只还回 144 MB。
+   * 第一块丢多少；看过 WATCH_MS 没怎么读回来，下一块翻倍，在后台最多 {@link #MOST}，在前台最多 PIECE_FRONT：
+   * v161 真机上老办法在前台一次清 561 MB，停了 237 毫秒，只还回 144 MB。这里内核还会把一块再分成几步，前台平常每半秒最多干 75 毫秒（{@link #duty}）。
    */
-  static final int FIRST = 128;
+  static final int FIRST = 128, PIECE_FRONT = 256;
   static final long WATCH_MS = 10_000;
   private long piece = FIRST, watch;
   private boolean passed;
@@ -256,7 +256,8 @@ final class MemPlan {
     boolean tight = p.low || p.avail < MemGive.Gate.tight(p);
     if (!tight && (p.avail >= MemGive.Gate.tight(p) * 3 / 2 || (p.back ? now - backAt < LEFT_MS : squeezed == 0))) return false;
     if (reading(g, now) || now < hold || now < watch || seen.peekLast()[0] < watch) return false;
-    if (passed) piece = p.back ? Math.min(MOST, piece * 2) : FIRST;
+    if (passed) piece *= 2;
+    piece = Math.min(p.back ? MOST : PIECE_FRONT, piece);  // 刚从后台回来的，也马上变小
     passed = false;
     return true;
   }

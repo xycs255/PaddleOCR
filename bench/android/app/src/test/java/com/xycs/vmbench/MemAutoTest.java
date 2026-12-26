@@ -202,14 +202,16 @@ public class MemAutoTest {
     cmd = l("mem=4608M cohost=all");
     assertFalse("默认关着：命令行一个字不变", RunMode.injectZram(false, 4608, cmd, none));
     assertEquals(2, cmd.size());
-    for (String x : new String[] {"vm.zram=0", "vm.zram", "vm.zram="}) {
+    for (String x : new String[] {"vm.zram=0", "vm.zram", "vm.zram=", "vm.zram=00", "vm.zram=abc", "vm.zram=-5", "vm.zram=2048x", "vm.zram=16385", "vm.zram=99999999999999999999"}) {
       assertFalse(x, RunMode.injectZram(true, 4608, cmd, l(x)));
+      assertEquals(x, x.matches(".*=.*([1-9]|abc).*"), RunMode.zramOdd(l(x)));
       assertEquals(2, cmd.size());
     }
     cmd = l("mem=4608M");
     assertFalse("安全模式不带", RunMode.injectZram(true, 4608, cmd, none));
     assertFalse(RunMode.injectZram(true, 4608, l("cohost=all"), l("cohost=off")));
     // 手写了大小：别的两个自己补上，大小不改（手写的排在后面，由引擎加）
+    assertFalse(RunMode.zramOdd(l("vm.zram=16384")) || RunMode.zramOdd(none));
     assertTrue(RunMode.injectZram(false, 4608, cmd, l("vm.zram=1536 sysctl.vm.swappiness=60")));
     assertEquals("[mem=4608M, zram.num_devices=1]", cmd.toString());
   }

@@ -14,7 +14,7 @@ import java.util.regex.Pattern;
  * 厂商系统：从开机第一秒起，就按手机还剩多少内存让虚拟机一点一点地还（内核补丁「um_mem_flow」）。要不要、要多少由 {@link MemPlan} 定，这里只管跑腿。
  *
  * <p>和 {@link MemGive} 的分别：那个要等安卓开完机、经过虚拟机里的 shell，隔几分钟才来一次；这个写一个文件，虚拟机的内核每半秒看一眼，不经过安卓。
- * 平常它只还空闲的，丢文件缓存还是 MemGive 照 v161 的办法做，两边错开（{@link #hush}）；打开 {@link #CACHE_PREF} 才全归它管（{@link #live}），MemGive 不动。
+ * 平常它只还空闲的，这时 MemGive 只在后台动，照 v161 的办法丢文件缓存，两边错开（{@link #hush}）；打开 {@link #CACHE_PREF} 才全归它管（{@link #live}），MemGive 不动。
  * 关掉、内核不认识、内核不答了、出过错，就和 v161 一样，只有 MemGive。
  */
 class MemFlow {
@@ -98,10 +98,15 @@ class MemFlow {
     this.proc = proc;
   }
 
-  /** 现在全归它管：连丢缓存也开着，而且内核最近答过话。{@link MemGive} 看见是真就不动 */
-  boolean live() {
+  /** 正在随时还空闲的：开着，而且内核最近答过话。{@link MemGive} 在前台就不用动了 */
+  boolean working() {
     Session s = cur;
-    return s != null && s.running && s.heardAt >= 0 && s.lost < MAX_LOST && now() - s.heardAt <= LIVE_MS && prefs.getBoolean(PREF, true) && prefs.getBoolean(CACHE_PREF, false);
+    return s != null && s.running && s.heardAt >= 0 && s.lost < MAX_LOST && now() - s.heardAt <= LIVE_MS && prefs.getBoolean(PREF, true);
+  }
+
+  /** 现在全归它管：连丢缓存也开着。{@link MemGive} 看见是真，在哪里都不动 */
+  boolean live() {
+    return prefs.getBoolean(CACHE_PREF, false) && working();
   }
 
   /** 老办法马上要动手：正做着的停下，这边让开一会儿。内核里两边用同一把锁，撞上了老办法会报「没做成」，几次就整次开机不再试 */

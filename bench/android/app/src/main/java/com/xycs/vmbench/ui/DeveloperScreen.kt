@@ -71,7 +71,7 @@ private fun BootSection(changed: () -> Unit) {
         p.edit().putBoolean(RunMode.SYNC_PREF, on).apply()
         changed()
       })
-    ToggleRow(MemGive.TITLE, "默认开，还没在手机上验证过。切到后台、手机内存不多或者掉得很快时，让虚拟机丢掉一点没人用的文件缓存、把空闲的内存还给手机，少一点整个 App 被系统关掉的机会；手机内存够用时什么也不做。改了马上生效" +
+    ToggleRow(MemGive.TITLE, "默认开，还没在手机上验证过。切到后台、手机内存不多或者掉得很快时，让虚拟机丢掉一点没人用的文件缓存、把空闲的内存还给手机，少一点整个 App 被系统关掉的机会；在前台时只还空闲的，一小步一小步来；手机内存够用时什么也不做。改了马上生效" +
       if (p.getBoolean(MemGive.PREF_OFF, false)) "。上次归还后不到一分钟虚拟机就出错停了，自动关掉了" else "",
       p.getBoolean(MemGive.PREF, true), { on ->
         p.edit().putBoolean(MemGive.PREF, on).remove(MemGive.PREF_OFF).apply()

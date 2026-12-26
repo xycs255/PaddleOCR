@@ -42,7 +42,7 @@ public class MemGiveTest {
   private long avail = 8000, held = -1;
   /** 问了几次系统服务、读了几次文件、看了几次虚拟机占多少 */
   private int asked, peeked, weighed;
-  private boolean hushed;
+  private boolean hushed, freeing, twice;
   /** 可用的内存跟着时间变；null = 就是 avail */
   private java.util.function.LongSupplier curve;
   private boolean back;
@@ -72,6 +72,7 @@ public class MemGiveTest {
         weighed++;
         return held;
       }
+      @Override public boolean freeing() { return freeing; }
       @Override public void hush() { hushed = true; }
       @Override public GuestShell.Res run(String s) throws IOException {
         ran.add(s);
@@ -80,7 +81,7 @@ public class MemGiveTest {
         if (boom != null) throw boom;
         String out = "last cache=256 free=1024 keep=256 dropped=210 given=" + given + " empty=3 holes=900 ms=340 cache_ms=120 end=" + end + " err=0\n"
             + "all runs=1 given=5000\nnow ram=9728 backed=7300 free=1500 backed_free=256 cache=400\n";
-        return new GuestShell.Res(rc, out.getBytes(StandardCharsets.UTF_8), err.getBytes(StandardCharsets.UTF_8));
+        return new GuestShell.Res(rc, (twice ? out + out : out).getBytes(StandardCharsets.UTF_8), err.getBytes(StandardCharsets.UTF_8));
       }
       @Override public void log(String s) { (s.startsWith(LogDigest.LOOK) ? looks : logs).add(s); }
     }, new Handler(Looper.getMainLooper()));
@@ -269,8 +270,9 @@ public class MemGiveTest {
     assertEquals("不知道占多少", NO, g.want(phone(2500, false), -1, 0));
     assertEquals(NO, g.want(phone(2500, false), 7000, 0));
     assertEquals(LIMIT, g.want(phone(2500, false), 9700, 0));
-    assertEquals("cache=256 free=1024 keep=256", MemGive.Gate.ask(LIMIT, phone(2500, false), 9700));
-    assertEquals("cache=256 free=345 keep=256", MemGive.Gate.ask(LIMIT, phone(2500, false), 7200));
+    assertEquals("cache=256 free=1024 keep=256", MemGive.Gate.ask(LIMIT, phone(2500, true), 9700));
+    assertEquals("cache=256 free=345 keep=256", MemGive.Gate.ask(LIMIT, phone(2500, true), 7200));
+    for (int l : new int[] {LIMIT, TIGHT, BACK, SUDDEN, URGENT}) assertEquals("在前台不丢缓存", MemGive.FRONT, MemGive.Gate.ask(l, phone(500, false), 9700));
     // 虚拟机又长回去：越隔越久，一小时最多 5 次
     int n = 0;
     for (long t = 0; t < 60 * MIN; t += 2000) {
@@ -323,7 +325,7 @@ public class MemGiveTest {
     assertTrue("刚开完机不打扰", ran.isEmpty());
     pass(2);
     assertEquals(1, ran.size());
-    assertTrue(ran.get(0), ran.get(0).contains("echo 'cache=256 free=1024 keep=256' >$f"));
+    assertTrue(ran.get(0), ran.get(0).contains("echo 'cache=0 free=64 keep=256' >$f") && !ran.get(0).contains("cache=256"));
     assertEquals(1, logs.size());
     assertEquals("内存归还：手机内存紧张（可用 1500 MB / 共 15234 MB），虚拟机清了 210 MB 文件缓存，还给手机 700 MB，用了 340 毫秒；虚拟机现在占 7300 MB，手机可用 1500 MB", logs.get(0));
     pass(100_000);
@@ -763,6 +765,67 @@ public class MemGiveTest {
     pass(MemGive.SETTLE_MS + 1);
     m.stopped(false);
     assertTrue(prefs.getBoolean(MemGive.PREF, true));
+  }
+
+  /** 新办法正在随时还空闲的：在前台这里不动（以前会一次清几百 MB 缓存），系统说过内存低也记着；切到后台照旧 */
+  @Test public void inFrontTheNewWayDoesIt() {
+    freeing = true;
+    avail = 700;
+    m.booted();
+    pass(MemGive.SETTLE_MS + 1);
+    assertTrue(looks.toString(), looks.get(1).contains("在前台由「" + MemFlow.TITLE + "」还空闲的"));
+    avail = 2000;
+    app.onLowMemory();
+    pass(10 * MIN);
+    assertEquals(ran.toString(), 0, ran.size());
+    assertEquals(logs.toString(), 0, logs.size());
+    leave(true);
+    pass(MemGive.LEAVE_MS + 1);
+    assertEquals(1, ran.size());
+    assertTrue(ran.get(0), ran.get(0).contains("cache=512 free=4096 keep=128"));
+    assertTrue("系统说过的还记着：" + logs, logs.get(0).startsWith(MemGive.LOG + "手机内存很紧张"));
+    // 它不答了：在前台退回这里，还是只还空闲的；几步加起来报一句
+    leave(false);
+    freeing = false;
+    twice = true;
+    avail = 700;
+    pass(10 * MIN);
+    assertTrue(ran.size() > 1);
+    for (String s : ran.subList(1, ran.size())) assertTrue(s, s.contains(MemGive.FRONT));
+    assertTrue(logs.toString(), logs.get(1).contains("还给手机 " + 2 * given + " MB，用了 680 毫秒；虚拟机现在占 7300 MB"));
+    m.stopped(false);
+  }
+
+  /** 在前台的脚本在真的 sh 里跑：做满一步才有下一步，最多八步，出错就停，回答一步一份 */
+  @Test public void smallStepsInFront() throws Exception {
+    java.io.File d = java.nio.file.Files.createTempDirectory("give").toFile(), f = new java.io.File(d, "f"), bin = new java.io.File(d, "bin");
+    assertTrue(bin.mkdir() && f.createNewFile());
+    java.io.File sleep = new java.io.File(bin, "sleep"), cat = new java.io.File(bin, "cat");
+    // 假的内核：cat 数是第几次，把回答写回文件里（grep 看的也是它）
+    java.nio.file.Files.write(cat.toPath(), ("#!/bin/sh\nn=$(($(wc -c <" + d + "/n)+1)); printf x >>" + d + "/n; read a <$1; [ \"$a\" = \"" + MemGive.FRONT + "\" ] || exit 9\n"
+        + "e=enough; g=64; [ $n -lt $(($LAST)) ] || { e=nothing; g=10; }\necho \"last cache=0 free=64 keep=256 dropped=0 given=$g empty=0 holes=1 ms=5 cache_ms=0 end=$e err=0\nnow ram=9 backed=$((900-n)) free=1\" >$1\n"
+        + "while read l; do echo \"$l\"; done <$1\n").getBytes(StandardCharsets.UTF_8));
+    java.nio.file.Files.write(sleep.toPath(), ("#!/bin/sh\necho $1 >>" + d + "/slept\n").getBytes(StandardCharsets.UTF_8));
+    assertTrue(sleep.setExecutable(true) && cat.setExecutable(true));
+    String s = MemGive.script(MemGive.Gate.ask(URGENT, phone(500, false), -1)).replace("/proc/um_give_back", f.getPath());
+    for (int[] c : new int[][] {{99, 8, 512}, {3, 3, 138}, {1, 1, 10}}) {
+      java.nio.file.Files.write(new java.io.File(d, "n").toPath(), new byte[0]);
+      new java.io.File(d, "slept").delete();
+      String o = sh("PATH=" + bin + ":$PATH; LAST=" + c[0] + "; export PATH LAST\n" + s);
+      assertTrue(o, o.startsWith("0 last "));
+      assertEquals(o, c[1], o.split("last ", -1).length - 1);
+      assertEquals(c[2], MemGive.sum(o.substring(2), "given"));
+      assertEquals(5 * c[1], MemGive.sum(o.substring(2), "ms"));
+      assertEquals(c[1] - 1, new java.io.File(d, "slept").exists() ? java.nio.file.Files.readAllLines(new java.io.File(d, "slept").toPath()).size() : 0);
+    }
+    assertEquals(-1, MemGive.sum("now backed=5\n", "given"));
+    // 写不进去（上一次还没做完）：文件里还是上一次的回答，不能当成这一步做满了
+    String busy = sh("echo() { printf 'last given=64 ms=5 end=enough err=0\\n'; return 5; }\n" + s);
+    assertTrue(busy, busy.startsWith("5 last ") && busy.split("last ", -1).length == 2);
+    assertTrue(f.delete());
+    assertEquals(MemGive.NO_KERNEL + " ", sh(s));
+    assertTrue(f.mkdir());
+    assertTrue(sh(s), !sh(s).startsWith("0 ") && !sh(s).startsWith(MemGive.NO_KERNEL + " "));
   }
 
   /** 脚本在真的 sh 里跑一遍：没有那个文件、写得进去、写不进去 */

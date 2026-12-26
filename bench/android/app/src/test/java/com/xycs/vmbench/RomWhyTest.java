@@ -96,12 +96,12 @@ public class RomWhyTest {
     for (int i = 0; i < 4; i++) {
       int pid = 1500 + i;
       a[i * 4] = l(1 + i, pid, "E AndroidRuntime: FATAL EXCEPTION: main");
-      a[i * 4 + 1] = l(1 + i, pid, "E AndroidRuntime: Process: com.same" + (i < 3 ? i : "x") + ", PID: " + pid);
+      a[i * 4 + 1] = l(1 + i, pid, "E AndroidRuntime: Process: com.same" + "abcx".charAt(i) + ", PID: " + pid);
       a[i * 4 + 2] = l(1 + i, pid, "E AndroidRuntime: java.lang.SecurityException: " + (i < 3 ? "mail zhang.san@example.com" : "open content://media/external/file/12 for li.si@example.com"));
       a[i * 4 + 3] = l(1 + i, pid, "E AndroidRuntime: \tat a.B.c(B.java:1)");
     }
     String t = why(a);
-    assertTrue(t, t.contains("好几个应用同一句（com.same0、com.same1、com.same2）：java.lang.SecurityException: mail ") && t.contains("com.samex, PID: 1503"));
+    assertTrue(t, t.contains("好几个应用同一句（com.samea、com.sameb、com.samec）：java.lang.SecurityException: mail ") && t.contains("com.samex, PID: 1503"));
     assertTrue(t, t.contains("SecurityException: open ") && t.contains("    at a.B.c(B.java:1)"));
     assertFalse(t, t.contains("example.com") || t.contains("zhang") || t.contains("li.si") || t.contains("content://media"));
   }

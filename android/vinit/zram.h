@@ -119,7 +119,7 @@ static void zram_start(void) {
     else if (zram_mkswap(ZRAM_DEV, mb) < 0) step = "写文件头";
     else if (ZRAM_SWAPON(ZRAM_DEV) < 0) step = "swapon";
     if (step) {
-        say("压缩内存：%s失败（%s），不用它", step, strerror(errno));
+        say("压缩内存：%s失败（%s），不用它；zram0 还在，厂商的脚本可能自己再建", step, strerror(errno));
         zram_set("reset", "1");   // 留着一个定了大小、没有在用的，厂商的脚本会接着失败
         return;
     }

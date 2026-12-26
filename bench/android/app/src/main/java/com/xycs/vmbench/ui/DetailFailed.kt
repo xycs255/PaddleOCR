@@ -56,7 +56,7 @@ private fun loadFail(c: VmConfig): FailFacts {
   val way = e.recoveryWay(c)
   val gpu = e.gpuFailure(c)?.takeIf { c.gpuPass() && it.time >= c.lastRun }
   val causes = ArrayList<FailedCause>()
-  val mem = store.memMb(c)
+  val mem = store.memGiven(c)  // 失败那次给的：「自动」现在会给多少可能已经变了
   // 这次是 GPU 直通没成：最要紧的一条，放最前面
   if (gpu != null) causes += FailedCause(Ic.Chip, "GPU 直通没成，再开会用兼容图形", gpu.text)
   e.guardNote()?.let { if (it.vm == c.id && it.time >= c.lastRun) causes += FailedCause(Ic.Bolt, "开机方式有变化", it.text) }

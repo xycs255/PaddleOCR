@@ -350,6 +350,11 @@ public final class VmEngine {
       }
 
       @Override
+      public boolean freeing() {
+        return memFlow.working();
+      }
+
+      @Override
       public void hush() {
         memFlow.hush();
       }
@@ -2682,6 +2687,7 @@ public final class VmEngine {
     if (gpu) RunMode.injectKnobs(true, GpuPass.args(vmbufSock().getPath(), c.gpuSkiaVk), cmd, ex);
     if (RunMode.injectZram(rom != null && !noAccel && store.prefs().getBoolean(RunMode.ZRAM_PREF, false), store.memMb(c), cmd, ex))
       note(RunMode.ZRAM_TITLE + "：开着。建成了没有，看内核日志里「vinit: 压缩内存」那行；用了多少，看 cohost: profile mem2 的 swap");
+    else if (RunMode.zramOdd(ex)) note("附加内核参数里的 " + RunMode.ZRAM_ARG + " 要写 1–16384 的整数（MB），或者 0 不用：这次没建");
     RunMode.injectKnobs(rom != null || store.prefs().getBoolean("verboseBoot", false), RunMode.VERBOSE_LOG_ARGS, cmd, ex);
     // 厂商系统开不成不会自动换方式（BootDoctor.trial），怀疑是这几个惹的，就用安全模式开，或者在附加内核参数里写同名的关掉
     if (rom != null && !noAccel) RunMode.injectMaker(cmd, ex);

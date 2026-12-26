@@ -167,19 +167,24 @@ public class MemPlanTest {
     assertEquals(MemPlan.Ask.NO_CACHE, quiet(g).next(h, g, 20_000).floor);
   }
 
-  /** 一小块一小块地丢：丢完看十秒，没怎么读回来下一块才翻倍 */
+  /** 一小块一小块地丢：丢完看十秒，没怎么读回来才丢下一块；在后台下一块翻倍 */
   @Test public void oneSmallPieceAndThenALook() {
-    MemPlan.Host h = host(1500, -1, false);
-    long cache = 4000, all = 0, t = 0;
-    MemPlan p = quiet(guest(cache, 256));
-    for (long want : new long[] {128, 256, 512, 512}) {
-      MemPlan.Guest g = guest(cache, 256);
+    pieces(true, 128, 256, 512, 512);
+    pieces(false, 128, 256, 256, 256);  // 在前台再顺利也不加了：一次清几百 MB，画面会顿一下
+  }
+
+  private static void pieces(boolean back, long... pieces) {
+    MemPlan.Host h = host(1500, -1, back);
+    long cache = 4000, all = 0, t = 0, spare = back ? 128 : 256;
+    MemPlan p = quiet(guest(cache, spare));
+    for (long want : pieces) {
+      MemPlan.Guest g = guest(cache, spare);
       g.allDropped = all;
       MemPlan.Ask a = p.next(h, g, t);
       assertEquals(cache - want, a.floor);
       assertEquals(want, a.give);
-      p.heard(done(want, want, cache -= want, 256, 0, all += want), true, t += 2000);
-      g = done(0, 0, cache, 256, 0, all);
+      p.heard(done(want, want, cache -= want, spare, 0, all += want), true, t += 2000);
+      g = done(0, 0, cache, spare, 0, all);
       assertNull("刚丢过", p.next(h, g, t));
       p.heard(g, false, t += 8000);
       assertNull("还没看够", p.next(h, g, t));
