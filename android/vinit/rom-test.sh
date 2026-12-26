@@ -281,19 +281,21 @@ echo "== 开机广播少叫醒几个（App 的 RomCalm）"
 JAVA="$HERE/../../bench/android/app/src/main/java/com/xycs/vmbench/rom/RomCalm.java"
 CALM="$(sed -n 's/^      "\([a-zA-Z0-9._]*\) \([a-zA-Z0-9._]*\)".*/<component-override package="\1"><component class="\2" enabled="false"\/><\/component-override>/p' "$JAVA" | tr -d '\n')"
 if [ "$(grep -o '<component ' <<<"$CALM" | wc -l)" -ge 5 ]; then ok "[calm] 名单"; else no "[calm] 从 RomCalm.java 里取不到名单"; fi
-calm() {  # 哪一种 计划里 file 那一行
-    printf 'vmrom 1\nempty /mnt/vendor/my_company\nbind /mnt/vendor/my_company /my_company\nprop %s\n%s\nend\n' "$(sed -n 's/.*QUEUES = "\(.*\)";/\1/p' "$JAVA")" "$2" > "$T/plan"
+FEW="$(sed -n '/ FEW = /s/AM + "/\n/gp' "$JAVA" | sed -n 's/^\([a-z_]*=[0-9]*\)".*/prop persist.sys.activity_manager_native_boot.\1/p')"
+if [ "$(wc -l <<<"$FEW")" = 2 ]; then ok "[calm] 两个属性"; else no "[calm] 从 RomCalm.java 里取不到属性"; fi
+calm() {  # 哪一种 计划里 file 那一行。两个开关都打开的样子
+    printf 'vmrom 1\nempty /mnt/vendor/my_company\nbind /mnt/vendor/my_company /my_company\n%s\n%s\nend\n' "$FEW" "$2" > "$T/plan"
     expect "$1" 0 "$MAIN"
 }
 calm calm "file /mnt/vendor/my_company/etc/sysconfig/com.vm.boot.xml <config>$CALM</config>"
 if [ "$(sed -n 's/^CALM //p' "$T/log")" = "<config>$CALM</config>" ]; then ok "[calm] 内容"; else no "[calm] 内容不一样"; fi
 rom_log calm <<'L'
-rom plan lines=4
+rom plan lines=5
 rom ok empty /mnt/vendor/my_company
 rom ok bind /my_company
 rom ok file /mnt/vendor/my_company/etc/sysconfig/com.vm.boot.xml
 rom bg cpus=0-3
-rom ok prop /mnt/vendor/my_company/build.prop 1 条
+rom ok prop /mnt/vendor/my_company/build.prop 2 条
 rom done ok=4 warn=0 fail=0
 L
 

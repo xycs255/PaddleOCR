@@ -28,22 +28,28 @@ public class RomCalmTest {
     return RomSlot.parse("vmrom-facts 1\npart system 4096 " + "0".repeat(64) + "\npart my_product 4096 " + "1".repeat(64) + "\nblank my_company\nid x\nend\n");
   }
 
-  /** 关着：没有这几行，和 v161 一字不差。开着：只多一个属性和一个文件 */
+  /** 关着：没有这几行，和 v161 一字不差。减负开着：只多一个文件，同时收广播的进程数不动；那个另有开关，默认关，两个各管各的 */
   @Test
   public void theSwitchTurnsItAllOff() throws Exception {
     StringBuilder none = new StringBuilder("x");
-    RomCalm.plan(none, false);
+    RomCalm.plan(none, false, false);
     assertEquals("x", none.toString());
     String off = slot().plan(false), on = slot().plan(true);
     assertFalse(off, off.contains("bcast_") || off.contains("com.vm.boot.xml"));
     List<String> mine = new ArrayList<>();
     for (String l : on.split("\n")) if (l.contains("bcast_") || l.contains("com.vm.boot.xml")) mine.add(l);
-    assertEquals(on, 2, mine.size());
-    // 名字错一个字母系统就当没写。前缀是 BroadcastConstants 里盖得过 DeviceConfig 的那个
-    assertEquals("prop persist.sys.activity_manager_native_boot.bcast_max_running_process_queues=2", mine.get(0));
+    assertEquals(on, 1, mine.size());
+    // 名字错一个字母系统就当没写。前缀是 BroadcastConstants 里盖得过 DeviceConfig 的那个。少了的普通名额补给急的，一共还是 4 + 1 个
+    String few = "prop persist.sys.activity_manager_native_boot.bcast_max_running_process_queues=2\n"
+        + "prop persist.sys.activity_manager_native_boot.bcast_extra_running_urgent_process_queues=3\n";
+    assertEquals(off, slot().plan(false, false));
+    assertEquals(on, slot().plan(true, false));
+    assertEquals(off, slot().plan(false, true).replace(few, ""));
+    assertEquals(on, slot().plan(true, true).replace(few, ""));
+    assertTrue(slot().plan(false, true).contains(few) && slot().plan(true, true).contains(few));
     assertTrue(on.endsWith("\nend\n") && on.split("\n").length < 256);
     for (byte b : on.getBytes(StandardCharsets.UTF_8)) assertTrue(b == '\n' || b >= 0x20 && b < 0x7f);
-    assertEquals("", wrong(mine.get(1)));
+    assertEquals("", wrong(mine.get(0)));
   }
 
   /** 这份名单哪里不对；没有是空串 */
@@ -75,8 +81,8 @@ public class RomCalmTest {
   @Test
   public void brokenListsAreCaught() throws Exception {
     StringBuilder b = new StringBuilder();
-    RomCalm.plan(b, true);
-    String good = b.toString().split("\n")[1];
+    RomCalm.plan(b, true, false);
+    String good = b.toString().split("\n")[0];
     assertEquals("", wrong(good));
     for (String[] x : new String[][] {{"sysconfig/", "permissions/", "路径"}, {"enabled=\"false\"", "enabled=\"true\"", "没停"}, {"BootCompletedRecevier", "PowerStatsService", "不是接收者"},
         {"com.mediatek.omacp", "com.google.android.gms", "不能停"}, {"com.android.dynsystem.BootCompletedReceiver", ".BootCompletedReceiver", "不是接收者"}, {"<config>", "<app>", ""}}) {
@@ -139,10 +145,10 @@ public class RomCalmTest {
     put(new File(b, "all"), String.join("\n", EVENTS) + "\n");
     put(new File(b, "part"), String.join("\n", Arrays.copyOf(EVENTS, 9)) + "\n");
     StringBuilder plan = new StringBuilder();
-    RomCalm.plan(plan, true);
+    RomCalm.plan(plan, true, true);
     put(new File(b, "boot.xml"), plan.substring(plan.indexOf("<config>")));
     fake(bin, "date", "echo 1000007");
-    fake(bin, "getprop", "[ \"$1=2\" = " + RomCalm.QUEUES + " ] && echo 2");
+    fake(bin, "getprop", "[ \"$1=2\" = " + RomCalm.FEW[0] + " ] && echo 2");
     fake(bin, "logcat", "echo \"$*\" >>" + b + "/args\nif [ -e " + b + "/again ]; then cat " + b + "/all; else : >" + b + "/again; cat " + b + "/part; fi");
     fake(bin, "sleep", "[ $(wc -l <" + b + "/args) -lt 2 ] || : >" + d + "/stop");
     ProcessBuilder p = new ProcessBuilder("sh", b + "/r.sh", "starts");
@@ -153,6 +159,32 @@ public class RomCalmTest {
     // 时间要用不受时区影响的写法；只要这几个标签，别的一行也不过管道
     assertEquals("-b events,system -v threadtime -v epoch am_proc_start:I am_proc_died:I am_kill:I BroadcastQueue:I *:S", Files.readAllLines(new File(b, "args").toPath()).get(0));
     return new String(Files.readAllBytes(new File(d, "diag-starts.txt").toPath()), StandardCharsets.UTF_8);
+  }
+
+  /** 有交换区时才写「压缩内存」那一节：用量、kswapd0 在哪几个核、厂商按用量关后台应用的线 */
+  @Test
+  public void theDeskReportSaysHowMuchIsCompressed() throws Exception {
+    String sh = new String(Files.readAllBytes(new File("src/main/assets/romlog.sh").toPath()), StandardCharsets.UTF_8);
+    for (int swap = 0; swap < 2; swap++) {
+      File b = dir.newFolder("desk" + swap), bin = new File(b, "bin"), d = new File(b, "d"), ext = new File(b, "my_product/etc/extension");
+      for (File f : new File[] {bin, d, ext, new File(b, "proc/75"), new File(b, "proc/76")}) assertTrue(f.mkdirs());
+      put(new File(b, "proc/75/comm"), "kcompactd0\n");
+      put(new File(b, "proc/76/comm"), "kswapd0\n");
+      put(new File(b, "proc/76/status"), "Name:\tkswapd0\nCpus_allowed:\t0f\nCpus_allowed_list:\t0-3\n");
+      put(new File(b, "proc/swaps"), "Filename Type Size Used Priority\n" + (swap == 1 ? "/dev/block/zram0 partition 2359292 400000 -2\n" : ""));
+      put(new File(ext, "sys_osense_memory_decisionmaker_config.xml"), "<level id=\"1\" triggerUsedSwapPercent=\"75\" x=\"3\"/>\n");
+      put(new File(b, "r.sh"), sh.replace("D=/mnt/vendor/vmlog/romlog\n", "D=" + d + "\n").replace("/proc/", b + "/proc/").replace("/my_product", b + "/my_product").replace("/data/oplus", b + "/no"));
+      fake(bin, "getprop", "");
+      fake(bin, "logcat", "case \"$*\" in *events*) echo '1 I am_kill : [0,9,a,999,o-kill(4010) x]'; echo '1 I am_kill : [0,9,a,999,empty #3,0]';; esac");
+      ProcessBuilder p = new ProcessBuilder("sh", b + "/r.sh", "desk");
+      p.environment().put("PATH", bin + ":" + System.getenv("PATH"));
+      Process r = p.start();
+      assertTrue(r.waitFor(20, java.util.concurrent.TimeUnit.SECONDS));
+      String s = new String(Files.readAllBytes(new File(d, "diag-desk.txt").toPath()), StandardCharsets.UTF_8);
+      assertEquals(s, swap == 1, s.contains("== 压缩内存"));
+      assertTrue(s, s.endsWith("== 完\n"));
+      if (swap == 1) for (String x : new String[] {"/dev/block/zram0 partition 2359292 400000", "kswapd0 Cpus_allowed_list:\t0-3\n", "1 triggerUsedSwapPercent=\"75\n", "厂商关掉的 1 个"}) assertTrue(x + " 不在\n" + s, s.contains(x));
+    }
   }
 
   private static void put(File f, String s) throws Exception {

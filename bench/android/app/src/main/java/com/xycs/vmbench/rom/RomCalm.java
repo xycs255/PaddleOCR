@@ -1,7 +1,7 @@
 package com.xycs.vmbench.rom;
 
 /**
- * 开机广播那一阵少干一点，跟着「厂商系统减负」开关。
+ * 开机广播那一阵少干一点：几个用不上的接收者不叫醒，跟着「厂商系统减负」开关；同时收广播的进程减半，另有开关，默认关。
  *
  * <p>安卓要等用户解锁以后才发 BOOT_COMPLETED，正好是人开始用的时候：v160 的真机日志里它有 202 个接收者，
  * 没在跑的应用一个一个现拉起来，发了 48 秒。拉起本来就是排着队一次一个，能动的只有两样：同时有几个进程在收，和少拉几个没用的。
@@ -10,12 +10,16 @@ package com.xycs.vmbench.rom;
 final class RomCalm {
   private RomCalm() { }
 
+  private static final String AM = "persist.sys.activity_manager_native_boot.";
   /**
-   * 同时最多几个进程在收广播。平常是 4，谷歌给小内存手机的是 2；急的（前台广播、用户点出来的）另有名额，不受它管。
-   * 1 不行：一个卡住的接收者能让后面的等到超时。系统服务一起来就读，之后不变。
-   * 想退回 4：附加内核参数写 vm.prop.persist.sys.activity_manager_native_boot.bcast_max_running_process_queues=4
+   * 同时最多几个进程在收广播，默认不写。平常是 4，谷歌给小内存手机的是 2。系统服务一起来就读，整个开机期间都管用，不只是开机那一阵。
+   *
+   * <p>为什么默认关：急的（前台广播、闹钟、短信、推送）另外只有 1 个名额，不是不受它管。BroadcastQueueImpl.updateRunningListLocked 里，
+   * 在跑的到了上限以后，急的只有在「没有别的急的正在跑」时才进得去。两个慢的把名额占住，再来一条急的，后面的闹钟、短信就得等，
+   * 最坏等到超时。所以把急的名额从 1 加到 3，一共还是 5 个（厂商自己那套写死了 4 + 1，也对得上）；但上面那个条件没变，只是一起来的几条急的能一起进去，
+   * 先来一条、过一会儿再来一条的还是要等。只在对照时打开，看 diag-starts.txt 和闹钟、短信有没有迟。
    */
-  static final String QUEUES = "persist.sys.activity_manager_native_boot.bcast_max_running_process_queues=2";
+  static final String[] FEW = {AM + "bcast_max_running_process_queues=2", AM + "bcast_extra_running_urgent_process_queues=3"};
 
   /**
    * 开机时不叫醒的接收者：「包名 类名」。包和它别的组件都留着，关掉开关就恢复，数据也在。
@@ -31,10 +35,10 @@ final class RomCalm {
       "com.android.dynsystem com.android.dynsystem.BootCompletedReceiver",                    // 只看是不是正开着 DSU；一次要拉起两个进程
       "com.android.devicediagnostics com.android.devicediagnostics.BootCompleteReceiver"};    // 只看是不是在以旧换新的检测模式
 
-  /** 接在 {@link RomSlot#plan} 里。关着就一行也没有，和没有这个类时一字不差 */
-  static void plan(StringBuilder b, boolean lean) {
+  /** 接在 {@link RomSlot#plan} 里。都关着就一行也没有，和没有这个类时一字不差 */
+  static void plan(StringBuilder b, boolean lean, boolean few) {
+    if (few) for (String p : FEW) b.append("prop ").append(p).append('\n');
     if (!lean) return;
-    b.append("prop ").append(QUEUES).append('\n');
     b.append("file /mnt/vendor/my_company/etc/sysconfig/com.vm.boot.xml <config>");
     for (String c : BOOT_OFF) {
       int at = c.indexOf(' ');

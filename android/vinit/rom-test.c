@@ -274,7 +274,7 @@ static int t_exec(const char *path, char *const argv[]) {
         CHECK(!at(mounts, "/vendor/etc/group", m) && !at(mounts, "/vendor/etc/passwd", m), "%s", m);
     } else if (!strcmp(which, "calm")) {   // 内容打出来给 rom-test.sh 对照，一个字不能差
         printf("CALM %s\n", cat("/my_company/etc/sysconfig/com.vm.boot.xml"));
-        CHECK(strstr(cat("/my_company/build.prop"), "persist.sys.activity_manager_native_boot.bcast_max_running_process_queues=2\n"), "属性");
+        CHECK(strstr(cat("/my_company/build.prop"), "persist.sys.activity_manager_native_boot.bcast_max_running_process_queues=2\npersist.sys.activity_manager_native_boot.bcast_extra_running_urgent_process_queues=3\n"), "属性");
     } else if (!strcmp(which, "many")) {
         CHECK(same("/mnt/vendor/my_9/app/s", "stock\n") && same("/mnt/vendor/my_1/build.prop", "p=1\n"), "盘接错了");
         CHECK(is_apex(NEW), "第十四块盘");
