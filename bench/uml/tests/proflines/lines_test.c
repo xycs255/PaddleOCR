@@ -94,6 +94,7 @@ static unsigned long get_num_physpages(void) { return phys; }
 static unsigned long pcpu_nr_pages(void) { return percpu; }
 static bool lru_gen_enabled(void) { return true; }
 #include "prof.inc"
+#include "sum.inc"
 
 /* every counter a number of its own, x the digits; returns the last */
 static long fill(long *cnt, long from, long step)
@@ -155,6 +156,12 @@ static void lines(void)
 			if (strncmp(t.line[i], PROF_HEAD, strlen(PROF_HEAD))) die("not a profile line");
 			if (strchr(t.line[i], '\n') || strstr(t.line[i], " ticks ") || strstr(t.line[i], "died") || strstr(t.line[i], "watchdog")) die("a word that means something else in the app");
 		}
+		/* with "sched" and "pin" of another patch behind them there is room for all three */
+		prof_section(&t, "sched", 1); prof_section(&t, "pin", 1);
+		static const char *const last[] = { "mem2 mb ", "sched", "pin" };
+		for (i = 0; i < 3; i++) if (strncmp(t.line[13 + i], PROF_HEAD, strlen(PROF_HEAD)) || strncmp(t.line[13 + i] + strlen(PROF_HEAD), last[i], strlen(last[i]))) die("no line for %s", last[i]);
+		if (SECTIONS > PROF_LINES) die("%d sections, room for %d", SECTIONS, PROF_LINES);
+		if (HAS_SCHED != HAS_PIN || HAS_SCHED != HAS_SCHED_OR_PIN) die("sched or pin is there, but not in the report");
 		/* nothing is left out, each since the last report */
 		for (i = PROF_FLT; i < PROF_CNTS; i++) if (!has(&t, v[i])) die("counter %d (%ld) is not in it", i, v[i]);
 		if (v[PROF_MMAPS] > 3000000) die("not since the last report");

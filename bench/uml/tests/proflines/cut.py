@@ -8,7 +8,7 @@ MUT = {
  'room_two_slots': ('prof', 'old = cmpxchg(&r->tgid, 0, tgid);', 'old = r->tgid; sched_yield(); r->tgid = old ?: tgid;', 'rooms'),
  'room_off':       ('prof', '	if (!READ_ONCE(cohost_prof_on) || !tgid)\n', '	if (!tgid)\n', 'rooms'),
  'cols':           ('prof', '		if (n < PROF_COLS - t->len) {\n', '		if (1) {\n', 'lines'),
- 'lines':          ('prof', 'PROF_LINES	14', 'PROF_LINES	13', 'lines'),
+ 'lines':          ('prof', 'PROF_LINES	16', 'PROF_LINES	15', 'lines'),
  'delta':          ('prof', 'i < PROF_CNTS; i++)\n		v[i] -=', 'i < UM_PROF_CNTS; i++)\n		v[i] -=', 'lines'),
  'mem2_stacks':    ('prof', 'stacks = kstack + held;', 'stacks = kstack;', 'lines'),
  'mem2_pcp':       ('prof', 'cpu)->count), 0);', 'cpu)->count), 0) * 0;', 'lines'),
@@ -27,6 +27,12 @@ if M:
 def cut(n, a, b): s = F[n]; i = s.index(a); return s[i:s.index(b, i + 1)]
 bare = lambda s: re.sub(r'^#include.*\n', '', s, flags=re.M)
 W = lambda f, *p: open(O + '/' + f, 'w').write('\n'.join(p))
+# how many lines the sections of a report may begin, all together: patches add sections, each with its own idea of PROF_LINES
+fmt = cut('prof', 'static void prof_format(', '\nstatic ')
+top = re.search(r'prof_put_fns\(t, s, b, (\d+)', fmt).group(1)
+n = [re.sub(r'pass \? 1 : 2', '3', x) for x in re.findall(r'\tprof_section\(t, .*?, ([^,]+)\);', F['prof'])]
+W('sum.inc', '#define SECTIONS (%s)' % ' + '.join(top if x == 'lines' else x for x in n), '#define HAS_SCHED %d' % ('prof_put_sched(t, b);' in fmt),
+  '#define HAS_PIN %d' % ('prof_put_pin(t);' in fmt), '#define HAS_SCHED_OR_PIN %d' % ('"sched", 1' in F['prof'] or '"pin", 1' in F['prof']))
 W('hdr.inc', cut('h', 'enum um_prof_counter {', 'struct um_prof_cnt {'), cut('tl', 'struct um_lazy_stats {', 'extern struct um_lazy_stats'),
   cut('tl', 'struct um_sync_stats {', 'extern struct um_sync_stats'), cut('tl', 'struct um_flush_stats {', 'extern struct um_flush_stats'),
   cut('flt', 'enum um_fault_kind {', '/* in thread_struct'))
