@@ -275,6 +275,9 @@ static int t_exec(const char *path, char *const argv[]) {
     } else if (!strcmp(which, "overlay")) {
         CHECK(!strcmp(ls("/product/app"), "M P R Same") && same("/product/app/Same/v", "region\n") && same("/product/app/P/p", "P\n"), "先写的在上面：%s", ls("/product/app"));
         CHECK(at(mounts, "/product/app", m) == 1 && !strncmp(m, "ro", 2) && strstr(m, "- overlay overlay-overlay ro") && strstr(m, "userxattr"), "%s", m);
+        // 厂商的包管理在这一行里找 my_X 字样，找不到就把 /my_X 再扫一遍
+        CHECK(strstr(m, "lowerdir=" NEWROOT "/my_stock/app:" NEWROOT "/my_product/app:" NEWROOT "/product/app") && !strstr(mounts, "/proc/self/fd"), "%s", m);
+        CHECK(!at(mounts, "/vendor/etc", m) && !at(mounts, "/vendor/etc/permissions", m) && at(mounts, "/", m) == 1 && !strstr(m, "- overlay") && !strcmp(ls("/my_company"), "") && same("/vendor/etc/init.rc", "service v /bin/v\n"), "跟着链接叠到别处了");
         CHECK(ro("/product/app") && ro("/product/lib64") && ro("/product/etc/permissions"), "能写");
         CHECK(!strcmp(ls("/product/priv-app"), "p") && !at(mounts, "/product/priv-app", m) && !strcmp(ls("/product/framework"), "p") && !at(mounts, "/product/framework", m), "不用挂的挂了");
         CHECK(!strcmp(ls("/product/lib64"), "m") && at(mounts, "/product/lib64", m) == 1 && strstr(m, "- erofs "), "剩一层：%s %s", ls("/product/lib64"), m);
@@ -377,7 +380,7 @@ static int bad_plans(void) {
         { "overlay /product/app /my_a,upperdir=/my_b", OUT }, { "overlay /product/app /my_a\\:b", OUT }, { "overlay /product/app /proc/self/fd/3:/my_b", OUT },
         { "disable /system/etc/init/a.rc", WORDS }, { "disable /system/etc/init/a.rc a b", WORDS }, { "disable /system/etc/init/a.rc a/b", OUT }, { "disable /system/etc/init/a.rc ", OUT },
         { "disable /system/etc/init/a.xml a", OUT }, { "disable /vendor/etc/init/a.rc a", OUT }, { "disable /system/etc/a.rc a", OUT }, { "disable /system/x/etc/init/a.rc a", OUT },
-        { "disable /system/etc/init/../a.rc a", OUT }, { "disable /etc/init/a.rc a", OUT }, { "diskx my_a /mnt/vendor/my_a", VERB },
+        { "disable /product/etc/init a", OUT }, { "disable /system/etc/init/../a.rc a", OUT }, { "disable /etc/init/a.rc a", OUT }, { "diskx my_a /mnt/vendor/my_a", VERB },
         { "file", WORDS }, { "file /mnt/vendor/my_company/a", WORDS }, { "file /mnt/vendor/my_company/a ", WORDS },
         { "file /mnt/vendor/my_company/ x", OUT }, { "file /mnt/vendor/my_company x", OUT }, { "file /mnt/vendor/my_companyx/a x", OUT }, { "file /mnt/vendor/my_a/a x", OUT },
         { "file /mnt/vendor/my_company/../a x", OUT }, { "file /mnt/vendor/my_company/a/.. x", OUT }, { "file /mnt/vendor/my_company//a x", OUT },

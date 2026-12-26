@@ -7,12 +7,16 @@ import java.util.regex.Pattern;
 /**
  * 包里的挂载表，换成开机时能照着做的样子：my_* 挂在哪、哪些目录要叠到系统、system_ext、product 上。只抄表里写的，不猜。
  *
+ * <p>一加的系统，my_* 叠到 product 的那几处由它自己的 init 叠（libfs_mgr.so 里写死的一张表，{@link #init}），来源是 /mnt/vendor/my_*，
+ * 真机上就是这么进的桌面。挂载表里照样写着的只记下，不另外挂：init 看到 /product/lib64 已经挂了就整组不叠，
+ * 连挂载表里没有的 /product/overlay 也没人叠了。{@link #todo} 挑出剩下的给 vinit。
+ *
  * <p>一行做不到不等于整个包不能导入：芯片那边的、挂到别处的只是不挂，记在 {@link #left} 里，开机日志会说。
  * 只有少了它系统就不完整、又没有办法照做的，才写进 {@link #why}。
  */
 final class RomMounts {
-  /** 和 android/vinit/rom.h 的 ROM_LAYERS、rom_path() 一样 */
-  private static final int LAYERS = 32, LONG = 200;
+  /** 和 android/vinit/rom.h 的 ROM_LAYERS、rom_path()、rom_do_overlay() 里 opt 的大小一样；ROOM 里去掉了前面那几个选项 */
+  private static final int LAYERS = 32, LONG = 200, ROOM = 4000, NEWROOT = 8;
   private static final Pattern PATH = Pattern.compile("(/(?!\\.\\.?(/|$))[A-Za-z0-9_.@+-]+)+");
   private static final String MY = "/my_[A-Za-z0-9_.@+-]+(/.*)?", PART = "/(product|system_ext)(/.*)?|/system/.*|" + MY;
 
@@ -74,6 +78,7 @@ final class RomMounts {
       if (!l.contains(s)) l.add(s);
     }
     if (l.size() > LAYERS) stop(to, "叠了 " + l.size() + " 层，最多 " + LAYERS + " 层");
+    else if (String.join(":", l).length() + l.size() * NEWROOT > ROOM) stop(to, "来源的路径加起来太长");
     else if (l.size() == 1 && l.get(0).equals(to)) return;
     else if (!l.isEmpty()) add(over, to + " " + String.join(":", l));
   }
@@ -93,6 +98,70 @@ final class RomMounts {
 
   private static boolean good(String p) {
     return p.length() <= LONG && PATH.matcher(p).matches();
+  }
+
+  // ---- 系统自己的 init 会叠的 ----
+
+  private static final String PRODUCT_OVERLAY = "/my_product/product_overlay";
+  private static final String[] SUBDIRS = {"/product/etc/permissions", "/product/framework", "/product/media/audio/ui", "/system_ext/media/audio/ringtones", "/system_ext/media/audio/notifications"};
+  private static final Pattern RECORD = Pattern.compile("/mnt/vendor/my_[a-z0-9_]+/([a-z0-9-]+)(:/mnt/vendor/my_[a-z0-9_]+/\\1)*:/product/\\1");
+
+  /**
+   * 从包里的 libfs_mgr.so 看它的 init 会叠哪几处，写成和 {@link #over} 一样的「到哪 来源:来源…」；认不出来是空的。
+   * 对过三个包：一加 13 的 16.0.7 真机日志、16.0.10，还有一加 15 的 16.0.7，都是这同一张表。
+   *
+   * @param off 属性 ro.oplus.disable.overlay.mount 开着，前一组不叠
+   */
+  static List<String> init(byte[] lib, boolean off) {
+    List<String> l = new ArrayList<>();
+    String s = new String(lib, java.nio.charset.StandardCharsets.ISO_8859_1);
+    if (!off && s.contains("fs_mgr_mount_overlayfs_record_all")) {
+      for (int at = 0; (at = s.indexOf("\0/mnt/vendor/my_", at)) >= 0; at++) {
+        int end = s.indexOf(0, at + 1);
+        if (end < 0 || end - at > 2000) continue;
+        String one = s.substring(at + 1, end);
+        if (RECORD.matcher(one).matches()) add(l, one.substring(one.lastIndexOf(':') + 1) + " " + one.replace("/mnt/vendor/", "/"));
+      }
+    }
+    if (s.contains("fs_mgr_product_subdir_overlay_mount_all") && s.contains("\0/mnt/vendor" + PRODUCT_OVERLAY + "/\0"))
+      for (String to : SUBDIRS) l.add(to + " " + PRODUCT_OVERLAY + to.substring(to.indexOf('/', 1)) + ":" + to);
+    return l;
+  }
+
+  /** init 自己会叠的就是这一条，或者比它还多几个来源。只有把原来的也叠进去的才算：替换掉的不一样 */
+  private static boolean byInit(String line, List<String> init) {
+    String[] w = line.split(" ", -1);
+    List<String> want = new ArrayList<>();
+    for (String s : w[1].split(":")) want.add(s.startsWith("/mnt/vendor/") ? s.substring(11) : s);
+    for (String i : init) {
+      String[] h = i.split(" ", -1);
+      if (h.length == 2 && h[0].equals(w[0]) && want.contains(w[0]) && java.util.Arrays.asList(h[1].split(":")).containsAll(want)) return true;
+    }
+    return false;
+  }
+
+  private static boolean has(List<String> l, String to) {
+    for (String s : l) if (s.startsWith(to + " ")) return true;
+    return false;
+  }
+
+  /** 要由 vinit 叠的。over、init 是 ROM 文件里记的，不合规矩的不要；region 是销售地区，没有是空串；不能叠的写进 left */
+  static List<String> todo(List<String> over, List<String> init, String region, List<String> left) {
+    List<String> l = new ArrayList<>();
+    for (String s : over) {
+      if (!fits(s) || byInit(s, init)) continue;
+      if (s.startsWith("/product/lib64 ") && has(init, "/product/lib64")) left.add("/product/lib64（只有它自己的 init 叠的那几层）");  // 挂了它，init 就整组不叠
+      else l.add(s);
+    }
+    // init 不叠那一组的包：挂载表里没有 /product/overlay，那里是改系统设置、颜色、图标的资源包。照 app 那一条补上，地区的在最上面，和 init 叠的一样
+    for (int i = 0; i < l.size(); i++) {
+      String s = l.get(i);
+      if (!s.startsWith("/product/app ") || !s.endsWith(":/product/app") || has(over, "/product/overlay") || has(init, "/product/overlay")) continue;
+      String all = s.substring(13).replaceAll("/app(?=:|$)", "/overlay");
+      if (region.matches("[A-Za-z0-9_-]{1,20}")) all = "/my_product/cust/" + region + "/overlay:" + all;
+      if (fits("/product/overlay " + all)) l.add(++i, "/product/overlay " + all);
+    }
+    return l;
   }
 
   /** 「脚本 服务」能不能写进 disable 那一行 */

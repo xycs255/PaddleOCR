@@ -451,6 +451,9 @@ public final class LogDigest {
     /** 内核没救回来的错误：现场报告、丢掉的进程、它们用着的 GPU；摘要里的「内核错误现场」一节 */
     private final Faults faults = new Faults();
 
+    /** 厂商系统把 my_* 叠到 product 上了没有；「启动信息」里的一行 */
+    private final Stacked stacked = new Stacked();
+
     /** init 卸 /data 的结果、谁占着；摘要里的「关机」一节 */
     private final Shut shut = new Shut();
 
@@ -612,6 +615,7 @@ public final class LogDigest {
 
       if (!echoed && raw.startsWith("G2 ", body)) g2.add(raw.substring(body));
       if (!echoed) slow.add(raw, body, ts, at);
+      if (!echoed) stacked.add(raw, body);
       boolean fault = !echoed && faults.add(raw, body, at);
       boolean dump = !echoed && shut.add(raw, body, at);
 
@@ -833,6 +837,7 @@ public final class LogDigest {
         if (info[i] != null) l.add(info[i]);
         else if (i < INFO_OPTIONAL) miss.append(miss.length() > 0 ? "、" : "").append(INFO_KEYS[i].replace("：", "").replace(":", ""));
       }
+      if (stacked.line() != null) l.add(stacked.line());
       if (miss.length() > 0) l.add("（没出现：" + miss + "）");
       return l;
     }
@@ -1853,6 +1858,50 @@ public final class LogDigest {
   // ---------------------------------------------------------------- 开机慢在哪
 
   static final String SLOW_TITLE = "==开机慢在哪==";
+
+  /**
+   * 一加系统的 init 自己把 my_* 叠到 product 上（libfs_mgr）。没叠上的话，厂商的应用、库、资源包都看不到，得一眼看出来。
+   * 只说最后一次开机的；没有挂载清单的（不是厂商系统）不说。
+   */
+  static final class Stacked {
+    /** 这五处一定有；别的看包里有没有，没有时 init 自己会说 */
+    private static final String[] ALWAYS = {"/product/app", "/product/priv-app", "/product/lib64", "/product/lib", "/product/overlay"};
+    private static final String INIT = "__mount(source=overlay", OURS = "vinit: rom ok overlay ";
+    private static final int MAX = 40;
+    private boolean on;
+    private final java.util.Set<String> init = new java.util.LinkedHashSet<>(), ours = new java.util.LinkedHashSet<>(), bad = new java.util.LinkedHashSet<>();
+
+    void add(String raw, int body) {
+      if (raw.startsWith("vinit: rom plan ", body)) {
+        on = true;
+        init.clear();
+        ours.clear();
+        bad.clear();
+      }
+      if (!on || init.size() + ours.size() + bad.size() >= MAX) return;
+      int at = raw.indexOf(INIT, body), to = raw.indexOf(",target=", at), end = raw.indexOf(',', to + 1), ret = raw.lastIndexOf(")=");
+      if (raw.startsWith(OURS, body)) {
+        String[] w = raw.substring(body + OURS.length()).split(" ");
+        if (w.length > 1 && w[1].matches("\\d+")) ours.add(w[0]);  // 「3 层」；没挂的写的是原因
+      } else if (raw.startsWith("vinit: rom warn overlay ", body)) {
+        bad.add(raw.substring(body + 24).split(" ")[0] + "（vinit）");
+      } else if (at >= 0 && to > 0 && end > 0 && ret > end) {
+        String dir = raw.substring(to + 8, end).replaceAll("/$", "");
+        if (raw.startsWith(")=0", ret)) init.add(dir);
+        else bad.add(dir + "（" + cut(raw.substring(ret + 2), 40) + "）");
+      }
+    }
+
+    String line() {
+      if (!on) return null;
+      List<String> no = new ArrayList<>();
+      for (String s : ALWAYS) if (!init.contains(s) && !ours.contains(s)) no.add(s);
+      return cut("厂商叠加：" + (init.isEmpty() ? "没看到它自己的 init 叠" : "它自己的 init 叠上 " + init.size() + " 处 " + String.join("、", init))
+          + (ours.isEmpty() ? "" : "；vinit 叠上 " + String.join("、", ours)) + (bad.isEmpty() ? "" : "；出错 " + String.join("、", bad))
+          + (no.isEmpty() ? "" : "；没看到叠 " + String.join("、", no) + "，init 起来了还这样的话，那里的厂商应用、库或资源会缺"), 600);
+    }
+  }
+
   /** 进程扫描写进日志时每一行的开头（时间后面），见 {@link #scanLog} */
   static final String SCAN = "宿主扫描：";
   /** {@link PhoneMem} 每分钟写的一行的开头（时间后面）：App 没了以后，看得出是不是内存不够 */

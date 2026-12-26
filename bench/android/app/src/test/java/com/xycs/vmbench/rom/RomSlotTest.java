@@ -136,6 +136,24 @@ public class RomSlotTest {
     NEW_TABLE = b.toString();
   }
 
+  /** 它的 init 会叠哪几处，照 16.0.10 的 libfs_mgr.so 里那几条写的（一加 13 和一加 15 的一样）。前后是别的字符串 */
+  static byte[] libfs(String names) throws Exception {
+    StringBuilder b = new StringBuilder("\177ELF\0" + names.replace(' ', '\0') + "\0/mnt/vendor\0/mnt/vendor/my_product/product_overlay/\0/mnt/vendor/my_company\0");
+    for (String d : "app overlay priv-app lib64 lib".split(" ")) {
+      for (String n : "my_region my_preload my_product my_heytap my_stock my_engineering".split(" ")) if (!d.startsWith("lib") || !n.equals("my_engineering")) b.append("/mnt/vendor/").append(n).append('/').append(d).append(':');
+      b.append("/product/").append(d).append('\0');
+    }
+    // 样子差一点的都不算：没有前面那段的、别的目录的、夹着别的
+    b.append("/my_region/x:/product/x\0/mnt/vendor/my_product/etc/felica:/vendor/etc/felica\0/mnt/vendor/my_a/x:/mnt/vendor/my_b/y:/product/x\0/mnt/vendor/my_a/z:/product/zz\0/mnt/vendor/my_a/w w:/product/w w");
+    return b.toString().getBytes("ISO-8859-1");
+  }
+
+  private static final String RECORD = "_Z33fs_mgr_mount_overlayfs_record_allv", SUBDIR = "_Z39fs_mgr_product_subdir_overlay_mount_allv";
+
+  private void init(String names) throws Exception {
+    t.sys.put("system/lib64/libfs_mgr.so", libfs(names));
+  }
+
   /** 照 PLR110 的样子：直接挂的 my_*、九行叠加、四个 32 位的后台程序、my_preload 和 my_company 包里没有 */
   private void likePlr110() throws Exception {
     for (String n : "my_region my_stock".split(" ")) {
@@ -152,6 +170,7 @@ public class RomSlotTest {
   public void aRomLikePlr110CanBeImported() throws Exception {
     String before = slot().plan(true);
     likePlr110();
+    init(RECORD + " " + SUBDIR);
     RomSlot s = slot();
     assertNull(s.why, s.why);
     assertEquals(RomReport.Result.YELLOW, rep.result);
@@ -160,21 +179,101 @@ public class RomSlotTest {
     assertEquals(s.text(), r.text());
     String p = r.plan(true);
     assertEquals(s.plan(true), p);
-    // 叠加九行，照表里的先后，紧跟在 my_* 挂好以后
-    String nine = "";
-    for (String d : "app priv-app lib64 lib".split(" "))
-      nine += "overlay /product/" + d + " /my_region/" + d + ":/my_preload/" + d + ":/my_product/" + d + ":/my_stock/" + d + ":/product/" + d + "\n";
-    for (String d : "/product/etc/permissions /product/framework /product/media/audio/ui /system_ext/media/audio/ringtones /system_ext/media/audio/notifications".split(" "))
-      nine += "overlay " + d + " /my_product/product_overlay" + d.substring(d.indexOf('/', 1)) + ":" + d + "\n";
-    assertTrue(p, p.contains("bind /mnt/vendor/my_stock /my_stock\n" + nine + "apex vndksrc "));
-    assertEquals(9, p.split("\noverlay ", -1).length - 1);
-    assertFalse(p, p.contains("\ndisable "));
-    // 除了多出来的分区和叠加，和老的那种一个字也不差
-    assertEquals(before, p.replace(nine, "").replaceAll("(?m)^(disk|bind) .*my_(region|stock)\n", ""));
+    // 那九行它自己的 init 会做，清单里一行也没有：我们先挂了 /product/lib64 的话，init 整组不叠，/product/overlay 就没人管了
+    assertFalse(p, p.contains("\noverlay "));
+    // my_* 挂在 init 去找的地方，再绑到根目录
+    for (String n : "my_product my_region my_stock".split(" ")) assertTrue(p, p.contains("\ndisk " + n + " /mnt/vendor/" + n + "\n") && p.contains("\nbind /mnt/vendor/" + n + " /" + n + "\n"));
+    // 除了多出来的分区和要停的 32 位服务，和老的那种一个字也不差
+    String stop = "disable /system_ext/etc/init/wfd.rc sigmahal\ndisable /system_ext/etc/init/wfd.rc wfdservice\n";
+    assertTrue(p, p.contains("bind /mnt/vendor/my_stock /my_stock\n" + stop + "apex vndksrc "));
+    assertEquals(before, p.replace(stop, "").replaceAll("(?m)^(disk|bind) .*my_(region|stock)\n", ""));
+    assertEquals(NINE, s.facts.get("overlay"));
     // 事实照原样记下
     assertEquals(Arrays.asList("my_product /my_product", "my_manifest /my_manifest", "my_bigball /my_bigball", "my_company /my_company", "my_preload /my_preload",
         "my_region /my_region", "my_stock /my_stock"), s.facts.get("mount"));
-    assertTrue(s.note(), s.note().contains("照挂载表叠加 9 处") && !s.note().contains("没有叠加"));
+    assertEquals(10, s.facts.get("init-overlay").size());
+    assertTrue(s.note(), s.note().contains("它自己的 init 会叠 10 处") && !s.note().contains("由 vinit") && !s.note().contains("没有照做"));
+  }
+
+  /** 挂载表里那九行 */
+  private static final List<String> NINE = new ArrayList<>();
+
+  static {
+    for (String d : "app priv-app lib64 lib".split(" ")) NINE.add("/product/" + d + " /my_region/" + d + ":/my_preload/" + d + ":/my_product/" + d + ":/my_stock/" + d + ":/product/" + d);
+    for (String d : "/product/etc/permissions /product/framework /product/media/audio/ui /system_ext/media/audio/ringtones /system_ext/media/audio/notifications".split(" "))
+      NINE.add(d + " /my_product/product_overlay" + d.substring(d.indexOf('/', 1)) + ":" + d);
+  }
+
+  private List<String> planned(RomSlot s) {
+    List<String> l = new ArrayList<>();
+    for (String x : s.plan(true).split("\n")) if (x.startsWith("overlay ")) l.add(x.substring(8));
+    return l;
+  }
+
+  /** 它的 init 不会叠的才由 vinit 叠：照挂载表，再补上表里没有的 /product/overlay */
+  @Test
+  public void vinitOverlaysOnlyWhatInitDoesNot() throws Exception {
+    likePlr110();
+    String over = "/product/overlay /my_product/cust/CN/overlay:/my_region/overlay:/my_preload/overlay:/my_product/overlay:/my_stock/overlay:/product/overlay";
+    t.parts.put("my_manifest", new RomKit.MemFs().put("build.prop", "ro.build.version.oplusrom=V16.0.10\nro.oplus.pipeline.region=CN\n"));
+    List<String> all = new ArrayList<>(NINE);
+    all.add(1, over);
+    RomSlot s = slot();  // 没有那个库
+    assertEquals(all, planned(s));
+    assertTrue(s.plan(true), s.plan(true).contains("bind /mnt/vendor/my_stock /my_stock\noverlay /product/app "));
+    assertTrue(s.note(), s.note().contains("由 vinit 叠 10 处") && !s.note().contains("它自己的 init 会叠"));
+    init("x");  // 有库，没有那两个函数
+    assertEquals(all, planned(slot()));
+    init(SUBDIR);
+    assertEquals(all.subList(0, 5), planned(slot()));
+    init(RECORD);
+    assertEquals(NINE.subList(4, 9), planned(slot()));
+    // 开关关了前一组。写在原来的 vendor 里的不算，我们不用那个 vendor
+    init(RECORD + " " + SUBDIR);
+    t.vendor.put("build.prop", "ro.oplus.disable.overlay.mount=true\n");
+    assertEquals(new ArrayList<String>(), planned(slot()));
+    t.parts.put("my_product", new RomKit.MemFs().put("build.prop", "ro.oplus.disable.overlay.mount=true\nro.oplus.pipeline.region=../x\n"));
+    t.parts.put("my_manifest", new RomKit.MemFs().put("build.prop", "ro.build.version.oplusrom=V16.0.10\n"));
+    all.set(1, over.replace("/my_product/cust/CN/overlay:", ""));
+    assertEquals(all.subList(0, 5), planned(slot()));
+    // 表里自己写了 /product/overlay 的不补；app 那条是换掉、不是叠的也不补
+    fstab += "o /product/overlay overlay lowerdir=/my_stock/overlay:/product/overlay check\n";
+    assertEquals(Arrays.asList(NINE.get(0), NINE.get(1), NINE.get(2), NINE.get(3), "/product/overlay /my_stock/overlay:/product/overlay"), planned(slot()));
+    assertEquals(Arrays.asList("/product/app /my_a/app:/my_b/app"), RomMounts.todo(Arrays.asList("/product/app /my_a/app:/my_b/app"), new ArrayList<>(), "CN", new ArrayList<>()));
+    // 只换最后那一段目录名，名字里碰巧有 /app 的不动
+    assertEquals("/product/overlay /my_product/apps/overlay:/product/overlay", RomMounts.todo(Arrays.asList("/product/app /my_product/apps/app:/product/app"), new ArrayList<>(), "", new ArrayList<>()).get(1));
+    // 补出来的不合规矩（多一层就 33 层）也不能让 vinit 停机
+    StringBuilder b = new StringBuilder("/product/app ");
+    for (int i = 0; i < 31; i++) b.append("/my_").append(i).append("/app:");
+    assertEquals(1, RomMounts.todo(Arrays.asList(b + "/product/app"), new ArrayList<>(), "CN", new ArrayList<>()).size());
+    assertEquals(2, RomMounts.todo(Arrays.asList(b + "/product/app"), new ArrayList<>(), "", new ArrayList<>()).size());
+  }
+
+  /** 和 init 会叠的不是一回事的照样要挂；只有 /product/lib64 不行，挂了 init 就整组不叠 */
+  @Test
+  public void rowsInitWouldNotDoAreKept() throws Exception {
+    init(RECORD + " " + SUBDIR);
+    fstab += "o /product/app overlay lowerdir=/my_bigball/app:/my_product/app:/product/app check\no /product/lib64 overlay lowerdir=/my_bigball/lib64:/product/lib64 check\n"
+        + "o /product/lib overlay lowerdir=/mnt/vendor/my_product/lib:/product/lib check\n/my_product/priv-app /product/priv-app none bind wait\n"
+        + "o /product/framework overlay lowerdir=/my_product/product_overlay/framework:/my_product/framework check\no /product/media/audio/ringtones overlay lowerdir=/my_product/product_overlay/media/audio/ringtones:/product/media/audio/ringtones check\n";
+    RomSlot s = slot();
+    assertEquals(Arrays.asList("/product/app /my_bigball/app:/my_product/app:/product/app", "/product/priv-app /my_product/priv-app", "/product/framework /my_product/product_overlay/framework:/my_product/framework",
+        "/product/media/audio/ringtones /my_product/product_overlay/media/audio/ringtones:/product/media/audio/ringtones"), planned(s));
+    assertTrue(s.note(), s.note().contains("由 vinit 叠 4 处") && s.note().contains("没有照做的 /product/lib64"));
+  }
+
+  @Test
+  public void whatInitOverlaysIsReadFromItsLibrary() throws Exception {
+    List<String> l = RomMounts.init(libfs(RECORD + " " + SUBDIR), false);
+    assertEquals(10, l.size());
+    assertEquals("/product/app /my_region/app:/my_preload/app:/my_product/app:/my_heytap/app:/my_stock/app:/my_engineering/app:/product/app", l.get(0));
+    assertEquals("/product/lib /my_region/lib:/my_preload/lib:/my_product/lib:/my_heytap/lib:/my_stock/lib:/product/lib", l.get(4));
+    assertEquals("/system_ext/media/audio/notifications /my_product/product_overlay/media/audio/notifications:/system_ext/media/audio/notifications", l.get(9));
+    assertEquals(5, RomMounts.init(libfs(RECORD + " " + SUBDIR), true).size());
+    assertTrue(RomMounts.init(new byte[0], false).isEmpty() && RomMounts.init((RECORD + "\0/mnt/vendor/my_a/app:/product/app").getBytes("UTF-8"), false).isEmpty());  // 断在一半的
+    // 有函数，可它找的不是这个目录
+    byte[] other = new String(libfs(RECORD + " " + SUBDIR), "ISO-8859-1").replace("my_product/product_overlay/", "my_product/other_overlay/").getBytes("ISO-8859-1");
+    assertEquals(l.subList(0, 5), RomMounts.init(other, false));
   }
 
   private List<String> over(String rows) throws Exception {
@@ -183,9 +282,7 @@ public class RomSlotTest {
     RomSlot s = slot();
     fstab = was;
     assertNull(s.why, s.why);
-    List<String> l = new ArrayList<>();
-    for (String x : s.plan(true).split("\n")) if (x.startsWith("overlay ")) l.add(x.substring(8));
-    return l;
+    return planned(s);
   }
 
   @Test
@@ -221,6 +318,13 @@ public class RomSlotTest {
       refused(c[1], slot());
     }
     fstab = was + "o /product/a overlay lowerdir=" + many.substring(0, many.lastIndexOf(":")) + " check\n";
+    assertNull(slot().why);
+    // 选项加起来内核只收一页
+    StringBuilder wide = new StringBuilder("/my_product/0");
+    for (int i = 1; i < 26; i++) wide.append(":/my_product/").append(i).append("a".repeat(150));
+    fstab = was + "o /product/a overlay lowerdir=" + wide + " check\n";
+    refused("/product/a：来源的路径加起来太长", slot());
+    fstab = was + "o /product/a overlay lowerdir=" + wide.substring(0, wide.length() - 700) + " check\n";
     assertNull(slot().why);
     fstab = was + "overlay /vendor/lib64 overlay lowerdir=/odm/a:/vendor/lib64 check\n";  // 芯片那边的用不到
     assertNull(slot().why);

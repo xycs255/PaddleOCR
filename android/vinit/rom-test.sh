@@ -82,8 +82,11 @@ put "$O/app/P/p" 'P\n'; put "$O/app/Same/v" 'product\n'; put "$O/priv-app/p" 'P\
 put "$O/etc/permissions/a.xml" 'product\n'; put "$O/etc/permissions/p.xml" 'P\n'; put "$O/media/p" 'P\n'; put "$O/media/audio/ui/u" 'product\n'; put "$O/media/audio/ui/p" 'P\n'
 put "$O/etc/init/a.rc" '# service one /bin/no\non boot\n    start one\n  service one /bin/one \\\n   -a\n    class main\n    critical\nservice oneone /bin/x\nservice\ttwo /bin/two'
 ln -s /dev/r/canary "$O/evil"; ln -s /dev/r/secret "$O/etc/init/evil.rc"
+ln -s /vendor/etc "$O/vlink"; ln -s / "$O/rlink"; ln -s /my_company "$O/clink"; ln -s app "$O/applink"; ln -s /vendor/etc/init.rc "$O/etc/init/vlink.rc"
+put "$I/vendor/etc/init.rc" 'service v /bin/v\n'
 put "$I/ovreg/app/R/r" 'R\n'; put "$I/ovreg/app/Same/v" 'region\n'; put "$I/ovreg/media/r" 'R\n'; put "$I/ovreg/media/audio/ui/u" 'region\n'; put "$I/ovreg/perm/a.xml" 'region\n'; put "$I/ovreg/se/r" 'R\n'
-put "$I/ovprod/app/M/m" 'M\n'; put "$I/ovprod/app/Same/v" 'my\n'; put "$I/ovprod/only/m" 'M\n'; put "$I/ovprod/file" 'x'; ln -s /dev/r/canary "$I/ovprod/evil"
+put "$I/ovprod/app/M/m" 'M\n'; put "$I/ovprod/app/Same/v" 'my\n'; put "$I/ovprod/only/m" 'M\n'; put "$I/ovprod/file" 'x'; ln -s /dev/r/canary "$I/ovprod/evil"; ln -s /vendor/etc "$I/ovprod/vlink"
+LONG=""; for i in $(seq 30); do d="long/$i$(printf 'x%.0s' $(seq 150))"; mkdir -p "$I/ovprod/$d"; LONG+="/my_product/$d:"; done
 put "$I/ovprod/product_overlay/etc/permissions/a.xml" 'my\n'; put "$I/ovprod/product_overlay/media/audio/ui/u" 'my\n'
 img prodov erofs; img ovreg erofs; img ovprod erofs
 img sys ext4; img vendor ext4; img vndksrc ext4; img my_stock ext4; img company ext4
@@ -288,7 +291,8 @@ L
 
 echo "== 叠加"
 # 依次是：三层加一个不在的；只有它自己；只剩别处的一层；要叠的地方不在；来源都不在；整个 system_ext；外面套里面；
-# 同一处再叠一次（后来的在上）；第三次叠内核不让；链接指着外面的来源、目标；来源是文件；同一个目录写了两次
+# 同一处再叠一次（后来的在上）；第三次叠内核不让；链接指着外面的来源、目标；来源是文件；同一个目录写了两次；
+# 链接指着新根里面、但白名单不许碰的（/vendor/etc、/、/my_company），指着自己旁边的也不做；选项超过一页
 cat > "$T/plan" <<P
 vmrom 1
 disk my_product /mnt/vendor/my_product
@@ -312,17 +316,25 @@ overlay /product/priv-app /my_product/evil:/product/priv-app
 overlay /product/evil /my_product/app:/my_stock/app
 overlay /product/priv-app /my_product/file:/product/priv-app
 overlay /my_product/only /my_stock/app:/mnt/vendor/my_stock/app:/my_product/only
+overlay /product/vlink /my_product/app:/my_stock/app
+overlay /product/vlink/permissions /my_product/app:/my_stock/app
+overlay /product/rlink /my_product/app:/my_stock/app
+overlay /product/clink /my_product/app:/my_stock/app
+overlay /product/applink /my_product/app:/my_stock/app
+overlay /product/priv-app /my_product/vlink:/product/priv-app
+overlay /product/priv-app ${LONG}/product/priv-app
 $APEX
 disable /product/etc/init/a.rc one
 disable /product/etc/init/a.rc two
 disable /product/etc/init/a.rc on
 disable /product/etc/init/none.rc x
 disable /product/etc/init/evil.rc x
+disable /product/etc/init/vlink.rc v
 end
 P
 expect overlay 0 "system=sys vendor=vendor system_ext=ext product=prodov my_product=ovprod my_stock=ovreg vndksrc=vndksrc"
 rom_log overlay <<'L'
-rom plan lines=27
+rom plan lines=35
 rom ok disk /mnt/vendor/my_product erofs
 rom ok disk /mnt/vendor/my_stock erofs
 rom ok empty /mnt/vendor/my_preload
@@ -340,18 +352,26 @@ rom ok overlay /product/media/audio/ui 2 层
 rom ok overlay /product/etc/permissions 2 层
 rom ok overlay /product/etc/permissions 2 层
 rom warn overlay /product/etc/permissions 叠不上（Invalid argument）
-rom ok overlay /product/priv-app 只有它自己，不用挂
-rom ok overlay /product/evil 没有这个目录，不用挂
+rom warn overlay /product/priv-app 打不开来源（Too many levels of symbolic links）
+rom warn overlay /product/evil 打不开（Too many levels of symbolic links）
 rom warn overlay /product/priv-app 打不开来源（Not a directory）
 rom ok overlay /my_product/only 2 层
+rom warn overlay /product/vlink 打不开（Too many levels of symbolic links）
+rom warn overlay /product/vlink/permissions 打不开（Too many levels of symbolic links）
+rom warn overlay /product/rlink 打不开（Too many levels of symbolic links）
+rom warn overlay /product/clink 打不开（Too many levels of symbolic links）
+rom warn overlay /product/applink 打不开（Too many levels of symbolic links）
+rom warn overlay /product/priv-app 打不开来源（Too many levels of symbolic links）
+rom warn overlay /product/priv-app 来源加起来太长
 rom ok apex /system_ext/apex/com.android.vndk.v34.apex ext4
 rom ok disable /product/etc/init/a.rc one
 rom ok disable /product/etc/init/a.rc two
 rom warn disable /product/etc/init/a.rc on 脚本里没有这个服务
 rom ok disable /product/etc/init/none.rc x 没有，不用停
-rom ok disable /product/etc/init/evil.rc x 没有，不用停
+rom warn disable /product/etc/init/evil.rc x 打不开、是空的或太大
+rom warn disable /product/etc/init/vlink.rc v 打不开、是空的或太大
 rom bg cpus=0-3
-rom done ok=24 warn=3 fail=0
+rom done ok=21 warn=14 fail=0
 L
 
 echo "== 十六块盘"

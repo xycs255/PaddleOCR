@@ -74,8 +74,10 @@ final class RomFacts {
   int rcFiles;
   /** 用得着却是 32 位的后台程序；32 位的应用进程和自检，没有它们只是 32 位应用用不了 */
   final List<String> services32 = new ArrayList<>(), apps32 = new ArrayList<>();
-  /** 也是 32 位的后台程序，但开机时不会去起的，后面写着为什么；要停掉的：「脚本 服务」 */
-  final List<String> idle32 = new ArrayList<>(), stop32 = new ArrayList<>();
+  /** 也是 32 位的后台程序：不会去起的；开机脚本不直接起、别的程序来要时会起的。后面都写着为什么 */
+  final List<String> idle32 = new ArrayList<>(), later32 = new ArrayList<>();
+  /** 要停掉的：「脚本 服务」 */
+  final List<String> stop32 = new ArrayList<>();
   /** 和我们的 vendor 放在一起时 ro.zygote 是什么 */
   String zygote = RomKnow.ZYGOTE;
   /** 真的会去起 32 位的应用进程 */
@@ -207,6 +209,7 @@ final class RomFacts {
     part("fstab", this::places);
     part("fstab", () -> from.mounts(table));  // 挂载表只读到一部分也用上
     part("props", this::readProps);
+    part("init", this::readInit);
     part("base", this::readBase);
     pr.step("看 SELinux 策略", 14);
     part("selinux", this::readPolicy);
@@ -334,6 +337,16 @@ final class RomFacts {
 
   /** 有一张挂载表看得到名字、打不开 */
   private boolean tableLost;
+
+  /** 它自己的 init 会叠的，见 {@link RomMounts#init} */
+  List<String> initOverlays = new ArrayList<>();
+
+  private void readInit() throws IOException {
+    RomTree.Hit h = from.find("/system/lib64/libfs_mgr.so");
+    byte[] b = h == null ? null : tree.read(h.path, 8 << 20);
+    // 只看我们也用的分区：写在原来的 vendor 里的，虚拟机里没有
+    if (b != null) initOverlays = RomMounts.init(b, props.getOrDefault("ro.oplus.disable.overlay.mount", "").matches("1|y|yes|on|true"));
+  }
 
   RomMounts layers() {
     return new RomMounts(table);
@@ -584,10 +597,14 @@ final class RomFacts {
       String what = s.name + "（" + s.exe + "）";
       if (s.name.equals("zygote_secondary") && !s.unused) zygote32 = true;
       if (s.unused || s.name.equals("zygote_secondary") || s.name.startsWith("boringssl_self_test")) apps32.add(what);
-      else if (start.when(s) == RomStart.When.BOOT) {
-        services32.add(what);
-        if (RomMounts.script(s.file + " " + s.name)) stop32.add(s.file + " " + s.name);
-      } else idle32.add(what + "：" + start.why + twin(s, start));
+      else {
+        RomStart.When w = start.when(s);
+        String why = "：" + start.why;
+        if (w == RomStart.When.BOOT) services32.add(what);
+        else (w == RomStart.When.LATER ? later32 : idle32).add(what + why + twin(s, start));
+        // 有人来要才起的也停：起来就退出，没写 oneshot 的几秒重来一次
+        if (w != RomStart.When.NEVER && RomMounts.script(s.file + " " + s.name)) stop32.add(s.file + " " + s.name);
+      }
     }
   }
 

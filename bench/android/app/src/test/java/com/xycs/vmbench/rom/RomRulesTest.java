@@ -257,18 +257,21 @@ public class RomRulesTest {
     oplus32(this);
     Item i = expect(Result.GREEN, "init.abi32", State.INFO);
     assertEquals(Arrays.asList(
-        "drm（/system/bin/drmserver）：要 qcom.oplus.drmserver=32，照脚本看不会有；有 64 位的 drm64",
-        "zygote_tango（/system/bin/app_process32）：要 ro.vendor.oplus.app32_boost_support=1，它写在原来的 vendor 里，我们不用那个 vendor",
         "sigmahal（/system_ext/bin/sigma_miracasthalservice）：有别的程序来要它的接口才起",
-        "wfdservice（/system_ext/bin/wfdservice）：等 vendor.wfdservice=enable 才起；有 64 位的 wfdservice64"), i.evidence);
-    assertTrue(i.text, i.text.contains("有 4 个 32 位的后台程序") && facts.stop32.isEmpty());
+        "wfdservice（/system_ext/bin/wfdservice）：等 vendor.wfdservice=enable 才起；有 64 位的 wfdservice64",
+        "drm（/system/bin/drmserver）：要 qcom.oplus.drmserver=32，照脚本看不会有；有 64 位的 drm64",
+        "zygote_tango（/system/bin/app_process32）：要 ro.vendor.oplus.app32_boost_support=1，它写在原来的 vendor 里，我们不用那个 vendor"), i.evidence);
+    assertTrue(i.text, i.text.contains("有 4 个 32 位的后台程序") && i.text.contains("其中 2 个开机脚本不直接起，但别的程序来要") && !i.text.contains("不用管"));
+    // 有人来要就会起的也停：起来就退出，没写 oneshot 的几秒重来一次
+    List<String> later = Arrays.asList("/system_ext/etc/init/wfd.rc sigmahal", "/system_ext/etc/init/wfd.rc wfdservice");
+    assertEquals(later, facts.stop32);
     // 条件在虚拟机里成立的就会起：属性写在我们也用的分区里、写它的那段脚本跑得到
     ext.put("etc/build.prop", "ro.vendor.oplus.app32_boost_support=1\npersist.sys.tango_zygote32.start=1\n");
-    assertEquals(Collections.singletonList("zygote_tango（/system/bin/app_process32）"), expect(Result.YELLOW, "init.abi32", State.FIX).evidence);
-    assertEquals(Collections.singletonList("/system_ext/etc/init/tango.rc zygote_tango"), facts.stop32);
+    assertEquals(Arrays.asList("zygote_tango（/system/bin/app_process32）", i.evidence.get(0), i.evidence.get(1)), expect(Result.YELLOW, "init.abi32", State.FIX).evidence);
+    assertTrue(facts.stop32.contains("/system_ext/etc/init/tango.rc zygote_tango") && facts.stop32.containsAll(later) && facts.stop32.size() == 3);
     ext.rm("etc/build.prop");
     sys.put("system/etc/init/more.rc", "on boot && property:ro.boot.hardware=ranchu\n  setprop drm.service.enabled true\n  setprop qcom.oplus.drmserver \"32\"\n");
-    assertEquals(Collections.singletonList("drm（/system/bin/drmserver）"), expect(Result.YELLOW, "init.abi32", State.FIX).evidence);
+    assertEquals("drm（/system/bin/drmserver）", expect(Result.YELLOW, "init.abi32", State.FIX).evidence.get(0));
   }
 
   @Test
@@ -286,8 +289,12 @@ public class RomRulesTest {
         {"on boot\n  setprop x.y ${ro.z}\non property:x.y=2\n  start old\n", "等 x.y=2 才起"}, {"service up /system/bin/up\n  onrestart restart old\n", "别的服务重启时才会带起它"}};
     for (String[] c : not) {
       sys.put("system/etc/init/o.rc", head + c[0]);
-      String e = expect(Result.GREEN, "init.abi32", State.INFO).evidence.get(0);
+      Item i = expect(Result.GREEN, "init.abi32", State.INFO);
+      String e = i.evidence.get(0);
       assertTrue(c[0] + e, e.contains(c[1]));
+      boolean later = e.contains("才");
+      assertEquals(c[0], later ? 1 : 0, facts.stop32.size());
+      assertTrue(i.text, i.text.contains(later ? "1 个开机脚本不直接起" : "不会去起它们") && !i.text.contains("其中"));
     }
   }
 

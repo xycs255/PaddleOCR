@@ -5,7 +5,8 @@
 //   disk <名字> /mnt/vendor/my_X           这块盘不在 main() 的循环里挂（那时 /mnt 还没有，挂上也会被盖住），之后只读挂到这里
 //   empty /mnt/vendor/my_X                 建个空目录
 //   bind /mnt/vendor/my_X /my_Y
-//   overlay <到哪> <来源:来源…>              只读叠加，先写的在上层，照包里挂载表的顺序。来源不在的去掉；到哪不在就不挂
+//   overlay <到哪> <来源:来源…>              只读叠加，先写的在上层。来源不在的去掉；到哪不在就不挂。路径里有链接的不做。
+//                                          只写系统自己的 init 不会叠的：它看到 /product/lib64 已经挂了就整组不叠，见 App 的 RomMounts
 //   apex <盘> <盘里的文件> <目录> <文件名>    给 /system_ext/apex 或 /system/apex 添一个文件，盘用完就卸
 //   vendor-ndk <版本>                      /system_ext 的 VINTF 清单里没有就补
 //   prop <名字>=<值>                       写进 my_company 的 build.prop：init 最后才读它，盖得过别的分区
@@ -199,14 +200,19 @@ static void rom_bad(const char *verb, const char *where, const char *why, int e)
     say(e ? "rom warn %s %s %s（%s）" : "rom warn %s %s %s", verb, where, why, strerror(e));
 }
 
-static int rom_openat(int root, const char *path, int flags) {
-    struct open_how how = { .flags = flags | O_CLOEXEC, .mode = flags & O_CREAT ? 0644 : 0, .resolve = RESOLVE_IN_ROOT };
+static int rom_openat2(int root, const char *path, int flags, int resolve) {
+    struct open_how how = { .flags = flags | O_CLOEXEC, .mode = flags & O_CREAT ? 0644 : 0, .resolve = RESOLVE_IN_ROOT | resolve };
     return syscall(SYS_openat2, root, path, &how, sizeof how);
 }
+
+static int rom_openat(int root, const char *path, int flags) { return rom_openat2(root, path, flags, 0); }
 
 static int rom_open(const char *path, int flags) { return rom_openat(rom_root, path, flags); }
 
 static int rom_dir(const char *path) { return rom_open(path, O_PATH | O_DIRECTORY); }
+
+// 哪一段是链接都不行（ELOOP）：白名单只看得到字面，镜像里一个链接就能把 /product/x 变成 /vendor/etc
+static int rom_plain(const char *path, int flags) { return rom_openat2(rom_root, path, O_PATH | flags, RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS); }
 
 // 只要普通文件：打开管道会一直等
 static int rom_file(int root, const char *path) {
@@ -341,18 +347,19 @@ static void rom_do_bind(const char *from, const char *to) {
     close(a);
 }
 
-// 和真机的第一阶段一样：不在的来源去掉，要叠的地方不在就不挂。只剩一层时叠加挂不成（真机上就是不挂），那一层要是别处的就绑过来。
-// 之后系统自己的 init 还会照它的老规矩叠一遍 product_overlay，内容一样；它看到 /product/lib64 已经挂了，就不再叠 app 那几处
+// 不在的来源去掉，要叠的地方不在就不挂。只剩一层时叠加挂不成，那一层要是别处的就绑过来。
+// lowerdir 要写真的路径，不能写 /proc/self/fd/N：厂商的包管理到 /proc/mounts 里找 /product/priv-app 那行的 my_X 字样，
+// 没有的就当没叠上，把 /my_X 里的应用再扫一遍。路径里没有链接（rom_plain），所以前面直接加 NEWROOT 就是打开的那个目录
 static void rom_do_overlay(const char *to, char *layers) {
     int fd[ROM_LAYERS], n = 0, own = 0, e = 0;
     struct stat t = { 0 }, st[ROM_LAYERS];
-    char opt[1024] = "redirect_dir=nofollow,userxattr,lowerdir=", lost[240] = "", note[300], q[32];
+    char opt[4096] = "redirect_dir=nofollow,userxattr,lowerdir=", lost[240] = "", note[300], q[32];   // 内核最多收一页
     const char *why = NULL;
-    int b = rom_dir(to);
+    int b = rom_plain(to, O_DIRECTORY);
     if (b < 0 && errno == ENOENT) { rom_good("overlay", to, "没有这个目录，不用挂"); return; }
     if (b < 0 || fstat(b, &t) < 0) { rom_bad("overlay", to, "打不开", errno); return; }
     for (char *p; !why && (p = strsep(&layers, ":"));) {
-        int f = rom_dir(p), k = 0;
+        int f = rom_plain(p, O_DIRECTORY), k = 0;
         size_t used = strlen(lost);
         if (f < 0 && errno == ENOENT) { snprintf(lost + used, sizeof lost - used, " %s", p); continue; }
         if (f < 0 || fstat(f, &st[n]) < 0) { why = "打不开来源"; e = errno; if (f >= 0) close(f); break; }
@@ -360,8 +367,8 @@ static void rom_do_overlay(const char *to, char *layers) {
         if (k < n) { close(f); continue; }   // 写了两次的只算上面那个
         own |= st[n].st_dev == t.st_dev && st[n].st_ino == t.st_ino;
         used = strlen(opt);
-        snprintf(opt + used, sizeof opt - used, "%s%s", n ? ":" : "", rom_fd(f, q));
         fd[n++] = f;
+        if ((size_t)snprintf(opt + used, sizeof opt - used, "%s" NEWROOT "%s", n > 1 ? ":" : "", p) >= sizeof opt - used) why = "来源加起来太长";
     }
     snprintf(note, sizeof note, "%d 层%s%s", n, *lost ? "，没有" : "", lost);
     if (why) rom_bad("overlay", to, why, e);
@@ -464,15 +471,16 @@ static void rom_do_blank(const char *path) {
 }
 
 // 32 位的服务起不来，每 5 秒重来一次，有的还会连带别的服务重启。标成 disabled，按类启动时就跳过它；加 oneshot，
-// 就算被别的脚本点名起来，退出以后也不再重来，不算「反复崩溃」，也不连带别人
+// 就算被别的脚本点名起来、有程序来要它的接口，退出以后也不再重来，不算「反复崩溃」，也不连带别人
 static void rom_do_disable(const char *rc, const char *name) {
     static char buf[256 * 1024];
     static int turn;
     char p[32], copy[60], where[320];
     snprintf(where, sizeof where, "%s %s", rc, name);
-    int f = rom_file(rom_root, rc);
+    struct stat st;
+    int f = rom_plain(rc, 0);
     if (f < 0 && errno == ENOENT) { rom_good("disable", where, "没有，不用停"); return; }
-    ssize_t n = f < 0 ? -1 : slurp(rom_fd(f, p), buf, sizeof buf);
+    ssize_t n = f < 0 || fstat(f, &st) < 0 || !S_ISREG(st.st_mode) ? -1 : slurp(rom_fd(f, p), buf, sizeof buf);
     if (n < 0) { rom_bad("disable", where, "打不开、是空的或太大", 0); if (f >= 0) close(f); return; }
     close(f);
     char *at = buf, *eol = NULL;
