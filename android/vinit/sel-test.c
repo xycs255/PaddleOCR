@@ -71,8 +71,12 @@ int main(int argc, char **argv) {
     mount(NULL, NEWROOT "/debug_ramdisk/add", NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL);
     CHECK(mount(NEWROOT "/debug_ramdisk/add", NEWROOT "/system/etc/security", NULL, MS_MOVE, NULL) == 0, "%s", strerror(errno));
 
-    setup_root(1);
-    CHECK(mount(BPF_DIR, NEWROOT "/postinstall", NULL, MS_BIND, NULL) == 0, "%s", strerror(errno));
+    static char props[256 * 1024];
+    int old = slurp(NEWROOT "/vendor/build.prop", props, sizeof props) > 0 && old_api_of(prop_sdk(props)) > 0;   // 老系统没有 GPU 直通
+    int post = exists("/postinstall");   // 安卓 10 没有
+    if (!post) umount2(NEWROOT "/oem", MNT_DETACH);
+    setup_root(!old);
+    if (post) CHECK(mount(BPF_DIR, NEWROOT "/postinstall", NULL, MS_BIND, NULL) == 0, "%s", strerror(errno));
     char *names[] = { "system", "vendor", "userdata", "init_boot" };
     fflush(stdout);
     int before = 0, after = 0;
@@ -81,19 +85,19 @@ int main(int argc, char **argv) {
     sel_mounts(); after = sel_n;
     if (!strict) {
         CHECK(before == after, "没开严格却多挂了 %d 个", after - before);
-        CHECK(access(NEWROOT "/postinstall/vmsel", F_OK) < 0, "不该有");
+        CHECK(!exists("/postinstall/vmsel") && !exists("/oem/vmsel"), "不该有");
         printf("%s：%d 处不对\n", fails ? "FAIL" : "PASS", fails);
         return fails != 0;
     }
     list[0] = '\n';
-    CHECK(slurp(NEWROOT "/postinstall/labels", list + 1, sizeof list - 1) > 0, "没有单子");
+    CHECK(slurp(post ? NEWROOT "/postinstall/labels" : NEWROOT "/oem/labels", list + 1, sizeof list - 1) > 0, "没有单子");
     CHECK(has("vendor_configs_file", "/vendor/etc/fstab.ranchu"), "%s", list);
-    CHECK(has("same_process_hal_file", "/vendor/lib64/hw/vulkan.ranchu.so"), "驱动");
-    CHECK(has("system_file", "/oem"), "my_* 绑到别处的");
+    if (!old) CHECK(has("same_process_hal_file", "/vendor/lib64/hw/vulkan.ranchu.so"), "驱动");
+    if (post) CHECK(has("system_file", "/oem"), "my_* 绑到别处的");
     CHECK(has("system_file", "/mnt/vendor/my_company"), "my_*");
     CHECK(has("gpu_device", "/dev/kgsl-3d0") && has("loop_control_device", "/dev/loop-control"), "设备");
-    CHECK(has("bpfloader_exec", "/postinstall/bpfmaps") && access(NEWROOT "/postinstall/bpfmaps", X_OK) == 0, "bpfmaps");
-    CHECK(has("postinstall_mnt_dir", "/postinstall"), "postinstall");
+    if (post) CHECK(has("bpfloader_exec", "/postinstall/bpfmaps") && access(NEWROOT "/postinstall/bpfmaps", X_OK) == 0, "bpfmaps");
+    CHECK(post ? has("postinstall_mnt_dir", "/postinstall") : has("oemfs", "/oem") && has("bpfloader_exec", "/oem/vmsel"), "%s", list);
     CHECK(!strstr(list, " /dev\n") && !strstr(list, " /mnt\n") && !strstr(list, "/debug_ramdisk"), "底下几层不归这里管");
     // 盖过的文件一个不漏，没有留在 initramfs 上的程序
     int missed = 0, left = 0;
@@ -117,14 +121,14 @@ int main(int argc, char **argv) {
     CHECK(!missed, "漏了 %d 个", missed);
     CHECK(!left, "还有 %d 个在 initramfs 上", left);
     char a[3], b[3];
-    CHECK(slurp(NEWROOT "/vendor/lib64/hw/vulkan.ranchu.so", a, 3) != 0 && !memcmp(a, "GP", 2), "驱动的内容");
+    if (!old) CHECK(slurp(NEWROOT "/vendor/lib64/hw/vulkan.ranchu.so", a, 3) != 0 && !memcmp(a, "GP", 2), "驱动的内容");
     (void)b;
 
     static char rc[256 * 1024];
     char q[200];
     snprintf(q, sizeof q, NEWROOT "%s", init_rc());
     slurp(q, rc, sizeof rc);
-    const char *first = strstr(rc, "\non early-init"), *run = strstr(rc, "exec u:r:vm_ctl:s0 root root -- /postinstall/vmsel --labels");
+    const char *first = strstr(rc, "\non early-init"), *run = strstr(rc, post ? "exec u:r:vm_ctl:s0 root root -- /postinstall/vmsel --labels" : "exec u:r:vm_ctl:s0 root root -- /oem/vmsel --labels");
     CHECK(run && first && run > first && run - first < 40, "要排在 early-init 最前面");
     const char *con = strstr(rc, "service console /system/bin/sh"), *lab = con ? strstr(con, "seclabel ") : NULL;
     CHECK(lab && !strncmp(lab, "seclabel u:r:vm_ctl:s0\n", 23), "控制台的域");
@@ -134,17 +138,18 @@ int main(int argc, char **argv) {
     pid_t pid = fork();
     if (!pid) {
         if (chroot(NEWROOT) < 0 || chdir("/") < 0) _exit(9);
-        _exit(sel_labels(SEL_LIST));
+        _exit(sel_main());
     }
     int st = 0;
     waitpid(pid, &st, 0);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "状态 %#x", st);
     CHECK(!strcmp(xa(NEWROOT "/vendor/etc/fstab.ranchu"), "u:object_r:vendor_configs_file:s0"), "%s", xa(NEWROOT "/vendor/etc/fstab.ranchu"));
-    CHECK(!strcmp(xa(NEWROOT "/oem/etc/a.xml"), "u:object_r:system_file:s0"), "%s", xa(NEWROOT "/oem/etc/a.xml"));
+    if (post) CHECK(!strcmp(xa(NEWROOT "/oem/etc/a.xml"), "u:object_r:system_file:s0"), "%s", xa(NEWROOT "/oem/etc/a.xml"));
     const char *n1 = NEWROOT "/system/etc/security/new.apex";
     CHECK(!strcmp(xa(n1), "u:object_r:system_file:s0") || !strncmp(xa(n1), "u:object_r:system_", 18), "%s", xa(n1));
     CHECK(open(n1, O_WRONLY) < 0 && errno == EROFS, "改完要重新只读");
-    CHECK(!strcmp(xa(NEWROOT "/postinstall/bpfmaps"), "u:object_r:bpfloader_exec:s0"), "%s", xa(NEWROOT "/postinstall/bpfmaps"));
+    CHECK(!exists("/postinstall/vmsel") && !exists("/oem/vmsel") && !exists("/oem/labels"), "用完要删掉");
+    if (post) CHECK(!strcmp(xa(NEWROOT "/postinstall/bpfmaps"), "u:object_r:bpfloader_exec:s0"), "%s", xa(NEWROOT "/postinstall/bpfmaps"));
     printf("%s：%d 处不对\n", fails ? "FAIL" : "PASS", fails);
     return fails != 0;
 }

@@ -11,7 +11,7 @@
 //
 // 标签：vinit 换过的文件是策略加载前建在 tmpfs、initramfs 里的，加载后标签不对。这里先把每个文件「被盖住的原文件」的标签记下来
 // （/postinstall/labels），init 一进 early-init 就在 vm_ctl 域里跑 vmsel（vinit 自己的副本，--labels）照单子改回去。
-// 单子是从挂载表里算的，以后别处多盖一个文件不用改这里。放 /postinstall 的道理见 bpf_maps_rc。
+// 单子是从挂载表里算的，以后别处多盖一个文件不用改这里。放 /postinstall 的道理见 bpf_maps_rc；安卓 10 没有这个目录，放 /oem（一样是空的）。
 //
 // App 要认的行：VMSEL on labels=<数>、VMSEL labels ok=<数> bad=<数>、VMSEL FAIL <原因>（随后关机，App 改用宽容）
 #ifndef SEL_DIR
@@ -26,8 +26,8 @@
 #ifndef SEL_SELF
 #define SEL_SELF "/proc/self/exe"
 #endif
-#define SEL_HOME "/postinstall"
-#define SEL_LIST SEL_HOME "/labels"
+static const char *const SEL_HOMES[] = { "/postinstall", "/oem" };
+static const char *sel_home_dir;
 #define SEL_TMP NEWROOT "/debug_ramdisk/sel"
 
 static void sel_fail(const char *why) {
@@ -193,7 +193,8 @@ static void sel_nodes(void) {
 
 // 控制台换成自己的域，并让 init 最先跑一次 vmsel
 static void sel_rc(void) {
-    static const char HEAD[] = "# vinit：严格模式，先把换过的文件的标签改对\non early-init\n    exec u:r:vm_ctl:s0 root root -- " SEL_HOME "/vmsel --labels\n\n";
+    char head[256];
+    int hn = snprintf(head, sizeof head, "# vinit：严格模式，先把换过的文件的标签改对\non early-init\n    exec u:r:vm_ctl:s0 root root -- %s/vmsel --labels\n\n", sel_home_dir);
     static const char OLD[] = "seclabel u:r:shell:s0", NEW[] = "seclabel u:r:vm_ctl:s0", COPY[] = NEWROOT "/debug_ramdisk/sel-init.rc";
     static char buf[256 * 1024];
     char src[128];
@@ -203,7 +204,7 @@ static void sel_rc(void) {
     if (!at || (end && at > end)) { errno = 0; sel_fail("console"); }
     int out = open(COPY, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     const char *rest = at + sizeof OLD - 1;
-    if (out < 0 || write(out, HEAD, sizeof HEAD - 1) < 0 || write(out, buf, at - buf) < 0 || write(out, NEW, sizeof NEW - 1) < 0 ||
+    if (out < 0 || write(out, head, hn) < 0 || write(out, buf, at - buf) < 0 || write(out, NEW, sizeof NEW - 1) < 0 ||
         write(out, rest, buf + n - rest) != buf + n - rest || close(out) < 0 || mount(COPY, src, NULL, MS_BIND, NULL) < 0) sel_fail("rc");
 }
 
@@ -250,15 +251,16 @@ static void sel_rebind(void) {
     if (k) { umount2(DIR_, MNT_DETACH); rmdir(DIR_); }
 }
 
-// /postinstall：vmsel、单子，和 bpf_maps_rc 原来绑在这里的程序
+// sel_home_dir：vmsel、单子，和 bpf_maps_rc 原来绑在这里的程序
 static void sel_home(void) {
-    int maps = access(NEWROOT SEL_HOME "/bpfmaps", F_OK) == 0;
-    if (mount("tmpfs", NEWROOT SEL_HOME, "tmpfs", MS_NODEV, "mode=0755,size=16m") < 0) sel_fail("home");
+    char home[64], dst[128];
+    int maps = sel_home_dir == SEL_HOMES[0] && access(NEWROOT "/postinstall/bpfmaps", F_OK) == 0;
+    snprintf(home, sizeof home, NEWROOT "%s", sel_home_dir);
+    if (mount("tmpfs", home, "tmpfs", MS_NODEV, "mode=0755,size=16m") < 0) sel_fail("home");
     const char *const F[][2] = { { SEL_SELF, "vmsel" }, { maps ? BPF_DIR "/bpfmaps" : NULL, "bpfmaps" } };
     for (size_t i = 0; i < 2; i++) {
-        char dst[128];
         if (!F[i][0]) continue;
-        snprintf(dst, sizeof dst, NEWROOT SEL_HOME "/%s", F[i][1]);
+        snprintf(dst, sizeof dst, "%s/%s", home, F[i][1]);
         int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0755);
         if (out < 0 || sel_cat(out, F[i][0]) < 0 || fchmod(out, 0755) < 0 || close(out) < 0) sel_fail("home");
     }
@@ -267,7 +269,8 @@ static void sel_home(void) {
 static void sel_setup(char *const *names, int n) {
     if (!sel_on()) return;
     if (!exists("/system/etc/selinux/plat_sepolicy.cil") || !exists("/vendor/etc/selinux/vendor_sepolicy.cil") || !exists("/system/bin/secilc")) sel_fail("nosplit");
-    if (!exists(SEL_HOME)) sel_fail("nohome");
+    for (size_t i = 0; i < 2 && !sel_home_dir; i++) if (exists(SEL_HOMES[i])) sel_home_dir = SEL_HOMES[i];
+    if (!sel_home_dir) sel_fail("nohome");
 
     static const struct { const char *name, *type; } DISK[] = {
         {"userdata", "userdata_block_device"}, {"metadata", "metadata_block_device"}, {"misc", "misc_block_device"},
@@ -290,12 +293,15 @@ static void sel_setup(char *const *names, int n) {
     sel_rebind();
     sel_home();
     sel_mounts();
-    sel_out = fopen(NEWROOT SEL_LIST, "we");
+    char p[128];
+    snprintf(p, sizeof p, NEWROOT "%s/labels", sel_home_dir);
+    sel_out = fopen(p, "we");
     if (!sel_out) sel_fail("list");
     sel_covers();
     sel_nodes();
-    sel_put(SEL_T("bpfloader_exec"), SEL_HOME "/vmsel");
-    if (access(NEWROOT SEL_HOME "/bpfmaps", F_OK) == 0) sel_put(SEL_T("bpfloader_exec"), SEL_HOME "/bpfmaps");
+    snprintf(p, sizeof p, "%s/vmsel", sel_home_dir);
+    sel_put(SEL_T("bpfloader_exec"), p);
+    if (exists("/postinstall/bpfmaps")) sel_put(SEL_T("bpfloader_exec"), "/postinstall/bpfmaps");
     if (fclose(sel_out) != 0) sel_fail("list");
     say("VMSEL on labels=%d", sel_count);
 }
@@ -343,8 +349,14 @@ static int sel_labels(const char *list) {
 }
 
 static int sel_main(void) {
-    int r = sel_labels(SEL_LIST);
-    unlink(SEL_LIST);
-    unlink(SEL_HOME "/vmsel");
+    char list[64], self[64];
+    size_t i = 0;
+    do {
+        snprintf(list, sizeof list, "%s/labels", SEL_HOMES[i]);
+        snprintf(self, sizeof self, "%s/vmsel", SEL_HOMES[i]);
+    } while (access(list, F_OK) < 0 && ++i < 2);
+    int r = sel_labels(list);
+    unlink(list);
+    unlink(self);
     return r;
 }
