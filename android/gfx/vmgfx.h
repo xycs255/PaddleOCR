@@ -22,7 +22,7 @@ int vmgfx_set_display_modes(int width, int height, const int* fps, int count, in
 // 客户机现在的刷新率。异步合成的栅栏由渲染器的 vsync 线程放行（一开始 60 Hz）：客户机换到 120 Hz 而这里没跟上，
 // 画面还是只有 60 帧。没有虚拟机连着时不管；每台连上时先回到 60。
 void vmgfx_set_vsync(int hz);
-// 这个库有哪些后加的功能：1 = 录屏，2 = 横的显示窗口里把画面转正，4 = 显示模式表，8 = 传感器和定位，16 = 相机（老库没有这个函数，调用方当 0）
+// 这个库有哪些后加的功能：1 = 录屏，2 = 横的显示窗口里把画面转正，4 = 显示模式表，8 = 传感器和定位，16 = 相机，32 = 虚拟基带（老库没有这个函数，调用方当 0）
 int vmgfx_caps(void);
 // 手机的传感器、定位给虚拟机。虚拟机里的驱动连过来、说话、断开时调 fn（在 vmgfx_run 的线程里，拿着锁：里面不能等别的线程）：
 //   text 在 OPEN / CLOSE 时是服务名（sensors、vmsens、gps、camera、camera:name=…），MSG 时是驱动说的那句话。id 是这条连接，断开后不再用。
@@ -50,6 +50,9 @@ int vmgfx_cam_frame(int id, unsigned long long offset, int w, int h, int rgba, c
 // 「；取回 N 次 N MB，平均 N.N ms，最长 N ms，没等到 N」（老内核不会送：「；内核不会送回」，那时别的都算「没有内容」）。
 // 从最近一台虚拟机连上起累计，取了不清零。返回写入长度，放不下返回 -1
 int vmgfx_cam_stats(char* out, int size);
+// 虚拟基带：给 15 位的 IMEI 就开，NULL 或空的就关（一开始是关的）。对下一台连上的虚拟机生效，连着的不变。
+// 返回 0；号码不对（要 15 位、校验位对、不全是 0）返回 -EINVAL，这时算关。日志里不写号码
+int vmgfx_set_modem(const char* imei);
 // 往虚拟机的触摸屏（内核 vmgfx-touch 设备）送 count 个输入事件，每个 8 字节：
 // u16 type, u16 code, s32 value（和 struct input_event 后半截一样，小端）。坐标范围 0..32767。
 // 虚拟机没连上时返回 -1。

@@ -24,6 +24,7 @@
 // 「VMGPU FAIL <原因>」然后关机，见 gpu_turnip_check()；vm.gpu.selftest=1|only 时跑 GPU 自检（only 跑完关机），见 gpu_selftest()。
 // 内核能力：vm.kcheck=only 时只跑 /kcheck 就关机，见 kernel_check()。
 // 厂商整套系统：App 在 initramfs 里放了 /rom/plan 时照它挂 /my_product 这些分区，见 rom.h。
+// 手机信息：App 在 initramfs 里放了 /id/props 时把型号、序列号追加到最后读的那份 build.prop，虚拟基带也由它打开，见 id.h。
 // 补空的 BPF 表：安卓 15 起，bpfloader 后面接着跑 /bpf/bpfmaps，见 bpf_maps_rc()。
 // 屏幕刷新率（docs/refresh-rate.md）：vm.fps.modes=1 时给 vendor 的 hwc3 换上改了六条指令的副本；GPU 直通时也要改它（等栅栏），见 hwc_patch()。
 //
@@ -108,6 +109,10 @@ static void die(const char *fmt, ...) {
 // 这几个版本只能开官方模拟器的整套镜像，和 14 起的差别按 vendor 的 API 版本分：29–33 时是这个数，其余（14 起、认不出）是 0。
 // 所有「旧版才做」的事都要先看它，这样 14 起走的路和以前完全一样。
 static int old_api;
+
+// 用户打开了虚拟基带，并且要改的都改成了（见 id.h 的 id_modem）：基带服务不停，清单里的基带接口不删
+static int with_modem;
+#define RADIO_HAL (with_modem ? "（留着基带接口）" : "android.hardware.radio")
 
 // 从 build.prop 文本里取一个整数，没有返回 0
 static int prop_int(const char *text, const char *key) {
@@ -276,6 +281,7 @@ static size_t old_codec(char *out, size_t sz, size_t used) {
 }
 
 static void rom_props(const char *extra, size_t used);   // 见 rom.h
+static void id_props(const char *extra, size_t used);    // 见 id.h
 
 // 内核命令行里的 vm.prop.<名字>=<值>：追加到 vendor 的 build.prop（拷到 tmpfs 再绑定，镜像不改）。
 // 用来按运行环境调参数，例如云端软件模拟太慢时放宽 apexd 等 dm 设备的超时。
@@ -304,7 +310,8 @@ static void prop_overrides(void) {
         int w = snprintf(extra + used, sizeof extra - used, "%s\n", p + 8);
         if (w < 0 || (size_t)w >= sizeof extra - used) die("vm.prop 太多");
         used += w;
-        say("属性 %s", p + 8);
+        // 序列号不进日志，只写名字
+        say("属性 %.*s", (int)(strncmp(p + 8, "ro.serialno=", 12) && strncmp(p + 8, "ro.boot.serialno=", 17) ? strlen(p + 8) : strcspn(p + 8, "=")), p + 8);
     }
 
     if (old_api) used = old_props(extra, sizeof extra, used);
@@ -314,6 +321,7 @@ static void prop_overrides(void) {
     append_props("/system/build.prop", "system_build.prop", extra, used);
     append_props("/vendor/build.prop", "vendor_build.prop", extra, used);
     rom_props(extra, used);
+    id_props(extra, used);
 }
 
 // 把 vendor 里某个 .rc 文件中的服务标成 disabled（拷到 tmpfs 改好再绑定，镜像不改）。
@@ -854,7 +862,7 @@ static void old_services(void) {
         { 29, 33, "/vendor/etc/init/android.hardware.biometrics.fingerprint@2.1-service.rc", "vendor.fps_hal" },
     };
     for (size_t i = 0; i < sizeof S / sizeof S[0]; i++)
-        if (old_api >= S[i].from && old_api <= S[i].to) disable_service(S[i].rc, S[i].name);
+        if (old_api >= S[i].from && old_api <= S[i].to && !(with_modem && strstr(S[i].name, "ril-daemon"))) disable_service(S[i].rc, S[i].name);
     // 10、11 的 vendor 自己有个 DHCP 客户端管 eth0，地址又要系统的以太网服务来配，两边会抢；让系统那边管
     if (old_api <= 30) replace_in_rc_x(RC, "init-net.rc", "start ranchu-net", "# vinit", 1);
 }
@@ -899,7 +907,7 @@ static int old_manifest(void) {
     const char *path = exists("/vendor/etc/vintf/manifest.xml") ? "/vendor/etc/vintf/manifest.xml" : "/vendor/manifest.xml";
     static char buf[256 * 1024];
     char src[256];
-    strip_hals(path, "manifest-no-radio.xml", "android.hardware.radio", 0);
+    strip_hals(path, "manifest-no-radio.xml", RADIO_HAL, 0);
     strip_hals(path, "manifest-no-camera.xml", "android.hardware.camera.provider", 0);
     snprintf(src, sizeof src, NEWROOT "%s", path);
     return slurp(src, buf, sizeof buf) < 0 ? -1 : manifest_kernel_level(buf);
@@ -1619,6 +1627,8 @@ static void old_env(void) {
     setenv("INIT_STARTED_AT", ms, 1);
 }
 
+#include "id.h"    // 手机信息 /id/props
+
 static const char FSTAB[] =
     "# 虚拟机用的 fstab（vinit 生成），system/vendor/product/system_ext/system_dlkm/metadata 已在第一阶段挂好\n"
     "/dev/block/by-name/userdata /data ext4 noatime,nosuid,nodev,errors=panic wait,quota,latemount,formattable\n";
@@ -1632,6 +1642,7 @@ static void setup_root(int turnip) {
     static char props[256 * 1024];
     if (slurp(NEWROOT "/vendor/build.prop", props, sizeof props) > 0) old_api = old_api_of(prop_sdk(props));
     if (old_api) say("vendor 是 API %d：按安卓 10–13 的官方模拟器镜像处理", old_api);
+    id_load();
     // 10、11 没有 /second_stage_resources（12 才有）；10 的 /apex 要第一阶段挂好，11 起第二阶段自己挂
     if (!old_api || exists("/second_stage_resources"))
         must_mount("tmpfs", NEWROOT "/second_stage_resources", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=0755,uid=0,gid=0");
@@ -1657,6 +1668,8 @@ static void setup_root(int turnip) {
     say("已替换 /vendor/etc/fstab.%s", hw);
     prop_overrides();
     rom_users();
+    id_reset();
+    with_modem = id_modem();
     if (turnip) gpu_turnip_install();
     hwc_patch(turnip);
     old_sdcard();
@@ -1672,7 +1685,7 @@ static void setup_root(int turnip) {
     // 所以把指纹功能声明成不可用，system_server 就不启动指纹服务，也就没人去要这个 HAL
     if (!old_api) {
         camera_hals(camera_lens());
-        disable_service("/vendor/etc/init/rild_goldfish.rc", "vendor.ril-daemon");
+        if (!with_modem) disable_service("/vendor/etc/init/rild_goldfish.rc", "vendor.ril-daemon");
     }
     static const char NO_FP[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n"
         "    <unavailable-feature name=\"android.hardware.fingerprint\" />\n</permissions>\n";
@@ -1684,7 +1697,7 @@ static void setup_root(int turnip) {
     // 系统就不会开机弹「设备出现内部问题」（原因和做法见 vintf_cover_matrix 上面的注释；vm.vintf_kernel=0 关掉）
     int vintf_k = vintf_kernel_on();
     int tlevel = old_api ? old_manifest()
-        : strip_hals("/vendor/etc/vintf/manifest.xml", "vendor-manifest.xml", "android.hardware.radio", vintf_k);
+        : strip_hals("/vendor/etc/vintf/manifest.xml", "vendor-manifest.xml", RADIO_HAL, vintf_k);
     if (vintf_k) vintf_cover_matrix(tlevel);
     // 安卓 14 的 init.rc 在 post-fs-data 阶段写死 setprop sys.use_memfd false，会盖掉 build.prop 里的 true。
     // 不用 memfd 就得有 /dev/ashmem，主线内核没有，system_server 起传感器服务时 FMQ 建不出来直接崩
@@ -1832,6 +1845,8 @@ int main(int argc, char **argv) {
         if (symlink(p, l) < 0 && errno != EEXIST) die("symlink %s", l);
     }
     must_mount("proc", NEWROOT "/proc", "proc", 0, "hidepid=2,gid=3009");
+    // AOSP 的第一阶段也这么做。启动参数里有序列号、手机上的路径，应用读到就知道是虚拟机；init 自己是 root，照样能读
+    if (chmod(NEWROOT "/proc/cmdline", 0440) < 0) say("chmod /proc/cmdline：%s", strerror(errno));
     must_mount("sysfs", NEWROOT "/sys", "sysfs", 0, NULL);
     if (mount("selinuxfs", NEWROOT "/sys/fs/selinux", "selinuxfs", 0, NULL) < 0) say("挂不上 selinuxfs（%s）", strerror(errno));
     must_mount("tmpfs", NEWROOT "/mnt", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=0755,uid=0,gid=1000");

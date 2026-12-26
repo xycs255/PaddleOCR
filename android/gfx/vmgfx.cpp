@@ -65,6 +65,7 @@
 #endif
 
 #include "camframe.h"
+#include "modem_at.h"
 #include "vmgfx.h"
 
 namespace gfxstream {
@@ -685,6 +686,7 @@ class EchoPipe : public Pipe {
 // ---- 手机的传感器、定位给虚拟机用（用户在「隐私权限」里允许了才有数据，见 vmgfx.h）----
 // 这里只管收发，给不给、给什么都由 App 决定。gDevLock 也是 vsock 连接的锁：App 的线程发数据时要经过它，两把锁会互等
 std::recursive_mutex gDevLock;
+std::string gModemImei;  // vmgfx_set_modem 给的，下一台虚拟机用；空 = 没有虚拟基带。拿着 gDevLock 用
 std::map<int, class QemudPipe*> gDevs;  // 归 gDevLock 管
 int gDevNext = 1;
 std::atomic<int> gDevMask{0};
@@ -1172,6 +1174,7 @@ enum : uint16_t { kOpRequest = 1, kOpResponse = 2, kOpRst = 3, kOpShutdown = 4, 
 constexpr uint16_t kVsockStream = 1;
 constexpr uint64_t kHostCid = 2;
 constexpr uint32_t kQemudVsockPort = 5000;
+constexpr uint32_t kModemVsockPort = 5001;  // 虚拟基带（vinit 给 rild 的 -m5001）
 constexpr uint32_t kVsockBufAlloc = 256 * 1024;  // 主机这边的接收额度（数据收到就交给服务，不会真的攒）
 constexpr uint32_t kVsockChunk = 32 * 1024;
 
@@ -1197,9 +1200,35 @@ class VsockStream : public Sink {
     std::unique_ptr<Pipe> impl;
 };
 
+// 虚拟基带：rild 连过来的那一条。日志里只有次数，没有号码和命令
+class ModemPipe : public Pipe {
+  public:
+    ModemPipe(Sink* out, const std::string& imei, unsigned nth) : Pipe(out), mAt(imei), mOn(!imei.empty()), mNth(nth) {
+        if (loud()) mOn ? logf("基带：接上（第 %u 次）", mNth) : logf("基带：没有打开，接上不答");
+    }
+    void onData(const char* data, size_t len) override {
+        if (mOut->backlog() > kModemBacklog) return;  // 只发不收的不是 rild，别替它攒着
+        const std::string s = mAt.feed(data, len);
+        if (!s.empty()) mOut->send(s.data(), s.size());
+    }
+    void onGuestClose() override {
+        if (mOn && loud()) logf("基带：断开（答了 %u 条，不认识 %u 条）", mAt.answered, mAt.unknown);
+    }
+
+  private:
+    static constexpr size_t kModemBacklog = 64 * 1024;
+    bool loud() const { return mNth <= 1 || (mOn && (mNth <= 3 || (mNth & (mNth - 1)) == 0)); }  // 一直重连时越记越少
+    ModemAt mAt;
+    const bool mOn;
+    const unsigned mNth;
+};
+
 class Vsock {
   public:
-    explicit Vsock(Conn* conn) : mConn(conn) {}
+    explicit Vsock(Conn* conn) : mConn(conn) {
+        std::lock_guard<std::recursive_mutex> lock(mLock);
+        mImei = gModemImei;
+    }
     ~Vsock() { closeAll(); }
 
     void onPacket(const char* p, size_t n) {
@@ -1213,13 +1242,15 @@ class Vsock {
         auto it = mStreams.find(key);
         VsockStream* st = it == mStreams.end() ? nullptr : it->second.get();
         if (h.op == kOpRequest) {
-            if (st || h.dstPort != kQemudVsockPort) {
+            if (st || (h.dstPort != kQemudVsockPort && h.dstPort != kModemVsockPort)) {
                 ctrl(h.srcCid, h.srcPort, h.dstPort, kOpRst, 0, 0);
                 return;
             }
             auto ns = std::make_unique<VsockStream>(this, h.srcCid, h.srcPort, h.dstPort);
             st = ns.get();
             mStreams[key] = std::move(ns);
+            // 没打开虚拟基带时也接上、不答：回 RST 的话，虚拟机里的 rild 会马上重连，一直转
+            if (h.dstPort == kModemVsockPort) st->impl = std::make_unique<ModemPipe>(st, mImei, ++mModems);
             credit(st, h);
             packet(st, kOpResponse, 0, nullptr, 0);
             return;
@@ -1310,6 +1341,8 @@ class Vsock {
     }
 
     Conn* mConn;
+    std::string mImei;  // 这台虚拟机的；空 = 没有虚拟基带
+    unsigned mModems = 0;
     std::map<uint64_t, std::unique_ptr<VsockStream>> mStreams;
 };
 
@@ -1669,7 +1702,14 @@ extern "C" void vmgfx_set_vsync(int hz) {
     if (hz >= 1 && hz <= 1000 && connected()) g->renderer->setVsyncHz(hz);
 }
 
-extern "C" int vmgfx_caps(void) { return 1 | 2 | 4 | 8 | 16; }
+extern "C" int vmgfx_caps(void) { return 1 | 2 | 4 | 8 | 16 | 32; }
+
+extern "C" int vmgfx_set_modem(const char* imei) {
+    const bool off = !imei || !*imei, ok = off || ModemAt::imeiOk(imei);
+    std::lock_guard<std::recursive_mutex> lock(gDevLock);
+    gModemImei = off || !ok ? "" : imei;
+    return ok ? 0 : -EINVAL;
+}
 
 extern "C" void vmgfx_dev_listen(vmgfx_dev_fn fn) { gDevFn = fn; }
 

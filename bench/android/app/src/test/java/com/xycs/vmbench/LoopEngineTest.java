@@ -71,7 +71,7 @@ public class LoopEngineTest {
         + "loop() { for i in 1 2 3 4; do die zygote; sleep 0.05; done; }\n"
         + "desk() { echo 'init: processing action (sys.boot_completed=1) from (/x:1)'; }\n"
         + "echo 'init second stage started'; echo \"init: ... started service 'zygote' has pid 500\"; echo \"init: starting service 'bootanim'...\"\n" + body + "\nwhile :; do\n"
-        + "IFS= read -r -t 0.05 l || { [ $? -gt 128 ] && continue; exit 1; }\n"
+        + "IFS= read -r -t 0.05 p; r=$?; q=$q$p; [ $r -gt 128 ] && continue; [ $r = 0 ] || exit 1; l=$q; q=\n"
         + "case \"$l\" in *'/.run/'*'/go.sh'*) i=${l#*/.run/}; setsid sh " + e.shareDir() + "/.run/${i%%/*}/go.sh >/dev/null 2>&1 </dev/null & ;;\n"
         + "*'reboot -p'*) echo 'reboot: Power down'; exit 0;; *'su 0 reboot') exit 99;; esac\ndone\n").getBytes(StandardCharsets.UTF_8));
     assertTrue(f.setExecutable(true));

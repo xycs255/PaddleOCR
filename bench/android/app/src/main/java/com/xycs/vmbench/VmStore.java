@@ -355,10 +355,24 @@ public final class VmStore {
     d.mkdirs();
     VmConfig c = new VmConfig(d.getName(), d);
     c.name = name;
+    c.ident = renumber(new Identity());
     c.created = System.currentTimeMillis();
     c.save();
     vms.add(c);
     return c;
+  }
+
+  /** 换一套新编号，和现有的都不一样；原来那套不留 */
+  synchronized Identity renumber(Identity x) {
+    do x.renewAll();
+    while (numberTaken(x));
+    return x.forCopy();
+  }
+
+  /** 别的虚拟机已经用着这里面的哪个编号 */
+  synchronized boolean numberTaken(Identity x) {
+    for (VmConfig o : vms) if (o.ident != null && o.ident.clashes(x)) return true;
+    return false;
   }
 
   /** 连快照一起删。先改名（一下子就从列表里没了，删到一半被杀也不会留下缺文件的一台），再在后台慢慢删文件 */
@@ -406,6 +420,10 @@ public final class VmStore {
   public void factoryReset(VmConfig c) throws IOException {
     if (c.userdata().exists() && !c.userdata().delete()) throw new IOException("删不掉 /data");
     BootDoctor.Memory.forget(c.dir);
+    if (c.ident != null && !c.ident.nameDone.isEmpty()) {  // 编号不变，和真手机一样；写进去的设备名跟着 /data 没了
+      c.ident.nameDone = "";
+      c.save();
+    }
     prepareInitBoot(c);
   }
 
@@ -459,6 +477,9 @@ public final class VmStore {
     t.refresh = src.refresh;
     t.gpuMode = src.gpuMode;
     t.gpuSkiaVk = src.gpuSkiaVk;
+    // 机型照抄；编号换新的，不然两台在应用看来是同一部手机
+    t.ident = renumber(src.ident == null ? new Identity() : src.ident.copy());
+    t.ident.resetIds = true;
     // 传感器、定位、相机的选择不带过去：新的一台要用户自己再选一次
     try {
       File ib = BootLoader.initBoot(src.dir);
@@ -493,7 +514,14 @@ public final class VmStore {
       });
       h.fill(t, maxCpus(), totalRamMb());
       t.name = freeName(h.name);
-      return adopt(t);
+      // 编号跟着备份走，和导出时是同一部手机；旧备份里没有就给新的，这部手机上已经有一台用着的也换新的
+      t.ident = h.ident();
+      boolean taken = t.ident != null && numberTaken(t.ident);
+      if (t.ident == null || taken) t.ident = renumber(t.ident == null ? new Identity() : t.ident);
+      if (taken) t.ident.resetIds = true;  // android_id 在 /data 里，不换的话应用还是认成同一部，和复制一台一样
+      VmConfig c = adopt(t);
+      c.renumbered = taken;
+      return c;
     } catch (IOException | RuntimeException | Error e) {
       deleteTree(t.dir);
       throw e;

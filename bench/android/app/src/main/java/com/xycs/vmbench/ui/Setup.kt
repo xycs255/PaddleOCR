@@ -90,6 +90,7 @@ object Setup {
         dpi = o.optInt("dpi")
         root = o.optString("root", VmConfig.ROOT_OFFICIAL)
         net = o.optBoolean("net", true)
+        model = o.optString("model")
       }
       vmId = null
       createError = null
@@ -120,7 +121,7 @@ object Setup {
     if (!engine.downloading) engine.dlError = null  // 上次断网 / 暂停留下的，不清掉就不会自己开始下
     val d = AppState.draft
     savePlan(JSONObject().put("name", d.name).put("system", d.system).put("cloneFrom", d.cloneFrom ?: "")
-      .put("cpus", d.cpus).put("memMb", d.memMb).put("res", d.res).put("dpi", d.dpi).put("root", d.root).put("net", d.net)
+      .put("cpus", d.cpus).put("memMb", d.memMb).put("res", d.res).put("dpi", d.dpi).put("root", d.root).put("net", d.net).put("model", d.model)
       .put("welcome", fromWelcome).toString())
     AppState.go(Route.Preparing)
   }
@@ -174,6 +175,7 @@ internal fun createFromDraft(done: (VmConfig) -> Unit) {
         c.dpi = d.dpi
         c.root = if (d.root == VmConfig.ROOT_NONE || BootLoader.canPatch(store.ctx, d.root)) d.root else VmConfig.ROOT_NONE
         c.net = d.net
+        c.ident.use(DeviceModels.find(d.model))
         c.save()
         try {
           store.prepareInitBoot(c)

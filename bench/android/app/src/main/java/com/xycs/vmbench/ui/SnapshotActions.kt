@@ -169,7 +169,7 @@ internal fun exportBackup(c: VmConfig, s: SnapshotStore.Snap? = null) {
   }
   AppState.confirm(
     "导出备份", "把" + (if (s == null) "这台现在的样子" else "快照「${s.name}」") + "存成一个文件，换手机、重装 App 以后能用「从备份导入」再建出来。\n\n" +
-      "备份没有加密，里面有这台的全部内容和登录的账号，请放好。压缩和检查要几分钟以上，中途可以取消。" + if (s == null) fsNote(fs) else "",
+      "备份没有加密，里面有这台的全部内容、登录的账号和序列号，请放好。压缩和检查要几分钟以上，中途可以取消。" + if (s == null) fsNote(fs) else "",
     "选位置",
   ) {
     AppState.host.createDoc(VmBackup.fileName(c.name)) { uri ->

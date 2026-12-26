@@ -70,6 +70,13 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_xycs_vmbench_VmGfx_nativeCamStats(
     return env->NewStringUTF(vmgfx_cam_stats(buf, sizeof(buf)) < 0 ? "" : buf);
 }
 
+extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_nativeSetModem(JNIEnv* env, jclass, jstring imei) {
+    const char* s = imei ? env->GetStringUTFChars(imei, nullptr) : nullptr;
+    const int r = vmgfx_set_modem(s);
+    if (s) env->ReleaseStringUTFChars(imei, s);
+    return r;
+}
+
 extern "C" JNIEXPORT void JNICALL Java_com_xycs_vmbench_VmGfx_stop(JNIEnv*, jclass) { vmgfx_stop(); }
 
 extern "C" JNIEXPORT void JNICALL Java_com_xycs_vmbench_VmGfx_logFile(JNIEnv* env, jclass, jstring path) {

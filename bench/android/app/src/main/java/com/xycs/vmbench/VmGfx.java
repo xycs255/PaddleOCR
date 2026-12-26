@@ -51,6 +51,9 @@ final class VmGfx {
   // 虚拟机那边收到多少画面缓冲的更新（v150）。同样可能没有
   private static native String nativeCamStats();
 
+  // 虚拟基带（v161）。同样可能没有
+  private static native int nativeSetModem(String imei);
+
   /** 虚拟机的传感器、定位、相机驱动说的话交给谁 */
   static volatile DevHub devices;
   static volatile CamHub camera;
@@ -100,7 +103,7 @@ final class VmGfx {
     return (caps() & CAP_DEVICES) != 0;
   }
 
-  private static final int CAP_RECORD = 1, CAP_ROTATE = 2, CAP_MODES = 4, CAP_DEVICES = 8, CAP_CAMERA = 16;
+  private static final int CAP_RECORD = 1, CAP_ROTATE = 2, CAP_MODES = 4, CAP_DEVICES = 8, CAP_CAMERA = 16, CAP_MODEM = 32;
 
   private static Thread thread;
   private static String error;
@@ -123,6 +126,8 @@ final class VmGfx {
   /** 单测看：最后一次给的模式表、说的刷新率；null / 0 = 没给过 */
   static volatile String testModes;
   static volatile int testVsync;
+  /** 单测看：最后一次给虚拟基带的 IMEI；null = 关着 */
+  static volatile String testModem;
   /** 单测看：现在写哪份日志 */
   static volatile File testLog;
 
@@ -183,6 +188,16 @@ final class VmGfx {
     }
     error = null;
     return sock.getPath();
+  }
+
+  /**
+   * 下一台连上的虚拟机有没有虚拟基带：给 IMEI 就开，null 就关。每次开机都要说一次，免得上一台的留着。
+   * 返回这次真的开了没有（老的渲染器库没有，或者号码不对，就是没开）
+   */
+  static synchronized boolean setModem(String imei) {
+    testModem = (caps() & CAP_MODEM) == 0 ? null : imei;
+    if (fake != null || (caps() & CAP_MODEM) == 0) return testModem != null;
+    return nativeSetModem(imei) == 0 && imei != null;
   }
 
   /** 渲染器（和画面缓冲服务）的日志从现在起接着写这个文件。没有渲染器库时不做事 */
@@ -289,7 +304,7 @@ final class VmGfx {
   }
 
   private static int caps() {
-    if (fake != null) return CAP_MODES | CAP_DEVICES | CAP_CAMERA;
+    if (fake != null) return CAP_MODES | CAP_DEVICES | CAP_CAMERA | CAP_MODEM;
     if (!loaded) return 0;
     try {
       return capsNative();

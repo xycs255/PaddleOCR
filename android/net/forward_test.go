@@ -1,6 +1,7 @@
 package virtualnetwork
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
@@ -8,6 +9,8 @@ import (
 	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -103,6 +106,64 @@ func TestVmnetForwardReachesGuest(t *testing.T) {
 	}
 	if _, err := net.DialTimeout("tcp", local, time.Second); err == nil {
 		t.Fatal("still open")
+	}
+}
+
+// 换了网卡地址（-mac）：DHCP 仍然给 192.168.127.2，回的帧发到新地址；网关问 ARP 也认得它
+func TestVmnetDhcpFollowsMac(t *testing.T) {
+	for _, s := range []string{"5a:94:ef:e4:0c:ee", "02:1a:2b:3c:4d:5e"} {
+		mac, _ := net.ParseMAC(s)
+		vn, err := New(&types.Configuration{MTU: 1500, Subnet: "192.168.127.0/24", GatewayIP: "192.168.127.1",
+			GatewayMacAddress: "5a:94:ef:e4:0c:dd", DHCPStaticLeases: map[string]string{"192.168.127.2": s}, Protocol: types.BessProtocol})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		ln, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: dir + "/s", Net: "unixpacket"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			if c, e := ln.Accept(); e == nil {
+				_ = vn.AcceptBess(ctx, c)
+			}
+		}()
+		g, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: dir + "/s", Net: "unixpacket"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolUDP, SrcIP: net.IPv4zero.To4(), DstIP: net.IPv4bcast.To4()}
+		udp := &layers.UDP{SrcPort: 68, DstPort: 67}
+		_ = udp.SetNetworkLayerForChecksum(ip)
+		b := gopacket.NewSerializeBuffer()
+		if err := gopacket.SerializeLayers(b, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true},
+			&layers.Ethernet{SrcMAC: mac, DstMAC: layers.EthernetBroadcast, EthernetType: layers.EthernetTypeIPv4}, ip, udp,
+			&layers.DHCPv4{Operation: layers.DHCPOpRequest, HardwareType: layers.LinkTypeEthernet, HardwareLen: 6, Xid: 7, ClientHWAddr: mac,
+				Options: layers.DHCPOptions{layers.NewDHCPOption(layers.DHCPOptMessageType, []byte{byte(layers.DHCPMsgTypeDiscover)})}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.Write(b.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		_ = g.SetReadDeadline(time.Now().Add(5 * time.Second))
+		for buf := make([]byte, 2000); ; {
+			n, err := g.Read(buf)
+			if err != nil {
+				t.Fatal("没等到 DHCP 的回复", err)
+			}
+			p := gopacket.NewPacket(buf[:n], layers.LayerTypeEthernet, gopacket.Default)
+			d, ok := p.Layer(layers.LayerTypeDHCPv4).(*layers.DHCPv4)
+			if !ok {
+				continue
+			}
+			if !d.YourClientIP.Equal(net.IPv4(192, 168, 127, 2)) || !bytes.Equal(d.ClientHWAddr, mac) {
+				t.Fatalf("分到 %v", d.YourClientIP)
+			}
+			break
+		}
+		_ = g.Close()
 	}
 }
 

@@ -180,6 +180,12 @@ fun NewVmHardwareScreen() {
       val d = AppState.draft
       ScreenParts(d.res, d.dpi, true, { if (VmStore.isFollow(d.res) != VmStore.isFollow(it)) d.dpi = 0; d.res = it }, { d.dpi = it })
     }
+    item("kind") {
+      val d = AppState.draft
+      ListGroup(Modifier.padding(top = 8.dp)) {
+        ListRow("机型", "应用看到的是什么手机", value = DeviceModels.find(d.model)?.title ?: SAME_AS_SYSTEM, icon = Ic.Phone, chevron = true, divider = false, onClick = { chooseDraftModel(d) })
+      }
+    }
     item("net") {
       val d = AppState.draft
       Column {

@@ -107,6 +107,7 @@ private fun DoneCard(c: VmConfig) {
       Column(Modifier.weight(1f)) {
         Txt("导入好了", Ty.Note)
         Txt(listOfNotNull(c.name, f?.first).joinToString(" · "), Ty.Small, p.grey)
+        if (c.renumbered) Txt("这部手机上已经有一台用着同样的编号，所以换了新的，有的应用可能要重新登录", Ty.Small, p.ink)
         if (f?.second == true) Txt("还没下载系统镜像，到首页下载完才能开机", Ty.Small, p.ink)
       }
       AppIcon(Ic.Check, null, p.green, Dim.IconRow)

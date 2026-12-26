@@ -1,5 +1,6 @@
 // 传感器、定位的服务（vmgfx.h 的 vmgfx_dev_*）：真的 vmgfx，这里当虚拟机，照 goldfish 驱动的样子从 vsock 和 goldfish pipe 连过去。
 // 消息的样子来自驱动的源码（sensors：hal 的 qemud 协议；gps：gnss_hw_conn）。由 check-gfx.sh 运行。
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +51,7 @@ struct Hdr {
 struct Guest {
     int fd = -1;
     uint32_t alloc = 65536;
+    uint32_t to = 5000;  // 主机的端口
     uint64_t base = 1 << 20;  // 相机的画面放在哪里
     std::string block;
     uint32_t biggest = 0;
@@ -69,7 +71,7 @@ struct Guest {
         if (write(fd, b.data(), b.size()) != (ssize_t)b.size()) perror("write");
     }
     void vs(uint32_t port, uint16_t op, const std::string& d = "", uint32_t fwd = 0) {
-        Hdr h{3, 2, port, 5000, (uint32_t)d.size(), 1, op, 0, alloc, fwd};
+        Hdr h{3, 2, port, to, (uint32_t)d.size(), 1, op, 0, alloc, fwd};
         msg(0, kVsock, std::string((char*)&h, sizeof h) + d);
     }
     void open(uint32_t port, const std::string& name) { vs(port, 1), vs(port, 5, "pipe:qemud:" + name + std::string(1, '\0')); }
@@ -100,6 +102,61 @@ struct Guest {
 };
 
 static int send(int id, const std::string& s) { return vmgfx_dev_send(id, s.data(), (int)s.size()); }
+
+// 虚拟基带：rild 连 vsock 5001（vmgfx_set_modem）。连着 5000 的那些不受影响
+static void modem(const std::string& sock) {
+    static const char imei[] = "001001001234563";  // 001 是测试用的号段
+    CHECK((vmgfx_caps() & 32) != 0);
+    take();  // 上一台断开时的
+    {
+        Guest g(sock);  // 没打开：接上，不答，也不断开
+        g.to = 5001, g.vs(40, 1), g.vs(40, 5, "ATE0Q0V1\r"), g.vs(40, 5, "AT+CGSN\r");
+        CHECK(g.read(1000) == "");
+        CHECK(vmgfx_set_modem(imei) == 0);  // 开着的虚拟机不变
+        g.vs(40, 5, "AT\r"), g.vs(41, 1), g.vs(41, 5, "AT\r");
+        CHECK(g.read() == "");
+        g.vs(40, 4);
+        CHECK(g.read() == "40[断] ");
+        g.to = 5002, g.vs(42, 1);  // 别的端口还是没有
+        CHECK(g.read() == "42[断] ");
+        g.to = 5000, g.open(43, "gps");
+        CHECK(g.read() == "" && take() == "+gps ");
+    }
+    CHECK(take() == "-gps ");
+    {
+        Guest g(sock);
+        g.to = 5001, g.vs(40, 1), g.vs(40, 5, "ATE0Q0V1\rAT+CG"), g.vs(40, 5, "SN\r");
+        CHECK(g.read(1000) == std::string("40=\r\nOK\r\n 40=\r\n") + imei + "\r\n\r\nOK\r\n ");
+        for (int i = 0; i < 200; i++) g.vs(40, 4), g.vs(40, 1);  // 一直重连：都接，日志见最后
+        g.vs(40, 5, "AT+CPIN?\r");
+        const std::string s = g.read(), last = "40=\r\n+CME ERROR: 10\r\n ";
+        CHECK(s.size() > last.size() && s.substr(s.size() - last.size()) == last);
+        // 只问不收：攒到一定的数就不再答，不会一直长
+        g.alloc = 0, g.vs(41, 1);
+        std::string many;
+        for (int i = 0; i < 1000; i++) many += "AT+CSQ\r";
+        for (int i = 0; i < 200; i++) g.vs(41, 5, many);
+        g.alloc = 1 << 30, g.vs(41, 6);
+        const std::string got = g.read(1000);
+        CHECK(got.size() > 64 * 1024 && got.size() < 1024 * 1024);
+        g.vs(41, 5, "AT\r");
+        CHECK(g.read() == "41=\r\nOK\r\n ");
+        CHECK(vmgfx_set_modem(nullptr) == 0);
+    }
+    {
+        Guest g(sock);  // 关了以后的下一台
+        g.to = 5001, g.vs(40, 1), g.vs(40, 5, "AT\r");
+        CHECK(g.read(1000) == "");
+    }
+    for (const char* bad : {"001001001234564", "1", "000000000000000"}) CHECK(vmgfx_set_modem(imei) == 0 && vmgfx_set_modem(bad) == -EINVAL);
+    {
+        Guest g(sock);  // 号码不对 = 关
+        g.to = 5001, g.vs(40, 1), g.vs(40, 5, "AT\r");
+        CHECK(g.read(1000) == "");
+    }
+    CHECK(vmgfx_set_modem("") == 0);
+    CHECK(take() == "");
+}
 
 int main() {
     char dir[] = "/tmp/vmdevXXXXXX";
@@ -204,6 +261,7 @@ int main() {
         for (size_t p = 0; (p = all.find("+gps -gps ", p)) != std::string::npos; p += 10) n++;
         CHECK(n == 300);
     }
+    modem(sock);
     vmgfx_stop();
     unlink(sock.c_str());
     rmdir(dir);
