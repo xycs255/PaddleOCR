@@ -393,6 +393,25 @@ public class RomImportTest {
     assertFalse(e.boost.desc().contains("自动关掉了"));
   }
 
+  /** SELinux 选了严格、没开成：算严格的，加速不跟着记一次。退回宽容后也没开成的那次照记 */
+  @Test public void aStrictFailureIsNotTheBoostsFault() throws Exception {
+    stock();
+    VmConfig c = vm(install());
+    e.boost.set(1);
+    e.setRunMode(1);
+    e.setSelinux(c, SelinuxMode.STRICT);
+    kernel("case \"$*\" in *vm.selinux=strict*) echo 'init second stage started'; echo 'VMSEL on labels=3'; echo 'VMSEL labels ok=3 bad=0'; echo 'Kernel panic - not syncing: z'; exit 134;; esac; exit 3");
+    e.start(c);
+    until(() -> read("boots").split("\n").length >= 2 && !e.busy && !e.running());
+    String[] b = read("boots").split("\n");
+    assertEquals(2, b.length);
+    assertTrue(b[0], b[0].contains(" vm.selinux=strict") && b[0].contains(" cohost_pin=1 "));
+    assertTrue(b[1], !b[1].contains("vm.selinux") && b[1].contains(" cohost_pin=1 "));
+    assertNotNull(e.selinuxRecord(c));
+    assertEquals("只有第二次算", 1, e.boost.level());
+    assertFalse(e.boost.desc(), e.boost.desc().contains("自动关掉了"));
+  }
+
   /** 减负关了：清单里就没有那两样，导入过的不用重来；同址模式才带治卡顿的几个内核参数，自己写了同名的以它为准 */
   @Test public void theSwitchAndTheUsersOwnArguments() throws Exception {
     stock();

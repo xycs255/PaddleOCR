@@ -11,7 +11,7 @@
 //
 // 标签：vinit 换过的文件是策略加载前建在 tmpfs、initramfs 里的，加载后标签不对。这里先把每个文件「被盖住的原文件」的标签记下来
 // （/postinstall/labels），init 一进 early-init 就在 vm_ctl 域里跑 vmsel（vinit 自己的副本，--labels）照单子改回去。
-// 单子是从挂载表里算的，以后别处多盖一个文件不用改这里。放 /postinstall 的道理见 bpf_maps_rc；安卓 10 没有这个目录，放 /oem（一样是空的）。
+// 单子是从挂载表里算的，以后别处多盖一个文件不用改这里。单子里还有「overlay 到哪 来源…」，见 sel_overlays()。放 /postinstall 的道理见 bpf_maps_rc；安卓 10 没有这个目录，放 /oem（一样是空的）。
 //
 // App 要认的行：VMSEL on labels=<数>、VMSEL labels ok=<数> bad=<数>、VMSEL FAIL <原因>（随后关机，App 改用宽容）
 #ifndef SEL_DIR
@@ -73,7 +73,7 @@ static void sel_extend(const char *path, const char *copy, const char *const *mo
 
 // ---- 挂载表 ----
 
-struct sel_mnt { char *root, *at, *type; };
+struct sel_mnt { char *root, *at, *type, *opts; };
 static struct sel_mnt sel_m[1024];
 static int sel_n;
 
@@ -89,8 +89,8 @@ static void sel_mounts(void) {
         *dash = 0;
         for (char *t = strtok_r(l, " ", &sw); t && n < 5; t = strtok_r(NULL, " ", &sw)) w[n++] = t;
         if (n < 5 || sel_n == (int)(sizeof sel_m / sizeof *sel_m)) continue;
-        char *type = strtok_r(dash + 3, " ", &sw);
-        if (type) sel_m[sel_n++] = (struct sel_mnt){ w[3], w[4], type };
+        char *type = strtok_r(dash + 3, " ", &sw), *src = type ? strtok_r(NULL, " ", &sw) : NULL, *opts = src ? strtok_r(NULL, " ", &sw) : NULL;
+        if (type) sel_m[sel_n++] = (struct sel_mnt){ w[3], w[4], type, opts ? opts : "" };
     }
 }
 
@@ -138,6 +138,8 @@ static const char *const SEL_DEVS[][2] = {
     {"/dev/kgsl-3d0", SEL_T("gpu_device")}, {"/dev/vmbuf", SEL_T("gpu_device")},
     {"/dev/dma_heap", SEL_T("dmabuf_heap_device")}, {"/dev/dma_heap/system", SEL_T("dmabuf_system_heap_device")},
     {"/dev/ion", SEL_T("ion_device")}, {"/dev/hvc1", SEL_T("serial_device")},
+    // zram.h 在策略加载前建的：init 只会改成 block_device，ueventd 又碰不了还是 tmpfs 的块设备
+    {"/dev/block/zram0", SEL_T("ram_device")},
     {"/dev/binder", SEL_T("binder_device")}, {"/dev/hwbinder", SEL_T("hwbinder_device")}, {"/dev/vndbinder", SEL_T("vndbinder_device")},
 };
 static const char *const SEL_BASE[] = { "/dev", "/mnt", "/debug_ramdisk", "/second_stage_resources", "/apex", "/metadata", "/proc", "/sys" };
@@ -187,6 +189,30 @@ static void sel_nodes(void) {
     if (d) closedir(d);
     for (int i = 0; i < sel_n; i++)
         if (!strcmp(sel_m[i].at, NEWROOT "/metadata") && sel_ours(&sel_m[i])) { sel_put(SEL_T("metadata_file"), "/metadata"); break; }
+}
+
+// rom_do_overlay() 挂的叠加：内核除了查来读的人，还拿「当初挂它的人」再查一遍底下的文件（ovl_permission）。vinit 是策略加载前挂的，
+// 算 kernel，它读不了 /product/overlay 里的资源包（vendor_overlay_file；系统策略写明了不许，不能加规则），谁来读都会失败。
+// 所以让 vmsel 照原样重挂一遍：那以后「挂它的人」是 vm_ctl，后一遍不再拦，来读的人照样按自己的域查。
+// 厂商的 init 自己叠的那些算 init，它读得了，不用管。
+static void sel_overlays(void) {
+    static const char KEY[] = "lowerdir=" NEWROOT "/";
+    for (int i = 0; i < sel_n; i++) {
+        const char *at = sel_m[i].at, *low = strstr(sel_m[i].opts, KEY);
+        if (strcmp(sel_m[i].type, "overlay") || !sel_under(at, NEWROOT) || !low) continue;
+        int in = 0;
+        for (int k = 0; k < sel_n; k++) in |= sel_under(sel_m[k].at, at);
+        if (in) { say("VMSEL overlay %s 里面还有别的挂载，没有重挂", at + strlen(NEWROOT)); continue; }
+        fprintf(sel_out, "overlay %s ", at + strlen(NEWROOT));
+        sel_count++;
+        low += sizeof "lowerdir=" - 1;
+        for (size_t n = strcspn(low, ","); n;) {   // 每一层前面都有 NEWROOT，切换根以后没有了
+            size_t k = strcspn(low, ":,");
+            fprintf(sel_out, "%.*s%s", (int)(k - strlen(NEWROOT)), low + strlen(NEWROOT), k < n ? ":" : "\n");
+            low += k + (k < n);
+            n -= k + (k < n);
+        }
+    }
 }
 
 // ---- 改动 ----
@@ -251,18 +277,24 @@ static void sel_rebind(void) {
     if (k) { umount2(DIR_, MNT_DETACH); rmdir(DIR_); }
 }
 
-// sel_home_dir：vmsel、单子，和 bpf_maps_rc 原来绑在这里的程序
+// sel_home_dir：vmsel、单子，和 bpf_maps_rc()、rom_soc() 原来绑在这里的程序。这层 tmpfs 会盖住它们，BPF_DIR 里加了新的也要写进来
+static const char *const SEL_PROGS[] = { "bpfmaps", "romsoc" };
 static void sel_home(void) {
-    char home[64], dst[128];
-    int maps = sel_home_dir == SEL_HOMES[0] && access(NEWROOT "/postinstall/bpfmaps", F_OK) == 0;
+    char home[64], src[128], dst[128];
+    int had[sizeof SEL_PROGS / sizeof *SEL_PROGS];
+    for (size_t i = 0; i < sizeof had / sizeof *had; i++) {
+        snprintf(src, sizeof src, NEWROOT "/postinstall/%s", SEL_PROGS[i]);
+        had[i] = sel_home_dir == SEL_HOMES[0] && access(src, F_OK) == 0;
+    }
     snprintf(home, sizeof home, NEWROOT "%s", sel_home_dir);
     if (mount("tmpfs", home, "tmpfs", MS_NODEV, "mode=0755,size=16m") < 0) sel_fail("home");
-    const char *const F[][2] = { { SEL_SELF, "vmsel" }, { maps ? BPF_DIR "/bpfmaps" : NULL, "bpfmaps" } };
-    for (size_t i = 0; i < 2; i++) {
-        if (!F[i][0]) continue;
-        snprintf(dst, sizeof dst, "%s/%s", home, F[i][1]);
+    for (size_t i = 0; i <= sizeof had / sizeof *had; i++) {
+        if (i && !had[i - 1]) continue;
+        snprintf(src, sizeof src, "%s", SEL_SELF);
+        if (i) snprintf(src, sizeof src, BPF_DIR "/%s", SEL_PROGS[i - 1]);
+        snprintf(dst, sizeof dst, "%s/%s", home, i ? SEL_PROGS[i - 1] : "vmsel");
         int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0755);
-        if (out < 0 || sel_cat(out, F[i][0]) < 0 || fchmod(out, 0755) < 0 || close(out) < 0) sel_fail("home");
+        if (out < 0 || sel_cat(out, src) < 0 || fchmod(out, 0755) < 0 || close(out) < 0) sel_fail("home");
     }
 }
 
@@ -299,9 +331,13 @@ static void sel_setup(char *const *names, int n) {
     if (!sel_out) sel_fail("list");
     sel_covers();
     sel_nodes();
+    sel_overlays();
     snprintf(p, sizeof p, "%s/vmsel", sel_home_dir);
     sel_put(SEL_T("bpfloader_exec"), p);
-    if (exists("/postinstall/bpfmaps")) sel_put(SEL_T("bpfloader_exec"), "/postinstall/bpfmaps");
+    for (size_t i = 0; i < sizeof SEL_PROGS / sizeof *SEL_PROGS; i++) {
+        snprintf(p, sizeof p, "/postinstall/%s", SEL_PROGS[i]);
+        if (exists(p)) sel_put(SEL_T("bpfloader_exec"), p);
+    }
     if (fclose(sel_out) != 0) sel_fail("list");
     say("VMSEL on labels=%d", sel_count);
 }
@@ -332,8 +368,17 @@ static int sel_set(const char *path, const char *label, dev_t dev, int depth) {
     return bad ? -1 : 0;
 }
 
+// arg = 「到哪 来源:来源…」，见 sel_overlays()。选项和 rom_do_overlay() 的一样
+static int sel_again(char *arg) {
+    char opt[4096], *low = strchr(arg, ' ');
+    if (!low) return -1;
+    *low++ = 0;
+    if (snprintf(opt, sizeof opt, "redirect_dir=nofollow,userxattr,lowerdir=%s", low) >= (int)sizeof opt) { errno = E2BIG; return -1; }
+    return umount2(arg, MNT_DETACH) < 0 || mount("overlay-overlay", arg, "overlay", MS_RDONLY, opt) < 0 ? -1 : 0;
+}
+
 static int sel_labels(const char *list) {
-    static char buf[64 * 1024];
+    static char buf[256 * 1024];
     int ok = 0, bad = 0;
     if (slurp(list, buf, sizeof buf) <= 0) { say("VMSEL labels ok=0 bad=1 (list, errno %d)", errno); return 1; }
     char *save = NULL;
@@ -341,7 +386,7 @@ static int sel_labels(const char *list) {
         char *p = strchr(l, ' ');
         if (!p) continue;
         *p++ = 0;
-        if (sel_set(p, l, 0, 0) == 0) ok++;
+        if ((!strcmp(l, "overlay") ? sel_again(p) : sel_set(p, l, 0, 0)) == 0) ok++;
         else if (bad++ < 8) say("VMSEL label %s %s errno %d", l, p, errno);
     }
     say("VMSEL labels ok=%d bad=%d", ok, bad);

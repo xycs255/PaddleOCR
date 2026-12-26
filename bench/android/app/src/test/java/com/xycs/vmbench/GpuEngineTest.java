@@ -312,6 +312,20 @@ public class GpuEngineTest {
     assertTrue(what, ok.getAsBoolean());
   }
 
+  /** 一样停的，可是开着 SELinux 严格：已经怪它了，不再说直通可疑 */
+  @Test public void aHungStrictBootIsNotTheGpu() throws Exception {
+    e.setSelinux(c, SelinuxMode.STRICT);
+    kernelIs("echo 'init second stage started'; echo 'VMSEL on labels=3'; echo 'VMSEL labels ok=3 bad=0'; exec sleep 20", "exit 1");
+    e.start(c);
+    until("规则装上了", () -> e.exportLog().contains("VMSEL labels ok"));
+    org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMinutes(4));
+    e.forceStop();
+    idle();
+    assertNotNull(e.selinuxRecord(c));
+    assertNull(e.gpuFailure(c));
+    assertNull(e.gpuSoft(c));
+  }
+
   /** 等了很久没到桌面，自己停的：不算没成（下次还是直通），但要提一句，点一下能换；开成过一次就不再提 */
   @Test public void theUserStopsAHungBoot() throws Exception {
     kernelIs("exec sleep 20", "exit 1");

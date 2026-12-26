@@ -3036,7 +3036,7 @@ public final class VmEngine {
   }
 
   private void boostEnded(boolean asked, boolean host) {
-    String t = boost.ended(stage >= DONE, asked, !sawPowerDown && !explained(), host || bootTest);
+    String t = boost.ended(stage >= DONE, asked, !sawPowerDown && !explained(), host || bootTest || selBlamed);
     if (t == null) return;
     note(MakerBoost.TAG + t);
     toast(t);
@@ -3270,6 +3270,9 @@ public final class VmEngine {
     return w != null && w.giveUp != null;
   }
 
+  /** 刚结束的这次没到桌面，怪的是严格模式：厂商系统的加速（{@link #boostEnded}）不算没开好 */
+  private boolean selBlamed;
+
   /** 一次开机结束了：要不要算到严格头上。算就记下来，下一次用宽容 */
   private BootDoctor.Plan selEnded(VmConfig c, BootVerdict v, boolean reached, boolean asked) {
     SelinuxMode.Watch w = sel;
@@ -3371,6 +3374,7 @@ public final class VmEngine {
    * 由 {@link GpuGuard} 记下来，一次只怪一样。asked = 用户让它停 / 重启的：不算没成，也不用什么办法。
    */
   private void guardEnded(VmConfig c, boolean asked) {
+    selBlamed = false;
     CohostGuard g = guard;
     guard = null;
     GpuGuard gg = gpuGuard;
@@ -3394,6 +3398,7 @@ public final class VmEngine {
     // 要解开整个 ramdisk 才知道，没到桌面时才看
     if (!reached && !d.off.contains(BootDoctor.Remedy.RAMDISK) && BootLoader.patchedFamily(c.dir) != null) bootOn.add(BootDoctor.Remedy.RAMDISK);
     BootDoctor.Plan se = selEnded(c, v, reached, asked);  // 严格模式先退回宽容：不算自动恢复的次数，也不怪别的
+    selBlamed = se != null && !reached;
     if (asked) {
       if (se == null && (bootSlow || (v.stuck() || v.looping()) && !bootTest) && !reached && !d.measured) {
         BootDoctor.Remedy r = d.stalled(v, bootOn, at);
@@ -3422,7 +3427,7 @@ public final class VmEngine {
     android.content.SharedPreferences.Editor ed = store.prefs().edit().remove(GPU_BOOT).remove(GPU_RUN);
     long ms = SystemClock.elapsedRealtime() - gpuArmedAt;
     if (gg.reached()) ed.remove(GPU_SOFT + c.id);  // 开完了、也好好停了：以前那点疑问不用再提
-    else if (!bootMeasured && !v.stuck() && !v.systemFault() && gg.hung(asked, ms)) ed.putString(GPU_SOFT + c.id, new CohostGuard.Note(System.currentTimeMillis(), c.id, GpuGuard.hungText(ms, at)).toText());
+    else if (se == null && !bootMeasured && !v.stuck() && !v.systemFault() && gg.hung(asked, ms)) ed.putString(GPU_SOFT + c.id, new CohostGuard.Note(System.currentTimeMillis(), c.id, GpuGuard.hungText(ms, at)).toText());
     ed.apply();
   }
 

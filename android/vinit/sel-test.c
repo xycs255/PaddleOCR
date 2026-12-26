@@ -64,6 +64,7 @@ int main(int argc, char **argv) {
     mkdir(NEWROOT "/dev/block", 0755);
     write_file(NEWROOT "/dev/kgsl-3d0", "", 0);
     write_file(NEWROOT "/dev/loop-control", "", 0);
+    write_file(NEWROOT "/dev/block/zram0", "", 0);   // 冒充 zram_start()
     // 冒充 rom_add()：把 /vendor/etc/vintf 照原样另搭一层，多一个文件，只读
     mkdir(NEWROOT "/debug_ramdisk/add", 0755);
     mount("tmpfs", NEWROOT "/debug_ramdisk/add", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755");
@@ -71,12 +72,39 @@ int main(int argc, char **argv) {
     mount(NULL, NEWROOT "/debug_ramdisk/add", NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL);
     CHECK(mount(NEWROOT "/debug_ramdisk/add", NEWROOT "/system/etc/security", NULL, MS_MOVE, NULL) == 0, "%s", strerror(errno));
 
+    // 冒充 rom_do_overlay()：两处，后一处里面还盖着一个文件。product 不是单独分区的（GSI）没有
+    struct stat ps;
+    int lay = lstat(NEWROOT "/product", &ps) == 0 && S_ISDIR(ps.st_mode) && exists("/product/app") && exists("/product/etc");
+    if (lay) {
+        mkdir(NEWROOT "/mnt/vendor/my_company/app", 0755);
+        write_file(NEWROOT "/mnt/vendor/my_company/app/vm.apk", "x", 1);
+        static const char O[] = "redirect_dir=nofollow,userxattr,lowerdir=" NEWROOT "/mnt/vendor/my_company/%s:" NEWROOT "/product/%s";
+        for (int i = 0; i < 2; i++) {
+            char o[300], at[100];
+            snprintf(o, sizeof o, O, i ? "etc" : "app", i ? "etc" : "app");
+            snprintf(at, sizeof at, NEWROOT "/product/%s", i ? "etc" : "app");
+            CHECK(mount("overlay-overlay", at, "overlay", MS_RDONLY, o) == 0, "%s：%s", at, strerror(errno));
+        }
+        write_file(NEWROOT "/debug_ramdisk/over.xml", "y", 1);
+        CHECK(mount(NEWROOT "/debug_ramdisk/over.xml", NEWROOT "/product/etc/a.xml", NULL, MS_BIND, NULL) == 0, "%s", strerror(errno));
+    }
+
     static char props[256 * 1024];
     int old = slurp(NEWROOT "/vendor/build.prop", props, sizeof props) > 0 && old_api_of(prop_sdk(props)) > 0;   // 老系统没有 GPU 直通
     int post = exists("/postinstall");   // 安卓 10 没有
     if (!post) umount2(NEWROOT "/oem", MNT_DETACH);
     setup_root(!old);
     if (post) CHECK(mount(BPF_DIR, NEWROOT "/postinstall", NULL, MS_BIND, NULL) == 0, "%s", strerror(errno));
+    if (post) {   // 改 ro.soc.model 的那几条：宽容时和以前一个字不差，严格时换个写得了属性的域
+        static struct rom_line soc = { .verb = "prop", .w = { "ro.soc.model=vsoc_arm64" } };
+        static char got[1200], want[1200];
+        rom[0] = soc, rom_n = 1;
+        size_t n = rom_soc(got, sizeof got), k = 0;
+        rom_n = 0;
+        static const char *const ON[][2] = { { "sys.boot_completed=1", "hide" }, { "init.svc.zygote=restarting", "show" }, { "sys.system_server.start_count=*", "show" }, { "init.svc.surfaceflinger=restarting", "show" } };
+        for (int i = 0; i < 4; i++) k += snprintf(want + k, sizeof want - k, "\non property:%s\n    exec_background u:r:%s:s0 root root -- /postinstall/romsoc %s\n", ON[i][0], strict ? "vm_ctl" : "bpfloader", ON[i][1]);
+        CHECK(n == k && !strcmp(got, want), "%s", got);
+    }
     char *names[] = { "system", "vendor", "userdata", "init_boot" };
     fflush(stdout);
     int before = 0, after = 0;
@@ -97,6 +125,10 @@ int main(int argc, char **argv) {
     CHECK(has("system_file", "/mnt/vendor/my_company"), "my_*");
     CHECK(has("gpu_device", "/dev/kgsl-3d0") && has("loop_control_device", "/dev/loop-control"), "设备");
     if (post) CHECK(has("bpfloader_exec", "/postinstall/bpfmaps") && access(NEWROOT "/postinstall/bpfmaps", X_OK) == 0, "bpfmaps");
+    if (post) CHECK(has("bpfloader_exec", "/postinstall/romsoc") && access(NEWROOT "/postinstall/romsoc", X_OK) == 0, "romsoc");
+    CHECK(has("ram_device", "/dev/block/zram0"), "zram0");
+    if (lay) CHECK(strstr(list, "\noverlay /product/app /mnt/vendor/my_company/app:/product/app\n") && !strstr(list, "overlay /product/etc "), "%s", list);
+    if (lay) CHECK(has("system_file", "/product/etc/a.xml"), "叠加里面盖着的文件");
     CHECK(post ? has("postinstall_mnt_dir", "/postinstall") : has("oemfs", "/oem") && has("bpfloader_exec", "/oem/vmsel"), "%s", list);
     CHECK(!strstr(list, " /dev\n") && !strstr(list, " /mnt\n") && !strstr(list, "/debug_ramdisk"), "底下几层不归这里管");
     // 盖过的文件一个不漏，没有留在 initramfs 上的程序
@@ -144,6 +176,20 @@ int main(int argc, char **argv) {
     waitpid(pid, &st, 0);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "状态 %#x", st);
     CHECK(!strcmp(xa(NEWROOT "/vendor/etc/fstab.ranchu"), "u:object_r:vendor_configs_file:s0"), "%s", xa(NEWROOT "/vendor/etc/fstab.ranchu"));
+    if (lay) {   // 重挂过：来源里没有 NEWROOT 了，两层的东西都还在；里面盖着文件的那处没有动
+        static char m[512 * 1024];
+        slurp("/proc/self/mountinfo", m, sizeof m);
+        CHECK(strstr(m, ",lowerdir=/mnt/vendor/my_company/app:/product/app") && !strstr(m, "lowerdir=" NEWROOT "/mnt/vendor/my_company/app:"), "没有重挂");
+        CHECK(strstr(m, "lowerdir=" NEWROOT "/mnt/vendor/my_company/etc:"), "不该重挂");
+        int n = 0;
+        DIR *d = opendir(NEWROOT "/product/app");
+        for (struct dirent *e; d && (e = readdir(d));) n += e->d_name[0] != '.';
+        if (d) closedir(d);
+        CHECK(exists("/product/app/vm.apk") && n > 1, "两层的都要在，只有 %d 个", n);
+        CHECK(open(NEWROOT "/product/app/new", O_WRONLY | O_CREAT, 0644) < 0 && errno == EROFS, "%s", strerror(errno));
+        CHECK(!strcmp(xa(NEWROOT "/product/app/vm.apk"), "u:object_r:system_file:s0"), "%s", xa(NEWROOT "/product/app/vm.apk"));
+        CHECK(slurp(NEWROOT "/product/etc/a.xml", a, 3) == 1 && *a == 'y', "里面盖着的还在");
+    }
     if (post) CHECK(!strcmp(xa(NEWROOT "/oem/etc/a.xml"), "u:object_r:system_file:s0"), "%s", xa(NEWROOT "/oem/etc/a.xml"));
     const char *n1 = NEWROOT "/system/etc/security/new.apex";
     CHECK(!strcmp(xa(n1), "u:object_r:system_file:s0") || !strncmp(xa(n1), "u:object_r:system_", 18), "%s", xa(n1));

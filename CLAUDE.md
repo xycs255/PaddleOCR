@@ -90,12 +90,13 @@
   - 虚拟机里的 FLUSH 现在什么都不做：手机死机或断电时可能丢数据，和加密无关，真加密 /data 之前要先解决。
 - **测试进程中途退出（退出码 10）**：找到一种原因（2026-12-26）：engine 说「没在开着」以后，虚拟机线程还要存日志、发通知，测试先收了场它就崩，后面的测试全没跑，而「失败」还是 0。凡是开假虚拟机的测试都要带 `VmDone` 这条规则。12-25 那次 `MemGiveTest.aKnockDuringBootWaits` 先卡了 114 秒，卡住的原因仍不清楚。发布前要看 Gradle 的返回值和测试总数，不能只看「失败 0 项」。
 - **ROM 检查认增量包**：只看有没有要旧版本的段（`PayloadBin.Part.delta`），不看 `minor_version`、`partial_update`（ColorOS 17 完整包是 9 和 1）。改判断前先拿真包试：厂商包的样子和自己编的包差很多，v153 就是只用编的包测，才把完整包说成增量包。OPLUS 官方 OTA 不带 `my_company`、`my_preload`（`RomKnow.BLANK_OK`，按空的算，以后导入时也要挂空的）。
+- **SELinux 严格**（每台自己选，默认宽容；没在手机上跑过，见 `android/README.md`）：vinit 加了新的盖文件、节点、程序，或者让别的域去做新的事，都要想严格时会不会被拦，跑一遍 `android/vinit/sel-test.sh`（放行、拒绝两边都加一行）。`/postinstall` 里加程序要写进 `sel.h` 的 `SEL_PROGS`。规则写在 `sel/gen.py`，生成 `vm.cil`；不给 `shell`、`untrusted_app` 加规则。
 - **厂商 ROM**（v156 起能导入 OPLUS 的 OTA 完整包；真机上分区都能挂上，v157 过了 zygote，系统服务在启动应用时崩，v158 修好；v158 走到点亮屏幕，网络服务写 BPF 表得 ENOMEM，v159 修好；v159 35 秒到桌面但十分卡，v160 专治卡顿，待验证）：要做「一批选定的、逐个适配」，不能说「任意 ROM」。第一步是不开机的「ROM 检查」；首选一加 12 的 ColorOS 14（配现在的安卓 14 vendor）；16、17 的厂商包要另配安卓 16 的模拟器 vendor。不绕过设备认证、账号锁、加密包，不分发厂商文件，提醒用户别把包刷进真手机。厂商 ROM 的虚拟机默认断网、单独一台。
   - 「ROM 检查」：核心在 `rom/`（不能用安卓的类，电脑上用 `bench/android/tools/romcheck.sh` 跑同一份），App 这边是 `RomScan` 和 `RomCheckScreen`。规则都在 `RomRules.TABLE`，认得的名字在 `RomKnow`。
   - 系统这一边的内容从哪些目录来，只看 `RomRoots` 那一张单子（分区、里面套着的目录、fstab 里叠加和绑定的来源）；加新的检查也从它找，别自己拼路径。
   - 没读出来的写「不确定」，不能当成没有；文字里不能保证能开机。改了规则要重跑对照：Android 14 原版和能开机的 GSI 不能变红。
   - 导入：`RomSlot` 判断能不能导入，并把包里的事实写成系统目录里的 `ROM` 文件；开机要的挂载清单（`/rom/plan`，格式见 `android/vinit/rom.h`）每次开机由它现拼，所以改做法不用让用户重新导入。绝不能给厂商系统写 `API` 文件，那表示自带 vendor。
-  - 新认一家：先改 `RomSlot.refuse` 和 `RomFacts.oddMount`，再看 `HANDLED`（哪些「要处理」不拦着导入）。属性写在 `my_company/build.prop`，因为 OPLUS 的 init 差不多最后读它；别家没有这个文件，要另找。
+  - 新认一家：先改 `RomSlot.refuse` 和 `RomMounts`（挂载表怎么照做、哪几处让给它自己的 init 叠、做不到的写在 `why`），再看 `HANDLED`（哪些「要处理」不拦着导入）。属性写在 `my_company/build.prop`，因为 OPLUS 的 init 差不多最后读它；别家没有这个文件，要另找。
   - 属性谁盖谁：`RomSlot.PROPS` ＜ vinit 自己加的和 `vm.prop.*` ＜ .rc 里的 `setprop`（底座的 `init.ranchu.rc` 会改 `dalvik.vm.heapsize`，要走 `androidboot.*`）。加属性前先对一遍，写了没用是最容易犯的错。
   - 厂商代码里等硬件服务常常没有超时。缺一个服务不等于会卡：先看有没有先问 `isDeclared`、有没有功能开关，再决定关功能还是补服务。`ro.soc.model=vsoc_arm64` 还会让看门狗整机重启，所以 vinit 盖住了 `/proc/sysrq-trigger`（关机时由追加的 rc 拿掉，init 清场要用它）。看门狗是 300 秒（`ro.hw_timeout_multiplier=5`），早于这个时间别下「卡死」的结论。
   - 系统服务崩的地方常常不是原因：前面多半有一句「BOOT FAILURE …」，先找它。
@@ -132,7 +133,7 @@
 - **虚拟电池**（v143，默认关）没在真机试过。`vmbatt=` 的格式和文件路径在三处要一致：补丁 0125 的 `battery_kern.c`、`GuestDefaults.java`、`android/vinit/kcheck.c`。不要加 `capacity_level`，电量不要低于 2%，不然安卓会自己关机。不要和 `cmd battery set` 一起用。剩余容量（`PhoneSync.charge`）要等系统服务回答，不要在界面线程上调。
 - vinit 里新建设备节点要在 `umask(0)` 之后：10–13 的 ueventd 不改已有节点的权限。
 - 内核自己的 dma-buf 堆（`DMABUF_HEAPS`）和 `UML_KGSLPT` 要同时编进去，开机时二选一，见补丁 0124；改了 `hostdev.c` 的 `dma_heap_wanted()` 或 `dma-heap.c` 就跑 `bench/uml/tests/dmaheap`。
-- **开不到桌面时的自动恢复（`BootVerdict` 看原因，`BootDoctor` 定怎么再开）没在真机试过**，规则见 `android/README.md` 的 v141 和 v142（反复崩溃）。开着的虚拟机只有一种情况由 App 自己重启：带着 GPU 直通、每次都崩在图形库里，换成兼容图形。它只改那一次怎么开：不能写 userdata、init_boot 和用户的设置，不能自己停掉开得慢的虚拟机。加了新的「App 自己打开的东西」，要不要能去掉也在 `BootDoctor.Remedy` 里定。
+- **开不到桌面时的自动恢复（`BootVerdict` 看原因，`BootDoctor` 定怎么再开）没在真机试过**，规则见 `android/README.md` 的 v141 和 v142（反复崩溃）。还没到桌面的虚拟机，只有两种情况由 App 自己重启，都只一次：带着 GPU 直通、每次都崩在图形库里，换成兼容图形；SELinux 选了严格，反复崩溃，或者开了 10 分钟而且步骤 3 分钟没往前走，换成宽容（`SelinuxMode`，先于直通判断，不算自动恢复的次数，也不怪直通和厂商系统的加速）。它只改那一次怎么开：不能写 userdata、init_boot 和用户的设置，不能自己停掉开得慢的虚拟机。加了新的「App 自己打开的东西」，要不要能去掉也在 `BootDoctor.Remedy` 里定。
 - **`GuestShell` 在官方 A14 上从 v126 到 v129 一直不通**（toybox 0.8.9 的 `nsenter -t` 有错），v130 改了写法，主力机上已确认能用。所以 v126、v127 的功能以前就算点过也不会成功。客户机命令别只用假工具测：`VMBENCH_GUEST_TOOLS` 指到真的 mksh + toybox 0.8.9。
 - **v126 全部新功能没在真机验证过**（传文件、剪贴板、快照、声音、横屏、录屏、adb、安全模式等），测法见 `android/README.md` 的 v126。最没把握的：剪贴板助手能不能用 app_process 起来、声卡和音频 HAL 能不能协商、转屏方向、国产系统上重开 App。
 - **v121 的改动没在真机验证过**：补丁 0074（A16 GSI 在约 27 秒时因为 netbpfload 重启）、`vm.bpf_skip` 开关、0075–0078 的 fork 相关开关。

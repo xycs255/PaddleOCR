@@ -159,6 +159,10 @@
 (typeattributeset service_manager_type (vm_vendor_service))
 (allow system_server vm_vendor_service (service_manager (add find)))
 
+; ---- 压缩内存（zram.h） ----
+; 厂商改过的 lmkd 从 /proc/swaps 里找 zram0，原厂的规则写在 vendor 里，我们的 vendor 没有。只读，里面只有大小和用量
+(optional vm_o98 (allow lmkd proc_swaps (file (read open getattr))))
+
 ; ---- 6. 真机上也会拒绝、只是我们的内核会多问几次的，不记日志 ----
 ; 内核的 devtmpfs：安卓不用它（/dev 是 tmpfs，节点由 ueventd 建），真机的内核没有打开
 (dontaudit kernel device (dir (add_name remove_name write search)))

@@ -333,6 +333,18 @@ public class RomSlotTest {
     fstab = rows.toString();
     refused("要挂的东西太多", slot());
     assertTrue(rep.refusal().contains("\no /product/d299 overlay lowerdir=/my_product/a:/product/d299 check\n"));
+    // 差一点就满的：能导入的，开关全开也要装得下
+    int[] n = {0, 300};
+    while (n[1] - n[0] > 1) {
+      int mid = (n[0] + n[1]) / 2;
+      rows = new StringBuilder(was);
+      for (int i = 0; i < mid; i++) rows.append("o /product/d").append(i).append(" overlay lowerdir=/my_product/a:/product/d").append(i).append(" check\n");
+      fstab = rows.toString();
+      RomSlot s = slot();
+      n[s.why == null ? 0 : 1] = mid;
+      if (s.why == null) assertTrue(mid + "", s.plan(true, true).split("\n").length <= 256 && s.plan(true, true).length() <= 64 << 10);
+    }
+    assertTrue(n[0] + "", n[0] > 50);
   }
 
   @Test

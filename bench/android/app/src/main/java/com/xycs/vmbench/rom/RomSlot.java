@@ -97,7 +97,7 @@ public final class RomSlot {
     for (String l : f.stop32) s.put("stop32", l);
     s.ids("group", f.tree.text("/vendor/etc/group"), 3);
     s.ids("passwd", f.tree.text("/vendor/etc/passwd"), 4);
-    String p = s.plan(true);
+    String p = s.plan(true, true);  // 最多能有多长
     if (p.split("\n").length > 256 || p.length() > 64 << 10) {  // rom.h 的 ROM_LINES、ROM_BYTES
       s = new RomSlot("要挂的东西太多：挂载清单 " + p.split("\n").length + " 行、" + p.length() / 1024 + " KB，最多 256 行、64 KB");
       s.table = f.tableText.toString();

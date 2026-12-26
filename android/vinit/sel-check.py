@@ -39,7 +39,11 @@ ALLOW = [
     ("e2fs", "userdata_block_device", "blk_file", "open read write ioctl", "第一次开机格式化"),
     ("apexd", "loop_control_device", "chr_file", "open read write ioctl", "挂 APEX"),
     ("bpfloader", "bpfloader_exec", "file", "entrypoint execute read map", "补空的 BPF 表"),
-    ("init", "bpfloader_exec", "file", "execute read open", "补空的 BPF 表"),
+    ("init", "bpfloader_exec", "file", "execute read open", "补空的 BPF 表、改属性的 romsoc"),
+    ("ueventd", "ram_device", "blk_file", "getattr setattr relabelfrom relabelto", "压缩内存的 zram0：标签改对以后 ueventd 才管得了"),
+    ("lmkd", "proc_swaps", "file", "read open getattr", "厂商的 lmkd 找 zram0"),
+    ("system_server zygote untrusted_app platform_app", "soc_prop", "file", "read open getattr map", "romsoc 改过的属性照样读得到"),
+    ("init zygote system_server", "vendor_overlay_file", "file", "read open getattr map", "叠到 /product/overlay 的资源包"),
     ("ueventd vold servicemanager hwservicemanager", "vendor_configs_file", "file", "open read getattr", "换过的 fstab、清单"),
     ("mediaextractor mediacodec", "vendor_configs_file", "file", "open read getattr", "媒体沙箱的规则"),
     ("shell", "system_file", "file", "open read", "mkshrc"),
@@ -75,6 +79,11 @@ DENY = [
     (["shell"], "shell", "capability", "sys_admin sys_ptrace dac_override", "shell 没有多出来的权限"),
     (["shell"], "system_data_file", "dir", "write add_name", "shell 改系统数据"),
     (["shell"], "vm_ctl", "process", "sigkill ptrace", "shell 碰控制台"),
+    (UNTRUSTED + ["shell", "system_server", "zygote", "bpfloader", "system_app"], "soc_prop", "file", "write", "改属性的共享内存（romsoc 走 vm_ctl，就是因为 bpfloader 写不了）"),
+    (["kernel"], "vendor_overlay_file", "file", "open", "叠加的底下按「挂它的人」查：放开了的话 sel_overlays() 就不用重挂"),
+    (UNTRUSTED, "proc_swaps", "file", "read open", "交换区的用量"),
+    (["lmkd"], "proc_swaps", "file", "write", "改 /proc/swaps"),
+    (UNTRUSTED + ["shell"], "ram_device", "blk_file", "open read write", "压缩内存的 zram0"),
 ]
 
 
