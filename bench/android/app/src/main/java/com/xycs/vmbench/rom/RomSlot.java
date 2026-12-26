@@ -216,8 +216,10 @@ public final class RomSlot {
    *
    * <p>属性写进 my_company/build.prop：OPLUS 的 init 在 system、vendor、product 之后还要读一串 my_*，my_company 差不多最后，
    * 官方 OTA 包里又没有它。命令行里的 vm.prop.* 由 vinit 接在最后，比这里的还大。
+   *
+   * <p>lean = 开发者选项「厂商系统减负」：动画降到最低一档，停掉 {@link #APPS_OFF}。
    */
-  public String plan() {
+  public String plan(boolean lean) {
     StringBuilder b = new StringBuilder("vmrom 1\n");
     List<String> my = new ArrayList<>();
     for (Part p : parts) if (p.name.startsWith("my_")) {
@@ -235,8 +237,10 @@ public final class RomSlot {
           .append(" com.android.vndk.v").append(RomKnow.VNDK).append(".apex\n");
     if (facts.containsKey("need-vendor-ndk")) b.append("vendor-ndk ").append(RomKnow.VNDK).append('\n');
     for (String p : PROPS) b.append("prop ").append(p).append('\n');
+    if (lean) b.append("prop ").append(ANIM_LOW).append('\n');
     b.append("file /mnt/vendor/my_company/etc/extension/com.vm.oplus-feature.xml ").append(features()).append('\n');
     b.append("file /mnt/vendor/my_company/etc/sysconfig/com.vm.components.xml ").append(components()).append('\n');
+    if (lean) b.append("file /mnt/vendor/my_company/etc/config/com.vm.apps.xml ").append(apps()).append('\n');
     // 默认壁纸是 60 帧的 10 位视频，这里只能用处理器解，进桌面就占几个核。厂商自己的规矩：有这个目录就用静态图（还是它自己的那张）
     b.append("file /mnt/vendor/my_company/decouping_wallpaper/default/vm 1\n");
     for (String f : BLANK_FILES) b.append("blank ").append(f).append('\n');
@@ -294,6 +298,33 @@ public final class RomSlot {
   }
 
   /**
+   * 动画等级，厂商给低端机的最低一档：不做毛玻璃和复杂的图标、文件夹动画。3 不行，那一档仍然会去拉模糊服务，它在我们的图形上一起来就崩。
+   * 桌面还要看一个设置才不去连模糊服务，见 VmEngine.MAKER_BLUR，两边要一起改。
+   */
+  static final String ANIM_LOW = "persist.sys.oplus.anim_level=4";
+
+  /**
+   * 整个停掉的应用（厂商自己的停包名单：扫描时跳过，只对系统应用有效）。都是开机就常驻、虚拟机里没有东西给它们管的：
+   * 前面九个是高通的（基带、IMS、卫星、定位、数据、感知），后面是厂商的（网络加速、日志和质量上报、游戏助手）。
+   * 只停组件不行，它们多是 persistent，进程照样会被拉起来。停过的再放回来等于新装，它们自己的数据没了。
+   *
+   * <p>不能加：com.oplus.subsys（有人每秒来等它）、com.oplus.athena（桌面「全部清除」用它）、com.oplus.exsystemservice、com.oplus.romupdate、
+   * com.android.phone、com.google.*。com.oplus.statistics.rom 停了反而更忙：每条统计都变成一次失败的 startService。
+   * com.oplus.blur 留着：动画等级降下来以后没人连它，包没了的那条路没跑过。
+   */
+  static final String[] APPS_OFF = {
+      "org.codeaurora.ims", "com.qualcomm.qti.telephonyservice", "com.qualcomm.qcrilmsgtunnel", "com.qti.qcc", "vendor.qti.frameworks.utils",
+      "vendor.qti.data.ntnsatapp", "vendor.qti.imsdatachannel", "com.qti.dpmserviceapp", "com.qualcomm.location",
+      "com.oplus.nhs", "com.oplus.nas", "com.oplus.obrain", "com.oplus.olc", "com.oplus.cosa"};
+
+  /** 数小的优先，厂商写的 enable 小于等于它才盖得过；不写的话按分区算，my_company 是 8 */
+  private static String apps() {
+    StringBuilder b = new StringBuilder("<app>");
+    for (String a : APPS_OFF) b.append("<disable pkg=\"").append(a).append("\" priority=\"1\"/>");
+    return b.append("</app>").toString();
+  }
+
+  /**
    * 换成空的文件。criticallog 每次读到这份配置都去等高通 vendor 里的一个服务，等两回、每回 5 秒，系统服务的主线程同步等着它；
    * 读不出来它就直接返回。服务本身不能停，不然每个用它的都要自己等 5 秒。
    */
@@ -324,6 +355,12 @@ public final class RomSlot {
       "dalvik.vm.heapstartsize=16m", "dalvik.vm.heapgrowthlimit=256m", "dalvik.vm.heaptargetutilization=0.5", "dalvik.vm.heapminfree=8m", "dalvik.vm.heapmaxfree=16m",
       // 「后备壁纸」不看 plan() 里放的那个目录，另外拉起一个视频壁纸的进程，什么也不画
       "ro.config.wallpaper_component=com.android.systemui/com.android.systemui.wallpapers.ImageWallpaper",
+      // 厂商写在 odm 里，我们没有 odm。查不到时 SystemUI 按 true 算，把调试日志全打出来，多半在主线程上。
+      // 要查 SystemUI 时在附加内核参数里写 vm.prop.persist.sys.assert.panic=true
+      "persist.sys.assert.panic=false",
+      // 让 kswapd 早点动手：不设的话空闲内存一直贴着最低线，回收大多落在应用自己的线程上，界面线程要内存时就停在那里。
+      // /system/bin/extra_free_kbytes.sh 在这个数上面再加它自己的一份，4.6 GB 的虚拟机里 low 约 80 MB、high 约 150 MB
+      "ro.kernel.watermark_scale_factor=100",
       // 不进谷歌的开机向导（没有网络走不完）；厂商自己的向导由启动参数跳过
       "ro.setupwizard.mode=DISABLED",
       // 厂商按名单让桌面、SystemUI 走 Vulkan，不看 debug.hwui.renderer；兼容图形没有 Vulkan，一用就崩

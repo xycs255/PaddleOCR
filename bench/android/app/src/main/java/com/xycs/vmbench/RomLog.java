@@ -27,6 +27,8 @@ final class RomLog {
   static final String MOUNT = "/mnt/vendor/vmlog";
   /** 到不了桌面时，开机后多少秒看一眼。系统服务卡死的话，看门狗五分钟后把它重启，要赶在那之前看一次 */
   static final int[] LOOK_SEC = {180, 280, 480};
+  /** 到了桌面以后多久记一次各组有多少进程（romlog.sh desk）：等开机那一阵过去，又不能太晚，有人一分钟就关机了 */
+  static final long DESK_MS = 25_000;
   /** 分享时最多放这么多：开头的要紧，最后的也要紧 */
   static final long HEAD = 5L << 20, TAIL = 5L << 20;
 

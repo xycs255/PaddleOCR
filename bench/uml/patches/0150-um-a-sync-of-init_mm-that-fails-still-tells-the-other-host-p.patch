@@ -1,0 +1,258 @@
+Subject: [PATCH] um: a sync of init_mm that fails still tells the other host processes
+
+Follow-up to "um: syncs let go of the page table lock, make room, and try again for init_mm".
+A borrower that the host refuses a mapping makes room and tries again. The kernel
+process cannot, and for it a failure had become worse than it was:
+
+- An munmap() that failed was not in the unmap log. um_flush_tlb_kernel_range() looks at
+  no result, so the address went back, with no shootdown for it. If it was used again
+  before some sync worked, the new page was only mapped, which nothing logs, and another
+  host process went on with the old one. Now it is logged whether it worked or not: the
+  PTE is clear, the others must drop the page, and the mark that stays is what sees to it
+  here. The sync also stopped at the first failure, so whatever came after it was neither
+  unmapped nor logged, and nothing new was mapped, as long as that one page was in the
+  way. For init_mm it goes on now, leaves the marks of what failed, and returns the error.
+  What is forked off the kernel process meanwhile inherits the old page and a place in the
+  log behind its entry, so until a sync works, what the kernel process maps is logged too.
+
+- Marks and range stay, so each later fault on a vmalloc page that is not mapped here
+  failed on them once more, and segv() panicked. It maps the one page it needs then
+  (um_tlb_kernel_fault()), says so once a minute, and panics only if that fails as well.
+
+"Only what is unmapped is logged" and "its segv() still panics on that error" in the
+message of that patch do not hold any more. cohost_kern_retry=0 is still as before.
+
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+index fa81cac1f..3e8e6e85c 100644
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -49,6 +49,7 @@ extern unsigned long um_user_drops, um_user_shootdowns, um_user_shot,
+ 		     um_user_shoot_irqoff, um_user_shoot_gone, um_user_shoot_lost;
+ extern unsigned long long um_user_shoot_ns, um_user_shoot_max_ns;
+ extern int um_tlb_map_kernel_page(unsigned long addr);
++extern int um_tlb_kernel_fault(unsigned long addr);
+ extern int um_tlb_kernel_syncing(void);
+ extern bool um_kern_refuses(void);	/* cohost_fail_kmap= */
+ 
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 19036694f..5a2418122 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -7,6 +7,7 @@
+ #include <linux/mm.h>
+ #include <linux/mm_inline.h>
+ #include <linux/module.h>
++#include <linux/ratelimit.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sizes.h>
+ 
+@@ -32,6 +33,7 @@ struct vm_ops {
+ 	int fine;		/* cohost_sync: cleared PTEs are unmapped in runs */
+ 	struct mm_struct *user;	/* a co-hosted user mm: its pages go through cohost_phys_of() */
+ 	int keep;		/* a host call that failed leaves its mark for another try */
++	int err;		/* init_mm with keep: the first of those, see sync_failed() */
+ 	long *forget;		/* only clear the marks, and count the present PTEs here */
+ 	unsigned long walked, acted;	/* PTEs looked at, and those there was something to do for */
+ 
+@@ -96,7 +98,9 @@ static int cohost_unmap(struct mm_id *mm_idp,
+  * host call for init_mm's own mappings that failed is done again, once there
+  * is room, see um_kern_sync(). Before, its mark went as if it had worked, the
+  * rest of the range was never looked at, and the range went, too: this host
+- * process kept a page that vfree() had given away.
++ * process kept a page that vfree() had given away. The rest of the range is
++ * done all the same, and a fault that needs one page of it gets that page, see
++ * um_tlb_kernel_fault().
+  *
+  * cohost_fail_kmap=N: as cohost_fail_map, for the kernel's mappings in a
+  * borrower. Not in the kernel process, which has nothing to make room with.
+@@ -124,25 +128,45 @@ bool um_kern_refuses(void)
+  * replaying the log in between skips the entry as its own and moves the
+  * position past it while the page is still mapped -- and a borrower
+  * forked at that moment inherits both and keeps the page for good.
++ *
++ * An munmap() that failed is logged as well. The PTE is clear, so the others
++ * have to drop the page, and um_flush_tlb_kernel_range() gives the address back
++ * whatever this returns: with nothing in the log there is no shootdown, and once
++ * the address has a new page, others go on with the old one. Mapping it says
++ * nothing to them. One entry too many costs them a fault at most. Here the mark
++ * stays (cohost_kern_retry), and the next sync unmaps the page, or puts the new
++ * one in its place. For what is forked off the kernel process before that, see
++ * kern_sync_map().
+  */
+ static int kern_unmap_logged(struct mm_id *mm_idp,
+ 			     unsigned long virt, unsigned long len)
+ {
+ 	int err = um_kern_refuses() ? -ENOMEM : os_unmap_memory((void *)virt, len);
+ 
+-	/* still mapped: the log would lie. The try that works says it. */
+-	if (!err || !READ_ONCE(cohost_kern_retry))
+-		os_cohost_kvm_unmapped(virt, len);
++	os_cohost_kvm_unmapped(virt, len);
+ 	return err;
+ }
+ 
++/*
++ * The kernel process's last sync of init_mm left something undone. A borrower
++ * forked off it since then has inherited what should be gone, and with it a
++ * place in the log behind the entry that says so. So until a sync works, what
++ * is mapped here is logged, too: it may take the place of such a page. This
++ * process skips its own entries, the others drop a page and fault it back in.
++ * Under init_mm's page table lock.
++ */
++static bool kern_left;
++
+ static int kern_sync_map(struct mm_id *mm_idp,
+ 			 unsigned long virt, unsigned long len, int prot,
+ 			 int phys_fd, unsigned long long offset)
+ {
+-	if (um_kern_refuses())
+-		return -ENOMEM;
+-	return kern_map(mm_idp, virt, len, prot, phys_fd, offset);
++	int err = um_kern_refuses() ? -ENOMEM :
++		  kern_map(mm_idp, virt, len, prot, phys_fd, offset);
++
++	if (unlikely(kern_left) && !err && !os_cohost_is_borrower())
++		os_cohost_kvm_unmapped(virt, len);
++	return err;
+ }
+ 
+ /*
+@@ -550,6 +574,22 @@ static inline bool sync_due(struct vm_ops *ops, unsigned long next)
+ 	return true;
+ }
+ 
++/*
++ * A host call failed, ops->keep. A user mm's sync stops there: it makes room and
++ * goes on, or unmaps everything. init_mm's remembers it, leaves the mark, and
++ * does the rest. The kernel process has nothing to make room with, and one page
++ * it cannot unmap must not keep all that vmalloc() hands out later from being
++ * mapped, or what vfree() took back from being logged.
++ */
++static inline int sync_failed(struct vm_ops *ops, int ret)
++{
++	if (ops->user)
++		return ret;
++	if (!ops->err)
++		ops->err = ret;
++	return 0;
++}
++
+ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 				   unsigned long end,
+ 				   struct vm_ops *ops)
+@@ -645,8 +685,12 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 		}
+ 
+ 		/* a sync that failed is tried again: __um_tlb_sync(), um_kern_sync() */
+-		if (unlikely(ret) && ops->keep)
+-			break;
++		if (unlikely(ret) && ops->keep) {
++			ret = sync_failed(ops, ret);
++			if (ret)
++				break;
++			continue;
++		}
+ 		ops->acted += run;
+ 		cmpxchg(&pte_val(*pte), pte_val(val),
+ 			pte_val(pte_mkuptodate(val)));
+@@ -700,6 +744,10 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+  *
+  * If the sync pauses here, it goes on with this very entry, not after it: the
+  * mark is gone, but a new table under it has not been looked at.
++ *
++ * If the munmap() fails and the sync goes on all the same (init_mm), a new table
++ * is not looked at either: the next try's munmap() would take its pages again,
++ * and the kernel may be using them by then. A fault maps what is needed.
+  */
+ static int sync_table_mark(struct vm_ops *ops, unsigned long *entry, unsigned long addr,
+ 			   unsigned long end, unsigned long size, unsigned long *now)
+@@ -716,8 +764,10 @@ static int sync_table_mark(struct vm_ops *ops, unsigned long *entry, unsigned lo
+ 		ret = ops->unmap(ops->mm_idp, addr, end - addr);
+ 		if (!ret || !ops->keep)
+ 			cmpxchg(entry, old, old & ~(unsigned long) _PAGE_NEEDSYNC);
+-		if (ret)
+-			return ret;
++		if (ret) {
++			*now = 0;
++			return ops->keep ? sync_failed(ops, ret) : ret;
++		}
+ 		if (sync_due(ops, from))
+ 			return SYNC_PAUSE;
+ 	}
+@@ -859,6 +909,8 @@ static int update_range(struct mm_struct *mm, unsigned long addr,
+ 						 next - addr);
+ 				if (!ret || !ops->keep)
+ 					pgd_mkuptodate(*pgd);
++				else
++					ret = sync_failed(ops, ret);
+ 				if (!ret && sync_due(ops, next))
+ 					ret = SYNC_PAUSE;
+ 			}
+@@ -1128,6 +1180,12 @@ static int __um_tlb_sync_locked(struct mm_struct *mm, struct sync_run *run)
+ 		if (ret)
+ 			break;
+ 	}
++	if (mm == &init_mm) {
++		if (ops.keep)
++			ret = ops.err;
++		if (!os_cohost_is_borrower())
++			kern_left = ops.keep && ret;
++	}
+ 	if (ret == SYNC_PAUSE) {
+ 		if (ops.resume < s->r[i].to)
+ 			s->r[i].from = ops.resume;
+@@ -1328,6 +1386,8 @@ static int __um_tlb_sync(struct mm_struct *mm, bool back)
+  * no mark, not mapped" once more.
+  *
+  * If nothing helps the marks and the range stay, so that a later sync does it.
++ * All that could be done is done then, and what is to be unmapped is in the log,
++ * so that the other processes drop it: see sync_failed(), kern_unmap_logged().
+  */
+ static int um_kern_sync(void)
+ {
+@@ -1747,6 +1807,32 @@ int um_tlb_sync_back(struct mm_struct *mm)
+ 	return __um_tlb_sync(mm, true);
+ }
+ 
++/*
++ * segv(): kernel code touched vmalloc space that this process does not map.
++ * All that is marked is synced, as ever. If the host refuses some of that, the
++ * marks stay and each fault would fail on them again, though most likely not one
++ * of them is what this access needs: at vm.max_map_count an munmap() that cuts a
++ * mapping in two is refused, and one more mmap() is not. So then map this page.
++ * No such page: segv() has a way out for some, if there are borrowers.
++ */
++int um_tlb_kernel_fault(unsigned long addr)
++{
++	static DEFINE_RATELIMIT_STATE(rs, 60 * HZ, 1);
++	int ret = um_tlb_sync(&init_mm), err;
++
++	if (likely(!ret) || !READ_ONCE(cohost_kern_retry))
++		return ret;
++	err = um_tlb_map_kernel_page(addr);
++	if (err && (err != -EFAULT || !os_cohost_kvm_tracking()))
++		return ret;
++	/* the code that faulted may hold any lock, the console's too */
++	if (__ratelimit(&rs))
++		printk_deferred(KERN_ERR "um: host pid %d could not sync the kernel's mappings: %d (vm.max_map_count?): one page at a time (%ld syncs failed by now)\n",
++				os_cohost_host_pid(), ret,
++				atomic_long_read(&um_sync_stats.kern_fails));
++	return 0;
++}
++
+ int um_tlb_kernel_syncing(void)
+ {
+ 	return os_kern_sync_depth(0) > 0;
+diff --git a/arch/um/kernel/trap.c b/arch/um/kernel/trap.c
+index 2b9560906..4e91841c0 100644
+--- a/arch/um/kernel/trap.c
++++ b/arch/um/kernel/trap.c
+@@ -771,7 +771,7 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
+ 		 * flushed yet. Syncing them should fix the pagefault (if not
+ 		 * we'll get here again and panic).
+ 		 */
+-		err = um_tlb_sync(&init_mm);
++		err = um_tlb_kernel_fault(address);
+ 		if (err == -ENOMEM)
+ 			report_enomem();
+ 		if (err)

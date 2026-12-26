@@ -81,7 +81,7 @@ public class RomSlotTest {
     // 写成文件再读回来，一个字都不差；清单也一样
     RomSlot r = RomSlot.parse(s.text());
     assertEquals(s.text(), r.text());
-    assertEquals(s.plan(), r.plan());
+    assertEquals(s.plan(true), r.plan(true));
     assertEquals(s.title(), r.title());
     assertTrue(s.note(), s.note().contains("包里的 VNDK none") && !s.note().contains("special"));
   }
@@ -89,7 +89,7 @@ public class RomSlotTest {
   /** 和 android/vinit/rom.h 的约定：一个字一个字对 */
   @Test
   public void thePlanIsWhatVinitReads() throws Exception {
-    String p = slot().plan();
+    String p = slot().plan(true);
     List<String> l = new ArrayList<>(Arrays.asList(p.split("\n")));
     assertEquals("vmrom 1", l.get(0));
     assertEquals("end", l.get(l.size() - 1));
@@ -114,10 +114,48 @@ public class RomSlotTest {
     assertTrue(l.size() < 256 && p.length() < 65536);
   }
 
+  /** 开发者选项「厂商系统减负」：动画最低一档、停一批用不上的应用。关着就两行都没有，别的一字不差 */
+  @Test
+  public void leanStopsAppsAndAnimations() throws Exception {
+    RomSlot s = slot();
+    List<String> on = new ArrayList<>(Arrays.asList(s.plan(true).split("\n"))), off = Arrays.asList(s.plan(false).split("\n"));
+    String head = "file /mnt/vendor/my_company/etc/config/com.vm.apps.xml ", xml = null;
+    for (String l : on) if (l.startsWith(head)) xml = l.substring(head.length());
+    assertNotNull(xml);
+    org.w3c.dom.Document d = javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(new java.io.ByteArrayInputStream(xml.getBytes("UTF-8")));
+    assertEquals("app", d.getDocumentElement().getTagName());
+    org.w3c.dom.NodeList n = d.getDocumentElement().getChildNodes();
+    List<String> pkg = new ArrayList<>();
+    for (int i = 0; i < n.getLength(); i++) {
+      org.w3c.dom.Element e = (org.w3c.dom.Element) n.item(i);
+      assertEquals("disable", e.getTagName());
+      assertEquals("1", e.getAttribute("priority"));
+      pkg.add(e.getAttribute("pkg"));
+    }
+    assertEquals(Arrays.asList(RomSlot.APPS_OFF), pkg);
+    assertEquals(14, new java.util.HashSet<>(pkg).size());
+    for (String p : pkg) {
+      assertTrue(p, p.matches("[a-z.]+"));
+      for (String no : "subsys athena exsystemservice romupdate android.phone systemui launcher statistics blur google".split(" ")) assertFalse(p, p.contains(no));
+    }
+    assertTrue(on.remove(head + xml) && on.remove("prop persist.sys.oplus.anim_level=4"));
+    assertEquals(off, on);
+  }
+
+  /** 同一个属性写两次，后一次说了算，前面那次就是白写 */
+  @Test
+  public void propsAreWrittenOnce() {
+    List<String> names = new ArrayList<>();
+    for (String p : RomSlot.PROPS) names.add(p.substring(0, p.indexOf('=')));
+    assertEquals(names.size(), new java.util.HashSet<>(names).size());
+    List<String> l = Arrays.asList(RomSlot.PROPS);
+    assertTrue(l.contains("persist.sys.assert.panic=false") && l.contains("ro.kernel.watermark_scale_factor=100"));
+  }
+
   /** 组的编号决定虚拟机里谁有什么权限：root、别的系统组不能从包里带进来 */
   @Test
   public void onlyVendorGroupsAreTaken() throws Exception {
-    String p = slot().plan();
+    String p = slot().plan(true);
     assertTrue(p, p.contains("group vendor_launcher::2988:\ngroup vendor_pay::5123:\ngroup vendor_x::5001:\ngroup vendor_saures::2989:\n"));
     assertTrue(p, p.contains("passwd vendor_launcher::2988:2988::/:/bin/sh\npasswd vendor_saures::2989:2989::/:/bin/sh\n"));
     assertFalse(p, p.contains("root") || p.contains("bad") || p.contains("evil") || p.contains("vendor_gid"));
@@ -132,14 +170,14 @@ public class RomSlotTest {
     RomSlot s = slot();
     assertNull(s.why, s.why);
     assertFalse(s.needsVndk());
-    assertFalse(s.plan().contains("apex ") || s.plan().contains("vendor-ndk"));
+    assertFalse(s.plan(true).contains("apex ") || s.plan(true).contains("vendor-ndk"));
     assertTrue(s.note().contains("special"));
   }
 
   @Test
   public void theApexGoesWhereInitLooks() throws Exception {
     t.ext.rm("apex/com.android.other.apex");
-    assertTrue(slot().plan().contains(" /system/apex com.android.vndk.v34.apex\n"));
+    assertTrue(slot().plan(true).contains(" /system/apex com.android.vndk.v34.apex\n"));
   }
 
   // ---- 不能导入的，都要说为什么 ----

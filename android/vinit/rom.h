@@ -15,7 +15,7 @@
 //
 // 计划有一点不对就停机，那时什么都还没挂。disk 挂不上：别的照做、都打出来，再停机（少几个分区开进去，
 // 包管理会把找不到的系统应用连数据一起删掉）。其余的失败只记一行。
-// App 要认的日志：rom plan lines=（要做的条数）、rom ok|warn <动词> <到哪> …、rom fail disk <名字> <原因>、rom done ok= warn= fail=
+// App 要认的日志：rom plan lines=（要做的条数）、rom bg cpus=、rom ok|warn <动词> <到哪> …、rom fail disk <名字> <原因>、rom done ok= warn= fail=
 //
 // 镜像不可信：新根里的路径都用 openat2(RESOLVE_IN_ROOT) 打开，再从 /proc/self/fd/N 挂。这时还没 chroot，
 // 直接用 NEWROOT 拼路径的话，镜像里一个绝对链接就能让挂载或写文件落到 initramfs 上。
@@ -32,6 +32,9 @@
 #endif
 #ifndef ROM_SYSRQ
 #define ROM_SYSRQ "/proc/sysrq-trigger"
+#endif
+#ifndef ROM_NCPU
+#define ROM_NCPU rom_ncpu()
 #endif
 #define ROM_EMPTY "/debug_ramdisk/rom-empty"
 #define ROM_LINES 256            // 连头尾、空行和注释一起算
@@ -398,14 +401,42 @@ static void rom_do_blank(const char *path) {
 
 static void rom_done(void) { say("rom done ok=%d warn=%d fail=%d", rom_ok, rom_warn, rom_fail); }
 
+// 开着几个核。不用 sysconf：它要读 /sys，这时外面还没有挂
+static int rom_ncpu(void) {
+    unsigned char set[128] = { 0 };
+    long n = syscall(SYS_sched_getaffinity, 0, sizeof set, set);
+    int k = 0;
+    for (long i = 0; i < n; i++) k += __builtin_popcount(set[i]);
+    return k;
+}
+
+// 后台的应用只用前一半的核。init.rc 把每一组都抄成全部的核，真机上由厂商 vendor 里的脚本收窄，我们没有那个 vendor，
+// 开机和切应用时后台那几十个进程就和桌面抢。写在 on boot：这些组在 on init 里才建好、抄成全部的核，早了会被盖掉。
+// 不碰 system-background（画面合成服务在里面）和 top-app；l-background、h-background 开完机由厂商的系统服务自己收。
+// 只收核、不降权重：后台进程可能正拿着前台在等的锁，两样一起压会让它排不上，总有一半的核可用就不会饿死。
+// 附加内核参数 vm.rom.bg=0 不收，=2 再加降权重（对照用）
+static size_t rom_bg(char *out, size_t sz) {
+    char v[8] = "";
+    int n = ROM_NCPU;
+    cmdline_get("vm.rom.bg", v, sizeof v);
+    if (n < 4 || !strcmp(v, "0")) { say("rom bg cpus=all（%d 个核）", n); return 0; }
+    int two = !strcmp(v, "2");
+    say("rom bg cpus=0-%d%s", n / 2 - 1, two ? " shares=256" : "");
+    return snprintf(out, sz, "\non boot\n    write /dev/cpuset/background/cpus 0-%d\n    write /dev/cpuset/restricted/cpus 0-%d\n%s",
+                    n / 2 - 1, n / 2 - 1, two ? "    write /dev/cpuctl/background/cpu.shares 256\n" : "");
+}
+
 static void rom_rc(void) {
     // opex 是 OPLUS 单独更新的小包。上次装过哪些记在 /metadata 里，我们的是内存盘，关机就没了，所以每次开机它都写下「刚更新过」，
     // 包管理就照系统升级来一遍：清所有应用的代码缓存、重收证书、重新编译。包管理读它之前删掉。
     // 它先设 opex.done 再写，写齐了才设 opex.finish；属性触发要等 init 走到 late-init 末尾，实际都在写完以后。两处都删，不赌先后
     static const char RC[] = "on shutdown\n    umount " ROM_SYSRQ "\n\non property:oplus.opex.done=1\n    rm /cache/recovery/opex_update\n"
         "\non property:oplus.opex.finish=1\n    rm /cache/recovery/opex_update\n";
+    char rc[sizeof RC + 400];
+    memcpy(rc, RC, sizeof RC);
+    size_t n = sizeof RC - 1 + rom_bg(rc + sizeof RC - 1, sizeof rc - sizeof RC);
     cover_file_try(ROM_SYSRQ, "sysrq", "");
-    append_file("/system/etc/init/hw/init.rc", "init-rom.rc", RC, sizeof RC - 1);
+    append_file("/system/etc/init/hw/init.rc", "init-rom.rc", rc, n);
 }
 
 // /mnt/vendor 和 /debug_ramdisk 都挂好以后、setup_root() 之前调

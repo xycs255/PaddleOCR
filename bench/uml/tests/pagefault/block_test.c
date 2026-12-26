@@ -7,6 +7,8 @@
  *   block_test fuzz <毫秒> <contig> <around> [种子] [calm]
  *       随便做事，每一步都对账；calm：没有别的线程，也不缺内存，拿来的整块就得一页不剩地用掉
  *       每次要页、还页、缺页的时候都可能再来一次不许缺页的（中断）
+ *   block_test stream
+ *       几个线程轮流各写各的一段：缺页次数和一个线程自己写时一样（um_stream_task=1），关着时和原来一样
  *   block_test bench                                   新进程里连续写、零散写，每页多少 ns、几次 mmap()
  */
 #include "mock.h"
@@ -457,6 +459,13 @@ static vm_fault_t handle_mm_fault(struct vm_area_struct *v, unsigned long a, uns
 }
 
 /* ---- trap.c 要的 */
+struct zone { unsigned long low; };
+static struct zone zones[2] = { { 100 }, { 300 } };
+static unsigned long free_pages_ = 1000;
+#define for_each_populated_zone(z) for (z = zones; z < zones + 2; z++)
+#define low_wmark_pages(z) ((z)->low)
+#define NR_FREE_PAGES 0
+#define global_zone_page_state(i) free_pages_
 static int nofault;
 #define faulthandler_disabled() nofault
 #define fatal_signal_pending(t) 0
@@ -534,6 +543,9 @@ static __typeof__(t_unmap) *const unmap = t_unmap;
 #define cohost_drop_mm(mm, ops, ret) (die("the host refused"), ret)
 #define sync_mode(mm) do { } while (0)
 #define report_enomem() die("no memory")
+#define clamp(v, a, b) min(max(v, a), b)
+#define kern_sync_map kern_map
+#define core_param(...)
 static int um_tlb_batch, cohost_lazy, cohost_svc_on;
 struct uml_pt_regs;
 static const struct cohost_test_ops { void (*user_exit)(void); } *cohost_test_ops;
@@ -554,14 +566,32 @@ static void chk_populate(unsigned long a, unsigned long len)
 	os_populate(a, len);
 }
 #define os_populate chk_populate
+static struct { atomic_long_t pauses, capped, rooms, room_tables, kern_retries, kern_drops, kern_fails, kfault_drops; } um_sync_stats;
+static struct { atomic_long_t young, young_sent, spurious, spurious_sent, unmap, unmap_idle; } um_flush_stats;
 #include "kern.inc"
+/* __um_tlb_sync() 的循环：锁放开又拿回来 */
+static int sync_all(struct mm_struct *mm)
+{
+	struct sync_run run = { };
+	int ret;
+
+	while ((ret = __um_tlb_sync_locked(mm, &run)) == SYNC_PAUSE)
+		run.pauses++;
+	return ret;
+}
 #undef os_populate
 
 static int update_range(struct mm_struct *mm, unsigned long a, unsigned long e, struct vm_ops *ops)
 {
-	for (; a < e; a += PMD_SIZE)
-		update_pte_range((pmd_t *) &mm->table[(a - mm->base) / PMD_SIZE], a, a + PMD_SIZE, ops);
-	return 0;
+	unsigned long next;
+	int ret = 0;
+
+	/* 停过一次以后（um_sync_break）从一张表的中间接着来 */
+	for (; a < e && !ret; a = next) {
+		next = (a | (PMD_SIZE - 1)) + 1;
+		ret = update_pte_range((pmd_t *) &mm->table[(a - mm->base) / PMD_SIZE], a, next, ops);
+	}
+	return ret;
 }
 /* 缺页当中来一次中断，里面读客户机的内存（copy_from_user_nofault()）：不许缺页，外面那一次什么都不能变 */
 static void nest(void)
@@ -583,7 +613,7 @@ static void sync_mm(struct mm_struct *mm)
 	/* 哪里有标记，这里不记：整个看一遍 */
 	mm->context.sync_ranges.r[0] = (struct um_sync_range) { mm->base, mm->base + NT * PMD_SIZE };
 	mm->context.sync_ranges.nr = 1;
-	if (__um_tlb_sync_locked(mm) || mm->context.sync_ranges.nr)
+	if (sync_all(mm) || mm->context.sync_ranges.nr)
 		die("the sync failed");
 	memset(mm->fresh, 0, sizeof(mm->fresh));
 }
@@ -761,7 +791,7 @@ out:
 		sync_mm(mm);
 		current = &me;
 		if (rnd(2)) {
-			__um_tlb_sync_locked(mm);	/* 看的时候还有，拿到锁已经没有了 */
+			sync_all(mm);	/* 看的时候还有，拿到锁已经没有了 */
 			if (me.thread.flt.pop_to)
 				die("a sync with nothing to do leaves the block for the next one");
 		}
@@ -818,6 +848,8 @@ static int fuzz(int ms, int contig, int around)
 		int w, r;
 
 		um_tlb_batch = !rnd(3);
+		um_stream_task = !rnd(2);
+		free_pages_ = rnd(3) ? 1000 : 399;
 		switch (rnd(12)) {
 		case 0:
 			step = "op";
@@ -880,6 +912,75 @@ static int fuzz(int ms, int contig, int around)
 	if (getenv("SHOW"))
 		um_fault_stat_show(&out, "  ");
 	return 0;
+}
+/* 线程 0…nt-1 轮流写自己的一段，每段 len 页；一共缺了几次页 */
+#define STREAM_LEN 160
+static int streams(int nt, int task, int cohost, int contig, int free)
+{
+	struct mm_struct *mm = &mms[0];
+	struct um_fault_task flt[8] = { };	/* 新线程：INIT_THREAD */
+	unsigned long i, n = 0;
+	int t;
+
+	um_stream_task = task;
+	um_anon_contig = contig;
+	free_pages_ = free;
+	mm->context.cohost = cohost;
+	mm->context.prefault_next = mm->context.prefault_level = 0;
+	me.mm = mm;
+	op_mmap(mm, mm->base, mm->base + NPG * PAGE_SIZE);
+	mm->v[0].type = ANON;
+	for (i = 0; i < STREAM_LEN; i++)
+		for (t = 0; t < nt; t++) {
+			unsigned long k = t * (STREAM_LEN + 20) + i;
+			pte_t p = mm->pt[SLOT(k)];
+
+			if (pte_present(p) && pte_write(p))
+				continue;
+			me.thread.flt = flt[t];
+			fault_at = mm->base + k * PAGE_SIZE;
+			primaries = 1;
+			if (handle_page_fault(fault_at, 0, 1, 1, &code))
+				die("a fault failed");
+			me.thread.flt.pop_to = 0;
+			flt[t] = me.thread.flt;
+			n++;
+		}
+	op_munmap(mm, mm->base, mm->base + NPG * PAGE_SIZE);
+	mm->context.cohost = 1;
+	return n;
+}
+static void stream(void)
+{
+	int c, one, low, n;
+
+	may_fail = 0;
+	step = "stream";
+	block_init();
+	for (c = 0; c < 2; c++) {
+		one = streams(1, 0, 1, c, 1000);
+		if (one > 12)
+			die("one thread alone: %d faults", one);
+		if ((n = streams(1, 1, 1, c, 1000)) != one)
+			die("one thread alone, the switch on: %d faults, not %d", n, one);
+		/* 一块不跨页表：谁的一段正好跨着，多一次 */
+		if ((n = streams(4, 1, 1, c, 1000)) < 4 * one || n > 4 * one + 4)
+			die("four threads, the switch on: %d faults, not 4 x %d", n, one);
+		if ((n = streams(4, 0, 1, c, 1000)) != 4 * STREAM_LEN)
+			die("four threads, the switch off: %d faults, not one for each page", n);
+		if ((n = streams(4, 1, 0, c, 1000)) != 4 * STREAM_LEN)
+			die("four threads, not co-hosted: %d faults, not one for each page", n);
+		/* 空闲内存少：每次最多多给 4 页；关着时不管 */
+		low = streams(4, 1, 1, c, 399);
+		if (low < 4 * (STREAM_LEN / 5) || low > 4 * (STREAM_LEN / 4 + 2))
+			die("little memory: %d faults", low);
+		if ((n = streams(4, 1, 1, c, 400)) < 4 * one || n > 4 * one + 4)
+			die("enough memory: %d faults", n);
+		if ((n = streams(1, 0, 1, c, 399)) != one)
+			die("little memory, the switch off: %d faults, not %d", n, one);
+		printf("ok: stream, contig %d: %d pages by one thread %d faults; by each of 4 threads %d, little memory %d, switch off %d\n",
+		       c, STREAM_LEN, one, one, low / 4, STREAM_LEN);
+	}
 }
 /*
  * 像借用进程那样：fork 出来的进程，线性映射还没有宿主页表。scatter：要来的页（和整块）东一处西一处，跑久了的分配器就是这样；
@@ -964,6 +1065,9 @@ int main(int c, char **v)
 		may_fail = c <= 6;
 		return fuzz(atoi(v[2]), atoi(v[3]), atoi(v[4]));
 	}
-	bench();
+	if (c > 1 && !strcmp(v[1], "stream"))
+		stream();
+	else
+		bench();
 	return 0;
 }

@@ -1,0 +1,616 @@
+// stackpool_test.c - the stacks of new co-hosted threads and processes (check-stackpool.sh): the kernel's code, cut out as it is,
+// between a page allocator that can run short, a host whose clone() can refuse, and a clock that runs SPEED times faster.
+#include "shim.h"
+#include "cut.inc"
+
+#define OK(c, ...) do { if (!(c)) test_fail(__VA_ARGS__); } while (0)
+
+void test_fail(const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	printf("FAIL: ");
+	vprintf(fmt, ap);
+	printf("\n");
+	fflush(stdout);
+	_exit(1);
+}
+
+static char log_buf[1 << 16];
+static int log_len;
+static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
+void test_log(const char *fmt, ...)
+{
+	va_list ap;
+
+	pthread_mutex_lock(&log_lock);
+	va_start(ap, fmt);
+	if (log_len < (int)sizeof(log_buf) - 1024)
+		log_len += vsnprintf(log_buf + log_len, 1024, fmt, ap);
+	va_end(ap);
+	pthread_mutex_unlock(&log_lock);
+}
+static void log_clear(void) { log_len = 0; log_buf[0] = 0; }
+
+/* ---- pages: a buddy-aligned first fit; what is freed is overwritten ---- */
+#define PAGES (96UL << 8)		/* 96 MiB */
+static char *arena;
+static struct page pages[PAGES];
+static unsigned char taken[PAGES];	/* order + 1 at the first page of a run, 0xff behind it */
+static pthread_mutex_t mem_lock = PTHREAD_MUTEX_INITIALIZER;
+static int mem_short;			/* orders from this on fail; 0: none do */
+static int refill_short;		/* the refill's do, as if it came too late */
+static unsigned long mem_total = 4608UL << 8, mem_used, drains, no_retry_tries, zeroed_refills;
+
+unsigned long totalram_pages(void) { return mem_total; }
+void *page_address(struct page *p) { return arena + ((p - pages) << PAGE_SHIFT); }
+void drain_all_pages(void *zone) { might_sleep(); __atomic_add_fetch(&drains, 1, __ATOMIC_SEQ_CST); }
+
+struct page *alloc_pages(gfp_t gfp, unsigned int order)
+{
+	static unsigned long hint;
+	unsigned long n = 1UL << order, i, k, j;
+	struct page *p = NULL;
+
+	might_sleep();
+	if (gfp & __GFP_NORETRY) {
+		__atomic_add_fetch(&no_retry_tries, 1, __ATOMIC_SEQ_CST);
+		if (gfp & __GFP_ZERO)
+			__atomic_add_fetch(&zeroed_refills, 1, __ATOMIC_SEQ_CST);
+	}
+	pthread_mutex_lock(&mem_lock);
+	if ((!mem_short || order < (unsigned)mem_short) && !(refill_short && (gfp & __GFP_NORETRY)))
+		for (k = 0; k < PAGES && !p; k += n) {
+			i = (hint + k) % PAGES & ~(n - 1);
+			for (j = 0; j < n && !taken[i + j]; j++)
+				;
+			if (j < n)
+				continue;
+			memset(&taken[i], 0xff, n);
+			taken[i] = order + 1;
+			mem_used += n;
+			hint = i + n;
+			p = &pages[i];
+			p->private = 0;
+		}
+	pthread_mutex_unlock(&mem_lock);
+	if (p && (gfp & __GFP_ZERO))
+		memset(page_address(p), 0, PAGE_SIZE << order);
+	return p;
+}
+
+void __free_pages(struct page *p, unsigned int order)
+{
+	unsigned long i = p - pages;
+
+	OK(taken[i] == order + 1, "run %lu freed with order %u, it has %d", i, order, taken[i] - 1);
+	memset(page_address(p), 0xa5, PAGE_SIZE << order);
+	pthread_mutex_lock(&mem_lock);
+	memset(&taken[i], 0, 1UL << order);
+	mem_used -= 1UL << order;
+	pthread_mutex_unlock(&mem_lock);
+}
+
+/* ---- time, the one delayed work ---- */
+static unsigned long now_ms(void)	/* the kernel's */
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000UL * SPEED + ts.tv_nsec * SPEED / 1000000;
+}
+unsigned long now_jiffies(void) { return now_ms() * HZ / 1000; }
+static void sleep_ms(unsigned long ms) { usleep(ms * 1000 / SPEED); }
+
+long schedule_timeout_killable(long t)
+{
+	unsigned long end = jiffies + t;
+
+	might_sleep();
+	while (jiffies < end && !fatal_signal_pending(current))
+		usleep(500);
+	return 0;
+}
+
+static pthread_mutex_t wq_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct delayed_work *wq_work;
+static unsigned long wq_at;
+static int wq_busy;
+bool queue_delayed_work(void *wq, struct delayed_work *w, unsigned long delay)
+{
+	bool queued = false;
+
+	pthread_mutex_lock(&wq_lock);
+	if (!wq_work) {
+		wq_work = w;
+		wq_at = jiffies + delay;
+		queued = true;
+	}
+	pthread_mutex_unlock(&wq_lock);
+	return queued;
+}
+
+static struct signal_struct system_sig = { -900 }, app_sig = { 100 };
+static struct task_struct first_task = { .signal = &system_sig, .comm = "system", .pid = 1 };
+__thread struct task_struct *current = &first_task;
+
+static void *wq_main(void *unused)
+{
+	for (;;) {
+		struct delayed_work *w = NULL;
+
+		pthread_mutex_lock(&wq_lock);
+		if (wq_work && jiffies >= wq_at) {
+			w = wq_work;
+			wq_work = NULL;
+			wq_busy = 1;
+		}
+		pthread_mutex_unlock(&wq_lock);
+		if (w)
+			w->fn(&w->work);
+		pthread_mutex_lock(&wq_lock);
+		wq_busy = 0;
+		pthread_mutex_unlock(&wq_lock);
+		if (!w)
+			usleep(300);
+	}
+	return NULL;
+}
+static void wq_flush(void)		/* waits for what is queued or running */
+{
+	for (int idle = 0; !idle; usleep(300)) {
+		pthread_mutex_lock(&wq_lock);
+		idle = !wq_work && !wq_busy;
+		pthread_mutex_unlock(&wq_lock);
+	}
+}
+
+/* ---- the host ---- */
+static int host_err, host_err_n;	/* the next n clones fail with it (-1: all) */
+static unsigned long tls_size = 32UL << 10;
+static unsigned char in_use[PAGES];	/* by a thread, at the first page of the run */
+static __thread unsigned int seed;
+static __thread void *seen_entry;	/* a clone's second try has its own words in the entry stack */
+
+unsigned long os_cohost_thread_tls_size(void) { return tls_size; }
+int os_cohost_spawner_tid(void) { return 1; }
+
+static void take(void *p, const char *what)
+{
+	OK(!__atomic_exchange_n(&in_use[((char *)p - arena) >> PAGE_SHIFT], 1, __ATOMIC_SEQ_CST), "%s is another thread's already", what);
+}
+static void check_zero(void *entry)
+{
+	unsigned long *w = entry, i;
+
+	for (i = 0; i < COHOST_ENTRY_SIZE / 8; i++)
+		OK(!w[i], "an entry stack is handed out with %#lx at %#lx", w[i], i * 8);
+}
+static void use_entry(void *entry, long depth)
+{
+	struct cohost_perproc *pp = entry;
+
+	memset(pp, 0x5a, sizeof(*pp));
+	pp->host_tp = 1;
+	cohost_canary(pp) = COHOST_CANARY;
+	if (depth)
+		memset((char *)entry + COHOST_ENTRY_SIZE - depth, 0x5a, depth);
+}
+
+int os_cohost_thread_create(struct os_cohost_home *home, void *entry, void *tls, unsigned long size, int *ctid)
+{
+	long depth;
+
+	OK(!((unsigned long)entry & (COHOST_ENTRY_SIZE - 1)), "an entry stack that is not aligned");
+	OK(size >= tls_size, "a host TLS block of %lu bytes", size);
+	if (entry != seen_entry)
+		check_zero(entry);
+	seen_entry = entry;
+	if (__atomic_load_n(&host_err_n, __ATOMIC_SEQ_CST)) {
+		if (host_err_n > 0)
+			host_err_n--;
+		use_entry(entry, 16);
+		return host_err;
+	}
+	seen_entry = NULL;
+	take(entry, "an entry stack");
+	take(tls, "a host TLS block");
+	/* deep ones are rare: 20 KiB of 60 is the most a phone has shown */
+	depth = 16 + (rand_r(&seed) % (rand_r(&seed) % 16 ? 20 << 10 : (60 << 10) - 24)) / 8 * 8;
+	use_entry(entry, depth);
+	memset(tls, 0xc3, size);
+	home->pid = 1000;
+	return 0;
+}
+
+/* ---- */
+/* cohost_reap(), once the host thread is gone */
+static void reap(struct cohost_child *c)
+{
+	unsigned char *e = &in_use[c->entry - pages];
+
+	*e = 0;
+	if (c->tls)
+		in_use[c->tls - pages] = 0;
+	cohost_child_free(c);
+}
+static struct cohost_child *new_thread(int *err)
+{
+	struct task_struct p = { 0 };
+
+	*err = cohost_thread_create(&p);
+	OK(!*err == !!p.thread.cohost_child, "error %d and a child %p", *err, p.thread.cohost_child);
+	return p.thread.cohost_child;
+}
+static struct cohost_child *new_fork(int *err)
+{
+	struct task_struct p = { 0 };
+
+	*err = cohost_fork_prepare(&p);
+	if (p.thread.cohost_child) {
+		take(page_address(p.thread.cohost_child->entry), "an entry stack");
+		check_zero(page_address(p.thread.cohost_child->entry));
+		if (rand_r(&seed) % 8)		/* else: killed before it ever ran */
+			use_entry(page_address(p.thread.cohost_child->entry), 16 + rand_r(&seed) % 2048 * 8);
+	}
+	return p.thread.cohost_child;
+}
+
+static unsigned long pool_pages(void)
+{
+	return ((unsigned long)cohost_entries.free << COHOST_ENTRY_ORDER) + ((unsigned long)cohost_tlses.free << cohost_tlses.order);
+}
+static void check_balance(const char *when)
+{
+	wq_flush();
+	OK(mem_used == pool_pages(), "%s: %lu pages in use, %lu of them in the pools", when, mem_used, pool_pages());
+	OK(!cohost_stat_held.v, "%s: held_bytes %ld", when, cohost_stat_held.v);
+	OK(cohost_entries.free <= cohost_pool_want && cohost_tlses.free <= cohost_pool_want, "%s: more in a pool than it may have", when);
+}
+static void pool_empty(void)		/* as at a boot with other parameters */
+{
+	int o;
+
+	wq_flush();
+	for (o = 0; o < 2; o++) {
+		struct cohost_stack_pool *p = o ? &cohost_tlses : &cohost_entries;
+
+		while (p->free) {
+			struct page *pg = list_first_entry(&p->pages, struct page, lru);
+
+			list_del(&pg->lru);
+			p->free--;
+			__free_pages(pg, p->order);
+		}
+		p->low = 0;
+		p->taken.v = p->missed.v = 0;
+	}
+	cohost_pool_want = 0;
+	cohost_tlses.order = 0;
+	cohost_stack_allocs.v = cohost_stack_retries.v = cohost_stack_fails.v = 0;
+	cohost_clone_waits.v = cohost_clone_gave_up.v = cohost_clone_host_fails.v = cohost_clone_briefs.v = 0;
+	cohost_clone_vain = 0;
+	drains = 0;
+	OK(!mem_used, "%lu pages lost", mem_used);
+}
+
+/* threads that come and go at random; what each has at most, how many rounds */
+static int storm_have, storm_rounds, storm_eagain;
+static void *storm(void *arg)
+{
+	struct task_struct me = { .signal = (long)arg % 2 ? &app_sig : &system_sig, .comm = "storm", .pid = 100 + (long)arg };
+	struct cohost_child *c[64] = { NULL };
+	int i, k, err;
+
+	current = &me;
+	seed = 77 + (long)arg;
+	for (i = 0; i < storm_rounds + storm_have; i++) {
+		k = i < storm_rounds ? rand_r(&seed) % storm_have : i - storm_rounds;
+		if (c[k]) {
+			reap(c[k]);
+			c[k] = NULL;
+		} else if (i < storm_rounds) {
+			c[k] = rand_r(&seed) % 4 ? new_thread(&err) : new_fork(&err);
+			if (!c[k]) {
+				OK(err == -EAGAIN, "a clone fails with %d", err);
+				__atomic_add_fetch(&storm_eagain, 1, __ATOMIC_SEQ_CST);
+			}
+		}
+		OK(READ_ONCE(cohost_entries.free) <= max(cohost_pool_want, 0) && READ_ONCE(cohost_tlses.free) <= max(cohost_pool_want, 0),
+		   "a pool has %d and %d, %d is the most", cohost_entries.free, cohost_tlses.free, cohost_pool_want);
+	}
+	current = &first_task;
+	return NULL;
+}
+static void storms(int threads, int have, int rounds)
+{
+	pthread_t t[16];
+	long i;
+
+	storm_have = have, storm_rounds = rounds, storm_eagain = 0;
+	for (i = 0; i < threads; i++)
+		pthread_create(&t[i], NULL, storm, (void *)i);
+	for (i = 0; i < threads; i++)
+		pthread_join(t[i], NULL);
+}
+
+static void *later(void *arg)		/* memory is back, or the clone is killed, after a while */
+{
+	sleep_ms(300);
+	if (arg)
+		__atomic_store_n((int *)arg, 1, __ATOMIC_SEQ_CST);
+	else
+		__atomic_store_n(&mem_short, 0, __ATOMIC_SEQ_CST);
+	return NULL;
+}
+
+int main(void)
+{
+	struct cohost_child *held[256], *c;
+	struct os_cohost_host_usage u;
+	struct task_struct app = { .signal = &app_sig, .comm = "app", .pid = 7 };
+	unsigned long t0, ms;
+	unsigned char *core = calloc(1, PAGES);
+	pthread_t t, w;
+	int i, n, err;
+
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	arena = mmap(NULL, (PAGES << PAGE_SHIFT) + COHOST_ENTRY_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	arena = (char *)(((unsigned long)arena + COHOST_ENTRY_SIZE - 1) & ~(COHOST_ENTRY_SIZE - 1));
+	madvise(arena, PAGES << PAGE_SHIFT, MADV_NOHUGEPAGE);
+	pthread_create(&w, NULL, wq_main, NULL);
+
+	/* 1. at boot: how many, and not touched */
+	cohost_pool_init();
+	OK(cohost_pool_want == 256 && cohost_entries.free == 256 && cohost_tlses.free == 256 && cohost_entries.low == 256,
+	   "with 4608 MiB: want %d, %d and %d there", cohost_pool_want, cohost_entries.free, cohost_tlses.free);
+	OK(!mincore(arena, PAGES << PAGE_SHIFT, core), "mincore");
+	for (i = n = 0; i < (int)PAGES; i++)
+		n += core[i] & 1;
+	OK(!n && !zeroed_refills, "filling the pools touched %d pages", n);
+	pool_empty();
+	mem_total = 1024UL << 8;
+	cohost_pool_init();
+	OK(pool_pages() <= mem_total / 128 && pool_pages() > mem_total / 150, "with 1024 MiB: %lu pages in the pools", pool_pages());
+	pool_empty();
+	mem_total = 4608UL << 8;
+	printf("ok: 256 of each, less with less memory, none of it touched\n");
+
+	/* 2. many at once, all kinds of depth: zero, nobody else's, never too many, none lost */
+	cohost_pool_init();
+	storms(8, 60, 1500);
+	check_balance("after the storm");
+	OK(cohost_entries.taken.v > 1000 && cohost_tlses.taken.v > 1000, "the pools were hardly used");
+	OK(!storm_eagain && !cohost_stack_fails.v && !cohost_entry_overflows.v, "%d clones failed", storm_eagain);
+	n = cohost_entries.taken.v;
+	/* and with pools that are too small for them, and only what comes back to fill them */
+	pool_empty();
+	cohost_entry_pool = 100;
+	cohost_pool_init();
+	refill_short = 1;
+	storms(8, 60, 1500);
+	refill_short = 0;
+	check_balance("after the storm on small pools");
+	OK(cohost_entries.taken.v > 500 && cohost_entries.missed.v > 20 && cohost_tlses.missed.v > 0, "small pools: %d taken, %d missed", cohost_entries.taken.v, cohost_entries.missed.v);
+	OK(!storm_eagain && !cohost_stack_fails.v && !cohost_entry_overflows.v, "%d clones failed", storm_eagain);
+	printf("ok: 8 threads, %d stacks from the pools; %d and %d not, from small ones\n", n, cohost_entries.taken.v, cohost_entries.missed.v);
+	pool_empty();
+	cohost_entry_pool = 256;
+	cohost_pool_init();
+
+	/* 3. a stack that was run over is as clean as the rest the next time; so is one that was used to its end */
+	for (i = 0; i < 2; i++) {
+		c = new_thread(&err);
+		use_entry(page_address(c->entry), i ? (60 << 10) - 8 : 60 << 10);
+		memset(page_address(c->entry), 0x77, 4096);
+		if (i)
+			cohost_canary((struct cohost_perproc *)page_address(c->entry)) = COHOST_CANARY;
+		n = c->entry - pages;
+		reap(c);
+		c = new_thread(&err);
+		OK(c->entry - pages == n, "what came back last does not go out first");
+		reap(c);
+	}
+	OK(cohost_entry_overflows.v == 1, "%d stacks run over", cohost_entry_overflows.v);
+
+	/* 4. nothing in the buddy lists, nothing comes: apps leave the system its part; and what each is told */
+	wq_flush();
+	cohost_entries.low = cohost_entries.free;
+	mem_short = 3;
+	cohost_clone_wait_ms = 0;
+	current = &app;
+	for (n = 0; n < 256 && (held[n] = new_thread(&err)); n++)
+		;
+	OK(err == -EAGAIN && n == cohost_pool_want - 64, "an app got %d stacks, then %d", n, err);
+	OK(cohost_entries.low == 64 && cohost_stack_fails.v == 1, "lowest %d, fails %d", cohost_entries.low, cohost_stack_fails.v);
+	OK(strstr(log_buf, "a clone of pid 7 (app) fails: no guest memory for its entry stack"), "the report says: %s", log_buf);
+	current = &first_task;
+	for (; n < 256 && (held[n] = new_thread(&err)); n++)
+		;
+	OK(n == cohost_pool_want && !cohost_entries.free && !cohost_entries.low, "the system got %d", n);
+	/* the refill tries on, but not all the time */
+	no_retry_tries = 0;
+	sleep_ms(4000);
+	OK(no_retry_tries >= 4 && no_retry_tries <= 28, "%lu tries to fill the pools in 4 s without memory", no_retry_tries);
+	/* no waiting, no fork either */
+	log_clear();
+	OK(!new_fork(&err) && err == -EAGAIN && strstr(log_buf, "its entry stack") && strstr(log_buf, "no stacks for a fork child"), "a fork says %s", log_buf);
+	mem_short = 1;
+	log_clear();
+	OK(!new_fork(&err) && err == -EAGAIN && strstr(log_buf, "its kernel stack"), "a fork says %s", log_buf);
+	mem_short = 3;
+	/* an entry stack is there, no TLS */
+	reap(held[--n]);
+	c = page_address(cohost_pool_get(&cohost_tlses));
+	log_clear();
+	OK(!new_thread(&err) && err == -EAGAIN && strstr(log_buf, "its host TLS"), "without TLS: %s", log_buf);
+	cohost_free_tls(&pages[((char *)c - arena) >> PAGE_SHIFT], cohost_tlses.order);
+
+	/* 5. wait for it: memory that comes in time; then not at all, for 3 s and no more; then a kill */
+	OK(cohost_entries.free == 1, "%d left", cohost_entries.free);
+	held[n++] = new_thread(&err);
+	cohost_clone_wait_ms = 60000;
+	drains = cohost_clone_waits.v = cohost_stack_fails.v = 0;
+	log_clear();
+	pthread_create(&t, NULL, later, NULL);
+	c = new_thread(&err);
+	OK(c && !err && cohost_clone_waits.v == 1 && !cohost_stack_fails.v && !cohost_clone_gave_up.v, "waiting for memory: %d", err);
+	OK(strstr(log_buf, "waits: no guest memory for its entry stack"), "waiting says %s", log_buf);
+	pthread_join(t, NULL);
+	reap(c);
+	for (i = 0; i < n; i++)
+		reap(held[i]);
+	check_balance("with memory again");
+	printf("ok: 64 are the system's, what is short is named, memory that comes back is found\n");
+
+	for (i = 0; i < 2; i++) {
+		pool_empty();
+		cohost_entry_pool = 0;
+		mem_short = 3;
+		drains = 0;
+		t0 = now_ms();
+		c = i ? new_fork(&err) : new_thread(&err);
+		ms = now_ms() - t0;
+		OK(!c && err == -EAGAIN && ms >= 2900 && ms < 4500, "%s without memory: %d after %lu ms", i ? "a fork" : "a thread", err, ms);
+		OK(drains == 1, "%lu times all CPUs were made to drain their lists", drains);
+		OK(cohost_clone_waits.v == 1 && cohost_clone_gave_up.v == 1 && cohost_stack_fails.v == 1 && !cohost_clone_host_fails.v, "waits %d gave up %d fails %d",
+		   cohost_clone_waits.v, cohost_clone_gave_up.v, cohost_stack_fails.v);
+		OK(cohost_clone_longest_ms >= 2900 && cohost_clone_longest_ms < 4500, "longest %u ms", cohost_clone_longest_ms);
+	}
+	for (i = 0; i < 2; i++) {
+		app.killed = 0;
+		cohost_clone_vain = 0;
+		current = &app;
+		log_clear();
+		pthread_create(&t, NULL, later, &app.killed);
+		t0 = now_ms();
+		c = i ? new_fork(&err) : new_thread(&err);
+		ms = now_ms() - t0;
+		OK(!c && err == -EAGAIN && ms < 1200, "a killed %s waits %lu ms", i ? "fork" : "thread", ms);
+		OK(strstr(log_buf, "was killed: no guest"), "killed: %s", log_buf);
+		pthread_join(t, NULL);
+		current = &first_task;
+	}
+	OK(!cohost_clone_vain, "a clone that was killed says that waiting is no use");
+	mem_short = 0;
+	OK(!mem_used, "%lu pages lost by clones that failed", mem_used);
+	printf("ok: 3 s and no more, a kill ends it at once, one drain\n");
+
+	/* 5b. many in a row, threads and forks, for want of memory and of host threads: 3 s once, not each time */
+	cohost_clone_wait_ms = 3000;
+	for (i = 0; i < 2; i++) {
+		pool_empty();
+		cohost_entry_pool = i ? 256 : 0;
+		cohost_pool_init();
+		mem_short = i ? 0 : 3;
+		host_err = -EAGAIN, host_err_n = i ? -1 : 0;
+		t0 = now_ms();
+		for (n = 0; n < 12; n++) {
+			c = !i && n % 3 == 2 ? new_fork(&err) : new_thread(&err);
+			OK(!c && err == -EAGAIN, "clone %d without what it needs: %d", n, err);
+			OK(n || !cohost_clone_briefs.v, "the first one did not wait");
+		}
+		ms = now_ms() - t0;
+		OK(ms >= 3900 && ms < 4950, "12 clones in a row, none of them worked, took %lu ms", ms);
+		OK(cohost_clone_waits.v == 12 && cohost_clone_briefs.v == 11 && cohost_clone_gave_up.v == 12, "waits %d brief %d gave up %d",
+		   cohost_clone_waits.v, cohost_clone_briefs.v, cohost_clone_gave_up.v);
+		/* one that waits a moment and gets it: the next waits as ever, and finds what comes after 300 ms */
+		if (i) {
+			host_err_n = 2;
+			c = new_thread(&err);
+			OK(c && cohost_clone_briefs.v == 12 && !cohost_clone_vain, "a short wait that was worth it: %d", err);
+			reap(c);
+			host_err_n = 6;		/* 10 20 40 80 160 200 */
+			c = new_thread(&err);
+			OK(c && cohost_clone_briefs.v == 12, "the next one does not wait: %d", err);
+			reap(c);
+		} else {
+			/* or just later */
+			sleep_ms(COHOST_CLONE_VAIN_S * 1000 + 200);
+			pthread_create(&t, NULL, later, NULL);
+			c = new_thread(&err);
+			OK(c && cohost_clone_briefs.v == 11, "10 s later it does not wait: %d", err);
+			pthread_join(t, NULL);
+			reap(c);
+		}
+	}
+	cohost_entry_pool = 0;
+	check_balance("after many in a row");
+	printf("ok: 12 clones in a row wait %lu ms in all\n", ms);
+
+	/* 6. the host has no thread: the same, but told apart */
+	cohost_entry_pool = 256;
+	pool_empty();
+	cohost_pool_init();
+	host_err = -EAGAIN, host_err_n = 3;
+	log_clear();
+	c = new_thread(&err);
+	OK(c && !host_err_n && cohost_clone_waits.v == 1 && !cohost_clone_host_fails.v && !drains, "a host that recovers: %d", err);
+	OK(strstr(log_buf, "waits: the host's clone() returned -11"), "the host's says %s", log_buf);
+	reap(c);
+	cohost_clone_wait_ms = 100;
+	host_err = -ENOMEM, host_err_n = -1;
+	log_clear();
+	c = new_thread(&err);
+	OK(!c && err == -ENOMEM && cohost_clone_host_fails.v == 1 && !cohost_stack_fails.v && strstr(log_buf, "fails: the host's clone() returned -12"),
+	   "a host that does not: %d, %s", err, log_buf);
+	host_err = -EINVAL;
+	i = cohost_clone_waits.v;
+	OK(!new_thread(&err) && err == -EINVAL && cohost_clone_waits.v == i, "an error that waiting does not mend: %d", err);
+	host_err_n = 0;
+	check_balance("after the host's refusals");
+
+	/* 7. cohost_fail_stack=N, pools or not: nobody fails who may wait, and without waiting each failure is one EAGAIN */
+	for (n = 0; n < 2; n++) {
+		pool_empty();
+		cohost_entry_pool = n ? 0 : 256;
+		cohost_pool_init();
+		cohost_fail_stack = 3;
+		cohost_clone_wait_ms = 3000;
+		ratelimit_on = 1;
+		storms(4, 16, 60);
+		OK(!storm_eagain && !cohost_stack_fails.v && cohost_clone_waits.v > 20, "every third fails: %d clones failed, %d waited", storm_eagain, cohost_clone_waits.v);
+		cohost_clone_wait_ms = 0;
+		storms(4, 16, 400);
+		OK(storm_eagain > 100 && storm_eagain == cohost_stack_fails.v, "%d clones said EAGAIN, %d failed stack allocations are counted", storm_eagain, cohost_stack_fails.v);
+		cohost_fail_stack = 0;
+		check_balance("after every third failed");
+	}
+	printf("ok: the host's refusals, cohost_fail_stack\n");
+
+	/* 8. off: straight from and to the buddy lists */
+	pool_empty();
+	cohost_pool_init();
+	storms(4, 16, 500);
+	OK(!cohost_pool_want && !cohost_entries.taken.v && !cohost_entries.missed.v && !cohost_tlses.taken.v && !mem_used && !storm_eagain, "cohost_entry_pool=0 uses the pools");
+	/* and a libc that needs more than 32 KiB: pools of that size */
+	cohost_entry_pool = 256;
+	tls_size = 40 << 10;
+	cohost_pool_init();
+	OK(cohost_tlses.order == 4 && cohost_tlses.free == 256, "TLS of 40 KiB: order %u, %d", cohost_tlses.order, cohost_tlses.free);
+	storms(4, 16, 300);
+	check_balance("with a larger TLS");
+	pool_empty();
+	printf("ok: off is off; larger TLS blocks\n");
+
+	/* 9. the host's numbers; what bionic_measure() makes of a thread's layout */
+	os_cohost_host_usage(&u);
+	OK(u.here == 2 && u.all > 2 && (u.nproc > 0 || u.nproc == -1), "the host: %ld threads, %ld here, limit %ld", u.all, u.here, u.nproc);
+	{
+		unsigned long *m = calloc(1, 1 << 20), *tp = m + (512 << 10) / 8;
+
+		fake_tp = (unsigned long)tp;
+		tp[-1] = fake_tp - 12256, tp[1] = tp[-1] - 832;
+		bionic_measure();
+		OK(bionic_tls_space == 16 << 10 && bionic_thread_space == 8 << 10, "today's bionic: %lu %lu", bionic_tls_space, bionic_thread_space);
+		tp[1] = (unsigned long)&u, tp[-1] = fake_tp + 4096;	/* the main thread; a borrower's thread */
+		bionic_measure();
+		OK(bionic_tls_space == 16 << 10 && bionic_thread_space == 8 << 10, "a layout that tells nothing: %lu %lu", bionic_tls_space, bionic_thread_space);
+		tp[-1] = fake_tp - 17000, tp[1] = tp[-1] - 8208;
+		bionic_measure();
+		OK(bionic_tls_space == 20 << 10 && bionic_thread_space == 12 << 10, "a larger bionic: %lu %lu", bionic_tls_space, bionic_thread_space);
+	}
+	printf("ok: the host's numbers, bionic's layout\n");
+	return 0;
+}

@@ -1,0 +1,183 @@
+Subject: [PATCH] um: um_stream_task=1: a stream of page faults belongs to a thread, not to the mm
+
+handle_page_fault() maps up to 32 pages after an anonymous page whose fault goes on where the
+last window ended. "The last window" is one per mm, from the time when a guest process was
+one stub: with several threads that each fill a buffer of their own, every fault of one ends
+the stream of the others, and none of them gets more than its page. On a phone each of those
+faults is a host signal, a page table lock and a host mmap().
+
+um_stream_task=1 (0 by default) keeps the two words in the thread, for co-hosted mms;
+others use the mm's as before. No locks: only the thread itself looks at them. New threads
+start cold, INIT_THREAD. That um_anon_contig= and um_prefault_around() decide the same way is
+now one function.
+
+With more streams the guesses take more memory. So, with the switch on, windows end at 4
+pages while there is less free memory than the low watermarks of the zones together, that is
+when kswapd is at work: the pages for a wrong guess would be taken from somebody else.
+
+Four threads that write 160 pages each in turns: 8 faults for each thread, as one thread alone
+has, instead of 160; 33 to 41 with little memory.
+
+um_stream_task=0 is as before, and it can be switched at any time.
+
+diff --git a/arch/um/include/asm/mmu.h b/arch/um/include/asm/mmu.h
+index 98ac9e983..5abca17cf 100644
+--- a/arch/um/include/asm/mmu.h
++++ b/arch/um/include/asm/mmu.h
+@@ -62,7 +62,8 @@ typedef struct mm_context {
+ 	 * sequential stream would fault next (end of the last window);
+ 	 * prefault_level indexes the ramp. Purely a heuristic: fields are
+ 	 * accessed racily (READ_ONCE/WRITE_ONCE only) under mmap_read_lock,
+-	 * a lost update just mispredicts one window.
++	 * a lost update just mispredicts one window. um_stream_task=1: only for mms
++	 * that are not co-hosted, the others have it per thread (asm/um_fault.h).
+ 	 */
+ 	unsigned long prefault_next;
+ 	unsigned int prefault_level;
+diff --git a/arch/um/include/asm/um_fault.h b/arch/um/include/asm/um_fault.h
+index 4c5070954..35046fd42 100644
+--- a/arch/um/include/asm/um_fault.h
++++ b/arch/um/include/asm/um_fault.h
+@@ -39,6 +39,9 @@ struct um_fault_task {
+ 	unsigned long blk_lo, blk_taken;	/* where the first one goes; bit n: page n is used */
+ 	unsigned int blk_nr;
+ 	unsigned long pop_from, pop_to;	/* blocks the next sync maps, pop_to 0: none; um_block_sync() */
++	/* um_stream_task=1: this thread's stream of faults, kernel/trap.c */
++	unsigned long stream_next;
++	unsigned int stream_level;
+ };
+ 
+ extern void um_fault_note_kind(struct mm_struct *mm, struct vm_area_struct *vma,
+diff --git a/arch/um/kernel/trap.c b/arch/um/kernel/trap.c
+index 80531349a..2b9560906 100644
+--- a/arch/um/kernel/trap.c
++++ b/arch/um/kernel/trap.c
+@@ -198,6 +198,63 @@ static const unsigned int um_prefault_ramp[] = {
+ };
+ #define UM_PREFAULT_LEVEL_MAX (ARRAY_SIZE(um_prefault_ramp) - 1)
+ 
++/*
++ * um_stream_task=1 (kernel command line, or /sys/module/kernel/parameters/; 0
++ * by default: as before): the detector's two words per thread, not per mm, for
++ * co-hosted mms. A process with several threads that each write their own buffer
++ * from one end to the other -- a collector, decoders, a copy next to a render
++ * thread -- has as many streams, and with one pair of words the faults of one end
++ * the stream of the others: each fault prefaults nothing. A new thread starts
++ * cold, INIT_THREAD. After an execve() the words are of the mm before; at worst
++ * the first fault takes for a stream what is none.
++ *
++ * And with less free memory than the zones' low watermarks, where kswapd runs, a
++ * window ends at 4 pages: what is guessed wrong there is paid with the pages of
++ * somebody who needs them.
++ *
++ * It can be switched at any time: each pair of words is only a guess.
++ */
++static int um_stream_task __read_mostly;
++core_param(um_stream_task, um_stream_task, int, 0644);
++
++struct um_stream {
++	unsigned long *next;	/* where the stream's next fault is */
++	unsigned int *level;	/* of the ramp */
++	bool task;
++};
++
++static struct um_stream um_stream_of(struct mm_struct *mm)
++{
++	struct um_fault_task *t = &current->thread.flt;
++
++	if (READ_ONCE(um_stream_task) > 0 && mm->context.cohost)
++		return (struct um_stream) { &t->stream_next, &t->stream_level, true };
++	return (struct um_stream) { &mm->context.prefault_next, &mm->context.prefault_level, false };
++}
++
++static bool um_free_is_low(void)
++{
++	unsigned long low = 0;
++	struct zone *zone;
++
++	for_each_populated_zone(zone)
++		low += low_wmark_pages(zone);
++	return global_zone_page_state(NR_FREE_PAGES) < low;
++}
++
++/* the level for a fault at address: one more than the last if it goes on there, else 0 */
++static unsigned int um_stream_level(const struct um_stream *s, unsigned long address)
++{
++	unsigned int level;
++
++	if (address != READ_ONCE(*s->next))
++		return 0;
++	level = min_t(unsigned int, READ_ONCE(*s->level) + 1, UM_PREFAULT_LEVEL_MAX);
++	if (s->task && level > 1 && um_free_is_low())
++		level = 1;
++	return level;
++}
++
+ static unsigned long um_prefault_bytes __read_mostly =
+ 	UM_PREFAULT_MAX_PAGES * PAGE_SIZE;
+ 
+@@ -288,8 +345,9 @@ static unsigned int um_prefault_scan(struct mm_struct *mm, unsigned long addr,
+ static bool um_prefault_around(struct mm_struct *mm, struct vm_area_struct *vma,
+ 			       unsigned long address, unsigned int flags)
+ {
++	struct um_stream s = um_stream_of(mm);
+ 	unsigned long addr, end;
+-	unsigned int level = 0, nr;
++	unsigned int level, nr;
+ 	int slots;
+ 
+ 	if (!um_prefault_bytes)
+@@ -302,15 +360,12 @@ static bool um_prefault_around(struct mm_struct *mm, struct vm_area_struct *vma,
+ 
+ 	/*
+ 	 * Sequential-stream detector: a stream that consumed its previous
+-	 * window faults exactly at prefault_next. Anything else resets the
++	 * window faults exactly at its "next". Anything else resets the
+ 	 * ramp, so the first fault of any stream (and every fault of a random
+ 	 * workload) prefaults nothing.
+ 	 */
+-	if (address == READ_ONCE(mm->context.prefault_next)) {
+-		level = READ_ONCE(mm->context.prefault_level);
+-		level = min_t(unsigned int, level + 1, UM_PREFAULT_LEVEL_MAX);
+-	}
+-	WRITE_ONCE(mm->context.prefault_level, level);
++	level = um_stream_level(&s, address);
++	WRITE_ONCE(*s.level, level);
+ 
+ 	nr = um_prefault_ramp[level];
+ 	nr = min_t(unsigned long, nr, um_prefault_bytes >> PAGE_SHIFT);
+@@ -335,7 +390,7 @@ static bool um_prefault_around(struct mm_struct *mm, struct vm_area_struct *vma,
+ 		end = addr;
+ 
+ 	/* Next fault of a sequential stream lands one page past the window. */
+-	WRITE_ONCE(mm->context.prefault_next, end);
++	WRITE_ONCE(*s.next, end);
+ 
+ 	/*
+ 	 * FAULT_FLAG_ALLOW_RETRY must go: VM_FAULT_RETRY releases the mmap
+@@ -407,19 +462,18 @@ static bool um_fault_block(struct mm_struct *mm, struct vm_area_struct *vma,
+ 			   unsigned long address)
+ {
+ 	struct um_fault_task *t = &current->thread.flt;
+-	unsigned int level = 0, nr = 0;
++	struct um_stream s = um_stream_of(mm);
++	unsigned int level, nr = 0;
+ 
+ 	if (likely(READ_ONCE(um_anon_contig) <= 0 && READ_ONCE(um_anon_around) <= 0))
+ 		return false;
+-	if ((address & PAGE_MASK) == READ_ONCE(mm->context.prefault_next)) {
+-		level = min_t(unsigned int, READ_ONCE(mm->context.prefault_level) + 1,
+-			      UM_PREFAULT_LEVEL_MAX);
++	level = um_stream_level(&s, address & PAGE_MASK);
++	if (level)
+ 		nr = min_t(unsigned long, um_prefault_ramp[level], um_prefault_bytes >> PAGE_SHIFT);
+-	}
+ 	if (!um_block_begin(mm, vma, address, nr))
+ 		return false;
+-	WRITE_ONCE(mm->context.prefault_level, level);
+-	WRITE_ONCE(mm->context.prefault_next, t->blk_lo + t->blk_nr * PAGE_SIZE);
++	WRITE_ONCE(*s.level, level);
++	WRITE_ONCE(*s.next, t->blk_lo + t->blk_nr * PAGE_SIZE);
+ 	return true;
+ }
+ 

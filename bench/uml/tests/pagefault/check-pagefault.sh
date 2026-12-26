@@ -1,7 +1,8 @@
 #!/bin/bash
 # check-pagefault.sh - 缺页的真代码在电脑上的测试（补丁 0135～0137），不起虚拟机：
 #   0135 缺页按种类记账；0136 um_host_huge（内核自己的内存换成 2 MB 页，映像照真的权限摆）；
-#   0137 um_anon_contig / um_anon_around（一次缺页给一整块连续的匿名页）。
+#   0137 um_anon_contig / um_anon_around（一次缺页给一整块连续的匿名页）；
+#   um_stream_task（连续写按线程认，空闲内存低于水位时少猜）。
 # 真代码由 cut.py 从内核树里剪出来；block_test.c、huge_test.c 写着周围什么是假的。
 # 然后一处一处弄坏（cut.py 的 MUT），每一处都必须被发现。
 # 查不到的：真的 mm/memory.c、memcg、多个线程同时缺页、arm64 的内存顺序。
@@ -11,7 +12,7 @@
 #       BENCH=1 再量一遍这台电脑上的时间
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-REPO="$(cd "$HERE/../../../.." && pwd)"
+REPO=/home/user/paddleocr
 K="${KSRC:-$REPO/bench/uml/.work/src}/arch/um"
 OUT="${1:-$(mktemp -d)}"; MS="${RUN_MS:-1500}"
 [ -s "$K/kernel/fault_block.c" ] || { echo "FAIL: $K 里没有补丁 0137（KSRC= 指定内核树）" >&2; exit 1; }
@@ -31,6 +32,7 @@ for m in "0 0" "1 0" "0 4" "1 4" "1 16" "-1 99"; do
 		sed -n 1p "$OUT/log"
 	done
 done
+timeout 60 "$OUT/real/block_test" stream || bad=1
 for t in pick image populate collapse; do timeout 60 "$OUT/real/huge_test" $t || bad=1; done
 [ -z "${BENCH:-}" ] || { "$OUT/real/block_test" bench; "$OUT/real/huge_test" bench; }
 for x in $(cat "$OUT/real/muts"); do
@@ -40,6 +42,7 @@ for x in $(cat "$OUT/real/muts"); do
 		for s in pick image; do
 			timeout 60 "$OUT/$x/huge_test" $s > "$OUT/log" 2>&1 || { hit=1; break; }
 		done ;;
+	stream_*) build "$x" block_test; timeout 60 "$OUT/$x/block_test" stream > "$OUT/log" 2>&1 || hit=1 ;;
 	pop_write_prot) build "$x" huge_test; timeout 60 "$OUT/$x/huge_test" populate > "$OUT/log" 2>&1 || hit=1 ;;
 	*)	build "$x" block_test
 		for s in 1 2 3 "4 calm"; do

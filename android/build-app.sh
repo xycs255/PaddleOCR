@@ -31,6 +31,8 @@ KSU=lkm "$HERE/kernel/build.sh" bionic
 # 同址模式的入口不能把内核的变量写进客户机（v146 因此开不了机，见 tools/check-entry-tls.sh）：看编出来的机器码
 "$HERE/tools/check-entry-tls.sh" --self-test
 "$HERE/tools/check-entry-tls.sh" "$HERE/../bench/uml/.work/android-bionic-lkm$VSFX"
+# 每个客户机线程的宿主 TLS 只留 32 KB（补丁 0151）：换了 NDK 装不下就不打包
+"$HERE/tools/check-bionic-tls.sh" "$HERE/../bench/uml/.work/android-bionic-lkm$VSFX"
 cp "$HERE/.work/linux-android-bionic-lkm$VSFX" "$APP/jniLibs/arm64-v8a/libumlandroid.so"
 # stub 程序的副本：内核默认把它写进 memfd 再 exec，有的手机系统拒绝 exec memfd（日志里「stub is gone」），
 # App 就用 stub_exe=<原生库目录>/libstubexe.so 让内核直接从文件 exec（和内核里嵌的是同一个文件）

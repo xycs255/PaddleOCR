@@ -1,0 +1,280 @@
+/*
+ * lines_test.c - what the log says of faults, locks, flushes, memory and mappings: the kernel's code (cut.py), with
+ * numbers that are made up around it.
+ *   lines	every number is printed, in lines of less than 600 characters, as what came since the last report
+ *   rooms	threads of many processes at a time: nothing is counted twice or for another process
+ *   maps	the mappings of this very process, by kind, against /proc read another way; three times, then never
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static void die(const char *f, ...) { va_list ap; va_start(ap, f); fputs("FAIL: ", stderr); vfprintf(stderr, f, ap); fputs("\n", stderr); _exit(1); }
+typedef uint32_t u32; typedef uint64_t u64;
+typedef struct { long c; } atomic_long_t; typedef struct { int c; } atomic_t;
+#define ATOMIC_INIT(n) { n }
+#define atomic_long_read(a) __atomic_load_n(&(a)->c, __ATOMIC_RELAXED)
+#define atomic_read(a) __atomic_load_n(&(a)->c, __ATOMIC_RELAXED)
+#define atomic_inc(a) ((void) __sync_fetch_and_add(&(a)->c, 1))
+#define atomic_add(n, a) ((void) __sync_fetch_and_add(&(a)->c, n))
+#define atomic_dec_return(a) __sync_sub_and_fetch(&(a)->c, 1)
+#define READ_ONCE(x) (*(volatile __typeof__(x) *) &(x))
+#define WRITE_ONCE(x, v) (*(volatile __typeof__(x) *) &(x) = (v))
+#define cmpxchg(p, o, n) __sync_val_compare_and_swap(p, o, n)
+#define min(a, b) ({ __typeof__(a) a_ = (a), b_ = (b); a_ < b_ ? a_ : b_; })
+#define __printf(a, b) __attribute__((format(printf, a, b)))
+#define NSEC_PER_USEC 1000L
+#define NSEC_PER_MSEC 1000000L
+#define PAGE_SHIFT 12
+#define TASK_COMM_LEN 16
+#define CATCH_EINTR(e) while ((errno = 0, ((e) < 0)) && errno == EINTR)
+#define CONFIG_VM_EVENT_COUNTERS
+#include "hdr.inc"
+static int scnprintf(char *b, int len, const char *f, ...) { va_list ap; int n; va_start(ap, f); n = vsnprintf(b, len, f, ap); va_end(ap); return n < len ? n : len - 1; }
+static void sort(void *b, int n, int size, int (*cmp)(const void *, const void *), void *x) { qsort(b, n, size, cmp); }
+struct task { int tgid; char comm[16]; struct task *group_leader; };
+static __thread struct task me;
+#define current (&me)
+static int um_lock_nap_us = 100;
+static int cohost_prof_on = 1, prof_live;
+/* ---- the counters: each is a different number */
+static struct um_lazy_stats um_lazy; static struct um_sync_stats um_sync_stats; static struct um_flush_stats um_flush_stats;
+static atomic_long_t um_tlb_mmaps, um_tlb_mm_drops, um_prof_max[UM_PROF_MAXES];
+static unsigned long um_kvm_shootdowns;
+static long flt[UM_FLT_KINDS][3];
+static void um_fault_counts(long v[UM_FLT_KINDS][3]) { memcpy(v, flt, sizeof(flt)); }
+static const char *um_fault_kind_name(int k) { static const char *const n[] = { "ref", "again", "anon", "zero", "cowzero", "cow", "file", "mkwrite", "swap", "bad" }; _Static_assert(sizeof(n) / sizeof(*n) == UM_FLT_KINDS, "names"); return n[k]; }
+static unsigned long long os_prof_ns(unsigned long long t) { return t; }
+static unsigned long long os_prof_clock(void) { static unsigned long long t; return t += 1000000; }
+enum { ZONE_NORMAL, ZONE_MOVABLE, MAX_NR_ZONES };
+enum { ALLOCSTALL_NORMAL, ALLOCSTALL_MOVABLE, PGMAJFAULT, PSWPIN, PSWPOUT, NR_VM_EVENT_ITEMS };
+struct vm_event_state { unsigned long event[NR_VM_EVENT_ITEMS]; };
+static struct vm_event_state events[2];
+#define per_cpu(v, c) events[c]
+#define for_each_possible_cpu(c) for (c = 0; c < 2; c++)
+enum { PGSCAN_KSWAPD, PGSTEAL_KSWAPD, PGSCAN_DIRECT, PGSTEAL_DIRECT, WORKINGSET_REFAULT_FILE, NR_FILE_PAGES, NR_FILE_MAPPED,
+       NR_ANON_MAPPED, NR_SHMEM, NR_SLAB_RECLAIMABLE_B, NR_SLAB_UNRECLAIMABLE_B, NR_PAGETABLE, NODE_STATS };
+enum { NR_FREE_PAGES, NR_MLOCK, ZONE_STATS };
+static unsigned long node[NODE_STATS], zst[ZONE_STATS];
+#define global_node_page_state(i) node[i]
+#define global_node_page_state_pages(i) node[i]
+#define global_zone_page_state(i) zst[i]
+#define NR_PAGE_ORDERS 11
+struct zone { unsigned long w[3]; struct { unsigned long nr_free; } free_area[NR_PAGE_ORDERS]; };
+static struct zone zones[2];
+#define for_each_populated_zone(z) for (z = zones; z < zones + 2; z++)
+#define min_wmark_pages(z) (z)->w[0]
+#define low_wmark_pages(z) (z)->w[1]
+#define high_wmark_pages(z) (z)->w[2]
+#include "prof.inc"
+
+/* every counter a number of its own, x the digits; returns the last */
+static long fill(long *cnt, long from, long step)
+{
+	int i, j;
+#define NEXT (from += step)
+	for (i = 0; i < UM_PROF_CNTS; i++) cnt[i] = NEXT;
+	for (i = 0; i < UM_FLT_KINDS; i++) for (j = 0; j < 3; j++) flt[i][j] = NEXT;
+	for (i = 0; i < (int) (sizeof(um_lazy) / sizeof(long)); i++) ((long *) &um_lazy)[i] = NEXT;
+	for (i = 0; i < (int) (sizeof(um_sync_stats) / sizeof(long)); i++) ((long *) &um_sync_stats)[i] = NEXT;
+	for (i = 0; i < (int) (sizeof(um_flush_stats) / sizeof(long)); i++) ((long *) &um_flush_stats)[i] = NEXT;
+	um_tlb_mmaps.c = NEXT; um_tlb_mm_drops.c = NEXT; um_kvm_shootdowns = NEXT;
+	for (i = 0; i < NR_VM_EVENT_ITEMS; i++) { events[0].event[i] = NEXT; events[1].event[i] = 0; }
+	for (i = 0; i < 5; i++) node[i] = NEXT;
+	return from;
+}
+static bool has(const struct prof_text *t, long n)
+{
+	char s[24]; int i, l; const char *p;
+
+	l = sprintf(s, "%ld", n);
+	for (i = 0; i < t->n; i++)
+		for (p = t->line[i]; (p = strstr(p, s)); p++)
+			if ((p == t->line[i] || p[-1] < '0' || p[-1] > '9') && (p[l] < '0' || p[l] > '9'))
+				return true;
+	return false;
+}
+static void lines(void)
+{
+	static struct prof_text t; static long v[PROF_CNTS], first[PROF_CNTS]; int i, k, n; long x;
+
+	/* what a phone shows after a minute, and then ten times as much of everything */
+	for (k = 0; k < 2; k++) {
+		fill(first, 5000000, 1); prof_cnt_read_more(first);
+		memcpy(prof_cnt_last, first, sizeof(first));
+		fill(v, 5000000 + (k ? 1234567 : 123456), 2); prof_cnt_read_more(v);
+		for (i = 0; i < UM_PROF_CNTS; i++) if (i >= UM_PTL_TICKS0 && i <= UM_PTL_TICKS_LAST) v[i] = first[i] + (200 + i) * 1000000L;
+		v[UM_MAPF_TICKS] = first[UM_MAPF_TICKS] + 777 * 1000000L; v[UM_KSYNC_TICKS] = first[UM_KSYNC_TICKS] + 888 * 1000000L;
+		um_prof_max[UM_MAPF_MAX].c = 54321000; um_prof_max[UM_KSYNC_MAX].c = 65432000;
+		for (i = 5; i < NODE_STATS; i++) node[i] = (i * 100) << 8;
+		zst[0] = 321 << 8; zst[1] = 17 << 8;
+		for (i = 0; i < 3; i++) zones[0].w[i] = zones[1].w[i] = (20 + i) << 7;
+		for (i = 0; i < 11; i++) zones[0].free_area[i].nr_free = 31000 + i;
+		memset(prof_room, 0, sizeof(prof_room));
+		for (i = 0; i < 6; i++) { me.tgid = 31000 + i; me.group_leader = &me; strcpy(me.comm, "com.vendor.home"); me.comm[3] = i == 5 ? '\n' : '.'; for (n = 0; n <= i * 20; n++) cohost_prof_room(8, false); if (i == 2) cohost_prof_room(0, true); }
+		/* nine lines are there already */
+		memset(&t, 0, sizeof(t));
+		for (i = 0; i < 7; i++) prof_section(&t, "x", 1);
+		prof_put_cnt(&t, v, "waits", true);
+		while (t.n < 9) prof_section(&t, "x", 1);
+		prof_put_more(&t, v, 0);
+		if (t.n != 13) die("%d lines", t.n);
+		for (i = 7; i < t.n; i++) {
+			n = strlen(t.line[i]);
+			if (!k || getenv("SHOW")) printf("%3d %s\n", n, t.line[i]);
+			if (n >= PROF_COLS || n > 599) die("a line of %d", n);
+			if (strncmp(t.line[i], PROF_HEAD, strlen(PROF_HEAD))) die("not a profile line");
+			if (strchr(t.line[i], '\n') || strstr(t.line[i], " ticks ") || strstr(t.line[i], "died") || strstr(t.line[i], "watchdog")) die("a word that means something else in the app");
+		}
+		/* nothing is left out, each since the last report */
+		for (i = PROF_FLT; i < PROF_CNTS; i++) if (!has(&t, v[i])) die("counter %d (%ld) is not in it", i, v[i]);
+		if (v[PROF_MMAPS] > 3000000) die("not since the last report");
+		for (i = UM_PTL_WAIT0; i < UM_PTL_TICKS0; i++) if (!has(&t, v[i])) die("wait bucket %d", i - UM_PTL_WAIT0);
+		for (i = UM_PTL_TICKS0; i <= UM_PTL_TICKS_LAST; i++) if (!has(&t, 200 + i)) die("time of wait bucket %d", i - UM_PTL_TICKS0);
+		static const long also[] = { 777, 888, 54321, 65432, 321, 17, 20, 21, 22, 500, 600, 700, 800, 1900, 1100, 31004, 31010, 31002, 31005 };
+		for (i = 0; i < (int) (sizeof(also) / sizeof(*also)); i++) if (!has(&t, also[i])) die("%ld is not in it", also[i]);
+		x = v[UM_MAPF]; if (!has(&t, x) || !has(&t, v[UM_KSYNCS])) die("map_fault, init_mm");
+	}
+	/* numbers of any length: what does not fit is left out whole */
+	memset(prof_cnt_last, 0, sizeof(prof_cnt_last));
+	fill(v, 1000000000000000000L, 1); prof_cnt_read_more(v);
+	memset(&t, 0, sizeof(t));
+	prof_put_more(&t, v, 0);
+	for (i = 0; i < t.n; i++) { n = strlen(t.line[i]); if (n >= PROF_COLS || strncmp(t.line[i], PROF_HEAD, strlen(PROF_HEAD))) die("a line of %d with long numbers", n);
+		for (const char *p = t.line[i]; *p; p += k ?: 1) { k = strspn(p, "0123456789"); if (k > 6 && k != 13 && k != 19) die("a number is cut off"); }
+		if (t.line[i][n - 1] == '/') die("an item is cut off"); }
+	if (t.n != 4) die("%d lines with long numbers", t.n);
+	puts("ok: lines");
+}
+
+/* ---- rooms */
+static pthread_barrier_t bar; static volatile int flip;
+static void *room_fn(void *x)
+{
+	long i = (long) x;
+
+	me.tgid = 100 + i / 2; me.group_leader = &me; sprintf(me.comm, "p%d", me.tgid);
+	pthread_barrier_wait(&bar);
+	for (i = 0; i < 20000; i++) cohost_prof_room(i % 3, i % 7 == 0);
+	return NULL;
+}
+static void rooms(void)
+{
+	enum { T = 24 }; pthread_t th[T]; long i, k, r;
+
+	pthread_barrier_init(&bar, NULL, T);
+	for (r = 0; r < 60; r++) {
+		prof_live = r & 1;
+		memset(prof_room[prof_live], 0, sizeof(prof_room[0]));
+		if (prof_live) prof_room[0][0].tgid = -5;
+		for (i = 0; i < T; i++) pthread_create(&th[i], NULL, room_fn, (void *) i);
+		for (i = 0; i < T; i++) pthread_join(th[i], NULL);
+		for (i = 0; i < PROF_ROOMS; i++) {
+			struct prof_room *e = &prof_room[prof_live][i]; char s[16];
+
+			if (i >= T / 2) { if (e->tgid) die("a process has two entries"); continue; }
+			sprintf(s, "p%d", e->tgid);
+			for (k = 0; k < i; k++) if (prof_room[prof_live][k].tgid == e->tgid) die("a process has two entries");
+			if (e->tgid < 100 || e->tgid >= 100 + T / 2 || strcmp(s, e->comm)) die("not its name");
+			if (atomic_read(&e->all) != 2 * 2858 || atomic_read(&e->rooms) != 2 * (20000 - 2858) || atomic_read(&e->tables) != 2 * 19999) die("counted wrong: %d %d %d", atomic_read(&e->all), atomic_read(&e->rooms), atomic_read(&e->tables));
+		}
+	}
+	/* full, off, and the idle task */
+	me.group_leader = &me; strcpy(me.comm, "x");
+	prof_live = 0; memset(prof_room, 0, sizeof(prof_room));
+	for (me.tgid = 0; me.tgid < 100; me.tgid++) cohost_prof_room(1, 0);
+	for (i = 0; i < PROF_ROOMS; i++) if (prof_room[0][i].tgid != i + 1) die("full");
+	memset(prof_room, 0, sizeof(prof_room)); cohost_prof_on = 0; me.tgid = 5; cohost_prof_room(1, 0);
+	if (prof_room[0][0].tgid) die("counts while it is off");
+	puts("ok: rooms");
+}
+
+/* ---- maps */
+#define TASK_SIZE (1UL << 41)
+struct anon_vma_name { char name[80]; };
+struct vm_area_struct { unsigned long vm_start, vm_end; void *vm_file; struct anon_vma_name *an; int heap; };
+struct mm_struct { struct { int maps_counted; } context; int rd, wr; struct vm_area_struct v[16]; int nv; };
+static bool mmap_read_trylock(struct mm_struct *m) { if (m->wr) return false; m->rd++; return true; }
+static void mmap_read_unlock(struct mm_struct *m) { if (m->rd-- < 1) die("mmap lock"); }
+static struct vm_area_struct *vma_lookup(struct mm_struct *m, unsigned long a) { if (!m->rd) die("vma_lookup() without the lock"); for (int i = 0; i < m->nv; i++) if (a >= m->v[i].vm_start && a < m->v[i].vm_end) return &m->v[i]; return NULL; }
+#define anon_vma_name(v) ((v)->an)
+#define vma_is_initial_heap(v) ((v)->heap)
+#define um_in_devwin(a, b) ((a) >= 0x100e0000000UL)
+#define strstarts(s, p) (!strncmp(s, p, strlen(p)))
+static int resched; 
+#define cond_resched() ((void) (resched++, me.group_leader && mm_.rd ? die("sleeps with the lock") : (void) 0))
+#define test_and_set_bit_lock(n, p) (__sync_fetch_and_or(p, 1UL << (n)) & 1UL << (n))
+#define clear_bit_unlock(n, p) ((void) __sync_fetch_and_and(p, ~(1UL << (n))))
+#define os_cohost_host_pid() 4711
+static struct mm_struct mm_;
+static char said[1000]; static int nsaid;
+#define pr_info(...) (nsaid++, snprintf(said, sizeof(said), __VA_ARGS__))
+#include "maps.inc"
+static void place(struct mm_struct *m, int k, const char *name, int file, int heap, int pieces, unsigned long pages)
+{
+	static struct anon_vma_name an[16]; unsigned long a = 0x10000000000UL + k * 0x20000000UL; int i;
+
+	/* pieces with a hole behind each, so that the host does not join them */
+	for (i = 0; i < pieces; i++)
+		if (mmap((void *) (a + i * (pages + 1) * 4096), pages * 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) die("test: mmap");
+	if (name) strcpy(an[k].name, name);
+	if (k != 7) m->v[m->nv++] = (struct vm_area_struct) { a, a + pieces * (pages + 1) * 4096, file ? &an : NULL, name ? &an[k] : NULL, heap };
+}
+static void maps(void)
+{
+	unsigned long n[9], p[9], all, sum = 0, ms, below = 0; int i, pid, err; char comm[32]; FILE *f; char *l = NULL; size_t z = 0;
+
+	me.group_leader = &me; strcpy(me.comm, "com.vendor.home");
+	place(&mm_, 0, "dalvik-main space (region space)", 0, 0, 700, 3);
+	place(&mm_, 1, "scudo:primary", 0, 0, 301, 2);
+	place(&mm_, 2, NULL, 0, 1, 1, 9);
+	place(&mm_, 3, NULL, 0, 0, 128, 1);
+	place(&mm_, 4, "dalvikish", 0, 0, 5, 1);
+	place(&mm_, 5, NULL, 1, 0, 256, 4);
+	place(&mm_, 7, NULL, 0, 0, 13, 1);
+	/* somebody writes: not now, and it costs no turn */
+	mm_.wr = 1; um_count_maps(&mm_); mm_.wr = 0;
+	if (nsaid) die("counted without the lock");
+	um_count_maps(&mm_);
+	if (nsaid != 1 || mm_.rd) die("not counted, or a lock left (%d)", mm_.rd);
+	printf("    %s", said);
+	if (strlen(said) > 420) die("a long line");
+	if (sscanf(said, "cohost: maps: host pid %d (%15[^)]) has %lu, and the host refused one more: java %lu/%lu native %lu/%lu anon %lu/%lu file %lu/%lu device %lu/%lu none %lu/%lu kernel %lu/%lu; ms %lu err %d",
+		   &pid, comm, &all, &n[0], &p[0], &n[1], &p[1], &n[2], &p[2], &n[3], &p[3], &n[4], &p[4], &n[5], &p[5], &n[6], &p[6], &ms, &err) != 19 || err)
+		die("the line");
+	if (n[0] != 700 || p[0] != 2100 || n[1] != 302 || p[1] != 611 || n[2] != 133 || p[2] != 133 || n[3] != 256 || p[3] != 1024 || n[4]) die("kinds");
+	f = fopen("/proc/self/maps", "r");
+	for (i = 0; getline(&l, &z, f) > 0; i++) below += strtoul(l, NULL, 16) < TASK_SIZE;
+	for (int k = 0; k < 7; k++) sum += n[k];
+	/* reading it that way takes a mapping or two of its own */
+	if (sum != all || (int) all > i || i - (int) all > 3 || n[5] < 13 || n[5] != below - 700 - 302 - 133 - 256) die("%lu of %d, none %lu, %lu below", all, i, n[5], below);
+	/* once for each mm, three in all */
+	um_count_maps(&mm_);
+	if (nsaid != 1) die("counted again");
+	for (i = 0; i < 6; i++) { mm_.context.maps_counted = 0; um_count_maps(&mm_); }
+	if (nsaid != 3) die("%d times", nsaid);
+	puts("ok: maps");
+}
+static void on_abort(int s) { die("written beyond a line"); }
+int main(int c, char **v)
+{
+	signal(SIGABRT, on_abort);	/* gcc's own look at the buffers */
+	signal(SIGSEGV, on_abort);
+	if (c > 1 && !strcmp(v[1], "lines")) lines();
+	else if (c > 1 && !strcmp(v[1], "rooms")) rooms();
+	else if (c > 1 && !strcmp(v[1], "maps")) maps();
+	else return 2;
+	return 0;
+}

@@ -69,6 +69,58 @@ public class SlowBootDigestTest {
     assertTrue(none, none.contains("共扫了 0 次：没有记录") && none.contains("共 0 次（内核没有这个功能或没打开）"));
   }
 
+  /** v160 起内核多打几行采样，一次报告十几行：都算这一次的，行里的字样照样不当崩溃 */
+  @Test public void moreProfileLinesStayInOneReport() {
+    List<String> l = log(-1, 100);
+    l.add(at(105, "cohost: profile ticks 100s/15008ms cpus 8: idle 3870"));
+    for (int i = 0; i < 13; i++) l.add(at(105.1, "cohost: profile line" + i + " fails 3 stack died 7 system_server"));
+    String d = digest(l, 0, null), s = slow(d);
+    assertTrue(s, s.contains("cohost: profile ticks 100s/15008ms"));
+    for (int i = 0; i < 13; i++) assertTrue(s, s.contains("  profile line" + i + " fails"));
+    assertFalse(s, s.contains("（还有"));
+    assertFalse(d, d.replace(s, "").contains("profile line"));
+  }
+
+  /** 建不出线程：应用跟着成批地崩，原因要在崩溃线索里，不能被折叠的崩溃挤掉 */
+  @Test public void noHostThreadIsAClue() {
+    List<String> l = new ArrayList<>();
+    l.add(at(35, "init: processing action (sys.boot_completed=1) from (/system/etc/init/hw/init.rc:1224)"));
+    l.add(at(47.5, "cohost: no host thread for a new thread of pid 3882 (binder:3407_5): -11"));
+    String[] v160 = {"cohost: clone report: no entry stack", "cohost: a clone of pid 838 (system_server) fails: no guest memory for an entry stack",
+        "cohost: guest: free 6988 kB, in runs of 64 kB 0, of 32 kB 96, file cache 500000 kB; pools entry 0 (lowest 0) tls 3 (lowest 0) of 256; stacks allocs 9000 retries 40 fails 3; 1700 threads",
+        "cohost: host: 6100 threads in all (mod 65536), 12 in this process, nproc limit 57311 (-1: not known)"};
+    for (String s : v160) l.add(at(47.5, s));
+    for (int i = 0; i < 300; i++) l.add(at(48 + i / 100.0, "init: Untracked pid " + (4000 + i) + " died x" + (char) ('a' + i % 26)));
+    String d = digest(l, 0, null), c = d.substring(d.indexOf("==崩溃线索=="));
+    c = c.substring(0, c.indexOf("\n==", 5));
+    assertTrue(c, c.contains("> ") && c.contains("no host thread for a new thread of pid 3882") && c.contains("free 6988 kB, in runs of 64 kB 0"));
+    for (String s : v160) assertEquals(s, 2, LogDigest.crashLevel(s));
+    assertEquals("开机时照例打的一行不算", 0, LogDigest.crashLevel("cohost: host limits: nproc 57311, sigpending 57311, nofile 32768"));
+  }
+
+  /** 撞上映射上限时各类映射占多少：开得不慢、又崩了一大片的那次也要整行都在 */
+  @Test public void mappingCountsAreAlwaysListed() {
+    List<String> l = new ArrayList<>(), maps = new ArrayList<>();
+    l.add(at(35, "init: processing action (sys.boot_completed=1) from (/system/etc/init/hw/init.rc:1224)"));
+    for (int i = 0; i < 30; i++) l.add(at(36, "cohost: pid " + (700 + i) + " (a.long.name.x" + (char) ('a' + i) + ") runs co-hosted in host pid " + (7000 + i)));
+    for (int i = 0; i < 3; i++) {
+      maps.add(at(41 + i, "cohost: maps: host pid " + (7561 + i) + " (system_server) has 65530, and the host refused one more: java 41234/99999 native 5123/67890 anon 3123/54321 file 9876/123456 device 123/9876 none 1234/5678 kernel 4817/262144; ms 187 err 0"));
+      l.add(maps.get(i));
+    }
+    for (int i = 0; i < 9000; i++) l.add(at(44 + i / 100.0, i % 7 == 0 ? "init: Service 'svc" + (char) ('a' + i % 26) + (char) ('a' + i / 26 % 26) + "' (pid " + i + ") received signal 6" : "w" + (char) ('a' + i % 26) + (char) ('a' + i / 26 % 26) + (char) ('a' + i / 676) + " some line that is all different"));
+    for (int reserve : new int[] {0, 16000}) {
+      String d = LogDigest.fit(digest(l, reserve, null));
+      assertFalse(d.contains(LogDigest.SLOW_TITLE));
+      int a = d.indexOf("==同址统计==");
+      assertTrue(d, a > 0 && d.startsWith("==同址统计==\n" + String.join("\n", maps) + "\nruns co-hosted 共 30 行", a));
+      String s = d.substring(a, d.indexOf("\n==", a));
+      assertFalse(s, s.contains("这一节太长"));
+      assertTrue(d, d.contains("==崩溃线索==") && d.contains("==出错行=="));
+    }
+    // 命令回显里的不算；没有就不多占地方
+    assertFalse(digest(Arrays.asList(at(1, "a"), at(2, "cohost: maps: $(x)")), 0, null).contains("==同址统计==\n[   2.0]"));
+  }
+
   @Test public void onlyShownWhenSlowOrNeverDone() {
     assertFalse(digest(log(45, 300), 0, scans(3)).contains(LogDigest.SLOW_TITLE));
     assertTrue("不慢时采样行照常在别处", digest(log(45, 300), 0, null).contains("cohost: profile 300s"));

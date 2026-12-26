@@ -331,6 +331,69 @@ public class MemGiveTest {
     assertEquals(2, ran.size());
   }
 
+  /** 开机后切到后台：20 秒就能要，不等 150 秒。真机上有一次就是在后台第 171 秒被杀的 */
+  @Test public void inTheBackgroundItDoesNotWaitLong() {
+    m.booted();
+    avail = 2800;
+    pass(5000);
+    leave(true);
+    pass(MemGive.BACK_SETTLE_MS - 5001);
+    assertTrue("刚开完机，在后台也先等一会儿", ran.isEmpty());
+    pass(2);
+    assertEquals(logs.toString(), 1, ran.size());
+    assertTrue(ran.get(0), ran.get(0).contains("cache=256 free=4096 keep=128"));
+    assertTrue(logs.get(0), logs.get(0).startsWith("内存归还：切到后台，手机剩的内存不多（可用 2800 MB") && logs.get(0).contains("App 在后台"));
+    assertTrue(looks.toString(), looks.size() == 2 && looks.get(1).contains("手机可用 2800 MB"));
+    m.stopped(false);
+    pass(60 * MIN);
+    assertEquals("停机后不再动", 1, ran.size());
+  }
+
+  /** 60 秒时才切出去：切出去马上要。系统没告诉界面看不见了，也最多晚 20 秒 */
+  @Test public void leavingBeforeItSettles() {
+    for (boolean told : new boolean[] {true, false}) {
+      ran.clear();
+      back = false;
+      m.booted();
+      avail = 2800;
+      pass(MIN);
+      assertTrue("前台 60 秒不动", ran.isEmpty());
+      if (told) leave(true);
+      else back = true;
+      pass(told ? MemGive.LEAVE_MS + 1 : MemGive.POLL_MS + 1);
+      assertEquals(1, ran.size());
+      m.stopped(false);
+    }
+  }
+
+  /** 开机的事还没做完（自动诊断……）：在后台也等它做完 */
+  @Test public void busyStillHoldsItBackInTheBackground() {
+    back = true;
+    busy = "正在诊断";
+    m.booted();
+    avail = 900;
+    pass(MIN);
+    assertTrue(ran.isEmpty());
+    assertEquals(1, logs.size());
+    busy = null;
+    pass(MemGive.FAST_MS + 1);
+    assertEquals(1, ran.size());
+  }
+
+  /** 在前台时系统说内存低，还没到时候：记着，到了 150 秒数字好看了也还一次 */
+  @Test public void aKnockInTheForegroundIsKept() {
+    m.booted();
+    avail = 2500;
+    pass(30_000);
+    app.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL);
+    pass(MemGive.SETTLE_MS - 30_000 - 1);
+    assertTrue(ran.isEmpty());
+    assertTrue("还不能要就别老去看 " + asked, asked + peeked < 20);
+    pass(2);
+    assertEquals(1, ran.size());
+    assertTrue(logs.get(0), logs.get(0).startsWith("内存归还：手机内存很紧张（可用 2500 MB"));
+  }
+
   /** 主力机 v144 那次：剩 1620 MB，虚拟机占 3525 MB，却一声不响。现在第一眼就要，日志里两个数都有 */
   @Test public void theFirstLookSaysWhatItSaw() {
     avail = 1620;
@@ -339,7 +402,7 @@ public class MemGiveTest {
     pass(MemGive.SETTLE_MS + 1);
     assertEquals(1, ran.size());
     assertEquals(2, looks.size());
-    assertEquals("内存归还：第一眼，开机后 150 秒内先不看", looks.remove(0));
+    assertEquals("内存归还：第一眼，开机后在前台 150 秒、在后台 20 秒内先不看", looks.remove(0));
     assertTrue(looks.get(0), looks.get(0).startsWith("内存归还：第一眼，手机可用 1620 MB / 共 15234 MB（系统服务说 ") && looks.get(0).endsWith("低于 1904 MB 就还；虚拟机占 3525 MB；现在该还：手机内存紧张"));
     pass(60 * MIN);
     assertEquals("一次开机一行", 1, looks.size());
@@ -384,7 +447,7 @@ public class MemGiveTest {
     held = 9700;
     pass(120 * MIN);
     assertTrue(ran.isEmpty() && logs.isEmpty());
-    assertTrue("一分钟三次", asked <= 360 && peeked == 0);
+    assertTrue("一分钟三次 " + asked, asked <= 361 && peeked <= 1);  // 多的一次是满 150 秒那一眼
     // 在后台看得勤，但只读文件；进出几次也不打扰虚拟机
     for (int i = 0; i < 10; i++) {
       leave(true);
@@ -505,7 +568,7 @@ public class MemGiveTest {
     curve = () -> Math.max(600, 6000 - (android.os.SystemClock.elapsedRealtime() - t0) / 2);
     for (int i = 0; i < 10; i++) {
       leave(i % 2 == 0);
-      pass(10_000);
+      pass(1_900);
     }
     assertTrue(ran.isEmpty());
     busy = "拍快照，等它做完";

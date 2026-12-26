@@ -80,6 +80,12 @@ final class RunMode {
   static final List<String> VERBOSE_LOG_ARGS = Arrays.asList("loglevel=8", "log_buf_len=1M", "vm.prop.sys.init_log_level=7");
 
   /**
+   * 厂商系统在同址模式里开机都带的内核参数（v160，治桌面卡顿）：踢映射时跳过没在跑这个进程的核；多余的缺页不再踢一遍；自旋锁等久了睡一会，
+   * 把手机的核让出去；连续写按线程认。不认识它们的内核当没看见。附加内核参数里写了同名的以它为准。
+   */
+  static final List<String> MAKER_ARGS = Arrays.asList("cohost_shoot_skip=1", "cohost_spurious_flush=0", "um_lock_nap_us=100", "um_stream_task=1");
+
+  /**
    * 开发者选项里的 fork 实验开关：开着就把 args 里 cmd 和附加内核参数都没写的 key 补上（附加参数优先：
    * 写 cohost_spawn_spin=0 就是关）。返回补了几个。
    */
@@ -146,6 +152,14 @@ final class RunMode {
     for (Accel a : ACCEL) if (injectKnobs(sw.on(a.pref), a.args, cmd, extra) > 0) names.add(a.title);
     if (batch) names.add(TLB_BATCH_TITLE);
     return names;
+  }
+
+  /**
+   * 补上 {@link #MAKER_ARGS}，只在最后是 cohost=all 时：um_lock_nap_us 在内核里不看是不是同址，带着它，安全模式就不是原来那种最稳的开法了。
+   * 返回补了几个。
+   */
+  static int injectMaker(List<String> cmd, List<String> extra) {
+    return injectKnobs("all".equals(finalPolicy(cmd, extra)), MAKER_ARGS, cmd, extra);
   }
 
   // ---- 同址：只同步改过的页（内核 v129 的修复，默认开；不是加速，不进逐项测试，同址保护也不动它） ----

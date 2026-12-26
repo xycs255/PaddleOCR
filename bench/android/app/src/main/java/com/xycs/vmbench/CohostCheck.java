@@ -158,7 +158,7 @@ final class CohostCheck {
       {"anon_block", "um_anon_contig"}, {"host_huge", "um_host_huge"}};
   /** 同址模式每次开机都有的话，和加速说自己开了的那一句：比较「这一步多出来的」时不看 */
   private static final Pattern USUAL = Pattern.compile("^cohost: (?:policy|pid \\d+|host (?:limits|VMAs)|watchdog|heartbeat |profile\\b|cohost_watchdog|cohost=|power|halt|restart|.*in the kernel process|.*handed to the kernel"
-      + "|cohost_svc=\\d+: hot libc svcs|wake-ups: cohost_park_us=|template process \\d+, made in).*");
+      + "|cohost_svc=\\d+: hot libc svcs|stack pools: |maps: |wake-ups: cohost_park_us=|template process \\d+, made in).*");
   private static final Pattern HUNG = Pattern.compile("INFO: task .* blocked.* for more than \\d+ seconds");
   private static final Pattern RCU_STALL = Pattern.compile("^rcu: .*detected .*stall");
 

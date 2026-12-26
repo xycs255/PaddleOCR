@@ -232,6 +232,51 @@ public class RefreshRateTest {
     assertEquals("手机没有 75", 60, r.want());
   }
 
+  /** 厂商系统：自动最高 60，手动选的照给 */
+  @Test public void autoCanBeCapped() {
+    r.auto(RefreshRate.MAKER_AUTO);
+    phone(120);
+    assertEquals(60, r.want());
+    assertEquals(60, r.target());
+    assertEquals(0, run(60_000));
+    r.setting(120);
+    assertEquals(120, r.want());
+    assertEquals(1, run(10));
+    assertEquals(120, r.guest());
+    r.setting(0);
+    assertEquals(1, run(20_000));
+    assertEquals(60, r.guest());
+    // 已经在高的上面、又不知道手机给多少：也要下来
+    r.boot(RefreshRate.table(P120), 120);
+    assertEquals(60, r.target());
+    r.auto(RefreshRate.MAX);
+    assertEquals(120, r.want());
+  }
+
+  @Test public void wordsForACappedAuto() {
+    RefreshRate.View v = new RefreshRate.View();
+    v.auto = v.want = 60;
+    v.choices = v.table = new int[] {60, 90, 120};
+    String say = "厂商系统自动时用 60 Hz，要更高请手动选";
+    assertEquals(say + "。刷新率越高越费电", RefreshRate.text(v));
+    v.guest = 60;
+    v.booted = v.visible = true;
+    v.granted = 60;
+    assertEquals("想要 60 Hz，手机现在给 60 Hz，虚拟机现在 60 Hz。" + say, RefreshRate.text(v));
+    assertTrue(RefreshRate.digest(v), RefreshRate.digest(v).contains("设置 自动（厂商系统按 60），想要 60"));
+    v.setting = 120;
+    assertFalse(RefreshRate.text(v).contains(say));
+    v.setting = 0;
+    v.how = RefreshRate.FIXED;
+    assertFalse(RefreshRate.text(v).contains(say));
+    v.how = RefreshRate.LIVE;
+    v.choices = new int[] {60};
+    assertFalse("没有更高的可选", RefreshRate.text(v).contains(say));
+    assertEquals("自动（厂商系统用 60 Hz）", RefreshRate.name(0, 60));
+    assertEquals("自动（跟随手机）", RefreshRate.name(0, RefreshRate.MAX));
+    assertEquals("90 Hz", RefreshRate.name(90, 60));
+  }
+
   @Test public void aNewBootStartsAt60() {
     r.setting(120);
     phone(120);

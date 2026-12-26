@@ -323,14 +323,137 @@ public class RomImportTest {
     assertTrue(cmd, cmd.contains("vm.prop.ro.sf.lcd_density=" + dpi + " ") && cmd.contains(" androidboot.lcd_density=" + dpi + " "));
     for (String a : new String[] {"androidboot.skip_dex2oat=1", "androidboot.oplus_skipguide=true", "androidboot.dalvik.vm.heapsize=512m", "um_cpu_policy=4320000", "loglevel=8", "vndksrc,userdata,init_boot"}) assertTrue(a, cmd.contains(a));
     for (String a : new String[] {"vm.sensors", "vm.camera", "vm.gpu", "vm.battery", "vec0:"}) assertFalse(a, cmd.contains(a));
+    for (String a : RunMode.MAKER_ARGS) assertFalse("安全模式里不带：" + a, cmd.contains(RunMode.argKey(a)));
     // initrd 里有挂载清单，而且排在 init_boot 的 ramdisk 前面
     byte[] rd = Files.readAllBytes(new File(lib, "rd").toPath());
     String iso = new String(rd, StandardCharsets.ISO_8859_1);
     byte[] plan = BootLoader.cpioFile(Arrays.copyOf(rd, iso.indexOf("TRAILER!!!", planAt(rd)) + 14 & ~3), "rom/plan");
     assertNotNull(plan);
-    assertEquals(s.rom().plan(), new String(plan, StandardCharsets.UTF_8));
+    assertEquals("减负默认开", s.rom().plan(true), new String(plan, StandardCharsets.UTF_8));
     assertTrue(new File(e.shareDir(), "romlog/romlog.sh").isFile());
     assertTrue(e.exportLog(), e.exportLog().contains("厂商包 PJD110") && e.exportLog().contains("图形方式：兼容图形"));
+  }
+
+  /** 减负关了：清单里就没有那两样，导入过的不用重来；同址模式才带治卡顿的几个内核参数，自己写了同名的以它为准 */
+  @Test public void theSwitchAndTheUsersOwnArguments() throws Exception {
+    stock();
+    SystemImport s = install();
+    VmConfig c = vm(s);
+    e.store.prefs().edit().putBoolean(VmEngine.LEAN_PREF, false).putString("extraArgs", "um_lock_nap_us=0 vm.rom.bg=0").commit();
+    e.setRunMode(1);
+    kernel("exec cat >" + lib + "/in", "init: starting service 'console'...");
+    e.start(c);
+    until(() -> read("in").contains("romlog.sh log"));
+    List<String> cmd = Arrays.asList(read("boots").trim().split(" "));
+    assertTrue(cmd.toString(), cmd.contains("um_lock_nap_us=0") && !cmd.contains("um_lock_nap_us=100") && cmd.containsAll(Arrays.asList("cohost=all", "cohost_shoot_skip=1", "cohost_spurious_flush=0", "um_stream_task=1")) && cmd.contains("vm.rom.bg=0"));
+    byte[] rd = Files.readAllBytes(new File(lib, "rd").toPath());
+    byte[] plan = BootLoader.cpioFile(Arrays.copyOf(rd, new String(rd, StandardCharsets.ISO_8859_1).indexOf("TRAILER!!!", planAt(rd)) + 14 & ~3), "rom/plan");
+    assertEquals(s.rom().plan(false), new String(plan, StandardCharsets.UTF_8));
+    assertTrue(e.exportLog().contains("厂商系统减负关着"));
+  }
+
+  /** 刷新率自动时按 60，手动选的照给；别的系统不变 */
+  @Test public void autoRefreshIs60() throws Exception {
+    stock();
+    RefreshShadow.modes(60, 90, 120);
+    VmConfig c = vm(install()), a = e.store.create("原版");
+    assertEquals(60, e.refreshView(c).want);
+    assertTrue(RefreshRate.text(e.refreshView(c)), RefreshRate.text(e.refreshView(c)).startsWith("厂商系统自动时用 60 Hz，要更高请手动选"));
+    e.setRefresh(c, 120);
+    assertEquals(120, e.refreshView(c).want);
+    assertEquals(120, e.refreshView(a).want);
+  }
+
+  /** 毛玻璃的设置：只写一次；用户自己改回来的不动；减负关了把我们关掉的写回去，没关过的不碰 */
+  @Test public void theBlurSettingIsWrittenOnce() throws Exception {
+    GuestKit k = new GuestKit(null);
+    try {
+      String b = k.base.getPath();
+      k.fake("timeout", "shift\nexec \"$@\"");
+      k.fake("getprop", "[ \"$1\" = persist.sys.oplus.anim_level ] && cat " + b + "/level");
+      k.fake("settings", "[ -f " + b + "/dead ] && exit 124\ncase $1 in get) cat " + b + "/$3 2>/dev/null || echo null;; put) echo $3=$4 >>" + k.calls + "; echo $4 >" + b + "/$3;; esac");
+      k.put("level", "\n");
+      assertEquals("一直关着的什么都不碰", "0 ", blur(k));
+      k.put("level", "4\n");
+      k.put("dead", "");
+      assertEquals("系统服务不回话：下次再试", "1 ", blur(k));
+      assertTrue(new File(k.base, "dead").delete());
+      assertEquals("0 system_material_blur_enable=0 vmbench_blur_set=0", blur(k));
+      assertEquals("0 ", blur(k));
+      k.put("system_material_blur_enable", "1\n");
+      assertEquals("用户自己又打开了", "0 ", blur(k));
+      k.put("level", "1\n");
+      assertEquals("0 system_material_blur_enable=1 vmbench_blur_set=1", blur(k));
+      assertEquals("0 ", blur(k));
+      k.put("level", "4\n");
+      assertEquals("0 system_material_blur_enable=0 vmbench_blur_set=0", blur(k));
+    } finally {
+      k.close();
+    }
+  }
+
+  /** romlog.sh desk：几行数，不碰系统服务；没有的组跳过。文件名要是 diag- 开头，分享时才带得上 */
+  @Test public void theDeskLookIsShort() throws Exception {
+    GuestKit k = new GuestKit(null);
+    try {
+      String b = k.base.getPath();
+      for (String g : new String[] {"top-app", "background"}) {
+        assertTrue(new File(k.base, "cpuset/" + g).mkdirs() && new File(k.base, "cpuctl/" + g).mkdirs());
+        k.put("cpuset/" + g + "/cgroup.procs", "1\n2\n3\n");
+        k.put("cpuset/" + g + "/cpus", g.equals("top-app") ? "0-7\n" : "0-3\n");
+      }
+      k.put("cpuctl/background/cpu.shares", "1024\n");
+      k.put("cpuctl/background/cpuacct.usage", "99\n");
+      k.fake("timeout", "shift\nexec \"$@\"");
+      k.fake("getprop", "[ $1 = persist.sys.oplus.anim_level ] && echo 4");
+      // 真日志的格式：厂商自己的名单每次开机都停一批，系统服务重启过又打一遍；没停的只有一行 is system app
+      StringBuilder log = new StringBuilder("cat <<'E'\n");
+      for (int pid : new int[] {838, 4387}) for (String[] x : new String[][] {{"com.facebook.system", "/product/priv-app/Facebook-installer/Facebook-installer.apk"},
+          {"com.oplus.nas", "/system_ext/app/Nas/Nas.apk"}, {"com.qualcomm.location.extra", "/x.apk"}, {"com.oplus.olc", "/system_ext/app/OLC/OLC.apk"}})
+        log.append("12-26 19:55:58.675   ").append(pid).append("   936 W OplusAppConfigManager: package ").append(x[0]).append(" locate ").append(x[1]).append(" ignored.\n");
+      log.append("12-26 19:55:58.700   838   936 D OplusAppConfigManager: package com.oplus.cosa is system app\nE");
+      k.fake("logcat", log.toString());
+      for (String no : new String[] {"dumpsys", "service", "kill", "ps"}) k.fake(no, "echo " + no + " >>" + k.calls);
+      File src = new File("src/main/assets/romlog.sh");
+      String sh = new String(Files.readAllBytes(src.toPath()), StandardCharsets.UTF_8);
+      assertTrue(sh.contains("/mnt/vendor/vmlog/romlog"));
+      // 名单从虚拟机里那份文件读：路径要和清单里放的是同一个
+      String apps = "/mnt/vendor/my_company/etc/config/com.vm.apps.xml", xml = null;
+      assertTrue(sh.contains("a=" + apps + " "));
+      stock();
+      for (String x : install().rom().plan(true).split("\n")) if (x.startsWith("file " + apps + " ")) xml = x.substring(x.indexOf('<'));
+      k.put("apps.xml", xml + "\n");
+      k.put("r.sh", sh.replace("/mnt/vendor/vmlog/romlog", b).replace("/dev/cpu", b + "/cpu").replace(apps, b + "/apps.xml"));
+      String o = desk(k);
+      assertTrue(o, o.contains("\ntop-app 进程 3 核 0-7 shares - 用了 - 纳秒\nbackground 进程 3 核 0-3 shares 1024 用了 99 纳秒\n== 减负\npersist.sys.oplus.anim_level=4\n"));
+      assertTrue(o, o.contains("\n停掉的包：我们的 2/14，厂商自己的 2；没看到 org.codeaurora.ims ") && o.contains(" com.qualcomm.location ") && o.endsWith(" com.oplus.cosa\n== 完\n"));
+      // 没放进去：不能把厂商自己停的说成我们的
+      assertTrue(new File(k.base, "apps.xml").delete());
+      o = desk(k);
+      assertTrue(o, o.endsWith("\n没有 " + b + "/apps.xml：减负关着，或者没放进去\n停掉的包：我们的 0/0，厂商自己的 4\n== 完\n"));
+      k.fake("logcat", "");
+      o = desk(k);
+      assertTrue(o, o.endsWith("\n停掉的包：我们的 0/0，厂商自己的 0\n== 完\n"));
+      assertEquals("", k.calls());
+    } finally {
+      k.close();
+    }
+  }
+
+  private static String desk(GuestKit k) throws Exception {
+    ProcessBuilder p = new ProcessBuilder("sh", k.base + "/r.sh", "desk");
+    p.environment().put("PATH", k.bin + ":" + System.getenv("PATH"));
+    assertEquals(0, p.start().waitFor());
+    return new String(Files.readAllBytes(new File(k.base, "diag-desk.txt").toPath()), StandardCharsets.UTF_8);
+  }
+
+  /** 退出码和写了哪几条 */
+  private static String blur(GuestKit k) throws Exception {
+    k.calls.delete();
+    ProcessBuilder p = new ProcessBuilder("sh", "-c", VmEngine.MAKER_BLUR);
+    p.environment().put("PATH", k.bin + ":" + System.getenv("PATH"));
+    int rc = p.start().waitFor();
+    return rc + " " + k.calls().trim().replace('\n', ' ');
   }
 
   /** 别的系统开机：没有清单，没有这些参数，也不收日志 */

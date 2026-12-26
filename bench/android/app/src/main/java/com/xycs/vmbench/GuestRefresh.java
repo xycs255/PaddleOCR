@@ -94,8 +94,8 @@ final class GuestRefresh {
 
   // ---- 引擎告诉的 ----
 
-  /** 新的一次开机（虚拟机还没起来）。table 是这次给渲染器的，hz 是开机时的刷新率 */
-  synchronized void boot(String vm, int setting, int[] table, int how, int hz) {
+  /** 新的一次开机（虚拟机还没起来）。auto 是自动时最高到多少，table 是这次给渲染器的，hz 是开机时的刷新率 */
+  synchronized void boot(String vm, int setting, int auto, int[] table, int how, int hz) {
     this.vm = vm;
     this.table = table;
     this.how = how;
@@ -106,6 +106,7 @@ final class GuestRefresh {
     notBefore = 0;
     lost = switches = trial = 0;
     dirty = true;
+    rate.auto(auto);
     rate.setting(setting);
     rate.boot(table, hz);
   }
@@ -182,6 +183,7 @@ final class GuestRefresh {
   synchronized RefreshRate.View view(boolean running) {
     RefreshRate.View v = new RefreshRate.View();
     v.setting = rate.setting();
+    v.auto = rate.auto();
     v.want = rate.want();
     v.granted = rate.granted();
     v.guest = running ? hz() : 0;

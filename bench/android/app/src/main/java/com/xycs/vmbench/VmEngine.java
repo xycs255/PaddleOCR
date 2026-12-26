@@ -2095,7 +2095,7 @@ public final class VmEngine {
     romLog.settle(store);  // 上次 App 被杀了、没来得及搬走的
     if (rom != null) romLog.begin(ctx, c.id);
     post("「" + c.name + "」：" + store.systemName(c) + " · " + store.summary(c));
-    if (rom != null) note(rom.note());
+    if (rom != null) note(rom.note() + "；" + LEAN_TITLE + (lean() ? "开着" : "关着"));
     else if (gsi != null) post("系统：导入的 " + gsi.info() + (gsi.ownVendor() ? "（安卓 API " + gsi.api() + "，自带 vendor，内核用 App 的）" : "（vendor、内核用原版的）"));
     if (!userdata.exists()) {
       try (RandomAccessFile f = new RandomAccessFile(userdata, "rw")) {
@@ -2152,7 +2152,7 @@ public final class VmEngine {
           note(GpuGuard.TAG + "这次没用上，" + gpuWhy);
           toast("GPU 直通这次没用上：关机，重开 App 以后再开机才生效");
         }
-        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan());
+        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(lean()));
         if (stopping) return "（准备开机时按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
         post(desc);
@@ -2320,7 +2320,7 @@ public final class VmEngine {
     float[] rates = PhoneScreen.rates(d);
     refresh.screen(rates, d == null ? 0 : d.getRefreshRate());
     int[] table = RefreshRate.table(rates);
-    int how, hz = RefreshRate.BASE;
+    int how, hz = RefreshRate.BASE, auto = autoHz(c);
     int[] give = table;
     if (fpsFixed(ex)) {
       how = RefreshRate.FIXED;
@@ -2334,7 +2334,7 @@ public final class VmEngine {
       give = table = new int[] {hz};
     } else if (vendorKey().equals(store.prefs().getString(FPS_NOPATCH, null))) {
       how = RefreshRate.REBOOT;
-      hz = RefreshRate.pick(table, c.refresh != 0 ? c.refresh : store.prefs().getInt(FPS_NEXT + c.id, RefreshRate.MAX));
+      hz = RefreshRate.pick(table, c.refresh != 0 ? c.refresh : Math.min(auto, store.prefs().getInt(FPS_NEXT + c.id, RefreshRate.MAX)));
       give = new int[] {hz};
       if (hz != RefreshRate.BASE) cmd.add(VSYNC_ARG + hz);
     } else {
@@ -2353,7 +2353,13 @@ public final class VmEngine {
     refreshW = w;
     refreshH = h;
     refreshVm = c.id;
-    refresh.boot(c.id, c.refresh, table, how, hz);
+    refresh.boot(c.id, c.refresh, auto, table, how, hz);
+  }
+
+  /** 刷新率选「自动」时最高到多少 */
+  private int autoHz(VmConfig c) {
+    SystemImport s = store.gsiOf(c);
+    return s != null && s.rom() != null ? RefreshRate.MAKER_AUTO : RefreshRate.MAX;
   }
 
   /** vinit 的一行：hwc3 的补丁打上了没有 */
@@ -2385,10 +2391,12 @@ public final class VmEngine {
     if (c.id.equals(refreshVm) && isRunning(c)) return refresh.view(vm != null);
     RefreshRate r = new RefreshRate();
     r.setting(c.refresh);
+    r.auto(autoHz(c));
     android.view.Display d = PhoneScreen.main(ctx);
     r.phone(PhoneScreen.rates(d), d == null ? 0 : d.getRefreshRate(), false, 0);
     RefreshRate.View v = new RefreshRate.View();
     v.setting = c.refresh;
+    v.auto = r.auto();
     v.want = r.want();
     v.choices = r.choices();
     if (fpsFixed(Arrays.asList(extraArgs().split("\\s+")))) v.how = RefreshRate.FIXED;
@@ -2572,6 +2580,8 @@ public final class VmEngine {
     refreshBoot(c, cmd, ex, gfxSock != null, guestW, guestH);
     if (gpu) RunMode.injectKnobs(true, GpuPass.args(vmbufSock().getPath(), c.gpuSkiaVk), cmd, ex);
     RunMode.injectKnobs(rom != null || store.prefs().getBoolean("verboseBoot", false), RunMode.VERBOSE_LOG_ARGS, cmd, ex);
+    // 厂商系统开不成不会自动换方式（BootDoctor.trial），怀疑是这几个惹的，就用安全模式开，或者在附加内核参数里写同名的关掉
+    if (rom != null && !noAccel) RunMode.injectMaker(cmd, ex);
     // 内核默认把 stub 写进 memfd 再 exec；有的系统（例如更新后的 Android 16）会拒绝 exec memfd，
     // 日志里就是「stub is gone」。stub 的副本随 APK 装在原生库目录，内核直接从文件 exec 它，两边都能走。
     // 想退回 memfd 方式：在「附加内核参数」里写 stub_exe=memfd（这个词只给 App 看，不会传给内核）
@@ -3678,7 +3688,8 @@ public final class VmEngine {
         refresh.booted();
         memGive.booted();
         if (c.clipSync) clip.start();
-        if (dev.mask != 0) keepPortrait();
+        if (dev.mask != 0) onceBooted("自动旋转没关掉", KEEP_PORTRAIT);
+        if (romLogs) onceBooted("厂商系统的毛玻璃设置没写进去", MAKER_BLUR);
         // 通知在这里发，不靠界面：App 从最近任务划掉以后界面监听就没了
         VmService.update(ctx);
         failedGone();
@@ -3687,9 +3698,14 @@ public final class VmEngine {
           for (Listener l : listeners) l.onBooted(c);
         });
         final Process bootedVm = vm;
-        if (romLogs) ui.postDelayed(() -> {
-          if (vm == bootedVm && bootedVm != null) send(RomLog.stopCommand());
-        }, 180000);
+        if (romLogs) {
+          ui.postDelayed(() -> {
+            if (vm == bootedVm && bootedVm != null && !stopping) send(RomLog.command("desk"));
+          }, RomLog.DESK_MS);
+          ui.postDelayed(() -> {
+            if (vm == bootedVm && bootedVm != null) send(RomLog.stopCommand());
+          }, 180000);
+        }
         ui.postDelayed(this::autoDiagnose, 5000);
         // 再来一次：第一次那会儿 logd 里的东西可能还没出来，也方便对照（有别的操作在跑就算了，免得抢 CPU、扰乱它们的输出）
         ui.postDelayed(() -> {
@@ -5311,14 +5327,33 @@ public final class VmEngine {
   static final String KEEP_PORTRAIT = "[ \"$(settings get global vmbench_rotation_set)\" = 1 ] && exit 0\n"
       + "settings put system accelerometer_rotation 0 && settings put global vmbench_rotation_set 1";
 
-  private void keepPortrait() {
+  /** 开发者选项「厂商系统减负」：{@link RomSlot#plan} 的 lean，加上到桌面后的 {@link #MAKER_BLUR}。下次开机生效 */
+  static final String LEAN_PREF = "romLean", LEAN_TITLE = "厂商系统减负";
+
+  boolean lean() {
+    return store.prefs().getBoolean(LEAN_PREF, true);
+  }
+
+  /**
+   * 桌面启动时看这个设置决定连不连模糊服务，不看动画等级，所以两处都要改；桌面这时已经起来了，从下一次开机起才算数。
+   * 只看属性实际是多少（用户可以用 vm.prop 盖掉）：是 4 就关，不是就写回 1，不过只写回自己关掉的。记号里是上次写的数，
+   * 所以每换一次只写一次，用户以后自己改的不会又被改掉。
+   */
+  static final String MAKER_BLUR = "v=1; [ \"$(getprop persist.sys.oplus.anim_level)\" = 4 ] && v=0\n"
+      + "w=$(timeout 5 settings get global vmbench_blur_set) || exit 1\n"
+      + "[ \"$w\" = $v ] && exit 0\n[ $v = 1 ] && [ \"$w\" != 0 ] && exit 0\n"
+      + "timeout 5 settings put system system_material_blur_enable $v && timeout 5 settings put global vmbench_blur_set $v";
+
+  /** 到桌面以后在后台跑一段改设置的脚本。没做成就记一行，下次开机再试 */
+  private void onceBooted(String sorry, String script) {
     Thread t = new Thread(() -> {
       try {
-        guest.run(KEEP_PORTRAIT, 20000);
+        int rc = guest.run(script, 20000).rc;
+        if (rc != 0) note(sorry + "：退出码 " + rc);
       } catch (IOException e) {
-        note("自动旋转没关掉：" + e.getMessage());  // 下次开机再试
+        note(sorry + "：" + e.getMessage());
       }
-    }, "vm-portrait");
+    }, "vm-settings");
     t.setDaemon(true);
     t.start();
   }

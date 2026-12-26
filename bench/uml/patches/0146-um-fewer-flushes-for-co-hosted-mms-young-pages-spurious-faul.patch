@@ -1,0 +1,402 @@
+Subject: [PATCH] um: fewer flushes for co-hosted mms: young pages, spurious faults, idle processes
+
+A flush of a co-hosted mm is a munmap() in its home, and from another process a host
+signal to the home and a wait for the answer, mostly with the page table lock held.
+Three kinds of them are not needed.
+
+ptep_clear_flush_young(): reclaim asks whether a page was used, and flushed every page it
+made old, the hot ones above all. set_ptes() has marked the PTE and added the range, so
+the next way back to the guest takes the page from the host and the use after that is
+seen. Until then only the young bit is out of date, a hint, as x86 does it. On by default,
+cohost_young_flush=1 is as before.
+
+flush_tlb_fix_spurious_fault(), after ptep_set_access_flags() and in
+fix_spurious_fault(): generic code adds young, dirty and write there, to the same page.
+What the host maps is then no more than the PTE allows, or has a mark. The faulting
+thread's own sync maps the page over the old mapping, in one step, before it is back in
+the guest; when the PTE has not changed, cohost_resync_page() marks it for that. Another
+thread that needs the new rights earlier faults and does the same, instead of all threads
+faulting because the page was unmapped under them. One case does need it and keeps it:
+with cohost_svc= code is mapped from a shadow page until it becomes writable, so there
+"the same page" is another one. cohost_spurious_flush=0 leaves the flush out; the default
+is 1, as before.
+
+cohost_shoot_skip=1 (off by default): no signal when no CPU runs guest code of the mm.
+__switch_to() and switch_mm() note each CPU's mm in um_cur_mm[] and then do an smp_mb();
+flush_tlb_page() and flush_tlb_range() have marked the PTEs and added the range, do an
+smp_mb() and look at all CPUs. One of the two sees the other: either there is a signal,
+or the thread that comes finds the range before it is in the guest. The page stays
+mapped in a process that runs no guest code, and nothing else there uses the mapping.
+flush_tlb_mm() always sends: it marks the VMAs that are there, but unmaps what is between
+them as well. So do um_tlb_flush_nested(), svc_lose() and hostdev.c.
+
+That needs a sync, or a look at sync_ranges, on every way from the kernel to guest code,
+with no schedule() after it. All there are (kernel code loses no CPU to an interrupt):
+ 1. cohost_entry_handler(), a syscall by SIGSYS: cohost_exec_syscall() ends in
+    cohost_exec_user_exit().
+ 2. cohost_async_handler(), tick or IPI in guest code: user_exit().
+ 3. cohost_fault_entry(), a guest fault: user_exit() after the fault.
+ 4. The same for a signal that is relayed to the guest (SIGILL, SIGTRAP, SIGFPE, SIGBUS):
+    user_exit() after the relay.
+ 5. cohost_svc_enter() and cohost_svc_finish(), a syscall from a trampoline: user_exit()
+    at the end of the syscall, and once more for each time that cohost_svc_ready() finds
+    work; its way out by SIGUSR2 has the same behind it.
+ 6. os_cohost_run_guest(), SIGUSR2, the first time: cohost_child_main() synced already (a
+    fork child, a program that became co-hosted by exec). cohost_thread_start(), a new
+    thread, did not: a page reclaimed between clone() and its first run would have been
+    there for it. It does now. cohost_test's own syncs, too.
+ 7. An execve() in a borrower: exec_mmap() notes the new mm by switch_mm(),
+    cohost_exec_flush() unmaps the old one and marks the new one, and 1. follows.
+ 8. No way from the kernel, though a handler returns to guest code: the shootdown and the
+    watchdog signals, and faults and ticks that hit kernel code. They do not schedule.
+
+/proc/cohost and umlstat: flush_skip counts young pages, PTEs with more rights and
+foreign flushes, and of each those sent or not sent.
+
+diff --git a/arch/um/include/asm/mmu_context.h b/arch/um/include/asm/mmu_context.h
+index c924e38a7..14731fe34 100644
+--- a/arch/um/include/asm/mmu_context.h
++++ b/arch/um/include/asm/mmu_context.h
+@@ -12,9 +12,34 @@
+ 
+ #include <asm/mmu.h>
+ 
++/* one to a cache line: written at every switch, and all read for a shootdown */
++struct um_cur_mm {
++	struct mm_struct *mm;		/* only ever compared */
++} ____cacheline_aligned_in_smp;
++extern struct um_cur_mm um_cur_mm[NR_CPUS];	/* kernel/tlb.c */
++
++/*
++ * cohost_shoot_skip: whose guest code this CPU may run from here on. Every
++ * change of a CPU's mm comes through here before a guest runs in the new one:
++ * __switch_to() for a task, switch_mm() for an execve() (and once more for a
++ * task). It may name an mm that no guest runs in, which costs a signal, but
++ * never miss one that does.
++ *
++ * The release: what the guest has read and written until now is done before
++ * another CPU can see that it is gone. smp_mb(): whoever does not see this mm
++ * here has marked what it changed, and that is seen from here on, by the sync
++ * on the way to the guest. See mm_runs_nowhere().
++ */
++static inline void um_note_cur_mm(int cpu, struct mm_struct *mm)
++{
++	smp_store_release(&um_cur_mm[cpu].mm, mm);
++	smp_mb();
++}
++
+ static inline void switch_mm(struct mm_struct *prev, struct mm_struct *next, 
+ 			     struct task_struct *tsk)
+ {
++	um_note_cur_mm(raw_smp_processor_id(), next);
+ }
+ 
+ /* cohost_svc=: a fork child shares its parent's trampolines (kernel/cohost_svc.c) */
+diff --git a/arch/um/include/asm/pgtable.h b/arch/um/include/asm/pgtable.h
+index dbbe1c564..7a553eae2 100644
+--- a/arch/um/include/asm/pgtable.h
++++ b/arch/um/include/asm/pgtable.h
+@@ -333,6 +333,15 @@ static inline pte_t pte_modify(pte_t pte, pgprot_t newprot)
+  */
+ #define pmd_page_vaddr(pmd) ((unsigned long) __va(pmd_val(pmd) & PAGE_MASK))
+ 
++/* the first without its flush, the second only where it is needed: kernel/tlb.c */
++struct vm_area_struct;
++#define __HAVE_ARCH_PTEP_CLEAR_YOUNG_FLUSH
++extern bool ptep_clear_flush_young(struct vm_area_struct *vma,
++				   unsigned long address, pte_t *ptep);
++#define flush_tlb_fix_spurious_fault um_flush_spurious_fault
++extern void um_flush_spurious_fault(struct vm_area_struct *vma,
++				    unsigned long address, pte_t *ptep);
++
+ struct mm_struct;
+ extern pte_t *virt_to_pte(struct mm_struct *mm, unsigned long addr);
+ 
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+index 094ddca55..85af29c5f 100644
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -42,6 +42,8 @@ extern bool um_tlb_flush_nested(struct mm_struct *mm);
+ extern int cohost_sync;		/* kernel/tlb.c */
+ extern void um_cohost_flush_user(struct mm_struct *mm, unsigned long start,
+ 				 unsigned long end);
++extern void um_cohost_flush_range(struct mm_struct *mm, unsigned long start,
++				  unsigned long end);
+ extern unsigned long um_user_drops, um_user_shootdowns, um_user_shot,
+ 		     um_user_shoot_irqoff, um_user_shoot_gone, um_user_shoot_lost;
+ extern unsigned long long um_user_shoot_ns, um_user_shoot_max_ns;
+@@ -68,6 +70,13 @@ struct um_sync_stats {
+ 	atomic_long_t kfault_drops;		/* cohost_exec_kfault() */
+ };
+ extern struct um_sync_stats um_sync_stats;
++/* "flush_skip" */
++struct um_flush_stats {
++	atomic_long_t young, young_sent;	/* cohost_young_flush */
++	atomic_long_t spurious, spurious_sent;	/* cohost_spurious_flush */
++	atomic_long_t unmap, unmap_idle;	/* cohost_shoot_skip */
++};
++extern struct um_flush_stats um_flush_stats;
+ extern bool um_cohost_lazy_start(struct mm_struct *mm);
+ extern bool um_cohost_map_fault(struct mm_struct *mm, unsigned long addr, int is_write);
+ 
+@@ -80,7 +89,7 @@ static inline void flush_tlb_page(struct vm_area_struct *vma,
+ 	smp_mb();	/* see above */
+ 	um_tlb_mark_sync(vma->vm_mm, address, address + PAGE_SIZE);
+ 	if (vma->vm_mm->context.cohost)
+-		um_cohost_flush_user(vma->vm_mm, address, address + PAGE_SIZE);
++		um_cohost_flush_range(vma->vm_mm, address, address + PAGE_SIZE);
+ }
+ 
+ static inline void flush_tlb_range(struct vm_area_struct *vma,
+@@ -89,7 +98,7 @@ static inline void flush_tlb_range(struct vm_area_struct *vma,
+ 	smp_mb();	/* see above */
+ 	um_tlb_mark_sync(vma->vm_mm, start, end);
+ 	if (vma->vm_mm->context.cohost)
+-		um_cohost_flush_user(vma->vm_mm, start, end);
++		um_cohost_flush_range(vma->vm_mm, start, end);
+ }
+ 
+ extern void um_flush_tlb_kernel_range(unsigned long start, unsigned long end);
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 687090b41..0cc186ee0 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -507,10 +507,11 @@ void cohost_exec_user_exit(struct uml_pt_regs *r)
+ 	 * or marks from now on, is no different from the same change a moment
+ 	 * later, with this thread in the guest: whoever makes it drops it from
+ 	 * this process with a flush before a page is freed or the change is
+-	 * relied on. A sync that failed leaves its ranges, so this one tries
+-	 * again. cohost_home: the mm has been marked whole and synced (or that
+-	 * is going on, and then there is a range) by this process; after an
+-	 * execve() it is 0 until then.
++	 * relied on -- or has seen that no thread of the mm is on a CPU, and then
++	 * what it has marked is seen here (cohost_shoot_skip). A sync that
++	 * failed leaves its ranges, so this one tries again. cohost_home: the mm
++	 * has been marked whole and synced (or that is going on, and then there
++	 * is a range) by this process; after an execve() it is 0 until then.
+ 	 */
+ 	mm = current->mm;
+ 	home = READ_ONCE(mm->context.cohost_home);
+@@ -1238,6 +1239,12 @@ void __noreturn cohost_thread_start(void)
+ 
+ 	atomic_inc(&cohost_stat_thread_runs);
+ 	cohost_svc_new_thread();
++	/*
++	 * As every way to the guest, last, with nothing after it that may
++	 * switch tasks: what was marked while no thread of this mm ran may not
++	 * have been dropped from this process, see mm_runs_nowhere().
++	 */
++	cohost_sync_user(current->mm);
+ 	err = os_cohost_run_guest();
+ 	/* kernel code failed in it (as cohost_child_main()): the thread group cannot go on */
+ 	cohost_oops("thread", err);
+diff --git a/arch/um/kernel/fault_stat.c b/arch/um/kernel/fault_stat.c
+index 9961568b5..2d187a471 100644
+--- a/arch/um/kernel/fault_stat.c
++++ b/arch/um/kernel/fault_stat.c
+@@ -146,4 +146,20 @@ void um_fault_stat_show(struct seq_file *m, const char *prefix)
+ 		   atomic_long_read(&um_sync_stats.kern_drops),
+ 		   atomic_long_read(&um_sync_stats.kern_fails),
+ 		   atomic_long_read(&um_sync_stats.kfault_drops));
++	/*
++	 * Flushes of a co-hosted mm that need not be sent. young: pages that
++	 * reclaim made old, and those flushed for it (cohost_young_flush=1);
++	 * spurious: PTEs that got more rights or were good already, and those
++	 * flushed (all, unless cohost_spurious_flush=0); foreign: page and range
++	 * flushes from another host process than the mm's own, for whatever
++	 * reason, and those not sent because no CPU ran the mm
++	 * (cohost_shoot_skip=1). What was sent is in "user_drops".
++	 */
++	seq_printf(m, "%sflush_skip young %ld sent %ld spurious %ld sent %ld foreign %ld idle %ld\n",
++		   prefix, atomic_long_read(&um_flush_stats.young),
++		   atomic_long_read(&um_flush_stats.young_sent),
++		   atomic_long_read(&um_flush_stats.spurious),
++		   atomic_long_read(&um_flush_stats.spurious_sent),
++		   atomic_long_read(&um_flush_stats.unmap),
++		   atomic_long_read(&um_flush_stats.unmap_idle));
+ }
+diff --git a/arch/um/kernel/process.c b/arch/um/kernel/process.c
+index a7d6800ca..3487372a5 100644
+--- a/arch/um/kernel/process.c
++++ b/arch/um/kernel/process.c
+@@ -76,6 +76,7 @@ struct task_struct *__switch_to(struct task_struct *from, struct task_struct *to
+ {
+ 	to->thread.prev_sched = from;
+ 	set_current(to);
++	um_note_cur_mm(task_thread_info(to)->cpu, to->mm);
+ 
+ 	/* co-hosted mode: the next task may live in another host process */
+ 	if (unlikely(to->thread.cohost_home != os_cohost_self()))
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 3ce843857..632bccfdc 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -1847,7 +1847,8 @@ bool um_tlb_flush_nested(struct mm_struct *mm)
+  *    interrupts off could not be sent at all: dropped, the home kept the
+  *    old mapping until its next sync (syscalls#5). The handler takes no
+  *    lock and needs no CPU, so this waits under any lock and with
+- *    interrupts in any state.
++ *    interrupts in any state. (Not at all, if no guest code of the mm runs:
++ *    um_cohost_flush_range().)
+  */
+ unsigned long um_user_drops, um_user_shootdowns, um_user_shot, um_user_shoot_irqoff;
+ /* 0057: home gone first; not sent (no signal could be queued); wait in ns */
+@@ -1928,3 +1929,158 @@ void um_cohost_flush_user(struct mm_struct *mm, unsigned long start,
+ 			  s, e, home, err);
+ 	}
+ }
++
++/*
++ * cohost_shoot_skip=1 (kernel command line, or /sys/module/kernel/parameters
++ * at run time; 0, off, by default): no signal to a home of whose mm no CPU runs
++ * guest code. Reclaim takes most of its pages from apps in the background, one
++ * shootdown each: a host signal that wakes a frozen process, and a wait for it
++ * with the page table lock held.
++ *
++ * The page stays mapped there then, with its mark in the page tables and its
++ * range in sync_ranges, and the page itself goes to somebody else. That is all
++ * right as long as no guest code runs in that process, for nothing else there
++ * uses the guest's mappings: the kernel's own access to user memory goes
++ * through the page tables (see the comment at cohost_lazy). And every way back
++ * to guest code, a new thread's first one included (cohost_thread_start()),
++ * ends in a sync, or in a look at sync_ranges that finds nothing
++ * (cohost_exec_user_exit()), after the last place where the task can lose its
++ * CPU: kernel code does not lose it to an interrupt here.
++ *
++ * What makes it one or the other, on arm64 too:
++ *
++ *	this CPU				CPU n, um_note_cur_mm()
++ *	PTE, its mark, the range		um_cur_mm[n] = mm
++ *	smp_mb()				smp_mb()
++ *	um_cur_mm[n] == mm?			(another host thread takes the CPU)
++ *						sync_ranges.nr, the PTEs
++ *
++ * One of the two sees what the other has written. If it is this one, there is
++ * a signal, as always. If it is only CPU n, its sync unmaps the page before
++ * the guest runs. The CPU goes from one host thread to the other with a
++ * release and an acquire, which keep that order. And a guest that has run on
++ * CPU n until now: its last access comes before the store-release of the next
++ * mm there, which the load-acquire here has seen before the page is freed. A
++ * task that moves on to CPU m is seen or sees by what it writes there. (An mm's
++ * memory that is used again for another one only looks like it runs: a signal
++ * too many.)
++ *
++ * Only for flushes of which every page has a mark and is in a range, that is
++ * flush_tlb_page() and flush_tlb_range(). Not: flush_tlb_mm(), which adds the
++ * ranges of the VMAs that are there and unmaps what lies between them as well
++ * (and hardly ever comes from another process); um_tlb_flush_nested(), which
++ * adds none; svc_lose(), whose pages may have no PTE any more; and hostdev.c's
++ * mappings, which have no PTEs at all.
++ */
++static int cohost_shoot_skip;
++core_param(cohost_shoot_skip, cohost_shoot_skip, int, 0644);
++struct um_cur_mm um_cur_mm[NR_CPUS];
++struct um_flush_stats um_flush_stats;
++
++static bool mm_runs_nowhere(struct mm_struct *mm)
++{
++	int cpu;
++
++	smp_mb();
++	for (cpu = 0; cpu < nr_cpu_ids; cpu++)
++		if (smp_load_acquire(&um_cur_mm[cpu].mm) == mm)
++			return false;
++	return true;
++}
++
++void um_cohost_flush_range(struct mm_struct *mm, unsigned long start,
++			   unsigned long end)
++{
++	int home = READ_ONCE(mm->context.cohost_home);
++
++	if (home && home != os_cohost_host_pid()) {
++		atomic_long_inc(&um_flush_stats.unmap);
++		if (READ_ONCE(cohost_shoot_skip) && mm_runs_nowhere(mm)) {
++			atomic_long_inc(&um_flush_stats.unmap_idle);
++			return;
++		}
++	}
++	um_cohost_flush_user(mm, start, end);
++}
++
++/*
++ * Reclaim asks whether a page was used and makes its PTE old. The generic code
++ * flushes the page then, so that its next use is seen at once: here a signal to
++ * the page's home and a fault, for every page looked at, hot ones above all.
++ * As on x86, that can wait: set_ptes() has marked the PTE and added the range,
++ * so the next way back to the guest unmaps the page, or takes read access away,
++ * and the use after that is seen. All that is lost is a hint. The mapping is no
++ * wider than the PTE meanwhile but for the young bit, the page is still the
++ * same, and whoever takes it away flushes it, marked or not.
++ *
++ * cohost_young_flush=1 (0 by default, at run time as well): with the flush.
++ */
++static int cohost_young_flush;
++core_param(cohost_young_flush, cohost_young_flush, int, 0644);
++
++bool ptep_clear_flush_young(struct vm_area_struct *vma, unsigned long address,
++			    pte_t *ptep)
++{
++	bool young = ptep_test_and_clear_young(vma, address, ptep);
++
++	if (young) {
++		atomic_long_inc(&um_flush_stats.young);
++		if (READ_ONCE(cohost_young_flush)) {
++			atomic_long_inc(&um_flush_stats.young_sent);
++			flush_tlb_page(vma, address);
++		}
++	}
++	return young;
++}
++
++/*
++ * cohost_spurious_flush=0 (1, as ever, by default; at run time as well): no
++ * flush after a PTE of a co-hosted mm got more rights, ptep_set_access_flags(),
++ * nor for a write fault that found the PTE good already, fix_spurious_fault().
++ * That is once per write fault, or more, and with other threads in the process
++ * a munmap(): the page they all use is gone, and each faults for it.
++ *
++ * It is for a CPU that keeps the old, narrower entry and goes on faulting.
++ * Nobody does here:
++ *  - ptep_set_access_flags(): the page is the same, and the PTE allows no less
++ *    than before: young, dirty, writable are only ever added. So what the host
++ *    maps, which was no more than the old PTE allowed or had a mark, is no more
++ *    than the new one allows, or has one. set_ptes() has marked the PTE and
++ *    added its range, so this thread's sync, before it is back in the guest,
++ *    maps the page anew, for the whole process and over the old mapping, in
++ *    one step. A thread that wants more rights before that faults, finds the
++ *    PTE good and does the same; one that only reads goes on reading the same
++ *    page.
++ *  - fix_spurious_fault(): the PTE has not changed. If the page is not mapped
++ *    or with too few rights, cohost_exec_fault() marks the PTE
++ *    (cohost_resync_page()) or maps it itself, whether it was flushed or not.
++ *    A fault in uaccess does not depend on the host's mappings.
++ * Nor does anybody need the smp_mb() of a flush (asm/tlbflush.h): that is for
++ * who takes rights away and then reads the page.
++ *
++ * But "the same page" is not true with cohost_svc=: code that nobody can write
++ * is mapped from a copy, its shadow, and once the PTE is writable from the page
++ * itself. A sibling could go on reading the copy while this thread, not back in
++ * the guest yet, has the kernel write to the page. So there: the flush.
++ *
++ * The page table lock is held. Mms with a stub keep the flush: it only marks.
++ */
++static int cohost_spurious_flush = 1;
++core_param(cohost_spurious_flush, cohost_spurious_flush, int, 0644);
++
++void um_flush_spurious_fault(struct vm_area_struct *vma, unsigned long address,
++			     pte_t *ptep)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	pte_t val = READ_ONCE(*ptep);
++
++	if (mm->context.cohost) {
++		atomic_long_inc(&um_flush_stats.spurious);
++		if (!READ_ONCE(cohost_spurious_flush) &&
++		    (!pte_write(val) ||
++		     !cohost_svc_phys(mm, address & PAGE_MASK, pte_val(val) & PAGE_MASK)))
++			return;
++		atomic_long_inc(&um_flush_stats.spurious_sent);
++	}
++	flush_tlb_page(vma, address);
++}

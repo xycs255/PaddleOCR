@@ -1,0 +1,541 @@
+Subject: [PATCH] um: um_lock_nap_us=N: whoever waits for a spinlock for long sleeps in the host
+
+A guest CPU is a host thread, and the host takes it off its CPU without knowing that it
+holds a lock. The queued spinlock gives the lock to the waiters in the order they came,
+so with more runnable threads than host CPUs it is not only the holder that has to run
+but the one next in line as well, and all the others burn their time slices for it. A
+fork, a reclaim and the page faults of an app with many threads meet at one page table
+lock all the time.
+
+um_lock_nap_us=N (command line only, 0 by default) turns that off and does what other
+guests without paravirtualized locks do: arch/arm64/um/asm/qspinlock.h answers
+virt_spin_lock(), which queued_spin_lock_slowpath() asks first, and a waiter then takes
+the lock whenever it sees it free. After N us it sleeps in the host for some 40 us, looks
+for 20 us, sleeps again. user_ptl_lock(), which waits with trylock and interrupts on,
+does the same. The lock word is only ever 0 or locked then; the fast path, trylock and
+unlock are what they were. Not changed: rwlocks, and the BPF arena's lock, which has its own
+header.
+
+Only the host thread sleeps, nothing is scheduled in the guest, so a nap may be wherever a
+spin may:
+- interrupts off: a host signal ends it and is noted, as in the spin. One that is blocked
+  waits for the nap, but it waits for the lock before that.
+- interrupts on: the signal is handled at once, so who waits for an IPI's answer, a shootdown
+  or a dump waits for no nap. Idle CPUs wait for no lock.
+- with other locks held, their waiters wait for the rest of a nap more, and nap themselves.
+- there is no NMI in UML, and the host's signal handlers that run whatever the interrupt state
+  is (shootdown, watchdog) take no lock.
+- it is a raw nanosleep(), which leaves errno alone, from the kernel's image, which the
+  filter for the guest's system calls lets pass, in the kernel process as in a borrower.
+- the watchdog and the softlockup detector want a tick or a switch in 10 s and more, and
+  a CPU that naps has as many as one that spins.
+
+The host rounds a sleep up by the thread's timer slack, 50 us as a rule: each thread sets it
+to 1 ns at its first nap, and again after a nap that took more than 1 ms, since Android gives
+the threads of an app in the background a slack of 40 ms.
+
+And who waits for the page table lock only to sync its own mm on the way back to the guest
+(cohost_sync=1) goes as soon as no range is left: a sibling has done it. It is what
+cohost_exec_user_exit() asks before it takes the lock. Not for cohost_fault_retry() and
+um_tlb_flush_nested(), which need to know that their own sync has worked.
+
+In the tick profile's line: done_by_other, naps and their time. Measured in user space, 4 host
+CPUs, 16 threads that all want one lock: 45,000 times a second with the queue, 400,000 with
+naps, a ninth of the CPU time for each. The price is the order: the longest wait went from 3 to
+37 ms there.
+
+um_lock_nap_us=0 is as before: one load and one branch in the slow path. 100 is a good value.
+
+diff --git a/arch/arm64/um/asm/qspinlock.h b/arch/arm64/um/asm/qspinlock.h
+new file mode 100644
+index 000000000..88ae660a4
+--- /dev/null
++++ b/arch/arm64/um/asm/qspinlock.h
+@@ -0,0 +1,28 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_QSPINLOCK_H_
++#define _ASM_UM_ARM64_QSPINLOCK_H_
++
++/*
++ * The generic queued spinlock, with an answer to virt_spin_lock(): with
++ * um_lock_nap_us= the slow path does not queue, see kernel/lock_nap.c. This
++ * directory comes before arm64's generated headers, whose asm/qspinlock.h is
++ * the generic one alone.
++ */
++#include <linux/compiler.h>
++#include <asm-generic/qspinlock_types.h>
++
++extern int um_lock_nap_us;
++extern void um_virt_spin_lock(struct qspinlock *lock);
++
++#define virt_spin_lock virt_spin_lock
++static __always_inline bool virt_spin_lock(struct qspinlock *lock)
++{
++	if (likely(READ_ONCE(um_lock_nap_us) <= 0))
++		return false;
++	um_virt_spin_lock(lock);
++	return true;
++}
++
++#include <asm-generic/qspinlock.h>
++
++#endif
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+index 5d67316dd..224c5634e 100644
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -82,6 +82,11 @@ DECLARE_PER_CPU_ALIGNED(struct cohost_hot, cohost_hot);
+ enum um_prof_counter {
+ 	/* user_ptl_lock() that found the lock taken: how often, rounds, time */
+ 	UM_PTL_WAITS, UM_PTL_ROUNDS, UM_PTL_TICKS,
++	/*
++	 * um_lock_nap_us: those that ended because a sibling had done the sync;
++	 * naps in the wait for any spinlock, and their time
++	 */
++	UM_PTL_SKIPS, UM_NAPS, UM_NAP_TICKS,
+ 	/*
+ 	 * syncs of a user mm with a range to sync, and without; from then to
+ 	 * the end, the page table lock held and interrupts off; PTEs in the
+diff --git a/arch/um/include/asm/lock_nap.h b/arch/um/include/asm/lock_nap.h
+new file mode 100644
+index 000000000..d9147fcbb
+--- /dev/null
++++ b/arch/um/include/asm/lock_nap.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* um_lock_nap_us=: how to wait for a lock, see kernel/lock_nap.c */
++#ifndef __UM_LOCK_NAP_H
++#define __UM_LOCK_NAP_H
++
++#include <linux/processor.h>
++
++extern int um_lock_nap_us;
++
++/* one wait, from the first look that failed; starts as { } */
++struct um_lock_wait {
++	unsigned long long since;	/* os_prof_clock(), 0: not looked at yet */
++	unsigned int rounds;
++	int napped;
++};
++
++extern void um_lock_wait_long(struct um_lock_wait *w);
++
++/* cpu_relax() between two looks at the lock, and now and then a nap */
++static __always_inline void um_lock_relax(struct um_lock_wait *w)
++{
++	cpu_relax();
++	if (READ_ONCE(um_lock_nap_us) > 0 && !(++w->rounds & 15))
++		um_lock_wait_long(w);
++}
++
++#endif
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+index 85af29c5f..4dd40c53c 100644
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -38,6 +38,7 @@
+  */
+ 
+ extern int um_tlb_sync(struct mm_struct *mm);
++extern int um_tlb_sync_back(struct mm_struct *mm);
+ extern bool um_tlb_flush_nested(struct mm_struct *mm);
+ extern int cohost_sync;		/* kernel/tlb.c */
+ extern void um_cohost_flush_user(struct mm_struct *mm, unsigned long start,
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 7d7a3460f..bd5831ae2 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -581,6 +581,8 @@ extern int os_timer_one_shot(int cpu, unsigned long long nsecs);
+ extern void os_timer_disable(int cpu);
+ extern long long os_persistent_clock_emulation(void);
+ extern long long os_nsecs(void);
++/* lock_nap.c: some 40 us asleep, for whoever waits for a lock */
++extern void os_spin_nap(void);
+ 
+ /* skas/mem.c */
+ int syscall_stub_flush(struct mm_id *mm_idp);
+diff --git a/arch/um/kernel/Makefile b/arch/um/kernel/Makefile
+index 7f2131c04..4aac64f70 100644
+--- a/arch/um/kernel/Makefile
++++ b/arch/um/kernel/Makefile
+@@ -19,7 +19,7 @@ obj-y = config.o exec.o exitcode.o irq.o ksyms.o mem.o \
+ 	signal.o sysrq.o time.o tlb.o trap.o \
+ 	um_arch.o umid.o kmsg_dump.o skas/
+ obj-y += cohost.o cohost_prof.o cohost_svc.o cohost_test.o load_file.o umlstat.o
+-obj-y += hostdev.o crash.o fault_stat.o host_huge.o fault_block.o cpu_policy.o
++obj-y += hostdev.o crash.o fault_stat.o host_huge.o fault_block.o cpu_policy.o lock_nap.o
+ 
+ obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
+ obj-$(CONFIG_GPROF)	+= gprof_syms.o
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 0cc186ee0..9c0080405 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -471,7 +471,7 @@ static void cohost_sync_user(struct mm_struct *mm)
+ {
+ 	int i;
+ 
+-	for (i = 0; unlikely(um_tlb_sync(mm) == -ENOTRECOVERABLE); i++) {
++	for (i = 0; unlikely(um_tlb_sync_back(mm) == -ENOTRECOVERABLE); i++) {
+ 		if (i == COHOST_SYNC_TRIES) {
+ 			cohost_lost("sync", -ENOTRECOVERABLE);
+ 			do_group_exit(SIGKILL);
+@@ -776,7 +776,7 @@ static __always_inline int cohost_fault_full(unsigned long addr, unsigned long i
+ 	 */
+ 	if (!around || !um_cohost_map_fault(current->mm, addr, is_write))
+ 		cohost_resync_page(current->mm, addr);
+-	err = um_tlb_sync(current->mm);
++	err = um_tlb_sync_back(current->mm);
+ 	if (unlikely(err))
+ 		err = cohost_fault_retry(current->mm, addr, err);
+ 	CXT("cx fault synced", err, 0);
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+index 137b2a755..71664f6db 100644
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -68,6 +68,7 @@
+ #include <linux/vmalloc.h>
+ #include <linux/workqueue.h>
+ #include <asm/cohost.h>
++#include <asm/lock_nap.h>
+ #include <asm/pgtable.h>
+ #include <asm/sections.h>
+ #include <cohost_prof.h>
+@@ -1010,6 +1011,9 @@ static void prof_put_cnt(struct prof_text *t, long *v, const char *what, bool si
+ 	prof_item(t, " ptl contended %ld rounds %ld wait_ms %lu max_us %llu", v[UM_PTL_WAITS],
+ 		  v[UM_PTL_ROUNDS], prof_ms(v[UM_PTL_TICKS]),
+ 		  os_prof_ns(atomic_long_read(&um_prof_max[UM_PTL_MAX])) / 1000);
++	if (READ_ONCE(um_lock_nap_us) > 0)
++		prof_item(t, " done_by_other %ld; naps %ld ms %lu", v[UM_PTL_SKIPS], v[UM_NAPS],
++			  prof_ms(v[UM_NAP_TICKS]));
+ 	prof_item(t, "; sync %ld empty %ld skipped %ld held_ms %lu max_us %llu ranges %ld merged %ld ptes walked %ld acted %ld",
+ 		  v[UM_SYNCS], v[UM_SYNCS_EMPTY], v[UM_SYNC_SKIPS], prof_ms(v[UM_SYNC_TICKS]),
+ 		  os_prof_ns(atomic_long_read(&um_prof_max[UM_SYNC_MAX])) / 1000,
+diff --git a/arch/um/kernel/lock_nap.c b/arch/um/kernel/lock_nap.c
+new file mode 100644
+index 000000000..8f665cfd3
+--- /dev/null
++++ b/arch/um/kernel/lock_nap.c
+@@ -0,0 +1,97 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * um_lock_nap_us=N (kernel command line only; 0, off, by default: as before):
++ * whoever has spun for a spinlock for N us sleeps in the host for a moment
++ * between the looks, and nobody queues.
++ *
++ * A guest CPU is a host thread, and the host does not know that it holds a
++ * lock. With as many runnable threads as host CPUs, or more, the holder loses
++ * its CPU to threads that do nothing but wait for it, and the fair queue makes
++ * it worse: the lock goes to the one waiter whose turn it is, which may not run
++ * either, and all behind it wait for that one as well. So, as other guests do it
++ * without a paravirtualized lock (virt_spin_lock()):
++ *  - the lock word is only ever 0 or _Q_LOCKED_VAL, and whoever sees 0 first
++ *    has it. Taking it is an acquire, queued_spin_unlock() is the release it
++ *    always was, and trylock works as ever: it no longer fails for a queue.
++ *  - after N us of that, naps of some 40 us in the host. Its CPU is free for
++ *    the holder or for something useful.
++ * What it costs: no order among the waiters, so the longest wait has no bound
++ * but luck, and a lock that gets free during a nap stays so till its end.
++ *
++ * Only the host thread sleeps, nothing is scheduled in the guest, so all that
++ * holds for spinning holds for this, wherever it is:
++ *  - Interrupts off: a nap ends early for a host signal, which is noted and
++ *    handled when they are on again, as in the spin. An IPI that is blocked
++ *    waits for the rest of the nap, but then also for the lock, which is what
++ *    keeps interrupts off.
++ *  - Interrupts on (user_ptl_lock()): the signal ends the nap and is handled
++ *    then and there. So nobody who waits for an IPI's answer waits for a nap.
++ *  - Other locks held: their waiters wait for the rest of the nap, and nap
++ *    themselves. Locks are taken in one order, so each level adds one at most.
++ *  - An idle CPU waits for no lock in its sleep, and is not woken later.
++ *  - The kernel process's CPU threads and the borrowers' threads: it is the
++ *    same system call, with nothing in it that belongs to a process, and it
++ *    comes from the kernel's image, which the filter for the guest's lets pass.
++ *  - Signal handlers of the host that run with interrupts "off" (the shootdown,
++ *    the watchdog's) take no lock, here or anywhere.
++ *  - Watchdogs: a CPU that naps gets its ticks and does as much as one that
++ *    spins. cohost_watchdog= and the softlockup detector look for 10 s and more
++ *    without a tick or a switch, and find what they found before.
++ *
++ * Nobody switches between the two ways at run time (0444). Early in the boot,
++ * before the command line is read, locks are taken with one CPU.
++ */
++#include <linux/moduleparam.h>
++#include <linux/percpu.h>
++#include <linux/spinlock.h>
++#include <linux/time64.h>
++
++#include <asm/cohost.h>
++#include <asm/lock_nap.h>
++#include <cohost_prof.h>
++#include <os.h>
++
++int um_lock_nap_us __read_mostly;
++core_param(um_lock_nap_us, um_lock_nap_us, int, 0444);
++
++/* a nap is over: look for so long before the next one, or it never sees the lock free */
++#define NAP_AGAIN_US	20
++
++/*
++ * In the section of the lock functions, as os_spin_nap(): the tick profile
++ * then blames the caller ("name!"), not this.
++ */
++void __lockfunc um_lock_wait_long(struct um_lock_wait *w)
++{
++	unsigned long long now = os_prof_clock();
++	int us = w->napped ? min(NAP_AGAIN_US, um_lock_nap_us) : um_lock_nap_us;
++
++	if (!w->since) {
++		w->since = now | 1;
++		return;
++	}
++	if (os_prof_ns(now - w->since) < (unsigned long long) us * NSEC_PER_USEC)
++		return;
++	os_spin_nap();
++	w->napped = 1;
++	w->since = os_prof_clock() | 1;
++	um_prof_add(UM_NAPS, 1);
++	um_prof_add(UM_NAP_TICKS, w->since - now);
++}
++
++#ifdef CONFIG_QUEUED_SPINLOCKS
++/* queued_spin_lock_slowpath(), asm/qspinlock.h: until the lock is ours */
++void __lockfunc um_virt_spin_lock(struct qspinlock *lock)
++{
++	struct um_lock_wait w = { };
++	int val;
++
++	for (;;) {
++		/* read it first: a cmpxchg takes the cache line from the holder */
++		val = atomic_read(&lock->val);
++		if (!val && atomic_try_cmpxchg_acquire(&lock->val, &val, _Q_LOCKED_VAL))
++			return;
++		um_lock_relax(&w);
++	}
++}
++#endif
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 632bccfdc..aa055cba6 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -14,6 +14,7 @@
+ #include <asm/mmu_context.h>
+ #include <asm/cohost.h>
+ #include <asm/hostdev.h>
++#include <asm/lock_nap.h>
+ #include <asm/um_fault.h>
+ #include <as-layout.h>
+ #include <mem_user.h>
+@@ -1168,6 +1169,21 @@ static int __um_tlb_sync_locked(struct mm_struct *mm, struct sync_run *run)
+ 	return ret;
+ }
+ 
++/*
++ * um_lock_nap_us: waiting for the page table lock to sync current's own mm, on
++ * the way to the guest. Is there nothing left to do for it? The question and
++ * the answer are those of cohost_exec_user_exit(), which has the reasons: what
++ * this thread has marked is in the ranges, and nr is 0 only after the last host
++ * call of a sync that began after that. Of a whole flock that waits, all but one
++ * would take the lock only to see this.
++ */
++static bool ptl_wait_over(struct mm_struct *mm)
++{
++	return READ_ONCE(um_lock_nap_us) > 0 && READ_ONCE(mm->context.sync_fine) &&
++	       READ_ONCE(mm->context.cohost_home) == os_cohost_host_pid() &&
++	       !smp_load_acquire(&mm->context.sync_ranges.nr);
++}
++
+ /*
+  * 0050: never wait for a user mm's page_table_lock with interrupts off.
+  * Its holder may be shooting down a page of that mm: reclaim, another
+@@ -1199,10 +1215,15 @@ static int __um_tlb_sync_locked(struct mm_struct *mm, struct sync_run *run)
+  * on meanwhile, so all of the above holds: they are off only for a try, and
+  * after one that worked. (UM_PTL_ROUNDS counts failed tries, so far fewer than
+  * without: compare UM_PTL_WAITS and UM_PTL_TICKS between the two.)
++ *
++ * um_lock_nap_us: this wait naps as well, kernel/lock_nap.c. And who only wants
++ * the mm synced (done is not NULL) goes, without the lock and with *done set,
++ * once a sibling has done it: ptl_wait_over(). Not asked before there is a wait.
+  */
+-static inline unsigned long user_ptl_lock(struct mm_struct *mm)
++static inline unsigned long user_ptl_lock_unless(struct mm_struct *mm, bool *done)
+ {
+ 	bool look = READ_ONCE(mm->context.sync_fine);
++	struct um_lock_wait w = { };
+ 	unsigned long long t;
+ 	unsigned long flags;
+ 	long rounds = 0;		/* tries that failed */
+@@ -1218,7 +1239,13 @@ static inline unsigned long user_ptl_lock(struct mm_struct *mm)
+ 	t = os_prof_clock();
+ 	for (;;) {
+ 		do {
+-			cpu_relax();
++			um_lock_relax(&w);
++			if (done && ptl_wait_over(mm)) {
++				*done = true;
++				um_prof_add(UM_PTL_SKIPS, 1);
++				flags = 0;
++				goto out;
++			}
+ 		} while (look && spin_is_locked(&mm->page_table_lock));
+ 		local_irq_save(flags);
+ 		if (spin_trylock(&mm->page_table_lock))
+@@ -1226,6 +1253,7 @@ static inline unsigned long user_ptl_lock(struct mm_struct *mm)
+ 		local_irq_restore(flags);
+ 		rounds++;
+ 	}
++out:
+ 	t = os_prof_clock() - t;
+ 	um_prof_add(UM_PTL_WAITS, 1);
+ 	um_prof_add(UM_PTL_ROUNDS, rounds);
+@@ -1234,14 +1262,25 @@ static inline unsigned long user_ptl_lock(struct mm_struct *mm)
+ 	return flags;
+ }
+ 
+-static int __um_tlb_sync(struct mm_struct *mm)
++static inline unsigned long user_ptl_lock(struct mm_struct *mm)
++{
++	return user_ptl_lock_unless(mm, NULL);
++}
++
++/* back: for current, which goes back to the guest next, see um_tlb_sync_back() */
++static int __um_tlb_sync(struct mm_struct *mm, bool back)
+ {
+ 	struct sync_run run = { };
+ 	unsigned long flags;
++	bool done = false;
+ 	int ret, i;
+ 
+ 	for (;;) {
+-		flags = user_ptl_lock(mm);
++		flags = user_ptl_lock_unless(mm, back ? &done : NULL);
++		if (done) {
++			current->thread.flt.pop_to = 0;		/* a sibling has mapped it: um_block_sync() */
++			return 0;
++		}
+ 		ret = __um_tlb_sync_locked(mm, &run);
+ 		/* the lock first, then interrupts: user_ptl_lock() waits with them on */
+ 		spin_unlock_irqrestore(&mm->page_table_lock, flags);
+@@ -1669,13 +1708,24 @@ int um_tlb_sync(struct mm_struct *mm)
+ 	int ret;
+ 
+ 	if (mm != &init_mm)
+-		return __um_tlb_sync(mm);
++		return __um_tlb_sync(mm, false);
+ 	os_kern_sync_depth(1);
+ 	ret = um_kern_sync();
+ 	os_kern_sync_depth(-1);
+ 	return ret;
+ }
+ 
++/*
++ * The same for current's own, co-hosted mm, on its way to the guest: all it
++ * needs is that everything marked before is synced, by whomever. Not for who has
++ * to know that it was this thread's sync that worked (cohost_fault_retry()), or
++ * what else a sync does (um_tlb_flush_nested(): sync_cleared).
++ */
++int um_tlb_sync_back(struct mm_struct *mm)
++{
++	return __um_tlb_sync(mm, true);
++}
++
+ int um_tlb_kernel_syncing(void)
+ {
+ 	return os_kern_sync_depth(0) > 0;
+diff --git a/arch/um/os-Linux/Makefile b/arch/um/os-Linux/Makefile
+index 8802bb8ee..21c46b2d3 100644
+--- a/arch/um/os-Linux/Makefile
++++ b/arch/um/os-Linux/Makefile
+@@ -6,8 +6,8 @@
+ # Don't instrument UML-specific code
+ KCOV_INSTRUMENT                := n
+ 
+-obj-y = close.o cohost.o crash.o elf_aux.o execvp.o file.o helper.o irq.o main.o mem.o populate.o process.o \
+-	registers.o sigio.o signal.o start_up.o time.o tty.o \
++obj-y = close.o cohost.o crash.o elf_aux.o execvp.o file.o helper.o irq.o lock_nap.o main.o \
++	mem.o populate.o process.o registers.o sigio.o signal.o start_up.o time.o tty.o \
+ 	umid.o user_syms.o util.o skas/
+ 
+ CFLAGS_signal.o += -Wframe-larger-than=4096
+@@ -20,7 +20,7 @@ CFLAGS_main.o += -Wno-frame-larger-than
+ obj-$(CONFIG_SMP) += smp.o
+ 
+ USER_OBJS := $(user-objs-y) close.o cohost.o crash.o elf_aux.o execvp.o file.o helper.o irq.o \
+-	main.o mem.o populate.o process.o registers.o sigio.o signal.o start_up.o time.o \
++	lock_nap.o main.o mem.o populate.o process.o registers.o sigio.o signal.o start_up.o time.o \
+ 	tty.o umid.o util.o smp.o
+ 
+ include $(srctree)/arch/um/scripts/Makefile.rules
+diff --git a/arch/um/os-Linux/lock_nap.c b/arch/um/os-Linux/lock_nap.c
+new file mode 100644
+index 000000000..6838ce594
+--- /dev/null
++++ b/arch/um/os-Linux/lock_nap.c
+@@ -0,0 +1,55 @@
++// SPDX-License-Identifier: GPL-2.0
++/* um_lock_nap_us=: the nap itself, see kernel/lock_nap.c */
++#include <time.h>
++#include <sys/prctl.h>
++#include <sys/syscall.h>
++#include <os.h>
++#include "internal.h"
++
++#ifdef __aarch64__
++/*
++ * Not libc's: this runs where a lock is waited for, which may be on top of a
++ * system call of this thread that has not looked at its errno yet.
++ */
++static inline __attribute__((always_inline)) long nap_sys(long nr, long a0, long a1)
++{
++	register long x8 asm("x8") = nr;
++	register long x0 asm("x0") = a0;
++	register long x1 asm("x1") = a1;
++
++	asm volatile("svc #0" : "+r" (x0) : "r" (x8), "r" (x1) : "memory");
++	return x0;
++}
++
++static __thread int slack_set;
++
++/*
++ * The host rounds a thread's sleeps up by its timer slack, 50 us as a rule. So
++ * each thread asks for 1 ns, once -- and again after a nap that was much too
++ * long: Android gives the threads of an app that goes to the background a slack
++ * of 40 ms, and a lock that is free must not wait for that more than once.
++ *
++ * The time is in the image, not on the stack: the kernel's stacks are in vmalloc
++ * space, and to a system call a page that is not mapped here yet is an EFAULT.
++ * Whatever ends the nap early is fine, the caller looks at the lock anyway.
++ */
++void __attribute__((section(".spinlock.text"))) os_spin_nap(void)
++{
++	static const struct timespec nap = { 0, 40000 };
++	unsigned long long t;
++
++	if (!slack_set) {
++		nap_sys(__NR_prctl, PR_SET_TIMERSLACK, 1);
++		slack_set = 1;
++	}
++	t = os_spin_now();
++	nap_sys(__NR_nanosleep, (long) &nap, 0);
++	if (os_spin_now() - t > os_spin_freq() / 1000)
++		slack_set = 0;
++}
++#else
++/* without os_prof_clock() no wait is ever long */
++void os_spin_nap(void)
++{
++}
++#endif
+diff --git a/kernel/locking/qspinlock.c b/kernel/locking/qspinlock.c
+index af8d122bb..144c80595 100644
+--- a/kernel/locking/qspinlock.c
++++ b/kernel/locking/qspinlock.c
+@@ -138,6 +138,7 @@ void __lockfunc queued_spin_lock_slowpath(struct qspinlock *lock, u32 val)
+ 	if (pv_enabled())
+ 		goto pv_queue;
+ 
++	/* UML: um_lock_nap_us=, arch/arm64/um/asm/qspinlock.h */
+ 	if (virt_spin_lock(lock))
+ 		return;
+ 

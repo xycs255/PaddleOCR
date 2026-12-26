@@ -86,7 +86,7 @@ public class GuestRefreshTest {
   }
 
   private void boot(int setting) {
-    g.boot("a", setting, RefreshRate.table(P120), RefreshRate.LIVE, 60);
+    g.boot("a", setting, RefreshRate.MAX, RefreshRate.table(P120), RefreshRate.LIVE, 60);
     g.patched(true);
   }
 
@@ -269,7 +269,7 @@ public class GuestRefreshTest {
       k.put("stuck", "120");
       k.put("render", "60.000004");
       k.fake("sleep", "echo 120.00001 >" + k.base.getPath() + "/render");  // 过一会儿才生效
-      g.boot("a", 0, RefreshRate.table(P120), how, 120);
+      g.boot("a", 0, RefreshRate.MAX, RefreshRate.table(P120), how, 120);
       g.booted();
       until(() -> set().equals("120/120"));
       until(() -> runs == 1);
@@ -281,6 +281,30 @@ public class GuestRefreshTest {
       assertTrue(g.beforePowerOff().contains("peak_refresh_rate 60"));
     }
     assertEquals(0, notes.size());
+  }
+
+  /** 厂商系统自动时停在 60：上次留在 /data 里的 120 放回去，手机给 120 也不升；手动选了 120 马上换，改回自动又降下来 */
+  @Test public void aMakersSystemStaysAt60OnAuto() throws Exception {
+    k.put("min", "120");
+    k.put("peak", "120");
+    g.boot("a", 0, RefreshRate.MAKER_AUTO, RefreshRate.table(P120), RefreshRate.LIVE, 60);
+    g.patched(true);
+    g.phone(P120, 120, true);
+    g.booted();
+    until(() -> set().equals("60/60"));
+    assertEquals("也不向手机多要", 60, g.hint());
+    skew += 60_000;
+    g.phone(P120, 120, true);
+    Thread.sleep(100);
+    assertEquals(60, g.hz());
+    assertEquals(1, runs);
+    g.setting(120);
+    until(() -> g.hz() == 120 && set().equals("120/120"));
+    assertEquals(120, g.hint());
+    g.setting(0);
+    skew += 60_000;
+    g.phone(P120, 120, true);
+    until(() -> g.hz() == 60 && set().equals("60/60"));
   }
 
   @Test public void waitsWhileBusyAndForgetsADeadSession() throws Exception {
@@ -299,7 +323,7 @@ public class GuestRefreshTest {
   }
 
   @Test public void unpatchedWaitsForAReboot() throws Exception {
-    g.boot("a", 0, RefreshRate.table(P120), RefreshRate.LIVE, 60);
+    g.boot("a", 0, RefreshRate.MAX, RefreshRate.table(P120), RefreshRate.LIVE, 60);
     g.patched(false);
     g.booted();
     g.phone(P120, 120, true);
@@ -311,7 +335,7 @@ public class GuestRefreshTest {
     assertTrue(RefreshRate.text(g.view(true)).contains("重启虚拟机后生效"));
     assertEquals(SelfCheck.WARN, g.test()[0]);
     // 下一次开机就是 90
-    g.boot("a", 90, RefreshRate.table(P120), RefreshRate.REBOOT, 90);
+    g.boot("a", 90, RefreshRate.MAX, RefreshRate.table(P120), RefreshRate.REBOOT, 90);
     g.booted();
     until(() -> vsync.contains("90"));
     assertEquals(90, g.hint());
@@ -346,7 +370,7 @@ public class GuestRefreshTest {
     assertEquals("120", vsync.get(vsync.size() - 1));
     dieAfter = 0;
     assertFalse(((String) r[1]).isEmpty());
-    g.boot("a", 0, new int[] {60}, RefreshRate.LIVE, 60);
+    g.boot("a", 0, RefreshRate.MAX, new int[] {60}, RefreshRate.LIVE, 60);
     assertEquals(SelfCheck.SKIP, g.test()[0]);
   }
 }

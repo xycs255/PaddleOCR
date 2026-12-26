@@ -190,7 +190,7 @@ private fun More(c: VmConfig, close: () -> Unit) {
   val smooth = remember { store.prefs().getBoolean("smoothBtn", false) }
   Column {
     CompositionLocalProvider(LocalRowInset provides 0.dp) {
-      ListRow("刷新率", value = if (c.refresh == 0) "自动" else RefreshRate.name(c.refresh), icon = Ic.RefreshRate, chevron = true, onClick = { close(); chooseRefresh(c) {} })
+      ListRow("刷新率", value = if (c.refresh == 0) "自动" else "${c.refresh} Hz", icon = Ic.RefreshRate, chevron = true, onClick = { close(); chooseRefresh(c) {} })
       ListRow("快照", value = "先关机", icon = Ic.History, chevron = true, enabled = false, onClick = {})
       ListRow("自检", value = "功能挨个试一遍", icon = Ic.Pulse, chevron = true, divider = smooth, onClick = { close(); AppState.go(Route.SelfCheck(c.id)) })
       if (smooth) SmoothRow(close)

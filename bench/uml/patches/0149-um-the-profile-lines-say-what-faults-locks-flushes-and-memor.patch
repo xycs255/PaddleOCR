@@ -1,0 +1,840 @@
+Subject: [PATCH] um: the profile lines say what faults, locks, flushes and memory cost
+
+The "cohost: profile" lines of a log from a phone say where the time goes. Four more lines
+in each report say why, so that the next look at a slow launcher does not begin with a
+guess. Each number is what came since the last report:
+
+  faults   each kind of page fault with its number, host mmap()s and pages (until now only in
+           /proc/cohost, which no log has), all host mmap()s, refaults taken the short way,
+           pages mapped around a fault
+  locks    um_cohost_map_fault(), how long it had the page table lock, in all and at most; the
+           same for syncs of init_mm; shootdowns of kernel pages; the waits for a user mm's
+           page table lock by length: below 0.1, 1, 10 ms, and more, number and time; syncs
+           that made a pause
+  flushes  pages made old, spurious faults, flushes from another process: how many, and how
+           many of them were sent or not; and at the host's limit of mappings: the rounds that
+           made room, those that lost all pages, and the four processes that were hit most
+  mem      free memory with the zones' watermarks, page cache, anonymous, shared, locked memory,
+           slab, page tables; reclaim, stalls, refaults, swap; free blocks of 64 KB and more
+
+They come from the watchdog's host thread, which is no task: it takes no lock (so the VM
+events are not read with all_vm_events()) and writes to nothing but this file's arrays.
+What a hot path has more of is two reads of the counter and a few per-CPU additions for a fault
+that um_cohost_map_fault() handles, the same for a sync of init_mm that has work, and two more
+additions for a wait that has happened. cohost_profile=0 leaves the lines out as it does the
+others, and the table of processes stays empty. A line has at most 559 characters.
+
+And once a guest process gets its first -ENOMEM for a host mapping, its mappings are counted by
+what they are for, "cohost: maps:": the Java heap, the native heap, other anonymous memory,
+files, device memory, the kernel's. That is /proc/self/maps, some megabytes at the limit of
+65530, so three processes at most since the boot. It is done where no lock is held and
+interrupts are on, on the way back to the guest; the mmap lock is only tried, for 128 mappings
+at a time. Not with cohost_profile=0.
+
+The message about unmapping all of a process has the process's name now.
+
+diff --git a/arch/um/include/asm/cohost.h b/arch/um/include/asm/cohost.h
+index 224c5634e..0a0a84f86 100644
+--- a/arch/um/include/asm/cohost.h
++++ b/arch/um/include/asm/cohost.h
+@@ -87,6 +87,12 @@ enum um_prof_counter {
+ 	 * naps in the wait for any spinlock, and their time
+ 	 */
+ 	UM_PTL_SKIPS, UM_NAPS, UM_NAP_TICKS,
++	/* the same waits by length: less than 0.1, 1, 10 ms, and more; then their time */
++	UM_PTL_WAIT0, UM_PTL_TICKS0 = UM_PTL_WAIT0 + 4, UM_PTL_TICKS_LAST = UM_PTL_TICKS0 + 3,
++	/* um_cohost_map_fault(): how often, and how long, it had that lock */
++	UM_MAPF, UM_MAPF_TICKS,
++	/* syncs of init_mm with something to do, with its lock held */
++	UM_KSYNCS, UM_KSYNC_TICKS,
+ 	/*
+ 	 * syncs of a user mm with a range to sync, and without; from then to
+ 	 * the end, the page table lock held and interrupts off; PTEs in the
+@@ -121,7 +127,7 @@ enum um_prof_counter {
+ 	UM_PROF_CNTS
+ };
+ /* the longest since the last report */
+-enum { UM_PTL_MAX, UM_SYNC_MAX, UM_PROF_MAXES };
++enum { UM_PTL_MAX, UM_SYNC_MAX, UM_MAPF_MAX, UM_KSYNC_MAX, UM_PROF_MAXES };
+ struct um_prof_cnt {
+ 	atomic_long_t cnt[UM_PROF_CNTS];
+ };
+@@ -155,6 +161,10 @@ struct seq_file;
+ /* the counters as /proc/cohost shows them, each line led by prefix */
+ extern void cohost_stat_show(struct seq_file *m, const char *prefix);
+ extern void cohost_stat_reset_max(void);
++/* kernel/cohost_prof.c: current's process had to give back tables page tables' worth, or all */
++extern void cohost_prof_room(int tables, bool all);
++/* kernel/maps_count.c: the host refused a mapping of mm, current's own; no lock is held */
++extern void um_count_maps(struct mm_struct *mm);
+ /* kernel/cohost_prof.c, for /proc/cohost */
+ extern void cohost_prof_show(struct seq_file *m);
+ 
+diff --git a/arch/um/include/asm/mmu.h b/arch/um/include/asm/mmu.h
+index 5abca17cf..0d9d33c9a 100644
+--- a/arch/um/include/asm/mmu.h
++++ b/arch/um/include/asm/mmu.h
+@@ -67,6 +67,7 @@ typedef struct mm_context {
+ 	 */
+ 	unsigned long prefault_next;
+ 	unsigned int prefault_level;
++	int maps_counted;	/* um_count_maps() */
+ } mm_context_t;
+ 
+ #define INIT_MM_CONTEXT(mm)						\
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+index 4dd40c53c..fa81cac1f 100644
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -60,6 +60,7 @@ struct um_lazy_stats {
+ 	atomic_long_t fails, fallbacks, unmap_saved;
+ };
+ extern struct um_lazy_stats um_lazy;
++extern atomic_long_t um_tlb_mmaps, um_tlb_mm_drops;
+ /*
+  * "sync_break", "sync_room", "kern_sync" there, um_fault_stat_show(): what a
+  * sync did besides its work. The switches are in kernel/tlb.c.
+diff --git a/arch/um/include/asm/um_fault.h b/arch/um/include/asm/um_fault.h
+index 35046fd42..f2f66786c 100644
+--- a/arch/um/include/asm/um_fault.h
++++ b/arch/um/include/asm/um_fault.h
+@@ -47,6 +47,9 @@ struct um_fault_task {
+ extern void um_fault_note_kind(struct mm_struct *mm, struct vm_area_struct *vma,
+ 			       unsigned long address, int is_write);
+ extern void um_fault_account(unsigned long long t0, unsigned long mmaps, unsigned long pages);
++extern const char *um_fault_kind_name(enum um_fault_kind k);
++/* faults, host mmap()s and pages of each kind so far; no lock, no current */
++extern void um_fault_counts(long v[UM_FLT_KINDS][3]);
+ extern void um_fault_stat_show(struct seq_file *m, const char *prefix);
+ 
+ /* um_anon_contig=, um_anon_around=: kernel/fault_block.c */
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index bd5831ae2..49c1f0b17 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -183,6 +183,11 @@ extern void os_populate_prepare(void);
+ extern void os_populate(unsigned long addr, unsigned long len);
+ extern void os_populate_stats(struct os_populate_stats *o);
+ extern int os_collapse(unsigned long addr, unsigned long len);
++/*
++ * All mappings of this host process, from /proc, a few at a time: fn() gets their
++ * addresses, [at[0], at[1]) and so on. One caller at a time. 0 or -errno.
++ */
++extern int os_each_mapping(void (*fn)(void *arg, const unsigned long (*at)[2], int n), void *arg);
+ extern int os_mapping_of(unsigned long addr, unsigned long *from, unsigned long *to);
+ extern int os_falloc_punch(int fd, unsigned long long offset, int count);
+ extern int os_falloc_zeroes(int fd, unsigned long long offset, int count);
+diff --git a/arch/um/kernel/Makefile b/arch/um/kernel/Makefile
+index 4aac64f70..0ba9eec01 100644
+--- a/arch/um/kernel/Makefile
++++ b/arch/um/kernel/Makefile
+@@ -19,7 +19,8 @@ obj-y = config.o exec.o exitcode.o irq.o ksyms.o mem.o \
+ 	signal.o sysrq.o time.o tlb.o trap.o \
+ 	um_arch.o umid.o kmsg_dump.o skas/
+ obj-y += cohost.o cohost_prof.o cohost_svc.o cohost_test.o load_file.o umlstat.o
+-obj-y += hostdev.o crash.o fault_stat.o host_huge.o fault_block.o cpu_policy.o lock_nap.o
++obj-y += hostdev.o crash.o fault_stat.o host_huge.o fault_block.o cpu_policy.o lock_nap.o \
++	maps_count.o
+ 
+ obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
+ obj-$(CONFIG_GPROF)	+= gprof_syms.o
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 9c0080405..0b0dbe624 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -225,8 +225,7 @@ struct cohost_ns {
+ };
+ static struct cohost_ns cohost_t_setup, cohost_t_sync;
+ static atomic_t cohost_t_n;
+-extern atomic_long_t um_tlb_mmaps, um_tlb_old_mmaps, um_tlb_batched, um_tlb_batched_saved;
+-extern atomic_long_t um_tlb_mm_drops;
++extern atomic_long_t um_tlb_old_mmaps, um_tlb_batched, um_tlb_batched_saved;
+ 
+ static void cohost_ns_add(struct cohost_ns *c, u64 v)
+ {
+@@ -836,6 +835,7 @@ int cohost_exec_kfault(unsigned long addr, unsigned long ip)
+ 		 * since the code that faulted may hold any lock, the console's too.
+ 		 */
+ 		atomic_long_inc(&um_sync_stats.kfault_drops);
++		cohost_prof_room(0, true);
+ 		if (__ratelimit(&rs))
+ 			printk_deferred(KERN_WARNING "cohost: host pid %d (%s) could not map a page of the kernel's (vm.max_map_count?): all of the guest's unmapped, to be mapped again as they are touched (%ld times by now)\n",
+ 					os_cohost_host_pid(), current->comm,
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+index 71664f6db..aa1840a8b 100644
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -10,7 +10,9 @@
+  *    two host threads), the process, the kernel function or the guest page;
+  *  - by the clock: how long the CPUs slept, and were on their way;
+  *  - counters (struct um_prof_cnt) of what may hide in a host call or in a
+- *    wait: the page table lock, syncs, flushes, uaccess.
++ *    wait: the page table lock, syncs, flushes, uaccess;
++ *  - what the page faults were for, how long locks were held, flushes that were
++ *    not sent, whose pages had to go, and the memory: prof_put_more().
+  *
+  * On whenever there are borrowers; cohost_profile=0, or no borrowers, leaves
+  * the counters: the "waits" line.
+@@ -66,11 +68,14 @@
+ #include <linux/sort.h>
+ #include <linux/spinlock.h>
+ #include <linux/vmalloc.h>
++#include <linux/vmstat.h>
+ #include <linux/workqueue.h>
+ #include <asm/cohost.h>
+ #include <asm/lock_nap.h>
+ #include <asm/pgtable.h>
+ #include <asm/sections.h>
++#include <asm/tlbflush.h>
++#include <asm/um_fault.h>
+ #include <cohost_prof.h>
+ #include <os.h>
+ 
+@@ -595,6 +600,40 @@ static int __init cohost_prof_init(void)
+ }
+ late_initcall_sync(cohost_prof_init);
+ 
++/*
++ * Whose guest pages had to go because the host was at its limit of mappings:
++ * cohost_make_room() and what comes after it. Few processes ever do. From any
++ * context, with any lock held and interrupts off: no lock, only the image and
++ * the current task.
++ */
++#define PROF_ROOMS	32
++static struct prof_room {
++	int tgid;			/* 0: free */
++	atomic_t rooms, tables, all;
++	char comm[TASK_COMM_LEN];
++} prof_room[2][PROF_ROOMS];		/* as prof_buf */
++
++void cohost_prof_room(int tables, bool all)
++{
++	struct prof_room *r = prof_room[READ_ONCE(prof_live)];
++	int i, old, tgid = current->tgid;
++
++	if (!READ_ONCE(cohost_prof_on) || !tgid)
++		return;
++	for (i = 0; i < PROF_ROOMS; i++, r++) {
++		old = cmpxchg(&r->tgid, 0, tgid);
++		if (old && old != tgid)
++			continue;
++		if (all)
++			atomic_inc(&r->all);
++		else
++			atomic_inc(&r->rooms);
++		atomic_add(tables, &r->tables);
++		memcpy(r->comm, current->group_leader->comm, sizeof(r->comm));
++		return;
++	}
++}
++
+ /*
+  * ---- the report ----
+  *
+@@ -602,8 +641,8 @@ late_initcall_sync(cohost_prof_init);
+  * cohost_wd_counters()): it reads and formats, and calls nothing that takes
+  * a lock or looks at current. Or for a reader of /proc/cohost.
+  */
+-#define PROF_LINES	8
+-#define PROF_COLS	400	/* with the 0 at the end */
++#define PROF_LINES	13
++#define PROF_COLS	560	/* with the 0 at the end; the app's digest keeps 600 of a line */
+ #define PROF_HEAD	"cohost: profile "
+ 
+ struct prof_text {
+@@ -981,8 +1020,80 @@ static void prof_put_pages(struct prof_text *t, struct prof_scratch *s, const st
+ 	}
+ }
+ 
+-/* the counters, summed over the CPUs, as in the last report */
+-static long prof_cnt_last[UM_PROF_CNTS];
++/*
++ * All that only grows, in one array: enum um_prof_counter, summed over the CPUs,
++ * and then what others count.
++ */
++enum {
++	PROF_FLT = UM_PROF_CNTS,	/* of each kind: faults, host mmap()s, pages */
++	PROF_FLT_END = PROF_FLT + 3 * UM_FLT_KINDS - 1,
++	PROF_MMAPS, PROF_LAZY, PROF_AROUND_MMAPS, PROF_AROUND_PAGES,
++	PROF_SHOOTDOWNS, PROF_PAUSES, PROF_CAPPED,
++	PROF_YOUNG, PROF_YOUNG_SENT, PROF_SPURIOUS, PROF_SPURIOUS_SENT,
++	PROF_FOREIGN, PROF_FOREIGN_IDLE,
++	PROF_ROUNDS, PROF_TABLES, PROF_MM_DROPS,
++	PROF_KERN_RETRIES, PROF_KERN_DROPS, PROF_KERN_FAILS, PROF_KFAULT_DROPS,
++	/* mm/: pages, but for the stalls and the major faults */
++	PROF_SCAN_KSWAPD, PROF_STEAL_KSWAPD, PROF_SCAN_DIRECT, PROF_STEAL_DIRECT,
++	PROF_REFAULT_FILE, PROF_STALLS, PROF_MAJFAULT, PROF_SWPIN, PROF_SWPOUT,
++	PROF_CNTS
++};
++
++/* as in the last report */
++static long prof_cnt_last[PROF_CNTS];
++
++/* all_vm_events() waits for a lock; a CPU that is offline has given its counts to another */
++static long prof_vm_event(int item)
++{
++	long n = 0;
++#ifdef CONFIG_VM_EVENT_COUNTERS
++	int cpu;
++
++	for_each_possible_cpu(cpu)
++		n += READ_ONCE(per_cpu(vm_event_states, cpu).event[item]);
++#endif
++	return n;
++}
++
++static void prof_cnt_read_more(long *v)
++{
++	const struct um_sync_stats *s = &um_sync_stats;
++	const struct um_flush_stats *f = &um_flush_stats;
++	int i;
++
++	um_fault_counts((long (*)[3]) &v[PROF_FLT]);
++	v[PROF_MMAPS] = atomic_long_read(&um_tlb_mmaps);
++	v[PROF_LAZY] = atomic_long_read(&um_lazy.fast);
++	v[PROF_AROUND_MMAPS] = atomic_long_read(&um_lazy.around_mmaps);
++	v[PROF_AROUND_PAGES] = atomic_long_read(&um_lazy.around_pages);
++	v[PROF_SHOOTDOWNS] = READ_ONCE(um_kvm_shootdowns);
++	v[PROF_PAUSES] = atomic_long_read(&s->pauses);
++	v[PROF_CAPPED] = atomic_long_read(&s->capped);
++	v[PROF_YOUNG] = atomic_long_read(&f->young);
++	v[PROF_YOUNG_SENT] = atomic_long_read(&f->young_sent);
++	v[PROF_SPURIOUS] = atomic_long_read(&f->spurious);
++	v[PROF_SPURIOUS_SENT] = atomic_long_read(&f->spurious_sent);
++	v[PROF_FOREIGN] = atomic_long_read(&f->unmap);
++	v[PROF_FOREIGN_IDLE] = atomic_long_read(&f->unmap_idle);
++	v[PROF_ROUNDS] = atomic_long_read(&s->rooms);
++	v[PROF_TABLES] = atomic_long_read(&s->room_tables);
++	v[PROF_MM_DROPS] = atomic_long_read(&um_tlb_mm_drops);
++	v[PROF_KERN_RETRIES] = atomic_long_read(&s->kern_retries);
++	v[PROF_KERN_DROPS] = atomic_long_read(&s->kern_drops);
++	v[PROF_KERN_FAILS] = atomic_long_read(&s->kern_fails);
++	v[PROF_KFAULT_DROPS] = atomic_long_read(&s->kfault_drops);
++	v[PROF_SCAN_KSWAPD] = global_node_page_state(PGSCAN_KSWAPD);
++	v[PROF_STEAL_KSWAPD] = global_node_page_state(PGSTEAL_KSWAPD);
++	v[PROF_SCAN_DIRECT] = global_node_page_state(PGSCAN_DIRECT);
++	v[PROF_STEAL_DIRECT] = global_node_page_state(PGSTEAL_DIRECT);
++	v[PROF_REFAULT_FILE] = global_node_page_state(WORKINGSET_REFAULT_FILE);
++	v[PROF_STALLS] = 0;
++	for (i = 0; i < MAX_NR_ZONES; i++)
++		v[PROF_STALLS] += prof_vm_event(ALLOCSTALL_NORMAL - ZONE_NORMAL + i);
++	v[PROF_MAJFAULT] = prof_vm_event(PGMAJFAULT);
++	v[PROF_SWPIN] = prof_vm_event(PSWPIN);
++	v[PROF_SWPOUT] = prof_vm_event(PSWPOUT);
++}
+ 
+ static void prof_cnt_read(long *v)
+ {
+@@ -993,6 +1104,7 @@ static void prof_cnt_read(long *v)
+ 		for_each_possible_cpu(cpu)
+ 			v[i] += atomic_long_read(&per_cpu_ptr(&um_prof_cnt, cpu)->cnt[i]);
+ 	}
++	prof_cnt_read_more(v);
+ }
+ 
+ static unsigned long prof_ms(unsigned long long ticks)
+@@ -1005,7 +1117,7 @@ static void prof_put_cnt(struct prof_text *t, long *v, const char *what, bool si
+ {
+ 	int i;
+ 
+-	for (i = 0; since && i < UM_PROF_CNTS; i++)
++	for (i = 0; since && i < PROF_CNTS; i++)
+ 		v[i] -= READ_ONCE(prof_cnt_last[i]);
+ 	prof_section(t, what, 2);	/* the second only for very long numbers */
+ 	prof_item(t, " ptl contended %ld rounds %ld wait_ms %lu max_us %llu", v[UM_PTL_WAITS],
+@@ -1027,6 +1139,124 @@ static void prof_put_cnt(struct prof_text *t, long *v, const char *what, bool si
+ 		  v[UM_IDLE_KEPT], v[UM_IDLE_IPI], v[UM_IDLE_IO], v[UM_IDLE_NONE]);
+ }
+ 
++static unsigned long prof_max_us(int i)
++{
++	return os_prof_ns(atomic_long_read(&um_prof_max[i])) / NSEC_PER_USEC;
++}
++
++static int prof_room_cmp(const void *a, const void *b)
++{
++	const struct prof_room *x = a, *y = b;
++	int d = atomic_read(&y->all) - atomic_read(&x->all);
++
++	return d ?: atomic_read(&y->tables) - atomic_read(&x->tables);
++}
++
++/* who had to give up pages: a few, those that lost all of them first */
++static void prof_put_rooms(struct prof_text *t, int buf)
++{
++	struct prof_room r[PROF_ROOMS];
++	char comm[TASK_COMM_LEN];
++	int i, n = 0;
++
++	for (i = 0; i < PROF_ROOMS; i++)
++		if (READ_ONCE(prof_room[buf][i].tgid))
++			r[n++] = prof_room[buf][i];
++	sort(r, n, sizeof(*r), prof_room_cmp, NULL);
++	for (i = 0; i < min(n, 4); i++) {
++		prof_clean(comm, r[i].comm, sizeof(comm));
++		if (!prof_item(t, "%s %s/%d rounds %d tables %d all %d", i ? "," : "; by", comm,
++			       r[i].tgid, atomic_read(&r[i].rooms), atomic_read(&r[i].tables),
++			       atomic_read(&r[i].all)))
++			break;
++	}
++}
++
++static unsigned long prof_mb(unsigned long pages)
++{
++	return pages >> (20 - PAGE_SHIFT);
++}
++
++/* read without the zone's lock: each number was right at some time */
++static void prof_put_mem(struct prof_text *t, const long *v)
++{
++	unsigned long wmark[3] = { }, blocks[NR_PAGE_ORDERS] = { };
++	struct zone *zone;
++	int i;
++
++	for_each_populated_zone(zone) {
++		wmark[0] += min_wmark_pages(zone);
++		wmark[1] += low_wmark_pages(zone);
++		wmark[2] += high_wmark_pages(zone);
++		for (i = 4; i < NR_PAGE_ORDERS; i++)
++			blocks[i] += READ_ONCE(zone->free_area[i].nr_free);
++	}
++	prof_section(t, "mem", 1);
++	prof_item(t, " mb free %lu min %lu low %lu high %lu", prof_mb(global_zone_page_state(NR_FREE_PAGES)),
++		  prof_mb(wmark[0]), prof_mb(wmark[1]), prof_mb(wmark[2]));
++	prof_item(t, " file %lu mapped %lu anon %lu shmem %lu locked %lu slab %lu tables %lu",
++		  prof_mb(global_node_page_state(NR_FILE_PAGES)),
++		  prof_mb(global_node_page_state(NR_FILE_MAPPED)),
++		  prof_mb(global_node_page_state(NR_ANON_MAPPED)),
++		  prof_mb(global_node_page_state(NR_SHMEM)),
++		  prof_mb(global_zone_page_state(NR_MLOCK)),
++		  prof_mb(global_node_page_state_pages(NR_SLAB_RECLAIMABLE_B) +
++			  global_node_page_state_pages(NR_SLAB_UNRECLAIMABLE_B)),
++		  prof_mb(global_node_page_state(NR_PAGETABLE)));
++	prof_item(t, "; pages kswapd scan %ld steal %ld direct scan %ld steal %ld stalls %ld",
++		  v[PROF_SCAN_KSWAPD], v[PROF_STEAL_KSWAPD], v[PROF_SCAN_DIRECT],
++		  v[PROF_STEAL_DIRECT], v[PROF_STALLS]);
++	prof_item(t, "; file refault %ld major %ld swap in %ld out %ld", v[PROF_REFAULT_FILE],
++		  v[PROF_MAJFAULT], v[PROF_SWPIN], v[PROF_SWPOUT]);
++	prof_item(t, "; free blocks");
++	for (i = 4; i < NR_PAGE_ORDERS; i++)
++		if (!prof_item(t, " %d:%lu", i, blocks[i]))
++			break;
++}
++
++/*
++ * Four lines that say why, where "waits" only says how long. v: the counters since
++ * the last report.
++ */
++static void prof_put_more(struct prof_text *t, const long *v, int buf)
++{
++	int i;
++
++	/* kind faults/host mmap()s/pages, without those that had none: fault_stat.c */
++	prof_section(t, "faults", 1);
++	for (i = 0; i < UM_FLT_KINDS; i++) {
++		const long *f = &v[PROF_FLT + 3 * i];
++
++		if (f[0] && !prof_item(t, " %s %ld/%ld/%ld", um_fault_kind_name(i), f[0], f[1], f[2]))
++			break;
++	}
++	prof_item(t, "; host mmaps %ld; lazy %ld; around pages %ld mmaps %ld", v[PROF_MMAPS],
++		  v[PROF_LAZY], v[PROF_AROUND_PAGES], v[PROF_AROUND_MMAPS]);
++
++	prof_section(t, "locks", 1);
++	prof_item(t, " map_fault %ld held_ms %lu max_us %lu", v[UM_MAPF], prof_ms(v[UM_MAPF_TICKS]),
++		  prof_max_us(UM_MAPF_MAX));
++	prof_item(t, "; init_mm %ld held_ms %lu max_us %lu; kvm shootdowns %ld", v[UM_KSYNCS],
++		  prof_ms(v[UM_KSYNC_TICKS]), prof_max_us(UM_KSYNC_MAX), v[PROF_SHOOTDOWNS]);
++	/* waits/ms: UM_PTL_WAITS and its time, by how long each was */
++	for (i = 0; i < 4; i++)
++		prof_item(t, "%s %ld/%lu", i == 0 ? "; ptl waits <0.1ms" : i == 1 ? " <1ms" :
++			  i == 2 ? " <10ms" : " more", v[UM_PTL_WAIT0 + i],
++			  prof_ms(v[UM_PTL_TICKS0 + i]));
++	prof_item(t, "; sync pauses %ld capped %ld", v[PROF_PAUSES], v[PROF_CAPPED]);
++
++	prof_section(t, "flushes", 1);
++	prof_item(t, " young %ld sent %ld; spurious %ld sent %ld; foreign %ld idle %ld",
++		  v[PROF_YOUNG], v[PROF_YOUNG_SENT], v[PROF_SPURIOUS], v[PROF_SPURIOUS_SENT],
++		  v[PROF_FOREIGN], v[PROF_FOREIGN_IDLE]);
++	prof_item(t, "; room rounds %ld tables %ld all %ld; kernel retries %ld all %ld given_up %ld kfault_all %ld",
++		  v[PROF_ROUNDS], v[PROF_TABLES], v[PROF_MM_DROPS], v[PROF_KERN_RETRIES],
++		  v[PROF_KERN_DROPS], v[PROF_KERN_FAILS], v[PROF_KFAULT_DROPS]);
++	prof_put_rooms(t, buf);
++
++	prof_put_mem(t, v);
++}
++
+ /*
+  * The interval in buffer buf, from since until now, with the counters as they
+  * are now (cnt; changed). host: also look at what the host says of the
+@@ -1092,6 +1322,7 @@ static void prof_format(struct prof_text *t, struct prof_scratch *s, int buf, lo
+ 	prof_put_fns(t, s, b, 2);
+ 	prof_put_pages(t, s, b, buf, nproc);
+ 	prof_put_cnt(t, cnt, "waits", true);
++	prof_put_more(t, cnt, buf);
+ }
+ 
+ static struct prof_scratch prof_wd_scratch;
+@@ -1099,13 +1330,14 @@ static struct prof_text prof_wd_text;		/* the last report */
+ 
+ int cohost_prof_report(unsigned long secs)
+ {
+-	static long now[UM_PROF_CNTS], cnt[UM_PROF_CNTS];
++	static long now[PROF_CNTS], cnt[PROF_CNTS];
+ 	unsigned long long since = prof_since;
+ 	int on = smp_load_acquire(&cohost_prof_on), old = prof_live, new = !old, i, cpu;
+ 
+ 	if (on) {
+ 		memset(prof_buf[new], 0, sizeof(prof_buf[new]));
+ 		memset(prof_name[new], 0, sizeof(prof_name[new]));
++		memset(prof_room[new], 0, sizeof(prof_room[new]));
+ 		/* the time first: an idle CPU cuts its sleep there, maybe still in the old buffer */
+ 		WRITE_ONCE(prof_since, os_prof_clock());
+ 		smp_store_release(&prof_live, new);
+@@ -1166,7 +1398,7 @@ void cohost_prof_show(struct seq_file *m)
+ {
+ 	struct {
+ 		struct prof_text t;
+-		long cnt[UM_PROF_CNTS];
++		long cnt[PROF_CNTS];
+ 	} *w = kvzalloc(sizeof(*w), GFP_KERNEL);
+ 	int i;
+ 
+diff --git a/arch/um/kernel/fault_stat.c b/arch/um/kernel/fault_stat.c
+index 2d187a471..bef481d1e 100644
+--- a/arch/um/kernel/fault_stat.c
++++ b/arch/um/kernel/fault_stat.c
+@@ -79,6 +79,27 @@ void um_fault_account(unsigned long long t0, unsigned long mmaps, unsigned long
+ 		atomic_long_add(now - t->mid, &c->sync);
+ }
+ 
++const char *um_fault_kind_name(enum um_fault_kind k)
++{
++	return flt_name[k];
++}
++
++void um_fault_counts(long v[UM_FLT_KINDS][3])
++{
++	int k, cpu;
++
++	for (k = 0; k < UM_FLT_KINDS; k++) {
++		v[k][0] = v[k][1] = v[k][2] = 0;
++		for_each_possible_cpu(cpu) {
++			struct flt_cnt *c = &per_cpu(flt_cnt, cpu)[k];
++
++			v[k][0] += atomic_long_read(&c->n);
++			v[k][1] += atomic_long_read(&c->mmaps);
++			v[k][2] += atomic_long_read(&c->pages);
++		}
++	}
++}
++
+ void um_fault_stat_show(struct seq_file *m, const char *prefix)
+ {
+ 	struct os_fork_steps f;
+diff --git a/arch/um/kernel/maps_count.c b/arch/um/kernel/maps_count.c
+new file mode 100644
+index 000000000..8f94cccbd
+--- /dev/null
++++ b/arch/um/kernel/maps_count.c
+@@ -0,0 +1,116 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Co-hosted mode: what a guest process has all its host mappings for.
++ *
++ * The host allows a process vm.max_map_count of them, 65530 as a rule, and a
++ * guest page that is not next to its neighbour in physmem is one of its own. An
++ * app that needs more lives with cohost_make_room(), and pays with faults. Which
++ * memory it is that is in so many pieces decides what helps against it. So the
++ * first time that the host refuses a guest process a mapping, count them by what
++ * is there in the guest, for the log -- three processes at most, since the last
++ * boot, it is some megabytes of text from /proc.
++ *
++ * Called on the way back to the guest: no lock is held, interrupts are on, and
++ * current's host process is the one to look at. The mmap lock is only tried, for
++ * some mappings at a time. Whatever changes meanwhile is counted wrong, no more.
++ */
++#include <linux/bitops.h>
++#include <linux/mm.h>
++#include <linux/mm_inline.h>
++#include <linux/sched.h>
++#include <linux/string.h>
++
++#include <asm/cohost.h>
++#include <asm/hostdev.h>
++#include <asm/mmu_context.h>
++#include <cohost_prof.h>
++#include <os.h>
++
++#define MAPS_PROCS	3
++
++enum { MAPS_JAVA, MAPS_NATIVE, MAPS_ANON, MAPS_FILE, MAPS_DEV, MAPS_NONE, MAPS_KERN, MAPS_KINDS };
++
++/* in the image: every host process has that, and only one counts at a time */
++static struct maps_count {
++	struct mm_struct *mm;
++	unsigned long n[MAPS_KINDS], pages[MAPS_KINDS];
++} maps_count;
++static unsigned long maps_busy;
++static atomic_t maps_left = ATOMIC_INIT(MAPS_PROCS);
++
++static int maps_kind(struct vm_area_struct *vma)
++{
++	struct anon_vma_name *an;
++
++	if (!vma)
++		return MAPS_NONE;	/* unmapped in the guest since then, mostly */
++	if (um_in_devwin(vma->vm_start, vma->vm_end))
++		return MAPS_DEV;
++	if (vma->vm_file)
++		return MAPS_FILE;	/* and shared memory */
++	if (vma_is_initial_heap(vma))
++		return MAPS_NATIVE;
++	an = anon_vma_name(vma);
++	if (!an)
++		return MAPS_ANON;
++	if (strstarts(an->name, "dalvik-"))
++		return MAPS_JAVA;
++	if (strstarts(an->name, "scudo:") || strstarts(an->name, "libc_malloc"))
++		return MAPS_NATIVE;
++	return MAPS_ANON;
++}
++
++static void maps_add(void *arg, const unsigned long (*at)[2], int n)
++{
++	struct maps_count *c = arg;
++	bool got = mmap_read_trylock(c->mm);
++	int i, k;
++
++	for (i = 0; i < n; i++) {
++		if (at[i][0] >= TASK_SIZE)
++			k = MAPS_KERN;
++		else
++			k = got ? maps_kind(vma_lookup(c->mm, at[i][0])) : MAPS_NONE;
++		c->n[k]++;
++		c->pages[k] += (at[i][1] - at[i][0]) >> PAGE_SHIFT;
++	}
++	if (got)
++		mmap_read_unlock(c->mm);
++	cond_resched();
++}
++
++void um_count_maps(struct mm_struct *mm)
++{
++	struct maps_count *c = &maps_count;
++	unsigned long long t;
++	unsigned long all = 0;
++	int i, err;
++
++	if (!READ_ONCE(cohost_prof_on) || READ_ONCE(mm->context.maps_counted) ||
++	    atomic_read(&maps_left) <= 0 || test_and_set_bit_lock(0, &maps_busy))
++		return;
++	/* whoever has the lock for long would make it all "none": then the next time */
++	if (READ_ONCE(mm->context.maps_counted) || !mmap_read_trylock(mm))
++		goto out;
++	mmap_read_unlock(mm);
++	WRITE_ONCE(mm->context.maps_counted, 1);
++	if (atomic_dec_return(&maps_left) < 0)
++		goto out;
++
++	memset(c, 0, sizeof(*c));
++	c->mm = mm;
++	t = os_prof_clock();
++	err = os_each_mapping(maps_add, c);
++	t = os_prof_clock() - t;
++	for (i = 0; i < MAPS_KINDS; i++)
++		all += c->n[i];
++	/* n/pages */
++	pr_info("cohost: maps: host pid %d (%s) has %lu, and the host refused one more: java %lu/%lu native %lu/%lu anon %lu/%lu file %lu/%lu device %lu/%lu none %lu/%lu kernel %lu/%lu; ms %llu err %d\n",
++		os_cohost_host_pid(), current->group_leader->comm, all,
++		c->n[MAPS_JAVA], c->pages[MAPS_JAVA], c->n[MAPS_NATIVE], c->pages[MAPS_NATIVE],
++		c->n[MAPS_ANON], c->pages[MAPS_ANON], c->n[MAPS_FILE], c->pages[MAPS_FILE],
++		c->n[MAPS_DEV], c->pages[MAPS_DEV], c->n[MAPS_NONE], c->pages[MAPS_NONE],
++		c->n[MAPS_KERN], c->pages[MAPS_KERN], os_prof_ns(t) / NSEC_PER_MSEC, err);
++out:
++	clear_bit_unlock(0, &maps_busy);
++}
+diff --git a/arch/um/kernel/skas/mmu.c b/arch/um/kernel/skas/mmu.c
+index ffd958ea4..2d2903a50 100644
+--- a/arch/um/kernel/skas/mmu.c
++++ b/arch/um/kernel/skas/mmu.c
+@@ -57,6 +57,7 @@ int init_new_context(struct task_struct *task, struct mm_struct *mm)
+ 	 */
+ 	mm->context.prefault_next = 0;
+ 	mm->context.prefault_level = 0;
++	mm->context.maps_counted = 0;
+ 
+ 	/*
+ 	 * Co-hosted (android/docs/cohost.md, C1.8b): the mms of a co-hosted
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index aa055cba6..19036694f 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -897,8 +897,9 @@ static int cohost_drop_mm(struct mm_struct *mm, struct vm_ops *ops, int err)
+ 	ops->pause = 0;
+ 	ret = update_range(mm, 0, TASK_SIZE, ops);
+ 	atomic_long_inc(&um_tlb_mm_drops);
+-	pr_warn_ratelimited("cohost: host pid %d could not map a guest page: %d (vm.max_map_count?): all of them unmapped (%d), to be mapped again as they are touched\n",
+-			    os_cohost_host_pid(), err, ret);
++	cohost_prof_room(0, true);
++	pr_warn_ratelimited("cohost: host pid %d (%s) could not map a guest page: %d (vm.max_map_count?): all of them unmapped (%d), to be mapped again as they are touched\n",
++			    os_cohost_host_pid(), current->comm, err, ret);
+ 	return ret ? -ENOTRECOVERABLE : err;
+ }
+ 
+@@ -988,6 +989,7 @@ static int cohost_make_room(struct mm_struct *mm, int tables)
+ 	WRITE_ONCE(mm->context.drop_at, addr);
+ 	atomic_long_inc(&um_sync_stats.rooms);
+ 	atomic_long_add(done, &um_sync_stats.room_tables);
++	cohost_prof_room(done, false);
+ 	return done;
+ }
+ 
+@@ -1137,8 +1139,12 @@ static int __um_tlb_sync_locked(struct mm_struct *mm, struct sync_run *run)
+ 		else
+ 			ret = cohost_drop_mm(mm, &ops, ret);
+ 	}
+-	if (mm != &init_mm) {
+-		t = os_prof_clock() - t;
++	t = os_prof_clock() - t;
++	if (mm == &init_mm) {
++		um_prof_add(UM_KSYNCS, 1);
++		um_prof_add(UM_KSYNC_TICKS, t);
++		um_prof_note_max(UM_KSYNC_MAX, t);
++	} else {
+ 		um_prof_add(UM_SYNCS, 1);
+ 		um_prof_add(UM_SYNC_RANGE_CNT, s->nr);
+ 		um_prof_add(UM_SYNC_TICKS, t);
+@@ -1224,9 +1230,10 @@ static inline unsigned long user_ptl_lock_unless(struct mm_struct *mm, bool *don
+ {
+ 	bool look = READ_ONCE(mm->context.sync_fine);
+ 	struct um_lock_wait w = { };
+-	unsigned long long t;
++	unsigned long long t, ns;
+ 	unsigned long flags;
+ 	long rounds = 0;		/* tries that failed */
++	int i;
+ 
+ 	WARN_ON_ONCE(irqs_disabled());
+ 	if (!look || likely(!spin_is_locked(&mm->page_table_lock))) {
+@@ -1259,6 +1266,10 @@ static inline unsigned long user_ptl_lock_unless(struct mm_struct *mm, bool *don
+ 	um_prof_add(UM_PTL_ROUNDS, rounds);
+ 	um_prof_add(UM_PTL_TICKS, t);
+ 	um_prof_note_max(UM_PTL_MAX, t);
++	ns = os_prof_ns(t);
++	i = ns < 100 * NSEC_PER_USEC ? 0 : ns < NSEC_PER_MSEC ? 1 : ns < 10 * NSEC_PER_MSEC ? 2 : 3;
++	um_prof_add(UM_PTL_WAIT0 + i, 1);
++	um_prof_add(UM_PTL_TICKS0 + i, t);
+ 	return flags;
+ }
+ 
+@@ -1294,6 +1305,9 @@ static int __um_tlb_sync(struct mm_struct *mm, bool back)
+ 			for (i = 0; i < 64 && !spin_is_locked(&mm->page_table_lock); i++)
+ 				cpu_relax();
+ 		} else {
++			/* back: no lock of any kind is held here */
++			if (back && !run.rooms)
++				um_count_maps(mm);
+ 			run.rooms++;
+ 			if (!cohost_make_room(mm, ROOM_TABLES))
+ 				run.rooms = ROOM_ROUNDS;	/* nothing to be had: all of it */
+@@ -1335,6 +1349,7 @@ static int um_kern_sync(void)
+ 			continue;
+ 		run.rooms = KERN_ROUNDS + 1;		/* the last try */
+ 		atomic_long_inc(&um_sync_stats.kern_drops);
++		cohost_prof_room(0, true);
+ 		os_cohost_unmap_guest_mem();
+ 	}
+ 	atomic_long_inc(&um_sync_stats.kern_fails);
+@@ -1595,6 +1610,7 @@ bool um_cohost_map_fault(struct mm_struct *mm, unsigned long addr, int is_write)
+ 	int need = is_write ? UM_PROT_WRITE : UM_PROT_READ;
+ 	struct vm_area_struct *vma;
+ 	bool ok = false, dropped;
++	unsigned long long t;
+ 	struct around a;
+ 	pte_t val;
+ 
+@@ -1610,6 +1626,7 @@ bool um_cohost_map_fault(struct mm_struct *mm, unsigned long addr, int is_write)
+ 	lo = max(lo, vma->vm_start);
+ 
+ 	flags = user_ptl_lock(mm);
++	t = os_prof_clock();
+ 	/* set by the first sync, before the guest ran; a flush looks for it */
+ 	if (!mm->context.cohost || !mm->context.cohost_home ||
+ 	    mm->context.cohost_home != os_cohost_host_pid())
+@@ -1690,7 +1707,11 @@ bool um_cohost_map_fault(struct mm_struct *mm, unsigned long addr, int is_write)
+ 		atomic_long_add(mmaps, &um_lazy.around_mmaps);
+ 	}
+ unlock:
++	t = os_prof_clock() - t;
+ 	spin_unlock_irqrestore(&mm->page_table_lock, flags);
++	um_prof_add(UM_MAPF, 1);
++	um_prof_add(UM_MAPF_TICKS, t);
++	um_prof_note_max(UM_MAPF_MAX, t);
+ out:
+ 	mmap_read_unlock(mm);
+ 	return ok;
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index 6d0eb4803..a2f79bf86 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -5895,7 +5895,7 @@ static void wd_heartbeat(unsigned long t)
+ /* the tick profile's lines (without a profile: its counters), each with its newline in one write() as the rest */
+ static void wd_profile(unsigned long t)
+ {
+-	static char b[512];
++	static char b[640];	/* longer than any line: PROF_COLS */
+ 	int i, n = cohost_prof_report(t);
+ 
+ 	for (i = 0; i < n; i++)
+diff --git a/arch/um/os-Linux/mem.c b/arch/um/os-Linux/mem.c
+index 90e6c42f8..7190ec848 100644
+--- a/arch/um/os-Linux/mem.c
++++ b/arch/um/os-Linux/mem.c
+@@ -369,6 +369,46 @@ int os_mapping_of(unsigned long addr, unsigned long *from, unsigned long *to)
+ 	return err;
+ }
+ 
++int os_each_mapping(void (*fn)(void *arg, const unsigned long (*at)[2], int n), void *arg)
++{
++	/* in the image: some process's stack is no place for it, and /proc fills a page at a time */
++	static unsigned long at[128][2];
++	static char buf[4096];
++	int fd, i, k = 0, m = 0, err = 0;	/* k: as in os_mapping_of() */
++	long n;
++
++	fd = syscall(__NR_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
++	if (fd < 0)
++		return -errno;
++	at[0][0] = at[0][1] = 0;
++	for (;;) {
++		CATCH_EINTR(n = syscall(__NR_read, fd, buf, sizeof(buf)));
++		if (n < 0)
++			err = -errno;
++		if (n <= 0)
++			break;
++		for (i = 0; i < n; i++) {
++			char c = buf[i];
++
++			if (c == '\n') {
++				if (++m == sizeof(at) / sizeof(at[0])) {
++					fn(arg, at, m);
++					m = 0;
++				}
++				at[m][0] = at[m][1] = k = 0;
++			} else if (k < 2 && c != '-' && c != ' ') {
++				at[m][k] = at[m][k] << 4 | (c <= '9' ? c - '0' : c - 'a' + 10);
++			} else if (k < 2) {
++				k++;
++			}
++		}
++	}
++	if (m)
++		fn(arg, at, m);
++	syscall(__NR_close, fd);
++	return err;
++}
++
+ void __init check_tmpexec(void)
+ {
+ 	void *addr;

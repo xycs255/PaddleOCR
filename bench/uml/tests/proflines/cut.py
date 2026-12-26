@@ -1,0 +1,33 @@
+"""cut.py <kernel tree> <out dir> [mutation]: the code behind the "cohost: profile" lines that say why, as it is."""
+import re, sys
+K, O = sys.argv[1:3]; M = sys.argv[3] if len(sys.argv) > 3 else ''
+F = {n: open(K + '/arch/um/' + p).read() for n, p in dict(prof='kernel/cohost_prof.c', maps='kernel/maps_count.c',
+     mem='os-Linux/mem.c', h='include/asm/cohost.h', tl='include/asm/tlbflush.h', flt='include/asm/um_fault.h').items()}
+MUT = {
+ 'room_one_buf':   ('prof', 'struct prof_room *r = prof_room[READ_ONCE(prof_live)];', 'struct prof_room *r = prof_room[0];', 'rooms'),
+ 'room_two_slots': ('prof', 'old = cmpxchg(&r->tgid, 0, tgid);', 'old = r->tgid; sched_yield(); r->tgid = old ?: tgid;', 'rooms'),
+ 'room_off':       ('prof', '	if (!READ_ONCE(cohost_prof_on) || !tgid)\n', '	if (!tgid)\n', 'rooms'),
+ 'cols':           ('prof', '		if (n < PROF_COLS - t->len) {\n', '		if (1) {\n', 'lines'),
+ 'lines':          ('prof', 'PROF_LINES	13', 'PROF_LINES	12', 'lines'),
+ 'delta':          ('prof', 'i < PROF_CNTS; i++)\n		v[i] -=', 'i < UM_PROF_CNTS; i++)\n		v[i] -=', 'lines'),
+ 'maps_twice':     ('maps', '	WRITE_ONCE(mm->context.maps_counted, 1);\n', '', 'maps'),
+ 'maps_no_end':    ('maps', '	if (atomic_dec_return(&maps_left) < 0)\n', '	if (0)\n', 'maps'),
+ 'maps_lock_left': ('maps', '	if (got)\n		mmap_read_unlock(c->mm);\n', '', 'maps'),
+ 'maps_busy_left': ('maps', '	clear_bit_unlock(0, &maps_busy);\n', '	;\n', 'maps'),
+ 'maps_name':      ('maps', 'strstarts(an->name, "dalvik-")', 'strstarts(an->name, "dalvik")', 'maps'),
+ 'maps_batch':     ('mem', '	if (m)\n		fn(arg, at, m);\n', '', 'maps'),
+ 'maps_carry':     ('mem', '				at[m][0] = at[m][1] = k = 0;\n', '				k = 0;\n', 'maps'),
+}
+if M:
+    v, a, b, _ = MUT[M]; assert F[v].count(a) == 1, (M, F[v].count(a)); F[v] = F[v].replace(a, b)
+def cut(n, a, b): s = F[n]; i = s.index(a); return s[i:s.index(b, i + 1)]
+bare = lambda s: re.sub(r'^#include.*\n', '', s, flags=re.M)
+W = lambda f, *p: open(O + '/' + f, 'w').write('\n'.join(p))
+W('hdr.inc', cut('h', 'enum um_prof_counter {', 'struct um_prof_cnt {'), cut('tl', 'struct um_lazy_stats {', 'extern struct um_lazy_stats'),
+  cut('tl', 'struct um_sync_stats {', 'extern struct um_sync_stats'), cut('tl', 'struct um_flush_stats {', 'extern struct um_flush_stats'),
+  cut('flt', 'enum um_fault_kind {', '/* in thread_struct'))
+W('prof.inc', cut('prof', '#define PROF_ROOMS', '/*\n * ---- the report'), cut('prof', '#define PROF_LINES', '/* one of the samples'),
+  cut('prof', 'static void prof_begin(', 'static int prof_rank_key('), cut('prof', 'enum {\n	PROF_FLT', 'static void prof_cnt_read(long *v)'),
+  cut('prof', 'static unsigned long prof_ms(', '/*\n * The interval in buffer buf'))
+W('maps.inc', cut('mem', 'int os_each_mapping(', 'void __init check_tmpexec'), bare(F['maps']))
+if not M: W('muts', *('%s %s' % (m, MUT[m][3]) for m in MUT)); open(O + '/muts', 'a').write('\n')

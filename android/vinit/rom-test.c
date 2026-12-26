@@ -25,11 +25,13 @@
 #define ROM_PLAN R "/plan"
 #define ROM_DISK R "/disk"
 #define ROM_DIR R "/dir"
+#define ROM_NCPU t_ncpu()
 #define ROM_SYSRQ "/proc/version"   // 云上的内核没有 /proc/sysrq-trigger，拿一个一定有的代替
 
 static const char *which = "";
 static char outer[256 * 1024];   // 切换根目录之前的挂载表：临时的收掉没有，有没有挂到新根外面去
 
+static int t_ncpu(void);   // 几个核：命令行里的 test.ncpu
 static void readall(const char *path, char *b, size_t cap) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     size_t n = 0;
@@ -88,6 +90,11 @@ static int t_exec(const char *path, char *const argv[]);
 #define VINIT "vinit.c"
 #endif
 #include VINIT
+static int t_ncpu(void) {
+    char v[8] = "8";
+    cmdline_get("test.ncpu", v, sizeof v);
+    return atoi(v);
+}
 #undef main
 #undef mount
 #undef umount2
@@ -217,11 +224,16 @@ static int t_exec(const char *path, char *const argv[]) {
         check_company("");
         check_added();
         CHECK(same("/my_company/etc/ext/a.b/vm.xml", "<a><b name=\"x.y\"/> </a>") && same("/my_company/one", "1") && same("/mnt/vendor/my_company/etc/ext/two", "2"), "小文件");
+        CHECK(same("/my_company/etc/config/com.vm.apps.xml", "<app><disable pkg=\"com.a.b\" priority=\"1\"/></app>"), "停包名单");
         CHECK(!stat("/my_company/etc/ext", &st) && (st.st_mode & 07777) == 0755 && !stat("/my_company/one", &st) && (st.st_mode & 07777) == 0644, "%o", st.st_mode);
         CHECK(same("/system_ext/etc/vintf/blank.me", "") && strlen(cat("/system_ext/etc/vintf/manifest.xml")) > 50, "换成空的");
         CHECK(at(mounts, ROM_SYSRQ, m) == 1 && strstr(m, "- tmpfs "), "%s", m);
         CHECK(!stat(ROM_SYSRQ, &st) && S_ISREG(st.st_mode) && !st.st_size && !chmod(ROM_SYSRQ, 0220), "要是能改权限的空文件");
         CHECK(strstr(cat("/system/etc/init/hw/init.rc"), "on shutdown\n    umount " ROM_SYSRQ "\n\non property:oplus.opex.done=1\n    rm /cache/recovery/opex_update\n\non property:oplus.opex.finish=1\n    rm /cache/recovery/opex_update\n") && strstr(cat("/system/etc/init/hw/init.rc"), "on init\n"), "关机时要拿掉");
+#ifndef BASE
+        cpu_set_t cpus;
+        CHECK(!sched_getaffinity(0, sizeof cpus, &cpus) && rom_ncpu() == CPU_COUNT(&cpus), "%d", rom_ncpu());
+#endif
         CHECK(!at(mounts, "/vndksrc", m) && access("/vndksrc", F_OK), "盘不该在循环里挂");
         const char *x = cat("/system_ext/etc/vintf/manifest.xml");
         const char *v = strstr(x, "    <vendor-ndk>\n        <version>34</version>\n    </vendor-ndk>\n</manifest>\n");
@@ -230,6 +242,8 @@ static int t_exec(const char *path, char *const argv[]) {
         CHECK(same("/vendor/etc/passwd", "vendor_old::2900:2900::/:/bin/sh\nvendor_launcher::2988:2988::/:/bin/sh\n"), "用户");
         CHECK(!lstat("/dev/block/by-name/my_stock", &st) && !lstat("/dev/block/by-name/vndksrc", &st), "按名字的链接");
         CHECK(strstr(cat("/vendor/etc/fstab.ranchu"), "vinit"), "后面的没做");
+    } else if (!strncmp(which, "bg", 2)) {
+        printf("%s", strstr(cat("/system/etc/init/hw/init.rc"), "\non property:oplus.opex.finish=1\n"));   // 由 rom-test.sh 对
     } else if (!strcmp(which, "company")) {
         check_company("c=1\nro.soc.model=maker\n");
         CHECK(same("/my_company/keep", "K\n") && at(mounts, "/my_company", m) == 1 && strstr(m, "- ext4 "), "%s", m);

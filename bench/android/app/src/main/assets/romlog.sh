@@ -1,6 +1,7 @@
 # 厂商系统开机时的日志（App 的 RomLog）。放在共享目录里（挂在 /mnt/vendor/vmlog，原因见 RomLog），在虚拟机的控制台上以 root 后台跑，输出也写进共享目录，不经过控制台。
 #   sh romlog.sh log        不间断地收系统日志，直到有了 stop 文件
 #   sh romlog.sh diag 名字  看一眼现在卡在哪，写进 diag-名字.txt
+#   sh romlog.sh desk       到桌面以后：各组里有多少进程、减负的那几样有没有起作用，写进 diag-desk.txt。只读几个文件，不问系统服务
 # 每条命令都限时：系统服务没起来时 dumpsys、getprop 之外的都可能一直等。
 D=/mnt/vendor/vmlog/romlog
 [ -d $D ] || exit 1
@@ -16,9 +17,37 @@ if [ "$1" = log ]; then
   exit 0
 fi
 
-O=$D/diag-$2.txt
 T="timeout 15"
 S() { echo "== $1"; }
+# 后台到底占多少：各组的进程数、能用哪几个核、权重、一共用了多少 CPU（没有的写 -）
+G() {
+  S 进程分组
+  for g in top-app foreground foreground_window background system-background l-background h-background restricted; do
+    c=/dev/cpuset/$g
+    [ -d $c ] || continue
+    u=/dev/cpuctl/$g
+    echo "$g 进程 $(wc -l <$c/cgroup.procs) 核 $(cat $c/cpus) shares $(cat $u/cpu.shares 2>/dev/null || echo -) 用了 $(cat $u/cpuacct.usage 2>/dev/null || echo -) 纳秒"
+  done
+  S 减负
+  for p in persist.sys.oplus.anim_level persist.sys.assert.panic ro.kernel.watermark_scale_factor; do echo "$p=$(getprop $p)"; done
+  echo "watermark_scale_factor=$(cat /proc/sys/vm/watermark_scale_factor)"
+  # 我们的名单（RomSlot.APPS_OFF）停成了几个。厂商自己每次开机也停十几个，分开数；系统服务重启过会再打一遍，去掉重复的。
+  # 厂商的也是 0：多半是日志被冲掉了，不能说没停成
+  a=/mnt/vendor/my_company/etc/config/com.vm.apps.xml n=0 m=0 no=
+  off=$(echo $($T logcat -d -b system -v threadtime | grep -F OplusAppConfigManager | sed -n 's/.*: package \([^ ]*\) locate .* ignored\..*/\1/p' | sort -u))
+  [ -f $a ] || echo "没有 $a：减负关着，或者没放进去"
+  for p in $(grep -o 'pkg="[^"]*"' $a 2>/dev/null | cut -d'"' -f2); do
+    m=$((m + 1))
+    case " $off " in *" $p "*) n=$((n + 1)) ;; *) no="$no $p" ;; esac
+  done
+  echo "停掉的包：我们的 $n/$m，厂商自己的 $(($(echo $off | wc -w) - n))${no:+；没看到$no}"
+}
+if [ "$1" = desk ]; then
+  { S "桌面 $(cut -d' ' -f1 /proc/uptime) 秒"; G; S 完; } >$D/diag-desk.txt 2>&1
+  exit 0
+fi
+
+O=$D/diag-$2.txt
 # 卡在哪一句：系统服务和画面合成的每个线程各在做什么。一份几百 KB，另放一个文件。
 # 要最先做：下面的 dumpsys、settings 在系统服务卡死时个个要等到超时，等完看门狗已经把它重启了
 P=$(pidof system_server | cut -d' ' -f1)
@@ -70,6 +99,7 @@ P=$(pidof system_server | cut -d' ' -f1)
   S 空间和内存
   df /data /mnt 2>/dev/null
   head -5 /proc/meminfo
+  G
   S 在等什么
   $T logcat -d -b main,system -v threadtime | grep -F -e 'Waiting for service' -e 'Waited one second for' -e "since it wasn't declared" -e 'waitForService' | tail -20 | cut -c1-240
   S 应用和系统服务死过谁

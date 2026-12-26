@@ -82,11 +82,11 @@ head -c 65536 "$T/my_stock.img" > "$T/cut.img"; attach cut            # 认得�
 head -c 65536 /dev/zero > "$T/junk.img"; attach junk                  # 认不出是什么
 
 # ---- 跑 ----
-# run <程序> <哪一种> "<名字>=<镜像> …"：计划在 $T/plan（没有就是没有计划），日志在 $T/log，返回程序的退出码
+# run <程序> <哪一种> "<名字>=<镜像> …"：ARGS 是另加的启动参数，计划在 $T/plan（没有就是没有计划），日志在 $T/log，返回程序的退出码
 run() {
     local names="" nodes="" l
     for d in $3; do names+=",${d%%=*}"; l="${LOOP[${d#*=}]}"; nodes+=" ${l#/dev/loop}"; done
-    echo "androidboot.hardware=ranchu vm.disks=${names#,} vm.prop.ro.sf.lcd_density=320 vm.prop.ro.soc.model=user" > "$T/cmdline"
+    echo "androidboot.hardware=ranchu vm.disks=${names#,} vm.prop.ro.sf.lcd_density=320 vm.prop.ro.soc.model=user${ARGS:+ $ARGS}" > "$T/cmdline"
     ASAN_OPTIONS=detect_leaks=0 timeout -k 2 10 unshare -mpf --mount-proc sh -ec '
         mount --make-rprivate /
         exec 3<"$1/$2"; T=$1; w=$3; shift 3
@@ -143,6 +143,7 @@ prop ro.two=a b=c
 file /mnt/vendor/my_company/etc/ext/a.b/vm.xml <a><b name="x.y"/> </a>
 file /mnt/vendor/my_company/one 1
 file /mnt/vendor/my_company/etc/ext/two 2
+file /mnt/vendor/my_company/etc/config/com.vm.apps.xml <app><disable pkg="com.a.b" priority="1"/></app>
 blank /system_ext/etc/vintf/blank.me
 blank /system_ext/etc/none
 blank /system_ext/etc/vintf
@@ -153,7 +154,7 @@ end
 P
 expect full 0 "$MAIN my_product=my_product my_stock=my_stock vndksrc=vndksrc userdata=junk init_boot=junk"
 rom_log full <<'L'
-rom plan lines=23
+rom plan lines=24
 rom ok disk /mnt/vendor/my_product erofs
 rom ok disk /mnt/vendor/my_stock ext4
 rom ok empty /mnt/vendor/my_company
@@ -169,13 +170,15 @@ rom ok vendor-ndk /system_ext/etc/vintf/manifest.xml 加了 34
 rom ok file /mnt/vendor/my_company/etc/ext/a.b/vm.xml
 rom ok file /mnt/vendor/my_company/one
 rom ok file /mnt/vendor/my_company/etc/ext/two
+rom ok file /mnt/vendor/my_company/etc/config/com.vm.apps.xml
 rom ok blank /system_ext/etc/vintf/blank.me
 rom ok blank /system_ext/etc/none 没有，不用换
 rom warn blank /system_ext/etc/vintf 打不开（Invalid argument）
+rom bg cpus=0-3
 rom ok prop /mnt/vendor/my_company/build.prop 2 条
 rom ok group /vendor/etc/group 2 行
 rom ok passwd /vendor/etc/passwd 1 行
-rom done ok=18 warn=3 fail=0
+rom done ok=19 warn=3 fail=0
 L
 
 echo "== 包里真的有 my_company"
@@ -187,11 +190,28 @@ rom plan lines=5
 rom ok disk /mnt/vendor/my_company $([ $w = company:company ] && echo ext4 || echo erofs)
 rom ok bind /my_company
 rom warn file /mnt/vendor/my_company/x 包里有 my_company，没有放
+rom bg cpus=0-3
 rom ok prop /mnt/vendor/my_company/build.prop 2 条
 rom ok prop /my_company/build.prop 2 条
 rom done ok=4 warn=1 fail=0
 L
 done
+
+echo "== 后台用几个核"
+printf 'vmrom 1\nend\n' > "$T/plan"
+bg() {  # 哪一种 启动参数 日志里说的 交给 init 的（没有就是空）
+    local ARGS="$2"
+    expect "$1" 0 "$MAIN"
+    if [ "$(sed -n 's/^vinit: rom bg //p' "$T/log")" = "$3" ]; then ok "[$1] $3"; else no "[$1] 日志：$(grep 'rom bg' "$T/log")"; fi
+    if diff <(printf '%b' "${4:+\non boot\n$4}") <(sed -n '/^on property:oplus.opex.finish=1$/,$p' "$T/log" | tail -n +3) > "$T/diff"; then ok "[$1] init.rc"
+    else no "[$1] init.rc（< 应该有，> 实际）"; cat "$T/diff"; fi
+}
+W="    write /dev/cpuset"
+bg bg8 "" "cpus=0-3" "$W/background/cpus 0-3\n$W/restricted/cpus 0-3\n"
+bg bg4 "test.ncpu=4" "cpus=0-1" "$W/background/cpus 0-1\n$W/restricted/cpus 0-1\n"
+bg bg2 "test.ncpu=2" "cpus=all（2 个核）" ""
+bg bg-off "vm.rom.bg=0" "cpus=all（8 个核）" ""
+bg bg-shares "test.ncpu=7 vm.rom.bg=2" "cpus=0-2 shares=256" "$W/background/cpus 0-2\n$W/restricted/cpus 0-2\n    write /dev/cpuctl/background/cpu.shares 256\n"
 
 echo "== 已经有的、没有的"
 printf 'vmrom 1\n%s\nvendor-ndk 34\nend\n' "$APEX" > "$T/plan"
@@ -200,6 +220,7 @@ rom_log there <<'L'
 rom plan lines=2
 rom warn apex /system_ext/apex/com.android.vndk.v34.apex 本来就有同名的，没有动
 rom ok vendor-ndk /system_ext/etc/vintf/manifest.xml 本来就有 34
+rom bg cpus=0-3
 rom done ok=1 warn=1 fail=0
 L
 printf 'vmrom 1\n%s\n%s\n%s\n%s\nvendor-ndk 34\nend\n' "$APEX" "apex vndksrc /system/apex/none.apex /system/apex a.apex" "apex nodisk /a.apex /system/apex a.apex" "${APEX/system_ext/system}" > "$T/plan"
@@ -211,6 +232,7 @@ rom warn apex /system/apex/a.apex 盘里没有要的文件（No such file or dir
 rom warn apex /system/apex/a.apex vm.disks 里没有这块盘
 rom ok apex /system/apex/com.android.vndk.v34.apex ext4
 rom warn vendor-ndk /system_ext/etc/vintf/manifest.xml 打不开（No such file or directory）
+rom bg cpus=0-3
 rom done ok=1 warn=4 fail=0
 L
 
@@ -218,7 +240,7 @@ echo "== 重做 apex 目录的中途出错"
 printf 'vmrom 1\n%s\nend\n' "$APEX" > "$T/plan"
 for w in "fail-bind:Input/output error" "fail-move:Operation not permitted"; do
     expect ${w%%:*} 0 "$MAIN vndksrc=vndksrc"
-    printf 'rom plan lines=1\nrom warn apex /system_ext/apex/com.android.vndk.v34.apex 添不进去（%s）\nrom done ok=0 warn=1 fail=0\n' "${w#*:}" | rom_log ${w%%:*}
+    printf 'rom plan lines=1\nrom warn apex /system_ext/apex/com.android.vndk.v34.apex 添不进去（%s）\nrom bg cpus=0-3\nrom done ok=0 warn=1 fail=0\n' "${w#*:}" | rom_log ${w%%:*}
 done
 
 echo "== 镜像里的链接指着外面"
@@ -246,6 +268,7 @@ rom ok bind /my_company
 rom warn apex /system_ext/apex/com.android.vndk.v34.apex 添不进去（No such file or directory）
 rom warn apex /system/apex/b.apex 盘里没有要的文件（No such file or directory）
 rom warn vendor-ndk /system_ext/etc/vintf/manifest.xml 打不开（No such file or directory）
+rom bg cpus=0-3
 rom warn prop /mnt/vendor/my_company/build.prop 盖不上（File exists）
 rom warn prop /my_company/build.prop 盖不上（File exists）
 rom warn group /vendor/etc/group 打不开（No such file or directory）

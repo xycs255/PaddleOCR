@@ -1,0 +1,841 @@
+Subject: [PATCH] um: stacks for new threads from a pool, and a clone that waits
+
+With 1600 threads up and the file cache full, pthread_create() failed in one app after
+the other, and in system_server, which took the system down with it. The log had -11 for
+all of them, and that was either: cohost_thread_create() says it when there is no run of
+pages for a stack, and the host's clone() says it, too.
+
+A thread took two runs of 16 pages, its entry stack and its host TLS. There is no
+compaction in this kernel, so with 10 MB free such runs are there by luck, and asking
+the patient way does not help: reclaim frees single pages.
+
+- The TLS is one of 8 pages now. bionic's two structures have 12208 and 832 bytes, they
+  were given 32 and 16 KiB. 16 and 8 are enough, and what the libc that is linked in
+  needs is compared at build time, and at boot with how it laid out the spawner thread.
+- A pool of 256 entry stacks and one of 256 TLS blocks, taken at boot, less than 1/128 of
+  the memory in all. Refilled in the background, uncleared: what no thread has used costs
+  the host nothing. What comes back is cleared as deep as it was used, which the high-water
+  mark had to look for anyway. The last 64 are for tasks with a negative oom_score_adj.
+- A clone that lacks memory, or that the host refuses, tries again for up to 3 s, 10 to
+  200 ms apart. copy_thread() may sleep, and holds no locks. A kill ends the wait. The
+  same for a fork's stacks and for its host process.
+- Which of them it was, entry stack, TLS, kernel stack or the host's clone() with its
+  errno, is said when the wait starts and when it fails, with the numbers of both sides.
+  "stacks fails" counts the clones that failed, as before; "stack_pool", "clone_waits" in
+  /proc/cohost and the end of the heartbeat are new.
+
+cohost_fail_stack=N fails every Nth request before the pool is looked at, so the old path
+can still be seen. cohost_entry_pool=0 is no pool, cohost_clone_wait_ms=0 (at run time,
+too) no waiting: both together are what it was, but for the smaller TLS.
+
+The 3 s were for one clone. A thread that makes several in a row waited as long for each
+of them: two were enough for an ANR of an app's main thread, and system_server could stand
+for a minute with its locks held, where such clones used to fail at once.
+
+So a clone that has waited to the end for nothing leaves the time behind. For 10 s from
+then on, whoever begins to wait does so for 100 ms at most, until one of them gets what it
+lacked, after which the full wait is back. A clone that was killed says nothing about that,
+nor does one that did not wait. It is one word that anybody reads and writes, no lock: if two
+meet, one clone waits longer or shorter than it might have.
+
+cohost_clone_wait_ms means what it did. "brief" at the end of clone_waits in /proc/cohost
+counts the short ones.
+
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 49c1f0b17..008cbc364 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -385,6 +385,11 @@ extern long os_cohost_entry_used(void *base);
+ extern unsigned long os_cohost_entry_room(void);
+ /* 0060: host limits, one line; the guest's range empty and reserved in the kernel process */
+ extern void os_cohost_host_limits(char *buf, int len);
++/* threads on the host: of everybody (mod 65536), of this process, and RLIMIT_NPROC; -1: not known */
++struct os_cohost_host_usage {
++	long all, here, nproc;
++};
++extern void os_cohost_host_usage(struct os_cohost_host_usage *u);
+ extern int os_cohost_guest_range(unsigned long top, unsigned long kern_end,
+ 				 unsigned long *start, int *below, char *first, int len);
+ extern void os_cohost_range_test(unsigned long addr);
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 0b0dbe624..b9c535a2b 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -38,6 +38,7 @@
+ #include <linux/llist.h>
+ #include <linux/workqueue.h>
+ #include <linux/sched/task.h>
++#include <linux/sched/stat.h>
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
+ #include <linux/ratelimit.h>
+@@ -260,12 +261,14 @@ atomic_long_t cohost_stat_held;
+  * __GFP_RETRY_MAYFAIL: reclaim until it stops helping, never the OOM
+  * killer -- and once more after the per-CPU free lists went back to the
+  * buddy lists, where their pages can merge. If that fails too the clone
+- * fails with EAGAIN (cohost_fork_prepare(), cohost_thread_create()): the
+- * guest hears it, where a child without stacks could only be killed.
++ * waits (cohost_clone_again()), and only then fails with EAGAIN
++ * (cohost_fork_prepare(), cohost_thread_create()): the guest hears it,
++ * where a child without stacks could only be killed.
+  *
+- * cohost_fail_stack=N: every Nth of these allocations fails, to see that
+- * path. /proc/cohost "stacks": retries, fails, and what the entry stacks
+- * were used for (cohost_entry_account()).
++ * cohost_fail_stack=N: every Nth of these allocations fails, whatever the
++ * pools below have, to see that path. /proc/cohost "stacks": retries, fails
++ * (clones that failed for want of one), and what the entry stacks were used
++ * for (cohost_entry_account()).
+  */
+ static int cohost_fail_stack;
+ core_param(cohost_fail_stack, cohost_fail_stack, int, 0444);
+@@ -274,44 +277,355 @@ static atomic_t cohost_entry_overflows;
+ static unsigned long cohost_entry_hwm;		/* only the reaper writes it */
+ static atomic_long_t cohost_entry_freed;
+ 
+-static struct page *cohost_alloc_stack(unsigned int order, gfp_t extra)
++/*
++ * This kernel has no compaction: with the file cache full, runs of 16 and
++ * of 8 pages are there by luck, and an app that starts wants a hundred of
++ * each at once. So some are taken at boot and kept, a pool for the entry
++ * stacks and one for the host TLS, and what a thread leaves behind goes
++ * back there first. Refilled in the background, below three quarters.
++ *
++ * cohost_entry_pool=N: that many of each at most (0: none, straight from
++ * the buddy lists), and no more than 1/COHOST_POOL_SHARE of the memory.
++ *
++ * What is refilled is not cleared, nor touched: until a thread uses it, it
++ * costs the host nothing. What came back was cleared as far as it was used
++ * (cohost_free_entry()), is marked so (page_private), and goes out first.
++ * Host TLS is not cleared: os_cohost_thread_create() writes all of it.
++ *
++ * The locks: process context only, nothing sleeps under them.
++ */
++static int cohost_entry_pool = 256;
++core_param(cohost_entry_pool, cohost_entry_pool, int, 0444);
++#define COHOST_POOL_SHARE	128
++#define COHOST_POOL_RESERVE	64	/* for the system's own processes */
++
++struct cohost_stack_pool {
++	spinlock_t lock;
++	struct list_head pages;
++	unsigned int order;
++	int free, low;			/* now, and the least there ever was */
++	atomic_t taken, missed;
++};
++static struct cohost_stack_pool cohost_entries = {
++	.lock = __SPIN_LOCK_UNLOCKED(cohost_entries.lock),
++	.pages = LIST_HEAD_INIT(cohost_entries.pages),
++	.order = COHOST_ENTRY_ORDER,
++};
++static struct cohost_stack_pool cohost_tlses = {	/* .order: cohost_pool_init() */
++	.lock = __SPIN_LOCK_UNLOCKED(cohost_tlses.lock),
++	.pages = LIST_HEAD_INIT(cohost_tlses.pages),
++};
++static int cohost_pool_want;		/* 0: off, or not yet */
++static void cohost_pool_refill(struct work_struct *w);
++static DECLARE_DELAYED_WORK(cohost_pool_work, cohost_pool_refill);
++
++/* used: a thread had it (an entry stack is cleared again), so take it first. false: full */
++static bool cohost_pool_put(struct cohost_stack_pool *pool, struct page *page, bool used)
++{
++	bool kept = false;
++
++	spin_lock(&pool->lock);
++	if (pool->free < cohost_pool_want) {
++		set_page_private(page, used);
++		if (used)
++			list_add(&page->lru, &pool->pages);
++		else
++			list_add_tail(&page->lru, &pool->pages);
++		WRITE_ONCE(pool->free, pool->free + 1);
++		kept = true;
++	}
++	spin_unlock(&pool->lock);
++	return kept;
++}
++
++static struct page *cohost_pool_get(struct cohost_stack_pool *pool)
++{
++	/* no promise: a new app has zygote's oom_score_adj until it is given its own */
++	int keep = current->signal->oom_score_adj < 0 ? 0 :
++		   min(COHOST_POOL_RESERVE, cohost_pool_want / 4);
++	struct page *page = NULL;
++
++	spin_lock(&pool->lock);
++	if (pool->free > keep) {
++		page = list_first_entry(&pool->pages, struct page, lru);
++		list_del(&page->lru);
++		WRITE_ONCE(pool->free, pool->free - 1);
++		if (pool->free < pool->low)
++			WRITE_ONCE(pool->low, pool->free);
++	}
++	spin_unlock(&pool->lock);
++	atomic_inc(page ? &pool->taken : &pool->missed);
++	if (READ_ONCE(pool->free) < cohost_pool_want - cohost_pool_want / 4)
++		queue_delayed_work(system_dfl_wq, &cohost_pool_work, 0);
++	return page;
++}
++
++/* false: no memory now. One round of reclaim, not more: those who wait for memory do enough */
++static bool cohost_pool_fill(struct cohost_stack_pool *pool)
++{
++	const gfp_t gfp = GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN;
++
++	while (READ_ONCE(pool->free) < cohost_pool_want) {
++		struct page *page = alloc_pages(gfp, pool->order);
++
++		if (!page)
++			return false;
++		if (!cohost_pool_put(pool, page, false)) {
++			__free_pages(page, pool->order);
++			break;
++		}
++		cond_resched();
++	}
++	return true;
++}
++
++static void cohost_pool_refill(struct work_struct *w)
++{
++	static long nap;
++	int had = READ_ONCE(cohost_entries.free) + READ_ONCE(cohost_tlses.free);
++	bool entries = cohost_pool_fill(&cohost_entries);
++
++	if (cohost_pool_fill(&cohost_tlses) && entries)
++		return;
++	/* each round makes kswapd run, too: with nothing to be had, not ten times a second */
++	if (READ_ONCE(cohost_entries.free) + READ_ONCE(cohost_tlses.free) > had)
++		nap = HZ / 10;
++	else
++		nap = clamp(nap * 2, HZ / 10, HZ);
++	queue_delayed_work(system_dfl_wq, &cohost_pool_work, nap);
++}
++
++/* once co-hosting is on, before init: memory is in long runs yet */
++static int __init cohost_pool_init(void)
++{
++	unsigned long tls = os_cohost_thread_tls_size(), each;
++
++	if (cohost_entry_pool <= 0 || !tls || !os_cohost_spawner_tid())
++		return 0;
++	cohost_tlses.order = get_order(tls);
++	each = (1UL << COHOST_ENTRY_ORDER) + (1UL << cohost_tlses.order);
++	cohost_pool_want = min_t(unsigned long, cohost_entry_pool,
++				 totalram_pages() / COHOST_POOL_SHARE / each);
++	cohost_pool_refill(NULL);
++	cohost_entries.low = cohost_entries.free;
++	cohost_tlses.low = cohost_tlses.free;
++	pr_info("cohost: stack pools: %d entry stacks of %lu kB, %d host TLS blocks of %lu kB (%lu bytes used)\n",
++		cohost_entries.free, PAGE_SIZE >> 10 << COHOST_ENTRY_ORDER,
++		cohost_tlses.free, PAGE_SIZE >> 10 << cohost_tlses.order, tls);
++	return 0;
++}
++late_initcall_sync(cohost_pool_init);
++
++/* pool: to look there first, or NULL. again: not the first try of this clone, which drained */
++static struct page *cohost_alloc_stack(struct cohost_stack_pool *pool, unsigned int order,
++				       gfp_t extra, bool again)
+ {
+ 	const gfp_t gfp = GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN | extra;
+ 	int n = atomic_inc_return(&cohost_stack_allocs);
+-	struct page *page;
++	struct page *page = NULL;
+ 
+-	if (unlikely(cohost_fail_stack > 0 && !(n % cohost_fail_stack))) {
+-		atomic_inc(&cohost_stack_fails);
++	if (unlikely(cohost_fail_stack > 0 && !(n % cohost_fail_stack)))
+ 		return NULL;
++	if (pool && cohost_pool_want && pool->order == order)
++		page = cohost_pool_get(pool);
++	if (page) {
++		if ((extra & __GFP_ZERO) && !page_private(page))
++			memset(page_address(page), 0, PAGE_SIZE << order);
++		set_page_private(page, 0);
++		return page;
+ 	}
+ 	page = alloc_pages(gfp, order);
+-	if (likely(page))
++	if (likely(page) || again)
+ 		return page;
+ 	atomic_inc(&cohost_stack_retries);
+ 	drain_all_pages(NULL);
+-	page = alloc_pages(gfp, order);
+-	if (!page)
+-		atomic_inc(&cohost_stack_fails);
+-	return page;
++	return alloc_pages(gfp, order);
+ }
+ 
+ /*
+  * The entry stack: zeroed, so that the words a task leaves on it tell how
+- * deep it got (os_cohost_entry_used()); 64 KiB of memset per fork or
+- * thread, next to the fork itself.
++ * deep it got (os_cohost_entry_used()).
+  */
+-static struct page *cohost_alloc_entry(void)
++static struct page *cohost_alloc_entry(bool again)
++{
++	return cohost_alloc_stack(&cohost_entries, COHOST_ENTRY_ORDER, __GFP_ZERO, again);
++}
++
++static void cohost_free_tls(struct page *page, unsigned int order)
+ {
+-	return cohost_alloc_stack(COHOST_ENTRY_ORDER, __GFP_ZERO);
++	if (cohost_tlses.order != order || !cohost_pool_put(&cohost_tlses, page, true))
++		__free_pages(page, order);
++}
++
++/*
++ * used: what os_cohost_entry_used() said of it, with no host code on it any
++ * more. If that is a depth, all between the canary and there was seen to be
++ * zero: what is left to clear is the state with the canary, and the depth.
++ */
++static void cohost_free_entry(struct page *page, long used)
++{
++	const unsigned long size = PAGE_SIZE << COHOST_ENTRY_ORDER;
++	char *base = page_address(page);
++
++	if (READ_ONCE(cohost_entries.free) < cohost_pool_want) {
++		if (used > 0) {
++			memset(base, 0, size - os_cohost_entry_room() + sizeof(long));
++			memset(base + size - used, 0, used);
++		} else {
++			memset(base, 0, size);
++		}
++		if (cohost_pool_put(&cohost_entries, page, true))
++			return;
++	}
++	__free_pages(page, COHOST_ENTRY_ORDER);
++}
++
++/*
++ * No stack for a clone, or no host thread or process: most programs take
++ * the EAGAIN for the end, and either lack may pass within a moment -- the
++ * pools are refilled, others exit. copy_thread() holds no locks and may
++ * sleep, so the clone waits and tries again: 10 ms, then twice that, up to
++ * 200, until it has what it needs, its task is killed, or
++ * cohost_clone_wait_ms are over (0: never wait). That is capped below the
++ * 5 s after which Android calls an app dead, and more must not be allowed:
++ * bionic holds a lock of the whole process around the clone.
++ *
++ * That is for one clone, and a thread may make many in a row, each with the
++ * lack the last one had: a main thread that starts a pool of them, or
++ * system_server with a lock of its own. So once a clone, anybody's, has waited
++ * to the end and got nothing, those that begin to wait in the next
++ * COHOST_CLONE_VAIN_S seconds wait COHOST_CLONE_WAIT_VAIN ms at most, until one
++ * of them gets what it lacked. Each that does not starts those seconds again.
++ */
++#define COHOST_CLONE_WAIT_MAX	3000	/* ms */
++#define COHOST_CLONE_WAIT_VAIN	100	/* ms: with 20 more of them it is still about 5 s */
++#define COHOST_CLONE_VAIN_S	10
++static int cohost_clone_wait_ms = COHOST_CLONE_WAIT_MAX;
++core_param(cohost_clone_wait_ms, cohost_clone_wait_ms, int, 0644);
++static atomic_t cohost_clone_waits, cohost_clone_gave_up, cohost_clone_host_fails;
++static atomic_long_t cohost_clone_waited_ms;
++static unsigned int cohost_clone_longest_ms;
++static unsigned long cohost_clone_vain;	/* jiffies | 1: the last wait for nothing; 0: none, or since then one was worth it */
++static atomic_t cohost_clone_briefs;	/* waits that were cut short for it */
++
++struct cohost_clone_try {
++	const char *lack;		/* the memory there was none of; NULL: */
++	int err;			/* what the host's clone() returned */
++	unsigned long start;		/* jiffies */
++	long nap;			/* the last one; 0: none so far */
++	bool brief;			/* others have just waited in vain */
++};
++
++/* free memory in runs of an order, in kB */
++static unsigned long cohost_runs_kb(unsigned int order)
++{
++	unsigned long pages = 0;
++	struct zone *zone;
++	unsigned int o;
++
++	for_each_populated_zone(zone)
++		for (o = order; o < NR_PAGE_ORDERS; o++)
++			pages += data_race(zone->free_area[o].nr_free) << o;
++	return pages << (PAGE_SHIFT - 10);
++}
++
++/* which of the two it is, and the numbers of both */
++static void cohost_clone_report(struct cohost_clone_try *t, const char *what)
++{
++	static DEFINE_RATELIMIT_STATE(rs, 5 * HZ, 2);
++	struct os_cohost_host_usage u;
++	char why[64];
++
++	if (!__ratelimit(&rs))
++		return;
++	if (t->lack)
++		scnprintf(why, sizeof(why), "no guest memory for %s", t->lack);
++	else
++		scnprintf(why, sizeof(why), "the host's clone() returned %d", t->err);
++	pr_warn("cohost: a clone of pid %d (%s) %s: %s\n", task_tgid_nr(current), current->comm,
++		what, why);
++	pr_warn("cohost: guest: free %lu kB, in runs of 64 kB %lu, of 32 kB %lu, file cache %lu kB; pools entry %d (lowest %d) tls %d (lowest %d) of %d; stacks allocs %d retries %d fails %d; %d threads\n",
++		global_zone_page_state(NR_FREE_PAGES) << (PAGE_SHIFT - 10),
++		cohost_runs_kb(4), cohost_runs_kb(3),
++		global_node_page_state(NR_FILE_PAGES) << (PAGE_SHIFT - 10),
++		READ_ONCE(cohost_entries.free), READ_ONCE(cohost_entries.low),
++		READ_ONCE(cohost_tlses.free), READ_ONCE(cohost_tlses.low), cohost_pool_want,
++		atomic_read(&cohost_stack_allocs), atomic_read(&cohost_stack_retries),
++		atomic_read(&cohost_stack_fails), data_race(nr_threads));
++	os_cohost_host_usage(&u);
++	pr_warn("cohost: host: %ld threads in all (mod 65536), %ld in this process, nproc limit %ld (-1: not known)\n",
++		u.all, u.here, u.nproc);
++}
++
++/* The clone lacks something, as t says: true to try again, after a nap */
++static bool cohost_clone_again(struct cohost_clone_try *t)
++{
++	long left = msecs_to_jiffies(clamp(READ_ONCE(cohost_clone_wait_ms), 0,
++					   COHOST_CLONE_WAIT_MAX));
++	unsigned long from, vain;
++	unsigned int ms;
++
++	if (!t->nap) {
++		vain = READ_ONCE(cohost_clone_vain);
++		t->brief = vain && time_before(jiffies, vain + COHOST_CLONE_VAIN_S * HZ);
++	}
++	if (t->brief)
++		left = min(left, (long) msecs_to_jiffies(COHOST_CLONE_WAIT_VAIN));
++	if (t->nap)
++		left -= jiffies - t->start;
++	if (left <= 0 || fatal_signal_pending(current))
++		return false;
++	if (!t->nap) {
++		atomic_inc(&cohost_clone_waits);
++		if (t->brief)
++			atomic_inc(&cohost_clone_briefs);
++		cohost_clone_report(t, "waits");
++		t->start = jiffies;
++		t->nap = max(HZ / 100, 1);
++	} else {
++		t->nap = min(t->nap * 2, HZ / 5);
++	}
++	from = jiffies;
++	schedule_timeout_killable(min(t->nap, left));
++	atomic_long_add(jiffies_to_msecs(jiffies - from), &cohost_clone_waited_ms);
++	ms = jiffies_to_msecs(jiffies - t->start);
++	if (ms > READ_ONCE(cohost_clone_longest_ms))	/* two at once: one is lost */
++		WRITE_ONCE(cohost_clone_longest_ms, ms);
++	return !fatal_signal_pending(current);
++}
++
++/*
++ * The clone has what it lacked. If it waited for that, waiting is worth it again.
++ * (cohost_move_current() cannot say so, it does not return when it works.)
++ */
++static void cohost_clone_got(struct cohost_clone_try *t)
++{
++	if (t->nap && READ_ONCE(cohost_clone_vain))
++		WRITE_ONCE(cohost_clone_vain, 0);
++}
++
++/* The clone gives up, for what t says */
++static void cohost_clone_failed(struct cohost_clone_try *t)
++{
++	atomic_inc(t->lack ? &cohost_stack_fails : &cohost_clone_host_fails);
++	if (t->nap) {
++		atomic_inc(&cohost_clone_gave_up);
++		/* a kill, or an error that no wait mends, says nothing of the next one's chances */
++		if (!fatal_signal_pending(current) &&
++		    (t->lack || t->err == -EAGAIN || t->err == -ENOMEM))
++			WRITE_ONCE(cohost_clone_vain, jiffies | 1);
++	}
++	cohost_clone_report(t, fatal_signal_pending(current) ? "was killed" : "fails");
+ }
+ 
+ /*
+  * An entry stack is about to be freed: how deep its task got, for the
+  * high-water mark in /proc/cohost, and whether its canary is alive. The
+  * ways back to the guest check that too (and stop the kernel), but a task
+- * killed inside the kernel never takes one.
++ * killed inside the kernel never takes one. Returns that depth, for
++ * cohost_free_entry().
+  */
+-static void cohost_entry_account(struct page *entry, int host_pid, int task_pid)
++static long cohost_entry_account(struct page *entry, int host_pid, int task_pid)
+ {
+ 	long used = os_cohost_entry_used(page_address(entry));
+ 
+@@ -319,13 +633,14 @@ static void cohost_entry_account(struct page *entry, int host_pid, int task_pid)
+ 		atomic_inc(&cohost_entry_overflows);
+ 		pr_err("cohost: entry stack overflow: a stack of pid %d (host pid %d) ran over its end\n",
+ 		       task_pid, host_pid);
+-		return;
++		return used;
+ 	}
+ 	if (!used)
+-		return;
++		return used;
+ 	atomic_long_inc(&cohost_entry_freed);
+ 	if (used > cohost_entry_hwm)
+ 		WRITE_ONCE(cohost_entry_hwm, used);
++	return used;
+ }
+ 
+ /*
+@@ -1030,22 +1345,32 @@ static int cohost_child_main(void *p)
+  */
+ /*
+  * 0059: a borrower's two stacks, held from here on (cohost_stat_held)
+- * until cohost_child_free(). NULL: no memory, said by the caller.
++ * until cohost_child_free(). It may wait (cohost_clone_again()), what it
++ * got it keeps meanwhile. NULL: no memory, and none came.
+  */
+-static struct cohost_child *cohost_child_alloc(void)
++static struct cohost_child *cohost_child_alloc(struct cohost_clone_try *t)
+ {
+ 	struct cohost_child *c = kzalloc(sizeof(*c), GFP_KERNEL);
+ 
+ 	if (!c)
+ 		return NULL;
+-	c->stack = cohost_alloc_stack(BORROW_STACK_ORDER, 0);
+-	c->entry = c->stack ? cohost_alloc_entry() : NULL;
+-	if (!c->entry) {
++	for (;;) {
++		if (!c->stack)
++			c->stack = cohost_alloc_stack(NULL, BORROW_STACK_ORDER, 0, t->nap);
++		if (c->stack)
++			c->entry = cohost_alloc_entry(t->nap);
++		if (c->entry)
++			break;
++		t->lack = c->stack ? "its entry stack" : "its kernel stack";
++		if (cohost_clone_again(t))
++			continue;
++		cohost_clone_failed(t);
+ 		if (c->stack)
+ 			__free_pages(c->stack, BORROW_STACK_ORDER);
+ 		kfree(c);
+ 		return NULL;
+ 	}
++	cohost_clone_got(t);
+ 	c->held = (PAGE_SIZE << BORROW_STACK_ORDER) + (PAGE_SIZE << COHOST_ENTRY_ORDER);
+ 	atomic_long_add(c->held, &cohost_stat_held);
+ 	return c;
+@@ -1054,13 +1379,12 @@ static struct cohost_child *cohost_child_alloc(void)
+ /* A borrower's or a host thread's memory, when no host code can use it any more */
+ static void cohost_child_free(struct cohost_child *c)
+ {
+-	cohost_entry_account(c->entry, c->pid, c->task_pid);
++	cohost_free_entry(c->entry, cohost_entry_account(c->entry, c->pid, c->task_pid));
+ 	atomic_long_sub(c->held, &cohost_stat_held);
+ 	if (c->stack)
+ 		__free_pages(c->stack, BORROW_STACK_ORDER);
+-	__free_pages(c->entry, COHOST_ENTRY_ORDER);
+ 	if (c->tls)
+-		__free_pages(c->tls, c->tls_order);
++		cohost_free_tls(c->tls, c->tls_order);
+ 	kfree(c);
+ }
+ 
+@@ -1073,7 +1397,8 @@ static void cohost_child_free(struct cohost_child *c)
+  */
+ int cohost_fork_prepare(struct task_struct *p)
+ {
+-	struct cohost_child *c = cohost_child_alloc();
++	struct cohost_clone_try t = { };
++	struct cohost_child *c = cohost_child_alloc(&t);
+ 
+ 	if (!c) {
+ 		pr_err_ratelimited("cohost: no stacks for a fork child of pid %d (%s): the fork fails with EAGAIN\n",
+@@ -1116,6 +1441,7 @@ int cohost_move_current(void)
+ {
+ 	struct cohost_child *c = current->thread.cohost_child;
+ 	bool prepared = c;		/* by cohost_fork_prepare(): the task's to free */
++	struct cohost_clone_try t = { };
+ 	unsigned long flags;
+ 	int err = -ENOMEM;
+ 
+@@ -1126,7 +1452,7 @@ int cohost_move_current(void)
+ 		return -EINVAL;
+ 	/* at an exec cohost= named (0047), the test: nobody to report it to */
+ 	if (!c)
+-		c = cohost_child_alloc();
++		c = cohost_child_alloc(&t);
+ 	if (!c)
+ 		return -ENOMEM;
+ 	if (atomic_inc_return(&cohost_moves) == cohost_fail_spawn) {
+@@ -1136,6 +1462,7 @@ int cohost_move_current(void)
+ 	c->task_pid = task_pid_nr(current);
+ 	c->home.task_pid = task_tgid_nr(current);
+ 	get_task_comm(c->home.task_comm, current);
++again:
+ 	/*
+ 	 * Counted here, before the borrower exists, not in it: the reaper
+ 	 * counts it gone, and a count of the borrower's own could come
+@@ -1161,6 +1488,14 @@ int cohost_move_current(void)
+ 	 * under RCU only. It may sleep here (the caller holds no locks).
+ 	 */
+ 	synchronize_rcu();
++	/* the host has no process for it: wait, as for a thread */
++	if (err == -EAGAIN || err == -ENOMEM) {
++		t.lack = NULL;
++		t.err = err;
++		if (cohost_clone_again(&t))
++			goto again;
++		cohost_clone_failed(&t);
++	}
+ fail:
+ 	if (!prepared)
+ 		cohost_child_free(c);
+@@ -1187,10 +1522,13 @@ void __noreturn cohost_child_start(void)
+  * borrower: a host thread there for the new task, parked on its home
+  * until the scheduler first picks the task. It starts in
+  * cohost_thread_handler() -> cohost_thread_start(), on that host thread.
++ * It may wait, for memory or for the host (cohost_clone_again()); a try
++ * that failed leaves nothing behind that the next does not write again.
+  */
+ int cohost_thread_create(struct task_struct *p)
+ {
+ 	unsigned long need = os_cohost_thread_tls_size();
++	struct cohost_clone_try t = { };
+ 	struct cohost_child *c;
+ 	int err;
+ 
+@@ -1201,17 +1539,29 @@ int cohost_thread_create(struct task_struct *p)
+ 		return -EAGAIN;
+ 	c->thread = 1;
+ 	c->tls_order = get_order(need);
+-	c->entry = cohost_alloc_entry();
+-	c->tls = c->entry ? cohost_alloc_stack(c->tls_order, 0) : NULL;
+-	if (!c->tls) {
+-		err = -EAGAIN;		/* what pthread_create() says for it */
+-		goto fail;
++	for (;;) {
++		if (!c->entry)
++			c->entry = cohost_alloc_entry(t.nap);
++		if (c->entry && !c->tls)
++			c->tls = cohost_alloc_stack(&cohost_tlses, c->tls_order, 0, t.nap);
++		if (c->tls) {
++			err = os_cohost_thread_create(&c->home, page_address(c->entry),
++						      page_address(c->tls),
++						      PAGE_SIZE << c->tls_order, &c->ctid);
++			if (!err)
++				break;
++			t.lack = NULL;
++			t.err = err;
++			if (err != -EAGAIN && err != -ENOMEM)
++				goto fail;
++		} else {
++			t.lack = c->entry ? "its host TLS" : "its entry stack";
++			err = -EAGAIN;		/* what pthread_create() says for it */
++		}
++		if (!cohost_clone_again(&t))
++			goto fail;
+ 	}
+-	err = os_cohost_thread_create(&c->home, page_address(c->entry),
+-				      page_address(c->tls), PAGE_SIZE << c->tls_order,
+-				      &c->ctid);
+-	if (err)
+-		goto fail;
++	cohost_clone_got(&t);
+ 	c->pid = c->home.pid;
+ 	c->task_pid = task_tgid_nr(current);	/* p has no pid yet */
+ 	c->held = (PAGE_SIZE << COHOST_ENTRY_ORDER) + (PAGE_SIZE << c->tls_order);
+@@ -1223,12 +1573,13 @@ int cohost_thread_create(struct task_struct *p)
+ 	return 0;
+ fail:
+ 	/* the clone fails: the creator gets the error, nothing is lost */
++	cohost_clone_failed(&t);
+ 	pr_err_ratelimited("cohost: no host thread for a new thread of pid %d (%s): %d\n",
+ 			   task_pid_nr(current), current->comm, err);
+ 	if (c->entry)
+-		__free_pages(c->entry, COHOST_ENTRY_ORDER);
++		cohost_free_entry(c->entry, os_cohost_entry_used(page_address(c->entry)));
+ 	if (c->tls)
+-		__free_pages(c->tls, c->tls_order);
++		cohost_free_tls(c->tls, c->tls_order);
+ 	kfree(c);
+ 	return err;
+ }
+@@ -1338,15 +1689,37 @@ void cohost_stat_show(struct seq_file *m, const char *prefix)
+ 	seq_printf(m, "%sheld_bytes %ld\n", prefix, atomic_long_read(&cohost_stat_held));
+ 	/*
+ 	 * 0059: the stack allocations that needed their second try and
+-	 * those that failed (a clone that said EAGAIN, mostly); the entry
+-	 * stacks freed after use, the deepest of them in bytes, of what an
+-	 * entry stack has, and those found run over
++	 * the clones that failed for want of one; the entry stacks freed
++	 * after use, the deepest of them in bytes, of what an entry stack
++	 * has, and those found run over
+ 	 */
+ 	seq_printf(m, "%sstacks allocs %d retries %d fails %d entry_freed %ld entry_hwm %lu of %lu overflows %d\n",
+ 		   prefix, atomic_read(&cohost_stack_allocs), atomic_read(&cohost_stack_retries),
+ 		   atomic_read(&cohost_stack_fails), atomic_long_read(&cohost_entry_freed),
+ 		   READ_ONCE(cohost_entry_hwm), os_cohost_entry_room(),
+ 		   atomic_read(&cohost_entry_overflows));
++	/*
++	 * the pools: of how many each; now, the least there ever was, those
++	 * handed out, and the times there was none to give -- apps are given
++	 * none of the last 64 (COHOST_POOL_RESERVE). Not in held_bytes
++	 */
++	seq_printf(m, "%sstack_pool want %d entry %d low %d taken %d missed %d tls %d low %d taken %d missed %d\n",
++		   prefix, cohost_pool_want,
++		   READ_ONCE(cohost_entries.free), READ_ONCE(cohost_entries.low),
++		   atomic_read(&cohost_entries.taken), atomic_read(&cohost_entries.missed),
++		   READ_ONCE(cohost_tlses.free), READ_ONCE(cohost_tlses.low),
++		   atomic_read(&cohost_tlses.taken), atomic_read(&cohost_tlses.missed));
++	/*
++	 * clones that had to wait (cohost_clone_again()), for how long, the
++	 * longest one, and those of them that failed after all; clones that
++	 * the host refused, waited or not; waits that were kept short since
++	 * another had been in vain
++	 */
++	seq_printf(m, "%sclone_waits %d total_ms %ld max_ms %u gave_up %d host_fails %d brief %d\n", prefix,
++		   atomic_read(&cohost_clone_waits),
++		   atomic_long_read(&cohost_clone_waited_ms), READ_ONCE(cohost_clone_longest_ms),
++		   atomic_read(&cohost_clone_gave_up), atomic_read(&cohost_clone_host_fails),
++		   atomic_read(&cohost_clone_briefs));
+ 	seq_printf(m, "%sexecs %d switches %lu\n", prefix,
+ 		   atomic_read(&cohost_stat_execs), os_cohost_switches());
+ 	/* 0058's rewrite, counted: clones with CLONE_VM and no CLONE_THREAD run as forks */
+@@ -1993,11 +2366,14 @@ static int cohost_wd_counters(char *buf, int len)
+ 	int children = atomic_read(&cohost_stat_children);
+ 	int threads = atomic_read(&cohost_stat_threads);
+ 
+-	return scnprintf(buf, len, "syscalls %ld faults %ld borrowers %d threads %d lost %d",
++	return scnprintf(buf, len, "syscalls %ld faults %ld borrowers %d threads %d lost %d stacks fails %d host_fails %d waits %d low %d/%d of %d",
+ 			 cohost_hot_read(nsys), cohost_hot_read(faults),
+ 			 children > reaped ? children - reaped : 0,
+ 			 threads > threads_reaped ? threads - threads_reaped : 0,
+-			 atomic_read(&cohost_stat_lost));
++			 atomic_read(&cohost_stat_lost), atomic_read(&cohost_stack_fails),
++			 atomic_read(&cohost_clone_host_fails), atomic_read(&cohost_clone_waits),
++			 READ_ONCE(cohost_entries.low), READ_ONCE(cohost_tlses.low),
++			 cohost_pool_want);
+ }
+ 
+ static int cohost_wd_symbol(char *buf, int len, unsigned long addr)
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index a2f79bf86..c13997352 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -73,6 +73,7 @@
+ #include <sys/mman.h>
+ #include <sys/prctl.h>
+ #include <sys/resource.h>
++#include <sys/sysinfo.h>
+ #include <sys/ucontext.h>
+ #include <linux/audit.h>
+ #include <linux/filter.h>
+@@ -366,6 +367,8 @@ static int reaper_tid, reaper_ncpus;
+ /* a borrower's own slot: the spawner's, as it forks it; copied to its threads */
+ static __thread int self_reg = -1;
+ 
++static void bionic_measure(void);
++
+ static void *spawner_main(void *unused)
+ {
+ 	sigset_t all;
+@@ -374,6 +377,7 @@ static void *spawner_main(void *unused)
+ 	/* Borrowers inherit this mask: no host signal reaches them. */
+ 	sigfillset(&all);
+ 	syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, NULL, _NSIG / 8);
++	bionic_measure();	/* a thread pthread_create() made, before any borrower */
+ 	__atomic_store_n(&spawner_tid, syscall(__NR_gettid), __ATOMIC_RELEASE);
+ 	os_crash_thread("the spawner", 0);
+ 	sp_tune_pin();		/* cohost_spawn_cpus= on the command line: from the start */
+@@ -2675,6 +2679,39 @@ void os_cohost_host_limits(char *buf, int len)
+ 			 host_number("/proc/sys/vm/max_map_count"), (long) getpagesize());
+ }
+ 
++/*
++ * What a clone() the host refused is up against, from the task that asked:
++ * a borrower or the kernel process. Android keeps /proc/loadavg from apps,
++ * but not sysinfo(2), whose procs are the threads of the whole system, in
++ * 16 bits. RLIMIT_NPROC counts the threads of the app's uid, and nobody
++ * tells an app how many those are.
++ */
++void os_cohost_host_usage(struct os_cohost_host_usage *u)
++{
++	char buf[512], *p;
++	struct sysinfo si;
++	struct rlimit r;
++	int fd, n, i;
++
++	u->all = sysinfo(&si) ? -1 : si.procs;
++	u->nproc = getrlimit(RLIMIT_NPROC, &r) || r.rlim_cur == RLIM_INFINITY ? -1 : (long) r.rlim_cur;
++	u->here = -1;
++	fd = open("/proc/self/stat", O_RDONLY | O_CLOEXEC);
++	if (fd < 0)
++		return;
++	n = read(fd, buf, sizeof(buf) - 1);
++	close(fd);
++	if (n <= 0)
++		return;
++	buf[n] = 0;
++	/* "pid (comm) state ppid ...": the 20th; the comm can have anything in it */
++	p = strrchr(buf, ')');
++	for (i = 2; p && i < 20; i++)
++		p = strchr(p + 1, ' ');
++	if (p)
++		u->here = strtol(p, NULL, 10);
++}
++
+ /*
+  * 0060: the guest's part of the address space, [0, top), has to be empty
+  * in the kernel process -- every borrower is forked from it, and maps its
+@@ -4943,8 +4980,40 @@ int os_cohost_reap(struct os_cohost_home *home, int *status)
+ #define COHOST_PAGE		4096UL
+ #define COHOST_ROUND(x)		(((x) + COHOST_PAGE - 1) & ~(COHOST_PAGE - 1))
+ #ifdef __BIONIC__
+-#define BIONIC_TLS_SPACE	(32UL << 10)	/* slot -1: struct bionic_tls */
+-#define BIONIC_THREAD_SPACE	(16UL << 10)	/* slot 1: pthread_internal_t */
++/*
++ * In whole pages, for structures of 12208 and 832 bytes (NDK r30): with a
++ * page each for the slots and the static TLS that is 32 KiB, one run of 8
++ * pages. A libc with larger ones must not pass unnoticed, a thread would
++ * write past its block: the build compares them with these two (build.sh),
++ * and bionic_measure() grows them.
++ */
++#define BIONIC_TLS_SPACE	(16UL << 10)	/* slot -1: struct bionic_tls */
++#define BIONIC_THREAD_SPACE	(8UL << 10)	/* slot 1: pthread_internal_t */
++static unsigned long bionic_tls_space = BIONIC_TLS_SPACE;
++static unsigned long bionic_thread_space = BIONIC_THREAD_SPACE;
++
++/*
++ * On a thread of the kernel process, which bionic made: it puts, from below,
++ * the pthread_internal_t (the main thread's is elsewhere), the bionic_tls and
++ * the thread pointer's block next to each other, so none is larger than the
++ * distance to the next. Any other layout is far from these distances and
++ * tells nothing. Before the first borrower: the pools' order comes from this.
++ */
++#define BIONIC_NEXT		(256UL << 10)
++static void bionic_measure(void)
++{
++	unsigned long tp, tls, thread;
++
++	asm volatile("mrs %0, tpidr_el0" : "=r" (tp));
++	tls = ((unsigned long *) tp)[-1];
++	thread = ((unsigned long *) tp)[1];
++	if (tp - tls < BIONIC_NEXT && COHOST_ROUND(tp - tls) > bionic_tls_space)
++		bionic_tls_space = COHOST_ROUND(tp - tls);
++	if (tls - thread < BIONIC_NEXT && COHOST_ROUND(tls - thread) > bionic_thread_space)
++		bionic_thread_space = COHOST_ROUND(tls - thread);
++}
++#else
++static void bionic_measure(void) { }
+ #endif
+ 
+ static unsigned long tls_pre, tls_post;	/* the static TLS block around tp */
+@@ -4999,7 +5068,7 @@ unsigned long os_cohost_thread_tls_size(void)
+ #endif
+ 	}
+ #ifdef __BIONIC__
+-	return COHOST_PAGE + COHOST_ROUND(tls_post) + BIONIC_TLS_SPACE + BIONIC_THREAD_SPACE;
++	return COHOST_PAGE + COHOST_ROUND(tls_post) + bionic_tls_space + bionic_thread_space;
+ #else
+ 	return COHOST_ROUND(tls_pre) + COHOST_ROUND(tls_post);
+ #endif
+@@ -5194,7 +5263,7 @@ int os_cohost_thread_create(struct os_cohost_home *home, void *entry, void *tls,
+ 	memset(tls, 0, tls_size);
+ 	memcpy((void *) (ntp - tls_pre), (void *) (tp - tls_pre), tls_pre + tls_post);
+ 	((unsigned long *) ntp)[-1] = ntp + COHOST_ROUND(tls_post);		/* bionic_tls */
+-	((unsigned long *) ntp)[1] = ntp + COHOST_ROUND(tls_post) + BIONIC_TLS_SPACE;
++	((unsigned long *) ntp)[1] = ntp + COHOST_ROUND(tls_post) + bionic_tls_space;
+ #else
+ 	ntp = (unsigned long) tls + COHOST_ROUND(tls_pre);
+ 	memcpy((void *) (ntp - tls_pre), (void *) (tp - tls_pre), tls_pre + tls_post);

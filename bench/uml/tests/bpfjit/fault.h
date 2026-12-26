@@ -33,6 +33,7 @@ struct pt_regs { struct uml_pt_regs regs; };
 #define um_tlb_kernel_syncing() 0
 #define um_tlb_map_kernel_page map_vm_page
 #define um_tlb_sync(mm) 0
+#define um_tlb_kernel_fault(a) 0
 #define report_enomem() do { } while (0)
 #define os_cohost_kvm_tracking() use_arena	/* once without, once with borrowers around */
 #define os_cohost_kvm_catch_up() do { } while (0)

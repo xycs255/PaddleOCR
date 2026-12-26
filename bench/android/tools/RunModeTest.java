@@ -88,6 +88,16 @@ public final class RunModeTest {
     eq(RunMode.userModeHeader("cohost=all"), "内核用户态：cohost=all", "摘要头：cohost");
     eq(RunMode.userModeHeader("seccomp").contains("安全模式"), false, "摘要头里没有「安全模式」");
 
+    // 厂商系统的几个参数只跟着同址模式走：um_lock_nap_us 在安全模式里也会起作用
+    List<String> mk = boot(0, "reboot_exit", "");
+    eq(RunMode.injectMaker(mk, l("")), 0, "安全模式：不带");
+    eq(mk, "[reboot_exit]", "安全模式的命令行不变");
+    eq(RunMode.injectMaker(boot(1, "reboot_exit", "cohost=off"), l("cohost=off")), 0, "手写 cohost=off：不带");
+    mk = boot(1, "reboot_exit", "um_lock_nap_us=0");
+    eq(RunMode.injectMaker(mk, l("um_lock_nap_us=0")), 3, "同址模式：写了的那个不补");
+    eq(mk.contains("um_lock_nap_us=100"), false, "附加参数优先");
+    eq(mk.contains("cohost_shoot_skip=1"), true, "别的照补");
+
     // v121 fork 实验开关：cohost_spawn_spin / cohost_spawn_cpus / um_tlb_batch（开发者选项，默认关）
     List<String> fk = l("mem=1M");
     eq(RunMode.injectKnobs(false, RunMode.FORK_SPIN_ARGS, fk, l("")), 0, "fork 实验关：不补");

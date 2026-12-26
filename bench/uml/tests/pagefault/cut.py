@@ -41,7 +41,7 @@ MUT = {
  # 只给这一次的整块填宿主页表，只填一次
  'pop_left_on': ('block', '	t->pop_to = 0;\n', ''),
  'pop_left_by_sibling': ('cohost', '			current->thread.flt.pop_to = 0;\n', '			current->thread.flt.pop_to += 0;\n'),
- 'pop_late': ('tlb', '	if (mm == current->mm)\n		um_block_sync(&ops.pop_from, &ops.pop_to);\n', '	if (s->nr)\n		um_block_sync(&ops.pop_from, &ops.pop_to);\n'),
+ 'pop_late': ('tlb', '	if (mm == current->mm && !run->begun)\n', '	if (s->nr && !run->begun)\n'),
  'pop_all_after': ('block', '	from = max(from, addr);\n	to = min(to, end);\n', '	from = max(from, addr);\n	to = end;\n'),
  'pop_all_before': ('block', '	from = max(from, addr);\n	to = min(to, end);\n', '	from = addr;\n	to = min(to, end);\n'),
  'pop_hull': ('block', '	if (!t->pop_to || lo != t->pop_to)\n', '	if (!t->pop_to)\n'),
@@ -56,6 +56,15 @@ MUT = {
  'maps_edge': ('mem', 'addr < v[1])', 'addr <= v[1])'),
  'huge_unasked': ('huge', 'READ_ONCE(um_host_huge) > 0 && ', ''),
  'pop_write_prot': ('pop', '	if (madvise((void *) addr, len, mode))', '	if (mprotect((void *) addr, len, PROT_READ | PROT_WRITE) || madvise((void *) addr, len, mode))'),
+ # 一个线程一条连续写（um_stream_task）
+ 'stream_shared': ('trap', 'return (struct um_stream) { &t->stream_next, &t->stream_level, true };', 'return (struct um_stream) { &mm->context.prefault_next, &mm->context.prefault_level, true };'),
+ 'stream_one_level': ('trap', '&t->stream_next, &t->stream_level, true', '&t->stream_next, &mm->context.prefault_level, true'),
+ 'stream_safe_mode': ('trap', 'READ_ONCE(um_stream_task) > 0 && mm->context.cohost', 'READ_ONCE(um_stream_task) > 0'),
+ 'stream_always': ('trap', 'READ_ONCE(um_stream_task) > 0 && mm->context.cohost', 'mm->context.cohost'),
+ 'stream_low_ignored': ('trap', '	return global_zone_page_state(NR_FREE_PAGES) < low;', '	return false;'),
+ 'stream_low_one_zone': ('trap', 'low += low_wmark_pages(zone);', 'low = low_wmark_pages(zone);'),
+ 'stream_low_off_too': ('trap', 's->task && level > 1 &&', 'level > 1 &&'),
+ 'stream_block_goes': ('trap', '	WRITE_ONCE(*s.next, t->blk', '	WRITE_ONCE(*s.next, 0 * t->blk'),
  # 统计
  'kind_cowzero': ('stat', 'is_zero_pfn(pte_pfn(val)) ? UM_FLT_COWZ : UM_FLT_COW', 'UM_FLT_COW'),
  'kind_swap': ('stat', '	else if (!pte_present(val))\n		k = UM_FLT_SWAP;\n', ''),
@@ -82,7 +91,9 @@ W('kern.inc', bare(F['block']), bare(F['stat']),
   fn('trap', r'static int __handle_page_fault\('), fn('trap', r'int handle_page_fault\('),
   cut('tlb', 'struct vm_ops {', '};') + '};', fn('tlb', r'static int pte_host_prot\('), fn('tlb', r'static unsigned int pte_run\('),
   'static bool pte_todo(struct vm_ops *o, pte_t v) { return pte_needsync(v); }',
+  cut('tlb', '#define SYNC_PAUSE', 'struct um_sync_stats um_sync_stats;'), fn('tlb', r'static inline bool sync_due\('), fn('tlb', r'static inline int sync_failed\('), 'static bool kern_left;',
   fn('tlb', r'static inline int update_pte_range\('), 'static int update_range(struct mm_struct *, unsigned long, unsigned long, struct vm_ops *);',
+  'static int cohost_drop_part = 1, cohost_kern_retry = 1;\n#define ROOM_ROUNDS 0', cut('tlb', 'struct sync_run {', '};') + '};',
   fn('tlb', r'static int __um_tlb_sync_locked\('), fn('cohost', r'int cohost_exec_fault\('), fn('cohost', r'void cohost_exec_user_exit\('))
 W('pop.inc', bare(F['pop']))
 W('collapse.inc', cut('mem', '#ifndef MADV_COLLAPSE', '#endif') + '#endif', fn('mem', r'int os_collapse\('), fn('mem', r'int os_mapping_of\('))

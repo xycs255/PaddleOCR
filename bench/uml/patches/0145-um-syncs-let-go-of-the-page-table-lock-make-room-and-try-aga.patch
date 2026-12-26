@@ -1,0 +1,744 @@
+Subject: [PATCH] um: syncs let go of the page table lock, make room, and try again for init_mm
+
+Three changes to one loop, um_tlb_sync() and what it walks with.
+
+A sync of a co-hosted mm held the mm's only page table lock, with interrupts off, from
+the first marked page to the last. A large munmap() or an app that comes back is
+thousands of host mmap()s, and all other threads of the app that faulted or went back
+to the guest waited for them. Now it lets go after 64 host calls or 300 us and goes on
+where it was. The walk ends as if that had been all there is: the marks and the range
+of what is done are gone, the rest of both stays, and sync_ranges.nr is not 0 in
+between, so no thread goes back to the guest for it. The next round reads the page
+tables again from the top, so a table that was freed meanwhile is found the usual way,
+by the mark in the entry above it; a pause at such an entry goes on with the entry, not
+after it. After 256 pauses the limits double, so that it ends whatever others do.
+um_sync_break=N, 0 is off.
+
+At vm.max_map_count the host refuses an mmap(), and the answer was to unmap the whole
+mm with the lock held, tens of thousands of munmap()s, and to fault everything back in.
+Large apps live at that limit. Now the ranges stay, the lock goes, 8 page tables' worth
+of the guest is unmapped with one munmap() each, and the sync goes on, up to 8 times;
+only then the whole mm goes. Unmapping takes no lock: "PTE present, not mapped" is a
+state that a fault cures, and a page with a mark is mapped by the sync that follows. The
+place moves on with every call (context.drop_at). cohost_drop_part=0 is as before.
+
+For init_mm a failed host call was forgotten: the mark of the page went as if it had
+worked, the rest of the range was not looked at and the range went as well, and an
+munmap() that had failed was in the unmap log as done. The process then kept a page that
+vfree() had given away, or lacked one. Now marks and range stay, only what is unmapped
+is logged, and a borrower makes room among the guest's pages, two tables' worth three
+times, then all, and tries again. No lock is taken for that, since any may be held. The
+kernel process has nothing to unmap: it reports the error, and the next sync finds what
+is left. (Its segv() still panics on that error, as it did on the first one.)
+cohost_kern_retry=0 is as before.
+
+All three are on by default and can be changed at run time. cohost_fail_kmap=N makes
+every Nth host call for the kernel's mappings in a borrower fail, to test this.
+/proc/cohost and umlstat have sync_break, sync_room and kern_sync; the last one also
+counts how often cohost_exec_kfault() unmapped all of the guest's pages for one of the
+kernel's, which nothing said so far, and the first one per minute is in the log.
+
+diff --git a/arch/um/include/asm/mmu.h b/arch/um/include/asm/mmu.h
+index b7d34495d..98ac9e983 100644
+--- a/arch/um/include/asm/mmu.h
++++ b/arch/um/include/asm/mmu.h
+@@ -32,6 +32,8 @@ typedef struct mm_context {
+ 	 */
+ 	int sync_fine;
+ 	struct um_sync_range sync_cleared;
++	/* cohost_make_room() goes on from here. A hint, with no lock. */
++	unsigned long drop_at;
+ 
+ 	/*
+ 	 * Co-hosted (android/docs/cohost.md): this mm is run by a host process
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+index 152e2a2f6..094ddca55 100644
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -47,6 +47,7 @@ extern unsigned long um_user_drops, um_user_shootdowns, um_user_shot,
+ extern unsigned long long um_user_shoot_ns, um_user_shoot_max_ns;
+ extern int um_tlb_map_kernel_page(unsigned long addr);
+ extern int um_tlb_kernel_syncing(void);
++extern bool um_kern_refuses(void);	/* cohost_fail_kmap= */
+ 
+ /* cohost_lazy=, cohost_around= (kernel/tlb.c); both 0: off */
+ extern int cohost_lazy, cohost_around;
+@@ -56,6 +57,17 @@ struct um_lazy_stats {
+ 	atomic_long_t fails, fallbacks, unmap_saved;
+ };
+ extern struct um_lazy_stats um_lazy;
++/*
++ * "sync_break", "sync_room", "kern_sync" there, um_fault_stat_show(): what a
++ * sync did besides its work. The switches are in kernel/tlb.c.
++ */
++struct um_sync_stats {
++	atomic_long_t pauses, capped;		/* um_sync_break */
++	atomic_long_t rooms, room_tables;	/* cohost_make_room() */
++	atomic_long_t kern_retries, kern_drops, kern_fails;	/* um_kern_sync() */
++	atomic_long_t kfault_drops;		/* cohost_exec_kfault() */
++};
++extern struct um_sync_stats um_sync_stats;
+ extern bool um_cohost_lazy_start(struct mm_struct *mm);
+ extern bool um_cohost_map_fault(struct mm_struct *mm, unsigned long addr, int is_write);
+ 
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 56064ac3f..687090b41 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -501,7 +501,8 @@ void cohost_exec_user_exit(struct uml_pt_regs *r)
+ 	 * in the page tables it has marked itself, and sees the mark, or that a
+ 	 * sibling's sync has dealt with it: that sync says "no range" with a
+ 	 * release, after its last host mmap() and munmap(), and takes with it
+-	 * only marks made before it began (sync_tlb_lock is held all along).
++	 * only marks made before it began to look (sync_tlb_lock is held all
++	 * along; if it lets go of it, um_sync_break, there is a range).
+ 	 * What a sibling, or another process, has changed and not marked yet,
+ 	 * or marks from now on, is no different from the same change a moment
+ 	 * later, with this thread in the guest: whoever makes it drops it from
+@@ -821,13 +822,23 @@ int cohost_exec_kfault(unsigned long addr, unsigned long ip)
+ 	CXT("cx kfault page", addr, ip);
+ 	cohost_hot_inc(kfaults);
+ 	os_cohost_kvm_catch_up();
+-	err = cohost_map_range(&init_mm, page, page + PAGE_SIZE, 1, &mapped);
++	err = um_kern_refuses() ? -ENOMEM :
++	      cohost_map_range(&init_mm, page, page + PAGE_SIZE, 1, &mapped);
+ 	if (unlikely(err == -ENOMEM)) {
++		static DEFINE_RATELIMIT_STATE(rs, 60 * HZ, 1);
++
+ 		/*
+ 		 * At the host's limit of mappings, and kernel code cannot stop
+ 		 * here. The guest's can go: it takes no lock, and what was mapped
+-		 * comes back as it is touched.
++		 * comes back as it is touched. The guest pays for that with a
++		 * fault for each page it uses, so it is counted, and said: later,
++		 * since the code that faulted may hold any lock, the console's too.
+ 		 */
++		atomic_long_inc(&um_sync_stats.kfault_drops);
++		if (__ratelimit(&rs))
++			printk_deferred(KERN_WARNING "cohost: host pid %d (%s) could not map a page of the kernel's (vm.max_map_count?): all of the guest's unmapped, to be mapped again as they are touched (%ld times by now)\n",
++					os_cohost_host_pid(), current->comm,
++					atomic_long_read(&um_sync_stats.kfault_drops));
+ 		os_cohost_unmap_guest_mem();
+ 		err = cohost_map_range(&init_mm, page, page + PAGE_SIZE, 1, &mapped);
+ 		if (unlikely(err == -ENOMEM) && um_devwin_end) {
+diff --git a/arch/um/kernel/fault_stat.c b/arch/um/kernel/fault_stat.c
+index 1908be474..9961568b5 100644
+--- a/arch/um/kernel/fault_stat.c
++++ b/arch/um/kernel/fault_stat.c
+@@ -14,6 +14,7 @@
+ #include <linux/sched.h>
+ #include <linux/seq_file.h>
+ 
++#include <asm/tlbflush.h>
+ #include <asm/um_fault.h>
+ #include <cohost_prof.h>
+ #include <os.h>
+@@ -124,4 +125,25 @@ void um_fault_stat_show(struct seq_file *m, const char *prefix)
+ 		   f.exit_n, os_prof_ns(f.exit));
+ 	seq_printf(m, "%sfork_minflt start %lu %lu end %lu %lu\n", prefix, f.start_n, f.start_flt,
+ 		   f.end_n, f.end_flt);
++	/*
++	 * um_sync_break: how often a sync let go of the page table lock before
++	 * it was done, and the syncs that did so 256 times and then held it longer.
++	 * cohost_drop_part: how often the host refused a page of the guest's and
++	 * room was made, and the page tables' worth of pages it took (when that
++	 * was no help, all go: tlb_mmaps' "mm_drops"). kern_sync: the same for
++	 * the kernel's own mappings in a borrower: tries again, those with all
++	 * of the guest's pages gone, and the ones given up (the mark stays);
++	 * kfault: all of the guest's pages gone for one kernel page.
++	 */
++	seq_printf(m, "%ssync_break pauses %ld capped %ld\n", prefix,
++		   atomic_long_read(&um_sync_stats.pauses),
++		   atomic_long_read(&um_sync_stats.capped));
++	seq_printf(m, "%ssync_room rounds %ld tables %ld\n", prefix,
++		   atomic_long_read(&um_sync_stats.rooms),
++		   atomic_long_read(&um_sync_stats.room_tables));
++	seq_printf(m, "%skern_sync retries %ld drops %ld fails %ld kfault_drops %ld\n", prefix,
++		   atomic_long_read(&um_sync_stats.kern_retries),
++		   atomic_long_read(&um_sync_stats.kern_drops),
++		   atomic_long_read(&um_sync_stats.kern_fails),
++		   atomic_long_read(&um_sync_stats.kfault_drops));
+ }
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index 603752117..3ce843857 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -30,9 +30,17 @@ struct vm_ops {
+ 	int drop;		/* unmap all that has a PTE or a mark: cohost_drop_mm() */
+ 	int fine;		/* cohost_sync: cleared PTEs are unmapped in runs */
+ 	struct mm_struct *user;	/* a co-hosted user mm: its pages go through cohost_phys_of() */
++	int keep;		/* a host call that failed leaves its mark for another try */
+ 	long *forget;		/* only clear the marks, and count the present PTEs here */
+ 	unsigned long walked, acted;	/* PTEs looked at, and those there was something to do for */
+ 
++	/* um_sync_break, see sync_due() */
++	int pause;		/* host calls until the sync lets go of the lock; 0: it does not */
++	unsigned long pause_ns;	/* or so long */
++	int calls;
++	unsigned long long since;	/* os_prof_clock() when they began */
++	unsigned long resume;	/* SYNC_PAUSE: all below is done, in the range this happened in */
++
+ 	int (*mmap)(struct mm_id *mm_idp,
+ 		    unsigned long virt, unsigned long len, int prot,
+ 		    int phys_fd, unsigned long long offset);
+@@ -52,8 +60,9 @@ static int kern_map(struct mm_id *mm_idp,
+ /*
+  * cohost_fail_map=N: every Nth host mmap() for a co-hosted user mm says
+  * ENOMEM, as at vm.max_map_count, to see what the callers make of it.
+- * Each failure unmaps the whole mm, and an instruction may need three pages
+- * at once (its own, two of data): below 4 a task may never get past one.
++ * A failure unmaps a part of the mm (cohost_drop_part=0, or if that does not
++ * help: all of it), and an instruction may need three pages at once (its own,
++ * two of data): below 4 a task may never get past one.
+  */
+ static int cohost_fail_map;
+ core_param(cohost_fail_map, cohost_fail_map, int, 0644);
+@@ -81,6 +90,31 @@ static int cohost_unmap(struct mm_id *mm_idp,
+ 	return os_cohost_drop(virt, len);
+ }
+ 
++/*
++ * cohost_kern_retry=1 (on by default, at run time as well; 0: as before): a
++ * host call for init_mm's own mappings that failed is done again, once there
++ * is room, see um_kern_sync(). Before, its mark went as if it had worked, the
++ * rest of the range was never looked at, and the range went, too: this host
++ * process kept a page that vfree() had given away.
++ *
++ * cohost_fail_kmap=N: as cohost_fail_map, for the kernel's mappings in a
++ * borrower. Not in the kernel process, which has nothing to make room with.
++ * With 1 no sync of init_mm ever works.
++ */
++static int cohost_kern_retry = 1;
++core_param(cohost_kern_retry, cohost_kern_retry, int, 0644);
++static int cohost_fail_kmap;
++core_param(cohost_fail_kmap, cohost_fail_kmap, int, 0644);
++
++bool um_kern_refuses(void)
++{
++	static atomic_t calls;
++	int n = READ_ONCE(cohost_fail_kmap);
++
++	return unlikely(n > 0) && os_cohost_is_borrower() &&
++	       !((unsigned int) atomic_inc_return(&calls) % n);
++}
++
+ /*
+  * init_mm: other host processes may still map it (co-hosted mode).
+  *
+@@ -93,12 +127,23 @@ static int cohost_unmap(struct mm_id *mm_idp,
+ static int kern_unmap_logged(struct mm_id *mm_idp,
+ 			     unsigned long virt, unsigned long len)
+ {
+-	int err = os_unmap_memory((void *)virt, len);
++	int err = um_kern_refuses() ? -ENOMEM : os_unmap_memory((void *)virt, len);
+ 
+-	os_cohost_kvm_unmapped(virt, len);
++	/* still mapped: the log would lie. The try that works says it. */
++	if (!err || !READ_ONCE(cohost_kern_retry))
++		os_cohost_kvm_unmapped(virt, len);
+ 	return err;
+ }
+ 
++static int kern_sync_map(struct mm_id *mm_idp,
++			 unsigned long virt, unsigned long len, int prot,
++			 int phys_fd, unsigned long long offset)
++{
++	if (um_kern_refuses())
++		return -ENOMEM;
++	return kern_map(mm_idp, virt, len, prot, phys_fd, offset);
++}
++
+ /*
+  * Co-hosted mode: map one kernel page into this host process, as init_mm's
+  * page tables have it. Another host process may have synced (and cleared
+@@ -128,6 +173,8 @@ int um_tlb_map_kernel_page(unsigned long addr)
+ 	pte = *pte_offset_kernel(pmd, addr);
+ 	if (!pte_present(pte))
+ 		return -EFAULT;
++	if (um_kern_refuses())
++		return -ENOMEM;
+ 	fd = phys_mapping(pte_val(pte) & PAGE_MASK, &offset);
+ 	return os_map_memory((void *) (addr & PAGE_MASK), fd, offset, PAGE_SIZE,
+ 			     pte_read(pte), pte_write(pte), pte_exec(pte));
+@@ -459,6 +506,49 @@ static void forget_pte_range(pte_t *pte, unsigned long addr, unsigned long end,
+ 	}
+ }
+ 
++/*
++ * um_sync_break=N (64 by default, at run time as well; 0: off, as before): a
++ * sync of a co-hosted user mm lets go of the page table lock after N host
++ * calls, or 300 us, and goes on where it was. One lock guards all PTEs of the
++ * mm, and a sync used to hold it from the first range to the last: a large
++ * munmap() or a restored app is thousands of mmap()s, and all of its other
++ * threads that fault, or go back to the guest, waited for them.
++ *
++ * What there is to do is in the page tables and the ranges, both of which
++ * anybody may read and change once the lock is free. So the walk ends as if
++ * that had been all, SYNC_PAUSE, with the marks and the range gone for what is
++ * done, and only for that: below ops->resume no mark is left that was there
++ * when the lock was taken, and whoever makes one later adds a range. The range
++ * is never empty in between (sync_ranges.nr is not 0), so no thread takes the
++ * mm for synced. The next round looks at everything again, from the page
++ * global directory on: it holds no pointer into a table that may be gone, and
++ * a table freed meanwhile has marked its entry, see sync_table_mark().
++ *
++ * A pause always comes after something was done, so the rounds end, unless
++ * other threads make work as fast as this one does it. So after SYNC_PAUSES of
++ * them both limits double, and again after as many: 80000 pages still take no
++ * more than 256 calls at a time, and a race is won by the one with the lock.
++ */
++#define SYNC_PAUSE	1
++#define SYNC_ROOM	2	/* cohost_drop_part: no mapping to be had, make room */
++#define SYNC_PAUSES	256
++#define SYNC_HOLD_NS	300000
++static int um_sync_break = 64;
++core_param(um_sync_break, um_sync_break, int, 0644);
++struct um_sync_stats um_sync_stats;
++
++/* time to let go? All below next is done then. */
++static inline bool sync_due(struct vm_ops *ops, unsigned long next)
++{
++	if (!ops->pause)
++		return false;
++	if (ops->calls < ops->pause &&
++	    os_prof_ns(os_prof_clock() - ops->since) < ops->pause_ns)
++		return false;
++	ops->resume = next;
++	return true;
++}
++
+ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 				   unsigned long end,
+ 				   struct vm_ops *ops)
+@@ -521,6 +611,7 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 				snap[0] = val;
+ 				run = pte_run(ops->user, pte, addr, end, phys, fd, prot, snap);
+ 			}
++			ops->calls++;
+ 			ret = ops->mmap(ops->mm_idp, addr, run * PAGE_SIZE,
+ 					prot, fd, offset);
+ 			if (ops->user) {
+@@ -546,13 +637,14 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 				snap[0] = val;
+ 				run = unmap_run(ops, pte, addr, end, snap);
+ 			}
++			ops->calls++;
+ 			ret = ops->unmap(ops->mm_idp, addr, run * PAGE_SIZE);
+ 			if (run > 1 && !ret)
+ 				atomic_long_add(run - 1, &um_lazy.unmap_saved);
+ 		}
+ 
+-		/* a user mm's sync that failed is tried again, see cohost_drop_mm() */
+-		if (unlikely(ret) && ops->user)
++		/* a sync that failed is tried again: __um_tlb_sync(), um_kern_sync() */
++		if (unlikely(ret) && ops->keep)
+ 			break;
+ 		ops->acted += run;
+ 		cmpxchg(&pte_val(*pte), pte_val(val),
+@@ -570,7 +662,12 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 			pte += run - 1;
+ 			addr += (run - 1) * PAGE_SIZE;
+ 		}
++		if (!ret && sync_due(ops, addr + PAGE_SIZE))
++			return SYNC_PAUSE;
+ 	} while (pte++, addr += PAGE_SIZE, ((addr < end) && !ret));
++	/* a table that is only looked at takes time, too */
++	if (!ret && sync_due(ops, end))
++		return SYNC_PAUSE;
+ 	return ret;
+ }
+ 
+@@ -599,11 +696,14 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+  *    mapped.
+  * The loop ends: each munmap() clears an entry once, and a new table needs the
+  * page table lock.
++ *
++ * If the sync pauses here, it goes on with this very entry, not after it: the
++ * mark is gone, but a new table under it has not been looked at.
+  */
+ static int sync_table_mark(struct vm_ops *ops, unsigned long *entry, unsigned long addr,
+ 			   unsigned long end, unsigned long size, unsigned long *now)
+ {
+-	unsigned long old;
++	unsigned long old, from = addr;
+ 	int ret;
+ 
+ 	while (unlikely((old = READ_ONCE(*entry)) & _PAGE_NEEDSYNC)) {
+@@ -611,11 +711,14 @@ static int sync_table_mark(struct vm_ops *ops, unsigned long *entry, unsigned lo
+ 			addr &= ~(size - 1);
+ 			end = min(addr + (size - 1), TASK_SIZE - 1) + 1;
+ 		}
++		ops->calls++;
+ 		ret = ops->unmap(ops->mm_idp, addr, end - addr);
+-		if (!ret || !ops->user)
++		if (!ret || !ops->keep)
+ 			cmpxchg(entry, old, old & ~(unsigned long) _PAGE_NEEDSYNC);
+ 		if (ret)
+ 			return ret;
++		if (sync_due(ops, from))
++			return SYNC_PAUSE;
+ 	}
+ 	*now = old;
+ 	return 0;
+@@ -750,9 +853,13 @@ static int update_range(struct mm_struct *mm, unsigned long addr,
+ 		next = pgd_addr_end(addr, end);
+ 		if (!pgd_present(*pgd)) {
+ 			if (pgd_needsync(*pgd)) {
++				ops->calls++;
+ 				ret = ops->unmap(ops->mm_idp, addr,
+ 						 next - addr);
+-				pgd_mkuptodate(*pgd);
++				if (!ret || !ops->keep)
++					pgd_mkuptodate(*pgd);
++				if (!ret && sync_due(ops, next))
++					ret = SYNC_PAUSE;
+ 			}
+ 		} else
+ 			ret = update_p4d_range(pgd, addr, next, ops);
+@@ -771,6 +878,10 @@ static int update_range(struct mm_struct *mm, unsigned long addr,
+  * TLB flush. Page by page, as each mark goes: a host device mapping
+  * (hostdev.c) has no PTEs and is not part of this.
+  *
++ * All of it in one go, with the lock held: tens of thousands of munmap()s for
++ * a large app, and then a fault for each page in use. So this is what is left
++ * when cohost_make_room() did not help.
++ *
+  * Returns err: the page the caller cares for is not mapped. -ENOTRECOVERABLE:
+  * the host refused that as well, the marks that are left and the range stay.
+  * No munmap() here cuts a host mapping in two, which would need one more:
+@@ -782,6 +893,7 @@ static int cohost_drop_mm(struct mm_struct *mm, struct vm_ops *ops, int err)
+ 
+ 	ops->drop = 1;
+ 	ops->lazy = 1;
++	ops->pause = 0;
+ 	ret = update_range(mm, 0, TASK_SIZE, ops);
+ 	atomic_long_inc(&um_tlb_mm_drops);
+ 	pr_warn_ratelimited("cohost: host pid %d could not map a guest page: %d (vm.max_map_count?): all of them unmapped (%d), to be mapped again as they are touched\n",
+@@ -789,6 +901,95 @@ static int cohost_drop_mm(struct mm_struct *mm, struct vm_ops *ops, int err)
+ 	return ret ? -ENOTRECOVERABLE : err;
+ }
+ 
++/*
++ * cohost_drop_part=1 (on by default, at run time as well; 0: as before): when
++ * the host refuses a mapping of a co-hosted user mm, for lack of memory or at
++ * vm.max_map_count, unmap a few page tables' worth of it and try again. A
++ * large app lives at that limit, and unmapping the whole mm each time
++ * (cohost_drop_mm()) stopped all of its threads for as long as it took to
++ * fault everything back in.
++ *
++ * No lock is held, and nothing is written to the page tables: a page that is
++ * unmapped here is "PTE present, not mapped", or has a mark and is mapped by
++ * the sync that is about to go on. Both have always been fine, see the comment
++ * at cohost_lazy. A sibling that maps one at the same time wins or loses, and
++ * either is one of the two. RCU keeps the tables for the look into them, and
++ * what is looked at is only a hint where to unmap.
++ *
++ * One munmap() per table, so 2 MB with no hole. One that would cut a mapping
++ * in two needs one more, which the host at its limit refuses: skipped, only
++ * what worked counts. The next call goes on where this one ended, so that two
++ * pages an instruction needs at a time do not throw out each other for ever.
++ *
++ * Returns how many tables' pages went.
++ */
++static int cohost_drop_part = 1;
++core_param(cohost_drop_part, cohost_drop_part, int, 0644);
++#define ROOM_TABLES	8
++#define ROOM_ROUNDS	8	/* per sync, then all goes */
++#define KERN_TABLES	2	/* the same for um_kern_sync(): it needs one or two mappings */
++#define KERN_ROUNDS	3
++
++/* may the host map a page of the table that addr is in? *next: where the next table begins */
++static bool room_at(struct mm_struct *mm, unsigned long addr, unsigned long *next)
++{
++	pgd_t *pgdp = pgd_offset(mm, addr), pgd = READ_ONCE(*pgdp);
++	p4d_t *p4dp, p4d;
++	pud_t *pudp, pud;
++	pmd_t *pmdp, pmd;
++	pte_t *pte;
++	int i;
++
++	*next = pgd_addr_end(addr, TASK_SIZE);
++	if (!pgd_present(pgd))
++		return false;
++	p4dp = p4d_offset_lockless(pgdp, pgd, addr);
++	p4d = READ_ONCE(*p4dp);
++	*next = p4d_addr_end(addr, TASK_SIZE);
++	if (!p4d_present(p4d))
++		return false;
++	pudp = pud_offset_lockless(p4dp, p4d, addr);
++	pud = READ_ONCE(*pudp);
++	*next = pud_addr_end(addr, TASK_SIZE);
++	if (!pud_present(pud))
++		return false;
++	pmdp = pmd_offset_lockless(pudp, pud, addr);
++	pmd = READ_ONCE(*pmdp);
++	*next = pmd_addr_end(addr, TASK_SIZE);
++	if (!pmd_present(pmd))
++		return false;
++	pte = pte_offset_kernel(&pmd, addr & PMD_MASK);
++	for (i = 0; i < PTRS_PER_PTE; i++) {
++		pte_t val = READ_ONCE(pte[i]);
++
++		if (pte_present(val) && !pte_needsync(val))
++			return true;
++	}
++	return false;
++}
++
++static int cohost_make_room(struct mm_struct *mm, int tables)
++{
++	unsigned long addr = READ_ONCE(mm->context.drop_at) & PMD_MASK, next, seen;
++	int done = 0, tries = 0;
++
++	if (addr >= TASK_SIZE)
++		addr = 0;
++	guard(rcu)();
++	for (seen = 0; seen < TASK_SIZE && done < tables && tries < 4 * tables; seen += next - addr,
++	     addr = next < TASK_SIZE ? next : 0) {
++		if (!room_at(mm, addr, &next))
++			continue;
++		tries++;
++		if (!cohost_unmap(&mm->context.id, addr, next - addr))
++			done++;
++	}
++	WRITE_ONCE(mm->context.drop_at, addr);
++	atomic_long_inc(&um_sync_stats.rooms);
++	atomic_long_add(done, &um_sync_stats.room_tables);
++	return done;
++}
++
+ /*
+  * cohost_sync=1 (kernel command line, or /sys/module/kernel/parameters at run
+  * time; on by default; 0: all as before): co-hosted user mms sync only what
+@@ -848,18 +1049,33 @@ static void sync_mode(struct mm_struct *mm)
+ 		WRITE_ONCE(mm->context.sync_fine, want);
+ }
+ 
+-static int __um_tlb_sync_locked(struct mm_struct *mm)
++/* one um_tlb_sync(), over all the times it takes the lock */
++struct sync_run {
++	int begun;
++	int pauses, rooms;
++	unsigned long pop_from, pop_to;		/* um_block_sync() tells it once */
++};
++
++/*
++ * Returns 0, an error, or what the caller, who has the page table lock, must
++ * do without it before it comes back: SYNC_PAUSE, SYNC_ROOM. Then, and after
++ * an error that left something to do, the range is not empty.
++ */
++static int __um_tlb_sync_locked(struct mm_struct *mm, struct sync_run *run)
+ {
+ 	struct um_sync_ranges *s = &mm->context.sync_ranges;
+ 	struct vm_ops ops = { };
+ 	unsigned long long t;
+-	int ret, i;
++	int ret, i, n;
+ 
+ 	guard(spinlock_irqsave)(&mm->context.sync_tlb_lock);
+ 
+ 	/* also when there is nothing to do: then a sibling's sync has mapped the block */
+-	if (mm == current->mm)
+-		um_block_sync(&ops.pop_from, &ops.pop_to);
++	if (mm == current->mm && !run->begun)
++		um_block_sync(&run->pop_from, &run->pop_to);
++	run->begun = 1;
++	ops.pop_from = run->pop_from;
++	ops.pop_to = run->pop_to;
+ 
+ 	/* C2.3: only its own process syncs a co-hosted mm: that is its home */
+ 	if (mm->context.cohost && os_cohost_is_borrower()) {
+@@ -885,23 +1101,41 @@ static int __um_tlb_sync_locked(struct mm_struct *mm)
+ 		ops.unmap = cohost_unmap;
+ 		if (mm != &init_mm) {
+ 			ops.user = mm;
++			ops.keep = 1;
++			i = min(run->pauses / SYNC_PAUSES, 16);
++			ops.pause = clamp(READ_ONCE(um_sync_break), 0, 1 << 14) << i;
++			ops.pause_ns = (unsigned long) SYNC_HOLD_NS << i;
+ 			ops.batch = READ_ONCE(um_tlb_batch) || ops.pop_to;
+ 			ops.lazy = READ_ONCE(cohost_lazy);
+ 			ops.fine = mm->context.sync_fine;
+ 		}
+ 	} else if (mm == &init_mm) {
+-		ops.mmap = kern_map;
++		ops.mmap = kern_sync_map;
+ 		ops.unmap = kern_unmap_logged;
++		ops.keep = READ_ONCE(cohost_kern_retry);
+ 	} else {
+ 		ops.mmap = map;
+ 		ops.unmap = unmap;
+ 	}
+ 
+-	t = os_prof_clock();
+-	for (i = 0, ret = 0; i < s->nr && !ret; i++)
++	t = ops.since = os_prof_clock();
++	n = s->nr;
++	for (i = 0, ret = 0; i < n; i++) {
+ 		ret = update_range(mm, s->r[i].from, s->r[i].to, &ops);
+-	if (unlikely(ret) && ops.user)
+-		ret = cohost_drop_mm(mm, &ops, ret);
++		if (ret)
++			break;
++	}
++	if (ret == SYNC_PAUSE) {
++		if (ops.resume < s->r[i].to)
++			s->r[i].from = ops.resume;
++		else if (++i == n)
++			ret = 0;	/* that was all */
++	} else if (unlikely(ret) && ops.user) {
++		if (ret == -ENOMEM && run->rooms < ROOM_ROUNDS && READ_ONCE(cohost_drop_part))
++			ret = SYNC_ROOM;
++		else
++			ret = cohost_drop_mm(mm, &ops, ret);
++	}
+ 	if (mm != &init_mm) {
+ 		t = os_prof_clock() - t;
+ 		um_prof_add(UM_SYNCS, 1);
+@@ -911,11 +1145,22 @@ static int __um_tlb_sync_locked(struct mm_struct *mm)
+ 		um_prof_add(UM_SYNC_ACTED, ops.acted);
+ 		um_prof_note_max(UM_SYNC_MAX, t);
+ 	}
+-	if (unlikely(ret) && ops.user) {
+-		if (ret == -ENOTRECOVERABLE)
+-			return ret;
+-	} else if (ret == -ENOMEM)
+-		report_enomem();
++	if (ret == SYNC_PAUSE) {
++		/* what is done goes, and at least one range stays */
++		if (i) {
++			memmove(s->r, s->r + i, (n - i) * sizeof(s->r[0]));
++			WRITE_ONCE(s->nr, n - i);
++		}
++		return ret;
++	}
++	if (ret == SYNC_ROOM || ret == -ENOTRECOVERABLE)
++		return ret;
++	if (unlikely(ret) && !ops.user) {
++		if (mm == &init_mm && ops.keep)
++			return ret;	/* the marks and the range stay: um_kern_sync() */
++		if (ret == -ENOMEM)
++			report_enomem();
++	}
+ 
+ 	/* after the last host call: cohost_exec_user_exit() looks without a lock */
+ 	smp_store_release(&s->nr, 0);
+@@ -991,16 +1236,71 @@ static inline unsigned long user_ptl_lock(struct mm_struct *mm)
+ 
+ static int __um_tlb_sync(struct mm_struct *mm)
+ {
++	struct sync_run run = { };
+ 	unsigned long flags;
++	int ret, i;
++
++	for (;;) {
++		flags = user_ptl_lock(mm);
++		ret = __um_tlb_sync_locked(mm, &run);
++		/* the lock first, then interrupts: user_ptl_lock() waits with them on */
++		spin_unlock_irqrestore(&mm->page_table_lock, flags);
++		if (likely(ret <= 0))
++			return ret;
++		if (ret == SYNC_PAUSE) {
++			atomic_long_inc(&um_sync_stats.pauses);
++			if (++run.pauses == SYNC_PAUSES)
++				atomic_long_inc(&um_sync_stats.capped);
++			/* whoever waits by reading the lock needs a moment to see it free */
++			for (i = 0; i < 64 && !spin_is_locked(&mm->page_table_lock); i++)
++				cpu_relax();
++		} else {
++			run.rooms++;
++			if (!cohost_make_room(mm, ROOM_TABLES))
++				run.rooms = ROOM_ROUNDS;	/* nothing to be had: all of it */
++		}
++	}
++}
++
++/*
++ * cohost_kern_retry: init_mm. A borrower shares vm.max_map_count between the
++ * kernel's mappings and the guest's, so when the host refuses one of the
++ * former, some of the latter go: they come back when they are touched. First
++ * a few page tables' worth, then all of them. The kernel process has none.
++ *
++ * No lock of this kernel is taken for that and none is waited for, so any
++ * may be held, a user mm's page table lock as well (a sync that touches a page
++ * of its own stack for the first time ends up here), and interrupts may be
++ * off. That sync has cleared marks of pages that go here, which is "present,
++ * no mark, not mapped" once more.
++ *
++ * If nothing helps the marks and the range stay, so that a later sync does it.
++ */
++static int um_kern_sync(void)
++{
++	struct mm_struct *mm = current->mm;
++	struct sync_run run = { };
+ 	int ret;
+ 
+-	if (mm == &init_mm) {
+-		guard(spinlock_irqsave)(&mm->page_table_lock);
+-		return __um_tlb_sync_locked(mm);
++	for (;;) {
++		scoped_guard(spinlock_irqsave, &init_mm.page_table_lock)
++			ret = __um_tlb_sync_locked(&init_mm, &run);
++		if (likely(!ret) || !READ_ONCE(cohost_kern_retry))
++			return ret;
++		if (ret != -ENOMEM || !os_cohost_is_borrower() || run.rooms > KERN_ROUNDS)
++			break;
++		atomic_long_inc(&um_sync_stats.kern_retries);
++		if (run.rooms++ < KERN_ROUNDS && mm && mm->context.cohost &&
++		    READ_ONCE(mm->context.cohost_home) == os_cohost_host_pid() &&
++		    cohost_make_room(mm, KERN_TABLES))
++			continue;
++		run.rooms = KERN_ROUNDS + 1;		/* the last try */
++		atomic_long_inc(&um_sync_stats.kern_drops);
++		os_cohost_unmap_guest_mem();
+ 	}
+-	flags = user_ptl_lock(mm);
+-	ret = __um_tlb_sync_locked(mm);
+-	spin_unlock_irqrestore(&mm->page_table_lock, flags);
++	atomic_long_inc(&um_sync_stats.kern_fails);
++	printk_deferred_once(KERN_ERR "um: host pid %d could not change a mapping of the kernel's own: %d (vm.max_map_count?): it stays marked\n",
++			     os_cohost_host_pid(), ret);
+ 	return ret;
+ }
+ 
+@@ -1371,7 +1671,7 @@ int um_tlb_sync(struct mm_struct *mm)
+ 	if (mm != &init_mm)
+ 		return __um_tlb_sync(mm);
+ 	os_kern_sync_depth(1);
+-	ret = __um_tlb_sync(mm);
++	ret = um_kern_sync();
+ 	os_kern_sync_depth(-1);
+ 	return ret;
+ }
+@@ -1449,10 +1749,13 @@ void flush_tlb_mm(struct mm_struct *mm)
+  *     mapped add it themselves, ptep_get_and_clear() does if the PTE was
+  *     present. If it was not, either nothing was mapped, or it had a mark
+  *     and is in there since then. A freed table had only PTEs that were
+- *     cleared before, so the ranges lead to its entry. Both are emptied by a
+- *     sync that has done all of it, or not at all. (All of it: also when a
+- *     munmap() frees the tables under it. sync_table_mark() has the one look
+- *     at an entry that makes it either unmap its span or walk the old table.)
++ *     cleared before, so the ranges lead to its entry. A sync takes from both
++ *     only what it has done, and returns with all of it done, or with an
++ *     error. (All of it: also when a munmap() frees the tables under it.
++ *     sync_table_mark() has the one look at an entry that makes it either
++ *     unmap its span or walk the old table. And also with um_sync_break: what
++ *     was in them when it began and is not when it has the lock again, some
++ *     other thread's sync has done.)
+  * So a sync now, with the lock, unmaps all that any gather has cleared up to
+  * now, or waits for the thread that does. It maps pages on the way that the
+  * next exit would map anyway. A sync by a third thread at any time before is
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index 0a794fa06..6d0eb4803 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -2837,7 +2837,8 @@ void os_cohost_unmap_guest_mem(void)
+ {
+ 	struct cohost_perproc *pp = self_pp;
+ 
+-	os_cohost_drop(0, pp->guest_top);
++	if (pp)			/* asked from under any kernel code, um_kern_sync() */
++		os_cohost_drop(0, pp->guest_top);
+ }
+ 
+ void os_cohost_leave(long code)

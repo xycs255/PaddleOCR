@@ -236,6 +236,9 @@ public final class LogDigest {
     // 要带 " (" 才算，免得「back to user space now」这类普通文字误报），和 Zygote 抛出的 RuntimeException("poll failed")，
     // logcat 里是「java.lang.RuntimeException: poll failed」；不能只写 "poll failed"：epoll failed / ppoll failed 在正常开机里也有
     "to user space (", "RuntimeException: poll failed",
+    // 内核建不出线程、复制不了进程：应用的 pthread_create 跟着失败，成批地崩，崩的地方看不出原因。
+    // v160 起内核接着报三行：哪个进程、缺的是虚拟机的连续内存还是手机不给，再是虚拟机和手机两边当时的数
+    "cohost: no host thread", "cohost: clone report", "cohost: a clone of pid ", "cohost: guest: free ", "cohost: host: ",
   };
   /** 可能有关的字样（正常开机里也有）：篇幅不够时先让给上面那些。不能写 "tombstone"：tombstoned 服务每次开机都会启动，会整片误报 */
   private static final String[] CRASH_WEAK = {"crash_dump", "Tombstone written", "died", "watchdog"};
@@ -428,6 +431,12 @@ public final class LogDigest {
 
     private long avcLines;
     private long cohostRuns, suppressed, suppressedLines;
+    /**
+     * 哪个进程的映射多到手机不肯再给，都是拿来干什么的（cohost: maps: …，内核每次开机最多打三行）。放在「同址统计」最前面：
+     * 开得不慢也没崩的那次也要有，不能折叠，也不能被别的挤掉。中途重启过就留最后三行
+     */
+    private static final String MAPS = "cohost: maps: ";
+    private final ArrayDeque<String> maps = new ArrayDeque<>(4);
     private final HashMap<String, int[]> cohostBy = new HashMap<>();
 
     /** GPU 直通 G2 自检的行（正文以 "G2 " 开头）；摘要里的「G2 自检」一节 */
@@ -622,7 +631,11 @@ public final class LogDigest {
         }
       }
 
-      boolean cohostRun = false;
+      boolean cohostRun = false, map = !echoed && raw.startsWith(MAPS, body);
+      if (map) {
+        maps.addLast(cut(raw, 500));
+        if (maps.size() > 3) maps.removeFirst();
+      }
       if (raw.contains("cohost")) {
         int cs = raw.indexOf(" callbacks suppressed");
         if (cs > 0) {
@@ -713,7 +726,7 @@ public final class LogDigest {
         last3.addLast(line);
         if (last3.size() > 3) last3.removeFirst();
       }
-      if (!avc && !quiet && !echoed && !fault && !dump) ring[(int) (ringN++ % TAIL_RING)] = line;
+      if (!avc && !quiet && !echoed && !fault && !dump && !map) ring[(int) (ringN++ % TAIL_RING)] = line;
     }
 
     private void unpend(List<String> l) {
@@ -792,7 +805,9 @@ public final class LogDigest {
       // 调用方要插的段很长时（直通时崩溃：调用链加 /proc/kgslpt）留给这里的只有 8000 字：前面几节让一让，「最后」和「出错行」总要有
       boolean lean = cap < 12_000;
       section(out, "bpf 加载", bpf.lines(reboots.culprit()), lean ? 600 : tight ? 900 : 2200);
-      section(out, "同址统计", cohostLines(), 900);
+      int mapsLen = len(new ArrayList<>(maps));
+      cap += mapsLen;  // 和「内核错误现场」一样：有才有，别的节不用为它让
+      section(out, "同址统计", cohostLines(), 900 + mapsLen);
       List<String> errSec = errLines();
       int errMax = lean ? 1000 : 2400, tailMin = lean ? 1000 : 1600;
       int errLen = Math.min(errMax, len(errSec) + 60), end = cap - errLen - tailMin - 200;
@@ -833,7 +848,7 @@ public final class LogDigest {
     }
 
     private List<String> cohostLines() {
-      List<String> l = new ArrayList<>();
+      List<String> l = new ArrayList<>(maps);
       l.add("runs co-hosted 共 " + cohostRuns + " 行，" + cohostBy.size() + " 种程序"
           + (suppressedLines > 0 ? "；另有 " + suppressedLines + " 行 callbacks suppressed，被抑制 " + suppressed + " 条" : ""));
       List<Map.Entry<String, int[]>> es = new ArrayList<>(cohostBy.entrySet());
@@ -1969,7 +1984,7 @@ public final class LogDigest {
   static final class Slow {
     static final String PROFILE = "cohost: profile", BEAT = "cohost: heartbeat ";
     /** 每一样最多留多少次（多了丢中间的）；一次报告最多留多少行、一行最多多少字 */
-    private static final int KEEP = 60, KEEP_LINES = 12, WIDTH = 600;
+    private static final int KEEP = 60, KEEP_LINES = 16, WIDTH = 600;
     /** 这之前的不算慢的那段（秒）；开完机后这么多秒以内的也还要紧 */
     private static final double EARLY = 45, NEAR = 120;
 

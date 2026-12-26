@@ -61,8 +61,11 @@ final class MemGive {
   static final long POLL_MS = 20_000, FAST_MS = 2_000;
   /** 切到后台（或者回来）以后这么久看第一眼；接着这段时间每次都问系统服务，前后台、重要性要过一会儿才对 */
   static final long LEAVE_MS = 1_500, EAGER_MS = 10_000;
-  /** 开完机先不管：自动诊断、第二份诊断摘要做完再说 */
-  static final long SETTLE_MS = 150_000;
+  /**
+   * 开完机先不管这么久。用户正看着时，等自动诊断、第二份诊断摘要做完再说；在后台就不能等：看不见画面，慢一点没关系，
+   * 而手机清理后台 App 就挑这时候（真机上有一次开机后 171 秒就没了）。正在诊断的话 {@link Io#busy} 还会挡着
+   */
+  static final long SETTLE_MS = 150_000, BACK_SETTLE_MS = 20_000;
   /** 归还以后这么快虚拟机就出错停了：不排除是它弄坏的 */
   static final long SUSPECT_MS = 60_000;
 
@@ -330,11 +333,11 @@ final class MemGive {
     looked = lookedOn = false;
     fails = 0;
     missed = null;
-    io.log(LogDigest.LOOK + "开机后 " + SETTLE_MS / 1000 + " 秒内先不看");
+    io.log(LogDigest.LOOK + "开机后在前台 " + SETTLE_MS / 1000 + " 秒、在后台 " + BACK_SETTLE_MS / 1000 + " 秒内先不看");
     bootedAt = SystemClock.elapsedRealtime();
     ctx.registerComponentCallbacks(trim);
     ((Application) ctx).registerActivityLifecycleCallbacks(shown);
-    h.postDelayed(poll, SETTLE_MS);
+    h.postDelayed(poll, BACK_SETTLE_MS);
   }
 
   /**
@@ -362,7 +365,7 @@ final class MemGive {
   private synchronized void soon(long ms) {
     if (!on || quit) return;
     eager = SystemClock.elapsedRealtime() + EAGER_MS;
-    long first = bootedAt + SETTLE_MS - SystemClock.elapsedRealtime();
+    long first = bootedAt + BACK_SETTLE_MS - SystemClock.elapsedRealtime();
     h.removeCallbacks(poll);
     h.postDelayed(poll, Math.max(ms, first));
   }
@@ -383,9 +386,17 @@ final class MemGive {
     }
   }
 
+  /** 在前台、开机后还没过那么久：还差多少毫秒；不用等是 0 或负数 */
+  private long settling(Phone p) {
+    return p.back ? 0 : bootedAt + SETTLE_MS - SystemClock.elapsedRealtime();
+  }
+
   /** 下一眼隔多久 */
   private long pace() {
     if (!prefs.getBoolean(PREF, true)) return POLL_MS;
+    long wait = last == null ? 0 : settling(last);
+    // 还不能要，剩得少也不用看勤：只看有没有切到后台，到时候准时看一眼
+    if (wait > 0 && SystemClock.elapsedRealtime() >= eager) return Math.min(POLL_MS, wait);
     return SystemClock.elapsedRealtime() < eager || last != null && (last.back || Gate.near(last)) ? FAST_MS : POLL_MS;
   }
 
@@ -409,6 +420,7 @@ final class MemGive {
     }
     long now = SystemClock.elapsedRealtime();
     Phone p = see(now);
+    if (settling(p) > 0) return true;  // 不算看过：第一眼没记，系统说过内存低（pressed）也还记着
     long sys = p.sys;
     boolean knocked = pressed, relaxed = Gate.relaxed(p);
     if (knocked) p = new Phone(p.avail, p.total, p.threshold, true, p.back);
@@ -438,10 +450,12 @@ final class MemGive {
     pressed = false;
     String head = LOG + Gate.why(level) + "（可用 " + p.avail + " MB / 共 " + p.total + " MB"
         + (level == Gate.SUDDEN ? "，几秒里少了 " + drop + " MB" : level == Gate.LIMIT ? "，虚拟机占 " + held + " MB" : "") + (p.back ? "，App 在后台" : "") + "）";
+    String ask = Gate.ask(level, p, held);
+    if (now - bootedAt < SETTLE_MS) ask = ask.replace("cache=512", "cache=256");  // 刚开完机，丢掉的缓存多半马上又要读回来：少丢，空闲的照还
     lastAt = now;
     GuestShell.Res r;
     try {
-      r = io.run(script(Gate.ask(level, p, held)));
+      r = io.run(script(ask));
     } catch (IOException e) {  // 控制台没反应、虚拟机停了
       gate.did(level, p.back, -1, SystemClock.elapsedRealtime());
       if (knocked) pressed = true;
