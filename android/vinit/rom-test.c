@@ -221,7 +221,7 @@ static int t_exec(const char *path, char *const argv[]) {
         CHECK(same("/system_ext/etc/vintf/blank.me", "") && strlen(cat("/system_ext/etc/vintf/manifest.xml")) > 50, "换成空的");
         CHECK(at(mounts, ROM_SYSRQ, m) == 1 && strstr(m, "- tmpfs "), "%s", m);
         CHECK(!stat(ROM_SYSRQ, &st) && S_ISREG(st.st_mode) && !st.st_size && !chmod(ROM_SYSRQ, 0220), "要是能改权限的空文件");
-        CHECK(strstr(cat("/system/etc/init/hw/init.rc"), "on shutdown\n    umount " ROM_SYSRQ "\n\non property:oplus.opex.done=1\n    rm /cache/recovery/opex_update\n") && strstr(cat("/system/etc/init/hw/init.rc"), "on init\n"), "关机时要拿掉");
+        CHECK(strstr(cat("/system/etc/init/hw/init.rc"), "on shutdown\n    umount " ROM_SYSRQ "\n\non property:oplus.opex.done=1\n    rm /cache/recovery/opex_update\n\non property:oplus.opex.finish=1\n    rm /cache/recovery/opex_update\n") && strstr(cat("/system/etc/init/hw/init.rc"), "on init\n"), "关机时要拿掉");
         CHECK(!at(mounts, "/vndksrc", m) && access("/vndksrc", F_OK), "盘不该在循环里挂");
         const char *x = cat("/system_ext/etc/vintf/manifest.xml");
         const char *v = strstr(x, "    <vendor-ndk>\n        <version>34</version>\n    </vendor-ndk>\n</manifest>\n");

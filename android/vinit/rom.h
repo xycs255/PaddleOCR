@@ -400,8 +400,10 @@ static void rom_done(void) { say("rom done ok=%d warn=%d fail=%d", rom_ok, rom_w
 
 static void rom_rc(void) {
     // opex 是 OPLUS 单独更新的小包。上次装过哪些记在 /metadata 里，我们的是内存盘，关机就没了，所以每次开机它都写下「刚更新过」，
-    // 包管理就照系统升级来一遍：清所有应用的代码缓存、重收证书、重新编译。它写完（opex.done）、包管理还没读，在这中间删掉
-    static const char RC[] = "on shutdown\n    umount " ROM_SYSRQ "\n\non property:oplus.opex.done=1\n    rm /cache/recovery/opex_update\n";
+    // 包管理就照系统升级来一遍：清所有应用的代码缓存、重收证书、重新编译。包管理读它之前删掉。
+    // 它先设 opex.done 再写，写齐了才设 opex.finish；属性触发要等 init 走到 late-init 末尾，实际都在写完以后。两处都删，不赌先后
+    static const char RC[] = "on shutdown\n    umount " ROM_SYSRQ "\n\non property:oplus.opex.done=1\n    rm /cache/recovery/opex_update\n"
+        "\non property:oplus.opex.finish=1\n    rm /cache/recovery/opex_update\n";
     cover_file_try(ROM_SYSRQ, "sysrq", "");
     append_file("/system/etc/init/hw/init.rc", "init-rom.rc", RC, sizeof RC - 1);
 }

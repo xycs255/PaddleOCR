@@ -84,7 +84,7 @@ P=$(pidof system_server | cut -d' ' -f1)
   S 系统服务启动到哪
   $T logcat -d -b system -v threadtime | grep -F -e SystemServerTiming -e 'SystemServer' | tail -15 | cut -c1-200
   S 内核
-  grep -E '^(kvm_head|kvm|shoot)' /proc/cohost 2>/dev/null | cut -c1-300
+  grep -E '^(kvm_head|user_drops|sigio)' /proc/cohost 2>/dev/null | cut -c1-300
   ls /sys/devices/system/cpu/cpufreq /cache/recovery 2>&1 | head -12
   S 用 CPU 多的
   $T top -b -n 1 -m 15 2>/dev/null | head -25 | cut -c1-160

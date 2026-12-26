@@ -180,7 +180,8 @@ int main() {
         CHECK(take() == "-camera:name=back " && vmgfx_cam_frame(cam, g.base, 640, 480, 1, nullptr) == -1);
         // 指纹驱动：连着，什么都不说，也不惊动 App。断开的话它马上再连，占满一个核。别的不认识的照旧断开
         g.open(31, "fingerprintlisten"), g.open(32, "nobody");
-        CHECK(g.read() == "32[断] " && take().empty());
+        const std::string fp = g.read();  // 前面关掉相机时的那句「断」也在里面
+        CHECK(fp.find("32[断]") != std::string::npos && fp.find("31") == std::string::npos && take().empty());
         g.vs(31, 4);
         CHECK(take().empty());
         // goldfish pipe 那条路（安卓 11）
