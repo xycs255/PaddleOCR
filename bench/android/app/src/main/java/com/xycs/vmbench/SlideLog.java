@@ -1,0 +1,333 @@
+package com.xycs.vmbench;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * 滑动卡不卡（docs/refresh-rate.md §7）：渲染器一次滑动给一行（android/gfx/slidelog.h 的 slideLine），这里认它、加起来、写成人看的。
+ * 诊断摘要的「滑动」一节和开发者选项的「滑动测试」都从这里出。纯 Java，不碰安卓。不是线程安全的。
+ */
+final class SlideLog {
+  /** last.log 里一次滑动一行，前面这几个字 */
+  static final String PREFIX = "滑动记录：";
+  static final int MAX = 1500, KEEP = 10;
+
+  /** 迟到的一帧怪谁：代号、短名、说给用户听的 */
+  private static final String[][] WHY = {
+      {"app", "应用", "虚拟机里的应用没画出新的一帧"},
+      {"comp", "合成", "应用画好了，虚拟机的合成服务没赶上"},
+      {"guest", "虚拟机", "虚拟机这一帧交晚了（分不清是应用还是合成服务）"},
+      {"queue", "排队", "渲染器还在忙上一件事，这一帧排队了"},
+      {"draw", "渲染", "渲染器画这一帧慢了"},
+      {"gpu", "显卡", "手机的显卡没画完"},
+      {"window", "交窗口", "交给手机的窗口时等住了"},
+      {"phone", "手机", "画好了，手机晚了才显示"},
+      {"drop", "被丢", "画好了，手机没有显示它"},
+      {"beat", "没对齐", "每一段都没慢，是画面的节奏和手机的刷新没对上"},
+  };
+
+  static String why(String code) {
+    for (String[] w : WHY) if (w[0].equals(code)) return w[2];
+    return code;
+  }
+
+  private static String shortWhy(String code) {
+    for (String[] w : WHY) if (w[0].equals(code)) return w[1];
+    return code;
+  }
+
+  /** 最慢的几帧里的一帧，毫秒；小于 0 = 拿不到 */
+  static final class Bad {
+    double at, gap, come, queue, draw, window, gpu, phone;
+    String why;
+  }
+
+  static final class Slide {
+    int n, ms, hold, want, got, miss, drop, same, crowd, late, pause, pauseMax, unknown;
+    int guest, phone0, phone1, timer;
+    boolean real, cut, seesApp, seesGpu;
+    double p50, p90, p99, max, first, come;
+    final int[] why = new int[WHY.length];
+    final List<Bad> bad = new ArrayList<>();
+
+    /** 少了几次新画面。每一帧都只晚一点点时没有哪个间隔算迟到，加起来还是少了 */
+    int lost() {
+      return Math.max(miss, want - got - unknown);
+    }
+  }
+
+  /** 认不出来返回 null。line 不带 {@link #PREFIX} */
+  static Slide parse(String line) {
+    try {
+      Map<String, String> m = new HashMap<>();
+      for (String kv : line.trim().split(" ")) {
+        int i = kv.indexOf('=');
+        if (i > 0) m.put(kv.substring(0, i), kv.substring(i + 1));
+      }
+      Slide s = new Slide();
+      s.n = num(m, "n");
+      s.ms = num(m, "ms");
+      s.hold = num(m, "hold");
+      s.real = num(m, "real") == 1;
+      s.want = num(m, "want");
+      s.got = num(m, "got");
+      s.miss = num(m, "miss");
+      s.drop = num(m, "drop");
+      s.same = num(m, "same");
+      s.crowd = num(m, "crowd");
+      s.late = num(m, "late");
+      s.unknown = num(m, "unk");
+      s.cut = num(m, "cut") == 1;
+      String[] p = m.get("pause").split(":");
+      s.pause = Integer.parseInt(p[0]);
+      s.pauseMax = Integer.parseInt(p[1]);
+      String[] g = m.get("gap").split("/");
+      s.p50 = Double.parseDouble(g[0]);
+      s.p90 = Double.parseDouble(g[1]);
+      s.p99 = Double.parseDouble(g[2]);
+      s.max = Double.parseDouble(g[3]);
+      s.first = Double.parseDouble(m.get("first"));
+      s.come = Double.parseDouble(m.get("come"));
+      s.seesApp = m.get("see").charAt(0) == '1';
+      s.seesGpu = m.get("see").charAt(1) == '1';
+      String[] h = m.get("hz").split("/");
+      s.guest = Integer.parseInt(h[0]);
+      s.phone0 = Integer.parseInt(h[1]);
+      s.phone1 = Integer.parseInt(h[2]);
+      s.timer = Integer.parseInt(h[3]);
+      if (!"-".equals(m.get("why")))
+        for (String x : m.get("why").split(",")) {
+          String[] kv = x.split(":");
+          for (int i = 0; i < WHY.length; i++) if (WHY[i][0].equals(kv[0])) s.why[i] = Integer.parseInt(kv[1]);
+        }
+      if (m.get("bad") != null)
+        for (String x : m.get("bad").split(",")) {
+          String[] v = x.split(":");
+          Bad b = new Bad();
+          b.at = Double.parseDouble(v[0]);
+          b.gap = Double.parseDouble(v[1]);
+          b.why = v[2];
+          b.come = Double.parseDouble(v[3]);
+          b.queue = Double.parseDouble(v[4]);
+          b.draw = Double.parseDouble(v[5]);
+          b.window = Double.parseDouble(v[6]);
+          b.gpu = Double.parseDouble(v[7]);
+          b.phone = Double.parseDouble(v[8]);
+          s.bad.add(b);
+        }
+      return s;
+    } catch (RuntimeException e) {  // 日志被截断了
+      return null;
+    }
+  }
+
+  private static int num(Map<String, String> m, String k) {
+    return Integer.parseInt(m.get(k));
+  }
+
+  private final ArrayDeque<Slide> last = new ArrayDeque<>();
+  private Slide worst;
+  private int slides, real, want, got, miss, drop, late, crowd, noisy, faster;
+  private long ms;
+  private double max;
+  private final int[] why = new int[WHY.length];
+  private final List<Double> firsts = new ArrayList<>(), p50 = new ArrayList<>(), p99 = new ArrayList<>();
+
+  void add(String line) {
+    Slide s = parse(line);
+    if (s != null) add(s);
+  }
+
+  void add(Slide s) {
+    slides++;
+    if (s.real) real++;
+    want += s.want;
+    got += s.got;
+    miss += s.lost();
+    drop += s.drop;
+    late += s.late;
+    crowd += s.crowd;
+    if (s.guest > 0 && s.come > 0 && s.come < 750.0 / s.guest) faster++;
+    ms += s.ms;
+    max = Math.max(max, s.max);
+    if (s.pause > 0) noisy++;
+    for (int i = 0; i < why.length; i++) why[i] += s.why[i];
+    if (firsts.size() < 10_000) {  // 一直滑也不能一直长
+      if (s.first >= 0) firsts.add(s.first);
+      p50.add(s.p50);
+      p99.add(s.p99);
+    }
+    last.addLast(s);
+    if (last.size() > KEEP) last.removeFirst();
+    if (s.late > 0 && (worst == null || worse(s, worst)))
+      worst = s;
+  }
+
+  private static boolean worse(Slide a, Slide b) {
+    long x = a.lost() * (long) b.want, y = b.lost() * (long) a.want;
+    return x > y || x == y && a.max > b.max;
+  }
+
+  boolean isEmpty() {
+    return slides == 0;
+  }
+
+  int count() {
+    return slides;
+  }
+
+  /** 一百次刷新里少了几次新画面 */
+  double lost() {
+    return want == 0 ? 0 : 100.0 * miss / want;
+  }
+
+  static double median(List<Double> v) {
+    if (v.isEmpty()) return -1;
+    double[] a = new double[v.size()];
+    for (int i = 0; i < a.length; i++) a[i] = v.get(i);
+    Arrays.sort(a);
+    return a[a.length / 2];
+  }
+
+  /** 每次滑动的 P99 里居中的那个，毫秒 */
+  double p99() {
+    return median(p99);
+  }
+
+  double max() {
+    return max;
+  }
+
+  /** 手指动到画面动，毫秒，居中的；-1 = 拿不到 */
+  double latency() {
+    return median(firsts);
+  }
+
+  private int top() {
+    int t = 0;
+    for (int i = 1; i < why.length; i++) if (why[i] > why[t]) t = i;
+    return t;
+  }
+
+  /** 一句话：顺不顺，主要怪谁 */
+  String verdict() {
+    if (slides == 0) return "没有滑动";
+    String how = lost() < 2 ? "滑得顺" : lost() < 8 ? "有点卡" : "卡";
+    String s = how + "：每 100 次刷新少 " + one(lost()) + " 次新画面";
+    if (late == 0) return s + (lost() < 2 ? "。" : "，没有哪一帧特别晚，是一直出得慢。");
+    int t = top();
+    s += "，" + (why[t] * 2 > late ? "主要是" : "最多的是") + WHY[t][2] + "（" + late + " 次里 " + why[t] + " 次）。";
+    return s;
+  }
+
+  /** 迟到的都怪谁，从多到少：「应用 80、合成 12」 */
+  private static String whys(int[] why, int most) {
+    StringBuilder b = new StringBuilder();
+    int[] w = why.clone();
+    for (int k = 0; k < most; k++) {
+      int t = 0;
+      for (int i = 1; i < w.length; i++) if (w[i] > w[t]) t = i;
+      if (w[t] == 0) break;
+      b.append(b.length() == 0 ? "" : "、").append(WHY[t][1]).append(' ').append(w[t]);
+      w[t] = 0;
+    }
+    return b.toString();
+  }
+
+  String whys() {
+    return whys(why, why.length);
+  }
+
+  private static String hz(Slide s) {
+    return "虚拟机 " + or(s.guest) + "，手机屏幕 " + or(s.phone0) + (s.phone1 != s.phone0 ? "→" + s.phone1 : "") + "，渲染器定时 " + s.timer + " Hz";
+  }
+
+  private static String or(int v) {
+    return v > 0 ? "" + v : "不知道";
+  }
+
+  /** 诊断摘要的「滑动」一节；没有滑动过是空的。加起来不超过 {@link #MAX} 个字（一行多算一个换行） */
+  List<String> lines() {
+    List<String> o = new ArrayList<>();
+    if (slides == 0) return o;
+    o.add(verdict());
+    double lat = latency();
+    o.add("一共 " + slides + " 次 " + one(ms / 1000.0) + " 秒：该有 " + want + " 帧，上屏 " + got + "，少了 " + miss + "，手机丢 "
+        + (real > 0 ? "" + drop : "拿不到") + "；间隔超过 1.5 帧 " + late + " 次" + (late > 0 ? "（" + whys() + "）" : "")
+        + (crowd > 0 ? "，挤在一起（不到半帧）" + crowd + " 次" : "")
+        + "；手指动到画面动 " + (lat < 0 ? "拿不到" : one(lat) + " ms"));
+    if (real < slides) o.add((real == 0 ? "" : (slides - real) + " 次") + "真正上屏的时刻手机没说，按交给手机的时刻算（之后手机丢没丢看不出来）");
+    if (faster > 0) o.add(faster + " 次里虚拟机交帧比它说的刷新率快得多：两边的刷新率没对上，画面会一步长一步短");
+    if (noisy > 0) o.add(noisy + " 次松手后停了 0.25 秒以上又动：可能是滑完了，没算进去");
+    List<String> tail = new ArrayList<>();
+    Slide w = worst;
+    if (w != null && !w.bad.isEmpty()) {
+      tail.add("最卡的是第 " + w.n + " 次，最慢的几帧（第几毫秒：隔多久｜虚拟机交帧间隔、排队、渲染、交窗口、显卡、等上屏）");
+      for (Bad b : w.bad)
+        tail.add(" " + Math.round(b.at) + "：" + one(b.gap) + "｜" + one(b.come) + " " + ms(b.queue) + " " + ms(b.draw) + " " + ms(b.window) + " "
+            + ms(b.gpu) + " " + ms(b.phone) + "｜" + shortWhy(b.why));
+    }
+    int room = MAX - size(o) - size(tail) - 60;
+    List<String> rows = new ArrayList<>();
+    String was = null;
+    for (Slide s : last) {  // 新的要紧：装不下就从旧的去掉
+      String h = hz(s);
+      rows.add(row(s) + (h.equals(was) ? "" : "｜" + h));
+      was = h;
+    }
+    boolean less = false;
+    while (rows.size() > 1 && size(rows) > room) {
+      rows.remove(0);
+      less = true;
+    }
+    if (less) {
+      String h = "｜" + hz(new ArrayList<>(last).get(last.size() - rows.size()));
+      if (!rows.get(0).endsWith(h) && size(rows) + h.length() <= room) rows.set(0, rows.get(0) + h);
+    }
+    o.add("最近 " + rows.size() + " 次（上屏/该有｜每帧隔多久：中位 P90 P99 最长，毫秒）");
+    o.addAll(rows);
+    o.addAll(tail);
+    return o;
+  }
+
+  private static String row(Slide s) {
+    String w = whys(s.why, 3);
+    return s.n + ") " + one(s.ms / 1000.0) + " 秒 " + s.got + "/" + s.want + "｜" + one(s.p50) + " " + one(s.p90) + " " + one(s.p99) + " " + one(s.max)
+        + (w.isEmpty() ? "" : "｜" + w) + (s.drop > 0 ? "｜丢 " + s.drop : "") + (s.unknown > 0 ? "｜不明 " + s.unknown : "") + (s.cut ? "｜太长，只算了后面" : "");
+  }
+
+  /** 滑动测试那一页的表：名字、数字 */
+  String[][] table() {
+    Slide s = last.peekLast();
+    double lat = latency();
+    return new String[][] {
+        {"少了的画面", one(lost()) + "%（" + miss + " / " + want + "）"},
+        {"上屏的帧", got + " 帧" + (real > 0 ? "，手机丢了 " + drop : "，手机丢没丢拿不到")},
+        {"两帧隔多久", "中位 " + one(median(p50)) + "，P99 " + one(p99()) + "，最长 " + one(max) + " 毫秒"},
+        {"隔得太久", late + " 次" + (late > 0 ? "：" + whys() : "")},
+        {"手指动到画面动", lat < 0 ? "拿不到" : one(lat) + " 毫秒"},
+        {"刷新率", s == null ? "拿不到" : hz(s)},
+        {"时刻从哪来", real == slides ? "手机说的真正上屏的时刻" : "手机没说，按交给手机的时刻算"},
+    };
+  }
+
+  private static int size(List<String> l) {
+    int n = 0;
+    for (String s : l) n += s.length() + 1;
+    return n;
+  }
+
+  private static String ms(double v) {
+    return v < 0 ? "拿不到" : one(v);
+  }
+
+  static String one(double v) {
+    String s = String.format(Locale.ROOT, "%.1f", v);
+    return s.endsWith(".0") ? s.substring(0, s.length() - 2) : s;
+  }
+}

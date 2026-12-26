@@ -183,6 +183,7 @@ public final class VmEngine {
   public final RomScan rom;
   /** 开发者选项的「性能探针」 */
   public final KPerfRun kperf = new KPerfRun(this);
+  public final SlideTest slideTest = new SlideTest(this);
   public final RomImport romImport;
   // 复制 / 修补等后台活：同时只有一件（runJob）。jobAll > 0 时有进度；jobCancel 由做事的代码在循环里看
   public volatile String job;
@@ -2311,6 +2312,11 @@ public final class VmEngine {
   public void note(String msg) {
     writeLog(msg);
     post(msg);
+  }
+
+  /** 只进日志文件，不上界面 */
+  void logOnly(String msg) {
+    writeLog(msg);
   }
 
   /** 客户机的 vsync 频率（Hz）：开着机就是它现在真正的（换刷新率会变），没开机按「附加内核参数」；没写 androidboot.qemu.vsync= 就是 60 */

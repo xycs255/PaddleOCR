@@ -26,7 +26,7 @@ int vmgfx_set_display_modes(int width, int height, const int* fps, int count, in
 // 画面还是只有 60 帧。没有虚拟机连着时不管；每台连上时先回到 60。
 void vmgfx_set_vsync(int hz);
 // 这个库有哪些后加的功能：1 = 录屏，2 = 横的显示窗口里把画面转正，4 = 显示模式表，8 = 传感器和定位，16 = 相机，32 = 虚拟基带，64 = vmgfx_vsync，
-// 128 = 触摸的时刻（老库没有这个函数，调用方当 0）
+// 128 = 触摸的时刻，256 = 滑动时逐帧记录（老库没有这个函数，调用方当 0）
 int vmgfx_caps(void);
 // 手机的传感器、定位给虚拟机。虚拟机里的驱动连过来、说话、断开时调 fn（在 vmgfx_run 的线程里，拿着锁：里面不能等别的线程）：
 //   text 在 OPEN / CLOSE 时是服务名（sensors、vmsens、gps、camera、camera:name=…），MSG 时是驱动说的那句话。id 是这条连接，断开后不再用。
@@ -64,6 +64,12 @@ int vmgfx_input(const void* events, int count);
 // CLOCK_MONOTONIC 纳秒。画面显示着时每秒左右报一次，刷新率变了马上报；5 秒不报，虚拟机就退回自己的定时器。
 // 虚拟机没连上、周期不合理返回 -1
 int vmgfx_vsync(long long deadline, long long period);
+// 滑动时逐帧记录（slidelog.h，docs/refresh-rate.md §7）：手指按着和松手后 1 秒里，每一帧在各段的时刻记在固定大小的环里。
+// on：1 = 记，0 = 不记（一开始是这样），-1 = 不改。phone_mhz 是手机屏幕现在的刷新率（毫赫），guest_hz 是客户机的，0 = 不知道。
+// 每次按下以前说一次；按着的时候手机换了刷新率，再说一次
+void vmgfx_slide_on(int on, int phone_mhz, int guest_hz);
+// 滑完 1.3 秒以上、还没取过的，一次滑动一行（slideLine() 的格式）。算账在叫它的线程上做，别在画面、界面的线程上叫。返回写入长度
+int vmgfx_slides(char* out, int size);
 // 渲染器统计（opengles 收发量、往返时间），写进 out，取一次清零一次。返回写入长度。
 int vmgfx_stats(char* out, int size);
 // 缓冲服务（docs/gpu-turnip.md §3.6）：在 path（unix socket 路径或 "@抽象名"）上等虚拟机内核来要 ColorBuffer 的

@@ -553,6 +553,7 @@ public final class LogDigest {
     }
 
     private final Mem mem = new Mem();
+    private final SlideLog slides = new SlideLog();
 
     void feed(String raw) {
       n++;
@@ -570,6 +571,10 @@ public final class LogDigest {
       }
       if (raw.startsWith(GIVE)) {
         mem.gave(raw, seenTs);
+        return;
+      }
+      if (raw.startsWith(SlideLog.PREFIX)) {
+        slides.add(raw.substring(SlideLog.PREFIX.length()));
         return;
       }
 
@@ -801,6 +806,9 @@ public final class LogDigest {
       section(out, "关机", shut.lines(), Shut.MAX);
       cap += out.length() - before;  // 只有真出了事才有，别的节不用为它让
       section(out, "手机内存", mem.lines(small), Mem.MAX);  // 每份摘要都有，算在总长里
+      before = out.length();
+      section(out, "滑动", slides.lines(), SlideLog.MAX);
+      cap += out.length() - before;  // 滑过才有，别的节不用为它让
       section(out, "里程碑", milestoneLines(), 2300);
       // 调用方要插的段很长时（直通时崩溃：调用链加 /proc/kgslpt）留给这里的只有 8000 字：前面几节让一让，「最后」和「出错行」总要有
       boolean lean = cap < 12_000;

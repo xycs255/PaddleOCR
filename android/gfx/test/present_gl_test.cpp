@@ -4,11 +4,17 @@
 //   present_gl_test off     开关没开：不许有图层
 //   present_gl_test on      每一帧都要从图层送
 //   present_gl_test fail    FAKE_SC_FAIL / FAKE_AHB_FAIL 设了某种失败：要退回窗口，画面不能断、不能旧
+#include <dirent.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <linux/sync_file.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -71,6 +77,31 @@ static uint32_t num(const std::string& r) {
 template <class F> static F* sym(const char* n) { return (F*)dlsym(RTLD_DEFAULT, n); }
 static int (*scScreen)(void*, int, int, uint32_t*);
 static int (*scShown)();
+
+// 假栅栏不是真的 sync_file：渲染器来问什么时候响的，由 fake_ahb.cpp 答
+extern "C" int ioctl(int f, unsigned long what, ...) noexcept {
+    va_list a;
+    va_start(a, what);
+    void* p = va_arg(a, void*);
+    va_end(a);
+    if (what != SYNC_IOC_FILE_INFO) return (int)syscall(SYS_ioctl, f, what, p);
+    static auto* at = sym<int64_t(int)>("fake_fence_time");
+    const int64_t t = at ? at(f) : -1;
+    if (t < 0) return errno = ENOTTY, -1;
+    auto* i = (sync_file_info*)p;
+    i->status = t > 0;
+    if (i->num_fences && i->sync_fence_info) ((sync_fence_info*)(uintptr_t)i->sync_fence_info)->timestamp_ns = t;
+    i->num_fences = 1;
+    return 0;
+}
+static int openFds() {
+    int n = 0;
+    if (DIR* d = opendir("/proc/self/fd")) {
+        while (readdir(d)) n++;
+        closedir(d);
+    }
+    return n;
+}
 
 constexpr int W = 180, H = 320;
 static Display* x;
@@ -155,6 +186,63 @@ static void frame(int shift) {
     memcpy(h, r.data(), 16);
     CHECK(h[0] || h[1]);
     call(OP_rcDestroySyncKHRAsync, {h[0], h[1]}, 0);
+}
+
+// 手指上划，松手，一直在出帧：滑动的账（slidelog.h）要和真的送了多少帧对得上，手机肯不肯说上屏的时刻都要老实
+static void touch(int phase, int y) {
+    struct { uint16_t type, code; int32_t value; } e[6];
+    int n = 0;
+    e[n++] = {3, 0x2f, 0};
+    if (phase == 0) e[n++] = {3, 0x39, 7};
+    if (phase == 2) e[n++] = {3, 0x39, -1}, e[n++] = {1, 0x14a, 0};
+    else e[n++] = {3, 0x35, 9000}, e[n++] = {3, 0x36, y};
+    if (phase == 0) e[n++] = {1, 0x14a, 1};
+    e[n++] = {0, 0, 0};
+    CHECK(vmgfx_input(e, n) == 0);
+}
+static int field(const std::string& l, const char* k) {
+    const size_t i = l.find(std::string(k) + "=");
+    return i == std::string::npos ? -999 : atoi(l.c_str() + i + strlen(k) + 1);
+}
+static void slide(bool direct, bool on) {
+    for (int i = 0; i < 100; i++) frame(i);  // 前面留下的栅栏都收完
+    usleep(300000);
+    const int fds = openFds();
+    vmgfx_slide_on(on, 120000, 60);
+    touch(0, 20000);
+    usleep(20000);
+    for (int f = 0; f < 40; f++) {
+        if (f < 20) touch(1, 19000 - f * 500);
+        if (f == 20) touch(2, 0);
+        call(OP_rcFlushWindowColorBufferAsync, {0}, 0);
+        frame(f % 25 == 24 ? 23 * 3 : f * 3);
+        call(OP_rcGetFBParam, {1}, 4);
+        usleep(f == 30 ? 90000 : 16000);
+    }
+    char b[4096];
+    CHECK(vmgfx_slides(b, sizeof b) == 0);  // 还没完
+    usleep(1300000);
+    vmgfx_slides(b, sizeof b);
+    const std::string l = b;
+    printf("滑动 %s", l.c_str());
+    if (!on) {
+        CHECK(l.empty());
+        return;
+    }
+    const bool egl = getenv("FAKE_FRAME_TIMES") && !direct;
+    CHECK(vmgfx_slides(b, sizeof b) == 0);
+    CHECK(field(l, "n") == 1 && field(l, "same") == 1 && field(l, "come") >= 16);
+    CHECK(field(l, "real") == (direct || egl));
+    CHECK(l.find("hz=60/120/120/60") != std::string::npos);
+    CHECK(l.find(direct || egl ? "see=11" : "see=10") != std::string::npos);
+    const int got = field(l, "got"), drop = field(l, "drop"), unk = field(l, "unk");
+    CHECK(got + drop + unk <= 39 && got + drop + unk >= (direct || egl ? 35 : 39));
+    if (egl) CHECK(drop >= 4 && drop <= 6 && unk == 0);
+    if (!direct && !egl) CHECK(drop == 0 && got == 39);
+    CHECK(field(l, "late") >= 1);  // 第 30 帧以后停了 90 毫秒
+    for (int i = 0; i < 20; i++) frame(i), usleep(5000);
+    usleep(300000);
+    CHECK(openFds() <= fds + 4);  // 栅栏都关了
 }
 
 int main(int argc, char** argv) {
@@ -248,6 +336,7 @@ int main(int argc, char** argv) {
     picture("快画以后");
     if (on) CHECK(gOnLayer && scShown() - shown0 > 70);
     if (mode == "off" && scShown) CHECK(scShown() == 0);
+    if (on || mode == "off") slide(on, !getenv("SLIDE_OFF"));
     vmgfx_set_window(nullptr, 0, 0);
     if (scScreen) {
         scScreen(id(win), W, H, std::vector<uint32_t>(W * H).data());

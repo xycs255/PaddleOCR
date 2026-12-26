@@ -129,6 +129,16 @@ extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_nativeVsync(JNIEnv
     return vmgfx_vsync(deadline, period);
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_xycs_vmbench_VmGfx_nativeSlideOn(JNIEnv*, jclass, jint on, jint phone, jint guest) {
+    vmgfx_slide_on(on, phone, guest);
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_xycs_vmbench_VmGfx_nativeSlides(JNIEnv* env, jclass) {
+    char buf[8192];  // 只有 ASCII；一行五六百字节
+    vmgfx_slides(buf, sizeof(buf));
+    return env->NewStringUTF(buf);
+}
+
 extern "C" JNIEXPORT jint JNICALL Java_com_xycs_vmbench_VmGfx_nativePaintWindow(JNIEnv*, jclass) { return vmgfx_paint_window(); }
 
 // 缓冲服务（/dev/vmbuf 的宿主一端），见 vmgfx.h

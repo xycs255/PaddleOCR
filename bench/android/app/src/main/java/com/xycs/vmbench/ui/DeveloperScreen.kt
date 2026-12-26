@@ -216,6 +216,11 @@ private fun GfxSection(changed: () -> Unit) {
         p.edit().putBoolean(VmGfx.DIRECT_PREF, it).apply()
         changed()
       })
+    ToggleRow("记下每次滑动", "默认开，只记不改画面。滑的时候记下每一帧在哪一段耽误了，诊断摘要里的「滑动」就是它。改了马上生效",
+      p.getBoolean(SlideWatch.PREF, true), {
+        p.edit().putBoolean(SlideWatch.PREF, it).apply()
+        changed()
+      })
     ToggleRow("画面里显示测流畅度", "画面的「工具」里多一个「测流畅度」", p.getBoolean("smoothBtn", false), {
       p.edit().putBoolean("smoothBtn", it).apply()
       changed()
@@ -248,6 +253,8 @@ private fun TestSection() {
     ListRow("机制测试", "宿主和虚拟机内核的系统调用、缺页、进程切换", icon = Ic.Gauge, chevron = true, onClick = { AppState.go(Route.Bench) })
     ListRow(KPerf.TITLE, if (e.kperf.busy) "测着…" else if (e.kperf.watching) "正在看虚拟机的线程…" else "不开虚拟机，量几件决定内核下一步怎么改的事（约一分半）", icon = Ic.Gauge,
       chevron = true, onClick = { AppState.go(Route.KPerf) })
+    ListRow(SlideTest.TITLE, "App 自己上下滑 20 秒，看卡在哪一段；改设置前后各测一次就能比", icon = Ic.Gauge, chevron = true,
+      onClick = { AppState.go(Route.SlideTest) })
     ListRow("M0 基准", if (e.perfBusy) "测着…" else "在虚拟机里测并和手机对比：速度、空着时的 CPU、应用冷启动（约一分半）", icon = Ic.Gauge,
       enabled = e.booted() && !e.perfBusy, chevron = true, onClick = { e.perfRun() })
     ListRow("M0 基准（仅手机）", if (e.perfBusy) "测着…" else "不用开虚拟机，先量手机基线（虚拟机要先关机）", icon = Ic.Gauge,
