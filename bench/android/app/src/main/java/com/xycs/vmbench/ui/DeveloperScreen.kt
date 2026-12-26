@@ -83,6 +83,11 @@ private fun BootSection(changed: () -> Unit) {
         p.edit().putBoolean(VmEngine.LEAN_PREF, on).apply()
         changed()
       })
+    ToggleRow(GuestRefresh.PIN_TITLE, "默认开，还没在手机上验证过。只管导入的一加、OPPO、realme 系统。它们会按触摸、切换应用自己换刷新率，虚拟机和手机就对不上，滑动一顿一顿的。开着时让系统一直用虚拟机设置里选的那一档，自动就是手机现在的刷新率（会改系统设置里的「屏幕刷新率」），被换掉了会改回来。关掉就放回系统原来的设置，只在日志里记下它换成了多少。下次开机生效",
+      p.getBoolean(GuestRefresh.PIN_PREF, true), { on ->
+        p.edit().putBoolean(GuestRefresh.PIN_PREF, on).apply()
+        changed()
+      })
     ToggleRow("fork 实验：spawn 自旋", "只在同址模式有效（安全模式下开了也没用）。spawn 握手两边在睡 futex 之前先自旋（cohost_spawn_spin=2000 微秒）。不改 fork 的行为，只改等待方式；多烧一点电，默认关。和下一项分开量：两个一起开时请求方和 spawner 可能抢同一个大核",
       p.getBoolean("forkTune", false), { on ->
         p.edit().putBoolean("forkTune", on).apply()

@@ -15,6 +15,9 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>虚拟机里存的是 min / peak_refresh_rate 两个设置，在 /data 里：没关好就停了的、从快照或备份来的，一开机就可能是上次的高刷新率。
  * 所以每次到桌面先对一遍；正常关机时先放回 60。
+ *
+ * <p>一加、OPPO、realme 的系统里另有两样东西会自己换刷新率，都不看上面两个设置（docs/refresh-rate.md §2.6）。{@link #maker} 说是厂商系统时，
+ * 换的时候先把厂商自己的两个设置定死，换完以后还要隔一阵看一眼：被它改掉了就改回来，改不回来就跟着它走。别的系统不看也不碰。
  */
 final class GuestRefresh {
   /** 虚拟机（引擎实现，测试里换成假的） */
@@ -43,10 +46,29 @@ final class GuestRefresh {
     void changed();
   }
 
+  /** 开发者选项，只管厂商系统，下次开机生效 */
+  static final String PIN_PREF = "romFpsPin", PIN_TITLE = "厂商系统锁定刷新率";
+
   private static final long TIMEOUT_MS = 30_000;
   static final String CLEAR = "service call SurfaceFlinger 1035 i32 -1 >/dev/null 2>&1\n";
   /** 屏幕真正的刷新率：合成服务向 hwc3 问来的周期（--latency 的第一行，纳秒）。mksh 的整数只有 32 位，10^9 加半个周期还放得下 */
   static final String HZ = "hz() { v=$(dumpsys SurfaceFlinger --latency 2>/dev/null | head -n 1); case \"$v\" in ''|0*|*[!0-9]*|??????????*) echo 0;; *) echo $(((1000000000 + v / 2) / v));; esac; }\n";
+
+  /**
+   * 一加安卓 16：--latency 说的是「按多少帧画」，屏幕在 120、它只按 60 画时也说 60，看不出屏幕换了没有。
+   * 屏幕的模式（vsyncRate）要到 --displays 里找。sf 输出「屏幕 画」，hz 只认屏幕：节拍、渲染器和手机都跟屏幕走。没有这一行就照旧看 --latency。
+   */
+  static final String MAKER_HZ = HZ.replace("hz()", "hz0()")
+      + "sf() { dumpsys SurfaceFlinger --displays 2>/dev/null | sed -n 's/.*activeMode[^{]*{fps=\\([0-9]*\\)[^{]*{id=[0-9]*, .*vsyncRate=\\([0-9]*\\).*/\\2 \\1/p' | head -n 1; }\n"
+      + "hz() { set -- $(sf); if [ -z \"$2\" ]; then hz0; else echo $1; fi; }\n";
+  /** 厂商的设置：屏幕刷新率（0 自动、1 90、2 60、3 120、4 144、7 165）；省帧的几样关掉哪些（1 = 触摸和空闲、2 = ADFR、4 = PW，可以加起来） */
+  private static final String RATE = "oplus_customize_screen_refresh_rate", SAVE = "settings_shutdown_adfr_oti";
+  /** 我们动它之前这两个设置是什么（「0,null」），记在虚拟机里 */
+  private static final String WAS = "vmbench_fps_was";
+  /** 换完以后过多久看一眼系统有没有自己又换掉。越看越稀：每看一次要在虚拟机里起几个进程 */
+  static final long[] LOOK_MS = {5000, 30_000, 120_000, 300_000};
+  /** 连着改回几次还是被换掉，就不抢了 */
+  static final int FIX_MAX = 3;
 
   private final Guest guest;
   private final Host host;
@@ -83,6 +105,18 @@ final class GuestRefresh {
   private int lost, switches;
   /** 自检时临时换的；0 = 没有 */
   private int trial;
+  /** 是厂商系统；要不要锁定 */
+  private boolean maker, pin;
+  /** 上次看的时候系统实际的：屏幕、按多少帧画；0 = 没看过或者看不出来 */
+  private int seen, paint;
+  /** 看见它自己换掉几次；连着改回了几次；看到第几档了 */
+  private int drifts, fixes, looks;
+  private long nextLook;
+  /** 改不回来，跟着系统走 */
+  private boolean follow;
+  /** 那时候的目标 */
+  private int followFrom;
+  private String driftSaid;
 
   GuestRefresh(Guest guest, Host host) {
     this.guest = guest;
@@ -94,8 +128,11 @@ final class GuestRefresh {
 
   // ---- 引擎告诉的 ----
 
-  /** 新的一次开机（虚拟机还没起来）。auto 是自动时最高到多少，table 是这次给渲染器的，hz 是开机时的刷新率 */
-  synchronized void boot(String vm, int setting, int auto, int[] table, int how, int hz) {
+  /** 新的一次开机（虚拟机还没起来）。table 是这次给渲染器的，hz 是开机时的刷新率 */
+  synchronized void boot(String vm, int setting, int[] table, int how, int hz) {
+    maker = pin = follow = false;
+    seen = paint = drifts = fixes = looks = 0;
+    driftSaid = null;
     this.vm = vm;
     this.table = table;
     this.how = how;
@@ -106,9 +143,14 @@ final class GuestRefresh {
     notBefore = 0;
     lost = switches = trial = 0;
     dirty = true;
-    rate.auto(auto);
     rate.setting(setting);
     rate.boot(table, hz);
+  }
+
+  /** 这次开的是一加、OPPO、realme 的系统；pin = {@link #PIN_PREF}。在 {@link #boot} 之后说，不说就不是 */
+  synchronized void maker(boolean pin) {
+    maker = true;
+    this.pin = pin;
   }
 
   /** vinit 说 hwc3 的补丁打上了没有；没打上这次就只有开机时的那一种（返回 true）。这次开机没要它打就不听 */
@@ -143,7 +185,14 @@ final class GuestRefresh {
     problem = said = null;
     silent = false;
     notBefore = 0;
-    lost = 0;
+    lost = fixes = 0;
+    follow = false;
+  }
+
+  /** 从头开始隔一阵看一眼 */
+  private void lookSoon() {
+    looks = 0;
+    nextLook = host.now() + LOOK_MS[0];
   }
 
   /** 开机时看一眼手机的屏幕：画面页可能还没打开过 */
@@ -156,12 +205,15 @@ final class GuestRefresh {
     boolean ch;
     synchronized (this) {
       ch = rate.granted() != now || rate.visible() != front;
-      if (front && !rate.visible() && silent) {
+      if (front && !rate.visible() && (silent || follow)) {
         String s = said;
         forgive();
         said = s;
       }
+      if (front && !rate.visible()) lookSoon();
       rate.phone(rates, now, front, host.now());
+      // 跟着系统走的时候手机又降了（省电、发热）：再试一次，不然手机显示不出来的帧白画，还不匀
+      if (front && follow && rate.target() != followFrom && rate.target() < rate.guest()) forgive();
     }
     if (ch) host.changed();
     kick();
@@ -176,14 +228,13 @@ final class GuestRefresh {
 
   /** 画面在前台时向手机要多少；0 = 别管手机（只有一种刷新率） */
   synchronized int hint() {
-    if (how == RefreshRate.LIVE) return table.length > 1 ? rate.want() : 0;
+    if (how == RefreshRate.LIVE) return table.length < 2 ? 0 : follow ? RefreshRate.pick(rate.choices(), rate.guest()) : rate.want();
     return rate.guest() > RefreshRate.BASE ? RefreshRate.pick(rate.choices(), rate.guest()) : 0;
   }
 
   synchronized RefreshRate.View view(boolean running) {
     RefreshRate.View v = new RefreshRate.View();
     v.setting = rate.setting();
-    v.auto = rate.auto();
     v.want = rate.want();
     v.granted = rate.granted();
     v.guest = running ? hz() : 0;
@@ -195,6 +246,11 @@ final class GuestRefresh {
     v.table = table;
     v.choices = rate.choices();
     v.switches = switches;
+    v.maker = maker;
+    v.pin = pin;
+    v.seen = running ? seen : 0;
+    v.paint = running ? paint : 0;
+    v.drifts = drifts;
     return v;
   }
 
@@ -202,7 +258,8 @@ final class GuestRefresh {
   synchronized String beforePowerOff() {
     if (vm == null || !booted || rate.guest() <= RefreshRate.BASE) return "";
     // 有时限：system_server 卡死时会一直等，后面的 reboot 就轮不到了
-    return "timeout 3 settings put --user 0 system min_refresh_rate 60; timeout 3 settings put --user 0 system peak_refresh_rate 60; ";
+    return (locks() ? "timeout 3 settings put --user 0 secure " + RATE + " 2; " : "")
+        + "timeout 3 settings put --user 0 system min_refresh_rate 60; timeout 3 settings put --user 0 system peak_refresh_rate 60; ";
   }
 
   // ---- 做的 ----
@@ -216,28 +273,57 @@ final class GuestRefresh {
     due = ex.schedule(this::step, ms, TimeUnit.MILLISECONDS);
   }
 
+  /** 归我们锁：厂商系统、开关开着、又能边开边换 */
+  private boolean locks() {
+    return maker && pin && how == RefreshRate.LIVE;
+  }
+
   private void step() {
     Object ses = guest.session();
+    if (!stepRate(ses)) stepLook(ses);
+  }
+
+  /** 该换就换。返回 true = 换过了，或者排好了什么时候再来 */
+  private boolean stepRate(Object ses) {
     int to;
     synchronized (this) {
-      if (ses == null || !booted) return;
+      if (ses == null || !booted) return true;
       long wait = rate.next(host.now());
       if (how == RefreshRate.REBOOT && rate.visible()) {
         if (wait > 0) later(wait);
         else host.next(vm, rate.target());
       }
-      if (problem != null) return;
+      if (problem != null) return false;
       if (how != RefreshRate.LIVE) {
         // 开机就定死的：屏幕已经是这个刷新率，但系统默认只按 60 画（90 的话只有 45），设置还是要写一次
-        if (!dirty || rate.guest() <= RefreshRate.BASE) return;
+        if (!dirty || rate.guest() <= RefreshRate.BASE) return false;
         to = rate.guest();
       } else {
-        if (table.length < 2) return;
+        if (table.length < 2) return true;
         to = dirty && !rate.visible() ? RefreshRate.BASE : rate.target();
       }
       if (dirty) wait = 0;
-      if (wait < 0) return;
+      if (wait < 0) return false;
       wait = Math.max(wait, notBefore - host.now());
+      if (wait > 0) {
+        later(wait);
+        return true;
+      }
+    }
+    if (guest.busy() != null) {
+      later(busyMs);
+      return true;
+    }
+    change(ses, to);
+    return true;
+  }
+
+  // ---- 厂商系统：看它有没有自己换掉 ----
+
+  private void stepLook(Object ses) {
+    synchronized (this) {
+      if (!maker || how == RefreshRate.REBOOT || !rate.visible()) return;
+      long wait = nextLook - host.now();
       if (wait > 0) {
         later(wait);
         return;
@@ -247,10 +333,82 @@ final class GuestRefresh {
       later(busyMs);
       return;
     }
-    change(ses, to);
+    GuestShell.Res r;
+    try {
+      r = guest.run(LOOK, TIMEOUT_MS);
+    } catch (IOException e) {
+      r = null;  // 没回话：下次再看
+    }
+    if (guest.session() != ses) return;
+    looked(ses, r == null ? "" : r.outText());
+  }
+
+  /** 看完了。out 的第一行是「屏幕 画」，第二行是几个设置 */
+  private void looked(Object ses, String out) {
+    String[] l = out.split("\n"), w = l[0].trim().split(" ");
+    int is = w.length == 2 ? num(w[0]) : 0, fr = w.length == 2 ? num(w[1]) : 0, was;
+    boolean fix = false, say = false, moved = false;
+    String msg = null;
+    synchronized (this) {
+      looks = Math.min(looks + 1, LOOK_MS.length - 1);
+      nextLook = host.now() + LOOK_MS[looks];
+      was = rate.guest();
+      if (is > 0) {
+        seen = is;
+        paint = fr;
+        boolean screen = Math.abs(is - was) <= 1;
+        if (!screen || Math.abs(fr - was) > 1) {
+          // 屏幕没变、只是少画：节拍没错，只改回一次，不为它跟着走
+          fix = locks() && fixes < (screen ? 1 : FIX_MAX) && !follow;
+          msg = "屏幕刷新率：系统自己换了：以为是 " + was + " Hz，实际屏幕 " + is + " Hz、按 " + fr + " 帧画" + (l.length > 1 ? "（系统里的设置 " + l[1].trim() + "）" : "");
+          if (fix) {
+            fixes++;
+            msg += "，改回来（第 " + fixes + " 次）";
+          } else if (screen) {
+            msg += "，屏幕没变，不管它";
+          } else if (locks()) {
+            // 不抢了：渲染器和手机都跟着它，总比两边各走各的强
+            follow = true;
+            followFrom = rate.target();
+            problem = "系统总是自己换（屏幕 " + is + " Hz、按 " + fr + " 帧画）";
+            msg += "，改回过 " + fixes + " 次还是这样，跟着它走";
+          } else {
+            msg += pin ? "" : "。「" + PIN_TITLE + "」关着，不改它";
+          }
+          if (fix || follow) {
+            moved = is != was;
+            if (moved) rate.switched(is, host.now());
+          }
+          say = !msg.equals(driftSaid);
+          if (say) drifts++;  // 一直没变的只算一次
+          driftSaid = msg;
+        } else {
+          driftSaid = null;
+          if (looks == LOOK_MS.length - 1 && !follow) fixes = 0;  // 稳住好几分钟了
+        }
+        if (follow && Math.abs(is - rate.target()) <= 1) {  // 它自己又回来了
+          follow = false;
+          problem = said = null;
+        }
+      }
+    }
+    if (say) host.note(msg);
+    if (moved) host.vsync(is);
+    if (msg != null) host.changed();
+    if (fix) change(ses, target(), true);
+    else kick();
+  }
+
+  private synchronized int target() {
+    return rate.target();
   }
 
   private void change(Object ses, int to) {
+    change(ses, to, false);
+  }
+
+  /** force = 设置没变也要让系统重新算一遍 */
+  private void change(Object ses, int to, boolean force) {
     int was;
     boolean again = false;
     synchronized (this) {
@@ -260,7 +418,7 @@ final class GuestRefresh {
     Got g = null;
     String why = null;
     try {
-      g = run(to, false);
+      g = run(to, false, force);
       if (g.hz != to) why = g.why(to);
     } catch (IOException e) {
       why = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
@@ -285,11 +443,14 @@ final class GuestRefresh {
       if (why == null) {
         lost = 0;
         dirty = false;
+        lookSoon();
         say = now != was;
         said = null;
       } else {
         problem = why;
         silent = g == null;
+        follow = locks() && g != null;
+        followFrom = to;
         say = !why.equals(said);
         said = why;
       }
@@ -312,12 +473,15 @@ final class GuestRefresh {
     }
   }
 
-  private Got run(int to, boolean stay) throws IOException {
-    boolean clear;
+  private Got run(int to, boolean stay, boolean force) throws IOException {
+    boolean clear, locked;
+    String script;
     synchronized (this) {
       clear = backdoor;
+      locked = locks();
+      script = locked ? pinned(to, force) : maker ? UNPIN + script(to) : script(to);
     }
-    GuestShell.Res r = guest.run((clear ? CLEAR : "") + script(to) + (stay ? "sleep 3\necho later=$(hz)\n" : "") + "exit 0", TIMEOUT_MS);
+    GuestShell.Res r = guest.run((clear ? CLEAR : "") + script + (stay ? "sleep 3\necho later=$(hz)\n" : "") + "exit 0", TIMEOUT_MS);
     Got g = new Got();
     for (String l : r.outText().split("\n")) {
       int eq = l.indexOf('=');
@@ -336,9 +500,9 @@ final class GuestRefresh {
       if (clear) backdoor = false;
       if (!"settings".equals(g.how)) backdoor = true;  // 试过 1035，哪怕没换成
     }
-    // 合成服务给应用的帧率可能被压在屏幕刷新率以下（省电模式），那也不算换成了
+    // 合成服务给应用的帧率可能被压在屏幕刷新率以下（省电模式），那也不算换成了。锁定时不在这里挑：屏幕对了就行，画多少过一会儿再看
     int fr = num(g.render.contains(".") ? g.render.substring(0, g.render.indexOf('.')) : g.render);
-    if (g.hz == to && fr > 0 && Math.abs(fr - to) > 1) throw new IOException("屏幕换到了 " + to + " Hz，但系统只按 " + fr + " 帧画（虚拟机里开了省电模式？）");
+    if (!locked && g.hz == to && fr > 0 && Math.abs(fr - to) > 1) throw new IOException("屏幕换到了 " + to + " Hz，但系统只按 " + fr + " 帧画（虚拟机里开了省电模式？）");
     return g;
   }
 
@@ -375,6 +539,39 @@ final class GuestRefresh {
         + "  [ \"$h\" = $w ] && [ -n \"$r\" ] && [ ${r%%.*} -lt $((w - 1)) ] || break\n"
         + "  n=$((n + 1)); sleep 0.25\ndone\necho render=$r\n";
   }
+
+  /**
+   * 厂商系统、要锁定时的 {@link #script}。先把厂商自己的两个设置定死，再写 min / peak：厂商那个一变，它自己会去写 peak、把大于 60 的 min 清掉，
+   * 所以等它写完我们再写，最后再看一眼 peak 有没有又被改掉。
+   *
+   * <p>省帧的只关「触摸和空闲」（第 0 位）：ADFR 要有面板才起作用，不碰。没有对应档位的（72、100……）厂商那个设成自动，换完靠隔一阵看一眼。
+   * force：两个设置和上次一样时系统不会重新算（DisplayModeDirector 只在结果变了时才告诉合成服务），所以先让范围变一下。
+   */
+  static String pinned(int w, boolean force) {
+    int id = w == 60 ? 2 : w == 90 ? 1 : w == 120 ? 3 : w == 144 ? 4 : w == 165 ? 7 : 0;
+    String s = script(w).replace(HZ, MAKER_HZ)
+        .replace("m=$(dumpsys SurfaceFlinger 2>", "m=$(dumpsys SurfaceFlinger --displays 2>").replace("refreshRate=", "vsyncRate=");
+    int at = s.indexOf("h=$(hz)\n");
+    return s.substring(0, at)
+        + "sget() { settings get --user 0 $1 $2 2>/dev/null; }\nsput() { settings put --user 0 secure $1 $2 >/dev/null 2>&1; }\n"
+        + "a=$(sget secure " + RATE + "); b=$(sget secure " + SAVE + ")\n"
+        + "case \"$(sget global " + WAS + ")\" in *,*) ;; *) settings put --user 0 global " + WAS + " \"$a,$b\" >/dev/null 2>&1;; esac\n"
+        + "case \"$b\" in ''|*[!0-9]*) b=0;; esac\n"
+        + "[ $((b & 1)) = 1 ] || sput " + SAVE + " $((b | 1))\n"
+        + "[ \"$a\" = " + id + " ] || { sput " + RATE + " " + id + "; sleep 1; }\n"
+        + (force ? "put min 0; put peak " + (w == RefreshRate.BASE ? 2 * w : RefreshRate.BASE) + "; sleep 0.5\n" : "")
+        + s.substring(at)
+        + "if [ $how = settings ]; then p=$(sget system peak_refresh_rate); [ \"${p%%.*}\" = $w ] || put peak $w; fi\n";
+  }
+
+  /** 锁定关着：以前锁过就把厂商的两个设置放回原来的，没锁过什么也不做 */
+  static final String UNPIN = "o=$(settings get --user 0 global " + WAS + " 2>/dev/null)\n"
+      + "back() { case \"$2\" in ''|*[!0-9]*) settings delete --user 0 secure $1;; *) settings put --user 0 secure $1 $2;; esac >/dev/null 2>&1; }\n"
+      + "case \"$o\" in *,*) back " + RATE + " \"${o%%,*}\"; back " + SAVE + " \"${o#*,}\"; settings delete --user 0 global " + WAS + " >/dev/null 2>&1; sleep 1;; esac\n";
+
+  /** 看一眼：第一行「屏幕 画」，第二行几个设置（写日志用） */
+  static final String LOOK = MAKER_HZ + "sf\nfor k in 'secure " + RATE + "' 'secure " + SAVE + "' 'system min_refresh_rate' 'system peak_refresh_rate'; do\n"
+      + "  o=\"$o${o:+/}$(settings get --user 0 $k 2>/dev/null)\"\ndone\necho \"$o\"\n";
 
   /** 自检：换到另一档、停 3 秒看它还在不在、再换回来。返回 {SelfCheck 的状态, 说明} */
   Object[] test() throws IOException {
@@ -428,7 +625,7 @@ final class GuestRefresh {
 
   private Got trial(int to, boolean stay) throws IOException {
     host.vsync(Math.max(to, hz()));
-    Got g = run(to, stay);
+    Got g = run(to, stay, false);
     synchronized (this) {
       if (g.hz > 0) trial = g.hz;
     }

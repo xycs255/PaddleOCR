@@ -330,6 +330,7 @@ public class RomImportTest {
     byte[] plan = BootLoader.cpioFile(Arrays.copyOf(rd, iso.indexOf("TRAILER!!!", planAt(rd)) + 14 & ~3), "rom/plan");
     assertNotNull(plan);
     assertEquals("减负默认开", s.rom().plan(true), new String(plan, StandardCharsets.UTF_8));
+    assertTrue("刷新率默认锁定", e.refresh.view(true).maker && e.refresh.view(true).pin);
     assertTrue(new File(e.shareDir(), "romlog/romlog.sh").isFile());
     assertTrue(e.exportLog(), e.exportLog().contains("厂商包 PJD110") && e.exportLog().contains("图形方式：兼容图形"));
   }
@@ -339,7 +340,7 @@ public class RomImportTest {
     stock();
     SystemImport s = install();
     VmConfig c = vm(s);
-    e.store.prefs().edit().putBoolean(VmEngine.LEAN_PREF, false).putString("extraArgs", "um_lock_nap_us=0 vm.rom.bg=0").commit();
+    e.store.prefs().edit().putBoolean(VmEngine.LEAN_PREF, false).putBoolean(GuestRefresh.PIN_PREF, false).putString("extraArgs", "um_lock_nap_us=0 vm.rom.bg=0").commit();
     e.setRunMode(1);
     kernel("exec cat >" + lib + "/in", "init: starting service 'console'...");
     e.start(c);
@@ -350,17 +351,18 @@ public class RomImportTest {
     byte[] plan = BootLoader.cpioFile(Arrays.copyOf(rd, new String(rd, StandardCharsets.ISO_8859_1).indexOf("TRAILER!!!", planAt(rd)) + 14 & ~3), "rom/plan");
     assertEquals(s.rom().plan(false), new String(plan, StandardCharsets.UTF_8));
     assertTrue(e.exportLog().contains("厂商系统减负关着"));
+    assertTrue(e.refresh.view(true).maker && !e.refresh.view(true).pin);
   }
 
-  /** 刷新率自动时按 60，手动选的照给；别的系统不变 */
-  @Test public void autoRefreshIs60() throws Exception {
+  /** 厂商系统和别的一样：自动跟着手机，手动选的照给 */
+  @Test public void autoRefreshFollowsThePhone() throws Exception {
     stock();
     RefreshShadow.modes(60, 90, 120);
     VmConfig c = vm(install()), a = e.store.create("原版");
-    assertEquals(60, e.refreshView(c).want);
-    assertTrue(RefreshRate.text(e.refreshView(c)), RefreshRate.text(e.refreshView(c)).startsWith("厂商系统自动时用 60 Hz，要更高请手动选"));
-    e.setRefresh(c, 120);
     assertEquals(120, e.refreshView(c).want);
+    assertEquals(RefreshRate.text(e.refreshView(a)), RefreshRate.text(e.refreshView(c)));
+    e.setRefresh(c, 60);
+    assertEquals(60, e.refreshView(c).want);
     assertEquals(120, e.refreshView(a).want);
   }
 

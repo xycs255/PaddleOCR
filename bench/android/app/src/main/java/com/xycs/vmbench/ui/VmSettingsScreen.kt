@@ -154,7 +154,7 @@ private fun RefreshRow(c: VmConfig, onDone: () -> Unit) {
 internal fun chooseRefresh(c: VmConfig, onDone: () -> Unit) {
   val v = engine.refreshView(c)
   val hz = listOf(0) + v.choices.toList() + (if (c.refresh != 0 && c.refresh !in v.choices) listOf(c.refresh) else emptyList())
-  val names = hz.map { RefreshRate.name(it, v.auto) + if (it != 0 && it !in v.choices) "（手机现在不支持，用 ${v.want} Hz）" else "" }
+  val names = hz.map { RefreshRate.name(it) + if (it != 0 && it !in v.choices) "（手机现在不支持，用 ${v.want} Hz）" else "" }
   AppState.dialog = DialogSpec("屏幕刷新率", RefreshRate.text(v), "取消", cancel = null, items = names, selected = hz.indexOf(c.refresh), onPick = { i ->
     if (hz[i] != c.refresh) engine.setRefresh(c, hz[i])
     onDone()

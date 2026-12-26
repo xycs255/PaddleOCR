@@ -122,6 +122,12 @@ public class RefreshEngineTest {
     assertEquals(90, e.guestVsyncHz());
   }
 
+  @Test public void stockAndroidIsNotAMakersSystem() throws Exception {
+    kernel("echo sys.boot_completed=1");
+    boot();
+    assertFalse(e.refresh.view(true).maker || e.refresh.view(true).pin);
+  }
+
   @Test public void a60HzPhoneChangesNothing() throws Exception {
     RefreshShadow.modes(60, 60, 60);
     kernel("echo sys.boot_completed=1");
