@@ -109,6 +109,20 @@ G() {
     case " $off " in *" $p "*) n=$((n + 1)) ;; *) no="$no $p" ;; esac
   done
   echo "停掉的包：我们的 $n/$m，厂商自己的 $(($(echo $off | wc -w) - n))${no:+；没看到$no}"
+  Z
+}
+# 有交换区（vm.zram）时才写：用了多少、回收的线程在哪几个核、厂商按「交换区用了百分之几」关后台应用的线是多少（平常没有交换区，它一直是 0）
+Z() {
+  [ "$(wc -l </proc/swaps)" -gt 1 ] || return
+  S 压缩内存
+  cat /proc/swaps
+  for d in /proc/[0-9] /proc/[0-9][0-9] /proc/[0-9][0-9][0-9]; do
+    [ "$(cat $d/comm 2>/dev/null)" = kswapd0 ] && echo "kswapd0 $(grep Cpus_allowed_list $d/status)"
+  done
+  for d in /my_product /my_stock /my_region /my_company /data/oplus/os; do
+    grep -rhoiE '[a-z]*(used_?swap_?percent|zram_?load)[a-z_]*[^a-z]{1,8}[0-9]+' $d/etc/extension/*osense* $d/*osense* 2>/dev/null
+  done | sort | uniq -c | head -20
+  echo "厂商关掉的 $($T logcat -d -b events | grep -c -E ' am_kill *: .*o-kill') 个"
 }
 if [ "$1" = desk ]; then
   { S "桌面 $(cut -d' ' -f1 /proc/uptime) 秒"; G; S 完; } >$D/diag-desk.txt 2>&1

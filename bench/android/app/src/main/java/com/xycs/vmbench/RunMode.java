@@ -170,6 +170,11 @@ final class RunMode {
    * 交换区建多大（MB，压缩前的大小）：虚拟机内存的一半，1–3 GB。给 4608 MB 时是 2304。
    * 真机日志里 2002 MB 匿名内存估计有 1000–1300 MB 是冷的，放得下；再大也只是多占登记表（每 4 KB 16 字节，2304 MB 是 9 MB）。
    * 全用满，按 lz4 大约 2.7 倍算，占 850 MB。厂商自己在 6 GB 的手机上建 3072，它没有别的应用要分。
+   *
+   * <p>厂商的内存管理会看它：MemoryDecisionMaker.checkZramThreshold 和 OplusOsenseKillAction 按「交换区用了百分之几」关后台应用，数字由
+   * Athena 服务给（日志里它在跑）。没有交换区时一直是 0，建了就第一次有了真的数；我们建得比 3072 小，同样的用量百分比更高。线是多少没查到
+   * （在厂商的配置里），所以会不会真的多关应用不知道，这是默认关的原因之一。romlog.sh 的「压缩内存」一节会把线和用量记下来；
+   * 嫌高就在附加内核参数里写 vm.zram=3072。
    */
   static int zramMb(long mem) {
     return (int) Math.max(1024, Math.min(3072, mem / 2 / 256 * 256));

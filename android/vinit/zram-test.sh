@@ -6,7 +6,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 one() {  # 源码目录 工作目录
-    mkdir -p "$2/w/sys"
+    mkdir -p "$2/w/sys" "$2/w/proc/"{1,75,76,77,760,self}
+    for p in 1:init 75:kcompactd0 76:kswapd0 77:kswapd1 760:kswapd0x self:kswapd0; do echo "${p#*:}" > "$2/w/proc/${p%%:*}/comm"; done
     gcc -std=gnu11 -Wall -Wextra -Werror -Wno-return-type -Wno-unused-function -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$1/x/y" -o "$2/t" "$1/x/y/zram-test.c" || return 3
     ASAN_OPTIONS=detect_leaks=0 timeout 20 "$2/t" "$2/w" 2> "$2/err" > "$2/out" || return 1
     [ "$(blkid -p -s TYPE -o value "$2/w/dev")" = swap ] || return 1
@@ -34,5 +35,10 @@ mut junk '|| *end || mb < 0' '|| mb < 0'
 mut limit '|| mb > ZRAM_MAX_MB' ''
 mut no-reset 'zram_set("reset", "1");' ';'
 mut no-dev '!= 2) {' '!= 2 && (maj = min = 0)) {'
+mut kswapd-off '    zram_kswapd();' '    ;'
+mut kswapd-all 'i < n / 2; i++' 'i < n; i++'
+mut kswapd-name 'r == 8 && !memcmp(comm, "kswapd0\n", 8)' 'r > 0 && !memcmp(comm, "kswapd", 6)'
+mut kswapd-few 'if (n < 4) return;' ''
+mut kswapd-word 'set[i / (8 * sizeof(long))]' 'set[0]'
 mut skip-swapon 'else if (ZRAM_SWAPON(ZRAM_DEV) < 0)' 'else if (0)'
 [ $bad = 0 ] && echo "全部通过" || { echo "有没抓到的"; exit 1; }

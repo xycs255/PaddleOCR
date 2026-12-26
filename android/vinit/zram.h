@@ -5,6 +5,10 @@
 // 改大小和 swapon 都会失败，只打几行日志。原版安卓不建：我们换掉的 fstab 里没有它。
 // 路径要是 /dev/block/zram0：lmkd 和厂商都按这个名字在 /proc/swaps 里找。
 //
+// 压缩是要用 CPU 的（以前回收只丢干净的文件页，几乎不用），主要在内核线程 kswapd0 里做，它默认哪个核都去，会和桌面抢。所以建成以后让它只用
+// 前一半的核，和 rom.h 给后台应用的一样。要内存的线程自己动手的那份（直接回收）管不了，多不多看日志里 cohost: profile mem 的 direct 和 stalls：
+// 变多了就是前一半的核不够 kswapd0 用。
+//
 // 建不成不影响开机：说一声就往下走，和没有这个参数一样。
 
 #include <sys/swap.h>
@@ -17,6 +21,15 @@
 #endif
 #ifndef ZRAM_SWAPON
 #define ZRAM_SWAPON(dev) swapon(dev, 0)
+#endif
+#ifndef ZRAM_PROC
+#define ZRAM_PROC "/proc"
+#endif
+#ifndef ZRAM_NCPU
+#define ZRAM_NCPU rom_ncpu()
+#endif
+#ifndef ZRAM_AFFINITY   // 用裸的系统调用：不用管 C 库的 cpu_set_t
+#define ZRAM_AFFINITY(pid, set, size) syscall(SYS_sched_setaffinity, pid, size, set)
 #endif
 #define ZRAM_MAX_MB 16384
 
@@ -49,6 +62,31 @@ static int zram_mkswap(const char *dev, long mb) {
     free(b);
     errno = e;
     return bad ? -1 : 0;
+}
+
+// kswapd0 只用前一半的核；少于 4 个核不动。它是内核自己起的线程，这时早就有了。不成也不要紧，说一声
+static void zram_kswapd(void) {
+    int n = ZRAM_NCPU;
+    if (n < 4) return;
+    unsigned long set[1024 / 8 / sizeof(long)] = {0};
+    for (int i = 0; i < n / 2; i++) set[i / (8 * sizeof(long))] |= 1UL << i % (8 * sizeof(long));
+    DIR *d = opendir(ZRAM_PROC);
+    int pid = 0;
+    for (struct dirent *e; d && !pid && (e = readdir(d));) {
+        char p[300], comm[17] = "", c;
+        int id = 0;
+        if (sscanf(e->d_name, "%d%c", &id, &c) != 1 || id <= 0) continue;
+        snprintf(p, sizeof p, ZRAM_PROC "/%d/comm", id);
+        int fd = open(p, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t r = read(fd, comm, sizeof comm - 1);
+        close(fd);
+        if (r == 8 && !memcmp(comm, "kswapd0\n", 8)) pid = id;
+    }
+    if (d) closedir(d);
+    if (!pid) say("压缩内存：没找到 kswapd0，它还是哪个核都去");
+    else if (ZRAM_AFFINITY(pid, set, sizeof set) < 0) say("压缩内存：kswapd0 收不到前一半的核（%s）", strerror(errno));
+    else say("压缩内存：kswapd0 只用核 0-%d", n / 2 - 1);
 }
 
 static void zram_start(void) {
@@ -86,4 +124,5 @@ static void zram_start(void) {
         return;
     }
     say("压缩内存：zram0 开了 %ld MB", mb);
+    zram_kswapd();
 }
