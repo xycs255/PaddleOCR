@@ -42,6 +42,21 @@ public final class RomReport {
     }
   }
 
+  /** 一条归哪一栏。由 {@link RomSlot#fate} 定，和能不能导入是同一个判断 */
+  public enum Fate {
+    SELF("App 会自己处理"),
+    /** 不拦着导入，会怎样要开机看 */
+    BOOT("开机才知道"),
+    /** 有一条就不能导入 */
+    NO("处理不了");
+
+    public final String label;
+
+    Fate(String label) {
+      this.label = label;
+    }
+  }
+
   public enum Group {
     PACKAGE("这个包"),
     /** 不要写成「能不能开机」：下面一排「没问题」会被当成回答 */
@@ -110,8 +125,8 @@ public final class RomReport {
   public static final String NOT_MISSING = "没读出来不等于没有。";
 
   /** 页面上必须一直看得到的几句 */
-  public static final String NOT_PROMISE = "这里只读了包，没有开过机。绿也不等于一定能开机。";
-  public static final String ONLY_CHECK = "导入厂商的系统还在试验：现在只能导入一加、OPPO、realme 的 OTA 完整包，第一次多半到不了桌面。";
+  public static final String NOT_PROMISE = "这里只读了包，没有开过机。能导入不等于一定能开机。";
+  public static final String ONLY_CHECK = "导入厂商的系统还在试验：现在只能导入一加、OPPO、realme 的 OTA 完整包，没试过的机型和版本很可能到不了桌面。";
   public static final String DONT_FLASH = "不要把这个包刷进真手机：版本不对可能刷坏，资料也会丢。";
   public static final String MAKER_DATA = "厂商的系统自带厂商的数据收集，装进虚拟机也会一起带进来。";
   public static final List<String> NOTICES =
@@ -140,6 +155,48 @@ public final class RomReport {
 
   public RomSlot slot() {
     return slot;
+  }
+
+  // ---- 结论 ----
+
+  /** 能不能导入。和真的导入时查的是同一样东西 */
+  public boolean canImport() {
+    return slot != null && slot.why == null;
+  }
+
+  /** 归这一栏的，按规则表的顺序 */
+  public List<Item> of(Fate x) {
+    List<Item> l = new ArrayList<>();
+    for (Item i : items) if (RomSlot.fate(i) == x) l.add(i);
+    return l;
+  }
+
+  /** 能不能导入，几个字的 */
+  public String verdict() {
+    return slot == null ? "还不知道能不能导入" : slot.why == null ? "可以导入" : "现在不能导入";
+  }
+
+  /** 接在 {@link #verdict} 后面的：能导入的写占多大、几处 App 会处理、不能保证什么；不能的写原因 */
+  public String because() {
+    if (slot == null) return "请重新检查一次。";
+    if (slot.why != null) return slot.why + "。";
+    int self = of(Fate.SELF).size(), boot = of(Fate.BOOT).size();
+    return "解开后占 " + size(slot.bytes()) + "。" + (self == 0 ? "" : "有 " + self + " 处不一样，App 会自己处理。") + (boot == 0 ? "" : "还有 " + boot + " 处要开机才知道。") + promise();
+  }
+
+  /** 上面两样连成的一句，复制的文字里用 */
+  public String conclusion() {
+    return verdict() + (canImport() ? "，" : "：") + because();
+  }
+
+  /** 开到过桌面的才说开到过，别的照实说不保证 */
+  String promise() {
+    for (String[] b : RomKnow.BOOTED) {
+      if (!(" " + model + " ").contains(" " + b[0] + " ")) continue;
+      return java.util.regex.Pattern.compile("(^|[^0-9.])" + java.util.regex.Pattern.quote(b[1]) + "($|[^0-9])").matcher(system).find()
+          ? "这个机型的 " + b[1] + " 开到过桌面，还有不好用的地方。" : "这个机型只有 " + b[1] + " 开到过桌面，这一版没开过，不保证能到桌面。";
+    }
+    return model.isEmpty() ? "看不出是什么机型，不保证能到桌面。" : "还没在这个机型上开成过，不保证能到桌面。";
   }
 
   RomReport(Result result, String headline, String system, String model, String android, int sdk, String format, long bytes, List<Part> parts,
@@ -198,7 +255,7 @@ public final class RomReport {
   }
 
   /** 每条依据最多写几个、整段最长多少字 */
-  private static final int EVIDENCE = 8, MAX = 6000, COPY = 200_000;
+  private static final int EVIDENCE = 8, MAX = 8000, COPY = 200_000;
 
   /** 复制到聊天里的短文字：没有文件名，没有个人信息，只有包里的名字和属性值 */
   private static void evidence(StringBuilder b, List<String> l) {
@@ -228,6 +285,7 @@ public final class RomReport {
 
   public String toText() {
     StringBuilder b = new StringBuilder("==ROM 检查==\n");
+    b.append("结论：").append(conclusion()).append('\n');
     b.append("结果：").append(result.label).append("。").append(headline).append('\n');
     b.append(NOT_PROMISE).append('\n');
     if (unread()) b.append(NOT_MISSING).append('\n');
@@ -236,6 +294,13 @@ public final class RomReport {
     b.append("安卓：").append(android).append('\n');
     b.append("格式：").append(format).append("，要用的分区解开后 ").append(size(bytes)).append('\n');
     if (slot != null) b.append("导入：").append(slot.why == null ? "可以试" : "不能，" + slot.why).append('\n');
+    for (Fate x : new Fate[] {Fate.NO, Fate.SELF, Fate.BOOT}) {
+      List<Item> l = of(x);
+      if (l.isEmpty()) continue;
+      b.append(x.label).append(" ").append(l.size()).append(" 项：");
+      for (int i = 0; i < l.size(); i++) b.append(i == 0 ? "" : "、").append(l.get(i).title);
+      b.append('\n');
+    }
     for (State s : new State[] {State.CANNOT, State.FIX, State.UNSURE, State.ADAPT, State.INFO}) {
       if (count(s) == 0) continue;
       b.append("— ").append(s.label).append(" ").append(count(s)).append(" 项\n");

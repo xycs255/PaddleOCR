@@ -72,20 +72,20 @@ public class RomCheckTest {
   public void textForChatHasNoPersonalData() throws Exception {
     RomReport r = new RomCheck().run(ota, null);
     String t = r.toText();
-    assertTrue(t, t.startsWith("==ROM 检查==\n结果：没有结论。"));
-    assertTrue(t.contains("绿也不等于一定能开机"));
+    assertTrue(t, t.startsWith("==ROM 检查==\n结论：现在不能导入：") && t.contains("\n结果：没有结论。"));
+    assertTrue(t.contains("能导入不等于一定能开机"));
     assertTrue(t.contains("[init.critical]"));
     assertFalse(t.contains("张三"));
     assertFalse(t.contains("138"));
     assertFalse(t.contains(dir.getRoot().getPath()));
-    assertTrue(t.length() < 6100);
+    assertTrue(t.length() < 8100);
     for (String s : t.split("\n")) assertTrue(s, s.length() < 1200);
   }
 
   @Test
   public void noticesSayWhatTheyMust() {
     String all = RomReport.NOTICES.toString();
-    for (String s : new String[] {"绿也不等于", "还在试验", "不要把这个包刷进真手机", "数据收集"}) assertTrue(s, all.contains(s));
+    for (String s : new String[] {"能导入不等于", "还在试验", "不要把这个包刷进真手机", "数据收集"}) assertTrue(s, all.contains(s));
   }
 
   @Test
@@ -95,7 +95,7 @@ public class RomCheckTest {
     for (int i = 0; i < 500; i++) many.add("/system/a/very/long/path/that/goes/on/" + i + new String(new char[200]).replace('\0', 'x'));
     for (int i = 0; i < 40; i++) l.add(new RomReport.Item("a" + i, RomReport.Group.BOOT, "标题", RomReport.State.FIX, "说明", many));
     String t = new RomReport(RomReport.Result.YELLOW, "h", "", "", "安卓 15", 35, "f", 0, new ArrayList<>(), l, 0).toText();
-    assertTrue("" + t.length(), t.length() < 6100);
+    assertTrue("" + t.length(), t.length() < 8100);
     assertTrue(t.contains("等 500 个"));
     assertTrue(t.endsWith("（太长，后面的省略了）\n"));
   }

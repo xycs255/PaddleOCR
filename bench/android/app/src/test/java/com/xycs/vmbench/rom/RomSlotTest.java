@@ -116,6 +116,143 @@ public class RomSlotTest {
     assertFalse(p, p.contains("\noverlay ") || p.contains("\ndisable "));
   }
 
+  // ---- 三栏、结论和能不能导入 ----
+
+  private static RomReport with(RomReport r, List<RomReport.Item> l) {
+    return new RomReport(RomRules.result(l, RomRules.TABLE), "h", r.system, r.model, r.android, r.sdk, r.format, r.bytes, r.parts, l, 1);
+  }
+
+  /** 报告怎么说和真的放不放行是同一个判断：每条规则、每种结论都试一遍，两边必须一样 */
+  @Test
+  public void theReportSaysWhatTheImportDoes() throws Exception {
+    slot();
+    RomFacts f = new RomFacts(pkg, RomKit.guard(), (w, n) -> { });
+    f.gather();
+    List<RomReport.Item> good = RomRules.run(f, RomRules.TABLE);
+    good.removeIf(i -> i.state != RomReport.State.HAVE);
+    int yes = 0, no = 0;
+    for (RomRules.Rule x : RomRules.TABLE) for (RomReport.State st : RomReport.State.values()) {
+      List<RomReport.Item> l = new ArrayList<>(good);
+      l.removeIf(i -> i.id.equals(x.id));
+      RomReport.Item it = new RomReport.Item(x.id, x.group, x.title, st, "t", new ArrayList<>());
+      l.add(it);
+      RomReport r = with(rep, l);
+      r.slot = RomSlot.of(f, r);
+      String at = x.id + " " + st;
+      boolean blocks = RomSlot.fate(it) == RomReport.Fate.NO;
+      assertEquals(at, blocks, r.slot.why != null);
+      assertEquals(at, !blocks, r.canImport());
+      assertEquals(at, blocks ? 1 : 0, r.of(RomReport.Fate.NO).size());
+      if (blocks) assertTrue(at, r.slot.why.contains(x.title));
+      // 红、没有结论的一定不放行
+      if (r.result == RomReport.Result.RED || r.result == RomReport.Result.UNKNOWN) assertTrue(at, blocks);
+      assertEquals(at, st == RomReport.State.HAVE || st == RomReport.State.INFO, RomSlot.fate(it) == null);
+      said(r);
+      if (blocks) no++;
+      else yes++;
+    }
+    assertTrue(yes + " " + no, yes > 100 && no > 40);
+  }
+
+  /** 结论那一句和 slot 对得上；能导入的「处理不了」一栏一定是空的 */
+  private static void said(RomReport r) {
+    boolean ok = r.slot.why == null;
+    assertEquals(ok, r.canImport());
+    assertEquals(ok ? "可以导入" : "现在不能导入", r.verdict());
+    if (ok) assertEquals(0, r.of(RomReport.Fate.NO).size());
+    else assertEquals(r.slot.why + "。", r.because());
+    String t = r.toText();
+    assertTrue(t, t.startsWith("==ROM 检查==\n结论：" + r.conclusion() + "\n") && t.contains(ok ? "\n导入：可以试\n" : "\n导入：不能，" + r.slot.why + "\n"));
+  }
+
+  @Test
+  public void theConclusionIsHonest() throws Exception {
+    slot();
+    said(rep);
+    assertTrue(rep.conclusion(), rep.conclusion().matches("可以导入，解开后占 \\d+ MB。有 \\d+ 处不一样，App 会自己处理。还有 \\d+ 处要开机才知道。这个机型的 16.0.7 开到过桌面，还有不好用的地方。"));
+    List<String> self = new ArrayList<>(), boot = new ArrayList<>();
+    for (RomReport.Item i : rep.of(RomReport.Fate.SELF)) self.add(i.id);
+    for (RomReport.Item i : rep.of(RomReport.Fate.BOOT)) boot.add(i.id);
+    assertTrue(self.toString(), self.containsAll(Arrays.asList("vndk", "vndk.list", "pkg.parts", "pkg.blank")));
+    assertTrue(boot.toString(), boot.contains("pkg.android"));  // 我们没有动它，不能说会处理
+    // 别的版本、别的机型：照实说
+    for (String[] c : new String[][] {{"V16.0.70", "CPH2649", "这个机型只有 16.0.7 开到过桌面，这一版没开过，不保证能到桌面。"}, {"V16.0.10", "CPH2649", "这个机型只有 16.0.7"},
+        {"V16.0.7", "PLR110", "还没在这个机型上开成过，不保证能到桌面。"}, {"V16.0.7", "CPH26490", "还没在这个机型上"}}) {
+      t.parts.put("my_manifest", new RomKit.MemFs().put("build.prop", "ro.build.version.oplusrom=" + c[0] + "\nro.product.model=" + c[1] + "\n"));
+      slot();
+      said(rep);
+      assertTrue(rep.conclusion(), rep.conclusion().contains(c[2]));
+    }
+    t.ext.rm("bin/hwservicemanager");
+    slot();
+    said(rep);
+    assertEquals("现在不能导入：有要处理的地方，App 还不会：hwservicemanager。", rep.conclusion());
+    pkg.ota = false;
+    again();
+    said(rep);
+    assertTrue(rep.conclusion(), rep.conclusion().startsWith("现在不能导入：现在只能导入 OTA"));
+    rep.slot = null;
+    assertTrue(!rep.canImport() && rep.conclusion().contains("重新检查"));
+  }
+
+  /** 属性指到没有的文件：从包里一路走到开机清单 */
+  @Test
+  public void propsThatPointNowhereAreFixedAtBoot() throws Exception {
+    String before = slot().plan(true, true);
+    t.sys.put("system/build.prop", "ro.build.version.sdk=36\nro.build.version.release=16\nro.system.product.cpu.abilist=arm64-v8a\nmedia.settings.xml=/vendor/etc/media_profiles_vendor.xml\n");
+    RomSlot s = slot();
+    assertEquals(before, s.plan(true, true));  // 本来就一直写着
+    said(rep);
+    assertTrue(rep.toText(), rep.toText().contains("[prop.path] 属性指到的文件：1 个属性指到") && rep.toText().contains("→ 清空：相机录像的配置"));
+    t.parts.put("my_product", new RomKit.MemFs().put("etc/build.prop", "ro.maker.fx=/odm/etc/audio_effects_x.xml\nro.frp.pst=/vendor/etc/audio_effects_x.xml\n"));
+    s = slot();
+    assertNull(s.why, s.why);
+    assertEquals(before, s.plan(true, true).replace("prop ro.maker.fx=/vendor/etc/audio_effects.xml\n", ""));
+    assertEquals(Arrays.asList("ro.frp.pst=/vendor/etc/audio_effects_x.xml"), s.propGaps());
+    assertEquals(1, s.found().size());
+  }
+
+  /** 清单里的每一行都有来由，来由也不多出来 */
+  @Test
+  public void everythingWeDoHasAReason() throws Exception {
+    likePlr110();
+    t.sys.put("system/bin/old", RomRulesTest.arm32()).put("system/etc/init/old.rc", "service old /system/bin/old\n  class main\n");
+    t.parts.put("my_product", new RomKit.MemFs().put("etc/build.prop", "ro.maker.fx=/odm/etc/audio_effects_x.xml\n"));
+    RomSlot s = slot();
+    assertNull(s.why, s.why);
+    for (int k = 0; k < 4; k++) {
+      java.util.TreeSet<String> plan = new java.util.TreeSet<>(), said = new java.util.TreeSet<>();
+      for (String l : s.plan((k & 1) != 0, k > 1).split("\n")) {
+        String[] w = l.split(" ", 2);
+        if (l.matches("vmrom 1|end|bind .*|passwd .*")) continue;  // bind 跟着 disk、empty，passwd 跟着 group
+        if (w[0].equals("prop")) plan.add("PROP " + w[1]);
+        else if (w[0].equals("group")) plan.add("ADD group");
+        else if (w[0].matches("disk|empty")) plan.add("MOUNT " + w[1].replaceAll(" .*|/mnt/vendor/", ""));
+        else if (w[0].equals("overlay")) plan.add("MOUNT " + w[1].substring(0, w[1].indexOf(' ')));
+        else if (w[0].equals("disable")) plan.add("SERVICE " + w[1]);
+        else if (w[0].equals("apex")) plan.add("ADD vndk");
+        else if (w[0].equals("vendor-ndk")) plan.add("ADD vendor-ndk");
+        else if (w[0].equals("blank")) plan.add("FILE " + w[1]);
+        else if (w[1].contains("decouping_wallpaper")) plan.add("FILE decouping_wallpaper/default/vm");
+        else {
+          assertEquals(l, "file", w[0]);
+          java.util.regex.Matcher m = java.util.regex.Pattern.compile("package=\"([^\"]+)\"><component class=\"([^\"]+)\"|<disable pkg=\"([^\"]+)\"|<unavailable-oplus-feature name=\"([^\"]+)\"").matcher(w[1]);
+          int n = 0;
+          for (; m.find(); n++) plan.add(m.group(1) != null ? "COMPONENT " + m.group(1) + "/" + m.group(2) : m.group(3) != null ? "APP " + m.group(3) : "FEATURE " + m.group(4));
+          assertTrue(l, n > 0);
+        }
+      }
+      java.util.Set<String> ids = new java.util.HashSet<>();
+      for (RomFix x : s.fixes((k & 1) != 0, k > 1)) {
+        said.add(x.kind + " " + x.key + (x.kind == RomFix.Kind.PROP ? "=" + x.value : ""));
+        assertTrue(x.toString(), ids.add(x.id()) && !x.why.contains("没有写来由") && x.why.length() > 3 && !x.what.endsWith("。") && !x.why.endsWith("。"));
+        assertTrue(x.toString(), x.from != RomFix.From.LEAN || (k & 1) != 0);
+      }
+      assertEquals(plan, said);
+    }
+    assertTrue(s.fixes(true, false).get(0).toString(), s.fixes(true, false).get(0).toString().startsWith("把 ro.maker.fx 指到 /vendor/etc/audio_effects.xml（从包里看出来；来由：音效清单"));
+  }
+
   // ---- 挂载表里的叠加 ----
 
   /** 一加 15 那一代（PLR110 也是）的挂载表：my_* 直接挂在根目录，后面九行叠加。名字和选项照公开的那份写的 */
@@ -473,10 +610,10 @@ public class RomSlotTest {
   @Test
   public void redAndUnknownAreRefused() throws Exception {
     t.sys.rm("system/etc/selinux/mapping/34.0.cil");
-    refused("红", slot());
+    refused("有补不了的东西，导入了也开不了机：SELinux 版本映射", slot());
     clean();
     t.sys.put("system/lib64/libui.so", new byte[100]);
-    refused("没有结论", slot());
+    refused("要紧的地方没读出来或者没找到，不敢导入：显存接口", slot());
   }
 
   @Test

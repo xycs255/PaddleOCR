@@ -21,9 +21,14 @@ public final class RomSlot {
   public static final String VNDK_DISK = "vndksrc";
   /** 除了包里的分区还要几块盘：vendor、拿 VNDK 的原版 system、userdata、init_boot */
   private static final int OUR_DISKS = 4;
-  /** 「要处理」里导入和开机时会处理的，或者先开机看看再说的。别的一样没处理，导入了也肯定开不了 */
-  private static final List<String> HANDLED = java.util.Arrays.asList(
-      "pkg.android", "vndk", "vndk.list", "hal.known", "init.critical", "init.reboot", "init.abi32");
+  /** 「要处理」里导入和开机时会处理的。改这几张名单，报告的三栏和能不能导入跟着一起变，见 {@link #fate} */
+  private static final List<String> HANDLED = java.util.Arrays.asList("vndk", "vndk.list", "init.abi32", "prop.path");
+  /** 「要处理」里没有动它，先开机看看的。不在这两张名单里的，导入了也肯定开不了 */
+  private static final List<String> TRY = java.util.Arrays.asList("pkg.android", "hal.known", "init.critical", "init.reboot");
+  /** 「要适配」里开机时会照着做的；别的「要适配」开机才知道 */
+  private static final List<String> ADAPTED = java.util.Arrays.asList("pkg.parts", "pkg.blank", "pkg.mounts", "data.crypt");
+  /** 「要适配」里现在做不到的 */
+  private static final List<String> LACKING = java.util.Arrays.asList("pkg.disks");
 
   static final class Part {
     final String name, sha;
@@ -95,6 +100,7 @@ public final class RomSlot {
     if (f.props.containsKey("ro.oplus.pipeline.region")) s.put("region", f.props.get("ro.oplus.pipeline.region"));
     for (String l : m.left) s.put("unmounted", l);
     for (String l : f.stop32) s.put("stop32", l);
+    for (String l : RomProps.scan(f)) s.put("prop-path", l);
     s.ids("group", f.tree.text("/vendor/etc/group"), 3);
     s.ids("passwd", f.tree.text("/vendor/etc/passwd"), 4);
     String p = s.plan(true, true);  // 最多能有多长
@@ -105,10 +111,37 @@ public final class RomSlot {
     return s;
   }
 
+  /**
+   * 查出来的一条归哪一栏；和导入没关系的（没问题、说明）是 null。报告的三栏和 {@link #refuse} 用的都是它：
+   * 有一条「处理不了」就不能导入，能导入的一条也没有。
+   */
+  static RomReport.Fate fate(RomReport.Item i) {
+    switch (i.state) {
+      case CANNOT:
+        return RomReport.Fate.NO;
+      case FIX:
+        return HANDLED.contains(i.id) ? RomReport.Fate.SELF : TRY.contains(i.id) ? RomReport.Fate.BOOT : RomReport.Fate.NO;
+      case ADAPT:
+        return ADAPTED.contains(i.id) ? RomReport.Fate.SELF : LACKING.contains(i.id) ? RomReport.Fate.NO : RomReport.Fate.BOOT;
+      case UNSURE:
+        return RomRules.must(i.id) ? RomReport.Fate.NO : RomReport.Fate.BOOT;  // 要紧的没读出来：不敢导入
+      default:
+        return null;
+    }
+  }
+
+  private static String blocked(List<RomReport.Item> items, RomReport.State... states) {
+    List<String> l = new ArrayList<>();
+    for (RomReport.Item i : items) if (java.util.Arrays.asList(states).contains(i.state) && fate(i) == RomReport.Fate.NO) l.add(i.title);
+    return l.isEmpty() ? null : RomFacts.some(l, 6);
+  }
+
   private static String refuse(RomFacts f, RomReport r) {
     if (!f.pkg.ota) return "现在只能导入 OTA 完整包（里面有 payload.bin）";
-    if (r.result == RomReport.Result.RED) return "检查结果是红：有补不了的东西，导入了也开不了机";
-    if (r.result == RomReport.Result.UNKNOWN) return "检查没有结论，还不能导入";
+    String no = blocked(r.items, RomReport.State.CANNOT);
+    if (no != null) return "有补不了的东西，导入了也开不了机：" + no;
+    no = blocked(r.items, RomReport.State.UNSURE);
+    if (no != null) return "要紧的地方没读出来或者没找到，不敢导入：" + no;
     int n = 0;
     boolean my = false;
     for (RomPackage.Part p : f.pkg.parts.values()) {
@@ -126,8 +159,8 @@ public final class RomSlot {
     String odd = f.layers().why;
     if (odd != null) return "挂载表里有一处现在做不到（" + odd + "）";
     if (n + OUR_DISKS > RomKnow.DISKS) return "分区太多：要 " + (n + OUR_DISKS) + " 块盘，现在最多 " + RomKnow.DISKS + " 块";
-    for (RomReport.Item i : r.items) if (i.state == RomReport.State.FIX && !HANDLED.contains(i.id)) return "「" + i.title + "」要处理，App 还不会";
-    return null;
+    no = blocked(r.items, RomReport.State.values());
+    return no == null ? null : "有要处理的地方，App 还不会：" + no;
   }
 
   private static final String OTHERS = "现在只能导入一加、OPPO、realme 的包，别家的还没有做";
@@ -189,11 +222,11 @@ public final class RomSlot {
     return l == null ? "" : l.get(0);
   }
 
-  private List<String> all(String k) {
+  List<String> all(String k) {
     return facts.getOrDefault(k, Collections.emptyList());
   }
 
-  private List<String> overlays(List<String> left) {
+  List<String> overlays(List<String> left) {
     return RomMounts.todo(all("overlay"), all("init-overlay"), fact("region"), left);
   }
 
@@ -237,7 +270,34 @@ public final class RomSlot {
         + (facts.containsKey("product-overlay") ? "，有 " + fact("product-overlay") + "（由它自己的 init 叠）" : "")
         + (facts.containsKey("init-overlay") ? "，它自己的 init 会叠 " + facts.get("init-overlay").size() + " 处" : "")
         + (todo.isEmpty() ? "" : "，照挂载表由 vinit 叠 " + todo.size() + " 处") + (left.isEmpty() ? "" : "，挂载表里没有照做的 " + RomFacts.some(left, 6))
-        + (facts.containsKey("stop32") ? "，停掉 32 位的 " + RomFacts.some(facts.get("stop32"), 6) : "");
+        + (facts.containsKey("stop32") ? "，停掉 32 位的 " + RomFacts.some(facts.get("stop32"), 6) : "") + gapNote();
+  }
+
+  private String gapNote() {
+    List<String> did = new ArrayList<>(), not = new ArrayList<>();
+    for (RomProps.Gap g : RomProps.gaps(all("prop-path"))) (g.to == null ? not : did).add(g.name + "=" + g.had);
+    return (did.isEmpty() ? "" : "，指到没有的文件、改掉的属性 " + RomFacts.some(did, 6)) + (not.isEmpty() ? "" : "，指到没有的文件、没有改的属性 " + RomFacts.some(not, 6));
+  }
+
+  // ---- 每一处改动和来由 ----
+
+  /** 从这个包里看出来的、要另外写的属性。和 {@link #PROPS} 重的不在里面。写日志、列改动清单时用 */
+  public List<RomFix> found() {
+    List<RomFix> l = new ArrayList<>();
+    for (RomProps.Gap g : RomProps.gaps(all("prop-path"))) if (g.to != null && !g.fixed) l.add(g.fix());
+    return l;
+  }
+
+  /** 开机时会改的每一处，带来由。和 {@link #plan(boolean, boolean)} 一一对得上 */
+  public List<RomFix> fixes(boolean lean, boolean few) {
+    return RomFixes.of(this, found(), lean, few);
+  }
+
+  /** 属性指到了没有的文件、又拿不准能不能改的：「名字=包里的值」。试开机看到有程序因为打不开这个文件崩了，可以试着清空，先问 {@link RomProps#mayTouch} */
+  public List<String> propGaps() {
+    List<String> l = new ArrayList<>();
+    for (RomProps.Gap g : RomProps.gaps(all("prop-path"))) if (g.to == null) l.add(g.name + "=" + g.had);
+    return l;
   }
 
   /**
@@ -256,6 +316,11 @@ public final class RomSlot {
 
   /** few = 开发者选项「厂商系统：同时收广播的应用减半」，和 lean 各管各的，见 {@link RomCalm#FEW} */
   public String plan(boolean lean, boolean few) {
+    return plan(lean, few, Collections.emptySet());
+  }
+
+  /** skip = 用户关掉的 {@link RomFix#id}，只对 {@link RomFix#canTurnOff} 的有用 */
+  public String plan(boolean lean, boolean few, java.util.Set<String> skip) {
     StringBuilder b = new StringBuilder("vmrom 1\n");
     List<String> my = new ArrayList<>();
     for (Part p : parts) if (p.name.startsWith("my_")) {
@@ -276,6 +341,7 @@ public final class RomSlot {
     if (facts.containsKey("need-vendor-ndk")) b.append("vendor-ndk ").append(RomKnow.VNDK).append('\n');
     for (String p : PROPS) b.append("prop ").append(p).append('\n');
     if (lean) for (String p : LEAN_PROPS) b.append("prop ").append(p).append('\n');
+    for (RomFix x : found()) if (!skip.contains(x.id())) b.append("prop ").append(x.key).append('=').append(x.value).append('\n');
     b.append("file /mnt/vendor/my_company/etc/extension/com.vm.oplus-feature.xml ").append(features()).append('\n');
     b.append("file /mnt/vendor/my_company/etc/sysconfig/com.vm.components.xml ").append(components()).append('\n');
     if (lean) b.append("file /mnt/vendor/my_company/etc/config/com.vm.apps.xml ").append(apps()).append('\n');
@@ -314,7 +380,7 @@ public final class RomSlot {
    * 五分钟后看门狗就把整个系统重启。厂商后读的分区说了算，my_company 差不多最后（后面还有 my_engineering 和
    * my_product/special）。没有这些功能的包写了也没有影响；包里真有 my_company 时 vinit 放不进去，会在日志里说。
    */
-  private static final String[] FEATURES_OFF = {
+  static final String[] FEATURES_OFF = {
       "oplus.software.display.color_space_support", "oplus.software.display.truecolor_eyes_protection_2.0_enable", "oplus.software.display.game_color_space_support",
       // 手机之间用蓝牙直接通话。我们没有蓝牙，电话进程一建它就碰到空的蓝牙适配器，剩下半个对象
       "oplus.software.radio.networkless_support", "oplus.software.radio.networkless_sms_support"};
@@ -324,7 +390,7 @@ public final class RomSlot {
    * 电池调度（深度睡眠、省电）拿到空的蓝牙适配器不检查就用；息屏手势按「没有文件加密」去读解锁以后才能读的设置
    * （别为它设 ro.crypto.type=file，vold 也看这个属性）。
    */
-  private static final String[] COMPONENTS_OFF = {
+  static final String[] COMPONENTS_OFF = {
       "com.oplus.battery com.oplus.battery.OplusBatteryService", "com.oplus.battery com.oplus.performance.EapConfigReceiver",
       "com.oplus.gesture com.oplus.gesture.server.ScreenOffGestureService"};
 
@@ -383,14 +449,14 @@ public final class RomSlot {
    * 换成空的文件。criticallog 每次读到这份配置都去等高通 vendor 里的一个服务，等两回、每回 5 秒，系统服务的主线程同步等着它；
    * 读不出来它就直接返回。服务本身不能停，不然每个用它的都要自己等 5 秒。
    */
-  private static final String[] BLANK_FILES = {"/system_ext/etc/criticallog_config.xml"};
+  static final String[] BLANK_FILES = {"/system_ext/etc/criticallog_config.xml"};
 
   /**
    * 减负时也换成空的。rom.h 的 rom_blankable() 逐个认，加一个两边都要改。
    * 前一个是系统服务第二次起来（start_count ≥ 2）才加载的，加载后主线程等加密引擎 5 秒；加载不了只打一行日志，别处没有人用它。
    * 后一个每次开机等一个没有的服务 5 秒，然后空指针崩溃；它读的分区我们也没有。只断掉等待，不补任何加密或认证的内容。
    */
-  private static final String[] LEAN_BLANK = {"/system/lib64/lib_oplus_security.so", "/system_ext/bin/minidumpreader"};
+  static final String[] LEAN_BLANK = {"/system/lib64/lib_oplus_security.so", "/system_ext/bin/minidumpreader"};
 
   private static String features() {
     StringBuilder b = new StringBuilder("<oplus-config>");

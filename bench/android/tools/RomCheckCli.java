@@ -10,6 +10,8 @@ import java.util.List;
  * <p>romcheck.sh -v 包.zip       每一条的依据全写出来
  * <p>romcheck.sh -l 包.zip 路径   列目录（分析用）
  * <p>romcheck.sh -c 包.zip 路径   把一个文件写到标准输出（分析用）
+ * <p>romcheck.sh -b vendor.img  列出我们的底座里有哪些文件，写成 RomBase.java 的样子。换底座时重跑一遍，先存到别处再盖掉原来的
+ * <p>romcheck.sh -p ROM文件      照导入时记下的事实拼开机清单，四种开关都拼，后面列出每一处为什么改（改了规则以后对照用）
  */
 public final class RomCheckCli {
   public static void main(String[] a) throws Exception {
@@ -17,11 +19,19 @@ public final class RomCheckCli {
     String mode = "";
     if (a.length > 0 && a[0].startsWith("-")) mode = a[i++];
     if (i >= a.length) {
-      System.err.println("用法：romcheck.sh [-v | -l | -c] 包 [包里的路径]");
+      System.err.println("用法：romcheck.sh [-v | -l | -c | -b | -p] 包 [包里的路径]");
       System.exit(2);
     }
     File f = new File(a[i++]);
     try {
+      if (mode.equals("-b")) {
+        base(f);
+        return;
+      }
+      if (mode.equals("-p")) {
+        plans(new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8"));
+        return;
+      }
       if (mode.equals("-l") || mode.equals("-c")) {
         look(f, mode, i < a.length ? a[i] : "/");
         return;
@@ -45,6 +55,60 @@ public final class RomCheckCli {
       System.out.println("[" + i.id + "] " + i.group.label + " / " + i.title + " = " + i.state.label + "：" + i.text);
       for (String e : i.evidence) System.out.println("    " + e);
     }
+  }
+
+  private static void plans(String text) {
+    RomSlot s = RomSlot.parse(text);
+    if (s == null) throw new IllegalArgumentException("不是 ROM 文件");
+    for (int k = 0; k < 4; k++) System.out.print("# 减负 " + (k & 1) + "，同时收广播减半 " + (k >> 1) + "\n" + s.plan((k & 1) != 0, k > 1));
+    for (RomFix x : s.fixes(true, true)) System.out.println(x);
+  }
+
+  // ---- 底座的文件清单 ----
+
+  private static void base(File f) throws Exception {
+    Guard g = new Guard(RomCheck.LIMIT_MS);
+    try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+      RomPackage p = RomPackage.open(Src.file(in.getChannel(), g), f.getName(), new Cache(RomCheck.CACHE), g);
+      RomTree t = new RomTree(g);
+      t.mount("/", p.parts.values().iterator().next().fs);
+      StringBuilder files = new StringBuilder(), props = new StringBuilder();
+      walk(t, "", files);
+      java.util.Map<String, String> m = new java.util.LinkedHashMap<>();
+      RomText.props(t.text("/build.prop"), m, "", null);
+      for (String k : new java.util.TreeSet<>(m.keySet())) props.append(' ').append(k);
+      System.out.print("package com.xycs.vmbench.rom;\n\n/**\n * 我们的安卓 14 底座（vendor.img）里有哪些文件，它的 build.prop 写了哪些属性。只有名字，怎么用见 {@link RomProps}。\n"
+          + " * 这个文件是生成的，不要手改。换底座时重新生成：tools/romcheck.sh -b vendor.img > 别处，再盖过来（直接写到这里会先把它清空，编不过）\n */\nfinal class RomBase {\n  private RomBase() {}\n\n"
+          + "  /** 底座的 vendor/build.prop 自己写了的：system、system_ext 里的同名属性盖不过它 */\n  static final String PROPS = \"\"" + wrap(props.toString()) + ";\n\n"
+          + "  /** 「目录: 名字 名字…」，目录从 /vendor 算起 */\n  static final String FILES = \"\"" + wrap(files.toString()) + ";\n}\n");
+    }
+  }
+
+  private static void walk(RomTree t, String dir, StringBuilder to) throws Exception {
+    List<String> l = new java.util.ArrayList<>(t.list(dir.isEmpty() ? "/" : dir)), sub = new java.util.ArrayList<>();
+    l.remove("lost+found");
+    java.util.Collections.sort(l);
+    if (l.isEmpty()) return;
+    to.append(' ').append(dir).append(':');
+    for (String n : l) {
+      if (!n.matches("[\\x21-\\x7e&&[^:\"\\\\]]+")) throw new IllegalArgumentException(n);
+      to.append(' ').append(n);
+      RomTree.Hit h = t.find(dir + "/" + n);
+      if (h != null && h.node.dir() && h.path.equals(dir + "/" + n)) sub.add(dir + "/" + n);
+    }
+    for (String s : sub) walk(t, s, to);
+  }
+
+  private static String wrap(String s) {
+    StringBuilder b = new StringBuilder(), l = new StringBuilder();
+    for (String w : s.trim().split(" ")) {
+      if (l.length() + w.length() > 120) {
+        b.append("\n      + \"").append(l).append('"');
+        l.setLength(0);
+      }
+      l.append(w).append(' ');
+    }
+    return b.append("\n      + \"").append(l).append('"').toString();
   }
 
   private static void look(File f, String mode, String path) throws Exception {

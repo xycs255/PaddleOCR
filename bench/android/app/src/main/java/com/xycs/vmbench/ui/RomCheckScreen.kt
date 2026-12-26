@@ -20,11 +20,13 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.xycs.vmbench.rom.RomReport
+import com.xycs.vmbench.rom.RomReport.Fate
 import com.xycs.vmbench.rom.RomReport.Result
 import com.xycs.vmbench.rom.RomReport.State
 
 // ROM 检查（系统库、开发者选项进）：选一个官方完整包，只读不开机，说出是什么系统、缺什么。查的部分在 RomScan 和 rom 包。
-// 最要紧的是不能让人以为「绿 = 能用」，也不能让人去刷真手机：RomReport.NOTICES 那几句在每种状态下都画出来。
+// 查完先说能不能导入，按钮就在下面；然后分三栏：App 会自己处理、开机才知道、处理不了。整份报告收在「看细节」里。
+// 最要紧的是不能让人以为「能导入 = 能用」，也不能让人去刷真手机：RomReport.NOTICES 那几句在每种状态下都画出来。
 
 @Composable
 internal fun RomCheckScreen() {
@@ -36,8 +38,8 @@ internal fun RomCheckScreen() {
   AppPage(header = { BackHeader(RomScan.TITLE, badge = "Beta") }) {
     if (busy) item("run") { LiveTick { RunningCard() } }
     else if (rep != null) {
-      item("head") { ResultCard(rep) }
-      item("import") { LiveTick { ImportCard(rep) } }
+      item("head") { LiveTick { VerdictCard(rep) } }
+      for (f in listOf(Fate.NO, Fate.SELF, Fate.BOOT)) if (rep.of(f).isNotEmpty()) item("fate-" + f.name) { FateRows(f, rep.of(f), open) }
     }
     else item("pick") { LiveTick { PickCard() } }
     item("notice") { Notices() }
@@ -47,15 +49,28 @@ internal fun RomCheckScreen() {
       item("means") { Meanings() }
       return@AppPage
     }
-    for (g in RomReport.Group.entries) if (rep.of(g).isNotEmpty()) item(g.name) { GroupRows(g, rep.of(g), open) }
-    item("parts") { Parts(rep) }
+    val all = open[MORE] == true
+    item("more") {
+      Column(Modifier.padding(horizontal = Dim.Edge)) {
+        PillButton(if (all) "收起细节" else "看细节", { open[MORE] = !all }, Modifier.fillMaxWidth().padding(top = 24.dp), PillKind.Secondary)
+      }
+    }
+    if (all) {
+      item("result") { ResultCard(rep) }
+      for (g in RomReport.Group.entries) if (rep.of(g).isNotEmpty()) item(g.name) { GroupRows(g, rep.of(g), open) }
+      if (rep.canImport()) item("fixes") { LiveTick { FixRows(rep, open) } }
+      item("parts") { Parts(rep) }
+    }
     item("again") {
       Column(Modifier.padding(horizontal = Dim.Edge)) {
-        LiveTick { PillButton("换一个包再查", ::pickRom, Modifier.fillMaxWidth().padding(top = 24.dp), PillKind.Secondary, enabled = !engine.romImport.active) }
+        LiveTick { PillButton("换一个包再查", ::pickRom, Modifier.fillMaxWidth().padding(top = 12.dp), PillKind.Secondary, enabled = !engine.romImport.active) }
       }
     }
   }
 }
+
+/** 「看细节」在 open 里的键 */
+private const val MORE = "more"
 
 private fun pickRom() = AppState.host.pick(arrayOf("*/*")) { uri -> refused(engine.rom.start(uri)) }
 
@@ -169,85 +184,109 @@ private fun LastResult() {
   }
 }
 
-private fun meaning(r: Result): String = when (r) {
-  Result.GREEN -> "没查到明显缺的东西。能不能开机要试了才知道"
-  Result.YELLOW -> "有要处理的地方，有办法试，处理了也不一定能开机"
-  Result.RED -> "有现在补不了的东西，会写明是什么"
-  Result.UNKNOWN -> "要紧的地方没读出来，或者没找到，不下结论"
+private fun meaning(f: Fate): String = when (f) {
+  Fate.SELF -> "和原版不一样的地方，导入和开机时会照着改，每一处都写为什么"
+  Fate.BOOT -> "只看文件看不出来，不拦着导入，可能会让它开不了机"
+  Fate.NO -> "有一样就不能导入，会写明是什么"
 }
 
 @Composable
 private fun Meanings() = Column {
-  SectionLabel("四种结果")
+  SectionLabel("查完会分三栏")
   ListGroup {
-    for (r in Result.entries) ListRow(r.label, meaning(r), leading = { AppIcon(iconOf(r), null, colorOf(r), Dim.IconRow) }, divider = r != Result.entries.last())
+    for (f in Fate.entries) ListRow(f.label, meaning(f), leading = { AppIcon(iconOf(f), null, LocalPal.current.ink, Dim.IconRow) }, divider = f != Fate.entries.last())
   }
+}
+
+private fun iconOf(f: Fate) = when (f) {
+  Fate.SELF -> Ic.Info
+  Fate.BOOT -> Ic.Help
+  Fate.NO -> Ic.Close
 }
 
 // ---------------- 导入 ----------------
 
-/** 查完以后：能导入的给一个按钮，不能的说为什么 */
+/** 最上面一张：能不能导入、为什么，按钮紧跟着。用的是 RomSlot 那一个判断，和真的导入时一样 */
 @Composable
-private fun ImportCard(r: RomReport) {
+private fun VerdictCard(r: RomReport) {
+  val name = listOf(r.system, r.model).filter { it.isNotEmpty() }.joinToString(" · ")
+  AppCard(Modifier.padding(top = 4.dp)) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      Txt(r.verdict(), Ty.PhoneName, modifier = Modifier.weight(1f))
+      LinkButton("复制", { AppState.host.copy(engine.rom.copyText(r)) }, icon = Ic.Copy, pad = 0.dp)
+    }
+    Txt(r.because(), Ty.Note, modifier = Modifier.padding(top = 4.dp).semantics { liveRegion = LiveRegionMode.Polite })
+    if (name.isNotEmpty()) Txt(name, Ty.Small, LocalPal.current.grey, Modifier.padding(top = 4.dp))
+    if (r.canImport()) ImportPart(r) else if (r.slot() != null) {
+      Txt("复制下来的有这个原因和包里的整张挂载表，只有路径和选项，没有你的信息。", Ty.Small, LocalPal.current.grey, Modifier.padding(top = 12.dp))
+      PillButton("复制原因，发给开发者", { AppState.host.copy(engine.rom.copyRefusal(r)) }, Modifier.fillMaxWidth().padding(top = 12.dp), PillKind.Secondary)
+    }
+  }
+}
+
+/** 能导入的：按钮、进度、导入好了以后去新建 */
+@Composable
+private fun ImportPart(r: RomReport) {
   val p = LocalPal.current
   val m = engine.romImport
-  val gap = Modifier.padding(top = 12.dp)
-  val slot = r.slot()
-  if (slot?.why != null) {
-    AppCard(gap) {
-      Row(verticalAlignment = Alignment.CenterVertically) {
-        Txt("现在不能导入这个包", Ty.Section, modifier = Modifier.weight(1f))
-        AppIcon(Ic.Info, null, p.ink, Dim.IconRow)
-      }
-      Txt(slot.why + "。", Ty.Body, modifier = Modifier.padding(top = 4.dp))
-      Txt("复制下来的有这个原因和包里的整张挂载表，只有路径和选项，没有你的信息。", Ty.Small, p.grey, Modifier.padding(top = 4.dp))
-      PillButton("复制原因，发给开发者", { AppState.host.copy(engine.rom.copyRefusal(r)) }, Modifier.fillMaxWidth().padding(top = 16.dp), PillKind.Secondary)
-    }
-    return
-  }
+  val gap = Modifier.fillMaxWidth().padding(top = 16.dp)
   if (m.active) {
     val e = engine
-    AppCard(gap) {
-      Row(verticalAlignment = Alignment.CenterVertically) {
-        Txt(if (m.stopping) "正在停下…" else "正在导入", Ty.Section, modifier = Modifier.weight(1f))
-        if (e.sysAll > 0 && !m.stopping) Txt("${(e.sysDone * 100 / e.sysAll).coerceIn(0, 100)}%", Ty.Link, p.violetText)
-      }
-      Spacer(Modifier.height(12.dp))
-      ProgressBar(if (e.sysAll > 0 && !m.stopping) (e.sysDone.toFloat() / e.sysAll).coerceIn(0f, 1f) else null, desc = "导入进度")
-      Txt((if (e.sysAll > 0) e.sysWhat + "。" else "") + "解开以后还会和包里写的校验核对一遍。要几分钟，可以切到别的 App。", Ty.Body, p.grey, Modifier.padding(top = 12.dp))
-      PillButton("取消导入", { m.cancel() }, Modifier.fillMaxWidth().padding(top = 16.dp), PillKind.Secondary, enabled = !m.stopping)
+    Row(gap, verticalAlignment = Alignment.CenterVertically) {
+      Txt(if (m.stopping) "正在停下…" else "正在导入", Ty.Section, modifier = Modifier.weight(1f))
+      if (e.sysAll > 0 && !m.stopping) Txt("${(e.sysDone * 100 / e.sysAll).coerceIn(0, 100)}%", Ty.Link, p.violetText)
     }
+    Spacer(Modifier.height(12.dp))
+    ProgressBar(if (e.sysAll > 0 && !m.stopping) (e.sysDone.toFloat() / e.sysAll).coerceIn(0f, 1f) else null, desc = "导入进度")
+    Txt((if (e.sysAll > 0) e.sysWhat + "。" else "") + "解开以后还会和包里写的校验核对一遍。要几分钟，可以切到别的 App。", Ty.Body, p.grey, Modifier.padding(top = 12.dp))
+    PillButton("取消导入", { m.cancel() }, gap, PillKind.Secondary, enabled = !m.stopping)
     return
   }
   val done = m.doneId
   if (done != null && m.doneFor === r) {
-    AppCard(gap) {
-      Row(verticalAlignment = Alignment.CenterVertically) {
-        Txt("导入好了", Ty.Section, modifier = Modifier.weight(1f))
-        AppIcon(Ic.Check, null, p.green, Dim.IconRow)
-      }
-      Txt(
-        "已经放进系统库。用它单独建一台来试，默认不上网、不装 Root，内存最好给 4 GB 以上。等 10 分钟还到不了桌面就关机，在它的日志页把日志存成文件发给开发者。",
-        Ty.Body, p.grey, Modifier.padding(top = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
-      )
-      PillButton("用它新建虚拟手机", { newVmWith(done) }, Modifier.fillMaxWidth().padding(top = 16.dp))
+    Row(gap, verticalAlignment = Alignment.CenterVertically) {
+      Txt("导入好了", Ty.Section, modifier = Modifier.weight(1f))
+      AppIcon(Ic.Check, null, p.green, Dim.IconRow)
     }
+    Txt(
+      "已经放进系统库。用它单独建一台来试，默认不上网、不装 Root，内存最好给 4 GB 以上。等 10 分钟还到不了桌面就关机，在它的日志页把日志存成文件发给开发者。",
+      Ty.Body, p.grey, Modifier.padding(top = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
+    )
+    PillButton("用它新建虚拟手机", { newVmWith(done) }, gap)
     return
   }
   val why = rememberOff<String?>(null, AppState.tick) { m.cannotStart(r) }
   val err = if (m.doneFor === r) m.error else null
-  AppCard(gap) {
-    Txt("导入试一试", Ty.Section)
-    if (err != null) Txt(
-      if (err == GuestShell.Cancelled().message) "已取消，解到一半的删掉了，你的文件没有动过。" else "没导入成：" + err.trimEnd('。') + "。你的文件没有动过。",
-      Ty.Body, if (err == GuestShell.Cancelled().message) p.grey else p.red, Modifier.padding(top = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
-    )
-    Txt(
-      "把要用的分区解到系统库里（占 ${VmStore.sizeText(slot?.bytes() ?: 0)}），再单独建一台来开机。这是头一回试厂商的系统，多半到不了桌面，要靠日志一步一步修。已有的虚拟手机都不动。",
-      Ty.Body, p.grey, Modifier.padding(top = 4.dp),
-    )
-    PillButton(if (err != null) "再试一次" else "导入到系统库", { m.start(r)?.let { AppState.alert("现在不能导入", it) } }, Modifier.fillMaxWidth().padding(top = 16.dp), enabled = why == null)
-    if (why != null) Txt(why, Ty.Small, p.grey, Modifier.padding(top = 10.dp))
+  if (err != null) Txt(
+    if (err == GuestShell.Cancelled().message) "已取消，解到一半的删掉了，你的文件没有动过。" else "没导入成：" + err.trimEnd('。') + "。你的文件没有动过。",
+    Ty.Body, if (err == GuestShell.Cancelled().message) p.grey else p.red, Modifier.padding(top = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
+  )
+  PillButton(if (err != null) "再试一次" else "导入到系统库", { m.start(r)?.let { AppState.alert("现在不能导入", it) } }, gap, enabled = why == null)
+  Txt(why ?: "解到系统库里，再单独建一台来开机。已有的虚拟手机都不动。", Ty.Small, p.grey, Modifier.padding(top = 10.dp))
+}
+
+// ---------------- 三栏 ----------------
+
+@Composable
+private fun FateRows(f: Fate, items: List<RomReport.Item>, open: SnapshotStateMap<String, Boolean>) = Column {
+  SectionTitle(f.label, "${items.size} 处")
+  ListGroup { items.forEachIndexed { i, it -> ItemRow(it, open, i < items.lastIndex, tag = false) } }
+}
+
+/** 开机时会改的每一处和来由：和写给虚拟机的那份清单对得上 */
+@Composable
+private fun FixRows(r: RomReport, open: SnapshotStateMap<String, Boolean>) {
+  val l = r.slot().fixes(engine.lean(), store.prefs().getBoolean(VmEngine.QUEUES_PREF, false))
+  val on = open["fixes"] == true
+  Column {
+    SectionLabel("开机时会改的地方")
+    ListGroup {
+      ListRow(
+        "一共 ${l.size} 处", "做了什么、为什么", divider = on, onClick = { open["fixes"] = !on },
+        trailing = { AppIcon(if (on) Ic.Up else Ic.Down, if (on) "收起" else "展开", LocalPal.current.grey, 20.dp) },
+      )
+      if (on) l.forEachIndexed { i, x -> ListRow(x.what, x.from.label + "。" + x.why, divider = i < l.lastIndex) }
+    }
   }
 }
 
@@ -273,14 +312,13 @@ private fun iconOf(r: Result) = when (r) {
 private fun ResultCard(r: RomReport) {
   val p = LocalPal.current
   val c = colorOf(r.result)
-  AppCard(Modifier.padding(top = 4.dp)) {
+  AppCard(Modifier.padding(top = 20.dp)) {
     Row(verticalAlignment = Alignment.CenterVertically) {
       AppIcon(iconOf(r.result), null, c, 28.dp)
       Spacer(Modifier.width(12.dp))
-      Txt(r.result.label, Ty.PhoneName, c, Modifier.weight(1f))
-      LinkButton("复制", { AppState.host.copy(engine.rom.copyText(r)) }, icon = Ic.Copy, pad = 0.dp)
+      Txt("检查结果：" + r.result.label, Ty.Section, c, Modifier.weight(1f))
     }
-    Txt(r.headline, Ty.Note, modifier = Modifier.padding(top = 4.dp).semantics { liveRegion = LiveRegionMode.Polite })
+    Txt(r.headline, Ty.Note, modifier = Modifier.padding(top = 4.dp))
     if (r.unread()) Txt(RomReport.NOT_MISSING, Ty.Small, p.grey)
     // 是哪几样：不用往下翻就看得到
     for (st in listOf(State.CANNOT, State.FIX, State.UNSURE)) {
@@ -327,9 +365,10 @@ private fun GroupRows(g: RomReport.Group, items: List<RomReport.Item>, open: Sna
 private const val EVIDENCE = 60
 
 @Composable
-private fun ItemRow(i: RomReport.Item, open: SnapshotStateMap<String, Boolean>, divider: Boolean) {
+private fun ItemRow(i: RomReport.Item, open: SnapshotStateMap<String, Boolean>, divider: Boolean, tag: Boolean = true) {
   val p = LocalPal.current
-  val on = open[i.id] == true
+  val key = if (tag) i.id else "fate-" + i.id  // 上面三栏和细节里各点各的
+  val on = open[key] == true
   val n = i.evidence.size
   val color = when (i.state) {
     State.HAVE -> p.green
@@ -337,11 +376,11 @@ private fun ItemRow(i: RomReport.Item, open: SnapshotStateMap<String, Boolean>, 
     State.FIX -> p.ink
     else -> p.grey
   }
-  RowFrame(null, 56.dp, divider, click = Modifier.tap(if (n > 0) ({ open[i.id] = !on }) else null, label = if (on) "收起依据" else "看依据", area = true)) {
+  RowFrame(null, 56.dp, divider, click = Modifier.tap(if (n > 0) ({ open[key] = !on }) else null, label = if (on) "收起依据" else "看依据", area = true)) {
     Column(Modifier.weight(1f)) {
       Row {
         Txt(i.title, Ty.Row, modifier = Modifier.weight(1f))
-        Txt(i.state.label, Ty.Link, color, Modifier.padding(start = 12.dp, top = 2.dp), maxLines = 1)
+        if (tag) Txt(i.state.label, Ty.Link, color, Modifier.padding(start = 12.dp, top = 2.dp), maxLines = 1)
       }
       Txt(i.text, Ty.Small, p.grey)
       if (n > 0 && !on) Txt(if (n == 1) i.evidence[0] else "${i.evidence[0]} 等 $n 个", Ty.Tiny, p.violetText, Modifier.padding(top = 2.dp), maxLines = 1)
