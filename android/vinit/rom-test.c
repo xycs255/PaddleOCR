@@ -25,6 +25,7 @@
 #define ROM_PLAN R "/plan"
 #define ROM_DISK R "/disk"
 #define ROM_DIR R "/dir"
+#define BPF_DIR R "/bpf"
 #define ROM_NCPU t_ncpu()
 #define ROM_SYSRQ "/proc/version"   // 云上的内核没有 /proc/sysrq-trigger，拿一个一定有的代替
 
@@ -238,6 +239,8 @@ static int t_exec(const char *path, char *const argv[]) {
         CHECK(same("/my_company/etc/config/com.vm.apps.xml", "<app><disable pkg=\"com.a.b\" priority=\"1\"/></app>"), "停包名单");
         CHECK(!stat("/my_company/etc/ext", &st) && (st.st_mode & 07777) == 0755 && !stat("/my_company/one", &st) && (st.st_mode & 07777) == 0644, "%o", st.st_mode);
         CHECK(same("/system_ext/etc/vintf/blank.me", "") && strlen(cat("/system_ext/etc/vintf/manifest.xml")) > 50, "换成空的");
+        CHECK(same("/system_ext/bin/minidumpreader", "") && same("/system_ext/bin/minidumpreader2", "elf\n") && same("/system/lib64/lib_oplus_security.so", ""), "写死的两个");
+        CHECK(!access("/postinstall/romsoc", X_OK), "改属性的程序没放上");
         CHECK(at(mounts, ROM_SYSRQ, m) == 1 && strstr(m, "- tmpfs "), "%s", m);
         CHECK(!stat(ROM_SYSRQ, &st) && S_ISREG(st.st_mode) && !st.st_size && !chmod(ROM_SYSRQ, 0220), "要是能改权限的空文件");
         CHECK(strstr(cat("/system/etc/init/hw/init.rc"), "on shutdown\n    umount " ROM_SYSRQ "\n\non property:oplus.opex.done=1\n    rm /cache/recovery/opex_update\n\non property:oplus.opex.finish=1\n    rm /cache/recovery/opex_update\n") && strstr(cat("/system/etc/init/hw/init.rc"), "on init\n"), "关机时要拿掉");
@@ -253,7 +256,7 @@ static int t_exec(const char *path, char *const argv[]) {
         CHECK(same("/vendor/etc/passwd", "vendor_old::2900:2900::/:/bin/sh\nvendor_launcher::2988:2988::/:/bin/sh\n"), "用户");
         CHECK(!lstat("/dev/block/by-name/my_stock", &st) && !lstat("/dev/block/by-name/vndksrc", &st), "按名字的链接");
         CHECK(strstr(cat("/vendor/etc/fstab.ranchu"), "vinit"), "后面的没做");
-    } else if (!strncmp(which, "bg", 2)) {
+    } else if (!strncmp(which, "bg", 2) || !strncmp(which, "soc", 3)) {
         printf("%s", strstr(cat("/system/etc/init/hw/init.rc"), "\non property:oplus.opex.finish=1\n"));   // 由 rom-test.sh 对
     } else if (!strcmp(which, "company")) {
         check_company("c=1\nro.soc.model=maker\n");
@@ -353,6 +356,10 @@ static int bad_plans(void) {
         { "vendor-ndk 34a", OUT }, { "vendor-ndk ", OUT }, { "vendor-ndk 34</version>", OUT }, { "vendor-ndk 34567", OUT },
         { "prop ro.a", OUT }, { "prop =1", OUT }, { "prop ro a=1", OUT }, { "prop  a=1", OUT }, { "prop a/b=1", OUT }, { "group ", OUT }, { "passwd ", OUT },
         { "blank", WORDS }, { "blank /system_ext/etc/a b", WORDS }, { "blank /system_ext/etc/", OUT }, { "blank /system_ext/etc/../a", OUT }, { "blank /system/etc/a", OUT }, { "blank /system_ext/bin/a", OUT },
+        { "blank /system_ext/bin/minidumpreader ", WORDS }, { "blank /system_ext/bin/minidumpreader2", OUT }, { "blank /system_ext/bin/minidumpreade", OUT }, { "blank /system_ext/bin/", OUT },
+        { "blank /system_ext/bin/../bin/minidumpreader", OUT }, { "blank /system/system_ext/bin/minidumpreader", OUT }, { "blank /system/bin/minidumpreader", OUT },
+        { "blank /system/lib64/lib_oplus_security.so.1", OUT }, { "blank /system/lib64/libc.so", OUT }, { "blank /system/lib/lib_oplus_security.so", OUT }, { "blank /system_ext/lib64/lib_oplus_security.so", OUT },
+        { "blank /system_ext/bin/minidumpreader", NULL }, { "blank /system/lib64/lib_oplus_security.so", NULL }, { "blank /system_ext/etc/a.xml", NULL },
         { "file", WORDS }, { "file /mnt/vendor/my_company/a", WORDS }, { "file /mnt/vendor/my_company/a ", WORDS },
         { "file /mnt/vendor/my_company/ x", OUT }, { "file /mnt/vendor/my_company x", OUT }, { "file /mnt/vendor/my_companyx/a x", OUT }, { "file /mnt/vendor/my_a/a x", OUT },
         { "file /mnt/vendor/my_company/../a x", OUT }, { "file /mnt/vendor/my_company/a/.. x", OUT }, { "file /mnt/vendor/my_company//a x", OUT },

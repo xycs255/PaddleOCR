@@ -9,13 +9,13 @@
 //   vendor-ndk <版本>                      /system_ext 的 VINTF 清单里没有就补
 //   prop <名字>=<值>                       写进 my_company 的 build.prop：init 最后才读它，盖得过别的分区
 //   file /mnt/vendor/my_company/<路径> <内容>  放一个一行的小文件，上面的目录没有就建。包里真有 my_company 时不放（那是只读的盘）
-//   blank <路径>                           把一个文件换成空的，只能是 /system_ext/etc 下面的。没有这个文件就不管
+//   blank <路径>                           把一个文件换成空的，只能是 /system_ext/etc 下面的，和 rom_blankable() 里写死的两个。没有这个文件就不管
 //   group <一行> / passwd <一行>            接到 /vendor/etc 的同名文件后面
 //   end                                    最后一行，没有就是文件不全
 //
 // 计划有一点不对就停机，那时什么都还没挂。disk 挂不上：别的照做、都打出来，再停机（少几个分区开进去，
 // 包管理会把找不到的系统应用连数据一起删掉）。其余的失败只记一行。
-// App 要认的日志：rom plan lines=（要做的条数）、rom bg cpus=、rom ok|warn <动词> <到哪> …、rom fail disk <名字> <原因>、rom done ok= warn= fail=
+// App 要认的日志：rom plan lines=（要做的条数）、rom bg cpus=、rom soc 、rom ok|warn <动词> <到哪> …、rom fail disk <名字> <原因>、rom done ok= warn= fail=
 //
 // 镜像不可信：新根里的路径都用 openat2(RESOLVE_IN_ROOT) 打开，再从 /proc/self/fd/N 挂。这时还没 chroot，
 // 直接用 NEWROOT 拼路径的话，镜像里一个绝对链接就能让挂载或写文件落到 initramfs 上。
@@ -70,6 +70,17 @@ static int rom_path(const char *p) {
     return 1;
 }
 
+// 能换成空文件的。配置文件都行；程序和库只许这两个，一个个写死，不放开整个目录
+static int rom_blankable(const char *p) {
+    static const char *const ALSO[] = {
+        "/system/lib64/lib_oplus_security.so",   // 系统服务第二次起来时，主线程经它去等加密引擎 5 秒；加载不了只打一行日志
+        "/system_ext/bin/minidumpreader",        // 等一个没有的服务 5 秒，然后空指针崩溃
+    };
+    if (!strncmp(p, "/system_ext/etc/", 16)) return rom_path(p);
+    for (size_t i = 0; i < sizeof ALSO / sizeof *ALSO; i++) if (!strcmp(p, ALSO[i])) return 1;
+    return 0;
+}
+
 // 这几块盘 main() 要自己挂或者留给第二阶段，计划不能拿走
 static int rom_name(const char *s) {
     static const char *const OURS[] = { "system", "vendor", "product", "system_ext", "system_dlkm", "metadata", "userdata", "init_boot", "boot", "misc" };
@@ -95,7 +106,7 @@ static const char *rom_parse(char *s, struct rom_line *l) {
     switch (l->verb[0]) {
     case 'd': good = rom_name(w[0]) && rom_my(w[1], "/mnt/vendor/my_"); break;
     case 'e': good = rom_my(w[0], "/mnt/vendor/my_"); break;
-    case 'b': good = l->verb[1] == 'l' ? rom_path(w[0]) && !strncmp(w[0], "/system_ext/etc/", 16) : rom_my(w[0], "/mnt/vendor/my_") && rom_my(w[1], "/my_"); break;
+    case 'b': good = l->verb[1] == 'l' ? rom_blankable(w[0]) : rom_my(w[0], "/mnt/vendor/my_") && rom_my(w[1], "/my_"); break;
     case 'a': good = rom_name(w[0]) && rom_path(w[1]) && (!strcmp(w[2], "/system_ext/apex") || !strcmp(w[2], "/system/apex")) &&
                      w[3][0] != '.' && rom_chars(w[3], ".@+-", 100); break;
     case 'v': good = strspn(w[0], "0123456789") == strlen(w[0]) && w[0][0] && strlen(w[0]) < 5; break;
@@ -426,15 +437,39 @@ static size_t rom_bg(char *out, size_t sz) {
                     n / 2 - 1, n / 2 - 1, two ? "    write /dev/cpuctl/background/cpu.shares 256\n" : "");
 }
 
+// 开完机后改掉 ro.soc.model 的一个字母，不然浏览器内核和所有隔离进程都起不来，为什么见 romsoc.c。只在计划里写了那个值时做。
+// 系统服务重来时先改回去：它启动时要看到原来的值。画面合成也是开头读，它死了会带着系统服务一起重来，这里跟着改，赶不赶得上看先后。
+// 附加内核参数 vm.rom.soc=0 不做（和 v161 一样）
+#define ROM_SOC "exec_background u:r:bpfloader:s0 root root -- /postinstall/romsoc"
+static size_t rom_soc(char *out, size_t sz) {
+    char v[8] = "";
+    int i = 0;
+    while (i < rom_n && !(rom_is(i, "prop") && !strcmp(rom[i].w[0], "ro.soc.model=vsoc_arm64"))) i++;
+    if (i == rom_n) return 0;
+    cmdline_get("vm.rom.soc", v, sizeof v);
+    if (!strcmp(v, "0")) { say("rom soc off"); return 0; }
+    // 和 bpfmaps 同一个目录。后面 bpf_maps_rc() 还会再绑一次，叠着没关系
+    if (access(BPF_DIR "/romsoc", X_OK) < 0 || mount(BPF_DIR, NEWROOT "/postinstall", NULL, MS_BIND, NULL) < 0) {
+        say("rom soc 放不了程序（errno %d），没加", errno);
+        return 0;
+    }
+    say("rom soc on");
+    return snprintf(out, sz, "\non property:sys.boot_completed=1\n    " ROM_SOC " hide\n"
+                    "\non property:sys.system_server.start_count=*\n    " ROM_SOC " show\n"
+                    "\non property:init.svc.surfaceflinger=restarting\n    " ROM_SOC " show\n");
+}
+
 static void rom_rc(void) {
     // opex 是 OPLUS 单独更新的小包。上次装过哪些记在 /metadata 里，我们的是内存盘，关机就没了，所以每次开机它都写下「刚更新过」，
     // 包管理就照系统升级来一遍：清所有应用的代码缓存、重收证书、重新编译。包管理读它之前删掉。
     // 它先设 opex.done 再写，写齐了才设 opex.finish；属性触发要等 init 走到 late-init 末尾，实际都在写完以后。两处都删，不赌先后
     static const char RC[] = "on shutdown\n    umount " ROM_SYSRQ "\n\non property:oplus.opex.done=1\n    rm /cache/recovery/opex_update\n"
         "\non property:oplus.opex.finish=1\n    rm /cache/recovery/opex_update\n";
-    char rc[sizeof RC + 400];
+    char rc[sizeof RC + 1000];
     memcpy(rc, RC, sizeof RC);
-    size_t n = sizeof RC - 1 + rom_bg(rc + sizeof RC - 1, sizeof rc - sizeof RC);
+    size_t n = sizeof RC - 1;
+    n += rom_bg(rc + n, sizeof rc - n);
+    n += rom_soc(rc + n, sizeof rc - n);
     cover_file_try(ROM_SYSRQ, "sysrq", "");
     append_file("/system/etc/init/hw/init.rc", "init-rom.rc", rc, n);
 }

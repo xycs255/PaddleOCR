@@ -447,6 +447,8 @@ public final class LogDigest {
 
     /** 进程扫描、内核心跳、内核采样的行和开完机的时间；摘要里的「开机慢在哪」一节 */
     private final Slow slow = new Slow();
+    /** 挂的是厂商系统（vinit 说了 rom plan）：摘要总带「桌面性能账」 */
+    private boolean maker;
 
     /** 内核没救回来的错误：现场报告、丢掉的进程、它们用着的 GPU；摘要里的「内核错误现场」一节 */
     private final Faults faults = new Faults();
@@ -612,6 +614,7 @@ public final class LogDigest {
 
       if (!echoed && raw.startsWith("G2 ", body)) g2.add(raw.substring(body));
       if (!echoed) slow.add(raw, body, ts, at);
+      if (!maker && !echoed) maker = raw.startsWith(ROM_PLAN, body);
       boolean fault = !echoed && faults.add(raw, body, at);
       boolean dump = !echoed && shut.add(raw, body, at);
 
@@ -799,7 +802,8 @@ public final class LogDigest {
       int before = out.length();
       section(out, "内核错误现场", fl, Faults.MAX);
       section(out, "关机", shut.lines(), Shut.MAX);
-      cap += out.length() - before;  // 只有真出了事才有，别的节不用为它让
+      if (maker) section(out, PERF_NAME, Perf.lines(slow.profile.l, slow.booted, slow.last), Perf.MAX);
+      cap += out.length() - before;  // 只有真出了事、是厂商系统才有，别的节不用为它让
       section(out, "手机内存", mem.lines(small), Mem.MAX);  // 每份摘要都有，算在总长里
       section(out, "里程碑", milestoneLines(), 2300);
       // 调用方要插的段很长时（直通时崩溃：调用链加 /proc/kgslpt）留给这里的只有 8000 字：前面几节让一让，「最后」和「出错行」总要有
@@ -1973,6 +1977,117 @@ public final class LogDigest {
   static String scanLog(double at, String scan) {
     String head = String.format(Locale.ROOT, "[%6.1f] %s", at, SCAN);
     return head + scan.replace("\n", "\n" + head);
+  }
+
+  static final String PERF_NAME = "桌面性能账";
+  private static final String ROM_PLAN = "vinit: rom plan ";
+
+  /**
+   * 「桌面性能账」：厂商系统每份摘要都有，不管开得慢不慢。把内核采样的一次报告（{@link Slow#PROFILE}，十来行两三千字）压成一行：
+   * 核都花在哪、等锁、缺页、踢页、内存、换人。只认得出的才写，格式以后变了就是少几项，原文在完整日志里。
+   */
+  static final class Perf {
+    static final int MAX = 3000;
+    /** 放不下时最多留开头这么多次（刚到桌面最卡），别的给最后的 */
+    private static final int HEAD = 4;
+    private static final Pattern HANDED = Pattern.compile("; handed (\\d+) ms (\\d+) slow (\\d+)"), TICKS = Pattern.compile("profile ticks \\d+s/(\\d+)ms cpus \\d+: idle (\\d+) kproc (\\d+) bkern (\\d+) guest (\\d+) hand (\\d+)"),
+        FAULT = Pattern.compile(" ([a-z]+) (\\d+)/\\d+/\\d+"), BUSY = Pattern.compile("([\\w.]+)[!~]*(?:@k)? \\d+"), DIRECT = Pattern.compile(" direct scan \\d+ steal (\\d+)");
+
+    /** key 后面的整数；没有是 -1 */
+    static long num(String s, String key) {
+      int i = s.indexOf(key);
+      if (i < 0) return -1;
+      long v = -1;
+      for (i += key.length(); i < s.length() && s.charAt(i) >= '0' && s.charAt(i) <= '9' && v < 1L << 50; i++) v = Math.max(v, 0) * 10 + (s.charAt(i) - '0');
+      return v;
+    }
+
+    /** 12345 → 1.2万：一行要放下十几个数 */
+    static String count(long n) {
+      return n < 10_000 ? "" + n : String.format(Locale.ROOT, n < 1_000_000 ? "%.1f万" : "%.0f万", n / 1e4);
+    }
+
+    private static String sec(long ms) {
+      return String.format(Locale.ROOT, "%.1f 秒", ms / 1000.0);
+    }
+
+    /** 一次报告一行；一样都认不出是空串 */
+    static String row(Slow.Item r) {
+      StringBuilder b = new StringBuilder();
+      long wall = -1;
+      String hand = "";
+      for (String l : r.lines) {
+        int at = l.indexOf("profile ");
+        if (at < 0) continue;
+        String s = l.substring(at);
+        if (s.startsWith("profile ticks ")) {
+          Matcher m = TICKS.matcher(s);
+          if (m.lookingAt()) {
+            wall = num(m.group(1), "");
+            long[] v = new long[5];
+            long all = 0;
+            for (int i = 0; i < 5; i++) all += v[i] = num(m.group(i + 2), "");
+            if (all > 0) b.append("；核 程序 ").append(v[3] * 100 / all).append("% 内核 ").append((v[1] + v[2]) * 100 / all).append("% 换人 ").append(v[4] * 100 / all).append("% 空 ").append(v[0] * 100 / all).append('%');
+          }
+          m = HANDED.matcher(s);
+          if (m.find()) hand = "；换人 " + count(num(m.group(1), "")) + " 次 " + sec(num(m.group(2), "")) + "，慢的 " + count(num(m.group(3), ""));
+        } else if (s.startsWith("profile kernel ")) {
+          Matcher m = BUSY.matcher(s);
+          StringBuilder k = new StringBuilder();
+          for (int i = 0, from = 15; i < 3 && m.find(from); i++, from = m.end()) k.append(i == 0 ? "" : "、").append(cut(m.group(1), 28));
+          if (k.length() > 0) hand += "；最忙 " + k;
+        } else if (s.startsWith("profile waits ")) {
+          long n = num(s, " contended "), ms = num(s, " wait_ms ");
+          if (n >= 0 && ms >= 0) b.append("；等锁 ").append(count(n)).append(" 次 ").append(sec(ms)).append(" 最长 ").append(Math.max(0, num(s, " max_us ")) / 1000).append(" ms");
+          long f = num(s, "; flush "), p = num(s, " pages "), k = num(s, " shoot ");
+          if (f >= 0 && p >= 0) b.append("；踢页 ").append(count(f)).append(" 次 ").append(count(p)).append(" 页").append(k >= 0 ? " 打断别的核 " + count(k) : "");
+        } else if (s.startsWith("profile faults ")) {
+          long all = 0, file = 0, anon = 0;
+          Matcher m = FAULT.matcher(s);
+          while (m.find()) {
+            long n = num(m.group(2), "");
+            String k = m.group(1);
+            all += n;
+            if (k.equals("file") || k.equals("mkwrite")) file += n;
+            else if (k.equals("anon") || k.equals("zero") || k.equals("cow") || k.equals("cowzero")) anon += n;
+          }
+          b.append("；缺页 ").append(count(all)).append("（文件 ").append(count(file)).append(" 匿名 ").append(count(anon)).append('）');
+        } else if (s.startsWith("profile mem ")) {
+          long free = num(s, " free "), low = num(s, " low ");
+          if (free >= 0) b.append("；内存 MB 空 ").append(free).append(low >= 0 ? "（低线 " + low + "）" : "").append(" 匿名 ").append(num(s, " anon ")).append(" 文件 ").append(num(s, " file "));
+          Matcher m = DIRECT.matcher(s);
+          long stall = num(s, " stalls ");
+          if (m.find() && stall >= 0) b.append(" 自己动手收 ").append(count(num(m.group(1), ""))).append(" 页 停 ").append(count(stall)).append(" 次");
+        }
+      }
+      b.append(hand);
+      return b.length() == 0 ? "" : String.format(Locale.ROOT, "%6.1f", r.t) + (wall > 0 ? "（" + (wall + 500) / 1000 + " 秒里）" : "") + b.substring(1);
+    }
+
+    /** booted = 几秒到的桌面，没到是 NaN：那就放最后几次 */
+    static List<String> lines(List<Slow.Item> reports, double booted, double last) {
+      List<String> l = new ArrayList<>(), rows = new ArrayList<>();
+      for (Slow.Item r : reports) {
+        String s = Double.isNaN(booted) || r.t > booted ? row(r) : "";
+        if (!s.isEmpty()) rows.add(s);
+      }
+      if (rows.isEmpty()) {
+        l.add(Double.isNaN(booted) ? "（没到桌面，内核也没有采样）" : "（第 " + t(booted) + " 秒到桌面，日志到第 " + t(last) + " 秒，之后内核没有采样）");
+        return l;
+      }
+      l.add(Double.isNaN(booted) ? "（没到桌面，这是开机时的；内核采样一次一行，左边是第几秒）" : "（第 " + t(booted) + " 秒到桌面，之后内核采样一次一行，左边是第几秒；原文在完整日志里）");
+      int room = MAX - l.get(0).length() - 40, a = 0, z = rows.size();
+      if (len(rows) <= room) l.addAll(rows);
+      else {
+        int head = Double.isNaN(booted) ? 0 : HEAD;
+        while (a < head && rows.get(a).length() < room) room -= rows.get(a++).length() + 1;
+        while (z > a && rows.get(z - 1).length() < room) room -= rows.get(--z).length() + 1;
+        l.addAll(rows.subList(0, a));
+        l.add("（中间略 " + (z - a) + " 次）");
+        l.addAll(rows.subList(z, rows.size()));
+      }
+      return l;
+    }
   }
 
   /**

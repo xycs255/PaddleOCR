@@ -1,10 +1,12 @@
 package com.xycs.vmbench;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
@@ -101,13 +103,31 @@ final class RomLog {
     return l;
   }
 
-  /** 诊断摘要里的一段（{@link RomWhy}）；没有这份日志是空串 */
+  /** 诊断摘要里的一段（{@link RomWhy}，加上 romlog.sh 量的界面线程排队）；没有这份日志是空串 */
   String why(VmConfig c) {
     try {
-      return RomWhy.of(files(c.id.equals(owner()) ? dir() : kept(c.dir)));
+      File d = c.id.equals(owner()) ? dir() : kept(c.dir);
+      return RomWhy.of(files(d)) + queue(new File(d, "diag-desk.txt"));
     } catch (RuntimeException | OutOfMemoryError e) {  // 日志是虚拟机写的，再怪也不能让摘要出不来
       return "";
     }
+  }
+
+  /** diag-desk.txt 里「排队」开头的几行，最多 8 行；没量过是空串 */
+  static String queue(File f) {
+    StringBuilder b = new StringBuilder();
+    if (f.length() > 0 && f.length() < 1 << 20)
+      try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+        int n = 0;
+        for (String l; n < 8 && (l = r.readLine()) != null; )
+          if (l.startsWith("排队 ")) {
+            b.append(LogDigest.cut(l.substring(3), 160)).append('\n');
+            n++;
+          }
+      } catch (IOException ignored) {
+        // 没有就不说
+      }
+    return b.length() == 0 ? "" : "==厂商系统：界面线程等核==\n" + b;
   }
 
   /** 分享「完整日志」时接在后面。还没搬走的（正开着，或者 App 被杀过）在共享目录里，那份更新 */

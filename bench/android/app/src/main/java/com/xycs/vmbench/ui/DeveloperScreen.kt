@@ -77,8 +77,8 @@ private fun BootSection(changed: () -> Unit) {
         p.edit().putBoolean(MemGive.PREF, on).remove(MemGive.PREF_OFF).apply()
         changed()
       })
-    ToggleRow(VmEngine.LEAN_TITLE, "默认开，还没在手机上验证过。只管导入的一加、OPPO、realme 系统，让桌面顺一点：关掉毛玻璃和部分动画，再停掉十几个在虚拟机里用不上的后台应用（高通的基带、定位这些，还有厂商自己的日志上报、网络加速、游戏助手）。" +
-      "关掉就是两件都不做，停掉的应用会回来，但和新装的一样，它们自己的数据是空的。下次开机生效",
+    ToggleRow(VmEngine.LEAN_TITLE, "默认开，还没在手机上验证过。只管导入的一加、OPPO、realme 系统，让桌面顺一点：关掉毛玻璃和部分动画，再停掉十几个在虚拟机里用不上的后台应用（高通的基带、定位这些，还有厂商自己的日志上报、网络加速、游戏助手），还如实告诉系统没有基带，免得它一直找。" +
+      "关掉就是这些都不做，停掉的应用会回来，但和新装的一样，它们自己的数据是空的。下次开机生效",
       p.getBoolean(VmEngine.LEAN_PREF, true), { on ->
         p.edit().putBoolean(VmEngine.LEAN_PREF, on).apply()
         changed()

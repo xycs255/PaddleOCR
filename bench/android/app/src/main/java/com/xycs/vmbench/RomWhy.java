@@ -1,5 +1,6 @@
 package com.xycs.vmbench;
 
+import com.xycs.vmbench.rom.RomNeeds;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -10,7 +11,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -19,26 +22,40 @@ import java.util.regex.Pattern;
 /**
  * 厂商系统的系统日志里，进程自己说了为什么退出的那几句。摘要里别的地方只看得到「zygote 退出了几次」，原因要翻几兆的日志；
  * 摘出来放在前面，只贴摘要也够查。只有纯逻辑，认 logcat -v threadtime 的行。
+ *
+ * <p>另一节是「在等什么」：按等了多少毫秒排（主线程的在前），不按次数，查一万次每次一毫秒的不值得看。
+ * 整机的原因（建不出线程、系统服务死了、好几个应用同一句）合成一行，不算到应用和硬件头上。
  */
 final class RomWhy {
   static final String TITLE = "==厂商系统：为什么退出==";
-  static final int MAX = 4000;
+  static final String WAITS = "==厂商系统：在等什么==";
+  static final int MAX = 4000, WAITS_MAX = 1800;
   /** 一条最多几行（第一行是什么事，后面是调用栈的头几帧） */
   private static final int LINES = 6;
   private static final int MAX_KINDS = 400;
 
   // 日志是虚拟机写的，什么都可能有：正则不能有会变成平方的写法，一行、一份、一条都有上限
-  private static final Pattern LINE = Pattern.compile("(?:\\d{4}-)?\\d\\d-\\d\\d (\\d\\d:\\d\\d:\\d\\d)\\.\\d+ +(\\d+) +(\\d+) ([VDIWEF]) ([^:]*): ?(.*)");
-  private static final Pattern DIED = Pattern.compile("Fatal signal (\\d+ \\(\\w+\\)).* in tid \\d+ \\(([^)]*)\\), pid \\d+ \\(([^)]*)\\).*");
-  private static final Pattern WAIT = Pattern.compile("(?:Waiting for service '?|Waited one second for )([^' ]+).*");
+  private static final Pattern LINE = Pattern.compile("(?:\\d{4}-)?\\d\\d-\\d\\d (\\d\\d:\\d\\d:\\d\\d)\\.(\\d+) +(\\d+) +(\\d+) ([VDIWEF]) ([^:]*): ?(.*)");
+  private static final Pattern DIED = Pattern.compile("Fatal signal (\\d+ \\(\\w+\\)).* in tid (\\d+) \\(([^)]*)\\), pid \\d+ \\(([^)]*)\\).*");
+  private static final Pattern WAIT = Pattern.compile("(?:Waiting for service '?|(Waited one second for ))([^' ]+)(.*)");
+  private static final Pattern CAME = Pattern.compile(".* successful after waiting (\\d{1,9})ms.*"), NEVER = Pattern.compile("Service ([^' ]+) didn't start\\. .*");
+  /** 事件日志：查一次服务花了多久 */
+  private static final Pattern LOOKUP = Pattern.compile("\\[(\\d{1,9}),([^\\]]{1,200})\\]");
+  /** 没有策略标签的服务，每查一次审计日志记一行 */
+  private static final Pattern FIND = Pattern.compile(".*denied  ?\\{ find \\} for .{0,80}?name=([^ ]{1,200}) .*");
+  /** 事件日志：起了哪个应用进程 */
+  private static final Pattern START = Pattern.compile("\\[\\d+,(\\d{1,9}),\\d+,([\\w.:]{1,120}),.*");
+  private static final Pattern PROCESS = Pattern.compile("Process: ([\\w.:]{1,120})");
   /** ART、libbase 给每一行都加的「文件:行号] 」 */
   private static final Pattern WHERE = Pattern.compile("[\\w./+-]{1,120}:\\d+\\] ?");
   /** 系统服务死了 = 整个安卓重来；一个应用死了排后面 */
-  private static final int SYSTEM = 0, ABORT = 1, APP = 2, WAITING = 3;
+  private static final int SYSTEM = 0, ABORT = 1, APP = 2;
   private static final int LINE_MAX = 4000, TEXT_MAX = 300;
   private static final long FILE_MAX = 8L << 20;
 
-  private static final class Item {
+  private final class Item {
+    /** 正在关机时出的事 */
+    final boolean off = down;
     final int rank;
     final String who;
     final List<String> text = new ArrayList<>();
@@ -72,6 +89,40 @@ final class RomWhy {
   /** 自己说过原因的进程，后面的「Fatal signal 6」就不用再说一遍 */
   private final Set<String> said = new HashSet<>();
 
+  /** 一个服务一条：谁等的、一共多久 */
+  private static final class Wait {
+    final String name;
+    /** 毫秒：等到了的、没等到的、查得慢的加在一起；最长的一回 */
+    long ms, max, mainMs;
+    int n, never, came, finds;
+    String first;
+    /** 等完一秒内同一个线程就崩了 */
+    boolean died;
+    final Set<String> pids = new LinkedHashSet<>();
+
+    Wait(String name) {
+      this.name = name;
+    }
+
+    void add(String at, String pid, boolean main, long t) {
+      if (first == null) first = at;
+      n++;
+      ms += t;
+      if (main) mainMs += t;
+      max = Math.max(max, t);
+      if (pids.size() < 4) pids.add(pid);
+    }
+  }
+
+  private final Map<String, Wait> waits = new LinkedHashMap<>();
+  /** 正在等的：线程 → 从哪一毫秒起、等谁；刚等完的：线程 → 哪一毫秒、等的谁 */
+  private final Map<String, Object[]> waiting = new LinkedHashMap<>(), waited = new LinkedHashMap<>();
+  /** 进程号 → 名字，好知道等着的是不是系统服务、桌面 */
+  private final Map<String, String> names = new LinkedHashMap<>();
+  /** 正在关机：这之后死的都不算 */
+  private boolean down;
+  private int downDied;
+
   /** boot.txt.7 … boot.txt，早的在前；一个都没有是空串 */
   static String of(List<File> logs) {
     RomWhy w = new RomWhy();
@@ -95,22 +146,46 @@ final class RomWhy {
   void line(String l) {
     Matcher m = LINE.matcher(l);
     if (!m.matches()) return;
-    String at = m.group(1), pid = m.group(2), tag = m.group(5).trim(), msg = m.group(6), key = pid + "/" + m.group(3) + "/" + tag;
-    char level = m.group(4).charAt(0);
+    String at = m.group(1), pid = m.group(3), tid = m.group(4), tag = m.group(6).trim(), msg = m.group(7), key = pid + "/" + tid + "/" + tag;
+    char level = m.group(5).charAt(0);
+    long now = ms(at, m.group(2));
     if (level == 'F') {
-      fatal(at, pid, tag, msg, key);
+      fatal(at, now, pid, tag, msg, key);
       return;
     }
     if (tag.equals("ServiceManagerCppClient") || tag.equals("HidlServiceManagement") || tag.equals("ServiceManager")) {
-      Matcher w = WAIT.matcher(msg);
-      if (w.matches()) close(new Item(seq++, WAITING, at, "pid " + pid, w.group(1)));
+      wait(at, now, pid, tid, msg);
       return;
     }
+    if (tag.equals("service_manager_slow")) {
+      Matcher q = LOOKUP.matcher(msg);
+      Wait w = q.matches() ? need(q.group(2)) : null;
+      if (w != null) w.add(at, pid, pid.equals(tid), Long.parseLong(q.group(1)));
+      return;
+    }
+    if (tag.equals("auditd")) {
+      Matcher q = FIND.matcher(msg);
+      Wait w = q.matches() ? need(q.group(1)) : null;
+      if (w != null) w.finds++;
+      return;
+    }
+    if (tag.equals("am_proc_start")) {
+      Matcher q = START.matcher(msg);
+      if (q.matches()) name(q.group(1), q.group(2));
+      return;
+    }
+    if (tag.equals("SystemServerTiming")) name(pid, "system_server");
+    if (tag.equals("ShutdownThread")) down = true;
+    else if (tag.equals("boot_progress_start")) down = false;  // 系统自己重启，日志接着写在同一处
     if (level != 'E' && level != 'W') return;
     String t = msg.trim();
+    if (tag.equals("AndroidRuntime") && t.contains("FATAL EXCEPTION")) after(tid, now);
     int rank = tag.equals("AndroidRuntime") && t.contains("FATAL EXCEPTION") ? t.contains("SYSTEM PROCESS") ? SYSTEM : APP
         : tag.equals("System") && t.contains("Failure starting system services") || tag.equals("Zygote") && t.contains("died with")
-        || tag.equals("SystemServer") && t.contains("BOOT FAILURE") ? SYSTEM : -1;
+        || tag.equals("SystemServer") && t.contains("BOOT FAILURE") ? SYSTEM
+        // 浏览器内核、隔离进程起不来：fork 出来还没改名就崩，日志里像是 webview_zygote 自己死了
+        : tag.equals("ZygoteServer") && (t.contains("Exception executing zygote command") || t.contains("Caught post-fork exception"))
+        || tag.equals("ChildZygoteInit") && t.contains("Fatal exception") ? ABORT : -1;
     if (rank >= 0) {
       finish(key);
       begin(key, new Item(seq++, rank, at, tag, t.replace("*", "").trim()));
@@ -122,6 +197,75 @@ final class RomWhy {
     }
     Item i = open.get(key);
     if (i != null && !java(i, t)) finish(key);
+  }
+
+  /** 一天里的第几毫秒 */
+  private static long ms(String at, String frac) {
+    long v = 0;
+    for (int i = 0; i < 3; i++) v = v * 10 + (i < frac.length() ? frac.charAt(i) - '0' : 0);
+    return ((Integer.parseInt(at.substring(0, 2)) * 60 + Integer.parseInt(at.substring(3, 5))) * 60 + Integer.parseInt(at.substring(6))) * 1000L + v;
+  }
+
+  /** 从 a 到 b 过了多久；日志可能跨半夜，也可能中途对了时：长得不像话的算 0 */
+  private static long gap(long a, long b) {
+    long d = b - a;
+    if (d < 0) d += 86_400_000;
+    return d > 600_000 ? 0 : d;
+  }
+
+  private void name(String pid, String name) {
+    if (names.size() < 2000) names.put(pid, name);
+  }
+
+  private Wait need(String name) {
+    Wait w = waits.get(name);
+    if (w == null && waits.size() < MAX_KINDS) waits.put(name, w = new Wait(name));
+    return w;
+  }
+
+  private void wait(String at, long now, String pid, String tid, String msg) {
+    Matcher m = NEVER.matcher(msg);
+    boolean never = m.matches(), main = pid.equals(tid);
+    Matcher w = WAIT.matcher(msg);
+    if (!never && !w.matches()) return;
+    String name = never ? m.group(1) : w.group(2);
+    Wait x = need(name);
+    if (x == null) return;
+    String thread = pid + "/" + tid;
+    if (never) {
+      Object[] from = waiting.remove(thread);
+      x.never++;
+      x.add(at, pid, main, from != null && from[1].equals(name) ? gap((Long) from[0], now) : 0);
+      done(thread, now, name);
+      return;
+    }
+    if (w.group(1) != null) {  // 「Waited one second for」：一行就是一秒
+      x.add(at, pid, main, 1000);
+      return;
+    }
+    Matcher c = CAME.matcher(w.group(3));
+    if (c.matches()) {
+      waiting.remove(thread);
+      x.came++;
+      x.add(at, pid, main, Long.parseLong(c.group(1)));
+      done(thread, now, name);
+      return;
+    }
+    if (x.first == null) x.first = at;
+    if (x.pids.size() < 4) x.pids.add(pid);
+    waiting.put(thread, new Object[] {now, name});
+    if (waiting.size() > 256) waiting.remove(waiting.keySet().iterator().next());
+  }
+
+  private void done(String thread, long now, String name) {
+    waited.put(thread.substring(thread.indexOf('/') + 1), new Object[] {now, name});
+    if (waited.size() > 256) waited.remove(waited.keySet().iterator().next());
+  }
+
+  /** 线程 tid 刚崩：是不是刚等完谁 */
+  private void after(String tid, long now) {
+    Object[] w = waited.remove(tid);
+    if (w != null && gap((Long) w[0], now) <= 1000 && now >= (Long) w[0]) need((String) w[1]).died = true;
   }
 
   /** 接在 Java 崩溃后面的一行。false = 已经是别的事了 */
@@ -139,7 +283,7 @@ final class RomWhy {
     return true;
   }
 
-  private void fatal(String at, String pid, String tag, String msg, String key) {
+  private void fatal(String at, long now, String pid, String tag, String msg, String key) {
     if (tag.equals("DEBUG") || tag.startsWith("crash_dump") || msg.contains("runtime.cc:")) return;
     Matcher d = DIED.matcher(msg);
     if (!d.matches()) {
@@ -151,8 +295,9 @@ final class RomWhy {
       else if (i.text.size() < LINES) i.add(t);
       if (said.size() > 256) said.clear();
       said.add(pid);
-    } else if (!said.remove(pid) || !d.group(1).startsWith("6 ")) {
-      close(new Item(seq++, ABORT, at, d.group(3), "线程 " + d.group(2) + "，signal " + d.group(1)));
+    } else {
+      after(d.group(2), now);
+      if (!said.remove(pid) || !d.group(1).startsWith("6 ")) close(new Item(seq++, ABORT, at, d.group(4), "线程 " + d.group(3) + "，signal " + d.group(1)));
     }
   }
 
@@ -167,6 +312,10 @@ final class RomWhy {
   }
 
   private void close(Item i) {
+    if (i.off && i.rank != SYSTEM) {
+      downDied++;
+      return;
+    }
     Item old = items.get(i.key());
     if (old == null) {
       if (items.size() < MAX_KINDS) items.put(i.key(), i);
@@ -182,23 +331,131 @@ final class RomWhy {
     }
   }
 
+  /** 不怪应用的：整机的原因；看不出来是 null */
+  private static String machine(Item i) {
+    for (String s : i.text) {
+      if (s.contains("DeadSystemException") || s.contains("DeadSystemRuntimeException")) return "系统服务死了，跟着死的";
+      if (s.contains("pthread_create") || s.contains("unable to create new native thread")) return "建不出线程";
+      if (s.contains("No space left on device") || s.contains("ENOSPC") || s.contains("SQLiteFullException")) return "磁盘满了";
+      if (s.contains("/sys/fs/bpf") || s.contains("BPF map")) return "BPF 写不进";
+    }
+    return null;
+  }
+
+  /** 应用的崩溃里，整机原因的、同一句出现在三个以上应用的，合成一条。返回剩下各自的 */
+  private List<Item> fold(List<Item> l, List<String> out) {
+    Map<String, List<Item>> by = new LinkedHashMap<>();
+    List<Item> rest = new ArrayList<>();
+    for (Item i : l) {
+      if (i.rank != APP) {
+        rest.add(i);
+        continue;
+      }
+      String why = machine(i), last = i.text.size() > 1 ? i.text.get(1) : "";
+      for (String s : i.text) if (s.startsWith("Caused by: ")) last = s.substring(11);
+      by.computeIfAbsent(why != null ? why : "\n" + last.replaceAll("0x[0-9a-fA-F]+|\\d+", "#"), k -> new ArrayList<>()).add(i);
+    }
+    for (Map.Entry<String, List<Item>> e : by.entrySet()) {
+      Set<String> who = new LinkedHashSet<>();
+      int n = 0;
+      for (Item i : e.getValue()) {
+        Matcher m = PROCESS.matcher(i.text.get(0));
+        who.add(m.find() ? m.group(1) : i.who);
+        n += i.n;
+      }
+      boolean known = !e.getKey().startsWith("\n");
+      if (!known && (who.size() < 3 || e.getKey().length() < 2)) {
+        rest.addAll(e.getValue());
+        continue;
+      }
+      StringBuilder b = new StringBuilder(e.getValue().get(0).first).append(" 起 ").append(n).append(" 次 整机的原因，不是应用自己的错：").append(known ? e.getKey() : "好几个应用同一句").append("（");
+      int k = 0;
+      for (String w : who) if (k++ < 5) b.append(k == 1 ? "" : "、").append(w);
+      out.add(b.append(who.size() > 5 ? " 等 " + who.size() + " 个" : "").append(known ? "）" : "）：" + LogDigest.cut(e.getKey().substring(1), 200)).toString());
+    }
+    rest.sort((x, y) -> x.rank != y.rank ? x.rank - y.rank : x.seq - y.seq);
+    return rest;
+  }
+
+  private static String sec(long ms) {
+    return ms < 1000 ? ms + " 毫秒" : String.format(Locale.ROOT, "%.1f 秒", ms / 1000.0);
+  }
+
+  /** 等过的按总毫秒排，主线程的在前；查不到就走的折成一行；没见过的只列名字 */
+  private String waits() {
+    List<Wait> l = new ArrayList<>(), quiet = new ArrayList<>(), odd = new ArrayList<>();
+    int late = 0;
+    for (Wait w : waits.values()) {
+      RomNeeds.Need need = RomNeeds.of(w.name);
+      if (w.came > 0 && w.max >= 1000) late++;
+      if (w.ms >= 300 || w.never > 0 || w.died || need == null && w.n > 0 && w.ms >= 100 || w.n == 0 && w.first != null) l.add(w);
+      else if (need != null) quiet.add(w);
+      else if (w.finds >= 3 && w.name.contains("/")) odd.add(w);  // 带「包名.接口/实例」的才是硬件接口
+    }
+    if (l.isEmpty() && quiet.isEmpty() && odd.isEmpty()) return "";
+    l.sort((x, y) -> x.mainMs != y.mainMs ? Long.compare(y.mainMs, x.mainMs) : Long.compare(y.ms, x.ms));
+    StringBuilder b = new StringBuilder(WAITS).append('\n');
+    if (late >= 3) b.append("（整机都慢：").append(late).append(" 个本来就有的服务也晚到了一秒以上，下面的等待不能都算到缺硬件头上）\n");
+    int left = 0;
+    for (Wait w : l) {
+      RomNeeds.Need need = RomNeeds.of(w.name);
+      StringBuilder s = new StringBuilder();
+      if (w.n == 0) s.append(w.first).append(" 起在等，日志里没有结果");
+      else {
+        s.append(w.mainMs > 0 ? "主线程等了 " + sec(w.mainMs) : "等了 " + sec(w.ms)).append(w.mainMs > 0 && w.ms - w.mainMs >= 300 ? "（连别的线程 " + sec(w.ms) + "）" : "");
+        s.append("，").append(w.n).append(" 回，最长 ").append(sec(w.max)).append("，").append(w.first).append(" 起");
+      }
+      s.append("，pid ").append(who(w.pids)).append("：").append(LogDigest.cut(RomNeeds.brief(w.name), 100)).append(w.died ? "，等完就崩了" : "").append("。");
+      // 等到了的就是有，不说没有
+      if (need != null) s.append(w.came > 0 && w.never == 0 && need.tier != RomNeeds.Tier.ORDER ? "等到了，只是来得晚" : need.say);
+      else s.append(w.came > 0 && w.never == 0 ? "等到了，只是来得晚" : "表里没有，只记录");
+      s.append('\n');
+      if (left > 0 || b.length() + s.length() > WAITS_MAX - 500) left++;
+      else b.append(s);
+    }
+    if (left > 0) b.append("（还有 ").append(left).append(" 个没放）\n");
+    names(b, "查不到就走，不用管：", quiet);
+    names(b, "没见过的，只记录：", odd);
+    return b.toString();
+  }
+
+  private String who(Set<String> pids) {
+    StringBuilder b = new StringBuilder();
+    for (String p : pids) b.append(b.length() == 0 ? "" : "、").append(p).append(names.containsKey(p) ? "（" + names.get(p) + "）" : "");
+    return b.toString();
+  }
+
+  private static void names(StringBuilder b, String head, List<Wait> l) {
+    if (l.isEmpty()) return;
+    l.sort((x, y) -> y.finds + y.n - x.finds - x.n);
+    b.append(head);
+    for (int i = 0; i < l.size() && i < 6; i++) b.append(i == 0 ? "" : "、").append(LogDigest.cut(RomNeeds.brief(l.get(i).name), 40)).append(' ').append(l.get(i).finds + l.get(i).n).append(" 次");
+    b.append(l.size() > 6 ? " 等 " + l.size() + " 个\n" : "\n");
+  }
+
   String section() {
     for (String k : new ArrayList<>(open.keySet())) finish(k);
     StringBuilder b = new StringBuilder();
     List<Item> l = new ArrayList<>(items.values());
     l.sort((x, y) -> x.rank != y.rank ? x.rank - y.rank : x.seq - y.seq);
+    List<String> all = new ArrayList<>();
+    l = fold(l, all);
+    for (String s : all) b.append(s).append('\n');
     int left = 0;
     for (Item i : l) {
       StringBuilder s = new StringBuilder(i.first).append(i.n > 1 ? " 起 " + i.n + " 次（最后 " + i.last + "）" : "").append(' ');
-      if (i.rank == WAITING) s.append("在等服务 ").append(LogDigest.cut(i.text.get(0), 200)).append("（").append(i.who).append("）\n");
-      else {
-        s.append(i.who).append("：").append(LogDigest.cut(i.text.get(0), 300)).append('\n');
-        for (int k = 1; k < i.text.size(); k++) s.append("    ").append(LogDigest.cut(i.text.get(k), k == 1 ? 300 : 160)).append('\n');
+      s.append(i.who).append("：").append(LogDigest.cut(i.text.get(0), 300)).append('\n');
+      boolean isolated = false;
+      for (int k = 1; k < i.text.size(); k++) {
+        s.append("    ").append(LogDigest.cut(i.text.get(k), k == 1 ? 300 : 160)).append('\n');
+        isolated |= i.text.get(k).contains("Zygote.specializeAppProcess");
       }
+      if (isolated) s.append("    （隔离进程起不来，网页内核用不了：见 android/vinit/romsoc.c，看内核日志里的 rom soc）\n");
       if (left > 0 || b.length() + s.length() > MAX) left++;
       else b.append(s);
     }
-    if (b.length() == 0) return "";
-    return TITLE + "\n" + b + (left > 0 ? "（还有 " + left + " 种没放，在完整日志里）\n" : "");
+    String w = waits();
+    if (b.length() == 0) return w;
+    return TITLE + "\n" + b + (left > 0 ? "（还有 " + left + " 种没放，在完整日志里）\n" : "") + (downDied > 0 ? "（关机以后又死了 " + downDied + " 个，不算）\n" : "") + w;
   }
 }

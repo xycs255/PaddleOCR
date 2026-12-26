@@ -1,7 +1,7 @@
 # 厂商系统开机时的日志（App 的 RomLog）。放在共享目录里（挂在 /mnt/vendor/vmlog，原因见 RomLog），在虚拟机的控制台上以 root 后台跑，输出也写进共享目录，不经过控制台。
 #   sh romlog.sh log        不间断地收系统日志，直到有了 stop 文件
 #   sh romlog.sh diag 名字  看一眼现在卡在哪，写进 diag-名字.txt
-#   sh romlog.sh desk       到桌面以后：各组里有多少进程、减负的那几样有没有起作用，写进 diag-desk.txt。只读几个文件，不问系统服务
+#   sh romlog.sh desk       到桌面以后：各组里有多少进程、减负的那几样有没有起作用、界面线程等核等了多久，写进 diag-desk.txt。只读几个文件，不问系统服务
 # 每条命令都限时：系统服务没起来时 dumpsys、getprop 之外的都可能一直等。
 D=/mnt/vendor/vmlog/romlog
 [ -d $D ] || exit 1
@@ -29,7 +29,7 @@ G() {
     echo "$g 进程 $(wc -l <$c/cgroup.procs) 核 $(cat $c/cpus) shares $(cat $u/cpu.shares 2>/dev/null || echo -) 用了 $(cat $u/cpuacct.usage 2>/dev/null || echo -) 纳秒"
   done
   S 减负
-  for p in persist.sys.oplus.anim_level persist.sys.assert.panic ro.kernel.watermark_scale_factor; do echo "$p=$(getprop $p)"; done
+  for p in persist.sys.oplus.anim_level persist.sys.assert.panic ro.kernel.watermark_scale_factor ro.radio.noril persist.sys.ocenter.enable; do echo "$p=$(getprop $p)"; done
   echo "watermark_scale_factor=$(cat /proc/sys/vm/watermark_scale_factor)"
   # 我们的名单（RomSlot.APPS_OFF）停成了几个。厂商自己每次开机也停十几个，分开数；系统服务重启过会再打一遍，去掉重复的。
   # 厂商的也是 0：多半是日志被冲掉了，不能说没停成
@@ -42,8 +42,46 @@ G() {
   done
   echo "停掉的包：我们的 $n/$m，厂商自己的 $(($(echo $off | wc -w) - n))${no:+；没看到$no}"
 }
+# 网页内核和隔离进程：开完机后这个属性要改掉（android/vinit/romsoc.c），不然它们一起来就崩
+V() {
+  S 网页内核
+  echo "ro.soc.model=$(getprop ro.soc.model)（开完机后应该是 vsoc_arm6x），webview_zygote 进程 $(pidof webview_zygote || echo 没有)"
+}
+# 要看的几个线程，一行一个：进程 线程 名字 在跑（毫秒） 能跑却在等核（毫秒）。桌面、SystemUI、画面合成的主线程和画图的。
+# schedstat 是纳秒，这里的 sh 只会 32 位的加减，先去掉后六位
+Q() {
+  for n in com.android.launcher com.android.systemui surfaceflinger; do
+    p=$(pidof $n | cut -d' ' -f1)
+    [ -n "$p" ] || continue
+    for t in /proc/$p/task/*; do
+      i=${t##*/}
+      c=$(cat $t/comm)
+      [ $i = $p ] && c=主线程
+      case $c in 主线程|RenderThread|RenderEngine) ;; *) continue ;; esac
+      read -r a w x <$t/schedstat || continue
+      case $a in ???????*) a=${a%??????} ;; *) a=0 ;; esac
+      case $w in ???????*) w=${w%??????} ;; *) w=0 ;; esac
+      echo "$n $i $c $a $w"
+    done
+  done 2>/dev/null
+}
+# 界面卡是排不上核，还是在等锁、等对方：隔 10 秒读两次。没人碰屏幕时这些线程本来就闲，要看「等核」和「在跑」的比
+K() {
+  S "界面线程排队（隔 ${1:-10} 秒读两次）"
+  Q >$D/.sched
+  u=$(cut -d' ' -f1 /proc/uptime | tr -d .)
+  sleep ${1:-10}
+  Q >$D/.sched2
+  u=$((($(cut -d' ' -f1 /proc/uptime | tr -d .) - u) * 10))
+  while read -r n i c a w; do
+    while read -r n0 i0 c0 a0 w0; do
+      [ "$n0 $i0" = "$n $i" ] && echo "排队 $n $c：$u 毫秒里在跑 $((a - a0))，能跑却在等核 $((w - w0))"
+    done <$D/.sched
+  done <$D/.sched2
+  rm -f $D/.sched $D/.sched2
+}
 if [ "$1" = desk ]; then
-  { S "桌面 $(cut -d' ' -f1 /proc/uptime) 秒"; G; S 完; } >$D/diag-desk.txt 2>&1
+  { S "桌面 $(cut -d' ' -f1 /proc/uptime) 秒"; G; V; K $2; S 完; } >$D/diag-desk.txt 2>&1
   exit 0
 fi
 
@@ -100,6 +138,7 @@ P=$(pidof system_server | cut -d' ' -f1)
   df /data /mnt 2>/dev/null
   head -5 /proc/meminfo
   G
+  V
   S 在等什么
   $T logcat -d -b main,system -v threadtime | grep -F -e 'Waiting for service' -e 'Waited one second for' -e "since it wasn't declared" -e 'waitForService' | tail -20 | cut -c1-240
   S 应用和系统服务死过谁

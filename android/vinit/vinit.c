@@ -73,7 +73,7 @@
 #ifndef KCHECK      // 内核能力自测程序
 #define KCHECK "/kcheck"
 #endif
-#ifndef BPF_DIR     // 里面只有 bpfmaps
+#ifndef BPF_DIR     // 里面只有 bpfmaps、romsoc
 #define BPF_DIR "/bpf"
 #endif
 #define UBD_MAJOR 98

@@ -7,8 +7,10 @@ import static org.junit.Assert.assertTrue;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -43,7 +45,7 @@ public class RomWhyTest {
     assertEquals(RomWhy.TITLE + "\n"
         + "14:56:01 起 2 次（最后 14:56:06） MediaProfiles：frameworks/av/media/libmedia/MediaProfiles.cpp:1582 CHECK((fp = fopen(xml, \"r\"))) failed.\n"
         + "14:56:07 minidumpreader：线程 reader，signal 11 (SIGSEGV)\n"
-        + "14:56:08 起 2 次（最后 14:56:09） 在等服务 activity（pid 552）\n", t);
+        + RomWhy.WAITS + "\n主线程等了 1.0 秒，1 回，最长 1.0 秒，14:56:08 起，pid 552：activity。系统服务还没起来，或者死了\n", t);
   }
 
   /** Java 的：系统进程的排在应用前面，带最里面那个原因 */
@@ -112,6 +114,99 @@ public class RomWhyTest {
     assertTrue(t, t.length() < 1500 && !t.contains("signal 6") && t.contains("线程 android.display，signal 11 (SIGSEGV)"));
   }
 
+  /** time、pid、tid 都由着给的一行 */
+  private static String at(String time, int pid, int tid, String rest) {
+    return "12-26 " + time + String.format("  %4d  %4d %s", pid, tid, rest);
+  }
+
+  private static final String W = "ServiceManagerCppClient: ", CRYPTO = "vendor.oplus.hardware.cryptoeng.ICryptoeng/default", PROJECT = "vendor.oplus.hardware.stability.oplus_project.IOplusProject/default";
+
+  /** 按等了多久排，不按次数；主线程的在前；从 v157–v159 的真日志里裁的样子 */
+  @Test public void waitsAreCountedInMilliseconds() throws Exception {
+    String[] a = new String[40];
+    java.util.Arrays.fill(a, "");
+    int n = 0;
+    a[n++] = at("19:56:09.000", 838, 838, "D SystemServerTiming: StartX");
+    a[n++] = at("23:59:58.000", 838, 838, "I " + W + "Waiting for service '" + CRYPTO + "' on '/dev/binder'...");
+    a[n++] = at("23:59:58.100", 838, 900, "I " + W + "Waiting for service 'package_native' on '/dev/binder'...");
+    a[n++] = at("23:59:59.100", 838, 900, "I " + W + "Waiting for service 'package_native' on '/dev/binder' successful after waiting 9000ms");
+    a[n++] = at("00:00:03.004", 838, 838, "W " + W + "Service " + CRYPTO + " didn't start. Returning NULL");  // 跨了半夜
+    a[n++] = at("00:00:04.000", 647, 647, "I " + W + "Waiting for service '" + PROJECT + "' on '/dev/binder'...");
+    a[n++] = at("00:00:09.087", 647, 647, "W " + W + "Service " + PROJECT + " didn't start. Returning NULL");
+    a[n++] = at("00:00:09.088", 647, 647, "F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 647 (minidumpreader), pid 647 (minidumpreader)");
+    for (int i = 0; i < 9; i++) a[n++] = at("00:00:10.00" + i, 249, 249, "I auditd  : avc:  denied  { find } for pid=838 uid=1000 name=vendor.qti.hardware.perf2.IPerf/default scontext=u:r:system_server:s0 tcontext=u:object_r:default_android_service:s0 tclass=service_manager permissive=1");
+    for (int i = 0; i < 4; i++) a[n++] = at("00:00:11.00" + i, 249, 249, "I auditd  : avc:  denied  { find } for pid=838 uid=1000 name=vendor.x.INobodyKnows/default scontext=u:r:a:s0 tcontext=u:object_r:b:s0 tclass=service_manager permissive=1");
+    a[n++] = at("00:00:12.000", 700, 701, "I " + W + "Waiting for service 'vendor.y.IOther/default' on '/dev/binder'...");
+    a[n++] = at("00:00:13.000", 838, 857, "I service_manager_slow: [150,tethering]");
+    String t = why(a);
+    assertEquals("00:00:09 minidumpreader：线程 minidumpreader，signal 11 (SIGSEGV)", t.split("\n")[1]);
+    t = t.substring(t.indexOf(RomWhy.WAITS));
+    String[] l = t.split("\n");
+    assertTrue(t, l[1].startsWith("主线程等了 5.1 秒，1 回，最长 5.1 秒，00:00:04 起，pid 647：IOplusProject，等完就崩了。没有机型信息服务"));
+    assertTrue(t, l[2].startsWith("主线程等了 5.0 秒，1 回，最长 5.0 秒，23:59:58 起，pid 838（system_server）：ICryptoeng。没有加密引擎"));
+    assertTrue(t, l[3].startsWith("等了 9.0 秒，1 回，") && l[3].contains("package_native"));
+    assertTrue(t, l[4].equals("等了 150 毫秒，1 回，最长 150 毫秒，00:00:13 起，pid 838（system_server）：tethering。表里没有，只记录"));
+    assertTrue(t, l[5].equals("00:00:12 起在等，日志里没有结果，pid 700：IOther。表里没有，只记录"));
+    assertTrue(t, t.contains("\n查不到就走，不用管：IPerf 9 次\n没见过的，只记录：INobodyKnows 4 次\n"));
+    assertFalse(t, t.contains("整机都慢"));
+  }
+
+  /** 有的服务也都晚到：是整机慢，不能说缺硬件 */
+  @Test public void aSlowMachineIsNotMissingHardware() throws Exception {
+    String[] a = new String[5];
+    for (int i = 0; i < 4; i++) a[i] = l(i, 500 + i, "I " + W + "Waiting for service '" + new String[] {"statscompanion", "vendor.a.IThere/default", "package_native", PROJECT}[i] + "' on '/dev/binder' successful after waiting 1500ms");
+    a[4] = l(9, 1, "I init: x");
+    String t = why(a);
+    assertTrue(t, t.startsWith(RomWhy.WAITS + "\n（整机都慢：4 个本来就有的服务也晚到了一秒以上"));
+    assertTrue(t, t.contains("IOplusProject。等到了，只是来得晚\n") && t.contains("IThere。等到了，只是来得晚\n") && !t.contains("没有机型信息"));
+    a[0] = a[1] = "";
+    assertFalse(why(a).contains("整机都慢"));
+  }
+
+  private static void crash(List<String> l, int s, int pid, String pkg, String... rest) {
+    l.add(l(s, pid, "E AndroidRuntime: FATAL EXCEPTION: main"));
+    l.add(l(s, pid, "E AndroidRuntime: Process: " + pkg + ", PID: " + pid));
+    for (String r : rest) l.add(l(s, pid, "E AndroidRuntime: " + r));
+  }
+
+  /** 整机的原因不算到应用头上：v159 里 23 个包崩了，21 个是建不出线程和被系统服务连累 */
+  @Test public void wholeMachineReasonsAreNotTheAppsFault() throws Exception {
+    List<String> l = new ArrayList<>();
+    for (int i = 0; i < 7; i++) crash(l, 1, 3000 + i, "com.a" + (char) ('a' + i), "DeadSystemException: The system died; earlier logs will point to the root cause");
+    crash(l, 2, 3100, "com.oom", "java.lang.OutOfMemoryError: pthread_create (4112KB stack) failed: Try again", "\tat java.lang.Thread.nativeCreate(Native Method)");
+    for (int i = 0; i < 3; i++) crash(l, 3, 3200 + i, "com.same" + (char) ('a' + i), "java.lang.RuntimeException: Unable to create " + i, "Caused by: java.lang.IllegalStateException: one reason " + i);
+    for (int i = 0; i < 2; i++) crash(l, 4, 3300 + i, "com.two" + (char) ('a' + i), "java.lang.Error: only two");
+    crash(l, 5, 3400, "com.android.systemui", "java.lang.NullPointerException: own fault");
+    String t = why(l.toArray(new String[0]));
+    assertTrue(t, t.contains("14:56:01 起 7 次 整机的原因，不是应用自己的错：系统服务死了，跟着死的（com.aa、com.ab、com.ac、com.ad、com.ae 等 7 个）\n"));
+    assertTrue(t, t.contains("起 1 次 整机的原因，不是应用自己的错：建不出线程（com.oom）\n"));
+    assertTrue(t, t.contains("起 3 次 整机的原因，不是应用自己的错：好几个应用同一句（com.samea、com.sameb、com.samec）：java.lang.IllegalStateException: one reason #\n"));
+    assertTrue(t, t.contains("Process: com.twoa") && t.contains("Process: com.twob") && t.contains("Process: com.android.systemui") && t.contains("own fault"));
+    // 关机以后死的不算；同一处接着写的下一次开机又算
+    l.add(l(6, 838, "I ShutdownThread: Notifying thread to start shutdown longPressBehavior=1"));
+    crash(l, 7, 3500, "com.after", "java.lang.Error: x");
+    l.add(l(8, 1, "I init: x"));
+    l.add(l(9, 838, "I boot_progress_start: 58484"));
+    crash(l, 10, 3600, "com.next", "java.lang.Error: y");
+    t = why(l.toArray(new String[0]));
+    assertTrue(t, t.contains("（关机以后又死了 1 个，不算）") && !t.contains("com.after") && t.contains("com.next"));
+  }
+
+  /** 网页内核和隔离进程起不来的样子（v160）：要看得到为什么，还要说清死的是谁 */
+  @Test public void isolatedProcessesThatNeverStart() throws Exception {
+    String t = why(
+        l(1, 5624, "E ZygoteServer: Exception executing zygote command: "),
+        l(1, 5624, "E ZygoteServer: java.lang.NullPointerException: Attempt to get length of null array"),
+        l(1, 5624, "E ZygoteServer: \tat com.android.internal.os.Zygote.specializeAppProcess(Zygote.java:500)"),
+        l(1, 5624, "E ZygoteServer: \tat com.android.internal.os.Zygote.childMain(Zygote.java:900)"),
+        l(2, 5624, "E ChildZygoteInit: Fatal exception:"),
+        l(2, 5624, "E ChildZygoteInit: java.lang.RuntimeException: IOException during accept()"),
+        l(2, 5624, "F libc    : Fatal signal 6 (SIGABRT), code -1 (SI_QUEUE) in tid 5700 (Shutdown thread), pid 5624 (webview_zygote)"));
+    assertTrue(t, t.contains("ZygoteServer：Exception executing zygote command:\n    java.lang.NullPointerException: Attempt to get length of null array\n    at com.android.internal.os.Zygote.specializeAppProcess"));
+    assertTrue(t, t.contains("（隔离进程起不来，网页内核用不了：见 android/vinit/romsoc.c") && t.contains("ChildZygoteInit：Fatal exception:\n    java.lang.RuntimeException: IOException during accept()"));
+    assertTrue(t, t.contains("webview_zygote：线程 Shutdown thread，signal 6 (SIGABRT)"));
+  }
+
   /** 日志是虚拟机写的：再怪也要很快看完，内存不能没有边 */
   @Test(timeout = 20_000) public void oddLogsStayCheap() throws Exception {
     File f = dir.newFile();
@@ -124,6 +219,17 @@ public class RomWhyTest {
     }
     String t = RomWhy.of(Collections.singletonList(f));
     assertTrue(t, t.contains("FATAL EXCEPTION: main") && t.length() < 2000);
+  }
+
+  @Test(timeout = 20_000) public void oddWaitLinesStayCheap() throws Exception {
+    String odd = why(l(1, 1, "I ServiceManagerCppClient: Waiting for service '"), l(1, 1, "I service_manager_slow: [99999999999,x]"), l(1, 1, "I service_manager_slow: []"), l(1, 1, "W ServiceManagerCppClient: Service "),
+        l(1, 1, "I am_proc_start: [0,1"), l(1, 1, "I auditd  : avc:  denied  { find } for name="), "12-26 99:99:99.1  1  1 I ServiceManagerCppClient: Waiting for service '/' on '/dev/binder'...");
+    assertTrue(odd, odd.length() < 300);
+    File many = dir.newFile();
+    try (java.io.Writer w = Files.newBufferedWriter(many.toPath())) {
+      for (int i = 0; i < 60_000; i++) w.write(l(i % 60, i, "I ServiceManagerCppClient: Waiting for service 'v.I" + i + "/default' on '/dev/binder'...") + "\n");
+    }
+    assertTrue(RomWhy.of(Collections.singletonList(many)).length() < RomWhy.WAITS_MAX + 100);
   }
 
   @Test public void nothingToSayIsEmptyAndLongIsCut() throws Exception {
