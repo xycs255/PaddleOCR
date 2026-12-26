@@ -51,6 +51,11 @@ final class VmGfx {
   // 虚拟机那边收到多少画面缓冲的更新（v150）。同样可能没有
   private static native String nativeCamStats();
 
+  // 跟着手机的 vsync、直接送显时截图（v161）。同样可能没有
+  private static native int nativeVsync(long deadline, long period);
+
+  private static native int nativePaintWindow();
+
   /** 虚拟机的传感器、定位、相机驱动说的话交给谁 */
   static volatile DevHub devices;
   static volatile CamHub camera;
@@ -100,7 +105,14 @@ final class VmGfx {
     return (caps() & CAP_DEVICES) != 0;
   }
 
-  private static final int CAP_RECORD = 1, CAP_ROTATE = 2, CAP_MODES = 4, CAP_DEVICES = 8, CAP_CAMERA = 16;
+  private static final int CAP_RECORD = 1, CAP_ROTATE = 2, CAP_MODES = 4, CAP_DEVICES = 8, CAP_CAMERA = 16, CAP_VSYNC = 32,
+      CAP_AGES = 64;
+
+  static final String DIRECT_PREF = "directPresent", ONE_GO_PREF = "oneGo";
+  /** 直接送手机的合成器（默认关）、合成和送显一次做完（默认开）。渲染器库装进来的时候读一次，之后整个进程都不变 */
+  static volatile boolean direct, oneGo = true;
+  /** 画面接上、断开、换尺寸（可能在界面线程，拿着锁：不能等） */
+  static volatile Runnable onSurface;
 
   private static Thread thread;
   private static String error;
@@ -125,6 +137,8 @@ final class VmGfx {
   static volatile int testVsync;
   /** 单测看：现在写哪份日志 */
   static volatile File testLog;
+  /** 单测看：送进虚拟机的每一批事件；null = 不记 */
+  static volatile java.util.List<int[]> testInput;
 
   static synchronized void setForTest(Integer listen, String features) {
     fake = listen;
@@ -132,6 +146,7 @@ final class VmGfx {
     testModes = null;
     testVsync = 0;
     testLog = null;
+    testInput = null;
   }
 
   private VmGfx() {}
@@ -193,6 +208,11 @@ final class VmGfx {
 
   private static boolean load() {
     if (loaded) return true;
+    try {
+      android.system.Os.setenv("VMGFX_DIRECT", direct ? "1" : "0", true);
+      android.system.Os.setenv("VMGFX_ONE_GO", oneGo ? "1" : "0", true);
+    } catch (Exception ignored) {  // 设不上就是默认的
+    }
     try {
       System.loadLibrary("vmgfx");
       loaded = true;
@@ -258,6 +278,8 @@ final class VmGfx {
     surfaceWidth = width;
     surfaceHeight = height;
     if (loaded) setSurfaceNative(s, width, height);
+    Runnable r = onSurface;
+    if (r != null) r.run();
   }
 
   /** 画面窗口现在接着没有（详情页的 SurfaceView 在屏幕上）；测流畅度要它为真，不然渲染器没有地方送帧 */
@@ -289,7 +311,7 @@ final class VmGfx {
   }
 
   private static int caps() {
-    if (fake != null) return CAP_MODES | CAP_DEVICES | CAP_CAMERA;
+    if (fake != null) return CAP_MODES | CAP_DEVICES | CAP_CAMERA | CAP_VSYNC | CAP_AGES;
     if (!loaded) return 0;
     try {
       return capsNative();
@@ -306,6 +328,34 @@ final class VmGfx {
   /** 渲染器能给虚拟机好几种刷新率 */
   static boolean canModes() {
     return (caps() & CAP_MODES) != 0;
+  }
+
+  /** 渲染器会把手机的 vsync 告诉虚拟机 */
+  static boolean canVsync() {
+    return (caps() & CAP_VSYNC) != 0;
+  }
+
+  /** 渲染器认得触摸的时刻（{@link VmScreen} 的 EV_AGE） */
+  static boolean canAges() {
+    return (caps() & CAP_AGES) != 0;
+  }
+
+  /** 手机的节奏：赶上某次刷新最晚要交帧的时刻、周期，CLOCK_MONOTONIC 纳秒 */
+  static void phoneVsync(long deadline, long period) {
+    if (fake != null || !canVsync()) return;
+    try {
+      nativeVsync(deadline, period);
+    } catch (UnsatisfiedLinkError ignored) {
+    }
+  }
+
+  /** 截图以前叫：直接送显时画面不经过 SurfaceView 自己的缓冲，截到的会是旧的，让渲染器往那里也画一次。返回时已经画好 */
+  static void paintWindow() {
+    if (fake != null || !loaded || !direct) return;
+    try {
+      nativePaintWindow();
+    } catch (UnsatisfiedLinkError ignored) {
+    }
   }
 
   /**
@@ -355,6 +405,8 @@ final class VmGfx {
 
   /** 往虚拟机触摸屏送 count 个 evdev 事件（每个 3 个 int：type, code, value）。没连上时返回 false。 */
   static boolean input(int[] events, int count) {
+    java.util.List<int[]> seen = testInput;
+    if (seen != null) return seen.add(java.util.Arrays.copyOf(events, count * 3));
     return loaded && count > 0 && inputNative(events, count) == 0;
   }
 

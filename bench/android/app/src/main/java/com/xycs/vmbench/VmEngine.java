@@ -109,7 +109,7 @@ public final class VmEngine {
   private static final int MAX_LOG_CHARS = 300_000;
   private static final int BOOT_HEAD_CHARS = 40_000;
   private static final java.util.regex.Pattern KEY_LINE = java.util.regex.Pattern.compile(
-      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/(?:system/etc/init/hw|init\\.rc)|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done|VMGPU |图形方式：|vinit: GPU 直通|kgslpt: |vinit: (?:fps|hwc3|rom) |vinit: 失败|屏幕刷新率：");
+      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/(?:system/etc/init/hw|init\\.rc)|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done|VMGPU |图形方式：|vinit: GPU 直通|kgslpt: |vinit: (?:fps|hwc3|vsync|rom) |vinit: 失败|屏幕刷新率：");
   /** 日志页「出错」里列的行 */
   public static final java.util.regex.Pattern ERR_LINE = java.util.regex.Pattern.compile(
       "Kernel panic|BUG:|Oops|FATAL|InitFatalReboot|received signal|exited with status [1-9]|失败|出错|崩溃|注意：|Segmentation fault|Unable to|cannot |Failed to mount|G2 [a-z0-9_.]+ FAIL|VMGPU FAIL");
@@ -216,6 +216,7 @@ public final class VmEngine {
   public final GuestRotation rotation;
   /** 虚拟机的屏幕刷新率 */
   final GuestRefresh refresh;
+  final PhoneVsync phoneVsync;
   /** 剪贴板同步（和「输入文字」借道） */
   public final GuestClip clip;
   /** 手机的传感器、定位给虚拟机用（隐私权限，默认都关） */
@@ -422,6 +423,20 @@ public final class VmEngine {
         VmEngine.this.changed();
       }
     });
+    phoneVsync = new PhoneVsync(PhoneVsync.phone(ctx), new PhoneVsync.Out() {
+      @Override
+      public boolean shown() {
+        return VmGfx.hasSurface();
+      }
+
+      @Override
+      public void vsync(long deadline, long period) {
+        VmGfx.phoneVsync(deadline, period);
+      }
+    });
+    VmGfx.onSurface = phoneVsync::kick;
+    VmGfx.direct = store.prefs().getBoolean(VmGfx.DIRECT_PREF, false);
+    VmGfx.oneGo = store.prefs().getBoolean(VmGfx.ONE_GO_PREF, true);
     clip = new GuestClip(shareDir(), new GuestClip.Io() {
       @Override
       public Object session() {
@@ -1980,6 +1995,8 @@ public final class VmEngine {
         smoothEnd(null);
       }
       VmScreen.flushInput();
+      VmScreen.kernelTakesAges = false;
+      phoneVsync.stop();
       appendGfxLog();
       post(deviceLine());
       closeLogFile();
@@ -2382,6 +2399,7 @@ public final class VmEngine {
   /** 手机屏幕的情况：画面页在前台时跟着报（界面线程） */
   void phoneScreen(android.view.Display d, boolean front) {
     if (d != null) refresh.phone(PhoneScreen.rates(d), d.getRefreshRate(), front);
+    phoneVsync.kick();  // 刷新率可能变了
   }
 
   /** 换这台的刷新率；开着就马上生效 */
@@ -2583,6 +2601,11 @@ public final class VmEngine {
     // 同址加速（开发者选项，默认关）：最后真是 cohost=all 才补。GPU 转发自检那次不带，免得结果说不清是谁的
     List<String> accel = noAccel ? new ArrayList<>() : RunMode.injectAccel(k -> store.prefs().getBoolean(k, false), cmd, ex);
     refreshBoot(c, cmd, ex, gfxSock != null, guestW, guestH);
+    // 跟着手机的 vsync（开发者选项，默认关）：自动恢复、自检、测速那几次不带，和平时开机一样；自己写了 vm.vsync= 的听他的
+    boolean vsyncGiven = false;
+    for (String x : ex) vsyncGiven |= x.startsWith(PhoneVsync.ARG);
+    if (!vsyncGiven && gfxSock != null && VmGfx.canVsync() && !gpuSelftest && !doctor.once() && doctor.off.isEmpty()
+        && store.prefs().getBoolean(PhoneVsync.PREF, false)) cmd.add(PhoneVsync.ARG + "1");
     if (gpu) RunMode.injectKnobs(true, GpuPass.args(vmbufSock().getPath(), c.gpuSkiaVk), cmd, ex);
     RunMode.injectKnobs(rom != null || store.prefs().getBoolean("verboseBoot", false), RunMode.VERBOSE_LOG_ARGS, cmd, ex);
     // 厂商系统开不成不会自动换方式（BootDoctor.trial），怀疑是这几个惹的，就用安全模式开，或者在附加内核参数里写同名的关掉
@@ -3613,11 +3636,17 @@ public final class VmEngine {
     return v != null && v.looping() && stage < DONE && (!loopSaid.isEmpty() || v.ours);
   }
 
+  /** 内核认得触摸的时刻（bench/uml/patches 里 goldfish_pipe 说的一句） */
+  private static final String INPUT_AGES = "goldfish_pipe: input takes ages";
+
   private void checkStage(VmConfig c, String line, double sec) {
     guardLine(c, line, sec);
     if (line.contains(HOST_KILLED)) hostKilled = true;
     ksuSafe.line(line);
     refreshLine(line);
+    String vs = phoneVsync.line(line);
+    if (vs != null) note(vs.isEmpty() ? "跟着手机的屏幕刷新：开始了" : "跟着手机的屏幕刷新：没用上" + vs + "，虚拟机按自己的来");
+    if (line.contains(INPUT_AGES)) VmScreen.kernelTakesAges = true;
     if (gpuNow) gpuFenceLine(line);
     if (stage >= DONE) probeLine(line);
     // 开到 zygote（/data 早挂好了）以前没有墓碑可看，脚本也不该往里送

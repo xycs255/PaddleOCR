@@ -29,6 +29,13 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
   private static final int ABS_MT_SLOT = 0x2f, ABS_MT_POSITION_X = 0x35, ABS_MT_POSITION_Y = 0x36,
       ABS_MT_TRACKING_ID = 0x39;
   private static final int SLOTS = 10, MAX = 32767;
+  /** 不是 Linux 的事件：后面这一帧（到 SYN_REPORT 为止）是什么时候的，值是 CLOCK_MONOTONIC 微秒的低 32 位；渲染器换成多久以前，内核认 */
+  static final int EV_AGE = 0xfffe;
+  /** 渲染器一次最多收 512 个事件（vmgfx_input） */
+  private static final int BATCH = 512;
+  public static final String TOUCH_NOW_PREF = "touchNow", TOUCH_AGE_PREF = "touchAges";
+  /** 这次开机的内核说过「input takes ages」。老内核不认识 EV_AGE，会把攒着的旧点全盖成现在的时刻，所以没说过就不能送 */
+  static volatile boolean kernelTakesAges;
   private int[] ev = new int[3 * 64];
   private int nev;
   private int nextTrackingId;
@@ -152,11 +159,34 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
     add(EV_ABS, ABS_MT_POSITION_Y, t[1]);
   }
 
+  /** 开发者选项「触摸不攒批」（{@link #TOUCH_NOW_PREF}），默认开。每次按下时读，改了马上生效 */
+  private boolean touchNow() {
+    return VmEngine.get(getContext()).store.prefs().getBoolean(TOUCH_NOW_PREF, true);
+  }
+
+  /** 开发者选项「触摸带上真实的时间」，默认开；内核、渲染器都认得才送。每次按下时读 */
+  private boolean ages;
+
+  private boolean takesAges() {
+    return kernelTakesAges && VmGfx.canAges() && VmEngine.get(getContext()).store.prefs().getBoolean(TOUCH_AGE_PREF, true);
+  }
+
+  /** h 小于 0 = 这个事件自己的，不然是第 h 个历史采样的 */
+  private void age(MotionEvent e, int h) {
+    if (!ages) return;
+    long us = Build.VERSION.SDK_INT >= 34 ? (h < 0 ? e.getEventTimeNanos() : e.getHistoricalEventTimeNanos(h)) / 1000
+        : (h < 0 ? e.getEventTime() : e.getHistoricalEventTime(h)) * 1000;
+    add(EV_AGE, 0, (int) us);
+  }
+
   /** 触摸事件在界面线程里只拼出 evdev 事件，交给 {@link Sender} 的线程送进虚拟机：送出去时 JNI 可能阻塞，不能占着界面线程 */
   @Override
   public boolean onTouchEvent(MotionEvent e) {
     nev = 0;
     int action = e.getActionMasked();
+    // 点一到就送，不等攒到手机的下一个 vsync：虚拟机里还要再等一次它自己的 vsync，两次对不齐，最多白等一帧
+    if (action == MotionEvent.ACTION_DOWN && touchNow()) requestUnbufferedDispatch(e);
+    if (action == MotionEvent.ACTION_DOWN) ages = takesAges();
     int index = e.getActionIndex();
     boolean move = false;
     switch (action) {
@@ -164,6 +194,7 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
       case MotionEvent.ACTION_POINTER_DOWN: {
         int slot = e.getPointerId(index);
         if (slot >= SLOTS) return true;
+        age(e, -1);
         add(EV_ABS, ABS_MT_SLOT, slot);
         add(EV_ABS, ABS_MT_TRACKING_ID, nextTrackingId++ & 0xffff);
         position(e.getX(index), e.getY(index));
@@ -171,22 +202,31 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
         break;
       }
       case MotionEvent.ACTION_MOVE: {
-        // 每个 MOVE 批次只送各手指当前的位置、一次 SYN_REPORT：evdev 的写入不带时间戳，客户机内核在收到时才盖章，
-        // 把系统攒下的历史采样一口气写进去，客户机看到的是一串时间相同的点（不会更密，还会搅乱速度估计），所以不送历史采样
+        // 内核不认时刻时只送各手指当前的位置、一次 SYN_REPORT：evdev 的写入不带时间戳，客户机内核在收到时才盖章，
+        // 把系统攒下的历史采样一口气写进去，客户机看到的是一串时间相同的点（不会更密，还会搅乱速度估计），所以那时不送历史采样
         move = true;
-        for (int i = 0; i < e.getPointerCount(); i++) {
-          int slot = e.getPointerId(i);
-          if (slot >= SLOTS) continue;
-          add(EV_ABS, ABS_MT_SLOT, slot);
-          position(e.getX(i), e.getY(i));
+        for (int h = ages ? 0 : e.getHistorySize(); h <= e.getHistorySize(); h++) {
+          boolean now = h == e.getHistorySize();
+          if (nev + 2 + 3 * SLOTS > BATCH) {  // 装不下这一帧了：前面的先送
+            Sender.post(Arrays.copyOf(ev, nev * 3), nev, true);
+            nev = 0;
+          }
+          age(e, now ? -1 : h);
+          for (int i = 0; i < e.getPointerCount(); i++) {
+            int slot = e.getPointerId(i);
+            if (slot >= SLOTS) continue;
+            add(EV_ABS, ABS_MT_SLOT, slot);
+            position(now ? e.getX(i) : e.getHistoricalX(i, h), now ? e.getY(i) : e.getHistoricalY(i, h));
+          }
+          add(EV_SYN, SYN_REPORT, 0);
         }
-        add(EV_SYN, SYN_REPORT, 0);
         break;
       }
       case MotionEvent.ACTION_UP:
       case MotionEvent.ACTION_POINTER_UP: {
         int slot = e.getPointerId(index);
         if (slot >= SLOTS) return true;
+        age(e, -1);
         add(EV_ABS, ABS_MT_SLOT, slot);
         add(EV_ABS, ABS_MT_TRACKING_ID, -1);
         if (--down <= 0) {
@@ -196,6 +236,7 @@ public final class VmScreen extends SurfaceView implements SurfaceHolder.Callbac
         break;
       }
       case MotionEvent.ACTION_CANCEL:
+        age(e, -1);
         for (int slot = 0; slot < SLOTS; slot++) {
           add(EV_ABS, ABS_MT_SLOT, slot);
           add(EV_ABS, ABS_MT_TRACKING_ID, -1);

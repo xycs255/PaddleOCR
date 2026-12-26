@@ -187,6 +187,30 @@ private fun GfxSection(changed: () -> Unit) {
         }
       })
     ListRow("GPU 直通驱动的调试选项", "只在画面不对时按要求填", value = e.gpuDebug().ifEmpty { "无" }, chevron = true, onClick = { askGpuDebug() })
+    ToggleRow("触摸不攒批", "默认开，还没在手机上验证过。手指的位置一到就送进虚拟机，不等手机攒到下一次刷新，拖动可能更跟手；按着的时候多耗一点电。拖动变卡就关掉，改了马上生效", p.getBoolean(VmScreen.TOUCH_NOW_PREF, true), {
+      p.edit().putBoolean(VmScreen.TOUCH_NOW_PREF, it).apply()
+      changed()
+    })
+    ToggleRow("触摸带上真实的时间", "默认开，还没在手机上验证过。把手机攒下的每个触摸点连同它发生的时间一起送进虚拟机，滑动的速度算得更准。内核太旧就和以前一样，只送最新的一个点。改了马上生效",
+      p.getBoolean(VmScreen.TOUCH_AGE_PREF, true), {
+        p.edit().putBoolean(VmScreen.TOUCH_AGE_PREF, it).apply()
+        changed()
+      })
+    ToggleRow("跟着手机的屏幕刷新", "实验，默认关，还没在手机上跑过。让虚拟机的每次刷新和手机屏幕对齐，少一些隔一阵卡一下的重复帧。要新内核和安卓 14 自带的图形服务，认不出来就不改；画面不对就关掉。下次开机生效",
+      p.getBoolean(PhoneVsync.PREF, false), {
+        p.edit().putBoolean(PhoneVsync.PREF, it).apply()
+        changed()
+      })
+    ToggleRow("合成和送显一次做完", "默认开，还没在手机上验证过。每一帧少让 GPU 切换一次。画面不对就关掉。重开 App 后生效",
+      p.getBoolean(VmGfx.ONE_GO_PREF, true), {
+        p.edit().putBoolean(VmGfx.ONE_GO_PREF, it).apply()
+        changed()
+      })
+    ToggleRow("直接送手机的合成器", "实验，默认关，还没在手机上跑过。画面不再先画进窗口，每帧少拷贝一次。要安卓 10 以上；手机不给缓冲或者出了错，会自动退回原来的办法。重开 App 后生效",
+      p.getBoolean(VmGfx.DIRECT_PREF, false), {
+        p.edit().putBoolean(VmGfx.DIRECT_PREF, it).apply()
+        changed()
+      })
     ToggleRow("画面里显示测流畅度", "画面的「工具」里多一个「测流畅度」", p.getBoolean("smoothBtn", false), {
       p.edit().putBoolean("smoothBtn", it).apply()
       changed()
