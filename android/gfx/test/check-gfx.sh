@@ -4,7 +4,8 @@
 #   check-gfx.sh         再编云端版渲染器，用假的 AHardwareBuffer 把 AhbColorBuffer 整条路走一遍
 #                        （要 libegl1 libgles2 libegl-mesa0；第一次编约 20 分钟），再问一遍显示模式表
 #   check-gfx.sh present 跑到送显为止：老路、合成和送显一次做完、直接送手机的合成器，眼前的画面要一样（要 Xvfb、libx11-dev）
-#   check-gfx.sh modes   只问显示模式表（刷新率）和传感器、定位、相机、虚拟基带的服务，再看相机的画面、客户机的 CPU 画的缓冲能不能显示出来
+#   check-gfx.sh modes   只问显示模式表（刷新率）和传感器、定位、相机、虚拟基带的服务，再看相机的画面、客户机的 CPU 画的缓冲能不能显示出来，
+#                        手机建不出图形上下文时客户机看到什么
 # 证明不了的：真 Adreno 上 AHB 的布局、缓存一致性、dma-buf 能不能被客户机的驱动导入，只有手机能看。
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -92,7 +93,7 @@ fi
 "$HERE/../build.sh" host > "$T/build.log" 2>&1 || { tail -40 "$T/build.log"; exit 1; }
 ninja -C "$W/build-host" ahb_gl_test fake_ahb > "$T/build.log" 2>&1 || { tail -40 "$T/build.log"; exit 1; }
 ninja -C "$W/build-host" modes_test dev_test fake_ahb cam_gl_test cam_gl_test_asan cam_gl_test_tsan \
-  fetch_gl_test fetch_gl_test_asan fetch_gl_test_tsan > "$T/build.log" 2>&1 || { tail -40 "$T/build.log"; exit 1; }
+  fetch_gl_test fetch_gl_test_asan fetch_gl_test_tsan ctx_gl_test ctx_gl_test_asan fake_egl > "$T/build.log" 2>&1 || { tail -40 "$T/build.log"; exit 1; }
 for m in old new; do
   echo "== 显示模式表（$m）"
   EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 timeout 120 "$W/build-host/modes_test" $m > "$T/modes.out" 2> "$T/modes.err" \
@@ -148,7 +149,7 @@ cam() {  # 程序 模式 库目录 核数（空 = 不改）。cam_gl_test：相�
     timeout 600 env ${4:+FAKE_CORES=$4 LD_PRELOAD="$T/fake_cores.so"} "$W/build-host/$1" "$2" \
     > "$T/camgl.out" 2> "$T/camgl.err" || { grep -E '^失败|最多差|ERROR: |runtime error|^WARNING: Thr' "$T/camgl.err" || tail -30 "$T/camgl.err"; exit 1; }
   grep '^1080p' "$T/camgl.err" || true
-  grep -E '^(cam|fetch)_gl_test' "$T/camgl.err"
+  grep -E '^(cam|fetch|ctx)_gl_test|，上限' "$T/camgl.err"
 }
 for t in cam_gl_test fetch_gl_test; do
   for cores in 4 8; do  # 不到 5 个核时 gfxstream 一次只跑一个渲染线程
@@ -158,6 +159,12 @@ for t in cam_gl_test fetch_gl_test; do
   done
   cam ${t}_asan old "" ""
 done
+# 手机建不出图形上下文、切不过去、用完：off = 和原来一样（应用查到 0），on = 不再是 0
+mkdir "$T/egl"
+ln -s "$W/build-host/libfake_egl.so" "$T/egl/libEGL.so"
+for m in off on; do cam ctx_gl_test $m "$T/egl" ""; done
+cam ctx_gl_test_asan on "$T/egl" ""
+cam ctx_gl_test on "$T/egl" 4
 [ "${1:-}" = modes ] && exit 0
 
 run() {  # 名字 模式 FAKE_AHB_FAIL

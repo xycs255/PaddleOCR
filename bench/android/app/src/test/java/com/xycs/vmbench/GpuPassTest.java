@@ -473,6 +473,7 @@ public class GpuPassTest {
     assertEquals(Arrays.asList("渲染器：vmbuf：分配缓冲（cb=0）失败：x"),
         GpuCheck.gfxLines(Arrays.asList("vmgfx: vmbuf：第 1 条连接（pid 5）", "vmgfx: 显示窗口接上", "vmgfx: vmbuf：分配缓冲（cb=0）失败：x")));
     assertEquals(Arrays.asList("渲染器：vmbuf：第 1 条连接（pid 5）"), GpuCheck.gfxLines(Arrays.asList("vmgfx: vmbuf：第 1 条连接（pid 5）")));
+    assertEquals(Arrays.asList("渲染器：vmbuf：第 1 条连接（pid 5）"), GpuCheck.gfxLines(Arrays.asList("09:01:22.930 vmgfx: vmbuf：第 1 条连接（pid 5）")));
     List<String> many = new ArrayList<>();
     for (int i = 0; i < 100; i++) many.add("vmgfx: vmbuf：拒绝第 " + i + " 次");
     List<String> l = GpuCheck.gfxLines(many);

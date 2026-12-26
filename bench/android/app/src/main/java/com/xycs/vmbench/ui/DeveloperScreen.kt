@@ -211,6 +211,11 @@ private fun GfxSection(changed: () -> Unit) {
         p.edit().putBoolean(VmGfx.ONE_GO_PREF, it).apply()
         changed()
       })
+    ToggleRow("图形上下文建不出来时重试", "默认开，还没在手机上验证过。手机的图形驱动没答应时等一会儿再试，还不行就照实告诉虚拟机里的应用，并在诊断摘要里留一行；关掉就和以前一样，应用可能一画图就崩。重开 App 后生效",
+      p.getBoolean(VmGfx.CTX_GUARD_PREF, true), {
+        p.edit().putBoolean(VmGfx.CTX_GUARD_PREF, it).apply()
+        changed()
+      })
     ToggleRow("直接送手机的合成器", "实验，默认关，还没在手机上跑过。画面不再先画进窗口，每帧少拷贝一次。要安卓 10 以上；手机不给缓冲或者出了错，会自动退回原来的办法。重开 App 后生效",
       p.getBoolean(VmGfx.DIRECT_PREF, false), {
         p.edit().putBoolean(VmGfx.DIRECT_PREF, it).apply()

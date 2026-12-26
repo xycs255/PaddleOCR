@@ -443,6 +443,7 @@ public final class VmEngine {
     VmGfx.onSurface = phoneVsync::kick;
     VmGfx.direct = store.prefs().getBoolean(VmGfx.DIRECT_PREF, false);
     VmGfx.oneGo = store.prefs().getBoolean(VmGfx.ONE_GO_PREF, true);
+    VmGfx.ctxGuard = store.prefs().getBoolean(VmGfx.CTX_GUARD_PREF, true);
     clip = new GuestClip(shareDir(), new GuestClip.Io() {
       @Override
       public Object session() {
@@ -1069,18 +1070,19 @@ public final class VmEngine {
     try {
       File f = new File(ctx.getFilesDir(), "vmgfx.log");
       if (!f.isFile() || f.length() == 0) return "";
-      ArrayList<String> keep = new ArrayList<>();
+      ArrayList<String> keep = new ArrayList<>(), ctxs = new ArrayList<>();
       try (BufferedReader r = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(f), StandardCharsets.UTF_8))) {
         String l;
         while ((l = r.readLine()) != null) {
-          if (l.contains("显示窗口") || l.contains("虚拟机已连接") || l.contains("bootcomplete")) {
-            keep.add(l.startsWith("vmgfx: ") ? l.substring(7) : l);
-          }
+          l = gfxText(l);
+          if (l.startsWith("图形上下文：")) ctxs.add(l);
+          if (l.contains("显示窗口") || l.contains("虚拟机已连接") || l.contains("bootcomplete")) keep.add(l);
         }
       }
       keep = realWindows(keep, VmGfx.borrowedSizes());
-      if (keep.isEmpty()) return "";
-      StringBuilder sb = new StringBuilder("==画面窗口==\n（虚拟机连上渲染器大约在开机的第 5 秒；没有「连上后」字样说明那时还没连）\n");
+      String cs = gfxContexts(ctxs);
+      if (keep.isEmpty()) return cs;
+      StringBuilder sb = new StringBuilder(cs).append("==画面窗口==\n（虚拟机连上渲染器大约在开机的第 5 秒；没有「连上后」字样说明那时还没连）\n");
       int from = Math.max(0, keep.size() - 40);
       if (from > 0) sb.append("（前面 ").append(from).append(" 行没放）\n");
       for (int i = from; i < keep.size(); i++) sb.append(keep.get(i)).append('\n');
@@ -1088,6 +1090,27 @@ public final class VmEngine {
     } catch (Exception | OutOfMemoryError e) {
       return "";
     }
+  }
+
+  /** 渲染器日志的一行去掉开头的时刻和「vmgfx: 」 */
+  static String gfxText(String l) {
+    if (l.length() > 13 && l.charAt(2) == ':' && l.charAt(5) == ':' && l.charAt(8) == '.' && l.charAt(12) == ' ') l = l.substring(13);
+    return l.startsWith("vmgfx: ") ? l.substring(7) : l;
+  }
+
+  /** 手机建不出图形上下文、切不过去的记录（vmgfx.cpp 的 ctxEvent 写的）：应用的画图线程崩了时对照时间。没有就是空串，多了留头 4 行和最后 8 行 */
+  static String gfxContexts(java.util.List<String> lines) {
+    if (lines.isEmpty()) return "";
+    StringBuilder sb = new StringBuilder("==图形上下文==\n（手机的图形驱动没答应的那几次，和个数每多 32 个时的底；「第几个用图形的进程」按连上渲染器的先后数）\n");
+    int n = lines.size();
+    for (int i = 0; i < n; i++) {
+      if (n > 12 && i == 4) {
+        sb.append("（中间 ").append(n - 12).append(" 行没放）\n");
+        i = n - 8;
+      }
+      sb.append(lines.get(i)).append('\n');
+    }
+    return sb.toString();
   }
 
   /** 去掉首页小图借窗口的那几行（接上、断开各一行，20 秒一次，会把开机那段挤掉）；borrowed = 借过的「宽x高」 */
