@@ -19,6 +19,38 @@ fi
 O=$D/diag-$2.txt
 T="timeout 15"
 S() { echo "== $1"; }
+# 卡在哪一句：系统服务和画面合成的每个线程各在做什么。一份几百 KB，另放一个文件。
+# 要最先做：下面的 dumpsys、settings 在系统服务卡死时个个要等到超时，等完看门狗已经把它重启了
+P=$(pidof system_server | cut -d' ' -f1)
+{
+  S "系统服务的线程（$(cut -d' ' -f1 /proc/uptime) 秒）"
+  if [ -n "$P" ]; then
+    ls -t /data/anr 2>/dev/null >/dev/.romlog-anr-$2
+    kill -3 $P
+    i=0
+    N=
+    while [ $i -lt 40 ] && kill -0 $P 2>/dev/null; do  # 全部线程都停下来以后才写成 /data/anr 里的一个新文件，卡住时要好几秒
+      sleep 1; i=$((i + 1))
+      N=$(ls -t /data/anr 2>/dev/null | head -1)
+      [ -n "$N" ] && ! grep -qxF "$N" /dev/.romlog-anr-$2 && break
+      N=
+    done
+    if [ -n "$N" ]; then
+      sleep 2
+      grep -vE '^  \| |^$' "/data/anr/$N" | head -c 180000
+    else
+      kill -0 $P 2>/dev/null && echo "等了 $i 秒，没有写出来" || echo "等到第 $i 秒，它自己没了"
+      ls -lt /data/anr 2>&1 | head -8
+    fi
+  else
+    echo 没有 system_server
+  fi
+  S 画面合成的线程
+  P=$(pidof surfaceflinger | cut -d' ' -f1)
+  [ -n "$P" ] && timeout 20 debuggerd -b $P 2>&1 | head -c 60000
+  S 完
+} >$D/diag-$2-threads.txt 2>&1
+
 {
   S "$2 $(cut -d' ' -f1 /proc/uptime) 秒"
   S 属性
@@ -26,7 +58,8 @@ S() { echo "== $1"; }
     ro.zygote ro.mediaserver.64b.enable apexd.status apex.all.ready odsign.key.done odsign.verification.done odsign.verification.success \
     keystore.module_hash.sent keystore.boot_level bpf.progs_loaded vold.decrypt ro.crypto.state sys.init.updatable_crashing \
     sys.init.updatable_crashing_process_name init.svc.surfaceflinger init.svc.zygote init.svc.bootanim service.bootanim.exit \
-    sys.system_server.start_count sys.rescue_level; do
+    sys.system_server.start_count sys.rescue_level sys.bootprotector.bootabnormal dalvik.vm.heapsize media.settings.xml \
+    persist.sys.disable_rescue ro.setupwizard.mode ro.oplus.display.enable_skiavk oplus.opex.merge oplus.opex.finish; do
     echo "$p=$(getprop $p)"
   done
   S 停着或在反复重启的服务
@@ -39,6 +72,11 @@ S() { echo "== $1"; }
   head -5 /proc/meminfo
   S 在等什么
   $T logcat -d -b main,system -v threadtime | grep -F -e 'Waiting for service' -e 'Waited one second for' -e "since it wasn't declared" -e 'waitForService' | tail -20 | cut -c1-240
+  S 应用和系统服务死过谁
+  $T logcat -d -b events -v threadtime | grep -E ' (am_crash|am_anr|am_proc_died|am_wtf|watchdog|boot_progress_[a-z_]+|wm_boot_animation_done) *:' | tail -60 | cut -c1-260
+  S 现在的窗口
+  $T dumpsys window 2>&1 | grep -E 'mCurrentFocus|mFocusedApp|mSystemBooted|mDisplayEnabled|find service' | head -8 | cut -c1-200
+  for k in 'global device_provisioned' 'secure user_setup_complete'; do echo "$k=$($T settings get $k 2>&1 | head -1)"; done
   S 库和类找不到
   $T logcat -d -b main,system,crash -v threadtime | grep -F -e 'CANNOT LINK' -e 'dlopen failed' -e UnsatisfiedLinkError -e NoClassDefFoundError | tail -20 | cut -c1-300
   S 崩溃

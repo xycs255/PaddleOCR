@@ -102,7 +102,10 @@ public class RomSlotTest {
         + "apex vndksrc /system/apex/com.android.vndk.current.apex /system_ext/apex com.android.vndk.v34.apex\nvendor-ndk 34\n"
         + "prop ro.soc.model=vsoc_arm64\n"));
     for (byte b : p.getBytes("UTF-8")) assertTrue(b == '\n' || b >= 0x20 && b < 0x7f);  // 纯 ASCII
-    for (String s : l) assertTrue(s, s.matches("vmrom 1|end|(disk|empty|bind|apex|vendor-ndk|prop|group|passwd) .+"));
+    for (String s : l) assertTrue(s, s.matches("vmrom 1|end|(disk|empty|bind|apex|vendor-ndk|prop|file|group|passwd) .+"));
+    // zygote 找不到厂商指的那份配置就退出；空值才走原版自己找的路
+    assertTrue(p, l.contains("prop media.settings.xml=") && l.contains("prop persist.sys.disable_rescue=true"));
+    assertTrue(p, p.contains("\nfile /mnt/vendor/my_company/etc/extension/com.vm.oplus-feature.xml <oplus-config><unavailable-oplus-feature name=\"oplus.software.display.color_space_support\"/>"));
     assertTrue(l.size() < 256 && p.length() < 65536);
   }
 

@@ -960,6 +960,7 @@ public final class VmEngine {
     if (rm != null) cs = rm.section(mine && trying()) + cs;
     AppExit gone = c != null ? AppExit.load(exitFile(c)) : null;
     cs = AppExit.section(gone, AppExit.recent(ctx, store.prefs())) + cs;
+    if (c != null) cs = romLog.why(c) + cs;
     // 同址逐项测试（它有自己的日志，不在 last.log 里）和同址保护的说明；别的段多时逐项测试少放一点
     CohostCheck.Report cor = c != null ? cohostCheckReport(c) : null;
     CohostGuard.Note gn = guardNote();
@@ -2524,8 +2525,8 @@ public final class VmEngine {
         "vm.prop.qemu.hw.mainkeys=0"));
     final RomSlot rom = gsi == null ? null : gsi.rom();
     // 密度：我们写了 ro.soc.model=vsoc_arm64（RomSlot.PROPS），厂商的画面合成就改看 androidboot.lcd_density，不给会按 280 算。
-    // 后两个是厂商自己留的：第一次开机不先把应用都编译一遍，不进开机向导
-    if (rom != null) cmd.addAll(Arrays.asList("androidboot.lcd_density=" + VmStore.autoDpiForWidth(c, guestW), "androidboot.skip_dex2oat=1", "androidboot.oplus_skipguide=true"));
+    // 中间两个是厂商自己留的：第一次开机不先把应用都编译一遍，不进开机向导。最后一个：模拟器的 vendor 开机时把 Java 堆压到 192 MB，厂商系统是按 512 MB 做的
+    if (rom != null) cmd.addAll(Arrays.asList("androidboot.lcd_density=" + VmStore.autoDpiForWidth(c, guestW), "androidboot.skip_dex2oat=1", "androidboot.oplus_skipguide=true", "androidboot.dalvik.vm.heapsize=512m"));
     if (gfxSock != null) {
       cmd.add("goldfish_pipe=" + gfxSock);
       cmd.add("androidboot.opengles.version=196608");

@@ -321,7 +321,7 @@ public class RomImportTest {
     String cmd = read("boots");
     int dpi = VmStore.autoDpiForWidth(c, c.resolution()[0]);
     assertTrue(cmd, cmd.contains("vm.prop.ro.sf.lcd_density=" + dpi + " ") && cmd.contains(" androidboot.lcd_density=" + dpi + " "));
-    for (String a : new String[] {"androidboot.skip_dex2oat=1", "androidboot.oplus_skipguide=true", "loglevel=8", "vndksrc,userdata,init_boot"}) assertTrue(a, cmd.contains(a));
+    for (String a : new String[] {"androidboot.skip_dex2oat=1", "androidboot.oplus_skipguide=true", "androidboot.dalvik.vm.heapsize=512m", "loglevel=8", "vndksrc,userdata,init_boot"}) assertTrue(a, cmd.contains(a));
     for (String a : new String[] {"vm.sensors", "vm.camera", "vm.gpu", "vm.battery", "vec0:"}) assertFalse(a, cmd.contains(a));
     // initrd 里有挂载清单，而且排在 init_boot 的 ramdisk 前面
     byte[] rd = Files.readAllBytes(new File(lib, "rd").toPath());
@@ -414,6 +414,49 @@ public class RomImportTest {
       assertEquals(0, p.start().waitFor());
       assertEquals(i < 2 ? 1 : 2, Files.readAllLines(new File(d, "runs").toPath()).size());
     }
+  }
+
+  /** 看卡在哪：系统服务的线程写在 /data/anr 新出来的那个文件里，旧的不能拿来充数；没有系统服务也要收完 */
+  @Test public void looksWhereItIsStuck() throws Exception {
+    File d = dir.newFolder("romlog"), bin = dir.newFolder("bin"), anr = dir.newFolder("anr");
+    put(new File(anr, "trace_00"), "OLD\n");
+    File srv = new File(bin, "server"), up = new File(dir.getRoot(), "up");
+    put(srv, "#!/bin/bash\ntrap 'printf \"\\\"main\\\" prio=5 tid=1 Blocked\\n  | group=x\\n  at a.B.c(B.java:1)\\n\" >" + anr + "/trace_01; exit 0' QUIT\necho $$ >" + up + ".new\nmv " + up + ".new " + up + "\nwhile :; do sleep 0.1; done\n");
+    Process ps = new ProcessBuilder("bash", srv.getPath()).start();
+    try {
+      until(up::exists);
+      put(new File(bin, "pidof"), "#!/bin/sh\n[ $1 = system_server ] && [ ! -e " + dir.getRoot() + "/gone ] && cat " + up + "\n[ $1 = surfaceflinger ] && echo 77\nexit 0\n");
+      put(new File(bin, "debuggerd"), "#!/bin/sh\necho SF $1 $2\n");
+      put(new File(bin, "getprop"), "#!/bin/sh\necho v-$1\n");
+      put(new File(bin, "logcat"), "#!/bin/sh\ncase \"$*\" in *events*) echo '12-26 14:56:51.832  1  1 I am_crash: [1,2,com.x]'; echo '12-26 14:56:51.832  1  1 I other: x';; esac\n");
+      for (String t : new String[] {"dumpsys", "settings", "top"}) put(new File(bin, t), "#!/bin/sh\necho t-$1-$2-$3\n");
+      for (File f : bin.listFiles()) assertTrue(f.setExecutable(true));
+      String sh = new String(Files.readAllBytes(new File("src/main/assets/" + RomLog.ASSET).toPath()), StandardCharsets.UTF_8);
+      File f = new File(d, RomLog.ASSET);
+      put(f, sh.replace("D=/mnt/vendor/vmlog/romlog", "D=" + d).replace("/data/anr", anr.getPath()).replace("/dev/.romlog-anr-$2", dir.getRoot() + "/seen"));
+      for (int i = 0; i < 2; i++) {
+        ProcessBuilder p = new ProcessBuilder("sh", f.getPath(), "diag", "n" + i);
+        p.environment().put("PATH", bin + ":" + System.getenv("PATH"));
+        assertEquals(0, p.start().waitFor());
+        put(new File(dir.getRoot(), "gone"), "");
+      }
+    } finally {
+      ps.destroyForcibly();
+    }
+    String a = new String(Files.readAllBytes(new File(d, "diag-n0.txt").toPath()), StandardCharsets.UTF_8);
+    assertTrue(a, a.contains("media.settings.xml=v-media.settings.xml\n") && a.contains("am_crash: [1,2,com.x]") && !a.contains("I other") && a.endsWith("== 完\n"));
+    assertTrue(a, a.contains("global device_provisioned=t-get-global-device_provisioned\n"));
+    // 系统服务卡死时别的命令个个等到超时，所以线程要先收
+    String sh = new String(Files.readAllBytes(new File("src/main/assets/" + RomLog.ASSET).toPath()), StandardCharsets.UTF_8);
+    assertTrue(sh.indexOf("kill -3") < sh.indexOf("dumpsys window") && sh.indexOf("debuggerd -b") < sh.indexOf("dumpsys window"));
+    assertEquals("== 系统服务的线程\n\"main\" prio=5 tid=1 Blocked\n  at a.B.c(B.java:1)\n== 画面合成的线程\nSF -b 77\n== 完\n",
+        threads(d, 0));
+    assertEquals("== 系统服务的线程\n没有 system_server\n== 画面合成的线程\nSF -b 77\n== 完\n",
+        threads(d, 1));
+  }
+
+  private static String threads(File d, int i) throws IOException {
+    return new String(Files.readAllBytes(new File(d, "diag-n" + i + "-threads.txt").toPath()), StandardCharsets.UTF_8).replaceFirst("（[0-9.]+ 秒）", "");
   }
 
   private String shared(VmConfig c) throws IOException {

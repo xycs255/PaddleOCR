@@ -139,6 +139,9 @@ $APEX
 vendor-ndk 34
 prop ro.soc.model=vsoc_arm64
 prop ro.two=a b=c
+file /mnt/vendor/my_company/etc/ext/a.b/vm.xml <a><b name="x.y"/> </a>
+file /mnt/vendor/my_company/one 1
+file /mnt/vendor/my_company/etc/ext/two 2
 group vendor_launcher::2988:
 group vendor_saures::2989:
 passwd vendor_launcher::2988:2988::/:/bin/sh
@@ -146,7 +149,7 @@ end
 P
 expect full 0 "$MAIN my_product=my_product my_stock=my_stock vndksrc=vndksrc userdata=junk init_boot=junk"
 rom_log full <<'L'
-rom plan lines=17
+rom plan lines=20
 rom ok disk /mnt/vendor/my_product erofs
 rom ok disk /mnt/vendor/my_stock ext4
 rom ok empty /mnt/vendor/my_company
@@ -159,23 +162,27 @@ rom warn bind /my_nowhere 没有这个目录（No such file or directory）
 rom warn bind /my_stock 打不开来源（No such file or directory）
 rom ok apex /system_ext/apex/com.android.vndk.v34.apex ext4
 rom ok vendor-ndk /system_ext/etc/vintf/manifest.xml 加了 34
+rom ok file /mnt/vendor/my_company/etc/ext/a.b/vm.xml
+rom ok file /mnt/vendor/my_company/one
+rom ok file /mnt/vendor/my_company/etc/ext/two
 rom ok prop /mnt/vendor/my_company/build.prop 2 条
 rom ok group /vendor/etc/group 2 行
 rom ok passwd /vendor/etc/passwd 1 行
-rom done ok=13 warn=2 fail=0
+rom done ok=16 warn=2 fail=0
 L
 
 echo "== 包里真的有 my_company"
-printf 'vmrom 1\ndisk my_company /mnt/vendor/my_company\nbind /mnt/vendor/my_company /my_company\nprop ro.soc.model=vsoc_arm64\nprop ro.two=a b=c\nend\n' > "$T/plan"
+printf 'vmrom 1\ndisk my_company /mnt/vendor/my_company\nbind /mnt/vendor/my_company /my_company\nprop ro.soc.model=vsoc_arm64\nprop ro.two=a b=c\nfile /mnt/vendor/my_company/x y\nend\n' > "$T/plan"
 for w in company:company company-noprop:company0; do
     expect ${w%:*} 0 "$MAIN my_company=${w#*:}"
     rom_log ${w%:*} <<L
-rom plan lines=4
+rom plan lines=5
 rom ok disk /mnt/vendor/my_company $([ $w = company:company ] && echo ext4 || echo erofs)
 rom ok bind /my_company
+rom warn file /mnt/vendor/my_company/x 包里有 my_company，没有放
 rom ok prop /mnt/vendor/my_company/build.prop 2 条
 rom ok prop /my_company/build.prop 2 条
-rom done ok=4 warn=0 fail=0
+rom done ok=4 warn=1 fail=0
 L
 done
 

@@ -8,6 +8,7 @@
 //   apex <盘> <盘里的文件> <目录> <文件名>    给 /system_ext/apex 或 /system/apex 添一个文件，盘用完就卸
 //   vendor-ndk <版本>                      /system_ext 的 VINTF 清单里没有就补
 //   prop <名字>=<值>                       写进 my_company 的 build.prop：init 最后才读它，盖得过别的分区
+//   file /mnt/vendor/my_company/<路径> <内容>  放一个一行的小文件，上面的目录没有就建。包里真有 my_company 时不放（那是只读的盘）
 //   group <一行> / passwd <一行>            接到 /vendor/etc 的同名文件后面
 //   end                                    最后一行，没有就是文件不全
 //
@@ -27,6 +28,9 @@
 #endif
 #ifndef ROM_DIR     // 重做目录用的 tmpfs，做好了再挪走
 #define ROM_DIR "/rom/dir"
+#endif
+#ifndef ROM_SYSRQ
+#define ROM_SYSRQ "/proc/sysrq-trigger"
 #endif
 #define ROM_LINES 256            // 连头尾、空行和注释一起算
 #define ROM_BYTES (64 * 1024)
@@ -71,7 +75,7 @@ static int rom_name(const char *s) {
 // 把一行拆开放进 l。返回 NULL 表示没问题，否则是哪里不对
 static const char *rom_parse(char *s, struct rom_line *l) {
     static const struct { const char *verb; int words; } V[] = {   // 0 = 后面整段算一个
-        { "disk", 2 }, { "empty", 1 }, { "bind", 2 }, { "apex", 4 }, { "vendor-ndk", 1 }, { "prop", 0 }, { "group", 0 }, { "passwd", 0 },
+        { "disk", 2 }, { "empty", 1 }, { "bind", 2 }, { "apex", 4 }, { "vendor-ndk", 1 }, { "prop", 0 }, { "file", 0 }, { "group", 0 }, { "passwd", 0 },
     };
     size_t i = 0;
     int n = 0;
@@ -97,6 +101,12 @@ static const char *rom_parse(char *s, struct rom_line *l) {
         if (eq) *eq = 0;
         good = eq && rom_chars(w[0], ".:@-", 200);
         if (eq) *eq = '=';
+    }
+    if (!strcmp(l->verb, "file") && good) {
+        w[1] = strchr(w[0], ' ');
+        if (!w[1] || !w[1][1]) return "字数不对";
+        *w[1]++ = 0;
+        good = !strncmp(w[0], COMPANY "/", sizeof COMPANY) && rom_path(w[0]) && strcmp(w[0], COMPANY "/build.prop");
     }
     return good ? NULL : "不在允许的范围";
 }
@@ -347,7 +357,38 @@ static void rom_do_ndk(const char *ver) {
     close(f);
 }
 
+static int rom_company(void) {   // 包里真有 my_company 这个分区
+    for (int i = 0; i < rom_n; i++) if (rom_is(i, "disk") && !strcmp(rom[i].w[1], COMPANY)) return 1;
+    return 0;
+}
+
+static void rom_do_file(const char *path, const char *text) {
+    if (rom_company()) { rom_bad("file", path, "包里有 my_company，没有放", 0); return; }
+    char p[256];
+    snprintf(p, sizeof p, "%s", path);
+    int bad = 0;
+    for (char *s = p + sizeof COMPANY; !bad && (s = strchr(s, '/')); s++) {   // 一层层建
+        *s = 0;
+        char *name = strrchr(p, '/');
+        *name = 0;
+        int up = rom_dir(p);
+        *name = '/';
+        bad = up < 0 || (mkdirat(up, name + 1, 0755) < 0 && errno != EEXIST);
+        int e = errno;
+        if (up >= 0) close(up);
+        errno = e;
+        *s = '/';
+    }
+    if (bad || rom_write(path, -1, text, strlen(text)) < 0) rom_bad("file", path, "写不了", errno);
+    else rom_good("file", path, "");
+}
+
 static void rom_done(void) { say("rom done ok=%d warn=%d fail=%d", rom_ok, rom_warn, rom_fail); }
+
+static void rom_sysrq(void) {
+    static const char RC[] = "on shutdown\n    umount " ROM_SYSRQ "\n";
+    if (cover_file_try(ROM_SYSRQ, "sysrq", "") > 0) append_file("/system/etc/init/hw/init.rc", "init-rom.rc", RC, sizeof RC - 1);
+}
 
 // /mnt/vendor 和 /debug_ramdisk 都挂好以后、setup_root() 之前调
 static void rom_run(char *const names[], int nnames) {
@@ -363,7 +404,13 @@ static void rom_run(char *const names[], int nnames) {
         else if (rom_is(i, "bind")) rom_do_bind(l->w[0], l->w[1]);
         else if (rom_is(i, "apex")) rom_do_apex(l, names, nnames);
         else if (rom_is(i, "vendor-ndk")) rom_do_ndk(l->w[0]);
+        else if (rom_is(i, "file")) rom_do_file(l->w[0], l->w[1]);
     }
+    // 我们写了 ro.soc.model=vsoc_arm64，厂商的看门狗发现系统服务卡死时就不是只重启它，而是往这里写 b 把整台虚拟机当场重启，
+    // 现场和没落盘的数据都没了。盖成普通文件，写了没有用，看门狗接着照原版的办法只重启系统服务。
+    // 不能绑 /dev/null：init.rc 会改这个路径的属主和权限
+    // 关机时拿掉：/data 卸不下来时，init 自己要往这里写 e、i 清场再卸一次
+    if (!rom_fail) rom_sysrq();
     if (!rom_fail) return;   // 还有 prop、group、passwd，在 setup_root() 里做完再打总数
     rom_done();
     errno = 0;
@@ -384,14 +431,13 @@ static void rom_props(const char *extra, size_t used) {
     static const char COPY[] = "/debug_ramdisk/rom-company.prop";
     char note[40], where[64];
     size_t n;
-    int k = rom_collect("prop", text, &n), real = 0;
+    int k = rom_collect("prop", text, &n);
     if (!k) return;
     if (used > sizeof text - n) die("vm.prop 太多");
     memcpy(text + n, extra, used);
     n += used;
     snprintf(note, sizeof note, "%d 条", k);
-    for (int i = 0; i < rom_n; i++) real |= rom_is(i, "disk") && !strcmp(rom[i].w[1], COMPANY);
-    if (!real) {   // 包里没有这个分区，/mnt 的 tmpfs 里是我们建的空目录：直接写
+    if (!rom_company()) {   // 包里没有这个分区，/mnt 的 tmpfs 里是我们建的空目录：直接写
         if (rom_write(COMPANY "/build.prop", -1, text, n) < 0) rom_bad("prop", COMPANY "/build.prop", "写不了", errno);
         else rom_good("prop", COMPANY "/build.prop", note);
         return;

@@ -25,8 +25,8 @@ final class RomLog {
    * 一起来就把 /mnt 下面的都卸掉，占着的先等再杀；/mnt/vendor 哪一版都不碰
    */
   static final String MOUNT = "/mnt/vendor/vmlog";
-  /** 到不了桌面时，开机后多少秒看一眼 */
-  static final int[] LOOK_SEC = {180, 480};
+  /** 到不了桌面时，开机后多少秒看一眼。系统服务卡死的话，看门狗五分钟后把它重启，要赶在那之前看一次 */
+  static final int[] LOOK_SEC = {180, 280, 480};
   /** 分享时最多放这么多：开头的要紧，最后的也要紧 */
   static final long HEAD = 5L << 20, TAIL = 5L << 20;
 
@@ -89,6 +89,25 @@ final class RomLog {
     VmStore.deleteTree(dir());
   }
 
+  /** logcat 轮换：boot.txt 最新，数字越大越早 */
+  private static List<File> files(File d) {
+    List<File> l = new ArrayList<>();
+    for (int i = 7; i >= 0; i--) {
+      File f = new File(d, "boot.txt" + (i == 0 ? "" : "." + i));
+      if (f.length() > 0) l.add(f);
+    }
+    return l;
+  }
+
+  /** 诊断摘要里的一段（{@link RomWhy}）；没有这份日志是空串 */
+  String why(VmConfig c) {
+    try {
+      return RomWhy.of(files(c.id.equals(owner()) ? dir() : kept(c.dir)));
+    } catch (RuntimeException | OutOfMemoryError e) {  // 日志是虚拟机写的，再怪也不能让摘要出不来
+      return "";
+    }
+  }
+
   /** 分享「完整日志」时接在后面。还没搬走的（正开着，或者 App 被杀过）在共享目录里，那份更新 */
   void write(VmConfig c, OutputStream out) throws IOException {
     File d = c.id.equals(owner()) ? dir() : kept(c.dir);
@@ -100,12 +119,7 @@ final class RomLog {
         copy(f, 0, Math.min(f.length(), 256 << 10), out);
       }
     }
-    // logcat 轮换：boot.txt 最新，数字越大越早
-    List<File> l = new ArrayList<>();
-    for (int i = 7; i >= 0; i--) {
-      File f = new File(d, "boot.txt" + (i == 0 ? "" : "." + i));
-      if (f.length() > 0) l.add(f);
-    }
+    List<File> l = files(d);
     long all = 0;
     for (File f : l) all += f.length();
     if (all == 0) return;

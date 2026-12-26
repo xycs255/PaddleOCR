@@ -235,6 +235,7 @@ public final class RomSlot {
           .append(" com.android.vndk.v").append(RomKnow.VNDK).append(".apex\n");
     if (facts.containsKey("need-vendor-ndk")) b.append("vendor-ndk ").append(RomKnow.VNDK).append('\n');
     for (String p : PROPS) b.append("prop ").append(p).append('\n');
+    b.append("file /mnt/vendor/my_company/etc/extension/com.vm.oplus-feature.xml ").append(features()).append('\n');
     List<String> group = new ArrayList<>(facts.getOrDefault("group", Collections.emptyList())),
         user = new ArrayList<>(facts.getOrDefault("passwd", Collections.emptyList()));
     for (String[] d : GROUPS) {
@@ -260,7 +261,21 @@ public final class RomSlot {
   /** 权限表里用到、不能没有的两个组。编号和 OPLUS 的 vendor 一样 */
   private static final String[][] GROUPS = {{"vendor_launcher", "2988"}, {"vendor_saures", "2989"}};
 
-  /** 厂商系统在我们这里都要带的属性 */
+  /**
+   * 要关掉的功能：打开的话，系统服务的显示线程会去问画面合成，画面合成又一直等高通屏幕的颜色服务，我们没有这个服务，
+   * 五分钟后看门狗就把整个系统重启。厂商后读的分区说了算，my_company 差不多最后（后面还有 my_engineering 和
+   * my_product/special）。没有这些功能的包写了也没有影响；包里真有 my_company 时 vinit 放不进去，会在日志里说。
+   */
+  private static final String[] FEATURES_OFF = {
+      "oplus.software.display.color_space_support", "oplus.software.display.truecolor_eyes_protection_2.0_enable", "oplus.software.display.game_color_space_support"};
+
+  private static String features() {
+    StringBuilder b = new StringBuilder("<oplus-config>");
+    for (String f : FEATURES_OFF) b.append("<unavailable-oplus-feature name=\"").append(f).append("\"/>");
+    return b.append("</oplus-config>").toString();
+  }
+
+  /** 厂商系统在我们这里都要带的属性。init 开机时用 setprop 写的盖得过这里的（比如 dalvik.vm.heapsize，要走启动参数） */
   static final String[] PROPS = {
       // 厂商自己给虚拟机（Cuttlefish）留的开关：不去调高通的性能库，那个库在这里一调就崩。
       // 它会让画面密度改看 androidboot.lcd_density，所以那个参数要一起给，见 VmEngine.bootKernel；还会把认不出的组换成 system 组，所以上面的组不能少
@@ -268,6 +283,14 @@ public final class RomSlot {
       // 和我们的 vendor 一样：按出厂就是安卓 14 的机器对待
       "ro.product.first_api_level=34",
       "ro.mediaserver.64b.enable=true",
+      // 厂商指到高通 vendor 里的一份相机录像配置，我们没有，zygote 一打开就退出。空着就按原版的办法自己找，找不到也有默认的
+      "media.settings.xml=",
+      // 系统应用反复崩时，安卓会先重启、再要求清空数据。我们要看的是第一次为什么崩
+      "persist.sys.disable_rescue=true",
+      // 不进谷歌的开机向导（没有网络走不完）；厂商自己的向导由启动参数跳过
+      "ro.setupwizard.mode=DISABLED",
+      // 厂商按名单让桌面、SystemUI 走 Vulkan，不看 debug.hwui.renderer；兼容图形没有 Vulkan，一用就崩
+      "ro.oplus.display.enable_skiavk=false", "ro.hwui.use_vulkan=false", "debug.renderengine.backend=skiaglthreaded", "debug.sf.enable_hwc_vds=false",
       // 厂商给日志限了流，查问题时要全的
       "ro.logd.flowctrl.on=0", "persist.logd.flowctrl.on=0", "ro.logd.log.load.on=0", "persist.logd.log.load.on=0", "ro.logd.size=4M"};
 }
