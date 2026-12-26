@@ -39,7 +39,7 @@ public class SelfCheckTest {
     IOException clipErr, crashErr;
     String sndErr;
     boolean muted, phoneZero, turned, cancelNow, asked;
-    int settled, rateState = SelfCheck.OK;
+    int settled, rateState = SelfCheck.OK, identState = SelfCheck.OK;
     GuestDefaults.Battery phone = GuestDefaults.Battery.of(57, 100, 2, 2, 301, 3912);
 
     @Override public Object session() { return ses; }
@@ -88,6 +88,7 @@ public class SelfCheckTest {
 
     @Override public GuestDefaults.Battery battery() { return phone; }
     @Override public Object[] refresh() { return new Object[] {rateState, "60 Hz 换到 120 Hz"}; }
+    @Override public Object[] identity(GuestShell.Tick tick) { return new Object[] {identState, identState == SelfCheck.OK ? "都改成了" : "这几项没改成：型号"}; }
     @Override public Tombstones.Found crashes(GuestShell.Tick tick) throws IOException {
       if (crashErr != null) throw crashErr;
       return Tombstones.parse(sh.run(Tombstones.script(), 30_000).outText());
@@ -211,13 +212,18 @@ public class SelfCheckTest {
     only(sc.run("127"), "refresh", SelfCheck.WARN, "60 Hz 换到 120 Hz");
   }
 
+  @Test public void deviceInfoSaysWhatTheEngineSays() {
+    h.identState = SelfCheck.FAIL;
+    only(sc.run("127"), "ident", SelfCheck.FAIL, "没改成：型号");
+  }
+
   @Test public void everythingPassesAndNothingIsLeftBehind() throws Exception {
     File dl = new File(GuestFiles.downloadDir());
     k.guest("mkdir -p '" + dl + "'; cd '" + dl + "'; echo x >'自检 ~vmcheck.bin'; echo x >'自检 ~vmcheck (2).bin'");  // 上次测到一半断了留下的
     SelfCheck.Report r = sc.run("127");
     for (SelfCheck.Item i : r.items) assertEquals(i.id + "：" + i.detail, best(i), i.state);
-    assertEquals(14, r.items.size());
-    assertEquals("通过 13 项，留意 1 项", r.summary());
+    assertEquals(15, r.items.size());
+    assertEquals("通过 14 项，留意 1 项", r.summary());
     assertTrue(item(r, "keys").detail, item(r, "keys").detail.contains("42 帧"));
     assertTrue(item(r, "install").detail, item(r, "install").detail.contains("2 个应用"));
     assertTrue(k.calls(), k.calls().contains("pm install-abandon 12345"));
@@ -401,7 +407,7 @@ public class SelfCheckTest {
     assertTrue(h.did.isEmpty());
     assertTrue(r.partial);
     assertEquals("测出来的留着", 3, r.count(SelfCheck.OK));
-    assertEquals(11, r.count(SelfCheck.SKIP));
+    assertEquals(12, r.count(SelfCheck.SKIP));
     assertTrue(r.summary(), r.summary().contains("没做完"));
     File f = new File(k.base, "r.txt");
     r.save(f);

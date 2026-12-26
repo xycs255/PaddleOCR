@@ -56,6 +56,10 @@ public final class VmConfig {
   public double lat, lng;
   /** 模糊位置的格子怎么切（第一次用时随机定），一直不变 */
   public int fuzzSeed;
+  /** 手机信息：型号、序列号这些；null = 老虚拟机，没动过，开机和以前一样 */
+  volatile Identity ident;
+  /** 只在内存里：导入备份时发现编号和别的一台重了，换过新的 */
+  boolean renumbered;
   public long created;
   public long lastRun;
   /** 上次开机到完成用了几秒（0 = 还没开完过） */
@@ -140,6 +144,8 @@ public final class VmConfig {
       c.lat = o.optDouble("lat", 0);
       c.lng = o.optDouble("lng", 0);
       c.fuzzSeed = o.optInt("fuzzSeed", 0);
+      JSONObject who = o.optJSONObject("ident");
+      if (who != null) c.ident = Identity.load(who, c.id);
       c.created = o.optLong("created", dir.lastModified());
       c.lastRun = o.optLong("lastRun", 0);
       c.bootSec = o.optInt("bootSec", 0);
@@ -165,6 +171,7 @@ public final class VmConfig {
           .put("clipSync", clipSync).put("noCapture", noCapture).put("refresh", refresh).put("gpuMode", gpuMode).put("gpuSkiaVk", gpuSkiaVk)
           .put("sensors", sensors).put("camera", camera).put("location", location).put("lat", lat).put("lng", lng).put("fuzzSeed", fuzzSeed)
           .put("created", created).put("lastRun", lastRun).put("bootSec", bootSec);
+      if (ident != null) o.put("ident", ident.json());
       File tmp = new File(dir, "config.json.tmp");
       try (FileOutputStream out = new FileOutputStream(tmp)) {
         out.write(o.toString(2).getBytes(StandardCharsets.UTF_8));

@@ -61,9 +61,10 @@ private fun BasicRows(c: VmConfig, running: Boolean, rev: MutableIntState) {
     ListRow("名字", value = called, icon = Ic.Pen, chevron = true, onClick = { renameVm(c) { rev.intValue++; AppState.refresh() } })
     ListRow(
       "系统", if (gone) "它用的导入系统已经删了。重新导入同一个能接着用；换别的要清空应用和文件" else null,
-      value = if (running) OFF_FIRST else name, icon = Ic.Layers, chevron = true, enabled = !running, divider = false,
+      value = if (running) OFF_FIRST else name, icon = Ic.Layers, chevron = true, enabled = !running,
       onClick = { chooseSystem(c) { rev.intValue++; AppState.refresh() } },
     )
+    ListRow("手机信息", value = Identity.title(c.ident), icon = Ic.Phone, chevron = true, divider = false, onClick = { AppState.go(Route.DeviceInfo(c.id)) })
   }
 }
 
@@ -116,7 +117,7 @@ private fun DataRows(c: VmConfig, running: Boolean) {
     JobCard(Modifier.padding(bottom = 8.dp))
     ListGroup {
       ListRow(
-        "导出备份", "存成你手机上的一个文件，换手机、重装 App 以后能再导入。没有加密，请放好", value = if (running) OFF_FIRST else null, icon = Ic.Upload,
+        "导出备份", "存成你手机上的一个文件，换手机、重装 App 以后能再导入。里面有这台的序列号，没有加密，请放好", value = if (running) OFF_FIRST else null, icon = Ic.Upload,
         chevron = true, enabled = !running, onClick = { exportBackup(c) },
       )
       ListRow("复制一台", value = if (running) OFF_FIRST else null, icon = Ic.Copy, chevron = true, enabled = !running, onClick = { cloneVmFlow(c) })
@@ -198,7 +199,7 @@ private fun cloneVmFlow(c: VmConfig) {
   }
   val def = store.freeName(c.name + " 副本")
   AppState.dialog = DialogSpec(
-    "复制一台", "新的一台和「${c.name}」一样：系统、设置、装好的应用和文件都带着，快照不带。要一点时间。",
+    "复制一台", "新的一台和「${c.name}」一样：系统、设置、装好的应用和文件都带着，快照不带。编号会换成新的，有的应用可能要重新登录。要一点时间。",
     "复制", input = def, inputHint = "虚拟手机",
     onConfirm = { s ->
       val d = AppState.draft

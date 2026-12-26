@@ -88,7 +88,9 @@ FPS = {0x326c0: ("udiv w20, w8, w20", "mov w20, w8"), 0x32758: ("mov w2, #0x3", 
 FENCE = {0x40674: ("bl 0x495e0", "mov w1, #0xbb8"), 0x40678: ("mov w8, #-0x1", "bl 0x49c30"), 0x4067c: ("mov w1, w0", "b 0x408f4"),
          0x412b0: ("ldr x0, [x22, #0x10]", "ldr x8, [x21, #0x40]"), 0x412b4: ("cbz x0, 0x412c4", "mov x0, x21"),
          0x412b8: ("ldr x8, [x0]", "mov w1, #0x1"), 0x412bc: ("ldr x8, [x8, #0x58]", "nop")}
-for name, want in (("fps", FPS), ("fence", FENCE), ("both", {**FPS, **FENCE})):
+VSYNC = {0x4356c: ("bl 0x49700", "mov w0, #0x7647"), 0x43570: ("ldr x8, [x19, #0x68]", "ldr x1, [x19, #0x68]"), 0x43574: ("sub x9, x0, x8", "mov x2, x21"),
+         0x43578: ("sdiv x9, x9, x21", "mov w8, #0xa7"), 0x4357c: ("madd x9, x21, x9, x21", "svc #0"), 0x43580: ("add x22, x9, x8", "mov x22, x0")}
+for name, want in (("fps", FPS), ("fence", FENCE), ("both", {**FPS, **FENCE}), ("vsync", VSYNC), ("all", {**FPS, **FENCE, **VSYNC})):
     b = dis(f"{T}/out/hwc3.{name}")
     diff = {k: (a[k], b.get(k)) for k in a if a[k] != b.get(k)}
     assert diff == want and a.keys() == b.keys(), "%s 和想的不一样：%s" % (name, {hex(k): v for k, v in diff.items()})

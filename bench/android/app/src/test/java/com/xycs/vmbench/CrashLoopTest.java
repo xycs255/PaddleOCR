@@ -17,8 +17,8 @@ import org.junit.Test;
 
 /** 到桌面之前反复崩溃：几次算、算谁的、崩在哪儿、接着怎么办。行的写法：安卓 17 写 SIGKILL，14 写 signal 9 */
 public class CrashLoopTest {
-  /** 虚拟电池默认不开，不在里面 */
-  private static final Set<Remedy> ALL = EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK, Remedy.BATTERY, Remedy.JIT));
+  /** 虚拟电池、虚拟基带默认不开，不在里面 */
+  private static final Set<Remedy> ALL = EnumSet.complementOf(EnumSet.of(Remedy.AGAIN, Remedy.BACK, Remedy.BATTERY, Remedy.JIT, Remedy.MODEM));
   private static final String AT = "开机动画";
   private int pid = 500;
 
@@ -380,6 +380,19 @@ public class CrashLoopTest {
     assertEquals(Remedy.JIT, d.next(fault(0), false, true, on, AT).remedy);
     on.remove(Remedy.JIT);
     assertEquals(Remedy.BATTERY, d.next(fault(0), false, true, on, AT).remedy);
+  }
+
+  /** 虚拟基带：系统自己的毛病，换图形没有用，但要不带它试一次 */
+  @Test public void systemFaultsAlsoTryWithoutTheModem() throws IOException {
+    Set<Remedy> on = with(ALL);
+    on.add(Remedy.MODEM);
+    BootDoctor d = new BootDoctor(null);
+    assertTrue(d.loopText(fault(0), on).contains("可能和虚拟基带有关。关掉再开机时会先用：不带虚拟基带。"));
+    assertEquals(Remedy.AGAIN, d.next(fault(0), false, true, on, AT).remedy);
+    assertEquals(Remedy.MODEM, d.next(fault(0), false, true, on, AT).remedy);
+    on.remove(Remedy.MODEM);
+    assertEquals(Remedy.BATTERY, d.next(fault(0), false, true, on, AT).remedy);
+    assertEquals("[AGAIN, MODEM]", ways(new BootDoctor(null), EnumSet.of(Remedy.MODEM)));
   }
 
   /** 次数用完了还没轮到它：说清楚下次接着试它，下次真的是它 */

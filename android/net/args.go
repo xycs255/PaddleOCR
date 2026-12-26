@@ -15,22 +15,55 @@ type forward struct {
 	local, remote string
 }
 
-// vmnet <socket 路径> [-L [udp:]127.0.0.1:端口=地址:端口]…
-func parseArgs(args []string) (path string, fw []forward, err error) {
+const (
+	gatewayMAC = "5a:94:ef:e4:0c:dd"
+	defaultMAC = "5a:94:ef:e4:0c:ee" // 没有 -mac 时虚拟机网卡的地址，和 App 里写死的旧值一样
+)
+
+// vmnet <socket 路径> [-mac 虚拟机网卡的地址] [-L [udp:]127.0.0.1:端口=地址:端口]…
+func parseArgs(args []string) (path, mac string, fw []forward, err error) {
 	if len(args) == 0 || args[0] == "" || strings.HasPrefix(args[0], "-") {
-		return "", nil, fmt.Errorf("缺 socket 路径")
+		return "", "", nil, fmt.Errorf("缺 socket 路径")
 	}
 	for i := 1; i < len(args); i += 2 {
-		if args[i] != "-L" || i+1 >= len(args) {
-			return "", nil, fmt.Errorf("不认识的参数：%s", args[i])
+		if (args[i] != "-L" && args[i] != "-mac") || i+1 >= len(args) {
+			return "", "", nil, fmt.Errorf("不认识的参数：%s", args[i])
+		}
+		if args[i] == "-mac" {
+			if mac != "" {
+				return "", "", nil, fmt.Errorf("-mac 写了两次")
+			}
+			if mac, err = parseMAC(args[i+1]); err != nil {
+				return "", "", nil, err
+			}
+			continue
 		}
 		f, err := parseForward(args[i+1])
 		if err != nil {
-			return "", nil, err
+			return "", "", nil, err
 		}
 		fw = append(fw, f)
 	}
-	return args[0], fw, nil
+	if mac == "" {
+		mac = defaultMAC
+	}
+	return args[0], mac, fw, nil
+}
+
+// 虚拟机网卡的地址。返回小写的写法：DHCP 按字符串比。地址不写进错误信息，它会进日志。
+// 只收单播（最低位是 0）、本地管理（次低位是 1，不冒充哪家厂商）的，也不能和网关一样
+func parseMAC(s string) (string, error) {
+	m, err := net.ParseMAC(s)
+	if err != nil || len(m) != 6 || strings.Count(s, ":") != 5 {
+		return "", fmt.Errorf("-mac 要写成六段、用冒号隔开的地址")
+	}
+	if m[0]&3 != 2 {
+		return "", fmt.Errorf("-mac 的第一段不对：要单播、本地管理的地址")
+	}
+	if m.String() == gatewayMAC {
+		return "", fmt.Errorf("-mac 和网关的地址一样")
+	}
+	return m.String(), nil
 }
 
 func parseForward(s string) (forward, error) {

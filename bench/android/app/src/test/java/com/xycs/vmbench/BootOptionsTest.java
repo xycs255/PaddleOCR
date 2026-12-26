@@ -121,9 +121,11 @@ public class BootOptionsTest {
   }
 
   @Test public void adbForwardIsOffUnlessAskedAndOnlyLocal() throws Exception {
-    assertEquals(Arrays.asList("/x/libvmnet.so", "/y/vmnet.sock"), VmEngine.netCommand(new File("/x/libvmnet.so"), new File("/y/vmnet.sock"), false));
+    assertEquals(Arrays.asList("/x/libvmnet.so", "/y/vmnet.sock"), VmEngine.netCommand(new File("/x/libvmnet.so"), new File("/y/vmnet.sock"), false, null));
     assertEquals(Arrays.asList("/x/libvmnet.so", "/y/vmnet.sock", "-L", "127.0.0.1:15555=192.168.127.2:5555"),
-        VmEngine.netCommand(new File("/x/libvmnet.so"), new File("/y/vmnet.sock"), true));
+        VmEngine.netCommand(new File("/x/libvmnet.so"), new File("/y/vmnet.sock"), true, null));
+    assertEquals(Arrays.asList("/x/libvmnet.so", "/y/vmnet.sock", "-mac", "a6:1f:00:00:00:3c", "-L", "127.0.0.1:15555=192.168.127.2:5555"),
+        VmEngine.netCommand(new File("/x/libvmnet.so"), new File("/y/vmnet.sock"), true, "a6:1f:00:00:00:3c"));
     assertFalse(VmConfig.load(c.dir).adbForward);
     c.adbForward = true;
     c.save();

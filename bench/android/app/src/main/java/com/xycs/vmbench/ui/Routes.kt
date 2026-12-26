@@ -20,6 +20,7 @@ fun RouteHost(r: Route) {
     is Route.Detail -> withVm(r.id) { DetailScreen(it) }
     is Route.Screen -> withVm(r.id) { VmScreenRoute(it) }
     is Route.VmSettings -> withVm(r.id) { VmSettingsScreen(it) }
+    is Route.DeviceInfo -> withVm(r.id) { DeviceInfoScreen(it) }
     is Route.Engine -> withVm(r.id) { EngineScreen(it) }
     is Route.Privacy -> withVm(r.id) { PrivacyScreen(it) }
     is Route.Ksu -> withVm(r.id) { RootScreen(it) }

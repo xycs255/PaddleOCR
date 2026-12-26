@@ -44,6 +44,7 @@ internal object Shots {
     fun shot(tries: Int) {
       try {
         val bmp = Bitmap.createBitmap(sv.shownWidth(), sv.shownHeight(), Bitmap.Config.ARGB_8888)
+        VmGfx.paintWindow()
         PixelCopy.request(sv, bmp, { r ->
           when {
             r == PixelCopy.SUCCESS -> {

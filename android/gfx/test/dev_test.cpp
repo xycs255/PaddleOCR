@@ -1,5 +1,6 @@
 // 传感器、定位的服务（vmgfx.h 的 vmgfx_dev_*）：真的 vmgfx，这里当虚拟机，照 goldfish 驱动的样子从 vsock 和 goldfish pipe 连过去。
 // 消息的样子来自驱动的源码（sensors：hal 的 qemud 协议；gps：gnss_hw_conn）。由 check-gfx.sh 运行。
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,7 +38,7 @@ static std::string take() {
     return std::exchange(gHeard, "");
 }
 
-enum : uint32_t { kOpen = 1, kData = 2, kClose = 3, kVsock = 6, kBlock = 8 };  // 和 vmgfx.cpp 里的一样
+enum : uint32_t { kOpen = 1, kData = 2, kClose = 3, kVsock = 6, kInput = 7, kBlock = 8, kVsync = 10 };  // 和 vmgfx.cpp 里的一样
 #pragma pack(push, 1)
 struct Hdr {
     uint64_t srcCid, dstCid;
@@ -50,8 +51,9 @@ struct Hdr {
 struct Guest {
     int fd = -1;
     uint32_t alloc = 65536;
+    uint32_t to = 5000;  // 主机的端口
     uint64_t base = 1 << 20;  // 相机的画面放在哪里
-    std::string block;
+    std::string block, input, vsync;  // 触摸事件、手机的 vsync 时刻，收到的原样攒着
     uint32_t biggest = 0;
     explicit Guest(const std::string& path) {
         for (int i = 0; i < 1000 && fd < 0; i++) {
@@ -69,7 +71,7 @@ struct Guest {
         if (write(fd, b.data(), b.size()) != (ssize_t)b.size()) perror("write");
     }
     void vs(uint32_t port, uint16_t op, const std::string& d = "", uint32_t fwd = 0) {
-        Hdr h{3, 2, port, 5000, (uint32_t)d.size(), 1, op, 0, alloc, fwd};
+        Hdr h{3, 2, port, to, (uint32_t)d.size(), 1, op, 0, alloc, fwd};
         msg(0, kVsock, std::string((char*)&h, sizeof h) + d);
     }
     void open(uint32_t port, const std::string& name) { vs(port, 1), vs(port, 5, "pipe:qemud:" + name + std::string(1, '\0')); }
@@ -93,6 +95,9 @@ struct Guest {
                 CHECK(h[0] == 0 && at >= base && at - base + h[2] - 8 <= block.size());
                 if (at >= base && at - base + h[2] - 8 <= block.size()) memcpy(&block[at - base], &d[8], h[2] - 8);
                 if (h[2] > biggest) biggest = h[2];
+            } else if (h[1] == kInput || h[1] == kVsync) {
+                CHECK(h[0] == 0);
+                (h[1] == kInput ? input : vsync) += d;
             } else if (h[0]) out += std::to_string(h[0]) + (h[1] == kData ? "=" + d : "[断]") + " ";
         }
         return out;
@@ -100,6 +105,61 @@ struct Guest {
 };
 
 static int send(int id, const std::string& s) { return vmgfx_dev_send(id, s.data(), (int)s.size()); }
+
+// 虚拟基带：rild 连 vsock 5001（vmgfx_set_modem）。连着 5000 的那些不受影响
+static void modem(const std::string& sock) {
+    static const char imei[] = "001001001234563";  // 001 是测试用的号段
+    CHECK((vmgfx_caps() & 32) != 0);
+    take();  // 上一台断开时的
+    {
+        Guest g(sock);  // 没打开：接上，不答，也不断开
+        g.to = 5001, g.vs(40, 1), g.vs(40, 5, "ATE0Q0V1\r"), g.vs(40, 5, "AT+CGSN\r");
+        CHECK(g.read(1000) == "");
+        CHECK(vmgfx_set_modem(imei) == 0);  // 开着的虚拟机不变
+        g.vs(40, 5, "AT\r"), g.vs(41, 1), g.vs(41, 5, "AT\r");
+        CHECK(g.read() == "");
+        g.vs(40, 4);
+        CHECK(g.read() == "40[断] ");
+        g.to = 5002, g.vs(42, 1);  // 别的端口还是没有
+        CHECK(g.read() == "42[断] ");
+        g.to = 5000, g.open(43, "gps");
+        CHECK(g.read() == "" && take() == "+gps ");
+    }
+    CHECK(take() == "-gps ");
+    {
+        Guest g(sock);
+        g.to = 5001, g.vs(40, 1), g.vs(40, 5, "ATE0Q0V1\rAT+CG"), g.vs(40, 5, "SN\r");
+        CHECK(g.read(1000) == std::string("40=\r\nOK\r\n 40=\r\n") + imei + "\r\n\r\nOK\r\n ");
+        for (int i = 0; i < 200; i++) g.vs(40, 4), g.vs(40, 1);  // 一直重连：都接，日志见最后
+        g.vs(40, 5, "AT+CPIN?\r");
+        const std::string s = g.read(), last = "40=\r\n+CME ERROR: 10\r\n ";
+        CHECK(s.size() > last.size() && s.substr(s.size() - last.size()) == last);
+        // 只问不收：攒到一定的数就不再答，不会一直长
+        g.alloc = 0, g.vs(41, 1);
+        std::string many;
+        for (int i = 0; i < 1000; i++) many += "AT+CSQ\r";
+        for (int i = 0; i < 200; i++) g.vs(41, 5, many);
+        g.alloc = 1 << 30, g.vs(41, 6);
+        const std::string got = g.read(1000);
+        CHECK(got.size() > 64 * 1024 && got.size() < 1024 * 1024);
+        g.vs(41, 5, "AT\r");
+        CHECK(g.read() == "41=\r\nOK\r\n ");
+        CHECK(vmgfx_set_modem(nullptr) == 0);
+    }
+    {
+        Guest g(sock);  // 关了以后的下一台
+        g.to = 5001, g.vs(40, 1), g.vs(40, 5, "AT\r");
+        CHECK(g.read(1000) == "");
+    }
+    for (const char* bad : {"001001001234564", "1", "000000000000000"}) CHECK(vmgfx_set_modem(imei) == 0 && vmgfx_set_modem(bad) == -EINVAL);
+    {
+        Guest g(sock);  // 号码不对 = 关
+        g.to = 5001, g.vs(40, 1), g.vs(40, 5, "AT\r");
+        CHECK(g.read(1000) == "");
+    }
+    CHECK(vmgfx_set_modem("") == 0);
+    CHECK(take() == "");
+}
 
 int main() {
     char dir[] = "/tmp/vmdevXXXXXX";
@@ -128,6 +188,7 @@ int main() {
         CHECK(take() == "+gps ");
     }
     CHECK(take() == "-gps ");  // 虚拟机没了
+    CHECK(vmgfx_vsync(77000000000, 8333333) == -1);
     vmgfx_dev_sensors(97);
     {
         Guest g(sock);
@@ -184,6 +245,27 @@ int main() {
         CHECK(fp.find("32[断]") != std::string::npos && fp.find("31") == std::string::npos && take().empty());
         g.vs(31, 4);
         CHECK(take().empty());
+        // 触摸：带时刻的那一帧换成多久以前，别的事件原样；说不通的时刻（将来、太久以前）当刚发生
+        struct Ev { uint16_t type, code; int32_t value; };
+        auto us = [] { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000ll + t.tv_nsec / 1000; };
+        const Ev touch[] = {{0xfffe, 0, (int32_t)(us() - 8000)}, {3, 0x35, -7}, {0, 0, 0}, {0xfffe, 0, (int32_t)(us() + 5000000)}, {0xfffe, 0, (int32_t)(us() - 200000)},
+                            {0xfffe, 9, (int32_t)(us() - 90000)}, {1, 0x14a, 1}};
+        CHECK(vmgfx_input(touch, 7) == 0);
+        g.input.clear(), g.read();
+        CHECK(g.input.size() == sizeof(touch));
+        Ev got[7] = {};
+        if (g.input.size() == sizeof(got)) memcpy(got, g.input.data(), sizeof(got));
+        auto same = [&](int i, int lo, int hi) { return got[i].type == touch[i].type && got[i].code == touch[i].code && got[i].value >= lo && got[i].value <= hi; };
+        CHECK(same(0, 8000, 40000) && same(1, -7, -7) && same(2, 0, 0) && same(3, 0, 0) && same(4, 0, 0) && same(5, 90000, 99999) && same(6, 1, 1));
+        CHECK(vmgfx_input(touch, 0) == -1 && vmgfx_input(touch, 513) == -1);
+        // 手机的 vsync：时刻、周期照内核的 struct gfpipe_vsync 排；说不通的不发
+        CHECK((vmgfx_caps() & 192) == 192);
+        CHECK(vmgfx_vsync(77000000000, 8333333) == 0 && vmgfx_vsync(77000000000, 0) == -1 && vmgfx_vsync(0, 8333333) == -1);
+        g.vsync.clear(), g.read();
+        struct { int64_t when; uint32_t period, pad; } vs = {};
+        CHECK(g.vsync.size() == 16 && sizeof(vs) == 16);
+        if (g.vsync.size() == 16) memcpy(&vs, g.vsync.data(), 16);
+        CHECK(vs.when == 77000000000 && vs.period == 8333333 && vs.pad == 0);
         // goldfish pipe 那条路（安卓 11）
         g.msg(7, kOpen);
         g.msg(7, kData, "pipe:qemud:sensors" + std::string(1, '\0'));
@@ -204,6 +286,7 @@ int main() {
         for (size_t p = 0; (p = all.find("+gps -gps ", p)) != std::string::npos; p += 10) n++;
         CHECK(n == 300);
     }
+    modem(sock);
     vmgfx_stop();
     unlink(sock.c_str());
     rmdir(dir);

@@ -62,6 +62,14 @@ static int t_umount2(const char *path, int flags) {
 
 static int t_mknod(const char *path, mode_t mode, dev_t dev) { return dev == makedev(1, 11) ? 0 : mknod(path, mode, dev); }   // 没有 kmsg，日志就都在标准输出
 
+// /proc/cmdline 的权限是整台主机共用的一份，只记下来
+static int cmdline_mode;
+static int t_chmod(const char *path, mode_t mode) {
+    if (strcmp(path, NEWROOT "/proc/cmdline")) return chmod(path, mode);
+    cmdline_mode = mode;
+    return 0;
+}
+
 static int t_uname(struct utsname *u) {
     memset(u, 0, sizeof *u);
     strcpy(u->release, "7.2.99-rc4-android14-vm");
@@ -81,6 +89,7 @@ static int t_exec(const char *path, char *const argv[]);
 #define mount t_mount
 #define umount2 t_umount2
 #define mknod t_mknod
+#define chmod t_chmod
 #define uname t_uname
 #define pause t_pause
 #define execv t_exec
@@ -99,6 +108,7 @@ static int t_ncpu(void) {
 #undef mount
 #undef umount2
 #undef mknod
+#undef chmod
 
 static int fails;
 #define CHECK(cond, ...) do { \
@@ -206,6 +216,7 @@ static int t_exec(const char *path, char *const argv[]) {
     // 临时的挂载都收掉了，没有东西挂到新根外面
     CHECK(!at(outer, ROM_DISK, m) && !at(outer, ROM_DIR, m) && strstr(outer, " " NEWROOT "/system"), "临时的挂载还在");
     CHECK(!strstr(outer, " " R), "挂到外面去了");
+    CHECK(cmdline_mode == 0440, "/proc/cmdline 的权限是 %o", cmdline_mode);
 
     if (!strcmp(which, "plain")) {   // 设备号和编号每次不一样，别的都打出来给 rom-test.sh 对照
         for (char *l = strtok(mounts, "\n"); l; l = strtok(NULL, "\n")) {

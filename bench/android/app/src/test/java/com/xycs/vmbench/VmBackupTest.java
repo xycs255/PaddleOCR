@@ -78,6 +78,16 @@ public class VmBackupTest {
     return repack(z, (n, d) -> n.equals("vmbackup.json") ? new JSONObject(new String(d, "UTF-8")).put(k, v).toString().getBytes("UTF-8") : d);
   }
 
+  /** 头里的手机信息谁都能改：每一项重新查过，序列号坏了就整套换新的 */
+  @Test public void aBrokenIdentityPutsNothingBadIn() throws Exception {
+    JSONObject o = new JSONObject().put("serial", "x\ny").put("model", "$(id)").put("brand", "Xiaomi");
+    VmConfig n = imp(head(export(null), "ident", o));
+    assertTrue(n.ident.follows() && !n.renumbered);
+    assertTrue(n.ident.get(Identity.Field.SERIAL).length() == 12);
+    n = imp(head(export(null), "ident", o.put("serial", "ABCDEF12")));
+    assertEquals("ABCDEF12|Xiaomi|", n.ident.get(Identity.Field.SERIAL) + "|" + n.ident.get(Identity.Field.BRAND) + "|" + n.ident.get(Identity.Field.MODEL));
+  }
+
   @Test public void roundTrip() throws Exception {
     byte[] z = export(null);
     VmBackup.read(new ByteArrayInputStream(z), null, null, null);

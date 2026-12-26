@@ -254,6 +254,7 @@ final class SnapshotStore {
     c.system = j.optString("system", c.system);
     c.root = j.optString("root", c.root);
     c.net = j.optBoolean("net", c.net);
+    if (c.ident != null) c.ident.olderData();  // 编号不跟着快照走，和真手机一样
     c.saveOrThrow();
     SparseFiles.syncDir(c.dir);
     if (!from.isEmpty()) VmStore.deleteTree(src);  // 只剩 meta.json 了

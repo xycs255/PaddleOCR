@@ -227,11 +227,12 @@ private fun LogsHeader(c: VmConfig) {
     CircleIconButton(Ic.Copy, "复制诊断摘要", { copyDigest(c) }, enabled = !busy)
     CircleIconButton(Ic.Share, "分享日志", { shareDigest(c) }, enabled = !busy)
     CircleIconButton(Ic.MoreV, "更多操作", {
-      AppState.choose("日志", listOf("复制摘要", "存成文件", "分享文件", "分享"), -1) { i ->
+      AppState.choose("日志", listOf("复制摘要", "存成压缩包（小，发得快）", "存成文本文件", "分享压缩包", "分享文字"), -1) { i ->
         when (i) {
           0 -> copyDigest(c)
-          1 -> saveDigestFile(c)
-          2 -> shareDigestFile(c)
+          1 -> saveDigestFile(c, zip = true)
+          2 -> saveDigestFile(c, zip = false)
+          3 -> shareDigestFile(c)
           else -> shareDigest(c)
         }
       }

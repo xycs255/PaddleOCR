@@ -109,6 +109,12 @@
 - **v146 在主力机上开不了机，v147 修好**（补丁 0138；v147 在主力机上开过一次：安卓 17，直通加 Vulkan，四项老加速全开，17 秒开完机，用了 10 分钟没有程序崩溃）：0130 在同址入口里直接写 `__thread` 变量 `ipi_open`，编译器在换 `TPIDR_EL0` 之前就把它读好了，于是写进了客户机的内存，init 启动参数表里的「页大小」被盖掉，报 `failed to allocate bionic_tls`。
   - 规矩：换线程指针（`msr tpidr_el0`）的函数自己不能碰 `__thread` 变量，要用就放进单独的 `noinline` 函数。`android/tools/check-entry-tls.sh` 看编出来的机器码，`build-app.sh` 每次自动跑。
   - 主机单元测试把线程指针换成了普通变量，这类错测不出来。「默认关」的功能也会带来一直生效的改动，这些改动没上过真机就要在版本说明里写清楚。
+- **手机信息**（v161，没在真机试过）：`Identity.java`（字段、校验、随机、打码）、`DeviceModels.java`（12 款）、`android/vinit/id.h`（读 `/id/props`，接在最后读的 build.prop 后面）、`android/gfx/modem_at.*`（虚拟基带，默认关，只有 13、14）。
+  - 绝不读真手机的编号；不做指纹、版本、补丁日期、安全认证。改了品牌和代号后系统指纹必须一字不变，对不上就不改代号（`fpr=dropped`）。
+  - 没有 `ident` 的老虚拟机，启动参数和 initrd 要和 v160 逐字节相同（`IdentityEngineTest.anOldOneStartsExactlyAsBefore`）。
+  - 文件有一处不合就整份不用，所以两边的格式要一起改：先跑 `IdentityTest`（把真的文件写进 `app/build/ident-props`），再跑 `bash android/vinit/id-test.sh`（要 root，几秒，不开虚拟机）。
+  - 新加会打日志的地方要过 `Identity.Mask`：序列号、网卡地址、IMEI 不能出现在日志和摘要里。
+  - `libvmnet.so`、`libvmgfx.so`、vinit 和 App 要一起重编：旧的 vmnet 不认 `-mac` 会直接退出。
 - **隐私权限**（v146，默认都关）没在真机试过。逻辑在 `DevHub`（传感器、定位）和 `CamHub`（相机的协议和开关），手机这一端在 `PhoneDevices`、`PhoneCamera`、`CamPicture`，渲染器里是 `vmgfx_dev_*` 和 `camframe.cpp`。
   - 传感器驱动不说有没有人在用，靠 `vinit/vmsens.c` 顶替驱动文件补上（内核参数 `vm.sensors=1`，用户打开了才有），换 vendor 后重跑 `android/vinit/vmsens-test.sh`。安卓 13 及以前的定位驱动看不出有没有人在用，所以不给定位。
   - 模糊位置（`DevHub.fuzz`）给的是 3 公里格子的中心，约三分之一的地方差不到 1 公里，界面和文档不要写「至少差多少」。要不到位置的原因用 `DevHub.Trouble`，加新的原因时 `PrivacyScreen` 的 `wayOut` 也要想好带人去哪里。

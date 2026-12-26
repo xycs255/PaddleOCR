@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -111,7 +112,7 @@ public final class VmEngine {
   private static final int MAX_LOG_CHARS = 300_000;
   private static final int BOOT_HEAD_CHARS = 40_000;
   private static final java.util.regex.Pattern KEY_LINE = java.util.regex.Pattern.compile(
-      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/(?:system/etc/init/hw|init\\.rc)|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done|VMGPU |图形方式：|vinit: GPU 直通|kgslpt: |vinit: (?:fps|hwc3|rom) |vinit: 失败|屏幕刷新率：");
+      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/(?:system/etc/init/hw|init\\.rc)|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done|VMGPU |图形方式：|vinit: GPU 直通|kgslpt: |vinit: (?:fps|hwc3|vsync|rom) |vinit: 失败|屏幕刷新率：");
   /** 日志页「出错」里列的行 */
   public static final java.util.regex.Pattern ERR_LINE = java.util.regex.Pattern.compile(
       "Kernel panic|BUG:|Oops|FATAL|InitFatalReboot|received signal|exited with status [1-9]|失败|出错|崩溃|注意：|Segmentation fault|Unable to|cannot |Failed to mount|G2 [a-z0-9_.]+ FAIL|VMGPU FAIL");
@@ -220,6 +221,7 @@ public final class VmEngine {
   public final GuestRotation rotation;
   /** 虚拟机的屏幕刷新率 */
   final GuestRefresh refresh;
+  final PhoneVsync phoneVsync;
   /** 剪贴板同步（和「输入文字」借道） */
   public final GuestClip clip;
   /** 手机的传感器、定位给虚拟机用（隐私权限，默认都关） */
@@ -426,6 +428,20 @@ public final class VmEngine {
         VmEngine.this.changed();
       }
     });
+    phoneVsync = new PhoneVsync(PhoneVsync.phone(ctx), new PhoneVsync.Out() {
+      @Override
+      public boolean shown() {
+        return VmGfx.hasSurface();
+      }
+
+      @Override
+      public void vsync(long deadline, long period) {
+        VmGfx.phoneVsync(deadline, period);
+      }
+    });
+    VmGfx.onSurface = phoneVsync::kick;
+    VmGfx.direct = store.prefs().getBoolean(VmGfx.DIRECT_PREF, false);
+    VmGfx.oneGo = store.prefs().getBoolean(VmGfx.ONE_GO_PREF, true);
     clip = new GuestClip(shareDir(), new GuestClip.Io() {
       @Override
       public Object session() {
@@ -764,7 +780,8 @@ public final class VmEngine {
   }
 
   /** 界面上和日志文件里各一份 */
-  public void post(String line) {
+  public void post(String text) {
+    String line = mask.hide(text);
     synchronized (this) {
       for (String l : line.split("\n", -1)) {
         lines.addLast(l);
@@ -780,6 +797,15 @@ public final class VmEngine {
       rev++;
     }
     changed();
+  }
+
+  /** 日志里不留编号（序列号、网卡地址、IMEI）：写之前就拿掉，不等到分享的时候 */
+  private volatile Identity.Mask mask = Identity.Mask.NONE;
+
+  /** 连同附加内核参数里自己写的序列号：现在的，和这次（上次）开机用的 */
+  private Identity.Mask maskOf(VmConfig c) {
+    if (c == null) return Identity.Mask.NONE;
+    return Identity.Mask.of(c.ident == null ? Identity.legacy(c.id) : c.ident, Identity.typedSerials(Arrays.asList((extraArgs() + " " + bootExtra).split("\\s+"))));
   }
 
   private void keep(String s) {
@@ -837,7 +863,7 @@ public final class VmEngine {
   private synchronized void writeLog(String l) {
     if (logFile == null) return;
     try {
-      logFile.write(l);
+      logFile.write(mask.hide(l));
       logFile.write('\n');
     } catch (Exception ignored) {
     }
@@ -863,7 +889,7 @@ public final class VmEngine {
       while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
       // 崩在哪儿控制台里没有：一起存，不然下一次开机就换掉了
       Tombstones.Record r = crashRecord(c);
-      os.write(("\n" + deviceLine() + "\n" + (r == null ? "" : r.section(Tombstones.BUDGET, false))).getBytes(StandardCharsets.UTF_8));
+      os.write(("\n" + deviceLine() + "\n" + (r == null ? "" : maskOf(c).hide(r.section(Tombstones.BUDGET, false)))).getBytes(StandardCharsets.UTF_8));
     } catch (IOException e) {
       return null;
     }
@@ -1021,7 +1047,7 @@ public final class VmEngine {
     d = LogDigest.insertTop(d, gp);
     d = LogDigest.insertTop(d, gc);  // 现场 → 画面流畅度 → GPU 直通探路 → GPU 直通 G0C → 启动信息
     d = LogDigest.headline(d, gone != null && !gone.old ? gone.headline() : failCause(c, mine, rm));
-    return LogDigest.fit(d);
+    return maskOf(c).hide(LogDigest.fit(d));
   }
 
   /** 没到桌面的原因，给摘要第一行；这次好好的就是空串 */
@@ -1082,7 +1108,8 @@ public final class VmEngine {
   }
 
   /** 把这台的完整日志（最后约 40MB）写到 out：给「存成文件」用，摘要由调用的人先写。别在界面线程调。 */
-  public void writeFullLog(VmConfig c, OutputStream out) throws IOException {
+  public void writeFullLog(VmConfig c, OutputStream to) throws IOException {
+    OutputStream out = maskOf(c).stream(to);  // 旧版 App 存下的、虚拟机自己写的文件，都没打过码
     VmConfig cur = current;
     boolean mine = c != null && cur != null && cur.id.equals(c.id);
     if (mine) flushLogFile();
@@ -1121,6 +1148,7 @@ public final class VmEngine {
       } catch (Exception ignored) {
       }
     }
+    out.flush();
   }
 
   /** 开机结束（开完了，或者虚拟机自己退出了）：存一份诊断摘要到 logs/boot-时间.txt，最多留 10 份。在后台线程调。 */
@@ -1300,7 +1328,7 @@ public final class VmEngine {
   public String crashText(VmConfig c) {
     crashCollect(c, 8_000);
     Tombstones.Record r = crashRecord(c);
-    return r == null ? "" : r.section(Tombstones.BUDGET, isRunning(c)) + "\n";
+    return r == null ? "" : maskOf(c).hide(r.section(Tombstones.BUDGET, isRunning(c))) + "\n";
   }
 
   /**
@@ -1925,6 +1953,7 @@ public final class VmEngine {
     rebootReqAt = 0;
     bootDoneAt = 0;
     clearLog();
+    mask = maskOf(c);
     stage = 0;
     Arrays.fill(stageAt, 0);
     zygoteDeaths = 0;
@@ -2018,6 +2047,8 @@ public final class VmEngine {
         smoothEnd(null);
       }
       VmScreen.flushInput();
+      VmScreen.kernelTakesAges = false;
+      phoneVsync.stop();
       appendGfxLog();
       post(deviceLine());
       closeLogFile();
@@ -2170,7 +2201,8 @@ public final class VmEngine {
     else if (sndSock == null) post("注意：" + VmSound.error() + "，虚拟机没有声音");
     File netSock = new File(ctx.getCacheDir(), "vmnet.sock");
     Process net = null;
-    if (c.net) net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock, c.adbForward);
+    String mac = c.ident == null ? null : c.ident.get(Identity.Field.MAC);
+    if (c.net) net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock, c.adbForward, mac);
     else post("网络：这台关了网络");
     NetDns dns = net != null ? NetDns.start(ctx, net) : null;
     try {
@@ -2179,6 +2211,15 @@ public final class VmEngine {
       File initrd = new File(ctx.getFilesDir(), "boot-ramdisk.img");
       while (true) {
         lastExit = -1;  // 上一次的退出码不能算到这一次头上（准备、读日志时出了错的）
+        final Identity id = c.ident == null ? null : c.ident.copy();  // 这次开机就用这一份；开着时改的下次才算
+        mask = maskOf(c);
+        if (net != null && id != null && !id.get(Identity.Field.MAC).equals(mac)) {  // 开着时换过网卡地址，又在虚拟机里点了重启：网络程序也要认新的
+          mac = id.get(Identity.Field.MAC);
+          if (dns != null) dns.stop();
+          net.destroy();
+          net = startNet(new File(kernel.getParentFile(), "libvmnet.so"), netSock, c.adbForward, mac);
+          dns = net != null ? NetDns.start(ctx, net) : null;
+        }
         if (net != null) pickProbe();
         if (doctor == null) doctor = newDoctor(c);
         final BootDoctor d = doctor;
@@ -2195,7 +2236,8 @@ public final class VmEngine {
           note(GpuGuard.TAG + "这次没用上，" + gpuWhy);
           toast("GPU 直通这次没用上：关机，重开 App 以后再开机才生效");
         }
-        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(lean()));
+        String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(lean()),
+            identPrepare(c, id, rom != null, gfxSock != null, d));
         if (stopping) return "（准备开机时按了停止）";
         koReplaced = desc.contains("换成 APK 里的");
         post(desc);
@@ -2240,7 +2282,6 @@ public final class VmEngine {
 
   /** 虚拟机进程和渲染器线程在手机上的 nice 值（安卓的 THREAD_PRIORITY_URGENT_DISPLAY，和系统合成线程一样） */
   private static final int VM_HOST_NICE = -8;
-  private static final String GUEST_MAC = "5a:94:ef:e4:0c:ee";
   /** 内核参数 reboot_exit：虚拟机里重启时内核以这个退出码结束，App 重新读 init_boot 再开机（内核补丁 0015） */
   private static final int REBOOT_EXIT = 99;
 
@@ -2261,8 +2302,10 @@ public final class VmEngine {
   /** 「允许 adb 连接」时手机本机的端口（转到虚拟机的 5555） */
   public static final int ADB_PORT = 15555;
 
-  static List<String> netCommand(File exe, File sock, boolean adb) {
+  /** mac 是 null：没有手机信息的老虚拟机，网络程序用它自己记着的旧地址 */
+  static List<String> netCommand(File exe, File sock, boolean adb, String mac) {
     List<String> l = new ArrayList<>(Arrays.asList(exe.getPath(), sock.getPath()));
+    if (mac != null) l.addAll(Arrays.asList("-mac", mac));
     // 只听 127.0.0.1（网络程序也不认别的地址）：虚拟机里的 adbd 不要授权
     if (adb) l.addAll(Arrays.asList("-L", "127.0.0.1:" + ADB_PORT + "=192.168.127.2:5555"));
     return l;
@@ -2276,14 +2319,14 @@ public final class VmEngine {
   private final Object netLock = new Object();
 
   /** 启动网络程序，等它建好 socket；没有或失败时返回 null（虚拟机照样启动，只是没网）。 */
-  private Process startNet(File exe, File sock, boolean adb) {
+  private Process startNet(File exe, File sock, boolean adb, String mac) {
     if (!exe.exists()) {
       post("注意：这个 APK 里没有网络程序（libvmnet.so），虚拟机没有网");
       return null;
     }
     sock.delete();
     try {
-      ProcessBuilder pb = new ProcessBuilder(netCommand(exe, sock, adb));
+      ProcessBuilder pb = new ProcessBuilder(netCommand(exe, sock, adb, mac));
       pb.redirectErrorStream(true);
       Process p = pb.start();
       synchronized (netLock) {
@@ -2420,6 +2463,7 @@ public final class VmEngine {
   /** 手机屏幕的情况：画面页在前台时跟着报（界面线程） */
   void phoneScreen(android.view.Display d, boolean front) {
     if (d != null) refresh.phone(PhoneScreen.rates(d), d.getRefreshRate(), front);
+    phoneVsync.kick();  // 刷新率可能变了
   }
 
   /** 换这台的刷新率；开着就马上生效 */
@@ -2564,7 +2608,7 @@ public final class VmEngine {
         "androidboot.hardware=ranchu",
         "androidboot.selinux=permissive",
         "androidboot.logcat=*:S",
-        "androidboot.serialno=VM" + c.id.toUpperCase(Locale.ROOT),
+        "androidboot.serialno=" + Identity.oldSerial(c.id),
         "printk.devkmsg=on",
         "con=null",
         "con0=fd:0,fd:1",
@@ -2575,6 +2619,8 @@ public final class VmEngine {
         // 导航栏：模拟器靠这个属性打开（0 = 没有实体键、显示导航栏）
         "vm.prop.qemu.hw.mainkeys=0"));
     final RomSlot rom = gsi == null ? null : gsi.rom();
+    final Identity id = bootId;
+    if (id != null) cmd.remove("androidboot.serialno=" + Identity.oldSerial(c.id));  // 在 /id/props 里；命令行先设，带着文件就盖不住了
     // 密度：我们写了 ro.soc.model=vsoc_arm64（RomSlot.PROPS），厂商的画面合成就改看 androidboot.lcd_density，不给会按 280 算。
     // 中间两个是厂商自己留的：第一次开机不先把应用都编译一遍，不进开机向导。最后一个：模拟器的 vendor 开机时把 Java 堆压到 192 MB，厂商系统是按 512 MB 做的
     if (rom != null) cmd.addAll(Arrays.asList("androidboot.lcd_density=" + VmStore.autoDpiForWidth(c, guestW), "androidboot.skip_dex2oat=1", "androidboot.oplus_skipguide=true", "androidboot.dalvik.vm.heapsize=512m",
@@ -2583,7 +2629,7 @@ public final class VmEngine {
       cmd.add("goldfish_pipe=" + gfxSock);
       cmd.add("androidboot.opengles.version=196608");
     }
-    if (netSock != null) cmd.add("vec0:transport=bess,dst=" + netSock.getPath() + ",mac=" + GUEST_MAC);
+    if (netSock != null) cmd.add("vec0:transport=bess,dst=" + netSock.getPath() + ",mac=" + (id == null ? Identity.OLD_MAC : id.get(Identity.Field.MAC)));
     cmd.addAll(VmSound.args(sndSock, Arrays.asList(bootExtra.split("\\s+"))));  // 声卡 vmsnd（补丁 0080）
     if (store.prefs().getBoolean("cohostTest", false)) cmd.addAll(Arrays.asList(COHOST_TEST_ARGS.split(" ")));
     // GPU 转发自检（G2，开发者选项里的一次性开关）：本次开机用同址模式、vinit 跑 /kgslpt-selftest、跑完关机；开关立刻写回关掉，
@@ -2621,6 +2667,11 @@ public final class VmEngine {
     // 同址加速（开发者选项，默认关）：最后真是 cohost=all 才补。GPU 转发自检那次不带，免得结果说不清是谁的
     List<String> accel = noAccel ? new ArrayList<>() : RunMode.injectAccel(k -> store.prefs().getBoolean(k, false), cmd, ex);
     refreshBoot(c, cmd, ex, gfxSock != null, guestW, guestH);
+    // 跟着手机的 vsync（开发者选项，默认关）：自动恢复、自检、测速那几次不带，和平时开机一样；自己写了 vm.vsync= 的听他的
+    boolean vsyncGiven = false;
+    for (String x : ex) vsyncGiven |= x.startsWith(PhoneVsync.ARG);
+    if (!vsyncGiven && gfxSock != null && VmGfx.canVsync() && !gpuSelftest && !doctor.once() && doctor.off.isEmpty()
+        && store.prefs().getBoolean(PhoneVsync.PREF, false)) cmd.add(PhoneVsync.ARG + "1");
     if (gpu) RunMode.injectKnobs(true, GpuPass.args(vmbufSock().getPath(), c.gpuSkiaVk), cmd, ex);
     RunMode.injectKnobs(rom != null || store.prefs().getBoolean("verboseBoot", false), RunMode.VERBOSE_LOG_ARGS, cmd, ex);
     // 厂商系统开不成不会自动换方式（BootDoctor.trial），怀疑是这几个惹的，就用安全模式开，或者在附加内核参数里写同名的关掉
@@ -2639,6 +2690,8 @@ public final class VmEngine {
     List<String> opt = new ArrayList<>();
     if (gpu && !gpuDebug().isEmpty()) opt.add(GpuPass.DEBUG_KEY + "=" + gpuDebug());
     if (netSock != null && c.adbForward) opt.add("vm.prop.service.adb.tcp.port=5555");
+    // 这一项只能走命令行：init 没看到它就先设成 unknown，文件盖不住
+    if (id != null && rom == null && !id.get(Identity.Field.BOOTLOADER).isEmpty()) opt.add("androidboot.bootloader=" + id.get(Identity.Field.BOOTLOADER));
     if (store.prefs().getBoolean(GuestDefaults.PREF_LOCALE, true)) {
       opt.addAll(GuestDefaults.localeProps(android.content.res.Resources.getSystem().getConfiguration().locale, java.util.TimeZone.getDefault().getID()));
     }
@@ -2906,6 +2959,7 @@ public final class VmEngine {
     if (!bootExtra.isEmpty()) on.add(BootDoctor.Remedy.ARGS);
     if (RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG) && !RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG)) on.add(BootDoctor.Remedy.BATTERY);
     if (RunMode.hasKey(cmd, RunMode.JIT_ARG) && !RunMode.hasKey(ex, RunMode.JIT_ARG)) on.add(BootDoctor.Remedy.JIT);
+    if (bootIdModem) on.add(BootDoctor.Remedy.MODEM);
     bootOn = on;
     bootTest = test;
     bootMeasured = doctor.measured;
@@ -3210,6 +3264,7 @@ public final class VmEngine {
     if (extraArgs().isEmpty()) off.remove(BootDoctor.Remedy.ARGS);
     if (!wantsBattery() || RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG)) off.remove(BootDoctor.Remedy.BATTERY);
     if (bpfJit() == 0 || RunMode.hasKey(ex, RunMode.JIT_ARG)) off.remove(BootDoctor.Remedy.JIT);
+    if (c.ident == null || !c.ident.modem) off.remove(BootDoctor.Remedy.MODEM);
     return off.isEmpty() ? null : String.join("、", BootDoctor.names(off));
   }
 
@@ -3651,11 +3706,18 @@ public final class VmEngine {
     return v != null && v.looping() && stage < DONE && (!loopSaid.isEmpty() || v.ours);
   }
 
+  /** 内核认得触摸的时刻（bench/uml/patches 里 goldfish_pipe 说的一句） */
+  private static final String INPUT_AGES = "goldfish_pipe: input takes ages";
+
   private void checkStage(VmConfig c, String line, double sec) {
     guardLine(c, line, sec);
+    if (line.contains("vinit: id ") || line.contains("vinit: modem ")) identLine(line);
     if (line.contains(HOST_KILLED)) hostKilled = true;
     ksuSafe.line(line);
     refreshLine(line);
+    String vs = phoneVsync.line(line);
+    if (vs != null) note(vs.isEmpty() ? "跟着手机的屏幕刷新：开始了" : "跟着手机的屏幕刷新：没用上" + vs + "，虚拟机按自己的来");
+    if (line.contains(INPUT_AGES)) VmScreen.kernelTakesAges = true;
     if (gpuNow) gpuFenceLine(line);
     if (stage >= DONE) probeLine(line);
     // 开到 zygote（/data 早挂好了）以前没有墓碑可看，脚本也不该往里送
@@ -3733,6 +3795,7 @@ public final class VmEngine {
         if (c.clipSync) clip.start();
         if (dev.mask != 0) onceBooted("自动旋转没关掉", KEEP_PORTRAIT);
         if (romLogs) onceBooted("厂商系统的毛玻璃设置没写进去", MAKER_BLUR);
+        identBooted(c);
         // 通知在这里发，不靠界面：App 从最近任务划掉以后界面监听就没了
         VmService.update(ctx);
         failedGone();
@@ -4828,6 +4891,11 @@ public final class VmEngine {
       }
 
       @Override
+      public Object[] identity(GuestShell.Tick tick) throws IOException {
+        return identTest(tick);
+      }
+
+      @Override
       public GuestDefaults.Battery battery() {
         return batteryBy != GuestDefaults.BatteryBy.TYPED && store.prefs().getBoolean(GuestDefaults.PREF_BATTERY, true) ? PhoneSync.read(ctx) : null;
       }
@@ -5399,6 +5467,141 @@ public final class VmEngine {
     }, "vm-settings");
     t.setDaemon(true);
     t.start();
+  }
+
+  // ---- 手机信息（Identity） ----
+
+  /** 这次开机用的那一份，开着时改的不算；null = 老虚拟机，没动过 */
+  private volatile Identity bootId;
+  private volatile String bootIdVm;
+  private volatile boolean bootIdMaker, bootIdModem;
+  /** vinit 说的：整份没用上的原因（没有问题是 null）；android_id 换了没有；指纹核对不上，品牌和代号没改 */
+  private volatile String idRefused;
+  private volatile boolean idReset, idDropped;
+  /** 虚拟基带开着，这次故意没带（自动恢复去掉了，或者是测试开的机）；设备名看着像用户在虚拟机里自己起的，没跟着型号换 */
+  private volatile boolean idNoModem, idNameKept;
+  /** 开机后核对：没改成的、没法知道的；还没核对过是 null */
+  private volatile Set<Identity.Field> idBad, idUnknown;
+
+  /** 每次起内核之前：定下这次用哪一份，返回 /id/props 的内容（没有手机信息是 null），虚拟基带也在这里开关 */
+  private String identPrepare(VmConfig c, Identity id, boolean maker, boolean gfx, BootDoctor d) {
+    bootId = id;
+    bootIdVm = c.id;
+    bootIdMaker = maker;
+    idRefused = null;
+    idReset = idDropped = idNameKept = false;
+    idBad = idUnknown = null;
+    boolean want = id != null && id.modem && gfx && Identity.canModem(maker, guestApi);
+    idNoModem = want && (d.once() || d.off.contains(BootDoctor.Remedy.MODEM));
+    want &= !idNoModem;
+    bootIdModem = VmGfx.setModem(want ? id.get(Identity.Field.IMEI) : null) && want;
+    if (want && !bootIdModem) note("注意：渲染器没有虚拟基带，这次没有 IMEI");
+    return id == null ? null : id.props(maker, Identity.typedProps(Arrays.asList(bootExtra.split("\\s+"))), bootIdModem);
+  }
+
+  /** vinit 的「id …」「modem …」，格式见 android/vinit/id.h */
+  private void identLine(String line) {
+    if (bootId == null) return;
+    if (line.contains("vinit: id skipped")) idRefused = "这次没用上：虚拟机开机时不认这份手机信息";
+    else if (line.contains("vinit: id warn") && line.contains(" file=/system/build.prop")) idRefused = "这个系统的型号、品牌改不了，序列号改好了";
+    else if (line.contains("vinit: id ssaid reset")) idReset = true;
+    else if (line.contains("vinit: modem skipped")) bootIdModem = false;
+    if (line.contains("vinit: id ") && line.contains(" fpr=dropped")) idDropped = true;
+  }
+
+  /** 到桌面以后：android_id 换好了就清掉标记，写设备名，再核对一遍都改成了没有 */
+  private void identBooted(VmConfig c) {
+    Identity id = bootId, now = c.ident;
+    if (id == null || now == null) return;
+    // 开着时又点了「换一套」的，要等下次开机再换一次
+    if (idReset && id.resetIds && now.get(Identity.Field.SERIAL).equals(id.get(Identity.Field.SERIAL))) {
+      now.resetIds = false;
+      c.save();
+    }
+    Process p = vm;
+    Thread t = new Thread(() -> {
+      try {
+        String s = id.nameScript();
+        if (s != null) {
+          GuestShell.Res r = guest.run(s, 30_000);
+          String o = r.outText();
+          if (r.rc != 0) note("设备名没写进去：退出码 " + r.rc);
+          idNameKept = vm == p && r.rc == 0 && o.trim().equals("kept");
+          Identity to = c.ident;  // 界面上改一次就换一份新的
+          if (r.rc == 0 && to != null && o.startsWith("name=") && !o.substring(5).equals(to.nameDone)) {
+            to.nameDone = o.substring(5);
+            c.save();
+          }
+        }
+        String say = identCheck(null);
+        if (vm == p && say != null) note("手机信息：" + say);
+      } catch (IOException e) {
+        note("手机信息没核对成：" + e.getMessage());
+      }
+      changed();
+    }, "vm-settings");
+    t.setDaemon(true);
+    t.start();
+  }
+
+  /** 问虚拟机每一项是不是要的那个；返回一句话（不带值），没有手机信息是 null */
+  private String identCheck(GuestShell.Tick tick) throws IOException {
+    Identity id = bootId;
+    if (id == null) return null;
+    String script = id.checkScript(bootIdMaker, Identity.typedProps(Arrays.asList(bootExtra.split("\\s+"))), bootIdModem, netProc != null);
+    GuestShell.Res r;
+    try (GuestShell.Task t = guest.open()) {
+      r = t.exec(script, 120_000, tick);
+    }
+    if (r.rc != 0) throw new IOException("退出码 " + r.rc);
+    Set<Identity.Field> bad = java.util.EnumSet.noneOf(Identity.Field.class), unk = java.util.EnumSet.noneOf(Identity.Field.class);
+    for (String l : r.outText().split("\n")) {
+      Identity.Field f = l.length() > 4 ? Identity.Field.of(l.substring(4).trim()) : null;
+      if (f != null) (l.startsWith("bad=") ? bad : unk).add(f);
+    }
+    if (id.modem && !bootIdModem && !idNoModem && Identity.canModem(bootIdMaker, guestApi)) bad.add(Identity.Field.IMEI);
+    if (bootId != id) return null;  // 又重启了
+    idBad = bad;
+    idUnknown = unk;
+    return identSay();
+  }
+
+  private static final String NO_MODEM = "这次开机没带虚拟基带（自动恢复，或者是测试开的机），所以没有 IMEI", NAME_KEPT = "设备名还是虚拟机里原来的那个，没有跟着型号换。想换，在「设备名」里写一个。";
+
+  private String identSay() {
+    Set<Identity.Field> bad = idBad, unk = idUnknown;
+    if (bad == null || unk == null) return idRefused;
+    String tail = idNoModem ? "。" + NO_MODEM : "";
+    if (bad.isEmpty()) return (unk.isEmpty() ? "都改成了" : "没核对到：" + titles(unk)) + tail;
+    return "这几项没改成：" + titles(bad) + tail + (idRefused != null ? "。" + idRefused : idDropped ? "。系统原来的指纹核对不上，品牌和代号就没有改" : "");
+  }
+
+  private static String titles(Set<Identity.Field> l) {
+    StringBuilder b = new StringBuilder();
+    for (Identity.Field f : l) b.append(b.length() > 0 ? "、" : "").append(f.title);
+    return b.toString();
+  }
+
+  /** 正开着的这台有哪几项没改成、设备名为什么没换，给「手机信息」页；都好、还没核对、没开着是 null */
+  String identTrouble(VmConfig c) {
+    if (!isRunning(c) || !c.id.equals(bootIdVm) || bootId == null) return null;
+    Set<Identity.Field> bad = idBad;
+    String say = bad == null ? idRefused : bad.isEmpty() ? null : identSay();
+    if (say == null && idNoModem) say = NO_MODEM + "。";
+    if (!idNameKept || c.ident == null || !c.ident.get(Identity.Field.NAME).isEmpty()) return say;
+    return say == null ? NAME_KEPT : say + "\n" + NAME_KEPT;
+  }
+
+  /** 开着时改了手机信息：要重启才生效 */
+  boolean identStale(VmConfig c) {
+    return isRunning(c) && c.id.equals(bootIdVm) && (!Identity.sameBoot(bootId, c.ident, c.id) || c.ident != null && c.ident.resetIds && (bootId == null || !bootId.resetIds));
+  }
+
+  /** 自检的一项：{状态, 说明} */
+  private Object[] identTest(GuestShell.Tick tick) throws IOException {
+    String s = identCheck(tick);
+    if (s == null) return new Object[] {SelfCheck.SKIP, "这台没有改过手机信息"};
+    return new Object[] {idBad.isEmpty() ? idUnknown.isEmpty() && !idNoModem ? SelfCheck.OK : SelfCheck.WARN : SelfCheck.FAIL, s};
   }
 
   private void checkKsu(String line) {

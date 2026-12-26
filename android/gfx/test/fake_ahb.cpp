@@ -1,4 +1,4 @@
-// 云端用的假 AHardwareBuffer：同一个库顶替 libnativewindow.so、libEGL.so、libGLESv2.so（check-gfx.sh 建符号链接），
+// 云端用的假 AHardwareBuffer：同一个库顶替 libnativewindow.so、libEGL.so、libGLESv2.so、libandroid.so（check-gfx.sh 建符号链接），
 // 没顶替的函数都落到它依赖的真 Mesa 上。
 //
 // 一块假 AHB = 隐藏 context 里的一张 GL 纹理（渲染器经 EGLImage 用的就是它）+ 一块 memfd（当 dma-buf，
@@ -7,27 +7,35 @@
 //   - memfd 里的改动（fake_guest_wrote 报告），渲染器重新 glEGLImageTargetTexture2DOES 之后才看得到。
 // 这样渲染器少等一次、少重新绑一次，测试就会读到旧内容。行距总比宽度大，行尾填 0xEE。
 //
-// 环境变量 FAKE_AHB_FAIL 让某一步失败：alloc、client、image、target、gl2cpu、cpu2gl、big（只有大于 100 宽的分配失败）。
+// 原生栅栏（EGL_ANDROID_native_fence_sync）Mesa 的软件渲染没有，这里也假装一份；手机的合成器（ASurfaceControl）在 fake_sc.cpp。
+//
+// 环境变量 FAKE_AHB_FAIL 让某一步失败：alloc、client、image、target、gl2cpu、cpu2gl、big（只有大于 100 宽的分配失败）、
+// display（送显用的分配失败）、nofence（没有原生栅栏）、dup（栅栏导不出来）。
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <map>
 #include <mutex>
 #include <set>
+#include <string>
+#include <utility>
 #include <vector>
 
 #define EXPORT extern "C" __attribute__((visibility("default")))
@@ -53,6 +61,7 @@ struct AHardwareBuffer {
 
 static std::recursive_mutex gLock;
 static std::set<AHardwareBuffer*> gAll;
+static std::map<AHardwareBuffer*, std::chrono::steady_clock::time_point> gHeld;  // 手机到这一刻才放开
 static std::map<EGLImage, AHardwareBuffer*> gImages;
 static EGLDisplay gDpy = EGL_NO_DISPLAY;
 static EGLContext gCtx = EGL_NO_CONTEXT;
@@ -171,7 +180,11 @@ static void memToTex(AHardwareBuffer* b) {
 
 EXPORT int AHardwareBuffer_allocate(const Desc* d, AHardwareBuffer** out) {
     if (failing("alloc") || (failing("big") && d->width > 100)) return -ENOMEM;
-    if (d->usage != (3 | 0x30 | 1 << 8 | 1 << 9)) return -EINVAL;
+    if (d->usage == (1 << 8 | 1 << 9 | 1 << 11)) {  // 送显用的：不带 CPU 用途
+        if (failing("display")) return -ENOMEM;
+    } else if (d->usage != (3 | 0x30 | 1 << 8 | 1 << 9)) {
+        return -EINVAL;
+    }
     auto* b = new AHardwareBuffer();
     b->d = *d;
     b->d.stride = ((d->width + 15) & ~15u) + 16;
@@ -199,6 +212,7 @@ static void unref(AHardwareBuffer* b) {
     Hidden h;
     glDeleteTextures(1, &b->tex);
     gAll.erase(b);
+    gHeld.erase(b);
     munmap(b->map, b->size);
     close(b->fd);
     delete b;
@@ -206,6 +220,7 @@ static void unref(AHardwareBuffer* b) {
 EXPORT void AHardwareBuffer_release(AHardwareBuffer* b) { unref(b); }
 EXPORT void AHardwareBuffer_describe(const AHardwareBuffer* b, Desc* d) { *d = b->d; }
 EXPORT int AHardwareBuffer_lock(AHardwareBuffer* b, uint64_t usage, int32_t, const void*, void** out) {
+    if (!(b->d.usage & 0x33)) return -EINVAL;
     Hidden h;
     if (!b->guestDirty && !failing("gl2cpu")) texToMem(b);
     b->lockedForWrite = usage & 0x30;
@@ -293,6 +308,18 @@ static void hookTarget(GLenum t, GLeglImageOES i) {
 }
 EXPORT void glEGLImageTargetTexture2DOES(GLenum t, GLeglImageOES i) { hookTarget(t, i); }
 // GPU 画完了：结果出现在内存里
+std::vector<uint32_t> fakeAhbPixels(AHardwareBuffer* b);
+static std::atomic<int> gEarly{0};
+static void texToMemChecked(AHardwareBuffer* b) {
+    auto it = gHeld.find(b);
+    if (it != gHeld.end() && std::chrono::steady_clock::now() < it->second) {
+        const auto old = fakeAhbPixels(b);
+        texToMem(b);
+        if (fakeAhbPixels(b) != old) gEarly++;
+    } else {
+        texToMem(b);
+    }
+}
 static void drawn() {
     if (gSlow) usleep(gSlow * 1000);
     gFinishes++;
@@ -300,14 +327,88 @@ static void drawn() {
     if (gDpy == EGL_NO_DISPLAY || gAll.empty() || failing("gl2cpu")) return;
     Hidden h;
     for (AHardwareBuffer* b : gAll)
-        if (!b->guestDirty) texToMem(b);
+        if (!b->guestDirty) texToMemChecked(b);
 }
 static void hookFinish() {
     REAL("libGLESv2.so.2", "glFinish", void (*)())();
     drawn();
 }
 EXPORT void glFinish() { hookFinish(); }
+// 原生栅栏。导出来的 fd 自己不会响，要 fake_sc.cpp 叫 fakeFenceWait 才真的去等、画的东西才进内存：渲染器忘了把它交出去，
+// 手机就看到没画完的。导进来的是手机合成器给的，等的时候真的等它响
+struct NativeFence {
+    EGLSync real;
+    int fd;
+};
+static std::set<NativeFence*> gNative;
+static std::map<int, EGLSync> gExported;
+static std::atomic<int> gFenceWaits{0};
+static NativeFence* native(EGLSync s) {
+    std::lock_guard<std::recursive_mutex> l(gLock);
+    return gNative.count((NativeFence*)s) ? (NativeFence*)s : nullptr;
+}
+EXPORT EGLSync eglCreateSyncKHR(EGLDisplay d, EGLenum type, const EGLint* attr) {
+    auto create = REAL("libEGL.so.1", "eglCreateSyncKHR", PFNEGLCREATESYNCKHRPROC);
+    if (type != EGL_SYNC_NATIVE_FENCE_ANDROID || failing("nofence")) return create(d, type, attr);
+    auto* f = new NativeFence{EGL_NO_SYNC, -1};
+    if (attr && attr[0] == EGL_SYNC_NATIVE_FENCE_FD_ANDROID) f->fd = attr[1];
+    else f->real = create(d, EGL_SYNC_FENCE, nullptr);
+    std::lock_guard<std::recursive_mutex> l(gLock);
+    gNative.insert(f);
+    return (EGLSync)f;
+}
+EXPORT EGLBoolean eglDestroySyncKHR(EGLDisplay d, EGLSync s) {
+    auto destroy = REAL("libEGL.so.1", "eglDestroySyncKHR", PFNEGLDESTROYSYNCKHRPROC);
+    NativeFence* f = native(s);
+    if (!f) return destroy(d, s);
+    if (f->real != EGL_NO_SYNC) destroy(d, f->real);
+    if (f->fd >= 0) close(f->fd);
+    std::lock_guard<std::recursive_mutex> l(gLock);
+    gNative.erase(f);
+    delete f;
+    return EGL_TRUE;
+}
+EXPORT EGLint eglWaitSyncKHR(EGLDisplay d, EGLSync s, EGLint flags) {
+    NativeFence* f = native(s);
+    if (!f) return REAL("libEGL.so.1", "eglWaitSyncKHR", PFNEGLWAITSYNCKHRPROC)(d, s, flags);
+    pollfd p = {f->fd, POLLIN, 0};
+    if (f->fd >= 0) poll(&p, 1, 1000), gFenceWaits++;
+    return EGL_TRUE;
+}
+EXPORT EGLint eglClientWaitSyncKHR(EGLDisplay d, EGLSync s, EGLint flags, EGLTime ns);
+EXPORT EGLint eglDupNativeFenceFDANDROID(EGLDisplay d, EGLSync s) {
+    NativeFence* f = native(s);
+    if (!f || failing("dup")) return -1;
+    REAL("libGLESv2.so.2", "glFlush", void (*)())();
+    const int fd = eventfd(0, EFD_CLOEXEC);
+    std::lock_guard<std::recursive_mutex> l(gLock);
+    auto old = gExported.find(fd);  // 同一个号，上一个没人等就关了
+    if (old != gExported.end()) REAL("libEGL.so.1", "eglDestroySyncKHR", PFNEGLDESTROYSYNCKHRPROC)(d, old->second);
+    gExported[fd] = std::exchange(f->real, EGL_NO_SYNC);
+    return fd;
+}
+// 不是导出来的返回 false
+bool fakeFenceWait(int fd) {
+    EGLSync s;
+    {
+        std::lock_guard<std::recursive_mutex> l(gLock);
+        auto it = gExported.find(fd);
+        if (it == gExported.end()) return false;
+        s = it->second;
+        gExported.erase(it);
+    }
+    eglClientWaitSyncKHR(gDpy, s, 0, EGL_FOREVER);
+    REAL("libEGL.so.1", "eglDestroySyncKHR", PFNEGLDESTROYSYNCKHRPROC)(gDpy, s);
+    return true;
+}
+EXPORT const char* eglQueryString(EGLDisplay d, EGLint name) {
+    const char* r = EGLREAL(eglQueryString)(d, name);
+    if (name != EGL_EXTENSIONS || !r || failing("nofence")) return r;
+    static const std::string* all = new std::string(std::string(r) + " EGL_ANDROID_native_fence_sync EGL_KHR_wait_sync");
+    return all->c_str();
+}
 EXPORT EGLint eglClientWaitSyncKHR(EGLDisplay d, EGLSync s, EGLint flags, EGLTime ns) {
+    if (native(s)) return EGL_TIMEOUT_EXPIRED;
     const EGLint r = REAL("libEGL.so.1", "eglClientWaitSyncKHR", PFNEGLCLIENTWAITSYNCKHRPROC)(d, s, flags, ns);
     if (r == EGL_CONDITION_SATISFIED) drawn();
     return r;
@@ -315,6 +416,11 @@ EXPORT EGLint eglClientWaitSyncKHR(EGLDisplay d, EGLSync s, EGLint flags, EGLTim
 EXPORT __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* n) {
     if (!strcmp(n, "glFinish")) return (__eglMustCastToProperFunctionPointerType)hookFinish;
     if (!strcmp(n, "eglClientWaitSyncKHR")) return (__eglMustCastToProperFunctionPointerType)eglClientWaitSyncKHR;
+    if (!strcmp(n, "eglCreateSyncKHR")) return (__eglMustCastToProperFunctionPointerType)eglCreateSyncKHR;
+    if (!strcmp(n, "eglDestroySyncKHR")) return (__eglMustCastToProperFunctionPointerType)eglDestroySyncKHR;
+    if (!strcmp(n, "eglWaitSyncKHR")) return (__eglMustCastToProperFunctionPointerType)eglWaitSyncKHR;
+    if (!strcmp(n, "eglDupNativeFenceFDANDROID")) return (__eglMustCastToProperFunctionPointerType)eglDupNativeFenceFDANDROID;
+    if (!strcmp(n, "eglQueryString")) return (__eglMustCastToProperFunctionPointerType)eglQueryString;
     if (!strcmp(n, "glEGLImageTargetTexture2DOES")) return (__eglMustCastToProperFunctionPointerType)hookTarget;
     if (!strcmp(n, "eglGetNativeClientBufferANDROID"))
         return (__eglMustCastToProperFunctionPointerType)eglGetNativeClientBufferANDROID;
@@ -336,6 +442,29 @@ EXPORT int fake_guest_wrote(int fd) {
 EXPORT int fake_live() {
     std::lock_guard<std::recursive_mutex> l(gLock);
     return (int)gAll.size();
+}
+EXPORT int fake_fence_waits() { return gFenceWaits; }
+// 给 fake_sc.cpp：手机的合成器从内存里看到的样子（RGB，每点一个数）
+std::vector<uint32_t> fakeAhbPixels(AHardwareBuffer* b) {
+    std::lock_guard<std::recursive_mutex> l(gLock);
+    std::vector<uint32_t> out((size_t)b->d.width * b->d.height);
+    for (uint32_t y = 0; y < b->d.height; y++)
+        for (uint32_t x = 0; x < b->d.width; x++) {
+            const uint8_t* p = b->map + ((size_t)y * b->d.stride + x) * 4;
+            out[(size_t)y * b->d.width + x] = p[0] << 16 | p[1] << 8 | p[2];
+        }
+    return out;
+}
+// 从现在起 us 微秒以内手机还在用它，内容变了就算渲染器画早了
+void fakeAhbHold(AHardwareBuffer* b, int us) {
+    std::lock_guard<std::recursive_mutex> l(gLock);
+    gHeld[b] = std::chrono::steady_clock::now() + std::chrono::microseconds(us);
+}
+EXPORT int fake_ahb_early() { return gEarly; }
+void fakeAhbSize(AHardwareBuffer* b, int* w, int* h) { *w = b->d.width, *h = b->d.height; }
+void fakeAhbRef(AHardwareBuffer* b, bool get) {
+    if (get) b->refs++;
+    else unref(b);
 }
 EXPORT int fake_retargets() { return gRetargets; }
 EXPORT int fake_finishes() { return gFinishes; }
