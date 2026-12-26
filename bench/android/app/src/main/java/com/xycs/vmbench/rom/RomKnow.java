@@ -107,6 +107,9 @@ final class RomKnow {
       {"ro.lineage.version", "LineageOS"},
   };
 
+  /** 真机上开到过桌面的：{机型, 系统的版本}。没有真机日志的不许写。改这里就会改报告里的结论，见 {@link RomReport#promise} */
+  static final String[][] BOOTED = {{"CPH2649", "16.0.7"}};
+
   /** 和屏幕或芯片有关、写死了会出事的属性 */
   static final String[] TAKES_OVER = {"ro.sf.lcd_density", "ro.opengles.version", "ro.surface_flinger.primary_display_orientation",
       "ro.hardware.egl", "ro.hardware.vulkan", "ro.hardware.gralloc", "ro.hardware", "ro.board.platform", "ro.zygote", "persist.graphics.egl",

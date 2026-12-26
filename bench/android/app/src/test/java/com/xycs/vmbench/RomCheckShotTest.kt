@@ -93,6 +93,7 @@ class RomCheckShotTest {
       androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
       shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
     }
+    lay(h + 2)  // 高度不变系统就不重新量，列表里新加的几行出不来
     lay(h)
   }
 
@@ -175,11 +176,18 @@ class RomCheckShotTest {
     shot("2-pipe", 1100)
     notices(page())
     for (r in RomReport.Result.entries) {
-      show(RomSamples.report(r))
-      shot("3-" + r.name.lowercase())
-      if (r != RomReport.Result.GREEN) shot("3-" + r.name.lowercase() + "-all", 3000)
+      show(RomSamples.refused(RomSamples.report(r), if (r == RomReport.Result.YELLOW || r == RomReport.Result.GREEN) null else "补不了"))
+      shot("3-" + r.name.lowercase(), 1100)
+      page().let {
+        notices(it)
+        assertFalse("细节先收着：\n$it", it.contains("检查结果：") || it.contains("用不到的："))
+        assertEquals(it, r == RomReport.Result.YELLOW || r == RomReport.Result.GREEN, it.contains("可以导入") && it.contains("App 会自己处理"))
+      }
+      tap("看细节")
+      if (r != RomReport.Result.GREEN) shot("3-" + r.name.lowercase() + "-all", 4200)
       val t = page()
       notices(t)
+      assertTrue(t, t.contains("收起细节"))
       assertTrue(t, t.contains(r.label))
       if (r == RomReport.Result.RED) assertTrue(t, t.contains("现在补不了：SELinux 版本映射"))
       if (r == RomReport.Result.YELLOW) assertTrue(t, t.contains("要处理：一崩就重启的程序、VNDK"))
@@ -187,10 +195,16 @@ class RomCheckShotTest {
       assertEquals(t, r == RomReport.Result.UNKNOWN, t.contains("不认识的：odd"))
       assertFalse(t, t.contains("能不能开机\n") || t.contains("只差") || t.contains("都知道怎么补"))
     }
-    show(RomSamples.report(RomReport.Result.YELLOW))
+    show(RomSamples.refused(RomSamples.report(RomReport.Result.YELLOW), null))
     tap("框架里提到的厂商接口")
     tap("VNDK（给 vendor 用的库）")
-    shot("4-open", 3400)
+    page().let { assertTrue(it, it.contains("com.android.vndk.v34") && it.contains("App 会自己处理") && it.contains("开机才知道") && !it.contains("处理不了")) }
+    shot("4-open", 2600)
+    tap("看细节")
+    tap("一共 ${engine.rom.report!!.slot().fixes(engine.lean(), false).size} 处")
+    page().let { assertTrue(it, it.contains("把 media.settings.xml 清空") && it.contains("这一系都要。相机录像的配置")) }
+    shot("4-fixes", 12000)
+    show(RomSamples.refused(RomSamples.report(RomReport.Result.YELLOW), null))
     AppState.setTheme(2)
     shot("5-dark", 1500)
     AppState.setTheme(0)
@@ -245,7 +259,7 @@ class RomCheckShotTest {
       ctl.start().resume()
       AppState.reset(Route.Library, Route.RomCheck)
       page().let { t ->
-        assertTrue(t, t.contains("没有结论") && t.contains("换一个包再查") && t.contains("PKX110"))
+        assertTrue(t, t.contains("现在不能导入") && t.contains("换一个包再查") && t.contains("PKX110"))
         notices(t)
       }
       ctl.recreate()
@@ -304,11 +318,11 @@ class RomCheckShotTest {
     }
     show(RomSamples.oplusReport(ota))
     set(s, "uri", uri)
-    page().let { assertTrue(it, it.contains("导入试一试") && it.contains("多半到不了桌面")) }
+    page().let { assertTrue(it, it.contains("可以导入") && it.contains("解开后占") && it.contains("还没在这个机型上开成过，不保证能到桌面") && it.indexOf("导入到系统库") < it.indexOf("App 会自己处理\n")) }
     shot("11-import", 1100)
     tap("导入到系统库")
     assertTrue(engine.romImport.active)
-    page().let { assertTrue(it, it.contains("正在导入") && it.contains("取消导入") && !it.contains("导入试一试")) }
+    page().let { assertTrue(it, it.contains("正在导入") && it.contains("取消导入") && !it.contains("导入到系统库")) }
     assertTrue(SemanticsProperties.Disabled in button("换一个包再查").config)
     engine.sysWhat = "解开 my_product"
     engine.sysDone = 31
@@ -352,7 +366,7 @@ class RomCheckShotTest {
   /** 不能导入的说为什么，能把原因复制出来；没导入成的说原因，能再试 */
   @Test fun importRefusedAndFailed() {
     show(RomSamples.refused(RomSamples.report(RomReport.Result.YELLOW), "现在只能导入一加、OPPO、realme 的包，别家的还没有做"))
-    page().let { assertTrue(it, it.contains("现在不能导入这个包") && it.contains("现在只能导入一加") && it.contains("复制原因，发给开发者") && !it.contains("导入到系统库")) }
+    page().let { assertTrue(it, it.contains("现在不能导入") && it.contains("现在只能导入一加") && it.indexOf("现在只能导入一加") < it.indexOf("App 会自己处理\n") && it.contains("复制原因，发给开发者") && !it.contains("导入到系统库")) }
     shot("16-refused", 1100)
     var copied = ""
     val old = AppState.host

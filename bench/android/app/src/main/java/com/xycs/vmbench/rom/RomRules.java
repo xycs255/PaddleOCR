@@ -125,6 +125,8 @@ final class RomRules {
       new Rule("hal.refs", Group.MAKER, "框架里提到的厂商接口", false, "jars", RomRules::refs),
 
       new Rule("dev.props", Group.DEVICE, "机型和屏幕的属性", false, "props", RomRules::takesOver),
+      new Rule("prop.path", Group.DEVICE, "属性指到的文件", false, "props", RomRules::propPath),
+      new Rule("prop.left", Group.DEVICE, "没有改的属性", false, "props", RomRules::propLeft),
       new Rule("dev.chip", Group.DEVICE, "原来的芯片", false, "props", RomRules::chip),
       new Rule("dev.nodes", Group.DEVICE, "厂商的内核文件", false, "rc", RomRules::nodes),
       new Rule("dev.modules", Group.DEVICE, "内核模块", false, "modules", RomRules::modules),
@@ -132,6 +134,12 @@ final class RomRules {
   };
 
   private RomRules() {}
+
+  /** 要紧的：它不确定，就不下结论，也不能导入 */
+  static boolean must(String id) {
+    for (Rule r : TABLE) if (r.id.equals(id)) return r.must;
+    return false;
+  }
 
   static List<Item> run(RomFacts f, Rule[] table) {
     List<Item> l = new ArrayList<>();
@@ -522,7 +530,21 @@ final class RomRules {
   private static Say takesOver(RomFacts f) {
     List<String> e = new ArrayList<>();
     for (String k : RomKnow.TAKES_OVER) if (f.wins(k) && !f.props.get(k).isEmpty()) e.add(k + "=" + f.props.get(k) + "（" + f.propFrom.get(k) + "）");
-    return e.isEmpty() ? say(State.HAVE, "没有写死的") : say(State.ADAPT, "写的是原来那台手机的，开机时要换成虚拟机的").with(e);
+    return e.isEmpty() ? say(State.HAVE, "没有写死的") : say(State.ADAPT, "写的是原来那台手机的。屏幕密度开机时会换成虚拟机的，别的有没有影响要开机才知道").with(e);
+  }
+
+  /** 我们的底座里没有原来 vendor、odm 的文件，见 {@link RomProps} */
+  private static Say propPath(RomFacts f) {
+    List<String> e = new ArrayList<>();
+    for (RomProps.Gap g : RomProps.gaps(RomProps.scan(f))) if (g.to != null) e.add(g.toString());
+    return e.isEmpty() ? say(State.HAVE, "没有指到缺了的文件、又该改的")
+        : say(State.FIX, e.size() + " 个属性指到原来 vendor 里的文件，我们的没有，读它的程序可能会退出。开机时会改掉").with(e).found();
+  }
+
+  private static Say propLeft(RomFacts f) {
+    List<String> e = new ArrayList<>();
+    for (RomProps.Gap g : RomProps.gaps(RomProps.scan(f))) if (g.to == null) e.add(g.toString());
+    return e.isEmpty() ? null : say(State.UNSURE, e.size() + " 个属性指到的文件我们没有，App 不改它们，有没有影响要开机才知道").with(e).found();
   }
 
   private static Say knownTrouble(RomFacts f) {
