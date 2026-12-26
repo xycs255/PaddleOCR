@@ -5,11 +5,14 @@
 //   disk <名字> /mnt/vendor/my_X           这块盘不在 main() 的循环里挂（那时 /mnt 还没有，挂上也会被盖住），之后只读挂到这里
 //   empty /mnt/vendor/my_X                 建个空目录
 //   bind /mnt/vendor/my_X /my_Y
+//   overlay <到哪> <来源:来源…>              只读叠加，先写的在上层。来源不在的去掉；到哪不在就不挂。路径里有链接的不做。
+//                                          只写系统自己的 init 不会叠的：它看到 /product/lib64 已经挂了就整组不叠，见 App 的 RomMounts
 //   apex <盘> <盘里的文件> <目录> <文件名>    给 /system_ext/apex 或 /system/apex 添一个文件，盘用完就卸
 //   vendor-ndk <版本>                      /system_ext 的 VINTF 清单里没有就补
 //   prop <名字>=<值>                       写进 my_company 的 build.prop：init 最后才读它，盖得过别的分区
 //   file /mnt/vendor/my_company/<路径> <内容>  放一个一行的小文件，上面的目录没有就建。包里真有 my_company 时不放（那是只读的盘）
 //   blank <路径>                           把一个文件换成空的，只能是 /system_ext/etc 下面的，和 rom_blankable() 里写死的两个。没有这个文件就不管
+//   disable <脚本.rc> <服务>                 开机脚本里的这个服务不自动起，被起来了退出也不再重来。没有这个文件就不管
 //   group <一行> / passwd <一行>            接到 /vendor/etc 的同名文件后面
 //   end                                    最后一行，没有就是文件不全
 //
@@ -39,6 +42,7 @@
 #define ROM_EMPTY "/debug_ramdisk/rom-empty"
 #define ROM_LINES 256            // 连头尾、空行和注释一起算
 #define ROM_BYTES (64 * 1024)
+#define ROM_LAYERS 32            // 一处最多叠几层
 #define COMPANY "/mnt/vendor/my_company"
 
 struct rom_line { char *verb, *w[4]; };   // prop、group、passwd 后面的整段都在 w[0]
@@ -81,6 +85,34 @@ static int rom_blankable(const char *p) {
     return 0;
 }
 
+static int rom_in(const char *p, const char *top) { size_t n = strlen(top); return !strncmp(p, top, n) && (!p[n] || p[n] == '/'); }
+
+// 叠加能碰的地方：product、system_ext 和各个 my_*，整个或者里面的目录；system 只能是里面的目录
+static int rom_part(const char *p) {
+    return rom_path(p) && (rom_in(p, "/product") || rom_in(p, "/system_ext") || !strncmp(p, "/system/", 8) || (!strncmp(p, "/my_", 4) && p[4] && p[4] != '/'));
+}
+
+// 来源还可以写成 /mnt/vendor/my_X。空的一段不算
+static int rom_layers(const char *s) {
+    int n = 0;
+    for (;; s++) {
+        char p[202];
+        size_t k = strcspn(s, ":");
+        if (k >= sizeof p || ++n > ROM_LAYERS) return 0;
+        snprintf(p, sizeof p, "%.*s", (int)k, s);
+        if (!rom_part(p) && !(rom_path(p) && !strncmp(p, "/mnt/vendor/my_", 15) && p[15] && p[15] != '/')) return 0;
+        s += k;
+        if (!*s) return 1;
+    }
+}
+
+// 系统这一边的开机脚本
+static int rom_script(const char *p) {
+    const char *at = strstr(p, "/etc/init/");
+    size_t n = strlen(p);
+    return at && rom_part(p) && !memchr(p + 1, '/', at - p - 1) && n > 3 && !strcmp(p + n - 3, ".rc");
+}
+
 // 这几块盘 main() 要自己挂或者留给第二阶段，计划不能拿走
 static int rom_name(const char *s) {
     static const char *const OURS[] = { "system", "vendor", "product", "system_ext", "system_dlkm", "metadata", "userdata", "init_boot", "boot", "misc" };
@@ -91,7 +123,7 @@ static int rom_name(const char *s) {
 // 把一行拆开放进 l。返回 NULL 表示没问题，否则是哪里不对
 static const char *rom_parse(char *s, struct rom_line *l) {
     static const struct { const char *verb; int words; } V[] = {   // 0 = 后面整段算一个
-        { "disk", 2 }, { "empty", 1 }, { "bind", 2 }, { "apex", 4 }, { "vendor-ndk", 1 }, { "prop", 0 }, { "file", 0 }, { "blank", 1 }, { "group", 0 }, { "passwd", 0 },
+        { "disk", 2 }, { "empty", 1 }, { "bind", 2 }, { "overlay", 2 }, { "disable", 2 }, { "apex", 4 }, { "vendor-ndk", 1 }, { "prop", 0 }, { "file", 0 }, { "blank", 1 }, { "group", 0 }, { "passwd", 0 },
     };
     size_t i = 0;
     int n = 0;
@@ -104,7 +136,9 @@ static const char *rom_parse(char *s, struct rom_line *l) {
     char **w = l->w;
     int good;
     switch (l->verb[0]) {
-    case 'd': good = rom_name(w[0]) && rom_my(w[1], "/mnt/vendor/my_"); break;
+    // my_company 上面不叠：属性和小文件都写在它里面
+    case 'o': good = rom_part(w[0]) && !rom_in(w[0], "/my_company") && rom_layers(w[1]); break;
+    case 'd': good = l->verb[3] != 'k' ? rom_script(w[0]) && rom_chars(w[1], ".-", 100) : rom_name(w[0]) && rom_my(w[1], "/mnt/vendor/my_"); break;
     case 'e': good = rom_my(w[0], "/mnt/vendor/my_"); break;
     case 'b': good = l->verb[1] == 'l' ? rom_blankable(w[0]) : rom_my(w[0], "/mnt/vendor/my_") && rom_my(w[1], "/my_"); break;
     case 'a': good = rom_name(w[0]) && rom_path(w[1]) && (!strcmp(w[2], "/system_ext/apex") || !strcmp(w[2], "/system/apex")) &&
@@ -177,14 +211,19 @@ static void rom_bad(const char *verb, const char *where, const char *why, int e)
     say(e ? "rom warn %s %s %s（%s）" : "rom warn %s %s %s", verb, where, why, strerror(e));
 }
 
-static int rom_openat(int root, const char *path, int flags) {
-    struct open_how how = { .flags = flags | O_CLOEXEC, .mode = flags & O_CREAT ? 0644 : 0, .resolve = RESOLVE_IN_ROOT };
+static int rom_openat2(int root, const char *path, int flags, int resolve) {
+    struct open_how how = { .flags = flags | O_CLOEXEC, .mode = flags & O_CREAT ? 0644 : 0, .resolve = RESOLVE_IN_ROOT | resolve };
     return syscall(SYS_openat2, root, path, &how, sizeof how);
 }
+
+static int rom_openat(int root, const char *path, int flags) { return rom_openat2(root, path, flags, 0); }
 
 static int rom_open(const char *path, int flags) { return rom_openat(rom_root, path, flags); }
 
 static int rom_dir(const char *path) { return rom_open(path, O_PATH | O_DIRECTORY); }
+
+// 哪一段是链接都不行（ELOOP）：白名单只看得到字面，镜像里一个链接就能把 /product/x 变成 /vendor/etc
+static int rom_plain(const char *path, int flags) { return rom_openat2(rom_root, path, O_PATH | flags, RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS); }
 
 // 只要普通文件：打开管道会一直等
 static int rom_file(int root, const char *path) {
@@ -319,6 +358,38 @@ static void rom_do_bind(const char *from, const char *to) {
     close(a);
 }
 
+// 不在的来源去掉，要叠的地方不在就不挂。只剩一层时叠加挂不成，那一层要是别处的就绑过来。
+// lowerdir 要写真的路径，不能写 /proc/self/fd/N：厂商的包管理到 /proc/mounts 里找 /product/priv-app 那行的 my_X 字样，
+// 没有的就当没叠上，把 /my_X 里的应用再扫一遍。路径里没有链接（rom_plain），所以前面直接加 NEWROOT 就是打开的那个目录
+static void rom_do_overlay(const char *to, char *layers) {
+    int fd[ROM_LAYERS], n = 0, own = 0, e = 0;
+    struct stat t = { 0 }, st[ROM_LAYERS];
+    char opt[4096] = "redirect_dir=nofollow,userxattr,lowerdir=", lost[240] = "", note[300], q[32];   // 内核最多收一页
+    const char *why = NULL;
+    int b = rom_plain(to, O_DIRECTORY);
+    if (b < 0 && errno == ENOENT) { rom_good("overlay", to, "没有这个目录，不用挂"); return; }
+    if (b < 0 || fstat(b, &t) < 0) { rom_bad("overlay", to, "打不开", errno); return; }
+    for (char *p; !why && (p = strsep(&layers, ":"));) {
+        int f = rom_plain(p, O_DIRECTORY), k = 0;
+        size_t used = strlen(lost);
+        if (f < 0 && errno == ENOENT) { snprintf(lost + used, sizeof lost - used, " %s", p); continue; }
+        if (f < 0 || fstat(f, &st[n]) < 0) { why = "打不开来源"; e = errno; if (f >= 0) close(f); break; }
+        while (k < n && (st[k].st_dev != st[n].st_dev || st[k].st_ino != st[n].st_ino)) k++;
+        if (k < n) { close(f); continue; }   // 写了两次的只算上面那个
+        own |= st[n].st_dev == t.st_dev && st[n].st_ino == t.st_ino;
+        used = strlen(opt);
+        fd[n++] = f;
+        if ((size_t)snprintf(opt + used, sizeof opt - used, "%s" NEWROOT "%s", n > 1 ? ":" : "", p) >= sizeof opt - used) why = "来源加起来太长";
+    }
+    snprintf(note, sizeof note, "%d 层%s%s", n, *lost ? "，没有" : "", lost);
+    if (why) rom_bad("overlay", to, why, e);
+    else if (n == own) { snprintf(note, sizeof note, "%s，不用挂", own ? "只有它自己" : "来源都没有"); rom_good("overlay", to, note); }
+    else if ((n > 1 ? mount("overlay-overlay", rom_fd(b, q), "overlay", MS_RDONLY, opt) : rom_mount(fd[0], dup(b))) < 0) rom_bad("overlay", to, n > 1 ? "叠不上" : "绑定不了", errno);
+    else rom_good("overlay", to, note);
+    while (n) close(fd[--n]);
+    close(b);
+}
+
 static void rom_do_apex(const struct rom_line *l, char *const names[], int nnames) {
     char why[300], where[200];
     snprintf(where, sizeof where, "%s/%s", l->w[2], l->w[3]);
@@ -410,6 +481,44 @@ static void rom_do_blank(const char *path) {
     if (c >= 0) close(c);
 }
 
+// 32 位的服务起不来，每 5 秒重来一次，有的还会连带别的服务重启。标成 disabled，按类启动时就跳过它；加 oneshot，
+// 就算被别的脚本点名起来、有程序来要它的接口，退出以后也不再重来，不算「反复崩溃」，也不连带别人
+static void rom_do_disable(const char *rc, const char *name) {
+    static char buf[256 * 1024];
+    static int turn;
+    char p[32], copy[60], where[320];
+    snprintf(where, sizeof where, "%s %s", rc, name);
+    struct stat st;
+    int f = rom_plain(rc, 0);
+    if (f < 0 && errno == ENOENT) { rom_good("disable", where, "没有，不用停"); return; }
+    ssize_t n = f < 0 || fstat(f, &st) < 0 || !S_ISREG(st.st_mode) ? -1 : slurp(rom_fd(f, p), buf, sizeof buf);
+    if (n < 0) { rom_bad("disable", where, "打不开、是空的或太大", 0); if (f >= 0) close(f); return; }
+    close(f);
+    char *at = buf, *eol = NULL;
+    for (; at && !eol; at = strchr(at, '\n'), at += !!at) {
+        char *s = at + strspn(at, " \t");
+        size_t k = strlen(name);
+        if (strncmp(s, "service", 7) || !(s[7] == ' ' || s[7] == '\t')) continue;
+        s += 7 + strspn(s + 7, " \t");
+        if (strncmp(s, name, k) || !(s[k] == ' ' || s[k] == '\t')) continue;
+        eol = strchrnul(s, '\n');
+        while (*eol && eol[-1] == '\\') eol = strchrnul(eol + 1, '\n');   // 一行没写完，接着下一行
+    }
+    if (!eol) { rom_bad("disable", where, "脚本里没有这个服务", 0); return; }
+    snprintf(copy, sizeof copy, "/debug_ramdisk/rom-rc%d", turn++);
+    static const char ADD[] = "\n    disabled\n    oneshot";
+    char *rest = strdup(eol);
+    int c = -1;
+    if (rest && (size_t)n + sizeof ADD <= sizeof buf) {
+        snprintf(eol, sizeof buf - (eol - buf), "%s%s", ADD, rest);
+        if (rom_write(copy, -1, buf, strlen(buf)) == 0) c = rom_open(copy, O_PATH);
+    }
+    free(rest);
+    if (rom_mount(c, rom_open(rc, O_PATH)) < 0) rom_bad("disable", where, "写或绑定不了", errno);
+    else rom_good("disable", where, "");
+    if (c >= 0) close(c);
+}
+
 static void rom_done(void) { say("rom done ok=%d warn=%d fail=%d", rom_ok, rom_warn, rom_fail); }
 
 // 开着几个核。不用 sysconf：它要读 /sys，这时外面还没有挂
@@ -489,6 +598,8 @@ static void rom_run(char *const names[], int nnames) {
         if (rom_is(i, "disk")) { if (rom_do_disk(l, names, nnames) < 0) snprintf(lost + k, sizeof lost - k, " %s", l->w[0]); }
         else if (rom_is(i, "empty")) rom_do_empty(l->w[0]);
         else if (rom_is(i, "bind")) rom_do_bind(l->w[0], l->w[1]);
+        else if (rom_is(i, "overlay")) rom_do_overlay(l->w[0], l->w[1]);
+        else if (rom_is(i, "disable")) rom_do_disable(l->w[0], l->w[1]);
         else if (rom_is(i, "apex")) rom_do_apex(l, names, nnames);
         else if (rom_is(i, "vendor-ndk")) rom_do_ndk(l->w[0]);
         else if (rom_is(i, "blank")) rom_do_blank(l->w[0]);

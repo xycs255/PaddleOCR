@@ -1,0 +1,64 @@
+package com.xycs.vmbench;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+import java.util.ArrayList;
+import java.util.List;
+import org.junit.Test;
+
+/** 摘要的「启动信息」里：厂商系统把 my_* 叠到 product 上了没有。行照一加 13 的真机日志写的 */
+public class StackedDigestTest {
+  private static final String FIVE = "/product/app /product/priv-app /product/lib64 /product/lib /product/overlay";
+  private final List<String> log = new ArrayList<>();
+
+  private void plan() {
+    log.add("[   0.2] vinit: rom plan lines=60");
+  }
+
+  private void init(String dir, String ret) {
+    log.add("[   1.1] init: [libfs_mgr] __mount(source=overlay" + (dir.endsWith("/") ? "" : "-overlay") + ",target=" + dir + ",type=overlay,lowerdir=/mnt/vendor/my_region/x:/mnt/vendor/my_product/x:/product/x,userxattr)=" + ret);
+  }
+
+  private String line() {
+    String r = null;
+    for (String l : LogDigest.digest(log, "", null).split("\n")) if (l.startsWith("厂商叠加：")) r = l;
+    return r;
+  }
+
+  @Test
+  public void whatInitDid() {
+    plan();
+    for (String d : FIVE.split(" ")) init(d, "0");
+    init("/product/etc/permissions/", "0");
+    assertEquals("厂商叠加：它自己的 init 叠上 6 处 " + FIVE.replace(" ", "、") + "、/product/etc/permissions", line());
+  }
+
+  @Test
+  public void whatIsMissingIsSaid() {
+    plan();
+    log.add("[   0.3] vinit: rom ok overlay /product/app 3 层，没有 /my_preload/app");
+    log.add("[   0.3] vinit: rom ok overlay /product/lib 没有这个目录，不用挂");
+    log.add("[   0.3] vinit: rom warn overlay /product/x 叠不上（Invalid argument）");
+    assertEquals("厂商叠加：没看到它自己的 init 叠；vinit 叠上 /product/app；出错 /product/x（vinit）；没看到叠 /product/priv-app、/product/lib64、/product/lib、/product/overlay，init 起来了还这样的话，那里的厂商应用、库或资源会缺", line());
+    init("/product/lib64", "-1: Invalid argument");
+    init("/product/lib", "0");
+    assertTrue(line(), line().contains("init 叠上 1 处 /product/lib；") && line().contains("、/product/lib64（-1: Invalid argument）") && line().contains("；没看到叠 /product/priv-app、/product/lib64、/product/overlay，"));
+    // 中途重启过：说的是最后一次
+    plan();
+    for (String d : FIVE.split(" ")) init(d, "0");
+    assertFalse(line(), line().contains("没看到叠") || line().contains("vinit"));
+    plan();
+    assertTrue(line(), line().startsWith("厂商叠加：没看到它自己的 init 叠；没看到叠 /product/app、"));
+  }
+
+  @Test
+  public void otherSystemsSayNothing() {
+    init("/product/app", "0");
+    assertEquals(null, line());
+    plan();
+    for (int i = 0; i < 5000; i++) init("/product/" + i, "0");
+    assertTrue(line(), line().contains("叠上 40 处") && line().length() < 640);
+  }
+}

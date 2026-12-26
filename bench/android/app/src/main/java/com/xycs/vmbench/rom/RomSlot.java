@@ -38,6 +38,8 @@ public final class RomSlot {
 
   /** 不能导入的原因；null = 可以 */
   public final String why;
+  /** 不能导入时，包里挂载表的原文。只在刚查完时有，不写进 ROM 文件 */
+  String table = "";
   /** 按挂盘的顺序：system、system_ext、product，然后 my_* */
   final List<Part> parts = new ArrayList<>();
   /** 包里没有、开机时放空目录的 */
@@ -54,7 +56,10 @@ public final class RomSlot {
   static RomSlot of(RomFacts f, RomReport r) throws IOException {
     String why = refuse(f, r);
     RomSlot s = new RomSlot(why);
-    if (why != null) return s;
+    if (why != null) {
+      s.table = f.tableText.toString();
+      return s;
+    }
     Map<String, Part> my = new TreeMap<>();
     for (RomPackage.Part p : f.pkg.parts.values())
       if (RomKnow.isSystemPart(p.name)) my.put(p.name, new Part(p.name, p.size, RomExtract.hex(p.sha)));
@@ -83,8 +88,20 @@ public final class RomSlot {
     // 比 my_company 还后读的只有它；有的话我们写的属性可能被它盖掉，开机日志里要说
     if (f.tree.find("/my_product/special/build.prop") != null) s.put("special", "1");
     if (!f.overlays.isEmpty()) s.put("product-overlay", String.join(",", f.overlays));
+    RomMounts m = f.layers();
+    for (String l : m.at) s.put("mount", l);
+    for (String l : m.over) s.put("overlay", l);
+    for (String l : f.initOverlays) s.put("init-overlay", l);
+    if (f.props.containsKey("ro.oplus.pipeline.region")) s.put("region", f.props.get("ro.oplus.pipeline.region"));
+    for (String l : m.left) s.put("unmounted", l);
+    for (String l : f.stop32) s.put("stop32", l);
     s.ids("group", f.tree.text("/vendor/etc/group"), 3);
     s.ids("passwd", f.tree.text("/vendor/etc/passwd"), 4);
+    String p = s.plan(true);
+    if (p.split("\n").length > 256 || p.length() > 64 << 10) {  // rom.h 的 ROM_LINES、ROM_BYTES
+      s = new RomSlot("要挂的东西太多：挂载清单 " + p.split("\n").length + " 行、" + p.length() / 1024 + " KB，最多 256 行、64 KB");
+      s.table = f.tableText.toString();
+    }
     return s;
   }
 
@@ -106,8 +123,8 @@ public final class RomSlot {
     for (String x : new String[] {"system_ext", "product"}) if (!f.pkg.parts.containsKey(x)) return "包里没有 " + x + " 分区";
     if (!f.lack.isEmpty() || !f.away.isEmpty()) return "包里缺分区：" + RomFacts.some(f.lack.isEmpty() ? f.away : f.lack, 6);
     if (!f.tableRead() || f.fstabs.isEmpty()) return "没有读到挂载表，不知道要怎么挂";
-    String odd = f.oddMount();
-    if (odd != null) return "它的挂载方式和见过的不一样，还不会挂：" + RomReport.plain(odd);
+    String odd = f.layers().why;
+    if (odd != null) return "挂载表里有一处现在做不到（" + odd + "）";
     if (n + OUR_DISKS > RomKnow.DISKS) return "分区太多：要 " + (n + OUR_DISKS) + " 块盘，现在最多 " + RomKnow.DISKS + " 块";
     for (RomReport.Item i : r.items) if (i.state == RomReport.State.FIX && !HANDLED.contains(i.id)) return "「" + i.title + "」要处理，App 还不会";
     return null;
@@ -172,6 +189,14 @@ public final class RomSlot {
     return l == null ? "" : l.get(0);
   }
 
+  private List<String> all(String k) {
+    return facts.getOrDefault(k, Collections.emptyList());
+  }
+
+  private List<String> overlays(List<String> left) {
+    return RomMounts.todo(all("overlay"), all("init-overlay"), fact("region"), left);
+  }
+
   // ---- 给别处用的 ----
 
   /** 分区的名字，按挂盘的顺序。第一个是 system */
@@ -205,10 +230,14 @@ public final class RomSlot {
 
   /** 开机日志里写的一行，看日志时知道是什么包 */
   public String note() {
+    List<String> left = new ArrayList<>(all("unmounted")), todo = overlays(left);
     return "厂商包 " + title() + "，API " + sdk() + "，" + parts.size() + " 个分区" + (blank.isEmpty() ? "" : "，按空的算 " + String.join("、", blank))
         + "，检查结果 " + fact("result").toLowerCase(Locale.ROOT) + "（" + fact("fix") + "），包里的 VNDK " + fact("vndk")
         + (facts.containsKey("special") ? "，有 my_product/special（我们写的属性可能被它盖掉）" : "")
-        + (facts.containsKey("product-overlay") ? "，没有叠加 " + fact("product-overlay") : "");
+        + (facts.containsKey("product-overlay") ? "，有 " + fact("product-overlay") + "（由它自己的 init 叠）" : "")
+        + (facts.containsKey("init-overlay") ? "，它自己的 init 会叠 " + facts.get("init-overlay").size() + " 处" : "")
+        + (todo.isEmpty() ? "" : "，照挂载表由 vinit 叠 " + todo.size() + " 处") + (left.isEmpty() ? "" : "，挂载表里没有照做的 " + RomFacts.some(left, 6))
+        + (facts.containsKey("stop32") ? "，停掉 32 位的 " + RomFacts.some(facts.get("stop32"), 6) : "");
   }
 
   /**
@@ -218,6 +247,8 @@ public final class RomSlot {
    * 官方 OTA 包里又没有它。命令行里的 vm.prop.* 由 vinit 接在最后，比这里的还大。
    *
    * <p>lean = 开发者选项「厂商系统减负」：{@link #LEAN_PROPS}、停掉 {@link #APPS_OFF}、{@link #LEAN_BLANK}。关掉就是原样。
+   *
+   * <p>挂载表里的叠加只写它自己的 init 不会做的（{@link RomMounts#todo}），排在 my_* 挂好以后、改别的东西以前，先后照表里的。
    */
   public String plan(boolean lean) {
     return plan(lean, false);
@@ -237,6 +268,8 @@ public final class RomSlot {
     }
     Collections.sort(my);
     for (String n : my) b.append("bind /mnt/vendor/").append(n).append(" /").append(n).append('\n');
+    for (String l : overlays(new ArrayList<>())) b.append("overlay ").append(l).append('\n');
+    for (String l : all("stop32")) if (RomMounts.script(l)) b.append("disable ").append(l).append('\n');
     if (facts.containsKey("need-vndk"))
       b.append("apex ").append(VNDK_DISK).append(" /system/apex/com.android.vndk.current.apex ").append(fact("apexdir").equals("/system/apex") ? "/system/apex" : "/system_ext/apex")
           .append(" com.android.vndk.v").append(RomKnow.VNDK).append(".apex\n");

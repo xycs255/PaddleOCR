@@ -349,10 +349,22 @@ class RomCheckShotTest {
     page().let { assertTrue(it, it.contains("导入到系统库") && !it.contains("导入好了")) }
   }
 
-  /** 不能导入的只说一句为什么，没有按钮；没导入成的说原因，能再试 */
+  /** 不能导入的说为什么，能把原因复制出来；没导入成的说原因，能再试 */
   @Test fun importRefusedAndFailed() {
     show(RomSamples.refused(RomSamples.report(RomReport.Result.YELLOW), "现在只能导入一加、OPPO、realme 的包，别家的还没有做"))
-    page().let { assertTrue(it, it.contains("不能导入：现在只能导入一加") && !it.contains("导入到系统库")) }
+    page().let { assertTrue(it, it.contains("现在不能导入这个包") && it.contains("现在只能导入一加") && it.contains("复制原因，发给开发者") && !it.contains("导入到系统库")) }
+    shot("16-refused", 1100)
+    var copied = ""
+    val old = AppState.host
+    AppState.host = object : Host by old {
+      override fun copy(text: String) { copied = text }
+    }
+    try {
+      tap("复制原因，发给开发者")
+    } finally {
+      AppState.host = old
+    }
+    assertTrue(copied, copied.startsWith("==厂商包不能导入==\n原因：现在只能导入一加") && copied.contains("\n— 挂载表\n") && copied.contains("\nApp 版本 ") && !copied.contains("OnePlus12Oxygen"))
     val ota = RomSamples.oplusOta()
     s.files = Files(File(dir.root, "c.zip").apply { writeBytes(RomSamples.ota()) })
     show(RomSamples.oplusReport(ota))

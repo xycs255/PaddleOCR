@@ -78,6 +78,19 @@ ln -s /dev/r/want.apex "$I/vndksrc/system/apex/evil.apex"         # 外面真有
 mkdir -p "$I/extevil/etc/vintf"; ln -s /dev/r/canary "$I/extevil/apex"; ln -s /dev/r/secret.xml "$I/extevil/etc/vintf/manifest.xml"
 cp -a "$I/vendor" "$I/vendorevil"; rm "$I/vendorevil/etc/"{group,passwd}; ln -s /dev/r/secret "$I/vendorevil/etc/group"; mkfifo "$I/vendorevil/etc/passwd"
 put "$I/compevil/keep" 'K\n'; ln -s /dev/r/secret "$I/compevil/build.prop"
+# 叠加：product 和两个 my_* 里各有一份，看哪层在上面。Same 三处都有
+O="$I/prodov"
+put "$O/app/P/p" 'P\n'; put "$O/app/Same/v" 'product\n'; put "$O/priv-app/p" 'P\n'; put "$O/lib64/p" 'P\n'; put "$O/framework/p" 'P\n'
+put "$O/etc/permissions/a.xml" 'product\n'; put "$O/etc/permissions/p.xml" 'P\n'; put "$O/media/p" 'P\n'; put "$O/media/audio/ui/u" 'product\n'; put "$O/media/audio/ui/p" 'P\n'
+put "$O/etc/init/a.rc" '# service one /bin/no\non boot\n    start one\n  service one /bin/one \\\n   -a\n    class main\n    critical\nservice oneone /bin/x\nservice\ttwo /bin/two'
+ln -s /dev/r/canary "$O/evil"; ln -s /dev/r/secret "$O/etc/init/evil.rc"
+ln -s /vendor/etc "$O/vlink"; ln -s / "$O/rlink"; ln -s /my_company "$O/clink"; ln -s app "$O/applink"; ln -s /vendor/etc/init.rc "$O/etc/init/vlink.rc"
+put "$I/vendor/etc/init.rc" 'service v /bin/v\n'
+put "$I/ovreg/app/R/r" 'R\n'; put "$I/ovreg/app/Same/v" 'region\n'; put "$I/ovreg/media/r" 'R\n'; put "$I/ovreg/media/audio/ui/u" 'region\n'; put "$I/ovreg/perm/a.xml" 'region\n'; put "$I/ovreg/se/r" 'R\n'
+put "$I/ovprod/app/M/m" 'M\n'; put "$I/ovprod/app/Same/v" 'my\n'; put "$I/ovprod/only/m" 'M\n'; put "$I/ovprod/file" 'x'; ln -s /dev/r/canary "$I/ovprod/evil"; ln -s /vendor/etc "$I/ovprod/vlink"
+LONG=""; for i in $(seq 30); do d="long/$i$(printf 'x%.0s' $(seq 150))"; mkdir -p "$I/ovprod/$d"; LONG+="/my_product/$d:"; done
+put "$I/ovprod/product_overlay/etc/permissions/a.xml" 'my\n'; put "$I/ovprod/product_overlay/media/audio/ui/u" 'my\n'
+img prodov erofs; img ovreg erofs; img ovprod erofs
 img sys ext4; img vendor ext4; img vndksrc ext4; img my_stock ext4; img company ext4
 for i in product ext ext34 ext0 my_product company0 extevil vendorevil compevil; do img $i erofs; done
 head -c 65536 "$T/my_stock.img" > "$T/cut.img"; attach cut            # 认得出是 ext4，挂不上
@@ -321,6 +334,91 @@ rom ok file /mnt/vendor/my_company/etc/sysconfig/com.vm.boot.xml
 rom bg cpus=0-3
 rom ok prop /mnt/vendor/my_company/build.prop 2 条
 rom done ok=4 warn=0 fail=0
+L
+
+echo "== 叠加"
+# 依次是：三层加一个不在的；只有它自己；只剩别处的一层；要叠的地方不在；来源都不在；整个 system_ext；外面套里面；
+# 同一处再叠一次（后来的在上）；第三次叠内核不让；链接指着外面的来源、目标；来源是文件；同一个目录写了两次；
+# 链接指着新根里面、但白名单不许碰的（/vendor/etc、/、/my_company），指着自己旁边的也不做；选项超过一页
+cat > "$T/plan" <<P
+vmrom 1
+disk my_product /mnt/vendor/my_product
+disk my_stock /mnt/vendor/my_stock
+empty /mnt/vendor/my_preload
+bind /mnt/vendor/my_product /my_product
+bind /mnt/vendor/my_stock /my_stock
+bind /mnt/vendor/my_preload /my_preload
+overlay /product/app /my_stock/app:/my_preload/app:/my_product/app:/product/app
+overlay /product/priv-app /my_stock/priv-app:/my_preload/priv-app:/product/priv-app
+overlay /product/lib64 /my_stock/none:/my_product/only
+overlay /product/nowhere /my_product/app:/product/nowhere
+overlay /product/framework /my_stock/none:/my_none/none
+overlay /system_ext /my_stock/se:/system_ext
+overlay /product/media /my_stock/media:/product/media
+overlay /product/media/audio/ui /mnt/vendor/my_product/product_overlay/media/audio/ui:/product/media/audio/ui
+overlay /product/etc/permissions /my_product/product_overlay/etc/permissions:/product/etc/permissions
+overlay /product/etc/permissions /my_stock/perm:/product/etc/permissions
+overlay /product/etc/permissions /my_product/product_overlay/etc/permissions:/product/etc/permissions
+overlay /product/priv-app /my_product/evil:/product/priv-app
+overlay /product/evil /my_product/app:/my_stock/app
+overlay /product/priv-app /my_product/file:/product/priv-app
+overlay /my_product/only /my_stock/app:/mnt/vendor/my_stock/app:/my_product/only
+overlay /product/vlink /my_product/app:/my_stock/app
+overlay /product/vlink/permissions /my_product/app:/my_stock/app
+overlay /product/rlink /my_product/app:/my_stock/app
+overlay /product/clink /my_product/app:/my_stock/app
+overlay /product/applink /my_product/app:/my_stock/app
+overlay /product/priv-app /my_product/vlink:/product/priv-app
+overlay /product/priv-app ${LONG}/product/priv-app
+$APEX
+disable /product/etc/init/a.rc one
+disable /product/etc/init/a.rc two
+disable /product/etc/init/a.rc on
+disable /product/etc/init/none.rc x
+disable /product/etc/init/evil.rc x
+disable /product/etc/init/vlink.rc v
+end
+P
+expect overlay 0 "system=sys vendor=vendor system_ext=ext product=prodov my_product=ovprod my_stock=ovreg vndksrc=vndksrc"
+rom_log overlay <<'L'
+rom plan lines=35
+rom ok disk /mnt/vendor/my_product erofs
+rom ok disk /mnt/vendor/my_stock erofs
+rom ok empty /mnt/vendor/my_preload
+rom ok bind /my_product
+rom ok bind /my_stock
+rom ok bind /my_preload
+rom ok overlay /product/app 3 层，没有 /my_preload/app
+rom ok overlay /product/priv-app 只有它自己，不用挂
+rom ok overlay /product/lib64 1 层，没有 /my_stock/none
+rom ok overlay /product/nowhere 没有这个目录，不用挂
+rom ok overlay /product/framework 来源都没有，不用挂
+rom ok overlay /system_ext 2 层
+rom ok overlay /product/media 2 层
+rom ok overlay /product/media/audio/ui 2 层
+rom ok overlay /product/etc/permissions 2 层
+rom ok overlay /product/etc/permissions 2 层
+rom warn overlay /product/etc/permissions 叠不上（Invalid argument）
+rom warn overlay /product/priv-app 打不开来源（Too many levels of symbolic links）
+rom warn overlay /product/evil 打不开（Too many levels of symbolic links）
+rom warn overlay /product/priv-app 打不开来源（Not a directory）
+rom ok overlay /my_product/only 2 层
+rom warn overlay /product/vlink 打不开（Too many levels of symbolic links）
+rom warn overlay /product/vlink/permissions 打不开（Too many levels of symbolic links）
+rom warn overlay /product/rlink 打不开（Too many levels of symbolic links）
+rom warn overlay /product/clink 打不开（Too many levels of symbolic links）
+rom warn overlay /product/applink 打不开（Too many levels of symbolic links）
+rom warn overlay /product/priv-app 打不开来源（Too many levels of symbolic links）
+rom warn overlay /product/priv-app 来源加起来太长
+rom ok apex /system_ext/apex/com.android.vndk.v34.apex ext4
+rom ok disable /product/etc/init/a.rc one
+rom ok disable /product/etc/init/a.rc two
+rom warn disable /product/etc/init/a.rc on 脚本里没有这个服务
+rom ok disable /product/etc/init/none.rc x 没有，不用停
+rom warn disable /product/etc/init/evil.rc x 打不开、是空的或太大
+rom warn disable /product/etc/init/vlink.rc v 打不开、是空的或太大
+rom bg cpus=0-3
+rom done ok=21 warn=14 fail=0
 L
 
 echo "== 十六块盘"
