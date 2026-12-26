@@ -246,9 +246,9 @@ public final class RomSlot {
    * <p>属性写进 my_company/build.prop：OPLUS 的 init 在 system、vendor、product 之后还要读一串 my_*，my_company 差不多最后，
    * 官方 OTA 包里又没有它。命令行里的 vm.prop.* 由 vinit 接在最后，比这里的还大。
    *
-   * <p>lean = 开发者选项「厂商系统减负」：{@link #LEAN_PROPS}、停掉 {@link #APPS_OFF}、{@link #LEAN_BLANK}。关掉就是原样。
-   *
    * <p>挂载表里的叠加只写它自己的 init 不会做的（{@link RomMounts#todo}），排在 my_* 挂好以后、改别的东西以前，先后照表里的。
+   *
+   * <p>lean = 开发者选项「厂商系统减负」：{@link #LEAN_PROPS}、停掉 {@link #APPS_OFF}、{@link #LEAN_BLANK}。关掉就是原样。
    */
   public String plan(boolean lean) {
     return plan(lean, false);

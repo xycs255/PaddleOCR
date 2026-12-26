@@ -374,6 +374,11 @@ static int sel_again(char *arg) {
     if (!low) return -1;
     *low++ = 0;
     if (snprintf(opt, sizeof opt, "redirect_dir=nofollow,userxattr,lowerdir=%s", low) >= (int)sizeof opt) { errno = E2BIG; return -1; }
+    // 从 vinit 到这里，厂商的 init 又在它上面或里面挂了东西：卸了会连那些一起带走，不动
+    int at = 0, in = 0;
+    if (access(SEL_MOUNTS, R_OK) == 0) sel_mounts();
+    for (int i = 0; i < sel_n; i++) at += !strcmp(sel_m[i].at, arg), in += sel_under(sel_m[i].at, arg);
+    if (at > 1 || in) { errno = EBUSY; return -1; }
     return umount2(arg, MNT_DETACH) < 0 || mount("overlay-overlay", arg, "overlay", MS_RDONLY, opt) < 0 ? -1 : 0;
 }
 

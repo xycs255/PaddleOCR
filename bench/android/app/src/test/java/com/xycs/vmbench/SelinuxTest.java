@@ -251,9 +251,9 @@ public class SelinuxTest {
 
   // ---- 卡住 ----
 
-  /** 开着不停、见到 reboot 才退出的内核；目录里有 go 时往前走一步 */
+  /** 开着不停、见到 reboot 才退出的内核；目录里有 go 时往前走一步。到点时一行可能只读了一半，要留着接上（k），不然 reboot 会丢 */
   private static final String WAITS = "while :; do [ -f \"$0.go\" ] && { rm \"$0.go\"; echo \"init: ... started service 'servicemanager' has pid 5\"; }; "
-      + "IFS= read -r -t 0.05 l; r=$?; [ $r -gt 128 ] && continue; [ $r = 0 ] || exit 1; case \"$l\" in *'su 0 reboot'*) exit 99;; esac; done";
+      + "IFS= read -r -t 0.05 l; r=$?; k=$k$l; [ $r -gt 128 ] && continue; l=$k; k=; [ $r = 0 ] || exit 1; case \"$l\" in *'su 0 reboot'*) exit 99;; esac; done";
 
   private void strictKernel(String wait) throws Exception {
     kernelIs("case \"$*\" in *vm.selinux=strict*) " + ON + wait + ";; esac; " + DESK + "exit 0");

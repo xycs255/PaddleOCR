@@ -189,6 +189,16 @@ int main(int argc, char **argv) {
         CHECK(open(NEWROOT "/product/app/new", O_WRONLY | O_CREAT, 0644) < 0 && errno == EROFS, "%s", strerror(errno));
         CHECK(!strcmp(xa(NEWROOT "/product/app/vm.apk"), "u:object_r:system_file:s0"), "%s", xa(NEWROOT "/product/app/vm.apk"));
         CHECK(slurp(NEWROOT "/product/etc/a.xml", a, 3) == 1 && *a == 'y', "里面盖着的还在");
+        // init 后来又在同一个地方挂了一层：不能卸
+        mount("tmpfs", NEWROOT "/product/app", "tmpfs", 0, NULL);
+        write_file(NEWROOT "/product/app/mine", "z", 1);
+        if (!(pid = fork())) {
+            char arg[] = "/product/app /mnt/vendor/my_company/app:/product/app";
+            if (mount("proc", NEWROOT "/proc", "proc", 0, NULL) < 0 || chroot(NEWROOT) < 0 || chdir("/") < 0) _exit(9);
+            _exit(sel_again(arg) < 0 && errno == EBUSY ? 0 : 1);
+        }
+        waitpid(pid, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && exists("/product/app/mine"), "状态 %#x", st);
     }
     if (post) CHECK(!strcmp(xa(NEWROOT "/oem/etc/a.xml"), "u:object_r:system_file:s0"), "%s", xa(NEWROOT "/oem/etc/a.xml"));
     const char *n1 = NEWROOT "/system/etc/security/new.apex";
