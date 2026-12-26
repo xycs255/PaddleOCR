@@ -49,6 +49,13 @@ final class RomKnow {
   static final List<String> NOT_IN_OTA = Collections.singletonList("cust");
 
   /**
+   * OPLUS 的官方 OTA 包不带、可以用空的代替的：手机升级时沿用原来的那份。
+   * 三份公开的线刷包（CPH2609、PJE110、PKR110）里，这两个镜像逐字节相同，自己写着 type=empty，只有空目录。
+   * 也有装着东西的：CPH2609 另有三个给特别版手机的 my_company；KB2003 的 my_preload 里是给一些地区预装的应用。
+   */
+  static final Set<String> BLANK_OK = set("my_company my_preload");
+
+  /**
    * 开机后要挂上去的系统这一边的分区：谷歌的三个；小米 mi_ext；OPLUS my_*；三星 prism、optics；传音 tr_*。
    * 三星、vivo、荣耀、魅族现在的包有哪些分区，没有可靠的资料。不在名单里又装着文件的，不能当成「用不到」，见 RomFacts.unknown。
    */

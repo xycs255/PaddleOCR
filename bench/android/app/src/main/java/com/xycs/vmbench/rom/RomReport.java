@@ -195,6 +195,15 @@ public final class RomReport {
   private static final int EVIDENCE = 8, MAX = 6000;
 
   /** 复制到聊天里的短文字：没有文件名，没有个人信息，只有包里的名字和属性值 */
+  private static void evidence(StringBuilder b, List<String> l) {
+    int n = Math.min(EVIDENCE, l.size());
+    for (int k = 0; k < n; k++) b.append("  · ").append(cut(l.get(k))).append('\n');
+    if (n < l.size()) b.append("  · 等 ").append(l.size()).append(" 个\n");
+  }
+
+  /** 有别处没读到，这一条就不敢下结论。很多条会一起变成这样，复制的文字里合成一段 */
+  static final String BLIND = "没有全查到：有的地方没读到，要找的可能就在里面";
+
   public String toText() {
     StringBuilder b = new StringBuilder("==ROM 检查==\n");
     b.append("结果：").append(result.label).append("。").append(headline).append('\n');
@@ -207,13 +216,21 @@ public final class RomReport {
     for (State s : new State[] {State.CANNOT, State.FIX, State.UNSURE, State.ADAPT, State.INFO}) {
       if (count(s) == 0) continue;
       b.append("— ").append(s.label).append(" ").append(count(s)).append(" 项\n");
+      java.util.Map<List<String>, StringBuilder> blind = new java.util.LinkedHashMap<>();  // 依据一样的才合
       for (Item i : items) {
         if (i.state != s) continue;
-        b.append("[").append(i.id).append("] ").append(i.title).append("：").append(i.text).append('\n');
-        int n = Math.min(EVIDENCE, i.evidence.size());
-        for (int k = 0; k < n; k++) b.append("  · ").append(cut(i.evidence.get(k))).append('\n');
-        if (n < i.evidence.size()) b.append("  · 等 ").append(i.evidence.size()).append(" 个\n");
+        String head = "[" + i.id + "] " + i.title;
+        if (i.unread && i.text.equals(BLIND)) {
+          StringBuilder l = blind.get(i.evidence);
+          if (l == null) blind.put(i.evidence, new StringBuilder(head));
+          else l.append("、").append(head);
+          continue;
+        }
+        b.append(head).append("：").append(i.text).append('\n');
+        evidence(b, i.evidence);
       }
+      for (java.util.Map.Entry<List<String>, StringBuilder> e : blind.entrySet())
+        evidence(b.append(e.getValue()).append("：").append(BLIND).append('\n'), e.getKey());
     }
     if (count(State.HAVE) > 0) {
       b.append("— ").append(State.HAVE.label).append(" ").append(count(State.HAVE)).append(" 项：");

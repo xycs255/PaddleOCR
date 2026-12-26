@@ -89,6 +89,7 @@ final class RomRules {
   static final Rule[] TABLE = {
       new Rule("pkg.android", Group.PACKAGE, "安卓版本", true, "props", RomRules::android),
       new Rule("pkg.parts", Group.PACKAGE, "分区", true, "", RomRules::parts),
+      new Rule("pkg.blank", Group.PACKAGE, "用空的代替的分区", false, "", RomRules::blank),
       new Rule("pkg.away", Group.PACKAGE, "包里不带的分区", false, "", RomRules::away),
       new Rule("pkg.block", Group.PACKAGE, "块大小", true, "", RomRules::block),
       new Rule("pkg.abi", Group.PACKAGE, "处理器", true, "props libs", RomRules::abi),
@@ -143,7 +144,7 @@ final class RomRules {
       if (s != null && (s.absent || s.state == State.HAVE && !s.found)) for (String k : r.from) {
         List<String> m = f.missed(k);
         if (m.isEmpty()) continue;
-        s = say(State.UNSURE, "没有全查到：有的地方没读到，要找的可能就在里面").with(m).unread();
+        s = say(State.UNSURE, RomReport.BLIND).with(m).unread();
         break;
       }
       if (s != null) l.add(new Item(r.id, r.group, r.title, s.state, s.text, s.evidence, s.unread));
@@ -224,11 +225,19 @@ final class RomRules {
       else if (RomKnow.isSystemPart(p.name)) ok.add(p.name + "（" + (p.kind.isEmpty() ? "空" : p.kind) + "，" + RomReport.size(p.size) + "）");
     }
     if (!bad.isEmpty()) return say(State.UNSURE, "有的分区读不了，里面的东西没查到").with(bad).unread();
+    if (!f.lack.isEmpty() && f.pkg.partial) return say(State.UNSURE, "这个包只带要更新的分区。下面这几个手机会沿用原来的，包里没有，查不全").with(f.lack).unread();
     if (!f.lack.isEmpty()) return say(State.UNSURE, "这个 system 还要和别的分区一起用，那几个没有给，查不全。请选完整的包").with(f.lack).unread();
-    for (Map.Entry<String, String> e : f.spare.entrySet()) ok.add(e.getKey() + "（" + e.getValue() + "）");
     if (!f.unknown.isEmpty()) return say(State.UNSURE, "有不认识的分区，里面没有查。不知道开机要不要用").with(f.unknown).unread();
-    return ok.size() == 1 ? say(State.HAVE, "只有一个 system，和 GSI 一样").with(ok)
-        : say(State.ADAPT, "导入的系统现在只会挂 system，另外几个也要挂上").with(ok);
+    String spare = f.spares.isEmpty() ? "" : "。包里没有 " + RomFacts.some(f.spares, 6) + "，没有也行，不用管";
+    if (ok.size() == 1) return say(State.HAVE, (f.blank.isEmpty() ? "只有一个 system，和 GSI 一样" : "包里系统这一边只有一个 system") + spare).with(ok);
+    return say(State.ADAPT, "导入的系统现在只会挂 system，另外几个也要挂上" + spare).with(ok);
+  }
+
+  private static Say blank(RomFacts f) {
+    if (f.blank.isEmpty()) return null;
+    if (!f.pkg.ota) return say(State.ADAPT, "你选的文件里没有这几个，这里先按空的算。完整的线刷包里可能有").with(f.blank);
+    return say(State.ADAPT, "官方 OTA 包一般不带这几个，这里都按空的算。有的手机上它们只有空目录，"
+        + "有的装着预装的应用，那些应用虚拟机里不会有").with(f.blank);
   }
 
   /** 不算没给全：完整的包里也没有它 */
@@ -271,7 +280,8 @@ final class RomRules {
     int n = RomKnow.OUR_DISKS + f.away.size();
     for (RomPackage.Part p : f.pkg.parts.values()) if (RomKnow.isSystemPart(p.name) && p.size > 0) n++;
     if (!f.lack.isEmpty()) return say(State.UNSURE, "至少 " + n + " 块。有的分区没有给，算不准").with(f.lack).unread();
-    return n <= RomKnow.DISKS ? say(State.HAVE, "一共 " + n + " 块，没超过 " + RomKnow.DISKS + " 块")
+    if (!f.tableRead() || !f.unknown.isEmpty()) return say(State.UNSURE, "至少 " + n + " 块。还有没有别的要挂，没读到").with(f.unknown).unread();
+    return n <= RomKnow.DISKS ? say(State.HAVE, "一共 " + n + " 块，没超过 " + RomKnow.DISKS + " 块" + (f.blank.isEmpty() ? "" : "。按空的算的那几个不占盘"))
         : say(State.ADAPT, "一共要 " + n + " 块，现在最多 " + RomKnow.DISKS + " 块，要放宽");
   }
 

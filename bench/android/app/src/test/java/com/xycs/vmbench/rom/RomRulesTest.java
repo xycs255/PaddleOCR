@@ -461,16 +461,26 @@ public class RomRulesTest {
     assertEquals(Collections.singletonList("my_reserve"), expect(Result.UNKNOWN, "pkg.parts", State.UNSURE).evidence);
     vendor.put("etc/fstab.qcom", t += "my_product /mnt/vendor/my_product erofs ro wait,logical\n");
     Item i = expect(Result.GREEN, "pkg.parts", State.ADAPT);
-    assertTrue(i.evidence.toString(), i.evidence.toString().contains("my_reserve（空目录"));
+    assertTrue(i.text, i.text.contains("my_reserve，没有也行"));
     assertEquals(State.HAVE, item("pkg.disks").state);
     for (String more : new String[] {"my_reserve_a /x erofs ro wait\n", "/mnt/vendor/my_reserve /my_reserve none ro,bind wait\n", "/dev/block/x /my_reserve ext4 ro wait\n"}) {
       vendor.put("etc/fstab.qcom", t + more);
       expect(Result.UNKNOWN, "pkg.parts", State.UNSURE);
     }
+    // 真的 OxygenOS 16（KB2003）：my_reserve 从 /data 里的文件挂，每行都是 nofail
+    String loop = "loop@/data/reserve/reserve.img /mnt/vendor/my_reserve ext4 ro nofail,latemount\n", bind = "/mnt/vendor/my_reserve /my_reserve none ro,bind nofail,latemount\n";
+    vendor.put("etc/fstab.qcom", t + loop + bind);
+    assertTrue(expect(Result.GREEN, "pkg.parts", State.ADAPT).text.contains("my_reserve，没有也行"));
+    assertNull(item("pkg.sources"));
+    for (Item x : items) assertTrue(x.id + x.text + x.evidence, x.state != State.UNSURE);
+    vendor.put("etc/fstab.qcom", t + loop + bind.replace("nofail", "wait"));  // 有一行非要不可
+    expect(Result.UNKNOWN, "pkg.parts", State.UNSURE);
+    vendor.put("etc/fstab.qcom", t + bind);  // 只有绑定，不知道是谁挂的
+    expect(Result.UNKNOWN, "pkg.parts", State.UNSURE);
     // 真的 ColorOS 17：备用挂载表里有个 my_odm，写着 nofail
     vendor.put("etc/fstab.qcom", t);
     vendor.put("etc/fstab.at.qcom", "my_odm /odm ext4 ro wait,logical,nofail\n");
-    assertTrue(expect(Result.GREEN, "pkg.parts", State.ADAPT).evidence.toString().contains("my_odm（"));
+    assertTrue(expect(Result.GREEN, "pkg.parts", State.ADAPT).text.contains("没有 my_odm、my_reserve，没有也行"));
     vendor.put("etc/fstab.qcom", t + "my_odm /odm ext4 ro wait,logical\n");  // 另一张表非要不可
     assertEquals(Collections.singletonList("my_odm"), expect(Result.UNKNOWN, "pkg.parts", State.UNSURE).evidence);
   }
@@ -553,6 +563,164 @@ public class RomRulesTest {
     vendor.put("etc/fstab.qcom", b + "overlay /system/framework overlay lowerdir=/system_ext/pangu:/system/framework check\n");
     expect(Result.GREEN, "hal.known", State.UNSURE);
     assertEquals(State.UNSURE, item("init.critical").state);
+  }
+
+  /** 真的一加 13 国际版 OxygenOS 16：官方包不带 my_company、my_preload。v154 因为它们整个包没有结论，十几条都写「没有全查到」 */
+  @Test
+  public void stubPartitionsLeftOutOfTheOtaCountAsEmpty() throws Exception {
+    parts.put("my_product", new MemFs());
+    StringBuilder t = new StringBuilder("system /system erofs ro wait,logical\n");
+    for (String n : "my_product my_company my_preload".split(" ")) {
+      sys.mkdir(n);
+      t.append(n).append(" /mnt/vendor/").append(n).append(" erofs ro wait,logical\n");
+      t.append("/mnt/vendor/").append(n).append(" /").append(n).append(" none ro,bind wait,nofail\n");
+    }
+    vendor.put("etc/fstab.qcom", t.toString());
+    Item i = expect(Result.GREEN, "pkg.blank", State.ADAPT);
+    assertEquals(Arrays.asList("my_company", "my_preload"), i.evidence);
+    assertNull(item("pkg.sources"));
+    for (Item x : items) assertTrue(x.id + x.text + x.evidence, x.state != State.UNSURE);
+    // 根目录里连空目录都没有，也一样
+    sys.rm("my_company");
+    expect(Result.GREEN, "pkg.blank", State.ADAPT);
+    assertNull(item("pkg.sources"));
+    // 别的 my_* 少了还是少了，每处只说一次
+    vendor.put("etc/fstab.qcom", t + "my_region /mnt/vendor/my_region erofs ro wait\n/mnt/vendor/my_region /my_region none ro,bind wait\n");
+    assertEquals(Collections.singletonList("my_region"), expect(Result.UNKNOWN, "pkg.parts", State.UNSURE).evidence);
+    assertTrue(item("pkg.parts").text.contains("请选完整的包"));
+    assertEquals(Collections.singletonList("/mnt/vendor/my_region → /my_region"), item("init.critical").evidence);
+    // 包自己带了，就看包里的
+    parts.put("my_company", new MemFs());
+    parts.put("my_preload", new MemFs());
+    vendor.put("etc/fstab.qcom", t.toString());
+    assertEquals(Result.GREEN, check());
+    assertNull(item("pkg.blank"));
+  }
+
+  private Result noRegion(String table, String... more) throws Exception {
+    vendor.put("etc/fstab.qcom", "system /system erofs ro wait,logical\nmy_product /mnt/vendor/my_product erofs ro wait\n" + table);
+    for (String m : more) vendor.put("etc/fstab.at.qcom", m);
+    return check();
+  }
+
+  /** 写着 nofail 只是说没有也能开机，不是说里面没有东西：手机上可能有，包里没给 */
+  @Test
+  public void nofailAloneDoesNotMeanEmpty() throws Exception {
+    sys.mkdir("my_product").mkdir("my_region");
+    parts.put("my_product", new MemFs());
+    String real = "my_region /mnt/vendor/my_region erofs ro wait,logical,nofail\n", bind = "/mnt/vendor/my_region /my_region none ro,bind wait,nofail\n";
+    assertEquals(Result.UNKNOWN, noRegion(real + bind));
+    assertEquals(Collections.singletonList("my_region"), item("pkg.parts").evidence);
+    assertEquals(State.UNSURE, item("init.critical").state);
+    assertEquals(Result.UNKNOWN, noRegion(real, "my_region /odm ext4 ro wait,nofail\n"));  // 有的挂到芯片那边，有的挂到系统这边
+    // 挂到别处的，不知道谁会用；只有挂到芯片那一边的才算没有也行
+    for (String at : "/my_product/region /system/etc/init /my_region/ /mnt/oplus/region".split(" "))
+      assertEquals(at, Result.UNKNOWN, noRegion("my_region " + at + " erofs ro wait,logical,nofail\n"));
+    // 只用到它里面的一个目录，也是在用它
+    assertEquals(Result.UNKNOWN, noRegion("overlay /system/lib64 overlay ro,lowerdir=/my_region/lib64:/system/lib64 check\n"));
+    assertEquals(State.UNSURE, item("libui").state);
+    String file = "loop@/data/r.img /mnt/vendor/my_region ext4 ro nofail\n";
+    assertEquals(Result.GREEN, noRegion(file + bind));
+    assertEquals(Result.UNKNOWN, noRegion(file + "overlay /system/lib64 overlay ro,lowerdir=/mnt/vendor/my_region/lib64/:/system/lib64 check\n"));
+    // 有一张表没读到：里面可能写着非要不可
+    char[] big = new char[5 << 20];
+    Arrays.fill(big, '#');
+    assertEquals(Result.UNKNOWN, noRegion(new String(big), "system /system erofs ro wait\nmy_product /my_product erofs ro wait\n" + file));
+    assertEquals(Collections.singletonList("my_region"), item("pkg.parts").evidence);
+  }
+
+  /** nofail 的没挂上时，那里原来的东西还在 */
+  @Test
+  public void aSkippedMountDoesNotHideWhatIsThere() throws Exception {
+    sys.mkdir("my_product");
+    parts.put("my_product", new MemFs().put("my_region/lib64/libui.so", RomKit.elf(A64, "", "libc.so")));
+    noRegion("loop@/data/r.img /my_product/my_region ext4 ro nofail\noverlay /system/lib64 overlay ro,lowerdir=/my_product/my_region/lib64:/system/lib64 check,nofail\n");
+    assertTrue(item("libui").text, item("libui").state != State.HAVE);
+  }
+
+  /** 挂载表很长、一行里来源很多时，也要很快，到时间能停 */
+  @Test(timeout = 20000)
+  public void longMountTablesAreReadOnce() throws Exception {
+    StringBuilder t = new StringBuilder();
+    for (int i = 0; i < 1900; i++) t.append("my_").append(i).append(" /m/my_").append(i).append(" e r nofail\n");
+    t.append("overlay /odm/x overlay lowerdir=a");
+    for (int i = 0; i < 450000; i++) t.append(":a");
+    vendor.put("etc/fstab.qcom", t.append(" nofail\n").toString());
+    check();
+  }
+
+  /** 看得出还有挂载表没读到：别的条、盘的数量都不能说「没问题」 */
+  @Test
+  public void aMissingMountTableIsNoticed() throws Exception {
+    String sysLine = "system /system erofs ro wait,logical\n";
+    for (int i = 0; i < 3; i++) {
+      vendor.rm("etc/fstab.qcom");
+      if (i == 0) vendor.put("etc/fstab.qcom", sysLine + "odm /odm erofs ro wait,logical\n");  // odm 没有给，里面可能还有一张
+      if (i == 1) vendor.put("etc/x", "");  // vendor 里一张也没有
+      if (i == 2) vendor.put("etc/fstab.qcom", "-> /odm/etc/fstab.qcom");
+      check();
+      for (String id : "init.critical bpf vintf.maker pkg.disks".split(" ")) assertEquals(i + id, State.UNSURE, item(id).state);
+      if (i == 1) vendor.put("etc/fstab.qcom", "");
+    }
+    vendor.rm("etc/fstab.qcom");
+    vendor.put("etc/fstab.qcom", sysLine + "my_odm /odm erofs ro wait,logical,nofail\n");  // 这个不是 odm
+    check();
+    assertEquals(State.HAVE, item("init.critical").state);
+    assertEquals(State.HAVE, item("pkg.disks").state);
+  }
+
+  /** 选的不是 OTA 包：不能说成「官方 OTA 包不带」 */
+  @Test
+  public void blankWordsFitTheFile() throws Exception {
+    sys.mkdir("my_company");
+    assertTrue(expect(Result.GREEN, "pkg.blank", State.ADAPT).text.contains("你选的文件里没有"));
+    RomPackage p = RomPackage.of(parts, RomKit.guard());
+    p.ota = true;
+    facts = new RomFacts(p, RomKit.guard(), (w, x) -> { });
+    facts.gather();
+    items = RomRules.run(facts, RomRules.TABLE);
+    assertTrue(item("pkg.blank").text, item("pkg.blank").text.contains("官方 OTA 包一般不带"));
+  }
+
+  /** 写明只更新一部分、又没有 vendor：手机上那份挂载表没有给，不能说没有别的来源 */
+  @Test
+  public void aPartialPackageWithoutVendorIsNotFullyRead() throws Exception {
+    parts.remove("vendor");
+    RomPackage p = RomPackage.of(parts, RomKit.guard());
+    p.partial = true;
+    facts = new RomFacts(p, RomKit.guard(), (w, x) -> { });
+    facts.gather();
+    items = RomRules.run(facts, RomRules.TABLE);
+    for (String id : "init.critical bpf vintf.maker".split(" ")) assertEquals(id, State.UNSURE, item(id).state);
+  }
+
+  /** 只更新一部分分区的包：少的是手机沿用原来的，不能叫人去找「完整的包」 */
+  @Test
+  public void aPartialPackageSaysWhyPartitionsAreAbsent() throws Exception {
+    vendor.put("etc/fstab.qcom", "system /system erofs ro wait\nmy_region /my_region erofs ro wait\n");
+    RomPackage p = RomPackage.of(parts, RomKit.guard());
+    p.partial = true;
+    facts = new RomFacts(p, RomKit.guard(), (w, x) -> { });
+    facts.gather();
+    items = RomRules.run(facts, RomRules.TABLE);
+    assertTrue(item("pkg.parts").text, item("pkg.parts").text.contains("沿用原来的"));
+  }
+
+  /** 很多条因为同一个原因没有结论：复制的文字里只写一段 */
+  @Test
+  public void manyBlindItemsAreOneParagraph() throws Exception {
+    sys.mkdir("my_region");
+    check();
+    String t = RomCheck.report(facts, items, RomRules.result(items, RomRules.TABLE), 1).toText();
+    assertEquals(t, t.indexOf(RomReport.BLIND), t.lastIndexOf(RomReport.BLIND));
+    assertTrue(t, t.contains("[init.critical]") && t.contains("、[bpf]"));
+    // 依据不一样的分开写，每条自己的原因都在
+    Item x = new Item("a", RomReport.Group.values()[0], "甲", State.UNSURE, RomReport.BLIND, Arrays.asList("一"), true);
+    Item y = new Item("b", RomReport.Group.values()[0], "乙", State.UNSURE, RomReport.BLIND, Arrays.asList("二"), true);
+    Item z = new Item("c", RomReport.Group.values()[0], "丙", State.UNSURE, RomReport.BLIND, Arrays.asList("一"), true);
+    t = RomCheck.report(facts, Arrays.asList(x, y, z), Result.UNKNOWN, 1).toText();
+    assertTrue(t, t.contains("[a] 甲、[c] 丙：" + RomReport.BLIND + "\n  · 一\n[b] 乙：" + RomReport.BLIND + "\n  · 二\n"));
+    assertEquals(t, t.indexOf("· my_region：包里没有"), t.lastIndexOf("· my_region：包里没有"));
   }
 
   /** 小米的 cust 不在 OTA 包里：说清楚，但不能叫人去找「完整的包」，也不挡结论 */

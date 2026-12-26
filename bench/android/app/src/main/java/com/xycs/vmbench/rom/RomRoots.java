@@ -51,6 +51,8 @@ final class RomRoots {
   private boolean full;
   private final RomTree tree;
   private final int base;
+  /** 包里没有、按空的算的分区：里面没有就是没有 */
+  private final Set<String> blank = new LinkedHashSet<>();
 
   /** parts：系统这一边除了 system 的那些分区，已经是真路径 */
   RomRoots(RomTree tree, List<String> parts) throws IOException {
@@ -61,6 +63,10 @@ final class RomRoots {
     for (int i = 1; i < base; i++) {
       for (String n : NESTED) nested(all.get(i).path + "/" + n, n.equals("product_overlay") ? "product" : n);
     }
+  }
+
+  void blank(String part) {
+    blank.add(part);
   }
 
   private void nested(String p, String part) throws IOException {
@@ -173,7 +179,7 @@ final class RomRoots {
   private boolean known(String p) {
     int i = p.indexOf('/', 1);
     String top = i < 0 ? p : p.substring(0, i);
-    if (top.equals("/system") || tree.mounted(top)) return true;
+    if (top.equals("/system") || tree.mounted(top) || blank.contains(top.substring(1))) return true;
     for (int k = 0; k < base; k++) if (all.get(k).part.equals(top.substring(1))) return true;
     return false;
   }

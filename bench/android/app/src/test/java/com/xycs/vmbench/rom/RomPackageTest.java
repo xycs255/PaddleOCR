@@ -90,6 +90,7 @@ public class RomPackageTest {
     p.manifest = RomKit.cat(p.manifest, RomKit.num(12, 9), RomKit.num(16, 1));
     RomPackage k = RomKit.open(p.part("system", sys, "xz").done(), "payload.bin");
     assertEquals("ext4", k.parts.get("system").kind);
+    assertTrue(k.format, k.partial && k.format.contains("没更新的分区不带"));
     // metadata 里带着旧版本号，但镜像是全的
     byte[] z = RomKit.zip(true, "META-INF/com/android/metadata", RomKit.b("pre-build-incremental=123\n"), "system.img", sys);
     assertEquals("ext4", RomKit.open(z, "a.zip").parts.get("system").kind);
@@ -141,6 +142,16 @@ public class RomPackageTest {
     assertTrue(seen.toString(), seen.toString().contains("payload：2 个分区"));
     String big = new String(new char[100000]).replace('\0', 'A');
     RomKit.refuse(Kind.BROKEN, new RomKit.Pay().raw(big, 4096, one).done(), "payload.bin");
+  }
+
+  /** super.img 旁边单独放着的分区也是包里有的：悄悄丢掉会被当成「包里没有，按空的算」 */
+  @Test
+  public void imagesBesideSuperAreKept() throws Exception {
+    byte[] sys = RomKit.res("ext4.img.xz"), my = RomKit.res("erofs-lz4-big.img.xz"), sup = RomKit.superImg("system_a", sys);
+    RomPackage p = RomKit.open(RomKit.zip(true, "super.img", sup, "IMAGES/my_company.img", my, "IMAGES/odd.img", my, "boot.img", new byte[9000]), "a.zip");
+    // 名字不认识的不列：线刷包在 super 旁边常带着 rescue 之类，不是系统要挂的
+    assertEquals("[my_company, system]", p.parts.keySet().toString());
+    assertEquals("erofs", p.parts.get("my_company").kind);
   }
 
   /** 只有一个大镜像时，旁边装着文件的陌生镜像也要列出来；压缩着的看开头 */

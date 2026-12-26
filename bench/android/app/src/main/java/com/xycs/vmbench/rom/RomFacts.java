@@ -32,11 +32,10 @@ final class RomFacts {
   boolean hasVendor;
   /** 系统里留了位置、或者挂载表里要挂，包里却没有的分区 */
   final Set<String> lack = new TreeSet<>();
-  /**
-   * 包里没有、也不算少了的，和原因：只有个空目录、它自己的挂载表里没有的（ColorOS 的 my_reserve）；
-   * 挂载表写着没有也行的（ColorOS 17 备用挂载表里的 my_odm）
-   */
-  final Map<String, String> spare = new java.util.TreeMap<>();
+  /** 包里没有、没有也行的，见 {@link #absent} */
+  final Set<String> spares = new TreeSet<>();
+  /** 包里没有、按空的算的，见 {@link RomKnow#BLANK_OK} */
+  final Set<String> blank = new TreeSet<>();
   /** 装着文件、名字却不认识的分区。不知道开机要不要用，里面没有查 */
   final Set<String> unknown = new LinkedHashSet<>();
   /** 系统要用、但 OTA 完整包里本来就不带的分区：换个包也没有，不能叫用户去找 */
@@ -147,14 +146,22 @@ final class RomFacts {
     List<String> m = new ArrayList<>(from.missing(l.split(" ")));
     // 整个分区没读到：里面可能就有
     for (RomPackage.Part p : pkg.parts.values()) if (RomKnow.isSystemPart(p.name) && p.why != null) m.add(p.name + "：" + p.why);
-    for (String n : lack) if (!pkg.parts.containsKey(n)) m.add(n + "：包里没有");
+    for (String n : lack) {
+      boolean said = pkg.parts.containsKey(n);
+      for (String x : m) said |= x.endsWith(" → /" + n);
+      if (!said) m.add(n + "：包里没有");
+    }
     // 挂载表没读全：还有哪些来源都不知道，不能说「没有」。只管厂商真会叠的这几样，版本、处理器之类的不受影响
     if (BLIND.contains(step) && !tableRead()) m.add("挂载表没读全，不知道还会从哪里叠过来");
     return m;
   }
 
-  /** 该有的挂载表都读到了。包里根本没有 vendor 的不算没读到，和只给一个 system 一样 */
+  /** 该有的挂载表都读到了。包里根本没有 vendor 的不算没读到，和只给一个 system 一样；写明了只更新一部分的包除外，手机上还有一份 */
   boolean tableRead() {
+    if (pkg.partial && !pkg.parts.containsKey("vendor")) return false;
+    if (hasVendor && fstabs.isEmpty() || tableLost) return false;
+    // odm 里也可能有一张。my_odm 挂到 /odm 的不算
+    if (!pkg.parts.containsKey("odm")) for (RomText.Mount m : table) if (!m.layers() && last(m.from.get(0)).equals("odm")) return false;
     for (String n : new String[] {"vendor", "odm"}) {
       RomPackage.Part p = pkg.parts.get(n);
       if (p != null && p.why != null) return false;
@@ -321,13 +328,19 @@ final class RomFacts {
     return null;
   }
 
+  /** 有一张挂载表看得到名字、打不开 */
+  private boolean tableLost;
+
   private void readFstab() throws IOException {
     long size = 0;
     for (String d : new String[] {"/vendor/etc", "/odm/etc", "/system/etc"}) {
       for (String n : tree.list(d)) {
         if (!n.startsWith("fstab") || n.equals("fstab.postinstall")) continue;  // postinstall 每个系统都有，只在装 OTA 时用
         String t = tree.text(d + "/" + n);
-        if (t == null) continue;
+        if (t == null) {  // 链接指到没有给的分区
+          tableLost = true;
+          continue;
+        }
         size += t.length();
         if (size > 1 << 20) throw RomException.big("挂载表太长，后面的没有看");
         fstabs.add(d + "/" + n);
@@ -342,44 +355,106 @@ final class RomFacts {
 
   /** 分区挂在哪；该有、包里却没有的分区 */
   private void places() throws IOException {
+    readUses();
     // 根目录下给别的分区留的空目录（my_*、mi_ext）。system_ext、product 在 mount 里看过了
     if (tree.mounted("/")) for (String n : tree.list("/")) {
       if (!RomKnow.isSystemPart(n) || n.matches("system|system_ext|product") || pkg.parts.containsKey(n)) continue;
       RomTree.Hit h = tree.find("/" + n);
-      if (h != null && h.path.equals("/" + n) && h.node.dir() && tree.list(h.path).isEmpty()) {
-        if (placeholder(n)) spare.put(n, "空目录，它自己的挂载表里没有");
-        else gone(n);
-      }
+      if (h != null && h.path.equals("/" + n) && h.node.dir() && tree.list(h.path).isEmpty()) absent(n);
     }
     for (RomText.Mount m : table) {
       if (m.layers()) continue;
-      String n = RomPackage.bare(m.from.get(0).substring(m.from.get(0).lastIndexOf('/') + 1)), at = RomRoots.clean(m.to);
-      if (!RomKnow.isSystemPart(n) || at == null) continue;
+      String n = last(m.from.get(0)), at = RomRoots.clean(m.to);
+      if (at == null) continue;
+      if (!RomKnow.isSystemPart(n)) n = last(at);  // 从 /data 里的文件挂的：看挂到哪
+      if (!RomKnow.isSystemPart(n)) continue;
       if (tree.mounted("/" + n)) tree.alias(at, "/" + n);
       else if (!pkg.parts.containsKey(n) && !roots.contains("/" + n) && !roots.contains("/system/" + n)) {
-        if (m.optional) spare.put(n, "包里没有，挂载表写着没有也能开机");
-        else gone(n);
+        absent(n);
+        // 从那里绑过来的，也按空的算。那里本来有东西的不行：nofail 的没挂上，露出来的就是原来的东西
+        if (blank.contains(n) || spares.contains(n) && bare(at)) tree.alias(at, "/" + n);
       }
     }
   }
 
-  /** 包里的挂载表既管 system、又管同一家的别的分区（my_*、tr_*），唯独没有它。没有这样的表就不敢说 */
-  private boolean placeholder(String n) {
-    if (!n.matches("(my|tr)_.*")) return false;
-    boolean sys = false, kin = false;
+  private static String last(String p) {
+    return RomPackage.bare(p.substring(p.lastIndexOf('/') + 1));
+  }
+
+  private boolean bare(String at) throws IOException {
+    RomTree.Hit h = tree.find(at);
+    return h == null || h.node.dir() && tree.list(h.path).isEmpty();
+  }
+
+  /** 挂载表里怎么用一个分区 */
+  private static final class Use {
+    /** 有一行没写 nofail：非要不可 */
+    boolean needed;
+    /** 从 /data 里的文件挂的：新机器上没有 */
+    boolean file;
+    /** 当成系统这一边的分区挂的 */
+    boolean system;
+    /** 挂到芯片那一边的 */
+    boolean chip;
+  }
+
+  private final Map<String, Use> uses = new HashMap<>();
+  /** 挂载表管着哪几家的分区（my_、tr_），管不管 system */
+  private final Set<String> kin = new java.util.HashSet<>();
+
+  private void readUses() throws IOException {
+    int n = 0;
     for (RomText.Mount m : table) {
-      if (m.to.equals("/" + n) || m.to.endsWith("/" + n)) return false;
-      for (String s : m.from) {
-        String x = RomPackage.bare(s.substring(s.lastIndexOf('/') + 1));
-        if (x.equals(n)) return false;
-        sys |= x.equals("system");
-        kin |= !m.layers() && x.startsWith(n.substring(0, 3));
+      g.tick();
+      String src = m.from.get(0), to = RomRoots.clean(m.to);
+      if (to == null) to = "/";
+      if (!m.layers()) kin.add(last(src).equals("system") ? "system" : last(src).length() < 3 ? "" : last(src).substring(0, 3));
+      Set<String> in = new java.util.HashSet<>();
+      List<String> all = new ArrayList<>(m.from);
+      all.add(m.to);
+      // 路径里哪一段提到都算：/mnt/vendor/mi_ext/system/lib64 也在用 mi_ext
+      for (String p : all) for (String x : p.split("/")) {
+        if ((++n & 1023) == 0) g.tick();
+        if (x.length() > 2 && x.length() <= 64 && RomKnow.isSystemPart(RomPackage.bare(x))) in.add(RomPackage.bare(x));
+      }
+      for (String x : in) {
+        Use u = uses.computeIfAbsent(x, k -> new Use());
+        u.needed |= !m.optional;
+        if (m.layers()) continue;
+        if (src.contains("/data/")) u.file = true;
+        else if (RomKnow.isVendorPart(to.split("/", 3)[1])) u.chip = true;
+        else u.system = true;  // 挂到别处的也算：不知道谁会用
       }
     }
-    return sys && kin;
+  }
+
+  /**
+   * 包里没有这个分区。能确定没有也行的只有三种，别的一律算少了，不敢说里面没有东西：
+   * 只有个空目录，挂载表管着同一家别的分区、从头到尾没提到它（ColorOS 的 my_reserve）；
+   * 每行都是 nofail，从 /data 里的文件挂（OxygenOS 的 my_reserve）；
+   * 每行都是 nofail，只挂到芯片那一边（ColorOS 17 的 my_odm → /odm）。
+   */
+  private void absent(String n) {
+    Use u = uses.get(n);
+    boolean ok = false;
+    if (tableRead() && !RomKnow.BLANK_OK.contains(n)) {
+      if (u == null) ok = n.matches("(my|tr)_.*") && kin.contains("system") && kin.contains(n.substring(0, 3));
+      else ok = !u.needed && !u.system && (u.file || u.chip);
+    }
+    if (!ok) {
+      gone(n);
+      return;
+    }
+    spares.add(n);
+    if (u == null || u.file) from.blank(n);
   }
 
   private void gone(String n) {
+    if (RomKnow.BLANK_OK.contains(n)) {
+      blank.add(n);
+      from.blank(n);
+      return;
+    }
     java.util.Collection<String> l = RomKnow.NOT_IN_OTA.contains(n) ? away : lack;
     if (l.size() < 100 && !l.contains(n)) l.add(n);
   }

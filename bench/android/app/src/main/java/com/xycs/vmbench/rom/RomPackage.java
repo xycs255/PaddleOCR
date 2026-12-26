@@ -32,6 +32,10 @@ final class RomPackage {
 
   /** 给人看的格式名 */
   String format = "";
+  /** 清单写着只更新一部分分区：没更新的不在包里 */
+  boolean partial;
+  /** 是 OTA 包（payload.bin） */
+  boolean ota;
   final Map<String, Part> parts = new TreeMap<>();
   /** OTA 包自己写的说明（META-INF/com/android/metadata）：机型、版本 */
   final Map<String, String> meta = new LinkedHashMap<>();
@@ -129,6 +133,9 @@ final class RomPackage {
   private void payload(Src f) throws IOException {
     format = "OTA 完整包（payload.bin）";
     PayloadBin p = new PayloadBin(f, cache, guard, seen);
+    ota = true;
+    partial = p.partial;
+    if (partial) format = "OTA 包（payload.bin，没更新的分区不带）";
     int deltas = 0;
     for (PayloadBin.Part x : p.parts) if (x.delta > 0) deltas++;
     // 真的增量包 system 一定要旧版本（没变的分区也是从旧的抄）；只是别的分区这样，就只有那几个读不了
@@ -244,6 +251,14 @@ final class RomPackage {
       for (int i = 0; i < s.length; i++) sparse &= SparseSrc.is(s[i] = z.src(supers.get(i)));
       if (s.length > 1 && !sparse) throw RomException.unsupported("super 拆成了几份，拆法不认识");
       disk(sparse ? sparse(s) : s[0], "super.img");
+      for (RomZip.Entry e : images) {  // 放在 super 旁边的，也是包里有的
+        String b = e.name.substring(e.name.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT), n = bare(b.substring(0, b.length() - 4));
+        if (parts.containsKey(key(n)) || !RomKnow.isFilePart(n)) continue;
+        add(n, e.stored() ? z.src(e) : Src.of(new byte[0]), e.stored());
+        if (e.stored()) continue;
+        blind(n, "在 zip 里是压缩过的，没有看");
+        parts.get(key(n)).size = e.size;
+      }
       format = "刷机包（super.img" + (s.length > 1 ? "，分 " + s.length + " 份" : "") + "）";
       return;
     }
