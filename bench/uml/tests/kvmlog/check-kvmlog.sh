@@ -10,7 +10,7 @@
 # not fences, which are atomics here), signals that come in the middle of the code instead of where it waits, how long it all
 # takes on a phone.
 #
-# usage: bash bench/uml/tests/kvmlog/check-kvmlog.sh [outdir]     (default: a mktemp -d); about four minutes on 4 cores
+# usage: bash bench/uml/tests/kvmlog/check-kvmlog.sh [outdir]     (default: a mktemp -d); about six minutes on 4 cores
 # env:   KSRC=<kernel tree>, default: bench/uml/.work/src, where build.sh puts the patches on
 #        SECS=<how long each run of the real code takes>, default 3; ONLY=real: without the broken ones
 set -euo pipefail
@@ -43,12 +43,14 @@ cc real asanl $LONG -fsanitize=address,undefined -fno-sanitize-recover=undefined
 # the logs as long as they are, and vmalloc space as a phone has it
 cc real cost -DNTAB=112
 run() { local b=$1; shift; echo "$b $*: $(TSAN_OPTIONS="halt_on_error=1 report_signal_unsafe=0 suppressions=$OUT/supp" timeout 60 "$OUT/real/$b" "$@" 2>&1 | grep -v '^$' | head -12)" | tee "$OUT/last"; grep -q '^.*ok: ' "$OUT/last" && ! grep -q 'FAIL\|Sanitizer\|runtime error' "$OUT/last" || { echo "BAD: $b $*"; bad=1; }; }
-for m in 15 0; do for t in resync resync_race sync log wait torn; do run $t $t $m "$SECS"; done; run asanl resync $m 1; run asanl sync $m 1; NO_REFUSED=1 run asan log $m 1; run tsan wait $m 1; done
-for m in 0 1 3 8 15; do run cost cost $m; done
-for m in "15 1" "15 2" "8 1" "8 2" "12 1" "14 2" "0 1" "0 2"; do run procs procs ${m% *} "$SECS" ${m#* }; done
-for m in 15 12 8 0; do run tsan threads $m "$SECS" $((m / 4)); done
+for m in 15 7 0; do for t in resync resync_race sync log wait torn; do run $t $t $m "$SECS"; done; run asanl resync $m 1; run asanl sync $m 1; NO_REFUSED=1 run asan log $m 1; run tsan wait $m 1; done
+for m in 0 1 3 7 15; do run cost cost $m; done
+for m in "15 1" "15 2" "7 1" "7 2" "8 1" "8 2" "12 1" "14 2" "0 1" "0 2"; do run procs procs ${m% *} "$SECS" ${m#* }; done
+for m in 15 7 12 8 0; do run tsan threads $m "$SECS" $((m / 4)); done
 [ "${ONLY:-}" != real ] || exit $bad
-while read -r v t; do for x in ${t//\// }; do printf '%s\0%s\0' "$v" "$x"; done; done < "$OUT/real/muts" | xargs -0 -n2 -P4 bash -c 'slice "$0" && one "$0" "$1" || echo "FAIL: $0 does not compile"'
+# all the sources first: two tests of one variant would write the same files
+cut -d' ' -f1 "$OUT/real/muts" | xargs -P4 -I{} bash -c 'slice {} || echo "FAIL: {} is not cut out"'
+while read -r v t; do for x in ${t//\// }; do printf '%s\0%s\0' "$v" "$x"; done; done < "$OUT/real/muts" | xargs -0 -n2 -P4 bash -c 'one "$0" "$1" || echo "FAIL: $0 does not compile"'
 # what only a race finds: in several runs at once, with and without what makes the log go round
 try() { local r; r=$(timeout 40 "$@" 2>&1) && return 1; grep -am1 'FAIL\|Segm' <<< "$r" || echo "FAIL: it hangs or dies"; }
 export -f try

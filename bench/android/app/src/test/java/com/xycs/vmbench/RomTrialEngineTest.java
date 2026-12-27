@@ -701,6 +701,7 @@ public class RomTrialEngineTest {
       return pm().contains("default-state --user 0 " + DEMO.replace(' ', '/'));
     });
     assertFalse(pm(), pm().contains("disable"));
+    until("记下清过了", () -> e.adaptOf(c).live().isEmpty());  // 命令写下来的时候结果还在路上，这时去拨开关就用不着再清一次
     new File(lib, "pm").delete();
     assertNull(e.adaptSwitch(c, view().rows.get(0).id, false));
     until("开着也马上放", () -> pm().contains("default-state"));
@@ -760,8 +761,10 @@ public class RomTrialEngineTest {
       pass(30_000);
       until("别的照常", () -> typed().contains("KSU_LOADED"));
       assertEquals(!on, typed().contains("==自动诊断=="));
-      pass(15_000);
-      until("诊断", () -> typed().contains("==自动诊断=="));
+      until("诊断", () -> {  // 测试里的钟走得比真的快，头一次可能赶上 KernelSU 还没装完：第二次时补做
+        pass(5000);
+        return typed().contains("==自动诊断==");
+      });
       e.shutdown();
       off();
       assertEquals(on, log().contains("自动诊断推后 35 秒"));

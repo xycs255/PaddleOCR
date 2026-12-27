@@ -61,6 +61,7 @@ public final class RomGuard {
 
   private static final Pattern LINE = Pattern.compile("(?:\\d{4}-)?(\\d\\d)-(\\d\\d) (\\d\\d):(\\d\\d):(\\d\\d)\\.(\\d{3}) +\\d+ +\\d+ I (am_crash|am_anr|boot_progress_start) *: ?(.*)");
   private static final Pattern DATE = Pattern.compile("(\\d\\d)-(\\d\\d) (\\d\\d):(\\d\\d):(\\d\\d)");
+  private static final Pattern VICTIM = Pattern.compile("DeadObjectException|TimeoutException|DidNotStartInTimeException");
   private static final int EVENTS = 4000;
 
   private static long at(Matcher m) {
@@ -139,6 +140,8 @@ public final class RomGuard {
     if (k.own.contains(pkg)) return "是你自己装的应用，没有动它";
     if (c.system || RomTrial.core(c.proc, k) || RomTrial.guarded(pkg, c.cls, k.home)) return "系统离不开它，没有停";
     if (c.cls.isEmpty()) return "看不出是它的哪个组件，没有停";
+    // 要找的程序死了、等超时了：该怪的是那一个，或者是虚拟机太慢，停它治不了
+    if (VICTIM.matcher(c.what + " " + c.say).find()) return "是别的程序死了或者太慢，连累它的，没有停";
     Act a = Act.stop(c.pkg, c.cls);
     return !RomTrial.allowed(a) || RomTrial.guarded(c.pkg, c.cls, k.home) ? "系统离不开它，没有停" : RomTrial.already(k.plan, a) ? "已经停过，还在崩" : null;
   }

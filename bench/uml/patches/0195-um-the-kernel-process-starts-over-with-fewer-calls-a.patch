@@ -10,10 +10,13 @@ that went round during a replay:
   munmap(). Another CPU could be given an address in there after the first look, a new
   task's stack for one, and lost it again. A touch would bring it back, but a host system
   call that got a pointer into it said EFAULT. The test does see that with the walk of old.
+  A vmalloc fault under that lock maps its page and does not sync, as in a sync itself:
+  that would wait for the lock that this CPU holds.
 - If the host refuses an mmap(), what is at that address goes and it is tried once more.
   It was not noticed, and an old page could stay. /proc/cohost has the number: refused.
 
-cohost_kvm= has 8 more for it, on by default. Without that all is as before.
+cohost_kvm= has 8 more for it, off by default: with the other three the process hardly ever
+starts over, so this is rarely run and little is known of it. Without it that is as before.
 
 diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
 index 5d5ec4fd8..144060b33 100644
@@ -55,7 +58,7 @@ index d9c687482..503fde862 100644
  	seq_printf(m, "%slost %d early %d\n", prefix, atomic_read(&cohost_stat_lost),
  		   atomic_read(&cohost_stat_early));
 diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
-index b67fa2c2f..15919891e 100644
+index b67fa2c2f..1261e9f38 100644
 --- a/arch/um/kernel/tlb.c
 +++ b/arch/um/kernel/tlb.c
 @@ -123,7 +123,7 @@ bool um_kern_refuses(void)
@@ -63,11 +66,11 @@ index b67fa2c2f..15919891e 100644
  
  /*
 - * cohost_kvm=7 (the default; 0: all as before; boot only): how the host processes keep
-+ * cohost_kvm=15 (the default; 0: all as before; boot only): how the host processes keep
++ * cohost_kvm=7 (the default; 0: all as before; 15: all; boot only): how the host processes keep
   * their views of vmalloc space together. The bits are in os.h.
   *
   * COHOST_KVM_RUNS: a sync of init_mm unmaps PTEs that were cleared next to each other
-@@ -137,9 +137,13 @@ bool um_kern_refuses(void)
+@@ -137,6 +137,10 @@ bool um_kern_refuses(void)
   * own purges as well (drain_vmap_area_work() runs there), though it skips its own
   * entries: how far behind it is counts them.
   *
@@ -77,11 +80,7 @@ index b67fa2c2f..15919891e 100644
 + *
   * Why one munmap() for a run is as good as one each: update_pte_range(), at none_run().
   */
--int cohost_kvm = COHOST_KVM_RUNS | COHOST_KVM_LONG | COHOST_KVM_WAIT;
-+int cohost_kvm = COHOST_KVM_RUNS | COHOST_KVM_LONG | COHOST_KVM_WAIT | COHOST_KVM_RESYNC;
- core_param(cohost_kvm, cohost_kvm, int, 0444);
- 
- /*
+ int cohost_kvm = COHOST_KVM_RUNS | COHOST_KVM_LONG | COHOST_KVM_WAIT;
 @@ -248,7 +252,7 @@ int um_tlb_map_kernel_page(unsigned long addr)
   * logged before that has cleared its PTE already, one logged after is
   * replayed later. Returns the pages mapped; *calls grows by the host calls made.
@@ -91,7 +90,7 @@ index b67fa2c2f..15919891e 100644
  
  static void kvm_resync_unmap(unsigned long from, unsigned long to, unsigned long *calls)
  {
-@@ -262,10 +266,193 @@ static void kvm_resync_unmap(unsigned long from, unsigned long to, unsigned long
+@@ -262,10 +266,198 @@ static void kvm_resync_unmap(unsigned long from, unsigned long to, unsigned long
  	}
  }
  
@@ -247,21 +246,26 @@ index b67fa2c2f..15919891e 100644
 + * old page at that address.
 + *
 + * That lock is only ever taken with interrupts off, and who has it waits for nobody: a
-+ * vmalloc fault under it maps its page without a replay (um_tlb_kernel_syncing()).
++ * vmalloc fault under it, on a page of this task's stack that is not mapped here yet, say,
++ * maps its page without a sync, which would wait for this very lock, and without a replay.
++ * That is what the depth is for, as in um_tlb_sync(): um_tlb_kernel_syncing().
 + */
 +static void kvm_resync_hole(unsigned long addr, unsigned long end, unsigned long *pages,
 +			    unsigned long *calls)
 +{
-+	guard(spinlock)(&init_mm.context.sync_tlb_lock);
-+	while (addr < end) {
-+		unsigned long next = addr;
-+		pte_t *ptep = kvm_next_pte(&next, end);
++	os_kern_sync_depth(1);
++	scoped_guard(spinlock, &init_mm.context.sync_tlb_lock) {
++		while (addr < end) {
++			unsigned long next = addr;
++			pte_t *ptep = kvm_next_pte(&next, end);
 +
-+		kvm_resync_unmap(addr, next, calls);
-+		if (!ptep)
-+			break;
-+		addr = next + kvm_resync_run(next, end, ptep, pages, calls) * PAGE_SIZE;
++			kvm_resync_unmap(addr, next, calls);
++			if (!ptep)
++				break;
++			addr = next + kvm_resync_run(next, end, ptep, pages, calls) * PAGE_SIZE;
++		}
 +	}
++	os_kern_sync_depth(-1);
 +}
 +
  unsigned long um_kvm_resync(unsigned long start, unsigned long end, unsigned long *calls)
@@ -285,7 +289,7 @@ index b67fa2c2f..15919891e 100644
  	while (addr < end) {
  		pgd_t *pgd = pgd_offset_k(addr);
  		p4d_t *p4d;
-@@ -333,6 +520,7 @@ unsigned long um_kvm_resync(unsigned long start, unsigned long end, unsigned lon
+@@ -333,6 +525,7 @@ unsigned long um_kvm_resync(unsigned long start, unsigned long end, unsigned lon
  		addr += PAGE_SIZE;
  	}
  	kvm_resync_unmap(hole, end, calls);

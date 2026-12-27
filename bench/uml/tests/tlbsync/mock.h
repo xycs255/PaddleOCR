@@ -293,5 +293,6 @@ static pte_t*pte_offset_map_lock(struct mm_struct*mm,pmd_t*pmd,unsigned long a,s
 #define pte_unmap_unlock(p,l) spin_unlock(l)
 void um_cohost_flush_range(struct mm_struct*,unsigned long,unsigned long);
 #include "flush.inc"
-static void os_kern_sync_depth(int d){}
+static __thread int kern_sync_depth;
+static int os_kern_sync_depth(int d){return kern_sync_depth+=d;}
 #define um_in_devwin(a,b) 0

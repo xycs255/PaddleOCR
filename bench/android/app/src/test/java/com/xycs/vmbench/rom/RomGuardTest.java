@@ -87,6 +87,19 @@ public class RomGuardTest {
     assertFalse(RomGuard.line(g, "--------- beginning of events"));
   }
 
+  /** 被别的程序连累的、太慢等超时的，不是它的错，只说一声 */
+  @Test public void victimsAreNotStopped() {
+    for (String x : new String[] {"android.os.DeadObjectException", "java.util.concurrent.TimeoutException: 5 seconds"}) {
+      for (int i = 0; i < 6; i++) crash(i * 2, DEMO, "pid " + i + " gone");
+      for (boolean inside : new boolean[] {false, true}) {
+        b = new Boot();
+        for (int i = 0; i < 6; i++) b.add(new Crash(DEMO, DEMO, CLS, inside ? x : "x", inside ? "java.lang.RuntimeException: x" : x, false, null));
+        assertTrue(x, RomGuard.due(g, b, k, a).isEmpty());
+        assertTrue(hint(), hint().contains("连累它的，没有停"));
+      }
+    }
+  }
+
   /** 系统离不开的，怎么崩都不停，只说一声 */
   @Test public void theSystemNeedsThese() {
     String[][] no = {{"com.android.systemui", "com.android.systemui.X"}, {"com.android.phone", "com.android.phone.X"}, {"com.android.launcher", "com.android.launcher.X"},

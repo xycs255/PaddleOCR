@@ -214,6 +214,7 @@ static void resync(void)
 	refuse_ = rnd(4) ? 0 : 2 + rnd(20);
 	calls = 0; nmap = nunmap = 0;
 	pages = um_kvm_resync(start_vm, end_vm, &calls);
+	if (os_kern_sync_depth(0)) die("resync: every fault after this would map its page without a sync");
 	if ((long) pages != present) dief("%lu pages, not %ld", pages, present);
 	n = refuse_; refuse_ = 0;
 	if (n) {	/* the host refused some: a page may be missing, but no wrong one may be there */
@@ -234,6 +235,8 @@ static void change(void)
 {
 	long i = rnd(NPG), k, n = 1 + rnd(5); int held = spin_is_locked(&init_mm.context.sync_tlb_lock);
 
+	/* a page of the stack that this runs on may be missing here: segv() then maps it, or waits for the lock, for good */
+	if (held && !os_kern_sync_depth(0)) die("a kernel fault here would wait for init_mm's sync lock, which this CPU holds");
 	if (!changes || rnd(8)) return;
 	changes--; nchanged++;
 	for (k = 0; k < n && i < NPG; k++, i++) {

@@ -30,8 +30,10 @@ MUT = {  # name: (text, from, to, the runs that notice it, separated by /)
  'no_second_look': ('t', '		if (kvm_same_pte(READ_ONCE(ptep[i]), __pte(pte_val(pte) + i * PAGE_SIZE)))\n', '		if (1)\n', 'resync_race'),
  'page_no_look':   ('t', '		if (kvm_same_pte(now, pte))\n', '		if (1)\n', 'resync_race'),
  'refused_stays':  ('t', '				os_unmap_memory((void *) addr, PAGE_SIZE);\n				os_map_memory(', '				if (0) os_map_memory(', 'resync'),
- 'hole_no_look':   ('t', '		pte_t *ptep = kvm_next_pte(&next, end);\n\n		kvm_resync_unmap(addr, next, calls);', '		pte_t *ptep = NULL; next = end;\n\n		kvm_resync_unmap(addr, next, calls);', 'resync_race'),
- 'hole_no_lock':   ('t', '	guard(spinlock)(&init_mm.context.sync_tlb_lock);\n	while', '	while', 'resync_race'),
+ 'hole_no_look':   ('t', '			pte_t *ptep = kvm_next_pte(&next, end);\n\n			kvm_resync_unmap(addr, next, calls);', '			pte_t *ptep = NULL; next = end;\n\n			kvm_resync_unmap(addr, next, calls);', 'resync_race'),
+ 'hole_no_lock':   ('t', '	scoped_guard(spinlock, &init_mm.context.sync_tlb_lock) {\n		while', '	{\n		while', 'resync_race'),
+ 'depth_stays':    ('t', '	os_kern_sync_depth(-1);\n}\n\n', '}\n\n', 'resync'),
+ 'hole_no_depth':  ('t', '	os_kern_sync_depth(1);\n	scoped_guard(', '	scoped_guard(', 'resync_race'),
  'last_hole':      ('t', '			if (hole < addr)\n				kvm_resync_hole(hole, addr, &pages, calls);\n			if (!ptep)\n				break;\n', '			if (!ptep)\n				break;\n			if (hole < addr)\n				kvm_resync_hole(hole, addr, &pages, calls);\n', 'resync'),
 }
 if M:
@@ -53,7 +55,7 @@ W = lambda f, *p: open(O + '/' + f, 'w').write('\n'.join(p))
 W('log.inc', log)
 W('stat.inc', cut(H, 'enum {\n	KVS_REPLAYS', '/*\n * One that took long'))
 # somebody may be faster than who wants the lock
-W('resync.inc', cut(t, 'unsigned long um_kvm_resyncs', 'void report_enomem(').replace('	guard(spinlock)(', '	between(); guard(spinlock)('))
+W('resync.inc', cut(t, 'unsigned long um_kvm_resyncs', 'void report_enomem(').replace('	scoped_guard(spinlock, ', '	between(); scoped_guard(spinlock, '))
 W('shoot.inc', cut(t, 'unsigned long um_kvm_shootdowns', 'static int update_range('))
 W('body.inc', b)
 if not M:
