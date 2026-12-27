@@ -6,7 +6,7 @@
 #
 # Not covered: the assembly of cohost_svc= (a C function stands for it, the C code it calls is here), how a new borrower or
 # host thread starts, the shootdown and watchdog signals, arm64's own memory order, a real guest. For those there is
-# um_soft_ipi=2 on the phone. Nor what the compiler makes of TPIDR_EL0: read_tp() and write_tp() stand for it here, and v146
+# um_soft_ipi=2 on the phone. How an idle CPU sleeps (um_idle_sig, 0203) is tried both ways here; more of that in tests/idlewake. Nor what the compiler makes of TPIDR_EL0: read_tp() and write_tp() stand for it here, and v146
 # did not boot for that very reason (patch 0138). android/tools/check-entry-tls.sh looks at the compiled code.
 #
 # usage: bash bench/uml/tests/softipi/check-softipi.sh [outdir]     (default: a mktemp -d); a minute and a half
@@ -30,6 +30,7 @@ fn() { # fn <file> <first line's pattern>...   the functions, each up to its clo
 }
 {
 	sed -n '/^enum os_idle_why/p' "$S/../include/shared/os.h"
+	sed -n '/^#define IRQ_WAITS_/p' "$S/internal.h"
 	sed -n '/^#define SIGIO_BIT/,/^#define SIGCHLD_MASK/p' "$S/signal.c"
 	echo '__thread int signals_enabled; static __thread unsigned int signals_pending, signals_active;'
 	echo 'static __thread unsigned long long defer_since; static __thread int defer_lent; long um_idle_poll_us;'
@@ -37,7 +38,7 @@ fn() { # fn <file> <first line's pattern>...   the functions, each up to its clo
 	fn signal.c 'static inline void __block_signals' 'static inline void __unblock_signals' 'static inline void note_irqoff' \
 		'void block_signals(void)' 'void unblock_signals(void)' 'int um_get_signals' 'void os_signals_thread_reset' \
 		'int um_set_signals(int' 'int um_set_signals_trace' 'static void timer_real_alarm_handler' \
-		'static void timer_alarm_handler' 'int irq_signals_pending' 'static void hard_handler'
+		'static void timer_alarm_handler' 'int irq_signals_pending' 'int irq_signals_which' 'static void hard_handler'
 	echo 'static int cpu_tids[NCPU]; static unsigned int ipi_pending[NCPU]; static int ipi_polling[NCPU];'
 	fn smp.c 'static int ipi_signal' 'int os_send_ipi' 'void os_ipi_recheck' 'void os_ipi_self' 'void os_ipi_poll_start' 'int os_ipi_waiting' \
 		'int os_ipi_poll_end' 'static void __local_ipi_set' 'void os_local_ipi_enable' 'void os_local_ipi_disable' \
@@ -46,7 +47,8 @@ fn() { # fn <file> <first line's pattern>...   the functions, each up to its clo
 	fn smp.c 'static void ipi_sig_handler' 'void os_ipi_run_noted' 'void os_ipi_check_open' 'void os_soft_ipi_stats'
 	echo 'static __thread int wake_signals; static __thread struct os_spin_hist idle_hist;'
 	grep '^#define IDLE_WAKE_US' "$S/time.c"
-	fn time.c 'void os_idle_prepare' 'static int idle_block' 'static int idle_poll_sleep' 'int os_idle_sleep'
+	sed -n '/^int um_idle_sig/p; /^static struct {/,/^} __attribute__((aligned(64))) idle_sleeps/p' "$S/time.c"
+	fn time.c 'void os_idle_stats' 'void os_idle_prepare' 'static int idle_wait_signal' 'static int idle_block' 'static int idle_poll_sleep' 'int os_idle_sleep'
 	echo 'static struct sigaction cohost_chain[_NSIG];'
 	fn cohost.c '.*inline void async_mask' '.*void entry_ipi(' 'static noinline void cohost_async(' \
 		'static noinline void cohost_async_after_irq' 'static unsigned long cohost_svc_finish(' \
