@@ -11,6 +11,8 @@
 //
 // 环境变量 FAKE_AHB_FAIL 让某一步失败：alloc、client、image、target、gl2cpu、cpu2gl、big（只有大于 100 宽的分配失败）、
 // display（送显用的分配失败）、nofence（没有原生栅栏）、dup（栅栏导不出来）。
+// 显卡平时一下就画完。fake_gpu(ms) 以后每画一次排队花 ms 毫秒：导出来的栅栏到点自己响、画的东西那时才进内存，glFinish 要等到那时；
+// 小于 0 = 栅栏一直不响，到有人 glFinish 为止。
 // FAKE_FRAME_TIMES=1：手机肯说每一帧什么时候上屏（EGL_ANDROID_get_frame_timestamps），第 7、14、21… 帧没有显示。
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -18,6 +20,7 @@
 #include <GLES2/gl2ext.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,6 +32,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -36,6 +40,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -330,9 +335,48 @@ static void drawn() {
     for (AHardwareBuffer* b : gAll)
         if (!b->guestDirty) texToMemChecked(b);
 }
+static int64_t nowNs() { return std::chrono::steady_clock::now().time_since_epoch().count(); }
+static void sleepTo(int64_t t) {
+    const int64_t left = t - nowNs();
+    if (left > 0) std::this_thread::sleep_for(std::chrono::nanoseconds(left));
+}
+// 慢的显卡：一件一件画
+static std::atomic<int> gGpu{0}, gFences{0}, gRung{0};  // 每画一次几毫秒；导出过、响过的栅栏各几个
+static std::atomic<bool> gDrew{false};                  // 上次交给显卡以后又画过
+static int64_t gFree = 0;                               // 排着的都画完的时刻
+static std::vector<int> gStuck;                         // 一直不响的
+static std::vector<int64_t> gRings;                     // 每个栅栏响的时刻
+static std::atomic<int> gFailDup{0};                    // 接着这么多次导不出来
+void fakeFenceAt(int fd, int64_t ns);
+static int64_t queueGpu() {
+    std::lock_guard<std::recursive_mutex> l(gLock);
+    if (gDrew.exchange(false)) gFree = std::max(gFree, nowNs()) + std::max(0, gGpu.load()) * 1000000ll;
+    return gFree;
+}
+static void ring(int fd) {  // fd 归这里
+    drawn();
+    std::lock_guard<std::recursive_mutex> l(gLock);
+    const uint64_t one = 1;
+    gRings.push_back(nowNs());
+    fakeFenceAt(fd, gRings.back());
+    gRung++;
+    if (write(fd, &one, 8) != 8) perror("fake_ahb：栅栏");
+    close(fd);
+}
 static void hookFinish() {
     REAL("libGLESv2.so.2", "glFinish", void (*)())();
+    if (gGpu) sleepTo(queueGpu());
     drawn();
+    std::vector<int> stuck;
+    {
+        std::lock_guard<std::recursive_mutex> l(gLock);
+        stuck.swap(gStuck);
+    }
+    for (int fd : stuck) ring(fd);
+}
+EXPORT void glDrawElements(GLenum mode, GLsizei n, GLenum type, const void* at) {
+    gDrew = true;
+    REAL("libGLESv2.so.2", "glDrawElements", decltype(&glDrawElements))(mode, n, type, at);
 }
 EXPORT void glFinish() { hookFinish(); }
 // 原生栅栏。导出来的 fd 自己不会响，要 fake_sc.cpp 叫 fakeFenceWait 才真的去等、画的东西才进内存：渲染器忘了把它交出去，
@@ -377,7 +421,6 @@ EXPORT EGLint eglWaitSyncKHR(EGLDisplay d, EGLSync s, EGLint flags) {
     return EGL_TRUE;
 }
 EXPORT EGLint eglClientWaitSyncKHR(EGLDisplay d, EGLSync s, EGLint flags, EGLTime ns);
-static int64_t nowNs() { return std::chrono::steady_clock::now().time_since_epoch().count(); }
 // 栅栏（eventfd）什么时候响的：present_gl_test.cpp 顶替的 ioctl 来问。复制出来的 fd 也是同一个 eventfd-id
 static std::map<int, int64_t> gFenceAt;
 static int eventId(int fd) {
@@ -434,9 +477,30 @@ static EGLBoolean frameTimestamps(EGLDisplay, EGLSurface, uint64_t id, EGLint n,
 }
 EXPORT EGLint eglDupNativeFenceFDANDROID(EGLDisplay d, EGLSync s) {
     NativeFence* f = native(s);
-    if (!f || failing("dup")) return -1;
+    if (!f || failing("dup") || (gFailDup > 0 && gFailDup-- > 0)) return -1;
     REAL("libGLESv2.so.2", "glFlush", void (*)())();
     const int fd = eventfd(0, EFD_CLOEXEC);
+    if (gGpu) {
+        const int64_t at = queueGpu();
+        fakeFenceAt(fd, INT64_MAX);
+        gFences++;
+        const int own = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        {
+            std::lock_guard<std::recursive_mutex> l(gLock);
+            gExported.erase(fd);  // 同一个号的旧账
+            if (gGpu < 0) return gStuck.push_back(own), fd;
+        }
+        const EGLSync s2 = std::exchange(f->real, EGL_NO_SYNC);
+        auto done = [=] {
+            sleepTo(at);
+            REAL("libEGL.so.1", "eglClientWaitSyncKHR", PFNEGLCLIENTWAITSYNCKHRPROC)(d, s2, 0, EGL_FOREVER);
+            REAL("libEGL.so.1", "eglDestroySyncKHR", PFNEGLDESTROYSYNCKHRPROC)(d, s2);
+            ring(own);
+        };
+        if (at <= nowNs()) done();  // glFinish 过了
+        else std::thread(done).detach();
+        return fd;
+    }
     fakeFenceAt(fd, nowNs());
     std::lock_guard<std::recursive_mutex> l(gLock);
     auto old = gExported.find(fd);  // 同一个号，上一个没人等就关了
@@ -473,6 +537,7 @@ EXPORT EGLint eglClientWaitSyncKHR(EGLDisplay d, EGLSync s, EGLint flags, EGLTim
 }
 EXPORT __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* n) {
     if (!strcmp(n, "glFinish")) return (__eglMustCastToProperFunctionPointerType)hookFinish;
+    if (!strcmp(n, "glDrawElements")) return (__eglMustCastToProperFunctionPointerType)glDrawElements;
     if (!strcmp(n, "eglClientWaitSyncKHR")) return (__eglMustCastToProperFunctionPointerType)eglClientWaitSyncKHR;
     if (!strcmp(n, "eglCreateSyncKHR")) return (__eglMustCastToProperFunctionPointerType)eglCreateSyncKHR;
     if (!strcmp(n, "eglDestroySyncKHR")) return (__eglMustCastToProperFunctionPointerType)eglDestroySyncKHR;
@@ -493,7 +558,15 @@ EXPORT __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* n)
 }
 
 // ---- 测试程序用 ----
-// 客户机 GPU 写完了这个 dma-buf（按 inode 认）
+EXPORT void fake_gpu(int ms) { gGpu = ms; }
+EXPORT int fake_fences() { return gFences; }
+EXPORT int fake_pending() { return gFences - gRung; }  // 导出来还没响的
+EXPORT int fake_rang_at(int64_t t) {  // 有没有一个栅栏正好是这时响的
+    std::lock_guard<std::recursive_mutex> l(gLock);
+    return std::count(gRings.begin(), gRings.end(), t) > 0;
+}
+EXPORT void fake_fail_dup(int n) { gFailDup = n; }
+// 客户机 GPU 写完了这个 dma-buf（按 inode 认）。慢的显卡在别的线程上往内存里放画面：那时先说再写
 EXPORT int fake_guest_wrote(int fd) {
     struct stat st;
     if (fstat(fd, &st)) return -1;

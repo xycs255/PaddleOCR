@@ -1,0 +1,421 @@
+Subject: [PATCH] um: um_idle_sig= -- a signal to one idle CPU no longer wakes the others
+
+An idle CPU's thread waited in ppoll() on a signalfd for the timer's signal and the IPI.
+The host has one wait queue for all the signalfds of a process, and any signal to any of
+its threads wakes all who wait there. The idle CPUs all sleep in the kernel process: with
+8 of them each IPI and each tick woke up to 7 threads that looked, found nothing of theirs
+and slept again, inside ppoll(), where no counter of ours sees it.
+
+With um_soft_ipi both handlers only leave a note while interrupts are off. So let the two
+signals in for the sleep, as SIGIO and SIGCHLD are, and let them end it with EINTR. They
+stay blocked from before the last look for work until ppoll() opens them and sleeps in one
+step, so none is slept through. The last look now has the IPI's word in it too: its bit is
+set before its signal is sent.
+
+Where the IPI is blocked in the host (um_soft_ipi=0) all is as before. um_idle_sig=0 goes
+back to the signalfd, also at run time. 1 is the default.
+
+A new line, "cohost: profile idle", has how often idle CPUs slept, each way, and for
+nothing, and what the host counts for their threads: voluntary switches are where the
+others' wake-ups show. /proc/cohost has the sums since boot: idle_sig.
+
+On a PC, 8 threads: 6.7 to 6.9 others woken by each signal before, none now. No phone has
+run this yet. bench/uml/tests/idlewake.
+
+diff --git a/arch/um/include/shared/cohost_prof.h b/arch/um/include/shared/cohost_prof.h
+index 2f95ff575..e9752f376 100644
+--- a/arch/um/include/shared/cohost_prof.h
++++ b/arch/um/include/shared/cohost_prof.h
+@@ -81,6 +81,12 @@ extern int os_prof_can_peek(void);
+ extern unsigned long os_prof_libc(unsigned long start, unsigned long end);
+ /* the function in which ticks hit that an interrupt of guest code has held back */
+ extern unsigned long os_prof_irq_work(void);
++/* 0197: what the host counts for the kernel process's own thread of a CPU; 0 or -errno */
++struct os_cpu_thread {
++	unsigned long vol, nonvol;		/* context switches */
++	unsigned long long run_ns, wait_ns;	/* on a host CPU, and ready but not on one */
++};
++extern int os_prof_cpu_thread(int cpu, struct os_cpu_thread *t);
+ /* a host process's CPU time so far, in ms; 0 or -errno */
+ extern int os_prof_cpu_time(int pid, unsigned long *user_ms, unsigned long *sys_ms);
+ 
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 144060b33..44c3838ce 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -624,6 +624,13 @@ void os_idle_prepare(void);
+ /* 0131: what ended an idle CPU's sleep in the host; NONE: it did not get that far */
+ enum os_idle_why { OS_IDLE_NONE, OS_IDLE_TIMER, OS_IDLE_IPI, OS_IDLE_IO };
+ extern int os_idle_sleep(void);
++/*
++ * 0197: um_idle_sig=1: an idle CPU sleeps with its signals let in, and one to it wakes
++ * nobody else. Sleeps since boot: that way, with the signalfd, and of the first those
++ * that ended for nothing.
++ */
++extern int um_idle_sig;
++extern void os_idle_stats(unsigned long *sig, unsigned long *fd, unsigned long *empty);
+ extern int os_timer_create(void);
+ extern int os_timer_set_interval(int cpu, unsigned long long nsecs);
+ extern int os_timer_one_shot(int cpu, unsigned long long nsecs);
+diff --git a/arch/um/kernel/cohost.c b/arch/um/kernel/cohost.c
+index 503fde862..88f8ef486 100644
+--- a/arch/um/kernel/cohost.c
++++ b/arch/um/kernel/cohost.c
+@@ -144,6 +144,12 @@ core_param(cohost_pin, cohost_pin, int, 0644);
+  * see os-Linux/signal.c. 2: checked at every turn, a test. Writable at run time.
+  */
+ core_param(um_soft_ipi, um_soft_ipi, int, 0644);
++/*
++ * 0197: um_idle_sig=1 (default): with um_soft_ipi an idle CPU sleeps with its signals
++ * let in, not on a signalfd, where every signal to the kernel process woke all idle
++ * CPUs; os-Linux/time.c. 0: the signalfd. Writable at run time, to compare the two.
++ */
++core_param(um_idle_sig, um_idle_sig, int, 0644);
+ 
+ /*
+  * From try_to_wake_up(), in whatever host process the waker runs in: p was
+@@ -1922,6 +1928,14 @@ void cohost_stat_show(struct seq_file *m, const char *prefix)
+ 		else
+ 			seq_puts(m, "unchecked\n");
+ 	}
++	/* 0197: idle CPUs' sleeps in the host, each way; empty: of sig, those that ended for nothing */
++	{
++		unsigned long sig, fd, empty;
++
++		os_idle_stats(&sig, &fd, &empty);
++		seq_printf(m, "%sidle_sig mode %d sleeps sig %lu fd %lu empty %lu\n", prefix,
++			   READ_ONCE(um_idle_sig), sig, fd, empty);
++	}
+ 	/* 0139: the most that any CPU's signal stack was used; what is above it was never needed */
+ 	seq_printf(m, "%sirqstack used %lu of %u\n", prefix, um_irqstack_used(),
+ 		   (unsigned int) IRQ_STACK_SIZE);
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+index 8b375ae59..6dd46b5bc 100644
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -984,7 +984,7 @@ void cohost_prof_room(int tables, bool all)
+  * As many as all the sections of a report may begin: with fewer the last ones
+  * are left out and nothing says so. tests/proflines adds them up.
+  */
+-#define PROF_LINES	18
++#define PROF_LINES	19
+ #define PROF_COLS	560	/* with the 0 at the end; the app's digest keeps 600 of a line */
+ #define PROF_HEAD	"cohost: profile "
+ 
+@@ -1749,6 +1749,51 @@ static void prof_put_pin(struct prof_text *t)
+ 	}
+ }
+ 
++/*
++ * 0197: how idle CPUs slept in this interval, and what the host says of their
++ * threads in the kernel process, which also run the kernel's threads: switches that
++ * a thread asked for (it slept) and that it did not, the time on a host CPU, and
++ * ready but not on one. A sleep on the signalfd that another CPU's signal broke is
++ * one in "vol" and in no other number: "vol" for the same number of sleeps is what
++ * um_idle_sig changes. Then each: cpu vol/nonvol/run_ms. Only the watchdog's.
++ */
++static void prof_put_idle(struct prof_text *t)
++{
++	static struct os_cpu_thread last[NR_CPUS];
++	static struct os_cpu_thread now[NR_CPUS];
++	static unsigned long was[3];
++	struct os_cpu_thread d, all = { };
++	unsigned long s[3];
++	int cpu, unread = 0;
++
++	os_idle_stats(&s[0], &s[1], &s[2]);
++	prof_section(t, "idle", 1);
++	prof_item(t, " sig %d sleeps sig %lu fd %lu empty %lu", READ_ONCE(um_idle_sig),
++		  s[0] - was[0], s[1] - was[1], s[2] - was[2]);
++	memcpy(was, s, sizeof(was));
++	for_each_online_cpu(cpu) {
++		if (os_prof_cpu_thread(cpu, &now[cpu])) {
++			now[cpu] = last[cpu];	/* and the next interval has both */
++			unread++;
++		}
++		all.vol += now[cpu].vol - last[cpu].vol;
++		all.nonvol += now[cpu].nonvol - last[cpu].nonvol;
++		all.run_ns += now[cpu].run_ns - last[cpu].run_ns;
++		all.wait_ns += now[cpu].wait_ns - last[cpu].wait_ns;
++	}
++	prof_item(t, "; threads vol %lu nonvol %lu run_ms %llu wait_ms %llu unread %d", all.vol,
++		  all.nonvol, div_u64(all.run_ns, NSEC_PER_MSEC),
++		  div_u64(all.wait_ns, NSEC_PER_MSEC), unread);
++	for_each_online_cpu(cpu) {
++		d.vol = now[cpu].vol - last[cpu].vol;
++		d.nonvol = now[cpu].nonvol - last[cpu].nonvol;
++		d.run_ns = now[cpu].run_ns - last[cpu].run_ns;
++		last[cpu] = now[cpu];
++		prof_item(t, "%s %d %lu/%lu/%llu", cpu ? "" : "; cpu", cpu, d.vol, d.nonvol,
++			  div_u64(d.run_ns, NSEC_PER_MSEC));
++	}
++}
++
+ /* how many hand-overs, and waits of a ready task for a CPU, took how long */
+ static void prof_put_sched(struct prof_text *t, const struct prof_cpu *b)
+ {
+@@ -1846,8 +1891,10 @@ static void prof_format(struct prof_text *t, struct prof_scratch *s, int buf, lo
+ 	prof_put_cnt(t, cnt, "waits", true);
+ 	prof_put_more(t, cnt, buf);
+ 	prof_put_sched(t, b);
+-	if (host)
++	if (host) {
++		prof_put_idle(t);
+ 		prof_put_pin(t);
++	}
+ }
+ 
+ static struct prof_scratch prof_wd_scratch;
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index eb80cb5c6..70782c171 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -6482,6 +6482,54 @@ int os_prof_cpu_time(int pid, unsigned long *user_ms, unsigned long *sys_ms)
+ 	return 0;
+ }
+ 
++/* a small file of a thread of this process, as a string; its length, or -errno */
++static int prof_thread_read(int tid, const char *what, char *b, int len)
++{
++	char path[64];
++	int fd, n;
++
++	snprintf(path, sizeof(path), "/proc/%d/task/%d/%s", os_kernel_pid(), tid, what);
++	fd = open(path, O_RDONLY | O_CLOEXEC);
++	if (fd < 0)
++		return -errno;
++	n = read(fd, b, len - 1);
++	close(fd);
++	if (n <= 0)
++		return -EIO;
++	b[n] = 0;
++	return n;
++}
++
++/*
++ * 0197: a CPU's thread in the kernel process, where that CPU idles: a thread that
++ * a signal to another woke for nothing has slept once more, and only the host saw
++ * it. Not every kernel has schedstat: the times are 0 then. The watchdog's thread only.
++ */
++int os_prof_cpu_thread(int cpu, struct os_cpu_thread *t)
++{
++	static const char vol[] = "\nvoluntary_ctxt_switches:", non[] = "\nnonvoluntary_ctxt_switches:";
++	static char b[4096];
++	int tid = os_cpu_tid(cpu), ret;
++	const char *v, *n;
++
++	memset(t, 0, sizeof(*t));
++	if (tid <= 0)
++		return -ESRCH;
++	ret = prof_thread_read(tid, "status", b, sizeof(b));
++	if (ret < 0)
++		return ret;
++	v = strstr(b, vol);
++	n = strstr(b, non);
++	if (!v || !n)
++		return -EINVAL;
++	t->vol = strtoul(v + sizeof(vol) - 1, NULL, 10);
++	t->nonvol = strtoul(n + sizeof(non) - 1, NULL, 10);
++	if (prof_thread_read(tid, "schedstat", b, sizeof(b)) > 0 &&
++	    sscanf(b, "%llu %llu", &t->run_ns, &t->wait_ns) != 2)
++		t->run_ns = t->wait_ns = 0;
++	return 0;
++}
++
+ /* The watchdog's own output: its own TLS and stack, plain libc is fine. */
+ static int wd_fmt(char *b, int n, int len, const char *fmt, ...)
+ {
+diff --git a/arch/um/os-Linux/internal.h b/arch/um/os-Linux/internal.h
+index 5159cf2f4..6bfe39e30 100644
+--- a/arch/um/os-Linux/internal.h
++++ b/arch/um/os-Linux/internal.h
+@@ -22,6 +22,10 @@ void check_tmpexec(void);
+  */
+ extern __thread int signals_enabled;
+ int irq_signals_pending(void);
++/* which of them were recorded, IRQ_WAITS_*: looked at, not taken */
++#define IRQ_WAITS_TIMER	1
++#define IRQ_WAITS_IO	2
++int irq_signals_which(void);
+ 
+ /*
+  * skas/process.c
+diff --git a/arch/um/os-Linux/signal.c b/arch/um/os-Linux/signal.c
+index 2513fcd5f..e9d35e1f6 100644
+--- a/arch/um/os-Linux/signal.c
++++ b/arch/um/os-Linux/signal.c
+@@ -379,6 +379,15 @@ int irq_signals_pending(void)
+ 	       __atomic_load_n(&ipi_noted, __ATOMIC_RELAXED);
+ }
+ 
++/* 0197: the same word, for what ended an idle sleep. Interrupts are off, so it stays */
++int irq_signals_which(void)
++{
++	unsigned int m = __atomic_load_n(&signals_pending, __ATOMIC_RELAXED);
++
++	return (m & SIGALRM_MASK ? IRQ_WAITS_TIMER : 0) |
++	       (m & (SIGIO_MASK | SIGCHLD_MASK) ? IRQ_WAITS_IO : 0);
++}
++
+ void set_sigstack(void *sig_stack, int size)
+ {
+ 	stack_t stack = {
+diff --git a/arch/um/os-Linux/time.c b/arch/um/os-Linux/time.c
+index 62d06dcce..875442b56 100644
+--- a/arch/um/os-Linux/time.c
++++ b/arch/um/os-Linux/time.c
+@@ -174,6 +174,42 @@ long long os_nsecs(void)
+ 
+ static __thread int wake_signals;
+ 
++/*
++ * 0197: um_idle_sig=1: an idle CPU's thread sleeps with the timer's signal and
++ * the IPI let in, and one of them ends the sleep as SIGIO always did, with EINTR.
++ * 0: they stay blocked and a signalfd shows them.
++ *
++ * The host has one wait queue for all the signalfds of a process, and every
++ * signal to any of its threads wakes all that wait there. All idle CPUs sleep
++ * in the kernel process, so each IPI and each tick woke every one of them: they
++ * looked, found nothing of theirs and slept again, inside the host's ppoll().
++ * With 8 CPUs that was up to 7 threads to run for nothing, and whoever sent
++ * the signal had to wake them. Nobody waits there any more with this on.
++ *
++ * It needs the IPI to be soft (um_soft_ipi, 0130): the handlers run with
++ * signals_enabled = 0 and leave a note, whatever the idle loop then does about
++ * it. Where the IPI is blocked with interrupts off (ipi_open is 0) the
++ * signalfd it is, whatever this says. Looked at for each sleep, so it can be
++ * written at run time.
++ */
++int um_idle_sig = 1;
++
++/* by the idle CPU itself: its sleeps, each way, and those that nothing ended (um_idle_sig=1) */
++static struct {
++	unsigned long sig, fd, empty;
++} __attribute__((aligned(64))) idle_sleeps[CONFIG_NR_CPUS];
++
++void os_idle_stats(unsigned long *sig, unsigned long *fd, unsigned long *empty)
++{
++	int i;
++
++	for (*sig = *fd = *empty = 0, i = 0; i < CONFIG_NR_CPUS; i++) {
++		*sig += __atomic_load_n(&idle_sleeps[i].sig, __ATOMIC_RELAXED);
++		*fd += __atomic_load_n(&idle_sleeps[i].fd, __ATOMIC_RELAXED);
++		*empty += __atomic_load_n(&idle_sleeps[i].empty, __ATOMIC_RELAXED);
++	}
++}
++
+ void os_idle_prepare(void)
+ {
+ 	sigset_t set;
+@@ -184,21 +220,45 @@ void os_idle_prepare(void)
+ 
+ 	/*
+ 	 * We need to use signalfd rather than sigsuspend in idle sleep
+-	 * because the IPI signal is a real-time signal that carries data,
++	 * because the IPI signal is blocked while interrupts are off,
+ 	 * and unlike handling SIGALRM, we cannot simply flag it in
+-	 * signals_pending.
++	 * signals_pending. With um_soft_ipi we can: see um_idle_sig.
+ 	 */
+ 	wake_signals = signalfd(-1, &set, SFD_CLOEXEC);
+ 	if (wake_signals < 0)
+ 		panic("Failed to create signal FD, errno = %d", errno);
+ }
+ 
++/*
++ * um_idle_sig=1: asleep is the mask to sleep with, SIGALRM and the IPI open. The
++ * host lets them in and goes to sleep in one step, so one that came since they
++ * were blocked ends it at once. Their handlers have left their notes by then.
++ */
++static int idle_wait_signal(int cpu, const sigset_t *asleep)
++{
++	int which;
++
++	__atomic_store_n(&idle_sleeps[cpu].sig, idle_sleeps[cpu].sig + 1, __ATOMIC_RELAXED);
++	ppoll(NULL, 0, NULL, asleep);
++	if (os_ipi_waiting(cpu))
++		return OS_IDLE_IPI;
++	which = irq_signals_which();
++	if (which & IRQ_WAITS_TIMER)
++		return OS_IDLE_TIMER;
++	/* an IPI whose work an earlier one did, the watchdog's dump: nothing to do */
++	if (!which && !uml_need_resched())
++		__atomic_store_n(&idle_sleeps[cpu].empty, idle_sleeps[cpu].empty + 1,
++				 __ATOMIC_RELAXED);
++	return OS_IDLE_IO;
++}
++
+ /* Why it ended: enum os_idle_why */
+ static int idle_block(void)
+ {
+ 	struct pollfd pfd = { .fd = wake_signals, .events = POLLIN };
+ 	sigset_t set, old;
+-	int soft = ipi_open, why = OS_IDLE_NONE;
++	int soft = ipi_open, why = OS_IDLE_NONE, cpu = uml_curr_cpu();
++	int by_sig = soft && __atomic_load_n(&um_idle_sig, __ATOMIC_RELAXED);
+ 
+ 	/*
+ 	 * Block SIGALRM, SIGIO and SIGCHLD while performing the
+@@ -206,7 +266,8 @@ static int idle_block(void)
+ 	 * IPI signal is already blocked -- or, with um_soft_ipi, is not
+ 	 * (0130): then it is blocked and let in again with these. It must be
+ 	 * for the sleep: the signalfd only shows what is blocked, and one that
+-	 * came just before the sleep would be noted and slept through.
++	 * came just before the sleep would be noted and slept through. With
++	 * um_idle_sig it is for that second reason alone, until ppoll().
+ 	 */
+ 	sigemptyset(&set);
+ 	sigaddset(&set, SIGALRM);
+@@ -225,22 +286,42 @@ static int idle_block(void)
+ 	 * and SIGCHLD go to the whole process, so another CPU's signalfd
+ 	 * would see them too: they are let in for the sleep instead, where
+ 	 * this thread had them on (SIGIO: CPU 0's only), and end it with
+-	 * EINTR, also if they came before it.
++	 * EINTR, also if they came before it. With um_idle_sig all four do.
+ 	 */
+-	if (!uml_need_resched() && !irq_signals_pending()) {
++	if (uml_need_resched() || irq_signals_pending()) {
++		;
++	} else if (by_sig && os_ipi_waiting(cpu)) {
++		/*
++		 * Its signal came since they are blocked, or is about to: the
++		 * sender sets the bit first. No need to sleep until it is here,
++		 * nor to look again and again: a note, as for a new holder.
++		 */
++		os_ipi_recheck(cpu);
++	} else {
+ 		sigset_t asleep = old;
+ 
+-		sigaddset(&asleep, SIGALRM);
+-		if (soft)
+-			sigaddset(&asleep, IPI_SIGNAL);
++		if (by_sig) {
++			sigdelset(&asleep, SIGALRM);
++			sigdelset(&asleep, IPI_SIGNAL);
++		} else {
++			sigaddset(&asleep, SIGALRM);
++			if (soft)
++				sigaddset(&asleep, IPI_SIGNAL);
++		}
+ 		/* no ticks while it sleeps here: the watchdog must not call it stuck */
+ 		if (cohost_wd_on)
+ 			cohost_wd_idle(1);
+-		/* the signalfd says SIGALRM or an IPI, and the IPI has its bit */
+-		if (ppoll(&pfd, 1, NULL, &asleep) < 0)
+-			why = OS_IDLE_IO;
+-		else
+-			why = os_ipi_waiting(uml_curr_cpu()) ? OS_IDLE_IPI : OS_IDLE_TIMER;
++		if (by_sig) {
++			why = idle_wait_signal(cpu, &asleep);
++		} else {
++			__atomic_store_n(&idle_sleeps[cpu].fd, idle_sleeps[cpu].fd + 1,
++					 __ATOMIC_RELAXED);
++			/* the signalfd says SIGALRM or an IPI, and the IPI has its bit */
++			if (ppoll(&pfd, 1, NULL, &asleep) < 0)
++				why = OS_IDLE_IO;
++			else
++				why = os_ipi_waiting(cpu) ? OS_IDLE_IPI : OS_IDLE_TIMER;
++		}
+ 		if (cohost_wd_on)
+ 			cohost_wd_idle(0);
+ 	}

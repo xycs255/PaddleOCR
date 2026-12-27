@@ -2,6 +2,8 @@ package com.xycs.vmbench;
 
 import android.view.Surface;
 import java.io.File;
+import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * 虚拟机的「主机端 GPU」：gfxstream 渲染器（libvmgfx.so，android/gfx）在 App 进程里用手机自己的 GPU
@@ -127,9 +129,10 @@ final class VmGfx {
   private static final int CAP_RECORD = 1, CAP_ROTATE = 2, CAP_MODES = 4, CAP_DEVICES = 8, CAP_CAMERA = 16, CAP_MODEM = 32,
       CAP_VSYNC = 64, CAP_AGES = 128, CAP_SLIDES = 256, CAP_VIB = 512, CAP_CTX = 1024;
 
-  static final String DIRECT_PREF = "directPresent", ONE_GO_PREF = "oneGo", CTX_GUARD_PREF = "ctxGuard";
-  /** 直接送手机的合成器（默认关）、合成和送显一次做完（默认关：每一帧都走它，还没在手机上跑过，出错不会自动退回）、手机建不出图形上下文时重试并照实说（默认开）、快用完时请虚拟机后台的应用放掉（默认开，{@link CtxRelief}）。渲染器库装进来的时候读一次，之后整个进程都不变 */
-  static volatile boolean direct, oneGo, ctxGuard = true, ctxSave = true;
+  static final String DIRECT_PREF = "directPresent", ONE_GO_PREF = "oneGo", CTX_GUARD_PREF = "ctxGuard",
+      POST_ASYNC_PREF = "postAsync";
+  /** 直接送手机的合成器（默认关）、合成和送显一次做完（默认关：每一帧都走它，还没在手机上跑过，出错不会自动退回）、手机建不出图形上下文时重试并照实说（默认开）、快用完时请虚拟机后台的应用放掉（默认开，{@link CtxRelief}）、直接送时不等手机的显卡画完（默认开，只有客户机的 GPU 直接画的整屏才用得上）。渲染器库装进来的时候读一次，之后整个进程都不变 */
+  static volatile boolean direct, oneGo, ctxGuard = true, ctxSave = true, postAsync = true;
   /** 画面接上、断开、换尺寸（可能在界面线程，拿着锁：不能等） */
   static volatile Runnable onSurface;
 
@@ -158,6 +161,8 @@ final class VmGfx {
   static volatile String testModem;
   /** 单测看：现在写哪份日志 */
   static volatile File testLog;
+  /** 测试用：开机时会设给渲染器的环境变量 */
+  static volatile String testEnv;
   /** 单测看：送进虚拟机的每一批事件；null = 不记 */
   static volatile java.util.List<int[]> testInput;
   /** 单测：slideOn 收到的，和 {@link #slides()} 要答的 */
@@ -170,6 +175,7 @@ final class VmGfx {
     testModes = null;
     testVsync = 0;
     testLog = null;
+    testEnv = null;
     testInput = null;
     testSlideOn.clear();
     testSlides = "";
@@ -191,6 +197,7 @@ final class VmGfx {
     if (thread != null && thread.isAlive()) return sock.getPath();
     if (fake != null) {
       if (applied == null) applied = features;
+      testEnv = env().toString();
       return sock.getPath();
     }
     // 渲染器在第一次有虚拟机连上时读这个环境变量初始化，之后整个进程都不变
@@ -242,13 +249,21 @@ final class VmGfx {
     if (fake == null && load()) logFile(f.getPath());
   }
 
+  /** 装渲染器库以前要设的环境变量 */
+  private static Map<String, String> env() {
+    Map<String, String> m = new TreeMap<>();
+    m.put("VMGFX_DIRECT", direct ? "1" : "0");
+    m.put("VMGFX_ONE_GO", oneGo ? "1" : "0");
+    m.put("VMGFX_CTX_GUARD", ctxGuard ? "1" : "0");
+    m.put("VMGFX_CTX_SAVE", ctxSave ? "1" : "0");
+    m.put("VMGFX_POST_ASYNC", postAsync ? "1" : "0");
+    return m;
+  }
+
   private static boolean load() {
     if (loaded) return true;
     try {
-      android.system.Os.setenv("VMGFX_DIRECT", direct ? "1" : "0", true);
-      android.system.Os.setenv("VMGFX_ONE_GO", oneGo ? "1" : "0", true);
-      android.system.Os.setenv("VMGFX_CTX_GUARD", ctxGuard ? "1" : "0", true);
-      android.system.Os.setenv("VMGFX_CTX_SAVE", ctxSave ? "1" : "0", true);
+      for (Map.Entry<String, String> v : env().entrySet()) android.system.Os.setenv(v.getKey(), v.getValue(), true);
     } catch (Exception ignored) {  // 设不上就是默认的
     }
     try {

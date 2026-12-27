@@ -63,6 +63,8 @@ static int um_direct_mode = 2; static bool um_direct_dead; static atomic_long_t 
 #define um_direct_live() (!um_direct_dead)
 static long flt[UM_FLT_KINDS][3];
 static void um_fault_counts(long v[UM_FLT_KINDS][3]) { memcpy(v, flt, sizeof(flt)); }
+static long gfas[GF_MAP_CNTS];
+static void um_gfas_counts(long v[GF_MAP_CNTS]) { memcpy(v, gfas, sizeof(gfas)); }
 static const char *um_fault_kind_name(int k) { static const char *const n[] = { "ref", "again", "anon", "zero", "cowzero", "cow", "file", "mkwrite", "swap", "bad" }; _Static_assert(sizeof(n) / sizeof(*n) == UM_FLT_KINDS, "names"); return n[k]; }
 static unsigned long long os_prof_ns(unsigned long long t) { return t; }
 static unsigned long long os_prof_clock(void) { static unsigned long long t; return t += 1000000; }
@@ -119,6 +121,7 @@ static long fill(long *cnt, long from, long step)
 	for (i = 0; i < 2; i++) for (j = 0; j < KVS_CNTS; j++) cohost_kvm_stat[i].cnt[j] = NEXT;
 	for (i = 0; i < NR_VM_EVENT_ITEMS; i++) { events[0].event[i] = NEXT; events[1].event[i] = 0; }
 	for (i = 0; i < UMD_CNTS; i++) um_direct_cnt[i].c = NEXT;
+	for (i = 0; i < GF_MAP_CNTS; i++) gfas[i] = NEXT;
 	for (i = 0; i < 5; i++) node[i] = NEXT;
 	node[WORKINGSET_REFAULT_ANON] = NEXT;
 	return from;
@@ -176,6 +179,10 @@ static void lines(void)
 		for (i = 0; i < 3; i++) if (strncmp(t.line[14 + HAS_DIRECT + i], PROF_HEAD, strlen(PROF_HEAD)) || strncmp(t.line[14 + HAS_DIRECT + i] + strlen(PROF_HEAD), last[i], strlen(last[i]))) die("no line for %s", last[i]);
 		if (SECTIONS > PROF_LINES) die("%d sections, room for %d", SECTIONS, PROF_LINES);
 		if (HAS_SCHED != HAS_PIN || HAS_SCHED != HAS_SCHED_OR_PIN) die("sched or pin is there, but not in the report");
+		/* graphics buffers, behind the faults they are to be compared with; not a word without one */
+		char gfx[200]; snprintf(gfx, sizeof(gfx), "; gfx maps %ld pages %ld dirty %ld", v[PROF_GFAS + GF_MAPS], v[PROF_GFAS + GF_MAP_PAGES], v[PROF_GFAS + GF_MAP_DIRTY]);
+		if (!strstr(t.line[9], PROF_HEAD "faults ") || !strstr(t.line[9], gfx)) die("no \"%s\": %s", gfx, t.line[9]);
+		{ static struct prof_text u; x = v[PROF_GFAS + GF_MAPS]; v[PROF_GFAS + GF_MAPS] = 0; prof_put_more(&u, v, 0); v[PROF_GFAS + GF_MAPS] = x; if (strstr(u.line[0], "gfx")) die("gfx, and there is none: %s", u.line[0]); }
 		/* nothing is left out, each since the last report */
 #if HAS_DIRECT
 		/* the app reads this one: DirectMap.STAT */

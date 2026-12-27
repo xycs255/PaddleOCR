@@ -57,6 +57,40 @@ public class RefreshEngineTest {
     new File(lib, "boots").delete();
   }
 
+  /** 「合成多留一个周期」：平常开原版系统真的带上，按这次会用到的最高刷新率；安全模式、60 Hz、自己写了的不加 */
+  @Test public void theCompositorGetsMoreTime() throws Exception {
+    kernel("echo 'vinit: fps patch ok'; echo 'vinit: sf timing ok period=8333333 sf=12500000 app=15666666 tight=0'; echo sys.boot_completed=1");
+    assertFalse("默认关", boot().contains("vm.sf."));
+    assertTrue(e.bootSlide, e.bootSlide.endsWith("、合成多留一个周期 关"));
+    store.prefs().edit().putBoolean(SfTiming.PREF, true).putInt("runMode", 1).commit();
+    String b = boot();
+    assertTrue(b, has(b, "vm.sf.depth=8333333") && has(b, "vm.fps.modes=1"));
+    assertTrue(e.bootSlide, e.bootSlide.endsWith("、合成多留一个周期 开"));
+    String d = e.digestNow(c);
+    assertTrue(d, d.contains("==合成服务的时长==\nsf timing ok period=8333333"));
+    e.setRefresh(c, 90);
+    b = boot();
+    assertTrue(b, has(b, "vm.sf.depth=11111111"));
+    e.setRefresh(c, 60);
+    assertFalse(boot().contains("vm.sf."));
+    e.setRefresh(c, 0);
+    store.prefs().edit().putString("extraArgs", "vm.sf.depth=0 vm.sf.tight=1").commit();
+    b = boot();
+    assertTrue(b, has(b, "vm.sf.depth=0") && has(b, "vm.sf.tight=1") && !b.contains("vm.sf.depth=8"));
+    assertTrue(e.bootSlide, e.bootSlide.endsWith("、合成多留一个周期 关"));
+    store.prefs().edit().remove("extraArgs").putInt("runMode", 0).commit();
+    assertFalse("安全模式不带", boot().contains("vm.sf."));
+    store.prefs().edit().putInt("runMode", 1).putBoolean("gpuSelftest", true).commit();
+    assertFalse("自检不带", boot().contains("vm.sf."));
+    store.prefs().edit().remove("gpuSelftest").commit();
+    assertTrue(has(boot(), "vm.sf.depth=8333333"));
+    // 没开成、自动再开的都不带，头一次「原样再开」也不带：万一就是它惹的
+    kernel("echo 'init second stage started'; echo 'Kernel panic - not syncing: z'; exit 134");
+    String[] l = boot().split("\n");
+    assertTrue(l.length + "", l.length > 2 && has(l[0], "vm.sf.depth=8333333"));
+    for (int i = 1; i < l.length; i++) assertFalse(l[i], l[i].contains("vm.sf."));
+  }
+
   /** 开一次机，返回命令行 */
   private String boot() throws Exception {
     new File(lib, "boots").delete();
@@ -137,6 +171,19 @@ public class RefreshEngineTest {
     e.setRunMode(1);
     assertEquals(120, e.refreshView(c).want);
     assertTrue(has(boot(), "androidboot.qemu.vsync=120"));
+  }
+
+  /** 渲染器的开关在原版的路上真的设上了；厂商系统的在 RomTrialEngineTest */
+  @Test public void theRendererIsToldNotToWaitForTheGpu() throws Exception {
+    kernel("echo sys.boot_completed=1");
+    boot();
+    assertTrue(VmGfx.testEnv, VmGfx.testEnv.contains("VMGFX_POST_ASYNC=1"));
+    store.prefs().edit().putBoolean(VmGfx.POST_ASYNC_PREF, false).commit();
+    StoreFixture.reopen();  // 重开 App 后生效
+    e = VmEngine.get(RuntimeEnvironment.getApplication());
+    c = e.store.find(c.id);
+    boot();
+    assertTrue(VmGfx.testEnv, VmGfx.testEnv.contains("VMGFX_POST_ASYNC=0"));
   }
 
   @Test public void theUsersOwnArgumentWins() throws Exception {

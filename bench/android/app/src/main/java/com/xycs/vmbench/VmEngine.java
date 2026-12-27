@@ -115,7 +115,7 @@ public final class VmEngine {
   private static final int MAX_LOG_CHARS = 300_000;
   private static final int BOOT_HEAD_CHARS = 40_000;
   private static final java.util.regex.Pattern KEY_LINE = java.util.regex.Pattern.compile(
-      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/(?:system/etc/init/hw|init\\.rc)|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done|VMGPU |图形方式：|vinit: GPU 直通|kgslpt: |vinit: (?:fps|hwc3|vsync|rom) |vinit: 失败|屏幕刷新率：|系统文件直接映射：|um_direct: ");
+      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/(?:system/etc/init/hw|init\\.rc)|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done|VMGPU |图形方式：|vinit: GPU 直通|kgslpt: |vinit: (?:fps|hwc3|vsync|rom|sf) |vinit: 失败|屏幕刷新率：|系统文件直接映射：|um_direct: ");
   /** 日志页「出错」里列的行 */
   public static final java.util.regex.Pattern ERR_LINE = java.util.regex.Pattern.compile(
       "Kernel panic|BUG:|Oops|FATAL|InitFatalReboot|received signal|exited with status [1-9]|失败|出错|崩溃|注意：|Segmentation fault|Unable to|cannot |Failed to mount|G2 [a-z0-9_.]+ FAIL|VMGPU FAIL");
@@ -192,6 +192,7 @@ public final class VmEngine {
   /** 开发者选项的「和真机对比」。有它自己的线程，不占 job：中间要开虚拟机 */
   public final GapBench gap = new GapBench(this);
   public final SlideTest slideTest = new SlideTest(this);
+  final SfTiming.Watch sf = new SfTiming.Watch(this);
   public final RomImport romImport;
   // 复制 / 修补等后台活：同时只有一件（runJob）。jobAll > 0 时有进度；jobCancel 由做事的代码在循环里看
   public volatile String job;
@@ -543,6 +544,7 @@ public final class VmEngine {
     VmGfx.oneGo = store.prefs().getBoolean(VmGfx.ONE_GO_PREF, false);
     VmGfx.ctxGuard = store.prefs().getBoolean(VmGfx.CTX_GUARD_PREF, true);
     VmGfx.ctxSave = store.prefs().getBoolean(CtxRelief.PREF, true);
+    VmGfx.postAsync = store.prefs().getBoolean(VmGfx.POST_ASYNC_PREF, true);
     clip = new GuestClip(shareDir(), new GuestClip.Io() {
       @Override
       public Object session() {
@@ -1160,7 +1162,7 @@ public final class VmEngine {
     String gs = gpuPassSection(c, LogDigest.MAX_CHARS - 9000 - ds.length() - cs.length() - co.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0));
     if (gs != null) co = gs + co;
     co = ds + co;
-    if (mine && c.id.equals(refreshVm)) co = RefreshRate.digest(refresh.view(vm != null)) + co;
+    if (mine && c.id.equals(refreshVm)) co = RefreshRate.digest(refresh.view(vm != null)) + sf.section() + co;
     co = cs + co;
     String gp = gpuSection(LogDigest.GPU_BUDGET);
     String gc = gpuCSection(LogDigest.GPU_C_BUDGET);
@@ -2942,6 +2944,7 @@ public final class VmEngine {
     l.add(PhoneVsync.TITLE, "1".equals(RunMode.knobValue(cmd, VSYNC_KEY)), !p.getBoolean(PhoneVsync.PREF, false) ? "开关没开" : Carried.first(sw, back, !gfx || !VmGfx.canVsync() ? "图形渲染器不支持" : "附加内核参数里写了别的"));
     l.add(RunMode.JIT_TITLE, RunMode.hasKey(cmd, RunMode.JIT_ARG), bpfJit() == 0 ? "开关没开" : Carried.first(sw, back));
     l.add(GuestDefaults.BATTERY_TITLE, RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG), !wantsBattery() ? "开关没开" : Carried.first(sw, d.off.contains(BootDoctor.Remedy.BATTERY) ? back : null, leftOut(GuestDefaults.BATTERY_ARG) ? "启动参数太长" : "读不到手机的电量"));
+    l.add(SfTiming.TITLE, !SfTiming.off(cmd), !p.getBoolean(SfTiming.PREF, false) ? "开关没开" : Carried.first(sw, mode, back, !d.tried.isEmpty() ? "这次在自动恢复" : null, leftOut(SfTiming.ARG) ? "启动参数太长" : "刷新率不高于 " + SfTiming.MIN_HZ + "，或者不到安卓 14"));
     l.add("传感器", dev.mask != 0, !DevHub.REAL.equals(c.sensors) ? "这台没打开" : Carried.first(maker ? "厂商系统不带" : null, test, back, leftOut("vm.sensors") ? "启动参数太长" : "手机没有，或者图形渲染器不支持"));
     l.add("相机", cam.lens != 0, CamHub.OFF.equals(c.camera) ? "这台没打开" : Carried.first(maker ? "厂商系统不带" : null, test, back, leftOut("vm.camera") ? "启动参数太长" : !CamHub.works(guestApi) ? "这个安卓版本不支持" : "手机没有，或者图形渲染器不支持"));
     l.add("震动", RunMode.hasKey(cmd, VibHub.ARG), Carried.first(test, back, noBuzz, "启动参数太长"));
@@ -3071,6 +3074,14 @@ public final class VmEngine {
     List<String> opt = new ArrayList<>();
     if (gpu && !gpuDebug().isEmpty()) opt.add(GpuPass.DEBUG_KEY + "=" + gpuDebug());
     if (netSock != null && c.adbForward) opt.add("vm.prop.service.adb.tcp.port=5555");
+    // 给合成服务多留一个周期（开发者选项，默认关）。原版和厂商系统都带，厂商系统没开成就先放下（MakerExtras）；自己试、自检、测速、自动恢复和安全模式不带。
+    // 「原样再开」那次也不带（它只记在 tried 里）：合成服务要是因为这个中止，自动恢复就只会原样再开一次
+    sf.boot();
+    boolean retry = !doctor.off.isEmpty() || !doctor.tried.isEmpty();
+    String depth = SfTiming.arg(store.prefs().getBoolean(SfTiming.PREF, false) && everyday && (rom == null || extras.allowed())
+        && gfxSock != null && "all".equals(RunMode.finalPolicy(cmd, ex)), guestApi, SfTiming.top(refresh.view(true)));
+    if (depth != null && retry) note(SfTiming.TITLE + "：这次在自动恢复，不带它。这样能开、平常又开不了，就把它关掉");
+    else if (depth != null) opt.add(depth);
     // 这一项只能走命令行：init 没看到它就先设成 unknown，文件盖不住
     if (id != null && rom == null && !id.get(Identity.Field.BOOTLOADER).isEmpty()) opt.add("androidboot.bootloader=" + id.get(Identity.Field.BOOTLOADER));
     if (store.prefs().getBoolean(GuestDefaults.PREF_LOCALE, true)) {
@@ -3109,7 +3120,7 @@ public final class VmEngine {
       wifiNo = "启动参数太长，放不下";
     }
     if (rom != null) extras.begin(c, !switches ? 0 : (vsyncGiven || !RunMode.hasKey(cmd, VSYNC_KEY) ? 0 : MakerExtras.VSYNC)
-        | (jit == 0 || RunMode.hasKey(ex, RunMode.JIT_ARG) ? 0 : MakerExtras.JIT) | (RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG) || !RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG) ? 0 : MakerExtras.BATTERY));
+        | (jit == 0 || RunMode.hasKey(ex, RunMode.JIT_ARG) ? 0 : MakerExtras.JIT) | (RunMode.hasKey(ex, SfTiming.ARG) || !RunMode.hasKey(cmd, SfTiming.ARG) ? 0 : MakerExtras.SF) | (RunMode.hasKey(ex, GuestDefaults.BATTERY_ARG) || !RunMode.hasKey(cmd, GuestDefaults.BATTERY_ARG) ? 0 : MakerExtras.BATTERY));
     else extras.begin(c, 0);
     String tn = tune.boot(rom == null && !noAccel, store.prefs().getBoolean("accelWait", false), store.memMb(c), guestApi, cmd, ex);
     if (tn != null) note(tn);
@@ -3163,7 +3174,7 @@ public final class VmEngine {
     }
     String an = RunMode.accelNote(cmd);
     bootAccel = an == null ? null : an + (co ? "" : "；注意：这次不是同址模式，这些参数不起作用");
-    bootSlide = SlideTest.bootSet(cmd, rom != null, boost.now(), refresh.view(true).pin, bootLean, bootExtra);
+    bootSlide = SlideTest.bootSet(cmd, rom != null, boost.now(), refresh.view(true).pin, bootLean, bootExtra) + SfTiming.note(cmd);
     if (an != null) {
       String al = "同址加速：" + bootAccel;
       writeLog(al);
@@ -5346,6 +5357,7 @@ public final class VmEngine {
     if (line.contains(HOST_KILLED)) hostKilled = true;
     ksuSafe.line(line);
     refreshLine(line);
+    sf.line(line);
     if (line.startsWith(WifiDrops.DOWN)) wifiDropped(c);
     String vs = phoneVsync.line(line);
     if (vs != null) note(vs.isEmpty() ? "跟着手机的屏幕刷新：开始了" : "跟着手机的屏幕刷新：没用上" + vs + "，虚拟机按自己的来");
@@ -5432,6 +5444,7 @@ public final class VmEngine {
         phone.booted(batteryBy);
         refresh.booted();
         if (!trialBoot) memGive.booted();
+        if (!trialBoot) sf.booted();
         ctxRelief.booted();
         if (c.clipSync) clip.start();
         if (dev.mask != 0) onceBooted("自动旋转没关掉", KEEP_PORTRAIT);

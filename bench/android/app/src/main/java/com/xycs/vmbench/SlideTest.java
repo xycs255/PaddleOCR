@@ -184,6 +184,7 @@ public final class SlideTest {
   private void work(int me, Display d) {
     boolean down = false;
     try {
+      e.sf.now();  // 漏帧的数：倒数时记一次，做完再记一次，差就是这 20 秒的
       for (int i = COUNT_SEC; i > 0; i--) {
         left = i;
         e.changed();
@@ -247,6 +248,7 @@ public final class SlideTest {
     if (p.getString("slideTest", null) != null) w.putString("slideTestOld", p.getString("slideTest", null));
     w.putString("slideTest", r.save()).apply();
     e.note("滑动测试：" + r.verdict());
+    e.sf.now();
     seq++;
     why = null;
     state = IDLE;
@@ -264,7 +266,7 @@ public final class SlideTest {
   /** 会影响滑动的设置，写正在用的：重开 App、下次开机才生效的那些，设置里现在选的不一定是它 */
   String settings() {
     SharedPreferences p = e.store.prefs();
-    return "合成和送显一次做完 " + on(VmGfx.oneGo) + "、直接送手机的合成器 " + on(VmGfx.direct)
+    return "合成和送显一次做完 " + on(VmGfx.oneGo) + "、直接送手机的合成器 " + on(VmGfx.direct) + (VmGfx.direct ? "（不等显卡 " + on(VmGfx.postAsync) + "）" : "")
         + "、触摸不攒批 " + on(p.getBoolean(VmScreen.TOUCH_NOW_PREF, true)) + "、触摸带上真实的时间 " + on(p.getBoolean(VmScreen.TOUCH_AGE_PREF, true))
         + "、虚拟机 " + e.guestVsyncHz() + " Hz；" + e.bootSlide + e.direct.slideNote();
   }

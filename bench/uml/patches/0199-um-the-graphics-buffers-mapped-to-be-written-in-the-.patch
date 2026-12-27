@@ -1,0 +1,114 @@
+Subject: [PATCH] um: the graphics buffers mapped to be written, in the "faults" line of the profile
+
+Whether um_gfas_dirty=1 does any good shows in the faults of the same half minute, so say
+it there, since the last report as all of it, and nothing if there was none:
+
+  cohost: profile faults ref ... mmaps 20307; gfx maps <n> pages <n> dirty <n>
+
+maps:  shared writable mappings of /dev/goldfish_address_space
+pages: theirs
+dirty: those that a write does not fault on
+
+With um_gfas_dirty=0 "ref" is about "pages" while a video is decoded, if the buffers are
+what faults; with 1 "dirty" is "pages" and "ref" goes. If "dirty" is large and "ref" stays,
+the faults come from somewhere else.
+
+/proc/gfpipe_stats counts from the last write to it, the profile's counters go on.
+
+diff --git a/arch/um/drivers/goldfish_pipe_kern.c b/arch/um/drivers/goldfish_pipe_kern.c
+index c87d84d6d..3cb20c216 100644
+--- a/arch/um/drivers/goldfish_pipe_kern.c
++++ b/arch/um/drivers/goldfish_pipe_kern.c
+@@ -45,6 +45,7 @@
+ #include <irq_kern.h>
+ #include <os.h>
+ #include <asm/gfvsync.h>
++#include <asm/um_gfas.h>
+ #include "goldfish_pipe.h"
+ 
+ #define TX_CHUNK	(256 * 1024)
+@@ -251,12 +252,19 @@ static void gf_rx_free(struct list_head *pieces)
+ }
+ static atomic64_t gf_eagain;
+ static atomic64_t gf_fetches, gf_fetch_bytes, gf_fetch_bad;
+-/* gfas_mmap(): shared writable mappings, their pages, and how many of those began dirty */
+-enum { GF_MAPS, GF_MAP_PAGES, GF_MAP_DIRTY, GF_MAP_CNTS };
++/* gfas_mmap(): enum um_gfas_cnt */
+ static atomic64_t gf_maps[GF_MAP_CNTS];		/* these only grow */
+ static s64 gf_maps_from[GF_MAP_CNTS];		/* at the last write to gfpipe_stats */
+ core_param(gfpipe_rt, gf_rt, bool, 0444);
+ 
++void um_gfas_counts(long v[GF_MAP_CNTS])
++{
++	int i;
++
++	for (i = 0; i < GF_MAP_CNTS; i++)
++		v[i] = atomic64_read(&gf_maps[i]);
++}
++
+ static const char *const gf_fine_names[6] = { "<0.1ms", "<0.3ms", "<1ms", "<3ms", "<10ms", ">=10ms" };
+ static const char *const gf_coarse_names[6] = { "<1ms", "<3ms", "<10ms", "<30ms", "<100ms", ">=100ms" };
+ static struct gf_hist *const gf_hists[4] = { &gf_h_rx, &gf_h_wake, &gf_h_read, &gf_h_tx };
+diff --git a/arch/um/include/asm/um_gfas.h b/arch/um/include/asm/um_gfas.h
+new file mode 100644
+index 000000000..1801e76ce
+--- /dev/null
++++ b/arch/um/include/asm/um_gfas.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __ASM_UM_GFAS_H
++#define __ASM_UM_GFAS_H
++
++/*
++ * drivers/goldfish_pipe_kern.c: shared writable mappings of graphics buffers so far, their
++ * pages, and how many of those began dirty, so that no write to them faults (um_gfas_dirty=).
++ */
++enum um_gfas_cnt { GF_MAPS, GF_MAP_PAGES, GF_MAP_DIRTY, GF_MAP_CNTS };
++
++#ifdef CONFIG_UML_GOLDFISH_PIPE
++extern void um_gfas_counts(long v[GF_MAP_CNTS]);
++#else
++static inline void um_gfas_counts(long v[GF_MAP_CNTS]) { }
++#endif
++
++#endif
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+index 8b375ae59..291284a83 100644
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -83,6 +83,7 @@
+ #include <asm/sections.h>
+ #include <asm/tlbflush.h>
+ #include <asm/um_fault.h>
++#include <asm/um_gfas.h>
+ #include <asm/um_launch.h>
+ #include <cohost_prof.h>
+ #include <os.h>
+@@ -1378,6 +1379,8 @@ enum {
+ 	PROF_KVM,			/* + KVS_*, the kernel process, and once more, the borrowers */
+ 	PROF_KVM_END = PROF_KVM + 2 * KVS_CNTS - 1,
+ 	PROF_KVM_LOGGED, PROF_KVM_LOGGED_PAGES,
++	PROF_GFAS,			/* + enum um_gfas_cnt */
++	PROF_GFAS_END = PROF_GFAS + GF_MAP_CNTS - 1,
+ 	/* mm/: pages, but for the stalls and the major faults */
+ 	PROF_SCAN_KSWAPD, PROF_STEAL_KSWAPD, PROF_SCAN_DIRECT, PROF_STEAL_DIRECT,
+ 	PROF_REFAULT_FILE, PROF_REFAULT_ANON, PROF_STALLS, PROF_MAJFAULT, PROF_SWPIN, PROF_SWPOUT,
+@@ -1435,6 +1438,7 @@ static void prof_cnt_read_more(long *v)
+ 		v[PROF_KVM + i] = READ_ONCE(cohost_kvm_stat[i / KVS_CNTS].cnt[i % KVS_CNTS]);
+ 	v[PROF_KVM_LOGGED] = os_cohost_kvm_logged();
+ 	v[PROF_KVM_LOGGED_PAGES] = READ_ONCE(cohost_kvm_logged_pages);
++	um_gfas_counts(&v[PROF_GFAS]);
+ 	v[PROF_SCAN_KSWAPD] = global_node_page_state(PGSCAN_KSWAPD);
+ 	v[PROF_STEAL_KSWAPD] = global_node_page_state(PGSTEAL_KSWAPD);
+ 	v[PROF_SCAN_DIRECT] = global_node_page_state(PGSCAN_DIRECT);
+@@ -1646,6 +1650,10 @@ static void prof_put_more(struct prof_text *t, const long *v, int buf)
+ 	}
+ 	prof_item(t, "; host mmaps %ld; lazy %ld; around pages %ld mmaps %ld", v[PROF_MMAPS],
+ 		  v[PROF_LAZY], v[PROF_AROUND_PAGES], v[PROF_AROUND_MMAPS]);
++	/* graphics buffers mapped to be written: without "dirty" each page is a "ref" and an mmap() more */
++	if (v[PROF_GFAS + GF_MAPS])
++		prof_item(t, "; gfx maps %ld pages %ld dirty %ld", v[PROF_GFAS + GF_MAPS],
++			  v[PROF_GFAS + GF_MAP_PAGES], v[PROF_GFAS + GF_MAP_DIRTY]);
+ #ifdef CONFIG_UML_DIRECT
+ 	/* um_direct: PTEs/faults; what went the old way, and why; how long faults slept for the disk */
+ 	if (um_direct_mode) {

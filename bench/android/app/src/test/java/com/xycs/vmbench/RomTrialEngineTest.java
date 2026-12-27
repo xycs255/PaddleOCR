@@ -395,6 +395,53 @@ public class RomTrialEngineTest {
     assertFalse("没到过桌面的，一次就算", e.extras.allowed());
   }
 
+  /** 渲染器的开关在厂商系统的路上也真的设上了：自己试的、平常开的，关了也关得掉。原版的在 RefreshEngineTest */
+  @Test public void theRendererIsToldNotToWaitForTheGpu() throws Exception {
+    kernel(UP + "fine; " + DESK + SIT);
+    trial();
+    until("到桌面", () -> boots().length == 1 && e.booted());
+    assertTrue(VmGfx.testEnv, VmGfx.testEnv.contains("VMGFX_POST_ASYNC=1"));
+    e.shutdown();
+    off();
+    e.store.prefs().edit().putBoolean(VmGfx.POST_ASYNC_PREF, false).commit();
+    open();
+    VmGfx.testEnv = null;
+    kernel(UP + "exit 3");
+    e.start(c);
+    off();
+    assertTrue(VmGfx.testEnv, VmGfx.testEnv.contains("VMGFX_POST_ASYNC=0"));
+  }
+
+  /** 「合成多留一个周期」：厂商系统平常开机也真的带上，自己试的那几次不带 */
+  @Test public void theCompositorGetsMoreTimeOnAMakerSystem() throws Exception {
+    RefreshShadow.modes(60, 90, 120.00001f);
+    e.store.prefs().edit().putBoolean(SfTiming.PREF, true).putInt("runMode", 1).commit();
+    kernel(UP + "fine; " + DESK + SIT);
+    trial();
+    until("到桌面", () -> boots().length == 1 && e.booted());
+    assertFalse(boots()[0], boots()[0].contains("vm.sf."));
+    e.shutdown();
+    off();
+    kernel(UP + "exit 3");
+    e.start(c);
+    off();
+    assertTrue(boots()[0], (boots()[0] + " ").contains(" vm.sf.depth=8333333 "));
+    e.store.prefs().edit().putInt("runMode", 0).commit();
+    kernel(UP + "exit 3");
+    e.start(c);
+    off();
+    assertFalse("安全模式不带", boots()[0].contains("vm.sf."));
+    // 写错会让合成服务起不来：头一次没开成就放下它，马上再开一次；用户再动开关才重新试
+    e.extras.forget();
+    e.store.prefs().edit().putInt("runMode", 1).commit();
+    kernel(UP + "case \"$*\" in *vm.sf.depth*) exit 3;; esac; fine; " + DESK + SIT);
+    e.start(c);
+    until("自己再开一次就到了", () -> boots().length == 2 && e.booted());
+    assertTrue(boots()[0].contains(" vm.sf.depth=") && !boots()[1].contains("vm.sf."));
+    assertTrue(e.extras.note(), e.extras.note().contains("「" + SfTiming.TITLE + "」头一次带着就没开好"));
+    assertTrue(carried(), carried().contains(SfTiming.TITLE) && carried().contains("上次带着没开好，厂商系统先不带"));
+  }
+
   /** 「不带写死的停用名单」只管自己试的那几次：平常开机照样停掉，不然电池调度会一直崩、一直被拉起来 */
   @Test public void theBuiltInStopsStayOnInDailyUse() throws Exception {
     e.store.prefs().edit().putBoolean(VmEngine.NO_STOPS_PREF, true).commit();

@@ -87,5 +87,6 @@ final class SlideWatch {
       e.logOnly(SlideLog.PREFIX + l);
       e.slideTest.got(l);
     }
+    e.sf.slid(s.split("\n").length);
   }
 }

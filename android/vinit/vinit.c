@@ -30,6 +30,7 @@
 // 手机的 vsync；GPU 直通时也要改它（等栅栏）；厂商系统另改两条，调亮度不再回「不支持」（vm.hwc.bright=0 不改）。见 hwc_patch()。
 // 振动：vm.vib=<手机的马达会什么> 时把底座的振动服务换成 vmvib，见 vibrator()。
 // 压缩内存：vm.zram=<MB> 时把 zram0 建成交换区，见 zram.h。
+// 给合成服务多留一个周期：vm.sf.depth=<一个周期几纳秒> 时加七条属性，见 sftiming.h。
 //
 // 编译：静态链接（它运行在虚拟机里，用什么 C 库都行）。
 // 出错时打印原因并停住，不让内核 panic 刷掉日志。
@@ -294,6 +295,7 @@ static void rom_props(const char *extra, size_t used);   // 见 rom.h
 static void rom_waves(char *out, size_t sz);
 static void rom_waves_on(void);
 static void id_props(const char *extra, size_t used);    // 见 id.h
+static size_t sf_timing(char *out, size_t sz, size_t used);   // 见 sftiming.h
 
 // 内核命令行里的 vm.prop.<名字>=<值>：追加到 vendor 的 build.prop（拷到 tmpfs 再绑定，镜像不改）。
 // 用来按运行环境调参数，例如云端软件模拟太慢时放宽 apexd 等 dm 设备的超时。
@@ -327,6 +329,7 @@ static void prop_overrides(void) {
     }
 
     if (old_api) used = old_props(extra, sizeof extra, used);
+    used = sf_timing(extra, sizeof extra, used);
 
     // 写进 system 和 vendor 两份 build.prop：vendor 里的属性 init 按 vendor_init 的权限检查，
     // 万一哪个属性不让 vendor 设，system 那份（按 init 的权限）也能生效
@@ -1729,6 +1732,7 @@ static void old_env(void) {
 
 #include "id.h"    // 手机信息 /id/props
 #include "zram.h"  // 压缩内存 vm.zram=<MB>
+#include "sftiming.h"  // 给合成服务多留一个周期 vm.sf.depth=<纳秒>
 
 static const char FSTAB[] =
     "# 虚拟机用的 fstab（vinit 生成），system/vendor/product/system_ext/system_dlkm/metadata 已在第一阶段挂好\n"

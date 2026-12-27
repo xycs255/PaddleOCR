@@ -14,7 +14,7 @@ import org.junit.Test;
 public class SlideLogTest {
   /** 和 android/gfx/test/slidelog_test.cpp 的 line() 是同一行：改格式两边一起改 */
   static final String LINE = "n=3 ms=1008 hold=499 real=1 want=60 got=60 miss=2 drop=0 same=0 crowd=3 idle=0 pause=0:0 unk=0 cut=0 late=1 "
-      + "gap=16.7/16.7/41.7/41.7 first=25 come=16.7 see=11 hz=60/120/120/60 why=gpu:1 bad=341:41.7:gpu:16.7:0.2:1.0:0.5:33.0:3.3";
+      + "gap=16.7/16.7/41.7/41.7 first=25 come=16.7 see=11 hz=60/120/120/60 part=0.0/0.0,1.0/1.0,0.0/0.0 why=gpu:1 bad=341:41.7:gpu:16.7:0.2:1.0:0.5:33.0:3.3";
 
   static String line(int n, int want, int miss, String why, double max) {
     int late = 0;
@@ -44,6 +44,22 @@ public class SlideLogTest {
     assertTrue(t, t.contains("该有 60 帧，上屏 60，少了 2，手机丢 0；间隔超过 1.5 帧 1 次（显卡 1），挤在一起（不到半帧）3 次；手指动到画面动 25 ms"));
     assertTrue(t, t.contains("3) 1 秒 60/60｜16.7 16.7 41.7 41.7｜显卡 1｜虚拟机 60，手机屏幕 120，渲染器定时 60 Hz"));
     assertTrue(t, t.contains(" 341：41.7｜16.7 0.2 1 0.5 33 3.3｜显卡"));
+  }
+
+  /** 渲染器画一帧的三份：新的行里有，老的没有，两种都认 */
+  @Test public void whereTheRenderersTimeGoes() {
+    SlideLog l = new SlideLog();
+    String old = LINE.replace(" part=0.0/0.0,1.0/1.0,0.0/0.0", "");
+    assertNull(SlideLog.parse(old).part);
+    l.add(old);
+    assertFalse(text(l), text(l).contains("等显卡"));
+    l.add(LINE.replace("part=0.0/0.0,1.0/1.0,0.0/0.0", "part=0.0/7.5,1.2/2.0,6.4/9.0"));
+    assertEquals(6.4, SlideLog.parse(LINE.replace("1.0/1.0,0.0/", "1.0/1.0,6.4/")).part[4], 0);
+    assertTrue(text(l), text(l).contains("\n渲染器画一帧（每次的中位、九成，取居中的，毫秒）：等空缓冲 0/7.5，CPU 1.2/2，等显卡 6.4/9\n"));
+    l.add(LINE);
+    l.add(LINE);
+    assertTrue(l.draws(), l.draws().endsWith("等空缓冲 0/0，CPU 1/1，等显卡 0/0"));
+    assertNull("断了的", SlideLog.parse(LINE.replace(",0.0/0.0", ",0.0")));
   }
 
   /** 说是 60 Hz，虚拟机却每 8.3 毫秒交一帧：刷新率没对上，要说出来 */

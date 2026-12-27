@@ -6,6 +6,7 @@
 #   asfetch: the host gets the bytes it asks for, many at once and between the messages of other pipes; blocks given back
 #            meanwhile, wrong offsets and lengths, both directions of the socket full, a slow host, one that goes away, and
 #            vmalloc pages this process has not mapped yet: to the host without a fault, from it with a retry (0138).
+#   gfxdirty: um_gfas_dirty= (0198, 0199), check-gfxdirty.sh, which can be run by itself.
 # The functions are cut out of goldfish_pipe_kern.c and goldfish_pipe_user.c unchanged. Never boots anything.
 #
 # usage: bash bench/uml/tests/asblock/check-asblock.sh [outdir]     (default: a mktemp -d)
@@ -65,3 +66,6 @@ broken no-reference "$noref" cut.inc
 broken answered-by-gfpiped 's/queue_work(system_dfl_wq, &f->work)/gf_fetch_work(\&f->work)/' cut.inc
 broken sent-from-its-vmalloc-address 's/n = fetch && is_vmalloc_addr/n = !fetch \&\& is_vmalloc_addr/' cut.inc
 broken no-retry-after-EFAULT 's/^\(#define GF_EFAULT_TRIES\).*/\1 0/' user.inc
+
+# um_gfas_dirty= (0198, 0199)
+[ ! -e "$S/../include/asm/um_gfas.h" ] || bash "$HERE/check-gfxdirty.sh" "$OUT/gfxdirty"
