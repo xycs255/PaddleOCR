@@ -69,7 +69,7 @@ final class GuestRefresh {
       + "sf() { dumpsys SurfaceFlinger --displays 2>/dev/null | sed -n 's/.*activeMode[^{]*{fps=\\([0-9]*\\)[^{]*{id=[0-9]*, .*vsyncRate=\\([0-9]*\\).*/\\2 \\1/p' | head -n 1; }\n"
       + "hz() { set -- $(sf); if [ -z \"$2\" ]; then hz0; else echo $1; fi; }\n";
   /**
-   * {@link #ADOPT_PREF}：上面那一行在有的厂商系统上什么也读不出（v166，一加 15），所以多两条路，开头先看用哪条，免得每问一次都白试：
+   * {@link #ADOPT_PREF}：上面那一行在有的厂商系统上什么也读不出（v166，PLR110），所以多两条路，开头先看用哪条，免得每问一次都白试：
    * 显示服务（dumpsys display）的 mActiveSfDisplayMode 和 mActiveRenderFrameRate；再不行只有 --latency，它说的可能只是「按多少帧画」，
    * 所以后面多写一个 latency。都没有就什么也不输出。
    */

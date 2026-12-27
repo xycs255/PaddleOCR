@@ -58,7 +58,7 @@ public class SlideLogTest {
     assertFalse(text(l), text(l).contains("快得多"));
   }
 
-  /** v166 一加 15 的 13 次滑动，原文 */
+  /** v166 PLR110 的 13 次滑动，原文 */
   private static final String[] V166 = {
       "n=1 ms=1089 hold=88 real=1 want=57 got=27 miss=30 drop=0 same=8 crowd=0 idle=0 pause=0:0 unk=0 cut=0 late=7 gap=16.6/58.0/207.1/207.1 first=161 come=18.2 see=01 hz=60/120/120/60 why=app:4,guest:3 bad=410:207.1:app:199.8:0.1:1.0:0.9:0.1:16.8,617:207.1:app:208.4:0.0:0.8:0.5:1.1:15.2,351:58.0:app:61.3:0.0:0.4:0.4:1.2:9.6,302:49.7:guest:49.5:0.1:0.5:0.6:0.7:12.8,211:33.1:guest:38.2:0.1:0.3:0.7:0.9:10.9",
       "n=2 ms=749 hold=80 real=1 want=41 got=41 miss=5 drop=0 same=0 crowd=4 idle=0 pause=0:0 unk=0 cut=0 late=5 gap=16.6/24.9/24.9/24.9 first=-1 come=16.7 see=11 hz=60/120/120/60 why=app:1,beat:4 bad=459:24.9:beat:19.1:0.0:0.3:0.5:1.3:17.0,426:24.9:beat:18.4:0.0:0.7:0.7:0.9:17.4,542:24.9:beat:20.2:0.0:0.5:0.5:1.2:16.2,691:24.9:beat:17.9:0.0:0.5:0.4:1.3:17.0,658:24.9:app:21.9:0.1:0.6:0.5:1.3:14.1",

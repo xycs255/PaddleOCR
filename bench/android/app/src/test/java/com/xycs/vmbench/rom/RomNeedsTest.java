@@ -59,9 +59,10 @@ public class RomNeedsTest {
       assertEquals(k, RomNeeds.Tier.IGNORE, n.tier);
       assertTrue(n.say, n.say.endsWith("查不到就走") && n.basis.contains("v165、v166"));
     }
-    // 一直有人在找它，写成「不用管」就看不见了，所以走 RomWhy.FIXED；另一个日志里没出现过，不猜
+    // 一直有人在找它，写成「不用管」就看不见了，所以走 RomWhy.FIXED。
+    // 相机的那个（真名是 ICameraRfiService）v165、v166 各找过一次，会不会等没有核过，不猜
     assertNull(RomNeeds.of("oplusnetworkstack"));
-    assertNull(RomNeeds.of("vendor.x.ICameraRfi/default"));
+    for (String k : new String[] {"vendor.x.ICameraRfi/default", "vendor.oplus.hardware.camera_rfi.ICameraRfiService/default"}) assertNull(k, RomNeeds.of(k));
     Set<String> lean = new HashSet<>(java.util.Arrays.asList(RomSlot.LEAN_PROPS));
     assertTrue(lean.contains("ro.radio.noril=true") && lean.contains("persist.sys.ocenter.enable=false"));
     assertEquals(RomNeeds.Tier.IGNORE, RomNeeds.of("a.ICharger/default").tier);
