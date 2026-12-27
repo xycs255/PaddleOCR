@@ -1,0 +1,72 @@
+Subject: [PATCH] um: vector: close the device and open it again
+
+Android opened eth1 once, during boot, and never closed it. As a Wi-Fi interface it
+goes down and up all the time: Wi-Fi off and on, a new random address, a restart of
+the vendor's service. That had never been looked at:
+
+- Packets still in the transmit queue were freed at the close without a word to BQL,
+  which counted them as on their way for ever. With more than the limit of them the
+  reopened device sent nothing until the transmit watchdog. netdev_reset_queue() at
+  the open.
+- timer_delete() does not wait for a timer that runs on another CPU, and that one
+  schedules the NAPI which the next lines take away. timer_delete_sync(), and
+  cancel_work_sync() for the watchdog's work: it resets BQL, and after a reopen that
+  is under packets of the new round.
+- The pointers to the freed queues stayed. ethtool may ask a device that is down for
+  its ring sizes and statistics. NULL them, and answer with zeros.
+
+diff --git a/arch/um/drivers/vector_kern.c b/arch/um/drivers/vector_kern.c
+index d92451f33..c833a1e6c 100644
+--- a/arch/um/drivers/vector_kern.c
++++ b/arch/um/drivers/vector_kern.c
+@@ -1108,7 +1108,9 @@ static int vector_net_close(struct net_device *dev)
+ 	struct vector_private *vp = netdev_priv(dev);
+ 
+ 	netif_stop_queue(dev);
+-	timer_delete(&vp->tl);
++	/* both may be running now, and nothing of what they use is left below */
++	timer_delete_sync(&vp->tl);
++	cancel_work_sync(&vp->reset_tx);
+ 
+ 	vp->opened = false;
+ 
+@@ -1148,6 +1150,12 @@ static int vector_net_close(struct net_device *dev)
+ 		destroy_queue(vp->rx_queue);
+ 	if (vp->tx_queue != NULL)
+ 		destroy_queue(vp->tx_queue);
++	/* an open that fails half way comes here again, and ethtool asks a device that is down, too */
++	vp->transport_data = NULL;
++	vp->header_rxbuffer = NULL;
++	vp->header_txbuffer = NULL;
++	vp->rx_queue = NULL;
++	vp->tx_queue = NULL;
+ 	kfree(vp->fds);
+ 	vp->fds = NULL;
+ 	vp->in_error = false;
+@@ -1284,6 +1292,8 @@ static int vector_net_open(struct net_device *dev)
+ 	if (vp->bpf != NULL)
+ 		uml_vector_attach_bpf(vp->fds->rx_fd, vp->bpf);
+ 
++	/* what the last close threw away was sent, for BQL, and never completed */
++	netdev_reset_queue(dev);
+ 	netif_start_queue(dev);
+ 	vector_reset_stats(vp);
+ 
+@@ -1421,6 +1431,8 @@ static void vector_get_ringparam(struct net_device *netdev,
+ {
+ 	struct vector_private *vp = netdev_priv(netdev);
+ 
++	if (!vp->rx_queue || !vp->tx_queue)
++		return;
+ 	ring->rx_max_pending = vp->rx_queue->max_depth;
+ 	ring->tx_max_pending = vp->tx_queue->max_depth;
+ 	ring->rx_pending = vp->rx_queue->max_depth;
+@@ -1466,6 +1478,8 @@ static void vector_get_ethtool_stats(struct net_device *dev,
+ 	 * to date.
+ 	 */
+ 
++	if (!vp->rx_queue || !vp->tx_queue)
++		return;
+ 	spin_lock(&vp->tx_queue->head_lock);
+ 	spin_lock(&vp->rx_queue->head_lock);
+ 	memcpy(tmp_stats, &vp->estats, sizeof(struct vector_estats));

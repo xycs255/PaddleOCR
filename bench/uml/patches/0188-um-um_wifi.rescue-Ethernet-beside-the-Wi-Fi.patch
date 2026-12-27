@@ -1,0 +1,101 @@
+Subject: [PATCH] um: um_wifi.rescue: Ethernet beside the Wi-Fi, without a reboot
+
+If a system does not get along with the Wi-Fi of wifi=1, it is without a network until
+the next boot. Writing 1 to /sys/module/um_wifi/parameters/rescue adds a second
+device with the arguments of the first, but for wifi=1: eth2, which Android's Ethernet
+service takes when it appears. It works once. wlan0 and cfg80211 stay as they are.
+
+-ENODEV without a Wi-Fi interface, -EALREADY the second time, -EBUSY if the command
+line has a vec1.
+
+diff --git a/arch/um/drivers/um_wifi.c b/arch/um/drivers/um_wifi.c
+index a2c9df5da..92af7d38e 100644
+--- a/arch/um/drivers/um_wifi.c
++++ b/arch/um/drivers/um_wifi.c
+@@ -14,6 +14,10 @@
+  *   um_wifi.rate=   what is told as the link speed, Mbit/s
+  *   um_wifi.rssi=   what is told as the signal, dBm
+  *
++ * And while it runs, 1 written to /sys/module/um_wifi/parameters/rescue adds eth2, an
++ * ordinary device on the same transport, for a system that does not get along with this
++ * Wi-Fi. Once; wlan0 stays as it is. Turn the Wi-Fi off first: both have one address.
++ *
+  * A value that is no good gets the default and a line in the log. The log has neither
+  * the name nor an address.
+  *
+@@ -501,3 +505,27 @@ void um_wifi_stop(struct net_device *dev)
+ 	conn_drop(w);
+ 	netif_carrier_off(dev);
+ }
++
++static int rescue_set(const char *val, const struct kernel_param *kp)
++{
++	static bool done;
++	bool on;
++	int err = kstrtobool(val, &on);
++
++	if (err || !on)
++		return err;
++	if (!wlan)
++		return -ENODEV;
++	if (done)
++		return -EALREADY;
++	err = vector_rescue(wlan);
++	done = !err;
++	if (err)
++		pr_info("rescue: no eth2 (%d)\n", err);
++	else
++		pr_info("rescue: eth2 is there\n");
++	return err;
++}
++
++static const struct kernel_param_ops rescue_ops = { .set = rescue_set };
++module_param_cb(rescue, &rescue_ops, NULL, 0200);
+diff --git a/arch/um/drivers/um_wifi.h b/arch/um/drivers/um_wifi.h
+index 57e671994..f19d7d367 100644
+--- a/arch/um/drivers/um_wifi.h
++++ b/arch/um/drivers/um_wifi.h
+@@ -11,6 +11,8 @@ int um_wifi_attach(struct net_device *dev);
+ void um_wifi_detach(struct net_device *dev);
+ /* first thing in ndo_stop */
+ void um_wifi_stop(struct net_device *dev);
++/* vector_kern.c */
++int vector_rescue(struct net_device *wlan);
+ 
+ /* a station that is not connected hears nothing */
+ static inline bool um_wifi_deaf(const struct net_device *dev)
+diff --git a/arch/um/drivers/vector_kern.c b/arch/um/drivers/vector_kern.c
+index f8225a065..c9a8ce220 100644
+--- a/arch/um/drivers/vector_kern.c
++++ b/arch/um/drivers/vector_kern.c
+@@ -1698,6 +1698,30 @@ static void vector_eth_configure(
+ 	kfree(device);
+ }
+ 
++#ifdef CONFIG_CFG80211
++/*
++ * For um_wifi.rescue: a second device on the same transport, plain Ethernet. Unit 1,
++ * so it is eth2; eth1 is the name of vec0 without wifi=1. The strings in the arguments
++ * are only ever read once they are split up, both devices can have them.
++ */
++int vector_rescue(struct net_device *wlan)
++{
++	struct vector_private *vp = netdev_priv(wlan);
++	struct arglist *def;
++	int i;
++
++	if (find_device(1))
++		return -EBUSY;
++	def = kmemdup(vp->parsed, sizeof(*def), GFP_KERNEL);
++	if (!def)
++		return -ENOMEM;
++	for (i = 0; i < def->numargs; i++)
++		if (!strcmp(def->tokens[i], "wifi"))
++			def->values[i] = "0";
++	vector_eth_configure(1, def);
++	return find_device(1) ? 0 : -EIO;
++}
++#endif
+ 
+ 
+ 
