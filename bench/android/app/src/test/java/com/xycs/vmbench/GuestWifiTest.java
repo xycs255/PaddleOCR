@@ -41,8 +41,10 @@ public class GuestWifiTest {
     final List<String> said = new ArrayList<>(), ran = new ArrayList<>(), typed = new ArrayList<>();
     final TreeMap<Long, Runnable> later = new TreeMap<>();
     WifiSet set = WifiSet.fresh();
-    boolean toggled;
+    boolean toggled, vpn;
     int kept;
+    /** 控制台被自动诊断占着，到这时候才空出来 */
+    long busyTill;
 
     boolean net() {
       return wlan && on && !air && up && !noAddress || eth1 || eth2;
@@ -55,7 +57,7 @@ public class GuestWifiTest {
     }
 
     @Override public GuestShell.Res run(String s, long ms) throws IOException {
-      if (!shell) {
+      if (!shell || t < busyTill) {
         t += 20_000;
         throw new IOException("虚拟机里的命令没有开始跑");
       }
@@ -63,6 +65,7 @@ public class GuestWifiTest {
       ran.add(GuestShell.show(s));
       String out = "";
       if (s.equals(GuestWifi.LOOK)) out = look();
+      else if (s.equals(GuestWifi.GLANCE)) out = look().replaceAll("(?m)^(?!addr.wlan0=|dev=).*\n", "");
       else if (s.contains("connect-network")) {
         if (!booted) out = "Received shell command when boot is not complete";
         else {
@@ -107,7 +110,7 @@ public class GuestWifiTest {
       b.append("on=").append(air ? "3" : on ? "1" : "0").append("\nair=").append(air ? 1 : 0).append('\n');
       boolean w = wlan && on && !air && up;
       if (w && !noAddress) b.append("addr.wlan0=192.168.127.2\n");
-      b.append("dev=").append(w && !noAddress ? "wlan0" : eth1 ? "eth1" : eth2 ? "eth2" : "").append('\n');
+      b.append("dev=").append(vpn ? "tun0" : w && !noAddress ? "wlan0" : eth1 ? "eth1" : eth2 ? "eth2" : "").append('\n');
       if (w) b.append("up=1\ncaps=").append(metered() ? "" : "NOT_METERED&").append("INTERNET").append(valid ? "&VALIDATED" : "").append('\n');
       b.append("net=Network Id      SSID                         Security type\n");
       saved.forEach((k, v) -> b.append(String.format("net=%-12s %-32s %-4s\n", k, v, "wpa2-psk")));
@@ -280,6 +283,8 @@ public class GuestWifiTest {
     GuestWifi w = boot(g);
     assertEquals(GuestWifi.State.LOST, w.state);
     assertTrue("下次开机直接用以太网，不再等第二次", g.set.gaveUp(167));
+    assertEquals("只有一次，不能说成连续两次", 1, g.set.fails);
+    assertTrue(g.set.gaveWhy(), g.set.gaveWhy().startsWith("上次开机 Wi-Fi 和备用网卡都没接上"));
     assertTrue(g.on);
     assertTrue(w.state.text.contains("关机再开"));
     // 备用的没接上，但 Wi-Fi 开回去就好了
@@ -290,6 +295,57 @@ public class GuestWifiTest {
     assertTrue(g.net());
     assertEquals(0, g.set.fails);
     assertFalse(g.set.appOff);
+  }
+
+  /** 开着 VPN 时默认走的是 tun0：Wi-Fi 还是好的，不能去关它、换它 */
+  @Test public void aVpnIsNotADisconnect() throws Exception {
+    Guest g = new Guest();
+    g.vpn = true;  // 开机就自动连的 VPN
+    GuestWifi w = boot(g);
+    assertEquals(GuestWifi.State.OK, w.state);
+    assertEquals(1, g.connects);
+    assertEquals(0, g.set.fails + count(g, "set-wifi-enabled"));
+    assertFalse(g.eth2);
+    assertEquals(SelfCheck.OK, w.check()[0]);
+    g = new Guest();
+    Guest h = g;
+    g.later.put(40_000L, () -> h.vpn = true);  // 连上以后才开
+    assertEquals(GuestWifi.State.OK, boot(g).state);
+    assertEquals(1, g.connects);
+    assertFalse(g.said.toString(), g.said.toString().contains("断开了"));
+    // 底下是备用的以太网，也认得
+    g = new Guest();
+    g.connectWorksAt = 99;
+    g.vpn = true;
+    assertEquals(GuestWifi.State.WIRED, boot(g).state);
+    assertEquals(1, g.set.fails);
+    // VPN 开着时没法让安卓留着这个网络（助手管的是默认网络）：关了以后补上
+    g = new Guest();
+    Guest k = g;
+    g.vpn = true;
+    g.valid = false;
+    g.later.put(400_000L, () -> { assertEquals(0, k.kept); k.vpn = false; });
+    assertEquals(GuestWifi.State.OK, boot(g).state);
+    assertEquals(1, g.kept);
+  }
+
+  /** 控制台前 50 秒没空：等它，一样是连 Wi-Fi，不算没连上 */
+  @Test public void aBusyConsoleAtTheStartIsWaitedFor() throws Exception {
+    Guest g = new Guest();
+    g.busyTill = 50_000;
+    assertEquals(GuestWifi.State.OK, boot(g).state);
+    assertEquals(1, g.connects);
+    assertEquals(0, g.set.fails + count(g, "set-wifi-enabled"));
+  }
+
+  /** 连的中途看不到里面了，可是手机这边看到它拿了地址：不去关它 */
+  @Test public void losingSightOfItIsNotAFailure() throws Exception {
+    Guest g = new Guest();
+    g.connectWorksAt = 99;
+    g.later.put(10_000L, () -> { g.busyTill = 90_000; g.join(); });
+    assertEquals(GuestWifi.State.OK, boot(g).state);  // 后来又看得到了
+    assertTrue(g.said.toString(), g.said.toString().contains(GuestWifi.State.BLIND.text));
+    assertEquals(0, g.set.fails + count(g, "set-wifi-enabled"));
   }
 
   @Test public void withoutTheShellTheHostSideSaysEnough() throws Exception {
@@ -345,6 +401,47 @@ public class GuestWifiTest {
     assertEquals(0, count(g, "set-wifi-enabled"));
   }
 
+  /** 你关的、飞行模式：不去动它；你打开以后要认得，手机换到流量也要跟着标 */
+  @Test public void turningItBackOnIsNoticed() throws Exception {
+    for (int i = 0; i < 4; i++) {
+      Guest g = new Guest();
+      if (i < 2) {
+        g.set.joined = true;
+        g.on = false;
+        g.saved.put("0", g.set.ssid);
+      } else g.air = true;
+      boolean self = i % 2 == 0;  // 系统自己连上，或者要 App 帮
+      GuestWifi w = new GuestWifi(g.set.copy(), 34, 167, false, g);
+      g.later.put(900_000L, () -> {
+        assertTrue("" + w.state, w.state == GuestWifi.State.USER_OFF || w.state == GuestWifi.State.AIRPLANE);
+        assertEquals(0, g.connects);
+        g.on = true;
+        g.air = false;
+        if (self) g.join();
+      });
+      g.later.put(2_000_000L, () -> w.phone(true));
+      w.run();
+      assertEquals(GuestWifi.State.OK, w.state);
+      assertTrue(g.net() && g.metered());
+      assertEquals(self ? 0 : 1, g.connects);
+      assertFalse(g.eth2);
+    }
+  }
+
+  /** 设置页开着：不用等十分钟，也不会一直问 */
+  @Test public void theSettingsPageGetsAFreshAnswer() throws Exception {
+    Guest g = new Guest();
+    GuestWifi w = new GuestWifi(g.set.copy(), 34, 167, false, g);
+    assertFalse("还没到桌面", w.peek());
+    long[] looks = {0};
+    g.later.put(1_000_000L, () -> g.off());
+    g.later.put(1_001_000L, () -> { looks[0] = g.ran.size(); assertTrue(w.peek()); assertFalse("问过了", w.peek()); });
+    g.later.put(1_010_000L, () -> { assertEquals(GuestWifi.State.USER_OFF, w.state); assertFalse("刚看过", w.peek()); });
+    w.run();
+    assertEquals(GuestWifi.State.USER_OFF, w.state);
+    assertFalse(g.on || g.eth2);
+  }
+
   @Test public void turningItOffWhileWeTryAlsoCounts() throws Exception {
     Guest g = new Guest();
     g.set.joined = true;
@@ -373,6 +470,22 @@ public class GuestWifiTest {
     assertEquals(GuestWifi.State.OK, w.state);
     assertTrue(g.net());
     assertTrue(g.said.toString().contains("断开了，再连一次"));
+  }
+
+  /** 很久以后才断、系统又没自己连回来：手机换过网络就看，不然隔一阵看一眼；平时那一眼不问系统服务 */
+  @Test public void aDropMuchLaterIsAlsoReconnected() throws Exception {
+    Guest g = new Guest();
+    GuestWifi w = new GuestWifi(g.set.copy(), 34, 167, false, g);
+    long[] back = new long[2];
+    g.later.put(700_000L, () -> g.up = false);
+    g.later.put(710_000L, () -> w.phone(true));
+    g.later.put(790_000L, () -> { assertTrue("手机换了网络就看", g.up); back[0] = 1; g.up = false; });
+    g.later.put(790_000L + GuestWifi.EVERY + 100_000, () -> { assertTrue("没人叫也会看", g.up); back[1] = 1; });
+    w.run();
+    assertEquals(2, back[0] + back[1]);
+    assertEquals(GuestWifi.State.OK, w.state);
+    assertTrue(g.ran.contains(GuestWifi.GLANCE));
+    assertEquals(0, g.set.fails);
   }
 
   @Test public void aLaterDropThatStaysDownEndsOnEthernet() throws Exception {
@@ -499,6 +612,15 @@ public class GuestWifiTest {
     assertTrue(l.v.toString(), l.good() && l.valid());
     assertEquals(Boolean.FALSE, l.metered());
     assertEquals("{0=我的 家, 7=AndroidWifi}", l.saved.toString());
+    GuestWifi.Look q = GuestWifi.Look.of(sh(GuestWifi.GLANCE, "ip", ip, "cmd", "exit 1", "settings", "exit 1", "dumpsys", "exit 1"));
+    assertEquals("{addr.wlan0=192.168.127.2, dev=wlan0}", q.v.toString());
+    q = GuestWifi.Look.of(sh(GuestWifi.GLANCE, "ip", ip.replace("dev wlan0 table 1005", "dev tun0 table 1040")));
+    assertTrue(q.v.toString(), q.good() && q.vpn() && !q.wired());
+    for (String d : new String[] {"", "eth2", "lo", "dummy0"}) {
+      q = GuestWifi.Look.of("addr.wlan0=192.168.127.2\naddr.eth2=192.168.127.2\ndev=" + d);
+      assertFalse(d, q.good());
+      assertEquals(d, d.equals("eth2"), q.wired());
+    }
     // 路由表看不了：改问 dumpsys
     String ds = "echo 'Active default network: 101'; echo '  NetworkAgentInfo{network{100}  lp{{InterfaceName: eth1 x}}'; echo '  NetworkAgentInfo{network{101}  lp{{InterfaceName: wlan0 LinkAddresses: []}}'";
     l = GuestWifi.Look.of(sh(GuestWifi.LOOK, "ip", "exit 1", "cmd", "exit 1", "settings", "echo 0", "dumpsys", ds));
@@ -543,6 +665,9 @@ public class GuestWifiTest {
     for (String s : new String[] {"", " a", "a ", "a\nb", "一二三四五六七八九十一", "123456789012345678901234567890123", "\ud800"}) assertNotNull(s, WifiSet.badName(s));
     for (String s : new String[] {"1234567", "密码密码密码密码", "a\tbcdefgh", new String(new char[64]).replace('\0', 'a')}) assertNotNull(s, WifiSet.badPass(s));
     assertNull(WifiSet.badPass("12345678"));
+    // 打码会把日志自己的标记也遮掉的名字
+    for (String s : new String[] {"Wi-Fi", "网络", "init", "虚拟机", "wlan0", "android"}) assertNotNull(s, WifiSet.badName(s));
+    for (String s : new String[] {"Home", "ice", "我家", "init-5G", "Wi-Fi 2", "a", "on"}) assertNull(s, WifiSet.badName(s));
   }
 
   @Test public void theFileIsCheckedWhenRead() throws Exception {
@@ -575,6 +700,10 @@ public class GuestWifiTest {
     Identity.Mask m = Identity.Mask.of(Identity.legacy("vm1"), w.secrets());
     String line = "Kernel command line: vec0:transport=bess,wifi=1 " + String.join(" ", w.args()) + "\nwpa: \"我的 家\" " + w.bssid.toUpperCase() + " psk " + w.pass + " old " + first;
     String h = m.hide(line);
+    String wpa = "wlan0: Trying to associate with SSID '\\xe6\\x88\\x91\\xe7\\x9a\\x84 \\xe5\\xae\\xb6'";
+    assertFalse(m.hide(wpa), m.hide(wpa).contains("\\x"));
+    assertFalse(m.hide(wpa.toUpperCase().replace("\\X", "\\x")).contains("\\x"));
+    assertEquals("a\\\"b\\\\c", WifiSet.escaped("a\"b\\c", false));
     for (String s : new String[] {w.ssid, WifiSet.hex(w.ssid), w.bssid, w.bssid.toUpperCase(), w.pass, first}) assertFalse(s + " 还在：" + h, h.contains(s));
     assertTrue(h.contains("um_wifi.sec=1") && h.contains("wifi=1"));
     java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();

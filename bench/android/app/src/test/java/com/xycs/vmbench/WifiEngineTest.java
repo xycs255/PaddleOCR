@@ -182,7 +182,86 @@ public class WifiEngineTest {
     assertTrue(vec(1).endsWith(",wifi=1"));
     assertFalse(vec(2).contains("wifi"));
     assertEquals(0, disk().fails);
+    assertTrue("没到过桌面以前都不带，免得和真的原因搅在一起", disk().skip);
+    assertTrue(e.wifiSay(c), e.wifiSay(c).contains("用以太网开"));
+    // 后来能开了：再下一次带上
+    kernelIs("echo sys.boot_completed=1\nexit 0");
+    boot();
+    assertFalse(vec(1).contains("wifi"));
     assertFalse(disk().skip);
+    kernelIs("echo sys.boot_completed=1\nexit 0");
+    boot();
+    assertTrue(vec(1).endsWith(",wifi=1"));
+  }
+
+  private static final String BAD = "echo '[    1.0] init: init second stage started!'\n", LOOP = BAD
+      + "for i in 1 2 3 4 5; do echo \"init: starting service 'zygote'...\"; echo \"init: Service 'zygote' (pid 1$i) exited with status 1\"; done\n";
+
+  /** 开着 GPU 直通也一样：先只去掉 Wi-Fi，直通照带、不记到它头上 */
+  @Test public void itIsBlamedBeforeTheGpu() throws Exception {
+    script("libvulkan_vm.so", "x");
+    VmGfx.setForTest(0, null);
+    e.setRunMode(1);
+    e.setGpuMode(c, GpuPass.TURNIP);
+    kernelIs(BAD + "[ $n = 1 ] && exit 1\necho sys.boot_completed=1\nexit 0");
+    boot();
+    assertTrue(cmd(1).contains("vm.gpu=turnip") && vec(1).endsWith(",wifi=1"));
+    assertTrue(cmd(2).toString(), cmd(2).contains("vm.gpu=turnip") && !vec(2).contains("wifi"));
+    assertFalse(new File(lib, "cmd3").exists());
+    assertNull(e.gpuFailure(c));
+    assertNull(e.gpuSoft(c));
+    assertEquals(1, disk().fails);
+    assertFalse("记着的恢复办法里没有别的", e.digestNow(c).contains("GPU 直通没开成"));
+  }
+
+  /** 看得出一直在反复崩，用户自己停的：算在 Wi-Fi 头上，下次不带；刚开就停的什么也不算 */
+  @Test public void aLoopTheUserStops() throws Exception {
+    kernelIs(LOOP + "exec sleep 30");
+    e.start(c);
+    until("说了", () -> e.status.contains("可以关机了"));
+    assertTrue(e.status, e.status.contains("下次开机先不带 Wi-Fi"));
+    e.forceStop();
+    until("停下", () -> !e.busy && !e.running());
+    assertTrue(disk().skip);
+    assertEquals(1, disk().fails);
+    kernelIs("echo sys.boot_completed=1\nexit 0");
+    boot();
+    assertFalse(vec(1).contains("wifi"));
+    assertFalse(disk().skip);
+    kernelIs(BAD + "exec sleep 30");
+    e.start(c);
+    until("起来了", () -> new File(lib, "cmd1").exists() && e.running());
+    e.forceStop();
+    until("停下", () -> !e.busy && !e.running());
+    assertFalse(disk().skip);
+    assertEquals(1, disk().fails);
+  }
+
+  /** 系统自己要求重启的，不是没开成 */
+  @Test public void aRebootTheSystemAskedForIsNotCounted() throws Exception {
+    kernelIs(BAD + "[ $n = 1 ] && { echo \"init: Received sys.powerctl='reboot' from pid: 1 (/system/bin/reboot)\"; echo \"init: Got shutdown_command 'reboot,' Calling HandlePowerctlMessage()\"; exit 99; }\necho sys.boot_completed=1\nexit 0");
+    boot();
+    assertTrue(vec(1).endsWith(",wifi=1") && vec(2).endsWith(",wifi=1"));
+    assertFalse(disk().skip);
+    assertEquals(0, disk().fails);
+  }
+
+  /** 手机杀的不算 */
+  @Test public void killedByThePhoneIsNotCounted() throws Exception {
+    kernelIs(BAD + "exit 137");
+    boot();
+    assertFalse(disk().skip);
+    assertEquals(0, disk().fails);
+  }
+
+  private interface Cond { boolean ok() throws Exception; }
+
+  private void until(String what, Cond ok) throws Exception {
+    for (int i = 0; i < 2000 && !ok.ok(); i++) {
+      Thread.sleep(10);
+      shadowOf(Looper.getMainLooper()).idle();
+    }
+    assertTrue(what + "：" + e.status, ok.ok());
   }
 
   @Test public void aCopyGetsItsOwnNameAndForgetsTheOld() throws Exception {

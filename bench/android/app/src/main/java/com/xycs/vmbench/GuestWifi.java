@@ -10,9 +10,9 @@ import java.util.function.Consumer;
 /**
  * 开到桌面以后，让虚拟机连上那个模拟的 Wi-Fi，并且保证最后一定有网：
  * 连不上就再连一次，再不行关开一次 Wi-Fi，还不行就关掉 Wi-Fi、让内核多给一块以太网卡（um_wifi 的 rescue）。
- * 连续两次开机都没连上，以后直接用以太网。连上以后接着看着：手机换到按流量计费的网络，虚拟机里的 Wi-Fi 也跟着标。
+ * 连续两次开机都没连上，以后直接用以太网。连上以后接着看着：断了又没自己连回来就再连；手机换到按流量计费的网络，虚拟机里的 Wi-Fi 也跟着标。
  *
- * <p>只看拿没拿到地址、走不走它，不看能不能上外网：手机自己没网时不该折腾。命令都走 {@link GuestShell}（不靠虚拟机的网络）；
+ * <p>只看拿没拿到地址、是不是走了以太网，不看能不能上外网：手机自己没网时不该折腾；虚拟机里开着 VPN 时默认走的是 VPN，那也算连着。命令都走 {@link GuestShell}（不靠虚拟机的网络）；
  * {@code cmd wifi connect-network} 不等结果、退出码也不可信，所以每一步都是发完再看。
  *
  * <p>这里只有步骤，和引擎、和时间打交道的都在 {@link Io}，测试里换成假的。一次开机用一个。
@@ -73,6 +73,10 @@ final class GuestWifi {
   static final long SETTLE = 10_000;
   /** 连上以后再看两眼：系统有时过一会儿才把它断开 */
   private static final long[] LATER = {60_000, 300_000};
+  /** 再往后隔这么久轻看一眼：只看地址和路由，不问系统服务 */
+  static final long EVERY = 600_000;
+  /** 设置页开着时最多隔这么久看一眼 */
+  private static final long PEEK = 20_000;
 
   private final Io io;
   private final WifiSet set;
@@ -84,6 +88,11 @@ final class GuestWifi {
   private volatile String meter;
   /** 连上以后看到的；自检和界面用 */
   private volatile Look last;
+  private volatile long lastAt;
+  /** 有人在看设置页，想知道现在怎样 */
+  private volatile boolean asked;
+  /** 该让安卓留着这个网络，那时开着 VPN 没法做 */
+  private boolean owed;
 
   /** set 是这次开机用的那一份；api = 0 是原版安卓 14 */
   GuestWifi(WifiSet set, int api, int ver, boolean phoneMetered, Io io) {
@@ -109,6 +118,12 @@ final class GuestWifi {
     io.meter(metered());
   }
 
+  /** 设置页开着：离上次看够久了就再看一眼。返回 true = 要叫醒 {@link #run} */
+  boolean peek() {
+    if (state == State.WAIT || state == State.JOINING || state == State.WIRED || asked || io.now() - lastAt < PEEK) return false;
+    return asked = true;
+  }
+
   /** 用户改了「按流量计费」 */
   void meter(String how) {
     meter = how;
@@ -128,6 +143,10 @@ final class GuestWifi {
       + "s=$(timeout 8 cmd wifi status 2>/dev/null)\ncase \"$s\" in *'Wifi is connected'*) echo up=1;; esac\n"
       + "echo \"caps=$(echo \"$s\" | sed -n 's/.*Capabilities: \\([A-Z0-9_&]*\\).*/\\1/p' | head -n 1)\"\n"
       + "timeout 8 cmd wifi list-networks 2>/dev/null | sed 's/^/net=/'\nexit 0";
+
+  /** 连着的时候隔一阵看的：不起 cmd、dumpsys */
+  static final String GLANCE = "a=$(ip -4 addr show wlan0 2>/dev/null | sed -n 's/.*inet \\([0-9.]*\\).*/\\1/p' | head -n 1)\n[ -n \"$a\" ] && echo \"addr.wlan0=$a\"\n"
+      + "echo \"dev=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p' | head -n 1)\"\nexit 0";
 
   static final class Look {
     final List<String> ifs = new ArrayList<>();
@@ -159,12 +178,18 @@ final class GuestWifi {
       return s == null ? "" : s;
     }
 
-    /** 拿到了地址，系统也走它 */
+    /** 默认走的是 tun、ppp 这类，也就是开着 VPN（整机的 VPN 连 root 也管）。底下是哪个网络要看谁有地址 */
+    boolean vpn() {
+      return !get("dev").isEmpty() && !get("dev").matches("(?:lo|dummy|eth|wlan|p2p|rmnet).*");
+    }
+
+    /** 拿到了地址，系统也走它（或者走 VPN） */
     boolean good() {
-      return get("addr." + IF).equals(ADDR) && get("dev").equals(IF);
+      return get("addr." + IF).equals(ADDR) && (get("dev").equals(IF) || vpn());
     }
 
     boolean wired() {
+      if (vpn()) return get("addr." + IF).isEmpty() && !(get("addr.eth1") + get("addr.eth2")).isEmpty();
       return get("dev").startsWith("eth") && !get("addr." + get("dev")).isEmpty();
     }
 
@@ -209,27 +234,53 @@ final class GuestWifi {
   /** 开到桌面以后在后台线程里跑，直到虚拟机停下 */
   void run() throws InterruptedException {
     set(State.JOINING);
-    boolean ok = join();
-    if (!io.alive()) return;
-    if (!ok) return;
-    long from = io.now();
-    after();
+    if (join()) after(false);
+    long from = io.now(), next = from + LATER[0];
     int i = 0;
-    while (io.alive()) {
+    // 换成以太网的不用再看；没连着的别的几种（你关的、飞行模式……）不去动它，可是你打开以后要认得
+    while (io.alive() && state != State.WIRED) {
       long at = phoneAt, now = io.now();
-      if (at != 0 && now - at >= SETTLE) {
-        phoneAt = 0;
-        after();
-        continue;
-      }
-      long left = i < LATER.length ? from + LATER[i] - now : Long.MAX_VALUE;
-      if (left <= 0) {
-        i++;
-        back();
-        continue;
-      }
-      io.nap(Math.min(left, at != 0 ? at + SETTLE - now : 600_000));
+      boolean moved = at != 0 && now - at >= SETTLE;
+      if (moved) phoneAt = 0;
+      if (moved && state == State.OK) after(true);
+      else if (moved || asked || now >= next) {
+        asked = false;
+        if (state != State.OK) still();
+        else if (now < next || i >= LATER.length ? !glance() : true) back();
+        if (now >= next) next = ++i < LATER.length ? from + LATER[i] : io.now() + EVERY;
+      } else io.nap(Math.min(next, at != 0 ? at + SETTLE : next) - now);
     }
+  }
+
+  /** 轻看一眼：看不清的算没连着，后面会仔细看 */
+  private boolean glance() throws InterruptedException {
+    try {
+      Look l = Look.of(io.run(GLANCE, CMD).outText());
+      lastAt = io.now();
+      if (!l.good()) return false;
+      if (owed && !l.vpn()) after(false);
+      return true;
+    } catch (IOException e) {
+      return true;  // 命令通道正忙，说明不了什么
+    }
+  }
+
+  /** 现在没连着，而且说好了不去动它：看看你是不是打开了、它自己是不是好了 */
+  private void still() throws InterruptedException {
+    Look l = look();
+    if (l == null || !io.alive()) return;
+    if (l.good()) {
+      if (done()) after(false);
+      return;
+    }
+    if (state == State.LOST) return;
+    State off = userOff(l);
+    if (off != null) {
+      set(off);
+      return;
+    }
+    set(State.JOINING);
+    if (join()) after(false);
   }
 
   private void set(State s) {
@@ -242,6 +293,7 @@ final class GuestWifi {
     for (int i = 0; i < 2 && io.alive(); i++) {
       try {
         Look l = Look.of(io.run(LOOK, CMD).outText());
+        lastAt = io.now();
         if (!l.ifs.isEmpty()) return last = l;
       } catch (IOException ignored) {
       }
@@ -271,20 +323,34 @@ final class GuestWifi {
     return on.equals("0") && set.joined && !set.appOff ? State.USER_OFF : null;
   }
 
-  /** 等到 end 之前连上；返回最后看到的（{@link Look#good} 或者用户关了就提前回来），一眼都没看成是 null */
+  /** 等到 end 之前连上；返回最后看到的（{@link Look#good} 或者用户关了就提前回来），最后一眼没看成是 null：命令通道会有一阵不通，接着看 */
   private Look until(long end) throws InterruptedException {
     for (; ; ) {
       Look l = look();
-      if (l == null || l.good() || userOff(l) != null || !io.alive() || io.now() >= end) return l;
+      if (l != null && (l.good() || userOff(l) != null) || !io.alive() || io.now() >= end) return l;
       io.nap(Math.min(POLL, Math.max(1, end - io.now())));
     }
+  }
+
+  /** 刚到桌面时控制台常被自动诊断占着，命令通道不通：等它通。手机这边已经看到虚拟机拿了地址就不等了 */
+  private Look wake(long end) throws InterruptedException {
+    Look l = null;
+    while (l == null && io.alive() && !io.leased() && io.now() < end) {
+      io.nap(POLL);
+      l = look();
+    }
+    return l;
   }
 
   /** 连上了、或者用户不要，就返回；没连上就换以太网 */
   private boolean join() throws InterruptedException {
     long t0 = io.now();
     Look l = look();
-    if (l == null) return blind();
+    if (l == null) {
+      l = wake(t0 + FIRST);
+      if (l == null) return blind();
+      t0 = io.now();
+    }
     if (!l.ifs.contains(IF)) {
       if (!l.ifs.contains("eth1")) return spare("内核没有给出 Wi-Fi 网卡");
       return giveUp("内核没有给出 Wi-Fi 网卡", State.WIRED, false);  // 注册不成时内核给的就是以太网卡
@@ -310,7 +376,7 @@ final class GuestWifi {
     connect();
     l = until(io.now() + AGAIN);
     if (end(l)) return true;
-    if (!io.alive() || state != State.JOINING) return false;
+    if (over(l)) return false;
     return spare(l == null ? "虚拟机里没有回应" : l.stuck());
   }
 
@@ -322,6 +388,7 @@ final class GuestWifi {
   }
 
   private boolean over(Look l) {
+    if (l == null && io.alive() && io.leased()) stop(State.BLIND);  // 看不到里面，可是它拿到过地址：别去关它
     return !io.alive() || state != State.JOINING;
   }
 
@@ -339,25 +406,17 @@ final class GuestWifi {
       w.joined = true;
       w.appOff = false;
       w.had = set.ssid;
-      w.fails = 0;
-      w.why = "";
+      w.worked();
     });
     set(State.OK);
     io.note(TAG + "已连上，地址 " + ADDR);
     return true;
   }
 
-  /** 命令通道不通：靠手机这边看到的。拿到过地址就当连上了，不去动它 */
+  /** 命令通道一直不通：靠手机这边看到的。拿到过地址就当连上了，不去动它 */
   private boolean blind() throws InterruptedException {
-    long end = io.now() + FIRST;
-    while (io.alive() && !io.leased() && io.now() < end) io.nap(POLL);
     if (!io.alive()) return false;
-    if (io.leased()) {
-      set(State.BLIND);
-      io.note(TAG + State.BLIND.text);
-      return false;
-    }
-    return spare("虚拟机里没有回应");
+    return io.leased() ? stop(State.BLIND) : spare("虚拟机里没有回应");
   }
 
   /** 关掉 Wi-Fi，让内核多给一块以太网卡，等系统接管 */
@@ -411,15 +470,18 @@ final class GuestWifi {
     }
     set(State.JOINING);
     io.note(TAG + "断开了，再连一次");
-    if (!join() || !io.alive()) return;
-    after();
+    if (join()) after(false);
   }
 
-  /** 连上以后：按流量计费的标记对不对；安卓认定「没有互联网」的，让它留着 */
-  private void after() throws InterruptedException {
-    if (state != State.OK) return;
+  /** 连上以后：按流量计费的标记对不对；安卓认定「没有互联网」的，让它留着。fix = 看到断了就再连（手机刚换过网络） */
+  private void after(boolean fix) throws InterruptedException {
+    if (state != State.OK || !io.alive()) return;
     Look l = look();
-    if (l == null || !l.good()) return;
+    if (l == null) return;
+    if (!l.good()) {
+      if (fix) back();
+      return;
+    }
     boolean want = metered();
     if (!meter.equals(WifiSet.KEEP) && l.metered() != null && l.metered() != want) {
       quiet(meterScript(set.ssid, want));
@@ -438,6 +500,8 @@ final class GuestWifi {
     }
     // 看不到能力那一行的，不能说它没有互联网
     if (l == null || !l.good() || l.valid() || l.get("caps").isEmpty() || !io.alive()) return;
+    owed = l.vpn();  // 助手管的是默认网络，这时是 VPN
+    if (owed) return;
     String say;
     try {
       say = io.keep();

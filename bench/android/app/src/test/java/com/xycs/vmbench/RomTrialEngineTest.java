@@ -451,6 +451,35 @@ public class RomTrialEngineTest {
     assertEquals("停下以后不会自己再开", n, boots().length);
   }
 
+  /** 模拟的 Wi-Fi：自己试的几次不带、不怪，也不会用掉「下次先不带」；平常开机没开成先怪它，只去掉它再开一次，学到的改动和新加速都不动 */
+  @Test public void theFakeWifiIsLeftOutAndBlamedFirstAfterwards() throws Exception {
+    File net = new File(lib, "libvmnet.so");
+    Files.write(net.toPath(), ("#!/bin/sh\n: >\"$1\"\nexec cat >/dev/null\n").getBytes(StandardCharsets.UTF_8));
+    assertTrue(net.setExecutable(true));
+    c.net = true;
+    c.save();
+    e.store.editWifi(c, w -> { w.mode = WifiSet.ON; w.skip = true; });
+    e.setRunMode(1);
+    e.boost.set(2);
+    kernel(UP + "crash; exit 3");
+    trial();
+    off();
+    for (String s : boots()) assertFalse(s, s.contains("wifi=1"));
+    assertTrue(e.store.wifi(c).skip);
+    e.store.editWifi(c, WifiSet::again);
+    String learnt = effects();
+    kernel(UP + "exit 3");
+    e.start(c);
+    off();
+    assertEquals("只多开一次", 2, boots().length);
+    assertTrue(boots()[0], boots()[0].contains(",wifi=1") && boots()[0].contains(" cohost_pin=1 "));
+    assertTrue(boots()[1], !boots()[1].contains("wifi=1") && boots()[1].contains(" cohost_pin=1 "));
+    assertEquals(learnt, effects());
+    assertEquals("只有不带 Wi-Fi 的那次算", 2, e.boost.level());
+    assertTrue(e.store.wifi(c).skip);
+    assertEquals(0, e.store.wifi(c).fails);
+  }
+
   /** 系统一直自己要重启：到上限为止 */
   @Test public void aRomThatKeepsRebooting() throws Exception {
     kernel(UP + "echo \"init: Received sys.powerctl='reboot' from pid: 1 (/system/bin/reboot)\"; echo \"init: Got shutdown_command 'reboot,' Calling HandlePowerctlMessage()\"; exit 99");

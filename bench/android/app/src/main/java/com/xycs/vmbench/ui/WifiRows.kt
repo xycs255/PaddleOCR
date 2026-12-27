@@ -80,9 +80,9 @@ private fun rename(w: WifiSet, change: (WifiSet) -> Unit) {
 }
 
 private fun chooseLink(f: WifiFacts, edit: ((WifiSet) -> Unit) -> Unit) {
-  val names = listOf("Wi-Fi" + if (f.byDefault) "（推荐）" else "（这个系统上没试过）", "以太网")
+  val names = listOf("Wi-Fi（新功能，还没在手机上验证" + if (f.byDefault) "；默认）" else "）", "以太网" + if (f.byDefault) "" else "（默认）")
   AppState.dialog = DialogSpec(
-    "联网方式", "$ABOUT_WIFI\n有的应用只在 Wi-Fi 下才肯工作。连不上的话，App 会自己换回以太网。下次开机生效。", "取消", cancel = null, items = names, selected = if (f.on) 0 else 1,
+    "联网方式", "$ABOUT_WIFI\n有的应用只在 Wi-Fi 下才肯工作。连不上时 App 会试着换回以太网，可能要等两三分钟，或者要关机再开一次。下次开机生效。", "取消", cancel = null, items = names, selected = if (f.on) 0 else 1,
     onPick = { i -> edit { it.mode = if (i == 0) WifiSet.ON else WifiSet.ETH; it.again() } },
   )
 }

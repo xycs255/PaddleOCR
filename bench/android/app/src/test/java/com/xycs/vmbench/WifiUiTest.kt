@@ -114,7 +114,7 @@ class WifiUiTest {
     assertTrue(page().contains("不计费"))
     assertEquals(WifiSet.NO, disk().meter)
     tap("联网方式")
-    assertEquals(listOf("Wi-Fi（推荐）", "以太网"), AppState.dialog!!.items)
+    assertEquals(listOf("Wi-Fi（新功能，还没在手机上验证；默认）", "以太网"), AppState.dialog!!.items)
     pick(1)
     p = page()
     assertTrue(p, p.contains("以太网") && !p.contains("Wi-Fi 名字"))

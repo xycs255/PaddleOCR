@@ -32,7 +32,9 @@ final class WifiSet {
   /** 连续几次开机没连上；那是哪个版本的 App（换了版本重新试）；最近一次为什么 */
   int fails, failVer;
   String why = "";
-  /** 上次带着 Wi-Fi 没开到桌面：下一次先不带，免得自动恢复怪错了别的东西 */
+  /** 最近一次 Wi-Fi 和备用的以太网卡都没接上：不等第二次，以后就用以太网 */
+  boolean lost;
+  /** 没开到桌面，先怪它：接着的开机都不带，直到开到过一次桌面 */
   boolean skip;
   /** 现在的 /data 里连成过；{@link #had} 是那时的名字，改名以后要忘掉它 */
   boolean joined;
@@ -89,8 +91,16 @@ final class WifiSet {
     if (s.getBytes(StandardCharsets.UTF_8).length > 32) return "太长了：最多 32 个字母，或者 10 个汉字。";
     if (!s.equals(new String(s.getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8))) return "里面有写不出来的字。";
     for (int i = 0; i < s.length(); i++) if (Character.isISOControl(s.charAt(i))) return "不能有换行这样的控制字符。";
-    return s.trim().equals(s) ? null : "开头和结尾不能是空格。";
+    if (!s.trim().equals(s)) return "开头和结尾不能是空格。";
+    // 和 Identity.Mask 同一种找法；太短的本来就不遮（secrets）
+    java.util.regex.Pattern p = java.util.regex.Pattern.compile("(?<![A-Za-z0-9])" + java.util.regex.Pattern.quote(s) + "(?![A-Za-z0-9])");
+    for (String w : WORDS) if (s.getBytes(StandardCharsets.UTF_8).length >= 3 && p.matcher(w).find()) return "日志里到处是这个词，名字要从日志里遮掉，会遮乱。换一个别的。";
+    return null;
   }
+
+  /** 日志里 App、内核、系统自己常写的：名字是其中一段的话，打码会把它们也遮掉，诊断摘要就认不出来了 */
+  private static final String[] WORDS = {GuestWifi.TAG, "Wifi", "WiFi", "wifi", "网络诊断：", "虚拟机里", "开机", "以太网", "已连上，地址", "这次开机用", "um_wifi: ", "vinit: ", "vmnet: ", "init: ", "wpa_supplicant", "wificond",
+    "Kernel command line:", "Linux version", "cohost: policy", "kernel: ", "android", "Android", "zygote", "system_server", "SurfaceFlinger", "surfaceflinger", "connected", "disconnected", "wlan0", "eth1", "eth2", "level=info", "Service", "service"};
 
   static String badPass(String s) {
     if (s == null || s.length() < 8 || s.length() > 63) return "密码要 8 到 63 位。";
@@ -121,19 +131,32 @@ final class WifiSet {
 
   /** 连着几次没连上，改用以太网了。换了 App 版本就再试 */
   boolean gaveUp(int ver) {
-    return fails >= TRIES && failVer == ver;
+    return (lost || fails >= TRIES) && failVer == ver;
   }
 
-  void failed(String because, int ver, boolean atOnce) {
-    fails = atOnce ? TRIES : failVer == ver ? fails + 1 : 1;
+  /** both = 备用的以太网卡也没接上 */
+  void failed(String because, int ver, boolean both) {
+    if (failVer != ver) worked();
+    fails++;
+    lost |= both;
     failVer = ver;
     why = because;
   }
 
+  void worked() {
+    fails = 0;
+    lost = false;
+    why = "";
+  }
+
+  /** 改用以太网的原因，按真的次数说 */
+  String gaveWhy() {
+    return lost ? "上次开机 Wi-Fi 和备用网卡都没接上（" + why + "）" : "连续 " + fails + " 次开机没连上 Wi-Fi（" + why + "）";
+  }
+
   /** 用户改了设置、点了「再试一次」 */
   void again() {
-    fails = 0;
-    why = "";
+    worked();
     skip = false;
   }
 
@@ -172,9 +195,22 @@ final class WifiSet {
       if (s.getBytes(StandardCharsets.UTF_8).length < 3) continue;
       l.add(s);
       l.add(GuestShell.raw(s));  // 虚拟机写的文件是一个字节一个字符地过一遍的
+      l.add(escaped(s, false));
+      l.add(escaped(s, true));
       if (goodBssid(s)) l.add(s.toUpperCase(Locale.ROOT));
     }
     return l;
+  }
+
+  /** wpa_supplicant 打名字的写法（wpa_ssid_txt）：英文照写，别的字节是 \\xe6 这样 */
+  static String escaped(String s, boolean upper) {
+    StringBuilder b = new StringBuilder();
+    for (byte x : s.getBytes(StandardCharsets.UTF_8)) {
+      if (x == '"' || x == '\\') b.append('\\').append((char) x);
+      else if (x >= 0x20 && x < 0x7f) b.append((char) x);
+      else b.append(String.format(upper ? "\\x%02X" : "\\x%02x", x & 0xff));
+    }
+    return b.toString();
   }
 
   boolean clashes(WifiSet o) {
@@ -193,7 +229,7 @@ final class WifiSet {
 
   JSONObject json() throws JSONException {
     return new JSONObject().put("mode", mode).put("ssid", ssid).put("pass", pass).put("bssid", bssid).put("sec", sec).put("meter", meter)
-        .put("fails", fails).put("failVer", failVer).put("why", why).put("skip", skip).put("joined", joined).put("had", had).put("appOff", appOff)
+        .put("fails", fails).put("lost", lost).put("failVer", failVer).put("why", why).put("skip", skip).put("joined", joined).put("had", had).put("appOff", appOff)
         .put("past", new JSONArray(past));
   }
 
@@ -210,6 +246,7 @@ final class WifiSet {
     if (badName(h) == null) w.had = h;
     w.fails = Math.max(0, Math.min(TRIES, o.optInt("fails")));
     w.failVer = o.optInt("failVer");
+    w.lost = o.optBoolean("lost");
     String y = o.optString("why").replaceAll("\\p{Cntrl}", " ");
     w.why = y.length() > 200 ? y.substring(0, 200) : y;
     w.skip = o.optBoolean("skip");

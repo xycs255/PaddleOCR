@@ -77,7 +77,11 @@ func TestVmnetWifiReconnects(t *testing.T) {
 		}
 		sn, _ := tcpip.NewSubnet(tcpip.AddrFrom4([4]byte{192, 168, 127, 0}), tcpip.MaskFromBytes([]byte{255, 255, 255, 0}))
 		s.SetRouteTable([]tcpip.Route{{Destination: sn, NIC: 1}})
-		go ch.pump()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ch.pump()
+		}()
 		l, err := gonet.ListenTCP(s, tcpip.FullAddress{NIC: 1, Port: 5555}, ipv4.ProtocolNumber)
 		if err != nil {
 			t.Fatal(err)
@@ -104,6 +108,7 @@ func TestVmnetWifiReconnects(t *testing.T) {
 		_ = c.Close()
 		_ = l.Close()
 		_ = g.Close()
+		<-done // 收包的停了才拆，不然是测试自己的数据竞争
 		s.Destroy()
 	}
 }

@@ -251,6 +251,7 @@ final class SnapshotStore {
       SparseFiles.move(keepTmp, keep);
       SparseFiles.syncDir(dir(c));
     }
+    String was = String.valueOf(c.system);
     c.system = j.optString("system", c.system);
     c.root = j.optString("root", c.root);
     c.net = j.optBoolean("net", c.net);
@@ -258,6 +259,7 @@ final class SnapshotStore {
     if (c.wifi != null) {
       WifiSet w = c.wifi.copy();
       w.olderData();
+      if (!was.equals(String.valueOf(c.system))) w.again();  // 以前没连上的是另一个系统
       c.wifi = w;
     }
     c.saveOrThrow();
