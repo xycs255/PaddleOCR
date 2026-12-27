@@ -220,7 +220,7 @@ static void generated() {
     b->setAmplitude(1.0f);
     b->on(40, k);
     b->setAmplitude(0.5f);
-    CHECK(heard(80) == "on:40:255 amp:128 " && k->n == 1, "on、setAmplitude 和回调");
+    CHECK(heard(80) == "on:40:128 " && k->n == 1, "on、setAmplitude 和回调");
     b->perform(E::TICK, gen::EffectStrength::STRONG, k, &v);
     CHECK(v == 20 && heard(80) == "fx:2:20 " && k->n == 2, "perform");
     gen::CompositeEffect x, y;
@@ -286,6 +286,15 @@ int main() {
     CHECK(heard() == "", "没在振时调强弱先记着");
     on(50); amp(0.2f); amp(1);
     CHECK(heard(80) == "on:50:51 amp:255 ", "下一次就用它；一样的不重复说");
+    amp(1); on(20); amp(0.2f);
+    CHECK(heard(80) == "on:20:51 ", "安卓先 on 再说强弱：并成一句，短的触感不会用上一下的强弱");
+    on(20); off(); amp(1);
+    CHECK(heard(80) == "on:20:51 off:0 ", "off 不等强弱");
+    on(60); usleep(25000); amp(0.2f);
+    CHECK(heard(80) == "on:60:255 amp:51 ", "强弱来晚了：先振着，再改");
+    amp(1); on(500); usleep(20000); on(0);
+    s = heard(80);
+    CHECK(s.compare(0, 15, "on:500:255 off:") == 0, "振着时说振 0 毫秒：当停");
     for (int i = 0; i < 5; i++) { on(15); usleep(20000); off(); }
     CHECK(heard() == "on:15:255 on:15:255 on:15:255 on:15:255 on:15:255 ", "拆成一段段的波形，每段都在");
 

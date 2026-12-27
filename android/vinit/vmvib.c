@@ -42,7 +42,7 @@
 enum { CAP_ON_CB = 1, CAP_PERFORM_CB = 2, CAP_AMPLITUDE = 4, CAP_COMPOSE = 32 };
 enum { PRIMS = 9, DELAY_MAX = 1000, MIX_MAX = 48, MSG_MAX = 800, QUEUE = 16 };
 enum { VENDOR_FLAG = 0x10000000 };   // binder_stability.h 的 FLAG_PRIVATE_VENDOR：从 vendor 里往外调的都要带
-enum { STALE_MS = 150, RETRY_MS = 1000 };
+enum { STALE_MS = 150, RETRY_MS = 1000, AMP_WAIT_MS = 8 };
 
 // ---- 手机的马达会什么 ----
 
@@ -74,7 +74,7 @@ static int effect_ms(int fx) { return fx == 1 ? 140 : fx == 5 ? 30 : 20; }
 
 // ---- 往外说 ----
 
-struct msg { int64_t at; int start; char s[MSG_MAX]; };
+struct msg { int64_t at; int start, on; char s[MSG_MAX]; };   // on：普通的一下振多久，还能改强弱；0 = 别的
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t more, due_cond;
 static struct msg queue[QUEUE];
@@ -89,19 +89,28 @@ static int64_t now_ms(void) {
     return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
 }
 
-// 拿着锁调。排不下 = App 那边卡住了：攒着的都过时了，只留一句「停」
-static void put(int start, const char *fmt, ...) {
+// 拿着锁调。排不下 = App 那边卡住了：攒着的都过时了，只留一句「停」，返回 NULL
+static struct msg *put(int start, const char *fmt, ...) {
     va_list ap;
     int full = count == QUEUE;
     if (full) count = 0;
     struct msg *m = &queue[(head + count++) % QUEUE];
     m->at = now_ms();
     m->start = start && !full;
+    m->on = 0;
     va_start(ap, fmt);
     if (full) snprintf(m->s, sizeof m->s, "off:0");
     else vsnprintf(m->s, sizeof m->s, fmt, ap);
     va_end(ap);
     pthread_cond_signal(&more);
+    return full ? NULL : m;
+}
+
+// 拿着锁调。安卓每次都是先 on、紧接着 setAmplitude（SetAmplitudeVibratorStep.play()），所以 on 说的是上一下的强弱。
+// 先压着等它一小会儿，两句并成一句：不然每一下开头都用上一下的强弱，几十毫秒的触感整个都不对
+static void start_on(int ms) {
+    struct msg *m = put(1, "on:%d:%d", ms, amp);
+    if (m && has_amp) m->on = ms;
 }
 
 static int chan = -1;
@@ -135,7 +144,14 @@ static void *sender(void *u) {
     dial();   // 先连上：App 靠它知道这边接上了
     for (;;) {
         pthread_mutex_lock(&lock);
-        while (!count) pthread_cond_wait(&more, &lock);
+        for (;;) {
+            struct msg *q = &queue[head];
+            int64_t t = q->at + AMP_WAIT_MS;
+            if (count && !(q->on && count == 1 && now_ms() < t)) break;
+            struct timespec ts = { t / 1000, t % 1000 * 1000000 };
+            if (count) pthread_cond_timedwait(&more, &lock, &ts);
+            else pthread_cond_wait(&more, &lock);
+        }
         m = queue[head];
         head = (head + 1) % QUEUE;
         count--;
@@ -188,10 +204,15 @@ static void swap(int ms, AIBinder *cb) {
     if (old) AIBinder_decStrong(old);
 }
 
+// 拿着锁调。自己振完了的不用说：晚到的「停」会把手机上的尾巴切掉
+static void halt(void) {
+    int64_t t = now_ms();
+    if (t < until) put(0, "off:%d", (int)(t - began));
+}
+
 static void stop(void) {
     pthread_mutex_lock(&lock);
-    int64_t t = now_ms();
-    if (t < until) put(0, "off:%d", (int)(t - began));   // 自己振完了的不用说：晚到的「停」会把手机上的尾巴切掉
+    halt();
     swap(0, NULL);
     pthread_mutex_unlock(&lock);
 }
@@ -280,7 +301,8 @@ static binder_status_t vibrator(AIBinder *me, transaction_code_t code, const APa
         TRY(AParcel_readInt32(in, &a));
         TRY(AParcel_readStrongBinder(in, &cb));
         pthread_mutex_lock(&lock);
-        if (a > 0) put(1, "on:%d:%d", a, amp);
+        if (a > 0) start_on(a);
+        else halt();
         swap(a, cb);
         pthread_mutex_unlock(&lock);
         return answer(out, EX_NONE);
@@ -306,7 +328,12 @@ static binder_status_t vibrator(AIBinder *me, transaction_code_t code, const APa
         if (!(f > 0 && f <= 1)) return answer(out, EX_ILLEGAL_ARGUMENT);
         a = f * 255 < 1 ? 1 : (int)(f * 255 + 0.5f);
         pthread_mutex_lock(&lock);
-        if (a != amp && now_ms() < until) put(0, "amp:%d", a);
+        struct msg *m = count ? &queue[(head + count - 1) % QUEUE] : NULL;
+        if (m && m->on) {   // 那句 on 还没说出去：直接改它
+            snprintf(m->s, sizeof m->s, "on:%d:%d", m->on, a);
+            m->on = 0;
+            pthread_cond_signal(&more);
+        } else if (a != amp && now_ms() < until) put(0, "amp:%d", a);
         amp = a;
         pthread_mutex_unlock(&lock);
         return answer(out, EX_NONE);
@@ -369,7 +396,7 @@ int main(int argc, char **argv) {
     pthread_condattr_t ca;
     pthread_condattr_init(&ca);
     pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
-    pthread_cond_init(&more, NULL);
+    pthread_cond_init(&more, &ca);
     pthread_cond_init(&due_cond, &ca);
 
     motor = AIBinder_new(v, NULL);
