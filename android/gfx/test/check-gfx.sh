@@ -159,10 +159,10 @@ for t in cam_gl_test fetch_gl_test; do
   done
   cam ${t}_asan old "" ""
 done
-# 手机建不出图形上下文、切不过去、用完：off = 和原来一样（应用查到 0），on = 不再是 0
+# 手机建不出图形上下文、切不过去、用完：off = 和原来一样（应用查到 0），on = 不再是 0；v168 = 只重试，手机只给 32 个时会建不出来，on = 请后台的让出来
 mkdir "$T/egl"
 ln -s "$W/build-host/libfake_egl.so" "$T/egl/libEGL.so"
-for m in off on; do cam ctx_gl_test $m "$T/egl" ""; done
+for m in off v168 on; do cam ctx_gl_test $m "$T/egl" ""; done
 cam ctx_gl_test_asan on "$T/egl" ""
 cam ctx_gl_test on "$T/egl" 4
 [ "${1:-}" = modes ] && exit 0

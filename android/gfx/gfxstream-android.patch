@@ -102,16 +102,20 @@ index 4eb1b3a..4fe3da8 100644
      union {
 diff --git a/host/common/include/gfxstream/host/vmgfx_ctx.h b/host/common/include/gfxstream/host/vmgfx_ctx.h
 new file mode 100644
-index 0000000..00c4a24
+index 0000000..f8aa4a5
 --- /dev/null
 +++ b/host/common/include/gfxstream/host/vmgfx_ctx.h
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,245 @@
 +// vmgfx：图形上下文建不出来、切不过去时怎么办，和向外报的那一行。
 +//
 +// 原来手机的 eglCreateContext 失败没有人看：客户机的应用以为建好了，切过去也说行，纹理名字也有（翻译层自己发的），
 +// 只是驱动那边没有当前上下文，glGetIntegerv 什么都不写，应用查到的上限是 0，画第一张图就崩。
 +// 现在：驱动说不行就过一会儿再试，还不行就照实告诉客户机；上限第一次查到就记下来，驱动没答时用记下的。
 +// 环境变量 VMGFX_CTX_GUARD=0 = 和原来一样。
++//
++// 手机给每个 App 的上下文有数（主力机上每次都停在 32 个），虚拟机里所有应用的都算在我们一个 App 头上。所以还有：
++// 谁占着几个记在账上；渲染器自己少占；快到上限时请 App 让虚拟机里后台的应用把上下文放掉（gNeed），真到了就等它放。
++// 环境变量 VMGFX_CTX_SAVE=0 = 这几样都不做，只剩上面的重试。
 +#pragma once
 +
 +#include <stdint.h>
@@ -119,8 +123,13 @@ index 0000000..00c4a24
 +#include <string.h>
 +#include <unistd.h>
 +
++#include <algorithm>
 +#include <atomic>
 +#include <chrono>
++#include <condition_variable>
++#include <iterator>
++#include <map>
++#include <mutex>
 +
 +#include "gfxstream/host/dma_device.h"
 +
@@ -136,13 +145,22 @@ index 0000000..00c4a24
 +    return v;
 +}
 +
-+enum What { kCreate, kCurrent, kNoContext, kZero, kMany, kStuck };
++// 用完了怎么办、渲染器自己少占几个
++inline bool save() {
++    static const bool v = [] {
++        const char* e = getenv("VMGFX_CTX_SAVE");
++        return on() && (!e || strcmp(e, "0") != 0);
++    }();
++    return v;
++}
++
++enum What { kCreate, kCurrent, kNoContext, kZero, kMany, kStuck, kCap };
 +struct Event {
 +    What what;
 +    bool ok;       // kCreate、kCurrent：再试以后成了
 +    int error;     // 驱动给的错误码（EGL；kZero 是 GL）
 +    int tries;     // 试了几次
-+    int pname, value;  // kNoContext、kZero：查的什么，答了什么；kStuck：第几个进程
++    int pname, value;  // kNoContext、kZero：查的什么，答了什么；kStuck：第几个进程；kCap：不和别的共享时建不建得出来
 +    uint64_t puid; // 第几个用图形的客户机进程，0 = 渲染器自己
 +    int live, peak;    // 手机上现在有几个上下文，最多有过几个
 +};
@@ -156,14 +174,151 @@ index 0000000..00c4a24
 +    if (gReport) gReport({what, ok, error, tries, pname, value, tPuid, gLive, gPeak});
 +}
 +
-+inline void created() {
++// 渲染器自己的上下文拿来做什么。kGuest = 替虚拟机建的，算在 tPuid 头上
++enum Use { kGuest, kShared, kSync, kReadback, kWindow, kNoWindow, kUses };
++inline thread_local Use tUse = kGuest;
++struct Using {
++    const Use was = tUse;
++    explicit Using(Use u) { tUse = u; }
++    ~Using() { tUse = was; }
++};
++struct Owner {
++    Use use = kGuest;
++    uint64_t puid = 0;
++};
++
++// 账本，和等别人放掉的线程
++struct Ledger {
++    std::mutex lock;
++    std::condition_variable freed;
++    int own[kUses] = {};              // 渲染器自己的；own[kGuest] 不用
++    std::map<uint64_t, int> byPuid;  // 虚拟机的，0 = 不知道是谁
++    uint64_t gone = 0;                // 一共放掉过几个
++};
++inline Ledger& ledger() {
++    static Ledger& l = *new Ledger;  // 不析构：进程退出时别的线程可能还在用
++    return l;
++}
++
++// 上限。gCap = 真碰到过的（建不出来时有几个），0 = 没碰到过；gGuess = 按 GPU 的名字猜的（vmgfx.cpp 设），只用来早点开始收
++inline std::atomic<int> gCap{0}, gGuess{0};
++inline std::atomic<int> gHits{0}, gSaved{0}, gLost{0};  // 到过上限几次，其中等到了、没等到的各几次
++// 请 App 让虚拟机放掉一些。urgent = 已经有应用建不出来，在等。返回 false = 没有人管，别等。
++// 可能拿着渲染器的锁调，不能等、不能调回渲染器
++inline bool (*gNeed)(bool urgent) = nullptr;
++constexpr int kNear = 4;       // 离上限还有这么多就开始收
++constexpr int kFewest = 16;    // 不到这么多就建不出来，不是到了上限，是别的毛病
++constexpr int kSpareFor = 1500;  // 为了留着最后一个，最多让应用等这么久（毫秒）
++constexpr int kWaitFor = 4000;  // 最多等这么久（毫秒）。应用的主线程等画图线程，满 5 秒系统会说它没有响应
++
++inline Owner created() {
++    const Owner o{tUse, tUse == kGuest ? tPuid : 0};
++    {
++        Ledger& l = ledger();
++        std::lock_guard<std::mutex> lock(l.lock);
++        if (o.use == kGuest) l.byPuid[o.puid]++;
++        else l.own[o.use]++;
++    }
 +    const int n = ++gLive;
 +    int p = gPeak;
 +    while (n > p && !gPeak.compare_exchange_weak(p, n)) {}
++    if (n > gCap) gCap = 0;  // 比「上限」还多：那次不是到了上限
++    if (n > gGuess) gGuess = 0;
++    const int cap = gCap ? gCap.load() : gGuess.load();
++    if (cap && n >= cap - kNear && o.use == kGuest && save() && gNeed) gNeed(false);
 +    // 高通的内核驱动每个进程最多 200 个，客户机的都算在这一个进程头上：快到时留个底。每个数只报一次
 +    if (n > p && n >= 64 && n % 32 == 0 && on()) report(kMany, true, 0, 0);
++    return o;
 +}
-+inline void destroyed() { --gLive; }
++// 手机上的已经放掉以后调
++inline void destroyed(const Owner& o) {
++    Ledger& l = ledger();
++    std::lock_guard<std::mutex> lock(l.lock);
++    if (o.use != kGuest) {
++        l.own[o.use]--;
++    } else if (auto i = l.byPuid.find(o.puid); i != l.byPuid.end() && --i->second <= 0) {
++        l.byPuid.erase(i);
++    }
++    --gLive;
++    l.gone++;
++    l.freed.notify_all();
++}
++
++// 手机说建不出来（拿着渲染器的锁）。是不是到了上限，到了就记下来。alone：再试一次不和别的共享的，能不能建出来
++template <class F>
++inline void refused(int error, F alone) {
++    const int n = gLive;
++    if (error != 0x3003 /* EGL_BAD_ALLOC */ || n < kFewest || !save()) return;
++    gCap = n;
++    static std::atomic<bool> asked{false};
++    if (!asked.exchange(true)) report(kCap, true, error, 0, 0, alone() ? 1 : 0);
++}
++
++inline int64_t nowMs() {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++// 替虚拟机建一个上下文，到了上限就请人放掉一些、等着。用法：
++//   for (Create c;;) { if (c.go()) 建; if (!c.again(建成了没有)) break; }
++class Create {
++  public:
++    // 可以向手机要了。碰到过上限以后，最后一个先留着：App 的窗口断开再接上时要一个，那时建不出来就是黑屏。
++    // 等过了还没有人放，就给应用
++    bool go() {
++        mSeen = ledgerGone();
++        mHeld = !mSpent && gCap && gLive >= gCap - 1 && !tired() && save() && gNeed && (mSince || gNeed(true));
++        if (mHeld) tError = 0x3003;
++        return !mHeld;
++    }
++    bool again(bool ok) {
++        mTries++;
++        const bool full = !ok && tError == 0x3003 && gCap && gLive >= gCap - 1 && save();
++        if (!mSince && !full) return classic(ok);
++        if (ok) {
++            gSaved++;
++            report(kCreate, true, 0x3003, mTries);
++            return false;
++        }
++        const int64_t now = nowMs();
++        if (!mSince) {
++            gHits++;
++            if (!gNeed || tired() || !gNeed(true)) {
++                gLost++;
++                return classic(ok);
++            }
++            mSince = now;
++        }
++        const bool out = now >= mSince + (mHeld ? kSpareFor : kWaitFor);
++        if (out && mHeld) return mSpent = true;
++        if (out || !full) {
++            gLost++;
++            sGaveUp = now;
++            report(kCreate, false, tError, mTries);
++            return false;
++        }
++        vmgfxRunLimit(false);  // 核少时一次只跑一个渲染线程，等的时候让开
++        {
++            Ledger& l = ledger();
++            std::unique_lock<std::mutex> lock(l.lock);
++            l.freed.wait_for(lock, std::chrono::milliseconds(200), [&] { return l.gone != mSeen; });
++        }
++        vmgfxRunLimit(true);
++        return true;
++    }
++
++  private:
++    static uint64_t ledgerGone() {
++        std::lock_guard<std::mutex> lock(ledger().lock);
++        return ledger().gone;
++    }
++    static bool tired() { return sGaveUp && nowMs() - sGaveUp < 2000; }  // 这个线程刚白等过一轮
++    bool classic(bool ok);
++    static inline thread_local int64_t sGaveUp = 0;
++    int64_t mSince = 0;
++    uint64_t mSeen = 0;
++    int mTries = 0;
++    bool mSpent = false, mHeld = false;
++};
 +
 +// 建、切以后问一句要不要再来。要的话已经等过了。调的时候不能拿着渲染器的锁：别的进程正在退出时，要那把锁才能放掉上下文
 +inline bool again(What what, bool ok, int tries) {
@@ -191,6 +346,8 @@ index 0000000..00c4a24
 +    return true;
 +}
 +
++inline bool Create::classic(bool ok) { return ctxguard::again(kCreate, ok, mTries); }
++
 +}  // namespace ctxguard
 +}  // namespace host
 +}  // namespace gfxstream
@@ -211,7 +368,7 @@ index 95e89ad..fc9fea3 100644
          "AsyncComposeSupport",
          "If enabled, allows the guest to use asynchronous render control commands "
 diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
-index 01959d3..9301704 100644
+index 01959d3..97a3277 100644
 --- a/host/frame_buffer.cpp
 +++ b/host/frame_buffer.cpp
 @@ -16,6 +16,7 @@
@@ -337,7 +494,18 @@ index 01959d3..9301704 100644
      };
      std::map<int, DisplayConfig> mDisplayConfigs;
      int mDisplayActiveConfigId = -1;
-@@ -1771,6 +1803,9 @@ WorkerProcessingResult FrameBuffer::Impl::postWorkerFunc(Post& post) {
+@@ -1721,7 +1753,10 @@ FrameBuffer::Impl::~Impl() {
+ }
+ 
+ WorkerProcessingResult FrameBuffer::Impl::sendReadbackWorkerCmd(const Readback& readback) {
++    // vmgfx：没用过就别在收摊时才建
++    if (readback.cmd == ReadbackCmd::Exit && !m_readbackWorker) return WorkerProcessingResult::Stop;
+     ensureReadbackWorker();
++    if (!m_readbackWorker) return WorkerProcessingResult::Continue;
+     switch (readback.cmd) {
+     case ReadbackCmd::Init:
+         m_readbackWorker->init();
+@@ -1771,6 +1806,9 @@ WorkerProcessingResult FrameBuffer::Impl::postWorkerFunc(Post& post) {
              if (post.composeVersion <= 1) {
                  composeCallback = std::move(post.completionCallback);
                  composeRequest = ToFlatComposeRequest((ComposeDevice*)post.composeBuffer.data());
@@ -347,7 +515,7 @@ index 01959d3..9301704 100644
              } else {
                  // std::shared_ptr(std::move(...)) is WA for MSFT STL implementation bug:
                  // https://developercommunity.visualstudio.com/t/unable-to-move-stdpackaged-task-into-any-stl-conta/108672
-@@ -1787,6 +1822,9 @@ WorkerProcessingResult FrameBuffer::Impl::postWorkerFunc(Post& post) {
+@@ -1787,6 +1825,9 @@ WorkerProcessingResult FrameBuffer::Impl::postWorkerFunc(Post& post) {
                      });
                  composeRequest = ToFlatComposeRequest((ComposeDevice_v2*)post.composeBuffer.data());
              }
@@ -357,7 +525,7 @@ index 01959d3..9301704 100644
              m_postWorker->compose(std::move(composeRequest), std::move(composeCallback));
              break;
          }
-@@ -2119,9 +2157,10 @@ bool FrameBuffer::Impl::removeSubWindow() {
+@@ -2119,9 +2160,10 @@ bool FrameBuffer::Impl::removeSubWindow() {
          return false;
      }
  
@@ -371,7 +539,7 @@ index 01959d3..9301704 100644
  
      std::unique_ptr<ScopedPromise> postWorkerContinueSignal;
      std::future<void> postWorkerContinueSignalFuture;
-@@ -2137,6 +2176,69 @@ bool FrameBuffer::Impl::removeSubWindow() {
+@@ -2137,6 +2179,69 @@ bool FrameBuffer::Impl::removeSubWindow() {
      return removeSubWindow_locked();
  }
  
@@ -441,7 +609,7 @@ index 01959d3..9301704 100644
  bool FrameBuffer::Impl::removeSubWindow_locked() {
      if (!m_useSubWindow) {
          GFXSTREAM_ERROR("Cannot remove native sub-window in this configuration");
-@@ -2579,7 +2681,7 @@ void FrameBuffer::Impl::signalGuestProcessDead(uint64_t puid) {
+@@ -2579,7 +2684,7 @@ void FrameBuffer::Impl::signalGuestProcessDead(uint64_t puid) {
      }
  
      enqueueAsyncCleanup([this, puid, processResources = std::move(processResources)]() {
@@ -450,7 +618,7 @@ index 01959d3..9301704 100644
      });
  }
  
-@@ -2593,7 +2695,9 @@ bool FrameBuffer::Impl::waitForAllPendingCleanups(
+@@ -2593,7 +2698,9 @@ bool FrameBuffer::Impl::waitForAllPendingCleanups(
  }
  
  void FrameBuffer::Impl::cleanupGuestProcess(uint64_t puid,
@@ -461,7 +629,7 @@ index 01959d3..9301704 100644
      bool renderThreadWithThisPuidExists = false;
  
      do {
-@@ -2608,6 +2712,15 @@ void FrameBuffer::Impl::cleanupGuestProcess(uint64_t puid,
+@@ -2608,6 +2715,15 @@ void FrameBuffer::Impl::cleanupGuestProcess(uint64_t puid,
              });
          if (renderThreadWithThisPuidExists && !m_shuttingDown) {
              gfxstream::base::sleepUs(10000);
@@ -477,7 +645,7 @@ index 01959d3..9301704 100644
          }
      } while (renderThreadWithThisPuidExists && !m_shuttingDown);
  
-@@ -2738,6 +2851,7 @@ void FrameBuffer::Impl::readColorBufferYUV(HandleType p_colorbuffer, int x, int
+@@ -2738,6 +2854,7 @@ void FrameBuffer::Impl::readColorBufferYUV(HandleType p_colorbuffer, int x, int
      auto colorBuffer = findColorBuffer(p_colorbuffer);
      if (!colorBuffer) {
          // bad colorbuffer handle
@@ -485,7 +653,7 @@ index 01959d3..9301704 100644
          return;
      }
  
-@@ -2766,6 +2880,9 @@ bool FrameBuffer::Impl::updateColorBuffer(HandleType p_colorbuffer, int x, int y
+@@ -2766,6 +2883,9 @@ bool FrameBuffer::Impl::updateColorBuffer(HandleType p_colorbuffer, int x, int y
          return false;
      }
  
@@ -495,7 +663,7 @@ index 01959d3..9301704 100644
      AutoLock mutex(m_lock);
  
      auto colorBuffer = findColorBuffer(p_colorbuffer);
-@@ -3525,7 +3642,89 @@ bool FrameBuffer::Impl::decColorBufferRefCountLocked(HandleType p_colorbuffer) {
+@@ -3525,7 +3645,89 @@ bool FrameBuffer::Impl::decColorBufferRefCountLocked(HandleType p_colorbuffer) {
      return false;
  }
  
@@ -585,7 +753,7 @@ index 01959d3..9301704 100644
      std::promise<void> promise;
      std::future<void> completeFuture = promise.get_future();
      auto composeRes =
-@@ -4136,6 +4335,26 @@ void FrameBuffer::Impl::lockGlobalState() { lock(); }
+@@ -4136,6 +4338,26 @@ void FrameBuffer::Impl::lockGlobalState() { lock(); }
  
  void FrameBuffer::Impl::unlockGlobalState() { unlock(); }
  
@@ -612,7 +780,7 @@ index 01959d3..9301704 100644
  IColorBufferRef FrameBuffer::Impl::findColorBuffer(HandleType p_colorbuffer) {
      AutoLock colorBufferMapLock(m_colorBufferMapLock);
      auto it = m_colorbuffers.find(p_colorbuffer);
-@@ -4426,6 +4645,18 @@ void FrameBuffer::Impl::setDisplayActiveConfig(int configId) {
+@@ -4426,6 +4648,18 @@ void FrameBuffer::Impl::setDisplayActiveConfig(int configId) {
      GFXSTREAM_INFO("%s: id:%d, %dx%d", __func__, configId, m_framebufferWidth, m_framebufferHeight);
  }
  
@@ -631,7 +799,7 @@ index 01959d3..9301704 100644
  int FrameBuffer::Impl::getDisplayConfigsCount() {
      AutoLock mutex(m_lock);
      return mDisplayConfigs.size();
-@@ -4446,7 +4677,7 @@ int FrameBuffer::Impl::getDisplayConfigsParam(int configId, EGLint param) {
+@@ -4446,7 +4680,7 @@ int FrameBuffer::Impl::getDisplayConfigsParam(int configId, EGLint param) {
          case FB_YDPI:
              return mDisplayConfigs[configId].dpiY;
          case FB_FPS:
@@ -640,7 +808,7 @@ index 01959d3..9301704 100644
          case FB_MIN_SWAP_INTERVAL:
              return -1;
          case FB_MAX_SWAP_INTERVAL:
-@@ -4704,10 +4935,17 @@ EGLint FrameBuffer::Impl::chooseConfig(EGLint* attribs, EGLint* configs, EGLint
+@@ -4704,10 +4938,17 @@ EGLint FrameBuffer::Impl::chooseConfig(EGLint* attribs, EGLint* configs, EGLint
  HandleType FrameBuffer::Impl::createEmulatedEglContext(int config, HandleType shareContextHandle,
                                                         GLESApi version) NO_THREAD_SAFETY_ANALYSIS {
      ENSURE_GL_EMULATION_VALUE(0);
@@ -648,21 +816,21 @@ index 01959d3..9301704 100644
 -    AutoLock colorBufferMapLock(m_colorBufferMapLock);
 -
 -    return m_emulationGl->createEmulatedEglContext(config, shareContextHandle, version);
-+    // vmgfx：手机一时建不出来就过一会儿再试，等的时候不拿锁
-+    for (int tries = 1;; tries++) {
++    // vmgfx：手机一时建不出来就过一会儿再试，到了上限就请虚拟机放掉一些；等的时候不拿锁
++    for (ctxguard::Create vmgfx;;) {
 +        HandleType handle = 0;
 +        ctxguard::tError = 0;
-+        {
++        if (vmgfx.go()) {
 +            AutoLock mutex(m_lock);
 +            AutoLock colorBufferMapLock(m_colorBufferMapLock);
 +            handle = m_emulationGl->createEmulatedEglContext(config, shareContextHandle, version);
 +        }
-+        if (!ctxguard::again(ctxguard::kCreate, handle != 0, tries)) return handle;
++        if (!vmgfx.again(handle != 0)) return handle;
 +    }
  }
  
  void FrameBuffer::Impl::destroyEmulatedEglContext(HandleType contextHandle)
-@@ -4771,6 +5009,11 @@ void FrameBuffer::Impl::createEmulatedEglFenceSync(EGLenum type, int destroyWhen
+@@ -4771,6 +5012,11 @@ void FrameBuffer::Impl::createEmulatedEglFenceSync(EGLenum type, int destroyWhen
              if (!info) {
                  GFXSTREAM_FATAL("RenderThreadGL not available.");
              }
@@ -674,7 +842,7 @@ index 01959d3..9301704 100644
              if (!info->currContext) {
                  uint32_t syncContext;
                  uint32_t syncSurface;
-@@ -4977,13 +5220,21 @@ bool FrameBuffer::Impl::bindContext(HandleType p_context, HandleType p_drawSurfa
+@@ -4977,13 +5223,21 @@ bool FrameBuffer::Impl::bindContext(HandleType p_context, HandleType p_drawSurfa
          return false;
      }
  
@@ -701,7 +869,7 @@ index 01959d3..9301704 100644
  }
  
  void FrameBuffer::Impl::createYUVTextures(uint32_t type, uint32_t count, int width, int height,
-@@ -5154,6 +5405,16 @@ bool FrameBuffer::setupSubWindow(FBNativeWindowType p_window, int wx, int wy, in
+@@ -5154,6 +5408,16 @@ bool FrameBuffer::setupSubWindow(FBNativeWindowType p_window, int wx, int wy, in
  
  bool FrameBuffer::removeSubWindow() { return mImpl->removeSubWindow(); }
  
@@ -718,7 +886,7 @@ index 01959d3..9301704 100644
  int FrameBuffer::getWidth() const { return mImpl->getWidth(); }
  
  int FrameBuffer::getHeight() const { return mImpl->getHeight(); }
-@@ -5412,6 +5673,15 @@ int FrameBuffer::getColorBufferScreenshot(
+@@ -5412,6 +5676,15 @@ int FrameBuffer::getColorBufferScreenshot(
  
  void FrameBuffer::onLastColorBufferRef(uint32_t handle) { mImpl->onLastColorBufferRef(handle); }
  
@@ -734,7 +902,7 @@ index 01959d3..9301704 100644
  IColorBufferRef FrameBuffer::findColorBuffer(HandleType p_colorbuffer) {
      return mImpl->findColorBuffer(p_colorbuffer);
  }
-@@ -5509,6 +5779,10 @@ int FrameBuffer::getDisplayConfigsParam(int configId, EGLint param) {
+@@ -5509,6 +5782,10 @@ int FrameBuffer::getDisplayConfigsParam(int configId, EGLint param) {
  
  int FrameBuffer::getDisplayActiveConfig() { return mImpl->getDisplayActiveConfig(); }
  
@@ -745,7 +913,7 @@ index 01959d3..9301704 100644
  bool FrameBuffer::flushColorBufferFromVk(HandleType colorBufferHandle) {
      return mImpl->flushColorBufferFromVk(colorBufferHandle);
  }
-@@ -5737,5 +6011,44 @@ void FrameBuffer::applyScreenshotBackground(const int width, const int height,
+@@ -5737,5 +6014,44 @@ void FrameBuffer::applyScreenshotBackground(const int width, const int height,
      return mImpl->applyScreenshotBackground(width, height, numChannels, pixelDataInOut);
  }
  
@@ -2933,10 +3101,10 @@ index c0afd1f..3166252 100644
      TextureDraw* mTextureDraw = nullptr;
  };
 diff --git a/host/gl/display_surface_gl.cpp b/host/gl/display_surface_gl.cpp
-index 8701a9e..e8e74bf 100644
+index 8701a9e..16569b2 100644
 --- a/host/gl/display_surface_gl.cpp
 +++ b/host/gl/display_surface_gl.cpp
-@@ -224,6 +224,7 @@ std::unique_ptr<DisplaySurfaceGl> DisplaySurfaceGl::createPbufferSurface(
+@@ -224,12 +224,25 @@ std::unique_ptr<DisplaySurfaceGl> DisplaySurfaceGl::createPbufferSurface(
      EGLSurface surface = s_egl.eglCreatePbufferSurface(display, config, surfaceAttribs);
      if (surface == EGL_NO_SURFACE) {
          GFXSTREAM_ERROR("Failed to create pbuffer surface for DisplaySurfaceGl.");
@@ -2944,7 +3112,25 @@ index 8701a9e..e8e74bf 100644
          return nullptr;
      }
  
-@@ -246,6 +247,7 @@ std::unique_ptr<DisplaySurfaceGl> DisplaySurfaceGl::createWindowSurface(
+     return std::unique_ptr<DisplaySurfaceGl>(new DisplaySurfaceGl(display, surface, context));
+ }
+ 
++/*static*/
++std::unique_ptr<DisplaySurfaceGl> DisplaySurfaceGl::adoptPbufferSurface(
++        EGLDisplay display, EGLConfig config, EGLContext context, EGLint width, EGLint height) {
++    const EGLint surfaceAttribs[] = {EGL_WIDTH, width, EGL_HEIGHT, height, EGL_NONE};
++    EGLSurface surface = s_egl.eglCreatePbufferSurface(display, config, surfaceAttribs);
++    if (surface == EGL_NO_SURFACE) {
++        GFXSTREAM_ERROR("Failed to create pbuffer surface for DisplaySurfaceGl.");
++        return nullptr;
++    }
++    return std::unique_ptr<DisplaySurfaceGl>(new DisplaySurfaceGl(display, surface, context));
++}
++
+ /*static*/
+ std::unique_ptr<DisplaySurfaceGl> DisplaySurfaceGl::createWindowSurface(
+         EGLDisplay display,
+@@ -246,6 +259,7 @@ std::unique_ptr<DisplaySurfaceGl> DisplaySurfaceGl::createWindowSurface(
      EGLSurface surface = s_egl.eglCreateWindowSurface(display, config, window, nullptr);
      if (surface == EGL_NO_SURFACE) {
          GFXSTREAM_ERROR("Failed to create window surface for DisplaySurfaceGl.");
@@ -2952,6 +3138,22 @@ index 8701a9e..e8e74bf 100644
          return nullptr;
      }
  
+diff --git a/host/gl/display_surface_gl.h b/host/gl/display_surface_gl.h
+index cfcbf92..b341daf 100644
+--- a/host/gl/display_surface_gl.h
++++ b/host/gl/display_surface_gl.h
+@@ -39,6 +39,11 @@ class DisplaySurfaceGl : public DisplaySurfaceImpl {
+                                                                   EGLint width,
+                                                                   EGLint height);
+ 
++    // vmgfx: same, but around a context that is there already (and owns it from now on).
++    static std::unique_ptr<DisplaySurfaceGl> adoptPbufferSurface(EGLDisplay display, EGLConfig config,
++                                                                 EGLContext context, EGLint width,
++                                                                 EGLint height);
++
+     static std::unique_ptr<DisplaySurfaceGl> createWindowSurface(EGLDisplay display,
+                                                                  EGLConfig config,
+                                                                  EGLContext shareContext,
 diff --git a/host/gl/emulated_egl_context.cpp b/host/gl/emulated_egl_context.cpp
 index c9b215b..63f6ba5 100644
 --- a/host/gl/emulated_egl_context.cpp
@@ -3006,7 +3208,7 @@ index 40d0482..ae8bf68 100644
      GLuint getHeight() const;
  
 diff --git a/host/gl/emulation_gl.cpp b/host/gl/emulation_gl.cpp
-index e3a652d..9b6f127 100644
+index e3a652d..40252b6 100644
 --- a/host/gl/emulation_gl.cpp
 +++ b/host/gl/emulation_gl.cpp
 @@ -26,6 +26,7 @@
@@ -3017,7 +3219,134 @@ index e3a652d..9b6f127 100644
  #include "gfxstream/ThreadAnnotations.h"
  #include "gfxstream/common/logging.h"
  #include "gfxstream/host/color_buffer_interface.h"
-@@ -973,7 +974,7 @@ HandleType EmulationGl::createEmulatedEglContext(uint32_t emulatedConfigIndex,
+@@ -461,6 +462,7 @@ std::unique_ptr<EmulationGl> EmulationGl::create(uint32_t width, uint32_t height
+ 
+     const GLint* maxContextAttribs = getGlesMaxContextAttribs();
+ 
++    std::optional<ctxguard::Using> own(ctxguard::kShared);
+     emulationGl->mEglContext = s_egl.eglCreateContext(emulationGl->mEglDisplay,
+                                                       emulationGl->mEglConfig,
+                                                       EGL_NO_CONTEXT,
+@@ -476,16 +478,22 @@ std::unique_ptr<EmulationGl> EmulationGl::create(uint32_t width, uint32_t height
+     // The main purpose of it is to solve a "blanking" behaviour we see on
+     // on Mac platform when switching binded drawable for a context however
+     // it is more efficient on other platforms as well.
+-    auto pbufferSurfaceGl = DisplaySurfaceGl::createPbufferSurface(emulationGl->mEglDisplay,
+-                                                                   emulationGl->mEglConfig,
+-                                                                   emulationGl->mEglContext,
+-                                                                   maxContextAttribs,
+-                                                                   /*width=*/1,
+-                                                                   /*height=*/1);
++    // vmgfx：那个「默认的」只拿来共享，从来不切过去；手机上不用躲 Mac 的毛病，就用它自己，少占一个
++    auto pbufferSurfaceGl =
++        ctxguard::save() ? DisplaySurfaceGl::adoptPbufferSurface(emulationGl->mEglDisplay, emulationGl->mEglConfig,
++                                                                emulationGl->mEglContext, /*width=*/1, /*height=*/1)
++                         : DisplaySurfaceGl::createPbufferSurface(emulationGl->mEglDisplay,
++                                                                  emulationGl->mEglConfig,
++                                                                  emulationGl->mEglContext,
++                                                                  maxContextAttribs,
++                                                                  /*width=*/1,
++                                                                  /*height=*/1);
++    own.reset();
+     if (!pbufferSurfaceGl) {
+         GFXSTREAM_ERROR("Failed to create pbuffer display surface.");
+         return nullptr;
+     }
++    emulationGl->mEglContextInPbuffer = ctxguard::save();
+     auto* pbufferSurfaceGlPtr = pbufferSurfaceGl.get();
+ 
+     emulationGl->mPbufferSurface = std::make_unique<DisplaySurface>(
+@@ -610,34 +618,40 @@ std::unique_ptr<EmulationGl> EmulationGl::create(uint32_t width, uint32_t height
+ 
+     emulationGl->mDisplayGl = std::make_unique<DisplayGl>(emulationGl->mTextureDraw.get());
+ 
+-    {
+-        auto surface1 = DisplaySurfaceGl::createPbufferSurface(emulationGl->mEglDisplay,
+-                                                               emulationGl->mEglConfig,
+-                                                               emulationGl->mEglContext,
+-                                                               getGlesMaxContextAttribs(),
+-                                                               /*width=*/1,
+-                                                               /*height=*/1);
+-        if (!surface1) {
+-            GFXSTREAM_ERROR("Failed to create pbuffer surface for ReadbackWorkerGl.");
+-            return nullptr;
+-        }
++    // vmgfx：读回的两个上下文等有人要才建。App 从来不读回
++    if (!ctxguard::save() && !emulationGl->getReadbackWorker()) return nullptr;
+ 
+-        auto surface2 = DisplaySurfaceGl::createPbufferSurface(emulationGl->mEglDisplay,
+-                                                               emulationGl->mEglConfig,
+-                                                               emulationGl->mEglContext,
+-                                                               getGlesMaxContextAttribs(),
+-                                                               /*width=*/1,
+-                                                               /*height=*/1);
+-        if (!surface2) {
+-            GFXSTREAM_ERROR("Failed to create pbuffer surface for ReadbackWorkerGl.");
+-            return nullptr;
+-        }
++    return emulationGl;
++}
++
++ReadbackWorkerGl* EmulationGl::getReadbackWorker() {
++    std::lock_guard<std::mutex> lock(mReadbackWorkerLock);
++    if (mReadbackWorkerGl) return mReadbackWorkerGl.get();
++    ctxguard::Using readback(ctxguard::kReadback);
++    auto surface1 = DisplaySurfaceGl::createPbufferSurface(mEglDisplay,
++                                                           mEglConfig,
++                                                           mEglContext,
++                                                           getGlesMaxContextAttribs(),
++                                                           /*width=*/1,
++                                                           /*height=*/1);
++    if (!surface1) {
++        GFXSTREAM_ERROR("Failed to create pbuffer surface for ReadbackWorkerGl.");
++        return nullptr;
++    }
+ 
+-        emulationGl->mReadbackWorkerGl = std::make_unique<ReadbackWorkerGl>(std::move(surface1),
+-                                                                            std::move(surface2));
++    auto surface2 = DisplaySurfaceGl::createPbufferSurface(mEglDisplay,
++                                                           mEglConfig,
++                                                           mEglContext,
++                                                           getGlesMaxContextAttribs(),
++                                                           /*width=*/1,
++                                                           /*height=*/1);
++    if (!surface2) {
++        GFXSTREAM_ERROR("Failed to create pbuffer surface for ReadbackWorkerGl.");
++        return nullptr;
+     }
+ 
+-    return emulationGl;
++    mReadbackWorkerGl = std::make_unique<ReadbackWorkerGl>(std::move(surface1), std::move(surface2));
++    return mReadbackWorkerGl.get();
+ }
+ 
+ EmulationGl::~EmulationGl() {
+@@ -660,7 +674,7 @@ EmulationGl::~EmulationGl() {
+     if (mEglDisplay != EGL_NO_DISPLAY) {
+         s_egl.eglMakeCurrent(mEglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+         if (mEglContext != EGL_NO_CONTEXT) {
+-            s_egl.eglDestroyContext(mEglDisplay, mEglContext);
++            if (!mEglContextInPbuffer) s_egl.eglDestroyContext(mEglDisplay, mEglContext);
+             mEglContext = EGL_NO_CONTEXT;
+         }
+         mEglDisplay = EGL_NO_DISPLAY;
+@@ -668,6 +682,7 @@ EmulationGl::~EmulationGl() {
+ }
+ 
+ std::unique_ptr<DisplaySurface> EmulationGl::createFakeWindowSurface() {
++    ctxguard::Using fake(ctxguard::kNoWindow);
+     return std::make_unique<DisplaySurface>(
+         mWidth, mHeight,
+         DisplaySurfaceGl::createPbufferSurface(
+@@ -779,6 +794,7 @@ std::unique_ptr<DisplaySurface> EmulationGl::createWindowSurface(
+         uint32_t width,
+         uint32_t height,
+         EGLNativeWindowType window) {
++    ctxguard::Using window_(ctxguard::kWindow);
+     auto surfaceGl = DisplaySurfaceGl::createWindowSurface(mEglDisplay,
+                                                            mEglConfig,
+                                                            mEglContext,
+@@ -973,7 +989,7 @@ HandleType EmulationGl::createEmulatedEglContext(uint32_t emulatedConfigIndex,
      auto context =
          createEmulatedEglContextImpl(emulatedConfigIndex, shareContext.get(), api, handle);
      if (!context) {
@@ -3026,7 +3355,7 @@ index e3a652d..9b6f127 100644
          return 0;
      }
  
-@@ -999,6 +1000,8 @@ void EmulationGl::destroyEmulatedEglContext(HandleType contextHandle) {
+@@ -999,6 +1015,8 @@ void EmulationGl::destroyEmulatedEglContext(HandleType contextHandle) {
          GFXSTREAM_ERROR("Failed to find EmulatedEglContext:%d", contextHandle);
          return;
      }
@@ -3035,7 +3364,7 @@ index e3a652d..9b6f127 100644
      mContexts.erase(it);
  
      RenderThreadInfoGl* tinfo = RenderThreadInfoGl::get();
-@@ -1155,7 +1158,7 @@ bool EmulationGl::bindContext(HandleType contextHandle, HandleType drawSurfaceHa
+@@ -1155,7 +1173,7 @@ bool EmulationGl::bindContext(HandleType contextHandle, HandleType drawSurfaceHa
      if (!s_egl.eglMakeCurrent(mEglDisplay, draw ? draw->getEGLSurface() : EGL_NO_SURFACE,
                                read ? read->getEGLSurface() : EGL_NO_SURFACE,
                                ctx ? ctx->getEGLContext() : EGL_NO_CONTEXT)) {
@@ -3043,6 +3372,44 @@ index e3a652d..9b6f127 100644
 +        if (!ctxguard::tError) GFXSTREAM_ERROR("eglMakeCurrent failed");
          return false;
      }
+ 
+diff --git a/host/gl/emulation_gl.h b/host/gl/emulation_gl.h
+index 4b2f933..ddb01f0 100644
+--- a/host/gl/emulation_gl.h
++++ b/host/gl/emulation_gl.h
+@@ -23,6 +23,7 @@
+ #include <functional>
+ #include <future>
+ #include <memory>
++#include <mutex>
+ #include <optional>
+ #include <string>
+ #include <unordered_set>
+@@ -118,7 +119,8 @@ class EmulationGl {
+     DisplaySurface* getPbufferSurface() const { return mPbufferSurface.get(); }
+     TextureDraw* getTextureDraw() const { return mTextureDraw.get(); }
+ 
+-    ReadbackWorkerGl* getReadbackWorker() { return mReadbackWorkerGl.get(); }
++    // vmgfx: built when first asked for, it holds two contexts.
++    ReadbackWorkerGl* getReadbackWorker();
+ 
+     using GlesUuid = std::array<uint8_t, GL_UUID_SIZE_EXT>;
+     const std::optional<GlesUuid> getGlesDeviceUuid() const { return mGlesDeviceUuid; }
+@@ -244,6 +246,7 @@ class EmulationGl {
+ 
+     // The "global" context that all other contexts are shared with.
+     EGLContext mEglContext = EGL_NO_CONTEXT;
++    bool mEglContextInPbuffer = false;  // vmgfx: |mPbufferSurface| owns |mEglContext|
+ 
+     // Used for ColorBuffer ops.
+     std::unique_ptr<DisplaySurface> mPbufferSurface;
+@@ -268,6 +271,7 @@ class EmulationGl {
+     std::unique_ptr<CompositorGl> mCompositorGl;
+     std::unique_ptr<DisplayGl> mDisplayGl;
+     std::unique_ptr<ReadbackWorkerGl> mReadbackWorkerGl;
++    std::mutex mReadbackWorkerLock;
+ 
+     std::unique_ptr<TextureDraw> mTextureDraw;
  
 diff --git a/host/gl/frame_times.cpp b/host/gl/frame_times.cpp
 new file mode 100644
@@ -3373,7 +3740,7 @@ index c5cfe0c..8f2386f 100644
  }
  
 diff --git a/host/gl/glestranslator/egl/egl_os_api_egl.cpp b/host/gl/glestranslator/egl/egl_os_api_egl.cpp
-index 9a63e1c..8e4c3dd 100644
+index 9a63e1c..c10df61 100644
 --- a/host/gl/glestranslator/egl/egl_os_api_egl.cpp
 +++ b/host/gl/glestranslator/egl/egl_os_api_egl.cpp
 @@ -26,6 +26,7 @@
@@ -3384,30 +3751,55 @@ index 9a63e1c..8e4c3dd 100644
  #include "gfxstream/system/System.h"
  
  #ifdef __ANDROID__
-@@ -300,6 +301,7 @@ public:
+@@ -296,7 +297,9 @@ public:
+                     EGLContext context) :
+         mDispatcher(dispatcher),
+         mDisplay(display),
+-        mNativeCtx(context) { }
++        mNativeCtx(context) {
++        if (context != EGL_NO_CONTEXT) mOwner = gfxstream::host::ctxguard::created();
++    }
  
      virtual ~EglOsEglContext() {
          D("%s %p\n", __FUNCTION__, mNativeCtx);
-+        if (mNativeCtx != EGL_NO_CONTEXT) gfxstream::host::ctxguard::destroyed();
-         mDispatcher->ensureThreadInitialized();
+@@ -304,6 +307,7 @@ public:
          if (!mDispatcher->eglDestroyContext(mDisplay, mNativeCtx)) {
              // TODO: print a better error message
-@@ -737,6 +739,14 @@ EglOsEglDisplay::createContext(EGLint profileMask,
+         }
++        if (mNativeCtx != EGL_NO_CONTEXT) gfxstream::host::ctxguard::destroyed(mOwner);
+     }
+ 
+     EGLContext context() const {
+@@ -315,6 +319,7 @@ private:
+     EglOsEglDispatcher* mDispatcher = nullptr;
+     EGLDisplay mDisplay;
+     EGLContext mNativeCtx;
++    gfxstream::host::ctxguard::Owner mOwner;
+ };
+ 
+ class EglOsEglSurface : public EglOS::Surface {
+@@ -737,6 +742,20 @@ EglOsEglDisplay::createContext(EGLint profileMask,
              nativeSharedCtx ? nativeSharedCtx->context() : nullptr,
              attributes.data());
      CHECK_EGL_ERR
-+    if (newNativeCtx != EGL_NO_CONTEXT) {
-+        gfxstream::host::ctxguard::created();
-+    } else if (gfxstream::host::ctxguard::on()) {
++    if (newNativeCtx == EGL_NO_CONTEXT && gfxstream::host::ctxguard::on()) {
 +        // vmgfx：不能拿空句柄当建好了交出去
 +        const EGLint err = mDispatcher.eglGetError();
 +        gfxstream::host::ctxguard::tError = err != EGL_SUCCESS ? err : EGL_BAD_ALLOC;
++        gfxstream::host::ctxguard::refused(gfxstream::host::ctxguard::tError, [&] {
++            // 只问一次：上限是整个进程的，还是一组互相共享的上下文的
++            const EGLContext alone =
++                mDispatcher.eglCreateContext(mDisplay, format->mConfigId, EGL_NO_CONTEXT, attributes.data());
++            if (alone == EGL_NO_CONTEXT) return mDispatcher.eglGetError(), false;
++            mDispatcher.eglDestroyContext(mDisplay, alone);
++            return true;
++        });
 +        return nullptr;
 +    }
      std::shared_ptr<Context> res =
          std::make_shared<EglOsEglContext>(
              &mDispatcher, mDisplay, newNativeCtx);
-@@ -849,6 +859,10 @@ bool EglOsEglDisplay::makeCurrent(Surface* read,
+@@ -849,6 +868,10 @@ bool EglOsEglDisplay::makeCurrent(Surface* read,
      }
      D("make current %d\n", ret);
      CHECK_EGL_ERR
@@ -3553,6 +3945,27 @@ index 0706010..309b851 100644
      if (!ctx->dispatcher().glGetSynciv) {
          if ((long unsigned)bufsize < sizeof(GLint)) return;
          switch (pname) {
+diff --git a/host/gl/post_worker_gl.cpp b/host/gl/post_worker_gl.cpp
+index 4ef29f6..045e1a2 100644
+--- a/host/gl/post_worker_gl.cpp
++++ b/host/gl/post_worker_gl.cpp
+@@ -21,6 +21,7 @@
+ #include "gfxstream/host/display_operations.h"
+ #include "gfxstream/host/global_state.h"
+ #include "gfxstream/host/renderer_operations.h"
++#include "gfxstream/host/vmgfx_ctx.h"
+ #include "gfxstream/host/window_operations.h"
+ 
+ namespace gfxstream {
+@@ -319,6 +320,8 @@ void PostWorkerGl::setupContext() {
+         return;
+     }
+     mContextBound = true;
++    // vmgfx：有真窗口了，没有窗口时用的那个就不占着
++    if (surface && ctxguard::save()) mFakeWindowSurface.reset();
+ }
+ 
+ void PostWorkerGl::exitImpl() {
 diff --git a/host/gl/yuv_converter.cpp b/host/gl/yuv_converter.cpp
 index 30a6e90..37ef79d 100644
 --- a/host/gl/yuv_converter.cpp
@@ -3887,6 +4300,26 @@ index e799b05..001cfe7 100644
              }
  
              // try to process some of the command buffer using the GLESv1
+diff --git a/host/sync_thread.cpp b/host/sync_thread.cpp
+index eaa074d..84c5fce 100644
+--- a/host/sync_thread.cpp
++++ b/host/sync_thread.cpp
+@@ -25,6 +25,7 @@
+ #include "gfxstream/host/tracing.h"
+ #include "gfxstream/common/logging.h"
+ #include "gfxstream/host/sync_device.h"
++#include "gfxstream/host/vmgfx_ctx.h"
+ 
+ #ifndef _MSC_VER
+ #include <sys/time.h>
+@@ -197,6 +198,7 @@ void SyncThread::initSyncEGLContext() {
+                 mSurface[workerId] = egl->eglCreatePbufferSurface(mDisplay, config, pbufferAttribs);
+ 
+                 const EGLint contextAttribs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
++                ctxguard::Using sync(ctxguard::kSync);
+                 mContext[workerId] =
+                     egl->eglCreateContext(mDisplay, config, EGL_NO_CONTEXT, contextAttribs);
+ 
 diff --git a/host/vulkan/CMakeLists.txt b/host/vulkan/CMakeLists.txt
 index 575f568..20c5155 100644
 --- a/host/vulkan/CMakeLists.txt

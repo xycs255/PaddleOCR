@@ -215,13 +215,77 @@ long availableMb() {
     return kb / 1024;
 }
 
+// 用图形的客户机进程是谁：内核在打开 /dev/goldfish_pipe 时说的（补丁 0196；老内核不说，pid 就是 0）。
+// 名字是虚拟机里来的，不能信，只留可见的 ASCII
+struct Guest {
+    uint32_t pid = 0;
+    char name[16] = "";
+};
+std::mutex gGuestsLock;
+std::map<uint64_t, Guest> gGuests;  // puid → 谁；每台虚拟机连上时清空
+
+Guest guestFrom(const std::vector<char>& open) {
+    Guest who;
+    if (open.size() != sizeof(uint32_t) + sizeof(who.name)) return who;
+    memcpy(&who.pid, open.data(), sizeof(who.pid));
+    for (size_t i = sizeof(who.pid), n = 0; i < open.size() && open[i] && n < sizeof(who.name) - 1; i++)
+        who.name[n++] = open[i] > 32 && open[i] < 127 ? open[i] : '_';
+    return who;
+}
+
+// 渲染器自己的上下文各是干什么的，下标是 ctxguard::Use；摘要和 VmGfx 的 CtxRelief 都用这几个名字
+constexpr const char* kOwnNames[] = {"", "shared", "sync", "readback", "window", "nowindow"};
+static_assert(std::size(kOwnNames) == gfxstream::host::ctxguard::kUses);
+
+// 现在谁占着几个，给人看的：「渲染器自己 6；虚拟机 26：ndroid.systemui 2、…」
+std::string ctxOwners() {
+    int own = 0, guest = 0;
+    std::vector<std::pair<int, uint64_t>> by;
+    {
+        auto& l = gfxstream::host::ctxguard::ledger();
+        std::lock_guard<std::mutex> lock(l.lock);
+        for (int n : l.own) own += n;
+        for (auto& [puid, n] : l.byPuid) guest += n, by.push_back({n, puid});
+    }
+    std::stable_sort(by.begin(), by.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    std::string s = "渲染器自己 " + std::to_string(own) + "；虚拟机 " + std::to_string(guest) + "（" + std::to_string(by.size()) + " 个进程）";
+    std::lock_guard<std::mutex> lock(gGuestsLock);
+    for (size_t i = 0; i < by.size() && i < 24; i++) {
+        auto g = gGuests.find(by[i].second);
+        s += i ? "、" : "：";
+        s += g != gGuests.end() && g->second.pid ? std::string(g->second.name) : "第 " + std::to_string(by[i].second) + " 个";
+        s += " " + std::to_string(by[i].first);
+    }
+    return s;
+}
+
+// 上下文快用完了，等 App 来问（vmgfx_ctx_wait）
+std::mutex gCtxLock;
+std::condition_variable gCtxCv;
+int gCtxWant = 0;           // 0 没事，1 快到了，2 有应用正在等
+bool gCtxListen = false;    // App 在听
+long long gCtxSoftAt = -1;  // 上一次「快到了」是什么时候
+
+// ctxguard::gNeed：可能拿着渲染器的锁，只留个话
+bool ctxNeed(bool urgent) {
+    std::lock_guard<std::mutex> lock(gCtxLock);
+    if (!gCtxListen) return false;
+    if (!urgent) {  // 收过一轮还是这么多，多半是都在用：别一直催
+        if (gCtxSoftAt >= 0 && monoMs() - gCtxSoftAt < 20000) return true;
+        gCtxSoftAt = monoMs();
+    }
+    gCtxWant = std::max(gCtxWant, urgent ? 2 : 1);
+    gCtxCv.notify_all();
+    return true;
+}
+
 // 图形上下文出的事（gfxstream/host/vmgfx_ctx.h）。摘要里按「图形上下文：」找这些行（VmEngine.gfxContexts）。
 // 有节流：每种头 6 次都写，以后 10 秒最多一行，带上中间省了几次
 void ctxEvent(const gfxstream::host::ctxguard::Event& e) {
     using namespace gfxstream::host::ctxguard;
     struct Seen { int n, skipped; long long last; };
     static std::mutex lock;
-    static Seen seen[kStuck + 1][2];
+    static Seen seen[kCap + 1][2];
     int skipped;
     {
         std::lock_guard<std::mutex> l(lock);
@@ -251,13 +315,19 @@ void ctxEvent(const gfxstream::host::ctxguard::Event& e) {
         case kStuck:
             snprintf(what, sizeof(what), "第 %d 个用图形的进程退了，还有画图的线程没走完，先收别的", e.pname);
             break;
+        case kCap:
+            snprintf(what, sizeof(what), "到了手机的上限，%d 个；另起一组、不和别的共享的%s", e.live,
+                     e.value ? "还建得出来：上限是一组一组算的" : "也建不出来：上限是整个 App 一起算的");
+            break;
     }
     char who[64] = "渲染器自己";
     if (e.puid) snprintf(who, sizeof(who), "第 %llu 个用图形的进程", (unsigned long long)e.puid);
     char more[48] = "";
     if (skipped) snprintf(more, sizeof(more), "；中间还有 %d 次没写", skipped);
-    logf("图形上下文：%s；%s；上下文 %d 个（最多有过 %d），线程 %d，文件 %d，映射 %d，手机可用内存 %ld MB%s%s", what, who, e.live, e.peak,
-         entriesIn("/proc/self/task"), entriesIn("/proc/self/fd"), mapsNow(), availableMb(), more, sinceConnect().c_str());
+    std::string owners;
+    if (save() && (e.what == kCap || e.what == kMany || (e.what == kCreate && !e.ok))) owners = "；占着的：" + ctxOwners();
+    logf("图形上下文：%s；%s；上下文 %d 个（最多有过 %d），线程 %d，文件 %d，映射 %d，手机可用内存 %ld MB%s%s%s", what, who, e.live, e.peak,
+         entriesIn("/proc/self/task"), entriesIn("/proc/self/fd"), mapsNow(), availableMb(), more, sinceConnect().c_str(), owners.c_str());
 }
 
 // 一条消息的头和数据合成一次 sendmsg 发出（原来是两次 send，每次都要进一趟内核、唤醒一次对端）。
@@ -798,7 +868,7 @@ class OpenglesPipe : public Pipe {
 
 class ProcessPipe : public Pipe {
   public:
-    using Pipe::Pipe;
+    ProcessPipe(Sink* out, const Guest& who) : Pipe(out), mWho(who) {}
     void onData(const char* data, size_t len) override {
         mIn.append(data, len);
         if (mPuid || mIn.size() < 4) return;
@@ -809,6 +879,10 @@ class ProcessPipe : public Pipe {
             return;
         }
         mPuid = g->nextPuid++;
+        {
+            std::lock_guard<std::mutex> lock(gGuestsLock);
+            gGuests[mPuid] = mWho;
+        }
         g->renderer->onGuestGraphicsProcessCreate(mPuid);
         mOut->send(&mPuid, sizeof(mPuid));
     }
@@ -818,6 +892,7 @@ class ProcessPipe : public Pipe {
 
   private:
     std::string mIn;
+    const Guest mWho;
     uint64_t mPuid = 0;
 };
 
@@ -1314,9 +1389,9 @@ bool isQemudService(const std::string& s) {
            s == "fingerprintlisten" || s == "vmsens" || s == "vmvib" || s == "camera" || s.compare(0, 7, "camera:") == 0;
 }
 
-std::unique_ptr<Pipe> createPipe(const std::string& name, Sink* out) {
+std::unique_ptr<Pipe> createPipe(const std::string& name, Sink* out, const Guest& who = Guest()) {
     if (name == "pipe:opengles") return std::make_unique<OpenglesPipe>(out);
-    if (name == "pipe:GLProcessPipe") return std::make_unique<ProcessPipe>(out);
+    if (name == "pipe:GLProcessPipe") return std::make_unique<ProcessPipe>(out, who);
     if (name == "pipe:refcount") return std::make_unique<RefcountPipe>(out);
     if (name == "pipe:QemuMiscPipe") return std::make_unique<MiscPipe>(out);
     if (name == "pipe:gfpipe-test") return std::make_unique<EchoPipe>(out);
@@ -1332,6 +1407,7 @@ class PendingPipe {
     PendingPipe(Conn* conn, uint32_t id) : sink(conn, id) {}
     PipeSink sink;
     std::string name;
+    Guest who;  // 哪个进程打开的
     std::unique_ptr<Pipe> impl;
     bool refused = false;
 };
@@ -1565,6 +1641,10 @@ void serve(int fd) {
     for (auto* n : {&gCamStats.has, &gCamStats.none, &gCamStats.wrong, &gCamStats.frames, &gCamStats.bytes}) *n = 0;
     for (auto* n : {&gFetchStats.n, &gFetchStats.bytes, &gFetchStats.ns, &gFetchStats.max, &gFetchStats.late}) *n = 0;
     gConnectMs.store(monoMs());
+    {
+        std::lock_guard<std::mutex> lock(gGuestsLock);
+        gGuests.clear();
+    }
     // 后面几个数是上一台留下的：同一个进程里一台比一台多就是漏了
     logf("虚拟机已连接（serve 线程 tid %ld）；这时有图形上下文 %d 个，线程 %d，文件 %d，映射 %d", (long)syscall(SYS_gettid),
          gfxstream::host::ctxguard::gLive.load(), entriesIn("/proc/self/task"), entriesIn("/proc/self/fd"), mapsNow());
@@ -1599,7 +1679,8 @@ void serve(int fd) {
         } else if (type == kOpen) {
             pipes.erase(id);
             pipes.emplace(std::piecewise_construct, std::forward_as_tuple(id),
-                          std::forward_as_tuple(&conn, id));
+                          std::forward_as_tuple(&conn, id))
+                .first->second.who = guestFrom(buf);
         } else if (type == kClose) {
             auto it = pipes.find(id);
             if (it != pipes.end()) {
@@ -1620,7 +1701,7 @@ void serve(int fd) {
                 if (!nul) continue;
                 data += take + 1;
                 n -= take + 1;
-                p.impl = createPipe(p.name, &p.sink);
+                p.impl = createPipe(p.name, &p.sink, p.who);
                 if (!p.impl) {
                     logf("没有这个服务：%s", p.name.c_str());
                     p.refused = true;
@@ -1718,7 +1799,9 @@ bool initRenderer(int width, int height) {
     };
     gfxstream::host::g_vmgfx_frames = &kSlideHooks;
     gfxstream::host::ctxguard::gReport = ctxEvent;
+    gfxstream::host::ctxguard::gNeed = ctxNeed;
     if (!gfxstream::host::ctxguard::on()) logf("图形上下文的失败不重试、不上报（VMGFX_CTX_GUARD=0）");
+    else if (!gfxstream::host::ctxguard::save()) logf("图形上下文用完了不等、不收（VMGFX_CTX_SAVE=0）");
 #ifdef VMGFX_WINDOW
     const bool useSubWindow = true;  // 画到 App 的 SurfaceView 上
 #else
@@ -1738,6 +1821,9 @@ bool initRenderer(int width, int height) {
     auto hw = g->renderer->getHardwareStrings();
     logf("渲染器就绪 %dx%d：%s / %s / %s", width, height, hw.vendor.c_str(), hw.renderer.c_str(),
          hw.version.c_str());
+    // 高通的：主力机（Adreno 830）6 次都停在 32 个。内核驱动给每个进程 200 个（kgsl.h 的 KGSL_MAX_CONTEXTS_PER_PROC），
+    // 所以多半是手机里 GL 库自己的数，没有公开的说明。猜错了没关系：多建出一个就不算数了，在那以前只是早一点收后台的
+    if (hw.renderer.find("Adreno") != std::string::npos) gfxstream::host::ctxguard::gGuess = 32;
     {
         std::lock_guard<std::mutex> lock(gWinLock);
         if (gWin) applyWindowLocked();
@@ -1892,6 +1978,44 @@ extern "C" void vmgfx_set_window(void* window, int width, int height) {
 #endif
 }
 
+extern "C" int vmgfx_ctx_wait(int timeoutMs, char* out, int size) {
+    namespace cg = gfxstream::host::ctxguard;
+    int want = 0;
+    {
+        std::unique_lock<std::mutex> lock(gCtxLock);
+        if (timeoutMs != 0) gCtxListen = timeoutMs > 0 && cg::save();
+        if (!gCtxListen) gCtxWant = 0, gCtxSoftAt = -1;
+        if (timeoutMs > 0) {
+            gCtxCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [] { return gCtxWant != 0; });
+            want = gCtxWant, gCtxWant = 0;
+        }
+    }
+    int own[cg::kUses];
+    std::map<uint64_t, int> by;
+    {
+        auto& l = cg::ledger();
+        std::lock_guard<std::mutex> lock(l.lock);
+        std::copy(std::begin(l.own), std::end(l.own), own);
+        by = l.byPuid;
+    }
+    std::string s = "save " + std::to_string(cg::save()) + " live " + std::to_string(cg::gLive) + " peak " + std::to_string(cg::gPeak) + " cap " +
+                    std::to_string(cg::gCap) + " guess " + std::to_string(cg::gGuess) + " hits " + std::to_string(cg::gHits) + " saved " +
+                    std::to_string(cg::gSaved) + " lost " + std::to_string(cg::gLost) + "\nown";
+    for (int i = 1; i < cg::kUses; i++) s += std::string(" ") + kOwnNames[i] + " " + std::to_string(own[i]);
+    s += "\n";
+    std::lock_guard<std::mutex> lock(gGuestsLock);
+    for (auto& [puid, n] : by) {
+        auto g = gGuests.find(puid);
+        const Guest who = g != gGuests.end() ? g->second : Guest();
+        s += "p " + std::to_string(puid) + " " + std::to_string(n) + " " + std::to_string(who.pid) + " " + (who.name[0] ? who.name : "-") + "\n";
+    }
+    if (size > 0) {
+        if (s.size() >= (size_t)size) s.resize(s.rfind('\n', size - 2) + 1);  // 放不下：只要整行
+        memcpy(out, s.c_str(), s.size() + 1);
+    }
+    return want;
+}
+
 extern "C" int vmgfx_paint_window(void) {
 #ifdef VMGFX_WINDOW
     std::lock_guard<std::mutex> lock(gWinLock);
@@ -1964,7 +2088,7 @@ extern "C" void vmgfx_set_vsync(int hz) {
     if (hz >= 1 && hz <= 1000 && connected()) g->renderer->setVsyncHz(hz), gSlides.timer(hz);
 }
 
-extern "C" int vmgfx_caps(void) { return 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512; }
+extern "C" int vmgfx_caps(void) { return 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024; }
 
 extern "C" int vmgfx_set_modem(const char* imei) {
     const bool off = !imei || !*imei, ok = off || ModemAt::imeiOk(imei);

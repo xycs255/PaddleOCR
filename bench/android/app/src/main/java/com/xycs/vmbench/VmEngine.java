@@ -209,6 +209,7 @@ public final class VmEngine {
   final MemGive memGive;
   /** 给没编过的应用补编译，一次开机一个；没到过桌面是 null */
   volatile AppCompile apps;
+  final CtxRelief ctxRelief;
   final MemFlow memFlow;
   /** 开发者选项「厂商系统：新加速（试验）」 */
   final MakerBoost boost;
@@ -385,6 +386,28 @@ public final class VmEngine {
         flushLogFile();
       }
     }, null);
+    ctxRelief = new CtxRelief(new CtxRelief.Io() {
+      @Override
+      public String wait(int ms) {
+        return VmGfx.ctxWait(ms);
+      }
+
+      @Override
+      public String busy() {
+        return memBusy();
+      }
+
+      @Override
+      public GuestShell.Res run(String script) throws IOException {
+        return guest.run(script, 15_000);
+      }
+
+      @Override
+      public void log(String msg) {
+        HostWatch.event(msg);
+        note(msg);
+      }
+    });
     boost = new MakerBoost(store.prefs());
     direct = new DirectMap(this);
     memFlow = new MemFlow(store.prefs(), new MemFlow.Io() {
@@ -513,6 +536,7 @@ public final class VmEngine {
     VmGfx.direct = store.prefs().getBoolean(VmGfx.DIRECT_PREF, false);
     VmGfx.oneGo = store.prefs().getBoolean(VmGfx.ONE_GO_PREF, false);
     VmGfx.ctxGuard = store.prefs().getBoolean(VmGfx.CTX_GUARD_PREF, true);
+    VmGfx.ctxSave = store.prefs().getBoolean(CtxRelief.PREF, true);
     clip = new GuestClip(shareDir(), new GuestClip.Io() {
       @Override
       public Object session() {
@@ -1135,7 +1159,7 @@ public final class VmEngine {
       if (gp != null && bud[0] < LogDigest.GPU_BUDGET) gp = gpuSection(bud[0]);
     }
     // 后面要插的几段先写好，按真的长度给基础摘要留地方。宿主状态带不带进程扫描要看摘要里有没有「开机慢在哪」，先按带的算
-    String wt = windowTimeline();
+    String wt = windowTimeline(mine ? ctxRelief.summary() : "");
     String snd = mine ? VmSound.section(ctx) + cam.section(c.camera, VmGfx.camStats()) + vib.section() : "";
     String hw = HostWatch.section(mine);
     String m0 = PerfCompare.section(loadRec("seccomp"), loadRec("cohost"), loadRec("partial"), loadRec("host"), System.currentTimeMillis());
@@ -1178,7 +1202,7 @@ public final class VmEngine {
    * 摘要里「里程碑」前面的「画面窗口」（没有就是空串）：渲染器日志里的窗口接上/断开，带「虚拟机连上渲染器后第几秒」。
    * 开机被卡住和窗口有没有接上有关，没有这段就没法对照。
    */
-  private String windowTimeline() {
+  private String windowTimeline(String ctxHead) {
     try {
       File f = new File(ctx.getFilesDir(), "vmgfx.log");
       if (!f.isFile() || f.length() == 0) return "";
@@ -1192,7 +1216,7 @@ public final class VmEngine {
         }
       }
       keep = realWindows(keep, VmGfx.borrowedSizes());
-      String cs = gfxContexts(ctxs);
+      String cs = gfxContexts(ctxHead, ctxs);
       if (keep.isEmpty()) return cs;
       StringBuilder sb = new StringBuilder(cs).append("==画面窗口==\n（虚拟机连上渲染器大约在开机的第 5 秒；没有「连上后」字样说明那时还没连）\n");
       int from = Math.max(0, keep.size() - 40);
@@ -1210,10 +1234,10 @@ public final class VmEngine {
     return l.startsWith("vmgfx: ") ? l.substring(7) : l;
   }
 
-  /** 手机建不出图形上下文、切不过去的记录（vmgfx.cpp 的 ctxEvent 写的）：应用的画图线程崩了时对照时间。没有就是空串，多了留头 4 行和最后 8 行 */
-  static String gfxContexts(java.util.List<String> lines) {
-    if (lines.isEmpty()) return "";
-    StringBuilder sb = new StringBuilder("==图形上下文==\n（手机的图形驱动没答应的那几次，和个数每多 32 个时的底；「第几个用图形的进程」按连上渲染器的先后数）\n");
+  /** 手机建不出图形上下文、切不过去的记录（vmgfx.cpp 的 ctxEvent 写的）：应用的画图线程崩了时对照时间。head：{@link CtxRelief#summary}。都没有就是空串，多了留头 4 行和最后 8 行 */
+  static String gfxContexts(String head, java.util.List<String> lines) {
+    if (lines.isEmpty() && head.isEmpty()) return "";
+    StringBuilder sb = new StringBuilder("==图形上下文==\n").append(head).append("（手机的图形驱动没答应的那几次，和个数每多 32 个时的底；「第几个用图形的进程」按连上渲染器的先后数）\n");
     int n = lines.size();
     for (int i = 0; i < n; i++) {
       if (n > 12 && i == 4) {
@@ -2205,6 +2229,7 @@ public final class VmEngine {
       boolean failed = !asked && stage < DONE;
       long deskMs = stage >= DONE ? SystemClock.elapsedRealtime() - bootDoneAt : 0;
       int kind = endKind(stage, asked, lastExit, sawPowerDown);
+      ctxRelief.stopped();
       memGive.stopped(kind == END_CRASHED && lastExit != 137 && lastExit != 9 && !hostKilled);  // 手机杀的不怪它
       memFlow.judge(!asked && !sawPowerDown && lastExit != 137 && lastExit != 9 && !hostKilled, explained() || wifiRan != null && stage < DONE);  // 它从开机就在干活，没到桌面就停的也算（带着 Wi-Fi 的先怪 Wi-Fi）
       BootDoctor d = doctor;
@@ -2494,6 +2519,7 @@ public final class VmEngine {
         boolean asked = rebootReqAt != 0;
         guardEnded(c, asked);
         boostEnded(verdict.kind == BootVerdict.Kind.ASKED, hostKilled);
+        ctxRelief.stopped();
         memGive.stopped(stage >= DONE && verdict.kind != BootVerdict.Kind.ASKED && !hostKilled);
         memFlow.judge(verdict.kind != BootVerdict.Kind.ASKED && !hostKilled, explained() || wifiBlamed);
         hostKilled = false;  // 系统自己重启的不走 start() 末尾那条路
@@ -4936,6 +4962,7 @@ public final class VmEngine {
         phone.booted(batteryBy);
         refresh.booted();
         if (!trialBoot) memGive.booted();
+        ctxRelief.booted();
         if (c.clipSync) clip.start();
         if (dev.mask != 0) onceBooted("自动旋转没关掉", KEEP_PORTRAIT);
         if (romLogs) onceBooted("厂商系统的毛玻璃设置没写进去", MAKER_BLUR);
