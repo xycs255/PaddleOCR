@@ -214,6 +214,7 @@ class VmActivity : ComponentActivity(), Host, VmEngine.Listener {
     VmService.visible = false
     engine.dev.visible(false)
     engine.cam.visible(false)
+    engine.vib.look()
     super.onStop()
   }
 

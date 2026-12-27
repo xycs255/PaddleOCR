@@ -121,6 +121,19 @@ public class IdentityEngineTest {
     assertNull(VmGfx.testModem);
   }
 
+  /** 手机的马达会什么写进启动参数；开关关着也带，开着虚拟机时能马上打开。*/
+  @Test public void theMotorIsOnTheCommandLine() throws Exception {
+    c.vibrate = false;
+    c.save();
+    kernelIs("echo sys.boot_completed=1; exit 0");
+    boot();
+    String want = new PhoneVibrator(RuntimeEnvironment.getApplication()).can().arg();
+    assertTrue(want, want.startsWith("vm.vib="));
+    assertEquals(cmd(1).toString(), 1, java.util.Collections.frequency(cmd(1), want));
+    String s = e.vib.section();
+    assertTrue(s, s.contains("收到 0 次，转给手机 0 次") || s.contains("没接"));
+  }
+
   /** vm.net=2 只让虚拟机那头去问；vm.net=0 只退回网络程序那头（虚拟机不问，就和 v166 一样） */
   @Test public void howMuchTheNicTakesAtOnce() throws Exception {
     old();

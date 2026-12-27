@@ -51,6 +51,11 @@ ALLOW = [
     ("netd", "sysfs_net", "file", "open write", "网卡的 mtu"),
     ("system_app platform_app radio system_server zygote", "system_file", "dir", "search getattr", "用空的代替的 my_*"),
     ("untrusted_app priv_app network_stack", "dnsproxyd_socket", "sock_file", "write", "厂商 netd 的查询口"),
+    ("init", "hal_vibrator_default", "process", "transition", "起换过的振动服务（.rc 里写明了域）"),
+    ("init", "tmpfs rootfs", "filesystem", "unmount", "振动服务起不来时揭掉（sel.h 叠的一层、vinit 盖的一层），换回样品"),
+    ("hal_vibrator_default", "hal_vibrator_default_exec", "file", "entrypoint execute open read map", "换过的振动服务"),
+    ("hal_vibrator_default", "qemu_device", "chr_file", "open read write", "振动服务连 App"),
+    ("hal_vibrator_default", "system_server", "binder", "call", "振完了告诉系统"),
     ("system_server", "vm_vendor_service", "service_manager", "add find", "厂商框架自己注册的服务"),
 ]
 DENY = [
@@ -108,7 +113,7 @@ def main():
             for s in srcs.split() if isinstance(srcs, str) else srcs:
                 for t in tgts.split():
                     sc = f"u:{'object_r' if s == 'vm_hostfs' else 'r'}:{s}:{ctx(s)}"
-                    subj = t in ("vm_ctl", "shell", "kernel")
+                    subj = t in ("vm_ctl", "shell", "kernel", "hal_vibrator_default")
                     tc = f"u:{'r' if subj else 'object_r'}:{t}:{APP if t == 'appdomain_tmpfs' else 's0'}"
                     if s == t and classes in procs:
                         tc = sc

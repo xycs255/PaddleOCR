@@ -67,6 +67,13 @@ private fun ScreenSection(c: VmConfig, running: Boolean, rev: MutableIntState) {
       HwTitle(Ic.Gauge, "显示大小", null, small = true, tag = tag(VmPending.DPI))
       DpiPart(n.res, n.dpi) { setNext(c, VmPending.DPI, it) }
     }
+    val buzz = c.vibrate
+    ListGroup(Modifier.padding(top = 8.dp)) {
+      ToggleRow("震动", "只在它的画面开着时，手机跟着震", buzz, {
+        engine.setVibrate(c, it)
+        rev.intValue++
+      }, divider = false, modifier = Modifier.flash("screen/vib"))
+    }
   }
 }
 

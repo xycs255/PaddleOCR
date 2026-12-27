@@ -145,7 +145,7 @@ class SwitchRedrawTest {
       val want = DEV.filter { it.part == p }.flatMap { it.rows }.filterIsInstance<DevToggle>().count { it.key != MemFlow.CACHE_PREF && it.key != MemFlow.TRIM_PREF }
       assertEquals("「${p.title}」的开关", want, count[Route.DevGroup(p)])
     }
-    assertTrue("这台的设置的开关没找全", count[Route.VmSettings(c.id)]!! >= 4)
+    assertTrue("这台的设置的开关没找全", count[Route.VmSettings(c.id)]!! >= 5)
     assertEquals("点了没有当场变：\n" + bad.joinToString("\n"), 0, bad.size)
   }
 
@@ -276,7 +276,7 @@ class SwitchRedrawTest {
       "换成快速模式" to { engine.setRunMode(1 - engine.runMode()) },
       "改了设置" to {
         for (k in listOf("verboseBoot", "smoothBtn", "cohostTest", "forkTune")) p.edit().putBoolean(k, !p.getBoolean(k, false)).apply()
-        c.adbForward = !c.adbForward; c.clipSync = !c.clipSync; c.noCapture = !c.noCapture; c.autoEnter = !c.autoEnter
+        c.adbForward = !c.adbForward; c.clipSync = !c.clipSync; c.noCapture = !c.noCapture; c.vibrate = !c.vibrate; c.autoEnter = !c.autoEnter
       },
       "正在测速" to { set("perfBusy", true) }, "测完" to { set("perfBusy", false) },
     )

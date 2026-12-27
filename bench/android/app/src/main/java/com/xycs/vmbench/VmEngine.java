@@ -234,6 +234,7 @@ public final class VmEngine {
   /** 手机的传感器、定位给虚拟机用（隐私权限，默认都关） */
   final DevHub dev;
   final CamHub cam;
+  final VibHub vib;
   /** 剪贴板的手机这一头，界面线程用 */
   public final PhoneClip phoneClip;
 
@@ -501,7 +502,12 @@ public final class VmEngine {
         VmGfx.phoneVsync(deadline, period);
       }
     });
-    VmGfx.onSurface = phoneVsync::kick;
+    vib = new VibHub(new PhoneVibrator(c));
+    VmGfx.vibrator = vib;
+    VmGfx.onSurface = () -> {
+      phoneVsync.kick();
+      vib.look();
+    };
     VmGfx.direct = store.prefs().getBoolean(VmGfx.DIRECT_PREF, false);
     VmGfx.oneGo = store.prefs().getBoolean(VmGfx.ONE_GO_PREF, false);
     VmGfx.ctxGuard = store.prefs().getBoolean(VmGfx.CTX_GUARD_PREF, true);
@@ -1128,7 +1134,7 @@ public final class VmEngine {
     }
     // 后面要插的几段先写好，按真的长度给基础摘要留地方。宿主状态带不带进程扫描要看摘要里有没有「开机慢在哪」，先按带的算
     String wt = windowTimeline();
-    String snd = mine ? VmSound.section(ctx) + cam.section(c.camera, VmGfx.camStats()) : "";
+    String snd = mine ? VmSound.section(ctx) + cam.section(c.camera, VmGfx.camStats()) + vib.section() : "";
     String hw = HostWatch.section(mine);
     String m0 = PerfCompare.section(loadRec("seccomp"), loadRec("cohost"), loadRec("partial"), loadRec("host"), System.currentTimeMillis());
     int reserve = 100 + wt.length() + snd.length() + (hw != null ? hw.length() : 0) + (m0 != null ? m0.length() : 0) + co.length() + (ck != null ? ck.length() : 0) + (sc != null ? sc.length() : 0) + (sm != null ? sm.length() : 0) + (gp != null ? gp.length() : 0) + (gc != null ? gc.length() : 0);
@@ -2160,6 +2166,7 @@ public final class VmEngine {
     guest.clear();
     clip.gone();
     dev.gone();
+    vib.gone();
     cam.begin();
     startedAt = 0;
     bootedAfter = 0;
@@ -2235,6 +2242,7 @@ public final class VmEngine {
       clip.gone();
       dev.gone();
       cam.gone();
+      vib.gone();
       if (ksuBusy) ksuDone("KSU：虚拟机已停止");
       if (!perfHostRunning) perfBusy = false;  // 只测手机的那个进程和虚拟机无关，别因为虚拟机退出就放开互斥（会同时起第二个测速互相污染）
       if (sceneBusy) {
@@ -2973,6 +2981,9 @@ public final class VmEngine {
     // 相机也一样：vinit 看到它才留着虚拟机里的相机驱动
     int lens = gpuSelftest || doctor.once() || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canCamera() ? 0 : cam.lensFor(c, guestApi);
     if (lens != 0) opt.add(CamHub.arg(lens));
+    // 振动：开关关着也带，开着虚拟机时能马上打开。安卓 10 的振动服务是另一种，换不了
+    String buzz = gpuSelftest || doctor.once() || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canVib() || guestApi == 29 ? null : vib.arg();
+    if (buzz != null) opt.add(buzz);
     WifiSet air = netSock == null ? null : wifiPlan(c, gpuSelftest, doctor);
     wifiAt = netSock == null ? null : new WifiAt(c.id, c.wifi.copy(), store.wifiByDefault(c), store.wifiApi(c));
     List<String> airArgs = air == null ? new ArrayList<>() : air.args();
@@ -2989,6 +3000,7 @@ public final class VmEngine {
     wifiStart(c, air);
     dev.start(c, guestApi, leftOut("vm.sensors") ? 0 : sensors);
     cam.start(c, leftOut("vm.camera") ? 0 : lens);
+    vib.start(c, buzz != null && !leftOut(VibHub.ARG));
     if (!noRoom.isEmpty()) note("注意：启动参数太长，这几个没放进去：" + TextUtils.join(" ", noRoom));
     selStart(c, cmd);
     // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
@@ -3150,6 +3162,7 @@ public final class VmEngine {
     clip.gone();
     dev.gone();
     cam.gone();
+    vib.gone();
     if (code == REBOOT_EXIT) return String.format(Locale.ROOT, "（虚拟机重启，这次运行了 %.1f 秒）", (System.nanoTime() - t0) / 1e9);
     String took = String.format(Locale.ROOT, "（虚拟机结束，运行 %.1f 秒，退出码 %d", (System.nanoTime() - t0) / 1e9, code);
     if (code == 137 || code == 9) took += "：被系统杀掉了，可能是子进程限制没关，或者手机内存不够";
@@ -6833,6 +6846,54 @@ public final class VmEngine {
     VmConfig now = current;
     if (now != null && now != c && now.id.equals(c.id)) now.noCapture = on;
     changed();
+  }
+
+  /** 虚拟机要振时手机跟不跟着振，马上生效 */
+  public void setVibrate(VmConfig c, boolean on) {
+    c.vibrate = on;
+    c.save();
+    VmConfig now = current;
+    if (now != null && now.id.equals(c.id)) {
+      now.vibrate = on;
+      vib.allow(on);
+    }
+    changed();
+  }
+
+  /**
+   * 「试震动」：先从虚拟机里发一次，看它走到哪里，再不经过虚拟机从手机发一次。结果是给人看的几句话。别在界面线程调
+   */
+  String tryVibrate() {
+    int heard = vib.heard(), sent = vib.sent();
+    vib.trying(12_000);  // 这时看的是测试页，画面没开着
+    String said, no = null;
+    try {
+      // -f：不看虚拟机里的勿扰、触感开关，断在哪一段才分得清。安卓 12 起换了名字
+      GuestShell.Res r = guest.run("if cmd -l | grep -q vibrator_manager; then cmd vibrator_manager synced -f oneshot 300; else cmd vibrator vibrate -f 300; fi", 10_000);
+      if (r.rc != 0) no = "虚拟机里的系统没收下（" + (r.errText().isEmpty() ? "退出码 " + r.rc : r.errText().split("\n")[0]) + "）";
+    } catch (IOException e) {
+      no = "没能让虚拟机去振（" + e.getMessage() + "）";
+    }
+    for (int i = 0; no == null && vib.heard() == heard && i < 15; i++) SystemClock.sleep(100);
+    SystemClock.sleep(100);
+    if (no != null) said = no;
+    else if (vib.heard() == heard) said = !vib.linked() ? "虚拟机里的系统收下了，但它的振动服务没连上 App：这次开机没换上我们的那个" : "虚拟机里的系统收下了，但没有传到 App";
+    else if (vib.sent() == sent) said = "传到 App 了，没叫手机振：" + vib.lastDrop();
+    else said = "传到 App 了，已经叫手机振";
+    SystemClock.sleep(900);
+    vib.trying(0);
+    String[] phone = {"手机没答"};
+    java.util.concurrent.CountDownLatch l = new java.util.concurrent.CountDownLatch(1);
+    vib.phone(300, why -> {
+      phone[0] = why == null ? "已经叫手机振" : why;
+      l.countDown();
+    });
+    try {
+      l.await(3, java.util.concurrent.TimeUnit.SECONDS);
+    } catch (InterruptedException ignored) {
+    }
+    return "第一下，从虚拟手机里发的：" + said + "。\n第二下，直接从手机发的：" + phone[0] + "。\n\n"
+        + "两下都写着「已经叫手机振」，却一下也没感觉到：看看手机的振动开关、振动强度。只感觉到第二下：把诊断摘要发给开发者。";
   }
 
   /** 现在开着的这台选了防截屏：画面、缩略图、日志都在同一个窗口里，所以整个 App 一起挡 */

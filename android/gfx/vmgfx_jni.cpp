@@ -12,7 +12,7 @@ static JNIEnv* gDevEnv;
 static jclass gDevClass;
 static jmethodID gOnDev;
 static void onDev(int id, int what, const char* text) {
-    char s[200];  // 虚拟机里来的，不能信：只留可见的 ASCII（NewStringUTF 收到别的会中止），长的截断
+    char s[1024];  // 虚拟机里来的，不能信：只留可见的 ASCII（NewStringUTF 收到别的会中止），长的截断
     size_t n = 0;
     for (; *text && n < sizeof(s) - 1; text++)
         if (*text >= 32 && *text < 127) s[n++] = *text;
