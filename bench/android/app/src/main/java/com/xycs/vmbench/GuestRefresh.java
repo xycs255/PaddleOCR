@@ -210,7 +210,7 @@ final class GuestRefresh {
     rate.cap(on);
   }
 
-  /** 这次开的是一加、OPPO、realme 的系统；pin = {@link #PIN_PREF}，adopt = {@link #ADOPT_PREF}。在 {@link #boot} 之后说，不说就不是 */
+  /** 这次开的是一加、OPPO、realme 的系统；pin = {@link #PIN_PREF}，adopt = {@link #ADOPT_PREF}。在 {@link #boot} 之后说，不说就不是。别家的厂商系统不说：定的、放的都是 OPLUS 自己的设置 */
   synchronized void maker(boolean pin, boolean adopt) {
     maker(pin, adopt, false);
   }

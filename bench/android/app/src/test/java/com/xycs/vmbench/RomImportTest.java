@@ -336,6 +336,38 @@ public class RomImportTest {
     assertTrue(e.exportLog(), e.exportLog().contains("厂商包 PJD110") && e.exportLog().contains("图形方式：兼容图形"));
   }
 
+  /** 标准布局的：分区只有三个，照样挂、照样带清单；只有一加、OPPO、realme 认的参数、属性、设置一个都没有 */
+  @Test public void aStandardLayoutBootsWithoutOplusThings() throws Exception {
+    stock();
+    pkg = RomSamples.standardOta();
+    Files.write(ota.toPath(), pkg);
+    checked(rep = RomSamples.standardReport(pkg));
+    SystemImport s = install();
+    assertEquals("INFO ROM product.img system.img system_ext.img", ls(s.dir));
+    assertTrue(s.ready() && s.maker() && !s.ownVendor() && !s.rom().oplus());
+    List<String> disks = VmEngine.diskArgs(e.store.image, s, new File("/d/userdata.img"), new File("/d/init_boot.img"));
+    assertTrue(disks.toString(), disks.contains("vm.disks=system,vendor,system_ext,product,vndksrc,userdata,init_boot"));
+    VmConfig c = vm(s);
+    assertNull(c.ident.set(Identity.Field.MODEL, "X1"));
+    assertNull(c.ident.set(Identity.Field.MARKET, "X1 Pro"));
+    c.save();
+    kernel("exec cat >" + lib + "/in", "init: starting service 'console'...", "vinit: rom done ok=9 warn=0 fail=0");
+    assertNull(e.cannotStart(c), e.cannotStart(c));
+    e.start(c);
+    until(() -> read("in").contains("romlog.sh log"));
+    String cmd = read("boots");
+    assertTrue(cmd, cmd.contains(" androidboot.dalvik.vm.heapsize=512m ") && cmd.contains(" um_cpu_policy=4320000") && cmd.contains(" androidboot.lcd_density="));
+    assertFalse(cmd, cmd.contains("oplus") || cmd.contains("skip_dex2oat"));
+    byte[] rd = Files.readAllBytes(new File(lib, "rd").toPath());
+    String iso = new String(rd, StandardCharsets.ISO_8859_1);
+    String plan = new String(BootLoader.cpioFile(Arrays.copyOf(rd, iso.indexOf("TRAILER!!!", planAt(rd)) + 14 & ~3), "rom/plan"), StandardCharsets.UTF_8);
+    assertEquals(s.rom().plan(true), plan);
+    assertTrue(plan, plan.startsWith("vmrom 1\nlayout standard\n") && !plan.contains("my_") && !plan.contains("oplus"));
+    assertTrue("型号、序列号照给", iso.contains("prop ro.product.marketname=X1 Pro\n") && iso.contains("prop ro.boot.serialno="));
+    assertFalse("手机信息里也没有那一条", iso.contains("prop " + Identity.OPLUS_MARKET));
+    assertFalse("不当成一加的去定刷新率", e.refresh.view(true).maker);
+  }
+
   private List<String> bootsInSameAddressMode(VmConfig c) throws Exception {
     e.setRunMode(1);
     kernel("exec cat >" + lib + "/in", "init: starting service 'console'...");

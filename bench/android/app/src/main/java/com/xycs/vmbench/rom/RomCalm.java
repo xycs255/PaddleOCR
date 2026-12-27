@@ -37,10 +37,20 @@ final class RomCalm {
 
   /** 接在 {@link RomSlot#plan} 里。都关着就一行也没有，和没有这个类时一字不差 */
   static void plan(StringBuilder b, boolean lean, boolean few) {
+    plan(b, lean, few, RomSlot.OPLUS_SYSCONFIG, BOOT_OFF);
+  }
+
+  /** 标准布局用的：没有 OPLUS 自己的组件。别的几个哪家的包里都可能有 */
+  static String[] standard() {
+    return java.util.Arrays.stream(BOOT_OFF).filter(c -> !c.startsWith("com.oplus.")).toArray(String[]::new);
+  }
+
+  /** dir = 安卓自己读组件名单（component-override）的目录，空的就是没有地方放；off = 不叫醒的 */
+  static void plan(StringBuilder b, boolean lean, boolean few, String dir, String[] off) {
     if (few) for (String p : FEW) b.append("prop ").append(p).append('\n');
-    if (!lean) return;
-    b.append("file /mnt/vendor/my_company/etc/sysconfig/com.vm.boot.xml <config>");
-    for (String c : BOOT_OFF) {
+    if (!lean || dir.isEmpty()) return;
+    b.append("file ").append(dir).append("/com.vm.boot.xml <config>");
+    for (String c : off) {
       int at = c.indexOf(' ');
       b.append("<component-override package=\"").append(c, 0, at).append("\"><component class=\"").append(c, at + 1, c.length()).append("\" enabled=\"false\"/></component-override>");
     }

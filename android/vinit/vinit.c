@@ -1418,7 +1418,7 @@ static void bpf_maps_rc(void) {
 // 亮度（HWC_BRIGHT）：这个 hwc3 的 setBrightness 只会回「不支持」（8），-1（关背光）回「参数不对」（4）。原版安卓的日志里没见 SurfaceFlinger 发过它，
 // 厂商的发，而且和送显在同一批命令里，日志里紧跟着就是那一帧 present failed。改两条指令，什么亮度都回 0。
 // 虚拟机没有背光：回 0 只表示收到了，不编数值，画面的明暗也不变。
-// 只给厂商系统（rom_on）打，原版一条指令都不多改；附加内核参数 vm.hwc.bright=0 退回。
+// 只给一加布局的厂商系统（rom_on 而且不是 rom_std）打，原版和别家的一条指令都不多改；附加内核参数 vm.hwc.bright=0 退回。
 //
 // 模拟器镜像的 vendor 换了就不是这个文件，按整个文件的 SHA-256 认，认不出就不动。
 // 改过的副本不能放 /debug_ramdisk：那里是 noexec，第二阶段 init 还要把它卸掉，底下不能留挂载点。另挂一个 tmpfs，绑定好以后就摘掉。
@@ -1556,7 +1556,7 @@ static int hwc_patch(int gpu) {
         if (kernel_knows_vsync()) want |= HWC_WANT_VSYNC;
         else hwc_skip(HWC_WANT_VSYNC, "kernel");
     }
-    if (rom_on && !(cmdline_get("vm.hwc.bright", v, sizeof v) && !strcmp(v, "0"))) want |= HWC_WANT_BRIGHT;
+    if (rom_on && !rom_std && !(cmdline_get("vm.hwc.bright", v, sizeof v) && !strcmp(v, "0"))) want |= HWC_WANT_BRIGHT;
     if (!want) return 0;
 
     const char *why = "write";

@@ -37,11 +37,31 @@ public final class RomSamples {
     return r;
   }
 
+  /** 标准布局的包（系统这边只有三个分区），另外带一个手机芯片那边的 */
+  public static byte[] standardOta() throws Exception {
+    RomKit.Pay pay = new RomKit.Pay();
+    for (String n : new String[] {"product", "system", "system_ext"}) pay.part(n, image(n), "xz", "zero", "raw");
+    return RomKit.zip(true, "META-INF/com/android/metadata", RomKit.b("pre-device=X22\n"), "payload.bin", pay.part("modem", new byte[4096], "raw").done());
+  }
+
+  /** 上面那个包的检查结果：黄，能导入 */
+  public static RomReport standardReport(byte[] ota) throws Exception {
+    RomReport r = report(RomReport.Result.YELLOW);
+    RomPackage p = RomKit.open(ota, "x.zip");
+    StringBuilder b = new StringBuilder("vmrom-facts 1\n");
+    for (String n : new String[] {"system", "system_ext", "product"})
+      b.append("part ").append(n).append(' ').append(p.parts.get(n).size).append(' ').append(RomExtract.hex(p.parts.get(n).sha)).append('\n');
+    r.slot = RomSlot.parse(b.append("id ").append(p.id)
+        .append("\nname X OS 12\nmodel X 22\nsdk 36\nresult YELLOW\nfix vndk\nsysconfig /product/etc/sysconfig\napexdir /system_ext/apex\nvndk none\nneed-vndk 34\nneed-vendor-ndk 34\nend\n").toString());
+    return r;
+  }
+
   /** 查完能不能导入由它说；why 是 null 就是能 */
   public static RomReport refused(RomReport r, String why) throws Exception {
     java.lang.reflect.Constructor<RomSlot> c = RomSlot.class.getDeclaredConstructor(String.class);
     c.setAccessible(true);
     r.slot = c.newInstance(why);
+    if (why == null) r.slot.blank.add("my_company");  // 一加的布局
     return r;
   }
 

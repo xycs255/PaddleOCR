@@ -335,6 +335,13 @@ final class RomFacts {
     return null;
   }
 
+  /** 一加、OPPO、realme 的布局：系统这边另有一组 my_*。没有的按标准布局算，见 {@link RomSlot#oplus} */
+  boolean oplus() {
+    if (!blank.isEmpty()) return true;
+    for (String n : pkg.parts.keySet()) if (n.startsWith("my_")) return true;
+    return false;
+  }
+
   /** 有一张挂载表看得到名字、打不开 */
   private boolean tableLost;
 

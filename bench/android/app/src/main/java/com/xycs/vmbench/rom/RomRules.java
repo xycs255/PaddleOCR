@@ -337,12 +337,14 @@ final class RomRules {
   private static List<String> layered(RomFacts f, List<String> left) {
     RomMounts m = f.layers();
     left.addAll(m.left);
+    if (!f.oplus()) return RomMounts.asWritten(m.over);
     return RomMounts.todo(m.over, f.initOverlays, f.props.getOrDefault("ro.oplus.pipeline.region", ""), left);
   }
 
   private static Say unmounted(RomFacts f) {
     List<String> left = new ArrayList<>();
     if (!f.trouble.containsKey("fstab")) layered(f, left);
+    if (!f.trouble.containsKey("fstab") && !f.oplus()) left.addAll(f.layers().plain);
     return left.isEmpty() ? null : say(State.UNSURE, "有 " + left.size() + " 处 App 不会挂（用的是我们没有的目录，或者挂到系统外面），少了它们有没有影响要开机看").with(left);
   }
 

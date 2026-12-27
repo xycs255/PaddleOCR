@@ -311,6 +311,30 @@ static int t_exec(const char *path, char *const argv[]) {
     } else if (!strcmp(which, "calm")) {   // 内容打出来给 rom-test.sh 对照，一个字不能差
         printf("CALM %s\n", cat("/my_company/etc/sysconfig/com.vm.boot.xml"));
         CHECK(strstr(cat("/my_company/build.prop"), "persist.sys.activity_manager_native_boot.bcast_max_running_process_queues=2\npersist.sys.activity_manager_native_boot.bcast_extra_running_urgent_process_queues=3\n"), "属性");
+    } else if (!strcmp(which, "std-none")) {
+        CHECK(same("/product/x", "x") && access("/product/etc", F_OK) && at(mounts, "/product", m) == 1, "没有动过");
+    } else if (!strncmp(which, "std", 3)) {
+        const char *P = "/product/etc/build.prop", *add = "ro.product.first_api_level=34\nro.two=a b=c\n" OURS;
+        char want[1000];
+        // init 按名字后读的算：我们的在最后，用户用 vm.prop 给的又在我们后面。别的分区那两份和原版一样
+        if (!strcmp(which, "std")) {
+            snprintf(want, sizeof want, "p=1\nro.two=maker\nro.product.first_api_level=36\n%s", add);
+            CHECK(same(P, want) && at(mounts, P, m) == 1 && !at(mounts, "/product/etc", m), "%s", m);
+        } else if (!strcmp(which, "std-old")) {   // 多了一个文件，那个目录另搭了一层，别的都还在
+            snprintf(want, sizeof want, "d=1\nb=1\n\n%s", add);
+            CHECK(same(P, want) && !strcmp(ls("/product/etc"), "build.prop sysconfig x") && at(mounts, "/product/etc", m) == 1 && !strncmp(m, "ro", 2), "%s %s", ls("/product/etc"), m);
+        } else {
+            CHECK(!at(mounts, P, m) && !at(mounts, "/product/etc", m) && !lstat(P, &st) && S_ISLNK(st.st_mode), "跟着链接写到别处了：%s", m);
+        }
+        if (strcmp(which, "std-link")) CHECK(!stat(P, &st) && (st.st_mode & 07777) == 0644 && !st.st_uid && !st.st_gid, "%o", st.st_mode);
+        CHECK(same("/product/etc/x", "X\n") && !strcmp(ls("/product/etc/sysconfig"), "a.xml com.vm.adapt.xml com.vm.boot.xml"), "%s", ls("/product/etc/sysconfig"));
+        CHECK(same("/product/etc/sysconfig/a.xml", "<config/>\n") && same("/product/etc/sysconfig/com.vm.adapt.xml", "<config/>"), "小文件");
+        CHECK(!stat("/product/etc/sysconfig/com.vm.boot.xml", &st) && (st.st_mode & 07777) == 0644 && ro("/product/etc/sysconfig"), "%o", st.st_mode);
+        printf("CALM %s\n", cat("/product/etc/sysconfig/com.vm.boot.xml"));
+        CHECK(strstr(cat("/system/build.prop"), "\n" OURS) && strstr(cat("/vendor/build.prop"), "\n" OURS) && !strstr(cat("/system/build.prop"), "ro.two="), "原来那两份");
+        CHECK(!at(mounts, ROM_SYSRQ, m) && !strstr(cat("/system/etc/init/hw/init.rc"), "opex") && strstr(cat("/system/etc/init/hw/init.rc"), "\non boot\n    write /dev/cpuset/background/cpus 0-3\n"), "只收后台的核");
+        CHECK(!strcmp(ls("/mnt/vendor"), "") && !strcmp(ls("/my_company"), "") && same("/system/lib64/libcompiler_rt.so", "rt\n"), "建了 my_company");
+        CHECK(same("/vendor/etc/group", "vendor_x::5001:\n"), "组");
     } else if (!strcmp(which, "overlay")) {
         CHECK(!strcmp(ls("/product/app"), "M P R Same") && same("/product/app/Same/v", "region\n") && same("/product/app/P/p", "P\n"), "先写的在上面：%s", ls("/product/app"));
         CHECK(at(mounts, "/product/app", m) == 1 && !strncmp(m, "ro", 2) && strstr(m, "- overlay vm ro") && strstr(m, "userxattr"), "%s", m);
@@ -433,10 +457,24 @@ static int bad_plans(void) {
         { "file", WORDS }, { "file /mnt/vendor/my_company/a", WORDS }, { "file /mnt/vendor/my_company/a ", WORDS },
         { "file /mnt/vendor/my_company/ x", OUT }, { "file /mnt/vendor/my_company x", OUT }, { "file /mnt/vendor/my_companyx/a x", OUT }, { "file /mnt/vendor/my_a/a x", OUT },
         { "file /mnt/vendor/my_company/../a x", OUT }, { "file /mnt/vendor/my_company/a/.. x", OUT }, { "file /mnt/vendor/my_company//a x", OUT },
-        { "file /mnt/vendor/my_company/build.prop x", OUT }, { "file /system/a x", OUT },
+        { "file /mnt/vendor/my_company/build.prop x", OUT }, { "file /system/a x", OUT }, { "file /product/etc/sysconfig/com.vm.a.xml x", OUT },
+        { "layout standard\nlayout standard", VERB }, { "layout other", VERB }, { "\nlayout standard", VERB }, { "prop a=1\nlayout standard", VERB }, { "layout standard ", VERB },
+    };
+    // 前面都加一行 layout standard
+    static const char STD[] = "标准布局没有这一行";
+    static const struct { const char *line, *want; } PLAIN[] = {
+        { "prop a=1", NULL }, { "overlay /product/app /system_ext/app:/product/app", NULL }, { "group a::1:", NULL },
+        { "disk my_a /mnt/vendor/my_a", STD }, { "empty /mnt/vendor/my_company", STD }, { "bind /mnt/vendor/my_a /my_a", STD }, { "blank /system_ext/etc/a.xml", STD },
+        { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml Sharpness", STD },
+        { "haptics /my_product/etc/vibrator/effect_waveform.xml oplus.software.vibrator_lmvibrator oplus.software.vibrator_qcom_lmvibrator oplus.hardware.vibrator_xlinear_type", STD },
+        { "file /product/etc/sysconfig/com.vm.a.xml x", NULL }, { "file /system_ext/etc/sysconfig/com.vm.a.xml x", NULL }, { "file /system/etc/sysconfig/com.vm.a.xml x", NULL },
+        { "file /mnt/vendor/my_company/etc/sysconfig/com.vm.a.xml x", OUT }, { "file /product/etc/sysconfig/a.xml x", OUT }, { "file /product/etc/sysconfig/com.vm.xml x", OUT },
+        { "file /product/etc/sysconfig/com.vm.a/b.xml x", OUT }, { "file /product/etc/sysconfig/com.vm./../a.xml x", OUT }, { "file /product/etc/sysconfig/com.vm.a.txt x", OUT },
+        { "file /product/etc/build.prop x", OUT }, { "file /vendor/etc/sysconfig/com.vm.a.xml x", OUT }, { "file /product/etc/permissions/com.vm.a.xml x", OUT }, { "file /product/etc/sysconfig/com.vm.a.xml", WORDS },
     };
     for (size_t i = 0; i < sizeof WHOLE / sizeof WHOLE[0]; i++) try_plan(WHOLE[i].text, sprintf(plan, "%s", WHOLE[i].text), WHOLE[i].want);
     for (size_t i = 0; i < sizeof LINE / sizeof LINE[0]; i++) bad_line(LINE[i].line, LINE[i].want);
+    for (size_t i = 0; i < sizeof PLAIN / sizeof PLAIN[0]; i++) try_plan(PLAIN[i].line, sprintf(plan, "vmrom 1\nlayout standard\n%s\nend\n", PLAIN[i].line), PLAIN[i].want);
     memcpy(plan, "vmrom 1\nprop a=\0b\nend\n", 22);
     try_plan("里面有 0 字节", 22, "不是普通的 ASCII");
 

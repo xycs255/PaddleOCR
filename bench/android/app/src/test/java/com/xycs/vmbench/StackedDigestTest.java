@@ -66,6 +66,17 @@ public class StackedDigestTest {
     }
   }
 
+  /** 标准布局的厂商系统没有 my_*：不能说它缺；以后又开了一加的照说 */
+  @Test
+  public void aStandardLayoutHasNothingToStack() {
+    plan();
+    log.add("[   0.2] vinit: rom layout standard（只给一加、OPPO、realme 的几处改动不做）");
+    log.add("[   0.3] vinit: rom ok overlay /product/app 2 层");
+    assertEquals(null, line());
+    plan();
+    assertTrue(line(), line().contains("没看到叠 /product/app、"));
+  }
+
   @Test
   public void otherSystemsSayNothing() {
     init("/product/app", "0");

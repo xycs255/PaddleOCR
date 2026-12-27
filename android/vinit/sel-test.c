@@ -18,6 +18,7 @@ static int fake_uname(struct utsname *u) {
 #define QPERF_SHIM "/tmp/rfs/vmqperf.so"
 #define GPU_DIR "/tmp/rfs/gpu"
 #define BPF_DIR "/tmp/rfs/bpf"
+#define ROM_DIR "/tmp/romdir"
 #define DMA_HEAP "/tmp/dma_heap"
 #define ION_DEV "/tmp/ion"
 #define ION_SWITCH "/tmp/um_ion"
@@ -53,7 +54,7 @@ static const char *xa(const char *path) {
 }
 
 int main(int argc, char **argv) {
-    int strict = argc > 2 && !strcmp(argv[2], "strict");
+    int std = argc > 2 && !strcmp(argv[2], "std"), strict = std || (argc > 2 && !strcmp(argv[2], "strict"));
     (void)argv;
     umask(022);
     mount("tmpfs", NEWROOT "/mnt", "tmpfs", 0, NULL);
@@ -76,7 +77,7 @@ int main(int argc, char **argv) {
 
     // 冒充 rom_do_overlay()：两处，后一处里面还盖着一个文件。product 不是单独分区的（GSI）没有
     struct stat ps;
-    int lay = lstat(NEWROOT "/product", &ps) == 0 && S_ISDIR(ps.st_mode) && exists("/product/app") && exists("/product/etc");
+    int lay = !std && lstat(NEWROOT "/product", &ps) == 0 && S_ISDIR(ps.st_mode) && exists("/product/app") && exists("/product/etc");
     if (lay) {
         mkdir(NEWROOT "/mnt/vendor/my_company/app", 0755);
         write_file(NEWROOT "/mnt/vendor/my_company/app/vm.apk", "x", 1);
@@ -95,6 +96,18 @@ int main(int argc, char **argv) {
     int qp = exists("/system/framework/QPerformance.jar") && exists("/system_ext/lib64/libqti_performance.so");
     rom_root = open(NEWROOT, O_PATH | O_DIRECTORY | O_CLOEXEC);
     rom_qperf();
+
+    // 标准布局：属性接在 product 的 build.prop 后面，小文件往 etc/sysconfig 里添，两个都添（后一个在前一个搭的那层上面再搭）；
+    // 后面 setup_root() 里 id.h 还会在同一个 build.prop 上再绑一层，这里先自己绑一次代替
+    static const char SP[] = "/product/etc/build.prop", SA[] = "/product/etc/sysconfig/com.vm.a.xml", SB[] = "/product/etc/sysconfig/com.vm.b.xml";
+    if (std) {
+        static const char T1[] = "ro.vm.std=1\n", T2[] = "ro.vm.std=2\n";
+        rom_props_std(T1, sizeof T1 - 1, "1 条");
+        rom_do_file_std(SA, "<config>a</config>");
+        rom_do_file_std(SB, "<config>b</config>");
+        CHECK(id_append(SP, "id-product.prop", T2, sizeof T2 - 1, 0600) == 0, "%s", strerror(errno));
+        CHECK(rom_ok == 3 && !rom_warn, "ok=%d warn=%d", rom_ok, rom_warn);
+    }
 
     static char props[256 * 1024];
     int old = slurp(NEWROOT "/vendor/build.prop", props, sizeof props) > 0 && old_api_of(prop_sdk(props)) > 0;   // 老系统没有 GPU 直通
@@ -138,6 +151,7 @@ int main(int argc, char **argv) {
     if (exists(VIB_RC)) CHECK(has("hal_vibrator_default_exec", VIB_HAL) && has("vendor_configs_file", VIB_RC), "振动服务的标签");
     if (post) CHECK(has("system_file", "/oem"), "my_* 绑到别处的");
     CHECK(has("system_file", "/mnt/vendor/my_company"), "my_*");
+    if (std) CHECK(has("system_file", SP) && has("system_file", SA) && has("system_file", SB) && has("system_file", "/product/etc/sysconfig"), "%s", list);
     CHECK(has("gpu_device", "/dev/kgsl-3d0") && has("loop_control_device", "/dev/loop-control"), "设备");
     if (post) CHECK(has("bpfloader_exec", "/postinstall/bpfmaps") && access(NEWROOT "/postinstall/bpfmaps", X_OK) == 0, "bpfmaps");
     if (post) CHECK(has("bpfloader_exec", "/postinstall/romsoc") && access(NEWROOT "/postinstall/romsoc", X_OK) == 0, "romsoc");
@@ -194,6 +208,22 @@ int main(int argc, char **argv) {
     if (qp) CHECK(slurp(NEWROOT "/system/lib64/libcompiler_rt.so", a, 3) != 0 && !memcmp(a, "QP", 2) && !strcmp(xa(NEWROOT "/system/lib64/libcompiler_rt.so"), "u:object_r:system_lib_file:s0") &&
                   strstr(xa(NEWROOT "/system_ext/lib64/libqti_performance.so"), ":system_lib_file:s0"), "%s", xa(NEWROOT "/system_ext/lib64/libqti_performance.so"));
     CHECK(!strcmp(xa(NEWROOT "/vendor/etc/fstab.ranchu"), "u:object_r:vendor_configs_file:s0"), "%s", xa(NEWROOT "/vendor/etc/fstab.ranchu"));
+    if (std) {
+        static const char *const F[] = { SP, SA, SB, "/product/etc/sysconfig" };
+        for (int i = 0; i < 4; i++) {
+            snprintf(q, sizeof q, NEWROOT "%s", F[i]);
+            CHECK(!strcmp(xa(q), "u:object_r:system_file:s0"), "%s 是 %s", F[i], xa(q));
+        }
+        slurp(NEWROOT "/product/etc/build.prop", props, sizeof props);
+        const char *one = strstr(props, "\nro.vm.std=1\n"), *two = strstr(props, "\nro.vm.std=2\n");
+        CHECK(one && two && one < two && !two[13] && strstr(props, "ro.product.build.version.sdk="), "原来的、我们的、后绑的，按先后");
+        CHECK(open(NEWROOT "/product/etc/sysconfig/new", O_WRONLY | O_CREAT, 0644) < 0 && errno == EROFS, "改完要重新只读");
+        int n = 0;
+        DIR *d = opendir(NEWROOT "/product/etc/sysconfig");
+        for (struct dirent *e; d && (e = readdir(d));) n += e->d_name[0] != '.';
+        if (d) closedir(d);
+        CHECK(n > 2, "原来的名单也要在，只有 %d 个", n);
+    }
     if (lay) {   // 重挂过：来源里没有 NEWROOT 了，两层的东西都还在；里面盖着文件的那处没有动
         static char m[512 * 1024];
         slurp("/proc/self/mountinfo", m, sizeof m);

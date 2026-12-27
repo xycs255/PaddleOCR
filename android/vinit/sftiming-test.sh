@@ -35,6 +35,9 @@ maker() {  # 名字 [my_company 的 build.prop]：没给就是空目录
     { printf 'vmrom 1\n'; [ -n "${2:-}" ] || echo 'empty /mnt/vendor/my_company'
       printf 'bind /mnt/vendor/my_company /my_company\nbind /mnt/vendor/my_product /my_product\nprop ro.soc.model=vsoc_arm64\nprop ro.two=a b\nend\n'; } > "$T/r/$1.plan"
 }
+standard() {  # 标准布局的厂商系统：属性接在 product 的后面
+    root "$1" 36 34; printf 'vmrom 1\nlayout standard\nprop ro.two=a b\n%send\n' "${2:-}" > "$T/r/$1.plan"
+}
 CMD="androidboot.hardware=ranchu vm.prop.ro.sf.lcd_density=320"
 go() {  # 程序 目录 输出放哪 命令行
     rm -rf "$3"; mkdir -p "$3"
@@ -63,25 +66,28 @@ no() {  # 名字 目录 参数 日志
     [ "$(line "$O/$1")" = "$4" ] || { echo "[$1] 日志是：$(line "$O/$1")"; return 1; }
     diff <(grep -v '^vinit: sf timing' "$O/$1.log") "$O/$1.base.log" > /dev/null || { echo "[$1] 别的日志变了"; return 1; }
 }
-# 写：每一份都只在最后多这七条（厂商系统 my_company 的也要有）
+# 写：每一份都只在最后多这七条（厂商系统 my_company 的也要有，标准布局是 product 的）
 yes() {  # 名字 目录 参数 sf app 日志 该有几份
-    local n=0 f
+    local n=0 f std=""
+    ! grep -qs '^layout standard$' "$T/r/$2.plan" || std=product
     go "$P" "$T/r/$2" "$O/$1" "$CMD $3" || { echo "[$1] 跑不完"; tail -5 "$O/$1.log"; return 1; }
     go "$T/base" "$T/r/$2" "$O/$1.base" "$CMD $3" || { echo "[$1] 对照的跑不完"; return 1; }
     [ "$(line "$O/$1")" = "$6" ] || { echo "[$1] 日志是：$(line "$O/$1")"; return 1; }
-    for f in system vendor company company2; do
+    for f in system vendor company company2 $std; do
         [ -e "$O/$1.base/$f" ] || continue
         cmp -s "$O/$1/$f" <(cat "$O/$1.base/$f"; group "$4" "$5") || { echo "[$1] $f 不对"; diff "$O/$1.base/$f" "$O/$1/$f"; return 1; }
         n=$((n + 1))
     done
     [ $n = "$7" ] || { echo "[$1] 只有 $n 份"; return 1; }
-    cmp "$O/$1/product" "$O/$1.base/product" || return 1
+    [ -n "$std" ] || cmp "$O/$1/product" "$O/$1.base/product" || return 1
     # 再开一次机：副本都在内存盘里，写出来的一样
     go "$P" "$T/r/$2" "$O/$1.again" "$CMD $3" && same "$O/$1" "$O/$1.again" || { echo "[$1] 第二次开机不一样"; return 1; }
 }
 
 # ---- 目录 ----
 root s14 34 34; root s17 37 34; root s13 33 33; root gsi13 33 34; maker mk; maker mkd 'c=1'
+standard std; standard std-plan 'prop debug.sf.early_app_phase_offset_ns=5
+'
 root off-ro 34 34; echo 'ro.surface_flinger.vsync_event_phase_offset_ns=2000000' >> "$T/r/off-ro/vendor/build.prop"
 root off-sf 34 34; printf '\n ro.surface_flinger.vsync_sf_event_phase_offset_ns = 1' >> "$T/r/off-sf/product/etc/build.prop"
 root off-hi 34 34; put "$T/r/off-hi/odm/etc/build.prop" 'a=1\ndebug.sf.high_fps_late_sf_phase_offset_ns=-4000000'
@@ -116,6 +122,7 @@ cases() {
     yes tight0 s14 "$D=6060606 vm.sf.tight=0" 9090909 11121212 "sf timing ok period=6060606 sf=9090909 app=11121212 tight=0" 2 || miss || return 1
     yes maker mk $D=8333333 12500000 15666666 "sf timing ok period=8333333 sf=12500000 app=15666666 tight=0" 4 || miss || return 1
     yes maker-disk mkd "$D=6944444 vm.sf.tight=1" 9027777 11605554 "sf timing ok period=6944444 sf=9027777 app=11605554 tight=1" 4 || miss || return 1
+    yes std std $D=8333333 12500000 15666666 "sf timing ok period=8333333 sf=12500000 app=15666666 tight=0" 3 || miss || return 1
     yes full s14 "$D=8333333$(fill 0)" 12500000 15666666 "sf timing ok period=8333333 sf=12500000 app=15666666 tight=0" 2 || miss || return 1
     no over s14 "$D=8333333$(fill 1)" "sf timing skipped（别的属性太多，放不下）" || miss || return 1
     while IFS='|' read -r n d a why; do no "$n" "$d" "$a" "sf timing skipped（$why）" || miss || return 1; done <<C
@@ -134,6 +141,7 @@ lack|lack|$D=8333333|/system/bin/surfaceflinger 里没有 debug.sf.earlyGl.app.d
 nobin|nobin|$D=8333333|读不了 /system/bin/surfaceflinger
 pipe|pipe|$D=8333333|读不了 /my_x/build.prop
 mk-imp|mk-imp|$D=8333333|/my_product/more.prop 里有 debug.sf.early_gl_phase_offset_ns
+std-plan|std-plan|$D=8333333|厂商计划 里有 debug.sf.early_app_phase_offset_ns
 mk-plan|mk-plan|$D=8333333|厂商计划 里有 debug.sf.early_app_phase_offset_ns
 hz75|s14|$D=13333333|周期 13333333 不对
 fast|s14|$D=3999999|周期 3999999 不对

@@ -1974,6 +1974,7 @@ public final class LogDigest {
         ours.clear();
         bad.clear();
       }
+      if (raw.startsWith("vinit: rom layout standard", body)) on = false;  // 不是一加的布局：没有 my_*，没有这一说。这一行在 rom plan 后面
       if (!on || init.size() + ours.size() + bad.size() >= MAX) return;
       int at = raw.indexOf(INIT, body), to = raw.indexOf(",target=", at), end = raw.indexOf(',', to + 1), ret = raw.lastIndexOf(")=");
       if (raw.startsWith(OURS, body)) {

@@ -142,6 +142,11 @@ cp -a "$I/vib" "$I/vibnodecl"; sed -i 's/_lmvibrator"/_lmvibrator2"/' "$I/vibnod
 cp -a "$I/vib" "$I/vibnotable"; rm "$I/vibnotable/$VX"
 cp -a "$I/vib" "$I/vibodd"; sed -i 's/duration/length/' "$I/vibodd/$VX"
 cp -a "$I/vib" "$I/vibmore"; printf '<vibration_effect_map>\n<effect effect_id="500" waveform_id="501" duration="77" type="RTP"/>\n</vibration_effect_map>\n' > "$I/vibmore/etc/vibrator/effect_waveform_override.xml"
+# 标准布局：product 里有 etc/build.prop 的（末尾没有换行）、只有老式两份的、那个文件是指到外面的链接的
+put "$I/prodstd/etc/build.prop" 'p=1\nro.two=maker\nro.product.first_api_level=36'; put "$I/prodstd/etc/sysconfig/a.xml" '<config/>\n'; put "$I/prodstd/etc/x" 'X\n'; put "$I/prodstd/app/p" 'P\n'
+put "$I/prodold/default.prop" 'd=1'; put "$I/prodold/build.prop" 'b=1\n'; put "$I/prodold/etc/sysconfig/a.xml" '<config/>\n'; put "$I/prodold/etc/x" 'X\n'
+cp -a "$I/prodstd" "$I/prodlink"; ln -sf /dev/r/secret "$I/prodlink/etc/build.prop"
+for i in prodstd prodold prodlink; do img $i erofs; done
 for i in vibvendor vib vibnodecl vibnotable vibodd vibmore; do img $i erofs; done
 img sysq ext4; img sysqnors ext4; img extq erofs; img feat erofs; img featoff erofs; img featodd erofs
 img prodov erofs; img ovreg erofs; img ovprod erofs
@@ -457,6 +462,57 @@ rom ok file /mnt/vendor/my_company/etc/sysconfig/com.vm.boot.xml
 rom bg cpus=0-3
 rom ok prop /mnt/vendor/my_company/build.prop 2 条
 rom done ok=4 warn=0 fail=0
+L
+
+echo "== 标准布局：没有 my_*"
+if grep -qF '"vmrom 1\nlayout standard\n"' "$SLOT"; then ok "[std] 和 App 写的一样"; else no "[std] App 不是这么写的"; fi
+cat > "$T/plan" <<P
+vmrom 1
+layout standard
+overlay /product/app /system_ext/apex:/product/app
+vendor-ndk 34
+prop ro.product.first_api_level=34
+prop ro.two=a b=c
+file /product/etc/sysconfig/com.vm.boot.xml <config>$CALM</config>
+file /product/etc/sysconfig/com.vm.adapt.xml <config/>
+group vendor_x::5001:
+end
+P
+# 有 QPerformance.jar、有高通性能库、vendor 没有 hwc3：替身和亮度补丁一个字都不提
+for w in std:prodstd std-old:prodold std-link:prodlink; do
+    expect ${w%:*} 0 "system=sysq vendor=vendor system_ext=extq product=${w#*:}"
+    case $w in
+        std:*) P="ok prop /product/etc/build.prop 2 条" E="ok=6 warn=0" O="ok overlay /product/app 2 层" ;;
+        std-old:*) P="ok prop /product/etc/build.prop 2 条，本来没有这个文件" E="ok=6 warn=0" O="ok overlay /product/app 没有这个目录，不用挂" ;;
+        *) P="warn prop /product/etc/build.prop 添不进去（File exists）" E="ok=5 warn=1" O="ok overlay /product/app 2 层" ;;
+    esac
+    rom_log ${w%:*} <<L
+rom plan lines=7
+rom layout standard（只给一加、OPPO、realme 的几处改动不做）
+rom $O
+rom ok vendor-ndk /system_ext/etc/vintf/manifest.xml 加了 34
+rom ok file /product/etc/sysconfig/com.vm.boot.xml
+rom ok file /product/etc/sysconfig/com.vm.adapt.xml
+rom bg cpus=0-3
+rom $P
+rom ok group /vendor/etc/group 1 行
+rom done $E fail=0
+L
+    if grep -qE 'brightness patch|rom perf|rom soc|vmvib' "$T/log"; then no "[${w%:*}] 给 OPLUS 的也做了"; else ok "[${w%:*}] 给 OPLUS 的都没做"; fi
+done
+if [ "$(sed -n 's/^CALM //p' "$T/log")" = "<config>$CALM</config>" ]; then ok "[std] 组件名单的内容"; else no "[std] 组件名单的内容不一样"; fi
+expect std-none 0 "$MAIN"   # product 里连 etc 都没有
+rom_log std-none <<'L'
+rom plan lines=7
+rom layout standard（只给一加、OPPO、realme 的几处改动不做）
+rom ok overlay /product/app 没有这个目录，不用挂
+rom ok vendor-ndk /system_ext/etc/vintf/manifest.xml 加了 34
+rom warn file /product/etc/sysconfig/com.vm.boot.xml 添不进去（No such file or directory）
+rom warn file /product/etc/sysconfig/com.vm.adapt.xml 添不进去（No such file or directory）
+rom bg cpus=0-3
+rom warn prop /product/etc/build.prop 添不进去（No such file or directory）
+rom ok group /vendor/etc/group 1 行
+rom done ok=3 warn=3 fail=0
 L
 
 echo "== 叠加"

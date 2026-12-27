@@ -134,7 +134,7 @@ mkdir "$T/r/bad" "$T/r/bad/debug_ramdisk" "$T/r/bad/mnt"; go bad
 # ---- 厂商系统 ----
 S15=(15 AP3A.240617.008 1739000000000 user release-keys OP0000L1 PXX110 "PXX110" "PXX110" etc)
 plan() { printf 'vmrom 1\n%s\nend\n' "$2" > "$T/r/$1.plan"; }
-for m in maker maker-disk maker-none maker-bad; do
+for m in maker maker-disk maker-none maker-bad maker-std maker-std-old; do
     root $m 35 34 "${S15[@]}"; mkdir "$T/r/$m/my_company"
     echo "ro.build.fingerprint=OnePlus/PXX110/OP0000L1:15/AP3A.240617.008/V.1:user/release-keys" >> "$T/r/$m/product/etc/build.prop"
 done
@@ -148,6 +148,12 @@ rmdir "$T/r/maker-none/my_company"; plan maker-none 'vendor-ndk 34'; echo '<mani
 put "$T/r/maker-disk-my_company/build.prop" c=1
 plan maker-disk 'bind /mnt/vendor/my_company /my_company
 prop ro.soc.model=vsoc_arm64'; DISK=my_company go maker-disk
+# 标准布局：没有 my_*，和 GSI 一样写 product。后一个连 product/etc/build.prop 都没有，先由 rom.h 添一个
+rmdir "$T/r/maker-std/my_company" "$T/r/maker-std-old/my_company"
+mv "$T/r/maker-std-old/product/etc/build.prop" "$T/r/maker-std-old/product/build.prop"
+for m in maker-std maker-std-old; do plan $m 'layout standard
+prop ro.two=ours
+prop ro.build.display.id=ours'; go $m; done
 
 # ---- 虚拟基带 ----
 root modem34 34 34 "${S14[@]}"; go modem34

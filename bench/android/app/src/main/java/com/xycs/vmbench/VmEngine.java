@@ -2431,6 +2431,7 @@ public final class VmEngine {
     guestApi = gsi == null ? 0 : gsi.api();
     final RomSlot rom = gsi == null ? null : gsi.rom();
     romLogs = rom != null;
+    romOplus = rom != null && rom.oplus();
     trialBoot = false;
     trialStep = null;
     adaptKnown = rom == null ? null : known(c);
@@ -2772,7 +2773,8 @@ public final class VmEngine {
     if (how == RefreshRate.REBOOT && guestApi == RefreshRate.BY_START) refresh.plain();
     if (how == RefreshRate.GUEST && guestApi == RefreshRate.BY_START) refresh.needFast();
     SystemImport s = store.gsiOf(c);
-    if (s != null && s.rom() != null) refresh.maker(store.prefs().getBoolean(GuestRefresh.PIN_PREF, true), store.prefs().getBoolean(GuestRefresh.ADOPT_PREF, true), store.prefs().getBoolean(GuestRefresh.HOLD_PREF, true));
+    // 定的、放的都是 OPLUS 自己的设置；别家的和原版一样只写 min / peak_refresh_rate
+    if (s != null && s.rom() != null && s.rom().oplus()) refresh.maker(store.prefs().getBoolean(GuestRefresh.PIN_PREF, true), store.prefs().getBoolean(GuestRefresh.ADOPT_PREF, true), store.prefs().getBoolean(GuestRefresh.HOLD_PREF, true));
   }
 
   /** vinit 的一行：hwc3 的补丁打上了没有 */
@@ -2985,10 +2987,7 @@ public final class VmEngine {
     final RomSlot rom = gsi == null ? null : gsi.rom();
     final Identity id = bootId;
     if (id != null) cmd.remove("androidboot.serialno=" + Identity.oldSerial(c.id));  // 在 /id/props 里；命令行先设，带着文件就盖不住了
-    // 密度：我们写了 ro.soc.model=vsoc_arm64（RomSlot.PROPS），厂商的画面合成就改看 androidboot.lcd_density，不给会按 280 算。
-    // 中间两个是厂商自己留的：第一次开机不先把应用都编译一遍，不进开机向导。最后一个：模拟器的 vendor 开机时把 Java 堆压到 192 MB，厂商系统是按 512 MB 做的
-    if (rom != null) cmd.addAll(Arrays.asList("androidboot.lcd_density=" + VmStore.autoDpiForWidth(c, guestW), "androidboot.skip_dex2oat=1", "androidboot.oplus_skipguide=true", "androidboot.dalvik.vm.heapsize=512m",
-        "um_cpu_policy=4320000"));  // 补丁 0143：一加的系统服务要列 cpufreq 目录，没有就崩。这个数只用来显示
+    if (rom != null) cmd.addAll(rom.bootArgs(VmStore.autoDpiForWidth(c, guestW)));
     if (gfxSock != null) {
       cmd.add("goldfish_pipe=" + gfxSock);
       cmd.add("androidboot.opengles.version=196608");
@@ -5448,7 +5447,7 @@ public final class VmEngine {
         ctxRelief.booted();
         if (c.clipSync) clip.start();
         if (dev.mask != 0) onceBooted("自动旋转没关掉", KEEP_PORTRAIT);
-        if (romLogs) onceBooted("厂商系统的毛玻璃设置没写进去", MAKER_BLUR);
+        if (romOplus) onceBooted("厂商系统的毛玻璃设置没写进去", MAKER_BLUR);
         if (vib.makerOn()) onceBooted("「响铃时振动」没打开", RING_BUZZ);
         identBooted(c);
         wifiBooted(c);
@@ -5516,6 +5515,8 @@ public final class VmEngine {
   private final RomLog romLog;
   /** 这次开的是厂商系统：系统日志一直往共享目录里写 */
   private volatile boolean romLogs;
+  /** 这次开的厂商系统是一加、OPPO、realme 的（{@link RomSlot#oplus}）：只有它们认的设置和属性，别家的不写 */
+  private volatile boolean romOplus;
 
   /** 我们自己到点要跑的诊断：正在滑就往后让一让，免得算进卡顿里。最多让 {@link SlideWatch#WAIT_PREF} 秒，到时候照跑。界面线程 */
   void whenIdle(Runnable r) {
@@ -7579,7 +7580,7 @@ public final class VmEngine {
   }
 
   /**
-   * 桌面启动时看这个设置决定连不连模糊服务，不看动画等级，所以两处都要改；桌面这时已经起来了，从下一次开机起才算数。
+   * 只给一加、OPPO、realme 的系统：桌面启动时看这个设置决定连不连模糊服务，不看动画等级，所以两处都要改；桌面这时已经起来了，从下一次开机起才算数。
    * 只看属性实际是多少（用户可以用 vm.prop 盖掉）：是 4 就关，不是就写回 1，不过只写回自己关掉的。记号里是上次写的数，
    * 所以每换一次只写一次，用户以后自己改的不会又被改掉。
    */
@@ -7629,7 +7630,18 @@ public final class VmEngine {
     want &= !idNoModem;
     bootIdModem = VmGfx.setModem(want ? id.get(Identity.Field.IMEI) : null) && want;
     if (want && !bootIdModem) note("注意：渲染器没有虚拟基带，这次没有 IMEI");
-    return id == null ? null : id.props(maker, Identity.typedProps(Arrays.asList(bootExtra.split("\\s+"))), bootIdModem);
+    return id == null ? null : id.props(maker, identTyped(), bootIdModem);
+  }
+
+  /** 手机信息这次不写的属性：用户自己在附加内核参数里写了的，和别家的厂商系统不认的那一条 */
+  private Set<String> identTyped() {
+    return identTyped(bootExtra, bootIdMaker && !romOplus);
+  }
+
+  static Set<String> identTyped(String extra, boolean otherMaker) {
+    Set<String> s = new java.util.HashSet<>(Identity.typedProps(Arrays.asList(extra.split("\\s+"))));
+    if (otherMaker) s.add(Identity.OPLUS_MARKET);
+    return s;
   }
 
   /** vinit 的「id …」「modem …」，格式见 android/vinit/id.h */
@@ -7681,7 +7693,7 @@ public final class VmEngine {
   private String identCheck(GuestShell.Tick tick) throws IOException {
     Identity id = bootId;
     if (id == null) return null;
-    String script = id.checkScript(bootIdMaker, Identity.typedProps(Arrays.asList(bootExtra.split("\\s+"))), bootIdModem, netProc != null);
+    String script = id.checkScript(bootIdMaker, identTyped(), bootIdModem, netProc != null);
     GuestShell.Res r;
     try (GuestShell.Task t = guest.open()) {
       r = t.exec(script, 120_000, tick);

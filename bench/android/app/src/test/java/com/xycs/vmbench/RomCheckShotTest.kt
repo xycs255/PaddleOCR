@@ -400,10 +400,18 @@ class RomCheckShotTest {
     page().let { assertTrue(it, it.contains("选一个文件") && !it.contains("导入好了")) }
   }
 
+  /** 标准布局的：能导入，写明还没有在手机上开到过桌面 */
+  @Test fun importStandardLayout() {
+    show(RomSamples.standardReport(RomSamples.standardOta()))
+    set(s, "uri", uri)
+    page().let { assertTrue(it, it.contains("可以导入") && it.contains("还没有在手机上开到过桌面，不保证能到桌面") && it.contains("先不导入") && !it.contains("只能导入一加")) }
+    shot("17-standard", 1100)
+  }
+
   /** 不能导入的说为什么，能把原因复制出来；没导入成的说原因，能再试 */
   @Test fun importRefusedAndFailed() {
-    show(RomSamples.refused(RomSamples.report(RomReport.Result.YELLOW), "现在只能导入一加、OPPO、realme 的包，别家的还没有做"))
-    page().let { assertTrue(it, it.contains("这个包不能导入") && it.contains("现在只能导入一加、OPPO、realme 的包，别家的还没有做。") && it.contains("复制原因") && !it.contains("导入，占")) }
+    show(RomSamples.refused(RomSamples.report(RomReport.Result.YELLOW), "系统这边另有分区 mi_ext（像是小米的布局），怎么挂、怎么叠还没有做"))
+    page().let { assertTrue(it, it.contains("这个包不能导入") && it.contains("系统这边另有分区 mi_ext（像是小米的布局），怎么挂、怎么叠还没有做。") && it.contains("复制原因") && !it.contains("导入，占")) }
     shot("16-refused", 1100)
     var copied = ""
     val old = AppState.host
@@ -415,7 +423,7 @@ class RomCheckShotTest {
     } finally {
       AppState.host = old
     }
-    assertTrue(copied, copied.startsWith("==厂商包不能导入==\n原因：现在只能导入一加") && copied.contains("\n— 挂载表\n") && copied.contains("\nApp 版本 ") && !copied.contains("OnePlus12Oxygen"))
+    assertTrue(copied, copied.startsWith("==厂商包不能导入==\n原因：系统这边另有分区 mi_ext") && copied.contains("\n— 挂载表\n") && copied.contains("\nApp 版本 ") && !copied.contains("OnePlus12Oxygen"))
     val ota = RomSamples.oplusOta()
     s.files = Files(File(dir.root, "c.zip").apply { writeBytes(RomSamples.ota()) })
     show(RomSamples.oplusReport(ota))
