@@ -41,7 +41,7 @@ public class RomNeedsTest {
     String plan = RomSlot.parse("vmrom-facts 1\npart system 4096 " + "0".repeat(64) + "\nend\n").plan(true);
     java.util.Map<String, String[]> did = new java.util.HashMap<>();
     did.put("ICryptoeng", new String[] {"\nblank /system/lib64/lib_oplus_security.so\n"});
-    did.put("IOplusProject", new String[] {"\nblank /system_ext/bin/minidumpreader\n"});
+    did.put("IOplusProject", new String[] {"\nblank /system_ext/bin/minidumpreader\n", "\nprop persist.sys.saupwk_test=true\n"});
     did.put("IRadioConfig", new String[] {"\nprop ro.radio.noril=true\n"});
     did.put("ocenter", new String[] {"\nprop persist.sys.ocenter.enable=false\n"});
     did.put("IDmtpService", new String[] {off("radio.virtualmodem_support")});
@@ -54,6 +54,14 @@ public class RomNeedsTest {
     assertEquals(RomNeeds.Tier.OPEN, RomNeeds.of("vendor.oplus.hardware.performance.IPerformance/default").tier);
     assertTrue(RomNeeds.of("IPerformance").say.contains("等 5 秒"));
     for (String k : new String[] {"vendor.qti.hardware.wifi.keystore@1.0::IKeystoreExt/default", "vendor.oplus.hardware.touch.IOplusTouch/default"}) assertEquals(k, RomNeeds.Tier.IGNORE, RomNeeds.of(k).tier);
+    for (String k : new String[] {"IGameOptHalService", "IOplusMisc", "IQspmhal", "Idiag", "IOplusLogCore", "IRadioStable", "IOplusWifiService", "IOplusSupplicant", "ISubsys", "IImsRtp", "IOplusEsim"}) {
+      RomNeeds.Need n = RomNeeds.of("vendor.x." + k + "/default");
+      assertEquals(k, RomNeeds.Tier.IGNORE, n.tier);
+      assertTrue(n.say, n.say.endsWith("查不到就走") && n.basis.contains("v165、v166"));
+    }
+    // 一直有人在找它，写成「不用管」就看不见了，所以走 RomWhy.FIXED；另一个日志里没出现过，不猜
+    assertNull(RomNeeds.of("oplusnetworkstack"));
+    assertNull(RomNeeds.of("vendor.x.ICameraRfi/default"));
     Set<String> lean = new HashSet<>(java.util.Arrays.asList(RomSlot.LEAN_PROPS));
     assertTrue(lean.contains("ro.radio.noril=true") && lean.contains("persist.sys.ocenter.enable=false"));
     assertEquals(RomNeeds.Tier.IGNORE, RomNeeds.of("a.ICharger/default").tier);

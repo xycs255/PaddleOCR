@@ -417,7 +417,7 @@ public final class RomSlot {
       "oplus.software.radio.virtualmodem_support"};
 
   /**
-   * 要停掉的组件：「包名 类名」。虚拟机里用不上，一起来就崩、过一会儿又被拉起来（EapConfigReceiver 是照代码看的，日志里没有崩过的记录）。包本身留着，别处还要用。
+   * 要停掉的组件：「包名 类名」。虚拟机里用不上，一起来就崩、过一会儿又被拉起来（EapConfigReceiver 在 v165 日志里崩过：空的蓝牙适配器）。包本身留着，别处还要用。
    * 电池调度（深度睡眠、省电）拿到空的蓝牙适配器不检查就用；息屏手势按「没有文件加密」去读解锁以后才能读的设置
    * （别为它设 ro.crypto.type=file，vold 也看这个属性）。
    */
@@ -458,6 +458,7 @@ public final class RomSlot {
    * 整个停掉的应用（厂商自己的停包名单：扫描时跳过，只对系统应用有效）。都是开机就常驻、虚拟机里没有东西给它们管的：
    * 前面九个是高通的（基带、IMS、卫星、定位、数据、感知），后面是厂商的（网络加速、日志和质量上报、游戏助手）。
    * 只停组件不行，它们多是 persistent，进程照样会被拉起来。停过的再放回来等于新装，它们自己的数据没了。
+   * com.oplus.nas 注册着 oplusnetworkstack 等几个网络服务，停了它，系统服务、电话和另一个进程各 10 秒找一次，很轻。
    *
    * <p>最后两个是起来就崩的。com.heytap.accessory（手机互联）没有蓝牙适配器就空指针；拉它的是 exsystemservice，
    * 每次断开隔 0.5、2、8 秒……到 5 分钟再拉一次，包没了则只试 6 次就停，SystemUI 里连它的那段也先看包在不在。
@@ -532,6 +533,10 @@ public final class RomSlot {
       // 厂商写在 odm 里，我们没有 odm。查不到时 SystemUI 按 true 算，把调试日志全打出来，多半在主线程上。
       // 要查 SystemUI 时在附加内核参数里写 vm.prop.persist.sys.assert.panic=true
       "persist.sys.assert.panic=false",
+      // 按电源键时，输入线程要给一个诊断服务（IOplusProject）记一笔，我们没有它，每按一次等 5 秒，屏幕和触摸跟着停。
+      // lib_inputflingerEx.so 开头先看厂商自己的这个开关，为真就返回，少的只有那笔记录。不是 saupwk_en，那个会打开统计。
+      // 要看原来的样子：附加内核参数里写 vm.prop.persist.sys.saupwk_test=false
+      "persist.sys.saupwk_test=true",
       // 让 kswapd 早点动手：不设的话空闲内存一直贴着最低线，回收大多落在应用自己的线程上，界面线程要内存时就停在那里。
       // /system/bin/extra_free_kbytes.sh 在这个数上面再加它自己的一份，4.6 GB 的虚拟机里 low 约 80 MB、high 约 150 MB
       "ro.kernel.watermark_scale_factor=100",

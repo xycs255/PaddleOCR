@@ -208,7 +208,9 @@ final class RomWhy {
       {"/proc/pressure/", "errno=22", "内存压力触发器登记不了（um_psi_any）"},
       {"executeDisplayCommandSetBrightness", "failed", "调亮度（底座的画面合成不收）"},
       {"AudioEffect initCheck failed", "", "声音效果（找不到那个效果）"},
-      {"ip link add ifb", "failed", "ifb 网卡（按应用限速）"}};
+      {"ip link add ifb", "failed", "ifb 网卡（按应用限速）"},
+      {"[theia_saupwk] prepare send key event", "", "按电源键要等 5 秒（去找没有的诊断服务）"},
+      {"mNetworkStackService is null", "", "网络助手的服务（那个应用我们停了，一直有人找）"}};
 
   /** boot.txt.7 … boot.txt，早的在前；一个都没有是空串 */
   static String of(List<File> logs) {
