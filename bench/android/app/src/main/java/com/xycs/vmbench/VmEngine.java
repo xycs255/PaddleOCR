@@ -1183,17 +1183,19 @@ public final class VmEngine {
     try {
       File f = new File(ctx.getFilesDir(), "vmgfx.log");
       if (!f.isFile() || f.length() == 0) return "";
-      ArrayList<String> keep = new ArrayList<>(), ctxs = new ArrayList<>();
+      ArrayList<String> keep = new ArrayList<>(), ctxs = new ArrayList<>(), shaders = new ArrayList<>();
       try (BufferedReader r = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(f), StandardCharsets.UTF_8))) {
         String l;
         while ((l = r.readLine()) != null) {
           l = gfxText(l);
           if (l.startsWith("图形上下文：")) ctxs.add(l);
+          if (l.startsWith("着色器")) shaders.add(l);
+          if (l.startsWith("虚拟机已连接")) shaders.clear();  // 又一台：只要最近这一台的
           if (l.contains("显示窗口") || l.contains("虚拟机已连接") || l.contains("bootcomplete")) keep.add(l);
         }
       }
       keep = realWindows(keep, VmGfx.borrowedSizes());
-      String cs = gfxContexts(ctxs);
+      String cs = gfxContexts(ctxs) + shaderLines(shaders, VmGfx.shaderStats());
       if (keep.isEmpty()) return cs;
       StringBuilder sb = new StringBuilder(cs).append("==画面窗口==\n（虚拟机连上渲染器大约在开机的第 5 秒；没有「连上后」字样说明那时还没连）\n");
       int from = Math.max(0, keep.size() - 40);
@@ -1224,6 +1226,12 @@ public final class VmEngine {
       sb.append(lines.get(i)).append('\n');
     }
     return sb.toString();
+  }
+
+  /** 手机驱动编着色器的账：live = 渲染器现在的数，没有就用日志里最近一台的（关机时写的）。没有就是空串 */
+  static String shaderLines(java.util.List<String> logged, String live) {
+    String s = live.isEmpty() ? String.join("\n", logged) : live;
+    return s.isEmpty() ? "" : "==着色器==\n（手机的图形驱动编的，时间算到驱动答出成没成为止；存下的二进制读不回来，应用每次冷启动都要重编）\n" + s + "\n";
   }
 
   /** 去掉首页小图借窗口的那几行（接上、断开各一行，20 秒一次，会把开机那段挤掉）；borrowed = 借过的「宽x高」 */

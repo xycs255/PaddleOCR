@@ -173,6 +173,7 @@ public final class AppCompile {
   /** 连着这么多个没编成就不编了 */
   static final int FAILS = 3;
   /** 内存不够、存储不够以后隔多久再看 */
+  private static final String LOOKING = "正在看哪些应用没编过", RUNNING = "正在编译 ", PAUSED = "已暂停";
   private static final long LOW_MEM = 120_000, LOW_DISK = 600_000;
   /** 都编好以后隔多久再看一遍；只做了校验的隔多久再试一次 */
   static final long AGAIN = 6 * 3600_000L, VERIFY_AGAIN = 20 * 3600_000L;
@@ -556,21 +557,23 @@ public final class AppCompile {
     fresh.clear();
     heavy.clear();
     done = total = 0;
-    line = "";
-    set(State.LOOK);
+    line = now == null ? LOOKING : RUNNING + now;
+    set(now == null ? State.LOOK : State.RUN);
     io.wake();
   }
 
   synchronized void pause() {
     if (stopped) return;
     paused = true;
+    line = PAUSED;  // 马上要给人看，不等那条线程转过来
     set(State.PAUSED);
     io.wake();
   }
 
   synchronized void resume() {
     paused = false;
-    set(State.WAIT);
+    line = now == null ? "马上接着编" : RUNNING + now;
+    set(now == null ? State.WAIT : State.RUN);
     io.wake();
   }
 
@@ -600,9 +603,9 @@ public final class AppCompile {
   /** 现在为什么不能编；null = 可以。编着的时候（running）也用它：不是 null 就取消 */
   private synchronized String hold(boolean running) {
     if (!io.alive()) return "虚拟机停了";
-    if (paused) return "已暂停";
+    if (paused) return PAUSED;
     if (stopped) return line;
-    if (!manual && !io.auto()) return "自动编译关着";
+    if (!manual && !io.auto()) return "「充电时自动优化」关着";
     if (!manual && io.desk() < SETTLE) return "到桌面满 " + SETTLE / 60_000 + " 分钟再开始";
     if (cannotStop()) return "这个安卓版本编着的时候停不下来，不自动编，要编就自己点";
     String b = io.busy();
@@ -659,7 +662,7 @@ public final class AppCompile {
       said = "";
       if (!looked || queue.isEmpty() && io.now() - lookAt >= AGAIN) {
         if (!look()) continue;
-        if (peek) continue;  // 编不编要重新看条件
+        if (peek || paused || stopped) continue;  // 编不编要重新看条件；看的那一阵里用户可能点了暂停、取消
       }
       App a;
       synchronized (this) {
@@ -701,7 +704,7 @@ public final class AppCompile {
 
   private boolean look() throws InterruptedException {
     synchronized (this) {
-      line = "正在看哪些应用没编过";
+      line = LOOKING;
       set(State.LOOK);
     }
     Look k;
@@ -728,7 +731,8 @@ public final class AppCompile {
 
   private void holdFor(long ms, String why) {
     holdUntil = io.now() + ms;
-    holdWhy = line = why;
+    holdWhy = why;
+    if (!paused && !stopped) line = why;  // 用户刚点了暂停、取消，那一句留着
   }
 
   /** 按系统说的和以前的记录排出要编的 */
@@ -809,7 +813,7 @@ public final class AppCompile {
     synchronized (this) {
       now = a.name;
       mine = manual;
-      line = "正在编译 " + a.name;
+      line = RUNNING + a.name;
       set(State.RUN);
     }
     Out o;
@@ -902,6 +906,7 @@ public final class AppCompile {
 
   private String line(State s, String l) {
     if (s == State.WAIT && l.isEmpty()) l = "到桌面满 " + SETTLE / 60_000 + " 分钟再开始";
+    if (now != null && (paused || stopped) && sdk > 0 && sdk < CAN_CANCEL) return l + "；正在编的 " + now + " 停不下来，要等它编完";
     if (s == State.WAIT || s == State.PAUSED) return l + (looked && !queue.isEmpty() ? "，还剩 " + queue.size() + " 个" : "");
     return s == State.RUN && total > 0 ? l + "（" + Math.min(done + 1, total) + "/" + total + "）" : l;
   }

@@ -98,6 +98,7 @@ private fun PerfSection(c: VmConfig) {
       )
     }
     if (engine.recoverySafe(c)) Callout(recoverySafeText(c), Tone.Warn, Ic.Info, CalloutStyle.Box)
+    Column(Modifier.flash("perf/apps")) { AppCompilePart(c) }
   }
 }
 

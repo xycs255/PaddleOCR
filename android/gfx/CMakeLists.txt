@@ -18,6 +18,8 @@ if(ANDROID)
   link_directories(${VMGFX_STUBLIB})
 endif()
 add_subdirectory(${GFXSTREAM_SRC} gfxstream EXCLUDE_FROM_ALL)
+# vmshader.h 挂在翻译层的函数表（GLDispatch）上，它的头文件不在 gfxstream 对外的目录里
+include_directories(${GFXSTREAM_SRC}/host/gl/glestranslator/common/include ${GFXSTREAM_SRC}/host/gl/OpenGLESDispatch/include)
 
 if(VMGFX_MAIN)
   add_executable(vmgfx vmgfx.cpp camframe.cpp modem_at.cpp vmbuf_server.cpp vmbuf_ahb.cpp ${GFXSTREAM_SRC}/host/render_api.cpp)
@@ -74,7 +76,7 @@ if(VMGFX_MAIN)
   target_link_libraries(fake_egl PRIVATE -Wl,--no-as-needed -l:libEGL.so.1 dl)
   target_include_directories(fake_egl PRIVATE ${GFXSTREAM_SRC}/third_party/opengl/include)
   # 相机的画面、CPU 画的缓冲从虚拟机到显示出来；另外两份带检查工具（只查我们自己的文件，gfxstream 的库没有重编）
-  foreach(test cam_gl_test fetch_gl_test ctx_gl_test)
+  foreach(test cam_gl_test fetch_gl_test ctx_gl_test shader_gl_test)
     foreach(san "" address,undefined thread)
       string(REGEX REPLACE "^(.).*" "_\\1san" name "${san}")  # _asan、_tsan
       set(name ${test}${name})
