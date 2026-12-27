@@ -525,7 +525,7 @@ public class RomImportTest {
       // 真日志的格式：厂商自己的名单每次开机都停一批，系统服务重启过又打一遍；没停的只有一行 is system app
       StringBuilder log = new StringBuilder("cat <<'E'\n");
       for (int pid : new int[] {838, 4387}) for (String[] x : new String[][] {{"com.facebook.system", "/product/priv-app/Facebook-installer/Facebook-installer.apk"},
-          {"com.oplus.nas", "/system_ext/app/Nas/Nas.apk"}, {"com.qualcomm.location.extra", "/x.apk"}, {"com.oplus.olc", "/system_ext/app/OLC/OLC.apk"}})
+          {"com.google.android.networkstack.overlay", "/system_ext/overlay/NetworkStackOverlayCHN.apk"}, {"com.oplus.nas", "/system_ext/app/Nas/Nas.apk"}, {"com.qualcomm.location.extra", "/x.apk"}, {"com.oplus.olc", "/system_ext/app/OLC/OLC.apk"}})
         log.append("12-26 19:55:58.675   ").append(pid).append("   936 W OplusAppConfigManager: package ").append(x[0]).append(" locate ").append(x[1]).append(" ignored.\n");
       log.append("12-26 19:55:58.700   838   936 D OplusAppConfigManager: package com.oplus.cosa is system app\nE");
       k.fake("logcat", log.toString());
@@ -550,8 +550,10 @@ public class RomImportTest {
       assertTrue(new File(k.base, "apps.xml").delete());
       o = desk(k);
       assertTrue(o, o.contains("\n没有 " + b + "/apps.xml：减负关着，或者没放进去\n停掉的包：我们的 0/0，厂商自己的 4\n== "));
+      assertTrue(o, o.contains("\n厂商写死的联网检测地址：停掉了\n"));
       k.fake("logcat", "");
       o = desk(k);
+      assertTrue(o, o.contains("\n厂商写死的联网检测地址：没看到停掉\n"));
       assertTrue(o, o.contains("\n停掉的包：我们的 0/0，厂商自己的 0\n== "));
       assertEquals("", k.calls());
     } finally {

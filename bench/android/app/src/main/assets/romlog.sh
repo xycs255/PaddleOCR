@@ -103,6 +103,10 @@ G() {
   # 厂商的也是 0：多半是日志被冲掉了，不能说没停成
   a=/mnt/vendor/my_company/etc/config/com.vm.apps.xml n=0 m=0 no=
   off=$(echo $($T logcat -d -b system -v threadtime | grep -F OplusAppConfigManager | sed -n 's/.*: package \([^ ]*\) locate .* ignored\..*/\1/p' | sort -u))
+  # 写死检测地址的那份资源包（RomSlot.PORTAL_OVERLAY），不算进下面的数
+  p=com.google.android.networkstack.overlay
+  case " $off " in *" $p "*) echo "厂商写死的联网检测地址：停掉了" ;; *) echo "厂商写死的联网检测地址：没看到停掉" ;; esac
+  off=$(echo $(echo $off | tr ' ' '\n' | grep -vxF $p))
   [ -f $a ] || echo "没有 $a：减负关着，或者没放进去"
   for p in $(grep -o 'pkg="[^"]*"' $a 2>/dev/null | cut -d'"' -f2); do
     m=$((m + 1))

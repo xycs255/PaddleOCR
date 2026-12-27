@@ -634,6 +634,24 @@ public class RomSlotTest {
     assertEquals(off, on);
   }
 
+  /** 厂商写死的联网检测地址盖过设置：减负开着关着都要停，只停这一份，说明里不能说成应用或者假装有网 */
+  @Test
+  public void theMakersProbeAddressesGoAway() throws Exception {
+    String line = "file /mnt/vendor/my_company/etc/config/com.vm.net.xml <app><disable pkg=\"com.google.android.networkstack.overlay\" priority=\"1\"/></app>";
+    for (int k = 0; k < 4; k++) {
+      String p = slot().plan((k & 1) != 0, k > 1);
+      assertEquals(p, 2, ("\n" + p).split("\n" + java.util.regex.Pattern.quote(line) + "\n", -1).length);
+      assertEquals("没有别的地方提它", 2, p.split("networkstack", -1).length);
+    }
+    int n = 0;
+    for (RomFix x : slot().fixes(false, false)) if (x.key.equals("com.google.android.networkstack.overlay")) {
+      n++;
+      assertEquals(RomFix.From.MAKER, x.from);
+      assertTrue(x.why, x.why.contains("手机试过能通的") && x.why.contains("虚拟机自己去连"));
+    }
+    assertEquals(1, n);
+  }
+
   /** 同一个属性写两次，后一次说了算，前面那次就是白写 */
   @Test
   public void propsAreWrittenOnce() {

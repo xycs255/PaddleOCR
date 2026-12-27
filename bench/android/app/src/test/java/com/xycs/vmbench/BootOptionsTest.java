@@ -120,12 +120,20 @@ public class BootOptionsTest {
     for (String a : RunMode.VERBOSE_LOG_ARGS) assertFalse(a.startsWith("printk.time"));
   }
 
+  @Test public void netLevelFromExtraArgs() {
+    for (String x : new String[] {"", "loglevel=4", "vm.net=", "vm.net=3", "vm.net=20", "xvm.net=0", "vm.network=0"}) assertEquals(x, 1, VmEngine.netLevel(x));
+    assertEquals(0, VmEngine.netLevel("loglevel=4 vm.net=0"));
+    assertEquals(2, VmEngine.netLevel("vm.net=0  vm.net=2 a=b"));  // 写了几个，算最后一个
+    assertEquals(Arrays.asList("/x/libvmnet.so", "/y/vmnet.sock", "-mac", "a6:1f:00:00:00:3c", "-gso", "0", "-vnet", "0", "-bulk", "0", "-L", "127.0.0.1:15555=192.168.127.2:5555"),
+        VmEngine.netCommand(new File("/x/libvmnet.so"), new File("/y/vmnet.sock"), true, "a6:1f:00:00:00:3c", 0));
+  }
+
   @Test public void adbForwardIsOffUnlessAskedAndOnlyLocal() throws Exception {
-    assertEquals(Arrays.asList("/x/libvmnet.so", "/y/vmnet.sock"), VmEngine.netCommand(new File("/x/libvmnet.so"), new File("/y/vmnet.sock"), false, null));
+    assertEquals(Arrays.asList("/x/libvmnet.so", "/y/vmnet.sock"), VmEngine.netCommand(new File("/x/libvmnet.so"), new File("/y/vmnet.sock"), false, null, 1));
     assertEquals(Arrays.asList("/x/libvmnet.so", "/y/vmnet.sock", "-L", "127.0.0.1:15555=192.168.127.2:5555"),
-        VmEngine.netCommand(new File("/x/libvmnet.so"), new File("/y/vmnet.sock"), true, null));
+        VmEngine.netCommand(new File("/x/libvmnet.so"), new File("/y/vmnet.sock"), true, null, 2));
     assertEquals(Arrays.asList("/x/libvmnet.so", "/y/vmnet.sock", "-mac", "a6:1f:00:00:00:3c", "-L", "127.0.0.1:15555=192.168.127.2:5555"),
-        VmEngine.netCommand(new File("/x/libvmnet.so"), new File("/y/vmnet.sock"), true, "a6:1f:00:00:00:3c"));
+        VmEngine.netCommand(new File("/x/libvmnet.so"), new File("/y/vmnet.sock"), true, "a6:1f:00:00:00:3c", 1));
     assertFalse(VmConfig.load(c.dir).adbForward);
     c.adbForward = true;
     c.save();

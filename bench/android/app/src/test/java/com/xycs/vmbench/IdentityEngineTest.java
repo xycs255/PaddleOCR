@@ -119,6 +119,23 @@ public class IdentityEngineTest {
     assertNull(VmGfx.testModem);
   }
 
+  /** vm.net=2 只让虚拟机那头去问；vm.net=0 只退回网络程序那头（虚拟机不问，就和 v166 一样） */
+  @Test public void howMuchTheNicTakesAtOnce() throws Exception {
+    old();
+    String sock = new File(RuntimeEnvironment.getApplication().getCacheDir(), "vmnet.sock").getPath(), vec = "vec0:transport=bess,dst=" + sock + ",mac=5a:94:ef:e4:0c:ee";
+    e.store.prefs().edit().putString("extraArgs", "vm.net=2").commit();
+    kernelIs("echo sys.boot_completed=1; exit 0");
+    boot();
+    assertTrue(cmd(1).contains(vec + ",vnet=1"));
+    assertFalse(cmd(1).contains(vec));
+    assertEquals(sock, read("net").trim());
+    e.store.prefs().edit().putString("extraArgs", "vm.net=0").commit();
+    kernelIs("echo sys.boot_completed=1; exit 0");
+    boot();
+    assertTrue(cmd(1).contains(vec));
+    assertEquals(sock + " -gso 0 -vnet 0 -bulk 0", read("net").trim().replaceAll("\\s+", " "));
+  }
+
   @Test public void aNewOneDiffersOnlyInTheNumbers() throws Exception {
     Identity id = c.ident;
     old();

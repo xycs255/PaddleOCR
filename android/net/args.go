@@ -20,34 +20,73 @@ const (
 	defaultMAC = "5a:94:ef:e4:0c:ee" // 没有 -mac 时虚拟机网卡的地址，和 App 里写死的旧值一样
 )
 
-// vmnet <socket 路径> [-mac 虚拟机网卡的地址] [-L [udp:]127.0.0.1:端口=地址:端口]…
-func parseArgs(args []string) (path, mac string, fw []forward, err error) {
-	if len(args) == 0 || args[0] == "" || strings.HasPrefix(args[0], "-") {
-		return "", "", nil, fmt.Errorf("缺 socket 路径")
+// 收发一大段的几个开关，平时都开着；关掉就和 v166 一样。见 offload_patch.go、bulk_patch.go
+type tuning struct {
+	gso, vnet bool
+	bulk      int // 字节
+}
+
+var defaultTuning = tuning{gso: true, vnet: true, bulk: 256 << 10}
+
+// vmnet <socket 路径> [-mac 虚拟机网卡的地址] [-gso 0|1] [-vnet 0|1] [-bulk KB] [-L [udp:]127.0.0.1:端口=地址:端口]…
+func parseArgs(args []string) (path, mac string, fw []forward, tun tuning, err error) {
+	path, mac, fw, tun, err = parse(args)
+	if err != nil {
+		return "", "", nil, tuning{}, err
 	}
+	return path, mac, fw, tun, nil
+}
+
+func parse(args []string) (path, mac string, fw []forward, tun tuning, err error) {
+	tun = defaultTuning
+	if len(args) == 0 || args[0] == "" || strings.HasPrefix(args[0], "-") {
+		err = fmt.Errorf("缺 socket 路径")
+		return
+	}
+	path = args[0]
 	for i := 1; i < len(args); i += 2 {
-		if (args[i] != "-L" && args[i] != "-mac") || i+1 >= len(args) {
-			return "", "", nil, fmt.Errorf("不认识的参数：%s", args[i])
+		k := args[i]
+		if i+1 >= len(args) {
+			err = fmt.Errorf("不认识的参数：%s", k)
+			return
 		}
-		if args[i] == "-mac" {
+		v := args[i+1]
+		switch k {
+		case "-mac":
 			if mac != "" {
-				return "", "", nil, fmt.Errorf("-mac 写了两次")
+				err = fmt.Errorf("-mac 写了两次")
+				return
 			}
-			if mac, err = parseMAC(args[i+1]); err != nil {
-				return "", "", nil, err
+			mac, err = parseMAC(v)
+		case "-gso", "-vnet":
+			if v != "0" && v != "1" {
+				err = fmt.Errorf("%s 只能写 0 或 1：%s", k, v)
+			} else if k == "-gso" {
+				tun.gso = v == "1"
+			} else {
+				tun.vnet = v == "1"
 			}
-			continue
+		case "-bulk":
+			n, e := strconv.ParseUint(v, 10, 16)
+			if e != nil || n > 1024 {
+				err = fmt.Errorf("-bulk 是 0–1024（KB）：%s", v)
+			}
+			tun.bulk = int(n) << 10
+		case "-L":
+			var f forward
+			f, err = parseForward(v)
+			fw = append(fw, f)
+		default:
+			err = fmt.Errorf("不认识的参数：%s", k)
 		}
-		f, err := parseForward(args[i+1])
 		if err != nil {
-			return "", "", nil, err
+			return
 		}
-		fw = append(fw, f)
 	}
 	if mac == "" {
 		mac = defaultMAC
 	}
-	return args[0], mac, fw, nil
+	return
 }
 
 // 虚拟机网卡的地址。返回小写的写法：DHCP 按字符串比。地址不写进错误信息，它会进日志。

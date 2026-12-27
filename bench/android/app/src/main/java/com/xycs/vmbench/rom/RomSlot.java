@@ -354,7 +354,8 @@ public final class RomSlot {
     for (RomFix x : found()) if (!skip.contains(x.id())) b.append("prop ").append(x.key).append('=').append(x.value).append('\n');
     b.append("file /mnt/vendor/my_company/etc/extension/com.vm.oplus-feature.xml ").append(features()).append('\n');
     if (!skip.contains(NO_STOPS)) b.append("file /mnt/vendor/my_company/etc/sysconfig/com.vm.components.xml ").append(components()).append('\n');
-    if (lean) b.append("file /mnt/vendor/my_company/etc/config/com.vm.apps.xml ").append(apps()).append('\n');
+    if (lean) b.append("file /mnt/vendor/my_company/etc/config/com.vm.apps.xml ").append(off(APPS_OFF)).append('\n');
+    b.append("file /mnt/vendor/my_company/etc/config/com.vm.net.xml ").append(off(new String[] {PORTAL_OVERLAY})).append('\n');
     // 默认壁纸是 60 帧的 10 位视频，这里只能用处理器解，进桌面就占几个核。厂商自己的规矩：有这个目录就用静态图（还是它自己的那张）
     b.append("file /mnt/vendor/my_company/decouping_wallpaper/default/vm 1\n");
     for (String f : BLANK_FILES) b.append("blank ").append(f).append('\n');
@@ -472,10 +473,21 @@ public final class RomSlot {
       "com.oplus.nhs", "com.oplus.nas", "com.oplus.obrain", "com.oplus.olc", "com.oplus.cosa",
       "com.heytap.accessory", "com.qualcomm.qti.workloadclassifier"};
 
-  /** 数小的优先，厂商写的 enable 小于等于它才盖得过；不写的话按分区算，my_company 是 8 */
-  private static String apps() {
+  /**
+   * 厂商给系统的网络程序（NetworkStack）加的一份资源包，里面没有代码，不是应用。它写死了一组联网检测地址，而资源里的地址比设置
+   * {@code captive_portal_*_url} 优先（NetworkMonitor.getProbeUrlArrayConfig），所以我们挑好、写进设置的地址（{@code NetProbe}）没人看；
+   * 地址多于一个时，连备用的那个也不会去试。PLR110 真机上那几个手机的网络一个都解析不了，虚拟机就一直以为没有互联网。
+   *
+   * <p>停掉它就回到安卓原来的办法：看设置。检测照样是虚拟机自己真的去连，HTTPS 照样验证书，手机没网时照样是没网。
+   * 一起没了的还有：DHCP 不给 DNS 服务器时的两个默认的（我们的一定给）、DHCP 时报手机的名字、没插卡时按附近基站猜在哪个国家（没有基带）。
+   * 国内版（NetworkStackOverlayCHN.apk）和国际版（NetworkStackOverlay.apk）包名一样。跟减负没有关系，所以另外写一份名单。
+   */
+  static final String PORTAL_OVERLAY = "com.google.android.networkstack.overlay";
+
+  /** 停包名单。数小的优先，厂商写的 enable 小于等于它才盖得过；不写的话按分区算，my_company 是 8 */
+  private static String off(String[] apps) {
     StringBuilder b = new StringBuilder("<app>");
-    for (String a : APPS_OFF) b.append("<disable pkg=\"").append(a).append("\" priority=\"1\"/>");
+    for (String a : apps) b.append("<disable pkg=\"").append(a).append("\" priority=\"1\"/>");
     return b.append("</app>").toString();
   }
 

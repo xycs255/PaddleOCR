@@ -2463,10 +2463,23 @@ public final class VmEngine {
   /** 「允许 adb 连接」时手机本机的端口（转到虚拟机的 5555） */
   public static final int ADB_PORT = 15555;
 
-  /** mac 是 null：没有手机信息的老虚拟机，网络程序用它自己记着的旧地址 */
-  static List<String> netCommand(File exe, File sock, boolean adb, String mac) {
+  /**
+   * 网卡一次收发多少（附加内核参数 vm.net=0|1|2，不认识的当没写）：0 = v166 那样，一帧一帧；1 = 网络程序自己切大段、一次发一批（不写就是它，内核不用变）；
+   * 2 = 再让虚拟机的网卡一次收发一大段（vec0 的 vnet=1，补丁 0191；内核或网络程序不认识就自己退回一帧一帧）
+   */
+  static final String NET_ARG = "vm.net=";
+
+  static int netLevel(String extra) {
+    int v = 1;
+    for (String a : extra.split("\\s+")) if (a.matches("vm\\.net=[012]")) v = a.charAt(NET_ARG.length()) - '0';
+    return v;
+  }
+
+  /** mac 是 null：没有手机信息的老虚拟机，网络程序用它自己记着的旧地址；level 见 {@link #netLevel} */
+  static List<String> netCommand(File exe, File sock, boolean adb, String mac, int level) {
     List<String> l = new ArrayList<>(Arrays.asList(exe.getPath(), sock.getPath()));
     if (mac != null) l.addAll(Arrays.asList("-mac", mac));
+    if (level == 0) l.addAll(Arrays.asList("-gso", "0", "-vnet", "0", "-bulk", "0"));
     // 只听 127.0.0.1（网络程序也不认别的地址）：虚拟机里的 adbd 不要授权
     if (adb) l.addAll(Arrays.asList("-L", "127.0.0.1:" + ADB_PORT + "=192.168.127.2:5555"));
     return l;
@@ -2487,7 +2500,7 @@ public final class VmEngine {
     }
     sock.delete();
     try {
-      ProcessBuilder pb = new ProcessBuilder(netCommand(exe, sock, adb, mac));
+      ProcessBuilder pb = new ProcessBuilder(netCommand(exe, sock, adb, mac, netLevel(extraArgs())));
       pb.redirectErrorStream(true);
       Process p = pb.start();
       synchronized (netLock) {
@@ -2790,7 +2803,7 @@ public final class VmEngine {
       cmd.add("goldfish_pipe=" + gfxSock);
       cmd.add("androidboot.opengles.version=196608");
     }
-    if (netSock != null) cmd.add("vec0:transport=bess,dst=" + netSock.getPath() + ",mac=" + (id == null ? Identity.OLD_MAC : id.get(Identity.Field.MAC)));
+    if (netSock != null) cmd.add("vec0:transport=bess,dst=" + netSock.getPath() + ",mac=" + (id == null ? Identity.OLD_MAC : id.get(Identity.Field.MAC)) + (netLevel(bootExtra) == 2 ? ",vnet=1" : ""));
     cmd.addAll(VmSound.args(sndSock, Arrays.asList(bootExtra.split("\\s+"))));  // 声卡 vmsnd（补丁 0080）
     if (store.prefs().getBoolean("cohostTest", false)) cmd.addAll(Arrays.asList(COHOST_TEST_ARGS.split(" ")));
     // GPU 转发自检（G2，开发者选项里的一次性开关）：本次开机用同址模式、vinit 跑 /kgslpt-selftest、跑完关机；开关立刻写回关掉，

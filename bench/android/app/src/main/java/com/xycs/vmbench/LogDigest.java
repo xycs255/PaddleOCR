@@ -359,6 +359,29 @@ public final class LogDigest {
 
   // ---------------------------------------------------------------- 累积
 
+  /** 网络程序（android/net/dns_patch.go）说的域名情况。它只写后缀和次数，不写是哪个网站；次数从开机累计，留最后一行就够 */
+  static final class Names {
+    static final String PREFIX = "vmnet: ", BAD = "域名查不了：";
+    static final int MAX = 420;
+    private String last;
+    private boolean others;
+
+    void add(String raw) {
+      int at = raw.indexOf(BAD);
+      if (at >= 0) last = raw.substring(at + BAD.length()).trim();
+      else if (raw.contains("DNS：手机系统的解析器正常") || raw.contains("改问手机网络的 DNS 服务器，正常")) others = true;
+    }
+
+    List<String> lines() {
+      List<String> l = new ArrayList<>();
+      if (last == null) return l;
+      l.add("次数（只写后缀，不写是哪个网站）：" + cut(last, 200));
+      l.add(others ? "虚拟机的域名都交给手机去查。这些手机自己的网络没有查到，别的域名查得到：要连它们的应用会说没网，换一个网络（流量、别的 Wi-Fi）再试"
+          : "虚拟机的域名都交给手机去查，这次一个都没有查到：先看手机自己能不能上网");
+      return l;
+    }
+  }
+
   private static final class Event {
     String line;
     int count = 1;
@@ -564,6 +587,8 @@ public final class LogDigest {
     private final KernelStalls stalls = new KernelStalls();
     private final NetSteps.Say net = new NetSteps.Say();
 
+    private final Names names = new Names();
+
     void feed(String raw) {
       n++;
       chars += raw.length() + 1;
@@ -595,6 +620,8 @@ public final class LogDigest {
         return;
       }
       if (body == 0) net.add(raw);
+
+      if (raw.startsWith(Names.PREFIX, body)) names.add(raw);
 
       boolean profile = raw.startsWith(Slow.PROFILE, body);
       // 内核的看门狗线程定时打的，客户机卡死了也有：不打断时间空档，也不占事件 / 空档的「前后几行」
@@ -831,6 +858,7 @@ public final class LogDigest {
       section(out, STALL_NAME, stalls.lines(), KernelStalls.MAX);
       if (maker) section(out, PERF_NAME, Perf.lines(slow.profile.l, slow.booted, slow.last), Perf.MAX);
       if (small) cap += out.length() - before;  // 地方够时由「最后」那一节让，总长不变；不够时那里也没什么可让的了
+      section(out, "手机网络解析不了的域名", names.lines(), Names.MAX);
       section(out, "手机内存", mem.lines(small), mem.max());  // 每份摘要都有，算在总长里
       section(out, "手机的网络", net.lines(), NetSteps.MAX);
       section(out, "里程碑", milestoneLines(), 2300);
