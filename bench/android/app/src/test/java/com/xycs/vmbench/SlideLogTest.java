@@ -94,6 +94,26 @@ public class SlideLogTest {
     assertFalse(text(l), text(l).contains("不可信"));
   }
 
+  /** v167 PLR110：手机 120。前三次虚拟机真的是 90，后一次记着 90、其实是 120 */
+  @Test public void ninetyOnA120ScreenIsUnevenNotLost() {
+    SlideLog l = new SlideLog();
+    String s = "n=100 ms=462 hold=48 real=1 want=38 got=38 miss=12 drop=0 same=0 crowd=0 idle=0 pause=0:0 unk=0 cut=0 late=12 gap=8.3/16.6/16.6/16.6 first=56 come=11.0 see=11 hz=90/120/120/90 why=app:3,phone:4,beat:5";
+    l.add(s);
+    l.add(s.replace("n=100", "n=101").replace("want=38 got=38 miss=12", "want=24 got=24 miss=8").replace("come=11.0", "come=11.5").replace("unk=0", "unk=1"));
+    l.add(s.replace("n=100", "n=102").replace("want=38 got=38 miss=12", "want=66 got=66 miss=22"));
+    l.add(s.replace("n=100", "n=60").replace("want=38 got=38 miss=12", "want=73 got=88 miss=6").replace("come=11.0", "come=8.3").replace("unk=0", "unk=9"));
+    assertTrue(text(l), text(l).contains("\n3 次里虚拟机 90、手机 120：该有 128，少了 42，其中 42 次每一帧都上了屏，只是一步长一步短\n"));
+    // 真的少了的不算进去；手机也是 90、或者正好是一半，没有这一行
+    l = new SlideLog();
+    l.add(s.replace("got=38", "got=30"));
+    assertTrue(text(l), text(l).contains("少了 12，其中 4 次每一帧"));
+    for (String h : new String[] {"90/90/90/90", "60/120/120/60", "90/90/120/90"}) {
+      l = new SlideLog();
+      l.add(s.replace("hz=90/120/120/90", "hz=" + h).replace("come=11.0", h.startsWith("60") ? "come=16.7" : "come=11.0"));
+      assertFalse(text(l), text(l).contains("每一帧都上了屏"));
+    }
+  }
+
   /** 日志断在半行、不是这个格式的：不要，也不出错 */
   @Test public void brokenLines() {
     for (int i = 0; i < LINE.indexOf(" why="); i++) assertNull(LINE.substring(0, i), SlideLog.parse(LINE.substring(0, i)));

@@ -60,6 +60,11 @@ final class SlideLog {
       return Math.max(miss, want - got - unknown);
     }
 
+    /** 交帧确实是记下的那一档（到达的间隔对得上），手机屏幕一直是更快、除不尽的一档：一帧都不丢也会一步长一步短 */
+    boolean steps() {
+      return guest > 0 && phone0 > guest && phone0 == phone1 && phone0 % guest != 0 && Math.abs(come * guest / 1000 - 1) < 0.05;
+    }
+
     /** 虚拟机其实按手机屏幕那么快时该有几帧。want 是头尾都算的：中间隔了 want - 1 段，一段变成几段 */
     int wantAtPhone() {
       int phone = phone0 > 0 ? phone0 : phone1;
@@ -141,6 +146,8 @@ final class SlideLog {
   private int slides, real, want, got, miss, drop, late, crowd, noisy, faster;
   /** 都按手机屏幕的刷新率算：该有几帧、少了几次、说不清上没上屏的 */
   private int wantPhone, missPhone, unknown;
+  /** 虚拟机真的按比手机慢、又除不尽的一档交帧（90 帧放在 120 的屏上）：几次、该有几帧、少了几次，其中每一帧都上了屏、只是步子不匀的 */
+  private int uneven, unevenWant, unevenMiss, unevenOnly, unevenGuest, unevenPhone;
   private long ms;
   private double max;
   private final int[] why = new int[WHY.length];
@@ -165,6 +172,14 @@ final class SlideLog {
     late += s.late;
     crowd += s.crowd;
     if (s.guest > 0 && s.come > 0 && s.come < 750.0 / s.guest) faster++;
+    if (s.steps()) {
+      uneven++;
+      unevenWant += s.want;
+      unevenMiss += s.lost();
+      unevenOnly += s.lost() - Math.max(0, s.want - s.got - s.unknown);
+      unevenGuest = s.guest;
+      unevenPhone = s.phone0;
+    }
     ms += s.ms;
     max = Math.max(max, s.max);
     if (s.pause > 0) noisy++;
@@ -282,6 +297,7 @@ final class SlideLog {
     if (real < slides) o.add((real == 0 ? "" : (slides - real) + " 次") + "真正上屏的时刻手机没说，按交给手机的时刻算（之后手机丢没丢看不出来）");
     if (faster > 0) o.add(faster + " 次里虚拟机交帧比它说的刷新率快得多：两边的刷新率没对上，画面会一步长一步短");
     if (faster > 0 && wantPhone > want) o.add("刷新率记的不可信：按记下的算，每 100 次刷新少 " + one(lost()) + " 次；都按手机屏幕的算，少 " + atPhone() + " 次。哪几次是哪种，这里分不出来");
+    if (uneven > 0) o.add(uneven + " 次里虚拟机 " + unevenGuest + "、手机 " + unevenPhone + "：该有 " + unevenWant + "，少了 " + unevenMiss + "，其中 " + unevenOnly + " 次每一帧都上了屏，只是一步长一步短");
     if (noisy > 0) o.add(noisy + " 次松手后停了 0.25 秒以上又动：可能是滑完了，没算进去");
     List<String> tail = new ArrayList<>();
     Slide w = worst;

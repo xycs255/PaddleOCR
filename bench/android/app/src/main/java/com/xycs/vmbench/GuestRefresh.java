@@ -56,6 +56,14 @@ final class GuestRefresh {
    */
   static final String ADOPT_PREF = "fpsAdopt", ADOPT_TITLE = "厂商系统：跟上实际的刷新率";
 
+  /**
+   * 默认开，只管厂商系统，要 {@link #ADOPT_PREF} 开着、{@link #PIN_PREF} 关着才起作用（锁定比它管得多），下次开机生效。
+   * ColorOS 按前台是哪个应用换刷新率：它的「屏幕刷新率」是自动时，桌面和设置 120，很多别的应用 90（docs/refresh-rate.md §2.7）。
+   * 手机屏不跟着变，90 帧放在 120 的屏上就一步长一步短。开着：换档时把厂商那个设置从自动改成同一档，别的都不动；手机短时间降到 90 又回来的也不跟。
+   * 虚拟机里自己选过刷新率、开着省电的不碰，改了以后系统还要换也不抢。关掉就放回去
+   */
+  static final String HOLD_PREF = "romFpsHold", HOLD_TITLE = "厂商系统：不按应用降刷新率";
+
   private static final long TIMEOUT_MS = 30_000;
   static final String CLEAR = "service call SurfaceFlinger 1035 i32 -1 >/dev/null 2>&1\n";
   /** 屏幕真正的刷新率：合成服务向 hwc3 问来的周期（--latency 的第一行，纳秒）。mksh 的整数只有 32 位，10^9 加半个周期还放得下 */
@@ -85,6 +93,8 @@ final class GuestRefresh {
   private static final String RATE = "oplus_customize_screen_refresh_rate", SAVE = "settings_shutdown_adfr_oti";
   /** 我们动它之前这两个设置是什么（「0,null」），记在虚拟机里 */
   private static final String WAS = "vmbench_fps_was";
+  /** {@link #HOLD_PREF}：「原来的,我们写的」；user = 我们写了以后又在虚拟机里改过，不再碰 */
+  private static final String HELD = "vmbench_fps_hold";
   /** 换完以后过多久看一眼系统有没有自己又换掉。越看越稀：每看一次要在虚拟机里起几个进程 */
   static final long[] LOOK_MS = {5000, 30_000, 120_000, 300_000};
   /** 连着改回几次还是被换掉，就不抢了 */
@@ -129,7 +139,12 @@ final class GuestRefresh {
   /** 自检时临时换的；0 = 没有 */
   private int trial;
   /** 是厂商系统；要不要锁定 */
-  private boolean maker, pin, adopt;
+  private boolean maker, pin, adopt, hold;
+  /** {@link #HOLD_PREF} 最近一次怎么样：ours 定住了、theirs 虚拟机里自己选过、low 开着省电；空的 = 没做 */
+  private String held = "";
+  /** 画面在前台时看见虚拟机和手机不是同一档几次，最近一次的情况 */
+  private int apart;
+  private String apartSaid;
   /** 画面不在前台时已经看过实际的了；读不出来时的原文记过了 */
   private boolean peeked, rawSaid;
   /** 这次开机写过刷新率的设置，哪怕没换成 */
@@ -157,9 +172,10 @@ final class GuestRefresh {
 
   /** 新的一次开机（虚拟机还没起来）。table 是这次给渲染器的，hz 是开机时的刷新率 */
   synchronized void boot(String vm, int setting, int[] table, int how, int hz) {
-    maker = pin = adopt = peeked = rawSaid = wrote = follow = false;
-    seen = paint = drifts = fixes = looks = 0;
-    driftSaid = null;
+    maker = pin = adopt = hold = peeked = rawSaid = wrote = follow = false;
+    seen = paint = drifts = fixes = looks = apart = 0;
+    driftSaid = apartSaid = null;
+    held = "";
     this.vm = vm;
     this.table = table;
     this.how = how;
@@ -176,9 +192,16 @@ final class GuestRefresh {
 
   /** 这次开的是一加、OPPO、realme 的系统；pin = {@link #PIN_PREF}，adopt = {@link #ADOPT_PREF}。在 {@link #boot} 之后说，不说就不是 */
   synchronized void maker(boolean pin, boolean adopt) {
+    maker(pin, adopt, false);
+  }
+
+  /** hold = {@link #HOLD_PREF} */
+  synchronized void maker(boolean pin, boolean adopt, boolean hold) {
     maker = true;
     this.pin = pin;
     this.adopt = adopt;
+    this.hold = hold && adopt && !pin;
+    rate.patient(this.hold);
   }
 
   /** vinit 说 hwc3 的补丁打上了没有；没打上这次就只有开机时的那一种（返回 true）。这次开机没要它打就不听 */
@@ -279,6 +302,11 @@ final class GuestRefresh {
     v.seen = running ? seen : 0;
     v.paint = running ? paint : 0;
     v.drifts = drifts;
+    v.hold = hold;
+    v.held = held;
+    v.apart = apart;
+    v.apartSaid = apartSaid;
+    v.dips = rate.dips();
     return v;
   }
 
@@ -439,6 +467,7 @@ final class GuestRefresh {
     boolean fix = false, say = false, moved = false;
     String msg = null;
     synchronized (this) {
+      int phone = RefreshRate.round(rate.granted());
       looks = Math.min(looks + 1, LOOK_MS.length - 1);
       nextLook = host.now() + LOOK_MS[looks];
       was = rate.guest();
@@ -464,13 +493,14 @@ final class GuestRefresh {
             problem = "系统总是自己换（屏幕 " + is + " Hz、按 " + fr + " 帧画）";
             msg += "，改回过 " + fixes + " 次还是这样，跟着它走";
           } else {
-            msg += pin ? "" : "。「" + PIN_TITLE + "」关着，不改它";
+            msg += pin ? "" : "。" + (hold ? heldText(rate.target()) : "「" + PIN_TITLE + "」关着，不改它");
             if (follows()) {
               follow = true;
               followFrom = rate.target();
               problem = "系统自己换到了 " + is + " Hz";  // 有这个就不再写，回到画面时才重新试
               msg += "，渲染器跟着它";
             }
+            if (hold && !screen) msg += "；手机 " + phone + " Hz，不跟着变";
           }
           if (fix || follow) {
             moved = is != was;
@@ -478,6 +508,10 @@ final class GuestRefresh {
           }
           say = !msg.equals(driftSaid);
           if (say) drifts++;  // 一直没变的只算一次
+          if (say && phone >= RefreshRate.BASE && Math.abs(phone - is) > 1) {
+            apart++;
+            apartSaid = "虚拟机 " + is + "、手机 " + phone + "，" + (fix ? "把虚拟机改回来" : locks() ? "手机跟着虚拟机" : (hold ? heldText(rate.target()) + "，" : "") + (follow ? "渲染器跟着虚拟机，手机不变" : "没有动"));
+          }
           driftSaid = msg;
         } else {
           driftSaid = null;
@@ -496,6 +530,16 @@ final class GuestRefresh {
     else kick();
   }
 
+  /** {@link #HOLD_PREF} 开着，系统还是自己换了：为什么不改 */
+  private String heldText(int to) {
+    switch (held) {
+      case "ours": return "厂商的设置已经定在 " + to + " 了还是这样，不抢";
+      case "theirs": return "虚拟机里自己选过刷新率，不改它";
+      case "low": return "虚拟机开着省电，不改它";
+      default: return "厂商的设置没有定住，不改它";
+    }
+  }
+
   private synchronized int target() {
     return rate.target();
   }
@@ -507,9 +551,10 @@ final class GuestRefresh {
   /** force = 设置没变也要让系统重新算一遍 */
   private void change(Object ses, int to, boolean force) {
     int was;
-    boolean again = false;
+    boolean again = false, down;
     synchronized (this) {
       was = rate.guest();
+      down = hold && rate.setting() == 0 && to < was;
     }
     if (to > was) host.vsync(to);
     Got g = null;
@@ -542,6 +587,7 @@ final class GuestRefresh {
         lost = 0;
         dirty = false;
         lookSoon();
+        if (hold) driftSaid = null;  // 写过一次又变回去，要再记一行，不然日志里看不出来
         say = now != was || adopt && g.from > 0 && g.from != to;
         said = null;
       } else {
@@ -554,7 +600,7 @@ final class GuestRefresh {
       }
     }
     host.vsync(now);
-    if (say) host.note(why == null ? "屏幕刷新率：虚拟机换到 " + to + " Hz" + (adopt && g.from > 0 && g.from != was && g.from != to ? "（系统本来在 " + g.from + " Hz）" : "") + ("1035".equals(g.how) ? "（设置不管用，直接让合成服务换的）" : "")
+    if (say) host.note(why == null ? "屏幕刷新率：虚拟机换到 " + to + " Hz" + (adopt && g.from > 0 && g.from != was && g.from != to ? "（系统本来在 " + g.from + " Hz）" : "") + ("1035".equals(g.how) ? "（设置不管用，直接让合成服务换的）" : "") + (down ? "（手机降到 " + to + " Hz 了）" : "")
         : "屏幕刷新率：没换成 " + to + " Hz，还是 " + now + " Hz：" + why);
     host.changed();
     kick();  // 换的时候手机可能又变了
@@ -586,7 +632,7 @@ final class GuestRefresh {
   /** 脚本说的结果 */
   private static final class Got {
     int hz, later, from;
-    String how = "", modes = "", render = "";
+    String how = "", modes = "", render = "", hold = "";
 
     String why(int to) {
       if (modes.isEmpty()) return "查不到虚拟机有哪些显示模式";
@@ -595,14 +641,15 @@ final class GuestRefresh {
   }
 
   private Got run(int to, boolean stay, boolean force) throws IOException {
-    boolean clear, locked, adopt;
+    boolean clear, locked, adopt, hold;
     String script;
     synchronized (this) {
       clear = backdoor;
       locked = locks();
       adopt = this.adopt;
+      hold = this.hold;
       wrote = true;
-      script = locked ? pinned(to, force, adopt) : adopt ? UNPIN + bigger(to, true) : maker ? UNPIN + script(to) : script(to);
+      script = locked ? UNHOLD + pinned(to, force, adopt) : hold ? UNPIN + held(to) : adopt ? UNPIN + UNHOLD + bigger(to, true) : maker ? UNPIN + UNHOLD + script(to) : script(to);
     }
     GuestShell.Res r = guest.run((clear ? CLEAR : "") + script + (stay ? "sleep 3\necho later=$(hz)\n" : "") + "exit 0", TIMEOUT_MS);
     Got g = new Got();
@@ -617,10 +664,12 @@ final class GuestRefresh {
         case "how": g.how = v; break;
         case "modes": g.modes = v; break;
         case "render": g.render = v; break;
+        case "hold": g.hold = v; break;
         default:
       }
     }
     synchronized (this) {
+      if (hold && !g.hold.isEmpty()) held = g.hold;
       if (clear) backdoor = false;
       if (!"settings".equals(g.how)) backdoor = true;  // 试过 1035，哪怕没换成
     }
@@ -678,24 +727,64 @@ final class GuestRefresh {
    * force：两个设置和上次一样时系统不会重新算（DisplayModeDirector 只在结果变了时才告诉合成服务），所以先让范围变一下。
    */
   static String pinned(int w, boolean force, boolean adopt) {
-    int id = w == 60 ? 2 : w == 90 ? 1 : w == 120 ? 3 : w == 144 ? 4 : w == 165 ? 7 : 0;
+    int id = makerId(w);
     String s = bigger(w, adopt);
     int at = s.indexOf("h=$(hz)\n");
-    return s.substring(0, at)
-        + "sget() { settings get --user 0 $1 $2 2>/dev/null; }\nsput() { settings put --user 0 secure $1 $2 >/dev/null 2>&1; }\n"
+    return s.substring(0, at) + SGET
         + "a=$(sget secure " + RATE + "); b=$(sget secure " + SAVE + ")\n"
         + "case \"$(sget global " + WAS + ")\" in *,*) ;; *) settings put --user 0 global " + WAS + " \"$a,$b\" >/dev/null 2>&1;; esac\n"
         + "case \"$b\" in ''|*[!0-9]*) b=0;; esac\n"
         + "[ $((b & 1)) = 1 ] || sput " + SAVE + " $((b | 1))\n"
         + "[ \"$a\" = " + id + " ] || { sput " + RATE + " " + id + "; sleep 1; }\n"
         + (force ? "put min 0; put peak " + (w == RefreshRate.BASE ? 2 * w : RefreshRate.BASE) + "; sleep 0.5\n" : "")
-        + s.substring(at)
-        + "if [ $how = settings ]; then p=$(sget system peak_refresh_rate); [ \"${p%%.*}\" = $w ] || put peak $w; fi\n";
+        + s.substring(at) + PEAK_AGAIN;
   }
+
+  /** 厂商「屏幕刷新率」设置里对应的编号；0 = 没有这一档 */
+  private static int makerId(int w) {
+    return w == 60 ? 2 : w == 90 ? 1 : w == 120 ? 3 : w == 144 ? 4 : w == 165 ? 7 : 0;
+  }
+
+  private static final String SGET = "sget() { settings get --user 0 $1 $2 2>/dev/null; }\nsput() { settings put --user 0 secure $1 $2 >/dev/null 2>&1; }\n",
+      PEAK_AGAIN = "if [ $how = settings ]; then p=$(sget system peak_refresh_rate); [ \"${p%%.*}\" = $w ] || put peak $w; fi\n",
+      BACK = "back() { case \"$2\" in ''|*[!0-9]*) settings delete --user 0 secure $1;; *) settings put --user 0 secure $1 $2;; esac >/dev/null 2>&1; }\n";
+
+  /**
+   * {@link #HOLD_PREF}：{@link #script} 前面把厂商的「屏幕刷新率」从自动改成 w 那一档，它就不再按应用挑。只动这一个，OTI 省帧、高温、相机这些照旧。
+   * 原来就不是自动的（虚拟机里选过）、我们写了以后又被改过的不碰；开着省电时把我们写的放回去，那时系统自己改的不算用户改的。先记后写：中间断了，下次看见还是没设过的就重来。
+   */
+  static String held(int w) {
+    int id = makerId(w);
+    String s = bigger(w, true);
+    int at = s.indexOf("h=$(hz)\n");
+    return s.substring(0, at) + SGET
+        + "a=$(sget secure " + RATE + "); o=$(sget global " + HELD + "); was= low=0\n"
+        + "[ \"$(sget global low_power)\" = 1 ] && low=1\n"
+        + "keep() { settings put --user 0 global " + HELD + " \"$1\" >/dev/null 2>&1; }\n"
+        + "case \"$o\" in\n"
+        + "  user) hold=theirs;;\n"
+        + "  *,*) if [ \"$a\" = \"${o#*,}\" ]; then hold=ours was=${o%%,*}; elif [ $low = 1 ]; then hold=low\n"
+        + "    else case \"$a\" in ''|null) hold=ours was=null;; *) hold=theirs; keep user;; esac; fi;;\n"
+        + "  *) case \"$a\" in ''|null|0) hold=ours was=$a;; *) hold=theirs;; esac; o=;;\n"
+        + "esac\n"
+        + "if [ $hold = ours ]; then\n"
+        + "  [ $low = 1 ] && hold=low\n"
+        + (id == 0 ? "  [ $hold = ours ] && hold=none\n" : "")
+        + "  if [ $hold != ours ]; then case \"$o\" in *,*) back " + RATE + " \"$was\"; settings delete --user 0 global " + HELD + " >/dev/null 2>&1; sleep 1;; esac\n"
+        + "  elif [ \"$a\" != " + id + " ]; then keep \"$was," + id + "\"; sput " + RATE + " " + id + "; sleep 1; fi\n"
+        + "fi\n"
+        + "echo hold=$hold\n"
+        + s.substring(at) + PEAK_AGAIN;
+  }
+
+  /** {@link #HOLD_PREF} 不起作用了：我们写的还在就放回原来的，没写过什么也不做 */
+  static final String UNHOLD = BACK + "o=$(settings get --user 0 global " + HELD + " 2>/dev/null)\n"
+      + "case \"$o\" in user|*,*) [ \"$(settings get --user 0 secure " + RATE + " 2>/dev/null)\" != \"${o#*,}\" ] || { back " + RATE + " \"${o%%,*}\"; sleep 1; }\n"
+      + "  settings delete --user 0 global " + HELD + " >/dev/null 2>&1;; esac\n";
 
   /** 锁定关着：以前锁过就把厂商的两个设置放回原来的，没锁过什么也不做 */
   static final String UNPIN = "o=$(settings get --user 0 global " + WAS + " 2>/dev/null)\n"
-      + "back() { case \"$2\" in ''|*[!0-9]*) settings delete --user 0 secure $1;; *) settings put --user 0 secure $1 $2;; esac >/dev/null 2>&1; }\n"
+      + BACK
       + "case \"$o\" in *,*) back " + RATE + " \"${o%%,*}\"; back " + SAVE + " \"${o#*,}\"; settings delete --user 0 global " + WAS + " >/dev/null 2>&1; sleep 1;; esac\n";
 
   /** 看一眼：第一行「屏幕 画」，第二行几个设置（写日志用） */

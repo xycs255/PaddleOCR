@@ -206,6 +206,9 @@ internal val DEV: List<DevSection> = listOf(
     toggle(GuestRefresh.ADOPT_PREF, GuestRefresh.ADOPT_TITLE, true, "一加 oppo realme 120hz 高刷 帧率 fpsadopt", trial = true) {
       ONLY_MAKER + "多用几种办法看系统实际的刷新率。开机时画面不在前台就不改它，画面跟着它；没换成会记下来，过一会儿再试。关掉就和以前一样。下次开机生效"
     },
+    toggle(GuestRefresh.HOLD_PREF, GuestRefresh.HOLD_TITLE, true, "一加 oppo realme 120hz 90hz 高刷 帧率 卡顿 应用 romfpshold", trial = true) {
+      ONLY_MAKER + "它会按打开的是哪个应用换到 90，手机的屏还是 120，滑动就一步长一步短。开着时和手机用同一档，更流畅，也多费一点电；虚拟机里自己选过刷新率、开着省电时不动。关掉就放回去。下次开机生效"
+    },
   )),
   DevSection(DevPart.Graphics, "smooth", "测流畅度", listOf(
     toggle("smoothBtn", "画面里显示测流畅度", false, "帧率 fps 卡顿") { "画面的「工具」里多一个「测流畅度」" },

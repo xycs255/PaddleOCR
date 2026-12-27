@@ -379,6 +379,7 @@ public class GuestRefreshTest {
         + "if [ $5 = oplus_customize_screen_refresh_rate ] && [ \"$old\" != \"$6\" ]; then echo 120.0 >peak; [ $(cat min) -gt 60 ] && echo 0 >min; fi\n"
         + "n=\"$(cat min) $(cat peak)\"; n=${n%.0}; [ \"$n\" = \"$(cat dmd)\" ] || { echo \"$n\" >dmd; echo \"$n\" >sf; }\nexit 0");
     k.fake("dumpsys", "cd " + b + "\necho \"$*\" >>asked\nread mn pk <sf; hz=60\n[ -f always ] && read mn pk <always\n"
+        + "[ -f app90 ] && case \"$(cat oplus_customize_screen_refresh_rate 2>/dev/null)\" in ''|0) mn=90 pk=90;; esac\n"
         + "while read id r; do [ $r -ge $mn ] && [ $r -le $pk ] && hz=$r; done <modes\n"
         + "r=$hz; [ -f idle ] && [ \"$(cat settings_shutdown_adfr_oti 2>/dev/null)\" != 1 ] && r=60\n[ -f half ] && r=60\n"
         + "case \"$1 $2\" in 'SurfaceFlinger --latency') echo $((1000000000 / r));;\n"
@@ -873,5 +874,168 @@ public class GuestRefreshTest {
     Thread.sleep(100);
     assertEquals(1, runs);
     assertFalse(RefreshRate.digest(g.view(true)).contains("厂商"));
+  }
+
+  // ---- 厂商系统：不按应用降刷新率（GuestRefresh.HOLD_PREF）。假的一加里有 app90 = 前台是它只肯给 90 的应用，那个设置不是自动时不管 ----
+
+  private void bootHold(int setting, boolean pin, boolean hold) throws Exception {
+    g.boot("a", setting, RefreshRate.table(P120), RefreshRate.LIVE, 60);
+    g.maker(pin, true, hold);
+    g.patched(true);
+    g.phone(P120, 120, true);
+    int n = runs;
+    g.booted();
+    until(() -> runs > n && g.view(true).problem == null && idle());
+    notes.clear();
+  }
+
+  private static final String MAKER_RATE = "oplus_customize_screen_refresh_rate", HELD = "vmbench_fps_hold";
+
+  /** v167 的真机日志里的样子：手机一直 120，虚拟机到了某些应用里就是 90 */
+  @Test public void anAppAt90IsHeldAt120() throws Exception {
+    maker();
+    k.put("app90", "");
+    bootHold(0, false, true);
+    assertEquals("3", read(MAKER_RATE));
+    assertEquals("null,3", read(HELD));
+    assertEquals("120/120", set());
+    assertNull("省帧的不碰", read("settings_shutdown_adfr_oti"));
+    look(6000);
+    look(40_000);
+    assertEquals(notes + "", 0, notes.size());
+    assertEquals(120, g.hz());
+    assertEquals(120, g.hint());
+    String d = RefreshRate.digest(g.view(true));
+    assertTrue(d, d.endsWith("\n虚拟机和手机：没看到对不上；不按应用降刷新率：厂商的设置定在同一档了\n"));
+    // 手机省电、发热降到 60：照旧跟着降，恢复了一起升
+    for (int[] t : new int[][] {{60, 2}, {120, 3}}) {
+      skew += 6000;
+      g.phone(P120, t[0], true);
+      skew += 2000;
+      g.phone(P120, t[0], true);
+      until(() -> g.hz() == t[0] && idle());
+      assertEquals("" + t[1], read(MAKER_RATE));
+      assertEquals("null," + t[1], read(HELD));
+      assertEquals(t[0] + "/" + t[0], set());
+    }
+  }
+
+  @Test public void withoutTheHoldTheMismatchIsTold() throws Exception {
+    maker();
+    bootHold(0, false, false);
+    k.put("app90", "");
+    look(6000);
+    assertEquals(90, g.hz());
+    assertEquals("手机还是按选的", 120, g.hint());
+    assertNull(read(MAKER_RATE));
+    assertTrue(notes + "", notes.get(0).endsWith("「厂商系统锁定刷新率」关着，不改它，渲染器跟着它"));
+    String d = RefreshRate.digest(g.view(true));
+    assertTrue(d, d.endsWith("\n虚拟机和手机：看到 1 次对不上，最近一次虚拟机 90、手机 120，渲染器跟着虚拟机，手机不变；不按应用降刷新率：关\n"));
+  }
+
+  /** 虚拟机里自己选过的：一开始就不碰；我们写了以后又改的，也不再碰，关机重开还是不碰 */
+  @Test public void aChoiceMadeInTheGuestIsLeftAlone() throws Exception {
+    maker();
+    k.put(MAKER_RATE, "1");
+    bootHold(0, false, true);
+    assertEquals("1", read(MAKER_RATE));
+    assertNull(read(HELD));
+    assertEquals("theirs", g.view(true).held);
+    new File(k.base, MAKER_RATE).delete();
+    bootHold(0, false, true);
+    assertEquals("3", read(MAKER_RATE));
+    k.put(MAKER_RATE, "0");
+    for (int i = 0; i < 2; i++) {
+      bootHold(0, false, true);
+      assertEquals("0", read(MAKER_RATE));
+      assertEquals("user", read(HELD));
+    }
+    k.put("app90", "");
+    look(6000);
+    assertEquals(90, g.hz());
+    String m = notes.get(notes.size() - 1);
+    assertTrue(m, m.endsWith("。虚拟机里自己选过刷新率，不改它，渲染器跟着它；手机 120 Hz，不跟着变"));
+  }
+
+  @Test public void lowPowerPutsTheMakersSettingBack() throws Exception {
+    maker();
+    k.put(MAKER_RATE, "0");
+    bootHold(0, false, true);
+    assertEquals("0,3", read(HELD));
+    k.put("low_power", "1");
+    bootHold(0, false, true);
+    assertEquals("0", read(MAKER_RATE));
+    assertNull(read(HELD));
+    assertEquals("low", g.view(true).held);
+    k.put("low_power", "0");
+    bootHold(0, false, true);
+    assertEquals("3", read(MAKER_RATE));
+    // 省电时系统自己写成 60 的：不当成用户改的，也不碰
+    k.put("low_power", "1");
+    k.put(MAKER_RATE, "2");
+    bootHold(0, false, true);
+    assertEquals("2", read(MAKER_RATE));
+    assertEquals("0,3", read(HELD));
+    assertEquals("low", g.view(true).held);
+    k.put("low_power", "0");
+    k.put(MAKER_RATE, "3");
+    bootHold(0, false, true);
+    assertEquals("ours", g.view(true).held);
+  }
+
+  /** 关掉就放回去；锁定开着时先放回去，它记下的才是真正原来的 */
+  @Test public void turningTheHoldOffPutsItBack() throws Exception {
+    maker();
+    bootHold(0, false, true);
+    bootHold(0, false, false);
+    assertNull(read(MAKER_RATE));
+    assertNull(read(HELD));
+    assertEquals("120/120", set());
+    bootHold(0, false, true);
+    bootHold(0, true, true);
+    assertEquals("3", read(MAKER_RATE));
+    assertEquals("null,null", read("vmbench_fps_was"));
+    assertNull(read(HELD));
+  }
+
+  /** 定住了系统还是要换（厂商的名单、高温）：只说，不抢 */
+  @Test public void aHeldSystemThatStillSwitchesIsNotFought() throws Exception {
+    maker();
+    bootHold(0, false, true);
+    k.put("always", "90 90");
+    String calls = k.calls();
+    look(6000);
+    look(40_000);
+    assertEquals(calls, k.calls());
+    assertEquals(90, g.hz());
+    assertEquals(notes + "", 1, notes.size());
+    assertTrue(notes + "", notes.get(0).endsWith("（系统里的设置 3/null/120/120）。厂商的设置已经定在 120 了还是这样，不抢，渲染器跟着它；手机 120 Hz，不跟着变"));
+    // 只回一次桌面：它自己回到 120 就对上了
+    new File(k.base, "always").delete();
+    look(130_000);
+    assertEquals(120, g.hz());
+    assertNull(g.view(true).problem);
+  }
+
+  /** v167 日志第 256 秒：手机自己降到 90 几秒又回来，虚拟机不跟；一直是 90 才跟 */
+  @Test public void aShortDipOfThePhoneIsNotFollowed() throws Exception {
+    maker();
+    bootHold(0, false, true);
+    skew += 20_000;
+    g.phone(P120, 90, true);
+    skew += 4000;
+    g.phone(P120, 90, true);
+    until(this::idle);
+    assertEquals(120, g.hz());
+    g.phone(P120, 120, true);
+    until(this::idle);
+    assertEquals(1, g.view(true).dips);
+    assertTrue(RefreshRate.digest(g.view(true)).contains("；手机短时间降了又回来 1 次，没跟；"));
+    g.phone(P120, 90, true);
+    skew += 10_500;
+    g.phone(P120, 90, true);
+    until(() -> g.hz() == 90 && idle());
+    assertEquals("1", read(MAKER_RATE));
+    assertEquals("屏幕刷新率：虚拟机换到 90 Hz（手机降到 90 Hz 了）", notes.get(notes.size() - 1));
   }
 }
