@@ -32,6 +32,7 @@
 | `kernel/ksu/` | KernelSU 的 UML 移植：`setup.sh` 编进内核（`ksu.config`，默认）；`KSU=lkm build.sh …` 编成各家的 `kernelsu.ko`（`family.sh`、`lkm.config`）；`KSU=0` 不要 |
 | `vinit/sdcard.c` | 安卓 10 的 `/system/bin/sdcard` 的替身：用标准 FUSE 做 /sdcard（只在安卓 10 上用） |
 | `vinit/bpfmaps.c` | 安卓 15 起接在 bpfloader 后面跑，把缺了会让系统程序 abort 的 BPF 表补成空的 |
+| `vinit/swcodecui.c` | 安卓 17 放视频：媒体模块挂好以后，改掉它的 libui 不认 gralloc 3 的那个判断 |
 | `vinit/mkstock.sh`、`tools/mkinitboot.py` | 原厂 init_boot 镜像（boot 镜像头 v4，ramdisk 里只有 `/init → vinit`） |
 | `build-app.sh` | 把手机版内核（`libumlandroid.so`，LKM 版）、渲染器（`libvmgfx.so`）、网络（`libvmnet.so`）、`vinit.cpio`、原厂 `init_boot.img` 和各家 `kernelsu.ko` 放进测试 App（`bench/android`） |
 
@@ -1018,6 +1019,24 @@ v123 备用机日志（2026-12-16，安全模式，8 核）：`zygote64` 的「J
 **请你这样测**：`vm.net=0`、不写、`vm.net=2` 各开一次，每次跑「和真机对比」（快速），看下载、上传、往返。`vm.net=2` 那次日志里要有「网卡：和虚拟机说好一次收发一大段（vnet=1）」，没有就不算数；再上十分钟网、下载一个大文件。
 一加的系统开着上网，看状态栏还有没有感叹号，诊断摘要和完整日志一起发来。
 
+### v167：安卓 17 放不了视频（只在电脑上测过，待真机验证）
+
+安卓 17 自带一份解码视频的模块（`com.android.media.swcodec`），里面也有一份 `libui`，和 v139 改过的系统那份一样：看到系统版本大于 35 就不认 gralloc 3，中止并报「gralloc-mapper is missing」。我们的底座只有 gralloc 3，所以一放视频，解码服务一申请画面缓冲就崩。安卓 14 的没有这个判断。**这是读镜像、反汇编得出的，还没有手机日志对上。**
+
+- **改法**：开机时，等系统把模块挂好、解码服务和应用都还没起来，由 init 跑一个小程序（`vinit/swcodecui.c`）：拷一份、把那几处判断改掉、盖在原来的上面。镜像和模块文件不动。看的是正在用的那一份，所以压缩的模块、被应用商店更新过的模块也管得到。关机时先摘掉，不然模块卸不掉。
+- **看过的版本**：17 的首个正式版改 3 处，QPR1、QPR2 各改 2 处，带不带谷歌套件都一样。15、16（首个正式版、QPR2）和一加 16.0.10 移植包里的都没有这个判断，不用改。
+- **15 和更老的系统**什么也不加。16 会去看一眼，因为它以后可能装上 17 时代的模块更新。
+- **日志**：`vinit: swcodec libui patch ok (改了几处)`，或者 `skipped (原因)`；认不出就一处也不改。诊断摘要会留住这一行。附加内核参数 `vm.swcodec.ui=0` 不改，和 v166 一样。
+- **自检和诊断摘要**：放视频要用的服务（解码、读文件、播放）崩过会单独说一句；是上面这个原因时直接说明。
+- **顺着软件解码这条路又看了一遍**（17 的三个版本，都是读代码）：沙箱放行的系统调用、内存分配用的 `/dev/dma_heap/system`、解码服务的登记方式、gralloc 3 上取 YUV 画面的办法，没找到别的会断的地方。真放一次视频才算数。
+- **又拿真文件核对了三处**（17 QPR2）：
+  - 加载路径：用官方 x86_64 镜像里它自己的 `linkerconfig` 配我们的 vendor 跑出来的配置，解码服务能从 `/vendor/lib64/hw` 加载 gralloc 3 的 mapper，也连得到安卓 14 的 VNDK。
+  - 走哪条接口：框架清单里解码服务的 HIDL 接口只给 `target-level` 不高于 8 的 vendor，我们的是 7，所以会登记；默认也选 HIDL。**以后把 vendor 换成 9 以上的，这条要重看。**
+  - 声音：mp4 里的 AAC，还有 MP3、FLAC，17 优先在应用自己的进程里解码，不走解码服务。所以有画面没声音、或者应用一放就闪退时，要看应用自己的崩溃，不是 `media.swcodec`。
+- **请这样测**：开安卓 17，日志里应有 `swcodec libui patch ok`；放一个本地视频，再放一个网页里的视频。还不行就复制诊断摘要，看「原生崩溃」那一节。
+- 离线测试（要 root，不开虚拟机）：`bash android/vinit/swcodecui-test.sh <17 模块里的 libui.so> [没有这个判断的…]`；`libui-test.sh` 现在能一次测几份 17 的，后面接 `--` 和没有判断的。两个都带改坏的反例。
+- `sel-test.sh` 拿 17 的系统跑时，有两处不过，v166 也一样：电脑上的 `secilc` 太老，不认 17 策略里的 `nlmsg`；测试还在找 17 已经没有的一行 `sys.use_memfd`。所以 17 的严格模式整套规则没编过，只查了这个小程序的标签和域。
+
 ### v166：厂商系统缺的，先补能补的，别的说清楚（只在电脑上测过，待真机验证）
 
 对着 v156–v161 六次一加 13（16.0.7）的真机日志，把厂商系统找了、我们没有的东西数了一遍。能安全处理的处理掉，处理不了的写进「ROM 检查」和摘要。原版安卓不受影响。
@@ -1635,7 +1654,7 @@ v138 之后把 15、16、17 的镜像从 init 到桌面又读了一遍，16、17
 
 - **16（补丁 0121）**：16 的 `libcutils` 用 memfd 做共享内存之前，会先问 `ioctl(ASHMEM_GET_SIZE)`，答不出就去开 `/dev/ashmem`，主线内核没有这个设备；`SystemServer.run()` 一开头就要建共享内存，于是 system_server 每次都起不来。现在内核让 memfd 回答 ashmem 的那几个请求（大小、名字、权限、pin），别的文件照旧答 ENOTTY。QPR0、QPR1、QPR2 三份镜像都是这样。测试：`bench/uml/tests/ashmem/check-ashmem.sh`。
 - **17（vinit 的 `libui_patch()`）**：17 的 `libui` 看到系统版本大于 35 就不认 gralloc 2、3，直接断言「gralloc-mapper is missing」；我们的 vendor 是 Android 14 的，只有 gralloc 3，SurfaceFlinger 会一直起不来，画面是黑的。gralloc 3 的代码还在 libui 里，vinit 开机时把这几处判断改掉，4、5 仍然先试。按指令的样子找，有一处不认识就一处也不改；17 的首个正式版、QPR1、QPR2 都核对过（首个正式版有三处，后两个各两处）；14 和更老的 libui 里没有这个判断。日志：`libui patch ok (改了几处)` 或 `libui patch skipped (原因)`。测试：`vinit/libui-test.sh <libui.so…>`。
-- 17 的媒体模块（`com.android.media.swcodec`）里另有一份同样的 libui，在 APEX 里，这次没改：不影响进桌面，但软件解码视频时 media.swcodec 会崩溃。另外 17 的缓冲队列不再替调用者去掉 gralloc 3 不收的两个老用途位（`Gralloc3 … invalid usage bits`），只见于老的 OMX 和软件渲染路径，看到这行日志再处理。
+- 17 的媒体模块（`com.android.media.swcodec`）里另有一份同样的 libui，在 APEX 里，这次没改（v167 改了，见上面）：不影响进桌面，但软件解码视频时 media.swcodec 会崩溃。另外 17 的缓冲队列不再替调用者去掉 gralloc 3 不收的两个老用途位（`Gralloc3 … invalid usage bits`），只见于老的 OMX 和软件渲染路径，看到这行日志再处理。
 - **15** 没找到挡路的。15 以上默认用 userfaultfd 的垃圾回收，在我们的内核上没跑过；zygote 或 system_server 要是在回收内存时崩溃，先看这里。
 - `android/kernel/build.sh`：`android.config` 里要的选项没生效就停止编译，以前只提示一行。已知在 UML 上没有的列在 `KNOWN_OFF`（当时五个；v142 起只剩调度的 uclamp 两个：RSEQ 官方内核也不开，不再要；PERF_EVENTS、BPF_EVENTS 由补丁 0122 补上，少了会停止编译）。
 

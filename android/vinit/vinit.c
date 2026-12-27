@@ -78,7 +78,7 @@
 #ifndef KCHECK      // 内核能力自测程序
 #define KCHECK "/kcheck"
 #endif
-#ifndef BPF_DIR     // 里面只有 bpfmaps、romsoc
+#ifndef BPF_DIR     // 里面只有 bpfmaps、romsoc、swcodecui
 #define BPF_DIR "/bpf"
 #endif
 #define UBD_MAJOR 98
@@ -1570,9 +1570,9 @@ static int hwc_patch(int gpu) {
 // 按这几条指令的样子找，不认具体版本：调的都得是同一个函数，有一处不认识就一处也不改，在日志里说一声。
 // 核对过 17 的首个正式版、QPR1、QPR2。老系统里没有这个判断，什么也不做。
 // vendor 自己有 gralloc 4、5 的也不动。标签的道理和 hwc3 一样：策略加载后再恢复。
-// 媒体用的 com.android.media.swcodec 里另有一份同样的 libui，它在 APEX 里，这里够不着：不影响进桌面，软件解码视频会崩溃。
+// 媒体用的 com.android.media.swcodec 里另有一份同样的 libui，它在 APEX 里，这里够不着，见下面的 swcodec_ui_rc()。
+#include "libui.h"
 #define LIBUI "/system/lib64/libui.so"
-#define LIBUI_MAX 6
 static int old_gralloc_only(void) {
     DIR *d = opendir(NEWROOT "/vendor/lib64/hw");
     if (!d) return 0;
@@ -1585,29 +1585,6 @@ static int old_gralloc_only(void) {
     return v3 && !newer;
 }
 
-// 在 libui 里找那些跳转并改成 nop。返回改了几处，0 = 没有这个判断，-1 = 有，但样子和认识的不一样（没改）
-static int libui_fix(unsigned char *b, size_t n) {
-    const uint32_t CMP = 0x71008c1f, NOP = 0xd503201f, MOV16 = 0x52800200;
-    size_t at[LIBUI_MAX], callee = 0;
-    int hits = 0, ctors = 0, pres = 0;
-    for (size_t i = 4; i + 12 <= n; i += 4) {
-        uint32_t w[4];
-        memcpy(w, b + i - 4, sizeof w);  // 两边都是小端
-        if (w[1] != CMP || w[0] >> 26 != 0x25 || (w[2] & 0xff00001f) != 0x5400000c) continue;
-        size_t to = i - 4 + (size_t)((int64_t)((uint64_t)w[0] << 38) >> 36);  // bl 的目标：都得是同一个函数
-        if (hits == LIBUI_MAX || (hits && to != callee)) return -1;
-        callee = to;
-        if (w[3] == MOV16) ctors++;
-        else if (w[3] >> 26 == 0x25) pres++;
-        else return -1;
-        at[hits++] = i + 4;
-    }
-    if (!hits) return 0;
-    if (!ctors || pres > 1) return -1;
-    for (int k = 0; k < hits; k++) memcpy(b + at[k], &NOP, 4);
-    return hits;
-}
-
 static int libui_patch(void) {
     static const char LIB[] = NEWROOT LIBUI, DIR_[] = NEWROOT "/debug_ramdisk/libui", COPY[] = NEWROOT "/debug_ramdisk/libui/libui.so";
     struct stat st;
@@ -1617,7 +1594,7 @@ static int libui_patch(void) {
     ssize_t n = slurp(LIB, (char *)b, st.st_size + 2);
     int r = n == st.st_size ? libui_fix(b, n) : 0;
     // 有这个开关的名字却没找到判断：编译出来的样子变了，画面多半起不来，说一声
-    if (r == 0 && n == st.st_size && memmem(b, n, "require_gralloc4_or_newer", 25)) r = -1;
+    if (r == 0 && n == st.st_size && memmem(b, n, LIBUI_FLAG, sizeof LIBUI_FLAG - 1)) r = -1;
     if (r < 0) say("libui patch skipped (unknown code)");
     if (r <= 0) { free(b); return 0; }
 
@@ -1637,6 +1614,34 @@ static int libui_patch(void) {
     static const char RC[] = "on early-init\n    restorecon " LIBUI "\n";
     append_file("/system/etc/init/hw/init.rc", "init-libui.rc", RC, sizeof RC - 1);
     say("libui patch ok (%d)", r);
+    return 1;
+}
+
+// 软件解码视频的服务 media.swcodec 只用自己模块里的库，com.android.media.swcodec 里另有一份 libui，判断和上面的一样：
+// 一申请画面缓冲就中止，视频放不了（读代码得出，待真机日志确认；17 的首个正式版、QPR1、QPR2 都有；14、15、16 的都没有）。
+// 模块由 apexd 在 post-fs-data 里才挂上，还可能是压缩的、被更新过的，这时才知道用的是哪一份，所以由 init 起一个小程序去改（swcodecui.c）。
+// 接在 init.rc 末尾：同一个触发条件的动作按读到的先后跑，init.rc 自己的 post-fs-data 要等 apexd.status=activated 才走完，
+// exec 又要等程序结束，所以一定在模块挂好之后、zygote 和 media.swcodec（class main）起来之前。应用也会把这份库加载进自己的进程，
+// 它们的挂载是从这里抄的，一样看到改好的。关机时先摘掉：盖在模块上的东西不摘，apexd 卸不掉模块，/data 也就卸不干净。
+// 判断要系统版本大于 35 才成立，所以 15 和更老的不加；16 自己的模块没有，但装了 17 时代的模块更新就会有，照样去看一眼。
+// 附加内核参数 vm.swcodec.ui=0 不做。结果由那个程序写：swcodec libui patch ok (改了几处) / skipped (原因)
+static int swcodec_ui_rc(void) {
+    static char buf[256 * 1024];
+    char v[8] = "", add[400];
+    int sdk = slurp(NEWROOT "/system/build.prop", buf, sizeof buf) > 0 ? prop_int(buf, "ro.build.version.sdk") : 0;
+    if (sdk < 36 || !old_gralloc_only()) return 0;
+    cmdline_get("vm.swcodec.ui", v, sizeof v);
+    if (!strcmp(v, "0")) { say("swcodec libui patch skipped (off)"); return 0; }
+    // 和 bpfmaps、romsoc 同一个目录，叠着绑没关系。域的道理见 rom.h 的 rom_soc()：严格时用控制台的 vm_ctl
+    if (access(BPF_DIR "/swcodecui", X_OK) < 0 || mount(BPF_DIR, NEWROOT "/postinstall", NULL, MS_BIND, NULL) < 0) {
+        say("swcodec libui patch skipped (no program, errno %d)", errno);
+        return 0;
+    }
+    const char *d = "bpfloader";
+    if (sel_on()) d = "vm_ctl";
+    int n = snprintf(add, sizeof add, "\non post-fs-data\n    exec u:r:%s:s0 root root -- /postinstall/swcodecui %d\n"
+                     "\non shutdown\n    exec u:r:%s:s0 root root -- /postinstall/swcodecui undo\n", d, sdk, d);
+    append_file("/system/etc/init/hw/init.rc", "init-swcodec.rc", add, n);
     return 1;
 }
 
@@ -1809,6 +1814,7 @@ static void setup_root(int turnip) {
         cover_bt_eth_usb(usb_feature_on());
         cover_camera(camera_lens());
         libui_patch();
+        swcodec_ui_rc();
     }
 }
 

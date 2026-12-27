@@ -265,6 +265,32 @@ public class TombstonesTest {
     assertFalse(Tombstones.sign("init: Service 'netd' (pid 9) received SIGKILL") || Tombstones.sign("init: Service 'vendor.dlkm_loader' (pid 9) received SIGABRT"));
   }
 
+  private static String media(String process, String abort, String lib) {
+    return "@ 120\nTimestamp: 0 21:02:58\npid: 512, ppid: 1, tid: 900, name: HwBinder:512_2  >>> " + process + " <<<\nsignal 6 (SIGABRT), code -1 (SI_QUEUE), fault addr --------\n"
+        + (abort.isEmpty() ? "" : "Abort message: '" + abort + "'\n") + "2 total frames\n      #00 pc 000000000006a1b0  /apex/com.android.runtime/lib64/bionic/libc.so (abort+156)\n      #01 pc 0000000000034400  " + lib + "\n";
+  }
+
+  /** 放视频要用的服务崩了，要说得出来是放不了视频 */
+  @Test public void videoServices() throws Exception {
+    String sw = "/apex/com.android.media.swcodec/lib64/libui.so", why = "gralloc-mapper is missing";
+    for (String p : new String[] {"media.swcodec", "/apex/com.android.media.swcodec/bin/mediaswcodec", "com.example.player"}) {
+      Tombstones.Found f = Tombstones.parse("@@ 100\n" + media(p, why, sw) + "@@@ 1");
+      assertTrue(p + f.video(), f.video().startsWith("视频放不了的原因：") && f.video().contains("安卓 17") && f.video().contains("swcodec libui patch"));
+      String s = new Tombstones.Record(1, "x\n", f, null).section(5000, true);
+      assertTrue(s, s.indexOf("视频放不了的原因：") > 0 && s.indexOf("视频放不了的原因：") < s.indexOf("[1] "));
+      assertTrue(new Tombstones.Record(1, "x\n", f, null).next("").before.contains("视频放不了的原因："));
+    }
+    // 画面合成服务也是这句话，但那是 /system 的那份，不关视频的事
+    assertEquals("", Tombstones.parse("@@ 100\n" + media("/system/bin/surfaceflinger", why, "/system/lib64/libui.so") + "@@@ 1").video());
+    assertEquals("", Tombstones.parse("@@ 100\n" + media("com.example.media", "x", "/system/lib64/libui.so") + "@@@ 1").video());
+    assertEquals("", Tombstones.parse("@@ 100\n@@@ 0").video());
+    // 别的原因：说得出是哪个、几次；排在最近 4 个后面的也数
+    StringBuilder b = new StringBuilder("@@ 100\n");
+    for (int i = 0; i < 4; i++) b.append(media("com.example.app", "", "/system/lib64/libhwui.so"));
+    b.append(media("media.swcodec", "bad", sw)).append(media("media.swcodec", "", sw)).append(media("media.extractor", "", "/system/lib64/libmediaplayerservice.so"));
+    assertEquals("解码视频和声音的服务崩过 2 次，读视频文件的服务崩过 1 次：这时视频会放不了或中断，原因看下面的崩溃记录", Tombstones.parse(b + "@@@ 7").video());
+  }
+
   /** system_server 的 Java 异常只在 crash 缓冲里；应用自己的异常不带出来 */
   @Test public void javaExceptionsOfTheSystem() throws Exception {
     String one = "*** FATAL EXCEPTION IN SYSTEM PROCESS: main\njava.lang.RuntimeException: Failed to boot service for SECRET1@example.com\n\tat com.android.server.A.b(A.java:1)\n"

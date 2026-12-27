@@ -105,6 +105,12 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 4; i++) k += snprintf(want + k, sizeof want - k, "\non property:%s\n    exec_background u:r:%s:s0 root root -- /postinstall/romsoc %s\n", ON[i][0], strict ? "vm_ctl" : "bpfloader", ON[i][1]);
         CHECK(n == k && !strcmp(got, want), "%s", got);
     }
+    // 安卓 17 放视频的补丁（swcodecui.c）：36 起、vendor 只有 gralloc 3 才接，严格时换成控制台的域
+    int sdk = slurp(NEWROOT "/system/build.prop", props, sizeof props) > 0 ? prop_int(props, "ro.build.version.sdk") : 0;
+    char want_ui[200];
+    snprintf(want_ui, sizeof want_ui, "\non post-fs-data\n    exec u:r:%s:s0 root root -- /postinstall/swcodecui %d\n", strict ? "vm_ctl" : "bpfloader", sdk);
+    slurp(NEWROOT "/system/etc/init/hw/init.rc", props, sizeof props);
+    CHECK(!!strstr(props, want_ui) == (!old && sdk > 35 && old_gralloc_only()) && !!strstr(props, "swcodecui") == !!strstr(props, want_ui), "sdk %d：swcodecui 接得不对", sdk);
     char *names[] = { "system", "vendor", "userdata", "init_boot" };
     fflush(stdout);
     int before = 0, after = 0;
@@ -126,6 +132,7 @@ int main(int argc, char **argv) {
     CHECK(has("gpu_device", "/dev/kgsl-3d0") && has("loop_control_device", "/dev/loop-control"), "设备");
     if (post) CHECK(has("bpfloader_exec", "/postinstall/bpfmaps") && access(NEWROOT "/postinstall/bpfmaps", X_OK) == 0, "bpfmaps");
     if (post) CHECK(has("bpfloader_exec", "/postinstall/romsoc") && access(NEWROOT "/postinstall/romsoc", X_OK) == 0, "romsoc");
+    if (post) CHECK(has("bpfloader_exec", "/postinstall/swcodecui") && access(NEWROOT "/postinstall/swcodecui", X_OK) == 0, "swcodecui");
     CHECK(has("ram_device", "/dev/block/zram0"), "zram0");
     if (lay) CHECK(strstr(list, "\noverlay /product/app /mnt/vendor/my_company/app:/product/app\n") && !strstr(list, "overlay /product/etc "), "%s", list);
     if (lay) CHECK(has("system_file", "/product/etc/a.xml"), "叠加里面盖着的文件");

@@ -439,6 +439,7 @@ final class SelfCheck {
       Tombstones.Found f = h.crashes(tick);
       if (f.count > 0) {
         w.add(f.brief());
+        if (!f.video().isEmpty()) w.add(f.video());
         more = f.details(CRASH_BUDGET);
       }
     } catch (GuestShell.Cancelled e) {

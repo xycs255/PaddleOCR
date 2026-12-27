@@ -152,6 +152,35 @@ final class Tombstones {
       return b.toString();
     }
 
+    /**
+     * 放视频要用的服务崩过没有，一句大白话；没有是空串。只看取到的那几个。
+     * 安卓 17 的媒体模块不认我们 vendor 的 gralloc 3，由 vinit 开机时改掉（swcodecui.c），改没改成日志里有一行。
+     */
+    String video() {
+      List<Crash> all = new ArrayList<>(crashes);
+      all.addAll(older);
+      for (Crash c : all) {
+        boolean ours = MEDIA_CODEC.matcher(base(c)).matches();
+        for (String s : c.frames) ours |= s.contains("/apex/com.android.media.swcodec/");  // 有的解码在应用自己的进程里做
+        if (ours && c.abort.contains("gralloc-mapper is missing"))
+          return "视频放不了的原因：软件解码的服务一申请画面缓冲就中止了，因为安卓 17 的媒体模块不认我们用的那种显存分配程序（gralloc 3）。"
+              + "App 开机时会改掉这个判断，看日志里「swcodec libui patch」那一行：skipped 后面是没改成的原因；是 ok 还这样，请把这份日志发来";
+      }
+      StringBuilder b = new StringBuilder();
+      String[] names = {"解码视频和声音的服务", "读视频文件的服务", "管播放的服务"};
+      Pattern[] who = {MEDIA_CODEC, MEDIA_FILE, MEDIA_PLAY};
+      for (int i = 0; i < who.length; i++) {
+        int n = 0;
+        for (Crash c : all) if (who[i].matcher(base(c)).matches()) n++;
+        if (n > 0) b.append(b.length() == 0 ? "" : "，").append(names[i]).append("崩过 ").append(n).append(" 次");
+      }
+      return b.length() == 0 ? "" : b.append("：这时视频会放不了或中断，原因看下面的崩溃记录").toString();
+    }
+
+    private static String base(Crash c) {
+      return c.process.substring(c.process.lastIndexOf('/') + 1);
+    }
+
     /** 每个崩溃的详情，新的在前。字数不够时少放几帧，先保证每个都有头几行 */
     String details(int budget) {
       StringBuilder b = new StringBuilder(java());
@@ -203,6 +232,9 @@ final class Tombstones {
     }
   }
 
+  /** 放视频要用的服务：各版本的进程名写的是服务名或者程序名 */
+  private static final Pattern MEDIA_CODEC = Pattern.compile("media\\.swcodec|mediaswcodec|media\\.codec|mediacodec|android\\.hardware\\.media\\.(?:c2|omx)@.*"),
+      MEDIA_FILE = Pattern.compile("media\\.extractor|mediaextractor"), MEDIA_PLAY = Pattern.compile("mediaserver(?:64)?");
   private static final Pattern PID = Pattern.compile("pid: (\\d+), (?:ppid: \\d+, )?tid: (\\d+), name: (.*?)  >>> (.*) <<<.*");  // ppid 是安卓 17 加的
   private static final Pattern CLOCK = Pattern.compile("Timestamp: \\S+ (\\d\\d:\\d\\d:\\d\\d|\\?).*");
   private static final Pattern FRAME = Pattern.compile("#\\d{2,3} pc [0-9a-f]+  .*");
@@ -342,6 +374,7 @@ final class Tombstones {
       if (found == null || found.none()) return "";
       String h = "重启前的一次开机" + (found.count == 0 ? "没有原生进程崩溃" : "崩过 " + found.count + " 个原生进程，新的在前") + "（" + at() + " 查的）\n" + this.settings;
       if (!h.endsWith("\n")) h += "\n";
+      if (!found.video().isEmpty()) h += found.video() + "\n";
       return h + found.details(BEFORE - h.length());
     }
 
@@ -357,6 +390,7 @@ final class Tombstones {
       }
       b.append('\n').append(settings);
       if (settings.length() > 0 && !settings.endsWith("\n")) b.append('\n');
+      if (found != null && !found.video().isEmpty()) b.append(found.video()).append('\n');
       if (found != null && !found.none()) b.append(found.details(budget - before.length() - b.length()));
       return b.append(before).toString();
     }
