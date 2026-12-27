@@ -1,6 +1,7 @@
 package virtualnetwork
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containers/gvisor-tap-vsock/pkg/tap"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
@@ -22,7 +24,8 @@ import (
 
 // build.sh test 复制进 pkg/virtualnetwork。
 // 虚拟机里 Wi-Fi 断开再连：网卡 down 再 up（socket 断了重连），每次换一个网卡地址。
-// 五十次里每次 DHCP 都给 .2；同一条端口转发一直不动，每次都能通到虚拟机。
+// 五十次里每次 DHCP 都给 .2；同一条端口转发一直不动，每次都能通到虚拟机，数据多的时候也对。
+// 每次连上都重新说好 vnet=1：一次问，一次不问，上一次说好的不能带到下一次。
 func TestVmnetWifiReconnects(t *testing.T) {
 	vn, err := New(&types.Configuration{MTU: 1500, Subnet: "192.168.127.0/24", GatewayIP: "192.168.127.1",
 		GatewayMacAddress: "5a:94:ef:e4:0c:dd", DHCPStaticLeases: map[string]string{"192.168.127.2": "5a:94:ef:e4:0c:ee"},
@@ -40,11 +43,13 @@ func TestVmnetWifiReconnects(t *testing.T) {
 	defer cancel()
 	go func() {
 		for {
-			c, e := ln.Accept()
+			c, e := ln.AcceptUnix()
 			if e != nil {
 				return
 			}
-			go func() { _ = vn.AcceptBess(ctx, c) }()
+			if n, e := tap.NewVmnetConn(c); e == nil { // 和 main 一样：网关交下来一大段，不包这一层切不了
+				go func() { _ = vn.AcceptBess(ctx, n) }()
+			}
 		}
 	}()
 	free, err := net.Listen("tcp", "127.0.0.1:0")
@@ -62,10 +67,14 @@ func TestVmnetWifiReconnects(t *testing.T) {
 		if err != nil {
 			t.Fatal(i, err)
 		}
-		if ip := lease(t, g, mac); !ip.Equal(net.IPv4(192, 168, 127, 2)) {
+		vnet := i%2 == 1
+		if vnet {
+			hello(t, g)
+		}
+		if ip := lease(t, g, mac, vnet); !ip.Equal(net.IPv4(192, 168, 127, 2)) {
 			t.Fatalf("第 %d 次分到 %v", i, ip)
 		}
-		ch := &fakeLink{c: g, mac: tcpip.LinkAddress(mac)}
+		ch := &fakeLink{c: g, mac: tcpip.LinkAddress(mac), vnet: vnet}
 		s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol},
 			TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol}})
 		if e := s.CreateNIC(1, ch); e != nil {
@@ -99,11 +108,14 @@ func TestVmnetWifiReconnects(t *testing.T) {
 			t.Fatal(i, err)
 		}
 		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-		want := fmt.Sprintf("round %02d", i)
-		_, _ = c.Write([]byte(want))
+		want := bytes.Repeat([]byte(fmt.Sprintf("round %02d", i)), 20000)
+		go func() { _, _ = c.Write(want) }()
 		b := make([]byte, len(want))
-		if _, err := io.ReadFull(c, b); err != nil || string(b) != want {
-			t.Fatalf("第 %d 次重连以后转发不通：%v %q", i, err, b)
+		if _, err := io.ReadFull(c, b); err != nil || !bytes.Equal(b, want) {
+			t.Fatalf("第 %d 次重连以后转发不通：%v %q", i, err, b[:40])
+		}
+		if big := ch.big.Load(); vnet != (big > 1514) {
+			t.Fatalf("第 %d 次：vnet=%v，最大的一帧 %d", i, vnet, big)
 		}
 		_ = c.Close()
 		_ = l.Close()
@@ -113,8 +125,24 @@ func TestVmnetWifiReconnects(t *testing.T) {
 	}
 }
 
-func lease(t *testing.T, g *net.UnixConn, mac net.HardwareAddr) net.IP {
+// hello：虚拟机内核一连上就问，答复是第一个包
+func hello(t *testing.T, g *net.UnixConn) {
 	t.Helper()
+	_ = g.SetDeadline(time.Now().Add(5 * time.Second))
+	defer g.SetDeadline(time.Time{})
+	b := make([]byte, 100)
+	_, _ = g.Write([]byte("UMVNET1\n"))
+	if n, err := g.Read(b); err != nil || string(b[:n]) != "UMVNET1\n" {
+		t.Fatalf("%q %v", b[:n], err)
+	}
+}
+
+func lease(t *testing.T, g *net.UnixConn, mac net.HardwareAddr, vnet bool) net.IP {
+	t.Helper()
+	head := 0 // 说好 vnet=1 的，每帧前面多 10 字节
+	if vnet {
+		head = 10
+	}
 	ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolUDP, SrcIP: net.IPv4zero.To4(), DstIP: net.IPv4bcast.To4()}
 	udp := &layers.UDP{SrcPort: 68, DstPort: 67}
 	_ = udp.SetNetworkLayerForChecksum(ip)
@@ -125,7 +153,7 @@ func lease(t *testing.T, g *net.UnixConn, mac net.HardwareAddr) net.IP {
 			Options: layers.DHCPOptions{layers.NewDHCPOption(layers.DHCPOptMessageType, []byte{byte(layers.DHCPMsgTypeRequest)})}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := g.Write(b.Bytes()); err != nil {
+	if _, err := g.Write(append(make([]byte, head), b.Bytes()...)); err != nil {
 		t.Fatal(err)
 	}
 	_ = g.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -135,7 +163,7 @@ func lease(t *testing.T, g *net.UnixConn, mac net.HardwareAddr) net.IP {
 		if err != nil {
 			t.Fatal("没等到 DHCP 的回复", err)
 		}
-		p := gopacket.NewPacket(buf[:n], layers.LayerTypeEthernet, gopacket.Default)
+		p := gopacket.NewPacket(buf[min(head, n):n], layers.LayerTypeEthernet, gopacket.Default)
 		if d, ok := p.Layer(layers.LayerTypeDHCPv4).(*layers.DHCPv4); ok {
 			return d.YourClientIP
 		}

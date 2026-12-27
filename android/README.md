@@ -133,6 +133,7 @@ App 里 `libvmgfx.so` 在 App 进程内起渲染器，监听 `cacheDir/vmgfx.soc
     两边对拷的块在数据多时从 32 KB 长到 256 KB（`net/bulk_patch.go`），闲下来还掉。内核不用变。
   - `vm.net=2`：再给 vec0 加 `vnet=1`（内核补丁 0191）：每帧前面多 10 字节的 `virtio_net_hdr`，一大段不切，整个交过去，
     校验和也不算，两个方向都是。网卡连上后内核先问一句 `UMVNET1`，网络程序答应了才这样；内核老、网络程序老或者不答应，都退回一帧一帧。
+    网卡每次打开都重新问（模拟的 Wi-Fi 关了再开、备用的 `eth2` 也一样），所以这一行日志会有好几次。
   - 网卡的 MTU 一直是 1500。加大 MTU 也快，但不如 `vnet=1`，应用看得见，虚拟机发的大 UDP 包到了外网还得再分片。
   - 用上没有，看日志里的「网卡：和虚拟机说好一次收发一大段（vnet=1）」。
 - **量网速不用开虚拟机**：`net/build.sh host`，再 `sudo bash net/bench/bench.sh`。真的网络程序，另一头 `net/bench/umvec.c` 照 vector 驱动的

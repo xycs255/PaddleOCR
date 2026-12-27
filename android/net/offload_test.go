@@ -263,3 +263,38 @@ func TestVmnetAnswerComesFirst(t *testing.T) {
 		<-done
 	}
 }
+
+// Wi-Fi 关掉时网卡正堵着：发到一半的一大段要马上出错返回。它拿着 Switch.writeLock，不返回的话，再打开的网卡一帧也收不到
+func TestVmnetCloseWhileFull(t *testing.T) {
+	for _, vnet := range []bool{false, true} {
+		v, g := pair(t)
+		if vnet {
+			go func() { _, _ = v.Read(make([]byte, 100)) }()
+			_, _ = g.Write([]byte(vnetHello))
+			_, _ = g.Read(make([]byte, 100))
+		}
+		res := make(chan error, 1)
+		go func() {
+			for { // 没人收：发满了就停在里面
+				pkt := gsoPacket(make([]byte, 60000), 1448, header.TCPFlagAck, func(n int) int { return n })
+				err := v.WriteGSO(pkt)
+				pkt.DecRef()
+				if err != nil {
+					res <- err
+					return
+				}
+			}
+		}()
+		select {
+		case err := <-res:
+			t.Fatal("还没关就出错", err)
+		case <-time.After(200 * time.Millisecond):
+		}
+		_ = g.Close()
+		select {
+		case <-res:
+		case <-time.After(5 * time.Second):
+			t.Fatal("网卡关了还堵着，vnet=", vnet)
+		}
+	}
+}

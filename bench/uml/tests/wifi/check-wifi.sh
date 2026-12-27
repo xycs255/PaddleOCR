@@ -1,7 +1,7 @@
 #!/bin/bash
-# check-wifi.sh - host unit test of vector_kern.c and um_wifi.c in arch/um/drivers (patches 0186 to 0188), cloud only:
+# check-wifi.sh - host unit test of vector_kern.c and um_wifi.c in arch/um/drivers (patches 0186 to 0188, and 0191 with them), cloud only:
 # the device as a Wi-Fi station and as eth1, what is told to cfg80211 and in which order, the elements byte by byte,
-# the parameters, the way back to Ethernet, and closing and opening the device over and over. Both files are compiled
+# the parameters, the way back to Ethernet, closing and opening the device over and over, and all that with vnet=1. Both files are compiled
 # unchanged against a small stand-in for the kernel (kshim.h). No radio stack, no supplicant, never boots anything:
 # whether Android connects is not tested here.
 #
@@ -36,9 +36,11 @@ C="$S/include/net/cfg80211.h"
 } > "$OUT/inc/80211.inc"
 sed -n '/^static void set_mandatory_flags_band/,/^}/p' "$S/net/wireless/util.c" > "$OUT/inc/bands.inc"
 sed -n '/^struct arglist/,/^};/p;/^struct vector_fds/,/^};/p;/^#define MAXVARGS/p;/^#define TRANS_/p' "$S/$D/vector_user.h" > "$OUT/inc/user.inc"
+T="$S/$D/vector_transports.c"	# the headers of vnet=1, and what an open sets for them
+{ grep '^#define GSO_ERROR' "$T"; for f in raw_form_header raw_verify_header build_bess_transport_data; do sed -n "/^static int $f(/,/^}/p" "$T"; done; } > "$OUT/inc/bess.inc"
 sed -n '/^char \*uml_vector_fetch_arg/,/^}/p;/^struct arglist \*uml_parse_vector_ifspec/,/^}/p' "$S/$D/vector_user.c" > "$OUT/inc/args.inc"
 echo '#pragma once' > "$OUT/inc/vector_user.h"
-grep -q set_mandatory_flags_band "$OUT/inc/bands.inc" && [ "$(grep -c '^}' "$OUT/inc/args.inc")" = 2 ] ||
+grep -q set_mandatory_flags_band "$OUT/inc/bands.inc" && [ "$(grep -c '^}' "$OUT/inc/args.inc")" = 2 ] && [ "$(grep -c '^}' "$OUT/inc/bess.inc")" = 3 ] ||
 	{ echo "FAIL: the kernel looks different" >&2; exit 1; }
 gcc -std=gnu11 -D_GNU_SOURCE -DCONFIG_CFG80211 -g -O1 -Wall -Wextra -Werror -Wno-sign-compare -Wno-unused-parameter -Wno-unused-function -Wno-pointer-sign \
 	-Wno-missing-field-initializers -Wno-override-init -Wno-discarded-qualifiers -Wno-incompatible-pointer-types \

@@ -1,4 +1,4 @@
-// The Wi-Fi of patches 0186 to 0188 as cfg80211 and the net core see it. One child process per boot: the drivers'
+// The Wi-Fi of patches 0186 to 0188, and vnet=1 (0191) on it, as cfg80211 and the net core see it. One child process per boot: the drivers'
 // variables are set once.
 #include <sanitizer/lsan_interface.h>
 #include <sys/mman.h>
@@ -25,16 +25,17 @@ static int uml_vector_detach_bpf(int fd, void *b) { return 0; }
 #define pr_fmt(f) f
 #include "args.inc"
 #include "bands.inc"
+#include "bess.inc"
 
 static int *checks;	// of all the children
-int bad, fail_alloc, rtnl, wmtx, delivered;
+int bad, fail_alloc, no_skb, rtnl, wmtx, delivered;
 char klog[8192];
 unsigned long jiffies = 1000;
 struct timer_list *timers;
 struct work_struct *works[4];
 struct napi_struct *napis;
 bool pdev_there[8];
-int build_transport_data(struct vector_private *vp) { return 0; }
+int build_transport_data(struct vector_private *vp) { return build_bess_transport_data(vp); }
 
 #define EQ(a, b) do { long long x_ = (long long)(a), y_ = (long long)(b); ++*checks; \
 	if (x_ != y_) { bad++; printf("FAIL %s:%d: %s = %lld, not %lld\n", __FILE__, __LINE__, #a, x_, y_); } } while (0)
@@ -276,6 +277,9 @@ static void down(struct net_device *d)
 // ---- the host side: a socket that takes what it has room for, and packets that wait
 static bool isopen[8];
 static int nopen, room = 1 << 20, sent, waiting, fail_open, fail_irq, irqs;
+static bool agree = true, vnet[8];	// what the other side says to vnet=1; what was agreed on for each device
+static int asked;
+static int wait_len = 60, wait_gso, got_gso, got_heavy;	// the packets that wait, and what came of them
 struct vector_fds *uml_vector_user_open(int unit, struct arglist *p)
 {
 	struct vector_fds *f;
@@ -284,6 +288,12 @@ struct vector_fds *uml_vector_user_open(int unit, struct arglist *p)
 	if (fail_open)
 		return NULL;
 	f = calloc(1, sizeof(*f));
+	if (uml_vector_fetch_arg(p, "vnet")) {
+		STR(uml_vector_fetch_arg(p, "vnet"), "1");
+		asked++;
+		f->vnet = agree;
+	}
+	vnet[unit] = f->vnet;
 	f->rx_fd = f->tx_fd = 100 + unit;	// one fd under two names, as the transport has it
 	EQ(isopen[unit], 0);
 	isopen[unit] = true;
@@ -300,8 +310,18 @@ int uml_vector_recvmsg(int fd, void *hdr, int flags) { return 0; }
 int uml_vector_writev(int fd, void *hdr, int n) { return 0; }
 int uml_vector_sendmmsg(int fd, void *v, unsigned int n, unsigned int flags)
 {
+	struct mmsghdr *m = v;
 	int k = n < room ? n : room;
 
+	for (int i = 0; i < k; i++) {	// with a header exactly if that is what they agreed on
+		struct msghdr *h = &m[i].msg_hdr;
+		int head = vnet[fd - 100] ? 10 : 0;
+
+		EQ(h->msg_iovlen, head ? 2 : 1);
+		EQ(h->msg_iov[h->msg_iovlen - 1].iov_len >= 60, 1);
+		if (head)
+			EQ(h->msg_iov[0].iov_len, head);
+	}
 	room -= k;
 	sent += k;
 	return k;
@@ -311,10 +331,42 @@ int uml_vector_recvmmsg(int fd, void *v, unsigned int n, unsigned int flags)
 	struct mmsghdr *m = v;
 	int k = n < waiting ? n : waiting;
 
-	for (int i = 0; i < k; i++)
-		m[i].msg_len = 60;
+	for (int i = 0; i < k; i++) {
+		static u8 b[10 + 65536];
+		int len = wait_len, j = 0;
+
+		if (vnet[fd - 100]) {	// the header is not sent otherwise, and a peer that has it sends it always
+			memcpy(b, &(struct virtio_net_hdr){ .gso_type = wait_gso }, 10);
+			len += j = 10;
+		}
+		for (int c = 0; j < len; j++)
+			b[j] = c++ % 251;
+		m[i].msg_len = 0;
+		for (int e = 0; e < m[i].msg_hdr.msg_iovlen; e++) {
+			struct iovec *o = &m[i].msg_hdr.msg_iov[e];
+			int l = len - m[i].msg_len < o->iov_len ? len - m[i].msg_len : o->iov_len;
+
+			if (l)
+				memcpy(o->iov_base, b + m[i].msg_len, l);
+			m[i].msg_len += l;
+		}
+	}
 	waiting -= k;
 	return k;
+}
+void heard(struct sk_buff *s)
+{
+	static u8 b[65536];
+	int i;
+
+	EQ(s->len, wait_len);
+	EQ(skb_copy_bits(s, 0, b, s->len), 0);
+	for (i = 0; i < s->len && b[i] == i % 251; i++)
+		;
+	EQ(i, s->len);
+	got_gso += !!s->gso;
+	if (s->truesize > 2 * s->len + 40000)
+		got_heavy++;
 }
 int um_request_irq(int irq, int fd, int type, irqreturn_t (*h)(int, void *), unsigned long fl, const char *name, void *id)
 {
@@ -390,12 +442,14 @@ static void start(const char *vec)
 	EQ(boot(), 0);
 }
 #define WIFI "0:transport=bess,dst=/tmp/net,mac=5a:94:ef:e4:0c:ee,wifi=1"
+#define WIFI_VNET "0:transport=bess,dst=/tmp/net,mac=5a:94:ef:e4:0c:ee,vnet=1,wifi=1"	// as the app puts it
+static const char *vec0 = WIFI;
 #define ETH "0:transport=bess,dst=/tmp/net,mac=5a:94:ef:e4:0c:ee"
 static const u8 AP[] = { 0x06, 0x11, 0x22, 0x33, 0x44, 0x55 };
 static struct net_device *home(void)	// a Wi-Fi with the usual parameters, up
 {
 	ssid_arg = "486f6d652d33463741", bssid_arg = "06:11:22:33:44:55";	// Home-3F7A
-	start(WIFI);
+	start(vec0);
 	EQ(up(dev("wlan0")), 0);
 	return dev("wlan0");
 }
@@ -825,8 +879,10 @@ static void t_often(void)
 		EQ(d->carrier, 0);
 		EQ(d->ieee80211_ptr->connected, 0);
 		eth_hw_addr_random(d);	// as Android does
+		agree = r >> 28 & 1;	// and a new vmnet may think differently
 		EQ(up(d), 0);
 	}
+	EQ(asked, strstr(vec0, "vnet=1") ? 1001 : 0);
 	EQ(phy->scans_done, scans);
 	EQ(scans > 300 && joined > 100, 1);
 	join(d);
@@ -890,6 +946,109 @@ static void t_remove(void)	// the management console takes it away
 	EQ(!!phy || !!wlan || !!dev("wlan0"), 0);
 }
 
+
+// All of it again with vnet=1: patch 0191.
+static void again(struct net_device *d, bool yes)
+{
+	down(d);
+	events(d);
+	agree = yes;
+	EQ(up(d), 0);
+}
+static void both_ways(struct net_device *d, bool head)	// small ones and big ones, with the header or without
+{
+	struct ethtool_ringparam ring = {};
+
+	EQ(!!(d->features & NETIF_F_TSO), head);
+	EQ(!!(d->hw_features & NETIF_F_TSO), head);
+	EQ(!!(d->features & NETIF_F_HW_CSUM), head);
+	d->ethtool_ops->get_ringparam(d, &ring, NULL, NULL);
+	EQ(ring.rx_pending, head ? 16 : 64);	// 64 KB each, or one frame each
+	for (int i = 0; i < 6; i++) {
+		static const int LEN[] = { 60, 1514, 3072, 3073, 30000, 65000 };
+
+		wait_len = LEN[i];
+		if (!head && wait_len > 1514)
+			break;
+		wait_gso = wait_len > 1514 ? VIRTIO_NET_HDR_GSO_TCPV4 : 0;
+		got_gso = got_heavy = 0;
+		EQ(rx(d, 40), 40);
+		EQ(got_gso, wait_gso ? 40 : 0);
+		EQ(got_heavy, 0);
+	}
+	wait_len = 60, wait_gso = 0;
+	sent = 0;
+	xmit(d, 70, 1000);
+	softirq();
+	EQ(sent, 70);
+}
+static void t_vnet(void)
+{
+	struct net_device *d;
+	unsigned long lost;
+
+	vec0 = WIFI_VNET;
+	d = home();
+	EQ(asked, 1);
+	EQ(d->tso_max, 65000);
+	EQ(rx(d, 40), 0);	// not connected: big or small, none of it is heard, and it is read all the same
+	wait_len = 40000;
+	EQ(rx(d, 40), 0);
+	wait_len = 60;
+	join(d);
+	both_ways(d, true);
+	again(d, false);	// a vmnet that does not want it
+	EQ(asked, 2);
+	EQ(rx(d, 40), 0);
+	join(d);
+	both_ways(d, false);
+	again(d, true);
+	EQ(asked, 3);
+	join(d);
+	both_ways(d, true);
+	lost = d->stats.rx_dropped;
+	EQ(lost, 0);
+	wait_len = 40000;	// these take the buffers out of the queue
+	rx(d, 16);
+	no_skb = 5;
+	EQ(rx(d, 32), 27);
+	EQ(d->stats.rx_dropped, 5);
+	wait_len = 60;
+	EQ(rx(d, 40), 40);
+	no_skb = 3;		// no memory for a copy: the big buffer goes up instead
+	EQ(rx(d, 1), 1);
+	no_skb = 0;
+	EQ(d->stats.rx_dropped, 5);
+}
+static void t_often_vnet(void) { vec0 = WIFI_VNET; t_often(); }
+static void t_unsent_vnet(void) { vec0 = WIFI_VNET; t_unsent(); }
+static void t_fail_open_vnet(void) { vec0 = WIFI_VNET; t_fail_open(); }
+static void t_rescue_vnet(void)	// eth2 asks for itself, and may hear something else
+{
+	struct net_device *d, *e;
+
+	vec0 = WIFI_VNET;
+	d = home();
+	join(d);
+	EQ(rescue_param->set("1", NULL), 0);
+	e = dev("eth2");
+	EQ(asked, 1);
+	agree = false;
+	EQ(up(e), 0);
+	EQ(asked, 2);
+	both_ways(e, false);
+	both_ways(d, true);
+	again(d, false);
+	down(e);
+	agree = true;
+	EQ(up(e), 0);
+	join(d);
+	both_ways(d, false);
+	both_ways(e, true);
+	down(d);
+	both_ways(e, true);
+}
+
 static int nboot;
 static void boot_one(const char *name, void (*f)(void))
 {
@@ -918,6 +1077,7 @@ int main(void)
 	T(t_eth); T(t_eth_wifi0); T(t_no_cfg80211); T(t_no_memory); T(t_no_netdev); T(t_attach); T(t_second); T(t_scan); T(t_open);
 	T(t_connect); T(t_refused); T(t_interrupted); T(t_station); T(t_unsent); T(t_fail_open); T(t_often); T(t_rescue);
 	T(t_rescue_taken); T(t_rescue_failed); T(t_remove);
+	T(t_vnet); T(t_unsent_vnet); T(t_fail_open_vnet); T(t_often_vnet); T(t_rescue_vnet);
 	for (arg = 0; arg < ARRAY_SIZE(ARGS); arg++)
 		T(t_args);
 	printf("%s: %d boots, %d checks\n", bad ? "FAIL" : "ok", nboot, *checks);
