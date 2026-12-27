@@ -3,6 +3,7 @@ package com.xycs.vmbench
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -155,6 +156,8 @@ fun DragSheet(
         .onSizeChanged { height = it.height.coerceAtLeast(1) }
         .graphicsLayer { translationY = (1f - up.value) * size.height }
         .clip(RoundedCornerShape(topStart = Dim.RDialog, topEnd = Dim.RDialog)).background(p.bg)
+        // 深色时面板和后面压暗的页面差不多黑：描一圈细边，看得出是一块面板
+        .then(if (p.dark) Modifier.border(1.dp, p.line, RoundedCornerShape(topStart = Dim.RDialog, topEnd = Dim.RDialog)) else Modifier)
         .pointerInput(Unit) { detectTapGestures { } }  // 面板上的空白处点一下不要穿到遮罩上
         .semantics { paneTitle = title }
         .windowInsetsPadding(inset.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)),

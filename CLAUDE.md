@@ -58,8 +58,8 @@
 - v142、v143 的内核补丁各有主机上的测试：`bench/uml/tests/` 下的 `bpftrace`、`quota2`、`dmaheap`、`battery`、`veritysig`、`ion`、`giveback`，用法在脚本头部。
 - 远程实验室离线全套：`bash bench/android/lab/check-lab.sh`。`vmlab.py --selftest` 应该是 331 项通过、0 项失败。
 - 纯 Java 测试在 `bench/android/tools/*Test.java`，用 javac 单独编译运行，写法见各文件头部。原生代码：`bash bench/native/check-gpuprobe.sh`。
-- 「性能探针」（开发者选项，性能计划的 E2–E9，没在真机跑过）：`bench/native/kperf.c` 量，`KPerf.java` 读结果和对照门槛，`KPerfRun.java` 起程序和存结果，`KPerfHint.java` 是只能在 App 进程里做的性能提示。改 `kperf-probe:` 开头的行时 `KPerf.java` 和 `KPerfTest` 要一起改；改 C 后跑 `bash bench/native/check-kperf.sh`（半分钟，不开虚拟机，电脑上的数只说明程序对不对）。
-- 「和真机对比」（开发者选项，没在真机跑过；怎么测、线从哪来、已知不准的地方见 `android/docs/phone-gap.md`）：判定只拿虚拟机关着时的手机当真机。`android/perf/vmgap.c` 和 `bench/android/near/` 两边跑同一份，`near.apk` 由 `near/build.sh` 编，不进 git。改 `GAP` / `LED` 开头的行时 `GapScore.java` / `FrameLedger.java` 要一起改；改完跑 `bash android/perf/check-vmgap.sh`（半分钟）、`sh bench/android/tools/check-gap.sh`（20 秒）和 `Gap*Test`、`FrameLedgerTest`。
+- 「性能探针」（开发与测试 → 测试，性能计划的 E2–E9，没在真机跑过）：`bench/native/kperf.c` 量，`KPerf.java` 读结果和对照门槛，`KPerfRun.java` 起程序和存结果，`KPerfHint.java` 是只能在 App 进程里做的性能提示。改 `kperf-probe:` 开头的行时 `KPerf.java` 和 `KPerfTest` 要一起改；改 C 后跑 `bash bench/native/check-kperf.sh`（半分钟，不开虚拟机，电脑上的数只说明程序对不对）。
+- 「和真机对比」（开发与测试 → 测试，没在真机跑过；怎么测、线从哪来、已知不准的地方见 `android/docs/phone-gap.md`）：判定只拿虚拟机关着时的手机当真机。`android/perf/vmgap.c` 和 `bench/android/near/` 两边跑同一份，`near.apk` 由 `near/build.sh` 编，不进 git。改 `GAP` / `LED` 开头的行时 `GapScore.java` / `FrameLedger.java` 要一起改；改完跑 `bash android/perf/check-vmgap.sh`（半分钟）、`sh bench/android/tools/check-gap.sh`（20 秒）和 `Gap*Test`、`FrameLedgerTest`。
 - 真机测试有两条路：用户自己装 APK，把"诊断摘要"贴回来；或者在备用机上用远程实验室。首测清单在 `android/docs/remote-lab.md` 第 10 节。
 
 ## 已知问题和待办（截至 2026-12-24）
@@ -68,7 +68,7 @@
 - **以前脚本判的「没有内核警告」不能作数**：`c3-patterns.txt` 的 WARNING 写法在这个内核上从来匹配不到，v128 才改对，之后没有重跑过。
 - **备用机 A14 开机循环**：zygote 的 "Jit thread pool" 线程在 `__clear_cache` 处段错误，500 秒内 79 次。v125 补丁 0079 修了，**待真机验证**，测法见 `android/README.md` 的 v125。
   - 根因：反汇编官方镜像的 `libartbase.so`，崩溃地址 `0x5f2c0` 就是 `ic ivau, x9`；UML 判断写操作只看 ESR.WnR，没排除 ESR.CM（缓存维护）。
-  - 临时办法（未验证）：在开发者选项的"附加内核参数"里填 `vm.prop.dalvik.vm.usejit=false`。
+  - 临时办法（未验证）：在「开发与测试 → 内核与启动 → 启动参数」里填 `vm.prop.dalvik.vm.usejit=false`。
   - 还没核对的：主力机没出现，推测是 CTR_EL0.DIC = 1（`cohost-hello` 的 `icache` 自检会打印）。
 - **v127 的「一键自检」（`SelfCheck.java`，远程动作 `vm.check`）就是用来在真机上验证 v126 那些功能的**。v131 在主力机上 12 项过了 11 项，media.extractor 崩溃已修好。没过的「网络」是写死的联网检测域名在用户的网络里解析不了，v132 改成手机现试现挑（`NetProbe`），域名能解析了，浏览器也能上网；自检还误报「连不上外网」，v133 修了自检，待真机验证。加新功能时顺手给它加一项。
 - **主力机上确认能开机的（2026-12-25）**：v142 的安卓 13（模拟器镜像 emulator-33-r02）、15、16、17（Google 的 GSI，17 是 QPR2 带谷歌套件的，开着直通和 Vulkan 18 秒到桌面），v141 的安卓 14（原版；14 的 GSI 只在电脑上开完过机）。15、16 是哪个构建没有记录。12L、12、11、10 和别家的 GSI 都没试过。v141 时 13 缺 `xt_quota2`（补丁 0123）、17 缺 `gpuMem` 的 bpf 表（`bpfmaps`），才反复重启。
@@ -92,7 +92,7 @@
 - **ROM 检查认增量包**：只看有没有要旧版本的段（`PayloadBin.Part.delta`），不看 `minor_version`、`partial_update`（ColorOS 17 完整包是 9 和 1）。改判断前先拿真包试：厂商包的样子和自己编的包差很多，v153 就是只用编的包测，才把完整包说成增量包。OPLUS 官方 OTA 不带 `my_company`、`my_preload`（`RomKnow.BLANK_OK`，按空的算，以后导入时也要挂空的）。
 - **SELinux 严格**（每台自己选，默认宽容；没在手机上跑过，见 `android/README.md`）：vinit 加了新的盖文件、节点、程序，或者让别的域去做新的事，都要想严格时会不会被拦，跑一遍 `android/vinit/sel-test.sh`（放行、拒绝两边都加一行）。`/postinstall` 里加程序要写进 `sel.h` 的 `SEL_PROGS`。规则写在 `sel/gen.py`，生成 `vm.cil`；不给 `shell`、`untrusted_app` 加规则。
 - **厂商 ROM**（v156 起能导入 OPLUS 的 OTA 完整包；真机上分区都能挂上，v157 过了 zygote，系统服务在启动应用时崩，v158 修好；v158 走到点亮屏幕，网络服务写 BPF 表得 ENOMEM，v159 修好；v159 35 秒到桌面但十分卡，v160 专治卡顿，待验证）：要做「一批选定的、逐个适配」，不能说「任意 ROM」。第一步是不开机的「ROM 检查」；首选一加 12 的 ColorOS 14（配现在的安卓 14 vendor）；16、17 的厂商包要另配安卓 16 的模拟器 vendor。不绕过设备认证、账号锁、加密包，不分发厂商文件，提醒用户别把包刷进真手机。厂商 ROM 的虚拟机默认断网、单独一台。
-  - 「ROM 检查」：核心在 `rom/`（不能用安卓的类，电脑上用 `bench/android/tools/romcheck.sh` 跑同一份），App 这边是 `RomScan` 和 `RomCheckScreen`。规则都在 `RomRules.TABLE`，认得的名字在 `RomKnow`。「App 会自己处理 / 开机才知道 / 处理不了」三栏和能不能导入，都只由 `RomSlot.fate` 判断，别在界面里另写一套。哪个机型哪个版本开到过桌面写在 `RomKnow.BOOTED`，真机上看过才能加，手工加。
+  - 「ROM 检查」：核心在 `rom/`（不能用安卓的类，电脑上用 `bench/android/tools/romcheck.sh` 跑同一份），App 这边是 `RomScan`，三栏和报告画在 `RomCheckScreen.kt`，v166 起没有单独的页，就在导入页（`ImportScreen.kt`）里。规则都在 `RomRules.TABLE`，认得的名字在 `RomKnow`。「App 会自己处理 / 开机才知道 / 处理不了」三栏和能不能导入，都只由 `RomSlot.fate` 判断，别在界面里另写一套。哪个机型哪个版本开到过桌面写在 `RomKnow.BOOTED`，真机上看过才能加，手工加。
   - 开机前补属性（v163，没在真机试过）：`RomProps` 拿 `RomBase`（底座 vendor 的文件清单）对，指到没有的文件就清空或改指。能碰哪些只看 `RomProps.mayTouch`，锁状态、指纹签名、加密、账号、支付永远不行。换底座镜像要重新生成 `RomBase.java`：`romcheck.sh -b vendor.img` 先存到别处，再盖过去（直接重定向会先清空原文件，编不过）。
   - 系统这一边的内容从哪些目录来，只看 `RomRoots` 那一张单子（分区、里面套着的目录、fstab 里叠加和绑定的来源）；加新的检查也从它找，别自己拼路径。
   - 没读出来的写「不确定」，不能当成没有；文字里不能保证能开机。改了规则要重跑对照：Android 14 原版和能开机的 GSI 不能变红。
@@ -106,14 +106,14 @@
   - 换了 vendor、改了内核的 BPF 或文件系统选项，`RomKnow`、`RomPolicy` 要一起改。
   - **自己试**（没在真机试过）：`rom/RomTrial`（规矩，纯逻辑）、`rom/RomAdapt`（`vms/编号/adapt.json`），引擎里是 `trial*`、`adapt*`。这两个用了 org.json，`romcheck.sh` 不编它们。只有两种改动：停一个反复崩的组件、清空让程序一打开就退出的属性（`RomTrial.ABORTS`）；只在刚建的那台上自动试，用过的只给建议。
     - 界面在 `ui/RomTrialUi.kt`：询问、试的时候的详情页（`DetailMode.Trying`）、试完那张卡、短报告、`Route.Adapt`（每处一个开关）。凡是会开机的入口都要先看 `engine.trialAsk(c)`：平常开过一次就不算新的，再也不能自动试。要重开 App 的，用偏好 `trialNext` 带过去（`startOnOpen`）。
-    - 开发者选项「不带写死的停用名单」（`NO_STOPS_PREF`，默认关）是拿已经调好的一加出「知道答案的题」用的。
+    - 开发与测试里的「不带写死的停用名单」（`NO_STOPS_PREF`，默认关）是拿已经调好的一加出「知道答案的题」用的。
     - 一次开机只怪一个，先后写死：用户停的、手机杀的 → SELinux 严格 → 自己试。自己试的几次不带加速、新加速、还内存，所以轮不到怪它们；平常开机先怪系统文件直接映射（最新的），没带它才怪新加速，最后才是学到的改动。加新的自动重启、新的试验开关时要归到这个次序里，并在 `RomTrialEngineTest` 加一条组合。
     - 算数的最多 3 次，连不算数的最多 6 次（`RomTrial.STARTS`），什么原因的再开都算在里面。自己试的开机不走 `runVm` 里的循环，每次都回到 `start()` 末尾。
     - 能停谁由 `RomTrial.allowed` 和保护名单说了算，存着的文件读回来也要过一遍。崩在哪个组件只信系统服务自己记过的进程（`RomWhy.look`），改日志解析时 `RomWhyTest` 里冒充的几种要一起过。子进程能冒充 zygote：以前的系统服务又说话了，那次「重来」就不算（`RomWhy.fooled`）。
     - 什么时候能说「有效」「能用了」：`Boot.read()`（收到了系统日志）和 `Boot.watched`（到桌面后看了多久）都够才行。`mine` 只由 `RomTrial.handOver` 清掉，也就是虚拟机留着给用户用的那一刻；中途停下的一律是 `PAUSED`。
     - 正在试的那台不能进画面，`Routes.kt` 的 `Route.Screen` 统一挡；加新的入口不用另外判断，但按钮上要说明原因。
     - 备份的头里带 `adapt`（`RomAdapt.backup`、`restore`），只有能用的和用户关掉的，读回来照样过名单、对指纹。
-- **系统文件直接映射**（v164，开发者选项，`directMap`，默认 0，没在手机上跑过）：App 把常用的系统文件从镜像里解开、对齐，写成系统目录里的 `direct.bin`（一个系统最多 1.5 GB），内核用 `um_direct=1|2 um_direct_store=路径` 从手机存储直接映射。挑什么在 `rom/DirectPick`，写和核对在 `rom/DirectBuild`、`rom/DirectStore`，什么时候做、开机带不带在 `DirectMap`；电脑上用 `tools/DirectCli.java` 跑同一份。
+- **系统文件直接映射**（v164，开发与测试 → 内存，`directMap`，默认 0，没在手机上跑过）：App 把常用的系统文件从镜像里解开、对齐，写成系统目录里的 `direct.bin`（一个系统最多 1.5 GB），内核用 `um_direct=1|2 um_direct_store=路径` 从手机存储直接映射。挑什么在 `rom/DirectPick`，写和核对在 `rom/DirectBuild`、`rom/DirectStore`，什么时候做、开机带不带在 `DirectMap`；电脑上用 `tools/DirectCli.java` 跑同一份。
   - 绝不能读到错的内容：镜像文件的大小、时间、inode 对不上就整份不用；任何一步不对都不带参数，照老路开机。只有直接只读挂上的盘标「可靠」，APEX 不标。
   - 仓库跟着系统目录走，不属于哪一台：不进快照、备份、克隆；没有虚拟手机在用的系统，`DirectMap.prune` 会删掉它的那份。改了换镜像、删系统的流程，先调 `release` 或 `swapped`。
   - 只在 `VmEngine.quiet()` 时做。加新的后台活、新的测试，要让 `quiet()`（或 `measuring()`）知道，不然它会在旁边抢 CPU 和存储。次序：`stopAndWait` 在 `runVm` 最前面；`inject` 在 `injectAccel` 之后、拼附加内核参数之前；关机收尾里 `poke` 在 `VmService.update` 之前。
@@ -124,12 +124,17 @@
   - 文件、状态变了要走 `DirectMap.changed()`：设置里那两行看的是 `seq`，只发 `engine.changed()` 不会重算。
   - 命中数靠认内核 `cohost: profile` 里 `direct ptes …` 那一段（`DirectMap.STAT`）。内核那行改了写法，这里一起改；认不出只是少几个数。
   - 还在试的功能怎么自动关：数次数统一用 `BadBoots`，别再各写一套。用户自己重新选了就从头数。
-- **厂商系统：新加速（试验）**（v162，全都没在手机上跑过）：`MakerBoost.java`，开发者选项「厂商系统」一节，默认关，五档，高的带着低的：`cohost_pin=1 binder.wake_here=1` → `um_mremap_lazy=1` → `um_file_order=4` → `MemFlow`（空闲的内存随时还）→ 压缩内存（`vm.zram`）。连着两次没开起来自动全关，写进日志和摘要的「厂商新加速：」那行。
-  - 规矩：动内存管理、没上过手机的不能默认开；新参数加在单子最后一档，一档只多一样。`um_compact`、`erofs.bounce`、`ubd=merge`、`um_file_order_rw`、`um_erofs_cache=0` 没放进单子，要试写在附加内核参数里。
+- **厂商系统：新加速（试验）**（v162，全都没在手机上跑过）：`MakerBoost.java`，开发与测试 → 加速 →「厂商系统」一节，默认关，五档，高的带着低的：`cohost_pin=1 binder.wake_here=1` → `um_mremap_lazy=1` → `um_file_order=4` → `MemFlow`（空闲的内存随时还）→ 压缩内存（`vm.zram`）。连着两次没开起来自动全关，写进日志和摘要的「厂商新加速：」那行。
+  - 规矩：动内存管理、没上过手机的不能默认开；新参数加在单子最后一档，一档只多一样。`um_compact`、`erofs.bounce`、`ubd=merge`、`um_file_order_rw`、`um_erofs_cache=0` 没放进单子，要试写在启动参数里。
   - 厂商系统现在默认带 `cohost_park_us=0`（`RunMode.MAKER_PARK`，真机探针量过），盖过「少睡多等」的 150；普通系统没改。
   - 摘要里「滑动、手机内存、桌面性能账、图形上下文」四节由 `LogDigest.front` 挪到最前面；别处加新的节要算在总长里，不要再加长。
-- **新界面**（v149）没在真机试过。样稿数值都在 `ui/` 的 `Kit.kt`、`Components.kt`、`Theme.kt` 里，页面里不要再写颜色值、字号、圆角；琥珀色只表示「正在读、正在用」。没做的功能（Bootloader 等）不要放进界面。
+- **界面**（v149 的样子，v166 按样稿重排；v166 的没在真机看过）。样稿数值都在 `ui/` 的 `Kit.kt`、`Components.kt`、`Theme.kt` 里，页面里不要再写颜色值、字号、圆角，动效的时长在 `Theme.kt` 的 `Motion`；琥珀色只表示「正在读、正在用」。没做的功能（Bootloader 等）不要放进界面。
+  - 叫法：底栏是「设备、系统、设置」。没有「系统库」「实验室」「引擎与性能」「开发者选项」这几个名字了，对应「系统」「开发与测试」「设置 → 运行方式」「开发与测试」；「附加内核参数」在界面里叫「启动参数」，引擎的日志里还是老名字。说到手机自己的开发者选项时写明是「手机的」。老位置到新位置的表在 `android/README.md` 的 v166。
   - 开关点了要马上变：改完调 `AppState.refresh()`，那一块放在 `LiveTick` 里（参数没变的组件会被 Compose 跳过，停在旧样子）。选一项的行，标题加进 `SwitchRedrawTest`。
+  - 开发用的开关、测试入口只写在 `ui/DevTable.kt` 那一张表里：分组页、「改动过的」、「全部改回」、搜索都从它来，不要在页面里另写一行。别的页的搜索词写在 `ui/SettingsSearch.kt`；跳过去用 `AppState.jump(路由, "项 key/行名")`，那一行带同名的 `Modifier.flash`。改了一页的排法，这两处一起改，`DevTableTest` 会查位置在不在。
+  - 开着时改、要重启才生效的，走 `setNext(c, VmPending.X, 值)`，存在 `pending.json`，下次开机前才合进 `config`。正在用的看 `c`，改过以后的看 `c.after()`；不要直接写 `c.memMb` 这些再 `save()`。加一项要改 `VmPending`、`waiting()`（底部那条的字）和 `rememberWaitTag` 用到的地方。
+  - 换页用自己的 `AppState.go / back / jump` 和 `PageMove.kt`。页面里拦返回键用 `PageBack`，不用 `BackHandler`；等到了什么再退回去用 `AppState.backFrom(自己的路由)`，不然会多退一层。底部面板用 `SheetSpec`，底部滑出条用 `SlideBar`。
+  - 重启、关机前的那句话只在 `powerNote` 里写。`JourneyWalkTest` 从第一次打开点到搜索跳转，图在 `app/build/ui-shots/walk-*`；改了流程先跑它。截图测试里动效是关着的，动起来的样子只能在手机上看。
   - 读文件、问系统的放 `rememberOff`；跟着引擎走的值用 `derivedStateOf`，算出来一样就不重画。
   - 首页小图（`PhoneStill`）借渲染器的显示窗口取一帧：`VmGfx.hasSurface()` 不算它，摘要的「画面窗口」也跳过它（`VmEngine.realWindows`）。改 `vmgfx.cpp` 里「显示窗口」那两行日志时这里要一起改。
 - **信号栈不够**（补丁 0139，v148，待真机验证）：v147 关机最后一刻内核停了，「faults in the fault handler, its stack is full」。每个核 16 KB 的信号栈放不下第三层信号现场（一层约 4.7 KB）。`/proc/cohost` 的 `irqstack used` 是用过的最大值，接近 65536 就要再查。在信号处理路径上（`ipi_sig_handler`、`segv`、`um_tlb_sync`）加栈上的大变量前先看它。
@@ -167,7 +172,7 @@
   - 系统界面崩过一次（Vulkan 界面 + 分块渲染，HWUI「device lost」），原因没查到。再出现先看摘要的「原生崩溃」、`kgslpt: hosterr` 和 `kgslpt: note of pid`。
   - 改 `cohost: fault #`、`cohost: lost`、`kgslpt: lost/all/hosterr/note` 这些行时，`LogDigest.Faults` 和 `GpuPass.java` 要一起改。
   - 只在主力机（A830）上开过；备用机的 A740 没试过。
-  - 带直通开不了机时，先看日志里最早的 `cohost: fault #`，再看「开发者选项 → GPU 直通测试」的结果。
+  - 带直通开不了机时，先看日志里最早的 `cohost: fault #`，再看「开发与测试 → 测试 → GPU 直通测试」的结果。
   - `gpu-turnip.md` 和旧的 `gpu-passthrough.md`、`gpu-all-versions.md` 不一致时以它为准。
   - 改 vinit 里 `VMGPU FAIL`、`hwc3 fence patch`、`fps patch`、`gpu-hello`、`kgslpt:`、`vmbuf:` 这些行时，App 的解析要一起改。驱动、渲染器、内核、vinit 必须同一次打包。
 - **屏幕刷新率切换（v134）**：主力机自检里 120 ↔ 60 切换通过（一次），别的手机没试过。见 `android/docs/refresh-rate.md`；自检里有一项。

@@ -194,7 +194,7 @@ class GpuShotTest {
     e.current = null
     VmGfx.setForTest(0, null)
     restartVm(c)
-    assertTrue(AppState.dialog!!.confirm == "重启" && AppState.dialog!!.message == null)
+    assertTrue(AppState.dialog!!.confirm == "重启" && AppState.dialog!!.message == "没保存的内容会丢。")
     AppState.dialog = null
     store.prefs().edit().putString("gpuSoft." + c.id, CohostGuard.Note(System.currentTimeMillis(), c.id, GpuGuard.hungText(125_000, "启动动画")).toText()).commit()
     AppState.reset(Route.Detail(c.id))

@@ -15,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import java.io.File
 
@@ -71,17 +72,23 @@ private fun rememberNewFacts(): NewFacts? {
 }
 
 @Composable
+private fun FromBackup(pad: Dp) = LinkButton("从备份导入", { AppState.go(Route.ImportBackup) }, arrow = true, pad = pad)
+
+@Composable
 fun NewVmScreen() {
   val f = rememberNewFacts()
   val d = AppState.draft
+  val big = bigText()
   AppPage(
     header = {
+      // 字很大时标题要占满一行，「从备份导入」挪到下面第一行
       BackHeader("新建虚拟手机", sub = "选好系统就行，别的以后能改", trailing = {
-        LinkButton("从备份导入", { AppState.go(Route.ImportBackup) }, arrow = true, pad = 8.dp)
+        if (!big) FromBackup(8.dp)
       })
     },
     bottomBar = { LiveTick { CreateBar() } },
   ) {
+    if (big) item("backup") { FromBackup(Dim.Edge) }
     if (f != null) {
       // 要复制的那台删了：照样收着，底栏写着换一个
       val own = d.cloneFrom == null

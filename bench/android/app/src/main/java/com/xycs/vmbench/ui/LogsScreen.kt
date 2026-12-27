@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.BasicText
@@ -209,7 +210,17 @@ fun LogsScreen(c: VmConfig) {
     },
   ) {
     Filters(tab, setTab, if (mine) errs else 0, hist.count)
-    LiveTick { FailedNote(c, mine, hist.fails.isNotEmpty()) }
+    // 字很大时，没开成的原因就占了大半屏，日志没地方放：这时整段一起滚
+    val failed by remember(hist) { derivedStateOf { AppState.tick; failedHere(c, hist.fails.isNotEmpty()) } }
+    if (tab != 1 && tab != 3 && failed && bigText()) {
+      Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+        LiveTick { FailedNote(c, true) }
+        LiveTick { SummaryCard(c, mine, phase) }
+        key(tab == 2, mine, c.id) { ConsoleCard(c, mine, errorsOnly = tab == 2, Modifier.height(360.dp)) }
+      }
+      return@LogPageFrame
+    }
+    LiveTick { FailedNote(c, failed) }
     when (tab) {
       1 -> LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(bottom = 16.dp)) {
         item("sum") { LiveTick { SummaryCard(c, mine, phase) } }
@@ -317,14 +328,15 @@ private fun SummaryCard(c: VmConfig, mine: Boolean, phase: VmPhase) {
   }
 }
 
+private fun failedHere(c: VmConfig, hasFails: Boolean) = hasFails && engine.current?.id == c.id && !engine.isRunning(c) && engine.level == VmEngine.ERR
+
 /** 上次没开起来 / 意外停止的提示（只在这台是当前台、没在跑、而且存下了失败记录时） */
 @Composable
-private fun FailedNote(c: VmConfig, mine: Boolean, hasFails: Boolean) {
-  val e = engine
-  if (mine && hasFails && !e.isRunning(c) && e.level == VmEngine.ERR) {
+private fun FailedNote(c: VmConfig, show: Boolean) {
+  if (show) {
     Box(Modifier.padding(top = 10.dp)) {
       Callout(
-        "上次${lastFailWord(c)}：${failReason(e.status)}。日志已存进「历史」",
+        "上次${lastFailWord(c)}：${failReason(engine.status)}。日志已存进「历史」",
         Tone.Danger, Ic.Warn, CalloutStyle.Box, action = "分享" to { askShareLogs(c) },
       )
     }
