@@ -233,7 +233,7 @@ final class SystemImport {
     origin = "厂商包";
     String fs = checkFs(system());
     write(romFile(), rom.text());
-    if (!romReady()) throw new IOException("写下来的记录读不回来");  // 有 INFO 却用不了的，系统库里看不到，也删不掉
+    if (!romReady()) throw new IOException("写下来的记录读不回来");  // 有 INFO 却用不了的，「系统」页里看不到，也删不掉
     String line = line(rom.title(), fs, rom.bytes());
     write(new File(dir, "INFO"), line);  // 最后写：有它才算导入完
     SparseFiles.syncDir(dir);

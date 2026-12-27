@@ -8,7 +8,7 @@ import androidx.compose.runtime.Composable
 /** 改了的、还没用上的：给人看的一项一项；reopen = 普通重启没用，要重开 App */
 internal class Waiting(val words: List<String>, val reopen: Boolean)
 
-/** 没开着、正在自己试（它随时自己重启，会用上）时没有。要读文件，别在界面线程调 */
+/** 没开着、正在自己试（它随时自己重启，会用上）时没有 */
 internal fun waiting(c: VmConfig): Waiting? {
   val e = engine
   if (!e.isRunning(c) || e.shuttingDown || e.trialOn(c)) return null

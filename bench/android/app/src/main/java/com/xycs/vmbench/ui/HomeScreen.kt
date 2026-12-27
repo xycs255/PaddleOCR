@@ -349,7 +349,7 @@ private fun HomeResume() {
   }
 }
 
-/** 系统镜像在下 / 暂停着（和系统库里是同一张卡）；点卡片去看步骤 */
+/** 系统镜像在下 / 暂停着（和系统页里是同一张卡）；点卡片去看步骤 */
 @Composable
 private fun HomeDownload(creating: Boolean, ready: Boolean) {
   AppState.tick

@@ -206,7 +206,7 @@ private fun RowScope.Keys() {
   }, m, on = muted) else Spacer(m)
 }
 
-/** 测流畅度：开发者选项里打开了才显示。在测的时候写着进度（引擎的 smoothLabel）；点了先说明要多久、会做什么 */
+/** 测流畅度：「开发与测试 → 图形」里打开了才显示。在测的时候写着进度（引擎的 smoothLabel）；点了先说明要多久、会做什么 */
 @Composable
 private fun SmoothPart(close: () -> Unit) {
   if (!remember { store.prefs().getBoolean("smoothBtn", false) }) return

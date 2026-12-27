@@ -274,7 +274,7 @@ internal fun wayOut(t: DevHub.Trouble): (() -> Unit)? = when (t) {
 }
 
 /** 选了但这次开机没带上：参数太长放不下的，光重启没有用 */
-private fun restart(key: String) = if (engine.leftOut(key)) "启动参数太长，这次没放进去。删掉一些附加内核参数，再重启这台虚拟机" else "重启这台虚拟机后生效"
+private fun restart(key: String) = if (engine.leftOut(key)) "启动参数太长，这次没放进去。在「开发与测试 → 内核与启动」里删掉一些，再重启这台虚拟机" else "重启这台虚拟机后生效"
 
 internal fun turnSensors(c: VmConfig, on: Boolean) {
   engine.setSensors(c, on)

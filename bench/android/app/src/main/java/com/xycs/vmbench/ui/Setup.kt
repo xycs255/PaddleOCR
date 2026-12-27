@@ -136,7 +136,7 @@ object Setup {
     ) { begin(false) }
   }
 
-  /** 只是进「准备」页下载 / 重新下载系统镜像（首页的下载卡、系统库、存储页）：清掉上一次留下的状态，不跳转（调用方自己 go） */
+  /** 只是进「准备」页下载 / 重新下载系统镜像（首页的下载卡、系统页、存储页）：清掉上一次留下的状态，不跳转（调用方自己 go） */
   fun beginDownloadOnly() {
     vmId = null
     downloadOnly = true

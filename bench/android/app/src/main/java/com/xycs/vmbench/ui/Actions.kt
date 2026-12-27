@@ -54,12 +54,6 @@ fun stopVm(c: VmConfig) {
   AppState.confirm("关掉${c.name}？", "没保存的内容会丢。", "关机") { engine.shutdown() }
 }
 
-fun uptime(): String {
-  val s = if (engine.startedAt > 0) (android.os.SystemClock.elapsedRealtime() - engine.startedAt) / 1000 else 0
-  return if (s >= 3600) String.format(Locale.ROOT, "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
-  else String.format(Locale.ROOT, "%d:%02d", s / 60, s % 60)
-}
-
 /** 下载 / 导入的进度文字 */
 fun dlText(): String {
   val e = engine
@@ -70,14 +64,6 @@ fun dlText(): String {
   val secs = (android.os.SystemClock.elapsedRealtime() - e.dlStartedAt) / 1000.0
   val speed = if (secs > 1) String.format(Locale.ROOT, " · %.1f MB/s", (e.dlDone - e.dlStartBytes).coerceAtLeast(0) / 1048576.0 / secs) else ""
   return "下载 $pct%（${VmStore.sizeText(e.dlDone)} / ${VmStore.sizeText(e.dlTotal)}）$speed"
-}
-
-/** 没在下载时那一行：停在哪、为什么 */
-fun pausedText(): String {
-  val e = engine
-  val have = if (e.dlDone > 0) "已下 ${VmStore.sizeText(e.dlDone)}" else ""
-  val why = e.dlError ?: return have.ifEmpty { "还没开始下载" }
-  return if (have.isEmpty()) why else "$why · $have"
 }
 
 fun newVm() {

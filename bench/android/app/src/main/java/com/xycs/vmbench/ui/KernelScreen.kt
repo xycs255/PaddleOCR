@@ -21,7 +21,7 @@ import kotlinx.coroutines.delay
 // 「内核与启动」那一组里不是开关的两块：当前内核（只写真的）、启动参数（设置名 extraArgs，引擎的提示里叫「附加内核参数」）。
 // 开机选项在 DevTable.kt 那张表里。
 
-/** 内核版本文字：开过机才有引擎报的版本；没开过机不编，显示「—」（系统库和这一页共用） */
+/** 内核版本文字：开过机才有引擎报的版本；没开过机不编，显示「—」（系统页和这一页共用） */
 internal fun kernelVersionText(): String = kernelShort()?.removePrefix("Linux ") ?: "—"
 
 /** 当前内核：只列真的——内置、跟着 App 更新；KernelSU 是 LKM（APK 里带着 kernelsu.ko 才写已带上）；开过机才有内核版本 */

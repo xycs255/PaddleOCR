@@ -29,7 +29,7 @@ private fun PowerBody(c: VmConfig, close: () -> Unit) {
   }, Modifier.fillMaxWidth(), PillKind.Quit, height = Dim.ButtonBig)
   val reopen = restartNeedsReopen(c)
   val busy = if (reopen) relaunchBusy() else null
-  Txt(powerNote(reopen, busy), Ty.Body, p.grey)
+  Txt(powerNote(reopen, busy, waiting(c) != null), Ty.Body, p.grey)
   val restart = @Composable { m: Modifier ->
     PillButton(if (reopen && busy == null) "关机并重开" else "重启", {
       close()
@@ -52,10 +52,11 @@ private fun PowerBody(c: VmConfig, close: () -> Unit) {
   }
 }
 
-/** reopen = 改过要重开 App 才生效的图形设置；busy = 正在做的活，这时不能重开 */
-internal fun powerNote(reopen: Boolean, busy: String?): String = "没保存的内容会丢。" + when {
+/** 重启、关机前说的。reopen = 改过要重开 App 才生效的图形设置；busy = 正在做的活，这时不能重开；next = 有等着下次开机生效的设置 */
+internal fun powerNote(reopen: Boolean, busy: String?, next: Boolean): String = "没保存的内容会丢。" + when {
   busy != null -> "改过的图形设置这次还不会生效：要重开 App，可是正在$busy。"
   reopen -> "改过的图形设置要重开 App 才生效：会先正常关机，App 自己重开一次，再自动开这台。" + relaunchNote()
+  next -> "改过的设置这次一起生效。"
   else -> ""
 }
 

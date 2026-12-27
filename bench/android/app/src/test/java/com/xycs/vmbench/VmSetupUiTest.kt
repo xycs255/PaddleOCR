@@ -358,7 +358,11 @@ class VmSetupUiTest {
     // 去别的页再回来：展开着的、填过的都还在
     d.name = "工作"
     tap("别的系统")
-    assertEquals(Route.DownloadSystem, AppState.top)
+    has("导入手机上的文件")
+    AppState.sheet = null
+    idle(); tall()
+    AppState.go(Route.DownloadSystem)
+    idle(); tall()
     AppState.back()
     idle(); tall()
     assertEquals(listOf("60 Hz", "2 GB", "2 核", "400", "不装"), listOf("刷新率", "内存", "处理器", "显示大小", "Root").map(::picked))

@@ -87,7 +87,7 @@ private fun PerfSection(c: VmConfig) {
     ListGroup(Modifier.padding(top = 8.dp)) {
       ListRow(
         "运行方式", "所有虚拟手机共用，在 App 的设置里改", value = if (fast) "快速" else "安全", chevron = true, divider = false, modifier = Modifier.flash("perf/run"),
-        onClick = { AppState.jump(Route.AppSettings, "run") },
+        onClick = { AppState.jump(Route.AppSettings, RUN_AT) },
       )
     }
     if (engine.recoverySafe(c)) Callout(recoverySafeText(c), Tone.Warn, Ic.Info, CalloutStyle.Box)
@@ -191,17 +191,6 @@ private fun DataRows(c: VmConfig, running: Boolean) {
       )
     }
   }
-}
-
-/** 选刷新率（画面工具里用）：自动 + 手机这个分辨率下支持的 */
-internal fun chooseRefresh(c: VmConfig, onDone: () -> Unit) {
-  val v = engine.refreshView(c)
-  val hz = listOf(0) + v.choices.toList() + (if (c.refresh != 0 && c.refresh !in v.choices) listOf(c.refresh) else emptyList())
-  val names = hz.map { RefreshRate.name(it) + if (it != 0 && it !in v.choices) "（手机现在不支持，用 ${v.want} Hz）" else "" }
-  AppState.dialog = DialogSpec("屏幕刷新率", RefreshRate.text(v), "取消", cancel = null, items = names, selected = hz.indexOf(c.refresh), onPick = { i ->
-    if (hz[i] != c.refresh) engine.setRefresh(c, hz[i])
-    onDone()
-  })
 }
 
 /** 换系统：原版 + 导入的系统 + 「导入别的系统…」；开着不让换，换了要清空应用和文件（switchSystemConfirm 里确认） */

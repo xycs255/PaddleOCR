@@ -19,7 +19,7 @@ import androidx.compose.ui.unit.dp
 import java.util.Locale
 
 // 全部能下载的系统：官方 GSI、老安卓的官方模拟器镜像和第三方的清单（GsiCatalog）→ 一份的说明页（能不能开机、条款、大小）→ 下载 + 导入（GsiDownloads）→ 「用它新建虚拟手机」。
-// 入口：系统库的「全部」、新建页的「别的系统」、导入页、首页（有下载时）。
+// 入口：系统页的「全部」、新建页的「别的系统」、导入页、首页（有下载时）。
 
 private val gsi: GsiDownloads get() = engine.gsi
 

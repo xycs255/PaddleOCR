@@ -70,7 +70,7 @@ internal fun usedBy(names: List<String>): String = when (names.size) {
   else -> "${names.size} 台在用"
 }
 
-/** 系统库里先列几份：官方的每个安卓版本一份、能开机的，再加两家第三方的；装好了的、正在下的不列。14 已经有原版了 */
+/** 系统页里先列几份：官方的每个安卓版本一份、能开机的，再加两家第三方的；装好了的、正在下的不列。14 已经有原版了 */
 internal fun suggested(c: GsiCatalog, skip: Set<String>): List<CatalogRow> {
   val official = (c.entries.filter { it.google() && !it.gms } + c.images).filter { it.boot == GsiCatalog.Boot.OK && it.android != "14" }
     .distinctBy { it.android }.filter { it.id !in skip }.take(4)
@@ -191,7 +191,7 @@ internal fun ImageNowCard(ready: Boolean, modifier: Modifier, always: Boolean = 
   )
 }
 
-/** 取消下载系统镜像（系统库、正在创建页）：下了一半的删掉。after 在开始取消以后调 */
+/** 取消下载系统镜像（系统页、正在创建页）：下了一半的删掉。after 在开始取消以后调 */
 internal fun cancelImageConfirm(after: () -> Unit) {
   AppState.dialog = DialogSpec(
     "取消下载？", if (store.image.ready()) "已经下载的部分会删掉，现在的系统不受影响。" else "已经下载的部分会删掉，要用时得重新下。",
@@ -335,7 +335,7 @@ internal fun confirmDeleteGsi(entry: GsiEntry, done: () -> Unit) {
   }
 }
 
-/** 重新下载系统镜像（系统库的更多操作、存储页都从这里进）：进「准备」页重新下，新的全好了才换掉现在的。bytes = 现在占的大小 */
+/** 重新下载系统镜像（系统页的更多操作、存储页都从这里进）：进「准备」页重新下，新的全好了才换掉现在的。bytes = 现在占的大小 */
 internal fun redownloadImageConfirm(bytes: Long) {
   if (engine.downloading || engine.gsi.active) {
     AppState.host.toast("正在下载，等一下")
