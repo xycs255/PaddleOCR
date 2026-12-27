@@ -7,11 +7,19 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import java.io.File
 
-// 新建虚拟手机（v147 样稿 FNew）：系统、处理器、内存三个选项组，下面是名字、更多设置（Root、屏幕、上网、运行方式）、复制已有的一台，底部固定「创建」。
+// 新建虚拟手机：系统、屏幕、内存、处理器，下面是名字、复制已有的一台、更多设置（就地展开：Root、机型、显示大小、上网），底部固定「创建」。
+// 选了「复制已有的一台」就把系统和硬件收起来。运行方式是所有虚拟手机共用的，在 App 的设置里改。
 // 创建走 Setup.beginNew()，状态机在 CreatingScreen。要读文件、问系统的（有哪些系统、带了哪些 Root、空间）都在后台算好（NewFacts）。
 
 /** 「4 核 · 3 GB · 720p」；memMb = 0 是自动档（按手机内存算，厂商系统还看现在可用多少） */
@@ -75,13 +83,14 @@ fun NewVmScreen() {
     bottomBar = { LiveTick { CreateBar() } },
   ) {
     if (f != null) {
+      // 要复制的那台删了：照样收着，底栏写着换一个
+      val own = d.cloneFrom == null
       item("system") { SystemSection(f) }
       item("now") { LiveTick { OtherSystemNow() } }
-      if (d.cloneFrom == null) {
-        item("cpu") { CpuPart(d.cpus, true) { d.cpus = it } }
-        item("mem") { MemPart(d.memMb, d.system, true) { d.memMb = it } }
-      }
-      item("rest") { RestSection(f) }
+      item("screen") { Reveal(own) { ScreenSection() } }
+      item("mem") { Reveal(own) { MemPart(d.memMb, d.system, true) { d.memMb = it } } }
+      item("cpu") { Reveal(own) { CpuPart(d.cpus, true) { d.cpus = it } } }
+      item("rest") { LiveTick { RestSection(f) } }
     }
   }
 }
@@ -91,13 +100,26 @@ fun NewVmScreen() {
 @Composable
 private fun SystemSection(f: NewFacts) {
   val d = AppState.draft
+  val from = d.cloneFrom
   Column {
-    // 链接高 44，标题行 32：上下各多出 6
-    SectionTitle("系统", icon = Ic.Layers, top = 0.dp, trailing = { LinkButton("别的系统", ::otherSystems, arrow = true, pad = 0.dp) })
-    OptionGroup(
-      f.systems.map { Option(it.title, it.sub) }, if (d.cloneFrom != null) -1 else f.systems.indexOfFirst { it.key == d.system },
-      { pickSystem(f.systems[it].key) }, Modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp), label = "系统", vertical = true,
-    )
+    Reveal(from == null) {
+      Column {
+        // 链接高 44，标题行 32：上下各多出 6
+        SectionTitle("系统", icon = Ic.Layers, top = 0.dp, trailing = { LinkButton("别的系统", ::otherSystems, arrow = true, pad = 0.dp) })
+        OptionGroup(
+          f.systems.map { Option(it.title, it.sub) }, f.systems.indexOfFirst { it.key == d.system },
+          { pickSystem(f.systems[it].key) }, Modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp), label = "系统", vertical = true,
+        )
+      }
+    }
+    Reveal(from != null) {
+      // 收起来的那一下 from 已经空了，字还要在
+      val name = remember { from?.let { store.find(it)?.name } }
+      Column(Modifier.padding(horizontal = Dim.Edge)) {
+        Txt(if (name != null) "系统、处理器、内存、Root 和装好的应用都跟「$name」一样，不用再选。" else "要复制的那台已经删了。", Ty.Body, LocalPal.current.grey)
+        LinkButton("不复制了，自己选", { pickSystem(d.system) }, pad = 0.dp)
+      }
+    }
   }
 }
 
@@ -126,24 +148,36 @@ private fun OtherSystemNow() {
 
 @Composable
 private fun RestSection(f: NewFacts) {
+  AppState.tick
   val d = AppState.draft
   val src = d.cloneFrom?.let { store.find(it) }
   val vms = store.list()
+  val none = vms.isNotEmpty() && vms.all { engine.isRunning(it) }  // 只有一台、又开着：没有能复制的
+  var more by rememberSaveable { mutableStateOf(false) }
   Column(Modifier.padding(top = 12.dp)) {
-    if (src != null) Txt(
-      "系统、处理器、内存、Root 和装好的应用都跟「${src.name}」一样，不用再选。", Ty.Body, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge).padding(top = 4.dp, bottom = 4.dp),
-    )
     ListGroup {
-      ListRow("名字", value = d.name.ifBlank { "虚拟手机" }, icon = Ic.Pen, chevron = true, divider = src == null || vms.isNotEmpty(), onClick = ::askName)
-      if (src == null) ListRow(
-        "更多设置", value = (if (d.root == VmConfig.ROOT_NONE) "不装 Root" else ROOT_TITLES[ROOT_KEYS.indexOf(d.root).coerceAtLeast(0)]) + if (d.net) "、屏幕、上网" else "、不上网、屏幕",
-        icon = Ic.Settings, chevron = true, divider = vms.isNotEmpty(), onClick = { AppState.go(Route.NewHardware) },
+      ListRow("名字", value = d.name.ifBlank { "虚拟手机" }, icon = Ic.Pen, chevron = true, divider = d.cloneFrom == null || vms.isNotEmpty(), onClick = ::askName)
+      if (vms.isNotEmpty()) ListRow(
+        "复制已有的一台", value = src?.let { sayName(it.name) } ?: if (none) "先关机" else null, icon = Ic.Copy, chevron = true, divider = d.cloneFrom == null,
+        enabled = !none || src != null, onClick = { pickClone(f) },
       )
-      if (vms.isNotEmpty()) ListRow("复制已有的一台", value = src?.let { sayName(it.name) }, icon = Ic.Copy, chevron = true, divider = false, onClick = { pickClone(f) })
+      if (d.cloneFrom == null) OpenRow("更多设置", moreLine(d), more, Ic.Settings) { more = !more }
     }
-    Txt("定位、相机、传感器一开始都关着，建好后再改。", Ty.Body, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge).padding(top = 20.dp))
+    Reveal(more && d.cloneFrom == null) { MoreSection(f) }
+    Txt("定位、相机、传感器一开始都关着，建好后再改。", Ty.Body, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge).padding(top = 16.dp))
   }
 }
+
+/** 平常只写里面有什么；和平常不一样的（厂商的系统先不装 Root、不上网）要直接看得到 */
+private fun moreLine(d: Draft): String =
+  listOfNotNull(if (d.root == VmConfig.ROOT_NONE) "不装 Root" else null, if (d.net) null else "不上网").ifEmpty { listOf("Root、机型、上网") }.joinToString("、")
+
+/** 点一下就地展开的一行；箭头朝下 = 还有，朝上 = 收得起来 */
+@Composable
+private fun OpenRow(title: String, value: String, open: Boolean, icon: ImageVector? = null, onClick: () -> Unit) = ListRow(
+  title, if (bigText()) value else null, if (bigText()) null else value, icon = icon, divider = false, onClick = onClick, modifier = Modifier.semantics { stateDescription = if (open) "已展开" else "已收起" },
+  trailing = { AppIcon(if (open) Ic.Up else Ic.Down, null, LocalPal.current.grey, 20.dp) },
+)
 
 private fun askName() {
   val d = AppState.draft
@@ -157,7 +191,7 @@ private fun pickClone(f: NewFacts) {
   val d = AppState.draft
   val vms = store.list()
   val items = vms.map { v -> v.name + if (engine.isRunning(v)) "（开着，先关机）" else f.sizes[v.id]?.let { "（约 ${VmStore.sizeText(it)}）" } ?: "" } +
-    if (d.cloneFrom != null) listOf("不复制了，另选系统") else emptyList()
+    if (d.cloneFrom != null) listOf("不复制了，自己选") else emptyList()
   AppState.choose("复制哪一台", items, vms.indexOfFirst { it.id == d.cloneFrom }) { i ->
     val v = vms.getOrNull(i) ?: return@choose pickSystem(d.system)
     if (engine.isRunning(v)) {
@@ -169,31 +203,40 @@ private fun pickClone(f: NewFacts) {
   }
 }
 
-// ---------------- 更多设置 ----------------
+// ---------------- 屏幕、更多设置 ----------------
 
 @Composable
-fun NewVmHardwareScreen() {
-  val f = rememberNewFacts()
-  AppPage(header = { BackHeader("更多设置", sub = "建好以后都能再改") }) {
-    if (f != null) item("root") { RootSection(f) }
-    item("screen") {
-      val d = AppState.draft
-      ScreenParts(d.res, d.dpi, true, { if (VmStore.isFollow(d.res) != VmStore.isFollow(it)) d.dpi = 0; d.res = it }, { d.dpi = it })
-    }
-    item("kind") {
-      val d = AppState.draft
-      ListGroup(Modifier.padding(top = 8.dp)) {
-        ListRow("机型", "应用看到的是什么手机", value = DeviceModels.find(d.model)?.title ?: SAME_AS_SYSTEM, icon = Ic.Phone, chevron = true, divider = false, onClick = { chooseDraftModel(d) })
+private fun ScreenSection() {
+  val d = AppState.draft
+  var open by rememberSaveable { mutableStateOf(false) }
+  // 这台还没建：借一份不存盘的设置去问引擎能选哪些
+  val v = rememberOff<RefreshRate.View?>(null, d.system, d.refresh) {
+    engine.refreshView(VmConfig("new", File(store.root, "new")).also { it.system = d.system; it.refresh = d.refresh })
+  }
+  Column {
+    SectionTitle("屏幕", icon = Ic.Screen, hint = if (VmStore.isFollow(d.res)) "跟随手机" else "固定的，会留黑边")
+    if (v != null) RefreshPart(v.also { it.setting = d.refresh }) { d.refresh = it }
+    ListGroup { OpenRow("清晰度", if (VmStore.isFollow(d.res)) GuestGeometry.qualityLabel(VmStore.followQuality(d.res)) else "固定 " + VmStore.resText(d.res), open) { open = !open } }
+    Reveal(open) {
+      Column(Modifier.padding(bottom = 4.dp)) {
+        SharpPart(d.res, true) { to -> pickRes(d.res, to, { d.res = it }, { d.dpi = it }) }
+        Txt("以后改要重开 App。", Ty.Small, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge))
       }
     }
-    item("net") {
-      val d = AppState.draft
-      Column {
-        SectionTitle("网络")
-        ListGroup { ToggleRow("上网", "通过你的手机上网", d.net, { d.net = it }, leading = Ic.Globe, divider = false) }
-      }
+  }
+}
+
+@Composable
+private fun MoreSection(f: NewFacts) {
+  val d = AppState.draft
+  Column {
+    RootSection(f)
+    SectionTitle("显示大小", icon = Ic.Gauge)
+    DpiPart(d.res, d.dpi) { d.dpi = it }
+    ListGroup(Modifier.padding(top = 8.dp)) {
+      ListRow("机型", "应用看到的是什么手机", value = DeviceModels.find(d.model)?.title ?: SAME_AS_SYSTEM, icon = Ic.Phone, chevron = true, onClick = { chooseDraftModel(d) })
+      ToggleRow("上网", "通过你的手机上网", d.net, { d.net = it }, leading = Ic.Globe, divider = false)
     }
-    item("engine") { LiveTick { EngineSection() } }
   }
 }
 
@@ -209,13 +252,6 @@ private fun RootSection(f: NewFacts) {
     )
     if (!f.roots[sel]) Txt("这个安装包里没带 ${ROOT_TITLES[sel]}，创建时会改成不装 Root。", Ty.Small, LocalPal.current.grey, Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp))
   }
-}
-
-/** 运行方式是整个 App 一份，不是这台自己的；和「引擎与性能」里是同一个 */
-@Composable
-private fun EngineSection() = Column {
-  SectionTitle("运行方式", hint = "所有虚拟手机共用")
-  RunModeCards(null)
 }
 
 // ---------------- 底栏：创建 ----------------

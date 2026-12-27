@@ -251,6 +251,7 @@ final class SnapshotStore {
       SparseFiles.move(keepTmp, keep);
       SparseFiles.syncDir(dir(c));
     }
+    c.applyNext();  // 要在前面：上网跟着快照走，不能再被以前改的盖掉
     c.system = j.optString("system", c.system);
     c.root = j.optString("root", c.root);
     c.net = j.optBoolean("net", c.net);

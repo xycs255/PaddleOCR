@@ -198,7 +198,7 @@ class PagesShotTest {
     }
     go("$tag-transfer", Route.Detail(c.id), Route.Transfer(c.id))
     go("$tag-floating", Route.Detail(c.id), Route.Floating(c.id))
-    go("$tag-engine", Route.Detail(c.id), Route.Engine(c.id))
+    go("$tag-trouble", Route.Detail(c.id), Route.Trouble(c.id))
     go("$tag-selfcheck", Route.Detail(c.id), Route.SelfCheck(c.id))
     AppState.reset(Route.Detail(c.id))
     tools(tag, false)

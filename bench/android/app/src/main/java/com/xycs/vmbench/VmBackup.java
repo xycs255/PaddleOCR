@@ -91,6 +91,7 @@ final class VmBackup {
 
   /** 现在的状态：live 是虚拟机目录；或者某个快照（snap 不为空），那就用快照自己的系统和 Root */
   static void write(VmStore st, VmConfig c, SnapshotStore.Snap snap, OutputStream raw, SparseFiles.Progress pr) throws IOException {
+    c = c.after();  // 开着时也能导出快照：硬件写用户看到的那些
     File src = c.dir;
     String system = c.system, info, root = c.root;
     boolean net = c.net;

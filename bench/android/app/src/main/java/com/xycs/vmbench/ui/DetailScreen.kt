@@ -166,7 +166,7 @@ private fun DetailPhone(c: VmConfig, fact: State<VmFact>) {
       PhoneTop(c.name, on, on && engine.shuttingDown, otherRunning(c)?.name, waitingToStart(c), c.lastRun)
     }
   }
-  AppPage(header = { DetailHeader(c) }) {
+  AppPage(header = { DetailHeader(c) }, float = { PendingBar(c) }) {
     item("top") { PhoneTopBlock(c, top, fact) }
     item("notes") { PhoneNotes(c, top.on) }
     item("rows") { PhoneRows(c, fact) }
@@ -277,17 +277,14 @@ internal fun MemHintCard(c: VmConfig, modifier: Modifier = Modifier) {
   // 自动内存要问系统（binder），放后台
   val (m, total, auto) = rememberOff<Triple<MemHint?, Long, Long>>(Triple(null, 0L, 0L), c.id, AppState.tick) { Triple(engine.memHint(c), store.totalRamMb(), store.autoMb(c.system)) }
   if (m == null) return
-  val to = MemHint.advice(m.mem, auto, c.memMb == 0)
+  val to = MemHint.advice(m.mem, auto, c.after().memMb == 0)
   AppCard(modifier) {
     Txt("${m.text(c.name, total)}（${relTime(m.at)}）", Ty.Body)
     Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
       if (to >= 0) PillButton(MemHint.button(to, auto), {
-        if (!refuseModify(c)) {
-          c.memMb = to
-          c.save()
-          engine.memHintClear(c)
-          AppState.host.toast("「${c.name}」下次开机用 ${VmStore.memText(store.memMb(c))} 内存")
-        }
+        setNext(c, VmPending.MEM, to)
+        engine.memHintClear(c)
+        AppState.host.toast("「${c.name}」下次开机用 ${VmStore.memText(if (to == 0) auto else to.toLong())} 内存")
       }, Modifier.weight(1f), PillKind.Secondary) else Spacer(Modifier.weight(1f))
       LinkButton("知道了", { engine.memHintClear(c) })
     }
@@ -302,12 +299,13 @@ internal fun RecoveryCallout(c: VmConfig) {
   val running = e.isRunning(c)
   // 记着的办法存在文件里
   val (way, slow) = rememberOff<Pair<String?, Boolean>>(null to false, c.id, AppState.tick) { e.recoveryWay(c) to e.bootSlow(c) }
-  val sel = rememberOff<SelinuxMode.Record?>(null, c.id, c.selinux, AppState.tick) { if (c.selinux == SelinuxMode.STRICT) e.selinuxRecord(c) else null }
+  val sel = rememberOff<SelinuxMode.Record?>(null, c.id, c.after().selinux, AppState.tick) { if (c.after().selinux == SelinuxMode.STRICT) e.selinuxRecord(c) else null }
   Column(Modifier.padding(top = if (way != null || slow || sel != null) 12.dp else 0.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
     if (sel != null) Callout(
       sel.text() + "。${if (sel.cannot) "" else "先"}用宽容开，你选的没改", Tone.Neutral, Ic.ShieldCheck, CalloutStyle.Box,
       action = "再试严格" to {
         e.setSelinux(c, SelinuxMode.STRICT)
+        AppState.refresh()
         AppState.host.toast("下次开机再试严格")
       },
     )
@@ -339,15 +337,18 @@ private fun PhoneRows(c: VmConfig, fact: State<VmFact>) {
   val line = privacyLine(c, f.api)
   val tag = if (engine.isRunning(c)) inUseTag(Readings.now) else null
   val adapt = rememberTrial(c)?.let { adaptValue(it) }
+  val who = Identity.title(c.ident)
   ListGroup(Modifier.padding(top = 16.dp)) {
     ListRow(
       "隐私权限", line, icon = Ic.Eye, chevron = true, minHeight = 76.dp, inUse = tag,
       onClick = { AppState.go(Route.Privacy(c.id)) },
     )
     ListRow("系统", value = f.system, icon = Ic.Layers, chevron = true, onClick = { chooseSystem(c) { AppState.refresh() } })
+    ListRow("手机信息", value = who, icon = Ic.Phone, chevron = true, onClick = { AppState.go(Route.DeviceInfo(c.id)) })
     if (adapt != null) ListRow("App 自己改的地方", value = adapt, icon = Ic.Flask, chevron = true, onClick = { AppState.go(Route.Adapt(c.id)) })
     ListRow("快照", value = snapCountText(snaps), icon = Ic.History, chevron = true, onClick = { AppState.go(Route.Snapshots(c.id)) })
-    ListRow("设置", value = "硬件、Root、日志", icon = Ic.Gear, chevron = true, divider = false, onClick = { AppState.go(Route.VmSettings(c.id)) })
+    ListRow("设置", "屏幕、性能、系统、连接、数据", icon = Ic.Gear, chevron = true, onClick = { AppState.go(Route.VmSettings(c.id)) })
+    ListRow("出问题了", "发日志、自检", icon = Ic.Help, chevron = true, divider = false, onClick = { AppState.go(Route.Trouble(c.id)) })
   }
 }
 
@@ -468,13 +469,9 @@ private fun StatRows(c: VmConfig) {
   AppState.tick
   val e = engine
   val on = e.isRunning(c)
-  val hw = rememberOff("", c.id, c.cpus, c.memMb, c.res, c.lastRun) { store.summary(c) }
   val boot = if (on && e.bootedAfter > 0) "这次开机用了" to e.bootedAfter else "上次开机用了" to c.bootSec
-  val mode = runModeLabel()
   val kernel = if (on) kernelShort() else null
-  ListGroup(Modifier.padding(top = 4.dp)) {
-    ListRow("硬件", value = hw, icon = Ic.Chip, chevron = true, onClick = { AppState.go(Route.VmSettings(c.id)) })
-    ListRow("引擎与性能", value = mode, icon = Ic.Bolt, chevron = true, divider = kernel != null || boot.second > 0, onClick = { AppState.go(Route.Engine(c.id)) })
+  if (kernel != null || boot.second > 0) ListGroup(Modifier.padding(top = 4.dp)) {
     kernel?.let { ListRow("内核", value = it, icon = Ic.Terminal, divider = boot.second > 0) }
     if (boot.second > 0) ListRow(boot.first, value = "${boot.second} 秒", icon = Ic.Clock, divider = false)
   }

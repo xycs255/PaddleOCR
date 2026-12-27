@@ -182,7 +182,7 @@ class PhoneShotTest {
     AppState.reset(Route.Detail(c.id))
     var t = page()
     draw("$tag-off")
-    has(t, "已关机", "开机", "上次开机", "隐私权限", "定位 大概 · 相机 图片代替 · 传感器 关闭", "系统", "快照", "还没有", "硬件、Root、日志", "引擎与性能")
+    has(t, "已关机", "开机", "上次开机", "隐私权限", "定位 大概 · 相机 图片代替 · 传感器 关闭", "系统", "快照", "还没有", "手机信息", "屏幕、性能、系统、连接、数据", "出问题了")
     hasNot(t, "Bootloader", "截图", "进入手机")
     run(c)
     engine.rssMb = 3277
@@ -193,7 +193,7 @@ class PhoneShotTest {
     Readings.setForTest(Reading(LocRead.Coarse, locSince = System.currentTimeMillis() - 180_000))
     draw("$tag-on")
     draw("$tag-on-all", 1300)
-    has(t, "运行中", "已开机 2 小时 14 分", "进入手机", "重启", "关机", "装应用", "传文件", "截图", "全部", "处理器", "内存", "应用和数据", "Linux 7.2", "48 秒", "安全模式")
+    has(t, "运行中", "已开机 2 小时 14 分", "进入手机", "重启", "关机", "装应用", "传文件", "截图", "全部", "处理器", "内存", "应用和数据", "Linux 7.2", "48 秒")
     tap("全部")
     draw("$tag-tools")
     assertEquals(listOf("装应用", "传文件、剪贴板", "截图", "输入文字", "日志和命令行", "自检", "小窗"), AppState.dialog!!.items)
@@ -259,7 +259,7 @@ class PhoneShotTest {
     // ---- 设置 ----
     AppState.reset(Route.VmSettings(c.id))
     t = page()
-    has(t, "开着时硬件和系统不能改，先关机", "先关机", "处理器", "内存", "屏幕", "Root 和日志", "引擎与性能", "日志", "自检", "打开 App 时自动开机", "屏幕刷新率", "上网", "允许 adb 连接", "导出备份", "复制一台", "恢复出厂", "删除这台")
+    has(t, "先关机", "处理器", "内存", "屏幕", "图形", "运行方式", "Root", "SELinux", "手机信息", "打开 App 时自动开机", "刷新率", "上网", "允许 adb 连接", "导出备份", "复制一台", "恢复出厂", "删除这台")
     draw("$tag-set-on")
     off()
     c.memMb = 4096
@@ -289,7 +289,7 @@ class PhoneShotTest {
     engine.status = "开机失败：安卓开机要用的服务「zygote」反复退出（5 次），到不了桌面。没有可换的开机方式。请复制诊断摘要发给开发者"
     t = page()
     draw("$tag-failed")
-    has(t, "没开起来", "开到一半停了，\n系统服务反复退出", "停在第 5 步，共 6 步：准备运行应用", "再开一次", "停用模块再开", "恢复快照", "3 份", "看日志", "分享日志", "到不了桌面")
+    has(t, "没开起来", "开到一半停了，\n系统服务反复退出", "停在第 5 步，共 6 步：准备运行应用", "再开一次", "停用模块再开", "恢复快照", "3 份", "看日志", "把日志发给开发者", "到不了桌面")
     hasNot(t, "换个方式再开", "没有动", "Bootloader")
     tap("停用模块再开")
     draw("$tag-failed-modules")

@@ -158,6 +158,7 @@ private fun FailedStart(c: VmConfig, f: FailFacts, fact: State<VmFact>) {
       if (f.tried?.mine == true) Txt(TRY_ONCE, Ty.Small, p.grey, Modifier.padding(top = 8.dp))
       if (other != null) Txt("同时只能开一台，「${other.name}」现在开着", Ty.Small, p.grey, Modifier.padding(top = 8.dp))
       if (f.way != null) recoveryRetry(c).let { (t, go) -> LinkButton(t, go, pad = 0.dp) }
+      ShareLogs(c, PillKind.Secondary, Modifier.padding(top = 12.dp))
     }
     MemHintCard(c, Modifier.padding(top = 12.dp))
   }
@@ -175,8 +176,7 @@ private fun FailedRows(c: VmConfig, f: FailFacts, fact: State<VmFact>) {
     )
     if (f.snaps > 0) ListRow("恢复快照", value = "${f.snaps} 份", icon = Ic.History, chevron = true, onClick = { AppState.go(Route.Snapshots(c.id)) })
     ListRow("看日志", value = "哪一步出了错", icon = Ic.Terminal, chevron = true, onClick = { AppState.go(Route.Log(c.id)) })
-    ListRow("分享日志", value = if (logBusy) "正在整理…" else "发给系统作者或开发者", icon = Ic.Share, chevron = !logBusy, enabled = !logBusy, onClick = { shareDigest(c) })
-    ListRow("设置", value = "硬件、Root、系统", icon = Ic.Gear, chevron = true, divider = false, onClick = { AppState.go(Route.VmSettings(c.id)) })
+    ListRow("设置", value = "屏幕、性能、系统", icon = Ic.Gear, chevron = true, divider = false, onClick = { AppState.go(Route.VmSettings(c.id)) })
   }
 }
 
