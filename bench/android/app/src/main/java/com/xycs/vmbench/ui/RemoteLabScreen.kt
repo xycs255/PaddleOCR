@@ -22,25 +22,18 @@ import com.xycs.vmbench.labapp.LabControl
 import com.xycs.vmbench.labapp.LabSettings
 import com.xycs.vmbench.labapp.SessionInfo
 
-// 远程测试页（开发者选项 → 远程测试）：让云端助手通过私有 GitHub 仓库给这台手机发白名单测试命令。
+// 远程测试页（开发与测试 → 远程测试）：让云端助手通过私有 GitHub 仓库给这台手机发白名单测试命令。
 // 默认关闭，开关不存盘（App 重开、手机重启后都是关的）；开启要先勾选档位，经过开启前检查，只最长 15/30/60 分钟。
 
-/** 开发者选项里的入口：一行说明，会话开着时多一行「立即关闭」。没有不进二级页就能开的开关 */
+/** 「开发与测试」列表最后的入口行，会话开着时多一行「立即关闭」。没有不进二级页就能开的开关 */
 @Composable
 fun RemoteLabEntry() {
   val ctx = LocalContext.current.applicationContext
-  val info = LabUi.rememberInfo(watchOnly = true)   // 只旁观：打开开发者选项不会把 :lab 拉起来
+  val info = LabUi.rememberInfo(watchOnly = true)   // 只旁观：打开「开发与测试」不会把 :lab 拉起来
   val ctl = remember(ctx) { LabUi.control(ctx) }
-  SectionLabel("远程测试")
-  ListGroup {
-    ListRow(
-      "远程测试", "让云端助手通过你的私有仓库给这台手机发测试命令；默认关闭，每次开启都要手动确认",
-      value = LabText.phase(info.phase), chevron = true, divider = info.phase != SessionInfo.Phase.OFF, onClick = { AppState.go(Route.RemoteLab) },
-    )
-    if (info.phase != SessionInfo.Phase.OFF) {
-      ListRow("立即关闭远程测试", danger = true, divider = false, onClick = { ctl.stop() })
-    }
-  }
+  val on = info.phase != SessionInfo.Phase.OFF
+  ListRow("远程测试", value = LabText.phase(info.phase), icon = Ic.ExternalLink, chevron = true, divider = on, onClick = { AppState.go(Route.RemoteLab) })
+  if (on) ListRow("立即关闭远程测试", icon = Ic.Stop, danger = true, divider = false, onClick = { ctl.stop() })
 }
 
 @Composable

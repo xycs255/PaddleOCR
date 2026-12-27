@@ -12,7 +12,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.withContext
 
-// GPU 直通（实验）的界面：这台的设置里选图形，开发者选项的「GPU 直通测试」页。
+// GPU 直通（实验）的界面：这台的设置里选图形，「开发与测试」的「GPU 直通测试」页。
 // 能不能走、没成时怎么退回兼容图形，在 VmEngine 的 gpu… 几个方法和 GpuPass / GpuGuard 里；这里只显示和改选项。
 
 internal const val GPU_WARN = "这台虚拟手机里的所有应用都能直接访问手机的 GPU。只装信得过的应用"
@@ -92,7 +92,7 @@ internal fun gpuPassOn(c: VmConfig, last: GpuCheck.Report? = null) {
   }
   val cohost = RunMode.wantsCohostAll(e.runMode(), e.extraArgs().split(" "))
   if (!cohost && cohostPinned()) {
-    AppState.alert("要先改附加内核参数", "GPU 直通只能在同址模式下用，但「附加内核参数」里写了别的 cohost=。到「设置 → 开发者选项」里把它去掉再来。")
+    AppState.alert("要先改启动参数", "GPU 直通只能在同址模式下用，但「启动参数」里写了别的 cohost=。到「设置 → 开发与测试 → 内核与启动」里把它去掉再来。")
     return
   }
   AppState.confirm(
@@ -100,7 +100,7 @@ internal fun gpuPassOn(c: VmConfig, last: GpuCheck.Report? = null) {
     (if (last != null && last.bad() && !last.old) "${relTime(last.time)}的「${GpuCheck.TITLE}」没过：${last.summary()}。现在打开多半也不行。\n\n" else "") +
       GPU_WARN + "，出错时可能让整个手机卡住或重启。\n\n" +
       (if (cohost) "" else "它只能在快速模式（同址模式）下用，会一起换过去；运行方式对所有虚拟手机生效。\n\n") +
-      "下次开机生效。没开成会自动改回兼容图形（你自己中途停掉的不算），数据不受影响。建议先做一遍「开发者选项 → ${GpuCheck.TITLE}」。",
+      "下次开机生效。没开成会自动改回兼容图形（你自己中途停掉的不算），数据不受影响。建议先做一遍「开发与测试 → 测试 → ${GpuCheck.TITLE}」。",
     if (cohost) "打开" else "打开并换模式", danger = true,
   ) {
     if (!cohost) setRunModeUi(1)
@@ -109,7 +109,7 @@ internal fun gpuPassOn(c: VmConfig, last: GpuCheck.Report? = null) {
   }
 }
 
-/** 开发者选项里的「驱动调试选项」：空 = 不加 */
+/** 「开发与测试 → 图形」里的「驱动调试选项」：空 = 不加 */
 internal fun askGpuDebug() {
   AppState.ask(
     "GPU 直通驱动的调试选项", engine.gpuDebug(), "比如 nobin,noubwc",

@@ -2404,7 +2404,7 @@ public final class VmEngine {
     String applied = VmGfx.appliedFeatures();
     int am = 2;
     for (int m = 0; m < 3; m++) if (applied != null && gfxFeatures(m).equals(GpuPass.base(applied))) am = m;
-    post("渲染器：" + GFX_MODE_DESC[am] + (gfxModeStale() ? "（和开发者选项里选的不一样：要把 App 划掉重开）" : ""));
+    post("渲染器：" + GFX_MODE_DESC[am] + (gfxModeStale() ? "（和开发与测试里选的不一样：要把 App 划掉重开）" : ""));
     post(gfxSock != null ? "图形渲染器已就绪" : "注意：" + VmGfx.error() + "，图形服务会起不来");
     boolean sound = store.prefs().getBoolean("sound", true);
     String sndSock = VmSound.prepare(ctx, sound);
@@ -2461,7 +2461,7 @@ public final class VmEngine {
         List<RomAdapt.Item> with = rom == null ? new ArrayList<>() : adaptBoot(c);
         if (with == null) return "（自己试：手机存不进去，没有开）";
         java.util.Set<String> typed = Identity.typedProps(Arrays.asList(bootExtra.split("\\s+")));
-        if (rom != null && noStops()) note("开发者选项「" + NO_STOPS_TITLE + "」开着");
+        if (rom != null && noStops()) note("开发与测试「" + NO_STOPS_TITLE + "」开着");
         for (RomAdapt.Item i : with) note("这次开机" + i.act.title() + (i.state == RomAdapt.State.TRYING ? "（正在试）" : ""));
         String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(bootLean = lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed)),
             identPrepare(c, id, rom != null, gfxSock != null, d));
@@ -2991,7 +2991,7 @@ public final class VmEngine {
     post(exLine);
     String forkNote = RunMode.forkTuneNote(cmd);
     if (forkNote != null) {
-      String fl = "fork 实验开关：" + forkNote + "（只改同址 fork 的等待方式 / 宿主 mmap 次数；对比 /proc/umlstat 的 spawn_ns 和 tlb_mmaps，关掉在开发者选项）" + (co ? "" : "；注意：这次不是同址模式，这些参数不起作用");
+      String fl = "fork 实验开关：" + forkNote + "（只改同址 fork 的等待方式 / 宿主 mmap 次数；对比 /proc/umlstat 的 spawn_ns 和 tlb_mmaps，关掉在开发与测试）" + (co ? "" : "；注意：这次不是同址模式，这些参数不起作用");
       writeLog(fl);
       post(fl);
     }
@@ -3020,7 +3020,7 @@ public final class VmEngine {
       post(dn);
     }
     if (RunMode.bpfSkipOn(cmd)) {
-      String bl = "GSI 应急：vm.bpf_skip=1，vinit 会跳过 init 里的 exec_start bpfloader（不是修复：没有 bpf map / prog，联网多半不可用；开发者选项里的开关只管这一次开机，已自动关掉）";
+      String bl = "GSI 应急：vm.bpf_skip=1，vinit 会跳过 init 里的 exec_start bpfloader（不是修复：没有 bpf map / prog，联网多半不可用；开发与测试里的开关只管这一次开机，已自动关掉）";
       writeLog(bl);
       post(bl);
     }

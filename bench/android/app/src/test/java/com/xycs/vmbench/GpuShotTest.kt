@@ -23,7 +23,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
-/** GPU 直通：这台的设置里选图形、测试页、开发者选项的截图（app/build/ui-shots，gpu- 开头）；打开时要先确认 */
+/** GPU 直通：这台的设置里选图形、测试页、「测试」页的截图（app/build/ui-shots，gpu- 开头）；打开时要先确认 */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
@@ -133,11 +133,11 @@ class GpuShotTest {
     shot(root, "6-safe-mode")
     assertTrue(texts(root).contains("换成快速模式"))
     e.setRunMode(1)
-    // 附加内核参数写死了安全模式：不给「一起换」，说去哪改
+    // 启动参数写死了安全模式：不给「一起换」，说去哪改
     store.prefs().edit().putString("extraArgs", "cohost=off").commit()
     e.setGpuMode(c, GpuPass.STD)
     gpuPassOn(c)
-    assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.contains("附加内核参数"))
+    assertTrue(AppState.dialog!!.message!!, AppState.dialog!!.message!!.contains("「启动参数」"))
     assertFalse(c.gpuPass())
     AppState.dialog = null
     store.prefs().edit().remove("extraArgs").commit()
@@ -208,8 +208,8 @@ class GpuShotTest {
     e.gpuCheckSeq = 2
     shot(root, "9-running", 2673)
     e.gpuCheckBusy = false
-    AppState.reset(Route.AppSettings, Route.Developer)
-    shot(root, "10-developer", 17000)  // 新样子的行高一些，纸要长到能排下整页
+    AppState.reset(Route.AppSettings, Route.Developer, Route.DevGroup(DevPart.Test))
+    shot(root, "10-developer", 3600)
     val dev = texts(root)
     assertTrue(dev, dev.contains(GpuCheck.TITLE) && !dev.contains("GPU 转发自检"))
   }

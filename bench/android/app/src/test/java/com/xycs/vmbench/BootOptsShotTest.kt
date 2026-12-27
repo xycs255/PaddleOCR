@@ -118,7 +118,7 @@ class BootOptsShotTest {
     File(lib, "libumlandroid.so").createNewFile()
     store.ctx.applicationInfo.nativeLibraryDir = lib.path
     if (BootLoader.canPatch(store.ctx, VmConfig.ROOT_OFFICIAL)) BootLoader.patchKsu(store.ctx, c.dir, VmConfig.ROOT_OFFICIAL)
-    AppState.reset(Route.Detail(c.id), Route.Kernel)
+    AppState.reset(Route.Detail(c.id), Route.DevGroup(DevPart.Boot))
     shot(a, "kernel")
     AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
     shot(a, "settings")

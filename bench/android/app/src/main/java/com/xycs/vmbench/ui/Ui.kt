@@ -15,28 +15,22 @@ sealed interface VmRoute : Route {
 }
 
 sealed interface Route {
-  /** 四个底部导航页（设备 / 系统库 / 实验室 / 设置）：栈里只有 Home + 这一页 */
+  /** 三个底部导航页（设备 / 系统 / 设置）：栈里只有 Home + 这一页 */
   data object Home : Route
   data object Library : Route
-  data object Lab : Route
   data object AppSettings : Route
 
   data object Welcome : Route
   /** 建第一台、新建时的进度 */
   data object Preparing : Route
-  /** 新建虚拟手机（名字、系统、引擎、Root、硬件摘要合在一页） */
+  /** 新建虚拟手机（系统、屏幕、内存、处理器、名字，更多设置就地展开） */
   data object NewSystem : Route
-  /** 和 NewSystem 是同一页（硬件直接在那一页选） */
-  data object NewHardware : Route
-  /** 和 NewSystem 是同一页（更多设置就地展开） */
-  data object NewMore : Route
   /** 详情：运行中 / 已关机 / 开机中 / 开机失败，页面里按状态分 */
   data class Detail(override val id: String) : VmRoute
   data class Screen(override val id: String) : VmRoute
   data class VmSettings(override val id: String) : VmRoute
   /** 手机信息：型号、序列号、网卡地址…… */
   data class DeviceInfo(override val id: String) : VmRoute
-  data class Engine(override val id: String) : VmRoute
   /** 隐私权限：传感器、定位…… */
   data class Privacy(override val id: String) : VmRoute
   data class Ksu(override val id: String) : VmRoute
@@ -48,16 +42,16 @@ sealed interface Route {
   data class GuestFiles(override val id: String) : VmRoute
   /** 自检 */
   data class SelfCheck(override val id: String) : VmRoute
-  /** 开发者选项 → 同址逐项测试 */
+  /** 开发与测试 → 同址逐项测试 */
   data class CohostCheck(override val id: String) : VmRoute
-  /** 开发者选项 → GPU 直通测试 */
+  /** 开发与测试 → GPU 直通测试 */
   data class GpuCheck(override val id: String) : VmRoute
-  /** 开发者选项 → 内核能力 */
+  /** 开发与测试 → 内核能力 */
   data class KernelCheck(override val id: String) : VmRoute
-  /** 开发者选项 → 磁盘加密测速 */
+  /** 开发与测试 → 磁盘加密测速 */
   data class DiskCheck(override val id: String) : VmRoute
   data class Floating(override val id: String) : VmRoute
-  /** 出问题了：分享、看日志、自检放一起。现在先指到日志 */
+  /** 出问题了：分享、看日志、自检放一起 */
   data class Trouble(override val id: String) : VmRoute
   data class Log(override val id: String) : VmRoute
   data class LogFile(override val id: String, val path: String) : VmRoute
@@ -67,27 +61,26 @@ sealed interface Route {
   data object DownloadSystem : Route
   /** 清单里一份系统的说明，id 是 GsiCatalog 的 */
   data class SystemInfo(val id: String) : Route
-  /** 开发者选项里的「ROM 检查」：就是导入系统那一页 */
-  data object RomCheck : Route
   data object ImportBackup : Route
-  data object Kernel : Route
   data object Storage : Route
   data object Developer : Route
-  /** 开发与测试里的一组。现在先指到整页的开发者选项 */
+  /** 开发与测试里的一组 */
   data class DevGroup(val part: DevPart) : Route
+  /** 开发与测试 → 测试 → M0 基准：测速、两种模式的结果（以前底栏的「实验室」） */
+  data object Lab : Route
   data object Bench : Route
-  /** 开发者选项 → 性能探针 */
+  /** 开发与测试 → 性能探针 */
   data object KPerf : Route
-  /** 开发者选项 → 和真机对比 */
+  /** 开发与测试 → 和真机对比 */
   data object Gap : Route
-  /** 开发者选项 → 滑动测试 */
+  /** 开发与测试 → 滑动测试 */
   data object SlideTest : Route
   data object Help : Route
-  /** 设置 → 更多：声音、音量键、语言、电量 */
+  /** 设置 → 更多：声音、音量键、语言、电量、省内存 */
   data object MoreSettings : Route
-  /** 设置 → 关于：使用说明、版本 */
+  /** 设置 → 帮助和关于：使用说明、版本 */
   data object About : Route
-  /** 开发者选项 → 远程测试（默认关闭，开关不存盘） */
+  /** 开发与测试 → 远程测试（默认关闭，开关不存盘） */
   data object RemoteLab : Route
   /** 远程测试 → 令牌与密钥 */
   data object RemoteLabSecrets : Route
@@ -183,8 +176,8 @@ object AppState {
   /** 现在缩成画中画小窗了（VmActivity 里改）：画面页只留画面 */
   var inPip by mutableStateOf(false)
 
-  /** 底部导航的四页：显示导航条，返回键回首页 */
-  val tabs: Set<Route> = setOf(Route.Home, Route.Library, Route.Lab, Route.AppSettings)
+  /** 底部导航的三页：显示导航条，返回键回首页 */
+  val tabs: Set<Route> = setOf(Route.Home, Route.Library, Route.AppSettings)
 
   val top: Route get() = stack.last()
 
@@ -222,7 +215,7 @@ object AppState {
     stack.addAll(r)
   }
 
-  /** 切底部导航：栈变成 [首页] 或 [首页, r]，所以在系统库 / 实验室 / 设置按返回都回首页 */
+  /** 切底部导航：栈变成 [首页] 或 [首页, r]，所以在系统、设置按返回都回首页 */
   fun selectTab(r: Route) {
     stack.clear()
     stack.add(Route.Home)

@@ -88,7 +88,7 @@ class GsiShotTest {
   }
 
   private fun go(name: String, vararg r: Route, h: Int = 2673) {
-    AppState.reset(Route.Kernel)
+    AppState.reset(Route.DevGroup(DevPart.Boot))
     shot("0")  // 真的离开一次
     AppState.reset(*r)
     shot(name, h)

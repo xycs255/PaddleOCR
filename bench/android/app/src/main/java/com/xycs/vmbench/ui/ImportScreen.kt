@@ -323,7 +323,7 @@ internal object Importing {
 }
 
 /** 导入页就在最上面 */
-private fun onPage() = AppState.top == Route.Import || AppState.top == Route.RomCheck
+private fun onPage() = AppState.top == Route.Import
 
 /** 新建那一页的草稿换成用它 */
 private fun pickFor(id: String) {

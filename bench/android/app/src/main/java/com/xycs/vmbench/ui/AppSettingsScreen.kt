@@ -16,8 +16,11 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -28,14 +31,40 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
-// 设置（样稿 FSettings，底部导航的一页）：外观、虚拟手机开着时、存储、开发者选项、关于。声音、音量键、语言、电量在「更多」里。
+// 设置（底部导航的一页）：搜索、外观、虚拟手机开着时、运行方式、存储、开发与测试、帮助和关于。声音、音量键、语言、电量、省内存在「更多」里。
+// 搜索的表在 SettingsSearch.kt。加了新的一行，去那张表里写上它，这里写 Modifier.flash。
 // 开关都存在 prefs 里；存储总量、子进程限制在后台读。
 
 @Composable
 fun AppSettingsScreen() {
-  AppPage(header = { TopHeader("设置") }, reserveNav = true) {
-    item("look") {
+  var q by rememberSaveable { mutableStateOf("") }
+  val jumps = rememberJumpList()  // 只借它的滚动位置：开始搜、清空时回到最上面
+  val finding = q.isNotBlank()
+  fun type(s: String) {
+    if (s.isBlank() != q.isBlank()) jumps.state.requestScrollToItem(0)
+    q = s
+  }
+  PageBack(finding) { type("") }
+  AppPage(
+    header = {
       Column {
+        TopHeader("设置")
+        SearchField(q, ::type)
+      }
+    },
+    reserveNav = true, jumps = jumps,
+  ) {
+    if (finding) {
+      item("found") {
+        SearchResults(q) { h ->
+          if (h.route == Route.AppSettings) type("")  // 就在这一页：先把结果收起来，那一行才在
+          if (h.at.isEmpty()) AppState.go(h.route) else AppState.jump(h.route, h.at)
+        }
+      }
+      return@AppPage
+    }
+    item("look") {
+      Column(Modifier.flash("look/look")) {
         SectionTitle("外观", top = 0.dp)
         Appearance()
       }
@@ -47,12 +76,13 @@ fun AppSettingsScreen() {
       }
     }
     item("run") {
-      Column(Modifier.padding(bottom = 12.dp)) {
-        SectionTitle("运行方式", hint = "所有虚拟手机共用")
-        RunModeCards(null)
+      Column(Modifier.flash(RUN_AT)) {
+        SectionLabel("运行方式", hint = "所有虚拟手机共用")
+        LiveTick { RunModeCards(engine.active()) }
+        FootNote("下次开机生效。")
       }
     }
-    item("rest") { Rest() }
+    item("rest") { LiveTick { Rest() } }
   }
 }
 
@@ -100,16 +130,16 @@ private fun Swatch(color: Color, name: String, selected: Boolean, onClick: () ->
 @Composable
 private fun WhileOn() {
   ListGroup {
-    PrefToggle("keepOn", true, "屏幕常亮", null, Ic.Sun)
-    PrefToggle("fgService", true, "留在后台", "切走以后不容易被关掉", Ic.KeepAlive) {
+    PrefToggle("on", "keepOn", true, "屏幕常亮", null, Ic.Sun)
+    PrefToggle("on", "fgService", true, "留在后台", "切走以后不容易被关掉", Ic.KeepAlive) {
       if (it) AppState.host.requestNotifications()
       VmService.update(store.ctx)
     }
     ChildLimitRow()
-    PrefToggle("notifyBoot", true, "开机好了通知我", null, Ic.Bell) {
+    PrefToggle("on", "notifyBoot", true, "开机好了通知我", null, Ic.Bell) {
       if (it) AppState.host.requestNotifications()
     }
-    ListRow("更多", value = "声音、音量键、电量", icon = Ic.Settings, chevron = true, divider = false, onClick = { AppState.go(Route.MoreSettings) })
+    ListRow("更多", value = "声音、电量、省内存", icon = Ic.Settings, chevron = true, divider = false, onClick = { AppState.go(Route.MoreSettings) })
   }
 }
 
@@ -118,38 +148,40 @@ private fun WhileOn() {
 private fun ChildLimitRow() {
   val off = rememberOff<String?>(null, AppState.tick) { when (phantomLimitOff()) { true -> "已停用"; false -> NOT_OFF; null -> "读不到" } }
   val open = { AppState.host.openDevSettings() }
-  if (off == NOT_OFF) ListRow("停用子进程限制", "不然可能在后台被关掉", icon = Ic.ShieldCheck, trailing = { PillButton("去设置", open, kind = PillKind.Outline) })
-  else ListRow("停用子进程限制", "不然可能在后台被关掉", value = off, icon = Ic.ShieldCheck, chevron = true, onClick = open)
+  val m = Modifier.flash("on/limit")
+  if (off == NOT_OFF) ListRow("停用子进程限制", "不然可能在后台被关掉", icon = Ic.ShieldCheck, modifier = m, trailing = { PillButton("去设置", open, kind = PillKind.Outline) })
+  else ListRow("停用子进程限制", "不然可能在后台被关掉", value = off, icon = Ic.ShieldCheck, chevron = true, modifier = m, onClick = open)
 }
 
 private const val NOT_OFF = "没停用"
 
-/** 一行存在 prefs 里的开关；onSet 在存好以后调 */
+/** 一行存在 prefs 里的开关；onSet 在存好以后调。item 是它所在那一项的 key，搜索跳过来时闪它 */
 @Composable
 private fun PrefToggle(
-  key: String, def: Boolean, title: String, sub: String?, icon: ImageVector, divider: Boolean = true, onSet: (Boolean) -> Unit = {},
+  item: String, key: String, def: Boolean, title: String, sub: String?, icon: ImageVector, divider: Boolean = true, onSet: (Boolean) -> Unit = {},
 ) {
   val on = remember { mutableStateOf(store.prefs().getBoolean(key, def)) }
   ToggleRow(title, sub, on.value, {
     on.value = it
     store.prefs().edit().putBoolean(key, it).apply()
     onSet(it)
-  }, leading = icon, divider = divider)
+  }, leading = icon, divider = divider, modifier = Modifier.flash("$item/$key"))
 }
 
-// ---------------- 存储、开发者选项、关于 ----------------
+// ---------------- 存储、开发与测试、关于 ----------------
 
 @Composable
 private fun Rest() {
   AppState.tick
   // 总量要走一遍文件；下载、开关机前后才变
   val used = rememberOff<String?>(null, engine.downloading, engine.importingSys, engine.running()) { "已用 " + VmStore.sizeText(storageTotal()) }
+  val changed = devChanged().size
   Column {
     Box(Modifier.padding(horizontal = Dim.Edge).padding(top = 8.dp, bottom = 4.dp).fillMaxWidth().height(1.dp).background(LocalPal.current.line))
     ListGroup {
       ListRow("存储", value = used, icon = Ic.Disk, chevron = true, onClick = { AppState.go(Route.Storage) })
-      ListRow("开发者选项", icon = Ic.Code, chevron = true, onClick = { AppState.go(Route.Developer) })
-      ListRow("关于", value = "使用说明、版本", icon = Ic.Info, chevron = true, divider = false, onClick = { AppState.go(Route.About) })
+      ListRow("开发与测试", value = if (changed > 0) "改动过 $changed 项" else null, icon = Ic.Code, chevron = true, onClick = { AppState.go(Route.Developer) })
+      ListRow("帮助和关于", icon = Ic.Info, chevron = true, divider = false, onClick = { AppState.go(Route.About) })
     }
   }
 }
@@ -170,13 +202,20 @@ private fun storageTotal(): Long {
 
 @Composable
 fun MoreSettingsScreen() {
-  AppPage(header = { BackHeader("更多", sub = "虚拟手机开着时") }) {
+  AppPage(header = { BackHeader("更多", sub = "虚拟手机开着时，所有虚拟手机共用") }) {
     item("list") {
       ListGroup {
-        PrefToggle("sound", true, "声音", "从手机放出来，还不能录音。下次开机生效", Ic.Speaker)
-        PrefToggle("volKeys", true, "音量键给虚拟手机", "只在它的画面里和开机过程中有效，别的页面照常调手机音量。开机时连按三下音量下是 KernelSU 安全模式", Ic.VolumeUp)
-        PrefToggle(GuestDefaults.PREF_LOCALE, true, "语言和时区跟随手机", "下次开机生效。在虚拟手机里自己改过的不动", Ic.Globe)
-        PrefToggle(GuestDefaults.PREF_BATTERY, true, "电量跟随手机", "关掉后虚拟手机当作没有电池", Ic.Bolt, divider = false) { engine.phone.batterySwitched() }
+        PrefToggle("list", "sound", true, "声音", "从手机放出来，还不能录音。下次开机生效", Ic.Speaker)
+        PrefToggle("list", "volKeys", true, "音量键给虚拟手机", "只在它的画面里和开机过程中有效，别的页面照常调手机音量。开机时连按三下音量下是 KernelSU 安全模式", Ic.VolumeUp)
+        PrefToggle("list", GuestDefaults.PREF_LOCALE, true, "语言和时区跟随手机", "下次开机生效。在虚拟手机里自己改过的不动", Ic.Globe)
+        PrefToggle("list", GuestDefaults.PREF_BATTERY, true, "电量跟随手机", "关掉后虚拟手机当作没有电池", Ic.Bolt, divider = false) { engine.phone.batterySwitched() }
+      }
+    }
+    // 省内存、少卡顿：从 DevTable.kt 那张表来
+    for (s in DEV.filter { it.part == null }) item(s.key) {
+      Column {
+        SectionLabel(s.title!!)
+        DevRows(s)
       }
     }
   }
@@ -186,7 +225,7 @@ fun MoreSettingsScreen() {
 
 @Composable
 fun AboutScreen() {
-  AppPage(header = { BackHeader("关于") }) {
+  AppPage(header = { BackHeader("帮助和关于") }) {
     item("list") {
       val version = rememberOff("") { engine.version() }
       val phone = rememberOff("") { engine.deviceLine() }

@@ -17,7 +17,7 @@ fun RouteHost(r: Route) {
     Route.AppSettings -> AppSettingsScreen()
     Route.Welcome -> WelcomeScreen()
     Route.Preparing -> CreatingScreen()
-    Route.NewSystem, Route.NewHardware, Route.NewMore -> NewVmScreen()
+    Route.NewSystem -> NewVmScreen()
     is Route.Detail -> withVm(r.id) { DetailScreen(it) }
     is Route.Screen -> withVm(r.id) { c ->
       // 正在自己试的随时会自己重启，进去做的事会丢：从哪儿来的都送回它的页面看进度
@@ -28,7 +28,6 @@ fun RouteHost(r: Route) {
     }
     is Route.VmSettings -> withVm(r.id) { VmSettingsScreen(it) }
     is Route.DeviceInfo -> withVm(r.id) { DeviceInfoScreen(it) }
-    is Route.Engine -> withVm(r.id) { EngineScreen(it) }
     is Route.Privacy -> withVm(r.id) { PrivacyScreen(it) }
     is Route.Ksu -> withVm(r.id) { RootScreen(it) }
     is Route.Snapshots -> withVm(r.id) { SnapshotsScreen(it) }
@@ -44,13 +43,13 @@ fun RouteHost(r: Route) {
     is Route.Log -> withVm(r.id) { LogsScreen(it) }
     is Route.Trouble -> withVm(r.id) { TroubleScreen(it) }
     is Route.LogFile -> withVm(r.id) { LogFileScreen(it, r.path) }
-    Route.Import, Route.RomCheck -> ImportScreen()
+    Route.Import -> ImportScreen()
     Route.DownloadSystem -> DownloadSystemScreen()
     is Route.SystemInfo -> SystemInfoScreen(r.id)
     Route.ImportBackup -> ImportBackupScreen()
-    Route.Kernel -> KernelScreen()
     Route.Storage -> StorageScreen()
-    Route.Developer, is Route.DevGroup -> DeveloperScreen()
+    Route.Developer -> DeveloperScreen()
+    is Route.DevGroup -> DevGroupScreen(r.part)
     Route.Bench -> BenchScreen()
     Route.KPerf -> KPerfScreen()
     Route.Gap -> GapScreen()

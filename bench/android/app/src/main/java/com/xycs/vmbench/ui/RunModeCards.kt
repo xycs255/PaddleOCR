@@ -7,25 +7,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
-// 这台的「引擎与性能」：运行方式（全局的）、图形。
-// 运行方式是全局设置（engine.runMode），所有虚拟手机共用，下次开机生效。图形是每台自己的：兼容（gfxstream）或 GPU 直通（GpuPassUi.kt）。
+// 运行方式（设置里的一段）：快速 / 安全。是全局设置（engine.runMode），所有虚拟手机共用，下次开机生效。图形是每台自己的，在 GpuPassUi.kt。
 
-@Composable
-fun EngineScreen(c: VmConfig) {
-  AppPage(header = { BackHeader("引擎与性能", sub = "改了下次开机生效", who = c.name) }) {
-    item("run-label") { SectionTitle("运行方式", hint = "所有虚拟手机共用", top = 0.dp) }
-    item("run") { RunModeCards(c) }
-    item("gfx-label") { SectionLabel("图形", hint = "只管这台") }
-    item("gfx") { GpuModeCards(c) }
-    item("lab") {
-      ListGroup(Modifier.padding(top = 12.dp)) {
-        ListRow("去实验室对比", "同一组测试，看快速和安全差多少", icon = Ic.Flask, chevron = true, divider = false, onClick = { AppState.selectTab(Route.Lab) })
-      }
-    }
-  }
-}
-
-/** 两张运行方式卡（全局设置；新建的「更多设置」里 c = null）+ 「这次开机用的和选的不一样」提示 + 子进程限制提示 */
+/** 两张运行方式卡（c = 正开着的那台，没有是 null）+ 「这次开机用的和选的不一样」提示 + 子进程限制提示 */
 @Composable
 internal fun RunModeCards(c: VmConfig?) {
   AppState.tick  // 叶子自己读 tick：选了别的模式 / 开机状态变了都重画这一块

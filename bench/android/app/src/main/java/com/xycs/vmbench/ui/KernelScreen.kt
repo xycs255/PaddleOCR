@@ -18,33 +18,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
-// 内核与启动（样稿 S19）：当前内核（只写真的）、启动参数（和开发者选项里的「附加内核参数」是同一个设置 extraArgs）、
-// 开机选项（KernelSU 安全模式一次性、详细日志；SELinux 按虚拟机选，这里只说一声）。
+// 「内核与启动」那一组里不是开关的两块：当前内核（只写真的）、启动参数（设置名 extraArgs，引擎的提示里叫「附加内核参数」）。
+// 开机选项在 DevTable.kt 那张表里。
 
 /** 内核版本文字：开过机才有引擎报的版本；没开过机不编，显示「—」（系统库和这一页共用） */
 internal fun kernelVersionText(): String = kernelShort()?.removePrefix("Linux ") ?: "—"
 
-/** 启动参数写进 prefs 的 extraArgs（和开发者选项同一个，引擎开机时读它）；没变就不写 */
-private fun saveExtraArgs(text: String) {
-  val v = text.trim()
-  if (v == engine.extraArgs()) return
-  store.prefs().edit().putString("extraArgs", v).apply()
-  AppState.refresh()  // 离开这一页时才存的，退回去的那页已经画好了
-}
-
-@Composable
-fun KernelScreen() {
-  // 启动参数是多行输入框：键盘弹出时整页上移，别把输入框和下面的小标签盖住
-  AppPage(header = { BackHeader("内核与启动", sub = "所有虚拟手机共用，下次开机生效") }, imeSafe = true) {
-    item("cur") { KernelCurrent() }
-    item("args") { Column(Modifier.fillMaxWidth()) { KernelArgs() } }
-    item("opts") { Column(Modifier.fillMaxWidth()) { LiveTick { KernelBootOptions() } } }
-  }
-}
-
 /** 当前内核：只列真的——内置、跟着 App 更新；KernelSU 是 LKM（APK 里带着 kernelsu.ko 才写已带上）；开过机才有内核版本 */
 @Composable
-private fun KernelCurrent() {
+internal fun KernelCurrent() {
   val hasKsu = rememberOff<Boolean?>(null) { BootLoader.canPatch(store.ctx, VmConfig.ROOT_OFFICIAL) }
   Column(Modifier.fillMaxWidth()) {
     SectionTitle("内核", top = 0.dp)
@@ -65,47 +47,40 @@ private fun kernelTitle(version: String) = if (version == "—") "UML 内核" el
 /** 启动参数：一个多行等宽输入框，停手 400 毫秒就写进设置；离开这一页也会写。小标签点一下往后面加一个参数（已经有就不重复） */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun KernelArgs() {
+internal fun KernelArgs(modifier: Modifier = Modifier) {
   val p = LocalPal.current
-  var text by remember { mutableStateOf(engine.extraArgs()) }
+  var text by remember { mutableStateOf(BOOT_ARGS.get()) }
   val latest by rememberUpdatedState(text)
+  // 只存在这里改过的：刚退回去就点了「改回」时，这一页还没走完，不能把旧的又写回去
+  val saved = remember { arrayOf(text.trim()) }
+  fun save(s: String) {
+    val v = s.trim()
+    if (v == saved[0]) return
+    saved[0] = v
+    BOOT_ARGS.set(v)
+  }
   LaunchedEffect(text) {
     delay(400)
-    saveExtraArgs(text)
+    save(text)
   }
-  DisposableEffect(Unit) { onDispose { saveExtraArgs(latest) } }
+  DisposableEffect(Unit) { onDispose { save(latest) } }
   fun addToken(tok: String) {
     val have = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
     if (tok !in have) text = (have + tok).joinToString(" ")
   }
-  SectionTitle("启动参数", trailing = {
-    LinkButton("恢复默认", {
-      text = ""
-      saveExtraArgs("")
-    }, pad = 0.dp)
-  })
-  Column(Modifier.padding(horizontal = Dim.Edge)) {
-    AppTextField(text, { text = it }, "比如 loglevel=7", console = true, minLines = 3)
-    FlowRow(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-      for (k in listOf("panic=10", "debug", "nokaslr")) CommandChip(k, { addToken(k) }, accentPlus = true)
+  Column(modifier) {
+    SectionTitle(BOOT_ARGS.title, trailing = {
+      LinkButton("恢复默认", {
+        text = ""
+        save("")
+      }, pad = 0.dp)
+    })
+    Column(Modifier.padding(horizontal = Dim.Edge)) {
+      AppTextField(text, { text = it }, "比如 loglevel=7", console = true, minLines = 3)
+      FlowRow(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (k in listOf("panic=10", "debug", "nokaslr")) CommandChip(k, { addToken(k) }, accentPlus = true)
+      }
+      Txt("加在内置参数后面，空格分开；写了的比别处的开关优先（例如写了 cohost= 就不看运行方式）。日志和提示里叫「附加内核参数」。", Ty.Small, p.grey, Modifier.padding(top = 4.dp))
     }
-    Txt("加在内置参数后面，空格分开。下次开机生效，所有虚拟手机共用。里面写了的参数比运行模式优先（例如写了 cohost= 就按它的）。", Ty.Small, p.grey, Modifier.padding(top = 4.dp))
-  }
-}
-
-/** 开机选项：所有虚拟手机共用，下次开机生效。安全模式那个开关开机时由引擎取走写回关，所以跟着 tick 重读 */
-@Composable
-private fun KernelBootOptions() {
-  fun set(key: String, on: Boolean) {
-    store.prefs().edit().putBoolean(key, on).apply()
-    AppState.refresh()
-  }
-  SectionTitle("开机选项")
-  ListGroup {
-    ToggleRow("下次开机进 KernelSU 安全模式", "停用所有 KernelSU 模块，只触发一次；但模块以后也停着，要到管理器里重新打开。KernelSU 本身和 root 照常可用。没装 KernelSU 的用不上",
-      store.prefs().getBoolean(KsuSafeBoot.PREF, false), { set(KsuSafeBoot.PREF, it) })
-    ToggleRow("详细开机日志", "多记内核和 init 的调试信息，日志会长很多，开机可能变慢。平时的日志已经够用，排查完记得关",
-      store.prefs().getBoolean("verboseBoot", false), { set("verboseBoot", it) })
-    ListRow("SELinux", "每台虚拟机自己选严格还是宽容，在它的「设置」里", divider = false)
   }
 }

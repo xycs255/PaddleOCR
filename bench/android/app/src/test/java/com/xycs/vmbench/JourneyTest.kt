@@ -106,7 +106,7 @@ class JourneyTest {
   private fun shot(a: VmActivity, name: String) {
     // 同一页只改数据时，离屏画出来的还是上一帧：先切走再切回来
     val s = AppState.stack.toList()
-    AppState.reset(if (s.last() == Route.Kernel) Route.Library else Route.Kernel)
+    AppState.reset(if (s.last() == Route.DevGroup(DevPart.Boot)) Route.Library else Route.DevGroup(DevPart.Boot))
     idle()
     layout()
     AppState.stack.clear()

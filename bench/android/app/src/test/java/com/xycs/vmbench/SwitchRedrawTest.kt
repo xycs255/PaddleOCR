@@ -23,7 +23,7 @@ import java.io.File
 import java.time.Duration
 
 /**
- * 开关点了当场要变。真出过的毛病：开发者选项里点了没反应，退出去再进来才显示开着——设置当场就存好了，只是那一行没有重画
+ * 开关点了当场要变。真出过的毛病：开发与测试（那时叫开发者选项）里点了没反应，退出去再进来才显示开着——设置当场就存好了，只是那一行没有重画
  * （参数没变的组件会被 Compose 跳过）。这里把每一页的开关挨个点两下，看的是界面上的状态，不是存下来的值。
  * 不能在中间调 AppState.refresh()，那样什么都会重画，查不出来。
  */
@@ -70,7 +70,11 @@ class SwitchRedrawTest {
     AppState.reset(*r)
     idle()
     lay()
+    // 收着的一段先展开
+    nodes().filter { it.config.getOrNull(SemanticsProperties.StateDescription) == "已收起" && it.config.contains(SemanticsActions.OnClick) }.forEach(::click0)
   }
+
+  private fun dev(p: DevPart) = listOf(Route.AppSettings, Route.Developer, Route.DevGroup(p))
 
   private fun nodes(): List<SemanticsNode> {
     val out = ArrayList<SemanticsNode>()
@@ -123,8 +127,8 @@ class SwitchRedrawTest {
   @Test fun everySwitchMovesAtOnce() {
     val bad = ArrayList<String>()
     val pages = listOf(
-      listOf<Route>(Route.AppSettings), listOf(Route.AppSettings, Route.MoreSettings), listOf(Route.Lab),
-      listOf(Route.AppSettings, Route.Developer), listOf(Route.AppSettings, Route.Developer, Route.Kernel),
+      listOf<Route>(Route.AppSettings), listOf(Route.AppSettings, Route.MoreSettings),
+      dev(DevPart.Boot), dev(DevPart.Accel), dev(DevPart.Memory), dev(DevPart.Graphics), dev(DevPart.Test),
       listOf(Route.Detail(c.id), Route.VmSettings(c.id)),
       listOf(Route.Detail(c.id), Route.Privacy(c.id)), listOf(Route.Detail(c.id), Route.Transfer(c.id)),
       listOf(Route.Detail(c.id), Route.DeviceInfo(c.id)), listOf(Route.NewSystem),
@@ -136,43 +140,46 @@ class SwitchRedrawTest {
       println("${p.last()}：$n 个开关，${b.size} 次没变")
       bad += b
     }
-    assertTrue("开发者选项的开关没找全：${count[Route.Developer]}", count[Route.Developer]!! >= 15)
+    // 表里有几个（现在该显示的），页面上就有几个
+    for (p in DevPart.entries) {
+      val want = DEV.filter { it.part == p }.flatMap { it.rows }.filterIsInstance<DevToggle>().count { it.key != MemFlow.CACHE_PREF && it.key != MemFlow.TRIM_PREF }
+      assertEquals("「${p.title}」的开关", want, count[Route.DevGroup(p)])
+    }
     assertTrue("这台的设置的开关没找全", count[Route.VmSettings(c.id)]!! >= 4)
     assertEquals("点了没有当场变：\n" + bad.joinToString("\n"), 0, bad.size)
   }
 
   /** 选一项、填一项的行也一样 */
   @Test fun everyValueShowsAtOnce() {
-    show(Route.AppSettings, Route.Developer)
     val bad = ArrayList<String>()
     fun row(title: String) = nodes().last { it.config.contains(SemanticsActions.OnClick) && name(it) == title }
-    fun check(title: String, want: String, act: (DialogSpec) -> Unit) {
-      click0(row(title))
-      val d = AppState.dialog!!
-      AppState.dialog = null
-      act(d)
-      idle()
-      lay()
-      if (words(row(title)).none { it == want }) bad += "「$title」还是 ${words(row(title))}，该有「$want」"
-    }
-    check("附加内核参数", "loglevel=7") { it.onConfirm("loglevel=7") }
-    check("GPU 直通驱动的调试选项", "nobin") { it.onConfirm("nobin") }
-    for (t in listOf("运行模式", "渲染方式", RunMode.JIT_TITLE)) {
-      click0(row(t))
-      val d = AppState.dialog!!
-      AppState.dialog = null
-      val i = d.items!!.indices.first { it != d.selected }
-      d.onPick(i)
-      idle()
-      lay()
-      if (words(row(t)).none { it == d.items!![i] }) bad += "「$t」还是 ${words(row(t))}，该有「${d.items!![i]}」"
+    for (p in DevPart.entries) {
+      show(*dev(p).toTypedArray())
+      for ((s, e) in DEV.filter { it.part == p }.flatMap { s -> s.rows.map { s to it } }) {
+        if (e !is DevPick && (e !is DevText || e === BOOT_ARGS)) continue
+        val t = s.name(e)
+        click0(row(t))
+        val d = AppState.dialog!!
+        AppState.dialog = null
+        val want = if (e is DevPick) {
+          val i = d.items!!.indices.first { it != d.selected }
+          d.onPick(i)
+          e.text(i)
+        } else {
+          d.onConfirm("nobin")
+          "nobin"
+        }
+        idle()
+        lay()
+        if (words(row(t)).none { it == want }) bad += "「$t」还是 ${words(row(t))}，该有「$want」"
+      }
     }
     assertEquals(bad.joinToString("\n"), 0, bad.size)
   }
 
   /** 「系统文件直接映射」：选了马上变，说明里现在怎样也跟着变；关掉、再打开都一样，不用退出去再进来 */
   @Test fun theMappedFilesRowMovesAtOnce() {
-    show(Route.AppSettings, Route.Developer)
+    show(*dev(DevPart.Memory).toTypedArray())
     fun row() = nodes().last { it.config.contains(SemanticsActions.OnClick) && name(it) == RunMode.DIRECT_TITLE }
     fun wait(want: String) {
       for (i in 0 until 200) {
@@ -182,7 +189,7 @@ class SwitchRedrawTest {
       }
       throw AssertionError("该说「$want」，还是 ${words(row())}")
     }
-    assertTrue(words(row()).toString(), words(row()).any { it == "关" } && words(row()).any { "默认关" in it && "1.5 GB" in it })
+    assertTrue(words(row()).toString(), words(row()).any { it == "关" } && words(row()).any { "1.5 GB" in it && "快速模式" in it })
     for (i in listOf(1, 2, 0, 1, 0)) {
       click0(row())
       val d = AppState.dialog!!
@@ -199,7 +206,7 @@ class SwitchRedrawTest {
   /** 关着、以前准备好的还留着：点「删掉」，那一行和说明里的话当场就没了 */
   @Test fun deletingTheMappedFilesShowsAtOnce() {
     val f = File(store.image.dir, "direct.bin").apply { writeBytes(ByteArray(3 shl 20)) }
-    show(Route.AppSettings, Route.Developer)
+    show(*dev(DevPart.Memory).toTypedArray())
     fun row() = nodes().lastOrNull { it.config.contains(SemanticsActions.OnClick) && name(it) == "删掉「${RunMode.DIRECT_TITLE}」准备好的文件" }
     fun wait(there: Boolean) {
       for (i in 0 until 200) {
@@ -253,7 +260,8 @@ class SwitchRedrawTest {
     val id = c.id
     val pages = listOf(
       listOf<Route>(Route.Home), listOf(Route.Library), listOf(Route.Lab), listOf(Route.AppSettings), listOf(Route.AppSettings, Route.MoreSettings),
-      listOf(Route.AppSettings, Route.Developer), listOf(Route.AppSettings, Route.Developer, Route.Kernel), listOf(Route.AppSettings, Route.Storage),
+      listOf(Route.AppSettings, Route.Developer), dev(DevPart.Boot), dev(DevPart.Accel), dev(DevPart.Memory), dev(DevPart.Graphics), dev(DevPart.Test),
+      listOf(Route.AppSettings, Route.Storage),
       listOf(Route.Detail(id)), listOf(Route.Detail(id), Route.VmSettings(id)), listOf(Route.Detail(id), Route.Trouble(id)),
       listOf(Route.Detail(id), Route.Privacy(id)), listOf(Route.Detail(id), Route.Transfer(id)), listOf(Route.Detail(id), Route.DeviceInfo(id)),
       listOf(Route.Detail(id), Route.Ksu(id)), listOf(Route.Detail(id), Route.Snapshots(id)), listOf(Route.Detail(id), Route.SelfCheck(id)),

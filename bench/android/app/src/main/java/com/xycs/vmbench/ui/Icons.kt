@@ -37,6 +37,7 @@ private fun rect(x: Float, y: Float, w: Float, h: Float, r: Float) =
   else "M${x + r},$y h${w - 2 * r} a$r,$r 0 0,1 $r,$r v${h - 2 * r} a$r,$r 0 0,1 ${-r},$r h${2 * r - w} a$r,$r 0 0,1 ${-r},${-r} v${2 * r - h} a$r,$r 0 0,1 $r,${-r} z"
 
 object Ic {
+  val Search = icon(circle(11f, 11f, 6.5f), "m16 16 4.5 4.5")
   val Back = icon("m14.5 5-7 7 7 7")
   val Chevron = icon("m9.5 6 6 6-6 6")
   val Down = icon("m6 9.5 6 6 6-6")

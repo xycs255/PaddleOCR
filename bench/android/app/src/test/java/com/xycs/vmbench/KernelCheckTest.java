@@ -193,7 +193,7 @@ public class KernelCheckTest {
   @Test public void theJitIsOnlyOnInTheTest() {
     String len = "KC run bpf.jited_len \n", jit = "KC run bpf.jit \n", cb = "KC run bpf.callback \n", on = "KC begin api=0 rows=3\n" + len + jit + cb;
     String done = "KC done api=0 ok=3 fatal=0 part=0 skip=0 stuck=0 crash=0 off=0 ms=9\n" + EXIT, one = done.replace("ok=3", "ok=2").replace("part=0", "part=1");
-    String off = "只在这次测试里打开，平时开机默认关着（开发者选项「编译 bpf 程序」）";
+    String off = "只在这次测试里打开，平时开机默认关着（开发与测试「编译 bpf 程序」）";
     assertEquals("[没发现缺开机必需的（只查清单里的，不保证一定能开机）, 编译 bpf 程序、bpf 回调" + off + "]", ended(on + done).lines().toString());
     // 名字开头一样的另一项缺了，不相干
     KernelCheck.Report r = ended(on.replace(len, len + "KC miss part bpf.jited_len api=36-99 jited_prog_len=0 | x\n") + one);
