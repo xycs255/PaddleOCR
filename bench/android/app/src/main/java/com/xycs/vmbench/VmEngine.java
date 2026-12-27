@@ -2709,7 +2709,7 @@ public final class VmEngine {
     refreshVm = c.id;
     refresh.boot(c.id, c.refresh, table, how, hz);
     SystemImport s = store.gsiOf(c);
-    if (s != null && s.rom() != null) refresh.maker(store.prefs().getBoolean(GuestRefresh.PIN_PREF, true), store.prefs().getBoolean(GuestRefresh.ADOPT_PREF, true));
+    if (s != null && s.rom() != null) refresh.maker(store.prefs().getBoolean(GuestRefresh.PIN_PREF, true), store.prefs().getBoolean(GuestRefresh.ADOPT_PREF, true), store.prefs().getBoolean(GuestRefresh.HOLD_PREF, true));
   }
 
   /** vinit 的一行：hwc3 的补丁打上了没有 */

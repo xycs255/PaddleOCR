@@ -193,7 +193,7 @@ class DevTableTest {
     part(null, MemGive.PREF, VmEngine.LEAN_PREF)
     part(DevPart.Accel, MakerBoost.PREF, VmEngine.QUEUES_PREF)
     part(DevPart.Memory, MemFlow.CACHE_PREF, MemFlow.TRIM_PREF, MemAuto.PREF)
-    part(DevPart.Graphics, GuestRefresh.PIN_PREF, GuestRefresh.ADOPT_PREF, SlideWatch.WAIT_PREF)
+    part(DevPart.Graphics, GuestRefresh.PIN_PREF, GuestRefresh.ADOPT_PREF, GuestRefresh.HOLD_PREF, SlideWatch.WAIT_PREF)
     part(DevPart.Boot, VmEngine.NO_STOPS_PREF)
     // → 同址加速
     part(DevPart.Accel, *RunMode.ACCEL.map { it.pref }.toTypedArray(), "each")
@@ -325,6 +325,7 @@ class DevTableTest {
     has("以太网", "联网方式")
     has("清晰度", "画面大小和清晰度")
     has("实际的刷新率", GuestRefresh.ADOPT_TITLE)
+    has("按应用降", GuestRefresh.HOLD_TITLE)
     has("推后诊断", "滑动时推后诊断")
     has("停用名单", VmEngine.NO_STOPS_TITLE)
     has("多给内存", MemAuto.TITLE)
@@ -344,7 +345,7 @@ class DevTableTest {
   @Test fun searchOnThePage() {
     go(Route.AppSettings)
     type("120Hz")
-    texts().let { t -> assertTrue(t.toString(), "找到 3 项" in t && "屏幕刷新率" in t && "主力机 › 设置" in t && "外观" !in t) }
+    texts().let { t -> assertTrue(t.toString(), "找到 4 项" in t && "屏幕刷新率" in t && "主力机 › 设置" in t && "外观" !in t) }
     type("洗衣机")
     assertTrue("没找到。换个说法试试，比如「内存」「后台」。" in texts())
     type("自旋")

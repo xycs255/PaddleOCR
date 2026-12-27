@@ -198,7 +198,7 @@
   - 带直通开不了机时，先看日志里最早的 `cohost: fault #`，再看「开发与测试 → 测试 → GPU 直通测试」的结果。
   - `gpu-turnip.md` 和旧的 `gpu-passthrough.md`、`gpu-all-versions.md` 不一致时以它为准。
   - 改 vinit 里 `VMGPU FAIL`、`hwc3 fence patch`、`fps patch`、`gpu-hello`、`kgslpt:`、`vmbuf:` 这些行时，App 的解析要一起改。驱动、渲染器、内核、vinit 必须同一次打包。
-- **屏幕刷新率切换（v134）**：主力机自检里 120 ↔ 60 切换通过（一次），别的手机没试过。见 `android/docs/refresh-rate.md`；自检里有一项。
+- **屏幕刷新率切换（v134）**：主力机自检里 120 ↔ 60 切换通过（一次），别的手机没试过。见 `android/docs/refresh-rate.md`；自检里有一项。一加的系统自己按应用把 120 换成 90，v169 起默认不让它换（`romFpsHold`，`GuestRefresh.held`，没在真机试过，§2.7）。
 - **GSI 哪些版本能开机**（手机上的结果见上面「主力机上确认能开机的」，下面是当初读镜像得出的原因）：14 在云端开完过机；15 没发现挡路的；16 靠补丁 0074，还要补丁 0121（它的 libcutils 要 memfd 答得出 ASHMEM_GET_SIZE，否则 system_server 起不来）；17 靠补丁 0118（只对 netbpfload 报 6.6.100，它就不加载用回调的 `*@funcs.o`，解释器跑不了回调；退路 `um_bpf_uname=0`、`vm.bpf_skip=1`），v137 在手机上过了这一关，又停在 netd1shot（自检要 BPF 的 socket 存储，我们的内核以前分配不出来），v138 用补丁 0119 改了，后面它的 libui 又不认 API 34 vendor 的 gralloc 3，v139 由 vinit 改掉那个判断（`libui_patch()`），v142 在手机上确认（放视频用的媒体模块里还有一份，v167 改，没在手机上试过）；10–13 配 API 34 的 vendor 开不了（没有 34.0 的策略映射、没有 VNDK 34），这几版改用下一条的官方模拟器镜像。手机上有了结果，改 `gsi-catalog.json` 的 compat 一节（带谷歌套件的要单独说时写 `gmsBoot`、`gmsWhy`，两个一起）。清单里发出去的名字、构建号不能改（靠它们认已经装好的系统）；第三方的只收项目自己发布、或者项目自己点名的维护者发布的。
 - **安卓 10 到 13 用官方模拟器镜像**（13 在主力机上开过机，v142；10、11、12、12L 没开过）：system 和 vendor 是同一套，不要 Android 14 原版。目录里有 `API` 文件就是这种（`SystemImport.ownVendor`、`VmStore.apiOf` / `needsStock`）；vinit 里对应 `old_api`（29 到 33，别的是 0，走原来的路）。内核要带补丁 0120：没有 `vm.mmap_rnd_compat_bits`，这几版的 init 会一直重启。改 vinit 或内核配置后用真镜像跑 `KCONFIG=内核的.config android/vinit/old-test.sh`（也查 init 写不成就重启的 /proc/sys 文件），改 `sdcard.c` 后跑 `sdcard-test.sh`。GPU 直通和改刷新率在它们上不可用。
 - 其他还开着的：zygote 偶发 "poll failed"（#64）。

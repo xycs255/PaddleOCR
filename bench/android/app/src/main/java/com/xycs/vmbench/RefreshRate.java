@@ -23,6 +23,12 @@ final class RefreshRate {
    */
   static final long FLAP_MS = 20_000, DOWN_MAX_MS = 60_000;
 
+  /**
+   * {@link #patient}：手机降到 60 以上的某一档（120 → 90）要稳这么久才跟。省电和发热多半直接到 60，那时照旧很快就跟；
+   * 降到 90 的见过一次，几秒就回到了 120，跟下去以后要隔 5 秒以上才升得回来，这段时间里滑动都是一步长一步短。
+   */
+  static final long DIP_MS = 10_000;
+
   // ---- 设置和手机的情况 ----
 
   /** 0 = 自动，其余是选的那一档 */
@@ -46,6 +52,10 @@ final class RefreshRate {
   private int lastTarget;
   private long lastSwitch = Long.MIN_VALUE / 2, lastDown = Long.MIN_VALUE / 2;
   private long downNeed = STABLE_MS;
+  /** {@link GuestRefresh#HOLD_PREF} */
+  private boolean patient;
+  /** 手机短时间降到 60 以上的某一档又回来、没跟着降的有几次 */
+  private int dips;
 
   /** 59.94 → 60，119.88 → 120，120.00001 → 120；离谱的（0、负数、NaN）是 0 */
   static int round(float hz) {
@@ -127,6 +137,16 @@ final class RefreshRate {
     lastTarget = 0;
     lastSwitch = lastDown = Long.MIN_VALUE / 2;
     downNeed = STABLE_MS;
+    patient = false;
+    dips = 0;
+  }
+
+  void patient(boolean on) {
+    patient = on;
+  }
+
+  int dips() {
+    return dips;
   }
 
   /**
@@ -155,6 +175,7 @@ final class RefreshRate {
   private void note(long t) {
     int g = target();
     if (g != lastTarget) {
+      if (patient && visible && g == guest && lastTarget > BASE && lastTarget < guest) dips++;
       lastTarget = g;
       since = t;
     }
@@ -183,7 +204,7 @@ final class RefreshRate {
     }
     if (!visible) return -1;
     if (asked && setting != 0) return 0;
-    long wait = since + (g < guest ? downNeed : STABLE_MS) - t;
+    long wait = since + (g >= guest ? STABLE_MS : patient && g > BASE ? Math.max(downNeed, DIP_MS) : downNeed) - t;
     if (!asked) wait = Math.max(wait, lastSwitch + GAP_MS - t);
     return Math.max(wait, 0);
   }
@@ -238,6 +259,12 @@ final class RefreshRate {
     boolean maker, pin;
     /** 厂商系统：最近一次看到的，屏幕实际多少、按多少帧画（0 = 没看过）；看见它自己换过几次 */
     int seen, paint, drifts;
+    /** 不按应用降刷新率（{@link GuestRefresh#HOLD_PREF}）：在不在做、最近一次怎么样 */
+    boolean hold;
+    String held = "";
+    /** 画面在前台时看见虚拟机和手机不是同一档几次、最近一次怎么处理的；手机短时间降了又回来几次 */
+    int apart, dips;
+    String apartSaid;
 
     /** 看到的和以为的不一样 */
     boolean off() {
@@ -287,7 +314,15 @@ final class RefreshRate {
       if (v.drifts > 0) b.append("，自己换过 ").append(v.drifts).append(" 次");
     }
     if (v.problem != null) b.append("；没换成：").append(v.problem);
-    return b.append('\n').toString();
+    b.append('\n');
+    if (v.maker && v.how == LIVE && v.booted && (!v.pin || v.apart > 0)) {
+      b.append("虚拟机和手机：").append(v.apart == 0 ? "没看到对不上" : "看到 " + v.apart + " 次对不上，最近一次" + v.apartSaid);
+      if (v.dips > 0) b.append("；手机短时间降了又回来 ").append(v.dips).append(" 次，没跟");
+      if (v.hold) b.append("；不按应用降刷新率：").append("ours".equals(v.held) ? "厂商的设置定在同一档了" : "theirs".equals(v.held) ? "虚拟机里自己选过，没动" : "low".equals(v.held) ? "虚拟机开着省电，没动" : "还没做");
+      else if (!v.pin) b.append("；不按应用降刷新率：关");
+      b.append('\n');
+    }
+    return b.toString();
   }
 
   static String join(int[] a) {
