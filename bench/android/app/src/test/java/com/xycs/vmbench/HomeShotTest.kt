@@ -304,7 +304,7 @@ class HomeShotTest {
     engine.dlTotal = AndroidImage.ZIP_SIZE
     t = page()
     draw("home-download")
-    has(t, "系统镜像", "暂停")
+    has(t, "Android 14 原版", "正在下载", "取消", "暂停")
     engine.downloading = false
     engine.dlDone = 0
     close()

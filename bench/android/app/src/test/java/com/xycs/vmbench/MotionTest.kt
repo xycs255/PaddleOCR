@@ -27,6 +27,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -359,6 +360,22 @@ class MotionTest {
     c.noCapture = false
   }
 
+  /** 停在这台的页面上开机、开好：换了样子，内容照样在 */
+  @Test fun bootingInPlace() {
+    for (scale in listOf(0f, 1f)) {
+      open(scale)
+      AppState.go(Route.Detail(c.id))
+      step(600)
+      run(3)
+      step(600)
+      assertTrue(words(), words().contains("开机中") && words().contains("主力机"))
+      run()
+      step(600)
+      assertTrue(words(), words().contains("进入手机"))
+      close()
+    }
+  }
+
   // ---- 返回手势 ----
 
   private fun touch(p: Float, edge: Int = BackEventCompat.EDGE_LEFT) = BackEventCompat(0f, 400f, p, edge)
@@ -506,11 +523,16 @@ class MotionTest {
       AppState.jump(Route.Privacy(c.id), "ask/sensors")
       step(900)
       assertEquals(Route.Privacy(c.id), AppState.top)
+      // 那一行里等的是真的时钟；最多 1.5 秒，比 2 秒的兜底短，才说明是它自己清的
+      val t0 = System.nanoTime()
+      while (AppState.jumpTo != null && System.nanoTime() - t0 < 1_500_000_000L) real(50)
       assertNull("闪了就该清掉", AppState.jumpTo)
-      shot("flash-$scale")
+      step(48)
+      // (30, 900) 在闪的那一块里，(4, 900) 在它外面
+      shot("flash-$scale").let { assertNotEquals("该有底色", it.getPixel(4, 900), it.getPixel(30, 900)) }
       real(2500)
-      val b = shot("flash-done-$scale")
-      assertEquals("该淡没了", b.getPixel(4, 900), b.getPixel(30, 1180))
+      step(800)
+      shot("flash-done-$scale").let { assertEquals("该淡没了", it.getPixel(4, 900), it.getPixel(30, 900)) }
       AppState.reset()
       step(600)
     }
@@ -527,6 +549,39 @@ class MotionTest {
 
   private fun kit(tag: String) {
     open(0f)
+    // 我改过的页面在 360 宽下的样子：首页（正在下）、开机中、开着、工具面板、弹窗
+    engine.downloading = true
+    engine.dlWhat = "下载"
+    engine.dlDone = 312L shl 20
+    engine.dlTotal = AndroidImage.ZIP_SIZE
+    AppState.refresh()
+    step(200)
+    shot("home-$tag")
+    engine.downloading = false
+    engine.dlDone = 0
+    run(3)
+    AppState.go(Route.Detail(c.id))
+    step(300)
+    shot("booting-$tag")
+    run()
+    step(300)
+    shot("detail-$tag")
+    AppState.go(Route.Screen(c.id))
+    step(300)
+    fun press(what: String) {
+      nodes().first { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(what) == true && it.config.contains(SemanticsActions.OnClick) }.config[SemanticsActions.OnClick].action!!()
+      step(200)
+    }
+    press("展开按键条")
+    press("工具")
+    shot("tools-$tag")  // 面板要知道有多高才排，电脑上画一次才量
+    step(200)
+    assertTrue(words(), words().contains("输入文字"))
+    shot("tools-$tag")
+    press("收起工具，回到画面")
+    assertFalse(words().contains("输入文字"))
+    AppState.reset()
+    step(200)
     show = true
     a.setContent {
       AppTheme(a.resources.configuration.uiMode and 0x30 == 0x20) {

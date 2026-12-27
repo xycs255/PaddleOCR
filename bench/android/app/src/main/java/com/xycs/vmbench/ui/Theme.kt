@@ -257,10 +257,11 @@ object Motion {
   const val SHEET_IN = 240
   const val SHEET_OUT = 180
   const val BAR = 180
-  /** 展开收起 / 列表里多一行少一行 / 选中框滑过去 / 颜色换过去 */
+  /** 展开收起 / 列表里多一行少一行 / 选中框滑过去 / 开关拨过去 / 颜色换过去 */
   const val EXPAND = 180
   const val LIST = 220
   const val OPTION = 160
+  const val SWITCH = 120
   const val COLOR = 140
   /** 六步圆环画一格 / 图、圆环、图标之间换样子 / 进度条走到新位置 */
   const val RING = 200

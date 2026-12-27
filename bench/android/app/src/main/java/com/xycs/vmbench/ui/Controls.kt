@@ -88,7 +88,7 @@ import androidx.compose.ui.window.DialogProperties
 @Composable
 fun AppSwitch(checked: Boolean, onChange: ((Boolean) -> Unit)?, enabled: Boolean = true, modifier: Modifier = Modifier) {
   val p = LocalPal.current
-  val t = animateFloatAsState(if (checked) 1f else 0f, tween(120), label = "sw")
+  val t = animateFloatAsState(if (checked) 1f else 0f, tween(Motion.SWITCH), label = "sw")
   val visual = @Composable {
     Canvas(Modifier.size(52.dp, 32.dp)) {
       val f = t.value

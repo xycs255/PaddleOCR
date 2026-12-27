@@ -562,13 +562,13 @@ fun Pages() {
   val m = pages.move
   if (m != null) LaunchedEffect(m) { pages.run(m, density) }
   SideEffect { pages.bury(holder) }
-  Box(Modifier.fillMaxSize().background(p.bg).onGloballyPositioned { pages.host = it }) {
+  // 这个 Box 自己不写 fillMaxSize（里面的页面是满的）：写死了大小，页面里整块换掉时只重画不重排，电脑上的截图测试就是空的
+  Box(Modifier.background(p.bg).onGloballyPositioned { pages.host = it }) {
     for (e in pages.shown(top)) key(e.id) {
       val front = m?.front === e || pages.peek?.front === e
-      Box(Modifier.fillMaxSize().zIndex(if (front) 1f else 0f).then(moved(e, m, pages.peek)).then(if (e.leaving) Gone else Modifier).background(p.bg)) {
-        holder.SaveableStateProvider(e.id) {
-          CompositionLocalProvider(LocalPage provides e) { PageWithNav(e.route) }
-        }
+      val how = Modifier.zIndex(if (front) 1f else 0f).then(moved(e, m, pages.peek)).then(if (e.leaving) Gone else Modifier).background(p.bg)
+      holder.SaveableStateProvider(e.id) {
+        CompositionLocalProvider(LocalPage provides e) { PageWithNav(e.route, how) }
       }
     }
     if (m != null && !m.hold) {
@@ -585,12 +585,12 @@ internal val Gone = Modifier.pointerInput(Unit) {
 
 /** 一页；四个导航页下面是它自己的底部导航。导航先量，剩下的给页面 */
 @Composable
-private fun PageWithNav(r: Route) {
+private fun PageWithNav(r: Route, modifier: Modifier) {
   val isTab = r in AppState.tabs
   Layout({
     CompositionLocalProvider(LocalNavInset provides (if (isTab) Dim.Bottom else 0.dp)) { RouteHost(r) }
     if (isTab) BottomNav(r, Modifier.layoutId("nav"))
-  }, Modifier.fillMaxSize()) { ms, c ->
+  }, modifier.fillMaxSize()) { ms, c ->
     val loose = c.copy(minWidth = 0, minHeight = 0)
     val nav = ms.firstOrNull { it.layoutId == "nav" }?.measure(loose)
     val rest = (c.maxHeight - (nav?.height ?: 0)).coerceAtLeast(0)
