@@ -31,7 +31,10 @@ import java.util.regex.Pattern;
  * 一碰屏幕就取消正在编的那个，过一会儿再接着。也能由用户点「优化应用」马上开始。
  *
  * <p>哪些没编过以系统说的为准（{@code art dump}），不靠自己的记录：恢复出厂、恢复快照以后记录会比系统新。记录只管三件事：
- * 编不过的不再试（到应用或系统更新为止）、没有使用记录只做了校验的过一天再试、给人看的数字。
+ * 编不过的不再试（到应用或系统更新为止）、没有使用记录只做了校验的过一天再试、给人看的数字。/data 换掉的时候（恢复出厂、恢复快照）
+ * 由 {@link VmStore#adaptData} 删掉，复制一台不带过去。
+ *
+ * <p>安卓 13 及以前的编译停不下来，编的时候还占着装应用的锁：自动的不做，只在用户点了以后编。
  *
  * <p>用 {@code speed-profile}：有使用记录就编常用的那部分，没有就由系统自己退成 {@code verify}（只校验，不用再从 APK 里解开）。
  * {@code speed} 全编，占地方和内存没量过，不用。
@@ -67,6 +70,9 @@ public final class AppCompile {
 
     /** 多久没碰虚拟机的画面了（毫秒）；0 = 正按着，没碰过是很大的数 */
     long quiet();
+
+    /** 虚拟机在放声音：看视频、听歌的时候不碰屏幕，也算有人用 */
+    boolean playing();
 
     /** 现在不能打扰虚拟机的原因（测试、快照、复制、关机……）；null = 可以 */
     String busy();
@@ -147,6 +153,14 @@ public final class AppCompile {
   /** 虚拟机自己用到这么多就不算闲（只在自动的停了一会儿以后看，不然量到的是我们自己） */
   static final int CPU_BUSY = 40;
   private static final long CPU_AFTER = 15_000;
+  /** 自动的一口气编这么久就歇一下：CPU 只有停着的时候才量得准，也让手机散散热 */
+  static final long SPELL = 300_000, REST = 20_000;
+  /** 热过以后至少凉这么久：不然会贴着热的那条线一停一编 */
+  static final long COOL = 300_000;
+  /** 开机后看哪些没编过之前，先等这么久没碰：系统要把每个应用都查一遍，查起来停不下 */
+  static final long PEEK_QUIET = 30_000;
+  /** 能中途取消的头一个版本（安卓 14） */
+  static final int CAN_CANCEL = 34;
   /** 手机存储至少剩这么多 MB；用户点的时候没插电至少要这么多电 */
   static final long PHONE_FREE = 2048;
   static final int LEVEL = 15;
@@ -166,6 +180,8 @@ public final class AppCompile {
   static final int THREADS = 2, THREADS_MANUAL = 4;
 
   static String meminfo = "/proc/meminfo", data = "/data";
+  /** 应用目录所在的分区，看哪些应用自己带着 odex */
+  static String[] parts = {"/system", "/system_ext", "/product", "/data"};
 
   // ---- 记录 ----
 
@@ -258,6 +274,8 @@ public final class AppCompile {
     final Set<String> icons = new HashSet<>();
     /** 应用启动时系统记的行（只有 OPPO、一加、realme 的系统有） */
     final List<String> starts = new ArrayList<>();
+    /** 旁边有 odex 或者 vdex 的应用目录 */
+    final Set<String> oats = new HashSet<>();
     /** 系统肯说每个应用编成什么样 */
     boolean told;
   }
@@ -267,6 +285,8 @@ public final class AppCompile {
    * 包和版本：停用了的不列。
    */
   static String lookScript() {
+    StringBuilder oat = new StringBuilder();
+    for (String p : parts) oat.append(' ').append(p).append("/*app/*/oat/*/*dex");
     return "echo \"==sdk\"; getprop ro.build.version.sdk\n"
         + "echo \"==sys\"; getprop ro.build.fingerprint; getprop ro.build.date.utc; cmd package list packages --apex-only --show-versioncode 2>/dev/null | grep '[.]android[.]art '\n"
         + "echo \"==pkg\"; cmd package list packages -e -f --show-versioncode 2>/dev/null\n"
@@ -274,8 +294,9 @@ public final class AppCompile {
         + "echo \"==home\"; cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null\n"
         + "echo \"==ime\"; settings get secure default_input_method 2>/dev/null\n"
         + "echo \"==start\"; logcat -d -s Quality:I 2>/dev/null | grep -F 'Odex status' | tail -n 400\n"
+        + "echo \"==oat\"; ls -d" + oat + " 2>/dev/null\n"
         + "echo \"==art\"\n"
-        + "if [ \"$(getprop ro.build.version.sdk)\" -ge 34 ]; then cmd package art dump 2>/dev/null; else dumpsys package dexopt 2>/dev/null; fi\n"
+        + "if [ \"$(getprop ro.build.version.sdk)\" -ge " + CAN_CANCEL + " ]; then cmd package art dump 2>/dev/null; else dumpsys package dexopt 2>/dev/null; fi\n"
         + "echo \"==end\"";
   }
 
@@ -325,6 +346,9 @@ public final class AppCompile {
         case "start":
           if (START.matcher(l).matches()) k.starts.add(l);
           break;
+        case "oat":
+          if (l.indexOf("/oat/") > 0) k.oats.add(l.substring(0, l.indexOf("/oat/")));
+          break;
         case "art":
           if (l.startsWith("path:")) files++;
           if (l.startsWith("[") && l.endsWith("]") && NAME.matcher(l.substring(1, l.length() - 1)).matches()) {
@@ -337,7 +361,7 @@ public final class AppCompile {
             App a = k.apps.get(pkg);
             k.told = true;
             // 只看主 APK、主指令集：拆出来的包里可能没有代码，用不着的指令集系统也不编，算进来就永远编不完
-            if (a == null || files > 1 || k.sdk >= 34 && !l.contains("[primary-abi]")) break;
+            if (a == null || files > 1 || k.sdk >= CAN_CANCEL && !l.contains("[primary-abi]")) break;
             int r = rank(m.group(1));
             a.rank = a.known ? Math.min(a.rank, r) : r;
             a.known = true;
@@ -381,27 +405,31 @@ public final class AppCompile {
    * 系统会报「Failed to parse compiler filter」。换成 verify；每次开机厂商脚本会再设一遍。
    */
   String compileScript(String pkg, int sdk, int threads) {
-    boolean art = sdk >= 34;
-    return "mem() { while read -r k v u; do if [ \"$k\" = MemAvailable: ]; then m=$((v / 1024)); break; fi; done <" + meminfo + "; }\n"
+    boolean art = sdk >= CAN_CANCEL;
+    // 时间看开机以来的秒数，不数圈数：每圈要起一个 sleep，忙的时候一圈比 stepMs 长得多，会拖过宿主那边的时限
+    return "now() { read -r n u </proc/uptime; n=${n%%.*}; }\n"
+        + "mem() { while read -r k v u; do if [ \"$k\" = MemAvailable: ]; then m=$((v / 1024)); break; fi; done <" + meminfo + "; }\n"
         + "m=99999; mem; echo \"mem=$m\"\n"
         + "set -- $(stat -f -c '%a %S' " + data + " 2>/dev/null) 0 4096; f=$(($1 / (1048576 / $2))); echo \"free=$f\"\n"
         + "[ \"$m\" -ge " + memStart + " ] && [ \"$f\" -ge " + dataFree + " ] || exit 0\n"
         + "[ \"$(getprop pm.dexopt.shared)\" = skip ] && setprop pm.dexopt.shared verify\n"
         + (art ? "t=$(getprop dalvik.vm.background-dex2oat-threads); [ -z \"$t\" ] && setprop dalvik.vm.background-dex2oat-threads " + threads + "\n" : "")
         + "cmd package compile " + (art ? "-v -p PRIORITY_BACKGROUND " : "") + "-m speed-profile " + pkg + " >log 2>&1 & c=$!\n"
-        + "i=0; w=; x=0\n"
+        + "now; b=$n; w=; x=0\n"
         + "while kill -0 $c 2>/dev/null; do\n"
-        + "  if [ -z \"$w\" ]; then mem; if [ -f stop ]; then w=stop; elif [ \"$m\" -lt " + memStop + " ]; then w=mem; elif [ $i -ge " + limitSec * 1000 / stepMs + " ]; then w=time; fi; fi\n"
+        + "  now\n"
+        + "  if [ -z \"$w\" ]; then mem; if [ -f stop ]; then w=stop; elif [ \"$m\" -lt " + memStop + " ]; then w=mem; elif [ $((n - b)) -ge " + limitSec + " ]; then w=time; fi; fi\n"
         + (art ? "  if [ -n \"$w\" ] && [ $x = 0 ]; then j=$(sed -n 's/.*art cancel \\([0-9a-f-]*\\).*/\\1/p' log | head -n 1); [ -n \"$j\" ] && cmd package art cancel $j 2>/dev/null | grep -q cancelled && x=1; fi\n" : "")
-        + "  [ $i -ge " + (limitSec + 60) * 1000 / stepMs + " ] && { w=stuck; kill $c; break; }\n"
-        + "  sleep " + stepMs / 1000.0 + "; i=$((i + 1))\ndone\n"
+        + "  [ $((n - b)) -ge " + (limitSec + 60) + " ] && { w=stuck; kill $c; break; }\n"
+        + "  sleep " + stepMs / 1000.0 + "\ndone\n"
         + "wait $c; echo \"rc=$?\"; echo \"stop=$w\"\n"
         + (art ? "[ -z \"$t\" ] && setprop dalvik.vm.background-dex2oat-threads ''\n" : "")
         + "echo ==log; tail -c 100000 log";
   }
 
+  /** LOST：脚本没跑起来、系统服务不在，不怪这个应用 */
   static final class Out {
-    enum Kind { OK, SAME, NO_CODE, STOPPED, LOW_MEM, LOW_DISK, FAILED, STUCK }
+    enum Kind { OK, SAME, NO_CODE, STOPPED, CANCELLED, LOW_MEM, LOW_DISK, FAILED, STUCK, LOST }
 
     Kind kind = Kind.FAILED;
     String filter = "", why = "";
@@ -415,7 +443,7 @@ public final class AppCompile {
   Out parseOut(String pkg, String s) {
     Out o = new Out();
     String stop = "", fin = "", err = "", sec = "", rc = "";
-    boolean log = false, low = false, bare = false, done = false;
+    boolean log = false, low = false, bare = false, done = false, gone = false;
     for (String raw : s.split("\n")) {
       String l = raw.trim();
       if (!log) {
@@ -442,11 +470,14 @@ public final class AppCompile {
       else if (l.equals("Success")) fin = "PERFORMED";
       else if (l.startsWith("Failure") || l.startsWith("Error") || l.contains("Exception")) {
         if (err.isEmpty()) err = l;
+      } else if (l.startsWith("cmd: ")) {  // cmd 自己的话：找不到服务、说到一半系统服务没了
+        gone = true;
+        if (err.isEmpty()) err = l;
       }
     }
     if (rc.isEmpty()) {  // 没开始编
-      o.kind = o.mem >= 0 && o.mem < memStart ? Out.Kind.LOW_MEM : o.free >= 0 && o.free < dataFree ? Out.Kind.LOW_DISK : Out.Kind.FAILED;
-      o.why = o.kind == Out.Kind.FAILED ? "脚本没跑完" : "";
+      o.kind = o.mem >= 0 && o.mem < memStart ? Out.Kind.LOW_MEM : o.free >= 0 && o.free < dataFree ? Out.Kind.LOW_DISK : Out.Kind.LOST;
+      o.why = o.kind == Out.Kind.LOST ? "脚本没跑完" : "";
       return o;
     }
     o.begun = true;
@@ -458,8 +489,10 @@ public final class AppCompile {
     else if (stop.equals("stop")) o.kind = Out.Kind.STOPPED;
     else if (stop.equals("mem")) o.kind = Out.Kind.LOW_MEM;
     else if (stop.equals("stuck")) o.kind = Out.Kind.STUCK;
+    else if (gone && fin.isEmpty() && stop.isEmpty()) o.kind = Out.Kind.LOST;
+    else if (stop.isEmpty() && fin.equals("CANCELLED")) o.kind = Out.Kind.CANCELLED;  // 厂商的系统自己也会取消
     o.why = stop.equals("time") || stop.equals("stuck") ? "编了 " + limitSec / 60 + " 分钟还没完" : !err.isEmpty() ? LogDigest.cut(err, 120)
-        : fin.equals("CANCELLED") ? "被系统取消了" : fin.isEmpty() ? "系统没说结果（退出码 " + rc + "）" : "系统说没编成";
+        : fin.isEmpty() ? "系统没说结果（退出码 " + rc + "）" : "系统说没编成";
     return o;
   }
 
@@ -487,16 +520,21 @@ public final class AppCompile {
   /** 上次编完（或取消）、上次看完的时刻 */
   private long lastRun = Long.MIN_VALUE / 2, lookAt;
   private long holdUntil;
+  /** 上次看到手机热的时刻；中间没歇过、连着编了多久 */
+  private long hotAt = Long.MIN_VALUE / 2, spell;
   private String holdWhy = "";
   private int sdk;
   private List<App> queue = new ArrayList<>();
   /** 这次开机里编成过的和什么时刻：再看一遍时系统还说没编过，就是编了没用，不再试 */
   private final Map<String, Long> fresh = new HashMap<>();
-  /** 编到一半内存不够、停过几次 */
+  /** 编到一半内存不够、被系统取消，停过几次 */
   private final Map<String, Integer> heavy = new HashMap<>();
   /** 这次开机里看到的启动（整行，去重）；{没编过的次数, 总次数}在 book.boots 最后一项 */
   private final Set<String> starts = new LinkedHashSet<>();
   private final long[] boot;
+  /** 这次开机头一眼：没编过的有几个，其中自己带着 odex 或 vdex、系统却没用上的 */
+  private int raw = -1;
+  private final List<String> unused = new ArrayList<>();
 
   AppCompile(String vm, File dir, Io io) {
     this.vm = vm;
@@ -513,6 +551,7 @@ public final class AppCompile {
     fails = 0;
     looked = false;
     holdUntil = 0;
+    hotAt = Long.MIN_VALUE / 2;
     book.apps.values().removeIf(r -> r.kind.equals(Rec.FAIL));
     fresh.clear();
     heavy.clear();
@@ -565,14 +604,20 @@ public final class AppCompile {
     if (stopped) return line;
     if (!manual && !io.auto()) return "自动编译关着";
     if (!manual && io.desk() < SETTLE) return "到桌面满 " + SETTLE / 60_000 + " 分钟再开始";
+    if (cannotStop()) return "这个安卓版本编着的时候停不下来，不自动编，要编就自己点";
     String b = io.busy();
     if (b != null) return b;
     if (io.quiet() < (manual ? QUIET_MANUAL : QUIET)) return manual ? "你在用虚拟机，停手几秒后接着编" : "你在用虚拟机，停手 " + QUIET / 60_000 + " 分钟后接着编";
+    if (!manual && io.playing()) return "虚拟机在放声音";
     Phone p = io.phone();
     if (!manual && !p.plugged) return "等手机充电";
     if (manual && !p.plugged && p.level >= 0 && p.level < LEVEL) return "电量低于 " + LEVEL + "%，充上电再编";
     if (!manual && p.saver) return "手机开着省电模式";
-    if (p.hot >= (manual ? RomTrial.TOO_HOT : RomTrial.HOT)) return "手机有点热，等它凉下来";
+    if (p.hot >= (manual ? RomTrial.TOO_HOT : RomTrial.HOT)) {
+      hotAt = io.now();
+      return "手机有点热，等它凉下来";
+    }
+    if (io.now() - hotAt < COOL) return "手机刚热过，再凉几分钟";
     if (p.tight) return "手机内存紧张";
     if (p.freeMb >= 0 && p.freeMb < PHONE_FREE) return "手机存储不到 " + PHONE_FREE / 1024 + " GB";
     if (running) return null;
@@ -581,12 +626,17 @@ public final class AppCompile {
     return null;
   }
 
+  /** 自动的不做：安卓 13 及以前没有取消，用户一碰也停不下来，而且编的时候别的应用装不了 */
+  private boolean cannotStop() {
+    return !manual && sdk > 0 && sdk < CAN_CANCEL;
+  }
+
   void run() throws InterruptedException {
     io.nap(Math.max(0, SETTLE - io.desk()));
     String said = "";
     while (io.alive()) {
       boolean peek = !looked && !manual && !paused && !stopped && io.auto() && io.desk() >= SETTLE;
-      if (peek && (io.busy() != null || io.quiet() < SlideWatch.QUIET_MS)) {  // 开机后看一眼不用充电，只给滑动和测试让路
+      if (peek && (io.busy() != null || io.quiet() < PEEK_QUIET)) {  // 开机后看一眼不用充电，只给用户和测试让路
         io.nap(5_000);
         continue;
       }
@@ -602,7 +652,8 @@ public final class AppCompile {
           }
         }
         said = why;
-        io.nap(paused || stopped || !manual && !io.auto() ? 600_000 : manual ? 2_000 : 20_000);
+        spell = 0;
+        io.nap(paused || stopped || !manual && !io.auto() || cannotStop() ? 600_000 : manual ? 2_000 : 20_000);
         continue;
       }
       said = "";
@@ -618,6 +669,11 @@ public final class AppCompile {
         finish();
         io.nap(600_000);
         continue;
+      }
+      if (!manual && spell > SPELL) {
+        spell = 0;
+        io.nap(REST);
+        continue;  // 歇过了，条件重新看
       }
       one(a);
       if (!looked) io.nap(5_000);
@@ -700,6 +756,7 @@ public final class AppCompile {
       while (book.boots.size() > 5) book.boots.remove(0);
     }
     List<App> q = new ArrayList<>();
+    int no = 0;
     for (App a : k.apps.values()) {
       Rec r = book.apps.get(a.name);
       if (r != null && !r.ver.equals(a.ver)) {
@@ -708,10 +765,14 @@ public final class AppCompile {
       }
       a.order = order(a, k, cold);
       if (k.told && !a.known || a.name.equals("android")) continue;  // 系统没提它：没有代码（主题、资源包）
+      if (raw < 0 && k.told && a.rank == RAW && a.path.lastIndexOf('/') > 0) {
+        no++;
+        if (k.oats.contains(a.path.substring(0, a.path.lastIndexOf('/')))) unused.add(a.name);
+      }
       boolean did = r != null && (r.kind.equals(Rec.OK) || r.kind.equals(Rec.SAME));
       if (r != null && !did) continue;
       int rank = k.told ? a.rank : did ? GOOD : RAW;  // 系统不肯说：只好信自己的记录
-      if (rank == GOOD || rank == RAW && did && r.kind.equals(Rec.SAME)) continue;
+      if (rank == GOOD || rank == RAW && did && r.kind.equals(Rec.SAME) && recent(a, r)) continue;
       if (rank == RAW && did) {
         if (fresh.containsKey(a.name)) {
           r.kind = Rec.FAIL;
@@ -720,21 +781,26 @@ public final class AppCompile {
         }
         book.apps.remove(a.name);  // 恢复过出厂或者快照
       }
-      if (rank == VERIFIED && (a.order > 60 || did && io.wall() >= r.wall && io.wall() - r.wall < VERIFY_AGAIN
-          || fresh.containsKey(a.name) && io.now() - fresh.get(a.name) < VERIFY_AGAIN)) continue;  // 手机的时钟可能往回调
+      if (rank == VERIFIED && (a.order > 60 || recent(a, did ? r : null))) continue;
       if (rank == VERIFIED) a.order += 100;  // 没编过的先来
       q.add(a);
     }
+    if (raw < 0 && k.told) raw = no;
     Collections.sort(q, (x, y) -> Integer.compare(x.order, y.order));  // 稳定：同一档照系统列的先后
     queue = q;
     if (!q.isEmpty()) done = 0;
     total = done + q.size();
     book.save(file);
     if (!q.isEmpty()) {
-      int raw = 0;
-      for (App a : q) if (a.order < 100) raw++;
-      io.note(TAG + "没编过的 " + raw + " 个" + (q.size() > raw ? "，只校验过、可能有使用记录了的 " + (q.size() - raw) + " 个" : ""));
+      int n = 0;
+      for (App a : q) if (a.order < 100) n++;
+      io.note(TAG + "没编过的 " + n + " 个" + (q.size() > n ? "，只校验过、可能有使用记录了的 " + (q.size() - n) + " 个" : ""));
     }
+  }
+
+  /** 一天之内编过。这次开机的看 {@link #fresh}：手机的时钟可能往回调 */
+  private boolean recent(App a, Rec r) {
+    return r != null && io.wall() >= r.wall && io.wall() - r.wall < VERIFY_AGAIN || fresh.containsKey(a.name) && io.now() - fresh.get(a.name) < VERIFY_AGAIN;
   }
 
   private void one(App a) throws InterruptedException {
@@ -759,21 +825,34 @@ public final class AppCompile {
     } catch (IOException e) {
       if (!io.alive()) return;
       o = new Out();
+      // 等到了时限：脚本没了，系统那边可能还在编
+      o.kind = io.now() - t0 >= (limitSec + 120) * 1000L ? Out.Kind.STUCK : Out.Kind.LOST;
       o.why = LogDigest.cut(String.valueOf(e.getMessage()), 120);
     }
     synchronized (this) {
       now = null;
       long ms = io.now() - t0;
       lastRun = io.now();
+      spell += ms;
       switch (o.kind) {
         case STOPPED:  // 不算失败，还排在最前面
           return;
+        case LOST:  // 不记在应用头上
+          if (++fails >= FAILS) {
+            stop("虚拟机里跑不了编译的命令，这次开机不再编了：" + o.why);
+            io.note(TAG + line);
+          } else {
+            holdFor(LOW_MEM, "没跑起来：" + o.why);
+          }
+          return;
+        case CANCELLED:
         case LOW_MEM:
+          boolean sys = o.kind == Out.Kind.CANCELLED;
           if (o.begun && heavy.merge(a.name, 1, Integer::sum) >= 2) {
-            o.why = "虚拟机内存不够，两次都编到一半停下";
+            o.why = sys ? "两次都被系统取消了" : "虚拟机内存不够，两次都编到一半停下";
             break;
           }
-          holdFor(LOW_MEM, "虚拟机内存不够（可用 " + o.mem + " MB）");
+          holdFor(LOW_MEM, sys ? "刚才被系统取消了，过一会儿再编" : "虚拟机内存不够（可用 " + o.mem + " MB）");
           return;
         case LOW_DISK:
           holdFor(LOW_DISK, "虚拟机存储不够" + (o.free >= 0 ? "（剩 " + o.free + " MB）" : ""));
@@ -787,7 +866,7 @@ public final class AppCompile {
       r.filter = o.filter;
       queue.remove(a);
       done++;
-      if (o.kind == Out.Kind.FAILED || o.kind == Out.Kind.STUCK || o.kind == Out.Kind.LOW_MEM) {
+      if (o.kind == Out.Kind.FAILED || o.kind == Out.Kind.STUCK || o.kind == Out.Kind.LOW_MEM || o.kind == Out.Kind.CANCELLED) {
         r.kind = Rec.FAIL;
         r.why = o.why;
         fails++;
@@ -879,8 +958,10 @@ public final class AppCompile {
     return s.toString();
   }
 
-  private synchronized String section() {
+  synchronized String report() {
     String how = io.auto() ? "自动开着；" : "自动关着；";
+    if (raw >= 0) how = "开机后头一眼：没编过的 " + raw + " 个，其中自己带着 odex 或 vdex、系统却没用上的 " + unused.size() + " 个"
+        + (unused.isEmpty() ? "" : "：" + LogDigest.cut(String.join("、", unused), 200)) + "\n" + how;  // 放前面：摘要太长时从尾上砍
     return section(book, how + line(state, line), looked ? queue.size() : -1, starts);
   }
 
@@ -958,7 +1039,7 @@ public final class AppCompile {
   /** 诊断摘要里的一段；没有可写的是空串 */
   static String section(VmEngine e, VmConfig c) {
     AppCompile a = e.apps;
-    if (a != null && a.vm.equals(c.id)) return a.section();
+    if (a != null && a.vm.equals(c.id)) return a.report();
     return section(Book.load(new File(c.dir, FILE)), null, -1, Collections.emptySet());
   }
 
@@ -966,6 +1047,8 @@ public final class AppCompile {
     private final VmEngine e;
     private final Object ses;
     private boolean woken;
+    /** 上次看的时候一共响过多久；-1 = 还没看过。最近一次发现又响了的时刻 */
+    private long heard = -1, heardAt = Long.MIN_VALUE / 2;
 
     Live(VmEngine e, Object ses) {
       this.e = e;
@@ -1022,6 +1105,15 @@ public final class AppCompile {
     @Override
     public long quiet() {
       return SlideWatch.quiet(now());
+    }
+
+    @Override
+    public boolean playing() {
+      VmSound.Stats s = VmSound.current();
+      long h = s == null ? 0 : s.heard;  // 只算真有声的：有的应用一直放静音
+      if (heard >= 0 && h != heard) heardAt = now();
+      heard = h;
+      return now() - heardAt < 30_000;
     }
 
     @Override

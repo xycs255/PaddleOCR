@@ -21,6 +21,7 @@ import org.junit.Test;
  * 每个包怎么编由 do.<包名> 文件定，编成什么样记在 st.<包名>。
  */
 public class AppCompileTest {
+  private static final String[] PARTS = AppCompile.parts;
   private static final String HOME = "com.android.launcher", SET = "com.android.settings", CAL = "com.coloros.calendar", WEA = "com.coloros.weather2", ZED = "com.a.zed", BG = "com.a.service", THEME = "com.a.theme";
   private GuestKit kit;
   private File dir;
@@ -30,8 +31,10 @@ public class AppCompileTest {
     final GuestShell sh;
     long clock = 10_000_000, wall = 1_800_000_000_000L, desk = 0, quiet = Long.MAX_VALUE;
     int cpu = 5, budget = 60;
-    boolean auto = true;
+    boolean auto = true, playing;
     volatile boolean alive = true;
+    /** 编的时候脚本丢了：宿主等到时限 */
+    boolean lost;
     String busy;
     AppCompile.Phone phone = new AppCompile.Phone();
     final List<String> notes = Collections.synchronizedList(new ArrayList<>());
@@ -46,6 +49,11 @@ public class AppCompileTest {
     }
 
     @Override public GuestShell.Res run(String script, long ms, BooleanSupplier stop) throws IOException {
+      if (lost && script.contains("package compile")) {
+        sh.run(script, ms);
+        clock += ms;
+        throw new IOException("等了 " + ms / 1000 + " 秒还没做完，已停止");
+      }
       try (GuestShell.Task t = sh.open()) {
         boolean[] told = {false};
         return t.exec(script, ms, () -> {
@@ -70,6 +78,7 @@ public class AppCompileTest {
     @Override public void wake() {}
     @Override public long desk() { return desk; }
     @Override public long quiet() { return quiet; }
+    @Override public boolean playing() { return playing; }
     @Override public String busy() { return busy; }
     @Override public AppCompile.Phone phone() { return phone; }
     @Override public int cpu() { return cpu; }
@@ -113,6 +122,8 @@ public class AppCompileTest {
         + "  fail) end FAILED;;\n  err) echo 'Error: Unknown package'; exit 1;;\n"
         + "  nocode) end SKIPPED ', extendedStatusFlags=[EXTENDED_SKIPPED_NO_DEX_CODE]';;\n  same) end SKIPPED;;\n"
         + "  full) end SKIPPED ', extendedStatusFlags=[EXTENDED_SKIPPED_STORAGE_LOW]';;\n"
+        + "  gone) echo 'cmd: Failure calling service package: Broken pipe (32)'; exit 224;;\n"
+        + "  sys) end CANCELLED;;\n"
         + "  liar) end PERFORMED;;\n  verify) f=verify; echo verify >$B/st.$p; end PERFORMED;;\n"
         + "  slow|eat) [ $how = eat ] && echo 'MemAvailable:  200000 kB' >$B/meminfo; rm -f $B/cancelled; i=0; while [ $i -lt 200 ] && [ ! -f $B/cancelled ]; do sleep 0.1; i=$((i + 1)); done; end CANCELLED;;\n"
         + "  *) echo speed-profile >$B/st.$p; end PERFORMED;;\n  esac;;\nesac");
@@ -120,11 +131,13 @@ public class AppCompileTest {
     kit.put("icons", CAL + "/.A\n" + WEA + "/.A\n" + SET + "/.A\n" + ZED + "/.A\n");
     kit.put("st." + THEME, "-");
     AppCompile.meminfo = kit.base + "/meminfo";
+    AppCompile.parts = new String[] {kit.base + "/rom"};
     io = new Fake(kit.sh());
   }
 
   @After public void tearDown() {
     AppCompile.meminfo = "/proc/meminfo";
+    AppCompile.parts = PARTS;
     kit.close();
   }
 
@@ -260,6 +273,7 @@ public class AppCompileTest {
         {"手机内存紧张", (Runnable) () -> io.phone.tight = true},
         {"手机存储不到", (Runnable) () -> io.phone.freeMb = 900},
         {"虚拟机正忙", (Runnable) () -> io.cpu = 80},
+        {"虚拟机在放声音", (Runnable) () -> io.playing = true},
     };
     for (Object[] w : when) {
       newBoot();
@@ -431,6 +445,32 @@ public class AppCompileTest {
     assertTrue(b.view().failed.get(0), b.view().failed.get(0).startsWith(SET + "：虚拟机内存不够"));
   }
 
+  /** 系统服务重启、控制台没反应：不是应用的错，不记成「以后跳过」；连着三次这次开机就不再试，下次照常 */
+  @Test public void aSystemHiccupIsNotTheAppsFault() throws Exception {
+    kit.put("do." + HOME, "gone");
+    AppCompile a = boot();
+    io.budget = 20;
+    go(a);
+    assertEquals(Arrays.asList(HOME, HOME, HOME), compiled());
+    assertEquals(AppCompile.State.STOPPED, a.view().state);
+    assertTrue(a.view().line, a.view().line.contains("跑不了编译的命令") && a.view().line.contains("Broken pipe"));
+    assertTrue(a.view().failed.isEmpty());
+    kit.put("do." + HOME, "");
+    clearCalls();
+    newBoot();
+    untilDone(boot());
+    assertEquals(6, compiled().size());
+  }
+
+  /** 系统自己取消了：过一会儿再来一次，还是这样才跳过 */
+  @Test public void cancelledByTheSystemGetsASecondTry() throws Exception {
+    pkgs(HOME, SET, CAL);
+    kit.put("do." + SET, "sys");
+    AppCompile a = untilDone(boot());
+    assertEquals(Arrays.asList(HOME, SET, SET, CAL), compiled());
+    assertEquals(Arrays.asList(SET + "：两次都被系统取消了"), a.view().failed);
+  }
+
   @Test public void lowStorageStopsIt() throws Exception {
     kit.put("statfs", "100000 4096\n");
     io.budget = 4;
@@ -505,11 +545,17 @@ public class AppCompileTest {
     assertEquals(6, compiled().size());
   }
 
-  /** 安卓 13 及以前：没有 -v、-p，也不能取消；碰了屏幕就等这个编完再停 */
+  /** 安卓 13 及以前：没有 -v、-p，也不能取消。自动的不编；用户点的碰了屏幕就等这个编完再停 */
   @Test public void olderAndroid() throws Exception {
     kit.put("p.sdk", "33");
     kit.put("do." + HOME, "slow");
+    io.budget = 5;
+    AppCompile no = go(boot());
+    assertEquals("停不下来的不自动编", Collections.emptyList(), compiled());
+    assertTrue(no.view().line, no.view().line.contains("停不下来") && no.view().canStart);
+    newBoot();
     AppCompile a = boot();
+    a.start();
     io.onTick = () -> {
       if (HOME.equals(a.view().now)) io.quiet = 0;
     };
@@ -519,6 +565,108 @@ public class AppCompileTest {
     assertTrue(kit.calls(), kit.calls().contains("cmd package compile -m speed-profile " + HOME) && !kit.calls().contains("art cancel"));
     assertTrue(a.view().failed.isEmpty());
     assertTrue(a.view().line, a.view().line.contains("还剩 5 个"));
+  }
+
+  /** 编着编着手机热了：取消；凉下来以后也再等几分钟，不贴着那条线一停一编 */
+  @Test public void afterHeatItCoolsForAWhile() throws Exception {
+    kit.put("do." + SET, "slow");
+    AppCompile a = boot();
+    io.onTick = () -> {
+      if (SET.equals(a.view().now) && new File(kit.base, "begun").exists() && io.naps.size() < 2) io.phone.hot = 2;
+    };
+    long[] hot = {0}, went = {0};
+    List<String> lines = new ArrayList<>();
+    io.onNap = () -> {
+      if (io.phone.hot == 2) {
+        hot[0] = io.now();
+        io.phone.hot = 0;
+        try {
+          kit.put("do." + SET, "");
+        } catch (IOException e) {
+          throw new AssertionError(e);
+        }
+      } else if (hot[0] > 0 && a.view().state == AppCompile.State.WAIT) {
+        lines.add(a.view().line);
+        went[0] = io.now() - hot[0];
+      }
+      return a.view().state != AppCompile.State.DONE;
+    };
+    go(a);
+    assertEquals(7, compiled().size());
+    assertTrue(lines.toString(), lines.get(0).contains("刚热过"));
+    assertTrue("" + went[0], went[0] > AppCompile.COOL - 60_000);
+    assertTrue(a.view().failed.isEmpty());
+  }
+
+  /** 自动的编一阵歇一下，歇的时候看虚拟机自己忙不忙；用户点的不歇 */
+  @Test public void takesARestToSeeWhetherTheVmIsBusy() throws Exception {
+    AppCompile a = boot();
+    boolean[] once = {false};
+    io.onTick = () -> {
+      if (once[0] || !HOME.equals(a.view().now)) return;
+      once[0] = true;
+      io.clock += AppCompile.SPELL + 1;
+      io.cpu = 90;
+    };
+    io.budget = 6;
+    go(a);
+    assertEquals(Arrays.asList(HOME), compiled());
+    assertTrue(io.naps.toString(), io.naps.contains(AppCompile.REST));
+    assertTrue(a.view().line, a.view().line.contains("虚拟机正忙"));
+  }
+
+  /** 脚本自己没了（宿主等过了头）：系统那边可能还在编，不能接着编下一个 */
+  @Test public void aLostScriptStopsItForThisBoot() throws Exception {
+    io.lost = true;
+    AppCompile b = boot();
+    io.budget = 5;
+    go(b);
+    assertEquals(Arrays.asList(HOME), compiled());
+    assertEquals(AppCompile.State.STOPPED, b.view().state);
+    assertTrue(b.view().line, b.view().line.contains("一直没编完"));
+  }
+
+  /** 系统说没编过、又说不用编的：当天不再问；过一天再问一次，不会永远不管（/data 换过、记录却还在的时候） */
+  @Test public void nothingToDoIsAskedAgainADayLater() throws Exception {
+    pkgs(HOME, SET);
+    kit.put("do." + SET, "same");
+    untilDone(boot());
+    clearCalls();
+    newBoot();
+    untilDone(boot());
+    assertEquals(Collections.emptyList(), compiled());
+    kit.put("do." + SET, "");
+    newBoot();
+    io.wall += AppCompile.VERIFY_AGAIN + 1;
+    untilDone(boot());
+    assertEquals(Arrays.asList(SET), compiled());
+  }
+
+  /** 换了 /data（恢复出厂、恢复快照），记录跟着没；复制一台不带过去 */
+  @Test public void recordsGoWithTheData() throws Exception {
+    untilDone(boot());
+    File f = new File(dir, AppCompile.FILE), other = new File(kit.base, "vm2");
+    assertTrue(f.exists() && other.mkdirs());
+    VmStore.adaptData(dir, other);
+    assertFalse(new File(other, AppCompile.FILE).exists());
+    assertTrue(f.exists());
+    VmStore.adaptData(dir, dir);
+    assertFalse(f.exists());
+  }
+
+  /** 没编过的里面，有几个自己带着 odex：头一眼的数，编完也不变 */
+  @Test public void countsTheOnesWhoseOwnOdexWasNotUsed() throws Exception {
+    File r = new File(kit.base, "rom");
+    StringBuilder s = new StringBuilder();
+    for (String p : new String[] {CAL, WEA, SET}) s.append("package:").append(r).append("/priv-app/").append(p).append('/').append(p).append(".apk=").append(p).append(" versionCode:7\n");
+    kit.put("pkgs", s.toString());
+    kit.put("st." + SET, "speed-profile");
+    for (String p : new String[] {CAL, SET}) {
+      File o = new File(r, "priv-app/" + p + "/oat/arm64");
+      assertTrue(o.mkdirs() && new File(o, p + ".vdex").createNewFile());
+    }
+    AppCompile a = untilDone(boot());
+    assertTrue(a.report(), a.report().contains("没编过的 2 个，其中自己带着 odex 或 vdex、系统却没用上的 1 个：" + CAL + "\n"));
   }
 
   @Test public void theVmGoingAwayLeavesNoRecord() throws Exception {
@@ -581,8 +729,8 @@ public class AppCompileTest {
     assertEquals("说停的时候刚好编完", AppCompile.Out.Kind.OK, a.parseOut("com.x", String.format(head, "stop") + ok).kind);
     assertEquals(AppCompile.Out.Kind.STOPPED, a.parseOut("com.x", String.format(head, "stop") + "Final Status: CANCELLED\n").kind);
     o = a.parseOut("com.x", String.format(head, "") + "Final Status: CANCELLED\n");
-    assertEquals(AppCompile.Out.Kind.FAILED, o.kind);
-    assertEquals("被系统取消了", o.why);
-    assertEquals(AppCompile.Out.Kind.FAILED, a.parseOut("com.x", "").kind);
+    assertEquals("不是我们取消的", AppCompile.Out.Kind.CANCELLED, o.kind);
+    assertEquals(AppCompile.Out.Kind.LOST, a.parseOut("com.x", "").kind);
+    assertEquals(AppCompile.Out.Kind.LOST, a.parseOut("com.x", "mem=3000\nfree=9000\nrc=20\nstop=\n==log\ncmd: Can't find service: package").kind);
   }
 }

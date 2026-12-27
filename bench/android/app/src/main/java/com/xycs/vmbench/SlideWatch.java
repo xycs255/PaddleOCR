@@ -55,6 +55,11 @@ final class SlideWatch {
     return touching ? 0 : upAt == 0 || upAt > now ? Long.MAX_VALUE : now - upAt;
   }
 
+  /** 按了虚拟机的键（返回、主页、音量……）：也算碰过 */
+  static void key() {
+    upAt = SystemClock.elapsedRealtime();
+  }
+
   static long wait(long now, long since, long most) {
     return wait(touching, upAt, now, since, most);
   }

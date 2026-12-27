@@ -84,6 +84,17 @@ public class AppCompileEngineTest {
     assertFalse(e.digestNow(c).contains("==应用编译==\n自动关着；你取消了"));
   }
 
+  /** 按返回、主页、音量键也算在用虚拟机 */
+  @Test public void keysCountAsUse() {
+    android.os.SystemClock.setCurrentTimeMillis(android.os.SystemClock.uptimeMillis() + 3_600_000);
+    assertTrue(SlideWatch.quiet(android.os.SystemClock.elapsedRealtime()) >= 3_600_000);
+    VmScreen.pressKey(VmScreen.KEY_BACK);
+    assertTrue(SlideWatch.quiet(android.os.SystemClock.elapsedRealtime()) < 60_000);
+    android.os.SystemClock.setCurrentTimeMillis(android.os.SystemClock.uptimeMillis() + 3_600_000);
+    VmScreen.key(VmScreen.KEY_BACK, true);
+    assertTrue(SlideWatch.quiet(android.os.SystemClock.elapsedRealtime()) < 60_000);
+  }
+
   /** 自己试的那几次开机不做 */
   @Test public void notWhileItTriesByItself() throws Exception {
     java.lang.reflect.Field f = VmEngine.class.getDeclaredField("labBoot");
