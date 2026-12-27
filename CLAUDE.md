@@ -91,7 +91,7 @@
 - **测试进程中途退出（退出码 10）**：找到一种原因（2026-12-26）：engine 说「没在开着」以后，虚拟机线程还要存日志、发通知，测试先收了场它就崩，后面的测试全没跑，而「失败」还是 0。凡是开假虚拟机的测试都要带 `VmDone` 这条规则。12-25 那次 `MemGiveTest.aKnockDuringBootWaits` 先卡了 114 秒，卡住的原因仍不清楚。发布前要看 Gradle 的返回值和测试总数，不能只看「失败 0 项」。
 - **ROM 检查认增量包**：只看有没有要旧版本的段（`PayloadBin.Part.delta`），不看 `minor_version`、`partial_update`（ColorOS 17 完整包是 9 和 1）。改判断前先拿真包试：厂商包的样子和自己编的包差很多，v153 就是只用编的包测，才把完整包说成增量包。OPLUS 官方 OTA 不带 `my_company`、`my_preload`（`RomKnow.BLANK_OK`，按空的算，以后导入时也要挂空的）。
 - **SELinux 严格**（每台自己选，默认宽容；没在手机上跑过，见 `android/README.md`）：vinit 加了新的盖文件、节点、程序，或者让别的域去做新的事，都要想严格时会不会被拦，跑一遍 `android/vinit/sel-test.sh`（放行、拒绝两边都加一行）。`/postinstall` 里加程序要写进 `sel.h` 的 `SEL_PROGS`。规则写在 `sel/gen.py`，生成 `vm.cil`；不给 `shell`、`untrusted_app` 加规则。
-- **厂商 ROM**（v156 起能导入 OPLUS 的 OTA 完整包；真机上分区都能挂上，v157 过了 zygote，系统服务在启动应用时崩，v158 修好；v158 走到点亮屏幕，网络服务写 BPF 表得 ENOMEM，v159 修好；v159 35 秒到桌面但十分卡，v160 专治卡顿，待验证）：要做「一批选定的、逐个适配」，不能说「任意 ROM」。第一步是不开机的「ROM 检查」；首选一加 12 的 ColorOS 14（配现在的安卓 14 vendor）；16、17 的厂商包要另配安卓 16 的模拟器 vendor。不绕过设备认证、账号锁、加密包，不分发厂商文件，提醒用户别把包刷进真手机。厂商 ROM 的虚拟机默认断网、单独一台。
+- **厂商 ROM**（v156 起能导入 OPLUS 的 OTA 完整包；真机上分区都能挂上，v157 过了 zygote，系统服务在启动应用时崩，v158 修好；v158 走到点亮屏幕，网络服务写 BPF 表得 ENOMEM，v159 修好；v159 35 秒到桌面但十分卡，v160 起专治卡顿，v161 用户说 120 Hz 下滑动接近真机；一加 15 的 16.0.10 v165 第 23 秒进桌面）：要做「一批选定的、逐个适配」，不能说「任意 ROM」。第一步是不开机的「ROM 检查」；首选一加 12 的 ColorOS 14（配现在的安卓 14 vendor）；16、17 的厂商包要另配安卓 16 的模拟器 vendor。不绕过设备认证、账号锁、加密包，不分发厂商文件，提醒用户别把包刷进真手机。厂商 ROM 的虚拟机默认断网、单独一台。
   - 「ROM 检查」：核心在 `rom/`（不能用安卓的类，电脑上用 `bench/android/tools/romcheck.sh` 跑同一份），App 这边是 `RomScan` 和 `RomCheckScreen`。规则都在 `RomRules.TABLE`，认得的名字在 `RomKnow`。「App 会自己处理 / 开机才知道 / 处理不了」三栏和能不能导入，都只由 `RomSlot.fate` 判断，别在界面里另写一套。哪个机型哪个版本开到过桌面写在 `RomKnow.BOOTED`，真机上看过才能加，手工加。
   - 开机前补属性（v163，没在真机试过）：`RomProps` 拿 `RomBase`（底座 vendor 的文件清单）对，指到没有的文件就清空或改指。能碰哪些只看 `RomProps.mayTouch`，锁状态、指纹签名、加密、账号、支付永远不行。换底座镜像要重新生成 `RomBase.java`：`romcheck.sh -b vendor.img` 先存到别处，再盖过去（直接重定向会先清空原文件，编不过）。
   - 系统这一边的内容从哪些目录来，只看 `RomRoots` 那一张单子（分区、里面套着的目录、fstab 里叠加和绑定的来源）；加新的检查也从它找，别自己拼路径。
@@ -110,7 +110,7 @@
   - 换了 vendor、改了内核的 BPF 或文件系统选项，`RomKnow`、`RomPolicy` 要一起改。
   - **自己试**（没在真机试过）：`rom/RomTrial`（规矩，纯逻辑）、`rom/RomAdapt`（`vms/编号/adapt.json`），引擎里是 `trial*`、`adapt*`。这两个用了 org.json，`romcheck.sh` 不编它们。只有两种改动：停一个反复崩的组件、清空让程序一打开就退出的属性（`RomTrial.ABORTS`）；只在刚建的那台上自动试，用过的只给建议。
     - 界面在 `ui/RomTrialUi.kt`：询问、试的时候的详情页（`DetailMode.Trying`）、试完那张卡、短报告、`Route.Adapt`（每处一个开关）。凡是会开机的入口都要先看 `engine.trialAsk(c)`：平常开过一次就不算新的，再也不能自动试。要重开 App 的，用偏好 `trialNext` 带过去（`startOnOpen`）。
-    - 开发者选项「不带写死的停用名单」（`NO_STOPS_PREF`，默认关）是拿已经调好的一加出「知道答案的题」用的。
+    - 开发者选项「不带写死的停用名单」（`NO_STOPS_PREF`，默认关）是拿已经调好的一加出「知道答案的题」用的。只管自己试的那几次开机（v166）。
     - 一次开机只怪一个，先后写死：用户停的、手机杀的 → SELinux 严格 → 自己试。自己试的几次不带加速、新加速、还内存，所以轮不到怪它们；平常开机先怪系统文件直接映射（最新的），没带它才怪新加速，最后才是学到的改动。加新的自动重启、新的试验开关时要归到这个次序里，并在 `RomTrialEngineTest` 加一条组合。
     - 算数的最多 3 次，连不算数的最多 6 次（`RomTrial.STARTS`），什么原因的再开都算在里面。自己试的开机不走 `runVm` 里的循环，每次都回到 `start()` 末尾。
     - 能停谁由 `RomTrial.allowed` 和保护名单说了算，存着的文件读回来也要过一遍。崩在哪个组件只信系统服务自己记过的进程（`RomWhy.look`），改日志解析时 `RomWhyTest` 里冒充的几种要一起过。子进程能冒充 zygote：以前的系统服务又说话了，那次「重来」就不算（`RomWhy.fooled`）。

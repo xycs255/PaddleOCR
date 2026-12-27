@@ -186,7 +186,7 @@ private fun MakerSection(changed: () -> Unit) {
         p.edit().putBoolean(MemAuto.PREF, on).apply()
         changed()
       })
-    ToggleRow(VmEngine.NO_STOPS_TITLE, "默认关，平常别开，只给测试「自己试」用。App 里写死了三个不启动的组件；打开后这三个照常启动，看 App 能不能自己把它们找出来。下次开机生效",
+    ToggleRow(VmEngine.NO_STOPS_TITLE, "默认关，只给测试「自己试」用。App 里写死了三个不启动的组件；打开后，自己试的那几次开机让这三个照常启动，看 App 能不能自己把它们找出来。平常开机不受影响",
       p.getBoolean(VmEngine.NO_STOPS_PREF, false), divider = false, onChange = { on ->
         p.edit().putBoolean(VmEngine.NO_STOPS_PREF, on).apply()
         changed()

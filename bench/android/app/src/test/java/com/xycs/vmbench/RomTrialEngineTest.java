@@ -202,6 +202,26 @@ public class RomTrialEngineTest {
     assertEquals("[stop " + DEMO + " OFF]", effects());
   }
 
+  /** 「不带写死的停用名单」只管自己试的那几次：平常开机照样停掉，不然电池调度会一直崩、一直被拉起来 */
+  @Test public void theBuiltInStopsStayOnInDailyUse() throws Exception {
+    e.store.prefs().edit().putBoolean(VmEngine.NO_STOPS_PREF, true).commit();
+    kernel(UP + "fine; " + DESK + SIT);
+    trial();
+    until("到桌面", () -> boots().length == 1 && e.booted());
+    assertFalse("自己试的这次不带", builtIn(1));
+    e.shutdown();
+    off();
+    kernel(UP + "exit 3");
+    e.start(c);
+    off();
+    assertTrue("平常开机要带", builtIn(1));
+    assertFalse(log(), log().contains(VmEngine.NO_STOPS_TITLE));
+  }
+
+  private boolean builtIn(int boot) throws Exception {
+    return new String(Files.readAllBytes(new File(lib, "rd" + boot).toPath()), StandardCharsets.ISO_8859_1).contains("com.vm.components.xml <config><component-override package=\"com.oplus.battery\">");
+  }
+
   /** 怎么试都不行：说清楚停在哪、最后一句，开机次数不超过上限，记成没开成 */
   @Test public void givesUpAndSaysWhy() throws Exception {
     kernel(UP + "crash; exit 3");

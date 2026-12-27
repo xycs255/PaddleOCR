@@ -228,7 +228,7 @@ public class RomSlotTest {
     assertTrue(boot.toString(), boot.contains("pkg.android"));  // 我们没有动它，不能说会处理
     // 别的版本、别的机型：照实说
     for (String[] c : new String[][] {{"V16.0.70", "CPH2649", "这个机型只有 16.0.7 开到过桌面，这一版没开过，不保证能到桌面。"}, {"V16.0.10", "CPH2649", "这个机型只有 16.0.7"},
-        {"V16.0.7", "PLR110", "还没在这个机型上开成过，不保证能到桌面。"}, {"V16.0.7", "CPH26490", "还没在这个机型上"}}) {
+        {"V16.0.7", "PLR110", "这个机型只有 16.0.10 开到过桌面"}, {"V16.0.10", "PLR110", "这个机型的 16.0.10 开到过桌面，还有不好用的地方。"}, {"V16.0.7", "PLK110", "还没在这个机型上开成过，不保证能到桌面。"}, {"V16.0.7", "CPH26490", "还没在这个机型上"}}) {
       t.parts.put("my_manifest", new RomKit.MemFs().put("build.prop", "ro.build.version.oplusrom=" + c[0] + "\nro.product.model=" + c[1] + "\n"));
       slot();
       said(rep);

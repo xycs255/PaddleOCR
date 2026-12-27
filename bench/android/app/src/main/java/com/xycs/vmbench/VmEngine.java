@@ -4013,11 +4013,14 @@ public final class VmEngine {
     }
   }
 
-  /** 开发者选项：不带写死的停用名单，看自己试能不能把它们找回来。默认关 */
+  /**
+   * 开发者选项：不带写死的停用名单，看自己试能不能把它们找回来。默认关。只管「自己试」的那几次开机：平常开机也不带的话，
+   * 电池调度会一直崩、一直被拉起来（一加 15 的包 165 秒 95 次），整台跟着卡
+   */
   static final String NO_STOPS_PREF = "romNoStops", NO_STOPS_TITLE = "厂商系统：不带写死的停用名单";
 
   private boolean noStops() {
-    return store.prefs().getBoolean(NO_STOPS_PREF, false);
+    return trialBoot && store.prefs().getBoolean(NO_STOPS_PREF, false);
   }
 
   /** 这台的清单里不写哪些：用户关掉的，加上开发者选项 */
