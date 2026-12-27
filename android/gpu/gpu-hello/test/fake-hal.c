@@ -144,6 +144,7 @@ static int tu(const char *w) { return word(getenv("TU_DEBUG"), w); }
 static int gmem(void) { return !fault("nogmem") && (tu("gmem") || (tu("rplog") && fault("defgmem"))); }
 /* 最近开始的渲染通道是什么样的。n = 分几块，th = 一块多高：A830 上带深度模板分三块、四倍采样分五块（照驱动的算法算的，没在手机上看过） */
 static struct pass { VkRenderPass rp; VkAttachmentLoadOp load; VkAttachmentStoreOp store; int stencil, ms; uint32_t n, th; VkRect2D part; } passes[32], *now;
+static VkRect2D in_layer; /* 正在画一张矮的离屏图：它的范围 */
 /* 哪些图是线性的、每个 framebuffer 多大：日志里要说 */
 static struct { VkImage i; int linear; } imgs[64];
 static struct { VkImageView v; int linear; } views[64];
@@ -250,6 +251,7 @@ static void VKAPI_CALL f_CmdBeginRenderPass(VkCommandBuffer c, const VkRenderPas
 		fprintf(stderr, "MESA: warning: rp mode=%s bins=1x%u tile=%ux%u layout=full fb=%ux%u area=%d:%d+%ux%u hwbin=0 sub=1 att=37x1%ccs\n",
 			gmem() ? "gmem" : "sysmem", n, (w + 95) / 96 * 96, now->th, w, h, a.offset.x, a.offset.y, a.extent.width, a.extent.height,
 			linear ? 'l' : fault("noubwc") ? 't' : 'u');
+	in_layer = !linear && h < 256 && !now->part.extent.width ? bi->renderArea : (VkRect2D){ 0 };
 	if (fault("stcrash") && tu("rplog") && now->stencil)
 		*(volatile int *)(uintptr_t)16 = 1;
 	NEXT(CmdBeginRenderPass)(c, bi, sc);
@@ -259,6 +261,61 @@ static void VKAPI_CALL f_CmdClearAttachments(VkCommandBuffer c, uint32_t n, cons
 	if (fault("mxcrash"))
 		*(volatile int *)(uintptr_t)16 = 1;
 	NEXT(CmdClearAttachments)(c, n, a, m, r);
+}
+/* texels.h 的错。都能用 GH_FIX 治好（TU_DEBUG 里有那个词就不错）：
+     updrop = 隔一阵漏传一块；upshift = 有的块起点错开 3 列；junkshift = 同上，只在 TU_DEBUG 里有 a2djunk 时；
+     uplate = 有的块画完才传到（采样读到上一次的）；layer4、layer16 = 离屏层里有 16x4、16x16 的坏块；layergm = 同 layer4，只在分块时 */
+static int bad_tex(const char *f)
+{
+	const char *fix = getenv("GH_FIX");
+	return fault(f) && tu("rplog") && !(fix && tu(fix));
+}
+static struct { VkCommandBuffer c; VkBuffer b; VkImage i; VkBufferImageCopy r; } tardy[3];
+static void VKAPI_CALL f_CmdCopyBufferToImage(VkCommandBuffer c, VkBuffer b, VkImage i, VkImageLayout l, uint32_t n, const VkBufferImageCopy *r)
+{
+	static unsigned count;
+	VkBufferImageCopy x[8];
+	memcpy(x, r, n * sizeof(*r));
+	if (++count % 701 == 700) {
+		if (bad_tex("updrop") && !--n)
+			return;
+		if (bad_tex("upshift") || (fault("junkshift") && tu("a2djunk")))
+			x[0].bufferOffset += r->imageExtent.width > 64 ? 0 : 3;
+		if (bad_tex("uplate") && n)
+			for (unsigned k = 0; k < 3; k++)
+				if (!tardy[k].c) {
+					tardy[k].c = c, tardy[k].b = b, tardy[k].i = i, tardy[k].r = x[--n];
+					break;
+				}
+		if (!n)
+			return;
+	}
+	NEXT(CmdCopyBufferToImage)(c, b, i, l, n, x);
+}
+static VkResult VKAPI_CALL f_EndCommandBuffer(VkCommandBuffer c)
+{
+	for (unsigned k = 0; k < 3; k++)
+		if (tardy[k].c == c) {
+			NEXT(CmdCopyBufferToImage)(c, tardy[k].b, tardy[k].i, VK_IMAGE_LAYOUT_GENERAL, 1, &tardy[k].r);
+			tardy[k].c = VK_NULL_HANDLE;
+		}
+	return NEXT(EndCommandBuffer)(c);
+}
+static void VKAPI_CALL f_CmdEndRenderPass(VkCommandBuffer c)
+{
+	static unsigned count;
+	const uint32_t bh = bad_tex("layer16") ? 16 : 4;
+	if (in_layer.extent.width && (bad_tex("layer4") || bad_tex("layer16") || (bad_tex("layergm") && gmem())) && ++count % 20 == 19)
+		for (uint32_t k = 0; k < 12; k++) {
+			static const float col[3][4] = { { 0, 0, 0, 1 }, { 1, 1, 1, 1 }, { 1, 0, 0.5f, 1 } };
+			VkClearAttachment a = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT };
+			VkClearRect q = { { { (int32_t)(5 + k * k) * 16 % 1100 / 16 * 16, (int32_t)(16 + k % 3 * bh) }, { 16, bh } }, 0, 1 };
+			memcpy(a.clearValue.color.float32, col[k % 3], 16);
+			if (q.rect.offset.y + bh <= in_layer.extent.height)
+				NEXT(CmdClearAttachments)(c, 1, &a, 1, &q);
+		}
+	in_layer.extent.width = 0;
+	NEXT(CmdEndRenderPass)(c);
 }
 static VkResult VKAPI_CALL f_CreateImage(VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *i)
 {
@@ -450,8 +507,8 @@ static void VKAPI_CALL f_CmdClearColorImage(VkCommandBuffer c, VkImage i, VkImag
 }
 static void VKAPI_CALL f_CmdPushConstants(VkCommandBuffer c, VkPipelineLayout l, VkShaderStageFlags s, uint32_t o, uint32_t n, const void *p)
 {
-	uint32_t w[4];
-	memcpy(w, p, 16);
+	uint32_t w[32];
+	memcpy(w, p, n);
 	if (fault("badpush") && w[3] == 77)
 		w[3] = 9; /* 像是采样到了旧内容 */
 	if (fault("badcompute") && (s & VK_SHADER_STAGE_COMPUTE_BIT))
@@ -481,6 +538,7 @@ static PFN_vkVoidFunction hook(const char *n)
 	H(CreateSemaphore) H(GetSemaphoreFdKHR) H(ImportSemaphoreFdKHR) H(GetFenceFdKHR) H(ImportFenceFdKHR) H(QueueSubmit) H(GetFenceStatus)
 	H(CreateImage) H(DestroyImage) H(BindImageMemory) H(MapMemory) H(GetPhysicalDeviceProperties2) H(WaitForFences) H(CmdClearColorImage) H(CmdPushConstants) H(CmdDispatch) H(AllocateMemory)
 	H(CreateImageView) H(CreateFramebuffer) H(CreateRenderPass) H(CmdBeginRenderPass) H(CmdClearAttachments) H(BindBufferMemory) H(CmdCopyImageToBuffer)
+	H(CmdCopyBufferToImage) H(EndCommandBuffer) H(CmdEndRenderPass)
 #undef H
 	return NULL;
 }

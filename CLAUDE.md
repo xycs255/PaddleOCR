@@ -227,6 +227,9 @@
 - **GPU 直通（v134 起，Turnip 路线）能开进安卓了**：v135 在主力机上 2026-12-24 开了四次，都到桌面（第一次 13.1 秒）。默认关，每台单独开，只能在同址模式用。设计和接口见 `android/docs/gpu-turnip.md`。
   - **分块渲染（GMEM）默认不开**：A830 上 v136 画出来是错位的，直接画到内存（`TU_DEBUG=sysmem`）就正常，所以多片的 A8xx 默认都这样（Turnip 补丁 0004），**不能去掉**。填 `gmem,resolvecntl` 在主力机上没再看到错位（v169、v170），但 v170 有人看到个别字偶尔花掉，原因没查到，分块最可疑、没有证实；而且只看过「界面用 Vulkan 画」的，默认的 OpenGL 界面没看过。v171 的补丁 0009（没在手机上跑过）只是强制分块时每块多写一次 `RB_RESOLVE_GMEM_BUFFER_CNTL` = 0，默认没变。
     - A830 也好、别的型号也好，要改成默认分块，先照 `android/gpu/turnip/README.md` 最后一节在那台手机上看过（两种界面各一次、看字、用 `sysmem` 对照），一次只加一个 `chip_id`。`tiles.gmem`、`tiles.matrix` 报 `info=clean` 不够：错位从来没重现过，也不画字。
+    - 画字和透明层的是 `tiles.texels`（v172，`gpu-hello/texels.h`，App 里另有「字形图一分钟」），没在手机上跑过。**全对只能说「这样用没坏」**，不能写成花字修好了。说「哪个词有用」要看 `tiles.retry.*` 画够了没有（`too_short` 不算）。
+    - `a2djunk` 只给自测用，别让用户填；`a2dregs` 绝不能放进分块写回用的 `store_cp_blit`；`clearsync` 是读源码看出的差别，硬件要不要等没有证实。
+    - 改 `tiles.*` 的行或名字，`GpuCheck.java`（结论、先后、`TEX_NAMES`）、`check.sh`、`turnip/README.md` 要一起改；默认那一遍合起来不能超过 4.5 秒。
     - 根因没找到，不能写成「就是那一位的功劳」：v136 单独填 `gmem` 是错的，后来没再单独试过，中间内核、渲染器、屏幕大小也变过。对照用 `noresolvecntl`。
     - 改了默认或那个写，跑 `bash android/gpu/turnip/check.sh`（几分钟，不开虚拟机，第 2.5 步查各种芯片默认走哪种画法）。
   - 系统界面崩过一次（Vulkan 界面 + 分块渲染，HWUI「device lost」），原因没查到。再出现先看摘要的「原生崩溃」、`kgslpt: hosterr` 和 `kgslpt: note of pid`。

@@ -1,0 +1,103 @@
+tu: TU_DEBUG=clearsync, wait around the clears of a render pass in memory
+
+No change without it. On a7xx and a8xx the clears of a render pass are resolve
+events (has_generic_clear). When the pass renders straight to memory they do
+not go through the CCU, the draws that follow do, with the same pixels and the
+same UBWC flags. vkCmdClearColorImage() cleans and invalidates the CCU and waits
+before such a clear, and sends CCU_RESOLVE_CLEAN after it. A render pass does
+neither, and nothing sends CCU_RESOLVE_CLEAN at its end: for GMEM passes
+tu6_tile_render_end() does. 26.3.3 and main are the same.
+
+Whether the hardware needs it is not known: upstream sees no failures. A layer
+that is cleared, has little drawn on it and is sampled at once is where it would
+show, as blocks of 16x4 or 16x16 pixels of one colour. That is what the garbled
+picture on the Adreno 830 looked like, but this was never tried there.
+
+  clearsync  in sysmem mode: clean and invalidate the CCU and wait before the
+             clears of a subpass, CCU_RESOLVE_CLEAN and wait after them
+
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -7085,6 +7085,39 @@
+    trace_end_custom_resolve(&cmd->rp_trace, cs);
+ }
+ 
++/* TU_DEBUG=clearsync: in sysmem mode the generic clears go around the CCU, to
++ * the same memory that the draws reach through it. vkCmdClearColorImage waits
++ * for both sides, a render pass does not.
++ */
++template <chip CHIP>
++static void
++tu_emit_sysmem_clear_sync(struct tu_cmd_buffer *cmd, bool after)
++{
++   const uint32_t subpass_idx = cmd->state.subpass - cmd->state.pass->subpasses;
++   struct tu_cs *cs = &cmd->draw_cs;
++   bool clears = false;
++
++   for (uint32_t i = 0; i < cmd->state.pass->attachment_count; ++i) {
++      const struct tu_render_pass_attachment *att =
++         &cmd->state.pass->attachments[i];
++      clears |= att->clear_mask && att->first_subpass_idx == subpass_idx;
++   }
++   if (!clears)
++      return;
++
++   tu_cond_exec_start(cs, CP_COND_EXEC_0_RENDER_MODE_SYSMEM);
++   if (after) {
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_BLIT_CACHE);
++   } else {
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_COLOR);
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_DEPTH);
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_INVALIDATE_COLOR);
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_INVALIDATE_DEPTH);
++   }
++   tu_cs_emit_wfi(cs);
++   tu_cond_exec_end(cs);
++}
++
+ /* emit loads, clears, and mrt/zs/msaa/ubwc state for the subpass that is
+  * starting (either at vkCmdBeginRenderPass2() or vkCmdNextSubpass2())
+  *
+@@ -7097,15 +7130,22 @@
+ tu_emit_subpass_begin(struct tu_cmd_buffer *cmd)
+ {
+    struct tu_resolve_group resolve_group = {};
++   const bool clear_sync =
++      CHIP >= A7XX && TU_DEBUG(CLEAR_SYNC) &&
++      cmd->device->physical_device->info->props.has_generic_clear;
+ 
+    tu_emit_subpass_custom_resolve<CHIP>(cmd);
+    tu_emit_subpass_begin_gmem<CHIP>(cmd, &resolve_group);
+    tu_emit_subpass_begin_sysmem<CHIP>(cmd);
++   if (clear_sync)
++      tu_emit_sysmem_clear_sync<CHIP>(cmd, false);
+    if (cmd->device->physical_device->info->props.has_generic_clear) {
+       tu7_emit_subpass_clear(cmd, &resolve_group);
+    }
+ 
+    tu_emit_resolve_group<CHIP>(cmd, &cmd->draw_cs, &resolve_group);
++   if (clear_sync)
++      tu_emit_sysmem_clear_sync<CHIP>(cmd, true);
+ 
+    tu6_emit_zs<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs);
+    tu6_emit_mrt<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs);
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -69,6 +69,7 @@
+    { "noresolvecntl", TU_DEBUG_NO_RESOLVE_CNTL },
+    { "a2dregs", TU_DEBUG_A2D_REGS },
+    { "a2djunk", TU_DEBUG_A2D_JUNK },
++   { "clearsync", TU_DEBUG_CLEAR_SYNC },
+    { NULL, 0 }
+ };
+ 
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -87,6 +87,7 @@
+    TU_DEBUG_NO_RESOLVE_CNTL          = BITFIELD64_BIT(47),
+    TU_DEBUG_A2D_REGS                 = BITFIELD64_BIT(48),
+    TU_DEBUG_A2D_JUNK                 = BITFIELD64_BIT(49),
++   TU_DEBUG_CLEAR_SYNC               = BITFIELD64_BIT(50),
+ };
+ 
+ struct tu_env {

@@ -176,15 +176,97 @@ public class GpuPassTest {
   /** 调试选项 rpnote 说的渲染通道不是出错：另外列，不占「驱动的说明」的名额 */
   @Test public void renderPassNotesAreNotFaults() {
     LogDigest.Faults f = new LogDigest.Faults();
-    for (int i = 0; i < 9; i++)
+    for (int i = 0; i < 21; i++)
       f.add("kgslpt: note of pid 940 (RenderThread) of 805: rp mode=gmem bins=1x2 tile=1152x1216 layout=full fb=1080x2376 area=0:0+1080x2376 hwbin=0 sub=1 att=37x1ucs," + i, 0, 30 + i);
     List<String> l = f.lines();
-    assertTrue(l.toString(), l.size() == 9 && l.get(0).contains("不是出错") && l.get(0).contains("共 9 行，只列前 8 行") && l.get(1).endsWith("att=37x1ucs,0"));
+    assertTrue(l.toString(), l.size() == 21 && l.get(0).contains("不是出错") && l.get(0).contains("共 21 行，只列前 20 行") && l.get(1).endsWith("att=37x1ucs,0"));
     f.add("kgslpt: note of pid 940 (RenderThread) of 805: device lost: x", 0, 60);
     l = f.lines();
     assertTrue(l.toString(), l.get(0).startsWith("现场报告 0 次") && l.get(1).endsWith("device lost: x") && l.get(2).contains("rpnote"));
     f.clear();
     assertTrue(f.lines().isEmpty());
+  }
+
+  /** rpnote 还说上传和不对齐的写回：一样不是出错 */
+  @Test public void uploadAndStoreNotesAreNotFaults() {
+    LogDigest.Faults f = new LogDigest.Faults();
+    String up = "kgslpt: note of pid 940 (RenderThread) of 805: up fmt=9 tiling=ubwc img=1024x1024 area=5:7+23x31 row=24 off=3 aligned=0",
+        st = "kgslpt: note of pid 940 (RenderThread) of 805: st path=2d fmt=37 tiling=ubwc img=1276x64 area=9:2+800x40 aligned=0";
+    assertFalse(f.add(up, 0, 30));
+    assertFalse(f.add(st, 0, 31));
+    List<String> l = f.lines();
+    assertTrue(l.toString(), l.size() == 3 && l.get(0).contains("不是出错") && l.get(1).endsWith(up) && l.get(2).endsWith(st));
+  }
+
+  // ---- 字形图一分钟（gpu-hello 的 texels.h）----
+
+  private static final String[] TEX_OK = {"GPU load PASS entry=HMI", "GPU tiles.layer PASS info=clean bins=1x2 frames=900 ms=15000", "GPU tiles.glyph PASS info=clean bins=1x2 frames=2400 ms=15000 uploads=500000",
+      "GPU tiles.junk SKIP info=corrupt bins=1x2 frames=1 ms=300 where=atlas why=shift shift=+16:+4 tex=r8 bad=9", "GPU tiles.texels PASS info=clean ok=4/4 ms=52000 beside=4000 junk=corrupt", "GPU done pass=8 fail=0 skip=1"},
+      TEX_BAD = {"GPU load PASS entry=HMI", "GPU tiles.layer SKIP info=corrupt bins=1x2 frames=31 ms=700 where=layer grid=16x4 colors=5 way=clear size=1276x64 bad=768 in=0:16+928x12",
+      "GPU tiles.glyph PASS info=clean bins=1x2 frames=2400 ms=15000 uploads=500000", "GPU tiles.retry.again SKIP info=corrupt bins=1x2 cell=layer frames=12 ms=300 where=layer grid=16x4",
+      "GPU tiles.retry.sysmem PASS info=clean cell=layer frames=93 ms=900", "GPU tiles.retry.noubwc PASS info=clean bins=1x2 cell=layer frames=93 ms=900",
+      "GPU tiles.retry.sync SKIP info=corrupt bins=1x2 cell=layer frames=40 ms=900 where=layer grid=16x4",
+      "GPU tiles.texels SKIP info=corrupt ok=3/4 ms=52000 beside=4000 junk=clean again=corrupt where=layer bad=layer fix=sysmem/noubwc", "GPU done pass=5 fail=0 skip=4"};
+
+  private static String[] inVm(String... gpu) {
+    List<String> l = new ArrayList<>(Arrays.asList("cohost: policy all, x", "G2 begin PASS", "G2 done pass=1 fail=0 skip=0"));
+    l.addAll(Arrays.asList(gpu));
+    l.add("vinit: gpu-selftest 完，关机");
+    return l.toArray(new String[0]);
+  }
+
+  private static GpuCheck.Report glyphs(String[] phone, String[] vm) {
+    GpuCheck.Report r = new GpuCheck.Report(1_700_000_000_000L, "172", "4 核 4096 MB", true);
+    r.parts[0] = judge(GpuCheck.PHONE, CohostCheck.ENDED, 0, phone);
+    r.parts[1] = judge(GpuCheck.VM, CohostCheck.ENDED, 0, vm);
+    r.end = CohostCheck.Report.DONE;
+    return GpuCheck.Report.parse(r.toText());
+  }
+
+  @Test public void glyphMinuteOnlyClaimsWhatItSaw() {
+    GpuCheck.Report r = glyphs(TEX_OK, inVm(TEX_OK));
+    assertTrue(r.glyph && r.passed() && !r.corrupt() && !r.bad());
+    assertEquals("各画了一分钟，字和透明层都没画错。只能说这样用没坏，不等于不会花", r.summary());
+    assertNull(r.advice());
+    assertTrue(r.full(), r.full().contains("\n字形图一分钟 ") && !r.full().contains("GPU 直通测试 "));
+    // 格子不算项数
+    assertEquals("通过 2 项", r.parts[0].why);
+  }
+
+  @Test public void glyphMinuteSaysWhereAndWhatHelped() {
+    GpuCheck.Report r = glyphs(TEX_OK, inVm(TEX_BAD));
+    assertTrue(r.summary(), !r.passed() && r.corrupt() && r.bad());
+    assertEquals("手机上没画错；虚拟机里画坏了：离屏层（分块），换成 sysmem、noubwc 重跑没坏", r.summary());
+    assertTrue(r.advice(), r.advice().contains("发给开发者") && r.advice().contains("兼容图形"));
+    // 字数不够：结论、原样再跑的、有用的在前，坏的那格也在
+    String s = r.section(GpuCheck.MIN_BUDGET);
+    assertTrue(s, s.length() <= GpuCheck.MIN_BUDGET && s.contains("虚拟机 " + TEX_BAD[7]) && s.contains("tiles.retry.again") && s.contains("tiles.retry.noubwc") && s.contains(TEX_BAD[1]));
+    assertTrue(s, s.indexOf("tiles.texels SKIP") < s.indexOf("tiles.retry.again") && s.indexOf("tiles.retry.noubwc") < s.indexOf("tiles.layer SKIP"));
+  }
+
+  @Test public void glyphMinuteNotFinished() {
+    GpuCheck.Report r = glyphs(new String[] {"GPU load FAIL err=x", "GPU tiles.texels SKIP reason=load_failed", "GPU done pass=0 fail=1 skip=4"}, inVm(TEX_OK));
+    assertTrue(r.summary(), !r.passed() && !r.corrupt() && r.summary().equals("手机上没测全；虚拟机里没画错"));
+    // 普通的那份存盘格式不变，旧的也读得出来
+    assertFalse(GpuCheck.Report.parse(new GpuCheck.Report(1, "171", "").toText()).glyph);
+    // 平时那一遍里字形图画错了：和分块对照表一样只报情况
+    assertEquals(GpuCheck.OK, judge(GpuCheck.PHONE, CohostCheck.ENDED, 0, TEX_BAD).state);
+  }
+
+  @Test public void glyphMinuteArguments() {
+    assertEquals(Arrays.asList("/h.so", "/d.so"), GpuCheck.phoneArgs("/h.so", "/d.so", false));
+    assertEquals(Arrays.asList("/h.so", "/d.so", "--glyph-only", "--glyph-ms", "60000"), GpuCheck.phoneArgs("/h.so", "/d.so", true));
+    assertTrue(GpuCheck.vmArgs("/s", "/v", null, "", true).contains("vm.gpu.glyph=60000"));
+    assertFalse(GpuCheck.vmArgs("/s", "/v", null, "").toString().contains("vm.gpu.glyph"));
+    assertTrue("手机上那步放得下", GpuCheck.GLYPH_MS + 30_000 < GpuCheck.PHONE_MS);
+  }
+
+  /** 要让用户填的几种写法都放得下（最多 80 个字，vinit.c 里还要加上 TU_DEBUG=） */
+  @Test public void theUsefulWordsFit() {
+    for (String s : new String[] {"gmem,resolvecntl,rpnote,a2dregs,flushall,syncdraw", "sysmem,noubwc,a2dregs,clearsync,flushall,syncdraw,rpnote", "gmem,resolvecntl,noubwc,a2dregs,flushall,syncdraw,rpnote"})
+      assertEquals(s, GpuPass.debug(s));
+    assertTrue(GpuPass.debugShown("gmem,a2djunk").contains("只给测试用"));
+    assertEquals("gmem,a2dregs", GpuPass.debugShown("gmem,a2dregs"));
   }
 
   /** 累计的漏帧数按时间记，才分得清是开机时漏的 */

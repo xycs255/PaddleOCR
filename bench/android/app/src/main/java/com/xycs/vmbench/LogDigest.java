@@ -1123,7 +1123,8 @@ public final class LogDigest {
    * 每行开头是 {@code cohost: fault #编号: }，一次十来行，第一行有信号、地址和 pc。后面跟着 {@code cohost: lost pid …}
    * 和 {@code kgslpt: lost pid … / kgslpt: all: …}（开着 GPU 直通时）。{@code kgslpt: hosterr …} 是手机的 GPU 驱动没答应的调用
    * （哪个上下文、谁调的、GPU 访问哪个地址出的错），后面多半跟着界面程序退出。{@code kgslpt: note of pid …} 是虚拟机里的驱动自己说的为什么丢了设备。照抄，不解释。
-   * 开了调试选项 rpnote 时，同一种行还说每种要分几块画的渲染通道（{@code … rp mode=gmem bins=…}），不是出错，另外列。
+   * 开了调试选项 rpnote 时，同一种行还说每种渲染通道怎么画的（{@code … rp mode=gmem bins=…}）、字形图那类上传（{@code … up fmt=…}）和
+   * 不对齐的写回（{@code … st path=…}）是什么样，不是出错，另外列。
    *
    * <p>手机驱动报的错和虚拟机驱动的说明一次能来几十行，另外算，各有各的名额，不能把丢进程的行挤掉。
    *
@@ -1132,7 +1133,7 @@ public final class LogDigest {
   static final class Faults {
     static final String FAULT = "cohost: fault #";
     static final int MAX = 9000;
-    private static final int FULL = 3, HEADS = 12, OTHERS = 12, LINES = 16, HOSTERRS = 5, NOTES = 3, PASSES = 8, GPU_WIDTH = 420;
+    private static final int FULL = 3, HEADS = 12, OTHERS = 12, LINES = 16, HOSTERRS = 5, NOTES = 3, PASSES = 20, GPU_WIDTH = 420;
     /** 编号 → 它的行（第一次的时间放在第一行前面） */
     private final LinkedHashMap<Integer, List<String>> first = new LinkedHashMap<>();
     private int lastNo;
@@ -1166,7 +1167,7 @@ public final class LogDigest {
         return false;
       }
       if (raw.startsWith("kgslpt: note of pid ", body)) {
-        if (raw.indexOf(": rp mode=", body) >= 0) {
+        if (raw.indexOf(": rp mode=", body) >= 0 || raw.indexOf(": up fmt=", body) >= 0 || raw.indexOf(": st path=", body) >= 0) {
           passCount++;
           if (passes.size() < PASSES) passes.add(t(at) + " " + cut(raw.substring(body), GPU_WIDTH));
           return false;
@@ -1215,7 +1216,7 @@ public final class LogDigest {
     }
 
     private List<String> passes(List<String> l) {
-      if (passCount > 0) l.add("分几块画的渲染通道（调试选项 rpnote，不是出错）" + (passCount > passes.size() ? "共 " + passCount + " 行，只列前 " + passes.size() + " 行" : "") + "：");
+      if (passCount > 0) l.add("虚拟机里的 GPU 驱动说它怎么画、怎么传图（调试选项 rpnote，不是出错）" + (passCount > passes.size() ? "共 " + passCount + " 行，只列前 " + passes.size() + " 行" : "") + "：");
       l.addAll(passes);
       return l;
     }

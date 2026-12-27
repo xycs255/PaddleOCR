@@ -77,7 +77,7 @@ check_format() { # <输出> <标签> <步骤数>
   p=$(grep -cE '^GPU [a-z0-9.]+ PASS' "$1" || true); f=$(grep -cE '^GPU [a-z0-9.]+ FAIL' "$1" || true); s=$(grep -cE '^GPU [a-z0-9.]+ SKIP' "$1" || true)
   [ "$(tail -1 "$1")" = "GPU done pass=$p fail=$f skip=$s" ] || fail "$2：done 行不对：$(tail -1 "$1")"
   # tiles.<格> 有几行看情况，只数固定的步骤
-  c=$(grep -cE '^GPU tiles\.' "$1" || true); m=$(grep -cE '^GPU tiles\.(gmem|matrix) ' "$1" || true)
+  c=$(grep -cE '^GPU tiles\.' "$1" || true); m=$(grep -cE '^GPU tiles\.(gmem|matrix|texels) ' "$1" || true)
   [ $((p + f + s - c + m)) = "$3" ] || fail "$2：步骤数 $((p + f + s - c + m))，应为 $3"
 }
 # run <标签> <期望退出码> <期望出现的行（正则，空 = 不该有 FAIL）> <步骤数> <命令…>
@@ -96,15 +96,15 @@ run() {
 }
 HAL=(env LD_PRELOAD="$OUT/fake.so" GH_REAL="$LAVAPIPE" "$OUT/gpu-hello" "$OUT/fake.so" --timeout 10)
 FULL=("${HAL[@]}" --vmbuf --frames 30)
-fault() { local f="$1"; shift; run "fault-$f" "$1" "$2" 16 env GH_FAKE="$f" "${FULL[@]}"; }
+fault() { local f="$1"; shift; run "fault-$f" "$1" "$2" 17 env GH_FAKE="$f" "${FULL[@]}"; }
 
-run lavapipe 0 "" 13 env ASAN_OPTIONS=detect_leaks=0 "$OUT/gpu-hello.asan" "$LAVAPIPE" --frames 30
-run full 0 "" 16 "${FULL[@]}"
+run lavapipe 0 "" 14 env ASAN_OPTIONS=detect_leaks=0 "$OUT/gpu-hello.asan" "$LAVAPIPE" --frames 30
+run full 0 "" 17 "${FULL[@]}"
 grep -q '^GPU cb.import PASS .*as=image' "$OUT/full.txt" || fail "full：没走线性图导入"
 fault nomodifier 0 '^GPU cb.import PASS .*as=buffer'
-run no-such-file 1 '^GPU load FAIL err=.*' 13 "$OUT/gpu-hello" "$OUT/nothere.so"
-run not-a-driver 1 '^GPU load FAIL err=no_entry_point' 16 "$OUT/gpu-hello" "$OUT/empty.so" --vmbuf
-run not-elf 1 '^GPU load FAIL err=.*' 13 "$OUT/gpu-hello" "$HERE/check.sh"
+run no-such-file 1 '^GPU load FAIL err=.*' 14 "$OUT/gpu-hello" "$OUT/nothere.so"
+run not-a-driver 1 '^GPU load FAIL err=no_entry_point' 17 "$OUT/gpu-hello" "$OUT/empty.so" --vmbuf
+run not-elf 1 '^GPU load FAIL err=.*' 14 "$OUT/gpu-hello" "$HERE/check.sh"
 fault nodevice 1 '^GPU device FAIL .*init_failed'
 fault badclear 1 '^GPU clear FAIL bad=33153/33153 .*got=ffa25612 want=ffa25512'
 fault badpush 1 '^GPU triangle FAIL .*what=sample'
@@ -127,20 +127,20 @@ export GH_TURNIP=1
 fault gmemstrips 0 "^GPU tiles.gmem SKIP info=corrupt bad=[0-9]+/2592000 frame=0 $WRONG"
 fault gmemclean 0 '^GPU tiles.gmem PASS info=clean size=1080x2400'
 fault gmemhang 0 '^GPU tiles.gmem SKIP info=(failed step=tiles hang=1|hang)$'
-run gmem-over-sysmem 0 "^GPU tiles.gmem SKIP info=corrupt .*$WRONG" 16 env GH_FAKE=gmemstrips TU_DEBUG=sysmem,noubwc "${FULL[@]}"
-run no-gmem 0 '^GPU tiles.gmem SKIP reason=not_asked' 16 env GH_FAKE=gmemstrips "${FULL[@]}" --no-gmem
+run gmem-over-sysmem 0 "^GPU tiles.gmem SKIP info=corrupt .*$WRONG" 17 env GH_FAKE=gmemstrips TU_DEBUG=sysmem,noubwc "${FULL[@]}"
+run no-gmem 0 '^GPU tiles.gmem SKIP reason=not_asked' 17 env GH_FAKE=gmemstrips "${FULL[@]}" --no-gmem
 # 对照表（matrix.h）。云端软件渲染慢，时限放宽；看时限的几项用默认的 4.5 秒
 matrix() { # <标签> <GH_FAKE> <GH_FIX> <期望的 tiles.matrix 行> <命令…>
   local tag="matrix-$1" f="$2" fix="$3" re="$4"
   shift 4
-  run "$tag" 0 "^GPU tiles.matrix $re" 13 env GH_FAKE="$f" ${fix:+GH_FIX="$fix"} "$@"
+  run "$tag" 0 "^GPU tiles.matrix $re" 14 env GH_FAKE="$f" ${fix:+GH_FIX="$fix"} "$@"
 }
 has() { grep -qE "$2" "$OUT/matrix-$1.txt" || { fail "matrix-$1：没有 /$2/"; cat "$OUT/matrix-$1.txt" >&2; }; }
 in_time() { # 对照表自己说的用时
   local ms; ms="$(sed -n 's/^GPU tiles\.matrix .* ms=\([0-9]*\) .*/\1/p' "$OUT/matrix-$1.txt")"
   [ -n "$ms" ] && [ "$ms" -lt 5000 ] || fail "matrix-$1：用了 ${ms:-?} 毫秒"
 }
-SLOW=("${HAL[@]}" --frames 5 --other "$LAVAPIPE" --matrix-ms 40000)
+SLOW=("${HAL[@]}" --glyph-ms 0 --frames 5 --other "$LAVAPIPE" --matrix-ms 40000)
 matrix clean none "" 'PASS info=clean mode=gmem ok=21/21 ms=[0-9]+ def=sysmem old=clean full=clean$' "${SLOW[@]}"
 has clean '^GPU tiles.base PASS info=clean bins=1x2 tile=1152x1216 frames=3 '
 grep -A1 '^GPU tiles.base ' "$OUT/matrix-clean.txt" | grep -q '^GPU tiles.mixed PASS info=clean ' || fail "matrix-clean：mixed 没有紧跟着 base 跑"
@@ -153,7 +153,7 @@ has clean '^GPU tiles.d24s8 PASS info=clean bins=1x3 tile=1152x800 '
 has clean '^GPU tiles.msaa PASS info=clean bins=1x5 tile=1152x480 '
 has clean '^GPU tiles.other PASS info=clean bins=1x2 frames=[0-9]+/[1-9]'
 matrix asan store0 storesync 'SKIP info=corrupt mode=gmem ok=1/21 ' env LD_PRELOAD="$(gcc -print-file-name=libasan.so) $OUT/fake.so" GH_REAL="$LAVAPIPE" \
-  ASAN_OPTIONS=detect_leaks=0 "$OUT/gpu-hello.asan" "$OUT/fake.so" --frames 5 --timeout 10 --other "$LAVAPIPE" --matrix-ms 60000
+  ASAN_OPTIONS=detect_leaks=0 "$OUT/gpu-hello.asan" "$OUT/fake.so" --glyph-ms 0 --frames 5 --timeout 10 --other "$LAVAPIPE" --matrix-ms 60000
 ! grep -qE 'AddressSanitizer|runtime error' "$OUT/matrix-asan.err" || fail "matrix-asan：$(grep -m1 -E 'AddressSanitizer|runtime error' "$OUT/matrix-asan.err")"
 # 照片上的样子：第一块以下没人写（blank），块数不是二的也认得出来
 matrix store0 store0 storesync 'SKIP info=corrupt mode=gmem ok=1/21 .* def=sysmem old=store0 full=store0 again=corrupt sig=store0 bad=base/mixed/.*\+[0-9]+ fix=storesync/all$' "${SLOW[@]}"
@@ -194,10 +194,10 @@ rm -f "$OUT/cured"
 matrix cured dcstore0 resolvecntl 'SKIP info=corrupt .* again=corrupt sig=store0 bad=mixed/dontcare/twin/other fix=resolvecntl untried=plainstore/' env GH_CURE="$OUT/cured" "${SLOW[@]}"
 has cured '^GPU tiles.fix.resolvecntl PASS info=clean cell=dontcare after=clean '
 has cured '^GPU tiles.fix.all SKIP info=skip cell=dontcare reason=cured'
-matrix sysmem nogmem "" 'SKIP info=no_gmem mode=sysmem ok=0/20 .* def=sysmem .* left=other$' "${HAL[@]}" --frames 5 --other "$OUT/nothere.so" --matrix-ms 30000
+matrix sysmem nogmem "" 'SKIP info=no_gmem mode=sysmem ok=0/20 .* def=sysmem .* left=other$' "${HAL[@]}" --glyph-ms 0 --frames 5 --other "$OUT/nothere.so" --matrix-ms 30000
 has sysmem '^GPU tiles.proof SKIP info=sysmem store=written '
 has sysmem '^GPU tiles.other SKIP info=skip reason=no_other at=load '
-QUICK=("${HAL[@]}" --frames 5 --other "$LAVAPIPE")
+QUICK=("${HAL[@]}" --glyph-ms 0 --frames 5 --other "$LAVAPIPE")
 matrix hang mxhang "" 'SKIP info=failed .* err=mixed(/s8[a-z0-9/]*)? left=' "${QUICK[@]}"
 in_time hang
 # 慢的机器：时间不够，没轮到的要写出来，不能说 clean；一开始就有画错的，最可疑的修法轮得到
@@ -230,8 +230,44 @@ matrix timeout mxtimeout "" 'SKIP info=failed .* err=msaa$' "${SLOW[@]}"
 has timeout '^GPU tiles.blend PASS '
 matrix allhang gmemhang "" 'SKIP info=failed .* err=base/' "${QUICK[@]}"
 in_time allhang
-run matrix-vmbuf 0 '^GPU tiles.vmbuf PASS info=clean bins=1x2 ' 16 env GH_FAKE=none "${SLOW[@]}" --vmbuf
+run matrix-vmbuf 0 '^GPU tiles.vmbuf PASS info=clean bins=1x2 ' 17 env GH_FAKE=none "${SLOW[@]}" --vmbuf
 grep -q '^GPU tiles.other SKIP info=skip reason=vm' "$OUT/matrix-vmbuf.txt" || fail "matrix-vmbuf：虚拟机里不该找原厂驱动"
+# 图里的内容（texels.h）：全对的，和注入的各种错。--glyph-only 就是 App 里「字形图一分钟」走的那条路
+texels() { # <标签> <GH_FAKE> <GH_FIX> <期望的 tiles.texels 行> [参数…]
+  local tag="texels-$1" f="$2" fix="$3" re="$4"
+  shift 4
+  run "$tag" 0 "^GPU tiles.texels $re" 5 env GH_FAKE="$f" ${fix:+GH_FIX="$fix"} "${HAL[@]}" --glyph-only --glyph-ms 8000 --other "$OUT/nothere.so" "$@"
+}
+hast() { grep -qE "$2" "$OUT/texels-$1.txt" || { fail "texels-$1：没有 /$2/"; cat "$OUT/texels-$1.txt" >&2; }; }
+texels clean none "" 'PASS info=clean ok=4/4 ms=[0-9]+ beside=0 junk=clean$'
+hast clean '^GPU tiles.layer PASS info=clean bins=1x2 frames=[0-9]+ '
+hast clean '^GPU tiles.glyph PASS info=clean bins=1x2 frames=[0-9]+ ms=[0-9]+ uploads=[0-9]{4,}$'
+hast clean '^GPU tiles.glyph.sysmem PASS info=clean frames='
+run texels-asan 0 '^GPU tiles.texels SKIP info=corrupt ok=2/4 .* where=atlas bad=glyph/glyph.sysmem fix=none' 5 env LD_PRELOAD="$(gcc -print-file-name=libasan.so) $OUT/fake.so" \
+  GH_REAL="$LAVAPIPE" GH_FAKE=upshift ASAN_OPTIONS=detect_leaks=0 "$OUT/gpu-hello.asan" "$OUT/fake.so" --glyph-only --glyph-ms 40000 --other "$OUT/nothere.so"
+! grep -qE 'AddressSanitizer|runtime error' "$OUT/texels-asan.err" || fail "texels-asan：$(grep -m1 -E 'AddressSanitizer|runtime error' "$OUT/texels-asan.err")"
+# 丢一块、错开几个像素、采样读到上一次的：都要报，还要分得清是图坏了还是读的时候错
+texels drop updrop a2dregs 'SKIP info=corrupt ok=2/4 .* again=corrupt where=atlas bad=glyph/glyph.sysmem fix=a2dregs$'
+hast drop '^GPU tiles.glyph SKIP info=corrupt .* why=stale tex=r8 '
+hast drop '^GPU tiles.retry.a2dregs PASS info=clean .*cell=glyph frames=[0-9]+ '
+texels shift upshift syncdraw 'SKIP info=corrupt ok=2/4 .* again=corrupt where=atlas bad=glyph/glyph.sysmem fix=sync$'
+hast shift '^GPU tiles.glyph SKIP info=corrupt .* why=shift shift=\+3:\+0 '
+texels late uplate "" 'SKIP info=corrupt ok=2/4 .* again=corrupt where=sample bad=glyph/glyph.sysmem fix=none$'
+hast late '^GPU tiles.glyph SKIP info=corrupt .* why=stale '
+# 用户截图里的样子：16x4、16x16 的坏块
+texels layer4 layer4 noubwc 'SKIP info=corrupt ok=2/4 .* again=corrupt where=layer bad=layer/layer.sysmem fix=noubwc$'
+hast layer4 '^GPU tiles.layer SKIP info=corrupt .* where=layer grid=16x4 colors=3 '
+texels layer16 layer16 "" 'SKIP info=corrupt .* where=layer bad=layer/layer.sysmem fix=none$'
+hast layer16 '^GPU tiles.layer SKIP info=corrupt .* grid=16x16 '
+texels layergm layergm "" 'SKIP info=corrupt ok=3/4 .* bad=layer fix=sysmem$'
+# 反向试验只说明残值会不会弄坏，不算进结论；没压缩、没分块的不能说 clean
+texels junk junkshift "" 'PASS info=clean ok=4/4 .* junk=corrupt$'
+texels noubwc noubwc "" 'SKIP info=partial ok=2/2 .* left=layer/layer.sysmem$'
+texels sysmem nogmem "" 'SKIP info=failed ok=2/4 .* err=layer/glyph$'
+texels hang gmemhang "" 'SKIP info=failed ok=0/1 .* err=layer left=glyph/layer.sysmem/glyph.sysmem$' --glyph-ms 2000
+# 平时那一遍：和对照表合起来不超过它那 4.5 秒
+run texels-default 0 '^GPU tiles.texels (PASS info=clean ok=4/4|SKIP info=partial|SKIP reason=time)' 14 env GH_FAKE=none "${HAL[@]}" --frames 5 --other "$LAVAPIPE"
+awk '/^GPU tiles.(matrix|texels) /{ for (i = 4; i <= NF; i++) if ($i ~ /^ms=/) t += substr($i, 4) } END { exit t > 5200 }' "$OUT/texels-default.txt" || fail "texels-default：对照表加字形图超时"
 unset GH_TURNIP
 for a in "" "--frames 0 x.so" "x.so --frames" "x.so y.so" "x.so --what" "x.so --size 10x10"; do
   rc=0

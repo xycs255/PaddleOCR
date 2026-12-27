@@ -2,6 +2,7 @@
 // （设计和输出格式：android/docs/gpu-turnip.md §6）。
 //
 //   gpu-hello <libvulkan.so 路径> [--vmbuf] [--frames N] [--size 宽x高] [--tu-debug 选项] [--timeout 秒] [--no-gmem] [--matrix-ms 毫秒] [--other 库]
+//             [--glyph-ms 毫秒] [--glyph-only]
 //
 // 不经过 Vulkan 加载器：直接 dlopen 给的那个驱动。入口依次认安卓 HAL 模块 HMI、ICD 的 vk_icdGetInstanceProcAddr、
 // 加载器的 vkGetInstanceProcAddr（给系统的 libvulkan.so 也能跑，可以拿来跟原厂驱动对比）。
@@ -11,7 +12,8 @@
 //   GPU done pass=<n> fail=<n> skip=<n>        （最后一行，缺它 = 被杀）
 // 驱动自己的日志走 stderr。每一步都核对真实的像素 / 内存内容，不只看返回值。
 // 卡死或崩溃：看门狗线程 / 信号处理器替当前步骤打 FAIL（hang=1 或 signal=N）和 done 行再退出。
-// 分块渲染（GMEM）另外强制打开测一遍，见 st_gmem：只报情况（tiles.gmem 和 matrix.h 的 tiles.* 恒为 PASS 或 SKIP），--no-gmem 不测。
+// 分块渲染（GMEM）另外强制打开测一遍，见 st_gmem：只报情况（tiles.gmem 和 matrix.h、texels.h 的 tiles.* 恒为 PASS 或 SKIP），--no-gmem 不测。
+// 图里的内容会不会坏（字形图、离屏层，见 texels.h）：--glyph-ms 是它的总时间，0 = 不测；--glyph-only 只测它，用来长时间跑。
 // 退出码：没有 FAIL → 0；有 → 1；卡死或崩溃 → 2；参数不对 → 64。
 //
 // 构建见 ../turnip/build.sh，云端测试（lavapipe）见 ../turnip/check.sh
@@ -56,9 +58,9 @@
 /* 输出、看门狗                                                          */
 /* ------------------------------------------------------------------ */
 static const char *const steps[] = { "load", "instance", "device", "info", "clear", "triangle", "compute", "fence", "syncmerge",
-				     "stress", "tiles", "cb.import", "cb.render", "cb.check", "tiles.gmem", "tiles.matrix" };
+				     "stress", "tiles", "cb.import", "cb.render", "cb.check", "tiles.gmem", "tiles.matrix", "tiles.texels" };
 enum { S_LOAD, S_INSTANCE, S_DEVICE, S_INFO, S_CLEAR, S_TRIANGLE, S_COMPUTE, S_FENCE, S_SYNCMERGE, S_STRESS, S_TILES, S_IMPORT,
-       S_RENDER, S_CHECK, S_GMEM, S_MATRIX, S_COUNT };
+       S_RENDER, S_CHECK, S_GMEM, S_MATRIX, S_TEXELS, S_COUNT };
 
 static int opt_vmbuf, opt_frames = 300, opt_timeout = 20, opt_gmem = 1;
 static unsigned opt_w = 1080, opt_h = 2400;
@@ -70,8 +72,9 @@ static atomic_int n_pass, n_fail, n_skip;
 
 static int out_fd = 1; /* 强制分块的子进程把它换成管道 */
 
-/* 下一步：没有 --vmbuf 就跳过 cb.* */
-static int after(int s) { return ++s == S_IMPORT && !opt_vmbuf ? S_GMEM : s; }
+static int opt_glyph_ms = 2000, opt_glyph_only;
+/* 下一步：没有 --vmbuf 就跳过 cb.*；--glyph-only 有了设备就只剩最后一步 */
+static int after(int s) { return opt_glyph_only && s >= S_INFO && s < S_TEXELS ? S_TEXELS : ++s == S_IMPORT && !opt_vmbuf ? S_GMEM : s; }
 
 static int64_t now_ns(void)
 {
@@ -216,7 +219,7 @@ static int count_fds(void)
 	X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreateSampler) X(DestroySampler) X(CmdPipelineBarrier) X(CmdClearColorImage) \
 	X(CmdCopyImageToBuffer) X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) \
 	X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) X(CmdDispatch) X(GetImageSubresourceLayout) X(CmdClearAttachments) X(CmdExecuteCommands) \
-	X(CmdCopyBufferToImage) X(FlushMappedMemoryRanges)
+	X(CmdCopyBufferToImage) X(FlushMappedMemoryRanges) X(ResetDescriptorPool)
 /* 有扩展才取，没有就是 NULL */
 #define EXT_FNS(X) X(GetSemaphoreFdKHR) X(ImportSemaphoreFdKHR) X(GetFenceFdKHR) X(ImportFenceFdKHR) X(GetMemoryFdPropertiesKHR)
 
@@ -666,7 +669,7 @@ out:
 	return m;
 }
 
-struct pipe_opt { VkSampleCountFlagBits samples; bool stencil, blend; };
+struct pipe_opt { VkSampleCountFlagBits samples; bool stencil, blend, over; };
 static int gfx_pipe(VkRenderPass rp, VkPipelineLayout l, VkShaderModule vs, VkShaderModule fs, const struct pipe_opt *o, VkPipeline *p)
 {
 	VkPipelineShaderStageCreateInfo ss[2] = {
@@ -680,9 +683,11 @@ static int gfx_pipe(VkRenderPass rp, VkPipelineLayout l, VkShaderModule vs, VkSh
 	VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = o->samples };
 	/* 混合：源乘 0、底下的乘 1 */
 	VkPipelineColorBlendAttachmentState ba = { .blendEnable = o->blend, .dstColorBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .colorWriteMask = 15 };
+	const VkPipelineColorBlendAttachmentState over = { .blendEnable = VK_TRUE, .srcColorBlendFactor = VK_BLEND_FACTOR_ONE, .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+		.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, .colorWriteMask = 15 };
 	VkStencilOpState so = { VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_COMPARE_OP_ALWAYS, 255, 255, 1 };
 	VkPipelineDepthStencilStateCreateInfo zs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .stencilTestEnable = VK_TRUE, .front = so, .back = so };
-	VkPipelineColorBlendStateCreateInfo bs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ba };
+	VkPipelineColorBlendStateCreateInfo bs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = o->over ? &over : &ba };
 	VkDynamicState dy[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
 	VkPipelineDynamicStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dy };
 	VkGraphicsPipelineCreateInfo gi = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2, .pStages = ss, .pVertexInputState = &vi,
@@ -1949,11 +1954,12 @@ static int st_gmem(void)
 
 /* ------------------------------------------------------------------ */
 #include "matrix.h"
+#include "texels.h"
 
 /* ------------------------------------------------------------------ */
 static int usage(void)
 {
-	fprintf(stderr, "用法：gpu-hello <libvulkan.so 路径> [--vmbuf] [--frames N] [--size 宽x高] [--tu-debug 选项] [--timeout 秒] [--no-gmem] [--matrix-ms 毫秒] [--other 库]\n");
+	fprintf(stderr, "用法：gpu-hello <libvulkan.so 路径> [--vmbuf] [--frames N] [--size 宽x高] [--tu-debug 选项] [--timeout 秒] [--no-gmem] [--matrix-ms 毫秒] [--other 库] [--glyph-ms 毫秒] [--glyph-only]\n");
 	return 64;
 }
 
@@ -1961,7 +1967,7 @@ int main(int argc, char **argv)
 {
 	const char *path = NULL;
 	int (*const fn[S_COUNT])(void) = { NULL, st_instance, st_device, st_info, st_clear, st_triangle, st_compute, st_fence, st_syncmerge, st_stress, st_tiles, st_import,
-					   st_render, st_check, st_gmem, st_matrix };
+					   st_render, st_check, st_gmem, st_matrix, st_texels };
 	const char *skip = NULL;
 	for (int i = 1; i < argc; i++) {
 		const char *a = argv[i], *val = i + 1 < argc ? argv[i + 1] : NULL;
@@ -1982,6 +1988,12 @@ int main(int argc, char **argv)
 			opt_matrix_ms = (int)strtol(val, &e, 10), i++;
 			if (*e || e == val || opt_matrix_ms < 100 || opt_matrix_ms > 600000)
 				return usage();
+		} else if (!strcmp(a, "--glyph-ms") && val) {
+			opt_glyph_ms = (int)strtol(val, &e, 10), i++;
+			if (*e || e == val || opt_glyph_ms < 0 || opt_glyph_ms > 600000)
+				return usage();
+		} else if (!strcmp(a, "--glyph-only")) {
+			opt_glyph_only = 1;
 		} else if (!strcmp(a, "--other") && val) {
 			opt_other = val, i++;
 		} else if (!strcmp(a, "--size") && val) {
@@ -2001,8 +2013,10 @@ int main(int argc, char **argv)
 		return usage();
 	setenv("MESA_LOG", "file", 0); /* 驱动报错写到 stderr，跟结果一起收走；安卓上默认只进 logcat */
 	v.i.fd = -1;
-	if (opt_gmem)
+	if (opt_gmem && !opt_glyph_only)
 		kid_fork(path), mx_fork(path);
+	if (opt_gmem && opt_glyph_ms)
+		tx_fork(path);
 	guard();
 	if (st_load(path))
 		skip = "load_failed";
@@ -2012,7 +2026,7 @@ int main(int argc, char **argv)
 			report(s, "SKIP", "reason=%s", skip);
 			continue;
 		}
-		step_begin(s, s == S_STRESS ? opt_frames / 20 : s == S_GMEM ? 10 : s == S_MATRIX ? opt_matrix_ms / 1000 + 1 : 0);
+		step_begin(s, s == S_STRESS ? opt_frames / 20 : s == S_GMEM ? 10 : s == S_MATRIX ? opt_matrix_ms / 1000 + 1 : s == S_TEXELS ? opt_glyph_ms / 1000 + 1 : 0);
 		if (fn[s]()) {
 			/* 没设备、丢了设备，后面都没法做；别的步骤互不依赖，接着跑 */
 			if (s <= S_DEVICE)

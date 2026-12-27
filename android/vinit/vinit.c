@@ -1257,14 +1257,19 @@ static void gpu_hello(void) {
         say("gpu-hello 没跑：放不进新根（%s）", strerror(errno));
         return;
     }
-    char *argv[] = {(char *)LINKER, "/mnt/gpu/gpu-hello", "/mnt/gpu/libvulkan_vm.so", "--vmbuf", NULL};
+    // vm.gpu.glyph=毫秒：别的都不测，只画字形图和离屏层这么久（gpu-hello 的 texels.h）。App 的「字形图一分钟」传它
+    char glyph[16] = "";
+    long gms = cmdline_get("vm.gpu.glyph", glyph, sizeof glyph) ? strtol(glyph, NULL, 10) : 0;
+    if (gms < 0 || gms > 600000) gms = 0;
+    snprintf(glyph, sizeof glyph, "%ld", gms);
+    char *argv[] = {(char *)LINKER, "/mnt/gpu/gpu-hello", "/mnt/gpu/libvulkan_vm.so", "--vmbuf", gms ? "--glyph-only" : NULL, "--glyph-ms", glyph, NULL};
     // 驱动的调试选项（App 的开发者选项）正式开机走属性，这时还没有属性服务，换成环境变量
     char dbg[96] = "TU_DEBUG=";
     int has = cmdline_get("vm.prop.debug.mesa.tu.debug", dbg + 9, sizeof dbg - 9);
     char *envp[] = {"PATH=/system/bin", "HOME=/mnt", "TMPDIR=/mnt", "LD_LIBRARY_PATH=/system/lib64/bootstrap:/system/lib64:/vendor/lib64",
                     has ? dbg : NULL, NULL};
     say("gpu-hello 开始");
-    gpu_said("gpu-hello", run_limited(argv, envp, NEWROOT, 120000, NULL, 0));
+    gpu_said("gpu-hello", run_limited(argv, envp, NEWROOT, 120000 + (int)gms, NULL, 0));
 }
 
 // vm.gpu.selftest=1|only：挂分区之前跑 /kgslpt-selftest（android/gpu/kgslpt-selftest.c，只测转发，不画东西，不要安卓镜像）。
