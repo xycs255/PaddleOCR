@@ -325,7 +325,7 @@ public final class DirectBuild {
     }
   }
 
-  private void copy(InputStream i, File to, long size) throws IOException {
+  void copy(InputStream i, File to, long size) throws IOException {
     byte[] b = new byte[CHUNK];
     long n = 0;
     try (java.io.FileOutputStream o = new java.io.FileOutputStream(to)) {
@@ -334,7 +334,7 @@ public final class DirectBuild {
         if ((n += k) > size) throw RomException.broken("压缩的 APEX");
         o.write(b, 0, k);
       }
-    } catch (java.util.zip.ZipException e) {
+    } catch (java.util.zip.ZipException | java.io.EOFException e) {  // 截断的只跳过这一个，别的照做
       throw RomException.broken("压缩的 APEX");
     }
     if (n != size) throw RomException.broken("压缩的 APEX");

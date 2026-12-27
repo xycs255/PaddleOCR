@@ -137,6 +137,26 @@ public class DirectStoreTest {
     assertTrue("从头到尾查一遍", s.spot(Long.MAX_VALUE, 1, () -> false) > 2_000_000);
   }
 
+  /** 压缩的 APEX 断了：只跳过它，不能让整份做不成；手机存不下是另一回事，照旧往外抛 */
+  @Test
+  public void aCutApexIsItsOwnProblem() throws Exception {
+    java.io.ByteArrayOutputStream z = new java.io.ByteArrayOutputStream();
+    try (java.util.zip.DeflaterOutputStream d = new java.util.zip.DeflaterOutputStream(z)) {
+      d.write(RomKit.text(9, 200_000));
+    }
+    DirectBuild b = new DirectBuild(disks, dir, DirectBuild.LIMIT, 1, 60_000, null);
+    File to = new File(tmp.getRoot(), "t");
+    b.copy(new java.util.zip.InflaterInputStream(new java.io.ByteArrayInputStream(z.toByteArray())), to, 200_000);
+    assertEquals(200_000, to.length());
+    byte[] cut = Arrays.copyOf(z.toByteArray(), z.size() / 2);
+    try {
+      b.copy(new java.util.zip.InflaterInputStream(new java.io.ByteArrayInputStream(cut)), to, 200_000);
+      fail();
+    } catch (RomException e) {
+      // 只跳过这一个
+    }
+  }
+
   @Test
   public void theTablesSayWhereItCameFrom() throws Exception {
     DirectStore s = build();

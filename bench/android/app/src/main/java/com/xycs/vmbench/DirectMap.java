@@ -363,6 +363,7 @@ final class DirectMap {
       if (!mine) return;
     }
     stopAndWait();
+    if (dir != null) later(AGAIN_MS);  // 排在后面的别的系统还要接着做
   }
 
   private void work() {
@@ -706,7 +707,8 @@ final class DirectMap {
     long n = 0, kb = 0;
     boolean in = false;
     for (String l; (l = r.readLine()) != null; ) {
-      if (l.matches("[0-9a-f]+-[0-9a-f]+ .*")) {
+      char c = l.isEmpty() ? ' ' : l.charAt(0);
+      if (c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {  // 地址是小写的，别的行大写开头。几十万行，不用正则
         in = l.endsWith(path);
         if (in) n++;
       } else if (in && l.startsWith("Rss:")) {
