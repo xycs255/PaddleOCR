@@ -4,6 +4,8 @@
 // 说的话（ASCII，前面是 qemud 的 4 位十六进制长度）：
 //   on:<毫秒>:<强弱 1-255>   off:<已经振了多少毫秒>   amp:<强弱>   fx:<效果编号>:<毫秒>   mix:<先等毫秒>,<触感编号>,<强弱百分比>;…
 // 编号就是 AIDL 的 Effect、CompositePrimitive，和安卓公开接口（VibrationEffect）的数一样。
+// 厂商系统（见下面「厂商的波形」）还有两句：rom:<波形编号>;<上面的一句> 是厂商的一下换成了什么，编号前有 + 是同一下还没完；
+// odd:<波形编号> 是要了一个表里没有的，没有振。
 //
 // 手机的马达会什么由启动参数告诉它（vinit 从 vm.vib= 抄进 .rc，格式见 parse()），照实报给系统：不会的系统自己换成一段段的 on。
 // 「振完了」的回调在这里按时间给，不等手机答；服务先注册、再连通道，连不上只是不振，不拖慢开机。
@@ -72,9 +74,30 @@ static int has_prims(void) {
 // 公开接口问不到一个效果有多长，按常见的马达估：只用来定什么时候说「振完了」
 static int effect_ms(int fx) { return fx == 1 ? 140 : fx == 5 ? 30 : 20; }
 
+// ---- 厂商的波形 ----
+// 一加的系统（OPLUS）登记了 vibrator_lmvibrator 和 vibrator_qcom_lmvibrator 以后，触感、开关、选择器、来电、通知大多不用安卓的标准效果，
+// 而是用这同一个接口说它自己的：先 setAmplitude(1 + 强度/2400)，紧接着 perform(波形编号)，返回什么它都不看，自己按那份波形表里的时长数时间，
+// 到点叫 off()；振着的时候改强弱也是 setAmplitude(1–2)。编号和安卓的 Effect 重着（都有 0–21），只能靠前面那一句分。
+// 表在系统的包里，vinit 开机时读出「编号:毫秒」给我们（argv[2]），没有这一项就和平常的系统一样。波形的样子不去管，只照长短换成手机会的。
+enum { WAVES = 1024, WAVE_MAX_MS = 60000, WAVE_FULL = 2400, ARMED_MS = 300, TICK_MS = 36, TAP_MS = 80, LONG_MS = 1200, PULSE_MS = 500, PULSE_EVERY = 1000 };
+enum { PRIM_CLICK = 1, PRIM_TICK = 7, FX_CLICK = 0, FX_TICK = 2 };
+static int maker, wave_ms[WAVES];            // 0 = 表里没有
+
+// <编号>:<毫秒>.<编号>:<毫秒>…
+static void parse_waves(const char *s) {
+    char *e = (char *)s;
+    for (;; e++) {
+        long id = strtol(e, &e, 10);
+        if (*e != ':') return;
+        long ms = strtol(e + 1, &e, 10);
+        if (id >= 0 && id < WAVES && ms > 0 && ms <= WAVE_MAX_MS) wave_ms[id] = ms, maker = 1;
+        if (*e != '.') return;
+    }
+}
+
 // ---- 往外说 ----
 
-struct msg { int64_t at; int start, on; char s[MSG_MAX]; };   // on：普通的一下振多久，还能改强弱；0 = 别的
+struct msg { int64_t at; int start, on; char s[MSG_MAX]; };   // on：普通的一下振多久，还能改强弱；-1 = 改强弱，后面紧跟着新的一下就不用说；0 = 别的
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t more, due_cond;
 static struct msg queue[QUEUE];
@@ -82,6 +105,10 @@ static int head, count, amp = 255;
 static int64_t began, until;                // 正在振的这一下：从什么时候到什么时候；until = 0 没在振
 static AIBinder *waiting;                   // 振完了要告诉谁
 static int64_t due;
+static int wave = -1;                       // 正在振的是厂商的哪个波形，-1 = 不是
+static int64_t pulse;                       // 长的：下一段什么时候振；0 = 没有
+static int strength;                        // 厂商刚说的强度 1–2400，等着 perform 来用
+static int64_t armed;
 
 static int64_t now_ms(void) {
     struct timespec t;
@@ -111,6 +138,25 @@ static struct msg *put(int start, const char *fmt, ...) {
 static void start_on(int ms) {
     struct msg *m = put(1, "on:%d:%d", ms, amp);
     if (m && has_amp) m->on = ms;
+}
+
+// 拿着锁调。厂商的一下换成手机会的：很短的是「嗒」，短的是「点」（拖音量条时每一格 66 毫秒，照时长振就连成一片了），别的照时长振；长的是铃声、通知，有节奏的，
+// 一直振着不像，又费电，分成一段一段。more = 同一下的后面几段
+static void play_wave(int id, int more) {
+    int64_t rest = until - now_ms();
+    int ms = wave_ms[id], tick = ms <= TICK_MS, a = has_amp ? amp : 255;
+    if (ms <= TAP_MS) {
+        int p = tick && prim_ms[PRIM_TICK] > 0 ? PRIM_TICK : prim_ms[PRIM_CLICK] > 0 ? PRIM_CLICK : 0, fx = tick ? FX_TICK : FX_CLICK;
+        if (p) { put(1, "rom:%d;mix:0,%d,%d;", id, p, amp < 2 ? 1 : (amp * 100 + 127) / 255); return; }
+        if (effects >> fx & 1) { put(1, "rom:%d;fx:%d:%d", id, fx, effect_ms(fx)); return; }
+    }
+    if (ms > LONG_MS) {
+        pulse = rest > PULSE_EVERY ? now_ms() + PULSE_EVERY : 0;
+        if (rest < ms) ms = rest;
+        if (ms > PULSE_MS) ms = PULSE_MS;
+        if (more) began = now_ms();   // App 那边是从这一段开始数的
+    }
+    if (ms > 0) put(1, "rom:%s%d;on:%d:%d", more ? "+" : "", id, ms, a);
 }
 
 static int chan = -1;
@@ -177,12 +223,15 @@ static void finished(AIBinder *cb) {
 static void *timer(void *u) {
     pthread_mutex_lock(&lock);
     for (;;) {
-        if (!waiting) { pthread_cond_wait(&due_cond, &lock); continue; }
-        if (now_ms() < due) {
-            struct timespec t = { due / 1000, due % 1000 * 1000000 };
+        if (pulse && now_ms() >= pulse) { pulse = 0; play_wave(wave, 1); }
+        if (!waiting && !pulse) { pthread_cond_wait(&due_cond, &lock); continue; }
+        int64_t at = !waiting || (pulse && pulse < due) ? pulse : due;
+        if (now_ms() < at) {
+            struct timespec t = { at / 1000, at % 1000 * 1000000 };
             pthread_cond_timedwait(&due_cond, &lock, &t);
             continue;
         }
+        if (at == pulse) continue;
         AIBinder *cb = waiting;
         waiting = NULL;
         pthread_mutex_unlock(&lock);
@@ -200,6 +249,9 @@ static void swap(int ms, AIBinder *cb) {
     until = ms > 0 ? began + ms : 0;
     waiting = cb;
     due = until;
+    wave = -1;
+    pulse = 0;
+    armed = 0;
     pthread_cond_signal(&due_cond);
     if (old) AIBinder_decStrong(old);
 }
@@ -208,6 +260,23 @@ static void swap(int ms, AIBinder *cb) {
 static void halt(void) {
     int64_t t = now_ms();
     if (t < until) put(0, "off:%d", (int)(t - began));
+}
+
+// 拿着锁调。厂商的 perform。返回多少毫秒，-1 = 表里没有
+static int start_wave(int id, AIBinder *cb) {
+    int ms = id >= 0 && id < WAVES ? wave_ms[id] : 0;
+    if (count && queue[(head + count - 1) % QUEUE].on < 0) count--;   // 刚才那句强弱说的是这一下，不是前一下
+    amp = (strength * 255 + WAVE_FULL - 1) / WAVE_FULL;
+    if (!ms) {
+        halt();   // 厂商那边当它在振，前一下已经不算了
+        swap(0, NULL);
+        put(0, "odd:%d", id);
+        return -1;
+    }
+    swap(ms, cb);
+    wave = id;
+    play_wave(id, 0);
+    return ms;
 }
 
 static void stop(void) {
@@ -288,12 +357,12 @@ static binder_status_t mix(const AParcel *in, AParcel *out) {
 static binder_status_t vibrator(AIBinder *me, transaction_code_t code, const AParcel *in, AParcel *out) {
     (void)me;
     int32_t a, list[32], n = 0;
-    int8_t strength;
+    int8_t level;
     float f;
     AIBinder *cb = NULL;
     switch (code) {
-    case 1:   // getCapabilities
-        return answer_int(out, CAP_ON_CB | CAP_PERFORM_CB | (has_amp ? CAP_AMPLITUDE : 0) | (has_prims() ? CAP_COMPOSE : 0));
+    case 1:   // getCapabilities。厂商的系统总要报能调强弱：不报它就不说那一句，也就分不出是谁的编号
+        return answer_int(out, CAP_ON_CB | CAP_PERFORM_CB | (has_amp || maker ? CAP_AMPLITUDE : 0) | (has_prims() ? CAP_COMPOSE : 0));
     case 2:   // off
         stop();
         return answer(out, EX_NONE);
@@ -306,10 +375,19 @@ static binder_status_t vibrator(AIBinder *me, transaction_code_t code, const APa
         swap(a, cb);
         pthread_mutex_unlock(&lock);
         return answer(out, EX_NONE);
-    case 4:   // perform。strength 用不上：安卓没有给应用按档次振的接口
+    case 4:   // perform。level 用不上：安卓没有给应用按档次振的接口
         TRY(AParcel_readInt32(in, &a));
-        TRY(AParcel_readByte(in, &strength));
+        TRY(AParcel_readByte(in, &level));
         TRY(AParcel_readStrongBinder(in, &cb));
+        pthread_mutex_lock(&lock);
+        if (maker && armed && now_ms() - armed <= ARMED_MS) {
+            n = start_wave(a, cb);
+            pthread_mutex_unlock(&lock);
+            if (n > 0) return answer_int(out, n);
+            if (cb) AIBinder_decStrong(cb);
+            return answer(out, EX_UNSUPPORTED_OPERATION);
+        }
+        pthread_mutex_unlock(&lock);
         if (a < 0 || a >= 32 || !(effects >> a & 1)) {
             if (cb) AIBinder_decStrong(cb);
             return answer(out, EX_UNSUPPORTED_OPERATION);
@@ -324,12 +402,28 @@ static binder_status_t vibrator(AIBinder *me, transaction_code_t code, const APa
         return answer_ints(out, list, n);
     case 6:   // setAmplitude
         TRY(AParcel_readFloat(in, &f));
-        if (!has_amp) return answer(out, EX_UNSUPPORTED_OPERATION);
-        if (!(f > 0 && f <= 1)) return answer(out, EX_ILLEGAL_ARGUMENT);
-        a = f * 255 < 1 ? 1 : (int)(f * 255 + 0.5f);
+        if (!has_amp && !maker) return answer(out, EX_UNSUPPORTED_OPERATION);
+        if (maker && f > 2) return answer(out, EX_NONE);   // 10000、10001：触感的风格，手机没有这回事
+        if (!(f > 0 && (f <= 1 || maker))) return answer(out, EX_ILLEGAL_ARGUMENT);
         pthread_mutex_lock(&lock);
         struct msg *m = count ? &queue[(head + count - 1) % QUEUE] : NULL;
-        if (m && m->on) {   // 那句 on 还没说出去：直接改它
+        // 厂商的强度。正好是 1 的分两种：正在振着安卓的 on，是安卓的最强；不然是厂商的 0，铃声从最轻的渐强就从它开始
+        if (f > 1 || (maker && f == 1 && (wave >= 0 || now_ms() >= until))) {
+            strength = (int)((f - 1) * WAVE_FULL + 0.5f);
+            if (strength < 1) strength = 1;
+            armed = now_ms();
+            a = (strength * 255 + WAVE_FULL - 1) / WAVE_FULL;
+            if (has_amp && wave >= 0 && a != amp && armed < until) {
+                if (m && m->on < 0) count--;
+                if ((m = put(0, "amp:%d", a))) m->on = -1;
+                amp = a;
+            }
+            pthread_mutex_unlock(&lock);
+            return answer(out, EX_NONE);
+        }
+        if (!has_amp) { pthread_mutex_unlock(&lock); return answer(out, EX_NONE); }
+        a = f * 255 < 1 ? 1 : (int)(f * 255 + 0.5f);
+        if (m && m->on > 0) {   // 那句 on 还没说出去：直接改它
             snprintf(m->s, sizeof m->s, "on:%d:%d", m->on, a);
             m->on = 0;
             pthread_cond_signal(&more);
@@ -392,6 +486,7 @@ int main(int argc, char **argv) {
     callback_class = AIBinder_Class_define(CALLBACK, made, gone, deaf);
     if (!vintf || !add || !join || !v || !m || !callback_class) { LOG("这个系统的 libbinder_ndk 少东西"); return 1; }
     if (argc > 1) parse(argv[1]);
+    if (argc > 2) parse_waves(argv[2]);
     signal(SIGPIPE, SIG_IGN);
     pthread_condattr_t ca;
     pthread_condattr_init(&ca);
@@ -410,7 +505,7 @@ int main(int argc, char **argv) {
     }
     pthread_t t;
     if (pthread_create(&t, NULL, sender, NULL) || pthread_create(&t, NULL, timer, NULL)) return 1;
-    LOG("起来了：%s", argc > 1 ? argv[1] : "-");
+    LOG("起来了：%s%s", argc > 1 ? argv[1] : "-", maker ? "，认厂商的波形" : "");
     join();
     return 1;
 }

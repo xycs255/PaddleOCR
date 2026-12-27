@@ -208,13 +208,20 @@ public class RomTrialEngineTest {
     trial();
     until("到桌面", () -> boots().length == 1 && e.booted());
     assertFalse(boots()[0], boots()[0].contains(VibHub.ARG + "="));
+    String d = e.digestNow(c);
+    assertTrue(d, d.contains("==震动==\n这次开机没接：自己试的那几次不带"));
     e.shutdown();
     off();
-    kernel(UP + "exit 3");
+    // 从这里到 vinit 换服务、登记功能是 rom-test.sh 里的 [vib]，用的是同一行清单、同一种参数；振动服务说的话是 vmvib-test.sh
+    kernel("echo '[    0.5] vinit: vmvib rom waves=327'; echo '[    0.5] vinit: vmvib ok 1,27'; echo '[    0.5] vinit: vmvib rom ok'; " + UP + "exit 3");
     e.start(c);
     off();
     String want = " " + new PhoneVibrator(RuntimeEnvironment.getApplication()).can().arg() + " ";
     assertTrue(boots()[0], (boots()[0] + " ").contains(want));
+    String rd = new String(Files.readAllBytes(new File(lib, "rd1").toPath()), StandardCharsets.ISO_8859_1);
+    assertTrue("清单里有要登记的功能", rd.contains("\nhaptics /my_product/etc/vibrator/effect_waveform.xml oplus.software.vibrator_lmvibrator oplus.software.vibrator_qcom_lmvibrator oplus.hardware.vibrator_xlinear_type\n"));
+    d = e.digestNow(c);
+    assertTrue(d, d.contains("==震动==\n收到 0 次，转给手机 0 次；已经关机\n虚拟机里：换上了我们的振动服务；厂商自己的触感：登记了，波形表 327 个\n"));
   }
 
   /** 「不带写死的停用名单」只管自己试的那几次：平常开机照样停掉，不然电池调度会一直崩、一直被拉起来 */

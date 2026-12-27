@@ -23,6 +23,7 @@ if [ -n "${1:-}" ]; then
 fi
 clang++ -std=c++17 "${F[@]}" -Wno-unused-parameter -rdynamic -o "$T/t" "$HERE/vmvib-test.cpp" "$T/vmvib.o" ${G[@]+"${G[@]}"} -lpthread -ldl
 "$T/t"
+for k in all few none; do "$T/t" $k; done
 
 # vinit 那一步：换上、不认识就不碰，起不来时 init 照我们写的几条揭掉以后剩下的是原来的
 HAL=vendor/bin/hw/android.hardware.vibrator-service.example RC=vendor/etc/init/vibrator-default.rc INIT=system/etc/init/hw/init.rc

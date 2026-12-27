@@ -13,6 +13,8 @@
 //   file /mnt/vendor/my_company/<路径> <内容>  放一个一行的小文件，上面的目录没有就建。包里真有 my_company 时不放（那是只读的盘）
 //   blank <路径>                           把一个文件换成空的，只能是 /system_ext/etc 下面的，和 rom_blankable() 里写死的两个。没有这个文件就不管
 //   feature-off <那份配置> <名字>            画面合成的功能表（只认 ROM_FEATURES 这一份）里的这一项关掉。表里没有、本来就关着的不动
+//   haptics <波形表> <功能> <功能> <功能>     登记厂商的触感功能（只认 ROM_WAVES 和 ROM_LMOTOR 起的三个）。换上了 vmvib 才登记，见 rom_waves()；
+//                                          这一行不算在 rom done 里，结果在 vmvib rom 那一行
 //   disable <脚本.rc> <服务>                 开机脚本里的这个服务不自动起，被起来了退出也不再重来。没有这个文件就不管
 //   group <一行> / passwd <一行>            接到 /vendor/etc 的同名文件后面
 //   end                                    最后一行，没有就是文件不全
@@ -46,6 +48,13 @@
 #define ROM_LAYERS 32            // 一处最多叠几层
 #define COMPANY "/mnt/vendor/my_company"
 #define ROM_FEATURES "/my_product/vendor/etc/multimedia_display_feature_config.xml"
+#define ROM_WAVES "/my_product/etc/vibrator/effect_waveform.xml"
+#define ROM_WAVES_MORE "/my_product/etc/vibrator/effect_waveform_override.xml"   // 系统自己也读：有的话盖过上面那份
+#define ROM_LMOTOR "oplus.software.vibrator_lmvibrator"
+#define ROM_QMOTOR "oplus.software.vibrator_qcom_lmvibrator"
+#define ROM_XMOTOR "oplus.hardware.vibrator_xlinear_type"
+#define ROM_DECLARES "/my_product/etc/permissions/com.oppo.features_allnet_android.xml"
+#define ROM_MOTOR_XML COMPANY "/etc/extension/com.vm.vibrator.xml"
 #ifndef QPERF_SHIM
 #define QPERF_SHIM "/vmqperf.so"
 #endif
@@ -128,7 +137,7 @@ static int rom_name(const char *s) {
 // 把一行拆开放进 l。返回 NULL 表示没问题，否则是哪里不对
 static const char *rom_parse(char *s, struct rom_line *l) {
     static const struct { const char *verb; int words; } V[] = {   // 0 = 后面整段算一个
-        { "disk", 2 }, { "empty", 1 }, { "bind", 2 }, { "overlay", 2 }, { "disable", 2 }, { "apex", 4 }, { "vendor-ndk", 1 }, { "prop", 0 }, { "file", 0 }, { "blank", 1 }, { "feature-off", 2 }, { "group", 0 }, { "passwd", 0 },
+        { "disk", 2 }, { "empty", 1 }, { "bind", 2 }, { "overlay", 2 }, { "disable", 2 }, { "apex", 4 }, { "vendor-ndk", 1 }, { "prop", 0 }, { "file", 0 }, { "blank", 1 }, { "feature-off", 2 }, { "haptics", 4 }, { "group", 0 }, { "passwd", 0 },
     };
     size_t i = 0;
     int n = 0;
@@ -148,6 +157,7 @@ static const char *rom_parse(char *s, struct rom_line *l) {
     case 'b': good = l->verb[1] == 'l' ? rom_blankable(w[0]) : rom_my(w[0], "/mnt/vendor/my_") && rom_my(w[1], "/my_"); break;
     case 'a': good = rom_name(w[0]) && rom_path(w[1]) && (!strcmp(w[2], "/system_ext/apex") || !strcmp(w[2], "/system/apex")) &&
                      w[3][0] != '.' && rom_chars(w[3], ".@+-", 100); break;
+    case 'h': good = !strcmp(w[0], ROM_WAVES) && !strcmp(w[1], ROM_LMOTOR) && !strcmp(w[2], ROM_QMOTOR) && !strcmp(w[3], ROM_XMOTOR); break;
     case 'v': good = strspn(w[0], "0123456789") == strlen(w[0]) && w[0][0] && strlen(w[0]) < 5; break;
     default: good = w[0][0] && w[0][0] != ' ';
     }
@@ -457,8 +467,7 @@ static int rom_company(void) {   // 包里真有 my_company 这个分区
     return 0;
 }
 
-static void rom_do_file(const char *path, const char *text) {
-    if (rom_company()) { rom_bad("file", path, "包里有 my_company，没有放", 0); return; }
+static int rom_put(const char *path, const char *text) {
     char p[256];
     snprintf(p, sizeof p, "%s", path);
     int bad = 0;
@@ -474,7 +483,12 @@ static void rom_do_file(const char *path, const char *text) {
         errno = e;
         *s = '/';
     }
-    if (bad || rom_write(path, -1, text, strlen(text)) < 0) rom_bad("file", path, "写不了", errno);
+    return bad || rom_write(path, -1, text, strlen(text)) < 0 ? -1 : 0;
+}
+
+static void rom_do_file(const char *path, const char *text) {
+    if (rom_company()) rom_bad("file", path, "包里有 my_company，没有放", 0);
+    else if (rom_put(path, text) < 0) rom_bad("file", path, "写不了", errno);
     else rom_good("file", path, "");
 }
 
@@ -571,6 +585,75 @@ static void rom_do_feature(const char *path, const char *name) {
         if (c >= 0) close(c);
     }
     free(buf);
+}
+
+// ---- 厂商的触感 ----
+// 一加的系统里，选择器、开关、音量条、返回手势、来电、通知的振动大多不走安卓的标准效果，走它自己的「线性马达」服务。要登记这几个功能才有：
+// lmvibrator 是有这种马达（本来写在 odm 里，我们没有 odm；没登记时那些触感整个不发，日志是 vibration absent for constant 307），
+// qcom_lmvibrator 是经安卓的振动接口去叫它（系统自己写在 ROM_DECLARES 里，可是那份文件的格式 Java 那边不认，等于没登记）。
+// xlinear_type 只有 SystemUI 看：没有它，音量条、亮度条拖动时不发那三个触感。
+// 只登记第一个会去找厂商自己的接口，一样不振；都登记，vmvib 就要认它的波形编号（见 vmvib.c）。所以三样绑在一起：
+// 换上了 vmvib、系统自己说是这一种、波形表读得懂，才登记；缺一样就都不做，和原来一样。附加内核参数 vm.vib_rom=0 不做。
+
+// 表里的一份读进 ms[]。返回读懂了几条，-1 = 没有或不认识。同一个编号有两条的，RAM（马达里存好的短触感）说了算
+static int rom_waves_read(const char *path, int ms[1024]) {
+    enum { MAX = 1 << 20 };
+    static char ram[1024];
+    char p[32];
+    int f = rom_file(rom_root, path), k = 0;
+    char *buf = f < 0 ? NULL : malloc(MAX);
+    ssize_t n = buf ? slurp(rom_fd(f, p), buf, MAX) : -1;
+    if (f >= 0) close(f);
+    if (n < 0 || !strstr(buf, "<vibration_effect_map")) { free(buf); return -1; }
+    for (char *s = buf, *end; (s = strchr(s, '<')); s = end) {
+        if (!strncmp(s, "<!--", 4)) { if (!(end = strstr(s + 4, "-->"))) break; continue; }
+        if (!(end = strchr(s, '>'))) break;
+        if (strncmp(s, "<effect", 7) || !strchr(" \t\r\n", s[7])) continue;
+        char *w = rom_attr(s + 7, end, "waveform_id"), *d = rom_attr(s + 7, end, "duration"), *t = rom_attr(s + 7, end, "type"), *e;
+        if (!w || !d) continue;
+        long id = strtol(w, &e, 10), v = *e == '"' ? strtol(d, &e, 10) : -1;
+        if (*e != '"' || id < 0 || id >= 1024 || v <= 0 || v > 60000) continue;
+        int short_ = t && !strncmp(t, "RAM\"", 4);
+        if (ram[id] && !short_) continue;
+        ms[id] = v;
+        ram[id] = short_;
+        k++;
+    }
+    free(buf);
+    return k;
+}
+
+// 换上 vmvib 之前问：厂商的波形表，「编号:毫秒.编号:毫秒…」；空的 = 不登记，原因已经打出来了
+static void rom_waves(char *out, size_t sz) {
+    static int ms[1024];
+    char v[8] = "", p[32], decl[65536];
+    int i = 0, k;
+    size_t n = 0;
+    *out = 0;
+    while (i < rom_n && !rom_is(i, "haptics")) i++;
+    if (i == rom_n) return;
+    cmdline_get("vm.vib_rom", v, sizeof v);
+    int f = rom_file(rom_root, ROM_DECLARES);
+    ssize_t d = f < 0 ? -1 : slurp(rom_fd(f, p), decl, sizeof decl);
+    if (f >= 0) close(f);
+    const char *says = d > 0 ? strstr(decl, ROM_QMOTOR) : NULL, *why = !strcmp(v, "0") ? "启动参数说不要" : rom_company() ? "包里有 my_company"
+        : !says || !strchr("\"'", says[sizeof ROM_QMOTOR - 1]) ? "系统没说是这一种马达" : NULL;
+    if (!why && (k = rom_waves_read(ROM_WAVES, ms)) < 0) why = "没有波形表，或者不认识";
+    else if (!why && (!ms[1] || !ms[2])) why = "波形表里没有最常用的两个";   // 点按、轻点
+    if (why) { say("vmvib rom skipped（%s）：厂商自己的触感不会振", why); return; }
+    rom_waves_read(ROM_WAVES_MORE, ms);
+    for (i = k = 0; i < 1024; i++) if (ms[i] && n < sz) n += snprintf(out + n, sz - n, "%s%d:%d", n ? "." : "", i, ms[i]), k++;
+    if (n >= sz) { *out = 0; say("vmvib rom skipped（波形表太长）：厂商自己的触感不会振"); return; }
+    say("vmvib rom waves=%d", k);
+}
+
+// 换上了以后：登记那几个功能。我们的以后起不来，init 换回样品时把它也拿掉
+static void rom_waves_on(void) {
+    static const char XML[] = "<oplus-config><oplus-feature name=\"" ROM_LMOTOR "\"/><oplus-feature name=\"" ROM_QMOTOR "\"/><oplus-feature name=\"" ROM_XMOTOR "\"/></oplus-config>\n";
+    static const char BACK[] = "\non property:init.svc.vendor.vibrator-default=restarting\n    rm " ROM_MOTOR_XML "\n";
+    if (rom_put(ROM_MOTOR_XML, XML) < 0) { say("vmvib rom skipped（写不了 " ROM_MOTOR_XML "，%s）：厂商自己的触感不会振", strerror(errno)); return; }
+    append_file(init_rc(), "init-vibrom.rc", BACK, sizeof BACK - 1);
+    say("vmvib rom ok");
 }
 
 // 高通性能库的替身（见 vmqperf.c）。只在框架里有那个类、两个库都在的系统上做；没有那个类的（联发科等）一个字都不提。

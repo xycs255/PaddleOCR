@@ -3021,7 +3021,8 @@ public final class VmEngine {
     if (lens != 0) opt.add(CamHub.arg(lens));
     // 振动：开关关着也带，开着虚拟机时能马上打开。安卓 10 的振动服务是另一种，换不了。
     // 厂商系统也带：不能问 doctor.once()，它对厂商系统一直是真的（BootDoctor.trial），v169 就因为这个在厂商系统里一下也不振
-    String buzz = gpuSelftest || trialBoot || doctor.measured || !doctor.off.isEmpty() || gfxSock == null || !VmGfx.canVib() || guestApi == 29 ? null : vib.arg();
+    String noBuzz = VibHub.whyNot(gpuSelftest, trialBoot, doctor.measured, !doctor.off.isEmpty(), gfxSock != null, gfxSock != null && VmGfx.canVib(), guestApi), buzz = noBuzz == null ? vib.arg() : null;
+    if (noBuzz == null && buzz == null) noBuzz = "手机没有马达";
     if (buzz != null) opt.add(buzz);
     WifiSet air = netSock == null ? null : wifiPlan(c, gpuSelftest, doctor);
     wifiAt = netSock == null ? null : new WifiAt(c.id, c.wifi.copy(), store.wifiByDefault(c), store.wifiApi(c));
@@ -3039,7 +3040,7 @@ public final class VmEngine {
     wifiStart(c, air);
     dev.start(c, guestApi, leftOut("vm.sensors") ? 0 : sensors);
     cam.start(c, leftOut("vm.camera") ? 0 : lens);
-    vib.start(c, buzz != null && !leftOut(VibHub.ARG));
+    vib.start(c, noBuzz == null && leftOut(VibHub.ARG) ? "启动参数太长，放不下" : noBuzz);
     if (!noRoom.isEmpty()) note("注意：启动参数太长，这几个没放进去：" + TextUtils.join(" ", noRoom));
     selStart(c, cmd);
     // 额外参数里和上面重复的（比如开了「同址模式测试」又手写了同样的参数）只留一份
@@ -4986,6 +4987,7 @@ public final class VmEngine {
     guardLine(c, line, sec);
     memFlow.line(line);
     if (line.contains("vinit: id ") || line.contains("vinit: modem ")) identLine(line);
+    vib.vinit(line);
     if (line.contains(HOST_KILLED)) hostKilled = true;
     ksuSafe.line(line);
     refreshLine(line);
@@ -5076,6 +5078,7 @@ public final class VmEngine {
         if (c.clipSync) clip.start();
         if (dev.mask != 0) onceBooted("自动旋转没关掉", KEEP_PORTRAIT);
         if (romLogs) onceBooted("厂商系统的毛玻璃设置没写进去", MAKER_BLUR);
+        if (vib.makerOn()) onceBooted("「响铃时振动」没打开", RING_BUZZ);
         identBooted(c);
         wifiBooted(c);
         apps = trialBoot || labBoot ? null : AppCompile.booted(this, c);
@@ -7027,11 +7030,12 @@ public final class VmEngine {
   }
 
   /**
-   * 「试震动」：先从虚拟机里发一次，看它走到哪里，再不经过虚拟机从手机发一次。结果是给人看的几句话。别在界面线程调
+   * 「试震动」：先从虚拟机里发一次，看它走到哪里；登记了厂商触感的再发一下点按，看走不走厂商那条路；最后不经过虚拟机从手机发一次。
+   * 结果是给人看的几句话。别在界面线程调
    */
   String tryVibrate() {
     int heard = vib.heard(), sent = vib.sent();
-    vib.trying(12_000);  // 这时看的是测试页，画面没开着
+    vib.trying(15_000);  // 这时看的是测试页，画面没开着
     String said, no = null;
     try {
       // -f：不看虚拟机里的勿扰、触感开关，断在哪一段才分得清。安卓 12 起换了名字
@@ -7042,11 +7046,24 @@ public final class VmEngine {
     }
     for (int i = 0; no == null && vib.heard() == heard && i < 15; i++) SystemClock.sleep(100);
     SystemClock.sleep(100);
+    String broken = vib.broken();
     if (no != null) said = no;
-    else if (vib.heard() == heard) said = !vib.linked() ? "虚拟机里的系统收下了，但它的振动服务没连上 App：这次开机没换上我们的那个" : "虚拟机里的系统收下了，但没有传到 App";
+    else if (vib.heard() == heard) said = "虚拟机里的系统收下了，但" + (broken != null ? "没有传到 App。" + broken : !vib.linked() ? "它的振动服务没连上 App" : "没有传到 App");
     else if (vib.sent() == sent) said = "传到 App 了，没叫手机振：" + vib.lastDrop();
     else said = "传到 App 了，已经叫手机振";
     SystemClock.sleep(900);
+    String more = "";
+    if (vib.makerOn()) {  // 点按：系统会把它换成厂商自己的 0 号触感，和开关、选择器走一条路
+      int before = vib.heardOf(VibHub.MAKER), all = vib.heard();
+      try {
+        guest.run("cmd vibrator_manager synced -f prebaked 0", 10_000);
+        for (int i = 0; vib.heard() == all && i < 10; i++) SystemClock.sleep(100);
+        more = "再一下，厂商自己的触感：" + (vib.heardOf(VibHub.MAKER) > before ? "传到了" : vib.heard() > all ? "系统用了安卓标准的，没走厂商那条路" : "没有传到 App") + "。\n";
+      } catch (IOException e) {
+        more = "再一下，厂商自己的触感：没能让虚拟机去振（" + e.getMessage() + "）。\n";
+      }
+      SystemClock.sleep(500);
+    }
     vib.trying(0);
     String[] phone = {"手机没答"};
     java.util.concurrent.CountDownLatch l = new java.util.concurrent.CountDownLatch(1);
@@ -7058,8 +7075,25 @@ public final class VmEngine {
       l.await(3, java.util.concurrent.TimeUnit.SECONDS);
     } catch (InterruptedException ignored) {
     }
-    return "第一下，从虚拟手机里发的：" + said + "。\n第二下，直接从手机发的：" + phone[0] + "。\n\n"
-        + "两下都写着「已经叫手机振」，却一下也没感觉到：看看手机的振动开关、振动强度。只感觉到第二下：把诊断摘要发给开发者。";
+    String off = guestQuiet(), muted = vib.muted();
+    return "第一下，从虚拟手机里发的：" + said + "。\n" + more + "最后一下，直接从手机发的：" + phone[0] + "。\n\n"
+        + (off.isEmpty() ? "" : "虚拟手机里：" + off + "。\n") + (muted.isEmpty() ? "" : "手机这边：" + muted + "。\n")
+        + "都写着「已经叫手机振」，却一下也没感觉到：看看手机的振动开关、振动强度。只感觉到最后一下：把诊断摘要发给开发者。";
+  }
+
+  /** 虚拟手机自己的几个开关里关着的。上面那几下不看它们，平常用的时候看 */
+  private String guestQuiet() {
+    String[] v;
+    try {
+      v = guest.run("for k in vibrate_on haptic_feedback_enabled vibrate_when_ringing; do echo \"=$(settings get system $k)\"; done", 10_000).outText().trim().split("\\s+");
+    } catch (IOException e) {
+      return "";
+    }
+    List<String> l = new ArrayList<>();
+    if (v.length > 0 && v[0].equals("=0")) l.add("振动的总开关关着");
+    if (v.length > 1 && v[1].equals("=0")) l.add("触感反馈关着，点按、打字不振");
+    if (vib.makerOn() && v.length > 2 && v[2].equals("=0")) l.add("「响铃时振动」关着，响铃模式下来电和通知不振");
+    return String.join("；", l);
   }
 
   /** 现在开着的这台选了防截屏：画面、缩略图、日志都在同一个窗口里，所以整个 App 一起挡 */
@@ -7149,6 +7183,13 @@ public final class VmEngine {
    */
   static final String KEEP_PORTRAIT = "[ \"$(settings get global vmbench_rotation_set)\" = 1 ] && exit 0\n"
       + "settings put system accelerometer_rotation 0 && settings put global vmbench_rotation_set 1";
+
+  /**
+   * 一加的系统登记了厂商的触感（rom.h 的 rom_waves_on）以后，响铃模式下来电、通知振不振只看这个设置（VibrationSettingsExtImpl
+   * .shouldVibrateForRingerModeLocked），出厂是关着的；没登记时它不管。每台第一次登记后打开一次，记号留在虚拟机里：用户以后自己关掉，不会又被打开。
+   */
+  static final String RING_BUZZ = "[ \"$(timeout 5 settings get global vmbench_ringvib_set)\" = 1 ] && exit 0\n"
+      + "timeout 5 settings put system vibrate_when_ringing 1 && timeout 5 settings put global vmbench_ringvib_set 1";
 
   /** 开发者选项「厂商系统减负」：{@link RomSlot#plan} 的 lean，加上到桌面后的 {@link #MAKER_BLUR}。下次开机生效 */
   static final String LEAN_PREF = "romLean", LEAN_TITLE = "厂商系统减负";

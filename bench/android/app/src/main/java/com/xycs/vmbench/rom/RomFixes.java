@@ -46,6 +46,9 @@ final class RomFixes {
       {"oplus.software.radio.virtualmodem_support", "没有虚拟基带。不关的话有个后台每 3 秒找它一次，一直找（真机日志）"},
       {"oplus.software.display.", "显示线程会一直等高通的颜色服务，我们没有，五分钟后整个系统重启"},
       {"Sharpness", "清晰度要屏幕的颜色服务，我们没有。看完视频切走，画面合成的一个后台线程就一直等它，等到关机（真机日志）"},
+      {RomSlot.HAPTICS[0], "本来写在 odm 里，我们没有。不登记的话，开关、选择器、音量条这些触感系统一下也不发（真机日志）"},
+      {RomSlot.HAPTICS[1], "系统自己写了，可是写在不认的地方。不登记的话，上面那些触感会去找厂商自己的驱动，也不振"},
+      {RomSlot.HAPTICS[2], "只有界面看它。不登记的话，拖音量条、亮度条时没有触感"},
       {"oplus.software.radio.", "没有蓝牙，电话进程一建它就碰到空的蓝牙适配器"},
       {"com.oplus.battery com.oplus.battery.OplusBatteryService", "拿到空的蓝牙适配器不检查就用，一起来就崩（真机日志）"},
       {"com.oplus.battery com.oplus.performance.EapConfigReceiver", "也会用到空的蓝牙适配器，起来就崩（真机日志）"},
@@ -107,6 +110,7 @@ final class RomFixes {
     props(l, From.MAKER, RomSlot.PROPS);
     for (String x : RomSlot.FEATURES_OFF) add(l, Kind.FEATURE, From.MAKER, x, "", "关掉功能 " + x, why(NAMES, x));
     for (String x : RomSlot.DISPLAY_OFF) add(l, Kind.FEATURE, From.MAKER, x, "", "画面合成里不装 " + x + "（表里有才关）", why(NAMES, x));
+    for (String x : RomSlot.HAPTICS) add(l, Kind.FEATURE, From.MAKER, x, "1", "登记功能 " + x + "（振动接到手机时才登记）", why(NAMES, x));
     components(l, From.MAKER, RomSlot.COMPONENTS_OFF);
     add(l, Kind.APP, From.MAKER, RomSlot.PORTAL_OVERLAY, "", "停用厂商写死的联网检测地址", why(NAMES, RomSlot.PORTAL_OVERLAY));
     add(l, Kind.FILE, From.MAKER, "decouping_wallpaper/default/vm", "1", "壁纸用静态的", "默认壁纸是视频，这里只能用处理器解，进桌面就占几个核");

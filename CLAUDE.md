@@ -185,7 +185,11 @@
   - 改了 `vmvib.c`、`vibrator()` 或换了 vendor 后跑 `bash android/vinit/vmvib-test.sh [aidl 目录 [vendor.img]]`（要 root，几秒，不开虚拟机）和 `sel-test.sh`；协议、限量在 `VibHubTest`。vinit、`libvmgfx.so`、App 要一起出。
   - 虚拟机里谁都能连这条通道，时长、次数在 App 这边限，不要信那边说的。画面不在前台一律不振。
   - 安卓每一下都是先 `on`、紧接着 `setAmplitude`：`vmvib.c` 把 `on` 压最多 8 毫秒，两句并成一句。拆开的话每一下开头用的是上一下的强弱。
-  - ColorOS 自己的触感没有接：没登记 `oplus.software.vibrator_lmvibrator` 时它只走安卓标准的。登记了又带 `vibrator_qcom_lmvibrator` 的，会用 `IVibrator.perform(波形编号)`、`setAmplitude(1 到 2)`，长度在 `/my_product/etc/vibrator/effect_waveform.xml`，靠 `off` 收尾；`vmvib` 现在都答不支持。要做就两样一起做，只登记功能会让现在能振的也不振。`richtap` 要另一个 HAL。
+  - 带不带 `vm.vib=` 只问 `VibHub.whyNot`：厂商系统的 `doctor.once()` 一直是真的，不能拿它当条件（v169 就错在这里）。加新的原因要写进去，摘要和「试震动」靠它说断在哪。
+  - 一加自己的触感（v170，没在手机上跑过）：清单里的 `haptics` 一行（`RomSlot.HAPTICS`、`rom.h` 的 `rom_waves*`）登记三个功能，`vmvib` 第二个参数是从 `/my_product/etc/vibrator/effect_waveform.xml` 读出来的「编号:毫秒」。
+    **登记和 `vmvib` 认厂商的编号要一起有、一起没有**：只登记，系统会改用 `setAmplitude(1–2)` + `perform(波形编号)`，不认的话现在能振的也不振。所以由 vinit 在换上 `vmvib` 以后才登记，不能写进普通的功能文件。`vm.vib_rom=0` 退回。
+    编号和安卓的 `Effect` 重着，只能靠紧挨着的那句强度分；所以有波形表时总要报能调强弱。厂商不看 `perform` 的返回值，也不等回调，自己按表里的时长叫 `off`。登记以后来电、通知要 `vibrate_when_ringing`=1，`VmEngine.RING_BUZZ` 每台打开一次。
+    `vinit: vmvib …` 那几行 `VibHub.vinit` 在读，改了两边一起改；`rom:`、`odd:` 两种话也是。改了跑 `rom-test.sh`、`vmvib-test.sh`、`VibHubTest`、`RomTrialEngineTest`。`richtap` 要另一个 HAL，没做。
 - **优化应用**（v169，自动的默认开）没在手机上跑过。引擎在 `AppCompile`，界面在 `ui/AppCompileRows.kt`（这台的设置 → 性能）。`View.line` 直接显示，几/几、还剩几个引擎都拼好了，界面别再拼；`view()` 和四个按钮都要等引擎的锁，不在界面线程上调。「充电时自动优化」是一个开关管所有虚拟机。界面里叫「优化应用」，日志和摘要里叫「应用编译」。按钮按下时 `start/pause/resume/cancel` 自己把 `line` 换好，不等那条线程转过来；安卓 13 及以前编着的停不下来，这句由 `line()` 现拼。
 - **着色器的账**（v169）没在手机上跑过。`android/gfx/vmshader.h` 挂在 `GLDispatch` 的函数表上，只记数；摘要认渲染器日志里开头是「着色器」的行（`VmEngine.shaderLines`），改了要一起改。**不要打开 `GlProgramBinaryLinkStatus`**，原因在 `vmshader.h` 开头。测试是 `shader_gl_test`，在 `check-gfx.sh modes` 里，只证明 Mesa。
 - **关中断不问宿主**（补丁 0130，`um_soft_ipi`，v146，默认关）没在真机试过。只有 `=2` 会核对，`=1` 不核对（`/proc/cohost` 写 unchecked）；速度的步骤用 1，`all-hello` 用 2。规矩：`ipi_open` 写 0 总是对的，挡信号之前先写 0，放开之后才写 1。改 `signal.c`、`smp.c`、`time.c` 的空闲睡眠、`os-Linux/cohost.c` 的入口和出口后跑 `KSRC=<内核树> bash bench/uml/tests/softipi/check-softipi.sh`（约一分钟）。

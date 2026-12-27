@@ -103,7 +103,7 @@ public class RomSlotTest {
         + "apex vndksrc /system/apex/com.android.vndk.current.apex /system_ext/apex com.android.vndk.v34.apex\nvendor-ndk 34\n"
         + "prop ro.soc.model=vsoc_arm64\n"));
     for (byte b : p.getBytes("UTF-8")) assertTrue(b == '\n' || b >= 0x20 && b < 0x7f);  // 纯 ASCII
-    for (String s : l) assertTrue(s, s.matches("vmrom 1|end|(disk|empty|bind|overlay|disable|apex|vendor-ndk|prop|file|blank|feature-off|group|passwd) .+"));
+    for (String s : l) assertTrue(s, s.matches("vmrom 1|end|(disk|empty|bind|overlay|disable|apex|vendor-ndk|prop|file|blank|feature-off|haptics|group|passwd) .+"));
     // zygote 找不到厂商指的那份配置就退出；空值才走原版自己找的路
     assertTrue(p, l.contains("prop media.settings.xml=") && l.contains("prop persist.sys.disable_rescue=true") && l.contains("prop pm.dexopt.boot-after-ota=skip") && l.contains("prop dalvik.vm.heapmaxfree=16m"));
     assertTrue(p, l.contains("file /mnt/vendor/my_company/etc/sysconfig/com.vm.components.xml <config>"
@@ -127,6 +127,9 @@ public class RomSlotTest {
         assertTrue(f, p.contains("<unavailable-oplus-feature name=\"oplus.software." + f + "\"/>"));
       assertFalse(p, p.contains("colormode_support") || p.contains("sharpness_switch"));
       assertTrue(p, p.contains("\nfeature-off /my_product/vendor/etc/multimedia_display_feature_config.xml Sharpness\n"));  // rom.h 只认这个路径
+      // rom.h 只认这一行，rom-test.sh 也照着它跑：换上了振动服务才登记，所以不能写在普通的功能文件里
+      assertTrue(p, p.contains("\nhaptics /my_product/etc/vibrator/effect_waveform.xml oplus.software.vibrator_lmvibrator oplus.software.vibrator_qcom_lmvibrator oplus.hardware.vibrator_xlinear_type\n"));
+      assertEquals("只登记在那一行", 1, p.split("vibrator_lmvibrator", -1).length - 1);
       assertTrue(p.split("\n").length <= 256 && p.length() <= 64 << 10);
     }
     for (String l : new String[] {"\nprop log.tag.CompositionEngine=W\n", "\nprop log.tag.PerformanceManager=S\n"}) assertTrue(l, on.contains(l) && !off.contains(l));
@@ -285,6 +288,7 @@ public class RomSlotTest {
         else if (w[0].equals("apex")) plan.add("ADD vndk");
         else if (w[0].equals("vendor-ndk")) plan.add("ADD vendor-ndk");
         else if (w[0].equals("blank")) plan.add("FILE " + w[1]);
+        else if (w[0].equals("haptics")) for (String x : w[1].substring(w[1].indexOf(' ') + 1).split(" ")) plan.add("FEATURE " + x);
         else if (w[0].equals("feature-off")) plan.add("FEATURE " + w[1].substring(w[1].indexOf(' ') + 1));
         else if (w[1].contains("decouping_wallpaper")) plan.add("FILE decouping_wallpaper/default/vm");
         else {

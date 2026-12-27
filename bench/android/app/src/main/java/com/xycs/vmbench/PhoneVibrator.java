@@ -90,6 +90,40 @@ final class PhoneVibrator implements VibHub.Motor {
     return a != null && a.getRingerMode() == AudioManager.RINGER_MODE_SILENT;
   }
 
+  /** 我们的振动按「触感」「媒体」报，下面这些都可能让手机不振。读不到的不说 */
+  @Override
+  public String muted() {
+    StringBuilder b = new StringBuilder();
+    if (setting("vibrate_on") == 0) add(b, "「振动和触感反馈」的总开关关着");
+    if (setting("haptic_feedback_enabled") == 0) add(b, "「触感反馈」关着，短的不振");
+    if (silent()) add(b, "静音，长的不振");
+    try {
+      android.os.PowerManager p = (android.os.PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+      if (p != null && p.isPowerSaveMode()) add(b, "省电模式开着，多半不振");
+    } catch (RuntimeException ignored) {
+    }
+    try {
+      android.app.NotificationManager n = (android.app.NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+      int f = n == null ? 0 : n.getCurrentInterruptionFilter();
+      if (f > android.app.NotificationManager.INTERRUPTION_FILTER_ALL) add(b, "勿扰开着，可能不振");
+    } catch (RuntimeException ignored) {
+    }
+    return b.toString();
+  }
+
+  private static void add(StringBuilder b, String s) {
+    b.append(b.length() == 0 ? "" : "；").append(s);
+  }
+
+  /** 没有、不让读是 -1 */
+  private int setting(String key) {
+    try {
+      return android.provider.Settings.System.getInt(ctx.getContentResolver(), key, -1);
+    } catch (RuntimeException e) {
+      return -1;
+    }
+  }
+
   @Override
   public boolean shown() {
     return VmService.visible && VmGfx.hasSurface();

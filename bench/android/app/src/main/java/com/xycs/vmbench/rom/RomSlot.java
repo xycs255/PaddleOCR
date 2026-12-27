@@ -354,6 +354,7 @@ public final class RomSlot {
     for (RomFix x : found()) if (!skip.contains(x.id())) b.append("prop ").append(x.key).append('=').append(x.value).append('\n');
     b.append("file /mnt/vendor/my_company/etc/extension/com.vm.oplus-feature.xml ").append(features()).append('\n');
     for (String f : DISPLAY_OFF) b.append("feature-off ").append(DISPLAY_TABLE).append(' ').append(f).append('\n');
+    b.append("haptics ").append(WAVES).append(' ').append(String.join(" ", HAPTICS)).append('\n');
     if (!skip.contains(NO_STOPS)) b.append("file /mnt/vendor/my_company/etc/sysconfig/com.vm.components.xml ").append(components()).append('\n');
     if (lean) b.append("file /mnt/vendor/my_company/etc/config/com.vm.apps.xml ").append(off(APPS_OFF)).append('\n');
     b.append("file /mnt/vendor/my_company/etc/config/com.vm.net.xml ").append(off(new String[] {PORTAL_OVERLAY})).append('\n');
@@ -427,6 +428,16 @@ public final class RomSlot {
    * 表里没有这一项的（PLR110 就没有）、本来就关着的，vinit 看了内容就不动。
    */
   static final String[] DISPLAY_OFF = {"Sharpness"};
+
+  /** 厂商自己那些触感的波形表，系统和 vinit 都读它。rom.h 只认这一份（ROM_WAVES） */
+  static final String WAVES = "/my_product/etc/vibrator/effect_waveform.xml";
+
+  /**
+   * 要登记的功能：有线性马达；经安卓的振动接口叫它；音量条、亮度条拖动时的触感（只有 SystemUI 看）。开关、选择器这些只看第一个，没登记就一下也不发（日志是
+   * vibration absent for constant 307）；没有第二个，系统会去找厂商自己的接口。登记了，振动服务就要认厂商的波形编号，
+   * 所以不写进 {@link #features}，另有一行 haptics：vinit 换上了 vmvib、读得懂这份表、系统自己也写着是这一种马达才登记，缺一样就和没有这一行一样。
+   */
+  static final String[] HAPTICS = {"oplus.software.vibrator_lmvibrator", "oplus.software.vibrator_qcom_lmvibrator", "oplus.hardware.vibrator_xlinear_type"};
 
   /**
    * 要停掉的组件：「包名 类名」。虚拟机里用不上，一起来就崩、过一会儿又被拉起来（EapConfigReceiver 在 v165 日志里崩过：空的蓝牙适配器）。包本身留着，别处还要用。

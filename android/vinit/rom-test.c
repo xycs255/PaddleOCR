@@ -28,6 +28,7 @@
 #define BPF_DIR R "/bpf"
 #define ROM_NCPU t_ncpu()
 #define QPERF_SHIM R "/vmqperf.so"
+#define VIB_PROG R "/vmvib"
 #define ROM_SYSRQ "/proc/version"   // 云上的内核没有 /proc/sysrq-trigger，拿一个一定有的代替
 
 static const char *which = "";
@@ -284,6 +285,12 @@ static int t_exec(const char *path, char *const argv[]) {
     } else if (!strncmp(which, "feature", 7)) {
         printf("FEATURE\n%s", cat("/my_product/vendor/etc/multimedia_display_feature_config.xml"));   // 由 rom-test.sh 对
         CHECK(at(mounts, "/my_product/vendor/etc/multimedia_display_feature_config.xml", m) == !strcmp(which, "feature"), "%s", m);
+    } else if (!strncmp(which, "vib", 3)) {   // 换没换上、.rc、登记了没有，由 rom-test.sh 对
+        const char *HAL = "/vendor/bin/hw/android.hardware.vibrator-service.example", *XML = "/my_company/etc/extension/com.vm.vibrator.xml";
+        printf("VIB %s%s", cat(HAL), cat("/vendor/etc/init/vibrator-default.rc"));
+        printf("XML %s\n", access(XML, F_OK) ? "没有" : cat(XML));
+        const char *undo = strstr(cat("/system/etc/init/hw/init.rc"), "\non property:init.svc.vendor.vibrator-default=restarting\n    rm ");
+        CHECK(!undo == !!access(XML, F_OK) && (!undo || strstr(undo, "    rm /mnt/vendor/my_company/etc/extension/com.vm.vibrator.xml\n")), "登记了才有退路");
     } else if (!strcmp(which, "company")) {
         check_company("c=1\nro.soc.model=maker\n");
         CHECK(same("/my_company/keep", "K\n") && at(mounts, "/my_company", m) == 1 && strstr(m, "- ext4 "), "%s", m);
@@ -417,6 +424,9 @@ static int bad_plans(void) {
         { "disable /system/etc/init/a.rc", WORDS }, { "disable /system/etc/init/a.rc a b", WORDS }, { "disable /system/etc/init/a.rc a/b", OUT }, { "disable /system/etc/init/a.rc ", OUT },
         { "disable /system/etc/init/a.xml a", OUT }, { "disable /vendor/etc/init/a.rc a", OUT }, { "disable /system/etc/a.rc a", OUT }, { "disable /system/x/etc/init/a.rc a", OUT },
         { "disable /product/etc/init a", OUT }, { "disable /system/etc/init/../a.rc a", OUT }, { "disable /etc/init/a.rc a", OUT }, { "diskx my_a /mnt/vendor/my_a", VERB },
+        { "haptics /my_product/etc/vibrator/effect_waveform.xml oplus.software.vibrator_lmvibrator oplus.software.vibrator_qcom_lmvibrator oplus.hardware.vibrator_xlinear_type", NULL },
+        { "haptics /my_product/etc/vibrator/effect_waveform.xml", WORDS }, { "haptics /etc/a.xml oplus.software.vibrator_lmvibrator oplus.software.vibrator_qcom_lmvibrator oplus.hardware.vibrator_xlinear_type", OUT },
+        { "haptics /my_product/etc/vibrator/effect_waveform.xml oplus.software.vibrator_lmvibrator oplus.software.vibrator_richctap oplus.hardware.vibrator_xlinear_type", OUT },
         { "feature-off", WORDS }, { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml", WORDS }, { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml A b", WORDS },
         { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml Sharpness", NULL }, { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml ", OUT },
         { "feature-off /my_product/vendor/etc/multimedia_display_feature_config.xml a\"b", OUT }, { "feature-off /my_product/vendor/etc/a.xml Sharpness", OUT }, { "feature-off /vendor/etc/fstab.ranchu Sharpness", OUT },

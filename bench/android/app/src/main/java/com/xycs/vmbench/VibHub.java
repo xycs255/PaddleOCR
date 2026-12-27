@@ -21,6 +21,8 @@ final class VibHub {
   static final int PRIMS = 9;
   /** 到这么短的算触感（按键、点按），听手机「触感反馈」的开关；再长的算提醒 */
   static final int TOUCH_MS = 100;
+  /** 厂商自己的触感最长的是 110 毫秒（拖动一类），也算触感 */
+  static final int MAKER_TOUCH_MS = 150;
   /** 单次最长；接连不断地振，攒着的时间用完就停，慢慢再攒 */
   static final int ONE_MS = 5000, SAVED_MS = 30_000, SAVE_PER_SEC = 250;
   static final int STARTS_PER_SEC = 40;
@@ -28,7 +30,8 @@ final class VibHub {
   static final int AMP_MS = 20;
   private static final int WAITING_MAX = 64, CONNS_MAX = 8;
 
-  static final String OFF = "开关关着", AWAY = "画面没开着", QUIET = "手机静音", FAST = "太密", LONG = "振太久了", REFUSED = "手机没答应";
+  static final String OFF = "开关关着", AWAY = "画面没开着", QUIET = "手机静音", FAST = "太密", LONG = "振太久了", REFUSED = "手机没答应",
+      UNKNOWN = "不认识的厂商编号";
 
   /** 手机的马达（单测里是假的） */
   interface Motor {
@@ -47,6 +50,9 @@ final class VibHub {
 
     /** 手机调成了静音（不是振动） */
     boolean silent();
+
+    /** 手机这边会让它不振的：触感反馈关着、省电、勿扰……没有、查不到是空的 */
+    String muted();
 
     /** 这台的画面正开着，人看得见 */
     boolean shown();
@@ -103,6 +109,8 @@ final class VibHub {
   private double saved = SAVED_MS, starts = STARTS_PER_SEC;
   private long savedAt, startsAt;
   private long tryUntil;
+  private int wave = -1;         // 正在听的这一句是厂商的哪个波形，-1 = 不是
+  private boolean more;          // 还是上一下，接着振
   private final Runnable stopLater = this::stop, ampLater = this::louder, cutLater = this::cut;
 
   // 给界面、摘要看的
@@ -110,8 +118,17 @@ final class VibHub {
   private volatile String last = "", lastDrop = "";
   private volatile long lastAt, tookSum, tookMax;
   private final Map<String, Integer> drops = Collections.synchronizedMap(new TreeMap<>());
-  /** 这次开机把马达会什么告诉虚拟机了没有 */
-  private volatile boolean given;
+  /** 每一类收到几次；厂商要了、表里没有的编号各几次 */
+  static final String PLAIN = "普通", EFFECT = "效果", PRIM = "触感", MAKER = "厂商";
+  private static final int ODD_MAX = 20;
+  private final Map<String, Integer> kinds = Collections.synchronizedMap(new TreeMap<>());
+  private final Map<Integer, Integer> odd = Collections.synchronizedMap(new TreeMap<>());
+  /** 这次开机为什么没带那个参数；null = 带上了 */
+  private volatile String notGiven = "还没开过机";
+  private volatile boolean over;
+  /** vinit 说的：换没换上我们的振动服务、登记没登记厂商的触感。空的 = 还没说，或者不归它管 */
+  private volatile String swapped = "", maker = "";
+  private volatile int waves;
 
   VibHub(Motor motor) {
     this.motor = motor;
@@ -123,10 +140,19 @@ final class VibHub {
     return can == null ? null : can.arg();
   }
 
-  /** 要开机了。with = 那个参数带上了 */
-  void start(VmConfig c, boolean with) {
+  /** 这次开机为什么不带那个参数，每种情况各说各的；null = 可以带。厂商系统平常开机也要带，所以不能问 doctor.once() */
+  static String whyNot(boolean selftest, boolean trial, boolean measured, boolean recovering, boolean gfx, boolean channel, int api) {
+    return selftest ? "GPU 自检那次不带" : trial ? "自己试的那几次不带，关机再开就有" : measured ? "测速、对比的那几次不带" : recovering ? "自动恢复的那几次不带"
+        : !gfx ? "图形渲染器没起来" : !channel ? "渲染器没有这条通道" : api == 29 ? "安卓 10 的振动服务是另一种，换不了" : null;
+  }
+
+  /** 要开机了。no = 那个参数为什么没带，null = 带上了 */
+  void start(VmConfig c, String no) {
     on = c.vibrate;
-    given = with;
+    notGiven = no;
+    over = false;
+    swapped = maker = "";
+    waves = 0;
     conns.clear();
     motor.post(() -> {
       stop();
@@ -134,11 +160,50 @@ final class VibHub {
       last = lastDrop = "";
       lastAt = tookSum = tookMax = 0;
       drops.clear();
+      kinds.clear();
+      odd.clear();
     }, 0);
   }
 
+  /** 虚拟机开机时的一行日志，不是说振动的不管。话是 vinit.c 的 vibrator()、rom.h 的 rom_waves() 写的 */
+  void vinit(String line) {
+    int at = line.indexOf("vinit: vmvib ");
+    if (at < 0) return;
+    String s = line.substring(at + 13).trim();
+    if (s.startsWith("ok ")) swapped = "ok";
+    else if (s.startsWith("skipped")) swapped = inside(s);
+    else if (s.equals("rom ok")) maker = "ok";
+    else if (s.startsWith("rom skipped")) maker = inside(s);
+    else if (s.matches("rom waves=\\d{1,5}")) waves = Integer.parseInt(s.substring(10));
+  }
+
+  /** 「skipped（原因）：…」里的原因 */
+  private static String inside(String s) {
+    int a = s.indexOf('（'), b = s.indexOf('）', a);
+    return a < 0 || b < 0 ? s : s.substring(a + 1, b);
+  }
+
+  /** 这次开机，虚拟机里登记了厂商自己的触感 */
+  boolean makerOn() {
+    return maker.equals("ok");
+  }
+
+  /** 振动还没到 App 就断了的原因；null = 没看出来 */
+  String broken() {
+    return notGiven != null ? "这次开机没接振动：" + notGiven : swapped.isEmpty() || swapped.equals("ok") ? null : "虚拟机里没换上我们的振动服务：" + swapped;
+  }
+
+  int heardOf(String kind) {
+    Integer n = kinds.get(kind);
+    return n == null ? 0 : n;
+  }
+
+  String muted() {
+    return motor.muted();
+  }
+
   void gone() {
-    given = false;
+    over = true;
     conns.clear();
     motor.post(this::stop, 0);
   }
@@ -205,19 +270,29 @@ final class VibHub {
   }
 
   private void heard(int id, String text, long at) {
-    String[] p = text.split(":", 3);
     try {
+      // 厂商的一下，vmvib.c 已经换成下面这些里的一句；前面带着厂商的编号，+ 是同一下的后面几段
+      wave = -1;
+      more = false;
+      if (text.startsWith("rom:")) {
+        int cut = text.indexOf(';');
+        more = text.charAt(4) == '+';
+        wave = number(text.substring(more ? 5 : 4, cut), 0, 1023);
+        text = text.substring(cut + 1);
+        if (!text.matches("(on|fx|mix):.*")) return;
+      }
+      String[] p = text.split(":", 3);
       switch (p[0]) {
         case "on": {
           int ms = number(p[1], 1, Integer.MAX_VALUE), a = number(p[2], 1, 255);
-          boolean t = ms <= TOUCH_MS;
-          begin(id, ms, t, a, "振 " + ms + " 毫秒", at, n -> motor.once(n, a, t));
+          boolean t = ms <= (wave < 0 ? TOUCH_MS : MAKER_TOUCH_MS) && !more;
+          begin(id, ms, t, a, PLAIN, "振 " + ms + " 毫秒", at, n -> motor.once(n, a, t));
           break;
         }
         case "fx": {
           int fx = number(p[1], 0, 31), ms = number(p[2], 1, 1000);
           if (can == null || (can.effects >> fx & 1) == 0) return;
-          begin(id, ms, true, 0, "效果 " + fx, at, n -> motor.effect(fx));
+          begin(id, ms, true, 0, EFFECT, "效果 " + fx, at, n -> motor.effect(fx));
           break;
         }
         case "mix":
@@ -225,6 +300,12 @@ final class VibHub {
           break;
         case "off":
           off(number(p[1], 0, Integer.MAX_VALUE));
+          break;
+        case "odd":
+          int w = Integer.parseInt(p[1]);
+          count(kinds, MAKER);
+          if (odd.containsKey(w) || odd.size() < ODD_MAX) count(odd, w);
+          drop(UNKNOWN);
           break;
         case "amp":
           int a = number(p[1], 1, 255);
@@ -265,7 +346,7 @@ final class VibHub {
     }
     if (n == 0) return;
     int len = n;
-    begin(id, total, true, 0, n + " 下触感", at,
+    begin(id, total, true, 0, PRIM, n + " 下触感", at,
         x -> motor.mix(java.util.Arrays.copyOf(delay, len), java.util.Arrays.copyOf(prim, len), java.util.Arrays.copyOf(scale, len)));
   }
 
@@ -281,8 +362,12 @@ final class VibHub {
     return on && (motor.shown() || motor.now() < tryUntil);
   }
 
-  private void begin(int id, int ms, boolean t, int a, String what, long at, Go go) {
-    heard++;
+  private void begin(int id, int ms, boolean t, int a, String kind, String what, long at, Go go) {
+    if (!more) {
+      heard++;
+      count(kinds, wave < 0 ? kind : MAKER);
+    }
+    if (wave >= 0) what = "厂商 " + wave + " 号，" + what;
     long now = motor.now();
     refill(now);
     double left = until > 0 ? saved + Math.max(0, until - now) : saved;  // 正在振的那一下没用完的还回来
@@ -311,6 +396,7 @@ final class VibHub {
     touch = t;
     ampAt = now;
     if (n < ms && !plain) motor.post(cutLater, n);  // 效果、触感不能要短一点的，到点了叫停
+    if (more) return;
     sent++;
     long took = (motor.nano() - at) / 1000;
     tookSum += took;
@@ -328,9 +414,21 @@ final class VibHub {
   }
 
   private void drop(String why) {
-    Integer n = drops.get(why);
-    drops.put(why, n == null ? 1 : n + 1);
+    count(drops, why);
     lastDrop = why;
+  }
+
+  private static <K> void count(Map<K, Integer> m, K k) {
+    m.merge(k, 1, Integer::sum);
+  }
+
+  /** 「甲 1、乙 2」 */
+  private static String list(Map<?, Integer> m, String unit) {
+    StringBuilder b = new StringBuilder();
+    synchronized (m) {
+      for (Map.Entry<?, Integer> e : m.entrySet()) b.append(b.length() == 0 ? "" : "、").append(e.getKey()).append(' ').append(e.getValue()).append(unit);
+    }
+    return b.toString();
   }
 
   /** ran = 虚拟机里已经振了多久。手机比它晚一点开始，也让它振够这么久：不然点一下就松的那种刚响就没了 */
@@ -400,30 +498,27 @@ final class VibHub {
     }, 0);
   }
 
-  /** 诊断摘要里的 */
+  /** 诊断摘要里的。一段一段说：参数带没带、虚拟机里换没换上、收到什么、转没转、手机这边关没关 */
   String section() {
-    String s;
-    if (can == null) s = "手机没有马达";
-    else if (!given) s = "这次开机没接（自动恢复那几次不带）";
+    StringBuilder b = new StringBuilder();
+    if (can == null) b.append("手机没有马达");
+    else if (notGiven != null) b.append("这次开机没接：").append(notGiven);
     else {
       int n = heard, k = sent;
-      StringBuilder b = new StringBuilder("收到 " + n + " 次，转给手机 " + k + " 次");
-      synchronized (drops) {
-        if (!drops.isEmpty()) {
-          b.append("（没转：");
-          String sep = "";
-          for (Map.Entry<String, Integer> e : drops.entrySet()) {
-            b.append(sep).append(e.getKey()).append(' ').append(e.getValue());
-            sep = "、";
-          }
-          b.append('）');
-        }
-      }
+      b.append("收到 ").append(n).append(" 次");
+      if (!kinds.isEmpty()) b.append("（").append(list(kinds, "")).append("）");
+      b.append("，转给手机 ").append(k).append(" 次");
+      if (!drops.isEmpty()) b.append("（没转：").append(list(drops, "")).append('）');
+      if (!odd.isEmpty()) b.append("，不认识的厂商编号：").append(list(odd, " 次"));
       if (k > 0) b.append(String.format(Locale.ROOT, "，最近一次 %tT %s；收到到叫手机振平均 %.1f 毫秒，最长 %.1f", lastAt, last, tookSum / 1000.0 / k, tookMax / 1000.0));
-      if (!linked()) b.append("；虚拟机里的振动服务没连上");
+      if (!over && !linked()) b.append("；虚拟机里的振动服务没连上");
+      if (over) b.append("；已经关机");
       if (!on) b.append("；开关关着");
-      s = b.toString();
+      b.append("\n虚拟机里：").append(swapped.isEmpty() ? "没看到换振动服务的那一行日志" : swapped.equals("ok") ? "换上了我们的振动服务" : "没换上（" + swapped + "）");
+      if (!maker.isEmpty()) b.append("；厂商自己的触感：").append(maker.equals("ok") ? "登记了，波形表 " + waves + " 个" : "没登记（" + maker + "）");
     }
-    return "==震动==\n" + s + "\n";
+    String m = can == null ? "" : motor.muted();
+    if (!m.isEmpty()) b.append("\n手机这边：").append(m);
+    return "==震动==\n" + b + "\n";
   }
 }

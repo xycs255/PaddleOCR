@@ -14,7 +14,7 @@ public final class RomFix {
     COMPONENT,
     /** 整个停掉的应用 */
     APP,
-    /** 关掉的厂商功能 */
+    /** 关掉的厂商功能；value 是 1 的是登记上的 */
     FEATURE,
     /** 换成空的，或者多放一个的文件 */
     FILE,

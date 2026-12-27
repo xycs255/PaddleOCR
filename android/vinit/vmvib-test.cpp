@@ -233,10 +233,82 @@ static void generated() {
 }
 #endif
 
-static void *service(void *a) { vmvib_main(2, (char **)a); return nullptr; }
+static void *service(void *a) { char **v = (char **)a; vmvib_main(v[2] ? 3 : 2, v); return nullptr; }
 
-int main() {
+/** 厂商系统说一下的样子（PerformOplusPrebakedStep）：强度 0–2400，紧接着编号；返回什么它不看 */
+static int wave(int id, int strength, bool tell = false) { amp(strength / 2400.f + 1); return fx(id, tell); }
+
+/** 厂商的波形。each = 这台手机会什么 */
+static int maker(const char *kind) {
+    static char name[] = "vmvib", all[] = "1,27,1:12.7:5", few[] = "1,27", none[] = "0,0",
+        table[] = "1:35.2:45.3:110.7:30.13:30.105:66.133:1140.199:2400.1023:36.5000:20.9:x";
+    static char *argv[] = {name, *kind == 'a' ? all : *kind == 'f' ? few : none, table, nullptr};
+    printf("厂商的波形，手机的马达 %s：\n", argv[1]);
+    pthread_t t;
+    pthread_create(&t, nullptr, service, argv);
+    while (!up) usleep(1000);
+    vib = services["android.hardware.vibrator.IVibrator/default"];
+    cbClass = AIBinder_Class_define("android.hardware.vibrator.IVibratorCallback", [](void *a) { return a; }, [](void *) {}, onDone);
+    usleep(20000);
+    heard();
+    CHECK(call(vib, 1) == 0 && (got[0] & 4), "总是报能调强弱：不报的话厂商不说强度");
+    if (*kind == 'n') {
+        CHECK(!wave(2, 2000) && got[0] == 45 && heard() == "rom:2;on:45:255 ", "什么也不会的马达：照时长振，强弱不管");
+        off();
+        CHECK(amp(0.5f) == 0 && fx(0) == EX_UNSUPPORTED_OPERATION && heard() == "", "标准的那些照旧");
+        return bad != 0;
+    }
+    if (*kind == 'f') {
+        CHECK(!wave(2, 2000) && heard() == "rom:2;fx:0:20 ", "只会效果的马达：短的是点按");
+        CHECK(!wave(7, 2000) && heard() == "rom:7;fx:2:20 ", "很短的是轻点");
+        return bad != 0;
+    }
+    int64_t a = ms();
+    CHECK(!wave(2, 2000, true) && got[0] == 45 && waitDone(1, 300) && doneAt - a >= 45 && doneAt - a < 80, "点按：时长照表，按时回话");
+    CHECK(off() == 0 && heard() == "rom:2;mix:0,1,84; ", "换成基本触感，带着强度；它自己到点叫的 off 不用说");
+    CHECK(!wave(7, 1200) && !wave(1023, 2400) && heard() == "rom:7;mix:0,7,50; rom:1023;mix:0,7,100; ", "很短的是轻点");
+    usleep(40000);
+    CHECK(!wave(3, 2400) && got[0] == 110 && heard() == "rom:3;on:110:255 ", "长一点的照时长振");
+    CHECK(!wave(105, 1200) && heard() == "rom:105;mix:0,1,50; ", "拖动条的一格：点一下，不是嗡 66 毫秒");
+    usleep(80000);
+    // 编号和安卓的重着：前面没有那一句的就是安卓的
+    CHECK(!fx(2) && got[0] == 20 && heard() == "fx:2:20 ", "没说强度的是安卓的效果 2，不是厂商的 2 号");
+    CHECK(amp(10000) == 0 && amp(10001) == 0 && !fx(2) && heard() == "fx:2:20 ", "触感的风格：收下，不管");
+    amp(1.5f); usleep(330000);
+    CHECK(!fx(2) && heard() == "fx:2:20 ", "很久以前的强度不算");
+    amp(1.5f); on(30); amp(1);
+    CHECK(heard() == "on:30:255 " && !fx(2) && heard() == "fx:2:20 ", "中间隔了别的也不算");
+    usleep(60000);
+    CHECK(!wave(2, 0) && heard() == "rom:2;mix:0,1,1; ", "强度 0（渐强的开头）也是厂商的，不会当成安卓的效果 2");
+    CHECK(amp(0) == EX_ILLEGAL_ARGUMENT && amp(-1) == EX_ILLEGAL_ARGUMENT, "乱给的数");
+    done = 0;
+    CHECK(wave(500, 2000, true) == EX_UNSUPPORTED_OPERATION && wave(1024, 2000) == EX_UNSUPPORTED_OPERATION && wave(-3, 2000) == EX_UNSUPPORTED_OPERATION &&
+              heard() == "odd:500 odd:1024 odd:-3 ", "表里没有的：不振，说出编号");
+    CHECK(done == 0, "也不回话");
+    // 振着的时候来新的一下：说的强度是新的那一下的
+    wave(3, 2400); usleep(20000); wave(3, 1200);
+    CHECK(heard() == "rom:3;on:110:255 rom:3;on:110:128 ", "叠着来：强度不会算到前一下头上");
+    usleep(120000);
+    // 铃声、通知：分段，渐强，停
+    done = 0;
+    wave(199, 1200, true); usleep(100000); amp(1); usleep(30000); amp(1.75f);
+    std::string s = heard(1100);
+    CHECK(s == "rom:199;on:500:128 amp:1 amp:192 rom:+199;on:500:192 rom:+199;on:400:192 " || s == "rom:199;on:500:128 amp:1 amp:192 rom:+199;on:500:192 rom:+199;on:399:192 ", s.c_str());
+    CHECK(waitDone(1, 600), "振完一整个才回话");
+    usleep(100000);
+    CHECK(heard(1100) == "", "完了就没有下一段");
+    wave(199, 2400); usleep(1200000); off();
+    s = heard(1100);
+    int ran = 0;
+    CHECK(sscanf(s.c_str(), "rom:199;on:500:255 rom:+199;on:500:255 off:%d", &ran) == 1 && ran >= 190 && ran < 260, "停：从这一段开始数振了多久，后面不再有");
+    on(40, true); amp(1);
+    CHECK(heard() == "on:40:255 ", "平常的 on 照旧");
+    return bad != 0;
+}
+
+int main(int argc, char **argv_) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    if (argc > 1) return maker(argv_[1]);
     char caps[] = "1,27,1:12.4:150.7:5.9:5.3:x", name[] = "vmvib";
     static char *argv[] = {name, caps, nullptr};
     noService = true;

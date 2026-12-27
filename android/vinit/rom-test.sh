@@ -116,6 +116,33 @@ cat > "$I/feat/$FX" <<'X'
 X
 sed 's/name="Sharpness" enable="1">/name="Sharpness" enable="0">/' "$I/feat/$FX" > "$I/featoff/$FX"
 sed 's/name="Sharpness" enable="1">/name="Sharpness" enable="yes">/' "$I/feat/$FX" > "$I/featodd/$FX"
+# 振动：底座的样品，和一加的波形表（编号重着、写坏的、注释里的各来一条）
+VX=etc/vibrator/effect_waveform.xml
+cp -a "$I/vendor" "$I/vibvendor"
+put "$I/vibvendor/bin/hw/android.hardware.vibrator-service.example" 'SAMPLE\n'
+put "$I/vibvendor/etc/init/vibrator-default.rc" 'service vendor.vibrator-default /vendor/bin/hw/android.hardware.vibrator-service.example\n    class hal\n    user nobody\n    group nobody\n'
+mkdir -p "$I/vib/etc/vibrator" "$I/vib/etc/permissions"
+cat > "$I/vib/$VX" <<'X'
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<vibration_effect_map>
+<!-- <effect effect_id="9" waveform_id="9" duration="9" type="RAM"/> -->
+<effect effect_id="138" waveform_id="2" duration="1044" type="RTP" usage="NOTIFICATION" desc="b"/>
+<effect effect_id="0" waveform_id="1" duration="35" type="RAM" usage="TOUCH" desc="a"/>
+<effect effect_id="1" waveform_id="2" duration="45" type="RAM" usage="TOUCH" desc="b"/>
+<effect effect_id="139" waveform_id="1" duration="1876" type="RTP" usage="NOTIFICATION" desc="b"/>
+<effect effect_id="7" waveform_id="70000" duration="5" type="RAM"/>
+<effect effect_id="7" waveform_id="8" duration="x" type="RAM"/>
+<effect effect_id="7" waveform_id="8"/>
+<effect effect_id="199" waveform_id="124" duration="16000" type="RTP" usage="RINGTONE" desc="c"/>
+<ringtone_effect ringtone_name="Joyous" effect_id="199" waveform_id="3" duration="3"/>
+</vibration_effect_map>
+X
+printf '<permissions>\n    <oplus-feature name="oplus.software.vibrator_qcom_lmvibrator" />\n</permissions>\n' > "$I/vib/etc/permissions/com.oppo.features_allnet_android.xml"
+cp -a "$I/vib" "$I/vibnodecl"; sed -i 's/_lmvibrator"/_lmvibrator2"/' "$I/vibnodecl/etc/permissions/com.oppo.features_allnet_android.xml"
+cp -a "$I/vib" "$I/vibnotable"; rm "$I/vibnotable/$VX"
+cp -a "$I/vib" "$I/vibodd"; sed -i 's/duration/length/' "$I/vibodd/$VX"
+cp -a "$I/vib" "$I/vibmore"; printf '<vibration_effect_map>\n<effect effect_id="500" waveform_id="501" duration="77" type="RTP"/>\n</vibration_effect_map>\n' > "$I/vibmore/etc/vibrator/effect_waveform_override.xml"
+for i in vibvendor vib vibnodecl vibnotable vibodd vibmore; do img $i erofs; done
 img sysq ext4; img sysqnors ext4; img extq erofs; img feat erofs; img featoff erofs; img featodd erofs
 img prodov erofs; img ovreg erofs; img ovprod erofs
 img sys ext4; img vendor ext4; img vndksrc ext4; img my_stock ext4; img company ext4
@@ -136,6 +163,7 @@ run() {
         cp "$T/cmdline" "$T/i/vndksrc/system/apex/com.android.vndk.current.apex" "$T/r/r/"; mv "$T/r/r/com.android.vndk.current.apex" "$T/r/r/want.apex"
         [ ! -e "$T/plan" ] || cp "$T/plan" "$T/r/r/"
         mkdir "$T/r/r/bpf"; [ "$w" = soc-none ] || { echo x > "$T/r/r/bpf/romsoc"; chmod 755 "$T/r/r/bpf/romsoc"; }
+        [ "$w" = vib-noprog ] || echo OURS > "$T/r/r/vmvib"
         [ "$w" = perf-noshim ] || echo shim > "$T/r/r/vmqperf.so"
         echo secret > "$T/r/r/secret"; echo "<manifest type=\"framework\">
 </manifest>" > "$T/r/r/secret.xml"
@@ -315,6 +343,35 @@ feature feature-none "" feat "ok $FP Nobody 表里没有，不用关"
 sed -i 's/ Nobody$/ Sharpness/' "$T/plan"
 expect bg-nofeature 0 "$MAIN my_product=my_product"
 if grep -q "rom ok feature-off $FP Sharpness 没有这份表，不用关" "$T/log"; then ok "[feature] 没有这份表"; else no "[feature] 没有这份表"; fi
+
+echo "== 厂商的触感：换上 vmvib 才登记功能"
+VP="haptics /my_product/$VX oplus.software.vibrator_lmvibrator oplus.software.vibrator_qcom_lmvibrator oplus.hardware.vibrator_xlinear_type"
+SLOT="$HERE/../../bench/android/app/src/main/java/com/xycs/vmbench/rom/RomSlot.java"   # App 写的就是这一行
+if grep -qF "WAVES = \"/my_product/$VX\"" "$SLOT" && grep -qF 'HAPTICS = {"oplus.software.vibrator_lmvibrator", "oplus.software.vibrator_qcom_lmvibrator", "oplus.hardware.vibrator_xlinear_type"}' "$SLOT"; then ok "和 App 写的一样"; else no "和 App 写的不一样"; fi
+printf 'vmrom 1\ndisk my_product /mnt/vendor/my_product\nempty /mnt/vendor/my_company\nbind /mnt/vendor/my_product /my_product\nbind /mnt/vendor/my_company /my_company\n%s\nend\n' "$VP" > "$T/plan"
+VC="1,27,1:12.7:5" VQ="：厂商自己的触感不会振"
+FEAT='<oplus-config><oplus-feature name="oplus.software.vibrator_lmvibrator"/><oplus-feature name="oplus.software.vibrator_qcom_lmvibrator"/><oplus-feature name="oplus.hardware.vibrator_xlinear_type"/></oplus-config>'
+vib() {  # 哪一种 启动参数 vendor my_product 日志里说的（几行用 | 隔开） 程序（OURS/SAMPLE）后面的参数，空 = 没换 [登记了没有]
+    local ARGS="$2" own="$6" prog=SAMPLE xml=没有
+    [ -z "$own" ] || prog=OURS
+    [ -z "${7:-}" ] || xml="$FEAT"
+    expect "$1" 0 "system=sys vendor=$3 system_ext=ext product=product my_product=$4"
+    if [ "$(sed -n 's/^vinit: vmvib //p' "$T/log" | paste -sd'|')" = "$5" ]; then ok "[$1] ${5:-一个字都不提}"; else no "[$1] 日志：$(grep 'vmvib' "$T/log")"; fi
+    if [ "$(sed -n 's/^VIB //p' "$T/log")" = "$prog" ] && [ "$(sed -n 's/^XML //p' "$T/log" | head -1)" = "$xml" ] &&
+       grep -qxF "service vendor.vibrator-default /vendor/bin/hw/android.hardware.vibrator-service.example${own:+ $own}" "$T/log"; then ok "[$1] 程序、参数、功能"
+    else no "[$1] 程序、参数、功能"; grep -A12 '^VIB' "$T/log" || true; fi
+}
+WV="1:35.2:45.124:16000"
+vib vib "vm.vib=$VC" vibvendor vib "rom waves=3|ok $VC|rom ok" "$VC $WV" yes
+vib vib-more "vm.vib=$VC" vibvendor vibmore "rom waves=4|ok $VC|rom ok" "$VC $WV.501:77" yes
+vib vib-noarg "" vibvendor vib "" ""
+vib vib-off "vm.vib=$VC vm.vib_rom=0" vibvendor vib "rom skipped（启动参数说不要）$VQ|ok $VC" "$VC"
+vib vib-nodecl "vm.vib=$VC" vibvendor vibnodecl "rom skipped（系统没说是这一种马达）$VQ|ok $VC" "$VC"
+vib vib-notable "vm.vib=$VC" vibvendor vibnotable "rom skipped（没有波形表，或者不认识）$VQ|ok $VC" "$VC"
+vib vib-odd "vm.vib=$VC" vibvendor vibodd "rom skipped（波形表里没有最常用的两个）$VQ|ok $VC" "$VC"
+vib vib-noprog "vm.vib=$VC" vibvendor vib "skipped（没带 vmvib）：虚拟机里不会振动" ""
+sed -i '/^haptics/d' "$T/plan"
+vib vib-plain "vm.vib=$VC" vibvendor vib "ok $VC" "$VC"
 
 echo "== 已经有的、没有的"
 printf 'vmrom 1\n%s\nvendor-ndk 34\nend\n' "$APEX" > "$T/plan"

@@ -287,6 +287,8 @@ static size_t old_codec(char *out, size_t sz, size_t used) {
 }
 
 static void rom_props(const char *extra, size_t used);   // 见 rom.h
+static void rom_waves(char *out, size_t sz);
+static void rom_waves_on(void);
 static void id_props(const char *extra, size_t used);    // 见 id.h
 
 // 内核命令行里的 vm.prop.<名字>=<值>：追加到 vendor 的 build.prop（拷到 tmpfs 再绑定，镜像不改）。
@@ -913,6 +915,7 @@ static void sensors_shim(void) {
 // 16 起的 vendor 放在 APEX 里。.rc 里要写明 seclabel：init 按程序文件的标签定域，绑上来的文件没有标签，它就不肯起。
 // 我们的退出过一次（起不来、崩了）就把盖的程序揭掉，init 过几秒重开的就是原来的样品：系统服务要等到这个服务才接着开机。
 // 揭两遍：严格模式下 sel.h 又叠了一层。
+// 厂商系统还多给一份它自己的波形表，换上以后再登记它的触感功能，见 rom.h 的 rom_waves()。
 #ifndef VIB_PROG
 #define VIB_PROG "/vmvib"
 #endif
@@ -921,14 +924,16 @@ static void sensors_shim(void) {
 static void vibrator(void) {
     static const char OLD[] = "service vendor.vibrator-default " VIB_HAL "\n    class hal\n    user nobody\n    group nobody\n";
     static const char BACK[] = "\non property:init.svc.vendor.vibrator-default=restarting\n    umount " VIB_HAL "\n    umount " VIB_HAL "\n";
-    char caps[160], buf[512], rc[512];
+    static char waves[16384], rc[sizeof waves + 512];
+    char caps[160], buf[512];
     if (!cmdline_get("vm.vib", caps, sizeof caps)) return;
     ssize_t n = slurp(NEWROOT VIB_RC, buf, sizeof buf);
     while (n > 0 && buf[n - 1] == '\n' && n > 1 && buf[n - 2] == '\n') buf[--n] = 0;
     const char *why = caps[strspn(caps, "0123456789abcdef,.:")] ? "参数不对" : access(VIB_PROG, R_OK) < 0 ? "没带 vmvib"
         : n <= 0 || !exists(VIB_HAL) || strcmp(buf, OLD) ? "没有认识的振动服务" : NULL;
-    snprintf(rc, sizeof rc, "service vendor.vibrator-default " VIB_HAL " %s\n    class hal\n    user nobody\n    group nobody\n"
-             "    priority -8\n    seclabel u:r:hal_vibrator_default:s0\n", caps);
+    if (!why) rom_waves(waves, sizeof waves);
+    snprintf(rc, sizeof rc, "service vendor.vibrator-default " VIB_HAL " %s%s%s\n    class hal\n    user nobody\n    group nobody\n"
+             "    priority -8\n    seclabel u:r:hal_vibrator_default:s0\n", caps, *waves ? " " : "", waves);
     chmod(VIB_PROG, 0755);
     if (!why && mount(VIB_PROG, NEWROOT VIB_HAL, NULL, MS_BIND, NULL) < 0) why = strerror(errno);
     else if (!why && cover_file_try(VIB_RC, "vibrator.rc", rc) != 1) {
@@ -938,6 +943,7 @@ static void vibrator(void) {
     if (why) { say("vmvib skipped（%s）：虚拟机里不会振动", why); return; }
     append_file(init_rc(), "init-vib.rc", BACK, sizeof BACK - 1);
     say("vmvib ok %s", caps);
+    if (*waves) rom_waves_on();
 }
 
 // 停掉的 HAL 也要从清单里去掉：HIDL 的 getService 会一直等清单里声明过的服务。返回内核等级（读不到 -1）

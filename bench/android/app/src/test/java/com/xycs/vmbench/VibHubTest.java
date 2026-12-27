@@ -40,6 +40,7 @@ public class VibHubTest {
     VibHub.Can can = new VibHub.Can(true, 0x27, new int[] {0, 12, 0, 0, 0, 0, 0, 5, 0});
     long now = 1000;
     boolean silent, shown = true, refuse, hold;
+    String muted = "";
 
     @Override public VibHub.Can can() { return can; }
     @Override public void once(int ms, int amp, boolean touch) { go("on " + ms + "/" + amp + (touch ? " 触感" : "")); }
@@ -47,6 +48,7 @@ public class VibHubTest {
     @Override public void mix(int[] d, int[] p, float[] s) { go("mix " + Arrays.toString(d) + Arrays.toString(p) + Arrays.toString(s)); }
     @Override public void cancel() { did.add("停"); }
     @Override public boolean silent() { return silent; }
+    @Override public String muted() { return muted; }
     @Override public boolean shown() { return shown; }
     @Override public void post(Runnable r, long ms) { if (ms == 0 && !hold) r.run(); else later.add(new Later(now + ms, r)); }
     @Override public void cancel(Runnable r) { later.removeIf(l -> l.r == r); }
@@ -85,7 +87,7 @@ public class VibHubTest {
 
   @Before public void up() {
     c = new VmConfig("a", tmp.getRoot());
-    v.start(c, true);
+    v.start(c, null);
     assertTrue(v.on(3, DevHub.OPEN, "vmvib"));
     f.take();
   }
@@ -226,7 +228,7 @@ public class VibHubTest {
     say("on:300:255");
     assertEquals("on 300/255", f.take());
     c.vibrate = false;
-    v.start(c, true);
+    v.start(c, null);
     v.on(4, DevHub.OPEN, "vmvib");
     v.on(4, DevHub.MSG, "on:300:255");
     assertEquals("开机时就关着", "停", f.take());
@@ -331,10 +333,76 @@ public class VibHubTest {
     say("on:40:255");
     say("fx:0:20");
     String s = v.section();
-    assertTrue(s, s.startsWith("==震动==\n收到 3 次，转给手机 1 次（没转：画面没开着 2），最近一次 "));
-    assertTrue(s, s.contains("振 300 毫秒") && s.endsWith("\n") && s.length() < 200);
-    v.start(c, false);
-    assertTrue(v.section(), v.section().contains("没接"));
+    assertTrue(s, s.startsWith("==震动==\n收到 3 次（效果 1、普通 2），转给手机 1 次（没转：画面没开着 2），最近一次 "));
+    assertTrue(s, s.contains("振 300 毫秒") && s.endsWith("\n") && s.length() < 250);
+    assertTrue(s, s.contains("\n虚拟机里：没看到换振动服务的那一行日志\n"));
+    f.muted = "省电模式开着";
+    v.vinit("[    0.5] vinit: vmvib rom waves=327");
+    v.vinit("[    0.5] vinit: vmvib ok 1,27,1:12.7:5");
+    v.vinit("[    0.5] vinit: vmvib rom ok");
+    v.vinit("[    0.5] vinit: vmsens ok");
+    assertTrue(v.section(), v.section().endsWith("\n虚拟机里：换上了我们的振动服务；厂商自己的触感：登记了，波形表 327 个\n手机这边：省电模式开着\n") && v.makerOn());
+    v.gone();
+    assertTrue("关机以后说的还是这一次", v.section().contains("收到 3 次") && v.section().contains("；已经关机") && !v.section().contains("没连上"));
+    v.start(c, null);
+    v.vinit("[    0.5] vinit: vmvib skipped（没有认识的振动服务）：虚拟机里不会振动");
+    assertTrue(v.section(), v.section().contains("没换上（没有认识的振动服务）") && !v.makerOn());
+    assertEquals("虚拟机里没换上我们的振动服务：没有认识的振动服务", v.broken());
+    v.vinit("[    0.5] vinit: vmvib rom skipped（系统没说是这一种马达）：厂商自己的触感不会振");
+    assertTrue(v.section(), v.section().contains("厂商自己的触感：没登记（系统没说是这一种马达）"));
+  }
+
+  /** 没带参数的每一种原因各说各的；厂商系统平常开机（一样都不沾）要带 */
+  @Test public void sayWhyItWasNotGiven() {
+    assertNull(VibHub.whyNot(false, false, false, false, true, true, 34));
+    java.util.Set<String> all = new java.util.HashSet<>();
+    for (int i = 0; i < 6; i++) {
+      String s = VibHub.whyNot(i == 0, i == 1, i == 2, i == 3, i != 4, i != 5, 34);
+      assertTrue(s, all.add(s));
+      v.start(c, s);
+      assertTrue(v.section(), v.section().equals("==震动==\n这次开机没接：" + s + "\n"));
+      assertEquals("这次开机没接振动：" + s, v.broken());
+    }
+    assertTrue(all.add(VibHub.whyNot(false, false, false, false, true, true, 29)));
+  }
+
+  /** 厂商的一下：里面还是那几句，另外记账；不认识的编号留着给人看 */
+  @Test public void theMakersOwnEffects() {
+    say("rom:2;mix:0,1,84;");
+    f.run(100);
+    say("rom:7;fx:2:20");
+    f.run(100);
+    say("rom:3;on:110:255");
+    assertEquals("110 毫秒的也是触感", "mix [0][1][0.84] fx 2 on 110/255 触感", f.take());
+    f.run(500);
+    say("on:110:255");
+    assertEquals("on 110/255", f.take());
+    f.run(500);
+    say("odd:500");
+    say("odd:500");
+    say("odd:-1");
+    for (String s : new String[] {"rom:", "rom:3", "rom:3;", "rom:x;on:20:255", "rom:3;off:0", "rom:3;rom:3;on:20:255", "rom:5000;on:20:255", "odd:", "odd:x"}) say(s);
+    assertEquals("", f.take());
+    String s = v.section();
+    assertTrue(s, s.startsWith("==震动==\n收到 4 次（厂商 6、普通 1），转给手机 4 次（没转：不认识的厂商编号 3），不认识的厂商编号：-1 1 次、500 2 次，最近一次 "));
+  }
+
+  /** 铃声分成一段一段：算一次；渐强对正在振的那一段有用；停了就停 */
+  @Test public void aRingtoneInPieces() {
+    say("rom:124;on:500:128");
+    f.run(30);
+    say("amp:192");
+    assertEquals("on 500/128 on 470/192", f.take());
+    f.run(970);
+    say("rom:+124;on:500:192");
+    assertEquals("on 500/192", f.take());
+    say("off:10");
+    f.run(20);
+    assertEquals("停", f.take());
+    assertEquals(1, v.heard());
+    assertEquals(1, v.sent());
+    assertEquals(1, v.heardOf(VibHub.MAKER));
+    assertTrue(v.section(), v.section().contains("厂商 124 号，振 500 毫秒"));
   }
 
   /** 设置存得住；以前的虚拟机没有这一项，默认开 */
