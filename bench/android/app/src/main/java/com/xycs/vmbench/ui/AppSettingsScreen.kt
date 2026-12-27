@@ -46,6 +46,12 @@ fun AppSettingsScreen() {
         WhileOn()
       }
     }
+    item("run") {
+      Column {
+        SectionTitle("运行方式", hint = "所有虚拟手机共用")
+        RunModeCards(null)
+      }
+    }
     item("rest") { Rest() }
   }
 }

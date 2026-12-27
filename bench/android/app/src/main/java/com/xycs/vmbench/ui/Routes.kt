@@ -17,8 +17,7 @@ fun RouteHost(r: Route) {
     Route.AppSettings -> AppSettingsScreen()
     Route.Welcome -> WelcomeScreen()
     Route.Preparing -> CreatingScreen()
-    Route.NewSystem -> NewVmScreen()
-    Route.NewHardware, Route.NewMore -> NewVmHardwareScreen()
+    Route.NewSystem, Route.NewHardware, Route.NewMore -> NewVmScreen()
     is Route.Detail -> withVm(r.id) { DetailScreen(it) }
     is Route.Screen -> withVm(r.id) { c ->
       // 正在自己试的随时会自己重启，进去做的事会丢：从哪儿来的都送回它的页面看进度
@@ -43,7 +42,7 @@ fun RouteHost(r: Route) {
     is Route.DiskCheck -> withVm(r.id) { DiskCheckScreen(it) }
     is Route.Floating -> withVm(r.id) { FloatingScreen(it) }
     is Route.Log -> withVm(r.id) { LogsScreen(it) }
-    is Route.Trouble -> withVm(r.id) { LogsScreen(it) }
+    is Route.Trouble -> withVm(r.id) { TroubleScreen(it) }
     is Route.LogFile -> withVm(r.id) { LogFileScreen(it, r.path) }
     Route.ImportGsi, Route.Import -> ImportGsiScreen()
     Route.DownloadSystem -> DownloadSystemScreen()

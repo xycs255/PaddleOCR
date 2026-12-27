@@ -26,7 +26,7 @@ fun AdbForwardRows(net: Boolean, on: Boolean, onChange: (Boolean) -> Unit) {
   val p = LocalPal.current
   ToggleRow(
     "允许 adb 连接（仅本机）",
-    if (!net) "要先打开「上网」" else "让手机上的 adb 连进虚拟机。关机再开机后生效",
+    if (!net) "要先打开「上网」" else "让手机上的 adb 连进虚拟机，下次开机生效",
     on && net,
     {
       if (!it) onChange(false)
@@ -36,10 +36,10 @@ fun AdbForwardRows(net: Boolean, on: Boolean, onChange: (Boolean) -> Unit) {
           "只开在手机自己的 $ADDR 上，同一个 Wi-Fi 的别的设备连不进来。用完建议关掉。", "打开", danger = true,
       ) { onChange(true) }
     },
-    enabled = net, leading = Ic.Plug, divider = false,
+    enabled = net, divider = false,
   )
   if (on && net) Column(
-    Modifier.fillMaxWidth().padding(start = 38.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
+    Modifier.fillMaxWidth().padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
   ) {
     Txt("在手机的 Termux 里连（先 pkg install android-tools）：", Ty.Small, p.grey)
     CopyLine("adb connect $ADDR")

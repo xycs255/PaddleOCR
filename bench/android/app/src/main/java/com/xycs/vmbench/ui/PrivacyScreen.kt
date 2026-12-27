@@ -81,7 +81,7 @@ fun PrivacyScreen(c: VmConfig) {
   var back by remember { mutableIntStateOf(0) }
   val life = LocalLifecycleOwner.current.lifecycle
   LaunchedEffect(life) { life.repeatOnLifecycle(Lifecycle.State.RESUMED) { back++ } }
-  AppPage(header = { BackHeader("隐私权限", sub = "它能看到什么，你说了算", who = c.name) }) {
+  AppPage(header = { BackHeader("隐私权限", sub = "它能看到什么，你说了算", who = c.name) }, float = { PendingBar(c) }) {
     item("now") { NowBars(c) }
     item("ask") { AskParts(c, back) }
     item("rows") { MoreRows(c) }

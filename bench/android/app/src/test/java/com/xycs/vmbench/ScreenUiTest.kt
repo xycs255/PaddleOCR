@@ -193,7 +193,7 @@ class ScreenUiTest {
       GuestRefresh::class.java.getDeclaredField("booted").apply { isAccessible = true }.set(engine.refresh, true)
       h = 7200
       open(Route.VmSettings(c.id))
-      assertTrue(labels().toString(), labels().contains("屏幕刷新率"))
+      assertTrue(labels().toString(), labels().contains("刷新率"))
       shot("refresh-3-settings")
       chooseRefresh(c) {}
       settle()

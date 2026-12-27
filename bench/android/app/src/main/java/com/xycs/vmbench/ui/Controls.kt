@@ -38,6 +38,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -454,6 +455,9 @@ internal fun DialogCard(d: DialogSpec, input: String, onInput: (String) -> Unit,
       if (d.input != null) {
         Spacer(Modifier.height(16.dp))
         AppTextField(input, onInput, d.inputHint, focusRequester = focus, onDone = { dismiss(); d.onConfirm(input) })
+      }
+      if (d.check != null) CompositionLocalProvider(LocalRowInset provides 0.dp) {
+        Column(Modifier.padding(top = 8.dp)) { d.check.let { k -> ToggleRow(k.title, k.sub, k.on, { k.on = it }, divider = false) } }
       }
       if (d.items != null) {
         Spacer(Modifier.height(8.dp))

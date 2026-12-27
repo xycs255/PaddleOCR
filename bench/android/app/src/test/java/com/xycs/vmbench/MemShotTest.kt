@@ -122,7 +122,7 @@ class MemShotTest {
     store.prefs().edit().putString(MemHint.PREF + c.id, MemHint.of(x, 9728, 15234).toText()).commit()
     AppState.reset(Route.Detail(c.id), Route.VmSettings(c.id))
     shot(root, "9-settings", 3600)
-    click(root, "自动")
+    click(root, "4.5 GB，推荐")  // 刷新率、显示大小也有「自动」
     assertEquals(0, VmConfig.load(c.dir).memMb)
     assertFalse(store.prefs().contains(MemHint.PREF + c.id))
   }

@@ -8,14 +8,17 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -197,8 +200,11 @@ fun LogsScreen(c: VmConfig) {
   LogPageFrame(
     header = { LogsHeader(c) },
     bottom = {
-      LiveTick {
-        if (mine && engine.hasConsole()) CommandDock { setTab(0) } else Spacer(Modifier.navigationBarsPadding())
+      Column {
+        LogButtons(c)
+        LiveTick {
+          if (mine && engine.hasConsole()) CommandDock { setTab(0) } else Spacer(Modifier.navigationBarsPadding())
+        }
       }
     },
   ) {
@@ -219,13 +225,31 @@ fun LogsScreen(c: VmConfig) {
   }
 }
 
-/** 顶栏：返回 + 标题 + 复制诊断摘要 / 分享日志 / 更多（老的几个导出动作都在「更多」里） */
+/** 底部：两个常用的 + 分享会在哪留一份。键盘弹着时（在敲命令）收起来，不挤控制台 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LogButtons(c: VmConfig) {
+  if (WindowInsets.isImeVisible) return
+  val busy = logBusy
+  Column(Modifier.padding(horizontal = Dim.Edge).padding(bottom = 8.dp)) {
+    val copy = @Composable { m: Modifier -> PillButton("复制摘要", { copyDigest(c) }, m, PillKind.Secondary, enabled = !busy) }
+    val share = @Composable { m: Modifier -> PillButton("分享完整日志", { shareDigestFile(c) }, m, height = Dim.Button, busy = if (busy) "正在整理…" else null) }
+    if (bigText()) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      copy(Modifier.fillMaxWidth())
+      share(Modifier.fillMaxWidth())
+    } else Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+      copy(Modifier.weight(1f))
+      share(Modifier.weight(1f))
+    }
+    Txt("分享时会在手机的 Download 里存一份，里面可能写着虚拟手机里的应用名。", Ty.Small, LocalPal.current.grey, Modifier.padding(top = 8.dp))
+  }
+}
+
+/** 顶栏：返回 + 标题 + 更多（老的几个导出动作都在里面） */
 @Composable
 private fun LogsHeader(c: VmConfig) {
   val busy = logBusy
-  BackHeader("日志与终端", sub = c.name, trailing = {
-    CircleIconButton(Ic.Copy, "复制诊断摘要", { copyDigest(c) }, enabled = !busy)
-    CircleIconButton(Ic.Share, "分享日志", { shareDigest(c) }, enabled = !busy)
+  BackHeader("日志与终端", who = c.name, trailing = {
     CircleIconButton(Ic.MoreV, "更多操作", {
       AppState.choose("日志", listOf("复制摘要", "存成压缩包（小，发得快）", "存成文本文件", "分享压缩包", "分享文字"), -1) { i ->
         when (i) {
@@ -301,7 +325,7 @@ private fun FailedNote(c: VmConfig, mine: Boolean, hasFails: Boolean) {
     Box(Modifier.padding(top = 10.dp)) {
       Callout(
         "上次${lastFailWord(c)}：${failReason(e.status)}。日志已存进「历史」",
-        Tone.Danger, Ic.Warn, CalloutStyle.Box, action = "分享" to { shareDigest(c) },
+        Tone.Danger, Ic.Warn, CalloutStyle.Box, action = "分享" to { askShareLogs(c) },
       )
     }
   }

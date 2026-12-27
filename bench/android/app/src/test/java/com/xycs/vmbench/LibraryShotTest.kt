@@ -303,7 +303,8 @@ class LibraryShotTest {
     AppState.draft.name = "测试机 副本"
     draw("$tag-new-clone", h)
     AppState.draft.reset(store)
-    AppState.go(Route.NewHardware)
+    page()
+    tap("更多设置")
     draw("$tag-new-more", if (big) 2400 else 1600)
     // 正在创建：复制、第一次开机、开好、没开起来
     set("vm", null)
@@ -474,15 +475,16 @@ class LibraryShotTest {
     assertEquals("主力机 副本", AppState.draft.name)
     t = page()
     has(t, "都跟「主力机」一样", "复制并开机")
-    not(t, "处理器\n", "更多设置")
-    // 又选了系统：不复制了，替他起的名字换回来
-    tap("Android 14 原版")
+    not(t, "处理器\n", "更多设置", "推荐 · 已下载")
+    // 不复制了：替他起的名字换回来
+    tap("不复制了，自己选")
     assertNull(AppState.draft.cloneFrom)
     assertEquals("虚拟手机", AppState.draft.name)
-    // 更多设置里：Root、屏幕、上网、运行方式都在
+    // 更多设置就地展开：Root、显示大小、机型、上网。运行方式是共用的，不在这里
     tap("更多设置")
     t = page()
-    has(t, "KernelSU", "SukiSU-Nova", "不装", "跟随手机", "DPI", "上网", "快速模式", "Beta", "安全模式")
+    has(t, "KernelSU", "SukiSU-Nova", "不装", "跟随手机", "显示大小", "机型", "上网")
+    not(t, "快速模式", "运行方式")
     tap("不装")
     assertEquals(VmConfig.ROOT_NONE, AppState.draft.root)
     // 从这里去别的系统、导入：回来替他选上

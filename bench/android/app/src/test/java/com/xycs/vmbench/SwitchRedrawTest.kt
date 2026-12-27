@@ -125,9 +125,9 @@ class SwitchRedrawTest {
     val pages = listOf(
       listOf<Route>(Route.AppSettings), listOf(Route.AppSettings, Route.MoreSettings), listOf(Route.Lab),
       listOf(Route.AppSettings, Route.Developer), listOf(Route.AppSettings, Route.Developer, Route.Kernel),
-      listOf(Route.Detail(c.id), Route.VmSettings(c.id)), listOf(Route.Detail(c.id), Route.Engine(c.id)),
+      listOf(Route.Detail(c.id), Route.VmSettings(c.id)),
       listOf(Route.Detail(c.id), Route.Privacy(c.id)), listOf(Route.Detail(c.id), Route.Transfer(c.id)),
-      listOf(Route.Detail(c.id), Route.DeviceInfo(c.id)), listOf(Route.NewSystem, Route.NewHardware),
+      listOf(Route.Detail(c.id), Route.DeviceInfo(c.id)), listOf(Route.NewSystem),
     )
     val count = HashMap<Route, Int>()
     for (p in pages) {
@@ -254,7 +254,7 @@ class SwitchRedrawTest {
     val pages = listOf(
       listOf<Route>(Route.Home), listOf(Route.Library), listOf(Route.Lab), listOf(Route.AppSettings), listOf(Route.AppSettings, Route.MoreSettings),
       listOf(Route.AppSettings, Route.Developer), listOf(Route.AppSettings, Route.Developer, Route.Kernel), listOf(Route.AppSettings, Route.Storage),
-      listOf(Route.Detail(id)), listOf(Route.Detail(id), Route.VmSettings(id)), listOf(Route.Detail(id), Route.Engine(id)),
+      listOf(Route.Detail(id)), listOf(Route.Detail(id), Route.VmSettings(id)), listOf(Route.Detail(id), Route.Trouble(id)),
       listOf(Route.Detail(id), Route.Privacy(id)), listOf(Route.Detail(id), Route.Transfer(id)), listOf(Route.Detail(id), Route.DeviceInfo(id)),
       listOf(Route.Detail(id), Route.Ksu(id)), listOf(Route.Detail(id), Route.Snapshots(id)), listOf(Route.Detail(id), Route.SelfCheck(id)),
       listOf(Route.Detail(id), Route.GpuCheck(id)), listOf(Route.Detail(id), Route.KernelCheck(id)), listOf(Route.Detail(id), Route.DiskCheck(id)),

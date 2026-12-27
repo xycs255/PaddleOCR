@@ -135,7 +135,7 @@ interface Host {
 
 /**
  * 弹窗：确认 / 提示 / 输入；items 不为空时是「选一项」列表（选中即关，回调 onPick）。
- * extra = 第三个按钮（「直接恢复」），这时竖着排：confirm 一行，cancel 和 extra 一行
+ * extra = 第三个按钮（「直接恢复」），这时竖着排：confirm 一行，cancel 和 extra 一行；check = 按钮上面的一个开关，按确定时看它的 on
  */
 class DialogSpec(
   val title: String,
@@ -152,7 +152,13 @@ class DialogSpec(
   val extra: String? = null,
   val extraDanger: Boolean = false,
   val onExtra: () -> Unit = {},
+  val check: DialogCheck? = null,
 )
+
+/** 弹窗里的一个开关（「拍完自动开机」） */
+class DialogCheck(val title: String, val sub: String?, on: Boolean) {
+  var on by mutableStateOf(on)
+}
 
 /** 全局的界面状态：页面栈、弹窗；tick 每次虚拟机状态变化 +1（读它的界面会跟着重画） */
 object AppState {
@@ -278,6 +284,8 @@ class Draft {
   var memMb by mutableIntStateOf(0)
   var res by mutableIntStateOf(VmStore.RES_FOLLOW)
   var dpi by mutableIntStateOf(0)
+  /** 屏幕刷新率，0 = 自动 */
+  var refresh by mutableIntStateOf(0)
   var root by mutableStateOf(VmConfig.ROOT_OFFICIAL)
   var net by mutableStateOf(true)
   /** 机型：DeviceModels 里的编号，空 = 跟随系统 */
@@ -304,6 +312,7 @@ class Draft {
     memMb = 0
     res = VmStore.RES_FOLLOW
     dpi = 0
+    refresh = 0
     root = VmConfig.ROOT_OFFICIAL
     net = true
     model = ""
