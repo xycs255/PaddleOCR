@@ -79,7 +79,7 @@ static int effect_ms(int fx) { return fx == 1 ? 140 : fx == 5 ? 30 : 20; }
 // 而是用这同一个接口说它自己的：先 setAmplitude(1 + 强度/2400)，紧接着 perform(波形编号)，返回什么它都不看，自己按那份波形表里的时长数时间，
 // 到点叫 off()；振着的时候改强弱也是 setAmplitude(1–2)。编号和安卓的 Effect 重着（都有 0–21），只能靠前面那一句分。
 // 表在系统的包里，vinit 开机时读出「编号:毫秒」给我们（argv[2]），没有这一项就和平常的系统一样。波形的样子不去管，只照长短换成手机会的。
-enum { WAVES = 1024, WAVE_MAX_MS = 60000, WAVE_FULL = 2400, ARMED_MS = 300, TICK_MS = 36, TAP_MS = 80, LONG_MS = 1200, PULSE_MS = 500, PULSE_EVERY = 1000 };
+enum { WAVES = 1024, WAVE_MAX_MS = 60000, WAVE_FULL = 2400, ARMED_MS = 300, TICK_MS = 30, TAP_MS = 80, LONG_MS = 1200, PULSE_MS = 500, PULSE_EVERY = 1000 };
 enum { PRIM_CLICK = 1, PRIM_TICK = 7, FX_CLICK = 0, FX_TICK = 2 };
 static int maker, wave_ms[WAVES];            // 0 = 表里没有
 
@@ -140,7 +140,8 @@ static void start_on(int ms) {
     if (m && has_amp) m->on = ms;
 }
 
-// 拿着锁调。厂商的一下换成手机会的：很短的是「嗒」，短的是「点」（拖音量条时每一格 66 毫秒，照时长振就连成一片了），别的照时长振；长的是铃声、通知，有节奏的，
+// 拿着锁调。厂商的一下换成手机会的：滚动选择那样的一格（30 毫秒以内）是「嗒」；1 号（35 毫秒）往上是「点」：系统自己就是把安卓的「点」换成 1 号的，
+// 手机也是一加时换回去正好还是它。短的是「点」（拖音量条时每一格 66 毫秒，照时长振就连成一片了），别的照时长振；长的是铃声、通知，有节奏的，
 // 一直振着不像，又费电，分成一段一段。more = 同一下的后面几段
 static void play_wave(int id, int more) {
     int64_t rest = until - now_ms();

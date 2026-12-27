@@ -261,12 +261,13 @@ static int maker(const char *kind) {
     if (*kind == 'f') {
         CHECK(!wave(2, 2000) && heard() == "rom:2;fx:0:20 ", "只会效果的马达：短的是点按");
         CHECK(!wave(7, 2000) && heard() == "rom:7;fx:2:20 ", "很短的是轻点");
+        CHECK(!wave(1, 2000) && heard() == "rom:1;fx:0:20 ", "1 号就是系统替安卓的点按换上的：换回点按");
         return bad != 0;
     }
     int64_t a = ms();
     CHECK(!wave(2, 2000, true) && got[0] == 45 && waitDone(1, 300) && doneAt - a >= 45 && doneAt - a < 80, "点按：时长照表，按时回话");
     CHECK(off() == 0 && heard() == "rom:2;mix:0,1,84; ", "换成基本触感，带着强度；它自己到点叫的 off 不用说");
-    CHECK(!wave(7, 1200) && !wave(1023, 2400) && heard() == "rom:7;mix:0,7,50; rom:1023;mix:0,7,100; ", "很短的是轻点");
+    CHECK(!wave(7, 1200) && !wave(1023, 2400) && heard() == "rom:7;mix:0,7,50; rom:1023;mix:0,1,100; ", "30 毫秒以内是轻点，再长是点按");
     usleep(40000);
     CHECK(!wave(3, 2400) && got[0] == 110 && heard() == "rom:3;on:110:255 ", "长一点的照时长振");
     CHECK(!wave(105, 1200) && heard() == "rom:105;mix:0,1,50; ", "拖动条的一格：点一下，不是嗡 66 毫秒");

@@ -180,7 +180,7 @@
   - 模糊位置（`DevHub.fuzz`）给的是 3 公里格子的中心，约三分之一的地方差不到 1 公里，界面和文档不要写「至少差多少」。要不到位置的原因用 `DevHub.Trouble`，加新的原因时 `PrivacyScreen` 的 `wayOut` 也要想好带人去哪里。
   - 相机的测试：`CamHubTest`、`android/gfx/test/check-gfx.sh proto` 和 `modes`、`android/vinit/vintf-test.sh`、`bench/uml/tests/asblock/check-asblock.sh`。内核、vinit、`libvmgfx.so`、App 要一起出。
   - 界面里不要写「手机厂商看不到」：App 防不了手机的内核和固件。
-- **震动**（v168，默认开）没在真机试过。底座的振动服务是样品，`vinit.c` 的 `vibrator()` 用 `vinit/vmvib.c`（自己写的 AIDL 服务，直接用 `libbinder_ndk`）顶替它；`vm.vib=<强弱>,<效果>,<触感:毫秒>` 是手机马达的能力，`VibHub.Can.arg` 写、`vmvib.c` 的 `parse()` 读，两边一起改。手机这一端在 `VibHub`（规矩、限量）和 `PhoneVibrator`。
+- **震动**（v168，默认开）在安卓 17 的 GSI 上真机证明过（v169，29 次全转给了手机）；厂商系统里还没有。底座的振动服务是样品，`vinit.c` 的 `vibrator()` 用 `vinit/vmvib.c`（自己写的 AIDL 服务，直接用 `libbinder_ndk`）顶替它；`vm.vib=<强弱>,<效果>,<触感:毫秒>` 是手机马达的能力，`VibHub.Can.arg` 写、`vmvib.c` 的 `parse()` 读，两边一起改。手机这一端在 `VibHub`（规矩、限量）和 `PhoneVibrator`。
   - 只认见过的那份 `.rc`（安卓 13–15 的 vendor），不认识就不碰。换上的退出一次，init.rc 里的 `restarting` 触发器就把它揭掉换回样品：系统服务要等到 `IVibrator` 才接着开机，这条退路不能丢。
   - 改了 `vmvib.c`、`vibrator()` 或换了 vendor 后跑 `bash android/vinit/vmvib-test.sh [aidl 目录 [vendor.img]]`（要 root，几秒，不开虚拟机）和 `sel-test.sh`；协议、限量在 `VibHubTest`。vinit、`libvmgfx.so`、App 要一起出。
   - 虚拟机里谁都能连这条通道，时长、次数在 App 这边限，不要信那边说的。画面不在前台一律不振。
