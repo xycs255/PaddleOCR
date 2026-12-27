@@ -163,6 +163,9 @@ public final class LabRedactorTest {
         gone("SSID 无引号含空格", "SSID: My Home Wifi", "My", "Home", "Wifi");
         gone("SSID 无引号含空格后面还有字段", "ssid=Cafe Free Net bssid=11:22:33:44:55:66 freq=2412", "Cafe", "Free", "Net", "11:22:33:44:55:66");
         gone("wpa ssid 没有等号", "wpa ssid 'My Net' psk", "My Net");
+        // 虚拟机里模拟的 Wi-Fi（v167）：内核参数里是十六进制，cmd wifi status 里没有 ssid 这个词
+        gone("um_wifi 的内核参数", "vec0:transport=bess,wifi=1 um_wifi.ssid=486f6d652d33463741 um_wifi.bssid=ae:5b:27:01:9c:44 um_wifi.sec=1", "486f6d652d33463741", "ae:5b:27:01:9c:44");
+        gone("cmd wifi status", "Wifi is connected to \"我的 家\"", "我的 家");
         gone("Serial 单独", "Serial: ABC12345 ok", "ABC12345");
         gone("hostname 无分隔符", "hostname Alices-iPhone", "Alices-iPhone");
         gone("hostname=", "dhcp hostname=Bobs-Pixel8", "Bobs-Pixel8");

@@ -243,6 +243,7 @@ public class Redactor {
             new Det("imei", "imei(?:sv)?\\s{0,8}[=:]\\s{0,8}" + OPEN + "([0-9]{14,17})", 1),
             new Det("ssid", "ssid\\s{0,8}[=:]\\s{0,8}(\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|" + VAL + "{1,64}(?:[ \\t]+[^\\s\\[\\]<>,;\"'`=:/]{1,32}(?=[ \\t\\r\\n]|$)){0,4})", 1),       // 无引号的 SSID 可以含空格：再吃最多 4 个不带 = : / 的词
             new Det("ssid", "ssid\\s{1,8}(\"[^\"\\r\\n]*\"|'[^'\\r\\n]*')", 1),                                          // wpa ssid 'My Net'（没有 = 或 :）
+            new Det("ssid", "connected\\s{1,8}to\\s{1,8}(\"[^\"\\r\\n]*\")", 1),                                                      // cmd wifi status：Wifi is connected to "My Net"
             new Det("secret", "(?:password|passwd|secret|api[_-]?key|access[_-]?token)\\s{0,8}[=:]\\s{0,8}(" + VAL + "{4,128})", 1),
             new Det("secret", "(?:[a-z_]{0,16}token|credential|auth)s?\\s{0,8}[=:]\\s{0,8}(" + VAL + "{8,128})", 1),
             new Det("secret", "key\\s{0,8}[=:]\\s{0,8}(" + VAL + "{16,128})", 1)));

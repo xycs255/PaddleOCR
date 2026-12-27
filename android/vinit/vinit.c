@@ -37,6 +37,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -1793,6 +1794,8 @@ static void setup_root(int turnip) {
         "    <unavailable-feature name=\"android.hardware.bluetooth\" />\n"
         "    <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n</permissions>\n";
     cover_file("/vendor/etc/permissions/android.hardware.bluetooth.xml", "no-bluetooth.xml", NO_BT);
+    // vec0 带 wifi=1 时内核把网卡做成 wlan0，做不成还叫 eth1。这里只写一行，方便对日志；/sys 还没挂，问内核要编号
+    say("网卡：%s", if_nametoindex("wlan0") ? "wlan0（Wi-Fi）" : if_nametoindex("eth1") ? "eth1（以太网）" : "没有");
     // 网络：内核的 vector 网卡（eth0）经 App 里的 vmnet 出去。安卓的 EthernetService 只在声明了
     // android.hardware.ethernet（或 usb.host）功能时才启动，模拟器镜像两个都没有，顺带在这里声明
     // USB 服务同理（原因见 usb_feature_on）：一起在同一个文件里声明 usb.accessory
