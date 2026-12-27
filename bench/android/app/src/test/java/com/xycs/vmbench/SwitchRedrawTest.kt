@@ -61,8 +61,8 @@ class SwitchRedrawTest {
   /** 纸要够长，不然屏幕外的行没有。重画会把窗口排回手机的大小，所以每点一下都要再排；只排版，不会让哪一行重画 */
   private fun lay() {
     val root = a.window.decorView
-    root.measure(View.MeasureSpec.makeMeasureSpec(780, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(16000, View.MeasureSpec.EXACTLY))
-    root.layout(0, 0, 780, 16000)
+    root.measure(View.MeasureSpec.makeMeasureSpec(780, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(18000, View.MeasureSpec.EXACTLY))
+    root.layout(0, 0, 780, 18000)
     idle()
   }
 

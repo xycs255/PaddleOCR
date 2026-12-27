@@ -229,6 +229,8 @@ public class DirectMapTest {
     on(1);
     assertFalse("有别的活就不做", bin().exists());
     assertTrue(e.direct.status(), e.direct.status().contains("等手上别的事做完再做"));
+    shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(25));  // 刚打开 App 时排的那次过去了
+    assertFalse(e.direct.active() || bin().exists());
     e.job = null;
     shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(61));  // 没人再叫它，自己过一会儿看
     done();

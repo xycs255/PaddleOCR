@@ -781,9 +781,9 @@ public final class VmEngine {
     return running() || busy || downloading || importingSys || job != null || gsi.active || rom.busy() || gap.busy || direct.active();
   }
 
-  /** 没有虚拟机开着，也没有别的活、没在测速、没在自己试（两次开机之间也不行）：能在后台慢慢准备「系统文件直接映射」 */
+  /** 没有虚拟机开着，也没有别的活、没在测速、没在两次开机之间（自己试、自动恢复，retry 不是空的）：能在后台慢慢准备「系统文件直接映射」 */
   boolean quiet() {
-    return vm == null && !busy && retry == null && trialing(trialVm) == null && !downloading && !importingSys && job == null && !gsi.active && !romImport.active && !rom.busy() && !GpuProbe.busy() && !measuring();
+    return vm == null && !busy && retry == null && !downloading && !importingSys && job == null && !gsi.active && !romImport.active && !rom.busy() && !GpuProbe.busy() && !measuring();
   }
 
   /**
