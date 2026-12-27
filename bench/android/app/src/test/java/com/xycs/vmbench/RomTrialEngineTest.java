@@ -217,6 +217,27 @@ public class RomTrialEngineTest {
     assertTrue(boots()[0], (boots()[0] + " ").contains(want));
   }
 
+  /** 「合成多留一个周期」：厂商系统平常开机也真的带上，自己试的那几次不带 */
+  @Test public void theCompositorGetsMoreTimeOnAMakerSystem() throws Exception {
+    RefreshShadow.modes(60, 90, 120.00001f);
+    e.store.prefs().edit().putBoolean(SfTiming.PREF, true).putInt("runMode", 1).commit();
+    kernel(UP + "fine; " + DESK + SIT);
+    trial();
+    until("到桌面", () -> boots().length == 1 && e.booted());
+    assertFalse(boots()[0], boots()[0].contains("vm.sf."));
+    e.shutdown();
+    off();
+    kernel(UP + "exit 3");
+    e.start(c);
+    off();
+    assertTrue(boots()[0], (boots()[0] + " ").contains(" vm.sf.depth=8333333 "));
+    e.store.prefs().edit().putInt("runMode", 0).commit();
+    kernel(UP + "exit 3");
+    e.start(c);
+    off();
+    assertFalse("安全模式不带", boots()[0].contains("vm.sf."));
+  }
+
   /** 「不带写死的停用名单」只管自己试的那几次：平常开机照样停掉，不然电池调度会一直崩、一直被拉起来 */
   @Test public void theBuiltInStopsStayOnInDailyUse() throws Exception {
     e.store.prefs().edit().putBoolean(VmEngine.NO_STOPS_PREF, true).commit();

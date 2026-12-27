@@ -198,7 +198,7 @@ class DevTableTest {
     // → 同址加速
     part(DevPart.Accel, *RunMode.ACCEL.map { it.pref }.toTypedArray(), "each")
     // → 图形
-    part(DevPart.Graphics, "gfxMode", "gpuDebug", VmScreen.TOUCH_NOW_PREF, VmScreen.TOUCH_AGE_PREF, PhoneVsync.PREF, VmGfx.ONE_GO_PREF, VmGfx.CTX_GUARD_PREF, CtxRelief.PREF, VmGfx.DIRECT_PREF, SlideWatch.PREF, "swipe", "atrace")
+    part(DevPart.Graphics, "gfxMode", "gpuDebug", VmScreen.TOUCH_NOW_PREF, VmScreen.TOUCH_AGE_PREF, PhoneVsync.PREF, SfTiming.PREF, VmGfx.ONE_GO_PREF, VmGfx.CTX_GUARD_PREF, CtxRelief.PREF, VmGfx.DIRECT_PREF, SlideWatch.PREF, "swipe", "atrace")
     // → 测试
     part(DevPart.Test, "cmp", "net", "vib", "slide", "gap", "gpu", "kcheck", "disk", "rom", "m0", "bench", "kperf", "scene", "m1", "c0", "g0", "g0c", "qti", "g0b", "ramp")
     // 内核页：版本、KernelSU、内置参数、启动参数、安全模式、详细日志、SELinux

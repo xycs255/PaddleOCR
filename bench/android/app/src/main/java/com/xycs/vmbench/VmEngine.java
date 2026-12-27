@@ -115,7 +115,7 @@ public final class VmEngine {
   private static final int MAX_LOG_CHARS = 300_000;
   private static final int BOOT_HEAD_CHARS = 40_000;
   private static final java.util.regex.Pattern KEY_LINE = java.util.regex.Pattern.compile(
-      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/(?:system/etc/init/hw|init\\.rc)|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done|VMGPU |图形方式：|vinit: GPU 直通|kgslpt: |vinit: (?:fps|hwc3|vsync|rom) |vinit: 失败|屏幕刷新率：|系统文件直接映射：|um_direct: ");
+      "运行模式：|cohost_test|cohost-hello|cohost-android|selftest|cohost: |Calibrating delay loop|sys\\.boot_completed=1\\) from \\(/(?:system/etc/init/hw|init\\.rc)|Co-hosted layout|Address space|Kernel image shared|Kernel command line|vmsnd: |Kernel panic|BUG:|Oops|G2 [a-z0-9_.]+ (?:PASS|FAIL|SKIP)|G2 done|VMGPU |图形方式：|vinit: GPU 直通|kgslpt: |vinit: (?:fps|hwc3|vsync|rom|sf) |vinit: 失败|屏幕刷新率：|系统文件直接映射：|um_direct: ");
   /** 日志页「出错」里列的行 */
   public static final java.util.regex.Pattern ERR_LINE = java.util.regex.Pattern.compile(
       "Kernel panic|BUG:|Oops|FATAL|InitFatalReboot|received signal|exited with status [1-9]|失败|出错|崩溃|注意：|Segmentation fault|Unable to|cannot |Failed to mount|G2 [a-z0-9_.]+ FAIL|VMGPU FAIL");
@@ -192,6 +192,7 @@ public final class VmEngine {
   /** 开发者选项的「和真机对比」。有它自己的线程，不占 job：中间要开虚拟机 */
   public final GapBench gap = new GapBench(this);
   public final SlideTest slideTest = new SlideTest(this);
+  final SfTiming.Watch sf = new SfTiming.Watch(this);
   public final RomImport romImport;
   // 复制 / 修补等后台活：同时只有一件（runJob）。jobAll > 0 时有进度；jobCancel 由做事的代码在循环里看
   public volatile String job;
@@ -1149,7 +1150,7 @@ public final class VmEngine {
     String gs = gpuPassSection(c, LogDigest.MAX_CHARS - 9000 - ds.length() - cs.length() - co.length() - (sc != null ? sc.length() : 0) - (sm != null ? sm.length() : 0) - (ck != null ? ck.length() : 0));
     if (gs != null) co = gs + co;
     co = ds + co;
-    if (mine && c.id.equals(refreshVm)) co = RefreshRate.digest(refresh.view(vm != null)) + co;
+    if (mine && c.id.equals(refreshVm)) co = RefreshRate.digest(refresh.view(vm != null)) + sf.section() + co;
     co = cs + co;
     String gp = gpuSection(LogDigest.GPU_BUDGET);
     String gc = gpuCSection(LogDigest.GPU_C_BUDGET);
@@ -3004,6 +3005,14 @@ public final class VmEngine {
     List<String> opt = new ArrayList<>();
     if (gpu && !gpuDebug().isEmpty()) opt.add(GpuPass.DEBUG_KEY + "=" + gpuDebug());
     if (netSock != null && c.adbForward) opt.add("vm.prop.service.adb.tcp.port=5555");
+    // 给合成服务多留一个周期（开发者选项，默认关）。原版和厂商系统都带，所以不能看「厂商系统不自动再开」那个；自己试、自检、测速、自动恢复和安全模式不带。
+    // 「原样再开」那次也不带（它只记在 tried 里）：合成服务要是因为这个中止，自动恢复就只会原样再开一次
+    sf.boot();
+    boolean retry = !doctor.off.isEmpty() || !doctor.tried.isEmpty();
+    String depth = SfTiming.arg(store.prefs().getBoolean(SfTiming.PREF, false) && !gpuSelftest && !trialBoot && !doctor.measured
+        && gfxSock != null && "all".equals(RunMode.finalPolicy(cmd, ex)), guestApi, SfTiming.top(refresh.view(true)));
+    if (depth != null && retry) note(SfTiming.TITLE + "：这次在自动恢复，不带它。这样能开、平常又开不了，就把它关掉");
+    else if (depth != null) opt.add(depth);
     // 这一项只能走命令行：init 没看到它就先设成 unknown，文件盖不住
     if (id != null && rom == null && !id.get(Identity.Field.BOOTLOADER).isEmpty()) opt.add("androidboot.bootloader=" + id.get(Identity.Field.BOOTLOADER));
     if (store.prefs().getBoolean(GuestDefaults.PREF_LOCALE, true)) {
@@ -3082,7 +3091,7 @@ public final class VmEngine {
     }
     String an = RunMode.accelNote(cmd);
     bootAccel = an == null ? null : an + (co ? "" : "；注意：这次不是同址模式，这些参数不起作用");
-    bootSlide = SlideTest.bootSet(cmd, rom == null ? -1 : boost.now(), refresh.view(true).pin, bootLean, bootExtra);
+    bootSlide = SlideTest.bootSet(cmd, rom == null ? -1 : boost.now(), refresh.view(true).pin, bootLean, bootExtra) + SfTiming.note(cmd);
     if (an != null) {
       String al = "同址加速：" + bootAccel;
       writeLog(al);
@@ -4989,6 +4998,7 @@ public final class VmEngine {
     if (line.contains(HOST_KILLED)) hostKilled = true;
     ksuSafe.line(line);
     refreshLine(line);
+    sf.line(line);
     if (line.startsWith(WifiDrops.DOWN)) wifiDropped(c);
     String vs = phoneVsync.line(line);
     if (vs != null) note(vs.isEmpty() ? "跟着手机的屏幕刷新：开始了" : "跟着手机的屏幕刷新：没用上" + vs + "，虚拟机按自己的来");
@@ -5072,6 +5082,7 @@ public final class VmEngine {
         phone.booted(batteryBy);
         refresh.booted();
         if (!trialBoot) memGive.booted();
+        if (!trialBoot) sf.booted();
         ctxRelief.booted();
         if (c.clipSync) clip.start();
         if (dev.mask != 0) onceBooted("自动旋转没关掉", KEEP_PORTRAIT);
