@@ -210,7 +210,7 @@ class PagesShotTest {
     if (tag == "big") store.prefs().edit().putBoolean("smoothBtn", true).apply()
     a.setContent { AppTheme(tag == "dark") { Box(Modifier.fillMaxSize().background(Color(0xFF1B5560))); ToolsSheetHost(c, on, land) } }
     shot("$tag-tools", h)
-    has("输入文字", "截图", "录屏", "装应用", "传文件", "剪贴板", "小窗", "电源键", "音量 −", "音量 +", "刷新率", "自动", "快照", "先关机", "自检", "重启", "关机")
+    has("输入文字", "截图", "录屏", "装应用", "发文件", "取回文件", "剪贴板", "小窗", "电源键", "音量 −", "音量 +", "刷新率", "自动", "拍快照", "这台的", "自检", "重启", "关机")
     assertFalse(text(), text().contains("正在读取"))
     Readings.setForTest(Reading(LocRead.Coarse, true, true, 1766629260000, 1766629260000, 1766629260000))
     ScreenRec.state = VmRecorder.RECORDING
@@ -221,9 +221,9 @@ class PagesShotTest {
     assertEquals(DevHub.OFF, c.location)
     Readings.setForTest(Reading())
     ScreenRec.state = VmRecorder.IDLE
-    tap("传文件")
+    tap("取回文件")
     assertFalse(on.value)
-    assertEquals(Route.Transfer(c.id), AppState.top)
+    assertEquals(Route.GuestFiles(c.id), AppState.top)
   }
 
   /** 各种测试页的结果、实验室有数据、远程测试 */
