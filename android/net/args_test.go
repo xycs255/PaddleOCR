@@ -13,16 +13,23 @@ import (
 
 func TestVmnetArgs(t *testing.T) {
 	// 旧用法：只有 socket 路径
-	p, mac, f, err := parseArgs([]string{"/data/x/vmnet.sock"})
-	if err != nil || p != "/data/x/vmnet.sock" || len(f) != 0 || mac != "5a:94:ef:e4:0c:ee" {
+	p, mac, f, tun, err := parseArgs([]string{"/data/x/vmnet.sock"})
+	if err != nil || p != "/data/x/vmnet.sock" || len(f) != 0 || mac != "5a:94:ef:e4:0c:ee" || tun != defaultTuning {
 		t.Fatal(p, mac, f, err)
 	}
-	p, mac, f, err = parseArgs([]string{"s", "-L", "127.0.0.1:15555=192.168.127.2:5555", "-L", "udp:127.0.0.1:53=192.168.127.2:53"})
-	if err != nil || p != "s" || len(f) != 2 || mac != defaultMAC {
+	p, mac, f, tun, err = parseArgs([]string{"s", "-L", "127.0.0.1:15555=192.168.127.2:5555", "-L", "udp:127.0.0.1:53=192.168.127.2:53"})
+	if err != nil || p != "s" || len(f) != 2 || mac != defaultMAC || tun != defaultTuning {
 		t.Fatal(p, mac, f, err)
 	}
 	if f[0] != (forward{types.TCP, "127.0.0.1:15555", "192.168.127.2:5555"}) || f[1] != (forward{types.UDP, "127.0.0.1:53", "192.168.127.2:53"}) {
 		t.Fatal(f)
+	}
+	// 退回 v166 的收发方式
+	if _, _, f, tun, err = parseArgs([]string{"s", "-gso", "0", "-vnet", "0", "-bulk", "0", "-L", "127.0.0.1:1=192.168.127.2:5555"}); err != nil || len(f) != 1 || tun != (tuning{}) {
+		t.Fatal(f, tun, err)
+	}
+	if _, _, _, tun, err = parseArgs([]string{"s", "-bulk", "64"}); err != nil || tun != (tuning{true, true, 64 << 10}) {
+		t.Fatal(tun, err)
 	}
 }
 
@@ -30,6 +37,7 @@ func TestVmnetBadArgs(t *testing.T) {
 	ok := "127.0.0.1:1=192.168.127.2:5555"
 	for _, a := range [][]string{
 		{}, {""}, {"-L", ok}, {"s", ok}, {"s", "-L"}, {"s", "-mac"}, {"s", "-x", ok}, {"s", "-L", ok, "more"},
+		{"s", "-gso"}, {"s", "-gso", "2"}, {"s", "-vnet", ""}, {"s", "-bulk", "-1"}, {"s", "-bulk", "1025"}, {"s", "-bulk", "x"},
 		{"s", "-L", ""}, {"s", "-L", "127.0.0.1:15555"}, {"s", "-L", "127.0.0.1=192.168.127.2:5555"},
 		{"s", "-L", "127.0.0.1:0=192.168.127.2:5555"}, {"s", "-L", "127.0.0.1:70000=192.168.127.2:5555"},
 		{"s", "-L", "127.0.0.1:1=192.168.127.2"}, {"s", "-L", "127.0.0.1:1=host:5555"},
@@ -37,7 +45,7 @@ func TestVmnetBadArgs(t *testing.T) {
 		{"s", "-L", "0.0.0.0:15555=192.168.127.2:5555"}, {"s", "-L", ":15555=192.168.127.2:5555"},
 		{"s", "-L", "192.168.1.5:15555=192.168.127.2:5555"}, {"s", "-L", "[::]:15555=192.168.127.2:5555"},
 	} {
-		if _, _, f, err := parseArgs(a); err == nil {
+		if _, _, f, _, err := parseArgs(a); err == nil {
 			t.Errorf("%q 应当报错，得到 %v", a, f)
 		}
 	}
@@ -49,7 +57,7 @@ func TestVmnetMac(t *testing.T) {
 		{"s", "-L", "127.0.0.1:1=192.168.127.2:5555", "-mac", "02:1a:2b:3c:4d:5e"},
 	} {
 		// 转成小写：租约是按字符串找的
-		if p, mac, f, err := parseArgs(a); err != nil || p != "s" || mac != "02:1a:2b:3c:4d:5e" || len(f) != len(a)/2-1 {
+		if p, mac, f, _, err := parseArgs(a); err != nil || p != "s" || mac != "02:1a:2b:3c:4d:5e" || len(f) != len(a)/2-1 {
 			t.Errorf("%q：%v %v %v %v", a, p, mac, f, err)
 		}
 	}
@@ -58,14 +66,14 @@ func TestVmnetMac(t *testing.T) {
 		"03:1a:2b:3c:4d:5e", "00:1a:2b:3c:4d:5e", "ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00", // 组播、厂商的、广播、全 0
 		"5A:94:EF:E4:0C:DD", // 网关
 	} {
-		_, _, _, err := parseArgs([]string{"s", "-mac", m})
+		_, _, _, _, err := parseArgs([]string{"s", "-mac", m})
 		if err == nil {
 			t.Errorf("%q 应当报错", m)
 		} else if m != "" && m != "x" && strings.Contains(err.Error(), strings.TrimSpace(m)) {
 			t.Errorf("错误里不能有地址：%v", err)
 		}
 	}
-	if _, _, _, err := parseArgs([]string{"s", "-mac", "02:1a:2b:3c:4d:5e", "-mac", "02:1a:2b:3c:4d:5e"}); err == nil {
+	if _, _, _, _, err := parseArgs([]string{"s", "-mac", "02:1a:2b:3c:4d:5e", "-mac", "02:1a:2b:3c:4d:5e"}); err == nil {
 		t.Error("写两次应当报错")
 	}
 }
@@ -111,6 +119,15 @@ func TestVmnetFrameLogHidesMac(t *testing.T) {
 		t.Error(s)
 	}
 	if s := describeFrame(arp); !strings.Contains(s, " 网关→虚拟机 ARP op=1 192.168.127.1 问 192.168.127.2") {
+		t.Error(s)
+	}
+	// vnet=1 时校验和没算是正常的，不能说成错；真错的照样说
+	broken := append([]byte(nil), dhcp...)
+	broken[40] ^= 0xff
+	if s := describe(broken, true); strings.Contains(s, "错") || !strings.Contains(s, "校验和没算") {
+		t.Error(s)
+	}
+	if s := describe(broken, false); !strings.Contains(s, "UDP校验和错") {
 		t.Error(s)
 	}
 	if h := frameHex(dhcp); len(h) != 2*len(dhcp) || h[24:28] != "0800" || !strings.Contains(h, hex.EncodeToString([]byte{0x63, 0x82, 0x53, 0x63})) {

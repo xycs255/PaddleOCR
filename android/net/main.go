@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/services/dns"
+	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
+	"github.com/containers/gvisor-tap-vsock/pkg/tap"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
 	log "github.com/sirupsen/logrus"
@@ -34,10 +36,14 @@ import (
 func main() {
 	log.SetOutput(os.Stdout)
 	log.SetFormatter(&log.TextFormatter{DisableTimestamp: true, DisableQuote: true})
-	path, mac, forwards, err := parseArgs(os.Args[1:])
+	path, mac, forwards, tun, err := parseArgs(os.Args[1:])
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n用法：vmnet <socket 路径> [-mac 地址] [-L [udp:]127.0.0.1:端口=地址:端口]…\n", err)
+		fmt.Fprintf(os.Stderr, "%v\n用法：vmnet <socket 路径> [-mac 地址] [-gso 0|1] [-vnet 0|1] [-bulk KB] [-L [udp:]127.0.0.1:端口=地址:端口]…\n", err)
 		os.Exit(2)
+	}
+	tap.VmnetGSO, tap.VmnetVnet, forwarder.VmnetBulk = tun.gso, tun.vnet, tun.bulk
+	if tun != defaultTuning {
+		log.Infof("收发大段：切段 %v，vnet %v，拷贝块最大 %d KB", tun.gso, tun.vnet, tun.bulk>>10)
 	}
 	if err := run(path, mac, forwards); err != nil {
 		log.Errorf("vmnet 退出：%v", err)
@@ -113,16 +119,22 @@ func run(path, mac string, forwards []forward) error {
 	log.Infof("在 %s 等虚拟机网卡连接", path)
 	// 虚拟机里网卡每 up 一次连一次（down 时断开），所以一直 accept
 	for {
-		conn, err := ln.Accept()
+		conn, err := ln.AcceptUnix()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
 			return err
 		}
+		nic, err := tap.NewVmnetConn(conn)
+		if err != nil {
+			log.Errorf("虚拟机网卡连上了，但用不了：%v", err)
+			_ = conn.Close()
+			continue
+		}
 		log.Infof("虚拟机网卡已连接")
 		go func() {
-			if err := vn.AcceptBess(ctx, &loggedConn{Conn: conn}); err != nil && ctx.Err() == nil {
+			if err := vn.AcceptBess(ctx, &loggedConn{VmnetConn: nic}); err != nil && ctx.Err() == nil {
 				log.Infof("虚拟机网卡断开：%v", err)
 			}
 		}()

@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"math/rand"
 	"net"
 	"testing"
 	"time"
 
+	"github.com/containers/gvisor-tap-vsock/pkg/tap"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
@@ -37,9 +39,12 @@ func TestVmnetForwardReachesGuest(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
-		c, e := ln.Accept()
-		if e == nil {
-			_ = vn.AcceptBess(ctx, c)
+		c, e := ln.AcceptUnix()
+		if e != nil {
+			return
+		}
+		if n, e := tap.NewVmnetConn(c); e == nil {
+			_ = vn.AcceptBess(ctx, n)
 		}
 	}()
 	g, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: dir + "/s", Net: "unixpacket"})
@@ -96,6 +101,28 @@ func TestVmnetForwardReachesGuest(t *testing.T) {
 	b := make([]byte, 4)
 	if _, err := io.ReadFull(c, b); err != nil || string(b) != "CNXN" {
 		t.Fatal(err, string(b))
+	}
+	// 数据多的时候：每个方向 6 MB，内容一个字节都不能差。假客户机每个段都查校验和，切段切错了这里就不通
+	for i := 0; i < 2; i++ {
+		c, err := net.DialTimeout("tcp", local, 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetDeadline(time.Now().Add(60 * time.Second))
+		big := make([]byte, 6<<20+12345)
+		rand.New(rand.NewSource(7)).Read(big)
+		go func() {
+			for p := big; len(p) > 0; { // 一次写多少都有：奇数的、比一帧小的
+				n := min(len(p), 1+rand.Intn(200000))
+				_, _ = c.Write(p[:n])
+				p = p[n:]
+			}
+		}()
+		got := make([]byte, len(big))
+		if n, err := io.ReadFull(c, got); err != nil || !bytes.Equal(got, big) {
+			t.Fatal(i, n, err, "内容不对")
+		}
+		_ = c.Close()
 	}
 	// 同一条开两次
 	if err := vn.Expose(types.TCP, local, "192.168.127.2:5555"); err == nil {

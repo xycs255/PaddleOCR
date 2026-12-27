@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/containers/gvisor-tap-vsock/pkg/tap"
 	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
@@ -21,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 const (
@@ -30,16 +32,16 @@ const (
 
 // loggedConn 包住虚拟机网卡的连接，Read 是虚拟机发出的帧，Write 是发给虚拟机的帧。
 type loggedConn struct {
-	net.Conn
+	*tap.VmnetConn
 	in, out, hexDone atomic.Int32
 }
 
 func (c *loggedConn) Read(b []byte) (int, error) {
-	n, err := c.Conn.Read(b)
+	n, err := c.VmnetConn.Read(b)
 	if n > 0 {
 		if k := c.in.Add(1); k <= frameLogEach {
 			frame := b[:n]
-			log.Infof("帧 虚拟机→ #%d %s", k, describeFrame(frame))
+			log.Infof("帧 虚拟机→ #%d %s", k, describe(frame, c.RxPartial()))
 			if len(frame) >= 14 && layers.EthernetType(uint16(frame[12])<<8|uint16(frame[13])) == layers.EthernetTypeIPv4 && c.hexDone.Add(1) <= frameHexMax {
 				h := frameHex(frame)
 				for i := 0; i < len(h); i += 240 {
@@ -55,7 +57,16 @@ func (c *loggedConn) Write(b []byte) (int, error) {
 	if k := c.out.Add(1); k <= frameLogEach {
 		log.Infof("帧 →虚拟机 #%d %s", k, describeFrame(b))
 	}
-	return c.Conn.Write(b)
+	return c.VmnetConn.Write(b)
+}
+
+// WriteGSO 是一大段（offload_patch.go）：只记头几个，算一个
+func (c *loggedConn) WriteGSO(pkt *stack.PacketBuffer) error {
+	if k := c.out.Add(1); k <= frameLogEach {
+		b := pkt.ToView().AsSlice()
+		log.Infof("帧 →虚拟机 #%d %s", k, describe(b[:min(len(b), 1514)], true))
+	}
+	return c.VmnetConn.WriteGSO(pkt)
 }
 
 // 日志里不写虚拟机网卡的地址，只写是谁
@@ -88,7 +99,10 @@ func ip6Name(ip net.IP) string {
 	return ip.String()
 }
 
-func describeFrame(b []byte) string {
+func describeFrame(b []byte) string { return describe(b, false) }
+
+// partial：校验和还没算、或者只截了一大段的开头，这两样对不上是正常的，不说它们错
+func describe(b []byte, partial bool) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%d字节", len(b))
 	p := gopacket.NewPacket(b, layers.LayerTypeEthernet, gopacket.Default)
@@ -102,12 +116,14 @@ func describeFrame(b []byte) string {
 			if !ipb.IsChecksumValid() {
 				sb.WriteString(" IP校验和错")
 			}
-			if int(ipb.TotalLength()) > len(ipb) {
+			if int(ipb.TotalLength()) > len(ipb) && !partial {
 				fmt.Fprintf(&sb, " IP长度%d>实际%d", ipb.TotalLength(), len(ipb))
 			}
 			if ipb.Protocol() == uint8(header.UDPProtocolNumber) && int(ipb.HeaderLength())+header.UDPMinimumSize <= len(ipb) && int(ipb.TotalLength()) <= len(ipb) {
 				u := header.UDP(ipb[ipb.HeaderLength():ipb.TotalLength()])
-				if u.Checksum() != 0 && int(u.Length()) == len(u) {
+				if partial {
+					sb.WriteString(" 校验和没算")
+				} else if u.Checksum() != 0 && int(u.Length()) == len(u) {
 					pc := checksum.Checksum(u.Payload(), 0)
 					if !u.IsChecksumValid(ipb.SourceAddress(), ipb.DestinationAddress(), pc) {
 						sb.WriteString(" UDP校验和错")
