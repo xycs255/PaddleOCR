@@ -148,7 +148,7 @@ internal val DEV: List<DevSection> = listOf(
   )),
   DevSection(DevPart.Boot, "maker", "厂商系统", listOf(
     toggle(VmEngine.NO_STOPS_PREF, VmEngine.NO_STOPS_TITLE, false, "自己试 停用名单 组件 oplus") {
-      "只给测试「自己试」用。App 里写死了三个不启动的组件；打开后，自己试的那几次开机让它们照常启动，看 App 能不能自己找出来。平常开机不受影响"
+      "只给测试「自己试」用，只对一加、OPPO、realme 的系统有用。App 里给它们写死了三个不启动的组件；打开后，自己试的那几次开机让它们照常启动，看 App 能不能自己找出来。平常开机不受影响"
     },
   )),
   // ---------------- 加速 ----------------
@@ -283,7 +283,7 @@ internal val DEV: List<DevSection> = listOf(
       "切到后台、手机内存不多时，把虚拟手机空着的内存还给手机。马上生效" + if (pref(MemGive.PREF_OFF)) "。上次归还后不到一分钟虚拟机就出错停了，自动关掉了" else ""
     },
     toggle(VmEngine.LEAN_PREF, VmEngine.LEAN_TITLE, true, "一加 oppo realme 卡顿 动画 毛玻璃 后台应用", trial = true) {
-      ONLY_MAKER + "一加、OPPO、realme 的：关掉毛玻璃和部分动画，停掉十几个用不上的后台应用，并告诉系统没有基带。别家的只停几个安卓自带的组件，并告诉系统没有基带。关掉这个开关，停掉的应用会回来，但它们自己的数据是空的。下次开机生效"
+      ONLY_MAKER + "一加、OPPO、realme 的：关掉毛玻璃和部分动画，停掉十几个用不上的后台应用，并告诉系统没有基带。别家的只是开机时不叫醒几个用不上的接收者（安卓、高通、联发科的），并告诉系统没有基带。关掉这个开关，停掉的应用会回来，但它们自己的数据是空的。下次开机生效"
     },
     toggle(CrashWatch.PREF, CrashWatch.TITLE, true, "一加 oppo realme 崩溃 重启 服务 停用 卡顿 发热 crashstop", trial = true) {
       "到桌面以后，五分钟里崩了四回、每次又被拉起来的后台服务，导入的厂商系统里自动停掉，停了更糟就放回；别的系统只提示。系统离不开的和你自己装的都不停。停了谁在「App 自己改的地方」，能一个个放回。下次开机生效"

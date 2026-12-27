@@ -5,6 +5,8 @@
 # 每条命令都限时：系统服务没起来时 dumpsys、getprop 之外的都可能一直等。
 D=/mnt/vendor/vmlog/romlog
 [ -d $D ] || exit 1
+# 有它的是一加、OPPO、realme 的布局；没有的是标准布局，清单里的东西放在别处，也少做几样（RomSlot.standard）
+C=/mnt/vendor/my_company
 
 if [ "$1" = log ]; then
   mkdir /dev/.romlog 2>/dev/null || exit 0  # 控制台退出过会再起来一次：每次开机只收一份
@@ -25,7 +27,9 @@ if [ "$1" = starts ]; then
   {
     echo "== 每 10 秒拉起几个进程（开机后的秒数）"
     q=$(getprop persist.sys.activity_manager_native_boot.bcast_max_running_process_queues)
-    echo "同时收广播的进程上限 ${q:-没有设（平常是 4）}，开机时不叫醒的接收者 $(cat /mnt/vendor/my_company/etc/sysconfig/com.vm.boot.xml 2>/dev/null | grep -o '<component ' | wc -l) 个"
+    x=/mnt/vendor/my_company/etc/sysconfig/com.vm.boot.xml
+    [ -d $C ] || for x in /product /system_ext /system; do x=$x/etc/sysconfig/com.vm.boot.xml; [ -f $x ] && break; done  # RomSlot.SYSCONFIG
+    echo "同时收广播的进程上限 ${q:-没有设（平常是 4）}，开机时不叫醒的接收者 $(cat $x 2>/dev/null | grep -o '<component ' | wc -l) 个"
   } >>$O
   now=$(date +%s) up=$(cut -d. -f1 /proc/uptime) from=0
   while [ ! -e $D/stop ]; do
@@ -110,6 +114,13 @@ G() {
     echo "$g 进程 $(wc -l <$c/cgroup.procs) 核 $(cat $c/cpus) shares $(cat $u/cpu.shares 2>/dev/null || echo -) 用了 $(cat $u/cpuacct.usage 2>/dev/null || echo -) 纳秒"
   done
   S 减负
+  if [ ! -d $C ]; then
+    echo "ro.radio.noril=$(getprop ro.radio.noril)"
+    echo "watermark_scale_factor=$(cat /proc/sys/vm/watermark_scale_factor)"
+    echo "不是一加的布局：没有停包名单，也不处理厂商写死的联网检测地址。开机时不叫醒的接收者有几个，看 diag-starts.txt"
+    Z
+    return
+  fi
   for p in persist.sys.oplus.anim_level persist.sys.assert.panic ro.kernel.watermark_scale_factor ro.radio.noril persist.sys.ocenter.enable; do echo "$p=$(getprop $p)"; done
   echo "watermark_scale_factor=$(cat /proc/sys/vm/watermark_scale_factor)"
   # 我们的名单（RomSlot.APPS_OFF）停成了几个。厂商自己每次开机也停十几个，分开数；系统服务重启过会再打一遍，去掉重复的。

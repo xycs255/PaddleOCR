@@ -2525,7 +2525,7 @@ public final class VmEngine {
         List<RomAdapt.Item> with = rom == null ? new ArrayList<>() : adaptBoot(c);
         if (with == null) return "（自己试：手机存不进去，没有开）";
         java.util.Set<String> typed = Identity.typedProps(Arrays.asList(bootExtra.split("\\s+")));
-        if (rom != null && noStops()) note("开发与测试「" + NO_STOPS_TITLE + "」开着");
+        if (rom != null && rom.oplus() && noStops()) note("开发与测试「" + NO_STOPS_TITLE + "」开着");
         for (RomAdapt.Item i : with) note("这次开机" + i.act.title() + (i.state == RomAdapt.State.TRYING ? "（正在试）" : ""));
         String desc = BootLoader.prepareInitrd(ctx, dir, initrd, gpu ? nativeLib(GpuPass.DRIVER) : null, null, d.off.contains(BootDoctor.Remedy.RAMDISK), rom == null ? null : rom.plan(bootLean = lean(), store.prefs().getBoolean(QUEUES_PREF, false), romSkip(c), RomAdapt.names(with, RomAdapt.Act.STOP, typed), RomAdapt.names(with, RomAdapt.Act.PROP, typed)),
             identPrepare(c, id, rom != null, gfxSock != null, d));

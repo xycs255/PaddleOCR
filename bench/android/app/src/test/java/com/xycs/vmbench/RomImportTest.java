@@ -573,7 +573,7 @@ public class RomImportTest {
       k.put("apps.xml", xml + "\n");
       k.fake("pidof", "exit 1");
       k.fake("sleep", "exit 0");
-      k.put("r.sh", sh.replace("/mnt/vendor/vmlog/romlog", b).replace("/dev/cpu", b + "/cpu").replace(apps, b + "/apps.xml"));
+      k.put("r.sh", sh.replace("/mnt/vendor/vmlog/romlog", b).replace("/dev/cpu", b + "/cpu").replace(apps, b + "/apps.xml").replace("C=/mnt/vendor/my_company\n", "C=" + b + "\n"));
       String o = desk(k);
       assertTrue(o, o.contains("\ntop-app 进程 3 核 0-7 shares - 用了 - 纳秒\nbackground 进程 3 核 0-3 shares 1024 用了 99 纳秒\n== 减负\npersist.sys.oplus.anim_level=4\n"));
       assertTrue(o, o.contains("\n停掉的包：我们的 2/16，厂商自己的 2；没看到 org.codeaurora.ims ") && o.contains(" com.qualcomm.location ") && o.contains("com.qualcomm.qti.workloadclassifier\n== "));
@@ -587,6 +587,12 @@ public class RomImportTest {
       o = desk(k);
       assertTrue(o, o.contains("\n厂商写死的联网检测地址：没看到停掉\n"));
       assertTrue(o, o.contains("\n停掉的包：我们的 0/0，厂商自己的 0\n== "));
+      // 标准布局：本来就没有这几样，不能说成没放进去、没停掉
+      k.put("r.sh", new String(Files.readAllBytes(new File(k.base, "r.sh").toPath()), StandardCharsets.UTF_8).replace("C=" + b + "\n", "C=" + b + "/none\n"));
+      k.fake("getprop", "[ $1 = ro.radio.noril ] && echo true");
+      o = desk(k);
+      assertTrue(o, o.contains("\n== 减负\nro.radio.noril=true\nwatermark_scale_factor=") && o.contains("\n不是一加的布局：没有停包名单，") && o.endsWith("\n== 完\n"));
+      for (String no : new String[] {"停掉的包", "没有 " + b, "没看到停掉", "persist.sys.oplus"}) assertFalse(o, o.contains(no));
       assertEquals("", k.calls());
     } finally {
       k.close();

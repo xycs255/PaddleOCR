@@ -151,17 +151,34 @@ public class RomCalmTest {
   }
 
   private String starts(String from, String to, String[] events) throws Exception {
+    return starts(from, to, events, "my_company");
+  }
+
+  /** 标准布局没有 my_company，名单在安卓自己的三个目录之一（{@link RomSlot#sysconfig}）：都要数得到；没放的是 0 个 */
+  @Test
+  public void findsTheListOnAStandardLayout() throws Exception {
+    for (String at : new String[] {"/product", "/system_ext", "/system"}) assertEquals(at, WANT.replace("接收者 6 个", "接收者 5 个"), starts("", "", EVENTS, at));
+    assertEquals(WANT.replace("接收者 6 个", "接收者 0 个"), starts("", "", EVENTS, "/"));
+  }
+
+  /** at = 名单在哪个分区；/ 开头的是标准布局，只有一个 / 是没放 */
+  private String starts(String from, String to, String[] events, String at) throws Exception {
     File b = dir.newFolder("run" + runs++), bin = new File(b, "bin"), d = new File(b, "d");
     assertTrue(bin.mkdirs() && d.mkdirs());
     String sh = new String(Files.readAllBytes(new File("src/main/assets/romlog.sh").toPath()), StandardCharsets.UTF_8);
     assertTrue("要改坏的地方没有：" + from, sh.contains(from));
-    put(new File(b, "r.sh"), sh.replace(from, to).replace("D=/mnt/vendor/vmlog/romlog\n", "D=" + d + "\n").replace("/proc/uptime", b + "/up").replace("/mnt/vendor/my_company/etc/sysconfig/com.vm.boot.xml", b + "/boot.xml"));
+    put(new File(b, "r.sh"), sh.replace(from, to).replace("D=/mnt/vendor/vmlog/romlog\n", "D=" + d + "\n").replace("/proc/uptime", b + "/up").replace("/mnt/vendor/my_company", b + (at.startsWith("/") ? "/no" : "/my_company")).replace("in /product /system_ext /system;", "in " + b + "/product " + b + "/system_ext " + b + "/system;"));
     put(new File(b, "up"), "7.93 3.00\n");
     put(new File(b, "all"), String.join("\n", events) + "\n");
     put(new File(b, "part"), String.join("\n", Arrays.copyOf(events, events == EVENTS ? 9 : events.length)) + "\n");
     StringBuilder plan = new StringBuilder();
-    RomCalm.plan(plan, true, true);
-    put(new File(b, "boot.xml"), plan.substring(plan.indexOf("<config>")));
+    if (at.startsWith("/")) RomCalm.plan(plan, true, true, at + "/etc/sysconfig", RomCalm.standard());
+    else RomCalm.plan(plan, true, true);
+    File list = new File(b, at + "/etc/sysconfig");
+    if (!at.equals("/")) {
+      assertTrue(list.mkdirs());
+      put(new File(list, "com.vm.boot.xml"), plan.substring(plan.indexOf("<config>")));
+    }
     fake(bin, "date", "echo 1000007");
     fake(bin, "getprop", "[ \"$1=2\" = " + RomCalm.FEW[0] + " ] && echo 2");
     fake(bin, "logcat", "echo \"$*\" >>" + b + "/args\nif [ -e " + b + "/again ]; then cat " + b + "/all; else : >" + b + "/again; cat " + b + "/part; fi");
