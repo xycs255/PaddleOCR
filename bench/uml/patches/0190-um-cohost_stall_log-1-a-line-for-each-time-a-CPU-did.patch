@@ -1,0 +1,358 @@
+Subject: [PATCH] um: cohost_stall_log=1: a line for each time a CPU did not get on for 100 ms
+
+The profile has sums of 15 s and more, with the longest wait in them. That does not
+tell which of the frames that came late it was, nor where the CPU was. So print each
+wait of 100 ms and more once it is over:
+
+  cohost: stall ms=<n> cpu=<n> at=<where> steal=<ms> irqs_off=<0|1>
+
+ms:       how long: a timer tick that came late, one that found interrupts off and had
+          to wait for them, or a CPU on its way from one host thread to another
+cpu:      the guest's CPU
+at:       "guest", "idle", "hand" (that way), "?", or a kernel function, with the
+          marks of "cohost: profile kernel" behind it: "~" in a host system call,
+          "^" in libc, "!" in a spin lock, "+mod" in a module. Never a space
+steal:    the ms of these in which the host did not run the CPU's thread, whatever
+          the reason; not too much, maybe too little by what ran since its last tick
+irqs_off: interrupts were off there
+
+At most two lines a second, the longest first. All are counted: "stalls <n> printed
+<n>" in /proc/cohost.
+
+On by default. cohost_stall_log=0, or 0 in /sys/module/kernel/parameters/cohost_stall_log,
+turns it off; it also needs the profile (cohost_profile=1, the default). Without a stall
+it costs one clock_gettime() of the host per timer tick: no lock, nothing printed. What
+is found in the signal handler goes to a ring of that CPU, and a work item prints it.
+
+diff --git a/arch/um/include/shared/cohost_prof.h b/arch/um/include/shared/cohost_prof.h
+index 65a7b0a4b..6e0d387d4 100644
+--- a/arch/um/include/shared/cohost_prof.h
++++ b/arch/um/include/shared/cohost_prof.h
+@@ -24,6 +24,9 @@ extern void cohost_prof_replay(int cpu);
+ extern void cohost_prof_idle(int cpu, int idle);
+ extern void cohost_prof_hand(int cpu, unsigned long long ticks);
+ extern void cohost_prof_start(void);
++/* cohost_stall_log: the timer interrupt has cohost_stall_say() print what there is */
++extern int cohost_stall_new;
++extern void cohost_stall_say(void);
+ /* on the watchdog's thread: close the interval; how many lines it made, and each */
+ extern int cohost_prof_report(unsigned long secs);
+ extern const char *cohost_prof_line(int i);
+@@ -31,6 +34,8 @@ extern const char *cohost_prof_line(int i);
+ /* os-Linux/cohost.c: the arm64 counter, without a syscall in any host process */
+ extern unsigned long long os_prof_clock(void);
+ extern unsigned long long os_prof_ns(unsigned long long ticks);
++/* the CPU time in ns that the host gave this thread since it last asked, or since it began */
++extern unsigned long long os_prof_ran(void);
+ /* two words of this process's memory, or 0 if they are not there; 0 always without the setup */
+ extern int os_prof_peek_setup(void);
+ extern int os_prof_peek(unsigned long addr, unsigned long v[2]);
+diff --git a/arch/um/kernel/cohost_prof.c b/arch/um/kernel/cohost_prof.c
+index 5bec72ce0..2990f3279 100644
+--- a/arch/um/kernel/cohost_prof.c
++++ b/arch/um/kernel/cohost_prof.c
+@@ -14,6 +14,9 @@
+  *  - what the page faults were for, how long locks were held, flushes that were
+  *    not sent, whose pages had to go, and the memory: prof_put_more().
+  *
++ * And each long stall by itself, as soon as it is over, in a line that begins
++ * with "cohost: stall ": see cohost_stall_log.
++ *
+  * On whenever there are borrowers; cohost_profile=0, or no borrowers, leaves
+  * the counters: the "waits" line.
+  *
+@@ -112,6 +115,7 @@ enum {
+ 	HOW_BORROWER = 8,	/* in a borrower; else in the kernel process: '@k' */
+ 	HOW_BITS = 4
+ };
++static const char *const how_mark[HOW_MASK + 1] = { "", "~", "^", "!", "+mod" };
+ 
+ struct prof_fn {
+ 	u32 key;		/* the first pc seen there, >> 2 from __binary_start, and how */
+@@ -354,6 +358,138 @@ static void prof_add_wait(struct prof_cpu *c, const struct prof_hit *h, u64 ns)
+ 	prof_add(c, h, times);
+ }
+ 
++/*
++ * cohost_stall_log=1, the default (0: off; also while running, in
++ * /sys/module/kernel/parameters/cohost_stall_log; needs cohost_profile=1): a line
++ * for each time that a CPU did not get on for STALL_NS and more, once it does:
++ *
++ * cohost: stall ms=<n> cpu=<n> at=<where> steal=<ms> irqs_off=<0|1>
++ *
++ * ms, at, irqs_off:
++ *  - a timer tick that came so late. at is what the signal hit in the end: "guest",
++ *    "idle", or a kernel function with the marks of the profile (HOW_*; '~': in a
++ *    host system call). The host did not run the thread, or that had the signal
++ *    blocked: then steal is small. irqs_off: were interrupts off there;
++ *  - or a tick that found interrupts off and had to wait that long until they were
++ *    on again; at is where it found them off, and irqs_off is 1;
++ *  - or "hand": the thread that was to go on with the CPU took so long to get up.
++ *
++ * steal is the part of it in which the host did not run this CPU's thread, whatever
++ * the reason: other threads of the phone's, all of us frozen, or the thread itself
++ * asleep in a host call. Never more than it was, but maybe less, by what the thread
++ * ran between its last tick and the stall: a tick's length, or more if it was
++ * without the CPU meanwhile.
++ *
++ * What it costs without a stall: one clock_gettime() of the host per tick, no lock.
++ * A stall is noted in this CPU's ring by whoever finds it, any lock may be held
++ * there. The next timer interrupt, here or on another CPU, queues the work item that
++ * prints: at most STALL_LINES a second, the longest first. All of them are counted,
++ * see "stalls" in /proc/cohost.
++ */
++static bool cohost_stall_log __read_mostly = true;
++core_param(cohost_stall_log, cohost_stall_log, bool, 0644);
++
++#define STALL_NS	(100 * NSEC_PER_MSEC)
++#define STALL_LINES	2
++#define STALL_RING	4	/* a power of 2 */
++
++struct prof_stall {
++	struct prof_hit hit;
++	u32 ms, steal;
++	int cpu, irqs_off;
++};
++
++static struct prof_stall_ring {
++	struct prof_stall rec[STALL_RING];
++	u32 head, tail;		/* written by this CPU, by the work item */
++	u32 all;		/* also those that found no room */
++} ____cacheline_aligned prof_stalls[NR_CPUS];
++static u32 prof_stalls_said;
++int cohost_stall_new;		/* time.c: there are some to print */
++
++/* ran: what the thread got from the host since its last tick */
++static void prof_stall(int cpu, const struct prof_hit *hit, u64 ns, u64 ran, int irqs_off)
++{
++	struct prof_stall_ring *r = &prof_stalls[cpu];
++	u32 head = r->head;
++
++	WRITE_ONCE(r->all, r->all + 1);
++	if (head - smp_load_acquire(&r->tail) >= STALL_RING)
++		return;
++	r->rec[head % STALL_RING] = (struct prof_stall) {
++		.hit = *hit,
++		.ms = min_t(u64, div_u64(ns, NSEC_PER_MSEC), U32_MAX),
++		.steal = ran < ns ? min_t(u64, div_u64(ns - ran, NSEC_PER_MSEC), U32_MAX) : 0,
++		.cpu = cpu,
++		.irqs_off = irqs_off,
++	};
++	smp_store_release(&r->head, head + 1);
++	smp_store_release(&cohost_stall_new, 1);
++}
++
++static void prof_stall_print(const struct prof_stall *s)
++{
++	static char sym[KSYM_NAME_LEN];		/* the work item is never run twice at a time */
++	const char *at = sym, *mark = "";
++
++	if (s->hit.where == PROF_GUEST) {
++		at = "guest";
++	} else if (s->hit.where == PROF_IDLE) {
++		at = "idle";
++	} else if (s->hit.where == PROF_HAND) {
++		at = "hand";
++	} else if (!s->hit.pc || lookup_symbol_name(s->hit.pc, sym)) {
++		at = "?";
++	} else {
++		mark = how_mark[s->hit.how & HOW_MASK];
++	}
++	pr_info("cohost: stall ms=%u cpu=%d at=%.80s%s steal=%u irqs_off=%d\n", s->ms, s->cpu,
++		at, mark, s->steal, s->irqs_off);
++}
++
++static void prof_stall_fn(struct work_struct *work)
++{
++	static unsigned long since;
++	static int said;
++	struct prof_stall top[STALL_LINES];
++	int cpu, i, n = 0, room;
++
++	if (!said || time_after_eq(jiffies, since + HZ)) {
++		since = jiffies;
++		said = 0;
++	}
++	room = STALL_LINES - said;
++	for_each_possible_cpu(cpu) {
++		struct prof_stall_ring *r = &prof_stalls[cpu];
++		u32 head = smp_load_acquire(&r->head), tail;
++
++		for (tail = r->tail; tail != head; tail++) {
++			const struct prof_stall *s = &r->rec[tail % STALL_RING];
++
++			for (i = n; i && top[i - 1].ms < s->ms; i--)
++				if (i < room)
++					top[i] = top[i - 1];
++			if (i < room) {
++				top[i] = *s;
++				n = min(n + 1, room);
++			}
++		}
++		smp_store_release(&r->tail, tail);
++	}
++	for (i = 0; i < n; i++)
++		prof_stall_print(&top[i]);
++	said += n;
++	WRITE_ONCE(prof_stalls_said, prof_stalls_said + n);
++}
++static DECLARE_WORK(prof_stall_work, prof_stall_fn);
++
++/* time.c, in the timer interrupt: cohost_stall_new was set */
++void cohost_stall_say(void)
++{
++	if (xchg(&cohost_stall_new, 0))
++		queue_work(system_highpri_wq, &prof_stall_work);
++}
++
+ /* a tick that found interrupts off, until it is handled */
+ static struct prof_defer {
+ 	unsigned long long since;	/* 0: none */
+@@ -366,9 +502,16 @@ void cohost_prof_tick(int cpu, int where, unsigned long pc, unsigned long lr,
+ {
+ 	struct prof_hit h = { .where = where, .pc = pc };
+ 	struct prof_cpu *c;
++	u64 ran = 0;
++	bool stall;
+ 
+ 	if (unlikely((unsigned int) cpu >= NR_CPUS))
+ 		return;
++	/* at every tick, for the next one */
++	stall = READ_ONCE(cohost_stall_log);
++	if (stall)
++		ran = os_prof_ran();
++	stall = unlikely(stall && late_ns >= STALL_NS);
+ 	c = &prof_buf[READ_ONCE(prof_live)][cpu];
+ 	prof_defer[cpu].since = 0;
+ 	/* its own thread, asleep; the idle task outside of that is work, a softirq mostly */
+@@ -376,6 +519,10 @@ void cohost_prof_tick(int cpu, int where, unsigned long pc, unsigned long lr,
+ 		where = PROF_IDLE;
+ 	if (where == PROF_IDLE || where == PROF_HAND) {
+ 		c->class[where]++;
++		if (stall) {
++			h.where = where;
++			prof_stall(cpu, &h, late_ns, ran, 0);
++		}
+ 		return;
+ 	}
+ 	if (irqs_off)
+@@ -393,6 +540,8 @@ void cohost_prof_tick(int cpu, int where, unsigned long pc, unsigned long lr,
+ 		h.pc = prof_site(pc, lr, fp, &h.how);
+ 		h.how |= where == PROF_BKERN ? HOW_BORROWER : 0;
+ 	}
++	if (stall)
++		prof_stall(cpu, &h, late_ns, ran, !!irqs_off);
+ 	prof_add(c, &h, 1);
+ 	prof_add_wait(c, &h, late_ns);
+ 	if (irqs_off)
+@@ -418,6 +567,8 @@ void cohost_prof_replay(int cpu)
+ 	c->off_ns += ns;
+ 	c->off_max_us = max_t(u64, c->off_max_us, min_t(u64, ns / 1000, U32_MAX));
+ 	prof_add_wait(c, &d->hit, ns);
++	if (unlikely(ns >= STALL_NS) && READ_ONCE(cohost_stall_log))
++		prof_stall(cpu, &d->hit, ns, os_prof_ran(), 1);
+ }
+ 
+ /* time.c, on the CPU's own thread, interrupts off: it goes to sleep, or is back */
+@@ -462,6 +613,11 @@ void cohost_prof_hand(int cpu, unsigned long long ticks)
+ 	if (ns >= 200 * NSEC_PER_USEC)
+ 		c->hands_slow++;
+ 	c->hand_hist[prof_hist(hand_us, ns)]++;
++	if (unlikely(ns >= STALL_NS) && READ_ONCE(cohost_stall_log)) {
++		struct prof_hit h = { .where = PROF_HAND };
++
++		prof_stall(cpu, &h, ns, os_prof_ran(), 0);
++	}
+ 	/* its task, which goes on as soon as this returns */
+ 	um_launch_add(cpu_tasks[cpu]->mm, UM_LCH_HANDS, 1);
+ 	um_launch_add(cpu_tasks[cpu]->mm, UM_LCH_HAND_T, ticks);
+@@ -966,7 +1122,6 @@ static void prof_put_procs(struct prof_text *t, struct prof_scratch *s, int n, b
+ static void prof_put_fns(struct prof_text *t, struct prof_scratch *s, const struct prof_cpu *b,
+ 			 int lines, int top)
+ {
+-	static const char *const mark[HOW_MASK + 1] = { "", "~", "^", "!", "+mod" };
+ 	unsigned long pc, off, irq_work = os_prof_irq_work();
+ 	int cpu, i, n = 0;
+ 
+@@ -991,7 +1146,7 @@ static void prof_put_fns(struct prof_text *t, struct prof_scratch *s, const stru
+ 	prof_section(t, "kernel", lines);
+ 	for (i = 0; i < min(n, top); i++) {
+ 		u32 how = s->rank[i].key & ((1 << HOW_BITS) - 1);
+-		const char *what = mark[how & HOW_MASK];
++		const char *what = how_mark[how & HOW_MASK];
+ 
+ 		pc = s->rank[i].key >> HOW_BITS;
+ 		if (pc == irq_work) {
+@@ -1656,10 +1811,14 @@ void cohost_prof_show(struct seq_file *m)
+ 		struct prof_text t;
+ 		long cnt[PROF_CNTS];
+ 	} *w = kvzalloc(sizeof(*w), GFP_KERNEL);
+-	int i;
++	int i, cpu;
++	u32 stalls = 0;
+ 
+ 	if (!w)
+ 		return;
++	for_each_possible_cpu(cpu)
++		stalls += READ_ONCE(prof_stalls[cpu].all);
++	seq_printf(m, "stalls %u printed %u\n", stalls, READ_ONCE(prof_stalls_said));
+ 	prof_cnt_read(w->cnt);
+ 	prof_put_cnt(&w->t, w->cnt, "total", false);
+ 	for (i = 0; i < w->t.n; i++)
+diff --git a/arch/um/kernel/time.c b/arch/um/kernel/time.c
+index 5d4c7f04b..1a6fca53a 100644
+--- a/arch/um/kernel/time.c
++++ b/arch/um/kernel/time.c
+@@ -17,6 +17,7 @@
+ #include <linux/threads.h>
+ #include <asm/irq.h>
+ #include <asm/param.h>
++#include <cohost_prof.h>
+ #include <kern_util.h>
+ #include <os.h>
+ #include <linux/delay.h>
+@@ -892,6 +893,9 @@ static irqreturn_t um_timer(int irq, void *dev)
+ 
+ 	evt->event_handler(evt);
+ 
++	if (unlikely(READ_ONCE(cohost_stall_new)))
++		cohost_stall_say();
++
+ 	return IRQ_HANDLED;
+ }
+ 
+diff --git a/arch/um/os-Linux/cohost.c b/arch/um/os-Linux/cohost.c
+index 5bc71fb2b..ddeabc3ab 100644
+--- a/arch/um/os-Linux/cohost.c
++++ b/arch/um/os-Linux/cohost.c
+@@ -4052,6 +4052,7 @@ static int tick_is[COHOST_MAX_CPUS];
+ static unsigned long long tick_due[COHOST_MAX_CPUS];	/* when the last one was due */
+ static __thread int own_timer = -1;	/* a borrower's */
+ static __thread unsigned long long own_at, own_iv;	/* when it is due */
++static __thread unsigned long long prof_ran;	/* os_prof_ran() */
+ 
+ static unsigned long long now_ns(void)
+ {
+@@ -5704,6 +5705,7 @@ static void cohost_thread_main(void *p)
+ 	entry_stack_size = COHOST_ENTRY_SIZE;
+ 	own_timer = -1;
+ 	own_at = own_iv = 0;
++	prof_ran = 0;
+ 	/* cohost_pin: bound like the creator, which runs there: do not spin on its CPU */
+ 	pin_same = home->pin != 0;
+ 	own_timer_create();
+@@ -6212,6 +6214,14 @@ unsigned long long os_prof_ns(unsigned long long ticks)
+ 	return spin_ns(ticks);
+ }
+ 
++unsigned long long os_prof_ran(void)
++{
++	unsigned long long was = prof_ran;
++
++	prof_ran = pin_cputime();
++	return prof_ran - was;
++}
++
+ /*
+  * Android filters an app's system calls, and one it does not know is death.
+  * This one is only used by the watchdog's dump so far, not in every boot. So
