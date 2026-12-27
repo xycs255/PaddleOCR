@@ -617,11 +617,12 @@ public class GuestRefreshTest {
     look(6000);
     look(40_000);
     assertEquals(1, notes.size());
-    assertTrue(notes.get(0), notes.get(0).endsWith("（系统里的设置 null/null/60/60）。「厂商系统锁定刷新率」关着，不改它"));
+    assertTrue(notes.get(0), notes.get(0).endsWith("（系统里的设置 null/null/60/60）。「厂商系统锁定刷新率」关着，不改它" + (adopt ? "，渲染器跟着它" : "")));
     assertEquals("min_refresh_rate=60\npeak_refresh_rate=60\n", k.calls());
-    assertEquals(60, g.hz());
-    assertEquals(n, vsync.size());
-    assertTrue(RefreshRate.digest(g.view(true)).contains("；厂商系统锁定关，系统实际 屏幕 120 画 120（和上面的不一样），自己换过 1 次"));
+    assertEquals(adopt ? 120 : 60, g.hz());
+    assertEquals(adopt ? n + 1 : n, vsync.size());
+    assertEquals("手机还是按选的", 60, g.hint());
+    assertTrue(RefreshRate.digest(g.view(true)).contains("；厂商系统锁定关，系统实际 屏幕 120 画 120" + (adopt ? "" : "（和上面的不一样）") + "，自己换过 1 次"));
     assertFalse(g.beforePowerOff().contains("oplus"));
   }
 
@@ -764,6 +765,60 @@ public class GuestRefreshTest {
     assertTrue(notes.get(0), notes.get(0).length() < 200);
     assertEquals("", k.calls());
     assertEquals(60, g.hz());
+  }
+
+  /** 不锁定、系统自己换掉：渲染器跟着，它换回来又对上；一直不换回来，回到画面时重新试 */
+  @Test public void aDriftWithoutThePinIsFollowed() throws Exception {
+    maker();
+    bootAdopt(0, true);
+    until(() -> set().equals("120/120") && idle());
+    new File(k.base, "calls").delete();
+    k.put("sf", "60 60");
+    look(6000);
+    assertEquals(60, g.hz());
+    assertEquals("60", vsync.get(vsync.size() - 1));
+    assertEquals("向手机要的不跟着降，不然再也回不去", 120, g.hint());
+    k.put("sf", "120 120");
+    look(400_000);
+    assertEquals(120, g.hz());
+    assertEquals("120", vsync.get(vsync.size() - 1));
+    assertNull(g.view(true).problem);
+    k.put("sf", "60 60");
+    look(400_000);
+    assertEquals(60, g.hz());
+    assertEquals("看着的时候一条写的都没有", "", k.calls());
+    g.phone(P120, 120, false);
+    skew += 10_000;
+    k.put("dmd", "x");  // 系统重新算
+    g.phone(P120, 120, true);
+    until(() -> g.hz() == 120 && idle());
+    assertEquals("120 120", read("sf"));
+    assertNull(g.view(true).problem);
+  }
+
+  /** 系统怎么都不肯换：试三次就停，以后它自己换了渲染器还跟着；写过的设置关机时放回去；离开再回来只再试三次，同一句话不重复说 */
+  @Test public void aSystemThatNeverGivesInIsFollowed() throws Exception {
+    maker();
+    k.put("always", "120 120");
+    bootAdopt(60, true);
+    until(() -> g.view(true).problem != null && idle());
+    assertEquals(120, g.hz());
+    assertEquals(GuestRefresh.TRIES, runs);
+    assertTrue(g.beforePowerOff(), g.beforePowerOff().contains("min_refresh_rate 60"));
+    k.put("always", "90 90");
+    look(6000);
+    assertEquals(90, g.hz());
+    assertEquals("90", vsync.get(vsync.size() - 1));
+    int n = notes.size();
+    for (int i = 1; i <= 2; i++) {
+      int r = runs;
+      g.phone(P120, 120, false);
+      skew += 10_000;
+      g.phone(P120, 120, true);
+      until(() -> runs >= r + GuestRefresh.TRIES && g.view(true).problem != null && idle());
+      assertEquals(r + GuestRefresh.TRIES, runs);
+    }
+    assertEquals(notes + "", n, notes.size());
   }
 
   @Test public void aBootThatWasNotAt60IsTold() throws Exception {

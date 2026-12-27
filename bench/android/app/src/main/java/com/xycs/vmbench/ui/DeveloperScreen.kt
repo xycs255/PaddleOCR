@@ -176,7 +176,7 @@ private fun MakerSection(changed: () -> Unit) {
         p.edit().putBoolean(GuestRefresh.PIN_PREF, on).apply()
         changed()
       })
-    ToggleRow(GuestRefresh.ADOPT_TITLE, "默认开，还没在手机上验证过。只管导入的一加、OPPO、realme 系统。多用几种办法看系统现在实际的刷新率；开机时画面不在前台就不改它，只跟着它；没换成会记下来、过一会儿再试。关掉就和以前一样。下次开机生效",
+    ToggleRow(GuestRefresh.ADOPT_TITLE, "默认开，还没在手机上验证过。只管导入的一加、OPPO、realme 系统。多用几种办法看系统现在实际的刷新率；开机时画面不在前台就不改它，只跟着它；没换成会记下来、过一会儿再试；没锁定时系统自己换了，画面跟着它。关掉就和以前一样。下次开机生效",
       p.getBoolean(GuestRefresh.ADOPT_PREF, true), { on ->
         p.edit().putBoolean(GuestRefresh.ADOPT_PREF, on).apply()
         changed()

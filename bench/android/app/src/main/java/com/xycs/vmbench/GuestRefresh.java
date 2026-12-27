@@ -50,7 +50,8 @@ final class GuestRefresh {
   static final String PIN_PREF = "romFpsPin", PIN_TITLE = "厂商系统锁定刷新率";
 
   /**
-   * 默认开，只管厂商系统，下次开机生效。开着：实际刷新率换几种办法读；画面不在前台时只读不写；换成没有只看屏幕那一档；没换成先记一行再试。
+   * 默认开，只管厂商系统，下次开机生效。开着：实际刷新率换几种办法读；画面不在前台时只读不写；换成没有只看屏幕那一档；没换成先记一行再试；
+   * 没锁定时系统自己换了，不去改它，渲染器跟着它。
    * 关掉就是 v166 的做法
    */
   static final String ADOPT_PREF = "fpsAdopt", ADOPT_TITLE = "厂商系统：跟上实际的刷新率";
@@ -131,6 +132,8 @@ final class GuestRefresh {
   private boolean maker, pin, adopt;
   /** 画面不在前台时已经看过实际的了；读不出来时的原文记过了 */
   private boolean peeked, rawSaid;
+  /** 这次开机写过刷新率的设置，哪怕没换成 */
+  private boolean wrote;
   /** 上次看的时候系统实际的：屏幕、按多少帧画；0 = 没看过或者看不出来 */
   private int seen, paint;
   /** 看见它自己换掉几次；连着改回了几次；看到第几档了 */
@@ -154,7 +157,7 @@ final class GuestRefresh {
 
   /** 新的一次开机（虚拟机还没起来）。table 是这次给渲染器的，hz 是开机时的刷新率 */
   synchronized void boot(String vm, int setting, int[] table, int how, int hz) {
-    maker = pin = adopt = peeked = rawSaid = follow = false;
+    maker = pin = adopt = peeked = rawSaid = wrote = follow = false;
     seen = paint = drifts = fixes = looks = 0;
     driftSaid = null;
     this.vm = vm;
@@ -251,9 +254,9 @@ final class GuestRefresh {
     return trial > 0 ? trial : rate.guest();
   }
 
-  /** 画面在前台时向手机要多少；0 = 别管手机（只有一种刷新率） */
+  /** 画面在前台时向手机要多少；0 = 别管手机（只有一种刷新率）。没锁定时跟着系统走的只有渲染器：手机还是按用户选的，系统一换回来就对上 */
   synchronized int hint() {
-    if (how == RefreshRate.LIVE) return table.length < 2 ? 0 : follow ? RefreshRate.pick(rate.choices(), rate.guest()) : rate.want();
+    if (how == RefreshRate.LIVE) return table.length < 2 ? 0 : follow && locks() ? RefreshRate.pick(rate.choices(), rate.guest()) : rate.want();
     return rate.guest() > RefreshRate.BASE ? RefreshRate.pick(rate.choices(), rate.guest()) : 0;
   }
 
@@ -282,7 +285,7 @@ final class GuestRefresh {
   /** 关机 / 重启的命令前面加的一段：放回 60，下次开机不用一上来就高刷新率 */
   synchronized String beforePowerOff() {
     if (vm == null || !booted || rate.guest() <= RefreshRate.BASE) return "";
-    if (adopt && dirty && how == RefreshRate.LIVE) return "";  // 是系统自己的，我们还没写过
+    if (adopt && !wrote && how == RefreshRate.LIVE) return "";  // 是系统自己的，我们还没写过
     // 有时限：system_server 卡死时会一直等，后面的 reboot 就轮不到了
     return (locks() ? "timeout 3 settings put --user 0 secure " + RATE + " 2; " : "")
         + "timeout 3 settings put --user 0 system min_refresh_rate 60; timeout 3 settings put --user 0 system peak_refresh_rate 60; ";
@@ -302,6 +305,11 @@ final class GuestRefresh {
   /** 归我们锁：厂商系统、开关开着、又能边开边换 */
   private boolean locks() {
     return maker && pin && how == RefreshRate.LIVE;
+  }
+
+  /** 拿系统没办法时渲染器跟着它走 */
+  private boolean follows() {
+    return locks() || adopt && how == RefreshRate.LIVE;
   }
 
   private void step() {
@@ -457,6 +465,12 @@ final class GuestRefresh {
             msg += "，改回过 " + fixes + " 次还是这样，跟着它走";
           } else {
             msg += pin ? "" : "。「" + PIN_TITLE + "」关着，不改它";
+            if (follows()) {
+              follow = true;
+              followFrom = rate.target();
+              problem = "系统自己换到了 " + is + " Hz";  // 有这个就不再写，回到画面时才重新试
+              msg += "，渲染器跟着它";
+            }
           }
           if (fix || follow) {
             moved = is != was;
@@ -533,7 +547,7 @@ final class GuestRefresh {
       } else {
         problem = why;
         silent = g == null;
-        follow = locks() && g != null;
+        follow = follows() && g != null;
         followFrom = to;
         say = !why.equals(said);
         said = why;
@@ -548,11 +562,12 @@ final class GuestRefresh {
 
   /** {@link #ADOPT_PREF}：没换成。第一次记一行、很快再试，后面隔久一点；次数用完了返回 false。渲染器先跟着系统实际的 */
   private boolean retry(int to, Got g, String why) {
-    boolean first;
+    boolean first, say;
     int now;
     synchronized (this) {
       if (++lost >= TRIES) return false;
       first = lost == 1;
+      say = first && !why.equals(said);  // 每次回到画面都从头试，同一个原因不重复说
       now = g != null && g.hz > 0 ? g.hz : rate.guest();
       if (now != rate.guest()) {
         rate.switched(now, host.now());
@@ -563,7 +578,7 @@ final class GuestRefresh {
       later(ms);
     }
     if (g != null) host.vsync(now);
-    if (first) host.note("屏幕刷新率：没换成 " + to + " Hz，过一会儿再试：" + why);
+    if (say) host.note("屏幕刷新率：没换成 " + to + " Hz，过一会儿再试：" + why);
     host.changed();
     return true;
   }
@@ -586,6 +601,7 @@ final class GuestRefresh {
       clear = backdoor;
       locked = locks();
       adopt = this.adopt;
+      wrote = true;
       script = locked ? pinned(to, force, adopt) : adopt ? UNPIN + bigger(to, true) : maker ? UNPIN + script(to) : script(to);
     }
     GuestShell.Res r = guest.run((clear ? CLEAR : "") + script + (stay ? "sleep 3\necho later=$(hz)\n" : "") + "exit 0", TIMEOUT_MS);
