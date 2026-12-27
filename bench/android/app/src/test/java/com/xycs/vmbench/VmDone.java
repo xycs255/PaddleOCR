@@ -24,7 +24,8 @@ public final class VmDone extends ExternalResource {
     }
   }
 
-  private static Thread alive() {
+  /** 虚拟机那条线程，收尾做完才没有；没有是 null */
+  static Thread alive() {
     for (Thread t : Thread.getAllStackTraces().keySet()) if (t.getName().equals("vm")) return t;
     return null;
   }

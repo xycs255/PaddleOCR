@@ -211,7 +211,7 @@ public class IdentityEngineTest {
     String was = c.ident.get(Field.MAC);
     kernelIs("[ $n = 1 ] && { while [ ! -f " + lib + "/go ]; do sleep 0.05; done; exit 99; }\necho sys.boot_completed=1\nexit 0");
     e.start(c);
-    for (int i = 0; i < 1000 && !new File(lib, "rd1").exists(); i++) {
+    for (int i = 0; i < 1000 && !(new File(lib, "rd1").exists() && e.running()); i++) {  // 脚本先跑起来，引擎才记下进程
       Thread.sleep(10);
       shadowOf(Looper.getMainLooper()).idle();
     }

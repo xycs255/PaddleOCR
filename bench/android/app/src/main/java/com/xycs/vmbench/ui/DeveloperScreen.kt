@@ -116,10 +116,10 @@ private fun BootSection(changed: () -> Unit) {
           changed()
         }
       })
-    val direct = rememberOff("", p.getInt(RunMode.DIRECT_PREF, 0), e.direct.percent, e.direct.active(), e.runMode(), e.running(), e.busy) { e.direct.status() }
-    val kept = rememberOff(0L, p.getInt(RunMode.DIRECT_PREF, 0), e.direct.active()) { if (e.direct.mode() == 0) e.direct.bytes() else 0L }
+    val direct = rememberOff("", p.getInt(RunMode.DIRECT_PREF, 0), e.direct.seq.get(), e.direct.percent, e.direct.active(), e.runMode(), e.running(), e.busy) { e.direct.status() }
+    val kept = rememberOff(0L, p.getInt(RunMode.DIRECT_PREF, 0), e.direct.seq.get(), e.direct.active()) { if (e.direct.mode() == 0) e.direct.bytes() else 0L }
     ListRow(RunMode.DIRECT_TITLE, "实验，默认关，还没在手机上跑过。把常用的系统文件（库、应用、字体）解开存一份在手机里，虚拟机直接用，想省的是它自己的内存和反复解压的时间。" +
-      "每个在用的系统多占最多 1.5 GB 存储（几台用同一个系统只存一份），虚拟机关着时在后台准备；手机空间不够就不做，照以前的方式开机。先选「${RunMode.DIRECT_NAME[1]}」。" +
+      "每个在用的系统多占最多 1.5 GB 存储（几台用同一个系统只存一份），虚拟机关着时在后台准备；手机空间不够就不做，照以前的方式开机。第一次准备会费电、发热，最好插着电；手机热、省电模式、电量低时先不做。先选「${RunMode.DIRECT_NAME[1]}」。" +
       "连着 ${BadBoots.MAX} 次没开起来会自动关掉。只在同址模式有效，下次开机生效" + listOf(direct, e.direct.last()).filter { it.isNotEmpty() }.joinToString("") { "。$it" },
       value = RunMode.DIRECT_NAME[e.direct.mode()], chevron = true, onClick = {
         AppState.choose(RunMode.DIRECT_TITLE, RunMode.DIRECT_NAME.toList(), e.direct.mode()) {

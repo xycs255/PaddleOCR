@@ -246,6 +246,17 @@ public final class DirectStore {
     return a.size() + " " + a.lastModifiedTime().to(TimeUnit.MICROSECONDS) + " " + k.substring(i + 4).replace(")", "");
   }
 
+  /** 这几个镜像文件现在的样子，拿来比是不是还是同一批。问不出来是空的 */
+  public static String stamps(List<DirectBuild.Disk> disks) {
+    StringBuilder b = new StringBuilder();
+    try {
+      for (DirectBuild.Disk d : disks) b.append(d.name).append(' ').append(stamp(d.file)).append('\n');
+    } catch (IOException e) {
+      return "";
+    }
+    return b.toString();
+  }
+
   static String facts(String storeId, List<DirectBuild.Disk> disks, List<String> stamps) {
     StringBuilder b = new StringBuilder(FACTS_HEAD).append("\nstore ").append(storeId).append("\nrules ").append(RULES).append('\n');
     for (int i = 0; i < disks.size(); i++) b.append("disk ").append(disks.get(i).name).append(' ').append(stamps.get(i)).append('\n');

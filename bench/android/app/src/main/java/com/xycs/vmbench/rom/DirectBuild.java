@@ -45,7 +45,7 @@ public final class DirectBuild {
     void at(long done, long total);
   }
 
-  /** 挑好了、还没开始写时问一次：要这么多字节，放不放得下 */
+  /** 要这么多字节，放不放得下。每解一个压缩过的 APEX 之前问一次，挑好了、还没开始写时再问一次 */
   public interface Space {
     boolean ok(long bytes);
   }
@@ -60,6 +60,8 @@ public final class DirectBuild {
   private static final int CHUNK = 1 << 20, DEPTH = 40, MAX_WALK = 400_000;
   /** 每写这么多就落一次盘，免得攒出一大堆没写完的页，把别的应用挤卡 */
   private static final long SYNC = 128L << 20;
+  /** 压缩过的 APEX 解出来的临时文件，一次最多一共这么多 */
+  long tempLimit = 2L << 30;
 
   /** 一个文件系统在哪：一块盘，或者某个文件里的一段 */
   private static final class Where {
@@ -142,7 +144,8 @@ public final class DirectBuild {
   private final List<Pick> picks = new ArrayList<>();
   /** 读不了、没放进去的，写日志用 */
   private final List<String> skipped = Collections.synchronizedList(new ArrayList<>());
-  private long candidates, candidateBytes;
+  private long candidates, candidateBytes, unpacked;
+  private Space space;
 
   /**
    * @param dir 仓库放哪（{@link DirectStore#FILE}）
@@ -176,6 +179,7 @@ public final class DirectBuild {
 
   /** 做一份，换掉旧的。出错时旧的还在，临时文件已经删了 */
   public DirectStore build(Space space, Progress p) throws IOException {
+    this.space = space;
     DirectStore.deleteTemp(dir);
     File tmp = new File(dir, DirectStore.TMP);
     try {
@@ -186,7 +190,7 @@ public final class DirectBuild {
         share(r);
       }
       if (picks.isEmpty()) throw RomException.unsupported("镜像里没有能放的文件");
-      return write(tmp, stamps, space, p);
+      return write(tmp, stamps, p);
     } finally {
       DirectStore.deleteTemp(dir);
     }
@@ -238,6 +242,10 @@ public final class DirectBuild {
 
   private int walked, temps;
 
+  private void room(long need) throws NoSpace {
+    if (space != null && !space.ok(need)) throw new NoSpace(need);
+  }
+
   private void walk(RomFs fs, long ino, String at, int depth, Where w, List<Pick> apex, Set<Long> seen) throws IOException {
     if (depth > DEPTH) return;
     for (RomFs.Ent e : fs.list(ino)) {
@@ -253,6 +261,11 @@ public final class DirectBuild {
       boolean pack = !w.apex() && ("/" + at).endsWith("/apex/") && path.matches(".*\\.(apex|capex)") && n.size > 0;
       int tier = pack ? DirectPick.apex(e.name) : DirectPick.tier(path, n.size, w.apex());
       if (tier == DirectPick.NONE || !seen.add(e.ino)) continue;  // 硬链接只要一份
+      // 大小是镜像自己写的，可以写成 2^63：后面要相加、要从头读到尾，先在这里挡掉
+      if (n.size > (pack ? DirectStore.MAX_DATA : limit)) {
+        skipped.add(w.name + " 的 " + path + "（太大，" + (n.size >> 20) + " MB）");
+        continue;
+      }
       Pick p = new Pick();
       p.in = w;
       p.ino = e.ino;
@@ -284,6 +297,13 @@ public final class DirectBuild {
         w.parent = parent;
         w.ino = a.ino;
       } else {
+        if (o.size <= 0) throw RomException.broken("压缩的 APEX");
+        if (o.size > DirectStore.MAX_DATA / 4 || o.size > tempLimit - unpacked) throw RomException.big("压缩的 APEX 太大");
+        // 解出来的要留到最后才删，那时仓库也写好了：现在就按两样都在算，别占掉几百 MB 才说不够
+        long known = 0;
+        for (Pick p : picks) known += round(p.size);
+        room(o.size + Math.min(known, limit));
+        unpacked += o.size;
         w.temp = new File(dir, DirectStore.TMP + "." + temps++);
         try (InputStream i = z.stream(o)) {
           copy(i, w.temp, o.size);
@@ -306,7 +326,6 @@ public final class DirectBuild {
   }
 
   private void copy(InputStream i, File to, long size) throws IOException {
-    if (size > DirectStore.MAX_DATA / 4) throw RomException.big("压缩的 APEX 太大");
     byte[] b = new byte[CHUNK];
     long n = 0;
     try (java.io.FileOutputStream o = new java.io.FileOutputStream(to)) {
@@ -335,7 +354,7 @@ public final class DirectBuild {
     long used = 0;
     for (Pick p : picks) {
       long n = round(p.size) + align(p.size) - DirectStore.PAGE;  // 对齐最多浪费这么多
-      if (used + n > limit || in.size() >= DirectStore.MAX_FILES) continue;
+      if (n > limit - used || in.size() >= DirectStore.MAX_FILES) continue;
       used += n;
       in.add(p);
     }
@@ -403,7 +422,7 @@ public final class DirectBuild {
 
   // ---- 写 ----
 
-  private DirectStore write(File tmp, List<String> stamps, Space space, Progress p) throws IOException {
+  private DirectStore write(File tmp, List<String> stamps, Progress p) throws IOException {
     // 同一等里大的在前：对齐要的空隙少
     List<Pick> own = new ArrayList<>();
     for (Pick x : picks) if (x.same == null) own.add(x);
@@ -417,7 +436,7 @@ public final class DirectBuild {
     // 表的大小按最多的算好，写的途中有文件读不了，条数只会变少
     long fileAt = DirectStore.HEAD + Math.min(places.size(), DirectStore.MAX_IMAGES) * (long) DirectStore.IMAGE, crcAt = fileAt + picks.size() * (long) DirectStore.ENTRY;
     long dataAt = (crcAt + pages * 4L + (1 << 16) - 1) >> 16 << 16, total = dataAt + pages * (long) DirectStore.PAGE;
-    if (space != null && !space.ok(total)) throw new NoSpace(total);
+    room(total);
     long work = 0;
     for (Pick x : own) {
       x.at += dataAt;

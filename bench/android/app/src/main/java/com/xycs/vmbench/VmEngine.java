@@ -2203,7 +2203,7 @@ public final class VmEngine {
         toast("「" + c.name + "」" + status);
         VmService.notifyStopped(ctx, c, status);
       }
-      if (nr == null) direct.poke();
+      if (nr == null) direct.afterVm();
       VmService.update(ctx);  // 要接着开的也算有活，前台服务不会停（停了再请求时 App 可能在后台，安卓 12 起会被拒绝）
       changed();
       // 虚拟机自己退出的（开机失败，或者开完机后才崩）：存一份诊断摘要进「历史」。这里已经在后台线程；
@@ -3119,11 +3119,11 @@ public final class VmEngine {
     changed();
   }
 
+  /** 只关同址加速。系统文件直接映射自己数、自己关，这里不碰 */
   private void accelOff() {
     List<String> all = new ArrayList<>();
     for (RunMode.Accel a : RunMode.ACCEL) all.add(a.pref);
     all.add(RunMode.TLB_BATCH_PREF);
-    store.prefs().edit().remove(RunMode.DIRECT_PREF).apply();
     setAccel(false, all);
   }
 
@@ -3523,9 +3523,13 @@ public final class VmEngine {
 
   private void guardAct(VmConfig c, CohostGuard g, int act) {
     if (act == CohostGuard.NONE) return;
-    accelOff();
     store.prefs().edit().remove(ACCEL_BOOT).apply();
-    guardSay(c, CohostGuard.accelText(c.name, g.why(), g.accel));
+    // 只关这次真的带着的，提示里也只写关掉了的
+    List<String> off = new ArrayList<>(g.accel);
+    boolean mapped = off.remove(RunMode.DIRECT_TITLE);
+    if (!off.isEmpty()) accelOff();
+    if (mapped && direct.guarded(g.why())) off.add(RunMode.DIRECT_TITLE);
+    if (!off.isEmpty()) guardSay(c, CohostGuard.accelText(c.name, g.why(), off));
   }
 
   // ---- 自动恢复（BootVerdict / BootDoctor）：没到桌面就看原因，少带一样再开一次；能到桌面的办法按虚拟机记着 ----

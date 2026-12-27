@@ -66,6 +66,7 @@ public class DirectMapTest {
     StoreFixture.reopen();
     e = VmEngine.get(RuntimeEnvironment.getApplication());
     store = e.store;
+    e.direct.restMs = 0;
     if (c != null) c = store.find(c.id);
   }
 
@@ -86,6 +87,8 @@ public class DirectMapTest {
     assertTrue(f.setExecutable(true));
   }
 
+  /** 好好关的机，不算出错停 */
+  private static final String OFF = "echo 'reboot: Power down'; exit 0";
   private static final String DESK = "echo sys.boot_completed=1; ";
 
   private void done() throws Exception {
@@ -105,7 +108,7 @@ public class DirectMapTest {
     for (int i = 0; i < 3000 && quiet < 30; i++) {
       Thread.sleep(10);
       shadowOf(Looper.getMainLooper()).idle();
-      quiet = e.busy || e.running() ? 0 : quiet + 1;
+      quiet = e.busy || e.running() || VmDone.alive() != null ? 0 : quiet + 1;  // 关机的收尾最后才叫后台的活
     }
     done();
     assertTrue(e.status + e.lines(), new File(lib, "boots").exists());
@@ -201,7 +204,7 @@ public class DirectMapTest {
     e.direct.poke();  // 刚查过，还不到时候
     done();
     assertEquals(id, DirectStore.state(image, e.direct.target(c).disks).store.id());
-    kernelIs("echo 'um_direct: system: crc, inode 9 page 7: this file is read the old way'; exit 0");  // 内核说不对：关机后从头查
+    kernelIs("echo 'um_direct: system: wrong checksum in the store, inode 9 page 7: this file is read the old way'; exit 0");  // 内核说不对：关机后从头查
     boot();
     assertFalse(id.equals(DirectStore.state(image, e.direct.target(c).disks).store.id()));
     kernelIs("exit 0");
@@ -404,17 +407,244 @@ public class DirectMapTest {
     assertTrue(b, b.contains(" um_direct=1 ") && b.contains(" vm.selinux=strict "));
   }
 
-  /** 带着它开机、内核停过同址进程：和别的加速一起关掉 */
+  /** 带着它到了桌面、同址进程丢过：和别的加速一起关掉，写明原因 */
   @Test public void theGuardTurnsItOffToo() throws Exception {
-    on(1);
-    kernelIs("echo 'cohost: lost its host process'; sleep 1; exit 0");
-    String fatal = CohostCheck.fatal("cohost: lost its host process");
+    on(2);
+    store.prefs().edit().putBoolean("accelSvc", true).commit();
+    String lost = "echo 'cohost: lost pid 142 (app_process64)'; ";
+    raw(lost + DESK + "sleep 1; exit 0");
     boot();
-    if (fatal != null) assertEquals(0, e.direct.mode());
-    java.lang.reflect.Method off = VmEngine.class.getDeclaredMethod("accelOff");
-    off.setAccessible(true);
-    off.invoke(e);
+    assertEquals(log(), 0, e.direct.mode());
+    assertFalse(store.prefs().getBoolean("accelSvc", false));
+    assertTrue(e.guardNote().text, e.guardNote().text.contains(RunMode.DIRECT_TITLE));
+    assertTrue(e.direct.status(), e.direct.status().contains("「数据和程序」开机后同址模式出了问题（") && e.direct.status().contains("和同址加速一起关掉了"));
+    on(1);
+    assertFalse(e.direct.status(), e.direct.status().contains("关掉"));
+  }
+
+  /** 这次没带它（没准备好，或者内核没用）：保护只关加速，不碰它，提示里也不写它 */
+  @Test public void theGuardLeavesItAloneWhenItWasNotThere() throws Exception {
+    StoreFixture.space(1L << 30);
+    on(1);
+    assertFalse(bin().exists());
+    String lost = "echo 'cohost: lost pid 142 (app_process64)'; ";
+    for (int i = 0; i < 3; i++) {
+      store.prefs().edit().putBoolean("accelSvc", i < 2).commit();
+      if (i == 1) {
+        StoreFixture.space(100L << 30);
+        on(1);
+      }
+      raw((i == 0 ? "" : "echo 'um_direct: off: no window'; ") + lost + DESK + "sleep 1; exit 0");
+      e.clearGuardNote();
+      String b = boot();
+      assertEquals(b, i > 0, b.contains("um_direct=1"));
+      assertEquals("第 " + i + " 种", 1, e.direct.mode());
+      assertFalse(store.prefs().getBoolean("accelSvc", false));
+      if (i < 2) assertFalse(e.guardNote().text, e.guardNote().text.contains(RunMode.DIRECT_TITLE));
+      else assertNull("什么都没关，就不说", e.guardNote());
+    }
+    // 没带着它的那次，App 半路没了：怪加速，不碰它
+    store.prefs().edit().putBoolean("accelLazy", true).putString("accelBooting", "x").commit();
+    open();
+    assertFalse(store.prefs().getBoolean("accelLazy", false));
+    assertEquals(1, e.direct.mode());
+  }
+
+  // ---- 手机合不合适 ----
+
+  private static org.robolectric.shadows.ShadowPowerManager power() {
+    return shadowOf(RuntimeEnvironment.getApplication().getSystemService(android.os.PowerManager.class));
+  }
+
+  private static void battery(int level, int plugged) {
+    RuntimeEnvironment.getApplication().sendStickyBroadcast(new android.content.Intent(android.content.Intent.ACTION_BATTERY_CHANGED).putExtra("level", level)
+        .putExtra("scale", 100).putExtra("status", 3).putExtra("plugged", plugged).putExtra("temperature", 300).putExtra("voltage", 3900));
+  }
+
+  private void minutes(int n) throws Exception {
+    shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(n * 60L + 1));
+    done();
+  }
+
+  @Test public void aHotOrEmptyPhoneIsLeftAlone() throws Exception {
+    Runnable[] bad = {() -> power().setCurrentThermalStatus(2), () -> battery(29, 0), () -> power().setIsPowerSaveMode(true)};
+    Runnable[] good = {() -> power().setCurrentThermalStatus(1), () -> battery(29, 1), () -> power().setIsPowerSaveMode(false)};
+    String[] say = {"手机有点热", "电量低于 30%，没插电", "手机开着省电模式"};
+    for (int i = 0; i < bad.length; i++) {
+      battery(80, 0);
+      bad[i].run();
+      on(1);
+      assertFalse(say[i], bin().exists());
+      assertTrue(e.direct.status(), e.direct.status().contains(say[i] + "，等一会儿再做"));
+      minutes(5);
+      assertFalse("还是不行，接着等", bin().exists());
+      good[i].run();
+      minutes(5);
+      assertTrue(say[i] + "：好了以后自己做，" + e.direct.status(), bin().exists());
+      e.direct.deleteAll();
+    }
+  }
+
+  /** 做到一半热了：停手等，凉了接着做完，写好的不作废 */
+  @Test public void itPausesWhenThePhoneGetsHot() throws Exception {
+    heatWhileBuilding();
+    e.direct.setMode(1);
+    for (int i = 0; i < 1000 && !e.direct.status().contains("先停一下"); i++) Thread.sleep(5);
+    assertTrue(e.direct.status(), e.direct.status().contains("手机有点热，先停一下"));
+    Thread.sleep(100);
+    assertTrue("停着，没有作废", e.direct.active() && !bin().exists());
+    power().setCurrentThermalStatus(0);
+    done();
+    assertTrue(e.direct.status(), e.direct.status().startsWith("准备好了"));
+    // 停着的时候要让开，马上让
+    e.direct.deleteAll();
+    heatWhileBuilding();
+    e.direct.poke();
+    for (int i = 0; i < 1000 && !e.direct.status().contains("先停一下"); i++) Thread.sleep(5);
+    e.direct.lookMs = 5000;
+    Thread.sleep(200);
+    assertTrue(e.direct.status(), e.direct.status().contains("先停一下"));
+    long t = System.nanoTime();
+    e.direct.stopAndWait();
+    assertTrue("让得太慢", System.nanoTime() - t < 1_500_000_000L);
+  }
+
+  /** 一直不凉：不做了，过半小时再来，不算没做成 */
+  @Test public void tooLongHotMeansLater() throws Exception {
+    minutes(1);  // 刚打开 App 时排的那次过去了
+    heatWhileBuilding();
+    e.direct.coolMs = 60;
+    on(1);
+    assertFalse(bin().exists());
+    assertFalse(StoreFixture.ls(image), StoreFixture.ls(image).contains("direct"));
+    assertTrue(e.direct.status(), e.direct.status().contains("手机有点热，等一会儿再做") && !e.direct.status().contains("没做成"));
+    StoreFixture.space(100L << 30);
+    power().setCurrentThermalStatus(0);
+    minutes(6);
+    assertFalse("别马上又从头写", bin().exists());
+    minutes(25);
+    assertTrue(bin().exists());
+  }
+
+  /** 问放不放得下的时候开始热：那时正要开始写 */
+  private void heatWhileBuilding() {
+    e.direct.lookMs = 20;
+    power().setCurrentThermalStatus(0);
+    VmStore.disk = new VmStore.Disk() {
+      @Override long used(File f) { return f.length(); }
+      @Override long free(File d) {
+        power().setCurrentThermalStatus(2);
+        try {
+          Thread.sleep(60);
+        } catch (InterruptedException x) {
+          throw new AssertionError(x);
+        }
+        return 100L << 30;
+      }
+    };
+  }
+
+  /** 虚拟机刚关先歇一会儿：这时前台服务留着；用户自己点的不用等；没活就不歇 */
+  @Test public void itRestsAfterTheVmStops() throws Exception {
+    on(1);
+    boot();
+    e.direct.restMs = 60_000;
+    e.direct.afterVm();
+    done();
+    e.direct.deleteAll();
+    e.direct.afterVm();
+    for (int i = 0; i < 400 && !e.direct.resting; i++) Thread.sleep(5);
+    assertTrue(e.direct.resting && e.direct.active() && e.working());
+    assertTrue(e.direct.status(), e.direct.status().contains("虚拟机刚关，过一两分钟再做"));
+    assertFalse(StoreFixture.ls(image), StoreFixture.ls(image).contains("direct"));
+    long t = System.nanoTime();
+    e.direct.stopAndWait();
+    assertTrue("点了开机要马上让开", System.nanoTime() - t < 1_000_000_000L);
+    e.direct.afterVm();
+    e.direct.setMode(1);
+    done();
+    assertTrue(bin().exists());
+    e.direct.deleteAll();
+    e.direct.restMs = 300;
+    e.direct.afterVm();
+    done();
+    assertTrue("歇够了自己做", bin().exists());
+  }
+
+  // ---- 内核说的话 ----
+
+  private String id() {
+    return DirectStore.state(image, e.direct.target(c).disks).store.id();
+  }
+
+  private String said(String s) throws Exception {
+    raw("echo 'um_direct: store 1234 images 4 files 15 2 MB, window at 0x1, um_direct=1'; echo 'um_direct: " + s + "'; " + DESK + OFF);
+    boot();
+    List<String> l = e.lines();
+    int i = l.size() - 1;
+    while (i > 0 && !l.get(i).contains("um_direct: " + s)) i--;
+    return l.subList(i, l.size()).toString();
+  }
+
+  @Test public void onlyABrokenFileIsReadAgain() throws Exception {
+    on(1);
+    String id = id(), all = "从头查了一遍，没有坏";
+    assertFalse("和文件坏没坏无关", said("system: executed without PROT_EXEC, inode 9 page 7: this file is read the old way").contains(all));
+    assertFalse(said("off: the store is larger than um_direct_win=").contains(all));
+    assertEquals(id, id());
+    for (String s : new String[] {"system: wrong checksum in the store, inode 9 page 7: this file is read the old way", "off: SIGBUS at store offset 0x5000: from now on files are read the old way",
+        "off: page checksum table checksum"}) {
+      String got = said(s);
+      assertTrue(got, got.contains(all));
+      assertEquals(id, id());
+    }
+  }
+
+  /** 和镜像对不上：查自己查不出来，直接重做；同一批镜像只重做一次，不然每次关机都写 1 GB 多 */
+  @Test public void aMismatchIsRedoneOnce() throws Exception {
+    on(1);
+    String[] l = {"system: another size in the image, inode 9 page 0: this file is read the old way", "system: another inode in the image, inode 9 page 0: this file is read the old way",
+        "apex:com.android.art (/dev/block/loop3): the store has other data, inode 9 page 1: this image is read the old way"};
+    for (int i = 0; i < l.length; i++) {
+      String id = id();
+      String log = said(l[i]);
+      assertFalse(log, log.contains("从头查了一遍"));
+      assertFalse(l[i], id.equals(id()));
+      id = id();
+      said(l[i]);
+      assertEquals("只重做一次", id, id());
+      try (RandomAccessFile r = new RandomAccessFile(new File(image, "system.img"), "rw")) {
+        r.seek(1024 + 70);  // 换了镜像就重新算
+        r.write('a' + i);
+      }
+      e.direct.poke();
+      done();
+    }
+  }
+
+  /** 选了「数据和程序」，手机不让：内核只当 1 用，记下来的、关掉时说的都要是实际的 */
+  @Test public void itSaysWhichOneWasReallyUsed() throws Exception {
+    on(2);
+    String store2 = "echo 'um_direct: store 1234 images 4 files 15 2 MB, window at 0x1, um_direct=2'; ", store1 = store2.replace("um_direct=2", "um_direct=1");
+    String no = "echo 'um_direct: the host does not map the store executable (-13): only as um_direct=1'; ";
+    kernelIs(store2 + OFF);
+    boot();
+    assertEquals("、系统文件直接映射 数据和程序", e.direct.slideNote());
+    assertEquals("", e.direct.last());
+    for (String s : new String[] {store1 + no, store1, no}) {
+      kernelIs(s + OFF);
+      boot();
+      assertEquals("、系统文件直接映射 数据和程序（手机不让，只映射了数据）", e.direct.slideNote());
+      assertTrue(e.direct.last(), e.direct.last().endsWith("手机不让直接映射程序，只映射了数据"));
+      assertTrue(e.digestNow(c), e.digestNow(c).contains("  实际：数据和程序（手机不让，只映射了数据）\n"));
+      kernelIs(store2 + OFF);
+      boot();
+      assertFalse("下次开机重新看", e.direct.slideNote().contains("手机不让"));
+    }
+    raw("case \"$*\" in *um_direct=*) " + store1 + no + "exit 3;; esac; " + DESK + "exit 0");
+    boot();
     assertEquals(0, e.direct.mode());
+    assertTrue(e.direct.status(), e.direct.status().startsWith("「数据和程序（手机不让，只映射了数据）」连着 2 次没开好") && !e.direct.status().contains("先选"));
   }
 
   @Test public void theDigestSaysWhatHappened() throws Exception {

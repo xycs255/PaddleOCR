@@ -3,6 +3,7 @@ package com.xycs.vmbench;
 import com.xycs.vmbench.rom.DirectBuild;
 import com.xycs.vmbench.rom.DirectStore;
 import com.xycs.vmbench.rom.RomSlot;
+import com.xycs.vmbench.rom.RomTrial;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
@@ -17,6 +18,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -25,12 +27,16 @@ import java.util.regex.Pattern;
  *
  * <p>只在没有虚拟机开着、也没有别的活时，在后台低优先级地做，一有别的事就停，下次闲下来重头做；开机不等它。开关默认关：关着时不建、
  * 不带参数。仓库放在系统镜像的目录里，几台用同一个系统就共用一份，删系统、算占用都不用另外管；没有虚拟手机在用了就删掉。
- * 做不成、核对不过的一律不用，和以前一样开机。带着它连着 {@link BadBoots#MAX} 次没开好就自动关掉。
+ * 虚拟机刚关先歇一会儿；手机热、省电模式、没插电又电量低时先不做。做不成、核对不过的一律不用，和以前一样开机。带着它连着 {@link BadBoots#MAX} 次没开好就自动关掉。
  */
 final class DirectMap {
   /** 隔这么久抽查一次，一个系统抽这么多 */
   private static final long SPOT_EVERY_MS = 12 * 3600_000L, SPOT_BYTES = 256L << 20, WORK_MS = 40 * 60_000L, AGAIN_MS = 60_000;
-  private static final String SPOT_PREF = "directSpot";
+  /** 手机热、没电时没做，这么久以后再看；做到一半停掉的多等一会儿，免得反复从头写 */
+  private static final long HOLD_MS = 5 * 60_000L, DROP_MS = 30 * 60_000L;
+  /** LESS：这次开机选的是「数据和程序」，手机不让，内核只映射了数据。REDONE 后面接目录名：为内核说对不上重做过的那批镜像 */
+  private static final String SPOT_PREF = "directSpot", LESS = "directMapLess", REDONE = "directRedone.";
+  private static final String HOT = "手机有点热";
   private static final int SAID = 14;
 
   /** 一个系统：给人看的名字、仓库放哪、挂哪些只读的盘 */
@@ -52,17 +58,34 @@ final class DirectMap {
   /** 让它停；停的时候又有人叫，停完再来一遍 */
   private boolean stop, again;
   /** 有别的事在做，过一会儿再看，已经排上了 */
-  private boolean waits;
+  private Runnable waits;
+  private long waitsTill;
   private DirectBuild now;
   private Target at;
   /** 后台那条线程在（哪怕只是看看有没有活）；真的在做 */
   private volatile boolean alive, working;
+  /** 有活要做，虚拟机刚关，先歇着 */
+  volatile boolean resting;
+  /** 歇到什么时候（nanoTime），0 = 不用歇 */
+  private long restTill;
+  /** 手机的原因先没做、做着停了手；没有是 null */
+  private volatile String held;
+  /** 做到一半停掉的 */
+  private boolean dropped;
+  private final Object looking = new Object();
+  private long nextLook, cooled;
+  /** 虚拟机关了歇多久；做着热了最多一共等多久；隔多久看一眼手机。测试里改短 */
+  long restMs = 2 * 60_000L, coolMs = 10 * 60_000L, lookMs = 3000;
+  /** 准备好的文件、说明的话变了就加一，界面看它 */
+  final AtomicInteger seq = new AtomicInteger();
   /** 正在做的（写通知和设置里），0..100 */
   volatile int percent;
   /** 这次打开 App 以来没做成的：目录 → 原因。不反复试 */
   private final Map<String, String> failed = new HashMap<>();
-  /** 内核说了不对劲的：关机后从头到尾查一遍 */
+  /** 内核说读不出、校验不对的：关机后从头到尾查一遍 */
   private volatile File suspect;
+  /** 内核说和镜像对不上的：文件自己是好的，查不出来，关机后直接重做 */
+  private volatile File wrong;
   /** 最近一次开机：带了没有、为什么、内核说了什么 */
   private volatile String boot;
   /** 最近一次开机：为什么没带；内核一开头就说用不了的原因。没有是 null */
@@ -75,6 +98,10 @@ final class DirectMap {
   /** 内核每隔一阵报一次的数（只算那一段时间的），这里加起来：映射的页、缺页、手机 mmap，走老路的五种 */
   private final long[] sum = new long[8];
   private static final Pattern STAT = Pattern.compile("direct ptes (\\d+)/(\\d+) maps (\\d+) .*?old_way cold (\\d+) svc (\\d+) weak (\\d+) off (\\d+) later (\\d+)(?:.*? wait_ms (\\d+) timeouts (\\d+) bad (\\d+))?");
+  /** 内核说的几种话（补丁里的 arch/um/kernel/direct.c）：只当 1 用了；和镜像对不上；读不出、校验不对 */
+  private static final Pattern LESS_SAID = Pattern.compile("^(the host does not map the store executable|store .*, um_direct=1\\b)"),
+      WRONG = Pattern.compile("another (size|inode) in the image|the store has other data"),
+      BROKEN = Pattern.compile("checksum|SIGBUS|cannot read the store");
   /** 同一行的后半：等手机存储一共多少毫秒、等得太久的、内核放弃了几个文件或镜像 */
   private final long[] tail = new long[3];
   private File bootStore;
@@ -95,11 +122,19 @@ final class DirectMap {
     bad.forget();
     synchronized (this) {
       failed.clear();
+      held = null;
+      restTill = 0;  // 用户自己点的，不用歇
+      notifyAll();
     }
     if (mode() > 0) {
       engine.recoveryAllow(BootDoctor.Remedy.DIRECT);
       poke();
     } else cancel();
+    changed();
+  }
+
+  private void changed() {
+    seq.incrementAndGet();
     engine.changed();
   }
 
@@ -156,7 +191,7 @@ final class DirectMap {
       if (used.contains(d) || !new File(d, DirectStore.FILE).exists()) continue;
       DirectStore.delete(d);
       engine.post(RunMode.DIRECT_TITLE + "：有一个系统没有虚拟手机在用了，给它准备的那份删掉了");
-      engine.changed();
+      changed();
     }
   }
 
@@ -166,14 +201,7 @@ final class DirectMap {
   synchronized void poke() {
     if (mode() == 0) return;
     if (!engine.quiet()) {
-      if (waits || engine.running()) return;  // 关机的收尾会再叫
-      waits = true;
-      engine.ui.postDelayed(() -> {
-        synchronized (this) {
-          waits = false;
-        }
-        poke();
-      }, AGAIN_MS);
+      if (!engine.running()) later(AGAIN_MS);  // 开着的，关机的收尾会再叫
       return;
     }
     if (worker != null) {
@@ -187,6 +215,109 @@ final class DirectMap {
     worker.start();
   }
 
+  /** 过一会儿再看。已经排上更早的就不重复排 */
+  private synchronized void later(long ms) {
+    long till = android.os.SystemClock.uptimeMillis() + ms;
+    if (waits != null) {
+      if (waitsTill <= till) return;
+      engine.ui.removeCallbacks(waits);
+    }
+    waitsTill = till;
+    engine.ui.postDelayed(waits = () -> {
+      synchronized (this) {
+        waits = null;
+      }
+      poke();
+    }, ms);
+  }
+
+  /** 虚拟机关了。手机这时多半还热，有活也先歇一会儿；歇着时前台服务留着，不然过后在后台开不起来 */
+  void afterVm() {
+    synchronized (this) {
+      restTill = System.nanoTime() + restMs * 1000000L;
+    }
+    poke();
+  }
+
+  private void rest() {
+    synchronized (this) {
+      if (restTill == 0 || restTill - System.nanoTime() <= 0) return;
+      resting = true;
+    }
+    VmService.update(engine.store.ctx);
+    changed();
+    synchronized (this) {
+      for (long ms; !stop && engine.quiet() && restTill != 0 && (ms = (restTill - System.nanoTime()) / 1000000L) > 0; ) {
+        try {
+          wait(Math.min(ms, 1000));
+        } catch (InterruptedException e) {
+          stop = true;
+        }
+      }
+      resting = false;
+      restTill = 0;
+    }
+  }
+
+  // ---- 手机现在合不合适 ----
+
+  /** 现在先不做的原因，null = 可以做 */
+  private String notNow() {
+    try {
+      android.os.PowerManager pm = engine.store.ctx.getSystemService(android.os.PowerManager.class);
+      if (pm != null && android.os.Build.VERSION.SDK_INT >= 29 && pm.getCurrentThermalStatus() >= RomTrial.HOT) return HOT;
+      GuestDefaults.Battery b = PhoneSync.read(engine.store.ctx);
+      boolean plugged = b != null && b.plugged != 0;
+      if (pm != null && pm.isPowerSaveMode() && !plugged) return "手机开着省电模式";
+      return b != null && !plugged && b.level >= 0 && b.level < RomTrial.BATTERY ? "电量低于 " + RomTrial.BATTERY + "%，没插电" : null;
+    } catch (RuntimeException e) {  // 问不出来就当可以
+      return null;
+    }
+  }
+
+  /** 抽查时用：隔几秒看一眼，不合适就停，查到哪算哪 */
+  private boolean tired() {
+    synchronized (looking) {
+      if (System.nanoTime() - nextLook >= 0) {
+        held = notNow();
+        nextLook = System.nanoTime() + lookMs * 1000000L;
+      }
+      return held != null;
+    }
+  }
+
+  /** 做着的时候隔几秒看一眼。热了就停手等它凉，写好的不作废；等太久、省电、没电了就不做了，以后再来。几个干活的线程都会走到这里 */
+  private void look(DirectBuild b) {
+    synchronized (looking) {  // 停手的时候别的线程堵在这里
+      if (System.nanoTime() - nextLook < 0) return;
+      for (String w; (w = notNow()) != null && !stopped() && engine.quiet(); cooled += lookMs) {
+        if (held == null) {
+          held = w;
+          changed();
+        }
+        if (!w.equals(HOT) || cooled >= coolMs) {
+          held = w;
+          dropped = true;
+          b.cancel();
+          nextLook = Long.MAX_VALUE / 2 + System.nanoTime();  // 别的线程不要再看，免得刚好凉了又当成没停过
+          return;
+        }
+        try {
+          for (long ms = lookMs; ms > 0 && !stopped() && engine.quiet(); ms -= 100) Thread.sleep(Math.min(ms, 100));  // 点了开机要马上让开
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          b.cancel();
+          return;
+        }
+      }
+      if (held != null) {
+        held = null;
+        changed();
+      }
+      nextLook = System.nanoTime() + lookMs * 1000000L;
+    }
+  }
+
   private synchronized boolean stopped() {
     return stop;
   }
@@ -195,6 +326,7 @@ final class DirectMap {
   synchronized void cancel() {
     stop = true;
     if (now != null) now.cancel();
+    notifyAll();
   }
 
   /** 让它停，等它真的停下（手上那 1 MB 写完就停，最慢等一次落盘）。别在界面线程调 */
@@ -238,17 +370,25 @@ final class DirectMap {
     try {
       low();
       if (!stopped() && engine.quiet()) prune();
-      List<Target> todo = new ArrayList<>();
       boolean spot = System.currentTimeMillis() - engine.store.prefs().getLong(SPOT_PREF, 0) > SPOT_EVERY_MS;
-      for (Target t : targets()) if (needs(t, spot)) todo.add(t);
-      if (todo.isEmpty()) return;
+      held = null;
+      dropped = false;
+      if (todo(spot).isEmpty()) return;
+      rest();
+      List<Target> todo = todo(spot);  // 歇着时可能删了、换了系统
+      if (todo.isEmpty() || stopped() || !engine.quiet()) return;
+      synchronized (looking) {
+        nextLook = System.nanoTime();
+        cooled = 0;
+      }
+      if (tired()) return;
       wl = engine.workLock(WORK_MS);
       working = true;
       VmService.update(engine.store.ctx);
-      engine.changed();
+      changed();
       for (Target t : todo) {
         synchronized (this) {
-          if (stop || !engine.quiet()) return;
+          if (stop || held != null || !engine.quiet()) return;
           at = t;
         }
         one(t);
@@ -256,7 +396,7 @@ final class DirectMap {
           at = null;
         }
       }
-      if (spot && !stopped()) engine.store.prefs().edit().putLong(SPOT_PREF, System.currentTimeMillis()).apply();
+      if (spot && !stopped() && held == null) engine.store.prefs().edit().putLong(SPOT_PREF, System.currentTimeMillis()).apply();
     } catch (Throwable e) {  // 也接 OutOfMemoryError
       engine.post(RunMode.DIRECT_TITLE + "：出错了，" + e);
     } finally {
@@ -271,9 +411,19 @@ final class DirectMap {
       boolean did = working;
       working = alive = false;
       if (more || !stopped() && !engine.quiet()) poke();  // 被别的事打断的，过一会儿接着来
+      else if (!stopped() && held != null) {
+        if (did) engine.post(RunMode.DIRECT_TITLE + "：" + held + "，先停下，过一会儿再来");
+        later(dropped ? DROP_MS : HOLD_MS);
+      }
       VmService.update(engine.store.ctx);
-      if (did) engine.changed();
+      changed();
     }
+  }
+
+  private List<Target> todo(boolean spot) {
+    List<Target> l = new ArrayList<>();
+    for (Target t : targets()) if (needs(t, spot)) l.add(t);
+    return l;
   }
 
   private static void low() {
@@ -282,7 +432,12 @@ final class DirectMap {
 
   private boolean needs(Target t, boolean spot) {
     DirectStore.State s = DirectStore.state(t.dir, t.disks);
-    return s.store == null || s.old ? !failed(t) : spot || t.dir.equals(suspect);
+    return s.store == null || s.old ? !failed(t) : spot || t.dir.equals(suspect) || remake(t);
+  }
+
+  /** 内核说这份和镜像对不上，要重做。同一批镜像只重做一次：再做出来也是一样的，那几个文件就照以前的方式读 */
+  private boolean remake(Target t) {
+    return t.dir.equals(wrong) && !DirectStore.stamps(t.disks).equals(engine.store.prefs().getString(REDONE + t.dir.getName(), null));
   }
 
   private synchronized boolean failed(Target t) {
@@ -291,6 +446,13 @@ final class DirectMap {
 
   private void one(Target t) {
     DirectStore.State s = DirectStore.state(t.dir, t.disks);
+    if (s.store != null && remake(t)) {
+      engine.post(RunMode.DIRECT_TITLE + "：内核说「" + t.title + "」那份和系统镜像对不上，删掉重做");
+      engine.store.prefs().edit().putString(REDONE + t.dir.getName(), DirectStore.stamps(t.disks)).apply();
+      DirectStore.delete(t.dir);
+      if (t.dir.equals(suspect)) suspect = null;
+      s = DirectStore.state(t.dir, t.disks);
+    }
     if (s.store != null && !s.old) {
       if (check(t, s.store)) return;
     } else if (s.store == null && !s.why.isEmpty()) {
@@ -304,8 +466,8 @@ final class DirectMap {
   private boolean check(Target t, DirectStore s) {
     boolean all = t.dir.equals(suspect);
     try {
-      s.spot(all ? Long.MAX_VALUE : SPOT_BYTES, System.nanoTime(), () -> stopped() || !engine.quiet());
-      if (all && !stopped() && engine.quiet()) {
+      s.spot(all ? Long.MAX_VALUE : SPOT_BYTES, System.nanoTime(), () -> stopped() || !engine.quiet() || tired());
+      if (all && !stopped() && engine.quiet() && held == null) {
         suspect = null;
         engine.post(RunMode.DIRECT_TITLE + "：「" + t.title + "」那份从头查了一遍，没有坏");
       }
@@ -313,6 +475,7 @@ final class DirectMap {
     } catch (IOException e) {
       engine.post(RunMode.DIRECT_TITLE + "：「" + t.title + "」那份抽查不对（" + e.getMessage() + "），删掉重做");
       DirectStore.delete(t.dir);
+      changed();
       if (all) suspect = null;
       return false;
     }
@@ -330,6 +493,7 @@ final class DirectMap {
     try {
       DirectStore s = b.build(n -> VmStore.noSpace(t.dir, n) == null, (done, all) -> {
         if (!engine.quiet()) b.cancel();
+        else look(b);
         int p = all <= 0 ? 0 : (int) (done * 100 / all);
         if (p != percent) {
           percent = p;
@@ -339,6 +503,7 @@ final class DirectMap {
       });
       SparseFiles.syncDir(t.dir);
       engine.post(String.format(Locale.ROOT, "%s：「%s」准备好了，%s；%s；用了 %.0f 秒", RunMode.DIRECT_TITLE, t.title, s.note(), b.note(), (System.nanoTime() - t0) / 1e9));
+      changed();
     } catch (Throwable e) {
       cancelled = DirectBuild.cancelled(e);
       why = e instanceof OutOfMemoryError ? "手机给 App 的内存不够" : FriendlyError.of(e);
@@ -349,6 +514,7 @@ final class DirectMap {
       failed.put(t.dir.getPath(), why);
     }
     engine.post(RunMode.DIRECT_TITLE + "：「" + t.title + "」没做成，照以前的方式开机：" + why);
+    changed();
   }
 
   // ---- 开机 ----
@@ -365,6 +531,7 @@ final class DirectMap {
       Arrays.fill(tail, 0);
     }
     bad.without();
+    if (less()) engine.store.prefs().edit().remove(LESS).apply();
     int m = mode();
     boolean typed = RunMode.hasKey(ex, RunMode.DIRECT_ARG);
     if (m == 0 && !typed) {
@@ -424,9 +591,28 @@ final class DirectMap {
     return off(m, bad.killed(innocent));
   }
 
+  /** 这次开机选的是第 2 档，手机不让，内核只当第 1 档用 */
+  private boolean less() {
+    return engine.store.prefs().getBoolean(LESS, false);
+  }
+
+  /** 实际用的是哪一档 */
+  private String name(int m) {
+    return RunMode.DIRECT_NAME[m] + (m == 2 && less() ? "（手机不让，只映射了数据）" : "");
+  }
+
+  /** 同址保护要关掉加速：这次真的带着它才一起关。why = 出了什么问题。返回关了没有 */
+  boolean guarded(String why) {
+    if (!used() || mode() == 0) return false;
+    engine.store.prefs().edit().putInt(RunMode.DIRECT_PREF, 0).apply();
+    bad.off("「" + name(bad.now()) + "」开机后同址模式出了问题（" + why + "），和同址加速一起关掉了，不确定是不是它的错。可以再打开试");
+    changed();
+    return true;
+  }
+
   private String off(int m, String how) {
     if (how == null || mode() == 0) return null;  // 同址保护已经关掉了
-    String t = "「" + RunMode.DIRECT_NAME[m] + "」" + how + "。可以再打开试" + (m == 2 ? "，先选「" + RunMode.DIRECT_NAME[1] + "」" : "");
+    String t = "「" + name(m) + "」" + how + "。可以再打开试" + (m == 2 && !less() ? "，先选「" + RunMode.DIRECT_NAME[1] + "」" : "");
     engine.store.prefs().edit().putInt(RunMode.DIRECT_PREF, 0).apply();
     bad.off(t);
     return RunMode.DIRECT_TITLE + "：" + t;
@@ -434,7 +620,7 @@ final class DirectMap {
 
   /** 最近一次开机带的是什么，给「滑动测试」记下来；没带是空的 */
   String slideNote() {
-    return with == 0 ? "" : "、" + RunMode.DIRECT_TITLE + " " + RunMode.DIRECT_NAME[with] + (refused == null ? "" : "（内核没用上）");
+    return with == 0 ? "" : "、" + RunMode.DIRECT_TITLE + " " + name(with) + (refused == null ? "" : "（内核没用上）");
   }
 
   /** 最近一次开机用得怎么样，设置里的一句；没开过、没带是空的。只看内存 */
@@ -443,7 +629,8 @@ final class DirectMap {
     if (with == 0) return "";
     if (refused != null) return "上次开机内核没用它：" + refused;
     int h = hit();
-    return h < 0 ? "" : "上次开机，准备好的文件用到时有 " + h + "% 直接映射上了";
+    String s = h < 0 ? "" : "上次开机，准备好的文件用到时有 " + h + "% 直接映射上了";
+    return with != 2 || !less() ? s : (s.isEmpty() ? "上次开机" : s) + "，手机不让直接映射程序，只映射了数据";
   }
 
   /** 用到准备好的文件的那些缺页里，直接映射上的占百分之几；内核还没报过数是 -1 */
@@ -481,14 +668,21 @@ final class DirectMap {
       if (said.size() >= SAID) said.remove(SAID / 2);  // 头几行说用没用上，最后几行是命中多少，中间的不要
       said.add(s.length() > 200 ? s.substring(0, 200) : s);
     }
-    // 内核自己不用了（整份、一个镜像、一个文件）：可能是文件坏了
-    if ((s.startsWith("off: ") || s.endsWith("read the old way")) && bootStore != null) suspect = bootStore;
+    if (with == 2 && !less() && LESS_SAID.matcher(s).find()) {
+      engine.store.prefs().edit().putBoolean(LESS, true).apply();
+      changed();
+    }
+    // 内核自己不用了的，看是为什么。别的原因（没有 PROT_EXEC 就执行、地方不够）和文件坏没坏无关，查了白查
+    if (bootStore == null) return;
+    if (WRONG.matcher(s).find()) wrong = bootStore;
+    else if (BROKEN.matcher(s).find()) suspect = bootStore;
   }
 
   /** 诊断摘要里的一段。pid = 正在跑的虚拟机，0 是没在跑 */
   String section(int pid) {
     if (boot == null) return "";
     StringBuilder b = new StringBuilder("==" + RunMode.DIRECT_TITLE + "==\n").append(boot).append('\n');
+    if (with == 2 && less()) b.append("  实际：").append(name(2)).append('\n');
     synchronized (said) {
       for (String s : said) b.append("  内核：").append(s).append('\n');
       if (said.isEmpty() && bootStore != null) b.append("  内核没有说话（这个内核可能还不认识这个参数）\n");
@@ -545,7 +739,7 @@ final class DirectMap {
       String off = bad.off(), kept = n == 0 ? "" : "已经准备好的 " + VmStore.sizeText(bytes) + " 还留着";
       return off == null ? kept : off + (n == 0 ? "" : "。" + kept);
     }
-    String s = working ? "正在准备 " + percent + "%" : all.isEmpty() ? "还没有虚拟手机" : n == all.size() ? "准备好了，占 " + VmStore.sizeText(bytes)
+    String s = working ? "正在准备 " + percent + "%" + (held == null ? "" : "，" + held + "，先停一下") : all.isEmpty() ? "还没有虚拟手机" : n == all.size() ? "准备好了，占 " + VmStore.sizeText(bytes)
         : (n > 0 ? n + " 个系统准备好了，占 " + VmStore.sizeText(bytes) + "；" : "") + (fail.isEmpty() ? (n > 0 ? "剩下的" : "还没做，") + waiting() : "");
     if (!engine.wantsCohostAll()) s += (s.isEmpty() || s.endsWith("；") ? "" : "；") + "现在选的不是同址模式，开机时用不上";
     return s + (fail.isEmpty() ? "" : (s.isEmpty() || s.endsWith("；") ? "" : "；") + String.join("；", fail));
@@ -554,7 +748,7 @@ final class DirectMap {
   /** 还没做完的在等什么 */
   private String waiting() {
     VmEngine e = engine;
-    return e.trialOn(e.current) ? "等自己试完再做" : e.running() || e.busy ? "等虚拟机关机以后做" : e.quiet() ? "闲着时在后台做" : "等手上别的事做完再做";
+    return e.trialOn(e.current) ? "等自己试完再做" : e.running() || e.busy ? "等虚拟机关机以后做" : e.quiet() ? held != null ? held + "，等一会儿再做" : resting ? "虚拟机刚关，过一两分钟再做" : "闲着时在后台做" : "等手上别的事做完再做";
   }
 
   /** 所有系统目录里准备好的、做了一半的，一共多大（没有虚拟手机在用的系统也算） */
@@ -578,6 +772,6 @@ final class DirectMap {
   void deleteAll() {
     stopAndWait();
     for (File d : dirs()) DirectStore.delete(d);
-    engine.changed();
+    changed();
   }
 }

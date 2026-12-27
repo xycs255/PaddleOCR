@@ -196,6 +196,26 @@ class SwitchRedrawTest {
     }
   }
 
+  /** 关着、以前准备好的还留着：点「删掉」，那一行和说明里的话当场就没了 */
+  @Test fun deletingTheMappedFilesShowsAtOnce() {
+    val f = File(store.image.dir, "direct.bin").apply { writeBytes(ByteArray(3 shl 20)) }
+    show(Route.AppSettings, Route.Developer)
+    fun row() = nodes().lastOrNull { it.config.contains(SemanticsActions.OnClick) && name(it) == "删掉「${RunMode.DIRECT_TITLE}」准备好的文件" }
+    fun wait(there: Boolean) {
+      for (i in 0 until 200) {
+        if ((row() != null) == there) return
+        Thread.sleep(10)
+        idle(); lay()
+      }
+      throw AssertionError(if (there) "没有「删掉」那一行" else "删掉了，那一行还在：${words(row()!!)}")
+    }
+    wait(true)
+    click0(row()!!)
+    for (i in 0 until 200) if (f.exists()) Thread.sleep(10)
+    assertTrue(!f.exists())
+    wait(false)
+  }
+
   private fun click0(n: SemanticsNode) {
     n.config[SemanticsActions.OnClick].action!!()
     idle()

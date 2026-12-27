@@ -343,6 +343,74 @@ public class DirectStoreTest {
     assertEquals("", why());
   }
 
+  /** ext4 里这个文件的 inode 从哪开始 */
+  private static int inode(byte[] img, String path) throws Exception {
+    RomFs fs = RomFs.open(Src.of(img), new Cache(1 << 20), RomKit.guard());
+    RomTree t = new RomTree(RomKit.guard());
+    t.mount("/", fs);
+    long ino = t.find(path).ino;
+    assertEquals("只有一个块组", 1, (ino - 1) / Src.le32(img, 1024 + 40) + 1);
+    return Src.le32(img, 4096 + 8) * 4096 + (int) (ino - 1) * Src.le16(img, 1024 + 88);
+  }
+
+  /** 坏的或者故意做的镜像：大小写成接近 2^63。加起来会变成负数，读一遍要几百年 */
+  @Test(timeout = 20_000)
+  public void aHugeSizeIsSkipped() throws Exception {
+    byte[] good = Files.readAllBytes(vendor.toPath());
+    for (String[] which : new String[][] {{"/lib64/libv.so"}, {"/lib64/libv.so", "/bin/hw/thing"}}) {
+      byte[] all = good.clone();
+      for (String p : which) DirectStore.le(all).putInt(inode(all, p) + 4, 0xfffff000).putInt(inode(all, p) + 108, 0x7fffffff);
+      Files.write(vendor.toPath(), all);
+      last = new DirectBuild(disks, dir, DirectBuild.LIMIT, 3, 5_000, null);
+      DirectStore s = last.build(null, null);
+      assertEquals(15 - which.length, s.fileCount());
+      assertTrue(last.note(), last.note().contains("没放进去的 " + (1 + which.length) + " 处") && last.note().contains("太大"));
+      assertTrue(s.bytes() < 4 << 20);
+      s.spot(Long.MAX_VALUE, 3, () -> false);
+    }
+  }
+
+  private String temps() {
+    return ls(dir).replaceAll("direct\\.(bin|txt) ?", "").trim();
+  }
+
+  /** 压缩过的 APEX 要先解到临时文件：解之前先问放不放得下，一共解多少有上限 */
+  @Test
+  public void unpackingAsksForRoomFirst() throws Exception {
+    List<Long> asked = new ArrayList<>();
+    build(DirectBuild.LIMIT, n -> {
+      if (asked.isEmpty()) assertEquals("还没问就解了", "", temps());
+      return asked.add(n);
+    }, null);
+    assertEquals(2, asked.size());
+    long art = 1 << 20;
+    assertTrue("临时的和仓库自己的都算上：" + asked, asked.get(0) > art + 1_800_000 && asked.get(0) < art * 2 + asked.get(1));
+    assertEquals("direct.bin direct.txt", ls(dir));
+
+    DirectStore.delete(dir);
+    try {
+      build(DirectBuild.LIMIT, n -> {
+        assertEquals("", temps());
+        return false;
+      }, null);
+      fail("应该不做");
+    } catch (DirectBuild.NoSpace e) {
+      assertEquals("", ls(dir));
+    }
+    // 同样的镜像再挂一块：第二个 APEX 加上第一个就超了
+    File copy = new File(tmp.getRoot(), "copy.img");
+    Files.copy(system.toPath(), copy.toPath());
+    disks.add(new DirectBuild.Disk("copy", copy));
+    for (long[] w : new long[][] {{art * 3, 2}, {art * 2, 1}, {art, 0}}) {
+      asked.clear();
+      last = new DirectBuild(disks, dir, DirectBuild.LIMIT, 3, 60_000, null);
+      last.tempLimit = w[0];
+      last.build(asked::add, null);
+      assertEquals("上限 " + w[0], w[1] + 1, asked.size());
+      assertEquals(last.note(), w[1] < 2, last.note().contains("压缩的 APEX 太大"));
+    }
+  }
+
   @Test
   public void twoImagesThatLookTheSameAreBothLeftOut() throws Exception {
     File copy = new File(tmp.getRoot(), "product.img");

@@ -117,6 +117,11 @@
   - 绝不能读到错的内容：镜像文件的大小、时间、inode 对不上就整份不用；任何一步不对都不带参数，照老路开机。只有直接只读挂上的盘标「可靠」，APEX 不标。
   - 仓库跟着系统目录走，不属于哪一台：不进快照、备份、克隆；没有虚拟手机在用的系统，`DirectMap.prune` 会删掉它的那份。改了换镜像、删系统的流程，先调 `release` 或 `swapped`。
   - 只在 `VmEngine.quiet()` 时做。加新的后台活、新的测试，要让 `quiet()`（或 `measuring()`）知道，不然它会在旁边抢 CPU 和存储。次序：`stopAndWait` 在 `runVm` 最前面；`inject` 在 `injectAccel` 之后、拼附加内核参数之前；关机收尾里 `poke` 在 `VmService.update` 之前。
+  - 手机合不合适在 `DirectMap.notNow`（发热、省电、没插电又电量低）：开始前看，做着每 3 秒看一眼。热了是停手等，不是作废；虚拟机关了走 `afterVm`（先歇两分钟，前台服务留着），不要直接 `poke`。
+  - 镜像里的数都不能信：文件大小在 `DirectBuild.walk` 先挡掉太大的，解 CAPEX 之前先问空间、有总量上限（`tempLimit`）。
+  - 只有这次真的带着它（`DirectMap.used`）才能怪它、关它；关的时候要用 `BadBoots.off` 写下原因。`accelOff` 只管同址加速。
+  - 内核说的话认三种：只当 1 用了（`LESS_SAID`）、和镜像对不上（`WRONG`，直接重做，同一批镜像一次）、读不出或校验不对（`BROKEN`，从头查）。内核 `direct.c` 改了字，这里一起改。
+  - 文件、状态变了要走 `DirectMap.changed()`：设置里那两行看的是 `seq`，只发 `engine.changed()` 不会重算。
   - 命中数靠认内核 `cohost: profile` 里 `direct ptes …` 那一段（`DirectMap.STAT`）。内核那行改了写法，这里一起改；认不出只是少几个数。
   - 还在试的功能怎么自动关：数次数统一用 `BadBoots`，别再各写一套。用户自己重新选了就从头数。
 - **厂商系统：新加速（试验）**（v162，全都没在手机上跑过）：`MakerBoost.java`，开发者选项「厂商系统」一节，默认关，五档，高的带着低的：`cohost_pin=1 binder.wake_here=1` → `um_mremap_lazy=1` → `um_file_order=4` → `MemFlow`（空闲的内存随时还）→ 压缩内存（`vm.zram`）。连着两次没开起来自动全关，写进日志和摘要的「厂商新加速：」那行。

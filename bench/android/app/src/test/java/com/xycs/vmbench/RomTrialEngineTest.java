@@ -372,6 +372,7 @@ public class RomTrialEngineTest {
       }
     File dir = new File(e.store.gsiRoot, c.gsiId()), facts = new File(dir, "ROM");  // 分区的大小要和导入时记的一样
     Files.write(facts.toPath(), new String(Files.readAllBytes(facts.toPath()), StandardCharsets.UTF_8).replace("system 1 ", "system " + new File(dir, "system.img").length() + " ").getBytes(StandardCharsets.UTF_8));
+    e.direct.restMs = 0;  // 关了机要歇两分钟，这里不等
     e.direct.setMode(1);
     until("做好", () -> !e.direct.active());
     assertTrue(e.direct.status(), e.direct.status().startsWith("准备好了，占 "));
