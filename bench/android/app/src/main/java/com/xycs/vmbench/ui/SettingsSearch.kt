@@ -43,6 +43,7 @@ internal object VmAt {
   const val MEM = "perf/mem"
   const val CPU = "perf/cpu"
   const val GPU = "perf/gpu"
+  const val APPS = "perf/apps"
   const val NAME = "sys/name"
   const val SYSTEM = "sys/system"
   const val SELINUX = "sys/selinux"
@@ -77,6 +78,7 @@ internal fun settingsIndex(c: VmConfig?, maker: Boolean = c != null && store.isM
     vm("内存", "运存 ram gb", VmAt.MEM)
     vm("处理器", "cpu 核心 核数", VmAt.CPU)
     vm("图形", "gpu 直通 显卡 兼容图形 turnip 引擎与性能", VmAt.GPU)
+    vm(OPT_TITLE, "应用编译 启动慢 打开慢 卡 dex2oat dexopt 充电时自动优化 没编成", VmAt.APPS)
     page("Root", "kernelsu 面具 magisk 模块 su 超级用户", Route.Ksu(c.id))
     vm("上网", "网络 wifi 联网 断网", VmAt.NET)
     if (c.after().net) {
