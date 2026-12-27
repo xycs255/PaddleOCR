@@ -28,6 +28,10 @@ final class WifiDrops {
   /** 每次开机前几次都存；再往后隔这么久最多一次，一共最多这么多次 */
   static final int FIRST = 3, MOST = 12;
   static final long EVERY = 600_000, GAP = 30_000;
+  /** 一次最多留开头这么多行、最后这么多行。一加的 Wi-Fi 服务平常五秒就能写九十几行，开头留少了，断开那一刻反而被略去 */
+  static final int HEAD = 140, TAIL = 60;
+  /** 一行最多几个字。虚拟机里先留到 RAW，遮过名字再截到 WIDE：先截的话，名字只剩半截就认不出来、遮不掉了 */
+  private static final int WIDE = 240, RAW = 800;
   private static final int SHOW = 6;
   private static final Pattern LINE = Pattern.compile("(\\d{1,5})(?:, by (.{1,40})/(\\d{1,9}))?\\s*");
 
@@ -115,17 +119,24 @@ final class WifiDrops {
   }
 
   /**
-   * 从 ago 秒以前起，和 Wi-Fi 有关的那些标签，最多 120 行：前 70 行是怎么断的，后 50 行是怎么连回来的。
+   * 从 ago 秒以前起，和 Wi-Fi 有关的那些标签：前 {@link #HEAD} 行是怎么断的，后 {@link #TAIL} 行是怎么连回来的。
    * 按时间取，不按行数：有的应用一秒刷八千行。时间用虚拟机自己的钟
    */
   static String script(long ago) {
-    return "logcat -d -b main,system -v threadtime -T \"$(($(date +%s) - " + ago + ")).000\" 2>&1 | awk '"
-        + "/ [VDIWEF] (wpa_supplicant|wificond|[A-Za-z]*Wifi|WiFi|ClientMode|Supplicant|ConnectivityService|NetworkMonitor|IpClient|IpReachab|Dhcp|Netd|netd|OplusL3|OplusDisconnect|OplusNetwork|Smart_Assistant|logcat)/ || /^logcat: / {"
-        + " s = substr($0, 1, 240); if (n < 70) print s; else t[n % 50] = s; n++ }"
-        + " END { if (n > 120) print \"（中间略去 \" n - 120 \" 行）\"; for (i = (n > 120 ? n - 50 : 70); i < n; i++) print t[i % 50] }'\nexit 0";
+    return "logcat -d -b main,system -v threadtime -T \"$(($(date +%s) - " + ago + ")).000\" 2>&1 | awk -v h=" + HEAD + " -v k=" + TAIL + " '"
+        + "/ [VDIWEF] (wpa_supplicant|wificond|[A-Za-z]*Wifi|WiFi|ClientMode|Supplicant|ConnectivityService|NetworkMonitor|IpClient|IpReachab|Dhcp|Netd|netd|OplusL3|OplusDisconnect|OplusNetwork|Smart_Assistant)/ || /^logcat: / {"
+        + " s = substr($0, 1, " + RAW + "); if (n < h) print s; else t[n % k] = s; n++ }"
+        + " END { if (n > h + k) print \"（中间略去 \" n - h - k \" 行）\"; for (i = (n > h + k ? n - k : h); i < n; i++) print t[i % k] }'\nexit 0";
   }
 
-  /** 接在后面写。text 已经遮过名字、地址 */
+  /** 遮过名字以后，太长的行截短 */
+  static String trim(String text) {
+    StringBuilder b = new StringBuilder();
+    for (String l : text.split("\n")) b.append(LogDigest.cut(l, WIDE)).append('\n');
+    return b.toString().trim();
+  }
+
+  /** 接在后面写。text 已经遮过名字、地址，截过长短 */
   static void save(File f, String head, String text) throws IOException {
     try (OutputStream o = new FileOutputStream(f, true)) {
       o.write((head + "\n" + (text.isEmpty() ? "（这几秒里没有和 Wi-Fi 有关的系统日志）" : text) + "\n").getBytes(StandardCharsets.UTF_8));

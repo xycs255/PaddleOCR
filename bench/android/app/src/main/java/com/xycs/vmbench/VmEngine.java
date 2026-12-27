@@ -5454,7 +5454,7 @@ public final class VmEngine {
       }
       if (wifi != w) return;  // 已经是下一次开机了
       try {
-        WifiDrops.save(new File(c.logs(), WifiDrops.FILE), "—— 约 " + ago + " 秒前断开，从断开前 5 秒看起 ——", maskOf(c).hide(t));
+        WifiDrops.save(new File(c.logs(), WifiDrops.FILE), "—— 约 " + ago + " 秒前断开，从断开前 5 秒看起 ——", WifiDrops.trim(maskOf(c).hide(t)));
       } catch (IOException ignored) {
         // 手机没空间：少一份日志，不影响别的
       }

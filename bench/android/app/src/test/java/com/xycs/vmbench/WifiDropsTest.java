@@ -70,6 +70,7 @@ public class WifiDropsTest {
         + "i=0; while [ $i -lt 300 ]; do echo '12-27 16:55:25.123  5762  7471 I TapHttp.:  RetryAndFollowUp'; i=$((i+1)); done\n"
         + "i=0; while [ $i -lt $N ]; do echo \"12-27 16:55:25.123   829  1501 D WifiClientModeImpl: line$i\"; i=$((i+1)); done\n"
         + "echo '12-27 16:55:26.000  2001  2001 I wpa_supplicant: wlan0: CTRL-EVENT-DISCONNECTED'\n"
+        + "echo '12-27 16:55:26.000   770   770 I logcat  : type=1400 audit(0.0:3986): avc:  denied'\n"
         + "echo '12-27 16:55:26.000  2001  2001 D OplusWifiSelfRecovery: x'\n").getBytes(StandardCharsets.UTF_8));
     assertTrue(cat.setExecutable(true));
     String t = run(bin, 10);
@@ -78,13 +79,25 @@ public class WifiDropsTest {
     String args = new String(Files.readAllBytes(new File(bin, "args").toPath()), StandardCharsets.UTF_8).trim();
     assertTrue(args, args.matches("-d -b main,system -v threadtime -T \\d{10}\\.000"));
     assertTrue(args, Math.abs(System.currentTimeMillis() / 1000 - 17 - Long.parseLong(args.replaceAll(".* (\\d+)\\.000", "$1"))) < 10);
-    for (int n : new int[] {68, 69, 118, 119, 300}) {
+    int h = WifiDrops.HEAD, all = h + WifiDrops.TAIL;
+    for (int n : new int[] {h - 2, h - 1, all - 2, all - 1, 300}) {
       t = run(bin, n);
       String[] l = t.trim().split("\n");
-      assertEquals(t, n + 2 > 120 ? 121 : n + 2, l.length);
-      assertEquals(n + 2 > 120, t.contains("（中间略去 " + (n + 2 - 120) + " 行）"));
-      assertTrue(t, l[69].endsWith(n > 69 ? "line69" : n == 69 ? "DISCONNECTED" : "x") && l[l.length - 1].endsWith("OplusWifiSelfRecovery: x"));
+      assertEquals(t, n + 2 > all ? all + 1 : n + 2, l.length);
+      assertEquals(n + 2 > all, t.contains("（中间略去 " + (n + 2 - all) + " 行）"));
+      assertTrue(t, l[h - 1].endsWith(n >= h ? "line" + (h - 1) : n == h - 1 ? "DISCONNECTED" : "x") && l[l.length - 1].endsWith("OplusWifiSelfRecovery: x"));
     }
+  }
+
+  /** 名字正好压在截断的地方：先遮再截，不留半截 */
+  @Test public void aNameAtTheCutIsNotLeftInHalf() {
+    WifiSet w = WifiSet.fresh();
+    w.ssid = "MyHomeNetwork";
+    StringBuilder b = new StringBuilder("12-27 16:55:26.000  2001  2001 D WifiX: ");
+    while (b.length() < 233) b.append('.');
+    String t = WifiDrops.trim(Identity.Mask.of(Identity.legacy("x"), w.secrets()).hide(b + "\"MyHomeNetwork\" rest " + b + "\nnext"));
+    assertFalse(t, t.contains("MyH"));
+    assertTrue(t, t.contains("…") && t.endsWith("\nnext") && t.split("\n")[0].length() <= 241);
   }
 
   private static String run(File bin, int n) throws Exception {
