@@ -124,7 +124,7 @@ public class NetStepsTest {
   @Test public void theDiagnosisDoesNotPrintTheWholeLog() {
     String own = VmEngine.netDiagnoseCommand(false), rom = VmEngine.netDiagnoseCommand(true);
     assertTrue(own, own.contains("; logcat -d -e \"PROBE|isCaptivePortal\" | grep -F NetworkMonitor/ | cut -c1-200 | tail -6; echo ==网络诊断结束=="));
-    assertTrue(rom, rom.contains("grep -E \"NetworkMonitor/.*(PROBE|isCaptivePortal)\" /mnt/vendor/vmlog/romlog/boot.txt; else logcat -d -e "));
+    assertTrue(rom, rom.contains("cat /mnt/vendor/vmlog/romlog/boot.txt.1 /mnt/vendor/vmlog/romlog/boot.txt 2>/dev/null | grep -F NetworkMonitor/ | grep -E \"PROBE|isCaptivePortal\"; else logcat -d -e "));
     assertFalse((own + rom).contains("logcat -d |"));
   }
 
@@ -132,8 +132,10 @@ public class NetStepsTest {
   @Test public void theDiagnosisReadsTheKeptLog() throws Exception {
     java.io.File b = java.nio.file.Files.createTempDirectory("netdiag").toFile();
     try {
-      for (int stop = 0; stop < 2; stop++) {
-        put(b, "boot.txt", "12-27 12:53:12.1 1 2 D NetworkMonitor/100: PROBE_DNS kept\n12-27 1 D Other: PROBE no\n");
+      // 中间那回：那份刚写满换过，要的几行在上一份里
+      for (int stop : new int[] {0, 2, 1}) {
+        put(b, stop == 2 ? "boot.txt.1" : "boot.txt", "12-27 12:53:12.1 1 2 D NetworkMonitor/100: PROBE_DNS kept\n12-27 1 D Other: PROBE no\n");
+        if (stop == 2) put(b, "boot.txt", "12-27 1 D Other: PROBE no\n");
         if (stop == 1) put(b, "stop", "");
         put(b, "logcat", "#!/bin/sh\n[ \"$*\" = '-d -e PROBE|isCaptivePortal' ] || exit 9\necho 'D NetworkMonitor/100: PROBE_DNS live'\n");
         for (String x : new String[] {"ip", "dumpsys"}) put(b, x, "#!/bin/sh\n");
@@ -144,7 +146,7 @@ public class NetStepsTest {
         p.environment().put("PATH", b + ":" + (GuestKit.TOOLS != null ? GuestKit.TOOLS + ":" : "") + System.getenv("PATH"));
         Process r = p.start();
         String out = new String(r.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
-        assertEquals("==网络诊断==\n" + (stop == 0 ? "12-27 12:53:12.1 1 2 D NetworkMonitor/100: PROBE_DNS kept" : "D NetworkMonitor/100: PROBE_DNS live") + "\n==网络诊断结束==\n", out);
+        assertEquals("==网络诊断==\n" + (stop != 1 ? "12-27 12:53:12.1 1 2 D NetworkMonitor/100: PROBE_DNS kept" : "D NetworkMonitor/100: PROBE_DNS live") + "\n==网络诊断结束==\n", out);
       }
     } finally {
       VmStore.deleteTree(b);

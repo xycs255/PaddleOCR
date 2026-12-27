@@ -57,7 +57,7 @@ public final class RomNeeds {
       new Need("IMemtrack", Tier.IGNORE, "没有显存统计", "查不到就走"),
       new Need("IKeystoreExt", Tier.IGNORE, "没有高通 Wi-Fi 的钥匙扩展，查不到就走", "六份日志每份 2 到 10 行，都是「不在清单里」，没有一次等待"),
       new Need("IOplusTouch", Tier.IGNORE, "没有厂商触摸服务，查不到就走，触摸不靠它", "v157–v161 每份 22 到 42 行，ColorTouchNodeManagerService 接住空指针继续，没有一次等待"),
-      new Need("IWifi", Tier.IGNORE, "没有 Wi-Fi 硬件，网络走有线", "4 秒内试三次就停，不占主线程"),
+      new Need("IWifi", Tier.IGNORE, "没有 Wi-Fi 芯片，查不到就走。上网走模拟的 Wi-Fi 或者以太网", "4 秒内试三次就停，不占主线程"),
       // 下面 11 个是 v165、v166 两份日志里数的，内核日志和系统日志里的都算。oplusnetworkstack 不要加进这张表：它不是查不到就走，是一直在找，见 RomWhy.FIXED
       new Need("IGameOptHalService", Tier.IGNORE, "没有厂商游戏优化服务，查不到就走", "v165、v166 分别 4、7 行，没有看到等待（两份日志中间都有一段没收到）"),
       new Need("IOplusMisc", Tier.IGNORE, "没有厂商杂项服务，查不到就走", "v165、v166 各 4 行，没有看到等待（两份日志中间都有一段没收到）"),

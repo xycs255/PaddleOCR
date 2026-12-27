@@ -92,6 +92,9 @@ final class SelfCheck {
     /** 模拟的 Wi-Fi 连着没有：{状态, 说明} */
     Object[] wifi() throws IOException;
 
+    /** 上不了网时问：是不是虚拟机里的 Wi-Fi 关着、还在连。是就返回 {状态, 说明}，不是（或者用的是以太网）返回 null */
+    Object[] noNet() throws IOException;
+
     /** 现在不能试横屏的原因；null = 可以 */
     String cannotRotate();
 
@@ -713,6 +716,8 @@ final class SelfCheck {
           + (http.matches("HTTP/1\\.\\d 204.*") ? "" : "；检测地址答的不是 204（" + http + "），这个网络可能要先登录") + more);
     }
     if (!val(o, "tls").isEmpty()) return item(WARN, "网页用的 443 端口连得上，检测用的 80 端口不行（" + err + "）；" + android + more);
+    Object[] off = h.noNet();  // 你自己关的 Wi-Fi 不是故障，也别叫人去查手机的网络
+    if (off != null) return item((Integer) off[0], "现在没有网：" + off[1]);
     return item(FAIL, (val(o, "ip").isEmpty() ? "域名解析不了；" + h.netDetail(hosts) : "域名能解析，但连不上外网（" + err + "）") + "；" + android + more);
   }
 

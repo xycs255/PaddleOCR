@@ -480,6 +480,26 @@ public class RomTrialEngineTest {
     assertEquals(0, e.store.wifi(c).fails);
   }
 
+  /** 到了桌面、Wi-Fi 还没连上时内核出错停了：一次只怪一个，先是 Wi-Fi，新加速不记；换成以太网还这样才轮到新加速 */
+  @Test public void aCrashWhileWifiIsConnectingCountsOnce() throws Exception {
+    File net = new File(lib, "libvmnet.so");
+    Files.write(net.toPath(), ("#!/bin/sh\n: >\"$1\"\nexec cat >/dev/null\n").getBytes(StandardCharsets.UTF_8));
+    assertTrue(net.setExecutable(true));
+    c.net = true;
+    c.save();
+    e.store.editWifi(c, w -> w.mode = WifiSet.ON);
+    e.setRunMode(1);
+    e.boost.set(2);
+    for (int i = 1; i <= 3; i++) {
+      kernel(UP + DESK + "sleep 1; exit 3");
+      e.start(c);
+      off();
+      assertEquals(i + "", i < 3, boots()[0].contains(",wifi=1"));
+      assertEquals(i + "", Math.min(i, 2), e.store.wifi(c).fails);
+      assertEquals(i + "：新加速", i < 3 ? 0 : 1, e.store.prefs().getInt("makerBoostBad", 0));
+    }
+  }
+
   /** 系统一直自己要重启：到上限为止 */
   @Test public void aRomThatKeepsRebooting() throws Exception {
     kernel(UP + "echo \"init: Received sys.powerctl='reboot' from pid: 1 (/system/bin/reboot)\"; echo \"init: Got shutdown_command 'reboot,' Calling HandlePowerctlMessage()\"; exit 99");
