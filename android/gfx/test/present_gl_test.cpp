@@ -4,6 +4,8 @@
 //   present_gl_test off     开关没开：不许有图层
 //   present_gl_test on      每一帧都要从图层送
 //   present_gl_test full    窗口接上时图形上下文用完了（假的是 fake_egl.cpp）：有了空位要自己接上
+//   present_gl_test async   客户机的 GPU 画的整屏（rcFBPost）直接送：不等显卡画完就回话（gl/post_async.h）。VMGFX_POST_ASYNC=0 时每帧都等，
+//                           两边送上去的画面和次序要一样；STUCK=1 = 栅栏一直不响
 //   present_gl_test fail    FAKE_SC_FAIL / FAKE_AHB_FAIL 设了某种失败：要退回窗口，画面不能断、不能旧
 #include <dirent.h>
 #include <dlfcn.h>
@@ -14,17 +16,23 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <zlib.h>
 
+#include <algorithm>
 #include <atomic>
+#include <map>
+#include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "../vmbuf_server.h"
 #include "../vmgfx.h"
 #include "fake_egl.h"
 #include "OpenGLESDispatch/EGLDispatch.h"
@@ -36,7 +44,7 @@
 #include "renderControl_opcodes.h"
 
 using namespace gfxstream::host;
-namespace gfxstream { namespace host { bool vmgfxSetRecordWindow(void* window, int width, int height); extern void (*g_vmgfx_posted)(); } }
+namespace gfxstream { namespace host { bool vmgfxSetRecordWindow(void* window, int width, int height); extern void (*g_vmgfx_posted)(bool); extern void (*g_vmgfx_drawn)(int64_t); } }
 
 static int gFail = 0, gPass = 0;
 #define CHECK(c)                                                                \
@@ -219,9 +227,9 @@ static void leftOver() {
 }
 
 // 「和真机对比」的触摸计时：要到这一帧交给手机才停。装作交缓冲要多花 40 毫秒，这 40 毫秒必须算进去
-static void (*gPosted)();
+static void (*gPosted)(bool);
 static std::atomic<int> gHanded{0};
-static void slowPosted() { usleep(40000), gHanded++, gPosted(); }
+static void slowPosted(bool late) { usleep(40000), gHanded++, gPosted(late); }
 static void tapProbe() {
     const char ev[8] = {};  // 空的一帧
     long long got = 0;
@@ -294,7 +302,7 @@ static void slide(bool direct, bool on) {
     CHECK(vmgfx_slides(b, sizeof b) == 0);
     CHECK(field(l, "n") == 1 && field(l, "same") == 1 && field(l, "come") >= 16);
     CHECK(field(l, "real") == (direct || egl));
-    CHECK(l.find("hz=60/120/120/60") != std::string::npos);
+    CHECK(l.find("hz=60/120/120/60") != std::string::npos && l.find(" part=") != std::string::npos);
     CHECK(l.find(direct || egl ? "see=11" : "see=10") != std::string::npos);
     const int got = field(l, "got"), drop = field(l, "drop"), unk = field(l, "unk");
     CHECK(got + drop + unk <= 39 && got + drop + unk >= (direct || egl ? 35 : 39));
@@ -339,22 +347,306 @@ static int full() {
     return 0;
 }
 
-int main(int argc, char** argv) {
-    const std::string mode = argc > 1 ? argv[1] : "off";
-    const bool on = mode == "on", fail = mode == "fail";
-    setenv("VMGFX_FEATURES", "GlAsyncSwap:enabled,AsyncComposeSupport:enabled", 1);
-    if (on || fail) setenv("VMGFX_DIRECT", "1", 1);
-    if (!dlopen("libandroid.so", RTLD_NOW | RTLD_GLOBAL)) CHECK(!on);
-    scScreen = sym<int(void*, int, int, uint32_t*)>("fake_sc_screen");
-    scShown = sym<int()>("fake_sc_shown");
-    auto early = sym<int()>("fake_sc_early"), live = sym<int()>("fake_sc_live");
-    XInitThreads();
-    x = XOpenDisplay(nullptr);
-    if (!x) return fprintf(stderr, "没有 X\n"), 1;
-    char dir[] = "/tmp/vmpresentXXXXXX";
-    if (!mkdtemp(dir)) return 1;
-    const std::string sock = std::string(dir) + "/pipe";
-    std::thread([&] { vmgfx_run(sock.c_str(), W, H); }).detach();
+// ---- 不等显卡画完就回话 ----
+// 客户机的 GPU 直接画的一块缓冲：从 vmbuf 拿 fd，写内存
+struct Shared {
+    uint32_t handle = 0;
+    int fd = -1;
+    VmbufRep r{};
+    uint8_t* map = nullptr;
+};
+static Shared gShared[4];
+static int (*gpuWrote)(int);
+static void (*gpuSlow)(int);
+static int (*gpuPending)();
+static void (*failDup)(int);
+static int (*rangAt)(int64_t);
+static bool gAsync;  // 这一次应该不等
+static std::string gVmbuf;
+
+static Shared share(uint32_t handle) {
+    Shared s;
+    s.handle = handle;
+    const int k = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    sockaddr_un sun{};
+    sun.sun_family = AF_UNIX;
+    strcpy(sun.sun_path, gVmbuf.c_str());
+    if (connect(k, (sockaddr*)&sun, sizeof(sun))) return perror("vmbuf"), s;
+    VmbufReq q{kVmbufMagic, kVmbufGet, 1, handle, 0, 0, 0, 0};
+    send(k, &q, sizeof(q), 0);
+    alignas(cmsghdr) char ctl[256];
+    iovec iov = {&s.r, sizeof(s.r)};
+    msghdr mh{};
+    mh.msg_iov = &iov, mh.msg_iovlen = 1, mh.msg_control = ctl, mh.msg_controllen = sizeof(ctl);
+    if (recvmsg(k, &mh, 0) == sizeof(s.r) && !s.r.err)
+        if (cmsghdr* cm = CMSG_FIRSTHDR(&mh)) memcpy(&s.fd, CMSG_DATA(cm), sizeof(int));
+    close(k);
+    if (s.fd >= 0) s.map = (uint8_t*)mmap(nullptr, s.r.size, PROT_READ | PROT_WRITE, MAP_SHARED, s.fd, 0);
+    if (s.map == MAP_FAILED) s.map = nullptr;
+    CHECK(s.map && s.r.width == W && s.r.height == H);
+    return s;
+}
+// 客户机画第 seed 幅；返回手机的合成器该看到的（和 fake_sc_order 一样的算法）
+static uint32_t draw(Shared& s, uint32_t seed) {
+    CHECK(gpuWrote(s.fd) == 0);
+    uint32_t h = 2166136261u;
+    for (int j = 0; j < H; j++)
+        for (int i = 0; i < W; i++) {
+            const uint8_t p[4] = {(uint8_t)(i * 3 + seed * 70 + 20), (uint8_t)(j * 5 + seed * 30), (uint8_t)(i + j + (seed >> 3)), 255};
+            memcpy(s.map + (size_t)j * s.r.stride + i * 4, p, 4);
+            h = (h ^ (uint32_t)(p[0] << 16 | p[1] << 8 | p[2])) * 16777619u;
+        }
+    return h;
+}
+static void post(const Shared& s) {  // 客户机的 hwc3：送显，再问一句话等它做完
+    call(OP_rcFBPost, {s.handle}, 0);
+    call(OP_rcGetFBParam, {1}, 4);
+}
+static long long stat(const char* k) {
+    char b[4096];
+    vmgfx_vmbuf_stats(b, sizeof b);
+    const char* at = strstr(b, (std::string(" ") + k + "=").c_str());
+    return at ? atoll(at + strlen(k) + 2) : -1;
+}
+static std::mutex gDrawnLock;
+static std::vector<int64_t> gDrawn;  // 说过画完的时刻
+static int gLate = 0;                // 交出去时没画完的
+static void (*gRealDrawn)(int64_t);
+static void noteLate(bool late) {
+    if (late) gLate++;
+    gPosted(late);
+}
+static void noteDrawn(int64_t at) {
+    {
+        std::lock_guard<std::mutex> l(gDrawnLock);
+        gDrawn.push_back(at);
+    }
+    gRealDrawn(at);
+}
+static int64_t nowMs() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000ll + t.tv_nsec / 1000000;
+}
+static std::vector<uint32_t> gWant;  // 送上去的每一幅，按次序
+static uint32_t gSeed = 1;
+static int gAt = 0;
+static void turn() {  // 轮着用三块，送完马上把上一帧那块重新画掉一部分（客户机的 SurfaceFlinger 最早能这么做）
+    Shared& s = gShared[gAt++ % 3];
+    gWant.push_back(draw(s, gSeed++));
+    post(s);
+    CHECK(gpuPending() <= 1);  // 最多这一帧还没画完：上一帧的一定读完了
+}
+static std::vector<uint32_t> order() {  // 手机的合成器一幅一幅看到的
+    std::vector<uint32_t> got(20000);
+    got.resize(sym<int(uint32_t*, int)>("fake_sc_order")(got.data(), (int)got.size()));
+    return got;
+}
+// 窗口接上、截图时重画一次，是渲染器的界面线程过一会儿才做的：等它做完，不然和下一帧谁先谁后说不准
+static void repainted() {
+    gWant.push_back(gWant.back());
+    for (int i = 0; i < 1000 && order().size() < gWant.size(); i++) usleep(2000);
+}
+static void reattach() { vmgfx_set_window(id(win), W, H), repainted(); }
+static void warm() {  // 走到平常的样子：编号没有连着来过，尺寸也没换
+    for (int i = 0; i < 10; i++) turn();
+}
+
+static void asyncSteady() {
+    auto* told = sym<int(int)>("fake_sc_told");
+    auto* unready = sym<int()>("fake_sc_unready");
+    gpuSlow(60);
+    warm();
+    const int t0 = told(0), t1 = told(1), t2 = told(2), u0 = unready();
+    const long long a0 = stat("post_async"), f0 = stat("post_finish");
+    size_t d0;
+    {
+        std::lock_guard<std::mutex> l(gDrawnLock);
+        d0 = gDrawn.size();
+    }
+    const int late0 = gLate;
+    int early = 0;
+    for (int i = 0; i < 12; i++) {
+        turn();
+        early += gpuPending() == 1;  // 回话的时候这一帧还没画完
+        usleep(i % 3 * 30000);
+    }
+    CHECK(gAsync ? early >= 9 : early == 0);
+    CHECK(gAsync ? unready() - u0 >= 9 : unready() == u0);  // 交给手机的时候栅栏还没响
+    CHECK(stat("post_async") - a0 == (gAsync ? 12 : 0) && stat("post_finish") - f0 == (gAsync ? 0 : 12));
+    CHECK(stat("post_timeout") == 0);
+    // 第二帧起不再说位置、层级；关着时照旧每帧都说
+    CHECK(told(0) - t0 == (gAsync ? 0 : 12) && told(1) - t1 == (gAsync ? 0 : 24) && told(2) - t2 == (gAsync ? 0 : 12));
+    CHECK(gLate - late0 == (gAsync ? 12 : 0));
+    std::lock_guard<std::mutex> l(gDrawnLock);
+    CHECK(gDrawn.size() - d0 == (gAsync ? 12u : 0u));  // 每一帧画完的时刻说一次，就是栅栏响的时刻
+    for (size_t i = d0; i < gDrawn.size(); i++) CHECK(rangAt(gDrawn[i]));
+}
+// 靠不住的时候当场等完
+static void asyncAtOnce() {
+    gpuSlow(40);
+    warm();
+    auto sync = [&](const char* what, auto&& f) {
+        const long long a = stat("post_async");
+        f();
+        if (stat("post_async") != a || gpuPending()) gFail++, fprintf(stderr, "失败 %s：没有当场等完\n", what);
+        else gPass++;
+    };
+    auto normal = [&] {
+        const long long a = stat("post_async");
+        turn();
+        CHECK(stat("post_async") - a == gAsync);
+    };
+    normal();
+    sync("同一个编号", [] {
+        Shared& s = gShared[(gAt - 1) % 3];
+        gWant.push_back(draw(s, gSeed++)), post(s);
+    });
+    for (int i = 0; i < 8; i++) sync("同一个编号以后", turn);
+    normal(), normal();
+    sync("窗口断开", [] { vmgfx_set_window(nullptr, 0, 0); });
+    sync("窗口接上", reattach);
+    normal(), normal();  // 重画的那次是第一帧，当场等的
+    const Window rec = make(W, H, 330);
+    sync("开始录屏", [&] { CHECK(vmgfxSetRecordWindow(id(rec), W, H)); });
+    sync("录着", turn);
+    CHECK(grab(rec, W, H) == seen());
+    vmgfxSetRecordWindow(nullptr, 0, 0);
+    normal(), normal();
+    sync("截图", [] { CHECK(vmgfx_paint_window()); repainted(); });
+    CHECK(grab(win, W, H) == seen());
+    picture("截图以后");
+    warm();
+    sync("导不出栅栏", [] { failDup(1), turn(), failDup(0); });
+    normal();
+    picture("都试过以后");
+}
+static void asyncMany() {  // 一千帧：栅栏都关了
+    gpuSlow(1);
+    warm();
+    usleep(100000);
+    const int fds = openFds();
+    for (int i = 0; i < 1000; i++) turn();
+    usleep(100000);
+    CHECK(openFds() <= fds + 4);
+    picture("一千帧以后");
+}
+static void asyncRandom(uint32_t seed) {  // 什么都乱来：送上去的画面和次序不许变
+    std::mt19937 rng(seed);
+    int last = -1;
+    for (int i = 0; i < 250; i++) {
+        const uint32_t k = rng() % 100;
+        gpuSlow(1 + rng() % 25);
+        if (k < 70) turn(), last = (gAt - 1) % 3;
+        else if (k < 80) {  // 随便哪一块，也可能还是上一块
+            const int n = rng() % 4;
+            gWant.push_back(draw(gShared[n], gSeed++)), post(gShared[n]);
+            CHECK(gpuPending() <= 1 && (n != last || gpuPending() == 0));
+            last = n;
+        } else if (k < 88) {
+            vmgfx_set_window(nullptr, 0, 0);
+            CHECK(gpuPending() == 0);
+            reattach();
+        } else if (k < 94) {
+            CHECK(vmgfx_paint_window());
+            repainted();
+            CHECK(gpuPending() == 0);
+        } else {
+            usleep(rng() % 30000);
+        }
+    }
+    gpuSlow(5);
+    warm();
+}
+// 送着的时候窗口一直断开、接上，还截图：不死锁，最多一帧没画完。次序说不准，不对
+static void asyncChaos() {
+    std::atomic<bool> stop{false};
+    std::thread flip([&] {
+        while (!stop) {
+            vmgfx_set_window(nullptr, 0, 0), usleep(3000), vmgfx_set_window(id(win), W, H), usleep(20000);
+            vmgfx_paint_window(), usleep(10000);
+        }
+    });
+    gpuSlow(8);
+    for (int i = 0; i < 300; i++) turn();
+    stop = true, flip.join();
+    usleep(300000);
+    warm();
+    gWant = order();
+    picture("乱来以后");
+}
+static void asyncOrder() {
+    const auto got = order();
+    if (got != gWant) {
+        size_t i = 0;
+        while (i < got.size() && i < gWant.size() && got[i] == gWant[i]) i++;
+        fprintf(stderr, "失败 次序：送了 %zu 幅，看到 %zu 幅，第 %zu 幅起不一样\n", gWant.size(), got.size(), i), gFail++;
+        for (size_t k = i < 4 ? 0 : i - 4; k < i + 8; k++)
+            fprintf(stderr, "  %zu：送 %08x，看到 %08x\n", k, k < gWant.size() ? gWant[k] : 0, k < got.size() ? got[k] : 0);
+    } else gPass++;
+    printf("画面 次序 %zu %08x\n", got.size(), crcOf(got));
+}
+static void asyncSlide() {  // 滑动的账：显卡画 20 毫秒，等显卡的那一份要么全在，要么没有
+    gpuSlow(20);
+    warm();
+    vmgfx_slide_on(1, 60000, 60);
+    touch(0, 20000);
+    for (int f = 0; f < 30; f++) {
+        if (f < 20) touch(1, 19000 - f * 500);
+        if (f == 20) touch(2, 0);
+        turn();
+        usleep(45000);
+    }
+    usleep(1300000);
+    char b[4096];
+    vmgfx_slides(b, sizeof b);
+    printf("滑动 %s", b);
+    const char* part = strstr(b, " part=");
+    double v[6] = {-1, -1, -1, -1, -1, -1};
+    CHECK(part && sscanf(part, " part=%lf/%lf,%lf/%lf,%lf/%lf", v, v + 1, v + 2, v + 3, v + 4, v + 5) == 6);
+    CHECK(gAsync ? v[4] < 5 : v[4] >= 15);
+    CHECK(v[0] < 5);
+}
+static void asyncStuck() {  // 栅栏一直不响
+    gpuSlow(5);
+    warm();
+    auto stuck = [](int want) {  // 下一帧开头等 100 毫秒，glFinish，接着走
+        const long long n = stat("post_timeout");
+        gpuSlow(-1), turn();
+        const int64_t t = nowMs();
+        turn();
+        const int64_t took = nowMs() - t;
+        CHECK(stat("post_timeout") - n == want && took >= (want ? 95 : 0) && took < 3000);
+    };
+    auto good = [] {
+        gpuSlow(0), sym<void()>("glFinish")();  // 放掉不响的
+        gpuSlow(5);
+    };
+    stuck(1), good(), turn(), turn();  // 一次、又好了：不算连着
+    CHECK(stat("post_timeout") == 1);
+    stuck(1), good(), turn(), turn();
+    stuck(1), good(), turn(), turn();
+    const long long a = stat("post_async"), n = stat("post_timeout");
+    turn();
+    CHECK(stat("post_async") == a + 1 && n == 3);
+    gpuSlow(-1);
+    for (int i = 0; i < 4; i++) turn();
+    CHECK(stat("post_timeout") == n + 3);
+    const long long off = stat("post_async");
+    const int64_t t = nowMs();
+    gpuSlow(5);
+    for (int i = 0; i < 20; i++) {
+        turn();
+        CHECK(gpuPending() == 0);
+    }
+    CHECK(stat("post_async") == off && stat("post_timeout") == n + 3 && nowMs() - t < 3000);
+    vmgfx_set_window(nullptr, 0, 0), reattach();  // 重新接上也不再试
+    warm();
+    CHECK(stat("post_async") == off);
+    picture("不用了以后");
+}
+static void connectTo(const std::string& sock) {
+    fd = -1;
     for (int i = 0; i < 1000 && fd < 0; i++) {
         fd = socket(AF_UNIX, SOCK_STREAM, 0);
         sockaddr_un sun{};
@@ -365,6 +657,80 @@ int main(int argc, char** argv) {
     timeval tv = {30, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     msg(1, 1, ""), msg(1, 2, std::string("pipe:opengles") + std::string(1, '\0')), msg(1, 2, std::string(4, '\0'));
+}
+static void shareAll() {
+    for (Shared& s : gShared) {
+        if (s.map) munmap(s.map, s.r.size), close(s.fd);
+        s = share(num(call(OP_rcCreateColorBufferDMA, {W, H, 0x1908, 0}, 4)));
+    }
+}
+static void async(const std::string& sock) {
+    gpuWrote = sym<int(int)>("fake_guest_wrote"), gpuSlow = sym<void(int)>("fake_gpu"), gpuPending = sym<int()>("fake_pending");
+    failDup = sym<void(int)>("fake_fail_dup"), rangAt = sym<int(int64_t)>("fake_rang_at");
+    const char* v = getenv("VMGFX_POST_ASYNC");
+    const char* f = getenv("FAKE_AHB_FAIL");
+    gAsync = !(v && !strcmp(v, "0")) && !f;
+    gpuSlow(5);
+    shareAll();
+    gPosted = g_vmgfx_posted, g_vmgfx_posted = noteLate;
+    gRealDrawn = g_vmgfx_drawn, g_vmgfx_drawn = noteDrawn;
+    const uint32_t first = draw(gShared[3], 0);  // 窗口接上以前就送过一幅：接上时正好画它一次
+    post(gShared[3]);
+    show(W, H);
+    gWant = {first};
+    for (int i = 0; i < 1000 && order().empty(); i++) usleep(2000);
+    if (getenv("STUCK")) {
+        asyncStuck();
+        close(fd), connectTo(sock);  // 换一台虚拟机：重新来过
+        gpuSlow(60), shareAll();
+        const long long a = stat("post_async");
+        warm();
+        CHECK(stat("post_async") > a);
+    } else if (f) {
+        for (int i = 0; i < 30; i++) {
+            turn();
+            CHECK(gpuPending() == 0);
+        }
+        CHECK(stat("post_async") == 0);
+        picture("导不出来");
+    } else {
+        asyncSteady(), asyncAtOnce(), asyncRandom(7), asyncRandom(170), asyncMany(), asyncSlide(), asyncOrder(), asyncChaos();
+        CHECK(stat("post_timeout") == 0);
+    }
+    if (f || getenv("STUCK")) asyncOrder();
+    CHECK(sym<int()>("fake_sc_bad_fence")() == 0);  // 交出去的 fd 只有手机关
+    vmgfx_set_window(nullptr, 0, 0);
+    CHECK(sym<int()>("fake_sc_early")() == 0);
+}
+
+int main(int argc, char** argv) {
+    const std::string mode = argc > 1 ? argv[1] : "off";
+    const bool on = mode == "on", fail = mode == "fail";
+    const bool late = mode == "async";
+    setenv("VMGFX_FEATURES", late ? "GlAsyncSwap:enabled,AsyncComposeSupport:enabled,AhbColorBuffer:enabled" : "GlAsyncSwap:enabled,AsyncComposeSupport:enabled", 1);
+    if (late && !getenv("STUCK")) setenv("VMGFX_POST_WAIT_MS", "5000", 0);  // 机器忙的时候假的显卡会晚，不能算它不响
+    if (on || fail || late) setenv("VMGFX_DIRECT", "1", 1);
+    if (!dlopen("libandroid.so", RTLD_NOW | RTLD_GLOBAL)) CHECK(!on);
+    scScreen = sym<int(void*, int, int, uint32_t*)>("fake_sc_screen");
+    scShown = sym<int()>("fake_sc_shown");
+    auto early = sym<int()>("fake_sc_early"), live = sym<int()>("fake_sc_live");
+    XInitThreads();
+    x = XOpenDisplay(nullptr);
+    if (!x) return fprintf(stderr, "没有 X\n"), 1;
+    char dir[] = "/tmp/vmpresentXXXXXX";
+    if (!mkdtemp(dir)) return 1;
+    const std::string sock = std::string(dir) + "/pipe";
+    gVmbuf = std::string(dir) + "/vmbuf";
+    if (late) CHECK(vmgfx_vmbuf_listen(gVmbuf.c_str()) == 0);
+    std::thread([&] { vmgfx_run(sock.c_str(), W, H); }).detach();
+    connectTo(sock);
+    if (late) {
+        async(sock);
+        unlink(sock.c_str()), unlink(gVmbuf.c_str()), rmdir(dir);
+        fprintf(stderr, "present_gl_test %s：%d 项通过，%d 项失败\n", mode.c_str(), gPass, gFail);
+        fflush(stdout), fflush(stderr);
+        _exit(gFail ? 1 : 0);
+    }
 
     for (int i = 0; i < 5; i++) cb.push_back(num(call(OP_rcCreateColorBufferDMA, {W, H, 0x1908, 0}, 4)));
     for (int i = 0; i < 5; i++) paint(cb[i], i, i == 1 ? 120 : 255);

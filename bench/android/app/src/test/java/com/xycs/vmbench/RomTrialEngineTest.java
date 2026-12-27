@@ -224,6 +224,23 @@ public class RomTrialEngineTest {
     assertTrue(d, d.contains("==震动==\n收到 0 次，转给手机 0 次；已经关机\n虚拟机里：换上了我们的振动服务；厂商自己的触感：登记了，波形表 327 个\n"));
   }
 
+  /** 渲染器的开关在厂商系统的路上也真的设上了：自己试的、平常开的，关了也关得掉。原版的在 RefreshEngineTest */
+  @Test public void theRendererIsToldNotToWaitForTheGpu() throws Exception {
+    kernel(UP + "fine; " + DESK + SIT);
+    trial();
+    until("到桌面", () -> boots().length == 1 && e.booted());
+    assertTrue(VmGfx.testEnv, VmGfx.testEnv.contains("VMGFX_POST_ASYNC=1"));
+    e.shutdown();
+    off();
+    e.store.prefs().edit().putBoolean(VmGfx.POST_ASYNC_PREF, false).commit();
+    open();
+    VmGfx.testEnv = null;
+    kernel(UP + "exit 3");
+    e.start(c);
+    off();
+    assertTrue(VmGfx.testEnv, VmGfx.testEnv.contains("VMGFX_POST_ASYNC=0"));
+  }
+
   /** 「不带写死的停用名单」只管自己试的那几次：平常开机照样停掉，不然电池调度会一直崩、一直被拉起来 */
   @Test public void theBuiltInStopsStayOnInDailyUse() throws Exception {
     e.store.prefs().edit().putBoolean(VmEngine.NO_STOPS_PREF, true).commit();

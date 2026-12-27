@@ -63,6 +63,9 @@ static std::deque<ASurfaceTransaction> gQueue;
 static bool gBusy = false;
 static std::set<ASurfaceControl*> gLayers;
 static std::atomic<int> gShown{0}, gEarly{0}, gMade{0}, gLive{0};
+static std::atomic<int> gUnready{0}, gBadFence{0};       // 交来的时候栅栏还没响的、不是能用的 fd 的（被别人关了）
+static std::atomic<int> gGeometry{0}, gLook{0}, gVisible{0};  // 说过几次：位置、层级和不透明、看不看得见
+static std::vector<uint32_t> gOrder;                     // 每一块生效的画面，按次序
 
 static bool failing(const char* what) {
     const char* e = getenv("FAKE_SC_FAIL");
@@ -165,26 +168,34 @@ EXPORT void ASurfaceTransaction_reparent(ASurfaceTransaction* t, ASurfaceControl
     });
 }
 EXPORT void ASurfaceTransaction_setVisibility(ASurfaceTransaction* t, ASurfaceControl* c, int8_t v) {
+    gVisible++;
     add(t, c, [=](auto&) { c->visible = v; });
 }
 EXPORT void ASurfaceTransaction_setZOrder(ASurfaceTransaction* t, ASurfaceControl* c, int32_t z) {
+    gLook++;
     add(t, c, [=](auto&) { c->z = z; });
 }
-EXPORT void ASurfaceTransaction_setBufferTransparency(ASurfaceTransaction* t, ASurfaceControl* c, int8_t) { add(t, c, [](auto&) {}); }
+EXPORT void ASurfaceTransaction_setBufferTransparency(ASurfaceTransaction* t, ASurfaceControl* c, int8_t) { gLook++, add(t, c, [](auto&) {}); }
 EXPORT void ASurfaceTransaction_setGeometry(ASurfaceTransaction* t, ASurfaceControl* c, const Rect& src, const Rect& dst, int32_t transform) {
+    gGeometry++;
     const Rect s = src, d = dst;
     add(t, c, [=](auto&) { c->src = s, c->dst = d, c->transform = transform; });
 }
 EXPORT void ASurfaceTransaction_setBuffer(ASurfaceTransaction* t, ASurfaceControl* c, AHardwareBuffer* b, int fence) {
     fakeAhbRef(b, true);
+    pollfd now = {fence, POLLIN, 0};
+    if (fence >= 0 && poll(&now, 1, 0) == 0) gUnready++;
     add(t, c, [=](auto&) {
         if (fence >= 0) {
             pollfd p = {fence, POLLIN, 0};
-            if (!fakeFenceWait(fence)) poll(&p, 1, 1000);
-            close(fence);
+            if (!fakeFenceWait(fence) && poll(&p, 1, 1000) == 1 && !(p.revents & POLLIN)) gBadFence++;
+            if (close(fence)) gBadFence++;
         }
         c->buffer = b;  // 原来那块由 screen() 放
         c->pixels = fakeAhbPixels(b);
+        uint32_t h = 2166136261u;
+        for (uint32_t v : c->pixels) h = (h ^ v) * 16777619u;
+        gOrder.push_back(h);
         gShown++;
     });
 }
@@ -232,5 +243,17 @@ EXPORT int fake_sc_screen(void* window, int w, int h, uint32_t* out) {
     return n;
 }
 EXPORT int fake_sc_shown() { return gShown; }
+EXPORT int fake_sc_unready() { return gUnready; }
+EXPORT int fake_sc_bad_fence() { return gBadFence; }
+// 说过几次：0 位置，1 层级和不透明，2 看不看得见
+EXPORT int fake_sc_told(int what) { return what == 0 ? gGeometry : what == 1 ? gLook : gVisible; }
+// 等交上来的都生效，按次序给出每一块画面的校验和
+EXPORT int fake_sc_order(uint32_t* out, int most) {
+    std::unique_lock<std::mutex> l(gLock);
+    gIdle.wait_for(l, std::chrono::seconds(10), [] { return gQueue.empty() && !gBusy; });
+    const int n = (int)gOrder.size();
+    for (int i = 0; i < n && i < most; i++) out[i] = gOrder[i];
+    return n;
+}
 EXPORT int fake_sc_early() { return gEarly + fake_ahb_early(); }
 EXPORT int fake_sc_live() { return gLive; }

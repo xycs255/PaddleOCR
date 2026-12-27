@@ -4,7 +4,7 @@
 //   flush   客户机的应用交了一帧（rcFlushWindowColorBuffer 一类的指令到了）。应用不走这条路（GPU 直通、Vulkan）就没有
 //   arrive  客户机的合成指令到了
 //   start   渲染线程轮到它
-//   swap    CPU 这边画完，开始交给手机的窗口
+//   swap    CPU 这边画完，开始交给手机的窗口。start 到这里停下来等过的另外记：buffer 等手机还一块空的，card 等显卡
 //   handed  交出去了（eglSwapBuffers / ASurfaceTransaction_apply 返回）
 //   gpu     手机的 GPU 画完；latch 手机的合成器取走；present 真的上了屏。这三个要手机肯说
 // 渲染线程上只写环里的一格，不分配内存、不写文件、不打日志。drain() 在别的线程上叫，算账、排序都在那边。
@@ -25,6 +25,7 @@ namespace vmgfx {
 
 struct SlideFrame {
     int64_t flush = 0, arrive = 0, start = 0, swap = 0, handed = 0, gpu = 0, latch = 0, present = 0;  // 0 = 不知道
+    int64_t buffer = 0, card = 0;  // 花的时间，不是时刻
     uint32_t hash = 0;  // 合成了些什么；和上一帧一样 = 画面没变
     int8_t state = 0;   // 1 = 上屏了，-1 = 手机说没有显示它，0 = 不知道
 };
@@ -53,6 +54,10 @@ struct SlideReport {
     int why[kWhys] = {};
     double firstMs = -1;    // 手指第一次动 → 画面第一次变；-1 = 说不清
     double comeMs = 0;      // 客户机合成到达的间隔，中位数
+    // 渲染器画一帧（start 到 swap）的三份：等空缓冲、CPU 发命令、等显卡。所有变了的帧，中位数和九成（毫秒）
+    struct Part {
+        double p50 = 0, p90 = 0;
+    } part[3];
     bool flushes = false, gpu = false;  // 看得到应用交帧、手机说得出 GPU 什么时候画完
     struct Bad {
         int64_t at;  // 离第一次动多少毫秒
@@ -109,6 +114,15 @@ inline SlideReport analyzeSlide(const Slide& s, const std::vector<SlideFrame>& a
         same = false;
     }
     r.comeMs = ms(median(come));
+    std::vector<int64_t> part[3];
+    for (const One& o : v) {
+        const int64_t draw = o.f.swap - o.f.start, buffer = std::min(o.f.buffer, draw), card = std::min(o.f.card, draw - buffer);
+        part[0].push_back(buffer), part[1].push_back(draw - buffer - card), part[2].push_back(card);
+    }
+    for (int i = 0; i < 3 && !v.empty(); i++) {
+        std::sort(part[i].begin(), part[i].end());
+        r.part[i] = {ms(part[i][(v.size() + 1) / 2 - 1]), ms(part[i][(v.size() * 9 + 9) / 10 - 1])};
+    }
     int shown = 0, drops = 0, gpus = 0;
     for (const One& o : v) shown += o.f.state > 0, drops += o.f.state < 0, gpus += o.f.gpu != 0;
     // 最后几帧手机还没来得及说：不算
@@ -241,13 +255,14 @@ inline SlideReport analyzeSlide(const Slide& s, const std::vector<SlideFrame>& a
 
 // 一次滑动一行，App 的 SlideLog.java 认它：改键名两边一起改
 inline std::string slideLine(int n, const Slide& s, const SlideReport& r) {
-    char b[320];
+    char b[400];
     snprintf(b, sizeof b,
              "n=%d ms=%lld hold=%lld real=%d want=%d got=%d miss=%d drop=%d same=%d crowd=%d idle=%d pause=%d:%lld unk=%d cut=%d late=%d "
-             "gap=%.1f/%.1f/%.1f/%.1f first=%.0f come=%.1f see=%d%d hz=%d/%d/%d/%d why=",
+             "gap=%.1f/%.1f/%.1f/%.1f first=%.0f come=%.1f see=%d%d hz=%d/%d/%d/%d part=%.1f/%.1f,%.1f/%.1f,%.1f/%.1f why=",
              n, (long long)r.ms, (long long)r.hold, r.real, r.want, r.got, r.miss, r.drop, r.same, r.crowd, r.idle, r.pause,
              (long long)r.pauseMax, r.unknown, r.cut, r.late, r.p50, r.p90, r.p99, r.max, r.firstMs, r.comeMs, r.flushes, r.gpu, s.guest,
-             (s.phone0 + 500) / 1000, (s.phone1 + 500) / 1000, s.timer);
+             (s.phone0 + 500) / 1000, (s.phone1 + 500) / 1000, s.timer, r.part[0].p50, r.part[0].p90, r.part[1].p50, r.part[1].p90, r.part[2].p50,
+             r.part[2].p90);
     std::string o = b;
     bool some = false;
     for (int i = 0; i < kWhys; i++)
@@ -340,6 +355,11 @@ class SlideLog {
         SlideFrame& f = mFrame[mFrames++ % kFrames];
         f = {};
         f.flush = c.flush, f.arrive = c.at, f.start = now, f.hash = hash;
+    }
+    // 画这一帧时停下来等了多久：等显卡（card），或者等手机还一块空的
+    void waited(bool card, int64_t ns) {
+        std::lock_guard<std::mutex> lock(mLock);
+        if (mOpen && !last().swap) (card ? last().card : last().buffer) += ns;
     }
     // 要交给手机的窗口了：返回这一帧的号，shown() 用；0 = 不记（不在滑，或者是重画旧的一帧）
     uint64_t handing(int64_t now) {

@@ -126,6 +126,56 @@ int main() {
         s.pace.tick(s.deadline, s.period);
         CHECK(s.pace.phase() == after && s.pace.margin() == -1);
     }
+    {  // 交出去的时候显卡还没画完：按画完的时刻算
+        const int64_t P = 8333333;
+        auto run = [&](int64_t gpu, bool late, int64_t lie = 0) {  // 客户机 1.5 毫秒交帧，显卡再画 gpu；返回停稳后画完的离期限还有多久
+            vmgfx::VsyncPace p;
+            int64_t end = 1000000000000, at = p.tick(end, P), left = 0;
+            for (int s = 0; s < 12; s++) {
+                int64_t done = 0;
+                for (int i = 0; i < 120; i++) {
+                    const int64_t handed = at + i * P + 1500000;
+                    if (late && done) p.drawn(lie ? lie : done);  // 上一帧画完的时刻，下一帧开头才知道
+                    done = handed + gpu;
+                    if (late) p.handed(handed);
+                    else p.posted(done);
+                    left = ((end - done) % P + P) % P;
+                }
+                end += 120 * P;
+                at = p.tick(end, P);
+            }
+            CHECK(p.margin() > 0);
+            return left;
+        };
+        for (int64_t gpu : {0, 2000000, 5000000}) {
+            const int64_t a = run(gpu, true), b = run(gpu, false);
+            CHECK(a > 2700000 && a < 3300000 && llabs(a - b) < 100000);  // 和等完再交的一样准
+        }
+        CHECK(run(0, true, 1) > 2700000 && run(0, true, 1) < 3300000);  // 说在交出去以前就画完了：要赶的是交出去
+    }
+    {  // 画完的时刻来得不是时候：没有在等的、又连上一台、换了刷新率、隔了很久，都不算
+        const int64_t P = 8333333;
+        auto fill = [&](vmgfx::VsyncPace& p, int n) { for (int i = 0; i < n; i++) p.posted(1000000000 + i * P - 4000000); };
+        auto counted = [&](auto&& odd) {  // odd 里那一帧算不算进去：19 帧不够量，20 帧够
+            vmgfx::VsyncPace p;
+            p.tick(1000000000, P);
+            fill(p, 19);
+            odd(p);
+            p.tick(2000000000 / P * P, P);
+            return p.margin() >= 0;
+        };
+        const int64_t t = 1000000000 + P;
+        CHECK(counted([&](auto& p) { p.handed(t), p.drawn(t); }));
+        CHECK(!counted([&](auto& p) { p.drawn(t); }));
+        CHECK(!counted([&](auto& p) { p.handed(t); }));
+        CHECK(!counted([&](auto& p) { p.handed(t - 3000000000), p.drawn(t - 3000000000); }));
+        vmgfx::VsyncPace p;
+        p.tick(1000000000, P), p.handed(t), p.tick(2000000000, 2 * P);
+        fill(p, 19), p.drawn(t), p.tick(3000000000, 2 * P);
+        CHECK(p.margin() == -1);
+        p.handed(t), p.restart(), p.tick(3000000000, P), fill(p, 19), p.drawn(t), p.tick(4000000000, P);
+        CHECK(p.margin() == -1);
+    }
     {  // 说不通的周期、期限：不发，也不记
         vmgfx::VsyncPace p;
         for (int64_t bad : {0ll, -1ll, 1000000ll, 1000000000ll, (long long)INT64_MIN, (long long)INT64_MAX}) CHECK(p.tick(1000, bad) == 0);

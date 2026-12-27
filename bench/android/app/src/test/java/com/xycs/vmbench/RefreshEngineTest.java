@@ -112,6 +112,19 @@ public class RefreshEngineTest {
     assertTrue(has(boot(), "vm.fps.modes=1"));
   }
 
+  /** 渲染器的开关在原版的路上真的设上了；厂商系统的在 RomTrialEngineTest */
+  @Test public void theRendererIsToldNotToWaitForTheGpu() throws Exception {
+    kernel("echo sys.boot_completed=1");
+    boot();
+    assertTrue(VmGfx.testEnv, VmGfx.testEnv.contains("VMGFX_POST_ASYNC=1"));
+    store.prefs().edit().putBoolean(VmGfx.POST_ASYNC_PREF, false).commit();
+    StoreFixture.reopen();  // 重开 App 后生效
+    e = VmEngine.get(RuntimeEnvironment.getApplication());
+    c = e.store.find(c.id);
+    boot();
+    assertTrue(VmGfx.testEnv, VmGfx.testEnv.contains("VMGFX_POST_ASYNC=0"));
+  }
+
   @Test public void theUsersOwnArgumentWins() throws Exception {
     store.prefs().edit().putString("extraArgs", "androidboot.qemu.vsync=90").commit();
     kernel("echo sys.boot_completed=1");

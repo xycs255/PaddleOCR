@@ -537,6 +537,7 @@ public final class VmEngine {
     VmGfx.oneGo = store.prefs().getBoolean(VmGfx.ONE_GO_PREF, false);
     VmGfx.ctxGuard = store.prefs().getBoolean(VmGfx.CTX_GUARD_PREF, true);
     VmGfx.ctxSave = store.prefs().getBoolean(CtxRelief.PREF, true);
+    VmGfx.postAsync = store.prefs().getBoolean(VmGfx.POST_ASYNC_PREF, true);
     clip = new GuestClip(shareDir(), new GuestClip.Io() {
       @Override
       public Object session() {

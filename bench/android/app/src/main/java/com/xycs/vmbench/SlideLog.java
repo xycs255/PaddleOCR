@@ -52,6 +52,8 @@ final class SlideLog {
     int guest, phone0, phone1, timer;
     boolean real, cut, seesApp, seesGpu;
     double p50, p90, p99, max, first, come;
+    /** 渲染器画一帧的三份：等空缓冲、CPU 发命令、等显卡，各是中位、九成（毫秒）。v169 以前的行里没有，是 null */
+    double[] part;
     final int[] why = new int[WHY.length];
     final List<Bad> bad = new ArrayList<>();
 
@@ -111,6 +113,11 @@ final class SlideLog {
       s.phone0 = Integer.parseInt(h[1]);
       s.phone1 = Integer.parseInt(h[2]);
       s.timer = Integer.parseInt(h[3]);
+      if (m.get("part") != null) {
+        s.part = new double[6];
+        String[] v = m.get("part").split("[,/]");
+        for (int i = 0; i < 6; i++) s.part[i] = Double.parseDouble(v[i]);
+      }
       if (!"-".equals(m.get("why")))
         for (String x : m.get("why").split(",")) {
           String[] kv = x.split(":");
@@ -152,6 +159,7 @@ final class SlideLog {
   private double max;
   private final int[] why = new int[WHY.length];
   private final List<Double> firsts = new ArrayList<>(), p50 = new ArrayList<>(), p99 = new ArrayList<>();
+  private final List<double[]> parts = new ArrayList<>();
 
   void add(String line) {
     Slide s = parse(line);
@@ -188,6 +196,7 @@ final class SlideLog {
       if (s.first >= 0) firsts.add(s.first);
       p50.add(s.p50);
       p99.add(s.p99);
+      if (s.part != null) parts.add(s.part);
     }
     last.addLast(s);
     if (last.size() > KEEP) last.removeFirst();
@@ -284,6 +293,19 @@ final class SlideLog {
     return v > 0 ? "" + v : "不知道";
   }
 
+  /** 渲染器画一帧花在哪；老的渲染器不说，是空串 */
+  String draws() {
+    if (parts.isEmpty()) return "";
+    String[] name = {"等空缓冲 ", "，CPU ", "，等显卡 "};
+    StringBuilder b = new StringBuilder("渲染器画一帧（每次的中位、九成，取居中的，毫秒）：");
+    for (int i = 0; i < 6; i++) {
+      List<Double> v = new ArrayList<>();
+      for (double[] p : parts) v.add(p[i]);
+      b.append(i % 2 == 0 ? name[i / 2] : "/").append(one(median(v)));
+    }
+    return b.toString();
+  }
+
   /** 诊断摘要的「滑动」一节；没有滑动过是空的。加起来不超过 {@link #MAX} 个字（一行多算一个换行） */
   List<String> lines() {
     List<String> o = new ArrayList<>();
@@ -294,6 +316,7 @@ final class SlideLog {
         + (real > 0 ? "" + drop : "拿不到") + "；间隔超过 1.5 帧 " + late + " 次" + (late > 0 ? "（" + whys() + "）" : "")
         + (crowd > 0 ? "，挤在一起（不到半帧）" + crowd + " 次" : "")
         + "；手指动到画面动 " + (lat < 0 ? "拿不到" : one(lat) + " ms"));
+    if (!parts.isEmpty()) o.add(draws());
     if (real < slides) o.add((real == 0 ? "" : (slides - real) + " 次") + "真正上屏的时刻手机没说，按交给手机的时刻算（之后手机丢没丢看不出来）");
     if (faster > 0) o.add(faster + " 次里虚拟机交帧比它说的刷新率快得多：两边的刷新率没对上，画面会一步长一步短");
     if (faster > 0 && wantPhone > want) o.add("刷新率记的不可信：按记下的算，每 100 次刷新少 " + one(lost()) + " 次；都按手机屏幕的算，少 " + atPhone() + " 次。哪几次是哪种，这里分不出来");
