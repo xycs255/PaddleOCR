@@ -1,0 +1,72 @@
+Subject: [PATCH] mm: memfd: a read-only ashmem region has no private writable mapping either
+
+The driver behind /dev/ashmem refuses any mapping with PROT_WRITE, shared or private,
+once that right is taken from a region. A memfd sealed with F_SEAL_FUTURE_WRITE refuses
+only shared ones. Chromium 73 to 100 tells by a private one whether a region is
+read-only, and aborts when the answer is not what it was told: vendors' browser engines
+built from it, such as HeyTap's (90.0.4430.61), lose a child process that way.
+
+So refuse it here too, for a memfd with exactly the seals that libcutils puts on a
+region (F_SEAL_EXEC aside). ART's own memfds carry F_SEAL_SEAL and are not touched.
+
+On by default. memfd_ashmem_ro=0, or 0 in /sys/module/kernel/parameters/memfd_ashmem_ro,
+is mainline's behaviour.
+
+diff --git a/mm/memfd.c b/mm/memfd.c
+index 5e2c68f42..72c718d95 100644
+--- a/mm/memfd.c
++++ b/mm/memfd.c
+@@ -12,6 +12,7 @@
+ #include <linux/file.h>
+ #include <linux/mm.h>
+ #include <linux/mman.h>
++#include <linux/moduleparam.h>
+ #include <linux/sched/signal.h>
+ #include <linux/khugepaged.h>
+ #include <linux/syscalls.h>
+@@ -483,14 +484,44 @@ static int check_write_seal(vm_flags_t *vm_flags_ptr)
+ 	return 0;
+ }
+ 
++/*
++ * memfd_ashmem_ro (default 1; 0: private writable mappings of any sealed memfd, as
++ * mainline has it). Can be written while running, in
++ * /sys/module/kernel/parameters/memfd_ashmem_ro.
++ *
++ * Once PROT_WRITE is taken from an ashmem region, the driver refuses every mapping
++ * with PROT_WRITE, private ones too. Chromium up to 100 counts on it: it finds out if
++ * a region it was handed is read-only by trying a private writable mapping, and if
++ * that works when it should not, its process aborts.
++ *
++ * Only for regions: the seals are then exactly those libcutils puts on, against another
++ * size and against writing from now on. ART does map a memfd of its own private and
++ * writable after sealing it (boot-image-methods, with F_SEAL_SEAL and F_SEAL_WRITE),
++ * and that must keep working.
++ */
++static bool memfd_ashmem_ro __read_mostly = true;
++core_param(memfd_ashmem_ro, memfd_ashmem_ro, bool, 0644);
++
++static bool memfd_is_ro_region(struct file *file, unsigned int seals)
++{
++	const unsigned int region = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_FUTURE_WRITE;
++
++	return (seals & (region | F_SEAL_SEAL | F_SEAL_WRITE)) == region &&
++	       memfd_is_memfd(file);
++}
++
+ int memfd_check_seals_mmap(struct file *file, vm_flags_t *vm_flags_ptr)
+ {
+ 	int err = 0;
+ 	unsigned int *seals_ptr = memfd_file_seals_ptr(file);
+ 	unsigned int seals = seals_ptr ? *seals_ptr : 0;
+ 
+-	if (is_write_sealed(seals))
++	if (is_write_sealed(seals)) {
++		if (memfd_ashmem_ro && !(*vm_flags_ptr & VM_SHARED) &&
++		    (*vm_flags_ptr & VM_WRITE) && memfd_is_ro_region(file, seals))
++			return -EPERM;
+ 		err = check_write_seal(vm_flags_ptr);
++	}
+ 
+ 	return err;
+ }
