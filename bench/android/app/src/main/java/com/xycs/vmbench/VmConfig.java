@@ -43,6 +43,8 @@ public final class VmConfig implements Cloneable {
   public boolean clipSync;
   /** 防截屏和录屏：这台开着时，手机截图、录屏、投屏和最近任务里拍不到这个 App（只在手机这边生效，虚拟机里照常） */
   public boolean noCapture;
+  /** 虚拟机要振时手机跟着振（{@link VibHub}） */
+  public boolean vibrate = true;
   /** 屏幕刷新率：0 = 自动（跟随手机），其余是固定的 Hz（{@link RefreshRate}） */
   public int refresh;
   /** 图形：{@link GpuPass#STD} 兼容图形（默认）；{@link GpuPass#TURNIP} GPU 直通（实验，只在同址模式下用得上） */
@@ -179,6 +181,7 @@ public final class VmConfig implements Cloneable {
       c.autoEnter = o.optBoolean("autoEnter", true);
       c.clipSync = o.optBoolean("clipSync", false);
       c.noCapture = o.optBoolean("noCapture", false);
+      c.vibrate = o.optBoolean("vibrate", true);
       int hz = o.optInt("refresh", 0);
       c.refresh = hz >= RefreshRate.BASE && hz <= RefreshRate.MAX ? hz : 0;
       c.gpuMode = GpuPass.mode(o.optString("gpuMode", GpuPass.STD));
@@ -220,7 +223,7 @@ public final class VmConfig implements Cloneable {
       JSONObject o = new JSONObject();
       o.put("name", name).put("system", system).put("cpus", cpus).put("memMb", memMb).put("res", res).put("dpi", dpi)
           .put("root", root).put("net", net).put("adbForward", adbForward).put("autoBoot", autoBoot).put("autoEnter", autoEnter)
-          .put("clipSync", clipSync).put("noCapture", noCapture).put("refresh", refresh).put("gpuMode", gpuMode).put("gpuSkiaVk", gpuSkiaVk).put("selinux", selinux)
+          .put("clipSync", clipSync).put("noCapture", noCapture).put("vibrate", vibrate).put("refresh", refresh).put("gpuMode", gpuMode).put("gpuSkiaVk", gpuSkiaVk).put("selinux", selinux)
           .put("sensors", sensors).put("camera", camera).put("location", location).put("lat", lat).put("lng", lng).put("fuzzSeed", fuzzSeed)
           .put("created", created).put("lastRun", lastRun).put("bootSec", bootSec);
       if (ident != null) o.put("ident", ident.json());

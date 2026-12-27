@@ -39,6 +39,7 @@ internal object VmAt {
   const val HZ = "screen/hz"
   const val SIZE = "screen/res"
   const val DPI = "screen/dpi"
+  const val VIB = "screen/vib"
   const val MEM = "perf/mem"
   const val CPU = "perf/cpu"
   const val GPU = "perf/gpu"
@@ -71,6 +72,7 @@ internal fun settingsIndex(c: VmConfig?, maker: Boolean = c != null && store.isM
     vm("屏幕刷新率", "120hz 90hz 60hz 高刷 帧率 流畅 屏幕", VmAt.HZ)
     vm("画面大小和清晰度", "分辨率 屏幕 模糊 1080p 720p 2k 原生 黑边", VmAt.SIZE)
     vm("显示大小", "dpi 字体 图标 密度 太小 太大", VmAt.DPI)
+    vm("震动", "振动 触感 马达 haptic vibrate", VmAt.VIB)
     vm("内存", "运存 ram gb", VmAt.MEM)
     vm("处理器", "cpu 核心 核数", VmAt.CPU)
     vm("图形", "gpu 直通 显卡 兼容图形 turnip 引擎与性能", VmAt.GPU)

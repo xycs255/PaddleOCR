@@ -1,0 +1,351 @@
+package com.xycs.vmbench;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import org.junit.Before;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.annotation.Config;
+
+/** 虚拟机叫振，手机该振多久、什么时候停、什么时候不振。话的样子就是 android/vinit/vmvib.c 说的，那边的见 vmvib-test.sh */
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 35)
+public class VibHubTest {
+  @Rule public final TemporaryFolder tmp = new TemporaryFolder();
+
+  /** 假马达：记下叫了什么；时间自己走，一下振完了不记 */
+  private static final class Fake implements VibHub.Motor {
+    static final class Later {
+      final long at;
+      final Runnable r;
+
+      Later(long at, Runnable r) {
+        this.at = at;
+        this.r = r;
+      }
+    }
+
+    final List<String> did = new ArrayList<>();
+    final List<Later> later = new ArrayList<>();
+    VibHub.Can can = new VibHub.Can(true, 0x27, new int[] {0, 12, 0, 0, 0, 0, 0, 5, 0});
+    long now = 1000;
+    boolean silent, shown = true, refuse, hold;
+
+    @Override public VibHub.Can can() { return can; }
+    @Override public void once(int ms, int amp, boolean touch) { go("on " + ms + "/" + amp + (touch ? " 触感" : "")); }
+    @Override public void effect(int fx) { go("fx " + fx); }
+    @Override public void mix(int[] d, int[] p, float[] s) { go("mix " + Arrays.toString(d) + Arrays.toString(p) + Arrays.toString(s)); }
+    @Override public void cancel() { did.add("停"); }
+    @Override public boolean silent() { return silent; }
+    @Override public boolean shown() { return shown; }
+    @Override public void post(Runnable r, long ms) { if (ms == 0 && !hold) r.run(); else later.add(new Later(now + ms, r)); }
+    @Override public void cancel(Runnable r) { later.removeIf(l -> l.r == r); }
+    @Override public long now() { return now; }
+    @Override public long nano() { return now * 1_000_000; }
+    @Override public long wall() { return 1766649723000L; }
+
+    void go(String s) {
+      if (refuse) throw new SecurityException();
+      did.add(s);
+    }
+
+    void run(long ms) {
+      long end = now + ms;
+      for (;;) {
+        Later first = null;
+        for (Later l : later) if (l.at <= end && (first == null || l.at < first.at)) first = l;
+        if (first == null) break;
+        later.remove(first);
+        now = Math.max(now, first.at);
+        first.r.run();
+      }
+      now = end;
+    }
+
+    String take() {
+      String s = String.join(" ", did);
+      did.clear();
+      return s;
+    }
+  }
+
+  private final Fake f = new Fake();
+  private VibHub v = new VibHub(f);
+  private VmConfig c;
+
+  @Before public void up() {
+    c = new VmConfig("a", tmp.getRoot());
+    v.start(c, true);
+    assertTrue(v.on(3, DevHub.OPEN, "vmvib"));
+    f.take();
+  }
+
+  private void say(String s) {
+    assertTrue(v.on(3, DevHub.MSG, s));
+  }
+
+  /** 马达会什么照实说；参数的样子 vinit 和 vmvib.c 都认（只有这几种字符） */
+  @Test public void tellsWhatTheMotorCanDo() {
+    assertEquals("vm.vib=1,27,1:12.7:5", v.arg());
+    assertEquals("vm.vib=0,0", new VibHub.Can(false, 0, new int[9]).arg());
+    assertTrue(v.arg().matches("vm\\.vib=[0-9a-f,.:]+"));
+    f.can = null;
+    VibHub none = new VibHub(f);
+    assertNull(none.arg());
+    assertTrue(none.section(), none.section().contains("没有马达"));
+  }
+
+  @Test public void eachKindReachesTheMotor() {
+    say("on:300:255");
+    assertEquals("on 300/255", f.take());
+    f.run(500);
+    say("on:20:80");
+    assertEquals("短的算触感", "on 20/80 触感", f.take());
+    f.run(500);
+    say("fx:5:20");
+    f.run(500);
+    say("mix:0,1,100;30,0,100;20,7,50;");
+    assertEquals("只等一会儿的算进下一个", "fx 5 mix [0, 50][1, 7][1.0, 0.5]", f.take());
+    f.run(500);
+    assertEquals("自己振完的不叫停", "", f.take());
+    assertEquals(4, v.heard());
+    assertEquals(4, v.sent());
+  }
+
+  /** 说错的、马达不会的不理，也不影响后面的 */
+  @Test public void nonsenseIsIgnored() {
+    for (String s : new String[] {"", "on", "on:", "on:0:255", "on:-5:255", "on:40:0", "on:40:256", "on:99999999999:1", "off", "off:x", "amp:", "fx:3:20", "fx:99:20",
+        "mix:", "mix:0,2,100;", "mix:0,9,100;", "mix:0,1;", "mix:5000,1,100;", "x:1"}) say(s);
+    assertEquals("", f.take());
+    say("on:40:255");
+    assertEquals("on 40/255 触感", f.take());
+  }
+
+  /** on 之后马上 off：手机晚一点才开始，也让它振够虚拟机里振过的那么久，然后停；off 不能丢 */
+  @Test public void offRightAfterOn() {
+    say("on:1000:255");
+    say("off:15");
+    assertEquals("on 1000/255", f.take());
+    f.run(14);
+    assertEquals("", f.take());
+    f.run(1);
+    assertEquals("停", f.take());
+    say("on:1000:255");
+    say("off:0");
+    assertEquals("on 1000/255 停", f.take());
+    say("on:1000:255");
+    f.run(400);
+    say("off:400");
+    assertEquals("on 1000/255 停", f.take());
+    say("off:400");
+    assertEquals("已经停了", "", f.take());
+  }
+
+  /** 新的顶掉旧的；等着的那个「停」是说旧的，不能把新的停掉 */
+  @Test public void aNewOneReplacesTheOld() {
+    say("on:1000:255");
+    say("off:30");
+    say("on:500:200");
+    f.run(100);
+    assertEquals("on 1000/255 on 500/200", f.take());
+    f.run(1000);
+    assertEquals("", f.take());
+  }
+
+  /** 振着时改强弱：剩下的一段重来，连着改只做最后一次；没在振、马达不会改就不动 */
+  @Test public void strengthChangesOnTheWay() {
+    say("amp:9");
+    say("on:1000:255");
+    f.run(100);
+    say("amp:100");
+    say("amp:100");
+    assertEquals("on 1000/255 on 900/100", f.take());
+    f.run(5);
+    say("amp:110");
+    say("amp:120");
+    f.run(100);
+    assertEquals("on 880/120", f.take());
+    say("off:205");
+    say("amp:50");
+    f.run(100);
+    assertEquals("停", f.take());
+    say("amp:60");
+    say("fx:0:20");
+    say("amp:70");
+    f.run(100);
+    assertEquals("fx 0", f.take());
+    f.can = new VibHub.Can(false, 0, new int[9]);
+    v = new VibHub(f);
+    up();
+    say("on:1000:255");
+    say("amp:70");
+    f.run(100);
+    assertEquals("on 1000/255", f.take());
+  }
+
+  /** 画面没开着不振；振到一半画面关了马上停 */
+  @Test public void onlyWhileTheScreenIsShown() {
+    say("on:3000:255");
+    f.run(100);
+    v.look();
+    assertEquals("画面还在", "on 3000/255", f.take());
+    f.shown = false;
+    v.look();
+    assertEquals("停", f.take());
+    say("on:300:255");
+    say("fx:0:20");
+    assertEquals("", f.take());
+    assertEquals(VibHub.AWAY, v.lastDrop());
+    v.trying(6000);
+    say("on:300:255");
+    assertEquals("试震动时不看画面", "on 300/255", f.take());
+    v.trying(0);
+    assertEquals("停", f.take());
+    f.shown = true;
+    say("on:300:255");
+    assertEquals("on 300/255", f.take());
+  }
+
+  @Test public void theSwitchWorksAtOnce() {
+    say("on:3000:255");
+    v.allow(false);
+    assertEquals("on 3000/255 停", f.take());
+    say("on:300:255");
+    assertEquals(VibHub.OFF, v.lastDrop());
+    v.allow(true);
+    say("on:300:255");
+    assertEquals("on 300/255", f.take());
+    c.vibrate = false;
+    v.start(c, true);
+    v.on(4, DevHub.OPEN, "vmvib");
+    v.on(4, DevHub.MSG, "on:300:255");
+    assertEquals("开机时就关着", "停", f.take());
+  }
+
+  /** 手机静音：长的不振，触感交给手机自己的开关 */
+  @Test public void quietPhone() {
+    f.silent = true;
+    say("on:300:255");
+    assertEquals(VibHub.QUIET, v.lastDrop());
+    say("on:20:255");
+    say("fx:0:20");
+    assertEquals("on 20/255 触感 fx 0", f.take());
+  }
+
+  @Test public void longOnesAreCutAndRationed() {
+    say("on:60000:255");
+    assertEquals("on 5000/255", f.take());
+    long shook = 5000;
+    for (int i = 0; i < 100; i++) {
+      f.run(5000);
+      say("on:60000:255");
+    }
+    for (String s : f.did) shook += Integer.parseInt(s.substring(3, s.indexOf('/')));
+    assertTrue("500 秒里振了 " + shook, shook <= VibHub.SAVED_MS + 505 * VibHub.SAVE_PER_SEC);
+    assertEquals("攒的用完了，只剩每 5 秒攒回来的", "on 1250/255", f.did.get(f.did.size() - 1));
+    assertTrue(v.section(), v.section().contains("只给了 1250 毫秒"));
+    for (int i = 0; i < 5; i++) say("on:60000:255");
+    f.run(5000);
+    say("on:60000:255");
+    f.run(1300);
+    say("on:60000:255");
+    f.run(330);
+    say("on:60000:255");
+    assertEquals("攒的不够一小下就不振", VibHub.LONG, v.lastDrop());
+    f.run(120_000);
+    f.take();
+    say("on:300:255");
+    assertEquals("歇一阵又能振", "on 300/255", f.take());
+  }
+
+  @Test public void tooManyAtOnceAreDropped() {
+    for (int i = 0; i < 100; i++) say("on:10:255");
+    long n = f.did.stream().filter(s -> s.startsWith("on")).count();
+    assertEquals(VibHub.STARTS_PER_SEC, n);
+    assertEquals(VibHub.FAST, v.lastDrop());
+    f.run(1000);
+    f.take();
+    say("on:10:255");
+    assertEquals("on 10/255 触感", f.take());
+  }
+
+  /** 做的线程卡住时不能越攒越多；缓过来以后是停着的，后面照常 */
+  @Test public void aStuckPhoneDoesNotPileUp() {
+    say("on:3000:255");
+    f.hold = true;
+    for (int i = 0; i < 1000; i++) say("on:3000:255");
+    assertTrue("攒了 " + f.later.size(), f.later.size() < 80);
+    f.hold = false;
+    f.run(0);
+    assertEquals("停", f.did.get(f.did.size() - 1));
+    f.run(3000);
+    f.take();
+    say("on:300:255");
+    assertEquals("on 300/255", f.take());
+  }
+
+  /** 断了：振着的停；重连接着用。别的连接断了不管；虚拟机停了以后旧连接的话不听 */
+  @Test public void reconnecting() {
+    assertFalse("别的服务不归这里", v.on(9, DevHub.OPEN, "vmsens"));
+    assertFalse(v.on(9, DevHub.MSG, "on:0:20"));
+    say("on:3000:255");
+    v.on(5, DevHub.OPEN, "vmvib");
+    v.on(5, DevHub.CLOSE, "vmvib");
+    assertEquals("on 3000/255", f.take());
+    v.on(3, DevHub.CLOSE, "vmvib");
+    assertEquals("停", f.take());
+    assertFalse(v.linked());
+    v.on(6, DevHub.OPEN, "vmvib");
+    v.on(6, DevHub.MSG, "on:300:255");
+    assertEquals("on 300/255", f.take());
+    v.gone();
+    assertEquals("停", f.take());
+    assertFalse(v.on(6, DevHub.MSG, "on:300:255"));
+    assertEquals("", f.take());
+  }
+
+  @Test public void aRefusingPhoneIsCounted() {
+    f.refuse = true;
+    say("on:300:255");
+    assertEquals(VibHub.REFUSED, v.lastDrop());
+    f.refuse = false;
+    String[] why = {"没答"};
+    v.phone(300, w -> why[0] = w);
+    assertNull(why[0]);
+    assertEquals("on 300/255", f.take());
+  }
+
+  @Test public void theDigestLine() {
+    say("on:300:255");
+    f.shown = false;
+    say("on:40:255");
+    say("fx:0:20");
+    String s = v.section();
+    assertTrue(s, s.startsWith("==震动==\n收到 3 次，转给手机 1 次（没转：画面没开着 2），最近一次 "));
+    assertTrue(s, s.contains("振 300 毫秒") && s.endsWith("\n") && s.length() < 200);
+    v.start(c, false);
+    assertTrue(v.section(), v.section().contains("没接"));
+  }
+
+  /** 设置存得住；以前的虚拟机没有这一项，默认开 */
+  @Test public void theSettingIsKept() throws Exception {
+    VmConfig d = new VmConfig("b", tmp.newFolder("b"));
+    assertTrue(d.vibrate);
+    d.vibrate = false;
+    d.save();
+    assertFalse(VmConfig.load(d.dir).vibrate);
+    File j = new File(d.dir, "config.json");
+    java.nio.file.Files.write(j.toPath(), new String(java.nio.file.Files.readAllBytes(j.toPath())).replaceAll("\"vibrate\": ?false", "\"was\":1").getBytes());
+    assertTrue(VmConfig.load(d.dir).vibrate);
+  }
+}

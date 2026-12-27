@@ -69,9 +69,12 @@ final class VmGfx {
   /** 虚拟机的传感器、定位、相机驱动说的话交给谁 */
   static volatile DevHub devices;
   static volatile CamHub camera;
+  static volatile VibHub vibrator;
 
   /** 渲染器的线程调（vmgfx_jni.cpp 按名字找它）：拿着锁，不能等 */
   private static void onDev(int id, int what, String text) {
+    VibHub v = vibrator;
+    if (v != null && v.on(id, what, text)) return;
     CamHub c = camera;
     if (c != null && c.on(id, what, text)) return;
     DevHub d = devices;
@@ -116,7 +119,7 @@ final class VmGfx {
   }
 
   private static final int CAP_RECORD = 1, CAP_ROTATE = 2, CAP_MODES = 4, CAP_DEVICES = 8, CAP_CAMERA = 16, CAP_MODEM = 32,
-      CAP_VSYNC = 64, CAP_AGES = 128, CAP_SLIDES = 256;
+      CAP_VSYNC = 64, CAP_AGES = 128, CAP_SLIDES = 256, CAP_VIB = 512;
 
   static final String DIRECT_PREF = "directPresent", ONE_GO_PREF = "oneGo", CTX_GUARD_PREF = "ctxGuard";
   /** 直接送手机的合成器（默认关）、合成和送显一次做完（默认关：每一帧都走它，还没在手机上跑过，出错不会自动退回）、手机建不出图形上下文时重试并照实说（默认开）。渲染器库装进来的时候读一次，之后整个进程都不变 */
@@ -339,7 +342,7 @@ final class VmGfx {
   }
 
   private static int caps() {
-    if (fake != null) return CAP_MODES | CAP_DEVICES | CAP_CAMERA | CAP_MODEM | CAP_VSYNC | CAP_AGES | CAP_SLIDES;
+    if (fake != null) return CAP_MODES | CAP_DEVICES | CAP_CAMERA | CAP_MODEM | CAP_VSYNC | CAP_AGES | CAP_SLIDES | CAP_VIB;
     if (!loaded) return 0;
     try {
       return capsNative();
@@ -371,6 +374,11 @@ final class VmGfx {
   /** 渲染器会逐帧记滑动（{@link SlideWatch}） */
   static boolean canSlides() {
     return (caps() & CAP_SLIDES) != 0;
+  }
+
+  /** 渲染器会接虚拟机的振动服务（vmvib.c） */
+  static boolean canVib() {
+    return (caps() & CAP_VIB) != 0;
   }
 
   /** 每次按下以前说一次。on：1 记、0 不记、-1 不改；phoneMilliHz 手机屏幕现在的刷新率（毫赫），guestHz 虚拟机的，0 = 不知道 */

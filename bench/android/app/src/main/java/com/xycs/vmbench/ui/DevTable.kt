@@ -1,6 +1,9 @@
 package com.xycs.vmbench
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.vector.ImageVector
 
 // 「开发与测试」的总表：每个开关叫什么、默认是什么、放在哪一组、搜什么能找到它。
@@ -85,6 +88,20 @@ private fun toggle(
 ) = DevToggle(pref, title, words, def, { store.prefs().getBoolean(pref, def) }, put, sub, trial, ask, shown = shown)
 
 private fun pref(k: String, def: Boolean = false) = store.prefs().getBoolean(k, def)
+
+private var trying by mutableStateOf(false)
+
+private fun tryVibrate() {
+  trying = true
+  Thread({
+    val s = engine.tryVibrate()
+    engine.ui.post {
+      trying = false
+      AppState.refresh()
+      AppState.alert("试震动", s)
+    }
+  }, "try-vibrate").start()
+}
 
 private const val ONLY_MAKER = "只管导入的一加、OPPO、realme 系统。"
 
@@ -207,6 +224,7 @@ internal val DEV: List<DevSection> = listOf(
       engine.netDiagnose()
       engine.current?.let { AppState.go(Route.Log(it.id)) }
     },
+    DevGo("vib", "试震动", "振动 触感 马达 没震", Ic.Pulse, { if (trying) "试着…" else if (engine.booted()) "从虚拟手机里震一下，再直接从手机震一下，看断在哪一段" else "开机后才能试" }, enabled = { engine.booted() && !trying }) { tryVibrate() },
     DevGo("slide", SlideTest.TITLE, "卡顿 帧率 流畅 掉帧", Ic.Gauge, { "App 自己上下滑 20 秒，看卡在哪一段；改设置前后各测一次就能比" }) { AppState.go(Route.SlideTest) },
     DevGo("gap", Gap.TITLE, "跑分 差距 慢几倍", Ic.Gauge, { if (engine.gap.busy) "测着…" else "同一套测试在手机和虚拟机里各做几遍，看每一项慢几倍（快速约四分钟）" }) { AppState.go(Route.Gap) },
     DevGo("gpu", GpuCheck.TITLE, "显卡 直通 图形", Ic.Chip, { if (engine.gpuCheckBusy) "测着…" + GpuCheck.NAME[engine.gpuCheckPart] else "手机上和虚拟机里各画一遍，看这台手机能不能用 GPU 直通" }, needVm = true) {
