@@ -698,9 +698,11 @@ final class SelfCheck {
     if (!h.net()) return item(SKIP, "这台没开网络");
     List<String> hosts = h.netHosts();
     String o = sh("ip= http= bad= r= err= tls= up=\nfor H in " + String.join(" ", hosts) + "; do\n"
-        + "i=$(timeout 6 sh -c \"exec ping -c 1 -W 3 $H\" 2>/dev/null | sed -n '1s/^[^(]*(\\([^)]*\\)).*/\\1/p')\n"
-        + "[ -n \"$i\" ] || { bad=$bad,$H; continue; }\nip=$i up=$H\n"
+        + "p=$(timeout 6 sh -c \"exec ping -c 1 -W 3 $H\" 2>&1 | head -n 1)\ni=$(echo \"$p\" | sed -n 's/^PING [^(]*(\\([^)]*\\)).*/\\1/p')\n"
         + "r=$({ printf 'GET /generate_204 HTTP/1.1\\r\\nHost: %s\\r\\nConnection: close\\r\\n\\r\\n' $H; sleep 3; } | timeout 10 sh -c \"exec nc -w 8 $H 80\" 2>&1 | head -n 1)\n"
+        // ping 说不出地址不等于解析不了（v167 在安卓 17 上：安卓确认能上网，ping 却一个都说不出）：连得上，或者 nc 的错误不是「没有这个名字」，就算解析到了
+        + "case $r in HTTP/*) [ -n \"$i\" ] || i=$H;; '') ;; *[Nn]o\\ address*|*[Uu]nknown\\ host*|*bad\\ address*|*[Nn]ame\\ or\\ service*|*[Tt]emporary\\ failure*|*not\\ known*) i=;; *) [ -n \"$i\" ] || i=$H;; esac\n"
+        + "[ -n \"$i\" ] || { bad=$bad,$H; [ -n \"$err\" ] || err=\"$H ${r:-没有答复}；ping：${p:-没有输出}\"; continue; }\nip=$i up=$H\n"
         + "case $r in HTTP/*) http=$r;; '') err=\"$H 没有答复\";; *) err=\"$H $r\";; esac\ncase $r in HTTP/1.?\" 204\"*) break;; esac\ndone\n"
         + "[ -z \"$http\" ] && [ -n \"$up\" ] && timeout 8 sh -c \"exec nc -w 6 -q 1 $up 443\" </dev/null >/dev/null 2>&1 && tls=1\n"
         + "echo tls=$tls\necho ip=$ip\necho \"http=$http\"\necho \"err=$err\"\necho bad=${bad#,}\n"

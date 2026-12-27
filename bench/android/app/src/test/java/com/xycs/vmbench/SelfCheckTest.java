@@ -337,10 +337,17 @@ public class SelfCheckTest {
     h.noNet = new Object[] {SelfCheck.SKIP, GuestWifi.State.USER_OFF.text};
     only(check().run("127"), "net", SelfCheck.SKIP, "现在没有网：虚拟机里的 Wi-Fi 是你关的");
     h.noNet = null;
-    k.fake("nc", "cat >/dev/null; printf 'HTTP/1.1 204 No Content\\r\\n\\r\\n'");
+    k.fake("nc", "cat >/dev/null; case \"$*\" in *a.example*) echo 'nc: a.example:80: No address associated with hostname' >&2; exit 1;; esac; printf 'HTTP/1.1 204 No Content\\r\\n\\r\\n'");
     k.fake("ping", "case \"$*\" in *b.example) echo 'PING b.example (1.2.3.4) 56(84) bytes of data.';; *) exit 1;; esac");
     dumps(String.format(dumpsys, " NetworkAgentInfo{ Score(Policies : EVER_VALIDATED&IS_VALIDATED) }"));
     only(check().run("127"), "net", SelfCheck.OK, "安卓确认能上网，自检也连得上外网；这几个域名解析不了：a.example");
+    // ping 用不了，别的照通：不能说域名解析不了（v167 安卓 17）
+    k.fake("ping", "echo 'ping: socket: Operation not permitted' >&2; exit 2");
+    k.fake("nc", "cat >/dev/null; printf 'HTTP/1.1 204 No Content\\r\\n\\r\\n'");
+    String fine = item(check().run("127"), "net").detail;
+    assertTrue(fine, fine.contains("自检也连得上外网") && !fine.contains("解析不了"));
+    k.fake("nc", "exit 1");  // 真的一个都不行：两边说的原话都要写出来
+    only(check().run("127"), "net", SelfCheck.OK, "不过自检自己没连上（a.example 没有答复；ping：ping: socket: Operation not permitted）");
     dumps(String.format(dumpsys, " NetworkAgentInfo{ Capabilities: INTERNET&TRUSTED }"));
     k.fake("ping", "echo 'PING x (1.2.3.4) 56(84) bytes of data.'");
     k.fake("nc", "cat >/dev/null; case \"$*\" in *a.example*) echo 'HTTP/1.1 302 Found';; *) echo 'HTTP/1.1 204 No Content';; esac");
