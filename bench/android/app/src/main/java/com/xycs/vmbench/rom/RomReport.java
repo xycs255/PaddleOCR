@@ -11,7 +11,7 @@ public final class RomReport {
   public enum Result {
     /** 没查到明显缺的。不等于能开机 */
     GREEN("绿"),
-    /** 有要处理的，有办法试 */
+    /** 有要处理的，有办法试；或者有补不了、又不单为它拦导入的（{@link RomSlot#told}） */
     YELLOW("黄"),
     /** 有现在补不了的（包括要等另一个底座的） */
     RED("红"),
@@ -47,7 +47,7 @@ public final class RomReport {
     SELF("App 会自己处理"),
     /** 不拦着导入，会怎样要开机看 */
     BOOT("开机才知道"),
-    /** 有一条就不能导入 */
+    /** 有一条就不能导入，只有 {@link RomSlot#told} 的不拦 */
     NO("处理不了");
 
     public final String label;
@@ -180,8 +180,8 @@ public final class RomReport {
   public String because() {
     if (slot == null) return "请重新检查一次。";
     if (slot.why != null) return slot.why + "。";
-    int self = of(Fate.SELF).size(), boot = of(Fate.BOOT).size();
-    return "解开后占 " + size(slot.bytes()) + "。" + (self == 0 ? "" : "有 " + self + " 处不一样，App 会自己处理。") + (boot == 0 ? "" : "还有 " + boot + " 处要开机才知道。") + promise();
+    int self = of(Fate.SELF).size(), boot = of(Fate.BOOT).size(), no = of(Fate.NO).size();
+    return "解开后占 " + size(slot.bytes()) + "。" + (self == 0 ? "" : "有 " + self + " 处不一样，App 会自己处理。") + (boot == 0 ? "" : "还有 " + boot + " 处要开机才知道。") + (no == 0 ? "" : "还有 " + no + " 处补不了。") + promise();
   }
 
   /** 上面两样连成的一句，复制的文字里用 */

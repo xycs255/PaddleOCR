@@ -26,9 +26,11 @@ public final class RomSlot {
   /** 「要处理」里没有动它，先开机看看的。不在这两张名单里的，导入了也肯定开不了 */
   private static final List<String> TRY = java.util.Arrays.asList("pkg.android", "hal.known", "init.critical", "init.reboot");
   /** 「要适配」里开机时会照着做的；别的「要适配」开机才知道 */
-  private static final List<String> ADAPTED = java.util.Arrays.asList("pkg.parts", "pkg.blank", "pkg.mounts", "data.crypt");
+  private static final List<String> ADAPTED = java.util.Arrays.asList("pkg.parts", "pkg.blank", "pkg.mounts", "data.crypt", "gap.self");
   /** 「要适配」里现在做不到的 */
-  private static final List<String> LACKING = java.util.Arrays.asList("pkg.disks");
+  private static final List<String> LACKING = java.util.Arrays.asList("pkg.disks", "gap.none");
+  /** 上面这些里不单为它拦导入的。结果至少是黄 */
+  private static final List<String> TOLD = java.util.Arrays.asList("gap.none");
 
   static final class Part {
     final String name, sha;
@@ -113,7 +115,7 @@ public final class RomSlot {
 
   /**
    * 查出来的一条归哪一栏；和导入没关系的（没问题、说明）是 null。报告的三栏和 {@link #refuse} 用的都是它：
-   * 有一条「处理不了」就不能导入，能导入的一条也没有。
+   * 有一条「处理不了」就不能导入，除非它只是先告诉用户的（{@link #told}）。
    */
   static RomReport.Fate fate(RomReport.Item i) {
     switch (i.state) {
@@ -130,9 +132,14 @@ public final class RomSlot {
     }
   }
 
+  /** 归「处理不了」，但不单为它拦导入。文字里也别写「不拦」：能不能导入还看别的，只由最上面那一句说 */
+  static boolean told(RomReport.Item i) {
+    return i.state == RomReport.State.ADAPT && TOLD.contains(i.id);
+  }
+
   private static String blocked(List<RomReport.Item> items, RomReport.State... states) {
     List<String> l = new ArrayList<>();
-    for (RomReport.Item i : items) if (java.util.Arrays.asList(states).contains(i.state) && fate(i) == RomReport.Fate.NO) l.add(i.title);
+    for (RomReport.Item i : items) if (java.util.Arrays.asList(states).contains(i.state) && fate(i) == RomReport.Fate.NO && !told(i)) l.add(i.title);
     return l.isEmpty() ? null : RomFacts.some(l, 6);
   }
 
@@ -401,8 +408,12 @@ public final class RomSlot {
    */
   static final String[] FEATURES_OFF = {
       "oplus.software.display.color_space_support", "oplus.software.display.truecolor_eyes_protection_2.0_enable", "oplus.software.display.game_color_space_support",
+      // 不要加 oplus.software.display.colormode_support：设置、SystemUI、护眼都看它。也不用加 sharpness_switch：它只藏掉设置里的开关，
+      // 系统服务每次开机照样把清晰度交给画面合成，那边记下就回，不等（v159 日志 19:56:22.263）
       // 手机之间用蓝牙直接通话。我们没有蓝牙，电话进程一建它就碰到空的蓝牙适配器，剩下半个对象
-      "oplus.software.radio.networkless_support", "oplus.software.radio.networkless_sms_support"};
+      "oplus.software.radio.networkless_support", "oplus.software.radio.networkless_sms_support",
+      // 虚拟基带：com.oplus.subsys 里的 DmtpClient 每 3 秒找一次 IDmtpService，没有次数上限；它只看这个特性，为假就不建线程。那个包不能停，别人在等它
+      "oplus.software.radio.virtualmodem_support"};
 
   /**
    * 要停掉的组件：「包名 类名」。虚拟机里用不上，一起来就崩、过一会儿又被拉起来（EapConfigReceiver 是照代码看的，日志里没有崩过的记录）。包本身留着，别处还要用。
@@ -436,7 +447,11 @@ public final class RomSlot {
       "ro.radio.noril=true",
       // 诊断程序 oplus_gaia 要连的 ocenter 就在 com.oplus.obrain 里，停了那个包（APPS_OFF）它就一直等：每回 5 秒，最多 40 回。
       // 只有它看这个属性，关着就不去连
-      "persist.sys.ocenter.enable=false"};
+      "persist.sys.ocenter.enable=false",
+      // 下面两条只省写日志（liblog 每写一行都先问这个级别），该抛的异常照抛，没有治好什么。
+      // 「map unknown … to default color mode」一次开机五千多行，都是 I 级；找不到性能服务时每回带一段十几行的调用栈，一次开机两千多行。
+      // 要看就关掉减负，或者在附加内核参数里写 vm.prop.log.tag.PerformanceManager=V
+      "log.tag.CompositionEngine=W", "log.tag.PerformanceManager=S"};
 
   /**
    * 整个停掉的应用（厂商自己的停包名单：扫描时跳过，只对系统应用有效）。都是开机就常驻、虚拟机里没有东西给它们管的：

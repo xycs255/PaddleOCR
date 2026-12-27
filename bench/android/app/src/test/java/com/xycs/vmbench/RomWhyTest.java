@@ -195,7 +195,7 @@ public class RomWhyTest {
     crash(l, 5, 3400, "com.android.systemui", "java.lang.NullPointerException: own fault");
     String t = why(l.toArray(new String[0]));
     assertTrue(t, t.contains("14:56:01 起 7 次 整机的原因，不是应用自己的错：系统服务死了，跟着死的（com.aa、com.ab、com.ac、com.ad、com.ae 等 7 个）\n"));
-    assertTrue(t, t.contains("起 1 次 整机的原因，不是应用自己的错：建不出线程（com.oom）\n"));
+    assertTrue(t, t.contains("起 1 次 整机的原因，不是应用自己的错：建不出线程（4112KB 栈，Try again）（com.oom）\n"));
     assertTrue(t, t.contains("起 3 次 整机的原因，不是应用自己的错：好几个应用同一句（com.samea、com.sameb、com.samec）：java.lang.IllegalStateException: one reason #\n"));
     assertTrue(t, t.contains("Process: com.twoa") && t.contains("Process: com.twob") && t.contains("Process: com.android.systemui") && t.contains("own fault"));
     // 关机以后死的不算；同一处接着写的下一次开机又算
@@ -268,6 +268,211 @@ public class RomWhyTest {
     assertTrue(t, t.contains(" 种没放，在完整日志里）"));
   }
 
+  // ---- 我们缺的 ----
+
+  private static String lacks(String t) {
+    int at = t.indexOf(RomWhy.GAPS);
+    return at < 0 ? "" : t.substring(at);
+  }
+
+  private static final String GONE = ": No such file or directory";
+
+  /** 固定的几样在最前，别的按后果排：崩了、反复、只有日志；次数、是谁、多久一次。行都是编的 */
+  @Test public void whatWeLackIsSortedByHarm() throws Exception {
+    List<String> l = new ArrayList<>(Arrays.asList(at("10:00:00.000", 800, 800, "D SystemServerTiming: StartX"), at("10:00:00.100", 800, 801, "I am_proc_start: [0,900,1000,com.maker.batt,service,{com.maker.batt/.S}]")));
+    for (int i = 0; i < 12; i++) l.add(at(String.format("10:00:%02d.000", i * 5), 900, 950, "W System.err: java.io.FileNotFoundException: /sys/class/maker/cap: open failed: ENOENT (No such file or directory)"));
+    for (int i = 0; i < 10; i++) l.add(at("10:01:00.10" + i, 700, 700, "E Maker   : Failed to open /proc/maker/flag (2)" + GONE));
+    for (int i = 0; i < 9; i++) l.add(at("10:01:01.00" + i, 700, 700, "E Maker   : open /dev/maker12345 error[Permission denied]"));
+    l.add(at("10:01:02.000", 710, 711, "E Maker   : cannot open /dev/maker_sync" + GONE));
+    l.add(at("10:01:02.900", 710, 711, "F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR) in tid 711 (worker), pid 710 (makerd)"));
+    l.add(at("10:01:03.000", 720, 721, "E Maker   : cannot open /dev/maker_late" + GONE));
+    l.add(at("10:01:04.100", 720, 721, "F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR) in tid 721 (worker), pid 720 (makerd)"));  // 隔了一秒多：不算它
+    l.add(at("10:01:05.000", 730, 730, "E AndroidRuntime: FATAL EXCEPTION: main"));
+    l.add(at("10:01:05.000", 730, 730, "E AndroidRuntime: java.lang.RuntimeException: /sys/maker/x: open failed: EINVAL (Invalid argument)"));
+    l.add(at("10:01:06.000", 800, 802, "E libpsi  : /proc/pressure/memory write failed for psi stall type 'some'; errno=22"));
+    l.add(at("10:01:06.000", 500, 500, "E Hwc     : executeDisplayCommandSetBrightness: display:0 failed with:Unsupported"));
+    l.add(at("10:01:06.000", 500, 500, "E Fx-JNI  : AudioEffect initCheck failed -3"));
+    l.add(at("10:01:06.000", 501, 501, "E         : [Limit] cmd [/system/bin/ip link add ifb0 numtxqueues 1 type ifb] failed"));
+    l.add(at("10:01:07.000", 502, 502, "E Maker   : /dev/input/event7: Function not implemented"));
+    l.add(at("10:01:07.000", 502, 502, "E Maker   : /dev/input/event8: Function not implemented"));
+    l.add(at("10:01:07.000", 502, 502, "E Maker   : /dev/maker_op: Operation not supported on transport endpoint"));
+    String t = lacks(why(l.toArray(new String[0])));
+    String[] r = t.split("\n");
+    assertEquals(t, "内存压力触发器登记不了（um_psi_any）：1 次，system_server，只看到日志", r[1]);
+    assertEquals(t, "没有 /dev/maker_sync：1 次，标签 Maker，一秒内那个线程就崩了", r[5]);
+    assertEquals(t, "参数不认 /sys/maker/x：1 次，标签 AndroidRuntime，一秒内那个线程就崩了", r[6]);
+    assertEquals(t, "没有 /sys/class/maker/cap：12 次，com.maker.batt，平均 5 秒一次", r[7]);
+    assertEquals(t, "没有 /proc/maker/flag：10 次，标签 Maker，平均不到 1 秒一次", r[8]);
+    assertEquals(t, "没做 /dev/input/eventN：2 次，标签 Maker，只看到日志", r[9]);
+    for (String s : new String[] {"没有 /dev/maker_late：1 次，标签 Maker，只看到日志", "调亮度（底座的画面合成不收）：1 次", "声音效果（找不到那个效果）：1 次",
+        "ifb 网卡（按应用限速）：1 次，只看到日志", "不支持 /dev/maker_op：1 次"}) assertTrue(s + "\n" + t, t.contains("\n" + s));
+    assertEquals(t, "没权限（多半是系统规则不许，不是缺）：1 种，不列。", r[12]);
+    assertEquals(t, 1 + 12, r.length);
+    assertFalse(t, t.contains("见上一节") || t.contains("静音"));
+  }
+
+  /** 用户看「那行没了」就当修好了：固定的几样不管次数多少、别的有几百种，都要看得到。跟踪点合成一种 */
+  @Test public void theFixedOnesAreNeverPushedOut() throws Exception {
+    String psi = "E libpsi  : /proc/pressure/memory write failed for psi stall type 'some'; errno=22", want = "\n内存压力触发器登记不了（um_psi_any）：2 次，标签 libpsi，只看到日志\n";
+    List<String> l = new ArrayList<>();
+    for (int i = 0; i < 40; i++) for (int k = 0; k < 8; k++) l.add(l(1, 700, "E stats: open /sys/kernel/tracing/events/grp_" + (char) ('a' + i % 26) + "/ev" + i + "/id" + GONE));
+    l.add(l(2, 880, psi));
+    l.add(l(3, 880, psi));
+    String t = lacks(why(l.toArray(new String[0])));
+    assertTrue(t, t.contains(want) && t.contains("\n没有 /sys/kernel/tracing/events/…/id：320 次，标签 stats，平均不到 1 秒一次\n"));
+    assertEquals(t, 3, t.split("\n").length);
+    l.add(l(4, 700, "E stats: open /sys/kernel/debug/tracing/events/x/enable" + GONE));
+    assertTrue(lacks(why(l.toArray(new String[0]))).contains("没有 /sys/kernel/debug/tracing/events/…/enable：1 次"));
+    // 别的种类已经记满、每种都比它多，也挤不掉；别的照样最多 12 行
+    l.clear();
+    for (int i = 0; i < 500; i++) for (int k = 0; k < 3; k++) l.add(l(1, 700, "E T: open /dev/m" + (char) ('a' + i / 26) + (char) ('a' + i % 26) + GONE));
+    l.add(l(2, 880, psi));
+    l.add(l(3, 880, psi));
+    l.add(l(3, 500, "E Hwc     : executeDisplayCommandSetBrightness: display:0 failed with:Unsupported"));
+    t = lacks(why(l.toArray(new String[0])));
+    assertTrue(t, t.contains(want) && t.contains("\n调亮度（底座的画面合成不收）：1 次"));
+    assertEquals(t, RomWhy.GAPS_ROWS, t.split("\n没有 ").length - 1);
+    assertTrue(t, t.contains("（还有 388 种以上没放）"));
+  }
+
+  private String often(String... times) throws Exception {
+    String[] l = new String[times.length];
+    for (int i = 0; i < l.length; i++) l[i] = at(times[i], 700, 700, "E T: open /dev/m" + GONE);
+    String t = lacks(why(l));
+    return t.substring(t.indexOf("标签 T，") + 5, t.indexOf('\n', t.indexOf("标签 T，")));
+  }
+
+  /** 隔得越开不能写得越密 */
+  @Test public void howOftenIsNotUpsideDown() throws Exception {
+    String[] rare = new String[12], burst = new String[24], night = new String[12];
+    for (int i = 0; i < 12; i++) {
+      rare[i] = String.format("%02d:%02d:00.000", 10 + i * 15 / 60, i * 15 % 60);
+      burst[2 * i] = rare[i];
+      burst[2 * i + 1] = rare[i].substring(0, 6) + "04.000";
+      night[i] = i < 6 ? "23:59:" + (i * 10 + "0").substring(0, 2) + ".000" : "00:00:" + ((i - 6) * 10 + "0").substring(0, 2) + ".000";
+    }
+    assertEquals("每次都隔 10 分钟以上", often(rare));
+    assertEquals("分 12 阵，隔 10 分钟以上，一阵里平均 4 秒一次", often(burst));
+    assertEquals("平均 10 秒一次", often(night));  // 跨了半夜
+    // 几个线程的行没排好，早了几毫秒：不是隔了一天
+    assertEquals("平均不到 1 秒一次", often("10:00:00.005", "10:00:00.003", "10:00:00.006", "10:00:00.004", "10:00:00.007", "10:00:00.005", "10:00:00.008", "10:00:00.006", "10:00:00.009", "10:00:00.007"));
+  }
+
+  /** 没权限的东西是有的：系统服务自己碰到、跟着就崩的才列；别的只说几种，不挤掉真的缺的 */
+  @Test public void deniedIsNotMissing() throws Exception {
+    List<String> l = new ArrayList<>(Arrays.asList(l(1, 800, "D SystemServerTiming: StartX")));
+    for (int i = 0; i < 30; i++) for (int k = 0; k < 20; k++) l.add(l(1, 900, "E App: /proc/net/x" + (char) ('a' + i % 26) + i + ": open failed: EACCES (Permission denied)"));
+    l.add(l(2, 800, "E T: open /dev/maker_a: Permission denied"));
+    l.add(l(2, 901, "E T: open /dev/maker_b" + GONE));
+    l.add(l(2, 902, "E T: open /dev/maker_c: Permission denied"));
+    l.add(l(2, 902, "F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR) in tid 902 (w), pid 902 (w)"));
+    assertEquals(RomWhy.GAPS + "\n没权限 /dev/maker_c：1 次，标签 T，一秒内那个线程就崩了\n没权限 /dev/maker_a：1 次，system_server，只看到日志\n没有 /dev/maker_b：1 次，标签 T，只看到日志\n"
+        + "没权限（多半是系统规则不许，不是缺）：30 种，不列。\n", lacks(why(l.toArray(new String[0]))));
+  }
+
+  /** 别人起的名字、硬件的序列号不进摘要 */
+  @Test public void namesInsidePathsAreHidden() throws Exception {
+    String[][] all = {{"/dev/input/by-id/usb-JohnSmith_SN12ab34", "/dev/input/by-id/…"}, {"/dev/disk/by-uuid/ab-cd/x", "/dev/disk/by-uuid/…"}, {"/dev/shm/JohnSmith.db", "/dev/shm/…"}, {"/dev/socket/maker_sock", "/dev/socket/maker_sock"}};
+    for (String[] x : all) {
+      String t = lacks(why(l(1, 900, "E T: " + x[0] + GONE)));
+      assertEquals("没有 " + x[1] + "：1 次，标签 T，只看到日志", t.split("\n")[1]);
+    }
+  }
+
+  /** 进程没了跟着没的、路径里有别人东西的、不是这几个目录的，都不收；没有就没有这一节 */
+  @Test public void thingsThatAreNotGaps() throws Exception {
+    List<String> l = new ArrayList<>();
+    for (String p : new String[] {"/sys/fs/cgroup/apps/uid_10123/pid_4567/cgroup.kill", "/proc/4567", "/proc/4567/stat", "/dev/block/by-name/reserve9", "/sys/x/NO_SUCH_THING", "/data/data/com.x/files/dev/z", "/storage/emulated/0/张三 /dev/z",
+        "/data/a /proc/z", "/vendor/dev/z", "x/proc/z", "/sys", "/proc/"}) l.add(l(1, 900, "E T: open " + p + GONE));
+    l.add(l(1, 900, "E T: open /sys/fine ok"));
+    l.add("[   3.9] init: Unable to write to file '/proc/sys/maker'" + GONE);  // 内核日志
+    l.add(l(2, 838, "I ShutdownThread: Notifying thread to start shutdown longPressBehavior=1"));
+    l.add(l(3, 900, "E T: open /sys/after" + GONE));
+    assertEquals("", why(l.toArray(new String[0])));
+    // 名字里的邮箱照样打码
+    assertEquals("没有 /dev/aa：1 次，标签 <EMAIL>，只看到日志", lacks(why(l(1, 700, "E someone@example.com: open /dev/aa" + GONE))).split("\n")[1]);
+    // 「自己试」用的那份不数
+    assertEquals("", seen(look(l)));
+  }
+
+  /** 种类、行数、字数都有上限；静音那句只在真的没有它的日志、又查过它时才说 */
+  @Test(timeout = 20_000) public void theListIsBounded() throws Exception {
+    File f = dir.newFile();
+    String wait = l(1, 700, "I service_manager_slow: [150,vendor.oplus.hardware.performance.IPerformance/default]") + "\n", big = "/" + "a".repeat(98);
+    try (java.io.Writer w = Files.newBufferedWriter(f.toPath())) {
+      w.write(wait);
+      for (int i = 0; i < 40_000; i++) w.write(l(i % 60, i, "E T" + i + ": /dev/" + Integer.toString(i, 36).replaceAll("\\d", "z") + "_x" + (char) ('a' + i % 26) + big + GONE) + "\n");
+      for (int i = 0; i < 800; i++) w.write(l(1, 1, "E T: " + "/dev/".repeat(780) + " ENOENT") + "\n");
+    }
+    String t = lacks(RomWhy.of(Collections.singletonList(f)));
+    assertTrue(t.length() + "", t.length() <= RomWhy.GAPS_MAX && t.contains(" 种以上没放）\n缺的服务见上一节。\n性能服务的日志在减负时是静音的"));
+    java.util.regex.Matcher left = java.util.regex.Pattern.compile("（还有 (\\d+) 种以上没放）").matcher(t);
+    assertTrue(t, left.find());
+    assertEquals(400, Integer.parseInt(left.group(1)) + t.split("\n没有 ").length - 1);  // 只记 400 种
+    for (String s : t.split("\n")) assertTrue(s, !s.startsWith("没有 ") || s.indexOf('：') <= 103);
+    String[] a = new String[21];
+    for (int i = 0; i < 20; i++) a[i] = l(1, 900, "E T: /dev/m" + (char) ('a' + i) + GONE);
+    a[20] = "";
+    t = lacks(why(a));
+    assertEquals(t, 1 + RomWhy.GAPS_ROWS + 1, t.split("\n").length);
+    assertTrue(t, t.endsWith("（还有 8 种没放）\n"));
+    a[20] = wait.trim();
+    a[19] = l(1, 700, "E PerformanceManager: Failed to get performance hal service");
+    assertFalse(why(a).contains("静音"));
+    a[19] = "";
+    assertTrue(why(a).contains("静音"));
+  }
+
+  // ---- 系统服务死了：缺的是什么 ----
+
+  private static List<String> systemDies(int s, String... why) {
+    List<String> l = up(1);
+    l.add(l(s, 845, "E AndroidRuntime: *** FATAL EXCEPTION IN SYSTEM PROCESS: main"));
+    for (String w : why) l.add(l(s, 845, "E AndroidRuntime: " + w));
+    return l;
+  }
+
+  @Test public void theMissingThingIsNamed() throws Exception {
+    String npe = "java.lang.NullPointerException: Attempt to invoke virtual method 'void com.oplus.uifirst.TpdManager.x()' on a null object reference", node = "java.io.FileNotFoundException: /sys/maker/cpu3/id: open failed: ENOENT (No such file or directory)";
+    String[][] all = {
+        {"BPF 写不进：uid_permission_chunk_map", "（内核给小缓存补货慢，补丁 0144）", "java.lang.IllegalStateException: Failed to update uid permission chunk map", "Caused by: android.system.ErrnoException: nativeWriteToMapEntry failed: ENOMEM (Out of memory)"},
+        {"BPF 写不进", "（内核给小缓存补货慢，补丁 0144）", "android.system.ErrnoException: nativeWriteToMapEntry failed: ENOMEM (Out of memory)"},
+        {"BPF 写不进：map_maker_x", "", "java.lang.IllegalStateException: Cannot open /sys/fs/bpf/net_shared/map_maker_x."},
+        {"建不出线程", "（4112KB 栈，Try again）", "java.lang.OutOfMemoryError: pthread_create (4112KB stack) failed: Try again"},
+        {"没有 cpufreq 目录", "（补丁 0143）", npe}, {"没有 cpufreq 目录", "（补丁 0143）", "java.lang.IllegalArgumentException: x", "\tat com.maker.Y.getCpuClusters(Y.java:1)"},
+        {"没有 /sys/maker/cpuN/id", "", node}};
+    for (String[] x : all) {
+      List<String> l = systemDies(2, Arrays.copyOfRange(x, 2, x.length));
+      l.addAll(dies(3, 845, 1297, "com.oplus.gesture", GESTURE, "create service", NOTYET));
+      assertEquals("1 system_server / " + x[0] + "\n1 com.oplus.gesture com.oplus.gesture/com.oplus.gesture.server.ScreenOffGestureService " + x[0] + "以后\n", seen(look(l)));
+      String t = why(l.toArray(new String[0]));
+      assertTrue(t, t.contains("    （我们缺的：" + x[0] + x[1] + "）\n"));
+    }
+    // 整机的原因，但不是我们缺功能：别写成缺
+    String t0 = why(systemDies(2, "android.database.sqlite.SQLiteFullException: database or disk is full (code 13 SQLITE_FULL)").toArray(new String[0]));
+    assertTrue(t0, t0.contains("    （磁盘满了，不是缺东西：先清出空间）\n") && !t0.contains("我们缺的"));
+    t0 = why(systemDies(2, "java.lang.RuntimeException: x", "Caused by: android.os.DeadSystemException").toArray(new String[0]));
+    assertTrue(t0, t0.contains("DeadSystemException") && !t0.contains("我们缺的") && !t0.contains("（系统服务死了"));
+    // 应用自己读不到节点就崩、自己碰到那个类：还是算应用的，「自己试」要能停它
+    for (String w : new String[] {npe, node, "java.io.FileNotFoundException: /proc/maker: open failed: ENOENT (No such file or directory)"}) {
+      List<String> l = up(1);
+      l.addAll(dies(2, 845, 1297, "com.oplus.gesture", GESTURE, "create service", w));
+      assertEquals("1 com.oplus.gesture com.oplus.gesture/com.oplus.gesture.server.ScreenOffGestureService null\n", seen(look(l)));
+      assertFalse(why(l.toArray(new String[0])).contains("（我们缺的："));
+    }
+    // 只是一个服务没起来，系统还在往下开；读的是已经没了的进程：都不能说缺
+    List<String> l = up(1);
+    l.add(l(2, 845, "E SystemServer: BOOT FAILURE making X ready"));
+    l.add(l(2, 845, "E SystemServer: " + node));
+    assertEquals("", seen(look(l)));
+    assertEquals("1 system_server / null\n", seen(look(systemDies(2, node.replace("/sys/maker/cpu3/id", "/proc/1234/stat")))));
+    // 栈的大小不一样也是同一件事
+    l = new ArrayList<>();
+    for (int i = 0; i < 2; i++) crash(l, 2 + i, 3000 + i, "com.t" + (char) ('a' + i), "java.lang.OutOfMemoryError: pthread_create (" + (1040 + i * 8) + "KB stack) failed: Try again");
+    String t = why(l.toArray(new String[0]));
+    assertTrue(t, t.contains("起 2 次 整机的原因，不是应用自己的错：建不出线程（1040KB 栈，Try again）（com.ta、com.tb）"));
+  }
+
   // ---- 给「自己试」用的那一份 ----
 
   private com.xycs.vmbench.rom.RomTrial.Boot look(List<String> lines) throws Exception {
@@ -286,7 +491,7 @@ public class RomWhyTest {
         l(s, by, "I am_proc_start: [0," + pid + ",1000," + proc + ",service,{" + comp + "}]"),
         l(s, pid, "E AndroidRuntime: FATAL EXCEPTION: main"),
         l(s, pid, "E AndroidRuntime: Process: " + proc + ", PID: " + pid),
-        l(s, pid, "E AndroidRuntime: java.lang.RuntimeException: Unable to " + kind + " " + comp.replace("/.", ".").replaceAll(".*/", "") + ": " + why),
+        l(s, pid, "E AndroidRuntime: java.lang.RuntimeException: Unable to " + kind + " " + comp.replace("/.", ".").substring(comp.replace("/.", ".").lastIndexOf('/') + 1) + ": " + why),
         l(s, pid, "E AndroidRuntime: \tat android.app.ActivityThread.handleCreateService(ActivityThread.java:5000)"),
         l(s, pid, "E AndroidRuntime: Caused by: " + why));
   }
@@ -315,7 +520,7 @@ public class RomWhyTest {
     l.addAll(dies(7, 1803, 2195, "com.oplus.battery", "com.oplus.battery/com.oplus.battery.OplusBatteryService", "create service", "java.lang.NullPointerException: x"));
     com.xycs.vmbench.rom.RomTrial.Boot b = look(l);
     assertEquals("2 com.oplus.gesture com.oplus.gesture/com.oplus.gesture.server.ScreenOffGestureService null\n"
-        + "1 system_server / BPF 写不进\n"
+        + "1 system_server / BPF 写不进：uid_permission_chunk_map\n"
         + "1 com.oplus.x / 系统服务死了，跟着死的\n"
         + "1 com.oplus.battery com.oplus.battery/com.oplus.battery.OplusBatteryService null\n", seen(b));
     assertEquals(1, b.sysDied);

@@ -53,6 +53,18 @@ public class StackedDigestTest {
     assertTrue(line(), line().startsWith("厂商叠加：没看到它自己的 init 叠；没看到叠 /product/app、"));
   }
 
+  /** vinit 说的亮度补丁那一行留在摘要里，好认出打上没有；没有那一行就不提 */
+  @Test
+  public void theBrightnessPatchIsKept() {
+    assertFalse(LogDigest.digest(log, "", null).contains("brightness"));
+    for (String w : new String[] {"ok", "skipped (unknown hwc3)"}) {
+      log.add("[   0.4] vinit: brightness patch " + w);
+      for (int i = 0; i < 3000; i++) log.add("[  " + (5 + i / 100) + "." + i % 100 + "] init: x");  // 末尾那几行里看不到它了
+      String t = LogDigest.digest(log, "", null);
+      assertTrue(t, t.contains("vinit: brightness patch " + w));
+    }
+  }
+
   @Test
   public void otherSystemsSayNothing() {
     init("/product/app", "0");

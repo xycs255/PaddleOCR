@@ -125,15 +125,81 @@ final class RomKnow {
   // ---- 厂商接口里出过名的几个：{名字里含有, 说明} ----
 
   static final String[][] BAD_HALS = {
-      {"vendor.samsung.hardware.keymint", "三星的密钥扩展：没有它，keystore2 会退出"},
       {"vendor.samsung.hardware.health", "三星的电池扩展：没有它，电池服务会一直等"},
       {"vendor.samsung.hardware.wifi", "三星的 Wi-Fi 扩展：没有它，会出空指针"},
       {"vendor.xiaomi.hardware.vibratorfeature", "小米的振动：可能一直等"},
       {"vendor.xiaomi.hardware.displayfeature", "小米的显示调节"},
       {"vendor.oplus.hardware.urcc", "OPLUS 的调度：别人移植时给它做了替身"},
       {"vendor.oplus.hardware.displaypanelfeature", "OPLUS 的屏幕调节"},
-      {"vendor.oplus.hardware.performance", "OPLUS 的性能接口"},
   };
+
+  // ---- 厂商系统会用到、我们缺的 ----
+
+  static final String OPLUS = "ColorOS / OxygenOS / realme UI";
+
+  /** 归哪一条规则：已经补上的、开机才知道的、补不了的 */
+  enum Col { SELF, BOOT, NONE }
+
+  interface When {
+    boolean in(RomFacts f);
+  }
+
+  static final class Gap {
+    final Col col;
+    final String name, who, ours, basis;
+    private final When when;
+
+    Gap(Col col, String name, When when, String who, String ours, String basis) {
+      this.col = col;
+      this.name = name;
+      this.when = when;
+      this.who = who;
+      this.ours = ours;
+      this.basis = basis;
+    }
+
+    boolean in(RomFacts f) {
+      return when.in(f);
+    }
+
+    @Override public String toString() {
+      return name + "：" + who + "。" + ours + "（" + basis + "）";
+    }
+  }
+
+  /**
+   * 会让关键程序崩或者一直等的。「怎么认」只用已经读出来的东西，不为它多扫一遍。名字是接口的，就从 {@link #BAD_HALS} 和「框架里提到的」里拿掉，不说两遍。
+   * 只写有依据的：真机日志、我们读过的代码、公开的移植记录，三样要分清。
+   */
+  static final Gap[] GAPS = {
+      new Gap(Col.SELF, "cpufreq 目录", f -> f.maker() != null && f.maker()[0].equals(OPLUS), "系统服务读不到处理器怎么分组，会反复崩", "开机时给它一个（um_cpu_policy）", "真机日志"),
+      // 原版安卓 16 没有碰到过的记录，不说
+      new Gap(Col.SELF, "连着写 BPF 表", f -> f.maker() != null && f.sdk >= 36, "网络服务写到一半出错，系统服务跟着死", "内核里改好了（补丁 0144）", "真机日志"),
+      hal(Col.SELF, "vendor.oplus.hardware.displaycolorfeature", "画面合成会一直等它，五分钟后整机重启", "已知会去等它的几个显示功能关掉了", "照代码看的"),
+      hal(Col.SELF, "vendor.oplus.hardware.cryptoeng", "系统服务重来时主线程等它 5 秒", "「厂商系统减负」去掉了这次等待，关掉减负就还会等", "真机日志"),
+      hal(Col.BOOT, "vendor.oplus.hardware.performance", "多半查不到就走，声音服务有个后台线程等它 5 秒", "没有处理", "真机日志"),
+      hal(Col.NONE, "vendor.samsung.hardware.keymint", "没有它，密钥服务 keystore2 会退出", "密钥认证不做替身", "公开的移植记录"),
+  };
+
+  private static Gap hal(Col col, String hal, String who, String ours, String basis) {
+    return new Gap(col, hal, f -> halIn(hal, f.jarHals) || halIn(hal, f.sfHals) || halIn(hal, f.matrixHals), who, ours, basis);
+  }
+
+  /** 后面接着别的字母的不是它：performance 和 performancex */
+  private static boolean isHal(String hal, String name) {
+    return name.startsWith(hal) && (name.length() == hal.length() || !Character.isLetterOrDigit(name.charAt(hal.length())) && name.charAt(hal.length()) != '_');
+  }
+
+  private static boolean halIn(String hal, java.util.Collection<String> l) {
+    for (String s : l) if (isHal(hal, s)) return true;
+    return false;
+  }
+
+  /** 这个接口已经在上面单独说了 */
+  static boolean told(String hal) {
+    for (Gap g : GAPS) if (g.name.startsWith("vendor.") && isHal(g.name, hal)) return true;
+    return false;
+  }
 
   /**
    * 别人移植时还碰到过、包里又看不出来的：{哪家（和 ROMS 里一样）, 说明, 从第几版起（可以不写）}。

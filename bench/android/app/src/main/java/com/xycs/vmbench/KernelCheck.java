@@ -22,8 +22,11 @@ import java.util.regex.Pattern;
  */
 final class KernelCheck {
   static final String TITLE = "内核能力", FILE = "kcheck.log";
-  /** um_bpf_trace=1：跟踪类的 bpf 和 perf_event_open（补丁 0122）平时开机关着，只在这里打开真跑一遍；vmbatt=1：虚拟电池（补丁 0125）也只在这里带上。JIT（补丁 0129）不在这里开：内核开机时就会自测，出了错后面什么都测不到；kcheck 在最后才打开它 */
-  static final CohostCheck.Step STEP = new CohostCheck.Step("kcheck", TITLE, null, "/kcheck", false, Arrays.asList("vm.kcheck=only", "um_bpf_trace=1", "vmbatt=1"));
+  /**
+   * um_bpf_trace=1：跟踪类的 bpf 和 perf_event_open（补丁 0122）平时开机关着，只在这里打开真跑一遍；vmbatt=1：虚拟电池（补丁 0125）也只在这里带上。JIT（补丁 0129）不在这里开：内核开机时就会自测，出了错后面什么都测不到；kcheck 在最后才打开它。um_cpu_policy（补丁 0143）平常只有厂商系统带；um_psi_any（系统进程也能登记内存压力触发器）平常谁都不带：
+   * 它一开，厂商的后台清理就能用了，会不会多关应用还没有真机证据。这两样只在自测里带上，不带就测不到
+   */
+  static final CohostCheck.Step STEP = new CohostCheck.Step("kcheck", TITLE, null, "/kcheck", false, Arrays.asList("vm.kcheck=only", "um_bpf_trace=1", "vmbatt=1", "um_cpu_policy=4320000", "um_psi_any=1"));
   /** vinit 自己限 2 分钟；这里再加上内核起来的时间 */
   static final long LIMIT_MS = 180_000;
   /** 日志最多存这么多：内核刷屏时别把手机写满。{@link Keep} 挑的和结尾那行不算在里面 */
