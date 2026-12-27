@@ -44,9 +44,11 @@ public class RomPropsTest {
   private static final String[] V166 = {"radio.virtualmodem_support"}, V166_LEAN = {"prop log.tag.CompositionEngine=W", "prop log.tag.PerformanceManager=S"};
   /** v167 加的：停掉厂商写死的联网检测地址，四种开关都有 */
   private static final String V167 = "file /mnt/vendor/my_company/etc/config/com.vm.net.xml <app><disable pkg=\"com.google.android.networkstack.overlay\" priority=\"1\"/></app>\n";
+  /** v167 加的属性，四种开关都有：按电源键不等那个没有的诊断服务 */
+  private static final String[] V167_PROPS = {"prop persist.sys.saupwk_test=true"};
 
   /**
-   * 一加 13 的开机清单，去掉 {@link #V166}、{@link #V166_LEAN}、{@link #V167} 那几样，和 v162（0eea502）一字不差，四种开关都是。校验是拿 v162 的代码对上面那份事实算出来的。
+   * 一加 13 的开机清单，去掉 {@link #V166}、{@link #V166_LEAN}、{@link #V167}、{@link #V167_PROPS} 那几样，和 v162（0eea502）一字不差，四种开关都是。校验是拿 v162 的代码对上面那份事实算出来的。
    * 以后有意改了清单（{@link RomSlot#PROPS} 之类），加的写进那几张单子；没打算改却不过，就是改坏了
    */
   @Test
@@ -64,6 +66,10 @@ public class RomPropsTest {
       }
       for (String p : V166_LEAN) {
         assertEquals(p, lean, now.contains("\n" + p + "\n"));
+        now = now.replace("\n" + p + "\n", "\n");
+      }
+      for (String p : V167_PROPS) {
+        assertTrue(p, now.contains("\n" + p + "\n"));
         now = now.replace("\n" + p + "\n", "\n");
       }
       assertTrue(now, now.contains("\n" + V167));

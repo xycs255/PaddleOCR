@@ -335,6 +335,55 @@ public class RomWhyTest {
     assertTrue(t, t.contains("（还有 388 种以上没放）"));
   }
 
+  private static String v166(String time, int pid, int tid, String rest) {
+    return at(time, pid, tid, rest).replaceFirst("12-26", "12-27");
+  }
+
+  /** 按电源键、找网络助手的那几行，是 v166 真机日志的原文 */
+  @Test public void thePowerKeyAndTheServiceWeStopped() throws Exception {
+    String start = v166("12:55:17.173", 826, 1006, "E system_server: [theia_saupwk] start saupwkProcessKey"), power = "按电源键要等 5 秒", nas = "网络助手的服务";
+    List<String> key = Arrays.asList(start,
+        v166("12:55:17.173", 826, 1006, "E system_server: [theia_saupwk] prepare send key event by hidl"),
+        v166("12:55:17.174", 826, 1006, "I " + W + "Waiting for service '" + PROJECT + "' on '/dev/binder'..."),
+        v166("12:55:22.181", 826, 1006, "W " + W + "Service " + PROJECT + " didn't start. Returning NULL"),
+        v166("12:55:22.181", 826, 1006, "E system_server: [theia_saupwk] start saupwkProcessKey"));
+    String none = "E OplusNetworkStackManager: initService mNetworkStackService is null, try again in 10s";
+    List<String> net = Arrays.asList(v166("12:53:20.131", 826, 1140, none), v166("12:53:58.515", 1707, 1707, none), v166("12:54:04.259", 1186, 1186, none),
+        v166("12:54:14.283", 1186, 1186, "I service_manager_slow: [14,oplusnetworkstack]"));
+    List<String> all = new ArrayList<>(net);
+    all.addAll(key);
+    String whole = why(all.toArray(new String[0])), t = lacks(whole);
+    assertTrue(t, t.contains("\n按电源键要等 5 秒（去找没有的诊断服务）：1 次，标签 system_server，只看到日志\n"));
+    assertTrue(t, t.contains("\n网络助手的服务（那个应用我们停了，一直有人找）：3 次，标签 OplusNetworkStackManager，只看到日志\n"));
+    assertEquals(t, 4, t.split("\n").length);  // 标题、这两行、「见上一节」
+    assertTrue(whole, whole.contains("\n等了 5.0 秒，1 回，最长 5.0 秒，12:55:17 起，pid 826：IOplusProject。没有机型信息服务"));
+    for (String s : whole.split("\n")) if (s.contains("不用管")) assertFalse(s, s.contains(nas) || s.contains("oplusnetworkstack"));
+    // 每个按键都有的那句、开关生效时的那句，都不算没修好；后一句是从公开包的库里抄的，真机日志里还没有
+    String skipped = v166("12:55:17.173", 826, 1006, "E system_server: [theia_saupwk] test return, don't write POWERKEY_InputReaderProcessKey");
+    for (String[] x : new String[][] {{start}, {skipped}, {start, skipped}}) assertFalse(why(x).contains(power));
+    // 同一个标签说别的不算。第三句这份日志里没有，是编的
+    for (String s : new String[] {"OplusNetworkStackManager first new!", "registerTcpCallback nsc com.oplus.server.wifi.OplusWifiRepairRestore$1@145c02c", "registerTcpScoreChange start!"})
+      assertFalse(s, why(v166("12:53:20.131", 826, 1140, "E OplusNetworkStackManager: " + s)).contains(nas));
+    // 只给人看：「自己试」那一份，有没有这几行都一样
+    List<String> without = up(1);
+    without.addAll(dies(2, 845, 1297, "com.oplus.gesture", GESTURE, "create service", NOTYET));
+    for (int i = 0; i < 2; i++) without.addAll(key.subList(2, 4));
+    List<String> with = new ArrayList<>(without);
+    for (int i = 0; i < 12; i++) {
+      with.add(key.get(1));
+      with.addAll(net.subList(0, 3));
+    }
+    com.xycs.vmbench.rom.RomTrial.Boot a = look(without), b = look(with);
+    assertEquals(1, a.waits.size());
+    assertEquals(1, a.crashes.size());
+    assertEquals(all(a), all(b));
+  }
+
+  /** 给「自己试」的那一份，每一样都写出来 */
+  private static String all(com.xycs.vmbench.rom.RomTrial.Boot b) {
+    return seen(b) + b.waits + b.aborts + b.sysDied + b.runs + b.zygote + b.evidence;
+  }
+
   private String often(String... times) throws Exception {
     String[] l = new String[times.length];
     for (int i = 0; i < l.length; i++) l[i] = at(times[i], 700, 700, "E T: open /dev/m" + GONE);

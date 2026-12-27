@@ -407,7 +407,7 @@ public class RomSlotTest {
   public void onlyWhatWasSeenIsCalledSeen() throws Exception {
     for (RomFix x : slot().fixes(true, true)) {
       if (x.key.equals("com.oplus.battery/com.oplus.battery.OplusBatteryService")) assertTrue(x.why, x.why.contains("真机日志"));
-      if (x.key.contains("EapConfigReceiver")) assertTrue(x.why, x.why.contains("没有崩过的记录") && !x.why.contains("真机"));
+      if (x.key.contains("EapConfigReceiver")) assertTrue(x.why, x.why.contains("真机日志") && !x.why.contains("没有崩过的记录"));
     }
   }
 
@@ -650,6 +650,25 @@ public class RomSlotTest {
       assertTrue(x.why, x.why.contains("手机试过能通的") && x.why.contains("虚拟机自己去连"));
     }
     assertEquals(1, n);
+  }
+
+  /** 按电源键不等那个没有的诊断服务：跟减负没有关系，四种开关都要有。旁边那个开关（saupwk_en）会打开统计，不许写 */
+  @Test
+  public void thePowerKeyDoesNotWait() throws Exception {
+    for (int k = 0; k < 4; k++) {
+      String p = slot().plan((k & 1) != 0, k > 1);
+      assertEquals(p, 2, p.split("\nprop persist\\.sys\\.saupwk_test=true\n", -1).length);
+      assertEquals("没有别的地方提它", 2, p.split("saupwk", -1).length);
+      assertFalse(p, p.contains("saupwk_en"));
+      int n = 0;
+      for (RomFix x : slot().fixes((k & 1) != 0, k > 1)) if (x.key.equals("persist.sys.saupwk_test")) {
+        n++;
+        assertEquals(RomFix.From.MAKER, x.from);
+        assertEquals("true", x.value);
+        assertTrue(x.why, x.why.contains("5 秒") && x.why.contains("真机日志"));
+      }
+      assertEquals(1, n);
+    }
   }
 
   /** 同一个属性写两次，后一次说了算，前面那次就是白写 */
