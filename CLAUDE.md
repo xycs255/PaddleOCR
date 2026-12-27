@@ -91,7 +91,7 @@
 - **测试进程中途退出（退出码 10）**：找到一种原因（2026-12-26）：engine 说「没在开着」以后，虚拟机线程还要存日志、发通知，测试先收了场它就崩，后面的测试全没跑，而「失败」还是 0。凡是开假虚拟机的测试都要带 `VmDone` 这条规则。12-25 那次 `MemGiveTest.aKnockDuringBootWaits` 先卡了 114 秒，卡住的原因仍不清楚。发布前要看 Gradle 的返回值和测试总数，不能只看「失败 0 项」。
 - **ROM 检查认增量包**：只看有没有要旧版本的段（`PayloadBin.Part.delta`），不看 `minor_version`、`partial_update`（ColorOS 17 完整包是 9 和 1）。改判断前先拿真包试：厂商包的样子和自己编的包差很多，v153 就是只用编的包测，才把完整包说成增量包。OPLUS 官方 OTA 不带 `my_company`、`my_preload`（`RomKnow.BLANK_OK`，按空的算，以后导入时也要挂空的）。
 - **SELinux 严格**（每台自己选，默认宽容；没在手机上跑过，见 `android/README.md`）：vinit 加了新的盖文件、节点、程序，或者让别的域去做新的事，都要想严格时会不会被拦，跑一遍 `android/vinit/sel-test.sh`（放行、拒绝两边都加一行）。`/postinstall` 里加程序要写进 `sel.h` 的 `SEL_PROGS`。规则写在 `sel/gen.py`，生成 `vm.cil`；不给 `shell`、`untrusted_app` 加规则。
-- **厂商 ROM**（v156 起能导入 OPLUS 的 OTA 完整包；真机上分区都能挂上，v157 过了 zygote，系统服务在启动应用时崩，v158 修好；v158 走到点亮屏幕，网络服务写 BPF 表得 ENOMEM，v159 修好；v159 35 秒到桌面但十分卡，v160 起专治卡顿，v161 用户说 120 Hz 下滑动接近真机；一加 15 的 16.0.10 v165 第 23 秒进桌面）：要做「一批选定的、逐个适配」，不能说「任意 ROM」。第一步是不开机的「ROM 检查」；首选一加 12 的 ColorOS 14（配现在的安卓 14 vendor）；16、17 的厂商包要另配安卓 16 的模拟器 vendor。不绕过设备认证、账号锁、加密包，不分发厂商文件，提醒用户别把包刷进真手机。厂商 ROM 的虚拟机默认断网、单独一台。
+- **厂商 ROM**（v156 起能导入 OPLUS 的 OTA 完整包；真机上分区都能挂上，v157 过了 zygote，系统服务在启动应用时崩，v158 修好；v158 走到点亮屏幕，网络服务写 BPF 表得 ENOMEM，v159 修好；v159 35 秒到桌面但十分卡，v160 起专治卡顿，v161 用户说 120 Hz 下滑动接近真机；PLR110（一加 Ace 6T）的 16.0.10 v165 第 23 秒进桌面）：要做「一批选定的、逐个适配」，不能说「任意 ROM」。第一步是不开机的「ROM 检查」；首选一加 12 的 ColorOS 14（配现在的安卓 14 vendor）；16、17 的厂商包要另配安卓 16 的模拟器 vendor。不绕过设备认证、账号锁、加密包，不分发厂商文件，提醒用户别把包刷进真手机。厂商 ROM 的虚拟机默认断网、单独一台。
   - 「ROM 检查」：核心在 `rom/`（不能用安卓的类，电脑上用 `bench/android/tools/romcheck.sh` 跑同一份），App 这边是 `RomScan` 和 `RomCheckScreen`。规则都在 `RomRules.TABLE`，认得的名字在 `RomKnow`。「App 会自己处理 / 开机才知道 / 处理不了」三栏和能不能导入，都只由 `RomSlot.fate` 判断，别在界面里另写一套。哪个机型哪个版本开到过桌面写在 `RomKnow.BOOTED`，真机上看过才能加，手工加。
   - 开机前补属性（v163，没在真机试过）：`RomProps` 拿 `RomBase`（底座 vendor 的文件清单）对，指到没有的文件就清空或改指。能碰哪些只看 `RomProps.mayTouch`，锁状态、指纹签名、加密、账号、支付永远不行。换底座镜像要重新生成 `RomBase.java`：`romcheck.sh -b vendor.img` 先存到别处，再盖过去（直接重定向会先清空原文件，编不过）。
   - 系统这一边的内容从哪些目录来，只看 `RomRoots` 那一张单子（分区、里面套着的目录、fstab 里叠加和绑定的来源）；加新的检查也从它找，别自己拼路径。
@@ -99,8 +99,10 @@
   - 没读出来的写「不确定」，不能当成没有；文字里不能保证能开机。改了规则要重跑对照：Android 14 原版和能开机的 GSI 不能变红。
   - 导入：`RomSlot` 判断能不能导入，并把包里的事实写成系统目录里的 `ROM` 文件；开机要的挂载清单（`/rom/plan`，格式见 `android/vinit/rom.h`）每次开机由它现拼，所以改做法不用让用户重新导入。绝不能给厂商系统写 `API` 文件，那表示自带 vendor。
   - 新认一家：先改 `RomSlot.refuse` 和 `RomMounts`（挂载表怎么照做、哪几处让给它自己的 init 叠、做不到的写在 `why`），再看 `HANDLED`（哪些「要处理」不拦着导入）。属性写在 `my_company/build.prop`，因为 OPLUS 的 init 差不多最后读它；别家没有这个文件，要另找。
-  - 属性谁盖谁：`RomSlot.PROPS` ＜ vinit 自己加的和 `vm.prop.*` ＜ .rc 里的 `setprop`（底座的 `init.ranchu.rc` 会改 `dalvik.vm.heapsize`，要走 `androidboot.*`）。加属性前先对一遍，写了没用是最容易犯的错。
-  - 厂商代码里等硬件服务常常没有超时。缺一个服务不等于会卡：先看有没有先问 `isDeclared`、有没有功能开关，再决定关功能还是补服务。`ro.soc.model=vsoc_arm64` 还会让看门狗整机重启，所以 vinit 盖住了 `/proc/sysrq-trigger`（关机时由追加的 rc 拿掉，init 清场要用它）。看门狗是 300 秒（`ro.hw_timeout_multiplier=5`），早于这个时间别下「卡死」的结论。
+  - 属性谁盖谁：`RomSlot.PROPS` ＜ vinit 自己加的和 `vm.prop.*` ＜ .rc 里的 `setprop`（底座的 `init.ranchu.rc` 会改 `dalvik.vm.heapsize`，要走 `androidboot.*`）。`persist.sys.*` 写在清单里也管用，不会被 /data 里存的盖掉，除非系统自己 `setprop` 过。加属性前先对一遍，写了没用是最容易犯的错。
+  - 厂商代码里等硬件服务常常没有超时。缺一个服务不等于会卡：先看有没有先问 `isDeclared`、有没有功能开关，再决定关功能还是补服务。输入线程也会这样被卡住，表现是按键、触摸一起停：`lib_inputflingerEx.so` 每按一次电源键等 5 秒，用厂商自己的开关 `persist.sys.saupwk_test=true` 跳过（v167，没在真机试过；别写成 `saupwk_en`，那个会打开统计）。`ro.soc.model=vsoc_arm64` 还会让看门狗整机重启，所以 vinit 盖住了 `/proc/sysrq-trigger`（关机时由追加的 rc 拿掉，init 清场要用它）。看门狗是 300 秒（`ro.hw_timeout_multiplier=5`），早于这个时间别下「卡死」的结论。
+  - 停一个厂商应用前，先查它注册了哪些系统服务：停了会有人一直找。com.oplus.nas 注册 `oplusnetworkstack`，我们停了它，三个进程各 10 秒找一次（v166 日志，很轻，还没处理）。
+  - OPLUS 的 `SystemConfig` 给 `unavailable-feature` 分高低档（/vendor 最低，my_stock 更高，my_company 几乎最高），低档的删不掉高档声明的。vinit 盖在 /vendor 的指纹声明因此没用，要删得写进 my_company；蓝牙、相机只有 /vendor 声明，照样删得掉。
   - 系统服务崩的地方常常不是原因：前面多半有一句「BOOT FAILURE …」，先找它。
   - vinit 替系统叠的目录（`rom_do_overlay`、`old_seccomp_dir`、`sel.h` 重挂的），来源名不能以 `overlay` 开头：安卓 16 QPR 的 init 会当成调试系统，当场中止（v165）。
   - 摘要的「我们缺的」（`RomWhy.GAPS`，v166）只给人看，不给「自己试」用（`look` 不数）。`FIXED` 里的几样一定全列，README 让用户看「那行没了」来判断补丁有没有用，别让上限挤掉它。进程没了跟着没的路径（`/proc/数字`、cgroup 的 `pid_`）不收。`RomWhy.machine` 里新加的原因只认系统服务自己崩的：应用读不到节点就崩还算应用的，不然「自己试」不会停它。括号里放细节，合并时按 `thing()` 去掉括号比。
