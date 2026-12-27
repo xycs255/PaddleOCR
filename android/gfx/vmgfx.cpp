@@ -69,6 +69,7 @@
 #include "modem_at.h"
 #include "tap_probe.h"
 #include "vmgfx.h"
+#include "vmshader.h"
 #include "slidelog.h"
 #include "vsyncpace.h"
 
@@ -1564,6 +1565,7 @@ void serve(int fd) {
     camForget(0, true);
     for (auto* n : {&gCamStats.has, &gCamStats.none, &gCamStats.wrong, &gCamStats.frames, &gCamStats.bytes}) *n = 0;
     for (auto* n : {&gFetchStats.n, &gFetchStats.bytes, &gFetchStats.ns, &gFetchStats.max, &gFetchStats.late}) *n = 0;
+    vmshader::restart();
     gConnectMs.store(monoMs());
     // 后面几个数是上一台留下的：同一个进程里一台比一台多就是漏了
     logf("虚拟机已连接（serve 线程 tid %ld）；这时有图形上下文 %d 个，线程 %d，文件 %d，映射 %d", (long)syscall(SYS_gettid),
@@ -1642,6 +1644,7 @@ void serve(int fd) {
         if (p.impl) p.impl->onGuestClose();
     pipes.clear();
     logf("图形上下文最多时有 %d 个", gfxstream::host::ctxguard::gPeak.load());
+    if (const std::string s = vmshader::text(); !s.empty()) logf("%s", s.substr(0, s.find('\n')).c_str());  // 头一分钟的写过了
     camForget(0, true);  // 相机的连接断开时已经各自丢掉了，这里是保险
 }
 
@@ -1734,6 +1737,7 @@ bool initRenderer(int width, int height) {
         return false;
     }
     g->onLastColorBufferRef = g->lib->getOnLastColorBufferRef();
+    vmshader::install(features.GlProgramBinaryLinkStatus.enabled(), [](const std::string& s) { logf("%s", s.c_str()); });
     gAhbFeature = features.AhbColorBuffer.enabled() ? 1 : 0;
     auto hw = g->renderer->getHardwareStrings();
     logf("渲染器就绪 %dx%d：%s / %s / %s", width, height, hw.vendor.c_str(), hw.renderer.c_str(),
@@ -2049,6 +2053,12 @@ extern "C" int vmgfx_cam_stats(char* out, int size) {
         n += snprintf(out + n, size - n, "；取回 %llu 次 %llu MB，平均 %.1f ms，最长 %.0f ms，没等到 %llu", got,
                       (unsigned long long)gFetchStats.bytes >> 20, got ? gFetchStats.ns / 1e6 / got : 0.0, gFetchStats.max / 1e6,
                       (unsigned long long)gFetchStats.late);
+    return n < size ? n : -1;
+}
+
+extern "C" int vmgfx_shader_stats(char* out, int size) {
+    if (!out || size <= 0) return -1;
+    const int n = snprintf(out, size, "%s", vmshader::text().c_str());
     return n < size ? n : -1;
 }
 

@@ -52,6 +52,17 @@ public class WindowLogTest {
   }
 
   @Test
+  public void shaderCountsLiveFirstThenLog() {
+    assertEquals("", VmEngine.shaderLines(Collections.emptyList(), ""));
+    List<String> old = Arrays.asList("着色器（连上后头一分钟）：编 1 个", "着色器：编 2 个");
+    String s = VmEngine.shaderLines(old, "");  // 关机以后看日志
+    org.junit.Assert.assertTrue(s, s.startsWith("==着色器==\n") && s.endsWith("\n着色器（连上后头一分钟）：编 1 个\n着色器：编 2 个\n"));
+    s = VmEngine.shaderLines(old, "着色器：编 9 个");  // 开着的问渲染器，日志里那份不要
+    org.junit.Assert.assertTrue(s, s.endsWith("\n着色器：编 9 个\n") && !s.contains("编 2 个"));
+    assertEquals("渲染器的库没加载，不会崩", "", VmGfx.shaderStats());
+  }
+
+  @Test
   public void nothingBorrowedKeepsAll() {
     assertEquals(Arrays.asList(STILL, GONE), VmEngine.realWindows(Arrays.asList(STILL, GONE), Collections.emptySet()));
   }
