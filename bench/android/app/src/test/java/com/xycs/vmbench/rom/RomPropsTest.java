@@ -42,10 +42,12 @@ public class RomPropsTest {
 
   /** v166 加的：一个要关的功能；减负时两种少写的日志 */
   private static final String[] V166 = {"radio.virtualmodem_support"}, V166_LEAN = {"prop log.tag.CompositionEngine=W", "prop log.tag.PerformanceManager=S"};
+  /** v167 加的：停掉厂商写死的联网检测地址，四种开关都有 */
+  private static final String V167 = "file /mnt/vendor/my_company/etc/config/com.vm.net.xml <app><disable pkg=\"com.google.android.networkstack.overlay\" priority=\"1\"/></app>\n";
 
   /**
-   * 一加 13 的开机清单，去掉 {@link #V166}、{@link #V166_LEAN} 那几样，和 v162（0eea502）一字不差，四种开关都是。校验是拿 v162 的代码对上面那份事实算出来的。
-   * 以后有意改了清单（{@link RomSlot#PROPS} 之类），加的写进那两张单子；没打算改却不过，就是改坏了
+   * 一加 13 的开机清单，去掉 {@link #V166}、{@link #V166_LEAN}、{@link #V167} 那几样，和 v162（0eea502）一字不差，四种开关都是。校验是拿 v162 的代码对上面那份事实算出来的。
+   * 以后有意改了清单（{@link RomSlot#PROPS} 之类），加的写进那几张单子；没打算改却不过，就是改坏了
    */
   @Test
   public void onePlus13BootsExactlyAsBefore() throws Exception {
@@ -64,6 +66,8 @@ public class RomPropsTest {
         assertEquals(p, lean, now.contains("\n" + p + "\n"));
         now = now.replace("\n" + p + "\n", "\n");
       }
+      assertTrue(now, now.contains("\n" + V167));
+      now = now.replace(V167, "");
       assertEquals("减负 " + lean + "，减半 " + few, was[k], sha(now));
     }
     RomSlot s = slot(CPH2649);

@@ -94,6 +94,18 @@ App 里 `libvmgfx.so` 在 App 进程内起渲染器，监听 `cacheDir/vmgfx.soc
   EthernetService 才会接管 eth1（DHCP、设成默认网络）。
 - 联网检测：安卓默认连 `www.google.com` 检测（国内不通，网络会显示「部分连接」）。App 在开机时用
   `settings put global captive_portal_*_url`（用 setsid 放进新会话，否则控制台的后台任务会被终端停住）换成 `connectivitycheck.gstatic.cn` / `www.google.cn`。
+- 联网检测，OPLUS 的系统（只在电脑上查过代码、测过名单，待真机验证）：上面写的设置它不看。`/system_ext/overlay/NetworkStackOverlayCHN.apk`
+  （国际版叫 `NetworkStackOverlay.apk`，包名都是 `com.google.android.networkstack.overlay`）给 `config_captive_portal_http_urls`、`…https_urls` 写死了
+  `conn-service-cn-0x.allawntech.com`、`www.google.cn`、`www.googleapis.cn`；`NetworkMonitor.getProbeUrlArrayConfig` 里资源不空就不看设置，
+  地址多于一个时走 `sendMultiParallelHttpAndHttpsProbes`，备用地址也不试。这份资源包是 static 的，`cmd overlay disable` 关不掉。
+  PLR110 真机日志：那个手机网络一个都解析不了这几个域名，虚拟机就一直是没有互联网。
+  现在用厂商自己的停包名单（`com.vm.net.xml`，`RomSlot.PORTAL_OVERLAY`）让包管理跳过它，资源变回空的，`NetProbe` 写的设置就生效。
+  虚拟机照样自己真的去连、验证书；手机没网时照样是没网。看有没有生效：桌面诊断「减负」一节的「厂商写死的联网检测地址」，
+  系统日志里 `NetworkMonitor: Starting on network` 后面的地址应该是「网络：联网检测用」那一个。
+- 手机网络就是解析不了的域名：每查一次要等 3–4.5 秒，程序又反复查。`dns_patch.go` 把这种名字记 10 秒，到期再查还不行记 30 秒，
+  期间马上答「查不了」（SERVFAIL，不是「没有这个名字」）。开始查它以后手机网络答出来过别的名字才算数，所以整个网络断一下不会连累好的域名；
+  App 送来新的 DNS 服务器（换网络）就全忘掉，手机系统迟到的答案来了也忘掉那一个。
+  日志里 `域名查不了：.cn 12 次…` 是从开机累计的次数，只写后缀（厂商自己的几个写主域名），诊断摘要有一节说明。
 - vmnet 会记录前 12 个收发帧和 gVisor 网络栈的丢包计数（`net/framelog.go`），排查网络问题时看 `vmnet:` 开头的日志。
 - **主机端 `vmnet`**（`net/main.go`）：gvisor-tap-vsock 的 gVisor 网络栈，网关 `192.168.127.1` 同时是 DHCP 和
   DNS 服务器；客户机的 TCP/UDP 连接换成 App 自己的 socket 发出去，域名用手机系统的解析器（cgo）。
