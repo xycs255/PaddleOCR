@@ -51,12 +51,17 @@ typedef unsigned int gfp_t;
 #define cpu_to_le32(x) ((u32)(x))
 #define __force_le16 u16
 #define le16_to_cpu(x) ((u16)(x))
+#define __le16_to_cpu(x) ((u16)(x))
+#define u32_get_bits(v, m) (((v) & (m)) / ((m) & -(m)))
+#define MHZ_TO_KHZ(f) ((f) * 1000)
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define div_u64(a, b) ((u64)(a) / (b))
 #define IS_ERR(p) ((unsigned long)(p) >= (unsigned long)-4095)
 #define strscpy(d, s) ((void)snprintf(d, sizeof(d), "%s", s))
 #define EXPORT_SYMBOL(x)
 #define wmb() do { } while (0)
+static struct task_struct { const char *comm; int pid; } task = { "wpa_supplicant", 501 }, *current = &task;
+#define task_pid_nr(t) ((t)->pid)
 
 extern int bad;
 #define FAIL(...) do { bad++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); putchar('\n'); } while (0)

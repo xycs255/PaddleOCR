@@ -1,0 +1,91 @@
+Subject: [PATCH] um: um_wifi: register all four channels of the 80 MHz
+
+wlan0 said it was on 80 MHz around 5210, which are the channels 36, 40, 44 and 48, and
+had only 36 registered. When a channel is heard for the first time, cfg80211 looks 60
+seconds later whether the ones in use are allowed (reg_check_chans_work). With three of
+the four missing they were not, so it disconnected, with reason 3. The connection that
+followed was a first time again: it went on like that every 61 or 63 seconds, those
+being the ticks a timer of a minute can end on.
+
+The kernel's own rules allow 5170 to 5250 MHz with 80 MHz, no regulatory.db needed.
+
+And the line about a disconnect names who asked for it: a kworker is cfg80211 itself,
+wpa_supplicant is Android.
+
+diff --git a/arch/um/drivers/um_wifi.c b/arch/um/drivers/um_wifi.c
+index 92af7d38e..9cf4bdfd1 100644
+--- a/arch/um/drivers/um_wifi.c
++++ b/arch/um/drivers/um_wifi.c
+@@ -32,6 +32,7 @@
+ #include <linux/math64.h>
+ #include <linux/moduleparam.h>
+ #include <linux/rtnetlink.h>
++#include <linux/sched.h>
+ #include <linux/slab.h>
+ #include <net/cfg80211.h>
+ #include "um_wifi.h"
+@@ -69,7 +70,12 @@ struct um_wifi {
+ 	size_t req_len;
+ };
+ 
+-/* channel 36, 80 MHz: allowed by the rules the kernel starts with, no regulatory.db */
++/*
++ * channel 36, 80 MHz: allowed by the rules the kernel starts with, no regulatory.db.
++ * All four of the 80 MHz have to be registered. A minute after a channel was heard for
++ * the first time cfg80211 looks whether the one in use is allowed, and with 36 alone it
++ * disconnected each time.
++ */
+ #define CHAN 36
+ #define CHAN_MID 42
+ 
+@@ -81,9 +87,9 @@ static struct ieee80211_rate rates[] = {
+ static struct ieee80211_channel chan2 = {
+ 	.band = NL80211_BAND_2GHZ, .center_freq = 2437, .hw_value = 6, .max_power = 20,
+ };
+-static struct ieee80211_channel chan5 = {
+-	.band = NL80211_BAND_5GHZ, .center_freq = 5180, .hw_value = CHAN, .max_power = 20,
+-};
++#define C5(n) { .band = NL80211_BAND_5GHZ, .center_freq = 5000 + 5 * (n), \
++		.hw_value = (n), .max_power = 20 }
++static struct ieee80211_channel chan5[] = { C5(CHAN), C5(40), C5(44), C5(48) };
+ 
+ /* two streams, short guard interval, up to 80 MHz: 866.7 Mbit/s */
+ #define HT_CAP (IEEE80211_HT_CAP_SUP_WIDTH_20_40 | IEEE80211_HT_CAP_SGI_20 | \
+@@ -98,7 +104,7 @@ static struct ieee80211_supported_band band2 = {
+ 	.ht_cap = { .ht_supported = true, .cap = HT_CAP, .mcs = HT_MCS },
+ };
+ static struct ieee80211_supported_band band5 = {
+-	.band = NL80211_BAND_5GHZ, .channels = &chan5, .n_channels = 1,
++	.band = NL80211_BAND_5GHZ, .channels = chan5, .n_channels = ARRAY_SIZE(chan5),
+ 	.bitrates = rates + 4, .n_bitrates = ARRAY_SIZE(rates) - 4,
+ 	.ht_cap = { .ht_supported = true, .cap = HT_CAP, .mcs = HT_MCS },
+ 	.vht_cap = { .vht_supported = true, .cap = IEEE80211_VHT_CAP_SHORT_GI_80,
+@@ -189,7 +195,7 @@ static struct cfg80211_bss *seen(struct wiphy *wiphy)
+ {
+ 	u8 ie[IE_MAX];
+ 
+-	return cfg80211_inform_bss(wiphy, &chan5, CFG80211_BSS_FTYPE_PRESP, bssid,
++	return cfg80211_inform_bss(wiphy, chan5, CFG80211_BSS_FTYPE_PRESP, bssid,
+ 				   div_u64(ktime_get_boottime_ns(), 1000),
+ 				   WLAN_CAPABILITY_ESS | (sec ? WLAN_CAPABILITY_PRIVACY : 0),
+ 				   100, ie, ap_ies(ie, true), DBM_TO_MBM(rssi), GFP_KERNEL);
+@@ -315,7 +321,9 @@ static int op_disconnect(struct wiphy *wiphy, struct net_device *dev, u16 reason
+ 	conn_drop(w_of(dev));
+ 	netif_carrier_off(dev);
+ 	cfg80211_disconnected(dev, reason, NULL, 0, true, GFP_KERNEL);
+-	pr_info("disconnected, reason %d\n", reason);
++	/* a kworker is cfg80211 itself, wpa_supplicant is Android */
++	pr_info("disconnected, reason %d, by %s/%d\n", reason, current->comm,
++		task_pid_nr(current));
+ 	return 0;
+ }
+ 
+@@ -362,7 +370,7 @@ static int op_get_channel(struct wiphy *wiphy, struct wireless_dev *wdev, unsign
+ 	if (!netif_carrier_ok(wdev->netdev))
+ 		return -ENODATA;
+ 	*cd = (struct cfg80211_chan_def) {
+-		.chan = &chan5, .width = NL80211_CHAN_WIDTH_80, .center_freq1 = 5210,
++		.chan = chan5, .width = NL80211_CHAN_WIDTH_80, .center_freq1 = 5210,
+ 	};
+ 	return 0;
+ }

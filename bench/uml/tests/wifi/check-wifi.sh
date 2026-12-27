@@ -35,12 +35,23 @@ C="$S/include/net/cfg80211.h"
 	ieee80211_supported_band rate_info cfg80211_scan_info cfg80211_chan_def; do sed -n "/^struct $s {/,/^};/p" "$C"; done
 } > "$OUT/inc/80211.inc"
 sed -n '/^static void set_mandatory_flags_band/,/^}/p' "$S/net/wireless/util.c" > "$OUT/inc/bands.inc"
+# is the channel that is in use allowed: what cfg80211 asks after a minute, and the rule that has to be there without regulatory.db
+N="$S/net/wireless"
+{ sed -n '/^enum ieee80211_channel_flags {/,/^};/p' "$C"
+  for f in 'int nl80211_chan_width_to_mhz' 'static u32 cfg80211_get_start_freq' 'static u32 cfg80211_get_end_freq'; do sed -n "/^$f(/,/^}/p" "$N/chan.c"; done
+  sed -n '/^#define for_each_subchan(/,/[^\\]$/p;/^static bool cfg80211_valid_center_freq(/,/^}/p' "$N/chan.c"
+  echo 'static bool'; sed -n '/^cfg80211_chandef_valid_control_freq(/,/^}/p' "$N/chan.c"
+  sed -n '/^bool cfg80211_chandef_valid(/,/^}/p' "$N/chan.c"
+  sed -n '/^struct ieee80211_channel \*ieee80211_get_channel_khz(/,/^}/p' "$N/util.c"
+  sed -n '/^bool _cfg80211_chandef_usable(/,/^}/p;/^bool cfg80211_chandef_usable(/,/^}/p' "$N/chan.c"
+} > "$OUT/inc/chan.inc"
+grep -qF 'REG_RULE(5180-10, 5240+10, 80,' "$N/reg.c" || { echo "FAIL: 80 MHz at channel 36 is not allowed without regulatory.db any more" >&2; exit 1; }
 sed -n '/^struct arglist/,/^};/p;/^struct vector_fds/,/^};/p;/^#define MAXVARGS/p;/^#define TRANS_/p' "$S/$D/vector_user.h" > "$OUT/inc/user.inc"
 T="$S/$D/vector_transports.c"	# the headers of vnet=1, and what an open sets for them
 { grep '^#define GSO_ERROR' "$T"; for f in raw_form_header raw_verify_header build_bess_transport_data; do sed -n "/^static int $f(/,/^}/p" "$T"; done; } > "$OUT/inc/bess.inc"
 sed -n '/^char \*uml_vector_fetch_arg/,/^}/p;/^struct arglist \*uml_parse_vector_ifspec/,/^}/p' "$S/$D/vector_user.c" > "$OUT/inc/args.inc"
 echo '#pragma once' > "$OUT/inc/vector_user.h"
-grep -q set_mandatory_flags_band "$OUT/inc/bands.inc" && [ "$(grep -c '^}' "$OUT/inc/args.inc")" = 2 ] && [ "$(grep -c '^}' "$OUT/inc/bess.inc")" = 3 ] ||
+grep -q set_mandatory_flags_band "$OUT/inc/bands.inc" && [ "$(grep -c '^}' "$OUT/inc/args.inc")" = 2 ] && [ "$(grep -c '^}' "$OUT/inc/bess.inc")" = 3 ] && [ "$(grep -c "^}" "$OUT/inc/chan.inc")" = 10 ] ||
 	{ echo "FAIL: the kernel looks different" >&2; exit 1; }
 gcc -std=gnu11 -D_GNU_SOURCE -DCONFIG_CFG80211 -g -O1 -Wall -Wextra -Werror -Wno-sign-compare -Wno-unused-parameter -Wno-unused-function -Wno-pointer-sign \
 	-Wno-missing-field-initializers -Wno-override-init -Wno-discarded-qualifiers -Wno-incompatible-pointer-types \

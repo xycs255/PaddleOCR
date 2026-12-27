@@ -26,6 +26,23 @@ static int uml_vector_detach_bpf(int fd, void *b) { return 0; }
 #include "args.inc"
 #include "bands.inc"
 #include "bess.inc"
+// What cfg80211 asks a minute after a channel was heard for the first time (reg_check_chans_work): is the channel in use allowed?
+#define cfg80211_chandef_get_width(c) nl80211_chan_width_to_mhz((c)->width)
+#define cfg80211_chandef_is_s1g(c) false
+#define cfg80211_s1g_usable(w, c) false
+#define cfg80211_edmg_usable(w, a, b, c, d) false
+#define cfg80211_chandef_is_edmg(c) false
+#define cfg80211_edmg_chandef_valid(c) false
+#define valid_puncturing_bitmap(c, ...) (!(c)->punctured)
+#define cfg80211_s1g_get_start_freq_khz(c) 0
+#define cfg80211_s1g_get_end_freq_khz(c) 0
+#define ieee80211_channel_to_khz(c) (MHZ_TO_KHZ((c)->center_freq) + (c)->freq_offset)
+#define ieee80211_chandef_to_khz(c) (MHZ_TO_KHZ((c)->center_freq1) + (c)->freq1_offset)
+#define WARN_ON_ONCE(c) WARN_ON(c)
+struct ieee80211_sband_iftype_data { struct { bool has_eht; struct { u8 phy_cap_info[9]; } eht_cap_elem; } eht_cap; };
+#define IEEE80211_EHT_PHY_CAP0_320MHZ_IN_6GHZ 2
+#define for_each_sband_iftype_data(s, i, d) for (i = 0, d = NULL; d; )	// 6 GHz only
+#include "chan.inc"
 
 static int *checks;	// of all the children
 int bad, fail_alloc, no_skb, rtnl, wmtx, delivered;
@@ -641,7 +658,10 @@ static void t_connect(void)
 	EQ(rx(d, 40), 40);
 	xmit(d, 10, 100);
 	EQ(sent, 10);
+	klog[0] = 0;
+	task = (struct task_struct){ "kworker/u16:3", 77 };
 	EQ(disconnect(d, 3), 0);
+	STR(klog, "um_wifi: disconnected, reason 3, by kworker/u16:3/77\n");	// WifiDrops.java reads it
 	STR(events(d), "d");
 	EQ(d->carrier, 0);
 	EQ(rx(d, 40), 0);
@@ -740,6 +760,17 @@ static void t_station(void)
 	EQ(phy->ops->get_station(phy, d->ieee80211_ptr, (u8 *)"\2\0\0\0\0\1", &si), -ENOENT);
 	EQ(phy->ops->get_channel(phy, d->ieee80211_ptr, 0, &cd), 0);
 	EQ(cd.chan->center_freq == 5180 && cd.center_freq1 == 5210 && cd.width == NL80211_CHAN_WIDTH_80, 1);
+	EQ(cfg80211_chandef_usable(phy, &cd, IEEE80211_CHAN_DISABLED), 1);
+	EQ(band5.n_channels, 4);
+	if (band5.n_channels != 4)
+		return;
+	for (int i = 0; i < 4; i++) {
+		EQ(band5.channels[i].center_freq, 5180 + 20 * i);
+		band5.channels[i].flags = i ? IEEE80211_CHAN_NO_80MHZ : 0;
+	}
+	EQ(cfg80211_chandef_usable(phy, &cd, IEEE80211_CHAN_DISABLED), 0);	// the test can tell: that is what v167 did each minute
+	band5.n_channels = 1;
+	EQ(cfg80211_chandef_usable(phy, &cd, IEEE80211_CHAN_DISABLED), 0);
 	rate = 1200;
 	si = (struct station_info){};
 	EQ(phy->ops->get_station(phy, d->ieee80211_ptr, AP, &si), 0);
