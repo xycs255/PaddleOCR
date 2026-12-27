@@ -4,6 +4,7 @@ import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -21,15 +22,19 @@ final class NetDns {
   private final ConnectivityManager cm;
   private ConnectivityManager.NetworkCallback cb;
   private String last;
+  /** 写日志；手机的网络变了才写 */
+  private final java.util.function.Consumer<String> note;
+  private String said;
 
-  private NetDns(ConnectivityManager cm, OutputStream to) {
+  private NetDns(ConnectivityManager cm, OutputStream to, java.util.function.Consumer<String> note) {
+    this.note = note;
     this.cm = cm;
     this.to = to;
   }
 
   /** 开始盯着；拿不到网络服务也没关系，网络程序就只问系统解析器。返回的东西在网络程序结束时 stop */
-  static NetDns start(Context ctx, Process net) {
-    NetDns d = new NetDns(ctx.getSystemService(ConnectivityManager.class), net.getOutputStream());
+  static NetDns start(Context ctx, Process net, java.util.function.Consumer<String> note) {
+    NetDns d = new NetDns(ctx.getSystemService(ConnectivityManager.class), net.getOutputStream(), note);
     if (d.cm == null) return d;
     try {
       if (Build.VERSION.SDK_INT >= 24) {
@@ -37,6 +42,11 @@ final class NetDns {
           @Override
           public void onLinkPropertiesChanged(Network n, LinkProperties p) {
             d.send(line(p));
+          }
+
+          @Override
+          public void onCapabilitiesChanged(Network n, NetworkCapabilities c) {
+            d.say(c);
           }
 
           @Override
@@ -62,6 +72,16 @@ final class NetDns {
       cm.unregisterNetworkCallback(c);
     } catch (RuntimeException ignored) {
     }
+  }
+
+  /** 信号强弱一变也会叫，写出来的不变就不写 */
+  private synchronized void say(NetworkCapabilities c) {
+    String kind = c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ? "Wi-Fi" : c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ? "移动网络"
+        : c.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ? "网线" : "别的网络";
+    String s = NetSteps.network(kind, c.hasTransport(NetworkCapabilities.TRANSPORT_VPN), c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED));
+    if (s.equals(said) || cb == null) return;
+    said = s;
+    note.accept(s);
   }
 
   private static String line(LinkProperties p) {

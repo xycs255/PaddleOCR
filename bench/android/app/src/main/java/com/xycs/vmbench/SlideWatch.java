@@ -1,5 +1,6 @@
 package com.xycs.vmbench;
 
+import android.os.SystemClock;
 import android.view.Display;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -13,6 +14,15 @@ final class SlideWatch {
   static final String PREF = "slideLog";
   /** 渲染器松手后再记 1 秒，等手机说完最后几帧要 0.3 秒 */
   static final int SETTLE_MS = 1400;
+
+  /** 我们自己的诊断最多给滑动让多少秒，默认 60；0 = 到点就跑（v166 的做法） */
+  static final String WAIT_PREF = "diagWait";
+  static final int WAIT_SEC = 60;
+  /** 手指离开这么久才算不滑了 */
+  static final int QUIET_MS = 3000;
+  /** 手指按着；上次离开的时刻（SystemClock.elapsedRealtime），0 = 还没碰过 */
+  private static volatile boolean touching;
+  private static volatile long upAt;
 
   private static final ScheduledThreadPoolExecutor POOL = pool();
 
@@ -34,13 +44,26 @@ final class SlideWatch {
     return d == null ? 0 : Math.round(d.getRefreshRate() * 1000);
   }
 
+  /** 还要让多久（毫秒）；0 = 现在就能跑。since = 本来该跑的时刻，most = 最多让多久 */
+  static long wait(boolean touching, long upAt, long now, long since, long most) {
+    long left = since + most - now, w = touching ? 500 : upAt == 0 || upAt > now ? 0 : upAt + QUIET_MS - now;
+    return Math.max(0, Math.min(w, left));
+  }
+
+  static long wait(long now, long since, long most) {
+    return wait(touching, upAt, now, since, most);
+  }
+
   /** 手指要按下了（事件送进虚拟机以前叫） */
   static void down(VmEngine e, Display d, boolean force) {
+    touching = true;
     if (VmGfx.canSlides()) VmGfx.slideOn(force || e.store.prefs().getBoolean(PREF, true) ? 1 : 0, mhz(d), e.guestVsyncHz());
   }
 
   /** 全抬起来了。手机可能一松手就降刷新率：惯性滑动快完的时候再看一眼 */
   static void up(VmEngine e, Display d) {
+    upAt = SystemClock.elapsedRealtime();
+    touching = false;
     if (!VmGfx.canSlides()) return;
     POOL.schedule(() -> VmGfx.slideOn(-1, mhz(d), 0), 800, TimeUnit.MILLISECONDS);
     POOL.schedule(() -> drain(e), SETTLE_MS, TimeUnit.MILLISECONDS);

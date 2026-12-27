@@ -32,6 +32,8 @@ public class GuestRefreshTest {
   private volatile long skew;
   private volatile int runs, dieAfter;
   private volatile boolean inRun;
+  /** {@link GuestRefresh#ADOPT_PREF}。{@link GuestRefreshOldWayTest} 关着它把这里的全跑一遍 */
+  boolean adopt = true;
   private final List<String> notes = Collections.synchronizedList(new ArrayList<>()), vsync = Collections.synchronizedList(new ArrayList<>());
   private final Map<String, Integer> next = new HashMap<>();
 
@@ -87,7 +89,7 @@ public class GuestRefreshTest {
       @Override public void next(String vm, int hz) { next.put(vm, hz); }
       @Override public void changed() {}
     });
-    g.retryMs = g.busyMs = 5;
+    g.retryMs = g.busyMs = g.firstRetryMs = 5;
   }
 
   @After public void tearDown() {
@@ -396,12 +398,14 @@ public class GuestRefreshTest {
 
   private void bootMaker(int setting, boolean pin) throws Exception {
     g.boot("a", setting, RefreshRate.table(P120), RefreshRate.LIVE, 60);
-    g.maker(pin);
+    g.maker(pin, adopt);
     g.patched(true);
     g.phone(P120, 120, true);
     g.booted();
     until(() -> runs == 1);
     until(() -> g.view(true).problem == null && idle());
+    // 开机时系统在 120、我们以为是 60：换过去要说一声。单独测（aBootThatWasNotAt60IsTold），别的测试不数它
+    notes.removeIf(s -> s.contains("（系统本来在 "));
   }
 
   /** 后台那个线程闲下来了：换和看都在它上面 */
@@ -459,7 +463,7 @@ public class GuestRefreshTest {
     k.put("always", "120 120");
     k.put("half", "");
     g.boot("a", 60, RefreshRate.table(P120), RefreshRate.LIVE, 60);
-    g.maker(true);
+    g.maker(true, adopt);
     g.patched(true);
     g.phone(P120, 120, true);
     g.booted();
@@ -642,9 +646,161 @@ public class GuestRefreshTest {
     look(6000);
     broken = new IOException("等太久没回话");
     look(40_000);
-    assertEquals(0, notes.size());
+    assertEquals(adopt ? "[屏幕刷新率：读不出系统实际的，原文：空的]" : "[]", notes.toString());
+    look(130_000);
+    assertEquals("只说一次", adopt ? 1 : 0, notes.size());
     assertEquals(60, g.hz());
     assertEquals(0, g.view(true).seen);
+  }
+
+  // ---- 厂商系统：跟上实际的（GuestRefresh.ADOPT_PREF） ----
+
+  /** 开着：不锁定。front = 开完机时画面在不在前台 */
+  private void bootAdopt(int setting, boolean front) {
+    g.boot("a", setting, RefreshRate.table(P120), RefreshRate.LIVE, 60);
+    g.maker(false, true);
+    g.patched(true);
+    g.phone(P120, front ? 120 : 60, front);
+    g.booted();
+  }
+
+  /** 显示服务说的（安卓 16 的写法）；合成服务那边什么也读不出 */
+  private void onlyDisplay(String mode) throws Exception {
+    String b = k.base.getPath(), f = new String(Files.readAllBytes(new File(k.bin, "dumpsys").toPath()), StandardCharsets.UTF_8);
+    k.put("mode", mode);
+    k.fake("dumpsys", f.substring(f.indexOf('\n') + 1).replace("'SurfaceFlinger --displays')", "'SurfaceFlinger --displays') echo '  activeMode: something new'; exit 0;")
+        .replace("'display ') ", "'display ') sed \"s/HZ/$hz/g\" " + b + "/mode; "));
+  }
+
+  private static final String SF16 = "    mActiveSfDisplayMode=DisplayMode{id=0, width=1272, height=2772, xDpi=1.0, yDpi=1.0, peakRefreshRate=HZ.00001, vsyncRate=HZ.00001, appVsyncOffsetNanos=0, group=0}\n";
+
+  @Test public void aBootInTheBackgroundIsNotPushedDown() throws Exception {
+    maker();
+    k.put("sf", "120 120");
+    bootAdopt(0, false);
+    until(() -> runs == 1 && idle());
+    assertEquals("一条写的命令都没有", "", k.calls());
+    assertEquals(120, g.hz());
+    assertEquals("[120]", vsync.toString());
+    assertEquals("[屏幕刷新率：画面不在前台，不改系统的，跟着它实际的 120 Hz]", notes.toString());
+    assertTrue(RefreshRate.digest(g.view(true)), RefreshRate.digest(g.view(true)).contains("系统实际 屏幕 120 画 120"));
+    assertEquals("还没写过，关机时也不用放回去", "", g.beforePowerOff());
+    g.phone(P120, 60, false);
+    assertTrue(idle());
+    assertEquals("看一次就够", 1, runs);
+    // 回到前台：手机那一刻还是 60，等它升上来，不先把系统压下去
+    g.phone(P120, 60, true);
+    Thread.sleep(200);
+    g.phone(P120, 120, true);
+    until(() -> set().equals("120/120") && idle());
+    assertEquals("peak_refresh_rate=120\nmin_refresh_rate=120\n", k.calls());
+    assertFalse(vsync + "", vsync.contains("60"));
+    assertEquals(120, g.hz());
+  }
+
+  /** 手机一直是 60（省电）：等稳了照样换下去 */
+  @Test public void aSlowPhoneStillWins() throws Exception {
+    maker();
+    k.put("sf", "120 120");
+    bootAdopt(0, false);
+    until(() -> runs == 1 && idle());
+    g.phone(P120, 60, true);
+    skew += 10_000;
+    g.phone(P120, 60, true);
+    until(() -> set().equals("60/60") && idle());
+    assertEquals(60, g.hz());
+  }
+
+  @Test public void theDisplayServiceKnowsToo() throws Exception {
+    for (String mode : new String[] {SF16, "    mActiveSfDisplayMode=DisplayMode{id=0, width=1272, refreshRate=HZ.00001, appVsyncOffsetNanos=0, group=0}\n"}) {
+      session = new Object();
+      runs = 0;
+      vsync.clear();
+      maker();
+      new File(k.base, "calls").delete();
+      onlyDisplay(mode);
+      k.put("sf", "120 120");
+      bootAdopt(0, false);
+      until(() -> runs == 1 && idle());
+      assertEquals("[120]", vsync.toString());
+      k.put("half", "");
+      g.phone(P120, 120, true);
+      until(() -> set().equals("120/120") && idle());
+      assertNull("屏幕对了就算，画多少另说", g.view(true).problem);
+      look(6000);
+      assertEquals(120, g.view(true).seen);
+      assertEquals(60, g.view(true).paint);
+      new File(k.base, "half").delete();
+      g.setting(90);
+      until(() -> g.hz() == 90 && idle());
+      assertEquals("90/90", set());
+      assertNull(g.view(true).problem);
+    }
+  }
+
+  /** 只剩 --latency：说清楚是猜的，锁着也不为它去改 */
+  @Test public void latencyIsOnlyAGuess() throws Exception {
+    maker();
+    onlyDisplay("");
+    adopt = true;
+    bootMaker(120, true);
+    assertEquals(120, g.hz());
+    k.put("half", "");
+    new File(k.base, "calls").delete();
+    look(6000);
+    assertEquals(notes + "", 1, notes.stream().filter(s -> s.endsWith("（只问得到合成服务的周期，不一定是屏幕的），不改它")).count());
+    assertEquals("", k.calls());
+    assertEquals(120, g.hz());
+  }
+
+  @Test public void theRawTextIsKeptOnce() throws Exception {
+    maker();
+    onlyDisplay("    mActiveSfDisplayMode=null " + "x".repeat(300) + "\n");
+    String f = new String(Files.readAllBytes(new File(k.bin, "dumpsys").toPath()), StandardCharsets.UTF_8);
+    k.fake("dumpsys", f.substring(f.indexOf('\n') + 1).replace("echo $((1000000000 / r))", "echo 0"));
+    bootAdopt(0, false);
+    until(() -> notes.size() == 1 && idle());
+    assertTrue(notes.get(0), notes.get(0).startsWith("屏幕刷新率：读不出系统实际的，原文：activeMode: something new mActiveSfDisplayMode=null xxx"));
+    assertTrue(notes.get(0), notes.get(0).length() < 200);
+    assertEquals("", k.calls());
+    assertEquals(60, g.hz());
+  }
+
+  @Test public void aBootThatWasNotAt60IsTold() throws Exception {
+    maker();
+    bootAdopt(60, true);
+    until(() -> notes.size() == 1 && idle());
+    assertEquals("[屏幕刷新率：虚拟机换到 60 Hz（系统本来在 120 Hz）]", notes.toString());
+    assertEquals("min_refresh_rate=60\npeak_refresh_rate=60\n", k.calls());
+  }
+
+  /** 没换成：第一次就记一行、很快再试，最多三次；没回话和系统不肯换都算 */
+  @Test public void theFirstFailureIsToldAndRetriedSoon() throws Exception {
+    maker();
+    broken = new IOException("等太久没回话");
+    g.firstRetryMs = 300;
+    bootAdopt(120, true);
+    until(() -> notes.size() == 1);
+    assertEquals("屏幕刷新率：没换成 120 Hz，过一会儿再试：等太久没回话", notes.get(0));
+    assertEquals(1, runs);
+    broken = null;
+    until(() -> set().equals("120/120") && idle());
+    assertEquals(2, runs);
+    assertNull(g.view(true).problem);
+
+    k.put("always", "60 60");
+    g.firstRetryMs = 5;
+    new File(k.base, "calls").delete();
+    notes.clear();
+    vsync.clear();
+    g.setting(90);
+    until(() -> g.view(true).problem != null && idle());
+    assertEquals(k.calls(), GuestRefresh.TRIES, k.calls().split("min_refresh_rate=90\n", -1).length - 1);
+    assertEquals(notes + "", 2, notes.size());
+    assertTrue(notes.get(0), notes.get(0).startsWith("屏幕刷新率：没换成 90 Hz，过一会儿再试："));
+    assertTrue(notes.get(1), notes.get(1).startsWith("屏幕刷新率：没换成 90 Hz，还是 60 Hz："));
+    assertEquals("渲染器跟着实际的", "60", vsync.get(vsync.size() - 1));
+    assertEquals(60, g.hz());
   }
 
   /** 原版安卓：发的命令一个字不多，换完也不去看 */

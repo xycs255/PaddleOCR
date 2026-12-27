@@ -187,6 +187,48 @@ public class RomCalmTest {
     }
   }
 
+  /** 内存一节：匿名内存最多的 15 个，只写进程名和 MB。界面线程排队：读线程名不起进程 */
+  @Test
+  public void theDeskReportSaysWhoseMemoryItIs() throws Exception {
+    String sh = new String(Files.readAllBytes(new File("src/main/assets/romlog.sh").toPath()), StandardCharsets.UTF_8);
+    File b = dir.newFolder("anon"), bin = new File(b, "bin"), d = new File(b, "d");
+    for (File f : new File[] {bin, d}) assertTrue(f.mkdirs());
+    put(new File(b, "r.sh"), sh.replace("D=/mnt/vendor/vmlog/romlog\n", "D=" + d + "\n").replace("/proc/", b + "/proc/"));
+    for (int i = 1; i <= 20; i++) {
+      File p = new File(b, "proc/" + (100 + i));
+      assertTrue(p.mkdirs());
+      put(new File(p, "status"), "Name:\tx\nVmRSS:\t 9999999 kB\nRssAnon:\t" + String.format("%8d", i * 10 * 1024) + " kB\nRssFile:\t 5 kB\n");
+      put(new File(p, "cmdline"), i == 20 ? "system_server\0\0\0\0" : i == 19 ? "/system/bin/surfaceflinger\0-secret\0" : i == 18 ? "com.a.b:remote\0" : i == 17 ? "/vendor/bin/x --key=secret\0" : "com.app" + i + "\0");
+    }
+    File k = new File(b, "proc/7");  // 内核线程：没有这一行
+    assertTrue(k.mkdirs());
+    put(new File(k, "status"), "Name:\tkswapd0\n");
+    put(new File(k, "cmdline"), "");
+    File t = new File(b, "proc/120/task/120"), r2 = new File(b, "proc/120/task/121"), r3 = new File(b, "proc/120/task/122");
+    for (File f : new File[] {t, r2, r3}) assertTrue(f.mkdirs());
+    put(new File(t, "comm"), "ndroid.launcher\n");
+    put(new File(r2, "comm"), "RenderThread\n");
+    put(new File(r3, "comm"), "a b\n");
+    for (File f : new File[] {t, r2, r3}) put(new File(f, "schedstat"), "5000000 7000000 3\n");
+    fake(bin, "getprop", "");
+    fake(bin, "logcat", "");
+    fake(bin, "pidof", "[ $1 = com.android.launcher ] && echo 120");
+    fake(bin, "cat", "echo \"$*\" >>" + b + "/cats; exec /bin/cat \"$@\"");
+    String tools = System.getenv("VMBENCH_GUEST_TOOLS");
+    ProcessBuilder p = new ProcessBuilder(tools != null ? tools + "/sh" : "sh", b + "/r.sh", "desk", "0");
+    p.environment().put("PATH", bin + ":" + (tools != null ? tools + ":" : "") + System.getenv("PATH"));
+    Process r = p.start();
+    assertTrue(r.waitFor(20, java.util.concurrent.TimeUnit.SECONDS));
+    String s = new String(Files.readAllBytes(new File(d, "diag-desk.txt").toPath()), StandardCharsets.UTF_8);
+    StringBuilder want = new StringBuilder("== 匿名内存最多的 15 个进程（MB）\nsystem_server 200\nsurfaceflinger 190\ncom.a.b:remote 180\nx 170\n");
+    for (int i = 16; i > 5; i--) want.append("com.app").append(i).append(' ').append(i * 10).append('\n');
+    assertTrue(s, s.contains(want + "== 网页内核\n"));
+    assertFalse(s, s.contains("secret"));
+    assertTrue(s, s.contains("排队 com.android.launcher 主线程：") && s.contains("排队 com.android.launcher RenderThread：") && !s.contains("a b"));
+    String cats = new String(Files.readAllBytes(new File(b, "cats").toPath()), StandardCharsets.UTF_8);
+    assertFalse(cats, cats.contains("/task/"));
+  }
+
   private static void put(File f, String s) throws Exception {
     Files.write(f.toPath(), s.getBytes(StandardCharsets.UTF_8));
   }

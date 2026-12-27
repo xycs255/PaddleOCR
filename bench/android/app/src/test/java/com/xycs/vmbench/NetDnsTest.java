@@ -16,6 +16,7 @@ public class NetDnsTest {
     byte[] ll = InetAddress.getByName("fe80::1").getAddress();
     assertEquals("dns fe80:0:0:0:0:0:0:1%7", NetDns.line(Arrays.asList(Inet6Address.getByAddress(null, ll, 7)), false));
     assertEquals("dns ", NetDns.line(new ArrayList<>(), false));
+    assertEquals("网络：手机现在用 Wi-Fi，经过 VPN：是，手机确认能上网：否", NetSteps.network("Wi-Fi", true, false));
     assertEquals("指定了私人 DNS 就不能送", "dns private", NetDns.line(Arrays.asList(a), true));
   }
 }
