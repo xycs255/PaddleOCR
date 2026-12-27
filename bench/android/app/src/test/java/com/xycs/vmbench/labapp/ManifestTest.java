@@ -76,7 +76,9 @@ public class ManifestTest {
         "FOREGROUND_SERVICE_SPECIAL_USE", "POST_NOTIFICATIONS", "WAKE_LOCK",
         // v146「隐私权限」：虚拟机里的定位、相机，默认关，用户选了才问
         "ACCESS_COARSE_LOCATION", "ACCESS_FINE_LOCATION", "FOREGROUND_SERVICE_LOCATION",
-        "CAMERA"));
+        "CAMERA",
+        // v169「震动」：虚拟机要震时手机跟着震，只在画面开着时；安装时就给，不弹窗
+        "VIBRATE"));
     Set<String> got = new HashSet<String>();
     assertNotNull(pi.requestedPermissions);
     for (String p : pi.requestedPermissions) {

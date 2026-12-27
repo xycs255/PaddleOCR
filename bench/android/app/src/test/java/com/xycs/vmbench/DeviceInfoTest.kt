@@ -62,8 +62,8 @@ class DeviceInfoTest {
   /** 屏幕拉长：列表只画看得见的那几行，这样整页都在 */
   private fun tall() {
     val root = a.window.decorView
-    root.measure(View.MeasureSpec.makeMeasureSpec(1233, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(3600, View.MeasureSpec.EXACTLY))
-    root.layout(0, 0, 1233, 3600)
+    root.measure(View.MeasureSpec.makeMeasureSpec(1233, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(4800, View.MeasureSpec.EXACTLY))
+    root.layout(0, 0, 1233, 4800)
     idle()
   }
 
@@ -71,7 +71,7 @@ class DeviceInfoTest {
     idle()
     val root = a.window.decorView
     tall()
-    val bmp = Bitmap.createBitmap(1233, 3600, Bitmap.Config.ARGB_8888)
+    val bmp = Bitmap.createBitmap(1233, 4800, Bitmap.Config.ARGB_8888)
     root.draw(Canvas(bmp))
     val out = File("build/ui-shots").apply { mkdirs() }
     FileOutputStream(File(out, "device-$name.png")).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
