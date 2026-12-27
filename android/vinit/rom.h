@@ -12,13 +12,14 @@
 //   prop <名字>=<值>                       写进 my_company 的 build.prop：init 最后才读它，盖得过别的分区
 //   file /mnt/vendor/my_company/<路径> <内容>  放一个一行的小文件，上面的目录没有就建。包里真有 my_company 时不放（那是只读的盘）
 //   blank <路径>                           把一个文件换成空的，只能是 /system_ext/etc 下面的，和 rom_blankable() 里写死的两个。没有这个文件就不管
+//   feature-off <那份配置> <名字>            画面合成的功能表（只认 ROM_FEATURES 这一份）里的这一项关掉。表里没有、本来就关着的不动
 //   disable <脚本.rc> <服务>                 开机脚本里的这个服务不自动起，被起来了退出也不再重来。没有这个文件就不管
 //   group <一行> / passwd <一行>            接到 /vendor/etc 的同名文件后面
 //   end                                    最后一行，没有就是文件不全
 //
 // 计划有一点不对就停机，那时什么都还没挂。disk 挂不上：别的照做、都打出来，再停机（少几个分区开进去，
 // 包管理会把找不到的系统应用连数据一起删掉）。其余的失败只记一行。
-// App 要认的日志：rom plan lines=（要做的条数）、rom bg cpus=、rom soc 、rom ok|warn <动词> <到哪> …、rom fail disk <名字> <原因>、rom done ok= warn= fail=
+// App 要认的日志：rom plan lines=（要做的条数）、rom bg cpus=、rom soc 、rom perf 、rom ok|warn <动词> <到哪> …、rom fail disk <名字> <原因>、rom done ok= warn= fail=
 //
 // 镜像不可信：新根里的路径都用 openat2(RESOLVE_IN_ROOT) 打开，再从 /proc/self/fd/N 挂。这时还没 chroot，
 // 直接用 NEWROOT 拼路径的话，镜像里一个绝对链接就能让挂载或写文件落到 initramfs 上。
@@ -44,6 +45,10 @@
 #define ROM_BYTES (64 * 1024)
 #define ROM_LAYERS 32            // 一处最多叠几层
 #define COMPANY "/mnt/vendor/my_company"
+#define ROM_FEATURES "/my_product/vendor/etc/multimedia_display_feature_config.xml"
+#ifndef QPERF_SHIM
+#define QPERF_SHIM "/vmqperf.so"
+#endif
 
 struct rom_line { char *verb, *w[4]; };   // prop、group、passwd 后面的整段都在 w[0]
 static struct rom_line rom[ROM_LINES];
@@ -123,7 +128,7 @@ static int rom_name(const char *s) {
 // 把一行拆开放进 l。返回 NULL 表示没问题，否则是哪里不对
 static const char *rom_parse(char *s, struct rom_line *l) {
     static const struct { const char *verb; int words; } V[] = {   // 0 = 后面整段算一个
-        { "disk", 2 }, { "empty", 1 }, { "bind", 2 }, { "overlay", 2 }, { "disable", 2 }, { "apex", 4 }, { "vendor-ndk", 1 }, { "prop", 0 }, { "file", 0 }, { "blank", 1 }, { "group", 0 }, { "passwd", 0 },
+        { "disk", 2 }, { "empty", 1 }, { "bind", 2 }, { "overlay", 2 }, { "disable", 2 }, { "apex", 4 }, { "vendor-ndk", 1 }, { "prop", 0 }, { "file", 0 }, { "blank", 1 }, { "feature-off", 2 }, { "group", 0 }, { "passwd", 0 },
     };
     size_t i = 0;
     int n = 0;
@@ -152,6 +157,7 @@ static const char *rom_parse(char *s, struct rom_line *l) {
         good = eq && rom_chars(w[0], ".:@-", 200);
         if (eq) *eq = '=';
     }
+    if (!strcmp(l->verb, "feature-off")) good = !strcmp(w[0], ROM_FEATURES) && rom_chars(w[1], "", 60);
     if (!strcmp(l->verb, "file") && good) {
         w[1] = strchr(w[0], ' ');
         if (!w[1] || !w[1][1]) return "字数不对";
@@ -521,6 +527,88 @@ static void rom_do_disable(const char *rc, const char *name) {
     if (c >= 0) close(c);
 }
 
+// <feature …> 这个标签（[s, end)）里 |key|="…" 的值从哪里开始，没有是 NULL。前后都要有空白，别的属性名字的尾巴不算
+static char *rom_attr(char *s, const char *end, const char *key) {
+    size_t k = strlen(key);
+    for (char *p = s; (p = memmem(p, end - p, key, k)); p += k)
+        if (strchr(" \t\r\n", p[-1]) && end - p > (ptrdiff_t)k + 2 && p[k] == '=' && p[k + 1] == '"') return p + k + 2;
+    return NULL;
+}
+
+// 画面合成照这份表决定装哪些功能，enable="0" 的什么也不做。只改那一个字符，别的一个字节不动。注释里的不算
+// 附加内核参数 vm.rom.feature=0 不关
+static void rom_do_feature(const char *path, const char *name) {
+    enum { MAX = 1 << 20 };
+    static int turn;
+    char p[32], copy[60], where[200], v[8] = "";
+    size_t k = strlen(name);
+    int f = rom_file(rom_root, path), found = 0, did = 0, c = -1;
+    snprintf(where, sizeof where, "%s %s", path, name);
+    if (f < 0 && errno == ENOENT) { rom_good("feature-off", where, "没有这份表，不用关"); return; }
+    char *buf = f < 0 ? NULL : malloc(MAX);
+    ssize_t n = buf ? slurp(rom_fd(f, p), buf, MAX) : -1;
+    if (f >= 0) close(f);
+    if (n < 0) { rom_bad("feature-off", where, "打不开、是空的或太大", 0); free(buf); return; }
+    for (char *s = buf, *end; (s = strchr(s, '<')); s = end) {
+        if (!strncmp(s, "<!--", 4)) { if (!(end = strstr(s + 4, "-->"))) break; continue; }
+        if (!(end = strchr(s, '>'))) break;
+        if (strncmp(s, "<feature", 8) || !strchr(" \t\r\n", s[8])) continue;
+        char *a = rom_attr(s + 8, end, "name"), *on = rom_attr(s + 8, end, "enable");
+        if (!a || strncmp(a, name, k) || a[k] != '"') continue;
+        found++;
+        if (on && !strncmp(on, "1\"", 2)) { *on = '0'; did++; }
+        else if (!on || strncmp(on, "0\"", 2)) found = -1000;   // 没见过的写法
+    }
+    cmdline_get("vm.rom.feature", v, sizeof v);
+    if (!strcmp(v, "0")) rom_good("feature-off", where, "启动参数说不关");
+    else if (found < 0) rom_bad("feature-off", where, "写法不认识，没有动", 0);
+    else if (!did) rom_good("feature-off", where, found ? "本来就关着" : "表里没有，不用关");
+    else {
+        snprintf(copy, sizeof copy, "/debug_ramdisk/rom-feature%d", turn++);
+        if (rom_write(copy, -1, buf, n) == 0) c = rom_open(copy, O_PATH);
+        if (rom_mount(c, rom_open(path, O_PATH)) < 0) rom_bad("feature-off", where, "写或绑定不了", errno);
+        else rom_good("feature-off", where, "");
+        if (c >= 0) close(c);
+    }
+    free(buf);
+}
+
+// 高通性能库的替身（见 vmqperf.c）。只在框架里有那个类、两个库都在的系统上做；没有那个类的（联发科等）一个字都不提。
+// 先把原来的 compiler_rt 挪到没有人载入的 libqti_performance.so 上，再把替身盖在 compiler_rt 上。两步都成才算，不成就撤掉，和原来一样。
+// config.disable_renderscript 开着时 zygote 不载入 compiler_rt，替身没有用，不做。
+// 附加内核参数 vm.rom.perf=0 不做
+static void rom_qperf(void) {
+    static const char RT[] = "/system/lib64/libcompiler_rt.so", QTI[] = "/system_ext/lib64/libqti_performance.so";
+    static const char *const PROPS[] = { "/system/build.prop", "/system_ext/etc/build.prop", "/product/etc/build.prop", "/vendor/build.prop", "/my_manifest/build.prop", "/my_product/build.prop" };
+    static char buf[128 * 1024];
+    char v[8] = "", p[32];
+    const char *why = NULL;
+    int jar = rom_file(rom_root, "/system/framework/QPerformance.jar");
+    if (jar < 0) return;
+    close(jar);
+    cmdline_get("vm.rom.perf", v, sizeof v);
+    if (!strcmp(v, "0")) { say("rom perf off"); return; }
+    for (size_t i = 0; i < sizeof PROPS / sizeof *PROPS; i++) {
+        int f = rom_file(rom_root, PROPS[i]);
+        if (f >= 0 && slurp(rom_fd(f, p), buf, sizeof buf) > 0 && (strstr(buf, "config.disable_renderscript=1") || strstr(buf, "config.disable_renderscript=true"))) why = "这个系统不载入 compiler_rt";
+        if (f >= 0) close(f);
+    }
+    int rt = rom_file(rom_root, RT), qti = rom_file(rom_root, QTI), shim = open(QPERF_SHIM, O_PATH | O_CLOEXEC);
+    if (!why) why = shim < 0 ? "没带 vmqperf.so" : rt < 0 ? "没有 libcompiler_rt.so" : qti < 0 ? "没有 libqti_performance.so" : NULL;
+    chmod(QPERF_SHIM, 0644);
+    if (!why && rom_mount(rt, rom_open(QTI, O_PATH)) < 0) why = strerror(errno);
+    else if (!why && rom_mount(shim, rom_open(RT, O_PATH)) < 0) {
+        why = strerror(errno);
+        int back = rom_open(QTI, O_PATH);
+        if (back >= 0) { umount2(rom_fd(back, p), MNT_DETACH); close(back); }
+    }
+    if (rt >= 0) close(rt);
+    if (qti >= 0) close(qti);
+    if (shim >= 0) close(shim);
+    if (why) say("rom perf skipped（%s）：没有性能库的替身，冷启动应用时系统服务可能崩", why);
+    else say("rom perf ok");
+}
+
 static void rom_done(void) { say("rom done ok=%d warn=%d fail=%d", rom_ok, rom_warn, rom_fail); }
 
 // 开着几个核。不用 sysconf：它要读 /sys，这时外面还没有挂
@@ -609,13 +697,14 @@ static void rom_run(char *const names[], int nnames) {
         else if (rom_is(i, "apex")) rom_do_apex(l, names, nnames);
         else if (rom_is(i, "vendor-ndk")) rom_do_ndk(l->w[0]);
         else if (rom_is(i, "blank")) rom_do_blank(l->w[0]);
+        else if (rom_is(i, "feature-off")) rom_do_feature(l->w[0], l->w[1]);
         else if (rom_is(i, "file")) rom_do_file(l->w[0], l->w[1]);
     }
     // 我们写了 ro.soc.model=vsoc_arm64，厂商的看门狗发现系统服务卡死时就不是只重启它，而是往这里写 b 把整台虚拟机当场重启，
     // 现场和没落盘的数据都没了。盖成普通文件，写了没有用，看门狗接着照原版的办法只重启系统服务。
     // 不能绑 /dev/null：init.rc 会改这个路径的属主和权限
     // 关机时拿掉：/data 卸不下来时，init 自己要往这里写 e、i 清场再卸一次
-    if (!rom_fail) rom_rc();
+    if (!rom_fail) { rom_qperf(); rom_rc(); }
     if (!rom_fail) return;   // 还有 prop、group、passwd，在 setup_root() 里做完再打总数
     rom_done();
     errno = 0;

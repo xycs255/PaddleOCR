@@ -118,6 +118,9 @@
   - vinit 替系统叠的目录（`rom_do_overlay`、`old_seccomp_dir`、`sel.h` 重挂的），来源名不能以 `overlay` 开头：安卓 16 QPR 的 init 会当成调试系统，当场中止（v165）。
   - 摘要的「我们缺的」（`RomWhy.GAPS`，v166）只给人看，不给「自己试」用（`look` 不数）。`FIXED` 里的几样一定全列，README 让用户看「那行没了」来判断补丁有没有用，别让上限挤掉它。进程没了跟着没的路径（`/proc/数字`、cgroup 的 `pid_`）不收。`RomWhy.machine` 里新加的原因只认系统服务自己崩的：应用读不到节点就崩还算应用的，不然「自己试」不会停它。括号里放细节，合并时按 `thing()` 去掉括号比。
   - `um_psi_any=1`（补丁 0185，默认关）故意不在 `RunMode.MAKER_ARGS`：厂商的后台清理能用以后会不会多杀应用没有真机证据。厂商系统的亮度补丁由 vinit 打，App 不传 `vm.hwc.bright`，那是留给用户退回的（写 0）；它说的 `vinit: brightness patch ok / skipped (原因)` 摘要要留着。
+  - 高通性能库的替身（v169，没在真机试过）：`vinit/vmqperf.c` 由 `rom_qperf()` 顶在 `libcompiler_rt.so` 上（内核参数 `vm.rom.perf=0` 关）。它载入失败 zygote 就起不来，所以 `JNI_OnLoad` 只能返回成功，不要加会失败的步骤或新的依赖。
+    改了跑 `bash android/vinit/vmqperf-test.sh [厂商的 libqti_performance.so]`、`rom-test.sh`、`sel-test.sh`。`hal_ver` 不能到 2.3，那会打开另一批功能。
+  - 画面合成自己的功能（清晰度这些）写在 `/my_product/vendor/etc/multimedia_display_feature_config.xml`，不归 `oplus.software.*` 管：要关用 `rom.h` 的 `feature-off`（`RomSlot.DISPLAY_OFF`，内核参数 `vm.rom.feature=0` 不关）。
   - `rom.h` 的 `blank` 把一个文件换成空的，只许 `/system_ext/etc` 下面的；VINTF 清单不能用它，一个空片段会让整个目录都读失败。
   - 厂商虚拟机默认断网、不装 Root、只用兼容图形；`BootDoctor.trial` 是真，所以开不成不自动再开，但照样记下原因。换系统、恢复快照、导出快照都会换到厂商系统，别漏了断网。系统日志由 `RomLog` 从头收到尾，在「完整日志」里。
   - 换了 vendor、改了内核的 BPF 或文件系统选项，`RomKnow`、`RomPolicy` 要一起改。

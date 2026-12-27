@@ -40,11 +40,12 @@ final class RomFixes {
       {"persist.sys.activity_manager_native_boot.", "少几个应用同时收开机广播，把名额让给急的"},
   };
 
-  /** 按 {@link RomSlot#FEATURES_OFF}、COMPONENTS_OFF、APPS_OFF、BLANK_FILES、LEAN_BLANK、{@link RomCalm#BOOT_OFF} 里的名字开头认。组件是「包名 类名」，一个包里来由不同的分开写 */
+  /** 按 {@link RomSlot#FEATURES_OFF}、DISPLAY_OFF、COMPONENTS_OFF、APPS_OFF、BLANK_FILES、LEAN_BLANK、{@link RomCalm#BOOT_OFF} 里的名字开头认。组件是「包名 类名」，一个包里来由不同的分开写 */
   private static final String[][] NAMES = {
       // 先碰到的算，所以具体的要放在同开头的前面
       {"oplus.software.radio.virtualmodem_support", "没有虚拟基带。不关的话有个后台每 3 秒找它一次，一直找（真机日志）"},
       {"oplus.software.display.", "显示线程会一直等高通的颜色服务，我们没有，五分钟后整个系统重启"},
+      {"Sharpness", "清晰度要屏幕的颜色服务，我们没有。看完视频切走，画面合成的一个后台线程就一直等它，等到关机（真机日志）"},
       {"oplus.software.radio.", "没有蓝牙，电话进程一建它就碰到空的蓝牙适配器"},
       {"com.oplus.battery com.oplus.battery.OplusBatteryService", "拿到空的蓝牙适配器不检查就用，一起来就崩（真机日志）"},
       {"com.oplus.battery com.oplus.performance.EapConfigReceiver", "也会用到空的蓝牙适配器，起来就崩（真机日志）"},
@@ -105,6 +106,7 @@ final class RomFixes {
     add(l, Kind.ADD, From.ROM, "group", "", "补上厂商自己的用户组", "权限表里用到它们，认不出的组会让应用起不来；只要名字和编号");
     props(l, From.MAKER, RomSlot.PROPS);
     for (String x : RomSlot.FEATURES_OFF) add(l, Kind.FEATURE, From.MAKER, x, "", "关掉功能 " + x, why(NAMES, x));
+    for (String x : RomSlot.DISPLAY_OFF) add(l, Kind.FEATURE, From.MAKER, x, "", "画面合成里不装 " + x + "（表里有才关）", why(NAMES, x));
     components(l, From.MAKER, RomSlot.COMPONENTS_OFF);
     add(l, Kind.APP, From.MAKER, RomSlot.PORTAL_OVERLAY, "", "停用厂商写死的联网检测地址", why(NAMES, RomSlot.PORTAL_OVERLAY));
     add(l, Kind.FILE, From.MAKER, "decouping_wallpaper/default/vm", "1", "壁纸用静态的", "默认壁纸是视频，这里只能用处理器解，进桌面就占几个核");
