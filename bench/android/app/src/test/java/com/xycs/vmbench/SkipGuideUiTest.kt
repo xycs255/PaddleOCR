@@ -60,7 +60,8 @@ class SkipGuideUiTest {
       "query-activities) guide && printf 'priority=2 x\\ncom.meizu.setup/.Hello\\n'; [ -f $g/nodesk ] || printf 'priority=0 x\\ncom.meizu.flyme.launcher/.Launcher\\n';; esac")
     script(File(g, "settings"), "v=$1; shift; [ \"$1\" = --user ] && shift 2\ncase \$v in get) cat $g/s.$2 2>/dev/null || echo 0;; put) echo $3 >$g/s.$2;; esac")
     script(File(g, "pm"), "case $1 in disable) echo \"$4\" >>$g/off; echo 'new state: disabled';; default-state) rm -f $g/off; echo 'new state: default';; esac")
-    for (n in listOf("am", "getprop", "dumpsys")) script(File(g, n), "exit 0")
+    script(File(g, "dumpsys"), "[ -f $g/dark ] || echo '  ResumedActivity: ActivityRecord{1a u0 com.meizu.setup/.Hello t3}'")
+    for (n in listOf("am", "getprop")) script(File(g, n), "exit 0")
   }
 
   @After fun tearDown() {
@@ -106,6 +107,9 @@ class SkipGuideUiTest {
     File(g, "nodesk").writeText("")
     ask().let { assertTrue(it.title, it.title == "现在不能跳过" && it.message!!.contains("没有找到别的能当桌面的") && it.confirm == "知道了") }
     File(g, "nodesk").delete()
+    File(g, "dark").writeText("")
+    ask().let { assertTrue(it.message, it.title == "现在不能跳过" && it.message!!.contains("把屏幕点亮")) }
+    File(g, "dark").delete()
 
     val d = ask()
     assertTrue(d.title, d.title == "跳过开机引导？" && d.message!!.contains("com.meizu.setup") && d.message!!.contains("com.meizu.flyme.launcher") && d.confirm == "跳过")

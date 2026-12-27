@@ -404,7 +404,7 @@ class RomCheckShotTest {
   @Test fun importStandardLayout() {
     show(RomSamples.standardReport(RomSamples.standardOta()))
     set(s, "uri", uri)
-    page().let { assertTrue(it, it.contains("可以导入") && it.contains("在手机上只进到过开机引导，还没有到过桌面，不保证能到桌面") && it.contains("先不导入") && !it.contains("只能导入一加")) }
+    page().let { assertTrue(it, it.contains("可以导入") && it.contains("在手机上只有魅族 22 的 Flyme（安卓 16）到过桌面，还有不好用的地方，不保证能到桌面") && it.contains("先不导入") && !it.contains("只能导入一加")) }
     shot("17-standard", 1100)
   }
 

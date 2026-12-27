@@ -15,7 +15,7 @@ import java.util.regex.Pattern;
  * 只对正在用的那个用户，包不停、不删；改以前的样子先记在 {@link #record}，能放回去。那份记录在虚拟机的 /data 里，跟着快照、备份走。
  *
  * <p>不做的（{@link Plan#why} 说原因）：另外没有能当桌面的；没问全；系统正要人登录原来的账号（恢复出厂保护、激活锁、账号锁）。
- * 最后这一种，跳过引导就等于绕过它，所以看到一点样子就不做，宁可错认。
+ * 最后这一种，跳过引导就等于绕过它，所以看到一点样子就不做，宁可错认：开着的界面都看，不只看最上面的；看不到最上面是哪个也不做。
  */
 final class SkipGuide {
   static final String TITLE = "跳过开机引导", AT = RomTrial.SKIP_AT;
@@ -25,19 +25,27 @@ final class SkipGuide {
 
   private SkipGuide() {}
 
-  /** 问现在怎么样。每行开头的两个字母是哪一样，看 {@link #read} */
-  static String look() {
+  /** 只问引导是哪个、真的桌面是哪个（{@link #guides}、{@link #desks} 用得到的）。不慢，到桌面以后引擎也问 */
+  static String who() {
     return "u=$(am get-current-user 2>/dev/null); case \"$u\" in ''|*[!0-9]*) u=0;; esac\n"
         + "echo \"gU $u\"\n"
         + "echo \"gD $(settings get global device_provisioned 2>/dev/null)\"\n"
         + "echo \"gS $(settings get --user $u secure user_setup_complete 2>/dev/null)\"\n"
+        + "cmd package query-activities --brief --user $u " + HOME + " 2>/dev/null | sed 's/^/gH /'\n"
+        + "cmd package query-activities --brief --user $u " + HOME.replace("HOME", "SETUP_WIZARD") + " 2>/dev/null | sed 's/^/gW /'\n";
+  }
+
+  /** 问现在怎么样。每行开头的两个字母是哪一样，看 {@link #read} */
+  static String look() {
+    return who()
         + "echo \"gF $(settings get secure secure_frp_mode 2>/dev/null) $(settings get global secure_frp_mode 2>/dev/null)\"\n"
         // 恢复出厂保护的那块分区：32 字节校验，再是记号和里面有多少东西。没有这块分区就没有这一行
         + "p=$(getprop ro.frp.pst 2>/dev/null); if [ -n \"$p\" ] && [ -e \"$p\" ]; then echo gB $(dd if=\"$p\" bs=1 skip=32 count=8 2>/dev/null | od -An -tu1); fi\n"
         + "echo \"gN $(cmd package resolve-activity --brief --user $u " + HOME + " 2>/dev/null | tail -n 1)\"\n"
-        + "cmd package query-activities --brief --user $u " + HOME + " 2>/dev/null | sed 's/^/gH /'\n"
-        + "cmd package query-activities --brief --user $u " + HOME.replace("HOME", "SETUP_WIZARD") + " 2>/dev/null | sed 's/^/gW /'\n"
-        + "echo \"gT $(dumpsys activity activities 2>/dev/null | grep -m 1 ResumedActivity)\"\n"
+        // 最上面的一个；还开着的全部（要原来账号的那页可能被别的页盖着，灭了屏就没有最上面的）
+        + "a=$(dumpsys activity activities 2>/dev/null | grep 'ActivityRecord{')\n"
+        + "echo \"gT $(echo \"$a\" | grep -m 1 ResumedActivity)\"\n"
+        + "echo \"$a\" | grep -oE '[A-Za-z][A-Za-z0-9_.]*/[A-Za-z0-9_.$]+' | sort -u | sed 's/^/gA /'\n"
         + "[ -r " + record + " ] && sed 's/^/gR /' " + record + "\ntrue\n";
   }
 
@@ -72,6 +80,8 @@ final class SkipGuide {
     boolean locked, block;
     /** 现在按主屏幕键会到哪、最上面是哪个界面，不知道是空串 */
     String now = "", top = "";
+    /** 开着的全部界面，压在后面的也在 */
+    final Set<String> pages = new LinkedHashSet<>();
     final List<Home> homes = new ArrayList<>();
     final Set<String> wizards = new LinkedHashSet<>();
     /** 以前跳过时记下的，没有是空的；两样的原值 */
@@ -146,7 +156,10 @@ final class SkipGuide {
           if (!name.isEmpty()) s.wizards.add(pkg(name));
           break;
         case 'T':
-          for (String w : v.split(" ")) if (s.top.isEmpty()) s.top = full(w);
+          for (String w : v.split(" ")) if (s.top.isEmpty()) s.top = full(w.replace("}", ""));
+          break;
+        case 'A':
+          if (!name.isEmpty()) s.pages.add(name);
           break;
         case 'R':
           record(s, v);
@@ -201,9 +214,11 @@ final class SkipGuide {
     }
     if (s.homes.isEmpty() || s.device.isEmpty() || s.setup.isEmpty()) return p.no("没问全这个系统的桌面是哪个、设置过没有，先不动。等它忙完再试一次");
     if (s.locked || !s.done() && s.block) return p.no("这个系统正处在恢复出厂保护里，要登录原来的账号。App 不绕过它");
-    if (LOCKED.matcher(s.top).find()) return p.no("屏幕上这一页（" + s.top.substring(s.top.lastIndexOf('.') + 1) + "）像是在要原来的账号。App 不绕过账号锁和激活锁。要是只是普通的一页，先往前走一步再试");
+    for (String a : s.pages) if (LOCKED.matcher(a).find()) return p.no("开着的界面里有一页（" + a.substring(a.lastIndexOf('.') + 1) + "）像是在要原来的账号。App 不绕过账号锁和激活锁，要先在虚拟机里登录原来的账号");
     if (guides.isEmpty() && s.done()) return p.no("它不在开机引导里：已经设置完了，占着桌面位置的也不是引导");
     if (desks.isEmpty()) return p.no("这个系统里除了引导，没有找到别的能当桌面的程序。跳过去就没有桌面了，所以不做");
+    // 灭了屏、锁着屏时没有最上面的一个。看不到就不知道是不是正在要原来的账号
+    if (s.top.isEmpty() || !s.pages.contains(s.top)) return p.no("没看到虚拟机屏幕上是哪一页。先进画面把屏幕点亮，看得到引导了再试");
     p.desk = desks.iterator().next();
     for (Home h : s.homes) if (guides.contains(h.pkg()) && p.off.size() < 16 && !p.off.contains(h.name)) p.off.add(h.name);
     p.guide = guides.contains(pkg(s.now)) ? pkg(s.now) : guides.isEmpty() ? "" : guides.iterator().next();

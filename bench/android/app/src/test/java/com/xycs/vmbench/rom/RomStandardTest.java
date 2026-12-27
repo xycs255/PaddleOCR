@@ -99,9 +99,9 @@ public class RomStandardTest {
     // 没有挂的照实写；手机芯片那边的、哪个系统都有的不提
     assertEquals(Arrays.asList("/product/vm-system", "/mnt/product/vm-persist", "/logfs", "/mzlogfs"), s.all("unmounted"));
     assertTrue(item("pkg.unmounted"), item("pkg.unmounted").contains("有 4 处 App 不会挂"));
-    assertTrue(s.note(), s.note().contains("3 个分区，标准布局（在手机上只进到过开机引导，还没有到过桌面）") && s.note().contains("挂载表里没有照做的 /product/vm-system、"));
+    assertTrue(s.note(), s.note().contains("3 个分区，标准布局（在手机上只有魅族 22 的 Flyme（安卓 16）到过桌面，还有不好用的地方）") && s.note().contains("挂载表里没有照做的 /product/vm-system、"));
     // 结论照实说
-    assertTrue(rep.conclusion(), rep.conclusion().startsWith("可以导入，") && rep.conclusion().contains("在手机上只进到过开机引导，还没有到过桌面，不保证能到桌面。") && !rep.conclusion().contains("开到过桌面，还有不好用"));
+    assertTrue(rep.conclusion(), rep.conclusion().startsWith("可以导入，") && rep.conclusion().contains("在手机上只有魅族 22 的 Flyme（安卓 16）到过桌面，还有不好用的地方，不保证能到桌面。") && !rep.conclusion().contains("开到过桌面，还有不好用"));
     RomSlot r = RomSlot.parse(s.text());
     assertEquals(s.text(), r.text());
     assertFalse(r.oplus());
@@ -117,9 +117,10 @@ public class RomStandardTest {
         + "prop dalvik.vm.heapstartsize=16m\nprop dalvik.vm.heapgrowthlimit=256m\nprop dalvik.vm.heaptargetutilization=0.5\nprop dalvik.vm.heapminfree=8m\nprop dalvik.vm.heapmaxfree=16m\n"
         + "prop ro.kernel.watermark_scale_factor=100\nprop ro.setupwizard.mode=DISABLED\nprop ro.hwui.use_vulkan=false\nprop debug.renderengine.backend=skiaglthreaded\n"
         + "prop debug.sf.enable_hwc_vds=false\nprop ro.logd.size=4M\nprop debug.hwui.renderer=skiagl\n";
-    // 魅族的两个组件，见 RomSlot.STANDARD_OFF
+    // 魅族的三个组件，见 RomSlot.STANDARD_OFF
     String off = "file /product/etc/sysconfig/com.vm.components.xml <config><component-override package=\"com.meizu.earphone\"><component class=\"com.meizu.earphone.biz.devicecontrol.TWSControlService\" enabled=\"false\"/></component-override>"
-        + "<component-override package=\"com.meizu.smarthome\"><component class=\"com.meizu.smarthome.AndroidDevicesService\" enabled=\"false\"/></component-override></config>\n";
+        + "<component-override package=\"com.meizu.smarthome\"><component class=\"com.meizu.smarthome.AndroidDevicesService\" enabled=\"false\"/></component-override>"
+        + "<component-override package=\"com.flyme.auto.launcherflow\"><component class=\"com.flyme.auto.launcherflow.LauncherFlowService\" enabled=\"false\"/></component-override></config>\n";
     assertEquals("vmrom 1\nlayout standard\n" + props + off + "end\n", s.plan(false));
     String boot = s.plan(true).substring(("vmrom 1\nlayout standard\n" + props).length());
     assertTrue(boot, boot.startsWith("prop ro.radio.noril=true\n" + off));
@@ -204,7 +205,7 @@ public class RomStandardTest {
     // 一加的机型刷了标准布局的系统：不能说这个机型开到过桌面
     t.parts.put("product", new RomKit.MemFs().put("etc/build.prop", "ro.product.product.model=CPH2649\n").put("etc/sysconfig/x.xml", "<config/>"));
     good();
-    assertTrue(rep.conclusion(), rep.conclusion().contains("这种布局（系统这边只有 system、system_ext、product）在手机上只进到过开机引导，还没有到过桌面"));
+    assertTrue(rep.conclusion(), rep.conclusion().contains("这种布局（系统这边只有 system、system_ext、product）在手机上只有魅族 22 的 Flyme（安卓 16）到过桌面，还有不好用的地方"));
     for (String[] b : RomKnow.BOOTED) assertFalse(b[0], b[0].toLowerCase(java.util.Locale.ROOT).contains("meizu"));
   }
 

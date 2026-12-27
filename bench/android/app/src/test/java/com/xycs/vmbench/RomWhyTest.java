@@ -710,4 +710,26 @@ public class RomWhyTest {
     com.xycs.vmbench.rom.RomTrial.Boot b = RomWhy.look(Collections.singletonList(f));
     assertTrue(b.crashes.size() == 2 && b.crashes.get(0).guide && !b.crashes.get(1).guide);
   }
+
+  /** 系统自己的程序死过，摘要最前面不能说系统服务没有崩；只是别的原生程序崩，应用照列，那一句不写 */
+  @Test public void systemCrashesAreNotDenied() throws Exception {
+    List<String> app = Arrays.asList(l(1, 417, "I boot_progress_start: 4489"), l(1, 417, "I Zygote  : System server process 900 has been created"),
+        l(5, 3000, "E AndroidRuntime: FATAL EXCEPTION: main"), l(5, 3000, "E AndroidRuntime: Process: com.a.b, PID: 3000"), l(5, 3000, "E AndroidRuntime: java.lang.IllegalStateException: x"));
+    assertTrue(why(app.toArray(new String[0])).startsWith(RomWhy.TITLE + "\n【应用自己崩】1 个：com.a.b 1 次。系统服务没有崩\n"));
+    for (String[] bad : new String[][] {
+        {l(9, 900, "F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 950 (binder:900_1), pid 900 (system_server)")},
+        {l(9, 417, "E Zygote  : Exit zygote because system server (pid 900) has terminated")},
+        {l(9, 500, "F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 510 (RenderEngine), pid 500 (surfaceflinger)")},
+        {l(9, 500, "F SurfaceFlinger: bad state"), l(9, 500, "F libc    : Fatal signal 6 (SIGABRT), code -1 (SI_QUEUE) in tid 500 (surfaceflinger), pid 500 (surfaceflinger)")},
+        {l(9, 418, "I boot_progress_start: 9489"), l(9, 418, "I Zygote  : System server process 1900 has been created")}}) {
+      List<String> l = new ArrayList<>(app);
+      l.addAll(Arrays.asList(bad));
+      String t = why(l.toArray(new String[0]));
+      assertTrue(t, !t.contains("系统服务没有崩") && !t.contains("【应用自己崩】") && t.contains("com.a.b"));
+    }
+    List<String> l = new ArrayList<>(app);
+    l.add(l(9, 600, "F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 600 (cameraserver), pid 600 (cameraserver)"));
+    String t = why(l.toArray(new String[0]));
+    assertTrue(t, t.contains("【应用自己崩】1 个：com.a.b 1 次\n") && !t.contains("系统服务没有崩"));
+  }
 }

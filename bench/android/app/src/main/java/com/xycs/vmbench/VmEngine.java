@@ -4533,8 +4533,7 @@ public final class VmEngine {
   /** 问虚拟机：桌面和输入法是哪个包，用户自己装了什么。没问到就按名字猜 */
   private void known(RomTrial.Known k) {
     try {
-      String out = guest.run(ADAPT_ASK + SkipGuide.look(), 30_000).outText();
-      for (String l : out.split("\n")) {
+      for (String l : guest.run(ADAPT_ASK, 30_000).outText().split("\n")) {
         String p = l.length() > 2 ? l.substring(2).trim() : "";
         int cut = p.indexOf('/');
         if (cut > 0) p = p.substring(0, cut);
@@ -4543,8 +4542,13 @@ public final class VmEngine {
         else if (l.startsWith("H ") || l.startsWith("I ")) k.home.add(p);
         if (l.startsWith("H ")) k.asked = true;
       }
-      // 占着桌面位置的是开机引导：它不是桌面，真的那个另外记
-      SkipGuide.State s = SkipGuide.read(out);
+    } catch (Exception e) {
+      note("自己试：没问到桌面和输入法是哪个，按名字认（" + e.getMessage() + "）");
+      return;
+    }
+    // 占着桌面位置的是开机引导：它不是桌面，真的那个另外记。分开问：问不成时上面问到的照样算，引导还当成桌面
+    try {
+      SkipGuide.State s = SkipGuide.read(guest.run(SkipGuide.who(), 15_000).outText());
       java.util.Set<String> guides = SkipGuide.guides(s);
       guides.retainAll(k.home);
       if (guides.isEmpty()) return;
@@ -4552,7 +4556,7 @@ public final class VmEngine {
       k.home.removeAll(guides);
       k.home.addAll(SkipGuide.desks(s));
     } catch (Exception e) {
-      note("自己试：没问到桌面和输入法是哪个，按名字认（" + e.getMessage() + "）");
+      note("没问到占着桌面位置的是不是开机引导（" + e.getMessage() + "）");
     }
   }
 

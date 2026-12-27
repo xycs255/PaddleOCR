@@ -55,6 +55,7 @@ final class RomFixes {
       {"com.oplus.battery com.oplus.performance.EapConfigReceiver", "也会用到空的蓝牙适配器，起来就崩（真机日志）"},
       {"com.meizu.earphone", "没有蓝牙。控制中心一去连它，就碰到空的蓝牙适配器崩掉（真机日志）"},
       {"com.meizu.smarthome", "没有蓝牙。控制中心一去连它，就碰到空的蓝牙适配器崩掉（真机日志）"},
+      {"com.flyme.auto.launcherflow", "没有蓝牙。桌面一去连它，就碰到空的蓝牙适配器崩掉（真机日志）"},
       {"com.oplus.gesture", "去读解锁以后才能读的设置，一起来就崩（真机日志）"},
       {"org.codeaurora.ims", "没有基带"},
       {"com.qualcomm.qti.telephonyservice", "没有基带"},

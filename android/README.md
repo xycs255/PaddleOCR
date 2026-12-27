@@ -6,13 +6,19 @@
 
 ### 在手机上看到过什么
 
-v171 的一份真机日志：魅族 22 的 Flyme（安卓 16，标准布局）第一次开就进了开机引导，13.5 秒 `boot_completed`，系统服务一次没崩，也没有原生崩溃。引导走到指纹那一页，`com.meizu.setup` 一打开就崩，回到联网那页，再走又崩，一分多钟 13 次。**还没有到过桌面**，`RomKnow.BOOTED` 没有加它，导入页和日志里的话改成「在手机上只进到过开机引导，还没有到过桌面」。
+都是 v171 的，魅族 22 的 Flyme（安卓 16，标准布局），两份真机日志：
+
+- **第一次开**：进了开机引导，13.5 秒 `boot_completed`，系统服务一次没崩，也没有原生崩溃。引导走到指纹那一页，`com.meizu.setup` 一打开就崩，回到联网那页，再走又崩，一分多钟 13 次。
+- **后来进了桌面**（有截图），再重开一次直接到魅族自己的桌面，没有再出引导。引导是走完的还是手工停的，不清楚。
+- **到了桌面，同一个根子的后果更重**：常驻的 `com.flyme.systemuitools` 一起来就去碰指纹（`addAuthenticatorsRegisteredCallback`），碰到 null 就崩，系统马上又拉起来，三分钟崩了 309 次（全部起进程的四分之三），整机被它拖慢，滑动每 100 次刷新少 23 次（在引导里那次是 4 次）。
+
+`RomKnow.BOOTED` 没有加它：不知道引导是怎么过去的，那次又一直有常驻的程序在崩。导入页和日志里的话改成「在手机上只有魅族 22 的 Flyme（安卓 16）到过桌面，还有不好用的地方」。
 
 **下面改的都只在电脑上测过，没有在手机上跑过。**
 
 ### 为什么崩：我们把「有指纹」删掉了
 
-vinit 在 `/vendor` 里把 `android.hardware.fingerprint` 声明成不可用。原版和 GSI 没事；标准布局也真的删得掉，系统就不注册指纹服务，`FingerprintManager` 是 null，引导和设置都不检查就用。一加的 `my_stock` 另有一份更高档的声明，删不掉，所以从来没有这个问题。
+vinit 在 `/vendor` 里把 `android.hardware.fingerprint` 声明成不可用。原版和 GSI 没事；标准布局也真的删得掉，系统就不注册指纹服务，`FingerprintManager` 是 null，引导、设置、`systemuitools` 都不检查就用。一加的 `my_stock` 另有一份更高档的声明，删不掉，所以从来没有这个问题。
 
 - **现在标准布局留着这条声明**：指纹服务照常注册，问「录过没有」答没有。一加、原版、GSI 的一个字没变。退回 v171 的样子：附加内核参数 `vm.rom.fp=0`。
 - **不会又空转**。指纹 HAL 当年占满一个核，是因为它要连的 `qemud:fingerprintlisten` 一连上就断，它马上再连。v157 起渲染器接着、不说话，它就停在 `epoll_wait` 里，每 250 毫秒醒一次（反汇编看的）。一加的系统这几版其实一直是这样跑的：v168、v169 的三份真机日志里，这个 HAL 被拉起来、报出「一个都没录」，以后再没有出过声，也不在内核采样到的程序里。
@@ -25,9 +31,10 @@ vinit 在 `/vendor` 里把 `android.hardware.fingerprint` 声明成不可用。�
 
 | 日志里的 | 查下来 | 怎么办 |
 |---|---|---|
-| `com.meizu.setup`、`com.android.settings` 崩 | `FingerprintManager` 是 null | 上面那一条 |
-| `com.meizu.earphone`、`com.meizu.smarthome` 各崩 2 次 | 没有蓝牙，`BluetoothAdapter` 是 null。都是控制中心的「设备控制」去连它们的服务时拉起来的 | 不启动那两个服务（`RomSlot.STANDARD_OFF`，安卓自己的 `component-override`）。包留着，点图标打开照样会崩 |
-| `com.qti.phone` 崩 1 次，telephony service is null | 它比电话进程早起了 0.3 秒；1.7 秒后重新起来，再没崩过。和 `ro.radio.noril` 无关 | 不改 |
+| `com.meizu.setup`、`com.android.settings`、`com.flyme.systemuitools` 崩 | `FingerprintManager` 是 null | 上面那一条 |
+| `com.meizu.earphone`、`com.meizu.smarthome` 各崩 2 次（第二份只有后一个） | 没有蓝牙，`BluetoothAdapter` 是 null。都是控制中心的「设备控制」去连它们的服务时拉起来的 | 不启动那两个服务（`RomSlot.STANDARD_OFF`，安卓自己的 `component-override`）。包留着，点图标打开照样会崩 |
+| `com.flyme.auto.launcherflow` 崩 2 次（第二份） | 也是没有蓝牙。桌面一起来就去连它的服务（看名字是连车机的），服务一建就崩，10 秒后再来一次又崩，从来没有起来过 | 同上，不启动那个服务 |
+| `com.qti.phone`，telephony service is null | 它比电话进程早起了一点。两份日志分别崩 1 次和 3 次，都在开机那一两秒里，电话进程起来以后就好。和 `ro.radio.noril` 无关 | 不改 |
 | uwb、thread_network 的「No service published」 | 安卓自己对没有的硬件记的一句，不是崩溃 | 不改 |
 
 蓝牙仍然声明成没有：没有蓝牙芯片，说有的话系统的蓝牙程序会一直崩。相机、NFC、电话在这份日志里没有因为空的管理器崩过，没有动。
@@ -42,10 +49,11 @@ vinit 在 `/vendor` 里把 `android.hardware.fingerprint` 声明成不可用。�
 
 再点一次就能放回去。改以前的样子记在虚拟机的 `/data/.vm-guide`，所以跟着快照、备份走。中途哪一步不成，当场放回原样。命令走的是和传文件、装应用一样的那条路，宽容和严格的 SELinux 都用它。
 
-**不做的，会说原因**：没找到别的能当桌面的程序；没问全；系统正处在恢复出厂保护里（`secure_frp_mode`，或者还没设置完、`ro.frp.pst` 那块分区里有东西、读不出来）；屏幕上那一页的名字像在要原来的账号（激活锁、账号锁、找回手机）。最后一种按名字认，**各家的名字不一样，认不全**。引导里没走完的（账号、锁屏、同意条款）不替用户做。
+**不做的，会说原因**：没找到别的能当桌面的程序；没问全；系统正处在恢复出厂保护里（`secure_frp_mode`，或者还没设置完、`ro.frp.pst` 那块分区里有东西、读不出来）；开着的界面里有一页的名字像在要原来的账号（激活锁、账号锁、找回手机），压在别的页后面的也算；看不到屏幕上是哪一页（灭着屏、锁着屏）。账号锁按名字认，**各家的名字不一样，认不全**。引导里没走完的（账号、锁屏、同意条款）不替用户做。
 
 - 「反复崩的自动停」认出崩的是占着桌面位置的引导时，通知里说在哪点，不替用户点。原版和 GSI 也一样：平时不去问虚拟机，反复崩的那个名字像引导时才问。
-- 「自己试」不把引导的崩溃当成要改系统，不算进好坏的比较；试完的结果里写明卡在引导里、在哪跳过。
+- 「自己试」不停引导自己的组件；试完的结果里写明卡在引导里、在哪跳过。
+- 停了别的组件以后引导才开始崩，照旧当成变差、放回去，和 v171 一样：可能就是停错了东西。
 
 ### 摘要里一眼看出来
 
@@ -56,15 +64,15 @@ vinit 在 `/vendor` 里把 `android.hardware.fingerprint` 声明成不可用。�
 【应用自己崩】4 个：com.meizu.earphone 2 次、com.meizu.smarthome 2 次、com.qti.phone 1 次、com.android.settings 1 次。系统服务没有崩
 ```
 
-谁占着桌面的位置，看系统自己起桌面的那一行；名字不像引导的不说是引导。系统服务自己崩过时不写后一行，先看它。
+谁占着桌面的位置，看系统自己起桌面的那一行；名字不像引导的不说是引导。系统服务、画面合成这些自己崩过，或者整个安卓重来过，不写后一行，也不说「系统服务没有崩」；有别的原生崩溃时只是不写这半句。
 
 ### 请你这样试
 
-1. 更新后直接开那台魅族，不用重新导入。引导应该能走过指纹那页；它要录指纹时点跳过。
-2. 还是卡住：这台的「设置 → 系统 → 跳过开机引导」。
-3. 不管到没到桌面，发诊断摘要和完整日志。想看的是：指纹的 HAL 有没有占 CPU（「谁在空转」）、耳机和智能家居还崩不崩。
+1. 更新后直接开那台魅族，不用重新导入，在桌面上滑一两分钟。
+2. 发诊断摘要和完整日志。先看 `com.flyme.systemuitools` 还崩不崩、滑动还少不少，再看指纹的 HAL 有没有占 CPU（「谁在空转」）。
+3. 新建一台重走引导时：到指纹那页点跳过；还是卡住就用这台的「设置 → 系统 → 跳过开机引导」。
 
-测试：`rom-test.sh`（标准布局留着、`vm.rom.fp=0` 换掉、一加的照旧换掉）、`sel-test.sh`（指纹 HAL 在严格模式下放行和拒绝的几条）；App 的 `SkipGuideTest`、`SkipGuideUiTest`（没有别的桌面、恢复出厂保护、账号锁、失败放回、恢复）、`RomWhyTest`、`RomGuardTest`、`RomTrialTest`、`CrashWatchTest`、`RomStandardTest`。`RomPlanOldTest` 没有改，照样过。
+测试：`rom-test.sh`（标准布局留着、`vm.rom.fp=0` 换掉、一加的照旧换掉）、`sel-test.sh`（指纹 HAL 在严格模式下放行和拒绝的几条）；App 的 `SkipGuideTest`、`SkipGuideUiTest`（没有别的桌面、恢复出厂保护、账号锁和压在后面的、灭着屏、失败放回、恢复）、`RomWhyTest`、`RomGuardTest`、`RomTrialTest`、`CrashWatchTest`、`RomStandardTest`。`RomPlanOldTest` 没有改，照样过。
 
 ## v171：「标准布局」的厂商包也能导入、试着开机；GPU 直通分块渲染多写一个寄存器，默认画法不变（只在电脑上测过，没有在手机上跑过）
 

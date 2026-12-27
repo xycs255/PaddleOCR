@@ -328,8 +328,11 @@ public final class RomSlot {
     return fact("sdk").matches("\\d{1,4}") ? Integer.parseInt(fact("sdk")) : 0;
   }
 
-  /** 标准布局在手机上走到过哪：v171 的一份真机日志（魅族 22 的 Flyme，安卓 16）。到了桌面再改这一句，和 {@link RomKnow#BOOTED} 一起 */
-  static final String SEEN = "在手机上只进到过开机引导，还没有到过桌面";
+  /**
+   * 标准布局在手机上走到过哪：v171 的两份真机日志。头一次卡在引导的指纹那页，后来进了桌面。
+   * 没写进 {@link RomKnow#BOOTED}：不知道引导是走完的还是手工停的，而且那次一直有常驻的程序在崩。
+   */
+  static final String SEEN = "在手机上只有魅族 22 的 Flyme（安卓 16）到过桌面，还有不好用的地方";
 
   /** 开机日志里写的一行，看日志时知道是什么包 */
   public String note() {
@@ -547,10 +550,12 @@ public final class RomSlot {
 
   /**
    * 标准布局的那一份，只收真机日志里崩过、又不用它的（同一份清单给各家用，没有这个包就不起作用）。
-   * 魅族的耳机和智能家居：控制中心的设备控制一去连它们，进程一建就碰到空的蓝牙适配器，每次开机各崩两回。包留着，点图标打开照样会崩。
+   * 都是没有蓝牙、碰到空的蓝牙适配器，服务一建就崩，从来没有起来过，所以不启动不会少什么。魅族的耳机和智能家居是控制中心的设备控制去连的；
+   * launcherflow（看名字是连车机的）是桌面一起来就去连的。包留着，点图标打开照样会崩。
    */
   static final String[] STANDARD_OFF = {
-      "com.meizu.earphone com.meizu.earphone.biz.devicecontrol.TWSControlService", "com.meizu.smarthome com.meizu.smarthome.AndroidDevicesService"};
+      "com.meizu.earphone com.meizu.earphone.biz.devicecontrol.TWSControlService", "com.meizu.smarthome com.meizu.smarthome.AndroidDevicesService",
+      "com.flyme.auto.launcherflow com.flyme.auto.launcherflow.LauncherFlowService"};
 
   private static String components(String[] off) {
     StringBuilder b = new StringBuilder("<config>");

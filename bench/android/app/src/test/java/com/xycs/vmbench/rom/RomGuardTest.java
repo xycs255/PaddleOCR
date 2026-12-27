@@ -228,7 +228,7 @@ public class RomGuardTest {
     assertEquals("整个系统又重来了一次", worse(0, true));
   }
 
-  /** 占着桌面位置的开机引导一直崩：说在哪点，不停它；停了别的以后它崩也不算变差。不是厂商系统时一样说 */
+  /** 占着桌面位置的开机引导一直崩：说在哪点，不停它。不是厂商系统时一样说 */
   @Test public void aLoopingGuideSaysWhereToTap() {
     k.guide.add("com.meizu.setup");
     loop("com.meizu.setup", "com.meizu.setup", "com.meizu.setup.SomeService", 5, 3);
@@ -237,11 +237,24 @@ public class RomGuardTest {
     assertTrue(RomGuard.GUIDE.contains("设置 → 系统 → 跳过开机引导"));
     assertEquals(hint(), RomGuard.hints(g, new Boot(), k, null).toString());
     assertTrue(RomGuard.guideLoops(g));
-    assertNull(RomGuard.worse(g, RomGuard.clock("12-27 11:00:00"), Collections.singleton(DEMO), k, false));
-    k.guide.clear();
-    assertNotNull(RomGuard.worse(g, RomGuard.clock("12-27 11:00:00"), Collections.singleton(DEMO), k, false));
     g = new RomGuard.Log();
     loop(DEMO, DEMO, CLS, 5, 3);
     assertFalse(RomGuard.guideLoops(g));
+  }
+
+  /** 停了别的以后引导才开始崩：和桌面一样，崩一回就放回。以前就这样崩的不算 */
+  @Test public void aGuideBrokenByAStopIsPutBack() {
+    String guide = "com.coloros.bootreg";
+    for (boolean asGuide : new boolean[] {true, false}) {  // 引导当成桌面时（v171）也是这个结果
+      setUp();
+      (asGuide ? k.guide : k.home).add(guide);
+      loop(DEMO, DEMO, CLS, 4, 2);
+      crash(20, guide, "找不到 demo");
+      assertEquals(guide + " 崩了", worse(10, false));
+      assertNull("本来就这样崩的", worse(21, false));
+      crash(22, guide, "找不到 demo");
+      assertNull(worse(21, false));
+      assertEquals("停着它从头开的", guide + " 崩了", worse(0, true));
+    }
   }
 }

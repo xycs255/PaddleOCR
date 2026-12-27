@@ -183,6 +183,30 @@ public class SkipGuideTest {
     }
   }
 
+  /** 要原来账号的那页压在后面（从它点开了联网页）也不做；灭了屏、问不到最上面是哪个也不做，不叫人换一页再试 */
+  @Test public void lockPagesBehindAndADarkScreen() throws Exception {
+    String net = "ActivityRecord{1a u0 com.meizu.setup/.activity.SetupNetworkActivity t9}", lock = "ActivityRecord{2b u0 com.maker.setup/.ActivationLockActivity t9}";
+    put("top", "  * Task{7 #9 type=home}\n    topResumedActivity=" + net + "\n    * Hist  #1: " + net + "\n    * Hist  #0: " + lock + "\n      Intent { cmp=x.y/.Z }\n");
+    assertEquals(new java.util.LinkedHashSet<>(Arrays.asList("com.maker.setup/com.maker.setup.ActivationLockActivity", "com.meizu.setup/com.meizu.setup.activity.SetupNetworkActivity")), look().pages);
+    assertTrue(no(), no().contains("（ActivationLockActivity）像是在要原来的账号") && !no().contains("再试"));
+    put("top", "    * Hist  #0: " + lock + "\n");
+    assertTrue("灭了屏也认得出后面那页", no().contains("像是在要原来的账号"));
+    for (String t : new String[] {"", "  ResumedActivity: null\n    * Hist  #0: " + net + "\n", "    * Hist  #0: " + net + "\n"}) {
+      put("top", t);
+      assertEquals("", look().top);
+      assertTrue(t, no().contains("没看到虚拟机屏幕上是哪一页"));
+    }
+    put("top", "  ResumedActivity: " + net + "\n    * Hist  #0: " + net + "\n");
+    assertNull(SkipGuide.plan(look()).why);
+  }
+
+  /** 引擎到桌面后只问一小份：不带慢的，认引导够用 */
+  @Test public void theShortQuestion() throws Exception {
+    assertFalse(SkipGuide.who(), SkipGuide.who().contains("dumpsys") || SkipGuide.who().contains("dd ") || SkipGuide.who().contains("frp"));
+    SkipGuide.State s = SkipGuide.read(sh(SkipGuide.who()));
+    assertEquals("[com.meizu.setup][com.meizu.flyme.launcher]", "" + SkipGuide.guides(s) + SkipGuide.desks(s));
+  }
+
   /** 停不掉、停了以后没有桌面、记不上：都放回原样，不留记录 */
   @Test public void failuresArePutBack() throws Exception {
     SkipGuide.State s = look();

@@ -67,7 +67,7 @@ public final class RomTrial {
     public final boolean system;
     /** 不怪它的整机原因，没有是 null */
     public String machine;
-    /** 占着桌面位置的开机引导：不用改系统，用户点一下就能跳过。不算进好坏的比较 */
+    /** 占着桌面位置的开机引导：它的组件不停。好坏的比较里照样算：可能是停了别的才把它弄崩的 */
     public boolean guide;
     public int n = 1;
 
@@ -132,7 +132,7 @@ public final class RomTrial {
     /** 几处不同的崩溃，不算整机原因的和系统服务自己的（那个另外数） */
     int spots() {
       int k = owed;
-      for (Crash c : crashes) if (c.machine == null && !c.system && !c.guide) k++;
+      for (Crash c : crashes) if (c.machine == null && !c.system) k++;
       return k;
     }
 
@@ -199,7 +199,7 @@ public final class RomTrial {
   public static final class Known {
     public String plan = "";
     public final Set<String> typed = new HashSet<>(), home = new HashSet<>(), own = new HashSet<>();
-    /** 正占着桌面位置的开机引导，不在 {@link #home} 里：它崩了不是桌面崩了。一样不能停 */
+    /** 正占着桌面位置的开机引导，不在 {@link #home} 里，好说清楚是引导卡住了。别的都和桌面一样：不能停，停了别的以后它才崩就放回 */
     public final Set<String> guide = new HashSet<>();
     /** 在虚拟机里问到过桌面、输入法和装了哪些应用。没问到时按 {@link #GUARD_WORD} 猜 */
     public boolean asked;
@@ -552,9 +552,9 @@ public final class RomTrial {
     return say.isEmpty() ? null : again("这次先" + String.join("、", say));
   }
 
-  /** 崩一次就看得见的：系统界面、电话、桌面、输入法 */
+  /** 崩一次就看得见的：系统界面、电话、桌面、输入法、占着桌面位置的引导 */
   static boolean core(String proc, Known k) {
-    return k.home.contains(base(proc)) || proc.matches("system_server|com\\.android\\.(systemui|phone|launcher\\w*)(:.*)?");
+    return k.home.contains(base(proc)) || k.guide.contains(base(proc)) || proc.matches("system_server|com\\.android\\.(systemui|phone|launcher\\w*)(:.*)?");
   }
 
   /** 离「好了」还差什么 */
@@ -564,11 +564,8 @@ public final class RomTrial {
     if (b.sysDied > 0) l.add("系统服务重来过 " + b.sysDied + " 次");
     for (Crash c : b.crashes) {
       if (c.machine != null || c.system) continue;
-      if (c.guide) {
-        if (c.n >= 2) l.add("开机引导 " + c.proc + " 自己崩了 " + c.n + " 次，卡在引导里（不用改系统，在" + SKIP_AT + "跳过）");
-        continue;
-      }
-      if (core(c.proc, known) || c.n >= 3) l.add(c.proc + " 崩了 " + c.n + " 次");
+      if (!core(c.proc, known) && c.n < 3) continue;
+      l.add((c.guide ? "开机引导 " : "") + c.proc + " 崩了 " + c.n + " 次" + (c.guide && c.n > 1 ? "，卡在引导里（在" + SKIP_AT + "跳过）" : ""));
     }
     if (!b.machines().isEmpty()) l.add("虚拟机的缺口：" + b.machines());
     for (Map.Entry<String, Long> e : b.waits.entrySet()) if (base.read() && !base.waits.containsKey(e.getKey())) l.add("反复等 " + name(e.getKey()) + "，" + e.getValue() / 1000 + " 秒");

@@ -197,7 +197,6 @@ public final class RomGuard {
     Map<String, Integer> now = new LinkedHashMap<>();
     int same = 0;
     for (Event e : g.events) {
-      if (k.guide.contains(RomTrial.base(e.proc))) continue;  // 用户走到那一页才崩，和停了谁没关系
       String key = e.proc + "|" + e.what;
       boolean mine = off.contains(RomTrial.base(e.proc));
       if (e.at <= from) old.add(key);

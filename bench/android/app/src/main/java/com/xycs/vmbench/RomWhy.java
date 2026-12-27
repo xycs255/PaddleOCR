@@ -159,6 +159,9 @@ final class RomWhy {
   private static final Pattern HOME = Pattern.compile("START u\\d+ \\{act=android\\.intent\\.action\\.MAIN cat=\\[[\\w., ]*android\\.intent\\.category\\.HOME\\b[^}]{0,200} cmp=([\\w.]{3,150})/.*");
   private static final Pattern ACTIVITY = Pattern.compile("Unable to start activity ComponentInfo\\{[\\w.]+/([\\w.$]{1,200})\\}");
   private String desk = "";
+  /** 死一个整个安卓就要重来的程序；日志里看到它自己崩、或者 zygote 说系统服务没了（正在关机的不算） */
+  private static final Pattern CORE = Pattern.compile("system_server|surfaceflinger|zygote\\w*|(?:hw)?servicemanager");
+  private boolean coreDied;
 
   /** 占着桌面位置的开机引导，不是就是空串 */
   private String guide() {
@@ -329,6 +332,7 @@ final class RomWhy {
     else if (tag.equals("boot_progress_start")) down = false;  // 系统自己重启，日志接着写在同一处
     if (level != 'E' && level != 'W') return;
     String t = msg.trim();
+    if (tag.equals("Zygote") && !down && t.startsWith("Exit zygote because system server")) coreDied = true;
     if (tag.equals("AndroidRuntime") && t.contains("FATAL EXCEPTION")) after(tid, now);
     int rank = tag.equals("AndroidRuntime") && t.contains("FATAL EXCEPTION") ? t.contains("SYSTEM PROCESS") ? SYSTEM : APP
         : tag.equals("System") && t.contains("Failure starting system services") || tag.equals("Zygote") && t.contains("died with")
@@ -544,6 +548,7 @@ final class RomWhy {
       if (said.size() > 256) said.clear();
       said.add(pid);
     } else {
+      coreDied |= !down && CORE.matcher(d.group(4)).matches();
       after(d.group(2), now);
       if (!said.remove(pid) || !d.group(1).startsWith("6 ")) close(new Item(seq++, ABORT, at, d.group(4), "线程 " + d.group(3) + "，signal " + d.group(1)));
     }
@@ -804,10 +809,12 @@ final class RomWhy {
   private String gist(List<Item> rest) {
     Map<String, Integer> who = new LinkedHashMap<>();
     int stuck = 0;
-    boolean dead = false;
+    // 整个安卓重来过、那几个程序自己死过：先看下面，不提应用。只要有原生崩溃就不写「系统服务没有崩」，不一定分得清是谁
+    boolean dead = coreDied || runs > 1, fine = true;
     String page = "", guide = guide();
     for (Item i : rest) {
       dead |= dead(i);
+      fine &= i.rank != ABORT;
       if (i.rank != APP) continue;
       Matcher m = PROCESS.matcher(i.text.get(0));
       String p = m.find() ? m.group(1) : "";
@@ -820,15 +827,16 @@ final class RomWhy {
       Matcher a = ACTIVITY.matcher(i.text.size() > 1 ? i.text.get(1) : "");
       if (a.find()) page = a.group(1).substring(a.group(1).lastIndexOf('.') + 1);
     }
+    String ok = fine && !dead ? "。系统服务没有崩" : "";
     StringBuilder b = new StringBuilder();
     if (stuck > 1) b.append("【引导卡住】开机引导 ").append(guide).append(" 占着桌面的位置，").append(page.isEmpty() ? "自己崩了 " : "一到 " + LogDigest.cut(page, 80) + " 就崩，一共 ").append(stuck).append(" 次，所以到不了桌面")
-        .append(dead ? "" : "。系统服务没有崩").append("。开着时能在").append(SkipGuide.AT).append("跳过\n");
+        .append(ok).append("。开着时能在").append(SkipGuide.AT).append("跳过\n");
     if (who.isEmpty() || dead) return b.toString();  // 系统服务自己死过：它本来就排在最前面，应用的先不提
     List<Map.Entry<String, Integer>> l = new ArrayList<>(who.entrySet());
     l.sort((x, y) -> y.getValue() - x.getValue());
     b.append("【应用自己崩】").append(who.size()).append(" 个：");
     for (int i = 0; i < l.size() && i < 8; i++) b.append(i == 0 ? "" : "、").append(l.get(i).getKey()).append(' ').append(l.get(i).getValue()).append(" 次");
-    return b.append(l.size() > 8 ? " 等" : "").append("。系统服务没有崩\n").toString();
+    return b.append(l.size() > 8 ? " 等" : "").append(ok).append('\n').toString();
   }
 
   String section() {

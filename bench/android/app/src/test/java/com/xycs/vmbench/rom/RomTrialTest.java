@@ -714,16 +714,25 @@ public class RomTrialTest {
     assertTrue(RomAdapt.of(b.text(), "rom1", 163).skipped().isEmpty());
   }
 
-  /** 开机引导自己崩：不当成要改系统，也不算变好变差；最后说在哪跳过 */
+  /** 开机引导自己崩：不停它的组件；最后说在哪跳过 */
   @Test public void aCrashingGuideIsNotAReasonToChangeTheSystem() {
     k.guide.add("com.meizu.setup");
     Boot b = boot(8, true, "com.meizu.setup com.meizu.setup.GuideService");
     begin().boot();
     assertEquals(Do.WATCH, t.judge(b).go);
     assertTrue(a.all().isEmpty());
-    assertTrue(b.crashes.get(0).guide && b.spots() == 0);
+    assertTrue(b.crashes.get(0).guide && b.spots() == 1);
     Step s = t.settle(boot(8, true, "com.meizu.setup com.meizu.setup.GuideService"));
     assertEquals(Do.END, s.go);
-    assertTrue(s.text, s.text.contains("开机引导 com.meizu.setup 自己崩了 2 次") && s.text.contains(RomTrial.SKIP_AT));
+    assertTrue(s.text, s.text.contains("开机引导 com.meizu.setup 崩了 2 次，卡在引导里") && s.text.contains(RomTrial.SKIP_AT));
+  }
+
+  /** 带着改动开，引导才开始崩：照样算变差（可能就是停错了东西） */
+  @Test public void aNewGuideCrashCounts() {
+    Boot b = boot(8, true, "com.coloros.bootreg com.coloros.bootreg.X");
+    b.crashes.get(0).guide = true;
+    StringBuilder why = new StringBuilder();
+    assertTrue(RomTrial.compare(boot(8, true), b, why) < 0);
+    assertEquals("有 1 处崩溃，上次 0 处", why.toString());
   }
 }
