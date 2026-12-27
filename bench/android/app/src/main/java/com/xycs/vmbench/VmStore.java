@@ -424,6 +424,7 @@ public final class VmStore {
 
   /** 恢复出厂：清 /data，init_boot 按 Root 选项重新准备 */
   public void factoryReset(VmConfig c) throws IOException {
+    c.applyNext();
     if (c.userdata().exists() && !c.userdata().delete()) throw new IOException("删不掉 /data");
     BootDoctor.Memory.forget(c.dir);
     adaptData(c.dir, c.dir);
@@ -477,6 +478,7 @@ public final class VmStore {
   VmConfig cloneVm(VmConfig src, String name, SparseFiles.Progress pr) throws IOException {
     String why = SnapshotStore.blocked(src);
     if (why != null) throw new IOException(why);
+    src = src.after();
     requireSpace(root, SnapshotStore.need(src.dir));
     VmConfig t = newDraft(name);
     t.system = src.system;
@@ -715,7 +717,7 @@ public final class VmStore {
   public long memMb(VmConfig c) {
     if (c.memMb > 0) return c.memMb;
     Pin p = pin;
-    return p != null && p.id.equals(c.id) ? p.mb : autoMb(c.system);
+    return p != null && p.id.equals(c.id) && !c.newMem ? p.mb : autoMb(c.system);
   }
 
   /**
